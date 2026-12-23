@@ -190,7 +190,9 @@ async fn freeze_seats(
 							&& agent.id == reference.id
 							&& agent.version == reference.version
 					}
-					Err(Error::Forbidden | Error::NotFound(_)) => false,
+					Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
+						false
+					}
 					Err(error) => return Err(error),
 				}
 			};

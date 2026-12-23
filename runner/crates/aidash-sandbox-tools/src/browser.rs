@@ -86,32 +86,13 @@ fn command(bin: impl AsRef<std::ffi::OsStr>) -> Command {
 }
 
 fn bridge() -> Result<Command> {
-	let bin = Path::new("/.aidash-helpers/aidash-pod-helper");
-	if bin.is_file() {
-		let manifest: aidash_runner_protocol::version::HelperManifest =
-			serde_json::from_slice(&fs::read("/.aidash-helpers/manifest.json")?)?;
-		if !matches!(manifest.protocol_version.0.major, 1 | 2)
-			|| !manifest.capabilities.contains("mcp_session")
-		{
-			return Err("incompatible MCP bridge".into());
-		}
-		let mut cmd = command(bin);
-		cmd.arg("mcp");
-		return Ok(cmd);
+	let manifest: aidash_runner_protocol::version::HelperManifest =
+		serde_json::from_slice(&fs::read("/.aidash-helpers/manifest.json")?)?;
+	if !manifest.protocol_version.is_supported() || !manifest.capabilities.contains("mcp_session") {
+		return Err("incompatible MCP bridge".into());
 	}
-	let mut cmd = command("/.aidash-helpers/loader");
-	let mounted = "/.aidash-helpers/mcp_session.py";
-	cmd.args([
-		"--library-path",
-		"/.aidash-helpers/lib:/.aidash-helpers/python/lib",
-		"/.aidash-helpers/python/bin/python3",
-		"-I",
-		if Path::new(mounted).is_file() {
-			mounted
-		} else {
-			"/opt/aidash/mcp_session.py"
-		},
-	]);
+	let mut cmd = command("/.aidash-helpers/aidash-pod-helper");
+	cmd.arg("mcp");
 	Ok(cmd)
 }
 

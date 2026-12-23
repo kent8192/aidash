@@ -10,8 +10,8 @@ use reinhardt::db::{
 	orm::{Model, QueryRow, execution::convert_values},
 };
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait, Func, IntoValue, LockBehavior, LockType, OnConflict, Order,
-	PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
+	Alias, Condition, Expr, ExprTrait, Func, IntoValue, OnConflict, Order, PostgresQueryBuilder,
+	Query, QueryStatementBuilder, SimpleExpr,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -305,21 +305,44 @@ pub(crate) async fn lock_webhook(
 	duty: Uuid,
 	trigger: Uuid,
 ) -> Result<Option<(DutyTrigger, Option<String>)>> {
-	DutyTriggerRecord::objects()
+	let query = Query::select()
+		.column(reinhardt::query::ColumnRef::Asterisk)
+		.from(Alias::new(DutyTriggerRecord::table_name()))
+		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+		.and_where(Expr::col("duty_id").eq(Expr::value(duty)))
+		.and_where(Expr::col("id").eq(Expr::value(trigger)))
+		.and_where(Expr::col("kind").eq("webhook"))
+		.to_owned();
+	crate::database::lock_order::queries::query_optional_model::<DutyTriggerRecord>(
+		tx,
+		crate::database::lock_order::LockResource::DutyTriggers,
+		vec![crate::database::lock_order::LockKey::Uuid(trigger)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		query,
+	)
+	.await?
+	.map(|row| {
+		let version = row.webhook_secret_version.clone();
+		trigger_of(row).map(|trigger| (trigger, version))
+	})
+	.transpose()
+}
+
+/// The published secret version of a webhook, or `None` without that webhook.
+pub(crate) async fn webhook_version(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	trigger: Uuid,
+) -> Result<Option<Option<String>>> {
+	Ok(DutyTriggerRecord::objects()
 		.filter(DutyTriggerRecord::field_tenant().eq(tenant.to_owned()))
-		.filter(DutyTriggerRecord::field_duty_id().eq(duty))
 		.filter(DutyTriggerRecord::field_id().eq(trigger))
-		.filter(DutyTriggerRecord::field_kind().eq("webhook"))
-		.select_for_update()
 		.all_with_executor(tx)
 		.await
 		.map_err(framework)?
 		.pop()
-		.map(|row| {
-			let version = row.webhook_secret_version.clone();
-			trigger_of(row).map(|trigger| (trigger, version))
-		})
-		.transpose()
+		.map(|row| row.webhook_secret_version))
 }
 
 pub(crate) async fn publish_webhook_version(
@@ -347,16 +370,38 @@ pub(super) async fn delete_duty_secrets(
 	tenant: &str,
 	duty: Uuid,
 ) -> Result<()> {
-	let webhooks = DutyTriggerRecord::objects()
-		.filter(DutyTriggerRecord::field_tenant().eq(tenant.to_owned()))
-		.filter(DutyTriggerRecord::field_duty_id().eq(duty))
-		.filter(DutyTriggerRecord::field_kind().eq("webhook"))
-		.select_for_update()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(framework)?;
-	for webhook in webhooks {
-		delete_webhook_secret(tx, &webhook).await?;
+	let query = Query::select()
+		.column(reinhardt::query::ColumnRef::Asterisk)
+		.from(Alias::new(DutyTriggerRecord::table_name()))
+		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+		.and_where(Expr::col("duty_id").eq(Expr::value(duty)))
+		.and_where(Expr::col("kind").eq("webhook"))
+		.order_by(Alias::new("id"), Order::Asc)
+		.to_owned();
+	let webhooks = crate::database::lock_order::queries::query_all_models::<DutyTriggerRecord>(
+		&mut *tx,
+		crate::database::lock_order::LockResource::DutyTriggers,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		query,
+		Some("id"),
+	)
+	.await?;
+	let mut queued = Vec::new();
+	for webhook in &webhooks {
+		if webhook.webhook_secret_version.is_none() {
+			crate::apps::identity::repositories::secret_store::PostgresStore::delete_webhook(
+				tx, webhook.id,
+			)
+			.await?;
+		} else {
+			queued.push((webhook.tenant.as_str(), webhook.id));
+		}
+	}
+	if let Some(insert) = queue_webhook_deletions_insert(&queued, Utc::now()) {
+		let (sql, values) = insert.build(PostgresQueryBuilder);
+		tx.execute(&sql, convert_values(values)).await?;
 	}
 	Ok(())
 }
@@ -368,16 +413,23 @@ pub(crate) async fn delete_trigger(
 	duty: Uuid,
 	trigger: Uuid,
 ) -> Result<()> {
-	let row = DutyTriggerRecord::objects()
-		.filter(DutyTriggerRecord::field_tenant().eq(tenant.to_owned()))
-		.filter(DutyTriggerRecord::field_duty_id().eq(duty))
-		.filter(DutyTriggerRecord::field_id().eq(trigger))
-		.select_for_update()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(framework)?
-		.pop()
-		.ok_or_else(|| Error::NotFound("trigger not found".into()))?;
+	let query = Query::select()
+		.column(reinhardt::query::ColumnRef::Asterisk)
+		.from(Alias::new(DutyTriggerRecord::table_name()))
+		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+		.and_where(Expr::col("duty_id").eq(Expr::value(duty)))
+		.and_where(Expr::col("id").eq(Expr::value(trigger)))
+		.to_owned();
+	let row = crate::database::lock_order::queries::query_optional_model::<DutyTriggerRecord>(
+		&mut *tx,
+		crate::database::lock_order::LockResource::DutyTriggers,
+		vec![crate::database::lock_order::LockKey::Uuid(trigger)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		query,
+	)
+	.await?
+	.ok_or_else(|| Error::NotFound("trigger not found".into()))?;
 	if row.kind == "webhook" {
 		delete_webhook_secret(tx, &row).await?;
 	}
@@ -404,15 +456,20 @@ pub(crate) async fn delete_trigger(
 /// The Tenant and Thread of a trigger named only by its id, as a webhook
 /// names it, read across Tenants.
 pub(crate) async fn locate(
+	outside: &mut aidash_application::OutsideTx,
 	pool: &Pool,
 	trigger: Uuid,
 ) -> Result<Option<(String, DutyTrigger, Option<String>)>> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::DutyTicks);
-	let rows = DutyTriggerRecord::objects()
-		.filter(DutyTriggerRecord::field_id().eq(trigger))
-		.all_with_executor(&mut *pool.begin(&scope).await?)
-		.await
-		.map_err(framework)?;
+	let rows = pool
+		.scoped_with(outside, &scope, async |tx| {
+			DutyTriggerRecord::objects()
+				.filter(DutyTriggerRecord::field_id().eq(trigger))
+				.all_with_executor(&mut **tx)
+				.await
+				.map_err(framework)
+		})
+		.await?;
 	rows.into_iter()
 		.next()
 		.map(|row| {
@@ -1016,17 +1073,24 @@ pub(crate) async fn lock_duty_event(
 	duty: Uuid,
 	id: Uuid,
 ) -> Result<Option<DutyEvent>> {
-	DutyEventRecord::objects()
-		.filter(DutyEventRecord::field_tenant().eq(tenant.to_owned()))
-		.filter(DutyEventRecord::field_duty_id().eq(duty))
-		.filter(DutyEventRecord::field_id().eq(id))
-		.select_for_update()
-		.all_with_executor(tx)
-		.await
-		.map_err(framework)?
-		.pop()
-		.map(event_of)
-		.transpose()
+	let query = Query::select()
+		.column(reinhardt::query::ColumnRef::Asterisk)
+		.from(Alias::new(DutyEventRecord::table_name()))
+		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+		.and_where(Expr::col("duty_id").eq(Expr::value(duty)))
+		.and_where(Expr::col("id").eq(Expr::value(id)))
+		.to_owned();
+	crate::database::lock_order::queries::query_optional_model::<DutyEventRecord>(
+		tx,
+		crate::database::lock_order::LockResource::DutyEvents,
+		vec![crate::database::lock_order::LockKey::Uuid(id)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		query,
+	)
+	.await?
+	.map(event_of)
+	.transpose()
 }
 
 /// Increments `attempts` and sets `next_retry_at` with exponential backoff
@@ -1038,15 +1102,23 @@ pub(crate) async fn reschedule_retry(
 	id: Uuid,
 	now: DateTime<Utc>,
 ) -> Result<()> {
-	let Some(mut row) = DutyEventRecord::objects()
-		.filter(DutyEventRecord::field_tenant().eq(tenant.to_owned()))
-		.filter(DutyEventRecord::field_id().eq(id))
-		.filter(DutyEventRecord::field_outcome().eq("pending"))
-		.select_for_update()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(framework)?
-		.pop()
+	let query = Query::select()
+		.column(reinhardt::query::ColumnRef::Asterisk)
+		.from(Alias::new(DutyEventRecord::table_name()))
+		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+		.and_where(Expr::col("id").eq(Expr::value(id)))
+		.and_where(Expr::col("outcome").eq("pending"))
+		.to_owned();
+	let Some(mut row) =
+		crate::database::lock_order::queries::query_optional_model::<DutyEventRecord>(
+			&mut *tx,
+			crate::database::lock_order::LockResource::DutyEvents,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			query,
+		)
+		.await?
 	else {
 		return Ok(());
 	};
@@ -1069,14 +1141,24 @@ pub(crate) async fn mark_task_failed(
 	tenant: &str,
 	task_id: Uuid,
 ) -> Result<()> {
-	let rows = DutyEventRecord::objects()
-		.filter(DutyEventRecord::field_tenant().eq(tenant.to_owned()))
-		.filter(DutyEventRecord::field_task_id().eq(Some(task_id)))
-		.filter(DutyEventRecord::field_outcome().eq("started"))
-		.select_for_update()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(framework)?;
+	let query = Query::select()
+		.column(reinhardt::query::ColumnRef::Asterisk)
+		.from(Alias::new(DutyEventRecord::table_name()))
+		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+		.and_where(Expr::col("task_id").eq(Expr::value(task_id)))
+		.and_where(Expr::col("outcome").eq("started"))
+		.order_by(Alias::new("id"), Order::Asc)
+		.to_owned();
+	let rows = crate::database::lock_order::queries::query_all_models::<DutyEventRecord>(
+		&mut *tx,
+		crate::database::lock_order::LockResource::DutyEvents,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		query,
+		Some("id"),
+	)
+	.await?;
 	for mut row in rows {
 		row.outcome = EventOutcome::Failed.as_str().to_owned();
 		if row.reason.is_none() {
@@ -1096,17 +1178,24 @@ pub(crate) async fn lock_pending_event(
 	tenant: &str,
 	id: Uuid,
 ) -> Result<Option<DutyEvent>> {
-	DutyEventRecord::objects()
-		.filter(DutyEventRecord::field_tenant().eq(tenant.to_owned()))
-		.filter(DutyEventRecord::field_id().eq(id))
-		.filter(DutyEventRecord::field_outcome().eq("pending"))
-		.select_for_update()
-		.all_with_executor(tx)
-		.await
-		.map_err(framework)?
-		.pop()
-		.map(event_of)
-		.transpose()
+	let query = Query::select()
+		.column(reinhardt::query::ColumnRef::Asterisk)
+		.from(Alias::new(DutyEventRecord::table_name()))
+		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+		.and_where(Expr::col("id").eq(Expr::value(id)))
+		.and_where(Expr::col("outcome").eq("pending"))
+		.to_owned();
+	crate::database::lock_order::queries::query_optional_model::<DutyEventRecord>(
+		tx,
+		crate::database::lock_order::LockResource::DutyEvents,
+		vec![crate::database::lock_order::LockKey::Uuid(id)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		query,
+	)
+	.await?
+	.map(event_of)
+	.transpose()
 }
 
 /// Distinct `trigger_id`s of `duty` that currently hold at least one booking.
@@ -1275,14 +1364,24 @@ pub(crate) async fn upsert_delayed_event(
 		.and_where(Expr::col("topic").eq(topic.to_owned()))
 		.and_where(Expr::col("event_key").eq(event_key.to_owned()))
 		.limit(1);
-	if limits.retained_bytes.is_some() {
-		existing_query.lock(LockType::Update);
-	}
-	let existing_bytes: i64 =
+	let existing_bytes: i64 = if limits.retained_bytes.is_some() {
+		crate::database::lock_order::scalar_optional(
+			&mut *tx,
+			crate::database::lock_order::LockResource::DutyDelayedEvents,
+			vec![crate::database::lock_order::LockKey::Text(format!(
+				"{tenant}:{node}:{topic}:{event_key}"
+			))],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			existing_query,
+		)
+		.await?
+	} else {
 		native::query_scalar::<i64>(&existing_query.to_string(PostgresQueryBuilder))
 			.scalar_optional(&mut *tx)
 			.await?
-			.unwrap_or(0);
+	}
+	.unwrap_or(0);
 	let delta = new_bytes - existing_bytes;
 	if let Some(limit) = limits.retained_bytes
 		&& delta > 0
@@ -1426,15 +1525,23 @@ pub(crate) async fn take_delayed_event(
 	id: Uuid,
 	now: DateTime<Utc>,
 ) -> Result<Option<DutyDelayedEventRecord>> {
-	let Some(row) = DutyDelayedEventRecord::objects()
-		.filter(DutyDelayedEventRecord::field_tenant().eq(tenant.to_owned()))
-		.filter(DutyDelayedEventRecord::field_id().eq(id))
-		.filter(DutyDelayedEventRecord::field_deliver_at().lte(now))
-		.select_for_update()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(framework)?
-		.pop()
+	let query = Query::select()
+		.column(reinhardt::query::ColumnRef::Asterisk)
+		.from(Alias::new(DutyDelayedEventRecord::table_name()))
+		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+		.and_where(Expr::col("id").eq(Expr::value(id)))
+		.and_where(Expr::col("deliver_at").lte(Expr::value(now)))
+		.to_owned();
+	let Some(row) =
+		crate::database::lock_order::queries::query_optional_model::<DutyDelayedEventRecord>(
+			&mut *tx,
+			crate::database::lock_order::LockResource::DutyDelayedEvents,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			query,
+		)
+		.await?
 	else {
 		return Ok(None);
 	};
@@ -1662,14 +1769,22 @@ pub(crate) async fn update_event(
 	event: &DutyEvent,
 	run: Option<Uuid>,
 ) -> Result<()> {
-	let Some(mut row) = DutyEventRecord::objects()
-		.filter(DutyEventRecord::field_tenant().eq(tenant.to_owned()))
-		.filter(DutyEventRecord::field_id().eq(event.id))
-		.select_for_update()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(framework)?
-		.pop()
+	let query = Query::select()
+		.column(reinhardt::query::ColumnRef::Asterisk)
+		.from(Alias::new(DutyEventRecord::table_name()))
+		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+		.and_where(Expr::col("id").eq(Expr::value(event.id)))
+		.to_owned();
+	let Some(mut row) =
+		crate::database::lock_order::queries::query_optional_model::<DutyEventRecord>(
+			&mut *tx,
+			crate::database::lock_order::LockResource::DutyEvents,
+			vec![crate::database::lock_order::LockKey::Uuid(event.id)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			query,
+		)
+		.await?
 	else {
 		return Ok(());
 	};
@@ -1693,17 +1808,24 @@ pub(crate) async fn update_event(
 }
 
 /// Reads one recorded event of `tenant` by id.
-pub(crate) async fn event_by_id(pool: &Pool, tenant: &str, id: Uuid) -> Result<Option<DutyEvent>> {
+pub(crate) async fn event_by_id(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	tenant: &str,
+	id: Uuid,
+) -> Result<Option<DutyEvent>> {
 	let scope = TenancyScope::tenant(tenant)?;
-	let mut tx = pool.begin(&scope).await?;
-	let row = DutyEventRecord::objects()
-		.filter(DutyEventRecord::field_tenant().eq(tenant.to_owned()))
-		.filter(DutyEventRecord::field_id().eq(id))
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(framework)?
-		.pop();
-	tx.commit().await?;
+	let row = pool
+		.scoped_with(outside, &scope, async |tx| {
+			Ok(DutyEventRecord::objects()
+				.filter(DutyEventRecord::field_tenant().eq(tenant.to_owned()))
+				.filter(DutyEventRecord::field_id().eq(id))
+				.all_with_executor(&mut **tx)
+				.await
+				.map_err(framework)?
+				.pop())
+		})
+		.await?;
 	row.map(event_of).transpose()
 }
 
@@ -1791,14 +1913,21 @@ pub(crate) async fn find(
 	tenant: &str,
 	id: Uuid,
 ) -> Result<Option<(DutyEvent, TriggerKind)>> {
-	let Some(row) = DutyEventRecord::objects()
-		.filter(DutyEventRecord::field_tenant().eq(tenant.to_owned()))
-		.filter(DutyEventRecord::field_id().eq(id))
-		.select_for_update()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(framework)?
-		.pop()
+	let query = Query::select()
+		.column(reinhardt::query::ColumnRef::Asterisk)
+		.from(Alias::new(DutyEventRecord::table_name()))
+		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+		.and_where(Expr::col("id").eq(Expr::value(id)))
+		.to_owned();
+	let Some(row) = crate::database::lock_order::queries::query_optional_model::<DutyEventRecord>(
+		&mut *tx,
+		crate::database::lock_order::LockResource::DutyEvents,
+		vec![crate::database::lock_order::LockKey::Uuid(id)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		query,
+	)
+	.await?
 	else {
 		return Ok(None);
 	};
@@ -1829,14 +1958,22 @@ pub(crate) async fn conclude(
 	router: Option<&aidash_domain::duties::scripts::RouterAction>,
 	(task, run): (Option<Uuid>, Option<Uuid>),
 ) -> Result<()> {
-	let Some(mut row) = DutyEventRecord::objects()
-		.filter(DutyEventRecord::field_tenant().eq(tenant.to_owned()))
-		.filter(DutyEventRecord::field_id().eq(id))
-		.select_for_update()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(framework)?
-		.pop()
+	let query = Query::select()
+		.column(reinhardt::query::ColumnRef::Asterisk)
+		.from(Alias::new(DutyEventRecord::table_name()))
+		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+		.and_where(Expr::col("id").eq(Expr::value(id)))
+		.to_owned();
+	let Some(mut row) =
+		crate::database::lock_order::queries::query_optional_model::<DutyEventRecord>(
+			&mut *tx,
+			crate::database::lock_order::LockResource::DutyEvents,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			query,
+		)
+		.await?
 	else {
 		return Ok(());
 	};
@@ -1864,19 +2001,31 @@ pub(crate) async fn waking_run(
 	task: Uuid,
 	run: Uuid,
 ) -> Result<(Uuid, Uuid)> {
-	let card = Query::select()
-		.expr(Func::coalesce(vec![
-			Expr::col(Alias::new("card_thread_id")).into(),
-			Expr::col(Alias::new("id")).into(),
-		]))
-		.from(Alias::new("threads"))
-		.and_where(Expr::col("id").eq(Expr::value(thread)))
-		.to_owned();
+	let card: Uuid = native::query_scalar(
+		&Query::select()
+			.expr(Func::coalesce(vec![
+				Expr::col(Alias::new("card_thread_id")).into(),
+				Expr::col(Alias::new("id")).into(),
+			]))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(thread)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *tx)
+	.await?;
+	let conductor = crate::authorization::execution::conductor::journal::read(&mut *tx, card)
+		.await?
+		.and_then(|team| team.conducting_run());
+	let target = match conductor {
+		Some(id) => Expr::col("id").eq(Expr::value(id)),
+		None => Expr::col("thread_id").eq(Expr::value(card)),
+	};
+
 	let row = native::query(
 		&Query::select()
 			.columns(["task_id", "id"].map(Alias::new))
 			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("thread_id").in_subquery(card))
+			.and_where(target)
 			.and_where(Expr::col("agent_id").eq(aidash_domain::tool::conductor::ID))
 			.order_by(Alias::new("created_at"), Order::Asc)
 			.limit(1)
@@ -1886,6 +2035,7 @@ pub(crate) async fn waking_run(
 	.await?;
 	match row {
 		Some(row) => Ok((row.try_get("task_id")?, row.try_get("id")?)),
+		None if conductor.is_some() => Err(Error::NotFound("booked Conductor".into())),
 		None => Ok((task, run)),
 	}
 }
@@ -1931,8 +2081,8 @@ pub(crate) async fn take_booking(
 	tenant: &str,
 	trigger: Uuid,
 ) -> Result<Option<(Uuid, Uuid)>> {
-	let row = native::query(
-		&Query::select()
+	let query =
+		Query::select()
 			.columns(["id", "task_id", "run_id"].map(Alias::new))
 			.from(Alias::new("duty_bookings"))
 			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
@@ -1953,11 +2103,16 @@ pub(crate) async fn take_booking(
 			))
 			.order_by(Alias::new("created_at"), Order::Asc)
 			.limit(1)
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::SkipLocked)
-			.to_string(PostgresQueryBuilder),
+			.to_owned();
+	let row = crate::database::lock_order::query_optional(
+		&mut *tx,
+		crate::database::lock_order::LockResource::DutyBookings,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::SkipLocked),
+		query,
+		None,
 	)
-	.fetch_optional(&mut *tx)
 	.await?;
 	let Some(row) = row else {
 		return Ok(None);
@@ -2243,31 +2398,39 @@ pub(crate) async fn fanout_observation(
 	let Some(requester) = requester else {
 		return Ok(());
 	};
-	let waits = native::query(
-		&Query::select()
-			.columns(["id", "run_id", "matches"].map(Alias::new))
-			.from(Alias::new("duty_plan_waits"))
-			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
-			.and_where(Expr::col("requester").eq(Expr::value(&requester)))
-			.and_where(Expr::col("duty_id").eq(Expr::value(event.duty_id)))
-			.and_where(Expr::col("trigger_id").eq(Expr::value(event.trigger_id)))
-			.and_where(Expr::col("event_id").is_null())
-			.and_where(Expr::col("released_at").is_null())
-			.and_where(
-				Expr::col("root_task_id").in_subquery(
-					Query::select()
-						.column(Alias::new("id"))
-						.from(Alias::new("tasks"))
-						.and_where(Expr::col("status").eq(Expr::value("RUNNING")))
-						.to_owned(),
-				),
-			)
-			.order_by(Alias::new("run_id"), Order::Asc)
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
+	let query = Query::select()
+		.columns(["id", "run_id", "matches"].map(Alias::new))
+		.from(Alias::new("duty_plan_waits"))
+		.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+		.and_where(Expr::col("requester").eq(Expr::value(&requester)))
+		.and_where(Expr::col("duty_id").eq(Expr::value(event.duty_id)))
+		.and_where(Expr::col("trigger_id").eq(Expr::value(event.trigger_id)))
+		.and_where(Expr::col("event_id").is_null())
+		.and_where(Expr::col("released_at").is_null())
+		.and_where(
+			Expr::col("root_task_id").in_subquery(
+				Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new("tasks"))
+					.and_where(Expr::col("status").eq(Expr::value("RUNNING")))
+					.to_owned(),
+			),
+		)
+		.order_by(Alias::new("run_id"), Order::Asc)
+		.order_by(Alias::new("id"), Order::Asc)
+		.to_owned();
+	let waits = crate::database::lock_order::query_all(
+		&mut *tx,
+		crate::database::lock_order::LockResource::DutyPlanWaits,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		query,
+		None,
+		None,
 	)
-	.fetch_all(&mut *tx)
 	.await?;
+	let mut matched = Vec::new();
 	let mut woken = std::collections::BTreeSet::<Uuid>::new();
 	for wait in waits {
 		let pattern: serde_json::Value = wait.try_get("matches")?;
@@ -2278,17 +2441,13 @@ pub(crate) async fn fanout_observation(
 		}) {
 			continue;
 		}
-		let id: Uuid = wait.try_get("id")?;
-		native::query(
-			&Query::update()
-				.table(Alias::new("duty_plan_waits"))
-				.value(Alias::new("event_id"), event.id)
-				.and_where(Expr::col("id").eq(Expr::value(id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await?;
+		matched.push(wait.try_get::<Uuid>("id")?);
 		woken.insert(wait.try_get("run_id")?);
+	}
+	if !matched.is_empty() {
+		native::query(&fanout_waits_update(&matched, event.id).to_string(PostgresQueryBuilder))
+			.execute(&mut *tx)
+			.await?;
 	}
 	for run in woken {
 		wake(&mut *tx, run, event.id).await?;
@@ -2297,58 +2456,69 @@ pub(crate) async fn fanout_observation(
 }
 
 /// Remove ended waits from delivery and stop only a Duty created for plan observations.
-pub(crate) async fn finish_plan_observations(pool: &Pool) -> Result<()> {
+pub(crate) async fn finish_plan_observations(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+) -> Result<()> {
 	use crate::apps::workspaces::models::duty_plan_waits::DutyPlanWait;
 
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::Retention);
-	let mut tx = pool.begin(&scope).await?;
-	let active = Query::select()
-		.column(Alias::new("id"))
-		.from(Alias::new("tasks"))
-		.and_where(Expr::col("status").is_not_in(["COMPLETED", "FAILED", "CANCELLED", "ABANDONED"]))
-		.to_owned();
-	native::query(
-		&Query::update()
-			.table(Alias::new("duty_plan_waits"))
-			.value(Alias::new("released_at"), Utc::now())
-			.and_where(Expr::col("released_at").is_null())
-			.and_where(Expr::col("event_id").is_null())
-			.and_where(Expr::col("root_task_id").not_in_subquery(active))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *tx)
-	.await?;
-	let rows = native::query(
-		&Query::select()
-			.distinct()
-			.columns(["tenant", "duty_id"].map(Alias::new))
-			.from_as(Alias::new("duty_plan_waits"), Alias::new("candidate"))
-			.and_where(Expr::col("observation_only").eq(true))
-			.and_where(
-				Expr::exists(
-					Query::select()
-						.expr(Expr::value(1))
-						.from_as(Alias::new("duty_plan_waits"), Alias::new("pending"))
-						.and_where(
-							Expr::col(("pending", "duty_id")).equals(("candidate", "duty_id")),
-						)
-						.and_where(Expr::col(("pending", "event_id")).is_null())
-						.and_where(Expr::col(("pending", "released_at")).is_null())
-						.to_owned(),
-				)
-				.not(),
+	let rows = pool
+		.scoped_with(outside, &scope, async |tx| {
+			let active = Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new("tasks"))
+				.and_where(Expr::col("status").is_not_in([
+					"COMPLETED",
+					"FAILED",
+					"CANCELLED",
+					"ABANDONED",
+				]))
+				.to_owned();
+			native::query(
+				&Query::update()
+					.table(Alias::new("duty_plan_waits"))
+					.value(Alias::new("released_at"), Utc::now())
+					.and_where(Expr::col("released_at").is_null())
+					.and_where(Expr::col("event_id").is_null())
+					.and_where(Expr::col("root_task_id").not_in_subquery(active))
+					.to_string(PostgresQueryBuilder),
 			)
-			.limit(100)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_all(&mut *tx)
-	.await?;
-	tx.commit().await?;
+			.execute(&mut **tx)
+			.await?;
+			native::query(
+				&Query::select()
+					.distinct()
+					.columns(["tenant", "duty_id"].map(Alias::new))
+					.from_as(Alias::new("duty_plan_waits"), Alias::new("candidate"))
+					.and_where(Expr::col("observation_only").eq(true))
+					.and_where(
+						Expr::exists(
+							Query::select()
+								.expr(Expr::value(1))
+								.from_as(Alias::new("duty_plan_waits"), Alias::new("pending"))
+								.and_where(
+									Expr::col(("pending", "duty_id"))
+										.equals(("candidate", "duty_id")),
+								)
+								.and_where(Expr::col(("pending", "event_id")).is_null())
+								.and_where(Expr::col(("pending", "released_at")).is_null())
+								.to_owned(),
+						)
+						.not(),
+					)
+					.limit(100)
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_all(&mut **tx)
+			.await
+		})
+		.await?;
 	for row in rows {
 		let tenant: String = row.try_get("tenant")?;
 		let duty_id: Uuid = row.try_get("duty_id")?;
 		let scope = TenancyScope::tenant(&tenant)?;
-		pool.atomic(&scope, async |tx| {
+		pool.atomic_with(outside, &scope, async |tx| {
 			let duty = super::duties::load(tx, &tenant, duty_id, true).await?;
 			let waits = DutyPlanWait::objects()
 				.filter(DutyPlanWait::field_duty_id().eq(duty_id))
@@ -2391,6 +2561,46 @@ pub(crate) async fn finish_plan_observations(pool: &Pool) -> Result<()> {
 
 const DELETIONS: &str = "duty_webhook_secret_deletions";
 
+fn fanout_waits_update(ids: &[Uuid], event_id: Uuid) -> reinhardt::query::UpdateStatement {
+	Query::update()
+		.table(Alias::new("duty_plan_waits"))
+		.value(Alias::new("event_id"), event_id)
+		.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
+		.to_owned()
+}
+
+fn queue_webhook_deletions_insert(
+	rows: &[(&str, Uuid)],
+	due_at: DateTime<Utc>,
+) -> Option<reinhardt::query::InsertStatement> {
+	if rows.is_empty() {
+		return None;
+	}
+	let mut insert = Query::insert();
+	insert
+		.into_table(Alias::new(DELETIONS))
+		.columns(["tenant", "id", "due_at"].map(Alias::new));
+	for (tenant, id) in rows {
+		insert.values_panic([
+			IntoValue::into_value((*tenant).to_owned()),
+			IntoValue::into_value(*id),
+			IntoValue::into_value(due_at),
+		]);
+	}
+	Some(insert)
+}
+
+fn claim_deletions_update(
+	ids: &[Uuid],
+	next_due_at: DateTime<Utc>,
+) -> reinhardt::query::UpdateStatement {
+	Query::update()
+		.table(Alias::new(DELETIONS))
+		.value_expr(Alias::new("due_at"), Expr::value(next_due_at))
+		.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
+		.to_owned()
+}
+
 /// Only managed webhooks publish a version. The worker deleting a Duty
 /// has no broker, so the server must recover that key after commit.
 async fn delete_webhook_secret(
@@ -2404,16 +2614,12 @@ async fn delete_webhook_secret(
 		.await?;
 		return Ok(());
 	}
-	let (sql, values) = Query::insert()
-		.into_table(Alias::new(DELETIONS))
-		.columns(["tenant", "id", "due_at"].map(Alias::new))
-		.values_panic([
-			IntoValue::into_value(webhook.tenant.clone()),
-			IntoValue::into_value(webhook.id),
-			IntoValue::into_value(Utc::now()),
-		])
-		.build(PostgresQueryBuilder);
-	tx.execute(&sql, convert_values(values)).await?;
+	if let Some(insert) =
+		queue_webhook_deletions_insert(&[(webhook.tenant.as_str(), webhook.id)], Utc::now())
+	{
+		let (sql, values) = insert.build(PostgresQueryBuilder);
+		tx.execute(&sql, convert_values(values)).await?;
+	}
 	Ok(())
 }
 
@@ -2424,7 +2630,8 @@ pub(crate) struct WebhookDeletion {
 crate::native_record!(WebhookDeletion { tenant, id });
 
 /// A crash after the broker removes the resource is safe: deleting a missing
-/// resource succeeds. Lease a bounded batch without holding locks across I/O.
+/// resource succeeds. Lease a bounded batch in one bulk update without holding
+/// locks across per-row queries or external I/O.
 pub(crate) async fn claim_deletions(
 	pool: &Pool,
 	now: DateTime<Utc>,
@@ -2433,29 +2640,27 @@ pub(crate) async fn claim_deletions(
 	// requires a writable transaction across Tenants.
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::SecretStoreRecovery);
 	pool.atomic(&scope, async |tx| {
-		let jobs: Vec<WebhookDeletion> = native::query_as(
-			&Query::select()
+		let jobs: Vec<WebhookDeletion> = crate::database::lock_order::queries::query_all_as(
+			&mut *tx,
+			crate::database::lock_order::LockResource::DutyWebhookSecretDeletions,
+			vec![crate::database::lock_order::LockKey::All],
+			crate::database::lock_order::LockMode::Update,
+			Some(crate::database::lock_order::NonBlocking::SkipLocked),
+			Query::select()
 				.columns(["tenant", "id"].map(Alias::new))
 				.from(Alias::new(DELETIONS))
 				.and_where(Expr::col("due_at").lte(Expr::value(now)))
 				.order_by("due_at", Order::Asc)
 				.order_by("id", Order::Asc)
 				.limit(16)
-				.lock(LockType::Update)
-				.lock_behavior(LockBehavior::SkipLocked)
-				.to_string(PostgresQueryBuilder),
+				.to_owned(),
+			Some("id"),
 		)
-		.fetch_all(&mut *tx)
 		.await?;
-		for job in &jobs {
+		if !jobs.is_empty() {
+			let ids: Vec<Uuid> = jobs.iter().map(|job| job.id).collect();
 			native::query(
-				&Query::update()
-					.table(Alias::new(DELETIONS))
-					.value_expr(
-						Alias::new("due_at"),
-						Expr::value(now + chrono::Duration::seconds(60)),
-					)
-					.and_where(Expr::col("id").eq(Expr::value(job.id)))
+				&claim_deletions_update(&ids, now + chrono::Duration::seconds(60))
 					.to_string(PostgresQueryBuilder),
 			)
 			.execute(&mut *tx)
@@ -2479,3 +2684,7 @@ pub(crate) async fn finish_deletion(pool: &Pool, job: WebhookDeletion) -> Result
 	.await?;
 	Ok(())
 }
+
+#[cfg(test)]
+#[path = "duty_events/tests.rs"]
+mod tests;

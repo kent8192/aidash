@@ -6,6 +6,111 @@
 use super::runner::refusal;
 use super::*;
 
+/// A Run alice started in bob's named Scratch Space, which she is a member
+/// of: bob's token, the Space's members URL and the Run.
+async fn shared_space_run(
+	p: &mut Pod,
+	goal: Option<&str>,
+) -> (String, String, aidash_server::domain::Run) {
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let owner = common::subject_credential(&p.f.store, "acme", "bob").await;
+	let space = common::expect(
+		common::post(
+			&p.app,
+			&owner,
+			"/api/scratch-spaces",
+			json!({"node":node,"name":"Reports"}),
+		)
+		.await,
+		200,
+	);
+	let members = format!(
+		"/api/scratch-spaces/{}/members",
+		space["id"].as_str().unwrap()
+	);
+	common::expect(
+		common::post(&p.app, &owner, &members, json!({"subject":"alice"})).await,
+		200,
+	);
+	let opened = common::expect(
+		p.post(
+			"/api/threads",
+			json!({
+				"title":"Report","request":"Attach the report.",
+				"goal":goal,
+				"target_kind":"node","target":{"id":node,"version":"1"},"scratch_space_id":space["id"]
+			}),
+		)
+		.await,
+		200,
+	);
+	p.task = serde_json::from_value(opened["task"]["id"].clone()).unwrap();
+	let run = p.admit().await;
+	(owner, members, run)
+}
+
+/// A person who may no longer use a Scratch Space reads nothing more from it:
+/// neither an image the Runner was still sending when she was removed, nor a
+/// search she could make before.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_removed_member_reads_no_image_and_no_saved_tree(#[future] pod: Pod) {
+	let mut p = pod.await;
+	let (owner, members, run) = shared_space_run(&mut p, None).await;
+	let search = format!("/api/executions/{}/files/search", run.id);
+	let listing = json!({"scope":"scratch","mode":"path","query":""});
+	let (status, listed) = p.post(&search, listing.clone()).await;
+	assert_eq!(status, 200, "{listed}");
+	assert_eq!(listed["read"]["source"], "space_base", "{listed}");
+
+	let (read_started, read) = tokio::sync::oneshot::channel();
+	{
+		let mut runner = p.runner.lock();
+		runner.files.insert("chart.png".into(), b"image".to_vec());
+		runner.read_started = Some(read_started);
+	}
+	let refused = {
+		// The step owns a transaction capability, so it runs as the worker's
+		// step does: on a task of its own, beside the removal.
+		let (f, run) = (p.f.clone(), run.clone());
+		let mut image = tokio::spawn(aidash_server::database::run_owner(
+			aidash_server::database::run_root(async move |outside| {
+				let step = aidash_server::authorization::services::execution::Step::begin(&f, &run)
+					.await
+					.unwrap();
+				step.scratch_image(outside, &f.store, "chart.png").await
+			}),
+		));
+		// The read stays suspended after the Runner got it until the removal
+		// commits.
+		tokio::select! {
+			biased;
+			started = read => started.expect("the Runner reads the image"),
+			result = &mut image => panic!("the image was read before the Runner was asked: {result:?}"),
+		}
+		common::expect(
+			common::post(
+				&p.app,
+				&owner,
+				&format!("{members}/remove"),
+				json!({"subject":"alice"}),
+			)
+			.await,
+			200,
+		);
+		image.await.unwrap().expect_err("the image is withheld")
+	};
+	assert!(
+		matches!(refused, aidash_server::Error::Forbidden),
+		"{refused:?}"
+	);
+
+	let (status, refused) = p.post(&search, listing).await;
+	assert_ne!(status, 200, "{refused}");
+	assert!(refused.get("matches").is_none(), "{refused}");
+	p.close().await;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DuringAttachmentRead {
 	RevokeMembership,
@@ -35,40 +140,8 @@ async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 		change,
 		DuringAttachmentRead::ReplacePod | DuringAttachmentRead::RevokeCredential
 	);
-	let node = aidash_domain::nodes::NodeName::derived("acme");
-	let owner = common::subject_credential(&p.f.store, "acme", "bob").await;
-	let space = common::expect(
-		common::post(
-			&p.app,
-			&owner,
-			"/api/scratch-spaces",
-			json!({"node":node,"name":"Reports"}),
-		)
-		.await,
-		200,
-	);
-	let members = format!(
-		"/api/scratch-spaces/{}/members",
-		space["id"].as_str().unwrap()
-	);
-	common::expect(
-		common::post(&p.app, &owner, &members, json!({"subject":"alice"})).await,
-		200,
-	);
-	let opened = common::expect(
-		p.post(
-			"/api/threads",
-			json!({
-				"title":"Report","request":"Attach the report.",
-				"goal":(!during_read).then_some("Deliver report.txt."),
-				"target_kind":"node","target":{"id":node,"version":"1"},"scratch_space_id":space["id"]
-			}),
-		)
-		.await,
-		200,
-	);
-	p.task = serde_json::from_value(opened["task"]["id"].clone()).unwrap();
-	let run = p.admit().await;
+	let (owner, members, run) =
+		shared_space_run(&mut p, (!during_read).then_some("Deliver report.txt.")).await;
 	let (read_started, read) = tokio::sync::oneshot::channel();
 	{
 		let mut runner = p.runner.lock();
@@ -158,6 +231,24 @@ async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 			.await
 			.unwrap();
 		assert_eq!(updated.rows_affected(), 1);
+		// Ending a Pod advances the Task fence of its Layer with it.
+		let fence = Query::update()
+			.table(Alias::new("execution_task_layers"))
+			.value_expr(
+				Alias::new("task_generation"),
+				Expr::cust("task_generation + 1"),
+			)
+			.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
+			.to_string(PostgresQueryBuilder);
+		let updated = sqlx::query(&fence)
+			.execute(p.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+		assert_eq!(updated.rows_affected(), 1);
+		p.runner
+			.lock()
+			.files
+			.insert("report.txt".into(), b"replacement".to_vec());
 		advance.await
 	})
 	.await
@@ -169,13 +260,22 @@ async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 	});
 	if during_read {
 		assert!(!judged);
-		assert_eq!(p.runner.calls("/v2/files/read"), 1);
-		// An upload staged for a later completion is still absent from history.
+		assert_eq!(
+			p.runner.calls("/v2/files/read"),
+			if change == DuringAttachmentRead::ReplacePod {
+				2
+			} else {
+				1
+			}
+		);
+		// The bytes of the replaced Pod were never staged. A published attachment
+		// keeps its planned completion, so only one without a message is pending.
 		let staged = Query::select()
 			.column(Alias::new("id"))
 			.from(Alias::new("channel_attachments"))
 			.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
 			.and_where(Expr::col("planned_completion").is_not_null())
+			.and_where(Expr::col("message_id").is_null())
 			.to_string(PostgresQueryBuilder);
 		let pending: Option<Uuid> = sqlx::query_scalar(&staged)
 			.fetch_optional(p.f.store.pool.fixture_driver())
@@ -191,13 +291,33 @@ async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 			.await,
 			200,
 		);
-		for message in history["messages"].as_array().unwrap() {
-			assert!(
-				message["attachments"].as_array().unwrap().is_empty(),
-				"{message}"
-			);
+		let attachments: Vec<_> = history["messages"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.flat_map(|message| message["attachments"].as_array().unwrap())
+			.collect();
+		if change == DuringAttachmentRead::ReplacePod {
+			assert_eq!(current.phase(), RunPhase::Completed, "{:?}", current.causes);
+			assert_eq!(attachments.len(), 1, "{history}");
+			let id = attachments[0]["id"].as_str().unwrap();
+			let download = p
+				.app
+				.api_http
+				.request(
+					http::Method::GET,
+					&format!("/api/threads/{}/attachments/{id}", run.thread_id),
+				)
+				.header("Authorization", format!("Bearer {}", p.token))
+				.send()
+				.await
+				.unwrap();
+			assert_eq!(download.status_code(), 200);
+			assert_eq!(download.body().as_ref(), b"replacement");
+		} else {
+			assert!(attachments.is_empty(), "{history}");
+			assert_eq!(current.control, RunControl::Paused, "{:?}", current.causes);
 		}
-		assert_eq!(current.control, RunControl::Paused, "{:?}", current.causes);
 	} else if change == DuringAttachmentRead::RevokeMembership {
 		assert_eq!(current.control, RunControl::Paused, "{:?}", current.causes);
 		assert_eq!(p.runner.calls("/v2/files/manifest"), 2);

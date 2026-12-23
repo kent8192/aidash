@@ -114,9 +114,10 @@ pub async fn admin_identity(
 )]
 pub async fn admin_restore_identity(
 	#[inject] service: Depends<DashboardSessions>,
+	#[inject] actor: Option<BrowserOrigin>,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::http::status(service.admin_restore_identity(id).await)
+	crate::http::status(service.admin_restore_identity(actor, id).await)
 }
 
 #[post(
@@ -190,10 +191,15 @@ pub async fn admin_reject(
 )]
 pub async fn deployment_administrator_grant(
 	#[inject] service: Depends<DashboardSessions>,
+	#[inject] actor: Option<BrowserOrigin>,
 	Path(id): Path<Uuid>,
 	Json(input): Json<DeploymentAdministratorGrantInput>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.deployment_administrator_grant(id, input).await)
+	crate::http::json(
+		service
+			.deployment_administrator_grant(actor, id, input)
+			.await,
+	)
 }
 
 #[get(

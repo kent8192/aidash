@@ -234,20 +234,10 @@ impl SourceLifecycle for Rpc {
 		&self,
 		request: Request<proto::RestoreIdentityRequest>,
 	) -> std::result::Result<Response<proto::RevocationResponse>, Status> {
-		let client = self.product(&request)?;
-		if !self
-			.auth
-			.config
-			.grpc
-			.source_restore_clients
-			.contains(&client)
-		{
-			return Err(Status::permission_denied(
-				"source restoration service permission required",
-			));
-		}
+		let client = self.restoring_product(&request)?;
 		let input = request.into_inner();
 		let source_id = uuid(&input.external_identity_id)?;
+		let restoration = uuid(&input.restoration_id)?;
 		require_audit_reason(&input.audit_reason)?;
 		let mut tx = self.auth.store.scope().await.map_err(status)?;
 		let identity = tx
@@ -281,11 +271,13 @@ impl SourceLifecycle for Rpc {
 			.await
 			.map_err(status)?
 			.ok_or_else(|| Status::not_found("source identity not found"))?;
-		if identity.status == aidash_domain::accounts::IdentityStatus::Disabled {
+		if identity
+			.restore(restoration)
+			.map_err(|error| Status::failed_precondition(error.to_string()))?
+		{
 			tx.revoke_identity_sessions(source_id, chrono::Utc::now())
 				.await
 				.map_err(status)?;
-			identity.status = aidash_domain::accounts::IdentityStatus::Enabled;
 		}
 		identity.last_valid_at = Some(chrono::Utc::now());
 		// Preserve the stop epoch: old origins still need explicit manual resume.
@@ -296,9 +288,58 @@ impl SourceLifecycle for Rpc {
 		Box::new(tx).commit().await.map_err(status)?;
 		Ok(Response::new(proto::RevocationResponse { completed: true }))
 	}
+	async fn withdraw_restoration(
+		&self,
+		request: Request<proto::WithdrawRestorationRequest>,
+	) -> std::result::Result<Response<proto::RevocationResponse>, Status> {
+		let client = self.restoring_product(&request)?;
+		let input = request.into_inner();
+		let source_id = uuid(&input.external_identity_id)?;
+		let restoration = uuid(&input.restoration_id)?;
+		require_audit_reason(&input.audit_reason)?;
+		self.audit(
+			source_id,
+			&client,
+			"source_restore_withdrawn",
+			&input.audit_reason,
+		)
+		.await
+		.map_err(status)?;
+		let mut tx = self.auth.store.scope().await.map_err(status)?;
+		let mut identity = tx
+			.identity(source_id)
+			.await
+			.map_err(status)?
+			.ok_or_else(|| Status::not_found("source identity not found"))?;
+		if identity.withdraw_restoration(restoration).map_err(status)? {
+			tx.revoke_identity_sessions(source_id, chrono::Utc::now())
+				.await
+				.map_err(status)?;
+		}
+		tx.save_identity(&identity).await.map_err(status)?;
+		Box::new(tx).commit().await.map_err(status)?;
+		Ok(Response::new(proto::RevocationResponse { completed: true }))
+	}
 }
 
 impl Rpc {
+	/// The product service that may restore a source, and withdraw that.
+	fn restoring_product<T>(&self, request: &Request<T>) -> std::result::Result<String, Status> {
+		let client = self.product(request)?;
+		if self
+			.auth
+			.config
+			.grpc
+			.source_restore_clients
+			.contains(&client)
+		{
+			Ok(client)
+		} else {
+			Err(Status::permission_denied(
+				"source restoration service permission required",
+			))
+		}
+	}
 	fn admin_peer<T>(&self, request: &Request<T>) -> std::result::Result<String, Status> {
 		let peer = request
 			.extensions()

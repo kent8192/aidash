@@ -1,7 +1,11 @@
 //! Explicit embedding adapter. PostgreSQL storage belongs to the native repository.
 use crate::{Error, Result, keyless::Clients};
-use aidash_application::ports::{EmbeddingProvider, semantic::embedding::EmbeddingDispatch};
 use aidash_application::provider_access::{Context, Inference, Operation, ProviderAccess, Source};
+use aidash_application::{
+	OutsideTx,
+	outside_tx::drive_index::DrivePersonalIndexSend,
+	ports::{EmbeddingProvider, semantic::embedding::EmbeddingDispatch},
+};
 use aidash_domain::semantic::{Embedding, EmbeddingConfig};
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -64,7 +68,149 @@ fn embedding_model_missing(status: u16, body: Option<&Value>, raw: Option<&[u8]>
 					&& (message.contains("not found") || message.contains("does not exist"))
 			}))
 }
+/// A validated, resolved embedding request ready for a single HTTP send.
+pub struct PreparedEmbedding {
+	call: reqwest::RequestBuilder,
+	config: EmbeddingConfig,
+	data_protection: aidash_domain::data_protection::DataProtection,
+}
+
+impl PreparedEmbedding {
+	/// The data-protection decision resolved before sending.
+	pub fn data_protection(&self) -> &aidash_domain::data_protection::DataProtection {
+		&self.data_protection
+	}
+
+	/// Send the prepared request outside any database transaction.
+	pub async fn send(
+		self,
+		outside: &mut OutsideTx,
+		dispatch: Option<&dyn EmbeddingDispatch>,
+	) -> Result<Embedding> {
+		// Both sides of the send store their record in a transaction, which a
+		// deadline over the call waits for (ADR 0234).
+		if let Some(dispatch) = dispatch {
+			dispatch.begin(Some(&mut *outside)).await?;
+			if outside.deadline_passed() {
+				// Nothing is sent any more, so nothing was charged.
+				dispatch.withdraw(Some(&mut *outside)).await?;
+			}
+		}
+		let raw = outside
+			.exclusive(async || Self::send_raw(self.call, &self.config).await)
+			.await?;
+		let embedding = Self::decode_response(&self.config, raw)?;
+		if let Some(dispatch) = dispatch {
+			dispatch.received(Some(outside), &embedding.vector).await?;
+		}
+		Ok(embedding)
+	}
+
+	/// Single-use send for Drive personal indexing (#1908). Consumes both the
+	/// prepared request and the single-use exception token without issuing or
+	/// borrowing an [`OutsideTx`].
+	pub async fn send_once_for_drive_index(
+		self,
+		token: DrivePersonalIndexSend,
+		dispatch: Option<&dyn EmbeddingDispatch>,
+	) -> Result<Embedding> {
+		if let Some(dispatch) = dispatch {
+			dispatch.begin(None).await?;
+		}
+		token.consume();
+		let raw = Self::send_raw(self.call, &self.config).await?;
+		let embedding = Self::decode_response(&self.config, raw)?;
+		if let Some(dispatch) = dispatch {
+			dispatch.received(None, &embedding.vector).await?;
+		}
+		Ok(embedding)
+	}
+
+	async fn send_raw(call: reqwest::RequestBuilder, config: &EmbeddingConfig) -> Result<Vec<u8>> {
+		let response = call.send().await.map_err(crate::keyless::send_error)?;
+		if !response.status().is_success() {
+			let status = response.status().as_u16();
+			let raw = crate::response::within(response, 16_384)
+				.await
+				.ok()
+				.and_then(|value| value.ok());
+			let body = raw
+				.as_deref()
+				.and_then(|raw| serde_json::from_slice::<Value>(raw).ok());
+			if config.provider_credential.is_some()
+				&& let Some(error) = crate::response::capability_failure(status, body.as_ref())
+			{
+				return Err(error);
+			}
+			use aidash_domain::semantic::Failure;
+			if embedding_model_missing(status, body.as_ref(), raw.as_deref()) {
+				return Err(Error::RemoteSemantic(Failure::EmbeddingModelNotFound));
+			}
+			return Err(Error::RemoteSemantic(match status {
+				408 | 429 | 500..=599 => Failure::Unavailable,
+				401..=403 => Failure::Configuration,
+				_ => Failure::ProviderContract,
+			}));
+		}
+		// A body whose transfer fails stays an `External` outage, like a failed
+		// send; a body over the bound or not the declared JSON breaks the contract.
+		crate::response::within(response, 1_048_576)
+			.await?
+			.map_err(|_| Error::RemoteSemantic(aidash_domain::semantic::Failure::ProviderContract))
+	}
+
+	fn decode_response(config: &EmbeddingConfig, body: Vec<u8>) -> Result<Embedding> {
+		#[derive(Deserialize)]
+		struct EmbeddingDatum {
+			index: usize,
+			embedding: Vec<f32>,
+		}
+		#[derive(Deserialize)]
+		struct Embeddings {
+			model: String,
+			data: Vec<EmbeddingDatum>,
+		}
+		let value: Value = serde_json::from_slice(&body).map_err(|_| {
+			Error::RemoteSemantic(aidash_domain::semantic::Failure::ProviderContract)
+		})?;
+		let prompt = value["usage"]["prompt_tokens"].as_u64();
+		let total = value["usage"]["total_tokens"].as_u64();
+		let tokens = prompt.filter(|count| *count > 0 && Some(*count) == total);
+		let output: Embeddings = serde_json::from_value(value).map_err(|_| {
+			Error::RemoteSemantic(aidash_domain::semantic::Failure::ProviderContract)
+		})?;
+		// OpenRouter can return Google's native name for this requested model.
+		let model_matches = output.model == config.model
+			|| (config.provider == "openrouter"
+				&& config.model == "google/gemini-embedding-2"
+				&& output.model == "gemini-embedding-2");
+		if !model_matches || output.data.len() != 1 || output.data[0].index != 0 {
+			return Err(Error::RemoteSemantic(
+				aidash_domain::semantic::Failure::ProviderContract,
+			));
+		}
+		let vector = output
+			.data
+			.into_iter()
+			.next()
+			.expect("validated length")
+			.embedding;
+		let magnitude: f64 = vector.iter().map(|x| f64::from(*x).powi(2)).sum();
+		if vector.len() != config.dimensions
+			|| vector.iter().any(|x| !x.is_finite())
+			|| !magnitude.is_finite()
+			|| magnitude <= 0.0
+		{
+			return Err(Error::RemoteSemantic(
+				aidash_domain::semantic::Failure::ProviderContract,
+			));
+		}
+		Ok(Embedding { vector, tokens })
+	}
+}
+
 pub async fn embed(
+	outside: &mut OutsideTx,
 	access: &dyn ProviderAccess,
 	context: &Context,
 	clients: &Clients,
@@ -72,6 +218,7 @@ pub async fn embed(
 	text: &str,
 ) -> Result<Embedding> {
 	embed_input(
+		outside,
 		access,
 		context,
 		clients,
@@ -82,33 +229,25 @@ pub async fn embed(
 }
 
 pub async fn embed_input(
+	outside: &mut OutsideTx,
 	access: &dyn ProviderAccess,
 	context: &Context,
 	clients: &Clients,
 	config: &EmbeddingConfig,
 	input: aidash_domain::semantic::EmbeddingInput<'_>,
 ) -> Result<Embedding> {
-	dispatch_input(access, context, clients, config, input, None).await
+	let prepared = prepare_embed_input(outside, access, context, clients, config, input).await?;
+	prepared.send(outside, None).await
 }
 
-async fn dispatch_input(
+pub async fn prepare_embed_input(
+	outside: &mut OutsideTx,
 	access: &dyn ProviderAccess,
 	context: &Context,
 	clients: &Clients,
 	config: &EmbeddingConfig,
 	input: aidash_domain::semantic::EmbeddingInput<'_>,
-	dispatch: Option<&dyn EmbeddingDispatch>,
-) -> Result<Embedding> {
-	#[derive(Deserialize)]
-	struct EmbeddingDatum {
-		index: usize,
-		embedding: Vec<f32>,
-	}
-	#[derive(Deserialize)]
-	struct Embeddings {
-		model: String,
-		data: Vec<EmbeddingDatum>,
-	}
+) -> Result<PreparedEmbedding> {
 	input.validate(config)?;
 	let request_input = match input {
 		aidash_domain::semantic::EmbeddingInput::Text(text) => json!(text),
@@ -140,10 +279,11 @@ async fn dispatch_input(
 		call: None,
 		hosts: vec![],
 	});
-	let context = crate::data_protection::context(access, &context).await?;
+	let context = crate::data_protection::context(outside, access, &context).await?;
 	if config.provider == "openrouter" {
 		let source = Source::configured(&config.provider_credential, &None);
 		let routes = crate::data_protection::zdr_routes(
+			outside,
 			access,
 			&context,
 			clients,
@@ -164,95 +304,31 @@ async fn dispatch_input(
 			body["provider"]["allow_fallbacks"] = json!(true);
 		}
 	}
-	let access = access
+	let resolved = access
 		.resolve(
+			outside,
 			&context,
 			&config.endpoint,
 			&Source::configured(&config.provider_credential, &None),
 		)
 		.await?;
 	let mut call = request(
-		clients.select(&access)?,
+		clients.select(&resolved)?,
 		reqwest::Method::POST,
-		&access.endpoint,
+		&resolved.endpoint,
 		"/embeddings",
 	)?
 	.json(&body);
-	if !access.bearer.expose_secret().is_empty() {
-		call = call.bearer_auth(access.bearer.expose_secret());
+	if !resolved.bearer.expose_secret().is_empty() {
+		call = call.bearer_auth(resolved.bearer.expose_secret());
 	}
-
-	if let Some(dispatch) = dispatch {
-		dispatch.begin().await?;
-	}
-	let response = call.send().await.map_err(crate::keyless::send_error)?;
-	if !response.status().is_success() {
-		let status = response.status().as_u16();
-		let raw = crate::response::within(response, 16_384)
-			.await
-			.ok()
-			.and_then(|value| value.ok());
-		let body = raw
-			.as_deref()
-			.and_then(|raw| serde_json::from_slice::<Value>(raw).ok());
-		if config.provider_credential.is_some()
-			&& let Some(error) = crate::response::capability_failure(status, body.as_ref())
-		{
-			return Err(error);
-		}
-		use aidash_domain::semantic::Failure;
-		if embedding_model_missing(status, body.as_ref(), raw.as_deref()) {
-			return Err(Error::RemoteSemantic(Failure::EmbeddingModelNotFound));
-		}
-		return Err(Error::RemoteSemantic(match status {
-			408 | 429 | 500..=599 => Failure::Unavailable,
-			401..=403 => Failure::Configuration,
-			_ => Failure::ProviderContract,
-		}));
-	}
-	// A body whose transfer fails stays an `External` outage, like a failed
-	// send; a body over the bound or not the declared JSON breaks the contract.
-	let body = crate::response::within(response, 1_048_576)
-		.await?
-		.map_err(|_| Error::RemoteSemantic(aidash_domain::semantic::Failure::ProviderContract))?;
-	let value: Value = serde_json::from_slice(&body)
-		.map_err(|_| Error::RemoteSemantic(aidash_domain::semantic::Failure::ProviderContract))?;
-	let prompt = value["usage"]["prompt_tokens"].as_u64();
-	let total = value["usage"]["total_tokens"].as_u64();
-	let tokens = prompt.filter(|count| *count > 0 && Some(*count) == total);
-	let output: Embeddings = serde_json::from_value(value)
-		.map_err(|_| Error::RemoteSemantic(aidash_domain::semantic::Failure::ProviderContract))?;
-	// OpenRouter can return Google's native name for this requested model.
-	let model_matches = output.model == config.model
-		|| (config.provider == "openrouter"
-			&& config.model == "google/gemini-embedding-2"
-			&& output.model == "gemini-embedding-2");
-	if !model_matches || output.data.len() != 1 || output.data[0].index != 0 {
-		return Err(Error::RemoteSemantic(
-			aidash_domain::semantic::Failure::ProviderContract,
-		));
-	}
-	let vector = output
-		.data
-		.into_iter()
-		.next()
-		.expect("validated length")
-		.embedding;
-	let magnitude: f64 = vector.iter().map(|x| f64::from(*x).powi(2)).sum();
-	if vector.len() != config.dimensions
-		|| vector.iter().any(|x| !x.is_finite())
-		|| !magnitude.is_finite()
-		|| magnitude <= 0.0
-	{
-		return Err(Error::RemoteSemantic(
-			aidash_domain::semantic::Failure::ProviderContract,
-		));
-	}
-	if let Some(dispatch) = dispatch {
-		dispatch.received(&vector).await?;
-	}
-	Ok(Embedding { vector, tokens })
+	Ok(PreparedEmbedding {
+		call,
+		config: config.clone(),
+		data_protection: context.data_protection,
+	})
 }
+
 #[derive(Clone)]
 pub struct SemanticClient {
 	pub dispatch: Option<Arc<dyn EmbeddingDispatch>>,
@@ -260,22 +336,36 @@ pub struct SemanticClient {
 	pub access: Arc<dyn ProviderAccess>,
 	pub context: Context,
 }
-#[async_trait]
-impl EmbeddingProvider for SemanticClient {
-	async fn embed(
+
+impl SemanticClient {
+	pub async fn prepare_embed(
 		&self,
+		outside: &mut OutsideTx,
 		config: &EmbeddingConfig,
 		input: aidash_domain::semantic::EmbeddingInput<'_>,
-	) -> Result<Embedding> {
-		dispatch_input(
+	) -> Result<PreparedEmbedding> {
+		prepare_embed_input(
+			outside,
 			self.access.as_ref(),
 			&self.context,
 			&self.clients,
 			config,
 			input,
-			self.dispatch.as_deref(),
 		)
 		.await
+	}
+}
+
+#[async_trait]
+impl EmbeddingProvider for SemanticClient {
+	async fn embed(
+		&self,
+		outside: &mut OutsideTx,
+		config: &EmbeddingConfig,
+		input: aidash_domain::semantic::EmbeddingInput<'_>,
+	) -> Result<Embedding> {
+		let prepared = self.prepare_embed(outside, config, input).await?;
+		prepared.send(outside, self.dispatch.as_deref()).await
 	}
 }
 

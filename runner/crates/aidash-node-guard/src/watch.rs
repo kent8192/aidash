@@ -1,6 +1,6 @@
 use super::*;
 use host::{Execution, Runsc};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 const TICK: Duration = Duration::from_millis(200);
 const CLEANUP_BATCH_LIMIT: usize = 64;
@@ -219,7 +219,8 @@ fn retry_one(
 	let row = match load(path) {
 		Ok(row) => row,
 		Err(e) if e.is_not_found() => return Ok(()),
-		Err(GuardError::Json(e)) => {
+		// The reader wraps a failed read in a JSON error; only bad content is corrupt.
+		Err(GuardError::Json(e)) if !e.is_io() => {
 			return Err(CleanupFailure::Corrupt(format!(
 				"malformed cleanup JSON: {e}"
 			)));
@@ -342,6 +343,14 @@ fn quarantine(path: &Path) -> Result<()> {
 		dest = dir.join(format!("{stamp}-{base}"));
 	}
 	fs::rename(path, &dest)?;
+	// Retention counts from the quarantine, not from when the entry was queued.
+	if let Err(err) = File::options()
+		.write(true)
+		.open(&dest)
+		.and_then(|f| f.set_modified(SystemTime::now()))
+	{
+		eprintln!("quarantined entry keeps its old age: {err}");
+	}
 	sync_dir(&queue())?;
 	prune_quarantine(QUARANTINE_MAX_ENTRIES, tombstone_retention())
 }
@@ -353,6 +362,32 @@ struct RetryState {
 	last_err: Option<String>,
 }
 
+/// The entries to try now, longest due first. A new entry is due when it is
+/// first seen, and a failed one when its backoff ends, so neither a stream of
+/// new entries nor a pile of failing ones can hold the other back.
+fn due_entries(
+	states: &mut HashMap<PathBuf, RetryState>,
+	paths: Vec<PathBuf>,
+	now: Instant,
+) -> Vec<PathBuf> {
+	let present: HashSet<PathBuf> = paths.into_iter().collect();
+	states.retain(|path, _| present.contains(path));
+	for path in present {
+		states.entry(path).or_insert(RetryState {
+			attempts: 0,
+			next_at: now,
+			last_err: None,
+		});
+	}
+	let mut due: Vec<_> = states
+		.iter()
+		.filter(|(_, state)| state.next_at <= now)
+		.map(|(path, state)| (state.next_at, path.clone()))
+		.collect();
+	due.sort();
+	due.into_iter().map(|(_, path)| path).collect()
+}
+
 fn backoff_duration(attempts: u32) -> Duration {
 	let shift = attempts.saturating_sub(1).min(8);
 	TICK.saturating_mul(1u32 << shift).min(CLEANUP_BACKOFF_MAX)
@@ -362,27 +397,10 @@ fn drain_cleanup_batch(states: &mut HashMap<PathBuf, RetryState>, now_instant: I
 	let Ok(paths) = records(&queue()) else {
 		return false;
 	};
-	let present: HashSet<&PathBuf> = paths.iter().collect();
-	states.retain(|k, _| present.contains(k));
-	if paths.is_empty() {
-		return false;
-	}
-	let mut due: Vec<(bool, Instant, PathBuf)> = Vec::new();
-	for path in paths {
-		match states.get(&path) {
-			None => due.push((false, now_instant, path)),
-			Some(state) if state.next_at <= now_instant => due.push((true, state.next_at, path)),
-			Some(_) => {}
-		}
-	}
-	if due.is_empty() {
-		return false;
-	}
-	// Fresh entries (false < true) always run ahead of retrying entries.
-	due.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+	let due = due_entries(states, paths, now_instant);
 	let started = Instant::now();
 	let mut inventory: Option<HashSet<String>> = None;
-	for (processed, (_, _, path)) in due.into_iter().enumerate() {
+	for (processed, path) in due.into_iter().enumerate() {
 		if processed >= CLEANUP_BATCH_LIMIT || started.elapsed() >= CLEANUP_BATCH_BUDGET {
 			return true;
 		}
@@ -476,7 +494,8 @@ fn sweep_gc() -> Result<()> {
 		let Some(current) = optional(load(&path))? else {
 			continue;
 		};
-		if current["terminated"] != true {
+		// Until the cleanup is handed off, the tombstone is its only record.
+		if !is_settled(&current) {
 			continue;
 		}
 		if let Some(cid) = current["container_id"].as_str()
@@ -641,6 +660,35 @@ mod tests {
 		assert_eq!(backoff_duration(8), Duration::from_millis(25_600));
 		assert_eq!(backoff_duration(9), CLEANUP_BACKOFF_MAX);
 		assert_eq!(backoff_duration(100), CLEANUP_BACKOFF_MAX);
+	}
+
+	#[test]
+	fn due_retries_and_new_entries_take_turns_by_age() {
+		let start = Instant::now();
+		let path = |name: &str| PathBuf::from(format!("/q/{name}.json"));
+		let mut states = HashMap::new();
+		let mut queued = vec![path("z-old")];
+		assert_eq!(
+			due_entries(&mut states, queued.clone(), start),
+			[path("z-old")]
+		);
+		let retry = states.get_mut(&path("z-old")).unwrap();
+		retry.attempts = 1;
+		retry.next_at = start + TICK;
+		// A failed entry waits out its backoff while a new one runs.
+		queued.push(path("b-new"));
+		assert_eq!(
+			due_entries(&mut states, queued.clone(), start + TICK / 2),
+			[path("b-new")]
+		);
+		// More new entries than a batch holds arrive after the backoff ended.
+		queued.extend((0..=CLEANUP_BATCH_LIMIT).map(|n| path(&format!("a-{n:03}"))));
+		let due = due_entries(&mut states, queued.clone(), start + TICK * 2);
+		assert_eq!(due.len(), queued.len());
+		assert_eq!(due[..2], [path("b-new"), path("z-old")]);
+		// An entry that left the queue is forgotten.
+		assert_eq!(due_entries(&mut states, vec![], start + TICK * 2).len(), 0);
+		assert!(states.is_empty());
 	}
 
 	#[test]

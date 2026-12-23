@@ -328,6 +328,33 @@ echo '{json.dumps(info)}'
                 _, stderr = watcher.communicate(timeout=5)
                 self.assertEqual(stderr, b'')
 
+    def test_watch_gc_keeps_an_expired_tombstone_whose_cleanup_was_never_queued(self):
+        self.state.parent.mkdir(parents=True)
+        # A file in the queue directory's place makes every handoff fail.
+        (self.state.parent / 'runtime-cleanup').write_text('')
+        self.state.write_text(json.dumps(dict(
+            self.record, terminated=True, terminated_at=time.time() - 3600,
+            native_cleanup_root=str(self.root), native_cleanup_namespace='aidash-sandbox',
+        )))
+        swept = self.state.parent / f'{uuid.uuid4()}.json'
+        swept.write_text(json.dumps(dict(
+            self.record, area_id=swept.stem, container_id='d' * 64, terminated=True,
+            terminated_at=time.time() - 3600, native_cleanup_root=str(self.root),
+            native_cleanup_namespace='other-sandbox',
+        )))
+        os.environ['AIDASH_GUARD_TOMBSTONE_RETENTION_SECONDS'] = '60'
+        with subprocess.Popen([BINARY, 'watch'], stderr=subprocess.DEVNULL) as watcher:
+            try:
+                for _ in range(100):
+                    if not swept.exists():
+                        break
+                    time.sleep(.05)
+                self.assertFalse(swept.exists())
+                self.assertTrue(self.state.exists())
+            finally:
+                watcher.kill()
+                watcher.wait()
+
     def test_watch_gc_prunes_expired_tombstones_and_bounds_quarantine(self):
         self.state.parent.mkdir(parents=True)
         queue = self.state.parent / 'runtime-cleanup'

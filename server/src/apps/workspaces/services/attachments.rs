@@ -165,7 +165,7 @@ pub(crate) enum UploadStep {
 /// the version and is the only code that can adopt a result.
 pub(crate) struct PngRead {
 	input: PngInput,
-	committed: oneshot::Sender<()>,
+	committed: std::sync::mpsc::Sender<()>,
 	decoder: Decoder<Measurements>,
 }
 
@@ -189,7 +189,7 @@ struct PngAuthority {
 }
 
 impl PngAuthority {
-	fn current(lease: &mut Lease, thread: Uuid) -> Option<Self> {
+	fn current(lease: &mut Lease<'_>, thread: Uuid) -> Option<Self> {
 		let access = lease.access_mut();
 		let identity = &access.identity;
 		let owner = access.tx.thread_owner(thread, true)?;
@@ -226,15 +226,22 @@ pub(crate) struct DecodedPng {
 impl PngRead {
 	/// Start the worker under the read lease so that no queued job can be
 	/// admitted under retired authority. Dropping the sender cancels the
-	/// handoff, including on a failed or uncertain read commit.
+	/// handoff, including on a failed or uncertain read commit. A read whose
+	/// settlement stalls frees the decoder slot at the decode deadline.
 	async fn start(input: PngInput, bytes: Vec<u8>) -> Result<Self> {
+		Self::start_within(input, bytes, DECODE_DEADLINE).await
+	}
+
+	async fn start_within(input: PngInput, bytes: Vec<u8>, settle: Duration) -> Result<Self> {
 		if crate::capabilities::objects::digest(&bytes) != input.file.digest {
 			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 		}
 		let validate = validate_upload("image/png".into(), bytes);
-		let (committed, released) = oneshot::channel();
+		let (committed, released) = std::sync::mpsc::channel();
 		let decoder = Decoder::start(decoder_slots(), move || {
-			released.blocking_recv().map_err(|_| Refusal::Undecodable)?;
+			released
+				.recv_timeout(settle)
+				.map_err(|_| Refusal::Undecodable)?;
 			validate()
 		})
 		.await?;
@@ -245,17 +252,15 @@ impl PngRead {
 		})
 	}
 
-	pub(crate) async fn measure(self, lease: Lease) -> Result<DecodedPng> {
+	pub(crate) async fn measure(self) -> Result<DecodedPng> {
 		let deadline = self.decoder.started_at + DECODE_DEADLINE;
-		tokio::time::timeout_at(deadline, lease.finish(Ok(())))
-			.await
-			.map_err(|_| Error::MediaDecodeTimeout)??;
 		if tokio::time::Instant::now() >= deadline {
 			return Err(Error::MediaDecodeTimeout);
 		}
+		// The worker stops waiting for this only at its own deadline.
 		self.committed
 			.send(())
-			.map_err(|_| Error::Internal("media decoder stopped".into()))?;
+			.map_err(|_| Error::MediaDecodeTimeout)?;
 		// Even a format refusal is private until the second check.
 		let result = self.decoder.finish(DECODE_DEADLINE).await;
 		if tokio::time::Instant::now() >= deadline {
@@ -272,7 +277,7 @@ impl DecodedPng {
 	pub(crate) async fn attach(
 		self,
 		store: &Store,
-		lease: &mut Lease,
+		lease: &mut Lease<'_>,
 		thread: Uuid,
 		input: &super::ChannelAttachmentFromUpload,
 	) -> Result<ChannelAttachment> {
@@ -304,7 +309,7 @@ impl DecodedPng {
 /// decode. Taking the same upload again answers with the same attachment.
 pub(crate) async fn from_upload(
 	store: &Store,
-	lease: &mut Lease,
+	lease: &mut Lease<'_>,
 	mut source: Option<&mut crate::authorization::access::Access>,
 	thread: Uuid,
 	input: &super::ChannelAttachmentFromUpload,
@@ -314,7 +319,7 @@ pub(crate) async fn from_upload(
 	use aidash_application::threads::channels::replayed;
 	crate::apps::workspaces::repositories::conducted::require_open(lease.tx(), thread).await?;
 	let owner = source.as_deref_mut().unwrap_or_else(|| lease.access_mut());
-	let mut file = uploads::uploaded(store, owner, input.upload_id).await?;
+	let mut file = uploads::uploaded_row(owner, input.upload_id).await?;
 	let claim = serde_json::json!({"thread_id": thread});
 	let principal = lease.principal();
 	if let Some(previous) = &file.claim {
@@ -361,7 +366,7 @@ pub(crate) async fn from_upload(
 
 async fn publish_upload(
 	store: &Store,
-	lease: &mut Lease,
+	lease: &mut Lease<'_>,
 	source: Option<&mut crate::authorization::access::Access>,
 	thread: Uuid,
 	input: &super::ChannelAttachmentFromUpload,
@@ -372,12 +377,16 @@ async fn publish_upload(
 		AttachmentUpload, MediaMeasurements, upload_stored,
 	};
 	let (object_id, digest) = if source.is_some() || file.claim.is_some() {
-		if let Some(home) = source
-			&& file.claim.is_none()
-		{
-			uploads::claim_attachment(home, file, thread).await?;
-		}
-		let id = uploads::receive_attachment(store, lease.access_mut(), file).await?;
+		let shared = match source {
+			Some(home) => {
+				if file.claim.is_none() {
+					uploads::claim_attachment(home, file, thread).await?;
+				}
+				Some(uploads::shared_generation(home, &file.digest).await?)
+			}
+			None => None,
+		};
+		let id = uploads::receive_attachment(store, lease.access_mut(), file, shared).await?;
 		(id, file.digest.clone())
 	} else {
 		uploads::adopt(
@@ -414,7 +423,7 @@ async fn publish_upload(
 
 async fn read_upload(
 	store: &Store,
-	lease: &mut Lease,
+	lease: &mut Lease<'_>,
 	file: &aidash_application::ports::uploads::UploadedFile,
 ) -> Result<Vec<u8>> {
 	use tokio::io::AsyncReadExt as _;
@@ -444,7 +453,7 @@ async fn read_upload(
 #[allow(clippy::too_many_arguments)] // the call's identity and the staged file
 pub(crate) async fn attach_file_for_run(
 	store: &Store,
-	lease: &mut Lease,
+	lease: &mut Lease<'_>,
 	thread: Uuid,
 	input: ChannelAttachmentUploadQuery,
 	staged: &std::path::Path,
@@ -514,7 +523,7 @@ pub(crate) fn measured(media_type: &str, size: u64) -> bool {
 /// Attach bytes already stored as an object, measuring media that was kept.
 pub(crate) async fn attach_stored(
 	store: &Store,
-	lease: &mut Lease,
+	lease: &mut Lease<'_>,
 	thread: Uuid,
 	input: ChannelAttachmentUploadQuery,
 	stored: StoredAttachment,
@@ -556,7 +565,7 @@ pub(crate) async fn attach_stored(
 /// Replace an image's Image Description as the person who posted it (#622).
 pub(crate) async fn describe(
 	store: &Store,
-	lease: &mut Lease,
+	lease: &mut Lease<'_>,
 	thread: Uuid,
 	attachment: Uuid,
 	description: &str,
@@ -578,7 +587,7 @@ pub(crate) enum Download {
 
 pub(crate) async fn download(
 	store: &Store,
-	lease: &mut Lease,
+	lease: &mut Lease<'_>,
 	thread: Uuid,
 	id: Uuid,
 ) -> Result<(ChannelAttachment, Download)> {
@@ -651,6 +660,22 @@ mod tests {
 			.unwrap();
 		drop(job.committed);
 		assert_eq!(job.decoder.worker.await.unwrap(), Err(Refusal::Undecodable));
+
+		// A read whose settlement stalls frees the decoder slot at its limit.
+		let stalled = DECODE_PAUSE
+			.scope(
+				std::cell::Cell::new(Some(Box::new(|| {
+					panic!("a stalled read reached validation")
+				}))),
+				PngRead::start_within(input(), bytes.to_vec(), Duration::from_millis(1)),
+			)
+			.await
+			.unwrap();
+		let PngRead {
+			committed, decoder, ..
+		} = stalled;
+		assert_eq!(decoder.worker.await.unwrap(), Err(Refusal::Undecodable));
+		assert!(committed.send(()).is_err());
 	}
 
 	#[tokio::test(start_paused = true)]

@@ -198,6 +198,19 @@ pub struct Context {
 	/// has never been sent. Such an append cannot exempt an earlier prefix.
 	#[serde(default, skip_serializing_if = "is_zero_u32")]
 	pub intake_compactions: u32,
+	/// Counts authorization- or confidentiality-driven rewrites of sent text
+	/// history (such as revoked summary restoration, withheld reasoning, or
+	/// changed `MemoryRecall` hydration). Advanced only when model-visible
+	/// history actually changes so ADR 0203 `CacheProbe` records
+	/// `Cause::Authorization` instead of `Cause::UnexpectedHistory`.
+	#[serde(default, skip_serializing_if = "is_zero_u64")]
+	pub authorization_rewrites: u64,
+	/// Canonical SHA-256 digests of the last hydrated `MemoryRecall` payload
+	/// sent per Context Journal sequence. Stores no memory text; detects when
+	/// rehydration changes bytes after `content` is skipped on persistence
+	/// (#852, #2024).
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub memory_recall_digests: BTreeMap<u64, String>,
 	// Execution proof stays out of provider context and survives Jev history
 	// compaction, which may remove the tool events that established it.
 	pub message_read_coverage: BTreeMap<uuid::Uuid, MessageReadCoverage>,
@@ -226,6 +239,14 @@ pub struct Context {
 	pub completion_attempt: u32,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub goal_resume_message: Option<uuid::Uuid>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub goal_resume_settlement: Option<uuid::Uuid>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub goal_resume_operation: Option<uuid::Uuid>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	/// What this Node froze about the current attempt before it told the Home.
+	/// Only the row's value counts; a worker may hold an older one.
+	pub final_settlement: Option<Box<crate::federation::execution::settlement::FrozenSettlement>>,
 	/// The plugin tools the Run pinned at its first step (ADR 0073). `None` means not pinned yet;
 	/// a Run without Agent Plugins never sets it.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -237,6 +258,14 @@ pub struct Context {
 	pub standing_instructions: Option<crate::standing_instructions::StandingInstructions>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub role_prompt: Option<crate::role_prompts::Pinned>,
+	/// Pinned target for a direct External Agent seat Run (ADR 0252).
+	/// `None` means `RunTarget::InternalAgent`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub external_agent_seat: Option<crate::external_agent::ExternalAgentSnapshot>,
+	/// Caller requested share-intended start mode, omitting Personal L0 so the
+	/// Run carries no Personal read dependencies (ADR 0217).
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub share_intended: bool,
 }
 
 /// Stored contexts written before the Context Journal carry bare history
@@ -308,6 +337,10 @@ struct StoredContext {
 	compactions: u32,
 	#[serde(default)]
 	intake_compactions: u32,
+	#[serde(default)]
+	authorization_rewrites: u64,
+	#[serde(default)]
+	memory_recall_digests: BTreeMap<u64, String>,
 	message_read_coverage: BTreeMap<uuid::Uuid, MessageReadCoverage>,
 	message_inference_coverage: BTreeMap<uuid::Uuid, MessageReadCoverage>,
 	#[serde(default)]
@@ -327,11 +360,21 @@ struct StoredContext {
 	#[serde(default)]
 	goal_resume_message: Option<uuid::Uuid>,
 	#[serde(default)]
+	goal_resume_settlement: Option<uuid::Uuid>,
+	#[serde(default)]
+	goal_resume_operation: Option<uuid::Uuid>,
+	#[serde(default)]
+	final_settlement: Option<Box<crate::federation::execution::settlement::FrozenSettlement>>,
+	#[serde(default)]
 	plugin_tools: Option<crate::agent_plugin::PluginTools>,
 	#[serde(default)]
 	standing_instructions: Option<crate::standing_instructions::StandingInstructions>,
 	#[serde(default)]
 	role_prompt: Option<crate::role_prompts::Pinned>,
+	#[serde(default)]
+	external_agent_seat: Option<crate::external_agent::ExternalAgentSnapshot>,
+	#[serde(default)]
+	share_intended: bool,
 }
 
 #[derive(Deserialize)]
@@ -462,6 +505,8 @@ impl<'de> Deserialize<'de> for Context {
 			usage: stored.usage,
 			compactions: stored.compactions,
 			intake_compactions: stored.intake_compactions,
+			authorization_rewrites: stored.authorization_rewrites,
+			memory_recall_digests: stored.memory_recall_digests,
 			message_read_coverage: stored.message_read_coverage,
 			message_inference_coverage: stored.message_inference_coverage,
 			exposure: stored.exposure,
@@ -472,9 +517,14 @@ impl<'de> Deserialize<'de> for Context {
 			final_completion: stored.final_completion,
 			completion_attempt: stored.completion_attempt,
 			goal_resume_message: stored.goal_resume_message,
+			goal_resume_settlement: stored.goal_resume_settlement,
+			goal_resume_operation: stored.goal_resume_operation,
+			final_settlement: stored.final_settlement,
 			plugin_tools: stored.plugin_tools,
 			standing_instructions: stored.standing_instructions,
 			role_prompt: stored.role_prompt,
+			external_agent_seat: stored.external_agent_seat,
+			share_intended: stored.share_intended,
 		})
 	}
 }
@@ -482,6 +532,12 @@ impl<'de> Deserialize<'de> for Context {
 impl Context {
 	pub fn prefix_rewrites(&self) -> u64 {
 		u64::from(self.compactions.saturating_sub(self.intake_compactions))
+	}
+
+	/// Record an authorization- or confidentiality-driven rewrite of sent text
+	/// history so ADR 0203 `CacheProbe` classifies it as `Cause::Authorization`.
+	pub fn record_authorization_rewrite(&mut self) {
+		self.authorization_rewrites = self.authorization_rewrites.saturating_add(1);
 	}
 
 	/// Install a new Run's immutable rendering policy with its capabilities.
@@ -496,6 +552,29 @@ impl Context {
 		};
 		context.install_binding(snapshot);
 		context
+	}
+
+	/// Install a new direct External Agent seat Run without an internal
+	/// `BindingSnapshot` or Aidash model (ADR 0252).
+	pub fn admitted_external_agent(
+		seat: crate::external_agent::ExternalAgentSnapshot,
+		standing: crate::standing_instructions::StandingInstructions,
+	) -> Self {
+		Self {
+			standing_instructions: Some(standing).filter(|standing| !standing.is_empty()),
+			external_agent_seat: Some(seat),
+			..Default::default()
+		}
+	}
+
+	/// Returns the pinned External Agent seat snapshot when this Run targets one.
+	pub fn external_agent_seat(&self) -> Option<&crate::external_agent::ExternalAgentSnapshot> {
+		self.external_agent_seat.as_ref()
+	}
+
+	/// Whether this Run executes directly as an External Agent seat over ACP.
+	pub fn is_external_agent_seat(&self) -> bool {
+		self.external_agent_seat.is_some()
 	}
 
 	pub(crate) fn install_binding(&mut self, snapshot: crate::registry::bindings::BindingSnapshot) {
@@ -552,21 +631,32 @@ impl Context {
 			})
 			.map(|entry| entry.seq)
 			.min();
+		let mut changed = false;
 		if let Some(seq) = earliest {
-			self.reasoning_withheld_from_seq = Some(
+			let updated = Some(
 				self.reasoning_withheld_from_seq
 					.map_or(seq, |kept| kept.min(seq)),
 			);
-		}
-		let Some(from) = self.reasoning_withheld_from_seq else {
-			return;
-		};
-		for entry in self.history.iter_mut().filter(|entry| entry.seq >= from) {
-			if let ContextEvent::Assistant { reasoning, .. } = &mut entry.event
-				&& let Some(recorded) = reasoning.as_ref()
-			{
-				*reasoning = recorded.withheld();
+			if updated != self.reasoning_withheld_from_seq {
+				self.reasoning_withheld_from_seq = updated;
+				changed = true;
 			}
+		}
+		if let Some(from) = self.reasoning_withheld_from_seq {
+			for entry in self.history.iter_mut().filter(|entry| entry.seq >= from) {
+				if let ContextEvent::Assistant { reasoning, .. } = &mut entry.event
+					&& let Some(recorded) = reasoning.as_ref()
+				{
+					let withheld = recorded.withheld();
+					if withheld != *reasoning {
+						*reasoning = withheld;
+						changed = true;
+					}
+				}
+			}
+		}
+		if changed {
+			self.record_authorization_rewrite();
 		}
 	}
 
@@ -612,6 +702,7 @@ impl Context {
 		isolated.legacy_summary.clear();
 		isolated.execution_summary = None;
 		isolated.revoked_summary_dependencies = None;
+		isolated.memory_recall_digests.clear();
 		isolated.run_message_summary.clear();
 		isolated.run_message_summary_seq = 0;
 		isolated.history =
@@ -1134,6 +1225,10 @@ pub enum ContextEvent {
 	/// Bounded cross-Run memory recalled from the Task at Run start.
 	MemoryRecall {
 		sources: Vec<crate::memory::Evidence>,
+		/// Delivered L0 Memory Index references (without bodies) for live
+		/// hydration and Read Recheck fidelity (ADR 0217/0218).
+		#[serde(default, skip_serializing_if = "Vec::is_empty")]
+		documents: Vec<crate::memory::l0::DeliveredDocument>,
 		/// Hydrated only for a provider request; never persisted in the Journal.
 		#[serde(skip)]
 		#[schemars(skip)]
@@ -1433,6 +1528,10 @@ fn is_zero_u32(value: &u32) -> bool {
 	*value == 0
 }
 
+fn is_zero_u64(value: &u64) -> bool {
+	*value == 0
+}
+
 #[cfg(test)]
 mod memory_recall_legacy_tests {
 	use super::ContextEvent;
@@ -1454,8 +1553,104 @@ mod memory_recall_legacy_tests {
 		// Assert
 		assert!(matches!(event, ContextEvent::MemoryRecall { .. }));
 		assert_eq!(written, json!({"kind":"memory_recall","sources":[]}));
-		let schema = serde_json::to_string(&schemars::schema_for!(ContextEvent)).unwrap();
-		assert!(!schema.contains("unavailable"));
+		let schema = json!(schemars::schema_for!(ContextEvent));
+		let recall = schema["oneOf"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|variant| &variant["properties"])
+			.find(|fields| fields["kind"]["const"] == "memory_recall")
+			.unwrap();
+		assert!(recall["sources"].is_object());
+		assert!(recall["unavailable"].is_null());
+	}
+
+	#[rstest]
+	fn authorization_rewrite_fields_default_omitted_and_roundtrip() {
+		use super::Context;
+		let default = Context::default();
+		let encoded = serde_json::to_value(&default).unwrap();
+		assert!(encoded.get("authorization_rewrites").is_none());
+		assert!(encoded.get("memory_recall_digests").is_none());
+		let decoded: Context = serde_json::from_value(encoded).unwrap();
+		assert_eq!(decoded.authorization_rewrites, 0);
+		assert!(decoded.memory_recall_digests.is_empty());
+
+		let mut changed = default;
+		changed.record_authorization_rewrite();
+		changed.memory_recall_digests.insert(1, "sha256:abc".into());
+		let stored = serde_json::to_value(&changed).unwrap();
+		assert_eq!(stored["authorization_rewrites"], json!(1));
+		assert_eq!(stored["memory_recall_digests"], json!({"1": "sha256:abc"}));
+		let roundtripped: Context = serde_json::from_value(stored).unwrap();
+		assert_eq!(roundtripped.authorization_rewrites, 1);
+		assert_eq!(
+			roundtripped
+				.memory_recall_digests
+				.get(&1)
+				.map(String::as_str),
+			Some("sha256:abc")
+		);
+	}
+
+	#[rstest]
+	fn withhold_reasoning_advances_counter_only_when_state_changes() {
+		use super::{Context, ContextEvent};
+		use crate::provider::{
+			ToolCall,
+			reasoning::{ChatTextField, Reasoning},
+		};
+		let call = |id: &str| ToolCall {
+			id: id.into(),
+			name: "workspace_read".into(),
+			arguments: json!({"id": id}),
+		};
+		let mut context = Context::default();
+		context.push(ContextEvent::Assistant {
+			provider_activity: vec![],
+			epoch: 1,
+			text: String::new(),
+			calls: vec!["a".into()],
+			reasoning: Some(Reasoning::ChatText {
+				field: ChatTextField::ReasoningContent,
+				text: "before".into(),
+			}),
+		});
+		context.push(ContextEvent::tool(call("a"), json!({"ok": true})));
+		context.withhold_reasoning_after_withheld_results();
+		assert_eq!(context.authorization_rewrites, 0);
+
+		context.history[1].event = ContextEvent::tool(call("a"), ContextEvent::revoked_result("a"));
+		context.push(ContextEvent::Assistant {
+			provider_activity: vec![],
+			epoch: 2,
+			text: String::new(),
+			calls: vec!["b".into()],
+			reasoning: Some(Reasoning::ChatText {
+				field: ChatTextField::ReasoningContent,
+				text: "secret".into(),
+			}),
+		});
+		context.withhold_reasoning_after_withheld_results();
+		assert_eq!(context.authorization_rewrites, 1);
+		context.withhold_reasoning_after_withheld_results();
+		assert_eq!(context.authorization_rewrites, 1);
+
+		// A newly added turn with reasoning after the withheld mark also advances once.
+		context.push(ContextEvent::Assistant {
+			provider_activity: vec![],
+			epoch: 3,
+			text: String::new(),
+			calls: vec!["c".into()],
+			reasoning: Some(Reasoning::ChatText {
+				field: ChatTextField::ReasoningContent,
+				text: "later secret".into(),
+			}),
+		});
+		context.withhold_reasoning_after_withheld_results();
+		assert_eq!(context.authorization_rewrites, 2);
+		context.withhold_reasoning_after_withheld_results();
+		assert_eq!(context.authorization_rewrites, 2);
 	}
 }
 
@@ -1598,6 +1793,7 @@ mod independent_reading_tests {
 				id: Uuid::nil(),
 				revision: 1,
 			}],
+			documents: vec![],
 			content: Some(json!({"facts": ["peer transcription"]})),
 			legacy_unavailable: Default::default(),
 		});

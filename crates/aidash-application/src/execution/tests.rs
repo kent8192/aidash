@@ -125,6 +125,62 @@ fn durable_media_observations_keep_recent_text_within_the_request_budget() {
 	assert_eq!(json!(context.history[0].event)["result"], "keep");
 }
 
+#[test]
+fn pinned_native_media_observations_preserve_history_prefix_without_eviction() {
+	use aidash_domain::projection::{
+		ProjectionVersion,
+		rollout::{Features, Pin},
+	};
+	let mut context = aidash_domain::context::Context {
+		native_revision: ProjectionVersion::NativeV5,
+		cache_pin: Some(Pin {
+			features: Features {
+				rendering: true,
+				..Default::default()
+			},
+			task_state: false,
+			salt_version: 1,
+		}),
+		..Default::default()
+	};
+	context.push(aidash_domain::context::ContextEvent::tool(
+		aidash_domain::provider::ToolCall {
+			id: "keep".into(),
+			name: "read".into(),
+			arguments: json!({}),
+		},
+		json!("keep"),
+	));
+	let budget = super::media_observation_budget(&pending(json!({"request_window":8192})));
+	assert_eq!(budget, 512);
+	for seq in 1..=20 {
+		let prior_len = context.history.len();
+		let prior = serde_json::to_vec(&context.history).unwrap();
+		super::record_media_observation(&mut context, &"あ\\\"".repeat(1000), Some(seq), budget);
+		assert_eq!(context.history.len(), prior_len + 1);
+		assert_eq!(
+			serde_json::to_vec(&context.history[..prior_len]).unwrap(),
+			prior
+		);
+		assert!(context.history.last().unwrap().event.encoded_len() <= budget);
+	}
+	let observations: Vec<_> = context
+		.events()
+		.filter(|event| matches!(event, ContextEvent::ModelMediaObservation { .. }))
+		.collect();
+	assert_eq!(observations.len(), 20);
+	assert!(
+		observations
+			.iter()
+			.map(|event| event.to_string().len())
+			.sum::<usize>()
+			> budget
+	);
+	assert_eq!(json!(observations.last().unwrap())["through_seq"], 20);
+	assert_eq!(json!(observations.last().unwrap())["truncated"], true);
+	assert_eq!(json!(context.history[0].event)["result"], "keep");
+}
+
 #[rstest::rstest]
 
 fn selected_and_human_media_go_together_without_a_count_cap() {
@@ -758,7 +814,7 @@ fn prepared_result_views_share_fences_and_deferral() {
 				"execution.observation_deferred",
 			),
 		};
-		assert_eq!(event, expected_event);
+		assert_eq!(event.as_str(), expected_event);
 		assert_eq!(deferred.unwrap().call, call);
 	}
 }
@@ -894,55 +950,94 @@ fn referenced_run_message_requires_every_record_chunk() {
 
 #[rstest::rstest]
 fn declared_continuations_keep_approval_precedence() {
+	use aidash_domain::{BoundedWaitSeconds, ToolContinuation, WaitReceipt};
 	let human = aidash_domain::tool::builtin_contract("human_request").unwrap();
 	let wait = aidash_domain::tool::builtin_contract("workspace_wait").unwrap();
 	let approval = uuid::Uuid::from_u128(17);
 	let request = uuid::Uuid::from_u128(18);
-	assert!(
-		matches!(super::FrameworkResult::decode(&human, &serde_json::json!({"human_request_id":request}), &serde_json::json!({})).unwrap(), super::FrameworkResult::Human(id) if id == request)
+	let decode = |contract, output: serde_json::Value| {
+		super::decode_continuation(
+			contract,
+			&output,
+			&serde_json::json!({}),
+			WaitReceipt::TaskWait,
+		)
+	};
+	assert_eq!(
+		decode(&human, serde_json::json!({"human_request_id":request})).unwrap(),
+		ToolContinuation::AwaitHuman {
+			request_id: request
+		}
 	);
-	assert!(matches!(
-		super::FrameworkResult::decode(
-			&wait,
-			&serde_json::json!({"wait_seconds":7}),
-			&serde_json::json!({})
+	assert_eq!(
+		decode(&wait, serde_json::json!({"wait_seconds":7})).unwrap(),
+		ToolContinuation::AwaitTaskWait {
+			duration: BoundedWaitSeconds::try_new(7).unwrap()
+		}
+	);
+	for contract in [&human, &wait] {
+		assert_eq!(
+			decode(contract, serde_json::json!({"status":"approval_required", "approval_id":approval, "human_request_id":request, "wait_seconds":7})).unwrap(),
+			ToolContinuation::AwaitApproval { approval_id: approval }
+		);
+		assert!(decode(contract, serde_json::json!({"status":"approval_required"})).is_err());
+	}
+}
+
+/// ADR 0240 defects #7 and #8: a team receipt that continues never becomes a
+/// 300 or 3600 second Task Wait, whatever its legacy `wait_seconds` says.
+#[rstest::rstest]
+#[case::more_held_work_override(serde_json::json!({"team_wait":false,"wait_seconds":3600,"status":"returned"}))]
+#[case::incomplete_reading_zero(serde_json::json!({"team_wait":false,"wait_seconds":0}))]
+#[case::incomplete_reading(serde_json::json!({"status":"more_pages"}))]
+#[case::typed_more_held_work(aidash_domain::ToolOutcome::WorkReturn(aidash_domain::WorkReturnOutcome::MoreHeldWork).receipt())]
+#[case::typed_more_pages(aidash_domain::ToolOutcome::IndependentReading(aidash_domain::media::IndependentReadingReceipt::MorePages).receipt())]
+fn continuing_team_receipts_never_become_a_task_wait(#[case] output: serde_json::Value) {
+	use aidash_domain::{ToolContinuation, WaitReceipt};
+	let work_return = aidash_domain::tool::builtin_contract("work_return").unwrap();
+	assert_eq!(
+		work_return.behavior.continuation,
+		aidash_domain::tool::Continuation::Wait
+	);
+	assert_eq!(
+		super::decode_continuation(
+			&work_return,
+			&output,
+			&serde_json::json!({}),
+			WaitReceipt::for_call(false, "work_return"),
 		)
 		.unwrap(),
-		super::FrameworkResult::Wait(7)
-	));
-	for contract in [&human, &wait] {
-		assert!(
-			matches!(super::FrameworkResult::decode(contract, &serde_json::json!({"status":"approval_required", "approval_id":approval, "human_request_id":request, "wait_seconds":7}), &serde_json::json!({})).unwrap(), super::FrameworkResult::Approval(id) if id == approval)
-		);
-		assert!(
-			super::FrameworkResult::decode(
-				contract,
-				&serde_json::json!({"status":"approval_required"}),
-				&serde_json::json!({})
-			)
-			.is_err()
-		);
-	}
+		ToolContinuation::Continue,
+		"{output}"
+	);
 }
 
 #[test]
 fn running_commands_suspend_but_completed_or_opted_out_commands_return() {
+	use aidash_domain::{BoundedWaitSeconds, ToolContinuation, WaitReceipt};
 	let contract = aidash_domain::tool::builtin_contract("shell_poll").unwrap();
 	let operation = uuid::Uuid::from_u128(19);
+	let decode = |output: &serde_json::Value, input: &serde_json::Value| {
+		super::decode_continuation(&contract, output, input, WaitReceipt::TaskWait).unwrap()
+	};
 	for status in ["prepared", "submitted", "running", "cancelling"] {
 		let output = serde_json::json!({"operation_id":operation,"status":status});
-		assert!(!matches!(
-			super::FrameworkResult::decode(&contract, &output, &serde_json::json!({})).unwrap(),
-			super::FrameworkResult::Ordinary
-		));
+		assert_ne!(
+			decode(&output, &serde_json::json!({})),
+			ToolContinuation::Continue
+		);
 	}
 	let running = serde_json::json!({"operation_id":operation,"status":"running"});
 	for (input, expected) in [
 		(serde_json::json!({}), 300),
 		(serde_json::json!({"wait_seconds":9999}), 3600),
 	] {
-		assert!(
-			matches!(super::FrameworkResult::decode(&contract, &running, &input).unwrap(), super::FrameworkResult::Operation { id, seconds } if id == operation && seconds == expected)
+		assert_eq!(
+			decode(&running, &input),
+			ToolContinuation::AwaitOperation {
+				operation_id: operation,
+				poll_after: BoundedWaitSeconds::try_new(expected).unwrap(),
+			}
 		);
 	}
 	for (output, input) in [
@@ -955,10 +1050,7 @@ fn running_commands_suspend_but_completed_or_opted_out_commands_return() {
 			serde_json::json!({"wait_seconds":0}),
 		),
 	] {
-		assert!(matches!(
-			super::FrameworkResult::decode(&contract, &output, &input).unwrap(),
-			super::FrameworkResult::Ordinary
-		));
+		assert_eq!(decode(&output, &input), ToolContinuation::Continue);
 	}
 }
 

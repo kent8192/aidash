@@ -25,6 +25,7 @@ use serde_json::json;
 
 mod tool_asks;
 
+#[derive(Clone)]
 pub struct NodeRegistrations {
 	runtime: Federation,
 }

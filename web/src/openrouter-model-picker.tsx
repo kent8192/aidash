@@ -531,7 +531,8 @@ export function OpenRouterModelPicker({
       <Hint>{t("modelZdr")}</Hint>
       {/* Only an OpenRouter Provider Credential model reaches this picker. */}
       <Field label={t("modelWireApi")}>
-        <NativeSelect name="wire_api" defaultValue="chat">
+        <NativeSelect name="wire_api" defaultValue="">
+          <option value="">{t("modelWireApiDefault")}</option>
           <option value="chat">{t("modelWireApiChat")}</option>
           <option value="responses">{t("modelWireApiResponses")}</option>
         </NativeSelect>

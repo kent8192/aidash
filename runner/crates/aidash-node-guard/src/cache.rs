@@ -1,4 +1,4 @@
-//! The Python and Rust guards share the lock, pins, and install journal during rollout.
+//! Guard processes share the lock, pins, and install journal.
 use super::*;
 use sha2::{Digest, Sha256};
 use std::{collections::HashSet, io::BufRead};
@@ -366,7 +366,7 @@ impl Cache {
 			fs::create_dir(&work)?;
 			let mut consumed = 0u64;
 			let mut buffer = vec![0u8; 1 << 20];
-			// preserve_order keeps the wire order used by Python files.values().
+			// preserve_order keeps the wire order of the manifest.
 			for (name, expected) in paths {
 				let mut length = [0; 8];
 				stream.read_exact(&mut length)?;

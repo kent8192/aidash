@@ -15,51 +15,56 @@ impl Harness {
 		crate::database::labels::work("step", self.step_once()).await
 	}
 	async fn step_once(&self) -> Result<bool> {
-		let leases = crate::bootstrap::worker_leases(&self.federation.store);
-		let terminal = crate::bootstrap::terminal_repository(&self.federation);
-		if aidash_harness::execution::failure_once(
-			&terminal,
-			&leases,
-			self.federation.config.lease_seconds,
-		)
-		.await?
-		{
-			return Ok(true);
-		}
-		if aidash_harness::execution::terminal::pending(&terminal).await? {
-			return Ok(true);
-		}
-		// Admitted before the claim, so a step never waits for connections
-		// while it holds a Run (ADR 0153).
-		let mut admitted = self.federation.store.step_admission.admit().await;
-		let visibility = VisibilityEpoch::begin_for(&self.federation.store, "step").await?;
-		let token = Uuid::new_v4();
-		let started = tokio::time::Instant::now();
-		let Some(run) = self
-			.federation
-			.store
-			.lease_run(token, self.federation.config.lease_seconds)
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			let leases = Arc::new(crate::bootstrap::worker_leases(&self.federation.store));
+			let terminal = crate::bootstrap::terminal_repository(&self.federation);
+			if aidash_harness::execution::failure_once(
+				outside,
+				&terminal,
+				leases.clone(),
+				self.federation.config.lease_seconds,
+			)
 			.await?
-		else {
-			return Ok(false);
-		};
-		// Charge the step's working memory to the claimed Run's Tenant, so fair
-		// admission compares Tenants rather than one shared slot label (ADR 0246).
-		if let Ok(aidash_application::tenancy::TenancyScope::Tenant(tenant)) =
-			self.federation.store.run_tenancy(run.id).await
-		{
-			admitted.assign_tenant(tenant.to_string());
-		}
-		aidash_harness::execution::timings::with_lease(
-			started.elapsed(),
-			self.advance_leased(run, token, visibility),
-		)
+			{
+				return Ok(true);
+			}
+			if aidash_harness::execution::terminal::pending(&terminal).await? {
+				return Ok(true);
+			}
+			// Admitted before the claim, so a step never waits for connections
+			// while it holds a Run (ADR 0153).
+			let mut admitted = self.federation.store.step_admission.admit().await;
+			let visibility = VisibilityEpoch::begin_for(&self.federation.store, "step").await?;
+			let token = Uuid::new_v4();
+			let started = tokio::time::Instant::now();
+			let Some(run) = self
+				.federation
+				.store
+				.lease_run(token, self.federation.config.lease_seconds)
+				.await?
+			else {
+				return Ok(false);
+			};
+			// Charge the step's working memory to the claimed Run's Tenant, so fair
+			// admission compares Tenants rather than one shared slot label (ADR 0246).
+			if let Ok(aidash_application::tenancy::TenancyScope::Tenant(tenant)) =
+				self.federation.store.run_tenancy(run.id).await
+			{
+				admitted.assign_tenant(tenant.to_string());
+			}
+			aidash_harness::execution::timings::with_lease(
+				started.elapsed(),
+				self.advance_leased(outside, run, token, visibility),
+			)
+			.await
+		}))
 		.await
 	}
 
 	/// The caller has committed the lease and, for notifications, its disposition.
 	pub(crate) async fn advance_leased(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: Run,
 		token: Uuid,
 		visibility: VisibilityEpoch,
@@ -70,16 +75,35 @@ impl Harness {
 			.run_tenancy(run.id)
 			.await
 			.unwrap_or_else(|_| crate::apps::execution::repositories::worker::claimed());
+		// Admit strictly monotonic committed claim revisions once at the outer
+		// boundary and pass the single handle straight into keepalive so a
+		// delayed older entrant never seals or aborts a newer live generation.
+		let Some(admitted) = self
+			.federation
+			.store
+			.run_drains
+			.try_claim_run(run.id, run.revision, token)
+			.await
+		else {
+			tracing::info!(
+				run_id = %run.id,
+				claim_revision = run.revision,
+				"skipping stale worker claim behind a newer admitted generation"
+			);
+			return Ok(false);
+		};
 		let scope = crate::bootstrap::worker_step(&self.federation, run, visibility);
-		let leases = crate::bootstrap::worker_leases(&self.federation.store);
+		let leases = Arc::new(crate::bootstrap::worker_leases(&self.federation.store));
 		self.federation
 			.store
 			.pool
 			.operation(&tenancy, || {
 				crate::authorization::access::audit_worker_step(async {
-					aidash_harness::execution::advance(
+					aidash_harness::execution::advance_admitted(
+						outside,
+						admitted,
 						scope,
-						&leases,
+						leases.clone(),
 						token,
 						self.federation.config.lease_seconds,
 					)
@@ -95,14 +119,33 @@ impl Harness {
 		&self,
 		stopping: tokio::sync::watch::Receiver<bool>,
 	) -> Result<()> {
-		aidash_harness::execution::deliver_terminal_until(
-			Arc::new(crate::bootstrap::terminal_repository(&self.federation)),
-			Arc::new(crate::bootstrap::worker_leases(&self.federation.store)),
-			self.federation.config.lease_seconds,
-			stopping,
-		)
+		let terminal = Arc::new(crate::bootstrap::terminal_repository(&self.federation));
+		let leases = Arc::new(crate::bootstrap::worker_leases(&self.federation.store));
+		let seconds = self.federation.config.lease_seconds;
+		let slot = self
+			.federation
+			.store
+			.run_drains
+			.service_slot("terminal_delivery");
+		crate::database::run_owner(crate::database::run_root(async move |outside| {
+			aidash_application::task_group::run_loop_under_drain_slot(
+				outside,
+				&slot,
+				move |child| {
+					Box::pin(aidash_harness::execution::deliver_terminal_until(
+						child,
+						terminal.clone(),
+						leases.clone(),
+						seconds,
+						stopping.clone(),
+					))
+				},
+			)
+			.await
+			.unwrap_or(Ok(()))
+			.map_err(Into::into)
+		}))
 		.await
-		.map_err(Into::into)
 	}
 
 	pub async fn run_worker(&self) -> Result<()> {
@@ -115,21 +158,33 @@ impl Harness {
 		&self,
 		stopping: tokio::sync::watch::Receiver<bool>,
 	) -> Result<()> {
-		let activation = crate::bootstrap::activation_driver(
-			self.federation.clone(),
-			crate::activation::Settings::from_env()?,
-			true,
-		);
-		aidash_harness::execution::run_worker(
-			activation,
-			Arc::new(crate::bootstrap::activation_repository(self.clone())),
-			Arc::new(crate::bootstrap::terminal_repository(&self.federation)),
-			Arc::new(crate::bootstrap::worker_leases(&self.federation.store)),
-			self.federation.config.lease_seconds,
-			stopping,
-		)
+		self.run_worker_with_settings(crate::activation::Settings::from_env()?, stopping)
+			.await
+	}
+
+	/// Run the activation publisher, terminal delivery, and one worker slot with
+	/// explicit activation settings instead of the environment's.
+	pub async fn run_worker_with_settings(
+		&self,
+		settings: crate::activation::Settings,
+		stopping: tokio::sync::watch::Receiver<bool>,
+	) -> Result<()> {
+		let activation =
+			crate::bootstrap::activation_driver(self.federation.clone(), settings, true);
+		crate::database::run_owner(crate::database::run_root(async move |outside| {
+			aidash_harness::execution::run_worker(
+				outside,
+				activation,
+				Arc::new(crate::bootstrap::activation_repository(self.clone())),
+				Arc::new(crate::bootstrap::terminal_repository(&self.federation)),
+				Arc::new(crate::bootstrap::worker_leases(&self.federation.store)),
+				self.federation.config.lease_seconds,
+				stopping,
+			)
+			.await
+			.map_err(Into::into)
+		}))
 		.await
-		.map_err(Into::into)
 	}
 }
 
@@ -144,7 +199,7 @@ pub(crate) async fn wait_for_inference_interruption(
 ) -> Result<InferenceInterruption> {
 	let store = store.clone();
 	let scope = scope.clone();
-	crate::database::provider_io::isolated_task(async move {
+	crate::database::provider_io::try_isolated_task(async move {
 		loop {
 			// Polled beside the step: it must not swallow the step's one Stale
 			// report (ADR 0153) or count against the step task's open
@@ -172,6 +227,7 @@ pub(crate) async fn wait_for_inference_interruption(
 		}
 	})
 	.await
+	.map_err(|error| crate::Error::Conflict(error.to_string()))?
 }
 
 const INTERRUPTION_POLL: std::time::Duration = std::time::Duration::from_millis(250);

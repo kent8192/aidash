@@ -10,14 +10,17 @@ use aidash_domain::run_state::{CurrentWait, WaitKind};
 use chrono::{DateTime, NaiveDate, Utc};
 use reinhardt::db::orm::Model;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, IntoValue, LockType, OnConflict, PostgresQueryBuilder, Query,
+	Alias, Expr, ExprTrait, IntoValue, OnConflict, PostgresQueryBuilder, Query,
 	QueryStatementBuilder, SimpleExpr,
 };
 use uuid::Uuid;
 
 use crate::apps::execution::capabilities::models::egress::{EgressUsageDaily, ScopeConnection};
 use crate::apps::identity::repositories::budgets;
-use crate::database::native::{self, Pool, Transaction};
+use crate::database::{
+	lock_order::{self, LockKey, LockMode, LockResource},
+	native::{self, Pool, Transaction},
+};
 use crate::{Error, Result, store::Store};
 
 const BUDGET_PAUSE: &str = "Egress Budget Hard Limit reached; raise the limit, then resume the Run";
@@ -177,8 +180,13 @@ impl Traffic {
 		let Some(run) = run else {
 			return Ok(Posted::default());
 		};
-		let active = native::query_scalar::<String>(
-			&Query::select()
+		let active = lock_order::scalar_optional::<String>(
+			tx.as_mut(),
+			LockResource::TaskExecutions,
+			vec![LockKey::Uuid(run)],
+			LockMode::NoKeyUpdate,
+			None,
+			Query::select()
 				.column(Alias::new("control"))
 				.from(Alias::new("task_executions"))
 				.and_where(Expr::col("id").eq(Expr::value(run)))
@@ -187,10 +195,8 @@ impl Traffic {
 					Expr::col("phase")
 						.is_not_in(["COMPLETED", "FAILED", "CANCELLED"].map(Expr::value)),
 				)
-				.lock(LockType::NoKeyUpdate)
-				.to_string(PostgresQueryBuilder),
+				.to_owned(),
 		)
-		.scalar_optional(tx.as_mut())
 		.await?
 		.is_some_and(|control| control == "ACTIVE");
 		let Some(charge) = budgets::charge_of(tx.as_mut(), run).await? else {
@@ -226,32 +232,34 @@ impl Traffic {
 				.await?;
 			// Gateway has no Card Writer privileges. The durable request is swept.
 			control_wakes.defer_to_sweep();
-			native::query(
-				&Query::update()
-					.table(Alias::new("task_executions"))
-					.value_expr(
-						Alias::new("pending"),
-						Expr::cust(
-							"jsonb_set(pending, '{recovery,egress_budget_paused}', 'true'::jsonb, true)",
-						),
-					)
-					.value_expr(
-						Alias::new("causes"),
-						SimpleExpr::CustomWithExpr(
-							"jsonb_set(causes, '{current_wait}', ?::jsonb, true)".into(),
-							vec![
-								Expr::value(serde_json::to_value(CurrentWait {
-									kind: WaitKind::Budget,
-									detail: BUDGET_PAUSE.into(),
-								})?)
-								.into(),
-							],
-						),
-					)
-					.and_where(Expr::col("id").eq(Expr::value(run)))
-					.to_string(PostgresQueryBuilder),
+			let wait_json = serde_json::to_value(CurrentWait {
+				kind: WaitKind::Budget,
+				detail: BUDGET_PAUSE.into(),
+			})?;
+			lock_order::execute_update_for_mode(
+				tx.as_mut(),
+				LockResource::TaskExecutions,
+				vec![LockKey::Uuid(run)],
+				LockMode::NoKeyUpdate,
+				true,
+				|update| {
+					update
+						.value_expr(
+							Alias::new("pending"),
+							Expr::cust(
+								"jsonb_set(pending, '{recovery,egress_budget_paused}', 'true'::jsonb, true)",
+							),
+						)
+						.value_expr(
+							Alias::new("causes"),
+							SimpleExpr::CustomWithExpr(
+								"jsonb_set(causes, '{current_wait}', ?::jsonb, true)".into(),
+								vec![Expr::value(wait_json).into()],
+							),
+						)
+						.and_where(Expr::col("id").eq(Expr::value(run)));
+				},
 			)
-			.execute(tx.as_mut())
 			.await?;
 
 			store
@@ -313,7 +321,12 @@ async fn similar_transfer(
 	Ok(!previous.is_empty())
 }
 
-pub(super) async fn observe_transfer(pool: &Pool, row: &ScopeConnection, now: DateTime<Utc>) {
+pub(super) async fn observe_transfer(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	row: &ScopeConnection,
+	now: DateTime<Utc>,
+) {
 	let Some(run) = row.run_id else {
 		return;
 	};
@@ -321,12 +334,9 @@ pub(super) async fn observe_transfer(pool: &Pool, row: &ScopeConnection, now: Da
 		return;
 	}
 	metrics::histogram!("aidash_egress_observed_transfer_sent_bytes").record(row.sent_bytes as f64);
-	let lookup = async {
-		let mut tx = super::begin_timed(pool, &row.tenant).await?;
-		let repeat = similar_transfer(&mut tx, row, run, now).await?;
-		tx.commit().await?;
-		Ok::<_, Error>(repeat)
-	};
+	let lookup = super::scoped_timed(outside, pool, &row.tenant, async |tx| {
+		similar_transfer(tx, row, run, now).await
+	});
 	// Observe after committing accounting, with a bounded read.
 	match tokio::time::timeout(std::time::Duration::from_secs(1), lookup).await {
 		Ok(Ok(true)) => {

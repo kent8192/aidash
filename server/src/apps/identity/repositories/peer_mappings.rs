@@ -18,8 +18,7 @@ use aidash_domain::nodes::{DeploymentId, NodeAddress, NodeName};
 use aidash_domain::tenancy::TenantName;
 use async_trait::async_trait;
 use reinhardt::query::{
-	Alias, Expr, LockType, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-	SimpleExpr,
+	Alias, Expr, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder as _, SimpleExpr,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -30,9 +29,8 @@ pub(crate) struct Repository<'a> {
 	/// Deployment Administrator.
 	pub administrator: Option<Arc<TenantAdministrator>>,
 }
-pub(crate) struct WriteScope {
-	tx: crate::database::native::Transaction,
-	_visibility: Option<VisibilityEpoch>,
+pub(crate) struct WriteScope<'a> {
+	tx: &'a mut crate::database::native::Transaction,
 	administrator: Option<Arc<TenantAdministrator>>,
 	actor: String,
 }
@@ -82,40 +80,58 @@ pub(crate) async fn credential_subject_in(
 
 #[async_trait]
 impl MappingRepository for Repository<'_> {
-	type Write = WriteScope;
-	type Access = AccessScope;
 	fn deployment(&self) -> &DeploymentId {
 		&self.runtime.config.deployment
 	}
-	async fn begin_write(&self, scope: &TenancyScope, enabled: bool) -> Result<WriteScope> {
-		let result: NativeResult<WriteScope> = async {
-			let visibility = if enabled {
+	fn with_write<'o>(
+		&'o self,
+		outside: &'o mut aidash_application::OutsideTx,
+		scope: &'o TenancyScope,
+		enabled: bool,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn MappingWrite,
+					aidash_application::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			let _visibility = if enabled {
 				Some(VisibilityEpoch::begin_for(&self.runtime.store, "peer_mapping").await?)
 			} else {
 				None
 			};
-			let mut tx = if enabled {
-				self.runtime.store.pool.begin(scope).await?
+			let pool = if enabled {
+				&self.runtime.store.pool
 			} else {
-				self.runtime.store.control_pool.begin(scope).await?
+				&self.runtime.store.control_pool
 			};
-			if !enabled {
-				crate::transactions::authority::control(&mut tx).await?;
-			}
-			Ok(WriteScope {
-				tx,
-				_visibility: visibility,
-				actor: self
-					.administrator
-					.as_ref()
-					.map_or("deployment_administrator".to_owned(), |administrator| {
-						format!("oidc:{}", administrator.identity_id)
-					}),
-				administrator: self.administrator.clone(),
+			let administrator = self.administrator.clone();
+			let actor = administrator
+				.as_ref()
+				.map_or("deployment_administrator".to_owned(), |administrator| {
+					format!("oidc:{}", administrator.identity_id)
+				});
+			pool.scoped_boxed(outside, scope, move |tx, _within| {
+				Box::pin(async move {
+					if !enabled {
+						crate::transactions::authority::control(tx).await?;
+					}
+					let mut writer = WriteScope {
+						tx,
+						administrator,
+						actor,
+					};
+					work(&mut writer, std::marker::PhantomData)
+						.await
+						.map_err(crate::Error::from)
+				})
 			})
-		}
-		.await;
-		result.map_err(Into::into)
+			.await
+			.map_err(Into::into)
+		})
 	}
 	async fn resolved(
 		&self,
@@ -148,76 +164,107 @@ impl MappingRepository for Repository<'_> {
 		.await
 		.map_err(Into::into)
 	}
-	async fn begin_access(
-		&self,
-		mapping: &Mapping,
-		subject: &str,
+	fn with_access<'o>(
+		&'o self,
+		outside: &'o mut aidash_application::OutsideTx,
+		mapping: Mapping,
+		subject: String,
 		exclusive: bool,
-	) -> Result<AccessScope> {
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn MappingAccess,
+					aidash_application::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
 		let identity = SubjectIdentity {
 			http_session: None,
 			credential_id: mapping.credential_id,
 			tenant: mapping.tenant.clone(),
-			subject: subject.into(),
+			subject,
 		};
-		let access = if exclusive {
-			Access::begin_exclusive(&self.runtime.store, &identity).await
-		} else {
-			Access::begin(&self.runtime.store, &identity).await
-		};
-		access
-			.map(|mut access| {
-				access.set_node(mapping.node.clone());
-				AccessScope {
-					access: Box::new(access),
-				}
-			})
-			.map_err(Into::into)
-	}
-	async fn begin_subject(
-		&self,
-		tenant: &TenantName,
-		subject: &str,
-		exclusive: bool,
-	) -> Result<AccessScope> {
-		Access::begin_subject(&self.runtime.store, tenant.as_str(), subject, exclusive)
+		let node = mapping.node.clone();
+		let store = &self.runtime.store;
+		Box::pin(async move {
+			Access::scoped_boxed_exclusive(
+				outside,
+				store,
+				&identity,
+				exclusive,
+				move |access, within| {
+					access.set_node(node);
+					Box::pin(async move {
+						let mut scope = AccessScope { access };
+						work(&mut scope, within).await.map_err(crate::Error::from)
+					})
+				},
+			)
 			.await
-			.map(|access| AccessScope {
-				access: Box::new(access),
-			})
 			.map_err(Into::into)
+		})
+	}
+	fn with_subject<'o>(
+		&'o self,
+		outside: &'o mut aidash_application::OutsideTx,
+		tenant: TenantName,
+		subject: String,
+		exclusive: bool,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn MappingAccess,
+					aidash_application::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		let store = &self.runtime.store;
+		Box::pin(async move {
+			Access::scoped_boxed_subject(
+				outside,
+				store,
+				tenant.as_str(),
+				&subject,
+				exclusive,
+				move |access, within| {
+					Box::pin(async move {
+						let mut scope = AccessScope { access };
+						work(&mut scope, within).await.map_err(crate::Error::from)
+					})
+				},
+			)
+			.await
+			.map_err(Into::into)
+		})
 	}
 }
 #[async_trait]
-impl MappingWrite for WriteScope {
+impl MappingWrite for WriteScope<'_> {
 	async fn policy(&mut self, tenant: &str) -> Result<()> {
-		Authorization::load(&mut self.tx, tenant)
+		Authorization::load(&mut *self.tx, tenant)
 			.await
 			.map(|_| ())
 			.map_err(Into::into)
 	}
 	async fn credential_subject(&mut self, tenant: &str, id: Uuid) -> Result<Option<String>> {
 		let result: NativeResult<Option<String>> = async {
-			Ok({
-				let query_bind_1 = tenant;
-				let query_bind_2 = id;
-				crate::database::native::query_scalar(
-					&Query::select()
-						.expr(SimpleExpr::from(Expr::col(Alias::new("subject"))))
-						.from(Alias::new("authorization_credentials"))
-						.and_where(SimpleExpr::CustomWithExpr(
-							"(tenant = ? AND id = ?)".to_owned(),
-							vec![
-								Expr::value(query_bind_1.to_owned()).into(),
-								Expr::value(query_bind_2.to_owned()).into(),
-							],
-						))
-						.lock(LockType::Share)
-						.to_string(PostgresQueryBuilder),
-				)
-				.scalar_optional(&mut *self.tx)
-				.await?
-			})
+			use reinhardt::query::ExprTrait;
+			crate::database::lock_order::scalar_optional(
+				&mut *self.tx,
+				crate::database::lock_order::LockResource::AuthorizationCredentials,
+				vec![crate::database::lock_order::LockKey::Uuid(id)],
+				crate::database::lock_order::LockMode::Share,
+				None,
+				Query::select()
+					.expr(SimpleExpr::from(Expr::col(Alias::new("subject"))))
+					.from(Alias::new("authorization_credentials"))
+					.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+					.and_where(Expr::col("id").eq(Expr::value(id)))
+					.to_owned(),
+			)
+			.await
 		}
 		.await;
 		result.map_err(Into::into)
@@ -231,7 +278,7 @@ impl MappingWrite for WriteScope {
 		subject: &str,
 	) -> Result<()> {
 		if input.enabled || input.expected_revision == 0 {
-			let snapshot = Authorization::load(&mut self.tx, tenant).await?;
+			let snapshot = Authorization::load(&mut *self.tx, tenant).await?;
 			let local = snapshot
 				.bundle
 				.subjects
@@ -243,7 +290,7 @@ impl MappingWrite for WriteScope {
 				return Err(aidash_application::Error::Forbidden);
 			}
 			crate::apps::identity::repositories::nodes::require_live(
-				&mut *self.tx,
+				&mut **self.tx,
 				tenant,
 				input.node.as_str(),
 			)
@@ -253,10 +300,10 @@ impl MappingWrite for WriteScope {
 			return Ok(());
 		};
 		let result: NativeResult<()> = async {
-			let snapshot = administrator.lock(&mut self.tx, false).await?;
+			let snapshot = administrator.lock(&mut *self.tx, false).await?;
 			administrator
 				.require(
-					&mut self.tx,
+					&mut *self.tx,
 					&snapshot,
 					aidash_domain::identity::tenant_administration::PEER_MAPPING_UPDATE,
 					&format!("{}/{}", input.source_node, input.source_subject),
@@ -265,7 +312,7 @@ impl MappingWrite for WriteScope {
 				.await?;
 			if input.enabled {
 				administrator
-					.require_issuable(&mut self.tx, &snapshot, subject)
+					.require_issuable(&mut *self.tx, &snapshot, subject)
 					.await?;
 			}
 			Ok(())
@@ -282,7 +329,7 @@ impl MappingWrite for WriteScope {
 		node: &NodeName,
 		source: &NodeAddress,
 	) -> Result<()> {
-		registrations::get_locked(&mut self.tx, tenant, node.as_str(), source, true)
+		registrations::get_locked(&mut *self.tx, tenant, node.as_str(), source, true)
 			.await?
 			.filter(|registration| registration.enabled)
 			.map(|_| ())
@@ -303,7 +350,7 @@ impl MappingWrite for WriteScope {
 				))
 				.to_string(PostgresQueryBuilder),
 		)
-		.scalar_optional(&mut *self.tx)
+		.scalar_optional(&mut **self.tx)
 		.await
 		.map_err(aidash_application::Error::from)?;
 		if exportable.is_none() {
@@ -319,7 +366,7 @@ impl MappingWrite for WriteScope {
 			subject: subject.into(),
 		};
 		identity
-			.lock_with_mode(&mut self.tx, false)
+			.lock_with_mode(&mut *self.tx, false)
 			.await
 			.map(|_| ())
 			.map_err(Into::into)
@@ -362,7 +409,7 @@ impl MappingWrite for WriteScope {
 					.returning_all()
 					.to_string(PostgresQueryBuilder),
 			)
-			.fetch_optional(&mut *self.tx)
+			.fetch_optional(&mut **self.tx)
 			.await
 		}
 		.await;
@@ -394,7 +441,7 @@ impl MappingWrite for WriteScope {
 					.returning_all()
 					.to_string(PostgresQueryBuilder),
 			)
-			.fetch_optional(&mut *self.tx)
+			.fetch_optional(&mut **self.tx)
 			.await
 		}
 		.await;
@@ -432,16 +479,12 @@ impl MappingWrite for WriteScope {
 					])
 					.to_string(PostgresQueryBuilder),
 			)
-			.execute(&mut *self.tx)
+			.execute(&mut **self.tx)
 			.await?;
 			Ok(())
 		}
 		.await;
 		result.map_err(Into::into)
-	}
-	async fn commit(self) -> Result<()> {
-		self.tx.commit().await?;
-		Ok(())
 	}
 }
 #[async_trait]
@@ -453,14 +496,13 @@ impl<A: std::ops::DerefMut<Target = Access> + Send> MappingAccess for AccessScop
 		source: &NodeAddress,
 		subject: &str,
 	) -> Result<Option<Mapping>> {
-		if !crate::database::gateway_locks::found(
+		if !crate::database::lock_order::gateway_found_late(
 			&mut **self.access.tx,
-			"public.aidash_lock_peer_mapping(?, ?, ?)",
-			vec![
-				Expr::value(node.as_str()).into(),
-				Expr::value(source.to_string()).into(),
-				Expr::value(subject).into(),
-			],
+			crate::database::lock_order::GatewayLock::PeerMapping {
+				node: node.as_str().to_owned(),
+				source: source.to_string(),
+				subject: subject.to_owned(),
+			},
 		)
 		.await?
 		{

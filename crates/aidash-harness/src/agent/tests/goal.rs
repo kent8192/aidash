@@ -357,6 +357,87 @@ async fn declared_could_not_publishes_failed_completion_without_judging() {
 	);
 }
 
+/// An undecided Conductor Request holds a normal completion, never a declared
+/// failure, which ends the request with the Card (ADR 0240 §6).
+#[rstest]
+#[case::could_not(true)]
+#[case::completed(false)]
+#[tokio::test]
+async fn only_a_normal_completion_waits_for_open_conductor_requests(#[case] could_not: bool) {
+	use aidash_domain::goal::{OutcomeDeclaration, TaskOutcome};
+	let mut fixture = goal_fixture();
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	*fixture.backend.0.completion_denial.lock().unwrap() = Some(card_denial(
+		1,
+		aidash_domain::conductor_wait::ConductorWaitIntent::Complete,
+	));
+	if could_not {
+		fixture.run.context.task_outcome = Some(OutcomeDeclaration {
+			outcome: TaskOutcome::CouldNot,
+			reason: Some("The requested file is missing.".into()),
+		});
+	}
+	respond(&mut fixture.run, vec![]);
+	advance_sources(&mut fixture).await.unwrap();
+	if could_not {
+		assert_eq!(fixture.run.phase(), RunPhase::Failed);
+		assert_eq!(fixture.backend.task_value().status, TaskStatus::Failed);
+	} else {
+		assert!(matches!(fixture.run.state, RunState::Thinking(_)));
+		assert_eq!(last_write(&fixture).0, "execution.conductor_wait_refused");
+		assert_eq!(fixture.backend.task_value().status, TaskStatus::Running);
+	}
+}
+
+/// A Conductor Request woke the Conductor while its team or its hand-over is
+/// still out, and the Conductor declared a failure. The failure ends the Card; it
+/// is not turned into one more wait, which the open request would refuse
+/// (ADR 0240 §6).
+#[rstest]
+#[case::team(true)]
+#[case::hand_over(false)]
+#[tokio::test]
+async fn a_declared_failure_ends_a_conductor_that_a_request_woke_from_its_wait(#[case] team: bool) {
+	use aidash_domain::conductor_wait::{AbandoningWait, ConductorWaitIntent};
+	use aidash_domain::goal::{OutcomeDeclaration, TaskOutcome};
+	let mut fixture = goal_fixture();
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	let out = Uuid::new_v4();
+	if team {
+		fixture.run.recovery.team_wait = true;
+		fixture.run.recovery.team_tasks = vec![out];
+	} else {
+		fixture.run.recovery.handoff_task = Some(out);
+	}
+	// Any wait asked for now would be refused, as with an open request.
+	fixture
+		.backend
+		.0
+		.wait_denials
+		.lock()
+		.unwrap()
+		.push_back(card_denial(
+			1,
+			ConductorWaitIntent::Abandon {
+				wait: AbandoningWait::TaskWait,
+				awaits: vec![],
+			},
+		));
+	fixture.run.context.task_outcome = Some(OutcomeDeclaration {
+		outcome: TaskOutcome::CouldNot,
+		reason: Some("The requested file is missing.".into()),
+	});
+	respond(&mut fixture.run, vec![]);
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.phase(), RunPhase::Failed);
+	assert_eq!(fixture.backend.task_value().status, TaskStatus::Failed);
+	assert_eq!(
+		fixture.backend.0.wait_denials.lock().unwrap().len(),
+		1,
+		"no wait was asked for"
+	);
+}
+
 fn failed_publish() -> aidash_domain::goal::evidence::PublishAttempt {
 	use aidash_domain::goal::evidence::{PublishAttempt, PublishFailure};
 	PublishAttempt {
@@ -477,6 +558,82 @@ async fn held_work_recovery_keeps_the_committed_failure_instead_of_the_draft() {
 	assert!(published.failed());
 	assert_eq!(published.outcome_reason.as_deref(), Some(reason));
 	assert!(fixture.backend.0.published.lock().unwrap().is_empty());
+}
+
+#[test]
+fn publication_receipts_record_only_trusted_pre_job_failures() {
+	use aidash_domain::tool::receipts::{PublishJobReceipt, RefusalReceipt};
+	let mut context = fixture().run.context;
+	let call = call(
+		"publish",
+		"drive_publish",
+		json!({"destination":"/reports/"}),
+	);
+	let core = aidash_domain::tool::builtin_contract("drive_publish").unwrap();
+	let blocked = json!(RefusalReceipt::Blocked {
+		operation_id: "call:0".into(),
+		error: aidash_domain::capabilities::errors::CapabilityError::message(409, "stale"),
+	});
+	completion::record_completion_tool(
+		&mut context,
+		&Scripted::tenant("drive_publish").contract(),
+		&call,
+		&blocked,
+	);
+	completion::record_completion_tool(
+		&mut context,
+		&core,
+		&call,
+		&json!(PublishJobReceipt::Failed {
+			job_id: Uuid::nil(),
+			error: "durable".into(),
+			error_code: "conflict".into(),
+		}),
+	);
+	assert!(context.publish_failures.is_empty());
+	completion::record_completion_tool(&mut context, &core, &call, &blocked);
+	completion::record_completion_tool(
+		&mut context,
+		&core,
+		&call,
+		&json!({"error":{"kind":"legacy","message":"字".repeat(310)}}),
+	);
+	let [first, second] = context.publish_failures.as_slice() else {
+		panic!("expected two refusals")
+	};
+	assert_eq!(first.destination, "reports");
+	assert_eq!(first.failure.as_ref().unwrap().message, "stale");
+	let failure = second.failure.as_ref().unwrap();
+	assert_eq!(failure.code, "legacy");
+	assert_eq!(failure.message, "字".repeat(300));
+}
+
+#[rstest]
+#[case::core("core.drives@1", 1)]
+#[case::untrusted("integration.mcp@1", 0)]
+fn descriptor_publish_receipts_require_the_admitted_drive_provider(
+	#[case] provider: &str,
+	#[case] count: usize,
+) {
+	let mut context = fixture().run.context;
+	let mut snapshot = DeferredSnapshot::default();
+	snapshot.bind(
+		QualifiedRef::builtin(NODE, "drive_publish"),
+		"tool",
+		"Publish",
+		json!({"operation":"drive_publish","provider":provider}),
+		Some("publish"),
+		BindingOrigin::Explicit,
+	);
+	context.binding_snapshot = Some(Box::new(snapshot.snapshot()));
+	let contract = Scripted::core_descriptor("drive_publish").contract();
+	completion::record_completion_tool(
+		&mut context,
+		&contract,
+		&call("id", "publish", json!({"destination":"reports"})),
+		&json!({"error":"denied"}),
+	);
+	assert_eq!(context.publish_failures.len(), count);
 }
 
 #[rstest]

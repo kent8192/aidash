@@ -34,17 +34,24 @@ pub async fn binding<S: SemanticBindingScope + ?Sized>(
 	request: &Request,
 ) -> Result<Binding> {
 	let agent = AgentConfig::from_snapshot(&inspection.binding_snapshot)?;
-	let native_enabled = requirements(inspection)?.native_required;
+	let native_required = requirements(inspection)?.native_required;
 	let (embedding, native) = match request {
 		Request::Disabled {} => {
-			if native_enabled {
+			if native_required {
 				return Err(Error::RemoteSemantic(Failure::Configuration));
 			}
 			return Ok(Binding::Disabled {});
 		}
 		Request::RequiredHome { embedding, native } => (embedding, native),
 	};
-	if native_enabled != native.is_some() {
+	// Built-in Memory needs no index by default. An explicit Home mapping
+	// must match the inspected Agent's exact provider and read authority.
+	let native_enabled = native.is_some();
+	if (native_required && !native_enabled)
+		|| native.as_ref().is_some_and(|selected| {
+			agent.memory.as_ref() != Some(&selected.provider)
+				|| !aidash_domain::tool::contract::AgentFlag::MemoryRead.permitted(&agent)
+		}) {
 		return Err(Error::RemoteSemantic(Failure::Configuration));
 	}
 	if inspection.semantic_memory != VERSION {

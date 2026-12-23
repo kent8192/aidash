@@ -159,7 +159,7 @@ pub(crate) async fn pointer(
 async fn bytes(store: &Store, lease: &mut Lease<'_>, row: &AttachmentRow) -> Result<Vec<u8>> {
 	let bytes = match (row.object_id, &row.content) {
 		(Some(object), _) => {
-			let access = lease.access().ok_or(Error::Forbidden)?;
+			let access = lease.require_access()?;
 			crate::apps::workspaces::repositories::media::read_attachment_object(
 				store,
 				access,
@@ -312,17 +312,24 @@ pub(crate) async fn enqueue(
 	// embedding call in progress, which holds the same shared lock. Admissions
 	// against the image limit serialize on their own short advisory lock.
 	let Some(index) =
-		crate::apps::knowledge::models::SemanticIndexe::locked(&mut **lease.tx(), thread, false)
+		crate::apps::knowledge::models::SemanticIndexe::locked_late(lease.tx(), thread, false)
 			.await?
 	else {
 		return Ok(0);
 	};
-	let admission = Query::select()
-		.expr(Expr::cust(format!(
-			"pg_advisory_xact_lock({ADMISSION_LOCK}, hashtext('{thread}'::text))"
-		)))
-		.to_string(PostgresQueryBuilder);
-	native::query(&admission).execute(&mut **lease.tx()).await?;
+	crate::database::lock_order::advisory_xact(
+		lease.tx().as_mut(),
+		crate::database::lock_order::LockResource::AdvisoryAttachmentImage,
+		crate::database::lock_order::LockKey::Uuid(thread),
+		vec![
+			Expr::value(ADMISSION_LOCK).into(),
+			reinhardt::query::SimpleExpr::FunctionCall(
+				reinhardt::query::IntoIden::into_iden("hashtext"),
+				vec![Expr::value(thread.to_string()).into()],
+			),
+		],
+	)
+	.await?;
 	let spec: IndexingSpec = serde_json::from_value(index.spec.clone())?;
 	if !spec.enabled {
 		return Ok(0);
@@ -475,7 +482,7 @@ pub(crate) async fn backfill(lease: &mut Lease<'_>, thread: Uuid, max_images: us
 		return Ok(());
 	}
 	let enabled =
-		crate::apps::knowledge::models::SemanticIndexe::locked(&mut **lease.tx(), thread, false)
+		crate::apps::knowledge::models::SemanticIndexe::locked_late(lease.tx(), thread, false)
 			.await?
 			.map(|index| serde_json::from_value::<IndexingSpec>(index.spec))
 			.transpose()?
@@ -526,7 +533,7 @@ pub(crate) async fn backfill(lease: &mut Lease<'_>, thread: Uuid, max_images: us
 /// Retire the entry of a deleted image with its attachment (#622 decision 11).
 pub(crate) async fn retire(lease: &mut Lease<'_>, thread: Uuid, attachment: Uuid) -> Result<()> {
 	let Some(index) =
-		crate::apps::knowledge::models::SemanticIndexe::locked(&mut **lease.tx(), thread, false)
+		crate::apps::knowledge::models::SemanticIndexe::locked_late(lease.tx(), thread, false)
 			.await?
 	else {
 		return Ok(());

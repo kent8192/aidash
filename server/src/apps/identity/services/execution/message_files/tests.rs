@@ -38,14 +38,19 @@ impl Script {
 impl SendPhases for Script {
 	type Admitted = ();
 	type Staged = Staged;
-	async fn admit(&mut self) -> Result<Option<()>> {
+	async fn admit(&mut self, _outside: &mut aidash_application::OutsideTx) -> Result<Option<()>> {
 		self.log.lock().unwrap().push("admit".into());
 		Ok((!self.posted).then_some(()))
 	}
 	fn files(&self, _: &()) -> usize {
 		self.files
 	}
-	async fn stage(&mut self, _: &(), index: usize) -> Result<Staged> {
+	async fn stage(
+		&mut self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &(),
+		index: usize,
+	) -> Result<Staged> {
 		self.log.lock().unwrap().push(format!("stage {index}"));
 		if self.stage_fails_at == Some(index) {
 			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
@@ -64,10 +69,17 @@ impl SendPhases for Script {
 	}
 }
 
+async fn run_three_phases(script: &mut Script) -> Result<()> {
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| three_phases(outside, script).await,
+	))
+	.await
+}
+
 #[tokio::test]
 async fn a_message_admits_streams_with_no_transaction_and_admits_again() {
 	let mut script = Script::new(2);
-	three_phases(&mut script).await.unwrap();
+	run_three_phases(&mut script).await.unwrap();
 	assert_eq!(
 		script.ran(),
 		[
@@ -85,7 +97,7 @@ async fn a_message_admits_streams_with_no_transaction_and_admits_again() {
 async fn a_message_already_sent_streams_nothing() {
 	let mut script = Script::new(2);
 	script.posted = true;
-	three_phases(&mut script).await.unwrap();
+	run_three_phases(&mut script).await.unwrap();
 	assert_eq!(script.ran(), ["admit"]);
 }
 
@@ -93,7 +105,7 @@ async fn a_message_already_sent_streams_nothing() {
 async fn a_refused_completion_leaves_no_staged_file() {
 	let mut script = Script::new(2);
 	script.refused = true;
-	let refused = three_phases(&mut script).await;
+	let refused = run_three_phases(&mut script).await;
 	assert!(
 		matches!(&refused, Err(Error::Conflict(message)) if message == "RUN_NOT_ACTIVE"),
 		"{refused:?}"
@@ -115,7 +127,7 @@ async fn a_refused_completion_leaves_no_staged_file() {
 async fn a_file_that_does_not_match_its_digest_removes_what_streamed() {
 	let mut script = Script::new(3);
 	script.stage_fails_at = Some(1);
-	assert!(three_phases(&mut script).await.is_err());
+	assert!(run_three_phases(&mut script).await.is_err());
 	assert_eq!(script.ran(), ["admit", "stage 0", "stage 1", "removed 0"]);
 }
 

@@ -33,6 +33,13 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 	contracts
 		.query::<_, aidash_domain::threads::kanban::Cursors>(document, views::management::kanban)?;
 	contracts.path(document, views::management::kanban, &["String"])?;
+	contracts.response::<_, aidash_domain::settlement::ReportSnapshot>(
+		document,
+		views::management::reports,
+		200,
+		"application/json",
+	)?;
+	contracts.path(document, views::management::reports, &["String"])?;
 	contracts.response::<_, super::management::ThreadVisibility>(
 		document,
 		views::management::set_thread_visibility,
@@ -308,7 +315,36 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		200,
 		"application/json",
 	)?;
+	contracts.path(
+		document,
+		views::management::task_call_acknowledge,
+		&["Uuid", "Uuid"],
+	)?;
+	contracts.request::<_, crate::apps::workspaces::repositories::goals::Acknowledge>(
+		document,
+		views::management::task_call_acknowledge,
+	)?;
+	contracts.response::<_, Detail>(
+		document,
+		views::management::task_call_acknowledge,
+		200,
+		"application/json",
+	)?;
 	contracts.request::<_, ThreadInput>(document, views::management::thread_create)?;
+	contracts.path(document, views::management::thread_correct, &["Uuid"])?;
+	contracts.request::<_, super::management::CorrectionInput>(
+		document,
+		views::management::thread_correct,
+	)?;
+	contracts.response::<_, aidash_domain::threads::ThreadOpened>(
+		document,
+		views::management::thread_correct,
+		200,
+		"application/json",
+	)?;
+	for status in [400, 403, 404, 409] {
+		contracts.empty(document, views::management::thread_correct, status)?;
+	}
 	contracts.path(document, views::management::save_topology, &["Uuid"])?;
 	contracts.path(document, views::management::save_playbook_draft, &["Uuid"])?;
 	contracts.request::<_, super::management::SaveTopology>(
@@ -423,6 +459,24 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 	)?;
 	for status in [403, 404, 409] {
 		contracts.empty(document, views::management::queue_resume, status)?;
+	}
+	contracts.path(
+		document,
+		views::management::queue_pilot,
+		&["Uuid", "String"],
+	)?;
+	contracts.request::<_, super::management::PilotDecisionInput>(
+		document,
+		views::management::queue_pilot,
+	)?;
+	contracts.response::<_, aidash_domain::topology::work_queue::WorkQueueSummary>(
+		document,
+		views::management::queue_pilot,
+		200,
+		"application/json",
+	)?;
+	for status in [400, 403, 404, 409, 422] {
+		contracts.empty(document, views::management::queue_pilot, status)?;
 	}
 	contracts.path(
 		document,

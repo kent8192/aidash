@@ -1,5 +1,5 @@
 //! Placement envelopes, operation payloads and observations. The server owns transitions.
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::Error};
 use uuid::Uuid;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -82,8 +82,9 @@ pub struct EnsurePod {
 	pub fallback_images: Option<Vec<String>>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub task_reservation: Option<ReservationPolicy>,
-	/// Absent from Warm Pod settings; a Task Pod command names its incarnation.
-	#[serde(flatten)]
+	/// Absent from Warm Pod settings and from a worker's own request; the
+	/// server's Task Pod command names its incarnation.
+	#[serde(flatten, deserialize_with = "incarnation")]
 	pub incarnation: Option<Incarnation>,
 }
 
@@ -92,11 +93,48 @@ pub struct EnsurePod {
 pub struct Incarnation {
 	pub pod_generation: u64,
 	pub task_generation: u64,
-	/// The claim to mount; `None` mounts or creates the Layer's claim.
+	/// The claim to mount, never replaced by a new one. `None` mounts the
+	/// Layer's claim, and creates it only for a `fresh` or restored Layer.
 	pub claim_uid: Option<String>,
 	/// Where restored bytes came from; never set together with `fresh`.
 	pub restore: Option<String>,
 	pub fresh: bool,
+}
+
+/// A flattened `Option` reads an incomplete incarnation as none, which would
+/// drop the claim the command names. Only a request without any of it has none.
+fn incarnation<'de, D: Deserializer<'de>>(fields: D) -> Result<Option<Incarnation>, D::Error> {
+	#[derive(Deserialize)]
+	struct Named {
+		pod_generation: Option<u64>,
+		task_generation: Option<u64>,
+		claim_uid: Option<String>,
+		restore: Option<String>,
+		fresh: Option<bool>,
+	}
+	match Named::deserialize(fields)? {
+		Named {
+			pod_generation: Some(pod_generation),
+			task_generation: Some(task_generation),
+			claim_uid,
+			restore,
+			fresh: Some(fresh),
+		} => Ok(Some(Incarnation {
+			pod_generation,
+			task_generation,
+			claim_uid,
+			restore,
+			fresh,
+		})),
+		Named {
+			pod_generation: None,
+			task_generation: None,
+			claim_uid: None,
+			restore: None,
+			fresh: None,
+		} => Ok(None),
+		_ => Err(D::Error::custom("incomplete Task Pod incarnation")),
+	}
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -107,6 +145,14 @@ pub struct OperationRequest {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SpaceRequest {
 	pub scratch_space_id: String,
+}
+
+/// `POST /v2/pods/request-system-reset`. The Runner refuses it: only the server
+/// resets a Task Layer.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SystemReset {
+	pub scratch_space_id: Uuid,
+	pub pod_uid: Uuid,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -137,12 +183,6 @@ pub struct StopRun {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Stopped {
 	pub stopped: Vec<String>,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub struct OperationStatus {
-	pub operation_id: String,
-	pub status: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -223,18 +263,66 @@ pub struct ChangeRequest {
 	pub limit: u32,
 }
 
+/// `files/clear-thread`: delete a Thread's files from the Task Layer of a
+/// running Pod. With a ticket, only from the volume the server probed, and at
+/// most once.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ClearThread {
 	pub settings: EnsurePod,
-	pub thread_id: String,
+	pub thread_id: Uuid,
 	#[serde(skip_serializing_if = "Option::is_none")]
-	pub wipe_ticket: Option<String>,
+	pub wipe_ticket: Option<ThreadWipe>,
+}
+
+/// The receipt to leave on the volume, and what the server saw there before.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ThreadWipe {
+	/// Decimal digits.
+	pub ticket: String,
+	#[serde(flatten)]
+	pub expected: ThreadWipePrecondition,
+}
+
+/// `files/clear-status`: whether a volume carries this ticket's receipt.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ClearStatus {
+	pub thread_id: Uuid,
+	pub wipe_ticket: String,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub include_precondition: bool,
+}
+
+/// The Runner's answer about a Thread wipe on one Task Layer volume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadWipeStatus {
+	/// The volume exists and carries this ticket's wipe receipt.
+	pub wiped: bool,
+	pub volume: VolumePresence,
+}
+
+/// Whether the Task Layer's volume exists. An absent volume proves nothing
+/// about a wipe: a stored copy of the Layer may still hold the files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VolumePresence {
+	Present,
+	Absent,
+}
+
+/// A conditional clear is valid only for this exact volume and prior receipt.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ThreadWipeProbe {
+	#[serde(flatten)]
+	pub status: ThreadWipeStatus,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub precondition: Option<ThreadWipePrecondition>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub struct ClearStatus {
-	pub thread_id: String,
-	pub wipe_ticket: String,
+pub struct ThreadWipePrecondition {
+	pub claim_uid: String,
+	/// The receipt of the last wipe of this Thread on the volume.
+	pub receipt: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -341,7 +429,7 @@ pub struct AllocationHealth {
 	pub pod_uid: Option<String>,
 	pub cause: Option<String>,
 	pub asked: Option<String>,
-	pub detail: Option<serde_json::Value>,
+	pub detail: Option<String>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub memory_bytes: Option<u64>,
 	#[serde(skip_serializing_if = "Option::is_none")]
@@ -378,11 +466,15 @@ pub struct Quiesce {}
 pub enum SnapshotRequest {
 	Layer {
 		checkpoint: Checkpoint,
+		/// The volume incarnation to read; another one answers `layer_gone`.
+		claim_uid: Option<String>,
 		task_generation: u64,
 		versions: Versions,
 	},
 	Stint {
 		stint_id: Uuid,
+		/// As in `Layer`.
+		claim_uid: Option<String>,
 	},
 }
 
@@ -422,6 +514,9 @@ pub struct PodEnded {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct LayerRelease {
 	pub scratch_space_id: Uuid,
+	/// `null` when the server never observed the claim. The key itself is
+	/// required, so an incomplete request never deletes a volume.
+	#[serde(deserialize_with = "Option::deserialize")]
 	pub claim_uid: Option<String>,
 	pub task_generation: u64,
 }
@@ -443,7 +538,7 @@ pub enum PoolRequest {
 		pod_id: Uuid,
 		generation: u64,
 		scratch_space_id: Uuid,
-		settings: EnsurePod,
+		settings: Box<EnsurePod>,
 	},
 	Retire {
 		pod_id: Uuid,

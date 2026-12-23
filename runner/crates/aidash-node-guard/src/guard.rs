@@ -168,6 +168,16 @@ fn proof(r: &V, b: &V, status: bool) -> V {
 	}
 	out
 }
+/// Try to delete the runtime of a terminated sandbox now. The watchdog passes a
+/// `snapshot` and leaves this to the cleanup thread: its one loop checks every
+/// sandbox's deadline and must not wait for a slow runtime.
+fn delete_inline(x: &Execution<'_>, b: &V, snapshot: Option<&V>) {
+	if snapshot.is_none()
+		&& let Err(e) = watch::try_delete_queued(x, b, INLINE_DELETE_TIMEOUT_SECS)
+	{
+		eprintln!("runtime cleanup left to the watchdog: {e}")
+	}
+}
 pub fn handle(r: &V, snapshot: Option<&V>) -> Result<V> {
 	let x = Execution::new(r)?;
 	let op = field(r, "action")?;
@@ -206,7 +216,7 @@ pub fn handle(r: &V, snapshot: Option<&V>) -> Result<V> {
 		}
 		stopped(&path, &mut prev)?;
 		drop(area_lock);
-		let _ = watch::try_delete_queued(&x, &prev, INLINE_DELETE_TIMEOUT_SECS);
+		delete_inline(&x, &prev, snapshot);
 		return Ok(proof(r, &prev, false));
 	}
 	if terminal {
@@ -230,7 +240,7 @@ pub fn handle(r: &V, snapshot: Option<&V>) -> Result<V> {
 			match op {
 				"terminate" => {
 					drop(area_lock);
-					let _ = watch::try_delete_queued(&x, &prev, INLINE_DELETE_TIMEOUT_SECS);
+					delete_inline(&x, &prev, snapshot);
 					return Ok(proof(r, &prev, true));
 				}
 				"status" | "cell_status" => return Ok(proof(r, &prev, true)),
@@ -338,7 +348,7 @@ pub fn handle(r: &V, snapshot: Option<&V>) -> Result<V> {
 			if op == "delete" {
 				watch::delete_and_dequeue(&x, &b, 15)?;
 			} else {
-				let _ = watch::try_delete_queued(&x, &b, INLINE_DELETE_TIMEOUT_SECS);
+				delete_inline(&x, &b, snapshot);
 			}
 			Ok(proof(r, &b, false))
 		}

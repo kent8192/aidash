@@ -84,21 +84,25 @@ fn every_admitted_request_or_media_change_has_a_distinct_identity(
 	}
 	assert_ne!(request.inference_digest(), before);
 }
-#[rstest]
-#[case::audio(true, "unsupported Responses input")]
-#[case::format(false, "unsupported response format")]
-fn unsupported_responses_input_never_passes_admission(#[case] audio: bool, #[case] reason: &str) {
+/// OpenRouter's Responses API takes audio (ADR 0251); the plan adapter refuses
+/// it before any request.
+#[test]
+fn responses_admission_accepts_audio_and_refuses_an_unsupported_format() {
 	let mut request = ModelRequest {
 		input_format: InputFormat::Responses,
 		..Default::default()
 	};
-	if audio {
-		request.content_parts.push(ContentPart::Audio {
-			format: "wav".into(),
-			bytes: b"RIFF0000WAVE".to_vec(),
-		});
-	} else {
-		request.response_format = Some(json!({"type":"unsupported"}));
-	}
-	assert!(request.validate().unwrap_err().to_string().contains(reason));
+	request.content_parts.push(ContentPart::Audio {
+		format: "wav".into(),
+		bytes: b"RIFF0000WAVE".to_vec(),
+	});
+	request.validate().unwrap();
+	request.response_format = Some(json!({"type":"unsupported"}));
+	assert!(
+		request
+			.validate()
+			.unwrap_err()
+			.to_string()
+			.contains("unsupported response format")
+	);
 }

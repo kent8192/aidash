@@ -12,7 +12,11 @@ pub async fn cancel_if_scoped(
 	}
 	if repository.remote_grant(&run.metadata()).await? {
 		repository
-			.save_receiver(&run.cancelled_delivery(), token, "execution.cancelled")
+			.save_receiver(
+				&run.cancelled_delivery(),
+				token,
+				aidash_domain::run_state::RunEventKind::Cancelled,
+			)
 			.await?;
 		return Ok(true);
 	}

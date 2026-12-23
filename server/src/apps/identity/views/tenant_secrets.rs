@@ -16,7 +16,12 @@ pub async fn list(
 	#[inject] actor: Actor,
 	Path(tenant): Path<String>,
 ) -> ViewResult<Response> {
-	response(service.list(actor, tenant).await)
+	response(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.list(outside, actor, tenant).await,
+		))
+		.await,
+	)
 }
 #[get(
 	"/api/tenants/{tenant}/secrets/{name}",
@@ -29,7 +34,12 @@ pub async fn get_record(
 	#[inject] actor: Actor,
 	Path((tenant, name)): Path<(String, String)>,
 ) -> ViewResult<Response> {
-	response(service.get(actor, tenant, name, query.owner).await)
+	response(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.get(outside, actor, tenant, name, query.owner).await,
+		))
+		.await,
+	)
 }
 #[put(
 	"/api/tenants/{tenant}/secrets/{name}",
@@ -42,7 +52,12 @@ pub async fn put_record(
 	Path((tenant, name)): Path<(String, String)>,
 	Json(input): Json<Write>,
 ) -> ViewResult<Response> {
-	response(service.put(actor, tenant, name, input).await)
+	response(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.put(outside, actor, tenant, name, input).await,
+		))
+		.await,
+	)
 }
 #[delete(
 	"/api/tenants/{tenant}/secrets/{name}",
@@ -55,5 +70,10 @@ pub async fn delete_record(
 	Path((tenant, name)): Path<(String, String)>,
 	Json(input): Json<Revision>,
 ) -> ViewResult<Response> {
-	response(service.delete(actor, tenant, name, input).await)
+	response(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.delete(outside, actor, tenant, name, input).await,
+		))
+		.await,
+	)
 }

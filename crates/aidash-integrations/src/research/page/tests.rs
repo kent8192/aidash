@@ -66,10 +66,16 @@ async fn html_pages_become_bounded_inert_lines() {
 		body,
 	)])
 	.await;
-	let page = reader(address)
-		.fetch(&Url::parse("http://example.com/page").unwrap())
-		.await
-		.unwrap();
+	let page = aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			reader(address)
+				.fetch(outside, &Url::parse("http://example.com/page").unwrap())
+				.await
+		},
+	))
+	.await
+	.unwrap();
 	assert_eq!(page.title.as_deref(), Some("Example & Co"));
 	let texts = page
 		.lines
@@ -104,8 +110,15 @@ async fn redirects_are_admitted_again_before_any_request() {
 			Ok(())
 		}
 	};
-	let outcome = reader
-		.fetch(&Url::parse("http://example.com/").unwrap())
+	let outcome =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				reader
+					.fetch(outside, &Url::parse("http://example.com/").unwrap())
+					.await
+			},
+		))
 		.await;
 	assert_eq!(outcome, Err(Failure::NonPublicDestination));
 }
@@ -120,9 +133,13 @@ async fn redirects_never_leave_the_approved_destination_host() {
 	)])
 	.await;
 	assert_eq!(
-		reader(address)
-			.fetch(&Url::parse("http://example.com/").unwrap())
-			.await,
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| reader(address)
+				.fetch(outside, &Url::parse("http://example.com/").unwrap())
+				.await
+		))
+		.await,
 		Err(Failure::CrossHostRedirect)
 	);
 }
@@ -135,10 +152,16 @@ async fn a_redirect_fragment_is_dropped_from_the_fetched_page_address() {
 		http("200 OK", "Content-Type: text/plain\r\n", "Next page"),
 	])
 	.await;
-	let page = reader(address)
-		.fetch(&Url::parse("http://example.com/").unwrap())
-		.await
-		.unwrap();
+	let page = aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			reader(address)
+				.fetch(outside, &Url::parse("http://example.com/").unwrap())
+				.await
+		},
+	))
+	.await
+	.unwrap();
 	assert_eq!(page.url, "http://example.com/next");
 	assert!(page.validate().is_ok());
 }
@@ -166,9 +189,16 @@ async fn names_resolving_to_private_addresses_are_refused_before_connecting() {
 		..PageReader::default()
 	};
 	assert_eq!(
-		reader
-			.fetch(&Url::parse("https://rebinding.example.com/").unwrap())
-			.await,
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| reader
+				.fetch(
+					outside,
+					&Url::parse("https://rebinding.example.com/").unwrap()
+				)
+				.await
+		))
+		.await,
 		Err(Failure::NonPublicDestination)
 	);
 }
@@ -197,9 +227,13 @@ async fn unusable_responses_are_typed_failures(
 ) {
 	let address = serve(vec![http(status, headers, body)]).await;
 	assert_eq!(
-		reader(address)
-			.fetch(&Url::parse("http://example.com/").unwrap())
-			.await,
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| reader(address)
+				.fetch(outside, &Url::parse("http://example.com/").unwrap())
+				.await
+		))
+		.await,
 		Err(expected)
 	);
 }
@@ -209,10 +243,16 @@ async fn unusable_responses_are_typed_failures(
 async fn a_declared_charset_decodes_the_page() {
 	let mut response = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; Charset=\"windows-1252\"\r\nContent-Length: 4\r\nConnection: close\r\n\r\n".to_vec();
 	response.extend_from_slice(b"caf\xe9");
-	let page = reader(serve(vec![response]).await)
-		.fetch(&Url::parse("http://example.com/").unwrap())
-		.await
-		.unwrap();
+	let page = aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			reader(serve(vec![response]).await)
+				.fetch(outside, &Url::parse("http://example.com/").unwrap())
+				.await
+		},
+	))
+	.await
+	.unwrap();
 	assert_eq!(page.lines[0].text, "café");
 }
 
@@ -351,9 +391,13 @@ async fn responses_beyond_the_size_cap_are_refused() {
 	let body = "x".repeat(MAX_RAW_BYTES + 1);
 	let address = serve(vec![http("200 OK", "Content-Type: text/plain\r\n", &body)]).await;
 	assert_eq!(
-		reader(address)
-			.fetch(&Url::parse("http://example.com/").unwrap())
-			.await,
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| reader(address)
+				.fetch(outside, &Url::parse("http://example.com/").unwrap())
+				.await
+		))
+		.await,
 		Err(Failure::ResponseTooLarge)
 	);
 }
@@ -375,9 +419,13 @@ async fn a_whole_read_is_bounded_by_its_deadline() {
 	};
 	let started = std::time::Instant::now();
 	assert_eq!(
-		reader
-			.fetch(&Url::parse("http://example.com/").unwrap())
-			.await,
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| reader
+				.fetch(outside, &Url::parse("http://example.com/").unwrap())
+				.await
+		))
+		.await,
 		Err(Failure::Timeout)
 	);
 	assert!(started.elapsed() < Duration::from_secs(5));
@@ -413,10 +461,19 @@ fn two_page_pdf() -> Vec<u8> {
 async fn pdf_pages_become_lines_with_their_page_numbers(#[case] headers: &str) {
 	let bytes = two_page_pdf();
 	let address = serve(vec![http_bytes("200 OK", headers, &bytes)]).await;
-	let page = pdf_reader(address)
-		.fetch(&Url::parse("http://example.com/report.pdf").unwrap())
-		.await
-		.unwrap();
+	let page = aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			pdf_reader(address)
+				.fetch(
+					outside,
+					&Url::parse("http://example.com/report.pdf").unwrap(),
+				)
+				.await
+		},
+	))
+	.await
+	.unwrap();
 	assert_eq!(page.media_type, "application/pdf");
 	assert_eq!(
 		page.raw_digest,
@@ -444,8 +501,15 @@ async fn a_generic_binary_that_is_not_a_pdf_is_unsupported() {
 		b"\x7fELF not a document",
 	)])
 	.await;
-	let outcome = pdf_reader(address)
-		.fetch(&Url::parse("http://example.com/download").unwrap())
+	let outcome =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				pdf_reader(address)
+					.fetch(outside, &Url::parse("http://example.com/download").unwrap())
+					.await
+			},
+		))
 		.await;
 	assert_eq!(outcome, Err(Failure::UnsupportedMedia));
 }
@@ -462,8 +526,18 @@ async fn pdfs_have_their_own_size_limit() {
 	.await;
 	let mut reader = pdf_reader(address);
 	reader.max_pdf_bytes = bytes.len() - 1;
-	let outcome = reader
-		.fetch(&Url::parse("http://example.com/report.pdf").unwrap())
+	let outcome =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				reader
+					.fetch(
+						outside,
+						&Url::parse("http://example.com/report.pdf").unwrap(),
+					)
+					.await
+			},
+		))
 		.await;
 	assert_eq!(outcome, Err(Failure::ResponseTooLarge));
 }
@@ -490,9 +564,19 @@ async fn pdf_engine_failures_reach_the_host(#[case] failure: Failure) {
 		&two_page_pdf(),
 	)])
 	.await;
-	let outcome = reader(address)
-		.with_pdf_engine(Arc::new(Scripted(Err(failure), Duration::ZERO)))
-		.fetch(&Url::parse("http://example.com/report.pdf").unwrap())
+	let outcome =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				reader(address)
+					.with_pdf_engine(Arc::new(Scripted(Err(failure), Duration::ZERO)))
+					.fetch(
+						outside,
+						&Url::parse("http://example.com/report.pdf").unwrap(),
+					)
+					.await
+			},
+		))
 		.await;
 	assert_eq!(outcome, Err(failure));
 }
@@ -512,8 +596,18 @@ async fn a_parse_that_outlives_the_read_deadline_leaves_the_page_unreadable() {
 		Duration::from_secs(30),
 	)));
 	reader.timeout = Duration::from_millis(500);
-	let outcome = reader
-		.fetch(&Url::parse("http://example.com/report.pdf").unwrap())
+	let outcome =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				reader
+					.fetch(
+						outside,
+						&Url::parse("http://example.com/report.pdf").unwrap(),
+					)
+					.await
+			},
+		))
 		.await;
 	assert_eq!(outcome, Err(Failure::ExtractionFailed));
 }

@@ -87,7 +87,7 @@ fn builtin_semantic_router(
 					let replay = replay_reflection.load(Ordering::SeqCst);
 					async move {
 						assert_eq!(request["reasoning_effort"], "high");
-                        let call = reflections.fetch_add(1, Ordering::SeqCst);
+						let call = reflections.fetch_add(1, Ordering::SeqCst);
 						if replay && call == 0 {
 							return reinhardt::Response::new(http::StatusCode::SERVICE_UNAVAILABLE);
 						}
@@ -95,11 +95,7 @@ fn builtin_semantic_router(
 							request["messages"][1]["content"].as_str().unwrap(),
 						).unwrap();
 						let unit = &context["context"][0];
-						let step = if replay && call % 2 == 1 {
-							json!({"step":"recall","query":{"text":"water","time":null,"kinds":[],"max_tokens":8192}})
-						} else {
-							json!({"step":"answer","reflection":{"text":"The office plants need water.","evidence":[{"kind":"unit","bank":unit["bank"],"id":unit["id"],"revision":unit["revision"]}]}})
-						};
+						let step = json!({"step":"answer","reflection":{"text":"The office plants need water.","evidence":[{"kind":"unit","bank":unit["bank"],"id":unit["id"],"revision":unit["revision"]}]}});
 						reinhardt::Response::ok()
 							.with_json(&json!({"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":step.to_string()}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}))
 							.unwrap()
@@ -109,12 +105,12 @@ fn builtin_semantic_router(
 			.into_server_router(),
 	)
 }
-struct BuiltinSemanticProvider {
+pub(super) struct BuiltinSemanticProvider {
 	state: BuiltinSemanticState,
-	server: reinhardt::test::fixtures::server::TestServerGuard,
+	pub(super) server: reinhardt::test::fixtures::server::TestServerGuard,
 }
 #[fixture]
-async fn builtin_semantic_provider(
+pub(super) async fn builtin_semantic_provider(
 	#[from(builtin_semantic_state)] state: BuiltinSemanticState,
 	#[from(builtin_semantic_router)]
 	#[with(state.clone())]
@@ -286,12 +282,16 @@ async fn builtin_memory_uses_thread_index_embedding(
 	.await
 	.unwrap();
 	assert_eq!(projection_state(&store, friday).await, None);
-	aidash_server::semantic::service::configure(
-		&store,
-		&actor,
-		thread,
-		index_change(&endpoint, 1, true, false),
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::semantic::service::configure(
+			outside,
+			&store,
+			&actor,
+			thread,
+			index_change(&endpoint, 1, true, false),
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	assert!(projection_state(&store, friday).await.is_some());
@@ -469,23 +469,32 @@ async fn builtin_memory_uses_thread_index_embedding(
 
 	// The warning counts the two vectors, excluding the pending projection.
 	// Disabling the index deletes the facts' embeddings, so it must be confirmed.
-	let refused = aidash_server::semantic::service::configure(
-		&store,
-		&actor,
-		thread,
-		index_change(&endpoint, 2, false, false),
-	)
-	.await;
+	let refused =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::semantic::service::configure(
+				outside,
+				&store,
+				&actor,
+				thread,
+				index_change(&endpoint, 2, false, false),
+			)
+			.await
+		}))
+		.await;
 	assert!(
 		matches!(&refused, Err(aidash_server::Error::Conflict(message)) if message.contains("deletes the embeddings of 2 memory facts")),
 		"unexpected unconfirmed change: {refused:?}"
 	);
-	aidash_server::semantic::service::configure(
-		&store,
-		&actor,
-		thread,
-		index_change(&endpoint, 2, false, true),
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::semantic::service::configure(
+			outside,
+			&store,
+			&actor,
+			thread,
+			index_change(&endpoint, 2, false, true),
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	assert_eq!(recall(&store, &bank, question).await, Recall::Empty);
@@ -512,12 +521,16 @@ async fn builtin_memory_uses_thread_index_embedding(
 		projection_state(&store, friday).await.as_deref(),
 		Some("DELETED")
 	);
-	aidash_server::semantic::service::configure(
-		&store,
-		&actor,
-		thread,
-		index_change(&endpoint, 3, true, false),
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::semantic::service::configure(
+			outside,
+			&store,
+			&actor,
+			thread,
+			index_change(&endpoint, 3, true, false),
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	assert_eq!(
@@ -534,6 +547,142 @@ fn builtin_config() -> serde_json::Value {
 		.find(memory_defaults::is_builtin_memory)
 		.unwrap()
 		.config
+}
+
+/// Replay the same Run tool call after a READY projection temporarily lost
+/// its vector. The original query shares no tokens with the indexed fact.
+pub(super) async fn missing_vector_replay(
+	f: &aidash_server::federation::Federation,
+	run: aidash_domain::Run,
+	thread: Uuid,
+	endpoint: &str,
+	fixture: BuiltinSemanticProvider,
+) {
+	let store = &f.store;
+	let worker = Uuid::new_v4();
+	let leased = store.lease_run(worker, 120).await.unwrap().unwrap();
+	assert_eq!(leased.id, run.id);
+	let run = leased;
+	// Reflection inference belongs to the worker's open Stint.
+	let execution = Query::select()
+		.expr(Expr::value(Uuid::new_v4()))
+		.columns(["tenant", "id", "agent_id", "agent_version", "node"].map(Alias::new))
+		.expr(Expr::current_timestamp())
+		.column(Alias::new("lease_owner"))
+		.from(Alias::new("task_executions"))
+		.and_where(Expr::col("id").eq(Expr::value(run.id)))
+		.and_where(Expr::col("lease_owner").eq(Expr::value(worker)))
+		.to_owned();
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::native::query(
+		&Query::insert()
+			.into_table(Alias::new("stints"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"run_id",
+					"agent_id",
+					"agent_version",
+					"node",
+					"started_at",
+					"lease_owner",
+				]
+				.map(Alias::new),
+			)
+			.from_subquery(execution)
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	let vector = index_change(endpoint, 1, true, false).spec.vector;
+	let transport = aidash_server::bootstrap::semantic_transport(store);
+	let (point, collection, payload): (Uuid, String, serde_json::Value) =
+		aidash_server::database::native::query_as(
+			&Query::select()
+				.columns(["id", "collection", "payload"].map(Alias::new))
+				.from(Alias::new("semantic_vectors"))
+				.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.columns(&["id", "collection", "payload"])
+		.fetch_one(store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+	transport
+		.delete_point(&vector, &collection, point)
+		.await
+		.unwrap();
+	let ctx = aidash_server::tool::ToolContext {
+		home: aidash_server::federation::Home::new(f.clone(), run.clone()),
+		store: store.clone(),
+		run,
+		scope: aidash_application::tenancy::TenancyScope::tenant("acme").unwrap(),
+	};
+	let tools = aidash_server::tool::builtins();
+	let reflect = &tools["memory_reflect"];
+	let query = json!({"text":"water","time":null,"kinds":[],"max_tokens":8192});
+	fixture
+		.state
+		.replay_reflection
+		.store(true, Ordering::SeqCst);
+	let embeddings = || fixture.state.embedding_calls.load(Ordering::SeqCst);
+	let before = embeddings();
+	let failed =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			reflect
+				.invoke(outside, &ctx, query.clone(), "missing-vector")
+				.await
+		}))
+		.await
+		.unwrap();
+	assert_eq!(failed["error"]["kind"], "memory_unavailable");
+	assert_eq!(fixture.state.reflection_calls.load(Ordering::SeqCst), 1);
+	assert_eq!(embeddings(), before + 1);
+	transport
+		.upsert(&vector, &collection, point, &[0., 1., 0.], payload)
+		.await
+		.unwrap();
+	let operation: Uuid = aidash_server::database::native::query_scalar(
+		&Query::select()
+			.column(Alias::new("operation_id"))
+			.from(Alias::new("memory_model_attempts"))
+			.and_where(Expr::col("thread_index_fallback").eq(Expr::value(true)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(store.pool.in_scope(&TEST_FIXTURE))
+	.await
+	.expect("the required reflection call recorded the keyword fallback");
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::native::query(
+		&Query::update()
+			.table(Alias::new("memory_model_attempts"))
+			.value(
+				Alias::new("created_at"),
+				Expr::value(chrono::Utc::now() - chrono::Duration::hours(1)),
+			)
+			.and_where(Expr::col("operation_id").eq(Expr::value(operation)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	let replayed =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			reflect.invoke(outside, &ctx, query, "missing-vector").await
+		}))
+		.await
+		.unwrap();
+	assert!(replayed.get("error").is_none(), "{replayed}");
+	assert_eq!(fixture.state.reflection_calls.load(Ordering::SeqCst), 2);
+	assert_eq!(
+		embeddings(),
+		before + 1,
+		"replay must retain keyword fallback even after vector repair"
+	);
 }
 
 /// A configured bank whose two facts the Thread index has embedded: the

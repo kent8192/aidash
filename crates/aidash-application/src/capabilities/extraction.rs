@@ -208,6 +208,7 @@ fn finished(observed: &Value) -> Option<(Summary, Option<OutputFile>)> {
 /// A one-shot operation's Runner requests, charged to its Tenant, its original
 /// and the sink its output goes to.
 struct Transport<'a> {
+	outside: &'a mut crate::OutsideTx,
 	transport: &'a dyn RunnerTransport,
 	tenant: &'a str,
 	source: &'a mut dyn OriginalSource,
@@ -216,6 +217,7 @@ struct Transport<'a> {
 
 /// A Runner request charged to `tenant`.
 async fn send(
+	outside: &mut crate::OutsideTx,
 	transport: &dyn RunnerTransport,
 	tenant: &str,
 	method: &str,
@@ -229,7 +231,9 @@ async fn send(
 	{
 		input["usage_tenant"] = json!(tenant);
 	}
-	transport.request(method, path, body.as_ref()).await
+	transport
+		.request(outside, method, path, body.as_ref())
+		.await
 }
 
 fn no_sink() -> Error {
@@ -239,7 +243,15 @@ fn no_sink() -> Error {
 #[async_trait]
 impl OutputTransfer for Transport<'_> {
 	async fn request(&mut self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
-		send(self.transport, self.tenant, method, path, body).await
+		send(
+			self.outside,
+			self.transport,
+			self.tenant,
+			method,
+			path,
+			body,
+		)
+		.await
 	}
 	async fn begin(&mut self, size: u64) -> Result<()> {
 		self.sink.as_mut().ok_or_else(no_sink)?.begin(size).await
@@ -390,11 +402,6 @@ async fn drive(port: &mut dyn OneShotPort, job: DocumentJob) -> Result<Value> {
 		);
 	let mut pause = std::time::Duration::from_millis(250);
 	while !terminal(&observed) {
-		if observed["status"] == "absent" {
-			return Err(Error::Conflict(
-				"RUNTIME_UNAVAILABLE: the Runner lost the operation".into(),
-			));
-		}
 		if tokio::time::Instant::now() >= deadline {
 			return Err(Error::Conflict(
 				"RUNTIME_UNAVAILABLE: the Runner did not settle the operation after its time"
@@ -403,7 +410,13 @@ async fn drive(port: &mut dyn OneShotPort, job: DocumentJob) -> Result<Value> {
 		}
 		tokio::time::sleep(pause).await;
 		pause = (pause * 2).min(std::time::Duration::from_secs(2));
-		observed = verify(id, port.request("GET", &path, None).await?)?;
+		let reply = port.request("GET", &path, None).await?;
+		if reply["status"] == "absent" {
+			return Err(Error::Conflict(
+				"RUNTIME_UNAVAILABLE: the Runner lost the operation".into(),
+			));
+		}
+		observed = verify(id, reply)?;
 	}
 	Ok(observed)
 }
@@ -551,11 +564,13 @@ impl Held {
 /// document could not be read settles with `extraction_failed`; an operation
 /// the Runner ended without completing is an error, tried again later.
 pub async fn extract_held(
+	outside: &mut crate::OutsideTx,
 	shot: &OneShot<'_>,
 	source: &mut dyn OriginalSource,
 	original: &Original,
 ) -> Result<Held> {
 	let mut port = Transport {
+		outside,
 		transport: shot.transport,
 		tenant: shot.tenant,
 		source,
@@ -603,12 +618,18 @@ pub async fn extract_held(
 }
 
 /// Stream a held extraction's text into `sink`, part by part.
-pub async fn stream_text(shot: &OneShot<'_>, held: &Held, sink: &mut dyn OutputSink) -> Result<()> {
+pub async fn stream_text(
+	outside: &mut crate::OutsideTx,
+	shot: &OneShot<'_>,
+	held: &Held,
+	sink: &mut dyn OutputSink,
+) -> Result<()> {
 	let Some(file) = &held.text else {
 		return Ok(());
 	};
 	let mut empty = Empty;
 	let mut port = Transport {
+		outside,
 		transport: shot.transport,
 		tenant: shot.tenant,
 		source: &mut empty,
@@ -618,12 +639,13 @@ pub async fn stream_text(shot: &OneShot<'_>, held: &Held, sink: &mut dyn OutputS
 }
 
 /// Remove a held extraction from the Runner.
-pub async fn release(shot: &OneShot<'_>, held: &Held) {
+pub async fn release(outside: &mut crate::OutsideTx, shot: &OneShot<'_>, held: &Held) {
 	if held.operation.is_nil() {
 		return;
 	}
 	let mut empty = Empty;
 	let mut port = Transport {
+		outside,
 		transport: shot.transport,
 		tenant: shot.tenant,
 		source: &mut empty,
@@ -645,14 +667,15 @@ impl OriginalSource for Empty {
 /// Reference Documents use this (#1168 decision 7); an extraction that fails
 /// is refused with `EXTRACTION_FAILED`.
 pub async fn extract_once(
+	outside: &mut crate::OutsideTx,
 	shot: &OneShot<'_>,
 	source: &mut dyn OriginalSource,
 	original: &Original,
 	sink: &mut dyn OutputSink,
 ) -> Result<Extracted> {
-	let held = extract_held(shot, source, original).await?;
-	let streamed = stream_text(shot, &held, sink).await;
-	release(shot, &held).await;
+	let held = extract_held(outside, shot, source, original).await?;
+	let streamed = stream_text(outside, shot, &held, sink).await;
+	release(outside, shot, &held).await;
 	streamed?;
 	if held.extracted.summary.state == "extraction_failed" {
 		return Err(Error::Conflict("EXTRACTION_FAILED".into()));
@@ -663,6 +686,7 @@ pub async fn extract_once(
 /// Read one document location on the Runner. Image requests stream the PNG
 /// into `sink`. Text-only requests return a bounded excerpt in the summary.
 pub async fn render_once(
+	outside: &mut crate::OutsideTx,
 	shot: &OneShot<'_>,
 	source: &mut dyn OriginalSource,
 	original: &Original,
@@ -682,6 +706,7 @@ pub async fn render_once(
 		)?,
 	};
 	let mut port = Transport {
+		outside,
 		transport: shot.transport,
 		tenant: shot.tenant,
 		source,
@@ -697,10 +722,21 @@ pub async fn render_once(
 	.await?;
 	let digest = observed["result_digest"].as_str().ok_or(Error::Forbidden)?;
 	let result = async {
-		let summary = (observed["status"] == "completed")
-			.then(|| rules::summary::<RenderSummary>(&observed))
-			.flatten()
-			.ok_or_else(|| Error::Conflict("PAGE_IMAGE_FAILED".into()))?;
+		if observed["status"] != "completed" {
+            let cause = &observed["error"];
+            if cause["code"] == "DEADLINE_EXPIRED" {
+                return Err(page_timeout());
+            }
+            let code = cause["code"].as_str().unwrap_or("UNKNOWN");
+            let diagnostic = cause["message"].as_str().unwrap_or("No Runner diagnostic");
+            // The last lines of a program's output name what stopped it.
+            let from = diagnostic.char_indices().rev().nth(511).map_or(0, |(at, _)| at);
+            let detail: String = format!("{code:.64}: {}", &diagnostic[from..]).chars()
+                .map(|c| if c.is_control() { ' ' } else { c }).collect();
+            return Err(Error::Conflict(format!("PAGE_IMAGE_FAILED: {detail}")));
+        }
+        let summary = rules::summary::<RenderSummary>(&observed)
+            .ok_or_else(|| Error::Conflict("PAGE_IMAGE_FAILED".into()))?;
 		match summary.state.as_str() {
 			"sheets" if target.visual.list_sheets => return Ok(summary),
             "text" if target.text_only => return Ok(summary),
@@ -721,12 +757,8 @@ pub async fn render_once(
 			}
 			"revisions_unavailable" => return Err(Error::Invalid("The document could not be displayed with revisions applied".into())),
             "office_timeout" => return Err(Error::Invalid("OFFICE_TIMEOUT: exporting the document exceeded 90 s".into())),
-			"page_timeout" => {
-				return Err(Error::Invalid(
-					"PAGE_TIMEOUT: the page took longer than 30 s to draw".into(),
-				));
-			}
-			_ => return Err(Error::Conflict("PAGE_IMAGE_FAILED".into())),
+			"page_timeout" => return Err(page_timeout()),
+            _ => return Err(Error::Conflict("PAGE_IMAGE_FAILED".into())),
 		}
 		let file = rules::output_file(&observed, rules::PAGE_IMAGE_OUTPUT)
 			.ok_or_else(|| Error::Conflict("PAGE_IMAGE_FAILED".into()))?;
@@ -764,6 +796,10 @@ impl OutputSink for Collected {
 		self.digest = Some(digest.to_owned());
 		Ok(())
 	}
+}
+
+fn page_timeout() -> Error {
+	Error::Invalid("PAGE_TIMEOUT: the page took longer than 30 s to draw".into())
 }
 
 #[cfg(test)]

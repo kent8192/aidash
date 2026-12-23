@@ -481,6 +481,9 @@ fn causal_extraction_binds_only_admitted_batch_ids_and_keeps_claims_unverified()
 			effect: 1,
 			weight: 0.8,
 		}],
+		topic_slug: None,
+		title: None,
+		summary: None,
 	};
 	let admit = |batch: Extraction| batch.admit(std::slice::from_ref(&proof), &bounds());
 	let result = admit(batch())
@@ -542,22 +545,46 @@ fn causal_extraction_binds_only_admitted_batch_ids_and_keeps_claims_unverified()
 /// #1163: one fact the host cannot admit is dropped on its own; the rest of
 /// the range is still learned, and causal relations follow the kept facts.
 #[rstest::rstest]
-#[case::no_evidence(extracted("dropped", vec![]), "fact cites no evidence")]
-#[case::unsupplied_evidence(extracted("dropped", vec![1]), "not supplied")]
-#[case::blank_text(extracted("  ", vec![0]), "exceeds its declared bounds")]
+#[case::no_evidence(extracted("dropped", vec![]), extraction::DropReason::MissingEvidence)]
+#[case::unsupplied_evidence(
+	extracted("dropped", vec![0, 7]),
+	extraction::DropReason::InvalidEvidenceIndex(7)
+)]
+#[case::blank_text(
+	extracted("  ", vec![0]),
+	extraction::DropReason::Content(ContentValidationError::EmptyText)
+)]
+#[case::oversized_text(
+	extracted(&"x".repeat(1024), vec![0]),
+	extraction::DropReason::Content(ContentValidationError::UnitBytesExceeded)
+)]
+#[case::inverted_time(
+	extraction::ExtractedFact {
+		occurred: Some(inverted_time()),
+		..extracted("dropped", vec![0])
+	},
+	extraction::DropReason::Content(ContentValidationError::InvertedTimeRange)
+)]
+#[case::invalid_supplied_evidence(
+	extracted("dropped", vec![1]),
+	extraction::DropReason::Content(ContentValidationError::InvalidEvidence)
+)]
 fn an_unadmittable_fact_is_dropped_without_losing_the_batch(
 	#[case] bad: extraction::ExtractedFact,
-	#[case] reason: &str,
+	#[case] reason: extraction::DropReason,
 ) {
 	use extraction::{CausalRelation, Extraction};
 	// Arrange
 	let proof = journal_proof();
+	let invalid = Evidence::JournalRange {
+		run_id: Uuid::nil(),
+		from_seq: 1,
+		through_seq: 1,
+	};
+	let mut kept = extracted("kept before", vec![0, 0]);
+	kept.entities = vec![raw_entity("Kestrel", "device", &["KESTREL"])];
 	let batch = Extraction {
-		facts: vec![
-			extracted("kept before", vec![0, 0]),
-			bad,
-			extracted("kept after", vec![0]),
-		],
+		facts: vec![kept, bad, extracted("kept after", vec![0])],
 		causal: vec![
 			CausalRelation {
 				cause: 0,
@@ -570,12 +597,13 @@ fn an_unadmittable_fact_is_dropped_without_losing_the_batch(
 				weight: 0.7,
 			},
 		],
+		topic_slug: None,
+		title: None,
+		summary: None,
 	};
 
 	// Act
-	let admitted = batch
-		.admit(std::slice::from_ref(&proof), &bounds())
-		.unwrap();
+	let admitted = batch.admit(&[proof.clone(), invalid], &bounds()).unwrap();
 
 	// Assert
 	let texts: Vec<_> = admitted
@@ -584,13 +612,11 @@ fn an_unadmittable_fact_is_dropped_without_losing_the_batch(
 		.map(|fact| fact.text.as_str())
 		.collect();
 	assert_eq!(texts, ["kept before", "kept after"]);
-	assert_eq!(admitted.dropped.len(), 1);
-	assert_eq!(admitted.dropped[0].index, 1);
-	assert!(
-		admitted.dropped[0].reason.contains(reason),
-		"{}",
-		admitted.dropped[0].reason
+	assert_eq!(
+		admitted.dropped(),
+		[extraction::Dropped { index: 1, reason }]
 	);
+	assert_eq!(admitted.canonicalization.deduped_aliases, 1);
 	// A repeated position cites the evidence once.
 	assert_eq!(admitted.facts[0].evidence, vec![proof]);
 	assert_eq!(admitted.causal.len(), 1);
@@ -598,6 +624,106 @@ fn an_unadmittable_fact_is_dropped_without_losing_the_batch(
 		(admitted.causal[0].cause, admitted.causal[0].effect),
 		(0, 1)
 	);
+}
+
+/// Every object of a strict schema names all of its properties as required and
+/// allows no others.
+fn assert_strict(schema: &serde_json::Value) {
+	if let Some(properties) = schema["properties"].as_object() {
+		assert_eq!(schema["additionalProperties"], false, "{schema}");
+		let required: BTreeSet<_> = schema["required"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|key| key.as_str().unwrap())
+			.collect();
+		assert_eq!(
+			required,
+			properties.keys().map(String::as_str).collect(),
+			"{schema}"
+		);
+		properties.values().for_each(assert_strict);
+	}
+	if schema["items"].is_object() {
+		assert_strict(&schema["items"]);
+	}
+	for option in schema["anyOf"].as_array().into_iter().flatten() {
+		assert_strict(option);
+	}
+}
+
+fn roundtrip<T: Serialize + serde::de::DeserializeOwned>(
+	answer: serde_json::Value,
+) -> serde_json::Result<serde_json::Value> {
+	serde_json::to_value(serde_json::from_value::<T>(answer)?)
+}
+
+/// The provider enforces the hand-written schema while the host reads the
+/// typed answer, and saved attempts are read back as that type. Both must
+/// accept the same answer, including names that are only repaired later.
+#[rstest::rstest]
+#[case::extraction(
+	extraction::Extraction::response_format(),
+	serde_json::json!([0]),
+	serde_json::json!({
+		"causal":[{"cause":0,"effect":1,"weight":0.5}],
+		"topic_slug":null,"title":null,"summary":null
+	}),
+	roundtrip::<extraction::Extraction>
+)]
+#[case::closing(
+	closing::Answer::response_format(),
+	serde_json::json!([{"from_seq":1,"through_seq":2}]),
+	serde_json::json!({"more":false,"topic_slug":null,"title":null,"summary":null}),
+	roundtrip::<closing::Answer>
+)]
+fn response_schemas_match_the_typed_answers(
+	#[case] format: serde_json::Value,
+	#[case] evidence: serde_json::Value,
+	#[case] mut answer: serde_json::Value,
+	#[case] roundtrip: fn(serde_json::Value) -> serde_json::Result<serde_json::Value>,
+) {
+	let schema = &format["json_schema"]["schema"];
+	assert_eq!(format["json_schema"]["strict"], true);
+	assert_strict(schema);
+	// Both contracts share this shape. It is part of the request digest, so a
+	// change here stops the replay of extraction jobs already in flight.
+	assert_eq!(
+		schema["properties"]["facts"]["items"]["properties"]["entities"],
+		serde_json::json!({"type":"array","items":{
+			"type":"object","additionalProperties":false,
+			"required":["name","category","aliases"],
+			"properties":{
+				"name":{"type":"string"},
+				"category":{"type":"string"},
+				"aliases":{"type":"array","items":{"type":"string"}}
+			}
+		}})
+	);
+	let fact = serde_json::json!({
+		"text":"t","kind":"world","learning":"fact",
+		"occurred":{"start":"2026-01-01T00:00:00Z","end":"2026-01-02T00:00:00Z"},
+		"entities":[{"name":"Kestrel","category":"device","aliases":["Kestrel"," KESTREL ","","K-1"]}],
+		"evidence":evidence
+	});
+	answer["facts"] = serde_json::json!([fact, fact]);
+	let validator = jsonschema::validator_for(schema).unwrap();
+
+	assert!(validator.is_valid(&answer));
+	let written = roundtrip(answer.clone()).unwrap();
+	assert_eq!(
+		written, answer,
+		"a saved attempt keeps the model's own names"
+	);
+	assert!(validator.is_valid(&written));
+
+	let mut unknown = answer.clone();
+	unknown["facts"][0]["entities"][0]["kind"] = serde_json::json!("x");
+	assert!(!validator.is_valid(&unknown) && roundtrip(unknown).is_err());
+	let mut unnamed = answer;
+	let entity = unnamed["facts"][0]["entities"][0].as_object_mut().unwrap();
+	entity.remove("name");
+	assert!(!validator.is_valid(&unnamed) && roundtrip(unnamed).is_err());
 }
 
 #[test]
@@ -973,6 +1099,70 @@ fn graph_resolves_explicit_multilingual_aliases_and_occurrence_edges_with_curren
 	);
 }
 
+fn inverted_time() -> TimeRange {
+	TimeRange {
+		start: "2026-01-02T00:00:00Z".parse().unwrap(),
+		end: "2026-01-01T00:00:00Z".parse().unwrap(),
+	}
+}
+
+/// #2143: a caller learns which rule was broken, not only that one was.
+/// `Serialization` is absent because no `Content` value fails to serialize.
+#[rstest::rstest]
+#[case::question(|c: &mut Content| c.kind = Kind::MentalModel, ContentValidationError::MentalModelQuestionInvalid)]
+#[case::text(|c: &mut Content| c.text = " ".into(), ContentValidationError::EmptyText)]
+#[case::bytes(|c: &mut Content| c.text = "x".repeat(1024), ContentValidationError::UnitBytesExceeded)]
+#[case::entities(
+	|c: &mut Content| c.entities = (0..5).map(|n| entity(&n.to_string(), "c", &[])).collect(),
+	ContentValidationError::TooManyEntities
+)]
+#[case::aliases(
+	|c: &mut Content| c.entities = vec![entity("n", "c", &["1", "2", "3", "4", "5"])],
+	ContentValidationError::TooManyEntityAliases
+)]
+#[case::evidence(
+	|c: &mut Content| c.evidence = vec![Evidence::Publication { id: Uuid::from_u128(1), revision: 1 }; 9],
+	ContentValidationError::TooManyEvidence
+)]
+#[case::links(|c: &mut Content| c.links = vec![link(1, 0.5); 5], ContentValidationError::TooManyLinks)]
+#[case::time(|c: &mut Content| c.occurred = Some(inverted_time()), ContentValidationError::InvertedTimeRange)]
+#[case::name(|c: &mut Content| c.entities = vec![entity(" ", "c", &[])], ContentValidationError::EmptyEntityName)]
+#[case::category(|c: &mut Content| c.entities = vec![entity("n", " ", &[])], ContentValidationError::EmptyEntityCategory)]
+#[case::alias(|c: &mut Content| c.entities = vec![entity("n", "c", &[" "])], ContentValidationError::EmptyEntityAlias)]
+#[case::repeated_alias(
+	|c: &mut Content| c.entities = vec![entity("n", "c", &[" N "])],
+	ContentValidationError::DuplicateEntityAlias
+)]
+#[case::link(|c: &mut Content| c.links = vec![link(1, 1.5)], ContentValidationError::InvalidLink)]
+#[case::proof(
+	|c: &mut Content| c.evidence = vec![Evidence::Publication { id: Uuid::nil(), revision: 1 }],
+	ContentValidationError::InvalidEvidence
+)]
+#[case::derived(|c: &mut Content| c.kind = Kind::Observation, ContentValidationError::DerivedSupportInvalid)]
+fn each_broken_content_rule_has_its_own_error(
+	#[case] break_rule: fn(&mut Content),
+	#[case] expected: ContentValidationError,
+) {
+	let mut content = unit(1).content;
+	assert_eq!(content.validate_detailed(&bounds()), Ok(()));
+	break_rule(&mut content);
+
+	assert_eq!(content.validate_detailed(&bounds()), Err(expected.clone()));
+	let Err(Error::Invalid(message)) = content.validate(&bounds()) else {
+		panic!("validate must refuse what validate_detailed refuses");
+	};
+	assert_eq!(message, expected.to_string());
+}
+
+fn link(target: u128, weight: f64) -> Link {
+	Link {
+		target: Uuid::from_u128(target),
+		revision: 1,
+		kind: LinkKind::Entity,
+		weight,
+	}
+}
+
 #[test]
 fn aliases_require_distinct_nonempty_bounded_source_names() {
 	let mut content = unit(1).content;
@@ -986,6 +1176,157 @@ fn aliases_require_distinct_nonempty_bounded_source_names() {
 	assert!(content.validate(&bounds()).is_err());
 	content.entities[0].aliases = vec![" ".into()];
 	assert!(content.validate(&bounds()).is_err());
+}
+
+fn raw_entity(name: &str, category: &str, aliases: &[&str]) -> RawEntity {
+	RawEntity {
+		name: name.into(),
+		category: category.into(),
+		aliases: aliases.iter().map(|alias| (*alias).into()).collect(),
+	}
+}
+
+fn entity(name: &str, category: &str, aliases: &[&str]) -> Entity {
+	Entity {
+		name: name.into(),
+		category: category.into(),
+		aliases: aliases.iter().map(|alias| (*alias).into()).collect(),
+	}
+}
+
+/// #2143: a redundant name is repaired instead of costing the fact. The first
+/// spelling is kept, and distinct entities stay apart even with equal keys.
+#[rstest::rstest]
+#[case::alias_equal_to_name(
+	vec![raw_entity("Kestrel", "device", &["Kestrel"])],
+	vec![entity("Kestrel", "device", &[])],
+	EntityCanonicalizationCounts { deduped_aliases: 1, ..Default::default() }
+)]
+#[case::case_and_whitespace_variants(
+	vec![raw_entity(" Acme  Corp ", " data\tcenter ", &["ACME corp", "Acme\n Inc", "acme inc", "アクメ"])],
+	vec![entity("Acme Corp", "data center", &["Acme Inc", "アクメ"])],
+	EntityCanonicalizationCounts { deduped_aliases: 2, ..Default::default() }
+)]
+#[case::blank_aliases(
+	vec![raw_entity("Kestrel", "device", &["", " \t\u{3000}", "K-1"])],
+	vec![entity("Kestrel", "device", &["K-1"])],
+	EntityCanonicalizationCounts { dropped_empty_aliases: 2, ..Default::default() }
+)]
+#[case::blank_name_or_category(
+	vec![raw_entity(" ", "device", &["K-1"]), raw_entity("Kestrel", "", &[]), raw_entity("Rook", "device", &[])],
+	vec![entity("Rook", "device", &[])],
+	EntityCanonicalizationCounts { dropped_empty_entities: 2, ..Default::default() }
+)]
+#[case::aliases_are_deduplicated_before_the_bound(
+	vec![raw_entity("n", "c", &["N", "a", "A", "b", "", "d"])],
+	vec![entity("n", "c", &["a", "b"])],
+	EntityCanonicalizationCounts { deduped_aliases: 2, dropped_empty_aliases: 1, truncated_aliases: 1, ..Default::default() }
+)]
+#[case::blank_entities_do_not_use_up_the_bound(
+	vec![raw_entity("", "c", &[]), raw_entity("1", "c", &[]), raw_entity("2", "c", &[]), raw_entity("3", "c", &[])],
+	vec![entity("1", "c", &[]), entity("2", "c", &[])],
+	EntityCanonicalizationCounts { dropped_empty_entities: 1, truncated_entities: 1, ..Default::default() }
+)]
+#[case::equal_entities_are_not_merged(
+	vec![raw_entity("Kestrel", "device", &["K-1"]), raw_entity("kestrel", "device", &["K-2"])],
+	vec![entity("Kestrel", "device", &["K-1"]), entity("kestrel", "device", &["K-2"])],
+	EntityCanonicalizationCounts::default()
+)]
+fn extracted_entities_are_canonicalized_within_each_entity(
+	#[case] raw: Vec<RawEntity>,
+	#[case] expected: Vec<Entity>,
+	#[case] expected_counts: EntityCanonicalizationCounts,
+) {
+	let mut limits = bounds();
+	limits.max_entities = 2;
+
+	let (entities, counts) = Entity::canonicalize_batch(raw, limits.max_entities);
+
+	assert_eq!(entities, expected);
+	assert_eq!(counts, expected_counts);
+	assert_eq!(
+		counts.is_empty(),
+		expected_counts == EntityCanonicalizationCounts::default()
+	);
+	assert_eq!(
+		counts.has_truncation(),
+		counts.truncated_entities + counts.truncated_aliases > 0
+	);
+	// Canonical entities always satisfy the stored-content rules.
+	let mut content = unit(1).content;
+	content.entities = entities;
+	content.validate(&limits).unwrap();
+}
+
+#[test]
+fn an_extracted_fact_survives_repairable_entities() {
+	let mut fact = extracted("Kestrel is a device", vec![0]);
+	fact.entities = vec![
+		raw_entity("Kestrel", "device", &[" kestrel ", ""]),
+		raw_entity("", "device", &[]),
+	];
+	let mut second = extracted("Rook is a device", vec![0]);
+	second.entities = vec![raw_entity("Rook", "device", &["ROOK"])];
+	let admitted = extraction::Extraction {
+		facts: vec![fact, second],
+		causal: vec![],
+		topic_slug: None,
+		title: None,
+		summary: None,
+	}
+	.admit(&[journal_proof()], &bounds())
+	.unwrap();
+
+	assert!(admitted.dropped().is_empty());
+	assert_eq!(
+		admitted
+			.facts
+			.iter()
+			.map(|fact| fact.entities.clone())
+			.collect::<Vec<_>>(),
+		[
+			vec![entity("Kestrel", "device", &[])],
+			vec![entity("Rook", "device", &[])]
+		]
+	);
+	assert_eq!(
+		admitted.canonicalization,
+		EntityCanonicalizationCounts {
+			dropped_empty_entities: 1,
+			dropped_empty_aliases: 1,
+			deduped_aliases: 2,
+			..Default::default()
+		}
+	);
+}
+
+/// Saved model attempts hold entities in this format, so it must not change.
+#[test]
+fn raw_entities_keep_the_stored_entity_wire_format() {
+	let omitted = serde_json::json!({"name":"Kestrel","category":"device"});
+	let raw: RawEntity = serde_json::from_value(omitted.clone()).unwrap();
+	assert_eq!(raw, raw_entity("Kestrel", "device", &[]));
+	let written = serde_json::to_value(&raw).unwrap();
+	assert_eq!(
+		written,
+		serde_json::json!({"name":"Kestrel","category":"device","aliases":[]})
+	);
+	assert_eq!(
+		written,
+		serde_json::to_value(serde_json::from_value::<Entity>(omitted).unwrap()).unwrap()
+	);
+	let unnormalized = serde_json::json!({"name":" K ","category":"","aliases":["k",""," K "]});
+	assert_eq!(
+		serde_json::to_value(serde_json::from_value::<RawEntity>(unnormalized.clone()).unwrap())
+			.unwrap(),
+		unnormalized
+	);
+	assert!(
+		serde_json::from_value::<RawEntity>(
+			serde_json::json!({"name":"K","category":"device","kind":"x"})
+		)
+		.is_err()
+	);
 }
 
 #[test]

@@ -11,9 +11,10 @@ use super::*;
 use crate::apps::execution::models::task_pods::{LayerCheckpoint, TaskLayerCommand};
 use crate::database::native::Transaction;
 use aidash_domain::scratch::lifecycle::{
-	self, Checkpoint, CheckpointKey, CheckpointState, Command, Event, Ignored, Incarnation, Layer,
-	LayerState, ObservationKind, Outcome, Phase, Pod, PodState, Purpose, Slot, Step, Storage,
-	StorageState,
+	self, Checkpoint, CheckpointKey, CheckpointState, CheckpointTree, Command, Event, Ignored,
+	Incarnation, Layer, LayerState, Materialization, MaterializationError,
+	MaterializationErrorKind, MaterializationState, ObservationKind, Outcome, Phase, Pod, PodState,
+	Purpose, Slot, Step, Storage, StorageState,
 };
 use chrono::SubsecRound as _;
 use reinhardt::db::orm::Json;
@@ -104,14 +105,70 @@ fn key_of(row: &LayerCheckpoint) -> Result<CheckpointKey> {
 	}
 }
 
+fn materialization_of(row: &LayerCheckpoint) -> Result<Materialization> {
+	let state = MaterializationState::parse(&row.materialization_state)
+		.ok_or_else(|| invalid("materialization state"))?;
+	let error = match (
+		&row.materialization_error_kind,
+		&row.materialization_error_detail,
+	) {
+		(Some(kind), Some(detail)) => Some(MaterializationError {
+			kind: MaterializationErrorKind::parse(kind)
+				.ok_or_else(|| invalid("materialization error"))?,
+			detail: detail.clone(),
+		}),
+		(None, None) => None,
+		_ => return Err(invalid("materialization error")),
+	};
+	let bytes = |value: Option<i64>| {
+		value
+			.map(|n| u64::try_from(n).map_err(|_| invalid("Checkpoint Tree footprint")))
+			.transpose()
+	};
+	let tree = match (
+		row.output_upper_manifest_version_id,
+		row.output_effective_work_version_id,
+		row.output_inherited_layout_version_id,
+		bytes(row.retained_bytes)?,
+		bytes(row.restore_uncompressed_bytes)?,
+	) {
+		(
+			Some(upper_manifest),
+			Some(effective_work),
+			Some(inherited_layout),
+			Some(retained_bytes),
+			Some(restore_bytes),
+		) => Some(CheckpointTree {
+			upper_manifest,
+			effective_work,
+			inherited_layout,
+			retained_bytes,
+			restore_bytes,
+		}),
+		(None, None, None, None, None) => None,
+		_ => return Err(invalid("Checkpoint Tree")),
+	};
+	Ok(Materialization {
+		state,
+		attempts: u32::try_from(row.materialization_attempts)
+			.map_err(|_| invalid("materialization attempts"))?,
+		error,
+		requested_at: row.materialization_requested_at,
+		updated_at: row.materialization_updated_at,
+		tree,
+	})
+}
+
 fn checkpoint_of(row: &LayerCheckpoint) -> Result<Checkpoint> {
 	Ok(Checkpoint {
+		id: Some(row.id),
 		key: key_of(row)?,
 		state: CheckpointState::parse(&row.state).ok_or_else(|| invalid("checkpoint state"))?,
 		digest: row.digest.clone(),
 		attempts: u32::try_from(row.attempts).map_err(|_| invalid("checkpoint attempts"))?,
 		requested: row.requested,
 		retry_at: row.retry_at,
+		materialization: materialization_of(row)?,
 		// The row's provenance moves only when a step sends a new request.
 		request_generation: row
 			.requested
@@ -161,6 +218,10 @@ pub(super) fn wipe_receipt_slot(rows: &Rows) -> Result<Slot> {
 	let mut slot = slot_of(rows)?;
 	if let Some(pod) = &mut slot.pod {
 		pod.lease_expires_at = None;
+	}
+	// A Checkpoint Tree publishing during the wipe changes no copy.
+	for checkpoint in &mut slot.checkpoints {
+		checkpoint.materialization = Materialization::default();
 	}
 	Ok(slot)
 }
@@ -273,6 +334,7 @@ fn write_checkpoint(
 	row.requested = checkpoint.requested;
 	row.retry_at = checkpoint.retry_at;
 	row.position = i64::try_from(position).map_err(|_| invalid("checkpoint position"))?;
+	write_materialization(row, &checkpoint.materialization)?;
 	match checkpoint.key {
 		CheckpointKey::Stint(stint) => {
 			row.kind = "stint".into();
@@ -290,6 +352,23 @@ fn write_checkpoint(
 			row.final_generation = Some(int(generation)?);
 		}
 	}
+	Ok(())
+}
+
+fn write_materialization(row: &mut LayerCheckpoint, m: &Materialization) -> Result<()> {
+	let bytes = |n: u64| i64::try_from(n).map_err(|_| invalid("Checkpoint Tree footprint"));
+	row.materialization_state = m.state.as_str().to_owned();
+	row.materialization_attempts =
+		i32::try_from(m.attempts).map_err(|_| invalid("materialization attempts"))?;
+	row.materialization_error_kind = m.error.as_ref().map(|e| e.kind.as_str().to_owned());
+	row.materialization_error_detail = m.error.as_ref().map(|e| e.detail.clone());
+	row.materialization_requested_at = m.requested_at;
+	row.materialization_updated_at = m.updated_at;
+	row.output_upper_manifest_version_id = m.tree.map(|t| t.upper_manifest);
+	row.output_effective_work_version_id = m.tree.map(|t| t.effective_work);
+	row.output_inherited_layout_version_id = m.tree.map(|t| t.inherited_layout);
+	row.retained_bytes = m.tree.map(|t| bytes(t.retained_bytes)).transpose()?;
+	row.restore_uncompressed_bytes = m.tree.map(|t| bytes(t.restore_bytes)).transpose()?;
 	Ok(())
 }
 
@@ -384,51 +463,77 @@ pub(crate) async fn load(tx: &mut dyn TransactionExecutor, layer_id: Uuid) -> Re
 		return Ok(None);
 	};
 	Locked::slot_in(&mut *tx, &found.tenant, found.scratch_space_id).await?;
-	let required = TaskPod::objects().filter(TaskPod::field_layer_id().eq(Some(layer_id)));
-	let pod = if crate::database::sweep::active() {
-		required
-			.select_for_update()
-			.nowait()
-			.all_with_executor(&mut *tx)
-			.await
-	} else {
-		// lock-wait: foreground changes require every row of this slot until commit.
-		let locked = required.select_for_update();
-		locked.all_with_executor(&mut *tx).await
-	}
-	.map_err(DbError::from)?
+	let sweeping = crate::database::sweep::active()
+		.then_some(crate::database::lock_order::NonBlocking::Nowait);
+	use reinhardt::query::{Expr, ExprTrait as _};
+	// A placement has locked its Space's Pods by ID already, and it loads one
+	// slot after another. The Space row above keeps every other writer of these
+	// rows out, so a late one is free or belongs to this transaction.
+	let every = [crate::database::lock_order::LockKey::All];
+	let pods = crate::database::lock_order::LockResource::ExecutionTaskPods;
+	let behavior = match sweeping {
+		Some(behavior) => Some(behavior),
+		None => crate::database::lock_order::late_in(&mut *tx, pods, &every).await?,
+	};
+	let pod: Option<TaskPod> = crate::database::lock_order::queries::query_all_models(
+		&mut *tx,
+		pods,
+		every.to_vec(),
+		crate::database::lock_order::LockMode::Update,
+		behavior,
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(reinhardt::query::Alias::new(TaskPod::table_name()))
+			.and_where(reinhardt::query::Expr::col("layer_id").eq(Expr::value(layer_id)))
+			.order_by("id", reinhardt::query::Order::Asc)
+			.to_owned(),
+		Some("id"),
+	)
+	.await?
 	.pop();
-	let required = TaskLayer::objects().filter(TaskLayer::field_id().eq(layer_id));
-	let Some(layer) = if crate::database::sweep::active() {
-		required
-			.select_for_update()
-			.nowait()
-			.all_with_executor(&mut *tx)
-			.await
-	} else {
-		// lock-wait: foreground changes require every row of this slot until commit.
-		let locked = required.select_for_update();
-		locked.all_with_executor(&mut *tx).await
-	}
-	.map_err(DbError::from)?
-	.pop() else {
+	let layers = crate::database::lock_order::LockResource::ExecutionTaskLayers;
+	let key = vec![crate::database::lock_order::LockKey::Uuid(layer_id)];
+	let behavior = match sweeping {
+		Some(behavior) => Some(behavior),
+		None => crate::database::lock_order::late_in(&mut *tx, layers, &key).await?,
+	};
+	let Some(layer) = crate::database::lock_order::queries::query_optional_model::<TaskLayer>(
+		&mut *tx,
+		layers,
+		key,
+		crate::database::lock_order::LockMode::Update,
+		behavior,
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(reinhardt::query::Alias::new(TaskLayer::table_name()))
+			.and_where(reinhardt::query::Expr::col("id").eq(Expr::value(layer_id)))
+			.to_owned(),
+	)
+	.await?
+	else {
 		return Ok(None);
 	};
-	let required = LayerCheckpoint::objects()
-		.filter(LayerCheckpoint::field_layer_id().eq(layer_id))
-		.order_by(&["id"]);
-	let mut checkpoints = if crate::database::sweep::active() {
-		required
-			.select_for_update()
-			.nowait()
-			.all_with_executor(&mut *tx)
-			.await
-	} else {
-		// lock-wait: foreground changes require every row of this slot until commit.
-		let locked = required.select_for_update();
-		locked.all_with_executor(&mut *tx).await
-	}
-	.map_err(DbError::from)?;
+	let copies = crate::database::lock_order::LockResource::ExecutionLayerCheckpoints;
+	let behavior = match sweeping {
+		Some(behavior) => Some(behavior),
+		None => crate::database::lock_order::late_in(&mut *tx, copies, &every).await?,
+	};
+	let mut checkpoints: Vec<LayerCheckpoint> =
+		crate::database::lock_order::queries::query_all_models(
+			&mut *tx,
+			copies,
+			every.to_vec(),
+			crate::database::lock_order::LockMode::Update,
+			behavior,
+			reinhardt::query::Query::select()
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(reinhardt::query::Alias::new(LayerCheckpoint::table_name()))
+				.and_where(reinhardt::query::Expr::col("layer_id").eq(Expr::value(layer_id)))
+				.order_by("id", reinhardt::query::Order::Asc)
+				.to_owned(),
+			Some("id"),
+		)
+		.await?;
 	checkpoints.sort_by_key(|c| c.position);
 	Ok(Some(Rows {
 		layer,
@@ -436,6 +541,191 @@ pub(crate) async fn load(tx: &mut dyn TransactionExecutor, layer_id: Uuid) -> Re
 		checkpoints,
 		template: None,
 	}))
+}
+
+/// Pre-lock every Pod, target Layer, pending command and checkpoint of a Space
+/// purge in strict ADR 0256 order (`2190 -> 2200 -> 2210 -> 2220`) before
+/// applying transitions across multiple Layers and Warm Pods.
+pub(super) async fn load_for_purge(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	space: Uuid,
+	layer_ids: &[Uuid],
+) -> Result<(Vec<Rows>, Vec<TaskPod>)> {
+	use reinhardt::query::{Expr, ExprTrait as _};
+	let mut pods: Vec<TaskPod> = crate::database::lock_order::queries::query_all_models(
+		&mut *tx,
+		crate::database::lock_order::LockResource::ExecutionTaskPods,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(reinhardt::query::Alias::new(TaskPod::table_name()))
+			.and_where(reinhardt::query::Expr::col("tenant").eq(tenant.to_owned()))
+			.and_where(reinhardt::query::Expr::col("scratch_space_id").eq(Expr::value(space)))
+			.order_by("id", reinhardt::query::Order::Asc)
+			.to_owned(),
+		Some("id"),
+	)
+	.await?;
+	let mut pods_by_layer = std::collections::BTreeMap::<Uuid, TaskPod>::new();
+	let mut warm_pods = Vec::new();
+	for pod in pods.drain(..) {
+		match pod.layer_id {
+			Some(layer_id) => {
+				pods_by_layer.insert(layer_id, pod);
+			}
+			None => warm_pods.push(pod),
+		}
+	}
+	if layer_ids.is_empty() {
+		return Ok((Vec::new(), warm_pods));
+	}
+	let sorted = crate::database::lock_order::SortedIds::new(layer_ids.iter().copied());
+	let layers: Vec<TaskLayer> = crate::database::lock_order::queries::query_all_models(
+		&mut *tx,
+		crate::database::lock_order::LockResource::ExecutionTaskLayers,
+		sorted
+			.iter()
+			.copied()
+			.map(crate::database::lock_order::LockKey::Uuid)
+			.collect(),
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(reinhardt::query::Alias::new(TaskLayer::table_name()))
+			.and_where(
+				reinhardt::query::Expr::col("id").is_in(sorted.iter().copied().map(Expr::value)),
+			)
+			.order_by("id", reinhardt::query::Order::Asc)
+			.to_owned(),
+		Some("id"),
+	)
+	.await?;
+	let _: Vec<TaskLayerCommand> = crate::database::lock_order::queries::query_all_models(
+		&mut *tx,
+		crate::database::lock_order::LockResource::ExecutionTaskLayerCommands,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(reinhardt::query::Alias::new(TaskLayerCommand::table_name()))
+			.and_where(reinhardt::query::Expr::col("tenant").eq(tenant.to_owned()))
+			.and_where(reinhardt::query::Expr::col("scratch_space_id").eq(Expr::value(space)))
+			.order_by("id", reinhardt::query::Order::Asc)
+			.to_owned(),
+		Some("id"),
+	)
+	.await?;
+	let checkpoints: Vec<LayerCheckpoint> = crate::database::lock_order::queries::query_all_models(
+		&mut *tx,
+		crate::database::lock_order::LockResource::ExecutionLayerCheckpoints,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(reinhardt::query::Alias::new(LayerCheckpoint::table_name()))
+			.and_where(
+				reinhardt::query::Expr::col("layer_id")
+					.is_in(sorted.iter().copied().map(Expr::value)),
+			)
+			.order_by("id", reinhardt::query::Order::Asc)
+			.to_owned(),
+		Some("id"),
+	)
+	.await?;
+	let mut checkpoints_by_layer = std::collections::BTreeMap::<Uuid, Vec<LayerCheckpoint>>::new();
+	for checkpoint in checkpoints {
+		checkpoints_by_layer
+			.entry(checkpoint.layer_id)
+			.or_default()
+			.push(checkpoint);
+	}
+	let rows = layers
+		.into_iter()
+		.map(|layer| {
+			let id = layer.id;
+			let mut layer_checkpoints = checkpoints_by_layer.remove(&id).unwrap_or_default();
+			layer_checkpoints.sort_by_key(|c| c.position);
+			Rows {
+				layer,
+				pod: pods_by_layer.remove(&id),
+				checkpoints: layer_checkpoints,
+				template: None,
+			}
+		})
+		.collect();
+	Ok((rows, warm_pods))
+}
+
+/// Apply `apply_warm` to an already locked Warm Pod row.
+pub(super) async fn apply_warm_row(
+	tx: &mut dyn TransactionExecutor,
+	row: TaskPod,
+	observation: Option<(Option<NonZeroU64>, &ObservationKind)>,
+	now: DateTime<Utc>,
+) -> Result<Option<TaskPod>> {
+	let now = clock(now);
+	let pod_id = row.id;
+	let before = pod_of(&row)?;
+	let (pod, commands, ignored) = before.next_warm(observation, now);
+	if let Some(why) = ignored {
+		count_ignored(why, &Event::Tick, None, Some(pod_id));
+	}
+	if pod == before && commands.is_empty() {
+		return Ok(Some(row));
+	}
+	store_warm_exec(tx, row, &pod, &commands, now).await
+}
+
+/// Apply `retire_warm` to an already locked Warm Pod row.
+pub(super) async fn retire_warm_row(
+	tx: &mut dyn TransactionExecutor,
+	row: TaskPod,
+	now: DateTime<Utc>,
+) -> Result<Option<TaskPod>> {
+	let now = clock(now);
+	let (pod, commands) = pod_of(&row)?.retire();
+	store_warm_exec(tx, row, &pod, &commands, now).await
+}
+
+async fn store_warm_exec(
+	tx: &mut dyn TransactionExecutor,
+	mut row: TaskPod,
+	pod: &Pod,
+	commands: &[Command],
+	now: DateTime<Utc>,
+) -> Result<Option<TaskPod>> {
+	write_pod(&mut row, pod, now)?;
+	TaskPod::objects()
+		.save_with_executor(&mut *tx, &row)
+		.await
+		.map_err(DbError::from)?;
+	for command in commands {
+		if matches!(command, Command::ForgetPod) {
+			discard_commands(tx, None, Some(row.id)).await?;
+			TaskPod::objects()
+				.delete_with_executor(&mut *tx, row.id)
+				.await
+				.map_err(DbError::from)?;
+			return Ok(None);
+		}
+		queue(
+			tx,
+			&row.tenant,
+			row.scratch_space_id,
+			None,
+			Some(row.id),
+			command,
+			now,
+		)
+		.await?;
+	}
+	Ok(Some(row))
 }
 
 /// Store `slot` over `rows`, returning the rows as stored.
@@ -548,11 +838,11 @@ async fn store(
 			}
 			None => {
 				let pod = rows.pod.as_ref();
-				let id = match checkpoint.key {
+				let id = checkpoint.id.unwrap_or_else(|| match checkpoint.key {
 					CheckpointKey::Stint(stint) => stint,
 					CheckpointKey::Copy(id) => id,
 					CheckpointKey::Final(_) => Uuid::new_v4(),
-				};
+				});
 				let mut row = LayerCheckpoint::build()
 					.id(id)
 					.tenant(rows.layer.tenant.clone())
@@ -571,6 +861,25 @@ async fn store(
 					.position(0)
 					.requested(false)
 					.attempts(0)
+					.input_base_version_id(None)
+					.input_inherited_version_id(None)
+					.input_patch_provenance(None)
+					.space_ancestor_id(None)
+					.space_ancestor_seq(None)
+					.capture_task_generation(None)
+					.derivation_format_version(None)
+					.archive_bytes(None)
+					.materialization_state(String::new())
+					.materialization_attempts(0)
+					.materialization_error_kind(None)
+					.materialization_error_detail(None)
+					.materialization_requested_at(None)
+					.materialization_updated_at(None)
+					.output_upper_manifest_version_id(None)
+					.output_effective_work_version_id(None)
+					.output_inherited_layout_version_id(None)
+					.retained_bytes(None)
+					.restore_uncompressed_bytes(None)
 					.finish();
 				write_checkpoint(&mut row, checkpoint, position)?;
 				LayerCheckpoint::objects()
@@ -664,8 +973,20 @@ pub(crate) async fn apply_rows(
 	}
 	// Always store: the caller may have changed attached data on the rows.
 	let mut rows = store(tx, rows, &step, now).await?;
+	// The seam names a new Stint or final copy with its row id; the returned
+	// slot carries that id, as the rows give it back.
+	let mut step = step;
+	for checkpoint in step.slot.checkpoints.iter_mut() {
+		if checkpoint.id.is_none() {
+			checkpoint.id = rows
+				.checkpoints
+				.iter()
+				.find(|row| key_of(row).is_ok_and(|key| key == checkpoint.key))
+				.map(|row| row.id);
+		}
+	}
 	for command in &step.commands {
-		rows = carry_out(tx, rows, command, now).await?;
+		rows = carry_out(tx, rows, event, command, now).await?;
 	}
 	Ok(Applied { step, rows })
 }
@@ -678,6 +999,7 @@ pub(crate) const FRESH_START_NOTICE: &str = "The earlier work of this Task Layer
 async fn carry_out(
 	tx: &mut dyn TransactionExecutor,
 	mut rows: Rows,
+	event: &Event,
 	command: &Command,
 	now: DateTime<Utc>,
 ) -> Result<Rows> {
@@ -770,6 +1092,15 @@ async fn carry_out(
 					.map_err(DbError::from)?;
 			}
 		}
+		Command::MaterializeCheckpoint { checkpoint_id } => {
+			let attempts = rows
+				.checkpoints
+				.iter()
+				.find(|row| row.id == *checkpoint_id)
+				.map_or(0, |row| row.materialization_attempts);
+			let restart = !matches!(event, Event::MaterializationRequeued { .. });
+			queue_materialize(tx, &rows.layer, *checkpoint_id, attempts, restart, now).await?;
+		}
 		Command::EnsurePod { .. }
 		| Command::StopPod { .. }
 		| Command::IdleStop { .. }
@@ -820,6 +1151,149 @@ async fn queue(
 		.attempts(0)
 		.next_attempt_at(now)
 		.created_at(now)
+		.command_kind(LIFECYCLE_COMMANDS.to_owned())
+		.checkpoint_id(None)
+		.claim_token(None)
+		.claim_expires_at(None)
+		.finish();
+	TaskLayerCommand::objects()
+		.insert_with_executor(&mut *tx, &row)
+		.await
+		.map_err(DbError::from)?;
+	Ok(())
+}
+
+/// The inputs a snapshot was asked against, fixed on its checkpoint when
+/// the snapshot is saved (ADR 0255 §2b). The Materializer derives the
+/// Checkpoint Tree from these, never from the live Layer, which a Stint
+/// Rebase or a patch install may change before it runs.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Capture {
+	pub base: Uuid,
+	pub inherited: Option<Uuid>,
+	pub space_ancestor: Option<Uuid>,
+	/// See [`TaskLayer::space_ancestor_seq`].
+	pub space_ancestor_seq: Option<i64>,
+	pub patch_version: Option<Uuid>,
+	/// The patch version and the boot patch as they were, never the patch
+	/// a consumer would apply at read time.
+	pub patch: serde_json::Value,
+	pub task_generation: NonZeroU64,
+}
+
+impl Capture {
+	pub(crate) fn of(layer: &TaskLayer, task_generation: NonZeroU64) -> Self {
+		Self {
+			base: layer.base_version_id,
+			inherited: layer.inherited_version_id,
+			space_ancestor: layer.space_ancestor_id,
+			space_ancestor_seq: layer.space_ancestor_seq,
+			patch_version: layer.patch_version_id,
+			patch: serde_json::json!({
+				"patch_version_id": layer.patch_version_id,
+				"boot_patch": layer.boot_patch.as_ref().map(|patch| patch.0.clone()),
+			}),
+			task_generation,
+		}
+	}
+}
+
+/// Fix the capture provenance of the checkpoint `key` whose snapshot the
+/// step just saved: every accepted upload is a new archive, so its inputs
+/// replace any earlier ones. Provenance is not lifecycle state; the
+/// Materializer reads it and a legacy row without it cannot be derived.
+pub(crate) async fn record_capture(
+	tx: &mut dyn TransactionExecutor,
+	rows: &mut Rows,
+	key: CheckpointKey,
+	capture: &Capture,
+	archive_bytes: u64,
+) -> Result<()> {
+	let Some(row) = rows
+		.checkpoints
+		.iter_mut()
+		.find(|row| key_of(row).is_ok_and(|k| k == key))
+	else {
+		return Ok(());
+	};
+	row.input_base_version_id = Some(capture.base);
+	row.input_inherited_version_id = capture.inherited;
+	row.space_ancestor_id = capture.space_ancestor;
+	row.space_ancestor_seq = capture.space_ancestor_seq;
+	row.input_patch_provenance = Some(Json(capture.patch.clone()));
+	row.capture_task_generation = Some(int(capture.task_generation)?);
+	row.derivation_format_version = Some(
+		i32::try_from(lifecycle::DERIVATION_FORMAT).map_err(|_| invalid("derivation format"))?,
+	);
+	row.archive_bytes = Some(i64::try_from(archive_bytes).map_err(|_| invalid("archive size"))?);
+	LayerCheckpoint::objects()
+		.save_with_executor(&mut *tx, row)
+		.await
+		.map_err(DbError::from)?;
+	Ok(())
+}
+
+/// The kind of the commands the Layer outbox runs.
+pub(crate) const LIFECYCLE_COMMANDS: &str = "lifecycle";
+/// The kind of the commands only the dedicated Materializer runs.
+pub(crate) const MATERIALIZE_COMMANDS: &str = "materialize_checkpoint";
+
+/// Record a checkpoint's materialize command for the Materializer (ADR 0255
+/// §3b). It belongs to the Layer but to no Pod, so a Pod stop or replacement
+/// never drops it. One command per checkpoint: with `restart`, a repeated
+/// request or a counted failure reschedules the existing row after its backoff
+/// and ends the claim it carries, whose worker can then neither renew nor
+/// publish. The recovery of a lost command leaves an existing row as it is: a
+/// second recovery must not end the claim of the worker the first one started.
+async fn queue_materialize(
+	tx: &mut dyn TransactionExecutor,
+	layer: &TaskLayer,
+	checkpoint: Uuid,
+	attempts: i32,
+	restart: bool,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	let due = match u32::try_from(attempts) {
+		Ok(attempts) if attempts > 0 => now + lifecycle::materialize_backoff(attempts),
+		_ => now,
+	};
+	let existing = TaskLayerCommand::objects()
+		.filter(TaskLayerCommand::field_checkpoint_id().eq(Some(checkpoint)))
+		.filter(TaskLayerCommand::field_command_kind().eq(MATERIALIZE_COMMANDS.to_owned()))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(DbError::from)?
+		.pop();
+	if let Some(mut row) = existing {
+		if !restart {
+			return Ok(());
+		}
+		row.next_attempt_at = due;
+		row.claim_token = None;
+		row.claim_expires_at = None;
+		TaskLayerCommand::objects()
+			.save_with_executor(&mut *tx, &row)
+			.await
+			.map_err(DbError::from)?;
+		return Ok(());
+	}
+	let command = Command::MaterializeCheckpoint {
+		checkpoint_id: checkpoint,
+	};
+	let row = TaskLayerCommand::build()
+		.id(Uuid::new_v4())
+		.tenant(layer.tenant.clone())
+		.scratch_space_id(layer.scratch_space_id)
+		.layer_id(Some(layer.id))
+		.pod_id(None)
+		.command(Json(serde_json::to_value(&command)?))
+		.attempts(0)
+		.next_attempt_at(due)
+		.created_at(now)
+		.command_kind(MATERIALIZE_COMMANDS.to_owned())
+		.checkpoint_id(Some(checkpoint))
+		.claim_token(None)
+		.claim_expires_at(None)
 		.finish();
 	TaskLayerCommand::objects()
 		.insert_with_executor(&mut *tx, &row)
@@ -888,23 +1362,32 @@ async fn discard_commands(
 	layer: Option<Uuid>,
 	pod: Option<Uuid>,
 ) -> Result<()> {
-	let mut query = TaskLayerCommand::objects().filter(TaskLayerCommand::field_id().is_not_null());
+	use reinhardt::query::{Expr, ExprTrait as _};
+	let mut query = reinhardt::query::Query::select();
+	query
+		.column(reinhardt::query::ColumnRef::Asterisk)
+		.from(reinhardt::query::Alias::new(TaskLayerCommand::table_name()))
+		.and_where(reinhardt::query::Expr::col("id").is_not_null());
 	if let Some(layer) = layer {
-		query = query.filter(TaskLayerCommand::field_layer_id().eq(Some(layer)));
+		query.and_where(reinhardt::query::Expr::col("layer_id").eq(Expr::value(layer)));
 	}
 	if let Some(pod) = pod {
-		query = query.filter(TaskLayerCommand::field_pod_id().eq(Some(pod)));
+		query.and_where(reinhardt::query::Expr::col("pod_id").eq(Expr::value(pod)));
 	}
+	query.order_by("id", reinhardt::query::Order::Asc);
 	// A targeted clear or Fold can forget a single Layer without a full
 	// Space purge. Never block a worker acknowledging a sibling command.
-	for row in query
-		.order_by(&["id"])
-		.select_for_update()
-		.nowait()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(DbError::from)?
-	{
+	let rows: Vec<TaskLayerCommand> = crate::database::lock_order::queries::query_all_models(
+		&mut *tx,
+		crate::database::lock_order::LockResource::ExecutionTaskLayerCommands,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		query,
+		Some("id"),
+	)
+	.await?;
+	for row in rows {
 		TaskLayerCommand::objects()
 			.delete_with_executor(&mut *tx, row.id)
 			.await
@@ -964,59 +1447,35 @@ pub(super) async fn load_warm(tx: &mut Transaction, pod_id: Uuid) -> Result<Opti
 		return Ok(None);
 	};
 	let mut locked = Locked::borrow(tx, &found.tenant, found.scratch_space_id).await?;
+	use reinhardt::query::{Expr, ExprTrait as _};
 	let tx = locked.tx();
-	let required = TaskPod::objects()
-		.filter(TaskPod::field_id().eq(pod_id))
-		.filter(TaskPod::field_layer_id().is_null())
-		.filter(TaskPod::field_task_id().is_null());
-	Ok(if crate::database::sweep::active() {
-		required
-			.select_for_update()
-			.nowait()
-			.all_with_executor(&mut **tx)
-			.await
-	} else {
-		// lock-wait: foreground placement fences the exact unassigned Pod.
-		let locked = required.select_for_update();
-		locked.all_with_executor(&mut **tx).await
-	}
-	.map_err(DbError::from)?
-	.pop())
+	let behavior = crate::database::sweep::active()
+		.then_some(crate::database::lock_order::NonBlocking::Nowait);
+	crate::database::lock_order::queries::query_optional_model(
+		&mut **tx,
+		crate::database::lock_order::LockResource::ExecutionTaskPods,
+		vec![crate::database::lock_order::LockKey::Uuid(pod_id)],
+		crate::database::lock_order::LockMode::Update,
+		behavior,
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(reinhardt::query::Alias::new(TaskPod::table_name()))
+			.and_where(reinhardt::query::Expr::col("id").eq(Expr::value(pod_id)))
+			.and_where(reinhardt::query::Expr::col("layer_id").is_null())
+			.and_where(reinhardt::query::Expr::col("task_id").is_null())
+			.to_owned(),
+	)
+	.await
 }
 
 async fn store_warm(
 	tx: &mut Transaction,
-	mut row: TaskPod,
+	row: TaskPod,
 	pod: &Pod,
 	commands: &[Command],
 	now: DateTime<Utc>,
 ) -> Result<Option<TaskPod>> {
-	write_pod(&mut row, pod, now)?;
-	TaskPod::objects()
-		.save_with_executor(&mut **tx, &row)
-		.await
-		.map_err(DbError::from)?;
-	for command in commands {
-		if matches!(command, Command::ForgetPod) {
-			discard_commands(tx, None, Some(row.id)).await?;
-			TaskPod::objects()
-				.delete_with_executor(&mut **tx, row.id)
-				.await
-				.map_err(DbError::from)?;
-			return Ok(None);
-		}
-		queue(
-			tx,
-			&row.tenant,
-			row.scratch_space_id,
-			None,
-			Some(row.id),
-			command,
-			now,
-		)
-		.await?;
-	}
-	Ok(Some(row))
+	store_warm_exec(&mut **tx, row, pod, commands, now).await
 }
 
 /// A report or a clock tick for a Warm Pod. `None` when the row is gone.
@@ -1078,18 +1537,24 @@ pub(crate) async fn adopt_warm(
 	rows: &mut Rows,
 	pod_id: Uuid,
 ) -> Result<bool> {
+	use reinhardt::query::{Expr, ExprTrait as _};
 	if rows.pod.is_some() {
 		return Ok(false);
 	}
-	let Some(row) = TaskPod::objects()
-		.filter(TaskPod::field_id().eq(pod_id))
-		.filter(TaskPod::field_layer_id().is_null())
-		// lock-wait: foreground adoption fences the exact warm Pod until commit.
-		.select_for_update()
-		.all_with_executor(&mut **tx)
-		.await
-		.map_err(DbError::from)?
-		.pop()
+	let Some(row) = crate::database::lock_order::queries::query_optional_model::<TaskPod>(
+		&mut **tx,
+		crate::database::lock_order::LockResource::ExecutionTaskPods,
+		vec![crate::database::lock_order::LockKey::Uuid(pod_id)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(reinhardt::query::Alias::new(TaskPod::table_name()))
+			.and_where(reinhardt::query::Expr::col("id").eq(Expr::value(pod_id)))
+			.and_where(reinhardt::query::Expr::col("layer_id").is_null())
+			.to_owned(),
+	)
+	.await?
 	else {
 		return Ok(false);
 	};
