@@ -148,7 +148,8 @@ def main():
         key, tool="double", input={"number": 21}, token="aidash_app_check", seconds=30))
     assert reply == {"outcome": "succeeded", "output": {"twice": 42, "outside": "refused"}}, reply
 
-    pods = lambda: cluster.kubectl("-n", SANDBOX, "get", "pods", "-l", "aidash-app-pod=true", "-o", "name").stdout.split()
+    def pods():
+        return cluster.kubectl("-n", SANDBOX, "get", "pods", "-l", "aidash-app-pod=true", "-o", "name").stdout.split()
     (name,) = pods()
     cluster.kubectl("-n", SANDBOX, "delete", name, "--wait=true", "--timeout=90s")
     address, again = cluster.opened(key, archive)

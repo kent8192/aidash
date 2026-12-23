@@ -4,7 +4,7 @@
  * Every dynamic value interpolated with `html`...`` is escaped automatically.
  */
 
-import { html, when, type HtmlValue, type SafeHtml } from "../lib/html.ts";
+import { html, type HtmlValue, type SafeHtml } from "../lib/html.ts";
 
 export type Tone = "neutral" | "brand" | "success" | "warning" | "error";
 

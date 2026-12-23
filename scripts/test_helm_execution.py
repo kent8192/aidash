@@ -820,8 +820,9 @@ class ChartsTest(unittest.TestCase):
                      'guard': {'enabled': True, 'image': 'control' + DIGEST},
                      'egress': {'enabled': True, 'clusterIP': '10.96.0.90', 'port': 8950},
                      'pods': {'enabled': True, 'helperImage': 'control' + DIGEST, 'storageClassName': 'bounded'}}
-        named = lambda objects, name: [value for value in objects if value['kind'] == 'NetworkPolicy'
-                                       and value['metadata']['name'] == name]
+        def named(objects, name):
+            return [value for value in objects if value['kind'] == 'NetworkPolicy'
+                    and value['metadata']['name'] == name]
         token_key = {'name': 'AIDASH_APP_API_TOKEN_KEY', 'valueFrom': {'secretKeyRef': {
             'name': 'fixture', 'key': 'AIDASH_APP_API_TOKEN_KEY', 'optional': True}}}
         for in_process, component in ((False, 'preview'), (True, 'server')):
@@ -833,10 +834,11 @@ class ChartsTest(unittest.TestCase):
                 self.assertEqual(json.loads(data['execution-pods.json'])['proxy_endpoint'], 'http://10.96.0.90:8950')
                 (policy,) = named(objects, 'fixture-app-pods')
                 self.assertEqual(policy['metadata']['namespace'], 'fixture-sandbox')
-                peer = lambda role: {
-                    'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'environment'}},
-                    'podSelector': {'matchLabels': {'app.kubernetes.io/instance': 'fixture',
-                                                    'app.kubernetes.io/component': role}}}
+                def peer(role):
+                    return {
+                        'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'environment'}},
+                        'podSelector': {'matchLabels': {'app.kubernetes.io/instance': 'fixture',
+                                                        'app.kubernetes.io/component': role}}}
                 self.assertEqual(policy['spec'], {
                     'podSelector': {'matchLabels': {'aidash-app-pod': 'true'}},
                     'policyTypes': ['Ingress', 'Egress'],

@@ -24,7 +24,6 @@ APP_POD_DIR = pathlib.Path(__file__).resolve().parent
 if str(APP_POD_DIR) not in sys.path:
     sys.path.insert(0, str(APP_POD_DIR))
 
-import call_tool  # noqa: E402
 import receive  # noqa: E402
 import supervisor  # noqa: E402
 
