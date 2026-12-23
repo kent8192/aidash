@@ -2083,10 +2083,7 @@ async fn a_run_whose_pinned_bindings_changed_fails_before_any_model_request(
 					reinhardt::query::SimpleExpr::CustomWithExpr(
 						"jsonb_set(context, ?::text[], ?::jsonb)".into(),
 						vec![
-							reinhardt::query::Expr::value(
-								path.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-							)
-							.into(),
+							reinhardt::query::Expr::value(path).into(),
 							reinhardt::query::Expr::value(value.clone()).into(),
 						],
 					),

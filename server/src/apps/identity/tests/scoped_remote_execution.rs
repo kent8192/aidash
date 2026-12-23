@@ -5018,7 +5018,8 @@ async fn a_changed_execution_boundary_stops_before_inference(
 							.and_where(Expr::col("id").eq(Expr::value(p.task)));
 					},
 				)
-				.await?;
+				.await
+				.unwrap();
 				tx.commit().await
 			}
 			.unwrap();
@@ -5064,7 +5065,8 @@ async fn a_changed_execution_boundary_stops_before_inference(
 							.and_where(Expr::col("id").eq(Expr::value(p.admission)));
 					},
 				)
-				.await?;
+				.await
+				.unwrap();
 				tx.commit().await
 			}
 			.unwrap();
@@ -5516,7 +5518,7 @@ async fn home_tool_asks_find_a_waiting_run_beyond_the_first_25_live_grants(
 			.as_deref()
 			.expect("the receiver owns the original Task")
 			.to_owned();
-		let mut tx = a.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		let mut tx = p.a.store.pool.begin(&TEST_FIXTURE).await.unwrap();
 		let claim = aidash_server::database::lock_order::execute_update_for_mode(
 			tx.as_mut(),
 			aidash_server::database::lock_order::LockResource::Tasks,
@@ -8216,7 +8218,8 @@ async fn generated_foreign_terminal_runs_retain_reads_with_current_dependency_au
 						.and_where(Expr::col("id").eq(Expr::value(query_bind_1)));
 				},
 			)
-			.await?;
+			.await
+			.unwrap();
 			tx.commit().await
 		}
 		.unwrap();
@@ -8903,13 +8906,7 @@ async fn remote_reconciliation_releases_atomic_visibility_before_peer_io(
 	tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
 		.await
 		.unwrap();
-	let mut tx = local
-		.store
-		.control_pool
-		.fixture_driver()
-		.begin()
-		.await
-		.unwrap();
+	let mut tx = local.store.control_pool.begin(&TEST_FIXTURE).await.unwrap();
 	// A participant could take the gate's exclusive lock now (ADR 0153).
 	let exclusive: Result<bool, _> = aidash_server::database::lock_order::try_advisory_xact(
 		tx.as_mut(),
@@ -12579,9 +12576,9 @@ async fn home_cancellation_closes_remote_questions_and_refuses_late_answers(
 	let (status, body) = {
 		// Match the Task lock taken by the Node-deletion and flow-stop cancel.
 		let pool = &p.a.store.pool;
-		let mut blocker = pool.fixture_driver().begin().await.unwrap();
-		let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-			.fetch_one(&mut *blocker)
+		let mut blocker = pool.begin(&TEST_FIXTURE).await.unwrap();
+		let pid: i32 = aidash_server::database::native::query_scalar("SELECT pg_backend_pid()")
+			.scalar_one(&mut *blocker)
 			.await
 			.unwrap();
 		aidash_server::database::lock_order::scalar_one::<Uuid>(

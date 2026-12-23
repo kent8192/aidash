@@ -725,6 +725,36 @@ async fn a_batch_at_the_image_cap_leaves_intervening_audio_in_place() {
 	);
 }
 
+/// The route limit and the image cap run out at the same image. The route limit
+/// evicts a quarter of the history, so it wins over a cap that evicts one image.
+#[tokio::test]
+async fn an_image_over_both_limits_is_evicted_by_the_route_limit() {
+	use aidash_domain::projection::rollout::{Features, ImageCap, Pin};
+	let mut context = Context {
+		native_revision: ProjectionVersion::NativeV4,
+		cache_pin: Some(Pin {
+			features: Features {
+				images: Some(ImageCap::Four),
+				..Default::default()
+			},
+			task_state: false,
+			salt_version: 1,
+		}),
+		..Default::default()
+	};
+	for id in 10..15 {
+		read(&mut context, attachment(id));
+	}
+	let images = async |context: &mut Context, limit| {
+		let mut route = model();
+		route.max_images_per_request = limit;
+		let body = inference(context, &route, &[], resolve).await.unwrap();
+		body.to_string().matches("\"type\":\"image_url\"").count()
+	};
+	assert_eq!(images(&mut context.clone(), None).await, 4);
+	assert_eq!(images(&mut context, Some(4)).await, 3);
+}
+
 #[tokio::test]
 async fn cache_image_pilot_compacts_pages_keeps_notes_and_rechecks_the_original_version() {
 	use aidash_domain::{

@@ -241,7 +241,7 @@ async fn memory_amend_confirmation_and_source_boundary(
 		&Query::select()
 			.column(Alias::new("revision"))
 			.from(Alias::new("memory_document_versions"))
-			.and_where(Expr::col(Alias::new("document_id")).eq(deploy_doc_id))
+			.and_where(Expr::col(Alias::new("document_id")).eq(Expr::value(deploy_doc_id)))
 			.order_by(Alias::new("revision"), reinhardt::query::Order::Asc)
 			.to_string(PostgresQueryBuilder),
 	)

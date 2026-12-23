@@ -206,11 +206,15 @@ pub fn map_context_failure(failure: ContextRecoveryFailure) -> BoundaryFailure {
 		| ContextRecoveryFailure::SummaryAllowanceExhausted => {
 			BoundaryFailure::Budget(BudgetFailureCode::HardLimitReached)
 		}
-		ContextRecoveryFailure::ContextUnreducible
-		| ContextRecoveryFailure::OverflowRetriesExhausted
-		| ContextRecoveryFailure::ContextRetryExhausted
-		| ContextRecoveryFailure::ModelContextWindowExceeded => {
+		ContextRecoveryFailure::ContextUnreducible => {
 			BoundaryFailure::Context(ContextFailureCode::ContextUnreducible)
+		}
+		ContextRecoveryFailure::OverflowRetriesExhausted
+		| ContextRecoveryFailure::ContextRetryExhausted => {
+			BoundaryFailure::Context(ContextFailureCode::RetryExhausted)
+		}
+		ContextRecoveryFailure::ModelContextWindowExceeded => {
+			BoundaryFailure::Context(ContextFailureCode::WindowExhausted)
 		}
 		ContextRecoveryFailure::SourceTooLarge => {
 			BoundaryFailure::Context(ContextFailureCode::RecipientInputLimit)

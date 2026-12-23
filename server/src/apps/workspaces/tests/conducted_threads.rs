@@ -366,7 +366,13 @@ async fn private_card_is_absent_to_another_member_and_defaults_apply_at_creation
 	assert_eq!(view["can_write"], false);
 	let outsider = subject_credential(&app.runtime.store, "acme", "outsider").await;
 	let outsider_threads = service(&app, &outsider).await;
-	assert!(outsider_threads.snapshot(public.id).await.is_err());
+	assert!(
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			outsider_threads.snapshot(outside, public.id).await
+		}))
+		.await
+		.is_err()
+	);
 	for cursor in [public.id, uuid::Uuid::new_v4()] {
 		let (status, body) = request(
 			&app,
@@ -476,7 +482,9 @@ async fn a_named_space_lists_readable_cards_and_a_deleted_space_refuses_reopenin
 			|update| {
 				update
 					.value(reinhardt::query::Alias::new("scratch_space_id"), space)
-					.and_where(reinhardt::query::Expr::col("id").eq(thread));
+					.and_where(
+						reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(thread)),
+					);
 			},
 		)
 		.await
@@ -659,7 +667,9 @@ async fn archive_keeps_references_until_the_current_tenant_retention_expires(
 					reinhardt::query::Alias::new("closed_at"),
 					reinhardt::query::Expr::cust("now() - interval '32 days'"),
 				)
-				.and_where(reinhardt::query::Expr::col("id").eq(thread.id));
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(thread.id)),
+				);
 		},
 	)
 	.await
@@ -1122,7 +1132,9 @@ async fn a_closed_card_in_a_named_space_is_listed_as_ended_with_its_duty(
 		|update| {
 			update
 				.value(reinhardt::query::Alias::new("scratch_space_id"), space)
-				.and_where(reinhardt::query::Expr::col("id").eq(thread.id));
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(thread.id)),
+				);
 		},
 	)
 	.await
@@ -1136,7 +1148,9 @@ async fn a_closed_card_in_a_named_space_is_listed_as_ended_with_its_duty(
 		|update| {
 			update
 				.value(reinhardt::query::Alias::new("duty_id"), duty)
-				.and_where(reinhardt::query::Expr::col("id").eq(root.id));
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(root.id)),
+				);
 		},
 	)
 	.await
@@ -1243,7 +1257,9 @@ async fn a_named_space_pages_fifty_cards_and_leaves_archived_ones_out(
 					reinhardt::query::Alias::new("archived_at"),
 					reinhardt::query::Expr::cust("NOW()"),
 				)
-				.and_where(reinhardt::query::Expr::col("id").eq(archived));
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(archived)),
+				);
 		},
 	)
 	.await
@@ -1397,7 +1413,9 @@ async fn reading_a_space_uses_thread_read_and_skips_unreadable_running_tasks(
 		|update| {
 			update
 				.value(reinhardt::query::Alias::new("node_readable"), true)
-				.and_where(reinhardt::query::Expr::col("id").eq(visible.id));
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(visible.id)),
+				);
 		},
 	)
 	.await
@@ -1475,7 +1493,10 @@ async fn fail_root(app: &EndpointFixture, thread: uuid::Uuid) {
 		|update| {
 			update
 				.value(reinhardt::query::Alias::new("status"), "FAILED")
-				.and_where(reinhardt::query::Expr::col("thread_id").eq(thread))
+				.and_where(
+					reinhardt::query::Expr::col("thread_id")
+						.eq(reinhardt::query::Expr::value(thread)),
+				)
 				.and_where(reinhardt::query::Expr::col("parent_id").is_null());
 		},
 	)
@@ -1525,7 +1546,7 @@ async fn idle_for(app: &EndpointFixture, thread: uuid::Uuid, days: i32) {
 						vec![reinhardt::query::Expr::value(days).into()],
 					),
 				)
-				.and_where(reinhardt::query::Expr::col("id").eq(thread));
+				.and_where(reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(thread)));
 		},
 	)
 	.await
@@ -2135,7 +2156,9 @@ async fn set_closed_days_ago(app: &EndpointFixture, thread: uuid::Uuid, days: i3
 						vec![reinhardt::query::Expr::value(days).into()],
 					),
 				)
-				.and_where(reinhardt::query::Expr::col("id").eq(thread));
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(thread)),
+				);
 		},
 	)
 	.await

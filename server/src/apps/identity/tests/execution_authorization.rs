@@ -5278,7 +5278,11 @@ async fn node_closure_fences_existing_authority_and_preserves_the_sibling(
 	match boundary {
 		"credential" => {
 			assert!(
-				cached.snapshot(thread).await.is_err(),
+				aidash_server::database::run_owner(aidash_server::database::run_root(
+					async |outside| { cached.snapshot(outside, thread).await }
+				))
+				.await
+				.is_err(),
 				"a cached service identity must lose authority even on a live sibling Thread"
 			);
 			auth.revoke_credential("acme", credential.credential.id)
@@ -5296,7 +5300,11 @@ async fn node_closure_fences_existing_authority_and_preserves_the_sibling(
 				200
 			);
 			assert!(
-				cached.snapshot(thread).await.is_err(),
+				aidash_server::database::run_owner(aidash_server::database::run_root(
+					async |outside| { cached.snapshot(outside, thread).await }
+				))
+				.await
+				.is_err(),
 				"restoration cannot undo independent credential revocation"
 			);
 		}

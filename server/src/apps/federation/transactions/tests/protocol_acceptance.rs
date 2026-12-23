@@ -2517,7 +2517,7 @@ async fn node_closure_fences_a_participant_snapshot_taken_before_deletion(
 	tokio::time::timeout(Wait::from_secs(5), async {
 		loop {
 			if sqlx::query_scalar::<_, i32>(&waiting)
-				.fetch_optional(pool)
+				.fetch_optional(a.f.store.pool.fixture_driver())
 				.await
 				.unwrap()
 				.is_some()
