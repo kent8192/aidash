@@ -10,6 +10,7 @@ export const tenantAppsCopy = {
     dutyManual: "手動で実行したときだけ",
     dutyInstructions: "Agent への指示",
     dutyTools: "使うツール",
+    dutySettings: "すべての設定",
     dutyRouter: "知らせを振り分けるコード",
     dutyWatcher: "定期的に確認するコード",
     dutyAsYou:
@@ -147,6 +148,7 @@ export const tenantAppsCopy = {
     dutyManual: "only when you run it",
     dutyInstructions: "The Agent's instructions",
     dutyTools: "Uses the tools",
+    dutySettings: "Every setting",
     dutyRouter: "Code that sorts its events",
     dutyWatcher: "Code that checks on a schedule",
     dutyAsYou:
