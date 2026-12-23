@@ -2,7 +2,7 @@
 use crate::{Result, ports::catalog::CatalogScope};
 use aidash_domain::{
 	generation::{
-		remote::{Attempt, ReservationBinding, Usage},
+		remote::{Attempt, ReservationBinding, Reserved, Usage},
 		requests::Request,
 	},
 	policy::Resource,

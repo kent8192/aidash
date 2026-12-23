@@ -1,6 +1,5 @@
 //! Advisory validation and immutable registration share current draft authority.
 use super::{authorize, validate_content};
-use crate::ports::registry::DefinitionLookup as _;
 use crate::{
 	Error, OutsideTx, Result,
 	ports::registry::workbench::{DraftRepository, PublicationScope, with_draft, with_publication},

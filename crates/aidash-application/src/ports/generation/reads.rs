@@ -2,10 +2,7 @@
 use super::visibility::GenerationVisibility;
 use crate::Result;
 use aidash_domain::{
-	generation::{
-		policy::Spec,
-		requests::{History, Request, Usage},
-	},
+	generation::requests::{History, Request, Usage},
 	identity::Principal,
 };
 use async_trait::async_trait;

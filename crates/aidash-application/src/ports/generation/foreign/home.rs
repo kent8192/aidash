@@ -1,6 +1,6 @@
 //! Home intent sessions keep credential, policy and intent locks through commit.
 use super::ForeignGenerationGuard;
-use crate::{Error, Result, authorization::Snapshot};
+use crate::{Result, authorization::Snapshot};
 use aidash_domain::{
 	Task,
 	generation::intent::{Intent, Prepared, guards::Record},
