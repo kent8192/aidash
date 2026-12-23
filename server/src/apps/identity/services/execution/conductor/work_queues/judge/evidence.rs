@@ -626,7 +626,7 @@ mod tests {
 		let failed = |service| Error::upstream(service, "file_manifest", "connection reset");
 		assert!(is_runner_outage(&failed(Service::Runner)));
 		assert!(!is_runner_outage(&failed(Service::ModelProvider)));
-		assert!(!is_runner_outage(&Error::Forbidden));
+		assert!(!is_runner_outage(&Error::OrchestrationUnavailable));
 	}
 
 	#[test]
