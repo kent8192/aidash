@@ -231,6 +231,20 @@ async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 			.await
 			.unwrap();
 		assert_eq!(updated.rows_affected(), 1);
+		// Ending a Pod advances the Task fence of its Layer with it.
+		let fence = Query::update()
+			.table(Alias::new("execution_task_layers"))
+			.value_expr(
+				Alias::new("task_generation"),
+				Expr::cust("task_generation + 1"),
+			)
+			.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
+			.to_string(PostgresQueryBuilder);
+		let updated = sqlx::query(&fence)
+			.execute(p.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+		assert_eq!(updated.rows_affected(), 1);
 		p.runner
 			.lock()
 			.files

@@ -1032,16 +1032,13 @@ pub(crate) async fn recheck_attachment_space(
 		current.runtime.execution_fence(),
 	) {
 		(read, now) if read == now => Ok(()),
-		// Only the Pod moved. The worker tries the step again and reads the
-		// replacement; a Conflict would fail the Run and Forbidden would pause
-		// it as if its grant were gone (#1719).
-		(Some(read), Some(now))
-			if read.task_id == now.task_id && read.task_generation == now.task_generation =>
-		{
-			Err(Error::Unavailable(
-				"the Task Pod was replaced while a file was read".into(),
-			))
-		}
+		// The Task's Pod was replaced, which advances its Task generation too
+		// (ADR 0181). The worker tries the step again and reads the replacement;
+		// a Conflict would fail the Run and Forbidden would pause it as if its
+		// grant were gone (#1719).
+		(Some(read), Some(now)) if read.task_id == now.task_id => Err(Error::Unavailable(
+			"the Task Pod was replaced while a file was read".into(),
+		)),
 		_ => Err(Error::ForbiddenBecause(
 			aidash_domain::forbidden::ForbiddenReason::ReadRecheckFailed,
 		)),
