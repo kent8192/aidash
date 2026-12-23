@@ -1,4 +1,5 @@
 //! Authorized Scratch Space operations. The scope owns the transaction.
+use aidash_domain::ForbiddenReason;
 pub mod space_base;
 
 use aidash_domain::{
@@ -67,7 +68,7 @@ pub trait ScratchScope: Send {
 
 fn require_use(space: &ScratchSpace, person: &str, _now: DateTime<Utc>) -> Result<()> {
 	if !space.may_use(person) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 	}
 	Ok(())
 }
@@ -194,7 +195,9 @@ pub async fn add_member(
 	}
 	let mut space = read_for_update(scope, id, now).await?;
 	if space.is_default {
-		return Err(Error::Forbidden);
+		return Err(Error::Conflict(
+			"the default Scratch Space has no member list".into(),
+		));
 	}
 	scope
 		.validate_members(&std::collections::BTreeSet::from([member.to_owned()]))
@@ -211,7 +214,9 @@ pub async fn remove_member(
 ) -> Result<()> {
 	let mut space = read_for_update(scope, id, now).await?;
 	if space.is_default {
-		return Err(Error::Forbidden);
+		return Err(Error::Conflict(
+			"the default Scratch Space has no member list".into(),
+		));
 	}
 	space.members.remove(member);
 	scope.save(&space).await
@@ -228,7 +233,7 @@ pub async fn require_clear(
 	if space.is_default {
 		scope.require_node_admin(&space.node).await?;
 	} else if space.creator != person {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 	}
 	Ok(space)
 }
@@ -253,7 +258,7 @@ pub async fn delete(
 	let mut space = scope.load_for_update(id).await?;
 	scope.require_node_use(&space.node, &person).await?;
 	if space.is_default || space.creator != person {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 	}
 	space.tombstone();
 	scope.save(&space).await?;
@@ -275,7 +280,7 @@ pub async fn select_for_thread(
 	let person = scope.person().to_owned();
 	let space = read_for_person(scope, id, &person, now, false).await?;
 	if &space.node != node {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	let (ceilings, tenant_hosts) = scope.limits(node).await?;
 	let effective = space.settings.effective_for(&ceilings, &tenant_hosts);
@@ -298,7 +303,7 @@ pub async fn scratch_space_for_run(
 		return Err(Error::Conflict("Scratch Space wipe is pending".into()));
 	}
 	if space.node != run.node {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	// Operator decisions, Tenant hosts, and image approval can change after a
 	// space was created. Recheck them without narrowing shared services to the
