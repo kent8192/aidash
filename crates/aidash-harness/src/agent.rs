@@ -4012,7 +4012,7 @@ connection: None,
 					// already ran under the Run's authority. Keep that outcome at
 					// the original call without admitting the rest of the response.
 					} else if let Some(result) = &pending.wait_result
-						&& OperationHeader::deserialize(result).is_ok_and(|header| header.settled_shell())
+						&& OperationHeader::deserialize(result).is_ok_and(|header| header.settled_command())
 						&& let Some(call) = pending.response.tool_calls.get(pending.cursor)
 					{
 						context.push(ContextEvent::tool(call.clone(), result.clone()));
