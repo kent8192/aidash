@@ -520,6 +520,18 @@ fn words() -> String {
 	FAILS
 )]
 #[case(
+	PodFault::PodAdmissionFailed { words: words() }, FaultKind::Conflict, "admission_failed",
+	"ADMISSION_FAILED: words",
+	"No Pod was admitted for this command, so it did not run. The Runner's words are quoted.",
+	UNKNOWN
+)]
+#[case(
+	PodFault::SessionReset { words: words() }, FaultKind::Conflict, "session_reset",
+	"SESSION_RESET: words",
+	"The Python session was reset before the cell was sent to it, so the cell did not run and the variables of earlier cells are gone.",
+	MAY
+)]
+#[case(
 	PodFault::PatchGrammar,
 	FaultKind::Invalid,
 	"invalid_patch_grammar",
@@ -704,6 +716,8 @@ fn a_moved_context_keeps_the_advice_people_read(#[case] tool: &str, #[case] advi
 
 #[rstest]
 #[case(PodFault::InputUnreadable { words: words() }, QuoteAuthor::InputDecoder, "words")]
+#[case(PodFault::PodAdmissionFailed { words: words() }, QuoteAuthor::Service, "words")]
+#[case(PodFault::SessionReset { words: words() }, QuoteAuthor::Service, "words")]
 #[case(PodFault::ScratchAccessDenied { check: words() }, QuoteAuthor::Node, "words")]
 #[case(PodFault::DuplicatePatchPath { path: "a.md".into() }, QuoteAuthor::Node, "a.md")]
 #[case(PodFault::PatchDeleteOnlyRequired { path: "a.md".into() }, QuoteAuthor::Node, "a.md")]
@@ -1101,6 +1115,8 @@ fn a_raised_fault_is_a_typed_refusal_that_survives_storage() {
 #[case("INVALID_INPUT", "invalid_input")]
 #[case("POD_PROCESS_LIMIT", "pod_process_limit")]
 #[case("PYTHON_UNAVAILABLE", "python_unavailable")]
+#[case("ADMISSION_FAILED", "admission_failed")]
+#[case("SESSION_RESET", "session_reset")]
 #[case("STARTUP_FAILED", "pod_reported_error")]
 #[case("COMMAND_FAILED", "pod_reported_error")]
 #[case("SOMETHING_NEW", "pod_reported_error")]

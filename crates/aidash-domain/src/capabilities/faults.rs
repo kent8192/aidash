@@ -366,6 +366,14 @@ pub enum PodFault {
 	ScratchSpaceUnavailable,
 	SpaceBaseStagingStalled,
 	ExecutionPathRemoved,
+	/// The Runner did not admit a Pod for the command.
+	PodAdmissionFailed {
+		words: String,
+	},
+	/// The Python session was replaced before the cell was sent to it.
+	SessionReset {
+		words: String,
+	},
 	// The patch grammar.
 	PatchGrammar,
 	DuplicatePatchPath {
@@ -1038,6 +1046,26 @@ impl PodFault {
 				statement!("The way this command was run no longer exists in this Deployment."),
 				FailsAgain,
 			),
+			Self::PodAdmissionFailed { words } => Row::new(
+				Conflict,
+				format!("ADMISSION_FAILED: {words}"),
+				agent_code!("admission_failed"),
+				statement!(
+					"No Pod was admitted for this command, so it did not run. The Runner's words are quoted."
+				),
+				Unknown,
+			)
+			.quoting(QuoteAuthor::Service, words),
+			Self::SessionReset { words } => Row::new(
+				Conflict,
+				format!("SESSION_RESET: {words}"),
+				agent_code!("session_reset"),
+				statement!(
+					"The Python session was reset before the cell was sent to it, so the cell did not run and the variables of earlier cells are gone."
+				),
+				MaySucceed,
+			)
+			.quoting(QuoteAuthor::Service, words),
 			Self::PatchGrammar => Row::new(
 				Invalid,
 				"INVALID_PATCH_GRAMMAR",
@@ -1490,6 +1518,8 @@ impl PodCause {
 					"SCRATCH_SPACE_UNAVAILABLE" => PodFault::ScratchSpaceUnavailable,
 					"SPACE_BASE_STAGING_STALLED" => PodFault::SpaceBaseStagingStalled,
 					"EXECUTION_PATH_REMOVED" => PodFault::ExecutionPathRemoved,
+					"ADMISSION_FAILED" => PodFault::PodAdmissionFailed { words },
+					"SESSION_RESET" => PodFault::SessionReset { words },
 					"TASK_POD_PLACEMENT_CHANGED" => PodFault::TaskPodPlacementChanged,
 					"SCRATCH_ACCESS_DENIED" => PodFault::ScratchAccessDenied { check: words },
 					"FORBIDDEN" => PodFault::AccessRefused { words },
