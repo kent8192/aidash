@@ -1787,11 +1787,7 @@ async fn a_scratch_patch_warns_that_the_write_may_have_happened() {
 		.await
 		.expect("a sent patch is answered with a receipt");
 	// The patch was sent, so the recheck cannot answer that nothing ran.
-	assert_eq!(
-		envelope.result["status"], "uncertain",
-		"{}",
-		envelope.result
-	);
+	assert_eq!(envelope.status, "uncertain", "{}", envelope.result);
 	assert!(
 		matches!(
 			serde_json::from_value(envelope.result["refusal"].clone()),
