@@ -789,7 +789,7 @@ pub(crate) async fn install_configurator(
 		task,
 		TeamCall::Tool("topology_apply"),
 		json!({"document":serde_json::to_string(&doc)?}),
-		FIXED_CONFIGURATOR,
+		&format!("{FIXED_CONFIGURATOR}:{}", task.id),
 	)
 	.await?;
 	if applied.get("revision").is_none() {

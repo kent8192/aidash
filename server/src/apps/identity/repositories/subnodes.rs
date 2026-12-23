@@ -188,6 +188,16 @@ pub(crate) struct Creation<'a> {
 	pub card_thread_id: Option<Uuid>,
 	pub creator_authority: Allowance,
 	pub members: BTreeMap<String, Allowance>,
+	/// The call as written, when `latest` was resolved to exact versions. It
+	/// identifies a retry, which may resolve to a newer version.
+	pub requested: Option<&'a Create>,
+}
+impl Creation<'_> {
+	fn fingerprint(&self, input: &Create) -> aidash_application::Result<String> {
+		Ok(crate::registry::digest(&serde_json::to_value(
+			self.requested.unwrap_or(input),
+		)?))
+	}
 }
 #[async_trait]
 impl AuthorizationLease for Creation<'_> {
@@ -247,7 +257,7 @@ impl CreateScope for Creation<'_> {
 				"creating Run has ended".into(),
 			));
 		}
-		let fingerprint = crate::registry::digest(&serde_json::to_value(input)?);
+		let fingerprint = self.fingerprint(input)?;
 		let tenant = self.access.identity.tenant.clone();
 		let row = SubnodeRecord::by_key(self.access.tx.native_mut(), &tenant, run.id, key).await?;
 		match row {
@@ -356,7 +366,7 @@ impl CreateScope for Creation<'_> {
 			ended_at: None,
 			ended_reason: None,
 		};
-		let fingerprint = crate::registry::digest(&serde_json::to_value(input)?);
+		let fingerprint = self.fingerprint(input)?;
 		SubnodeRecord::insert_active(self.access.tx.native_mut(), &value, key, &fingerprint)
 			.await?;
 		self.access.tx.remember_subnode(run.id, thread_id);

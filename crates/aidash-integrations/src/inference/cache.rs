@@ -1121,6 +1121,123 @@ mod tests {
 	}
 
 	#[rstest]
+	#[case::chat(InputFormat::Chat, "messages", "system")]
+	#[case::responses(InputFormat::Responses, "input", "developer")]
+	fn native_v5_summary_refresh_requires_intact_history_prefix(
+		#[case] input_format: InputFormat,
+		#[case] array: &str,
+		#[case] role: &str,
+	) {
+		use aidash_domain::projection::{
+			ProjectionVersion,
+			native::{Envelope, NativeContext, RunMessageSummary, Source, Trust},
+		};
+		let make_request = |seq: u64, summary: &str| ModelRequest {
+			input_format,
+			context: ModelContext::Native(NativeContext {
+				revision: ProjectionVersion::NativeV5,
+				standalone: false,
+				attachments: vec![Envelope {
+					source: Source::Evidence,
+					provenance: json!({}),
+					revision: None,
+					trust: Trust::Data,
+					content: json!("goal"),
+				}],
+				history: vec![],
+				run_message_summary: Some(Box::new(
+					serde_json::from_value::<RunMessageSummary>(json!({
+						"data": {
+							"source": Source::RunMessageSummary,
+							"provenance": {"through_input_seq": seq},
+							"revision": seq,
+							"trust": Trust::Data,
+							"content": summary
+						},
+						"order": {
+							"source": Source::Harness,
+							"provenance": "aidash",
+							"revision": Value::Null,
+							"trust": Trust::Aidash,
+							"content": {
+								"run_message_order": format!("Inputs 1 through {seq} have been summarized.")
+							}
+						}
+					}))
+					.unwrap(),
+				)),
+				volatile: "{}".into(),
+				harness: None,
+			}),
+			..Default::default()
+		};
+		let body = |tool_content: &str, summary: &str| {
+			json!({
+				array: [
+					{"role": role, "content": "secret-instructions"},
+					{"role": "user", "content": "goal"},
+					{"role": "user", "content": tool_content},
+					{"role": "user", "content": summary}
+				]
+			})
+		};
+		let first_req = make_request(185, "Summary through 185.");
+		let mut first_probe = probe("tenant-a", 1, None);
+		first_probe.strict = true;
+		let first = observe(
+			&first_probe,
+			&first_req,
+			&body("full thread_read payload", "Summary through 185."),
+		);
+		assert_eq!(first.evidence.cause, Cause::Initial);
+
+		let second_req = make_request(186, "Summary through 186.");
+		let mut preserved_probe = probe("tenant-a", 1, Some(first.snapshot.clone()));
+		preserved_probe.strict = true;
+		let preserved = observe(
+			&preserved_probe,
+			&second_req,
+			&body("full thread_read payload", "Summary through 186."),
+		);
+		assert!(!preserved.evidence.violation);
+		assert_eq!(preserved.evidence.divergence, None);
+		assert_eq!(preserved.evidence.cause, Cause::NewInput);
+		assert_eq!(
+			preserved.evidence.preserved_bytes,
+			preserved.evidence.required_bytes
+		);
+
+		let mut offloaded_probe = probe("tenant-a", 1, Some(first.snapshot.clone()));
+		let offloaded = observe(
+			&offloaded_probe,
+			&second_req,
+			&body("aidash.context.offloaded-result/1", "Summary through 186."),
+		);
+		assert!(offloaded.evidence.violation);
+		assert_eq!(offloaded.evidence.divergence, Some(Section::History));
+		assert_eq!(offloaded.evidence.cause, Cause::UnexpectedHistory);
+
+		offloaded_probe = probe("tenant-a", 1, Some(first.snapshot));
+		offloaded_probe.strict = true;
+		let changed = body("aidash.context.offloaded-result/1", "Summary through 186.");
+		let result = encode_fixture(&offloaded_probe, &second_req, &changed);
+		if cfg!(debug_assertions) {
+			let error = result.unwrap_err();
+			assert!(error.provider_dispatch_blocked());
+			let crate::Error::Port(source) = error else {
+				panic!("expected a dispatch refusal")
+			};
+			let failure = source
+				.downcast_ref::<aidash_application::ports::cache::PrefixViolation>()
+				.unwrap();
+			assert_eq!(failure.0, Some(Section::History));
+		} else {
+			assert_eq!(result.unwrap(), serde_json::to_vec(&changed).unwrap());
+		}
+		assert!(offloaded_probe.take().unwrap().evidence.violation);
+	}
+
+	#[rstest]
 	#[case("messages", "system", InputFormat::Chat)]
 	#[case("input", "developer", InputFormat::Responses)]
 	fn third_request_distinguishes_a_load_from_a_changed_head(
@@ -1794,5 +1911,72 @@ mod tests {
 		);
 		assert_eq!(restored.evidence.cause, Cause::Authorization);
 		assert!(!restored.evidence.violation);
+	}
+
+	#[test]
+	fn record_media_observation_preserves_pinned_native_cache_probe_prefix() {
+		use aidash_application::execution::{media_observation_budget, record_media_observation};
+		use aidash_domain::{
+			ToolCallState,
+			context::{Context, ContextEvent},
+			projection::{
+				ProjectionVersion, native,
+				rollout::{Features, Pin},
+			},
+		};
+		let mut context = Context {
+			native_revision: ProjectionVersion::NativeV5,
+			cache_pin: Some(Pin {
+				features: Features {
+					rendering: true,
+					..Default::default()
+				},
+				task_state: false,
+				salt_version: 1,
+			}),
+			..Default::default()
+		};
+		let pinned = json!({"task_id": Uuid::nil().to_string(), "goal": "summarize pages"});
+		let budget = media_observation_budget(&ToolCallState {
+			request_window: 8192,
+			..Default::default()
+		});
+		assert_eq!(budget, 512);
+		let mut previous = None;
+		for step in 1..=6 {
+			record_media_observation(
+				&mut context,
+				&format!("step-{step} {}", "obs".repeat(200)),
+				Some(step),
+				budget,
+			);
+			let request = ModelRequest {
+				instructions: "contract".into(),
+				context: ModelContext::Native(native::native_context(&context, &pinned)),
+				..Default::default()
+			};
+			let body = request.input_body();
+			let mut next = probe("tenant-a", 1, previous.take());
+			next.strict = true;
+			next.compactions = context.prefix_rewrites();
+			let diagnostic = observe(&next, &request, &body);
+			assert!(
+				!diagnostic.evidence.violation,
+				"step {step}: {diagnostic:?}"
+			);
+			assert_ne!(
+				diagnostic.evidence.cause,
+				Cause::UnexpectedHistory,
+				"step {step}: {diagnostic:?}"
+			);
+			previous = Some(diagnostic.snapshot);
+		}
+		let total_bytes: usize = context
+			.events()
+			.filter(|event| matches!(event, ContextEvent::ModelMediaObservation { .. }))
+			.map(|event| event.to_string().len())
+			.sum();
+		assert!(total_bytes > budget);
+		assert_eq!(context.prefix_rewrites(), 0);
 	}
 }
