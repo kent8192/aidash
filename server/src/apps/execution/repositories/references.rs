@@ -1,8 +1,9 @@
 //! Reference ports retain current authority transactions, object guards and unchanged queries.
-use super::capability_objects::PendingObject;
+use super::capability_objects::NewObject;
 use super::capability_records::{domain, native};
+use super::stored_files::StoredReader;
 use crate::apps::execution::capabilities::{
-	serializers::{contracts::FileEntry, references::Reference as NativeReference},
+	serializers::references::Reference as NativeReference,
 	services::{
 		operations,
 		records::{self, Record as NativeRecord},
@@ -16,8 +17,11 @@ use crate::{
 };
 use aidash_application::{
 	OutsideTx, Result,
-	capabilities::references::{check_current, get, write_extraction},
-	ports::capabilities::references::{Limits, ReferenceRepository, ReferenceScope, StagedText},
+	capabilities::references::{StoredText, check_current, get, record_extraction},
+	ports::capabilities::{
+		files::StoredFiles as _,
+		references::{Limits, ReferenceRepository, ReferenceScope, StagedText},
+	},
 	tenancy::{DeploymentScopeReason, TenancyScope},
 };
 use aidash_domain::capabilities::{
@@ -93,7 +97,6 @@ impl Authority<'_> {
 pub(crate) struct Scope<'a> {
 	pub(crate) store: Option<&'a Store>,
 	pub(crate) authority: Authority<'a>,
-	pub(crate) pending: Option<PendingObject>,
 }
 fn missing() -> aidash_application::Error {
 	aidash_application::Error::Internal("reference repository scope invariant".into())
@@ -136,6 +139,17 @@ impl From<aidash_domain::capabilities::references::lifecycle::Added>
 			reference: value.reference.into(),
 			reused: value.reused,
 			attachment: value.attachment,
+		}
+	}
+}
+impl<'a> Repository<'a> {
+	fn scope<'s>(&self, access: &'s mut Access) -> Scope<'s>
+	where
+		'a: 's,
+	{
+		Scope {
+			store: Some(self.store),
+			authority: Authority::Borrowed(access),
 		}
 	}
 }
@@ -183,11 +197,7 @@ impl ReferenceRepository for Repository<'_> {
 	) -> Result<(Limits, Record)> {
 		let identity = identity_for(snapshot)?;
 		Access::scoped(outside, self.store, &identity, async |access| {
-			let mut scope = Scope {
-				store: Some(self.store),
-				authority: Authority::Borrowed(access),
-				pending: None,
-			};
+			let mut scope = self.scope(access);
 			let limits = scope.limits().map_err(NativeError::from)?;
 			let record = get(&mut scope, id, "reference.upload")
 				.await
@@ -206,21 +216,14 @@ impl ReferenceRepository for Repository<'_> {
 	) -> Result<Vec<u8>> {
 		let identity = identity_for(expected)?;
 		Access::scoped(outside, self.store, &identity, async |access| {
-			let mut scope = Scope {
-				store: Some(self.store),
-				authority: Authority::Borrowed(access),
-				pending: None,
-			};
-			check_current(&mut scope, expected)
-				.await
-				.map_err(NativeError::from)?;
-			scope
-				.read_chunk(file, offset)
+			check_current(&mut self.scope(access), expected)
 				.await
 				.map_err(NativeError::from)
 		})
-		.await
-		.map_err(Into::into)
+		.await?;
+		StoredReader::new(self.store, outside, &identity.tenant)
+			.read_range(file, offset, 4 << 20)
+			.await
 	}
 	async fn update_checked(
 		&self,
@@ -230,16 +233,61 @@ impl ReferenceRepository for Repository<'_> {
 		output: Option<(Box<dyn StagedText>, u64, String)>,
 	) -> Result<()> {
 		let identity = identity_for(expected)?;
+		let stored = match output {
+			None => None,
+			Some((mut text, size, digest)) => {
+				// Store nothing for a Reference that no longer waits for it.
+				Access::scoped(outside, self.store, &identity, async |access| {
+					check_current(&mut self.scope(access), expected)
+						.await
+						.map_err(NativeError::from)
+				})
+				.await?;
+				let mut object = self
+					.store
+					.capabilities
+					.stage_object(
+						outside,
+						&self.store.pool,
+						&identity.tenant,
+						NewObject {
+							area: None,
+							kind: "reference_extraction",
+							size,
+							grandfather_existing: false,
+						},
+					)
+					.await?;
+				let mut offset = 0;
+				while offset < size {
+					let part = text.read_part(outside, offset).await?;
+					if part.is_empty() {
+						return Err(aidash_application::Error::Conflict(
+							"EXTRACTION_OUTPUT_CHANGED".into(),
+						));
+					}
+					object.write_block(&part).await?;
+					offset += part.len() as u64;
+				}
+				Some((object.seal(outside, Some(&digest)).await?, size))
+			}
+		};
 		Access::scoped(outside, self.store, &identity, async |access| {
-			let mut scope = Scope {
-				store: Some(self.store),
-				authority: Authority::Borrowed(access),
-				pending: None,
-			};
-			check_current(&mut scope, expected)
+			check_current(&mut self.scope(access), expected)
 				.await
 				.map_err(NativeError::from)?;
-			write_extraction(&mut scope, record, output)
+			let text = match stored {
+				Some((object, size)) => {
+					let (file_id, digest) = object.publish(access).await?;
+					Some(StoredText {
+						file_id,
+						size,
+						digest,
+					})
+				}
+				None => None,
+			};
+			record_extraction(&mut self.scope(access), record, text)
 				.await
 				.map_err(NativeError::from)
 		})
@@ -404,13 +452,9 @@ impl ReferenceScope for Scope<'_> {
 		&mut self,
 		upload: Uuid,
 	) -> Result<aidash_application::ports::uploads::UploadedFile> {
-		crate::apps::uploads::service::uploaded(
-			self.store.ok_or_else(missing)?,
-			self.authority.get_mut(),
-			upload,
-		)
-		.await
-		.map_err(Into::into)
+		crate::apps::uploads::service::uploaded(self.authority.get_mut(), upload)
+			.await
+			.map_err(Into::into)
 	}
 	async fn claim_upload(&mut self, upload: Uuid, claim: &Value) -> Result<()> {
 		crate::apps::uploads::service::claim(self.authority.get_mut(), upload, claim)
@@ -453,60 +497,6 @@ impl ReferenceScope for Scope<'_> {
 		records::update(self.authority.get_mut(), &mut current).await?;
 		record.revision = current.revision;
 		Ok(())
-	}
-	async fn put(&mut self, kind: &str, bytes: &[u8]) -> Result<(Uuid, String)> {
-		self.store
-			.ok_or_else(missing)?
-			.capabilities
-			.put(self.authority.get_mut(), None, kind, bytes)
-			.await
-			.map_err(Into::into)
-	}
-	async fn read(&mut self, file: &MountedFile) -> Result<Vec<u8>> {
-		self.store
-			.ok_or_else(missing)?
-			.capabilities
-			.read(self.authority.get_mut(), &FileEntry::from(file.clone()))
-			.await
-			.map_err(Into::into)
-	}
-	async fn read_chunk(&mut self, file: &MountedFile, offset: u64) -> Result<Vec<u8>> {
-		self.store
-			.ok_or_else(missing)?
-			.capabilities
-			.read_chunk(
-				self.authority.get_mut(),
-				&FileEntry::from(file.clone()),
-				offset,
-			)
-			.await
-			.map_err(Into::into)
-	}
-	async fn begin_object(&mut self, kind: &str, size: u64) -> Result<()> {
-		self.pending = Some(
-			self.store
-				.ok_or_else(missing)?
-				.capabilities
-				.begin_object(self.authority.get_mut(), None, kind, size)
-				.await?,
-		);
-		Ok(())
-	}
-	async fn write_original(&mut self, bytes: &[u8]) -> Result<()> {
-		self.pending
-			.as_mut()
-			.ok_or_else(missing)?
-			.write_block(bytes)
-			.await
-			.map_err(Into::into)
-	}
-	async fn finish_original(&mut self, digest: &str) -> Result<(Uuid, String)> {
-		self.pending
-			.take()
-			.ok_or_else(missing)?
-			.finish(self.authority.get_mut(), Some(digest))
-			.await
-			.map_err(Into::into)
 	}
 	async fn finish(self: Box<Self>, _result: Result<()>) -> Result<()> {
 		Err(missing())

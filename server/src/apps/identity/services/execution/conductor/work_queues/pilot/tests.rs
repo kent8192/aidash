@@ -192,6 +192,7 @@ async fn apply_topology(
 				bindings: ["worker", "collector"]
 					.map(|member| (member.to_owned(), binding()))
 					.into(),
+				confirmed_inputs: vec![],
 			})),
 		},
 		None,
@@ -435,7 +436,7 @@ impl PilotCard {
 			.unwrap()
 			.ensure_execution_with_progress(
 				&item(n),
-				|| super::super::ItemExecution::new(item(n), 1, BTreeSet::from(["worker".into()])),
+				|| super::super::ItemExecution::new(item(n), BTreeSet::from(["worker".into()])),
 				|progress| {
 					let mut delivery = Delivery::new("collector".into(), None);
 					delivery.destination = Destination::Member {

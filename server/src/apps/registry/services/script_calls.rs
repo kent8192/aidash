@@ -7,8 +7,8 @@ use super::super::repositories::script_tools::{
 use super::script_deps::{ValidatedDependencyLock, validate_dependencies};
 use crate::apps::execution::capabilities::services::endpoints::run_of_task;
 use crate::apps::execution::repositories::tools::script::completion::matches_schema;
+use crate::apps::workspaces::models::DutyRecord;
 use crate::authorization::{access::Access, catalog, execution::delegate_in};
-use crate::database::native;
 use crate::domain::RunMetadata;
 use crate::federation::Federation;
 use crate::{Error, Result};
@@ -26,6 +26,7 @@ use aidash_domain::registry::EntityRef;
 use aidash_domain::tool::script::ScriptToolConfig;
 use chrono::Utc;
 use reinhardt::db::backends::TransactionExecutor;
+use reinhardt::db::orm::Model as _;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 };
@@ -420,19 +421,17 @@ async fn check_duty_list(
 	duty: Uuid,
 	tool: &EntityRef,
 ) -> Result<()> {
-	let listed: Option<Value> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("allowed_script_tools"))
-			.from(Alias::new("duties"))
-			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
-			.and_where(Expr::col("id").eq(Expr::value(duty)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut *tx)
-	.await?;
-	let listed: Vec<String> = serde_json::from_value(listed.ok_or(Error::ForbiddenBecause(
-		aidash_domain::ForbiddenReason::CapabilityUnapproved,
-	))?)?;
+	let duty = DutyRecord::objects()
+		.filter(DutyRecord::field_tenant().eq(tenant.to_owned()))
+		.filter(DutyRecord::field_id().eq(duty))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(reinhardt::core::exception::Error::from)?
+		.pop()
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::CapabilityUnapproved,
+		))?;
+	let listed: Vec<String> = serde_json::from_value(duty.allowed_script_tools.0)?;
 	let wanted = format!("{}@{}", tool.id, tool.version);
 	if listed.contains(&wanted) {
 		Ok(())

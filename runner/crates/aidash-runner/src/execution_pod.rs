@@ -34,7 +34,7 @@ const HELPER: &str = "/.aidash-helpers/aidash-pod-helper";
 const BASE: &str = "/opt/aidash/aidash-pod-helper";
 /// What a helper must offer before its Pod runs work, one name for each family
 /// of operations the Runner calls.
-const HELPER_OPERATIONS: [&str; 10] = [
+const HELPER_OPERATIONS: [&str; 11] = [
 	"bootstrap",
 	"checkpoint",
 	"files",
@@ -44,10 +44,14 @@ const HELPER_OPERATIONS: [&str; 10] = [
 	"prepare",
 	"probe",
 	"stop",
+	"stop-command",
 	"supervise",
 ];
 /// How long a session's interpreter may take to end before its Pod is stopped.
 const INTERPRETER_STOP: Duration = Duration::from_secs(15);
+/// Seconds after which the Runner backs up the time limit of a Background process
+/// (ADR 0148).
+const BACKGROUND_GRACE: u64 = 60;
 /// How long an interpreter that does not end keeps its Pod while another cell
 /// there has no saved result.
 const CELL_RESULT_GRACE: f64 = 60.;
@@ -169,6 +173,57 @@ fn proof(r: &Value, result: Value) -> Proof {
 		Some("timed_out" | "stopped" | "completed") if authentic => Proof::Ended(result),
 		Some("termination_unconfirmed") if authentic => Proof::Unconfirmed,
 		_ => Proof::Missing,
+	}
+}
+/// A request to end an operation.
+#[derive(Clone, Copy)]
+pub(crate) struct Stop<'a> {
+	reason: &'a str,
+	/// It also ends what a command left running when it ended by itself.
+	left: bool,
+}
+impl<'a> Stop<'a> {
+	pub(crate) fn operation(reason: &'a str) -> Self {
+		Self {
+			reason,
+			left: false,
+		}
+	}
+	pub(crate) fn with_left(reason: &'a str) -> Self {
+		Self { reason, left: true }
+	}
+	/// The request a record still has to carry out.
+	fn recorded(r: &'a Value) -> Option<Self> {
+		Some(Self {
+			reason: r["requested_stop_reason"].as_str()?,
+			left: r["stop_left"] == true,
+		})
+	}
+	/// Add the request to a record. The first one names the reason, but the time
+	/// limit gives way to anyone's request. What must end is never taken back.
+	fn record(self, r: &mut Value) {
+		r["stop_pending"] = json!(true);
+		if matches!(
+			r["requested_stop_reason"].as_str(),
+			None | Some("timed_out")
+		) {
+			r["requested_stop_reason"] = json!(self.reason);
+		}
+		if self.left {
+			r["stop_left"] = json!(true);
+		}
+	}
+}
+/// Bring the stop of the journal's `current` record into the `ended` one, which
+/// may be older: a stop can arrive while the Pod answers.
+fn keep_stop(current: &Value, ended: &mut Value) {
+	for key in ["requested_stop_reason", "stop_left"] {
+		if let Some(value) = current.get(key) {
+			ended[key] = value.clone()
+		}
+	}
+	if ended["status"] == "stopped" {
+		ended["stop_reason"] = ended["requested_stop_reason"].clone()
 	}
 }
 /// What one look at the Pod says about an operation.
@@ -430,18 +485,28 @@ impl Controller {
 		self.kube.get(name).await.map_err(|_| unavailable())
 	}
 	/// Bring an operation to its end once its Pod proves one, and first ask its
-	/// process to stop when there is a `reason`. Returns its record.
+	/// process to end when there is a `stop`. Returns its record.
+	///
+	/// The stop is recorded before anything is waited for. Whoever settles the
+	/// operation then carries it out, also after the Runner restarts.
 	///
 	/// A lock of its own lets one caller at a time settle an operation, because
 	/// its Pod can take seconds to answer. `execution_lock` is held only to
 	/// write the journal, or to stop the Pod. The locks are taken in this
 	/// order: a cell, its session, `execution_lock`.
-	pub(crate) async fn settle(&self, id: &str, reason: Option<&str>) -> Reply<Value> {
+	pub(crate) async fn settle(&self, id: &str, stop: Option<Stop<'_>>) -> Reply<Value> {
+		if let Some(stop) = stop {
+			self.amend(id, |r| {
+				stop.record(r);
+				self.persist(r)
+			})
+			.await?;
+		}
 		let lock = self.settling(id)?;
 		let _settling = lock.lock().await;
-		let (mut ended, receipt) = match self.look(id, reason).await? {
+		let (mut ended, receipt) = match self.look(id, stop.is_some()).await? {
 			Look::Recorded(record) => return Ok(record),
-			Look::Unconfirmed(record) if reason.is_none() => return Ok(record),
+			Look::Unconfirmed(record) if stop.is_none() => return Ok(record),
 			Look::Unconfirmed(_) => return Err(fail("stop_failed")),
 			Look::Ended { record, receipt } => (record, receipt),
 		};
@@ -469,6 +534,7 @@ impl Controller {
 		if !active(&current) {
 			return Ok(current);
 		}
+		keep_stop(&current, &mut ended);
 		if !interpreter_ended {
 			// An interpreter that did not end stops with its Pod. The end of the Pod
 			// closes every operation there, so what is proven goes to disk first.
@@ -513,8 +579,9 @@ impl Controller {
 	fn settling(&self, id: &str) -> Reply<std::sync::Arc<tokio::sync::Mutex<()>>> {
 		self.session_lock(format!("settle:{id}"))
 	}
-	/// Ask the Pod about an active operation. The caller holds its `settling` lock.
-	async fn look(&self, id: &str, reason: Option<&str>) -> Reply<Look> {
+	/// Ask the Pod about an active operation, and first carry out its recorded stop
+	/// when `stop` is set. The caller holds its `settling` lock.
+	async fn look(&self, id: &str, stop: bool) -> Reply<Look> {
 		let mut record = self.record(id)?;
 		if !active(&record) {
 			return Ok(Look::Recorded(record));
@@ -526,28 +593,23 @@ impl Controller {
 			let lost = self.amend(id, |r| self.settle_lost(r)).await?;
 			return Ok(Look::Recorded(lost));
 		}
-		// A command shares its supervisor with the process it left running, and that
-		// process has no time limit. So an expired command is stopped only when it
-		// has no result yet.
-		if reason == Some("timed_out")
-			&& let Proof::Ended(receipt) = self.saved(&record, &pod).await?
-		{
-			return Ok(Look::Ended { record, receipt });
-		}
 		let mut asked = true;
-		if let Some(reason) = reason {
-			record = self
-				.amend(id, |r| {
-					r["stop_pending"] = json!(true);
-					r["requested_stop_reason"] = json!(reason);
-					self.persist(r)
-				})
-				.await?;
+		if stop {
+			// It may reach more by now, or the operation ended with its Pod.
+			record = self.record(id)?;
 			if !active(&record) {
 				return Ok(Look::Recorded(record));
 			}
+			// A command shares its supervisor with what it leaves running, which a
+			// `stop` always ends. Only the supervisor knows whether the command still
+			// runs, so a stop of the command alone is for it to decide.
+			let operation = if record["background"] == true || record["stop_left"] == true {
+				"stop"
+			} else {
+				"stop-command"
+			};
 			// It also fails for a process that has just ended by itself.
-			asked = self.helper(&pod, &["stop", id, &uid]).await.is_ok();
+			asked = self.helper(&pod, &[operation, id, &uid]).await.is_ok();
 		}
 		let proof = match self.helper(&pod, &["result", id]).await {
 			Ok(result) => proof(&record, result),
@@ -559,12 +621,6 @@ impl Controller {
 			Proof::Missing if asked => Ok(Look::Recorded(record)),
 			Proof::Missing => Err(fail("stop_failed")),
 		}
-	}
-	/// The result an operation has saved. The helper answers null without one, so
-	/// any failure leaves it unknown whether there is one.
-	async fn saved(&self, record: &Value, pod: &str) -> Reply<Proof> {
-		let id = field(record, "operation_id")?;
-		Ok(proof(record, self.helper(pod, &["result", id]).await?))
 	}
 	/// Stop the interpreter of a session, until a receipt proves that it ended.
 	async fn stop_interpreter(&self, session: &str) -> Reply<()> {
@@ -580,13 +636,14 @@ impl Controller {
 		self.amend(session, |r| {
 			// No new cell may use it from here on.
 			r["interpreter_stopping"] = json!(true);
+			Stop::operation("python_cell_aborted").record(r);
 			self.persist(r)
 		})
 		.await?;
 		let deadline = tokio::time::Instant::now() + INTERPRETER_STOP;
-		let mut reason = Some("python_cell_aborted");
+		let mut stop = true;
 		loop {
-			match self.look(session, reason.take()).await? {
+			match self.look(session, std::mem::take(&mut stop)).await? {
 				Look::Recorded(record) if !active(&record) => return Ok(()),
 				Look::Recorded(_) => {}
 				Look::Ended {
@@ -595,6 +652,7 @@ impl Controller {
 				} => {
 					self.collect(&mut record, &receipt).await?;
 					self.amend(session, |r| {
+						keep_stop(r, &mut record);
 						*r = record;
 						self.finish(r)
 					})
@@ -633,9 +691,6 @@ impl Controller {
 			if let Some(v) = receipt.get(k) {
 				r[k] = v.clone()
 			}
-		}
-		if r["status"] == "stopped" {
-			r["stop_reason"] = r["requested_stop_reason"].clone()
 		}
 		let mut remaining = self.output_limit(&r["kind"]) as usize;
 		let mut truncated = receipt["output_truncated"] == true
@@ -700,14 +755,24 @@ impl Controller {
 		Ok(())
 	}
 	/// Track the processes an ended command left behind as an operation of its
-	/// own. Runs under `execution_lock`.
+	/// own. It takes over a stop that must reach them, so the stop outlives the
+	/// Runner. Runs under `execution_lock`.
 	fn adopt_left(&self, r: &Value) -> Reply<()> {
 		let Some(left) = r["left_running"].as_str() else {
 			return Ok(());
 		};
 		let path = self.command_file(left)?;
+		let stop = Stop::recorded(r).filter(|stop| stop.left);
 		if path.try_exists().map_err(|_| unavailable())? {
-			return Ok(());
+			let Some(stop) = stop else { return Ok(()) };
+			let mut adopted = self.record(left)?;
+			if active(&adopted) {
+				stop.record(&mut adopted);
+			} else if adopted["status"] == "stopped" && adopted["stop_reason"].is_null() {
+				// The stop of the command ended both, and this record was first.
+				adopted["stop_reason"] = json!(stop.reason);
+			}
+			return self.persist(&adopted);
 		}
 		let mut adopted = json!({"operation_id":left,"status":"running","kind":"left","background":true,"accepted_at":now(),"running_at":now()});
 		for key in [
@@ -723,10 +788,12 @@ impl Controller {
 		] {
 			adopted[key] = r[key].clone()
 		}
+		if let Some(stop) = stop {
+			stop.record(&mut adopted);
+		}
 		if r["kind"] == crate::script::KIND {
 			// Nothing of a script outlives it.
-			adopted["stop_pending"] = json!(true);
-			adopted["requested_stop_reason"] = json!("stopped");
+			Stop::operation("stopped").record(&mut adopted);
 		}
 		self.persist(&adopted)?;
 		self.track_command(left.to_owned());
@@ -940,7 +1007,15 @@ impl Controller {
 			command,
 			input: input.into_bytes(),
 			cap: 65536,
-			deadline: Duration::from_secs(u64::from(timeout) + 180),
+			// The Runner backs up the time limit only once this call is over.
+			deadline: Duration::from_secs(
+				u64::from(timeout)
+					+ if role == "background" {
+						BACKGROUND_GRACE
+					} else {
+						180
+					},
+			),
 		};
 		let controller = self.clone();
 		let id = id.to_owned();
@@ -962,12 +1037,17 @@ impl Controller {
 				claimed = self.claim_unstarted(id).await.unwrap_or(false);
 			}
 			let timeout = r["timeout_seconds"].as_f64().unwrap_or(600.);
-			let expired = (r["background"] != true || r["time_limited"] == true)
-				&& now() > r["accepted_at"].as_f64().unwrap_or(0.) + timeout + 15.;
-			let reason = r["requested_stop_reason"]
-				.as_str()
-				.or_else(|| expired.then_some("timed_out"));
-			if self.settle(id, reason).await.is_ok_and(|r| !active(&r)) {
+			let background = r["background"] == true;
+			// The supervisor enforces the limit. This only backs it up (ADR 0148).
+			let grace = if background {
+				BACKGROUND_GRACE as f64
+			} else {
+				15.
+			};
+			let expired = (!background || r["time_limited"] == true)
+				&& now() > r["accepted_at"].as_f64().unwrap_or(0.) + timeout + grace;
+			let stop = Stop::recorded(&r).or_else(|| expired.then(|| Stop::operation("timed_out")));
+			if self.settle(id, stop).await.is_ok_and(|r| !active(&r)) {
 				return;
 			}
 			tokio::time::sleep(Duration::from_secs(2)).await;
@@ -1049,7 +1129,7 @@ impl Controller {
 		if self.record(id)?["kind"] != kind {
 			return Err(fail("command_conflict"));
 		}
-		self.settle(id, Some("stopped")).await
+		self.settle(id, Some(Stop::operation("stopped"))).await
 	}
 	/// Stop the active operations of a Run that `matches` picks. Every one of
 	/// them must end. What a command left running when it ended by itself is one
@@ -1073,7 +1153,11 @@ impl Controller {
 				continue;
 			}
 			let id = field(&r, "operation_id")?;
-			match self.settle(id, Some(reason)).await {
+			let stop = Stop {
+				reason,
+				left: matches(&json!({"kind":"left","background":true})),
+			};
+			match self.settle(id, Some(stop)).await {
 				Ok(ended) if !active(&ended) => {
 					stopped.insert(id.to_owned());
 					if let Some(left) = ended["left_running"].as_str() {

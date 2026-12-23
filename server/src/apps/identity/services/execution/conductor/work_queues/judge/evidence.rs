@@ -52,6 +52,40 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const STALE_MANIFEST: &str = "STORAGE_MANIFEST_STALE";
 
+/// The files changed since they were read, or are still being saved.
+pub(super) fn is_stale(error: &Error) -> bool {
+	matches!(error, Error::Conflict(message) if message == STALE_MANIFEST)
+}
+
+/// The Runner could not answer for a live Pod's files.
+pub(super) fn is_runner_outage(error: &Error) -> bool {
+	matches!(error, Error::Upstream(failure)
+		if failure.service == aidash_application::upstream::Service::Runner)
+}
+
+/// `data` without where each verified file was read. The same bytes are the
+/// same evidence whether a Pod served them or, once it stopped, its copy.
+fn by_content(data: &Value) -> Value {
+	let mut data = data.clone();
+	for (list, file) in [
+		("/aidash_item_evidence/checks", "/observation/file"),
+		("/aidash_item_evidence/verified_read_backs", "/file"),
+	] {
+		for entry in data
+			.pointer_mut(list)
+			.and_then(Value::as_array_mut)
+			.into_iter()
+			.flatten()
+		{
+			if let Some(file) = entry.pointer_mut(file).and_then(Value::as_object_mut) {
+				file.remove("version");
+				file.remove("source");
+			}
+		}
+	}
+	data
+}
+
 pub(super) struct Snapshot {
 	pub data: Value,
 	pub history: Value,
@@ -121,7 +155,7 @@ fn handoff(
 							&& matches!(r.operation.as_str(), "host_return" | "work_return")
 					}))
 		})?;
-		if let Some(doc) = &exec.document
+		if let Some(doc) = exec.pinned_document()
 			&& !aidash_domain::topology::evidence::reply_route(
 				doc,
 				&exec.entries,
@@ -253,7 +287,7 @@ pub(super) async fn prefetch(
 	for (name, path) in read_back_paths(&runs, &c.output_dir).0 {
 		paths_by_run.entry(name).or_default().push(path);
 	}
-	for requirement in &c.exec.evidence_requirements {
+	for requirement in c.exec.evidence_requirements() {
 		if let Requirement::File { path, participant }
 		| Requirement::ReadBack { path, participant } = requirement
 		{
@@ -355,7 +389,7 @@ pub(super) async fn assemble(
 			return Err(Error::Forbidden);
 		}
 		let commands: Vec<_> = exec
-			.evidence_requirements
+			.evidence_requirements()
 			.iter()
 			.filter_map(|req| match req {
 				Requirement::Command {
@@ -418,7 +452,7 @@ pub(super) async fn assemble(
 			json!({"request_id":id,"sender":reply.sender,"task_id":reply.task,"text":reply.text}),
 		);
 	}
-	let mut packet = packet::assemble(&records, &exec.evidence_requirements, &order)?;
+	let mut packet = packet::assemble(&records, exec.evidence_requirements(), &order)?;
 	if packet.ambiguous {
 		return Err(Error::Forbidden);
 	}
@@ -442,7 +476,7 @@ pub(super) async fn assemble(
 	}
 	packet.omitted += remaining;
 	let mut drafts = Vec::new();
-	for requirement in &exec.evidence_requirements {
+	for requirement in exec.evidence_requirements() {
 		let (observation, who, gap) = match requirement {
 			Requirement::Command { .. } => continue,
 			Requirement::File { path, participant }
@@ -543,16 +577,16 @@ pub(super) async fn assemble(
 			packet.failures.push((who, gap));
 		}
 	}
-	let metadata = json!({"item_task_id":c.item_task_id,"revision":exec.revision,"round":c.judge_round,"generation":exec.judge_generation,
+	let metadata = json!({"item_task_id":c.item_task_id,"revision":exec.pinned().map(|pin| pin.revision),"round":c.judge_round,"generation":exec.judge_generation,
         "attempt":c.attempt,"superseded_requests":exec.correction_links,"sources":sources,"checks":packet.checks,"omitted":packet.omitted,"page_images":images,"verified_read_backs":read_backs});
 	let data = json!({"goal":c.goal,"item_id":c.item_id,"queue":c.queue_name,"participants":c.participants_summary,
         "transcript":{"answer":c.summary,"first_readings":drafts,"outside_replies":replies},
         "aidash_deliverable_record":packet.deliverable,"aidash_captured_shell_results":packet.commands,
         "aidash_item_evidence":metadata});
 	let fingerprint = digest(&json!([
-		data,
+		by_content(&data),
 		packet.digest,
-		exec.evidence_requirements,
+		exec.evidence_requirements(),
 		packet.failures
 	]));
 	let history = json!({"metadata":metadata,"fingerprint":fingerprint});
@@ -569,8 +603,38 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn the_same_bytes_are_the_same_evidence_from_a_pod_and_from_its_copy() {
+		let data = |version: &str, source: &str, digest: &str| {
+			let file =
+				json!({"path": "out.txt", "version": version, "source": source, "digest": digest});
+			json!({
+				"transcript": {"first_readings": [{"participant": "reader", "source": "task_pod"}]},
+				"aidash_item_evidence": {
+					"checks": [
+						{"requirement": {}, "satisfied": true, "observation": {"file": file, "participant": "reader"}},
+						{"requirement": {}, "satisfied": false, "observation": null},
+					],
+					"verified_read_backs": [{"participant": "reader", "file": file}],
+				},
+			})
+		};
+		let pod = by_content(&data("pod:1:1:a", "task_pod", "a"));
+		assert_eq!(pod, by_content(&data("v2:a", "task_layer", "a")));
+		assert_ne!(pod, by_content(&data("v2:b", "task_layer", "b")));
+	}
+
+	#[test]
+	fn only_a_runner_that_does_not_answer_is_an_outage() {
+		use aidash_application::upstream::Service;
+		let failed = |service| Error::upstream(service, "file_manifest", "connection reset");
+		assert!(is_runner_outage(&failed(Service::Runner)));
+		assert!(!is_runner_outage(&failed(Service::ModelProvider)));
+		assert!(!is_runner_outage(&Error::OrchestrationUnavailable));
+	}
+
+	#[test]
 	fn reply_is_bound_to_the_latest_ask_and_both_participant_attempts() {
-		let mut exec = ItemExecution::new("page", 1, BTreeSet::new());
+		let mut exec = ItemExecution::new("page", BTreeSet::new());
 		let check = |exec: &ItemExecution| {
 			handoff(exec, "reviewer", "reader", &HandoffOperation::WorkReturn)
 		};
@@ -671,7 +735,7 @@ mod tests {
 	}
 	#[test]
 	fn forwarded_answer_and_mixed_pass_routes_are_distinct() {
-		let mut exec = ItemExecution::new("p", 1, BTreeSet::new());
+		let mut exec = ItemExecution::new("p", BTreeSet::new());
 		for (op, from, to, id) in [
 			("ask", "a", "b", Some("id")),
 			("pass", "b", "c", None),

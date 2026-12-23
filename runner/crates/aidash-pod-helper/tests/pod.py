@@ -12,6 +12,8 @@ import base64
 import hashlib
 import hmac
 import json
+import os
+import signal
 import sys
 from pathlib import Path
 import shutil
@@ -54,6 +56,36 @@ def operation(code, seconds='4', kind='command', mode='normal'):
     if kind == 'background':
         assert json.loads(result.stdout) == {'started': True}
     return op, result
+
+
+def until(condition):
+    for _ in range(500):
+        if condition():
+            return
+        time.sleep(.01)
+    raise AssertionError(condition)
+
+
+def foreground(code, seconds='10'):
+    """Start a command, and return its shell once `code` runs, without its result."""
+    op = str(uuid.uuid4())
+    pid = root / 'work/shell'
+    pid.unlink(missing_ok=True)
+    child = subprocess.Popen(['/helper', 'supervise', 'normal', 'command', op, 'run', '.', seconds, 'pod',
+                              'echo $$ > shell; ' + code, '3', 'proof-stdin'],
+                             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+    child.stdin.write(proof + b'\n')
+    child.stdin.close()
+    until(lambda: pid.exists() and pid.read_text().endswith('\n'))
+    return op, child, int(pid.read_text())
+
+
+def status(pid):
+    """The state letter of a process. One that is gone counts as a zombie."""
+    try:
+        return Path('/proc', str(pid), 'stat').read_text().rsplit(')', 1)[1].split()[0]
+    except (FileNotFoundError, ProcessLookupError):
+        return 'Z'
 
 
 def receipt(op):
@@ -164,6 +196,51 @@ def test_supervise():
     assert verify_adopted_result(marker, proof)
     invoke('stop', op, 'pod')
     assert receipt(op)['status'] == 'stopped'
+    # A stop of the command alone ends the command, also before it starts.
+    for kind in ('command', 'background'):
+        op = str(uuid.uuid4())
+        early = subprocess.run(['/helper', 'stop-command', op, 'pod'], capture_output=True, timeout=12)
+        assert early.returncode, early
+        invoke('supervise', 'normal', kind, op, 'run', '.', '10', 'pod', ': > started',
+               '3', 'proof-stdin', data=proof + b'\n')
+        assert receipt(op)['status'] == 'stopped' and not (root / 'work/started').exists()
+    op, _ = operation('sleep 30', '10', 'background')
+    invoke('stop-command', op, 'pod')
+    assert receipt(op)['status'] == 'stopped'
+    op, child, _ = foreground('sleep 30 & sleep 30')
+    with child:
+        invoke('stop-command', op, 'pod')
+        assert receipt(op)['status'] == 'stopped' and child.wait(timeout=5) == 0
+    # It spares what the command left running, and so does the time limit. Both
+    # are due here before the supervisor has seen that the command ended.
+    for seconds in ('10', '4'):
+        (root / 'work/go').unlink(missing_ok=True)
+        op, child, shell = foreground('sleep 30 & while [ ! -e go ]; do sleep .05; done; exit 4', seconds)
+        with child:
+            supervisor = call('running', op)['supervisor']['pid']
+            os.kill(supervisor, signal.SIGSTOP)
+            try:
+                until(lambda pid=supervisor: status(pid) == 'T')
+                (root / 'work/go').touch()
+                until(lambda pid=shell: status(pid) == 'Z')
+                if seconds == '4':
+                    time.sleep(4)
+                else:
+                    invoke('stop-command', op, 'pod')
+                    # Longer than the 100 ms between two looks for the marker.
+                    time.sleep(.3)
+            finally:
+                os.kill(supervisor, signal.SIGCONT)
+            result = receipt(op)
+            assert (result['status'], result['exit_code']) == ('completed', 4), result
+            assert child.wait(timeout=5) == 0
+        # The supervisor looks for the marker every 100 ms.
+        invoke('stop-command', op, 'pod')
+        time.sleep(1)
+        left = result['left_running']
+        assert call('running', left)['running']
+        invoke('stop', left, 'pod')
+        assert receipt(left)['status'] == 'stopped'
     op, _ = operation('sleep 3 & exit 4')
     assert receipt(op)['left_running'] == op + '.left'
     assert receipt(op + '.left')['status'] == 'completed'

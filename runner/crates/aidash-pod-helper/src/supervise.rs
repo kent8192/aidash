@@ -10,6 +10,7 @@ use std::{
 mod output;
 use output::Output;
 const FORWARD_GRACE_SECONDS: u64 = 5;
+const REQUEST_POLL: Duration = Duration::from_millis(100);
 static STOP: AtomicBool = AtomicBool::new(false);
 extern "C" fn stop(_: i32) {
 	STOP.store(true, Ordering::Relaxed)
@@ -166,6 +167,16 @@ fn register(req: &Request) -> Result<File> {
 	ensure!(b[0] == b'+', "observer registration lost");
 	Ok(f)
 }
+/// Runs `$1` under Bash, or under `/bin/sh` in an image without it. Agents write
+/// Bash, and dash leaves `{a,b}` unexpanded (#1851). The check runs in the guest,
+/// because a symlink of the Task Layer resolves differently outside its root.
+/// `-p` keeps an image's `BASH_ENV` from running before the command, and still
+/// passes the variable on to it.
+fn shell_selector(bash: &str) -> String {
+	format!(
+		r#"if [ -f {bash} ] && [ -x {bash} ]; then exec {bash} -p -c "$1"; fi; exec /bin/sh -c "$1""#
+	)
+}
 impl Request<'_> {
 	fn background(&self) -> bool {
 		self.kind == "background"
@@ -194,8 +205,12 @@ impl Request<'_> {
 			self.cwd,
 			"/bin/sh",
 			"-c",
-			self.code,
 		]);
+		if self.kind == "session" {
+			cmd.arg(self.code);
+		} else {
+			cmd.args([&shell_selector("/bin/bash"), "aidash-shell", self.code]);
+		}
 		for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
 			cmd.env_remove(k);
 			if let Some(p) = &self.proxy {
@@ -242,7 +257,10 @@ impl Request<'_> {
 			atomic(&running, 0o600, marker.to_string().as_bytes())?
 		}
 		let mut id = self.id.to_owned();
-		let mut result = if path(self.id, "stop").try_exists()? || STOP.load(Ordering::Relaxed) {
+		let mut result = if path(self.id, "stop").try_exists()?
+			|| path(self.id, "stop-command").try_exists()?
+			|| STOP.load(Ordering::Relaxed)
+		{
 			json!({"status":"stopped","exit_code":null})
 		} else {
 			self.execute(&mut id, channel)?
@@ -285,16 +303,37 @@ impl Request<'_> {
 		let mut code = None;
 		let mut termination = None;
 		let mut evidence = (false, None);
+		let request = path(self.id, "stop-command");
+		let mut looked = started;
 		let mut v = loop {
 			let busy = output.drain();
 			let stopped = STOP.load(Ordering::Relaxed);
-			let expired = self.timeout.is_some_and(|t| started.elapsed() >= t)
-				&& !(self.adopt() && exited.is_some());
-			if termination.is_none() && (stopped || expired) {
-				termination = Some((
-					Instant::now(),
-					if stopped { "stopped" } else { "timed_out" },
-				));
+			let mut command_only = self.timeout.is_some_and(|t| started.elapsed() >= t);
+			let mut reason = "timed_out";
+			if termination.is_none() && looked.elapsed() >= REQUEST_POLL {
+				if request.exists() {
+					command_only = true;
+					reason = "stopped";
+				}
+				looked = Instant::now();
+			}
+			// Look for the end of the command after its limit and stop, and before
+			// acting on them. Otherwise they could end what it has just left.
+			if exited.is_none() && (diagnostic.is_none() || exited_without_reaping(child.id())) {
+				// Collect before try_wait releases the failed shell's slot.
+				let sample = diagnostic.map(|n| cgroup(Path::new("/sys/fs/cgroup"), n));
+				if let Some(status) = child.try_wait()? {
+					exited = Some(Instant::now());
+					code = status.code().or_else(|| status.signal().map(|n| -n));
+					if let Some(s) = sample {
+						evidence = s
+					}
+				}
+			}
+			// Both end with the command: what it leaves running has no limit.
+			command_only &= !(self.adopt() && exited.is_some());
+			if termination.is_none() && (stopped || command_only) {
+				termination = Some((Instant::now(), if stopped { "stopped" } else { reason }));
 				if exited.is_none() {
 					unsafe {
 						libc::kill(-(child.id() as i32), libc::SIGKILL);
@@ -308,17 +347,6 @@ impl Request<'_> {
 				#[cfg(target_os = "linux")]
 				if kill_children().is_err() {
 					break json!({"status":"termination_unconfirmed"});
-				}
-			}
-			if exited.is_none() && (diagnostic.is_none() || exited_without_reaping(child.id())) {
-				// Collect before try_wait releases the failed shell's slot.
-				let sample = diagnostic.map(|n| cgroup(Path::new("/sys/fs/cgroup"), n));
-				if let Some(status) = child.try_wait()? {
-					exited = Some(Instant::now());
-					code = status.code().or_else(|| status.signal().map(|n| -n));
-					if let Some(s) = sample {
-						evidence = s
-					}
 				}
 			}
 			if let Some(at) = exited {
@@ -540,4 +568,64 @@ fn diagnostic_evidence() -> Result<()> {
 	fs::write(d.path().join("pids.current"), "12")?;
 	assert_eq!(cgroup(d.path(), 64), (true, Some(12)));
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::shell_selector;
+	use std::{fs, path::Path, process::Command};
+
+	fn run(bash: &str, code: &str, hook: Option<&Path>) -> (Option<i32>, String) {
+		let mut command = Command::new("/bin/sh");
+		command.args(["-c", &shell_selector(bash), "aidash-shell", code]);
+		command.env_remove("BASH_ENV");
+		if let Some(hook) = hook {
+			command.env("BASH_ENV", hook);
+		}
+		let output = command.output().unwrap();
+		(
+			output.status.code(),
+			String::from_utf8(output.stdout).unwrap(),
+		)
+	}
+
+	#[test]
+	fn bash_expands_braces_and_takes_the_command_as_one_argument() {
+		assert!(
+			Path::new("/bin/bash").is_file(),
+			"this test needs /bin/bash"
+		);
+		assert_eq!(
+			run("/bin/bash", "echo {ocr.md,log.json}", None),
+			(Some(0), "ocr.md log.json\n".into())
+		);
+		assert_eq!(
+			run("/bin/bash", r#"printf '%s|' "a b" '$1' "$#"; exit 7"#, None),
+			(Some(7), "a b|$1|0|".into())
+		);
+	}
+
+	#[test]
+	fn an_image_bash_hook_does_not_run_before_the_command() {
+		assert!(
+			Path::new("/bin/bash").is_file(),
+			"this test needs /bin/bash"
+		);
+		let hook = std::env::temp_dir().join(format!("aidash-bash-env-{}", std::process::id()));
+		fs::write(&hook, "echo hooked; exit 3\n").unwrap();
+		let result = run("/bin/bash", "echo \"$BASH_ENV\"", Some(&hook));
+		fs::remove_file(&hook).unwrap();
+		assert_eq!(result, (Some(0), format!("{}\n", hook.display())));
+	}
+
+	#[test]
+	fn without_a_bash_file_the_command_runs_under_sh() {
+		let directory = std::env::temp_dir();
+		for bash in ["/nonexistent/bash", directory.to_str().unwrap()] {
+			assert_eq!(
+				run(bash, "echo fallback; exit 7", None),
+				(Some(7), "fallback\n".into())
+			);
+		}
+	}
 }

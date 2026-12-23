@@ -174,6 +174,8 @@ fn only_the_transaction_opener_writes_the_scope_settings() {
 			"migrations/workspaces/sql/backward/0140_durable_event_intake_move.sql",
 			"migrations/workspaces/sql/backward/0146_scratch_space_heartbeats.sql",
 			"migrations/workspaces/sql/backward/0155_deliverable_lineage_taint_preflight.sql",
+			// Reversal drops every Tenant's cleared queue caps.
+			"migrations/workspaces/sql/backward/0156_queue_limit_tombstones.sql",
 			"migrations/workspaces/sql/forward/0021_conversation_scratch_space.sql",
 			"migrations/workspaces/sql/forward/0024_workspace_scratch_space.sql",
 			"migrations/workspaces/sql/forward/0033_duty_halts.sql",

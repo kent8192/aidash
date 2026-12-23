@@ -10,7 +10,6 @@ use crate::apps::identity::serializers::time_zones::{
 use crate::authorization::{access::Access, identity::Actor, identity::SubjectIdentity};
 use crate::federation::Federation;
 use crate::{Error, Result};
-use aidash_application::OutsideTx;
 use aidash_domain::ForbiddenReason;
 use aidash_domain::identity::tenancy::TENANT_UPDATE;
 use aidash_domain::identity::time_zones::{self, TimeZoneName};
@@ -64,7 +63,7 @@ impl TimeZoneSettings {
 	/// made at their first sign-in. A later change never touches a Tenant.
 	pub(crate) async fn mine(
 		&self,
-		outside: &mut OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		tenant: String,
 		change: Option<TimeZoneChange>,
@@ -76,11 +75,10 @@ impl TimeZoneSettings {
 		let (identity, person) = browser_person(actor, &tenant)?;
 		Access::scoped(outside, &self.runtime.store, &identity, async |access| {
 			let tx = access.tx.as_mut();
-			if let (Some(change), Some(zone)) = (&change, &zone) {
-				let written = stored::set_person(tx, person, zone, change.if_unset).await?;
-				if written == stored::ZoneWrite::First {
-					stored::adopt_creator_zone(tx, &tenant, person, zone).await?;
-				}
+			if let (Some(change), Some(zone)) = (&change, &zone)
+				&& stored::set_person(tx, person, zone, change.if_unset).await?
+			{
+				stored::adopt_creator_zone(tx, &tenant, person, zone).await?;
 			}
 			view(tx, &tenant, person).await
 		})
@@ -91,7 +89,7 @@ impl TimeZoneSettings {
 	/// Mapping, as a Tenant label is changed.
 	pub(crate) async fn set_tenant_default(
 		&self,
-		outside: &mut OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,

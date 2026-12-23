@@ -24,30 +24,71 @@ use aidash_domain::{
 		remote::{Binding, Request, status::Provenance},
 	},
 };
+use futures_util::future::BoxFuture;
 use serde_json::json;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
-async fn finish<S: HomeScope, T>(scope: S, result: Result<T>) -> Result<T> {
-	match result {
-		Ok(value) => {
-			scope.finish(Ok(())).await?;
-			Ok(value)
-		}
-		Err(error) => {
-			scope.finish(Err(error)).await?;
-			Err(Error::Internal(
-				"source scope accepted a rejected effect".into(),
-			))
-		}
-	}
+
+async fn with_scope<'o, R: HomeRepository, T: Send + 'static>(
+	repository: &'o R,
+	work: impl for<'s> FnOnce(&'s mut dyn HomeScope) -> BoxFuture<'s, Result<T>> + Send + 'static,
+) -> Result<T> {
+	let slot = Arc::new(Mutex::new(None::<T>));
+	let slot_for_work = Arc::clone(&slot);
+	repository
+		.with_scope(Box::new(move |scope| {
+			Box::pin(async move {
+				let value = work(scope).await?;
+				*slot_for_work.lock().expect("home scope slot") = Some(value);
+				Ok(())
+			})
+		}))
+		.await?;
+	slot.lock()
+		.expect("home scope slot")
+		.take()
+		.ok_or_else(|| Error::Internal("source scope accepted a rejected effect".into()))
 }
+
+async fn with_description<'o, R: HomeRepository, T: Send + 'static>(
+	repository: &'o R,
+	node: &str,
+	grant: Uuid,
+	work: impl for<'s> FnOnce(
+		&'s mut dyn HomeScope,
+		aidash_domain::federation::execution::Description,
+	) -> BoxFuture<'s, Result<T>>
+	+ Send
+	+ 'static,
+) -> Result<T> {
+	let slot = Arc::new(Mutex::new(None::<T>));
+	let slot_for_work = Arc::clone(&slot);
+	repository
+		.with_description(
+			node.to_owned(),
+			grant,
+			Box::new(move |scope, description| {
+				Box::pin(async move {
+					let value = work(scope, description).await?;
+					*slot_for_work.lock().expect("home description slot") = Some(value);
+					Ok(())
+				})
+			}),
+		)
+		.await?;
+	slot.lock()
+		.expect("home description slot")
+		.take()
+		.ok_or_else(|| Error::Internal("source scope accepted a rejected effect".into()))
+}
+
 fn subject<R: HomeRepository>(
 	repository: &R,
 ) -> Result<aidash_domain::identity::execution::ExecutionPrincipal> {
 	repository.identity().ok_or(Error::Forbidden)
 }
-async fn managed_task<S: HomeScope>(scope: &mut S, id: Uuid, read: bool) -> Result<Task> {
+async fn managed_task(scope: &mut dyn HomeScope, id: Uuid, read: bool) -> Result<Task> {
 	if read {
 		return scope.task_read(id).await;
 	}
@@ -66,18 +107,18 @@ async fn requester<R: HomeRepository>(
 	read: bool,
 ) -> Result<Grant> {
 	subject(repository)?;
-	let mut scope = repository.begin().await?;
-	let result = async {
-		let task_resource = managed_task(&mut scope, task, read).await?;
-		let resource = scope.task_resource(&task_resource).await?;
-		scope.require(&resource, "task.delegate").await?;
-		scope
-			.requester_grant(task, grant)
-			.await?
-			.ok_or(Error::Forbidden)
-	}
-	.await;
-	finish(scope, result).await
+	with_scope(repository, move |scope| {
+		Box::pin(async move {
+			let task_resource = managed_task(scope, task, read).await?;
+			let resource = scope.task_resource(&task_resource).await?;
+			scope.require(&resource, "task.delegate").await?;
+			scope
+				.requester_grant(task, grant)
+				.await?
+				.ok_or(Error::Forbidden)
+		})
+	})
+	.await
 }
 // A remote status pass can query a page of Home grants concurrently.
 const HOME_GRANT_PAGE: usize = 25;
@@ -91,18 +132,18 @@ pub async fn message<R: HomeRepository>(
 	nonempty(&input.content, "run message")?;
 	subject(repository)?;
 	let grant = requester(repository, task, id, true).await?;
-	let mut scope = repository.begin().await?;
-	let result = async {
-		let task = scope.task_read(task).await?;
-		let resource = scope.thread(task.thread_id).await?;
-		scope.require(&resource, "message.create").await?;
-		let binding = scope.binding(id).await?.ok_or(Error::Forbidden)?;
-		let run = scope.resource("run", binding.admission_id, resource.attributes);
-		scope.require(&run, "run.message").await?;
-		Ok(binding.admission_id)
-	}
-	.await;
-	let admission = finish(scope, result).await?;
+	let admission = with_scope(repository, move |scope| {
+		Box::pin(async move {
+			let task = scope.task_read(task).await?;
+			let resource = scope.thread(task.thread_id).await?;
+			scope.require(&resource, "message.create").await?;
+			let binding = scope.binding(id).await?.ok_or(Error::Forbidden)?;
+			let run = scope.resource("run", binding.admission_id, resource.attributes);
+			scope.require(&run, "run.message").await?;
+			Ok(binding.admission_id)
+		})
+	})
+	.await?;
 	let receipt: MessageReceipt = repository
 		.request(
 			grant.thread_id,
@@ -129,43 +170,54 @@ pub async fn decline_call<R: HomeRepository>(
 		return Err(Error::Invalid("call key is empty or too long".into()));
 	}
 	let identity = subject(repository)?;
-	let mut scope = repository.begin().await?;
-	let found = scope.task_grant(task, id).await;
-	let grant = finish(scope, found).await?.ok_or(Error::Forbidden)?;
+	let grant = with_scope(repository, move |scope| {
+		Box::pin(async move { scope.task_grant(task, id).await })
+	})
+	.await?
+	.ok_or(Error::Forbidden)?;
 	let own = grant.tenant == identity.tenant && grant.root_subject == identity.subject;
 	if own {
 		requester(repository, task, id, true).await?;
 	}
-	let mut scope = repository.begin().await?;
-	let result = async {
-		let task = if own {
-			managed_task(&mut scope, task, true).await?
-		} else {
-			scope.task_read(task).await?
-		};
-		let resource = scope.task_resource(&task).await?;
-		let binding = scope.binding(id).await?.ok_or(Error::Forbidden)?;
-		let run = scope.resource("run", binding.admission_id, resource.attributes);
-		scope
-			.require(
-				&run,
-				if own {
-					"run.control"
-				} else {
-					"run.decline_call"
-				},
-			)
-			.await?;
-		Ok((binding.admission_id, task.thread_id))
-	}
-	.await;
-	let (admission, thread) = finish(scope, result).await?;
+	let (admission, thread) = with_scope(repository, move |scope| {
+		Box::pin(async move {
+			let task = if own {
+				managed_task(scope, task, true).await?
+			} else {
+				scope.task_read(task).await?
+			};
+			let resource = scope.task_resource(&task).await?;
+			let binding = scope.binding(id).await?.ok_or(Error::Forbidden)?;
+			let run = scope.resource("run", binding.admission_id, resource.attributes);
+			scope
+				.require(
+					&run,
+					if own {
+						"run.control"
+					} else {
+						"run.decline_call"
+					},
+				)
+				.await?;
+			Ok((binding.admission_id, task.thread_id))
+		})
+	})
+	.await?;
 	if !serde_json::from_value::<Binding>(grant.semantic.clone())?.disabled() {
-		let (mut authority, description) = repository.description(&grant.node_id, id).await?;
-		let result = authority
-			.resume_semantic(id, admission, description.task.thread_id, &identity.subject)
-			.await;
-		finish(authority, result).await?;
+		let subject = identity.subject.clone();
+		with_description(
+			repository,
+			&grant.node_id,
+			id,
+			move |authority, description| {
+				Box::pin(async move {
+					authority
+						.resume_semantic(id, admission, description.task.thread_id, &subject)
+						.await
+				})
+			},
+		)
+		.await?;
 	}
 	let mut input = json!({"grant_id":id,"call":call});
 	if rest_of_run {
@@ -187,23 +239,30 @@ pub async fn decline_call<R: HomeRepository>(
 		return Err(Error::Forbidden);
 	}
 	// The receiver's event does not name the person; this one does.
-	let mut scope = repository.begin().await?;
-	let result = scope
-		.call_declined(
-			thread,
-			json!({
-				"task_id": task,
-				"grant_id": id,
-				"run_id": admission,
-				"call": call,
-				"tool": declined.tool,
-				"kind": declined.kind,
-				"by": identity.subject,
-				"rest_of_run": rest_of_run,
-			}),
-		)
-		.await;
-	finish(scope, result).await?;
+	let call = call.to_owned();
+	let tool = declined.tool;
+	let kind = declined.kind;
+	let by = identity.subject;
+	with_scope(repository, move |scope| {
+		Box::pin(async move {
+			scope
+				.call_declined(
+					thread,
+					json!({
+						"task_id": task,
+						"grant_id": id,
+						"run_id": admission,
+						"call": call,
+						"tool": tool,
+						"kind": kind,
+						"by": by,
+						"rest_of_run": rest_of_run,
+					}),
+				)
+				.await
+		})
+	})
+	.await?;
 	Ok(activation)
 }
 /// The grant and its remote Run for an answer to a Federation tool ask. The caller has already
@@ -215,14 +274,14 @@ async fn answered_grant<R: HomeRepository>(
 	id: Uuid,
 ) -> Result<(Grant, Uuid)> {
 	subject(repository)?;
-	let mut scope = repository.begin().await?;
-	let result = async {
-		let grant = scope.task_grant(task, id).await?.ok_or(Error::Forbidden)?;
-		let binding = scope.binding(id).await?.ok_or(Error::Forbidden)?;
-		Ok((grant, binding.admission_id))
-	}
-	.await;
-	finish(scope, result).await
+	with_scope(repository, move |scope| {
+		Box::pin(async move {
+			let grant = scope.task_grant(task, id).await?.ok_or(Error::Forbidden)?;
+			let binding = scope.binding(id).await?.ok_or(Error::Forbidden)?;
+			Ok((grant, binding.admission_id))
+		})
+	})
+	.await
 }
 /// Resume the remote Run of `grant` the way a person's resume does, after the Home's lists changed.
 async fn resume_grant<R: HomeRepository>(
@@ -233,11 +292,21 @@ async fn resume_grant<R: HomeRepository>(
 	tool_ask: &aidash_domain::federation::execution::admission::ToolAskTarget,
 ) -> Result<Activation> {
 	if !serde_json::from_value::<Binding>(grant.semantic.clone())?.disabled() {
-		let (mut authority, description) = repository.description(&grant.node_id, grant.id).await?;
-		let result = authority
-			.resume_semantic(grant.id, admission, description.task.thread_id, by)
-			.await;
-		finish(authority, result).await?;
+		let grant_id = grant.id;
+		let by = by.to_owned();
+		with_description(
+			repository,
+			&grant.node_id,
+			grant_id,
+			move |authority, description| {
+				Box::pin(async move {
+					authority
+						.resume_semantic(grant_id, admission, description.task.thread_id, &by)
+						.await
+				})
+			},
+		)
+		.await?;
 	}
 	let activation: Activation = repository
 		.request(
@@ -284,11 +353,20 @@ pub async fn decline_tool_ask<R: HomeRepository>(
 	let identity = subject(repository)?;
 	let (grant, admission) = answered_grant(repository, task, id).await?;
 	if !serde_json::from_value::<Binding>(grant.semantic.clone())?.disabled() {
-		let (mut authority, description) = repository.description(&grant.node_id, id).await?;
-		let result = authority
-			.resume_semantic(id, admission, description.task.thread_id, &identity.subject)
-			.await;
-		finish(authority, result).await?;
+		let subject = identity.subject.clone();
+		with_description(
+			repository,
+			&grant.node_id,
+			id,
+			move |authority, description| {
+				Box::pin(async move {
+					authority
+						.resume_semantic(id, admission, description.task.thread_id, &subject)
+						.await
+				})
+			},
+		)
+		.await?;
 	}
 	let declined: Declined = repository
 		.request(
@@ -305,24 +383,32 @@ pub async fn decline_tool_ask<R: HomeRepository>(
 	{
 		return Err(Error::Forbidden);
 	}
-	let mut scope = repository.begin().await?;
-	let result = scope
-		.call_declined(
-			grant.thread_id,
-			json!({
-				"task_id": task,
-				"grant_id": id,
-				"run_id": admission,
-				"call": call,
-				"tool": declined.tool,
-				"kind": declined.kind,
-				"by": identity.subject,
-				"rest_of_run": false,
-				"tool_ask": true,
-			}),
-		)
-		.await;
-	finish(scope, result).await?;
+	let thread_id = grant.thread_id;
+	let call = call.to_owned();
+	let tool = declined.tool;
+	let kind = declined.kind;
+	let by = identity.subject;
+	with_scope(repository, move |scope| {
+		Box::pin(async move {
+			scope
+				.call_declined(
+					thread_id,
+					json!({
+						"task_id": task,
+						"grant_id": id,
+						"run_id": admission,
+						"call": call,
+						"tool": tool,
+						"kind": kind,
+						"by": by,
+						"rest_of_run": false,
+						"tool_ask": true,
+					}),
+				)
+				.await
+		})
+	})
+	.await?;
 	Ok(activation)
 }
 pub async fn control<R: HomeRepository>(
@@ -339,30 +425,40 @@ pub async fn control<R: HomeRepository>(
 			| RemoteExecutionControl::Recompact { .. }
 	);
 	let grant = requester(repository, task, id, is_resume).await?;
-	let mut scope = repository.begin().await?;
-	let result = async {
-		if matches!(action, RemoteExecutionControl::Recompact { .. }) && !scope.is_human() {
-			return Err(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::PolicyDenied,
-			));
-		}
-		let task = managed_task(&mut scope, task, is_resume).await?;
-		let resource = scope.task_resource(&task).await?;
-		let binding = scope.binding(id).await?.ok_or(Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
-		))?;
-		let run = scope.resource("run", binding.admission_id, resource.attributes);
-		scope.require(&run, "run.control").await?;
-		Ok(binding.admission_id)
-	}
-	.await;
-	let admission = finish(scope, result).await?;
+	let recompact = matches!(action, RemoteExecutionControl::Recompact { .. });
+	let admission = with_scope(repository, move |scope| {
+		Box::pin(async move {
+			if recompact && !scope.is_human() {
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				));
+			}
+			let task = managed_task(scope, task, is_resume).await?;
+			let resource = scope.task_resource(&task).await?;
+			let binding = scope.binding(id).await?.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
+			))?;
+			let run = scope.resource("run", binding.admission_id, resource.attributes);
+			scope.require(&run, "run.control").await?;
+			Ok(binding.admission_id)
+		})
+	})
+	.await?;
 	if is_resume && !serde_json::from_value::<Binding>(grant.semantic.clone())?.disabled() {
-		let (mut authority, description) = repository.description(&grant.node_id, id).await?;
-		let result = authority
-			.resume_semantic(id, admission, description.task.thread_id, &identity.subject)
-			.await;
-		finish(authority, result).await?;
+		let subject = identity.subject.clone();
+		with_description(
+			repository,
+			&grant.node_id,
+			id,
+			move |authority, description| {
+				Box::pin(async move {
+					authority
+						.resume_semantic(id, admission, description.task.thread_id, &subject)
+						.await
+				})
+			},
+		)
+		.await?;
 	}
 	let result = repository
 		.request(
@@ -374,39 +470,40 @@ pub async fn control<R: HomeRepository>(
 		.await?;
 	if matches!(action, RemoteExecutionControl::Cancel) {
 		// Receiver stop precedes Home ledger closure. No source row locks span that RPC.
-		let mut scope = repository.begin().await?;
-		let result = async {
-			// Take the grant lease before the Task, as Home command writers do.
-			// A failed authorization recheck rolls back the revocation.
-			scope.revoke(id).await?;
-			let current = scope
-				.control_task(task, true)
-				.await?
-				.ok_or(Error::Forbidden)?;
-			let resource = scope.task_resource(&current).await?;
-			scope.require(&resource, "task.delegate").await?;
-			let run = scope.resource("run", admission, resource.attributes);
-			scope.require(&run, "run.control").await?;
-			scope.close_human_requests(id, admission).await?;
-			if !matches!(
-				current.status,
-				TaskStatus::Cancelled | TaskStatus::Completed | TaskStatus::Failed
-			) {
-				let keys = scope.delivered_inputs(task, admission).await?;
-				let owner = aidash_domain::agent_subject(
-					&grant.node_id,
-					&grant.prepared()?.agent.id,
-					&grant.prepared()?.agent.version,
-				);
-				let cancelled = scope
-					.cancel_task(task, current.revision, &owner, admission, &keys)
-					.await?;
-				scope.binding_revision(id, cancelled.revision).await?;
-			}
-			Ok(())
-		}
-		.await;
-		finish(scope, result).await?;
+		let grant_for_cancel = grant.clone();
+		with_scope(repository, move |scope| {
+			Box::pin(async move {
+				// Take the grant lease before the Task, as Home command writers do.
+				// A failed authorization recheck rolls back the revocation.
+				scope.revoke(id).await?;
+				let current = scope
+					.control_task(task, true)
+					.await?
+					.ok_or(Error::Forbidden)?;
+				let resource = scope.task_resource(&current).await?;
+				scope.require(&resource, "task.delegate").await?;
+				let run = scope.resource("run", admission, resource.attributes);
+				scope.require(&run, "run.control").await?;
+				scope.close_human_requests(id, admission).await?;
+				if !matches!(
+					current.status,
+					TaskStatus::Cancelled | TaskStatus::Completed | TaskStatus::Failed
+				) {
+					let keys = scope.delivered_inputs(task, admission).await?;
+					let owner = aidash_domain::agent_subject(
+						&grant_for_cancel.node_id,
+						&grant_for_cancel.prepared()?.agent.id,
+						&grant_for_cancel.prepared()?.agent.version,
+					);
+					let cancelled = scope
+						.cancel_task(task, current.revision, &owner, admission, &keys)
+						.await?;
+					scope.binding_revision(id, cancelled.revision).await?;
+				}
+				Ok(())
+			})
+		})
+		.await?;
 	}
 	Ok(result)
 }
@@ -428,35 +525,35 @@ pub async fn list<R: HomeRepository + 'static>(
 	task: Uuid,
 ) -> Result<Vec<Status>> {
 	subject(repository.as_ref())?;
-	let mut scope = repository.begin().await?;
-	let result = async {
-		let grants = scope.grants(task).await?;
-		if !grants.is_empty() {
-			managed_task(&mut scope, task, false).await?;
-		}
-		Ok(grants)
-	}
-	.await;
-	let (grants, requester_denied) = match finish(scope, result).await {
+	let (grants, requester_denied) = match with_scope(repository.as_ref(), move |scope| {
+		Box::pin(async move {
+			let grants = scope.grants(task).await?;
+			if !grants.is_empty() {
+				managed_task(scope, task, false).await?;
+			}
+			Ok(grants)
+		})
+	})
+	.await
+	{
 		Ok(grants) => (grants, false),
 		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => (vec![], true),
 		Err(error) => return Err(error),
 	};
 	let has_requester_grants = !grants.is_empty();
-	let mut task_read_denied = false;
-	let holder_result = async {
-		let mut scope = repository.begin().await?;
-		let result = async {
+	let task_read_denied_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+	let denied_for_holder = Arc::clone(&task_read_denied_flag);
+	let holder_result = with_scope(repository.as_ref(), move |scope| {
+		Box::pin(async move {
 			if let Err(error) = scope.task_read(task).await {
-				task_read_denied = error.is_forbidden();
+				denied_for_holder.store(error.is_forbidden(), std::sync::atomic::Ordering::Relaxed);
 				return Err(error);
 			}
 			scope.holder_grants(task).await
-		}
-		.await;
-		finish(scope, result).await
-	}
+		})
+	})
 	.await;
+	let task_read_denied = task_read_denied_flag.load(std::sync::atomic::Ordering::Relaxed);
 	let holder_grants = match holder_result {
 		Ok(grants) => grants,
 		Err(error) if has_requester_grants => {
@@ -478,24 +575,24 @@ pub async fn list<R: HomeRepository + 'static>(
 				.expect("home grant semaphore remains open");
 			// Home-owned continuations have their own bounded read, completed before
 			// peer RPC so a slow receiver cannot hide an already durable request.
-			let requests = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-				let mut scope = repository.begin().await?;
-				let result = async {
-					scope
-						.requester_grant(task, grant.id)
-						.await?
-						.ok_or(Error::Forbidden)?;
-					match scope.binding(grant.id).await? {
-						Some(bound) => Ok((
-							Some(bound.admission_id),
-							scope.human_requests(grant.id, bound.admission_id).await?,
-						)),
-						None => Ok((None, vec![])),
-					}
-				}
-				.await;
-				finish(scope, result).await
-			})
+			let requests = tokio::time::timeout(
+				std::time::Duration::from_secs(2),
+				with_scope(repository.as_ref(), move |scope| {
+					Box::pin(async move {
+						scope
+							.requester_grant(task, grant.id)
+							.await?
+							.ok_or(Error::Forbidden)?;
+						match scope.binding(grant.id).await? {
+							Some(bound) => Ok((
+								Some(bound.admission_id),
+								scope.human_requests(grant.id, bound.admission_id).await?,
+							)),
+							None => Ok((None, vec![])),
+						}
+					})
+				}),
+			)
 			.await;
 			// RPC and authority recheck share the original total two-second per-grant budget.
 			let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -533,15 +630,16 @@ pub async fn list<R: HomeRepository + 'static>(
 				if let Err(error) = &status {
 					reason = Some(semantic_failure(error));
 				} else {
-					let allowed = tokio::time::timeout_at(deadline, async {
-						let mut reader = repository.begin().await?;
-						let result = async {
-							reader.remote_semantic_sources(grant.id).await?;
-							reader.grant_output_visible(grant.id).await
-						}
-						.await;
-						finish(reader, result).await
-					})
+					let grant_id = grant.id;
+					let allowed = tokio::time::timeout_at(
+						deadline,
+						with_scope(repository.as_ref(), move |reader| {
+							Box::pin(async move {
+								reader.remote_semantic_sources(grant_id).await?;
+								reader.grant_output_visible(grant_id).await
+							})
+						}),
+					)
 					.await;
 					match allowed {
 						Ok(Ok(true)) => {}
@@ -582,13 +680,18 @@ pub async fn list<R: HomeRepository + 'static>(
 			let cleanup_failed = if ended.is_some() {
 				let closed = tokio::time::timeout_at(deadline, async {
 					let admission = ended_admission.ok_or(Error::Forbidden)?;
-					let mut scope = repository.begin().await?;
-					let result = scope.close_human_requests(grant.id, admission).await;
-					finish(scope, result).await?;
+					let grant_id = grant.id;
+					with_scope(repository.as_ref(), move |scope| {
+						Box::pin(
+							async move { scope.close_human_requests(grant_id, admission).await },
+						)
+					})
+					.await?;
 					// Release the journal lock before re-evaluating read authority.
-					let mut reader = repository.begin().await?;
-					let result = reader.human_requests(grant.id, admission).await;
-					finish(reader, result).await
+					with_scope(repository.as_ref(), move |reader| {
+						Box::pin(async move { reader.human_requests(grant_id, admission).await })
+					})
+					.await
 				})
 				.await
 				.unwrap_or_else(|_| {
@@ -645,18 +748,16 @@ pub async fn list<R: HomeRepository + 'static>(
 				.as_ref()
 				.is_some_and(|activation| activation.declinable_call.is_some())
 			{
-				let allowed = async {
-					let mut scope = repository.begin().await?;
-					let result = async {
+				let grant_id = grant.id;
+				let allowed = with_scope(repository.as_ref(), move |scope| {
+					Box::pin(async move {
 						let task = scope.task_read(task).await?;
 						let resource = scope.task_resource(&task).await?;
-						let binding = scope.binding(grant.id).await?.ok_or(Error::Forbidden)?;
+						let binding = scope.binding(grant_id).await?.ok_or(Error::Forbidden)?;
 						let run = scope.resource("run", binding.admission_id, resource.attributes);
 						scope.may(&run, "run.control").await
-					}
-					.await;
-					finish(scope, result).await
-				}
+					})
+				})
 				.await
 				.unwrap_or(false);
 				if !allowed && let Some(activation) = execution.as_mut() {
@@ -774,31 +875,32 @@ async fn holder_may_decline<R: HomeRepository>(
 	grant: Uuid,
 ) -> Result<bool> {
 	// A non-requester follows the same Task and Run checks as the decline route.
-	let mut scope = repository.begin().await?;
-	let result = async {
-		let Some(found) = scope.task_grant(task, grant).await? else {
-			return Ok(false);
-		};
-		if found.revoked {
-			return Ok(false);
-		}
-		let identity = scope.identity();
-		if found.tenant == identity.tenant && found.root_subject == identity.subject {
-			return Ok(false);
-		}
-		let task = scope.task_read(task).await?;
-		let resource = scope.task_resource(&task).await?;
-		let Some(binding) = scope.binding(grant).await? else {
-			return Ok(false);
-		};
-		if !Liveness::of(&found, Some(&binding), Some(&task)).live(chrono::Utc::now()) {
-			return Ok(false);
-		}
-		let run = scope.resource("run", binding.admission_id, resource.attributes);
-		scope.may(&run, "run.decline_call").await
-	}
-	.await;
-	match finish(scope, result).await {
+	match with_scope(repository, move |scope| {
+		Box::pin(async move {
+			let Some(found) = scope.task_grant(task, grant).await? else {
+				return Ok(false);
+			};
+			if found.revoked {
+				return Ok(false);
+			}
+			let identity = scope.identity();
+			if found.tenant == identity.tenant && found.root_subject == identity.subject {
+				return Ok(false);
+			}
+			let task = scope.task_read(task).await?;
+			let resource = scope.task_resource(&task).await?;
+			let Some(binding) = scope.binding(grant).await? else {
+				return Ok(false);
+			};
+			if !Liveness::of(&found, Some(&binding), Some(&task)).live(chrono::Utc::now()) {
+				return Ok(false);
+			}
+			let run = scope.resource("run", binding.admission_id, resource.attributes);
+			scope.may(&run, "run.decline_call").await
+		})
+	})
+	.await
+	{
 		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => Ok(false),
 		result => result,
 	}
@@ -878,32 +980,28 @@ async fn activate_as<R: HomeRepository>(
 			"the target Node admitted the task, but its admission did not match this request",
 		));
 	}
-	let (mut scope, description) = repository
-		.description(&grant.node_id, id)
-		.await
-		.map_err(|error| refused_after_effect(by_tool, UNRECORDED, error))?;
-	let result = async {
-		scope
-			.insert_binding(id, task, &admission, &description)
-			.await?;
-		let current = scope
-			.binding(id)
-			.await?
-			.ok_or_else(|| Error::Conflict("task already has another scoped execution".into()))?;
-		if !current.matches(admission.id, task, &json!(description.task)) {
-			return Err(Error::Conflict("remote execution identity changed".into()));
-		}
-		Ok(())
-	}
-	.await;
-	finish(scope, result)
-		.await
-		.map_err(|error| refused_after_effect(by_tool, UNRECORDED, error))?;
+	let admission_id = admission.id;
+	with_description(repository, &grant.node_id, id, move |scope, description| {
+		Box::pin(async move {
+			scope
+				.insert_binding(id, task, &admission, &description)
+				.await?;
+			let current = scope.binding(id).await?.ok_or_else(|| {
+				Error::Conflict("task already has another scoped execution".into())
+			})?;
+			if !current.matches(admission.id, task, &json!(description.task)) {
+				return Err(Error::Conflict("remote execution identity changed".into()));
+			}
+			Ok(())
+		})
+	})
+	.await
+	.map_err(|error| refused_after_effect(by_tool, UNRECORDED, error))?;
 	let activation: Activation = repository
 		.request(
 			grant.thread_id,
 			&grant.node_id,
-			&format!("/scoped/execution/admissions/{}/activate", admission.id),
+			&format!("/scoped/execution/admissions/{admission_id}/activate"),
 			&json!({"grant_id":id}),
 		)
 		.await
@@ -914,8 +1012,8 @@ async fn activate_as<R: HomeRepository>(
 				error,
 			)
 		})?;
-	if activation.run_id != admission.id
-		|| activation.admission_id != admission.id
+	if activation.run_id != admission_id
+		|| activation.admission_id != admission_id
 		|| activation.grant_id != id
 	{
 		return Err(after_effect(
@@ -930,11 +1028,9 @@ async fn activate_as<R: HomeRepository>(
 	// The receiver has already started the Run, so a failure to record it must
 	// not report the activation as failed: that claim moves the Task out of OPEN
 	// anyway, and only a binding without the mark could be read as unstarted.
-	let marked = async {
-		let mut scope = repository.begin().await?;
-		let result = scope.mark_activated(id).await;
-		finish(scope, result).await
-	}
+	let marked = with_scope(repository, move |scope| {
+		Box::pin(async move { scope.mark_activated(id).await })
+	})
 	.await;
 	if let Err(error) = marked {
 		tracing::warn!(task = %task, grant = %id, %error, "activation was not recorded on the binding");
@@ -946,16 +1042,16 @@ pub async fn activation_binding<R: HomeRepository>(
 	node: &str,
 	grant: Uuid,
 ) -> Result<Uuid> {
-	let (mut scope, _) = repository.description(node, grant).await?;
-	let result = async {
-		Ok(scope
-			.binding(grant)
-			.await?
-			.ok_or(Error::Forbidden)?
-			.admission_id)
-	}
-	.await;
-	finish(scope, result).await
+	with_description(repository, node, grant, move |scope, _| {
+		Box::pin(async move {
+			Ok(scope
+				.binding(grant)
+				.await?
+				.ok_or(Error::Forbidden)?
+				.admission_id)
+		})
+	})
+	.await
 }
 /// Delegate `task` to an Agent on another Node. `by_tool` says whether a Run's tool asks, whose
 /// refusals reach the model, or a person through the API, who gets the plain error.
@@ -977,31 +1073,36 @@ pub async fn delegate_with_model<R: HomeRepository>(
 	selection: Option<&aidash_domain::TaskModel>,
 ) -> Result<Delegation> {
 	subject(repository)?;
-	let mut scope = repository.begin().await?;
-	let result = async {
-		// For the model, a missing task and one the Run may not see read the same.
-		let task = scope.task_read(task).await.map_err(|error| match error {
-			Error::Forbidden | Error::ForbiddenBecause(_) if by_tool => {
-				super::worker_tasks::task_not_visible(task)
-			}
-			error => error,
-		})?;
-		let resource = scope.task_resource(&task).await?;
-		scope.require(&resource, "task.delegate").await?;
-		let grants = scope.delegation_grants(&task, node).await?;
-		Ok(grants
-			.into_iter()
-			.find(|g| {
-				g.inspection["agent"]["id"] == agent.id
-					&& g.inspection["agent"]["version"] == agent.version
-					// Inspection attests the selection even when a fixed-model
-					// Agent's binding snapshot does not consume a Task Model.
-					&& selection.is_none_or(|m| g.inspection["task_model"] == json!(m))
-			})
-			.map(|g| g.id))
-	}
-	.await;
-	let prior = finish(scope, result).await?;
+	let node_owned = node.to_owned();
+	let agent_owned = agent.clone();
+	let selection_owned = selection.cloned();
+	let prior = with_scope(repository, move |scope| {
+		Box::pin(async move {
+			// For the model, a missing task and one the Run may not see read the same.
+			let task = scope.task_read(task).await.map_err(|error| match error {
+				Error::Forbidden | Error::ForbiddenBecause(_) if by_tool => {
+					super::worker_tasks::task_not_visible(task)
+				}
+				error => error,
+			})?;
+			let resource = scope.task_resource(&task).await?;
+			scope.require(&resource, "task.delegate").await?;
+			let grants = scope.delegation_grants(&task, &node_owned).await?;
+			Ok(grants
+				.into_iter()
+				.find(|g| {
+					g.inspection["agent"]["id"] == agent_owned.id
+						&& g.inspection["agent"]["version"] == agent_owned.version
+						// Inspection attests the selection even when a fixed-model
+						// Agent's binding snapshot does not consume a Task Model.
+						&& selection_owned
+							.as_ref()
+							.is_none_or(|m| g.inspection["task_model"] == json!(m))
+				})
+				.map(|g| g.id))
+		})
+	})
+	.await?;
 	let id = prior.unwrap_or_else(Uuid::new_v4);
 	if prior.is_none() {
 		repository
@@ -1036,31 +1137,31 @@ pub async fn follow_up<R: HomeRepository>(
 	nonempty(&input.description, "follow-up description")?;
 	let grant = requester(repository, task, id, false).await?;
 	let identity = subject(repository)?;
-	let mut scope = repository.begin().await?;
-	let result = async {
-		let prior = managed_task(&mut scope, task, false).await?;
-		let thread = scope.thread(prior.thread_id).await?;
-		scope.require(&thread, "task.create").await?;
-		let binding = scope.binding(id).await?.ok_or(Error::Forbidden)?;
-		let run = scope.resource("run", binding.admission_id, thread.attributes);
-		scope.require(&run, "run.control").await?;
-		let key = format!("remote-follow-up:{}:{}", grant.id, input.id);
-		// Independent intent avoids importing invalid producer context through parent or dependency links.
-		let input = NewTask {
-			task_model: None,
-			title: input.title,
-			description: input.description,
-			goal: None,
-			requirements: serde_json::to_value(input.requirements)?,
-			dependencies: vec![],
-			parent_id: None,
-		};
-		scope
-			.create_task(prior.thread_id, &input, &identity.subject, &key)
-			.await
-	}
-	.await;
-	finish(scope, result).await
+	let grant_id = grant.id;
+	let by = identity.subject;
+	with_scope(repository, move |scope| {
+		Box::pin(async move {
+			let prior = managed_task(scope, task, false).await?;
+			let thread = scope.thread(prior.thread_id).await?;
+			scope.require(&thread, "task.create").await?;
+			let binding = scope.binding(id).await?.ok_or(Error::Forbidden)?;
+			let run = scope.resource("run", binding.admission_id, thread.attributes);
+			scope.require(&run, "run.control").await?;
+			let key = format!("remote-follow-up:{}:{}", grant_id, input.id);
+			// Independent intent avoids importing invalid producer context through parent or dependency links.
+			let input = NewTask {
+				task_model: None,
+				title: input.title,
+				description: input.description,
+				goal: None,
+				requirements: serde_json::to_value(input.requirements)?,
+				dependencies: vec![],
+				parent_id: None,
+			};
+			scope.create_task(prior.thread_id, &input, &by, &key).await
+		})
+	})
+	.await
 }
 pub async fn provenance<R: HomeRepository>(
 	repository: &R,
@@ -1069,16 +1170,16 @@ pub async fn provenance<R: HomeRepository>(
 ) -> Result<Option<Provenance>> {
 	requester(repository, task, id, true).await?;
 	subject(repository)?;
-	let mut scope = repository.begin().await?;
-	let result = async {
-		if !scope.grant_output_visible(id).await? {
-			return Err(Error::Forbidden);
-		}
-		let receipt = scope.receipt(id).await?;
-		scope.provenance(receipt).await
-	}
-	.await;
-	finish(scope, result).await
+	with_scope(repository, move |scope| {
+		Box::pin(async move {
+			if !scope.grant_output_visible(id).await? {
+				return Err(Error::Forbidden);
+			}
+			let receipt = scope.receipt(id).await?;
+			scope.provenance(receipt).await
+		})
+	})
+	.await
 }
 #[cfg(test)]
 mod tests;
@@ -1091,41 +1192,41 @@ pub async fn answer_human<R: HomeRepository>(
 	response: serde_json::Value,
 ) -> Result<aidash_domain::HumanRequest> {
 	subject(repository)?;
-	let mut scope = repository.begin().await?;
-	let result = async {
-		let read = managed_task(&mut scope, task, true).await?;
-		let current = scope
-			.requester_grant(task, grant)
-			.await?
-			.ok_or(Error::Forbidden)?;
-		let bound = scope.binding(grant).await?.ok_or(Error::Forbidden)?;
-		// A Run asleep on this question keeps its grant while its Task is open
-		// (#1013), however long the person takes to answer.
-		if !Liveness::of(&current, Some(&bound), Some(&read)).live(chrono::Utc::now()) {
-			// Preserve the revoked-grant boundary except for a known closed
-			// question; answer_human still checks the person's answer authority.
-			let closed = scope
-				.human_requests(grant, bound.admission_id)
+	with_scope(repository, move |scope| {
+		Box::pin(async move {
+			let read = managed_task(scope, task, true).await?;
+			let current = scope
+				.requester_grant(task, grant)
 				.await?
-				.into_iter()
-				.any(|request| {
-					request.id == id
-						&& request.answered_by.as_deref() == Some("system")
-						&& request
-							.response
-							.as_ref()
-							.and_then(|value| value.get("reason"))
-							.and_then(serde_json::Value::as_str)
-							== Some("run_ended")
-				});
-			if !closed {
-				return Err(Error::Forbidden);
+				.ok_or(Error::Forbidden)?;
+			let bound = scope.binding(grant).await?.ok_or(Error::Forbidden)?;
+			// A Run asleep on this question keeps its grant while its Task is open
+			// (#1013), however long the person takes to answer.
+			if !Liveness::of(&current, Some(&bound), Some(&read)).live(chrono::Utc::now()) {
+				// Preserve the revoked-grant boundary except for a known closed
+				// question; answer_human still checks the person's answer authority.
+				let closed = scope
+					.human_requests(grant, bound.admission_id)
+					.await?
+					.into_iter()
+					.any(|request| {
+						request.id == id
+							&& request.answered_by.as_deref() == Some("system")
+							&& request
+								.response
+								.as_ref()
+								.and_then(|value| value.get("reason"))
+								.and_then(serde_json::Value::as_str)
+								== Some("run_ended")
+					});
+				if !closed {
+					return Err(Error::Forbidden);
+				}
 			}
-		}
-		scope
-			.answer_human(grant, bound.admission_id, id, response)
-			.await
-	}
-	.await;
-	finish(scope, result).await
+			scope
+				.answer_human(grant, bound.admission_id, id, response)
+				.await
+		})
+	})
+	.await
 }

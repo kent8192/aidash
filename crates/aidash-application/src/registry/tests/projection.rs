@@ -135,65 +135,97 @@ fn cache_model(model_id: &str, cache_mode: Option<&str>) -> Value {
 	config
 }
 
-fn cache_agent(version: Option<&str>) -> Value {
-	let mut config = agent_config(version);
-	config["prompt_cache"] = json!("explicit");
-	config
-}
-
+/// Registration never writes `prompt_cache`: the Run decides from its effective
+/// model, so the stored definition is the same on every model (ADR 0115).
 #[rstest]
-#[case::off(Some("off"))]
-#[case::omitted(None)]
-#[case::explicit(Some("explicit"))]
+#[case::explicit_model("anthropic/claude-fixture", Some("explicit"))]
+#[case::undeclared_model("anthropic/claude-fixture", None)]
+#[case::automatic_model("openai/gpt-fixture", Some("automatic"))]
 #[tokio::test]
-async fn registration_accepts_prompt_cache_on_an_explicit_model(
+async fn registration_stores_prompt_cache_only_as_declared(
 	validation: DefinitionValidation,
-	#[case] prompt_cache: Option<&str>,
+	#[case] model_id: &str,
+	#[case] cache_mode: Option<&str>,
+	// `null` reads as omitted, and a new definition does not store it.
+	#[values(None, Some(Value::Null), Some(json!("off")))] declared: Option<Value>,
 ) {
 	// Arrange
-	let mut scope = scope_with(cache_model("anthropic/claude-fixture", Some("explicit")));
-	let mut config = agent_config(Some("native"));
-	if let Some(cache) = prompt_cache {
-		config["prompt_cache"] = json!(cache);
+	let mut scope = scope_with(cache_model(model_id, cache_mode));
+	let mut config = agent_config(None);
+	if let Some(declared) = &declared {
+		config["prompt_cache"] = declared.clone();
 	}
-	let agent = definition("agent", "agent", config.clone());
+	let agent = definition("agent", "agent", config);
 	// Act
 	let inserted = register_definition(&mut scope, &validation, &agent, NODE)
 		.await
 		.unwrap();
-	// Assert: only a Native Agent that names nothing gets the default (ADR 0115).
+	// Assert
 	assert!(inserted);
 	assert_eq!(
 		scope.entries["agent@1.0.0"].config.get("prompt_cache"),
-		Some(&json!(prompt_cache.unwrap_or("explicit")))
+		declared.filter(|value| !value.is_null()).as_ref()
 	);
 }
 
+fn explicit_agent() -> Entry {
+	let mut config = agent_config(None);
+	config["prompt_cache"] = json!("explicit");
+	definition("agent", "agent", config)
+}
+
 #[rstest]
-#[case::undeclared_model("anthropic/claude-fixture", None, Some("native"))]
-#[case::automatic_model("anthropic/claude-fixture", Some("automatic"), Some("native"))]
-#[case::slug_outside_the_allowlist("openai/gpt-fixture", Some("explicit"), Some("native"))]
 #[tokio::test]
-async fn registration_rejects_explicit_prompt_cache_without_an_explicit_route(
-	validation: DefinitionValidation,
-	#[case] model_id: &str,
-	#[case] cache_mode: Option<&str>,
-	#[case] version: Option<&str>,
-) {
-	// Arrange: a stored model outside the allowlist bypasses model validation.
-	let mut scope = scope_with(cache_model(model_id, cache_mode));
-	let agent = definition("agent", "agent", cache_agent(version));
+async fn registration_refuses_a_new_explicit_prompt_cache(validation: DefinitionValidation) {
+	// Arrange: even on a model that takes breakpoints.
+	let mut scope = scope_with(cache_model("anthropic/claude-fixture", Some("explicit")));
 	// Act
-	let error = register_definition(&mut scope, &validation, &agent, NODE)
+	let error = register_definition(&mut scope, &validation, &explicit_agent(), NODE)
 		.await
 		.unwrap_err();
 	// Assert
 	assert!(
-		matches!(&error, Error::Domain(aidash_domain::Error::Invalid(message)) if message.starts_with("Agent prompt_cache explicit requires")),
+		matches!(&error, Error::Invalid(message) if message.contains("omit prompt_cache")),
 		"{error:?}"
 	);
 	assert!(!scope.entries.contains_key("agent@1.0.0"));
 	assert!(!scope.trace.iter().any(|step| step == "insert"));
+}
+
+/// Agents registered before #2133 were stored with `explicit`, written by the
+/// caller or by registration. Replaying either request changes nothing.
+#[rstest]
+#[case::as_stored(explicit_agent())]
+#[case::as_first_sent(definition("agent", "agent", agent_config(None)))]
+#[tokio::test]
+async fn replaying_an_agent_stored_with_explicit_is_idempotent(
+	validation: DefinitionValidation,
+	#[case] replayed: Entry,
+) {
+	// Arrange
+	let mut scope = scope_with(cache_model("anthropic/claude-fixture", Some("explicit")));
+	let agent = definition("agent", "agent", agent_config(None));
+	register_definition(&mut scope, &validation, &agent, NODE)
+		.await
+		.unwrap();
+	let stored = scope.entries.get_mut("agent@1.0.0").unwrap();
+	stored.config["prompt_cache"] = json!("explicit");
+	let before = stored.clone();
+	// Act
+	let inserted = register_definition(&mut scope, &validation, &replayed, NODE)
+		.await
+		.unwrap();
+	// Assert
+	assert!(!inserted);
+	assert_eq!(scope.entries["agent@1.0.0"], before);
+	// A new version of the same Agent is a new registration.
+	let mut next = explicit_agent();
+	next.version = "1.1.0".into();
+	assert!(
+		register_definition(&mut scope, &validation, &next, NODE)
+			.await
+			.is_err()
+	);
 }
 
 #[rstest]
@@ -514,53 +546,6 @@ async fn replaying_a_model_stored_without_a_wire_api_is_idempotent(
 	// Assert
 	assert!(!inserted);
 	assert_eq!(scope.entries["model@1.0.0"].config, stored);
-}
-
-/// A new Native Agent caches when its model accepts breakpoints (ADR 0115).
-#[rstest]
-// model mode, projection, contract, declared => stored
-#[case::native_default(Some("explicit"), None, None, None, Some("explicit"))]
-#[case::model_without_breakpoints(Some("none"), None, None, None, None)]
-#[case::model_omits_the_mode(None, None, None, None, None)]
-#[case::declared_off_is_kept(Some("explicit"), None, None, Some(json!("off")), Some("off"))]
-#[case::null_is_omitted(Some("explicit"), None, None, Some(Value::Null), Some("explicit"))]
-#[tokio::test]
-async fn new_native_agents_cache_when_their_model_accepts_breakpoints(
-	validation: DefinitionValidation,
-	#[case] model_mode: Option<&str>,
-	#[case] projection: Option<&str>,
-	#[case] contract: Option<&str>,
-	#[case] declared: Option<Value>,
-	#[case] stored: Option<&str>,
-) {
-	// Arrange
-	let mut model = model_config();
-	model["model_id"] = json!("anthropic/claude-haiku-5.5");
-	if let Some(mode) = model_mode {
-		model["cache_mode"] = json!(mode);
-	}
-	let mut scope = scope_with(model);
-	let mut config = agent_config(projection);
-	if let Some(contract) = contract {
-		config["harness_contract"] = json!(contract);
-	}
-	if let Some(declared) = declared {
-		config["prompt_cache"] = declared;
-	}
-	// Act
-	register_definition(
-		&mut scope,
-		&validation,
-		&definition("agent", "agent", config),
-		NODE,
-	)
-	.await
-	.unwrap();
-	// Assert
-	assert_eq!(
-		scope.entries["agent@1.0.0"].config.get("prompt_cache"),
-		stored.map(|mode| json!(mode)).as_ref()
-	);
 }
 
 /// A definition stored before the #532 defaults omits the fields they fill;

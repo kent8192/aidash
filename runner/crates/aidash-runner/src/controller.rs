@@ -135,7 +135,8 @@ impl Controller {
 							"image": image,
 							"command": [
 								"/opt/aidash/aidash-pod-helper",
-								"probe-image-mount",
+								"probe",
+								"image-volume",
 								"/image"
 							],
 							"resources": {"limits": {"memory": "128Mi", "cpu": "100m"}},

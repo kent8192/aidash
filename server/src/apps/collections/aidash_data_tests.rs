@@ -1193,20 +1193,26 @@ async fn v4_v5_v6_large_drive_stream_notify_isolation_and_read_only_schema(
 		.unwrap();
 	assert_eq!(browser.status().as_u16(), 200);
 	assert_eq!(browser.bytes().await.unwrap().as_ref(), payload.as_slice());
-	// Byte-range streaming works too.
-	let partial = env
-		.http
-		.get(format!(
-			"{}/api/app/drive/content?node={alpha}&path=large.bin",
-			env.server.url
-		))
-		.header("authorization", format!("Bearer {drive_token}"))
-		.header("range", "bytes=100-199")
-		.send()
-		.await
-		.unwrap();
-	assert_eq!(partial.status().as_u16(), 206);
-	assert_eq!(partial.bytes().await.unwrap().as_ref(), &payload[100..200]);
+	// Byte-range streaming works too, also across the 4 MiB parts a download is
+	// read in.
+	for (first, last) in [(100, 199), (4_194_300, 4_194_310), (4_194_300, size - 1)] {
+		let partial = env
+			.http
+			.get(format!(
+				"{}/api/app/drive/content?node={alpha}&path=large.bin",
+				env.server.url
+			))
+			.header("authorization", format!("Bearer {drive_token}"))
+			.header("range", format!("bytes={first}-{last}"))
+			.send()
+			.await
+			.unwrap();
+		assert_eq!(partial.status().as_u16(), 206);
+		assert!(
+			partial.bytes().await.unwrap() == payload[first..=last],
+			"wrong bytes for {first}-{last}"
+		);
+	}
 
 	// V5: `notify` reaches ONLY the acting person's bell (`myNotifications`) under BOTH
 	// ViewerToken and ScriptRun (Run/Duty) contexts.

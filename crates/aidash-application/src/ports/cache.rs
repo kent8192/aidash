@@ -4,7 +4,7 @@ use aidash_domain::{
 	media::MediaKey,
 	projection::CacheScope,
 	provider::{
-		cache::{Diagnostic, HistoryWindow, Previous, Section},
+		cache::{CacheDecision, Diagnostic, HistoryWindow, Previous, Section},
 		progress::InferenceProgress,
 	},
 };
@@ -81,8 +81,12 @@ pub struct MediaOmissions {
 pub struct CacheProbe {
 	pub previous: Previous,
 	pub scope: CacheScope,
+	/// Set for requests an Agent makes.
+	pub prompt_cache: Option<CacheDecision>,
 	pub window: Option<HistoryWindow>,
+	pub isolated_reading: bool,
 	pub compactions: u64,
+	pub authorization_rewrites: u64,
 	pub generation: u64,
 	pub fallback: bool,
 	pub media_epoch: u64,
@@ -104,8 +108,11 @@ impl CacheProbe {
 		Self {
 			previous,
 			scope,
+			prompt_cache: None,
 			window: None,
+			isolated_reading: false,
 			compactions: 0,
+			authorization_rewrites: 0,
 			generation: 0,
 			fallback: false,
 			media_epoch: 0,

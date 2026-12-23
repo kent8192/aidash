@@ -144,6 +144,7 @@ impl Position {
 		nodes: &[String],
 		now: DateTime<Utc>,
 	) -> Result<BTreeSet<String>> {
+		// orm-query-exception: the ORM reads whole rows, and `data` of 1,000 events is large
 		let mut query = Query::select();
 		query
 			.columns(["sequence", "node"].map(Alias::new))

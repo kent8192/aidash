@@ -5,6 +5,7 @@ use aidash_domain::threads::channels::{ChannelCitation, CitedFileVersion};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rstest::rstest;
+use sha2::{Digest as _, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 fn thread() -> Uuid {
@@ -80,17 +81,6 @@ impl Fixture {
 		}
 	}
 }
-#[async_trait]
-impl crate::ports::channels::AttachmentObjects for Fixture {
-	async fn put_object(&mut self, _: &[u8], _: &str) -> Result<Uuid> {
-		self.record("object.put")?;
-		Ok(Uuid::from_u128(10))
-	}
-	async fn read_object(&mut self, _: Uuid, _: &str, _: i64) -> Result<Vec<u8>> {
-		self.record("object.read")?;
-		Ok(b"x".to_vec())
-	}
-}
 impl crate::ports::authorization::visibility::RowOutcome for Fixture {
 	fn begin_row(&mut self) {
 		self.silence = None;
@@ -164,7 +154,7 @@ impl ChannelScope for Fixture {
 		_: &str,
 		_: &AttachmentUpload<'_>,
 		_: &str,
-		_: AttachmentContent<'_>,
+		_: AttachmentContent,
 	) -> Result<Option<AttachmentState>> {
 		self.record("attachment.insert")?;
 		Ok(None)
@@ -319,7 +309,7 @@ async fn upload_replay_compares_metadata_and_content_before_returning() {
 		stored: Some(attachment(key)),
 		..Default::default()
 	};
-	let result = upload(
+	let result = upload_stored(
 		&mut scope,
 		thread(),
 		AttachmentUpload {
@@ -329,7 +319,9 @@ async fn upload_replay_compares_metadata_and_content_before_returning() {
 			measurements: MediaMeasurements::default(),
 			description: None,
 		},
-		b"changed",
+		"another digest",
+		Uuid::from_u128(11),
+		7,
 	)
 	.await;
 	assert!(
@@ -342,13 +334,13 @@ async fn upload_replay_compares_metadata_and_content_before_returning() {
 }
 #[rstest]
 #[tokio::test]
-async fn download_checks_current_message_visibility_before_returning_content() {
+async fn a_download_is_refused_without_current_message_visibility() {
 	let mut scope = Fixture {
 		stored: Some(attachment(Uuid::from_u128(100))),
 		denied: Some("message.read"),
 		..Default::default()
 	};
-	let result = download(&mut scope, thread(), Uuid::from_u128(10)).await;
+	let result = authorize_download(&mut scope, thread(), Uuid::from_u128(10)).await;
 	assert!(matches!(result, Err(Error::Forbidden)));
 	assert_eq!(scope.calls, vec!["attachment.read", "message.read"]);
 }

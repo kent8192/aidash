@@ -26,6 +26,7 @@ struct State {
 	fail: Option<&'static str>,
 	deny: bool,
 	pending: bool,
+	journal: Option<JournalState>,
 	context: Option<Value>,
 	offset: Option<u64>,
 }
@@ -86,6 +87,7 @@ fn repository() -> Repository {
 		fail: None,
 		deny: false,
 		pending: false,
+		journal: None,
 		context: None,
 		offset: None,
 	})))
@@ -186,6 +188,9 @@ impl RunDetailsScope for Scope {
 			})
 			.to_vec())
 	}
+	async fn journal_state(&mut self, _: Uuid) -> Result<Option<JournalState>> {
+		Ok(self.state.lock().unwrap().journal)
+	}
 	async fn memory(
 		&mut self,
 		run: &RunMetadata,
@@ -278,6 +283,39 @@ async fn authorized_inspection_preserves_the_native_page_and_projection(
 	let state = repository.0.lock().unwrap();
 	assert_eq!(state.offset, Some(offset));
 	assert_eq!(state.calls, expected(true));
+}
+#[rstest]
+#[tokio::test]
+async fn an_erased_run_shows_why_it_waited_and_ended_without_the_texts(repository: Repository) {
+	use aidash_domain::run_state::{TerminalCause, TerminalKind, UnrecordedCall, WaitKind};
+	{
+		let mut state = repository.0.lock().unwrap();
+		state.journal = Some(JournalState::Erased);
+		let raw = state.raw.as_mut().unwrap();
+		raw.metadata.causes.unrecorded_calls = vec![UnrecordedCall {
+			tool: "secret_tool".into(),
+			moved_on: true,
+		}];
+		raw.metadata.causes.terminal_cause = Some(TerminalCause::failed(
+			TerminalKind::CouldNot,
+			"secret reason",
+		));
+		raw.metadata
+			.causes
+			.wait(WaitKind::Person, "secret question", None);
+		raw.pending["recovery"]["early_abandoned_tasks"] =
+			json!([{"id": id(4), "title": "secret title"}]);
+	}
+	let details = test_root(async |outside| {
+		inspect(&repository, outside, id(1), InspectionPage::default()).await
+	})
+	.await
+	.unwrap();
+	let causes = &details.run.causes;
+	assert_eq!(causes.ended_by(), Some(TerminalKind::CouldNot));
+	assert_eq!(causes.wait_detail(), Some("[erased]"));
+	let shown = serde_json::to_string(&details.run).unwrap();
+	assert!(!shown.contains("secret"), "{shown}");
 }
 #[rstest]
 #[tokio::test]

@@ -1,10 +1,12 @@
 //! Deletion excludes immediately; body purge is a durable, idempotent PostgreSQL job.
 use super::{access::Lease, native_memory as repository, units};
+use crate::apps::knowledge::models::memory_units::MemoryBank;
 use crate::{Error, Result, database::native, store::Store};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
-use aidash_domain::memory::{Retention, Unit};
+use aidash_domain::memory::{Bank, Change, Mutation, Retention, Unit};
 use chrono::{Duration, Utc};
-use reinhardt::db::orm::execution::convert_values;
+use reinhardt::core::exception::Error as FrameworkError;
+use reinhardt::db::orm::{Model, execution::convert_values};
 use reinhardt::query::{
 	Alias, ColumnRef, Expr, ExprTrait, OnConflict, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder,
@@ -290,4 +292,152 @@ pub(crate) async fn sweep(
 		}
 	}
 	Ok(completed)
+}
+
+/// Delete every Unit that a Run is an origin of, and have its body purged without
+/// the usual delay. The purge also clears what other Units, candidates and model
+/// results copied from them. Candidates that quote the Run's journal are cleared
+/// here, because they may never have become Units.
+pub(crate) async fn erase_run(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	run: uuid::Uuid,
+) -> Result<()> {
+	let derived = |column: &'static str| {
+		let origins = |table: &'static str, origin: &'static str| {
+			Query::select()
+				.column(Alias::new("unit_id"))
+				.from(Alias::new(table))
+				.and_where(Expr::col(origin).eq(Expr::value(run)))
+				.to_owned()
+		};
+		Expr::col(column)
+			.in_subquery(origins("memory_unit_run_origins", "run_id"))
+			.or(Expr::col(column).in_subquery(origins("memory_unit_origins", "origin_run")))
+	};
+	loop {
+		// orm-query-exception: `derived` filters by a subquery on another table
+		let live = Query::select()
+			.column(Alias::new("bank_id"))
+			.from(Alias::new("memory_units"))
+			.and_where(Expr::col("deleted").eq(false))
+			.and_where(derived("id"))
+			.limit(1)
+			.to_string(PostgresQueryBuilder);
+		let bank: Option<uuid::Uuid> = store
+			.pool
+			.scoped_with(outside, &MAINTENANCE, async |tx| {
+				native::query_scalar(&live).scalar_optional(&mut **tx).await
+			})
+			.await?;
+		let Some(bank) = bank else {
+			break;
+		};
+		Lease::scoped_deployment(
+			outside,
+			store,
+			DeploymentScopeReason::SemanticMaintenance,
+			async |lease| {
+				let row = MemoryBank::objects()
+					.filter(MemoryBank::field_id().eq(bank))
+					.all_with_executor(&mut **lease.tx())
+					.await
+					.map_err(FrameworkError::from)?
+					.pop()
+					.ok_or_else(|| Error::NotFound("memory bank".into()))?;
+				let owner = Bank {
+					thread: row.thread_id(),
+					participant: row.participant_id(),
+					home: row.home,
+					tenant: row.tenant,
+				};
+				repository::lock_thread(lease, owner.thread, true).await?;
+				repository::claim_bank_by_id(lease, bank).await?;
+				let provider = super::bank_settings::get_by_id(lease, bank)
+					.await?
+					.ok_or_else(|| Error::NotFound("memory bank settings".into()))?
+					.provider;
+				let policy =
+					crate::semantic::native_memory::policy(lease, &owner.tenant, &provider).await?;
+				let units = native::query(
+					// orm-query-exception: `derived` filters by a subquery on another table
+					&Query::select()
+						.columns(["id", "revision"].map(Alias::new))
+						.from(Alias::new("memory_units"))
+						.and_where(Expr::col("bank_id").eq(Expr::value(bank)))
+						.and_where(Expr::col("deleted").eq(false))
+						.and_where(derived("id"))
+						.order_by(Alias::new("id"), Order::Asc)
+						.limit(policy.bounds.max_candidates as u64)
+						.to_string(PostgresQueryBuilder),
+				)
+				.fetch_all(&mut **lease.tx())
+				.await?;
+				if units.is_empty() {
+					return Ok(());
+				}
+				let mutation = Mutation {
+					operation_id: uuid::Uuid::now_v7(),
+					provider,
+					bank: owner,
+					changes: units
+						.iter()
+						.map(|unit| {
+							Ok(Change::Delete {
+								id: unit.try_get("id")?,
+								expected_revision: unit.try_get("revision")?,
+							})
+						})
+						.collect::<Result<_>>()?,
+				};
+				let projection =
+					repository::preload_projection(lease, Some(bank), &mutation, &policy, false)
+						.await?;
+				repository::mutate_with_receipt(
+					lease,
+					&mutation,
+					&policy.bounds,
+					None,
+					None,
+					projection,
+				)
+				.await?;
+				Ok(())
+			},
+		)
+		.await?;
+	}
+	let now = Utc::now();
+	store
+		.pool
+		.scoped_with(outside, &MAINTENANCE, async |tx| {
+			native::query(
+				&dependencies::empty_body(
+					Query::update()
+						.table(Alias::new("memory_candidates"))
+						.value(Alias::new("evidence"), serde_json::json!([]))
+						.value(Alias::new("state"), "invalidated")
+						.value_expr(Alias::new("revision"), Expr::col("revision").add(1_i64))
+						.value(Alias::new("updated_at"), now),
+				)
+				.and_where(dependencies::contains_journal_range(run))
+				.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut **tx)
+			.await?;
+			native::query(
+				// orm-query-exception: `derived` filters by a subquery on another table
+				&Query::update()
+					.table(Alias::new("memory_purge_jobs"))
+					.value(Alias::new("purge_after"), now)
+					.and_where(Expr::col("state").eq("pending"))
+					.and_where(Expr::col("purge_after").gt(Expr::value(now)))
+					.and_where(derived("unit_id"))
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut **tx)
+			.await?;
+			Ok(())
+		})
+		.await
 }

@@ -394,7 +394,7 @@ pub(super) async fn visible(access: &mut Access, q: &WorkQueueRuntime, item: &st
 	filter_current_queues(access, std::slice::from_mut(&mut summary)).await?;
 	Ok(summary.items.first().is_some_and(|entry| {
 		entry.child_task_id.is_some()
-			&& (q.executions[item].document.is_none() || entry.topology.is_some())
+			&& (q.executions[item].pinned().is_none() || entry.topology.is_some())
 			&& !entry.history.is_empty()
 			&& entry.history == q.executions[item].history
 	}))
@@ -431,7 +431,7 @@ async fn check_evidence(
 	if !visible(access, q, item).await? {
 		return Ok(Evidence::unavailable());
 	}
-	let Some(doc) = &exec.document else {
+	let Some(doc) = exec.pinned_document() else {
 		return Ok(Evidence::unavailable());
 	};
 	// Check the whole possible Ask surface, even for a skipped optional Ask.
@@ -1087,7 +1087,7 @@ mod tests {
 
 	#[test]
 	fn legacy_read_requires_one_intact_path_and_cannot_turn_into_acceptance() {
-		let mut exec = ItemExecution::new("page", 1, BTreeSet::from(["reader".to_owned()]));
+		let mut exec = ItemExecution::new("page", BTreeSet::from(["reader".to_owned()]));
 		exec.phase = ItemPhase::Completed;
 		for (operation, from, to, id) in [
 			("ask", "reader", "reviewer", Some("a")),
@@ -1137,7 +1137,7 @@ mod tests {
 			},
 		);
 		let delivery_id = Uuid::new_v4();
-		let mut exec = ItemExecution::new("p1", 1, BTreeSet::from(["worker".into()]));
+		let mut exec = ItemExecution::new("p1", BTreeSet::from(["worker".into()]));
 		exec.phase = ItemPhase::Completed;
 		let mut delivery = Delivery::new("remote_collector".into(), None);
 		delivery.destination = Destination::Node {

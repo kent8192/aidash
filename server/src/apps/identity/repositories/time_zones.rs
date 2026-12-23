@@ -22,7 +22,7 @@ pub(crate) async fn person(
 		.map_err(reinhardt::core::exception::Error::from)?
 		.pop()
 		.ok_or(Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::PolicyDenied,
+			aidash_domain::ForbiddenReason::ReadRecheckFailed,
 		))?
 		.time_zone)
 }
@@ -42,64 +42,36 @@ pub(crate) async fn tenant(
 		.default_time_zone)
 }
 
-/// What recording a person's zone changed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ZoneWrite {
-	/// The person had no zone until this write.
-	First,
-	/// The person's earlier zone was replaced.
-	Replaced,
-	/// The person already had a zone, and `if_unset` kept it.
-	Kept,
-}
-
 /// Records a person's zone. With `if_unset`, an existing zone stays and
-/// nothing changes. The update itself decides whether it is the first zone:
-/// PostgreSQL checks `time_zone IS NULL` again once it holds the row, so of
-/// concurrent writers exactly one is told `First`.
+/// nothing changes. Returns whether this write recorded their first zone: the
+/// row lock of the update decides it, so of two sessions only one can (#1867).
 pub(crate) async fn set_person(
 	tx: &mut dyn TransactionExecutor,
 	identity: Uuid,
 	zone: &TimeZoneName,
 	if_unset: bool,
-) -> Result<ZoneWrite> {
-	if update_person(tx, identity, zone, true).await? {
-		return Ok(ZoneWrite::First);
-	}
-	if if_unset {
-		return Ok(ZoneWrite::Kept);
-	}
-	if update_person(tx, identity, zone, false).await? {
-		Ok(ZoneWrite::Replaced)
-	} else {
-		Err(Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::PolicyDenied,
-		))
-	}
-}
-
-/// Writes a person's zone, only over an absent one with `unset_only`. Returns
-/// whether a row was written.
-async fn update_person(
-	tx: &mut dyn TransactionExecutor,
-	identity: Uuid,
-	zone: &TimeZoneName,
-	unset_only: bool,
 ) -> Result<bool> {
 	let mut update = Query::update();
 	update
 		.table(Alias::new(DashboardIdentity::table_name()))
 		.value_expr(Alias::new("time_zone"), Expr::value(zone.as_str()))
 		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(identity)));
-	if unset_only {
-		update.and_where(Expr::col(Alias::new("time_zone")).is_null());
-	}
-	let (sql, values) = update.build(PostgresQueryBuilder);
-	Ok(tx
+	let mut first = update.clone();
+	first.and_where(Expr::col(Alias::new("time_zone")).is_null());
+	let (sql, values) = first.build(PostgresQueryBuilder);
+	if tx
 		.execute(&sql, convert_values(values))
 		.await?
 		.rows_affected
-		== 1)
+		== 1
+	{
+		return Ok(true);
+	}
+	if !if_unset {
+		let (sql, values) = update.build(PostgresQueryBuilder);
+		tx.execute(&sql, convert_values(values)).await?;
+	}
+	Ok(false)
 }
 
 /// Gives a Tenant the zone of its creator when nobody has set its default:

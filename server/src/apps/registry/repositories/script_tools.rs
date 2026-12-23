@@ -7,6 +7,10 @@
 //! idempotency checks per Node, caller, tool version and key, and ADR 0106
 //! decides what a retry may do.
 
+use crate::apps::registry::models::{
+	ScriptToolAgentCallRow, ScriptToolDependencyRow, ScriptToolInvocationRow, ScriptToolTestRow,
+};
+use crate::apps::workspaces::models::Task as TaskRecord;
 use crate::database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking};
 use crate::database::native;
 use crate::{Error, Result};
@@ -15,6 +19,7 @@ use aidash_domain::registry::EntityRef;
 use aidash_domain::tool::script::ScriptReplay;
 use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
+use reinhardt::db::orm::Model as _;
 use reinhardt::query::{
 	Alias, Condition, Expr, ExprTrait, Func, IntoIden as _, OnConflict, Order,
 	PostgresQueryBuilder, Query, QueryStatementBuilder as _, SimpleExpr,
@@ -182,30 +187,38 @@ fn parse_replay(raw: &str) -> Result<ScriptReplay> {
 	}
 }
 
-fn dependency_from_row(row: &native::Row) -> Result<ScriptToolDependency> {
-	Ok(ScriptToolDependency {
-		tenant: row.try_get("tenant")?,
-		tool_id: row.try_get("tool_id")?,
-		tool_version: row.try_get("tool_version")?,
-		ecosystem: row.try_get("ecosystem")?,
-		lock_digest: row.try_get("lock_digest")?,
-		digest: row.try_get("digest")?,
-		created_at: row.try_get("created_at")?,
-	})
+fn framework(error: impl Into<reinhardt::core::exception::Error>) -> Error {
+	Error::from(error.into())
 }
 
-fn test_from_row(row: &native::Row) -> Result<ScriptToolTestReceipt> {
-	Ok(ScriptToolTestReceipt {
-		tenant: row.try_get("tenant")?,
-		tool_id: row.try_get("tool_id")?,
-		tool_version: row.try_get("tool_version")?,
-		name: row.try_get("name")?,
-		passed: row.try_get("passed")?,
-		output_digest: row.try_get("output_digest")?,
-		error: row.try_get("error")?,
-		image_digest: row.try_get("image_digest")?,
-		ran_at: row.try_get("ran_at")?,
-	})
+impl From<ScriptToolDependencyRow> for ScriptToolDependency {
+	fn from(row: ScriptToolDependencyRow) -> Self {
+		Self {
+			tenant: row.tenant,
+			tool_id: row.tool_id,
+			tool_version: row.tool_version,
+			ecosystem: row.ecosystem,
+			lock_digest: row.lock_digest,
+			digest: row.digest,
+			created_at: row.created_at,
+		}
+	}
+}
+
+impl From<ScriptToolTestRow> for ScriptToolTestReceipt {
+	fn from(row: ScriptToolTestRow) -> Self {
+		Self {
+			tenant: row.tenant,
+			tool_id: row.tool_id,
+			tool_version: row.tool_version,
+			name: row.name,
+			passed: row.passed,
+			output_digest: row.output_digest,
+			error: row.error,
+			image_digest: row.image_digest,
+			ran_at: row.ran_at,
+		}
+	}
 }
 
 fn invocation_from_row(row: &native::Row) -> Result<InvocationRecord> {
@@ -324,21 +337,16 @@ pub(crate) async fn record_dependency(
 	if inserted == 1 {
 		return Ok(());
 	}
-	let existing = native::query(
-		&Query::select()
-			.columns(DEP_COLUMNS.map(Alias::new))
-			.from(Alias::new("script_tool_dependencies"))
-			.and_where(Expr::col("tenant").eq(Expr::value(dep.tenant.as_str())))
-			.and_where(Expr::col("tool_id").eq(Expr::value(dep.tool_id.as_str())))
-			.and_where(Expr::col("tool_version").eq(Expr::value(dep.tool_version.as_str())))
-			.and_where(Expr::col("ecosystem").eq(Expr::value(dep.ecosystem.as_str())))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(&mut *tx)
-	.await?
-	.map(|row| dependency_from_row(&row))
-	.transpose()?
-	.ok_or_else(|| Error::Conflict("script tool dependency row vanished".into()))?;
+	let existing = ScriptToolDependencyRow::objects()
+		.filter(ScriptToolDependencyRow::field_tenant().eq(dep.tenant.clone()))
+		.filter(ScriptToolDependencyRow::field_tool_id().eq(dep.tool_id.clone()))
+		.filter(ScriptToolDependencyRow::field_tool_version().eq(dep.tool_version.clone()))
+		.filter(ScriptToolDependencyRow::field_ecosystem().eq(dep.ecosystem.clone()))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(framework)?
+		.pop()
+		.ok_or_else(|| Error::Conflict("script tool dependency row vanished".into()))?;
 	if existing.lock_digest != dep.lock_digest || existing.digest != dep.digest {
 		return Err(Error::Conflict(format!(
 			"script tool {}@{} already pins a different {} dependency bundle",
@@ -355,27 +363,23 @@ pub(crate) async fn list_dependencies(
 	tool_id: &str,
 	tool_version: &str,
 ) -> Result<Vec<ScriptToolDependency>> {
-	native::query(
-		&Query::select()
-			.columns(DEP_COLUMNS.map(Alias::new))
-			.from(Alias::new("script_tool_dependencies"))
-			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
-			.and_where(Expr::col("tool_id").eq(Expr::value(tool_id)))
-			.and_where(Expr::col("tool_version").eq(Expr::value(tool_version)))
-			.order_by(Alias::new("ecosystem"), Order::Asc)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_all(&mut *tx)
-	.await?
-	.iter()
-	.map(dependency_from_row)
-	.collect()
+	Ok(ScriptToolDependencyRow::objects()
+		.filter(ScriptToolDependencyRow::field_tenant().eq(tenant.to_owned()))
+		.filter(ScriptToolDependencyRow::field_tool_id().eq(tool_id.to_owned()))
+		.filter(ScriptToolDependencyRow::field_tool_version().eq(tool_version.to_owned()))
+		.order_by(&["ecosystem"])
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(framework)?
+		.into_iter()
+		.map(Into::into)
+		.collect())
 }
 
 /// Inserts one deterministic example test receipt for a Script tool version.
 /// Re-recording an identical receipt is idempotent; changing a stored receipt
 /// fails because registered versions are immutable.
-pub(crate) async fn record_test_receipt(
+pub async fn record_test_receipt(
 	tx: &mut dyn TransactionExecutor,
 	receipt: &ScriptToolTestReceipt,
 ) -> Result<()> {
@@ -409,21 +413,17 @@ pub(crate) async fn record_test_receipt(
 	if inserted == 1 {
 		return Ok(());
 	}
-	let existing = native::query(
-		&Query::select()
-			.columns(TEST_COLUMNS.map(Alias::new))
-			.from(Alias::new("script_tool_tests"))
-			.and_where(Expr::col("tenant").eq(Expr::value(receipt.tenant.as_str())))
-			.and_where(Expr::col("tool_id").eq(Expr::value(receipt.tool_id.as_str())))
-			.and_where(Expr::col("tool_version").eq(Expr::value(receipt.tool_version.as_str())))
-			.and_where(Expr::col("name").eq(Expr::value(receipt.name.as_str())))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(&mut *tx)
-	.await?
-	.map(|row| test_from_row(&row))
-	.transpose()?
-	.ok_or_else(|| Error::Conflict("script tool test receipt row vanished".into()))?;
+	let existing: ScriptToolTestReceipt = ScriptToolTestRow::objects()
+		.filter(ScriptToolTestRow::field_tenant().eq(receipt.tenant.clone()))
+		.filter(ScriptToolTestRow::field_tool_id().eq(receipt.tool_id.clone()))
+		.filter(ScriptToolTestRow::field_tool_version().eq(receipt.tool_version.clone()))
+		.filter(ScriptToolTestRow::field_name().eq(receipt.name.clone()))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(framework)?
+		.pop()
+		.ok_or_else(|| Error::Conflict("script tool test receipt row vanished".into()))?
+		.into();
 	if existing.passed != receipt.passed
 		|| existing.output_digest != receipt.output_digest
 		|| existing.error != receipt.error
@@ -443,21 +443,17 @@ pub(crate) async fn list_tests(
 	tool_id: &str,
 	tool_version: &str,
 ) -> Result<Vec<ScriptToolTestReceipt>> {
-	native::query(
-		&Query::select()
-			.columns(TEST_COLUMNS.map(Alias::new))
-			.from(Alias::new("script_tool_tests"))
-			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
-			.and_where(Expr::col("tool_id").eq(Expr::value(tool_id)))
-			.and_where(Expr::col("tool_version").eq(Expr::value(tool_version)))
-			.order_by(Alias::new("name"), Order::Asc)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_all(&mut *tx)
-	.await?
-	.iter()
-	.map(test_from_row)
-	.collect()
+	Ok(ScriptToolTestRow::objects()
+		.filter(ScriptToolTestRow::field_tenant().eq(tenant.to_owned()))
+		.filter(ScriptToolTestRow::field_tool_id().eq(tool_id.to_owned()))
+		.filter(ScriptToolTestRow::field_tool_version().eq(tool_version.to_owned()))
+		.order_by(&["name"])
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(framework)?
+		.into_iter()
+		.map(Into::into)
+		.collect())
 }
 
 /// Returns true only when at least one example test receipt exists and all passed.
@@ -514,6 +510,7 @@ pub(crate) async fn start_invocation(
 		}
 		lock_idempotency_key(tx, &input, &caller_scope, key).await?;
 		let existing = native::query(
+			// orm-query-exception: one decoder also reads the rows `lock_order` locks
 			&Query::select()
 				.columns(INVOCATION_COLUMNS.map(Alias::new))
 				.from(Alias::new("script_tool_invocations"))
@@ -676,6 +673,7 @@ pub(crate) async fn invocation_of_task(
 	task: Uuid,
 ) -> Result<Option<InvocationRecord>> {
 	native::query(
+		// orm-query-exception: one decoder also reads the rows `lock_order` locks
 		&Query::select()
 			.columns(INVOCATION_COLUMNS.map(Alias::new))
 			.from(Alias::new("script_tool_invocations"))
@@ -820,17 +818,14 @@ async fn task_parent(
 	tenant: &str,
 	task: Uuid,
 ) -> Result<Option<Uuid>> {
-	let parent: Option<Option<Uuid>> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("parent_id"))
-			.from(Alias::new("tasks"))
-			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
-			.and_where(Expr::col("id").eq(Expr::value(task)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut *tx)
-	.await?;
-	Ok(parent.flatten())
+	Ok(TaskRecord::objects()
+		.filter(TaskRecord::field_tenant().eq(tenant.to_owned()))
+		.filter(TaskRecord::field_id().eq(task))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(framework)?
+		.pop()
+		.and_then(|task| task.parent_id))
 }
 
 /// The Script tool call a Task works under, looked up through the Tasks above
@@ -865,6 +860,7 @@ pub(crate) async fn hold_running(
 		keys,
 		LockMode::Share,
 		behavior,
+		// orm-query-exception: `lock_order` adds the row lock to this query
 		Query::select()
 			.columns(INVOCATION_COLUMNS.map(Alias::new))
 			.from(Alias::new("script_tool_invocations"))
@@ -918,22 +914,24 @@ const AGENT_CALL_COLUMNS: [&str; 13] = [
 	"created_at",
 ];
 
-fn agent_call_from_row(row: &native::Row) -> Result<AgentCall> {
-	Ok(AgentCall {
-		task_id: row.try_get("task_id")?,
-		tenant: row.try_get("tenant")?,
-		node: row.try_get("node")?,
-		run_id: row.try_get("run_id")?,
-		parent_invocation_id: row.try_get("parent_invocation_id")?,
-		caller_task_id: row.try_get("caller_task_id")?,
-		caller_subject: row.try_get("caller_subject")?,
-		draft_digest: row.try_get("draft_digest")?,
-		output_schema: row.try_get("output_schema")?,
-		event_key: row.try_get("event_key")?,
-		detached: row.try_get("detached")?,
-		stopped_at: row.try_get("stopped_at")?,
-		created_at: row.try_get("created_at")?,
-	})
+impl From<ScriptToolAgentCallRow> for AgentCall {
+	fn from(row: ScriptToolAgentCallRow) -> Self {
+		Self {
+			task_id: row.task_id,
+			tenant: row.tenant,
+			node: row.node,
+			run_id: row.run_id,
+			parent_invocation_id: row.parent_invocation_id,
+			caller_task_id: row.caller_task_id,
+			caller_subject: row.caller_subject,
+			draft_digest: row.draft_digest,
+			event_key: row.event_key,
+			detached: row.detached,
+			stopped_at: row.stopped_at,
+			created_at: row.created_at,
+			output_schema: row.output_schema.map(|schema| schema.0),
+		}
+	}
 }
 
 /// Links a child Agent Task to the call that started it. False when the Task
@@ -982,18 +980,14 @@ pub(crate) async fn agent_call(
 	tenant: &str,
 	task: Uuid,
 ) -> Result<Option<AgentCall>> {
-	native::query(
-		&Query::select()
-			.columns(AGENT_CALL_COLUMNS.map(Alias::new))
-			.from(Alias::new("script_tool_agent_calls"))
-			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
-			.and_where(Expr::col("task_id").eq(Expr::value(task)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(&mut *tx)
-	.await?
-	.map(|row| agent_call_from_row(&row))
-	.transpose()
+	Ok(ScriptToolAgentCallRow::objects()
+		.filter(ScriptToolAgentCallRow::field_tenant().eq(tenant.to_owned()))
+		.filter(ScriptToolAgentCallRow::field_task_id().eq(task))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(framework)?
+		.pop()
+		.map(Into::into))
 }
 
 /// Refuses a Task whose caller no longer waits, and holds the link until this
@@ -1011,6 +1005,7 @@ pub(crate) async fn hold_wanted(
 		keys,
 		LockMode::Share,
 		behavior,
+		// orm-query-exception: `lock_order` adds the row lock to this query
 		Query::select()
 			.column(Alias::new("stopped_at"))
 			.from(Alias::new("script_tool_agent_calls"))
@@ -1039,6 +1034,7 @@ pub(crate) async fn stop_agent_calls(
 		return Ok(());
 	};
 	let wanted = || Expr::col("task_id").is_in(tasks.iter().copied().map(Expr::value));
+	// orm-query-exception: `lock_order` adds the row lock to this query
 	let links = Query::select()
 		.column(Alias::new("task_id"))
 		.from(Alias::new("script_tool_agent_calls"))
@@ -1125,31 +1121,29 @@ pub(crate) async fn waited_tasks(
 	tenant: &str,
 	invocation: Uuid,
 ) -> Result<Vec<Uuid>> {
-	let mut tasks: Vec<Uuid> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("task_id"))
-			.from(Alias::new("script_tool_agent_calls"))
-			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
-			.and_where(Expr::col("parent_invocation_id").eq(Expr::value(invocation)))
-			.and_where(Expr::col("detached").eq(Expr::value(false)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_all(&mut *tx)
-	.await?;
-	let commands: Vec<Uuid> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("task_id"))
-			.from(Alias::new("script_tool_invocations"))
-			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
-			.and_where(Expr::col("parent_invocation_id").eq(Expr::value(invocation)))
-			.and_where(Expr::col("status").eq(Expr::value(InvocationStatus::Running.as_str())))
-			.and_where(Expr::col("caller_kind").ne(Expr::value(AGENT_CALLER)))
-			.and_where(Expr::col("task_id").is_not_null())
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_all(&mut *tx)
-	.await?;
-	tasks.extend(commands);
+	let mut tasks: Vec<Uuid> = ScriptToolAgentCallRow::objects()
+		.filter(ScriptToolAgentCallRow::field_tenant().eq(tenant.to_owned()))
+		.filter(ScriptToolAgentCallRow::field_parent_invocation_id().eq(Some(invocation)))
+		.filter(ScriptToolAgentCallRow::field_detached().eq(false))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(framework)?
+		.into_iter()
+		.map(|call| call.task_id)
+		.collect();
+	let commands = ScriptToolInvocationRow::objects()
+		.filter(ScriptToolInvocationRow::field_tenant().eq(tenant.to_owned()))
+		.filter(ScriptToolInvocationRow::field_parent_invocation_id().eq(Some(invocation)))
+		.filter(ScriptToolInvocationRow::field_status().eq(InvocationStatus::Running.as_str()))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(framework)?;
+	tasks.extend(
+		commands
+			.into_iter()
+			.filter(|call| call.caller_kind != AGENT_CALLER)
+			.filter_map(|call| call.task_id),
+	);
 	tasks.sort_unstable();
 	Ok(tasks)
 }
@@ -1161,6 +1155,7 @@ pub(crate) async fn get_invocation(
 	id: Uuid,
 ) -> Result<Option<InvocationRecord>> {
 	native::query(
+		// orm-query-exception: one decoder also reads the rows `lock_order` locks
 		&Query::select()
 			.columns(INVOCATION_COLUMNS.map(Alias::new))
 			.from(Alias::new("script_tool_invocations"))
@@ -1356,6 +1351,7 @@ pub(crate) async fn append_log(
 		vec![LockKey::Uuid(id)],
 		LockMode::Update,
 		None,
+		// orm-query-exception: `lock_order` adds the row lock to this query
 		Query::select()
 			.columns(["logs", "status"].map(Alias::new))
 			.from(Alias::new("script_tool_invocations"))

@@ -23,7 +23,10 @@ use crate::{
 			repositories::{budgets as budget_repo, catalog_requests, nodes as node_repo},
 			services::{policies::PendingReviews, run_inputs::record_reads},
 		},
-		workspaces::repositories::{duties as duty_repo, kanban, reports},
+		workspaces::{
+			models::Task as TaskRecord,
+			repositories::{duties as duty_repo, kanban, reports},
+		},
 	},
 	authorization::{access::Access, identity::SubjectIdentity},
 	database::native,
@@ -57,7 +60,7 @@ use aidash_domain::{
 };
 use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
-use reinhardt::db::orm::execution::convert_values;
+use reinhardt::db::orm::{Model as _, execution::convert_values};
 use reinhardt::query::{
 	Alias, ColumnRef, Expr, ExprTrait, IntoValue, JoinType, OnConflict, Order,
 	PostgresQueryBuilder, Query, QueryStatementBuilder, TableRef,
@@ -873,40 +876,20 @@ pub async fn list_tasks(
 				}
 
 				let thread_ids: Vec<Uuid> = threads.keys().copied().collect();
-				let task_sql = Query::select()
-					.expr(Expr::cust("*"))
-					.from(Alias::new("tasks"))
-					.and_where(Expr::col("tenant").eq(tenant.clone()))
-					.and_where(
-						Expr::col("thread_id").is_in(thread_ids.iter().copied().map(Expr::value)),
-					)
-					.order_by(Alias::new("created_at"), Order::Desc)
-					.order_by(Alias::new("id"), Order::Asc)
-					.to_string(PostgresQueryBuilder);
-				let tasks: Vec<Task> = crate::database::query_as(&task_sql)
-					.fetch_all(&mut **access.tx)
-					.await?;
-
+				let records = TaskRecord::objects()
+					.filter(TaskRecord::field_tenant().eq(tenant.clone()))
+					.filter(TaskRecord::field_thread_id().is_in(thread_ids))
+					.order_by(&["-created_at", "id"])
+					.all_with_executor(&mut **access.tx)
+					.await
+					.map_err(framework)?;
 				let mut verdicts: BTreeMap<Uuid, Vec<VerdictRecord>> = BTreeMap::new();
-				for row in native::query(
-					&Query::select()
-						.columns(["id", "goal_verdicts"].map(Alias::new))
-						.from(Alias::new("tasks"))
-						.and_where(Expr::col("tenant").eq(tenant.clone()))
-						.and_where(
-							Expr::col("thread_id")
-								.is_in(thread_ids.iter().copied().map(Expr::value)),
-						)
-						.and_where(Expr::col("goal_verdicts").is_not_null())
-						.to_string(PostgresQueryBuilder),
-				)
-				.fetch_all(&mut **access.tx)
-				.await?
-				{
-					verdicts.insert(
-						row.try_get("id")?,
-						serde_json::from_value(row.try_get("goal_verdicts")?)?,
-					);
+				let mut tasks = Vec::with_capacity(records.len());
+				for mut record in records {
+					if let Some(stored) = record.goal_verdicts.take() {
+						verdicts.insert(record.id, serde_json::from_value(stored.0)?);
+					}
+					tasks.push(Task::from(record));
 				}
 
 				// Identify the latest root task per Card Thread so only that row gets `kanbanColumn`.
