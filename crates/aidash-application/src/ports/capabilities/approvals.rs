@@ -257,7 +257,9 @@ pub trait ApprovalScope: Send {
 		_thread: Uuid,
 		_assignments: &[aidash_domain::tool::conductor::PersonAssignment],
 	) -> Result<bool> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	/// The person confirmed this exact revision and document when sending a Graph View edit.
 	async fn confirmed_team_edit(&mut self, _run: &RunMetadata, _input: &Value) -> Result<bool> {
