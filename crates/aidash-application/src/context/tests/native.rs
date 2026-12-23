@@ -962,3 +962,61 @@ fn equal_windows_recover_one_result_after_the_summary_without_limiting_output() 
 		Ok(Compaction::Fits)
 	));
 }
+
+#[test]
+fn compaction_bounds_the_observations_of_a_pinned_run() {
+	use aidash_domain::projection::rollout::{Features, Pin};
+	// Arrange: a pinned Run whose observations exceed their budget. The last
+	// one has not reached an inference yet.
+	let mut context = turns(1);
+	context.cache_pin = Some(Pin {
+		features: Features {
+			rendering: true,
+			..Default::default()
+		},
+		task_state: false,
+		salt_version: 1,
+	});
+	let observe = |context: &mut Context, seq: i64| {
+		crate::execution::record_media_observation(context, &"o".repeat(2000), Some(seq), 512);
+	};
+	for seq in 1..=20 {
+		observe(&mut context, seq);
+	}
+	context.journal.inferred_through = context.journal.head;
+	observe(&mut context, 21);
+	let observed = |context: &Context| -> Vec<i64> {
+		context
+			.events()
+			.filter_map(|event| match event {
+				ContextEvent::ModelMediaObservation { through_seq, .. } => *through_seq,
+				_ => None,
+			})
+			.collect()
+	};
+	assert_eq!(observed(&context).len(), 21);
+	let pinned = json!({});
+	let policy = policy::Effective::of(None);
+	let size = budget(usize::MAX)
+		.request(&context, &pinned)
+		.projection_bytes();
+	let limited = budget(size - 1);
+	let fitting = Fitting {
+		budget: &limited,
+		pinned: &pinned,
+		policy: &policy,
+	};
+	let rewrites = context.prefix_rewrites();
+	// Act
+	let Compaction::Offloaded {
+		context: compacted, ..
+	} = compact(&context, &fitting, 8192, 1).unwrap()
+	else {
+		panic!("the observations can be trimmed")
+	};
+	// Assert: only the newest observation stays and the rewrite is declared.
+	assert_eq!(observed(&compacted), [21]);
+	assert_eq!(compacted.prefix_rewrites(), rewrites + 1);
+	assert!(compacted.offloaded.is_some());
+	assert!(fitting.fits(&compacted));
+}

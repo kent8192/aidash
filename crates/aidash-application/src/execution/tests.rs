@@ -126,7 +126,6 @@ fn durable_media_observations_keep_recent_text_within_the_request_budget() {
 }
 
 #[test]
-
 fn pinned_native_media_observations_preserve_history_prefix_without_eviction() {
 	use aidash_domain::projection::{
 		ProjectionVersion,
@@ -139,6 +138,7 @@ fn pinned_native_media_observations_preserve_history_prefix_without_eviction() {
 				rendering: true,
 				..Default::default()
 			},
+			task_state: false,
 			salt_version: 1,
 		}),
 		..Default::default()
