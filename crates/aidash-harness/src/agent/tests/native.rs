@@ -1413,3 +1413,239 @@ async fn summary_respects_the_thread_of_a_message_read(
 	assert!(!dependencies.message_ids.contains(&message));
 	assert!(!dependencies.tool_call_ids.contains(&call));
 }
+
+#[rstest]
+#[case::pinned_rendering(ProjectionVersion::NativeV5, Some(aidash_domain::projection::rollout::Features {
+	rendering: true,
+	..Default::default()
+}))]
+#[case::legacy_unpinned(ProjectionVersion::NativeV4, None)]
+#[case::pinned_without_rendering(ProjectionVersion::NativeV4, Some(aidash_domain::projection::rollout::Features {
+	tool_results: true,
+	..Default::default()
+}))]
+#[tokio::test]
+async fn message_summarized_preserves_history_prefix_when_cache_rendering_is_pinned(
+	mut fixture: Fixture,
+	#[case] revision: ProjectionVersion,
+	#[case] features: Option<aidash_domain::projection::rollout::Features>,
+) {
+	use aidash_domain::projection::rollout::Pin;
+	let rendering = features.is_some_and(|f| f.rendering);
+	let id_185 = Uuid::from_u128(0x185);
+	let id_186 = Uuid::from_u128(0x186);
+	let key_185 = format!(
+		"{}{id_185}",
+		aidash_domain::run_input::CHANNEL_MESSAGE_PREFIX
+	);
+	let key_186 = format!(
+		"{}{id_186}",
+		aidash_domain::run_input::CHANNEL_MESSAGE_PREFIX
+	);
+	let content_186 = "Please inspect the three attached Markdown files.";
+	let total_chars = content_186.chars().count();
+	let thread_id = fixture.run.thread_id;
+	let created_at = fixture.run.updated_at;
+	{
+		let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+		state.tools = default_tools();
+		state.human_media_pending = false;
+		state.inputs = Mutex::new(vec![
+			RunInput {
+				seq: 185,
+				sender: "human".into(),
+				content: "Already summarized input 185.".into(),
+				idempotency_key: key_185.clone(),
+				message_id: Some(id_185),
+				reference_only: false,
+				is_data: false,
+			},
+			RunInput {
+				seq: 186,
+				sender: "human".into(),
+				content: content_186.into(),
+				idempotency_key: key_186.clone(),
+				message_id: Some(id_186),
+				reference_only: false,
+				is_data: false,
+			},
+		]);
+		state.messages = vec![
+			Message {
+				causing_event: None,
+				dedup_key: None,
+				trace_id: None,
+				completion: None,
+				id: id_185,
+				thread_id,
+				sender: "human".into(),
+				content: "Already summarized input 185.".into(),
+				idempotency_key: Some(key_185),
+				created_at,
+				run_id: None,
+			},
+			Message {
+				causing_event: None,
+				dedup_key: None,
+				trace_id: None,
+				completion: None,
+				id: id_186,
+				thread_id,
+				sender: "human".into(),
+				content: content_186.into(),
+				idempotency_key: Some(key_186),
+				created_at,
+				run_id: None,
+			},
+		];
+	}
+	fixture.run.context.native_revision = revision;
+	fixture.run.context.cache_pin = features.map(|features| Pin {
+		features,
+		task_state: false,
+		salt_version: 1,
+	});
+	fixture.run.context.run_message_summary = "Summary of inputs through 185.".into();
+	fixture.run.context.run_message_summary_seq = 185;
+	fixture.run.observed_input_seq = 185;
+	// A prior thread_read already read id_186 in history before catch-up commits.
+	fixture.run.context.push(turn(1, "", &["read-186"]));
+	fixture.run.context.push(result(
+		"read-186",
+		"thread_read",
+		json!({"kind":"message","id":id_186}),
+		json!({
+			"kind":"message",
+			"id":id_186,
+			"encoding":"json",
+			"content":content_186,
+			"offset":0,
+			"total_chars":total_chars,
+			"next_offset":Value::Null,
+			"budget_limited":false
+		}),
+	));
+	fixture.run.context.journal.head = fixture.run.context.history.last().unwrap().seq;
+	fixture.run.context.journal.inferred_through = fixture.run.context.journal.head;
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+
+	// Act 1: catch-up Thinking step sends the prior thread_read inside native.history.
+	advance_sources(&mut fixture).await.unwrap();
+	let request_0 = fixture.backend.0.requests.lock().unwrap()[0].clone();
+	let native_0 = native_context(&request_0).clone();
+	let history_before = fixture.run.context.history.clone();
+	let history_bytes_before = serde_json::to_vec(&history_before).unwrap();
+	assert!(fixture.run.context.offloaded.is_none());
+
+	let tool = fixture.run.state.tool_mut().unwrap();
+	assert!(tool.run_message_catchup);
+	assert_eq!(tool.run_message_summary_end_seq, 186);
+	assert_eq!(tool.required_run_message_reads, vec![id_186]);
+	tool.references_read_at_inference = true;
+	tool.response.text = "Summary through 186 including Markdown attachments.".into();
+	let coverage = aidash_domain::context::MessageReadCoverage {
+		total_chars,
+		ranges: vec![[0, total_chars]],
+	};
+	fixture
+		.run
+		.context
+		.message_read_coverage
+		.insert(id_186, coverage.clone());
+	fixture
+		.run
+		.context
+		.message_inference_coverage
+		.insert(id_186, coverage);
+
+	// Act 2: commit execution.message_summarized.
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(
+		fixture.backend.events().last().unwrap(),
+		"execution.message_summarized"
+	);
+	assert_eq!(fixture.run.context.run_message_summary_seq, 186);
+	assert_eq!(fixture.run.context.prefix_rewrites(), 0);
+	assert!(
+		!fixture
+			.run
+			.context
+			.message_read_coverage
+			.contains_key(&id_186)
+	);
+	assert!(
+		!fixture
+			.run
+			.context
+			.message_inference_coverage
+			.contains_key(&id_186)
+	);
+	let tool_result = fixture
+		.run
+		.context
+		.history
+		.iter()
+		.find_map(|entry| match &entry.event {
+			ContextEvent::Tool { call, result, .. } if call.id == "read-186" => Some(result),
+			_ => None,
+		})
+		.expect("prior thread_read entry must remain in history");
+	if rendering {
+		assert_eq!(
+			serde_json::to_vec(&fixture.run.context.history).unwrap(),
+			history_bytes_before,
+			"execution.message_summarized mutated context.history in-place with cache rendering pinned"
+		);
+		assert!(
+			!aidash_application::context::offload::is_marker(tool_result),
+			"prior thread_read must not be offloaded outside compaction when rendering is pinned"
+		);
+		assert!(
+			fixture.run.context.offloaded.is_none(),
+			"context.offloaded must not flip outside compaction when rendering is pinned"
+		);
+	} else {
+		assert!(
+			aidash_application::context::offload::is_marker(tool_result),
+			"legacy non-rendering path must still offload summarized thread_read results"
+		);
+		assert!(
+			fixture.run.context.offloaded.is_some(),
+			"legacy non-rendering path must mark context.offloaded"
+		);
+	}
+
+	// Act 3: the following normal turn observes seq 186 and carries the new summary.
+	advance_sources(&mut fixture).await.unwrap();
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	assert_eq!(requests.len(), 2);
+	let request_1 = &requests[1];
+	let native_1 = native_context(request_1);
+	let summary = serde_json::to_value(
+		native_1
+			.run_message_summary
+			.as_ref()
+			.expect("trailing run_message_summary"),
+	)
+	.unwrap();
+	assert_eq!(summary["data"]["revision"], json!(186));
+	assert_eq!(
+		summary["data"]["content"],
+		json!("Summary through 186 including Markdown attachments.")
+	);
+	assert!(summary["order"].is_object());
+	if rendering {
+		assert_eq!(request_1.instructions, request_0.instructions);
+		assert_eq!(request_1.tools, request_0.tools);
+		assert_eq!(native_1.attachments, native_0.attachments);
+		assert!(
+			native_1.history.starts_with(&native_0.history),
+			"native.history prefix changed across execution.message_summarized"
+		);
+		assert_eq!(
+			serde_json::to_vec(&native_1.history[..native_0.history.len()]).unwrap(),
+			serde_json::to_vec(&native_0.history).unwrap(),
+			"serialized native.history prefix bytes changed across execution.message_summarized"
+		);
+	}
+}

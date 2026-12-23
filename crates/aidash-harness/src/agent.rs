@@ -4206,15 +4206,18 @@ connection: None,
 					}
 					context.run_message_summary = summary;
 					context.run_message_summary_seq = run.state.tool()?.run_message_summary_end_seq;
-					let summarized_ids = required_reads
-						.iter()
-						.copied()
-						.collect::<std::collections::BTreeSet<_>>();
-					let summarized = |event: &ContextEvent| {
-						declared_message_read_range(&tools, event)
-							.is_some_and(|(id, _, _, _)| summarized_ids.contains(&id))
-					};
-					{
+					// ADR 0203: pinned Native prefix rendering keeps history append-only
+					// outside compaction; trailing message_order already supersedes older
+					// thread_read results through run_message_summary_seq.
+					if !context.cache_features().rendering {
+						let summarized_ids = required_reads
+							.iter()
+							.copied()
+							.collect::<std::collections::BTreeSet<_>>();
+						let summarized = |event: &ContextEvent| {
+							declared_message_read_range(&tools, event)
+								.is_some_and(|(id, _, _, _)| summarized_ids.contains(&id))
+						};
 						// A Model Turn keeps every call it ran (ADR 0015).
 						let mut offloaded = false;
 						for entry in &mut context.history {
