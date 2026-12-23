@@ -1762,3 +1762,11 @@ a Tenant's purge, for a Store outside the database.
 `identity/0191_identity_restorations` records a restoration of an External
 Identity before the common authentication service is asked for it, so that one
 whose administrator lost the grant meanwhile is withdrawn (ADR 0234).
+
+`workspaces/0156_queue_limit_tombstones` (after
+`workspaces/0155_deliverable_lineage_taint`) adds `cleared` to
+`thread_queue_limits` (#1768). Clearing a cap keeps its row and raises its
+revision, so a browser that still shows the older cap cannot write over it.
+Reversal deletes the cleared rows before it drops the column, because the older
+schema reads every row as a cap in force. That step is raw SQL: the table forces
+row security, and Reinhardt has no typed operation that opens Deployment Scope.

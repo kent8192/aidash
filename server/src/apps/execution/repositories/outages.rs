@@ -302,7 +302,12 @@ impl Gate {
 						return Err(self.wait(
 							&open.reason,
 							since,
-							eligible.min(now + Duration::seconds(30)),
+							// The representative's own retry is the next real event for it.
+							if open.representative == self.run {
+								eligible
+							} else {
+								eligible.min(now + Duration::seconds(30))
+							},
 							open.asked.as_deref(),
 						));
 					}
@@ -804,7 +809,67 @@ pub(crate) struct RunProvider {
 	pub inner: Arc<dyn ModelProvider>,
 }
 
+/// A gate ticket until its call has settled it. Dropping it, on cancellation or
+/// an error before the call, gives the lease back from a task that outlives the
+/// caller, so no later probe waits for the lease to expire (#1707).
+struct HeldTicket {
+	gate: Gate,
+	ticket: Option<Ticket>,
+	releases: std::sync::Arc<tokio::sync::Mutex<aidash_application::task_group::DrainSupervisor>>,
+}
+
+impl HeldTicket {
+	fn ticket(&self) -> Ticket {
+		self.ticket.expect("an unsettled gate ticket")
+	}
+
+	/// The gate has recorded how the call ended.
+	fn settled(mut self) {
+		self.ticket = None;
+	}
+}
+
+impl Drop for HeldTicket {
+	fn drop(&mut self) {
+		let Some(ticket) = self.ticket.take() else {
+			return;
+		};
+		if ticket.lease.is_none() || tokio::runtime::Handle::try_current().is_err() {
+			return;
+		}
+		let gate = self.gate.clone();
+		// A refusal means the node is stopping; the lease then expires by itself.
+		let _ = crate::database::provider_io::spawn_detached_root_under(
+			self.releases.clone(),
+			move |outside| Box::pin(async move { gate.yield_retry(outside, ticket).await }),
+		);
+	}
+}
+
 impl RunProvider {
+	/// Pass the shared gate, or report the wait it asks for.
+	async fn enter(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> aidash_application::Result<HeldTicket> {
+		let gate = self.gate(outside).await?;
+		let deadline = Duration::seconds(self.config.request_timeout()?.as_secs() as i64);
+		// The gate can report the very same wait after a physical request.
+		// Only a denial here proves there was no dispatch to count.
+		let ticket = gate
+			.admit_with(outside, deadline, |wait| {
+				aidash_application::Error::Port(Box::new(
+					aidash_application::recovery::ProviderAdmissionWait(wait),
+				))
+			})
+			.await?;
+		Ok(HeldTicket {
+			gate,
+			ticket: Some(ticket),
+			releases: self.store.run_drains.service_slot("outage_gate_release"),
+		})
+	}
+
 	/// Record the Throttle on the Run's pending Inference Attempt and say whether
 	/// the Run belongs to a Work Queue item's Task tree.
 	async fn note_throttle(
@@ -897,6 +962,15 @@ impl ModelProvider for RunProvider {
 			.await
 	}
 
+	async fn admit(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		retry: &mut aidash_application::model_calls::PlanRetry,
+	) -> aidash_application::Result<()> {
+		retry.hold_permit(self.enter(outside).await?);
+		Ok(())
+	}
+
 	async fn infer_attempt(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
@@ -905,17 +979,11 @@ impl ModelProvider for RunProvider {
 		retry: &mut aidash_application::model_calls::PlanRetry,
 	) -> aidash_application::Result<ModelResponse> {
 		use aidash_application::Error;
-		let gate = self.gate(outside).await?;
-		let deadline = Duration::seconds(self.config.request_timeout()?.as_secs() as i64);
-		// The gate can report the very same wait after a physical request.
-		// Only a denial here proves there was no dispatch to count.
-		let ticket = gate
-			.admit_with(outside, deadline, |wait| {
-				Error::Port(Box::new(
-					aidash_application::recovery::ProviderAdmissionWait(wait),
-				))
-			})
-			.await?;
+		let held = match retry.take_permit::<HeldTicket>() {
+			Some(held) => held,
+			None => self.enter(outside).await?,
+		};
+		let (gate, ticket) = (&held.gate, held.ticket());
 		let result = self
 			.inner
 			.infer_attempt(outside, request, progress, retry)
@@ -978,14 +1046,19 @@ impl ModelProvider for RunProvider {
 			_ => None,
 		};
 		if let Some((reason, minimum)) = failure {
-			if let Some(wait) = gate.failed(outside, ticket, reason, minimum).await? {
+			let wait = gate.failed(outside, ticket, reason, minimum).await?;
+			held.settled();
+			if let Some(wait) = wait {
 				return Err(Error::Port(Box::new(wait)));
 			}
-		} else if result.is_ok() {
+			return result;
+		}
+		if result.is_ok() {
 			gate.answered(outside, ticket).await;
 		} else {
 			gate.yield_retry(outside, ticket).await;
 		}
+		held.settled();
 		result
 	}
 }

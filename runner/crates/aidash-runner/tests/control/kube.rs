@@ -87,6 +87,8 @@ pub struct Cluster {
 	/// The connection to the helper breaks after this many bytes.
 	pub break_copy: Arc<Mutex<Option<usize>>>,
 	pub hold_document: Arc<Mutex<Option<Arc<Hold>>>>,
+	/// How the next document programs end instead of succeeding.
+	pub document_failure: Arc<Mutex<Option<fn() -> Execution>>>,
 	pub hold_journal: Arc<Mutex<Option<Arc<Hold>>>>,
 	pub interactive_permission: Arc<AtomicBool>,
 	pub received_permission_answers: Arc<Mutex<Vec<String>>>,
@@ -667,6 +669,10 @@ impl KubeTransport for Cluster {
 			if let Some(hold) = hold {
 				hold.pass().await;
 			}
+			let failure = *self.document_failure.lock().unwrap();
+			if let Some(failure) = failure {
+				return failure();
+			}
 			json!({"state":"ready","units":1,"output":"extracted.txt"})
 		} else if cmd.contains("image-status") {
 			pass(&self.image_status).await;
@@ -867,7 +873,7 @@ impl KubeTransport for Cluster {
 fn storage_class(claim: &PersistentVolumeClaim) -> Option<&str> {
 	claim.spec.as_ref()?.storage_class_name.as_deref()
 }
-fn failed() -> Execution {
+pub fn failed() -> Execution {
 	Execution {
 		stdout: Output::default(),
 		stderr: Output::default(),

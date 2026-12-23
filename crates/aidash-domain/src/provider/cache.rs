@@ -234,6 +234,9 @@ pub struct Snapshot {
 	pub summary_bytes: u64,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub window: Option<HistoryWindow>,
+	/// Whether this request ran under ADR 0211 isolated Independent Reading.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub isolated_reading: bool,
 	pub compactions: u64,
 	#[serde(default, skip_serializing_if = "is_zero_u64")]
 	pub authorization_rewrites: u64,
@@ -731,6 +734,7 @@ mod tests {
 					messages: u64::MAX,
 					attachments: u64::MAX,
 				}),
+				isolated_reading: true,
 				compactions: u64::MAX,
 				authorization_rewrites: u64::MAX,
 				generation: u64::MAX,
@@ -778,10 +782,15 @@ mod tests {
 			.as_object_mut()
 			.unwrap()
 			.remove("authorization_rewrites");
+		legacy["snapshot"]
+			.as_object_mut()
+			.unwrap()
+			.remove("isolated_reading");
 		legacy["snapshot"]["history"]["digest"] = serde_json::json!(digest);
 		let restored = serde_json::from_value::<Diagnostic>(legacy.clone()).unwrap();
 		assert!(restored.snapshot.media.is_none());
 		assert_eq!(restored.snapshot.authorization_rewrites, 0);
+		assert!(!restored.snapshot.isolated_reading);
 		assert_eq!(restored.snapshot.history, diagnostic.snapshot.history);
 		for invalid in ["AQI=", "invalid", &"A".repeat(44)] {
 			legacy["snapshot"]["history"]["digest"] = serde_json::json!(invalid);

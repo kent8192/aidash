@@ -61,6 +61,7 @@ pub(super) async fn prepare(
 		probe.authorization_rewrites = run.context.authorization_rewrites;
 		probe.generation = u64::from(run.context.exposure.head_generation);
 		probe.fallback = run.context.exposure.fallback;
+		probe.isolated_reading = run.context.is_independent_reading();
 	}
 	Some(probe)
 }

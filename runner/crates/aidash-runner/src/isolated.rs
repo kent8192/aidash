@@ -4,7 +4,7 @@
 //! and receipt/ACK contract established by D3/D4 (#1944, #1168, #2054, #2057).
 use crate::{
 	Controller, IsolatedControl, Reply, absent,
-	admission::Profile,
+	admission::{DocumentFailure, Profile},
 	bad, changed, conflict,
 	journal::{mkdir, read, save},
 	refusal,
@@ -804,7 +804,14 @@ impl Controller {
 
 		let outcome = match self.ephemeral(op, work).await {
 			Ok(value) => Some(value),
-			Err(_) => {
+			Err(failure) => {
+				let error = match failure.downcast_ref::<DocumentFailure>() {
+					Some(cause) => json!({"code": cause.code, "message": cause.message}),
+					None => json!({
+						"code": "SANDBOX_FAILED",
+						"message": "The isolated sandbox did not complete the operation",
+					}),
+				};
 				let retired = self.retire_isolated(op).await.is_ok();
 				if retired {
 					Some(json!({
@@ -814,7 +821,7 @@ impl Controller {
 						"writer_frozen": false,
 						"termination_confirmed": true,
 						"files": [],
-						"error": "isolated execution failed",
+						"error": error,
 					}))
 				} else {
 					None

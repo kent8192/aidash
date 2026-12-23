@@ -8292,7 +8292,9 @@ impl Store {
 				aidash_domain::intervention::Kind::SemanticRecovery,
 				aidash_domain::run_state::RunEventKind::SemanticBlocked,
 			),
-			Some(json!({"semantic_reason":reason})),
+			// A terminal semantic pause supersedes the pending automatic
+			// retry, including a retry after a lost Home reply.
+			Some(json!({"semantic_reason":reason,"retry":null})),
 			None,
 		)
 		.await
