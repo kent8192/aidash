@@ -70,6 +70,8 @@ pub enum OutsideRefusal {
 	},
 	ResponseTooLarge,
 	StdioNotApproved,
+	/// The `mcp_stdio` group was called as a tool.
+	StdioGroupNotCallable,
 	/// The server no longer offers the tool as the Run pinned it.
 	CapabilityChanged {
 		tool: String,
@@ -353,6 +355,13 @@ impl Explain for OutsideRefusal {
 					"The Tenant does not approve the mcp_stdio group, so the call was not sent."
 				),
 				MaySucceed,
+			),
+			Self::StdioGroupNotCallable => Explanation::new(
+				agent_code!("mcp_stdio_group_not_callable"),
+				statement!(
+					"mcp_stdio only carries the Tenant's approval and has no call of its own. Each stdio server's tools are called by their own names."
+				),
+				FailsAgain,
 			),
 			Self::CapabilityChanged { tool } => quoting(
 				Explanation::new(

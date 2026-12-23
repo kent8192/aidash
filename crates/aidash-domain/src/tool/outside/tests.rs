@@ -101,6 +101,11 @@ fn words() -> String {
 	"mcp_stdio_not_approved",
 	"The Tenant does not approve the mcp_stdio group, so the call was not sent."
 )]
+#[case(
+	OutsideRefusal::StdioGroupNotCallable,
+	"mcp_stdio_group_not_callable",
+	"mcp_stdio only carries the Tenant's approval and has no call of its own. Each stdio server's tools are called by their own names."
+)]
 #[case(OutsideRefusal::CapabilityChanged { tool: words() }, "mcp_capability_changed",
 	"The MCP server no longer offers this tool as the Run pinned it, so it was not called.")]
 #[case(OutsideRefusal::StdioRequestInvalid { words: words() }, "mcp_request_invalid",
