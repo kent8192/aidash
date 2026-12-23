@@ -1883,7 +1883,7 @@ async fn a_retried_patch_names_the_volume_it_was_sent_to() {
 #[tokio::test]
 async fn an_unanswerable_patch_is_returned_to_the_agent(
 	#[case] code: &'static str,
-	#[case] expected: Result<PodEnd, PodFault>,
+	#[case] expected: std::result::Result<PodEnd, PodFault>,
 ) {
 	let runtime = Arc::new(Runtime::default());
 	*runtime.patch_refusal.lock().unwrap() = Some(code);

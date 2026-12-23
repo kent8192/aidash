@@ -266,7 +266,7 @@ async fn dispatch(
 		principal: &principal,
 	};
 	let ran = request.execute(outside, &metadata, &claims).await;
-	let output = with_run_access(outside, &f, actor, id, async |access, run| {
+	with_run_access(outside, &f, actor, id, async |access, run| {
 		if access.snapshot.revision != policy_revision {
 			return Err(
 				aidash_application::capabilities::files::scratch_policy_changed(run.id, name)
@@ -278,20 +278,20 @@ async fn dispatch(
 		}
 		let mut scope = crate::bootstrap::file_scope(Some(&f.store), access, Some(&run));
 		let output = ran?.settle(&mut scope, &run.metadata(), name, &key).await?;
+		answer_person(&output)?;
 		service::envelope(output)
 	})
-	.await?;
-	answer_person(output)
+	.await
 }
 
 /// A person's client keeps its idempotency key only after an error. A call whose receipt
 /// says it did not succeed is therefore answered with the status and sentence of that
 /// receipt's `error`, so the same patch can be asked for again (#2188).
-fn answer_person(output: Envelope) -> Result<Envelope> {
+fn answer_person(output: &aidash_domain::capabilities::files::Envelope) -> Result<()> {
 	let Ok(ReceiptRefusal::Pod(PodCause::Ended(end))) =
 		serde_json::from_value(output.result["refusal"].clone())
 	else {
-		return Ok(output);
+		return Ok(());
 	};
 	Err(match end.kind() {
 		FaultKind::Invalid => Error::Invalid(end.sentence()),
