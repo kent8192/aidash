@@ -197,7 +197,7 @@
               "pattern": "^/[A-Za-z0-9_./-]+$"
             },
             "guardState": {
-              "description": "Node-local guard state directory. Empty derives a release-specific path.",
+              "description": "Node-local guard state directory. Empty derives a namespace-and-release-specific path.",
               "type": "string",
               "pattern": "^(/[A-Za-z0-9_./-]+)?$"
             },

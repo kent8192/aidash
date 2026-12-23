@@ -335,11 +335,21 @@ impl Lifecycle {
 			tenant: "acme".into(),
 			subject: "alice".into(),
 		};
-		let mut scope = service.repository.begin(&owner).await.unwrap();
-		let mut row = scope.list().await.unwrap().pop().unwrap();
+		let mut row = service
+			.repository
+			.list(&owner)
+			.await
+			.unwrap()
+			.pop()
+			.unwrap();
+		let expected = row.revision;
 		row.access_expires_at = Some(chrono::Utc::now() - chrono::Duration::seconds(120));
-		scope.save(&row).await.unwrap();
-		scope.commit().await.unwrap();
+		row.revision += 1;
+		service
+			.repository
+			.save_if_revision(&owner, expected, &row)
+			.await
+			.unwrap();
 	}
 
 	async fn table_text(&self, table: &str) -> String {

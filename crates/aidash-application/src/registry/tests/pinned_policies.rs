@@ -127,24 +127,19 @@ async fn replaying_a_source_stored_without_its_policies_is_idempotent(
 	assert_eq!(scope.entries["source@1.0.0"], stored);
 }
 
-/// A Marketplace copy has no stored counterpart, so it takes every default, and
-/// the Model it was bound to decides its caching.
+/// A Marketplace copy has no stored counterpart, so it takes every default. Its
+/// caching is decided per Run, so it names nothing about that (ADR 0115).
 #[test]
 fn a_new_copy_of_an_agent_takes_every_default() {
-	let model = definition(
-		"installed-model",
-		"model",
-		json!({"provider":"openrouter","provider_credential":"openrouter","model_id":"anthropic/claude-haiku-5.5","endpoint":"https://openrouter.ai/api/v1","context_window":200_000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{},"cache_mode":"explicit"}),
-	);
 	let mut agent = definition(
 		"agent",
 		"agent",
 		json!({"model":{"id":"model","version":"1.0.0"},"instructions":"execute"}),
 	);
-	apply_new_definition_defaults(&mut agent, Some(&model));
+	apply_new_definition_defaults(&mut agent);
 	assert_eq!(agent.config["projection_version"], json!("native"));
 	assert_eq!(agent.config["harness_contract"], json!("structured@4"));
-	assert_eq!(agent.config["prompt_cache"], json!("explicit"));
+	assert_eq!(agent.config.get("prompt_cache"), None);
 }
 
 /// `null` means the policy is omitted, so it is pinned like an absent one.

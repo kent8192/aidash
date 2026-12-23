@@ -1,31 +1,125 @@
 use super::*;
 use std::collections::BTreeMap;
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::sync::Mutex;
 
 #[derive(Clone, Default)]
 struct Data {
 	rows: BTreeMap<Uuid, TenantSecret>,
 	/// The next save is refused, as when its author lost the authority.
 	refuse_save: bool,
+	/// Another worker took the claim over: the current holder's reads fail.
+	claim_lost: bool,
 	events: Vec<(String, i64)>,
 }
 #[derive(Clone, Default)]
 struct Repo(Arc<Mutex<Data>>);
-struct Lease {
-	guard: OwnedMutexGuard<Data>,
-	data: Data,
-	tenant: String,
-}
 #[async_trait]
 impl Repository for Repo {
-	async fn begin(&self, tenant: &str) -> Result<Box<dyn Scope>> {
-		let guard = self.0.clone().lock_owned().await;
-		let data = guard.clone();
-		Ok(Box::new(Lease {
-			guard,
-			data,
-			tenant: tenant.into(),
+	async fn named(&self, tenant: &str, name: &str) -> Result<Option<TenantSecret>> {
+		Ok(self
+			.0
+			.lock()
+			.await
+			.rows
+			.values()
+			.find(|r| {
+				r.tenant == tenant
+					&& r.name == name
+					&& r.owner.is_none()
+					&& r.state != State::Deleted
+			})
+			.cloned())
+	}
+	async fn by_id(&self, _tenant: &str, id: Uuid) -> Result<Option<TenantSecret>> {
+		Ok(self.0.lock().await.rows.get(&id).cloned())
+	}
+	async fn list(&self, tenant: &str) -> Result<Vec<TenantSecret>> {
+		Ok(self
+			.0
+			.lock()
+			.await
+			.rows
+			.values()
+			.filter(|r| r.tenant == tenant && r.state != State::Deleted)
+			.cloned()
+			.collect())
+	}
+	async fn acquire_claim(&self, _tenant: &str, _lease_seconds: i64) -> Result<ClaimOutcome> {
+		Ok(ClaimOutcome::Acquired(Claim {
+			owner_token: Uuid::new_v4(),
+			generation: 1,
 		}))
+	}
+	async fn release_claim(&self, _tenant: &str, _claim: Claim) -> Result<()> {
+		Ok(())
+	}
+	async fn owned_fenced(
+		&self,
+		tenant: &str,
+		_claim: Claim,
+		owner: Option<&str>,
+		name: &str,
+	) -> Result<Option<TenantSecret>> {
+		self.owned(tenant, owner, name).await
+	}
+	async fn by_id_fenced(
+		&self,
+		tenant: &str,
+		_claim: Claim,
+		id: Uuid,
+	) -> Result<Option<TenantSecret>> {
+		if self.0.lock().await.claim_lost {
+			return Err(Error::Conflict("claim lost".into()));
+		}
+		self.by_id(tenant, id).await
+	}
+	async fn insert_fenced(
+		&self,
+		tenant: &str,
+		_claim: Claim,
+		max_per_tenant: usize,
+		value: &TenantSecret,
+	) -> Result<()> {
+		let mut data = self.0.lock().await;
+		let count = data
+			.rows
+			.values()
+			.filter(|r| r.tenant == tenant && r.state != State::Deleted)
+			.count();
+		if count >= max_per_tenant {
+			return Err(Error::Conflict("Tenant Secret quota reached".into()));
+		}
+		data.rows.insert(value.id, value.clone());
+		Ok(())
+	}
+	async fn save_fenced(
+		&self,
+		_tenant: &str,
+		_claim: Claim,
+		expected_revision: i64,
+		value: &TenantSecret,
+		event: &str,
+		_actor: &str,
+		_setting_request: Option<(Uuid, &str)>,
+	) -> Result<()> {
+		let mut data = self.0.lock().await;
+		if std::mem::take(&mut data.refuse_save) {
+			return Err(Error::Forbidden);
+		}
+		let existing = data
+			.rows
+			.get(&value.id)
+			.ok_or_else(|| Error::NotFound("Tenant Secret".into()))?;
+		if existing.revision != expected_revision {
+			return Err(Error::Conflict("stale Tenant Secret revision".into()));
+		}
+		data.rows.insert(value.id, value.clone());
+		data.events.push((event.into(), value.revision));
+		Ok(())
+	}
+	async fn remove_fenced(&self, _tenant: &str, _claim: Claim, id: Uuid) -> Result<()> {
+		self.0.lock().await.rows.remove(&id);
+		Ok(())
 	}
 	async fn reconciliation_candidates(
 		&self,
@@ -58,63 +152,15 @@ impl Repository for Repo {
 			.collect())
 	}
 }
-#[async_trait]
-impl Scope for Lease {
-	async fn named(&mut self, name: &str) -> Result<Option<TenantSecret>> {
-		Ok(self
-			.data
-			.rows
-			.values()
-			.find(|r| {
-				r.tenant == self.tenant
-					&& r.name == name
-					&& r.owner.is_none()
-					&& r.state != State::Deleted
-			})
-			.cloned())
-	}
-	async fn by_id(&mut self, id: Uuid) -> Result<Option<TenantSecret>> {
-		Ok(self.data.rows.get(&id).cloned())
-	}
-	async fn list(&mut self) -> Result<Vec<TenantSecret>> {
-		Ok(self
-			.data
-			.rows
-			.values()
-			.filter(|r| r.tenant == self.tenant && r.state != State::Deleted)
-			.cloned()
-			.collect())
-	}
-	async fn count(&mut self) -> Result<usize> {
-		Ok(self.list().await?.len())
-	}
-	async fn insert(&mut self, value: &TenantSecret) -> Result<()> {
-		self.data.rows.insert(value.id, value.clone());
-		Ok(())
-	}
-	async fn save(&mut self, value: &TenantSecret, event: &str, _: &str) -> Result<()> {
-		if std::mem::take(&mut self.guard.refuse_save) {
-			return Err(Error::Forbidden);
-		}
-		self.data.rows.insert(value.id, value.clone());
-		self.data.events.push((event.into(), value.revision));
-		Ok(())
-	}
-	async fn remove(&mut self, id: Uuid) -> Result<()> {
-		self.data.rows.remove(&id);
-		Ok(())
-	}
-	async fn commit(mut self: Box<Self>) -> Result<()> {
-		*self.guard = self.data.clone();
-		Ok(())
-	}
-}
 
 type SecretVersions = BTreeMap<String, BTreeMap<String, (String, &'static str)>>;
 type SealedHosts = BTreeMap<String, BTreeMap<String, Vec<String>>>;
 
 #[derive(Clone, Default)]
 struct FakeStore {
+	/// While the Store is listed next, the claim is taken over and a newer
+	/// version is stored and pinned in this repository.
+	overtaking: Arc<Mutex<Option<Repo>>>,
 	/// resource -> version -> (value, state)
 	state: Arc<Mutex<SecretVersions>>,
 	/// What each version sealed: resource -> version -> hosts.
@@ -139,6 +185,18 @@ impl Store for FakeStore {
 		Ok(name)
 	}
 	async fn versions(&self, _: &str, resource: &str) -> Result<Vec<String>> {
+		if let Some(repo) = self.overtaking.lock().await.take() {
+			let value = SecretString::from("newest-secret-value".to_owned());
+			let version = self.add_version("alpha", resource, &value).await?;
+			let mut data = repo.0.lock().await;
+			data.claim_lost = true;
+			for row in data.rows.values_mut() {
+				if row.secret_resource == resource {
+					row.pinned_version = Some(version.clone());
+					row.revision += 1;
+				}
+			}
+		}
 		Ok(self
 			.state
 			.lock()
@@ -1624,4 +1682,30 @@ fn the_domain_header_rule_matches_the_broker(#[case] name: &str) {
 		aidash_capability::tenant_secret::header_valid(name),
 		"{name}"
 	);
+}
+
+/// Listing the Store outlasted the claim and a replacement committed meanwhile.
+#[tokio::test]
+async fn a_cleanup_whose_claim_expired_keeps_the_replacement() {
+	// Arrange
+	let (s, repo, store) = service();
+	let created = s
+		.put(
+			"alpha",
+			"search",
+			put(Some("value-1234"), Some(&["a.example"]), 0),
+			"actor",
+		)
+		.await
+		.unwrap();
+	*store.overtaking.lock().await = Some(repo.clone());
+	// Act
+	let result = s.reconcile_page(None).await.unwrap();
+	// Assert
+	assert_eq!(result.failed, 1);
+	let pinned = repo.0.lock().await.rows[&created.id].pinned_version.clone();
+	let state = store.state.lock().await;
+	let versions = &state[&store.secret_resource(created.id)];
+	assert_eq!(versions.len(), 2);
+	assert_eq!(versions[&pinned.unwrap()].1, "enabled");
 }

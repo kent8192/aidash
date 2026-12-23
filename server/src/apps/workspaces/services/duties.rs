@@ -279,12 +279,11 @@ impl DutyScope for Adapter<'_> {
 				| aidash_domain::topology::Participant::ExternalAgent {
 					external_agent: agent,
 					..
-				} = participant && let Some((id, _)) = agent.rsplit_once('@')
-					&& let Some(reason) =
-						aidash_domain::identity::tenant_administration::duty_agent_refusal(
-							"",
-							Some(id),
-						) {
+				} = participant && let Some(reason) =
+					aidash_domain::identity::tenant_administration::duty_agent_refusal(
+						"",
+						Some(aidash_domain::marketplace::definitions::reference_parts(agent).0),
+					) {
 					return Err(aidash_application::Error::Invalid(reason.into()));
 				}
 			}
@@ -1010,6 +1009,51 @@ pub(crate) async fn start_with(
 	}
 	let access = lease.access_mut();
 	let (document, seat_instructions) = match &definition.playbook {
+		Some(reference) if script.is_some() => {
+			use aidash_domain::{
+				duties::scripts::{Program, Role},
+				registry::bindings::builtin_agents,
+			};
+			conductor::validated_playbook(access, &f.store, reference).await?;
+			// A Playbook may have only Node seats. Its Entry Points receive
+			// business work only after routing, never the script invocation.
+			let program = match script {
+				Some(Role::Router) => definition.router_program(),
+				Some(Role::Watcher) => definition.watcher_program().map(|(program, _)| program),
+				None => None,
+			}
+			.ok_or_else(|| Error::Invalid("Duty has no such script".into()))?;
+			let agent = match program {
+				// Its command does not need the Agent's own tools (#1657).
+				Program::Tool(_) => crate::apps::registry::services::script_calls::script_runner(),
+				Program::Inline(script) => EntityRef {
+					id: builtin_agents::IDS
+						.into_iter()
+						.find(|id| {
+							builtin_agents::sandbox_tools(id)
+								.iter()
+								.any(|(tool, _)| *tool == script.language.operation())
+						})
+						.ok_or_else(|| {
+							Error::Internal("no built-in Agent runs Duty scripts".into())
+						})?
+						.into(),
+					version: builtin_agents::VERSION.into(),
+				},
+			};
+			(
+				Some(
+					conductor::agent_document(
+						access,
+						&agent,
+						definition.task_model.as_ref(),
+						"Run the Duty script locally for its Requester.",
+					)
+					.await?,
+				),
+				Default::default(),
+			)
+		}
 		Some(reference) => {
 			let (playbook, _) = conductor::pin(access, f, thread, reference).await?;
 			let document = playbook.single_topology();

@@ -146,6 +146,18 @@ pub trait ModelProvider: Send + Sync {
 		progress: &dyn InferenceProgressSink,
 	) -> Result<aidash_domain::provider::ModelResponse>;
 
+	/// Pass the provider's shared gate before anything about the call is
+	/// recorded, so a refusal here leaves no Usage Record or Inference Attempt
+	/// and spends no allowance (#1707). The grant waits in `retry` for
+	/// [`Self::infer_attempt`]; dropping `retry` gives an unused grant back.
+	async fn admit(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_retry: &mut crate::model_calls::PlanRetry,
+	) -> Result<()> {
+		Ok(())
+	}
+
 	/// Issue at most one provider request for an admitted Inference Attempt.
 	/// A refreshed Plan credential returns the unsatisfied request to the
 	/// caller for a fresh admission after settling the refused attempt.
@@ -259,6 +271,10 @@ pub trait ExecutionRecoveryStore: Send + Sync {
 		token: uuid::Uuid,
 		event: aidash_domain::run_state::RunEventKind,
 	) -> Result<()>;
+	/// Release the worker lease without changing the Run or emitting an event.
+	async fn release_lease(&self, _run: &aidash_domain::Run, _token: uuid::Uuid) -> Result<()> {
+		Ok(())
+	}
 	async fn pause(
 		&self,
 		run: &aidash_domain::Run,

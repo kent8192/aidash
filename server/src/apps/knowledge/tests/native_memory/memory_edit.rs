@@ -493,6 +493,8 @@ async fn memory_amend_confirmation_and_source_boundary(
 				.create_with_conn(
 					tx,
 					&TenantExecutionSettings {
+						journal_archive: None,
+						journal_archive_days: None,
 						tenant: "acme".into(),
 						lease_recovery_limit: 3,
 						archived_thread_retention_days: 365,

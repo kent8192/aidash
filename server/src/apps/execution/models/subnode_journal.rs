@@ -329,16 +329,6 @@ impl Stream {
 		if before.sequence != command.expected_sequence && prior.is_none() {
 			return Err(batch::conflict());
 		}
-		// Legacy queue snapshots are replay-only. Recover an existing
-		// receipt before fencing a stale writer, without appending a refusal.
-		if prior.is_none()
-			&& let journal::Change::ItemsAdvanced(progress) = &command.change
-			&& matches!(&progress.queues, journal::QueueDeltas::Legacy(queues) if !queues.is_empty())
-		{
-			return Err(Error::Conflict(
-				"Legacy queue snapshots are replay-only".into(),
-			));
-		}
 		let (event, notices, effects, after) =
 			match journal::decide_with(&before, command, admission)
 				.map_err(|reason| Error::Invalid(format!("Invalid Journal command: {reason:?}")))?
@@ -554,6 +544,52 @@ impl Stream {
 			}
 		}
 		Ok(())
+	}
+
+	/// Rewrite the texts of stored events, and the rows that are projected from
+	/// them. The caller holds the Card, so no event is appended meanwhile.
+	pub(crate) async fn rewrite(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		rewrite: impl FnOnce(&mut [Event]),
+	) -> Result<()> {
+		use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+		let before = self.decode(self.rows(tx).await?)?;
+		let mut after = before.clone();
+		rewrite(&mut after);
+		let mut changed = false;
+		for (old, new) in before.iter().zip(&after) {
+			let event = serde_json::to_value(new)?;
+			if serde_json::to_value(old)? == event {
+				continue;
+			}
+			changed = true;
+			let sequence = i64::try_from(new.sequence)
+				.map_err(|_| Error::Internal("Journal sequence exhausted".into()))?;
+			lock_order::execute_update_for_mode(
+				tx,
+				LockResource::SubnodeJournalEvents,
+				vec![LockKey::Uuid(self.subnode)],
+				LockMode::NoKeyUpdate,
+				true,
+				|update| {
+					update
+						.value("event", event)
+						.and_where(Expr::col("subnode").eq(Expr::value(self.subnode)))
+						.and_where(Expr::col("sequence").eq(sequence));
+				},
+			)
+			.await?;
+		}
+		if !changed {
+			return Ok(());
+		}
+		let fold = |events: &[Event]| {
+			journal::fold(events)
+				.map_err(|reason| Error::Internal(format!("Invalid Subnode Journal: {reason:?}")))
+		};
+		let (before, after) = (fold(&before)?, fold(&after)?);
+		self.project(tx, &before, &after).await
 	}
 
 	async fn remove_item(

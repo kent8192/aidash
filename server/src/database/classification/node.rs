@@ -16,6 +16,7 @@ pub enum Root {
 	Bank,
 	MemoryDocument,
 	MemoryDistilledCandidate,
+	MemoryFactSupersession,
 	Unit,
 	Entry,
 	Grant,
@@ -87,6 +88,9 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "subnodes"
 		| "node_instructions"
 		| "memory_documents"
+		| "memory_fact_supersessions"
+		| "memory_fact_undo_pins"
+		| "memory_reconciliation_states"
 		| "memory_learning_enrollments"
 		| "scratch_spaces"
 		| "egress_scope_state"
@@ -116,8 +120,10 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		"run_safety_stops" => Audit,
 		"authorization_credentials"
 		| "oauth_connections"
+		| "oauth_connection_refresh_claims"
 		| "oauth_authorizations"
 		| "site_signins"
+		| "site_signin_claims"
 		| "identity_approval_preferences"
 		| "identity_approval_rules" => Subject("subject"),
 		"registry_requests" | "core_requests" => Subject("principal"),
@@ -241,8 +247,10 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		"memory_document_versions"
 		| "memory_document_sources"
 		| "memory_amendments"
-		| "memory_distilled_candidates" => Link("document_id", MemoryDocument),
+		| "memory_distilled_candidates"
+		| "memory_verified_counter_evidence" => Link("document_id", MemoryDocument),
 		"memory_distilled_candidate_sources" => Link("candidate_id", MemoryDistilledCandidate),
+		"memory_fact_supersession_sources" => Link("supersession_id", MemoryFactSupersession),
 		// Canonical identities, grants and fences must survive removal of a target Node.
 		"memory_synonyms"
 		| "memory_dreaming_routes"
@@ -335,8 +343,10 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "provider_authorizations"
 		| "provider_credential_bindings"
 		| "provider_credentials"
+		| "provider_credential_claims"
 		| "tenant_invitations"
 		| "tenant_secrets"
+		| "tenant_secret_claims"
 		| "tenant_deletions"
 		| "tenants"
 		| "memory_learning_discovery"

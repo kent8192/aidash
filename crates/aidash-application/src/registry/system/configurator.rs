@@ -118,6 +118,9 @@ mod tests {
 				"{tool}"
 			);
 		}
+		// The person chooses its model, and its Runs cache wherever that model can.
+		assert!(agent.config["model"].is_null());
+		assert!(agent.config.get("prompt_cache").is_none());
 		let instructions = agent.config["instructions"].as_str().unwrap();
 		let guidance = guide.config["instructions"].as_str().unwrap();
 		for text in [instructions, guidance] {

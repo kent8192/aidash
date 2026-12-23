@@ -592,6 +592,10 @@ _Avoid_: seed or seed data (writing Built-in definitions into every Registry), f
 The Deployment service that provisions, fences, observes and supervises Execution Pods, their Task Layers and External Agent jobs for the server. The server decides how their state changes. A Deployment without a Runner offers no Sandboxed tools.
 _Avoid_: worker, Execution Pod, Agent
 
+**Node Guard**:
+The privileged per-release watchdog on a Cluster Node that verifies Execution Pod isolation boundaries, enforces resource and process limits, records termination proof, and cleans up stopped sandbox runtimes within its own sandbox namespace.
+_Avoid_: guard daemon, node watcher, host guard
+
 **Execution Pod**:
 The gVisor-isolated Pod in which one running Task's commands, interpreter sessions, stdio MCP servers and Live previews run, for the Scratch Space that Task works in. A Scratch Space has as many as it has running Tasks, within its capacity, and none while nothing runs. A Pod starts when its Task needs one and stops when the Task waits or ends, unless a Background process started with a time limit or a Live preview is still within its limit. Its processes may outlive the Run that started them. It sees the Space Base read-only and writes only to its Task Layer. It can reach nothing but the Egress gateway, nothing but the Preview gateway reaches it, and no Tenant Secret ever enters it. Where the Deployment allows it, a Scratch Space may instead let several of its Tasks share one Pod, each still writing only to its own Task Layer.
 _Avoid_: the Scratch Space's Pod (a Space has many), sandbox (unqualified), runner pod, container, workstation
@@ -749,7 +753,7 @@ The set of requests that may share a provider's cached prefix. It is never wider
 _Avoid_: cache key, cache namespace
 
 **Tenant Cache Salt**:
-The first line of `system` in every request of a Run: a truncated HMAC of the Tenant ID under a Cache Salt Key, labeled with that key's version. Only the transport adapter computes it; it never appears in request metadata, logs, diagnostics or Usage Records.
+The first line of the leading instruction block in every request of a Run (`system` on Chat routes, or the leading `developer` message on Responses routes): a truncated HMAC of the Tenant ID under a Cache Salt Key, labeled with that key's version. Only the transport adapter computes it; it never appears in request metadata, logs, diagnostics or Usage Records.
 _Avoid_: cache key, tenant hash, prompt salt
 
 **Sticky-routing id**:
@@ -764,6 +768,10 @@ _Avoid_: cache key, salt secret, Master Key
 The inputs that determine one Run's semantic retrieval: query inputs, the Run-fixed retrieval budget, binding digest, authorization scope and the authority and index revisions. While it is unchanged and current authority still permits the result, later steps reuse the same Source observation.
 _Avoid_: cache key, retrieval cache key, boundary
 
+**Query Policy**:
+The versioned rule that orders authorized accepted inputs and the Task seed into bounded semantic retrieval query text. `accepted-inputs-first@1`, newest input first and the Task seed last, is the only one, and registration writes it into every new declaration. A stored declaration that names `task-inputs@1`, or names none, is refused (ADR 0249).
+_Avoid_: retrieval order, search prompt
+
 **Outage**:
 A shared dependency failure. The affected Runs elect one representative to retry the dependency and wait for its result.
 
@@ -772,7 +780,7 @@ A provider response saying it cannot take the request now: 429, a 503 with Retry
 _Avoid_: rate limit error, outage (that is a Shared Outage)
 
 **Outage Wait**:
-A Run waiting without a worker for a dependency to recover. Budget waits and Sleep belong to the individual Run. Attempts during a service outage incur no charge and consume no turn. After 24 hours of outage the Run pauses for a person to resume it.
+A Run waiting without a worker for a dependency to recover. It sleeps until it is its turn: the Outage ends, it becomes the representative, or it gets a place in the group released after recovery. Budget waits and Sleep belong to the individual Run. Attempts during a service outage incur no charge and consume no turn. After 24 hours of outage the Run pauses for a person to resume it. Once #2199 lands, a Runner is waited for only when it gives no answer or is in a condition that ends by itself; for a condition a person must fix, or one Aidash does not know, a person is told after short retries (ADR 0258).
 
 **Placement contention**:
 A delay in assigning a Task its Execution Pod because another operation is changing placement in the same Scratch Space. The Pod might fit, and a Work Queue Item that has already started still counts as running.
@@ -785,7 +793,7 @@ The check that an Execution Pod has a foreground command slot, enough free memor
 An observed addition, modification or removal in an Execution Pod's writable system files. The record names the active command or lists candidates when commands overlap.
 
 **Repeat Pause**:
-A Run pause after three consecutive identical calls return the same Agent-fixable error. The second result warns the Agent; resuming clears the count.
+A Run pause after three consecutive identical calls return the same Agent-fixable error. The second result warns the Agent; resuming clears the count. Once #2199 lands, only refusals in which nothing ran count, compared by refusal code; failures of outside services and waits do not, and the second refusal states that a third pauses the Run (ADR 0258).
 
 **Input Correction**:
 A harmless adjustment the tool makes when the intended input is clear. The tool reports what it changed.
@@ -799,7 +807,7 @@ The span of one semantic operation between authorized manual retries of its Run.
 _Avoid_: resume count, retry round, cycle (unqualified)
 
 **Cache Mode**:
-A model definition's declared prompt-caching behavior: none, automatic or explicit. Only an Agent definition that opts in, on a model declaring explicit, sends cache breakpoints.
+A model definition's declared prompt-caching behavior: none, automatic or explicit. A Run sends cache breakpoints whenever its effective model declares explicit, unless the Agent definition turns them off (ADR 0115).
 _Avoid_: cache profile, caching support
 
 **Usage Record**:
@@ -831,7 +839,7 @@ _Avoid_: stream status, delta state
 ### Capability exposure
 
 **Exposure policy**:
-The versioned rule, fixed with a Run's Binding snapshot, that decides which bound capabilities and Skill bodies a model request carries. An Agent definition that names none uses the legacy policy, which exposes every bound capability.
+The versioned rule, fixed with a Run's Binding snapshot, that decides which bound capabilities and Skill bodies a model request carries. An Agent definition that names none uses the legacy policy, which exposes every bound capability. ADR 0250 makes `deferred@1` the only policy after its prerequisites hold and #2136 and #2137 land.
 _Avoid_: Tool selection, prompt policy
 
 **Discoverable capability**:
@@ -947,6 +955,18 @@ _Avoid_: observation, mental model, derived fact
 A structured summary of one Run or source revision produced during Dreaming's extraction pass, serving as the compact input for synthesis and regeneration even after a Context Journal expires or is archived.
 _Avoid_: rollout summary, raw memory
 
+**Episode Fact**:
+An individual source-backed statement with a host-assigned identity and canonical source timestamp inside a Memory Episode, immutable once recorded and evaluated individually during Memory Reconciliation.
+_Avoid_: claim (collides with transaction Claim), memory unit
+
+**Memory Reconciliation**:
+The independent asynchronous Dreaming pass that resolves contradictions and duplicates across eligible Episode Facts (and attaches counter-evidence to Verified amendments) using Stage 1 text comparison and Stage 2 canonical source freshness, without blocking deterministic topic rebuilds or unshare paths.
+_Avoid_: memory consolidation, claim reconciliation, dreaming judge
+
+**Fact Supersession**:
+An independent, role-tagged provenance record from Memory Reconciliation stating that one Episode Fact completely replaces or duplicates another, excluding the superseded Episode Fact from Memory Topic synthesis without mutating its Memory Episode and reverting dynamically if the winning provenance is revoked or a person pins the superseded fact via Undo.
+_Avoid_: claim supersession, unit overwrite, retraction
+
 **Memory Lookup**:
 The Internal Preinstalled read-only progressive navigation tools (`memory_list`, bounded POSIX Extended Regular Expression subset `memory_grep` with cursor pagination, and line-range `memory_read`) an Agent uses in parallel `Tool Batch` calls to inspect authorized Memory Documents.
 _Avoid_: Recall (collides with Marketplace Recall), Memory REPL, Journal Query
@@ -1035,15 +1055,15 @@ An operation of a Tenant's HTTP or MCP tool definition that the definition's ver
 _Avoid_: Read-only hint, safe tool
 
 **Rejected Call**:
-A tool call that Aidash refuses or cannot carry out for a reason no change of authority on the Run's own Node could lift: its arguments are wrong, what it names is missing or not visible to the Run, the current state does not allow it, a boundary of the Run stands in the way, or another Node denied it. It comes back to the model as the call's error, saying what to change or that another way is needed, and whether the call may have partly happened, and the Run goes on. A refusal that a change of authority on that Node could lift is never one; that is an Authority Pause.
+A tool call that Aidash refuses or cannot carry out for a reason no change of authority on the Run's own Node could lift: its arguments are wrong, what it names is missing or not visible to the Run, the current state does not allow it, a boundary of the Run stands in the way, or another Node denied it. It comes back to the model as the call's error, saying what to change or that another way is needed, and whether the call may have partly happened, and the Run goes on. A refusal that a change of authority on that Node could lift is never one; that is an Authority Pause. Once #2199 lands, a call is rejected only when none of it has run, and the error states why and any means the Run has, without saying what to do. A refusal for lack of authority over a resource the Agent can see then gives the reason and the kind of permission needed; over one it cannot see, it reads as if the resource did not exist (ADR 0258).
 _Avoid_: denied call, forbidden call, authority error (for argument mistakes)
 
 **Failed Call**:
-A call of a Tenant's HTTP or MCP tool, or of an Agent Plugin's MCP server, whose service answered with a failure or that certainly never reached the service. It comes back to the model as the call's error, with what the service said, and the Run goes on. When the service failed after it may have started the change, the error says so. Unlike a Rejected Call, the answer comes from the service, not from Aidash.
+A call of a Tenant's HTTP or MCP tool, or of an Agent Plugin's MCP server, whose service answered with a failure or that certainly never reached the service. It comes back to the model as the call's error, with what the service said, and the Run goes on. When the service failed after it may have started the change, the error says so. Unlike a Rejected Call, the answer comes from the service, not from Aidash. Once #2199 lands, this covers any tool call that was attempted and is known not to have succeeded, and what an outside service said is quoted under its name, apart from Aidash's own words (ADR 0258).
 _Avoid_: tool outage, external error
 
 **Uncertain Call**:
-A tool call that may have reached its service but whose outcome Aidash never learned, because the worker stopped or the answer was lost after the request was sent. A replay-safe tool is called again under the same idempotency key; any other tool waits for a person to reconcile what the service did, told which of the two happened.
+A tool call that may have reached its service but whose outcome Aidash never learned, because the worker stopped or the answer was lost after the request was sent. A replay-safe tool is called again under the same idempotency key; any other tool waits for a person to reconcile what the service did, told which of the two happened. Once #2199 lands, Aidash first consults its own records for such a tool, then leaves the check to the Agent when the tool names the Agent as its checker and the Run can read what is in question, and only otherwise waits for a person (ADR 0258).
 _Avoid_: unfinished invocation, maybe-completed call
 
 **Unrecorded Call**:
@@ -1481,6 +1501,10 @@ _Avoid_: output prefix, `/work/queues/`
 The state of a Work Queue whose first items failed one after another. Pending items wait and failed items keep their Task Layers. A resume retries the held items first; the Conductor may resume a queue twice, and a person decides after that. A failure before the first success is not final until a success, the queue running dry or a close, because a hold may still retry it.
 _Avoid_: circuit broken, tripped queue, cancelled queue
 
+**Authority Hold** (ADR 0260):
+The state of a Work Queue paused because an Entry Point lost authority to read a confirmed Task Dependency input. Pending items wait untouched while running items remain governed by the Read Recheck, and the queue resumes only when an explicit resume re-verifies authority or a Topology update replaces the Entry Point's Agent or satisfies admission re-verification.
+_Avoid_: Breaker Hold, revoked queue, cancelled queue
+
 **Participant Task** (ADR 0209):
 The Task of one Participant in a team. Within a Work Queue Item, it belongs to the Item Task and continues across repeated requests to that Participant.
 _Avoid_: Run, Item Task
@@ -1549,8 +1573,8 @@ _Avoid_: Run count, Pod count
 A cycle of waits in which each party needs another in the cycle to make progress and none can proceed. It is distinct from both a valid wait backed by an external resolver and a non-cyclic wait with a missing progress owner, and can span items, shared Participants, Task Dependencies, and Conductor waits.
 _Avoid_: slow response, Back Pass, capacity wait, external approval wait
 
-**Entry Point** (from stage 1):
-A Participant of a Subnode that receives work from the Conductor. All Entry Points of a Subnode receive their work at the same time.
+**Entry Point** (from stage 1, amended by ADR 0260):
+A Participant of a Subnode that receives starting work from the Conductor or a Work Queue's declared source. Persistent and Node Entry Points receive work together on handoff, while a queued Entry Point receives starting work and confirmed Task Dependency inputs on each Work Queue Item dispatched to that seat.
 _Avoid_: leader, entrypoint
 
 **Exit Point** (from stage 1):

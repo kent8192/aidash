@@ -20,7 +20,10 @@ use crate::{
 		native::{self, Pool, Transaction},
 	},
 };
-use aidash_application::ports::blob_store::{BlobReader, StorageGeneration};
+use aidash_application::{
+	OutsideTx,
+	ports::blob_store::{BlobReader, StorageGeneration},
+};
 use chrono::{DateTime, Utc};
 use reinhardt::query::{
 	Alias, Expr, ExprTrait as _, IntoIden as _, PostgresQueryBuilder, Query,
@@ -325,6 +328,7 @@ impl Runtime {
 	#[allow(clippy::too_many_arguments)]
 	pub(crate) async fn store_drive_staging_blob(
 		&self,
+		outside: &mut OutsideTx,
 		pool: &Pool,
 		tenant: &str,
 		id: Uuid,
@@ -333,11 +337,11 @@ impl Runtime {
 		target: StagingTarget,
 		input: BlobReader,
 	) -> Result<StagedBlob> {
-		crate::database::provider_io::require_no_transaction("drive staging blob put");
 		let digest: aidash_domain::capabilities::Digest = digest
 			.parse()
 			.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
 		self.store_verified(
+			outside,
 			Transfer {
 				pool,
 				tenant,

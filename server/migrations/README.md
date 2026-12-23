@@ -1,5 +1,19 @@
 # Aidash native migration history
 
+For ADR 0262, `knowledge/0086_memory_reconciliation` extends
+`memory_dreaming_routes` (`configured_by`, `configured_node`,
+`reconciliation_mode`, `next_reconciliation`) and `memory_sources` (`canonical_source_key`,
+`effective_at`), creates the five
+Memory Reconciliation tables (`memory_fact_supersessions`,
+`memory_fact_supersession_sources`, `memory_fact_undo_pins`,
+`memory_reconciliation_states` and `memory_verified_counter_evidence`) with
+typed Reinhardt operations after `knowledge/0085_memory_hint_sources`,
+and enables and forces the `tenant_isolation` row-level security policy on all
+five tables. Reinhardt has no typed operation for PostgreSQL row-level security
+policies, so the forward and reverse RLS DDL live in SQL assets under
+`knowledge/sql/`. `knowledge/0087_memory_reconciliation_state` registers ORM
+migration state for the added columns and five tables without issuing DDL.
+
 For #1866, `workspaces/0150_app_aidash_data` creates `app_notifications`,
 `app_run_reads` (referencing `task_executions(tenant, id)`) and
 `app_read_audit` (with partial unique indexes that coalesce allowed reads
@@ -1749,6 +1763,18 @@ before the upload until the publication. `core_blob_uploads` accepts the
 purpose `drive_job`, whose `owner_id` is the job. Raw SQL is used only for the
 forced Tenant row policy.
 
+`execution/0335_journal_maintenance` (after
+`execution/0334_drive_job_staging_state`, #1972) adds what the maintenance of
+Context Journals has to remember: when to look at a journal again, how often
+archiving failed, and whether events or an erasure are still to be cleaned up.
+`core_blob_uploads` accepts the purpose `journal_archive`, and a journal counts as
+an owner of the blob that its `archive_digest` names. Reversing it needs every
+archive upload to have ended, because the older purpose check refuses such rows.
+`identity/0201_journal_retention` (after
+`identity/0199_provider_credential_claims_state`) adds the Tenant's archive mode
+and retention days. Absent values read as `disabled` and 365 days. Both use typed
+operations only.
+
 `identity/0187_plan_refresh_claims` and its state-only companion
 `identity/0188_plan_refresh_claims_state` add
 `plan_connection_refresh_claims`, one row per Plan Connection that leases a
@@ -1762,5 +1788,26 @@ a Tenant's purge, for a Store outside the database.
 `identity/0191_identity_restorations` records a restoration of an External
 Identity before the common authentication service is asked for it, so that one
 whose administrator lost the grant meanwhile is withdrawn (ADR 0234).
+
+`workspaces/0156_queue_limit_tombstones` (after
+`workspaces/0155_deliverable_lineage_taint`) adds `cleared` to
+`thread_queue_limits` (#1768). Clearing a cap keeps its row and raises its
+revision, so a browser that still shows the older cap cannot write over it.
+Reversal deletes the cleared rows before it drops the column, because the older
+schema reads every row as a cap in force. That step is raw SQL: the table forces
+row security, and Reinhardt has no typed operation that opens Deployment Scope.
+
+`identity/0200_time_zones` (after `identity/0191_identity_restorations`, #1867)
+adds two nullable text columns: `dashboard_identities.time_zone`, a person's IANA
+zone, and `tenants.default_time_zone`, a Tenant's default. Neither is backfilled.
+A person's zone is recorded by their next sign-in in a browser; an absent Tenant
+default reads as UTC until the Tenant's creator records a zone in it or a Tenant
+Administrator sets one. Reversing it drops both columns and the zones in them.
+
+`identity/0192_site_signin_claims` through `0199_provider_credential_claims_state`
+run after `identity/0200_time_zones`, which reached the release branch first (#2015).
+They add the claim tables that reserve a Saved Site Sign-in, an OAuth Connection, a
+Tenant Secret or a Provider Credential for one worker while it talks to the Secret
+Store or the provider outside a transaction (ADR 0234).
 
 `registry/0136_script_tools_descriptor` extends the PostgreSQL descriptor validator for `transport = "script"` (#1657); validation function bodies have no typed Reinhardt operation. `registry/0137_script_tools`, `registry/0138_script_tools_rls`, and `registry/0139_script_tools_state` add Script tool dependency, test receipt, invocation, and Agent call tables with Row-Level Security policies (`sql/{forward,backward}/0138_script_tools_rls.sql`), and record which Script command an egress credential belongs to. `execution/0335_script_tool_model_calls` records Script tool model-call attribution. `workspaces/0156_duty_script_tools` lets a Duty, a saved script version and a script run name an exact Script tool version instead of code, and `workspaces/0157_duty_script_tools_state` records those columns in the ORM state. `workspaces/0158_record_write_digest` keeps the digest of a keyed Record write with the version it made. Roll back only after no Duty, version or run names a Script tool: the older columns require code.

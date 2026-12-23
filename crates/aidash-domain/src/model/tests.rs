@@ -481,6 +481,63 @@ fn explicit_mode_follows_the_slug_and_the_declaration(
 	);
 }
 
+/// Every reason a Cache Diagnostic can give, and the same answer for an Agent
+/// that omits the field and one stored with `explicit` (ADR 0115).
+#[rstest::rstest]
+#[case::claude(
+	"anthropic/claude-haiku-5.5",
+	Some("explicit"),
+	CacheResolution::Markers
+)]
+#[case::gpt("openai/gpt-6.1-terra", Some("explicit"), CacheResolution::Markers)]
+#[case::claude_undeclared("anthropic/claude-haiku-5.5", None, CacheResolution::Unsupported)]
+#[case::claude_model_opt_out("anthropic/claude-haiku-5.5", Some("none"), CacheResolution::Off)]
+#[case::gpt_model_opt_out("openai/gpt-6.1-terra", Some("none"), CacheResolution::Off)]
+#[case::gpt_implicit("openai/gpt-6.1-terra", None, CacheResolution::ProviderAutomatic)]
+#[case::gemini("google/gemini-3.8-flash", None, CacheResolution::ProviderAutomatic)]
+#[case::gemini_none_changes_nothing(
+	"google/gemini-3.8-flash",
+	Some("none"),
+	CacheResolution::ProviderAutomatic
+)]
+#[case::deepseek(
+	"deepseek/deepseek-v4.1-flash-1017",
+	None,
+	CacheResolution::ProviderAutomatic
+)]
+#[case::declared_automatic("vendor/model", Some("automatic"), CacheResolution::ProviderAutomatic)]
+#[case::unknown_route("vendor/model", None, CacheResolution::Unsupported)]
+fn prompt_caching_follows_the_effective_model(
+	#[case] model_id: &str,
+	#[case] cache_mode: Option<&str>,
+	#[case] expected: CacheResolution,
+) {
+	let model = cached_model(model_id, cache_mode);
+	assert_eq!(model.resolve_prompt_cache(None), expected);
+	assert_eq!(
+		model.resolve_prompt_cache(Some(PromptCache::Explicit)),
+		expected
+	);
+	assert_eq!(
+		model.resolve_prompt_cache(Some(PromptCache::Off)),
+		CacheResolution::Off
+	);
+}
+
+#[test]
+fn plan_and_keyless_routes_resolve_without_breakpoints() {
+	assert_eq!(
+		plan_model(&["text"]).resolve_prompt_cache(None),
+		CacheResolution::ProviderAutomatic
+	);
+	// Its ID names a listed prefix, but the endpoint may be anything.
+	let keyless = grant_model("openai_compatible", false, None);
+	assert_eq!(
+		keyless.resolve_prompt_cache(None),
+		CacheResolution::Unsupported
+	);
+}
+
 #[rstest::rstest]
 #[case("anthropic/claude-haiku-5.5", "anthropic")]
 #[case("openai/gpt-6.1-terra", "openai")]

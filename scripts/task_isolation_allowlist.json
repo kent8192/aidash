@@ -19,14 +19,6 @@
       "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
     },
     {
-      "path": "crates/aidash-application/src/provider_credentials.rs",
-      "site": "trait Repository::with_scope",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8",
-      "reason": "Holds the owner's lock across Secret Store and provider calls, as before #2015. #2202 replaces it with durable claims, then seals it (ADR 0234)."
-    },
-    {
       "path": "crates/aidash-application/src/task_group.rs",
       "site": "impl TaskGroup::push_inner",
       "kind": "raw-spawn",
@@ -531,20 +523,12 @@
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
     },
     {
-      "path": "server/src/apps/execution/repositories/deliverables.rs",
-      "site": "stage_attachments",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8",
-      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
       "path": "server/src/apps/execution/repositories/egress/attachment.rs",
       "site": "authorize",
       "kind": "tx-owner",
-      "count": 1,
+      "count": 2,
       "stage": "PR 8",
-      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+      "reason": "PR 8f-1 split external secret resolution between prepare and commit begin_in_cell transactions; sealed in PR 8f-3."
     },
     {
       "path": "server/src/apps/execution/repositories/external_agent_profiles.rs",
@@ -1283,30 +1267,6 @@
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
     },
     {
-      "path": "server/src/apps/identity/repositories/home_execution.rs",
-      "site": "impl HomeRepository for Repository::begin",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8",
-      "reason": "PR 8d kept boundary: calls PR 8e access_for_run and returns a live HomeScope lease to execution/ callers (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/repositories/oauth_connections.rs",
-      "site": "answer_pending",
-      "kind": "tx-owner",
-      "count": 2,
-      "stage": "PR 8",
-      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
-      "path": "server/src/apps/identity/repositories/oauth_connections.rs",
-      "site": "impl NativeRepository::open",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8",
-      "reason": "Holds the owner's lock across Secret Store and provider calls, as before #2015. #2202 replaces it with durable claims, then seals it (ADR 0234)."
-    },
-    {
       "path": "server/src/apps/identity/repositories/peer_admission.rs",
       "site": "impl PeerAdmissionRepository for Repository::status_run",
       "kind": "tx-owner",
@@ -1315,36 +1275,12 @@
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
     },
     {
-      "path": "server/src/apps/identity/repositories/peer_mappings.rs",
-      "site": "impl MappingRepository for Repository::begin_access",
-      "kind": "tx-owner",
-      "count": 2,
-      "stage": "PR 8",
-      "reason": "PR 8d kept boundary: returns live Access leases to PR 8e callers via peer::access and peer::mapped_access (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/repositories/peer_mappings.rs",
-      "site": "impl MappingRepository for Repository::begin_subject",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8",
-      "reason": "PR 8d kept boundary: returns live Access leases to PR 8e callers via peer::access (ADR 0234)."
-    },
-    {
       "path": "server/src/apps/identity/repositories/provider_credentials.rs",
       "site": "delivery_credential",
       "kind": "tx-owner",
       "count": 1,
       "stage": "PR 8",
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
-      "path": "server/src/apps/identity/repositories/provider_credentials.rs",
-      "site": "impl NativeRepository::open",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8",
-      "reason": "Holds the owner's lock across Secret Store and provider calls, as before #2015. #2202 replaces it with durable claims, then seals it (ADR 0234)."
     },
     {
       "path": "server/src/apps/identity/repositories/remote_commands/connections/journal.rs",
@@ -1387,20 +1323,12 @@
       "reason": "PR 8d kept boundary: returns live Access leases via description_mode / description_lease to PR 8e callers (ADR 0234)."
     },
     {
-      "path": "server/src/apps/identity/repositories/site_signins.rs",
-      "site": "impl NativeRepository::open",
+      "path": "server/src/apps/identity/repositories/remote_grants/persistence.rs",
+      "site": "impl GrantRepository for Repository::source_begin",
       "kind": "tx-owner",
       "count": 1,
       "stage": "PR 8",
-      "reason": "Holds the owner's lock across Secret Store and provider calls, as before #2015. #2202 replaces it with durable claims, then seals it (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/repositories/tenant_secrets.rs",
-      "site": "impl NativeRepository::open",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8",
-      "reason": "Holds the owner's lock across Secret Store and provider calls, as before #2015. #2202 replaces it with durable claims, then seals it (ADR 0234)."
+      "reason": "PR 8f-1 moved remote grant source_begin onto Access::begin until PR 8f-2/8f-3 removes AuthoritySlot::active and seals Access::begin (ADR 0234)."
     },
     {
       "path": "server/src/apps/identity/services/access.rs",
@@ -1433,6 +1361,22 @@
       "count": 1,
       "stage": "PR 8",
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/access.rs",
+      "site": "impl Access::scoped_on_under_lease",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Under-lease helper for mapped peer access; remains PR 8 until begin sealing in PR 8f-3 (ADR 0234)."
+    },
+    {
+      "path": "server/src/apps/identity/services/access.rs",
+      "site": "impl Access::scoped_subject_under_lease",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Under-lease helper for credential-less mapped peer subject access; remains PR 8 until begin sealing in PR 8f-3 (ADR 0234)."
     },
     {
       "path": "server/src/apps/identity/services/access.rs",
@@ -1761,6 +1705,14 @@
       "count": 1,
       "stage": "PR 8",
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/peer.rs",
+      "site": "mapped_access",
+      "kind": "tx-owner",
+      "count": 2,
+      "stage": "PR 8",
+      "reason": "PR 8f-1 kept mapped_access returning live Access for PR 8f-2/8f-3 callers; migrates to closure scope once AuthoritySlot::active is retired (ADR 0234)."
     },
     {
       "path": "server/src/apps/identity/services/peer/discovery.rs",
@@ -2107,14 +2059,6 @@
       "reason": "Top-level runtime supervisor task draining workers and services on shutdown (ADR 0234)."
     },
     {
-      "path": "server/src/bootstrap.rs",
-      "site": "initialize_as",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8",
-      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
       "path": "server/src/bootstrap/compatibility.rs",
       "site": "egress_gateway",
       "kind": "mux",
@@ -2328,7 +2272,7 @@
       "kind": "independent-root",
       "count": 1,
       "stage": "ADR 0255 Final Enforcement / #2015 PR 8",
-      "reason": "ADR 0255 fenced blob I/O lends the child's own &mut OutsideTx to FencedBlobs and staging transactions at edges that do not yet receive a token (blob_io, blob_io_beside_siblings, beside_blob_io); removed once ADR 0255 §1d threads OutsideTx through every caller."
+      "reason": "ADR 0255 fenced blob I/O lends the child's own &mut OutsideTx to FencedBlobs and staging transactions at edges that do not yet receive a token (blob_io, blob_io_beside_siblings, beside_blob_io); removed once ADR 0255 \u00a71d threads OutsideTx through every caller."
     },
     {
       "path": "server/src/database/scope.rs",

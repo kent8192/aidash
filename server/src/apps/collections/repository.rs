@@ -1511,6 +1511,11 @@ async fn load_collection_and_rules_locked(
 	Ok((collection, rules, locked))
 }
 
+fn evidence_bytes(meta: &WriteMeta) -> CollectionsResult<i64> {
+	let value = serde_json::to_value(&meta.evidence).map_err(Error::from)?;
+	json_bytes(&value)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn apply_insert_in_tx(
 	tx: &mut dyn TransactionExecutor,
@@ -1527,7 +1532,8 @@ async fn apply_insert_in_tx(
 	validate_record_size(data).map_err(CollectionsError::from)?;
 	validate_record_rules_and_refs(&mut *tx, tenant, node, data, rules, locked_collections).await?;
 	let bytes = json_bytes(data)?;
-	duty_events::enforce_retained_quota(&mut *tx, tenant, bytes.saturating_mul(2))
+	let version_bytes = bytes.saturating_add(evidence_bytes(meta)?);
+	duty_events::enforce_retained_quota(&mut *tx, tenant, bytes.saturating_add(version_bytes))
 		.await
 		.map_err(CollectionsError::from)?;
 	let record_id = id.unwrap_or_else(|| {
@@ -1584,7 +1590,7 @@ async fn apply_insert_in_tx(
 		1,
 		ChangeKind::Inserted,
 		data,
-		bytes,
+		version_bytes,
 		&changed_fields,
 		meta,
 	)
@@ -1629,7 +1635,8 @@ async fn apply_update_in_tx(
 	validate_record_rules_and_refs(&mut *tx, tenant, node, &patched, rules, locked_collections)
 		.await?;
 	let new_bytes = json_bytes(&patched)?;
-	let delta = (new_bytes - row.payload_bytes).saturating_add(new_bytes);
+	let version_bytes = new_bytes.saturating_add(evidence_bytes(meta)?);
+	let delta = (new_bytes - row.payload_bytes).saturating_add(version_bytes);
 	duty_events::enforce_retained_quota(&mut *tx, tenant, delta)
 		.await
 		.map_err(CollectionsError::from)?;
@@ -1663,7 +1670,7 @@ async fn apply_update_in_tx(
 		new_version,
 		ChangeKind::Updated,
 		&patched,
-		new_bytes,
+		version_bytes,
 		&changed_fields,
 		meta,
 	)
@@ -1699,7 +1706,7 @@ async fn apply_delete_in_tx(
 			row.version,
 		));
 	}
-	let version_bytes = row.payload_bytes;
+	let version_bytes = row.payload_bytes.saturating_add(evidence_bytes(meta)?);
 	duty_events::enforce_retained_quota(&mut *tx, tenant, version_bytes)
 		.await
 		.map_err(CollectionsError::from)?;
@@ -1759,7 +1766,7 @@ async fn apply_restore_in_tx(
 	validate_record_size(&snapshot).map_err(CollectionsError::from)?;
 	validate_record_rules_and_refs(&mut *tx, tenant, node, &snapshot, rules, locked_collections)
 		.await?;
-	let version_bytes = row.payload_bytes;
+	let version_bytes = row.payload_bytes.saturating_add(evidence_bytes(meta)?);
 	duty_events::enforce_retained_quota(&mut *tx, tenant, version_bytes)
 		.await
 		.map_err(CollectionsError::from)?;
@@ -2271,6 +2278,29 @@ pub(crate) async fn list_record_versions(
 		.await
 		.map_err(framework)?;
 	rows.into_iter().map(version_view).collect()
+}
+
+pub(crate) async fn get_record_version(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	node: &str,
+	collection_id: Uuid,
+	record_id: Uuid,
+	version: i64,
+) -> CollectionsResult<Option<RecordVersionView>> {
+	get_collection_by_id(&mut *tx, tenant, node, collection_id, false).await?;
+	let row = RecordVersionRow::objects()
+		.filter(RecordVersionRow::field_tenant().eq(tenant.to_owned()))
+		.filter(RecordVersionRow::field_node().eq(node.to_owned()))
+		.filter(RecordVersionRow::field_collection_id().eq(collection_id))
+		.filter(RecordVersionRow::field_record_id().eq(record_id))
+		.filter(RecordVersionRow::field_version().eq(version))
+		.limit(1)
+		.all_with_executor(tx)
+		.await
+		.map_err(framework)?
+		.pop();
+	row.map(version_view).transpose()
 }
 
 pub(crate) async fn query_records(

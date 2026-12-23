@@ -1307,20 +1307,27 @@ class ChartsTest(unittest.TestCase):
         values = dict(self.base, execution=execution, environment={'nodeSelector': {'pool': 'execution'}})
         installer = select(render(self.aidash, values), 'DaemonSet', '-installer')
         self.assertEqual(installer['spec']['template']['spec']['nodeSelector'], {'pool': 'execution'})
-        states = []
-        for release in ('alpha', 'beta'):
-            guard = select(render(self.aidash, values, release), 'DaemonSet', '-guard')['spec']['template']['spec']
+        states, caches = [], []
+        for namespace, release in (('environment', 'alpha'), ('environment', 'beta'), ('other', 'alpha'),
+                                   # Joined with `-`, these two would share one directory.
+                                   ('team-blue', 'worker'), ('team', 'blue-worker')):
+            guard = select(render(self.aidash, values, release, namespace=namespace), 'DaemonSet', '-guard')['spec']['template']['spec']
             container = guard['containers'][0]
             path = next(volume['hostPath']['path'] for volume in guard['volumes'] if volume['name'] == 'state')
-            self.assertEqual(path, '/var/lib/aidash-node-guard/' + release)
+            self.assertEqual(path, f'/var/lib/aidash-node-guard/{namespace}/{release}')
             # The guard mounts no state directory that another release can also mount.
             self.assertEqual([volume['hostPath']['path'] for volume in guard['volumes']
                               if volume['hostPath']['path'].startswith('/var/lib/aidash-node-guard')], [path])
             self.assertIn({'name': 'AIDASH_GUARD_STATE', 'value': path}, container['env'])
+            self.assertNotIn('AIDASH_GUARD_LEGACY_STATE', {entry['name'] for entry in container['env']})
             self.assertIn({'name': 'state', 'mountPath': path}, container['volumeMounts'])
+            self.assertNotIn('legacy-state', {mount['name'] for mount in container['volumeMounts']})
+            self.assertNotIn('legacy-state', {volume['name'] for volume in guard['volumes']})
             self.assertEqual(container['readinessProbe']['exec']['command'], ['/opt/aidash/aidash-node-guard', 'ready'])
             states.append(path)
-        self.assertEqual(len(set(states)), 2)
+            caches.append(next(volume['hostPath']['path'] for volume in guard['volumes'] if volume['name'] == 'node-cache'))
+        self.assertEqual(len(set(states)), 5)
+        self.assertEqual(len(set(caches)), 5)
         custom = dict(values, execution=dict(execution, paths={'guardState': '/srv/guard'}))
         guard = select(render(self.aidash, custom), 'DaemonSet', '-guard')['spec']['template']['spec']
         self.assertIn({'name': 'state', 'hostPath': {'path': '/srv/guard', 'type': 'DirectoryOrCreate'}}, guard['volumes'])

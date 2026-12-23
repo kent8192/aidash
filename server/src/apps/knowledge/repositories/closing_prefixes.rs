@@ -1,5 +1,10 @@
 //! Short-lived provider request capture for the last accepted inference.
-use crate::{Error, Result, database::native, store::RunStore};
+use crate::{
+	Error, Result,
+	apps::execution::models::context_journal::RunContextJournal,
+	database::{lock_order::LockMode, native},
+	store::RunStore,
+};
 use aidash_domain::{
 	Run,
 	memory::closing::WireRequest,
@@ -92,6 +97,16 @@ pub(crate) async fn retain(
 			pool.scoped_with(outside, &scope, async |tx| {
 				if !opted_in(&mut **tx, run).await? {
 					return Ok(());
+				}
+				// An erased Run keeps no copy of its requests. The lock lets a
+				// concurrent erasure see this one.
+				if let Err(error) =
+					RunContextJournal::require_events(&mut **tx, run, LockMode::Share).await
+				{
+					return match error {
+						Error::JournalExpired => Ok(()),
+						error => Err(error),
+					};
 				}
 				let Some(latest) = native::query(
 					&Query::select()

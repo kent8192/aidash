@@ -45,12 +45,15 @@ pub trait OutputTransfer: Send {
 #[async_trait]
 pub trait OriginalSource: Send {
 	/// The bytes from `offset`, at most 4 MiB; empty only at the end.
-	async fn read_part(&mut self, offset: u64) -> Result<Vec<u8>>;
+	async fn read_part(&mut self, outside: &mut crate::OutsideTx, offset: u64) -> Result<Vec<u8>>;
 }
 
 /// What a one-shot operation needs: Runner requests, the original and a sink.
-pub trait OneShotPort: OutputTransfer + OriginalSource {}
-impl<T: OutputTransfer + OriginalSource> OneShotPort for T {}
+#[async_trait]
+pub trait OneShotPort: OutputTransfer {
+	/// [`OriginalSource::read_part`] with the token this port holds.
+	async fn original_part(&mut self, offset: u64) -> Result<Vec<u8>>;
+}
 
 /// The original an operation stages under `/references/original`.
 #[derive(Debug, Clone)]
@@ -265,9 +268,9 @@ impl OutputTransfer for Transport<'_> {
 }
 
 #[async_trait]
-impl OriginalSource for Transport<'_> {
-	async fn read_part(&mut self, offset: u64) -> Result<Vec<u8>> {
-		self.source.read_part(offset).await
+impl OneShotPort for Transport<'_> {
+	async fn original_part(&mut self, offset: u64) -> Result<Vec<u8>> {
+		self.source.read_part(self.outside, offset).await
 	}
 }
 
@@ -349,7 +352,7 @@ pub(super) async fn upload(port: &mut dyn OneShotPort, mut job: DocumentJob) -> 
 		let bytes = if job.input.size == 0 {
 			vec![]
 		} else {
-			port.read_part(offset).await?
+			port.original_part(offset).await?
 		};
 		let end = offset + bytes.len() as u64;
 		if end > job.input.size || (bytes.is_empty() && end < job.input.size) {
@@ -658,7 +661,7 @@ struct Empty;
 
 #[async_trait]
 impl OriginalSource for Empty {
-	async fn read_part(&mut self, _: u64) -> Result<Vec<u8>> {
+	async fn read_part(&mut self, _: &mut crate::OutsideTx, _: u64) -> Result<Vec<u8>> {
 		Ok(Vec::new())
 	}
 }
@@ -722,10 +725,21 @@ pub async fn render_once(
 	.await?;
 	let digest = observed["result_digest"].as_str().ok_or(Error::Forbidden)?;
 	let result = async {
-		let summary = (observed["status"] == "completed")
-			.then(|| rules::summary::<RenderSummary>(&observed))
-			.flatten()
-			.ok_or_else(|| Error::Conflict("PAGE_IMAGE_FAILED".into()))?;
+		if observed["status"] != "completed" {
+            let cause = &observed["error"];
+            if cause["code"] == "DEADLINE_EXPIRED" {
+                return Err(page_timeout());
+            }
+            let code = cause["code"].as_str().unwrap_or("UNKNOWN");
+            let diagnostic = cause["message"].as_str().unwrap_or("No Runner diagnostic");
+            // The last lines of a program's output name what stopped it.
+            let from = diagnostic.char_indices().rev().nth(511).map_or(0, |(at, _)| at);
+            let detail: String = format!("{code:.64}: {}", &diagnostic[from..]).chars()
+                .map(|c| if c.is_control() { ' ' } else { c }).collect();
+            return Err(Error::Conflict(format!("PAGE_IMAGE_FAILED: {detail}")));
+        }
+        let summary = rules::summary::<RenderSummary>(&observed)
+            .ok_or_else(|| Error::Conflict("PAGE_IMAGE_FAILED".into()))?;
 		match summary.state.as_str() {
 			"sheets" if target.visual.list_sheets => return Ok(summary),
             "text" if target.text_only => return Ok(summary),
@@ -746,12 +760,8 @@ pub async fn render_once(
 			}
 			"revisions_unavailable" => return Err(Error::Invalid("The document could not be displayed with revisions applied".into())),
             "office_timeout" => return Err(Error::Invalid("OFFICE_TIMEOUT: exporting the document exceeded 90 s".into())),
-			"page_timeout" => {
-				return Err(Error::Invalid(
-					"PAGE_TIMEOUT: the page took longer than 30 s to draw".into(),
-				));
-			}
-			_ => return Err(Error::Conflict("PAGE_IMAGE_FAILED".into())),
+			"page_timeout" => return Err(page_timeout()),
+            _ => return Err(Error::Conflict("PAGE_IMAGE_FAILED".into())),
 		}
 		let file = rules::output_file(&observed, rules::PAGE_IMAGE_OUTPUT)
 			.ok_or_else(|| Error::Conflict("PAGE_IMAGE_FAILED".into()))?;
@@ -789,6 +799,10 @@ impl OutputSink for Collected {
 		self.digest = Some(digest.to_owned());
 		Ok(())
 	}
+}
+
+fn page_timeout() -> Error {
+	Error::Invalid("PAGE_TIMEOUT: the page took longer than 30 s to draw".into())
 }
 
 #[cfg(test)]

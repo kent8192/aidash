@@ -421,16 +421,25 @@ impl Channels {
 	) -> Result<(ChannelAttachment, attachments::Download)> {
 		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 			async |outside| {
-				self.with_open(
-					outside,
-					thread,
-					"thread.read",
-					true,
-					async |runtime, lease, _authority| {
-						attachments::download(&runtime.store, lease, thread, attachment).await
-					},
-				)
-				.await
+				let (store, allowed) = self
+					.with_open(
+						&mut *outside,
+						thread,
+						"thread.read",
+						true,
+						async |runtime, lease, _authority| {
+							let allowed = attachments::allow_download(
+								&runtime.store,
+								lease,
+								thread,
+								attachment,
+							)
+							.await?;
+							Ok((runtime.store, allowed))
+						},
+					)
+					.await?;
+				allowed.open(&store, outside).await
 			},
 		))
 		.await

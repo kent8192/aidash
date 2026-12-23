@@ -839,6 +839,9 @@ pub(crate) async fn persist(
 		grant_id: None,
 		do_not_relearn: false,
 		fence_epoch: 0,
+		// No other source is a later version of this one.
+		canonical_source_key: None,
+		effective_at: Some(now),
 		metadata: json!({
 			"run_id":reader.run, "thread_id":reader.thread, "owner_subject":reader.subject,
 			"node":doc.node, "publishable":publishable,

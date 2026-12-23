@@ -114,14 +114,13 @@ async fn sample_outages(pool: Option<crate::database::native::Pool>) {
 	tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 	loop {
 		tick.tick().await;
-		let Ok(rows) = crate::database::provider_io::run_owner(
+		let Ok((rows, parked)) = crate::database::provider_io::run_owner(
 			crate::database::provider_io::run_root(async |outside| {
-				crate::apps::execution::repositories::outages::list(
-					outside,
-					&pool,
-					DeploymentScopeReason::UsageSampling,
-				)
-				.await
+				use crate::apps::execution::repositories::outages;
+				let reason = DeploymentScopeReason::UsageSampling;
+				let rows = outages::list(outside, &pool, reason).await?;
+				let parked = outages::parked_counts(outside, &pool, reason).await?;
+				Result::<_>::Ok((rows, parked))
 			}),
 		)
 		.await
@@ -149,6 +148,8 @@ async fn sample_outages(pool: Option<crate::database::native::Pool>) {
 			}
 			metrics::gauge!("aidash_outages_open", "kind"=>kind).set(incidents as f64);
 			metrics::gauge!("aidash_outage_oldest_seconds", "kind"=>kind).set(oldest as f64);
+			metrics::gauge!("aidash_outage_parked_runs", "kind"=>kind)
+				.set(*parked.get(kind).unwrap_or(&0) as f64);
 			for reason in [
 				"timeout",
 				"transport",

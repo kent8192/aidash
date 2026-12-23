@@ -52,7 +52,7 @@ fn correction_and_fresh_start_replay_across_a_window_change() {
 	push(
 		&mut events,
 		progress(json!({
-			"item_id":"0","revision":1,"entries":["d"],
+			"item_id":"0","entries":["d"],
 			"pending_notices":[{"recipient":"d","messages":["Revise the page"]}]
 		})),
 	);
@@ -93,10 +93,9 @@ fn correction_and_fresh_start_replay_across_a_window_change() {
 }
 
 #[test]
-fn a_legacy_retry_reuses_only_the_live_attempt() {
+fn a_retry_reuses_only_the_live_attempt() {
 	let (mut state, mut events) = setup(2);
-	let batch = take(&state);
-	events.push(accept(&mut state, batch));
+	events.extend(take(&mut state));
 	events.push(accept(
 		&mut state,
 		settle(0, task(0, 1), Outcome::Retry("pod lost".into())),
@@ -116,7 +115,7 @@ fn a_legacy_retry_reuses_only_the_live_attempt() {
 	}
 
 	// A delayed confirmation for the completed item must not affect
-	// the still-reusable Task from the same legacy Taken record.
+	// the still-reusable Task of its sibling.
 	push(
 		&mut events,
 		json!({"item_task_ended":{
@@ -161,25 +160,8 @@ fn a_legacy_retry_reuses_only_the_live_attempt() {
 #[test]
 fn recovery_rechecks_the_saved_hold_and_first_eligible_item() {
 	let (mut state, mut events) = setup(2);
-	let batch = take(&state);
-	// The old host could persist child bindings in a full queue delta.
-	// Use Taken only to obtain the old snapshot. Its event is absent here.
-	accept(&mut state, batch);
-	let mut snapshot = json!(state.queues);
-	// Taken now starts attempts. The legacy wire format had no such map.
-	assert_eq!(
-		snapshot["q"]["attempts"]["0"]["1"]["item_task"],
-		json!(task(0, 1))
-	);
-	snapshot["q"].as_object_mut().unwrap().remove("attempts");
-	assert!(snapshot["q"].get("attempts").is_none());
-	push(
-		&mut events,
-		json!({"items_advanced":{"revision":1,"queues":snapshot}}),
-	);
-	let legacy = fold(&events).unwrap();
-	assert_eq!(legacy.queues["q"].state.running_count(), 2);
-	assert!(!legacy.requires_lifecycle_writer());
+	events.extend(take(&mut state));
+	assert_eq!(state.queues["q"].state.running_count(), 2);
 	events.push(accept(
 		&mut state,
 		settle(0, task(0, 1), Outcome::Retry("pod lost".into())),
@@ -246,7 +228,7 @@ fn post_stop_history_waits_for_both_settled_and_cancelled_runs() {
 	push(
 		&mut events,
 		progress(json!({
-			"item_id":"0","revision":1,"entries":["d"],
+			"item_id":"0","entries":["d"],
 			"history":[{"seq":1,"operation":"start"}],"next_seq":2
 		})),
 	);
@@ -292,7 +274,7 @@ fn post_stop_history_waits_for_both_settled_and_cancelled_runs() {
 	push(
 		&mut events,
 		progress(json!({
-			"item_id":"0","revision":1,"entries":["d"],
+			"item_id":"0","entries":["d"],
 			"history":[{"seq":1,"operation":"published"}],"next_seq":2
 		})),
 	);
@@ -378,149 +360,29 @@ fn legacy_participant_stop_does_not_wait_for_an_unwritten_confirmation() {
 
 #[test]
 fn unknown_or_ambiguous_journal_input_is_not_silently_downgraded() {
-	let (state, mut events) = setup(1);
-	let mut mixed = progress(json!({"item_id":"0","revision":1}));
-	mixed["items_advanced"]["queues"]["other"] = json!(state.queues["q"]);
-	let legacy = json!({"items_advanced":{"revision":1,"queues":state.queues}});
+	let (state, events) = setup(1);
 	let mut envelope = json!(events.last().unwrap());
 	envelope["future_dispatch"] = json!({"item":"0"});
 	assert!(serde_json::from_value::<Event>(envelope).is_err());
 	for change in [
-		mixed,
+		// A full queue delta could reset a live item, and progress that names
+		// a revision could move an attempt off its pin (ADR 0260).
+		json!({"items_advanced":{"revision":1,"queues":state.queues}}),
+		progress(json!({"item_id":"0","revision":1})),
+		progress(json!({"item_id":"0","document":state.topology.unwrap().document})),
+		json!({"taken":{"queue":"q","tasks":{"0":task(0,1)},"budget_refused":false}}),
 		json!({"unknown_dispatch":{"queue":"q"}}),
 		json!({"item_dispatched":{
 			"queue":"q","item":"0","task":task(0,1),"budget_refused":false,"attempt":2
 		}}),
-		progress(json!({"item_id":"0","revision":1,"phase":"running"})),
-		progress(json!({"item_id":"0","revision":1,"participants":{}})),
+		progress(json!({"item_id":"0","phase":"running"})),
+		progress(json!({"item_id":"0","participants":{}})),
 	] {
 		assert!(
 			serde_json::from_value::<Change>(change.clone()).is_err(),
 			"{change}"
 		);
 	}
-
-	// A full-state delta from a stale writer could reset a live item to
-	// Pending. Do not let it override a previously consumed slot.
-	push(
-		&mut events,
-		json!({"item_dispatched":{
-			"queue":"q","item":"0","task":task(0,1),"budget_refused":false
-		}}),
-	);
-	push(&mut events, legacy);
-	assert!(matches!(fold(&events), Err(Refusal::Invalid(_))));
-}
-
-#[test]
-fn legacy_delta_keeps_taken_history_and_only_the_last_live_seat() {
-	let (mut state, mut events) = setup(1);
-	let first = take(&state);
-	events.push(accept(&mut state, first));
-	events.push(accept(
-		&mut state,
-		settle(0, task(0, 1), Outcome::Retry("pod lost".into())),
-	));
-	let second = take(&state);
-	events.push(accept(&mut state, second));
-	let worker = Uuid::from_u128(801);
-	let replaced = Uuid::from_u128(802);
-	let current = Uuid::from_u128(803);
-	let mut delta = json!(state.queues["q"]);
-	delta.as_object_mut().unwrap().remove("attempts");
-	delta["state"]["items"] = json!({});
-	for run in [replaced, current] {
-		delta["executions"] = json!({"0":{
-			"item_id":"0","revision":1,"phase":"running","entries":["d"],
-			"participants":{"d":{
-				"name":"d","kind":"agent","task":worker,"run":run,"status":"working","attempts":1
-			}}
-		}});
-		push(
-			&mut events,
-			json!({"items_advanced":{"revision":1,"queues":{"q":delta}}}),
-		);
-	}
-
-	// Even a late acknowledgement of the first Task must still resolve.
-	push(
-		&mut events,
-		json!({"item_task_ended":{
-			"queue":"q","item":"0","attempt":1,"task":task(0,1)
-		}}),
-	);
-	let mut restored = fold(&events).unwrap();
-	let attempts = &restored.queues["q"].attempts["0"];
-	assert!(attempts[&1].item_task_ended);
-	assert!(!attempts[&2].item_task_ended);
-	assert_eq!(attempts[&2].item_task, task(0, 2));
-	assert_eq!(attempts[&2].participants["d"].run, Some(current));
-	assert!(!attempts[&2].runs.contains_key(&replaced));
-	assert!(
-		restored
-			.used_tasks
-			.is_superset(&[task(0, 1), task(0, 2), worker].into())
-	);
-	let (receipt, effects) = accept_with_effects(&mut restored, settle(0, task(0, 2), done()));
-	assert_eq!(effects, vec![Effect::CancelRun { run: current }]);
-	events.push(receipt);
-	assert!(!restored.finished());
-	push(
-		&mut events,
-		json!({"run_ended":{"task":worker,"run":current,"phase":"COMPLETED"}}),
-	);
-	assert!(fold(&events).unwrap().finished());
-}
-
-#[test]
-fn legacy_terminal_snapshot_keeps_a_settled_run_confirmable() {
-	let (mut state, mut events) = setup(1);
-	let batch = take(&state);
-	events.push(accept(&mut state, batch));
-	let worker = Uuid::from_u128(901);
-	let run = Uuid::from_u128(902);
-	let mut delta = json!(state.queues["q"]);
-	delta.as_object_mut().unwrap().remove("attempts");
-	delta["state"]["items"] = json!({});
-	delta["executions"] = json!({"0":{
-		"item_id":"0","revision":1,"phase":"running","entries":["d"],
-		"participants":{"d":{
-			"name":"d","kind":"agent","task":worker,"run":run,"status":"working","attempts":1
-		}}
-	}});
-	push(
-		&mut events,
-		json!({"items_advanced":{"revision":1,"queues":{"q":delta}}}),
-	);
-	push(
-		&mut events,
-		json!({"settled":{
-			"queue":"q","item":"0","task":task(0,1),"outcome":{"completed":{"summary":"ok"}}
-		}}),
-	);
-	// The former host could persist an execution snapshot after settlement.
-	// A terminal seat is not proof that its Run has stopped.
-	delta["executions"]["0"]["phase"] = json!("completed");
-	delta["executions"]["0"]["participants"]["d"]["status"] = json!("completed");
-	push(
-		&mut events,
-		json!({"items_advanced":{"revision":1,"queues":{"q":delta}}}),
-	);
-	let waiting = fold(&events).unwrap();
-	assert!(waiting.has_unconfirmed_run_end(run));
-	assert!(!waiting.finished());
-	assert!(waiting.current_attempt("q", "0").unwrap().runs[&run].is_live());
-	push(
-		&mut events,
-		json!({"run_ended":{"task":worker,"run":run,"phase":"CANCELLED"}}),
-	);
-	let confirmed = fold(&events).unwrap();
-	assert!(confirmed.finished());
-	assert!(confirmed.unconfirmed_ends().is_empty());
-	assert_eq!(
-		confirmed.queues["q"].state.items["0"].status,
-		Status::Completed
-	);
 }
 
 #[test]
@@ -531,7 +393,7 @@ fn empty_progress_has_the_same_lifecycle_boundary_before_and_after_storage() {
 		&mut state,
 		Change::ItemsAdvanced(Box::new(ItemProgress {
 			revision,
-			queues: QueueDeltas::Progress(BTreeMap::new()),
+			queues: BTreeMap::new(),
 			work: None,
 			draining: None,
 		})),
@@ -1526,6 +1388,7 @@ fn historical_external_agent_topology_and_legacy_outage_replay_cleanly() {
 			links: BTreeMap::new(),
 			limits: BTreeMap::new(),
 			bindings: BTreeMap::new(),
+			confirmed_inputs: vec![],
 		})),
 	);
 	assert!(matches!(reason, Some(Refusal::Invalid(_))));
@@ -1542,6 +1405,7 @@ fn historical_external_agent_topology_and_legacy_outage_replay_cleanly() {
 			links: BTreeMap::new(),
 			limits: BTreeMap::new(),
 			bindings: BTreeMap::new(),
+			confirmed_inputs: vec![],
 		})),
 		send_hold: None,
 		additional_send_holds: vec![],
