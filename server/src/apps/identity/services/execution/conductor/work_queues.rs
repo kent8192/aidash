@@ -9431,13 +9431,13 @@ pub(crate) async fn evaluation_pass_at(f: &Federation, now: DateTime<Utc>) -> Re
 			}
 			if !more {
 				for (id, tenant, sequence) in
-					outbox::legacy_recovery_cards(&f.store, &scope, &seen_cards).await?
+					Box::pin(outbox::legacy_recovery_cards(&f.store, &scope, &seen_cards)).await?
 				{
 					if evaluate_one(outside, f, &tenant, id, now).await? {
 						outbox::mark_legacy_checked(id, sequence);
 					}
 				}
-				drain_external_agent_profile_wakes(f, now).await?;
+				Box::pin(drain_external_agent_profile_wakes(f, now)).await?;
 				return Ok(());
 			}
 		}
