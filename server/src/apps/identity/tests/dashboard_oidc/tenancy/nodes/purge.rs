@@ -949,7 +949,11 @@ async fn node_purge_erases_owned_files_and_rows_and_preserves_sibling_and_tenant
 		2
 	);
 	// Retrying a completed sweep neither resurrects nor reclaims sibling files.
-	node_purge::sweep(&d.federation.store, 365).await.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		node_purge::sweep(outside, &d.federation.store, 365).await
+	}))
+	.await
+	.unwrap();
 	assert!(blob_path(storage.path(), &tenant, work[1].1).exists());
 	let (status, management) = d
 		.as_deployment_administrator("GET", &management_path, Value::Null)
@@ -1196,7 +1200,13 @@ async fn node_purge_refuses_an_unclassified_migrated_table_before_claiming_or_er
 		)
 		.to_string(reinhardt::query::PostgresQueryBuilder);
 	sqlx::query(&create).execute(&owner).await.unwrap();
-	assert!(node_purge::sweep(&d.federation.store, 365).await.is_err());
+	assert!(
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			node_purge::sweep(outside, &d.federation.store, 365).await
+		}))
+		.await
+		.is_err()
+	);
 	assert_eq!(
 		d.count(&format!("SELECT count(*) FROM nodes WHERE name='{node}'"))
 			.await,

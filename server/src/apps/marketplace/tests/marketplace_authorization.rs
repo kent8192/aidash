@@ -2562,7 +2562,12 @@ async fn live_dependency_and_consent_leases_order_installation_with_revocation(
 	} else {
 		None
 	};
-	barrier.commit().await.unwrap();
+	if let Some(barrier) = event_barrier_tx {
+		barrier.commit().await.unwrap();
+	}
+	if let Some(barrier) = tracked_barrier {
+		barrier.commit().await.unwrap();
+	}
 	let result = installing.await.unwrap();
 	if let Some(task) = revoking {
 		task.await.unwrap();

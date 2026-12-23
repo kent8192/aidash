@@ -685,7 +685,7 @@ async fn respond(
 					})
 					.await
 				}
-				Err(response) => response,
+				Err(response) => *response,
 			}
 		}
 		Err(error) => error_response(error),
@@ -860,7 +860,7 @@ async fn dispatch_with_headers(
 					plain(StatusCode::INTERNAL_SERVER_ERROR, "app proxy under test")
 				}
 				Ok(None) => file_view(authority, host, cookie, method, path, || Ok(())).await,
-				Err(response) => response,
+				Err(response) => *response,
 			}
 		}
 		Err(error) => error_response(error),

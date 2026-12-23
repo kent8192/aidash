@@ -167,7 +167,9 @@ async fn dependency_relations_prevent_target_deletion_and_thread_changes(
 			)],
 			true,
 			|delete| {
-				delete.and_where(reinhardt::query::Expr::col("id").eq(target.id));
+				delete.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(target.id)),
+				);
 			},
 		)
 		.await;
@@ -185,7 +187,9 @@ async fn dependency_relations_prevent_target_deletion_and_thread_changes(
 			|update| {
 				update
 					.value(reinhardt::query::Alias::new("thread_id"), other.id)
-					.and_where(reinhardt::query::Expr::col("id").eq(id));
+					.and_where(
+						reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(id)),
+					);
 			},
 		)
 		.await;
@@ -204,7 +208,9 @@ async fn dependency_relations_prevent_target_deletion_and_thread_changes(
 			)],
 			true,
 			|delete| {
-				delete.and_where(reinhardt::query::Expr::col("id").eq(source.id));
+				delete.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(source.id)),
+				);
 			},
 		)
 		.await
@@ -230,7 +236,9 @@ async fn dependency_relations_prevent_target_deletion_and_thread_changes(
 			)],
 			true,
 			|delete| {
-				delete.and_where(reinhardt::query::Expr::col("id").eq(target.id));
+				delete.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(target.id)),
+				);
 			},
 		)
 		.await
