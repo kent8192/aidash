@@ -77,8 +77,8 @@ pub(crate) struct Scan {
 	matcher: Option<regex::Regex>,
 	limit: usize,
 	files: Vec<Candidate>,
-	/// Where the search continues when every planned file is read.
-	rest: Option<SearchCursor>,
+	/// The file the search continues with when every planned file is read.
+	rest: Option<(Uuid, SearchCursor)>,
 }
 
 /// The matches a search collects, up to its limit.
@@ -234,12 +234,13 @@ pub(super) async fn files(
 				planned.is_full()
 			};
 			if full {
-				rest = Some(SearchCursor {
+				let next = SearchCursor {
 					query: query.clone(),
 					node: drive.node.clone(),
 					path,
 					line: 0,
-				});
+				};
+				rest = Some((entry.id, next));
 				break 'drives;
 			}
 			if matches!(input.mode, SearchMode::Path) {
@@ -269,7 +270,7 @@ pub(super) async fn files(
 		}
 	}
 	if planned.files.is_empty() {
-		paths.next = rest;
+		paths.next = rest.map(|(_, next)| next);
 		return paths.answer(access, run).await;
 	}
 	Ok(Step::Outside(Fetch::Search(Scan {
@@ -400,8 +401,10 @@ impl Scan {
 				}
 			}
 		}
-		found.next = self.rest;
-		Ok(found)
+		Ok(match self.rest {
+			Some((entry, next)) => found.until(entry, next),
+			None => found,
+		})
 	}
 }
 

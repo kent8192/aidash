@@ -13,7 +13,7 @@ use crate::{
 };
 use aidash_application::OutsideTx;
 use aidash_domain::{
-	media::{MediaHandle, MediaSource},
+	media::{MediaHandle, MediaSource, ModelMedia},
 	provider::{ContentPart, MEDIA_HEADER_BYTES, validate_media_header},
 };
 use reinhardt::query::{
@@ -45,9 +45,25 @@ pub(super) async fn reads_verified(store: &Store) -> aidash_application::Result<
 pub(crate) struct CheckedMedia {
 	checked: HashSet<(String, String)>,
 	missing: usize,
+	/// Digests of Thread Attachments whose bytes are gone, when the batch can
+	/// go on without them.
+	lost: Option<HashSet<String>>,
 }
 
 impl CheckedMedia {
+	/// For media a Run selected: a Thread Attachment whose bytes are gone is
+	/// reported to the model as unavailable, and the other media are sent.
+	pub(crate) fn selected() -> Self {
+		Self {
+			lost: Some(HashSet::new()),
+			..Self::default()
+		}
+	}
+
+	pub(crate) fn lost(&self) -> HashSet<String> {
+		self.lost.clone().unwrap_or_default()
+	}
+
 	/// The stored originals among `parts` that are not checked yet. A WAV this
 	/// Node rendered needs no check: its source had one.
 	pub(crate) fn unchecked(&self, parts: &[ContentPart]) -> Vec<MediaHandle> {
@@ -76,23 +92,42 @@ impl CheckedMedia {
 		tenant: &str,
 		handles: Vec<MediaHandle>,
 	) -> Result<()> {
-		let mut missing = false;
+		let mut missing = Vec::new();
 		for handle in handles {
 			let end = handle.size_bytes.min(MEDIA_HEADER_BYTES as u64);
 			let head = StoredBlob::new(tenant, &handle.sha256, handle.size_bytes)
 				.read(store, outside, 0..end)
 				.await?;
 			let Some(head) = head else {
-				missing = true;
+				missing.push(handle);
 				continue;
 			};
 			validate_media_header(&handle.media_type, &head)?;
 			self.checked.insert((handle.sha256, handle.media_type));
 		}
-		if missing {
-			self.missing += 1;
-			if self.missing >= MISSING_ROUNDS {
-				return Err(Error::NotFound("media object unavailable".into()));
+		self.count_missing(missing)
+	}
+
+	fn count_missing(&mut self, missing: Vec<MediaHandle>) -> Result<()> {
+		if missing.is_empty() {
+			return Ok(());
+		}
+		self.missing += 1;
+		if self.missing < MISSING_ROUNDS {
+			return Ok(());
+		}
+		for handle in missing {
+			match (&mut self.lost, &handle.source) {
+				(
+					Some(lost),
+					MediaSource::BlobStore {
+						selection: ModelMedia::ThreadAttachment(_),
+						..
+					},
+				) => {
+					lost.insert(handle.sha256);
+				}
+				_ => return Err(Error::NotFound("media object unavailable".into())),
 			}
 		}
 		Ok(())

@@ -5982,21 +5982,22 @@ impl Guard {
 		request: aidash_application::ports::execution::MediaRequest<'_>,
 	) -> Result<Vec<crate::provider::ContentPart>> {
 		use aidash_application::ports::execution::MediaRequest;
-		let mut checked = CheckedMedia::default();
+		let mut checked = CheckedMedia::selected();
 		loop {
-			let parts = aidash_application::execution::media::selected(
-				outside,
-				&mut crate::bootstrap::selected_media(
-					store,
-					&self.run,
-					self.authority(),
-					self.remote
-						.as_ref()
-						.map(|f| crate::federation::Home::new(f.clone(), self.run.clone())),
-				),
-				request,
-			)
-			.await?;
+			let mut scope = crate::bootstrap::selected_media(
+				store,
+				&self.run,
+				self.authority(),
+				self.remote
+					.as_ref()
+					.map(|f| crate::federation::Home::new(f.clone(), self.run.clone())),
+			);
+			scope.lost = checked.lost();
+			let parts =
+				aidash_application::execution::media::selected(outside, &mut scope, request)
+					.await?;
+			// Its lease guard would keep the check below waiting.
+			drop(scope);
 			// Only a new selection has its first bytes checked: a replayed one
 			// names the same digest (ADR 0246).
 			let unchecked = match request {

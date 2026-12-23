@@ -330,6 +330,8 @@ pub(crate) struct SelectedMedia<'a> {
 	authority: crate::apps::identity::services::execution::WorkerAuthority,
 	lease: Option<OwnedRwLockWriteGuard<crate::apps::identity::services::execution::AuthoritySlot>>,
 	home: Option<crate::federation::Home>,
+	/// Digests of Thread Attachments whose bytes are gone from the blob store.
+	pub(crate) lost: std::collections::HashSet<String>,
 }
 impl<'a> SelectedMedia<'a> {
 	pub(crate) fn new(
@@ -345,6 +347,7 @@ impl<'a> SelectedMedia<'a> {
 			authority,
 			lease: None,
 			home,
+			lost: Default::default(),
 		}
 	}
 
@@ -752,6 +755,9 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 				}
 				let size_u64 = u64::try_from(size_bytes)
 					.map_err(|_| aidash_application::Error::Conflict("OBJECT_INTEGRITY".into()))?;
+				if object_id.is_some() && self.lost.contains(&sha256) {
+					return Ok(HandleResolution::Unavailable);
+				}
 				let (header, source) = if object_id.is_some() {
 					(
 						None,
@@ -808,10 +814,17 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 						.wav_rendition_handle(thread, &meta, att_sel.message_id)
 						.await;
 						if let Some(render) = render {
-							authority
+							match authority
 								.render_media(outside, slot, store, run, render)
-								.await?;
-							continue;
+								.await
+							{
+								Ok(()) => continue,
+								// The recording's bytes or its row are gone.
+								Err(crate::Error::NotFound(_)) => {
+									return Ok(HandleResolution::Unavailable);
+								}
+								Err(error) => return Err(error.into()),
+							}
 						}
 						let handle = handle?.ok_or_else(|| {
 							aidash_application::Error::NotFound("WAV rendition unavailable".into())
