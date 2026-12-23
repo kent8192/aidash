@@ -27,20 +27,20 @@ pub trait PermissionScope: Send {
 		tenant: &str,
 	) -> Result<Option<crate::ports::authorization::threads::ThreadOwner>>;
 }
+/// Work that borrows one [`PermissionScope`] and leaves the transaction with its scope.
+pub type PermissionScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(&'s mut dyn PermissionScope, Within<'s, 'o>) -> BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 pub trait PermissionRepository: Send + Sync {
 	fn principal(&self) -> Principal;
 	fn node_id(&self) -> &str;
 	fn with_scope<'o>(
 		&'o self,
 		outside: &'o mut OutsideTx,
-		work: Box<
-			dyn for<'s> FnOnce(
-					&'s mut dyn PermissionScope,
-					Within<'s, 'o>,
-				) -> BoxFuture<'s, Result<()>>
-				+ Send
-				+ 'o,
-		>,
+		work: PermissionScopeWork<'o>,
 	) -> BoxFuture<'o, Result<()>>;
 }
 

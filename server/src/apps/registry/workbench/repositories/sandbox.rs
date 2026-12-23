@@ -71,7 +71,7 @@ impl SandboxRepository for Repository {
 		let capabilities = self.store.capabilities.clone();
 		Box::pin(async move {
 			tenant_actions.check_binding(pool).await?;
-			let tenancy = actor.tenancy().map_err(crate::Error::from)?;
+			let tenancy = actor.tenancy()?;
 			pool.scoped_boxed(outside, &tenancy, move |tx, _within| {
 				Box::pin(async move {
 					let mut scope = Scope {

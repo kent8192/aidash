@@ -248,10 +248,12 @@ pub(crate) struct Reservations {
 }
 
 impl Reservations {
+	#[cfg(test)]
 	pub(crate) fn tenant(&self) -> &str {
 		&self.tenant
 	}
 
+	#[cfg(test)]
 	pub(crate) fn items(&self) -> &[Reserved] {
 		&self.items
 	}

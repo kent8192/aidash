@@ -98,6 +98,11 @@ impl FixtureEnv {
 		}
 	}
 
+	/// An open transaction for tests that settle it themselves.
+	pub async fn begin(&self) -> native::Transaction {
+		self.store.pool.begin(&self.tenancy).await.unwrap()
+	}
+
 	pub async fn with_tx<T>(
 		&self,
 		work: impl for<'t> AsyncFnOnce(&'t mut native::Transaction) -> crate::Result<T>,

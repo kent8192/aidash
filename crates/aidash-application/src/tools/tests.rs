@@ -445,7 +445,7 @@ async fn builtin_memory_failures_are_tool_data(mut fixture: Fixture) {
 	let tool = &super::builtins()["memory_recall"];
 	let query = json!({"text":"question","time":null,"kinds":[],"max_tokens":100});
 	let result = invoke_builtin(
-		&tool,
+		tool,
 		&ToolContext {
 			operations: &fixture.operations,
 			run: &fixture.run,

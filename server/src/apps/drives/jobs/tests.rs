@@ -1817,14 +1817,17 @@ async fn drive_job_transfers_of_one_claim_take_turns_and_survive_a_retry(databas
 		with_outside(async |outside| staging.reserve(outside, &owner, &wanted, true).await)
 			.await
 			.unwrap();
-	let uploads = reserved.into_iter().zip(files).map(|(reservation, file)| {
-		let (store, key) = (f.store.clone(), owner.lease_key());
-		crate::database::provider_io::try_isolated_root(move |outside| {
-			Box::pin(async move {
-				upload_bytes_reserved(outside, &store, &key, &reservation, file.1).await
+	let uploads = reserved
+		.into_iter()
+		.zip(files.clone())
+		.map(|(reservation, file)| {
+			let (store, key) = (f.store.clone(), owner.lease_key());
+			crate::database::provider_io::try_isolated_root(move |outside| {
+				Box::pin(async move {
+					upload_bytes_reserved(outside, &store, &key, &reservation, file.1).await
+				})
 			})
-		})
-	});
+		});
 	for upload in futures_util::future::join_all(uploads).await {
 		upload.unwrap().unwrap();
 	}

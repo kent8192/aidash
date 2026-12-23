@@ -228,7 +228,6 @@ pub(crate) enum ItemOutcome {
 	},
 	AcpApiKeyRequired {
 		profile: ExternalAcpProfileKey,
-		secret_name: String,
 		reason: String,
 	},
 	AcpAllowanceExhausted {
@@ -1300,6 +1299,7 @@ fn group_pass_notices_by_queue(
 
 /// Group upstream `pass` notices targeting Work Queues into one item per destination queue
 /// so multi-entry passes start a single isolated Item Execution rather than splitting per entry.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn enqueue_pass_notices(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
@@ -4671,7 +4671,7 @@ async fn participate_in_item_inner(
 					"Cannot ask across Work Queue boundaries; use pass instead.".into(),
 				));
 			}
-			let req_id = aidash_domain::topology::team::ask_request_id(run.id, &key);
+			let req_id = aidash_domain::topology::team::ask_request_id(run.id, key);
 			if let Err(cycle) = deadlock::check_proposed_ask(
 				state,
 				&queue_name,
@@ -6009,13 +6009,9 @@ fn classify_outcome(completion: &Completion) -> ItemOutcome {
 				credential_generation: *credential_generation,
 			},
 			ExternalAgentSignal::ApiKeyRequired {
-				profile,
-				secret_name,
-				reason,
-				..
+				profile, reason, ..
 			} => ItemOutcome::AcpApiKeyRequired {
 				profile: profile.clone(),
-				secret_name: secret_name.clone(),
 				reason: reason.clone(),
 			},
 			ExternalAgentSignal::ApiKeyRejected {
@@ -8643,9 +8639,10 @@ async fn dispatch_node(
 			.await?;
 		// The peer call released the lease. Only acknowledge the same grant
 		// in a fresh Journal view, leaving concurrent deliveries intact.
-		let mut access = authority.access.write().await;
-		if teams::lock_open_root(&mut access, card).await?
-			&& let Some(mut state) = super::saved(&mut access, card).await?
+		let mut slot = authority.access.write().await;
+		let access = slot.active_mut()?;
+		if teams::lock_open_root(access, card).await?
+			&& let Some(mut state) = super::saved(access, card).await?
 			&& let Some(PendingNode::Dispatch { task: id, .. }) =
 				state.runtime.pending_nodes.get(&key)
 			&& *id == task
@@ -11356,7 +11353,6 @@ mod tests {
 		assert!(matches!(
 			JournalOutcome::from(ItemOutcome::AcpApiKeyRequired {
 				profile: profile.clone(),
-				secret_name: "anthropic_api_key".into(),
 				reason: "missing".into(),
 			}),
 			JournalOutcome::Retry(err) if err == "missing"

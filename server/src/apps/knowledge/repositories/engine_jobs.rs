@@ -1128,7 +1128,7 @@ where
 	let mut reported = started;
 	let mut ceiling = std::time::Duration::from_millis(50);
 	loop {
-		match settle_claim_once(policy, |deadline| write(deadline)).await {
+		match settle_claim_once(policy, &mut write).await {
 			Ok(()) => return Ok(()),
 			Err(SettlementError::AmbiguousCommit { error, .. })
 			| Err(SettlementError::NonRetryable { error, .. }) => return Err(error),

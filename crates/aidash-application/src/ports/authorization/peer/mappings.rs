@@ -59,6 +59,16 @@ pub trait MappingAccess: Send {
 	fn environment(&mut self) -> &mut Value;
 	fn context(&mut self) -> &mut Value;
 }
+/// Work that borrows one [`MappingWrite`] and leaves the transaction with its scope.
+pub type MappingWriteWork<'o> = Box<
+	dyn for<'s> FnOnce(
+			&'s mut dyn MappingWrite,
+			crate::outside_tx::Within<'s, 'o>,
+		) -> futures_util::future::BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 #[async_trait]
 pub trait MappingRepository: Send + Sync {
 	type Access: MappingAccess;
@@ -68,14 +78,7 @@ pub trait MappingRepository: Send + Sync {
 		outside: &'o mut crate::OutsideTx,
 		scope: &'o TenancyScope,
 		enabled: bool,
-		work: Box<
-			dyn for<'s> FnOnce(
-					&'s mut dyn MappingWrite,
-					crate::outside_tx::Within<'s, 'o>,
-				) -> futures_util::future::BoxFuture<'s, Result<()>>
-				+ Send
-				+ 'o,
-		>,
+		work: MappingWriteWork<'o>,
 	) -> futures_util::future::BoxFuture<'o, Result<()>>;
 	async fn resolved(
 		&self,

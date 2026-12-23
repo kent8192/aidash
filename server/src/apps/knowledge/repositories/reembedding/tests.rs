@@ -1082,7 +1082,7 @@ async fn unsent_switch_preserves_embedding_calls(
 					embedding_calls.fetch_add(1, Ordering::SeqCst);
 					Ok(None)
 				},
-				async |_, _, _| panic!("unsent replacement reached provider"),
+				async |_, _| panic!("unsent replacement reached provider"),
 			)
 			.await
 		},

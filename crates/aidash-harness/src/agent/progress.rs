@@ -169,6 +169,15 @@ impl ProgressBuffer {
 		self.wake.notify_one();
 	}
 
+	/// The Run may no longer publish this attempt's output. Drops what is
+	/// pending and every later offer, so the flusher stores nothing more.
+	pub(super) fn close(&self) {
+		let mut pending = self.pending();
+		pending.closed = true;
+		pending.items = Vec::new();
+		pending.bytes = 0;
+	}
+
 	/// Store pending progress every `FLUSH_INTERVAL`, or sooner once
 	/// `FLUSH_BYTES` are pending, until the remainder after `finish` is stored.
 	/// Called only after `finish`, it stores withheld progress in one pass.
@@ -238,10 +247,7 @@ impl ProgressBuffer {
 			};
 			if let Err(error) = appended {
 				tracing::warn!(run_id = %run_id, %attempt, %error, "inference progress append failed; progress display stops for this attempt");
-				let mut pending = self.pending();
-				pending.closed = true;
-				pending.items = Vec::new();
-				pending.bytes = 0;
+				self.close();
 				return;
 			}
 			if finished {

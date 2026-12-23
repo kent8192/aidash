@@ -139,7 +139,7 @@ async fn thread_run_waiting_behind_deletion_cannot_create_an_area(
 
 	// Hold the Thread row while the delete request queues first. The later
 	// run request must wait behind it, then observe the committed deletion.
-	let (blocker, blocker_pid) = hold_thread_lock(c.f.store.pool.fixture_driver(), thread).await;
+	let (blocker, blocker_pid) = hold_thread_lock(&c.f.store.pool, thread).await;
 
 	let delete_app = c.app.clone();
 	let delete_token = c.token.clone();

@@ -28,20 +28,20 @@ pub trait ProfileDraftScope: Send {
 	async fn draft(&mut self, id: Uuid) -> Result<Draft>;
 	async fn authorize(&mut self, draft: &Draft, action: &str, shares: bool) -> Result<()>;
 }
+/// Work that borrows one [`ProfileDraftScope`] and leaves the transaction with its scope.
+pub type ProfileDraftScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(&'s mut dyn ProfileDraftScope, Within<'s, 'o>) -> BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 #[async_trait]
 pub trait ProfileRepository: Send + Sync {
 	fn principal(&self) -> Principal;
 	fn with_draft<'o>(
 		&'o self,
 		outside: &'o mut OutsideTx,
-		work: Box<
-			dyn for<'s> FnOnce(
-					&'s mut dyn ProfileDraftScope,
-					Within<'s, 'o>,
-				) -> BoxFuture<'s, Result<()>>
-				+ Send
-				+ 'o,
-		>,
+		work: ProfileDraftScopeWork<'o>,
 	) -> BoxFuture<'o, Result<()>>;
 	/// Preserve the existing ordered 100-row native profile transaction.
 	async fn page(&self, tenant: &str) -> Result<Vec<TestProfile>>;

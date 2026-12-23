@@ -229,8 +229,8 @@ pub(super) async fn release(
 /// The claims this process holds, for the heartbeat, by command and token. Two
 /// workers of one process may hold a lapsed claim and its successor on one
 /// command, in either order of registration, and neither may touch the other's.
-static HELD: LazyLock<Mutex<HashMap<(Uuid, Uuid), Arc<AtomicBool>>>> =
-	LazyLock::new(Default::default);
+type HeldClaims = HashMap<(Uuid, Uuid), Arc<AtomicBool>>;
+static HELD: LazyLock<Mutex<HeldClaims>> = LazyLock::new(Default::default);
 
 /// Registers a claim with the heartbeat until dropped.
 pub(super) struct Heartbeat {

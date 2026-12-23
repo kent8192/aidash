@@ -38,6 +38,23 @@ impl State {
 		Ok(())
 	}
 }
+/// The dependency journal, rolled back unless it committed.
+struct Dependencies {
+	state: Arc<Mutex<State>>,
+	staged: Vec<(Uuid, i64)>,
+	committed: bool,
+}
+impl Drop for Dependencies {
+	fn drop(&mut self) {
+		if !self.committed {
+			self.state
+				.lock()
+				.unwrap()
+				.calls
+				.push("journal_rollback".into());
+		}
+	}
+}
 impl Drop for Scope {
 	fn drop(&mut self) {
 		self.0.lock().unwrap().calls.push("source_release".into());
@@ -206,18 +223,27 @@ impl RunSemanticScope for Scope {
 		entries: &[(Uuid, i64)],
 	) -> Result<()> {
 		self.0.lock().unwrap().record("journal_begin")?;
+		let mut dependencies = Dependencies {
+			state: self.0.clone(),
+			staged: vec![],
+			committed: false,
+		};
 		for &(entry, revision) in entries {
 			let pending = {
 				let mut state = self.0.lock().unwrap();
 				state.record("entry")?;
-				state.records.push((entry, revision));
+				dependencies.staged.push((entry, revision));
 				state.pending == Some("entry")
 			};
 			if pending {
 				std::future::pending::<()>().await;
 			}
 		}
-		self.0.lock().unwrap().record("journal_commit")?;
+		let mut state = self.0.lock().unwrap();
+		state.record("journal_commit")?;
+		state.records.append(&mut dependencies.staged);
+		drop(state);
+		dependencies.committed = true;
 		Ok(())
 	}
 }
@@ -359,14 +385,11 @@ async fn a_remote_context_refreshes_admission_even_for_an_empty_home_response(
 }
 #[rstest]
 #[tokio::test]
-async fn an_empty_task_and_no_inputs_keep_the_original_single_newline_query(
-	repository: Repository,
-	mut task: Task,
-) {
+async fn an_empty_task_and_no_inputs_send_an_empty_query(repository: Repository, mut task: Task) {
 	task.title.clear();
 	task.description.clear();
 	retrieve(&repository, &task, &[], 1, false).await.unwrap();
-	assert_eq!(repository.0.lock().unwrap().query.as_deref(), Some("\n"));
+	assert_eq!(repository.0.lock().unwrap().query.as_deref(), Some(""));
 }
 #[rstest]
 #[case::home("remote")]
@@ -432,6 +455,7 @@ async fn failed_local_journaling_cannot_disclose_retrieved_text(
 		journal_exists
 	);
 	assert!(!state.calls.contains(&"remote".into()));
+	assert!(state.records.is_empty(), "{:?}", state.records);
 	if journal_exists {
 		assert_eq!(
 			&state.calls[state.calls.len() - 2..],
@@ -469,6 +493,7 @@ async fn cancelled_context_acquisition_releases_the_retained_source_and_provisio
 		journal_exists
 	);
 	assert!(!state.calls.contains(&"journal_commit".into()));
+	assert!(state.records.is_empty(), "{:?}", state.records);
 }
 #[rstest]
 #[case::degrades(true)]

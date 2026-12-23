@@ -700,16 +700,15 @@ impl ConductorRequestLedger {
 				));
 			}
 			(RequestOrigin::TeamMember { subnode, .. }, _)
-			| (RequestOrigin::WorkQueueParticipant { subnode, .. }, _) => {
+			| (RequestOrigin::WorkQueueParticipant { subnode, .. }, _)
 				if open
 					.journal
 					.as_ref()
-					.is_none_or(|link| link.subnode != *subnode)
-				{
-					return Err(LedgerRefusal::Invalid(
-						"Link a Participant's request to its Subnode Journal event".into(),
-					));
-				}
+					.is_none_or(|link| link.subnode != *subnode) =>
+			{
+				return Err(LedgerRefusal::Invalid(
+					"Link a Participant's request to its Subnode Journal event".into(),
+				));
 			}
 			_ => {}
 		}

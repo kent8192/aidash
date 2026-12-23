@@ -43,6 +43,7 @@ impl Executor<'_> {
 		Ok((text, SkillRead::Retrieved(observation)))
 	}
 
+	#[allow(clippy::too_many_arguments)]
 	pub(super) async fn semantic_sources(
 		&self,
 		outside: &mut aidash_application::OutsideTx,

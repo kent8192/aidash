@@ -1,5 +1,4 @@
 use super::*;
-use crate::outside_tx::Within;
 use crate::ports::{
 	ModelProvider,
 	registry::workbench::sandbox::{
@@ -10,6 +9,7 @@ use crate::ports::{
 	},
 	tools::PluginSessions,
 };
+use crate::{OutsideTx, outside_tx::Within};
 use aidash_domain::{
 	identity::Principal,
 	provider::ModelResponse,

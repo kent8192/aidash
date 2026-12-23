@@ -8,6 +8,7 @@ use crate::{
 use aidash_application::OutsideTx;
 
 impl Authorization {
+	#[allow(clippy::too_many_arguments)]
 	pub async fn set_catalog(
 		&self,
 		outside: &mut OutsideTx,

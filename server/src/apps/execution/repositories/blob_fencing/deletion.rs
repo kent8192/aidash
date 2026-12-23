@@ -243,11 +243,10 @@ pub(crate) async fn delete_marked(
 	outside: &mut OutsideTx,
 	marked: &Marked,
 ) -> Result<()> {
-	match tokio::time::timeout(
-		PHASE_TWO_TIMEOUT,
-		blobs.delete_generation(outside, &marked.tenant, marked.digest, marked.generation),
-	)
-	.await
+	match outside
+		.deadline(PHASE_TWO_TIMEOUT)
+		.run(blobs.delete_generation(outside, &marked.tenant, marked.digest, marked.generation))
+		.await
 	{
 		Ok(result) => result.map_err(Into::into),
 		Err(_) => Err(Error::Internal(format!(

@@ -111,11 +111,12 @@ impl Observer {
 					release = self.busy.contains(&wait.ticket);
 				}
 			}
-			if (release || wait.warning_due(now))
-				&& signal(store, &candidate, now, release).await?
-				&& release
-			{
-				self.commits.notify_waiters();
+			if release || wait.warning_due(now) {
+				let committed = signal(store, &candidate, now, release).await?;
+				// A warning alone wakes nobody.
+				if committed && release {
+					self.commits.notify_waiters();
+				}
 			}
 		}
 		self.busy = next;

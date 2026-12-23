@@ -122,13 +122,13 @@ async fn physical_order_and_proof_lifetime(#[future] database: DatabaseFixture) 
 
 	scope.transaction().savepoint("outer").await.unwrap();
 	scope.transaction().savepoint("child").await.unwrap();
-	let (mut child, late) = scope.lock::<Last, Share>(ids(&[1])).await.unwrap();
+	let (mut child, later) = scope.lock::<Last, Share>(ids(&[1])).await.unwrap();
 	child
 		.transaction()
 		.release_savepoint("child")
 		.await
 		.unwrap();
-	late[0]
+	later[0]
 		.require::<KeyShare>(child.transaction(), one)
 		.unwrap();
 	child
@@ -154,7 +154,7 @@ async fn physical_order_and_proof_lifetime(#[future] database: DatabaseFixture) 
 		.unwrap();
 	assert_eq!(replacement.len(), 1);
 	assert!(matches!(
-		late[0].require::<Share>(child.transaction(), one),
+		later[0].require::<Share>(child.transaction(), one),
 		Err(Error::LockOrderViolation)
 	));
 	assert!(matches!(tx.commit().await, Err(Error::LockOrderViolation)));

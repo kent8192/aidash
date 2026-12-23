@@ -373,11 +373,13 @@ impl VerifiedSpool {
 	}
 
 	/// The digest of one range.
+	#[cfg(test)]
 	pub(in super::super) async fn digest(&self, offset: u64, size: u64) -> Result<Digest> {
 		Ok(self.digests([(offset, size)]).await?[&(offset, size)])
 	}
 
 	/// One range's bytes in memory.
+	#[cfg(test)]
 	pub(in super::super) async fn read(&self, offset: u64, size: u64) -> Result<Vec<u8>> {
 		self.check(offset, size)?;
 		let file = self.file.clone();

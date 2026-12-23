@@ -146,9 +146,7 @@ fn every_waiting_and_paused_combination_has_a_typed_resolver() {
 		.chain(std::iter::once(
 			RunState::Thinking(ThinkingState::default()),
 		))
-		.chain(std::iter::once(RunState::ToolCall(Box::new(
-			ToolCallState::default(),
-		))))
+		.chain(std::iter::once(RunState::ToolCall(Box::default())))
 		.chain(
 			all_waiting_states(t)
 				.into_iter()
@@ -257,12 +255,14 @@ fn retry_and_placement_capacity_waits_produce_timer_resolvers() {
 	let t = now();
 	let state = RunState::Thinking(ThinkingState::default());
 
-	let mut retry_recovery = RecoveryState::default();
-	retry_recovery.retry = Some(RetryState {
-		count: 1,
-		at: t + Duration::seconds(10),
-		waits: 0,
-	});
+	let retry_recovery = RecoveryState {
+		retry: Some(RetryState {
+			count: 1,
+			at: t + Duration::seconds(10),
+			waits: 0,
+		}),
+		..Default::default()
+	};
 	assert_eq!(
 		RunActivity::derive(&state, &retry_recovery, RunControlState::Active, None),
 		RunActivity::Suspended(WaitResolver::Timer {
@@ -623,19 +623,21 @@ fn liveness_every_suspended_state_advances_to_runnable_or_terminal() {
 		control: RunControlState::Active,
 		settle: Some(Some(Uuid::from_u128(12))),
 	});
-	let mut retry_and_placement = RecoveryState::default();
-	retry_and_placement.retry = Some(RetryState {
-		count: 2,
-		at: t + Duration::seconds(15),
-		waits: 1,
-	});
-	retry_and_placement.placement = Some(PlacementWait::blocked(
-		None,
-		"op".into(),
-		Uuid::from_u128(1),
-		Uuid::from_u128(2),
-		t,
-	));
+	let retry_and_placement = RecoveryState {
+		retry: Some(RetryState {
+			count: 2,
+			at: t + Duration::seconds(15),
+			waits: 1,
+		}),
+		placement: Some(PlacementWait::blocked(
+			None,
+			"op".into(),
+			Uuid::from_u128(1),
+			Uuid::from_u128(2),
+			t,
+		)),
+		..Default::default()
+	};
 	samples.push(ModelRun {
 		state: RunState::Thinking(ThinkingState::default()),
 		recovery: retry_and_placement,

@@ -367,7 +367,8 @@ mod tests {
 						)
 						.await
 						.unwrap();
-					store.stage_stream(outside, tenant, input()).await.unwrap();
+					// Left staged on purpose: deleting the Tenant removes it.
+					let _ = store.stage_stream(outside, tenant, input()).await.unwrap();
 				}
 			},
 		))

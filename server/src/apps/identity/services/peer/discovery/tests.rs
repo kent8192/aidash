@@ -1,7 +1,7 @@
 use super::{StreamExt, peer_responses};
 use crate::{
 	Error,
-	apps::execution::tests::native_database::{DatabaseFixture, database},
+	apps::execution::test_database::{DatabaseFixture, database},
 	database::provider_io::nested,
 	store::Store,
 };

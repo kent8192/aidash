@@ -82,16 +82,6 @@ pub(crate) async fn erase_receiver(store: &Store, run: &aidash_domain::RunMetada
 	super::receiver_caches::purge(store, run).await
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) async fn erase_receiver_body(
-	store: &Store,
-	run: &aidash_domain::RunMetadata,
-) -> Result<()> {
-	erase_receiver_body_with_policy(store, run, SETTLE_POLICY)
-		.await
-		.map_err(SettlementError::into_error)
-}
-
 pub(super) async fn erase_receiver_body_with_policy(
 	store: &Store,
 	run: &aidash_domain::RunMetadata,

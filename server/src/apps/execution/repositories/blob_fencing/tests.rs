@@ -1010,7 +1010,7 @@ async fn a_transfer_overtaken_by_another_writer_leaves_no_second_copy(
 	assert!(rig.reservations("acme").await.is_empty());
 	assert_eq!(
 		rig.catalogued("acme", d).await,
-		Some(StorageGeneration::new(theirs))
+		StorageGeneration::new(theirs)
 	);
 }
 

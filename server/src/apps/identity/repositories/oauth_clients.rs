@@ -53,8 +53,7 @@ pub(crate) async fn run_scope(
 			vec![Expr::value(tenant).into(), Expr::value(554_002_i64).into()],
 		)],
 	)
-	.await
-	.map_err(crate::Error::from)?;
+	.await?;
 	let mut scope = NativeScope {
 		tx,
 		tenant: tenant.to_owned(),

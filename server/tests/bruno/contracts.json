@@ -2141,6 +2141,8 @@
             "enum": [
               "recipient_input_limit",
               "context_unreducible",
+              "retry_exhausted",
+              "window_exhausted",
               "transcript_unavailable"
             ],
             "type": "string"
@@ -2996,6 +2998,8 @@
             "enum": [
               "recipient_input_limit",
               "context_unreducible",
+              "retry_exhausted",
+              "window_exhausted",
               "transcript_unavailable"
             ],
             "type": "string"
@@ -3886,6 +3890,8 @@
             "enum": [
               "recipient_input_limit",
               "context_unreducible",
+              "retry_exhausted",
+              "window_exhausted",
               "transcript_unavailable"
             ],
             "type": "string"
@@ -4703,6 +4709,8 @@
             "enum": [
               "recipient_input_limit",
               "context_unreducible",
+              "retry_exhausted",
+              "window_exhausted",
               "transcript_unavailable"
             ],
             "type": "string"
@@ -5601,6 +5609,8 @@
             "enum": [
               "recipient_input_limit",
               "context_unreducible",
+              "retry_exhausted",
+              "window_exhausted",
               "transcript_unavailable"
             ],
             "type": "string"
@@ -6995,6 +7005,8 @@
             "enum": [
               "recipient_input_limit",
               "context_unreducible",
+              "retry_exhausted",
+              "window_exhausted",
               "transcript_unavailable"
             ],
             "type": "string"
@@ -33635,6 +33647,8 @@
             "enum": [
               "recipient_input_limit",
               "context_unreducible",
+              "retry_exhausted",
+              "window_exhausted",
               "transcript_unavailable"
             ],
             "type": "string"
@@ -38386,6 +38400,8 @@
             "enum": [
               "recipient_input_limit",
               "context_unreducible",
+              "retry_exhausted",
+              "window_exhausted",
               "transcript_unavailable"
             ],
             "type": "string"
@@ -56273,6 +56289,8 @@
             "enum": [
               "recipient_input_limit",
               "context_unreducible",
+              "retry_exhausted",
+              "window_exhausted",
               "transcript_unavailable"
             ],
             "type": "string"
@@ -61052,6 +61070,8 @@
             "enum": [
               "recipient_input_limit",
               "context_unreducible",
+              "retry_exhausted",
+              "window_exhausted",
               "transcript_unavailable"
             ],
             "type": "string"
@@ -61987,6 +62007,8 @@
             "enum": [
               "recipient_input_limit",
               "context_unreducible",
+              "retry_exhausted",
+              "window_exhausted",
               "transcript_unavailable"
             ],
             "type": "string"
@@ -63301,6 +63323,8 @@
             "enum": [
               "recipient_input_limit",
               "context_unreducible",
+              "retry_exhausted",
+              "window_exhausted",
               "transcript_unavailable"
             ],
             "type": "string"
