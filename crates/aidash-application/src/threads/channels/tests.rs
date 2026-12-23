@@ -5,6 +5,7 @@ use aidash_domain::threads::channels::{ChannelCitation, CitedFileVersion};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rstest::rstest;
+use sha2::{Digest as _, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 fn thread() -> Uuid {
