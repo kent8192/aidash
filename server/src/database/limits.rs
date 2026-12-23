@@ -394,7 +394,7 @@ fn bounded_stream<'a>(deadline: Option<Duration>, stream: RowStream<'a>) -> RowS
 /// closure: `async_trait` futures cannot name the closure's lifetimes.
 macro_rules! checked {
 	($self:ident, $tx:ident => $call:expr) => {
-		if super::visibility::checks() {
+		if super::visibility::required() {
 			let mut $tx = $self.start(None).await?;
 			return match $call.await {
 				Ok(value) => {
@@ -671,6 +671,7 @@ impl Bounded {
 		if super::disposal::should_track() {
 			return Ok((self.begin_tracked(permit, isolation).await?, true));
 		}
+		let _beginning = aidash_application::outside_tx::OpenTransaction::enter();
 		let limit = within(self.deadline);
 		let inner = match isolation {
 			Some(level) => bounded(limit, self.inner.begin_with_isolation(level)).await,
@@ -736,6 +737,9 @@ impl Bounded {
 				pause.proceed.notified().await;
 			}
 		}
+
+		// From here on the caller's deadline waits (ADR 0234).
+		let _beginning = aidash_application::outside_tx::OpenTransaction::enter();
 
 		// Mark `begin_pending` before issuing `BEGIN` so either a deadline
 		// timeout or outer cancellation (where SQLx's `transaction_depth` is
@@ -834,7 +838,7 @@ impl Bounded {
 	/// An autocommit stream has no transaction to compare the Visibility Epoch
 	/// in, so a caller that is checked is refused instead of reading unchecked.
 	fn stream<'a>(&'a self, stream: RowStream<'a>) -> DriverResult<RowStream<'a>> {
-		if super::visibility::checks() {
+		if super::visibility::required() {
 			return Err(DatabaseError::new(
 				DatabaseErrorKind::Unsupported,
 				"an autocommit row stream cannot be checked against a Visibility Epoch; open a transaction",

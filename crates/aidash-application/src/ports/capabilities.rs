@@ -44,7 +44,7 @@ pub trait OperationAdmissionScope<O: Send>: Send {
 		&mut self,
 		harness: aidash_domain::external_agent::Harness,
 	) -> Result<u64>;
-	async fn verified_health(&mut self, python: bool) -> Result<()>;
+
 	/// Whether the build admits another Sandboxed tool in the Run's Tenant.
 	async fn admit_sandboxed_tool(&mut self) -> Result<()>;
 	fn operation_id(&self) -> Uuid;

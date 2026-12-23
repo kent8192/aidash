@@ -276,20 +276,24 @@ async fn initial_selects_approved_chatgpt_agent_using_entry_id(
 	];
 	for entry in &entries {
 		registry.register(&tenant, entry.clone()).await.unwrap();
-		authorization
-			.set_catalog(
-				"acme",
-				&node,
-				&EntityRef {
-					id: entry.id.clone(),
-					version: entry.version.clone(),
-				},
-				0,
-				true,
-				"fixture",
-			)
-			.await
-			.unwrap();
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			authorization
+				.set_catalog(
+					outside,
+					"acme",
+					&node,
+					&EntityRef {
+						id: entry.id.clone(),
+						version: entry.version.clone(),
+					},
+					0,
+					true,
+					"fixture",
+				)
+				.await
+		}))
+		.await
+		.unwrap();
 	}
 	let subject = SubjectIdentity {
 		http_session: None,

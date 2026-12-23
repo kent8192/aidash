@@ -210,15 +210,21 @@ async fn a_steps_scope_controls_access_to_its_persisted_provider_credential_pin(
 
 	// Act: use the same admitted lookup as worker inference, including its ORM
 	// query under row-level security, rather than checking only the Tenant name.
-	let result = access
-		.resolve(
-			&context,
-			Provider::Openrouter.base_url(),
-			&Source::Tenant {
-				provider: "openrouter".into(),
-			},
-		)
-		.await;
+	let result = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			access
+				.resolve(
+					outside,
+					&context,
+					Provider::Openrouter.base_url(),
+					&Source::Tenant {
+						provider: "openrouter".into(),
+					},
+				)
+				.await
+		},
+	))
+	.await;
 
 	let delivery_pin =
 		crate::apps::identity::repositories::provider_credentials::delivery_credential(
@@ -245,9 +251,19 @@ async fn a_steps_scope_controls_access_to_its_persisted_provider_credential_pin(
 		assert_eq!(resolved.endpoint, Provider::Openrouter.base_url());
 		assert_eq!(resolved.bearer.expose_secret(), "step-tenant-provider-key");
 	}
-	let keyless = access
-		.resolve(&context, Provider::Openrouter.base_url(), &Source::Keyless)
-		.await;
+	let keyless = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			access
+				.resolve(
+					outside,
+					&context,
+					Provider::Openrouter.base_url(),
+					&Source::Keyless,
+				)
+				.await
+		},
+	))
+	.await;
 	if context.tenant == "other" {
 		assert_eq!(keyless.unwrap_err().to_string(), "forbidden");
 	} else {

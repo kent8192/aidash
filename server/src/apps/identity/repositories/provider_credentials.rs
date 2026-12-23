@@ -1,14 +1,19 @@
 //! Native Tenant locks, metadata persistence, and metadata-only lifecycle events.
-use super::super::models::provider_credentials::{
-	ProviderCredential as Record, ProviderCredentialBinding as BindingRecord,
-	RunProviderCredential as Pin,
+use super::super::{
+	models::provider_credentials::{
+		ProviderCredential as Record, ProviderCredentialBinding as BindingRecord,
+		RunProviderCredential as Pin,
+	},
+	services::secret_authority::{self, Authority},
 };
+use crate::database::native::Transaction;
 use aidash_application::{
 	Error, Result,
-	provider_credentials::{Repository, Scope},
+	provider_credentials::{Repository, Scope, ScopeWork},
 };
 use aidash_domain::provider_credentials::{Binding, ProviderCredential, State};
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
 use reinhardt::db::{
 	backends::TransactionExecutor,
 	orm::{Model, execution::convert_values},
@@ -24,9 +29,45 @@ pub struct NativeRepository {
 	pub pool: crate::database::native::Pool,
 	pub node: String,
 }
-struct NativeScope {
-	tx: Box<dyn TransactionExecutor>,
+/// A scope that opened its transaction commits it. One on a caller's
+/// transaction leaves that to the caller.
+enum Held<'a> {
+	Owned(Transaction),
+	Lent(&'a mut Transaction),
+}
+impl AsMut<dyn TransactionExecutor> for Held<'_> {
+	fn as_mut(&mut self) -> &mut (dyn TransactionExecutor + 'static) {
+		match self {
+			Self::Owned(tx) => tx.as_mut(),
+			Self::Lent(tx) => (**tx).as_mut(),
+		}
+	}
+}
+struct NativeScope<'a> {
+	tx: Held<'a>,
 	tenant: String,
+	/// Who changes the credentials in this scope, if a person asked for it.
+	authority: Option<Authority>,
+	changed: bool,
+}
+/// [`NativeRepository`] for one person's change: each record commits only if
+/// that person may still make the change (ADR 0234).
+pub(crate) struct AuthorizedRepository {
+	pub native: NativeRepository,
+	pub authority: Authority,
+}
+async fn lock(tx: &mut dyn TransactionExecutor, tenant: &str) -> crate::Result<()> {
+	crate::database::lock_order::advisory_xact(
+		tx,
+		crate::database::lock_order::LockResource::AdvisoryProviderCredential,
+		crate::database::lock_order::LockKey::Text(tenant.to_owned()),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![Expr::value(tenant).into(), Expr::value(71003236_i64).into()],
+		)],
+	)
+	.await?;
+	Ok(())
 }
 fn contract(row: Record) -> Result<ProviderCredential> {
 	Ok(serde_json::from_value(serde_json::to_value(row)?)?)
@@ -34,57 +75,105 @@ fn contract(row: Record) -> Result<ProviderCredential> {
 fn binding(row: BindingRecord) -> Result<Binding> {
 	Ok(serde_json::from_value(serde_json::to_value(row)?)?)
 }
-#[async_trait]
-impl Repository for NativeRepository {
-	async fn begin(&self, tenant: &str) -> Result<Box<dyn Scope>> {
+impl NativeRepository {
+	async fn open(&self, tenant: &str, authority: Option<Authority>) -> Result<Box<dyn Scope>> {
 		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
-		let mut tx = self.pool.begin(&scope).await?.into_executor().await?;
-		crate::database::lock_order::advisory_xact(
-			tx.as_mut(),
-			crate::database::lock_order::LockResource::AdvisoryProviderCredential,
-			crate::database::lock_order::LockKey::Text(tenant.to_owned()),
-			vec![SimpleExpr::FunctionCall(
-				"hashtextextended".into_iden(),
-				vec![Expr::value(tenant).into(), Expr::value(71003236_i64).into()],
-			)],
-		)
-		.await
-		.map_err(crate::Error::from)?;
+		let mut tx = self.pool.begin(&scope).await?;
+		if let Err(error) = lock(tx.as_mut(), tenant).await {
+			return Err(tx.abandon(error).await.into());
+		}
 		Ok(Box::new(NativeScope {
-			tx,
+			tx: Held::Owned(tx),
 			tenant: tenant.into(),
+			authority,
+			changed: false,
 		}))
+	}
+}
+#[async_trait]
+impl Repository for AuthorizedRepository {
+	async fn begin(&self, tenant: &str) -> Result<Box<dyn Scope>> {
+		self.native.open(tenant, Some(self.authority.clone())).await
 	}
 	async fn reconciliation_candidates(
 		&self,
 		after: Option<Uuid>,
 		limit: usize,
 	) -> Result<Vec<ProviderCredential>> {
+		self.native.reconciliation_candidates(after, limit).await
+	}
+}
+#[async_trait]
+impl Repository for NativeRepository {
+	async fn begin(&self, tenant: &str) -> Result<Box<dyn Scope>> {
+		self.open(tenant, None).await
+	}
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut aidash_application::OutsideTx,
+		tenant: &'o str,
+		work: ScopeWork<'o>,
+	) -> BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
+			self.pool
+				.scoped_boxed(outside, &scope, move |tx, _within| {
+					Box::pin(async move {
+						lock(tx.as_mut(), tenant).await?;
+						let mut scope = NativeScope {
+							tx: Held::Lent(tx),
+							tenant: tenant.to_owned(),
+							authority: None,
+							changed: false,
+						};
+						work(&mut scope, std::marker::PhantomData)
+							.await
+							.map_err(crate::Error::from)
+					})
+				})
+				.await
+				.map_err(Into::into)
+		})
+	}
+	async fn reconciliation_candidates(
+		&self,
+		after: Option<Uuid>,
+		limit: usize,
+	) -> Result<Vec<ProviderCredential>> {
+		let pool = self.pool.clone();
 		let scope = aidash_application::tenancy::TenancyScope::Deployment(
 			aidash_application::tenancy::DeploymentScopeReason::CredentialReconcile,
 		);
-		let mut tx = self.pool.begin(&scope).await?.into_executor().await?;
-		let mut query = Record::objects()
-			.filter(
-				Record::field_state()
-					.ne("deleted")
-					.or(Record::field_pinned_version().is_not_null()),
-			)
-			.order_by(&["id"])
-			.limit(limit.clamp(
-				1,
-				aidash_application::provider_credentials::RECONCILIATION_BATCH_SIZE,
-			));
-		if let Some(id) = after {
-			query = query.filter(Record::field_id().gt(id));
-		}
-		let rows = query
-			.all_with_executor(tx.as_mut())
-			.await
-			.map_err(reinhardt::core::exception::Error::from)
-			.map_err(crate::Error::from)?;
-		tx.commit().await.map_err(crate::Error::from)?;
-		rows.into_iter().map(contract).collect()
+		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				pool.scoped_with(outside, &scope, async |tx| {
+					let mut query = Record::objects()
+						.filter(
+							Record::field_state()
+								.ne("deleted")
+								.or(Record::field_pinned_version().is_not_null()),
+						)
+						.order_by(&["id"])
+						.limit(limit.clamp(
+							1,
+							aidash_application::provider_credentials::RECONCILIATION_BATCH_SIZE,
+						));
+					if let Some(id) = after {
+						query = query.filter(Record::field_id().gt(id));
+					}
+					query
+						.all_with_executor(&mut **tx)
+						.await
+						.map_err(reinhardt::core::exception::Error::from)
+						.map_err(crate::Error::from)
+				})
+				.await
+			})
+		})
+		.await
+		.map_err(|error| crate::Error::Conflict(error.to_string()))?;
+		output.apply_refusal_note();
+		output.value?.into_iter().map(contract).collect()
 	}
 }
 /// Page metadata under the caller's live policy and credential lease.
@@ -109,7 +198,7 @@ pub(crate) async fn list_in(
 }
 
 #[async_trait]
-impl Scope for NativeScope {
+impl Scope for NativeScope<'_> {
 	async fn get(&mut self, id: Uuid) -> Result<ProviderCredential> {
 		let rows = Record::objects()
 			.filter(Record::field_tenant().eq(&self.tenant))
@@ -137,6 +226,7 @@ impl Scope for NativeScope {
 			.map_err(crate::Error::from)? as usize)
 	}
 	async fn insert(&mut self, value: &ProviderCredential) -> Result<()> {
+		self.changed = true;
 		let row: Record = serde_json::from_value(serde_json::to_value(value)?)?;
 		Record::objects()
 			.insert_with_executor(self.tx.as_mut(), &row)
@@ -149,6 +239,7 @@ impl Scope for NativeScope {
 		if value.tenant != self.tenant {
 			return Err(Error::Forbidden);
 		}
+		self.changed = true;
 		let row: Record = serde_json::from_value(serde_json::to_value(value)?)?;
 		Record::objects()
 			.save_with_executor(self.tx.as_mut(), &row)
@@ -169,6 +260,7 @@ impl Scope for NativeScope {
 		rows.into_iter().map(binding).collect()
 	}
 	async fn bind(&mut self, value: &Binding, actor: &str) -> Result<()> {
+		self.changed = true;
 		let mut json = serde_json::to_value(value)?;
 		json["id"] = json!(format!("{}:{}", value.tenant, value.provider.id()));
 		let row: BindingRecord = serde_json::from_value(json)?;
@@ -195,7 +287,18 @@ impl Scope for NativeScope {
 		Ok(())
 	}
 	async fn commit(self: Box<Self>) -> Result<()> {
-		Ok(self.tx.commit().await.map_err(crate::Error::from)?)
+		let Self {
+			tx,
+			authority,
+			changed,
+			..
+		} = *self;
+		match tx {
+			Held::Owned(tx) => {
+				Ok(secret_authority::commit(tx, authority.filter(|_| changed).as_ref()).await?)
+			}
+			Held::Lent(_) => Ok(()),
+		}
 	}
 }
 
@@ -673,13 +776,15 @@ pub struct AdmittedAccess {
 impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 	async fn provider_container(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		context: &aidash_application::provider_access::Context,
 		network_policy: &serde_json::Value,
 	) -> Result<String> {
+		outside.assert_current_task("AdmittedAccess::provider_container");
 		if context.observation.is_some() {
 			return Err(Error::Forbidden);
 		}
-		super::data_protection::current(&self.store, context)
+		super::data_protection::current(outside, &self.store, context)
 			.await?
 			.permits(aidash_domain::data_protection::Destination::ProviderTool)?;
 		let run = context
@@ -687,41 +792,45 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 			.filter(|_| context.observation.is_none() && context.maintenance.is_none())
 			.ok_or_else(|| Error::Invalid("Provider shell requires a Run".into()))?;
 		self.store
-			.provider_container(&context.tenant, run, network_policy)
+			.provider_container(outside, &context.tenant, run, network_policy)
 			.await
 			.map_err(Into::into)
 	}
 
 	async fn data_protection(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		context: &aidash_application::provider_access::Context,
 	) -> Result<aidash_domain::data_protection::DataProtection> {
-		super::data_protection::current(&self.store, context)
+		outside.assert_current_task("AdmittedAccess::data_protection");
+		super::data_protection::current(outside, &self.store, context)
 			.await
 			.map_err(Into::into)
 	}
 	async fn resolve(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		context: &aidash_application::provider_access::Context,
 		endpoint: &str,
 		source: &aidash_application::provider_access::Source,
 	) -> Result<aidash_application::provider_access::Access> {
+		outside.assert_current_task("AdmittedAccess::resolve");
 		if context.observation.is_some() {
 			return Err(Error::Forbidden);
 		}
-		// A provider request follows; no transaction of this task may wait on it.
-		crate::database::provider_io::require_no_transaction("provider credential resolve");
 		use aidash_application::provider_access::Source;
-		let policy = self.permit_source(context, endpoint, source).await?;
+		let policy = self
+			.permit_source(outside, context, endpoint, source)
+			.await?;
 		if let Source::Plan { provider } = source {
-			let (service, pin) = self.plan(context, endpoint, provider).await?;
+			let (service, pin) = self.plan(outside, context, endpoint, provider).await?;
 			// Runs record that a Plan Connection carried their content (#962).
-			super::data_protection::record_plan_connection(&self.store, context).await?;
+			super::data_protection::record_plan_connection(outside, &self.store, context).await?;
 			return Ok(aidash_application::provider_access::Access {
 				endpoint: aidash_domain::provider_credentials::Provider::Chatgpt
 					.base_url()
 					.into(),
-				bearer: service.bearer(pin).await?,
+				bearer: service.bearer_with(outside, pin).await?,
 				keyless: None,
 			});
 		}
@@ -729,7 +838,7 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 			let mut context = context.clone();
 			context.data_protection = policy;
 			return crate::bootstrap::keyless_provider_access(&self.store)
-				.resolve(&context, endpoint, source)
+				.resolve(outside, &context, endpoint, source)
 				.await;
 		};
 		let mut context = context.clone();
@@ -747,53 +856,67 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 				"Data Protection policy changed; retry the call".into(),
 			));
 		}
-		let context = self.scoped(&context, provider).await?;
-		self.tenant()?.resolve(&context, endpoint, source).await
+		let context = self.scoped(outside, &context, provider).await?;
+		self.tenant()?
+			.resolve(outside, &context, endpoint, source)
+			.await
 	}
 	async fn check(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		context: &aidash_application::provider_access::Context,
 		endpoint: &str,
 		source: &aidash_application::provider_access::Source,
 	) -> Result<()> {
+		outside.assert_current_task("AdmittedAccess::check");
 		if context.observation.is_some() {
 			return Err(Error::Forbidden);
 		}
 		use aidash_application::provider_access::Source;
-		let policy = self.permit_source(context, endpoint, source).await?;
+		let policy = self
+			.permit_source(outside, context, endpoint, source)
+			.await?;
 		if let Source::Plan { provider } = source {
-			let (service, pin) = self.plan(context, endpoint, provider).await?;
-			return service.usable(pin).await;
+			let (service, pin) = self.plan(outside, context, endpoint, provider).await?;
+			return service.usable_with(outside, pin).await;
 		}
 		let Source::Tenant { provider } = source else {
 			let mut context = context.clone();
 			context.data_protection = policy;
 			return crate::bootstrap::keyless_provider_access(&self.store)
-				.check(&context, endpoint, source)
+				.check(outside, &context, endpoint, source)
 				.await;
 		};
-		let context = self.scoped(context, provider).await?;
-		self.tenant()?.check(&context, endpoint, source).await
+		let context = self.scoped(outside, context, provider).await?;
+		self.tenant()?
+			.check(outside, &context, endpoint, source)
+			.await
 	}
 	/// One forced refresh after OpenAI rejected the access token, or marking
 	/// the owner's plan ineligible (ADR 0007).
 	async fn plan_rejected(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		context: &aidash_application::provider_access::Context,
 		disposition: aidash_domain::plan_connections::Disposition,
 	) -> Result<bool> {
+		outside.assert_current_task("AdmittedAccess::plan_rejected");
 		use aidash_domain::plan_connections::Disposition;
 		use aidash_domain::provider_credentials::Provider;
 		let (service, pin) = self
 			.plan(
+				outside,
 				context,
 				Provider::Chatgpt.base_url(),
 				Provider::Chatgpt.id(),
 			)
 			.await?;
 		match disposition {
-			Disposition::RefreshThenReconnect => service.refresh_rejected(pin).await,
-			Disposition::MarkIneligible => service.mark_ineligible(pin).await.map(|()| false),
+			Disposition::RefreshThenReconnect => service.refresh_rejected_with(outside, pin).await,
+			Disposition::MarkIneligible => service
+				.mark_ineligible_with(outside, pin)
+				.await
+				.map(|()| false),
 			Disposition::Fail(_) | Disposition::Transient => Ok(false),
 		}
 	}
@@ -801,13 +924,14 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 impl AdmittedAccess {
 	async fn permit_source(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		context: &aidash_application::provider_access::Context,
 		endpoint: &str,
 		source: &aidash_application::provider_access::Source,
 	) -> Result<aidash_domain::data_protection::DataProtection> {
 		use aidash_application::provider_access::Source;
 		use aidash_domain::data_protection::Destination;
-		let policy = super::data_protection::current(&self.store, context).await?;
+		let policy = super::data_protection::current(outside, &self.store, context).await?;
 		let destination = match source {
 			Source::Plan { .. } => {
 				self.store
@@ -840,6 +964,7 @@ impl AdmittedAccess {
 	/// Decision Attempt, which uses the Tenant's OpenRouter binding (ADR 0041).
 	async fn plan(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		context: &aidash_application::provider_access::Context,
 		endpoint: &str,
 		provider: &str,
@@ -862,6 +987,7 @@ impl AdmittedAccess {
 		}
 		let service = self.store.plan_service().map_err(Failure::from)?.clone();
 		let pin = super::plan_connections::pinned(
+			outside,
 			&self.store.control_pool,
 			&context.tenant,
 			run,
@@ -875,6 +1001,7 @@ impl AdmittedAccess {
 	/// binding, never the Run's admitted inference pin (ADR 0041).
 	async fn scoped(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		context: &aidash_application::provider_access::Context,
 		provider: &str,
 	) -> Result<aidash_application::provider_access::Context> {
@@ -882,13 +1009,16 @@ impl AdmittedAccess {
 			return Ok(context.clone());
 		};
 		let scope = aidash_application::tenancy::TenancyScope::tenant(&context.tenant)?;
-		let mut tx = self.store.control_pool.begin(&scope).await?;
-		let credential_id = pinned_credential_id(tx.as_mut(), &context.tenant, run, provider)
+		let credential_id = self
+			.store
+			.control_pool
+			.scoped_with(outside, &scope, async |tx| {
+				pinned_credential_id(tx.as_mut(), &context.tenant, run, provider).await
+			})
 			.await?
 			.ok_or_else(|| Error::ProviderUnbound {
 				provider: provider.to_owned(),
 			})?;
-		tx.commit().await?;
 		Ok(aidash_application::provider_access::Context {
 			provider_credential_id: Some(credential_id),
 			..context.clone()

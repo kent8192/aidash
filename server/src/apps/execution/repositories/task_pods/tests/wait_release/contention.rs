@@ -30,6 +30,32 @@ use uuid::Uuid;
 
 const WATCHDOG: Duration = Duration::from_secs(8);
 
+/// Poll the cluster on a task of its own, as another worker would.
+async fn refresh_capacity(store: &crate::store::Store) -> Option<u64> {
+	let store = store.clone();
+	tokio::spawn(async move {
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| task_pods::cluster::refresh(outside, &store).await,
+		))
+		.await
+	})
+	.await
+	.unwrap()
+}
+
+/// [`refresh_capacity`] that may use a cached reading.
+async fn read_capacity(store: &crate::store::Store) -> Option<u64> {
+	let store = store.clone();
+	tokio::spawn(async move {
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| task_pods::cluster::largest_free_bytes(outside, &store).await,
+		))
+		.await
+	})
+	.await
+	.unwrap()
+}
+
 async fn pid(access: &mut Access) -> i32 {
 	native::query_scalar(
 		&Query::select()
@@ -228,6 +254,40 @@ impl Queue {
 		access
 	}
 
+	/// The Tool's use of its Task Pod, with the phases of its owners: phase 1
+	/// in `tool`, which ends there, then the placement and `meanwhile` with
+	/// nothing open, then phase 3 in a transaction of its own (ADR 0255 §4).
+	async fn use_pod(
+		&self,
+		tool: Access,
+		meanwhile: impl AsyncFnOnce(),
+	) -> Result<Option<aidash_application::ports::capabilities::pod_operations::PodContext>> {
+		use crate::database::provider_io::{open, run_owner, run_root};
+		use std::ops::ControlFlow;
+
+		let store = &self.rig.store;
+		run_owner(run_root(async move |outside| {
+			let mut tool = tool;
+			let mut meanwhile = Some(meanwhile);
+			let mut rounds = pods::Rounds::default();
+			loop {
+				let result = pods::tool_context(store, &mut tool, &self.reader, rounds.placed())
+					.await
+					.map_err(Error::from);
+				let result = tool.finish(result).await;
+				assert_eq!(open(), 0, "the Pod is placed under the Tool's transaction");
+				if let ControlFlow::Break(result) = rounds.settle(outside, store, result).await {
+					return result;
+				}
+				if let Some(meanwhile) = meanwhile.take() {
+					meanwhile().await;
+				}
+				tool = self.tool().await;
+			}
+		}))
+		.await
+	}
+
 	// Fold obtains task-pods:<tenant>:<space> even when this Item has no Pod.
 	// Dispatch is another session, as in `other_session`.
 	async fn complete(&self) -> Access {
@@ -358,12 +418,8 @@ async fn confirmed_cluster_shortage_records_a_wait_without_allocating(
 	.await;
 	timeout(WATCHDOG, async {
 		// This is a detached poll. Tool placement can only use its result.
-		assert_eq!(task_pods::cluster::refresh(&queue.rig.store).await, Some(0));
-		let mut tool = queue.tool().await;
-		let result = pods::tool_context(&queue.rig.store, &mut tool, &queue.reader)
-			.await
-			.map_err(Error::from);
-		let result = tool.finish(result).await;
+		assert_eq!(refresh_capacity(&queue.rig.store).await, Some(0));
+		let result = queue.use_pod(queue.tool().await, async || {}).await;
 		assert!(
 			matches!(result, Err(Error::TaskPodCapacityPending(_))),
 			"expected capacity refusal, got {:?}",
@@ -455,27 +511,9 @@ async fn place_meanwhile(
 	queue: &Queue,
 	meanwhile: impl AsyncFnOnce(&Queue),
 ) -> Result<Option<aidash_application::ports::capabilities::pod_operations::PodContext>> {
-	let mut tool = queue.tool().await;
-	let store = &queue.rig.store;
-	let result = pods::tool_context_rejoining(
-		store,
-		&mut tool,
-		&queue.reader,
-		pods::Placer::Worker,
-		async |access: &mut Access| {
-			// Placement ran with the tool's transaction committed (ADR 0255 §4).
-			assert!(
-				!access.tx.is_active(),
-				"placement ran under the tool's transaction"
-			);
-			assert_eq!(crate::database::provider_io::open(), 0);
-			meanwhile(queue).await;
-			access.rejoin(store).await.map_err(Into::into)
-		},
-	)
-	.await
-	.map_err(Error::from);
-	tool.finish(result).await
+	queue
+		.use_pod(queue.tool().await, async || meanwhile(queue).await)
+		.await
 }
 
 /// An administrator lowers the Space's budget after the call was admitted and
@@ -494,7 +532,7 @@ async fn placement_judges_the_budget_the_space_has_when_it_places(
 			.await
 			.unwrap()
 			.expect("this Deployment runs Pods");
-		tool.suspend().await.unwrap();
+		tool.finish(Ok(())).await.unwrap();
 		sqlx::query(
 			"UPDATE scratch_space_settings SET settings = jsonb_set(settings, '{capacity_bytes}', $1) WHERE space_id = $2",
 		)

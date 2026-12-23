@@ -899,7 +899,11 @@ async fn place_locked(
 /// runs only on a Pod the server saw Running). A Pod still starting gets its
 /// `EnsurePod` and an observation poll here once: the background loops may
 /// be busy or, in a test, not running. Never waits.
-pub(crate) async fn pod_start(store: &Store, placement: &TaskPlacement) -> Result<PodStart> {
+pub(crate) async fn pod_start(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	placement: &TaskPlacement,
+) -> Result<PodStart> {
 	let seen = seen_start(store, placement).await?;
 	if seen != PodStart::Starting {
 		return Ok(seen);
@@ -907,7 +911,7 @@ pub(crate) async fn pod_start(store: &Store, placement: &TaskPlacement) -> Resul
 	if let Err(error) = outbox::run_layer_now(store, placement.layer_id).await {
 		tracing::debug!(%error, layer_id = %placement.layer_id, "Task Pod request deferred");
 	}
-	if let Err(error) = observations::poll(store).await {
+	if let Err(error) = observations::poll_with(outside, store).await {
 		tracing::debug!(%error, "Task Pod observation poll failed");
 	}
 	seen_start(store, placement).await
@@ -938,10 +942,14 @@ async fn seen_start(store: &Store, placement: &TaskPlacement) -> Result<PodStart
 
 /// Wait until the server saw the placed Pod run, for a caller that is not a
 /// tool call and holds no transaction (a Thread wipe).
-pub(crate) async fn await_running(store: &Store, placement: &TaskPlacement) -> Result<()> {
+pub(crate) async fn await_running(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	placement: &TaskPlacement,
+) -> Result<()> {
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1800);
 	loop {
-		match pod_start(store, placement).await? {
+		match pod_start(outside, store, placement).await? {
 			PodStart::Running => return Ok(()),
 			PodStart::Starting => {}
 			PodStart::Replaced => {
@@ -1064,8 +1072,14 @@ impl aidash_application::scratch::space_base::TaskPodDirectory for Store {
 		extend_staging(self, space).await.map_err(Into::into)
 	}
 
-	async fn pod_start(&self, placement: &TaskPlacement) -> aidash_application::Result<PodStart> {
-		pod_start(self, placement).await.map_err(Into::into)
+	async fn pod_start(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		placement: &TaskPlacement,
+	) -> aidash_application::Result<PodStart> {
+		pod_start(outside, self, placement)
+			.await
+			.map_err(Into::into)
 	}
 }
 

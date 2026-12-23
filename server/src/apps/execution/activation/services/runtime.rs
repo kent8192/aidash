@@ -15,20 +15,30 @@ impl Runtime {
 			driver: crate::bootstrap::activation_driver(federation, settings, worker),
 		})
 	}
-	pub async fn run(self: Arc<Self>, stopping: watch::Receiver<bool>) -> Result<()> {
+	pub async fn run(
+		self: Arc<Self>,
+		outside: &mut aidash_application::OutsideTx,
+		stopping: watch::Receiver<bool>,
+	) -> Result<()> {
 		tokio::select! {
-			result = self.driver.clone().run(stopping) => result.map_err(Into::into),
-			never = self.driver.follow(&self.commits) => match never {},
-		}
+				result = self.driver
+				.clone()
+				.run(outside, stopping)
+				=> result.map_err(Into::into)
+		,
+				never = self.driver.follow(&self.commits) => match never {},
+			}
 	}
 	pub async fn worker(
 		self: Arc<Self>,
+		outside: &mut aidash_application::OutsideTx,
 		harness: Harness,
 		stopping: watch::Receiver<bool>,
 	) -> Result<()> {
 		self.driver
 			.clone()
 			.worker(
+				outside,
 				Arc::new(crate::bootstrap::activation_repository(harness)),
 				stopping,
 			)

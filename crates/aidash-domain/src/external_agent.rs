@@ -734,7 +734,7 @@ pub enum DirectionSource {
 }
 
 /// An exact version of a file the Run asks to send with the work.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Material {
 	File {

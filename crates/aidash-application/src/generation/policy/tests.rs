@@ -181,19 +181,62 @@ impl GenerationPolicies for Repository {
 		state.calls.push(format!("ids:{tenant}"));
 		Ok(state.persisted.keys().cloned().collect())
 	}
-	async fn begin(&self, scope: &TenancyScope, exclusive: bool) -> Result<Box<dyn PolicySession>> {
-		let tenant = scope.tenant_name().expect("a Tenant scope").as_str();
-		let mut state = self.state.lock().unwrap();
-		state.calls.push(format!("begin:{tenant}:{exclusive}"));
-		state.active_scopes += 1;
-		Ok(Box::new(Scope {
-			state: self.state.clone(),
-			staged: BTreeMap::new(),
-			history: vec![],
-			denial_count: 0,
-			completed: false,
-		}))
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
+		scope: &'o TenancyScope,
+		exclusive: bool,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn PolicySession,
+					crate::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			outside.assert_current_task("GenerationPolicies::with_scope");
+			let tenant = scope.tenant_name().expect("a Tenant scope").as_str();
+			let mut session = {
+				let mut state = self.state.lock().unwrap();
+				state.calls.push(format!("begin:{tenant}:{exclusive}"));
+				state.active_scopes += 1;
+				Scope {
+					state: self.state.clone(),
+					staged: BTreeMap::new(),
+					history: vec![],
+					denial_count: 0,
+					completed: false,
+				}
+			};
+			let result = work(&mut session, std::marker::PhantomData).await;
+			session.finish(result)
+		})
 	}
+}
+async fn set(
+	repository: &dyn GenerationPolicies,
+	tenant: &str,
+	id: &str,
+	expected: i64,
+	spec: &Spec,
+	validation: &DefinitionValidation,
+) -> Result<Policy> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			super::set(outside, repository, tenant, id, expected, spec, validation).await
+		},
+	))
+	.await
+}
+async fn list(repository: &dyn GenerationPolicies, tenant: &str) -> Result<Vec<Policy>> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::list(outside, repository, tenant).await,
+	))
+	.await
 }
 #[async_trait]
 impl PolicySession for Scope {
@@ -302,12 +345,6 @@ impl PolicySession for Scope {
 			.cloned()
 			.or_else(|| self.state.lock().unwrap().persisted.get(id).cloned())
 			.ok_or_else(|| Error::NotFound("generation policy".into()))
-	}
-	async fn finish_update(mut self: Box<Self>, result: Result<Policy>) -> Result<Policy> {
-		self.finish(result)
-	}
-	async fn finish_list(mut self: Box<Self>, result: Result<Vec<Policy>>) -> Result<Vec<Policy>> {
-		self.finish(result)
 	}
 }
 

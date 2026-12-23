@@ -1752,16 +1752,20 @@ async fn a_stopped_attempt_names_its_calls_only_to_who_may_control_the_run(
 	tx.commit().await.unwrap();
 
 	let f = database.federation(env.store.clone());
-	let hidden = interaction::task_goal(&f, &env.bob, root.id, None)
-		.await
-		.unwrap();
+	let hidden = crate::database::run_owner(crate::database::run_root(async |outside| {
+		interaction::task_goal(outside, &f, &env.bob, root.id, None).await
+	}))
+	.await
+	.unwrap();
 	assert_eq!(hidden.goal, root.goal);
 	assert!(hidden.stopped.is_none());
-	let stopped = interaction::task_goal(&f, &env.alice, root.id, None)
-		.await
-		.unwrap()
-		.stopped
-		.unwrap();
+	let stopped = crate::database::run_owner(crate::database::run_root(async |outside| {
+		interaction::task_goal(outside, &f, &env.alice, root.id, None).await
+	}))
+	.await
+	.unwrap()
+	.stopped
+	.unwrap();
 	assert_eq!(stopped.retry_class, RetryClass::RequiresHuman);
 	let [call] = &stopped.unrecorded_calls[..] else {
 		panic!("{:?}", stopped.unrecorded_calls);
@@ -1773,33 +1777,45 @@ async fn a_stopped_attempt_names_its_calls_only_to_who_may_control_the_run(
 		settlement_id,
 		note: "The file was not written.".into(),
 	};
-	let refused = interaction::acknowledge_call(
-		&f,
-		&env.bob,
-		root.id,
-		call.invocation_id,
-		checked(stopped.settlement_id),
-	)
+	let refused = crate::database::run_owner(crate::database::run_root(async |outside| {
+		interaction::acknowledge_call(
+			outside,
+			&f,
+			&env.bob,
+			root.id,
+			call.invocation_id,
+			checked(stopped.settlement_id),
+		)
+		.await
+	}))
 	.await;
 	assert!(refused.unwrap_err().is_forbidden());
 	// Another end than the one the Task stands on.
 	assert!(conflicts(
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			interaction::acknowledge_call(
+				outside,
+				&f,
+				&env.alice,
+				root.id,
+				call.invocation_id,
+				checked(Uuid::new_v4()),
+			)
+			.await
+		}))
+		.await
+	));
+	let answered = crate::database::run_owner(crate::database::run_root(async |outside| {
 		interaction::acknowledge_call(
+			outside,
 			&f,
 			&env.alice,
 			root.id,
 			call.invocation_id,
-			checked(Uuid::new_v4()),
+			checked(stopped.settlement_id),
 		)
 		.await
-	));
-	let answered = interaction::acknowledge_call(
-		&f,
-		&env.alice,
-		root.id,
-		call.invocation_id,
-		checked(stopped.settlement_id),
-	)
+	}))
 	.await
 	.unwrap()
 	.stopped

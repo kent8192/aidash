@@ -204,30 +204,35 @@ async fn journal_evidence_check_never_blocks_the_runs_own_updates(
 		through_seq: 1,
 	};
 	let reader = if own { run } else { Uuid::now_v7() };
-	let mut lease = Lease::within(&store, &TEST_FIXTURE).await.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		Lease::scoped_within(outside, &store, &TEST_FIXTURE, async |lease| {
+			// Act: check the evidence and keep the transaction open, as a recall does.
+			units::current_for_run(
+				lease,
+				thread,
+				std::slice::from_ref(&proof),
+				64,
+				Some(reader),
+			)
+			.await
+			.unwrap();
+			let mut other = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+			let update = try_lock_run(&mut other, run, mode).await;
 
-	// Act: check the evidence and keep the transaction open, as a recall does.
-	units::current_for_run(
-		&mut lease,
-		thread,
-		std::slice::from_ref(&proof),
-		64,
-		Some(reader),
-	)
-	.await
-	.unwrap();
-	let mut other = store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	let update = try_lock_run(&mut other, run, mode).await;
-
-	// Assert
-	if locked {
-		let error = update.expect_err("a key-share reader holds the Run row");
-		assert!(error.has_database_code("55P03"), "{error:?}");
-	} else {
-		assert_eq!(update.unwrap(), Some(run));
-	}
-	other.rollback().await.unwrap();
-	lease.finish(Ok::<(), crate::Error>(())).await.unwrap();
+			// Assert
+			if locked {
+				let error = update.expect_err("a key-share reader holds the Run row");
+				assert!(error.has_database_code("55P03"), "{error:?}");
+			} else {
+				assert_eq!(update.unwrap(), Some(run));
+			}
+			other.rollback().await.unwrap();
+			Ok(())
+		})
+		.await
+		.unwrap();
+	}))
+	.await;
 }
 
 #[rstest]
@@ -259,48 +264,54 @@ async fn background_journal_evidence_allows_worker_journal_inference_and_save_wr
 		.await
 		.unwrap()
 		.into();
-	let mut lease = Lease::within(&store, &TEST_FIXTURE).await.unwrap();
-	let proof = Evidence::JournalRange {
-		run_id,
-		from_seq: 1,
-		through_seq: 1,
-	};
-	// A background evidence check has no reading Run and keeps KEY SHARE.
-	units::current_for_run(&mut lease, thread, &[proof], 64, None)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		Lease::scoped_within(outside, &store, &TEST_FIXTURE, async |lease| {
+			let proof = Evidence::JournalRange {
+				run_id,
+				from_seq: 1,
+				through_seq: 1,
+			};
+			// A background evidence check has no reading Run and keeps KEY SHARE.
+			units::current_for_run(lease, thread, &[proof], 64, None)
+				.await
+				.unwrap();
+			let mut probe = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+			let blocked = try_lock_run(
+				&mut probe,
+				run_id,
+				aidash_server::database::lock_order::LockMode::Update,
+			)
+			.await
+			.expect_err("the evidence check still holds a row lock");
+			assert!(blocked.has_database_code("55P03"), "{blocked:?}");
+			probe.rollback().await.unwrap();
+
+			// Act: both writes must commit while the evidence transaction is open.
+			store
+				.journal_context(&TEST_FIXTURE, &run, worker)
+				.await
+				.expect("journal append must coexist with the evidence check");
+			store
+				.start_inference(&TEST_FIXTURE, run_id, worker, InferenceAttemptId::new())
+				.await
+				.expect("inference start must coexist with the evidence check");
+			// An accepted response takes the Run row lock that message admission
+			// shares; it must not wait on the evidence check's KEY SHARE either.
+			store
+				.save_run(
+					&TEST_FIXTURE,
+					&run,
+					worker,
+					aidash_domain::run_state::RunEventKind::ModelCompleted,
+				)
+				.await
+				.expect("an accepted response save must coexist with the evidence check");
+			Ok(())
+		})
 		.await
 		.unwrap();
-	let mut probe = store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	let blocked = try_lock_run(
-		&mut probe,
-		run_id,
-		aidash_server::database::lock_order::LockMode::Update,
-	)
-	.await
-	.expect_err("the evidence check still holds a row lock");
-	assert!(blocked.has_database_code("55P03"), "{blocked:?}");
-	probe.rollback().await.unwrap();
-
-	// Act: both writes must commit while the evidence transaction is open.
-	store
-		.journal_context(&TEST_FIXTURE, &run, worker)
-		.await
-		.expect("journal append must coexist with the evidence check");
-	store
-		.start_inference(&TEST_FIXTURE, run_id, worker, InferenceAttemptId::new())
-		.await
-		.expect("inference start must coexist with the evidence check");
-	// An accepted response takes the Run row lock that message admission
-	// shares; it must not wait on the evidence check's KEY SHARE either.
-	store
-		.save_run(
-			&TEST_FIXTURE,
-			&run,
-			worker,
-			aidash_domain::run_state::RunEventKind::ModelCompleted,
-		)
-		.await
-		.expect("an accepted response save must coexist with the evidence check");
-	lease.finish(Ok::<(), crate::Error>(())).await.unwrap();
+	}))
+	.await;
 
 	// Assert: the fenced Journal append committed the new event.
 	let entries = store

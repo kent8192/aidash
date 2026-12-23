@@ -374,20 +374,24 @@ async fn generated_embedding_catalog_policy_and_provider_changes_cannot_increase
 ) {
 	let fixture = semantic_fixture_1;
 	if reason == "catalog" {
-		aidash_server::authorization::Authorization {
-			pool: fixture.f.store.pool.clone(),
-		}
-		.set_catalog(
-			"acme",
-			&aidash_domain::nodes::NodeName::derived("acme"),
-			&aidash_server::registry::EntityRef {
-				id: "embedding".into(),
-				version: "1.0.0".into(),
-			},
-			1,
-			false,
-			"deployment_administrator",
-		)
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::authorization::Authorization {
+				pool: fixture.f.store.pool.clone(),
+			}
+			.set_catalog(
+				outside,
+				"acme",
+				&aidash_domain::nodes::NodeName::derived("acme"),
+				&aidash_server::registry::EntityRef {
+					id: "embedding".into(),
+					version: "1.0.0".into(),
+				},
+				1,
+				false,
+				"deployment_administrator",
+			)
+			.await
+		}))
 		.await
 		.unwrap();
 	} else if reason == "policy" {
@@ -1259,14 +1263,20 @@ async fn native_shared_synthesis_preserves_published_origins_and_unions_nested_b
 			participant: Some(participant),
 			..shared.clone()
 		};
-		let unit = memory::list(
-			&fixture.f.store,
-			&subject_actor(&fixture).await,
-			memory::ReadBank {
-				provider: provider.clone(),
-				bank: private,
+		let unit = aidash_server::database::run_owner(aidash_server::database::run_root(
+			async |outside| {
+				memory::list(
+					outside,
+					&fixture.f.store,
+					&subject_actor(&fixture).await,
+					memory::ReadBank {
+						provider: provider.clone(),
+						bank: private,
+					},
+				)
+				.await
 			},
-		)
+		))
 		.await
 		.unwrap()
 		.into_iter()
@@ -1519,34 +1529,48 @@ async fn model_memory_mutations_preserve_existing_human_verification(
 				evidence: vec![],
 				links: vec![],
 			};
-			memory::mutate(
-				&fixture.f.store,
-				&subject_actor(&fixture).await,
-				Mutation {
-					operation_id: Uuid::now_v7(),
-					provider: aidash_server::registry::EntityRef {
-						id: aidash_domain::registry::bindings::memory_defaults::MEMORY_ID.into(),
-						version: aidash_domain::registry::bindings::memory_defaults::VERSION.into(),
-					},
-					bank: bank.clone(),
-					changes: vec![Change::Add {
-						id,
-						content: original.clone(),
-					}],
+			aidash_server::database::run_owner(aidash_server::database::run_root(
+				async |outside| {
+					memory::mutate(
+						outside,
+						&fixture.f.store,
+						&subject_actor(&fixture).await,
+						Mutation {
+							operation_id: Uuid::now_v7(),
+							provider: aidash_server::registry::EntityRef {
+								id: aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
+									.into(),
+								version:
+									aidash_domain::registry::bindings::memory_defaults::VERSION
+										.into(),
+							},
+							bank: bank.clone(),
+							changes: vec![Change::Add {
+								id,
+								content: original.clone(),
+							}],
+						},
+					)
+					.await
 				},
-			)
+			))
 			.await
 			.unwrap();
 			let mut replacement = original.clone();
 			replacement.text = "Model replacement".into();
 			replacement.verification = Verification::Unverified;
-			let result = tool
-				.invoke(
-					&context,
-					json!({"changes":[Change::Correct { id, expected_revision: 1, content: replacement }]}),
-					&format!("correct-{id}"),
-				)
-				.await;
+			let result = aidash_server::database::run_owner(aidash_server::database::run_root(
+				async |outside| {
+					tool.invoke(
+						outside,
+						&context,
+						json!({"changes":[Change::Correct { id, expected_revision: 1, content: replacement }]}),
+						&format!("correct-{id}"),
+					)
+					.await
+				},
+			))
+			.await;
 			if verification == Verification::Unverified {
 				result.unwrap();
 			} else {
@@ -1557,13 +1581,18 @@ async fn model_memory_mutations_preserve_existing_human_verification(
 			} else {
 				1
 			};
-			let result = tool
-				.invoke(
-					&context,
-					json!({"changes":[Change::Delete { id, expected_revision }]}),
-					&format!("delete-{id}"),
-				)
-				.await;
+			let result = aidash_server::database::run_owner(aidash_server::database::run_root(
+				async |outside| {
+					tool.invoke(
+						outside,
+						&context,
+						json!({"changes":[Change::Delete { id, expected_revision }]}),
+						&format!("delete-{id}"),
+					)
+					.await
+				},
+			))
+			.await;
 			if verification == Verification::Unverified {
 				result.unwrap();
 			} else {
@@ -1771,13 +1800,18 @@ async fn completed_learning_origin_remains_live_through_failed_index_retry(
 		bank: bank_identity.clone(),
 		provider: provider.clone(),
 	};
-	let learned = aidash_server::semantic::native_memory::list(
-		&fixture.f.store,
-		&subject_actor(&fixture).await,
-		read,
-	)
-	.await
-	.unwrap();
+	let learned =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::semantic::native_memory::list(
+				outside,
+				&fixture.f.store,
+				&subject_actor(&fixture).await,
+				read,
+			)
+			.await
+		}))
+		.await
+		.unwrap();
 	let source = learned
 		.iter()
 		.find(|unit| unit.id == entry)
@@ -1787,22 +1821,27 @@ async fn completed_learning_origin_remains_live_through_failed_index_retry(
 	unrelated.text = "Unrelated prior knowledge".into();
 	unrelated.evidence.clear();
 	unrelated.links.clear();
-	let other = aidash_server::semantic::native_memory::mutate(
-		&fixture.f.store,
-		&subject_actor(&fixture).await,
-		aidash_domain::memory::Mutation {
-			operation_id: Uuid::now_v7(),
-			provider: provider.clone(),
-			bank: bank_identity.clone(),
-			changes: vec![aidash_domain::memory::Change::Add {
-				id: Uuid::now_v7(),
-				content: unrelated,
-			}],
-		},
-	)
-	.await
-	.unwrap()
-	.remove(0);
+	let other =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::semantic::native_memory::mutate(
+				outside,
+				&fixture.f.store,
+				&subject_actor(&fixture).await,
+				aidash_domain::memory::Mutation {
+					operation_id: Uuid::now_v7(),
+					provider: provider.clone(),
+					bank: bank_identity.clone(),
+					changes: vec![aidash_domain::memory::Change::Add {
+						id: Uuid::now_v7(),
+						content: unrelated,
+					}],
+				},
+			)
+			.await
+		}))
+		.await
+		.unwrap()
+		.remove(0);
 	let mut tx = fixture.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	native::query(
 		&Query::update()
@@ -1831,20 +1870,24 @@ async fn completed_learning_origin_remains_live_through_failed_index_retry(
 	.fetch_one(fixture.f.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	aidash_server::authorization::Authorization {
-		pool: fixture.f.store.pool.clone(),
-	}
-	.set_catalog(
-		"acme",
-		&aidash_domain::nodes::NodeName::derived("acme"),
-		&aidash_server::registry::EntityRef {
-			id: agent_id,
-			version: agent_version,
-		},
-		approval_revision,
-		true,
-		"deployment_administrator",
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: fixture.f.store.pool.clone(),
+		}
+		.set_catalog(
+			outside,
+			"acme",
+			&aidash_domain::nodes::NodeName::derived("acme"),
+			&aidash_server::registry::EntityRef {
+				id: agent_id,
+				version: agent_version,
+			},
+			approval_revision,
+			true,
+			"deployment_administrator",
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	let (status, deleted) = common::post(
@@ -1927,9 +1970,15 @@ fn recovery_runtime(
 ) -> common::RuntimeFuture {
 	async move {
 		let mut owner = runtime.await;
-		owner.federation.store = aidash_server::semantic::services::memory_recovery::initialize(
-			&owner.federation.store,
-			recovery_directory.path().to_owned(),
+		owner.federation.store = aidash_server::database::run_owner(
+			aidash_server::database::run_root(async |outside| {
+				aidash_server::semantic::services::memory_recovery::initialize(
+					outside,
+					&owner.federation.store,
+					recovery_directory.path().to_owned(),
+				)
+				.await
+			}),
 		)
 		.await
 		.unwrap();

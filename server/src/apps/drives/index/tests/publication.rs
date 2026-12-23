@@ -1,5 +1,14 @@
 //! Isolation, recovery and visibility at the public cache boundary.
 use super::*;
+use crate::database::leased_settlement::{SettlementClock, SettlementPolicy};
+
+/// Publishes on a task root of its own, as the indexing sweep does.
+async fn publish_now(store: &Store, request: &Pending, claim: &staging::Claim) -> Result<()> {
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| publish(store, outside, request, claim).await,
+	))
+	.await
+}
 
 #[test]
 fn pinned_input_foreign_key_matches_the_staging_columns() {
@@ -108,7 +117,7 @@ async fn copies_share_passages_but_unsupported_files_do_not_inherit_text(
 		.await;
 	let plan = f.claim(&later).await;
 	assert!(plan.missing.is_empty());
-	publish(&f.store, &later, &plan.claim).await.unwrap();
+	publish_now(&f.store, &later, &plan.claim).await.unwrap();
 	assert_eq!(f.hits("alice").await.len(), 3);
 	assert_eq!(log.lock().unwrap().len(), 1);
 }
@@ -234,7 +243,11 @@ async fn last_file_failure_then_restart_publishes_only_surviving_versions(
 		)
 		.await;
 	let restarted = f.restart(&provider.url).await;
-	process(&restarted, &batch).await.unwrap();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| process(&restarted, outside, &batch).await,
+	))
+	.await
+	.unwrap();
 	assert_eq!(*log.lock().unwrap(), first);
 	assert_eq!(f.hits("alice").await.len(), 1);
 	let progress = f.status("alice").await.1;
@@ -247,7 +260,11 @@ async fn last_file_failure_then_restart_publishes_only_surviving_versions(
 	)
 	.await
 	.unwrap();
-	process(&restarted, &batch).await.unwrap();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| process(&restarted, outside, &batch).await,
+	))
+	.await
+	.unwrap();
 	assert_eq!(f.request(batch.version).await.state, "ready");
 	assert_eq!(f.request(next.version).await.state, "pending");
 	let hits = f.hits("alice").await;
@@ -383,7 +400,7 @@ async fn replacement_owner_fences_previous_dispatch_and_adopts_sealed_files_with
 		work.build(),
 		part(&first.missing[0].entry, &first.claim.owner, 0),
 		|dispatch| async move {
-			dispatch.begin().await?;
+			dispatch.begin(None).await?;
 			panic!("old owner was admitted")
 		},
 	)
@@ -400,33 +417,57 @@ async fn replacement_owner_fences_previous_dispatch_and_adopts_sealed_files_with
 		.unwrap();
 	let (_, embedding) = config(tx.as_mut(), TENANT).await.unwrap();
 	tx.commit().await.unwrap();
-	let prepared = prepare_all(&f.store, TENANT, &second.claim, second.missing, &embedding)
-		.await
-		.unwrap();
-	populate(
-		&f.store,
-		TENANT,
-		&second.claim,
-		&embedding,
-		&prepared,
-		work,
-		&Arc::new(std::sync::atomic::AtomicBool::new(false)),
-	)
+	let prepared = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			prepare_all(
+				&f.store,
+				outside,
+				TENANT,
+				&second.claim,
+				second.missing,
+				&embedding,
+			)
+			.await
+		},
+	))
+	.await
+	.unwrap();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			populate(
+				&f.store,
+				outside,
+				TENANT,
+				&second.claim,
+				&embedding,
+				&prepared,
+				work,
+				&Arc::new(std::sync::atomic::AtomicBool::new(false)),
+			)
+			.await
+		},
+	))
 	.await
 	.unwrap();
 	drop(prepared);
 	assert_eq!(log.lock().unwrap().len(), 2);
 	assert!(f.records("drive_passages").await.is_empty());
-	assert!(publish(&f.store, &request, &first.claim).await.is_err());
+	assert!(publish_now(&f.store, &request, &first.claim).await.is_err());
 	assert_eq!(f.request(request.version).await.state, "pending");
 	expire(&f, &second.claim).await;
 	let third = f.claim(&request).await;
 	assert!(third.missing.is_empty());
-	assert!(publish(&f.store, &request, &second.claim).await.is_err());
+	assert!(
+		publish_now(&f.store, &request, &second.claim)
+			.await
+			.is_err()
+	);
 	assert!(f.hits("alice").await.is_empty());
-	run_plan(&f.store, TENANT, work, &embedding, third)
-		.await
-		.unwrap();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| run_plan(&f.store, outside, TENANT, work, &embedding, third).await,
+	))
+	.await
+	.unwrap();
 	assert_eq!(f.hits("alice").await.len(), 2);
 	assert_eq!(log.lock().unwrap().len(), 2);
 }
@@ -481,7 +522,11 @@ async fn switch_waits_for_new_ready_inputs_and_rolls_back_with_the_outer_transac
 	let hits = f.hits("alice").await;
 	assert_eq!(hits.len(), 1);
 	assert_eq!(hits[0].path, "library-2.txt");
-	process(&f.store, &next).await.unwrap();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| process(&f.store, outside, &next).await,
+	))
+	.await
+	.unwrap();
 	assert_eq!(f.request(next.version).await.state, "ready");
 	let scope = TenancyScope::tenant(TENANT).unwrap();
 	let mut tx = f.store.pool.begin(&scope).await.unwrap();
@@ -568,18 +613,36 @@ async fn publication_revalidates_the_requester_and_search_checks_current_private
 	let mut tx = f.store.pool.begin(&tenant).await.unwrap();
 	let (_, config) = config(tx.as_mut(), TENANT).await.unwrap();
 	tx.commit().await.unwrap();
-	let prepared = prepare_all(&f.store, TENANT, &plan.claim, plan.missing, &config)
-		.await
-		.unwrap();
-	populate(
-		&f.store,
-		TENANT,
-		&plan.claim,
-		&config,
-		&prepared,
-		IndexWork::Personal(&request),
-		&Arc::new(std::sync::atomic::AtomicBool::new(false)),
-	)
+	let prepared = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			prepare_all(
+				&f.store,
+				outside,
+				TENANT,
+				&plan.claim,
+				plan.missing,
+				&config,
+			)
+			.await
+		},
+	))
+	.await
+	.unwrap();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			populate(
+				&f.store,
+				outside,
+				TENANT,
+				&plan.claim,
+				&config,
+				&prepared,
+				IndexWork::Personal(&request),
+				&Arc::new(std::sync::atomic::AtomicBool::new(false)),
+			)
+			.await
+		},
+	))
 	.await
 	.unwrap();
 	drop(prepared);
@@ -592,7 +655,7 @@ async fn publication_revalidates_the_requester_and_search_checks_current_private
 	.replace(TENANT, 1, serde_json::from_value(rules).unwrap(), "fixture")
 	.await
 	.unwrap();
-	publish(&f.store, &request, &plan.claim).await.unwrap();
+	publish_now(&f.store, &request, &plan.claim).await.unwrap();
 	assert_eq!(f.request(request.version).await.state, "access_lost");
 	assert_eq!(f.request(previous.version).await.state, "ready");
 	assert_eq!(f.records("drive_passages").await.len(), 1);
@@ -645,14 +708,14 @@ async fn new_model_invalidates_the_personal_owner_even_before_the_first_send(
 			paid::Build::Drive(request.id),
 			input,
 			|dispatch| async move {
-				dispatch.begin().await?;
+				dispatch.begin(None).await?;
 				panic!("the old model was dispatched")
 			}
 		)
 		.await
 		.is_err()
 	);
-	publish(&f.store, &request, &first.claim).await.unwrap();
+	publish_now(&f.store, &request, &first.claim).await.unwrap();
 	assert!(f.records("embedding_attempts").await.is_empty());
 	assert_eq!(f.request(request.version).await.state, "pending");
 	tick(&f.store).await.unwrap();
@@ -696,13 +759,19 @@ async fn replacing_a_pinned_file_before_admission_prevents_the_old_send(
 
 	// The old bytes remain readable in the blob store. Visibility and
 	// admission must still follow the live entry, even at the same path.
-	let stale = run_plan(
-		&f.store,
-		TENANT,
-		IndexWork::Personal(&request),
-		&embedding,
-		plan,
-	)
+	let stale = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			run_plan(
+				&f.store,
+				outside,
+				TENANT,
+				IndexWork::Personal(&request),
+				&embedding,
+				plan,
+			)
+			.await
+		},
+	))
 	.await;
 	assert!(stale.is_err());
 	assert!(log.lock().unwrap().is_empty());
@@ -715,7 +784,6 @@ async fn replacing_a_pinned_file_before_admission_prevents_the_old_send(
 	assert_eq!(hits[0].version, next.version);
 	assert_eq!(hits[0].text.as_deref(), Some("corrected"));
 }
-
 fn db_error(
 	code: &str,
 	kind: reinhardt::core::exception::DatabaseErrorKind,
@@ -750,6 +818,18 @@ fn sample_claim(id: Uuid, owner: Uuid, revision: i64, target: &str) -> staging::
 	}
 }
 
+async fn publish_with_retry<Attempt, Fut>(
+	policy: SettlementPolicy,
+	mut attempt: Attempt,
+) -> Result<()>
+where
+	Attempt: FnMut(SettlementClock) -> Fut,
+	Fut: Future<Output = Result<()>>,
+{
+	leased_settlement::settle_prepared!("drive_index_publish", policy, |clock| attempt(clock))
+		.map_err(SettlementError::into_error)
+}
+
 #[tokio::test]
 async fn publication_nowait_contention_retries_within_deadline_and_recovers() {
 	use reinhardt::core::exception::DatabaseErrorKind;
@@ -757,9 +837,9 @@ async fn publication_nowait_contention_retries_within_deadline_and_recovers() {
 
 	// Transient 55P03 (NOWAIT share-lock refusal) and 40P01 recover within the
 	// bounded settlement policy.
-	let authorized = || async { Ok(()) };
 	let attempts = AtomicU32::new(0);
-	publish_with_retry(fast_policy(), authorized, |(), _deadline| {
+	publish_with_retry(fast_policy(), |clock| {
+		clock.start();
 		let attempt = attempts.fetch_add(1, Ordering::SeqCst);
 		async move {
 			match attempt {
@@ -780,7 +860,8 @@ async fn publication_nowait_contention_retries_within_deadline_and_recovers() {
 	// Persistent 55P03 stops once the policy budget or attempt cap expires and
 	// preserves SQLSTATE 55P03.
 	let attempts = AtomicU32::new(0);
-	let err = publish_with_retry(fast_policy(), authorized, |(), _deadline| {
+	let err = publish_with_retry(fast_policy(), |clock| {
+		clock.start();
 		attempts.fetch_add(1, Ordering::SeqCst);
 		async { Err(db_error("55P03", DatabaseErrorKind::Timeout, "nowait busy")) }
 	})
@@ -791,7 +872,8 @@ async fn publication_nowait_contention_retries_within_deadline_and_recovers() {
 
 	// Lost commit reply (08007) stops immediately without blind retry.
 	let attempts = AtomicU32::new(0);
-	let err = publish_with_retry(fast_policy(), authorized, |(), _deadline| {
+	let err = publish_with_retry(fast_policy(), |clock| {
+		clock.start();
 		attempts.fetch_add(1, Ordering::SeqCst);
 		async {
 			Err(db_error(
@@ -808,7 +890,8 @@ async fn publication_nowait_contention_retries_within_deadline_and_recovers() {
 
 	// Non-retryable conflicts fail immediately without retrying.
 	let attempts = AtomicU32::new(0);
-	let err = publish_with_retry(fast_policy(), authorized, |(), _deadline| {
+	let err = publish_with_retry(fast_policy(), |clock| {
+		clock.start();
 		attempts.fetch_add(1, Ordering::SeqCst);
 		async { Err(Error::Conflict("Drive moved before publication".into())) }
 	})
@@ -820,20 +903,20 @@ async fn publication_nowait_contention_retries_within_deadline_and_recovers() {
 	// Authority may take longer than the whole budget; it is checked again for
 	// each attempt and only the database work after it is timed.
 	let checks = AtomicU32::new(0);
-	publish_with_retry(
-		fast_policy(),
-		|| {
-			checks.fetch_add(1, Ordering::SeqCst);
-			async {
-				tokio::time::sleep(fast_policy().retry.budget * 2).await;
-				Ok(())
-			}
-		},
-		|(), deadline| async move {
+	publish_with_retry(fast_policy(), |clock| {
+		checks.fetch_add(1, Ordering::SeqCst);
+		async move {
+			assert!(leased_settlement::active().is_none());
+			tokio::time::sleep(fast_policy().retry.budget * 2).await;
+			let deadline = clock.start();
 			assert!(!deadline.is_expired());
+			assert_eq!(
+				leased_settlement::active().map(|active| active.deadline()),
+				Some(deadline.deadline())
+			);
 			Ok(())
-		},
-	)
+		}
+	})
 	.await
 	.unwrap();
 	assert_eq!(checks.load(Ordering::SeqCst), 1);

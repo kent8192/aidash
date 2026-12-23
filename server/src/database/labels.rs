@@ -42,6 +42,10 @@ pub(crate) async fn work<F: Future>(label: &'static str, work_future: F) -> F::O
 	WORK.scope(label, work_future).await
 }
 
+pub(crate) fn capture() -> Option<&'static str> {
+	WORK.try_with(|label| *label).ok()
+}
+
 /// The `set_config` call that adds the current work label to this
 /// transaction's `application_name`, or `None` outside [`work`]. The process
 /// part is cut, not the work part, when the two exceed [`MAX_BYTES`].

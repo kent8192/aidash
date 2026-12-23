@@ -235,6 +235,7 @@ fn absolute_path(c: &JudgeCandidate, path: &str) -> String {
 /// Read the candidate's file evidence, from live Pods and saved trees, outside any database
 /// transaction or judge lock.
 pub(super) async fn prefetch(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	scope: &TenancyScope,
 	c: &JudgeCandidate,
@@ -271,44 +272,54 @@ pub(super) async fn prefetch(
 		return Ok(storage::FetchedFiles::default());
 	}
 	let creator = f.store.run(scope, c.creator_run_id).await?;
-	let mut access =
-		crate::authorization::execution::access_for_run(&f.store, &creator.metadata(), true)
-			.await?
-			.ok_or(Error::Forbidden)?;
-	let plan_result = async {
-		let mut targets = Vec::new();
-		for (name, paths) in &paths_by_run {
-			if let Some(run) = runs.get(name) {
-				targets.extend(storage::plan_files(f, &mut access, run, paths).await?);
+	let targets = crate::authorization::execution::with_run_access(
+		outside,
+		&f.store,
+		&creator.metadata(),
+		true,
+		async |access| {
+			let mut targets = Vec::new();
+			for (name, paths) in &paths_by_run {
+				if let Some(run) = runs.get(name) {
+					targets.extend(storage::plan_files(f, access, run, paths).await?);
+				}
 			}
-		}
-		Ok(targets)
-	}
-	.await;
-	let targets = access.finish(plan_result).await?;
-	storage::fetch_files(f, targets).await
+			Ok(targets)
+		},
+	)
+	.await?
+	.ok_or(Error::Forbidden)?;
+	storage::fetch_files(outside, f, targets).await
 }
 
 /// Never combine the readers' permissions. A fresh access transaction rechecks transitive
 /// reads even if a previous collection allowed the same Run. No Run history leaves this service.
 pub(super) async fn collect(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	scope: &TenancyScope,
 	c: &JudgeCandidate,
 	nonblocking_lock: bool,
 ) -> Result<Snapshot> {
-	let files = prefetch(f, scope, c).await?;
+	let files = prefetch(outside, f, scope, c).await?;
 	let creator = f.store.run(scope, c.creator_run_id).await?;
 	// This reads the evidence and writes nothing, so it leaves the Card free.
-	let mut access = super::super::during_pass(
-		nonblocking_lock,
-		crate::authorization::execution::access_for_run(&f.store, &creator.metadata(), true),
+	let metadata = creator.metadata();
+	Access::scoped_with_setup(
+		outside,
+		async || {
+			super::super::during_pass(
+				nonblocking_lock,
+				crate::authorization::execution::access_for_run(&f.store, &metadata, true),
+			)
+			.await
+		},
+		async |access| {
+			crate::database::native::borrowed(assemble(f, scope, access, c, &files)).await
+		},
 	)
 	.await?
-	.ok_or(Error::Forbidden)?;
-	let result =
-		crate::database::native::borrowed(assemble(f, scope, &mut access, c, &files)).await;
-	access.finish(result).await
+	.ok_or(Error::Forbidden)
 }
 
 pub(super) async fn assemble(

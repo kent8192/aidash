@@ -43,13 +43,19 @@ pub async fn run(store: Store, stopping: tokio::sync::watch::Receiver<bool>) -> 
 				let repository =
 					crate::bootstrap::operation_processing_repository(&execution_store);
 				let runner = crate::bootstrap::runner_transport(&execution_store);
-				aidash_runtime::capabilities::execution_loop(
-					&repository,
-					&runner,
-					execution_stopping,
-				)
+				crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+					async move |outside| {
+						aidash_runtime::capabilities::execution_loop(
+							outside,
+							&repository,
+							&runner,
+							execution_stopping,
+						)
+						.await
+						.map_err(crate::Error::from)
+					},
+				))
 				.await
-				.map_err(crate::Error::from)
 			}) as IsolatedLoop,
 			Box::pin(async move {
 				let repository = crate::bootstrap::operation_processing_repository(&recheck_store);
@@ -156,21 +162,27 @@ pub(crate) async fn read_recheck_maintenance(
 	while !*stopping.borrow() {
 		// Each acknowledgement is durable, so an interrupted pass can start
 		// again from the database on restart.
-		tokio::select! {
-			_ = stopping.changed() => break,
-			() = passes.run(async {
+		passes
+			.run(async {
 				// Run sequentially on this task so the two sweeps never open
 				// concurrent database transactions on one task (ADR 0220, #1928).
 				let recheck = repository.maintain_read_recheck_targets().await;
-				let wipe =
-					crate::apps::workspaces::repositories::scratch::wipe_pending_space(store).await;
+				let wipe = crate::database::provider_io::run_owner(
+					crate::database::provider_io::run_root(async |outside| {
+						crate::apps::workspaces::repositories::scratch::wipe_pending_space(
+							outside, store,
+						)
+						.await
+					}),
+				)
+				.await;
 				recheck?;
 				wipe?;
 				crate::apps::workspaces::repositories::scratch::wipe_pending_thread(store)
 					.await
 					.map_err(Into::into)
-			}) => {}
-		}
+			})
+			.await;
 		passes.pause(&mut stopping).await;
 	}
 	Ok(())
@@ -191,9 +203,8 @@ pub(crate) async fn task_pod_leases(
 		std::time::Duration::from_secs(10),
 	);
 	while !*stopping.borrow() {
-		tokio::select! {
-			_ = stopping.changed() => break,
-			() = passes.run(async {
+		passes
+			.run(async {
 				if let Err(error) =
 					crate::apps::execution::repositories::task_pods::maintain(store).await
 					&& !crate::database::sweep::busy(&error)
@@ -201,8 +212,9 @@ pub(crate) async fn task_pod_leases(
 					tracing::warn!(%error, "Task Pod observation poll failed");
 				}
 				Ok(())
-			}) => {}
-		}
+			})
+			.await;
+		// allow-same-task-mux: pure timer/wakeup wait between Task Pod observation passes; no DB tx, provider, or Runner work
 		tokio::select! {
 			_ = passes.pause(&mut stopping) => {}
 			_ = observations::woken() => {}
@@ -228,15 +240,26 @@ pub(crate) async fn task_layer_checkpoints(
 	// failure once, then a count (#1428).
 	let mut repeats = aidash_application::repeats::Repeats::new();
 	while !*stopping.borrow() {
-		tokio::select! {
-			_ = stopping.changed() => break,
-			() = passes.run(async {
+		passes
+			.run(async {
 				// Task and Stint ends become Layer events; the outbox then
 				// carries out what the Layer machines decided (#1731).
 				let stages = [
-					("events", events::deliver(store).await, "Task Layer event delivery failed"),
-					("outbox", outbox::run(store).await, "Task Layer command delivery failed"),
-					("wait_release", wait_release::maintain(store).await, "Waiting Task Layer release failed"),
+					(
+						"events",
+						events::deliver(store).await,
+						"Task Layer event delivery failed",
+					),
+					(
+						"outbox",
+						outbox::run(store).await,
+						"Task Layer command delivery failed",
+					),
+					(
+						"wait_release",
+						wait_release::maintain(store).await,
+						"Waiting Task Layer release failed",
+					),
 				];
 				for (stage, result, message) in stages {
 					match result {
@@ -246,8 +269,9 @@ pub(crate) async fn task_layer_checkpoints(
 					}
 				}
 				Ok(())
-			}) => {}
-		}
+			})
+			.await;
+		// allow-same-task-mux: pure timer/wakeup wait between Task Layer checkpoint passes; no DB tx, provider, or Runner work
 		tokio::select! {
 			_ = passes.pause(&mut stopping) => {}
 			_ = wait_release::notified() => {}
@@ -357,9 +381,14 @@ pub(crate) async fn result(
 	.map_err(Into::into)
 }
 
-pub(crate) async fn verified_health(store: &Store, python: bool) -> Result<Value> {
+pub(crate) async fn verified_health(
+	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
+	python: bool,
+) -> Result<Value> {
 	let profile = crate::bootstrap::runner_health_profile(store)?;
 	aidash_application::capabilities::runner::verified_health(
+		outside,
 		&crate::bootstrap::operation_runner(store)?,
 		&profile,
 		python,
@@ -370,13 +399,14 @@ pub(crate) async fn verified_health(store: &Store, python: bool) -> Result<Value
 
 pub(crate) async fn remote(
 	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
 	method: reqwest::Method,
 	path: &str,
 	body: Option<Value>,
 ) -> Result<Value> {
 	use aidash_application::ports::capabilities::runner::RunnerTransport as _;
 	crate::bootstrap::operation_runner(store)?
-		.request(method.as_str(), path, body.as_ref())
+		.request(outside, method.as_str(), path, body.as_ref())
 		.await
 		.map_err(Into::into)
 }

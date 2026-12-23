@@ -136,7 +136,20 @@ async fn drive_document_is_released_before_estimation_and_paid_admission(
 	let mut tx = f.store.pool.begin(&tenant).await.unwrap();
 	let (_, embedding) = config(tx.as_mut(), TENANT).await.unwrap();
 	tx.commit().await.unwrap();
-	let prepared = prepare_all(&f.store, TENANT, &plan.claim, plan.missing, &embedding).await;
+	let prepared = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			prepare_all(
+				&f.store,
+				outside,
+				TENANT,
+				&plan.claim,
+				plan.missing,
+				&embedding,
+			)
+			.await
+		},
+	))
+	.await;
 	let one_read = ["count", "ack", "extract", "download", "ack"];
 	assert_eq!(runner.events.lock().unwrap().as_slice(), &one_read);
 	assert_idle(&f.store).await;
@@ -153,9 +166,11 @@ async fn drive_document_is_released_before_estimation_and_paid_admission(
 	}
 	let prepared = prepared.unwrap();
 	assert!(
-		confirmed(&f.store, &request, &plan.claim, &prepared)
-			.await
-			.unwrap()
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| confirmed(&f.store, outside, &request, &plan.claim, &prepared).await
+		))
+		.await
+		.unwrap()
 	);
 	match outcome {
 		Outcome::Revoke => {
@@ -186,15 +201,21 @@ async fn drive_document_is_released_before_estimation_and_paid_admission(
 		Outcome::Retry => {}
 		Outcome::Corrupt => unreachable!(),
 	}
-	let result = populate(
-		&f.store,
-		TENANT,
-		&plan.claim,
-		&embedding,
-		&prepared,
-		IndexWork::Personal(&request),
-		&Arc::new(std::sync::atomic::AtomicBool::new(false)),
-	)
+	let result = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			populate(
+				&f.store,
+				outside,
+				TENANT,
+				&plan.claim,
+				&embedding,
+				&prepared,
+				IndexWork::Personal(&request),
+				&Arc::new(std::sync::atomic::AtomicBool::new(false)),
+			)
+			.await
+		},
+	))
 	.await;
 	drop(prepared);
 	plan.claim.release(&f.store, TENANT).await.unwrap();
@@ -219,7 +240,11 @@ async fn drive_document_is_released_before_estimation_and_paid_admission(
 	let prompts = f.prompts("alice").await;
 	assert_eq!(prompts.len(), 1);
 	assert_eq!(prompts[0].retry.ordinal, 1);
-	process(&f.store, &request).await.unwrap();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| process(&f.store, outside, &request).await,
+	))
+	.await
+	.unwrap();
 	assert_eq!(runner.events.lock().unwrap().as_slice(), &one_read);
 	assert_eq!(log.lock().unwrap().len(), 2);
 	assert!(f.hits("alice").await.is_empty());

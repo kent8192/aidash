@@ -149,11 +149,16 @@ impl Request<'_> {
 		let cluster_wide = self.kind == waits::WaitKind::Cluster;
 		// A previous placement's cached shortage is insufficient evidence to
 		// evict an idle holder. Query before opening the control transaction.
-		let free = if cluster_wide {
-			cluster::refresh(store).await
-		} else {
-			cluster::largest_free_bytes(store).await
-		};
+		let free = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				if cluster_wide {
+					cluster::refresh(outside, store).await
+				} else {
+					cluster::largest_free_bytes(outside, store).await
+				}
+			},
+		))
+		.await;
 		let Some(settings) = self.need(store).await? else {
 			return Ok(());
 		};

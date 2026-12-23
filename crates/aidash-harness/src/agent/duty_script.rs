@@ -171,6 +171,7 @@ impl Executor<'_> {
 	/// the last one the Task's end.
 	pub(super) async fn duty_script_step(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &mut Run,
 		token: Uuid,
 		home: &dyn ExecutionHome,
@@ -236,7 +237,7 @@ impl Executor<'_> {
 			None if journaled.status == "COMPLETED" => journaled
 				.result
 				.ok_or_else(|| Error::Conflict("completed invocation has no result".into()))?,
-			None => timings::tool(tool.invoke(run, call.arguments.clone(), &key)).await?,
+			None => timings::tool(tool.invoke(outside, run, call.arguments.clone(), &key)).await?,
 		};
 		let framework = if resumed {
 			ToolContinuation::Continue
@@ -312,14 +313,14 @@ impl Executor<'_> {
 				.await;
 		}
 		let text = self
-			.full_output(run, guard, &tools, invocation.language, &output)
+			.full_output(outside, run, guard, &tools, invocation.language, &output)
 			.await?;
 		let stdout = scripts::script_output(&text).map_err(Error::Invalid)?;
 		let key = run.completion_key();
 		let mut completion =
 			aidash_domain::deliverable::Completion::new(run.task_id, &key, stdout, None);
 		self.environment
-			.collect_deliverable(run, &mut completion, &[])
+			.collect_deliverable(outside, run, &mut completion, &[])
 			.await?;
 		if let Some(guard) = guard {
 			guard.action("task.complete", "task", run.task_id).await?;
@@ -367,6 +368,7 @@ impl Executor<'_> {
 	/// Runner cut short is refused rather than read as complete.
 	async fn full_output(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		guard: Option<&dyn ExecutionAuthority>,
 		tools: &Tools,
@@ -397,11 +399,11 @@ impl Executor<'_> {
 					if let Some(guard) = guard {
 						guard.tool(&call, &tool.contract()).await?;
 					}
-					timings::tool(tool.invoke(run, arguments, "")).await?
+					timings::tool(tool.invoke(outside, run, arguments, "")).await?
 				}
 				None => {
 					self.environment
-						.poll_operation(run, language.poll_operation(), arguments)
+						.poll_operation(outside, run, language.poll_operation(), arguments)
 						.await?
 				}
 			};

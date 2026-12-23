@@ -547,19 +547,28 @@ pub(super) struct DriveText {
 	text: Option<String>,
 }
 
-pub(super) async fn drive_text(
-	store: &crate::store::Store,
-	mut lease: Lease<'_>,
+pub(super) async fn prepare_drive_file(
+	lease: &mut Lease<'_>,
 	thread: uuid::Uuid,
 	proof: &aidash_domain::drive::FileEvidence,
-	max_bytes: usize,
-) -> Result<DriveText> {
+) -> Result<(String, crate::apps::drives::models::File)> {
 	let access = lease.require_access()?;
 	let tenant = access.identity.tenant.clone();
 	let node = access.thread_node(thread).await?;
 	let (_, file) = crate::apps::drives::repository::memory_file(access, &node, proof).await?;
-	lease.finish(Ok(())).await?;
-	let text = crate::apps::drives::index::memory_text(store, &tenant, &file, max_bytes).await?;
+	Ok((tenant, file))
+}
+
+pub(super) async fn drive_text_outside(
+	store: &crate::store::Store,
+	outside: &mut aidash_application::OutsideTx,
+	tenant: &str,
+	file: &crate::apps::drives::models::File,
+	proof: &aidash_domain::drive::FileEvidence,
+	max_bytes: usize,
+) -> Result<DriveText> {
+	let text =
+		crate::apps::drives::index::memory_text(store, outside, tenant, file, max_bytes).await?;
 	Ok(DriveText {
 		file: proof.clone(),
 		text,

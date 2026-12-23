@@ -480,29 +480,35 @@ async fn node_purge_entry_only_cache_invalidation_fences_real_reply_persistence(
 	sqlx::query("INSERT INTO authorization_remote_grants(id,tenant,task_id,task_revision,thread_id,node,node_id,credential_id,root_subject,subject_chain,inspection,expires_at,revoked,semantic) VALUES ($1,'acme',$2,1,$3,$4,'aidash://peer',$5,'reader',ARRAY['reader'],'{}',clock_timestamp()+interval '1 day',false,'{\"mode\":\"disabled\"}')").bind(grant).bind(task).bind(thread).bind(node.as_str()).bind(credential).execute(pool).await.unwrap();
 	// A fixture Entry written as system work in the Tenant: knowledge is
 	// Tenant content and a Deployment Administrator holds none (#484).
-	let mut lease = crate::apps::knowledge::repositories::access::Lease::within(
-		&store,
-		&aidash_application::tenancy::TenancyScope::tenant("acme").unwrap(),
-	)
-	.await
-	.unwrap();
-	let put = aidash_application::semantic::mutations::put(
-		&mut crate::bootstrap::semantic_entries_scope(&mut lease),
-		thread,
-		crate::semantic::PutEntry {
-			key: "source".into(),
-			expected_revision: 0,
-			source: aidash_domain::semantic::Source::Memory {
-				text: "source body".into(),
+	let entry = crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::apps::knowledge::repositories::access::Lease::scoped_within(
+			outside,
+			&store,
+			&aidash_application::tenancy::TenancyScope::tenant("acme").unwrap(),
+			async |lease| {
+				aidash_application::semantic::mutations::put(
+					&mut crate::bootstrap::semantic_entries_scope(lease),
+					thread,
+					crate::semantic::PutEntry {
+						key: "source".into(),
+						expected_revision: 0,
+						source: aidash_domain::semantic::Source::Memory {
+							text: "source body".into(),
+						},
+						agent: None,
+						metadata: serde_json::json!({}),
+					}
+					.into(),
+				)
+				.await
+				.map_err(crate::Error::from)
 			},
-			agent: None,
-			metadata: serde_json::json!({}),
-		}
-		.into(),
-	)
+		)
+		.await
+	}))
 	.await
-	.map_err(crate::Error::from);
-	let entry = lease.finish(put).await.unwrap().id;
+	.unwrap()
+	.id;
 	let binding = Binding::RequiredHome {
 		home_lineage: vec![],
 		execution_lineage: vec![],
@@ -536,13 +542,18 @@ async fn node_purge_entry_only_cache_invalidation_fences_real_reply_persistence(
 	operation.set_id().unwrap();
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
 	let repository = crate::apps::knowledge::repositories::remote_journal::Repository {
-		store: &store,
+		store: std::borrow::Cow::Borrowed(&store),
 		scope: scope.clone(),
 		deadline: None,
 	};
-	let prepared = journal::prepare(&repository, &operation, &binding)
-		.await
-		.unwrap();
+	let prepared = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			journal::prepare(&repository, outside, &operation, &binding)
+				.await
+				.unwrap()
+		},
+	))
+	.await;
 
 	let receipt = Receipt {
 		operation_id: operation.id,
@@ -584,12 +595,16 @@ async fn node_purge_entry_only_cache_invalidation_fences_real_reply_persistence(
 		estimated_tokens: 16,
 	};
 	if blocked_state != Some("PENDING") {
-		let aidash_domain::semantic::remote::journal::Claim::Attempt(attempt) =
-			journal::claim(&repository, operation.id).await.unwrap()
-		else {
-			panic!("new operation requires attempt")
-		};
-		// The durable rows, not a missing receipt, say whether the attempt was sent.
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				let aidash_domain::semantic::remote::journal::Claim::Attempt(attempt) =
+					journal::claim(&repository, outside, operation.id)
+						.await
+						.unwrap()
+				else {
+					panic!("new operation requires attempt")
+				};
+				// The durable rows, not a missing receipt, say whether the attempt was sent.
 		let durable = async || -> (String, String) {
 			sqlx::query_as(
 				"SELECT o.state,a.state FROM semantic_remote_operations o JOIN semantic_remote_attempts a ON a.id=o.attempt_id WHERE o.id=$1",
@@ -600,19 +615,23 @@ async fn node_purge_entry_only_cache_invalidation_fences_real_reply_persistence(
 			.unwrap()
 		};
 		assert_eq!(durable().await.1, "RESERVING");
-		journal::dispatched(&repository, &attempt, &serde_json::json!([]))
+		journal::dispatched(&repository, outside, &attempt, &serde_json::json!([]))
 			.await
 			.unwrap();
 		assert_eq!(durable().await.1, "DISPATCHED");
 		// A lost commit reply makes the search save the same receipt again.
 		for _ in 0..2 {
 			repository
-				.save(&attempt, &receipt, "fixture")
-				.await
-				.unwrap();
-		}
+				.save(outside, &attempt, &receipt, "fixture")
+					.await
+					.unwrap();
+			}
 		assert_eq!(durable().await.0, "READY");
+	},
+		))
+		.await;
 	}
+
 	let completed = repository.bound(operation.id).await.unwrap();
 	if blocked_state != Some("PENDING") {
 		// Expiring what an older attempt stored keeps this receipt.
@@ -736,7 +755,6 @@ async fn node_purge_entry_only_cache_invalidation_fences_real_reply_persistence(
 		"Entry-only control cannot pass through Unit invalidation"
 	);
 }
-
 fn db_error(
 	code: &str,
 	kind: reinhardt::core::exception::DatabaseErrorKind,

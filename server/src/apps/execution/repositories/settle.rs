@@ -700,11 +700,19 @@ pub(crate) async fn drain(store: &Store, scope: &TenancyScope, card: Uuid) -> Ve
 
 /// Full Card Writer turn across all four queue kinds.
 pub(crate) async fn drain_all(
+	outside: &mut aidash_application::OutsideTx,
 	federation: &crate::federation::Federation,
 	scope: &TenancyScope,
 	card: Uuid,
 ) -> Vec<Uuid> {
-	run_turn(&federation.store, Some(federation), scope, card, TURN_TIME).await
+	run_turn(
+		&federation.store,
+		Some((outside, federation)),
+		scope,
+		card,
+		TURN_TIME,
+	)
+	.await
 }
 
 /// Once only backed-off kinds are left, a turn waits for them within its time.
@@ -712,7 +720,10 @@ pub(crate) async fn drain_all(
 /// until then other Cards do not wait behind it.
 async fn run_turn(
 	store: &Store,
-	federation: Option<&crate::federation::Federation>,
+	mut federation: Option<(
+		&mut aidash_application::OutsideTx,
+		&crate::federation::Federation,
+	)>,
 	scope: &TenancyScope,
 	card: Uuid,
 	turn_time: Duration,
@@ -857,7 +868,7 @@ async fn run_turn(
 				}
 			}
 			QueueKind::Intervention => {
-				let Some(fed) = federation else {
+				let Some((outside, fed)) = &mut federation else {
 					scheduler.record_idle(kind);
 					continue;
 				};
@@ -885,7 +896,8 @@ async fn run_turn(
 						}
 					};
 				let routed =
-					route_paid_judge_failure_to_intervention(fed, scope, card, request).await;
+					route_paid_judge_failure_to_intervention(outside, fed, scope, card, request)
+						.await;
 				let error = match routed {
 					Ok(InterventionRoute::Unreceived) => None,
 					Ok(_) => {
@@ -911,14 +923,16 @@ async fn run_turn(
 				}
 			}
 			QueueKind::Judge => {
-				let Some(fed) = federation else {
+				let Some((outside, fed)) = &mut federation else {
 					scheduler.record_idle(kind);
 					continue;
 				};
 				use crate::authorization::execution::conductor::work_queues::judge::{
 					JudgeStepOutcome, apply_next_card_judge_request,
 				};
-				match apply_next_card_judge_request(fed, scope, card, &awaiting_slot.ids).await {
+				match apply_next_card_judge_request(outside, fed, scope, card, &awaiting_slot.ids)
+					.await
+				{
 					Ok(JudgeStepOutcome::Idle) => {
 						let waiting = !awaiting_slot.ids.is_empty();
 						if !awaiting_slot.reached_end() {
@@ -2038,22 +2052,26 @@ pub(crate) fn start(federation: crate::federation::Federation, scope: TenancySco
 	let Some(turn) = Turn::take(card) else { return };
 	tokio::spawn(async move {
 		let _turn = turn;
-		settle_and_dispatch(&federation, &scope, card).await;
+		crate::database::provider_io::run_root(async |outside| {
+			settle_and_dispatch(outside, &federation, &scope, card).await;
+		})
+		.await;
 	});
 }
 
 async fn settle_and_dispatch(
+	outside: &mut aidash_application::OutsideTx,
 	federation: &crate::federation::Federation,
 	scope: &TenancyScope,
 	card: Uuid,
 ) {
-	let mut threads = drain_all(federation, scope, card).await;
+	let mut threads = drain_all(outside, federation, scope, card).await;
 	threads.sort_unstable();
 	threads.dedup();
 	for thread in threads {
 		if let Err(error) =
 			crate::authorization::execution::conductor::work_queues::dispatch_pending_for_thread(
-				federation, scope, thread,
+				outside, federation, scope, thread,
 			)
 			.await
 		{
@@ -2088,10 +2106,11 @@ pub(crate) async fn sweep(
 					match TenancyScope::tenant(&tenant) {
 						Ok(scope) => {
 							if let Some(_turn) = Turn::take(card) {
-								crate::database::sweep::bounded(settle_and_dispatch(
-									&federation,
-									&scope,
-									card,
+								crate::database::sweep::bounded(crate::database::run_owner(
+									crate::database::run_root(async |outside| {
+										settle_and_dispatch(outside, &federation, &scope, card)
+											.await;
+									}),
 								))
 								.await
 							}

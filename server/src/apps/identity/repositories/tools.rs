@@ -1,7 +1,7 @@
 //! Tool ports retain the exact Access mutex guard through authorization and disclosure.
 use crate::{
 	Result as NativeResult,
-	apps::identity::services::{access::Access, catalog},
+	apps::identity::services::{access::Access, catalog, execution::AuthoritySlot},
 	federation::Federation,
 };
 use aidash_application::{
@@ -27,12 +27,12 @@ use uuid::Uuid;
 
 pub(crate) struct AgentTools<'a> {
 	pub(crate) remote: Option<&'a Federation>,
-	pub(crate) access: &'a Arc<RwLock<Access>>,
+	pub(crate) access: &'a Arc<RwLock<AuthoritySlot>>,
 	pub(crate) run: &'a Run,
 }
 struct Scope<'a> {
 	remote: Option<&'a Federation>,
-	access: OwnedRwLockWriteGuard<Access>,
+	access: OwnedRwLockWriteGuard<AuthoritySlot>,
 	run: &'a Run,
 }
 #[async_trait]
@@ -72,6 +72,7 @@ impl Scope<'_> {
 		use reinhardt::query::{
 			Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 		};
+		let access = self.access.active_mut()?;
 		let stored: Option<Value> = crate::database::native::query_scalar(
 			&Query::select()
 				.expr(Expr::cust("COALESCE(run_tool_allowance, '[]'::jsonb)"))
@@ -79,7 +80,7 @@ impl Scope<'_> {
 				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(self.run.id)))
 				.to_string(PostgresQueryBuilder),
 		)
-		.scalar_optional(&mut **self.access.tx)
+		.scalar_optional(&mut **access.tx)
 		.await?;
 		Ok(match stored {
 			Some(value) => serde_json::from_value(value)?,
@@ -92,14 +93,12 @@ impl Scope<'_> {
 		let Ok(home) = NodeAddress::parse(&run.home_node) else {
 			return Err(aidash_application::Error::Forbidden);
 		};
-		let tenant = self.access.identity.tenant.clone();
-		Ok(super::node_registrations::get(
-			self.access.tx.as_mut(),
-			&tenant,
-			run.node.as_str(),
-			&home,
+		let access = self.access.active_mut()?;
+		let tenant = access.identity.tenant.clone();
+		Ok(
+			super::node_registrations::get(access.tx.as_mut(), &tenant, run.node.as_str(), &home)
+				.await?,
 		)
-		.await?)
 	}
 }
 #[async_trait]
@@ -109,17 +108,18 @@ impl AgentToolScope for Scope<'_> {
 		source: &DirectionSource,
 	) -> Result<Option<String>> {
 		use crate::apps::execution::{models::RunInput, repositories::operations::remote_tools};
-		let requester = self.access.identity.subject.clone();
+		let access = self.access.active_mut()?;
+		let requester = access.identity.subject.clone();
 		if self.remote.is_some()
-			|| !super::approval_preferences::is_person(&self.access.snapshot.bundle, &requester)
-			|| remote_tools::is_remote_member(self.access.tx.as_mut(), self.run.id).await?
+			|| !super::approval_preferences::is_person(&access.snapshot.bundle, &requester)
+			|| remote_tools::is_remote_member(access.tx.as_mut(), self.run.id).await?
 		{
 			return Ok(None);
 		}
 		let id = match *source {
 			DirectionSource::CorrectionRequest => {
 				let thread = self.run.thread_id;
-				let mut scope = crate::bootstrap::run_visibility_scope(&mut self.access);
+				let mut scope = crate::bootstrap::run_visibility_scope(access);
 				let resource = scope.thread(thread).await?;
 				scope.require(&resource, "thread.read").await?;
 				let Some(task) = scope.task_record(thread, self.run.task_id).await? else {
@@ -136,9 +136,7 @@ impl AgentToolScope for Scope<'_> {
 					return Ok(None);
 				};
 				crate::apps::workspaces::repositories::corrections::source(
-					&mut self.access,
-					thread,
-					&request,
+					access, thread, &request,
 				)
 				.await?;
 				return Ok(Some(task.description));
@@ -158,9 +156,9 @@ impl AgentToolScope for Scope<'_> {
 					.map_err(Into::into);
 			}
 		};
-		let tenant = self.access.identity.tenant.clone();
+		let tenant = access.identity.tenant.clone();
 		if !RunInput::observed_requester_message(
-			self.access.tx.as_mut(),
+			access.tx.as_mut(),
 			&tenant,
 			self.run.id,
 			&requester,
@@ -172,7 +170,7 @@ impl AgentToolScope for Scope<'_> {
 			return Ok(None);
 		}
 		let thread = self.run.thread_id;
-		let mut scope = crate::bootstrap::run_visibility_scope(&mut self.access);
+		let mut scope = crate::bootstrap::run_visibility_scope(access);
 		let resource = scope.thread(thread).await?;
 		scope.require(&resource, "thread.read").await?;
 		let Some(message) = scope.message_record(thread, id).await? else {
@@ -192,11 +190,12 @@ impl AgentToolScope for Scope<'_> {
 	) -> Result<Option<aidash_application::ports::authorization::tools::MemberAuthority>> {
 		use crate::apps::execution::models::subnodes::{SubnodeMemberRecord, SubnodeRecord};
 		use reinhardt::db::orm::Model;
-		let tenant = self.access.identity.tenant.clone();
+		let access = self.access.active_mut()?;
+		let tenant = access.identity.tenant.clone();
 		let rows = SubnodeRecord::objects()
 			.filter(SubnodeRecord::field_tenant().eq(tenant.clone()))
 			.filter(SubnodeRecord::field_thread_id().eq(self.run.thread_id))
-			.all_with_executor(self.access.tx.native_mut())
+			.all_with_executor(access.tx.native_mut())
 			.await
 			.map_err(reinhardt::core::exception::Error::from)
 			.map_err(crate::Error::from)?;
@@ -219,7 +218,7 @@ impl AgentToolScope for Scope<'_> {
 			.filter(SubnodeMemberRecord::field_subnode_id().eq(row.id))
 			.filter(SubnodeMemberRecord::field_agent_id().eq(self.run.agent_id.clone()))
 			.filter(SubnodeMemberRecord::field_agent_version().eq(self.run.agent_version.clone()))
-			.all_with_executor(self.access.tx.native_mut())
+			.all_with_executor(access.tx.native_mut())
 			.await
 			.map_err(reinhardt::core::exception::Error::from)
 			.map_err(crate::Error::from)?;
@@ -236,12 +235,11 @@ impl AgentToolScope for Scope<'_> {
 					.and_where(Expr::col("id").eq(Expr::value(self.run.thread_id)))
 					.to_string(PostgresQueryBuilder),
 			)
-			.scalar_one(&mut **self.access.tx)
+			.scalar_one(&mut **access.tx)
 			.await?;
 			if let Some(root) = root
 				&& let Some(saved) =
-					crate::authorization::execution::conductor::saved(&mut self.access, root)
-						.await?
+					crate::authorization::execution::conductor::saved(access, root).await?
 			{
 				(allowance, routed) =
 					resolve_conducted_authority(&saved, self.run.id, self.run.task_id, allowance);
@@ -274,22 +272,17 @@ impl AgentToolScope for Scope<'_> {
 			},
 		))
 	}
-	fn transaction_active(&self) -> bool {
-		self.access.tx.is_active()
-	}
-	async fn suspend(&mut self) -> Result<()> {
-		self.access.suspend().await.map_err(Into::into)
-	}
 	async fn replace_remote_authority(&mut self) -> Result<bool> {
 		let Some(f) = self.remote else {
 			return Ok(false);
 		};
+		self.access.release().await?;
 		let fresh =
 			super::super::services::peer::admission::worker_lease(f, &self.run.metadata()).await?;
 		let Some((fresh, _)) = fresh else {
 			return Ok(false);
 		};
-		*self.access = fresh;
+		self.access.install(fresh);
 		Ok(true)
 	}
 	async fn remote_tool_lists(&mut self) -> Result<Option<OwnedRemoteToolLists>> {
@@ -297,13 +290,14 @@ impl AgentToolScope for Scope<'_> {
 			// A Subnode member runs here as a Run of its own, but answers to the lists of the Run
 			// that created its Subnode (ADR 0110), whose admission and Node Registration hold them.
 			use crate::apps::execution::repositories::operations::remote_tools;
-			let bound = remote_tools::bounding_run(self.access.tx.as_mut(), self.run.id).await?;
-			return Ok(remote_tools::lists(self.access.tx.as_mut(), bound).await?);
+			let access = self.access.active_mut()?;
+			let bound = remote_tools::bounding_run(access.tx.as_mut(), self.run.id).await?;
+			return Ok(remote_tools::lists(access.tx.as_mut(), bound).await?);
 		}
 		// Whether the Home is another Tenant's Node is this Node's own knowledge: only then
 		// does it hold a Node Registration of it. A description without a Request never
 		// turns another Tenant's Home into a same-Tenant one; it asks for nothing instead.
-		let request = self.access.home_tool_request.clone();
+		let request = self.access.active_ref()?.home_tool_request.clone();
 		let Some(registration) = self.home_registration().await? else {
 			// A Home of this Tenant needs no registration and sends no Request.
 			return match request {
@@ -329,22 +323,28 @@ impl AgentToolScope for Scope<'_> {
 			.map(|registration| registration.tool_block))
 	}
 	fn context(&self) -> &Value {
-		&self.access.context
+		self.access.context()
 	}
 	fn subjects(&self) -> &[String] {
-		&self.access.subjects
+		self.access.subjects()
 	}
 	fn resource(&self, kind: &str, id: &str, attributes: Value) -> Resource {
-		self.access.resource(kind, id, attributes)
+		aidash_application::authorization::lease::resource(
+			&self.access.identity().tenant,
+			self.access.context(),
+			kind,
+			id,
+			attributes,
+		)
 	}
 	async fn catalog(&mut self, reference: &EntityRef, action: &str, tool: &str) -> Result<Entry> {
-		catalog::tool_entry(&mut self.access, reference, action, tool)
+		catalog::tool_entry(self.access.active_mut()?, reference, action, tool)
 			.await
 			.map_err(Into::into)
 	}
 	async fn require_effect_approval(&mut self, reference: &EntityRef) -> Result<()> {
-		let node = self.access.catalog_node().await?;
-		let access = &mut *self.access;
+		let access = self.access.active_mut()?;
+		let node = access.catalog_node().await?;
 		super::catalog_approvals::require_current(
 			&mut access.tx,
 			&access.identity.tenant,
@@ -356,14 +356,16 @@ impl AgentToolScope for Scope<'_> {
 	}
 	async fn require(&mut self, resource: &Resource, action: &str) -> Result<()> {
 		self.access
+			.active_mut()?
 			.require(resource, action)
 			.await
 			.map_err(Into::into)
 	}
 	async fn explicitly_denied(&mut self, resource: &Resource, action: &str) -> Result<bool> {
-		for subject in self.access.subjects.clone() {
-			let input = self.access.evaluation(&subject, resource, action);
-			let bundle = &self.access.snapshot.bundle;
+		let access = self.access.active_ref()?;
+		for subject in access.subjects.clone() {
+			let input = access.evaluation(&subject, resource, action);
+			let bundle = &access.snapshot.bundle;
 			if Access::policy_explicit_deny(bundle, &bundle.evaluate(&input)) {
 				return Ok(true);
 			}
@@ -375,22 +377,29 @@ impl AgentToolScope for Scope<'_> {
 		task: Uuid,
 		delegating_run: Option<&RunMetadata>,
 	) -> Result<Task> {
+		let access = self.access.active_mut()?;
 		match delegating_run {
-			Some(run) => self.access.delegation_task_read(task, run).await,
-			None => self.access.task_read(task).await,
+			Some(run) => access.delegation_task_read(task, run).await,
+			None => access.task_read(task).await,
 		}
 		.map_err(Into::into)
 	}
 	async fn task_resource(&mut self, task: &Task) -> Result<Resource> {
-		self.access.task_resource(task).await.map_err(Into::into)
+		self.access
+			.active_mut()?
+			.task_resource(task)
+			.await
+			.map_err(Into::into)
 	}
 	async fn memory_resource(&mut self, run: &RunMetadata) -> Result<Resource> {
 		self.access
+			.active_mut()?
 			.memory_resource(run.clone())
 			.await
 			.map_err(Into::into)
 	}
 	async fn human_request(&mut self, run: &RunMetadata, id: Uuid) -> Result<Option<HumanRequest>> {
+		let access = self.access.active_mut()?;
 		// A member's addressed question is stored on its top-level Card. The
 		// immutable Run id binds the question even across that Thread boundary.
 		let result: Option<HumanRequest> = crate::database::query_as(
@@ -406,12 +415,13 @@ impl AgentToolScope for Scope<'_> {
 				)
 				.to_string(PostgresQueryBuilder),
 		)
-		.fetch_optional(&mut **self.access.tx)
+		.fetch_optional(&mut **access.tx)
 		.await?;
 		Ok(result)
 	}
 	async fn human_resource(&mut self, request: &HumanRequest) -> Result<Resource> {
 		self.access
+			.active_mut()?
 			.human_resource(request)
 			.await
 			.map_err(Into::into)

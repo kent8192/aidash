@@ -71,6 +71,7 @@ const TEXT: &str = "text/plain";
 const LEASE_SECONDS: i64 = 600;
 /// How often a held claim is renewed: well inside its lease.
 const RENEW: Duration = Duration::from_secs(120);
+
 const SETTLE_POLICY: SettlementPolicy = leased_settlement::DEFAULT_POLICY;
 
 const MAINTENANCE: TenancyScope = TenancyScope::Deployment(
@@ -146,6 +147,7 @@ fn claimed(claim: &Value) -> Option<DocumentOriginal> {
 /// are.
 pub(crate) async fn resolve(
 	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
 	identity: &SubjectIdentity,
 	documents: &mut [ReferenceDocument],
 ) -> Result<Uploads> {
@@ -164,9 +166,10 @@ pub(crate) async fn resolve(
 				"a Reference Document sent as an upload carries only its name and upload_id".into(),
 			));
 		}
-		let mut access = Access::begin(store, identity).await?;
-		let found = uploads::uploaded(store, &mut access, upload).await;
-		let file = access.finish(found).await?;
+		let file = Access::scoped(outside, store, identity, async |access| {
+			uploads::uploaded(store, access, upload).await
+		})
+		.await?;
 		let original = match &file.claim {
 			None => DocumentOriginal {
 				digest: file.digest.clone(),
@@ -264,8 +267,14 @@ pub async fn extract(store: &Store, claimed: &Claimed) -> Attempt {
 		Err(error) => return unavailable(&error),
 	};
 	if visual_document(&claimed.media_type) {
-		return match extraction::extract_text(store, &claimed.tenant, &mut source, TEXT_BYTES).await
-		{
+		let result = crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async |outside| {
+				extraction::extract_text(store, outside, &claimed.tenant, &mut source, TEXT_BYTES)
+					.await
+			}),
+		)
+		.await;
+		return match result {
 			Ok((extracted, text)) => attempt(extracted, text.bytes),
 			Err(Error::Conflict(code)) if code == "EXTRACTION_FAILED" => {
 				Attempt::Unreadable("extraction_failed".into())
@@ -786,12 +795,10 @@ pub async fn work_once(
 	let held = claimed.clone();
 	let running = extract(&held);
 	tokio::pin!(running);
-	let mut renew = tokio::time::interval(RENEW);
-	renew.tick().await;
 	let attempt = loop {
-		tokio::select! {
-			attempt = &mut running => break attempt,
-			_ = renew.tick() => {
+		match tokio::time::timeout(RENEW, &mut running).await {
+			Ok(attempt) => break attempt,
+			Err(_) => {
 				if !renew_claim(store, &mut claimed).await? {
 					// Another worker claimed it, or it was cancelled.
 					return Ok(true);
@@ -887,10 +894,7 @@ pub(crate) async fn run(
 				}
 			}
 		}
-		tokio::select! {
-			_ = stopping.changed() => {},
-			_ = tokio::time::sleep(Duration::from_secs(2)) => {},
-		}
+		let _ = tokio::time::timeout(Duration::from_secs(2), stopping.changed()).await;
 	}
 	Ok(())
 }

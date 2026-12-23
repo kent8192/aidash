@@ -47,6 +47,34 @@ impl WorkerLeases for Leases {
 			.await?
 			.ok_or_else(|| Error::Conflict("worker lease lost".into()))
 	}
+	async fn try_claim_run(
+		&self,
+		run: Uuid,
+		claim_revision: i64,
+		claim_token: Uuid,
+	) -> Option<aidash_application::task_group::AdmittedRun> {
+		self.store
+			.run_drains
+			.try_claim_run(run, claim_revision, claim_token)
+			.await
+	}
+	fn service_drain(
+		&self,
+		name: &'static str,
+	) -> std::sync::Arc<tokio::sync::Mutex<aidash_application::task_group::DrainSupervisor>> {
+		self.store.run_drains.service_slot(name)
+	}
+	fn worker_slot_drain(
+		&self,
+		slot: usize,
+	) -> std::sync::Arc<tokio::sync::Mutex<aidash_application::task_group::DrainSupervisor>> {
+		self.store.run_drains.worker_slot_for(slot)
+	}
+	fn worker_drain(
+		&self,
+	) -> std::sync::Arc<tokio::sync::Mutex<aidash_application::task_group::DrainSupervisor>> {
+		self.store.run_drains.worker_slot()
+	}
 	async fn renew(&self, run: Uuid, token: Uuid, seconds: i32) -> Result<bool> {
 		let store = self.store.clone();
 		crate::database::provider_io::try_isolated_task(async move {
@@ -95,12 +123,17 @@ pub(crate) struct Step {
 	/// The Run's Tenant, known once the step is admitted.
 	pub(crate) tenant: Option<String>,
 	pub(crate) offloaded: Vec<aidash_application::context::offload::JournalRange>,
+	pub(crate) receipt_due: bool,
 }
 impl Step {
 	/// A lease is only a scheduling claim. Open the Stint after entry
 	/// authorizes a runnable phase and confirms its turn in the Working Area,
 	/// and start the Task Layer with it.
-	pub(super) async fn open_stint(&mut self, token: Uuid) -> Result<()> {
+	pub(super) async fn open_stint(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		token: Uuid,
+	) -> Result<()> {
 		if !matches!(
 			self.run.phase(),
 			aidash_domain::RunPhase::Ready
@@ -126,7 +159,8 @@ impl Step {
 			None => false,
 		};
 		let started = start_stint(
-			store,
+			outside,
+			&self.federation,
 			self.guard.as_ref(),
 			&self.run,
 			self.tenant.as_deref(),
@@ -153,7 +187,8 @@ impl Step {
 /// Layer unless that Stint did. Returns the Stint it started the Layer for
 /// and what the Agent must be told. The caller holds no lease.
 async fn start_stint(
-	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
+	federation: &Federation,
 	guard: Option<&Guard>,
 	run: &Run,
 	tenant: Option<&str>,
@@ -184,9 +219,10 @@ async fn start_stint(
 		.and_where(Expr::col("control").eq("ACTIVE"))
 		.and_where(Expr::exists(open).not())
 		.to_owned();
+	let store = &federation.store;
 	let opened = store
 		.pool
-		.atomic(&claimed(), async |tx| {
+		.atomic_with(outside, &claimed(), async |tx| {
 			let locked = lock_order::query_optional(
 				&mut *tx,
 				LockResource::TaskExecutions,
@@ -248,22 +284,44 @@ async fn start_stint(
 		return Ok(None);
 	}
 	let claim = stint::Claim::new(guard.run_authority().await, token, opened);
-	mount_with_capacity_release(guard, store, run.task_id, tenant, true, &claim).await?;
+	mount_with_capacity_release(
+		outside,
+		guard,
+		federation,
+		run.task_id,
+		tenant,
+		true,
+		&claim,
+	)
+	.await?;
 	let instructions = stint::start(store, run.task_id, tenant, &claim).await?;
-	mount_with_capacity_release(guard, store, run.task_id, tenant, false, &claim).await?;
+	mount_with_capacity_release(
+		outside,
+		guard,
+		federation,
+		run.task_id,
+		tenant,
+		false,
+		&claim,
+	)
+	.await?;
 	Ok(Some((opened, instructions)))
 }
 
 async fn mount_with_capacity_release(
+	outside: &mut aidash_application::OutsideTx,
 	guard: &Guard,
-	store: &Store,
+	federation: &Federation,
 	task_id: Uuid,
 	tenant: &str,
 	first: bool,
 	claim: &super::task_pods::stint::Claim,
 ) -> Result<()> {
 	use aidash_application::ports::capabilities::execution_pod::ExecutionPodErrorCode;
-	match guard.mount_task_layer(store, tenant, first, claim).await {
+	match guard
+		.mount_task_layer(outside, federation, tenant, first, claim)
+		.await
+	{
 		Ok(()) => Ok(()),
 		Err(error)
 			if matches!(
@@ -276,12 +334,14 @@ async fn mount_with_capacity_release(
 							| ExecutionPodErrorCode::StartupTimeout
 					)
 			) && super::task_pods::wait_release::release_for_task_outage(
-				store, tenant, task_id,
+				&federation.store,
+				tenant,
+				task_id,
 			)
 			.await? =>
 		{
 			guard
-				.mount_task_layer(store, tenant, first, claim)
+				.mount_task_layer(outside, federation, tenant, first, claim)
 				.await
 				.map_err(Into::into)
 		}
@@ -352,22 +412,56 @@ impl WorkerStep for Step {
 				&[&self.run.home_node],
 				self.run.id,
 			);
-			let ticket = gate.admit(chrono::Duration::minutes(2)).await?;
+			let gate_admit = gate.clone();
+			let ticket = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+				Box::pin(async move {
+					gate_admit
+						.admit(outside, chrono::Duration::minutes(2))
+						.await
+				})
+			})
+			.await
+			.map_err(|_| Error::Conflict("node is draining".into()))?
+			.value?;
 			let result = Guard::begin(&self.federation, &self.run).await;
 			match &result {
 				Err(NativeError::NodeUnreachable {
 					node,
 					after_effect: false,
 				}) if node == &self.run.home_node => {
-					if let Some(wait) = gate
-						.failed(ticket, "unavailable", chrono::Duration::zero())
-						.await?
+					if let Some(wait) =
+						crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+							Box::pin(async move {
+								gate.failed(
+									outside,
+									ticket,
+									"unavailable",
+									chrono::Duration::zero(),
+								)
+								.await
+							})
+						})
+						.await
+						.map_err(|_| Error::Conflict("node is draining".into()))?
+						.value?
 					{
 						return Err(Error::Port(Box::new(wait)));
 					}
 				}
-				Ok(_) => gate.answered(ticket).await,
-				_ => gate.yield_retry(ticket).await,
+				Ok(_) => {
+					crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+						Box::pin(async move { gate.answered(outside, ticket).await })
+					})
+					.await
+					.map_err(|_| Error::Conflict("node is draining".into()))?;
+				}
+				_ => {
+					crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+						Box::pin(async move { gate.yield_retry(outside, ticket).await })
+					})
+					.await
+					.map_err(|_| Error::Conflict("node is draining".into()))?;
+				}
 			}
 			result?
 		} else {
@@ -376,23 +470,32 @@ impl WorkerStep for Step {
 		self.guard = Some(guard);
 		Ok(())
 	}
-	async fn invoke(&mut self, token: Uuid) -> Result<()> {
+	async fn invoke(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		token: Uuid,
+	) -> Result<()> {
 		if self.run.phase() == aidash_domain::RunPhase::ToolCall
 			&& self.run.is_local(self.federation.store.deployment.as_str())
 			&& let Some(tenant) = self.tenant.as_deref()
 		{
 			let scope = TenancyScope::tenant(tenant).map_err(NativeError::from)?;
-			let mut tx = self.federation.store.pool.begin(&scope).await?;
-			let reason =
-				super::task_pods::waits::returned_reason(&mut tx, self.run.task_id).await?;
-			tx.commit().await?;
+			let task_id = self.run.task_id;
+			let reason = self
+				.federation
+				.store
+				.pool
+				.scoped(&scope, async move |tx| {
+					super::task_pods::waits::returned_reason(tx, task_id).await
+				})
+				.await?;
 			if let Some(reason) = reason {
 				return Err(Error::Conflict(format!(
 					"TASK_CAPACITY_EXHAUSTED: {reason}"
 				)));
 			}
 		}
-		self.open_stint(token).await?;
+		self.open_stint(outside, token).await?;
 		let environment = crate::bootstrap::execution_environment(
 			&self.federation,
 			self.guard.as_ref(),
@@ -404,9 +507,10 @@ impl WorkerStep for Step {
 			tenant: self.tenant.as_deref(),
 		};
 		let result = aidash_harness::agent::Executor::new(&environment)
-			.advance(&mut self.run, token, &mut visibility)
+			.advance(outside, &mut self.run, token, &mut visibility)
 			.await;
 		self.offloaded = environment.take_offloaded();
+		self.receipt_due = environment.take_receipt_due();
 		result
 	}
 	async fn finish_authority(&mut self, result: Result<()>) -> Result<()> {
@@ -418,7 +522,21 @@ impl WorkerStep for Step {
 		} else {
 			result
 		};
+		if std::mem::take(&mut self.receipt_due) && result.is_ok() {
+			let store = self.federation.store.clone();
+			let run = self.run.clone();
+			// The step is saved. A receipt that is not sent now stays pending, and
+			// the reaper of discarded outputs sends it.
+			let sent = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+				Box::pin(async move { store.acknowledge_journal_query(outside, &run).await })
+			})
+			.await;
+			if let Err(error) = sent {
+				tracing::debug!(%error, "Journal Query receipt waits for the reaper");
+			}
+		}
 		// Closing Extraction reads the retained Journal after the terminal commit.
+
 		self.offloaded.clear();
 		result
 	}
@@ -431,6 +549,14 @@ impl WorkerStep for Step {
 			.resume(&self.federation.store)
 			.await
 			.map_err(Into::into)
+	}
+	fn capture_task_scope(
+		&self,
+	) -> Box<dyn aidash_application::ports::execution::worker::TaskScope> {
+		Box::new(crate::database::task_scope::CapturedTaskScope::capture())
+	}
+	fn rebind_visibility(&mut self) {
+		self.visibility.rebind_current_task();
 	}
 }
 
@@ -569,6 +695,14 @@ impl FailureScope for Failure {
 			.await
 			.map_err(Into::into)
 	}
+	fn capture_task_scope(
+		&self,
+	) -> Box<dyn aidash_application::ports::execution::worker::TaskScope> {
+		Box::new(crate::database::task_scope::CapturedTaskScope::capture())
+	}
+	fn rebind_visibility(&mut self) {
+		self._visibility.rebind_current_task();
+	}
 }
 
 /// The service a Run waits for while native memory is closed (ADR 0129).
@@ -672,7 +806,8 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 		NativeError::ContextOverflow => ExecutionFailure::Context(
 			aidash_domain::context::recovery::Failure::OverflowRetriesExhausted,
 		),
-		NativeError::Forbidden | NativeError::ForbiddenBecause(_)
+		NativeError::Forbidden
+		| NativeError::ForbiddenBecause(_)
 		| NativeError::ScratchAccessDenied(_)
 		| NativeError::Unauthorized
 		| NativeError::CredentialForbidden(_) => {

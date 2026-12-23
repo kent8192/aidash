@@ -1256,19 +1256,35 @@ async fn data_protection_settings_are_tenant_admin_only_and_apply_before_the_nex
 		tenant: team.tenant.clone(),
 		..Default::default()
 	};
-	access
-		.check(&context, "https://keyless.example/v1", &Source::Keyless)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		access
+			.check(
+				outside,
+				&context,
+				"https://keyless.example/v1",
+				&Source::Keyless,
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 	let (status, updated) = send("PUT", &path, no_training).await;
 	assert_eq!(status, 200, "{updated}");
 	assert!(
-		access
-			.check(&context, "https://keyless.example/v1", &Source::Keyless)
-			.await
-			.unwrap_err()
-			.to_string()
-			.contains("forbids Keyless endpoints")
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			access
+				.check(
+					outside,
+					&context,
+					"https://keyless.example/v1",
+					&Source::Keyless,
+				)
+				.await
+		}))
+		.await
+		.unwrap_err()
+		.to_string()
+		.contains("forbids Keyless endpoints")
 	);
 	// The former model-call switch is gone; an unknown field is refused like any
 	// unknown JSON field.
@@ -1281,10 +1297,18 @@ async fn data_protection_settings_are_tenant_admin_only_and_apply_before_the_nex
 	assert_eq!(status, 422);
 	let (status, _) = send("PUT", &path, defaults["policy"].clone()).await;
 	assert_eq!(status, 200);
-	access
-		.check(&context, "https://keyless.example/v1", &Source::Keyless)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		access
+			.check(
+				outside,
+				&context,
+				"https://keyless.example/v1",
+				&Source::Keyless,
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 	let (status, _) = send("GET", "/api/tenants/other/data-protection", Value::Null).await;
 	assert_eq!(status, 403);
 	assert_eq!(
@@ -2874,12 +2898,20 @@ async fn configurator_typed_tools_act_through_the_root_mapping(
 	let context = configurator_context(&t, &t.alice, &t.alice_context).await;
 	let thread = context.run.thread_id;
 	let tools = builtins();
-	let requested = tools["setting_request"]
-		.invoke(
-			&context,
-			json!({"kind":"text","fields":[{"name":"client_id","label":"OAuth client ID"}]}),
-			"oauth-client-id",
-		)
+	let requested =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				tools["setting_request"]
+					.invoke(
+						outside,
+						&context,
+						json!({"kind":"text","fields":[{"name":"client_id","label":"OAuth client ID"}]}),
+						"oauth-client-id",
+					)
+					.await
+			},
+		))
 		.await
 		.unwrap();
 	let client_request: Uuid =
@@ -2897,46 +2929,66 @@ async fn configurator_typed_tools_act_through_the_root_mapping(
 	let path = format!("/api/tenants/{}/oauth-clients", t.tenant);
 	let mut body = json!({"issuer":"https://api.x.com","client_id":"invented"});
 	assert!(
-		tools["aidash_api"]
-			.invoke(
-				&context,
-				json!({"method":"PUT","path":path,"body":body}),
-				"invented-id"
-			)
-			.await
-			.is_err()
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| tools["aidash_api"]
+				.invoke(
+					outside,
+					&context,
+					json!({"method":"PUT","path":path,"body":body}),
+					"invented-id"
+				)
+				.await
+		))
+		.await
+		.is_err()
 	);
 	body.as_object_mut().unwrap().remove("client_id");
 	body["client_id_request"] = json!(client_request);
 	body["provider"] = json!({"authorization_endpoint":"https://twitter.com/i/oauth2/authorize","token_endpoint":"https://api.x.com/2/oauth2/token","resource":"https://api.x.com/2","scopes":["tweet.read","offline.access"]});
 	let mut invented_secret = body.clone();
 	invented_secret["client_secret"] = json!("model-supplied-value");
-	let refused = tools["aidash_api"]
-		.invoke(
-			&context,
-			json!({"method":"PUT","path":path,"body":invented_secret}),
-			"invented-secret",
-		)
+	let refused =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				tools["aidash_api"]
+					.invoke(
+						outside,
+						&context,
+						json!({"method":"PUT","path":path,"body":invented_secret}),
+						"invented-secret",
+					)
+					.await
+			},
+		))
 		.await
 		.unwrap_err();
 	assert!(refused.to_string().contains("secret form"), "{refused}");
-	let registered = tools["aidash_api"]
-		.invoke(
-			&context,
-			json!({"method":"PUT","path":path,"body":body}),
-			"register-client",
-		)
+	let registered =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				tools["aidash_api"]
+					.invoke(
+						outside,
+						&context,
+						json!({"method":"PUT","path":path,"body":body}),
+						"register-client",
+					)
+					.await
+			},
+		))
 		.await
 		.unwrap();
 	assert_eq!(registered["client_id"], "person-provided");
 	assert_eq!(registered["has_secret"], false);
-	let requested = tools["setting_request"]
-		.invoke(
+	let requested = aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(|_| {}, async |outside| tools["setting_request"]
+		.invoke(outside,
 			&context,
 			json!({"kind":"secret","label":"X client secret","name":"x-client","hosts":["api.x.com"],"oauth_client":registered["id"]}),
 			"oauth-client-secret",
-		)
-		.await
+		).await)).await
 		.unwrap();
 	let request: Uuid = serde_json::from_value(requested["human_request_id"].clone()).unwrap();
 	let (status, saved) =
@@ -2965,12 +3017,20 @@ async fn configurator_typed_tools_act_through_the_root_mapping(
 		.await;
 	assert_eq!(status, 200, "{client}");
 	assert_eq!(client["has_secret"], true);
-	let updated = tools["tenant_instructions_set"]
-		.invoke(
-			&context,
-			json!({"text":"Prepare drafts only.","expected_revision":0}),
-			"instructions",
-		)
+	let updated =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				tools["tenant_instructions_set"]
+					.invoke(
+						outside,
+						&context,
+						json!({"text":"Prepare drafts only.","expected_revision":0}),
+						"instructions",
+					)
+					.await
+			},
+		))
 		.await
 		.unwrap();
 	assert_eq!(updated["revision"], 1, "Instructions response: {updated}");
@@ -2980,24 +3040,40 @@ async fn configurator_typed_tools_act_through_the_root_mapping(
 			.unwrap()
 			.contains(&thread.to_string())
 	);
-	let protection = tools["data_protection_set"]
-		.invoke(
-			&context,
-			json!({"level":"no_training","forbid_keyless_endpoints":true}),
-			"protection",
-		)
+	let protection =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				tools["data_protection_set"]
+					.invoke(
+						outside,
+						&context,
+						json!({"level":"no_training","forbid_keyless_endpoints":true}),
+						"protection",
+					)
+					.await
+			},
+		))
 		.await
 		.unwrap();
 	assert_eq!(
 		protection["policy"]["forbid_keyless_endpoints"], true,
 		"{protection}"
 	);
-	let lowered = tools["data_protection_set"]
-		.invoke(
-			&context,
-			json!({"level":"no_restriction","allow_plan_connections":true}),
-			"lower",
-		)
+	let lowered =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				tools["data_protection_set"]
+					.invoke(
+						outside,
+						&context,
+						json!({"level":"no_restriction","allow_plan_connections":true}),
+						"lower",
+					)
+					.await
+			},
+		))
 		.await
 		.unwrap();
 	assert_eq!(
@@ -3034,10 +3110,19 @@ async fn configurator_typed_tools_act_through_the_root_mapping(
 		"/api/dashboard/registrations".into(),
 	] {
 		assert!(
-			tools["aidash_api"]
-				.invoke(&context, json!({"method":"POST","path":path}), "refused")
-				.await
-				.is_err()
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| tools["aidash_api"]
+					.invoke(
+						outside,
+						&context,
+						json!({"method":"POST","path":path}),
+						"refused"
+					)
+					.await
+			))
+			.await
+			.is_err()
 		);
 	}
 	for mode in ["manual", "bypass"] {
@@ -3053,12 +3138,20 @@ async fn configurator_typed_tools_act_through_the_root_mapping(
 		assert_eq!(status, 200, "switch to {mode}: {changed}");
 		assert_eq!(changed["mode"], mode);
 	}
-	let catalog = tools["aidash_api_catalog"]
-		.invoke(
-			&context,
-			json!({"query":"POST registrations/{id}/approve"}),
-			"registration-schema",
-		)
+	let catalog =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				tools["aidash_api_catalog"]
+					.invoke(
+						outside,
+						&context,
+						json!({"query":"POST registrations/{id}/approve"}),
+						"registration-schema",
+					)
+					.await
+			},
+		))
 		.await
 		.unwrap();
 	let operations = catalog["operations"].as_array().unwrap();
@@ -3094,7 +3187,13 @@ async fn configurator_limits_and_refusals_agree_for_a_restricted_tenant(
 	let context = configurator_context(&t, &t.alice, &t.alice_context).await;
 	let tools = aidash_server::tool::builtins();
 	let configure = &tools["scratch_space_configure"];
-	let space = configure.invoke(&context, json!({}), "read").await.unwrap();
+	let space =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| configure.invoke(outside, &context, json!({}), "read").await,
+		))
+		.await
+		.unwrap();
 	let id = &space["id"];
 	let forbidden_hosts = json!({"kind":"hosts","hosts":["outside.example.test"]});
 	let settings_path = format!("/api/scratch-spaces/{}/settings", id.as_str().unwrap());
@@ -3119,12 +3218,20 @@ async fn configurator_limits_and_refusals_agree_for_a_restricted_tenant(
 		refusal["details"]["violations"],
 		json!([{"kind":"outside_tenant_hosts","hosts":["outside.example.test"]}])
 	);
-	let error = configure
-		.invoke(
-			&context,
-			json!({"allowed_hosts":forbidden_hosts}),
-			"disallowed-host",
-		)
+	let error =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				configure
+					.invoke(
+						outside,
+						&context,
+						json!({"allowed_hosts":forbidden_hosts}),
+						"disallowed-host",
+					)
+					.await
+			},
+		))
 		.await
 		.unwrap_err()
 		.to_string();
@@ -3140,12 +3247,20 @@ async fn configurator_limits_and_refusals_agree_for_a_restricted_tenant(
 		space["limits"]["ceilings"]["all_hosts_allowed"],
 		refusal["details"]["all_hosts_allowed"]
 	);
-	let all_hosts_error = configure
-		.invoke(
-			&context,
-			json!({"allowed_hosts":{"kind":"all"}}),
-			"disallowed-all",
-		)
+	let all_hosts_error =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				configure
+					.invoke(
+						outside,
+						&context,
+						json!({"allowed_hosts":{"kind":"all"}}),
+						"disallowed-all",
+					)
+					.await
+			},
+		))
 		.await
 		.unwrap_err()
 		.to_string();
@@ -3179,7 +3294,13 @@ async fn configurator_configures_and_reuses_a_tenant_scratch_space(
 	let context = configurator_context(&t, &t.alice, &t.alice_context).await;
 	let tools = aidash_server::tool::builtins();
 	let configure = &tools["scratch_space_configure"];
-	let space = configure.invoke(&context, json!({}), "read").await.unwrap();
+	let space =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| configure.invoke(outside, &context, json!({}), "read").await,
+		))
+		.await
+		.unwrap();
 	let id = &space["id"];
 	assert!(id.is_string());
 	let limits_path = format!(
@@ -3208,8 +3329,20 @@ async fn configurator_configures_and_reuses_a_tenant_scratch_space(
 		json!({"kind":"hosts","hosts":["api.x.com"]}),
 		json!({"kind":"all"}),
 	] {
-		let updated = configure
-			.invoke(&context, json!({"allowed_hosts":hosts}), "widen-hosts")
+		let updated =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					configure
+						.invoke(
+							outside,
+							&context,
+							json!({"allowed_hosts":hosts}),
+							"widen-hosts",
+						)
+						.await
+				},
+			))
 			.await
 			.unwrap();
 		assert_eq!(updated["settings"]["allowed_hosts"], hosts);
@@ -3225,16 +3358,30 @@ async fn configurator_configures_and_reuses_a_tenant_scratch_space(
 		assert_eq!(status, 200, "{saved}");
 		assert_eq!(saved["settings"]["allowed_hosts"], hosts);
 	}
-	let space = configure
-		.invoke(&context, json!({}), "read-widened")
+	let space =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				configure
+					.invoke(outside, &context, json!({}), "read-widened")
+					.await
+			},
+		))
 		.await
 		.unwrap();
 	assert_eq!(space["limits"], limits);
 
 	let hosts = json!({"kind":"hosts","hosts":[]});
 	let edit = json!({"scratch_space_id":id,"expected_revision":space["revision"],"allowed_hosts":hosts,"execution_image":null,"external_services":[]});
-	let updated = configure
-		.invoke(&context, edit.clone(), "edit")
+	let updated =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				configure
+					.invoke(outside, &context, edit.clone(), "edit")
+					.await
+			},
+		))
 		.await
 		.unwrap();
 	assert_eq!(
@@ -3245,30 +3392,49 @@ async fn configurator_configures_and_reuses_a_tenant_scratch_space(
 	settings["allowed_hosts"] = hosts;
 	assert_eq!(updated["settings"], settings);
 	assert!(
-		configure
-			.invoke(&context, edit, "stale")
-			.await
-			.unwrap_err()
-			.to_string()
-			.contains("409")
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| configure.invoke(outside, &context, edit, "stale").await
+		))
+		.await
+		.unwrap_err()
+		.to_string()
+		.contains("409")
 	);
 
 	let service = json!({"id":"source-service","version":"1.0.0","kind":"external_service","name":{"en":"Source"},"description":{"en":"Read source data"},"config":{"base_url":"https://source.example.test/data/","methods":["GET"]}});
-	tools["registry_create"]
-		.invoke(&context, service, "service")
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			tools["registry_create"]
+				.invoke(outside, &context, service, "service")
+				.await
+		},
+	))
+	.await
+	.unwrap();
 	let services = json!({"external_services":["source-service"]});
 	assert!(
-		configure
-			.invoke(&context, services.clone(), "unapproved")
-			.await
-			.is_err()
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| configure
+				.invoke(outside, &context, services.clone(), "unapproved")
+				.await
+		))
+		.await
+		.is_err()
 	);
 	let address = format!("{}/{}", t.d.federation.config.deployment, t.node);
-	tools["catalog_approve"].invoke(&context,json!({"node":address,"entry":{"id":"source-service","version":"1.0.0"},"scope":"node","enabled":true,"expected_revision":0}),"approve-service").await.unwrap();
-	let active = configure
-		.invoke(&context, services, "attach")
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(|_| {}, async |outside| tools["catalog_approve"].invoke(outside, &context,json!({"node":address,"entry":{"id":"source-service","version":"1.0.0"},"scope":"node","enabled":true,"expected_revision":0}),"approve-service").await)).await.unwrap();
+	let active =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				configure
+					.invoke(outside, &context, services, "attach")
+					.await
+			},
+		))
 		.await
 		.unwrap();
 	assert_eq!(
@@ -3280,14 +3446,21 @@ async fn configurator_configures_and_reuses_a_tenant_scratch_space(
 		settings["allowed_hosts"]
 	);
 	let image = format!("images.example.test/tool@sha256:{}", "a".repeat(64));
-	let refused = configure
-		.invoke(&context, json!({"execution_image":image}), "image")
+	let refused =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				configure
+					.invoke(outside, &context, json!({"execution_image":image}), "image")
+					.await
+			},
+		))
 		.await
 		.unwrap_err();
 	assert!(refused.to_string().contains("403"), "{refused}");
 
 	let api = &tools["aidash_api"];
-	let thread = api.invoke(&context, json!({"method":"POST","path":"/api/threads","body":{"title":"Prepared workspace","request":"Use the prepared workspace","scratch_space_id":id,"node":address,"target_kind":"node","target":{"id":address,"version":"1"}}}),"thread").await.unwrap();
+	let thread = aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(|_| {}, async |outside| api.invoke(outside, &context, json!({"method":"POST","path":"/api/threads","body":{"title":"Prepared workspace","request":"Use the prepared workspace","scratch_space_id":id,"node":address,"target_kind":"node","target":{"id":address,"version":"1"}}}),"thread").await)).await.unwrap();
 	assert_eq!(thread["node"], t.node);
 	assert_eq!(&thread["scratch_space_id"], id);
 	for (kind, name, config) in [
@@ -3302,33 +3475,47 @@ async fn configurator_configures_and_reuses_a_tenant_scratch_space(
 			json!({"model":{"id":"reporter-model","version":"1.0.0"},"instructions":"Report","bindings":[]}),
 		),
 	] {
-		tools["registry_create"].invoke(&context,json!({"id":name,"kind":kind,"version":"1.0.0","name":{"en":name},"description":{"en":"Duty fixture"},"config":config}),name).await.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(|_| {}, async |outside| tools["registry_create"].invoke(outside, &context,json!({"id":name,"kind":kind,"version":"1.0.0","name":{"en":name},"description":{"en":"Duty fixture"},"config":config}),name).await)).await.unwrap();
 	}
-	tools["catalog_review_approve"]
-		.invoke(
-			&context,
-			json!({"node":address,"entry":{"id":"reporter","version":"1.0.0"}}),
-			"approval",
-		)
-		.await
-		.unwrap();
-	let duty = api.invoke(&context, json!({"method":"POST","path":format!("/api/threads/{}/duties",thread["id"].as_str().unwrap()),"body":{"title":"Report","mission":"Use the prepared workspace","agent":{"id":"reporter","version":"1.0.0"},"trigger":{"kind":"interval","every_seconds":3600}}}),"duty").await.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			tools["catalog_review_approve"]
+				.invoke(
+					outside,
+					&context,
+					json!({"node":address,"entry":{"id":"reporter","version":"1.0.0"}}),
+					"approval",
+				)
+				.await
+		},
+	))
+	.await
+	.unwrap();
+	let duty = aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(|_| {}, async |outside| api.invoke(outside, &context, json!({"method":"POST","path":format!("/api/threads/{}/duties",thread["id"].as_str().unwrap()),"body":{"title":"Report","mission":"Use the prepared workspace","agent":{"id":"reporter","version":"1.0.0"},"trigger":{"kind":"interval","every_seconds":3600}}}),"duty").await)).await.unwrap();
 	let duty_id = duty["id"].as_str().unwrap();
-	let topic_trigger = api
-		.invoke(
-			&context,
-			json!({
-				"method": "POST",
-				"path": format!("/api/duties/{duty_id}/triggers"),
-				"body": {
-					"kind": "topic",
-					"node": t.node,
-					"topic": "deployments",
-					"while_busy": "latest_per_key"
-				}
-			}),
-			"topic-trigger",
-		)
+	let topic_trigger =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				api.invoke(
+					outside,
+					&context,
+					json!({
+						"method": "POST",
+						"path": format!("/api/duties/{duty_id}/triggers"),
+						"body": {
+							"kind": "topic",
+							"node": t.node,
+							"topic": "deployments",
+							"while_busy": "latest_per_key"
+						}
+					}),
+					"topic-trigger",
+				)
+				.await
+			},
+		))
 		.await
 		.unwrap();
 	let trig_id = topic_trigger["id"].clone();
@@ -3356,12 +3543,19 @@ async fn configurator_configures_and_reuses_a_tenant_scratch_space(
 	assert_eq!(found["node"], t.node);
 	assert_eq!(found["topic"], "deployments");
 	assert_eq!(found["while_busy"], "latest_per_key");
-	let duty_thread = api
-		.invoke(
-			&context,
-			json!({"method":"GET","path":format!("/api/threads/{}", duty["thread_id"].as_str().unwrap())}),
-			"duty-thread",
-		)
+	let duty_thread =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				api.invoke(
+					outside,
+					&context,
+					json!({"method":"GET","path":format!("/api/threads/{}", duty["thread_id"].as_str().unwrap())}),
+					"duty-thread",
+				)
+				.await
+			},
+		))
 		.await
 		.unwrap();
 	assert_eq!(&duty_thread["thread"]["scratch_space_id"], id);
@@ -3377,12 +3571,18 @@ async fn configurator_configures_and_reuses_a_tenant_scratch_space(
 		)
 		.await;
 	assert_eq!(status, 200, "{other}");
-	let refused = configure
-		.invoke(
+	let refused =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				configure
+		.invoke(outside,
 			&context,
 			json!({"scratch_space_id":other["scratch_space_id"],"allowed_hosts":settings["allowed_hosts"]}),
 			"other",
-		)
+		).await
+			},
+		))
 		.await
 		.unwrap_err()
 		.to_string();
@@ -3414,21 +3614,41 @@ async fn configurator_approval_covers_agent_and_tool(
 		json!({"instructions":"Use the review tool.","bindings":[{"kind":"tool","target":{"registry_deployment":node,"id":"review-tool","version":"1.0.0"},"alias":"review_tool"}]}),
 	);
 	for definition in [tool, agent] {
-		tools["registry_create"]
-			.invoke(&context, definition, "register")
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				tools["registry_create"]
+					.invoke(outside, &context, definition, "register")
+					.await
+			},
+		))
+		.await
+		.unwrap();
 	}
 	let input = json!({"node":t.node,"entry":{"id":"review-agent","version":"1.0.0"}});
 	let member = configurator_context(&t, &t.bob, &t.bob_context).await;
-	let refused = tools["catalog_review_approve"]
-		.invoke(&member, input.clone(), "refused")
+	let refused =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				tools["catalog_review_approve"]
+					.invoke(outside, &member, input.clone(), "refused")
+					.await
+			},
+		))
 		.await
 		.unwrap_err();
 	assert!(refused.to_string().contains("forbidden"), "{refused}");
 
-	let approved = tools["catalog_review_approve"]
-		.invoke(&context, input.clone(), "approve")
+	let approved =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				tools["catalog_review_approve"]
+					.invoke(outside, &context, input.clone(), "approve")
+					.await
+			},
+		))
 		.await
 		.unwrap();
 	assert_eq!(approved["ready"], true, "{approved}");
@@ -3456,8 +3676,15 @@ async fn configurator_approval_covers_agent_and_tool(
 		assert_eq!(item["status"], "approved", "{item}");
 		assert_eq!(item["scope"], "deployment", "{item}");
 	}
-	let repeat = tools["catalog_review_approve"]
-		.invoke(&context, input, "again")
+	let repeat =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				tools["catalog_review_approve"]
+					.invoke(outside, &context, input, "again")
+					.await
+			},
+		))
 		.await
 		.unwrap();
 	assert_eq!(repeat["approved"]["bindings"], json!([]));
@@ -3482,8 +3709,20 @@ async fn configurator_reports_data_protection_floor(
 	)
 	.await;
 	let context = configurator_context(&t, &t.alice, &t.alice_context).await;
-	let error = aidash_server::tool::builtins()["data_protection_set"]
-		.invoke(&context, json!({"level":"no_restriction"}), "lower")
+	let error =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				aidash_server::tool::builtins()["data_protection_set"]
+					.invoke(
+						outside,
+						&context,
+						json!({"level":"no_restriction"}),
+						"lower",
+					)
+					.await
+			},
+		))
 		.await
 		.unwrap_err();
 	assert!(

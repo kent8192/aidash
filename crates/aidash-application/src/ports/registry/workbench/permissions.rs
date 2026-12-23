@@ -1,11 +1,13 @@
 //! Permission inspection keeps effective definitions, catalog rows and policy in one transaction.
-use crate::Result;
+use crate::{OutsideTx, Result, outside_tx::Within};
 use aidash_domain::{
 	identity::Principal,
 	policy::{Decision, Evaluation},
 	registry::{EntityRef, Entry},
 };
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 #[async_trait]
 pub trait PermissionScope: Send {
@@ -24,11 +26,47 @@ pub trait PermissionScope: Send {
 		thread: Uuid,
 		tenant: &str,
 	) -> Result<Option<crate::ports::authorization::threads::ThreadOwner>>;
-	async fn commit(self: Box<Self>) -> Result<()>;
 }
-#[async_trait]
 pub trait PermissionRepository: Send + Sync {
 	fn principal(&self) -> Principal;
 	fn node_id(&self) -> &str;
-	async fn begin(&self) -> Result<Box<dyn PermissionScope + '_>>;
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn PermissionScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>>;
+}
+
+pub async fn with_permissions<'o, T: Send + 'static>(
+	repository: &'o dyn PermissionRepository,
+	outside: &'o mut OutsideTx,
+	work: impl for<'s> FnOnce(&'s mut dyn PermissionScope, Within<'s, 'o>) -> BoxFuture<'s, Result<T>>
+	+ Send
+	+ 'o,
+) -> Result<T> {
+	let slot = Arc::new(Mutex::new(None::<T>));
+	let slot_for_work = Arc::clone(&slot);
+	repository
+		.with_scope(
+			outside,
+			Box::new(move |scope, within| {
+				Box::pin(async move {
+					let value = work(scope, within).await?;
+					*slot_for_work.lock().expect("permission scope slot") = Some(value);
+					Ok(())
+				})
+			}),
+		)
+		.await?;
+	slot.lock()
+		.expect("permission scope slot")
+		.take()
+		.ok_or_else(|| crate::Error::Internal("permission scope lost its value".into()))
 }

@@ -43,17 +43,26 @@ pub(crate) async fn write_as(
 	input: PeerMappingInput,
 	administrator: Option<std::sync::Arc<crate::apps::identity::models::TenantAdministrator>>,
 ) -> Result<PeerMapping> {
-	aidash_application::authorization::peer::mappings::write(
-		&crate::apps::identity::repositories::peer_mappings::Repository {
-			runtime: f,
-			administrator,
-		},
-		tenant,
-		input,
-	)
+	let f = f.clone();
+	let tenant = tenant.to_owned();
+	let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+		Box::pin(async move {
+			aidash_application::authorization::peer::mappings::write(
+				outside,
+				&crate::apps::identity::repositories::peer_mappings::Repository {
+					runtime: &f,
+					administrator,
+				},
+				&tenant,
+				input,
+			)
+			.await
+		})
+	})
 	.await
-	.map(Into::into)
-	.map_err(Into::into)
+	.map_err(|error| crate::Error::Conflict(error.to_string()))?;
+	output.apply_refusal_note();
+	output.value.map(Into::into).map_err(Into::into)
 }
 
 /// The Sender of work that a Tenant's Node does as itself, naming no subject:

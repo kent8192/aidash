@@ -3,7 +3,6 @@ use crate::database::leased_settlement::{
 	self, CommitOutcome, SettlementDeadline, SettlementError, SettlementPolicy,
 };
 use crate::{Error as NativeError, Result as NativeResult, store::Store};
-
 pub(crate) const SETTLE_POLICY: SettlementPolicy = leased_settlement::DEFAULT_POLICY;
 
 /// How long a search keeps saving a receipt whose embedding is already paid. It
@@ -23,7 +22,8 @@ where
 }
 
 use aidash_application::{
-	Error, Result,
+	Error, OutsideTx, Result,
+	outside_tx::Within,
 	ports::semantic::remote_journal::{JournalRepository, JournalScope},
 };
 use aidash_domain::semantic::{
@@ -35,11 +35,13 @@ use aidash_domain::semantic::{
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use futures_util::future::BoxFuture;
 use reinhardt::query::{
 	Alias, ColumnRef::Asterisk, Expr, ExprTrait as _, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _, SimpleExpr,
 };
 use serde_json::Value;
+use std::marker::PhantomData;
 use uuid::Uuid;
 fn a(name: &str) -> Alias {
 	Alias::new(name)
@@ -126,7 +128,7 @@ impl From<State> for Record {
 	}
 }
 pub(crate) struct Repository<'a> {
-	pub(crate) store: &'a Store,
+	pub(crate) store: std::borrow::Cow<'a, Store>,
 	/// The Tenant of the Run whose remote semantic operations this journals.
 	pub(crate) scope: aidash_application::tenancy::TenancyScope,
 	/// Optional shared wall-clock deadline across retries and row locks.
@@ -139,7 +141,6 @@ impl Repository<'_> {
 	}
 }
 pub(crate) enum Transaction<'a> {
-	Owned(crate::database::native::Transaction),
 	Borrowed(&'a mut crate::database::native::Transaction),
 }
 pub(crate) struct Scope<'a> {
@@ -150,26 +151,62 @@ pub(crate) struct Scope<'a> {
 impl Scope<'_> {
 	fn connection(&mut self) -> &mut crate::database::native::Transaction {
 		match &mut self.transaction {
-			Transaction::Owned(tx) => tx,
 			Transaction::Borrowed(tx) => tx,
 		}
 	}
 }
 #[async_trait]
 impl JournalRepository for Repository<'_> {
-	async fn begin(&self) -> Result<Box<dyn JournalScope + '_>> {
-		let deadline = self
-			.deadline
-			.unwrap_or_else(|| SettlementDeadline::from_policy(SETTLE_POLICY));
-		if deadline.remaining_lock_timeout().is_none() {
-			return Err(NativeError::SweepBusy("remote_journal_begin").into());
-		}
-		let tx = self.store.pool.begin(&self.scope).await?;
-		Ok(Box::new(Scope {
-			store: self.store,
-			transaction: Transaction::Owned(tx),
-			deadline: Some(deadline),
-		}))
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn JournalScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		let store = self.store.as_ref();
+		Box::pin(async move {
+			let deadline = self
+				.deadline
+				.unwrap_or_else(|| SettlementDeadline::from_policy(SETTLE_POLICY));
+			if deadline.remaining_lock_timeout().is_none() {
+				return Err(NativeError::SweepBusy("remote_journal_begin").into());
+			}
+			store
+				.pool
+				.scoped_boxed(outside, &self.scope, move |tx, _within| {
+					Box::pin(async move {
+						let mut scope = Scope {
+							store,
+							transaction: Transaction::Borrowed(tx),
+							deadline: Some(deadline),
+						};
+						work(&mut scope, PhantomData)
+							.await
+							.map_err(crate::Error::from)
+					})
+				})
+				.await
+				.map_err(|error| {
+					let outcome = leased_settlement::classify_commit_outcome(&error);
+					if matches!(
+						outcome,
+						CommitOutcome::UnknownLostReply | CommitOutcome::RollbackUnconfirmed
+					) {
+						tracing::warn!(
+							commit_outcome = ?outcome,
+							%error,
+							"remote journal commit outcome ambiguous; refusing blind retry"
+						);
+					}
+					error.into()
+				})
+		})
 	}
 	async fn bound(&self, id: Uuid) -> Result<State> {
 		let result: NativeResult<Record> = run_settlement(
@@ -179,7 +216,7 @@ impl JournalRepository for Repository<'_> {
 				if deadline.remaining_lock_timeout().is_none() {
 					return Err(NativeError::SweepBusy("remote_journal_bound"));
 				}
-				let store = self.store;
+				let store = self.store.as_ref();
 				let record: Record = crate::database::native::query_as(&sql(Query::select()
 					.column(Asterisk)
 					.from(a("semantic_remote_operations"))
@@ -206,7 +243,7 @@ impl JournalRepository for Repository<'_> {
 				if deadline.remaining_lock_timeout().is_none() {
 					return Err(NativeError::SweepBusy("remote_journal_expire_cached"));
 				}
-				let store = self.store;
+				let store = self.store.as_ref();
 				{
 					let query_bind_1 = id;
 					crate::database::native::query(
@@ -233,19 +270,26 @@ impl JournalRepository for Repository<'_> {
 		.map_err(SettlementError::into_error);
 		result.map_err(Into::into)
 	}
-	async fn save(&self, attempt: &Attempt, receipt: &Receipt, corpus_digest: &str) -> Result<()> {
-		let result: NativeResult<()> = leased_settlement::persist_result(
+	async fn save(
+		&self,
+		outside: &mut OutsideTx,
+		attempt: &Attempt,
+		receipt: &Receipt,
+		corpus_digest: &str,
+	) -> Result<()> {
+		let result: NativeResult<()> = leased_settlement::persist!(
 			"remote_journal_complete",
 			SETTLE_POLICY,
 			SAVE_WINDOW,
-			|deadline| async move {
+			|deadline| async {
 				let repository = Repository {
-					store: self.store,
+					store: std::borrow::Cow::Borrowed(self.store.as_ref()),
 					scope: self.scope.clone(),
 					deadline: Some(deadline),
 				};
 				aidash_application::semantic::remote_journal::complete(
 					&repository,
+					outside,
 					attempt,
 					receipt,
 					corpus_digest,
@@ -253,8 +297,7 @@ impl JournalRepository for Repository<'_> {
 				.await
 				.map_err(Into::into)
 			},
-		)
-		.await;
+		);
 		result.map_err(Into::into)
 	}
 }
@@ -912,37 +955,11 @@ impl JournalScope for Scope<'_> {
 	async fn event(&mut self, thread: Uuid, kind: &str, data: Value) -> Result<()> {
 		let store = self.store;
 		match &mut self.transaction {
-			Transaction::Owned(tx) => store.event(tx, Some(thread), kind, data).await,
 			Transaction::Borrowed(tx) => store.event(tx, Some(thread), kind, data).await,
 		}
 		.map(|_| ())
 		.map_err(Into::into)
 	}
-	async fn commit(self: Box<Self>) -> Result<()> {
-		match self.transaction {
-			Transaction::Owned(tx) => {
-				if let Err(error) = tx.commit().await {
-					let outcome = leased_settlement::classify_commit_outcome(&error);
-					if matches!(
-						outcome,
-						CommitOutcome::UnknownLostReply | CommitOutcome::RollbackUnconfirmed
-					) {
-						tracing::warn!(
-							commit_outcome = ?outcome,
-							%error,
-							"remote journal commit outcome ambiguous; refusing blind retry"
-						);
-					}
-					return Err(error.into());
-				}
-				Ok(())
-			}
-			Transaction::Borrowed(_) => {
-				Err(Error::Internal("journal commit scope invariant".into()))
-			}
-		}
-	}
 }
-
 #[cfg(test)]
 mod tests;

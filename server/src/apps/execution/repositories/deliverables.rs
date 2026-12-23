@@ -25,69 +25,72 @@ fn read_notes(row: &native::Row) -> Result<Notes> {
 impl Store {
 	pub(crate) async fn record_outside_version(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		run: &Run,
 		key: &str,
 		input: &OutsideVersion,
 	) -> Result<()> {
 		input.validate()?;
-		let mut tx = self.pool.begin(scope).await?;
-		let mut rows_query = Query::select();
-		rows_query
-			.columns(["id", "outside_versions"].map(Alias::new))
-			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
-			.order_by(Alias::new("id"), Order::Asc);
-		let rows = crate::database::lock_order::query_all(
-			tx.as_mut(),
-			crate::database::lock_order::LockResource::TaskExecutions,
-			vec![crate::database::lock_order::LockKey::Uuid(run.task_id)],
-			crate::database::lock_order::LockMode::Update,
-			None,
-			rows_query,
-			None,
-			Some("id"),
-		)
-		.await?;
-		let mut total = 0;
-		let mut current = None;
-		for row in rows {
-			let notes = read_notes(&row)?;
-			total += notes.len();
-			if row.try_get::<Uuid>("id")? == run.id {
-				if let Some(previous) = notes.get(key) {
-					return if previous == input {
-						Ok(())
-					} else {
-						Err(Error::Conflict("Outside Version key reused".into()))
-					};
+		self.pool
+			.scoped_with(outside, scope, async |tx| {
+				let mut rows_query = Query::select();
+				rows_query
+					.columns(["id", "outside_versions"].map(Alias::new))
+					.from(Alias::new("task_executions"))
+					.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
+					.order_by(Alias::new("id"), Order::Asc);
+				let rows = crate::database::lock_order::query_all(
+					tx.as_mut(),
+					crate::database::lock_order::LockResource::TaskExecutions,
+					vec![crate::database::lock_order::LockKey::Uuid(run.task_id)],
+					crate::database::lock_order::LockMode::Update,
+					None,
+					rows_query,
+					None,
+					Some("id"),
+				)
+				.await?;
+				let mut total = 0;
+				let mut current = None;
+				for row in rows {
+					let notes = read_notes(&row)?;
+					total += notes.len();
+					if row.try_get::<Uuid>("id")? == run.id {
+						if let Some(previous) = notes.get(key) {
+							return if previous == input {
+								Ok(())
+							} else {
+								Err(Error::Conflict("Outside Version key reused".into()))
+							};
+						}
+						current = Some(notes);
+					}
 				}
-				current = Some(notes);
-			}
-		}
-		if total >= MAX_OUTSIDE_VERSIONS {
-			return Err(Error::Invalid(
-				"A Task can record at most 64 Outside Versions".into(),
-			));
-		}
-		let mut notes = current.ok_or(Error::Forbidden)?;
-		notes.insert(key.to_owned(), input.clone());
-		let value = serde_json::to_value(notes)?;
-		crate::database::lock_order::execute_update_for_mode(
-			tx.as_mut(),
-			crate::database::lock_order::LockResource::TaskExecutions,
-			vec![crate::database::lock_order::LockKey::Uuid(run.id)],
-			crate::database::lock_order::LockMode::NoKeyUpdate,
-			false,
-			|update| {
-				update
-					.value_expr(Alias::new("outside_versions"), Expr::value(value))
-					.and_where(Expr::col("id").eq(Expr::value(run.id)));
-			},
-		)
-		.await?;
-		tx.commit().await?;
-		Ok(())
+				if total >= MAX_OUTSIDE_VERSIONS {
+					return Err(Error::Invalid(
+						"A Task can record at most 64 Outside Versions".into(),
+					));
+				}
+				let mut notes = current.ok_or(Error::Forbidden)?;
+				notes.insert(key.to_owned(), input.clone());
+				let value = serde_json::to_value(notes)?;
+				crate::database::lock_order::execute_update_for_mode(
+					tx.as_mut(),
+					crate::database::lock_order::LockResource::TaskExecutions,
+					vec![crate::database::lock_order::LockKey::Uuid(run.id)],
+					crate::database::lock_order::LockMode::NoKeyUpdate,
+					false,
+					|update| {
+						update
+							.value_expr(Alias::new("outside_versions"), Expr::value(value))
+							.and_where(Expr::col("id").eq(Expr::value(run.id)));
+					},
+				)
+				.await?;
+				Ok(())
+			})
+			.await
 	}
 
 	pub(crate) async fn outside_versions(
@@ -139,6 +142,7 @@ pub(crate) struct Attachment {
 
 pub(crate) async fn stage_attachments(
 	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
 	tenant: &str,
 	pod: &aidash_application::ports::capabilities::pod_operations::PodContext,
 	task: Uuid,
@@ -160,7 +164,7 @@ pub(crate) async fn stage_attachments(
 	let mut total = 0_u64;
 	for path in paths {
 		aidash_domain::registry::rules::validate_path(path)?;
-		let file = attachment_file(pod, path).await?;
+		let file = attachment_file(outside, pod, path).await?;
 		total = total.saturating_add(file.size);
 		limits.check_completion_attachments(paths.len(), total)?;
 		let id = Uuid::new_v5(&message, path.as_bytes());
@@ -171,7 +175,8 @@ pub(crate) async fn stage_attachments(
 		let mut offset = 0;
 		let mut media_type = "application/octet-stream";
 		while offset < file.size {
-			let bytes = pod_files::read_part_bounded(pod, &file, offset, 64 * 1024).await?;
+			let bytes =
+				pod_files::read_part_bounded(outside, pod, &file, offset, 64 * 1024).await?;
 			if offset == 0 {
 				media_type = aidash_domain::provider::detect_image(&bytes).unwrap_or(media_type);
 			}

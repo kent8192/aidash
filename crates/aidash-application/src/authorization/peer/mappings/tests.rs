@@ -78,27 +78,47 @@ struct Access {
 	environment: Value,
 	context: Value,
 }
+async fn test_root<T>(work: impl for<'a> AsyncFnOnce(&'a mut OutsideTx) -> T) -> T {
+	OutsideTx::with_owner(OutsideTx::with_root(|_| {}, work)).await
+}
 #[async_trait]
 impl MappingRepository for Repository {
-	type Write = Write;
 	type Access = Access;
 	fn deployment(&self) -> &DeploymentId {
 		static OWN: std::sync::LazyLock<DeploymentId> =
 			std::sync::LazyLock::new(|| DeploymentId::parse("aidash://local").unwrap());
 		&OWN
 	}
-	async fn begin_write(&self, scope: &TenancyScope, enabled: bool) -> Result<Write> {
-		assert!(
-			scope.tenant_name().is_some(),
-			"a mapping is written in its Tenant's scope"
-		);
-		self.called(if enabled {
-			"begin-data"
-		} else {
-			"begin-control"
-		});
-		Ok(Write {
-			repository: self.clone(),
+	fn with_write<'o>(
+		&'o self,
+		_outside: &'o mut OutsideTx,
+		scope: &'o TenancyScope,
+		enabled: bool,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn MappingWrite,
+					crate::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			assert!(
+				scope.tenant_name().is_some(),
+				"a mapping is written in its Tenant's scope"
+			);
+			self.called(if enabled {
+				"begin-data"
+			} else {
+				"begin-control"
+			});
+			let mut writer = Write {
+				repository: self.clone(),
+			};
+			work(&mut writer, std::marker::PhantomData).await?;
+			writer.repository.called("commit");
+			Ok(())
 		})
 	}
 	async fn resolved(
@@ -194,10 +214,6 @@ impl MappingWrite for Write {
 			Ok(())
 		}
 	}
-	async fn commit(self) -> Result<()> {
-		self.repository.called("commit");
-		Ok(())
-	}
 }
 #[async_trait]
 impl MappingAccess for Access {
@@ -240,7 +256,9 @@ async fn writes_keep_lock_order_and_revocation_uses_control_scope(
 ) {
 	input.enabled = enabled;
 	input.expected_revision = revision;
-	let result = write(&repository, "tenant", input).await.unwrap();
+	let result = test_root(async |outside| write(outside, &repository, "tenant", input).await)
+		.await
+		.unwrap();
 	assert_eq!(result, mapping());
 	let mut expected = if enabled {
 		vec![
@@ -269,7 +287,8 @@ async fn rejected_mapped_credential_is_forbidden_without_a_mutation(
 	input: PeerMappingInput,
 ) {
 	repository.credential_denied = true;
-	let result = write(&repository, "tenant", input).await;
+	let result =
+		test_root(async |outside| write(outside, &repository, "tenant", input).await).await;
 	assert!(matches!(result, Err(Error::Forbidden)));
 	assert_eq!(
 		repository.calls(),
@@ -293,7 +312,9 @@ async fn revocation_does_not_require_the_old_credential_to_remain_usable(
 	input.enabled = false;
 	input.expected_revision = 7;
 	assert_eq!(
-		write(&repository, "tenant", input).await.unwrap(),
+		test_root(async |outside| write(outside, &repository, "tenant", input).await)
+			.await
+			.unwrap(),
 		mapping()
 	);
 	assert_eq!(
@@ -322,7 +343,7 @@ async fn a_credential_that_cannot_be_exported_is_refused_enabled_or_not(
 	input.enabled = enabled;
 	input.expected_revision = 7;
 	assert!(matches!(
-		write(&repository, "tenant", input).await,
+		test_root(async |outside| write(outside, &repository, "tenant", input).await).await,
 		Err(Error::Forbidden)
 	));
 	assert_eq!(repository.calls().last(), Some(&"exportable"));
@@ -332,7 +353,7 @@ async fn a_credential_that_cannot_be_exported_is_refused_enabled_or_not(
 async fn failed_history_prevents_commit(mut repository: Repository, input: PeerMappingInput) {
 	repository.history_failed = true;
 	assert!(matches!(
-		write(&repository, "tenant", input).await,
+		test_root(async |outside| write(outside, &repository, "tenant", input).await).await,
 		Err(Error::Internal(_))
 	));
 	assert_eq!(
@@ -357,7 +378,7 @@ async fn disabling_a_new_mapping_does_not_acquire_a_write_scope(
 ) {
 	input.enabled = false;
 	assert!(matches!(
-		write(&repository, "tenant", input).await,
+		test_root(async |outside| write(outside, &repository, "tenant", input).await).await,
 		Err(Error::Domain(_))
 	));
 	assert!(repository.calls().is_empty());

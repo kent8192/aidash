@@ -2206,6 +2206,111 @@ async fn sign_in_refreshes_identity_and_starts_session_during_run_authority_leas
 	assert!(revoked);
 }
 
+/// A request that works in several transactions keeps its browser sign-in. A
+/// sign-out between two of them refuses the next one. A durable job outlives
+/// the sign-in that started it.
+#[rstest]
+#[tokio::test]
+async fn a_sign_out_between_the_phases_of_a_request_refuses_the_next_phase(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::identity::models::{DashboardIdentity, DashboardSession};
+	use crate::apps::knowledge::repositories::access::Lease;
+	use crate::semantic::native_memory::SavedLease;
+
+	// Arrange
+	let fixture = fixture(database.await, 1).await;
+	let now = chrono::Utc::now();
+	let pool = &fixture.store.pool;
+	let registered = DashboardIdentity::register(
+		pool,
+		&aidash_domain::identity::dashboard::SignIn {
+			issuer: "https://upstream.example.test".into(),
+			subject: "reader".into(),
+			auth_time: now,
+			verified_email: None,
+			display_name: None,
+		},
+	)
+	.await
+	.unwrap();
+	DashboardSession::start(
+		pool,
+		registered.id,
+		(vec![1; 32], vec![2; 32]),
+		None,
+		now,
+		3_600,
+		None,
+	)
+	.await
+	.unwrap();
+	let session: Uuid =
+		sqlx::query_scalar("SELECT id FROM dashboard_sessions WHERE identity_id = $1")
+			.bind(registered.id)
+			.fetch_one(fixture.driver())
+			.await
+			.unwrap();
+	let mut identity = fixture.identity.clone();
+	identity.http_session = Some(crate::authorization::identity::HttpSession {
+		id: session,
+		recheck: aidash_application::ports::accounts::Recheck::Online,
+		provider_session: None,
+		common_authority: None,
+		identity_id: registered.id,
+		idle_seconds: 1_800,
+		access_expires_at: None,
+	});
+	let actor = crate::authorization::identity::Actor::Subject(identity);
+	let store = &fixture.store;
+	let thread = fixture.thread;
+
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			let saved = Lease::scoped(outside, store, &actor, thread, async |lease| {
+				SavedLease::from_scoped(lease)
+			})
+			.await
+			.unwrap();
+			saved
+				.scoped(outside, store, thread, async |_| Ok(()))
+				.await
+				.expect("the sign-in is current");
+
+			// Act
+			sqlx::query("UPDATE dashboard_sessions SET revoked_at=clock_timestamp() WHERE id=$1")
+				.bind(session)
+				.execute(fixture.driver())
+				.await
+				.unwrap();
+
+			// Assert
+			let plain = saved.scoped(outside, store, thread, async |_| Ok(())).await;
+			assert!(
+				matches!(plain, Err(crate::Error::Unauthorized)),
+				"{plain:?}"
+			);
+			let boxed = saved
+				.scoped_boxed(outside, store, thread, |_, _| Box::pin(async { Ok(()) }))
+				.await;
+			assert!(
+				matches!(boxed, Err(crate::Error::Unauthorized)),
+				"{boxed:?}"
+			);
+			Lease::scoped_restore(
+				outside,
+				store,
+				saved.authority.clone(),
+				thread,
+				async |_| Ok(()),
+			)
+			.await
+			.expect("a durable job does not need the sign-in");
+		},
+	))
+	.await;
+}
+
 #[rstest]
 #[tokio::test]
 async fn account_suspension_refuses_running_commands_and_previews(
@@ -2444,8 +2549,8 @@ async fn account_suspension_resume_audits_a_repeated_owner_refusal_once(
 		transaction_seed_key: [7; 32],
 		upload_expiry_seconds: 86_400,
 	};
-	let repository =
-		crate::apps::identity::repositories::dashboard::Repository(crate::federation::Federation {
+	let repository = crate::apps::identity::repositories::dashboard::Repository(
+		crate::federation::Federation {
 			sandbox: Default::default(),
 			registry: crate::registry::Registry::new(
 				fixture
@@ -2461,7 +2566,9 @@ async fn account_suspension_resume_audits_a_repeated_owner_refusal_once(
 			config,
 			client: reqwest::Client::new(),
 			notify: Default::default(),
-		});
+		},
+		None,
+	);
 	let denials = "action='run.control' AND decision->>'allowed'='false'";
 	let check = async |expected_denials| {
 		let mut recovery = repository.recovery().await.unwrap();
@@ -2588,20 +2695,26 @@ async fn a_sweep_pass_that_only_repeats_adds_no_rows_for_a_running_command(
 	.execute(fixture.driver())
 	.await
 	.unwrap();
-	Authorization {
-		pool: fixture.store.pool.clone(),
-	}
-	.set_catalog(
-		"acme",
-		&aidash_domain::nodes::NodeName::derived("acme"),
-		&crate::registry::EntityRef {
-			id: entry.id,
-			version: entry.version,
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			Authorization {
+				pool: fixture.store.pool.clone(),
+			}
+			.set_catalog(
+				outside,
+				"acme",
+				&aidash_domain::nodes::NodeName::derived("acme"),
+				&crate::registry::EntityRef {
+					id: entry.id,
+					version: entry.version,
+				},
+				0,
+				true,
+				"fixture",
+			)
+			.await
 		},
-		0,
-		true,
-		"fixture",
-	)
+	))
 	.await
 	.unwrap();
 	let (operation, _) = running_targets(&fixture).await;
@@ -2616,9 +2729,22 @@ async fn a_sweep_pass_that_only_repeats_adds_no_rows_for_a_running_command(
 	};
 	let pass = async || {
 		let snapshot = repository.snapshot(operation).await.unwrap();
-		let mut scope = repository.begin(&snapshot).await.unwrap();
-		scope.load(operation, snapshot.run_id).await.unwrap();
-		scope.finish(Ok(())).await.unwrap();
+		let run_id = snapshot.run_id;
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				aidash_application::ports::capabilities::reconciliation::in_scope(
+					&repository,
+					outside,
+					&snapshot,
+					move |scope, _| {
+						Box::pin(async move { scope.load(operation, run_id).await.map(|_| ()) })
+					},
+				)
+				.await
+			},
+		))
+		.await
+		.unwrap();
 	};
 	let before = fixture.rows("true").await;
 	pass().await;
@@ -3663,12 +3789,18 @@ async fn refused_run_stop_is_recovered_after_restart_and_acknowledged_only_on_su
 		tls: secure.tls(),
 	};
 	let stop = || {
-		crate::apps::execution::repositories::operations::stop_pending_run_with_runner(
-			&fixture.store,
-			"acme",
-			fixture.run,
-			&runner,
-		)
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				crate::apps::execution::repositories::operations::stop_pending_run_with_runner(
+					outside,
+					&fixture.store,
+					"acme",
+					fixture.run,
+					&runner,
+				)
+				.await
+			},
+		))
 	};
 	assert!(stop().await.is_err());
 	let stopped_at: Option<chrono::DateTime<chrono::Utc>> =
@@ -3889,7 +4021,6 @@ async fn refresh_drops_an_interrupted_members_read_walk(#[future] database: Data
 	assert!(access.recheck_reaches(opened));
 
 	// A cancelled walk never reached leave_run or close_run_reads. Resume the original worker.
-	access.suspend().await.unwrap();
 	access.refresh_execution(fixture.run).await.unwrap();
 
 	assert_eq!(access.read_run, Some(fixture.run));

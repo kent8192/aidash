@@ -693,34 +693,41 @@ async fn item_record_collects_strictly_for_target_run_without_creator_read_depen
 	)
 	.await;
 
-	env.store
-		.record_outside_version(
-			&env.scope,
-			&target_run,
-			&format!("{}:0:0", target_run.id),
-			&OutsideVersion {
-				system: "github".into(),
-				item: "target-pr".into(),
-				version: "1".into(),
-				url: None,
-			},
-		)
-		.await
-		.unwrap();
-	env.store
-		.record_outside_version(
-			&env.scope,
-			&sibling_run,
-			&format!("{}:0:0", sibling_run.id),
-			&OutsideVersion {
-				system: "github".into(),
-				item: "sibling-pr".into(),
-				version: "2".into(),
-				url: None,
-			},
-		)
-		.await
-		.unwrap();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			env.store
+				.record_outside_version(
+					outside,
+					&env.scope,
+					&target_run,
+					&format!("{}:0:0", target_run.id),
+					&OutsideVersion {
+						system: "github".into(),
+						item: "target-pr".into(),
+						version: "1".into(),
+						url: None,
+					},
+				)
+				.await
+				.unwrap();
+			env.store
+				.record_outside_version(
+					outside,
+					&env.scope,
+					&sibling_run,
+					&format!("{}:0:0", sibling_run.id),
+					&OutsideVersion {
+						system: "github".into(),
+						item: "sibling-pr".into(),
+						version: "2".into(),
+						url: None,
+					},
+				)
+				.await
+				.unwrap();
+		},
+	))
+	.await;
 
 	let target_sender = target_run.executor_subject(env.store.deployment.as_str());
 	let sibling_sender = sibling_run.executor_subject(env.store.deployment.as_str());

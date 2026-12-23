@@ -32,9 +32,6 @@ pub trait HomeGenerationScope: ForeignGenerationGuard {
 	async fn current(&mut self, id: Uuid) -> Result<Record>;
 	async fn save_snapshot(&mut self) -> Result<()>;
 	async fn set_cancelled(&mut self, id: Uuid) -> Result<()>;
-	async fn finish(self: Box<Self>) -> Result<()>;
-	/// Roll back protected effects and preserve durable denial audits and errors.
-	async fn abort(self: Box<Self>, error: Error) -> Error;
 }
 
 #[async_trait]
@@ -50,14 +47,100 @@ pub trait HomeGenerationRepository: Send + Sync {
 	fn credential_id(&self) -> Option<Uuid>;
 	fn now(&self) -> DateTime<Utc>;
 	async fn load(&self, id: Uuid) -> Result<Record>;
-	async fn begin(&self) -> Result<Box<dyn HomeGenerationScope>>;
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn HomeGenerationScope,
+					crate::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>>;
 	/// Saved durable authority intentionally carries no browser session.
-	async fn begin_saved(
-		&self,
-		record: &Record,
+	fn with_saved<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
+		record: &'o Record,
 		exclusive: bool,
-	) -> Result<Box<dyn HomeGenerationScope>>;
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn HomeGenerationScope,
+					crate::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>>;
 	/// Called after committing the Home intent, without holding a local lease.
 	/// The request is sent as `home`, the Node the Task's Thread belongs to.
 	async fn prepare(&self, home: &str, target: &str, id: Uuid) -> Result<Prepared>;
+}
+
+pub async fn in_scope<'o, T: Send + 'static>(
+	repository: &'o dyn HomeGenerationRepository,
+	outside: &'o mut crate::OutsideTx,
+	work: impl for<'s> FnOnce(
+		&'s mut dyn HomeGenerationScope,
+		crate::outside_tx::Within<'s, 'o>,
+	) -> futures_util::future::BoxFuture<'s, Result<T>>
+	+ Send
+	+ 'o,
+) -> Result<T> {
+	let slot = std::sync::Arc::new(std::sync::Mutex::new(None::<T>));
+	let slot_for_work = std::sync::Arc::clone(&slot);
+	repository
+		.with_scope(
+			outside,
+			Box::new(move |scope, within| {
+				Box::pin(async move {
+					let value = work(scope, within).await?;
+					*slot_for_work.lock().expect("home generation slot") = Some(value);
+					Ok(())
+				})
+			}),
+		)
+		.await?;
+	Ok(slot
+		.lock()
+		.expect("home generation slot")
+		.take()
+		.expect("with_scope returned Ok without running closure"))
+}
+
+pub async fn in_saved<'o, T: Send + 'static>(
+	repository: &'o dyn HomeGenerationRepository,
+	outside: &'o mut crate::OutsideTx,
+	record: &'o Record,
+	exclusive: bool,
+	work: impl for<'s> FnOnce(
+		&'s mut dyn HomeGenerationScope,
+		crate::outside_tx::Within<'s, 'o>,
+	) -> futures_util::future::BoxFuture<'s, Result<T>>
+	+ Send
+	+ 'o,
+) -> Result<T> {
+	let slot = std::sync::Arc::new(std::sync::Mutex::new(None::<T>));
+	let slot_for_work = std::sync::Arc::clone(&slot);
+	repository
+		.with_saved(
+			outside,
+			record,
+			exclusive,
+			Box::new(move |scope, within| {
+				Box::pin(async move {
+					let value = work(scope, within).await?;
+					*slot_for_work.lock().expect("home generation saved slot") = Some(value);
+					Ok(())
+				})
+			}),
+		)
+		.await?;
+	Ok(slot
+		.lock()
+		.expect("home generation saved slot")
+		.take()
+		.expect("with_saved returned Ok without running closure"))
 }

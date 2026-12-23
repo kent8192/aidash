@@ -6,7 +6,7 @@ use std::{
 	panic::AssertUnwindSafe,
 	sync::{
 		Arc, Mutex,
-		atomic::{AtomicBool, Ordering},
+		atomic::{AtomicBool, AtomicUsize, Ordering},
 	},
 	time::Duration,
 };
@@ -46,9 +46,59 @@ async fn spawn_isolated_uses_a_distinct_root_and_blocks_exception_inheritance() 
 		assert_ne!(output.value, parent_task);
 		assert!(!output.visibility_stale);
 		assert_eq!(output.refusal_note, None);
+
+		// Work that takes no token opens the one root of its task itself.
+		let plain = OutsideTx::with_owner(OutsideTx::with_root(check, async move |outside| {
+			let own_root = || async move {
+				OutsideTx::with_root(check, async |child| child.exclusive(async || 1).await).await
+			};
+			let first = spawn_isolated(outside, own_root()).join().await.value;
+			let mut group = TaskGroup::new();
+			group.spawn(outside, own_root());
+			let grouped = group.join_all_ordered().await.remove(0).value;
+			first + grouped
+		}))
+		.await;
+		assert_eq!(plain, 2);
 	})
 	.await
 	.unwrap();
+}
+
+#[tokio::test]
+async fn every_child_keeps_the_callers_restriction_except_detached_work() {
+	#[derive(Debug, PartialEq)]
+	struct Limit(&'static str);
+	let current = || async { restriction::<Limit>().map(|limit| limit.0) };
+	let check: fn(&'static str) = |_| {};
+	let supervisor = DrainSupervisor::new(1);
+
+	let seen = restricted(
+		Limit("one tenant"),
+		OutsideTx::with_owner(OutsideTx::with_root(check, async |outside| {
+			let plain = spawn_isolated(outside, current()).join().await.value;
+			let root = spawn_isolated_root(outside, move |_| Box::pin(current()));
+			let root = root.join().await.value;
+			let mut group = TaskGroup::new();
+			// A child of a child is held to it too.
+			group.spawn_root(outside, move |child| {
+				Box::pin(async move { spawn_isolated(child, current()).join().await.value })
+			});
+			let nested = group.join_all_ordered().await.remove(0).value;
+			let own = CleanupOwner::AbortUnder(supervisor.clone());
+			let independent = try_spawn_independent(own, None, current()).unwrap();
+			let independent = independent.join().await.value;
+			let detached = try_spawn_detached(&supervisor, current()).unwrap();
+			(
+				[plain, root, nested, independent],
+				detached.join().await.value,
+			)
+		})),
+	)
+	.await;
+
+	assert_eq!(seen, ([Some("one tenant"); 4], None));
+	assert_eq!(restriction::<Limit>(), None);
 }
 
 #[tokio::test]
@@ -689,104 +739,330 @@ async fn disposal_hold_keeps_drain_barrier_held_after_child_drops() {
 	assert_eq!(next.generation(), 5);
 }
 
-/// A child under another supervisor keeps its parent's owner waiting too, and
-/// work that stays on its caller's task lends its owner to isolated children.
 #[tokio::test]
-async fn nested_child_keeps_every_enclosing_owner_waiting() {
-	let outer = DrainSupervisor::new(1);
-	let inner = DrainSupervisor::new(1);
-	let (hold_tx, hold_rx) = tokio::sync::oneshot::channel();
-	let child_owner = inner.clone();
-	let mut step = Box::pin(under_drain_supervisor(outer.clone(), async move {
-		let owner = current_drain_supervisor().expect("the step's owner is visible");
-		assert!(!has_disposal_hold(), "the step itself is not a child");
-		let parent = try_spawn_independent_root(
-			|_| {},
-			CleanupOwner::AbortUnder(owner),
-			None,
-			move |_| {
-				Box::pin(async move {
-					try_spawn_independent_root(
-						|_| {},
-						CleanupOwner::AbortUnder(child_owner),
-						None,
-						move |_| {
-							Box::pin(async move {
-								let _ = hold_tx.send(current_disposal_hold().unwrap());
-								std::future::pending::<()>().await;
-							})
-						},
-					)
-					.unwrap()
-					.join()
-					.await
-					.value
-				})
-			},
-		)
-		.unwrap();
-		parent.join().await.value
-	}));
-	assert!(futures_util::poll!(&mut step).is_pending());
-	let hold = hold_rx.await.unwrap();
-	drop(step);
+async fn join_first_unless_draining_returns_none_on_supervisor_cancel_and_propagates_sibling_panic()
+{
+	let supervisor = DrainSupervisor::new(1);
+	let started = Arc::new(Notify::new());
+	let sup_child = supervisor.clone();
+	let child_started = Arc::clone(&started);
 
-	let mut drain = Box::pin(outer.abort_and_drain());
-	assert!(
-		tokio::time::timeout(Duration::from_millis(80), &mut drain)
-			.await
-			.is_err(),
-		"the step's owner waits for the grandchild's cleanup"
-	);
-	drop(hold);
-	tokio::time::timeout(Duration::from_secs(2), drain)
+	let task = tokio::spawn(OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async move |outside| {
+			let mut group = TaskGroup::new();
+			group
+				.try_spawn_with_context(
+					outside,
+					ChildContext::new().abort_under(sup_child),
+					async move {
+						child_started.notify_one();
+						std::future::pending::<()>().await;
+					},
+				)
+				.unwrap();
+			group.join_first_unless_draining().await
+		},
+	)));
+	started.notified().await;
+	supervisor.abort_and_drain().await;
+	let result = tokio::time::timeout(Duration::from_secs(2), task)
 		.await
-		.expect("the step's owner drains once the grandchild cleaned up");
-	assert_eq!(outer.active_count(), 0);
-	assert_eq!(inner.active_count(), 0);
-}
+		.expect("join_first_unless_draining must exit on supervisor cancel")
+		.expect("supervisor cancel must not panic");
+	assert!(result.is_none());
 
-/// Work that stays on its caller's task may register a child with a supervisor
-/// of its own. Dropping that work leaves nobody to drain that supervisor, so
-/// the work's owner waits for the child's cleanup itself.
-#[tokio::test]
-async fn a_child_under_its_own_supervisor_keeps_the_steps_owner_waiting() {
-	let outer = DrainSupervisor::new(1);
-	let own = DrainSupervisor::new(1);
-	let (hold_tx, hold_rx) = tokio::sync::oneshot::channel();
-	let child_owner = own.clone();
-	let mut step = Box::pin(under_drain_supervisor(outer.clone(), async move {
-		try_spawn_independent_root(
-			|_| {},
-			CleanupOwner::AbortUnder(child_owner),
-			None,
-			move |_| {
-				Box::pin(async move {
-					let _ = hold_tx.send(current_disposal_hold().unwrap());
+	let supervisor = DrainSupervisor::new(2);
+	let ready = Arc::new(Notify::new());
+	let release_panic = Arc::new(Notify::new());
+	let sup_a = supervisor.clone();
+	let sup_b = supervisor.clone();
+	let ready_b = Arc::clone(&ready);
+	let release_b = Arc::clone(&release_panic);
+
+	let task = tokio::spawn(OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async move |outside| {
+			let mut group = TaskGroup::new();
+			group
+				.try_spawn_with_context(outside, ChildContext::new().abort_under(sup_a), async {
 					std::future::pending::<()>().await;
 				})
-			},
-		)
-		.unwrap()
-		.join()
+				.unwrap();
+			group
+				.try_spawn_cancellable(outside, sup_b, None, move |mut cancel| async move {
+					ready_b.notify_one();
+					cancel.cancelled().await;
+					release_b.notified().await;
+					panic!("sibling panic during drain");
+				})
+				.unwrap();
+			group.join_first_unless_draining().await
+		},
+	)));
+	ready.notified().await;
+	supervisor.request_cancel_all();
+	release_panic.notify_one();
+	let join_err = tokio::time::timeout(Duration::from_secs(2), task)
 		.await
-		.value
-	}));
-	assert!(futures_util::poll!(&mut step).is_pending());
-	let hold = hold_rx.await.unwrap();
-	assert_eq!(outer.active_count(), 1);
-	drop(step);
+		.expect("group must finish draining sibling panic")
+		.expect_err(
+			"sibling panic must propagate even when another child was supervisor-cancelled",
+		);
+	assert!(join_err.is_panic());
+}
 
-	let mut drain = Box::pin(outer.abort_and_drain());
+#[tokio::test]
+async fn cross_supervisor_child_chains_parent_disposal_hold_without_affecting_siblings() {
+	let drains = Arc::new(RunDrains::new());
+	let slot_0 = drains.worker_slot_for(0);
+	let slot_1 = drains.worker_slot_for(1);
+	let run_id = uuid::Uuid::new_v4();
+	let (hold_tx, hold_rx) = tokio::sync::oneshot::channel();
+	let (sibling_ready_tx, sibling_ready_rx) = tokio::sync::oneshot::channel();
+	let (stop_sibling_tx, mut stop_sibling_rx) = tokio::sync::watch::channel(false);
+
+	let s1 = slot_1.clone();
+	let sibling = tokio::spawn(OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async move |outside| {
+			run_under_drain_slot(outside, &s1, move |_child| {
+				Box::pin(async move {
+					let _ = sibling_ready_tx.send(());
+					let _ = stop_sibling_rx.changed().await;
+				})
+			})
+			.await
+		},
+	)));
+	sibling_ready_rx.await.unwrap();
+
+	let s0 = slot_0.clone();
+	let run_drains_child = drains.clone();
+	let slot_0_task = tokio::spawn(OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async move |outside| {
+			run_under_drain_slot(outside, &s0, move |slot_outside| {
+				Box::pin(async move {
+					let admitted = run_drains_child
+						.try_claim_run(run_id, 1, uuid::Uuid::new_v4())
+						.await
+						.unwrap();
+					let nested_sup = admitted.supervisor().clone();
+					let mut group = TaskGroup::new();
+					group
+						.try_spawn_with_context(
+							slot_outside,
+							ChildContext::new().abort_under(admitted.supervisor().clone()),
+							async move {
+								// Same-supervisor nested bridge (mirroring try_isolated_root
+								// inside keepalive) must retain the chained slot_0 ancestor hold.
+								let nested = try_spawn_independent_root(
+									|_| {},
+									CleanupOwner::AbortUnder(nested_sup),
+									None,
+									move |_child| {
+										Box::pin(async move {
+											let hold = current_disposal_hold()
+												.expect("nested bridge hold must be active");
+											let _ = hold_tx.send(hold);
+											std::future::pending::<()>().await;
+										})
+									},
+								)
+								.unwrap();
+								nested.join().await.value
+							},
+						)
+						.unwrap();
+					group.join_first_unless_draining().await
+				})
+			})
+			.await
+		},
+	)));
+
+	let hold = hold_rx.await.unwrap();
+	let s0_sup = slot_0.lock().await.clone();
+	let r_sup = drains.current_run_supervisor(run_id).await.unwrap();
+	// Stale claim revision must be rejected immediately without touching r_sup.
 	assert!(
-		tokio::time::timeout(Duration::from_millis(80), &mut drain)
+		drains
+			.try_claim_run(run_id, 1, uuid::Uuid::new_v4())
+			.await
+			.is_none()
+	);
+	assert!(
+		drains
+			.try_claim_run(run_id, 0, uuid::Uuid::new_v4())
+			.await
+			.is_none()
+	);
+	assert!(!r_sup.is_draining());
+	let mut replace = Box::pin(RunDrains::drain_and_advance(&slot_0));
+	assert!(
+		tokio::time::timeout(Duration::from_millis(80), &mut replace)
 			.await
 			.is_err(),
-		"the step's owner waits for the rollback the child started"
+		"slot 0 replacement must stay fenced while chained run DisposalHold is alive"
 	);
+	assert!(s0_sup.active_count() >= 1);
+	assert!(r_sup.active_count() >= 1);
+	assert!(!sibling.is_finished(), "sibling slot 1 must remain live");
+
 	drop(hold);
-	tokio::time::timeout(Duration::from_secs(2), drain)
+	tokio::time::timeout(Duration::from_secs(2), replace)
 		.await
-		.expect("the step's owner drains once the child cleaned up");
-	assert_eq!(own.active_count(), 0);
+		.expect("slot 0 replacement must advance once chained DisposalHold drops");
+	assert!(slot_0_task.await.unwrap().is_none());
+	assert_eq!(s0_sup.active_count(), 0);
+	assert_eq!(r_sup.active_count(), 0);
+
+	stop_sibling_tx.send_replace(true);
+	assert!(sibling.await.unwrap().is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_drain_of_the_parent_waits_for_children_without_a_supervisor_of_their_own() {
+	struct SlowDrop(Arc<AtomicBool>);
+	impl Drop for SlowDrop {
+		fn drop(&mut self) {
+			std::thread::sleep(Duration::from_millis(100));
+			self.0.store(true, Ordering::SeqCst);
+		}
+	}
+
+	let supervisor = DrainSupervisor::new(1);
+	let started = Arc::new(tokio::sync::Barrier::new(3));
+	let dropped = [(); 2].map(|()| Arc::new(AtomicBool::new(false)));
+	let work = |index: usize| {
+		let (guard, started) = (SlowDrop(Arc::clone(&dropped[index])), Arc::clone(&started));
+		async move {
+			let _guard = guard;
+			started.wait().await;
+			std::future::pending::<()>().await;
+		}
+	};
+	let (single, grouped) = (work(0), work(1));
+	let parent = try_spawn_independent_root(
+		|_| {},
+		CleanupOwner::AbortUnder(supervisor.clone()),
+		None,
+		move |outside| {
+			Box::pin(async move {
+				let _single = spawn_isolated(outside, single);
+				let mut group = TaskGroup::new();
+				group.spawn(outside, grouped);
+				group.join_next().await;
+			})
+		},
+	)
+	.unwrap();
+	started.wait().await;
+
+	drop(parent);
+	supervisor.abort_and_drain().await;
+
+	assert!(dropped.iter().all(|flag| flag.load(Ordering::SeqCst)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_run_does_not_make_the_registry_forget_a_claim() {
+	let drains = RunDrains::new();
+	let run = uuid::Uuid::new_v4();
+	let claim = async |run, revision| {
+		drains
+			.try_claim_run(run, revision, uuid::Uuid::new_v4())
+			.await
+			.is_some()
+	};
+	assert!(claim(run, 11).await);
+	assert!(claim(uuid::Uuid::new_v4(), 1).await);
+	assert!(!claim(run, 10).await, "a delayed older claim stays refused");
+	tokio::time::advance(Duration::from_secs(2 * 60 * 60)).await;
+	assert!(claim(uuid::Uuid::new_v4(), 1).await);
+	assert!(
+		!claim(run, 10).await,
+		"an older claim stays refused after the idle slot is gone"
+	);
+	assert!(!claim(run, 11).await, "so does the same claim");
+	assert!(claim(run, 12).await, "a newer claim is admitted");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_loop_starts_over_on_a_new_owner_only_after_unconfirmed_cleanup() {
+	let slot = RunDrains::new().service_slot("loop");
+	let passes = Arc::new(AtomicUsize::new(0));
+	let seen = passes.clone();
+	let ended = OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async move |outside| {
+			run_loop_under_drain_slot(outside, &slot, move |child| {
+				let seen = seen.clone();
+				Box::pin(async move {
+					if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+						child
+							.exclusive_disposing("lost session", async || ((), false))
+							.await;
+						child.continue_after("the session was lost")?;
+					}
+					child.continue_after("an ordinary failure")?;
+					Err::<(), _>("a failure that ends the loop")
+				})
+			})
+			.await
+		},
+	))
+	.await;
+	assert_eq!(ended, Some(Err("a failure that ends the loop")));
+	assert_eq!(passes.load(Ordering::SeqCst), 2);
+}
+
+/// The end of a lease that outlives its step: it is dropped with the last child.
+struct LeaseDropped(Arc<AtomicBool>);
+
+impl Drop for LeaseDropped {
+	fn drop(&mut self) {
+		self.0.store(true, Ordering::SeqCst);
+	}
+}
+
+#[tokio::test]
+async fn a_shared_lease_outlasts_a_transaction_that_still_ends_after_the_join() {
+	let dropped = Arc::new(AtomicBool::new(false));
+	let uses = LeaseUse::default();
+	let owner = Arc::new(LeaseDropped(Arc::clone(&dropped)));
+	let lent = LentLease::new(SharedLease::new(uses.clone(), owner), ());
+	let (ending_tx, ending_rx) = tokio::sync::oneshot::channel();
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			let mut group = TaskGroup::new();
+			group
+				.try_spawn_with_context(outside, ChildContext::new().under_lease(&lent), async {
+					// What the database adapter does when a cancelled transaction
+					// starts its rollback.
+					let lease = current_shared_lease().expect("the child works under the lease");
+					let _ = ending_tx.send(lease.ending());
+					std::future::pending::<()>().await;
+				})
+				.unwrap();
+			let ending = ending_rx.await.unwrap();
+			group.abort_and_join().await;
+			assert!(
+				tokio::time::timeout(Duration::from_millis(20), uses.ended())
+					.await
+					.is_err(),
+				"the step may not end the lease while the rollback is under way"
+			);
+			// A cancelled step drops its own part; the rollback still keeps it.
+			drop(lent);
+			assert!(!dropped.load(Ordering::SeqCst));
+			drop(ending);
+			uses.ended().await;
+			assert!(dropped.load(Ordering::SeqCst));
+		},
+	))
+	.await;
+	assert!(current_shared_lease().is_none());
 }

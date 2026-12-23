@@ -20,7 +20,7 @@ impl Drop for Server {
 }
 async fn fixture() -> (Server, RunnerHttp, fixture::Fixture) {
 	let app = Router::new()
- .route("/v1/health",get(||async{Json(json!({"route":"/v1/health"}))}))
+        .route("/v1/health",get(||async{Json(json!({"route":"/v1/health"}))}))
  .route("/v1/activity",get(||async{Json(json!({"route":"/v1/activity"}))}))
  .route("/v1/allocations/receipts",get(||async{Json(json!({"route":"/v1/allocations/receipts"}))}))
  .route("/v1/allocations/{id}/ack",post(|Json(body):Json<Value>|async move{Json(body)}))
@@ -47,12 +47,7 @@ async fn fixture() -> (Server, RunnerHttp, fixture::Fixture) {
 		)
 		.route(
 			"/v2/document-jobs/{id}",
-			get(|| async {
-				(
-					StatusCode::NOT_FOUND,
-					Json(json!({"code":"request_rejected","message":"operation unavailable"})),
-				)
-			}),
+			get(|| async { (StatusCode::NOT_FOUND, Json(json!({"code":"request_rejected","message":"operation unavailable"})),) }),
 		)
 		.route(
 			"/v2/document-jobs/{id}/{action}",
@@ -157,12 +152,22 @@ async fn pod_timeout_remains_a_transport_error_with_route_and_deadline() {
 		endpoint: secure.endpoint.clone(),
 		tls: secure.tls(),
 	};
-	let error = client
-		.mcp_call(&McpCallRequest {
-			operation_id: "fixture".into(),
-			message: json!({"jsonrpc":"2.0","id":1,"method":"tools/call"}),
-			timeout_seconds: 1,
-		})
+	let error =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				client
+					.mcp_call(
+						outside,
+						&McpCallRequest {
+							operation_id: "fixture".into(),
+							message: json!({"jsonrpc":"2.0","id":1,"method":"tools/call"}),
+							timeout_seconds: 1,
+						},
+					)
+					.await
+			},
+		))
 		.await
 		.unwrap_err();
 	let ExecutionPodError::Transport(Error::Port(source)) = error else {
@@ -177,15 +182,23 @@ async fn pod_timeout_remains_a_transport_error_with_route_and_deadline() {
 #[tokio::test]
 async fn payload_bearer_header_and_per_request_credential_rotation_are_preserved() {
 	let (_server, client, keys) = fixture().await;
-	let first = client
-		.request("POST", "/reply", Some(&json!({"revision":1})))
-		.await
-		.unwrap();
-	keys.renew();
-	let second = client
-		.request("POST", "/reply", Some(&json!({"revision":2})))
-		.await
-		.unwrap();
+	let (first, second) =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				let first = client
+					.request(outside, "POST", "/reply", Some(&json!({"revision":1})))
+					.await
+					.unwrap();
+				keys.renew();
+				let second = client
+					.request(outside, "POST", "/reply", Some(&json!({"revision":2})))
+					.await
+					.unwrap();
+				(first, second)
+			},
+		))
+		.await;
 	assert_eq!(first, json!({"authorization":false,"body":{"revision":1}}));
 	assert_eq!(second, json!({"authorization":false,"body":{"revision":2}}));
 	let peers = keys.peers();
@@ -196,49 +209,71 @@ async fn payload_bearer_header_and_per_request_credential_rotation_are_preserved
 #[tokio::test]
 async fn a_missing_operation_is_distinct_from_a_missing_collection() {
 	let (_server, client, _keys) = fixture().await;
-	assert_eq!(
-		client
-			.request("GET", "/v2/document-jobs/one", None)
-			.await
-			.unwrap(),
-		json!({"status":"absent"})
-	);
-	assert!(
-		matches!(client.request("GET","/v2/document-jobs",None).await,Err(Error::Upstream(message)) if message.to_string()=="runner 404: \"missing\"")
-	);
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			assert_eq!(
+				client
+					.request(outside, "GET", "/v2/document-jobs/one", None)
+					.await
+					.unwrap(),
+				json!({"status":"absent"})
+			);
+			assert!(
+				matches!(client.request(outside,"GET","/v2/document-jobs",None).await,Err(Error::Upstream(message)) if message.to_string()=="runner 404: \"missing\"")
+			);
+		},
+	))
+	.await;
 }
 #[rstest]
 #[tokio::test]
 async fn v2_and_v3_rejections_are_read_from_their_message() {
 	let (_server, client, _keys) = fixture().await;
-	let absent = json!({"status":"absent"});
-	assert_eq!(
-		client
-			.request("GET", "/v2/document-jobs/one", None)
-			.await
-			.unwrap(),
-		absent
-	);
-	assert_eq!(
-		client
-			.request("POST", "/v2/document-jobs/one/cancel", Some(&json!({})))
-			.await
-			.unwrap(),
-		absent
-	);
-	// Acknowledging a missing job is an error, not an absence.
-	assert!(matches!(
-		client
-			.request("POST", "/v2/document-jobs/one/ack", Some(&json!({})))
-			.await,
-		Err(Error::Upstream(_))
-	));
-	assert!(matches!(
-		client
-			.request("POST", "/v3/external-agent-jobs/one/inputs/file", Some(&json!({})))
-			.await,
-		Err(Error::Conflict(code)) if code == "FILE_CHANGED"
-	));
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			let absent = json!({"status":"absent"});
+			assert_eq!(
+				client
+					.request(outside, "GET", "/v2/document-jobs/one", None)
+					.await
+					.unwrap(),
+				absent
+			);
+			assert_eq!(
+				client
+					.request(
+						outside,
+						"POST",
+						"/v2/document-jobs/one/cancel",
+						Some(&json!({}))
+					)
+					.await
+					.unwrap(),
+				absent
+			);
+			// Acknowledging a missing job is an error, not an absence.
+			assert!(matches!(
+				client
+					.request(
+						outside,
+						"POST",
+						"/v2/document-jobs/one/ack",
+						Some(&json!({}))
+					)
+					.await,
+				Err(Error::Upstream(_))
+			));
+			assert!(matches!(
+				client
+					.request(outside, "POST", "/v3/external-agent-jobs/one/inputs/file", Some(&json!({})))
+					.await,
+				Err(Error::Conflict(code)) if code == "FILE_CHANGED"
+			));
+		},
+	))
+	.await;
 }
 #[rstest]
 #[case::bad_request(400)]
@@ -246,46 +281,76 @@ async fn v2_and_v3_rejections_are_read_from_their_message() {
 #[tokio::test]
 async fn runner_error_status_and_json_error_text_are_preserved(#[case] status: u16) {
 	let (_server, client, _keys) = fixture().await;
-	assert!(
-		matches!(client.request("GET",&format!("/error/{status}"),None).await,Err(Error::Upstream(message)) if message.to_string()==format!("runner {status}: \"fixture error\""))
-	);
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			assert!(
+				matches!(client.request(outside,"GET",&format!("/error/{status}"),None).await,Err(Error::Upstream(message)) if message.to_string()==format!("runner {status}: \"fixture error\""))
+			);
+		},
+	))
+	.await;
 }
 #[rstest]
 #[tokio::test]
 async fn redirects_are_rejected_without_forwarding_credentials_to_another_endpoint() {
 	let (_server, client, _keys) = fixture().await;
-	assert!(
-		matches!(client.request("GET","/redirect",None).await,Err(Error::Upstream(message)) if message.to_string()=="runner 307: \"redirect rejected\"")
-	);
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			assert!(
+				matches!(client.request(outside,"GET","/redirect",None).await,Err(Error::Upstream(message)) if message.to_string()=="runner 307: \"redirect rejected\"")
+			);
+		},
+	))
+	.await;
 }
 #[rstest]
 #[tokio::test]
 async fn invalid_json_does_not_masquerade_as_an_absent_operation() {
 	let (_server, client, _keys) = fixture().await;
-	assert!(matches!(
-		client
-			.request("GET", "/v2/document-jobs/invalid-json", None)
-			.await,
-		Err(Error::Upstream(_))
-	));
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			assert!(matches!(
+				client
+					.request(outside, "GET", "/v2/document-jobs/invalid-json", None)
+					.await,
+				Err(Error::Upstream(_))
+			));
+		},
+	))
+	.await;
 }
 #[rstest]
 #[tokio::test]
 async fn oversized_runner_response_is_rejected_before_json_decoding() {
 	let (_server, client, _keys) = fixture().await;
-	assert!(matches!(
-		client.request("GET", "/oversize", None).await,
-		Err(Error::Upstream(message)) if message.to_string().contains("response exceeds 33554432 bytes")
-	));
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			assert!(matches!(
+				client.request(outside, "GET", "/oversize", None).await,
+				Err(Error::Upstream(message)) if message.to_string().contains("response exceeds 33554432 bytes")
+			));
+		},
+	))
+	.await;
 }
 #[rstest]
 #[tokio::test]
 async fn missing_credentials_keep_the_existing_runtime_unavailable_error() {
 	let (_server, client, keys) = fixture().await;
 	std::fs::remove_file(keys.tls().directory.join("tls.key")).unwrap();
-	assert!(
-		matches!(client.request("GET","/v1/health",None).await,Err(Error::Conflict(message)) if message=="RUNTIME_UNAVAILABLE: Workload certificate unavailable")
-	);
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			assert!(
+				matches!(client.request(outside,"GET","/v1/health",None).await,Err(Error::Conflict(message)) if message=="RUNTIME_UNAVAILABLE: Workload certificate unavailable")
+			);
+		},
+	))
+	.await;
 }
 #[rstest]
 #[case::remote_http("http://192.0.2.1")]
@@ -299,9 +364,15 @@ async fn non_tls_non_loopback_endpoints_are_rejected_before_any_request(#[case] 
 		endpoint: endpoint.into(),
 		tls: Default::default(),
 	};
-	assert!(
-		matches!(client.request("GET","/v1/health",None).await,Err(Error::Invalid(message)) if message=="Runner requires its Cell's HTTPS Workload endpoint")
-	);
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			assert!(
+				matches!(client.request(outside,"GET","/v1/health",None).await,Err(Error::Invalid(message)) if message=="Runner requires its Cell's HTTPS Workload endpoint")
+			);
+		},
+	))
+	.await;
 }
 
 #[tokio::test]
@@ -312,8 +383,16 @@ async fn the_configured_cluster_runner_requires_a_credential_before_connecting()
 		endpoint: "https://runner.default.workload.aidash.internal:8949".into(),
 		tls: Default::default(),
 	};
-	assert!(matches!(client.request("GET", "/v1/health", None).await,
-		Err(Error::Conflict(message)) if message.starts_with("RUNTIME_UNAVAILABLE:")));
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			assert!(
+				matches!(client.request(outside, "GET", "/v1/health", None).await,
+				Err(Error::Conflict(message)) if message.starts_with("RUNTIME_UNAVAILABLE:"))
+			);
+		},
+	))
+	.await;
 }
 
 #[tokio::test]
@@ -331,14 +410,23 @@ async fn execution_pod_requests_preserve_identity_and_remote_failure_codes() {
 		notify_on_exit: false,
 		proxy_credential: None,
 	};
-	let accepted = client.execute(&request).await.unwrap();
-	assert_eq!(accepted.status, "queued");
-	assert_eq!(accepted.run_id.as_deref(), Some("run-a"));
-	client.cancel_waiting("space-a", "run-a").await.unwrap();
-	assert!(
-		matches!(client.stop("space-a").await, Err(ExecutionPodError::Remote { code, message, .. }) if code == ExecutionPodErrorCode::TerminationUnconfirmed && message == "guard unavailable")
-	);
-	assert!(client.delete("space-a").await.is_err());
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			let accepted = client.execute(outside, &request).await.unwrap();
+			assert_eq!(accepted.status, "queued");
+			assert_eq!(accepted.run_id.as_deref(), Some("run-a"));
+			client
+				.cancel_waiting(outside, "space-a", "run-a")
+				.await
+				.unwrap();
+			assert!(
+				matches!(client.stop(outside, "space-a").await, Err(ExecutionPodError::Remote { code, message, .. }) if code == ExecutionPodErrorCode::TerminationUnconfirmed && message == "guard unavailable")
+			);
+			assert!(client.delete(outside, "space-a").await.is_err());
+		},
+	))
+	.await;
 }
 
 #[tokio::test]
@@ -347,7 +435,7 @@ async fn execution_pod_v2_transports_process_credentials_and_file_bytes() {
 		EgressCredential, FileWriteRequest, PythonStartRequest,
 	};
 	let app = Router::new()
- .route("/v1/health",get(||async{Json(json!({"route":"/v1/health"}))}))
+		.route("/v1/health",get(||async{Json(json!({"route":"/v1/health"}))}))
  .route("/v1/activity",get(||async{Json(json!({"route":"/v1/activity"}))}))
  .route("/v1/allocations/receipts",get(||async{Json(json!({"route":"/v1/allocations/receipts"}))}))
  .route("/v1/allocations/{id}/ack",post(|Json(body):Json<Value>|async move{Json(body)}))
@@ -375,43 +463,54 @@ async fn execution_pod_v2_transports_process_credentials_and_file_bytes() {
 		endpoint: secure.endpoint.clone(),
 		tls: secure.tls(),
 	};
-	let session = client
-		.python_start(&PythonStartRequest {
-			scratch_space_id: "s".into(),
-			run_id: "r".into(),
-			proxy_credential: Some(EgressCredential("secret".into())),
-		})
-		.await
-		.unwrap();
-	assert_eq!(session.operation_id, "p");
-	let written = client
-		.file_write(&FileWriteRequest {
-			scratch_space_id: "s".into(),
-			run_id: "r".into(),
-			path: "x".into(),
-			data: "AP8=".into(),
-			offset: 0,
-			final_chunk: true,
-			mode: None,
-		})
-		.await
-		.unwrap();
-	assert_eq!(written.size, 2);
-	assert_eq!(
-		client
-			.stop_run("s", "r", RunStopReason::RunAuthorityRevoked)
-			.await
-			.unwrap(),
-		vec!["p", "left"]
-	);
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			let session = client
+				.python_start(
+					outside,
+					&PythonStartRequest {
+						scratch_space_id: "s".into(),
+						run_id: "r".into(),
+						proxy_credential: Some(EgressCredential("secret".into())),
+					},
+				)
+				.await
+				.unwrap();
+			assert_eq!(session.operation_id, "p");
+			let written = client
+				.file_write(
+					outside,
+					&FileWriteRequest {
+						scratch_space_id: "s".into(),
+						run_id: "r".into(),
+						path: "x".into(),
+						data: "AP8=".into(),
+						offset: 0,
+						final_chunk: true,
+						mode: None,
+					},
+				)
+				.await
+				.unwrap();
+			assert_eq!(written.size, 2);
+			assert_eq!(
+				client
+					.stop_run(outside, "s", "r", RunStopReason::RunAuthorityRevoked)
+					.await
+					.unwrap(),
+				vec!["p", "left"]
+			);
+		},
+	))
+	.await;
 }
 
 #[tokio::test]
 async fn execution_pod_routes_exchange_their_v2_wire_contracts() {
 	use aidash_application::ports::capabilities::execution_pod::*;
 	use axum::extract::OriginalUri;
-	let app = Router::new()
- .route("/v1/health",get(||async{Json(json!({"route":"/v1/health"}))}))
+	let app = Router::new().route("/v1/health",get(||async{Json(json!({"route":"/v1/health"}))}))
  .route("/v1/activity",get(||async{Json(json!({"route":"/v1/activity"}))}))
  .route("/v1/allocations/receipts",get(||async{Json(json!({"route":"/v1/allocations/receipts"}))}))
  .route("/v1/allocations/{id}/ack",post(|Json(body):Json<Value>|async move{Json(body)})).route("/v2/{*tail}", post(|OriginalUri(uri): OriginalUri, Json(body): Json<Value>| async move {
@@ -443,54 +542,65 @@ async fn execution_pod_routes_exchange_their_v2_wire_contracts() {
 		endpoint: secure.endpoint.clone(),
 		tls: secure.tls(),
 	};
-	let log: LogRequest = serde_json::from_value(
-		json!({"operation_id":"op","stream":"stderr","offset":null,"limit":4}),
-	)
-	.unwrap();
-	assert_eq!(client.background_log(&log).await.unwrap().data, "AP8=");
-	assert_eq!(
-		client.refuse_command("op", "s", "r").await.unwrap(),
-		CommandRefusal {
-			refused: false,
-			status: Some("running".into()),
-		}
-	);
-	let read: FileReadRequest =
-		serde_json::from_value(json!({"scratch_space_id":"s","path":"a","offset":1,"limit":4}))
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			let log: LogRequest = serde_json::from_value(
+				json!({"operation_id":"op","stream":"stderr","offset":null,"limit":4}),
+			)
 			.unwrap();
-	assert_eq!(client.file_read(&read).await.unwrap().data, "/w==");
-	// A search slice continues after a position and says where the next one starts (#1168).
-	let search: FileSearchRequest = serde_json::from_value(json!({"scratch_space_id":"s","pattern":"needle","path":null,"glob":null,"regex":false,"max_results":5,"after":{"path":"a","line":1},"seconds":5})).unwrap();
-	let found = client.file_search(&search).await.unwrap();
-	assert_eq!(found.matches[0].line, 2);
-	assert_eq!(found.next.unwrap().line, 2);
-	let patch: FilePatchRequest =
-		serde_json::from_value(json!({"scratch_space_id":"s","run_id":"r","patch":"patch","claim_id":uuid::Uuid::nil(),"apply":true}))
+			assert_eq!(client.background_log(outside, &log).await.unwrap().data, "AP8=");
+			assert_eq!(
+				client.refuse_command(outside, "op", "s", "r").await.unwrap(),
+				CommandRefusal {
+					refused: false,
+					status: Some("running".into()),
+				}
+			);
+			let read: FileReadRequest = serde_json::from_value(
+				json!({"scratch_space_id":"s","path":"a","offset":1,"limit":4}),
+			)
 			.unwrap();
-	assert_eq!(client.file_patch(&patch).await.unwrap().changed, vec!["a"]);
-	let manifest: FileManifestRequest = serde_json::from_value(json!({"scratch_space_id":"s","root":".","ignore_files":[".gitignore"],"exclude":[],"include":[],"max_files":4})).unwrap();
-	assert_eq!(
-		client
-			.file_manifest(&manifest)
-			.await
-			.unwrap()
-			.skipped_symlinks,
-		vec!["b"]
-	);
-	let preview: PreviewStartRequest = serde_json::from_value(json!({"operation_id":"op","scratch_space_id":"s","run_id":"r","code":"serve","cwd":null,"port":8080,"proxy_credential":"secret"})).unwrap();
-	assert_eq!(
-		client.preview_start(&preview).await.unwrap().address,
-		"10.0.0.1:8080"
-	);
-	client.preview_stop("op").await.unwrap();
-	let mcp: McpStartRequest = serde_json::from_value(json!({"operation_id":"op","scratch_space_id":"s","run_id":"r","install":"","command":["server"],"env":{"MODE":"test"},"plugin_data":"data","proxy_credential":"secret"})).unwrap();
-	assert_eq!(client.mcp_start(&mcp).await.unwrap().operation_id, "op");
-	let call: McpCallRequest = serde_json::from_value(
-		json!({"operation_id":"op","message":{"jsonrpc":"2.0","id":1},"timeout_seconds":3}),
-	)
-	.unwrap();
-	assert_eq!(client.mcp_call(&call).await.unwrap().message["id"], 1);
-	client.mcp_stop("op").await.unwrap();
+			assert_eq!(client.file_read(outside, &read).await.unwrap().data, "/w==");
+			// A search slice continues after a position and says where the next one starts (#1168).
+			let search: FileSearchRequest = serde_json::from_value(json!({"scratch_space_id":"s","pattern":"needle","path":null,"glob":null,"regex":false,"max_results":5,"after":{"path":"a","line":1},"seconds":5})).unwrap();
+			let found = client.file_search(outside, &search).await.unwrap();
+			assert_eq!(found.matches[0].line, 2);
+			assert_eq!(found.next.unwrap().line, 2);
+			let patch: FilePatchRequest = serde_json::from_value(json!({"scratch_space_id":"s","run_id":"r","patch":"patch","claim_id":uuid::Uuid::nil(),"apply":true})).unwrap();
+			assert_eq!(
+				client.file_patch(outside, &patch).await.unwrap().changed,
+				vec!["a"]
+			);
+			let manifest: FileManifestRequest = serde_json::from_value(json!({"scratch_space_id":"s","root":".","ignore_files":[".gitignore"],"exclude":[],"include":[],"max_files":4})).unwrap();
+			assert_eq!(
+				client
+					.file_manifest(outside, &manifest)
+					.await
+					.unwrap()
+					.skipped_symlinks,
+				vec!["b"]
+			);
+			let preview: PreviewStartRequest = serde_json::from_value(json!({"operation_id":"op","scratch_space_id":"s","run_id":"r","code":"serve","cwd":null,"port":8080,"proxy_credential":"secret"})).unwrap();
+			assert_eq!(
+				client.preview_start(outside, &preview).await.unwrap().address,
+				"10.0.0.1:8080"
+			);
+			client.preview_stop(outside, "op").await.unwrap();
+			let mcp: McpStartRequest = serde_json::from_value(json!({"operation_id":"op","scratch_space_id":"s","run_id":"r","install":"","command":["server"],"env":{"MODE":"test"},"plugin_data":"data","proxy_credential":"secret"})).unwrap();
+			assert_eq!(
+				client.mcp_start(outside, &mcp).await.unwrap().operation_id,
+				"op"
+			);
+			let call: McpCallRequest = serde_json::from_value(
+				json!({"operation_id":"op","message":{"jsonrpc":"2.0","id":1},"timeout_seconds":3}),
+			)
+			.unwrap();
+			assert_eq!(client.mcp_call(outside, &call).await.unwrap().message["id"], 1);
+			client.mcp_stop(outside, "op").await.unwrap();
+		},
+	))
+	.await;
 }
 
 #[tokio::test]
@@ -559,46 +669,258 @@ async fn prune_reports_a_missing_layer_volume_as_already_gone() {
 		manifest_bytes: 2,
 		capacity: aidash_domain::scratch::execution_pod::PodCapacity::default(),
 	};
-	assert!(!client.prune_layer(&placement, &json!({})).await.unwrap());
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			assert!(
+				!client
+					.prune_layer(outside, &placement, &json!({}))
+					.await
+					.unwrap()
+			);
+		},
+	))
+	.await;
+}
+
+fn test_placement() -> aidash_application::scratch::space_base::TaskPlacement {
+	use aidash_application::scratch::space_base::TaskPlacement;
+	use aidash_domain::scratch::execution_pod::ExecutionFence;
+	use std::num::NonZeroU64;
+	TaskPlacement {
+		fence: ExecutionFence {
+			pod_id: uuid::Uuid::nil(),
+			pod_generation: NonZeroU64::new(1).unwrap(),
+			task_id: uuid::Uuid::nil(),
+			task_generation: NonZeroU64::new(1).unwrap(),
+		},
+		scratch_space_id: uuid::Uuid::nil(),
+		layer_id: uuid::Uuid::nil(),
+		reservation: None,
+		base_manifest: "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e4c7a1c11a0a5f2a7a8f7c9".into(),
+		patch: None,
+		inherited: None,
+		manifest_bytes: 2,
+		capacity: aidash_domain::scratch::execution_pod::PodCapacity::default(),
+	}
+}
+
+#[tokio::test]
+async fn snapshot_stream_holds_outside_tx_across_delayed_consumption() {
+	use std::sync::{
+		Arc,
+		atomic::{AtomicUsize, Ordering},
+	};
+	use tokio::io::AsyncReadExt as _;
+
+	let (tx, rx) =
+		tokio::sync::mpsc::channel::<std::result::Result<axum::body::Bytes, std::io::Error>>(4);
+	let rx = Arc::new(tokio::sync::Mutex::new(Some(rx)));
+	let route_rx = rx.clone();
+	let app = Router::new().route(
+		"/v3/tasks/00000000-0000-0000-0000-000000000000/layer/checkpoint",
+		post(move || {
+			let route_rx = route_rx.clone();
+			async move {
+				let rx = route_rx.lock().await.take().expect("single stream request");
+				let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+					rx.recv().await.map(|item| (item, rx))
+				});
+				Response::new(Body::from_stream(stream))
+			}
+		}),
+	);
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let endpoint = format!("http://{}/", listener.local_addr().unwrap());
+	let _server = Server(tokio::spawn(async move {
+		axum::serve(listener, app).await.unwrap()
+	}));
+	let secure = fixture::Fixture::new(&endpoint).await;
+	let client = RunnerHttp {
+		directory: None,
+		placement: None,
+		endpoint: secure.endpoint.clone(),
+		tls: secure.tls(),
+	};
+	let placement = test_placement();
+	static CHECKS: AtomicUsize = AtomicUsize::new(0);
+	static SIMULATED_OPEN_TX: AtomicUsize = AtomicUsize::new(0);
+	fn check_no_tx(_: &'static str) {
+		CHECKS.fetch_add(1, Ordering::SeqCst);
+		assert_eq!(SIMULATED_OPEN_TX.load(Ordering::SeqCst), 0);
+	}
+	CHECKS.store(0, Ordering::SeqCst);
+	SIMULATED_OPEN_TX.store(0, Ordering::SeqCst);
+	let body = json!({"stint_id": uuid::Uuid::nil()});
+
+	// Send the first chunk immediately, then delay the second chunk while the
+	// stream keeps the exclusive `&mut OutsideTx` borrow alive.
+	tx.send(Ok(axum::body::Bytes::from_static(b"first-")))
+		.await
+		.unwrap();
+	let producer = tokio::spawn(async move {
+		tokio::time::sleep(Duration::from_millis(80)).await;
+		tx.send(Ok(axum::body::Bytes::from_static(b"second")))
+			.await
+			.unwrap();
+	});
+
+	let collected = aidash_application::OutsideTx::with_owner(
+		aidash_application::OutsideTx::with_root(check_no_tx, async |outside| {
+			let mut stream = client
+				.snapshot_stream(outside, &body, &placement)
+				.await
+				.unwrap();
+			let mut buf = [0u8; 6];
+			stream.read_exact(&mut buf).await.unwrap();
+			assert_eq!(&buf, b"first-");
+			// Stream is still alive across an await boundary; `outside`
+			// remains exclusively borrowed and cannot be re-entered to
+			// open a transaction until EOF or drop.
+			tokio::task::yield_now().await;
+			let mut tail = Vec::new();
+			stream.read_to_end(&mut tail).await.unwrap();
+			drop(stream);
+			// After drop, `outside` is usable again for a subsequent exclusive call.
+			outside.exclusive(async || {}).await;
+			let mut all = buf.to_vec();
+			all.extend_from_slice(&tail);
+			all
+		}),
+	)
+	.await;
+	producer.await.unwrap();
+	assert_eq!(collected, b"first-second");
+	assert!(CHECKS.load(Ordering::SeqCst) >= 1);
+}
+
+#[tokio::test]
+async fn snapshot_stream_releases_outside_tx_on_early_drop_and_cancels_response() {
+	use std::sync::Arc;
+	use tokio::io::AsyncReadExt as _;
+
+	struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
+	impl Drop for DropSignal {
+		fn drop(&mut self) {
+			if let Some(tx) = self.0.take() {
+				let _ = tx.send(());
+			}
+		}
+	}
+
+	let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel::<()>();
+	let dropped = Arc::new(tokio::sync::Mutex::new(Some(dropped_tx)));
+	let app = Router::new().route(
+		"/v3/tasks/00000000-0000-0000-0000-000000000000/layer/checkpoint",
+		post(move || {
+			let dropped = dropped.clone();
+			async move {
+				let signal = DropSignal(dropped.lock().await.take());
+				let stream =
+					futures_util::stream::unfold((true, signal), |(first, signal)| async move {
+						if first {
+							Some((
+								Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"head")),
+								(false, signal),
+							))
+						} else {
+							std::future::pending().await
+						}
+					});
+				Response::new(Body::from_stream(stream))
+			}
+		}),
+	);
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let endpoint = format!("http://{}/", listener.local_addr().unwrap());
+	let _server = Server(tokio::spawn(async move {
+		axum::serve(listener, app).await.unwrap()
+	}));
+	let secure = fixture::Fixture::new(&endpoint).await;
+	let client = RunnerHttp {
+		directory: None,
+		placement: None,
+		endpoint: secure.endpoint.clone(),
+		tls: secure.tls(),
+	};
+	let placement = test_placement();
+	let body = json!({"stint_id": uuid::Uuid::nil()});
+
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			let mut stream = client
+				.snapshot_stream(outside, &body, &placement)
+				.await
+				.unwrap();
+			let mut head = [0u8; 4];
+			stream.read_exact(&mut head).await.unwrap();
+			assert_eq!(&head, b"head");
+			// Drop before EOF: must cancel the HTTP stream and release `outside`.
+			drop(stream);
+			outside.exclusive(async || {}).await;
+		},
+	))
+	.await;
+	tokio::time::timeout(Duration::from_secs(5), dropped_rx)
+		.await
+		.expect("server stream was dropped after early client drop")
+		.unwrap();
 }
 
 #[tokio::test]
 async fn legacy_dispatch_and_staging_are_blocked_before_transport() {
 	let (_server, client, keys) = fixture().await;
-	for method in ["GET", "POST"] {
-		for path in [
-			"/v1/operations",
-			"/v1/operations/id/start",
-			"/v1/operations/id/inputs/file?offset=0",
-			"/v1/sessions",
-			"/v1/sessions/id/query",
-			"/v1/sessions/id/stop",
-			"/v1/operations/id/ack",
-			"/v1/operations/id/cancel",
-			"/v1/operations/id",
-		] {
-			assert!(matches!(
-				client.request(method, path, None).await,
-				Err(Error::Forbidden)
-			));
-		}
-	}
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			for method in ["GET", "POST"] {
+				for path in [
+					"/v1/operations",
+					"/v1/operations/id/start",
+					"/v1/operations/id/inputs/file?offset=0",
+					"/v1/sessions",
+					"/v1/sessions/id/query",
+					"/v1/sessions/id/stop",
+					"/v1/operations/id/ack",
+					"/v1/operations/id/cancel",
+					"/v1/operations/id",
+				] {
+					assert!(matches!(
+						client.request(outside, method, path, None).await,
+						Err(Error::Forbidden)
+					));
+				}
+			}
+		},
+	))
+	.await;
 	assert!(keys.peers().is_empty());
 }
 
 #[tokio::test]
 async fn permanent_control_routes_remain_available() {
 	let (_server, client, keys) = fixture().await;
-	for route in ["/v1/health", "/v1/activity", "/v1/allocations/receipts"] {
-		let value = client.request("GET", route, None).await.unwrap();
-		assert_eq!(value["route"], route);
-	}
-	let path = "/v1/allocations/00000000-0000-0000-0000-00000000000f/ack";
-	let proof = json!({"instance":"00000000-0000-0000-0000-000000000010","digest":"a".repeat(64)});
-	assert_eq!(
-		client.request("POST", path, Some(&proof)).await.unwrap(),
-		proof
-	);
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			for route in ["/v1/health", "/v1/activity", "/v1/allocations/receipts"] {
+				let value = client.request(outside, "GET", route, None).await.unwrap();
+				assert_eq!(value["route"], route);
+			}
+			let path = "/v1/allocations/00000000-0000-0000-0000-00000000000f/ack";
+			let proof =
+				json!({"instance":"00000000-0000-0000-0000-000000000010","digest":"a".repeat(64)});
+			assert_eq!(
+				client
+					.request(outside, "POST", path, Some(&proof))
+					.await
+					.unwrap(),
+				proof
+			);
+		},
+	))
+	.await;
 	assert_eq!(keys.peers().len(), 4);
 }
 

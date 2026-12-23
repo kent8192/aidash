@@ -44,12 +44,17 @@ const OBJECT_BATCH: u64 = 100;
 
 /// Runs due/requested purges and expires their separable management audit.
 /// A stalled Node does not prevent other candidates from making progress.
-pub async fn sweep(store: &Store, audit_retention_days: u32) -> Result<()> {
+pub async fn sweep(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	audit_retention_days: u32,
+) -> Result<()> {
 	for deletion in claim(store).await? {
 		let tenant = deletion.tenant.clone();
 		let node = deletion.node.clone();
-		if let Err(error) = purge_node(store, deletion).await {
+		if let Err(error) = purge_node(outside, store, deletion).await {
 			tracing::warn!(%tenant,%node,%error,"Node purge stalled; retry after its blocker is resolved");
+			outside.continue_after(error)?;
 		}
 	}
 	erase_audit(store, audit_retention_days).await
@@ -130,7 +135,11 @@ pub async fn claim(store: &Store) -> Result<Vec<NodeDeletion>> {
 
 /// Drives a claimed deletion. Stale, restored, expired or replaced leases may
 /// neither erase data nor overwrite the current worker's failure/progress.
-pub async fn purge_node(store: &Store, deletion: NodeDeletion) -> Result<()> {
+pub async fn purge_node(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	deletion: NodeDeletion,
+) -> Result<()> {
 	let mut step = deletion
 		.purge_step
 		.as_deref()
@@ -138,7 +147,11 @@ pub async fn purge_node(store: &Store, deletion: NodeDeletion) -> Result<()> {
 		.transpose()?
 		.unwrap_or(PurgeStep::FIRST);
 	loop {
-		if let Err(error) = run_step(store, &deletion, step).await {
+		if let Err(error) = run_step(outside, store, &deletion, step).await {
+			// The claim lapses and another pass retries the step.
+			if !outside.is_usable() {
+				return Err(error);
+			}
 			// Errors from the filesystem/DB may carry private values. Persist only a
 			// known blocker message or a generic retry message, never those details.
 			let message = match &error {
@@ -148,7 +161,7 @@ pub async fn purge_node(store: &Store, deletion: NodeDeletion) -> Result<()> {
 			let scope = TenancyScope::tenant(&deletion.tenant)?;
 			let _ = store
 				.pool
-				.atomic(&scope, async |tx| {
+				.atomic_with(outside, &scope, async |tx| {
 					AuthorizationBundle::lock_snapshot(tx, &deletion.tenant, true).await?;
 					nodes::lock_tenant(tx, &deletion.tenant).await?;
 					progress::hold(tx, &deletion).await?;
@@ -171,92 +184,100 @@ pub async fn purge_node(store: &Store, deletion: NodeDeletion) -> Result<()> {
 /// `node_deletions` row lock (`progress::hold`) inside the erasure transaction
 /// to exclude concurrent Restore until a dedicated durable Restore-exclusion
 /// protocol is designed and verified.
-pub async fn run_step(store: &Store, deletion: &NodeDeletion, step: PurgeStep) -> Result<()> {
+pub async fn run_step(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	deletion: &NodeDeletion,
+	step: PurgeStep,
+) -> Result<()> {
 	// The blob the previous iteration committed a deleting marker for.
 	let mut marked = None;
+
+	let scope = TenancyScope::tenant(&deletion.tenant)?;
 	loop {
-		let mut tx = store
+		let complete = store
 			.pool
-			.begin(&TenancyScope::tenant(&deletion.tenant)?)
-			.await?;
-		let mut snapshot =
-			AuthorizationBundle::lock_snapshot(&mut *tx, &deletion.tenant, true).await?;
-		nodes::lock_tenant(&mut *tx, &deletion.tenant).await?;
-		if progress::hold(&mut *tx, deletion).await?.as_deref() != Some(step.as_str()) {
-			return Err(Error::Conflict(
-				"Node purge step changed; reload its progress before retrying".into(),
-			));
-		}
-		crate::transactions::gate::read_in(&mut tx).await?;
-		let mut owners = owners(&deletion.tenant, &deletion.node, &snapshot);
-		roles::resolve(&mut *tx, &store.deployment, &mut owners).await?;
-		// Prospective policy and all cross-owner references are checked before the
-		// first file unlink, not merely when a later FK DELETE happens to fail.
-		preflight::check(&mut *tx, &owners, &snapshot).await?;
-		// Rows captures the response before computing dependencies. File preflight
-		// validates the same planned evidence/trust without writing a receipt.
-		let planned = crate::apps::identity::repositories::peer_admission::terminal::purge_in(
-			&mut *tx,
-			&store.deployment,
-			owners.tenant,
-			owners.node,
-			step == PurgeStep::Rows,
-		)
-		.await?;
-		owners.retained_registrations =
-			crate::apps::identity::repositories::node_recovery::registration_sources_with_planned_in(
-				&mut *tx,
-				&store.deployment,
-				owners.tenant,
-				owners.node,
-                &planned,
-			)
-			.await?;
-		rows::validate(&mut *tx, &owners).await?;
-		let complete = match step {
-			PurgeStep::CapabilityObjects => {
-				objects::erase(store, &mut tx, &owners, &mut marked).await?
-			}
-			PurgeStep::Rows => {
-				if !objects::ids(&mut *tx, &owners, 1).await?.is_empty() {
-					return Err(Error::Conflict("Node purge found new files after its file step; close outstanding writers before recovery".into()));
+			.scoped_with(outside, &scope, async |tx| {
+				let mut snapshot =
+					AuthorizationBundle::lock_snapshot(&mut **tx, &deletion.tenant, true).await?;
+				nodes::lock_tenant(&mut **tx, &deletion.tenant).await?;
+				if progress::hold(&mut **tx, deletion).await?.as_deref() != Some(step.as_str()) {
+					return Err(Error::Conflict(
+						"Node purge step changed; reload its progress before retrying".into(),
+					));
 				}
-				rows::erase(&mut *tx, &owners).await?;
-				snapshot.bundle.subjects.retain(|_, s| {
-					s.kind == SubjectKind::User
-						|| s.node
-							.as_ref()
-							.is_none_or(|node| node.as_str() != deletion.node)
-				});
-				AuthorizationBundle::replace(
-					&mut *tx,
-					&deletion.tenant,
-					snapshot.revision,
-					serde_json::to_value(&snapshot.bundle)?,
-					"node-purge",
-					None,
-				)
-				.await?;
-				true
+				crate::transactions::gate::read_in(tx).await?;
+				let mut owners = owners(&deletion.tenant, &deletion.node, &snapshot);
+				roles::resolve(&mut **tx, &store.deployment, &mut owners).await?;
+				// Prospective policy and all cross-owner references are checked before the
+				// first file unlink, not merely when a later FK DELETE happens to fail.
+				preflight::check(&mut **tx, &owners, &snapshot).await?;
+				// Rows captures the response before computing dependencies. File preflight
+				// validates the same planned evidence/trust without writing a receipt.
+				let planned =
+					crate::apps::identity::repositories::peer_admission::terminal::purge_in(
+						&mut **tx,
+						&store.deployment,
+						owners.tenant,
+						owners.node,
+						step == PurgeStep::Rows,
+					)
+					.await?;
+				owners.retained_registrations =
+					crate::apps::identity::repositories::node_recovery::registration_sources_with_planned_in(
+						&mut **tx,
+						&store.deployment,
+						owners.tenant,
+						owners.node,
+						&planned,
+					)
+					.await?;
+				rows::validate(&mut **tx, &owners).await?;
+				let complete = match step {
+					PurgeStep::CapabilityObjects => { objects::erase(store, tx, &owners, &mut marked).await?
 			}
-			PurgeStep::Finish => {
-				progress::finish(&mut *tx, deletion).await?;
-				true
-			}
-		};
-		if step != PurgeStep::Finish {
-			if complete {
-				progress::advance(
-					&mut *tx,
-					deletion,
-					step.next().expect("a nonfinal step has a successor"),
-				)
-				.await?;
-			} else {
-				progress::renew(&mut *tx, deletion).await?;
-			}
-		}
-		tx.commit().await?;
+					PurgeStep::Rows => {
+						if !objects::ids(&mut **tx, &owners, 1).await?.is_empty() {
+							return Err(Error::Conflict("Node purge found new files after its file step; close outstanding writers before recovery".into()));
+						}
+						rows::erase(&mut **tx, &owners).await?;
+						snapshot.bundle.subjects.retain(|_, s| {
+							s.kind == SubjectKind::User
+								|| s.node
+									.as_ref()
+									.is_none_or(|node| node.as_str() != deletion.node)
+						});
+						AuthorizationBundle::replace(
+							&mut **tx,
+							&deletion.tenant,
+							snapshot.revision,
+							serde_json::to_value(&snapshot.bundle)?,
+							"node-purge",
+							None,
+						)
+						.await?;
+						true
+					}
+					PurgeStep::Finish => {
+						progress::finish(&mut **tx, deletion).await?;
+						true
+					}
+				};
+				if step != PurgeStep::Finish {
+					if complete {
+						progress::advance(
+							&mut **tx,
+							deletion,
+							step.next().expect("a nonfinal step has a successor"),
+						)
+						.await?;
+					} else {
+						progress::renew(&mut **tx, deletion).await?;
+					}
+				}
+				Ok(complete)
+			})
+			.await?;
 		if complete {
 			return Ok(());
 		}

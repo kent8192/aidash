@@ -18,8 +18,69 @@ mod memory {
 		mutation: aidash_domain::memory::Mutation,
 	) -> aidash_server::Result<Vec<aidash_domain::memory::Unit>> {
 		let mutation = super::fixture::with_provenance(store, mutation).await;
-		aidash_server::apps::knowledge::services::native_memory::mutate(store, actor, mutation)
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::apps::knowledge::services::native_memory::mutate(
+				outside, store, actor, mutation,
+			)
 			.await
+		}))
+		.await
+	}
+	pub async fn list(
+		store: &aidash_server::store::Store,
+		actor: &aidash_server::authorization::identity::Actor,
+		input: ReadBank,
+	) -> aidash_server::Result<Vec<aidash_domain::memory::Unit>> {
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::apps::knowledge::services::native_memory::list(
+				outside, store, actor, input,
+			)
+			.await
+		}))
+		.await
+	}
+	pub async fn create_participant(
+		store: &aidash_server::store::Store,
+		actor: &aidash_server::authorization::identity::Actor,
+		thread: uuid::Uuid,
+		input: CreateParticipant,
+	) -> aidash_server::Result<Participant> {
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::apps::knowledge::services::native_memory::create_participant(
+				outside, store, actor, thread, input,
+			)
+			.await
+		}))
+		.await
+	}
+	pub async fn upgrade_participant(
+		store: &aidash_server::store::Store,
+		actor: &aidash_server::authorization::identity::Actor,
+		bank: aidash_domain::memory::Bank,
+		input: UpgradeParticipant,
+	) -> aidash_server::Result<Participant> {
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::apps::knowledge::services::native_memory::upgrade_participant(
+				outside, store, actor, bank, input,
+			)
+			.await
+		}))
+		.await
+	}
+	pub async fn assign_participant(
+		store: &aidash_server::store::Store,
+		actor: &aidash_server::authorization::identity::Actor,
+		thread: uuid::Uuid,
+		task: uuid::Uuid,
+		input: AssignmentChange,
+	) -> aidash_server::Result<Option<AssignedParticipant>> {
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::apps::knowledge::services::native_memory::assign_participant(
+				outside, store, actor, thread, task, input,
+			)
+			.await
+		}))
+		.await
 	}
 }
 use reinhardt::ServerRouter as Router;
@@ -460,9 +521,17 @@ async fn unit_cas_receipts_participant_separation_and_derived_fences(
 	assert_eq!(visible[0].revision, 2);
 	assert_eq!(visible[0].id, id);
 	let entries =
-		aidash_server::semantic::service::entries(&store, &administrator(&store).await, thread)
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::semantic::service::entries(
+				outside,
+				&store,
+				&administrator(&store).await,
+				thread,
+			)
 			.await
-			.unwrap();
+		}))
+		.await
+		.unwrap();
 	let source = entries.iter().find(|entry| entry.id == id).unwrap();
 	assert_eq!(
 		source.source,
@@ -904,16 +973,15 @@ async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 		.await
 		.unwrap();
 	for id in ["m", "e", "a"] {
-		authorization
-			.set_catalog(
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| { authorization
+			.set_catalog(outside,
 				"acme",
 				&aidash_domain::nodes::NodeName::derived("acme"),
 				&reference(id),
 				0,
 				true,
 				"deployment_administrator",
-			)
-			.await
+			).await })).await
 			// The fixture Subject may have approved it already.
 			.ok();
 	}
@@ -1458,20 +1526,27 @@ async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 	.await
 	.unwrap();
 	assert_eq!(bound, participant.id);
-	let index = aidash_server::semantic::service::get_index(&f.store, &actor, thread)
+	let index =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::semantic::service::get_index(outside, &f.store, &actor, thread).await
+		}))
 		.await
 		.unwrap();
 	let configuration = serde_json::from_value(index.spec.clone()).unwrap();
-	aidash_server::semantic::service::configure(
-		&f.store,
-		&administrator(&f.store).await,
-		thread,
-		aidash_server::semantic::ConfigureIndex {
-			expected_revision: index.revision,
-			acknowledge_memory_embeddings: false,
-			spec: configuration,
-		},
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::semantic::service::configure(
+			outside,
+			&f.store,
+			&administrator(&f.store).await,
+			thread,
+			aidash_server::semantic::ConfigureIndex {
+				expected_revision: index.revision,
+				acknowledge_memory_embeddings: false,
+				spec: configuration,
+			},
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	// Built-in Memory has no embedding role of its own (memory_defaults), so
@@ -1524,16 +1599,15 @@ async fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results
 	let claimant = owner.clone();
 	authorization.replace("acme",1,serde_json::from_value(json!({"tenant":"acme","subjects":{"alice":{"kind":"user"},owner:{"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")}},"policies":[{"id":"learning","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]})).unwrap(),"deployment_administrator").await.unwrap();
 	for id in ["m", "e", "a"] {
-		authorization
-			.set_catalog(
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| { authorization
+			.set_catalog(outside,
 				"acme",
 				&aidash_domain::nodes::NodeName::derived("acme"),
 				&reference(id),
 				0,
 				true,
 				"deployment_administrator",
-			)
-			.await
+			).await })).await
 			// The fixture Subject may have approved it already.
 			.ok();
 	}
@@ -2474,16 +2548,15 @@ async fn memory_run(
 		.await
 		.unwrap();
 	for id in ["m", "e", "a"] {
-		authorization
-			.set_catalog(
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| { authorization
+			.set_catalog(outside,
 				"acme",
 				&aidash_domain::nodes::NodeName::derived("acme"),
 				&reference(id),
 				0,
 				true,
 				"deployment_administrator",
-			)
-			.await
+			).await })).await
 			// The fixture Subject may have approved it already.
 			.ok();
 	}

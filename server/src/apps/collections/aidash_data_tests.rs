@@ -1299,17 +1299,21 @@ async fn catalog_decisions_include_dependency_only_approvals_until_the_dependenc
 			"{before}"
 		);
 	}
-	auth.set_catalog(
-		tenant,
-		&NodeName::parse(&node).unwrap(),
-		&aidash_domain::registry::EntityRef {
-			id: "review-tool".into(),
-			version: "1.0.0".into(),
-		},
-		0,
-		true,
-		"deployment_administrator",
-	)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		auth.set_catalog(
+			outside,
+			tenant,
+			&NodeName::parse(&node).unwrap(),
+			&aidash_domain::registry::EntityRef {
+				id: "review-tool".into(),
+				version: "1.0.0".into(),
+			},
+			0,
+			true,
+			"deployment_administrator",
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	let after = env.graphql(&bob, query, json!({})).await;

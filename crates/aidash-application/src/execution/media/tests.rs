@@ -524,7 +524,11 @@ fn file_scope() -> FileScope {
 	}
 }
 async fn selected(scope: &mut FileScope, selections: &[ModelMedia]) -> Result<Vec<ContentPart>> {
-	super::selected(scope, MediaRequest::Selected(selections)).await
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::selected(outside, scope, MediaRequest::Selected(selections)).await,
+	))
+	.await
 }
 
 fn selection(scope: &FileScope, file_id: Uuid) -> ModelMedia {

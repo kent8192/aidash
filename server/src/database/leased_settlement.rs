@@ -6,7 +6,7 @@
 //!   can never authorize releasing or re-dispatching an attempt).
 //! - Explicit no-lease fast path for strictly local / no-I/O decisions.
 //! - Single absolute wall-clock deadline with per-lock `lock_timeout`
-//!   recomputation integrated with [`super::retry::transient_bounded`].
+//!   recomputation integrated with [`super::retry::Attempts`].
 //! - Durable unpaid-release reconciliation and Intervention escalation hooks.
 //! - Structured `metrics` and `tracing` telemetry.
 //!
@@ -19,7 +19,7 @@ use crate::{Error, Result};
 use aidash_application::repeats::{Repeats, Report};
 use reinhardt::db::backends::TransactionExecutor;
 use std::{
-	sync::{LazyLock, Mutex},
+	sync::{Arc, LazyLock, Mutex, OnceLock},
 	time::Duration,
 };
 use uuid::Uuid;
@@ -722,8 +722,52 @@ impl SettlementDeadline {
 	}
 }
 
+/// Starts the time of a settlement attempt that first needs work the short
+/// budget cannot cover, such as an authority check that asks another Node.
+/// From [`Self::start`] on, the attempt runs under the deadline, up to and
+/// including the COMMIT of a transaction that the preparation opened.
+#[derive(Clone, Debug)]
+pub(crate) struct SettlementClock {
+	policy: SettlementPolicy,
+	outer: Option<SettlementDeadline>,
+	started: Arc<OnceLock<SettlementDeadline>>,
+}
+
+impl SettlementClock {
+	fn new(policy: SettlementPolicy) -> Self {
+		Self {
+			policy,
+			outer: active(),
+			started: Arc::default(),
+		}
+	}
+
+	fn running(deadline: SettlementDeadline) -> Self {
+		Self {
+			policy: DEFAULT_POLICY,
+			outer: None,
+			started: Arc::new(OnceLock::from(deadline)),
+		}
+	}
+
+	pub(crate) fn start(&self) -> SettlementDeadline {
+		*self
+			.started
+			.get_or_init(|| SettlementDeadline::from_policy(self.policy).within(self.outer))
+	}
+
+	fn deadline(&self) -> Option<SettlementDeadline> {
+		self.started.get().copied().or(self.outer)
+	}
+
+	/// Run one attempt whose database work observes this clock once it runs.
+	pub(crate) async fn cover<T>(&self, attempt: impl Future<Output = Result<T>>) -> Result<T> {
+		ACTIVE.scope(self.clone(), Box::pin(attempt)).await
+	}
+}
+
 tokio::task_local! {
-	static ACTIVE: SettlementDeadline;
+	static ACTIVE: SettlementClock;
 }
 
 /// The deadline of the settlement attempt this task is running, if any. The
@@ -734,7 +778,12 @@ tokio::task_local! {
 /// that was sent has a limit of its own, and a COMMIT not answered within that has
 /// an unknown outcome (`08007`).
 pub(crate) fn active() -> Option<SettlementDeadline> {
-	ACTIVE.try_with(|deadline| *deadline).ok()
+	ACTIVE.try_with(SettlementClock::deadline).ok().flatten()
+}
+
+/// Run a child's part of a settlement attempt under the attempt's deadline.
+pub(super) async fn within<T>(deadline: SettlementDeadline, work: impl Future<Output = T>) -> T {
+	ACTIVE.scope(SettlementClock::running(deadline), work).await
 }
 
 /// Give a transaction that outlives its settlement attempt the lock waits of an
@@ -857,6 +906,52 @@ impl SettlementError {
 		}
 	}
 
+	/// Classify and record the error that ended a pass.
+	fn ended(
+		stage: &'static str,
+		started: tokio::time::Instant,
+		attempts: u32,
+		expired: bool,
+		error: Error,
+	) -> Self {
+		let elapsed = started.elapsed().as_secs_f64();
+		let outcome = classify_commit_outcome(&error);
+		match outcome {
+			CommitOutcome::UnknownLostReply | CommitOutcome::RollbackUnconfirmed => {
+				record_outcome(stage, "ambiguous_commit", elapsed);
+				tracing::warn!(
+					stage,
+					attempts,
+					commit_outcome = ?outcome,
+					%error,
+					"settlement halted on ambiguous commit outcome"
+				);
+				Self::AmbiguousCommit {
+					error,
+					outcome,
+					attempts,
+				}
+			}
+			CommitOutcome::ConfirmedRollback => {
+				let label = if expired {
+					"deadline_exceeded"
+				} else {
+					"retry_exhausted"
+				};
+				record_outcome(stage, label, elapsed);
+				Self::RetryExhausted {
+					error,
+					outcome,
+					attempts,
+				}
+			}
+			CommitOutcome::Failed => {
+				record_outcome(stage, "failed", elapsed);
+				Self::NonRetryable { error, attempts }
+			}
+		}
+	}
+
 	pub(crate) fn is_retry_exhausted(&self) -> bool {
 		matches!(self, Self::RetryExhausted { .. })
 	}
@@ -880,9 +975,112 @@ impl From<SettlementError> for Error {
 	}
 }
 
-/// Run a short settlement retry pass under one absolute wall-clock deadline,
-/// delegating backoff, jitter, and SQLSTATE preservation to
-/// [`super::retry::transient_bounded`].
+/// One short settlement retry pass under one absolute wall-clock deadline. It
+/// delegates backoff, jitter, and SQLSTATE preservation to
+/// [`super::retry::Attempts`]. [`retry_settlement`] and [`settle!`] drive it.
+pub(crate) struct Settling {
+	stage: &'static str,
+	policy: SettlementPolicy,
+	started: tokio::time::Instant,
+	passes: Option<super::retry::Attempts>,
+	attempts: u32,
+	deadline: Option<SettlementDeadline>,
+	refused: Option<&'static str>,
+}
+
+impl Settling {
+	pub(crate) fn new(stage: &'static str, policy: SettlementPolicy) -> Self {
+		Self {
+			stage,
+			policy,
+			started: tokio::time::Instant::now(),
+			passes: None,
+			attempts: 0,
+			deadline: None,
+			refused: None,
+		}
+	}
+
+	/// The clock of the next attempt, which already runs.
+	pub(crate) fn next(
+		&mut self,
+	) -> std::result::Result<(SettlementClock, SettlementDeadline), SettlementError> {
+		if self.passes.is_none() {
+			match super::retry::Attempts::begin(self.stage, self.policy.retry) {
+				Ok(passes) => self.passes = Some(passes),
+				Err(error) => return Err(self.ended(error)),
+			}
+		}
+		let passes = self.passes.as_mut().expect("the passes have begun");
+		self.attempts = self.attempts.saturating_add(1);
+		let deadline = SettlementDeadline::from_instant(
+			passes.next(),
+			self.policy.lock_reserve,
+			self.policy.max_lock_timeout,
+		)
+		.within(active());
+		self.deadline = Some(deadline);
+		// Only an attempt that follows a refusal is a retry.
+		if let Some(reason) = self.refused.take() {
+			record_retry(self.stage, reason);
+		}
+		Ok((SettlementClock::running(deadline), deadline))
+	}
+
+	/// Wait for the next attempt, or return the error that ends the pass.
+	pub(crate) async fn failed(&mut self, error: Error) -> Option<SettlementError> {
+		if super::retry::is_transient(&error) {
+			self.refused = Some(super::retry::transient_reason(&error));
+		}
+		let passes = self.passes.as_mut().expect("an attempt has run");
+		match passes.failed(error).await {
+			Ok(()) => None,
+			Err(error) => Some(self.ended(error)),
+		}
+	}
+
+	pub(crate) fn settled<T>(self, value: T) -> T {
+		record_outcome(self.stage, "settled", self.started.elapsed().as_secs_f64());
+		value
+	}
+
+	fn ended(&self, error: Error) -> SettlementError {
+		let expired = self.attempts == 0
+			|| self
+				.deadline
+				.is_some_and(|deadline| deadline.remaining().as_millis() == 0);
+		SettlementError::ended(self.stage, self.started, self.attempts, expired, error)
+	}
+}
+
+/// [`retry_settlement`] for an attempt that lends a value only one attempt may
+/// hold at a time, such as `&mut OutsideTx` (ADR 0234).
+macro_rules! settle {
+	($stage:expr, $policy:expr, |$deadline:pat_param| $attempt:expr $(,)?) => {{
+		let mut settling = $crate::database::leased_settlement::Settling::new($stage, $policy);
+		loop {
+			let (clock, deadline) = match settling.next() {
+				Ok(next) => next,
+				Err(error) => break Err(error),
+			};
+			let attempt = clock.cover(async {
+				let $deadline = deadline;
+				$attempt.await
+			});
+			match attempt.await {
+				Ok(value) => break Ok(settling.settled(value)),
+				Err(error) => {
+					if let Some(error) = settling.failed(error).await {
+						break Err(error);
+					}
+				}
+			}
+		}
+	}};
+}
+pub(crate) use settle;
+
+/// Run a short settlement retry pass ([`Settling`]).
 ///
 /// A lost commit reply (`08007`) and an unconfirmed rollback of the event
 /// publication stop immediately as [`SettlementError::AmbiguousCommit`]. A
@@ -897,149 +1095,124 @@ where
 	Attempt: FnMut(SettlementDeadline) -> Fut,
 	Fut: Future<Output = Result<T>>,
 {
-	let started = tokio::time::Instant::now();
-	let mut attempts = 0_u32;
-	let mut last_deadline: Option<tokio::time::Instant> = None;
-	let refused = std::sync::Mutex::new(None);
-	let refused = &refused;
-	let result = super::retry::transient_bounded(stage, policy.retry, |raw_deadline| {
-		attempts = attempts.saturating_add(1);
-		let deadline = SettlementDeadline::from_instant(
-			raw_deadline,
-			policy.lock_reserve,
-			policy.max_lock_timeout,
-		)
-		.within(active());
-		last_deadline = Some(deadline.deadline());
-		// Only an attempt that follows a refusal is a retry.
-		if let Some(reason) = take(refused) {
-			record_retry(stage, reason);
+	settle!(stage, policy, |deadline| attempt(deadline))
+}
+
+/// The attempts of [`settle_prepared!`].
+pub(crate) struct SettlingPrepared {
+	stage: &'static str,
+	policy: SettlementPolicy,
+	started: tokio::time::Instant,
+	pause: Duration,
+	attempts: u32,
+}
+
+impl SettlingPrepared {
+	pub(crate) fn new(stage: &'static str, policy: SettlementPolicy) -> Self {
+		Self {
+			stage,
+			policy,
+			started: tokio::time::Instant::now(),
+			pause: policy.retry.first,
+			attempts: 0,
 		}
-		let future = ACTIVE.scope(deadline, attempt(deadline));
-		async move {
-			let outcome = future.await;
-			if let Err(error) = &outcome
-				&& super::retry::is_transient(error)
-			{
-				*refused
-					.lock()
-					.unwrap_or_else(std::sync::PoisonError::into_inner) =
-					Some(super::retry::transient_reason(error));
-			}
-			outcome
+	}
+
+	pub(crate) fn next(&mut self) -> SettlementClock {
+		self.attempts = self.attempts.saturating_add(1);
+		SettlementClock::new(self.policy)
+	}
+
+	/// Wait for the next attempt, or return the error that ends the pass.
+	/// Only the time since `clock` was started counts against the budget.
+	pub(crate) async fn failed(
+		&mut self,
+		clock: &SettlementClock,
+		error: Error,
+	) -> Option<SettlementError> {
+		let budget = &mut self.policy.retry.budget;
+		*budget = match clock.started.get() {
+			Some(deadline) => deadline.remaining().min(*budget),
+			None => *budget,
+		};
+		// A preparation settles nothing, so its own outcome is never in doubt.
+		let ambiguous = clock.started.get().is_some()
+			&& classify_commit_outcome(&error) != CommitOutcome::ConfirmedRollback;
+		let last = !super::retry::is_transient(&error)
+			|| ambiguous
+			|| self.attempts as usize >= self.policy.retry.max_attempts;
+		if last || *budget <= self.pause {
+			let expired = !last;
+			return Some(SettlementError::ended(
+				self.stage,
+				self.started,
+				self.attempts,
+				expired,
+				error,
+			));
 		}
-	})
-	.await;
-	let elapsed = started.elapsed().as_secs_f64();
-	match result {
-		Ok(value) => {
-			record_outcome(stage, "settled", elapsed);
-			Ok(value)
-		}
-		Err(error) => {
-			let outcome = classify_commit_outcome(&error);
-			match outcome {
-				CommitOutcome::UnknownLostReply | CommitOutcome::RollbackUnconfirmed => {
-					record_outcome(stage, "ambiguous_commit", elapsed);
-					tracing::warn!(
-						stage,
-						attempts,
-						commit_outcome = ?outcome,
-						%error,
-						"settlement halted on ambiguous commit outcome"
-					);
-					Err(SettlementError::AmbiguousCommit {
-						error,
-						outcome,
-						attempts,
-					})
-				}
-				CommitOutcome::ConfirmedRollback => {
-					let deadline_hit = attempts == 0
-						|| last_deadline.is_some_and(|deadline| {
-							deadline
-								.saturating_duration_since(tokio::time::Instant::now())
-								.as_millis() == 0
-						});
-					let label = if deadline_hit {
-						"deadline_exceeded"
-					} else {
-						"retry_exhausted"
-					};
-					record_outcome(stage, label, elapsed);
-					Err(SettlementError::RetryExhausted {
-						error,
-						outcome,
-						attempts,
-					})
-				}
-				CommitOutcome::Failed => {
-					record_outcome(stage, "failed", elapsed);
-					Err(SettlementError::NonRetryable { error, attempts })
-				}
-			}
-		}
+		record_retry(self.stage, super::retry::transient_reason(&error));
+		tokio::time::sleep(self.pause).await;
+		*budget -= self.pause;
+		self.pause = self.pause.saturating_mul(2).min(self.policy.retry.cap);
+		None
+	}
+
+	pub(crate) fn settled<T>(self, value: T) -> T {
+		record_outcome(self.stage, "settled", self.started.elapsed().as_secs_f64());
+		value
 	}
 }
 
-/// [`retry_settlement`] for attempts that first need work the short budget
-/// cannot cover, such as an authority check that asks another Node. Each
-/// attempt prepares anew, and only the time after its preparation counts.
-pub(crate) async fn retry_prepared<T, Prepared, Prepare, PrepareFut, Attempt, Fut>(
-	stage: &'static str,
-	policy: SettlementPolicy,
-	mut prepare: Prepare,
-	mut attempt: Attempt,
-) -> std::result::Result<T, SettlementError>
-where
-	Prepare: FnMut() -> PrepareFut,
-	PrepareFut: Future<Output = Result<Prepared>>,
-	Attempt: FnMut(Prepared, SettlementDeadline) -> Fut,
-	Fut: Future<Output = Result<T>>,
-{
-	let mut once = policy;
-	once.retry.max_attempts = 1;
-	let mut pause = policy.retry.first;
-	let mut attempts = 0_u32;
-	loop {
-		attempts = attempts.saturating_add(1);
-		let (error, outcome) = match prepare().await {
-			Ok(prepared) => {
-				let mut prepared = Some(prepared);
-				let started = tokio::time::Instant::now();
-				let settled = retry_settlement(stage, once, |deadline| {
-					let prepared = prepared
-						.take()
-						.expect("a single attempt takes its preparation once");
-					attempt(prepared, deadline)
-				})
-				.await;
-				once.retry.budget = once.retry.budget.saturating_sub(started.elapsed());
-				match settled {
-					Err(SettlementError::RetryExhausted { error, outcome, .. }) => (error, outcome),
-					other => return other,
+/// [`settle!`] for attempts that first need work the short budget cannot cover,
+/// such as an authority check that asks another Node. Each attempt prepares
+/// anew and then starts its [`SettlementClock`].
+macro_rules! settle_prepared {
+	($stage:expr, $policy:expr, |$clock:pat_param| $attempt:expr $(,)?) => {{
+		let mut settling =
+			$crate::database::leased_settlement::SettlingPrepared::new($stage, $policy);
+		loop {
+			let clock = settling.next();
+			let attempt = clock.cover(async {
+				let $clock = clock.clone();
+				$attempt.await
+			});
+			match attempt.await {
+				Ok(value) => break Ok(settling.settled(value)),
+				Err(error) => {
+					if let Some(error) = settling.failed(&clock, error).await {
+						break Err(error);
+					}
 				}
 			}
-			Err(error) if super::retry::is_transient(&error) => {
-				(error, CommitOutcome::ConfirmedRollback)
-			}
-			Err(error) => return Err(SettlementError::NonRetryable { error, attempts }),
-		};
-		if attempts as usize >= policy.retry.max_attempts || once.retry.budget <= pause {
-			return Err(SettlementError::RetryExhausted {
-				error,
-				outcome,
-				attempts,
-			});
 		}
-		tokio::time::sleep(pause).await;
-		once.retry.budget -= pause;
-		pause = pause.saturating_mul(2).min(policy.retry.cap);
-	}
+	}};
 }
+pub(crate) use settle_prepared;
 
 /// How long an obtained result waits before it is saved again.
 const PERSIST_PAUSE: Duration = Duration::from_millis(250);
+
+/// [`persist_result`] for an attempt that lends a value only one attempt may
+/// hold at a time, such as `&mut OutsideTx` (ADR 0234).
+macro_rules! persist {
+	($stage:expr, $policy:expr, $window:expr, |$deadline:pat_param| $attempt:expr $(,)?) => {{
+		let until = tokio::time::Instant::now() + $window;
+		loop {
+			let saved =
+				$crate::database::leased_settlement::settle!($stage, $policy, |$deadline| $attempt);
+			match saved {
+				Ok(value) => break Ok(value),
+				Err(error) => {
+					if !$crate::database::leased_settlement::save_again(&error, until).await {
+						break Err(error.into_error());
+					}
+				}
+			}
+		}
+	}};
+}
+pub(crate) use persist;
 
 /// Save the result of finished external work, trying again until `window` has
 /// passed. The work behind the result is paid for and must not run a second
@@ -1055,18 +1228,18 @@ where
 	Attempt: FnMut(SettlementDeadline) -> Fut,
 	Fut: Future<Output = Result<T>>,
 {
-	let until = tokio::time::Instant::now() + window;
-	loop {
-		match retry_settlement(stage, policy, &mut attempt).await {
-			Ok(value) => return Ok(value),
-			Err(
-				SettlementError::RetryExhausted { .. } | SettlementError::AmbiguousCommit { .. },
-			) if tokio::time::Instant::now() + PERSIST_PAUSE < until => {
-				tokio::time::sleep(PERSIST_PAUSE).await;
-			}
-			Err(error) => return Err(error.into_error()),
-		}
+	persist!(stage, policy, window, |deadline| attempt(deadline))
+}
+
+/// Wait before an obtained result is saved again. `false` once `until` is near
+/// or the refusal is not one that waiting can fix.
+pub(crate) async fn save_again(error: &SettlementError, until: tokio::time::Instant) -> bool {
+	let again = !matches!(error, SettlementError::NonRetryable { .. })
+		&& tokio::time::Instant::now() + PERSIST_PAUSE < until;
+	if again {
+		tokio::time::sleep(PERSIST_PAUSE).await;
 	}
+	again
 }
 
 /// How often a holder returns to a release that contention deferred.
@@ -1094,13 +1267,6 @@ where
 		}
 		tokio::time::sleep(RECONCILE_PAUSE).await;
 	}
-}
-
-fn take(refused: &std::sync::Mutex<Option<&'static str>>) -> Option<&'static str> {
-	refused
-		.lock()
-		.unwrap_or_else(std::sync::PoisonError::into_inner)
-		.take()
 }
 
 /// Outcome returned by the workflow's fenced release transaction.

@@ -26,10 +26,7 @@ pub(crate) async fn run(
 			}
 			sweep_at = tokio::time::Instant::now() + Duration::from_secs(60);
 		}
-		tokio::select! {
-			_ = stopping.changed() => {},
-			_ = tokio::time::sleep(Duration::from_secs(2)) => {},
-		}
+		let _ = tokio::time::timeout(Duration::from_secs(2), stopping.changed()).await;
 	}
 	Ok(())
 }

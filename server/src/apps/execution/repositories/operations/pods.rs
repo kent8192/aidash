@@ -205,10 +205,21 @@ impl std::fmt::Debug for RunAuthority {
 
 impl RunAuthority {
 	pub(crate) fn of(access: &Access, run: &RunMetadata) -> Self {
+		Self::acting(&access.identity, &access.subjects, &access.node_id, run)
+	}
+
+	/// The authority of `identity` on Node `deployment`, for a caller whose
+	/// lease is released.
+	pub(crate) fn acting(
+		identity: &SubjectIdentity,
+		subjects: &[String],
+		deployment: &str,
+		run: &RunMetadata,
+	) -> Self {
 		Self {
-			identity: access.identity.clone(),
-			subjects: access.subjects.clone(),
-			deployment: access.node_id.clone(),
+			identity: identity.clone(),
+			subjects: subjects.to_vec(),
+			deployment: deployment.to_owned(),
 			run: run.clone(),
 			lease: None,
 		}
@@ -735,12 +746,16 @@ pub(crate) enum OutsideDone {
 }
 
 impl OutsideWork {
-	pub(crate) async fn run(self, store: &Store) -> NativeResult<OutsideDone> {
+	pub(crate) async fn run(
+		self,
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+	) -> NativeResult<OutsideDone> {
 		match self {
 			Self::Place(admitted) => {
 				Ok(OutsideDone::Placed(Box::new(admitted.place(store).await?)))
 			}
-			Self::Read(read) => Ok(OutsideDone::Read(Box::new(read.run(store).await?))),
+			Self::Read(read) => Ok(OutsideDone::Read(Box::new(read.run(outside, store).await?))),
 		}
 	}
 }
@@ -815,59 +830,69 @@ pub(crate) async fn browser_credential(
 
 /// Who has a Run's Task Pod placed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Placer {
+enum Placer {
 	/// The worker that leases the Run: each placement holds its lease.
 	Worker,
 	/// The server, for work that outlives the step that started it.
 	Server,
 }
 
+/// Attempts of a call whose authority transactions end before the work it
+/// hands back runs (ADR 0234, ADR 0255 §4). The caller writes the loop: each
+/// attempt is one transaction, given what [`Self::placed`] holds.
+#[derive(Default)]
+pub(crate) struct Rounds {
+	done: Option<OutsideDone>,
+	rounds: usize,
+}
+
+impl Rounds {
+	/// The most times one call runs work handed back to it.
+	const LIMIT: usize = 3;
+
+	/// What the work the last attempt handed back returned, for the next one.
+	pub(crate) fn placed(&self) -> Option<&OutsideDone> {
+		self.done.as_ref()
+	}
+
+	/// Take the result of an attempt whose transaction has ended. Work it
+	/// handed back runs here, under `outside`; any other result ends the loop.
+	pub(crate) async fn settle<T>(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+		attempt: NativeResult<T>,
+	) -> ControlFlow<NativeResult<T>> {
+		match attempt {
+			Err(NativeError::OutsideTransaction(work)) if self.rounds < Self::LIMIT => {
+				self.rounds += 1;
+				match work.into_work().run(outside, store).await {
+					Ok(done) => {
+						self.done = Some(done);
+						ControlFlow::Continue(())
+					}
+					Err(error) => ControlFlow::Break(Err(error)),
+				}
+			}
+			attempt => ControlFlow::Break(attempt),
+		}
+	}
+}
+
 /// The Pod a Run's tools reach, from the Scratch Space bound to the Run as it
 /// is now, placed if it has none. None when this Deployment has no Runner.
 ///
-/// Placement runs with no transaction open (ADR 0255 §4): phase 1 is checked
-/// under `access`, which is suspended while the Pod is placed and rejoined
-/// to check it again. An `access` that cannot release its transaction (one
-/// inherited under a lease that stays open, or one lent a caller's) returns
-/// [`NativeError::OutsideTransaction`] instead, for the transaction's owner
-/// to place the Pod and call [`context_under_lease`] with what it placed.
+/// Placement runs with no transaction open (ADR 0255 §4). Without `placed`
+/// this is phase 1, ending in [`NativeError::OutsideTransaction`] for the
+/// owner of `access` to place the Pod once its transaction has ended (see
+/// [`Rounds`]); with what that placed, phase 3.
 pub(crate) async fn tool_context(
 	store: &Store,
 	access: &mut Access,
 	run: &RunMetadata,
+	placed: Option<&OutsideDone>,
 ) -> Result<Option<PodContext>> {
-	tool_context_rejoining(
-		store,
-		access,
-		run,
-		Placer::Server,
-		async |access: &mut Access| access.rejoin(store).await.map_err(Into::into),
-	)
-	.await
-}
-
-/// [`tool_context`] for an authority that comes back from its suspension in
-/// its own way, as a worker's lease does.
-pub(crate) async fn tool_context_rejoining(
-	store: &Store,
-	access: &mut Access,
-	run: &RunMetadata,
-	placer: Placer,
-	rejoin: impl AsyncFnOnce(&mut Access) -> Result<()>,
-) -> Result<Option<PodContext>> {
-	let Some(mut admitted) = admit(store, access, run, space_refused).await? else {
-		return Ok(None);
-	};
-	if placer == Placer::Worker {
-		admitted = admitted.for_worker(access, run).await?;
-	}
-	if !access.owns_transaction() {
-		return Err(outside(OutsideWork::Place(Box::new(admitted))));
-	}
-	access.suspend().await?;
-	let placed = admitted.place(store).await;
-	rejoin(access).await?;
-	recheck_placed(store, access, run, &placed?).await.map(Some)
+	context_handed(store, access, run, Placer::Server, placed, space_refused).await
 }
 
 /// Phase 1 of [`tool_context`], for a caller that runs the phases itself.
@@ -893,10 +918,8 @@ pub(crate) async fn recheck_placed(
 	placed.recheck(access, &again).await
 }
 
-/// The Pod a Run's tools reach under an authority inherited from a lease
-/// that stays open. Without `placed` this is phase 1, ending in
-/// [`NativeError::OutsideTransaction`] for the lease's owner to place the
-/// Pod with its transaction released; with what that placed, phase 3.
+/// [`tool_context`] under an authority inherited from a worker's lease, whose
+/// owner releases the lease to place the Pod.
 pub(crate) async fn context_under_lease(
 	store: &Store,
 	access: &mut Access,
@@ -904,15 +927,27 @@ pub(crate) async fn context_under_lease(
 	placed: Option<&OutsideDone>,
 	denied: fn(Uuid, &'static str) -> Error,
 ) -> Result<Option<PodContext>> {
-	let Some(admitted) = admit(store, access, run, denied).await? else {
+	context_handed(store, access, run, Placer::Worker, placed, denied).await
+}
+
+async fn context_handed(
+	store: &Store,
+	access: &mut Access,
+	run: &RunMetadata,
+	placer: Placer,
+	placed: Option<&OutsideDone>,
+	denied: fn(Uuid, &'static str) -> Error,
+) -> Result<Option<PodContext>> {
+	let Some(mut admitted) = admit(store, access, run, denied).await? else {
 		return Ok(None);
 	};
-	match placed {
-		Some(OutsideDone::Placed(placed)) => placed.recheck(access, &admitted).await.map(Some),
-		Some(OutsideDone::Read(_)) | None => Err(outside(OutsideWork::Place(Box::new(
-			admitted.for_worker(access, run).await?,
-		)))),
+	if let Some(OutsideDone::Placed(placed)) = placed {
+		return placed.recheck(access, &admitted).await.map(Some);
 	}
+	if placer == Placer::Worker {
+		admitted = admitted.for_worker(access, run).await?;
+	}
+	Err(outside(OutsideWork::Place(Box::new(admitted))))
 }
 
 /// The Pod of a Task already placed, without placing one: a detached file
@@ -977,7 +1012,7 @@ pub(crate) async fn recheck_attachment_space(
 	// secret. Recheck the original credential against its durable Run and
 	// Space binding (#1466).
 	let token = pod.credential.as_ref().ok_or(Error::Forbidden)?;
-	let owner = egress_credentials::lookup(store, &token.0)
+	let owner = egress_credentials::lookup_in(&mut *access.tx, &token.0)
 		.await
 		.map_err(|error| match error {
 			NativeError::Unauthorized => Error::Forbidden,
@@ -1068,9 +1103,13 @@ pub(crate) async fn readable_space(
 /// Stop a Live preview, a Background process of its Run in the Execution Pod.
 /// Returns whether the Runner confirmed the stop; a failed stop request is an
 /// error so callers can tell it from an unconfirmed stop (#781).
-pub(crate) async fn stop_preview(store: &Store, preview: Uuid) -> NativeResult<bool> {
+pub(crate) async fn stop_preview(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	preview: Uuid,
+) -> NativeResult<bool> {
 	let runner = crate::bootstrap::operation_runner(store)?;
-	aidash_application::capabilities::pod::previews::stop(&runner, preview)
+	aidash_application::capabilities::pod::previews::stop(outside, &runner, preview)
 		.await
 		.map_err(NativeError::from)?;
 	Ok(true)
@@ -1238,12 +1277,16 @@ impl PodOperationRepository for Repository<'_> {
 		Ok(())
 	}
 
-	async fn context(&self, operation: &PodOperation) -> Result<PodContext> {
+	async fn context(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		operation: &PodOperation,
+	) -> Result<PodContext> {
 		if operation.state == "prepared"
 			&& (operation.result.get("placement_wait").is_some()
 				|| operation.result.get("placement_recheck").is_some())
 		{
-			self.resume_command(operation, None).await?;
+			self.resume_command(outside, operation, None).await?;
 		}
 		let policy = policy(self.store)?;
 		// A Thread never changes its Scratch Space (#697), and a deleted one
@@ -1252,29 +1295,31 @@ impl PodOperationRepository for Repository<'_> {
 			.as_str()
 			.and_then(|id| id.parse().ok())
 			.ok_or(NativeError::Forbidden)?;
-		let mut tx = self
+		let scope = TenancyScope::tenant(&operation.tenant)?;
+		let (task, space) = self
 			.store
 			.pool
-			.begin(&TenancyScope::tenant(&operation.tenant)?)
+			.scoped_with(outside, &scope, async |tx| {
+				if run_revoked(tx, &operation.tenant, operation.run_id).await? {
+					return Err(NativeError::Forbidden);
+				}
+				let task = crate::database::native::query_scalar::<Uuid>(
+					&Query::select()
+						.column("task_id")
+						.from("task_executions")
+						.and_where(Expr::col("tenant").eq(operation.tenant.clone()))
+						.and_where(Expr::col("id").eq(Expr::value(operation.run_id)))
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_optional(&mut **tx)
+				.await?
+				.ok_or(NativeError::Forbidden)?;
+				let space = scratch::hold_for_use(&mut **tx, &operation.tenant, space_id)
+					.await?
+					.ok_or_else(|| NativeError::NotFound("Scratch Space".into()))?;
+				Ok((task, space))
+			})
 			.await?;
-		if run_revoked(&mut *tx, &operation.tenant, operation.run_id).await? {
-			return Err(NativeError::Forbidden.into());
-		}
-		let task = crate::database::native::query_scalar::<Uuid>(
-			&Query::select()
-				.column("task_id")
-				.from("task_executions")
-				.and_where(Expr::col("tenant").eq(operation.tenant.clone()))
-				.and_where(Expr::col("id").eq(Expr::value(operation.run_id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(&mut *tx)
-		.await?
-		.ok_or(NativeError::Forbidden)?;
-		let space = scratch::hold_for_use(&mut *tx, &operation.tenant, space_id)
-			.await?
-			.ok_or_else(|| NativeError::NotFound("Scratch Space".into()))?;
-		tx.commit().await?;
 		let defer_for_storage = !operation.run_finished
 			&& !operation.run_cancelled
 			&& !operation.admission_disabled
@@ -1285,7 +1330,7 @@ impl PodOperationRepository for Repository<'_> {
 		}
 		if operation.state == "prepared" {
 			// This background attempt has released its read transaction.
-			task_pods::cluster::largest_free_bytes(self.store).await;
+			task_pods::cluster::largest_free_bytes(outside, self.store).await;
 		}
 		let authority = if operation.state == "prepared" {
 			Some(self.saved_authority(operation).await?)
@@ -1307,10 +1352,12 @@ impl PodOperationRepository for Repository<'_> {
 
 	async fn background_after_context_lost(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		operation: &PodOperation,
 	) -> Result<Option<CommandResult>> {
 		let runner = crate::bootstrap::operation_runner(self.store)?;
-		match runner.result(&operation.id.to_string()).await {
+		let op_id = operation.id.to_string();
+		match runner.result(outside, &op_id).await {
 			Ok(reply) => Ok(Some(reply)),
 			Err(ExecutionPodError::Remote {
 				code: ExecutionPodErrorCode::CommandNotFound,
@@ -1322,6 +1369,7 @@ impl PodOperationRepository for Repository<'_> {
 
 	async fn save_attempt(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		operation: &PodOperation,
 		state: &str,
 		result: &Value,
@@ -1332,7 +1380,7 @@ impl PodOperationRepository for Repository<'_> {
 				// Ensure and Running observations happen outside Access. Repeat
 				// the proof through publication of the exact send intent.
 				let saved = self
-					.resume_command(operation, Some((result, ticket)))
+					.resume_command(outside, operation, Some((result, ticket)))
 					.await?;
 				if saved && let Some(wait) = &wait {
 					placement::recovered(wait);
@@ -1341,6 +1389,7 @@ impl PodOperationRepository for Repository<'_> {
 			}
 		}
 		self.save_pod(
+			outside,
 			operation.id,
 			&operation.state,
 			state,
@@ -1350,8 +1399,16 @@ impl PodOperationRepository for Repository<'_> {
 		.await
 	}
 
-	async fn save(&self, id: Uuid, expected: &str, state: &str, result: &Value) -> Result<bool> {
-		self.save_pod(id, expected, state, result, None).await
+	async fn save(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+		expected: &str,
+		state: &str,
+		result: &Value,
+	) -> Result<bool> {
+		self.save_pod(outside, id, expected, state, result, None)
+			.await
 	}
 }
 
@@ -1386,6 +1443,7 @@ impl Repository<'_> {
 	/// the current Space membership. No transaction spans placement or ensure.
 	async fn resume_command(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		op: &PodOperation,
 		intent: Option<(&Value, Uuid)>,
 	) -> NativeResult<bool> {
@@ -1407,8 +1465,7 @@ impl Repository<'_> {
 			tenant: snapshot.tenant,
 			subject: snapshot.principal,
 		};
-		let mut access = Access::begin(self.store, &identity).await?;
-		let checked = async {
+		Access::scoped(outside, self.store, &identity, async |access| {
 			access.subjects = serde_json::from_value(snapshot.subjects)?;
 			let mut check = access.rechecking(op.run_id);
 			let run = check.run_for_action(op.run_id).await?;
@@ -1484,193 +1541,201 @@ impl Repository<'_> {
 			.execute(&mut **check.tx)
 			.await?;
 			Ok(changed.rows_affected() == 1)
-		}
-		.await;
-		access.finish(checked).await
+		})
+		.await
 	}
 
 	async fn save_pod(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		id: Uuid,
 		expected: &str,
 		state: &str,
 		result: &Value,
 		observed: Option<&PodOperation>,
 	) -> Result<bool> {
-		let mut tx = self.store.pool.begin(&MAINTENANCE).await?;
-		// Concurrent submit/reconcile workers may observe the same queued command.
-		// Keep the first refusal and emit one observation on the first actual receipt.
-		if let Some(op) = observed
-			&& state == "submitted"
-			&& !active_command_run(tx.as_mut(), op).await?
-		{
-			tx.rollback().await?;
-			return Ok(false);
-		}
-		let mut prior_query = Query::select();
-		prior_query
-			.column(Alias::new("result"))
-			.from(Alias::new("core_operations"))
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.and_where(Expr::col("state").eq(expected.to_owned()))
-			.and_where(Expr::cust(POD_ROWS));
-		// An empty `Condition::all()` renders as `AND  AND` (#1821), so the
-		// identity is added only when a caller attests to one.
-		if let Some(op) = observed {
-			prior_query.cond_where(placement::command_identity(op));
-		}
-		let prior: Option<Value> = lock_order::scalar_optional(
-			&mut *tx,
-			LockResource::CoreOperations,
-			vec![LockKey::Uuid(id)],
-			LockMode::NoKeyUpdate,
-			None,
-			prior_query,
-		)
-		.await?;
-		let Some(prior) = prior else {
-			tx.commit().await?;
+		let outcome = self
+			.store
+			.pool
+			.scoped_with(outside, &MAINTENANCE, async |tx| {
+				// Concurrent submit/reconcile workers may observe the same queued command.
+				// Keep the first refusal and emit one observation on the first actual receipt.
+				if let Some(op) = observed
+					&& state == "submitted"
+					&& !active_command_run(tx.as_mut(), op).await?
+				{
+					return Ok(None);
+				}
+				let mut prior_query = Query::select();
+				prior_query
+					.column(Alias::new("result"))
+					.from(Alias::new("core_operations"))
+					.and_where(Expr::col("id").eq(Expr::value(id)))
+					.and_where(Expr::col("state").eq(expected.to_owned()))
+					.and_where(Expr::cust(POD_ROWS));
+				// An empty `Condition::all()` renders as `AND  AND` (#1821), so the
+				// identity is added only when a caller attests to one.
+				if let Some(op) = observed {
+					prior_query.cond_where(placement::command_identity(op));
+				}
+				let prior: Option<Value> = lock_order::scalar_optional(
+					&mut **tx,
+					LockResource::CoreOperations,
+					vec![LockKey::Uuid(id)],
+					LockMode::NoKeyUpdate,
+					None,
+					prior_query,
+				)
+				.await?;
+				let Some(prior) = prior else {
+					return Ok(None);
+				};
+				if state == "prepared" && prior["pod_status"].is_string() {
+					return Ok(None);
+				}
+				// A stale send must not restore `dispatch_pending`. A receipt is marked by
+				// `pod_status`. A send whose outcome is unknown clears the flag without a
+				// receipt, so the next pass polls before it sends again. Submission
+				// already sets `runner_acknowledged`, so the first queue refusal, written
+				// while the flag is still set, is kept.
+				if result["dispatch_pending"] == true
+					&& (prior["pod_status"].is_string()
+						|| (prior["dispatch_pending"] != true
+							&& prior["runner_acknowledged"] == true))
+				{
+					return Ok(None);
+				}
+				// A late refusal may update a pending dispatch. Once the durable
+				// pending flag has cleared, the same refusal cannot re-arm it.
+				if expected == "submitted"
+					&& result["dispatch_pending"] == true
+					&& prior["dispatch_pending"] != true
+				{
+					return Ok(None);
+				}
+				let mut result = result.clone();
+				let prior_wait = placement::command_wait(&prior)?;
+				let prior_ticket = placement::command_ticket(&prior, prior_wait.as_ref())?;
+				if prior_ticket.is_some() && observed.is_none() {
+					// The caller cannot attest to this generation or ticket.
+					return Ok(None);
+				}
+				if let Some(prior_ticket) = prior_ticket {
+					if let Some(ticket) = result.get("placement_wait")
+						&& ticket != &prior["placement_wait"]
+					{
+						return Ok(None);
+					}
+					crate::database::native::query(
+						&Query::select()
+							.expr(crate::database::scope::set_config(
+								"aidash.placement_ticket",
+								prior_ticket.to_string(),
+							))
+							.to_string(PostgresQueryBuilder),
+					)
+					.execute(&mut **tx)
+					.await?;
+					let fields = result.as_object_mut().ok_or_else(|| {
+						NativeError::Conflict("prepared command result must be an object".into())
+					})?;
+					fields.remove("placement_wait");
+					if state == "prepared" {
+						fields.insert(
+							"placement_recheck".into(),
+							Value::String(prior_ticket.to_string()),
+						);
+					} else {
+						fields.remove("placement_recheck");
+					}
+					if fields.get("waiting_reason").and_then(Value::as_str)
+						== Some(placement::REASON)
+					{
+						fields.remove("waiting_reason");
+					}
+				}
+				if state == "uncertain" && result["dispatch_pending"] == true {
+					// Losing the placement ends the original dispatch. Keep the intent
+					// through the receipt checks above, then retire its retry markers.
+					if prior["dispatch_pending"] != true
+						|| prior["execution_fence"] != result["execution_fence"]
+					{
+						return Ok(None);
+					}
+					let object = result
+						.as_object_mut()
+						.expect("dispatch intent is an object");
+					object.remove("dispatch_pending");
+					object.remove("pod_admission_pending");
+					object.remove("waiting_reason");
+					object.insert("effects_may_have_occurred".into(), Value::Bool(true));
+					object.insert("termination_confirmed".into(), Value::Bool(false));
+				} else if result["dispatch_pending"] == true && prior["runner_acknowledged"] == true
+				{
+					// The dispatch intent already exists. Update only pre-dispatch
+					// metadata while the row is still pending, preserving any receipt.
+					if expected != "submitted"
+						|| state != expected
+						|| prior["dispatch_pending"] != true
+					{
+						return Ok(None);
+					}
+					let proposed = result;
+					result = prior.clone();
+					for field in ["admission_wait_since", "pod_admission_pending"] {
+						if let Some(value) = proposed.get(field) {
+							result[field] = value.clone();
+						}
+					}
+				}
+				if let Some(since) = prior["admission_wait_since"].as_f64() {
+					result["admission_wait_since"] = serde_json::json!(since);
+				}
+				let admitted = matches!(
+					result["pod_status"].as_str(),
+					Some("queued" | "running" | "completed" | "timed_out" | "stopped")
+				) && !prior["pod_status"].is_string();
+				let seconds = admitted.then(|| {
+					result["admission_wait_since"]
+						.as_f64()
+						.map_or(0.0, |since| {
+							(chrono::Utc::now().timestamp_millis() as f64 / 1000.0 - since).max(0.0)
+						})
+				});
+				let run: Option<Uuid> = crate::database::native::query_scalar(
+					&Query::update()
+						.table(Alias::new("core_operations"))
+						.value(Alias::new("state"), state.to_owned())
+						.value(Alias::new("result"), result.clone())
+						.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
+						.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
+						.and_where(
+							Expr::col(Alias::new("state")).eq(Expr::value(expected.to_owned())),
+						)
+						.and_where(Expr::cust(POD_ROWS))
+						.returning([Alias::new("run_id")])
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_optional(&mut **tx)
+				.await?;
+				if let Some(run) = run
+					&& let Some(notice) = result.get("background_exit")
+				{
+					crate::apps::execution::models::RunInput::admit_background_exit(
+						&mut **tx,
+						self.store.deployment.as_ref(),
+						run,
+						id,
+						notice,
+					)
+					.await?;
+				}
+				Ok(Some((run, prior_wait, admitted, seconds, result)))
+			})
+			.await?;
+		let Some((run, prior_wait, admitted, seconds, result)) = outcome else {
 			return Ok(false);
 		};
-		if state == "prepared" && prior["pod_status"].is_string() {
-			tx.commit().await?;
-			return Ok(false);
-		}
-		// A stale send must not restore `dispatch_pending`. A receipt is marked by
-		// `pod_status`. A send whose outcome is unknown clears the flag without a
-		// receipt, so the next pass polls before it sends again. Submission
-		// already sets `runner_acknowledged`, so the first queue refusal, written
-		// while the flag is still set, is kept.
-		if result["dispatch_pending"] == true
-			&& (prior["pod_status"].is_string()
-				|| (prior["dispatch_pending"] != true && prior["runner_acknowledged"] == true))
-		{
-			tx.commit().await?;
-			return Ok(false);
-		}
-		// A late refusal may update a pending dispatch. Once the durable
-		// pending flag has cleared, the same refusal cannot re-arm it.
-		if expected == "submitted"
-			&& result["dispatch_pending"] == true
-			&& prior["dispatch_pending"] != true
-		{
-			tx.commit().await?;
-			return Ok(false);
-		}
-		let mut result = result.clone();
-		let prior_wait = placement::command_wait(&prior)?;
-		let prior_ticket = placement::command_ticket(&prior, prior_wait.as_ref())?;
-		if prior_ticket.is_some() && observed.is_none() {
-			// The caller cannot attest to this generation or ticket.
-			tx.rollback().await?;
-			return Ok(false);
-		}
-		if let Some(prior_ticket) = prior_ticket {
-			if let Some(ticket) = result.get("placement_wait")
-				&& ticket != &prior["placement_wait"]
-			{
-				tx.rollback().await?;
-				return Ok(false);
-			}
-			crate::database::native::query(
-				&Query::select()
-					.expr(crate::database::scope::set_config(
-						"aidash.placement_ticket",
-						prior_ticket.to_string(),
-					))
-					.to_string(PostgresQueryBuilder),
-			)
-			.execute(&mut *tx)
-			.await?;
-			let fields = result.as_object_mut().ok_or_else(|| {
-				NativeError::Conflict("prepared command result must be an object".into())
-			})?;
-			fields.remove("placement_wait");
-			if state == "prepared" {
-				fields.insert(
-					"placement_recheck".into(),
-					Value::String(prior_ticket.to_string()),
-				);
-			} else {
-				fields.remove("placement_recheck");
-			}
-			if fields.get("waiting_reason").and_then(Value::as_str) == Some(placement::REASON) {
-				fields.remove("waiting_reason");
-			}
-		}
-		if state == "uncertain" && result["dispatch_pending"] == true {
-			// Losing the placement ends the original dispatch. Keep the intent
-			// through the receipt checks above, then retire its retry markers.
-			if prior["dispatch_pending"] != true
-				|| prior["execution_fence"] != result["execution_fence"]
-			{
-				tx.commit().await?;
-				return Ok(false);
-			}
-			let object = result
-				.as_object_mut()
-				.expect("dispatch intent is an object");
-			object.remove("dispatch_pending");
-			object.remove("pod_admission_pending");
-			object.remove("waiting_reason");
-			object.insert("effects_may_have_occurred".into(), Value::Bool(true));
-			object.insert("termination_confirmed".into(), Value::Bool(false));
-		} else if result["dispatch_pending"] == true && prior["runner_acknowledged"] == true {
-			// The dispatch intent already exists. Update only pre-dispatch
-			// metadata while the row is still pending, preserving any receipt.
-			if expected != "submitted" || state != expected || prior["dispatch_pending"] != true {
-				tx.commit().await?;
-				return Ok(false);
-			}
-			let proposed = result;
-			result = prior.clone();
-			for field in ["admission_wait_since", "pod_admission_pending"] {
-				if let Some(value) = proposed.get(field) {
-					result[field] = value.clone();
-				}
-			}
-		}
-		if let Some(since) = prior["admission_wait_since"].as_f64() {
-			result["admission_wait_since"] = serde_json::json!(since);
-		}
-		let admitted = matches!(
-			result["pod_status"].as_str(),
-			Some("queued" | "running" | "completed" | "timed_out" | "stopped")
-		) && !prior["pod_status"].is_string();
-		let seconds = admitted.then(|| {
-			result["admission_wait_since"]
-				.as_f64()
-				.map_or(0.0, |since| {
-					(chrono::Utc::now().timestamp_millis() as f64 / 1000.0 - since).max(0.0)
-				})
-		});
-		let run: Option<Uuid> = crate::database::native::query_scalar(
-			&Query::update()
-				.table(Alias::new("core_operations"))
-				.value(Alias::new("state"), state.to_owned())
-				.value(Alias::new("result"), result.clone())
-				.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
-				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
-				.and_where(Expr::col(Alias::new("state")).eq(Expr::value(expected.to_owned())))
-				.and_where(Expr::cust(POD_ROWS))
-				.returning([Alias::new("run_id")])
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(&mut *tx)
-		.await?;
-		if let Some(run) = run
-			&& let Some(notice) = result.get("background_exit")
-		{
-			crate::apps::execution::models::RunInput::admit_background_exit(
-				&mut *tx,
-				self.store.deployment.as_ref(),
-				run,
-				id,
-				notice,
-			)
-			.await?;
-		}
-		tx.commit().await?;
 		if run.is_some()
 			&& let Some(wait) = &prior_wait
 		{
@@ -1682,24 +1747,28 @@ impl Repository<'_> {
 		if let Some(run_id) = run
 			&& admitted
 		{
-			let mut clear_tx = self.store.pool.begin(&MAINTENANCE).await?;
-			if let Some(task_id) = crate::database::native::query_scalar::<Uuid>(
-				&Query::select()
-					.column("task_id")
-					.from("task_executions")
-					.and_where(Expr::col("id").eq(Expr::value(run_id)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_optional(&mut *clear_tx)
-			.await?
-			{
-				crate::apps::execution::repositories::task_pods::waits::clear_placement_wait(
-					&mut clear_tx,
-					task_id,
-				)
+			self.store
+				.pool
+				.scoped_with(outside, &MAINTENANCE, async |clear_tx| {
+					if let Some(task_id) = crate::database::native::query_scalar::<Uuid>(
+						&Query::select()
+							.column("task_id")
+							.from("task_executions")
+							.and_where(Expr::col("id").eq(Expr::value(run_id)))
+							.to_string(PostgresQueryBuilder),
+					)
+					.scalar_optional(&mut **clear_tx)
+					.await?
+					{
+						crate::apps::execution::repositories::task_pods::waits::clear_placement_wait(
+									clear_tx,
+									task_id,
+								)
+								.await?;
+					}
+					Ok(())
+				})
 				.await?;
-				clear_tx.commit().await?;
-			}
 		}
 		if run.is_some()
 			&& let Some(seconds) = seconds

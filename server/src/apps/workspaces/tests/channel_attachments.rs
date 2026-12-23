@@ -933,13 +933,18 @@ async fn posted_images_enter_the_index_with_the_description_only_their_writer_ed
 	.authenticate(&alice)
 	.await
 	.unwrap();
-	let index = aidash_server::semantic::service::configure(
-		&app.runtime.store,
-		&actor,
-		thread.parse().unwrap(),
-		serde_json::from_value(json!({"expected_revision":0,"spec":spec})).unwrap(),
-	)
-	.await;
+	let index =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::semantic::service::configure(
+				outside,
+				&app.runtime.store,
+				&actor,
+				thread.parse().unwrap(),
+				serde_json::from_value(json!({"expected_revision":0,"spec":spec})).unwrap(),
+			)
+			.await
+		}))
+		.await;
 	assert!(index.is_ok(), "{index:?}");
 	let backfilled = image_entry(&app, early_id).await;
 	let (status, late) = upload_image(&app, &alice, &thread, None).await;
@@ -1139,12 +1144,16 @@ async fn a_posted_image_over_the_index_byte_limit_is_kept_without_being_embedded
 		"enabled":true,"auto_context":false,"max_sources":10,"max_results":5,
 		"max_result_tokens":128,"max_input_bytes":256,"max_image_bytes":1
 	});
-	aidash_server::semantic::service::configure(
-		&app.runtime.store,
-		&actor,
-		thread.parse().unwrap(),
-		serde_json::from_value(json!({"expected_revision":0,"spec":spec})).unwrap(),
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::semantic::service::configure(
+			outside,
+			&app.runtime.store,
+			&actor,
+			thread.parse().unwrap(),
+			serde_json::from_value(json!({"expected_revision":0,"spec":spec})).unwrap(),
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 

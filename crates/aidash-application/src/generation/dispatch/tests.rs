@@ -1,5 +1,5 @@
 use super::*;
-use crate::ports::generation::dispatch::{DispatchPreparation, DispatchVisibility};
+use crate::ports::generation::dispatch::DispatchVisibility;
 use aidash_domain::{
 	generation::remote::{Purpose, Usage},
 	registry::EntityRef,
@@ -147,35 +147,6 @@ impl Drop for Preparation {
 		);
 	}
 }
-#[async_trait]
-impl DispatchPreparation for Preparation {
-	async fn insert(&mut self, input: &Input, peer: &str, digest: &str) -> Result<()> {
-		point(&self.state, "insert").await?;
-		let mut existing = self
-			.state
-			.lock()
-			.unwrap()
-			.record
-			.clone()
-			.unwrap_or_else(|| record(input));
-		if self.state.lock().unwrap().record.is_none() {
-			existing.peer_node = peer.into();
-			existing.digest = digest.into();
-		}
-		self.staged = Some(existing);
-		Ok(())
-	}
-	async fn record(&mut self, _: Uuid) -> Result<Record> {
-		point(&self.state, "locked_record").await?;
-		Ok(self.staged.clone().unwrap())
-	}
-	async fn commit(mut self: Box<Self>) -> Result<()> {
-		point(&self.state, "commit").await?;
-		self.state.lock().unwrap().record = self.staged.take();
-		self.committed = true;
-		Ok(())
-	}
-}
 struct Visibility {
 	state: Arc<Mutex<State>>,
 }
@@ -211,14 +182,34 @@ impl GenerationDispatchRepository for Repository {
 	fn node_id(&self) -> &str {
 		"aidash://dispatch"
 	}
-	async fn begin_preparation(&self) -> Result<Box<dyn DispatchPreparation>> {
+	async fn prepare(&self, input: &Input, peer: &str, digest: &str) -> Result<()> {
 		point(&self.0, "begin_preparation").await?;
 		self.0.lock().unwrap().preparations += 1;
-		Ok(Box::new(Preparation {
+		let mut prep = Preparation {
 			state: self.0.clone(),
 			staged: None,
 			committed: false,
-		}))
+		};
+		point(&prep.state, "insert").await?;
+		let mut existing = prep
+			.state
+			.lock()
+			.unwrap()
+			.record
+			.clone()
+			.unwrap_or_else(|| record(input));
+		if prep.state.lock().unwrap().record.is_none() {
+			existing.peer_node = peer.into();
+			existing.digest = digest.into();
+		}
+		prep.staged = Some(existing);
+		point(&prep.state, "locked_record").await?;
+		let saved = prep.staged.clone().unwrap();
+		verify_prepared(&saved, input, peer, digest)?;
+		point(&prep.state, "commit").await?;
+		prep.state.lock().unwrap().record = prep.staged.take();
+		prep.committed = true;
+		Ok(())
 	}
 	async fn record(&self, _: Uuid) -> Result<Option<Record>> {
 		point(&self.0, "record").await?;

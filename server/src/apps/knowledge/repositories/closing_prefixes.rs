@@ -1,5 +1,5 @@
 //! Short-lived provider request capture for the last accepted inference.
-use crate::{Result, database::native, store::RunStore};
+use crate::{Error, Result, database::native, store::RunStore};
 use aidash_domain::{
 	Run,
 	memory::closing::WireRequest,
@@ -65,10 +65,18 @@ async fn opted_in(tx: &mut dyn TransactionExecutor, run: Uuid) -> Result<bool> {
 }
 
 pub(crate) async fn enabled(store: &RunStore, run: Uuid) -> Result<bool> {
-	let mut tx = store.store.pool.begin(&store.scope).await?;
-	let enabled = opted_in(&mut *tx, run).await?;
-	tx.commit().await?;
-	Ok(enabled)
+	let pool = store.store.pool.clone();
+	let scope = store.scope.clone();
+	let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+		Box::pin(async move {
+			pool.scoped_with(outside, &scope, async |tx| opted_in(&mut **tx, run).await)
+				.await
+		})
+	})
+	.await
+	.map_err(|error| Error::Conflict(error.to_string()))?;
+	output.apply_refusal_note();
+	output.value
 }
 
 pub(crate) async fn retain(
@@ -77,77 +85,89 @@ pub(crate) async fn retain(
 	attempt: InferenceAttemptId,
 	request: WireRequest,
 ) -> Result<()> {
-	let mut tx = store.store.pool.begin(&store.scope).await?;
-	if !opted_in(&mut *tx, run).await? {
-		return Ok(());
-	}
-	let Some(latest) = native::query(
-		&Query::select()
-			.columns(["id", "tenant", "first_seq"].map(Alias::new))
-			.from(Alias::new("inference_attempts"))
-			.and_where(Expr::col("run_id").eq(Expr::value(run)))
-			.and_where(Expr::col("outcome").eq("accepted"))
-			.order_by(Alias::new("first_seq"), Order::Desc)
-			.limit(1)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(&mut *tx)
-	.await?
-	else {
-		return Ok(());
-	};
-	if latest.try_get::<Uuid>("id")? != attempt.0 {
-		return Ok(());
-	}
-	let sequence: i64 = latest.try_get("first_seq")?;
-	let tenant: String = latest.try_get("tenant")?;
-	let request = serde_json::to_value(request)?;
-	let expires = Utc::now() + Duration::minutes(15);
-	native::query(
-		&Query::insert()
-			.into_table(Alias::new(TABLE))
-			.columns(
-				[
-					"run_id",
-					"tenant",
-					"attempt_id",
-					"attempt_sequence",
-					"request",
-					"expires_at",
-				]
-				.map(Alias::new),
-			)
-			.values_panic::<_, reinhardt::query::Value>([
-				run.into(),
-				tenant.into(),
-				attempt.0.into(),
-				sequence.into(),
-				request.clone().into(),
-				expires.into(),
-			])
-			.on_conflict(
-				OnConflict::column(Alias::new("run_id"))
-					.do_nothing()
-					.to_owned(),
-			)
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *tx)
-	.await?;
-	native::query(
-		&Query::update()
-			.table(Alias::new(TABLE))
-			.value(Alias::new("attempt_id"), attempt.0)
-			.value(Alias::new("attempt_sequence"), sequence)
-			.value(Alias::new("request"), request)
-			.value(Alias::new("expires_at"), expires)
-			.and_where(Expr::col("run_id").eq(Expr::value(run)))
-			.and_where(Expr::col("attempt_sequence").lt(sequence))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *tx)
-	.await?;
-	tx.commit().await
+	let pool = store.store.pool.clone();
+	let scope = store.scope.clone();
+	let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+		Box::pin(async move {
+			pool.scoped_with(outside, &scope, async |tx| {
+				if !opted_in(&mut **tx, run).await? {
+					return Ok(());
+				}
+				let Some(latest) = native::query(
+					&Query::select()
+						.columns(["id", "tenant", "first_seq"].map(Alias::new))
+						.from(Alias::new("inference_attempts"))
+						.and_where(Expr::col("run_id").eq(Expr::value(run)))
+						.and_where(Expr::col("outcome").eq("accepted"))
+						.order_by(Alias::new("first_seq"), Order::Desc)
+						.limit(1)
+						.to_string(PostgresQueryBuilder),
+				)
+				.fetch_optional(&mut **tx)
+				.await?
+				else {
+					return Ok(());
+				};
+				if latest.try_get::<Uuid>("id")? != attempt.0 {
+					return Ok(());
+				}
+				let sequence: i64 = latest.try_get("first_seq")?;
+				let tenant: String = latest.try_get("tenant")?;
+				let request = serde_json::to_value(request)?;
+				let expires = Utc::now() + Duration::minutes(15);
+				native::query(
+					&Query::insert()
+						.into_table(Alias::new(TABLE))
+						.columns(
+							[
+								"run_id",
+								"tenant",
+								"attempt_id",
+								"attempt_sequence",
+								"request",
+								"expires_at",
+							]
+							.map(Alias::new),
+						)
+						.values_panic::<_, reinhardt::query::Value>([
+							run.into(),
+							tenant.into(),
+							attempt.0.into(),
+							sequence.into(),
+							request.clone().into(),
+							expires.into(),
+						])
+						.on_conflict(
+							OnConflict::column(Alias::new("run_id"))
+								.do_nothing()
+								.to_owned(),
+						)
+						.to_string(PostgresQueryBuilder),
+				)
+				.execute(&mut **tx)
+				.await?;
+				native::query(
+					&Query::update()
+						.table(Alias::new(TABLE))
+						.value(Alias::new("attempt_id"), attempt.0)
+						.value(Alias::new("attempt_sequence"), sequence)
+						.value(Alias::new("request"), request)
+						.value(Alias::new("expires_at"), expires)
+						.and_where(Expr::col("run_id").eq(Expr::value(run)))
+						.and_where(Expr::col("attempt_sequence").lt(sequence))
+						.to_string(PostgresQueryBuilder),
+				)
+				.execute(&mut **tx)
+				.await?;
+				Ok(())
+			})
+			.await
+		})
+	})
+	.await
+	.map_err(|error| Error::Conflict(error.to_string()))?;
+	output.apply_refusal_note();
+	output.value
 }
 
 pub(crate) async fn load(

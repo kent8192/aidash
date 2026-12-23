@@ -49,21 +49,35 @@ pub(crate) async fn search(
 	admitted: Admitted,
 	operation: Operation,
 ) -> Result<Receipt> {
-	let node = &admitted.sender.to_string();
+	let node = admitted.sender.to_string();
 	// The remote grant this Home issued names the Tenant of the search.
 	let scope = f
 		.store
 		.remote_tenancy(operation.admission_id, operation.grant_id)
 		.await?;
+	let repo = crate::bootstrap::source_semantic_search_repository(&f, &admitted.receiver, scope);
 	// The search commits its description lease for the query embedding and
 	// reads its candidates again afterwards (ADR 0224).
-	aidash_application::authorization::source::search::search(
-		&crate::bootstrap::source_semantic_search_repository(&f, &admitted.receiver, scope),
-		node,
-		operation,
-	)
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async move |outside| search_boxed(outside, &repo, &node, operation).await,
+	))
 	.await
-	.map_err(Into::into)
+}
+
+/// Keep the concrete `Repository` borrow inside a `Send` future so
+/// `run_root`'s higher-ranked `OutsideTx` lifetime cannot leak into callers'
+/// `Send` proofs (`local::call`).
+fn search_boxed<'o>(
+	outside: &'o mut aidash_application::OutsideTx,
+	repo: &'o crate::apps::identity::repositories::remote_grants::search::Repository,
+	node: &'o str,
+	operation: Operation,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Receipt>> + Send + 'o>> {
+	Box::pin(async move {
+		aidash_application::authorization::source::search::search(outside, repo, node, operation)
+			.await
+			.map_err(Into::into)
+	})
 }
 
 impl Access {

@@ -6,7 +6,7 @@ use crate::{
 		AcceptedOperation, OperationAdmissionScope,
 		reconciliation::{
 			ExternalAgentPermission, Loaded, OperationReconciliationRepository,
-			OperationReconciliationScope, PermissionVerdict, SignInStart,
+			OperationReconciliationScope, PermissionVerdict, SignInStart, in_scope,
 		},
 		runner::RunnerTransport,
 	},
@@ -196,7 +196,8 @@ pub async fn admit<O: Send>(
 			kind: TOOL.into(),
 			epoch,
 			input: json!({"profile_id":profile, "job":job, "delegation":input, "materials":materials,
-				"credential_generation":credential_generation, "delegation_id":delegation_id.unwrap_or(id), "continuation_of":delegation.continue_from_exchange}),
+				"credential_generation":credential_generation,
+				"delegation_id":delegation_id.unwrap_or(id), "continuation_of":delegation.continue_from_exchange}),
 		})
 		.await?;
 	scope.result(&operation, 0).await
@@ -624,22 +625,27 @@ impl Reply {
 use crate::capabilities::reconciliation::state_matches;
 
 async fn still_active(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn OperationReconciliationRepository,
 	expected: &Snapshot,
 ) -> Result<bool> {
-	let mut scope = repository.begin(expected).await?;
-	let mut active = false;
-	let outcome = async {
-		if let Some((loaded, cancelling)) =
-			authorize_scope(&mut *scope, expected.id, expected.run_id).await?
-		{
-			active = state_matches(&loaded.operation, expected, cancelling, false);
-		}
-		Ok(())
-	}
-	.await;
-	scope.finish(outcome).await?;
-	Ok(active)
+	in_scope(repository, outside, expected, move |scope, _| {
+		Box::pin(async move {
+			if let Some((loaded, cancelling)) =
+				authorize_scope(scope, expected.id, expected.run_id).await?
+			{
+				Ok(state_matches(
+					&loaded.operation,
+					expected,
+					cancelling,
+					false,
+				))
+			} else {
+				Ok(false)
+			}
+		})
+	})
+	.await
 }
 
 pub(super) async fn authorize_scope(
@@ -722,127 +728,130 @@ enum ExternalAgentPlan {
 
 /// Ask for a job that may have been sent. When the Runner does not know it, a
 /// cancelled receipt keeps a request that is still on its way from starting it.
-async fn find_or_withdraw(runner: &dyn RunnerTransport, path: &str) -> Result<Value> {
-	let found = runner.request("GET", path, None).await?;
+async fn find_or_withdraw(
+	outside: &mut crate::OutsideTx,
+	runner: &dyn RunnerTransport,
+	path: &str,
+) -> Result<Value> {
+	let found = runner.request(outside, "GET", path, None).await?;
 	if found["status"] != "absent" {
 		return Ok(found);
 	}
 	runner
-		.request("POST", &format!("{path}/cancel"), None)
+		.request(outside, "POST", &format!("{path}/cancel"), None)
 		.await
 }
 
 pub(crate) async fn reconcile(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn OperationReconciliationRepository,
 	runner: &dyn RunnerTransport,
 	snapshot: &Snapshot,
 	id: Uuid,
 ) -> Result<()> {
-	let mut scope = repository.begin(snapshot).await?;
-	let mut plan = ExternalAgentPlan::Done;
-	let read_outcome = async {
-		let Some((loaded, cancelling)) = authorize_scope(&mut *scope, id, snapshot.run_id).await?
-		else {
-			return Ok(());
-		};
-		let run = loaded.run;
-		let mut operation = loaded.operation;
-		let before = operation.state.clone();
-		if operation.state == "prepared" {
-			if cancelling {
-				settled(&mut operation, "cancelled", true);
-				return persist(&mut *scope, &operation, &before).await;
-			}
-			plan = ExternalAgentPlan::Prepared {
-				expected: operation,
+	let plan = in_scope(repository, outside, snapshot, move |scope, _| {
+		Box::pin(async move {
+			let Some((loaded, cancelling)) = authorize_scope(scope, id, snapshot.run_id).await?
+			else {
+				return Ok(ExternalAgentPlan::Done);
 			};
-			return Ok(());
-		}
-		let login = (!operation.result["login"].is_null())
-			.then(|| serde_json::from_value::<login::Login>(operation.result["login"].clone()))
-			.transpose()?;
-		let login = match login {
-			// Nothing of this Operation runs on the Runner while it waits.
-			Some(login) if login.waiting => {
-				let saved = operation.result["login"].clone();
-				login.wait(&mut *scope, &mut operation, cancelling).await?;
-				if operation.result["login"] == saved {
-					return Ok(());
+			let run = loaded.run;
+			let mut operation = loaded.operation;
+			let before = operation.state.clone();
+			if operation.state == "prepared" {
+				if cancelling {
+					settled(&mut operation, "cancelled", true);
+					persist(scope, &operation, &before).await?;
+					return Ok(ExternalAgentPlan::Done);
 				}
-				return persist(&mut *scope, &operation, &before).await;
+				return Ok(ExternalAgentPlan::Prepared {
+					expected: operation,
+				});
 			}
-			login => login,
-		};
-		let declined = if let Some(login) = &login
-			&& !cancelling
-			&& let Some(request) = login.request
-		{
-			scope.external_agent_sign_in_declined(request).await?
-		} else {
-			false
-		};
-		let replay = if login.is_none() {
-			replay::load(&operation.result)?
-		} else {
-			None
-		};
-		let claude_api_key_gateway = api_key_gateway_active(&*scope, &operation);
-		let key_owner = gateway_key_owner(&operation.result);
-		let mut gateway = None;
-		let mut sent_without_key = false;
-		if let Some(recovery) = &replay {
-			if !recovery.submitted && !cancelling && claude_api_key_gateway {
-				match scope
-					.external_agent_claude_gateway(operation.id, key_owner)
-					.await
-				{
-					Ok(found) => gateway = found.map(|(gateway, _)| gateway),
-					Err(ref error) if is_secret_unavailable(error) => {}
-					Err(error) => return Err(error),
-				}
-				sent_without_key = gateway.is_none();
-			}
-		} else if login.is_none()
-			&& !cancelling
-			&& operation.result["dispatch_pending"] == true
-			&& claude_api_key_gateway
-		{
-			let found = match scope.external_agent_claude_gateway(id, key_owner).await {
-				Ok(found) => found,
-				Err(ref error) if is_secret_unavailable(error) => None,
-				Err(error) => return Err(error),
-			};
-			match found {
-				Some((found, owner)) => {
-					gateway = Some(found);
-					if key_owner.is_none() {
-						operation.result[GATEWAY_KEY_OWNER] = json!(owner);
-						persist(&mut *scope, &operation, &before).await?;
+			let login = (!operation.result["login"].is_null())
+				.then(|| serde_json::from_value::<login::Login>(operation.result["login"].clone()))
+				.transpose()?;
+			let login = match login {
+				// Nothing of this Operation runs on the Runner while it waits.
+				Some(login) if login.waiting => {
+					let saved = operation.result["login"].clone();
+					login.wait(scope, &mut operation, cancelling).await?;
+					if operation.result["login"] != saved {
+						persist(scope, &operation, &before).await?;
 					}
+					return Ok(ExternalAgentPlan::Done);
 				}
-				// A missing owner does not prove that nothing was sent.
-				None => sent_without_key = true,
+				login => login,
+			};
+			let declined = if let Some(login) = &login
+				&& !cancelling
+				&& let Some(request) = login.request
+			{
+				scope.external_agent_sign_in_declined(request).await?
+			} else {
+				false
+			};
+			let replay = if login.is_none() {
+				replay::load(&operation.result)?
+			} else {
+				None
+			};
+			let claude_api_key_gateway = api_key_gateway_active(&*scope, &operation);
+			let key_owner = gateway_key_owner(&operation.result);
+			let mut gateway = None;
+			let mut sent_without_key = false;
+			if let Some(recovery) = &replay {
+				if !recovery.submitted && !cancelling && claude_api_key_gateway {
+					match scope
+						.external_agent_claude_gateway(operation.id, key_owner)
+						.await
+					{
+						Ok(found) => gateway = found.map(|(gateway, _)| gateway),
+						Err(ref error) if is_secret_unavailable(error) => {}
+						Err(error) => return Err(error),
+					}
+					sent_without_key = gateway.is_none();
+				}
+			} else if login.is_none()
+				&& !cancelling
+				&& operation.result["dispatch_pending"] == true
+				&& claude_api_key_gateway
+			{
+				let found = match scope.external_agent_claude_gateway(id, key_owner).await {
+					Ok(found) => found,
+					Err(ref error) if is_secret_unavailable(error) => None,
+					Err(error) => return Err(error),
+				};
+				match found {
+					Some((found, owner)) => {
+						gateway = Some(found);
+						if key_owner.is_none() {
+							operation.result[GATEWAY_KEY_OWNER] = json!(owner);
+							persist(scope, &operation, &before).await?;
+						}
+					}
+					// A missing owner does not prove that nothing was sent.
+					None => sent_without_key = true,
+				}
 			}
-		}
-		plan = ExternalAgentPlan::Active {
-			permission_wait: scope.external_agent_permission_wait_seconds(),
-			expected: operation,
-			run_id: run.id,
-			cancelling,
-			declined,
-			claude_api_key_gateway,
-			gateway,
-			sent_without_key,
-		};
-		Ok(())
-	}
-	.await;
-	scope.finish(read_outcome).await?;
+			Ok(ExternalAgentPlan::Active {
+				permission_wait: scope.external_agent_permission_wait_seconds(),
+				expected: operation,
+				run_id: run.id,
+				cancelling,
+				declined,
+				claude_api_key_gateway,
+				gateway,
+				sent_without_key,
+			})
+		})
+	})
+	.await?;
 
 	match plan {
 		ExternalAgentPlan::Done => Ok(()),
 		ExternalAgentPlan::Prepared { expected } => {
-			let health = runner.request("GET", JOBS_PATH, None).await?;
+			let health = runner.request(outside, "GET", JOBS_PATH, None).await?;
 			if health["protocol"] != "aidash-external-agent-jobs/1" || health["verified"] != true {
 				return Err(Error::upstream(
 					crate::upstream::Service::Runner,
@@ -851,30 +860,31 @@ pub(crate) async fn reconcile(
 				));
 			}
 			let capabilities = RunnerCapabilities::from_value(&health["capabilities"]);
-			let identity = runner.request("GET", "/v1/health", None).await?;
+			let identity = runner.request(outside, "GET", "/v1/health", None).await?;
 			let runner_instance = instance(&identity)?.to_owned();
-			let mut scope = repository.begin(snapshot).await?;
-			let outcome = async {
-				let Some((loaded, current_cancelling)) =
-					authorize_scope(&mut *scope, id, snapshot.run_id).await?
-				else {
-					return Ok(());
-				};
-				let mut operation = loaded.operation;
-				if !state_matches(&operation, &expected, current_cancelling, false) {
-					return Ok(());
-				}
-				let before = operation.state.clone();
-				operation.runner_instance = Some(runner_instance);
-				operation.state = "submitted".into();
-				operation.result = json!({"dispatch_pending": true});
-				if let Some(capabilities) = capabilities {
-					operation.result["runner_capabilities"] = serde_json::to_value(capabilities)?;
-				}
-				persist(&mut *scope, &operation, &before).await
-			}
-			.await;
-			scope.finish(outcome).await
+			in_scope(repository, outside, snapshot, move |scope, _| {
+				Box::pin(async move {
+					let Some((loaded, current_cancelling)) =
+						authorize_scope(scope, id, snapshot.run_id).await?
+					else {
+						return Ok(());
+					};
+					let mut operation = loaded.operation;
+					if !state_matches(&operation, &expected, current_cancelling, false) {
+						return Ok(());
+					}
+					let before = operation.state.clone();
+					operation.runner_instance = Some(runner_instance);
+					operation.state = "submitted".into();
+					operation.result = json!({"dispatch_pending": true});
+					if let Some(capabilities) = capabilities {
+						operation.result["runner_capabilities"] =
+							serde_json::to_value(capabilities)?;
+					}
+					persist(scope, &operation, &before).await
+				})
+			})
+			.await
 		}
 		ExternalAgentPlan::Active {
 			expected,
@@ -886,33 +896,35 @@ pub(crate) async fn reconcile(
 			gateway,
 			sent_without_key,
 		} => {
-			let health = runner.request("GET", "/v1/health", None).await?;
+			let health = runner.request(outside, "GET", "/v1/health", None).await?;
 			if expected.runner_instance.as_deref() != Some(instance(&health)?) {
-				let mut scope = repository.begin(snapshot).await?;
-				let outcome = async {
-					let Some((loaded, current_cancelling)) =
-						authorize_scope(&mut *scope, id, snapshot.run_id).await?
-					else {
-						return Ok(());
-					};
-					let mut operation = loaded.operation;
-					if !state_matches(&operation, &expected, current_cancelling, cancelling) {
-						return Ok(());
-					}
-					let before = operation.state.clone();
-					if !operation.result["login"].is_null() {
-						serde_json::from_value::<login::Login>(operation.result["login"].clone())?
+				return in_scope(repository, outside, snapshot, move |scope, _| {
+					Box::pin(async move {
+						let Some((loaded, current_cancelling)) =
+							authorize_scope(scope, id, snapshot.run_id).await?
+						else {
+							return Ok(());
+						};
+						let mut operation = loaded.operation;
+						if !state_matches(&operation, &expected, current_cancelling, cancelling) {
+							return Ok(());
+						}
+						let before = operation.state.clone();
+						if !operation.result["login"].is_null() {
+							serde_json::from_value::<login::Login>(
+								operation.result["login"].clone(),
+							)?
 							.abandon(&mut *scope, &mut operation)
 							.await?;
-					} else if !replay::abandoned(&mut operation) {
-						settled(&mut operation, "uncertain", false);
-					}
-					persist(&mut *scope, &operation, &before).await
-				}
+						} else if !replay::abandoned(&mut operation) {
+							settled(&mut operation, "uncertain", false);
+						}
+						persist(scope, &operation, &before).await
+					})
+				})
 				.await;
-				return scope.finish(outcome).await;
 			}
-			if !cancelling && !still_active(repository, &expected).await? {
+			if !cancelling && !still_active(outside, repository, &expected).await? {
 				return Ok(());
 			}
 			if !expected.result["login"].is_null() {
@@ -920,13 +932,14 @@ pub(crate) async fn reconcile(
 					serde_json::from_value::<login::Login>(expected.result["login"].clone())?;
 				return login
 					.drive(
-						repository, runner, snapshot, &expected, cancelling, declined,
+						outside, repository, runner, snapshot, &expected, cancelling, declined,
 					)
 					.await;
 			}
 			if let Some(recovery) = replay::load(&expected.result)? {
 				return recovery
 					.drive(
+						outside,
 						repository,
 						runner,
 						snapshot,
@@ -940,10 +953,10 @@ pub(crate) async fn reconcile(
 			let path = format!("{JOBS_PATH}/{id}");
 			let observed = if cancelling {
 				runner
-					.request("POST", &format!("{path}/cancel"), None)
+					.request(outside, "POST", &format!("{path}/cancel"), None)
 					.await?
 			} else if sent_without_key {
-				find_or_withdraw(runner, &path).await?
+				find_or_withdraw(outside, runner, &path).await?
 			} else if expected.result["dispatch_pending"] == true {
 				let materials: Vec<ResolvedMaterial> = if expected.input["materials"].is_null() {
 					vec![]
@@ -981,9 +994,11 @@ pub(crate) async fn reconcile(
 					body["files"] =
 						json!(materials.iter().map(|item| &item.file).collect::<Vec<_>>());
 				}
-				runner.request("POST", JOBS_PATH, Some(&body)).await?
+				runner
+					.request(outside, "POST", JOBS_PATH, Some(&body))
+					.await?
 			} else {
-				runner.request("GET", &path, None).await?
+				runner.request(outside, "GET", &path, None).await?
 			};
 			let observation = verify_observation(id, observed)?;
 
@@ -994,25 +1009,27 @@ pub(crate) async fn reconcile(
 
 			match observation.state {
 				State::AwaitingFiles => {
-					if cancelling || !still_active(repository, &expected).await? {
+					if cancelling || !still_active(outside, repository, &expected).await? {
 						return Ok(());
 					}
 					let materials = serde_json::from_value::<Vec<ResolvedMaterial>>(
 						expected.input["materials"].clone(),
 					)?;
-					match files::upload(repository, runner, snapshot, &path, &materials).await {
+					match files::upload(outside, repository, runner, snapshot, &path, &materials)
+						.await
+					{
 						Ok(()) => {
-							if !still_active(repository, &expected).await? {
+							if !still_active(outside, repository, &expected).await? {
 								return Ok(());
 							}
 							runner
-								.request("POST", &format!("{path}/start"), None)
+								.request(outside, "POST", &format!("{path}/start"), None)
 								.await?;
 							staging_outcome = Some(StagingOutcome::Started);
 						}
 						Err(Error::Conflict(message)) if message == "FILE_CHANGED" => {
 							runner
-								.request("POST", &format!("{path}/cancel"), None)
+								.request(outside, "POST", &format!("{path}/cancel"), None)
 								.await?;
 							staging_outcome = Some(StagingOutcome::FileChanged);
 						}
@@ -1021,12 +1038,13 @@ pub(crate) async fn reconcile(
 				}
 				State::Completed => {
 					if !observation.artifacts.is_empty() && !cancelling {
-						if !still_active(repository, &expected).await? {
+						if !still_active(outside, repository, &expected).await? {
 							return Ok(());
 						}
 						artifacts_outcome = Some(
 							repository
 								.retain_external_artifacts(
+									outside,
 									snapshot,
 									runner,
 									id,
@@ -1043,7 +1061,8 @@ pub(crate) async fn reconcile(
 							&& !claude_api_key_gateway
 							&& !cancelling
 						{
-							let jobs_health = runner.request("GET", JOBS_PATH, None).await?;
+							let jobs_health =
+								runner.request(outside, "GET", JOBS_PATH, None).await?;
 							sign_in_allowed = jobs_health["sign_in"] == true;
 							refreshed_capabilities =
 								RunnerCapabilities::from_value(&jobs_health["capabilities"]);
@@ -1053,6 +1072,7 @@ pub(crate) async fn reconcile(
 				State::Accepted | State::Starting | State::Dispatching | State::Retiring => {
 					if !cancelling && !observation.permissions.is_empty() {
 						answer_permissions(
+							outside,
 							repository,
 							runner,
 							snapshot,
@@ -1067,237 +1087,246 @@ pub(crate) async fn reconcile(
 				State::Cancelled | State::Failed | State::Uncertain | State::Absent => {}
 			}
 
-			let mut scope = repository.begin(snapshot).await?;
-			let outcome = async {
-				let Some((loaded, current_cancelling)) =
-					authorize_scope(&mut *scope, id, snapshot.run_id).await?
-				else {
-					return Ok(());
-				};
-				let mut operation = loaded.operation;
-				if !state_matches(&operation, &expected, current_cancelling, cancelling) {
-					return Ok(());
-				}
-				let before = operation.state.clone();
-				let key_owner = operation.result[GATEWAY_KEY_OWNER].clone();
-				let ended = observation.state.settled().then(|| {
-					[
-						("artifacts_state", json!(observation.artifacts_state)),
-						("exit_code", json!(observation.exit_code)),
-					]
-				});
-				match observation.state {
-					State::AwaitingFiles => match staging_outcome.expect("staging outcome") {
-						StagingOutcome::Started => {
-							operation.state = "running".into();
-							let mut next = json!({});
-							if !operation.result["runner_capabilities"].is_null() {
-								next["runner_capabilities"] =
-									operation.result["runner_capabilities"].clone();
-							}
-							operation.result = next;
-						}
-						StagingOutcome::FileChanged => {
-							settled(&mut operation, "failed", true);
-							operation.result["error"] = json!("FILE_CHANGED");
-						}
-					},
-					State::Completed => {
-						let reply = observation.reply.ok_or_else(|| {
-							Error::upstream(
-								crate::upstream::Service::Runner,
-								"read External Agent reply",
-								"missing ACP reply",
-							)
-						})?;
-						let prior_capabilities = RunnerCapabilities::from_value(
-							&operation.result["runner_capabilities"],
-						);
-						let mut result = reply.result(&operation);
-						if let Some(mode) = observation.effective_profile_mode {
-							result["effective_profile_mode"] = json!(mode);
-						}
-						if let Some(generation) = observation.credential_generation {
-							result["credential_generation"] = json!(generation);
-						}
-						if let Some(retained) = artifacts_outcome {
-							match retained {
-								Ok(artifacts) => result["artifacts"] = artifacts,
-								Err(Error::Invalid(message)) => {
-									result["artifacts_error"] = json!(message)
-								}
-								Err(Error::Conflict(message)) if message == "OBJECT_INTEGRITY" => {
-									result["artifacts_error"] =
-										json!("External Agent artifact integrity check failed");
-								}
-								Err(error) => return Err(error),
-							}
-						}
-						if let Some(error) = observation.artifacts_error {
-							result["artifacts_error"] = json!(error);
-						}
-						if !reply.records.is_empty() {
-							scope
-								.record_external_agent_history(run_id, id, reply.records)
-								.await?;
-						}
-						let active_capabilities = refreshed_capabilities.or(prior_capabilities);
-						let disconnected =
-							matches!(reply.reason.as_deref(), Some("disconnected" | "timed_out"));
-						let recovering = !cancelling
-							&& disconnected && result["status"] == "uncertain"
-							&& replay::start(
-								&mut result,
-								reply.session.as_deref(),
-								active_capabilities.clone(),
-							)?;
-						let claude_api_key_gateway = api_key_gateway_active(&*scope, &operation);
-						// Another job may have signed in since this one started. Its
-						// failure says nothing about the current credentials.
-						let signed_in_since = if result["status"] == "authentication_required"
-							&& !claude_api_key_gateway
-							&& let Some(started_with) = observation
-								.credential_generation
-								.or_else(|| operation.input["credential_generation"].as_u64())
-						{
-							let harness = serde_json::from_value::<Harness>(
-								operation.input["job"]["harness"].clone(),
-							)?;
-							started_with
-								< scope.external_agent_credential_generation(harness).await?
-						} else {
-							false
-						};
-						// A queued prompt may have had effects whatever stopped it, so the
-						// reason stays in the result and the state asks for reconciliation.
-						let unresolved = if reply.prompt_queued {
-							"uncertain"
-						} else {
-							"failed"
-						};
-						operation.state = match result["status"].as_str() {
-							Some("authentication_required") if claude_api_key_gateway => {
-								// A job that was sent with a key had that key refused.
-								let missing = !reply.prompt_queued && key_owner.is_null();
-								result["status"] = json!(if missing {
-									"anthropic_api_key_required"
-								} else {
-									"anthropic_api_key_rejected"
-								});
-								result["message"] = json!(if missing {
-									api_key_missing()
-								} else {
-									api_key_rejected(&operation)
-								});
-								unresolved
-							}
-							Some("api_key_rejected") if claude_api_key_gateway => {
-								result["status"] = json!("anthropic_api_key_rejected");
-								result["message"] = json!(api_key_rejected(&operation));
-								unresolved
-							}
-							Some("authentication_required") if signed_in_since => {
-								signed_in_again(&mut result, reply.prompt_queued);
-								unresolved
-							}
-							Some("authentication_required") if !cancelling && sign_in_allowed => {
-								let harness = serde_json::from_value::<Harness>(
-									operation.input["job"]["harness"].clone(),
-								)?;
-								let started_with = match observation
-									.credential_generation
-									.or_else(|| operation.input["credential_generation"].as_u64())
-								{
-									Some(generation) => generation,
-									None => {
-										scope.external_agent_credential_generation(harness).await?
-									}
-								};
-								let login = login::Login::new(active_capabilities);
-								let delegated = scope.external_agent_authorization_basis().await?
-									== ExternalAgentAuthorizationBasis::ToolDelegation;
-								match scope
-									.external_agent_begin_sign_in(
-										login.job_id,
-										harness,
-										started_with,
-									)
-									.await?
-								{
-									SignInStart::Own => {
-										result["login"] = serde_json::to_value(login)?;
-										"running"
-									}
-									SignInStart::Renewed => {
-										signed_in_again(&mut result, reply.prompt_queued);
-										unresolved
-									}
-									SignInStart::Busy if delegated => {
-										result["login"] = serde_json::to_value(login::Login {
-											waiting: true,
-											..login
-										})?;
-										"running"
-									}
-									// A seat's Run waits for the hold itself. It subscribes in
-									// the commit that learns of the other sign-in, so an answer
-									// to that sign-in cannot fall in between.
-									SignInStart::Busy => {
-										scope
-											.external_agent_join_sign_in(
-												operation.id,
-												harness,
-												started_with,
-											)
-											.await?;
-										result["sign_in_pending"] = json!(true);
-										result["message"] = json!(
-											"Another task is already asking for this sign-in. Try again after it completes."
-										);
-										unresolved
-									}
-								}
-							}
-							Some(
-								"authentication_required"
-								| "allowance_exhausted"
-								| "rate_limited"
-								| "api_key_rejected",
-							) => unresolved,
-							Some("uncertain") if recovering => "running",
-							Some(status) => status,
-							None => "failed",
-						}
-						.into();
-						operation.result = result;
+			in_scope(repository, outside, snapshot, move |scope, _| {
+				Box::pin(async move {
+					let Some((loaded, current_cancelling)) =
+						authorize_scope(scope, id, snapshot.run_id).await?
+					else {
+						return Ok(());
+					};
+					let mut operation = loaded.operation;
+					if !state_matches(&operation, &expected, current_cancelling, cancelling) {
+						return Ok(());
 					}
-					State::Cancelled if sent_without_key && !cancelling => {
-						api_key_required(&mut operation);
-						operation.result["runner_acknowledged"] = json!(false);
-					}
-					State::Cancelled => settled(&mut operation, "cancelled", true),
-					State::Failed => settled(&mut operation, "failed", true),
-					State::Uncertain => {
-						let prior_capabilities = RunnerCapabilities::from_value(
-							&operation.result["runner_capabilities"],
-						);
-						settled(&mut operation, "uncertain", true);
-						let mut session = None;
-						if let Some(reply) =
-							observation.reply.filter(|reply| !reply.records.is_empty())
-						{
+					let before = operation.state.clone();
+					let key_owner = operation.result[GATEWAY_KEY_OWNER].clone();
+					let ended = observation.state.settled().then(|| {
+						[
+							("artifacts_state", json!(observation.artifacts_state)),
+							("exit_code", json!(observation.exit_code)),
+						]
+					});
+					match observation.state {
+						State::AwaitingFiles => match staging_outcome.expect("staging outcome") {
+							StagingOutcome::Started => {
+								operation.state = "running".into();
+								let mut next = json!({});
+								if !operation.result["runner_capabilities"].is_null() {
+									next["runner_capabilities"] =
+										operation.result["runner_capabilities"].clone();
+								}
+								operation.result = next;
+							}
+							StagingOutcome::FileChanged => {
+								settled(&mut operation, "failed", true);
+								operation.result["error"] = json!("FILE_CHANGED");
+							}
+						},
+						State::Completed => {
+							let reply = observation.reply.ok_or_else(|| {
+								Error::upstream(
+									crate::upstream::Service::Runner,
+									"read External Agent reply",
+									"missing ACP reply",
+								)
+							})?;
+							let prior_capabilities = RunnerCapabilities::from_value(
+								&operation.result["runner_capabilities"],
+							);
 							let mut result = reply.result(&operation);
-							result["status"] = json!("uncertain");
-							result["effects_may_have_occurred"] = json!(true);
-							result["history_truncated"] = json!(true);
 							if let Some(mode) = observation.effective_profile_mode {
 								result["effective_profile_mode"] = json!(mode);
 							}
 							if let Some(generation) = observation.credential_generation {
 								result["credential_generation"] = json!(generation);
 							}
-							result["stop_reason"] =
-								reply
+							if let Some(retained) = artifacts_outcome {
+								match retained {
+									Ok(artifacts) => result["artifacts"] = artifacts,
+									Err(Error::Invalid(message)) => {
+										result["artifacts_error"] = json!(message)
+									}
+									Err(Error::Conflict(message))
+										if message == "OBJECT_INTEGRITY" =>
+									{
+										result["artifacts_error"] =
+											json!("External Agent artifact integrity check failed");
+									}
+									Err(error) => return Err(error),
+								}
+							}
+							if let Some(error) = observation.artifacts_error {
+								result["artifacts_error"] = json!(error);
+							}
+							if !reply.records.is_empty() {
+								scope
+									.record_external_agent_history(run_id, id, reply.records)
+									.await?;
+							}
+							let active_capabilities = refreshed_capabilities.or(prior_capabilities);
+							let disconnected = matches!(
+								reply.reason.as_deref(),
+								Some("disconnected" | "timed_out")
+							);
+							let recovering = !cancelling
+								&& disconnected && result["status"] == "uncertain"
+								&& replay::start(
+									&mut result,
+									reply.session.as_deref(),
+									active_capabilities.clone(),
+								)?;
+							let claude_api_key_gateway =
+								api_key_gateway_active(&*scope, &operation);
+							// Another job may have signed in since this one started. Its
+							// failure says nothing about the current credentials.
+							let signed_in_since = if result["status"] == "authentication_required"
+								&& !claude_api_key_gateway
+								&& let Some(started_with) = observation
+									.credential_generation
+									.or_else(|| operation.input["credential_generation"].as_u64())
+							{
+								let harness = serde_json::from_value::<Harness>(
+									operation.input["job"]["harness"].clone(),
+								)?;
+								started_with
+									< scope.external_agent_credential_generation(harness).await?
+							} else {
+								false
+							};
+							// A queued prompt may have had effects whatever stopped it, so the
+							// reason stays in the result and the state asks for reconciliation.
+							let unresolved = if reply.prompt_queued {
+								"uncertain"
+							} else {
+								"failed"
+							};
+							operation.state = match result["status"].as_str() {
+								Some("authentication_required") if claude_api_key_gateway => {
+									// A job that was sent with a key had that key refused.
+									let missing = !reply.prompt_queued && key_owner.is_null();
+									result["status"] = json!(if missing {
+										"anthropic_api_key_required"
+									} else {
+										"anthropic_api_key_rejected"
+									});
+									result["message"] = json!(if missing {
+										api_key_missing()
+									} else {
+										api_key_rejected(&operation)
+									});
+									unresolved
+								}
+								Some("api_key_rejected") if claude_api_key_gateway => {
+									result["status"] = json!("anthropic_api_key_rejected");
+									result["message"] = json!(api_key_rejected(&operation));
+									unresolved
+								}
+								Some("authentication_required") if signed_in_since => {
+									signed_in_again(&mut result, reply.prompt_queued);
+									unresolved
+								}
+								Some("authentication_required")
+									if !cancelling && sign_in_allowed =>
+								{
+									let harness = serde_json::from_value::<Harness>(
+										operation.input["job"]["harness"].clone(),
+									)?;
+									let started_with =
+										match observation.credential_generation.or_else(|| {
+											operation.input["credential_generation"].as_u64()
+										}) {
+											Some(generation) => generation,
+											None => {
+												scope
+													.external_agent_credential_generation(harness)
+													.await?
+											}
+										};
+									let login = login::Login::new(active_capabilities);
+									let delegated =
+										scope.external_agent_authorization_basis().await?
+											== ExternalAgentAuthorizationBasis::ToolDelegation;
+									match scope
+										.external_agent_begin_sign_in(
+											login.job_id,
+											harness,
+											started_with,
+										)
+										.await?
+									{
+										SignInStart::Own => {
+											result["login"] = serde_json::to_value(login)?;
+											"running"
+										}
+										SignInStart::Renewed => {
+											signed_in_again(&mut result, reply.prompt_queued);
+											unresolved
+										}
+										SignInStart::Busy if delegated => {
+											result["login"] = serde_json::to_value(login::Login {
+												waiting: true,
+												..login
+											})?;
+											"running"
+										}
+										// A seat's Run waits for the hold itself. It subscribes in
+										// the commit that learns of the other sign-in, so an answer
+										// to that sign-in cannot fall in between.
+										SignInStart::Busy => {
+											scope
+												.external_agent_join_sign_in(
+													operation.id,
+													harness,
+													started_with,
+												)
+												.await?;
+											result["sign_in_pending"] = json!(true);
+											result["message"] = json!(
+												"Another task is already asking for this sign-in. Try again after it completes."
+											);
+											unresolved
+										}
+									}
+								}
+								Some(
+									"authentication_required"
+									| "allowance_exhausted"
+									| "rate_limited"
+									| "api_key_rejected",
+								) => unresolved,
+								Some("uncertain") if recovering => "running",
+								Some(status) => status,
+								None => "failed",
+							}
+							.into();
+							operation.result = result;
+						}
+						State::Cancelled if sent_without_key && !cancelling => {
+							api_key_required(&mut operation);
+							operation.result["runner_acknowledged"] = json!(false);
+						}
+						State::Cancelled => settled(&mut operation, "cancelled", true),
+						State::Failed => settled(&mut operation, "failed", true),
+						State::Uncertain => {
+							let prior_capabilities = RunnerCapabilities::from_value(
+								&operation.result["runner_capabilities"],
+							);
+							settled(&mut operation, "uncertain", true);
+							let mut session = None;
+							if let Some(reply) =
+								observation.reply.filter(|reply| !reply.records.is_empty())
+							{
+								let mut result = reply.result(&operation);
+								result["status"] = json!("uncertain");
+								result["effects_may_have_occurred"] = json!(true);
+								result["history_truncated"] = json!(true);
+								if let Some(mode) = observation.effective_profile_mode {
+									result["effective_profile_mode"] = json!(mode);
+								}
+								if let Some(generation) = observation.credential_generation {
+									result["credential_generation"] = json!(generation);
+								}
+								result["stop_reason"] = reply
 									.records
 									.iter()
 									.find(|record| {
@@ -1311,55 +1340,59 @@ pub(crate) async fn reconcile(
 									.map_or(Value::Null, |record| {
 										record["payload"]["stopReason"].clone()
 									});
-							if !reply.prompt_queued {
-								result["prompt_queued"] = Value::Null;
+								if !reply.prompt_queued {
+									result["prompt_queued"] = Value::Null;
+								}
+								session = reply.session;
+								scope
+									.record_external_agent_history(run_id, id, reply.records)
+									.await?;
+								operation.result = result;
 							}
-							session = reply.session;
-							scope
-								.record_external_agent_history(run_id, id, reply.records)
-								.await?;
-							operation.result = result;
+							let known = session
+								.as_deref()
+								.or_else(|| operation.input["job"]["request"]["session"].as_str());
+							if !cancelling
+								&& replay::start(&mut operation.result, known, prior_capabilities)?
+							{
+								operation.state = "running".into();
+								operation.result["status"] = json!("uncertain");
+							}
 						}
-						let known = session
-							.as_deref()
-							.or_else(|| operation.input["job"]["request"]["session"].as_str());
-						if !cancelling
-							&& replay::start(&mut operation.result, known, prior_capabilities)?
-						{
-							operation.state = "running".into();
-							operation.result["status"] = json!("uncertain");
+						State::Absent => settled(&mut operation, "uncertain", false),
+						State::Accepted
+						| State::Starting
+						| State::Dispatching
+						| State::Retiring => {
+							operation.state =
+								if cancelling { "cancelling" } else { "running" }.into();
+							let mut next = json!({});
+							if !operation.result["runner_capabilities"].is_null() {
+								next["runner_capabilities"] =
+									operation.result["runner_capabilities"].clone();
+							}
+							operation.result = next;
 						}
 					}
-					State::Absent => settled(&mut operation, "uncertain", false),
-					State::Accepted | State::Starting | State::Dispatching | State::Retiring => {
-						operation.state = if cancelling { "cancelling" } else { "running" }.into();
-						let mut next = json!({});
-						if !operation.result["runner_capabilities"].is_null() {
-							next["runner_capabilities"] =
-								operation.result["runner_capabilities"].clone();
+					if !key_owner.is_null() {
+						operation.result[GATEWAY_KEY_OWNER] = key_owner;
+					}
+					if operation.result["login"]["waiting"] == true {
+						// Subscribe in the commit that saves the wait.
+						serde_json::from_value::<login::Login>(operation.result["login"].clone())?
+							.wait(&mut *scope, &mut operation, false)
+							.await?;
+					}
+					// A person who settles the turn sees whether it left files behind.
+					for (name, value) in ended.into_iter().flatten() {
+						if !value.is_null() {
+							operation.result[name] = value;
 						}
-						operation.result = next;
 					}
-				}
-				if !key_owner.is_null() {
-					operation.result[GATEWAY_KEY_OWNER] = key_owner;
-				}
-				if operation.result["login"]["waiting"] == true {
-					// Subscribe in the commit that saves the wait.
-					serde_json::from_value::<login::Login>(operation.result["login"].clone())?
-						.wait(&mut *scope, &mut operation, false)
-						.await?;
-				}
-				// A person who settles the turn sees whether it left files behind.
-				for (name, value) in ended.into_iter().flatten() {
-					if !value.is_null() {
-						operation.result[name] = value;
-					}
-				}
-				persist(&mut *scope, &operation, &before).await
-			}
-			.await;
-			scope.finish(outcome).await
+					persist(scope, &operation, &before).await
+				})
+			})
+			.await
 		}
 	}
 }
@@ -1369,6 +1402,7 @@ pub(crate) async fn reconcile(
 /// person is asked again on the next pass; the harness rejects it itself when
 /// it waits too long, when the job stops or when this server is unreachable.
 async fn answer_permissions(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn OperationReconciliationRepository,
 	runner: &dyn RunnerTransport,
 	snapshot: &Snapshot,
@@ -1391,39 +1425,36 @@ async fn answer_permissions(
 			locations: item.locations.clone(),
 			action: aidash_domain::external_agent::permission::action_of(item.kind.as_deref()),
 		};
-		let mut scope = repository.begin(snapshot).await?;
-		let mut verdict = PermissionVerdict::Reject;
-		let mut still_valid = false;
-		let outcome = async {
-			let Some((loaded, current_cancelling)) =
-				authorize_scope(&mut *scope, expected.id, snapshot.run_id).await?
-			else {
-				return Ok(());
-			};
-			if !state_matches(
-				&loaded.operation,
-				expected,
-				current_cancelling,
-				expected_cancelling,
-			) {
-				return Ok(());
-			}
-			still_valid = true;
-			verdict = match scope.external_agent_permission(request).await {
-				Ok(verdict) => verdict,
-				// Authority is gone or the Run ended: nothing is allowed.
-				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_)) => {
-					PermissionVerdict::Reject
+		let verdict = in_scope(repository, outside, snapshot, move |scope, _| {
+			Box::pin(async move {
+				let Some((loaded, current_cancelling)) =
+					authorize_scope(scope, expected.id, snapshot.run_id).await?
+				else {
+					return Ok(None);
+				};
+				if !state_matches(
+					&loaded.operation,
+					expected,
+					current_cancelling,
+					expected_cancelling,
+				) {
+					return Ok(None);
 				}
-				Err(error) => return Err(error),
-			};
-			Ok(())
-		}
-		.await;
-		scope.finish(outcome).await?;
-		if !still_valid {
+				let verdict = match scope.external_agent_permission(request).await {
+					Ok(verdict) => verdict,
+					// Authority is gone or the Run ended: nothing is allowed.
+					Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_)) => {
+						PermissionVerdict::Reject
+					}
+					Err(error) => return Err(error),
+				};
+				Ok(Some(verdict))
+			})
+		})
+		.await?;
+		let Some(verdict) = verdict else {
 			return Ok(());
-		}
+		};
 		let answer = match verdict {
 			PermissionVerdict::Allow => permission::Answer::AllowOnce,
 			PermissionVerdict::Reject => permission::Answer::RejectOnce,
@@ -1431,6 +1462,7 @@ async fn answer_permissions(
 		};
 		match runner
 			.request(
+				outside,
 				"POST",
 				&format!("{path}/permissions/{}", item.id),
 				Some(&json!({"answer": answer})),
@@ -1539,19 +1571,24 @@ fn api_key_required(operation: &mut Snapshot) {
 }
 
 pub async fn cancel(
+	outside: &mut crate::OutsideTx,
 	transport: &dyn RunnerTransport,
 	id: Uuid,
 	digest: &str,
 	runner_instance: &str,
 ) -> Result<(Value, Vec<Value>)> {
-	let before = transport.request("GET", "/v1/health", None).await?;
+	let before = transport
+		.request(outside, "GET", "/v1/health", None)
+		.await?;
 	if instance(&before)? != runner_instance {
 		return Err(Error::Conflict("External Agent runner changed".into()));
 	}
 	let reply = transport
-		.request("POST", &format!("{JOBS_PATH}/{id}/cancel"), None)
+		.request(outside, "POST", &format!("{JOBS_PATH}/{id}/cancel"), None)
 		.await?;
-	let after = transport.request("GET", "/v1/health", None).await?;
+	let after = transport
+		.request(outside, "GET", "/v1/health", None)
+		.await?;
 	if instance(&after)? != runner_instance {
 		return Err(Error::Conflict("External Agent runner changed".into()));
 	}
@@ -1574,9 +1611,13 @@ pub(crate) fn runner_acknowledgement(id: Uuid) -> String {
 	format!("{JOBS_PATH}/{id}/ack")
 }
 
-async fn acknowledge(runner: &dyn RunnerTransport, job: Uuid) -> Result<()> {
+async fn acknowledge(
+	outside: &mut crate::OutsideTx,
+	runner: &dyn RunnerTransport,
+	job: Uuid,
+) -> Result<()> {
 	let reply = runner
-		.request("POST", &runner_acknowledgement(job), None)
+		.request(outside, "POST", &runner_acknowledgement(job), None)
 		.await?;
 	if reply["acknowledged"] != true {
 		return Err(Error::upstream(

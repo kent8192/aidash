@@ -67,6 +67,9 @@ pub(crate) enum Purpose {
 	Fold,
 	StintRebase,
 	SpaceBase,
+	/// A file that a Drive publication stages (`capability_objects::drive_staging`).
+	/// Its lease is the one of the Drive job.
+	DriveJob,
 }
 
 impl Purpose {
@@ -77,6 +80,7 @@ impl Purpose {
 			Self::Fold => "fold",
 			Self::StintRebase => "stint_rebase",
 			Self::SpaceBase => "space_base",
+			Self::DriveJob => "drive_job",
 		}
 	}
 

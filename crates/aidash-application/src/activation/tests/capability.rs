@@ -199,7 +199,12 @@ async fn a_notification_for_a_gated_run_backs_off_instead_of_renotifying_at_once
 	deploy(&repository, OLD_WORKER);
 
 	// Act
-	let handoff = claim(&repository, &envelope).await.unwrap();
+	let handoff = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| claim(outside, &repository, &envelope).await,
+	))
+	.await
+	.unwrap();
 
 	// Assert: recorded and deferred a few seconds out; the Run is not leased or failed.
 	assert!(matches!(handoff, Handoff::Recorded));
@@ -213,7 +218,12 @@ async fn a_notification_for_a_gated_run_backs_off_instead_of_renotifying_at_once
 
 	// Act: the redelivered notification reaches a capable worker.
 	deploy(&repository, NEW_WORKER);
-	let handoff = claim(&repository, &envelope).await.unwrap();
+	let handoff = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| claim(outside, &repository, &envelope).await,
+	))
+	.await
+	.unwrap();
 
 	// Assert
 	assert!(matches!(handoff, Handoff::Claimed(..)));
@@ -263,7 +273,12 @@ async fn a_notification_for_undeclared_newer_state_backs_off_instead_of_renotify
 		.envelope(repository.node_id());
 
 	// Act
-	let handoff = claim(&repository, &envelope).await.unwrap();
+	let handoff = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| claim(outside, &repository, &envelope).await,
+	))
+	.await
+	.unwrap();
 
 	// Assert: deferred a few seconds out, like a declared requirement; nothing written.
 	assert!(matches!(handoff, Handoff::Recorded));
@@ -337,7 +352,12 @@ async fn a_notification_for_a_cancelled_gated_run_finishes_the_cancellation_with
 	deploy(&repository, OLD_WORKER);
 
 	// Act
-	let handoff = claim(&repository, &envelope).await.unwrap();
+	let handoff = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| claim(outside, &repository, &envelope).await,
+	))
+	.await
+	.unwrap();
 
 	// Assert: cancellation delivery took over and the obligation is not held back by the
 	// capability retry delay.

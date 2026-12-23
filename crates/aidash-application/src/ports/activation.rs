@@ -1,5 +1,5 @@
 //! Native scopes retain visibility, row-lock ordering and atomic handoff writes.
-use crate::Result;
+use crate::{OutsideTx, Result};
 use aidash_domain::{
 	Run, RunMetadata, RunState,
 	activation::{Envelope, Obligation, QuarantineReason},
@@ -331,13 +331,13 @@ pub trait ClaimScope: SchedulingScope {
 	async fn settle(&mut self, id: Uuid, reason: &str) -> Result<()>;
 	async fn record_claim(&mut self, id: Uuid, run: &Run, token: Uuid, seconds: i32) -> Result<()>;
 	async fn defer(&mut self, id: Uuid, due: Option<DateTime<Utc>>) -> Result<()>;
-	async fn commit(self: Box<Self>) -> Result<()>;
 }
 
 #[async_trait]
 pub trait VisibilityScope: Send {
 	/// Execution takes over the Visibility Epoch and applies normal worker authorization.
-	async fn advance(self: Box<Self>, run: Run, token: Uuid) -> Result<()>;
+	async fn advance(self: Box<Self>, outside: &mut OutsideTx, run: Run, token: Uuid)
+	-> Result<()>;
 }
 
 /// Held while a worker slot claims and runs one step (Step Admission, ADR
@@ -355,12 +355,16 @@ pub trait ActivationRepository: Send + Sync {
 	fn node_id(&self) -> &str;
 	fn lease_seconds(&self) -> i32;
 	async fn visibility(&self) -> Result<Box<dyn VisibilityScope>>;
-	async fn claim_scope(&self) -> Result<Box<dyn ClaimScope>>;
-	async fn recover(&self) -> Result<Option<(Run, Uuid)>>;
+	async fn claim_envelope(
+		&self,
+		outside: &mut OutsideTx,
+		envelope: &Envelope,
+	) -> Result<crate::activation::Handoff>;
+	async fn recover(&self, outside: &mut OutsideTx) -> Result<Option<(Run, Uuid)>>;
 	/// Runs one recovery pass and returns future wake deadlines when idle so the
 	/// worker loop sleeps without polling PostgreSQL (ADR 0257 §3).
-	async fn recover_outcome(&self) -> Result<RecoveryOutcome> {
-		match self.recover().await? {
+	async fn recover_outcome(&self, outside: &mut OutsideTx) -> Result<RecoveryOutcome> {
+		match self.recover(outside).await? {
 			Some((run, token)) => Ok(RecoveryOutcome::Claimed(Box::new(run), token)),
 			None => Ok(RecoveryOutcome::Idle {
 				now: Utc::now(),
@@ -371,25 +375,31 @@ pub trait ActivationRepository: Send + Sync {
 	}
 	/// Runs one bounded page of the independent-cursor 60-second safety-net
 	/// full `WAITING` audit scan (ADR 0257 §2.4).
-	async fn audit_waiting(&self) -> Result<AuditPass> {
+	async fn audit_waiting(&self, _outside: &mut OutsideTx) -> Result<AuditPass> {
 		Ok(AuditPass {
 			claimed: None,
 			complete: true,
 		})
 	}
 	/// Reconcile one page under a Visibility Epoch.
-	async fn reconcile(&self, after: RecoveryCursor) -> Result<ReconcilePage>;
+	async fn reconcile(
+		&self,
+		outside: &mut OutsideTx,
+		after: RecoveryCursor,
+	) -> Result<ReconcilePage>;
 	/// Settles due rows that a claim would settle without work, then reserves due
 	/// rows that have no live message: never published in their current epoch, or,
 	/// when `position` is known, whose message the stream no longer holds (#1203).
 	async fn publish_batch(
 		&self,
+		outside: &mut OutsideTx,
 		token: Uuid,
 		position: Option<StreamPosition>,
 	) -> Result<Vec<Obligation>>;
 	/// Records where the row's live message sits; `stream` is the stream's creation time.
 	async fn published(
 		&self,
+		outside: &mut OutsideTx,
 		row: &Obligation,
 		token: Uuid,
 		sequence: u64,
@@ -397,11 +407,12 @@ pub trait ActivationRepository: Send + Sync {
 	) -> Result<()>;
 	async fn quarantine(
 		&self,
+		outside: &mut OutsideTx,
 		payload: &[u8],
 		reason: QuarantineReason,
 		sequence: Option<u64>,
 	) -> Result<()>;
-	async fn observe(&self) -> Result<()>;
+	async fn observe(&self, outside: &mut OutsideTx) -> Result<()>;
 }
 
 #[async_trait]

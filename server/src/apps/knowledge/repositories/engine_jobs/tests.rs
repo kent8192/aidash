@@ -29,6 +29,20 @@ fn a_live_model_attempt_waits_without_consuming_a_job_attempt(
 	assert_eq!(actual, expected);
 }
 
+/// The Run can move while Closing Extraction's model answers: its publication
+/// then fails with a conflict that must be retried, not block the job.
+#[rstest]
+#[case::moved_source("closing Run changed during the model call", CHANGED_DURING_CALL)]
+#[case::queue_full(
+	crate::semantic::repositories::candidates::QUEUE_FULL,
+	crate::semantic::repositories::candidates::QUEUE_FULL
+)]
+#[case::duty_authority(super::DUTY_AUTHORITY_UNAVAILABLE, super::DUTY_AUTHORITY_UNAVAILABLE)]
+fn a_conflict_after_the_model_call_is_a_change_during_it(#[case] met: &str, #[case] kept: &str) {
+	let error = super::changed_during_call(uuid::Uuid::nil(), Error::Conflict(met.into()));
+	assert!(matches!(error, Error::Conflict(message) if message == kept));
+}
+
 fn pool_timeout() -> Error {
 	Error::Database(sqlx::Error::PoolTimedOut)
 }
@@ -148,14 +162,18 @@ async fn claimed_read_locks_thread_before_bank_avoiding_writer_deadlock(
 		id: memory_defaults::MEMORY_ID.into(),
 		version: memory_defaults::VERSION.into(),
 	};
-	let participant = memory::create_participant(
-		&store,
-		&actor,
-		thread,
-		memory::CreateParticipant {
-			agent: fixture::reference("a"),
-		},
-	)
+	let participant = crate::database::run_owner(crate::database::run_root(async |outside| {
+		memory::create_participant(
+			outside,
+			&store,
+			&actor,
+			thread,
+			memory::CreateParticipant {
+				agent: fixture::reference("a"),
+			},
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	let bank = participant.bank;
@@ -171,95 +189,113 @@ async fn claimed_read_locks_thread_before_bank_avoiding_writer_deadlock(
 		),
 	)
 	.await;
-	let units_written = memory::mutate(&store, &actor, mutation).await.unwrap();
-	let mut seed_lease = Lease::begin(&store, &actor, thread).await.unwrap();
-	let bank_id = repository::bank_id(&mut seed_lease, &bank, false)
-		.await
-		.unwrap()
-		.unwrap();
-	let authority = seed_lease.saved().unwrap();
-	let policy = memory::policy(&mut seed_lease, &bank.tenant, &provider)
-		.await
-		.unwrap();
-	let job_id = Uuid::now_v7();
-	let claim = Uuid::now_v7();
-	let input = Input::Observation {
-		source: units_written[0].evidence(),
-		origin_run: None,
-	};
-	super::enqueue(
-		&mut seed_lease,
-		&bank,
-		&provider,
-		&policy,
-		job_id,
-		input,
-		"pending",
-		None,
-	)
-	.await
-	.unwrap();
-	native::query(
-		&Query::update()
-			.table(Alias::new("memory_engine_jobs"))
-			.value(Alias::new("state"), "running")
-			.value(Alias::new("claim"), claim)
-			.value(Alias::new("attempts"), 1_i32)
-			.and_where(Expr::col("id").eq(Expr::value(job_id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut **seed_lease.tx())
-	.await
-	.unwrap();
-	seed_lease.finish(Ok::<(), Error>(())).await.unwrap();
+	let (units_written, bank_id, authority, job_id, claim) =
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			let units_written = memory::mutate(outside, &store, &actor, mutation)
+				.await
+				.unwrap();
+			let (bank_id, authority, job_id, claim) =
+				Lease::scoped(outside, &store, &actor, thread, async |seed_lease| {
+					let bank_id = repository::bank_id(seed_lease, &bank, false)
+						.await
+						.unwrap()
+						.unwrap();
+					let authority = seed_lease.saved().unwrap();
+					let policy = memory::policy(seed_lease, &bank.tenant, &provider)
+						.await
+						.unwrap();
+					let job_id = Uuid::now_v7();
+					let claim = Uuid::now_v7();
+					let input = Input::Observation {
+						source: units_written[0].evidence(),
+						origin_run: None,
+					};
+					super::enqueue(
+						seed_lease, &bank, &provider, &policy, job_id, input, "pending", None,
+					)
+					.await
+					.unwrap();
+					native::query(
+						&Query::update()
+							.table(Alias::new("memory_engine_jobs"))
+							.value(Alias::new("state"), "running")
+							.value(Alias::new("claim"), claim)
+							.value(Alias::new("attempts"), 1_i32)
+							.and_where(Expr::col("id").eq(Expr::value(job_id)))
+							.to_string(PostgresQueryBuilder),
+					)
+					.execute(&mut **seed_lease.tx())
+					.await
+					.unwrap();
+					Ok((bank_id, authority, job_id, claim))
+				})
+				.await
+				.unwrap();
+			(units_written, bank_id, authority, job_id, claim)
+		}))
+		.await;
+	let _ = units_written;
 
 	// Act: a writer holds the Thread write lock (`threads` -> `memory_banks`),
-	// while a concurrent Observation reader runs `Claimed::read()` followed by
+	// while a concurrent Observation reader runs `Claimed::with_read()` followed by
 	// `units::load` (`memory_banks SHARE`) and `repository::list` (`threads SHARE`).
-	let mut writer = Lease::within(&store, &TEST_FIXTURE).await.unwrap();
-	repository::lock_thread(&mut writer, thread, true)
-		.await
-		.unwrap();
-
 	let reader_store = store.clone();
 	let reader_bank = bank.clone();
 	let reader_provider = provider.clone();
 	let reader_authority = authority.clone();
-	let reader = tokio::spawn(async move {
-		let claimed = Claimed {
-			store: &reader_store,
-			bank: &reader_bank,
-			provider: &reader_provider,
-			id: job_id,
-			claim,
-			authority: &reader_authority,
-			run: None,
-			duty: None,
-			sources: vec![],
-			episode: None,
-		};
-		let mut lease = claimed.read().await?;
-		let listed = repository::list(&mut lease, &reader_bank, 32, 32).await?;
-		assert_eq!(listed.len(), 1);
-		let loaded = units::load(&mut lease, unit_id, false).await?;
-		assert!(loaded.is_some());
-		lease.finish(Ok::<(), Error>(())).await
-	});
+	let (reader_tx, reader_rx) = tokio::sync::oneshot::channel();
+	let reader_tx = std::sync::Mutex::new(Some(reader_tx));
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		Lease::scoped_within(outside, &store, &TEST_FIXTURE, async |writer| {
+			repository::lock_thread(writer, thread, true).await.unwrap();
+			let reader = tokio::spawn(async move {
+				let claimed = Claimed {
+					store: &reader_store,
+					bank: &reader_bank,
+					provider: &reader_provider,
+					id: job_id,
+					claim,
+					authority: &reader_authority,
+					run: None,
+					duty: None,
+					sources: vec![],
+					episode: None,
+				};
+				crate::database::run_owner(crate::database::run_root(async |reader_outside| {
+					claimed
+						.with_read(reader_outside, async |lease| {
+							let listed = repository::list(lease, &reader_bank, 32, 32).await?;
+							assert_eq!(listed.len(), 1);
+							let loaded = units::load(lease, unit_id, false).await?;
+							assert!(loaded.is_some());
+							Ok(())
+						})
+						.await
+				}))
+				.await
+			});
+			let _ = reader_tx.lock().unwrap().take().unwrap().send(reader);
 
-	use crate::apps::knowledge::repositories::contention;
-	let writer_pid = contention::pid(&mut writer).await;
-	contention::waiter(&store, writer_pid).await;
-	let bank_proof = crate::database::lock_order::lock_one_held::<
-		crate::database::lock_order::MemoryBanks,
-		crate::database::lock_order::Update,
-	>(writer.tx(), bank_id)
-	.await
-	.unwrap()
-	.unwrap();
-	repository::bump_bank_locked(&mut writer, &bank_proof)
+			use crate::apps::knowledge::repositories::contention;
+			let writer_pid = contention::pid(writer).await;
+			contention::waiter(&store, writer_pid).await;
+			let bank_proof = crate::database::lock_order::lock_one_held::<
+				crate::database::lock_order::MemoryBanks,
+				crate::database::lock_order::Update,
+			>(writer.tx(), bank_id)
+			.await
+			.unwrap()
+			.unwrap();
+			repository::bump_bank_locked(writer, &bank_proof)
+				.await
+				.unwrap();
+			Ok(())
+		})
 		.await
 		.unwrap();
-	writer.finish(Ok::<(), Error>(())).await.unwrap();
+	}))
+	.await;
+	let reader = reader_rx.await.unwrap();
 
 	// Assert: both transactions complete cleanly with no deadlock.
 	tokio::time::timeout(std::time::Duration::from_secs(5), reader)
@@ -268,7 +304,6 @@ async fn claimed_read_locks_thread_before_bank_avoiding_writer_deadlock(
 		.unwrap()
 		.unwrap();
 }
-
 #[rstest]
 #[tokio::test]
 async fn claimed_write_locks_thread_settings_bank_before_job(#[future] database: DatabaseFixture) {
@@ -293,14 +328,18 @@ async fn claimed_write_locks_thread_settings_bank_before_job(#[future] database:
 		id: memory_defaults::MEMORY_ID.into(),
 		version: memory_defaults::VERSION.into(),
 	};
-	let participant = memory::create_participant(
-		&store,
-		&actor,
-		thread,
-		memory::CreateParticipant {
-			agent: fixture::reference("a"),
-		},
-	)
+	let participant = crate::database::run_owner(crate::database::run_root(async |outside| {
+		memory::create_participant(
+			outside,
+			&store,
+			&actor,
+			thread,
+			memory::CreateParticipant {
+				agent: fixture::reference("a"),
+			},
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	let bank = participant.bank;
@@ -316,47 +355,51 @@ async fn claimed_write_locks_thread_settings_bank_before_job(#[future] database:
 		),
 	)
 	.await;
-	let units_written = memory::mutate(&store, &actor, mutation).await.unwrap();
-	let mut seed_lease = Lease::begin(&store, &actor, thread).await.unwrap();
-	let bank_id = repository::bank_id(&mut seed_lease, &bank, false)
-		.await
-		.unwrap()
-		.unwrap();
-	let authority = seed_lease.saved().unwrap();
-	let policy = memory::policy(&mut seed_lease, &bank.tenant, &provider)
-		.await
-		.unwrap();
-	let job_id = Uuid::now_v7();
-	let claim = Uuid::now_v7();
-	let input = Input::Observation {
-		source: units_written[0].evidence(),
-		origin_run: None,
-	};
-	super::enqueue(
-		&mut seed_lease,
-		&bank,
-		&provider,
-		&policy,
-		job_id,
-		input,
-		"pending",
-		None,
-	)
+	let units_written = crate::database::run_owner(crate::database::run_root(async |outside| {
+		memory::mutate(outside, &store, &actor, mutation).await
+	}))
 	.await
 	.unwrap();
-	native::query(
-		&Query::update()
-			.table(Alias::new("memory_engine_jobs"))
-			.value(Alias::new("state"), "running")
-			.value(Alias::new("claim"), claim)
-			.value(Alias::new("attempts"), 1_i32)
-			.and_where(Expr::col("id").eq(Expr::value(job_id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut **seed_lease.tx())
-	.await
-	.unwrap();
-	seed_lease.finish(Ok::<(), Error>(())).await.unwrap();
+	let (bank_id, authority, policy, job_id, claim) =
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			Lease::scoped(outside, &store, &actor, thread, async |seed_lease| {
+				let bank_id = repository::bank_id(seed_lease, &bank, false)
+					.await
+					.unwrap()
+					.unwrap();
+				let authority = seed_lease.saved().unwrap();
+				let policy = memory::policy(seed_lease, &bank.tenant, &provider)
+					.await
+					.unwrap();
+				let job_id = Uuid::now_v7();
+				let claim = Uuid::now_v7();
+				let input = Input::Observation {
+					source: units_written[0].evidence(),
+					origin_run: None,
+				};
+				super::enqueue(
+					seed_lease, &bank, &provider, &policy, job_id, input, "pending", None,
+				)
+				.await
+				.unwrap();
+				native::query(
+					&Query::update()
+						.table(Alias::new("memory_engine_jobs"))
+						.value(Alias::new("state"), "running")
+						.value(Alias::new("claim"), claim)
+						.value(Alias::new("attempts"), 1_i32)
+						.and_where(Expr::col("id").eq(Expr::value(job_id)))
+						.to_string(PostgresQueryBuilder),
+				)
+				.execute(&mut **seed_lease.tx())
+				.await
+				.unwrap();
+				Ok((bank_id, authority, policy, job_id, claim))
+			})
+			.await
+		}))
+		.await
+		.unwrap();
 
 	let claimed = Claimed {
 		store: &store,
@@ -381,77 +424,81 @@ async fn claimed_write_locks_thread_settings_bank_before_job(#[future] database:
 		),
 	)
 	.await;
-	let mut lease = claimed.write_for_work().await.unwrap();
-	lock_order::set_production(lease.tx(), true);
-	assert!(lock_order::is_held(
-		lease.tx(),
-		LockResource::Threads,
-		&LockKey::Uuid(thread),
-		LockMode::NoKeyUpdate,
-	));
-	assert!(lock_order::is_held(
-		lease.tx(),
-		LockResource::MemoryBankSettings,
-		&LockKey::Uuid(bank_id),
-		LockMode::Update,
-	));
-	assert!(lock_order::is_held(
-		lease.tx(),
-		LockResource::MemoryBanks,
-		&LockKey::Uuid(bank_id),
-		LockMode::Update,
-	));
-	// The write phase really saves a Unit, then holds its claim to the commit.
-	let saved = repository::mutate(&mut lease, &added, &policy.bounds)
-		.await
-		.unwrap();
-	assert_eq!(saved.len(), 1);
-	let superseded = Claimed {
-		claim: Uuid::now_v7(),
-		sources: vec![],
-		..claimed
-	};
-	assert!(matches!(
-		superseded.confirm(&mut lease).await,
-		Err(Error::Conflict(_))
-	));
-	let claimed = Claimed {
-		claim,
-		..superseded
-	};
-	claimed.confirm(&mut lease).await.unwrap();
-	assert!(lock_order::is_held(
-		lease.tx(),
-		LockResource::MemoryEngineJobs,
-		&LockKey::Uuid(job_id),
-		LockMode::Update,
-	));
-	// A blocking lock on another bank's settings after `memory_engine_jobs`
-	// (rank 3070 > 2650) must be rejected and poison the tx. This bank's own
-	// settings are already held, so taking them again would be allowed.
-	let other_bank = Uuid::now_v7();
-	let mut late_settings = Query::select();
-	late_settings
-		.column(Alias::new("bank_id"))
-		.from(Alias::new("memory_bank_settings"))
-		.and_where(Expr::col("bank_id").eq(Expr::value(other_bank)));
-	let err = lock_order::query_optional(
-		lease.tx().as_mut(),
-		LockResource::MemoryBankSettings,
-		vec![LockKey::Uuid(other_bank)],
-		LockMode::Update,
-		None,
-		late_settings,
-		None,
-	)
-	.await
-	.err()
-	.expect("late lock on memory_bank_settings must fail");
-	assert!(matches!(err, Error::LockOrderViolation), "{err:?}");
-	assert!(matches!(
-		lease.finish(Ok::<(), Error>(())).await,
-		Err(Error::LockOrderViolation)
-	));
+	let ended = crate::database::run_owner(crate::database::run_root(async |outside| {
+		claimed
+			.with_phase(outside, true, async |lease| {
+				lock_order::set_production(lease.tx(), true);
+				assert!(lock_order::is_held(
+					lease.tx(),
+					LockResource::Threads,
+					&LockKey::Uuid(thread),
+					LockMode::NoKeyUpdate,
+				));
+				assert!(lock_order::is_held(
+					lease.tx(),
+					LockResource::MemoryBankSettings,
+					&LockKey::Uuid(bank_id),
+					LockMode::Update,
+				));
+				assert!(lock_order::is_held(
+					lease.tx(),
+					LockResource::MemoryBanks,
+					&LockKey::Uuid(bank_id),
+					LockMode::Update,
+				));
+				// The write phase really saves a Unit, then holds its claim to the commit.
+				let saved = repository::mutate(lease, &added, &policy.bounds)
+					.await
+					.unwrap();
+				assert_eq!(saved.len(), 1);
+				let superseded = Claimed {
+					claim: Uuid::now_v7(),
+					sources: vec![],
+					..claimed
+				};
+				assert!(matches!(
+					superseded.confirm(lease).await,
+					Err(Error::Conflict(_))
+				));
+				let claimed = Claimed {
+					claim,
+					..superseded
+				};
+				claimed.confirm(lease).await.unwrap();
+				assert!(lock_order::is_held(
+					lease.tx(),
+					LockResource::MemoryEngineJobs,
+					&LockKey::Uuid(job_id),
+					LockMode::Update,
+				));
+				// A blocking lock on another bank's settings after `memory_engine_jobs`
+				// (rank 3070 > 2650) must be rejected and poison the tx. This bank's own
+				// settings are already held, so taking them again would be allowed.
+				let other_bank = Uuid::now_v7();
+				let mut late_settings = Query::select();
+				late_settings
+					.column(Alias::new("bank_id"))
+					.from(Alias::new("memory_bank_settings"))
+					.and_where(Expr::col("bank_id").eq(Expr::value(other_bank)));
+				let err = lock_order::query_optional(
+					lease.tx().as_mut(),
+					LockResource::MemoryBankSettings,
+					vec![LockKey::Uuid(other_bank)],
+					LockMode::Update,
+					None,
+					late_settings,
+					None,
+				)
+				.await
+				.err()
+				.expect("late lock on memory_bank_settings must fail");
+				assert!(matches!(err, Error::LockOrderViolation), "{err:?}");
+				Ok(())
+			})
+			.await
+	}))
+	.await;
+	assert!(matches!(ended, Err(Error::LockOrderViolation)));
 }
 
 #[rstest]
@@ -468,65 +515,80 @@ async fn bump_bank_locked_rejects_foreign_or_rolled_back_proofs(
 	let database = database.await;
 	let (store, _, thread) = fixture::setup(&database, fixture::bounds()).await;
 	let actor = fixture::administrator(&store).await;
-	let participant = memory::create_participant(
-		&store,
-		&actor,
-		thread,
-		memory::CreateParticipant {
-			agent: fixture::reference("a"),
-		},
-	)
+	let participant = crate::database::run_owner(crate::database::run_root(async |outside| {
+		memory::create_participant(
+			outside,
+			&store,
+			&actor,
+			thread,
+			memory::CreateParticipant {
+				agent: fixture::reference("a"),
+			},
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	let bank = participant.bank;
-	let mut owner = Lease::begin(&store, &actor, thread).await.unwrap();
-	let bank_id = repository::bank_id(&mut owner, &bank, false)
+	let (bank_id, proof) = crate::database::run_owner(crate::database::run_root(async |outside| {
+		Lease::scoped(outside, &store, &actor, thread, async |owner| {
+			let bank_id = repository::bank_id(owner, &bank, false)
+				.await
+				.unwrap()
+				.unwrap();
+			let proof = lock_order::lock_one_held::<MemoryBanks, Update>(owner.tx(), bank_id)
+				.await
+				.unwrap()
+				.unwrap();
+			repository::bump_bank_locked(owner, &proof).await.unwrap();
+			Ok((bank_id, proof))
+		})
 		.await
-		.unwrap()
-		.unwrap();
-	let proof = lock_order::lock_one_held::<MemoryBanks, Update>(owner.tx(), bank_id)
-		.await
-		.unwrap()
-		.unwrap();
-	repository::bump_bank_locked(&mut owner, &proof)
-		.await
-		.unwrap();
-	owner.finish(Ok::<(), Error>(())).await.unwrap();
+	}))
+	.await
+	.unwrap();
 
 	// Foreign transaction proof is rejected without panicking in production mode.
-	let mut foreign = Lease::begin(&store, &actor, thread).await.unwrap();
-	lock_order::set_production(foreign.tx(), true);
-	assert!(matches!(
-		repository::bump_bank_locked(&mut foreign, &proof).await,
-		Err(Error::LockOrderViolation)
-	));
-	assert!(matches!(
-		foreign.finish(Ok::<(), Error>(())).await,
-		Err(Error::LockOrderViolation)
-	));
+	let ended = crate::database::run_owner(crate::database::run_root(async |outside| {
+		Lease::scoped(outside, &store, &actor, thread, async |foreign| {
+			lock_order::set_production(foreign.tx(), true);
+			assert!(matches!(
+				repository::bump_bank_locked(foreign, &proof).await,
+				Err(Error::LockOrderViolation)
+			));
+			Ok(())
+		})
+		.await
+	}))
+	.await;
+	assert!(matches!(ended, Err(Error::LockOrderViolation)));
 
 	// Savepoint-rolled-back proof is rejected even on the owning transaction.
-	let mut rolled_back = Lease::begin(&store, &actor, thread).await.unwrap();
-	lock_order::set_production(rolled_back.tx(), true);
-	rolled_back.tx().savepoint("bank_bump").await.unwrap();
-	let sp_proof = lock_order::lock_one_held::<MemoryBanks, Update>(rolled_back.tx(), bank_id)
+	let ended = crate::database::run_owner(crate::database::run_root(async |outside| {
+		Lease::scoped(outside, &store, &actor, thread, async |rolled_back| {
+			lock_order::set_production(rolled_back.tx(), true);
+			rolled_back.tx().savepoint("bank_bump").await.unwrap();
+			let sp_proof =
+				lock_order::lock_one_held::<MemoryBanks, Update>(rolled_back.tx(), bank_id)
+					.await
+					.unwrap()
+					.unwrap();
+			rolled_back
+				.tx()
+				.as_mut()
+				.rollback_to_savepoint("bank_bump")
+				.await
+				.unwrap();
+			assert!(matches!(
+				repository::bump_bank_locked(rolled_back, &sp_proof).await,
+				Err(Error::LockOrderViolation)
+			));
+			Ok(())
+		})
 		.await
-		.unwrap()
-		.unwrap();
-	rolled_back
-		.tx()
-		.as_mut()
-		.rollback_to_savepoint("bank_bump")
-		.await
-		.unwrap();
-	assert!(matches!(
-		repository::bump_bank_locked(&mut rolled_back, &sp_proof).await,
-		Err(Error::LockOrderViolation)
-	));
-	assert!(matches!(
-		rolled_back.finish(Ok::<(), Error>(())).await,
-		Err(Error::LockOrderViolation)
-	));
+	}))
+	.await;
+	assert!(matches!(ended, Err(Error::LockOrderViolation)));
 }
 
 fn db_error(

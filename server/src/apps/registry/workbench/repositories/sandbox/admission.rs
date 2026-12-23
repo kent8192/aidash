@@ -2,7 +2,8 @@
 use super::{Repository, Scope};
 use crate::apps::registry::workbench::models::AgentTestSession;
 use aidash_application::{
-	Result,
+	OutsideTx, Result,
+	outside_tx::Within,
 	ports::registry::workbench::sandbox::admission::{AdmissionRepository, AdmissionScope},
 };
 use aidash_domain::registry::workbench::{
@@ -10,29 +11,59 @@ use aidash_domain::registry::workbench::{
 	sandbox::{TestLimits, TestSession},
 };
 use async_trait::async_trait;
-
+use futures_util::future::BoxFuture;
 use serde_json::Value;
+use std::marker::PhantomData;
 use uuid::Uuid;
-#[async_trait]
 impl AdmissionRepository for Repository {
-	async fn begin_admission(&self) -> Result<Box<dyn AdmissionScope + '_>> {
-		Ok(Box::new(Scope {
-			tx: self.store.pool.begin(&self.actor.tenancy()?).await?,
-			actor: self.actor.clone(),
-			tenant_actions: self.tenant_actions.clone(),
-			node_id: self.node_id.clone(),
-			ceilings: self.store.test_limit_ceilings,
-			tenant_secrets: self.store.tenant_secrets.clone(),
-			capabilities: self.store.capabilities.clone(),
-		}))
+	fn with_admission<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn AdmissionScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		let pool = &self.store.pool;
+		let actor = self.actor.clone();
+		let tenant_actions = self.tenant_actions.clone();
+		let node_id = self.node_id.clone();
+		let ceilings = self.store.test_limit_ceilings;
+		let tenant_secrets = self.store.tenant_secrets.clone();
+		let capabilities = self.store.capabilities.clone();
+		Box::pin(async move {
+			let tenancy = actor.tenancy().map_err(crate::Error::from)?;
+			pool.scoped_boxed(outside, &tenancy, move |tx, _within| {
+				Box::pin(async move {
+					let mut scope = Scope {
+						tx,
+						actor,
+						tenant_actions,
+						node_id,
+						ceilings,
+						tenant_secrets,
+						capabilities,
+					};
+					work(&mut scope, PhantomData)
+						.await
+						.map_err(crate::Error::from)
+				})
+			})
+			.await
+			.map_err(Into::into)
+		})
 	}
 }
 #[async_trait]
-impl AdmissionScope for Scope {
+impl AdmissionScope for Scope<'_> {
 	async fn complete_listing(&mut self, id: Uuid, mut scenario: Value) -> Result<TestSession> {
 		scenario["starter_identity"] = starter(&self.actor);
 		scenario["starter_subject"] = starter_subject(&self.actor);
-		AgentTestSession::complete_listing(&mut self.tx, id, scenario)
+		AgentTestSession::complete_listing(self.tx, id, scenario)
 			.await
 			.map_err(Into::into)
 	}
@@ -46,7 +77,7 @@ impl AdmissionScope for Scope {
 		scenario["starter_identity"] = starter(&self.actor);
 		scenario["starter_subject"] = starter_subject(&self.actor);
 		AgentTestSession::admit(
-			&mut self.tx,
+			self.tx,
 			&draft.clone().into(),
 			&limits.clone().into(),
 			scenario,

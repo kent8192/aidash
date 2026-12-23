@@ -39,12 +39,12 @@ pub(crate) struct Repository<'a> {
 }
 struct Scope<'a> {
 	store: &'a Store,
-	access: Access,
+	access: &'a mut Access,
 	run: Option<Run>,
 	area: Option<NativeArea>,
 	external_agent_phase: Option<&'static str>,
 	external_agent_state: Option<String>,
-	external_agent_transition: Option<observations::Transition>,
+	external_agent_transition: &'a mut Option<observations::Transition>,
 	external_agent_wakes: external_agent_profiles::CardWakes,
 }
 impl Scope<'_> {
@@ -131,31 +131,66 @@ impl OperationReconciliationRepository for Repository<'_> {
 		.await;
 		result.map_err(Into::into)
 	}
-	async fn begin(
-		&self,
-		snapshot: &Snapshot,
-	) -> Result<Box<dyn OperationReconciliationScope + '_>> {
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut aidash_application::OutsideTx,
+		snapshot: &'o Snapshot,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn OperationReconciliationScope,
+					aidash_application::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
 		let identity = SubjectIdentity {
 			http_session: None,
 			credential_id: snapshot.credential_id,
 			tenant: snapshot.tenant.clone(),
 			subject: snapshot.principal.clone(),
 		};
-		let mut access = Access::begin(self.store, &identity).await?;
-		access.subjects = serde_json::from_value(snapshot.subjects.clone())?;
-		Ok(Box::new(Scope {
-			store: self.store,
-			access,
-			run: None,
-			area: None,
-			external_agent_phase: None,
-			external_agent_state: None,
-			external_agent_transition: None,
-			external_agent_wakes: Default::default(),
-		}))
+		let subjects_value = snapshot.subjects.clone();
+		let store = self.store;
+		let fut =
+			Access::scoped_boxed_mode(outside, store, &identity, false, move |access, _within| {
+				Box::pin(async move {
+					access.subjects =
+						serde_json::from_value(subjects_value).map_err(crate::Error::from)?;
+					let mut transition = None;
+					let mut scope = Scope {
+						store,
+						access,
+						run: None,
+						area: None,
+						external_agent_phase: None,
+						external_agent_state: None,
+						external_agent_transition: &mut transition,
+						external_agent_wakes: Default::default(),
+					};
+					work(&mut scope, std::marker::PhantomData)
+						.await
+						.map_err(crate::Error::from)?;
+					let wakes = scope.external_agent_wakes;
+					Ok((transition, wakes))
+				})
+			});
+		Box::pin(async move {
+			let (transition, wakes) = fut.await?;
+			wakes.deliver();
+			if let Some(transition) = transition {
+				transition.record();
+			}
+			Ok(())
+		})
 	}
-	async fn withdraw(&self, snapshot: &Snapshot) -> Result<()> {
+	async fn withdraw(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		snapshot: &Snapshot,
+	) -> Result<()> {
 		aidash_application::capabilities::withdrawal::withdraw(
+			outside,
 			&crate::bootstrap::operation_withdrawal_repository(
 				self.store,
 				aidash_application::tenancy::TenancyScope::tenant(&snapshot.tenant)?,
@@ -172,6 +207,7 @@ impl OperationReconciliationRepository for Repository<'_> {
 	}
 	async fn read_external_material(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		snapshot: &Snapshot,
 		material: &aidash_application::external_agent::ResolvedMaterial,
 		offset: u64,
@@ -182,9 +218,9 @@ impl OperationReconciliationRepository for Repository<'_> {
 			tenant: snapshot.tenant.clone(),
 			subject: snapshot.principal.clone(),
 		};
-		let mut access = Access::begin(self.store, &identity).await?;
-		access.subjects = serde_json::from_value(snapshot.subjects.clone())?;
-		let plan = async {
+		let subjects: Vec<String> = serde_json::from_value(snapshot.subjects.clone())?;
+		let plan = Access::scoped(outside, self.store, &identity, async |access| {
+			access.subjects = subjects;
 			let mut check = access.rechecking(snapshot.run_id);
 			let run = check.run_for_continued_use(snapshot.run_id).await?;
 			crate::apps::execution::repositories::subnodes::require_writable(
@@ -194,20 +230,20 @@ impl OperationReconciliationRepository for Repository<'_> {
 			.await?;
 			drop(check);
 			aidash_application::external_agent::prepare_material_part(
-				&mut crate::bootstrap::file_scope(Some(self.store), &mut access, Some(&run)),
+				&mut crate::bootstrap::file_scope(Some(self.store), access, Some(&run)),
 				&run.metadata(),
 				material,
 				offset,
 			)
 			.await
 			.map_err(crate::Error::from)
-		}
-		.await;
-		let plan = access.finish(plan).await?;
-		aidash_application::external_agent::finish_material_part(plan).await
+		})
+		.await?;
+		aidash_application::external_agent::finish_material_part(outside, plan).await
 	}
 	async fn retain_external_artifacts(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		snapshot: &Snapshot,
 		runner: &dyn aidash_application::ports::capabilities::runner::RunnerTransport,
 		job: Uuid,
@@ -219,66 +255,50 @@ impl OperationReconciliationRepository for Repository<'_> {
 			tenant: snapshot.tenant.clone(),
 			subject: snapshot.principal.clone(),
 		};
-		let mut access = Access::begin(self.store, &identity).await?;
-		access.subjects = serde_json::from_value(snapshot.subjects.clone())?;
-		let store = self.store;
+		let subjects: Vec<String> = serde_json::from_value(snapshot.subjects.clone())?;
 		let run_id = snapshot.run_id;
-		// The Run, its Subnode and the file write are checked before the Pod
-		// is placed and again once the transaction placement released is back.
-		let admit = async |access: &mut Access| -> crate::Result<Run> {
-			let mut check = access.rechecking(run_id);
-			let run = check.run_for_continued_use(run_id).await?;
-			crate::apps::execution::repositories::subnodes::require_writable(
-				check.tx.native_mut(),
-				run.thread_id,
-			)
-			.await?;
-			let area = sessions::for_run(&mut check, &run).await?;
-			drop(check);
-			sessions::authorize(access, &area, "file.write").await?;
-			let tenant = access.identity.tenant.clone();
-			crate::apps::execution::repositories::operations::pods::require_app_writable_storage(
-				store,
-				&tenant,
-				run.task_id,
-			)
-			.await?;
-			Ok(run)
-		};
-		let pod_result = async {
-			let run = admit(&mut access).await?;
-			crate::apps::execution::repositories::operations::pods::tool_context_rejoining(
-				store,
-				&mut access,
-				&run.metadata(),
-				crate::apps::execution::repositories::operations::pods::Placer::Server,
-				async |access: &mut Access| {
-					access.rejoin(store).await?;
-					let again = admit(access).await?;
-					if (again.task_id, again.thread_id, &again.node)
-						!= (run.task_id, run.thread_id, &run.node)
-					{
-						return Err(aidash_application::Error::Conflict(
-							"SCRATCH_CONTEXT_CHANGED: the Run changed while the Task Pod was placed. Retain the artifacts again.".into(),
-						));
-					}
-					Ok(())
-				},
-			)
-			.await
-			.map_err(crate::Error::from)
-		}
-		.await;
-		let pod = access
-			.finish(pod_result.map_err(crate::Error::from))
-			.await?
-			.ok_or_else(|| {
-				aidash_application::Error::Conflict("Scratch Space is unavailable".into())
-			})?;
+		// The Run, its Subnode and the file write are checked in the transaction
+		// that asks for the Pod and again in the one that takes it.
+		let mut rounds = super::pods::Rounds::default();
+		let mut asked = None;
+		let pod = loop {
+			let attempt = Access::scoped(outside, self.store, &identity, async |access| {
+				access.subjects.clone_from(&subjects);
+				let mut check = access.rechecking(run_id);
+				let run = check.run_for_continued_use(run_id).await?;
+				crate::apps::execution::repositories::subnodes::require_writable(
+					check.tx.native_mut(),
+					run.thread_id,
+				)
+				.await?;
+				let area = sessions::for_run(&mut check, &run).await?;
+				drop(check);
+				sessions::authorize(access, &area, "file.write").await?;
+				let context = (run.task_id, run.thread_id, run.node.clone());
+				if asked.get_or_insert_with(|| context.clone()) != &context {
+					return Err(crate::Error::Conflict(
+						"SCRATCH_CONTEXT_CHANGED: the Run changed while the Task Pod was placed. Retain the artifacts again.".into(),
+					));
+				}
+				let tenant = access.identity.tenant.clone();
+				super::pods::require_app_writable_storage(self.store, &tenant, run.task_id).await?;
+				super::pods::tool_context(self.store, access, &run.metadata(), rounds.placed())
+					.await
+					.map_err(crate::Error::from)
+			})
+			.await;
+			if let std::ops::ControlFlow::Break(pod) =
+				rounds.settle(outside, self.store, attempt).await
+			{
+				break pod;
+			}
+		}?
+		.ok_or_else(|| aidash_application::Error::Conflict("Scratch Space is unavailable".into()))?;
 		// Fixed when the job was admitted, so an edit goes back where the file came from.
 		let materials: Option<Vec<aidash_application::external_agent::ResolvedMaterial>> =
 			serde_json::from_value(snapshot.input["materials"].clone())?;
 		super::external_agent_artifacts::retain(
+			outside,
 			runner,
 			&pod,
 			snapshot.run_id,
@@ -324,7 +344,7 @@ impl OperationReconciliationScope for Scope<'_> {
 				"locations": request.locations, "job": request.job,
 			}),
 		};
-		let mut scope = crate::bootstrap::approval_scope(Some(self.store), &mut self.access);
+		let mut scope = crate::bootstrap::approval_scope(Some(self.store), self.access);
 		scope.run = Some(Box::new(run.clone()));
 		let outcome = tool_call(
 			&mut scope,
@@ -472,7 +492,7 @@ impl OperationReconciliationScope for Scope<'_> {
 	}
 	async fn set_area(&mut self, state: &str) -> Result<()> {
 		super::set_area(
-			&mut self.access,
+			self.access,
 			self.area.as_ref().unwrap().id,
 			state,
 			self.area.as_ref().unwrap().epoch,
@@ -481,11 +501,11 @@ impl OperationReconciliationScope for Scope<'_> {
 		.map_err(Into::into)
 	}
 	async fn persist(&mut self, operation: &Snapshot) -> Result<()> {
-		super::persist(&mut self.access, &native(operation)).await?;
+		super::persist(self.access, &native(operation)).await?;
 		if let Some(previous) = self.external_agent_phase {
 			let current = observations::phase(operation);
 			if current != previous {
-				self.external_agent_transition =
+				*self.external_agent_transition =
 					Some(observations::Transition::new(operation, previous, current));
 			}
 			let was_settled = matches!(
@@ -531,7 +551,7 @@ impl OperationReconciliationScope for Scope<'_> {
 	}
 	async fn dispatch_files(&mut self, _operation: &Snapshot) -> Result<Vec<MountedFile>> {
 		let run = self.run.as_ref().expect("reconciliation scope loaded").id;
-		operations::request_files(&mut self.access, run)
+		operations::request_files(self.access, run)
 			.await
 			.map(|files| files.into_iter().map(Into::into).collect())
 			.map_err(Into::into)
@@ -542,7 +562,7 @@ impl OperationReconciliationScope for Scope<'_> {
 	async fn read_chunk(&mut self, file: &MountedFile, offset: u64) -> Result<Vec<u8>> {
 		self.store
 			.capabilities
-			.read_chunk(&mut self.access, &file.clone().into(), offset)
+			.read_chunk(self.access, &file.clone().into(), offset)
 			.await
 			.map_err(Into::into)
 	}
@@ -795,19 +815,5 @@ impl OperationReconciliationScope for Scope<'_> {
 			.await
 			.map(|_| ())
 			.map_err(Into::into)
-	}
-	async fn finish(self: Box<Self>, result: Result<()>) -> Result<()> {
-		let Scope {
-			access,
-			external_agent_transition,
-			external_agent_wakes,
-			..
-		} = *self;
-		access.finish(result.map_err(Into::into)).await?;
-		external_agent_wakes.deliver();
-		if let Some(transition) = external_agent_transition {
-			transition.record();
-		}
-		Ok(())
 	}
 }

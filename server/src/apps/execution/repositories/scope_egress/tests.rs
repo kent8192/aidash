@@ -685,7 +685,11 @@ async fn scope_purge_erases_a_daily_row_committed_while_purge_waits(
 
 	// Hold the same state lock as charge and write the day's first row. Keep
 	// the charge uncommitted until PostgreSQL reports purge waiting on it.
-	let mut charge = begin_timed(&store.pool, "acme").await.unwrap();
+	let mut charge = store
+		.pool
+		.begin(&TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
 	let _ = locked_state_now(&mut charge, &scope).await.unwrap();
 	let mut row = daily(&mut charge, &scope, day, "").await.unwrap();
 	row.received_bytes = 1;
@@ -712,7 +716,14 @@ async fn scope_purge_erases_a_daily_row_committed_while_purge_waits(
 			tenant_purge::purge_tenant(store, deletion).await.unwrap();
 		} else {
 			let deletion = node_purge::claim(store).await.unwrap().pop().unwrap();
-			node_purge::purge_node(store, deletion).await.unwrap();
+			crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+				async |outside| {
+					node_purge::purge_node(outside, store, deletion)
+						.await
+						.unwrap();
+				},
+			))
+			.await;
 		}
 	};
 	let finish_charge = async {
@@ -1423,6 +1434,53 @@ async fn a_scope_credential_opens_its_live_scratch_space_until_the_space_is_dele
 		durable.resolve(&other).await,
 		Err(aidash_application::Error::Unauthorized)
 	));
+}
+
+/// A tool asks for its credential while its `Access` holds the last connection
+/// of the work pool (ADR 0234).
+#[rstest::rstest]
+#[tokio::test]
+#[timeout(std::time::Duration::from_secs(180))]
+async fn a_credential_needs_no_second_connection_of_the_work_pool(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let context = reinhardt::InjectionContext::builder(reinhardt::SingletonScope::new()).build();
+	let settings = settings::settings_for(&database.url);
+	let federation = crate::bootstrap::initialize(&context, &settings, database.connection.clone())
+		.await
+		.unwrap();
+	tenant_roots::tenant_root(&federation, "acme").await;
+	let space = insert_space(&federation, "acme", Default::default()).await;
+	let run = tenant_roots::egress_run(&federation.store, "acme").await;
+	let mut store = federation.store.clone();
+	store.pool = crate::database::runtime::connect(&database.url, 1)
+		.await
+		.unwrap()
+		.into_postgres()
+		.unwrap()
+		.into();
+	let authority = ScratchAuthority::new(store.clone(), federation.config.scratch_policy.clone());
+	let held = store
+		.pool
+		.begin(&TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
+
+	let issued = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+		(
+			authority.credential("acme", space, run).await.unwrap(),
+			authority
+				.browser_credential("acme", space, run)
+				.await
+				.unwrap(),
+		)
+	})
+	.await
+	.expect("a credential waited for the connection its caller holds");
+
+	assert_ne!(issued.0, issued.1);
+	held.rollback().await.unwrap();
 }
 
 /// The Agent Browser's credential reaches any host the Tenant may choose, while

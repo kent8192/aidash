@@ -356,7 +356,11 @@ impl Read {
 	/// Answer the query, with no transaction of the calling task open:
 	/// manifests and file contents are read here, and any database work runs
 	/// in short transactions of its own.
-	pub(crate) async fn run(self, store: &Store) -> Result<Drawn> {
+	pub(crate) async fn run(
+		self,
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+	) -> Result<Drawn> {
 		crate::database::provider_io::require_no_transaction("Scratch Space saved tree read");
 		let tenant = self.tenant.as_str();
 		let (named, files) = match self.source {
@@ -366,7 +370,7 @@ impl Read {
 					key: self.key,
 					outcome: Outcome::Answer {
 						named: Named::default(),
-						value: self.query.run(&context).await?,
+						value: self.query.run(outside, &context).await?,
 					},
 				});
 			}
@@ -446,7 +450,7 @@ impl Read {
 			key: self.key,
 			outcome: Outcome::Answer {
 				named,
-				value: self.query.run(&context).await?,
+				value: self.query.run(outside, &context).await?,
 			},
 		})
 	}

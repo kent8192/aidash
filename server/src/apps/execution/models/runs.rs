@@ -7,6 +7,7 @@ use crate::apps::execution::services::states::RunPhase;
 use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
+use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::{Json, Model as ModelTrait, OrmExecutor, QueryRow};
 use reinhardt::macros::Model;
 use reinhardt::query::{Alias, ColumnRef, Expr, ExprTrait, Order, Query};
@@ -230,64 +231,61 @@ impl Run {
 		Ok(aidash_domain::intervention::Recovery::waiting(&state))
 	}
 
-	/// The caller retains its credential and policy lease through this commit.
+	/// Works in the transaction that checked the credential and the policy, so
+	/// neither can end before the Run resumes.
 	pub(crate) async fn resume_identity_pause(
-		db: &crate::database::native::Pool,
-		scope: &aidash_application::tenancy::TenancyScope,
+		tx: &mut dyn TransactionExecutor,
 		id: Uuid,
 		deployment: &str,
 	) -> Result<bool> {
-		db.atomic(scope, async |tx| {
-			let mut query = Query::select();
-			query
-				.column(ColumnRef::Asterisk)
-				.from(Alias::new(Self::table_name()))
-				.and_where(Expr::col("id").eq(Expr::value(id)))
-				.and_where(Expr::col("control").eq("PAUSED"));
-			let row = lock_order::query_optional(
-				tx,
-				LockResource::TaskExecutions,
-				vec![LockKey::Uuid(id)],
-				LockMode::Update,
-				None,
-				query,
-				None,
-			)
-			.await?
-			.map(|row| {
-				serde_json::from_value::<Self>(QueryRow::from_backend_row(row.into_inner()).data)
-			})
-			.transpose()?;
-			let Some(row) = row.filter(Self::waits_for_identity) else {
-				return Ok(false);
-			};
-			let mut causes = row.run_causes();
-			causes.current_wait = None;
-			let causes = serde_json::to_value(causes)?;
-			let next_revision = row.revision + 1;
-			let now = Utc::now();
-			lock_order::execute_update_for_mode(
-				tx,
-				LockResource::TaskExecutions,
-				vec![LockKey::Uuid(row.id)],
-				LockMode::NoKeyUpdate,
-				false,
-				|update| {
-					update
-						.value(Alias::new("control"), "ACTIVE")
-						.value_expr(Alias::new("causes"), Expr::value(causes))
-						.value_expr(Alias::new("revision"), Expr::value(next_revision))
-						.value_expr(Alias::new("updated_at"), Expr::value(now))
-						.and_where(Expr::col("id").eq(Expr::value(row.id)));
-				},
-			)
-			.await?;
-			let recovery = row.resume_recovery(tx, deployment).await?;
-			crate::apps::execution::repositories::interventions::transition(tx, id, recovery, "")
-				.await?
-				.defer_to_sweep();
-			Ok(true)
+		let mut query = Query::select();
+		query
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new(Self::table_name()))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.and_where(Expr::col("control").eq("PAUSED"));
+		let row = lock_order::query_optional(
+			&mut *tx,
+			LockResource::TaskExecutions,
+			vec![LockKey::Uuid(id)],
+			LockMode::Update,
+			None,
+			query,
+			None,
+		)
+		.await?
+		.map(|row| {
+			serde_json::from_value::<Self>(QueryRow::from_backend_row(row.into_inner()).data)
 		})
-		.await
+		.transpose()?;
+		let Some(row) = row.filter(Self::waits_for_identity) else {
+			return Ok(false);
+		};
+		let mut causes = row.run_causes();
+		causes.current_wait = None;
+		let causes = serde_json::to_value(causes)?;
+		let next_revision = row.revision + 1;
+		let now = Utc::now();
+		lock_order::execute_update_for_mode(
+			&mut *tx,
+			LockResource::TaskExecutions,
+			vec![LockKey::Uuid(row.id)],
+			LockMode::NoKeyUpdate,
+			false,
+			|update| {
+				update
+					.value(Alias::new("control"), "ACTIVE")
+					.value_expr(Alias::new("causes"), Expr::value(causes))
+					.value_expr(Alias::new("revision"), Expr::value(next_revision))
+					.value_expr(Alias::new("updated_at"), Expr::value(now))
+					.and_where(Expr::col("id").eq(Expr::value(row.id)));
+			},
+		)
+		.await?;
+		let recovery = row.resume_recovery(tx, deployment).await?;
+		crate::apps::execution::repositories::interventions::transition(tx, id, recovery, "")
+			.await?
+			.defer_to_sweep();
+		Ok(true)
 	}
 }

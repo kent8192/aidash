@@ -227,6 +227,8 @@ pub(super) async fn configure(
 	store: &Store,
 	node: &NodeName,
 	update: &Update,
+	probed: &[(RouteProbe, bool)],
+	needed: &mut Option<RouteProbe>,
 ) -> Result<()> {
 	let owner = match update.scope {
 		Target::Personal => personal(access),
@@ -269,7 +271,7 @@ pub(super) async fn configure(
 		let model = approved_model(access, node, &selection.extraction_agent)
 			.await?
 			.ok_or(Error::Forbidden)?;
-		let payer = current_payer(access, store, selection, &[model])
+		let payer = probed_payer(access, store, selection, &[model], probed, needed)
 			.await?
 			.ok_or(Error::Forbidden)?;
 		Some((selection, payer))

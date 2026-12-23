@@ -464,6 +464,32 @@ async fn prepared_command(rig: &Rig, run: Uuid) -> Uuid {
 	id
 }
 
+/// Each call commits on its own, as a separate worker pass does.
+async fn save_attempt(
+	repository: &dyn aidash_application::ports::capabilities::pod_operations::PodOperationRepository,
+	op: &aidash_application::ports::capabilities::pod_operations::PodOperation,
+	state: &str,
+	result: &serde_json::Value,
+) -> aidash_application::Result<bool> {
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| repository.save_attempt(outside, op, state, result).await,
+	))
+	.await
+}
+
+async fn save(
+	repository: &dyn aidash_application::ports::capabilities::pod_operations::PodOperationRepository,
+	id: Uuid,
+	expected: &str,
+	state: &str,
+	result: &serde_json::Value,
+) -> aidash_application::Result<bool> {
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| repository.save(outside, id, expected, state, result).await,
+	))
+	.await
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn command_generation_and_observed_result_fence_duplicate_and_late_completions(
@@ -491,20 +517,19 @@ async fn command_generation_and_observed_result_fence_duplicate_and_late_complet
 	assert_eq!(current.result["placement_wait"]["collisions"], 1);
 	assert!(current.result.get("waiting_reason").is_none());
 	assert!(
-		!repository
-			.save_attempt(&op, "failed", &json!({}))
+		!save_attempt(&repository, &op, "failed", &json!({}))
 			.await
 			.unwrap()
 	);
 	assert!(
-		repository
-			.save_attempt(
-				&current,
-				"cancelled",
-				&json!({"termination_confirmed":true})
-			)
-			.await
-			.unwrap()
+		save_attempt(
+			&repository,
+			&current,
+			"cancelled",
+			&json!({"termination_confirmed":true})
+		)
+		.await
+		.unwrap()
 	);
 	repository
 		.defer_placement(&current, rig.space)
@@ -545,8 +570,7 @@ async fn receipts_persist_once_with_or_without_an_observation_and_not_after_canc
 	let id = prepared_command(&rig, run).await;
 	let prepared = repository.load(id).await.unwrap();
 	assert!(
-		repository
-			.save_attempt(&prepared, "submitted", &intent)
+		save_attempt(&repository, &prepared, "submitted", &intent)
 			.await
 			.unwrap()
 	);
@@ -557,8 +581,7 @@ async fn receipts_persist_once_with_or_without_an_observation_and_not_after_canc
 	// Without an observation: the Runner's receipt.
 	let (state, result) = observe(&submitted, &receipt(id), 1.0);
 	assert!(
-		repository
-			.save(id, "submitted", &state, &result)
+		save(&repository, id, "submitted", &state, &result)
 			.await
 			.unwrap()
 	);
@@ -567,8 +590,7 @@ async fn receipts_persist_once_with_or_without_an_observation_and_not_after_canc
 	assert_eq!(completed.result["pod_status"], "completed");
 	assert!(completed.result.get("dispatch_pending").is_none());
 	assert!(
-		!repository
-			.save(id, "submitted", &state, &result)
+		!save(&repository, id, "submitted", &state, &result)
 			.await
 			.unwrap()
 	);
@@ -577,27 +599,25 @@ async fn receipts_persist_once_with_or_without_an_observation_and_not_after_canc
 	// A receipt that arrives after cancellation is refused.
 	let id = prepared_command(&rig, run).await;
 	assert!(
-		repository
-			.save(id, "prepared", "submitted", &intent)
+		save(&repository, id, "prepared", "submitted", &intent)
 			.await
 			.unwrap()
 	);
 	let submitted = repository.load(id).await.unwrap();
 	assert!(
-		repository
-			.save(
-				id,
-				"submitted",
-				"cancelled",
-				&json!({"termination_confirmed": true})
-			)
-			.await
-			.unwrap()
+		save(
+			&repository,
+			id,
+			"submitted",
+			"cancelled",
+			&json!({"termination_confirmed": true})
+		)
+		.await
+		.unwrap()
 	);
 	let (state, result) = observe(&submitted, &receipt(id), 1.0);
 	assert!(
-		!repository
-			.save(id, "submitted", &state, &result)
+		!save(&repository, id, "submitted", &state, &result)
 			.await
 			.unwrap()
 	);

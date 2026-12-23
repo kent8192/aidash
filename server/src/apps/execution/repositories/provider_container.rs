@@ -19,13 +19,14 @@ use uuid::Uuid;
 impl Store {
 	pub(crate) async fn provider_container(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		run: Uuid,
 		network_policy: &Value,
 	) -> Result<String> {
 		aidash_domain::tool::provider_tools::validate_network_policy(network_policy)?;
 		self.control_pool
-			.atomic(&TenancyScope::tenant(tenant)?, async |tx| {
+			.atomic_with(outside, &TenancyScope::tenant(tenant)?, async |tx| {
 				let row: Run = lock_order::queries::query_optional_model(
 					tx,
 					LockResource::TaskExecutions,

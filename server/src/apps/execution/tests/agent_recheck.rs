@@ -105,7 +105,7 @@ async fn provider_completion_cancels_open_recheck(#[future] database: DatabaseFi
 		.provider(serde_json::from_value(config).unwrap())
 		.unwrap();
 	let authority = environment.authority.as_mut().unwrap();
-	authority.suspend().await.unwrap();
+	authority.release().await.unwrap();
 
 	// Complete the provider only after real resume and inference authorization,
 	// while the recheck still holds the policy row FOR SHARE, and pause physical
@@ -124,8 +124,15 @@ async fn provider_completion_cancels_open_recheck(#[future] database: DatabaseFi
 			max_output_tokens: Some(64),
 			..Default::default()
 		};
-		let response = model
-			.infer(request, &aidash_application::ports::NoProgress)
+		let response =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					model
+						.infer(outside, request, &aidash_application::ports::NoProgress)
+						.await
+				},
+			))
 			.await
 			.unwrap();
 		assert_eq!(response.text, "Done");
@@ -143,7 +150,7 @@ async fn provider_completion_cancels_open_recheck(#[future] database: DatabaseFi
 		}
 		assert!(
 			!guard.transaction_active().await,
-			"caller must stay suspended"
+			"caller must stay released"
 		);
 
 		timeout(Duration::from_secs(2), async {
@@ -174,15 +181,15 @@ async fn provider_completion_cancels_open_recheck(#[future] database: DatabaseFi
 			"expected lock_not_available (55P03), got {locked:?}"
 		);
 
-		// Clone the DrainSupervisor before polling suspend() because drain_recheck
+		// Clone the DrainSupervisor before polling release() because drain_recheck
 		// holds the recheck_drain mutex while awaiting abort_and_drain().
 		let recheck_supervisor = authority.recheck_drain.lock().await.clone();
-		let mut suspend = Box::pin(authority.suspend());
+		let mut release = Box::pin(authority.release());
 		assert!(
-			timeout(Duration::from_millis(200), &mut suspend)
+			timeout(Duration::from_millis(200), &mut release)
 				.await
 				.is_err(),
-			"authority.suspend must remain fenced while recheck rollback is paused"
+			"authority.release must remain fenced while recheck rollback is paused"
 		);
 		assert_eq!(recheck_supervisor.active_count(), 1);
 		let mut observer = database.begin_in(&tenant).await;
@@ -197,9 +204,9 @@ async fn provider_completion_cancels_open_recheck(#[future] database: DatabaseFi
 		);
 
 		drop(pause_slot.lock().await.take());
-		timeout(Duration::from_secs(5), suspend)
+		timeout(Duration::from_secs(5), release)
 			.await
-			.expect("authority.suspend must finish once physical rollback completes")
+			.expect("authority.release must finish once physical rollback completes")
 			.unwrap();
 		assert_eq!(provider_io::open(), 0);
 		assert_eq!(recheck_supervisor.active_count(), 0);
@@ -213,13 +220,13 @@ async fn provider_completion_cancels_open_recheck(#[future] database: DatabaseFi
 				.scalar_one(&mut *observer),
 		)
 		.await
-		.expect("NOWAIT policy lock must succeed immediately after suspend drains")
+		.expect("NOWAIT policy lock must succeed immediately after release drains")
 		.unwrap();
 		assert_eq!(tenant_locked, "acme");
 		observer.rollback().await.unwrap();
 		authority.resume().await.unwrap();
 		authority.inference().await.unwrap();
-		authority.suspend().await.unwrap();
+		authority.release().await.unwrap();
 		assert_eq!(provider_io::open(), 0);
 	})
 	.await
@@ -240,57 +247,64 @@ async fn provider_completion_cancels_open_recheck(#[future] database: DatabaseFi
 	.execute(f.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	let mut step = super::super::worker::Step {
-		guard: Some(Guard::begin(&f, &run).await.unwrap()),
-		run: run.clone(),
-		federation: f.clone(),
-		recovery: crate::bootstrap::recovery_store(&f.store),
-		_active: crate::http::ActiveExecution::begin(),
-		visibility: crate::database::visibility::VisibilityEpoch::begin_for(
-			&f.store,
-			"agent_recheck",
+	provider_io::run_owner(provider_io::run_root(async |outside| {
+		let mut step = super::super::worker::Step {
+			guard: Some(Guard::begin(&f, &run).await.unwrap()),
+			run: run.clone(),
+			federation: f.clone(),
+			recovery: crate::bootstrap::recovery_store(&f.store),
+			_active: crate::http::ActiveExecution::begin(),
+			visibility: crate::database::visibility::VisibilityEpoch::begin_for(
+				&f.store,
+				"agent_recheck",
+			)
+			.await
+			.unwrap(),
+			tenant: Some("acme".into()),
+			offloaded: Vec::new(),
+			receipt_due: false,
+		};
+		let mut holder =
+			crate::database::scope::begin_fixture_deployment(f.store.pool.fixture_driver())
+				.await
+				.unwrap();
+		sqlx::query("SELECT id FROM task_executions WHERE id = $1 FOR UPDATE")
+			.bind(run.id)
+			.execute(&mut *holder)
+			.await
+			.unwrap();
+		let mut opening = Box::pin(step.open_stint(outside, token));
+		assert!(
+			timeout(Duration::from_millis(500), &mut opening)
+				.await
+				.is_err(),
+			"the Stint waits for the Run's row"
+		);
+		let mut observer =
+			crate::database::scope::begin_fixture_deployment(f.store.pool.fixture_driver())
+				.await
+				.unwrap();
+		sqlx::query(
+			"SELECT tenant FROM authorization_bundles WHERE tenant = 'acme' FOR UPDATE NOWAIT",
 		)
-		.await
-		.unwrap(),
-		tenant: Some("acme".into()),
-		offloaded: Vec::new(),
-	};
-	let mut holder =
-		crate::database::scope::begin_fixture_deployment(f.store.pool.fixture_driver())
-			.await
-			.unwrap();
-	sqlx::query("SELECT id FROM task_executions WHERE id = $1 FOR UPDATE")
-		.bind(run.id)
-		.execute(&mut *holder)
-		.await
-		.unwrap();
-	let mut opening = Box::pin(step.open_stint(token));
-	assert!(
-		timeout(Duration::from_millis(500), &mut opening)
-			.await
-			.is_err(),
-		"the Stint waits for the Run's row"
-	);
-	let mut observer =
-		crate::database::scope::begin_fixture_deployment(f.store.pool.fixture_driver())
-			.await
-			.unwrap();
-	sqlx::query("SELECT tenant FROM authorization_bundles WHERE tenant = 'acme' FOR UPDATE NOWAIT")
 		.execute(&mut *observer)
 		.await
 		.expect("the Run's lease is released while its Stint opens");
-	observer.rollback().await.unwrap();
-	holder.rollback().await.unwrap();
-	timeout(Duration::from_secs(30), opening)
-		.await
-		.expect("the Stint opens once the row is free")
-		.unwrap();
-	let started = step.run.recovery.task_layer_stint;
-	assert!(started.is_some());
-	assert!(
-		step.guard.as_ref().unwrap().transaction_active().await,
-		"the lease comes back for the step"
-	);
-	step.open_stint(token).await.unwrap();
-	assert_eq!(step.run.recovery.task_layer_stint, started);
+		observer.rollback().await.unwrap();
+		holder.rollback().await.unwrap();
+		timeout(Duration::from_secs(30), opening)
+			.await
+			.expect("the Stint opens once the row is free")
+			.unwrap();
+		let started = step.run.recovery.task_layer_stint;
+		assert!(started.is_some());
+		assert!(
+			step.guard.as_ref().unwrap().transaction_active().await,
+			"the lease comes back for the step"
+		);
+		step.open_stint(outside, token).await.unwrap();
+		assert_eq!(step.run.recovery.task_layer_stint, started);
+		step.guard.as_ref().unwrap().release().await.unwrap();
+	}))
+	.await;
 }

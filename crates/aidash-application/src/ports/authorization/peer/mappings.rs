@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use uuid::Uuid;
 #[async_trait]
-pub trait MappingWrite: Send + Sized {
+pub trait MappingWrite: Send {
 	async fn policy(&mut self, tenant: &str) -> Result<()>;
 	async fn credential_subject(&mut self, tenant: &str, id: Uuid) -> Result<Option<String>>;
 	/// Decides whether the writer may set `input`, whose credential acts as
@@ -39,7 +39,6 @@ pub trait MappingWrite: Send + Sized {
 	async fn insert(&mut self, tenant: &str, input: &PeerMappingInput) -> Result<Option<Mapping>>;
 	async fn update(&mut self, tenant: &str, input: &PeerMappingInput) -> Result<Option<Mapping>>;
 	async fn history(&mut self, mapping: &Mapping) -> Result<()>;
-	async fn commit(self) -> Result<()>;
 }
 #[async_trait]
 pub trait MappingAccess: Send {
@@ -62,10 +61,22 @@ pub trait MappingAccess: Send {
 }
 #[async_trait]
 pub trait MappingRepository: Send + Sync {
-	type Write: MappingWrite;
 	type Access: MappingAccess;
 	fn deployment(&self) -> &DeploymentId;
-	async fn begin_write(&self, scope: &TenancyScope, enabled: bool) -> Result<Self::Write>;
+	fn with_write<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
+		scope: &'o TenancyScope,
+		enabled: bool,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn MappingWrite,
+					crate::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>>;
 	async fn resolved(
 		&self,
 		tenant: &TenantName,
