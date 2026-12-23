@@ -5,6 +5,7 @@ use crate::{
 	ports::authorization::source::search::{SemanticSearchRepository, SemanticSearchScope},
 	semantic::remote_journal as journal,
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	context::source::QueryMaterial,
 	generation::{dispatch::Input, remote},
@@ -35,7 +36,7 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 ) -> Result<Receipt> {
 	operation.validate()?;
 	if operation.home_node != repository.home_address() {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	enum Phase1 {
 		Done(Receipt),
@@ -77,9 +78,9 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 		let bound = access
 			.admission_binding(operation.grant_id)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 		if bound.admission_id != operation.admission_id {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		}
 		access.disclosure_mode(operation.grant_id)?;
 		let task = access.disclosure_task(description.task.id).await?;
@@ -98,11 +99,11 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 			|| operation.boundary.inputs_digest != digest(&json!(operation.inputs))
 			|| task.revision != operation.boundary.task_revision
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 		}
 		let receiver = repository.verify_operation(node, &operation).await?;
 		if !receiver {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		}
 		journal::prepare(
 			repository.journal(),
@@ -173,7 +174,10 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 					thread_id: task.thread_id,
 					grant_id: operation.grant_id,
 					admission_id: operation.admission_id,
-					executor: input.agent.clone().ok_or(Error::Forbidden)?,
+					executor: input
+						.agent
+						.clone()
+						.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?,
 					binding: description.semantic.clone(),
 					retrieved_at: chrono::Utc::now(),
 					query_truncated: query_truncated || transport_truncated,
@@ -210,7 +214,7 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 				..
 			} = &description.semantic
 			else {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 			};
 			let admission = Input {
 				usage: remote::Usage {
@@ -437,9 +441,9 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 		let bound = access
 			.admission_binding(operation.grant_id)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 		if bound.admission_id != operation.admission_id {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		}
 		access.disclosure_mode(operation.grant_id)?;
 		if access.disclosure_task(task_id).await?.revision != task_revision {
@@ -464,7 +468,10 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 			thread_id,
 			grant_id: operation.grant_id,
 			admission_id: operation.admission_id,
-			executor: input.agent.clone().ok_or(Error::Forbidden)?,
+			executor: input
+				.agent
+				.clone()
+				.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?,
 			binding: description.semantic.clone(),
 			retrieved_at: chrono::Utc::now(),
 			query_truncated: query_truncated || authorized.truncated,

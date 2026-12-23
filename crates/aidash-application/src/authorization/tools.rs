@@ -5,6 +5,7 @@ use crate::{
 	ports::authorization::tools::AgentToolRepository,
 };
 use aidash_domain::coordination::{call::CallRefusal, task::TaskRefusal};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	RunMetadata,
 	exposure::{self, CapabilityIdentity},
@@ -33,7 +34,9 @@ pub async fn refresh(repository: &dyn AgentToolRepository) -> Result<()> {
 	}
 	let mut scope = repository.lease().await?;
 	if !scope.replace_remote_authority().await? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			ForbiddenReason::CrossNodeGrantRevoked,
+		));
 	}
 	Ok(())
 }
@@ -47,12 +50,12 @@ fn task_not_found() -> Error {
 pub fn remote_identifier(run: &RunMetadata, kind: &str, id: &str) -> Result<String> {
 	// `memory` is no longer refused: a remote Run's memory tools are served by its Home (ADR 0126).
 	if kind == "run" && id != run.id.to_string() {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	if (kind == "task" && id != run.task_id.to_string())
 		|| (kind == "thread" && id != run.thread_id.to_string())
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	Ok(format!("{}/{kind}s/{id}", run.home_node))
 }
@@ -923,7 +926,8 @@ async fn protected_resource(
 			"task" => {
 				let task = scope
 					.task_read(
-						id.parse().map_err(|_| Error::Forbidden)?,
+						id.parse()
+							.map_err(|_| Error::ForbiddenBecause(ForbiddenReason::NotVisible))?,
 						named_task.then_some(run),
 					)
 					.await;
@@ -979,13 +983,13 @@ pub async fn human_read(
 	id: Uuid,
 ) -> Result<()> {
 	if repository.is_remote() {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::LocalRunOnly));
 	}
 	let mut scope = repository.lease().await?;
 	let request = scope
 		.human_request(run, id)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	let resource = scope.human_resource(&request).await?;
 	scope.require(&resource, "human.read").await
 }

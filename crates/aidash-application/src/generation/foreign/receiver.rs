@@ -1,5 +1,6 @@
 //! Foreign preparation revalidates Home identity and current receiver policy on every retry.
 use crate::{Error, Result, ports::generation::foreign::receiver::ForeignGenerationReceiver};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	generation::{intent::Prepared, requests::Assignment},
 	registry::EntityRef,
@@ -18,7 +19,7 @@ pub async fn prepare(
 		|| intent.target_node != repository.node_id()
 		|| intent.expires_at <= repository.now()
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	let mut scope = repository.begin(source, &intent.source_subject).await?;
 	let result = async {
@@ -70,7 +71,7 @@ pub async fn prepare(
 				));
 			}
 			let Assignment::Generated { generation } = scope.create(&intent, policy).await? else {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 			};
 			*generation
 		};

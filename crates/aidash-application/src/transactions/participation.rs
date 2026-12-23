@@ -4,6 +4,7 @@ use crate::{
 	Error, Result,
 	ports::transactions::participation::{ParticipantOps, ParticipantRepository, ParticipantScope},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::transactions::{
 	coordination::{LocalStatus, ParticipantPhase, abortable, commit_ready, participant_matches},
 	share::Share,
@@ -37,10 +38,10 @@ impl Participant {
 			),
 		};
 		if !own {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		}
 		if caller != share.coordinator {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		}
 		Ok(())
 	}

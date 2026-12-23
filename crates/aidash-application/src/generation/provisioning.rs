@@ -5,6 +5,7 @@ use crate::{
 	ports::generation::provisioning::{GenerationActivationScope, GenerationProvisioning},
 	registry::DefinitionValidation,
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	generation::{policy::Spec, requests::Request},
 	registry::{EntityRef, Entry},
@@ -79,12 +80,12 @@ pub async fn activate_in(
 	}
 	scope.replace_subjects(job.subject_chain.clone());
 	if !scope.visible_row(&job).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 	}
 	scope.require_request(&job).await?;
 	let current = scope.current_policy(&job).await?;
 	if !current.spec.enabled {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 	}
 	let spec: Spec = serde_json::from_value(scope.pinned_policy(&job).await?)?;
 	let _config = policy::validate(validation, &spec, &scope.snapshot().bundle)?;

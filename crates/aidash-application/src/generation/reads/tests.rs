@@ -6,6 +6,7 @@ use crate::{
 		visibility::GenerationVisibility,
 	},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{entities::Task, policy::Resource};
 use async_trait::async_trait;
 use rstest::rstest;
@@ -305,11 +306,14 @@ async fn subject_scan_skips_denied_rows_and_stops_after_200_visible_requests_und
 async fn a_deployment_administrator_reads_no_generation_request() {
 	let repo = Repository::new(false);
 	repo.seed(5);
-	assert!(matches!(list(&repo, "tenant").await, Err(Error::Forbidden)));
+	assert!(matches!(
+		list(&repo, "tenant").await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
+	));
 	for operation in ["history", "usage", "specification"] {
 		assert!(matches!(
 			detail(&repo, "tenant", operation).await,
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
 		));
 	}
 	assert!(!repo.calls().contains(&"begin".into()));
@@ -334,7 +338,10 @@ async fn all_denied_pages_exhaust_without_repeating_or_skipping_a_cursor() {
 #[tokio::test]
 async fn cross_tenant_list_acquires_the_existing_page_owner_without_querying_rows_or_authority() {
 	let repo = Repository::new(true);
-	assert!(matches!(list(&repo, "other").await, Err(Error::Forbidden)));
+	assert!(matches!(
+		list(&repo, "other").await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
+	));
 	assert_eq!(repo.calls(), vec!["pages", "pages.drop"]);
 }
 #[rstest]
@@ -401,7 +408,7 @@ async fn direct_subject_detail_requires_current_visibility_before_any_ledger_rea
 	repo.state.lock().unwrap().denied.insert(Uuid::from_u128(1));
 	assert!(matches!(
 		detail(&repo, "tenant", operation).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	));
 	assert!(!repo.calls().iter().any(|c| c == operation));
 	assert_eq!(repo.calls().last().unwrap(), "finish");
@@ -417,7 +424,7 @@ async fn missing_subject_request_returns_forbidden_and_never_reads_detail(#[case
 	repo.state.lock().unwrap().job = None;
 	assert!(matches!(
 		detail(&repo, "tenant", operation).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	));
 	assert_eq!(repo.calls(), vec!["begin", "job", "finish"]);
 }
@@ -430,7 +437,7 @@ async fn cross_tenant_detail_rejects_before_authority_or_ledger_query(#[case] op
 	let repo = Repository::new(true);
 	assert!(matches!(
 		detail(&repo, "other", operation).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 	assert!(repo.calls().is_empty());
 }

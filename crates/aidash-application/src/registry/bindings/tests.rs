@@ -1,5 +1,6 @@
 use super::*;
 use crate::ports::bindings::StoredAgentPlugin;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::tool::{ToolContract, providers::*};
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -124,7 +125,7 @@ impl BindingCatalog for Catalog {
 	}
 	async fn installation(&mut self, _: &aidash_domain::registry::Projection) -> Result<()> {
 		if self.reject_installations {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		} else {
 			Ok(())
 		}
@@ -1024,7 +1025,7 @@ async fn root_installation_and_unselected_recursive_bundle_members_are_checked()
 	catalog.reject_installations = true;
 	assert!(matches!(
 		resolve(&mut catalog, &providers(), reference("agent"), &root, false).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	catalog.reject_installations = false;
 	let first = catalog.bundle("cycle-first", vec![reference("cycle-second")]);
@@ -1533,12 +1534,12 @@ impl BindingAuthority for Live {
 				&binding.identity.id,
 				&["aidash.memory_lookup".into()],
 			) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		if self.authorized.load(Ordering::SeqCst) {
 			Ok(())
 		} else {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		}
 	}
 }
@@ -3090,7 +3091,7 @@ async fn preinstalled_memory_switch_rechecks_an_already_admitted_call() {
 	live.authorized.store(false, Ordering::SeqCst);
 	assert!(matches!(
 		dispatch_tool(&**read, &run, input, "loaded").await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	assert_eq!(live.invocations.load(Ordering::SeqCst), 0);
 }
@@ -3142,7 +3143,7 @@ async fn preinstalled_lookup_disappears_from_discovery_and_loaded_aliases_stop_d
 	live.disable_lookup.store(true, Ordering::SeqCst);
 	assert!(matches!(
 		dispatch_tool(&**read, &run, input, "lookup").await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	assert_eq!(live.invocations.load(Ordering::SeqCst), 0);
 	let visible = discover(&resolver.tools(&run).await.unwrap());

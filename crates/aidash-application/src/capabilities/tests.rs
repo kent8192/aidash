@@ -1,4 +1,5 @@
 use super::*;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	RunControl, RunPhase,
 	capabilities::{
@@ -39,7 +40,7 @@ impl Control {
 	fn record(&mut self, stage: &'static str) -> Result<()> {
 		self.calls.push(stage);
 		if self.failure == Some(stage) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		Ok(())
 	}
@@ -199,7 +200,7 @@ async fn cancelled_result_is_not_projected_before_every_transactional_effect_suc
 			true
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	assert_eq!(
 		control.calls,
@@ -282,7 +283,7 @@ impl Scope {
 		let stage = stage.into();
 		self.calls.push(stage.clone());
 		if self.failure.is_some_and(|failure| failure == stage) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		Ok(())
 	}
@@ -330,7 +331,9 @@ impl OperationAdmissionScope<Uuid> for Scope {
 		assert_eq!(profile, "fixture-profile");
 		assert_eq!(*harness, aidash_domain::external_agent::Harness::Codex);
 		self.record("continuation")?;
-		self.external_continuation.take().ok_or(Error::Forbidden)
+		self.external_continuation
+			.take()
+			.ok_or_else(|| Error::Internal("unused fixture continuation".into()))
 	}
 	async fn external_agent_credential_generation(
 		&mut self,
@@ -426,7 +429,7 @@ async fn external_agent_continuation_restages_the_original_material_under_its_or
 	)
 	.await;
 	if failure.is_some() {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(result, Err(Error::ForbiddenBecause(_))));
 		assert!(scope.accepted.is_empty());
 		return;
 	}
@@ -689,13 +692,13 @@ async fn faults_stop_before_later_admission_effects(
 ) {
 	scope.failure = Some(stage);
 	let health = if stage == "health:shell" {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	} else {
 		Ok(())
 	};
 	assert!(matches!(
 		prepare(&mut scope, &run, input, "shell", json!({}), health).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	assert_eq!(
 		scope.calls,
@@ -720,7 +723,7 @@ async fn invalid_extra_shape_retains_the_original_rollback_boundary_after_runnin
 ) {
 	assert!(matches!(
 		prepare(&mut scope, &run, input, "shell", json!([]), Ok(())).await,
-		Err(Error::Forbidden)
+		Err(Error::Internal(_))
 	));
 	assert_eq!(
 		scope.calls,

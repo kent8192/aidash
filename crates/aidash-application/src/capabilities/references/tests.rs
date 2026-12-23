@@ -1,4 +1,5 @@
 use super::*;
+use aidash_domain::ForbiddenReason;
 use async_trait::async_trait;
 use serde_json::json;
 use std::sync::Mutex;
@@ -341,7 +342,7 @@ impl ReferenceScope for One {
 		if self.granted.contains(&action) {
 			Ok(())
 		} else {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		}
 	}
 	async fn require_upload(&mut self) -> Result<()> {

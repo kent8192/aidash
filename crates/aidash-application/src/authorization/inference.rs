@@ -1,5 +1,6 @@
 //! Current provider authority is identical for direct worker inference and resumed execution.
 use crate::{Error, Result, ports::authorization::inference::InferenceScope};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	RunMetadata,
 	registry::{AgentConfig, EntityRef},
@@ -21,7 +22,10 @@ pub async fn authorize(
 	if agent.needs_context_authority() {
 		scope.context_authority(run).await?;
 	}
-	let node = scope.node_id().ok_or(Error::Forbidden)?.to_owned();
+	let node = scope
+		.node_id()
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::WrongScope))?
+		.to_owned();
 	scope
 		.require_live(
 			&node,

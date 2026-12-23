@@ -279,7 +279,9 @@ pub trait ToolOperations: Send + Sync {
 		_range: Option<(u64, u64)>,
 		_key: &str,
 	) -> Result<Value> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	/// Read this Run's resolved Journal, under its execution authority.
 	async fn journal(
@@ -287,7 +289,9 @@ pub trait ToolOperations: Send + Sync {
 		_target_run: Option<Uuid>,
 		_range: Option<(u64, u64)>,
 	) -> Result<Vec<aidash_domain::context::journal_export::JournalLine>> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	async fn subnode_command(&self, key: &str, command: &crate::subnodes::Command)
 	-> Result<Value>;
@@ -330,7 +334,9 @@ pub trait ToolOperations: Send + Sync {
 		draft: Option<&aidash_domain::generation::policy::Draft>,
 	) -> Result<Value>;
 	async fn set_child_goal(&self, _key: &str, _task: Uuid, _goal: &str) -> Result<()> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	/// Check the separately bound delegation before a combined create and assign hands on a Task.
 	async fn authorize_delegation(
@@ -338,7 +344,9 @@ pub trait ToolOperations: Send + Sync {
 		_call: &aidash_domain::provider::ToolCall,
 		_contract: &aidash_domain::tool::ToolContract,
 	) -> Result<()> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	async fn delegate_with_key(
 		&self,
@@ -354,7 +362,9 @@ pub trait ToolOperations: Send + Sync {
 		_key: &str,
 		_input: &aidash_domain::deliverable::OutsideVersion,
 	) -> Result<()> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	async fn message(&self, key: &str, content: &str) -> Result<()>;
 	/// `descriptions` holds the Image Description of each attached image, by path.
@@ -405,11 +415,15 @@ pub trait ToolOperations: Send + Sync {
 		_offset: usize,
 		_maximum: usize,
 	) -> Result<Value> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	/// Search the Run's Thread under its current authority.
 	async fn thread_search(&self, _outside: &mut crate::OutsideTx, _input: Value) -> Result<Value> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	/// Books the next event of a Duty Trigger for this Run (#1011, decision
 	/// B): the event then wakes this Run instead of starting a new Task.
@@ -442,10 +456,14 @@ pub trait ToolOperations: Send + Sync {
 		_input: Value,
 		_key: &str,
 	) -> Result<Value> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	async fn configure(&self, _operation: &str, _input: Value) -> Result<Value> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	async fn node(&self, _key: &str, _operation: &str, _input: Value) -> Result<Value> {
 		Err(crate::Error::Invalid(
@@ -464,14 +482,18 @@ pub trait ToolOperations: Send + Sync {
 		_request: aidash_domain::memory::lookup::Lookup,
 		_ere: Option<aidash_domain::memory::ere::Ere>,
 	) -> Result<aidash_domain::memory::lookup::Data> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	async fn memory_amend(
 		&self,
 		_key: &str,
 		_edit: &aidash_domain::memory::edit::Amend,
 	) -> Result<Value> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	async fn memory_mutate(
 		&self,
@@ -492,7 +514,9 @@ pub trait ToolOperations: Send + Sync {
 		_prompt: &str,
 		_key: &str,
 	) -> Result<HumanRequest> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	/// Ask a person what became of tool call `call`, whose answer was lost.
 	async fn ask_lost_call(&self, _call: &str, _prompt: &str, _key: &str) -> Result<HumanRequest> {
@@ -507,7 +531,9 @@ pub trait ToolOperations: Send + Sync {
 		_query: &aidash_domain::memory::SourceQuery,
 		_mode: crate::memory::SourceQueryMode,
 	) -> Result<Value> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	async fn human_request(&self, kind: &str, prompt: &str, key: &str) -> Result<HumanRequest>;
 	/// Model-visible specifications of the Run's aliased tool Bindings, by alias,

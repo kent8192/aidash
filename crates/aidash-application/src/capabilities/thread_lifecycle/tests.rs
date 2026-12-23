@@ -1,4 +1,5 @@
 use super::*;
+use aidash_domain::ForbiddenReason;
 use async_trait::async_trait;
 use rstest::rstest;
 use std::collections::BTreeSet;
@@ -182,7 +183,13 @@ async fn a_refused_deletion_touches_nothing_of_the_thread(
 	let result = delete(&mut scope, Uuid::nil(), request()).await;
 	// Assert: refused after the authority checks, before any lock, Area,
 	// attachment, Duty, tombstone or event.
-	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+	assert!(
+		matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+		),
+		"{result:?}"
+	);
 	let side_effects = [
 		"lock_for_deletion",
 		"visible_thread",

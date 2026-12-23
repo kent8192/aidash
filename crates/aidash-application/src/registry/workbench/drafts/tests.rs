@@ -2,6 +2,7 @@ use super::*;
 use crate::outside_tx::Within;
 use crate::ports::registry::{DefinitionLookup, workbench::DraftAuthority};
 use crate::ports::registry::{DefinitionWriter, workbench::PublicationScope};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::registry::workbench::{RegistrationEvidence, RegistrationRecord, ShareRecord};
 use aidash_domain::{
 	identity::Principal,
@@ -278,7 +279,7 @@ impl DraftRepository for Repository {
 				.iter()
 				.find(|entry| entry.id == reference.id && entry.version == reference.version)
 				.cloned()
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 			Ok((entry, images.iter().map(|_| vec![1.0, 0.0]).collect()))
 		})
 	}
@@ -314,7 +315,7 @@ impl DraftAuthority for Scope {
 	async fn lock_identity(&mut self) -> Result<()> {
 		self.record("identity");
 		if self.deny {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		} else {
 			Ok(())
 		}
@@ -543,7 +544,7 @@ async fn same_agent_id_at_another_version_still_requires_dependency_authority(
 		"aidash://node",
 	)
 	.await;
-	assert!(matches!(result, Err(Error::Forbidden)));
+	assert!(matches!(result, Err(Error::ForbiddenBecause(_))));
 	assert!(
 		repository
 			.logs()
@@ -613,7 +614,7 @@ async fn credential_revocation_precedes_revision_checks(draft: Draft, entry: Ent
 			}
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	assert_eq!(repository.logs(), ["begin", "read:true", "identity"]);
 }
@@ -922,7 +923,7 @@ async fn nonowners_cannot_share_before_policy_checks(mut draft: Draft) {
 			}
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	assert_eq!(repository.logs(), ["begin", "read:true"]);
 }

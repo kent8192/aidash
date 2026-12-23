@@ -1,5 +1,6 @@
 use super::*;
 use crate::ports::capabilities::reconciliation::{PermissionVerdict, SignInStart, SignInWait};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::capabilities::operations::MountedFile;
 use aidash_domain::{
 	RunControl, RunMetadata, RunPhase,
@@ -143,7 +144,7 @@ impl Repository {
 			&& boundary == name
 		{
 			if *forbidden {
-				Err(Error::Forbidden)
+				Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 			} else {
 				Err(Error::Internal(format!("fault:{name}")))
 			}

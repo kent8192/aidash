@@ -1,5 +1,6 @@
 use super::*;
 use crate::ports::capabilities::approvals::Settlement;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{context::ContextEvent, registry::bindings::QualifiedRef};
 use async_trait::async_trait;
 use std::sync::Mutex;
@@ -142,7 +143,7 @@ impl Fixture {
 impl DecisionAuthority for Fixture {
 	async fn check(&self, _: &Boundary, _: &DeciderPin, _: &[SourcePin]) -> Result<Approval> {
 		if self.revoked {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 		}
 		Ok(Approval {
 			restrictions: Restrictions::default(),

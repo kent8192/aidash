@@ -5,6 +5,7 @@ use crate::ports::registry::workbench::sandbox::{
 	dispatch::{PreparedRealRequest, RealDispatchRepository, RealDispatchScope},
 	execution::ExecutionScope,
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	provider::{ModelResponse, ToolCall},
 	registry::{
@@ -295,6 +296,17 @@ fn workbench_disclosure_approvals_name_the_actual_destination_without_a_run() {
 		),
 		("tool", "aidash.research.page.fetch", "tool.call_unapproved")
 	);
+	// Arguments that name no destination are the caller's mistake.
+	for (binding, arguments) in [
+		(&outbound, json!({})),
+		(&outbound, json!({"url":"not a url"})),
+		(&page, json!({})),
+	] {
+		assert!(matches!(
+			approval_for(&plugins, Some(binding), "tenant", &call(arguments)),
+			Err(Error::Invalid(_))
+		));
+	}
 	assert!(result.resource.attributes.get("thread_id").is_none());
 	assert!(!result.requires_approval);
 }
@@ -312,7 +324,7 @@ impl SandboxScope for Scope<'_> {
 		assert!(shares);
 		self.0.state.lock().unwrap().order.push("current_authority");
 		if self.0.failing("authority") {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		} else {
 			Ok(())
 		}
@@ -397,7 +409,7 @@ impl ExecutionScope for Scope<'_> {
 			.order
 			.push("pinned_dependencies");
 		if self.0.failing("dependencies") {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		} else {
 			Ok(self.0.entry.clone())
 		}
@@ -782,7 +794,10 @@ async fn fresh_revocation_after_progress_prevents_a_second_inference(
 	let error = simulate(&execution(repository.clone()), session().id, &job)
 		.await
 		.unwrap_err();
-	assert!(matches!(error, Error::Forbidden));
+	assert!(matches!(
+		error,
+		Error::ForbiddenBecause(ForbiddenReason::PolicyDenied)
+	));
 	settle(
 		repository.as_ref(),
 		session().id,

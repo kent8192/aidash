@@ -4,6 +4,7 @@ use crate::{
 	Error, Result,
 	ports::generation::lifecycle::{GenerationControls, GenerationLifecycleScope},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	generation::requests::{Action, Control, Request},
 	identity::Principal,
@@ -26,15 +27,15 @@ pub async fn control(
 		..
 	} = repository.principal()
 	else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed));
 	};
 	if caller != tenant {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	// The Task's Read dependencies may need other Nodes, which cannot be asked
 	// under the exclusive lock; a shared lease checks them first (#751).
 	if !repository.visible_shared(outside, tenant, id).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 	}
 	let scope = TenancyScope::tenant(tenant)?;
 	let job = crate::ports::generation::lifecycle::in_scope(
@@ -45,13 +46,13 @@ pub async fn control(
 			Box::pin(async move {
 				let job = control.load(tenant, id).await?;
 				if !control.visible_row(&job).await? {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 				}
 				if !control.decide(&job, input.action.authorization()).await? {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 				}
 				if matches!(input.action, Action::Approve) && !control.decide_catalog(&job).await? {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 				}
 				control_in(control, &job, input, actor).await
 			})

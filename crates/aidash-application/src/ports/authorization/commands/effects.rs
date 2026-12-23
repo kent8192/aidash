@@ -126,7 +126,9 @@ pub trait RemoteCommandEffects: RemoteCommandScope {
 		_call: &aidash_domain::identity::commands::connections::ConnectionCall,
 		_list: bool,
 	) -> Result<Value> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 
 	fn resource(&self, kind: &str, id: &str, attributes: Value) -> Resource;
@@ -186,7 +188,9 @@ pub trait RemoteCommandEffects: RemoteCommandScope {
 	/// A Thread search on the Home, text only. The Home authorizes `semantic.search` and
 	/// `semantic.disclose` for the delegation chain. (ADR 0139)
 	async fn thread_search(&mut self, _thread: Uuid, _input: &Value) -> Result<Value> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	/// Pending platform notices scoped to the executing grant.
 	async fn memory_deletion_notices(&mut self, _grant: Uuid) -> Result<Value> {
@@ -215,7 +219,9 @@ pub trait RemoteCommandEffects: RemoteCommandScope {
 		_operation: &str,
 		_input: Value,
 	) -> Result<Value> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	async fn memory_recall(
 		&mut self,
@@ -225,7 +231,9 @@ pub trait RemoteCommandEffects: RemoteCommandScope {
 		_query: &aidash_domain::memory::RecallQuery,
 		_reflect: bool,
 	) -> Result<Value> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	/// A memory write. It goes to the Agent's participant bank only. (ADR 0126, 0139)
 	async fn memory_amend(
@@ -235,7 +243,9 @@ pub trait RemoteCommandEffects: RemoteCommandScope {
 		_key: &str,
 		_edit: &aidash_domain::memory::edit::Amend,
 	) -> Result<Value> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	async fn memory_mutate(
 		&mut self,
@@ -244,6 +254,8 @@ pub trait RemoteCommandEffects: RemoteCommandScope {
 		_key: &str,
 		_changes: &[aidash_domain::memory::Change],
 	) -> Result<Value> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 }

@@ -6,6 +6,7 @@ use crate::{
 	tools::{ToolContext, builtins},
 };
 use aidash_domain::tool::KnowledgeRefusal;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	HumanRequest, NewTask, ReadyState, RecoveryState, RunControl, RunState, StateVersion, Task,
 	capabilities::skills::SkillMetadata,
@@ -139,7 +140,7 @@ impl ToolOperations for Operations {
 		}
 		self.reads.lock().unwrap().push(path.into());
 		if self.denied.contains(path) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		self.files
 			.get(path)
@@ -634,7 +635,7 @@ async fn direct_skill_assets_read_through_the_pinned_record(mut fixture: Fixture
 	fixture.operations.denied.insert("SKILL.md".into());
 	assert!(matches!(
 		fixture.call("skill_asset_read", read("SKILL.md", 0)).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	assert_eq!(
 		*fixture.operations.reads.lock().unwrap(),

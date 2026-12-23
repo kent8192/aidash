@@ -1,5 +1,6 @@
 use super::*;
 use crate::ports::authorization::commands::RemoteCommandScope;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{Message, Task, identity::commands::Binding, policy::Resource};
 use async_trait::async_trait;
 use rstest::{fixture, rstest};
@@ -152,7 +153,9 @@ impl RemoteCommandEffects for Scope {
 		_: Uuid,
 		_: Uuid,
 	) -> Result<aidash_domain::HumanRequest> {
-		self.human.clone().ok_or(Error::Forbidden)
+		self.human
+			.clone()
+			.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	}
 	fn local_node(&self) -> &str {
 		"aidash://home"
@@ -400,7 +403,9 @@ async fn remote_observation_keeps_attachment_metadata_and_rechecks_grant(mut sco
 	scope.live = false;
 	assert!(matches!(
 		run(&mut scope, "workspace_observation", &data).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			ForbiddenReason::CrossNodeGrantRevoked
+		))
 	));
 }
 #[rstest]
@@ -511,7 +516,9 @@ async fn lease_revocation_after_journaling_rejects_the_transaction_result(mut sc
 			&json!({"key":"id","content":"saved"})
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			ForbiddenReason::CrossNodeGrantRevoked
+		))
 	));
 	assert_eq!(&scope.calls[scope.calls.len() - 2..], &["journal", "live"]);
 }
@@ -525,7 +532,7 @@ async fn a_dependency_in_another_thread_stops_child_creation_before_any_effect(m
 	let data = json!({"key":"id","task":{"title":"child","description":"","requirements":{},"dependencies":[id],"parent_id":scope.task.id}});
 	assert!(matches!(
 		run(&mut scope, "create_task", &data).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 	assert!(scope.applied.is_empty());
 	assert!(scope.journal.is_empty());
@@ -558,7 +565,10 @@ async fn abandoning_asks_for_the_parent_not_for_the_grant_that_created_the_child
 			json!({"kind":"abandon_unassigned","ids":[id]})
 		);
 	} else {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
+		));
 		assert!(scope.applied.is_empty());
 	}
 	// Who created the child is the Home's row-lock check, not this one.
@@ -588,7 +598,10 @@ async fn delegation_requires_both_grant_output_provenance_and_the_local_target(
 			json!({"kind":"delegate","child":id,"agent":{"id":"next","version":"2"}})
 		);
 	} else {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
+		));
 		assert!(scope.applied.is_empty());
 	}
 	assert!(scope.calls.contains(&"provenance".into()));
@@ -643,15 +656,16 @@ async fn a_child_handed_to_another_node_is_checked_here_and_granted_after_the_le
 	);
 }
 #[rstest]
-#[case::not_created_by_this_grant(false, true, true)]
-#[case::grant_ended(true, false, true)]
-#[case::someone_elses_child(true, true, false)]
+#[case::not_created_by_this_grant(false, true, true, ForbiddenReason::WrongScope)]
+#[case::grant_ended(true, false, true, ForbiddenReason::CrossNodeGrantRevoked)]
+#[case::someone_elses_child(true, true, false, ForbiddenReason::WrongScope)]
 #[tokio::test]
 async fn an_onward_delegation_fails_closed_like_a_local_one(
 	mut scope: Scope,
 	#[case] created: bool,
 	#[case] live: bool,
 	#[case] own_child: bool,
+	#[case] expected: ForbiddenReason,
 ) {
 	let mut child = scope.child();
 	if !own_child {
@@ -663,7 +677,10 @@ async fn an_onward_delegation_fails_closed_like_a_local_one(
 	scope.live = live;
 	let data = json!({"key":"id","task_id":id,"node_id":"aidash://third/quiet-falcon-4f8k2m1z","agent":{"id":"next","version":"2"}});
 	let result = onward(&mut scope, input("delegate", &data)).await;
-	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+	assert!(
+		matches!(result, Err(Error::ForbiddenBecause(reason)) if reason == expected),
+		"{result:?}"
+	);
 	assert!(scope.applied.is_empty());
 }
 /// A repeat of an onward `delegate` the Home already handed on answers what it
@@ -696,7 +713,7 @@ async fn a_repeated_onward_delegation_answers_its_saved_result(mut scope: Scope)
 	scope.previous = None;
 	assert!(matches!(
 		onward(&mut scope, input("delegate", &data)).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 }
 
@@ -844,7 +861,7 @@ impl HandOnScope for HandingScope {
 		assert_eq!(self.chain.len(), 3, "the whole chain decides");
 		self.call(format!("require:{action}"));
 		if self.refused == Some(action) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		Ok(())
 	}
@@ -895,7 +912,15 @@ async fn a_grant_revoked_after_the_lease_hands_nothing_on() {
 		},
 	))
 	.await;
-	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+	assert!(
+		matches!(
+			result,
+			Err(Error::ForbiddenBecause(
+				ForbiddenReason::CrossNodeGrantRevoked
+			))
+		),
+		"{result:?}"
+	);
 	assert_eq!(
 		home.calls(),
 		[
@@ -911,15 +936,19 @@ async fn a_grant_revoked_after_the_lease_hands_nothing_on() {
 /// saved under the asking grant's command; a refusal of the chain or a chain
 /// that does not start with the authenticated root hands nothing on.
 #[rstest]
-#[case::handed(None, "root", true)]
-#[case::child_refused(Some("task.delegate"), "root", false)]
-#[case::node_refused(Some("federation.execute"), "root", false)]
-#[case::another_root(None, "someone-else", false)]
+#[case::handed(None, "root", None)]
+#[case::child_refused(Some("task.delegate"), "root", Some(ForbiddenReason::PolicyDenied))]
+#[case::node_refused(
+	Some("federation.execute"),
+	"root",
+	Some(ForbiddenReason::PolicyDenied)
+)]
+#[case::another_root(None, "someone-else", Some(ForbiddenReason::WrongScope))]
 #[tokio::test]
 async fn a_live_grant_hands_on_only_what_its_whole_chain_may(
 	#[case] refused: Option<&'static str>,
 	#[case] root: &str,
-	#[case] handed_on: bool,
+	#[case] refusal: Option<ForbiddenReason>,
 ) {
 	let home = Handing {
 		refused,
@@ -931,7 +960,14 @@ async fn a_live_grant_hands_on_only_what_its_whole_chain_may(
 	))
 	.await;
 	let calls = home.calls();
-	if handed_on {
+	if let Some(expected) = refusal {
+		assert!(
+			matches!(result, Err(Error::ForbiddenBecause(reason)) if reason == expected),
+			"{result:?}"
+		);
+		assert!(!calls.iter().any(|call| call.starts_with("delegate")));
+		assert!(home.saved.lock().unwrap().is_empty());
+	} else {
 		let result = result.unwrap();
 		assert_eq!(result["task_id"], json!(Uuid::from_u128(5)));
 		assert_eq!(
@@ -950,10 +986,6 @@ async fn a_live_grant_hands_on_only_what_its_whole_chain_may(
 				"save"
 			]
 		);
-	} else {
-		assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
-		assert!(!calls.iter().any(|call| call.starts_with("delegate")));
-		assert!(home.saved.lock().unwrap().is_empty());
 	}
 }
 
@@ -1053,7 +1085,9 @@ async fn a_remote_run_discovers_from_its_homes_task_node_and_rechecks_the_grant(
 	scope.live = false;
 	assert!(matches!(
 		run(&mut scope, "discover", &json!({})).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			ForbiddenReason::CrossNodeGrantRevoked
+		))
 	));
 }
 #[rstest]
@@ -1352,7 +1386,7 @@ async fn a_matching_agent_id_and_version_do_not_authorize_an_incomplete_or_chang
 ) {
 	assert!(matches!(
 		run(&mut scope, "claim", &json!({"entry":entry,"revision":8})).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 	assert!(scope.applied.is_empty());
 	assert!(scope.journal.is_empty());
@@ -1541,7 +1575,7 @@ async fn forwarded_assignment_refuses_a_task_the_grant_did_not_create(
 	scope.created = created;
 	assert!(matches!(
 		run(&mut scope, "task_assign", &assign_data()).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 	assert!(scope.applied.is_empty());
 	assert!(scope.journal.is_empty());
@@ -1749,7 +1783,7 @@ async fn an_outbound_read_returns_only_the_question_this_tool_asked(mut scope: S
 	scope.human = Some(request("MCP_CONNECTION"));
 	assert!(matches!(
 		run(&mut scope, "outbound_read", &data).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	));
 	// Another tool's approval request is an approval request too, but not this tool's.
 	let mut other = request(aidash_domain::capabilities::approvals::OUTBOUND_REQUEST_KIND);
@@ -1757,7 +1791,7 @@ async fn an_outbound_read_returns_only_the_question_this_tool_asked(mut scope: S
 	scope.human = Some(other);
 	assert!(matches!(
 		run(&mut scope, "outbound_read", &data).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	));
 }
 fn home_request(tools: &[&str]) -> aidash_domain::federation::tool_lists::FederationToolRequest {

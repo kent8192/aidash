@@ -3,6 +3,7 @@ use crate::{
 	Error, Result,
 	ports::bindings::{BindingCatalog, ProviderCatalog, StoredAgentPlugin},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	agent_plugin::{AgentPluginRef, MCP_SCHEMA, PLUGIN_SCHEMA, PluginFile},
 	registry::{
@@ -96,7 +97,7 @@ impl BindingCatalog for Catalog {
 	}
 	async fn definition(&mut self, reference: &QualifiedRef) -> Result<Entry> {
 		if reference.registry_deployment != self.node {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		}
 		if let Some(entry) = self
 			.entries
@@ -134,7 +135,7 @@ impl BindingCatalog for Catalog {
 		Err(Error::NotFound(reference.id.clone()))
 	}
 	async fn installation(&mut self, _: &Projection) -> Result<()> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	}
 	async fn source(&mut self, _: &Entry) -> Result<()> {
 		Ok(())
@@ -500,12 +501,14 @@ impl crate::ports::tools::PluginSessions for FakeSessions {
 			.get(server.server.as_str())
 			.cloned();
 		let result = match scripted {
-			None => Err(Error::Forbidden),
+			None => Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied)),
 			Some((delay, listed)) => {
 				tokio::time::sleep(delay).await;
 				match &*listed {
 					Listed::Tools(tools) => Ok(tools.clone()),
-					Listed::Forbidden => Err(Error::Forbidden),
+					Listed::Forbidden => {
+						Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+					}
 					Listed::Failed(failure) => Err((*failure).into()),
 					Listed::Invalid => Err(Error::Invalid("not a tool list".into())),
 					Listed::Connection(cause) => Err(Error::Connection(cause.clone())),

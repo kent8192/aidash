@@ -11,6 +11,7 @@ use crate::{
 		dispatch::with_real, execution::TestApproval, with_sandbox,
 	},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	capabilities::approvals::{workbench_approver_eligible, workbench_policy},
 	policy::{Evaluation, PolicyBundle},
@@ -219,7 +220,7 @@ pub async fn recheck(
 	let judged = judge(&mut *scope, id, approval).await?;
 	match judged.standing {
 		Standing::Allowed => return Ok(()),
-		Standing::Refused => return Err(Error::Forbidden),
+		Standing::Refused => return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied)),
 		Standing::Askable => {}
 	}
 	let pending = &judged.session.scenario["pending_approval"];
@@ -229,7 +230,7 @@ pub async fn recheck(
 		|| pending["call"] != serde_json::to_value(&approval.call)?
 		|| pending["action"] != approval.action
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	if consume {
 		let mut scenario = judged.session.scenario;
@@ -256,9 +257,10 @@ pub async fn answer(
 				|| pending["id"] != json!(approval_id)
 				|| pending["state"] != "pending"
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 			}
-			let approval = requested(pending).ok_or(Error::Forbidden)?;
+			let approval = requested(pending)
+				.ok_or_else(|| Error::Internal("stored pending approval cannot be read".into()))?;
 			let askable = standing(
 				&bundle,
 				scope.approver().as_ref(),
@@ -268,7 +270,7 @@ pub async fn answer(
 			) == Standing::Askable;
 			let draft = scope.draft(session.draft_id, false).await?;
 			if !askable || !may_test(scope, &draft).await? {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 			}
 			let mut scenario = session.scenario;
 			scenario["pending_approval"]["state"] = json!(match choice {

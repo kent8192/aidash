@@ -1,6 +1,7 @@
 use super::*;
 use crate::capabilities::pod::tests::{Runtime, context};
 use crate::ports::capabilities::files::{Limits, VolumeIdentity};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::capabilities::faults::RunnerAnswer;
 use aidash_domain::{policy::Resource, registry::Entry};
 use std::sync::Arc;
@@ -126,7 +127,9 @@ impl FileScopePort for Scope {
 		self.local_node
 	}
 	fn binding_snapshot(&self) -> Result<&aidash_domain::registry::bindings::BindingSnapshot> {
-		self.snapshot.as_ref().ok_or(Error::Forbidden)
+		self.snapshot
+			.as_ref()
+			.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
 	}
 	fn limits(&self) -> Result<Limits> {
 		Ok(Limits {
@@ -149,7 +152,7 @@ impl FileScopePort for Scope {
 	}
 	async fn entry(&mut self, reference: &EntityRef, _: &str) -> Result<Entry> {
 		if self.deny_entry.as_deref() == Some(reference.id.as_str()) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 		}
 		let snapshot = self.binding_snapshot()?;
 		let mut current = snapshot
@@ -169,7 +172,9 @@ impl FileScopePort for Scope {
 	}
 	async fn check_pinned(&mut self, entry: &Entry) -> Result<()> {
 		if self.deny_pinned.as_deref() == Some(entry.id.as_str()) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				ForbiddenReason::CapabilityUnapproved,
+			));
 		}
 		Ok(())
 	}
@@ -254,7 +259,7 @@ impl FileScopePort for Scope {
 	}
 	async fn pod(&mut self, _: &RunMetadata) -> Result<Option<PodContext>> {
 		if self.deny_pod {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		Ok(self.pod.clone())
 	}
@@ -1241,7 +1246,7 @@ async fn direct_invocations_recheck_the_bound_definition_before_any_effect(
 			matches!(result, Err(error) if error.pod_fault() == Some(&PodFault::BindingChanged))
 		);
 	} else {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(result, Err(Error::ForbiddenBecause(_))));
 	}
 	assert_eq!(scope.opens, 0);
 	assert!(scope.cache_entry.lock().unwrap().is_none());
@@ -1632,7 +1637,10 @@ async fn an_attachment_is_not_selected_without_a_thread_attachment_read() {
 		"request",
 	)
 	.await;
-	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+	assert!(
+		matches!(result, Err(Error::ForbiddenBecause(_))),
+		"{result:?}"
+	);
 }
 
 #[rstest::rstest]

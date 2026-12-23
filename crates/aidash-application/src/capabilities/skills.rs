@@ -42,7 +42,7 @@ pub fn pinned_context_reserve(pinned: &[Pinned]) -> Result<usize> {
 				.files
 				.iter()
 				.find(|file| file.path == "SKILL.md")
-				.ok_or(Error::Forbidden)?;
+				.ok_or_else(|| Error::Internal("pinned Skill holds no SKILL.md".into()))?;
 			// Older pinned records lack the exact length. Six escaped JSON bytes
 			// per source byte safely bounds all valid UTF-8 instruction text.
 			let instruction_len = skill.instruction_json_len.unwrap_or_else(|| {
@@ -99,7 +99,7 @@ pub async fn pin(
 			let at = files
 				.iter()
 				.position(|f| f.path == "SKILL.md")
-				.ok_or(Error::Forbidden)?;
+				.ok_or_else(|| Error::Internal("Skill package holds no SKILL.md".into()))?;
 			let instructions = files.remove(at);
 			if instructions.encoding.is_some() {
 				return Err(Error::Invalid("SKILL_INSTRUCTIONS_REQUIRE_UTF8".into()));
@@ -141,7 +141,8 @@ pub async fn pin(
 			};
 			if file.path == "SKILL.md" {
 				instruction_json_len = Some(escaped_instruction_len(
-					std::str::from_utf8(&bytes).map_err(|_| Error::Forbidden)?,
+					std::str::from_utf8(&bytes)
+						.map_err(|_| Error::Internal("SKILL.md is not UTF-8".into()))?,
 				)?);
 			}
 			let (id, digest) = scope.put_skill(area.id, &bytes).await?;
@@ -498,9 +499,12 @@ pub async fn context_items(
 				.files
 				.iter()
 				.find(|f| f.path == "SKILL.md")
-				.ok_or(Error::Forbidden)?;
+				.ok_or_else(|| Error::Internal("pinned Skill holds no SKILL.md".into()))?;
 			let bytes = scope.read_skill_file(file).await?;
-			text.push_str(std::str::from_utf8(&bytes).map_err(|_| Error::Forbidden)?);
+			text.push_str(
+				std::str::from_utf8(&bytes)
+					.map_err(|_| Error::Internal("SKILL.md is not UTF-8".into()))?,
+			);
 			text.push('\n');
 		}
 		items.push(ContextItem {
@@ -592,8 +596,9 @@ async fn instructions(scope: &mut dyn SkillScope, skill: &Pinned) -> Result<Stri
 		.files
 		.iter()
 		.find(|file| file.path == "SKILL.md")
-		.ok_or(Error::Forbidden)?;
-	String::from_utf8(scope.read_skill_file(file).await?).map_err(|_| Error::Forbidden)
+		.ok_or_else(|| Error::Internal("pinned Skill holds no SKILL.md".into()))?;
+	String::from_utf8(scope.read_skill_file(file).await?)
+		.map_err(|_| Error::Internal("SKILL.md is not UTF-8".into()))
 }
 
 /// Pinned direct Skills as Discoverable capabilities of a `deferred@1` Run.

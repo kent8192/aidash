@@ -1,4 +1,5 @@
 use super::*;
+use aidash_domain::ForbiddenReason;
 use serde_json::json;
 use std::sync::Mutex;
 
@@ -43,7 +44,7 @@ impl Scope for Rows {
 	}
 	async fn confirm(&mut self) -> Result<()> {
 		if self.0.refused.load(std::sync::atomic::Ordering::SeqCst) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		Ok(())
 	}
@@ -441,7 +442,10 @@ async fn deleting_a_domain_destroys_its_value_and_keeps_other_sites() {
 		.refused
 		.store(true, std::sync::atomic::Ordering::SeqCst);
 	let refused = service.delete_person("t", "alice").await;
-	assert!(matches!(refused, Err(Error::Forbidden)));
+	assert!(matches!(
+		refused,
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+	));
 	assert_eq!(memory.values.lock().unwrap().len(), 2);
 	assert_eq!(service.list("t", "alice").await.unwrap().len(), 2);
 	memory

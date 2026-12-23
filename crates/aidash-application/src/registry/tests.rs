@@ -1,5 +1,6 @@
 use super::*;
 use crate::ports::registry::*;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	model::ModelConfig,
 	registry::{
@@ -63,7 +64,7 @@ impl PrivateKnowledgeRead for Scope {
 	async fn documents(&mut self, entry: &Entry) -> Result<Option<Value>> {
 		self.trace.push("private_read".into());
 		if self.denied_documents.contains(&entry.id) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		Ok(self.documents.clone())
 	}
@@ -92,7 +93,7 @@ impl Scope {
 			.entries
 			.get(&identity(&reference.id, &reference.version))
 			.cloned()
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 		Ok((entry, images.iter().map(|_| vec![1.0, 0.0]).collect()))
 	}
 }
@@ -535,6 +536,29 @@ async fn registration_sends_a_tenant_secret_only_to_a_recorded_host(
 }
 
 #[rstest]
+#[case::tool(crate::test_support::http_tool("aidash://home", "tool", "lookup"))]
+#[case::bundle(definition(
+	"bundle",
+	"bundle",
+	json!({"members":[{"registry_deployment":"aidash://home","id":"tool","version":"1.0.0"}]}),
+))]
+#[tokio::test]
+async fn a_definition_of_another_deployment_is_invalid(
+	validation: DefinitionValidation,
+	#[case] entry: Entry,
+) {
+	let mut scope = Scope::default();
+	let error = register_definition(&mut scope, &validation, &entry, "aidash://elsewhere")
+		.await
+		.unwrap_err();
+	assert!(
+		matches!(&error, Error::Invalid(message) if message.contains("another Registry Deployment")),
+		"{error}"
+	);
+	assert!(scope.entries.is_empty());
+}
+
+#[rstest]
 #[tokio::test]
 async fn a_personal_only_tool_registers_without_a_shared_row_or_host(
 	validation: DefinitionValidation,
@@ -686,7 +710,7 @@ async fn mixed_on_demand_references_do_not_read_the_excluded_private_store() {
 	assert!(
 		matches!(
 			personal::load(&mut scope, &on_demand).await,
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(_))
 		),
 		"the excluded store still rejects a real explicit read"
 	);

@@ -11,6 +11,7 @@ use crate::{
 		runner::RunnerTransport,
 	},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	RunControl, RunMetadata,
 	capabilities::operations::reconciliation::Snapshot,
@@ -654,18 +655,18 @@ pub(super) async fn authorize_scope(
 		let requested_basis = match loaded.operation.input.get("authorization_basis") {
 			Some(value) if !value.is_null() => {
 				serde_json::from_value::<ExternalAgentAuthorizationBasis>(value.clone())
-					.map_err(|_| Error::Forbidden)?
+					.map_err(|_| Error::ForbiddenBecause(ForbiddenReason::WrongScope))?
 			}
 			_ => ExternalAgentAuthorizationBasis::ToolDelegation,
 		};
 		let actual_basis = scope.external_agent_authorization_basis().await?;
 		if requested_basis != actual_basis {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 		}
 		match actual_basis {
 			ExternalAgentAuthorizationBasis::ToolDelegation => {
 				if !scope.configuration().await?.permits(TOOL) {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 				}
 				scope.require_builtin(TOOL).await?;
 			}

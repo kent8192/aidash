@@ -5,6 +5,7 @@ use crate::{
 	tenant_secrets::{SecretCall, endpoint_destination},
 };
 use aidash_capability::tenant_secret::{Attach, SecretSubject};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::{
 	NewTask, Run, coordination,
@@ -561,7 +562,8 @@ impl Plugin {
 					&& secret.is_none()
 					&& !ctx.operations.allows_anonymous_preinstalled_calls()
 				{
-					let resource = resource.ok_or(Error::Forbidden)?;
+					let resource =
+						resource.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotGranted))?;
 					let resource = aidash_domain::oauth_connections::canonical_resource(&resource)?;
 					return Err(Error::Connection(
 						aidash_domain::agent_plugin::ConnectionCause::ConnectionRequired {
@@ -691,7 +693,7 @@ impl Builtin {
 			&& ctx.run.agent_id == policy::ID
 			&& (!policy::is_intake_version(&ctx.run.agent_version) || input["scope"] == "personal")
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		if (lookup || self.name == "memory_semantic_search")
 			&& let Some(pin) = ctx.run.context.binding_snapshot.as_ref()
@@ -700,11 +702,13 @@ impl Builtin {
 				.definitions
 				.iter()
 				.find(|d| d.identity == pin.agent)
-				.ok_or(Error::Forbidden)?;
+				.ok_or_else(|| {
+					Error::Internal("pinned binding snapshot holds no agent definition".into())
+				})?;
 			let agent: aidash_domain::registry::bindings::AgentBindings =
 				serde_json::from_value(root.definition.config.clone())?;
 			if agent.excludes_memory_tool(&pin.agent, &format!("aidash.{}", self.name)) {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 			}
 		}
 		if !lookup
@@ -715,7 +719,7 @@ impl Builtin {
 			) && (!ctx.operations.is_remote_receiver()
 			|| !matches!(self.name, "queue_delivery_read" | "queue_delivery_decide"))
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed));
 		}
 		if self.name == "work_return"
 			&& let Some(message) = arguments::work_return_address_error(&input)
@@ -877,7 +881,7 @@ impl Builtin {
 					.await?
 					.contains(&reference)
 				{
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 				}
 				let file = ctx
 					.operations
@@ -931,7 +935,7 @@ impl Builtin {
 						.context
 						.binding_snapshot
 						.as_deref()
-						.ok_or(Error::Forbidden)?;
+						.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotGranted))?;
 					Some(
 						snapshot
 							.bindings
@@ -942,7 +946,7 @@ impl Builtin {
 									== "core.tasks@1" && binding.definition.config["operation"]
 									== "task_delegate"
 							})
-							.ok_or(Error::Forbidden)?,
+							.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotGranted))?,
 					)
 				} else {
 					None
@@ -968,43 +972,7 @@ impl Builtin {
 				}
 				let created = ctx.operations.create_task(key, &task).await?;
 				if let (Some(assignee), Some(binding)) = (assignee, delegate) {
-					let delegated = async {
-						let agent: EntityRef =
-							serde_json::from_value(assignee["agent"].clone())?;
-						let mut arguments = json!({"task_id":created.id,"node_id":required(&assignee,"node_id")?,"agent":agent});
-						crate::registry::bindings::execution::validate_bound_input(
-							binding, &arguments,
-						)?;
-						binding.narrow.apply(&mut arguments)?;
-						let descriptor: aidash_domain::tool::providers::ToolDescriptor =
-							serde_json::from_value(binding.definition.config.clone())?;
-						let mut contract =
-							descriptor.declared_contract(binding.identity.clone())?;
-						contract.behavior.concurrency = contract
-							.behavior
-							.concurrency
-							.narrowed(binding.narrow.concurrency);
-						let call = aidash_domain::provider::ToolCall {
-							id: format!("{key}:delegate"),
-							name: binding.alias.clone().ok_or(Error::Forbidden)?,
-							arguments,
-						};
-						ctx.operations
-							.authorize_delegation(&call, &contract)
-							.await?;
-						let delegation = ctx
-							.operations
-							.delegate_with_key(
-								&format!("{key}:delegate"),
-								created.id,
-								required(&assignee, "node_id")?,
-								&agent,
-								task.task_model.as_ref(),
-							)
-							.await?;
-						Ok::<Value, Error>(delegation)
-					}
-					.await;
+					let delegated = async { let agent: EntityRef = serde_json::from_value(assignee["agent"].clone())?; let mut arguments = json!({"task_id":created.id,"node_id":required(&assignee,"node_id")?,"agent":agent}); crate::registry::bindings::execution::validate_bound_input( binding, &arguments, )?; binding.narrow.apply(&mut arguments)?; let descriptor: aidash_domain::tool::providers::ToolDescriptor = serde_json::from_value(binding.definition.config.clone())?; let mut contract = descriptor.declared_contract(binding.identity.clone())?; contract.behavior.concurrency = contract .behavior .concurrency .narrowed(binding.narrow.concurrency); let call = aidash_domain::provider::ToolCall { id: format!("{key}:delegate"), name: binding .alias .clone() .ok_or(Error::ForbiddenBecause(ForbiddenReason::NotGranted))?, arguments, }; ctx.operations .authorize_delegation(&call, &contract) .await?; let delegation = ctx .operations .delegate_with_key( &format!("{key}:delegate"), created.id, required(&assignee, "node_id")?, &agent, task.task_model.as_ref(), ) .await?; Ok::<Value, Error>(delegation) } .await;
 					return after_kept_step(
 						after_remote_effect(
 							created.id,
@@ -1249,7 +1217,7 @@ impl Builtin {
 					.as_ref()
 					.is_some_and(|standing| !standing.duty.trim().is_empty())
 				{
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed));
 				}
 				if let Some(node) = input["node"].as_str() {
 					input["node"] = json!(ctx.operations.deployment().parse_tool_node(node)?);
@@ -1337,7 +1305,7 @@ impl Builtin {
 			"setting_request" => {
 				use aidash_domain::setting_requests::{Form, KIND, Purge, is_tenant_configurator};
 				if !is_tenant_configurator(&ctx.run.agent_id) {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed));
 				}
 				let mut form: Form = serde_json::from_value(input)?;
 				if let Form::Purge {

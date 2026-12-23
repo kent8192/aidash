@@ -3,6 +3,7 @@ use crate::{
 	Error, Result,
 	ports::authorization::guard::{RunGuardScope, RunRefusal, UseRecheckScope},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::registry::bindings::builtin_agents::optional_tool;
 use aidash_domain::{
 	RunMetadata,
@@ -283,7 +284,9 @@ pub async fn authorize(
 ) -> Result<AgentConfig> {
 	match authorize_target(scope, run, read_context).await? {
 		AuthorizedRunTarget::Internal(agent) => Ok(*agent),
-		AuthorizedRunTarget::External(_) => Err(Error::Forbidden),
+		AuthorizedRunTarget::External(_) => {
+			Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
+		}
 	}
 }
 #[cfg(test)]

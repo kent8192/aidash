@@ -224,7 +224,9 @@ pub trait FileScopePort: Send {
 		_expected: Option<&str>,
 		_target: &aidash_domain::capabilities::extraction::PageTarget,
 	) -> Result<Option<Value>> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	/// Read a location in a Reference file.
 	async fn render_page(
