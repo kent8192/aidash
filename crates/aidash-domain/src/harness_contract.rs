@@ -161,7 +161,7 @@ fn push_block(text: &mut String, block: &str) {
 }
 
 /// The five statuses of a tool result, explained once because the shape of each tool's return
-/// is not sent to the model (ADR 0255). It follows the code that writes the envelope, so it is
+/// is not sent to the model (ADR 0258). It follows the code that writes the envelope, so it is
 /// the same under every contract.
 pub const RESULT_STATUSES: &str = r#"# Tool results
 
