@@ -33,8 +33,6 @@ pub enum PlanRefusal {
 	NoPlaybookTaskCanStart,
 	NotApplied { words: String },
 	ObservationStopNotOwnDuty,
-	NoPlaybookDraft,
-	PlaybookDraftUnread,
 }
 
 impl Explain for PlanRefusal {
@@ -186,16 +184,6 @@ impl Explain for PlanRefusal {
 				),
 				FailsAgain,
 			),
-			Self::NoPlaybookDraft => plain(
-				agent_code!("no_playbook_draft"),
-				statement!("No Playbook draft is pending."),
-				FailsAgain,
-			),
-			Self::PlaybookDraftUnread => plain(
-				agent_code!("playbook_draft_unread"),
-				statement!("The latest Playbook draft request is not yet read."),
-				MaySucceed,
-			),
 		}
 	}
 }
@@ -326,16 +314,6 @@ mod tests {
 		PlanRefusal::ObservationStopNotOwnDuty,
 		"observation_stop_not_own_duty",
 		"Only a Duty created by this Task Plan may stop when its observations end."
-	)]
-	#[case::no_playbook_draft(
-		PlanRefusal::NoPlaybookDraft,
-		"no_playbook_draft",
-		"No Playbook draft is pending."
-	)]
-	#[case::playbook_draft_unread(
-		PlanRefusal::PlaybookDraftUnread,
-		"playbook_draft_unread",
-		"The latest Playbook draft request is not yet read."
 	)]
 	fn a_refusal_has_its_own_code_and_text(
 		#[case] refusal: PlanRefusal,

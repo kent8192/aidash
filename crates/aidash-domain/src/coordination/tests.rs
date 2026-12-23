@@ -78,6 +78,11 @@ fn words() -> String {
 	"follow_up_refused",
 	"The team action was recorded, but a step after it was refused; the reason is quoted here."
 )]
+#[case::not_applied(
+	Refusal::ChangeNotApplied { words: words() },
+	"change_not_applied",
+	"Nothing was changed: the document has violations, which are quoted here."
+)]
 #[case::partly(
 	Refusal::ConfigurationPartlyApplied { words: words() },
 	"configuration_partly_applied",

@@ -88,6 +88,10 @@ pub enum Refusal {
 	ConfigurationUnread {
 		words: String,
 	},
+	/// `words` are the violations of the document, as JSON.
+	ChangeNotApplied {
+		words: String,
+	},
 	Task(task::TaskRefusal),
 	Subnode(crate::subnodes::Refusal),
 	TeamTool(team::TeamToolRefusal),
@@ -252,6 +256,15 @@ impl Explain for Refusal {
 			Self::Queue(refusal) => refusal.explain(),
 			Self::Migration(refusal) => refusal.explain(),
 			Self::Request(refusal) => refusal.explain(),
+			Self::ChangeNotApplied { words } => quoting(
+				agent_code!("change_not_applied"),
+				statement!(
+					"Nothing was changed: the document has violations, which are quoted here."
+				),
+				Unknown,
+				node,
+				words,
+			),
 			Self::ConfigurationUnread { words } => quoting(
 				agent_code!("configuration_unread"),
 				statement!(

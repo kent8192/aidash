@@ -44,9 +44,6 @@ pub enum CallRefusal {
 	DepartureReasonMissing,
 	FilesOnlyForLocalWork,
 	FilePathsNotDistinct,
-	SearchQueryMissing,
-	PlaybookIdMissing,
-	PlaybookVersionNotText,
 	GoalRequired,
 	PlaybooksNotReferences,
 	TooManyPlaybooks,
@@ -290,21 +287,6 @@ impl Explain for CallRefusal {
 			Self::FilePathsNotDistinct => plain(
 				agent_code!("file_paths_not_distinct"),
 				statement!("The file paths are empty or not distinct."),
-				FailsAgain,
-			),
-			Self::SearchQueryMissing => plain(
-				agent_code!("search_query_missing"),
-				statement!("The call has no search query."),
-				FailsAgain,
-			),
-			Self::PlaybookIdMissing => plain(
-				agent_code!("playbook_id_missing"),
-				statement!("The call has no Playbook id."),
-				FailsAgain,
-			),
-			Self::PlaybookVersionNotText => plain(
-				agent_code!("playbook_version_not_text"),
-				statement!("A Playbook version is not a string."),
 				FailsAgain,
 			),
 			Self::GoalRequired => plain(
@@ -794,21 +776,6 @@ mod tests {
 		CallRefusal::FilePathsNotDistinct,
 		"file_paths_not_distinct",
 		"The file paths are empty or not distinct."
-	)]
-	#[case::search_query_missing(
-		CallRefusal::SearchQueryMissing,
-		"search_query_missing",
-		"The call has no search query."
-	)]
-	#[case::playbook_id_missing(
-		CallRefusal::PlaybookIdMissing,
-		"playbook_id_missing",
-		"The call has no Playbook id."
-	)]
-	#[case::playbook_version_not_text(
-		CallRefusal::PlaybookVersionNotText,
-		"playbook_version_not_text",
-		"A Playbook version is not a string."
 	)]
 	#[case::goal_required(CallRefusal::GoalRequired, "goal_required", "The call has no Goal.")]
 	#[case::playbooks_not_references(

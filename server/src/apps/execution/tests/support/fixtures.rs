@@ -40,6 +40,9 @@ pub fn tool_receipt(stored: &Value) -> Value {
 	};
 	match serde_json::from_str::<Value>(text) {
 		Ok(quoted @ Value::Object(_)) if error["code"] == "untyped_error" => quoted,
+		Ok(violations @ Value::Array(_)) if error["code"] == "change_not_applied" => {
+			json!({"violations": violations})
+		}
 		_ => json!({"error": text}),
 	}
 }

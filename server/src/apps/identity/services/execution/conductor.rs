@@ -261,6 +261,32 @@ fn after_commit(result: Result<Value>, committed: bool) -> Result<Value> {
 	}
 }
 
+/// A changing call whose document broke a rule answers only the violations: nothing changed,
+/// so it is refused. A `revision` says the change was applied. `topology_check` exists to list
+/// violations, and `playbook_draft` types its own answers. The stored receipt is left as it is,
+/// so a replay reads the same.
+fn unapplied(op: &str, result: Result<Value>) -> Result<Value> {
+	let answer = result?;
+	if matches!(op, "topology_check" | "playbook_draft")
+		|| answer.get("revision").is_some()
+		|| answer.get("status").is_some()
+	{
+		return Ok(answer);
+	}
+	let Some(violations) = answer
+		.get("violations")
+		.filter(|found| found.as_array().is_some_and(|found| !found.is_empty()))
+	else {
+		return Ok(answer);
+	};
+	let mut receipt = aidash_domain::coordination::Refusal::ChangeNotApplied {
+		words: violations.to_string(),
+	}
+	.receipt("refused");
+	receipt["violations"] = violations.clone();
+	Ok(receipt)
+}
+
 /// The envelope a Playbook travels in: reference material written by its
 /// author, apart from the requester's instructions (contract section 3).
 pub(crate) fn playbook_envelope(
@@ -1133,7 +1159,7 @@ impl WorkerAuthority {
 		let result = self
 			.conduct_inner(outside, f, run, op, input, key, &mut committed)
 			.await;
-		after_commit(result, committed)
+		after_commit(unapplied(op, result), committed)
 	}
 
 	/// `committed` is set once the call's own transaction has kept its action.
@@ -1481,7 +1507,7 @@ pub(super) async fn invoke(
 	if op == "playbook_search" || (legacy && op == "topology_search") {
 		let query = input["query"]
 			.as_str()
-			.ok_or_else(|| Error::ToolRefused(CallRefusal::SearchQueryMissing.refused()))?;
+			.ok_or_else(|| Error::Invalid("A search query is required.".into()))?;
 		let search = aidash_domain::registry::Search {
 			kind: Some(aidash_domain::playbook::KIND.into()),
 			query: Some(query.into()),
@@ -1536,14 +1562,14 @@ pub(super) async fn invoke(
 		let reference = EntityRef {
 			id: input["id"]
 				.as_str()
-				.ok_or_else(|| Error::ToolRefused(CallRefusal::PlaybookIdMissing.refused()))?
+				.ok_or_else(|| Error::Invalid("A Playbook id is required.".into()))?
 				.into(),
 			version: match input.get("version") {
 				None => aidash_domain::registry::LATEST.into(),
 				Some(Value::String(version)) => version.clone(),
 				_ => {
-					return Err(Error::ToolRefused(
-						CallRefusal::PlaybookVersionNotText.refused(),
+					return Err(Error::Invalid(
+						"A Playbook version must be a string.".into(),
 					));
 				}
 			},
@@ -2298,5 +2324,59 @@ mod after_commit_tests {
 			after_commit(refused(), false),
 			Err(Error::ToolRefused(_))
 		));
+	}
+}
+
+#[cfg(test)]
+mod unapplied_tests {
+	use super::*;
+	use aidash_domain::tool::ReceiptRefusal;
+	use rstest::rstest;
+
+	fn violating() -> Value {
+		json!({"violations":[
+			{"rule":"form","code":"a","path":"/a","message":"first"},
+			{"rule":"form","code":"b","path":"/b","message":"second"}
+		]})
+	}
+
+	#[rstest]
+	#[case::topology("topology_apply")]
+	#[case::plan("task_plan_apply")]
+	#[case::handoff("work_handoff")]
+	fn a_change_that_broke_a_rule_is_rejected_with_every_violation(#[case] op: &str) {
+		let receipt = unapplied(op, Ok(violating())).unwrap();
+
+		assert_eq!(receipt["violations"], violating()["violations"]);
+		let result = serde_json::to_value(ReceiptRefusal::result(&receipt).unwrap()).unwrap();
+		assert_eq!(result["status"], "rejected", "{result}");
+		assert_eq!(result["error"]["code"], "change_not_applied", "{result}");
+		let quoted: Value =
+			serde_json::from_str(result["error"]["quotes"][0]["text"].as_str().unwrap()).unwrap();
+		assert_eq!(quoted, violating()["violations"]);
+	}
+
+	#[rstest]
+	#[case::check("topology_check", violating())]
+	#[case::draft("playbook_draft", violating())]
+	#[case::applied("topology_apply", json!({"revision":2,"violations":[]}))]
+	#[case::preview("topology_apply", json!({"revision":2,"violations":[{"code":"a"}]}))]
+	#[case::nothing_found("task_plan_apply", json!({"violations":[]}))]
+	fn other_answers_are_left_as_they_are(#[case] op: &str, #[case] answer: Value) {
+		assert_eq!(unapplied(op, Ok(answer.clone())).unwrap(), answer);
+	}
+
+	#[rstest]
+	fn a_replayed_receipt_gives_the_same_answer() {
+		let stored = violating();
+
+		let first = unapplied("topology_apply", Ok(stored.clone())).unwrap();
+		let replayed = unapplied("topology_apply", Ok(stored)).unwrap();
+
+		assert_eq!(first, replayed);
+		assert_eq!(
+			unapplied("topology_apply", Ok(first.clone())).unwrap(),
+			first
+		);
 	}
 }
