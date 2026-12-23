@@ -1500,37 +1500,40 @@ impl Access {
 	}
 
 	/// Revalidate another saved disclosure authority using existing pool capacity.
-	pub(crate) async fn begin_on(
-		pool: &Pool,
-		node: &str,
+	pub(crate) fn begin_on<'a>(
+		pool: &'a Pool,
+		node: &'a str,
 		wire: Option<crate::apps::federation::remote::services::wire::Wire>,
-		identity: &SubjectIdentity,
+		identity: &'a SubjectIdentity,
 		proof: Proof,
-	) -> Result<Self> {
-		if matches!(proof, Proof::Now { .. }) {
-			identity.check_binding(pool).await?;
-		}
-		let mut tx = pool.begin(&identity.tenancy()?).await?;
-		let snapshot = match proof {
-			Proof::Now { exclusive } => match identity.lock_with_mode(&mut tx, exclusive).await {
-				Ok(snapshot) => snapshot,
-				Err(error) => return Err(tx.abandon(error).await),
-			},
-			Proof::AtRefresh => PolicySnapshot {
-				revision: 0,
-				bundle: PolicyBundle {
-					evaluation_chain: None,
-					tenant: identity.tenant.clone(),
-					subjects: Default::default(),
-					groups: Default::default(),
-					roles: Default::default(),
-					policies: vec![],
+	) -> BoxFuture<'a, Result<Self>> {
+		Box::pin(async move {
+			if matches!(proof, Proof::Now { .. }) {
+				identity.check_binding(pool).await?;
+			}
+			let mut tx = pool.begin(&identity.tenancy()?).await?;
+			let snapshot = match proof {
+				Proof::Now { exclusive } => match identity.lock_with_mode(&mut tx, exclusive).await
+				{
+					Ok(snapshot) => snapshot,
+					Err(error) => return Err(tx.abandon(error).await),
 				},
-			},
-		};
-		Ok(Self::from_transaction(
-			tx, pool, node, wire, identity, snapshot,
-		))
+				Proof::AtRefresh => PolicySnapshot {
+					revision: 0,
+					bundle: PolicyBundle {
+						evaluation_chain: None,
+						tenant: identity.tenant.clone(),
+						subjects: Default::default(),
+						groups: Default::default(),
+						roles: Default::default(),
+						policies: vec![],
+					},
+				},
+			};
+			Ok(Self::from_transaction(
+				tx, pool, node, wire, identity, snapshot,
+			))
+		})
 	}
 
 	pub(crate) fn from_transaction(
@@ -2776,7 +2779,7 @@ impl Access {
 		let mut disposed = true;
 		if result.is_ok() {
 			if let Err(error) = finisher.write(&mut tx, true).await {
-				disposed = match tx.rollback().await {
+				disposed = match erased(tx.rollback()).await {
 					Ok(()) => true,
 					Err(rollback_error) => {
 						tracing::warn!(%rollback_error, "rolling back after audit append failure failed");
@@ -2785,12 +2788,12 @@ impl Access {
 				};
 				return (Err(error), disposed);
 			}
-			if let Err(error) = tx.commit().await {
+			if let Err(error) = erased(tx.commit()).await {
 				disposed = !crate::database::native::is_unconfirmed_disposal(&error);
 				return (Err(error), disposed);
 			}
 		} else {
-			if let Err(error) = tx.rollback().await {
+			if let Err(error) = erased(tx.rollback()).await {
 				// Keep the operation's cause and still attempt a durable denial.
 				disposed = false;
 				tracing::warn!(%error, "rolling back a failed authority operation failed");
@@ -2818,7 +2821,7 @@ impl Access {
 		}
 		if finisher.audit_at_end
 			&& disposed
-			&& let Err(error) = auxiliary::before_effect().await
+			&& let Err(error) = erased(auxiliary::before_effect()).await
 		{
 			disposed = !crate::database::native::is_unconfirmed_disposal(&error);
 			if result.is_ok() {
@@ -2830,6 +2833,12 @@ impl Access {
 		// which Node could not answer.
 		(result.map_err(|error| finisher.named(error)), disposed)
 	}
+}
+
+/// End a step's concrete type here, so that the generic
+/// [`Access::complete_disposing`] does not repeat it for every `T` (#2245).
+fn erased<'a, T>(step: impl Future<Output = T> + Send + 'a) -> BoxFuture<'a, T> {
+	Box::pin(step)
 }
 
 struct AuditFinisher {
@@ -2851,41 +2860,45 @@ impl AuditFinisher {
 
 	/// Write what waited in a transaction of its own, once the authority's
 	/// transaction was rolled back. Also returns whether that transaction ended.
-	async fn write_alone(&mut self, decisions: bool) -> (Result<()>, bool) {
-		let mut rolled_back = true;
-		let written: Result<()> = async {
-			let scope = self.identity.tenancy()?;
-			let mut audit = self.pool.begin_audit(&scope).await?;
-			if let Err(error) = self.write(&mut audit, decisions).await {
-				rolled_back = audit.rollback().await.is_ok();
-				return Err(error);
+	fn write_alone(&mut self, decisions: bool) -> BoxFuture<'_, (Result<()>, bool)> {
+		Box::pin(async move {
+			let mut rolled_back = true;
+			let written: Result<()> = async {
+				let scope = self.identity.tenancy()?;
+				let mut audit = self.pool.begin_audit(&scope).await?;
+				if let Err(error) = self.write(&mut audit, decisions).await {
+					rolled_back = audit.rollback().await.is_ok();
+					return Err(error);
+				}
+				audit.commit().await
 			}
-			audit.commit().await
-		}
-		.await;
-		let confirmed = rolled_back
-			&& written
-				.as_ref()
-				.err()
-				.is_none_or(|error| !crate::database::native::is_unconfirmed_disposal(error));
-		(written, confirmed)
+			.await;
+			let confirmed = rolled_back
+				&& written
+					.as_ref()
+					.err()
+					.is_none_or(|error| !crate::database::native::is_unconfirmed_disposal(error));
+			(written, confirmed)
+		})
 	}
 
 	/// Write the audit rows that waited for the end of the authority in `tx`.
-	async fn write(
-		&mut self,
-		tx: &mut crate::database::native::Transaction,
+	fn write<'a>(
+		&'a mut self,
+		tx: &'a mut crate::database::native::Transaction,
 		decisions: bool,
-	) -> Result<()> {
-		for reads in std::mem::take(&mut self.pending_reads) {
-			reads.write(tx).await?;
-		}
-		if decisions {
-			let rows = Access::take_decisions(&mut self.pending_decisions);
-			AuthorizationDecision::append_unrecorded(tx.as_mut(), &self.identity.tenant, rows)
-				.await?;
-		}
-		Ok(())
+	) -> BoxFuture<'a, Result<()>> {
+		Box::pin(async move {
+			for reads in std::mem::take(&mut self.pending_reads) {
+				reads.write(tx).await?;
+			}
+			if decisions {
+				let rows = Access::take_decisions(&mut self.pending_decisions);
+				AuthorizationDecision::append_unrecorded(tx.as_mut(), &self.identity.tenant, rows)
+					.await?;
+			}
+			Ok(())
+		})
 	}
 
 	fn named(&self, error: Error) -> Error {
