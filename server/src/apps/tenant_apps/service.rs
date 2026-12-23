@@ -1332,8 +1332,7 @@ pub(super) async fn store_app_package(
 			test_script_version(outside, &f.store, &identity.tenant, &version, &config).await?;
 		tested.push((version, gate));
 	}
-	// The uploads keep the packages from collection until the version commits.
-	let mut uploads = Vec::new();
+	// The gates keep the packages from collection until the version commits.
 	scoped(outside, f, identity, async |access| {
 		let tenant = access.identity.tenant.clone();
 		let lineage = require_new_version(
@@ -1345,9 +1344,8 @@ pub(super) async fn store_app_package(
 			listing.as_ref(),
 		)
 		.await?;
-		for (version, (bundles, report)) in tested {
-			uploads
-				.extend(record_script_version(&f.store, access, &version, &bundles, report).await?);
+		for (version, gate) in &mut tested {
+			record_script_version(access, version, gate).await?;
 		}
 		let (customized_from, base_files) = lineage
 			.map(|lineage| (lineage.from, lineage.base_files))
@@ -1384,7 +1382,7 @@ pub(super) async fn store_app_package(
 		Ok(())
 	})
 	.await?;
-	drop(uploads);
+	drop(tested);
 	get_tenant_app(outside, f, identity, builtins, &app_id).await
 }
 

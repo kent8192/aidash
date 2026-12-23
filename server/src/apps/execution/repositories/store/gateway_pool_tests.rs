@@ -21,12 +21,7 @@ async fn gateway_runtime_views_reuse_the_same_eight_connections() {
 	let views = [&store, &isolated, &worker, &recovery];
 	pool.close().await;
 	for view in views {
-		for handle in [
-			&view.pool,
-			&view.control_pool,
-			&view.restoration_pool,
-			&view.scratch_upload_pool,
-		] {
+		for handle in [&view.pool, &view.control_pool, &view.restoration_pool] {
 			assert_eq!(handle.usage().max, 8);
 			assert!(handle.driver().is_closed());
 		}

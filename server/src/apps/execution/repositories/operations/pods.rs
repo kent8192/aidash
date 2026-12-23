@@ -12,7 +12,7 @@ use crate::{
 			},
 			services::execution_pod_command::pod_settings,
 		},
-		workspaces::repositories::scratch,
+		workspaces::repositories::{attachment_bytes::AttachmentBytes, scratch},
 	},
 	authorization::{access::Access, identity::SubjectIdentity},
 	config::ScratchOperatorPolicy,
@@ -158,6 +158,7 @@ async fn runs_duty_script(
 	tenant: &str,
 	task: Uuid,
 ) -> NativeResult<bool> {
+	// orm-query-exception: a scoped pool, which takes no ORM query, may run it too
 	let sql = Query::select()
 		.column(Alias::new("id"))
 		.from(Alias::new("tasks"))
@@ -767,6 +768,8 @@ pub(crate) enum OutsideWork {
 	Place(Box<Admitted>),
 	/// Read a saved Task Layer or the Space Base.
 	Read(Box<task_pods::view::Read>),
+	/// Read a Thread Attachment the Run may copy.
+	Attachment(Box<AttachmentBytes>),
 }
 
 /// What [`OutsideWork`] returned, for the call made again.
@@ -774,6 +777,7 @@ pub(crate) enum OutsideWork {
 pub(crate) enum OutsideDone {
 	Placed(Box<Placed>),
 	Read(Box<task_pods::view::Drawn>),
+	Attachment { digest: String, bytes: bytes::Bytes },
 }
 
 impl OutsideWork {
@@ -787,6 +791,10 @@ impl OutsideWork {
 				Ok(OutsideDone::Placed(Box::new(admitted.place(store).await?)))
 			}
 			Self::Read(read) => Ok(OutsideDone::Read(Box::new(read.run(outside, store).await?))),
+			Self::Attachment(attachment) => Ok(OutsideDone::Attachment {
+				digest: attachment.digest().to_owned(),
+				bytes: attachment.read(store, outside).await?.into(),
+			}),
 		}
 	}
 }
@@ -796,6 +804,10 @@ impl std::fmt::Debug for OutsideWork {
 		match self {
 			Self::Place(admitted) => f.debug_tuple("Place").field(admitted).finish(),
 			Self::Read(read) => f.debug_tuple("Read").field(read).finish(),
+			Self::Attachment(attachment) => f
+				.debug_tuple("Attachment")
+				.field(&attachment.digest())
+				.finish(),
 		}
 	}
 }
@@ -805,6 +817,7 @@ impl std::fmt::Display for OutsideWork {
 		f.write_str(match self {
 			Self::Place(_) => "the Task Pod must be placed outside this transaction",
 			Self::Read(_) => "the saved tree must be read outside this transaction",
+			Self::Attachment(_) => "the attachment must be read outside this transaction",
 		})
 	}
 }
@@ -1037,8 +1050,6 @@ pub(crate) async fn recheck_attachment_space(
 	}
 	// A replacement Pod can serve the same Scratch Space. Publish only the
 	// bytes or Goal evidence read under the current placement and authority.
-	// Forbidden pauses the Run for a resume. A Conflict here would not retry:
-	// the worker classifies it as `ExecutionFailure::Other` and fails the Run.
 	// Another server process, or this one after a long idle, holds a different
 	// secret. Recheck the original credential against its durable Run and
 	// Space binding (#1466).
@@ -1060,11 +1071,25 @@ pub(crate) async fn recheck_attachment_space(
 			.space_id()
 			.is_none_or(|space| space.to_string() != current.scratch_space_id())
 		|| pod.settings != current.settings
-		|| pod.runtime.execution_fence() != current.runtime.execution_fence()
 	{
-		return Err(aidash_application::Error::Forbidden);
+		return Err(Error::Forbidden);
 	}
-	Ok(())
+	match (
+		pod.runtime.execution_fence(),
+		current.runtime.execution_fence(),
+	) {
+		(read, now) if read == now => Ok(()),
+		// The Task's Pod was replaced, which advances its Task generation too
+		// (ADR 0181). The worker tries the step again and reads the replacement;
+		// a Conflict would fail the Run and Forbidden would pause it as if its
+		// grant were gone (#1719).
+		(Some(read), Some(now)) if read.task_id == now.task_id => Err(Error::Unavailable(
+			"the Task Pod was replaced while a file was read".into(),
+		)),
+		_ => Err(Error::ForbiddenBecause(
+			aidash_domain::forbidden::ForbiddenReason::ReadRecheckFailed,
+		)),
+	}
 }
 
 /// The running Pod of another Task in the Run's Scratch Space, to read its Task
@@ -1626,6 +1651,20 @@ impl Repository<'_> {
 				let Some(prior) = prior else {
 					return Ok(None);
 				};
+				// Only this mark is still added to an ended result. The rest can have
+				// been erased since the caller read it.
+				let mut marked = prior.clone();
+				let result =
+					if aidash_domain::capabilities::operations::projection::ACTIVE_OPERATION_STATES
+						.contains(&expected)
+					{
+						result
+					} else {
+						if let Some(confirmed) = result.get("run_stop_confirmed") {
+							marked["run_stop_confirmed"] = confirmed.clone();
+						}
+						&marked
+					};
 				if state == "prepared" && prior["pod_status"].is_string() {
 					return Ok(None);
 				}

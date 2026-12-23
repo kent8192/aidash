@@ -437,6 +437,7 @@ export function SeatFields({
 /// Absent while editing a Playbook: a person sets the limit for the Thread
 /// after starting it (ADR 0193).
 export type LimitEditor = {
+  revisions: Record<string, number>;
   limits: import("./api").QueueLimit[];
   save: (
     queue: string,
@@ -467,7 +468,11 @@ function QueueLimitFields({
         label={t("topMaxConcurrency")}
         value={current ? String(current.max_concurrency) : ""}
         save={(raw) => {
-          const expected_revision = current?.revision ?? 0;
+          const expected_revision =
+            current?.revision ??
+            (Object.hasOwn(editor.revisions, queue)
+              ? editor.revisions[queue]
+              : 0);
           const trimmed = raw.trim();
           if (!trimmed) {
             if (current) editor.save(queue, null, expected_revision);

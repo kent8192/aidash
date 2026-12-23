@@ -13,7 +13,7 @@ use crate::{
 		native::{self, Pool, Transaction},
 	},
 };
-use aidash_application::tenancy::TenancyScope;
+use aidash_application::{OutsideTx, ports::blob_store::BlobReader, tenancy::TenancyScope};
 use futures_util::StreamExt as _;
 use reinhardt::query::{
 	Expr, ExprTrait, IntoIden, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
@@ -486,34 +486,47 @@ impl Reservation {
 		Ok(())
 	}
 
-	pub(crate) async fn put(
-		&self,
-		input: aidash_application::ports::blob_store::BlobReader,
-	) -> Result<Stored> {
+	pub(crate) async fn put(&self, outside: &mut OutsideTx, input: BlobReader) -> Result<Stored> {
+		let (hash, transfer) = self.transfer()?;
+		let placed = self
+			.runtime
+			.store_verified(outside, transfer, input)
+			.await?;
+		Ok(Stored {
+			id: self.id,
+			hash,
+			placed,
+		})
+	}
+
+	/// [`Self::put`] while the caller keeps its issuer's authority open.
+	pub(crate) async fn put_held(&self, input: BlobReader) -> Result<Stored> {
+		let (hash, transfer) = self.transfer()?;
+		let placed = self.runtime.store_verified_held(transfer, input).await?;
+		Ok(Stored {
+			id: self.id,
+			hash,
+			placed,
+		})
+	}
+
+	fn transfer(&self) -> Result<(String, Transfer<'_>)> {
 		let bound = self.bound.as_ref().ok_or_else(changed)?;
 		let digest = bound
 			.hash
 			.parse()
 			.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
-		let placed = self
-			.runtime
-			.store_verified(
-				Transfer {
-					pool: &self.pool,
-					tenant: &self.tenant,
-					reservation: self.id,
-					digest,
-					size: self.size as u64,
-					target: bound.target,
-				},
-				input,
-			)
-			.await?;
-		Ok(Stored {
-			id: self.id,
-			hash: bound.hash.clone(),
-			placed,
-		})
+		Ok((
+			bound.hash.clone(),
+			Transfer {
+				pool: &self.pool,
+				tenant: &self.tenant,
+				reservation: self.id,
+				digest,
+				size: self.size as u64,
+				target: bound.target,
+			},
+		))
 	}
 
 	/// A mismatch discards the source upload. It can only be reported

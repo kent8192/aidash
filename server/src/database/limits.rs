@@ -309,7 +309,7 @@ pub(super) fn unconfirmed_rollback_with(
 
 /// An operation refused on a root whose earlier transaction was not proven
 /// closed. Nothing was opened, and a fresh root may retry it.
-pub(super) fn refused_after_unconfirmed(
+pub(crate) fn refused_after_unconfirmed(
 	refusal: aidash_application::outside_tx::UnconfirmedDisposal,
 ) -> reinhardt::core::exception::Error {
 	DatabaseError::new(DatabaseErrorKind::Connection, refusal.to_string())

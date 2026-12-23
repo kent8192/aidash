@@ -333,6 +333,7 @@ impl Worker {
 				continue;
 			};
 			if head.length.is_some_and(|l| l == head.offset) {
+				self.last_progress = Instant::now();
 				return Ok(());
 			}
 			if source.as_ref().is_none_or(|s| s.position != head.offset) {

@@ -84,28 +84,57 @@ pub async fn write<R: MappingRepository>(
 /// subject for a Node of another Tenant, or the Tenant's own subject.
 /// Admission already decided that the sender may reach the Node; this holds
 /// the credential, policy and mapping leases for the operation itself.
-pub async fn access<R: MappingRepository>(
-	repository: &R,
-	admitted: &Admitted,
+pub async fn with_access<'o, R: MappingRepository, T: Send + 'o>(
+	outside: &'o mut OutsideTx,
+	repository: &'o R,
+	admitted: &'o Admitted,
 	exclusive: bool,
-) -> Result<R::Access> {
+	work: impl for<'s> FnOnce(
+		&'s mut dyn MappingAccess,
+		crate::outside_tx::Within<'s, 'o>,
+	) -> futures_util::future::BoxFuture<'s, Result<T>>
+	+ Send
+	+ 'o,
+) -> Result<T> {
 	match &admitted.acting {
 		Acting::SameTenant { subject } => {
 			identifier(subject)?;
-			let scope = repository
-				.begin_subject(&admitted.tenant, subject, exclusive)
+			let source = admitted.sender.clone();
+			let subject_owned = subject.clone();
+			let slot = Arc::new(Mutex::new(None::<T>));
+			let slot_for_work = Arc::clone(&slot);
+			repository
+				.with_subject(
+					outside,
+					admitted.tenant.clone(),
+					subject.clone(),
+					exclusive,
+					Box::new(move |scope, within| {
+						Box::pin(async move {
+							same_tenant(scope, &source, &subject_owned)?;
+							let value = work(scope, within).await?;
+							*slot_for_work.lock().expect("peer mapping access slot") = Some(value);
+							Ok(())
+						})
+					}),
+				)
 				.await
 				.map_err(authority_error)?;
-			same_tenant(scope, &admitted.sender, subject)
+			slot.lock()
+				.expect("peer mapping access slot")
+				.take()
+				.ok_or_else(|| Error::Internal("peer mapping access lost its value".into()))
 		}
 		Acting::Mapped { subject, .. } => {
-			mapped(
+			with_mapped(
+				outside,
 				repository,
 				&admitted.tenant,
 				&admitted.receiver.node,
 				&admitted.sender,
 				subject,
 				exclusive,
+				work,
 			)
 			.await
 		}
@@ -115,14 +144,22 @@ pub async fn access<R: MappingRepository>(
 
 /// The authority of the local subject that `source`'s `subject` is mapped to
 /// at `node`.
-pub async fn mapped<R: MappingRepository>(
-	repository: &R,
-	tenant: &TenantName,
-	node: &NodeName,
-	source: &NodeAddress,
-	subject: &str,
+#[allow(clippy::too_many_arguments)]
+pub async fn with_mapped<'o, R: MappingRepository, T: Send + 'o>(
+	outside: &'o mut OutsideTx,
+	repository: &'o R,
+	tenant: &'o TenantName,
+	node: &'o NodeName,
+	source: &'o NodeAddress,
+	subject: &'o str,
 	exclusive: bool,
-) -> Result<R::Access> {
+	work: impl for<'s> FnOnce(
+		&'s mut dyn MappingAccess,
+		crate::outside_tx::Within<'s, 'o>,
+	) -> futures_util::future::BoxFuture<'s, Result<T>>
+	+ Send
+	+ 'o,
+) -> Result<T> {
 	identifier(subject)?;
 	let mapping = repository
 		.resolved(tenant, node, source, subject)
@@ -132,35 +169,63 @@ pub async fn mapped<R: MappingRepository>(
 		.credential_subject(&mapping)
 		.await?
 		.ok_or(Error::Forbidden)?;
-	let scope = repository
-		.begin_access(&mapping, &local_subject, exclusive)
+	let deployment = repository.deployment().clone();
+	let tenant = tenant.clone();
+	let node = node.clone();
+	let source = source.clone();
+	let subject = subject.to_owned();
+	let expected = mapping.clone();
+	let slot = Arc::new(Mutex::new(None::<T>));
+	let slot_for_work = Arc::clone(&slot);
+	repository
+		.with_access(
+			outside,
+			mapping,
+			local_subject,
+			exclusive,
+			Box::new(move |scope, within| {
+				Box::pin(async move {
+					check_mapping(
+						scope,
+						&deployment,
+						&tenant,
+						&node,
+						&source,
+						&subject,
+						&expected,
+					)
+					.await?;
+					let value = work(scope, within).await?;
+					*slot_for_work.lock().expect("peer mapping access slot") = Some(value);
+					Ok(())
+				})
+			}),
+		)
 		.await
 		.map_err(authority_error)?;
-	check_mapping(
-		scope,
-		repository.deployment(),
-		tenant,
-		node,
-		source,
-		subject,
-		&mapping,
-	)
-	.await
+	slot.lock()
+		.expect("peer mapping access slot")
+		.take()
+		.ok_or_else(|| Error::Internal("peer mapping access lost its value".into()))
 }
 
-pub fn same_tenant<A: MappingAccess>(scope: A, source: &NodeAddress, subject: &str) -> Result<A> {
+pub fn same_tenant(
+	scope: &mut (impl MappingAccess + ?Sized),
+	source: &NodeAddress,
+	subject: &str,
+) -> Result<()> {
 	described(scope, source, "tenant", subject)
 }
 
-pub async fn check_mapping<A: MappingAccess>(
-	mut scope: A,
+pub async fn check_mapping(
+	scope: &mut (impl MappingAccess + ?Sized),
 	deployment: &aidash_domain::nodes::DeploymentId,
 	tenant: &TenantName,
 	node: &NodeName,
 	source: &NodeAddress,
 	subject: &str,
 	mapping: &Mapping,
-) -> Result<A> {
+) -> Result<()> {
 	if scope.current(tenant, node, source, subject).await?.as_ref() != Some(mapping) {
 		return Err(Error::Forbidden);
 	}
@@ -176,12 +241,12 @@ pub async fn check_mapping<A: MappingAccess>(
 }
 
 /// What the receiving policy and audit know about where the request came from.
-fn described<A: MappingAccess>(
-	mut scope: A,
+fn described(
+	scope: &mut (impl MappingAccess + ?Sized),
 	source: &NodeAddress,
 	source_scope: &str,
 	subject: &str,
-) -> Result<A> {
+) -> Result<()> {
 	scope.environment()["transport"] = json!("federation");
 	scope.environment()["source_node"] = json!(source.to_string());
 	scope.environment()["source_scope"] = json!(source_scope);
@@ -189,7 +254,7 @@ fn described<A: MappingAccess>(
 		"source_node": source.to_string(),
 		"source_subject": subject,
 	});
-	Ok(scope)
+	Ok(())
 }
 #[cfg(test)]
 mod tests;

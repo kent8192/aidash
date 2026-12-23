@@ -173,10 +173,12 @@ impl CoreFixture {
 			#[cfg(feature = "capability-runtime-tests")]
 			if let Some(id) = self.runtime_space {
 				use aidash_application::ports::capabilities::execution_pod::ExecutionPodRuntime;
-				self.task_pod_runner()
-					.delete(&id.to_string())
-					.await
-					.unwrap();
+				let runner = self.task_pod_runner();
+				aidash_server::database::run_owner(aidash_server::database::run_root(
+					async |outside| runner.delete(outside, &id.to_string()).await,
+				))
+				.await
+				.unwrap();
 			}
 			// Tear down only this fixture's persisted interpreter identities. The
 			// real node guardian proves termination before the database is removed.

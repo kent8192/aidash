@@ -1,7 +1,10 @@
 //! The files of published app versions, kept beside their Listings (#1658 d35).
-use crate::{Error, Result};
+use crate::{Error, Result, apps::marketplace::models::PublishedVersion};
 use aidash_domain::apps::REGISTRY_KIND;
-use reinhardt::db::{backends::TransactionExecutor, orm::execution::convert_values};
+use reinhardt::db::{
+	backends::TransactionExecutor,
+	orm::{Model, execution::convert_values},
+};
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
@@ -63,22 +66,16 @@ pub(crate) async fn published(
 	tx: &mut crate::database::native::Transaction,
 	key: &str,
 ) -> Result<Option<PublishedApp>> {
-	let row = crate::database::native::query(
-		&Query::select()
-			.columns(["owner", "source_id", "source_version"].map(Alias::new))
-			.from(Alias::new("marketplace_versions"))
-			.and_where(Expr::col("key").eq(key))
-			.and_where(Expr::col("kind").eq(REGISTRY_KIND))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(&mut *tx)
-	.await?;
-	row.map(|row| {
-		Ok(PublishedApp {
-			owner: row.try_get("owner")?,
-			app_id: row.try_get("source_id")?,
-			version: row.try_get("source_version")?,
-		})
-	})
-	.transpose()
+	let row = PublishedVersion::objects()
+		.filter(PublishedVersion::field_key().eq(key.to_owned()))
+		.filter(PublishedVersion::field_kind().eq(REGISTRY_KIND.to_owned()))
+		.all_with_executor(tx)
+		.await
+		.map_err(reinhardt::core::exception::Error::from)?
+		.pop();
+	Ok(row.map(|row| PublishedApp {
+		owner: row.owner,
+		app_id: row.source_id,
+		version: row.source_version,
+	}))
 }

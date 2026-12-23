@@ -79,6 +79,7 @@ impl Executor<'_> {
 					window: None,
 					purpose: Purpose::MemoryRole,
 					harness_contract: agent.harness_contract,
+					prompt_cache: agent.prompt_cache,
 					retry_key: Some(format!("external-agent-findings:{}", target.exchange_id)),
 				},
 				|text| {

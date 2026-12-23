@@ -1,5 +1,8 @@
 //! Native authority transactions and unchanged PostgreSQL statements implement outbound ports.
-use super::capability_records::{domain, native};
+use super::{
+	capability_objects::NewObject,
+	capability_records::{domain, native},
+};
 use crate::apps::execution::capabilities::services::{
 	approvals,
 	records::{self, Record as NativeRecord},
@@ -154,14 +157,33 @@ impl OutboundRepository for Repository {
 		final_url: &str,
 	) -> Result<()> {
 		let identity = identity_for(record)?;
+		let object = self
+			.store
+			.capabilities
+			.stage_bytes(
+				outside,
+				&self.store.pool,
+				&identity.tenant,
+				NewObject {
+					area: record.area_id,
+					kind: "network_output",
+					size: bytes.len() as u64,
+					grandfather_existing: false,
+				},
+				bytes,
+				None,
+			)
+			.await?;
+		let area = record.area_id;
 		Access::scoped(outside, &self.store, &identity, async |access| {
 			let mut record = domain(records::get(access, record.id, "outbound").await?);
 			let run = approvals::authorize(&self.store, access, &native(&record)).await?;
-			let (file_id, digest) = self
-				.store
-				.capabilities
-				.put(access, record.area_id, "network_output", bytes)
-				.await?;
+			if record.area_id != area {
+				return Err(crate::Error::Conflict(
+					"Web request output area changed".into(),
+				));
+			}
+			let (file_id, digest) = object.publish(access).await?;
 			completed(&mut record, file_id, digest, status, bytes, final_url);
 			let mut current = native(&record);
 			records::update(access, &mut current).await?;

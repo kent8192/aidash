@@ -36,6 +36,7 @@ const MAINTENANCE: TenancyScope =
 #[cfg(test)]
 mod tests;
 pub(crate) use completion::completion_ready;
+pub(crate) use managed::{credential, queue_drive_revision};
 const MAX_VERSIONED_SOURCE_BYTES: usize = 1024 * 1024;
 const DUTY_AUTHORITY_UNAVAILABLE: &str = "memory_duty_authority_unavailable";
 pub(super) const SETTLE_POLICY: SettlementPolicy = leased_settlement::DEFAULT_POLICY;
@@ -760,6 +761,14 @@ pub(crate) async fn sweep(
 	)
 	.await;
 	super::memory_documents::phase2::sweep(&store.pool).await?;
+	let reconciled =
+		crate::apps::knowledge::services::memory_reconciliation::sweep(outside, store).await;
+	match reconciled {
+		Ok(_) => {}
+		Err(error) if !outside.is_usable() => return Err(error),
+		// What the jobs above achieved does not depend on it.
+		Err(error) => tracing::warn!(%error, "memory reconciliation failed"),
+	}
 	let mut processed = 0;
 	for outcome in outcomes {
 		if outcome.map_err(|error| Error::Internal(error.to_string()))?? {

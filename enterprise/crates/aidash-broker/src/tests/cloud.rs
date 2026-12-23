@@ -10,7 +10,7 @@ use aidash_application::{
 		Context, Inference, KeylessAccess, MaintenancePurpose, Operation as CallOperation,
 		ProviderAccess, Source as AccessSource, TenantAccess,
 	},
-	provider_credentials::{Repository, Scope},
+	provider_credentials::{Claim, ClaimOutcome, Repository},
 };
 use aidash_domain::provider_credentials::{
 	Binding, Provider, ProviderCredential, State as CredentialState,
@@ -29,21 +29,8 @@ struct Repo {
 }
 #[async_trait]
 impl Repository for Repo {
-	async fn begin(&self, _: &str) -> aidash_application::Result<Box<dyn Scope>> {
+	async fn get(&self, _tenant: &str, id: Uuid) -> aidash_application::Result<ProviderCredential> {
 		self.begins.fetch_add(1, Ordering::SeqCst);
-		Ok(Box::new(self.clone()))
-	}
-	async fn reconciliation_candidates(
-		&self,
-		_after: Option<Uuid>,
-		_limit: usize,
-	) -> aidash_application::Result<Vec<ProviderCredential>> {
-		Ok(vec![])
-	}
-}
-#[async_trait]
-impl Scope for Repo {
-	async fn get(&mut self, id: Uuid) -> aidash_application::Result<ProviderCredential> {
 		self.rows
 			.lock()
 			.unwrap()
@@ -51,35 +38,73 @@ impl Scope for Repo {
 			.cloned()
 			.ok_or_else(|| aidash_application::Error::NotFound("Provider Credential".into()))
 	}
-	async fn bindings(&mut self) -> aidash_application::Result<Vec<Binding>> {
+	async fn bindings(&self, _tenant: &str) -> aidash_application::Result<Vec<Binding>> {
 		Ok(self.bindings.lock().unwrap().clone())
 	}
-	async fn commit(self: Box<Self>) -> aidash_application::Result<()> {
-		Ok(())
-	}
 	async fn list(
-		&mut self,
+		&self,
+		_: &str,
 		_: usize,
 		_: usize,
 	) -> aidash_application::Result<Vec<ProviderCredential>> {
 		unreachable!()
 	}
-	async fn count(&mut self) -> aidash_application::Result<usize> {
+	async fn count(&self, _: &str) -> aidash_application::Result<usize> {
 		unreachable!()
 	}
-	async fn insert(&mut self, _: &ProviderCredential) -> aidash_application::Result<()> {
+	async fn acquire_claim(&self, _: &str, _: i64) -> aidash_application::Result<ClaimOutcome> {
 		unreachable!()
 	}
-	async fn save(
-		&mut self,
+	async fn release_claim(&self, _: &str, _: Claim) -> aidash_application::Result<()> {
+		unreachable!()
+	}
+	async fn get_fenced(
+		&self,
+		_: &str,
+		_: Claim,
+		_: Uuid,
+	) -> aidash_application::Result<ProviderCredential> {
+		unreachable!()
+	}
+	async fn bindings_fenced(&self, _: &str, _: Claim) -> aidash_application::Result<Vec<Binding>> {
+		unreachable!()
+	}
+	async fn insert_fenced(
+		&self,
+		_: &str,
+		_: Claim,
+		_: usize,
+		_: &ProviderCredential,
+	) -> aidash_application::Result<()> {
+		unreachable!()
+	}
+	async fn save_fenced(
+		&self,
+		_: &str,
+		_: Claim,
+		_: i64,
 		_: &ProviderCredential,
 		_: &str,
 		_: &str,
 	) -> aidash_application::Result<()> {
 		unreachable!()
 	}
-	async fn bind(&mut self, _: &Binding, _: &str) -> aidash_application::Result<()> {
+	async fn bind_fenced(
+		&self,
+		_: &str,
+		_: Claim,
+		_: i64,
+		_: &Binding,
+		_: &str,
+	) -> aidash_application::Result<()> {
 		unreachable!()
+	}
+	async fn reconciliation_candidates(
+		&self,
+		_after: Option<Uuid>,
+		_limit: usize,
+	) -> aidash_application::Result<Vec<ProviderCredential>> {
+		Ok(vec![])
 	}
 }
 struct Signer {

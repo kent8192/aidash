@@ -1,5 +1,8 @@
 //! Verified readers and publication guards keep concrete files and transactions outside use cases.
-use crate::Result;
+use crate::{
+	Result,
+	capabilities::files::stored::{Attempt, StoredAnswer, StoredQuery},
+};
 use aidash_domain::{
 	RunMetadata,
 	capabilities::{operations::MountedFile, sessions::Area},
@@ -52,11 +55,11 @@ pub enum ScratchSource {
 		unfolded: Vec<Value>,
 	},
 }
+/// The bytes of stored files, for whoever answers a [`StoredQuery`].
 #[async_trait]
-pub trait VerifiedFile: Send {
-	async fn read_range(&mut self, offset: u64, limit: u64) -> Result<Vec<u8>>;
-	async fn fill_buf(&mut self) -> Result<&[u8]>;
-	fn consume(&mut self, count: usize);
+pub trait StoredFiles: Send {
+	/// Up to `limit` bytes of `file` from `offset`; fewer only at its end.
+	async fn read_range(&mut self, file: &MountedFile, offset: u64, limit: u64) -> Result<Vec<u8>>;
 }
 /// An exact version of a file selected by the host.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +68,17 @@ pub struct SeatFile {
 	pub path: String,
 	pub digest: String,
 	pub size: u64,
+}
+/// Where the bytes of a [`SeatFile`] are.
+pub enum SeatPart {
+	/// The asked part itself.
+	Ready(Vec<u8>),
+	/// An object of `tenant`, to be read with no transaction open.
+	Stored {
+		tenant: String,
+		digest: String,
+		size: u64,
+	},
 }
 #[async_trait]
 pub trait FileScopePort: Send {
@@ -126,14 +140,15 @@ pub trait FileScopePort: Send {
 			"External Agent material unavailable".into(),
 		))
 	}
-	/// Recheck a [`Self::seat_file`] and read at most `limit` of its bytes.
+	/// Recheck a [`Self::seat_file`] and say where at most `limit` of its bytes
+	/// from `offset` are.
 	async fn seat_file_part(
 		&mut self,
 		_run: &RunMetadata,
 		_source: &aidash_domain::external_agent::Material,
 		_offset: u64,
 		_limit: u64,
-	) -> Result<Vec<u8>> {
+	) -> Result<SeatPart> {
 		Err(crate::Error::NotFound(
 			"External Agent material unavailable".into(),
 		))
@@ -145,12 +160,17 @@ pub trait FileScopePort: Send {
 		area: &mut Area,
 		input: Value,
 		key: &str,
-	) -> Result<Value>;
+	) -> Result<Attempt<Value>>;
 	async fn output(&mut self, area: &Area, id: Uuid) -> Result<Option<(String, i64, String)>>;
-	async fn open(&mut self, file: &MountedFile) -> Result<Box<dyn VerifiedFile>>;
-	/// Authorize an immutable object before a detached range transfer.
-	async fn open_ranges(&mut self, file: &MountedFile) -> Result<Box<dyn VerifiedFile>> {
-		self.open(file).await
+	/// What the owner of this authority's transaction drew for `query` after
+	/// this call asked for it before. None when it drew nothing, or drew it for
+	/// another query.
+	fn stored(&mut self, _query: &StoredQuery) -> Result<Option<StoredAnswer>> {
+		Ok(None)
+	}
+	/// A Reference Document's whole text, for a search of every line of it.
+	async fn reference_document_text(&mut self, _file: &MountedFile) -> Result<Vec<u8>> {
+		Err(crate::Error::NotFound("file unavailable".into()))
 	}
 	/// Of these Reference records, the ids that can no longer be used because the
 	/// file was revoked, expired or removed (ADR 0114). One query however many ids.

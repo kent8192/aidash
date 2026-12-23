@@ -264,6 +264,24 @@ async fn a_time_limited_background_process_reports_its_deadline() {
 	submit["body"]["background"] = json!(true);
 	submit["body"]["timeout_seconds"] = json!(3600);
 	accepted(&rig.server, &submit).await;
+	// The Runner backs the limit up 60 seconds later, also when the call that
+	// started the process never returns.
+	timeout(Duration::from_secs(5), async {
+		while calls(&rig.cluster, "result") == 0 {
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.expect("nobody follows the process");
+	let started = {
+		let commands = rig.cluster.commands.lock().unwrap();
+		let supervise = |c: &Vec<String>| c.iter().any(|s| s == "supervise");
+		commands.iter().position(supervise).unwrap()
+	};
+	assert_eq!(
+		rig.cluster.deadlines.lock().unwrap()[started],
+		Duration::from_secs(3660)
+	);
 	let seen = rig.server.call("/v3/task-pods/observations", None).await;
 	let live = &seen["snapshot"]["pods"][0]["base"]["live_processes"][0];
 	let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
@@ -433,53 +451,233 @@ async fn a_restarted_runner_keeps_the_pod_of_an_ended_interpreter() {
 	assert!(cluster.pod(&pod).is_some());
 }
 
-/// A command can end, and leave a process running, while its Runner is down. The
-/// stop of the command would end that process too, because both share one
-/// supervisor.
+/// How many `operation` calls the helper got.
+fn calls(cluster: &Cluster, operation: &str) -> usize {
+	let commands = cluster.commands.lock().unwrap();
+	let named = |c: &&Vec<String>| c.get(1).is_some_and(|s| s == operation);
+	commands.iter().filter(named).count()
+}
+/// Wait until the Runner asks for the result of `operation` once more. A due
+/// stop goes out before that.
+async fn looked_at(cluster: &Cluster, operation: &str) {
+	let hold = cluster.hold_result(operation);
+	hold.entered().await;
+	hold.release();
+}
+/// Wait until the record of `operation` has this value.
+async fn recorded(rig: &Rig, operation: &str, key: &str, value: Value) {
+	timeout(Duration::from_secs(5), async {
+		while command_record(rig.root.path(), operation)[key] != value {
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.unwrap_or_else(|_| panic!("{operation} never got {key} = {value}"))
+}
+async fn end_runner(rig: &mut Rig) {
+	std::mem::replace(
+		&mut rig.server,
+		Server::start(&Cluster::default(), tempfile::tempdir().unwrap().path()).await,
+	)
+	.shutdown()
+	.await;
+}
+/// A Runner with one active command.
+async fn commanded() -> (Rig, String) {
+	let rig = Rig::new().await;
+	rig.running().await;
+	let submit = accepted(&rig.server, &request("command_submit")).await;
+	let id = submit["operation_id"].as_str().unwrap().to_owned();
+	(rig, id)
+}
+fn rewrite(root: &Path, operation: &str, change: impl FnOnce(&mut Value)) {
+	let mut record = command_record(root, operation);
+	change(&mut record);
+	fs::write(command(root, operation), record.to_string()).unwrap();
+}
+fn stop_of(operation: &str) -> Value {
+	let mut stop = request("command_result");
+	stop["path"] = json!(stop["path"].as_str().unwrap().replace("/result", "/stop"));
+	stop["body"]["operation_id"] = json!(operation);
+	stop
+}
+
+/// A command can end, and leave a process running, before an expired command is
+/// stopped, or at that very moment. The process has no time limit, but it shares
+/// the supervisor of the command (ADR 0148).
 #[tokio::test]
-async fn an_expired_command_is_stopped_only_when_it_has_no_saved_result() {
-	for completed in [true, false] {
-		let mut rig = Rig::new().await;
-		rig.running().await;
-		let submit = accepted(&rig.server, &request("command_submit")).await;
-		let id = submit["operation_id"].as_str().unwrap().to_owned();
-		std::mem::replace(
-			&mut rig.server,
-			Server::start(&Cluster::default(), tempfile::tempdir().unwrap().path()).await,
-		)
-		.shutdown()
-		.await;
+async fn the_time_limit_of_a_command_spares_what_it_left_running() {
+	for (leaves, ended) in [(true, true), (true, false), (false, false)] {
+		let (mut rig, id) = commanded().await;
+		end_runner(&mut rig).await;
 		// The next Runner starts long after the time limit of the command.
-		let mut record = command_record(rig.root.path(), &id);
-		record["accepted_at"] = json!(0);
-		fs::write(command(rig.root.path(), &id), record.to_string()).unwrap();
+		rewrite(rig.root.path(), &id, |r| r["accepted_at"] = json!(0));
 		let cluster = rig.cluster.clone();
-		let stops = || {
-			let commands = cluster.commands.lock().unwrap();
-			let stop = |c: &&Vec<String>| c.get(1).is_some_and(|s| s == "stop");
-			commands.iter().filter(stop).count()
-		};
-		if completed {
+		if leaves {
 			*cluster.leaves_processes.lock().unwrap() = Some(id.clone());
+		}
+		if ended {
 			cluster.finish(&id);
-			*cluster.fail_result_for.lock().unwrap() = Some(id.clone());
 		}
 		rig.server = Server::start(&cluster, rig.root.path()).await;
-		if completed {
-			// Without an answer nobody knows whether the command still runs.
-			tokio::time::sleep(Duration::from_millis(500)).await;
-			assert_eq!(command_record(rig.root.path(), &id)["status"], "running");
-			assert_eq!(stops(), 0);
-			*cluster.fail_result_for.lock().unwrap() = None;
-			let ended = ends_as(&rig, &id, "completed").await;
+		if leaves {
+			let record = ends_as(&rig, &id, "completed").await;
 			let left = format!("{id}.left");
-			assert_eq!(ended["left_running"], left);
-			assert_eq!(command_record(rig.root.path(), &left)["status"], "running");
-			assert_eq!(stops(), 0);
+			assert_eq!(record["left_running"], left);
+			looked_at(&cluster, &left).await;
+			let left = command_record(rig.root.path(), &left);
+			assert_eq!(left["status"], "running", "ended before: {ended}");
 		} else {
-			let ended = ends_as(&rig, &id, "stopped").await;
-			assert_eq!(ended["stop_reason"], "timed_out");
-			assert_eq!(stops(), 1);
+			let record = ends_as(&rig, &id, "stopped").await;
+			assert_eq!(record["stop_reason"], "timed_out");
 		}
+		assert_eq!(calls(&cluster, "stop"), 0);
 	}
+}
+
+/// The supervisor enforces the limit of a Background process. The Runner backs it
+/// up 60 seconds later (ADR 0148).
+#[tokio::test]
+async fn the_runner_backs_up_the_limit_of_a_background_process() {
+	for (late, stops) in [(30., 0), (90., 1)] {
+		let (mut rig, id) = commanded().await;
+		end_runner(&mut rig).await;
+		rewrite(rig.root.path(), &id, |r| {
+			let now = std::time::SystemTime::now()
+				.duration_since(std::time::UNIX_EPOCH)
+				.unwrap()
+				.as_secs_f64();
+			r["background"] = json!(true);
+			r["time_limited"] = json!(true);
+			r["accepted_at"] = json!(now - r["timeout_seconds"].as_f64().unwrap() - late);
+		});
+		rig.server = Server::start(&rig.cluster, rig.root.path()).await;
+		if stops == 0 {
+			looked_at(&rig.cluster, &id).await;
+			assert_eq!(command_record(rig.root.path(), &id)["status"], "running");
+		} else {
+			let record = ends_as(&rig, &id, "stopped").await;
+			assert_eq!(record["stop_reason"], "timed_out");
+		}
+		assert_eq!(calls(&rig.cluster, "stop"), stops);
+	}
+}
+
+/// The stop of a command that has just ended is for what it left running. That
+/// must survive a Runner that ends after it recorded the end of the command and
+/// before it asked the left process to stop. `followed`: the follower already
+/// asks for the end of the command when the stop arrives.
+#[tokio::test]
+async fn a_restarted_runner_stops_what_a_stopped_command_left() {
+	for followed in [false, true] {
+		restarted_after_the_end(followed).await;
+	}
+}
+async fn restarted_after_the_end(followed: bool) {
+	let (mut rig, id) = commanded().await;
+	let left = format!("{id}.left");
+	let cluster = rig.cluster.clone();
+	*cluster.leaves_processes.lock().unwrap() = Some(id.clone());
+	let hold = followed.then(|| cluster.hold_result(&id));
+	if let Some(hold) = &hold {
+		hold.entered().await;
+		cluster.finish(&id);
+	} else {
+		*cluster.lose_stop_for.lock().unwrap() = Some(id.clone());
+	}
+	// The Runner gets no further than the record of the command.
+	*cluster.hang_after_result_of.lock().unwrap() = Some(id.clone());
+	let stop = stop_of(&id);
+	let path = stop["path"].as_str().unwrap();
+	let _unanswered = rig.server.send(path, Some(&stop["body"])).await;
+	if let Some(hold) = hold {
+		recorded(&rig, &id, "stop_left", json!(true)).await;
+		hold.release();
+	}
+	ends_as(&rig, &id, "completed").await;
+	assert_eq!(command_record(rig.root.path(), &left)["status"], "running");
+	end_runner(&mut rig).await;
+
+	*cluster.hang_after_result_of.lock().unwrap() = None;
+	cluster.pod_reads_hang.store(false, Ordering::SeqCst);
+	rig.server = Server::start(&cluster, rig.root.path()).await;
+	let ended = ends_as(&rig, &left, "stopped").await;
+	assert_eq!(ended["stop_reason"], "stopped");
+	// The repeated request finds everything ended.
+	let answer = accepted(&rig.server, &stop).await;
+	assert_eq!(answer["status"], "completed");
+}
+
+/// The Runner can end after it recorded what a command left, but before it
+/// recorded the end of the command. A stop that comes then must reach both.
+#[tokio::test]
+async fn a_stop_reaches_a_left_process_that_was_recorded_before_it() {
+	let (mut rig, id) = commanded().await;
+	let left = format!("{id}.left");
+	let cluster = rig.cluster.clone();
+	*cluster.leaves_processes.lock().unwrap() = Some(id.clone());
+	cluster.finish(&id);
+	ends_as(&rig, &id, "completed").await;
+	end_runner(&mut rig).await;
+	rewrite(rig.root.path(), &id, |r| {
+		r["status"] = json!("running");
+		r.as_object_mut().unwrap().remove("terminal_at");
+	});
+	*cluster.lose_stop_for.lock().unwrap() = Some(id.clone());
+	*cluster.fail_result_for.lock().unwrap() = Some(id.clone());
+	rig.server = Server::start(&cluster, rig.root.path()).await;
+	refused(&rig.server, &stop_of(&id), "stop_failed").await;
+	*cluster.fail_result_for.lock().unwrap() = None;
+	ends_as(&rig, &id, "completed").await;
+	let ended = ends_as(&rig, &left, "stopped").await;
+	assert_eq!(ended["stop_reason"], "stopped");
+}
+
+/// One stop ends the command and what it left. The record of the left process can
+/// be the first to show it, before the command hands over the stop.
+#[tokio::test]
+async fn a_left_process_that_ended_first_still_names_the_stop() {
+	let (mut rig, id) = commanded().await;
+	let left = format!("{id}.left");
+	*rig.cluster.leaves_processes.lock().unwrap() = Some(id.clone());
+	rig.cluster.finish(&id);
+	ends_as(&rig, &id, "completed").await;
+	end_runner(&mut rig).await;
+	rewrite(rig.root.path(), &id, |r| {
+		r["status"] = json!("running");
+		r["stop_pending"] = json!(true);
+		r["stop_left"] = json!(true);
+		r["requested_stop_reason"] = json!("run_cancelled");
+		r.as_object_mut().unwrap().remove("terminal_at");
+	});
+	rewrite(rig.root.path(), &left, |r| {
+		r["status"] = json!("stopped");
+		r["stop_reason"] = json!(null);
+		r["terminal_at"] = json!(1);
+	});
+	rig.server = Server::start(&rig.cluster, rig.root.path()).await;
+	ends_as(&rig, &id, "completed").await;
+	let ended = command_record(rig.root.path(), &left);
+	assert_eq!(ended["stop_reason"], "run_cancelled");
+}
+
+/// The process can end while the Runner reads its result, and a stop can arrive
+/// in between. The record then names the reason of that stop.
+#[tokio::test]
+async fn a_stop_during_the_last_look_names_its_reason() {
+	let (rig, id) = commanded().await;
+	let hold = rig.cluster.hold_result(&id);
+	hold.entered().await;
+	let mut stop = request("command_submit");
+	stop["body"]["reason"] = json!("run_cancelled");
+	let path = stop_of(&id)["path"]
+		.as_str()
+		.unwrap()
+		.replace("/commands/stop", "/runs/stop");
+	let _unanswered = rig.server.send(&path, Some(&stop["body"])).await;
+	recorded(&rig, &id, "requested_stop_reason", json!("run_cancelled")).await;
+	rig.cluster.finish(&id);
+	hold.release();
+	let ended = ends_as(&rig, &id, "stopped").await;
+	assert_eq!(ended["stop_reason"], "run_cancelled");
 }

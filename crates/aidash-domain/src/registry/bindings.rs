@@ -245,8 +245,9 @@ pub struct AgentBindings {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	#[schemars(with = "Option<crate::harness_contract::HarnessContract>")]
 	pub harness_contract: Option<crate::harness_contract::HarnessContractPin>,
-	/// Prompt-caching opt-in pinned by every Run of this Agent (ADR 0019).
-	/// Omitted means `off` and is not serialized, like `projection_version`.
+	/// Prompt-caching choice pinned by every Run of this Agent. Omitted means
+	/// enabled wherever the Run's model supports it, and is not serialized, like
+	/// `projection_version`. New definitions may only write `off` (ADR 0115).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub prompt_cache: Option<crate::projection::PromptCache>,
 	/// The Agent Plugin copies this Agent version takes in (ADR 0072). Omitted when empty, so

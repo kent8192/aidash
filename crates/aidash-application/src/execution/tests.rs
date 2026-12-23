@@ -125,6 +125,62 @@ fn durable_media_observations_keep_recent_text_within_the_request_budget() {
 	assert_eq!(json!(context.history[0].event)["result"], "keep");
 }
 
+#[test]
+fn pinned_native_media_observations_preserve_history_prefix_without_eviction() {
+	use aidash_domain::projection::{
+		ProjectionVersion,
+		rollout::{Features, Pin},
+	};
+	let mut context = aidash_domain::context::Context {
+		native_revision: ProjectionVersion::NativeV5,
+		cache_pin: Some(Pin {
+			features: Features {
+				rendering: true,
+				..Default::default()
+			},
+			task_state: false,
+			salt_version: 1,
+		}),
+		..Default::default()
+	};
+	context.push(aidash_domain::context::ContextEvent::tool(
+		aidash_domain::provider::ToolCall {
+			id: "keep".into(),
+			name: "read".into(),
+			arguments: json!({}),
+		},
+		json!("keep"),
+	));
+	let budget = super::media_observation_budget(&pending(json!({"request_window":8192})));
+	assert_eq!(budget, 512);
+	for seq in 1..=20 {
+		let prior_len = context.history.len();
+		let prior = serde_json::to_vec(&context.history).unwrap();
+		super::record_media_observation(&mut context, &"あ\\\"".repeat(1000), Some(seq), budget);
+		assert_eq!(context.history.len(), prior_len + 1);
+		assert_eq!(
+			serde_json::to_vec(&context.history[..prior_len]).unwrap(),
+			prior
+		);
+		assert!(context.history.last().unwrap().event.encoded_len() <= budget);
+	}
+	let observations: Vec<_> = context
+		.events()
+		.filter(|event| matches!(event, ContextEvent::ModelMediaObservation { .. }))
+		.collect();
+	assert_eq!(observations.len(), 20);
+	assert!(
+		observations
+			.iter()
+			.map(|event| event.to_string().len())
+			.sum::<usize>()
+			> budget
+	);
+	assert_eq!(json!(observations.last().unwrap())["through_seq"], 20);
+	assert_eq!(json!(observations.last().unwrap())["truncated"], true);
+	assert_eq!(json!(context.history[0].event)["result"], "keep");
+}
+
 #[rstest::rstest]
 
 fn selected_and_human_media_go_together_without_a_count_cap() {

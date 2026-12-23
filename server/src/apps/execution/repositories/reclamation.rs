@@ -253,29 +253,30 @@ let ids: Vec<Uuid> = {
 	}
 }
 
-/// Every table whose rows keep a Tenant blob by its `digest`. A blob none of
-/// them names is collected.
-pub(crate) const BLOB_OWNERS: [&str; 13] = [
-	"execution_layer_captures",
-	"execution_layer_checkpoints",
-	"execution_space_base_versions",
-	"execution_space_base_blobs",
-	"core_objects",
-	"core_blob_references",
-	"core_blob_uploads",
-	"drive_entries",
-	"drive_job_blobs",
-	"drive_job_staging",
-	"core_tus_uploads",
-	"core_tus_upload_parts",
-	"script_tool_dependencies",
+/// Every table and column whose rows keep a Tenant blob by its digest. A blob
+/// none of them names is collected.
+pub(crate) const BLOB_OWNERS: [(&str, &str); 14] = [
+	("execution_layer_captures", "digest"),
+	("execution_layer_checkpoints", "digest"),
+	("execution_space_base_versions", "digest"),
+	("execution_space_base_blobs", "digest"),
+	("core_objects", "digest"),
+	("core_blob_references", "digest"),
+	("core_blob_uploads", "digest"),
+	("drive_entries", "digest"),
+	("drive_job_blobs", "digest"),
+	("drive_job_staging", "digest"),
+	("core_tus_uploads", "digest"),
+	("core_tus_upload_parts", "digest"),
+	("run_context_journals", "archive_digest"),
+	("script_tool_dependencies", "digest"),
 ];
 
 /// Blobs nothing names any more: no object, reference or upload.
 pub(crate) fn unreferenced_blobs_query() -> reinhardt::query::SelectStatement {
 	let mut query = Query::select();
 	query.from(Alias::new("core_blobs"));
-	for table in BLOB_OWNERS {
+	for (table, digest) in BLOB_OWNERS {
 		query.and_where(Expr::not_exists(
 			Query::select()
 				.expr(Expr::value(1))
@@ -285,7 +286,7 @@ pub(crate) fn unreferenced_blobs_query() -> reinhardt::query::SelectStatement {
 						.equals((Alias::new("core_blobs"), Alias::new("tenant"))),
 				)
 				.and_where(
-					Expr::col((Alias::new(table), Alias::new("digest")))
+					Expr::col((Alias::new(table), Alias::new(digest)))
 						.equals((Alias::new("core_blobs"), Alias::new("digest"))),
 				)
 				.to_owned(),
@@ -514,6 +515,7 @@ impl ReclamationScope for Scope<'_, '_> {
 		// The object row fences new FK references until the caller's erase.
 		// Do not wait behind a publisher that may itself need this record.
 		let object = || {
+			// orm-query-exception: `lock_order` adds the row lock to this query
 			Query::select()
 				.column(Alias::new("id"))
 				.from(Alias::new("core_objects"))

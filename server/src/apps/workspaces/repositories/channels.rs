@@ -125,25 +125,6 @@ impl crate::database::Record for HistoryRecord {
 		})
 	}
 }
-#[async_trait]
-impl AttachmentObjects for NativeChannels<'_, '_> {
-	async fn put_object(&mut self, bytes: &[u8], sha256: &str) -> Result<Uuid> {
-		let (id, actual) = self
-			.store
-			.capabilities
-			.put(self.lease.access_mut(), None, "thread_attachment", bytes)
-			.await?;
-		if actual != sha256 {
-			return Err(crate::Error::Conflict("OBJECT_INTEGRITY".into()).into());
-		}
-		Ok(id)
-	}
-	async fn read_object(&mut self, id: Uuid, sha256: &str, size: i64) -> Result<Vec<u8>> {
-		super::media::read_attachment_object(self.store, self.lease.access_mut(), id, sha256, size)
-			.await
-			.map_err(Into::into)
-	}
-}
 impl aidash_application::ports::authorization::visibility::RowOutcome for NativeChannels<'_, '_> {
 	fn begin_row(&mut self) {
 		self.lease.access_mut().begin_row();
@@ -465,21 +446,14 @@ impl ChannelScope for NativeChannels<'_, '_> {
 		principal: &str,
 		input: &AttachmentUpload<'_>,
 		digest: &str,
-		content: aidash_application::threads::channels::AttachmentContent<'_>,
+		content: aidash_application::threads::channels::AttachmentContent,
 	) -> Result<Option<AttachmentState>> {
 		let uploader = principal;
 		if lock_attachment_key(self.lease, thread, uploader, input.idempotency_key).await? {
 			return Ok(None);
 		}
-		use aidash_application::threads::channels::AttachmentContent;
-		let (size_bytes, object_id) = match content {
-			AttachmentContent::Bytes(bytes) => {
-				(bytes.len() as u64, self.put_object(bytes, digest).await?)
-			}
-			// A finished upload's object, adopted in this transaction (ADR 0168).
-			AttachmentContent::Stored { object_id, size } => (size, object_id),
-		};
-		let size_bytes = i64::try_from(size_bytes)
+		let object_id = content.object_id;
+		let size_bytes = i64::try_from(content.size)
 			.map_err(|_| crate::Error::Invalid("attachment is too large".into()))?;
 		let tenant = Query::select()
 			.column(Alias::new("tenant"))

@@ -1567,6 +1567,7 @@ async fn upload_reserved(
 	let staged = store
 		.capabilities
 		.store_drive_staging_blob(
+			outside,
 			&store.pool,
 			&reservation.tenant,
 			reservation.id,
@@ -1605,6 +1606,7 @@ async fn upload_bytes_reserved(
 	let staged = store
 		.capabilities
 		.store_drive_staging_blob(
+			outside,
 			&store.pool,
 			&reservation.tenant,
 			reservation.id,

@@ -71,6 +71,7 @@ pub enum Example {
 	Lost,
 }
 
+type HeldResult = Arc<Mutex<Option<(String, Arc<Hold>)>>>;
 type Proofs = Arc<Mutex<HashMap<String, (String, String, bool)>>>;
 #[derive(Clone, Default)]
 pub struct Cluster {
@@ -82,6 +83,11 @@ pub struct Cluster {
 	pub fail_stop_for: Arc<Mutex<Option<String>>>,
 	/// The command that ends by itself, leaving processes, just before its stop.
 	pub leaves_processes: Arc<Mutex<Option<String>>>,
+	/// No stop of this command reaches its supervisor.
+	pub lose_stop_for: Arc<Mutex<Option<String>>>,
+	/// Pod reads never answer once the result of this command was read.
+	pub hang_after_result_of: Arc<Mutex<Option<String>>>,
+	pub pod_reads_hang: Arc<AtomicBool>,
 	pub fail_isolated_retire: Arc<AtomicBool>,
 	/// The node guard is not listed and does not answer.
 	pub lose_guard: Arc<AtomicBool>,
@@ -99,6 +105,8 @@ pub struct Cluster {
 	/// The connection to the helper breaks after this many bytes.
 	pub break_copy: Arc<Mutex<Option<usize>>>,
 	pub hold_document: Arc<Mutex<Option<Arc<Hold>>>>,
+	/// How the next document programs end instead of succeeding.
+	pub document_failure: Arc<Mutex<Option<fn() -> Execution>>>,
 	pub hold_journal: Arc<Mutex<Option<Arc<Hold>>>>,
 	pub interactive_permission: Arc<AtomicBool>,
 	pub received_permission_answers: Arc<Mutex<Vec<String>>>,
@@ -118,6 +126,8 @@ pub struct Cluster {
 	task_pods: Arc<AtomicUsize>,
 	/// The helper cannot read the result of this command.
 	pub fail_result_for: Arc<Mutex<Option<String>>>,
+	/// Hold the next read of the result of this command.
+	hold_result_of: HeldResult,
 	/// The helper answers `ready` with a failure.
 	pub not_ready: Arc<AtomicBool>,
 	/// An ensure that checks the image of its running Pod.
@@ -188,6 +198,12 @@ impl Cluster {
 		*gate.lock().unwrap() = Some(hold.clone());
 		hold
 	}
+	/// Hold the next read of the result of `operation`.
+	pub fn hold_result(&self, operation: &str) -> Arc<Hold> {
+		let hold = Arc::new(Hold::default());
+		*self.hold_result_of.lock().unwrap() = Some((operation.to_owned(), hold.clone()));
+		hold
+	}
 	pub fn claim_names(&self) -> Vec<String> {
 		self.claims.lock().unwrap().keys().cloned().collect()
 	}
@@ -245,7 +261,12 @@ impl Cluster {
 	}
 	/// The process of an operation ended, and nobody has asked for it yet.
 	pub fn finish(&self, operation: &str) {
-		self.proofs.lock().unwrap().get_mut(operation).unwrap().2 = true;
+		let mut proofs = self.proofs.lock().unwrap();
+		proofs.get_mut(operation).unwrap().2 = true;
+		if self.leaves_processes.lock().unwrap().as_deref() == Some(operation) {
+			let (run, key, _) = proofs[operation].clone();
+			proofs.insert(format!("{operation}.left"), (run, key, false));
+		}
 	}
 	/// The Pod's sandbox ended and Kubernetes still lists it.
 	pub fn crash(&self, name: &str) {
@@ -263,6 +284,10 @@ impl Cluster {
 	}
 	pub fn claim(&self, name: &str) -> Option<PersistentVolumeClaim> {
 		self.claims.lock().unwrap().get(name).cloned()
+	}
+	/// Kubernetes gives this Pod up because its Node is gone.
+	pub fn lose_node_of(&self, name: &str) {
+		node_lost(self.pods.lock().unwrap().get_mut(name).unwrap());
 	}
 	fn readable(&self, kind: &str) -> Result<()> {
 		anyhow::ensure!(
@@ -352,6 +377,34 @@ fn ready(mut pod: Pod) -> Pod {
 	pod.status=Some(serde_json::from_value(json!({"phase":"Running","podIP":"10.0.0.1","conditions":[{"type":"Ready","status":"True"}],"containerStatuses":[{"containerID":format!("containerd://{}","a".repeat(64)),"name":"execution","ready":true,"restartCount":0,"image":"runner","imageID":image,"state":{"running":{}}}],"initContainerStatuses":[{"name":"image-root","ready":true,"restartCount":0,"image":"test/image","imageID":format!("docker.io/test/image@{TASK_IMAGE}")}]})).unwrap());
 	pod
 }
+/// A deleted Pod that a finalizer still holds: its containers have ended.
+fn ended(pod: &mut Pod) {
+	pod.metadata.deletion_timestamp = deleting();
+	let names: Vec<_> = pod
+		.spec
+		.iter()
+		.flat_map(|s| &s.containers)
+		.map(|c| c.name.clone())
+		.collect();
+	let status = pod.status.get_or_insert_default();
+	status.start_time = Some(serde_json::from_value(json!("2026-12-01T00:00:00Z")).unwrap());
+	status.container_statuses = Some(serde_json::from_value(json!(names.iter().map(|name| json!({"containerID":format!("containerd://{}","a".repeat(64)),"name":name,"ready":false,"restartCount":0,"image":"runner","imageID":"runner","state":{"terminated":{"exitCode":137,"finishedAt":"2026-12-01T00:00:07Z"}}})).collect::<Vec<_>>())).unwrap());
+	revise(&mut pod.metadata);
+}
+/// A Pod that Kubernetes gave up because its Node is gone. Its containers never
+/// report an end.
+fn node_lost(pod: &mut Pod) {
+	pod.metadata.deletion_timestamp = deleting();
+	let status = pod.status.get_or_insert_default();
+	status.phase = Some("Failed".into());
+	status.conditions = Some(
+		serde_json::from_value(
+			json!([{"type":"DisruptionTarget","status":"True","reason":"DeletionByPodGC"}]),
+		)
+		.unwrap(),
+	);
+	revise(&mut pod.metadata);
+}
 /// A Pod whose volumes are mounted and whose first init container runs.
 fn initializing(mut pod: Pod) -> Pod {
 	pod.status = Some(serde_json::from_value(json!({"phase":"Pending","initContainerStatuses":[{"containerID":format!("containerd://{}","b".repeat(64)),"name":"helpers","ready":false,"restartCount":0,"image":"runner","imageID":"runner","state":{"running":{}}}]})).unwrap());
@@ -400,7 +453,8 @@ impl KubeTransport for Cluster {
 		let mut pods = self.pods.lock().unwrap();
 		anyhow::ensure!(!pods.contains_key(&p.name_any()));
 		// Kubernetes never gives a second Task Pod the UID of the first.
-		if p.labels().contains_key("aidash.run/checkpoint")
+		if p.name_any().starts_with("operation-")
+			|| p.labels().contains_key("aidash.run/checkpoint")
 			|| p.labels().contains_key("aidash.run/task-layer")
 				&& self.task_pods.fetch_add(1, Ordering::SeqCst) > 0
 		{
@@ -415,6 +469,9 @@ impl KubeTransport for Cluster {
 		Ok(p)
 	}
 	async fn get(&self, name: &str) -> Result<Option<Pod>> {
+		if self.pod_reads_hang.load(Ordering::SeqCst) {
+			std::future::pending::<()>().await;
+		}
 		let mut pod = self.pod(name);
 		if let Some(p) = pod.as_mut() {
 			let used: Vec<_> = mounts(p).iter().filter_map(|c| self.claim(c)).collect();
@@ -455,6 +512,14 @@ impl KubeTransport for Cluster {
 		if let Some(p) = pods.get(name) {
 			anyhow::ensure!(p.metadata.uid.as_deref() == Some(uid));
 		}
+		if let Some(held) = pods.get_mut(name)
+			&& !held.finalizers().is_empty()
+		{
+			if held.metadata.deletion_timestamp.is_none() {
+				ended(held);
+			}
+			anyhow::bail!("the Pod still exists");
+		}
 		if let Some(mut pod) = pods.remove(name)
 			&& let Some(successor) = self.replace_on_delete.lock().unwrap().take()
 		{
@@ -467,7 +532,15 @@ impl KubeTransport for Cluster {
 		let mut pods = self.pods.lock().unwrap();
 		let pod = pods.get_mut(name).unwrap();
 		precondition(&pod.metadata, &patch)?;
+		let finalizers = patch["metadata"].get("finalizers").cloned();
 		pod.merge_from(serde_json::from_value(patch)?);
+		if let Some(finalizers) = finalizers {
+			// A merge patch replaces a list; `merge_from` appends to it.
+			pod.metadata.finalizers = serde_json::from_value(finalizers)?;
+			if pod.finalizers().is_empty() && pod.metadata.deletion_timestamp.is_some() {
+				return Ok(pods.remove(name).unwrap());
+			}
+		}
 		revise(&mut pod.metadata);
 		if self.delete_on_patch.swap(false, Ordering::SeqCst) {
 			pod.metadata.deletion_timestamp = deleting();
@@ -726,6 +799,10 @@ impl KubeTransport for Cluster {
 			if let Some(hold) = hold {
 				hold.pass().await;
 			}
+			let failure = *self.document_failure.lock().unwrap();
+			if let Some(failure) = failure {
+				return failure();
+			}
 			json!({"state":"ready","units":1,"output":"extracted.txt"})
 		} else if cmd.contains("image-status") {
 			pass(&self.image_status).await;
@@ -760,7 +837,7 @@ impl KubeTransport for Cluster {
 		} else if cmd.contains(" mcp ") {
 			json!({"ready":true,"message":{"jsonrpc":"2.0","id":1,"result":{}}})
 		} else if r.command.get(1).is_some_and(|v| v == "manifest") {
-			json!({"protocol_version":"2.1.0","capabilities":["bootstrap","checkpoint","files","guest-exec","mcp_session","network-canary","prepare","probe","stop","supervise"]})
+			json!({"protocol_version":"2.1.0","capabilities":["bootstrap","checkpoint","files","guest-exec","mcp_session","network-canary","prepare","probe","stop","stop-command","supervise"]})
 		} else if cmd.contains("prune-layer") {
 			json!(true)
 		} else if cmd.contains("usage-layer") {
@@ -769,17 +846,24 @@ impl KubeTransport for Cluster {
 			json!({"threads":[],"duties":[],"root":[]})
 		} else if cmd.contains("aidash-acp") {
 			json!({"status":"stopped","reason":"cancelled"})
-		} else if r.command.get(1).is_some_and(|s| s == "stop") {
+		} else if r
+			.command
+			.get(1)
+			.is_some_and(|s| s == "stop" || s == "stop-command")
+		{
 			let id = &r.command[2];
+			let left = format!("{id}.left");
 			// A command that cannot be stopped keeps its supervisor.
 			let stuck = self.fail_stop_for.lock().unwrap().as_ref() == Some(id);
+			let lost = self.lose_stop_for.lock().unwrap().as_ref() == Some(id);
+			let leaves = self.leaves_processes.lock().unwrap().as_ref() == Some(id);
 			let mut proofs = self.proofs.lock().unwrap();
-			if let Some(proof) = proofs.get_mut(id)
-				&& std::mem::replace(&mut proof.2, true)
-				&& !stuck
-			{
+			if lost && !leaves {
 				return failed();
 			}
+			let ended = proofs
+				.get_mut(id)
+				.is_some_and(|proof| std::mem::replace(&mut proof.2, true));
 			// Processes a script left behind are supervised under its own key.
 			let parent = id
 				.strip_suffix(".left")
@@ -788,13 +872,32 @@ impl KubeTransport for Cluster {
 			if let Some((run, key, _)) = parent {
 				proofs.insert(id.clone(), (run, key, true));
 			}
-			if self.leaves_processes.lock().unwrap().as_ref() == Some(id) {
+			if leaves && !ended {
 				let (run, key, _) = proofs[id].clone();
-				proofs.insert(format!("{id}.left"), (run, key, false));
+				proofs.insert(left.clone(), (run, key, false));
+			}
+			if lost {
+				return failed();
+			}
+			// Both share one supervisor, which a `stop` ends with all it watches.
+			if r.command[1] == "stop"
+				&& let Some(left) = proofs.get_mut(&left)
+			{
+				left.2 = true;
+			} else if ended && !stuck {
+				return failed();
 			}
 			json!({"status":"stopped"})
 		} else if r.command.get(1).is_some_and(|s| s == "result") {
 			let id = &r.command[2];
+			let held = self
+				.hold_result_of
+				.lock()
+				.unwrap()
+				.take_if(|(held, _)| held == id);
+			if let Some((_, hold)) = held {
+				hold.pass().await;
+			}
 			if self.fail_result_for.lock().unwrap().as_ref() == Some(id) {
 				return failed();
 			}
@@ -808,6 +911,9 @@ impl KubeTransport for Cluster {
 			if let Some(ended) = ended {
 				ended
 			} else if let Some((run, key, true)) = self.proofs.lock().unwrap().get(id) {
+				if self.hang_after_result_of.lock().unwrap().as_ref() == Some(id) {
+					self.pod_reads_hang.store(true, Ordering::SeqCst);
+				}
 				let mut result = if self.fail_stop_for.lock().unwrap().as_ref() == Some(id) {
 					json!({"protocol_version":"2.1.0","operation_id":id,"run_id":run,"status":"termination_unconfirmed"})
 				} else if self.leaves_processes.lock().unwrap().as_ref() == Some(id) {
@@ -914,7 +1020,7 @@ impl KubeTransport for Cluster {
 fn storage_class(claim: &PersistentVolumeClaim) -> Option<&str> {
 	claim.spec.as_ref()?.storage_class_name.as_deref()
 }
-fn failed() -> Execution {
+pub fn failed() -> Execution {
 	Execution {
 		stdout: Output::default(),
 		stderr: Output::default(),

@@ -389,12 +389,12 @@ impl Staged {
 
 /// Test fixtures: versions stored the way production stores them.
 #[cfg(test)]
-pub(super) mod fixtures {
+pub(crate) mod fixtures {
 	use super::*;
 	use crate::apps::execution::repositories::task_pods::locks;
 
 	/// Store `contents` outside any transaction and keep them catalogued.
-	pub(in super::super) async fn store_blobs(
+	pub(crate) async fn store_blobs(
 		store: &Store,
 		tenant: &str,
 		contents: impl IntoIterator<Item = Vec<u8>>,
@@ -417,7 +417,7 @@ pub(super) mod fixtures {
 
 	/// Store `files` as a version of `space`, current when asked, over blobs
 	/// already catalogued.
-	pub(in super::super) async fn store_version(
+	pub(crate) async fn store_version(
 		store: &Store,
 		tenant: &str,
 		space: Uuid,

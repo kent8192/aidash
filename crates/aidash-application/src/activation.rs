@@ -3,7 +3,9 @@ use crate::{OutsideTx, Result, TaskGroup, ports::activation::*};
 use aidash_domain::{
 	FailureTarget, Run, RunControl, RunState, WaitingState,
 	activation::{Envelope, QuarantineReason},
-	run_state::{LEASE_RECOVERY_LIMIT, PersistedCapability, RawRun, StateRequirements},
+	run_state::{
+		LEASE_RECOVERY_LIMIT, OUTAGE_BOUND, PersistedCapability, RawRun, StateRequirements,
+	},
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -124,6 +126,14 @@ impl DiscoveryScope for ReadAdapter<'_> {
 	}
 	async fn approval(&mut self, id: Uuid) -> Result<Option<Approval>> {
 		self.0.approval(id).await
+	}
+	async fn outage_turn(
+		&mut self,
+		run: Uuid,
+		outage_id: &str,
+		now: DateTime<Utc>,
+	) -> Result<OutageTurn> {
+		self.0.outage_turn(run, outage_id, now).await
 	}
 	async fn dependencies_ready(&mut self, task: Uuid) -> Result<bool> {
 		self.0.dependencies_ready(task).await
@@ -328,6 +338,17 @@ pub async fn due_read_only(
 					.await?
 					.then_some(now)
 			}
+			aidash_domain::run_state::ActivationTrigger::Outage {
+				outage_id,
+				started_at,
+				wake_at,
+			} => Some(match scope.outage_turn(m.id, &outage_id, now).await? {
+				OutageTurn::Now => now,
+				// A provider may name a retry after the Run's own Outage Bound; the Run
+				// still pauses for a person when the bound passes (ADR 0184).
+				OutageTurn::At { due, .. } => due.min(started_at + OUTAGE_BOUND),
+				OutageTurn::Wait { .. } => wake_at,
+			}),
 			aidash_domain::run_state::ActivationTrigger::HumanRequest {
 				request_id,
 				answer_by,
@@ -414,6 +435,30 @@ pub async fn due_read_only(
 	Ok(due)
 }
 
+/// The kind of the shared Outage whose wake reached a Run before its turn.
+async fn futile_outage_wake(
+	scope: &mut dyn SchedulingScope,
+	raw: &RawRun,
+	now: DateTime<Utc>,
+) -> Result<Option<String>> {
+	let Ok((RunState::Waiting(wait), _)) =
+		aidash_domain::run_state::decode(raw.metadata.phase, raw.pending.clone())
+	else {
+		return Ok(None);
+	};
+	let WaitingState::Outage {
+		outage_id: Some(id),
+		..
+	} = wait.as_ref()
+	else {
+		return Ok(None);
+	};
+	Ok(match scope.outage_turn(raw.metadata.id, id, now).await? {
+		OutageTurn::Now => None,
+		OutageTurn::At { kind, .. } | OutageTurn::Wait { kind } => Some(kind),
+	})
+}
+
 fn earliest(current: &mut Option<DateTime<Utc>>, candidate: Option<DateTime<Utc>>) {
 	if let Some(at) = candidate {
 		*current = Some(current.map_or(at, |existing| existing.min(at)));
@@ -427,9 +472,11 @@ pub async fn discover(
 	scope: &mut dyn DiscoveryScope,
 	node: &str,
 	mut cursor: RecoveryCursor,
+	round: Option<DateTime<Utc>>,
 ) -> Result<DiscoveryBatch> {
 	let now = scope.now().await?;
 	let resumed = cursor.is_some();
+	let mut round = round.filter(|_| resumed);
 	let mut seen = std::collections::HashSet::new();
 	let mut candidates = Vec::new();
 	let mut next_wake_at = None;
@@ -439,6 +486,7 @@ pub async fn discover(
 		node,
 		now,
 		&mut cursor,
+		round,
 		&mut seen,
 		&mut candidates,
 		&mut next_wake_at,
@@ -446,11 +494,13 @@ pub async fn discover(
 	)
 	.await?;
 	if candidates.is_empty() && resumed && cursor.is_none() {
+		round = None;
 		more = discover_pass(
 			scope,
 			node,
 			now,
 			&mut cursor,
+			round,
 			&mut seen,
 			&mut candidates,
 			&mut next_wake_at,
@@ -473,6 +523,7 @@ pub async fn discover(
 		next_wake_at: earliest_wake,
 		deadlines,
 		next_cursor: cursor,
+		round: round.unwrap_or(now),
 		more,
 		false_positives,
 	})
@@ -548,12 +599,14 @@ async fn discover_pass(
 	node: &str,
 	now: DateTime<Utc>,
 	cursor: &mut RecoveryCursor,
+	round: Option<DateTime<Utc>>,
 	seen: &mut std::collections::HashSet<Uuid>,
 	candidates: &mut Vec<CandidateRef>,
 	next_wake_at: &mut Option<DateTime<Utc>>,
 	false_positives: &mut u64,
 ) -> Result<bool> {
 	let mut lookahead_pages = 0usize;
+	let mut had_a_turn = false;
 	loop {
 		let rows = scope.candidates(*cursor).await?;
 		if rows.is_empty() {
@@ -564,6 +617,15 @@ async fn discover_pass(
 		let mut fresh = false;
 		for raw in rows {
 			let m = &raw.metadata;
+			// This Run changed after the round began, so it had its turn in it or came
+			// due meanwhile. A Run that is due again after every step would otherwise
+			// come up behind the cursor each time, and the scan would never return to
+			// the older Runs in front of it. The next round offers it (#1860).
+			if round.is_some_and(|round| m.updated_at > round) {
+				(fresh, had_a_turn) = (true, true);
+				*cursor = Some((m.updated_at, m.id));
+				continue;
+			}
 			if !seen.insert(m.id) {
 				continue;
 			}
@@ -604,6 +666,11 @@ async fn discover_pass(
 			return Ok(false);
 		}
 		if lookahead_pages >= DISCOVERY_LOOKAHEAD_PAGES {
+			if had_a_turn {
+				// Due Runs were passed over, so begin the next round now.
+				*cursor = None;
+				return Ok(false);
+			}
 			return Ok(true);
 		}
 		lookahead_pages += 1;
@@ -1101,6 +1168,12 @@ pub async fn claim_with_scope(
 		return Ok(Handoff::Recorded);
 	}
 	let due = due(scope, &refreshed, now, node_id).await?;
+	if row.reason == "outage"
+		&& due.is_some_and(|at| at > now)
+		&& let Some(kind) = futile_outage_wake(scope, &refreshed, now).await?
+	{
+		metrics::counter!("aidash_outage_futile_wakes_total", "kind" => kind).increment(1);
+	}
 	scope.defer(row.id, due).await?;
 	Ok(Handoff::Deferred)
 }

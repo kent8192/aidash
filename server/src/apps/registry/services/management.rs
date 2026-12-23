@@ -9,7 +9,7 @@ use crate::apps::registry::serializers::contracts::{
 use crate::apps::registry::services::agent_plugin_import;
 use crate::{
 	Error, Result,
-	apps::execution::repositories::capability_objects::SealedObject,
+	apps::execution::repositories::capability_objects::{NewObject, SealedObject},
 	apps::registry::repositories::{
 		requests::TenantRegistration,
 		script_tools::{ScriptToolDependency, record_dependency},
@@ -54,11 +54,12 @@ async fn authorize_create(
 }
 
 /// What a Script tool version brings to its registration: the packages fetched
-/// for it and what its examples answered.
-pub(crate) type ScriptGate = (
-	Vec<super::script_deps::Bundle>,
-	super::script_tests::ExampleTestReport,
-);
+/// for it, stored already, and what its examples answered. The objects keep the
+/// packages from collection until the version that names them is committed.
+pub(crate) struct ScriptGate {
+	bundles: Vec<(super::script_deps::Bundle, SealedObject)>,
+	report: super::script_tests::ExampleTestReport,
+}
 
 /// Fetches the packages a Script tool version locks and runs its examples with
 /// them. It takes minutes and reaches other services, so the caller has checked
@@ -91,40 +92,56 @@ pub(crate) async fn test_script_version(
 		},
 	)
 	.await?;
-	Ok((bundles, report))
+	let bundles = store_bundles(outside, store, tenant, bundles).await?;
+	Ok(ScriptGate { bundles, report })
 }
 
-/// Stores the dependency bundles and test receipts of a version registered in
+/// Stores the dependency bundles with no transaction open (ADR 0234).
+async fn store_bundles(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	tenant: &str,
+	bundles: Vec<super::script_deps::Bundle>,
+) -> Result<Vec<(super::script_deps::Bundle, SealedObject)>> {
+	let mut stored = Vec::with_capacity(bundles.len());
+	for bundle in bundles {
+		let object = store
+			.capabilities
+			.stage_bytes(
+				outside,
+				&store.pool,
+				tenant,
+				NewObject {
+					area: None,
+					kind: "script_dependencies",
+					size: bundle.bytes.len() as u64,
+					grandfather_existing: false,
+				},
+				&bundle.bytes,
+				Some(&bundle.digest),
+			)
+			.await?;
+		stored.push((bundle, object));
+	}
+	Ok(stored)
+}
+
+/// Records the dependency bundles and test receipts of a version registered in
 /// this transaction.
 pub(crate) async fn record_script_version(
-	store: &Store,
 	access: &mut Access,
 	version: &EntityRef,
-	bundles: &[super::script_deps::Bundle],
-	mut report: super::script_tests::ExampleTestReport,
-) -> Result<Vec<SealedObject>> {
+	gate: &mut ScriptGate,
+) -> Result<()> {
 	let tenant = access.identity.tenant.clone();
 	// Registration may have given the entry its ID after the examples ran.
-	for receipt in &mut report.receipts {
+	for receipt in &mut gate.report.receipts {
 		receipt.tool_id.clone_from(&version.id);
 		receipt.tool_version.clone_from(&version.version);
 	}
-	super::script_tests::enforce_registration_gate(&mut **access.tx, &report).await?;
-	let mut uploads = Vec::with_capacity(bundles.len());
-	for bundle in bundles {
-		let mut upload = store
-			.capabilities
-			.begin_object_for(
-				access.tx.native_mut(),
-				&tenant,
-				None,
-				"script_dependencies",
-				bundle.bytes.len() as u64,
-				false,
-			)
-			.await?;
-		upload.write_block(&bundle.bytes).await?;
-		uploads.push(upload.seal(Some(&bundle.digest)).await?);
+	super::script_tests::enforce_registration_gate(&mut **access.tx, &gate.report).await?;
+	for (bundle, object) in &gate.bundles {
+		object.hold_for_owner(&mut **access.tx, &tenant).await?;
 		record_dependency(
 			&mut **access.tx,
 			&ScriptToolDependency {
@@ -139,7 +156,7 @@ pub(crate) async fn record_script_version(
 		)
 		.await?;
 	}
-	Ok(uploads)
+	Ok(())
 }
 
 #[derive(Clone)]
@@ -245,8 +262,7 @@ impl RegistryManagement {
 			f: &Federation,
 			entry: Entry,
 			key: Option<Uuid>,
-			script_gate: &mut Option<ScriptGate>,
-			uploads: &mut Vec<SealedObject>,
+			script_gate: Option<&mut ScriptGate>,
 		) -> Result<crate::apps::registry::serializers::contracts::RegistryCreateResult> {
 			let mut scope = TenantRegistration {
 				access,
@@ -263,13 +279,12 @@ impl RegistryManagement {
 			)
 			.await?;
 			let carry_results = scope.carry_results;
-			if let Some((bundles, report)) = script_gate.take() {
+			if let Some(gate) = script_gate {
 				let version = EntityRef {
 					id: entry.id.clone(),
 					version: entry.version.clone(),
 				};
-				*uploads =
-					record_script_version(&f.store, access, &version, &bundles, report).await?;
+				record_script_version(access, &version, gate).await?;
 			}
 			Ok(
 				crate::apps::registry::serializers::contracts::RegistryCreateResult::new(
@@ -348,9 +363,6 @@ impl RegistryManagement {
 				} else {
 					None
 				};
-				// The uploads keep the bundles from collection until the version
-				// that names them is committed.
-				let mut uploads = Vec::new();
 				let mut entry = Some(entry);
 				let registered = Access::scoped(outside, &f.store, &identity, async |access| {
 					let has_source = crate::apps::identity::repositories::catalog_carry::has_source(
@@ -367,8 +379,7 @@ impl RegistryManagement {
 						&f,
 						entry.take().expect("entry present"),
 						key,
-						&mut script_gate,
-						&mut uploads,
+						script_gate.as_mut(),
 					)
 					.await
 					.map(Some)
@@ -389,8 +400,7 @@ impl RegistryManagement {
 									&f,
 									entry.take().expect("entry present"),
 									key,
-									&mut script_gate,
-									&mut uploads,
+									script_gate.as_mut(),
 								)
 								.await
 							},
@@ -438,17 +448,22 @@ impl RegistryManagement {
 							let Some(reference) = seat.r#ref.as_deref() else {
 								continue;
 							};
-							let (id, version) = reference
-								.split_once('@')
-								.map_or((reference, None), |(id, version)| (id, Some(version)));
+							let (id, version) =
+								aidash_domain::marketplace::definitions::reference_parts(reference);
 							let builtin = seat.kind == SeatKind::Agent
 								&& agents::IDS.contains(&id)
 								&& version.is_none_or(|version| version == agents::VERSION);
 							if !builtin
 								&& !approved.iter().any(|entry| {
 									entry.kind == kind
-										&& entry.id == id && version
-										.is_none_or(|version| entry.version == version)
+										&& entry.id == id && match version {
+										Some(version) => entry.version == version,
+										// `latest` never selects a pre-release (ADR 0199).
+										None => !aidash_domain::registry::newest_stable([entry
+											.version
+											.as_str()])
+										.is_empty(),
+									}
 								}) {
 								missing.push(Violation::new(
 									Rule::NamedEntities,

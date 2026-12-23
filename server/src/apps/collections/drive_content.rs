@@ -10,6 +10,7 @@ use crate::{
 	Error,
 	apps::drives::{repository as drive_repo, transfer},
 	authorization::identity::Actor,
+	database::provider_io,
 	federation::Federation,
 };
 use aidash_domain::{
@@ -124,7 +125,6 @@ pub async fn drive_content(
 			if range == Some(None) {
 				return Ok(Ok(Err(size)));
 			}
-			let range = range.flatten();
 			record_app_read(
 				access.tx.as_mut(),
 				&tenant,
@@ -148,8 +148,7 @@ pub async fn drive_content(
 				)
 				.await?;
 			}
-			let reader = transfer::open(&f.store, &grant, &entry, range.clone()).await?;
-			Ok(Ok(Ok((entry, reader, range))))
+			Ok(Ok(Ok((entry, range.flatten()))))
 		}
 		.await;
 
@@ -178,7 +177,7 @@ pub async fn drive_content(
 			}
 		};
 
-		let (entry, reader, range) = match outcome {
+		let (entry, range) = match outcome {
 			Ok(value) => value,
 			Err(size) => {
 				return Ok(Response::new(::http::StatusCode::RANGE_NOT_SATISFIABLE)
@@ -186,6 +185,11 @@ pub async fn drive_content(
 					.with_header("Cache-Control", "private, no-store"));
 			}
 		};
+		// The read is recorded and its transaction ended before a byte is read.
+		let reader = provider_io::run_owner(provider_io::run_root(async |outside| {
+			transfer::open(&f.store, outside, &tenant, &entry, range.clone()).await
+		}))
+		.await?;
 		let stream = futures_util::stream::try_unfold(reader, |mut reader| async move {
 			let mut data = vec![0; 128 * 1024];
 			let count = reader
