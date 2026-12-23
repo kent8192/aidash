@@ -68,6 +68,7 @@ fn settlement(tool: &str, error: &Error, refusal: &KnowledgeRefusal) -> Settleme
 	use KnowledgeRefusal as Refusal;
 	if tool == "journal_query" {
 		// Only these are raised before the cell is sent to the Runner.
+		// `JournalExpired` is also raised after it, by the recheck of what the cell read.
 		return if matches!(
 			refusal,
 			Refusal::JournalQueryUnavailable
@@ -76,7 +77,6 @@ fn settlement(tool: &str, error: &Error, refusal: &KnowledgeRefusal) -> Settleme
 				| Refusal::JournalInputChanged
 				| Refusal::JournalSessionBusy
 				| Refusal::JournalReceiptPending
-				| Refusal::JournalExpired
 		) {
 			Settlement::Rejected
 		} else {

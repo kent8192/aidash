@@ -498,7 +498,7 @@ pub async fn authorize(
 						None => {
 							// Direct Skills require the core Skills capability. Without
 							// direct Skill sources the alias names no asset, and the
-							// tool returns its recoverable UNKNOWN_CAPABILITY.
+							// tool returns its recoverable capability_unknown.
 							let direct = !configuration.skill_attachments.is_empty()
 								|| !configuration.skill_roots.is_empty();
 							if direct
