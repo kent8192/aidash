@@ -701,8 +701,11 @@ directory containing `runsc` is mounted read-only at `/run/aidash-host-runtime`,
 the pinned runtime runs a split Sentry, and the guard kills only a PID it recognizes.
 The Runner requires the guard (`execution.guard.enabled`).
 `execution.paths` configures the runtime root, executable paths and cgroup root.
-The guard state defaults to `/var/lib/aidash-node-guard/<release>`: each guard holds
-an exclusive `watch.lock`, so releases sharing a Cluster Node must not share it.
+The guard state defaults to `/var/lib/aidash-node-guard/<namespace>/<release>`:
+each Node Guard holds an exclusive `watch.lock` and owns only its release's
+isolated state directory, so releases sharing a Cluster Node never share state
+or scan a shared legacy directory (ADR 0261). The two names are separate path
+components because both may contain `-`. The node cache uses the same layout.
 
 The Runner selects the guard on the Execution Pod's recorded Cluster Node and
 uses `kubectl exec -i` with the existing stdin/stdout JSON protocol. Old journals

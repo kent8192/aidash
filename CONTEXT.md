@@ -592,6 +592,10 @@ _Avoid_: seed or seed data (writing Built-in definitions into every Registry), f
 The Deployment service that provisions, fences, observes and supervises Execution Pods, their Task Layers and External Agent jobs for the server. The server decides how their state changes. A Deployment without a Runner offers no Sandboxed tools.
 _Avoid_: worker, Execution Pod, Agent
 
+**Node Guard**:
+The privileged per-release watchdog on a Cluster Node that verifies Execution Pod isolation boundaries, enforces resource and process limits, records termination proof, and cleans up stopped sandbox runtimes within its own sandbox namespace.
+_Avoid_: guard daemon, node watcher, host guard
+
 **Execution Pod**:
 The gVisor-isolated Pod in which one running Task's commands, interpreter sessions, stdio MCP servers and Live previews run, for the Scratch Space that Task works in. A Scratch Space has as many as it has running Tasks, within its capacity, and none while nothing runs. A Pod starts when its Task needs one and stops when the Task waits or ends, unless a Background process started with a time limit or a Live preview is still within its limit. Its processes may outlive the Run that started them. It sees the Space Base read-only and writes only to its Task Layer. It can reach nothing but the Egress gateway, nothing but the Preview gateway reaches it, and no Tenant Secret ever enters it. Where the Deployment allows it, a Scratch Space may instead let several of its Tasks share one Pod, each still writing only to its own Task Layer.
 _Avoid_: the Scratch Space's Pod (a Space has many), sandbox (unqualified), runner pod, container, workstation

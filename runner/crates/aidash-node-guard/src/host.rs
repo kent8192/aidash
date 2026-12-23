@@ -13,6 +13,12 @@ fn binary(k: &str, d: &str) -> Result<String> {
 	ensure!(Path::new(&s).is_absolute(), "absolute binary required");
 	Ok(s)
 }
+pub fn runsc_list(seconds: u64) -> Result<Vec<u8>> {
+	let mut cmd = Command::new(binary("AIDASH_RUNSC_BINARY", "/usr/local/bin/runsc")?);
+	cmd.arg(format!("--root={}", runtime()))
+		.args(["list", "--quiet"]);
+	run(&mut cmd, seconds)
+}
 pub fn label(s: &str) -> bool {
 	!s.is_empty()
 		&& s.len() <= 63
@@ -53,7 +59,6 @@ pub enum Runsc {
 	Pause,
 	Resume,
 	Delete,
-	List,
 }
 impl<'a> Execution<'a> {
 	pub fn new(r: &'a V) -> Result<Self> {
@@ -85,6 +90,9 @@ impl<'a> Execution<'a> {
 		})
 	}
 	pub fn runsc(&self, action: Runsc) -> Result<Vec<u8>> {
+		self.runsc_with_timeout(action, 15)
+	}
+	pub fn runsc_with_timeout(&self, action: Runsc, seconds: u64) -> Result<Vec<u8>> {
 		let mut cmd = Command::new(binary("AIDASH_RUNSC_BINARY", "/usr/local/bin/runsc")?);
 		cmd.arg(format!("--root={}", runtime()));
 		match action {
@@ -92,12 +100,14 @@ impl<'a> Execution<'a> {
 			Runsc::Pause => cmd.args(["pause", self.cid]),
 			Runsc::Resume => cmd.args(["resume", self.cid]),
 			Runsc::Delete => cmd.args(["delete", "--force", self.cid]),
-			Runsc::List => cmd.args(["list", "--quiet"]),
 		};
-		run(&mut cmd, 15)
+		run(&mut cmd, seconds)
 	}
 	pub fn state(&self) -> Result<V> {
-		let state: V = serde_json::from_slice(&self.runsc(Runsc::State)?)?;
+		self.state_with_timeout(15)
+	}
+	pub fn state_with_timeout(&self, seconds: u64) -> Result<V> {
+		let state: V = serde_json::from_slice(&self.runsc_with_timeout(Runsc::State, seconds)?)?;
 		ensure!(
 			state["id"] == self.cid
 				&& state["annotations"]["io.kubernetes.cri.image-name"] == self.request["image"]
@@ -110,17 +120,23 @@ impl<'a> Execution<'a> {
 		Ok(state)
 	}
 	pub fn validate(&self) -> Result<V> {
+		self.validate_with_timeout(15)
+	}
+	pub fn validate_with_timeout(&self, seconds: u64) -> Result<V> {
 		let info: V = serde_json::from_slice(&run(
 			Command::new(ctr()?).args(["-n", "k8s.io", "containers", "info", self.cid]),
-			15,
+			seconds,
 		)?)?;
 		let l = &info["Labels"];
 		let name = field(l, "io.kubernetes.pod.name")?;
 		let container = field(l, "io.kubernetes.container.name")?;
+		let pod_ns = field(l, "io.kubernetes.pod.namespace")?;
+		if pod_ns != namespace() {
+			return Err(GuardError::ForeignNamespace(pod_ns.to_owned()));
+		}
 		ensure!(
 			info["ID"] == self.cid
 				&& info["Runtime"]["Name"] == "io.containerd.runsc.v1"
-				&& l["io.kubernetes.pod.namespace"] == namespace()
 				&& l["io.kubernetes.pod.uid"] == self.pod
 				&& if v2(self.request) {
 					self.request["pod_name"] == name && self.request["container_name"] == container
@@ -129,7 +145,7 @@ impl<'a> Execution<'a> {
 				},
 			"sandbox binding mismatch"
 		);
-		self.state()
+		self.state_with_timeout(seconds)
 	}
 }
 pub fn identity(pid: u64) -> Result<(String, bool)> {
