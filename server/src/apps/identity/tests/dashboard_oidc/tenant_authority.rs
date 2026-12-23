@@ -146,11 +146,31 @@ async fn state_projects_node_conversations_alongside_archived_agent_rows(
 			.execute(pool)
 			.await
 			.unwrap();
-			sqlx::query("UPDATE threads SET archived_at = clock_timestamp() WHERE id = $1")
-				.bind(thread)
-				.execute(pool)
+			let mut tx =
+				t.d.federation
+					.store
+					.pool
+					.begin(&aidash_application::tenancy::TEST_FIXTURE)
+					.await
+					.unwrap();
+			{
+				use reinhardt::query::{Alias, Expr, ExprTrait as _};
+				aidash_server::database::lock_order::execute_update_for_mode(
+					tx.as_mut(),
+					aidash_server::database::lock_order::LockResource::Threads,
+					vec![aidash_server::database::lock_order::LockKey::Uuid(thread)],
+					aidash_server::database::lock_order::LockMode::Update,
+					true,
+					|update| {
+						update
+							.value_expr(Alias::new("archived_at"), Expr::cust("clock_timestamp()"))
+							.and_where(Expr::col(Alias::new("id")).eq(Expr::value(thread)));
+					},
+				)
 				.await
 				.unwrap();
+			}
+			tx.commit().await.unwrap();
 		}
 		ids.push(id);
 	}
@@ -2060,6 +2080,100 @@ async fn execution_settings_set_the_lease_recovery_limit(
 	);
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn preinstalled_memory_switches_override_builtin_access_and_survive_reseeding(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let t = Team::new(runtime).await;
+	let settings = format!("/api/tenants/{}/execution-settings", t.tenant);
+	let get = |path: &str| {
+		let path = path.to_owned();
+		let team = &t;
+		async move {
+			team.d
+				.as_person(
+					&team.alice,
+					"GET",
+					&path,
+					Some(&team.alice_context),
+					Value::Null,
+				)
+				.await
+		}
+	};
+	let (status, defaults) = get(&settings).await;
+	assert_eq!(status, 200, "{defaults}");
+	let options = defaults["preinstalled_tools"].as_array().unwrap();
+	for id in ["aidash.memory_lookup", "aidash.memory_edit"] {
+		assert_eq!(options.iter().filter(|tool| tool["id"] == id).count(), 1);
+	}
+	let legacy = "/api/registry/aidash.memory_recall/1.0.0";
+	let read = "/api/registry/aidash.memory_read/1.0.0";
+	let edit = "/api/registry/aidash.memory_amend/1.0.0";
+	for (revision, disabled, lookup_status, edit_status) in [
+		(0, json!(["aidash.memory_grep"]), 403, 200),
+		(1, json!(["aidash.memory_edit"]), 200, 403),
+		(2, json!([]), 200, 200),
+	] {
+		if revision == 0 {
+			assert_eq!(get(legacy).await.0, 200);
+			assert_eq!(get(read).await.0, 200);
+		}
+		let (status, saved) = t.d.as_person(&t.alice,"PUT",&settings,Some(&t.alice_context),
+            json!({"lease_recovery_limit":5,"expected_revision":revision,"disabled_preinstalled_tools":disabled})).await;
+		assert_eq!(status, 200, "{saved}");
+		if revision == 0 {
+			assert_eq!(
+				saved["disabled_preinstalled_tools"],
+				json!(["aidash.memory_lookup"])
+			);
+			t.d.federation
+				.registry
+				.seed(&aidash_domain::tenancy::TenantName::new(t.tenant.clone()).unwrap())
+				.await
+				.unwrap();
+		}
+		for (path, expected) in [
+			(legacy, lookup_status),
+			(read, lookup_status),
+			(
+				"/api/registry/aidash.memory_semantic_search/1.0.0",
+				lookup_status,
+			),
+			(edit, edit_status),
+		] {
+			let (status, body) = get(path).await;
+			assert_eq!(status, expected, "{path}: {body}");
+		}
+		let (status, catalog) = get("/api/registry").await;
+		assert_eq!(status, 200, "{catalog}");
+		for id in [
+			"aidash.memory_list",
+			"aidash.memory_grep",
+			"aidash.memory_read",
+			"aidash.memory_recall",
+			"aidash.memory_semantic_search",
+			"aidash.memory_amend",
+		] {
+			let expected = if id == "aidash.memory_amend" {
+				edit_status
+			} else {
+				lookup_status
+			};
+			assert_eq!(
+				catalog
+					.as_array()
+					.unwrap()
+					.iter()
+					.any(|item| item["id"] == id),
+				expected == 200,
+				"{id}"
+			);
+		}
+	}
+}
+
 /// Adaptive Task Layer storage settings (#1578): Tenant Administrators override
 /// ceiling, initial size, floor and mode within Deployment bounds; small existing
 /// ceilings clamp built-in defaults, and Deployment-disabled adaptive storage
@@ -2383,19 +2497,70 @@ async fn configurator_context(
 	let home = format!("{}/{}", f.config.deployment, t.node);
 	let executor = aidash_domain::agent_subject(&home, ID, VERSION);
 	let mapping: Uuid = Team::mapping(person_context).parse().unwrap();
-	let mut tx = f.store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query("SELECT set_config('aidash.input_ledger_worker','true',true)")
-		.execute(&mut *tx)
+	let mut tx = f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
-	sqlx::query("INSERT INTO task_executions (id,task_id,thread_id,home_node,node,agent_id,agent_version,phase,control,context,pending,tenant) VALUES ($1,$2,$3,$4,$5,$6,$7,'TOOL_CALL','ACTIVE',$8,$9,$10)")
-        .bind(id).bind(task).bind(thread).bind(home).bind(&t.node).bind(ID).bind(VERSION)
-        .bind(common::context(json!({}))).bind(common::tool_pending(json!({}))).bind(&t.tenant).execute(&mut *tx).await.unwrap();
-	sqlx::query("INSERT INTO authorization_execution (run_id,task_id,thread_id,tenant,credential_id,root_subject,subject_chain) SELECT $1,$2,$3,tenant,credential_id,subject,ARRAY[subject,$4] FROM dashboard_mappings WHERE id=$5")
-        .bind(id).bind(task).bind(thread).bind(executor).bind(mapping).execute(&mut *tx).await.unwrap();
-	sqlx::query("INSERT INTO dashboard_execution_origins (run_id,tenant,identity_id,mapping_id) SELECT $1,tenant,identity_id,id FROM dashboard_mappings WHERE id=$2")
-        .bind(id).bind(mapping).execute(&mut *tx).await.unwrap();
-	sqlx::query("INSERT INTO conversations (id,tenant,thread_id,scratch_space_id,target,target_kind,created_by) SELECT $1,tenant,id,scratch_space_id,$2,'agent',created_by FROM threads WHERE id=$3")
+	aidash_server::database::native::query(
+		"SELECT set_config('aidash.input_ledger_worker','true',true)",
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	{
+		use reinhardt::query::{Alias, Expr};
+		aidash_server::database::lock_order::execute_insert_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(id)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"task_id",
+							"thread_id",
+							"home_node",
+							"node",
+							"agent_id",
+							"agent_version",
+							"phase",
+							"control",
+							"context",
+							"pending",
+							"tenant",
+						]
+						.map(Alias::new),
+					)
+					.values_expr(vec![
+						Expr::value(id).into(),
+						Expr::value(task).into(),
+						Expr::value(thread).into(),
+						Expr::value(home.as_str()).into(),
+						Expr::value(t.node.as_str()).into(),
+						Expr::value(ID).into(),
+						Expr::value(VERSION).into(),
+						Expr::value("TOOL_CALL").into(),
+						Expr::value("ACTIVE").into(),
+						Expr::value(common::context(json!({}))).into(),
+						Expr::value(common::tool_pending(json!({}))).into(),
+						Expr::value(t.tenant.as_str()).into(),
+					])
+					.unwrap();
+			},
+		)
+		.await
+		.unwrap();
+	}
+	aidash_server::database::native::query("INSERT INTO authorization_execution (run_id,task_id,thread_id,tenant,credential_id,root_subject,subject_chain) SELECT $1,$2,$3,tenant,credential_id,subject,ARRAY[subject,$4] FROM dashboard_mappings WHERE id=$5")
+		.bind(id).bind(task).bind(thread).bind(executor).bind(mapping).execute(&mut *tx).await.unwrap();
+	aidash_server::database::native::query("INSERT INTO dashboard_execution_origins (run_id,tenant,identity_id,mapping_id) SELECT $1,tenant,identity_id,id FROM dashboard_mappings WHERE id=$2")
+		.bind(id).bind(mapping).execute(&mut *tx).await.unwrap();
+	aidash_server::database::native::query("INSERT INTO conversations (id,tenant,thread_id,scratch_space_id,target,target_kind,created_by) SELECT $1,tenant,id,scratch_space_id,$2,'agent',created_by FROM threads WHERE id=$3")
 		.bind(Uuid::new_v4()).bind(format!("{ID}@{VERSION}")).bind(thread).execute(&mut *tx).await.unwrap();
 	tx.commit().await.unwrap();
 	let scope = aidash_application::tenancy::TenancyScope::tenant(&t.tenant).unwrap();
@@ -2540,7 +2705,7 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 					panic!(
 						"{name} did not finish while advancing the Run: {:?} {last:?} {state} error={:?}",
 						current.phase(),
-						current.error
+						current.causes
 					)
 				}
 			}
@@ -2638,17 +2803,29 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 	let pending = common::tool_pending(
 		json!({"response":{"tool_calls":tool_calls},"included_input_seq":notice}),
 	);
-	let update = Query::update()
-		.table(Alias::new("task_executions"))
-		.value(Alias::new("phase"), "TOOL_CALL")
-		.value(Alias::new("pending"), pending)
-		.value(Alias::new("observed_input_seq"), notice)
-		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.id)))
-		.to_string(PostgresQueryBuilder);
-	sqlx::query(&update)
-		.execute(f.store.pool.fixture_driver())
+	let mut tx = f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(Alias::new("phase"), "TOOL_CALL")
+				.value(Alias::new("pending"), pending)
+				.value(Alias::new("observed_input_seq"), notice)
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.id)));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	for (name, _, field, expected) in calls {
 		let current = advance_call(run.id, name).await;
 		let result = current
@@ -2662,7 +2839,7 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 				panic!(
 					"missing {name} result, state {:?}, error {:?}",
 					current.state.phase(),
-					current.error
+					current.causes
 				)
 			});
 		if name == "catalog_review_approve" {

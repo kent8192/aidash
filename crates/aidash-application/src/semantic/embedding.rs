@@ -15,8 +15,12 @@ use uuid::Uuid;
 
 #[async_trait]
 impl EmbeddingAllowance for crate::generation::embedding::Reservation {
-	async fn settle(self: Box<Self>, reported: Option<u64>) -> Result<()> {
-		Self::settle(*self, reported).await
+	async fn settle(
+		self: Box<Self>,
+		outside: &mut crate::OutsideTx,
+		reported: Option<u64>,
+	) -> Result<()> {
+		Self::settle(*self, outside, reported).await
 	}
 }
 /// Provider failure keeps the committed reservation conservatively charged.
@@ -88,7 +92,7 @@ pub async fn call_input(
 			Error::RemoteSemantic(reason) if !reason.transient() => error,
 			// A Keyless endpoint the Deployment does not permit (ADR 0036) is
 			// refused, not unavailable.
-			Error::Forbidden => error,
+			Error::Forbidden | Error::ForbiddenBecause(_) => error,
 			// The Run holds no pin for this provider (#1476): a missing binding,
 			// not an outage, so callers can fall back without retrying.
 			Error::ProviderUnbound { .. } => error,
@@ -108,7 +112,7 @@ pub async fn call_input(
 			_ => Error::SemanticUnavailable,
 		})?;
 	if let Some(reservation) = reservation {
-		reservation.settle(output.tokens).await?;
+		reservation.settle(outside, output.tokens).await?;
 	}
 	Ok(output.vector)
 }

@@ -325,6 +325,9 @@ impl Http {
 				status: IdentityStatus::Enabled,
 				disable_epoch: 0,
 				last_valid_at: None,
+				restored_by: None,
+				withdrawn_restorations: Vec::new(),
+				withdrawn_before: None,
 			});
 		if state.disabled {
 			if identity.status == IdentityStatus::Enabled {
@@ -1267,9 +1270,9 @@ fn failure(error: Error) -> Response {
 		Error::Application(aidash_application::Error::Unauthorized) => {
 			(StatusCode::UNAUTHORIZED, "invalid_token")
 		}
-		Error::Application(aidash_application::Error::Forbidden) => {
-			(StatusCode::FORBIDDEN, "access_denied")
-		}
+		Error::Application(
+			aidash_application::Error::Forbidden | aidash_application::Error::ForbiddenBecause(_),
+		) => (StatusCode::FORBIDDEN, "access_denied"),
 		Error::Unauthorized => (StatusCode::UNAUTHORIZED, "invalid_token"),
 		Error::Forbidden => (StatusCode::FORBIDDEN, "access_denied"),
 		Error::Invalid => (StatusCode::BAD_REQUEST, "invalid_request"),

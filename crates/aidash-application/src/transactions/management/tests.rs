@@ -243,7 +243,7 @@ async fn list_suppresses_only_existing_disclosure_failures(
 		.denials
 		.insert(Uuid::from_u128(1), category);
 	let repository = Arc::new(repository);
-	let repo_port: Arc<dyn ManagementRepository> = Arc::clone(&repository);
+	let repo_port: Arc<dyn ManagementRepository> = repository.clone();
 	assert!(
 		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
 			|_| {},
@@ -277,7 +277,7 @@ async fn unexpected_contract_and_database_failures_are_not_hidden(
 		.denials
 		.insert(Uuid::from_u128(1), category);
 	let repository = Arc::new(repository);
-	let repo_port: Arc<dyn ManagementRepository> = Arc::clone(&repository);
+	let repo_port: Arc<dyn ManagementRepository> = repository.clone();
 	let error = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
 		|_| {},
 		async move |outside| list(outside, repo_port, &identity, 16).await,
@@ -308,7 +308,7 @@ async fn keyset_paging_fills_200_visible_rows_in_order_with_eight_live_checks(
 			.collect();
 	}
 	let repository = Arc::new(repository);
-	let repo_port: Arc<dyn ManagementRepository> = Arc::clone(&repository);
+	let repo_port: Arc<dyn ManagementRepository> = repository.clone();
 	let rows = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
 		|_| {},
 		async move |outside| list(outside, repo_port, &identity, 16).await,

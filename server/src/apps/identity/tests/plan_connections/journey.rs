@@ -125,7 +125,7 @@ fn projected_request(run: &aidash_domain::Run) -> ModelRequest {
 			description: "Read a file".into(),
 			parameters: json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}),
 		}],
-		max_output_tokens: 1024,
+		max_output_tokens: None,
 		cache_scope: Some(aidash_domain::projection::CacheScope {
 			tenant: "alpha".into(),
 			key_version: 1,
@@ -230,12 +230,19 @@ async fn http_claim_persists_owner_authority_for_native_streams_and_disconnect_s
 	);
 	assert_eq!(grant.task_id(), run.task_id);
 	assert_eq!(grant.thread_id(), run.thread_id);
-	let pin = pinned(
-		&fixture.f.store.control_pool,
-		"alpha",
-		run.id,
-		Provider::Chatgpt,
-	)
+	let pin = aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			pinned(
+				outside,
+				&fixture.f.store.control_pool,
+				"alpha",
+				run.id,
+				Provider::Chatgpt,
+			)
+			.await
+		},
+	))
 	.await
 	.unwrap();
 	assert_eq!(
@@ -294,6 +301,7 @@ async fn http_claim_persists_owner_authority_for_native_streams_and_disconnect_s
 			..Default::default()
 		},
 		cache_salt: fixture.f.store.cache_salt.clone(),
+		media_opener: None,
 	};
 	let progress = Progress::default();
 	let response =
@@ -345,7 +353,12 @@ async fn http_claim_persists_owner_authority_for_native_streams_and_disconnect_s
 	fixture
 		.f
 		.store
-		.save_run(&TEST_FIXTURE, &leased, worker, "execution.sources_observed")
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			aidash_domain::run_state::RunEventKind::SourcesObserved,
+		)
 		.await
 		.unwrap();
 	drop(leased);
@@ -675,7 +688,12 @@ async fn a_plan_run_separates_previous_input_reuse_from_all_input_hits(
 	);
 	assert!(run.context.cache_features().rendering);
 	store
-		.save_run(&TEST_FIXTURE, &run, owner, "execution.fixture")
+		.save_run(
+			&TEST_FIXTURE,
+			&run,
+			owner,
+			aidash_domain::run_state::RunEventKind::Thinking,
+		)
 		.await
 		.unwrap();
 	store
@@ -830,7 +848,7 @@ async fn an_exhausted_plan_allowance_waits_hourly_until_recovery_or_pause(
 	);
 	assert_eq!(run.control.as_str(), "ACTIVE");
 	assert!(run.lease_owner.is_none(), "{run:?}");
-	let error = run.error.clone().unwrap_or_default();
+	let error = run.causes.wait_detail().unwrap_or_default().to_owned();
 	assert!(error.contains("usage limit"), "{error}");
 	assert!(!error.contains("limit detail"), "{error}");
 	worker.worker_once().await.unwrap();

@@ -22,7 +22,12 @@ pub async fn configure(
 	Path(thread): Path<Uuid>,
 	Json(input): Json<ConfigureThreadIndex>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.configure(actor, thread, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.configure(outside, actor, thread, input).await,
+		))
+		.await,
+	)
 }
 
 #[get(
@@ -35,7 +40,12 @@ pub async fn index(
 	#[inject] actor: Actor,
 	Path(thread): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.index(actor, thread).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.index(outside, actor, thread).await,
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -49,7 +59,12 @@ pub async fn put(
 	Path(thread): Path<Uuid>,
 	Json(input): Json<PutEntry>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.put(actor, thread, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.put(outside, actor, thread, input).await,
+		))
+		.await,
+	)
 }
 
 #[get(
@@ -62,7 +77,12 @@ pub async fn entries(
 	#[inject] actor: Actor,
 	Path(thread): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.entries(actor, thread).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.entries(outside, actor, thread).await,
+		))
+		.await,
+	)
 }
 
 #[delete(
@@ -76,7 +96,12 @@ pub async fn delete(
 	Path((thread, id)): Path<(Uuid, Uuid)>,
 	Json(input): Json<Revision>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.delete(actor, (thread, id), input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.delete(outside, actor, (thread, id), input).await,
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -90,7 +115,12 @@ pub async fn reindex(
 	Path((thread, id)): Path<(Uuid, Uuid)>,
 	Json(input): Json<Revision>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.reindex(actor, (thread, id), input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.reindex(outside, actor, (thread, id), input).await,
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -117,7 +147,12 @@ pub async fn history(
 	#[inject] actor: Actor,
 	Path(thread): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.history(actor, thread).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.history(outside, actor, thread).await,
+		))
+		.await,
+	)
 }
 
 #[get(
@@ -130,5 +165,10 @@ pub async fn cleanup(
 	#[inject] actor: Actor,
 	Path(thread): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.cleanup(actor, thread).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.cleanup(outside, actor, thread).await,
+		))
+		.await,
+	)
 }

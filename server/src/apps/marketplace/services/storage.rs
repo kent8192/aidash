@@ -2,33 +2,27 @@ use super::*;
 use crate::{Error, Result, authorization::access::Access};
 use reinhardt::query::{Alias, Expr, JoinType, PostgresQueryBuilder, Query, TableRef};
 
-pub(super) async fn deployment_administrator_begin(
+pub(super) async fn with_deployment_administrator<T>(
+	outside: &mut aidash_application::OutsideTx,
 	store: &crate::store::Store,
 	browser: Option<&crate::dashboard_auth::BrowserOrigin>,
-) -> Result<crate::database::native::Transaction> {
-	let mut tx = store
+	work: impl for<'t> AsyncFnOnce(&'t mut crate::database::native::Transaction) -> Result<T>,
+) -> Result<T> {
+	let browser = crate::dashboard_auth::required_origin(browser)?;
+	let scope = crate::authorization::identity::Actor::DeploymentAdministrator.tenancy()?;
+	store
 		.pool
-		.begin(&crate::authorization::identity::Actor::DeploymentAdministrator.tenancy()?)
-		.await?;
-	if let Some(browser) = browser {
-		browser
-			.require_deployment_administrator(&mut tx, true)
-			.await?;
-	}
-	Ok(tx)
-}
-
-pub(super) async fn deployment_administrator_commit(
-	mut tx: crate::database::native::Transaction,
-	browser: Option<&crate::dashboard_auth::BrowserOrigin>,
-) -> Result<()> {
-	if let Some(browser) = browser {
-		browser
-			.require_deployment_administrator(&mut tx, false)
-			.await?;
-	}
-	tx.commit().await?;
-	Ok(())
+		.scoped_with(outside, &scope, async |tx| {
+			browser
+				.require_deployment_administrator(tx.as_mut(), true)
+				.await?;
+			let value = work(tx).await?;
+			browser
+				.require_deployment_administrator(tx.as_mut(), false)
+				.await?;
+			Ok(value)
+		})
+		.await
 }
 
 /// One distribution lock orders audience/consent changes, absent-row creation,
@@ -47,17 +41,25 @@ pub(crate) async fn lock(
 	if !exclusive && crate::database::native::distribution::caller_holds() {
 		return Ok(());
 	}
-	crate::database::native::query(
-		&Query::select()
-			.expr(Expr::cust(if exclusive {
-				"pg_advisory_xact_lock(74003201)"
-			} else {
-				"pg_advisory_xact_lock_shared(74003201)"
-			}))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut **tx)
-	.await?;
+	let key = crate::database::lock_order::LockKey::Int(74_003_201);
+	let args = vec![Expr::value(74_003_201_i64).into()];
+	if exclusive {
+		crate::database::lock_order::advisory_xact(
+			&mut **tx,
+			crate::database::lock_order::LockResource::AdvisoryDistribution,
+			key,
+			args,
+		)
+		.await?;
+	} else {
+		crate::database::lock_order::advisory_xact_shared(
+			&mut **tx,
+			crate::database::lock_order::LockResource::AdvisoryDistribution,
+			key,
+			args,
+		)
+		.await?;
+	}
 	tx.distribution().take();
 	Ok(())
 }
@@ -73,12 +75,11 @@ pub(crate) async fn writer(tx: &mut crate::database::native::Transaction) -> Res
 	.await?;
 	Ok(())
 }
-pub(super) async fn begin(
-	store: &crate::store::Store,
+async fn prepare_marketplace_access(
+	access: &mut Access,
 	identity: &crate::authorization::identity::SubjectIdentity,
 	write: bool,
-) -> Result<Access> {
-	let mut access = Access::begin(store, identity).await?;
+) -> Result<()> {
 	access.marketplace_audit = Some(
 		serde_json::json!({"request_id":Uuid::new_v4(),"tenant":identity.tenant,"actor":identity.subject,"credential_id":identity.credential_id,"policy_revision":access.snapshot.revision,"authority":{}}),
 	);
@@ -86,21 +87,41 @@ pub(super) async fn begin(
 	if write {
 		writer(&mut access.tx).await?;
 	}
-	Ok(access)
+	Ok(())
+}
+
+pub(super) async fn with_access<T>(
+	outside: &mut aidash_application::OutsideTx,
+	store: &crate::store::Store,
+	identity: &crate::authorization::identity::SubjectIdentity,
+	write: bool,
+	work: impl for<'a> AsyncFnOnce(&'a mut Access) -> Result<T>,
+) -> Result<T> {
+	Access::scoped(outside, store, identity, async |access| {
+		prepare_marketplace_access(access, identity, write).await?;
+		work(access).await
+	})
+	.await
 }
 
 /// Installing a version can also carry an approval and change Agent subjects.
-pub(super) async fn begin_install(
+pub(super) async fn with_install_access<T>(
+	outside: &mut aidash_application::OutsideTx,
 	store: &crate::store::Store,
 	identity: &crate::authorization::identity::SubjectIdentity,
-) -> Result<Access> {
-	let mut access = Access::begin_change(store, identity, &["marketplace.install"]).await?;
-	access.marketplace_audit = Some(
-		serde_json::json!({"request_id":Uuid::new_v4(),"tenant":identity.tenant,"actor":identity.subject,"credential_id":identity.credential_id,"policy_revision":access.snapshot.revision,"authority":{}}),
-	);
-	lock(&mut access.tx, true).await?;
-	writer(&mut access.tx).await?;
-	Ok(access)
+	work: impl for<'a> AsyncFnOnce(&'a mut Access) -> Result<T>,
+) -> Result<T> {
+	Access::scoped_change(
+		outside,
+		store,
+		identity,
+		&["marketplace.install"],
+		async |access| {
+			prepare_marketplace_access(access, identity, true).await?;
+			work(access).await
+		},
+	)
+	.await
 }
 
 /// Locks already protect revocation. Time-based expiry is checked again at the

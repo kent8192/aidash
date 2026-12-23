@@ -176,6 +176,23 @@ fn assert_poisoned(
 	);
 }
 
+/// A fallible entry point answers a root whose disposal is unconfirmed with a
+/// retryable error, not a panic, and opens nothing.
+fn assert_refused<T: std::fmt::Debug>(result: Result<T>, expected_operation: &str) {
+	let error = result.expect_err("expected the poisoned OutsideTx to be refused");
+	assert!(
+		error.has_database_code(crate::database::limits::UNCONFIRMED_ROLLBACK_CODE)
+			&& error.is_transient_database(),
+		"unexpected refusal: {error:?}"
+	);
+	assert!(
+		error
+			.to_string()
+			.contains(&format!("unconfirmed disposal of {expected_operation}")),
+		"unexpected refusal: {error}"
+	);
+}
+
 #[rstest]
 #[tokio::test]
 async fn failed_scope_disposes_and_cancelled_scope_poisons_until_rollback_completes(
@@ -279,40 +296,28 @@ async fn failed_scope_disposes_and_cancelled_scope_poisons_until_rollback_comple
 				})),
 				"Pool::scoped_with",
 			);
-			assert_poisoned(
-				AssertUnwindSafe(async {
-					let _ = proxied_pool
-						.scoped_with(outside, &TEST_FIXTURE, async |_| Ok(()))
-						.await;
-				})
-				.catch_unwind()
-				.await,
+			assert_refused(
+				proxied_pool
+					.scoped_with(outside, &TEST_FIXTURE, async |_| Ok(()))
+					.await,
 				"Pool::scoped_with",
 			);
-			assert_poisoned(
-				AssertUnwindSafe(async {
-					let _ = proxied_pool
-						.atomic_with(outside, &TEST_FIXTURE, async |_| Ok(()))
-						.await;
-				})
-				.catch_unwind()
-				.await,
+			assert_refused(
+				proxied_pool
+					.atomic_with(outside, &TEST_FIXTURE, async |_| Ok(()))
+					.await,
 				"Pool::scoped_with",
 			);
-			assert_poisoned(
-				AssertUnwindSafe(async {
-					let _ = proxied_pool
-						.atomic_write_with(outside, &TEST_FIXTURE, async |_| Ok(()))
-						.await;
-				})
-				.catch_unwind()
-				.await,
+			assert_refused(
+				proxied_pool
+					.atomic_write_with(outside, &TEST_FIXTURE, async |_| Ok(()))
+					.await,
 				"Pool::scoped_with",
 			);
-			assert_poisoned(
-				std::panic::catch_unwind(AssertUnwindSafe(|| {
-					let _ = proxied_pool.in_scope_with(outside, &TEST_FIXTURE);
-				})),
+			assert_refused(
+				query("SELECT 1")
+					.execute(proxied_pool.in_scope_with(outside, &TEST_FIXTURE))
+					.await,
 				"Pool::scoped_with",
 			);
 
@@ -442,6 +447,13 @@ async fn client_deadline_keeps_root_poisoned(
 			.await;
 			assert_poisoned(attempt, expected_op);
 			assert!(!started.load(Ordering::SeqCst));
+			// Cleanup that reuses the token, as a failed promote's abandon
+			// does, gets an error it can log.
+			assert_refused(
+				pool.scoped_with(outside, &TEST_FIXTURE, async |_| Ok(()))
+					.await,
+				expected_op,
+			);
 		})
 		.await;
 

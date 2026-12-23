@@ -11,10 +11,12 @@ impl Change {
 			ItemsAdvanced(progress) => {
 				matches!(&progress.queues, QueueDeltas::Progress(q) if !q.is_empty())
 			}
-			QueuePassAdmitted { .. }
+			GuardedStop { .. }
+			| QueuePassAdmitted { .. }
 			| ItemDispatched { .. }
 			| RunEnded { .. }
 			| Readmitted { .. }
+			| ItemMigrated { .. }
 			| JudgeLease { .. }
 			| JudgeFailed { .. }
 			| ItemParticipantBound { .. }
@@ -22,6 +24,10 @@ impl Change {
 			| ItemTaskEnded { .. }
 			| ItemParticipantUpdated { .. }
 			| ItemPhaseChanged { .. }
+			| ProfileHoldOpened { .. }
+			| ProfileHoldResolved { .. }
+			| ItemReconciliationOpened { .. }
+			| ItemReconciliationClosed { .. }
 			| EndWarningRecorded { .. } => true,
 			_ => false,
 		}
@@ -52,6 +58,15 @@ impl State {
 }
 
 impl Queue {
+	/// Whether `task` is still the live Item Task of this attempt. A legacy
+	/// snapshot without an attempt record knows no end.
+	pub(super) fn item_task_live(&self, item: &str, attempt: u32, task: Uuid) -> bool {
+		self.attempts
+			.get(item)
+			.and_then(|attempts| attempts.get(&attempt))
+			.is_none_or(|record| record.item_task == task && !record.item_task_ended)
+	}
+
 	/// Taken, single dispatch and full legacy snapshots may each establish
 	/// a child. Metadata for that child must keep its attempt intact.
 	pub(super) fn bind_attempt(
@@ -132,6 +147,8 @@ impl State {
 					run: p.run,
 					status: p.status,
 					wait_reason: p.wait_reason.clone(),
+					held_by_hold_ids: BTreeSet::new(),
+					reconciling: None,
 					ended,
 					waiting_for_reply: false,
 				},

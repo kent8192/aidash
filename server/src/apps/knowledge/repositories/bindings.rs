@@ -1,5 +1,6 @@
 //! Only the Home's admission path issues or binds a logical participant to a Run.
 use super::{access::Lease, native_memory as repository, units};
+use crate::database::lock_order::{self, GatewayLock, LockKey, LockMode, LockResource};
 use crate::{Error, Result, database::native, store::Store};
 use aidash_domain::{
 	RunMetadata,
@@ -7,7 +8,7 @@ use aidash_domain::{
 	registry::{AgentConfig, EntityRef, Entry},
 };
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait, LockType, OnConflict, PostgresQueryBuilder, Query,
+	Alias, ColumnRef, Expr, ExprTrait, OnConflict, PostgresQueryBuilder, Query,
 	QueryStatementBuilder,
 };
 use uuid::Uuid;
@@ -21,19 +22,42 @@ pub(crate) async fn claimed(
 	if agent.id == aidash_domain::tool::conductor::ID {
 		return Ok(None);
 	}
-	let run: Option<aidash_domain::Run> = crate::database::query_as(
+	// Discover the Run id unlocked first so we lock by Uuid (matching claim_in's
+	// Update/created entry on task_executions) instead of LockKey::All.
+	let run_id: Option<Uuid> = native::query_scalar(
 		&Query::select()
-			.column(ColumnRef::Asterisk)
+			.column(Alias::new("id"))
 			.from(Alias::new("task_executions"))
 			.and_where(crate::database::scope::local_home(
 				"task_executions",
 				store.deployment.as_str(),
 			))
 			.and_where(Expr::col("task_id").eq(Expr::value(task)))
-			.lock(LockType::Share)
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_optional(&mut **lease.tx())
+	.scalar_optional(lease.tx().as_mut())
+	.await?;
+	let Some(run_id) = run_id else {
+		return Ok(None);
+	};
+	let mut run_query = Query::select();
+	run_query
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("task_executions"))
+		.and_where(Expr::col("id").eq(Expr::value(run_id)))
+		.and_where(crate::database::scope::local_home(
+			"task_executions",
+			store.deployment.as_str(),
+		))
+		.and_where(Expr::col("task_id").eq(Expr::value(task)));
+	let run: Option<aidash_domain::Run> = lock_order::queries::query_optional_record(
+		lease.tx().as_mut(),
+		LockResource::TaskExecutions,
+		vec![LockKey::Uuid(run_id)],
+		LockMode::Share,
+		None,
+		run_query,
+	)
 	.await?;
 	let Some(run) = run else {
 		return Ok(None);
@@ -97,47 +121,81 @@ pub(crate) async fn for_run(
 	admit(store, lease, &run.metadata(), &agent.definition).await
 }
 
+/// The bank and provider an admitted Run is bound to, without locks, so a
+/// writer can claim the bank first. [`for_run`] decides whether they hold.
+pub(crate) async fn preview(
+	lease: &mut Lease<'_>,
+	run: &RunMetadata,
+) -> Result<Option<(Bank, EntityRef)>> {
+	native::query(
+		&Query::select()
+			.columns(
+				[
+					("memory_run_bindings", "participant_id"),
+					("memory_run_bindings", "provider_id"),
+					("memory_run_bindings", "provider_version"),
+					("memory_participants", "home"),
+					("memory_participants", "tenant"),
+				]
+				.map(|(table, column)| (Alias::new(table), Alias::new(column))),
+			)
+			.from(Alias::new("memory_run_bindings"))
+			.inner_join(
+				Alias::new("memory_participants"),
+				Expr::col(("memory_participants", "id"))
+					.equals(("memory_run_bindings", "participant_id")),
+			)
+			.and_where(Expr::col(("memory_run_bindings", "run_id")).eq(Expr::value(run.id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut **lease.tx())
+	.await?
+	.map(|row| {
+		Ok((
+			Bank {
+				home: row.try_get("home")?,
+				tenant: row.try_get("tenant")?,
+				thread: run.thread_id,
+				participant: Some(row.try_get("participant_id")?),
+			},
+			EntityRef {
+				id: row.try_get("provider_id")?,
+				version: row.try_get("provider_version")?,
+			},
+		))
+	})
+	.transpose()
+}
+
 pub(crate) async fn load(
 	tx: &mut crate::database::native::Transaction,
 	run: &RunMetadata,
 ) -> Result<Option<Binding>> {
-	let row = native::query(
-		&crate::database::gateway_locks::select(
-			tx,
-			Query::select()
-				.column(ColumnRef::Asterisk)
-				.from(Alias::new("memory_run_bindings"))
-				.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
-				.to_owned(),
-			LockType::Share,
-			"public.aidash_lock_run_binding(?)",
-			vec![Expr::value(run.id).into()],
-		)
-		.await?
-		.to_string(PostgresQueryBuilder),
+	let mut binding_query = Query::select();
+	binding_query
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("memory_run_bindings"))
+		.and_where(Expr::col("run_id").eq(Expr::value(run.id)));
+	let row = lock_order::queries::gateway_select_optional(
+		tx,
+		binding_query,
+		GatewayLock::RunBinding(run.id).late(),
 	)
-	.fetch_optional(&mut **tx)
 	.await?;
 	let Some(row) = row else {
 		return Ok(None);
 	};
 	let participant: Uuid = row.try_get("participant_id")?;
-	let p = native::query(
-		&crate::database::gateway_locks::select(
-			tx,
-			Query::select()
-				.column(ColumnRef::Asterisk)
-				.from(Alias::new("memory_participants"))
-				.and_where(Expr::col("id").eq(Expr::value(participant)))
-				.to_owned(),
-			LockType::Share,
-			"public.aidash_lock_participant(?)",
-			vec![Expr::value(participant).into()],
-		)
-		.await?
-		.to_string(PostgresQueryBuilder),
+	let mut participant_query = Query::select();
+	participant_query
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("memory_participants"))
+		.and_where(Expr::col("id").eq(Expr::value(participant)));
+	let p = lock_order::queries::gateway_select_optional(
+		tx,
+		participant_query,
+		GatewayLock::Participant(participant).late(),
 	)
-	.fetch_optional(&mut **tx)
 	.await?
 	.ok_or(Error::Forbidden)?;
 	let revision: i64 = row.try_get("participant_revision")?;
@@ -180,15 +238,21 @@ pub(crate) async fn admit(
 	run: &RunMetadata,
 	agent: &Entry,
 ) -> Result<Option<Binding>> {
-	let tenant: String = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("tenant"))
-			.from(Alias::new("authorization_threads"))
-			.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+	let mut tenant_query = Query::select();
+	tenant_query
+		.column(Alias::new("tenant"))
+		.from(Alias::new("authorization_threads"))
+		.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)));
+	let keys = vec![LockKey::Uuid(run.thread_id)];
+	let behavior = lock_order::late(lease.tx(), LockResource::AuthorizationThreads, &keys);
+	let tenant: String = lock_order::scalar_optional(
+		lease.tx().as_mut(),
+		LockResource::AuthorizationThreads,
+		keys,
+		LockMode::Share,
+		behavior,
+		tenant_query,
 	)
-	.scalar_optional(&mut **lease.tx())
 	.await?
 	.ok_or(Error::Forbidden)?;
 	let config = configuration(lease, &tenant, agent, store.deployment.as_str()).await?;
@@ -203,23 +267,88 @@ pub(crate) async fn admit(
 	{
 		return Err(Error::Forbidden);
 	}
+	// Discover existing binding and task assignment before taking bank/binding/participant
+	// locks so acquisition follows settings (2650) -> banks (2660) -> task_participants (2710)
+	// -> run_bindings (2720) -> participants (2730).
+	let existing_binding = native::query(
+		&Query::select()
+			.column(Alias::new("run_id"))
+			.from(Alias::new("memory_run_bindings"))
+			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut **lease.tx())
+	.await?
+	.is_some();
+	if existing_binding {
+		if let Some(binding) = load(lease.tx(), run).await? {
+			if binding.provider != provider {
+				return Err(Error::Conflict("Run memory provider changed".into()));
+			}
+			return Ok(Some(binding));
+		}
+	}
+	crate::semantic::native_memory::policy(lease, &tenant, &provider).await?;
+	let assigned_hint = native::query(
+		&Query::select()
+			.column(Alias::new("participant_id"))
+			.from(Alias::new("memory_task_participants"))
+			.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut **lease.tx())
+	.await?
+	.map(|row| row.try_get::<Uuid>("participant_id"))
+	.transpose()?;
+	let candidate_participant = assigned_hint.unwrap_or(if builtin {
+		crate::semantic::native_memory::request_id(run.thread_id, "builtin-memory-thread")?
+	} else {
+		Uuid::now_v7()
+	});
+	let candidate_bank = Bank {
+		home: run.home_node.clone(),
+		tenant: tenant.clone(),
+		thread: run.thread_id,
+		participant: Some(candidate_participant),
+	};
+	let existing_bank = repository::bank_id(lease, &candidate_bank, false).await?;
+	let bank_existed = existing_bank.is_some();
+	if let Some(id) = existing_bank {
+		// Only a memory writer holds the Thread this way. It will change the
+		// bank it is bound to here, so nothing may share that bank first.
+		if lock_order::is_held(
+			lease.tx(),
+			LockResource::Threads,
+			&LockKey::Uuid(run.thread_id),
+			LockMode::NoKeyUpdate,
+		) {
+			repository::claim_bank_by_id(lease, id).await?;
+		}
+		super::bank_settings::ensure(lease, &candidate_bank, &provider).await?;
+	}
+	let mut assigned_query = Query::select();
+	assigned_query
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("memory_task_participants"))
+		.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)));
+	let keys = vec![LockKey::Uuid(run.task_id)];
+	let behavior = lock_order::late(lease.tx(), LockResource::MemoryTaskParticipants, &keys);
+	let assigned = lock_order::query_optional(
+		lease.tx().as_mut(),
+		LockResource::MemoryTaskParticipants,
+		keys,
+		LockMode::Share,
+		behavior,
+		assigned_query,
+		None,
+	)
+	.await?;
 	if let Some(binding) = load(lease.tx(), run).await? {
 		if binding.provider != provider {
 			return Err(Error::Conflict("Run memory provider changed".into()));
 		}
 		return Ok(Some(binding));
 	}
-	crate::semantic::native_memory::policy(lease, &tenant, &provider).await?;
-	let assigned = native::query(
-		&Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new("memory_task_participants"))
-			.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(&mut **lease.tx())
-	.await?;
 	let (participant, revision, reauthorize) = if let Some(assignment) = assigned {
 		let id: Uuid = assignment.try_get("participant_id")?;
 		let observed: i64 = assignment.try_get("participant_revision")?;
@@ -229,17 +358,23 @@ pub(crate) async fn admit(
 			thread: run.thread_id,
 			participant: Some(id),
 		};
-		units::authorize(lease, &bank, "memory.participant.use").await?;
-		let p = native::query(
-			&Query::select()
-				.columns(["revision", "agent_id", "agent_version"].map(Alias::new))
-				.from(Alias::new("memory_participants"))
-				.and_where(Expr::col("id").eq(Expr::value(id)))
-				.lock(LockType::Share)
-				.to_string(PostgresQueryBuilder),
+		let mut p_query = Query::select();
+		p_query
+			.columns(["revision", "agent_id", "agent_version"].map(Alias::new))
+			.from(Alias::new("memory_participants"))
+			.and_where(Expr::col("id").eq(Expr::value(id)));
+		let keys = vec![LockKey::Uuid(id)];
+		let behavior = lock_order::late(lease.tx(), LockResource::MemoryParticipants, &keys);
+		let p = lock_order::query_one(
+			lease.tx().as_mut(),
+			LockResource::MemoryParticipants,
+			keys,
+			LockMode::Share,
+			behavior,
+			p_query,
 		)
-		.fetch_one(&mut **lease.tx())
 		.await?;
+		units::authorize(lease, &bank, "memory.participant.use").await?;
 		if p.try_get::<i64>("revision")? != observed
 			|| p.try_get::<String>("agent_id")? != agent.id
 			|| p.try_get::<String>("agent_version")? != agent.version
@@ -250,63 +385,76 @@ pub(crate) async fn admit(
 		}
 		(id, observed, false)
 	} else {
-		let id = if builtin {
-			crate::semantic::native_memory::request_id(run.thread_id, "builtin-memory-thread")?
-		} else {
-			Uuid::now_v7()
-		};
+		let id = candidate_participant;
 		let principal = lease.saved()?["subject"]
 			.as_str()
 			.ok_or(Error::Forbidden)?
 			.to_owned();
-		let mut insert = Query::insert();
-		insert
-			.into_table(Alias::new("memory_participants"))
-			.columns(
-				[
-					"id",
-					"home",
-					"tenant",
-					"thread_id",
-					"principal",
-					"agent_id",
-					"agent_version",
-					"revision",
-					"deleted",
-				]
-				.map(Alias::new),
+		let build_insert = |insert: &mut reinhardt::query::InsertStatement| {
+			insert
+				.columns(
+					[
+						"id",
+						"home",
+						"tenant",
+						"thread_id",
+						"principal",
+						"agent_id",
+						"agent_version",
+						"revision",
+						"deleted",
+					]
+					.map(Alias::new),
+				)
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(id))
+						.expr(Expr::value(run.home_node.as_str()))
+						.expr(Expr::value(&tenant))
+						.expr(Expr::value(run.thread_id))
+						.expr(Expr::value(principal))
+						.expr(Expr::value(&agent.id))
+						.expr(Expr::value(&agent.version))
+						.expr(Expr::value(1_i64))
+						.expr(Expr::value(false))
+						.to_owned(),
+				);
+			if builtin {
+				insert.on_conflict(OnConflict::column(Alias::new("id")).do_nothing().to_owned());
+			}
+		};
+		let created = if builtin {
+			lock_order::execute_checked_insert_for(
+				lease.tx().as_mut(),
+				LockResource::MemoryParticipants,
+				LockKey::Uuid(id),
+				build_insert,
 			)
-			.from_subquery(
-				Query::select()
-					.expr(Expr::value(id))
-					.expr(Expr::value(run.home_node.as_str()))
-					.expr(Expr::value(&tenant))
-					.expr(Expr::value(run.thread_id))
-					.expr(Expr::value(principal))
-					.expr(Expr::value(&agent.id))
-					.expr(Expr::value(&agent.version))
-					.expr(Expr::value(1_i64))
-					.expr(Expr::value(false))
-					.to_owned(),
-			);
-		if builtin {
-			insert.on_conflict(OnConflict::column(Alias::new("id")).do_nothing().to_owned());
-		}
-		let created = native::query(&insert.to_string(PostgresQueryBuilder))
-			.execute(&mut **lease.tx())
-			.await?
-			.rows_affected()
-			!= 0;
+			.await? != 0
+		} else {
+			lock_order::execute_fresh_row(
+				lease.tx().as_mut(),
+				LockResource::MemoryParticipants,
+				LockKey::Uuid(id),
+				None,
+				build_insert,
+			)
+			.await? != 0
+		};
 		if !created {
-			let prior = native::query(
-				&Query::select()
-					.column(ColumnRef::Asterisk)
-					.from(Alias::new("memory_participants"))
-					.and_where(Expr::col("id").eq(Expr::value(id)))
-					.lock(LockType::Share)
-					.to_string(PostgresQueryBuilder),
+			let mut prior_query = Query::select();
+			prior_query
+				.column(ColumnRef::Asterisk)
+				.from(Alias::new("memory_participants"))
+				.and_where(Expr::col("id").eq(Expr::value(id)));
+			let prior = lock_order::query_one(
+				lease.tx().as_mut(),
+				LockResource::MemoryParticipants,
+				vec![LockKey::Uuid(id)],
+				LockMode::Share,
+				None,
+				prior_query,
 			)
-			.fetch_one(&mut **lease.tx())
 			.await?;
 			if prior.try_get::<bool>("deleted")?
 				|| prior.try_get::<String>("home")? != run.home_node
@@ -336,8 +484,10 @@ pub(crate) async fn admit(
 		},
 		provider,
 	};
-	repository::bank_id(lease, &binding.bank, true).await?;
-	super::bank_settings::ensure(lease, &binding.bank, &binding.provider).await?;
+	if !bank_existed || participant != candidate_participant {
+		repository::bank_id(lease, &binding.bank, true).await?;
+		super::bank_settings::ensure(lease, &binding.bank, &binding.provider).await?;
+	}
 	if reauthorize {
 		units::authorize(lease, &binding.bank, "memory.participant.use").await?;
 	}
@@ -373,6 +523,9 @@ pub(crate) async fn admit(
 	)
 	.execute(&mut **lease.tx())
 	.await?;
+	if let Some(access) = lease.access() {
+		access.clear_absent_binding(run.id);
+	}
 	Ok(Some(binding))
 }
 

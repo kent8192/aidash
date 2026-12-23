@@ -1,10 +1,11 @@
 use super::*;
 use crate::{
+	OutsideTx,
+	outside_tx::Within,
 	ports::{
 		EmbeddingProvider, VectorIndex,
 		generation::dispatch::{
-			DispatchPreparation, DispatchVisibility, GenerationDispatchRepository,
-			GenerationDispatchSettlement,
+			DispatchVisibility, GenerationDispatchRepository, GenerationDispatchSettlement,
 		},
 		semantic::{
 			remote_journal::{JournalRepository, JournalScope},
@@ -44,8 +45,8 @@ impl GenerationDispatchRepository for NoEffects {
 	fn node_id(&self) -> &str {
 		"aidash://home"
 	}
-	async fn begin_preparation(&self) -> Result<Box<dyn DispatchPreparation>> {
-		panic!("unexpected begin_preparation effect in disclosure scenario")
+	async fn prepare(&self, _: &Input, _: &str, _: &str) -> Result<()> {
+		panic!("unexpected prepare effect in disclosure scenario")
 	}
 	async fn record(&self, _: Uuid) -> Result<Option<DispatchRecord>> {
 		panic!("unexpected record effect in disclosure scenario")
@@ -182,12 +183,7 @@ fn operation() -> Operation {
 			inputs_digest: digest(&json!(inputs)),
 		},
 		inputs,
-		query: format!(
-			"{}\n{}\n{}",
-			task().title,
-			task().description,
-			message().content
-		),
+		query: "input text\ntitle\nintent".into(),
 		max_tokens: 8192,
 		metadata: json!({}),
 	}
@@ -347,6 +343,8 @@ struct Journal {
 	native: Option<NativeFixture>,
 	trace: Trace,
 	record: Arc<Mutex<JournalRecord>>,
+	/// A receipt another search stores just before this one expires the cache.
+	superseded_by: Mutex<Option<Receipt>>,
 }
 impl Journal {
 	fn new(trace: Trace) -> Self {
@@ -355,6 +353,7 @@ impl Journal {
 		Self {
 			native: None,
 			trace,
+			superseded_by: Mutex::default(),
 			record: Arc::new(Mutex::new(JournalRecord {
 				id: op.id,
 				home_node: op.home_node,
@@ -382,28 +381,69 @@ struct JournalLease {
 	trace: Trace,
 	record: Arc<Mutex<JournalRecord>>,
 }
-#[async_trait]
 impl JournalRepository for Journal {
-	async fn begin(&self) -> Result<Box<dyn JournalScope + '_>> {
-		self.trace.lock().unwrap().push("journal");
-		Ok(Box::new(JournalLease {
-			native: self.native.clone(),
-			pending: None,
-			working: self.record.lock().unwrap().clone(),
-			trace: self.trace.clone(),
-			record: self.record.clone(),
-		}))
+	fn with_scope<'o>(
+		&'o self,
+		_outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn JournalScope,
+					Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			self.trace.lock().unwrap().push("journal");
+			let mut lease = JournalLease {
+				native: self.native.clone(),
+				pending: None,
+				working: self.record.lock().unwrap().clone(),
+				trace: self.trace.clone(),
+				record: self.record.clone(),
+			};
+			let result = work(&mut lease, std::marker::PhantomData).await;
+			if result.is_ok() {
+				if let Some(context) = lease.pending {
+					let native = lease.native.as_ref().unwrap();
+					if native.fault == "commit" {
+						return Err(Error::Internal("injected commit failure".into()));
+					}
+					native.recorded.lock().unwrap().push(context);
+				}
+				*lease.record.lock().unwrap() = lease.working;
+			}
+			result
+		})
 	}
 	async fn bound(&self, _: Uuid) -> Result<JournalRecord> {
 		panic!("search does not separately reread journal binding")
 	}
-	async fn expire_cached(&self, id: Uuid) -> Result<()> {
+	async fn expire_cached(&self, id: Uuid, fence: i64) -> Result<()> {
 		assert_eq!(id, operation().id);
 		self.trace.lock().unwrap().push("expire_cache");
 		let mut record = self.record.lock().unwrap();
-		record.state = "WAITING".into();
-		record.receipt = None;
+		if let Some(newer) = self.superseded_by.lock().unwrap().take() {
+			// Another search refreshed the cache between the claim and this write.
+			record.fence += 1;
+			record.receipt = Some(json!(newer));
+		}
+		if record.fence == fence {
+			record.state = "WAITING".into();
+			record.receipt = None;
+		}
 		Ok(())
+	}
+	async fn save(
+		&self,
+		outside: &mut OutsideTx,
+		attempt: &Attempt,
+		receipt: &Receipt,
+		corpus_digest: &str,
+	) -> Result<()> {
+		crate::semantic::remote_journal::complete(self, outside, attempt, receipt, corpus_digest)
+			.await
 	}
 }
 #[async_trait]
@@ -520,17 +560,6 @@ impl JournalScope for JournalLease {
 	}
 	async fn event(&mut self, _: Uuid, _: &str, _: Value) -> Result<()> {
 		panic!("unexpected event effect in disclosure scenario")
-	}
-	async fn commit(self: Box<Self>) -> Result<()> {
-		if let Some(context) = self.pending {
-			let native = self.native.as_ref().unwrap();
-			if native.fault == "commit" {
-				return Err(Error::Internal("injected commit failure".into()));
-			}
-			native.recorded.lock().unwrap().push(context);
-		}
-		*self.record.lock().unwrap() = self.working;
-		Ok(())
 	}
 }
 #[derive(Default)]
@@ -1041,6 +1070,7 @@ async fn a_live_native_memory_attempt_waits_without_spending_an_outage_retry(
 #[case("revision")]
 #[case("input")]
 #[case("query")]
+#[case("retired_query_order")]
 #[case("input_digest")]
 #[case("receiver")]
 #[tokio::test]
@@ -1052,6 +1082,8 @@ async fn current_authority_and_complete_input_boundary_precede_journal_or_provid
 	let mut op = operation();
 	if denied == "query" {
 		op.query = "forged query".into();
+	} else if denied == "retired_query_order" {
+		op.query = "title\nintent\ninput text".into();
 	} else if denied == "input_digest" {
 		op.boundary.inputs_digest = "forged inputs".into();
 	}
@@ -1171,6 +1203,23 @@ async fn changed_candidate_set_expires_cached_receipt_before_claiming_a_new_atte
 	let claim = trace.iter().position(|v| *v == "claim").unwrap();
 	assert!(expiry < claim);
 	assert!(trace.contains(&"complete"));
+}
+#[rstest]
+#[tokio::test]
+async fn expiring_a_stale_receipt_keeps_the_one_another_search_stored_since() {
+	let repo = Repository::new();
+	repo.cached("different candidates");
+	*repo.journal.superseded_by.lock().unwrap() = Some(cached_receipt(&digest(&json!([]))));
+	let receipt = run_search(&repo, "aidash://receiver", operation())
+		.await
+		.unwrap();
+	assert_eq!(receipt.candidate_digest, digest(&json!([])));
+	let trace = repo.trace.lock().unwrap();
+	assert!(trace.contains(&"expire_cache"));
+	assert!(
+		!trace.contains(&"claim"),
+		"the newer receipt answers without a second paid search"
+	);
 }
 #[rstest]
 #[case(true)]

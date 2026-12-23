@@ -333,6 +333,9 @@ async fn settle(
 		.map(|(id, _)| id.clone())
 		.collect();
 	for operation_id in abandoned {
+		if !outside.is_usable() {
+			return;
+		}
 		match account(outside, pod, run, &operation_id).await {
 			Accounting::Confirmed => {
 				state.processes.remove(&operation_id);
@@ -443,7 +446,7 @@ impl RunStdio {
 		let Some(old) = observed else { return Ok(()) };
 		let current = self
 			.host
-			.pod()
+			.pod(outside)
 			.await?
 			.ok_or_else(|| Setup::new(STDIO_UNAVAILABLE))?;
 		let Some(next) = current.runtime.execution_fence() else {
@@ -556,7 +559,12 @@ impl RunStdio {
 		if !admitted {
 			match self.host.admit_call().await {
 				Ok(()) => {}
-				Err(Error::Forbidden | Error::Unauthorized | Error::AuthorityRefused(_)) => {
+				Err(
+					Error::Forbidden
+					| Error::ForbiddenBecause(_)
+					| Error::Unauthorized
+					| Error::AuthorityRefused(_),
+				) => {
 					return Err(Setup::new(REFUSED));
 				}
 				Err(Error::Refused(code)) => return Err(Setup::Cause(code.to_ascii_lowercase())),
@@ -772,7 +780,7 @@ async fn prepare_start(
 		None => {
 			let pod = state
 				.host
-				.pod()
+				.pod(outside)
 				.await?
 				.ok_or_else(|| Setup::new(STDIO_UNAVAILABLE))?;
 			state.pod = Some(pod.clone());
@@ -891,34 +899,36 @@ async fn handshake(
 	)
 	.await?;
 	let operation_id = session.operation_id.clone();
-	let tools = tokio::time::timeout(mcp_listing::MCP_LIST_TIMEOUT, async {
-		let mut tools = Vec::new();
-		let mut cursor = None;
-		let mut remaining = mcp_listing::Remaining::new(mcp_listing::MAX_LISTED_SCHEMA_BYTES);
-		loop {
-			let params = cursor.map_or_else(|| json!({}), |cursor| json!({"cursor": cursor}));
-			let message = session.request("tools/list", params);
-			let request = McpCallRequest {
-				operation_id: operation_id.clone(),
-				message,
-				timeout_seconds: mcp_listing::MCP_LIST_TIMEOUT.as_secs() as u32,
-			};
-			let mut answer = pod.runtime.mcp_call(outside, &request).await?.message;
-			let page = answer
-				.get_mut("result")
-				.ok_or_else(|| Setup::new(INVALID_RESPONSE))?;
-			let page = serde_json::from_value::<mcp_listing::Page<Value>>(page.take())
-				.map_err(|_| Setup::new(INVALID_RESPONSE))?;
-			remaining.account(&page)?;
-			tools.extend(page.tools);
-			cursor = page.next_cursor;
-			if cursor.is_none() {
-				return Ok::<_, Setup>(tools);
+	let tools = outside
+		.deadline(mcp_listing::MCP_LIST_TIMEOUT)
+		.run(async {
+			let mut tools = Vec::new();
+			let mut cursor = None;
+			let mut remaining = mcp_listing::Remaining::new(mcp_listing::MAX_LISTED_SCHEMA_BYTES);
+			loop {
+				let params = cursor.map_or_else(|| json!({}), |cursor| json!({"cursor": cursor}));
+				let message = session.request("tools/list", params);
+				let request = McpCallRequest {
+					operation_id: operation_id.clone(),
+					message,
+					timeout_seconds: mcp_listing::MCP_LIST_TIMEOUT.as_secs() as u32,
+				};
+				let mut answer = pod.runtime.mcp_call(outside, &request).await?.message;
+				let page = answer
+					.get_mut("result")
+					.ok_or_else(|| Setup::new(INVALID_RESPONSE))?;
+				let page = serde_json::from_value::<mcp_listing::Page<Value>>(page.take())
+					.map_err(|_| Setup::new(INVALID_RESPONSE))?;
+				remaining.account(&page)?;
+				tools.extend(page.tools);
+				cursor = page.next_cursor;
+				if cursor.is_none() {
+					return Ok::<_, Setup>(tools);
+				}
 			}
-		}
-	})
-	.await
-	.map_err(|_| crate::ports::tools::ListFailure::ListingTimeout)??;
+		})
+		.await
+		.map_err(|_| crate::ports::tools::ListFailure::ListingTimeout)??;
 	for tool in tools {
 		let listed = ListedTool {
 			name: tool

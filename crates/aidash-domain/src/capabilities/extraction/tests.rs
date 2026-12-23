@@ -55,11 +55,14 @@ fn removed_cap_states_are_no_longer_extraction_states() {
 
 #[test]
 fn an_operation_request_declares_its_output() {
+	let command =
+		render_command(&PageTarget::new(Some(3), VisualOptions::default(), false).unwrap());
+	assert_eq!(command, "/opt/aidash/aidash-sandbox-tools render 3");
 	let body = OperationRequest {
 		operation: Uuid::from_u128(1),
 		area: Uuid::from_u128(2),
 		digest: "intent",
-		code: "python -I /opt/aidash/render.py 3",
+		code: &command,
 		seconds: 600,
 		file: Uuid::from_u128(3),
 		size: 10,

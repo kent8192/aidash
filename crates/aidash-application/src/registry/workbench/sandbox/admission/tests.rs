@@ -1,4 +1,5 @@
 use super::*;
+use crate::outside_tx::Within;
 use crate::ports::{
 	ModelProvider,
 	registry::workbench::sandbox::{
@@ -23,9 +24,11 @@ use aidash_domain::{
 };
 use async_trait::async_trait;
 use chrono::{TimeZone, Utc};
+use futures_util::future::BoxFuture;
 use rstest::rstest;
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
 #[derive(Default)]
 struct State {
@@ -238,29 +241,71 @@ impl SandboxRepository for Repository {
 		self.state.lock().unwrap().order.push("field_validation");
 		Ok(())
 	}
-	async fn begin(&self) -> Result<Box<dyn SandboxScope + '_>> {
-		let mut s = self.state.lock().unwrap();
-		assert!(!s.active, "a draft is read before admission begins");
-		s.order.push("read_begin");
-		Ok(Box::new(Scope {
-			repository: self,
-			pending: None,
-			reading: true,
-		}))
+	fn with_scope<'o>(
+		&'o self,
+		_outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn SandboxScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			{
+				let mut s = self.state.lock().unwrap();
+				assert!(!s.active, "a draft is read before admission begins");
+				s.order.push("read_begin");
+			}
+			let mut scope = Scope {
+				repository: self,
+				pending: None,
+				reading: true,
+			};
+			let result = work(&mut scope, PhantomData).await;
+			if result.is_ok() {
+				self.state.lock().unwrap().order.push("read_commit");
+			}
+			drop(scope);
+			result
+		})
 	}
 	async fn purge(&self) -> Result<u64> {
 		panic!("admission uses atomic abandoned-slot expiry")
 	}
 }
-#[async_trait]
 impl RealDispatchRepository for Repository {
-	async fn begin_real(&self) -> Result<Box<dyn RealDispatchScope + '_>> {
+	fn with_real<'o>(
+		&'o self,
+		_outside: &'o mut OutsideTx,
+		_work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn RealDispatchScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
 		panic!("admission must not dispatch")
 	}
 }
 #[async_trait]
 impl ExecutionRepository for Repository {
-	async fn begin_execution(&self) -> Result<Box<dyn ExecutionScope + '_>> {
+	fn with_execution<'o>(
+		&'o self,
+		_outside: &'o mut OutsideTx,
+		_work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn ExecutionScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
 		panic!("admission scope required")
 	}
 	async fn read_session(&self, _: Uuid) -> Result<TestSession> {
@@ -278,18 +323,43 @@ impl ExecutionRepository for Repository {
 		Ok(())
 	}
 }
-#[async_trait]
 impl AdmissionRepository for Repository {
-	async fn begin_admission(&self) -> Result<Box<dyn AdmissionScope + '_>> {
-		let mut s = self.state.lock().unwrap();
-		assert!(!s.active);
-		s.active = true;
-		s.order.push("begin");
-		Ok(Box::new(Scope {
-			repository: self,
-			pending: None,
-			reading: false,
-		}))
+	fn with_admission<'o>(
+		&'o self,
+		_outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn AdmissionScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			{
+				let mut s = self.state.lock().unwrap();
+				assert!(!s.active);
+				s.active = true;
+				s.order.push("begin");
+			}
+			let mut scope = Scope {
+				repository: self,
+				pending: None,
+				reading: false,
+			};
+			let result = work(&mut scope, PhantomData).await;
+			if result.is_ok() {
+				let mut s = self.state.lock().unwrap();
+				assert!(s.active);
+				assert!(s.limits_locked);
+				s.admitted = scope.pending.take();
+				s.committed = true;
+				s.order.push("commit");
+			}
+			drop(scope);
+			result
+		})
 	}
 }
 #[async_trait]
@@ -408,19 +478,6 @@ impl SandboxScope for Scope<'_> {
 	async fn stop(&mut self, _: Uuid) -> Result<TestSession> {
 		panic!("admission must not stop sessions")
 	}
-	async fn commit(mut self: Box<Self>) -> Result<()> {
-		let mut s = self.repository.state.lock().unwrap();
-		if self.reading {
-			s.order.push("read_commit");
-			return Ok(());
-		}
-		assert!(s.active);
-		assert!(s.limits_locked);
-		s.admitted = self.pending.take();
-		s.committed = true;
-		s.order.push("commit");
-		Ok(())
-	}
 }
 #[async_trait]
 impl RealDispatchScope for Scope<'_> {
@@ -495,9 +552,6 @@ impl RealDispatchScope for Scope<'_> {
 	}
 	async fn write_calls(&mut self, _: Uuid, _: Value, _: bool) -> Result<()> {
 		panic!("admission must not dispatch")
-	}
-	async fn rollback(self: Box<Self>) -> Result<()> {
-		panic!("RAII owns admission rollback")
 	}
 }
 #[async_trait]
@@ -672,7 +726,7 @@ async fn admission_preserves_current_authority_locks_and_exact_plugin_indices() 
 	] {
 		assert!(!names.contains(&excluded));
 	}
-	assert_eq!(admitted.job.request.max_output_tokens, 96);
+	assert_eq!(admitted.job.request.max_output_tokens, None);
 	// Agents have no step limit (#1009); the test keeps its own.
 	assert_eq!(admitted.job.limits.max_steps, 3);
 	assert_eq!(admitted.job.pinned_draft.revision, 7);

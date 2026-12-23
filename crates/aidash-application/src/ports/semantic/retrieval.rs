@@ -1,11 +1,13 @@
 //! A retrieval scope keeps the original credential, index, entry, and source locks.
-use crate::Result;
+use crate::{OutsideTx, Result, outside_tx::Within};
 use aidash_domain::semantic::{
 	EmbeddingConfig, Source,
 	mutations::{Entry, Index},
 };
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
 use serde_json::Value;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 #[async_trait]
@@ -67,20 +69,50 @@ pub trait SemanticRetrievalSession:
 	) -> Result<Box<dyn super::embedding::PendingEmbedding>>;
 }
 
-/// One short-lived Read or Verify retrieval session. Call [`Self::commit`] or
-/// [`Self::rollback`] before any external I/O (ADR 0234).
-#[async_trait]
-pub trait SemanticRetrievalPhase: SemanticRetrievalSession + Send {
-	async fn commit(self: Box<Self>) -> Result<()>;
-	async fn rollback(self: Box<Self>, error: crate::Error) -> crate::Error;
+/// Runs short-lived Read or Verify retrieval sessions inside closure-scoped
+/// transactions, ensuring no database transaction spans the query embedding
+/// call (ADR 0234).
+pub trait SemanticRetrievalPhases: Send {
+	fn with_phase<'o>(
+		&'o mut self,
+		outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn SemanticRetrievalSession,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>>;
 }
 
-/// Opens fresh short-lived retrieval sessions for each Read / Verify phase,
-/// ensuring no database transaction spans the query embedding call (ADR 0234).
-#[async_trait]
-pub trait SemanticRetrievalPhases: Send {
-	async fn open(
-		&mut self,
-		outside: &mut crate::OutsideTx,
-	) -> Result<Box<dyn SemanticRetrievalPhase + '_>>;
+pub async fn with_retrieval_phase<'o, T: Send + 'o>(
+	phases: &'o mut impl SemanticRetrievalPhases,
+	outside: &'o mut OutsideTx,
+	work: impl for<'s> FnOnce(
+		&'s mut dyn SemanticRetrievalSession,
+		Within<'s, 'o>,
+	) -> BoxFuture<'s, Result<T>>
+	+ Send
+	+ 'o,
+) -> Result<T> {
+	let slot = Arc::new(Mutex::new(None::<T>));
+	let slot_for_work = Arc::clone(&slot);
+	phases
+		.with_phase(
+			outside,
+			Box::new(move |scope, within| {
+				Box::pin(async move {
+					let value = work(scope, within).await?;
+					*slot_for_work.lock().expect("retrieval phase slot") = Some(value);
+					Ok(())
+				})
+			}),
+		)
+		.await?;
+	slot.lock()
+		.expect("retrieval phase slot")
+		.take()
+		.ok_or_else(|| crate::Error::Internal("retrieval phase lost its value".into()))
 }
