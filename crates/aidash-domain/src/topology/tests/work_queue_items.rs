@@ -327,7 +327,7 @@ fn an_external_agent_seat_gets_each_ask_apart_and_can_be_asked_again() {
 			piece: pieces[1],
 			request: Some("req-2"),
 			author: Some(author),
-			text: "[request_id: req-2]\nq2",
+			text: &crate::agent_result::NoticeText::asked("req-2", "q2"),
 		}]
 	);
 }

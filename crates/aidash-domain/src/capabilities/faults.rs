@@ -13,7 +13,7 @@ use crate::agent_result::{
 	Recorded, SameCall, Statement, ToolName,
 };
 use crate::capabilities::errors::{BACKGROUND_LIMIT_PREFIX, COMMAND_TIMED_OUT, CapabilityError};
-use crate::capabilities::operations::AUTHORITY_WITHDRAWN;
+use crate::capabilities::operations::withdrawal::AUTHORITY_WITHDRAWN;
 use crate::tool::{BuiltinTool, ReceiptRefusal};
 use crate::{agent_code, statement};
 use serde::{Deserialize, Serialize};

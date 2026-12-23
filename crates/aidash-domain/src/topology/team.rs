@@ -1293,7 +1293,7 @@ impl Work {
 					piece: piece.release?,
 					request: piece.asker.as_ref().and(piece.request_id.as_deref()),
 					author: piece.posted_by,
-					text: piece.given.as_deref()?,
+					text: piece.given.as_ref()?,
 				})
 			})
 	}

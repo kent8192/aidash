@@ -83,7 +83,7 @@ impl ConductorNotice {
 			id: request.id().to_string(),
 			kind: request.kind(),
 			from,
-			proposal: request.proposal().map(ToString::to_string),
+			proposal: request.proposal().map(|id| id.to_string()),
 			text: request.text().to_owned(),
 			author,
 		}
