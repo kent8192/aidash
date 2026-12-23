@@ -1,5 +1,19 @@
 # Aidash native migration history
 
+For ADR 0262, `knowledge/0086_memory_reconciliation` extends
+`memory_dreaming_routes` (`configured_by`, `configured_node`,
+`reconciliation_mode`, `next_reconciliation`) and `memory_sources` (`canonical_source_key`,
+`effective_at`), creates the five
+Memory Reconciliation tables (`memory_fact_supersessions`,
+`memory_fact_supersession_sources`, `memory_fact_undo_pins`,
+`memory_reconciliation_states` and `memory_verified_counter_evidence`) with
+typed Reinhardt operations after `knowledge/0085_memory_hint_sources`,
+and enables and forces the `tenant_isolation` row-level security policy on all
+five tables. Reinhardt has no typed operation for PostgreSQL row-level security
+policies, so the forward and reverse RLS DDL live in SQL assets under
+`knowledge/sql/`. `knowledge/0087_memory_reconciliation_state` registers ORM
+migration state for the added columns and five tables without issuing DDL.
+
 For #1866, `workspaces/0150_app_aidash_data` creates `app_notifications`,
 `app_run_reads` (referencing `task_executions(tenant, id)`) and
 `app_read_audit` (with partial unique indexes that coalesce allowed reads
