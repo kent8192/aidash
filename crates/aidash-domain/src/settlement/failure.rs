@@ -173,7 +173,12 @@ pub enum BudgetFailureCode {
 #[serde(rename_all = "snake_case")]
 pub enum ContextFailureCode {
 	RecipientInputLimit,
+	/// The provider refused the minimal request. Nothing else is called this (ADR 0245).
 	ContextUnreducible,
+	/// The retries ended before the minimal request was refused.
+	RetryExhausted,
+	/// The answer filled the model's context window before it ended.
+	WindowExhausted,
 	TranscriptUnavailable,
 }
 
@@ -306,7 +311,9 @@ impl BoundaryFailure {
 			Self::Context(code) => match code {
 				ContextFailureCode::TranscriptUnavailable => RetryClass::SameGoalEligible,
 				ContextFailureCode::RecipientInputLimit
-				| ContextFailureCode::ContextUnreducible => RetryClass::RequiresGoalOrPlanChange,
+				| ContextFailureCode::ContextUnreducible
+				| ContextFailureCode::RetryExhausted
+				| ContextFailureCode::WindowExhausted => RetryClass::RequiresGoalOrPlanChange,
 			},
 			Self::Database(code) => match code {
 				DatabaseFailureCode::Unavailable
@@ -401,6 +408,8 @@ impl BoundaryFailure {
 				"context.recipient_input_limit"
 			}
 			Self::Context(ContextFailureCode::ContextUnreducible) => "context.unreducible",
+			Self::Context(ContextFailureCode::RetryExhausted) => "context.retry_exhausted",
+			Self::Context(ContextFailureCode::WindowExhausted) => "context.window_exhausted",
 			Self::Context(ContextFailureCode::TranscriptUnavailable) => {
 				"context.transcript_unavailable"
 			}

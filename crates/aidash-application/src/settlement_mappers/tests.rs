@@ -159,11 +159,11 @@ fn context_and_upstream_and_list_mappers_preserve_origins() {
 	);
 	assert_eq!(
 		map_context_failure(ContextRecoveryFailure::ContextRetryExhausted),
-		BoundaryFailure::Context(ContextFailureCode::ContextUnreducible)
+		BoundaryFailure::Context(ContextFailureCode::RetryExhausted)
 	);
 	assert_eq!(
 		map_context_failure(ContextRecoveryFailure::ModelContextWindowExceeded),
-		BoundaryFailure::Context(ContextFailureCode::ContextUnreducible)
+		BoundaryFailure::Context(ContextFailureCode::WindowExhausted)
 	);
 	assert_eq!(
 		map_context_failure(ContextRecoveryFailure::SourceTooLarge),

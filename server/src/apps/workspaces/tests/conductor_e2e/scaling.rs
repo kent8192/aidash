@@ -3694,6 +3694,7 @@ async fn plan_reads_hide_restricted_deliveries_and_never_mix_reopened_attempts(
 	                         outcome: &str,
 	                         reason: &str| {
 		let driver = driver.clone();
+		let pool = scenario.runtime.store.pool.clone();
 		let sender = owner.clone();
 		let key = key.to_owned();
 		let outcome = outcome.to_owned();
@@ -3712,13 +3713,7 @@ async fn plan_reads_hide_restricted_deliveries_and_never_mix_reopened_attempts(
 			.execute(&driver)
 			.await
 			.unwrap();
-			let mut tx = scenario
-				.runtime
-				.store
-				.pool
-				.begin(&TEST_FIXTURE)
-				.await
-				.unwrap();
+			let mut tx = pool.begin(&TEST_FIXTURE).await.unwrap();
 			aidash_server::database::lock_order::execute_update_for_mode(
 				&mut *tx,
 				aidash_server::database::lock_order::LockResource::Tasks,

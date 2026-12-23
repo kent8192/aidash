@@ -819,11 +819,7 @@ impl KubeTransport for Cluster {
 				result
 			} else {
 				// The helper found no saved result.
-				let mut missing = failed();
-				if let Outcome::Remote(status) = &mut missing.outcome {
-					status.reason = Some("NonZeroExitCode".into());
-				}
-				return missing;
+				Value::Null
 			}
 		} else if cmd.contains("lines=[json.loads") {
 			let hold = self.hold_journal.lock().unwrap().clone();

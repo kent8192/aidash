@@ -483,12 +483,26 @@ fn a_seat_settles_from_its_wait_and_gets_its_turn_back(#[case] wait: serde_json:
 	assert_eq!(back.slot.scheduling(), SchedulingContract::WorkerNow);
 }
 
-/// A Run cancelled while it settles still ends for that cause after the hand-back.
-#[test]
-fn a_hand_back_keeps_the_cause_of_a_cancelled_run() {
+/// The hand-back of a cancelled Run drops only the cause of the completion it
+/// drops. The end of the Run then records what the Agent declared, or the cancel.
+#[rstest::rstest]
+#[case::no_earlier_cause(None, Some(TerminalKind::Cancelled))]
+#[case::of_the_dropped_completion(Some(Some(Uuid::from_u128(30))), None)]
+#[case::of_its_own(Some(None), Some(TerminalKind::CouldNot))]
+fn a_hand_back_keeps_the_cause_of_a_cancelled_run(
+	#[case] earlier: Option<Option<Uuid>>,
+	#[case] expected: Option<TerminalKind>,
+) {
 	let request_id = Uuid::from_u128(42);
+	let mut slot = initial_slot();
+	if let Some(message) = earlier {
+		slot.causes.end(TerminalCause {
+			message,
+			..TerminalCause::new(TerminalKind::CouldNot)
+		});
+	}
 	let entered = next(
-		initial_slot(),
+		slot,
 		RunEvent::EnterSettle {
 			request_id,
 			task_id: Uuid::from_u128(10),
@@ -508,11 +522,12 @@ fn a_hand_back_keeps_the_cause_of_a_cancelled_run() {
 	)
 	.unwrap()
 	.slot;
-	let cause = cancelled.causes.terminal_cause.clone();
-	assert!(cause.is_some());
 	let back = next(cancelled, RunEvent::HandBackSettle { request_id }, now()).unwrap();
 	assert_eq!(back.slot.control, RunControl::Cancelled);
-	assert_eq!(back.slot.causes.terminal_cause, cause);
+	assert_eq!(
+		back.slot.causes.terminal_cause,
+		expected.map(TerminalCause::new)
+	);
 }
 
 /// A seat that was parked with its team, or never started, keeps that state too.

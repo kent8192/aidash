@@ -41,6 +41,7 @@ impl State {
 /// The dependency journal, rolled back unless it committed.
 struct Dependencies {
 	state: Arc<Mutex<State>>,
+	staged: Vec<(Uuid, i64)>,
 	committed: bool,
 }
 impl Drop for Dependencies {
@@ -224,20 +225,24 @@ impl RunSemanticScope for Scope {
 		self.0.lock().unwrap().record("journal_begin")?;
 		let mut dependencies = Dependencies {
 			state: self.0.clone(),
+			staged: vec![],
 			committed: false,
 		};
 		for &(entry, revision) in entries {
 			let pending = {
 				let mut state = self.0.lock().unwrap();
 				state.record("entry")?;
-				state.records.push((entry, revision));
+				dependencies.staged.push((entry, revision));
 				state.pending == Some("entry")
 			};
 			if pending {
 				std::future::pending::<()>().await;
 			}
 		}
-		self.0.lock().unwrap().record("journal_commit")?;
+		let mut state = self.0.lock().unwrap();
+		state.record("journal_commit")?;
+		state.records.append(&mut dependencies.staged);
+		drop(state);
 		dependencies.committed = true;
 		Ok(())
 	}
@@ -450,6 +455,7 @@ async fn failed_local_journaling_cannot_disclose_retrieved_text(
 		journal_exists
 	);
 	assert!(!state.calls.contains(&"remote".into()));
+	assert!(state.records.is_empty(), "{:?}", state.records);
 	if journal_exists {
 		assert_eq!(
 			&state.calls[state.calls.len() - 2..],
@@ -487,6 +493,7 @@ async fn cancelled_context_acquisition_releases_the_retained_source_and_provisio
 		journal_exists
 	);
 	assert!(!state.calls.contains(&"journal_commit".into()));
+	assert!(state.records.is_empty(), "{:?}", state.records);
 }
 #[rstest]
 #[case::degrades(true)]

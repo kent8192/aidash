@@ -965,7 +965,7 @@ async fn a_generated_agent_serves_its_persons_chains_and_retires_when_none_uses_
 			let status: String =
 				sqlx::query_scalar("SELECT status FROM generation_requests WHERE id = $1")
 					.bind(request_id)
-					.fetch_one(pool)
+					.fetch_one(f.store.pool.fixture_driver())
 					.await
 					.unwrap();
 			if status == "COMPLETED" {

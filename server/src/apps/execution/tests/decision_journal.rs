@@ -376,7 +376,7 @@ async fn a_charged_attempt_is_recovered_and_never_charged_twice(
 	async fn with_outside<T>(
 		work: impl for<'o> AsyncFnOnce(&'o mut aidash_application::OutsideTx) -> T,
 	) -> T {
-		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(work)).await
+		aidash_server::database::run_owner(aidash_server::database::run_root(work)).await
 	}
 	// Act: reserve, then reserve the same attempt again.
 	let Reservation::Fresh(permit) = with_outside(async |o| journal.reserve(o, &first).await)
@@ -621,7 +621,7 @@ async fn every_charge_rechecks_the_current_allowance(
 	};
 	let reserve = async |q: &str| {
 		let charged = charge(q);
-		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(async |o| {
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |o| {
 			journal.reserve(o, &charged).await
 		}))
 		.await
@@ -694,7 +694,7 @@ async fn a_lost_lease_or_stale_revision_is_a_conflict_and_recovery_keeps_the_ori
 	async fn with_outside<T>(
 		work: impl for<'o> AsyncFnOnce(&'o mut aidash_application::OutsideTx) -> T,
 	) -> T {
-		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(work)).await
+		aidash_server::database::run_owner(aidash_server::database::run_root(work)).await
 	}
 	assert!(matches!(
 		with_outside(async |o| journal.reserve(o, &stranger).await).await,
@@ -741,37 +741,34 @@ async fn a_lost_lease_or_stale_revision_is_a_conflict_and_recovery_keeps_the_ori
 	let outdated =
 		RunDecisionJournal::new(&f.store, run.clone(), allowance(&decider, 10), &policy).unwrap();
 	assert!(matches!(
-		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-			async |o| outdated
-				.recover(o, charged.decision, &resumed.boundary)
-				.await
-		))
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |o| outdated
+			.recover(o, charged.decision, &resumed.boundary)
+			.await))
 		.await,
 		Err(aidash_application::Error::Conflict(_))
 	));
-	let recovered = crate::database::provider_io::run_owner(
-		crate::database::provider_io::run_root(async |o| {
+	let recovered =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |o| {
 			journal
 				.recover(o, charged.decision, &resumed.boundary)
 				.await
-		}),
-	)
-	.await
-	.unwrap();
+		}))
+		.await
+		.unwrap();
 	// Assert: the attempt keeps its original worker fence and is never re-charged.
 	assert_eq!(recovered.len(), 1);
 	assert_eq!(recovered[0].permit, permit);
 	assert_eq!(recovered[0].status, AttemptStatus::Uncertain);
 	assert!(matches!(
-		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-			async |o| journal.reserve(o, &resumed).await
-		))
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |o| journal
+			.reserve(o, &resumed)
+			.await))
 		.await
 		.unwrap(),
 		Reservation::Recovered(_)
 	));
 	// A late result of the old worker is still recorded.
-	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(async |o| {
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |o| {
 		journal
 			.finish_attempt(o, &permit, None, AttemptStatus::Uncertain)
 			.await
@@ -1109,9 +1106,9 @@ async fn approval_evidence_that_is_not_the_decision_it_names_is_refused(
 	other_worker.boundary.worker = Uuid::new_v4();
 	for tampered in [other_state, other_approval, unnamed, unbacked, other_worker] {
 		assert!(
-			crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-				async |o| journal.commit_approval(o, &tampered).await
-			))
+			aidash_server::database::run_owner(aidash_server::database::run_root(async |o| {
+				journal.commit_approval(o, &tampered).await
+			}))
 			.await
 			.is_err(),
 			"{tampered:?}"
@@ -1119,12 +1116,12 @@ async fn approval_evidence_that_is_not_the_decision_it_names_is_refused(
 	}
 	assert!(approval_rows(&f.store, run.id).await.is_empty());
 	// The honest evidence is recorded, and recording it again changes nothing.
-	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(async |o| {
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |o| {
 		journal.commit_approval(o, &saved).await
 	}))
 	.await
 	.unwrap();
-	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(async |o| {
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |o| {
 		journal.commit_approval(o, &saved).await
 	}))
 	.await
