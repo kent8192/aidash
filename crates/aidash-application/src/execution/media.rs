@@ -401,9 +401,10 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 			}
 			let mut choice = select_renditions_meta(model, &accepted_handles);
 			if choice.is_none() && through_seq.is_none() {
-				let (kept, left) =
-					split_by_route(accepted_handles, |media| select_renditions_meta(model, media))
-						.ok_or_else(unavailable)?;
+				let (kept, left) = split_by_route(accepted_handles, |media| {
+					select_renditions_meta(model, media)
+				})
+				.ok_or_else(unavailable)?;
 				notices.extend(left.iter().map(|(_, _, meta)| refer_meta(meta)));
 				accepted_handles = kept;
 				choice = select_renditions_meta(model, &accepted_handles);

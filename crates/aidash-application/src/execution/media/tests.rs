@@ -1167,9 +1167,10 @@ async fn what_the_model_is_not_shown_is_referenced_after_the_media(
 			audio(),
 		],
 	);
-	scope
-		.rows
-		.insert(id(2), vec![document("late.bin", "application/octet-stream")]);
+	scope.rows.insert(
+		id(2),
+		vec![document("late.bin", "application/octet-stream")],
+	);
 	let messages = [(7, id(1)), (9, id(2))];
 	let output = if handles {
 		load(&mut Metas(scope), id(10), &messages, &model).await
