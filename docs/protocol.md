@@ -324,7 +324,8 @@ it or received a range of its journal. It then stops the ones that still work,
 removes their context, cached closing requests, model progress, tool inputs and
 results, External Agent reports, goal verdicts and queue evidence, and withdraws the
 memory that was learned from them, with its versions. In the Subnode Journal it also
-removes what the texts of other work quote from the erased queue item. Messages and
+removes what the texts of other work quote from the erased queue item, except where
+that text is also the name of an item. Messages and
 Files that a Run published belong to their Thread and stay. A tool operation can
 outlast its Run while its Runner stops it. Its input and result go when it ends, and
 the rest does not wait for that. The events and the archive go last.

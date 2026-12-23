@@ -5,11 +5,9 @@ use std::collections::BTreeSet;
 
 const REDACTED: &str = "[erased]";
 
-/// A shorter result is too common to be recognized inside another text.
-const QUOTABLE: usize = 8;
-
-/// A short reason, such as "cancelled", is a common phrase and not evidence.
-const QUOTABLE_REASON: usize = 32;
+/// A shorter result is too common to be recognized inside another text. It has at
+/// least as many characters as its replacement, so that no text outgrows its limit.
+const QUOTABLE: usize = REDACTED.len();
 
 /// One item whose evidence is erased, and the results that it handed to others.
 #[derive(Debug)]
@@ -91,7 +89,10 @@ impl ErasedItem {
 	}
 
 	fn learn_reason(&mut self, reason: &str) {
-		if reason.trim().len() >= QUOTABLE_REASON {
+		// A phrase such as "cancelled" or "timed out" says nothing about the item.
+		if reason.split_whitespace().count() > 2
+			|| reason.chars().any(|c| c.is_numeric() || !c.is_ascii())
+		{
 			self.results.push(reason.to_owned());
 		}
 	}
@@ -99,7 +100,7 @@ impl ErasedItem {
 	fn order(&mut self) {
 		let distinct: BTreeSet<_> = std::mem::take(&mut self.results)
 			.into_iter()
-			.filter(|text| text != REDACTED && text.trim().len() >= QUOTABLE)
+			.filter(|text| text != REDACTED && text.trim().chars().count() >= QUOTABLE)
 			.collect();
 		self.results = distinct.into_iter().collect();
 		self.results
@@ -551,6 +552,28 @@ mod tests {
 	}
 
 	#[test]
+	fn a_replacement_is_never_longer_than_the_quote() {
+		let learn = |texts: &[&str], reasons: &[&str]| {
+			ErasedItem::new(
+				"batch".into(),
+				"page".into(),
+				texts.iter().map(|text| text.to_string()),
+				reasons.iter().map(|text| text.to_string()),
+			)
+			.results
+		};
+		assert!(learn(&["承認済み", "approved"], &["cancelled", "timed out"]).len() == 1);
+		let kept = learn(
+			&["請求番号は未承認"],
+			&["number 4111 refused", "Invoice of Example refused"],
+		);
+		assert_eq!(kept.len(), 3);
+		for text in kept {
+			assert!(text.chars().count() >= REDACTED.len());
+		}
+	}
+
+	#[test]
 	fn a_result_that_other_work_quotes_goes_and_the_rest_of_that_text_stays() {
 		let mut erased = page();
 		erased.learn(&settled(
@@ -619,6 +642,7 @@ mod tests {
 						"source": { "items": [{
 							"item_id": "page",
 							"instruction": RESULT,
+							"inputs": [RESULT],
 							"completion_criteria": RESULT,
 						}] },
 						"completion_criteria": RESULT,

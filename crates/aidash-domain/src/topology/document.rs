@@ -346,14 +346,22 @@ pub struct QueueItemSpec {
 }
 
 impl QueueItemSpec {
-	/// The free texts: the instruction and the criteria.
+	/// The free texts: the instruction, the criteria and the inputs in words.
 	pub(super) fn texts_mut(&mut self) -> impl Iterator<Item = &mut String> {
-		[
-			Some(&mut self.instruction),
-			self.completion_criteria.as_mut(),
-		]
-		.into_iter()
-		.flatten()
+		let Self {
+			instruction,
+			completion_criteria,
+			inputs,
+			item_id: _,
+			evidence_requirements: _,
+		} = self;
+		[instruction]
+			.into_iter()
+			.chain(completion_criteria)
+			.chain(inputs.iter_mut().filter_map(|input| match input {
+				super::QueueItemInputValue::Text(text) => Some(text),
+				super::QueueItemInputValue::Media(_) => None,
+			}))
 	}
 }
 
