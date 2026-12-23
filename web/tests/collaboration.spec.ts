@@ -4970,6 +4970,101 @@ test("DutyHistory shows waiting summary, loads older events via before_seq, guar
     list.getByRole("button", { name: "Add topic trigger", exact: true }),
   ).toBeEnabled();
 });
+test("a webhook the Tenant Configurator added gets its signing secret from the person", async ({
+  page,
+}) => {
+  const { deleteThread } = await setup(page, {
+    locale: "en-US",
+    subject: true,
+  });
+  for (const thread of fixture().threads) deleteThread(thread.id);
+  const duty = {
+    id: "duty-webhook-1",
+    thread_id: "thread-duty-1",
+    origin_thread_id: null,
+    title: "CI watcher",
+    mission: "Watch CI",
+    procedure: "",
+    agent: { id: "reporter", version: "1.0.0" },
+    trigger: null,
+    approval_mode: null,
+    next_scheduled_at: null,
+    status: "active",
+    halt: null,
+    halted_at: null,
+    halt_reason: null,
+    successor: null,
+    consecutive_failures: 0,
+    created_by_run_id: null,
+    revision: 1,
+    created_at: "2026-12-13T09:00:00Z",
+    updated_at: "2026-12-13T09:00:00Z",
+    requester: "alice",
+    mine: true,
+    may_edit: true,
+    may_manage: true,
+    may_resume: false,
+    may_take_over: false,
+    max_lateness_seconds: 3600,
+    pause_after_failures: 3,
+  };
+  let issued = false;
+  const trigger = () => ({
+    id: "hook-1",
+    kind: "webhook",
+    while_busy: "skip",
+    allow_own_events: false,
+    url: "https://aidash.example/hooks/duties/hook-1",
+    secret: null,
+    secret_issued: issued,
+  });
+  await page.route("**/api/duties?scope=mine", (route) =>
+    route.fulfill({ json: [duty] }),
+  );
+  await page.route("**/api/duties/duty-webhook-1", (route) =>
+    route.fulfill({
+      json: {
+        duty,
+        ticks: [],
+        newer_agent_version: null,
+        waiting_count: 0,
+        oldest_waiting_at: null,
+        may_edit: true,
+        may_administer: false,
+      },
+    }),
+  );
+  await page.route("**/api/duties/duty-webhook-1/events*", (route) =>
+    route.fulfill({ json: [] }),
+  );
+  await page.route("**/api/duties/duty-webhook-1/triggers", (route) =>
+    route.fulfill({ json: [trigger()] }),
+  );
+  await page.route(
+    "**/api/duties/duty-webhook-1/triggers/hook-1/replace-secret",
+    (route) => {
+      issued = true;
+      return route.fulfill({ json: { ...trigger(), secret: "shown-once" } });
+    },
+  );
+
+  await page.goto("/collaboration");
+  const list = page.getByRole("region", { name: "Duties", exact: true });
+  await list.getByRole("button", { name: "CI watcher", exact: true }).click();
+  await expect(
+    list.getByText(/refuses every request until you issue its signing secret/),
+  ).toBeVisible();
+  await list
+    .getByRole("button", { name: "Issue signing secret", exact: true })
+    .click();
+  await expect(list.getByText("shown-once", { exact: true })).toBeVisible();
+  await expect(
+    list.getByText(/refuses every request until you issue its signing secret/),
+  ).toHaveCount(0);
+  await expect(
+    list.getByRole("button", { name: "Replace signing secret", exact: true }),
+  ).toBeVisible();
+});
 test("local default summary exhaustion shows diagnostics, disables bulk resume, and sends manual_recompaction on control (#1634)", async ({
   page,
 }) => {
