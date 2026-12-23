@@ -3,7 +3,12 @@
 // A new case must be given its own text, never fall into another's.
 #![deny(clippy::wildcard_enum_match_arm)]
 
+pub mod migration;
+pub mod plan;
+pub mod queue;
+pub mod request;
 pub mod task;
+pub mod team;
 
 use crate::ForbiddenReason;
 use crate::agent_result::{
@@ -83,6 +88,11 @@ pub enum Refusal {
 	},
 	Task(task::TaskRefusal),
 	Subnode(crate::subnodes::Refusal),
+	TeamTool(team::TeamToolRefusal),
+	Plan(plan::PlanRefusal),
+	Queue(queue::QueueRefusal),
+	Migration(migration::MigrationRefusal),
+	Request(request::RequestRefusal),
 }
 
 impl Explain for Refusal {
@@ -231,6 +241,11 @@ impl Explain for Refusal {
 			),
 			Self::Task(refusal) => refusal.explain(),
 			Self::Subnode(refusal) => refusal.explain(),
+			Self::TeamTool(refusal) => refusal.explain(),
+			Self::Plan(refusal) => refusal.explain(),
+			Self::Queue(refusal) => refusal.explain(),
+			Self::Migration(refusal) => refusal.explain(),
+			Self::Request(refusal) => refusal.explain(),
 			Self::ConfigurationUnread { words } => quoting(
 				agent_code!("configuration_unread"),
 				statement!(
