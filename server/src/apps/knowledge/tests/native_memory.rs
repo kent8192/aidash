@@ -909,6 +909,7 @@ async fn wait_for_memory_unit_projection(store: &Store, id: Uuid) {
 #[rstest]
 #[case::success("success")]
 #[case::reflection("reflection")]
+#[case::missing_vector("missing_vector")]
 #[case::recall_commit_failure("commit_failure")]
 #[case::accepted_save_failure("accepted_save_failure")]
 #[case::accepted_lease_lost("accepted_lease_lost")]
@@ -926,6 +927,9 @@ async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 	#[from(initial_memory_reads_obey_commit_and_authority_boundaries_provider)]
 	#[with(delivery == "reflection")]
 	fixture: InitialMemoryReadsObeyCommitAndAuthorityBoundariesProvider,
+	#[future]
+	#[from(builtin_semantic::builtin_semantic_provider)]
+	replay_provider: builtin_semantic::BuiltinSemanticProvider,
 	runtime_controls: RuntimeControls,
 ) {
 	let id = fixture.state.id;
@@ -939,7 +943,15 @@ async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 
 	let reflection_id = Uuid::now_v7();
 
-	let endpoint = format!("{}/v1", provider.url);
+	let replay = if delivery == "missing_vector" {
+		Some(replay_provider.await)
+	} else {
+		None
+	};
+	let endpoint = format!(
+		"{}/v1",
+		replay.as_ref().map_or(&provider.url, |p| &p.server.url)
+	);
 	let database = database.await;
 	// Recalled Units must fit even as the Agent's default tool schemas evolve.
 	let (store, registry, thread) = setup_endpoint_flags_with_window(
@@ -1007,7 +1019,11 @@ async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 		&participant.bank,
 		Change::Add {
 			id,
-			content: content("東京の地下鉄を利用する。 Use the subway in Tokyo."),
+			content: content(if replay.is_some() {
+				"The office plants need water."
+			} else {
+				"東京の地下鉄を利用する。 Use the subway in Tokyo."
+			}),
 		},
 	);
 	initial.provider = primary.clone();
@@ -1181,6 +1197,10 @@ async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 		.into_iter()
 		.find(|run| run.task_id == task.id)
 		.unwrap();
+	if let Some(provider) = replay {
+		builtin_semantic::missing_vector_replay(&f, run, thread, &endpoint, provider).await;
+		return;
+	}
 	if shared_denied {
 		let mut denied = policy.clone();
 		denied["policies"].as_array_mut().unwrap().push(json!({

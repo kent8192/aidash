@@ -2995,11 +2995,25 @@ impl<'a> Executor<'a> {
 				let _ = {
 					// Stable fields use a Run-stable quota so every step renders the
 					// same Stable Prefix bytes for the same task. It never exceeds
-					// half the headroom left beside the fixed content, run messages
-					// and volatile fields (the rest absorbs JSON string escaping and
-					// history), so oversized fixed content truncates the snapshot.
-					let stable = available
-							.saturating_sub(message_size);
+					// half the headroom left beside the fixed content (and, on legacy
+					// Runs, run messages and volatile fields); the rest absorbs JSON
+					// string escaping and history, so oversized fixed content
+					// truncates the snapshot.
+					let stable = if cache_features.rendering {
+						// Exclude per-step volatile inputs (run_messages, url_intents,
+						// current_services, harness_requirements) so later steps never
+						// shrink an attachment already sent (ADR 0203).
+						let mut stable_fixed = fixed_sources.clone();
+						stable_fixed.remove("current_services");
+						let stable_context = if stable_fixed.is_empty() {
+							Value::Null
+						} else {
+							Value::Object(stable_fixed)
+						};
+						budget.remaining(&Context::default(), &stable_context)
+					} else {
+						available.saturating_sub(message_size)
+					};
 					let headroom = stable.saturating_sub(stable / 4) / 2;
 					context::bound_native_snapshot(
 						&mut pinned,
@@ -3427,6 +3441,7 @@ impl<'a> Executor<'a> {
 						probe.journal_tools = journal_tools;
 						probe.rebuild = compatibility_rebuild
 							|| cache::skill_rendering_changed(&probe.previous, &run.context);
+						probe.isolated_reading = isolated;
 						probe.strict = cache_features.rendering;
 					}
 					let progress = std::sync::Arc::new(progress);
@@ -4012,7 +4027,7 @@ connection: None,
 					// already ran under the Run's authority. Keep that outcome at
 					// the original call without admitting the rest of the response.
 					} else if let Some(result) = &pending.wait_result
-						&& OperationHeader::deserialize(result).is_ok_and(|header| header.settled_shell())
+						&& OperationHeader::deserialize(result).is_ok_and(|header| header.settled_command())
 						&& let Some(call) = pending.response.tool_calls.get(pending.cursor)
 					{
 						context.push(ContextEvent::tool(call.clone(), result.clone()));
@@ -4206,15 +4221,18 @@ connection: None,
 					}
 					context.run_message_summary = summary;
 					context.run_message_summary_seq = run.state.tool()?.run_message_summary_end_seq;
-					let summarized_ids = required_reads
-						.iter()
-						.copied()
-						.collect::<std::collections::BTreeSet<_>>();
-					let summarized = |event: &ContextEvent| {
-						declared_message_read_range(&tools, event)
-							.is_some_and(|(id, _, _, _)| summarized_ids.contains(&id))
-					};
-					{
+					// ADR 0203: pinned Native prefix rendering keeps history append-only
+					// outside compaction; trailing message_order already supersedes older
+					// thread_read results through run_message_summary_seq.
+					if !context.cache_features().rendering {
+						let summarized_ids = required_reads
+							.iter()
+							.copied()
+							.collect::<std::collections::BTreeSet<_>>();
+						let summarized = |event: &ContextEvent| {
+							declared_message_read_range(&tools, event)
+								.is_some_and(|(id, _, _, _)| summarized_ids.contains(&id))
+						};
 						// A Model Turn keeps every call it ran (ADR 0015).
 						let mut offloaded = false;
 						for entry in &mut context.history {

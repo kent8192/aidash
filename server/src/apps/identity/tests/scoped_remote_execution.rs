@@ -1711,29 +1711,32 @@ async fn home_journal(f: &Federation, task: Uuid, thread: Uuid) -> Value {
 		row.expr(value);
 	}
 	let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	native::query(
-		&Query::insert()
-			.into_table(Alias::new("task_executions"))
-			.columns(
-				[
-					"id",
-					"task_id",
-					"thread_id",
-					"home_node",
-					"node",
-					"agent_id",
-					"agent_version",
-					"phase",
-					"pending",
-					"revision",
-					"tenant",
-				]
-				.map(Alias::new),
-			)
-			.from_subquery(row)
-			.to_string(PostgresQueryBuilder),
+	aidash_server::database::lock_order::execute_fresh_row(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		aidash_server::database::lock_order::LockKey::Uuid(run),
+		None,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"task_id",
+						"thread_id",
+						"home_node",
+						"node",
+						"agent_id",
+						"agent_version",
+						"phase",
+						"pending",
+						"revision",
+						"tenant",
+					]
+					.map(Alias::new),
+				)
+				.from_subquery(row);
+		},
 	)
-	.execute(&mut *tx)
 	.await
 	.unwrap();
 	// One execution per Home Task. Supply two distinct ranges for the

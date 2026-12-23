@@ -374,7 +374,6 @@ async fn subnode_member_can_export_only_the_handed_creator_range(
 			json!({"profile":"journal_eval","operation_id":body["operation_id"],"termination_confirmed":false,"acknowledged":false,"result_digest":"proof","status":"completed","writer_frozen":true,"stdout":body["chunk"]["data"],"truncated":false})
 		} else if path.ends_with("/ack") { json!({"acknowledged":true}) }
 		else if path.ends_with("/stop") { json!({"termination_confirmed":true}) }
-		else if path.starts_with("/v2/journal-eval/sessions/") { json!({"live":true}) }
 		else { panic!("unexpected Runner request: {path}") };
 		async move { reinhardt::Response::ok().with_json(&response).unwrap() }
 	}));
@@ -1317,7 +1316,6 @@ async fn member_journal_query_rechecks_the_creator_journal_it_read(
 			json!({"profile":"journal_eval","operation_id":body["operation_id"],"termination_confirmed":false,"acknowledged":false,"result_digest":"proof","status":"completed","writer_frozen":true,"stdout":body["chunk"]["data"],"truncated":false})
 		} else if path.ends_with("/ack") { json!({"acknowledged":true}) }
 		else if path.ends_with("/stop") { json!({"termination_confirmed":true}) }
-		else if path.starts_with("/v2/journal-eval/sessions/") { json!({"live":true}) }
 		else { panic!("unexpected Runner request: {path}") };
 		async move {
 			reinhardt::Response::ok().with_json(&response).unwrap()
