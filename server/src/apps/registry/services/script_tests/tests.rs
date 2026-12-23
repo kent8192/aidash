@@ -56,7 +56,7 @@ fn config(example: Value) -> ScriptToolConfig {
 	.unwrap()
 }
 
-async fn run(runner: &Runner, example: Value) -> aidash_application::Result<ExampleTestReport> {
+async fn run(runner: &Runner, example: Value) -> Result<ExampleTestReport> {
 	run_owner(run_root(async |outside| {
 		run_example_tests(outside, runner, &config(example), &[], SUBJECT).await
 	}))

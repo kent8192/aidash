@@ -4,7 +4,7 @@ use std::sync::Arc;
 use aidash_application::egress::{
 	ConnectionRecord, DebitRefusal, Direction, EgressScopes, ExternalAdmission,
 	ExternalAgentGatewayAdmission, Meter, RefusalTally, RequestTimes, ScopeAuthority,
-	ScopeSettings,
+	ScopeSettings, ServiceRefusal,
 };
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::egress::{ScopeId, price::EgressPrices};
