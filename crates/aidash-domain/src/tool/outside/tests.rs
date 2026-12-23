@@ -422,6 +422,29 @@ fn a_delegation_refused_before_a_job_keeps_its_code_and_text(
 	AgentStatus::Uncertain,
 	"external_agent_rate_limited"
 )]
+#[case::signed_in_before_the_prompt(
+	json!({"status":"authenticated", "prompt_queued": false, "sign_in_completed": true}),
+	AgentStatus::Failed,
+	"external_agent_signed_in"
+)]
+#[case::signed_in_after_the_prompt(
+	json!({"status":"authenticated", "prompt_queued": true, "sign_in_completed": true}),
+	AgentStatus::Uncertain,
+	"external_agent_signed_in"
+)]
+#[case::sign_in_not_completed(
+	json!({
+		"status":"authentication_required", "prompt_queued": false,
+		"sign_in_completed": false, "retry_after_sign_in": false
+	}),
+	AgentStatus::Failed,
+	"external_agent_authentication_required"
+)]
+#[case::another_job_signed_in(
+	json!({"status":"authentication_required", "prompt_queued": false, "retry_after_sign_in": true}),
+	AgentStatus::Failed,
+	"external_agent_signed_in_again"
+)]
 #[case::no_api_key(
 	json!({"status":"anthropic_api_key_required", "prompt_queued": false}),
 	AgentStatus::Rejected,
@@ -514,6 +537,11 @@ fn an_outbound_record_that_fetched_nothing_says_why(
 	Job::AuthenticationRequired,
 	"external_agent_authentication_required",
 	"The External Agent's account is not signed in."
+)]
+#[case(
+	Job::SignedIn,
+	"external_agent_signed_in",
+	"The sign-in this job waited for is complete. The job itself did not complete."
 )]
 #[case(
 	Job::SignedInAgain,
@@ -629,4 +657,23 @@ fn an_unfetched_outbound_read_keeps_its_code_and_text(
 	let explanation = value.explain();
 	assert_eq!(explanation.code().as_str(), code);
 	assert_eq!(explanation.message().as_str(), message);
+}
+
+/// The Agent reads why a waiting job was resumed although the result carries no data.
+#[test]
+fn an_unfinished_job_keeps_what_aidash_recorded_about_it() {
+	let receipt = json!({
+		"status": "allowance_exhausted",
+		"allowance_resume_reason": "reported_reset",
+		"allowance_wait_ms": 10
+	});
+
+	let result = external_agent::result(receipt.clone());
+
+	let quotes = result.explanation().unwrap().quotes();
+	assert_eq!(quotes.len(), 1);
+	assert_eq!(
+		serde_json::from_str::<Value>(quotes[0].text()).unwrap(),
+		receipt
+	);
 }

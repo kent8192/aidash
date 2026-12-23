@@ -79,6 +79,8 @@ pub enum Job {
 	MaterialChanged,
 	Uncertain,
 	AuthenticationRequired,
+	/// The sign-in the job waited for was completed; the job was not.
+	SignedIn,
 	SignedInAgain,
 	SignInBusy,
 	AllowanceExhausted,
@@ -116,6 +118,13 @@ impl Explain for Job {
 			Self::AuthenticationRequired => (
 				agent_code!("external_agent_authentication_required"),
 				statement!("The External Agent's account is not signed in."),
+				MaySucceed,
+			),
+			Self::SignedIn => (
+				agent_code!("external_agent_signed_in"),
+				statement!(
+					"The sign-in this job waited for is complete. The job itself did not complete."
+				),
 				MaySucceed,
 			),
 			Self::SignedInAgain => (
@@ -162,7 +171,7 @@ impl Explain for Job {
 
 /// The fields of a job's receipt that are Aidash's record of it. A receipt's `message` is left
 /// out: the statement says what it said.
-const RECORD: [&str; 15] = [
+const RECORD: [&str; 25] = [
 	"status",
 	"operation_id",
 	"exchange_id",
@@ -178,6 +187,16 @@ const RECORD: [&str; 15] = [
 	"artifacts_error",
 	"findings",
 	"findings_exchange_id",
+	"harness",
+	"response_truncated",
+	"history_truncated",
+	"termination_confirmed",
+	"recovered_exchange_id",
+	"retry_after_sign_in",
+	"sign_in_completed",
+	"sign_in_outcome",
+	"allowance_resume_reason",
+	"allowance_wait_ms",
 ];
 
 /// A job receipt as the Agent reads it. A job that is running, or completed, is `done`; a
@@ -193,7 +212,13 @@ pub fn result(receipt: Value) -> AgentResult {
 		Some("failed") if receipt[CAUSE] == MATERIAL_CHANGED => Job::MaterialChanged,
 		Some("failed") => Job::Failed,
 		Some("uncertain") => Job::Uncertain,
-		Some("authentication_required") if receipt.get("retry_after_sign_in").is_some() => {
+		Some("authenticated") => Job::SignedIn,
+		// A sign-in that ended without signing in writes the retry flag too, beside its own
+		// `sign_in_completed`.
+		Some("authentication_required")
+			if receipt.get("retry_after_sign_in").is_some()
+				&& receipt.get("sign_in_completed").is_none() =>
+		{
 			Job::SignedInAgain
 		}
 		Some("authentication_required") if receipt.get("sign_in_pending").is_some() => {
@@ -203,7 +228,7 @@ pub fn result(receipt: Value) -> AgentResult {
 		Some("allowance_exhausted") => Job::AllowanceExhausted,
 		Some("rate_limited") => Job::RateLimited,
 		Some("api_key_rejected" | "anthropic_api_key_rejected") => Job::ApiKeyRejected,
-		Some("anthropic_api_key_required") => Job::ApiKeyRequired,
+		Some("anthropic_api_key_required" | "api_key_required") => Job::ApiKeyRequired,
 		Some(_) | None => Job::Unknown,
 	};
 	let error = quoted(job.explain(), &receipt);
@@ -214,6 +239,7 @@ pub fn result(receipt: Value) -> AgentResult {
 		Job::Cancelled | Job::Failed => AgentResult::failed(&error, queued != Some(false)),
 		// A queued prompt may have had effects whatever stopped it.
 		Job::AuthenticationRequired
+		| Job::SignedIn
 		| Job::SignedInAgain
 		| Job::SignInBusy
 		| Job::AllowanceExhausted
