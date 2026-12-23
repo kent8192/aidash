@@ -32,7 +32,11 @@ use aidash_application::{
 	scratch::space_base::TaskPlacement,
 	tenancy::{DeploymentScopeReason, TenancyScope},
 };
-use aidash_domain::{RunMetadata, scratch::ScratchSpace};
+use aidash_domain::{
+	RunMetadata,
+	capabilities::faults::{PodFault, RuntimeGap},
+	scratch::ScratchSpace,
+};
 use async_trait::async_trait;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
@@ -56,10 +60,10 @@ fn policy(store: &Store) -> NativeResult<ScratchOperatorPolicy> {
 		.get()
 		.map(|bound| bound.config.scratch_policy.clone())
 		.ok_or_else(|| {
-			NativeError::Conflict(
-				"RUNTIME_UNAVAILABLE: this process has no Scratch Space policy for Execution Pods"
-					.into(),
-			)
+			NativePodFault::RuntimeUnavailable {
+				gap: RuntimeGap::NoPodPolicy,
+			}
+			.into()
 		})
 }
 
@@ -432,10 +436,7 @@ pub(in crate::apps::execution::repositories) async fn place(
 				.await?;
 			let current = authority.hold(&mut placement_tx).await?;
 			if current.id != space.id || current.wipe_generation != space.wipe_generation {
-				return Err(NativeError::Conflict(
-					"SCRATCH_CONTEXT_CHANGED: the Run's Scratch Space or its wipe generation changed before the Task Pod was placed. Call the tool again."
-						.into(),
-				));
+				return Err(NativePodFault::SpaceChangedBeforePlacement.into());
 			}
 			*settings = pod_settings(&current, tenant, policy, image)?;
 			// The Runner sizes the Pod's requests from this; an existing Pod gets
@@ -530,7 +531,11 @@ async fn context(
 		.0
 		.runner
 		.as_ref()
-		.ok_or_else(|| NativeError::Conflict("RUNTIME_UNAVAILABLE: no isolated runner".into()))?
+		.ok_or_else(|| {
+			NativeNativeError::from(PodFault::RuntimeUnavailable {
+				gap: RuntimeGap::NoRunnerImage,
+			})
+		})?
 		.image;
 	let mut settings = pod_settings(space, tenant, policy, image)?;
 	let binding = if let Some(authority) = allocate {
@@ -706,10 +711,8 @@ impl Placed {
 	/// the same wipe generation, and its Task the same placement (Pod and
 	/// Task generations, Layer, base and patches).
 	async fn recheck(&self, access: &mut Access, admitted: &Admitted) -> Result<PodContext> {
-		let changed = |what: &str| {
-			Error::Conflict(format!(
-				"SCRATCH_CONTEXT_CHANGED: {what} changed while the Task Pod was placed. Call the tool again."
-			))
+		let changed = |what: &str| -> Error {
+			PodFault::PlacementContextChanged { what: what.into() }.into()
 		};
 		if admitted.space.id != self.space || admitted.task != self.task {
 			return Err(changed("the Run's Scratch Space"));
@@ -993,7 +996,10 @@ fn outside(work: OutsideWork) -> Error {
 }
 
 fn no_runner() -> Error {
-	Error::Conflict("RUNTIME_UNAVAILABLE: this Deployment runs no Execution Pods".into())
+	PodFault::RuntimeUnavailable {
+		gap: RuntimeGap::NoExecutionPods,
+	}
+	.into()
 }
 
 pub(crate) async fn recheck_attachment_space(

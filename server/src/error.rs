@@ -874,6 +874,13 @@ impl From<reqwest::Error> for Error {
 	}
 }
 
+/// Nothing ran, so the harness answers the call as `rejected`.
+impl From<aidash_domain::capabilities::faults::PodFault> for Error {
+	fn from(fault: aidash_domain::capabilities::faults::PodFault) -> Self {
+		Self::ToolRefused(Box::new(fault.refusal()))
+	}
+}
+
 impl From<aidash_domain::Error> for Error {
 	fn from(error: aidash_domain::Error) -> Self {
 		match error {
