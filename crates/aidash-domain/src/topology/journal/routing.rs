@@ -360,7 +360,7 @@ impl State {
 				Ok(recipients
 					.map(|id| Notice {
 						recipient: Some(id.clone()),
-						messages: vec![text.clone()],
+						messages: vec![NoticeText::Words(text.clone())],
 						pieces: Vec::new(),
 					})
 					.collect())
@@ -372,9 +372,14 @@ impl State {
 				..
 			} => Ok(vec![Notice {
 				recipient: None,
-				messages: vec![format!(
-					"Task Plan proposal {proposal} from {from}.\n\n{reason}"
-				)],
+				messages: vec![
+					TeamNotice::PlanProposed {
+						proposal: proposal.to_string(),
+						from: from.clone(),
+					}
+					.into(),
+					NoticeText::Words(reason.clone()),
+				],
 				pieces: Vec::new(),
 			}]),
 			Route::TopologyRequested {
@@ -385,13 +390,15 @@ impl State {
 				..
 			} => Ok(vec![Notice {
 				recipient: None,
-				messages: vec![match item {
-					None => format!("Topology Request {message} from {from}: {reason}"),
-					Some(scope) => format!(
-						"Topology Request {message} from {from} in {}/{} attempt {}: {reason}",
-						scope.queue, scope.item, scope.attempt
-					),
-				}],
+				messages: vec![
+					TeamNotice::TopologyRequested {
+						message: message.to_string(),
+						from: from.clone(),
+						item: item.clone(),
+					}
+					.into(),
+					NoticeText::Words(reason.clone()),
+				],
 				pieces: Vec::new(),
 			}]),
 			Route::ConductorAsked {
@@ -405,13 +412,15 @@ impl State {
 				}
 				Ok(vec![Notice {
 					recipient: None,
-					messages: vec![match item {
-						None => format!("Conductor Question {request_id} from {from}: {text}"),
-						Some(scope) => format!(
-							"Conductor Question {request_id} from {from} in {}/{} attempt {}: {text}",
-							scope.queue, scope.item, scope.attempt
-						),
-					}],
+					messages: vec![
+						TeamNotice::ConductorAsked {
+							request_id: request_id.to_string(),
+							from: from.clone(),
+							item: item.clone(),
+						}
+						.into(),
+						NoticeText::Words(text.clone()),
+					],
 					pieces: Vec::new(),
 				}])
 			}
@@ -523,12 +532,10 @@ impl State {
 			}
 			Route::HostReturned {
 				from,
-				text,
 				input,
 				max_rounds,
 			} => {
-				let Some((next, notices)) =
-					self.work.host_return(doc, from, text, input, *max_rounds)
+				let Some((next, notices)) = self.work.host_return(doc, from, input, *max_rounds)
 				else {
 					return Err(Refusal::StaleHolder);
 				};
@@ -568,7 +575,7 @@ impl State {
 					.into_iter()
 					.map(|id| Notice {
 						recipient: Some(id),
-						messages: vec![text.clone()],
+						messages: vec![NoticeText::Words(text.clone())],
 						pieces: Vec::new(),
 					})
 					.collect())

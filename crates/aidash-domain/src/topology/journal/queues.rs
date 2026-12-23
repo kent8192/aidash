@@ -557,7 +557,14 @@ impl State {
 					return Ok((
 						vec![Notice {
 							recipient: None,
-							messages: vec![format!("Judgment Hold for {name}/{item}. {error}")],
+							messages: vec![
+								TeamNotice::JudgmentHold {
+									queue: name.to_string(),
+									item: item.to_string(),
+									error: error.to_string(),
+								}
+								.into(),
+							],
 							pieces: Vec::new(),
 						}],
 						vec![],

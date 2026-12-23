@@ -9,6 +9,8 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 mod explanation;
+mod notice;
+mod notices;
 mod person;
 mod recorded;
 mod statement;
@@ -16,6 +18,12 @@ mod transport;
 mod untyped;
 
 pub use explanation::{AgentCode, Explain, Explanation, Means, Quote, QuoteAuthor, SameCall};
+pub use notice::{AgentNotice, Notify, named};
+pub use notices::{
+	BreakerResume, CapabilityNotice, ConductorNotice, ConductorReply, ExchangedFile, GoalNotice,
+	HostNotice, NoticeText, PilotCause, PodNotice, QueueNotice, ReconciledCall, ReplyTool,
+	RequestAuthor, RetryBase, SavedTree, TeamNotice, render_texts,
+};
 pub use recorded::{
 	Recorded, add_notice, is_error, payload, payload_mut, replace_content, restate,
 };

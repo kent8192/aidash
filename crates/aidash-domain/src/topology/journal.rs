@@ -1,7 +1,9 @@
 //! The event stream of one Subnode (ADR 0197). The storage key scopes every
 //! sequence to that Subnode. A Card supplies the trace across all its streams.
 use super::{QueueItemSpec, Topology, team::Work, work_queue::*};
-use crate::agent_result::{Explain, Explanation, Quote, QuoteAuthor, SameCall};
+use crate::agent_result::{
+	Explain, Explanation, NoticeText, Quote, QuoteAuthor, SameCall, TeamNotice,
+};
 use crate::conductor_request::{ConductorRequestId, ConductorRequestKind, ItemScope, RequestStage};
 use crate::{agent_code, statement};
 use chrono::{DateTime, Utc};
@@ -160,7 +162,6 @@ pub enum Route {
 	/// (ADR 0216). Pieces without a unique destination stay held.
 	HostReturned {
 		from: String,
-		text: String,
 		input: crate::federation::execution::node_handoff::ConfirmedInput,
 		#[serde(default = "default_max_rounds")]
 		max_rounds: u64,
@@ -178,7 +179,7 @@ pub enum PendingNode {
 		#[serde(rename = "participant")]
 		seat: String,
 		target: crate::nodes::NodeAddress,
-		content: String,
+		content: Vec<NoticeText>,
 	},
 	Dispatch {
 		task: Uuid,
@@ -326,7 +327,7 @@ pub enum Change {
 	QueueDelivered {
 		queue: String,
 		item: String,
-		content: String,
+		content: Vec<NoticeText>,
 		max_rounds: u64,
 	},
 	NodeDelivery {

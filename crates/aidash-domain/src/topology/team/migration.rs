@@ -1,6 +1,7 @@
 //! Pure piece identity and Topology Migration remapping in [`Work`] (ADR 0213).
 
 use super::{Notice, Piece, Work, merge_rounds};
+use crate::agent_result::{NoticeText, TeamNotice};
 use crate::topology::migration::{Destination, PieceRef, Plan};
 use crate::topology::{ParticipantKind, Topology};
 use std::collections::{BTreeMap, BTreeSet};
@@ -200,9 +201,9 @@ impl Work {
 				None
 			};
 
-			let prior_messages: Vec<&str> = source_pieces
+			let prior_messages: Vec<NoticeText> = source_pieces
 				.iter()
-				.map(|piece| piece.message.as_str())
+				.flat_map(|piece| piece.message.iter().cloned())
 				.collect();
 
 			for (dest_idx, dest) in mapping.destinations.iter().enumerate() {
@@ -261,11 +262,16 @@ impl Work {
 		if !retired.is_empty() {
 			let mut retired_askers: BTreeSet<Option<String>> = BTreeSet::new();
 			for (piece_id, piece, reason) in retired {
-				let note = format!("Work piece {piece_id} retired: {reason}");
+				let note = [
+					NoticeText::from(TeamNotice::WorkRetired {
+						piece: piece_id.to_string(),
+					}),
+					NoticeText::Words(reason.to_string()),
+				];
 				retired_askers.insert(piece.asker.clone());
 				match &piece.asker {
 					Some(asker) => {
-						next.answers.entry(asker.clone()).or_default().push(note);
+						next.answers.entry(asker.clone()).or_default().extend(note);
 					}
 					None => {
 						if next
@@ -275,11 +281,11 @@ impl Work {
 						{
 							extra_notices.push(Notice {
 								recipient: None,
-								messages: vec![note],
+								messages: note.to_vec(),
 								pieces: Vec::new(),
 							});
 						} else {
-							next.answers.entry(String::new()).or_default().push(note);
+							next.answers.entry(String::new()).or_default().extend(note);
 						}
 					}
 				}
@@ -373,32 +379,25 @@ fn validate_post_migration(work: &Work, doc: &Topology) -> Result<(), String> {
 	work.check_replacement(doc).map_err(str::to_owned)
 }
 
-fn format_handoff_message(plan: &Plan, dest: &Destination, prior_messages: &[&str]) -> String {
-	let mut parts = Vec::new();
-	let instruction = dest.instruction.trim();
-	if instruction.is_empty() {
-		let reason = plan.reason.trim();
-		if reason.is_empty() {
-			parts.push(format!("Work handed off by migration {}.", plan.id));
-		} else {
-			parts.push(format!(
-				"Work handed off by migration {}: {reason}",
-				plan.id
-			));
+fn format_handoff_message(
+	plan: &Plan,
+	dest: &Destination,
+	prior_messages: &[NoticeText],
+) -> Vec<NoticeText> {
+	let mut parts = vec![
+		TeamNotice::MigrationHandoff {
+			migration: plan.id.to_string(),
+			units: dest.units.clone(),
 		}
-	} else {
-		parts.push(instruction.to_owned());
-	}
-	if !dest.units.is_empty() {
-		parts.push(format!("Assigned units: {}", dest.units.join(", ")));
-	}
-	for prior in prior_messages {
-		let trimmed = prior.trim();
-		if !trimmed.is_empty() {
-			parts.push(trimmed.to_owned());
-		}
-	}
-	parts.join("\n\n")
+		.into(),
+	];
+	// The instruction, or else the reason, in the words of whoever wrote the plan.
+	let words = [dest.instruction.trim(), plan.reason.trim()]
+		.into_iter()
+		.find(|words| !words.is_empty());
+	parts.extend(words.map(|words| NoticeText::Words(words.to_owned())));
+	parts.extend(prior_messages.iter().cloned());
+	parts
 }
 
 fn derive_piece_id(
@@ -431,6 +430,7 @@ fn derive_piece_id(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::agent_result::render_texts;
 	use crate::topology::migration::{Destination, Mapping, PieceRef, Plan};
 	use crate::topology::{ALL_PARTICIPANTS, parse, team::LoopChoice};
 	use serde_json::{Value, json};
@@ -563,7 +563,7 @@ mod tests {
 				"holder": "a",
 				"asker": null,
 				"rounds": {},
-				"message": ""
+				"message": []
 			}],
 			"waiting": [],
 			"answers": {}
@@ -622,7 +622,11 @@ mod tests {
 			notices,
 			vec![Notice {
 				recipient: Some("b".into()),
-				messages: vec!["Take over drafting and pass to c".into()],
+				messages: vec![NoticeText::handed_over(
+					"mig-move",
+					&[],
+					"Take over drafting and pass to c"
+				)],
 				pieces: Vec::new(),
 			}]
 		);
@@ -741,7 +745,11 @@ mod tests {
 			combine_notices,
 			vec![Notice {
 				recipient: Some("d".into()),
-				messages: vec!["Integrate chapters 1-9".into()],
+				messages: vec![NoticeText::handed_over(
+					"mig-combine",
+					&[],
+					"Integrate chapters 1-9"
+				)],
 				pieces: Vec::new(),
 			}]
 		);
@@ -774,13 +782,16 @@ mod tests {
 		let pass = work.pass(&doc, "b", "forward", None, 10).unwrap();
 		assert_eq!(pass.notices.len(), 2);
 		for n in pass.notices {
-			assert_eq!(n.messages, ["[request_id: host]\nforward"]);
+			assert_eq!(n.messages, [NoticeText::asked("host", "forward")]);
 		}
 		work.pass(&doc, "c", "left", None, 10).unwrap();
 		let joined = work.pass(&doc, "d", "right", None, 10).unwrap();
 		assert_eq!(
 			joined.notices[0].messages,
-			["[request_id: host]\nleft", "[request_id: host]\nright"]
+			[
+				NoticeText::asked("host", "left"),
+				NoticeText::asked("host", "right")
+			]
 		);
 		let mut mixed = work.clone();
 		mixed.receive("e", None, None, "");
@@ -795,7 +806,7 @@ mod tests {
 		);
 		assert_eq!(
 			notices[0].messages,
-			["result", "[request_id: host]\nresult"]
+			["result".into(), NoticeText::asked("host", "result")]
 		);
 		assert!(mixed.answer(&doc, "e", "ambiguous").is_err());
 		mixed.answer_request(&doc, "e", "host", "ok").unwrap();
@@ -856,7 +867,7 @@ mod tests {
 		assert!(
 			notices
 				.iter()
-				.all(|n| n.messages[0].starts_with("[request_id: req-ch3]\n"))
+				.all(|n| n.messages[0].render().contains("\"req-ch3\""))
 		);
 		assert_eq!(work.waiting_for("a"), vec!["c", "d"]);
 
@@ -913,7 +924,7 @@ mod tests {
 		assert_eq!(work.pieces()[0].holder, "a");
 		assert_eq!(notices.len(), 1);
 		assert_eq!(notices[0].recipient, Some("a".into()));
-		assert!(notices[0].messages[0].contains("obsolete check"));
+		assert!(render_texts(&notices[0].messages).contains("obsolete check"));
 
 		// Retiring the ask must not record `req-opt` as answered evidence.
 		assert!(
@@ -1195,7 +1206,7 @@ mod tests {
 			handoff_notices,
 			vec![Notice {
 				recipient: Some("d".into()),
-				messages: vec!["[request_id: req-1]\nFinish part 2".into()],
+				messages: vec![NoticeText::asked("req-1", "Finish part 2")],
 				pieces: Vec::new(),
 			}]
 		);

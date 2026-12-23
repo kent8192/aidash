@@ -63,29 +63,6 @@ impl ConfirmedOutcome {
 			.filter(|result| !result.is_null())
 			.map(|result| Self::Result(result.clone()))
 	}
-
-	/// What the Runs that carry the work on are told.
-	pub fn told(&self) -> String {
-		let noted = |note: &Option<String>| {
-			note.as_ref()
-				.map(|note| format!(" Their note: {note}"))
-				.unwrap_or_default()
-		};
-		match self {
-			Self::Happened { note } => format!(
-				"A person confirmed that the change happened. Do not make it again.{}",
-				noted(note)
-			),
-			Self::DidNotHappen { note } => format!(
-				"A person confirmed that the change did not happen. You may make it.{}",
-				noted(note)
-			),
-			Self::Result(result) => format!(
-				"A person gave this as its result: {result}\nMake the change again only if the \
-				 result says that it did not happen."
-			),
-		}
-	}
 }
 
 #[cfg(test)]

@@ -36,6 +36,10 @@ pub enum SameCall {
 pub struct Means(ToolName);
 
 impl Means {
+	pub fn as_str(&self) -> &str {
+		self.0.as_str()
+	}
+
 	/// `name`, if it is one of the Run's bound `tools`.
 	pub fn bound<T>(name: &str, tools: &BTreeMap<String, T>) -> Option<Self> {
 		ToolName::parse(name)
@@ -59,6 +63,9 @@ pub enum QuoteAuthor {
 	Service,
 	Node,
 	Person,
+	/// An Agent of Aidash, this one or another: words it wrote. An external Agent called as a
+	/// tool is a [`Tool`](Self::Tool). Which Participant it was is named beside the quote.
+	Agent,
 	/// A tool that still answers in the old, untyped form (#2199). Removed with
 	/// [`AgentResult::from_untyped`](super::AgentResult::from_untyped).
 	Untyped,

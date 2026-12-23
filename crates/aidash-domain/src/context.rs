@@ -2,6 +2,7 @@
 
 // Serializable contracts for harness.
 
+use crate::agent_result::{GoalNotice, PodNotice};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
@@ -1247,7 +1248,6 @@ pub enum ContextEvent {
 	/// second invalid answer to the same input is withheld.
 	CitationCorrectionRequired {
 		invalid: Vec<String>,
-		instruction: String,
 		through_seq: i64,
 	},
 	/// A final answer was held because the only open subtasks are ones nobody
@@ -1255,14 +1255,13 @@ pub enum ContextEvent {
 	/// those this Run created (#772).
 	UnassignedTasksTold {
 		tasks: Vec<ToldTask>,
-		instruction: String,
 	},
 	TaskLayerNotice {
 		stint: uuid::Uuid,
-		instruction: String,
+		notice: PodNotice,
 	},
 	GoalFeedback {
-		instruction: String,
+		notice: GoalNotice,
 	},
 	/// The bookkeeping of a Native step (#942): the Agent's state, this
 	/// step's instructions and deferred reads, and open markers. It holds no

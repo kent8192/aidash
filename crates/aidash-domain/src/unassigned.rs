@@ -13,9 +13,6 @@ pub const LIST_LIMIT: usize = 32;
 pub const ABANDON_REASON: &str =
 	"Abandoned: nobody was given this subtask when the Run that created it finished.";
 
-/// What the model is told about Tasks nobody will run.
-pub const TOLD_INSTRUCTION: &str = "The subtasks listed have nobody to run them. Hand them over with task_delegate. If they are no longer needed, give your final answer again: they will be recorded as abandoned, and say so in your answer.";
-
 /// An open child Task that nobody is working on or can start.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct UnassignedTask {

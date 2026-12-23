@@ -3,6 +3,7 @@
 pub mod children;
 
 use crate::agent_plugin::{PluginName, stdio_session::saved_data_directory};
+use crate::agent_result::PodNotice;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
@@ -184,23 +185,19 @@ impl FoldScope {
 	}
 }
 
-/// The Completion Message line for Not Folded paths, if any.
-pub fn not_folded_notice(entries: &[NotFolded]) -> Option<String> {
+/// The Completion Message notice for Not Folded paths, if any. People read it too.
+pub fn not_folded_notice(entries: &[NotFolded]) -> Option<PodNotice> {
 	if entries.is_empty() {
 		return None;
 	}
-	let mut names: Vec<_> = entries
-		.iter()
-		.take(NOT_FOLDED_LIMIT)
-		.map(NotFolded::display)
-		.collect();
-	if entries.len() > NOT_FOLDED_LIMIT {
-		names.push(format!("and {} more", entries.len() - NOT_FOLDED_LIMIT));
-	}
-	Some(format!(
-		"\nNot Folded (outside the Fold Scope): {}",
-		names.join(", ")
-	))
+	Some(PodNotice::NotFolded {
+		paths: entries
+			.iter()
+			.take(NOT_FOLDED_LIMIT)
+			.map(NotFolded::display)
+			.collect(),
+		more: entries.len().saturating_sub(NOT_FOLDED_LIMIT),
+	})
 }
 
 pub fn regenerable(path: &str) -> bool {
@@ -422,17 +419,25 @@ mod tests {
 				files: 1,
 			},
 		];
-		let text = not_folded_notice(&few).unwrap();
 		assert_eq!(
-			text,
-			"\nNot Folded (outside the Fold Scope): /work/ocr_manifest.json, /work/tmp/ (3 files), /work/one/ (1 file)"
+			not_folded_notice(&few),
+			Some(PodNotice::NotFolded {
+				paths: vec![
+					"/work/ocr_manifest.json".into(),
+					"/work/tmp/ (3 files)".into(),
+					"/work/one/ (1 file)".into(),
+				],
+				more: 0,
+			})
 		);
 		let many: Vec<_> = (0..25)
 			.map(|i| NotFolded::File(format!("f{i:02}")))
 			.collect();
-		let text = not_folded_notice(&many).unwrap();
-		assert!(text.ends_with("/work/f19, and 5 more"));
-		assert!(!text.contains("f20"));
+		let Some(PodNotice::NotFolded { paths, more }) = not_folded_notice(&many) else {
+			panic!("25 paths were not Folded");
+		};
+		assert_eq!(paths.last().map(String::as_str), Some("/work/f19"));
+		assert_eq!(more, 5);
 	}
 
 	#[test]

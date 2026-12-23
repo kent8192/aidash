@@ -1,6 +1,7 @@
 //! Durable work and delivery state for a single item (ADR 0209).
 use super::QueueEvent;
 use crate::{
+	agent_result::NoticeText,
 	role_prompts::Pinned as RolePrompt,
 	topology::{
 		Topology,
@@ -218,7 +219,7 @@ pub struct CarriedText {
 	/// The Run that wrote it; `None` for a text of the host.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub producer: Option<Uuid>,
-	pub text: String,
+	pub text: NoticeText,
 }
 
 /// Isolated durable runtime state for one Work Queue Item's internal Topology (ADR 0209).
@@ -328,7 +329,7 @@ pub struct HeldPiece {
 pub struct PendingItemNotice {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub recipient: Option<String>,
-	pub messages: Vec<String>,
+	pub messages: Vec<NoticeText>,
 	/// As in [`Notice::pieces`](crate::topology::team::Notice::pieces).
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub pieces: Vec<u64>,
