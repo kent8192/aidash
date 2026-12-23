@@ -518,11 +518,17 @@ impl Rig {
 			.unwrap();
 		hold.bind(&mut tx, &hash_of(bytes)).await.unwrap();
 		tx.commit().await.unwrap();
-		let stored = hold
-			.put(Box::pin(std::io::Cursor::new(bytes.to_vec())))
-			.await
-			.unwrap();
-		(hold, stored)
+		let bytes = bytes.to_vec();
+		blob_io(move |outside| {
+			Box::pin(async move {
+				let stored = hold
+					.put(outside, Box::pin(std::io::Cursor::new(bytes)))
+					.await
+					.unwrap();
+				(hold, stored)
+			})
+		})
+		.await
 	}
 
 	async fn publish_tus(&self, tenant: &str, hold: Reservation, stored: Stored) {

@@ -774,7 +774,7 @@ impl std::fmt::Debug for OutsideWork {
 			Self::Read(read) => f.debug_tuple("Read").field(read).finish(),
 			Self::Attachment(attachment) => f
 				.debug_tuple("Attachment")
-				.field(attachment.digest())
+				.field(&attachment.digest())
 				.finish(),
 		}
 	}

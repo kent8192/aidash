@@ -1714,7 +1714,7 @@ impl WorkerAuthority {
 			// Placing the Task Pod runs with the lease released; the copy is
 			// then checked again under a new fork. So does reading the attachment.
 			let mut placed = None;
-			let mut fetched = None;
+			let mut fetched: Option<(String, bytes::Bytes)> = None;
 			let mut rounds = 0;
 			loop {
 			let access = Access::under_lease(outer.active_ref()?).await?;

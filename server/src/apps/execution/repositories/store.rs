@@ -120,8 +120,7 @@ pub struct Store {
 	/// Restoration claims survive external retirement without consuming the
 	/// control connections retirement itself needs. Shared across Store clones.
 	pub restoration_pool: Pool,
-	/// Scratch saves keep upload ownership until publication returns the worker's
-	/// data connections. Blob accounting can borrow the extra staging connection.
+	/// Scratch saves keep upload ownership until publication.
 	pub(crate) scratch_upload_slots: std::sync::Arc<tokio::sync::Semaphore>,
 	pub deployment: aidash_domain::nodes::DeploymentId,
 	pub offering: aidash_domain::offering::Offering,
@@ -648,7 +647,6 @@ impl Store {
 		Self::from_pools(
 			pools.work.clone(),
 			pools.control,
-			pools.work.clone(),
 			pools.work,
 			Some(pools.recovery),
 			deployment,
@@ -660,15 +658,8 @@ impl Store {
 		pool: Pool,
 		deployment: aidash_domain::nodes::DeploymentId,
 	) -> Result<Self> {
-		let mut store = Self::from_pools(
-			pool.clone(),
-			pool.clone(),
-			pool.clone(),
-			pool,
-			None,
-			deployment,
-		)
-		.await?;
+		let mut store =
+			Self::from_pools(pool.clone(), pool.clone(), pool, None, deployment).await?;
 		// Standalone gateways share one pool across all handles, including
 		// derived runtimes. They do not run the execution worker.
 		store.process_recovery_pool = Some(store.pool.clone());

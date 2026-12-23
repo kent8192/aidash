@@ -367,7 +367,7 @@ pub async fn download(
 				.await?;
 				let (entry, tenant, range) = match opened {
 					Ok(value) => value,
-					Err(size) => return Ok(Err(size)),
+					Err(size) => return Ok::<_, Error>(Err(size)),
 				};
 				let reader =
 					transfer::open(&f.store, outside, &tenant, &entry, range.clone()).await?;

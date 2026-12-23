@@ -40,6 +40,10 @@ pub(crate) async fn pin(
 	.await
 	.map_err(Into::into)
 }
+/// A Skill call on one scope. It is boxed because the compiler cannot prove an
+/// async closure that borrows its arguments and its captures `Send`.
+type Answer<'s, T> = futures_util::future::BoxFuture<'s, aidash_application::Result<Attempt<T>>>;
+
 /// Answer a Skill call that runs while a step's authority lease is open. What
 /// it asks to read is read under that lease, because the step's later calls
 /// rely on what the lease has checked. It ends when no step keeps a
@@ -48,10 +52,9 @@ async fn under_step_lease<T>(
 	store: &Store,
 	access: &mut Access,
 	run: &Run,
-	call: impl AsyncFn(
-		&mut Scope<'_>,
-		&aidash_domain::RunMetadata,
-	) -> aidash_application::Result<Attempt<T>>,
+	call: impl for<'s, 'a> Fn(&'s mut Scope<'a>, &'s aidash_domain::RunMetadata) -> Answer<'s, T>
+	+ Send
+	+ Sync,
 ) -> Result<T> {
 	let metadata = run.metadata();
 	let mut stored = None;
@@ -76,8 +79,8 @@ async fn under_step_lease<T>(
 }
 
 pub(crate) async fn context(store: &Store, access: &mut Access, run: &Run) -> Result<String> {
-	under_step_lease(store, access, run, async |scope, run| {
-		application::context(scope, run).await
+	under_step_lease(store, access, run, |scope, run| {
+		Box::pin(application::context(scope, run))
 	})
 	.await
 }
@@ -86,8 +89,8 @@ pub(crate) async fn context_items(
 	access: &mut Access,
 	run: &Run,
 ) -> Result<Vec<application::ContextItem>> {
-	under_step_lease(store, access, run, async |scope, run| {
-		application::context_items(scope, run).await
+	under_step_lease(store, access, run, |scope, run| {
+		Box::pin(application::context_items(scope, run))
 	})
 	.await
 }
@@ -96,8 +99,8 @@ pub(crate) async fn direct(
 	access: &mut Access,
 	run: &Run,
 ) -> Result<Vec<aidash_domain::exposure::DirectSkill>> {
-	under_step_lease(store, access, run, async |scope, run| {
-		application::direct(scope, run).await
+	under_step_lease(store, access, run, |scope, run| {
+		Box::pin(application::direct(scope, run))
 	})
 	.await
 }
@@ -108,8 +111,10 @@ pub(crate) async fn direct_body(
 	skill_id: Uuid,
 	digest: &str,
 ) -> Result<Option<String>> {
-	under_step_lease(store, access, run, async |scope, run| {
-		application::direct_body(scope, run, skill_id, digest).await
+	let digest = digest.to_owned();
+	under_step_lease(store, access, run, move |scope, run| {
+		let digest = digest.clone();
+		Box::pin(async move { application::direct_body(scope, run, skill_id, &digest).await })
 	})
 	.await
 }
@@ -121,8 +126,12 @@ pub(crate) async fn direct_file(
 	digest: &str,
 	path: &str,
 ) -> Result<Option<Vec<u8>>> {
-	under_step_lease(store, access, run, async |scope, run| {
-		application::direct_file(scope, run, skill_id, digest, path).await
+	let (digest, path) = (digest.to_owned(), path.to_owned());
+	under_step_lease(store, access, run, move |scope, run| {
+		let (digest, path) = (digest.clone(), path.clone());
+		Box::pin(
+			async move { application::direct_file(scope, run, skill_id, &digest, &path).await },
+		)
 	})
 	.await
 }

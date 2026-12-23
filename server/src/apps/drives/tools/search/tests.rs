@@ -95,8 +95,8 @@ fn the_line_bound_counts_the_line_break(#[case] letters: usize, #[case] over: bo
 
 #[rstest]
 #[case::empty(b"", &[])]
-#[case::no_last_line_break(b"one\ntwo", &[b"one\n", b"two"])]
-#[case::last_line_break(b"one\n\ntwo\n", &[b"one\n", b"\n", b"two\n"])]
+#[case::no_last_line_break(b"one\ntwo", &[&b"one\n"[..], b"two"])]
+#[case::last_line_break(b"one\n\ntwo\n", &[&b"one\n"[..], b"\n", b"two\n"])]
 fn lines_do_not_depend_on_where_the_parts_end(#[case] text: &[u8], #[case] expected: &[&[u8]]) {
 	for part in 1..=text.len().max(1) {
 		assert_eq!(read_in_parts(text, part).0, expected, "parts of {part}");

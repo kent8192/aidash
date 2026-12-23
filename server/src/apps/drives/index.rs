@@ -37,7 +37,6 @@ use std::{
 		atomic::{AtomicBool, Ordering},
 	},
 };
-use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
 const CONFIRM_MICROS: u64 = 10_000_000;

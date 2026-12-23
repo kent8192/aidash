@@ -26,9 +26,7 @@ use aidash_domain::{
 	provider::ContentPart,
 	registry::{AgentConfig, EntityRef},
 };
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
 use stored::{Attempt, StoredAnswer, StoredQuery};
 use uuid::Uuid;
 pub(crate) fn files(area: &Area) -> Result<Vec<FileEntry>> {
