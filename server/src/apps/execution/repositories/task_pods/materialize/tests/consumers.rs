@@ -13,6 +13,7 @@ use super::super::super::{
 	publication::Draft,
 	stint,
 	tests::counting::{Counting, Op, unlocked_while_held},
+	view,
 };
 use super::inheritance::{
 	counted, give_patch, home_only, layer_row, listing, place, query, read_saved, ready_parent,
@@ -422,14 +423,16 @@ async fn a_child_of_a_rebased_layer_keeps_the_ancestor_its_tree_was_captured_ove
 
 /// A Fold publishes the eligible files and deletions of the upper and of a
 /// completed child, records what each path was read from, and names what it
-/// could not publish.
+/// could not publish. What a child wrote outside the Fold Scope is kept, and
+/// a read of the released Layer shows it beside the parent's own such file.
 #[rstest::rstest]
-#[case::alone(false)]
-#[case::with_a_child(true)]
+#[case::alone(None)]
+#[case::with_a_child(Some(true))]
+#[case::with_a_child_outside_the_scope(Some(false))]
 #[tokio::test]
 async fn a_fold_publishes_every_eligible_kind_of_member(
 	#[future] database: DatabaseFixture,
-	#[case] with_child: bool,
+	#[case] child_in_scope: Option<bool>,
 ) {
 	let db = database.await;
 	let rig = Rig::new(&db, None).await;
@@ -438,10 +441,16 @@ async fn a_fold_publishes_every_eligible_kind_of_member(
 	let bytes = every_kind(&rig);
 	let (task, _, _) = ready_parent(&rig, &bytes).await;
 	let mut expected = eligible(&rig);
-	if with_child {
-		let path = format!("{dir}/child.txt");
-		finished_child(&rig, task, &path, b"child").await;
-		expected.insert(path, sha(b"child"));
+	match child_in_scope {
+		Some(true) => {
+			let path = format!("{dir}/child.txt");
+			finished_child(&rig, task, &path, b"child").await;
+			expected.insert(path, sha(b"child"));
+		}
+		Some(false) => {
+			finished_child(&rig, task, "src/child.rs", b"child").await;
+		}
+		None => {}
 	}
 	let (store, blobs) = counted(&rig).await;
 
@@ -467,6 +476,25 @@ async fn a_fold_publishes_every_eligible_kind_of_member(
 	);
 	let row = layer_row(&rig, task).await.unwrap();
 	assert!(!row.fold_pending);
+	assert_eq!(
+		row.retained_version_id.is_some(),
+		child_in_scope == Some(false)
+	);
+	if row.retained_version_id.is_some() {
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		let tree = view::saved_tree(&mut tx, &row).await.unwrap().unwrap();
+		tx.commit().await.unwrap();
+		let kept = files([
+			("outside.txt".into(), b"outside"),
+			("src/child.rs".into(), b"child"),
+		]);
+		assert_eq!(
+			tree.digests(&store, &kept.keys().cloned().collect())
+				.await
+				.unwrap(),
+			Some(kept)
+		);
+	}
 	let receipt = row.cleanup_receipt.expect("the Fold left a receipt").0;
 	let alpha = sha(b"alpha").to_string();
 	assert_eq!(

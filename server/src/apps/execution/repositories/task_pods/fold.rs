@@ -337,6 +337,8 @@ enum Source {
 	Saved {
 		tree: Box<ReadyTree>,
 		uninstalled: Option<LayerPatch>,
+		/// The saved patch a read of the released Layer lays over its base.
+		patch: Option<SpaceBaseVersion>,
 	},
 	/// The Layer has no volume and no copy: the patch it would restore.
 	Patch(SpaceBaseVersion),
@@ -348,15 +350,21 @@ impl Source {
 	fn same(&self, other: &Self) -> bool {
 		match (self, other) {
 			(
-				Self::Saved { tree, uninstalled },
+				Self::Saved {
+					tree,
+					uninstalled,
+					patch,
+				},
 				Self::Saved {
 					tree: other,
-					uninstalled: patch,
+					uninstalled: other_uninstalled,
+					patch: other_patch,
 				},
 			) => {
 				tree.checkpoint == other.checkpoint
 					&& tree.upper_manifest.id == other.upper_manifest.id
-					&& uninstalled == patch
+					&& uninstalled == other_uninstalled
+					&& patch.as_ref().map(|v| v.id) == other_patch.as_ref().map(|v| v.id)
 			}
 			(Self::Patch(patch), Self::Patch(other)) => patch.id == other.id,
 			(Self::Nothing, Self::Nothing) => true,
@@ -658,6 +666,8 @@ async fn compute(store: &Store, tenant: &str, inputs: Inputs) -> Result<Folded> 
 	let mut report = String::new();
 	let mut folds = Vec::new();
 	let mut left_out = Vec::new();
+	// What the Layer itself changed over the tree its archive is restored on.
+	let mut own = BTreeMap::new();
 	let children = if inputs.children.is_empty() && !matches!(inputs.source, Source::Patch(_)) {
 		FinalChildren::default()
 	} else {
@@ -698,7 +708,10 @@ async fn compute(store: &Store, tenant: &str, inputs: Inputs) -> Result<Folded> 
 				conflict.path, conflict.kind, conflict.child
 			)
 		}));
-		let baseline = if matches!(inputs.source, Source::Saved { .. }) {
+		let baseline = if let Source::Saved { patch, .. } = &inputs.source {
+			let (restored, _) =
+				recovered_work(&draft, ancestor.clone(), patch.as_ref(), None).await?;
+			own = aidash_domain::scratch::fold::children::diff(&restored, &before);
 			before
 		} else {
 			ancestor.clone()
@@ -740,7 +753,7 @@ async fn compute(store: &Store, tenant: &str, inputs: Inputs) -> Result<Folded> 
 		}
 		None => result,
 	};
-	let retained = final_children::retain(children, &mut draft, &accepted).await?;
+	let retained = final_children::retain(children, &mut draft, &accepted, own).await?;
 	let staged = if draft.is_empty() {
 		None
 	} else {
@@ -1392,6 +1405,10 @@ async fn attempt(store: &Store, initial: &TaskLayer, folded: Option<&Folded>) ->
 			TreeStatus::Ready(tree) => Source::Saved {
 				tree: Box::new(tree),
 				uninstalled: uninstalled_patch(layer)?,
+				patch: match layer.patch_version_id {
+					Some(id) => Some(stint::version(tx, id).await?),
+					None => None,
+				},
 			},
 			TreeStatus::NotRequested => {
 				inherit::request(tx, layer.id, saved.id).await?;
@@ -1626,6 +1643,11 @@ async fn record(
 	if let Some((version, bytes)) = &folded.retained {
 		layer.retained_version_id = Some(version.record(tx, tenant, space).await?.id);
 		layer.retained_bytes = Some(*bytes);
+	} else if final_children::archived(&layer) {
+		// An earlier Task's Fold kept this archive before it handed the Layer
+		// over. Its edits would show over the newer work.
+		layer.retained_version_id = None;
+		layer.retained_bytes = None;
 	}
 	stint::consume_children(tx, waiting, &folded.children, true).await?;
 	// After the children's files, which these may be made from.

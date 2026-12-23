@@ -2,14 +2,16 @@
 //! can be committed with the parent without changing a still-running preview's PVC.
 use super::*;
 
-/// Keep what the Fold did not publish: `None` when nothing is left. The
+/// Keep what the Fold did not publish: `None` when nothing is left. `own` is
+/// what the parent changed over the tree [`restore`] lays the archive on. The
 /// size counts each distinct blob once.
 pub(super) async fn retain(
 	children: FinalChildren,
 	draft: &mut Draft,
 	accepted: &BTreeSet<String>,
+	own: BTreeMap<String, Option<Digest>>,
 ) -> Result<Option<(NewVersion, i64)>> {
-	let Some((mut manifest, index)) = children.leftovers(accepted) else {
+	let Some((mut manifest, index)) = children.leftovers(accepted, own) else {
 		return Ok(None);
 	};
 	let index = draft.add(serde_json::to_vec(&index)?);
@@ -42,8 +44,8 @@ pub(in super::super) fn archived(layer: &TaskLayer) -> bool {
 	layer.retained_version_id.is_some() && layer.retained_bytes.is_some()
 }
 
-/// Lay a retained archive over `work`, the saved tree of the Layer it was
-/// kept for (#1769 T30).
+/// Lay a retained archive over `work`, the base and the saved patch of the
+/// Layer it was kept for (#1769 T30).
 pub(in super::super) async fn restore(
 	draft: &Draft,
 	archive: &SpaceBaseVersion,

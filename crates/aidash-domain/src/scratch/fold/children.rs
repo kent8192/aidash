@@ -55,11 +55,23 @@ impl FinalChildren {
 		self.parents.contains_key(path) || file_directory_conflict(&self.parents, path)
 	}
 
-	pub fn leftovers(self, accepted: &BTreeSet<String>) -> Option<(Files, serde_json::Value)> {
+	/// What the Fold did not publish, or `None` when it published all of it.
+	/// `own` is what the parent itself changed over the tree the archive is
+	/// restored on: that tree does not show it, so an archive keeps it too.
+	pub fn leftovers(
+		self,
+		accepted: &BTreeSet<String>,
+		own: BTreeMap<String, Option<Digest>>,
+	) -> Option<(Files, serde_json::Value)> {
 		let mut edits = self.edits;
 		edits.retain(|path, _| !accepted.contains(path));
 		if edits.is_empty() && self.children.is_empty() {
 			return None;
+		}
+		for (path, change) in own {
+			if !accepted.contains(&path) {
+				edits.entry(path).or_insert(change);
+			}
 		}
 		let mut manifest = Files::new();
 		let mut reference = |d: Option<Digest>| {
@@ -177,7 +189,7 @@ mod tests {
 		assert!(!merged.blocked("dir/file2"));
 		assert!(!merged.blocked("dir/other"));
 		let (pins, index) = merged
-			.leftovers(&BTreeSet::from(["shared/saved".into()]))
+			.leftovers(&BTreeSet::from(["shared/saved".into()]), BTreeMap::new())
 			.unwrap();
 		assert_eq!(
 			index["edits"],
@@ -221,7 +233,7 @@ mod tests {
 			child_content: Some(theirs),
 		};
 		let (archive, index) = FinalChildren::from_views(before.clone(), &after, vec![conflict])
-			.leftovers(&BTreeSet::from(["published".into()]))
+			.leftovers(&BTreeSet::from(["published".into()]), BTreeMap::new())
 			.unwrap();
 		let index = serde_json::to_vec(&index).unwrap();
 		let mut work = before;
@@ -239,6 +251,35 @@ mod tests {
 	}
 
 	#[test]
+	fn an_archive_keeps_what_the_parent_wrote_over_the_tree_it_is_restored_on() {
+		let [old, mine, theirs] = [1, 2, 3].map(|n| Digest::from_bytes([n; 32]));
+		// The released Layer still shows its lower; its upper is gone.
+		let lower = Files::from([("both".into(), old), ("dropped".into(), old)]);
+		let before = Files::from([
+			("both".into(), mine),
+			("src/main.rs".into(), mine),
+			("shared/out".into(), mine),
+		]);
+		let mut after = before.clone();
+		after.insert("src/child.rs".into(), theirs);
+		let accepted = BTreeSet::from(["shared/out".to_owned()]);
+		let own = diff(&lower, &before);
+		let children = || FinalChildren::from_views(before.clone(), &after, vec![]);
+		let (archive, index) = children().leftovers(&accepted, own.clone()).unwrap();
+		let mut work = lower.clone();
+		restore(&serde_json::to_vec(&index).unwrap(), &archive, &mut work).unwrap();
+		after.remove("shared/out");
+		assert_eq!(work, after);
+		// The parent's own files alone keep no archive: its copy has them.
+		let all = BTreeSet::from(["shared/out".into(), "src/child.rs".into()]);
+		assert!(
+			FinalChildren::from_views(before, &work, vec![])
+				.leftovers(&all, own)
+				.is_none()
+		);
+	}
+
+	#[test]
 	fn fully_published_child_changes_leave_no_private_manifest() {
 		let old = Digest::from_bytes([1; 32]);
 		let next = Digest::from_bytes([2; 32]);
@@ -248,6 +289,6 @@ mod tests {
 		assert_eq!(merged.edits["shared/b"], None);
 		assert_eq!(merged.edits["shared/c"], Some(next));
 		let published = merged.edits.keys().cloned().collect();
-		assert!(merged.leftovers(&published).is_none());
+		assert!(merged.leftovers(&published, BTreeMap::new()).is_none());
 	}
 }
