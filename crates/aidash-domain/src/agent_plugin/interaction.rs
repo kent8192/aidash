@@ -1,5 +1,5 @@
 //! A logical MCP tool call survives the wire requests and human waits of MRTR.
-use crate::{Error, Result, tool::outside::mcp::McpFailure};
+use crate::{Result, tool::outside::mcp::McpFailure};
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

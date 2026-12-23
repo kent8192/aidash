@@ -1502,7 +1502,7 @@ pub(crate) fn sources_in_reader<'a>(
 			.await;
 			match step {
 				Ok(()) => {}
-				Err(error @ (Error::ForbiddenBecause(_))) => match lease.take_row_silence() {
+				Err(error @ Error::ForbiddenBecause(_)) => match lease.take_row_silence() {
 					Some(node) => {
 						held.get_or_insert((node, error));
 					}

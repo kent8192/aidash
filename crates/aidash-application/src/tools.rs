@@ -1,17 +1,20 @@
 //! Tool validation, skill reads, and delegated task execution.
 use crate::{
 	Error, Result,
-	ports::tools::{ToolOperations, ToolTransport},
+	ports::{
+		execution::CallRecord,
+		tools::{ToolOperations, ToolTransport},
+	},
 	tenant_secrets::{SecretCall, endpoint_destination},
 };
 use aidash_capability::tenant_secret::{Attach, SecretSubject};
 use aidash_domain::ForbiddenReason;
-use aidash_domain::coordination::call::CallRefusal;
+use aidash_domain::coordination::{call::CallRefusal, task::TaskRefusal};
 use aidash_domain::{
 	NewTask, Run, coordination,
 	provider::ToolSpec,
 	registry::{EntityRef, Entry, Search},
-	tool::{KnowledgeRefusal, Settlement, ToolConfig, outside::OutsideRefusal},
+	tool::{KnowledgeRefusal, ReceiptRefusal, Settlement, ToolConfig, outside::OutsideRefusal},
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;

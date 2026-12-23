@@ -302,6 +302,7 @@ fn plugin_call(fixture: &mut Fixture, read_only: bool) -> ToolCall {
 		outputs: Mutex::new([json!({"content": []})].into()),
 		invocations: Mutex::new(0),
 		keys: Mutex::new(vec![]),
+		record: Mutex::new(CallRecord::Unknown),
 	});
 	let state = state(fixture);
 	state.custom = BTreeMap::from([(ALIAS.to_owned(), tool)]);

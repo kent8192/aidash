@@ -173,7 +173,7 @@ impl Executor<'_> {
 			run.context.push(ContextEvent::GoalFeedback {
 				notice: GoalNotice::NotYetMet {
 					source: source.into(),
-					reason,
+					reason: reason.clone(),
 				},
 			});
 			if run.context.goal_judging.consecutive_not_yet < 3 {

@@ -234,7 +234,7 @@ async fn current_definition(
 			.require(&resource, action)
 			.await
 			.map_err(|error| match error {
-				error @ (Error::ForbiddenBecause(_)) => {
+				error @ Error::ForbiddenBecause(_) => {
 					tool.map_or(error, |tool| policy_refusal(tool, action))
 				}
 				error => error,

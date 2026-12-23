@@ -1032,7 +1032,7 @@ impl ServiceMeter {
 						// A refusal is a decision about bytes already forwarded: they stay.
 						match self.still_usable(tx).await {
 							Ok(()) => Ok(Ok(())),
-							Err(error @ (Error::ForbiddenBecause(_))) => Ok(Err(error)),
+							Err(error @ Error::ForbiddenBecause(_)) => Ok(Err(error)),
 							Err(error) => Err(error),
 						}
 					})

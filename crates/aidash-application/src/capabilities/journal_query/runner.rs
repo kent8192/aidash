@@ -206,7 +206,7 @@ pub fn output(observed: &Value, maximum: usize) -> Result<Value> {
 	} else {
 		end
 	};
-	let mut result = json!({"contract":"aidash.journal.query/1", "stdout": &text[..end], "truncated": observed["truncated"] == true || end < text.len()});
+	let result = json!({"contract":"aidash.journal.query/1", "stdout": &text[..end], "truncated": observed["truncated"] == true || end < text.len()});
 	if observed["status"] == "failed" {
 		return Ok(KnowledgeRefusal::JournalCellFailed {
 			error: observed["error"]["message"]

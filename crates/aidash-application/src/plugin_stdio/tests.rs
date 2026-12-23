@@ -1603,7 +1603,7 @@ fn a_server_error_answer_is_a_failed_call_that_quotes_the_server(
 	let receipt = call_result(message).unwrap();
 
 	// Assert
-	let AgentResult::Failed { error } = AgentResult::from_transport(receipt) else {
+	let AgentResult::Failed { error, .. } = AgentResult::from_transport(receipt) else {
 		panic!("expected a failed call");
 	};
 	assert_eq!(error.code().as_str(), "tool_protocol_error");

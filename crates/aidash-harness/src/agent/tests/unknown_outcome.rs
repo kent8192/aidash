@@ -21,7 +21,7 @@ fn scripted(fixture: &mut Fixture, name: &str) -> Arc<Scripted> {
 fn with_reading_tool(fixture: &mut Fixture) {
 	Arc::get_mut(&mut fixture.backend.0)
 		.unwrap()
-		.custom
+		.tools_by_alias
 		.insert("record_query".into(), Advertised::builtin("record_query"));
 }
 

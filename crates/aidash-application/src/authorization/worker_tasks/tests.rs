@@ -756,11 +756,11 @@ async fn subnode_delegation_stays_within_current_members(mut scope: Scope, run: 
 async fn a_refusal_of_the_runs_own_task_names_what_refused(
 	mut scope: Scope,
 	run: RunMetadata,
-	#[case] refusal: OwnTaskRefusal,
+	#[case] own: OwnTaskRefusal,
 	#[case] reason: &str,
 ) {
 	scope.source_run = Some(run.id);
-	scope.own_read = Some(Ok(refusal));
+	scope.own_read = Some(Ok(own));
 	let Err(error) = delegate(&mut scope, &run, id(4), &run.home_node, &agent()).await else {
 		panic!("the Run's own Task must be refused with its reason");
 	};

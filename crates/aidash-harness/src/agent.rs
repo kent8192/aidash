@@ -641,7 +641,7 @@ impl<'a> Executor<'a> {
 		}
 		// Which calls an earlier attempt already dispatched and may have changed
 		// something with. A stored result may say that it changed nothing.
-		let dispatched: Vec<bool> = outcomes
+		let dispatched_before: Vec<bool> = outcomes
 			.iter()
 			.zip(&calls[cursor..end])
 			.map(|(outcome, call)| -> Result<bool> {
@@ -966,7 +966,7 @@ impl<'a> Executor<'a> {
 					std::time::Duration::ZERO,
 					run,
 					tools,
-					dispatched[offset],
+					dispatched_before[offset],
 				)
 			});
 			let result = match sealed {
@@ -1063,7 +1063,7 @@ impl<'a> Executor<'a> {
 				std::time::Duration::ZERO,
 				run,
 				tools,
-				dispatched[offset],
+				dispatched_before[offset],
 			)?;
 			let observed = boundary::observe(run, call, &output);
 			observed.note(&mut output);

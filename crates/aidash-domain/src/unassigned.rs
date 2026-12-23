@@ -1,6 +1,6 @@
 //! Unassigned Tasks: open child Tasks nobody is working on or can start, and
 //! what a Run does about them when it gives its final answer (#772).
-use crate::{ChildTaskSummary, TaskStatus};
+use crate::{ChildTaskSummary, TaskStatus, agent_result::CompletionNotice};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
