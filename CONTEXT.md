@@ -695,7 +695,7 @@ The only way into an Execution Pod or an App Pod. It admits a person allowed to 
 _Avoid_: ingress, reverse proxy (unqualified), tunnel
 
 **Tenant App** (#1658; ADR 0250):
-A versioned web application definition in a Tenant's Registry, either built in by Aidash or installed from the Marketplace as a Listing. Each version packages an App Server, HTMX pages, pre-built CSS, `static/` assets, a settings JSON Schema, unified Declared Effects and optional bundled Python or TypeScript (Deno) Script tools (`<app>.<tool>`) and Duty templates. Built-in apps need no Catalog Approval; Marketplace apps are approved per version. The Tenant Configurator finds, requests and places Tenant Apps, never writes them.
+A versioned web application definition in a Tenant's Registry, built in by Aidash, installed from the Marketplace as a Listing, or written or customized by the Tenant Configurator. Each version packages an App Server, HTMX pages, pre-built CSS, `static/` assets, a settings JSON Schema, unified Declared Effects and optional bundled Python or TypeScript (Deno) Script tools (`<app>.<tool>`) and Duty templates. Built-in apps need no Catalog Approval; every other app is approved per version.
 _Avoid_: custom app, plugin (an Agent Plugin), Dashboard widget
 
 **App Placement** (#1658; ADR 0250):
@@ -717,6 +717,10 @@ _Avoid_: Subject Credential, Child Credential, session cookie, Run credential
 **Serving Version** (#1658; ADR 0250):
 The approved version of a Tenant App that its App Placements currently serve, chosen separately from Catalog Approval by someone authorized to approve (never by a Configurator tool). Built-in apps follow the Deployment release. Switching starts the new App Pod first and drains the old one for at most 60 seconds; withdrawing approval stops the Pod within 60 seconds with no automatic fallback and leaves stored data intact.
 _Avoid_: active version, latest approved version, default version
+
+**App Trial** (#1658; ADR 0250):
+A read-only opening of a Tenant App version that is not in service, by a person who may approve it, on real data. It can change nothing, notify nobody and start no Agent, model call or event.
+_Avoid_: App Preview, Live preview (a Run's Web server), draft
 
 ### Model-facing context
 

@@ -19,6 +19,8 @@ export const BRIDGE_OPEN_TARGETS = [
   "run",
   "drive_version",
   "duty_template",
+  "duty",
+  "catalog_request",
 ] as const;
 
 export const BRIDGE_COOKIE_DROPPED_REASONS = [
@@ -508,13 +510,19 @@ export function validateBridgeMessage(
   return { ok: false, reason: "unsupported_message_type" };
 }
 
-/** Maps a validated `aidash:open` message into a same-origin dashboard navigation target. */
+/**
+ * Maps a validated `aidash:open` message into a same-origin dashboard navigation target.
+ * A Tenant Placement shows items of many Nodes, so the app names the item's Node in
+ * `params.node`; without it, the Node the app is open in is used.
+ */
 export function buildOpenTargetRoute(
   message: BridgeOpenMessage,
   node: string,
+  tenant = "",
 ): string {
   const params = new URLSearchParams();
-  if (node) params.set("node", node);
+  const itemNode = message.params?.node || node;
+  if (itemNode) params.set("node", itemNode);
   switch (message.target) {
     case "card":
       params.set("channel", message.id);
@@ -529,6 +537,16 @@ export function buildOpenTargetRoute(
     case "duty_template":
       params.set("view", "schedules");
       params.set("focus", message.id);
+      return `/settings?${params.toString()}`;
+    case "duty":
+      params.set("view", "schedules");
+      params.set("duty", message.id);
+      return `/settings?${params.toString()}`;
+    case "catalog_request":
+      // The queue opens a request only for the Tenant and Node it belongs to.
+      params.set("view", "registry");
+      if (tenant) params.set("tenant", tenant);
+      params.set("request", message.id);
       return `/settings?${params.toString()}`;
   }
 }
