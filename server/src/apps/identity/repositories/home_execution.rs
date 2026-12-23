@@ -225,27 +225,24 @@ impl<A: std::ops::DerefMut<Target = Access> + Send> HomeScope for Scope<A> {
 			.ok_or(aidash_application::Error::Forbidden)?;
 		let task = self.access.task_read(bound.task_id).await?;
 		let resource = self.access.task_resource(&task).await?;
-		self.access
-			.require(
-				&self.access.resource(
-					"human_request",
-					format!(
-						"{}/human_requests/{}",
-						self.access.node_reference(),
-						request.id
-					),
-					resource.attributes,
-				),
-				"human.answer",
-			)
-			.await?;
+		let human = self.access.resource(
+			"human_request",
+			format!(
+				"{}/human_requests/{}",
+				self.access.node_reference(),
+				request.id
+			),
+			resource.attributes,
+		);
+		self.access.require(&human, "human.answer").await?;
+		let access = &mut *self.access;
 		let answered = super::remote_commands::humans::answer(
-			&mut **self.access.tx,
+			&mut **access.tx,
 			grant,
 			admission,
 			id,
 			response,
-			&self.access.identity.subject,
+			&access.identity.subject,
 		)
 		.await?;
 		if request.response.is_none() && self.is_human() {
@@ -812,7 +809,6 @@ impl HomeRepository for Repository {
 								outside,
 								&runtime.store,
 								&run,
-								true,
 								move |access, _within| {
 									Box::pin(async move {
 										let mut scope = Scope {
@@ -830,6 +826,7 @@ impl HomeRepository for Repository {
 						let store = runtime.store.clone();
 						let runtime_for_work = runtime.clone();
 						let chain_for_work = chain.clone();
+						let root = identity.subject.clone();
 						Access::scoped_boxed_exclusive(
 							outside,
 							&store,
@@ -838,9 +835,7 @@ impl HomeRepository for Repository {
 							move |access, _within| {
 								Box::pin(async move {
 									if let Some(chain) = &chain_for_work {
-										if chain.len() < 2
-											|| chain.first() != Some(&identity.subject)
-										{
+										if chain.len() < 2 || chain.first() != Some(&root) {
 											return Err(NativeError::Forbidden);
 										}
 										access.subjects = chain.clone();

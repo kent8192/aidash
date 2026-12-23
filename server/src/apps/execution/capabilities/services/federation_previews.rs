@@ -141,7 +141,7 @@ pub(crate) async fn inspect(
 ) -> Result<Inspection> {
 	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 		async move |outside| {
-			let admitted_for_work = admitted.clone();
+			let (runtime, admitted_for_work) = (f.clone(), admitted.clone());
 			crate::apps::identity::services::peer::with_access(
 				outside,
 				&f,
@@ -149,6 +149,7 @@ pub(crate) async fn inspect(
 				false,
 				move |access, _within| {
 					Box::pin(async move {
+						let f = runtime;
 						let registration =
 							crate::apps::identity::repositories::node_registrations::get_locked(
 								&mut **access.tx,
@@ -251,7 +252,7 @@ pub(crate) async fn issue(
 		.clone();
 	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 		async move |outside| {
-			let admitted_for_work = admitted.clone();
+			let (runtime, admitted_for_work) = (f.clone(), admitted.clone());
 			crate::apps::identity::services::peer::with_access(
 				outside,
 				&f,
@@ -259,6 +260,7 @@ pub(crate) async fn issue(
 				false,
 				move |access, _within| {
 					Box::pin(async move {
+						let f = runtime;
 						let registration =
 							crate::apps::identity::repositories::node_registrations::get_locked(
 								&mut **access.tx,

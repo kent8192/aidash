@@ -119,13 +119,18 @@ async fn lock_registrations(
 async fn run_scoped<T: Send + 'static>(
 	pool: &crate::database::native::Pool,
 	scope: TenancyScope,
-	work: impl for<'t> AsyncFnOnce(&'t mut crate::database::native::Transaction) -> crate::Result<T>
+	work: impl for<'t> FnOnce(
+		&'t mut crate::database::native::Transaction,
+	) -> futures_util::future::BoxFuture<'t, crate::Result<T>>
 	+ Send
 	+ 'static,
 ) -> Result<T> {
 	let pool = pool.clone();
 	let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
-		Box::pin(async move { pool.scoped_with(outside, &scope, work).await })
+		Box::pin(async move {
+			pool.scoped_boxed(outside, &scope, move |tx, _within| work(tx))
+				.await
+		})
 	})
 	.await
 	.map_err(|error| crate::Error::Conflict(error.to_string()))?;
@@ -227,7 +232,7 @@ async fn ensure_claim_for_update(
 			"generation",
 			"updated_at",
 		])
-		.values_panic([
+		.values_panic::<_, reinhardt::query::Value>([
 			row.id.into(),
 			row.tenant.clone().into(),
 			row.subject.clone().into(),
@@ -297,31 +302,33 @@ impl NativeRepository {
 		let owner = owner.clone();
 		let resource = resource.to_owned();
 		let candidate = candidate.clone();
-		run_scoped(&self.pool, scope, async move |tx| {
-			// Lock order: AdvisoryOauthConnection (430) -> DashboardIdentities (510) -> OauthConnections (730).
-			lock(
-				tx.as_mut(),
-				serde_json::json!([owner.tenant, owner.subject]).to_string(),
-				554_001,
-			)
-			.await
-			.map_err(crate::Error::from)?;
-			if let Some(existing) = list_in(tx.as_mut(), &owner)
-				.await?
-				.into_iter()
-				.find(|r| r.resource == resource)
-			{
-				return Ok((existing, false));
-			}
-			if let Some(authority) = &authority {
-				authority.require(tx).await?;
-			}
-			let record: Record = serde_json::from_value(serde_json::to_value(&candidate)?)?;
-			Record::objects()
-				.insert_with_executor(tx.as_mut(), &record)
+		run_scoped(&self.pool, scope, move |tx| {
+			Box::pin(async move {
+				// Lock order: AdvisoryOauthConnection (430) -> DashboardIdentities (510) -> OauthConnections (730).
+				lock(
+					tx.as_mut(),
+					serde_json::json!([owner.tenant, owner.subject]).to_string(),
+					554_001,
+				)
 				.await
-				.map_err(reinhardt::core::exception::Error::from)?;
-			Ok((candidate, true))
+				.map_err(crate::Error::from)?;
+				if let Some(existing) = list_in(tx.as_mut(), &owner)
+					.await?
+					.into_iter()
+					.find(|r| r.resource == resource)
+				{
+					return Ok((existing, false));
+				}
+				if let Some(authority) = &authority {
+					authority.require(tx).await?;
+				}
+				let record: Record = serde_json::from_value(serde_json::to_value(&candidate)?)?;
+				Record::objects()
+					.insert_with_executor(tx.as_mut(), &record)
+					.await
+					.map_err(reinhardt::core::exception::Error::from)?;
+				Ok((candidate, true))
+			})
 		})
 		.await
 	}
@@ -338,27 +345,29 @@ impl NativeRepository {
 		let scope = validate_owner(owner)?;
 		let owner = owner.clone();
 		let row = row.clone();
-		run_scoped(&self.pool, scope, async move |tx| {
-			// Lock order: DashboardIdentities (510) -> OauthConnections (730).
-			if let Some(authority) = &authority {
-				authority.require(tx).await?;
-			}
-			let Some(existing) = lock_connection(tx.as_mut(), &owner, row.id).await? else {
-				return Err(crate::Error::Conflict(
-					"connection changed while updating".into(),
-				));
-			};
-			if existing.revision != expected_revision {
-				return Err(crate::Error::Conflict(
-					"connection changed while updating".into(),
-				));
-			}
-			let record: Record = serde_json::from_value(serde_json::to_value(&row)?)?;
-			Record::objects()
-				.save_with_executor(tx.as_mut(), &record)
-				.await
-				.map_err(reinhardt::core::exception::Error::from)?;
-			Ok(())
+		run_scoped(&self.pool, scope, move |tx| {
+			Box::pin(async move {
+				// Lock order: DashboardIdentities (510) -> OauthConnections (730).
+				if let Some(authority) = &authority {
+					authority.require(tx).await?;
+				}
+				let Some(existing) = lock_connection(tx.as_mut(), &owner, row.id).await? else {
+					return Err(crate::Error::Conflict(
+						"connection changed while updating".into(),
+					));
+				};
+				if existing.revision != expected_revision {
+					return Err(crate::Error::Conflict(
+						"connection changed while updating".into(),
+					));
+				}
+				let record: Record = serde_json::from_value(serde_json::to_value(&row)?)?;
+				Record::objects()
+					.save_with_executor(tx.as_mut(), &record)
+					.await
+					.map_err(reinhardt::core::exception::Error::from)?;
+				Ok(())
+			})
 		})
 		.await
 	}
@@ -370,25 +379,27 @@ impl NativeRepository {
 	) -> Result<OAuthConnection> {
 		let scope = validate_owner(owner)?;
 		let owner = owner.clone();
-		run_scoped(&self.pool, scope, async move |tx| {
-			// Lock order: DashboardIdentities (510) -> OauthConnections (730).
-			if let Some(authority) = &authority {
-				authority.require(tx).await?;
-			}
-			let Some(existing) = lock_connection(tx.as_mut(), &owner, id).await? else {
-				return Err(crate::Error::NotFound("OAuth Connection".into()));
-			};
-			let mut row = contract(existing).map_err(crate::Error::from)?;
-			cancel_attempts_in(tx.as_mut(), &owner, Some(&row.resource)).await?;
-			row.state = ConnectionState::NeedsReconnection;
-			row.updated_at = database_time(tx.as_mut()).await?;
-			row.revision += 1;
-			let record: Record = serde_json::from_value(serde_json::to_value(&row)?)?;
-			Record::objects()
-				.save_with_executor(tx.as_mut(), &record)
-				.await
-				.map_err(reinhardt::core::exception::Error::from)?;
-			Ok(row)
+		run_scoped(&self.pool, scope, move |tx| {
+			Box::pin(async move {
+				// Lock order: DashboardIdentities (510) -> OauthConnections (730).
+				if let Some(authority) = &authority {
+					authority.require(tx).await?;
+				}
+				let Some(existing) = lock_connection(tx.as_mut(), &owner, id).await? else {
+					return Err(crate::Error::NotFound("OAuth Connection".into()));
+				};
+				let mut row = contract(existing).map_err(crate::Error::from)?;
+				cancel_attempts_in(tx.as_mut(), &owner, Some(&row.resource)).await?;
+				row.state = ConnectionState::NeedsReconnection;
+				row.updated_at = database_time(tx.as_mut()).await?;
+				row.revision += 1;
+				let record: Record = serde_json::from_value(serde_json::to_value(&row)?)?;
+				Record::objects()
+					.save_with_executor(tx.as_mut(), &record)
+					.await
+					.map_err(reinhardt::core::exception::Error::from)?;
+				Ok(row)
+			})
 		})
 		.await
 	}
@@ -404,21 +415,23 @@ impl NativeRepository {
 		let issuer = issuer.to_owned();
 		let redirect_uri = redirect_uri.to_owned();
 		let scope = TenancyScope::tenant(&tenant)?;
-		run_scoped(&self.pool, scope, async move |tx| {
-			if settled {
-				lock_registrations(tx.as_mut(), &tenant, &issuer, &redirect_uri)
+		run_scoped(&self.pool, scope, move |tx| {
+			Box::pin(async move {
+				if settled {
+					lock_registrations(tx.as_mut(), &tenant, &issuer, &redirect_uri)
+						.await
+						.map_err(crate::Error::from)?;
+				}
+				OAuthDynamicClient::objects()
+					.filter(OAuthDynamicClient::field_tenant().eq(tenant.as_str()))
+					.filter(OAuthDynamicClient::field_issuer().eq(issuer.as_str()))
+					.filter(OAuthDynamicClient::field_redirect_uri().eq(redirect_uri.as_str()))
+					.all_with_executor(&mut **tx)
 					.await
-					.map_err(crate::Error::from)?;
-			}
-			OAuthDynamicClient::objects()
-				.filter(OAuthDynamicClient::field_tenant().eq(tenant.as_str()))
-				.filter(OAuthDynamicClient::field_issuer().eq(issuer.as_str()))
-				.filter(OAuthDynamicClient::field_redirect_uri().eq(redirect_uri.as_str()))
-				.all_with_executor(&mut **tx)
-				.await
-				.map_err(reinhardt::core::exception::Error::from)
-				.map_err(crate::Error::from)
-				.map(|mut rows| rows.pop().map(dynamic))
+					.map_err(reinhardt::core::exception::Error::from)
+					.map_err(crate::Error::from)
+					.map(|mut rows| rows.pop().map(dynamic))
+			})
 		})
 		.await
 	}
@@ -429,40 +442,42 @@ impl NativeRepository {
 	) -> Result<DynamicClient> {
 		let c = c.clone();
 		let scope = TenancyScope::tenant(&c.tenant)?;
-		run_scoped(&self.pool, scope, async move |tx| {
-			// Lock order: AdvisoryOauthDynamic (440) -> DashboardIdentities (510) -> OauthDynamicClients (710).
-			lock_registrations(tx.as_mut(), &c.tenant, &c.issuer, &c.redirect_uri)
-				.await
-				.map_err(crate::Error::from)?;
-			let existing = OAuthDynamicClient::objects()
-				.filter(OAuthDynamicClient::field_tenant().eq(c.tenant.as_str()))
-				.filter(OAuthDynamicClient::field_issuer().eq(c.issuer.as_str()))
-				.filter(OAuthDynamicClient::field_redirect_uri().eq(c.redirect_uri.as_str()))
-				.all_with_executor(&mut **tx)
-				.await
-				.map_err(reinhardt::core::exception::Error::from)?
-				.pop();
-			if let Some(r) = existing {
-				Ok(dynamic(r))
-			} else {
-				if let Some(authority) = &authority {
-					authority.require(tx).await?;
-				}
-				let record = OAuthDynamicClient::build()
-					.id(c.id)
-					.tenant(c.tenant.clone())
-					.issuer(c.issuer.clone())
-					.redirect_uri(c.redirect_uri.clone())
-					.client_id(c.client_id.clone())
-					.secret_resource(c.secret_resource.clone())
-					.pinned_version(c.pinned_version.clone())
-					.finish();
-				OAuthDynamicClient::objects()
-					.insert_with_executor(&mut **tx, &record)
+		run_scoped(&self.pool, scope, move |tx| {
+			Box::pin(async move {
+				// Lock order: AdvisoryOauthDynamic (440) -> DashboardIdentities (510) -> OauthDynamicClients (710).
+				lock_registrations(tx.as_mut(), &c.tenant, &c.issuer, &c.redirect_uri)
 					.await
-					.map_err(reinhardt::core::exception::Error::from)?;
-				Ok(c)
-			}
+					.map_err(crate::Error::from)?;
+				let existing = OAuthDynamicClient::objects()
+					.filter(OAuthDynamicClient::field_tenant().eq(c.tenant.as_str()))
+					.filter(OAuthDynamicClient::field_issuer().eq(c.issuer.as_str()))
+					.filter(OAuthDynamicClient::field_redirect_uri().eq(c.redirect_uri.as_str()))
+					.all_with_executor(&mut **tx)
+					.await
+					.map_err(reinhardt::core::exception::Error::from)?
+					.pop();
+				if let Some(r) = existing {
+					Ok(dynamic(r))
+				} else {
+					if let Some(authority) = &authority {
+						authority.require(tx).await?;
+					}
+					let record = OAuthDynamicClient::build()
+						.id(c.id)
+						.tenant(c.tenant.clone())
+						.issuer(c.issuer.clone())
+						.redirect_uri(c.redirect_uri.clone())
+						.client_id(c.client_id.clone())
+						.secret_resource(c.secret_resource.clone())
+						.pinned_version(c.pinned_version.clone())
+						.finish();
+					OAuthDynamicClient::objects()
+						.insert_with_executor(&mut **tx, &record)
+						.await
+						.map_err(reinhardt::core::exception::Error::from)?;
+					Ok(c)
+				}
+			})
 		})
 		.await
 	}
@@ -622,8 +637,8 @@ impl Repository for NativeRepository {
 	async fn list(&self, owner: &Owner) -> Result<Vec<OAuthConnection>> {
 		let scope = validate_owner(owner)?;
 		let owner = owner.clone();
-		run_scoped(&self.pool, scope, async move |tx| {
-			list_in(tx.as_mut(), &owner).await
+		run_scoped(&self.pool, scope, move |tx| {
+			Box::pin(async move { list_in(tx.as_mut(), &owner).await })
 		})
 		.await
 	}
@@ -661,36 +676,40 @@ impl Repository for NativeRepository {
 	) -> Result<()> {
 		let scope = validate_owner(owner)?;
 		let owner = owner.clone();
-		run_scoped(&self.pool, scope, async move |tx| {
-			let Some(existing) = lock_connection(tx.as_mut(), &owner, id).await? else {
-				return Err(crate::Error::Conflict(
-					"connection changed while disconnecting".into(),
-				));
-			};
-			if existing.revision != expected_revision {
-				return Err(crate::Error::Conflict(
-					"connection changed while disconnecting".into(),
-				));
-			}
-			// Only a connection already closed through mark_disconnected_and_cancel
-			// (which checks authority) may be removed here.
-			if existing.state == ConnectionState::Active {
-				return Err(crate::Error::Forbidden);
-			}
-			Record::objects()
-				.delete_with_executor(tx.as_mut(), id)
-				.await
-				.map_err(reinhardt::core::exception::Error::from)?;
-			Ok(())
+		run_scoped(&self.pool, scope, move |tx| {
+			Box::pin(async move {
+				let Some(existing) = lock_connection(tx.as_mut(), &owner, id).await? else {
+					return Err(crate::Error::Conflict(
+						"connection changed while disconnecting".into(),
+					));
+				};
+				if existing.revision != expected_revision {
+					return Err(crate::Error::Conflict(
+						"connection changed while disconnecting".into(),
+					));
+				}
+				// Only a connection already closed through mark_disconnected_and_cancel
+				// (which checks authority) may be removed here.
+				if contract(existing)?.state == ConnectionState::Active {
+					return Err(crate::Error::Forbidden);
+				}
+				Record::objects()
+					.delete_with_executor(tx.as_mut(), id)
+					.await
+					.map_err(reinhardt::core::exception::Error::from)?;
+				Ok(())
+			})
 		})
 		.await
 	}
 	async fn cancel_attempts_and_list(&self, owner: &Owner) -> Result<Vec<OAuthConnection>> {
 		let scope = validate_owner(owner)?;
 		let owner = owner.clone();
-		run_scoped(&self.pool, scope, async move |tx| {
-			cancel_attempts_in(tx.as_mut(), &owner, None).await?;
-			list_in(tx.as_mut(), &owner).await
+		run_scoped(&self.pool, scope, move |tx| {
+			Box::pin(async move {
+				cancel_attempts_in(tx.as_mut(), &owner, None).await?;
+				list_in(tx.as_mut(), &owner).await
+			})
 		})
 		.await
 	}
@@ -704,76 +723,78 @@ impl Repository for NativeRepository {
 		let scope = validate_owner(owner)?;
 		let owner = owner.clone();
 		let lease = Duration::seconds(lease_seconds.max(1));
-		run_scoped(&self.pool, scope, async move |tx| {
-			let now = database_time(tx.as_mut()).await?;
-			let Some(row) = lock_connection(tx.as_mut(), &owner, connection_id).await? else {
-				return Err(crate::Error::Conflict("OAuth Connection not found".into()));
-			};
-			if row.revision != expected_revision {
-				return Err(crate::Error::Conflict(
-					"stale OAuth Connection revision".into(),
-				));
-			}
-			let mut claim = ensure_claim_for_update(tx.as_mut(), &row, now).await?;
-			match claim.state.as_str() {
-				CLAIM_IDLE => {
-					let generation = next_generation(claim.generation)?;
-					let token = Uuid::new_v4();
-					claim.state = CLAIM_CLAIMED.to_owned();
-					claim.generation = generation;
-					claim.owner_token = Some(token);
-					claim.lease_until = Some(now + lease);
-					claim.base_revision = Some(row.revision);
-					claim.intent_version = None;
-					claim.updated_at = now;
-					ClaimRecord::objects()
-						.save_with_executor(tx.as_mut(), &claim)
-						.await
-						.map_err(reinhardt::core::exception::Error::from)?;
-					Ok(ClaimOutcome::Acquired(RefreshClaim {
+		run_scoped(&self.pool, scope, move |tx| {
+			Box::pin(async move {
+				let now = database_time(tx.as_mut()).await?;
+				let Some(row) = lock_connection(tx.as_mut(), &owner, connection_id).await? else {
+					return Err(crate::Error::Conflict("OAuth Connection not found".into()));
+				};
+				if row.revision != expected_revision {
+					return Err(crate::Error::Conflict(
+						"stale OAuth Connection revision".into(),
+					));
+				}
+				let mut claim = ensure_claim_for_update(tx.as_mut(), &row, now).await?;
+				match claim.state.as_str() {
+					CLAIM_IDLE => {
+						let generation = next_generation(claim.generation)?;
+						let token = Uuid::new_v4();
+						claim.state = CLAIM_CLAIMED.to_owned();
+						claim.generation = generation;
+						claim.owner_token = Some(token);
+						claim.lease_until = Some(now + lease);
+						claim.base_revision = Some(row.revision);
+						claim.intent_version = None;
+						claim.updated_at = now;
+						ClaimRecord::objects()
+							.save_with_executor(tx.as_mut(), &claim)
+							.await
+							.map_err(reinhardt::core::exception::Error::from)?;
+						Ok(ClaimOutcome::Acquired(RefreshClaim {
+							connection: row.id,
+							owner_token: token,
+							generation,
+							base_revision: row.revision,
+						}))
+					}
+					CLAIM_CLAIMED | CLAIM_DISPATCHED
+						if claim.lease_until.is_some_and(|until| until > now) =>
+					{
+						Ok(ClaimOutcome::Busy)
+					}
+					CLAIM_CLAIMED | CLAIM_DISPATCHED => {
+						// Never silently re-send a rotating refresh token on an expired claim.
+						let generation = next_generation(claim.generation)?;
+						let base_revision = claim.base_revision.unwrap_or(row.revision);
+						let intent_version = claim.intent_version.clone();
+						claim.state = CLAIM_UNCERTAIN.to_owned();
+						claim.generation = generation;
+						claim.owner_token = None;
+						claim.lease_until = None;
+						claim.base_revision = Some(base_revision);
+						claim.updated_at = now;
+						ClaimRecord::objects()
+							.save_with_executor(tx.as_mut(), &claim)
+							.await
+							.map_err(reinhardt::core::exception::Error::from)?;
+						Ok(ClaimOutcome::Uncertain {
+							connection: row.id,
+							generation,
+							base_revision,
+							intent_version,
+						})
+					}
+					CLAIM_UNCERTAIN => Ok(ClaimOutcome::Uncertain {
 						connection: row.id,
-						owner_token: token,
-						generation,
-						base_revision: row.revision,
-					}))
+						generation: claim.generation,
+						base_revision: claim.base_revision.unwrap_or(row.revision),
+						intent_version: claim.intent_version,
+					}),
+					_ => Err(crate::Error::Conflict(
+						"invalid OAuth refresh claim state".into(),
+					)),
 				}
-				CLAIM_CLAIMED | CLAIM_DISPATCHED
-					if claim.lease_until.is_some_and(|until| until > now) =>
-				{
-					Ok(ClaimOutcome::Busy)
-				}
-				CLAIM_CLAIMED | CLAIM_DISPATCHED => {
-					// Never silently re-send a rotating refresh token on an expired claim.
-					let generation = next_generation(claim.generation)?;
-					let base_revision = claim.base_revision.unwrap_or(row.revision);
-					let intent_version = claim.intent_version.clone();
-					claim.state = CLAIM_UNCERTAIN.to_owned();
-					claim.generation = generation;
-					claim.owner_token = None;
-					claim.lease_until = None;
-					claim.base_revision = Some(base_revision);
-					claim.updated_at = now;
-					ClaimRecord::objects()
-						.save_with_executor(tx.as_mut(), &claim)
-						.await
-						.map_err(reinhardt::core::exception::Error::from)?;
-					Ok(ClaimOutcome::Uncertain {
-						connection: row.id,
-						generation,
-						base_revision,
-						intent_version,
-					})
-				}
-				CLAIM_UNCERTAIN => Ok(ClaimOutcome::Uncertain {
-					connection: row.id,
-					generation: claim.generation,
-					base_revision: claim.base_revision.unwrap_or(row.revision),
-					intent_version: claim.intent_version,
-				}),
-				_ => Err(crate::Error::Conflict(
-					"invalid OAuth refresh claim state".into(),
-				)),
-			}
+			})
 		})
 		.await
 	}
@@ -786,27 +807,30 @@ impl Repository for NativeRepository {
 		let scope = validate_owner(owner)?;
 		let owner = owner.clone();
 		let intent_version = intent_version.to_owned();
-		run_scoped(&self.pool, scope, async move |tx| {
-			let now = database_time(tx.as_mut()).await?;
-			let Some(mut row) = lock_claim_row(tx.as_mut(), &owner, claim.connection).await? else {
-				return Err(crate::Error::Conflict("OAuth refresh claim lost".into()));
-			};
-			if row.state != CLAIM_CLAIMED
-				|| row.generation != claim.generation
-				|| row.owner_token != Some(claim.owner_token)
-				|| row.base_revision != Some(claim.base_revision)
-				|| !row.lease_until.is_some_and(|until| until > now)
-			{
-				return Err(crate::Error::Conflict("OAuth refresh claim lost".into()));
-			}
-			row.state = CLAIM_DISPATCHED.to_owned();
-			row.intent_version = Some(intent_version);
-			row.updated_at = now;
-			ClaimRecord::objects()
-				.save_with_executor(tx.as_mut(), &row)
-				.await
-				.map_err(reinhardt::core::exception::Error::from)?;
-			Ok(())
+		run_scoped(&self.pool, scope, move |tx| {
+			Box::pin(async move {
+				let now = database_time(tx.as_mut()).await?;
+				let Some(mut row) = lock_claim_row(tx.as_mut(), &owner, claim.connection).await?
+				else {
+					return Err(crate::Error::Conflict("OAuth refresh claim lost".into()));
+				};
+				if row.state != CLAIM_CLAIMED
+					|| row.generation != claim.generation
+					|| row.owner_token != Some(claim.owner_token)
+					|| row.base_revision != Some(claim.base_revision)
+					|| !row.lease_until.is_some_and(|until| until > now)
+				{
+					return Err(crate::Error::Conflict("OAuth refresh claim lost".into()));
+				}
+				row.state = CLAIM_DISPATCHED.to_owned();
+				row.intent_version = Some(intent_version);
+				row.updated_at = now;
+				ClaimRecord::objects()
+					.save_with_executor(tx.as_mut(), &row)
+					.await
+					.map_err(reinhardt::core::exception::Error::from)?;
+				Ok(())
+			})
 		})
 		.await
 	}
@@ -821,39 +845,43 @@ impl Repository for NativeRepository {
 		let owner = owner.clone();
 		let intent_version = intent_version.to_owned();
 		let row = row.clone();
-		run_scoped(&self.pool, scope, async move |tx| {
-			let now = database_time(tx.as_mut()).await?;
-			let Some(conn) = lock_connection(tx.as_mut(), &owner, claim.connection).await? else {
-				return Err(crate::Error::Conflict("OAuth Connection missing".into()));
-			};
-			let Some(mut claim_row) = lock_claim_row(tx.as_mut(), &owner, claim.connection).await?
-			else {
-				return Err(crate::Error::Conflict("OAuth refresh claim lost".into()));
-			};
-			if conn.revision != claim.base_revision
-				|| claim_row.state != CLAIM_DISPATCHED
-				|| claim_row.generation != claim.generation
-				|| claim_row.owner_token != Some(claim.owner_token)
-				|| claim_row.base_revision != Some(claim.base_revision)
-				|| claim_row.intent_version.as_deref() != Some(intent_version.as_str())
-				|| !claim_row.lease_until.is_some_and(|until| until > now)
-			{
-				return Err(crate::Error::Conflict(
-					"OAuth refresh claim fenced out".into(),
-				));
-			}
-			save_refresh_fields(tx.as_mut(), &owner, &row).await?;
-			claim_row.state = CLAIM_IDLE.to_owned();
-			claim_row.owner_token = None;
-			claim_row.lease_until = None;
-			claim_row.base_revision = None;
-			claim_row.intent_version = None;
-			claim_row.updated_at = now;
-			ClaimRecord::objects()
-				.save_with_executor(tx.as_mut(), &claim_row)
-				.await
-				.map_err(reinhardt::core::exception::Error::from)?;
-			Ok(())
+		run_scoped(&self.pool, scope, move |tx| {
+			Box::pin(async move {
+				let now = database_time(tx.as_mut()).await?;
+				let Some(conn) = lock_connection(tx.as_mut(), &owner, claim.connection).await?
+				else {
+					return Err(crate::Error::Conflict("OAuth Connection missing".into()));
+				};
+				let Some(mut claim_row) =
+					lock_claim_row(tx.as_mut(), &owner, claim.connection).await?
+				else {
+					return Err(crate::Error::Conflict("OAuth refresh claim lost".into()));
+				};
+				if conn.revision != claim.base_revision
+					|| claim_row.state != CLAIM_DISPATCHED
+					|| claim_row.generation != claim.generation
+					|| claim_row.owner_token != Some(claim.owner_token)
+					|| claim_row.base_revision != Some(claim.base_revision)
+					|| claim_row.intent_version.as_deref() != Some(intent_version.as_str())
+					|| !claim_row.lease_until.is_some_and(|until| until > now)
+				{
+					return Err(crate::Error::Conflict(
+						"OAuth refresh claim fenced out".into(),
+					));
+				}
+				save_refresh_fields(tx.as_mut(), &owner, &row).await?;
+				claim_row.state = CLAIM_IDLE.to_owned();
+				claim_row.owner_token = None;
+				claim_row.lease_until = None;
+				claim_row.base_revision = None;
+				claim_row.intent_version = None;
+				claim_row.updated_at = now;
+				ClaimRecord::objects()
+					.save_with_executor(tx.as_mut(), &claim_row)
+					.await
+					.map_err(reinhardt::core::exception::Error::from)?;
+				Ok(())
+			})
 		})
 		.await
 	}
@@ -866,32 +894,35 @@ impl Repository for NativeRepository {
 		let scope = validate_owner(owner)?;
 		let owner = owner.clone();
 		let expected_intent = intent_version.map(str::to_owned);
-		run_scoped(&self.pool, scope, async move |tx| {
-			let Some(mut row) = lock_claim_row(tx.as_mut(), &owner, claim.connection).await? else {
-				return Ok(());
-			};
-			let expected_state = if expected_intent.is_some() {
-				CLAIM_DISPATCHED
-			} else {
-				CLAIM_CLAIMED
-			};
-			if row.state == expected_state
-				&& row.generation == claim.generation
-				&& row.owner_token == Some(claim.owner_token)
-				&& row.intent_version == expected_intent
-			{
-				row.state = CLAIM_IDLE.to_owned();
-				row.owner_token = None;
-				row.lease_until = None;
-				row.base_revision = None;
-				row.intent_version = None;
-				row.updated_at = database_time(tx.as_mut()).await?;
-				ClaimRecord::objects()
-					.save_with_executor(tx.as_mut(), &row)
-					.await
-					.map_err(reinhardt::core::exception::Error::from)?;
-			}
-			Ok(())
+		run_scoped(&self.pool, scope, move |tx| {
+			Box::pin(async move {
+				let Some(mut row) = lock_claim_row(tx.as_mut(), &owner, claim.connection).await?
+				else {
+					return Ok(());
+				};
+				let expected_state = if expected_intent.is_some() {
+					CLAIM_DISPATCHED
+				} else {
+					CLAIM_CLAIMED
+				};
+				if row.state == expected_state
+					&& row.generation == claim.generation
+					&& row.owner_token == Some(claim.owner_token)
+					&& row.intent_version == expected_intent
+				{
+					row.state = CLAIM_IDLE.to_owned();
+					row.owner_token = None;
+					row.lease_until = None;
+					row.base_revision = None;
+					row.intent_version = None;
+					row.updated_at = database_time(tx.as_mut()).await?;
+					ClaimRecord::objects()
+						.save_with_executor(tx.as_mut(), &row)
+						.await
+						.map_err(reinhardt::core::exception::Error::from)?;
+				}
+				Ok(())
+			})
 		})
 		.await
 	}
@@ -904,25 +935,28 @@ impl Repository for NativeRepository {
 		let scope = validate_owner(owner)?;
 		let owner = owner.clone();
 		let intent_version = intent_version.to_owned();
-		run_scoped(&self.pool, scope, async move |tx| {
-			let Some(mut row) = lock_claim_row(tx.as_mut(), &owner, claim.connection).await? else {
-				return Ok(());
-			};
-			if row.state == CLAIM_DISPATCHED
-				&& row.generation == claim.generation
-				&& row.owner_token == Some(claim.owner_token)
-				&& row.intent_version.as_deref() == Some(intent_version.as_str())
-			{
-				row.state = CLAIM_UNCERTAIN.to_owned();
-				row.owner_token = None;
-				row.lease_until = None;
-				row.updated_at = database_time(tx.as_mut()).await?;
-				ClaimRecord::objects()
-					.save_with_executor(tx.as_mut(), &row)
-					.await
-					.map_err(reinhardt::core::exception::Error::from)?;
-			}
-			Ok(())
+		run_scoped(&self.pool, scope, move |tx| {
+			Box::pin(async move {
+				let Some(mut row) = lock_claim_row(tx.as_mut(), &owner, claim.connection).await?
+				else {
+					return Ok(());
+				};
+				if row.state == CLAIM_DISPATCHED
+					&& row.generation == claim.generation
+					&& row.owner_token == Some(claim.owner_token)
+					&& row.intent_version.as_deref() == Some(intent_version.as_str())
+				{
+					row.state = CLAIM_UNCERTAIN.to_owned();
+					row.owner_token = None;
+					row.lease_until = None;
+					row.updated_at = database_time(tx.as_mut()).await?;
+					ClaimRecord::objects()
+						.save_with_executor(tx.as_mut(), &row)
+						.await
+						.map_err(reinhardt::core::exception::Error::from)?;
+				}
+				Ok(())
+			})
 		})
 		.await
 	}
@@ -936,40 +970,43 @@ impl Repository for NativeRepository {
 		let scope = validate_owner(owner)?;
 		let owner = owner.clone();
 		let updated = updated.cloned();
-		run_scoped(&self.pool, scope, async move |tx| {
-			// Match `acquire_refresh_claim` and `commit_refresh_fenced` lock order:
-			// lock the connection row before its claim row.
-			let existing = lock_connection(tx.as_mut(), &owner, connection_id).await?;
-			let Some(mut row) = lock_claim_row(tx.as_mut(), &owner, connection_id).await? else {
-				return Err(crate::Error::Conflict("OAuth refresh claim missing".into()));
-			};
-			if row.state != CLAIM_UNCERTAIN || row.generation != expected_generation {
-				return Err(crate::Error::Conflict(
-					"OAuth refresh claim changed while recovering".into(),
-				));
-			}
-			if let Some(conn) = updated {
-				// Never overwrite a connection modified (e.g. disconnected or
-				// reconnected) after the uncertain refresh began; clear the
-				// obsolete claim instead so the row is not wedged.
-				if existing
-					.as_ref()
-					.is_some_and(|current| Some(current.revision) == row.base_revision)
-				{
-					save_refresh_fields(tx.as_mut(), &owner, &conn).await?;
+		run_scoped(&self.pool, scope, move |tx| {
+			Box::pin(async move {
+				// Match `acquire_refresh_claim` and `commit_refresh_fenced` lock order:
+				// lock the connection row before its claim row.
+				let existing = lock_connection(tx.as_mut(), &owner, connection_id).await?;
+				let Some(mut row) = lock_claim_row(tx.as_mut(), &owner, connection_id).await?
+				else {
+					return Err(crate::Error::Conflict("OAuth refresh claim missing".into()));
+				};
+				if row.state != CLAIM_UNCERTAIN || row.generation != expected_generation {
+					return Err(crate::Error::Conflict(
+						"OAuth refresh claim changed while recovering".into(),
+					));
 				}
-			}
-			row.state = CLAIM_IDLE.to_owned();
-			row.owner_token = None;
-			row.lease_until = None;
-			row.base_revision = None;
-			row.intent_version = None;
-			row.updated_at = database_time(tx.as_mut()).await?;
-			ClaimRecord::objects()
-				.save_with_executor(tx.as_mut(), &row)
-				.await
-				.map_err(reinhardt::core::exception::Error::from)?;
-			Ok(())
+				if let Some(conn) = updated {
+					// Never overwrite a connection modified (e.g. disconnected or
+					// reconnected) after the uncertain refresh began; clear the
+					// obsolete claim instead so the row is not wedged.
+					if existing
+						.as_ref()
+						.is_some_and(|current| Some(current.revision) == row.base_revision)
+					{
+						save_refresh_fields(tx.as_mut(), &owner, &conn).await?;
+					}
+				}
+				row.state = CLAIM_IDLE.to_owned();
+				row.owner_token = None;
+				row.lease_until = None;
+				row.base_revision = None;
+				row.intent_version = None;
+				row.updated_at = database_time(tx.as_mut()).await?;
+				ClaimRecord::objects()
+					.save_with_executor(tx.as_mut(), &row)
+					.await
+					.map_err(reinhardt::core::exception::Error::from)?;
+				Ok(())
+			})
 		})
 		.await
 	}
@@ -979,22 +1016,24 @@ impl Repository for NativeRepository {
 		limit: usize,
 	) -> Result<Vec<OAuthConnection>> {
 		let scope = TenancyScope::Deployment(DeploymentScopeReason::CredentialReconcile);
-		let rows = run_scoped(&self.pool, scope, async move |tx| {
-			let mut query = Record::objects()
-				.filter(Record::field_state().eq("active"))
-				.order_by(&["id"])
-				.limit(limit.clamp(
-					1,
-					aidash_application::provider_credentials::RECONCILIATION_BATCH_SIZE,
-				));
-			if let Some(id) = after {
-				query = query.filter(Record::field_id().gt(id));
-			}
-			query
-				.all_with_executor(&mut **tx)
-				.await
-				.map_err(reinhardt::core::exception::Error::from)
-				.map_err(crate::Error::from)
+		let rows = run_scoped(&self.pool, scope, move |tx| {
+			Box::pin(async move {
+				let mut query = Record::objects()
+					.filter(Record::field_state().eq("active"))
+					.order_by(&["id"])
+					.limit(limit.clamp(
+						1,
+						aidash_application::provider_credentials::RECONCILIATION_BATCH_SIZE,
+					));
+				if let Some(id) = after {
+					query = query.filter(Record::field_id().gt(id));
+				}
+				query
+					.all_with_executor(&mut **tx)
+					.await
+					.map_err(reinhardt::core::exception::Error::from)
+					.map_err(crate::Error::from)
+			})
 		})
 		.await?;
 		rows.into_iter().map(contract).collect()
@@ -1002,33 +1041,35 @@ impl Repository for NativeRepository {
 	async fn owners(&self, tenant: &str) -> Result<Vec<Owner>> {
 		let tenant = tenant.to_owned();
 		let scope = TenancyScope::tenant(&tenant)?;
-		run_scoped(&self.pool, scope, async move |tx| {
-			let mut owners: Vec<_> = Record::objects()
-				.filter(Record::field_tenant().eq(tenant.as_str()))
-				.all_with_executor(&mut **tx)
-				.await
-				.map_err(reinhardt::core::exception::Error::from)?
-				.into_iter()
-				.map(|r| r.subject)
-				.collect();
-			owners.extend(
-				OAuthAuthorization::objects()
-					.filter(OAuthAuthorization::field_tenant().eq(tenant.as_str()))
+		run_scoped(&self.pool, scope, move |tx| {
+			Box::pin(async move {
+				let mut owners: Vec<_> = Record::objects()
+					.filter(Record::field_tenant().eq(tenant.as_str()))
 					.all_with_executor(&mut **tx)
 					.await
 					.map_err(reinhardt::core::exception::Error::from)?
 					.into_iter()
-					.map(|r| r.subject),
-			);
-			owners.sort();
-			owners.dedup();
-			Ok(owners
-				.into_iter()
-				.map(|subject| Owner {
-					tenant: tenant.clone(),
-					subject,
-				})
-				.collect())
+					.map(|r| r.subject)
+					.collect();
+				owners.extend(
+					OAuthAuthorization::objects()
+						.filter(OAuthAuthorization::field_tenant().eq(tenant.as_str()))
+						.all_with_executor(&mut **tx)
+						.await
+						.map_err(reinhardt::core::exception::Error::from)?
+						.into_iter()
+						.map(|r| r.subject),
+				);
+				owners.sort();
+				owners.dedup();
+				Ok(owners
+					.into_iter()
+					.map(|subject| Owner {
+						tenant: tenant.clone(),
+						subject,
+					})
+					.collect())
+			})
 		})
 		.await
 	}
@@ -1050,29 +1091,33 @@ impl Repository for NativeRepository {
 	async fn dynamic_clients(&self, tenant: &str) -> Result<Vec<DynamicClient>> {
 		let tenant = tenant.to_owned();
 		let scope = TenancyScope::tenant(&tenant)?;
-		run_scoped(&self.pool, scope, async move |tx| {
-			OAuthDynamicClient::objects()
-				.filter(OAuthDynamicClient::field_tenant().eq(tenant.as_str()))
-				.all_with_executor(&mut **tx)
-				.await
-				.map_err(reinhardt::core::exception::Error::from)
-				.map_err(crate::Error::from)
-				.map(|rows| rows.into_iter().map(dynamic).collect())
+		run_scoped(&self.pool, scope, move |tx| {
+			Box::pin(async move {
+				OAuthDynamicClient::objects()
+					.filter(OAuthDynamicClient::field_tenant().eq(tenant.as_str()))
+					.all_with_executor(&mut **tx)
+					.await
+					.map_err(reinhardt::core::exception::Error::from)
+					.map_err(crate::Error::from)
+					.map(|rows| rows.into_iter().map(dynamic).collect())
+			})
 		})
 		.await
 	}
 	async fn delete_dynamic_client(&self, tenant: &str, id: Uuid) -> Result<()> {
 		let tenant = tenant.to_owned();
 		let scope = TenancyScope::tenant(&tenant)?;
-		run_scoped(&self.pool, scope, async move |tx| {
-			let query = OAuthDynamicClient::objects()
-				.filter(OAuthDynamicClient::field_tenant().eq(tenant.as_str()))
-				.filter(OAuthDynamicClient::field_id().eq(id))
-				.delete_query()
-				.map_err(reinhardt::core::exception::Error::from)?;
-			let (sql, values) = query.build(PostgresQueryBuilder);
-			tx.execute(&sql, convert_values(values)).await?;
-			Ok(())
+		run_scoped(&self.pool, scope, move |tx| {
+			Box::pin(async move {
+				let query = OAuthDynamicClient::objects()
+					.filter(OAuthDynamicClient::field_tenant().eq(tenant.as_str()))
+					.filter(OAuthDynamicClient::field_id().eq(id))
+					.delete_query()
+					.map_err(reinhardt::core::exception::Error::from)?;
+				let (sql, values) = query.build(PostgresQueryBuilder);
+				tx.execute(&sql, convert_values(values)).await?;
+				Ok(())
+			})
 		})
 		.await
 	}
@@ -1191,15 +1236,17 @@ pub async fn answer_pending(
 	let scope = TenancyScope::tenant(&owner.tenant)?;
 	let owner_tenant = owner.tenant.clone();
 	let owner_subject = owner.subject.clone();
-	let grants = run_scoped(control, scope.clone(), async move |control_tx| {
-		AuthorizationExecution::objects()
-			.filter(AuthorizationExecution::field_tenant().eq(owner_tenant.as_str()))
-			.filter(AuthorizationExecution::field_root_subject().eq(owner_subject.as_str()))
-			.order_by(&["run_id"])
-			.all_with_executor(control_tx.as_mut())
-			.await
-			.map_err(reinhardt::core::exception::Error::from)
-			.map_err(crate::Error::from)
+	let grants = run_scoped(control, scope.clone(), move |control_tx| {
+		Box::pin(async move {
+			AuthorizationExecution::objects()
+				.filter(AuthorizationExecution::field_tenant().eq(owner_tenant.as_str()))
+				.filter(AuthorizationExecution::field_root_subject().eq(owner_subject.as_str()))
+				.order_by(&["run_id"])
+				.all_with_executor(control_tx.as_mut())
+				.await
+				.map_err(reinhardt::core::exception::Error::from)
+				.map_err(crate::Error::from)
+		})
 	})
 	.await?;
 	if grants.is_empty() {
@@ -1208,80 +1255,82 @@ pub async fn answer_pending(
 	let owner_tenant = owner.tenant.clone();
 	let owner_subject = owner.subject.clone();
 	let resource = resource.to_owned();
-	run_scoped(execution, scope, async move |tx| {
-		let run_ids: Vec<Uuid> = grants.iter().map(|grant| grant.run_id).collect();
-		let rows = crate::database::lock_order::query_all(
-			tx.as_mut(),
-			crate::database::lock_order::LockResource::HumanRequests,
-			run_ids
-				.iter()
-				.copied()
-				.map(crate::database::lock_order::LockKey::Uuid)
-				.collect(),
-			crate::database::lock_order::LockMode::Update,
-			None,
-			Query::select()
-				.columns(["id", "run_id", "prompt"].map(Alias::new))
-				.from(Alias::new("human_requests"))
-				.and_where(Expr::col("tenant").eq(Expr::value(owner_tenant.clone())))
-				.and_where(Expr::col("run_id").is_in(run_ids.into_iter().map(Expr::value)))
-				.and_where(Expr::col("kind").eq(Expr::value(
-					aidash_domain::oauth_connections::CONNECTION_REQUEST_KIND,
-				)))
-				.and_where(Expr::col("response").is_null())
-				.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
-				.to_owned(),
-			None,
-			Some("id"),
-		)
-		.await?;
-		for row in rows {
-			let row = row.into_inner();
-			let value = QueryRow::from_backend_row(row).data;
-			let payload: serde_json::Value =
-				serde_json::from_str(value["prompt"].as_str().unwrap_or_default())
-					.unwrap_or_default();
-			if payload["resource"].as_str() != Some(resource.as_str()) {
-				continue;
-			}
-			let id: Uuid = serde_json::from_value(value["id"].clone())?;
-			let run_id: Uuid = serde_json::from_value(value["run_id"].clone())?;
-			let run = crate::apps::execution::models::Run::read_in(tx.as_mut(), run_id, None)
-				.await?
-				.ok_or(crate::Error::Forbidden)?;
-			let expired = matches!(&run.state, aidash_domain::RunState::Waiting(wait) if matches!(wait.as_ref(),aidash_domain::WaitingState::Human {request_id, answer_by:Some(deadline),..} if *request_id == id && *deadline <= chrono::Utc::now()));
-			let response = serde_json::json!({"connected":!expired});
-			let (sql, values) = Query::update()
-				.table(Alias::new("human_requests"))
-				.value_expr(Alias::new("response"), Expr::value(response.clone()))
-				.value_expr(
-					Alias::new("answered_by"),
-					Expr::value(if expired {
-						"system".to_owned()
-					} else {
-						owner_subject.clone()
-					}),
-				)
-				.and_where(Expr::col("id").eq(Expr::value(id)))
-				.and_where(Expr::col("response").is_null())
-				.returning_all()
-				.build(PostgresQueryBuilder);
-			let answered = tx.fetch_one(&sql, convert_values(values)).await?;
-			let thread_id = grants
-				.iter()
-				.find(|grant| grant.run_id == run_id)
-				.map(|grant| grant.thread_id)
-				.ok_or(crate::Error::Forbidden)?;
-			crate::apps::execution::models::event_records::append_run(
+	run_scoped(execution, scope, move |tx| {
+		Box::pin(async move {
+			let run_ids: Vec<Uuid> = grants.iter().map(|grant| grant.run_id).collect();
+			let rows = crate::database::lock_order::query_all(
 				tx.as_mut(),
-				run_id,
-				Some(thread_id),
-				"human.answered",
-				QueryRow::from_backend_row(answered).data,
+				crate::database::lock_order::LockResource::HumanRequests,
+				run_ids
+					.iter()
+					.copied()
+					.map(crate::database::lock_order::LockKey::Uuid)
+					.collect(),
+				crate::database::lock_order::LockMode::Update,
+				None,
+				Query::select()
+					.columns(["id", "run_id", "prompt"].map(Alias::new))
+					.from(Alias::new("human_requests"))
+					.and_where(Expr::col("tenant").eq(Expr::value(owner_tenant.clone())))
+					.and_where(Expr::col("run_id").is_in(run_ids.into_iter().map(Expr::value)))
+					.and_where(Expr::col("kind").eq(Expr::value(
+						aidash_domain::oauth_connections::CONNECTION_REQUEST_KIND,
+					)))
+					.and_where(Expr::col("response").is_null())
+					.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
+					.to_owned(),
+				None,
+				Some("id"),
 			)
 			.await?;
-		}
-		Ok(())
+			for row in rows {
+				let row = row.into_inner();
+				let value = QueryRow::from_backend_row(row).data;
+				let payload: serde_json::Value =
+					serde_json::from_str(value["prompt"].as_str().unwrap_or_default())
+						.unwrap_or_default();
+				if payload["resource"].as_str() != Some(resource.as_str()) {
+					continue;
+				}
+				let id: Uuid = serde_json::from_value(value["id"].clone())?;
+				let run_id: Uuid = serde_json::from_value(value["run_id"].clone())?;
+				let run = crate::apps::execution::models::Run::read_in(tx.as_mut(), run_id, None)
+					.await?
+					.ok_or(crate::Error::Forbidden)?;
+				let expired = matches!(&run.state, aidash_domain::RunState::Waiting(wait) if matches!(wait.as_ref(),aidash_domain::WaitingState::Human {request_id, answer_by:Some(deadline),..} if *request_id == id && *deadline <= chrono::Utc::now()));
+				let response = serde_json::json!({"connected":!expired});
+				let (sql, values) = Query::update()
+					.table(Alias::new("human_requests"))
+					.value_expr(Alias::new("response"), Expr::value(response.clone()))
+					.value_expr(
+						Alias::new("answered_by"),
+						Expr::value(if expired {
+							"system".to_owned()
+						} else {
+							owner_subject.clone()
+						}),
+					)
+					.and_where(Expr::col("id").eq(Expr::value(id)))
+					.and_where(Expr::col("response").is_null())
+					.returning_all()
+					.build(PostgresQueryBuilder);
+				let answered = tx.fetch_one(&sql, convert_values(values)).await?;
+				let thread_id = grants
+					.iter()
+					.find(|grant| grant.run_id == run_id)
+					.map(|grant| grant.thread_id)
+					.ok_or(crate::Error::Forbidden)?;
+				crate::apps::execution::models::event_records::append_run(
+					tx.as_mut(),
+					run_id,
+					Some(thread_id),
+					"human.answered",
+					QueryRow::from_backend_row(answered).data,
+				)
+				.await?;
+			}
+			Ok(())
+		})
 	})
 	.await?;
 	Ok(())
@@ -1303,14 +1352,16 @@ impl aidash_application::ports::registry::DefinitionLookup for ToolLookup {
 		let id = id.to_owned();
 		let version = version.to_owned();
 		let scope = TenancyScope::tenant(&self.tenant)?;
-		run_scoped(&self.pool, scope, async move |tx| {
-			aidash_application::ports::registry::DefinitionLookup::definition(
-				&mut crate::apps::registry::repositories::NativeScope(&mut **tx),
-				&id,
-				&version,
-			)
-			.await
-			.map_err(crate::Error::from)
+		run_scoped(&self.pool, scope, move |tx| {
+			Box::pin(async move {
+				aidash_application::ports::registry::DefinitionLookup::definition(
+					&mut crate::apps::registry::repositories::NativeScope(&mut **tx),
+					&id,
+					&version,
+				)
+				.await
+				.map_err(crate::Error::from)
+			})
 		})
 		.await
 	}

@@ -27,7 +27,6 @@ pub struct UploadSpec {
 /// entry names the verified blob. Publishing the same upload again answers
 /// with its original publication after checking the same input and current grant.
 pub(super) async fn publish(
-	store: &Store,
 	access: &mut Access,
 	drive: &Drive,
 	grant: &Grant,

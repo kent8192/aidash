@@ -77,6 +77,7 @@ impl ForeignGenerationReceiver for NativeReceiver {
 		let federation = self.federation.clone();
 		let receiver = self.receiver.clone();
 		Box::pin(async move {
+			let runtime = federation.clone();
 			peer::with_mapped_access(
 				outside,
 				&federation,
@@ -86,7 +87,10 @@ impl ForeignGenerationReceiver for NativeReceiver {
 				true,
 				move |access, within| {
 					Box::pin(async move {
-						let mut scope = Scope { federation, access };
+						let mut scope = Scope {
+							federation: runtime,
+							access,
+						};
 						work(&mut scope, within).await.map_err(crate::Error::from)
 					})
 				},
