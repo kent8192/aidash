@@ -4,6 +4,7 @@ use crate::apps::execution::capabilities::{
 	serializers::contracts::Area as NativeArea,
 	services::{operations, service, sessions},
 };
+use crate::apps::execution::repositories::{external_agent_profiles, work_queue_signals};
 use crate::{
 	Result as NativeResult,
 	authorization::{access::Access, identity::SubjectIdentity},
@@ -13,7 +14,8 @@ use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_application::{
 	Result,
 	ports::capabilities::reconciliation::{
-		Loaded, OperationReconciliationRepository, OperationReconciliationScope,
+		ExternalAgentPermission, Loaded, OperationReconciliationRepository,
+		OperationReconciliationScope, PermissionVerdict, SignInEnd, SignInStart, SignInWait,
 	},
 };
 use aidash_domain::{
@@ -37,11 +39,27 @@ pub(crate) struct Repository<'a> {
 }
 struct Scope<'a> {
 	store: &'a Store,
-	access: Access,
+	access: &'a mut Access,
 	run: Option<Run>,
 	area: Option<NativeArea>,
 	external_agent_phase: Option<&'static str>,
-	external_agent_transition: Option<observations::Transition>,
+	external_agent_state: Option<String>,
+	external_agent_transition: &'a mut Option<observations::Transition>,
+	external_agent_wakes: external_agent_profiles::CardWakes,
+}
+impl Scope<'_> {
+	/// The account this Operation's person uses for `harness`.
+	fn external_agent_profile(
+		&self,
+		harness: aidash_domain::external_agent::Harness,
+	) -> Result<aidash_domain::external_agent::AcpProfileKey> {
+		aidash_domain::external_agent::AcpProfileKey::new(
+			self.access.identity.tenant.clone(),
+			self.access.identity.subject.clone(),
+			harness,
+		)
+		.map_err(Into::into)
+	}
 }
 fn domain(operation: &Operation) -> Snapshot {
 	Snapshot {
@@ -113,29 +131,66 @@ impl OperationReconciliationRepository for Repository<'_> {
 		.await;
 		result.map_err(Into::into)
 	}
-	async fn begin(
-		&self,
-		snapshot: &Snapshot,
-	) -> Result<Box<dyn OperationReconciliationScope + '_>> {
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut aidash_application::OutsideTx,
+		snapshot: &'o Snapshot,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn OperationReconciliationScope,
+					aidash_application::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
 		let identity = SubjectIdentity {
 			http_session: None,
 			credential_id: snapshot.credential_id,
 			tenant: snapshot.tenant.clone(),
 			subject: snapshot.principal.clone(),
 		};
-		let mut access = Access::begin(self.store, &identity).await?;
-		access.subjects = serde_json::from_value(snapshot.subjects.clone())?;
-		Ok(Box::new(Scope {
-			store: self.store,
-			access,
-			run: None,
-			area: None,
-			external_agent_phase: None,
-			external_agent_transition: None,
-		}))
+		let subjects_value = snapshot.subjects.clone();
+		let store = self.store;
+		let fut =
+			Access::scoped_boxed_mode(outside, store, &identity, false, move |access, _within| {
+				Box::pin(async move {
+					access.subjects =
+						serde_json::from_value(subjects_value).map_err(crate::Error::from)?;
+					let mut transition = None;
+					let mut scope = Scope {
+						store,
+						access,
+						run: None,
+						area: None,
+						external_agent_phase: None,
+						external_agent_state: None,
+						external_agent_transition: &mut transition,
+						external_agent_wakes: Default::default(),
+					};
+					work(&mut scope, std::marker::PhantomData)
+						.await
+						.map_err(crate::Error::from)?;
+					let wakes = scope.external_agent_wakes;
+					Ok((transition, wakes))
+				})
+			});
+		Box::pin(async move {
+			let (transition, wakes) = fut.await?;
+			wakes.deliver();
+			if let Some(transition) = transition {
+				transition.record();
+			}
+			Ok(())
+		})
 	}
-	async fn withdraw(&self, snapshot: &Snapshot) -> Result<()> {
+	async fn withdraw(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		snapshot: &Snapshot,
+	) -> Result<()> {
 		aidash_application::capabilities::withdrawal::withdraw(
+			outside,
 			&crate::bootstrap::operation_withdrawal_repository(
 				self.store,
 				aidash_application::tenancy::TenancyScope::tenant(&snapshot.tenant)?,
@@ -145,9 +200,174 @@ impl OperationReconciliationRepository for Repository<'_> {
 		)
 		.await
 	}
+	fn health_profile(
+		&self,
+	) -> Result<aidash_domain::capabilities::operations::runner::HealthProfile> {
+		crate::bootstrap::runner_health_profile(self.store).map_err(Into::into)
+	}
+	async fn read_external_material(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		snapshot: &Snapshot,
+		material: &aidash_application::external_agent::ResolvedMaterial,
+		offset: u64,
+	) -> Result<Vec<u8>> {
+		let identity = SubjectIdentity {
+			http_session: None,
+			credential_id: snapshot.credential_id,
+			tenant: snapshot.tenant.clone(),
+			subject: snapshot.principal.clone(),
+		};
+		let subjects: Vec<String> = serde_json::from_value(snapshot.subjects.clone())?;
+		let plan = Access::scoped(outside, self.store, &identity, async |access| {
+			access.subjects = subjects;
+			let mut check = access.rechecking(snapshot.run_id);
+			let run = check.run_for_continued_use(snapshot.run_id).await?;
+			crate::apps::execution::repositories::subnodes::require_writable(
+				check.tx.native_mut(),
+				run.thread_id,
+			)
+			.await?;
+			drop(check);
+			aidash_application::external_agent::prepare_material_part(
+				&mut crate::bootstrap::file_scope(Some(self.store), access, Some(&run)),
+				&run.metadata(),
+				material,
+				offset,
+			)
+			.await
+			.map_err(crate::Error::from)
+		})
+		.await?;
+		aidash_application::external_agent::finish_material_part(outside, plan).await
+	}
+	async fn retain_external_artifacts(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		snapshot: &Snapshot,
+		runner: &dyn aidash_application::ports::capabilities::runner::RunnerTransport,
+		job: Uuid,
+		files: &[aidash_application::external_agent::TransferFile],
+	) -> Result<Value> {
+		let identity = SubjectIdentity {
+			http_session: None,
+			credential_id: snapshot.credential_id,
+			tenant: snapshot.tenant.clone(),
+			subject: snapshot.principal.clone(),
+		};
+		let subjects: Vec<String> = serde_json::from_value(snapshot.subjects.clone())?;
+		let run_id = snapshot.run_id;
+		// The Run, its Subnode and the file write are checked in the transaction
+		// that asks for the Pod and again in the one that takes it.
+		let mut rounds = super::pods::Rounds::default();
+		let mut asked = None;
+		let pod = loop {
+			let attempt = Access::scoped(outside, self.store, &identity, async |access| {
+				access.subjects.clone_from(&subjects);
+				let mut check = access.rechecking(run_id);
+				let run = check.run_for_continued_use(run_id).await?;
+				crate::apps::execution::repositories::subnodes::require_writable(
+					check.tx.native_mut(),
+					run.thread_id,
+				)
+				.await?;
+				let area = sessions::for_run(&mut check, &run).await?;
+				drop(check);
+				sessions::authorize(access, &area, "file.write").await?;
+				let context = (run.task_id, run.thread_id, run.node.clone());
+				if asked.get_or_insert_with(|| context.clone()) != &context {
+					return Err(crate::Error::Conflict(
+						"SCRATCH_CONTEXT_CHANGED: the Run changed while the Task Pod was placed. Retain the artifacts again.".into(),
+					));
+				}
+				let tenant = access.identity.tenant.clone();
+				super::pods::require_app_writable_storage(self.store, &tenant, run.task_id).await?;
+				super::pods::tool_context(self.store, access, &run.metadata(), rounds.placed())
+					.await
+					.map_err(crate::Error::from)
+			})
+			.await;
+			if let std::ops::ControlFlow::Break(pod) =
+				rounds.settle(outside, self.store, attempt).await
+			{
+				break pod;
+			}
+		}?
+		.ok_or_else(|| aidash_application::Error::Conflict("Scratch Space is unavailable".into()))?;
+		// Fixed when the job was admitted, so an edit goes back where the file came from.
+		let materials: Option<Vec<aidash_application::external_agent::ResolvedMaterial>> =
+			serde_json::from_value(snapshot.input["materials"].clone())?;
+		super::external_agent_artifacts::retain(
+			outside,
+			runner,
+			&pod,
+			snapshot.run_id,
+			job,
+			self.store.capabilities.0.working_bytes,
+			files,
+			&materials.unwrap_or_default(),
+			snapshot.input["output_prefix"].as_str(),
+		)
+		.await
+	}
 }
 #[async_trait]
 impl OperationReconciliationScope for Scope<'_> {
+	fn external_agent_permission_wait_seconds(&self) -> Option<u64> {
+		Some(self.store.capabilities.0.approval_seconds)
+	}
+	async fn external_agent_permission(
+		&mut self,
+		request: ExternalAgentPermission,
+	) -> Result<PermissionVerdict> {
+		use aidash_application::capabilities::approvals::{
+			ToolCallApproval, ToolCallRequest, ToolCallTarget, tool_call,
+		};
+		let run = self.run.clone().ok_or_else(|| {
+			aidash_application::Error::Internal("reconciliation scope loaded".into())
+		})?;
+		let area = self.area.as_ref().map(|area| area.id);
+		// The approval is the ordinary Tool call approval of the person the Run's
+		// chain starts at, naming the External Agent as the tool and the mapped
+		// Aidash action as its operation, so their Approval Rules and mode, the
+		// Thread's approval prompt and the approval record all apply unchanged.
+		let key = format!("{}:{}", request.job, request.request);
+		let tool = ToolCallTarget::Registry(aidash_domain::registry::EntityRef {
+			id: format!("external_agent.{}", request.harness),
+			version: "acp".into(),
+		});
+		let call = aidash_domain::provider::ToolCall {
+			id: key.clone(),
+			name: "external_agent_permission".into(),
+			arguments: json!({
+				"harness": request.harness, "kind": request.kind, "title": request.title,
+				"locations": request.locations, "job": request.job,
+			}),
+		};
+		let mut scope = crate::bootstrap::approval_scope(Some(self.store), self.access);
+		scope.run = Some(Box::new(run.clone()));
+		let outcome = tool_call(
+			&mut scope,
+			&run.metadata(),
+			ToolCallRequest {
+				key,
+				tool,
+				operation: request.action.name().into(),
+				call,
+				area,
+				read_only: false,
+				host: None,
+				context_revision: None,
+				ask_person: !request.action.decidable_in_advance(),
+			},
+		)
+		.await?;
+		Ok(match outcome {
+			ToolCallApproval::Approved { .. } => PermissionVerdict::Allow,
+			ToolCallApproval::Pending { .. } => PermissionVerdict::Pending,
+			ToolCallApproval::Refused(_) => PermissionVerdict::Reject,
+		})
+	}
 	fn timeout_ceiling(&self, kind: &str) -> Option<u64> {
 		self.run
 			.as_ref()?
@@ -203,6 +423,7 @@ impl OperationReconciliationScope for Scope<'_> {
 		};
 		if result.operation.kind == aidash_domain::external_agent::TOOL {
 			self.external_agent_phase = Some(observations::phase(&result.operation));
+			self.external_agent_state = Some(result.operation.state.clone());
 		}
 		self.run = Some(run);
 		self.area = Some(area);
@@ -238,9 +459,37 @@ impl OperationReconciliationScope for Scope<'_> {
 			.await
 			.map_err(Into::into)
 	}
+	async fn external_agent_authorization_basis(
+		&mut self,
+	) -> Result<aidash_domain::external_agent::ExternalAgentAuthorizationBasis> {
+		Ok(self
+			.run
+			.as_ref()
+			.and_then(|run| run.context.external_agent_seat.as_ref())
+			.map_or(
+				aidash_domain::external_agent::ExternalAgentAuthorizationBasis::ToolDelegation,
+				|seat| seat.authorization.clone(),
+			))
+	}
+	async fn require_external_agent_seat(&mut self) -> Result<()> {
+		let run = self.run.as_ref().expect("reconciliation scope loaded");
+		crate::authorization::execution::conductor::teams::require_current_seat(self.access, run)
+			.await?;
+		if crate::apps::identity::repositories::execution::guard::use_block(
+			self.access,
+			&run.metadata(),
+			false,
+		)
+		.await?
+		.is_some()
+		{
+			return Err(aidash_application::Error::Forbidden);
+		}
+		Ok(())
+	}
 	async fn set_area(&mut self, state: &str) -> Result<()> {
 		super::set_area(
-			&mut self.access,
+			self.access,
 			self.area.as_ref().unwrap().id,
 			state,
 			self.area.as_ref().unwrap().epoch,
@@ -249,40 +498,57 @@ impl OperationReconciliationScope for Scope<'_> {
 		.map_err(Into::into)
 	}
 	async fn persist(&mut self, operation: &Snapshot) -> Result<()> {
-		super::persist(&mut self.access, &native(operation)).await?;
+		super::persist(self.access, &native(operation)).await?;
 		if let Some(previous) = self.external_agent_phase {
 			let current = observations::phase(operation);
 			if current != previous {
-				self.external_agent_transition =
+				*self.external_agent_transition =
 					Some(observations::Transition::new(operation, previous, current));
 			}
+			let was_settled = matches!(
+				self.external_agent_state.as_deref(),
+				Some("completed" | "failed" | "uncertain" | "cancelled")
+			);
+			if !was_settled
+				&& let Some(kind) =
+					work_queue_signals::AcpSignalKind::of(&operation.state, &operation.result)
+			{
+				let tenant = self.access.identity.tenant.clone();
+				work_queue_signals::record_acp_signal(
+					self.access.tx.as_mut(),
+					&tenant,
+					operation.run_id,
+					operation.id,
+					kind,
+					operation.result["retry_after_secs"]
+						.as_u64()
+						.map(std::time::Duration::from_secs),
+				)
+				.await?;
+			}
+			if !was_settled
+				&& operation.state == "completed"
+				&& let Ok(harness) =
+					serde_json::from_value(operation.input["job"]["harness"].clone())
+			{
+				let profile = self.external_agent_profile(harness)?;
+				let wakes = external_agent_profiles::account_answered(
+					self.store,
+					self.access.tx.as_mut(),
+					&profile,
+					operation.id,
+				)
+				.await?;
+				self.external_agent_wakes.extend(wakes);
+			}
+			self.external_agent_state = Some(operation.state.clone());
+			self.external_agent_phase = Some(current);
 		}
 		Ok(())
 	}
-	async fn health(&mut self, cancelling: bool, python: bool) -> Result<Value> {
-		if cancelling {
-			operations::remote(self.store, reqwest::Method::GET, "/v1/health", None).await
-		} else {
-			operations::verified_health(self.store, python).await
-		}
-		.map_err(Into::into)
-	}
-	async fn request(&mut self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
-		let mut body = body;
-		if method == "POST"
-			&& path == "/v1/operations"
-			&& let Some(input) = &mut body
-		{
-			input["usage_tenant"] = json!(self.access.identity.tenant);
-		}
-		use aidash_application::ports::capabilities::runner::RunnerTransport as _;
-		crate::bootstrap::operation_runner(self.store)?
-			.request(method, path, body.as_ref())
-			.await
-	}
 	async fn dispatch_files(&mut self, _operation: &Snapshot) -> Result<Vec<MountedFile>> {
 		let run = self.run.as_ref().expect("reconciliation scope loaded").id;
-		operations::request_files(&mut self.access, run)
+		operations::request_files(self.access, run)
 			.await
 			.map(|files| files.into_iter().map(Into::into).collect())
 			.map_err(Into::into)
@@ -293,51 +559,9 @@ impl OperationReconciliationScope for Scope<'_> {
 	async fn read_chunk(&mut self, file: &MountedFile, offset: u64) -> Result<Vec<u8>> {
 		self.store
 			.capabilities
-			.read_chunk(&mut self.access, &file.clone().into(), offset)
+			.read_chunk(self.access, &file.clone().into(), offset)
 			.await
 			.map_err(Into::into)
-	}
-	async fn read_external_material(
-		&mut self,
-		material: &aidash_application::external_agent::ResolvedMaterial,
-		offset: u64,
-	) -> Result<Vec<u8>> {
-		let run = self.run.as_ref().expect("reconciliation scope loaded");
-		aidash_application::external_agent::read_material_part(
-			&mut crate::bootstrap::file_scope(Some(self.store), &mut self.access, Some(run)),
-			&run.metadata(),
-			material,
-			offset,
-		)
-		.await
-	}
-	async fn retain_external_artifacts(
-		&mut self,
-		job: Uuid,
-		files: &[aidash_application::external_agent::TransferFile],
-	) -> Result<Value> {
-		let run = self.run.as_ref().expect("reconciliation scope loaded");
-		let area = self.area.as_ref().expect("reconciliation scope loaded");
-		sessions::authorize(&mut self.access, area, "file.write").await?;
-		let pod = crate::apps::execution::repositories::operations::pods::tool_context(
-			self.store,
-			&mut self.access,
-			&run.metadata(),
-		)
-		.await?
-		.ok_or_else(|| {
-			aidash_application::Error::Conflict("Scratch Space is unavailable".into())
-		})?;
-		let runner = crate::bootstrap::operation_runner(self.store)?;
-		super::external_agent_artifacts::retain(
-			&runner,
-			&pod,
-			run.id,
-			job,
-			self.store.capabilities.0.working_bytes,
-			files,
-		)
-		.await
 	}
 	async fn record_external_agent_history(
 		&mut self,
@@ -391,20 +615,99 @@ impl OperationReconciliationScope for Scope<'_> {
 				&format!("external-agent-login:{job}"),
 			)
 			.await?;
+		let profile = self.external_agent_profile(harness)?;
+		external_agent_profiles::sign_in_asked(self.access.tx.as_mut(), &profile, job, request.id)
+			.await?;
 		Ok(request.id)
 	}
-	async fn close_external_agent_sign_in(&mut self, request: Uuid, done: bool) -> Result<()> {
-		let tx = self.access.tx.as_mut();
-		use crate::apps::execution::models::HumanRequest as HumanRequestRecord;
-		if HumanRequestRecord::read_in(tx, request, false)
-			.await?
-			.is_some_and(|row| row.response.is_none())
-		{
-			self.store
-				.answer_in(tx, request, json!({"done": done}), "system")
-				.await?;
-		}
+	async fn external_agent_begin_sign_in(
+		&mut self,
+		job: Uuid,
+		harness: aidash_domain::external_agent::Harness,
+		observed_generation: u64,
+	) -> Result<SignInStart> {
+		let profile = self.external_agent_profile(harness)?;
+		external_agent_profiles::begin_sign_in(
+			self.store,
+			self.access.tx.as_mut(),
+			&profile,
+			job,
+			observed_generation,
+		)
+		.await
+		.map_err(Into::into)
+	}
+	async fn external_agent_sign_in_ended(
+		&mut self,
+		job: Uuid,
+		request: Option<Uuid>,
+		harness: aidash_domain::external_agent::Harness,
+		end: SignInEnd,
+	) -> Result<()> {
+		let profile = self.external_agent_profile(harness)?;
+		let wakes = external_agent_profiles::sign_in_ended(
+			self.store,
+			self.access.tx.as_mut(),
+			&profile,
+			job,
+			request,
+			end,
+		)
+		.await?;
+		self.external_agent_wakes.extend(wakes);
 		Ok(())
+	}
+	async fn external_agent_join_sign_in(
+		&mut self,
+		operation: Uuid,
+		harness: aidash_domain::external_agent::Harness,
+		observed_generation: u64,
+	) -> Result<()> {
+		let profile = self.external_agent_profile(harness)?;
+		let run = self.run.as_ref().expect("reconciliation scope loaded").id;
+		external_agent_profiles::open_or_join_sign_in(
+			self.access.tx.as_mut(),
+			&profile,
+			observed_generation,
+			external_agent_profiles::WaitSubscriptionTarget::seat(run, operation),
+		)
+		.await?;
+		Ok(())
+	}
+	async fn external_agent_await_sign_in(
+		&mut self,
+		operation: Uuid,
+		job: Uuid,
+		harness: aidash_domain::external_agent::Harness,
+		observed_generation: u64,
+	) -> Result<SignInWait> {
+		let profile = self.external_agent_profile(harness)?;
+		let run = self.run.as_ref().expect("reconciliation scope loaded").id;
+		external_agent_profiles::await_sign_in(
+			self.store,
+			self.access.tx.as_mut(),
+			&profile,
+			run,
+			operation,
+			job,
+			observed_generation,
+		)
+		.await
+		.map_err(Into::into)
+	}
+	async fn external_agent_leave_sign_in(&mut self, operation: Uuid) -> Result<()> {
+		let tenant = self.access.identity.tenant.clone();
+		external_agent_profiles::end_operation_wait(self.access.tx.as_mut(), &tenant, operation)
+			.await
+			.map_err(Into::into)
+	}
+	async fn external_agent_credential_generation(
+		&mut self,
+		harness: aidash_domain::external_agent::Harness,
+	) -> Result<u64> {
+		external_agent_profiles::credential_generation_for(self.access, harness)
+			.await
+			.map_err(Into::into)
 	}
 	async fn external_agent_sign_in_declined(&mut self, request: Uuid) -> Result<bool> {
 		let tx = self.access.tx.as_mut();
@@ -423,16 +726,37 @@ impl OperationReconciliationScope for Scope<'_> {
 	async fn external_agent_claude_gateway(
 		&mut self,
 		operation: Uuid,
-	) -> Result<Option<aidash_application::external_agent::ExternalAgentGateway>> {
+		pinned: Option<aidash_domain::external_agent::SecretOwnerScope>,
+	) -> Result<
+		Option<(
+			aidash_application::external_agent::ExternalAgentGateway,
+			aidash_domain::external_agent::SecretOwnerScope,
+		)>,
+	> {
 		use aidash_domain::external_agent::{
 			CLAUDE_API_KEY_SECRET, CLAUDE_API_ORIGIN, GATEWAY_HEADER, TOOL,
 		};
-		use secrecy::ExposeSecret as _;
 		let tenant = self.access.identity.tenant.clone();
 		let subject = self.access.identity.subject.clone();
-		let tenant_secrets = self.store.tenant_secrets.as_ref().ok_or_else(|| {
+		let unavailable = || {
 			aidash_application::Error::Invalid(aidash_domain::tenant_secrets::UNAVAILABLE.into())
-		})?;
+		};
+		let tenant_secrets = self.store.tenant_secrets.as_ref().ok_or_else(unavailable)?;
+		let owner = match pinned {
+			Some(owner) => owner,
+			None => {
+				external_agent_profiles::effective_api_key(
+					self.access.tx.as_mut(),
+					&tenant,
+					&subject,
+				)
+				.await?
+				.ok_or_else(unavailable)?
+				.owner
+			}
+		};
+		let (person, secret_owner) =
+			crate::apps::execution::repositories::egress::key_of(owner, &subject);
 		// Pre-validate that an active `anthropic_api_key` Tenant Secret permitting
 		// `https://api.anthropic.com` exists before spawning any Pod.
 		let call =
@@ -440,9 +764,9 @@ impl OperationReconciliationScope for Scope<'_> {
 		let _ = tenant_secrets
 			.call_secret_for(
 				&tenant,
-				Some(&subject),
+				person,
 				CLAUDE_API_KEY_SECRET,
-				aidash_domain::tool::SecretOwner::Any,
+				secret_owner,
 				CLAUDE_API_ORIGIN,
 				call,
 			)
@@ -450,25 +774,31 @@ impl OperationReconciliationScope for Scope<'_> {
 		let origin = crate::apps::execution::repositories::egress::external_agent_gateway_origin(
 			self.store, &tenant,
 		)?;
-		let key = crate::apps::execution::repositories::egress::runner_key(self.store)?;
 		let timeout = self
 			.timeout_ceiling(TOOL)
 			.unwrap_or(self.store.capabilities.0.maximum_seconds)
 			.clamp(1, 3600);
 		let exp = chrono::Utc::now().timestamp() + i64::try_from(timeout).unwrap_or(3600) + 120;
 		let token = crate::apps::execution::repositories::egress::mint_gateway_token(
-			key.expose_secret().as_bytes(),
+			&mut self.access.tx,
 			operation,
+			self.run
+				.as_ref()
+				.ok_or(aidash_application::Error::Forbidden)?
+				.id,
 			&tenant,
 			&subject,
+			owner,
 			exp,
-		)?;
-		Ok(Some(
+		)
+		.await?;
+		Ok(Some((
 			aidash_application::external_agent::ExternalAgentGateway {
 				base_url: format!("{origin}/v3/external-agent-gateway/{operation}"),
 				headers: [(GATEWAY_HEADER.to_owned(), token)].into(),
 			},
-		))
+			owner,
+		)))
 	}
 	async fn event(&mut self, data: Value) -> Result<()> {
 		self.store
@@ -482,17 +812,5 @@ impl OperationReconciliationScope for Scope<'_> {
 			.await
 			.map(|_| ())
 			.map_err(Into::into)
-	}
-	async fn finish(self: Box<Self>, result: Result<()>) -> Result<()> {
-		let Scope {
-			access,
-			external_agent_transition,
-			..
-		} = *self;
-		access.finish(result.map_err(Into::into)).await?;
-		if let Some(transition) = external_agent_transition {
-			transition.record();
-		}
-		Ok(())
 	}
 }

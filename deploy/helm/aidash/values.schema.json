@@ -13,6 +13,104 @@
     "sse"
   ],
   "properties": {
+    "workloadServiceAccountAnnotations": {
+      "type": "object",
+      "propertyNames": {
+        "enum": ["migration", "egress-gateway", "preview-gateway"]
+      },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": { "type": "string" }
+      }
+    },
+    "telemetry": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "otlpEndpoint": { "type": "string", "pattern": "^(https?://.+)?$" },
+        "traceSampleRatio": {
+          "anyOf": [
+            { "type": "number", "minimum": 0, "maximum": 1 },
+            { "const": "" }
+          ]
+        },
+        "metricExportIntervalMs": {
+          "anyOf": [{ "type": "integer", "minimum": 1 }, { "const": "" }]
+        }
+      }
+    },
+    "otelCollector": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "replicas": { "type": "integer", "minimum": 1 },
+        "image": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["repository", "tag", "digest"],
+          "properties": {
+            "repository": { "type": "string", "minLength": 1 },
+            "tag": { "type": "string", "minLength": 1 },
+            "digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+          }
+        },
+        "serviceAccount": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "annotations": {
+              "type": "object",
+              "additionalProperties": { "type": "string" }
+            }
+          }
+        },
+        "resourceDetectors": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "prometheusPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "metricsScrapeNamespaces": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "exporters": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "otlphttp": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "endpoint": { "type": "string" },
+                "headers": {
+                  "type": "object",
+                  "additionalProperties": { "type": "string" }
+                }
+              }
+            },
+            "googlecloud": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "project": { "type": "string" }
+              }
+            },
+            "prometheus": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "metricExpiration": { "type": "string", "minLength": 2 }
+              }
+            }
+          }
+        },
+        "resources": { "type": "object" }
+      }
+    },
     "executionAlerts": {
       "type": "object",
       "additionalProperties": false,
@@ -149,7 +247,22 @@
                   "minimum": 0,
                   "maximum": 65535
                 },
-                "gatewayOrigin": { "type": "string" }
+                "gatewayOrigin": { "type": "string" },
+                "snapshotStrategy": {
+                  "enum": ["serialized", "csi_clone", "snapshotter_pod"]
+                },
+                "snapshotHarnesses": {
+                  "type": "array",
+                  "uniqueItems": true,
+                  "items": {
+                    "enum": ["claude_code", "codex", "antigravity"]
+                  }
+                },
+                "snapshotWaitSeconds": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 3600
+                }
               }
             },
             "enabled": {
@@ -199,6 +312,7 @@
         },
         "guard": {
           "type": "object",
+          "description": "Runs aidash-node-guard watch from the trusted control image.",
           "properties": {
             "enabled": {
               "type": "boolean"
@@ -211,6 +325,7 @@
         },
         "installer": {
           "type": "object",
+          "description": "Runs aidash-node-guard gvisor-installer install from the trusted control image.",
           "properties": {
             "enabled": {
               "type": "boolean"
@@ -252,7 +367,7 @@
               "minimum": 1
             },
             "maximum_seconds": {
-              "description": "Operation time limit. The Runner's admission probe always requests 30 seconds (runner/control.py verify_isolation), and the node guard rejects Python cells above 600 seconds.",
+              "description": "Operation time limit. The Runner's admission probe always requests 30 seconds, and the node guard rejects Python cells above 600 seconds.",
               "type": "integer",
               "minimum": 30,
               "maximum": 600
@@ -446,15 +561,56 @@
       "properties": { "existingSecret": { "type": "string" } },
       "additionalProperties": false
     },
-    "server": { "$ref": "#/definitions/role" },
+    "server": {
+      "allOf": [
+        { "$ref": "#/definitions/role" },
+        {
+          "type": "object",
+          "required": ["spool"],
+          "properties": {
+            "spool": { "$ref": "#/definitions/spool" },
+            "resources": {
+              "type": "object",
+              "properties": {
+                "requests": { "$ref": "#/definitions/workerResources" },
+                "limits": { "$ref": "#/definitions/workerResources" }
+              }
+            }
+          }
+        }
+      ]
+    },
     "worker": {
       "allOf": [
         { "$ref": "#/definitions/role" },
         {
           "type": "object",
-          "required": ["slots"],
+          "required": ["slots", "spool"],
           "properties": {
-            "slots": { "type": "integer", "minimum": 1, "maximum": 64 }
+            "slots": { "type": "integer", "minimum": 1, "maximum": 64 },
+            "spool": { "$ref": "#/definitions/spool" },
+            "resources": {
+              "type": "object",
+              "properties": {
+                "requests": { "$ref": "#/definitions/workerResources" },
+                "limits": { "$ref": "#/definitions/workerResources" }
+              }
+            },
+            "metrics": false,
+            "autoscaling": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "minReplicas": { "type": "integer", "minimum": 1 },
+                "maxReplicas": { "type": "integer", "minimum": 1 },
+                "targetRunnableItemsPerPod": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "metricsPipelineManagedExternally": { "type": "boolean" }
+              }
+            }
           }
         }
       ]
@@ -519,6 +675,30 @@
     }
   },
   "definitions": {
+    "spool": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "path", "sizeLimit"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "path": {
+          "type": "string",
+          "pattern": "^(/[A-Za-z0-9_-][A-Za-z0-9_.-]*)+$"
+        },
+        "sizeLimit": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*(Ki|Mi|Gi|Ti)$"
+        },
+        "maxBytes": { "type": ["integer", "null"], "minimum": 1 }
+      }
+    },
+    "workerResources": {
+      "type": "object",
+      "required": ["ephemeral-storage"],
+      "properties": {
+        "ephemeral-storage": { "type": ["string", "integer"] }
+      }
+    },
     "image": {
       "type": "object",
       "required": ["repository", "tag", "pullPolicy"],
@@ -530,7 +710,7 @@
     },
     "role": {
       "type": "object",
-      "required": ["replicas", "resources"],
+      "required": ["replicas", "resources", "archiveSpool"],
       "properties": {
         "serviceAccount": {
           "type": "object",
@@ -545,6 +725,17 @@
         },
         "existingSecret": { "type": "string" },
         "replicas": { "type": "integer", "minimum": 0 },
+        "archiveSpool": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sizeLimit"],
+          "properties": {
+            "sizeLimit": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]*(Mi|Gi|Ti)$"
+            }
+          }
+        },
         "resources": { "type": "object", "required": ["requests", "limits"] }
       }
     }

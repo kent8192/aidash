@@ -21,8 +21,6 @@ pub mod provider_authorizations;
 
 pub mod management;
 
-pub mod graph;
-
 pub mod remote_execution;
 
 pub mod peer_execution;

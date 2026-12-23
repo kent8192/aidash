@@ -11,7 +11,6 @@ pub struct Config {
 	pub endpoint: String,
 	pub database_url: String,
 	pub nats_url: String,
-	pub api_token: String,
 	pub web_dir: String,
 	pub lease_seconds: i32,
 	pub tenancy: aidash_domain::identity::tenancy::TenancyRules,
@@ -67,6 +66,7 @@ pub struct ScratchOperatorPolicy {
 	pub docker_tenants: std::collections::BTreeSet<String>,
 	pub tenant_hosts: std::collections::BTreeMap<String, Vec<String>>,
 	pub tenant_images: std::collections::BTreeMap<String, Vec<String>>,
+	pub task_pods: aidash_domain::scratch::execution_pod::PodCapacityPolicy,
 }
 pub use crate::apps::identity::serializers::settings::{OidcConfig, SessionConfig};
 
@@ -172,6 +172,7 @@ impl Config {
 			.map_err(|_| Error::Invalid("the dashboard origin is not an HTTP(S) URL".into()))?;
 		let preview = settings.preview.configured(&dashboard_origin)?;
 		let node = &settings.deployment;
+		node.task_pods.validate()?;
 		let web_dir = settings.core.base_dir.join(&node.web_dir);
 		Ok(Self {
 			smtp: node.smtp.clone(),
@@ -197,12 +198,12 @@ impl Config {
 				docker_tenants: node.scratch_docker_tenants.iter().cloned().collect(),
 				tenant_hosts: node.scratch_tenant_hosts.clone(),
 				tenant_images: node.scratch_tenant_images.clone(),
+				task_pods: node.task_pods.clone(),
 			},
 			deployment: aidash_domain::nodes::DeploymentId::parse(&node.id)?,
 			endpoint: node.endpoint.clone(),
 			database_url: database.to_url(),
 			nats_url: node.nats_url.clone(),
-			api_token: node.api_token.clone(),
 			web_dir: web_dir.to_string_lossy().into_owned(),
 			lease_seconds: node.lease_seconds,
 			tenancy: settings.tenancy.rules(settings.deployment.offering),
@@ -258,8 +259,6 @@ pub fn secret(name: &str) -> Result<String> {
 	env::var(name)
 		.map_err(|_| Error::Invalid(format!("credential reference {name} is not configured")))
 }
-
-pub(crate) use aidash_domain::configuration::same_secret;
 
 pub use crate::apps::federation::peer::serializers::identity::{
 	DeploymentIdentity, DeploymentKeyIdentity,

@@ -1,6 +1,8 @@
 //! Bounded, read-only Kubernetes adapter with rotating service-account credentials.
+mod enrolment;
 use crate::{Error, Result};
 use aidash_application::ports::DeploymentObserver;
+use aidash_application::upstream::Service;
 use aidash_domain::deployment::{
 	Condition, Deployment, DeploymentEvent, DeploymentInventory, EventObservation, Pod,
 	ScopedObservation,
@@ -43,9 +45,15 @@ impl Kubernetes {
 				if self.settings.endpoint.starts_with("https://") {
 					let ca = tokio::fs::read(&self.settings.ca_file)
 						.await
-						.map_err(|error| Error::External(error.to_string()))?;
-					builder = builder.add_root_certificate(
-						reqwest::Certificate::from_pem(&ca).map_err(crate::http_error)?,
+						.map_err(|error| {
+							Error::upstream(
+								Service::Kubernetes,
+								"call Kubernetes API",
+								error.to_string(),
+							)
+						})?;
+					builder = builder.tls_certs_only(
+						reqwest::Certificate::from_pem_bundle(&ca).map_err(crate::http_error)?,
 					);
 				}
 				builder.build().map_err(crate::http_error)
@@ -105,12 +113,13 @@ impl Kubernetes {
 	}
 
 	async fn observe_with_token(&self, token: &str) -> Result<DeploymentInventory> {
+		// Production runs its disk-holding workloads as StatefulSets (ADR 0067).
+		// allow-same-task-mux: pure Kubernetes API reads that share one observation limit; no DB tx, provider, or Runner work
 		let (deployments, stateful_sets, pods, events) = tokio::try_join!(
 			self.list("apis/apps/v1", "deployments", token, true),
-			// Production runs its disk-holding workloads as StatefulSets (ADR 0067).
 			self.list("apis/apps/v1", "statefulsets", token, true),
 			self.list("api/v1", "pods", token, true),
-			self.list("api/v1", "events", token, false)
+			self.list("api/v1", "events", token, false),
 		)?;
 		Ok(inventory(
 			[deployments, stateful_sets].concat(),

@@ -52,17 +52,23 @@ async fn deployment_administrator(app: &EndpointFixture, path: &str, input: Valu
 		.strip_prefix("/api/authorization/")
 		.and_then(|rest| rest.strip_suffix("/catalog"))
 	{
-		let binding = aidash_server::authorization::Authorization {
-			pool: app.runtime.store.pool.clone(),
-		}
-		.set_catalog(
-			tenant,
-			&aidash_domain::nodes::NodeName::derived(tenant),
-			&serde_json::from_value(input["entry"].clone()).unwrap(),
-			input["expected_revision"].as_i64().unwrap(),
-			input["enabled"].as_bool().unwrap(),
-			"deployment_administrator",
-		)
+		let binding = aidash_server::database::run_owner(aidash_server::database::run_root(
+			async |outside| {
+				aidash_server::authorization::Authorization {
+					pool: app.runtime.store.pool.clone(),
+				}
+				.set_catalog(
+					outside,
+					tenant,
+					&aidash_domain::nodes::NodeName::derived(tenant),
+					&serde_json::from_value(input["entry"].clone()).unwrap(),
+					input["expected_revision"].as_i64().unwrap(),
+					input["enabled"].as_bool().unwrap(),
+					"deployment_administrator",
+				)
+				.await
+			},
+		))
 		.await
 		.unwrap();
 		return (200, serde_json::to_value(binding).unwrap());
@@ -254,7 +260,9 @@ async fn receiver_preflight_intersects_executor_and_mapping_without_admitting_a_
 	assert_eq!(deployment_administrator(app,"/api/authorization/acme/peer-mappings",json!({"node":receiving,"source_node":remote.node(&sender()),"source_subject":"bob","credential_id":credential,"enabled":true,"expected_revision":0})).await.0,200);
 	for rejected in [
 		issued["token"].as_str().unwrap(),
-		f.config.api_token.as_str(),
+		crate::endpoint::administrator_token(&f.store.pool)
+			.await
+			.as_str(),
 	] {
 		assert_eq!(
 			inspect(app, Bearer::Raw(rejected), "bob", input.clone())
@@ -274,9 +282,11 @@ async fn receiver_preflight_intersects_executor_and_mapping_without_admitting_a_
 	assert_eq!(
 		definitions.len(),
 		// Agent, model and HTTP Tool, plus the required thread Source and
-		// the default Built-in Memory provider (#852).
+		// the default Built-in Memory provider (#852), the default tools and
+		// the twelve built-in Skills (#1355).
 		5 + aidash_domain::registry::bindings::REQUIRED_TOOLS.len()
 			+ aidash_domain::registry::bindings::DEFAULT_TOOLS.len()
+			+ aidash_domain::registry::bindings::builtin_skills::IDS.len()
 	);
 	for definition in definitions {
 		let (id, version) = (

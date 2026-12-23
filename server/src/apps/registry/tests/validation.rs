@@ -297,16 +297,12 @@ async fn model_registration_reports_the_incompatible_setting_and_allows_a_correc
 			"must be at most 3600",
 		),
 		(
-			json!({"provider":"openrouter","provider_credential":"openrouter","wire_api":"responses","modalities":["text","audio"]}),
-			"does not accept audio input",
-		),
-		(
 			json!({"provider":"openrouter","provider_credential":"openrouter","model_id":"vendor/reasoner:nitro","endpoint":"https://openrouter.ai/api/v1"}),
 			"only :free is accepted",
 		),
 		(
 			json!({"estimate_diagnostics":{"calibrations":{"native":{"ratio_ppm":0,"samples":10}}}}),
-			"bounded implemented projection calibrations",
+			"estimate_diagnostics",
 		),
 		(
 			json!({"provider":"openrouter","provider_credential":"openrouter","provider_route":{"tag":"vendor/../route","source":"catalog","verified_at":"2020-01-01T00:00:00Z","expires_at":"2099-01-01T00:00:00Z"}}),
@@ -344,4 +340,67 @@ async fn model_registration_reports_the_incompatible_setting_and_allows_a_correc
 	assert_eq!(accepted["id"], model_entry["id"]);
 	assert_eq!(accepted["version"], model_entry["version"]);
 	assert_eq!(accepted["config"]["provider"], "openai_compatible");
+}
+
+#[rstest]
+#[tokio::test]
+async fn model_registration_validates_and_round_trips_compaction_threshold(
+	#[future] endpoint: EndpointFixture,
+	model_entry: Value,
+) {
+	let app = endpoint.await;
+	let registrar = crate::endpoint::tenant_subject(&app, "registrar").await;
+	for (suffix, context_window, threshold, expected_resolved) in [
+		("auto", 872_000, None, 400_000),
+		("max", 872_000, Some(json!("maximum")), 872_000),
+		("custom", 272_000, Some(json!(272_000)), 272_000),
+	] {
+		let mut entry = model_entry.clone();
+		let id = format!("compaction-{suffix}");
+		entry["id"] = json!(id);
+		entry["config"]["context_window"] = json!(context_window);
+		if let Some(threshold) = &threshold {
+			entry["config"]["compaction_threshold"] = threshold.clone();
+		}
+		let created = assert_json(
+			registrar
+				.post("/api/registry", &entry, "json")
+				.await
+				.unwrap(),
+			200,
+		);
+		let config: aidash_server::registry::ModelConfig =
+			serde_json::from_value(created["config"].clone()).unwrap();
+		assert_eq!(config.compaction_threshold(), expected_resolved);
+		crate::endpoint::approve(&app, "endpoint", &id, "1.0.0").await;
+		let stored = assert_json(
+			registrar
+				.get(&format!("/api/registry/{id}/1.0.0"))
+				.await
+				.unwrap(),
+			200,
+		);
+		assert_eq!(stored["config"], created["config"]);
+	}
+	// The Registry accepts JSON config and validates it against the model
+	// definition. Both wire and range errors here are registry rejections.
+	for invalid in [json!(0), json!(272_001), json!("automatic")] {
+		let mut entry = model_entry.clone();
+		entry["id"] = json!("compaction-invalid");
+		entry["config"]["context_window"] = json!(272_000);
+		entry["config"]["compaction_threshold"] = invalid;
+		let refused = assert_json(
+			registrar
+				.post("/api/registry", &entry, "json")
+				.await
+				.unwrap(),
+			400,
+		);
+		assert!(
+			refused["error"]
+				.as_str()
+				.is_some_and(|message| !message.is_empty()),
+			"{refused}"
+		);
+	}
 }

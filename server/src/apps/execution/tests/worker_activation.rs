@@ -67,9 +67,9 @@ impl Process {
 				f,
 				database.as_str(),
 				directory,
+				mode,
 				if mode == "server" { 0 } else { 2 },
 			))
-			.env("DATABASE_URL", database.as_str())
 			.env("AIDASH_DEPLOYMENT_ID", f.config.deployment.as_str())
 			.env("AIDASH_ENDPOINT", &f.config.endpoint)
 			.env(
@@ -80,8 +80,7 @@ impl Process {
 					.unwrap()[0]
 					.to_string(),
 			)
-			.env("AIDASH_API_TOKEN", &f.config.api_token)
-			.env("NATS_URL", &f.config.nats_url)
+
 			.env("AIDASH_ACTIVATION_NAMESPACE", schema)
 			.env("AIDASH_ACTIVATION_BOOTSTRAP", "false")
 			.env("AIDASH_WORKER_SLOTS", "2")
@@ -171,7 +170,7 @@ async fn admit_task(f: &Federation, token: &str, task: Uuid) {
 		.clone()
 		.post(format!("{}/api/tasks/{task}/claim", f.config.endpoint))
 		.bearer_auth(token)
-		.json(&json!({"revision":0,"agent":{"id":"research","version":"1.0.0"}}))
+		.json(&json!({"revision":0,"agent":{"id":"activation","version":"1.0.0"}}))
 		.send()
 		.await
 		.unwrap();
@@ -296,14 +295,24 @@ async fn activations(f: &Federation, id: Uuid) -> Value {
 	.unwrap()
 }
 async fn complete(f: &Federation, id: Uuid) {
+	// Avoid reconstructing the full immutable context on every 20 ms poll.
+	// Verify completion with the same domain read as the timeout diagnostic.
+	let query = Query::select()
+		.column(a("phase"))
+		.from(a("task_executions"))
+		.and_where(Expr::col(a("id")).eq(Expr::value(id)))
+		.to_string(PostgresQueryBuilder);
 	let start = Instant::now();
-
 	loop {
-		let run = f.store.run(&TEST_FIXTURE, id).await.unwrap();
-		if run.phase().as_str() == "COMPLETED" {
-			break;
-		}
-		if start.elapsed() >= Duration::from_secs(20) {
+		let phase: String = sqlx::query_scalar(&query)
+			.fetch_one(f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+		if phase == "COMPLETED" || start.elapsed() >= Duration::from_secs(20) {
+			let run = f.store.run(&TEST_FIXTURE, id).await.unwrap();
+			if run.phase().as_str() == "COMPLETED" {
+				break;
+			}
 			panic!(
 				"did not complete: {run:?}; activations: {}",
 				activations(f, id).await
@@ -366,6 +375,62 @@ async fn separate_process_notifications_and_negative_control(
 	first.stop();
 	drop(first);
 
+	// Exercise the two-slot batch before accumulating the 100 completed
+	// sample Runs. All six admissions still contend for the same Worker.
+	// A suspended replica cannot hoard prefetched work. The other replica must
+	// drain a batch larger than its two execution slots through notifications.
+	let mut busy = /* Act: launch/relaunch tests worker lifecycle and negative controls. */ Process::start(&f, &url, &schema, "worker", &directory, (21, true), binary.clone());
+	let mut available = /* Act: launch/relaunch tests worker lifecycle and negative controls. */ Process::start(&f, &url, &schema, "worker", &directory, (22, true), binary.clone());
+	busy.ready().await;
+	available.ready().await;
+	assert!(
+		std::process::Command::new("kill")
+			.args(["-STOP", &busy.child.id().to_string()])
+			.status()
+			.unwrap()
+			.success()
+	);
+	let batch_recovery = count(&f, "claim_source = 'recovery'").await;
+	let mut batch = Vec::new();
+	for _ in 0..6 {
+		batch.push(admit(&f, &token, fresh_task(&f, &token).await).await);
+	}
+	for id in &batch {
+		complete(&f, *id).await;
+	}
+	for id in &batch {
+		let owners: Vec<i64> = sqlx::query_scalar(
+			&Query::select()
+				.column(a("worker_pid"))
+				.from(a("run_activations"))
+				.and_where(Expr::col(a("run_id")).eq(Expr::value(*id)))
+				.and_where(Expr::col(a("claimed_at")).is_not_null())
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+		assert!(!owners.is_empty());
+		assert!(
+			owners
+				.iter()
+				.all(|pid| *pid == i64::from(available.child.id()))
+		);
+	}
+	assert_eq!(count(&f, "claim_source = 'recovery'").await, batch_recovery);
+	let busy_pid = busy.child.id();
+	let available_pid = available.child.id();
+	assert!(
+		std::process::Command::new("kill")
+			.args(["-CONT", &busy_pid.to_string()])
+			.status()
+			.unwrap()
+			.success()
+	);
+	busy.stop();
+	available.stop();
+	drop((busy, available));
+
 	let mut samples = Vec::new();
 	let mut pids = Vec::new();
 	// Stop starting samples after 30s, leaving time for an in-flight sample
@@ -383,32 +448,7 @@ async fn separate_process_notifications_and_negative_control(
 		while samples.len() < 100 && window_start.elapsed() < Duration::from_secs(30) {
 			// Keep the activation workload constant: historical thread
 			// observation growth is a different performance dimension.
-			let thread: Value = f
-				.client
-				.clone()
-				.post(format!("{}/api/threads", f.config.endpoint))
-				.bearer_auth(&token)
-				.json(&json!({"title":"Activation sample"}))
-				.send()
-				.await
-				.unwrap()
-				.error_for_status()
-				.unwrap()
-				.json()
-				.await
-				.unwrap();
-			let thread = thread["id"].as_str().unwrap();
-			let response = f
-				.client
-				.clone()
-				.post(format!("{}/api/threads/{thread}/tasks", f.config.endpoint))
-				.bearer_auth(&token)
-				.json(&json!({"title":"Activation sample","description":"Complete"}))
-				.send()
-				.await
-				.unwrap();
-			let task: Value = response.error_for_status().unwrap().json().await.unwrap();
-			let task = Uuid::parse_str(task["id"].as_str().unwrap()).unwrap();
+			let task = fresh_task(&f, &token).await;
 			let start = Instant::now();
 			let (admission, (first_claim, observed_at, wake)) = tokio::join!(
 				async {
@@ -447,56 +487,6 @@ async fn separate_process_notifications_and_negative_control(
 		two.stop();
 		window += 1;
 	}
-	// A suspended replica cannot hoard prefetched work. The other replica must
-	// drain a batch larger than its two execution slots through notifications.
-	let mut busy = /* Act: launch/relaunch tests worker lifecycle and negative controls. */ Process::start(&f, &url, &schema, "worker", &directory, (21, true), binary.clone());
-	let mut available = /* Act: launch/relaunch tests worker lifecycle and negative controls. */ Process::start(&f, &url, &schema, "worker", &directory, (22, true), binary.clone());
-	busy.ready().await;
-	available.ready().await;
-	assert!(
-		std::process::Command::new("kill")
-			.args(["-STOP", &busy.child.id().to_string()])
-			.status()
-			.unwrap()
-			.success()
-	);
-	let mut batch = Vec::new();
-	for _ in 0..6 {
-		batch.push(admit(&f, &token, fresh_task(&f, &token).await).await);
-	}
-	for id in &batch {
-		complete(&f, *id).await;
-	}
-	for id in &batch {
-		let owners: Vec<i64> = sqlx::query_scalar(
-			&Query::select()
-				.column(a("worker_pid"))
-				.from(a("run_activations"))
-				.and_where(Expr::col(a("run_id")).eq(Expr::value(*id)))
-				.and_where(Expr::col(a("claimed_at")).is_not_null())
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_all(f.store.pool.fixture_driver())
-		.await
-		.unwrap();
-		assert!(!owners.is_empty());
-		assert!(
-			owners
-				.iter()
-				.all(|pid| *pid == i64::from(available.child.id()))
-		);
-	}
-	let busy_pid = busy.child.id();
-	let available_pid = available.child.id();
-	assert!(
-		std::process::Command::new("kill")
-			.args(["-CONT", &busy_pid.to_string()])
-			.status()
-			.unwrap()
-			.success()
-	);
-	busy.stop();
-	available.stop();
 	let (p95, max) = sample_percentiles(&samples, "upper_bound_ms");
 	let (admission_p95, admission_max) = sample_percentiles(&samples, "admission_ms");
 	let (wake_p95, wake_max) = sample_percentiles(&samples, "wake_upper_bound_ms");
@@ -567,17 +557,10 @@ async fn fresh_task(f: &Federation, token: &str) -> Uuid {
 		f,
 		token,
 		"/api/threads",
-		json!({"title":"Isolated activation"}),
+		json!({"title":"Isolated activation","request":"Complete","target_kind":"node","target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
 	)
 	.await;
-	let task = post_json(
-		f,
-		token,
-		&format!("/api/threads/{}/tasks", thread["id"].as_str().unwrap()),
-		json!({"title":"Fixture","description":"Complete"}),
-	)
-	.await;
-	Uuid::parse_str(task["id"].as_str().unwrap()).unwrap()
+	serde_json::from_value(thread["task"]["id"].clone()).unwrap()
 }
 async fn wait_count(f: &Federation, predicate: &str, minimum: i64) {
 	let start = Instant::now();
@@ -603,19 +586,24 @@ async fn atomic_deadlines_duplicates_quarantine_and_input_during_active_owner(
 	prepared: PreparedActivationFuture,
 	#[future(awt)]
 	#[from(initial_process)]
-	#[with(prepared.clone(), "serve", 0, true, false)]
-	combined: Process,
+	#[with(prepared.clone(), "server", 0, true, true)]
+	server: Process,
 	#[future(awt)]
 	#[from(initial_process)]
 	#[with(prepared.clone(), "worker", 0, true, false)]
 	worker: Process,
+	#[future(awt)]
+	#[from(initial_process)]
+	#[with(prepared.clone(), "worker", 1, true, false)]
+	peer: Process,
 ) {
+	let mut peer = peer;
 	let DeadlineState {
 		calls,
 		blocked,
 		permits,
 	} = _state;
-	let mut combined = combined;
+	let mut server = server;
 	let mut worker = worker;
 
 	let prepared = prepared.await;
@@ -626,8 +614,7 @@ async fn atomic_deadlines_duplicates_quarantine_and_input_during_active_owner(
 	let broker = prepared.broker.clone();
 	let provider = prepared.provider.clone();
 
-	combined.ready().await;
-	worker.ready().await;
+	tokio::join!(worker.ready(), peer.ready());
 	let pause = directory.join("pause-consumers");
 	std::fs::write(&pause, b"pause").unwrap();
 	tokio::time::sleep(Duration::from_millis(150)).await;
@@ -668,8 +655,15 @@ async fn atomic_deadlines_duplicates_quarantine_and_input_during_active_owner(
 			.as_str(),
 		"ACTIVE"
 	);
-	// Rollback preserved both state and scheduling; a committed future wait
-	// now has an independent deadline and must not be claimed early.
+	// Start the timer with the original notification already published and
+	// consumers still paused. Otherwise broker startup races the deferral.
+	wait_count(
+		&f,
+		&format!("run_id = '{run}' AND published_at IS NOT NULL"),
+		1,
+	)
+	.await;
+	let wake_at = chrono::Utc::now() + chrono::Duration::seconds(3);
 	sqlx::query(
 		&Query::update()
 			.table(a("task_executions"))
@@ -679,7 +673,7 @@ async fn atomic_deadlines_duplicates_quarantine_and_input_during_active_owner(
 				a("pending"),
 				Expr::value(common::pending(aidash_server::domain::RunState::Waiting(
 					Box::new(aidash_server::domain::WaitingState::Timer {
-						wake_at: chrono::Utc::now() + chrono::Duration::seconds(3),
+						wake_at,
 						resume: aidash_server::domain::ResumeState::Ready(Default::default()),
 					}),
 				))),
@@ -700,8 +694,28 @@ async fn atomic_deadlines_duplicates_quarantine_and_input_during_active_owner(
 			.lease_owner
 			.is_none()
 	);
-	assert!(count(&f, "state = 'deferred' AND due_at > CURRENT_TIMESTAMP").await > 0);
+	assert!(
+		count(
+			&f,
+			&format!("run_id = '{run}' AND state = 'deferred' AND due_at > CURRENT_TIMESTAMP")
+		)
+		.await > 0
+	);
 	complete(&f, run).await;
+	let first_claim: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+		&Query::select()
+			.column(a("claimed_at"))
+			.from(a("run_activations"))
+			.and_where(Expr::col(a("run_id")).eq(Expr::value(run)))
+			.and_where(Expr::col(a("claimed_at")).is_not_null())
+			.order_by(a("claimed_at"), reinhardt::query::Order::Asc)
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert!(first_claim.timestamp_micros() >= wake_at.timestamp_micros());
 	assert_eq!(count(&f, "claim_source = 'recovery'").await, 0);
 	let before = calls.load(Ordering::SeqCst);
 	let row: (Uuid, i64) = sqlx::query_as(
@@ -835,10 +849,12 @@ async fn atomic_deadlines_duplicates_quarantine_and_input_during_active_owner(
 		"stale first response must be re-inferred"
 	);
 	assert_eq!(count(&f, "claim_source = 'recovery'").await, 0);
-	std::fs::write(directory.join("result.json"),serde_json::to_vec_pretty(&json!({"result":"passed","combined_pid":combined.child.id(),"worker_pid":worker.child.id(),"atomic_rollback":true,"deadline_without_recovery":true,"database_duplicate_disposition":true,"quarantine_cases":4,"input_while_owned":true,"provider_calls":calls.load(Ordering::SeqCst)})).unwrap()).unwrap();
-	combined.stop();
+	std::fs::write(directory.join("result.json"),serde_json::to_vec_pretty(&json!({"result":"passed","server_pid":server.child.id(),"worker_pid":worker.child.id(),"peer_pid":peer.child.id(),"atomic_rollback":true,"deadline_without_recovery":true,"database_duplicate_disposition":true,"quarantine_cases":4,"input_while_owned":true,"provider_calls":calls.load(Ordering::SeqCst)})).unwrap()).unwrap();
+	server.stop();
 	worker.stop();
-	drop(combined);
+	peer.stop();
+	drop(peer);
+	drop(server);
 	drop(worker);
 	drop(provider);
 	broker
@@ -849,28 +865,26 @@ async fn atomic_deadlines_duplicates_quarantine_and_input_during_active_owner(
 	cleanup(f, &url, &schema).await;
 }
 
+// rstest injects each fixture as an argument.
+#[allow(clippy::too_many_arguments)]
 #[rstest::rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn broker_absence_reconnect_and_empty_storage_preserve_accepted_work(
-	#[from(activation_runtime)] _runtime: common::RuntimeFuture,
-
 	#[from(upstream_fixtures::hits)] calls: Arc<AtomicUsize>,
-	#[from(broker_absence_reconnect_and_empty_storage_preserve_accepted_work_router)]
-	#[with(calls.clone())]
-	_router: Arc<Router>,
-
-	#[from(nats_outage_proxy)]
-	#[with(_runtime.clone())]
-	_proxy: NatsOutageFuture,
 	#[from(activation_binary)] binary: Arc<ActivationBinary>,
-	#[from(prepared_activation)]
-	#[with("outage", _runtime.clone(), _router.clone(), Some(_proxy.clone()))]
+	#[from(outage_activation)]
+	#[with(calls.clone())]
 	prepared: PreparedActivationFuture,
 	#[future(awt)]
 	#[from(initial_process)]
-	#[with(prepared.clone(), "serve", 0, false, false)]
+	#[with(prepared.clone(), "server", 0, false, false)]
+	server: Process,
+	#[future(awt)]
+	#[from(initial_process)]
+	#[with(prepared.clone(), "worker", 0, false, false)]
 	process: Process,
 ) {
+	let mut server = server;
 	let mut process = process;
 
 	let prepared = prepared.await;
@@ -894,6 +908,7 @@ async fn broker_absence_reconnect_and_empty_storage_preserve_accepted_work(
 		{
 			break;
 		}
+		assert!(server.child.try_wait().unwrap().is_none());
 		assert!(process.child.try_wait().unwrap().is_none());
 		assert!(start.elapsed() < Duration::from_secs(60));
 		tokio::time::sleep(Duration::from_millis(25)).await;
@@ -903,7 +918,7 @@ async fn broker_absence_reconnect_and_empty_storage_preserve_accepted_work(
 	assert!(count(&f, "claim_source = 'recovery'").await > 0);
 	assert_eq!(count(&f, "claim_source = 'notification'").await, 0);
 	online.send_replace(true);
-	process.ready().await;
+	tokio::join!(server.ready(), process.ready());
 	let second = admit(&f, &token, fresh_task(&f, &token).await).await;
 	complete(&f, second).await;
 	assert!(count(&f, "claim_source = 'notification'").await > 0);
@@ -985,7 +1000,7 @@ async fn broker_absence_reconnect_and_empty_storage_preserve_accepted_work(
 	// and retention expiry converge through durable publication alone.
 	process.stop();
 	drop(process);
-	let mut process = /* Act: launch/relaunch tests worker lifecycle and negative controls. */ Process::start(&f, &url, &schema, "serve", &directory, (1, true), binary.clone());
+	let mut process = /* Act: launch/relaunch tests worker lifecycle and negative controls. */ Process::start(&f, &url, &schema, "worker", &directory, (1, true), binary.clone());
 	process.ready().await;
 	std::fs::write(&pause, b"pause").unwrap();
 	tokio::time::sleep(Duration::from_millis(150)).await;
@@ -1116,9 +1131,11 @@ async fn broker_absence_reconnect_and_empty_storage_preserve_accepted_work(
 	);
 	assert!(count(&f, &format!("run_id = '{fifth}' AND publication_epoch > 0")).await > 0);
 	assert_eq!(calls.load(Ordering::SeqCst), 6);
-	std::fs::write(directory.join("result.json"),serde_json::to_vec_pretty(&json!({"result":"passed","combined_pid":process.child.id(),"broker_absent_at_startup":true,"reconnected":true,"stream_deleted_and_recreated":true,"capacity_refusal_kept_consumer_draining":true,"expired_notification_republished_without_recovery":true,"provider_calls":calls.load(Ordering::SeqCst)})).unwrap()).unwrap();
+	std::fs::write(directory.join("result.json"),serde_json::to_vec_pretty(&json!({"result":"passed","server_pid":server.child.id(),"worker_pid":process.child.id(),"broker_absent_at_startup":true,"reconnected":true,"stream_deleted_and_recreated":true,"capacity_refusal_kept_consumer_draining":true,"expired_notification_republished_without_recovery":true,"provider_calls":calls.load(Ordering::SeqCst)})).unwrap()).unwrap();
 	process.stop();
 	drop(process);
+	server.stop();
+	drop(server);
 	prepared._proxy.as_ref().unwrap().task.abort();
 	drop(provider);
 	restored
@@ -1191,7 +1208,12 @@ async fn killed_after_ack_recovers_only_after_real_lease_expiry(
 	wait_count(&f, "state = 'claimed'", 1).await;
 	let leased = f.store.run(&TEST_FIXTURE, id).await.unwrap();
 	let owner = leased.lease_owner.unwrap();
-	let lease_until = leased.lease_until.unwrap();
+	let lease_until: chrono::DateTime<chrono::Utc> =
+		sqlx::query_scalar("SELECT until FROM run_leases WHERE run_id = $1")
+			.bind(id)
+			.fetch_one(f.store.pool.fixture_driver())
+			.await
+			.unwrap();
 	let stream = broker
 		.context
 		.get_stream(&broker.stream_name)
@@ -1279,16 +1301,82 @@ async fn killed_after_ack_recovers_only_after_real_lease_expiry(
 	cleanup(f, &url, &schema).await;
 }
 
-struct NatsContainer(String);
-impl Drop for NatsContainer {
-	fn drop(&mut self) {
-		let _ = std::process::Command::new("docker")
-			.args(["rm", "--force", &self.0])
-			.stdout(std::process::Stdio::null())
-			.stderr(std::process::Stdio::null())
-			.status();
-	}
+#[rstest::fixture]
+async fn remapped_broker() -> CertifiedNats {
+	// When no DNS SAN matches, NATS can still authenticate by subject DN.
+	CertifiedNats::start(
+		json!({
+			"port":4222, "jetstream":{"store_dir":"/tmp/jetstream"},
+			"authorization":{"users":[{"user":"CN=server"}]}
+		}),
+		false,
+	)
+	.await
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn event_bus_rejects_an_authenticated_non_dns_mapping(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+	#[future(awt)] remapped_broker: CertifiedNats,
+) {
+	let runtime = runtime.await;
+	let (mut f, url, schema) = runtime.parts();
+	f.config.nats_url = remapped_broker.url("server");
+	assert_eq!(remapped_broker.reported_server_user().await, "CN=server");
+	let result = tokio::time::timeout(
+		Duration::from_secs(10),
+		aidash_server::bus::EventBus::run(f.clone()),
+	)
+	.await
+	.expect("the event bus must stop on the wrong authenticated user");
+	assert!(matches!(result, Err(aidash_server::Error::Invalid(_))));
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn event_bus_retries_a_dropped_connection_and_starts_consuming(
+	#[from(activation_runtime)] runtime: common::RuntimeFuture,
+	#[from(nats_outage_proxy)]
+	#[with(runtime.clone())]
+	proxy: NatsOutageFuture,
+) {
+	let runtime = runtime.await;
+	let (mut f, url, schema) = runtime.parts();
+	let proxy = proxy.await;
+	let client = aidash_integrations::nats::connection::connect(&f.config.nats_url)
+		.await
+		.unwrap();
+	let context = async_nats::jetstream::new(client);
+	// Each runtime shares the fixture broker. Observe only this deployment's consumer.
+	let node = Uuid::new_v4().simple();
+	f.config.deployment =
+		aidash_domain::nodes::DeploymentId::parse(&format!("aidash://{node}")).unwrap();
+	f.config.nats_url.clone_from(&proxy.endpoint);
+	let stream_name = format!("AIDASH_{node}");
+	let recovered = async {
+		proxy.dropped.notified().await;
+		proxy.online.send_replace(true);
+		loop {
+			if let Ok(stream) = context.get_stream(&stream_name).await
+				&& let Ok(info) = stream.consumer_info("execution").await
+				&& info.num_waiting > 0
+			{
+				return info;
+			}
+			tokio::time::sleep(Duration::from_millis(50)).await;
+		}
+	};
+	let info = tokio::select! {
+		result = aidash_server::bus::EventBus::run(f.clone()) => panic!("outage stopped event bus: {result:?}"),
+		outcome = tokio::time::timeout(Duration::from_secs(20), recovered) => outcome.expect("consumer after broker recovery"),
+	};
+	assert_eq!(info.config.filter_subject, format!("aidash.{node}.events"));
+	context.delete_stream(&stream_name).await.unwrap();
+	cleanup(f, &url, &schema).await;
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn scoped_credentials_deny_server_pull_and_validate_without_resetting_consumer(
@@ -1296,6 +1384,21 @@ async fn scoped_credentials_deny_server_pull_and_validate_without_resetting_cons
 ) {
 	use futures_util::StreamExt;
 	let fixture = scoped_nats.await;
+	for identity in [
+		"worker-cell-b",
+		"activity",
+		"memory-recovery",
+		"egress-gateway",
+		"preview-gateway",
+	] {
+		let url = fixture._container.url(identity);
+		assert!(
+			aidash_integrations::nats::connection::connect(&url)
+				.await
+				.is_err(),
+			"{identity} mapped to a NATS user"
+		);
+	}
 	let nats_operator = fixture.nats_operator.clone();
 	let operator_url = fixture.operator_url.clone();
 	let server_url = fixture.server_url.clone();
@@ -1464,7 +1567,16 @@ async fn startup_reconciliation_drains_all_batches(
 		.unwrap();
 	let runtime = aidash_server::activation::Runtime::new(f.clone(), settings, false);
 	let (stop, stopping) = tokio::sync::watch::channel(false);
-	let task = tokio::spawn(runtime.run(stopping));
+	let slot = f.store.run_drains.service_slot("activation");
+	let task = tokio::spawn(aidash_server::database::run_owner(
+		aidash_server::database::run_root(async move |outside| {
+			aidash_application::task_group::run_under_drain_slot(outside, &slot, move |child| {
+				Box::pin(runtime.run(child, stopping))
+			})
+			.await
+			.unwrap_or(Ok(()))
+		}),
+	));
 	let outcome = tokio::time::timeout(Duration::from_secs(5), async {
 		while count(&f, "reason = 'reconcile'").await < 257 {
 			tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1655,7 +1767,7 @@ async fn child_runtime(
 			endpoint: "http://127.0.0.1:8080".into(),
 			database_url: database,
 			nats_url: "nats://127.0.0.1:1".into(),
-			api_token: "fixture".into(),
+
 			web_dir: "web/dist".into(),
 			lease_seconds: 30,
 			tenancy: aidash_domain::identity::tenancy::TenancyRules::of(
@@ -1748,6 +1860,7 @@ struct NatsOutageProxy {
 	_environment: Arc<TestEnvironment>,
 	endpoint: String,
 	online: tokio::sync::watch::Sender<bool>,
+	dropped: Arc<tokio::sync::Notify>,
 	task: tokio::task::JoinHandle<()>,
 }
 impl Drop for NatsOutageProxy {
@@ -1782,15 +1895,22 @@ fn nats_outage_proxy(
 		let nats = reqwest::Url::parse(&environment.nats_url).unwrap();
 		let upstream = format!("{}:{}", nats.host_str().unwrap(), nats.port().unwrap());
 		let listener = nats_proxy_listener.await;
-		let endpoint = format!("nats://{}", listener.local_addr().unwrap());
+		let mut endpoint = nats.clone();
+		endpoint
+			.set_port(Some(listener.local_addr().unwrap().port()))
+			.unwrap();
+		let endpoint = endpoint.to_string();
 		let online = broker_online;
 		let mut status = online.subscribe();
+		let dropped = Arc::new(tokio::sync::Notify::new());
+		let report_drop = dropped.clone();
 		let proxy = tokio::spawn(async move {
 			// Aborting the fixture task drops this JoinSet and cancels every live bridge.
 			let mut connections = tokio::task::JoinSet::new();
 			loop {
 				let (mut client, _) = listener.accept().await.unwrap();
 				if !*status.borrow_and_update() {
+					report_drop.notify_one();
 					continue;
 				}
 				let upstream = upstream.clone();
@@ -1808,6 +1928,7 @@ fn nats_outage_proxy(
 			_environment: environment,
 			endpoint,
 			online,
+			dropped,
 			task: proxy,
 		})
 	}
@@ -1893,6 +2014,23 @@ fn process_serial() -> futures_util::future::BoxFuture<'static, tokio::sync::Mut
 	PROCESS_TESTS.lock().boxed()
 }
 #[rstest::fixture]
+fn outage_activation(
+	#[from(upstream_fixtures::hits)] _calls: Arc<AtomicUsize>,
+	#[from(activation_runtime)] _runtime: common::RuntimeFuture,
+	#[from(broker_absence_reconnect_and_empty_storage_preserve_accepted_work_router)]
+	#[with(_calls.clone())]
+	_router: Arc<Router>,
+	#[from(nats_outage_proxy)]
+	#[with(_runtime.clone())]
+	_proxy: NatsOutageFuture,
+	#[from(prepared_activation)]
+	#[with("outage", _runtime.clone(), _router.clone(), Some(_proxy.clone()))]
+	prepared: PreparedActivationFuture,
+) -> PreparedActivationFuture {
+	prepared
+}
+
+#[rstest::fixture]
 fn prepared_activation(
 	#[default("main")] label: &str,
 	#[from(activation_runtime)] runtime: common::RuntimeFuture,
@@ -1921,11 +2059,31 @@ fn prepared_activation(
 		let application = application.await.application;
 		let provider = provider.await;
 		let directory = directory.await;
-		let (_, token, task) = if label == "ordering" || label == "area" {
-			common::bootstrap_with_area(&runtime.federation, &application, &provider.url).await
-		} else {
-			bootstrap(&runtime.federation, &application, &provider.url).await
-		};
+		let (_, token, task) = common::bootstrap_unassigned(
+			&runtime.federation,
+			&application,
+			&provider.url,
+			false,
+			label == "ordering" || label == "area",
+		)
+		.await;
+		// Keep the measured workload fixed as release Skills and default tools
+		// grow. These process scenarios only request a model reply or task_wait.
+		let f = &runtime.federation;
+		let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+		let mut agent = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+		agent.id = "activation".into();
+		agent.binding_normalization = None;
+		agent.config["bindings"] = json!([]);
+		agent.config["remove_default"] = json!(
+			aidash_domain::registry::bindings::DEFAULT_TOOLS
+				.iter()
+				.copied()
+				.filter(|name| *name != "task_wait")
+				.collect::<Vec<_>>()
+		);
+		f.registry.register(&tenant, agent.clone()).await.unwrap();
+		common::approve_agent(f, "acme", &agent).await;
 		let settings = Settings {
 			namespace: runtime.schema.clone(),
 			..Default::default()
@@ -1983,22 +2141,16 @@ fn initial_command(
 	async move {
 		let prepared = prepared_activation.await;
 		let f = &prepared.runtime.federation;
-		let url = prepared.runtime.url.as_str();
 		let schema = prepared.runtime.schema.as_str();
 		let directory = prepared.directory.path.as_path();
 		let mode = mode.as_str();
 
-		let mut database = reqwest::Url::parse(url).unwrap();
-		database
-			.query_pairs_mut()
-			.append_pair("options", &format!("-c application_name={schema}"));
 		let log = directory.join(format!("{mode}-{ordinal}.log"));
 		let file = std::fs::File::create(&log).unwrap();
 		let executable = &binary.executable;
 		let mut cmd = std::process::Command::new(executable);
 		cmd.args([mode])
 			.envs(environment.await)
-			.env("DATABASE_URL", database.as_str())
 			.env("AIDASH_DEPLOYMENT_ID", f.config.deployment.as_str())
 			.env("AIDASH_ENDPOINT", &f.config.endpoint)
 			.env(
@@ -2009,8 +2161,7 @@ fn initial_command(
 					.unwrap()[0]
 					.to_string(),
 			)
-			.env("AIDASH_API_TOKEN", &f.config.api_token)
-			.env("NATS_URL", &f.config.nats_url)
+
 			.env("AIDASH_ACTIVATION_NAMESPACE", schema)
 			.env("AIDASH_ACTIVATION_BOOTSTRAP", "false")
 			.env("AIDASH_WORKER_SLOTS", "2")
@@ -2101,7 +2252,7 @@ struct ScopedNats {
 	next: String,
 	directory: PathBuf,
 	_directory: tempfile::TempDir,
-	_container: NatsContainer,
+	_container: CertifiedNats,
 	_serial: tokio::sync::MutexGuard<'static, ()>,
 }
 #[rstest::fixture]
@@ -2124,66 +2275,17 @@ async fn scoped_nats(
 	let node = "aidash://permissions";
 	let (stream, subject) = Broker::names(node, &settings);
 	let next = format!("$JS.API.CONSUMER.MSG.NEXT.{stream}.workers-v1");
-	// Public local-only fixture credentials. Permissions are scoped to one exact
-	// activation stream; no wildcard crosses Node scopes or grants provisioning.
-	let config = format!(
-		r#"
-port: 4222
-jetstream {{ store_dir: "/tmp/jetstream" }}
-authorization {{ users: [
- {{ user: "operator", password: "fixture-operator" }},
- {{ user: "server", password: "fixture-server", permissions: {{
-   publish: {{ allow: ["{subject}","$JS.API.STREAM.INFO.{stream}"] }}, subscribe: {{allow:["_INBOX.>"]}}
- }} }},
- {{ user: "worker", password: "fixture-worker", permissions: {{
-   publish: {{ allow: ["{subject}","$JS.API.STREAM.INFO.{stream}","$JS.API.CONSUMER.INFO.{stream}.workers-v1","{next}","$JS.ACK.{stream}.workers-v1.>"] }}, subscribe: {{allow:["_INBOX.>"]}}
- }} }}
-] }}
-"#
-	);
-	let path = directory.join("nats.conf");
-	std::fs::write(&path, config).unwrap();
-	let output = std::process::Command::new("docker")
-		.args([
-			"run",
-			"--detach",
-			"--rm",
-			"--name",
-			&name,
-			"--publish",
-			"127.0.0.1::4222",
-			"--volume",
-			&format!("{}:/etc/nats/auth.conf:ro", path.display()),
-			"nats:2.12-alpine",
-			"--config",
-			"/etc/nats/auth.conf",
-		])
-		.output()
-		.unwrap();
-	assert!(output.status.success(), "start scoped NATS fixture");
-	let _container = NatsContainer(name.clone());
-	let port = std::process::Command::new("docker")
-		.args(["port", &name, "4222/tcp"])
-		.output()
-		.unwrap();
-	let address = String::from_utf8(port.stdout).unwrap().trim().to_owned();
-	let operator_url = format!("nats://operator:fixture-operator@{address}");
-	let server_url = format!("nats://server:fixture-server@{address}");
-	let worker_url = format!("nats://worker:fixture-worker@{address}");
+	let container = CertifiedNats::for_cell(node, &settings.namespace).await;
+	let operator_url = container.url("migration");
+	let server_url = container.url("server");
+	let worker_url = container.url("worker");
 	let start = Instant::now();
 	let nats_operator = loop {
 		if let Ok(broker) = Broker::provision(&operator_url, node, &settings).await {
 			break broker;
 		}
 		if start.elapsed() >= Duration::from_secs(10) {
-			let logs = std::process::Command::new("docker")
-				.args(["logs", &name])
-				.output()
-				.unwrap();
-			panic!(
-				"scoped NATS setup failed: {}",
-				String::from_utf8_lossy(&logs.stderr)
-			);
+			panic!("scoped NATS did not provision the activation stream");
 		}
 		tokio::time::sleep(Duration::from_millis(50)).await;
 	};
@@ -2199,7 +2301,7 @@ authorization {{ users: [
 		next,
 		directory,
 		_directory: temp_dir,
-		_container,
+		_container: container,
 		_serial: serial,
 	}
 }
@@ -2213,6 +2315,7 @@ fn initial_environment(
 ) -> InitialEnvironmentFuture {
 	use futures_util::FutureExt;
 	let worker_count = if mode == "server" { 0 } else { 2 };
+	let mode = mode.to_owned();
 	async move {
 		let prepared = prepared_activation.await;
 		let f = &prepared.runtime.federation;
@@ -2221,51 +2324,13 @@ fn initial_environment(
 			"options",
 			&format!("-c application_name={}", prepared.runtime.schema),
 		);
-		let database_url = database.as_str();
-		let directory = prepared.directory.path.as_path();
-
-		let mut settings = settings_for(database_url);
-		let database = reqwest::Url::parse(database_url).unwrap();
-		settings
-			.core
-			.databases
-			.get_mut("default")
-			.unwrap()
-			.options
-			.extend(
-				database
-					.query_pairs()
-					.map(|(key, value)| (key.to_string(), value.to_string())),
-			);
-		settings.deployment.id = f.config.deployment.to_string();
-		settings.deployment.endpoint = f.config.endpoint.clone();
-		settings.deployment.api_token = f.config.api_token.clone();
-		settings.deployment.nats_url = f.config.nats_url.clone();
-		settings.deployment.web_dir = f.config.web_dir.clone();
-		settings.deployment.background_enabled = true;
-		settings.deployment.worker_count = worker_count;
-		settings.dashboard.oidc = f.config.oidc.clone();
-		// A child process must reach the same Keyless fixtures (ADR 0036).
-		settings.keyless_endpoints.permitted_private_origins = f.store.keyless.permitted_origins();
-		settings.deployment.hosted_model_origins = f.store.keyless.hosted_origins();
-		let destination = directory.join(format!("settings-{}", Uuid::new_v4()));
-		std::fs::create_dir_all(&destination).unwrap();
-		std::fs::write(destination.join("base.toml"), process_settings(&settings)).unwrap();
-		let listen = reqwest::Url::parse(&f.config.endpoint)
-			.unwrap()
-			.socket_addrs(|| None)
-			.unwrap();
-		assert_eq!(listen.len(), 1, "fixture must advertise one local listener");
-		vec![
-			// Multi-process fixtures need bounded executors even on high-core hosts.
-			("TOKIO_WORKER_THREADS", "2".into()),
-			(
-				"REINHARDT_SETTINGS_DIR",
-				destination.to_string_lossy().into_owned(),
-			),
-			("REINHARDT_ENV", "container".into()),
-			("AIDASH_LISTEN", listen[0].to_string()),
-		]
+		native_process_environment(
+			f,
+			database.as_str(),
+			&prepared.directory.path,
+			&mode,
+			worker_count,
+		)
 	}
 	.boxed()
 }

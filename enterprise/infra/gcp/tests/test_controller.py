@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import backup
 import controller
 from cloud import Terraform as NativeTerraform, operation_budget
-from kubefake import PROJECT, FakeCluster
+from kubefake import PROJECT, WORKLOAD_ROOT, FakeCluster
 from policy import IMAGE_KINDS, Refused, transition
 
 
@@ -53,6 +53,7 @@ def descriptor(identity, broker=True, kid="version-1"):
 def seal(identity):
     return [
         ("admission", identity, "close"),
+        ("prepare_observation", identity), ("activity", identity),
         ("scale", identity, "server", 0),
         ("scale", identity, "worker", 0),
         ("observe", identity),
@@ -168,8 +169,9 @@ class CloudFixture:
             key: dict(
                 namespace="aidash-" + key,
                 hostname=f"{key}.aidash.run",
-                runtime_secret=key,
+                runtime_secret=key, workload_root=WORKLOAD_ROOT,
                 server_service_account=f"{key}-server@{PROJECT}.iam.gserviceaccount.com",
+                egress_service_account=f"{key}-egress@{PROJECT}.iam.gserviceaccount.com",
                 worker_service_account=f"{key}-worker@{PROJECT}.iam.gserviceaccount.com",
                 provider_credentials=None,
                 memory_recovery={"required": key == "production" or self.managed[key].get("recovery_protected", False), "history_bucket": key + "-history",
@@ -413,8 +415,22 @@ class ReconcileTests(ReconcileFixture, unittest.TestCase):
             applies.append((deepcopy(managed["test"]), len(self.calls)))
             apply(managed, **kwargs)
 
-        with patch.object(self.cloud, "apply", side_effect=recorded_apply):
+        created = []
+        create = self.kube.create
+        def record_job(manifest):
+            if manifest["kind"] == "Job":
+                created.append(manifest)
+            create(manifest)
+        with patch.object(self.cloud, "apply", side_effect=recorded_apply), patch.object(self.kube, "create", record_job):
             self.reconcile()
+        issuer, migration = created
+        self.assertEqual(issuer["metadata"]["name"], controller.kube.BOOTSTRAP_ISSUER)
+        self.assertEqual(issuer["spec"]["activeDeadlineSeconds"], 3600)
+        pod = issuer["spec"]["template"]["spec"]
+        self.assertEqual(pod["serviceAccountName"], "app-aidash-server")
+        self.assertEqual(pod["containers"][0]["args"], ["serve", "--issuer-only"])
+        self.assertEqual(migration["spec"]["template"]["spec"]["serviceAccountName"], "app-aidash-migration")
+        self.assertIsNone(self.kube.get("job", controller.kube.BOOTSTRAP_ISSUER, "aidash-test"))
         entry = self.store.state["environments"]["test"]
         self.assertEqual(entry["status"], "ready")
         events = [call for call in self.calls if call[0] in {"helm", "migrate", "admission"} or call[:3] == ("scale", "test", "server")]
@@ -439,10 +455,11 @@ class ReconcileTests(ReconcileFixture, unittest.TestCase):
         runtime = self.kube.secret("aidash-test", "app-runtime")
         tokens = self.kube.secret("aidash-test", "aidash-identity")
         # Servers log in as the role row-level security binds, never as the superuser.
-        self.assertEqual(runtime["DATABASE_URL"], f"postgres://aidash_server:{tokens['server']}@env-environment-postgres:5432/aidash_a")
+        self.assertNotIn("DATABASE_URL", runtime)
         self.assertEqual(runtime["AIDASH_OIDC_PUBLIC_ORIGIN"], "https://test.aidash.run")
-        self.assertNotIn(tokens["database"], json.dumps(list(self.kube.releases.values())))
-        self.assertEqual(self.kube.secret("aidash-test", "env-postgres")["POSTGRES_PASSWORD"], tokens["database"])
+        self.assertEqual(set(tokens), {"framework"})
+        self.assertEqual(app["workloadCertificates"]["kmsVersion"], WORKLOAD_ROOT["kms_version"])
+        self.assertIsNone(self.kube.get("secret", "env-postgres", "aidash-test"))
         # Retained identity is generated once and never regenerated.
         self.request(action="resume", sha="b" * 40)
         self.reconcile()
@@ -665,7 +682,7 @@ class ReconcileTests(ReconcileFixture, unittest.TestCase):
                     expected += seal("test") + [("apply", "all")] + unseal("develop") + unseal("test")
                 else:
                     # The expired seal cannot even start its own restore command.
-                    expected += seal("test")[:4] + unseal("develop")
+                    expected += seal("test")[:-1] + unseal("develop")
                 self.assertEqual(self.calls, expected)
                 self.assertEqual(self.cloud.brokers, brokers)
                 self.assertFalse(self.store.locked)
@@ -1728,7 +1745,7 @@ class ReconcileTests(ReconcileFixture, unittest.TestCase):
         # A Runner at zero or crash-looping reports `activity unavailable` forever.
         self.busy = True
         with patch.object(controller.time, "time", return_value=10000 + 3600), \
-                patch.object(controller.kube, "observe", side_effect=AssertionError("must not observe")):
+                patch.object(controller.kube, "drain_and_observe", side_effect=AssertionError("must not observe")):
             self.reconcile()
         self.assertFalse(self.cloud.managed["test"]["running"])
 

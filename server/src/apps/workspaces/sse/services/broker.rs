@@ -1,7 +1,40 @@
 use super::*;
 use futures_util::StreamExt;
 
+#[derive(Debug, PartialEq, Eq)]
+enum SubscriptionEnd {
+	Shutdown,
+	Rotate,
+	Fault,
+}
+
 impl Service {
+	async fn listen(
+		&self,
+		node: &str,
+		mut messages: impl futures_util::Stream<Item = async_nats::Message> + Unpin,
+		mut failed: watch::Receiver<bool>,
+		stopping: &mut watch::Receiver<bool>,
+		local_stopping: &mut watch::Receiver<bool>,
+	) -> SubscriptionEnd {
+		let retire =
+			tokio::time::sleep(aidash_integrations::nats::connection::connection_lifetime());
+		tokio::pin!(retire);
+		loop {
+			tokio::select! {
+				biased;
+				_ = crate::lifecycle::stopped(stopping) => return SubscriptionEnd::Shutdown,
+				_ = crate::lifecycle::stopped(local_stopping) => return SubscriptionEnd::Shutdown,
+				_ = failed.changed() => return SubscriptionEnd::Fault,
+				_ = &mut retire => return SubscriptionEnd::Rotate,
+				message = messages.next() => {
+					let Some(message) = message else { return SubscriptionEnd::Fault; };
+					self.hint(&message.payload, node);
+				}
+			}
+		}
+	}
+
 	pub fn shutdown(&self) {
 		self.inner.stopping.send_replace(true);
 	}
@@ -25,14 +58,13 @@ impl Service {
 			if *stopping.borrow() || *local_stopping.borrow() {
 				break;
 			}
-			let (fault, mut failed) = watch::channel(false);
+			let (fault, failed) = watch::channel(false);
 			let connect = async {
-				let options = async_nats::ConnectOptions::new()
+				let client = aidash_integrations::nats::connection::connect_with(url, |options| options
 					.connection_timeout(Duration::from_secs(5))
 					.subscription_capacity(256)
 					// Recreate and flush the subscription after every disconnect;
 					// a client Connected callback alone cannot prove readiness.
-					.max_reconnects(0)
 					.event_callback(move |event| {
 						let fault = fault.clone();
 						async move {
@@ -40,22 +72,23 @@ impl Service {
 								fault.send_replace(true);
 							}
 						}
-					});
-				let (address, options) =
-					crate::bus::connection_options(url, options).map_err(|_| ())?;
-				let client = options.connect(address).await.map_err(|_| ())?;
+					}))
+					.await
+					.map_err(|_| ())?;
 				let messages = client.subscribe(subject.clone()).await.map_err(|_| ())?;
 				client.flush().await.map_err(|_| ())?;
 				Ok::<_, ()>((client, messages))
 			};
+			// allow-same-task-mux: pure NATS subscriber connect racing shutdown watches; no DB tx, provider, or Runner work
 			let connected = tokio::select! {
 				biased;
 				_ = crate::lifecycle::stopped(&mut stopping) => break,
 				_ = crate::lifecycle::stopped(&mut local_stopping) => break,
 				result = tokio::time::timeout(Duration::from_secs(5), connect) => result,
 			};
-			if let Ok(Ok((_client, mut messages))) = connected
-				&& !*failed.borrow()
+			let healthy = !*failed.borrow();
+			let end = if let Ok(Ok((_client, messages))) = connected
+				&& healthy
 			{
 				self.inner.counts.ready.store(true, Ordering::Relaxed);
 				metrics::gauge!("aidash_sse_subscriber_ready").set(1.0);
@@ -65,22 +98,11 @@ impl Service {
 					"SSE notification subscription ready; reconciling connected streams"
 				);
 				delay = Duration::from_millis(250);
-				loop {
-					if *failed.borrow() || *stopping.borrow() || *local_stopping.borrow() {
-						break;
-					}
-					tokio::select! {
-						biased;
-						_ = crate::lifecycle::stopped(&mut stopping) => break,
-						_ = crate::lifecycle::stopped(&mut local_stopping) => break,
-						_ = failed.changed() => break,
-						message = messages.next() => {
-							let Some(message) = message else { break; };
-							self.hint(&message.payload, node);
-						}
-					}
-				}
-			}
+				self.listen(node, messages, failed, &mut stopping, &mut local_stopping)
+					.await
+			} else {
+				SubscriptionEnd::Fault
+			};
 			if self.inner.counts.ready.swap(false, Ordering::Relaxed) {
 				self.notify(None, true);
 			}
@@ -88,12 +110,20 @@ impl Service {
 			if *stopping.borrow() || *local_stopping.borrow() {
 				break;
 			}
+			match end {
+				SubscriptionEnd::Shutdown => break,
+				// A planned certificate refresh should not incur fault backoff.
+				// The new subscription still reconciles any missed hints.
+				SubscriptionEnd::Rotate => continue,
+				SubscriptionEnd::Fault => {}
+			}
 			metrics::counter!("aidash_sse_subscriber_retries_total").increment(1);
 			tracing::warn!(
 				"SSE notification transport unavailable; canonical reconciliation remains active"
 			);
 			let jitter = u64::from(Uuid::new_v4().as_bytes()[0]);
 			let millis = 250 + jitter * (delay.as_millis() as u64 - 250) / 255;
+			// allow-same-task-mux: pure NATS reconnect backoff sleep racing shutdown watches; no DB tx, provider, or Runner work
 			tokio::select! {
 				_ = crate::lifecycle::stopped(&mut stopping) => break,
 				_ = crate::lifecycle::stopped(&mut local_stopping) => break,

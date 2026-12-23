@@ -1,5 +1,6 @@
 //! Selective writes on the caller's native transaction.
-use super::{Message, Task, Thread};
+use super::{Task, Thread};
+use crate::apps::execution::repositories::settlement::terminal;
 use crate::apps::workspaces::serializers::entities::{
 	Message as MessageContract, Task as TaskContract, Thread as ThreadContract,
 };
@@ -9,7 +10,7 @@ use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::db::orm::{Model, QueryRow};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use uuid::Uuid;
 
@@ -20,14 +21,48 @@ impl Thread {
 	/// foreign key's `KEY SHARE`, so events and messages written in the
 	/// Thread meanwhile do not wait for an admission (#1008).
 	pub async fn lock_existing(tx: &mut dyn TransactionExecutor, id: Uuid) -> Result<()> {
-		Self::lock_live_as(tx, id, LockType::NoKeyUpdate).await
+		Self::lock_live_as(
+			tx,
+			id,
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+		)
+		.await
+		.map(|_| ())
+	}
+
+	/// Locks `Threads` (`NoKeyUpdate`) before `AuthorizationThreads` is locked
+	/// by an authority check for a write action (ADR 0256). Missing rows are
+	/// ignored so unauthorized callers learn nothing.
+	pub(crate) async fn lock_for_authorization(
+		tx: &mut dyn TransactionExecutor,
+		id: Uuid,
+	) -> Result<()> {
+		let mut query = Query::select();
+		query
+			.column(Alias::new("id"))
+			.from(Alias::new(Self::table_name()))
+			.and_where(Expr::col("id").eq(Expr::value(id)));
+		let _ = crate::database::lock_order::query_optional(
+			tx,
+			crate::database::lock_order::LockResource::Threads,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			None,
+			query,
+			None,
+		)
+		.await?;
+		Ok(())
 	}
 
 	/// Deletion's lock. `FOR UPDATE` also waits for every writer holding
 	/// [`Self::lock_live`], and makes every later one wait for the deletion
 	/// to commit and then find the Thread deleted (#1008).
 	pub async fn lock_for_deletion(tx: &mut dyn TransactionExecutor, id: Uuid) -> Result<()> {
-		Self::lock_live_as(tx, id, LockType::Update).await
+		Self::lock_live_as(tx, id, crate::database::lock_order::LockMode::Update, false)
+			.await
+			.map(|_| ())
 	}
 
 	/// A writer's check that the Thread is live, before a Task, a message or a
@@ -36,30 +71,46 @@ impl Thread {
 	/// instead of committing into the deleted Thread (#1008). `KEY SHARE`
 	/// leaves concurrent writers and admissions alone.
 	pub async fn lock_live(tx: &mut dyn TransactionExecutor, id: Uuid) -> Result<()> {
-		Self::lock_live_as(tx, id, LockType::KeyShare).await
+		Self::lock_for_task(tx, id).await.map(|_| ())
+	}
+
+	pub(crate) async fn lock_for_task(tx: &mut dyn TransactionExecutor, id: Uuid) -> Result<bool> {
+		Self::lock_live_as(
+			tx,
+			id,
+			crate::database::lock_order::LockMode::KeyShare,
+			true,
+		)
+		.await
 	}
 
 	async fn lock_live_as(
 		tx: &mut dyn TransactionExecutor,
 		id: Uuid,
-		lock: LockType,
-	) -> Result<()> {
-		let (sql, values) = Query::select()
-			.column(Alias::new("id"))
+		lock: crate::database::lock_order::LockMode,
+		writable: bool,
+	) -> Result<bool> {
+		let mut query = Query::select();
+		query
+			.column(Alias::new("conducted"))
 			.from(Alias::new(Self::table_name()))
 			.and_where(Expr::col("id").eq(Expr::value(id)))
-			// A deleted Thread takes no new work (#1008).
-			.and_where(Expr::col("deleted_at").is_null())
-			.lock(lock)
-			.build(PostgresQueryBuilder);
-		if tx
-			.fetch_optional(&sql, convert_values(values))
-			.await?
-			.is_none()
-		{
-			return Err(Error::NotFound("thread".into()));
+			.and_where(Expr::col("deleted_at").is_null());
+		if writable {
+			query.and_where(Expr::col("closed_at").is_null());
 		}
-		Ok(())
+		let row = crate::database::lock_order::query_optional(
+			tx,
+			crate::database::lock_order::LockResource::Threads,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			lock,
+			None,
+			query,
+			None,
+		)
+		.await?
+		.ok_or_else(|| Error::NotFound("thread".into()))?;
+		row.try_get("conducted")
 	}
 
 	/// The use case validates the title before attempting this CAS.
@@ -78,6 +129,7 @@ impl Thread {
 			)
 			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.and_where(Expr::col("revision").eq(Expr::value(revision)))
+			.and_where(Expr::col("closed_at").is_null())
 			// Rechecked on the row a concurrent deletion wrote (#1008).
 			.and_where(Expr::col("deleted_at").is_null())
 			.returning_all()
@@ -94,14 +146,20 @@ impl Thread {
 
 impl Task {
 	pub(crate) async fn lock(tx: &mut dyn TransactionExecutor, id: Uuid) -> Result<Self> {
-		Self::objects()
-			.filter(Self::field_id().eq(id))
-			.select_for_update()
-			.all_with_executor(tx)
-			.await
-			.map_err(FrameworkError::from)?
-			.pop()
-			.ok_or_else(|| Error::Conflict("task unavailable".into()))
+		crate::database::lock_order::queries::query_optional_model::<Self>(
+			tx,
+			crate::database::lock_order::LockResource::Tasks,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			Query::select()
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(Alias::new(Self::table_name()))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.to_owned(),
+		)
+		.await?
+		.ok_or_else(|| Error::Conflict("task unavailable".into()))
 	}
 
 	pub(crate) async fn unfinished_children(
@@ -137,32 +195,47 @@ impl Task {
 			.ok_or_else(|| Error::Conflict("task has no owner".into()))?;
 		let completion =
 			aidash_domain::deliverable::Completion::new(task.id, key, text.to_owned(), None);
-		let message = Message::append_completion(
+		let audience =
+			crate::store::Store::resolve_task_audience(tx, task.id, task.thread_id).await?;
+		let message = super::Message::publish_completion(
 			tx,
 			task,
 			sender,
 			key,
-			None,
+			super::Publisher::System,
 			&completion,
 			&Default::default(),
+			audience,
 		)
 		.await?;
 		// Do not rewrite topology columns: graph writers take a separate lock.
-		let (sql, values) = Query::update()
-			.table(Alias::new(Self::table_name()))
-			.value_expr(Alias::new("status"), Expr::value("COMPLETED"))
+		let mut update = Query::update();
+		update
 			.value_expr(Alias::new("completion_key"), Expr::value(key))
 			.value_expr(
 				Alias::new("revision"),
 				Expr::col("revision").add(reinhardt::query::Expr::value(1_i64)),
 			)
-			.and_where(Expr::col("id").eq(Expr::value(task.id)))
-			.returning_all()
-			.build(PostgresQueryBuilder);
-		let row = tx.fetch_one(&sql, convert_values(values)).await?;
-		Ok((
-			serde_json::from_value(QueryRow::from_backend_row(row).data)?,
-			message,
-		))
+			.and_where(Expr::col("id").eq(Expr::value(task.id)));
+		let attempt = terminal::attempt_in(&mut *tx, task, None).await?;
+		let ending = terminal::Ending {
+			evidence: aidash_domain::settlement::AttemptEvidence {
+				completion: Some(&completion),
+				..Default::default()
+			},
+			message: Some(message.id),
+			..Default::default()
+		};
+		let ended = terminal::end_task_in(
+			tx,
+			task,
+			attempt,
+			aidash_domain::TaskStatus::Completed,
+			&ending,
+			&mut update,
+		)
+		.await?
+		.ok_or_else(|| Error::Conflict("task unavailable".into()))?;
+		Ok((ended, message))
 	}
 }

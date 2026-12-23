@@ -52,6 +52,9 @@ pub(super) async fn invoke(name: &str, ctx: &ToolContext<'_>, input: Value) -> R
 	// A plugin tool belongs to no Binding: the Run's pin supplies it, exactly as dispatch does.
 	let mut specifications = ctx.operations.binding_specifications().await?;
 	specifications.extend(pinned_specifications(ctx.run.context.plugin_tools.as_ref()));
+	ctx.operations
+		.filter_exposure_specifications(&mut specifications)
+		.await?;
 	let intrinsic = ctx.operations.intrinsic_subnode_specifications().await?;
 	specifications.extend(intrinsic.clone());
 	let (budgets, mut catalog) = catalog(ctx.run, &specifications, &direct)?;

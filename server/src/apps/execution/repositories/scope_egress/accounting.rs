@@ -6,17 +6,21 @@ use aidash_domain::egress::{
 	price::{EgressPrices, cost_increase},
 };
 use aidash_domain::entities::{ControlSource, RunControlAction};
+use aidash_domain::run_state::{CurrentWait, WaitKind};
 use chrono::{DateTime, NaiveDate, Utc};
 use reinhardt::db::orm::Model;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, IntoValue, LockType, OnConflict, PostgresQueryBuilder, Query,
-	QueryStatementBuilder,
+	Alias, Expr, ExprTrait, IntoValue, OnConflict, PostgresQueryBuilder, Query,
+	QueryStatementBuilder, SimpleExpr,
 };
 use uuid::Uuid;
 
 use crate::apps::execution::capabilities::models::egress::{EgressUsageDaily, ScopeConnection};
 use crate::apps::identity::repositories::budgets;
-use crate::database::native::{self, Pool, Transaction};
+use crate::database::{
+	lock_order::{self, LockKey, LockMode, LockResource},
+	native::{self, Pool, Transaction},
+};
 use crate::{Error, Result, store::Store};
 
 const BUDGET_PAUSE: &str = "Egress Budget Hard Limit reached; raise the limit, then resume the Run";
@@ -51,7 +55,9 @@ async fn paused(tx: &mut Transaction, scope: &ScopeId, run: Uuid) -> Result<bool
 			.and_where(Expr::col("id").eq(Expr::value(run)))
 			.and_where(Expr::col("tenant").eq(Expr::value(scope.tenant.clone())))
 			.and_where(Expr::col("control").eq("PAUSED"))
-			.and_where(Expr::col("error").eq(BUDGET_PAUSE))
+			.and_where(Expr::cust(
+				"COALESCE((pending->'recovery'->>'egress_budget_paused')::boolean, false)",
+			))
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_optional(tx.as_mut())
@@ -60,7 +66,7 @@ async fn paused(tx: &mut Transaction, scope: &ScopeId, run: Uuid) -> Result<bool
 }
 
 /// What posting traffic decided for its connection.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Posted {
 	/// The Run's Budgets refuse more traffic, so the connection ends.
 	pub stop: bool,
@@ -91,17 +97,26 @@ impl Traffic {
 		scope: &ScopeId,
 		run: Option<Uuid>,
 	) -> Result<Posted> {
-		let bytes = self.cumulative.saturating_sub(self.previous);
-		if bytes <= 0 {
-			let stop = match run {
-				Some(run) => refused(tx, scope, run).await?,
-				None => false,
-			};
+		if self.cumulative <= self.previous {
 			return Ok(Posted {
-				stop,
+				stop: match run {
+					Some(run) => refused(tx, scope, run).await?,
+					None => false,
+				},
 				paused: false,
 			});
 		}
+		self.post_for_tenant(store, tx, &scope.tenant, run).await
+	}
+
+	pub(super) async fn post_for_tenant(
+		&self,
+		store: &Store,
+		tx: &mut Transaction,
+		tenant: &str,
+		run: Option<Uuid>,
+	) -> Result<Posted> {
+		let bytes = self.cumulative.saturating_sub(self.previous);
 		let (sent, received, price) = match self.direction {
 			Direction::Sent => (bytes, 0, self.prices.sent),
 			Direction::Received => (0, bytes, self.prices.received),
@@ -126,7 +141,7 @@ impl Traffic {
 				)
 				.values_panic([
 					Uuid::new_v4().into_value(),
-					scope.tenant.clone().into_value(),
+					tenant.to_owned().into_value(),
 					day.clone().into_value(),
 					0_i64.into_value(),
 					0_i64.into_value(),
@@ -156,7 +171,7 @@ impl Traffic {
 					Alias::new("cost_nanocredits"),
 					Expr::col("cost_nanocredits").add(Expr::value(cost)),
 				)
-				.and_where(Expr::col("tenant").eq(Expr::value(scope.tenant.clone())))
+				.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
 				.and_where(Expr::col("day").eq(Expr::value(day)))
 				.to_string(PostgresQueryBuilder),
 		)
@@ -165,26 +180,29 @@ impl Traffic {
 		let Some(run) = run else {
 			return Ok(Posted::default());
 		};
-		let active = native::query_scalar::<String>(
-			&Query::select()
+		let active = lock_order::scalar_optional::<String>(
+			tx.as_mut(),
+			LockResource::TaskExecutions,
+			vec![LockKey::Uuid(run)],
+			LockMode::NoKeyUpdate,
+			None,
+			Query::select()
 				.column(Alias::new("control"))
 				.from(Alias::new("task_executions"))
 				.and_where(Expr::col("id").eq(Expr::value(run)))
-				.and_where(Expr::col("tenant").eq(Expr::value(scope.tenant.clone())))
+				.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
 				.and_where(
 					Expr::col("phase")
 						.is_not_in(["COMPLETED", "FAILED", "CANCELLED"].map(Expr::value)),
 				)
-				.lock(LockType::NoKeyUpdate)
-				.to_string(PostgresQueryBuilder),
+				.to_owned(),
 		)
-		.scalar_optional(tx.as_mut())
 		.await?
 		.is_some_and(|control| control == "ACTIVE");
 		let Some(charge) = budgets::charge_of(tx.as_mut(), run).await? else {
 			return Ok(Posted::default());
 		};
-		if charge.tenant != scope.tenant {
+		if charge.tenant != tenant {
 			return Err(Error::Forbidden);
 		}
 		let spent_at = self
@@ -204,22 +222,44 @@ impl Traffic {
 			Gate::Sleep { .. } => false,
 		};
 		if paused {
-			let control = store
-				.control_one_in_as(
+			let (control, control_wakes) = store
+				.control_one_in_as_with_wakes(
 					tx.as_mut(),
 					run,
 					RunControlAction::Pause,
 					ControlSource::System,
 				)
 				.await?;
-			native::query(
-				&Query::update()
-					.table(Alias::new("task_executions"))
-					.value(Alias::new("error"), BUDGET_PAUSE)
-					.and_where(Expr::col("id").eq(Expr::value(run)))
-					.to_string(PostgresQueryBuilder),
+			// Gateway has no Card Writer privileges. The durable request is swept.
+			control_wakes.defer_to_sweep();
+			let wait_json = serde_json::to_value(CurrentWait {
+				kind: WaitKind::Budget,
+				detail: BUDGET_PAUSE.into(),
+			})?;
+			lock_order::execute_update_for_mode(
+				tx.as_mut(),
+				LockResource::TaskExecutions,
+				vec![LockKey::Uuid(run)],
+				LockMode::NoKeyUpdate,
+				true,
+				|update| {
+					update
+						.value_expr(
+							Alias::new("pending"),
+							Expr::cust(
+								"jsonb_set(pending, '{recovery,egress_budget_paused}', 'true'::jsonb, true)",
+							),
+						)
+						.value_expr(
+							Alias::new("causes"),
+							SimpleExpr::CustomWithExpr(
+								"jsonb_set(causes, '{current_wait}', ?::jsonb, true)".into(),
+								vec![Expr::value(wait_json).into()],
+							),
+						)
+						.and_where(Expr::col("id").eq(Expr::value(run)));
+				},
 			)
-			.execute(tx.as_mut())
 			.await?;
 
 			store
@@ -281,7 +321,12 @@ async fn similar_transfer(
 	Ok(!previous.is_empty())
 }
 
-pub(super) async fn observe_transfer(pool: &Pool, row: &ScopeConnection, now: DateTime<Utc>) {
+pub(super) async fn observe_transfer(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	row: &ScopeConnection,
+	now: DateTime<Utc>,
+) {
 	let Some(run) = row.run_id else {
 		return;
 	};
@@ -289,12 +334,9 @@ pub(super) async fn observe_transfer(pool: &Pool, row: &ScopeConnection, now: Da
 		return;
 	}
 	metrics::histogram!("aidash_egress_observed_transfer_sent_bytes").record(row.sent_bytes as f64);
-	let lookup = async {
-		let mut tx = super::begin_timed(pool, &row.tenant).await?;
-		let repeat = similar_transfer(&mut tx, row, run, now).await?;
-		tx.commit().await?;
-		Ok::<_, Error>(repeat)
-	};
+	let lookup = super::scoped_timed(outside, pool, &row.tenant, async |tx| {
+		similar_transfer(tx, row, run, now).await
+	});
 	// Observe after committing accounting, with a bounded read.
 	match tokio::time::timeout(std::time::Duration::from_secs(1), lookup).await {
 		Ok(Ok(true)) => {

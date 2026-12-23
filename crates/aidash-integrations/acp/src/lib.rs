@@ -42,6 +42,49 @@ pub use tokio_util::sync::CancellationToken;
 
 const MAX_INCOMING_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
+/// What an External Agent harness asks permission for. Nothing secret: the
+/// raw tool input is not carried.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PermissionQuery {
+	/// The ACP tool kind (`read`, `edit`, `execute`, ...), if the harness sent one.
+	pub kind: Option<String>,
+	pub title: Option<String>,
+	pub locations: Vec<String>,
+}
+
+impl PermissionQuery {
+	/// Read the kind, title and locations from a tool call as it went on the wire.
+	fn of(tool_call: &serde_json::Value) -> Self {
+		Self {
+			kind: tool_call["kind"].as_str().map(str::to_owned),
+			title: tool_call["title"].as_str().map(str::to_owned),
+			locations: tool_call["locations"]
+				.as_array()
+				.into_iter()
+				.flatten()
+				.filter_map(|location| location["path"].as_str().map(str::to_owned))
+				.take(16)
+				.collect(),
+		}
+	}
+}
+
+/// The only two answers. `AllowOnce` is given only by an allow decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionDecision {
+	AllowOnce,
+	RejectOnce,
+}
+
+/// Decides a permission request of the root session. An implementation that
+/// cannot decide (timeout, stopped job, broken channel) answers `RejectOnce`.
+pub trait PermissionBroker: Send + Sync + 'static {
+	fn decide(
+		&self,
+		query: PermissionQuery,
+	) -> std::pin::Pin<Box<dyn std::future::Future<Output = PermissionDecision> + Send + '_>>;
+}
+
 #[cfg(any(feature = "history", feature = "process"))]
 mod capture;
 #[cfg(feature = "history")]
@@ -49,6 +92,8 @@ pub mod history;
 #[cfg(feature = "process")]
 pub mod process;
 mod records;
+#[cfg(feature = "process")]
+pub mod stdio_permissions;
 pub use records::{ExternalAgentRecord, RecordSource};
 use records::{RecordSequence, payload_without_meta, update_payload};
 
@@ -308,6 +353,16 @@ pub enum TurnError {
 	AuthenticationRequired,
 	#[error("the ACP agent reported an exhausted subscription allowance")]
 	AllowanceExhausted { resets_at_unix: Option<i64> },
+	#[error("the ACP agent reported a temporary rate limit")]
+	RateLimited { retry_after_secs: Option<u64> },
+	#[error("the ACP agent rejected the configured API key")]
+	ApiKeyRejected,
+	#[error("the ACP agent failed with adapter reason {reason}")]
+	AdapterReason {
+		reason: String,
+		resets_at_unix: Option<i64>,
+		retry_after_secs: Option<u64>,
+	},
 	#[error("the ACP agent does not advertise the requested sign-in method")]
 	AuthenticationUnavailable,
 	#[error("the requested sign-in requires an interactive terminal")]
@@ -322,31 +377,144 @@ pub enum TurnError {
 	Protocol(ErrorCode),
 }
 
+/// Reasons that state a fact only this process or its host can observe. An
+/// adapter that sends one of them proves nothing, so it stays a protocol error.
+const HOST_REASONS: &[&str] = &[
+	"unsupported_protocol",
+	"restoration_unsupported",
+	"history_unsupported",
+	"model_unavailable",
+	"model_unconfirmed",
+	"authentication_unavailable",
+	"interactive_authentication_required",
+	"cancelled",
+	"cancelled_before_prompt",
+	"disconnected",
+	"timed_out",
+	"protocol_error",
+	"api_key_required",
+];
+
+impl TurnError {
+	/// The stable reason recorded in the job reply.
+	pub fn reason(&self) -> &str {
+		match self {
+			Self::UnsupportedVersion(_) => "unsupported_protocol",
+			Self::RestorationUnsupported => "restoration_unsupported",
+			Self::HistoryUnsupported => "history_unsupported",
+			Self::ModelUnavailable => "model_unavailable",
+			Self::ModelUnconfirmed => "model_unconfirmed",
+			Self::AuthenticationRequired => "authentication_required",
+			Self::AllowanceExhausted { .. } => "allowance_exhausted",
+			Self::RateLimited { .. } => "rate_limited",
+			Self::ApiKeyRejected => "api_key_rejected",
+			Self::AdapterReason { reason, .. } => reason,
+			Self::AuthenticationUnavailable => "authentication_unavailable",
+			Self::InteractiveAuthenticationRequired => "interactive_authentication_required",
+			Self::CancelledBeforePrompt => "cancelled_before_prompt",
+			Self::Disconnected => "disconnected",
+			Self::TimedOut => "timed_out",
+			Self::Protocol(_) => "protocol_error",
+		}
+	}
+}
+
+fn extract_resets_at_unix(data: &serde_json::Value) -> Option<i64> {
+	data["rateLimit"]["resetsAt"]
+		.as_i64()
+		.or_else(|| data["resetsAtUnix"].as_i64())
+		.or_else(|| data["resets_at_unix"].as_i64())
+		.filter(|&time| time > 0)
+}
+
+fn extract_retry_after_secs(data: &serde_json::Value) -> Option<u64> {
+	data["retryAfterSecs"]
+		.as_u64()
+		.or_else(|| data["retry_after_secs"].as_u64())
+		.or_else(|| data["rateLimit"]["retryAfterSecs"].as_u64())
+		.filter(|&secs| secs > 0)
+}
+
+fn is_valid_adapter_reason(reason: &str) -> bool {
+	!reason.is_empty()
+		&& !HOST_REASONS.contains(&reason)
+		&& reason.len() <= 64
+		&& reason
+			.bytes()
+			.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+fn classify_error_data(data: &serde_json::Value) -> Option<TurnError> {
+	let resets_at_unix = extract_resets_at_unix(data);
+	let retry_after_secs = extract_retry_after_secs(data);
+	let reason = data["reason"]
+		.as_str()
+		.filter(|r| is_valid_adapter_reason(r));
+	let error_kind = data["errorKind"].as_str();
+	let http_status = data["httpStatus"]
+		.as_u64()
+		.or_else(|| data["status"].as_u64());
+
+	if reason == Some("api_key_rejected") || error_kind == Some("api_key_rejected") {
+		return Some(TurnError::ApiKeyRejected);
+	}
+	if reason == Some("authentication_required") {
+		return Some(TurnError::AuthenticationRequired);
+	}
+	// Codex ACP v1 returns this stable discriminator for the account limit.
+	if data["codexErrorInfo"] == "usageLimitExceeded" {
+		return Some(TurnError::AllowanceExhausted { resets_at_unix });
+	}
+	// Claude's ordinary rate-limit errors do not establish subscription exhaustion.
+	if data["errorKind"] == "rate_limit" && data["rateLimit"]["status"] == "rejected" {
+		return Some(TurnError::AllowanceExhausted { resets_at_unix });
+	}
+	if reason == Some("allowance_exhausted") {
+		return Some(TurnError::AllowanceExhausted { resets_at_unix });
+	}
+	if reason == Some("rate_limited")
+		|| error_kind == Some("rate_limited")
+		|| error_kind == Some("rate_limit")
+		|| http_status == Some(429)
+		// A provider that says when to come back asks for back-off (ADR 0193).
+		|| http_status == Some(503) && retry_after_secs.is_some()
+	{
+		return Some(TurnError::RateLimited { retry_after_secs });
+	}
+	if let Some(reason) = reason {
+		return Some(TurnError::AdapterReason {
+			reason: reason.to_owned(),
+			resets_at_unix,
+			retry_after_secs,
+		});
+	}
+	(http_status == Some(503)).then(|| TurnError::AdapterReason {
+		reason: "service_unavailable".into(),
+		resets_at_unix,
+		retry_after_secs: None,
+	})
+}
+
 impl From<agent_client_protocol::Error> for TurnError {
 	fn from(error: agent_client_protocol::Error) -> Self {
 		if is_connection_terminated(&error) || is_incoming_transport_closed(&error) {
 			Self::Disconnected
 		} else if error.code == ErrorCode::AUTH_REQUIRED {
-			Self::AuthenticationRequired
-		} else if error.code == ErrorCode::INTERNAL_ERROR
-			&& let Some(data) = &error.data
-		{
-			// Codex ACP v1 returns this stable discriminator for the account limit.
-			if data["codexErrorInfo"] == "usageLimitExceeded" {
-				Self::AllowanceExhausted {
-					resets_at_unix: None,
-				}
-			// Claude's ordinary rate-limit errors do not establish subscription exhaustion.
-			} else if data["errorKind"] == "rate_limit" && data["rateLimit"]["status"] == "rejected"
-			{
-				Self::AllowanceExhausted {
-					resets_at_unix: data["rateLimit"]["resetsAt"]
-						.as_i64()
-						.filter(|&time| time > 0),
-				}
+			if let Some(data) = &error.data
+				&& matches!(
+					data["reason"]
+						.as_str()
+						.or_else(|| data["errorKind"].as_str()),
+					Some("api_key_rejected")
+				) {
+				Self::ApiKeyRejected
 			} else {
-				Self::Protocol(error.code)
+				Self::AuthenticationRequired
 			}
+		} else if let Some(data) = &error.data
+			&& let Some(classified) = classify_error_data(data)
+		{
+			classified
 		} else {
 			Self::Protocol(error.code)
 		}
@@ -378,7 +546,7 @@ pub async fn exchange(
 }
 
 /// Exchanges one prompt or restores its history, authenticating via an internal
-/// gateway when provided.
+/// gateway when provided. Every permission request is rejected.
 #[allow(clippy::too_many_arguments)]
 pub async fn exchange_with_gateway(
 	agent_stdin: impl AsyncWrite + Send + Unpin + 'static,
@@ -386,6 +554,35 @@ pub async fn exchange_with_gateway(
 	cwd: PathBuf,
 	request: Request,
 	gateway: Option<GatewayConfig>,
+	timeout: Duration,
+	cancel: CancellationToken,
+	observe: impl Fn(TurnEvent) + Send + Sync + 'static,
+) -> Result<Outcome, TurnError> {
+	exchange_with_permissions(
+		agent_stdin,
+		agent_stdout,
+		cwd,
+		request,
+		gateway,
+		None,
+		timeout,
+		cancel,
+		observe,
+	)
+	.await
+}
+
+/// As [`exchange_with_gateway`], answering the root session's permission
+/// requests through `permissions` when given. Without a broker, or when the
+/// broker does not allow, the request is rejected.
+#[allow(clippy::too_many_arguments)]
+pub async fn exchange_with_permissions(
+	agent_stdin: impl AsyncWrite + Send + Unpin + 'static,
+	agent_stdout: impl AsyncRead + Send + Unpin + 'static,
+	cwd: PathBuf,
+	request: Request,
+	gateway: Option<GatewayConfig>,
+	permissions: Option<Arc<dyn PermissionBroker>>,
 	timeout: Duration,
 	cancel: CancellationToken,
 	observe: impl Fn(TurnEvent) + Send + Sync + 'static,
@@ -410,7 +607,8 @@ pub async fn exchange_with_gateway(
 		observe,
 	});
 	let updates = Arc::clone(&observations);
-	let permissions = Arc::clone(&observations);
+	let permissions_seen = Arc::clone(&observations);
+	let broker = permissions;
 	// A follow-up prompt may restore its session through `session/load`. The
 	// earlier exchanges already hold that history, so only a history-only
 	// recovery records what the agent replays; otherwise the replay would use up
@@ -455,14 +653,33 @@ pub async fn exchange_with_gateway(
 		)
 		.on_receive_request(
 			async move |request: RequestPermissionRequest, responder, _| {
-				if permissions.session.get() != Some(&request.session_id) {
+				if permissions_seen.session.get() != Some(&request.session_id) {
 					return responder
 						.respond_with_error(agent_client_protocol::Error::invalid_params());
 				}
-				let outcome = request
-					.options
-					.iter()
-					.find(|option| option.kind == PermissionOptionKind::RejectOnce)
+				let decision = match (&broker, payload_without_meta(&request.tool_call)) {
+					(Some(broker), Some(tool_call)) => {
+						broker.decide(PermissionQuery::of(&tool_call)).await
+					}
+					_ => PermissionDecision::RejectOnce,
+				};
+				// Only an allow decision selects an allow-once option. A harness
+				// that offers none cannot be given anything broader.
+				let allowed = (decision == PermissionDecision::AllowOnce)
+					.then(|| {
+						request
+							.options
+							.iter()
+							.find(|option| option.kind == PermissionOptionKind::AllowOnce)
+					})
+					.flatten();
+				let outcome = allowed
+					.or_else(|| {
+						request
+							.options
+							.iter()
+							.find(|option| option.kind == PermissionOptionKind::RejectOnce)
+					})
 					.map_or(RequestPermissionOutcome::Cancelled, |option| {
 						RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
 							option.option_id.clone(),
@@ -475,8 +692,8 @@ pub async fn exchange_with_gateway(
 					"response": &response,
 				});
 				responder.respond(response)?;
-				permissions.sequence.emit(
-					&permissions.observe,
+				permissions_seen.sequence.emit(
+					&permissions_seen.observe,
 					&request.session_id,
 					RecordSource::Live,
 					"session/request_permission",
@@ -573,14 +790,55 @@ pub async fn exchange_with_gateway(
 			Ok(response) => response,
 			Err(error) => {
 				let error = TurnError::from(error);
-				if let TurnError::AllowanceExhausted { resets_at_unix } = error {
-					observations.sequence.emit(
-						&observations.observe,
-						&id,
-						RecordSource::Live,
-						"session/prompt",
-						json!({"phase": "response", "error": "allowance_exhausted", "resetsAtUnix": resets_at_unix}),
-					);
+				match &error {
+					TurnError::AllowanceExhausted { resets_at_unix } => {
+						observations.sequence.emit(
+							&observations.observe,
+							&id,
+							RecordSource::Live,
+							"session/prompt",
+							json!({"phase": "response", "error": "allowance_exhausted", "resetsAtUnix": resets_at_unix}),
+						);
+					}
+					TurnError::RateLimited { retry_after_secs } => {
+						observations.sequence.emit(
+							&observations.observe,
+							&id,
+							RecordSource::Live,
+							"session/prompt",
+							json!({"phase": "response", "error": "rate_limited", "retryAfterSecs": retry_after_secs}),
+						);
+					}
+					TurnError::ApiKeyRejected => {
+						observations.sequence.emit(
+							&observations.observe,
+							&id,
+							RecordSource::Live,
+							"session/prompt",
+							json!({"phase": "response", "error": "api_key_rejected"}),
+						);
+					}
+					TurnError::AdapterReason {
+						reason,
+						resets_at_unix,
+						retry_after_secs,
+					} => {
+						let mut payload = json!({"phase": "response", "error": reason});
+						if let Some(resets) = resets_at_unix {
+							payload["resetsAtUnix"] = json!(resets);
+						}
+						if let Some(retry) = retry_after_secs {
+							payload["retryAfterSecs"] = json!(retry);
+						}
+						observations.sequence.emit(
+							&observations.observe,
+							&id,
+							RecordSource::Live,
+							"session/prompt",
+							payload,
+						);
+					}
+					_ => {}
 				}
 				return Ok(Err(error));
 			}

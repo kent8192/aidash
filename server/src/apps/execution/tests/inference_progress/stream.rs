@@ -337,7 +337,7 @@ async fn revocation_closes_the_stream_and_denies_reconnect(
 	let attempt = c.start(worker).await;
 	let mut stream = fixture.stream(None, None).await;
 	assert_eq!(stream.frame().await.id, Some(1));
-	let deployment_administrator = &c.f.config.api_token;
+	let deployment_administrator = &common::administrator_token(&c.f.store.pool).await;
 
 	// Act
 	match revocation {
@@ -485,7 +485,7 @@ async fn deployment_administrators_cannot_open_or_resume_the_inference_stream(
 		} else {
 			let response = Stream::request(
 				&c.app,
-				&c.f.config.api_token,
+				&common::administrator_token(&c.f.store.pool).await,
 				c.run.id,
 				query
 					.strip_prefix("?after=")
@@ -507,7 +507,14 @@ async fn deployment_administrators_cannot_open_or_resume_the_inference_stream(
 		let (status, body) = if browser {
 			administrator.send("GET", &path, Value::Null).await
 		} else {
-			request(&c.app, &c.f.config.api_token, "GET", &path, Value::Null).await
+			request(
+				&c.app,
+				&common::administrator_token(&c.f.store.pool).await,
+				"GET",
+				&path,
+				Value::Null,
+			)
+			.await
 		};
 		assert_eq!(status, 403, "{path}: {body}");
 	}

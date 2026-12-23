@@ -28,6 +28,9 @@ pub struct RunManagement {
 	pub semantic_recovery: Option<aidash_domain::semantic::recovery::Recovery>,
 	/// Typed context-recovery pause reason; cleared on resume.
 	pub context_reason: Option<aidash_domain::context::recovery::Failure>,
+	/// Details of a `summary_allowance_exhausted` pause, present only while paused for it.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub summary_exhaustion: Option<aidash_domain::context::recovery::SummaryExhaustion>,
 	/// The tool call a paused Run stopped on, only for a caller who may decline it. Never file
 	/// content: the tool and the kind of refusal.
 	#[serde(skip_serializing_if = "Option::is_none")]
@@ -39,6 +42,10 @@ pub struct RunManagement {
 impl From<RunInspection> for RunManagement {
 	fn from(run: RunInspection) -> Self {
 		let recoverable = run.control != RunControl::Cancelled && !run.phase.is_terminal();
+		let paused_for_exhaustion = run.control == RunControl::Paused
+			&& !run.phase.is_terminal()
+			&& run.recovery.as_ref().and_then(|r| r.context_reason)
+				== Some(aidash_domain::context::recovery::Failure::SummaryAllowanceExhausted);
 		Self {
 			id: run.id,
 			may_control: true,
@@ -58,6 +65,11 @@ impl From<RunInspection> for RunManagement {
 				})
 			}),
 			context_reason: run.recovery.as_ref().and_then(|r| r.context_reason),
+			summary_exhaustion: run
+				.recovery
+				.as_ref()
+				.filter(|_| paused_for_exhaustion)
+				.and_then(|r| r.summary_exhaustion),
 			declinable_call: None,
 			memory_cleanup: None,
 		}
@@ -85,7 +97,7 @@ pub struct ManagementQuery {
 #[derive(Serialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum ManagementView {
-	Subject(RunManagement),
+	Subject(Box<RunManagement>),
 	Administrator(super::safety_stop::RunControlFacts),
 }
 
@@ -93,7 +105,7 @@ pub enum ManagementView {
 #[derive(Serialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum ManagementResult {
-	Subject(RunManagement),
+	Subject(Box<RunManagement>),
 	Administrator(aidash_application::safety_stop::Receipt),
 }
 
@@ -217,22 +229,23 @@ pub(crate) async fn authorized(access: &mut Access, id: Uuid, node: &str) -> Res
 	Ok(run)
 }
 
-pub(crate) async fn get(f: Federation, actor: Actor, id: Uuid) -> Result<RunManagement> {
+pub(crate) async fn get(
+	outside: &mut aidash_application::OutsideTx,
+	f: Federation,
+	actor: Actor,
+	id: Uuid,
+) -> Result<RunManagement> {
 	// A Deployment Administrator's stop has its own content-free route handlers
 	// (`safety_stop`); it never reaches the Subject diagnostics below.
 	let Actor::Subject(identity) = actor else {
 		return Err(Error::Forbidden);
 	};
-	let mut access = Access::begin(&f.store, &identity).await?;
-	let result = async {
-		let (mut run, resource) = readable(&mut access, id, f.config.deployment.as_str()).await?;
+	Access::scoped(outside, &f.store, &identity, async |access| {
+		let (mut run, resource) = readable(access, id, f.config.deployment.as_str()).await?;
 		let may_control = access.decide(&resource, "run.control").await?;
 		let may_decline = if run.is_local(f.config.deployment.as_str()) {
-			crate::apps::identity::repositories::execution::details::may_decline_run(
-				&mut access,
-				&run,
-			)
-			.await?
+			crate::apps::identity::repositories::execution::details::may_decline_run(access, &run)
+				.await?
 		} else {
 			false
 		};
@@ -258,12 +271,12 @@ pub(crate) async fn get(f: Federation, actor: Actor, id: Uuid) -> Result<RunMana
 			crate::apps::knowledge::repositories::receiver_caches::status(&mut access.tx, id)
 				.await?;
 		Ok(result)
-	}
-	.await;
-	access.finish(result).await
+	})
+	.await
 }
 
 pub(crate) async fn control(
+	outside: &mut aidash_application::OutsideTx,
 	f: Federation,
 	actor: Actor,
 	id: Uuid,
@@ -276,18 +289,25 @@ pub(crate) async fn control(
 	let Actor::Subject(identity) = actor else {
 		return Err(Error::Forbidden);
 	};
-	let mut access = Access::begin(&f.store, &identity).await?;
-	let result = async {
-		let run = authorized(&mut access, id, f.config.deployment.as_str()).await?;
-		let run = if run.control == RunControl::Cancelled {
-			run
-		} else {
-			f.store.control_in(&mut access.tx, id, action).await?
-		};
-		Ok(run.into())
-	}
-	.await;
-	let result: RunManagement = access.finish(result).await?;
+	use crate::apps::execution::models::subnode_journal::batch;
+	let result: RunManagement = batch::retry!(outside; async {
+		Access::scoped(&mut *outside, &f.store, &identity, async |access| {
+			batch::begin(&mut **access.tx).await?;
+			let result = async {
+				let run = authorized(access, id, f.config.deployment.as_str()).await?;
+				let run = if run.control == RunControl::Cancelled {
+					run
+				} else {
+					f.store.control_in(&mut access.tx, id, action).await?
+				};
+				Ok(run.into())
+			}
+			.await;
+			batch::finish(&mut **access.tx, result).await
+		})
+		.await
+	})
+	.await?;
 	f.store.run_control_committed(result.id, result.control);
 	f.notify.notify_waiters();
 	Ok(result)

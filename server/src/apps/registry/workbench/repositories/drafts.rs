@@ -12,7 +12,8 @@ use crate::{
 	federation::Federation,
 };
 use aidash_application::{
-	Result,
+	OutsideTx, Result,
+	outside_tx::Within,
 	ports::registry::{
 		DefinitionLookup, DefinitionWriter,
 		workbench::{DraftAuthority, DraftRepository, DraftScope, PublicationScope},
@@ -22,120 +23,213 @@ use aidash_domain::{
 	identity::Principal,
 	policy::{Decision, Evaluation, PolicyBundle},
 	registry::{
-		Entry,
+		EntityRef, Entry,
 		workbench::{Draft, RegistrationEvidence, RegistrationRecord, ShareRecord},
 	},
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use reinhardt::db::backends::TransactionExecutor;
+use futures_util::future::BoxFuture;
 use serde_json::Value;
+use std::marker::PhantomData;
 use uuid::Uuid;
 pub(crate) struct Repository {
 	pub runtime: Federation,
 	pub actor: Actor,
 }
-pub(crate) struct Scope {
-	pub tx: crate::database::native::Transaction,
+pub(crate) struct Scope<'t> {
+	pub tx: &'t mut crate::database::native::Transaction,
 	pub actor: Actor,
 	pub runtime: Federation,
 	pub carry_results: Vec<aidash_domain::registry::workbench::RegistrationCarryResult>,
 }
-impl Scope {
+impl Scope<'_> {
 	fn authority(&mut self) -> authority::Scope<'_> {
 		authority::Scope {
 			policy: self.tx.pool().dashboard_policy(),
-			tx: &mut self.tx,
+			tx: self.tx,
 			actor: &self.actor,
 		}
 	}
 }
-#[async_trait]
 impl DraftRepository for Repository {
-	type Scope = Scope;
 	fn principal(&self) -> Principal {
 		authority::principal(&self.actor)
 	}
 	fn node_id(&self) -> &str {
 		self.runtime.config.deployment.as_str()
 	}
-	async fn begin(&self) -> Result<Scope> {
-		let result: crate::Result<Scope> = async {
-			Ok(Scope {
-				tx: self
-					.runtime
-					.store
-					.pool
-					.begin(&self.actor.tenancy()?)
-					.await?,
-				actor: self.actor.clone(),
-				runtime: self.runtime.clone(),
-				carry_results: Vec::new(),
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(&'s mut dyn DraftScope, Within<'s, 'o>) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		let pool = &self.runtime.store.pool;
+		let actor = self.actor.clone();
+		let runtime = self.runtime.clone();
+		Box::pin(async move {
+			let tenancy = actor.tenancy()?;
+			pool.scoped_boxed(outside, &tenancy, move |tx, _within| {
+				Box::pin(async move {
+					let mut scope = Scope {
+						tx,
+						actor,
+						runtime,
+						carry_results: Vec::new(),
+					};
+					work(&mut scope, PhantomData)
+						.await
+						.map_err(crate::Error::from)
+				})
 			})
-		}
-		.await;
-		result.map_err(Into::into)
+			.await
+			.map_err(Into::into)
+		})
 	}
-	async fn begin_publication(&self, preview: &Entry) -> Result<Scope> {
-		let mut scope = self.begin().await?;
-		if let Actor::Subject(identity) = scope.actor.clone() {
-			identity.lock_with_mode(&mut scope.tx, false).await?;
-			let candidate = crate::apps::identity::repositories::catalog_carry::has_source(
-				&mut scope.tx,
-				&identity.tenant,
-				preview,
-			)
-			.await?;
-			if candidate {
-				scope.tx.commit().await?;
-				scope = self.begin().await?;
-				identity.lock_with_mode(&mut scope.tx, true).await?;
+	fn with_publication_scope<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		preview: Option<&Entry>,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn PublicationScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		let pool = &self.runtime.store.pool;
+		let actor = self.actor.clone();
+		let runtime = self.runtime.clone();
+		let preview = preview.cloned();
+		Box::pin(async move {
+			let tenancy = actor.tenancy()?;
+			// A registration that may carry an approval takes the policy lock
+			// exclusively before the draft and Node rows (#873). Whether it may is
+			// decided under the shared lock that the same transaction then keeps,
+			// so no approval can appear between the decision and the write.
+			let mut work = Some(work);
+			let mut exclusive = false;
+			loop {
+				let mut may_carry = false;
+				let outcome = pool
+					.scoped_with(outside, &tenancy, async |tx| {
+						if let (Some(preview), Actor::Subject(identity)) = (&preview, &actor) {
+							identity.lock_with_mode(tx, exclusive).await?;
+							if !exclusive
+								&& crate::apps::identity::repositories::catalog_carry::has_source(
+									tx,
+									&identity.tenant,
+									preview,
+								)
+								.await
+								.map_err(crate::Error::from)?
+							{
+								may_carry = true;
+								return Err(crate::Error::Conflict(
+									"the registration may carry an approval".into(),
+								));
+							}
+						}
+						let work = work.take().expect("the publication runs once");
+						let mut scope = Scope {
+							tx,
+							actor: actor.clone(),
+							runtime: runtime.clone(),
+							carry_results: Vec::new(),
+						};
+						work(&mut scope, PhantomData)
+							.await
+							.map_err(crate::Error::from)
+					})
+					.await;
+				match outcome {
+					Err(error)
+						if may_carry
+							&& !crate::database::native::is_unconfirmed_disposal(&error) =>
+					{
+						exclusive = true;
+					}
+					outcome => return outcome.map_err(Into::into),
+				}
 			}
-		}
-		Ok(scope)
+		})
 	}
-	async fn embed_reference_images(
-		&self,
-		reference: &aidash_domain::registry::EntityRef,
-		images: &[aidash_domain::registry::knowledge::ValidatedImage],
-	) -> Result<(Entry, Vec<Vec<f32>>)> {
-		let Actor::Subject(identity) = &self.actor else {
-			return Err(aidash_application::Error::Forbidden);
-		};
-		crate::apps::registry::services::knowledge::embed_before_registration(
-			&self.runtime.store,
-			identity,
-			reference,
-			images,
-		)
-		.await
-		.map_err(Into::into)
+	fn embed_reference_images<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		reference: &'o aidash_domain::registry::EntityRef,
+		images: &'o [aidash_domain::registry::knowledge::ValidatedImage],
+	) -> BoxFuture<'o, Result<(Entry, Vec<Vec<f32>>)>> {
+		Box::pin(async move {
+			let Actor::Subject(identity) = &self.actor else {
+				return Err(aidash_application::Error::Forbidden);
+			};
+			crate::apps::registry::services::knowledge::embed_before_registration(
+				&self.runtime.store,
+				outside,
+				identity,
+				reference,
+				images,
+			)
+			.await
+			.map_err(Into::into)
+		})
 	}
 }
 #[async_trait]
-impl DefinitionLookup for Scope {
+impl DefinitionLookup for Scope<'_> {
+	async fn latest_version(&mut self, reference: &EntityRef, kind: &str) -> Result<String> {
+		let Actor::Subject(identity) = &self.actor else {
+			return Err(aidash_application::Error::Forbidden);
+		};
+		let snapshot = identity.lock_with_mode(self.tx, false).await?;
+		let store = &self.runtime.store;
+		let mut access = crate::authorization::access::Access::borrow(
+			self.tx,
+			store.deployment.as_str(),
+			Some(crate::apps::federation::remote::services::wire::Wire::without_peers(store)),
+			identity,
+			snapshot,
+		);
+		let result = crate::database::native::borrowed(crate::authorization::catalog::resolve(
+			&mut access,
+			reference,
+			kind,
+			"registry.read",
+		))
+		.await;
+		access.finish_borrow().await?;
+		Ok(result?.version)
+	}
+
 	async fn binding_installation(
 		&mut self,
 		p: &aidash_domain::registry::Projection,
 	) -> Result<()> {
-		NativeScope(&mut *self.tx).binding_installation(p).await
+		NativeScope(&mut **self.tx).binding_installation(p).await
 	}
 
 	async fn definition(&mut self, id: &str, version: &str) -> Result<Entry> {
-		NativeScope(&mut self.tx).definition(id, version).await
+		NativeScope(self.tx).definition(id, version).await
 	}
 	async fn agent_plugin(
 		&mut self,
 		digest: &str,
 	) -> Result<Option<aidash_application::ports::bindings::StoredAgentPlugin>> {
-		NativeScope(&mut self.tx).agent_plugin(digest).await
+		NativeScope(self.tx).agent_plugin(digest).await
 	}
 	async fn executor_kind(&mut self, id: &str, version: &str) -> Result<Option<String>> {
-		NativeScope(&mut self.tx).executor_kind(id, version).await
+		NativeScope(self.tx).executor_kind(id, version).await
 	}
 }
 #[async_trait]
-impl DraftAuthority for Scope {
+impl DraftAuthority for Scope<'_> {
 	fn principal(&self) -> Principal {
 		authority::principal(&self.actor)
 	}
@@ -153,7 +247,7 @@ impl DraftAuthority for Scope {
 	}
 }
 #[async_trait]
-impl DraftScope for Scope {
+impl DraftScope for Scope<'_> {
 	async fn read(&mut self, id: Uuid, lock: bool) -> Result<Draft> {
 		// Lock the Tenant policy before the draft row, the order a publication
 		// that may carry an approval takes with the exclusive policy lock, so a
@@ -161,11 +255,11 @@ impl DraftScope for Scope {
 		if lock {
 			self.authority().lock_identity().await?;
 		}
-		Ok(AgentDraft::read(&mut self.tx, id, lock).await?.into())
+		Ok(AgentDraft::read(self.tx, id, lock).await?.into())
 	}
 	async fn insert(&mut self, draft: &Draft, managed_id: &str) -> Result<Draft> {
 		Ok(
-			AgentDraft::insert(&mut self.tx, &NativeDraft::from(draft.clone()), managed_id)
+			AgentDraft::insert(self.tx, &NativeDraft::from(draft.clone()), managed_id)
 				.await?
 				.into(),
 		)
@@ -178,7 +272,7 @@ impl DraftScope for Scope {
 		notes: &str,
 	) -> Result<Draft> {
 		Ok(
-			AgentDraft::save_content(&mut self.tx, id, entry, documents, notes)
+			AgentDraft::save_content(self.tx, id, entry, documents, notes)
 				.await?
 				.into(),
 		)
@@ -188,20 +282,20 @@ impl DraftScope for Scope {
 		tenant: Option<&str>,
 		cursor: Option<(DateTime<Utc>, Uuid)>,
 	) -> Result<Vec<Draft>> {
-		Ok(AgentDraft::page(&mut self.tx, tenant, cursor)
+		Ok(AgentDraft::page(self.tx, tenant, cursor)
 			.await?
 			.into_iter()
 			.map(Into::into)
 			.collect())
 	}
 	async fn append_event(&mut self, kind: &str, payload: Value) -> Result<()> {
-		crate::apps::execution::models::event_records::append(&mut self.tx, None, kind, payload)
+		crate::apps::execution::models::event_records::append(self.tx, None, kind, payload)
 			.await
 			.map(|_| ())
 			.map_err(Into::into)
 	}
 	async fn shares(&mut self, draft: Uuid) -> Result<Vec<ShareRecord>> {
-		Ok(AgentDraftShare::page(&mut self.tx, draft)
+		Ok(AgentDraftShare::page(self.tx, draft)
 			.await?
 			.into_iter()
 			.map(|row| ShareRecord {
@@ -218,46 +312,39 @@ impl DraftScope for Scope {
 		can_edit: bool,
 		digest: &str,
 	) -> Result<()> {
-		AgentDraftShare::save(&mut self.tx, draft, subject, can_edit, digest)
+		AgentDraftShare::save(self.tx, draft, subject, can_edit, digest)
 			.await
 			.map_err(Into::into)
 	}
 	async fn remove_share(&mut self, draft: Uuid, subject: &str) -> Result<()> {
-		AgentDraftShare::remove(&mut self.tx, draft, subject)
+		AgentDraftShare::remove(self.tx, draft, subject)
 			.await
 			.map_err(Into::into)
 	}
 	async fn transfer(&mut self, id: Uuid, owner: &str) -> Result<()> {
-		AgentDraft::transfer(&mut self.tx, id, owner)
+		AgentDraft::transfer(self.tx, id, owner)
 			.await
 			.map_err(Into::into)
 	}
 	async fn archive(&mut self, id: Uuid, archived: bool) -> Result<()> {
-		AgentDraft::archive(&mut self.tx, id, archived)
+		AgentDraft::archive(self.tx, id, archived)
 			.await
-			.map_err(Into::into)
-	}
-	async fn commit(self) -> Result<()> {
-		Box::new(self.tx)
-			.commit()
-			.await
-			.map_err(crate::Error::from)
 			.map_err(Into::into)
 	}
 }
 
 #[async_trait]
-impl DefinitionWriter for Scope {
+impl DefinitionWriter for Scope<'_> {
 	async fn insert_definition(&mut self, entry: &Entry) -> Result<bool> {
-		let inserted = NativeScope(&mut self.tx).insert_definition(entry).await?;
+		let inserted = NativeScope(self.tx).insert_definition(entry).await?;
 		if inserted {
 			let Actor::Subject(identity) = &self.actor else {
 				return Err(aidash_application::Error::Forbidden);
 			};
-			let mut snapshot = identity.lock_with_mode(&mut self.tx, false).await?;
+			let mut snapshot = identity.lock_with_mode(self.tx, false).await?;
 			let results = crate::apps::identity::repositories::catalog_carry::carry_best_effort(
 				&mut crate::apps::identity::repositories::catalog_carry::TenantCarry {
-					tx: &mut self.tx,
+					tx: self.tx,
 					snapshot: &mut snapshot,
 					tenant: &identity.tenant,
 					deployment: &self.runtime.config.deployment,
@@ -279,7 +366,7 @@ impl DefinitionWriter for Scope {
 	}
 }
 #[async_trait]
-impl PublicationScope for Scope {
+impl PublicationScope for Scope<'_> {
 	fn carry_results(&self) -> Vec<aidash_domain::registry::workbench::RegistrationCarryResult> {
 		self.carry_results.clone()
 	}
@@ -287,19 +374,18 @@ impl PublicationScope for Scope {
 		let Actor::Subject(identity) = &self.actor else {
 			return Err(aidash_application::Error::Forbidden);
 		};
-		let snapshot = identity.lock_with_mode(&mut self.tx, false).await?;
+		let snapshot = identity.lock_with_mode(self.tx, false).await?;
 		let store = &self.runtime.store;
-		let mut access = crate::authorization::access::Access::from_transaction(
-			self.tx.lend(),
-			&store.pool,
+		let mut access = crate::authorization::access::Access::borrow(
+			self.tx,
 			store.deployment.as_str(),
-			// `flush_audit` below holds the global audit lock through commit, so no
+			// `finish_borrow` holds the Tenant audit lock through commit, so no
 			// peer is asked meanwhile (#751).
 			Some(crate::apps::federation::remote::services::wire::Wire::without_peers(store)),
 			identity,
 			snapshot,
 		);
-		let result: crate::Result<()> = async {
+		let result: crate::Result<()> = crate::database::native::borrowed(async {
 			let reference = aidash_domain::registry::EntityRef {
 				id: entry.id.clone(),
 				version: entry.version.clone(),
@@ -319,15 +405,13 @@ impl PublicationScope for Scope {
 			)
 			.await?;
 			Ok(())
-		}
+		})
 		.await;
-		let audit = access.flush_audit().await;
-		self.tx.restore(access.return_transaction());
-		audit?;
+		access.finish_borrow().await?;
 		result.map_err(Into::into)
 	}
 	async fn registrations(&mut self, draft: Uuid, agent: &str) -> Result<Vec<RegistrationRecord>> {
-		Ok(AgentDraftRegistration::page(&mut self.tx, draft, agent)
+		Ok(AgentDraftRegistration::page(self.tx, draft, agent)
 			.await?
 			.into_iter()
 			.map(|row| RegistrationRecord {
@@ -344,7 +428,7 @@ impl PublicationScope for Scope {
 	}
 	async fn registered_evidence(&mut self, entry: &Entry) -> Result<Option<RegistrationEvidence>> {
 		Ok(
-			AgentDraftRegistration::previous_registration(&mut self.tx, entry)
+			AgentDraftRegistration::previous_registration(self.tx, entry)
 				.await?
 				.map(|row| RegistrationEvidence {
 					draft_id: row.draft_id(),
@@ -354,48 +438,40 @@ impl PublicationScope for Scope {
 		)
 	}
 	async fn completed_test(&mut self, draft: &Draft) -> Result<bool> {
-		AgentDraftRegistration::completed_evidence(&mut self.tx, &NativeDraft::from(draft.clone()))
+		AgentDraftRegistration::completed_evidence(self.tx, &NativeDraft::from(draft.clone()))
 			.await
 			.map_err(Into::into)
 	}
 	async fn insert_documents(&mut self, entry: &Entry, documents: Value) -> Result<()> {
 		crate::apps::registry::models::transaction_records::insert_documents(
-			&mut self.tx,
-			entry,
-			documents,
+			self.tx, entry, documents,
 		)
 		.await
 		.map_err(Into::into)
 	}
 	async fn insert_image_index(&mut self, entry: &Entry, index: Value) -> Result<()> {
 		crate::apps::registry::models::transaction_records::insert_image_index(
-			&mut self.tx,
-			entry,
-			index,
+			self.tx, entry, index,
 		)
 		.await
 		.map_err(Into::into)
 	}
 	async fn image_index(&mut self, entry: &Entry) -> Result<Option<Value>> {
-		crate::apps::registry::models::transaction_records::image_index(&mut self.tx, entry)
+		crate::apps::registry::models::transaction_records::image_index(self.tx, entry)
 			.await
 			.map_err(Into::into)
 	}
 	async fn insert_image_data(&mut self, entry: &Entry, data: Value) -> Result<()> {
-		crate::apps::registry::models::transaction_records::insert_image_data(
-			&mut self.tx,
-			entry,
-			data,
-		)
-		.await
-		.map_err(Into::into)
+		crate::apps::registry::models::transaction_records::insert_image_data(self.tx, entry, data)
+			.await
+			.map_err(Into::into)
 	}
 	async fn insert_texts(
 		&mut self,
 		entry: &Entry,
 		texts: Vec<aidash_domain::registry::knowledge::StoredText>,
 	) -> Result<()> {
-		crate::apps::registry::models::transaction_records::insert_texts(&mut self.tx, entry, texts)
+		crate::apps::registry::models::transaction_records::insert_texts(self.tx, entry, texts)
 			.await
 			.map_err(Into::into)
 	}
@@ -407,7 +483,7 @@ impl PublicationScope for Scope {
 		behavioral_tested: bool,
 	) -> Result<()> {
 		AgentDraftRegistration::record(
-			&mut self.tx,
+			self.tx,
 			&NativeDraft::from(draft.clone()),
 			entry,
 			actor,

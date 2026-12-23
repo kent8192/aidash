@@ -16,6 +16,7 @@ use std::{
 
 mod agent_plugins;
 mod memory;
+mod pinned_policies;
 mod projection;
 
 struct CoreContracts;
@@ -81,7 +82,11 @@ impl Scope {
 	) -> Result<(Entry, Vec<Vec<f32>>)> {
 		self.trace.push("image_embedding".into());
 		if self.fail_image_embedding {
-			return Err(Error::External("embedding unavailable".into()));
+			return Err(Error::upstream(
+				crate::upstream::Service::Semantic,
+				"embed images",
+				"embedding unavailable",
+			));
 		}
 		let entry = self
 			.entries
@@ -375,7 +380,23 @@ async fn registration_rejects_wrong_reference_kind_before_any_write(
 	// model first (#532); reference validation reads the model again.
 	assert_eq!(
 		scope.trace,
-		["read:agent@1.0.0", "read:model@1.0.0", "read:model@1.0.0"]
+		[
+			"read:agent@1.0.0",
+			"read:model@1.0.0",
+			"read:aidash.word@1.0.0",
+			"read:aidash.excel@1.0.0",
+			"read:aidash.powerpoint@1.0.0",
+			"read:aidash.pdf@1.0.0",
+			"read:aidash.web-research@1.0.0",
+			"read:aidash.data-analysis@1.0.0",
+			"read:aidash.request-and-thread@1.0.0",
+			"read:aidash.working-in-a-team@1.0.0",
+			"read:aidash.approvals-and-sign-in@1.0.0",
+			"read:aidash.scratch-space-and-drives@1.0.0",
+			"read:aidash.memory-and-history@1.0.0",
+			"read:aidash.skill-creator@1.0.0",
+			"read:model@1.0.0",
+		]
 	);
 	assert!(scope.events.is_empty());
 }
@@ -807,12 +828,24 @@ fn task_assignment_obeys_delegation_independently_of_creation(
 }
 #[rstest::rstest]
 fn conjunctive_search_and_localization() {
-	let e = entry();
+	let mut e = entry();
 	validate(&e).unwrap();
+	e.config["bindings"] = json!([
+		{"kind":"skill","target":{"id":"receipt-check","version":"1.0.0"}},
+		{"kind":"tool","target":{"id":"spreadsheet","version":"1.0.0"}}
+	]);
 	assert!(
 		Search {
 			capability: Some("web.search".into()),
 			language: Some("JA".into()),
+			skill: Some("receipt-check".into()),
+			..Default::default()
+		}
+		.matches(&e)
+	);
+	assert!(
+		!Search {
+			skill: Some("spreadsheet".into()),
 			..Default::default()
 		}
 		.matches(&e)
@@ -1304,4 +1337,34 @@ async fn stored_texts_are_read_only_when_the_set_could_be_sent_whole() {
 		personal::deliver(&mut scope, &sources, &Budget::from_stable_quota(400_000)).await,
 		Err(Error::Conflict(_))
 	));
+}
+
+#[rstest]
+#[case::chatgpt(json!({"provider":"chatgpt","model_id":"gpt-fixture","endpoint":"https://api.openai.com/v1","plan_connection":"chatgpt","context_window":272_000,"provider_max_output_tokens":128_000,"modalities":["text"],"cost":{}}))]
+#[case::openrouter(json!({"provider":"openrouter","model_id":"openai/gpt-5.4","endpoint":"https://openrouter.ai/api/v1","provider_credential":"openrouter","context_window":272_000,"provider_max_output_tokens":128_000,"modalities":["text"],"cost":{}}))]
+#[case::keyless(json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"https://example.test/v1","context_window":272_000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}))]
+fn registry_validates_compaction_threshold_across_all_model_providers(#[case] base: Value) {
+	let validator = validation()
+		.with_provider_credentials(true)
+		.with_plan_connections(true);
+	for threshold in [
+		None,
+		Some(Value::Null),
+		Some(json!("maximum")),
+		Some(json!(1)),
+		Some(json!(272_000)),
+	] {
+		let mut entry = definition("compaction-ok", "model", base.clone());
+		if let Some(value) = threshold {
+			entry.config["compaction_threshold"] = value;
+		}
+		validator.validate_in(&entry, true).unwrap();
+		validator.validate_in(&entry, false).unwrap();
+	}
+	for invalid in [json!(0), json!(272_001), json!("automatic"), json!(-1)] {
+		let mut entry = definition("compaction-bad", "model", base.clone());
+		entry.config["compaction_threshold"] = invalid;
+		assert!(validator.validate_in(&entry, true).is_err());
+		assert!(validator.validate_in(&entry, false).is_err());
+	}
 }

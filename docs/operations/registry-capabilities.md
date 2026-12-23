@@ -20,18 +20,58 @@ calls with IDs, and accept the matching tool results in later messages.
 Every Run sends Native messages. Registration validates the definition without
 contacting its endpoint.
 
-## Sandboxed built-ins and page reading
+### OpenRouter Page Image evidence
 
-The Sandboxed tools (shell, code, package installs, outbound requests, patches and file sharing) and page reading are built-in definitions too, but each Tenant approves them before use, because they act outside Aidash (ADR 0034). The Deployment offers a group only when it runs its provider: a Deployment without a runner offers no shell or Python group, and one without `page_reading = true` under `[research_providers]` offers no page reading group. Startup and Tenant creation write the offered groups into every Tenant's Registry, unapproved.
+For a Work Queue that requires Page Image evidence, verify that the OpenRouter
+account and each eligible Media Route honor the request to disable context
+compression. Check account and organization settings for forced compression,
+including **Prevent overrides**. Probe the selected wire API with known content
+in the middle of a long request. Keep the probe record in the Media Route's
+`source` and set a short validity period. If you cannot verify the result,
+omit `compression_opt_out`. Ordinary media inference still uses the approved
+routes. An Accepted Response supplies new [Media Delivery evidence](../adr/0211-evidence-for-a-work-queue-item.md)
+only if every possible route for the request has current verification.
 
-| Group           | Bundle                        | Operations                                         |
-| --------------- | ----------------------------- | -------------------------------------------------- |
-| `shell`         | `aidash.bundle.shell`         | `shell`, `shell_poll`, `shell_cancel`              |
-| `python`        | `aidash.bundle.python`        | `code_interpreter`, `python_poll`, `python_cancel` |
-| `outbound_get`  | `aidash.bundle.outbound_get`  | `outbound_get`                                     |
-| `apply_patch`   | `aidash.bundle.apply_patch`   | `apply_patch`                                      |
-| `file_share`    | `aidash.bundle.file_share`    | `file_share`                                       |
-| `research_page` | `aidash.bundle.research_page` | `research.page@1`: `fetch`                         |
+After verification, set the optional `compression_opt_out` string in each
+`media_routes` entry. This example computes the value locally from the Provider
+Credential metadata, model configuration and route. Use UTC Unix milliseconds
+for both times. Keep the credential ID local and never enter Key Material.
+
+```python
+import hashlib
+import json
+
+def compression_opt_out(credential, model, route, verified_ms, expires_ms):
+    approval = [
+        "openrouter/context-compression:disabled/v1",
+        credential["id"], credential["revision"], model["model_id"],
+        model.get("wire_api") or "chat", (model.get("provider_route") or {}).get("tag"),
+        route["tag"], route["formats"], route["source"], verified_ms, expires_ms,
+    ]
+    payload = json.dumps(approval, ensure_ascii=False, separators=(",", ":")).encode()
+    return "sha256:" + hashlib.sha256(payload).hexdigest()
+```
+
+Set `wire_api` in the model definition before computing the digest. A new
+definition that omits it and carries `compression_opt_out` is registered with
+`chat`, the value this example assumes.
+
+The digest binds the administrator's verification to the exact settings. It
+does not query the account. Repeat the check and register a new model version
+when account settings, credentials, routes or the wire API change. Existing
+Runs retain their pinned model and Provider Credential. Rotating the key
+invalidates the verification even if the credential ID stays the same.
+
+## Sandboxed Built-ins and Preinstalled tools
+
+Sandboxed Built-ins use Aidash or an Execution Pod. A Tenant approves a Sandboxed group before use (ADR 0034). The Deployment offers shell and Python groups when it has a runner. Startup and Tenant creation seed the groups into every Tenant’s Registry.
+
+| Group         | Bundle                      | Operations                                         |
+| ------------- | --------------------------- | -------------------------------------------------- |
+| `shell`       | `aidash.bundle.shell`       | `shell`, `shell_poll`, `shell_cancel`              |
+| `python`      | `aidash.bundle.python`      | `code_interpreter`, `python_poll`, `python_cancel` |
+| `apply_patch` | `aidash.bundle.apply_patch` | `apply_patch`                                      |
+| `file_share`  | `aidash.bundle.file_share`  | `file_share`                                       |
 
 `shell` and `code_interpreter` wait for completion by default without another
 model call. Their poll companions do the same: `wait_seconds` defaults to 300,
@@ -44,7 +84,17 @@ output; if the window has advanced past an older offset, the reply starts at the
 available window. When nothing has changed they omit `output` and set
 `output_unchanged`.
 
-Sandboxed operations have the `sandboxed` tier and page reading the `research` tier, a name kept from the removed Research category (ADR 0138). Page reading is `aidash.research.page.fetch@2.0.0` with the default Model alias `research_fetch`. It takes `url` and an optional 1-based `part`, fetches the page again on every call and returns one bounded part of its text; each call waits for a Tool call approval, and a Run grant covers one host until the next input from a person. Descriptors with a `core.` or `research.` provider cannot be registered by Tenants. Brave search, the fixture provider and page reading's `find` and `view` are removed; their definitions stay so pinned Agent versions resolve, but they no longer bind.
+The Deployment seeds the existing Tool definitions for Page reading, `outbound_get` and OpenRouter Provider tools as External Preinstalled tools (ADR 0187); internal tools seeded with Tenant enable/disable controls (such as Built-in Memory tools under ADR 0241) are Internal Preinstalled tools. Their saved IDs and versions remain usable. Bind Preinstalled tools under `deferred@1` and load each alias before calling it. For External Preinstalled tools, a read-only operation skips Catalog Approval and Tool call approval, while an operation with effects needs both; Internal Preinstalled tools follow the confirmation and authorization rules in their governing ADR rather than external MCP hints. Preinstalled MCP tools use the service's positive `readOnlyHint`, checked again before a read dispatch. [MCP tool annotations](https://blog.modelcontextprotocol.io/posts/2026-03-16-tool-annotations/)
+
+Page reading is `aidash.research.page.fetch@2.0.0`, exposed as `research_fetch`. It takes `url` and an optional 1-based `part`, reads the page again on each call and returns one bounded part of its text. The Deployment can configure its page reader with `[research_providers].page_reading`. Deferred `outbound_get` keeps its Deployment origin allowlist and destination policy checks. Saved Agents on legacy Exposure retain the historical outbound authorization flow.
+
+Web request is `aidash.web_request@1.0.0`, exposed as `web_request`. It takes an HTTP `method`, a `url` and optional textual `body`. It uses public destinations and checks each redirect before following it. Cross-origin redirects can continue a body-free GET or HEAD. GET and HEAD are reads. Other methods need the effect approval. The Run's Context Journal records the status, a text excerpt when decodable, and the full response's file ID, digest and size. Storage availability bounds the retained response. Request and response body bytes use the Deployment's Egress prices and count against the Run's Budget. [HTTP semantics and redirects](https://www.rfc-editor.org/rfc/rfc9110.html)
+
+A Tenant Administrator can update `disabled_preinstalled_tools` in `PUT /api/tenants/{tenant}/execution-settings` with the current revision. List the tool IDs to turn off for all versions. An empty list enables them all. Omission preserves the current choices. Reseeding writes definitions independently of those choices.
+
+An OAuth or key-backed Preinstalled connection uses existing personal credentials when present. Self-hosted and Dedicated can try without credentials and ask through the Run's connection request after an authentication refusal. Cloud asks before sending an unauthenticated call. The key prompt can save a personal key, or a Tenant key when the requester is a Tenant Administrator with secret management permission. A personal key takes precedence. The tool's definition binds its named key to its service host.
+
+OpenRouter Provider tools still need the applicable Data Protection Level. Supported read-only operations are Web search, Web fetch, Datetime and Tool search. Shell, Fusion, Advisor and Subagent run inside inference, where the provider can't wait for an Aidash approval of an individual effect. They remain out of inference requests. The experimental Model search operation also stays out pending an official contract. [OpenRouter server tools](https://openrouter.ai/tools/), [Tool search](https://openrouter.ai/tool/tool-search/)
 
 A Tenant subject with `catalog.approve` approves a group by approving its bundle and every member in one `POST /api/authorization/{tenant}/catalog/approvals` request; a bundle's approval is refused while a member is unapproved. `task_assign` only starts a generation inside Aidash, so it is an ordinary built-in.
 
@@ -95,7 +145,7 @@ configuration cannot replace the adapter or its pinned references; private
 documents remain separately stored and must be available with the exact digest
 on the installing Node.
 
-Memory reads require a Memory provider Binding and the admitted recall/reflect
+For historical Hindsight-backed Agents (superseded across Stages 2–4 by the Internal Preinstalled `Memory Lookup` and `Memory Edit` tools in ADR 0241), memory reads require a Memory provider Binding and the admitted recall/reflect
 operations. An Agent whose only memory Binding is a native conversation or
 semantic memory source is not offered `memory_recall`, `memory_reflect` or
 `memory_mutate`; that memory reaches the model only as automatic context.
@@ -771,12 +821,12 @@ resume old software against new-contract Runs. Runtime acceptance is per
 architecture and deployment; portable tests and hosted CI do not certify a
 production isolation profile.
 
-## Native Memory providers
+## Native Memory providers (historical; superseded by ADR 0241–0242)
 
-A `memory` Binding may target the immutable Rust Hindsight provider. Its exact extraction, derivation, reflection, embedding, reranker and tokenizer dependencies join the admitted closure. Native thread `source` Bindings must share one exact provider, use compatible embedding configuration and fit its policy bounds; participant Sources must use the Agent's Memory provider. The Agent schema remains Binding-only. The `memory_mutate`, `memory_recall` and `memory_reflect` operations replace the historical `memory_write` operation. Cached native memory observations recheck current visibility before restart recovery uses them.
+A `memory` Binding may target the immutable Rust Hindsight provider during the transitional stages before Stage 4 removal (ADR 0241). Its exact extraction, derivation, reflection, embedding, reranker and tokenizer dependencies join the admitted closure. Native thread `source` Bindings must share one exact provider, use compatible embedding configuration and fit its policy bounds; participant Sources must use the Agent's Memory provider. The Agent schema remains Binding-only. The `memory_mutate`, `memory_recall` and `memory_reflect` operations replace the historical `memory_write` operation. Cached native memory observations recheck current visibility before restart recovery uses them.
 
 A `memory` descriptor's configuration is the `ProviderConfig` in `crates/aidash-domain/src/memory.rs`: the engine and its policy only. It rejects unknown fields, so do not add operation, pinning, disclosure or binding controls to it. Those are separate Registry and admission controls: the memory operations are their own builtin Tool descriptors, the admitted Binding snapshot pins exact versions, authorization governs disclosure, and the Agent's Binding list selects the provider. Private memory bodies and credentials are not part of a descriptor: they stay in authorized provider storage, and catalog metadata never exposes them (see [Registry boundary](../architecture.md#registry-boundary)). The memory contracts that these providers serve are described in [architecture](../architecture.md#memory-contracts).
 
 Page reading's definitions moved to `2.0.0` when it became an ordinary tool
 (#987). Earlier declarations remain immutable and are left in place during
-seeding; approve and bind `2.0.0` to read pages.
+seeding. Bind `2.0.0` under `deferred@1` to read pages.

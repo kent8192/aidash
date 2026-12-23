@@ -5,6 +5,7 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::harness::Harness;
+use reinhardt::query::ExprTrait as _;
 use serde_json::{Value, json};
 use uuid::Uuid;
 #[path = "../../execution/tests/support/fixtures.rs"]
@@ -30,7 +31,8 @@ async fn thread_live_runs_continue_to_an_older_paused_run(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, task) = common::bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token, task) =
+		common::bootstrap_unassigned(&f, &app, "http://127.0.0.1:9", false, false).await;
 	let thread: Uuid = sqlx::query_scalar("SELECT thread_id FROM tasks WHERE id = $1")
 		.bind(task)
 		.fetch_one(f.store.pool.fixture_driver())
@@ -50,20 +52,40 @@ async fn thread_live_runs_continue_to_an_older_paused_run(
 		.fetch_one(f.store.pool.fixture_driver())
 		.await
 		.unwrap();
-	sqlx::query(
-		"UPDATE task_executions SET control = 'PAUSED', updated_at = now() - interval '30 days' WHERE id = $1",
+	let mut tx = f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(old)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(reinhardt::query::Alias::new("control"), "PAUSED")
+				.value_expr(
+					reinhardt::query::Alias::new("updated_at"),
+					reinhardt::query::Expr::cust("now() - interval '30 days'"),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(old)),
+				);
+		},
 	)
-	.bind(old)
-	.execute(f.store.pool.fixture_driver())
 	.await
 	.unwrap();
+	tx.commit().await.unwrap();
 	for _ in 0..50 {
 		let (status, task) = common::request(
 			&app,
 			&token,
 			"POST",
 			&format!("/api/threads/{thread}/tasks"),
-			json!({"title":"New task", "description":"New run"}),
+			json!({"title":"New task", "description":"New run","parent_id":task}),
 		)
 		.await;
 		assert_eq!(status, 200, "{task}");
@@ -116,7 +138,8 @@ async fn a_walk_over_two_runs_with_one_binding_decides_each_definition_once(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, first) = common::bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token, first) =
+		common::bootstrap_unassigned(&f, &app, "http://127.0.0.1:9", false, false).await;
 	// A second Task of the same Thread, claimed by the same Agent, so both Runs name one Binding.
 	let run = |task: Uuid| {
 		json!({"revision":0,"agent":{"id":"research","version":"1.0.0"}}).to_string()
@@ -133,7 +156,7 @@ async fn a_walk_over_two_runs_with_one_binding_decides_each_definition_once(
 		&token,
 		"POST",
 		&format!("/api/threads/{thread}/tasks"),
-		json!({"title":"Second","description":"Same Binding"}),
+		json!({"title":"Second","description":"Same Binding","parent_id":first}),
 	)
 	.await;
 	assert_eq!(status, 200, "{second}");
@@ -208,7 +231,8 @@ async fn one_worker_boundary_writes_the_registry_read_rows_it_wrote_before(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, task) = common::bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token, task) =
+		common::bootstrap_unassigned(&f, &app, "http://127.0.0.1:9", false, false).await;
 	let (status, body) = common::request(
 		&app,
 		&token,
@@ -244,8 +268,10 @@ async fn one_worker_boundary_writes_the_registry_read_rows_it_wrote_before(
 	// artifact tool, one more default tool.
 	// 58 with drive_copy (#1176), one more default tool.
 	// 60 with task_outcome (#1190), the required outcome declaration.
+	// 84 with the twelve built-in Skills (#1355): each seeded Skill adds one
+	// resource read twice per boundary, like every other definition.
 	assert!(
-		total <= 60,
+		total <= 84,
 		"a boundary writes no more than before: {total} {written:?}"
 	);
 	assert!(total > 0, "the boundary decided nothing");
@@ -262,7 +288,8 @@ async fn state_decisions_stay_bounded_when_threads_and_runs_double(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, first_task) = common::bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token, first_task) =
+		common::bootstrap_unassigned(&f, &app, "http://127.0.0.1:9", false, false).await;
 
 	let (status, first_run) = common::request(
 		&app,
@@ -294,8 +321,38 @@ async fn state_decisions_stay_bounded_when_threads_and_runs_double(
 		resume: aidash_domain::ResumeState::Ready(aidash_domain::ReadyState {}),
 	}));
 	let pending = aidash_domain::run_state::encode(&waiting, &Default::default()).unwrap();
-	sqlx::query("UPDATE task_executions SET phase = 'WAITING', pending = $1, created_at = now() - interval '30 days', updated_at = now() - interval '30 days' WHERE id = $2")
-		.bind(pending).bind(run_id).execute(f.store.pool.fixture_driver()).await.unwrap();
+	let mut tx = f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run_id)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(reinhardt::query::Alias::new("phase"), "WAITING")
+				.value(reinhardt::query::Alias::new("pending"), pending)
+				.value_expr(
+					reinhardt::query::Alias::new("created_at"),
+					reinhardt::query::Expr::cust("now() - interval '30 days'"),
+				)
+				.value_expr(
+					reinhardt::query::Alias::new("updated_at"),
+					reinhardt::query::Expr::cust("now() - interval '30 days'"),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(run_id)),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	let count = || async {
 		sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM authorization_decisions")
 			.fetch_one(f.store.pool.fixture_driver())
@@ -311,30 +368,45 @@ async fn state_decisions_stay_bounded_when_threads_and_runs_double(
 				&token,
 				"POST",
 				"/api/threads",
-				json!({"title":"Window"}),
+				json!({"title":"Window","request":"Create a run","target_kind":"node","target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
 			)
 			.await;
 			assert_eq!(status, 200, "{thread}");
+			let task = &thread["task"];
 			let thread = thread["id"].as_str().unwrap();
 			if !measurements.is_empty() {
 				// Add older history while keeping the current windows identical.
-				sqlx::query(
-					"UPDATE threads SET created_at = created_at - interval '1 year' WHERE id = $1",
+				let thread_id = Uuid::parse_str(thread).unwrap();
+				let mut tx = f
+					.store
+					.pool
+					.begin(&aidash_application::tenancy::TEST_FIXTURE)
+					.await
+					.unwrap();
+				aidash_server::database::lock_order::execute_update_for_mode(
+					tx.as_mut(),
+					aidash_server::database::lock_order::LockResource::Threads,
+					vec![aidash_server::database::lock_order::LockKey::Uuid(
+						thread_id,
+					)],
+					aidash_server::database::lock_order::LockMode::Update,
+					true,
+					|update| {
+						update
+							.value_expr(
+								reinhardt::query::Alias::new("created_at"),
+								reinhardt::query::Expr::cust("created_at - interval '1 year'"),
+							)
+							.and_where(
+								reinhardt::query::Expr::col("id")
+									.eq(reinhardt::query::Expr::value(thread_id)),
+							);
+					},
 				)
-				.bind(Uuid::parse_str(thread).unwrap())
-				.execute(f.store.pool.fixture_driver())
 				.await
 				.unwrap();
+				tx.commit().await.unwrap();
 			}
-			let (status, task) = common::request(
-				&app,
-				&token,
-				"POST",
-				&format!("/api/threads/{thread}/tasks"),
-				json!({"title":"Window task", "description":"Create a run"}),
-			)
-			.await;
-			assert_eq!(status, 200, "{task}");
 			let (status, run) = common::request(
 				&app,
 				&token,
@@ -345,13 +417,64 @@ async fn state_decisions_stay_bounded_when_threads_and_runs_double(
 			.await;
 			assert_eq!(status, 200, "{run}");
 		}
-		// Keep the newest Task and Run windows aligned with the newest Thread
-		// window: otherwise scheduler updates can change how many distinct
-		// Threads the windows happen to reference between the measurements.
-		sqlx::query("UPDATE tasks SET created_at = threads.created_at FROM threads WHERE tasks.thread_id = threads.id AND tasks.tenant = 'acme'")
+		// Align the Task, Run, and Conversation windows with the Thread window,
+		// so both measurements reference the same set of recent Threads.
+		let mut tx = f
+			.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::Tasks,
+			vec![aidash_server::database::lock_order::LockKey::All],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value_expr(
+						reinhardt::query::Alias::new("created_at"),
+						reinhardt::query::Expr::cust(
+							"(SELECT created_at FROM threads WHERE threads.id = tasks.thread_id)",
+						),
+					)
+					.and_where(
+						reinhardt::query::Expr::col("tenant")
+							.eq(reinhardt::query::Expr::value("acme")),
+					);
+			},
+		)
+		.await
+		.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::All],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value_expr(
+						reinhardt::query::Alias::new("updated_at"),
+						reinhardt::query::Expr::cust(
+							"(SELECT created_at FROM tasks WHERE tasks.id = task_executions.task_id)",
+						),
+					)
+					.and_where(
+						reinhardt::query::Expr::col("tenant")
+							.eq(reinhardt::query::Expr::value("acme")),
+					)
+					.and_where(
+						reinhardt::query::Expr::col("id").ne(reinhardt::query::Expr::value(run_id)),
+					);
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		sqlx::query("UPDATE conversations SET created_at = threads.created_at FROM threads WHERE conversations.thread_id = threads.id AND conversations.tenant = threads.tenant AND conversations.tenant = 'acme'")
 			.execute(f.store.pool.fixture_driver()).await.unwrap();
-		sqlx::query("UPDATE task_executions SET updated_at = tasks.created_at FROM tasks WHERE task_executions.task_id = tasks.id AND task_executions.tenant = 'acme' AND task_executions.id <> $1")
-			.bind(run_id).execute(f.store.pool.fixture_driver()).await.unwrap();
 		// Hold the independent event projection constant while changing the sizes
 		// of the Thread and Run collections.
 		sqlx::query("DELETE FROM events WHERE tenant = 'acme'")
@@ -502,8 +625,14 @@ async fn state_node_scope_empty_cursors_and_administrator_collections(
 		);
 		assert!(absent["next_cursors"][field].is_null());
 	}
-	let (status, admin) =
-		common::request(&app, &f.config.api_token, "GET", "/api/state", Value::Null).await;
+	let (status, admin) = common::request(
+		&app,
+		&common::administrator_token(&f.store.pool).await,
+		"GET",
+		"/api/state",
+		Value::Null,
+	)
+	.await;
 	assert_eq!(status, 200, "{admin}");
 	for field in [
 		"threads",

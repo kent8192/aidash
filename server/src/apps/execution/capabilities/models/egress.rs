@@ -1,5 +1,6 @@
 //! Metadata-only gateway request records and Scratch Space egress state.
 use chrono::{DateTime, Utc};
+use reinhardt::db::associations::ForeignKeyField;
 use reinhardt::model;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -16,6 +17,17 @@ pub struct RequestRecord {
 	pub run_id: Uuid,
 	#[field(field_type = "text")]
 	pub service: String,
+	/// Older requests without an admission pin cannot authorize attachment.
+	#[field(field_type = "text", null = true)]
+	#[serde(default)]
+	#[schemars(skip)]
+	pub service_version: Option<String>,
+	/// Only a pending server attachment has a deadline. Claiming it clears
+	/// this field even if the gateway never manages to settle the response.
+	#[field(null = true)]
+	#[serde(default)]
+	#[schemars(skip)]
+	pub attachment_deadline: Option<DateTime<Utc>>,
 	#[field(field_type = "text")]
 	pub method: String,
 	#[field(field_type = "text")]
@@ -86,8 +98,14 @@ pub struct ScopeDaily {
 	pub tenant: String,
 	#[field(field_type = "text")]
 	pub node: String,
-	#[field]
-	pub scope_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant", "node"],
+		db_constraint = "egress_scope_daily_scope_fkey",
+		db_index = false,
+		on_delete = Cascade
+	)]
+	pub scope: ForeignKeyField<ScopeState>,
 	#[field(field_type = "text")]
 	pub day: String,
 	#[field(field_type = "text")]
@@ -134,8 +152,14 @@ pub struct ScopeConnection {
 	pub tenant: String,
 	#[field(field_type = "text")]
 	pub node: String,
-	#[field]
-	pub scope_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant", "node"],
+		db_constraint = "egress_scope_connections_scope_fkey",
+		db_index = false,
+		on_delete = Cascade
+	)]
+	pub scope: ForeignKeyField<ScopeState>,
 	#[field(null = true, index = true)]
 	pub run_id: Option<Uuid>,
 	#[field(null = true)]
@@ -178,8 +202,14 @@ pub struct ScopeRefusal {
 	pub tenant: String,
 	#[field(field_type = "text")]
 	pub node: String,
-	#[field]
-	pub scope_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant", "node"],
+		db_constraint = "egress_scope_refusals_scope_fkey",
+		db_index = false,
+		on_delete = Cascade
+	)]
+	pub scope: ForeignKeyField<ScopeState>,
 	#[field]
 	pub minute: DateTime<Utc>,
 	/// Empty for the hosts past the per-minute cap, counted together.
@@ -201,8 +231,14 @@ pub struct ScopeEvent {
 	pub tenant: String,
 	#[field(field_type = "text")]
 	pub node: String,
-	#[field]
-	pub scope_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant", "node"],
+		db_constraint = "egress_scope_events_scope_fkey",
+		db_index = false,
+		on_delete = Cascade
+	)]
+	pub scope: ForeignKeyField<ScopeState>,
 	#[field(field_type = "text")]
 	pub kind: String,
 	#[field]
@@ -225,4 +261,43 @@ pub struct RunRevocation {
 	pub reason: String,
 	#[field(null = true)]
 	pub stopped_at: Option<DateTime<Utc>>,
+}
+
+/// Credential verifier shared by the server/worker issuers and Egress gateway.
+#[model(app_label = "execution", table_name = "workload_egress_credentials")]
+#[derive(Serialize, Deserialize)]
+pub struct EgressCredential {
+	#[field(primary_key = true, field_type = "text")]
+	pub digest: String,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field(field_type = "text")]
+	pub kind: String,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "workload_egress_credentials_space_id_fkey",
+		db_index = false,
+		on_delete = Cascade,
+		null = true
+	)]
+	pub space: ForeignKeyField<crate::apps::workspaces::models::ScratchSpace>,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "workload_egress_credentials_run_id_fkey",
+		db_index = false,
+		on_delete = Cascade,
+		null = true
+	)]
+	pub run: ForeignKeyField<crate::apps::execution::models::Run>,
+	#[field]
+	pub owner_id: Uuid,
+	#[field(field_type = "text", null = true)]
+	pub subject: Option<String>,
+	/// `personal` or `tenant`: whose API key an External Agent job was sent with.
+	#[field(field_type = "text", null = true)]
+	pub key_owner: Option<String>,
+	#[field(null = true)]
+	pub expires: Option<i64>,
 }

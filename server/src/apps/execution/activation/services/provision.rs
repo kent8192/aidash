@@ -25,15 +25,10 @@ impl SettingsView for ActivationTarget {
 		})?;
 		let nats_url = settings
 			.optional_path::<String>(&["deployment", "nats_url"])?
-			.unwrap_or_else(|| "nats://127.0.0.1:4222".into());
-		let url = reqwest::Url::parse(&nats_url).map_err(|_| {
-			BuildError::Deserialization("deployment.nats_url must identify a NATS server".into())
+			.unwrap_or_else(|| "tls://127.0.0.1:4222".into());
+		aidash_integrations::nats::connection::validate_address(&nats_url).map_err(|error| {
+			BuildError::Deserialization(format!("deployment.nats_url: {error}"))
 		})?;
-		if !matches!(url.scheme(), "nats" | "tls" | "ws" | "wss") || url.host_str().is_none() {
-			return Err(BuildError::Deserialization(
-				"deployment.nats_url must identify a NATS server".into(),
-			));
-		}
 		Ok(Self { node_id, nats_url })
 	}
 }

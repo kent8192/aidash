@@ -30,6 +30,16 @@ pub struct Detail {
 	pub summary: Summary,
 	pub manifest: Package,
 	pub audience: Audience,
+	/// The Recall of this exact version, shown to everyone who reads it.
+	pub recall: Option<Recall>,
+}
+
+/// The public part of a Recall: why and when the version was stopped.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "MarketplaceRecall")]
+pub struct Recall {
+	pub reason: String,
+	pub recalled_at: chrono::DateTime<chrono::Utc>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -79,6 +89,14 @@ pub struct InstallationRevision {
 pub struct PublicationPreview {
 	pub allowed: bool,
 	pub version: Option<String>,
+	/// The digest of the Playbook document this preview showed. A publication
+	/// request must echo it, and a digest that does not match the stored
+	/// document is refused (contract section 6). Absent for every other kind.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub document_digest: Option<String>,
+	/// Exact Playbook config in the outgoing manifest.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub document: Option<Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -111,7 +129,7 @@ pub struct Version {
 	pub lineage: BTreeSet<ConsentEdge>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Dependency {
 	pub reference: EntityRef,
 	pub kind: String,

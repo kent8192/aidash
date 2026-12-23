@@ -15,14 +15,14 @@ fn patch_dispatch() -> PatchDispatch {
 
 // Registry provider availability reads the Deployment profile from the process
 // environment. Give this test its own profile so it can seed the Scratch tools.
-async fn with_runner_profile() {
+pub(super) async fn with_runner_profile() {
 	let root = tempfile::tempdir().unwrap();
 	let profile = root.path().join("profile.json");
 	std::fs::write(
 		&profile,
 		json!({
 			"admission":true, "storage":root.path().join("storage"),
-			"runner":{"endpoint":"http://127.0.0.1:19999","token_env":"AIDASH_COMMAND_CLEANUP_TEST_TOKEN",
+			"runner":{"endpoint":"http://127.0.0.1:19999",
 				"image":"stub","runtime_class":"stub","namespace":"stub"},
 		})
 		.to_string(),

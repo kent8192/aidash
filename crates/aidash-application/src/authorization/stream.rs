@@ -45,6 +45,7 @@ pub async fn authority(scope: &dyn StreamAuthorityStore, thread: Option<Uuid>) -
 		let owner = crate::ports::authorization::threads::ThreadOwner {
 			owner: current.owner_subject.ok_or(Error::Forbidden)?,
 			duty_id: current.duty_id,
+			conducted: current.conducted,
 		};
 		let environment = json!({"node_id":scope.node_id(),"transport":"api"});
 		for action in ["thread.read", "thread.events"] {
@@ -60,21 +61,24 @@ pub async fn authority(scope: &dyn StreamAuthorityStore, thread: Option<Uuid>) -
 				environment: environment.clone(),
 			};
 			let decision = snapshot.bundle.evaluate(&input);
-			if decision.allowed {
+			let member_only = owner.conducted && owner.owner != scope.subject();
+			if decision.allowed && !member_only {
 				continue;
 			}
 			// A stream is a person's view, so a Node administrator reads the
 			// Thread's events as a read of the Thread would (#1008, ADR 0140).
 			let node = current.node.as_ref().ok_or(Error::Forbidden)?;
-			let administers = super::threads::node_administrator_reads(action, &decision, true)
-				&& snapshot
-					.bundle
-					.evaluate(&super::threads::node_administer(
-						scope.subject().into(),
-						node.clone(),
-						environment.clone(),
-					))
-					.allowed;
+			let mut check = super::threads::node_administer(
+				scope.subject().into(),
+				node.clone(),
+				environment.clone(),
+			);
+			if current.conducted {
+				check.action = "node.use".into();
+			}
+			let administers = (decision.allowed
+				|| super::threads::node_administrator_reads(action, &decision, true))
+				&& snapshot.bundle.evaluate(&check).allowed;
 			if !administers {
 				return Err(Error::Forbidden);
 			}

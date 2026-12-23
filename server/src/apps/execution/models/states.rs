@@ -53,6 +53,10 @@ pub enum InvocationStatus {
 	#[model_enum(value = "REFUSED")]
 	#[serde(rename = "REFUSED")]
 	Refused,
+	/// A call whose Run ended or moved on before its outcome was recorded (#1195).
+	#[model_enum(value = "UNRECORDED")]
+	#[serde(rename = "UNRECORDED")]
+	Unrecorded,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, ModelEnum)]

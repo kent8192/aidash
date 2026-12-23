@@ -368,9 +368,9 @@ impl application::Scope for Scope<'_> {
 		authorize_live(self.access, live.run_id)
 			.await
 			.map_err(|error| match error {
-				NativeError::Forbidden | NativeError::NotFound(_) => {
-					NativeError::NotFound("live preview unavailable".into())
-				}
+				NativeError::Forbidden
+				| NativeError::ForbiddenBecause(_)
+				| NativeError::NotFound(_) => NativeError::NotFound("live preview unavailable".into()),
 				error => error,
 			})?;
 		let preview = match preview_of_live(self.access, id).await? {
@@ -495,7 +495,7 @@ async fn insert_handover_preview(
 			return Ok(existing);
 		}
 	}
-	Err(NativeError::External(
+	Err(NativeError::Internal(
 		"preview label could not be allocated".into(),
 	))
 }
@@ -542,7 +542,7 @@ async fn insert_live_preview(
 			return Ok(existing);
 		}
 	}
-	Err(NativeError::External(
+	Err(NativeError::Internal(
 		"preview label could not be allocated".into(),
 	))
 }
@@ -572,101 +572,136 @@ struct Resolved {
 }
 
 impl Gateway {
-	async fn viewer_access(
+	#[allow(clippy::too_many_arguments)]
+	async fn with_viewer_access<T>(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		subject: String,
 		credential_id: Uuid,
 		origin: &str,
 		peer: (Option<String>, Option<String>, Option<String>, Option<Uuid>),
-	) -> NativeResult<Access> {
-		let (sender, receiver, source_subject, run_id) = match peer {
-			(None, None, None, None) => {
-				return Access::begin(
-					&self.store,
-					&SubjectIdentity {
-						http_session: None,
-						credential_id,
-						tenant: tenant.to_owned(),
-						subject,
-					},
-				)
-				.await;
-			}
+		work: impl for<'a> AsyncFnOnce(&'a mut Access) -> NativeResult<T>,
+	) -> NativeResult<T> {
+		enum PeerExpectation {
+			Local,
+			Peer {
+				sender: String,
+				receiver: aidash_domain::nodes::NodeAddress,
+				source_subject: String,
+				run_id: Uuid,
+			},
+		}
+		let expectation = match peer {
+			(None, None, None, None) => PeerExpectation::Local,
 			(Some(sender), Some(receiver), Some(source_subject), Some(run_id)) => {
-				(sender, receiver, source_subject, run_id)
+				PeerExpectation::Peer {
+					sender,
+					receiver: aidash_domain::nodes::NodeAddress::parse(&receiver)?,
+					source_subject,
+					run_id,
+				}
 			}
 			_ => return Err(NativeError::Forbidden),
 		};
-		let f = self.runtime.as_ref().ok_or(NativeError::Forbidden)?;
-		let receiver = aidash_domain::nodes::NodeAddress::parse(&receiver)?;
-		let mut access = crate::apps::identity::services::peer::mapped_access(
-			f,
-			&receiver.node,
-			&sender,
-			&source_subject,
-		)
-		.await?;
-		access.set_node(receiver.node.clone());
-		if receiver.deployment != f.config.deployment
-			|| access.identity.tenant != tenant
-			|| access.identity.subject != subject
-			|| access.identity.credential_id != credential_id
-		{
-			return Err(NativeError::Forbidden);
+		match &expectation {
+			PeerExpectation::Local => {
+				let identity = SubjectIdentity {
+					http_session: None,
+					credential_id,
+					tenant: tenant.to_owned(),
+					subject: subject.clone(),
+				};
+				Access::scoped(outside, &self.store, &identity, work).await
+			}
+			PeerExpectation::Peer {
+				sender,
+				receiver,
+				source_subject,
+				run_id,
+			} => {
+				let setup = async || {
+					let f = self.runtime.as_ref().ok_or(NativeError::Forbidden)?;
+					let mut access = crate::apps::identity::services::peer::mapped_access(
+						f,
+						&receiver.node,
+						sender,
+						source_subject,
+					)
+					.await?;
+					access.set_node(receiver.node.clone());
+					Ok(Some(access))
+				};
+				Access::scoped_with_setup(outside, setup, async |access| {
+					let f = self.runtime.as_ref().ok_or(NativeError::Forbidden)?;
+					if receiver.deployment != f.config.deployment
+						|| access.identity.tenant != tenant
+						|| access.identity.subject != subject
+						|| access.identity.credential_id != credential_id
+					{
+						return Err(NativeError::Forbidden);
+					}
+					let sender_node = aidash_domain::nodes::NodeAddress::parse(sender)?;
+					let registration =
+						crate::apps::identity::repositories::node_registrations::get_locked(
+							&mut **access.tx,
+							tenant,
+							receiver.node.as_str(),
+							&sender_node,
+							true,
+						)
+						.await?
+						.ok_or(NativeError::Forbidden)?;
+					let expected_origin = if sender_node.deployment == f.config.deployment {
+						f.config.dashboard_origin.as_str()
+					} else {
+						registration
+							.dashboard_origin
+							.as_deref()
+							.ok_or(NativeError::Forbidden)?
+					};
+					if !registration.enabled
+						|| aidash_domain::preview::origin(expected_origin)?
+							!= aidash_domain::preview::origin(origin)?
+					{
+						return Err(NativeError::Forbidden);
+					}
+					let record = peer_run_admission(access, *run_id, sender).await?;
+					let description: aidash_domain::federation::execution::Description =
+						serde_json::from_value(record.description)?;
+					if record.node != receiver.node.as_str()
+						|| record.tenant != tenant
+						|| record.credential_id != credential_id
+						|| description.source_subject != *source_subject
+						|| description.source_node != *sender
+						|| description.target_node != receiver.to_string()
+						|| description.expires_at <= Utc::now()
+					{
+						return Err(NativeError::Forbidden);
+					}
+					let persisted = crate::apps::execution::models::Run::read_in(
+						&mut **access.tx,
+						*run_id,
+						None,
+					)
+					.await?
+					.ok_or(NativeError::Forbidden)?;
+					// A delegated Run is fenced by its immutable admission; H does not
+					// create a local execution grant for it. The File or Live Working Area
+					// read below still checks current mapped-subject policy on every view.
+					if persisted.node != receiver.node
+						|| persisted.home_node != *sender
+						|| persisted.task_id != record.task_id
+						|| persisted.thread_id != description.task.thread_id
+					{
+						return Err(NativeError::Forbidden);
+					}
+					work(access).await
+				})
+				.await
+				.map(|value| value.expect("viewer access always opens"))
+			}
 		}
-		let sender_node = aidash_domain::nodes::NodeAddress::parse(&sender)?;
-		let registration = crate::apps::identity::repositories::node_registrations::get_locked(
-			&mut **access.tx,
-			tenant,
-			receiver.node.as_str(),
-			&sender_node,
-			true,
-		)
-		.await?
-		.ok_or(NativeError::Forbidden)?;
-		let expected_origin = if sender_node.deployment == f.config.deployment {
-			f.config.dashboard_origin.as_str()
-		} else {
-			registration
-				.dashboard_origin
-				.as_deref()
-				.ok_or(NativeError::Forbidden)?
-		};
-		if !registration.enabled
-			|| aidash_domain::preview::origin(expected_origin)?
-				!= aidash_domain::preview::origin(origin)?
-		{
-			return Err(NativeError::Forbidden);
-		}
-		let record = peer_run_admission(&mut access, run_id, &sender).await?;
-		let description: aidash_domain::federation::execution::Description =
-			serde_json::from_value(record.description)?;
-		if record.node != receiver.node.as_str()
-			|| record.tenant != tenant
-			|| record.credential_id != credential_id
-			|| description.source_subject != source_subject
-			|| description.source_node != sender
-			|| description.target_node != receiver.to_string()
-			|| description.expires_at <= Utc::now()
-		{
-			return Err(NativeError::Forbidden);
-		}
-		let persisted =
-			crate::apps::execution::models::Run::read_in(&mut **access.tx, run_id, None)
-				.await?
-				.ok_or(NativeError::Forbidden)?;
-		// A delegated Run is fenced by its immutable admission; H does not
-		// create a local execution grant for it. The File or Live Working Area
-		// read below still checks current mapped-subject policy on every view.
-		if persisted.node != receiver.node
-			|| persisted.home_node != sender
-			|| persisted.task_id != record.task_id
-			|| persisted.thread_id != description.task.thread_id
-		{
-			return Err(NativeError::Forbidden);
-		}
-		Ok(access)
 	}
 
 	async fn resolve(&self, host: &str) -> NativeResult<Resolved> {
@@ -721,111 +756,116 @@ impl Gateway {
 		})
 	}
 
-	async fn exchange_native(&self, host: &str, ticket: &str) -> NativeResult<Exchange> {
+	async fn exchange_native(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		host: &str,
+		ticket: &str,
+	) -> NativeResult<Exchange> {
 		let preview = self.resolve(host).await?;
 		let secret = PreviewSecret::parse(ticket)?;
-		let mut tenant = self
-			.store
+		let scope = TenancyScope::tenant(&preview.tenant)?;
+		self.store
 			.pool
-			.begin(&TenancyScope::tenant(&preview.tenant)?)
-			.await?;
-		let consumed: Option<ConsumedTicket> = crate::database::native::query_as(
-			&Query::update()
-				.table(Alias::new("core_preview_tickets"))
-				.value_expr(Alias::new("used_at"), Expr::cust("now()"))
-				.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(secret.digest())))
-				.and_where(Expr::col(Alias::new("preview_id")).eq(Expr::value(preview.preview_id)))
-				.and_where(Expr::col(Alias::new("used_at")).is_null())
-				.and_where(Expr::cust("expires_at > now()"))
-				.returning([
-					Alias::new("preview_id"),
-					Alias::new("subject"),
-					Alias::new("credential_id"),
-					Alias::new("origin"),
-					Alias::new("peer_sender"),
-					Alias::new("peer_receiver"),
-					Alias::new("peer_subject"),
-					Alias::new("peer_run_id"),
-				])
-				.to_string(PostgresQueryBuilder),
-		)
-		.columns(&[
-			"preview_id",
-			"subject",
-			"credential_id",
-			"origin",
-			"peer_sender",
-			"peer_receiver",
-			"peer_subject",
-			"peer_run_id",
-		])
-		.fetch_optional(&mut *tenant)
-		.await?;
-		let Some(ConsumedTicket {
-			preview_id,
-			subject,
-			credential_id,
-			origin,
-			peer_sender: sender,
-			peer_receiver: receiver,
-			peer_subject: source,
-			peer_run_id: run_id,
-		}) = consumed
-		else {
-			tenant.rollback().await?;
-			return Err(NativeError::Forbidden);
-		};
-		if preview_id != preview.preview_id {
-			tenant.rollback().await?;
-			return Err(NativeError::Forbidden);
-		}
-		let session = PreviewSecret::generate()?;
-		let expires_at = Utc::now()
-			+ chrono::TimeDelta::try_seconds(aidash_domain::preview::SESSION_SECONDS)
-				.expect("Preview session lifetime fits");
-		let insert = Query::insert()
-			.into_table(Alias::new("core_preview_sessions"))
-			.columns(
-				[
-					"id",
-					"tenant",
+			.scoped_with(outside, &scope, async |tenant| {
+				let consumed: Option<ConsumedTicket> = crate::database::native::query_as(
+					&Query::update()
+						.table(Alias::new("core_preview_tickets"))
+						.value_expr(Alias::new("used_at"), Expr::cust("now()"))
+						.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(secret.digest())))
+						.and_where(
+							Expr::col(Alias::new("preview_id")).eq(Expr::value(preview.preview_id)),
+						)
+						.and_where(Expr::col(Alias::new("used_at")).is_null())
+						.and_where(Expr::cust("expires_at > now()"))
+						.returning([
+							Alias::new("preview_id"),
+							Alias::new("subject"),
+							Alias::new("credential_id"),
+							Alias::new("origin"),
+							Alias::new("peer_sender"),
+							Alias::new("peer_receiver"),
+							Alias::new("peer_subject"),
+							Alias::new("peer_run_id"),
+						])
+						.to_string(PostgresQueryBuilder),
+				)
+				.columns(&[
 					"preview_id",
 					"subject",
 					"credential_id",
+					"origin",
 					"peer_sender",
 					"peer_receiver",
 					"peer_subject",
 					"peer_run_id",
-					"origin",
-					"digest",
-					"expires_at",
-				]
-				.map(Alias::new),
-			)
-			.values(vec![
-				Uuid::new_v4().into(),
-				preview.tenant.clone().into(),
-				preview.preview_id.into(),
-				subject.into(),
-				credential_id.into(),
-				sender.into_value(),
-				receiver.into_value(),
-				source.into_value(),
-				run_id.into_value(),
-				origin.into(),
-				session.digest().into(),
-				expires_at.into(),
-			])
-			.map_err(NativeError::Invalid)?
-			.to_string(PostgresQueryBuilder);
-		crate::database::native::query(&insert)
-			.execute(&mut *tenant)
-			.await?;
-		tenant.commit().await?;
-		Ok(Exchange {
-			cookie: session,
-			max_age: aidash_domain::preview::SESSION_SECONDS,
-		})
+				])
+				.fetch_optional(&mut **tenant)
+				.await?;
+				let Some(ConsumedTicket {
+					preview_id,
+					subject,
+					credential_id,
+					origin,
+					peer_sender: sender,
+					peer_receiver: receiver,
+					peer_subject: source,
+					peer_run_id: run_id,
+				}) = consumed
+				else {
+					return Err(NativeError::Forbidden);
+				};
+				if preview_id != preview.preview_id {
+					return Err(NativeError::Forbidden);
+				}
+				let session = PreviewSecret::generate()?;
+				let expires_at = Utc::now()
+					+ chrono::TimeDelta::try_seconds(aidash_domain::preview::SESSION_SECONDS)
+						.expect("Preview session lifetime fits");
+				let insert = Query::insert()
+					.into_table(Alias::new("core_preview_sessions"))
+					.columns(
+						[
+							"id",
+							"tenant",
+							"preview_id",
+							"subject",
+							"credential_id",
+							"peer_sender",
+							"peer_receiver",
+							"peer_subject",
+							"peer_run_id",
+							"origin",
+							"digest",
+							"expires_at",
+						]
+						.map(Alias::new),
+					)
+					.values(vec![
+						Uuid::new_v4().into(),
+						preview.tenant.clone().into(),
+						preview.preview_id.into(),
+						subject.into(),
+						credential_id.into(),
+						sender.into_value(),
+						receiver.into_value(),
+						source.into_value(),
+						run_id.into_value(),
+						origin.into(),
+						session.digest().into(),
+						expires_at.into(),
+					])
+					.map_err(NativeError::Invalid)?
+					.to_string(PostgresQueryBuilder);
+				crate::database::native::query(&insert)
+					.execute(&mut **tenant)
+					.await?;
+				Ok(Exchange {
+					cookie: session,
+					max_age: aidash_domain::preview::SESSION_SECONDS,
+				})
+			})
+			.await
 	}
 
 	async fn served_native(&self, tenant: &str, session: Uuid, bytes: u64) -> NativeResult<()> {
@@ -851,17 +891,21 @@ impl Gateway {
 impl Gateway {
 	async fn live_native(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		host: &str,
 		cookie: &str,
 		activity: bool,
 	) -> NativeResult<Option<application::Proxy>> {
 		let resolved = match self.resolve(host).await {
 			Ok(resolved) => resolved,
-			Err(NativeError::Forbidden) => return Ok(None),
+			Err(NativeError::Forbidden | NativeError::ForbiddenBecause(_)) => return Ok(None),
 			Err(error) => return Err(error),
 		};
 		if resolved.kind == aidash_domain::preview::HANDOVER_KIND {
-			return self.handover_native(resolved, cookie).await.map(Some);
+			return self
+				.handover_native(outside, resolved, cookie)
+				.await
+				.map(Some);
 		}
 		let live_id = resolved
 			.live_preview_id
@@ -922,77 +966,94 @@ impl Gateway {
 			return Err(NativeError::Forbidden);
 		}
 		crate::database::authority_change::enter(&self.store.pool, &resolved.tenant).await;
-		let mut access = self
-			.viewer_access(
+		let live = match self
+			.with_viewer_access(
+				outside,
 				&resolved.tenant,
 				subject,
 				credential_id,
 				&origin,
 				(sender, receiver, source, run_id),
+				async |access| {
+					let now = Utc::now();
+					// A stop the gateway decides is committed before the request is refused:
+					// returning the refusal as an error would roll the stop back with it.
+					let row: CoreLivePreviews =
+						crate::database::lock_order::queries::query_optional_model(
+							&mut **access.tx,
+							crate::database::lock_order::LockResource::CoreLivePreviews,
+							vec![crate::database::lock_order::LockKey::Uuid(live_id)],
+							crate::database::lock_order::LockMode::Update,
+							None,
+							Query::select()
+								.column(reinhardt::query::ColumnRef::Asterisk)
+								.from(Alias::new(CoreLivePreviews::table_name()))
+								.and_where(Expr::col("id").eq(Expr::value(live_id)))
+								.to_owned(),
+						)
+						.await?
+						.ok_or(NativeError::Forbidden)?;
+					let mut live = super::live_previews::domain(row)?;
+					if !matches!(live.state, LiveState::Running | LiveState::Stale) {
+						return Err(NativeError::Forbidden);
+					}
+					if let Some(reason) = live.expired(now) {
+						live.stopping(reason);
+						CoreLivePreviews::objects()
+							.save_with_executor(
+								&mut **access.tx,
+								&super::live_previews::to_row(&live),
+							)
+							.await
+							.map_err(reinhardt::core::exception::Error::from)?;
+						return Ok(Gate::Stopped(NativeError::Conflict(
+							"PREVIEW_EXPIRED".into(),
+						)));
+					}
+					// A Node on the Run's chain did not answer its Read Recheck: hold
+					// the responses back until a check is confirmed (ADR 0129).
+					if live.unconfirmed_since.is_some() {
+						return Err(NativeError::Conflict("PREVIEW_UNAVAILABLE".into()));
+					}
+					// Persist a confirmed loss of Run read authority. Transient errors do not stop the Pod.
+					match authorize_live(access, live.run_id).await {
+						Ok(()) => {}
+						Err(
+							error @ (NativeError::Forbidden
+							| NativeError::ForbiddenBecause(_)
+							| NativeError::Unauthorized
+							| NativeError::CredentialUnauthorized(_)
+							| NativeError::CredentialForbidden(_)
+							| NativeError::AccountSuspended { .. }
+							| NativeError::NotFound(_)),
+						) => {
+							live.stopping(StopReason::RunAuthorityRevoked);
+							CoreLivePreviews::objects()
+								.save_with_executor(
+									&mut **access.tx,
+									&super::live_previews::to_row(&live),
+								)
+								.await
+								.map_err(reinhardt::core::exception::Error::from)?;
+							return Ok(Gate::Stopped(error));
+						}
+						Err(error) => return Err(error),
+					}
+					if activity && now - live.last_request_at >= chrono::Duration::seconds(60) {
+						live.last_request_at = now;
+						CoreLivePreviews::objects()
+							.save_with_executor(
+								&mut **access.tx,
+								&super::live_previews::to_row(&live),
+							)
+							.await
+							.map_err(reinhardt::core::exception::Error::from)?;
+					}
+					Ok(Gate::Serve(live))
+				},
 			)
-			.await?;
-		let now = Utc::now();
-		// A stop the gateway decides is committed before the request is refused:
-		// returning the refusal as an error would roll the stop back with it.
-		let outcome: NativeResult<Gate> = async {
-			let row = CoreLivePreviews::objects()
-				.filter(CoreLivePreviews::field_id().eq(live_id))
-				.select_for_update()
-				.all_with_executor(&mut **access.tx)
-				.await
-				.map_err(reinhardt::core::exception::Error::from)?
-				.pop()
-				.ok_or(NativeError::Forbidden)?;
-			let mut live = super::live_previews::domain(row)?;
-			if !matches!(live.state, LiveState::Running | LiveState::Stale) {
-				return Err(NativeError::Forbidden);
-			}
-			if let Some(reason) = live.expired(now) {
-				live.stopping(reason);
-				CoreLivePreviews::objects()
-					.save_with_executor(&mut **access.tx, &super::live_previews::to_row(&live))
-					.await
-					.map_err(reinhardt::core::exception::Error::from)?;
-				return Ok(Gate::Stopped(NativeError::Conflict(
-					"PREVIEW_EXPIRED".into(),
-				)));
-			}
-			// A Node on the Run's chain did not answer its Read Recheck: hold
-			// the responses back until a check is confirmed (ADR 0129).
-			if live.unconfirmed_since.is_some() {
-				return Err(NativeError::Conflict("PREVIEW_UNAVAILABLE".into()));
-			}
-			// Persist a confirmed loss of Run read authority. Transient errors do not stop the Pod.
-			match authorize_live(&mut access, live.run_id).await {
-				Ok(()) => {}
-				Err(
-					error @ (NativeError::Forbidden
-					| NativeError::Unauthorized
-					| NativeError::CredentialUnauthorized(_)
-					| NativeError::CredentialForbidden(_)
-					| NativeError::AccountSuspended { .. }
-					| NativeError::NotFound(_)),
-				) => {
-					live.stopping(StopReason::RunAuthorityRevoked);
-					CoreLivePreviews::objects()
-						.save_with_executor(&mut **access.tx, &super::live_previews::to_row(&live))
-						.await
-						.map_err(reinhardt::core::exception::Error::from)?;
-					return Ok(Gate::Stopped(error));
-				}
-				Err(error) => return Err(error),
-			}
-			if activity && now - live.last_request_at >= chrono::Duration::seconds(60) {
-				live.last_request_at = now;
-				CoreLivePreviews::objects()
-					.save_with_executor(&mut **access.tx, &super::live_previews::to_row(&live))
-					.await
-					.map_err(reinhardt::core::exception::Error::from)?;
-			}
-			Ok(Gate::Serve(live))
-		}
-		.await;
-		let live = match access.finish(outcome).await? {
+			.await?
+		{
 			Gate::Serve(live) => live,
 			Gate::Stopped(refusal) => return Err(refusal),
 		};
@@ -1017,6 +1078,7 @@ impl Gateway {
 	/// still be open. The Pod address and port never reach the browser.
 	async fn handover_native(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		resolved: Resolved,
 		cookie: &str,
 	) -> NativeResult<application::Proxy> {
@@ -1082,40 +1144,42 @@ impl Gateway {
 			return Err(NativeError::Forbidden);
 		}
 		crate::database::authority_change::enter(&self.store.pool, &resolved.tenant).await;
-		let mut access = self
-			.viewer_access(
+		let screen_token = self
+			.with_viewer_access(
+				outside,
 				&resolved.tenant,
 				subject,
 				credential_id,
 				&origin,
 				(sender, receiver, source, run_id),
+				async |access| {
+					// The cookie is not authority: the request must still be open and
+					// the session's person must still be the Run's root person.
+					let row = handover_request(access, request_id)
+						.await?
+						.ok_or(NativeError::Forbidden)?;
+					if root_person(&self.store, row.run_id, &resolved.tenant)
+						.await?
+						.as_deref() != Some(access.identity.subject.as_str())
+					{
+						return Err(NativeError::Forbidden);
+					}
+					if row.answered
+						|| Utc::now()
+							>= row.created_at
+								+ chrono::Duration::seconds(
+									aidash_domain::browser::HANDOVER_SECONDS,
+								) {
+						return Err(NativeError::Conflict("PREVIEW_EXPIRED".into()));
+					}
+					let screen =
+						crate::apps::execution::services::human_interaction::handover_screen(
+							&row.prompt,
+						)?;
+					Ok(screen.screen_token)
+				},
 			)
 			.await?;
-		let outcome: NativeResult<String> = async {
-			// The cookie is not authority: the request must still be open and
-			// the session's person must still be the Run's root person.
-			let row = handover_request(&mut access, request_id)
-				.await?
-				.ok_or(NativeError::Forbidden)?;
-			if root_person(&self.store, row.run_id, &resolved.tenant)
-				.await?
-				.as_deref() != Some(access.identity.subject.as_str())
-			{
-				return Err(NativeError::Forbidden);
-			}
-			if row.answered
-				|| Utc::now()
-					>= row.created_at
-						+ chrono::Duration::seconds(aidash_domain::browser::HANDOVER_SECONDS)
-			{
-				return Err(NativeError::Conflict("PREVIEW_EXPIRED".into()));
-			}
-			let screen =
-				crate::apps::execution::services::human_interaction::handover_screen(&row.prompt)?;
-			Ok(screen.screen_token)
-		}
-		.await;
-		let screen_token = access.finish(outcome).await?;
 		// The address the server resolved when it issued the ticket.
 		let pod_host: std::net::IpAddr = resolved
 			.pod_host
@@ -1140,7 +1204,11 @@ impl Gateway {
 #[async_trait]
 impl application::Authority for Gateway {
 	async fn exchange(&self, host: &str, ticket: &str) -> aidash_application::Result<Exchange> {
-		self.exchange_native(host, ticket).await.map_err(Into::into)
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| self.exchange_native(outside, host, ticket).await,
+		))
+		.await
+		.map_err(Into::into)
 	}
 	async fn view(
 		&self,
@@ -1158,9 +1226,11 @@ impl application::Authority for Gateway {
 		cookie: &str,
 		activity: bool,
 	) -> aidash_application::Result<Option<application::Proxy>> {
-		self.live_native(host, cookie, activity)
-			.await
-			.map_err(Into::into)
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| self.live_native(outside, host, cookie, activity).await,
+		))
+		.await
+		.map_err(Into::into)
 	}
 	async fn served(
 		&self,

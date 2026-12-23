@@ -11,6 +11,7 @@ use aidash_domain::registry::Entry;
 use aidash_server::apps::identity::repositories::tenant_secrets::NativeRepository;
 use aidash_server::authorization::{Authorization, policy::PolicyBundle};
 use endpoint_fixtures::{EndpointFixture, endpoint, tenant_root};
+use reinhardt::query::{Expr, PostgresQueryBuilder, Query, QueryStatementBuilder as _};
 use rstest::rstest;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -136,7 +137,7 @@ async fn secrets(f: &EndpointFixture) -> Arc<SecretService> {
 		store: store.clone(),
 		reader: Some(store),
 		calls: None,
-		fingerprint_key: "tenant-secret-readiness-at-least-32-bytes".into(),
+		fingerprint_key: Some("tenant-secret-readiness-at-least-32-bytes".into()),
 		max_per_tenant: 64,
 	})
 }
@@ -263,7 +264,26 @@ async fn agent_readiness_reports_every_status_and_repair(#[future] endpoint: End
 		.unwrap();
 	set_policy(&f, bundle(true)).await;
 	let managing = token(&f).await;
-	let facts = read_facts(&f, &managing, "research").await;
+	// A Tenant Secret write holds this lock. The facts are read in the request's
+	// own transaction, so they neither open a second one nor wait for it.
+	let mut writer = f.runtime.store.pool.fixture_driver().begin().await.unwrap();
+	sqlx::query(
+		&Query::select()
+			.expr(Expr::cust(
+				"pg_advisory_xact_lock(hashtextextended('alpha', 71003237))",
+			))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *writer)
+	.await
+	.unwrap();
+	let facts = tokio::time::timeout(
+		Duration::from_secs(60),
+		read_facts(&f, &managing, "research"),
+	)
+	.await
+	.expect("readiness must not wait for a Tenant Secret write");
+	writer.rollback().await.unwrap();
 	// An Agent no longer binds an External service (#738), so the registered
 	// service yields no Agent fact.
 	assert_eq!(facts.len(), 2);
@@ -302,7 +322,7 @@ async fn agent_readiness_reports_every_status_and_repair(#[future] endpoint: End
 		store: service.store.clone(),
 		reader: None,
 		calls: None,
-		fingerprint_key: "tenant-secret-readiness-at-least-32-bytes".into(),
+		fingerprint_key: Some("tenant-secret-readiness-at-least-32-bytes".into()),
 		max_per_tenant: 64,
 	}));
 	f.context.set_singleton(f.runtime.clone());
@@ -450,7 +470,7 @@ async fn agent_readiness_never_reads_another_tenants_secret(#[future] endpoint: 
 			"{}/api/registry/research/1.0.0/secret-readiness",
 			f.server.url
 		))
-		.bearer_auth(&f.runtime.config.api_token)
+		.bearer_auth(&endpoint_fixtures::administrator_token(&f.runtime.store.pool).await)
 		.send()
 		.await
 		.unwrap();

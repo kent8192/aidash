@@ -24,7 +24,7 @@ pub fn seed(
 pub fn seed_with(key: &[u8; 32], manifest: &Manifest) -> aidash_application::Result<String> {
 	use hmac::{Hmac, Mac};
 	let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key)
-		.map_err(|_| aidash_application::Error::External("transaction seed key".into()))?;
+		.map_err(|_| aidash_application::Error::Internal("transaction seed key".into()))?;
 	mac.update(manifest.id.as_bytes());
 	mac.update(&serde_json::to_vec(manifest)?);
 	Ok(format!("{:x}", mac.finalize().into_bytes()))

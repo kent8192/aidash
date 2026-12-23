@@ -25,7 +25,6 @@ No cluster-wide quota or automatic request retry is introduced.
 | `AIDASH_AUTH_TRUSTED_PROXY_IPS`        | unset   | Comma-separated proxy IPs or CIDRs allowed to provide a single `X-Real-IP`                                  |
 | `AIDASH_API_RATE_PERIOD_MS`            | `100`   | Refill interval per API request                                                                             |
 | `AIDASH_PEER_RATE_PERIOD_MS`           | `50`    | Refill interval per federation request                                                                      |
-| `AIDASH_METRICS_LISTEN`                | unset   | Optional separate Prometheus listener, for example `127.0.0.1:9090`                                         |
 
 Burst settings accept 1–100000; refill intervals accept 1–3600000 milliseconds.
 Invalid limits fail startup. Bootstrap injects the validated settings into the
@@ -126,16 +125,20 @@ heartbeat, per-frame authorization and backpressure close, so the
 Worker slots and Step Admission, durable leases, inference timeouts, cancellation,
 retry rules and execution budgets remain independent of HTTP admission.
 
-## Prometheus
+## Telemetry export
 
-Set `AIDASH_METRICS_LISTEN=127.0.0.1:9090`, then scrape
-`http://127.0.0.1:9090/metrics`. This listener is not exposed on the public API
-router and has no authentication. Keep it on loopback or a private network with
-access limited to the collector. Configure a separate port per colocated process.
-Workers can expose their own listener using the same setting.
-The process also performs recorder upkeep every 30 seconds when no metrics
-listener or external scraper is configured, so request histogram state remains
-bounded.
+Traces, logs and metrics leave over OTLP (ADR 0195). Nothing is exported unless
+`OTEL_EXPORTER_OTLP_ENDPOINT` is set; stderr text logs always stay. The standard
+`OTEL_*` variables apply (`OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`,
+`OTEL_EXPORTER_OTLP_PROTOCOL`, `OTEL_METRIC_EXPORT_INTERVAL`).
+`OTEL_TRACES_SAMPLER_ARG` sets the parent-based trace sampling ratio (default
+`1.0`). There is no `/metrics` listener; Prometheus reads the series from the
+Collector's Prometheus export.
+
+Each inbound request runs in a span that carries `request_id`, the
+`X-Request-Id` the response returns. Calls to the Runner send W3C
+`traceparent`, and the Runner's `runner_request` log lines carry the same
+`trace_id`.
 
 Reinhardt Gateway retains the existing series:
 

@@ -11,7 +11,14 @@ export async function selectDashboardLanguage(
   await page.keyboard.press("Escape");
 }
 
-/** Keep legacy Bearer API fixtures while exercising the OIDC dashboard UI. */
+export function deploymentAdministratorToken(): string {
+  const token = process.env.AIDASH_E2E_DEPLOYMENT_ADMINISTRATOR_TOKEN;
+  if (!token)
+    throw new Error("AIDASH_E2E_DEPLOYMENT_ADMINISTRATOR_TOKEN is required");
+  return token;
+}
+
+/** Use bearer credentials while exercising the OIDC dashboard UI. */
 export async function installBearerDashboard(
   page: Page,
   token: string,
@@ -82,7 +89,7 @@ export async function installBearerDashboard(
     }),
   );
   // Like /auth/session, this list belongs to the simulated browser session.
-  // The legacy Bearer supplies Tenant API authority, not its cookie.
+  // The bearer credential supplies API authority.
   await page.route("**/api/mcp-clients", (route) =>
     route.fulfill({ json: [] }),
   );

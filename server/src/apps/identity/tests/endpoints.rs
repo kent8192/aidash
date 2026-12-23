@@ -21,7 +21,10 @@ async fn bearer_authentication_is_request_scoped_and_deployment_administrator_ro
 	app.deployment_administrator
 		.set_header(
 			"Authorization",
-			&format!("{scheme} {}", app.runtime.config.api_token),
+			&format!(
+				"{scheme} {}",
+				crate::endpoint::administrator_token(&app.runtime.store.pool).await
+			),
 		)
 		.await
 		.unwrap();

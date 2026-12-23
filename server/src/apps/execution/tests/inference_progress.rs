@@ -18,7 +18,7 @@ use aidash_server::{
 	federation::Federation,
 	sse,
 };
-use common::{bootstrap, cleanup, request};
+use common::{bootstrap_conducted, cleanup, request};
 use reinhardt::query::{
 	Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 };
@@ -57,17 +57,8 @@ async fn conversation(
 	let owner = application.await;
 	let (f, url, schema) = owner.runtime.parts();
 	let app = owner.application.clone();
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = request(
-		&app,
-		&token,
-		"POST",
-		"/api/threads",
-		json!({"title":"Inference progress","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}),
-	)
-	.await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (_, token, handoff) = bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
+	let run = handoff.agent_run;
 	Conversation {
 		_owner: owner,
 		f,
@@ -84,6 +75,18 @@ impl Conversation {
 		let leased = common::lease_entered_run(&self.f.store, worker).await;
 		assert_eq!(leased.id, self.run.id);
 		leased
+	}
+
+	// Capture what the request saw before any correction in the stale case.
+	async fn handoff_seq(&self) -> i64 {
+		self.f
+			.store
+			.run_inputs(&TEST_FIXTURE, self.run.id)
+			.await
+			.unwrap()
+			.last()
+			.expect("conducted handoff input")
+			.seq
 	}
 
 	async fn start(&self, worker: Uuid) -> InferenceAttemptId {
@@ -163,9 +166,9 @@ impl Conversation {
 	}
 }
 
-fn completed(mut run: Run) -> Run {
+fn completed(mut run: Run, included: i64) -> Run {
 	run.state = RunState::ToolCall(Box::new(common::tool_call(json!({
-		"included_input_seq":0,
+		"included_input_seq":included,
 		"response":{"text":"accepted","tool_calls":[],"input_tokens":1,"output_tokens":1,"usage_complete":true},
 		"cursor":0
 	}))));
@@ -201,6 +204,7 @@ async fn every_attempt_records_exactly_one_outcome(
 	// Arrange
 	let worker = Uuid::new_v4();
 	let leased = c.lease(worker).await;
+	let included = c.handoff_seq().await;
 	let attempt = c.start(worker).await;
 	c.text(worker, attempt, "tentative").await;
 
@@ -208,7 +212,12 @@ async fn every_attempt_records_exactly_one_outcome(
 	match closure {
 		Closure::Accepted => {
 			c.f.store
-				.save_run(&TEST_FIXTURE, &completed(leased), worker, "model.completed")
+				.save_run(
+					&TEST_FIXTURE,
+					&completed(leased, included),
+					worker,
+					aidash_domain::run_state::RunEventKind::ModelCompleted,
+				)
 				.await
 				.unwrap();
 		}
@@ -221,7 +230,12 @@ async fn every_attempt_records_exactly_one_outcome(
 				.unwrap();
 			assert!(matches!(
 				c.f.store
-					.save_run(&TEST_FIXTURE, &completed(leased), worker, "model.completed")
+					.save_run(
+						&TEST_FIXTURE,
+						&completed(leased, included),
+						worker,
+						aidash_domain::run_state::RunEventKind::ModelCompleted,
+					)
 					.await,
 				Err(Error::StaleInference)
 			));
@@ -240,7 +254,12 @@ async fn every_attempt_records_exactly_one_outcome(
 			let mut failed = leased;
 			failed.state = RunState::Failed(TerminalState {});
 			c.f.store
-				.save_run(&TEST_FIXTURE, &failed, worker, "execution.failed")
+				.save_run(
+					&TEST_FIXTURE,
+					&failed,
+					worker,
+					aidash_domain::run_state::RunEventKind::Failed,
+				)
 				.await
 				.unwrap();
 		}
@@ -254,9 +273,39 @@ async fn every_attempt_records_exactly_one_outcome(
 				)
 				.await
 				.unwrap();
+			let pool = c.f.store.pool.fixture_driver();
+			sqlx::query(
+				"UPDATE run_leases SET until = now() - interval '1 second' WHERE run_id=$1",
+			)
+			.bind(c.run.id)
+			.execute(pool)
+			.await
+			.unwrap();
+			let mut renewal = pool.begin().await.unwrap();
+			sqlx::query(
+				"UPDATE run_leases SET until = now() + interval '1 minute' WHERE run_id=$1",
+			)
+			.bind(c.run.id)
+			.execute(&mut *renewal)
+			.await
+			.unwrap();
+			assert_eq!(
+				tokio::time::timeout(Duration::from_secs(5), c.f.store.close_orphaned_inference())
+					.await
+					.unwrap()
+					.unwrap(),
+				0
+			);
+			assert_eq!(c.outcome(attempt).await, (None, None));
+			renewal.commit().await.unwrap();
 			assert_eq!(c.f.store.close_orphaned_inference().await.unwrap(), 0);
 			c.f.store
-				.save_run(&TEST_FIXTURE, &completed(leased), worker, "model.completed")
+				.save_run(
+					&TEST_FIXTURE,
+					&completed(leased, included),
+					worker,
+					aidash_domain::run_state::RunEventKind::ModelCompleted,
+				)
 				.await
 				.unwrap();
 		}
@@ -373,9 +422,15 @@ async fn dashboard_projections_omit_inference_markers(
 	// Arrange
 	let worker = Uuid::new_v4();
 	let leased = c.lease(worker).await;
+	let included = c.handoff_seq().await;
 	let attempt = c.start(worker).await;
 	c.f.store
-		.save_run(&TEST_FIXTURE, &completed(leased), worker, "model.completed")
+		.save_run(
+			&TEST_FIXTURE,
+			&completed(leased, included),
+			worker,
+			aidash_domain::run_state::RunEventKind::ModelCompleted,
+		)
 		.await
 		.unwrap();
 	assert_eq!(c.closures(attempt).await, (1, 1));
@@ -391,7 +446,7 @@ async fn dashboard_projections_omit_inference_markers(
 	}
 	let (status, body) = request(
 		&c.app,
-		&c.f.config.api_token,
+		&common::administrator_token(&c.f.store.pool).await,
 		"GET",
 		thread.as_str(),
 		serde_json::Value::Null,

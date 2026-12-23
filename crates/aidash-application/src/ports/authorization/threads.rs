@@ -11,6 +11,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadOwner {
 	pub owner: String,
+	pub conducted: bool,
 	/// The Duty whose own Thread this is. `None` for every other Thread,
 	/// including the Thread a Duty was registered from and the shared Thread a
 	/// Duty registered before #1008 still uses.
@@ -21,6 +22,7 @@ impl ThreadOwner {
 	pub fn person(owner: impl Into<String>) -> Self {
 		Self {
 			owner: owner.into(),
+			conducted: false,
 			duty_id: None,
 		}
 	}
@@ -44,6 +46,7 @@ pub trait ThreadAuthorityScope: ThreadResourceScope + AuthorizationLease {
 	async fn event_owners(&mut self, selected: Option<Uuid>) -> Result<Vec<(Uuid, ThreadOwner)>>;
 	/// The policy resource for the Node that owns the Thread.
 	async fn thread_node_resource(&mut self, id: Uuid) -> Result<Resource>;
+
 	/// Whether this authority is a worker's execution grant reading for a
 	/// Run. Like an inherited lease, it never reads as a Node administrator.
 	fn reads_for_run(&self) -> bool {

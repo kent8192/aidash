@@ -57,6 +57,8 @@ async fn admitted_with(
 		agent.config["bindings"] = json!([]);
 	}
 	if let Some(plugin) = &plugin {
+		agent.config["remove_default"] =
+			json!(aidash_domain::registry::bindings::builtin_skills::IDS);
 		agent.config["agent_plugins"] = json!([aidash_domain::agent_plugin::AgentPluginRef::of(
 			&plugin.plugin,
 			&plugin.source

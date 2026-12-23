@@ -199,17 +199,21 @@ impl World {
 			.into_iter()
 			.find(|binding| binding.entry_id == id && binding.entry_version == version)
 			.unwrap();
-		authorization
-			.set_catalog(
-				"acme",
-				&node.node,
-				&entity(id, version),
-				current.revision,
-				enabled,
-				"deployment_administrator",
-			)
-			.await
-			.unwrap();
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			authorization
+				.set_catalog(
+					outside,
+					"acme",
+					&node.node,
+					&entity(id, version),
+					current.revision,
+					enabled,
+					"deployment_administrator",
+				)
+				.await
+		}))
+		.await
+		.unwrap();
 	}
 
 	async fn add_policies(&self, subject: Option<&str>, policies: Vec<Value>) {
@@ -420,7 +424,8 @@ async fn a_worker_pauses_a_run_whose_binding_names_a_withdrawn_version_and_resum
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, task) = common::bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token, task) =
+		common::bootstrap_unassigned(&f, &app, "http://127.0.0.1:9", false, false).await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let approval = |enabled: bool, revision: i64| json!({"node":node,"entry":{"id":"model","version":"1.0.0"},"enabled":enabled,"expected_revision":revision});
 	let set = async |body: Value| {
@@ -448,7 +453,7 @@ async fn a_worker_pauses_a_run_whose_binding_names_a_withdrawn_version_and_resum
 	};
 	assert!(harness.worker_once().await.unwrap());
 	let paused = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
-	assert_eq!(paused.control.as_str(), "PAUSED", "{:?}", paused.error);
+	assert_eq!(paused.control.as_str(), "PAUSED", "{:?}", paused.causes);
 	let blocked = || async {
 		f.store
 			.events(&TEST_FIXTURE, 0, None, 1000)
@@ -735,18 +740,12 @@ async fn the_use_recheck_follows_the_node_the_run_executes_on(
 		&app,
 		&token,
 		"/api/threads",
-		json!({"node":second.node,"title":"Second Node"}),
+		json!({"title":"Second Node","request":"Work on the second Node",
+			"target_kind":"node","target":{"id":second.node,"version":"1"}}),
 	)
 	.await;
 	assert_eq!(status, 200, "{thread}");
-	let (status, task) = common::post(
-		&app,
-		&token,
-		&format!("/api/threads/{}/tasks", thread["id"].as_str().unwrap()),
-		json!({"title":"Work","description":"On the second Node"}),
-	)
-	.await;
-	assert_eq!(status, 200, "{task}");
+	let task = &thread["task"];
 	let (status, body) = common::post(
 		&app,
 		&token,
@@ -826,7 +825,8 @@ async fn a_run_that_read_from_a_run_of_the_withdrawn_version_is_not_paused_at_it
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, first) = common::bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token, first) =
+		common::bootstrap_unassigned(&f, &app, "http://127.0.0.1:9", false, false).await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let research = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
 	// A second Agent with its own Binding, so withdrawing `research` leaves it untouched.
@@ -846,7 +846,7 @@ async fn a_run_that_read_from_a_run_of_the_withdrawn_version_is_not_paused_at_it
 		&app,
 		&token,
 		&format!("/api/threads/{thread}/tasks"),
-		json!({"title":"Reader","description":"Reads the first Run"}),
+		json!({"title":"Reader","description":"Reads the first Run","parent_id":first.id}),
 	)
 	.await;
 	assert_eq!(status, 200, "{second}");

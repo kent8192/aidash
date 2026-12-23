@@ -1,5 +1,47 @@
 use super::*;
+use crate::outside_tx::Within;
+use futures_util::future::BoxFuture;
 use std::sync::{Arc, Mutex};
+
+async fn configure(
+	repository: &Repository,
+	thread: Uuid,
+	revision: i64,
+	spec: IndexingSpec,
+	acknowledged: bool,
+) -> Result<Index> {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			super::configure(repository, outside, thread, revision, spec, acknowledged).await
+		},
+	))
+	.await
+}
+
+async fn configure_for_tenant(
+	repository: &Repository,
+	thread: Uuid,
+	revision: i64,
+	options: IndexingSpec<()>,
+	acknowledged: bool,
+) -> Result<Index> {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			super::configure_for_tenant(
+				repository,
+				outside,
+				thread,
+				revision,
+				options,
+				acknowledged,
+			)
+			.await
+		},
+	))
+	.await
+}
 
 #[derive(Clone, Default)]
 struct Configuration {
@@ -25,20 +67,38 @@ impl Configuration {
 	fn touch(&self, name: &'static str) -> Result<()> {
 		self.calls.lock().unwrap().push(name);
 		if self.fail == Some(name) {
-			return Err(Error::External(name.into()));
+			return Err(Error::Internal(name.into()));
 		}
 		Ok(())
 	}
 }
 struct Repository(Configuration);
-#[async_trait]
 impl SemanticConfigurationRepository for Repository {
 	fn validate(&self, _: &IndexingSpec) -> Result<()> {
 		self.0.touch("validate")
 	}
-	async fn begin(&self) -> Result<Box<dyn SemanticConfigurationSession>> {
-		self.0.touch("begin")?;
-		Ok(Box::new(self.0.clone()))
+	fn with_session<'o>(
+		&'o self,
+		_outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn SemanticConfigurationSession,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			self.0.touch("begin")?;
+			let mut session = self.0.clone();
+			let result = work(&mut session, std::marker::PhantomData).await;
+			if result.is_ok() {
+				session.touch("commit")?;
+				session.committed = true;
+			}
+			result
+		})
 	}
 }
 impl Drop for Configuration {
@@ -127,11 +187,6 @@ impl SemanticConfigurationSession for Configuration {
 	async fn history(&mut self, _: Uuid, revision: i64) -> Result<()> {
 		self.touch("history")?;
 		assert_eq!(revision, 1);
-		Ok(())
-	}
-	async fn commit(mut self: Box<Self>) -> Result<()> {
-		self.touch("commit")?;
-		self.committed = true;
 		Ok(())
 	}
 }

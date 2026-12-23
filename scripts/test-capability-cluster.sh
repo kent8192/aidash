@@ -26,9 +26,10 @@ cleanup() {
   if [[ -n "$runner_pid" ]]; then kill "$runner_pid" 2>/dev/null || true; fi
   if [[ -f "$state/private/owner.json" ]]; then
     node="$cluster-control-plane"
-    if docker exec "$node" test -f /var/lib/aidash-test-loop; then
+    if docker exec "$node" test -f /var/lib/aidash-scratch-volumes.json; then
       kubectl --kubeconfig "$state/private/kubeconfig" delete namespace aidash-sandbox --timeout=120s
-      docker exec "$node" sh -eu -c 'vgremove -y "$1" && losetup -d "$(cat /var/lib/aidash-test-loop)"' sh "${cluster//-/_}" || evidence_status=1
+      # Detach only devices whose label matches the record; loop numbers are shared by every node.
+      docker exec "$node" python3 -I /opt/aidash/kind_scratch_volumes.py release || evidence_status=1
     fi
     kind delete cluster --name "$cluster" || evidence_status=1
   fi
@@ -50,8 +51,8 @@ import hashlib, io, pathlib, platform, sys, tarfile, urllib.request
 root=pathlib.Path(sys.argv[1]);osname=platform.system().lower()
 arch={'aarch64':'arm64','arm64':'arm64','x86_64':'amd64'}[platform.machine()]
 for name,url,checksum in [
-    ('kind',f'https://kind.sigs.k8s.io/dl/v0.30.0/kind-{osname}-{arch}', '.sha256sum'),
-    ('kubectl',f'https://dl.k8s.io/release/v1.34.0/bin/{osname}/{arch}/kubectl','.sha256'),
+    ('kind',f'https://kind.sigs.k8s.io/dl/v0.33.0/kind-{osname}-{arch}', '.sha256sum'),
+    ('kubectl',f'https://dl.k8s.io/release/v1.37.0/bin/{osname}/{arch}/kubectl','.sha256'),
     ('helm',f'https://get.helm.sh/helm-v4.1.4-{osname}-{arch}.tar.gz','.sha256sum'),
 ]:
     data=urllib.request.urlopen(url,timeout=120).read()
@@ -82,14 +83,17 @@ python3 scripts/start-capability-runner.py "$state/private" > "$evidence/runner.
 runner_pid=$!
 printf '%s\n' "$runner_pid" > "$state/private/runner.pid"
 export AIDASH_CAPABILITY_PROFILE="$state/private/profile.json"
-export AIDASH_RUNNER_TOKEN_FILE="$state/private/token"
+export AIDASH_WORKLOAD_DIR="$state/private/server"
+export AIDASH_RUNNER_CONNECT_HOST=127.0.0.1
 # Admission runs actual isolation/freeze/resource probes before opening HTTP.
 python3 - "$runner_pid" "$evidence/runtime-admission.json" <<'PY'
 import json, os, pathlib, sys, time, urllib.error, urllib.request
 profile=json.loads(pathlib.Path(os.environ['AIDASH_CAPABILITY_PROFILE']).read_text())
-runner=profile['runner'];token=pathlib.Path(os.environ['AIDASH_RUNNER_TOKEN_FILE']).read_text().strip()
-client=urllib.request.build_opener(urllib.request.ProxyHandler({}))
-request=urllib.request.Request(runner['endpoint']+'/v1/health',headers={'Authorization':'Bearer '+token})
+runner=profile['runner']
+sys.path.insert(0, 'scripts')
+from workload_fixture import client as workload_client
+client=workload_client(pathlib.Path(os.environ['AIDASH_WORKLOAD_DIR']))
+request=urllib.request.Request(runner['endpoint']+'/v1/health')
 for _ in range(600):
     os.kill(int(sys.argv[1]),0)
     try:

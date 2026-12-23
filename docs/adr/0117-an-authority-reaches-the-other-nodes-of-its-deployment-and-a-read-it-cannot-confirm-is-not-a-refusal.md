@@ -9,7 +9,7 @@ A Node that answers and refuses stays a refusal. So does a target with no route.
 
 - A person reading one thing gets `503` and `node_unreachable`, with the Node's address and no content. A reader not allowed to discover that Node still gets `403`.
 - A list, a search or a stream leaves the item out, and a warning log names the Node and the cause.
-- An Agent's call that has not yet had its effect is retried up to 5 times, then returns to the model as a Rejected Call naming the Node. The Run goes on.
+- An Agent's call that has not yet had its effect is retried up to 5 times, then returns to the model as a Rejected Call naming the Node. The Run goes on. For `task_plan_read`, [ADR 0116](0116-a-repeated-check-adds-no-audit-row-and-what-a-run-has-read-is-rechecked-on-its-own-schedule.md#when-a-node-does-not-answer) keeps the call pending beyond the fifth retry.
 - An Agent's call that has had its effect pauses at once, because running it again could repeat the effect.
 - A Read Recheck at a worker boundary retries up to 5 times, then pauses. A Run never goes on unconfirmed, so a revocation still stops it. This is not an Authority Pause, because no change of authority lifts it.
 

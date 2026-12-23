@@ -26,6 +26,7 @@ async fn shutdown_signal() {
 	};
 	#[cfg(not(unix))]
 	let terminate = std::future::pending::<()>();
+	// allow-same-task-mux: top-level OS SIGINT/SIGTERM shutdown handler in stateless broker; no DB tx, provider, or Runner work
 	tokio::select! {
 		_ = tokio::signal::ctrl_c() => {},
 		_ = terminate => {},
@@ -89,6 +90,8 @@ async fn tenant_secrets() -> Result<(), Box<dyn std::error::Error>> {
 		secret_prefix: prefix.clone(),
 		audience,
 		issuers,
+		webhook_issuers: serde_json::from_str(&env("AIDASH_WEBHOOK_VERIFY_ISSUERS")?)
+			.map_err(|_| "invalid webhook verification issuer configuration")?,
 		requests_per_second: rate()?,
 		burst: burst()?,
 		timeout: timeout()?,

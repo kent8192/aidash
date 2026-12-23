@@ -1,53 +1,54 @@
-//! Reserve capacity before asking the Runner to prepare a warm Pod. Reconciliation
-//! retries the same Pod identity if a reply is lost or two servers observe a claim.
+//! Keep a few Warm Pods ready in active Scratch Spaces. A Warm Pod is the Pod
+//! machine alone (`Pod::next_warm`): the seam records it and the outbox asks
+//! the Runner to prepare or retire it, repeating until the Runner answers.
 use super::*;
-use aidash_application::{
-	ports::capabilities::runner::RunnerTransport,
-	tenancy::{DeploymentScopeReason, TenancyScope},
-};
+use crate::database::sweep;
+use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::scratch::execution_pod::ACTIVE_SPACE_WINDOW;
 use std::collections::BTreeSet;
 
-pub(crate) async fn reconcile(store: &Store) -> Result<()> {
-	let runner = crate::bootstrap::operation_runner(store)?;
-	let report: RenewalBatch =
-		serde_json::from_value(runner.request("GET", "/v3/task-pods/leases", None).await?)?;
-	if report.observed_at + LEASE_DURATION.num_seconds() <= Utc::now().timestamp() {
+pub(crate) async fn reconcile(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+) -> Result<()> {
+	let _pass = sweep::Pass::start("warm_pool");
+	let Some(size) = observations::warm_pool_size() else {
 		return Ok(());
+	};
+	if size > 0 {
+		cluster::largest_free_bytes(outside, store).await;
 	}
 	let cutoff = Utc::now() - ACTIVE_SPACE_WINDOW;
-	let mut tx = store
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
+	let spaces = store
 		.pool
-		.begin(&TenancyScope::Deployment(
-			DeploymentScopeReason::CapabilityMaintenance,
-		))
-		.await?;
-	let mut spaces = BTreeSet::new();
-	for row in TaskPod::objects()
-		.filter(TaskPod::field_last_active_at().gt(cutoff))
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(DbError::from)?
-		.into_iter()
-		.chain(
-			TaskPod::objects()
-				.filter(TaskPod::field_task_id().is_null())
-				.all_with_executor(&mut *tx)
+		.scoped_with(outside, &scope, async |tx| {
+			let mut spaces = BTreeSet::new();
+			for row in TaskPod::objects()
+				.filter(TaskPod::field_last_active_at().gt(cutoff))
+				.all_with_executor(&mut **tx)
 				.await
-				.map_err(DbError::from)?,
-		) {
-		spaces.insert((row.tenant, row.scratch_space_id));
-	}
-	tx.commit().await?;
+				.map_err(DbError::from)?
+				.into_iter()
+				.chain(
+					TaskPod::objects()
+						.filter(TaskPod::field_task_id().is_null())
+						.all_with_executor(&mut **tx)
+						.await
+						.map_err(DbError::from)?,
+				) {
+				spaces.insert((row.tenant, row.scratch_space_id));
+			}
+			Ok(spaces)
+		})
+		.await?;
 	for (tenant, space) in spaces {
-		if let Err(error) = reconcile_space(
-			store,
-			&runner,
-			&tenant,
+		if let Err(error) = sweep::attempt(
+			"warm_pool",
 			space,
-			report.warm_pool_size.min(16),
+			reconcile_space(store, &tenant, space, size.min(16)),
 		)
-		.await
+		.await && !sweep::busy(&error)
 		{
 			tracing::warn!(%space,%error,"warm Task Pod reconciliation failed");
 		}
@@ -55,22 +56,14 @@ pub(crate) async fn reconcile(store: &Store) -> Result<()> {
 	Ok(())
 }
 
-async fn reconcile_space(
+/// What a Warm Pod of `object` is prepared with: the Space's Pod settings at
+/// the warm size. `None` when the Space has no usable Pod settings.
+async fn warm_from(
 	store: &Store,
-	runner: &aidash_integrations::runner::RunnerHttp,
+	tx: &mut crate::database::native::Transaction,
 	tenant: &str,
-	space: Uuid,
-	target: u8,
-) -> Result<()> {
-	let scope = TenancyScope::tenant(tenant)?;
-	let mut tx = store.control_pool.begin(&scope).await?;
-	let Some(object) =
-		crate::apps::workspaces::repositories::scratch::hold_for_use(&mut *tx, tenant, space)
-			.await?
-	else {
-		return Ok(());
-	};
-	lock_space(&mut *tx, tenant, space).await?;
+	object: &aidash_domain::scratch::ScratchSpace,
+) -> Result<Option<ExecutionPodSettings>> {
 	let policy = &store
 		.in_process
 		.get()
@@ -84,106 +77,207 @@ async fn reconcile_space(
 		.as_ref()
 		.ok_or_else(|| Error::Conflict("Runner unavailable".into()))?
 		.image;
-	let settings = crate::apps::execution::services::execution_pod_command::pod_settings(
-		&object, tenant, policy, image,
+	let Ok(mut settings) = crate::apps::execution::services::execution_pod_command::pod_settings(
+		object, tenant, policy, image,
+	) else {
+		return Ok(None);
+	};
+	let effective = crate::apps::identity::repositories::execution_settings::task_pod_capacity(
+		&mut **tx,
+		tenant,
+		&policy.task_pods,
 	)
-	.ok();
-	let mut pods = TaskPod::objects()
-		.filter(TaskPod::field_scratch_space_id().eq(space))
-		.select_for_update()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(DbError::from)?;
+	.await?;
+	let mut warm = effective.capacity;
+	if let Some(sizing) =
+		cluster::profile(store).and_then(|p| p.policy(&effective, warm.storage_bytes))
+	{
+		warm.storage_bytes = sizing.floor;
+	}
+	settings.task_capacity = Some(warm);
+	settings.task_reservation = effective.reservation;
+	Ok(Some(settings))
+}
+
+/// The settings the outbox prepares a Warm Pod of `space` with.
+pub(super) async fn warm_settings(
+	store: &Store,
+	tenant: &str,
+	space: Uuid,
+) -> Result<Option<ExecutionPodSettings>> {
+	let mut tx = store
+		.control_pool
+		.begin(&TenancyScope::tenant(tenant)?)
+		.await?;
+	let Some(object) =
+		crate::apps::workspaces::repositories::scratch::hold_for_use(&mut *tx, tenant, space)
+			.await?
+	else {
+		tx.commit().await?;
+		return Ok(None);
+	};
+	let settings = warm_from(store, &mut tx, tenant, &object).await?;
+	tx.commit().await?;
+	Ok(settings)
+}
+
+async fn reconcile_space(store: &Store, tenant: &str, space: Uuid, target: u8) -> Result<()> {
+	let scope = TenancyScope::tenant(tenant)?;
+	let mut tx = store.control_pool.begin(&scope).await?;
+	let Some(object) =
+		crate::apps::workspaces::repositories::scratch::hold_for_use(&mut *tx, tenant, space)
+			.await?
+	else {
+		return Ok(());
+	};
+	let mut locked = Locked::space(tx, tenant, space).await?;
+	let settings = warm_from(store, locked.tx(), tenant, &object).await?;
+	use reinhardt::query::{Expr, ExprTrait as _};
+	let mut pods: Vec<TaskPod> = crate::database::lock_order::queries::query_all_models(
+		&mut **locked.tx(),
+		crate::database::lock_order::LockResource::ExecutionTaskPods,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(reinhardt::query::Alias::new(TaskPod::table_name()))
+			.and_where(reinhardt::query::Expr::col("scratch_space_id").eq(Expr::value(space)))
+			.order_by("id", reinhardt::query::Order::Asc)
+			.to_owned(),
+		Some("id"),
+	)
+	.await?;
 	let now = Utc::now();
 	let active = pods
 		.iter()
-		.any(|p| p.task_id.is_some() && p.last_active_at > now - ACTIVE_SPACE_WINDOW);
-	let mut remaining = if active { target } else { 0 };
-	let mut work = Vec::new();
-	for pod in pods.iter_mut().filter(|p| p.task_id.is_none()) {
+		.any(|p| p.task_id.is_some() && live(p) && p.last_active_at > now - ACTIVE_SPACE_WINDOW);
+	let mut remaining = if active
+		&& target > 0
+		&& !storage::under_pressure(&mut **locked.tx(), space).await?
+		&& !has_waiter(&mut **locked.tx(), space).await?
+	{
+		target
+	} else {
+		0
+	};
+	let mut changed = false;
+	for pod in pods.iter().filter(|p| p.task_id.is_none()) {
+		let state = PodState::parse(&pod.state);
 		if remaining > 0
-			&& settings.as_ref().is_some_and(|s| s.image == pod.image)
-			&& matches!(pod.state.as_str(), "pooled" | "provisioning")
+			&& settings.as_ref().is_some_and(|s| {
+				s.image == pod.image
+					&& recorded_capacity(pod) == s.task_capacity.unwrap_or_default()
+					&& recorded_reservation(pod) == Some(s.task_reservation)
+			}) && matches!(state, Some(PodState::Pooled | PodState::Provisioning))
 		{
 			remaining -= 1;
-			if pod.state == "provisioning" {
-				work.push((pod.clone(), "warm"));
-			}
-		} else {
-			pod.state = "draining".into();
-			pod.lease_expires_at = None;
-			TaskPod::objects()
-				.save_with_executor(&mut *tx, pod)
-				.await
-				.map_err(DbError::from)?;
-			work.push((pod.clone(), "retire"));
+		} else if state.is_some_and(PodState::live) && state != Some(PodState::Draining) {
+			lifecycle::retire_warm(locked.tx(), pod.id, now).await?;
+			changed = true;
 		}
 	}
-	let mut request = serde_json::Value::Null;
 	if let Some(mut settings) = settings {
-		let size = PodCapacity::default();
-		let budget = PodCapacity {
-			cpu_millis: settings.cpu.saturating_mul(1000),
-			memory_bytes: settings.memory_bytes,
-			storage_bytes: settings.capacity_bytes,
-		};
-		settings.cpu = size.cpu_millis / 1000;
-		settings.memory_bytes = size.memory_bytes;
-		settings.capacity_bytes = size.storage_bytes;
-		request = serde_json::to_value(&settings)?;
+		let size = settings.task_capacity.unwrap_or_default();
+		let budget = settings.capacity();
+		settings.use_task_capacity(size);
 		for _ in 0..remaining {
-			if !budget.can_place(occupied(&pods), size) {
+			if !budget.can_place(occupied(&pods), required(&settings, size.storage_bytes)) {
 				break;
 			}
-			let pod = TaskPod::build()
-				.id(Uuid::new_v4())
-				.tenant(tenant.to_owned())
-				.scratch_space_id(space)
-				.layer_id(None)
-				.task_id(None)
-				.generation(1)
-				.state("provisioning".to_owned())
-				.image(settings.image.clone())
-				.cpu_millis(size.cpu_millis as i32)
-				.memory_bytes(size.memory_bytes as i64)
-				.storage_bytes(size.storage_bytes as i64)
-				.lease_expires_at(Some(now + LEASE_DURATION))
-				.last_active_at(now)
-				.finish();
-			TaskPod::objects()
-				.insert_with_executor(&mut *tx, &pod)
-				.await
-				.map_err(DbError::from)?;
-			pods.push(pod.clone());
-			work.push((pod, "warm"));
+			let row = lifecycle::pod_template(
+				Uuid::new_v4(),
+				tenant,
+				space,
+				None,
+				None,
+				&settings.image,
+				size,
+				settings.task_reservation,
+				now,
+			);
+			pods.push(lifecycle::insert_warm(locked.tx(), row, now).await?);
+			changed = true;
 		}
 	}
-	tx.commit().await?;
-	for (pod, action) in work {
-		let body = serde_json::json!({"action":action,"pod_id":pod.id,"generation":pod.generation,"scratch_space_id":space,"settings":request});
-		let result = runner
-			.request("POST", "/v3/task-pool/reconcile", Some(&body))
-			.await?;
-		if action == "retire" && result["retired"] == true {
-			let mut tx = store.control_pool.begin(&scope).await?;
-			lock_space(&mut *tx, tenant, space).await?;
-			let row = TaskPod::objects()
-				.filter(TaskPod::field_id().eq(pod.id))
-				.select_for_update()
-				.all_with_executor(&mut *tx)
-				.await
-				.map_err(DbError::from)?
-				.pop();
-			if row.is_some_and(|p| {
-				p.state == "draining" && p.generation == pod.generation && p.task_id.is_none()
-			}) {
-				TaskPod::objects()
-					.delete_with_executor(&mut *tx, pod.id)
-					.await
-					.map_err(DbError::from)?;
-			}
-			tx.commit().await?;
-		}
+	locked.commit().await?;
+	if changed {
+		outbox::wake();
 	}
 	Ok(())
+}
+
+/// Drain unassigned Pods before choosing a Task for offload. The Pod machine
+/// retires them and returns their charges only after the Runner confirms.
+pub(super) async fn drain_unused(
+	tx: crate::database::native::Transaction,
+	tenant: &str,
+	space: Uuid,
+) -> Result<bool> {
+	let mut locked = Locked::space(tx, tenant, space).await?;
+	use reinhardt::query::{Expr, ExprTrait as _};
+	let spares: Vec<TaskPod> = crate::database::lock_order::queries::query_all_models(
+		&mut **locked.tx(),
+		crate::database::lock_order::LockResource::ExecutionTaskPods,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(reinhardt::query::Alias::new(TaskPod::table_name()))
+			.and_where(reinhardt::query::Expr::col("scratch_space_id").eq(Expr::value(space)))
+			.and_where(reinhardt::query::Expr::col("task_id").is_null())
+			.order_by("id", reinhardt::query::Order::Asc)
+			.to_owned(),
+		Some("id"),
+	)
+	.await?;
+	let draining = !spares.is_empty();
+	let now = Utc::now();
+	for pod in spares {
+		if pod.state != PodState::Draining.as_str() {
+			lifecycle::retire_warm(locked.tx(), pod.id, now).await?;
+		}
+	}
+	locked.commit().await?;
+	if draining {
+		outbox::wake();
+	}
+	Ok(draining)
+}
+
+async fn has_waiter(tx: &mut dyn TransactionExecutor, space: Uuid) -> Result<bool> {
+	use reinhardt::query::{
+		Expr, ExprTrait as _, JoinType, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
+	Ok(crate::database::native::query(
+		&Query::select()
+			.column(("tasks", "id"))
+			.from("execution_task_capacity_waits")
+			.join(
+				JoinType::InnerJoin,
+				"tasks",
+				Expr::col(("tasks", "id")).equals(("execution_task_capacity_waits", "task_id")),
+			)
+			.join(
+				JoinType::InnerJoin,
+				"threads",
+				Expr::col(("threads", "id")).equals(("tasks", "thread_id")),
+			)
+			.and_where(Expr::col(("threads", "scratch_space_id")).eq(Expr::value(space)))
+			.and_where(
+				Expr::col(("execution_task_capacity_waits", "kind")).is_in(["cluster", "budget"]),
+			)
+			.and_where(Expr::col(("tasks", "status")).is_not_in([
+				"COMPLETED",
+				"FAILED",
+				"CANCELLED",
+				"ABANDONED",
+			]))
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(tx)
+	.await?
+	.is_some())
 }

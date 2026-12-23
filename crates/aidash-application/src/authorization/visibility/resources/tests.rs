@@ -28,6 +28,9 @@ fn task() -> Task {
 }
 fn message(id: u128, sender: &str) -> Message {
 	Message {
+		causing_event: None,
+		dedup_key: None,
+		trace_id: None,
 		id: Uuid::from_u128(id),
 		thread_id: Uuid::from_u128(2),
 		sender: sender.into(),
@@ -144,6 +147,9 @@ impl ResourceVisibilityScope for Scope {
 }
 #[async_trait]
 impl ResourceAccessScope for Scope {
+	async fn direct_task_output_visible(&mut self, task: &Task) -> Result<bool> {
+		self.output_visible(task.thread_id, "task", task.id).await
+	}
 	async fn task_any(&mut self, id: Uuid) -> Result<Option<Task>> {
 		self.touch("task_any")?;
 		Ok(self.task.clone().map(|mut task| {

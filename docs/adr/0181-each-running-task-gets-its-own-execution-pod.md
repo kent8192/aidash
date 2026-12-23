@@ -1,10 +1,14 @@
 # Each running Task gets its own Execution Pod
 
+Amended by ADR 0195 (2026-12-09): a Space Base segment the Runner accepts counts as a Runner observation and extends the provisioning lease.
+
 Decided on 2026-12-02 for #1233 and #1239 (decisions 5–9 and 12). Amends [ADR 0111](0111-agents-work-in-a-shared-scratch-space-and-keep-only-what-they-register.md) and [ADR 0162](0162-each-node-has-a-shared-scratch-space.md).
 
 A Scratch Space no longer has one Execution Pod. Each running Task gets its own gVisor Pod, 1 CPU and 2 GiB by default. The Space's capacity is the total for all of its Task Pods; beyond it, work queues. One Task's memory, process or disk runaway now ends in that Task's Pod.
 
 ## Storage
+
+[ADR 0210](0210-task-layer-storage-grows-with-use.md) amends the Task Layer rule below. The default 20 GiB is the ceiling. Adaptive allocation starts at 2 GiB by default.
 
 - **Image.** The Space's image is the Pod's read-only rootfs and is no longer copied into a volume.
 - **Task Layer.** Each Task Layer is its own ReadWriteOnce volume, 20 GiB by default and expandable within the Space's capacity. The Task sees the image and the Space Base under it.

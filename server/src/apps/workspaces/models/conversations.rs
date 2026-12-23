@@ -14,7 +14,8 @@ pub struct Conversation {
 		foreign_key,
 		shared_fields = ["tenant"],
 		db_constraint = "conversations_scratch_space_fkey",
-		db_index = false
+		db_index = false,
+		on_update = Restrict
 	)]
 	pub scratch_space: ForeignKeyField<crate::apps::workspaces::models::ScratchSpace>,
 	#[field(primary_key = true)]
@@ -39,10 +40,9 @@ pub struct Conversation {
 }
 
 impl Conversation {
-	/// Archived conversations can still carry a retired target after migration 0091.
+	/// Read current conversations without decoding archived Agent targets.
 	pub(crate) fn current_target(column: Expr) -> SimpleExpr {
-		use aidash_domain::threads::ThreadTargetKind::{Agent, Node};
-		column.is_in([Agent.as_str(), Node.as_str()])
+		column.eq("node")
 	}
 }
 

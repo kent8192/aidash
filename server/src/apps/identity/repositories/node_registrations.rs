@@ -202,8 +202,17 @@ pub(crate) async fn get_locked(
 		.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
 		.and_where(Expr::col("node").eq(Expr::value(node)))
 		.and_where(Expr::col("source_node").eq(Expr::value(source.to_string())));
-	if lock {
-		query.lock(reinhardt::query::LockType::Share);
+	if lock
+		&& !crate::database::lock_order::gateway_found_late(
+			tx,
+			crate::database::lock_order::GatewayLock::Registration {
+				node: node.to_owned(),
+				source: source.to_string(),
+			},
+		)
+		.await?
+	{
+		return Ok(None);
 	}
 	let (sql, values) = query.build(PostgresQueryBuilder);
 	tx.fetch_optional(&sql, convert_values(values))

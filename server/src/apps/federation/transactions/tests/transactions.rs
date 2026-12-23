@@ -26,7 +26,7 @@ async fn paired_subject_completion_preserves_the_stored_execution_chain(
 	#[case] denied: bool,
 ) {
 	use aidash_server::transactions::{Manifest, coordinator, participant};
-	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
+	use reinhardt::query::{Alias, Expr, ExprTrait as _};
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (mut policy, token, task_id) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
@@ -53,11 +53,31 @@ async fn paired_subject_completion_preserves_the_stored_execution_chain(
 		.unwrap();
 	// The provider has returned a final answer; no external tool or worker lease
 	// remains. The production claim above wrote the actual execution authority.
-	{ let query_bind_1 = run.id; let query_bind_2 = common::tool_pending(json!({"response":{"text":"Atomic answer","tool_calls":[],"input_tokens":0,"output_tokens":0},"cursor":0})); sqlx::query(&Query::update().table(Alias::new("task_executions"))
-		.value(Alias::new("phase"), "TOOL_CALL")
-		.value_expr(Alias::new("pending"), Expr::value(query_bind_2.to_owned()))
-		.and_where(SimpleExpr::CustomWithExpr("(id=?)".into(), vec![Expr::value(query_bind_1.to_owned()).into()])).to_string(PostgresQueryBuilder))
-		.execute(f.store.pool.fixture_driver()).await }.unwrap();
+	{
+		let query_bind_1 = run.id;
+		let query_bind_2 = common::tool_pending(
+			json!({"response":{"text":"Atomic answer","tool_calls":[],"input_tokens":0,"output_tokens":0},"cursor":0}),
+		);
+		let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(
+				query_bind_1,
+			)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value(Alias::new("phase"), "TOOL_CALL")
+					.value_expr(Alias::new("pending"), Expr::value(query_bind_2.to_owned()))
+					.and_where(Expr::col("id").eq(Expr::value(query_bind_1)));
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
 	if denied {
 		let agent = aidash_server::domain::qualified_agent(
 			&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme"),
@@ -68,7 +88,7 @@ async fn paired_subject_completion_preserves_the_stored_execution_chain(
 		assert_eq!(
 			common::post(
 				&app,
-				&f.config.api_token,
+				&common::administrator_token(&f.store.pool).await,
 				"/api/authorization/acme",
 				json!({"expected_revision":1,"bundle":policy})
 			)
@@ -458,7 +478,7 @@ async fn busy_subject_submission_preserves_exact_id_retry_and_current_read_autho
 	let revision = auth.snapshot("acme").await.unwrap().revision;
 	let (status, body) = common::post(
 		&app,
-		&f.config.api_token,
+		&common::administrator_token(&f.store.pool).await,
 		"/api/authorization/acme",
 		json!({"expected_revision":revision,"bundle":policy}),
 	)
@@ -526,7 +546,13 @@ async fn authority_control_does_not_unlock_ordinary_mutations(
 		let path = format!("/api/authorization/acme/{operation}");
 		let input = json!({"subject":"alice","action":"transaction.read","resource":{"tenant":"acme","kind":"transaction","id":manifest.id.to_string()}});
 		let (status, body) = if operation == "evaluate" {
-			common::post(&app, &f.config.api_token, &path, input).await
+			common::post(
+				&app,
+				&common::administrator_token(&f.store.pool).await,
+				&path,
+				input,
+			)
+			.await
 		} else {
 			common::BrowserMapping::new(&f, "acme", "alice")
 				.await
@@ -590,10 +616,6 @@ async fn authority_control_does_not_unlock_ordinary_mutations(
 	cleanup(f, &url, &schema).await;
 }
 
-use reinhardt::query::QueryStatementBuilder as _;
-
-use reinhardt::query::SimpleExpr;
-
 /// A Deployment Administrator, as the shared bearer or as a browser context,
 /// holds no authority over a Tenant's transactions (#484): it submits, lists,
 /// reads and aborts nothing, and its refusals change nothing.
@@ -631,7 +653,16 @@ async fn deployment_administrators_cannot_submit_list_read_or_abort_transactions
 	let as_administrator = async |method: &str, path: &str, body: Value| -> (u16, Value) {
 		match &browser_administrator {
 			Some(administrator) => administrator.send(method, path, body).await,
-			None => request(&app, &f.config.api_token, method, path, body).await,
+			None => {
+				request(
+					&app,
+					&common::administrator_token(&f.store.pool).await,
+					method,
+					path,
+					body,
+				)
+				.await
+			}
 		}
 	};
 	let attempted = review::manifest(node(&f).await.as_str(), thread);

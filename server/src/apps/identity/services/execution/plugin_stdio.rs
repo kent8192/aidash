@@ -4,7 +4,7 @@
 //!
 //! Validated plugin data is saved on the Run's Task Layer. Older database snapshots
 //! are used until a Task first Folds a layered version for that Agent and plugin.
-use super::{Access, Guard};
+use super::{Access, AuthoritySlot, Guard};
 use crate::apps::execution::models::agent_plugin_data::AgentPluginData;
 use crate::{apps::registry::repositories::agent_plugins, domain::Run, store::Store};
 use aidash_application::{
@@ -31,6 +31,7 @@ impl Guard {
 		Arc::new(StdioHost {
 			store: store.clone(),
 			access: self.access.clone(),
+			authority: self.authority(),
 			run: self.run.clone(),
 			tenancy: self.tenancy.clone(),
 		})
@@ -43,7 +44,9 @@ fn hex(bytes: &[u8]) -> String {
 
 struct StdioHost {
 	store: Store,
-	access: Arc<RwLock<Access>>,
+	access: Arc<RwLock<AuthoritySlot>>,
+	/// The same lease, for Pod work it runs released.
+	authority: super::WorkerAuthority,
 	run: Run,
 	tenancy: TenancyScope,
 }
@@ -80,20 +83,23 @@ impl StdioHost {
 		access.require(&resource, "tool.invoke").await
 	}
 
-	/// The Run's Scratch Space, whose Pod holds the live data.
+	/// The Run's Scratch Space, whose Pod holds the live data, while the Run
+	/// may still use it.
 	async fn space(&self, access: &mut Access) -> crate::Result<Uuid> {
-		crate::apps::execution::repositories::operations::pods::run_space(
+		crate::apps::execution::repositories::operations::pods::readable_space(
 			&self.store,
 			access,
 			&self.run.metadata(),
+			crate::apps::execution::repositories::operations::pods::space_refused,
 		)
-		.await
-		.map_err(Into::into)
+		.await?
+		.map(|(space, _)| space)
+		.ok_or(crate::Error::Forbidden)
 	}
 
 	async fn authorize_data(&self, pod: &StdioPod) -> Result<()> {
 		let outer = self.access.read().await;
-		let mut access = Access::under_lease(&outer).await?;
+		let mut access = Access::under_lease(outer.active_ref()?).await?;
 		let result = async {
 			self.gate(&mut access).await?;
 			let space = self.space(&mut access).await?;
@@ -111,26 +117,54 @@ impl StdioHost {
 impl StdioPluginHost for StdioHost {
 	// Each read runs in its own short transaction under the Run's lease, committed before any
 	// Pod call.
-	async fn pod(&self) -> Result<Option<StdioPod>> {
-		let outer = self.access.read().await;
-		let mut access = Access::under_lease(&outer).await?;
+	async fn pod(&self, outside: &mut aidash_application::OutsideTx) -> Result<Option<StdioPod>> {
 		use crate::apps::execution::repositories::operations::{pod_sessions, pods};
-		let result = async {
-			let context =
-				pods::tool_context(&self.store, &mut access, &self.run.metadata()).await?;
-			if let Some(context) = &context {
-				pod_sessions::register_stdio(&mut access, self.run.id, context.scratch_space_id())
+		let tenant = self.access.read().await.identity().tenant.clone();
+		pods::require_app_writable_storage(&self.store, &tenant, self.run.metadata().task_id)
+			.await?;
+		let mut rounds = super::OutsideRounds::default();
+		let attempted = loop {
+			let placed = rounds.take();
+			let attempt = async {
+				let outer = self.access.read().await;
+				let mut access = Access::under_lease(outer.active_ref()?).await?;
+				let result = async {
+					let context = pods::context_under_lease(
+						&self.store,
+						&mut access,
+						&self.run.metadata(),
+						placed.as_ref(),
+						pods::space_refused,
+					)
 					.await?;
+					if let Some(context) = &context {
+						pod_sessions::register_stdio(
+							&mut access,
+							self.run.id,
+							context.scratch_space_id(),
+						)
+						.await?;
+					}
+					Ok(context)
+				}
+				.await;
+				access.finish(result).await
 			}
-			Ok(context)
-		}
-		.await;
-		access.finish(result).await.map_err(Into::into)
+			.await;
+			if let std::ops::ControlFlow::Break(attempted) = self
+				.authority
+				.settle_outside(outside, &mut rounds, &self.store, &self.run, None, attempt)
+				.await
+			{
+				break attempted;
+			}
+		};
+		attempted.map_err(Into::into)
 	}
 
 	async fn approved(&self) -> Result<bool> {
 		let outer = self.access.read().await;
-		let mut access = Access::under_lease(&outer).await?;
+		let mut access = Access::under_lease(outer.active_ref()?).await?;
 		let tenant = access.identity.tenant.clone();
 		let result = crate::apps::identity::repositories::catalog_approvals::approved(
 			&mut access.tx,
@@ -148,7 +182,7 @@ impl StdioPluginHost for StdioHost {
 			return Err(Error::Refused("CAPABILITIES_DISABLED".into()));
 		}
 		let outer = self.access.read().await;
-		let mut access = Access::under_lease(&outer).await?;
+		let mut access = Access::under_lease(outer.active_ref()?).await?;
 		let result = self.gate(&mut access).await;
 		let tenant = access.identity.tenant.clone();
 		access.finish(result).await?;
@@ -162,7 +196,7 @@ impl StdioPluginHost for StdioHost {
 
 	async fn plugin_files(&self, digest: &str) -> Result<Vec<PluginFile>> {
 		let outer = self.access.read().await;
-		let mut access = Access::under_lease(&outer).await?;
+		let mut access = Access::under_lease(outer.active_ref()?).await?;
 		let tenant = access.identity.tenant.clone();
 		let result = agent_plugins::files_of(&mut **access.tx, &tenant, digest)
 			.await
@@ -174,6 +208,7 @@ impl StdioPluginHost for StdioHost {
 
 	async fn load_data(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		pod: &StdioPod,
 		plugin: &PluginName,
 	) -> Result<Option<Vec<PluginFile>>> {
@@ -183,12 +218,14 @@ impl StdioPluginHost for StdioHost {
 			plugin.as_str()
 		);
 		self.authorize_data(pod).await?;
-		if let Some(files) = aidash_application::plugin_stdio::read_layer_data(pod, &path).await? {
+		if let Some(files) =
+			aidash_application::plugin_stdio::read_layer_data(outside, pod, &path).await?
+		{
 			return Ok(Some(files));
 		}
 		// Read under the Run's lease, after the same checks as a call.
 		let outer = self.access.read().await;
-		let mut access = Access::under_lease(&outer).await?;
+		let mut access = Access::under_lease(outer.active_ref()?).await?;
 		let tenant = access.identity.tenant.clone();
 		let result = async {
 			self.gate(&mut access).await?;
@@ -219,6 +256,7 @@ impl StdioPluginHost for StdioHost {
 
 	async fn save_data(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		pod: &StdioPod,
 		plugin: &PluginName,
 		files: Vec<PluginFile>,
@@ -229,7 +267,8 @@ impl StdioPluginHost for StdioHost {
 			stdio_session::saved_data_directory(&self.run.agent_id),
 			plugin.as_str()
 		);
-		aidash_application::plugin_stdio::save_layer_data(pod, self.run.id, &path, &files).await
+		aidash_application::plugin_stdio::save_layer_data(outside, pod, self.run.id, &path, &files)
+			.await
 	}
 
 	async fn data_not_saved(&self, plugin: &PluginName, cause: &str) {
@@ -238,23 +277,32 @@ impl StdioPluginHost for StdioHost {
 			.is_local(self.store.deployment.as_str())
 			.then_some(self.run.thread_id);
 		let data = json!({"plugin": plugin.as_str(), "cause": cause});
-		let result = async {
-			let mut tx = self.store.pool.begin(&self.tenancy).await?;
-			self.store
-				.run_event(
-					&mut tx,
-					self.run.id,
-					thread,
-					"agent_plugin_data_not_saved",
-					data,
-				)
-				.await?;
-			tx.commit().await?;
-			crate::Result::Ok(())
-		}
+		let store = self.store.clone();
+		let tenancy = self.tenancy.clone();
+		let run_id = self.run.id;
+		let result = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &tenancy, async |tx| {
+						store
+							.run_event(tx, run_id, thread, "agent_plugin_data_not_saved", data)
+							.await
+					})
+					.await
+			})
+		})
 		.await;
-		if let Err(error) = result {
-			tracing::warn!(run_id = %self.run.id, %error, "plugin data failure not recorded");
+		match result {
+			Ok(output) => {
+				output.apply_refusal_note();
+				if let Err(error) = output.value {
+					tracing::warn!(run_id = %self.run.id, %error, "plugin data failure not recorded");
+				}
+			}
+			Err(error) => {
+				tracing::warn!(run_id = %self.run.id, %error, "plugin data failure not recorded");
+			}
 		}
 	}
 }

@@ -12,6 +12,7 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates ./crates
 COPY server ./server
+COPY deploy/postgres/gateway-grants.sql deploy/postgres/workload-roles.sql ./deploy/postgres/
 ARG CARGO_PROFILE=release
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
@@ -55,8 +56,10 @@ EXPOSE 8080
 # Compose uses this smaller image for the backend development service. The
 # frontend runs separately, so editing Rust does not rebuild the web bundle.
 FROM debian:bookworm-slim AS dev-backend
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl python3 openssl && \
     rm -rf /var/lib/apt/lists/*
+COPY runner/workload_enrol.py deploy/workload/compose-issuer.py /opt/aidash/
+RUN mkdir -p /run/aidash/enrolment /run/aidash/bindings/worker /run/aidash/root /run/aidash/trust /run/aidash/workload && chown -R 10001:10001 /run/aidash
 COPY --from=rust /out/aidash /usr/local/bin/aidash
 COPY --from=rust /out/manage /usr/local/bin/manage
 COPY --from=rust /out/local-dev-db /usr/local/bin/local-dev-db
@@ -64,7 +67,7 @@ COPY server/migrations /app/server/migrations
 COPY deploy/demo-data /app/deploy/demo-data
 COPY server/settings/base.example.toml /app/server/settings/base.toml
 RUN sed -i '/^\[core\]$/a base_dir = "/app/server"' /app/server/settings/base.toml
-RUN mkdir -p /var/lib/aidash/memory-recovery /var/lib/aidash/provider-credentials /var/lib/aidash/capabilities && chown -R 10001:10001 /var/lib/aidash
+RUN mkdir -p /var/lib/aidash/memory-recovery /var/lib/aidash/provider-credentials /var/lib/aidash/capabilities /var/lib/aidash/spool && chown -R 10001:10001 /var/lib/aidash
 WORKDIR /app/server
 USER 10001:10001
 ENV AIDASH_LISTEN=0.0.0.0:8080 AIDASH_BASE_DIR=/app/server REINHARDT_SETTINGS_DIR=/app/server/settings
@@ -74,8 +77,10 @@ CMD ["serve"]
 
 FROM debian:bookworm-slim AS runtime
 LABEL org.opencontainers.image.licenses="Apache-2.0"
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates python3 openssl && \
     rm -rf /var/lib/apt/lists/*
+COPY runner/workload_enrol.py deploy/workload/compose-issuer.py /opt/aidash/
+RUN mkdir -p /run/aidash/root /run/aidash/trust /run/aidash/workload && chown -R 10001:10001 /run/aidash
 COPY --from=rust /out/aidash /usr/local/bin/aidash
 COPY --from=rust /out/manage /usr/local/bin/manage
 COPY server/migrations /app/server/migrations
@@ -91,7 +96,7 @@ COPY LICENSES/MIT.txt /usr/share/doc/aidash/LICENSES/MIT.txt
 COPY LICENSES/OFL-1.1.txt /usr/share/doc/aidash/LICENSES/OFL-1.1.txt
 COPY THIRD_PARTY_NOTICES.md /usr/share/doc/aidash/THIRD_PARTY_NOTICES.md
 COPY third_party /usr/share/doc/aidash/third_party
-RUN mkdir -p /var/lib/aidash/memory-recovery && chown -R 10001:10001 /var/lib/aidash
+RUN mkdir -p /var/lib/aidash/memory-recovery /var/lib/aidash/spool && chown -R 10001:10001 /var/lib/aidash
 WORKDIR /app/server
 USER 10001:10001
 ENV AIDASH_LISTEN=0.0.0.0:8080 AIDASH_WEB_DIR=/app/web AIDASH_BASE_DIR=/app/server REINHARDT_SETTINGS_DIR=/app/server/settings

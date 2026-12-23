@@ -57,6 +57,8 @@ aidash-broker = { workspace = true, features = ["test-support"] }
 aidash-application = { workspace = true, features = ["test-support"] }
 aidash-capability.workspace = true
 aidash-integrations = { workspace = true, features = ["test-support"] }
+# The shared NATS fixture connects over TLS to read the reported server user.
+async-nats = "0.46"
 axum = "0.8"
 base64 = "0.22"
 bytes = "1"
@@ -65,6 +67,7 @@ jsonwebtoken = { version = "11.1", default-features = false, features = [
   "aws_lc_rs",
   "use_pem",
 ] }
+rcgen = { version = "0.14", features = ["x509-parser"] }
 regex = "1.12"
 secrecy = "0.10"
 reinhardt = { workspace = true, features = ["test", "testcontainers"] }
@@ -76,6 +79,7 @@ sqlx = { version = "0.8.6", default-features = false, features = [
 sha2 = "0.10"
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
+tokio-rustls = { version = "0.26", features = ["ring"] }
 toml = "1.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 zeroize = "1"

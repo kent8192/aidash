@@ -80,11 +80,14 @@ fn deployment_administrator(actor: &Actor) -> Result<()> {
 /// held. Queue insertion is the bounded handoff point, ordered before revokers.
 /// The response consumer cannot see that queue unless the transaction commits;
 /// no database lease is tied to the client's unbounded network drain.
-pub(crate) async fn handoff<T: Serialize>(
+async fn finish_handoff<T: Serialize>(
 	store: &crate::store::Store,
-	mut access: Access,
+	access: &mut Access,
 	result: Result<T>,
-) -> Result<Response> {
+) -> Result<(
+	Result<Response>,
+	Option<(aidash_application::tenancy::TenancyScope, serde_json::Value)>,
+)> {
 	let result = async {
 		let value = result?;
 		let response = bounded_json(&value)?;
@@ -94,14 +97,14 @@ pub(crate) async fn handoff<T: Serialize>(
 				.event(&mut access.tx, None, "marketplace.audit", audit)
 				.await?;
 		}
-		super::storage::credential_current(&mut access).await?;
+		super::storage::credential_current(access).await?;
 		Ok(response)
 	}
 	.await;
 	let denial = result.as_ref().err().and_then(|error| {
 		access.marketplace_audit.clone().map(|mut audit| {
 			audit["outcome"] = serde_json::json!(match error {
-				Error::Forbidden => "denied",
+				Error::Forbidden | Error::ForbiddenBecause(_) => "denied",
 				Error::Unauthorized => "unauthorized",
 				Error::Conflict(_) => "conflict",
 				_ => "failed",
@@ -110,14 +113,118 @@ pub(crate) async fn handoff<T: Serialize>(
 		})
 	});
 	let tenancy = access.tenancy()?;
-	let result = access.finish(result).await;
-	if let Some(denial) = denial {
-		let mut tx = store.pool.begin(&tenancy).await?;
-		store
-			.event(&mut tx, None, "marketplace.audit", denial)
-			.await?;
-		tx.commit().await?;
+	Ok((result, denial.map(|audit| (tenancy, audit))))
+}
+
+/// Commits a refusal's evidence on its own audit transaction. The refused work
+/// may have ended without a confirmed rollback, which leaves the caller's token
+/// unusable, so the audit does not borrow it (ADR 0234).
+async fn record_denial(
+	store: &crate::store::Store,
+	denial: Option<(aidash_application::tenancy::TenancyScope, serde_json::Value)>,
+) -> Result<()> {
+	let Some((tenancy, audit)) = denial else {
+		return Ok(());
+	};
+	let mut tx = store.pool.begin_audit(&tenancy).await?;
+	if let Err(error) = store.event(&mut tx, None, "marketplace.audit", audit).await {
+		return Err(tx.abandon(error).await);
 	}
+	tx.commit().await
+}
+
+pub(crate) async fn with_handoff_meta<T: Serialize, M>(
+	outside: &mut aidash_application::OutsideTx,
+	store: &crate::store::Store,
+	identity: &crate::authorization::identity::SubjectIdentity,
+	write: bool,
+	work: impl for<'a> AsyncFnOnce(&'a mut Access) -> Result<(T, Option<M>)>,
+) -> Result<(Response, Option<M>)> {
+	let mut denial = None;
+	let mut meta = None;
+	let result = with_access(outside, store, identity, write, async |access| {
+		let (result, next_meta) = match work(access).await {
+			Ok((value, next_meta)) => (Ok(value), next_meta),
+			Err(error) => (Err(error), None),
+		};
+		let (response, recorded) = finish_handoff(store, access, result).await?;
+		denial = recorded;
+		meta = next_meta;
+		response
+	})
+	.await;
+	record_denial(store, denial).await?;
+	result.map(|response| (response, meta))
+}
+
+pub(crate) async fn with_handoff<T: Serialize>(
+	outside: &mut aidash_application::OutsideTx,
+	store: &crate::store::Store,
+	identity: &crate::authorization::identity::SubjectIdentity,
+	write: bool,
+	work: impl for<'a> AsyncFnOnce(&'a mut Access) -> Result<T>,
+) -> Result<Response> {
+	let (response, _) = with_handoff_meta(outside, store, identity, write, async |access| {
+		Ok((work(access).await?, None::<()>))
+	})
+	.await?;
+	Ok(response)
+}
+
+pub(crate) async fn with_install_handoff<T: Serialize>(
+	outside: &mut aidash_application::OutsideTx,
+	store: &crate::store::Store,
+	identity: &crate::authorization::identity::SubjectIdentity,
+	work: impl for<'a> AsyncFnOnce(&'a mut Access) -> Result<T>,
+) -> Result<Response> {
+	let mut denial = None;
+	let result = with_install_access(outside, store, identity, async |access| {
+		let value = work(access).await;
+		let (response, recorded) = finish_handoff(store, access, value).await?;
+		denial = recorded;
+		response
+	})
+	.await;
+	record_denial(store, denial).await?;
+	result
+}
+
+pub(crate) async fn with_locked_handoff_boxed<T: Serialize + Send + 'static>(
+	outside: &mut aidash_application::OutsideTx,
+	store: &crate::store::Store,
+	identity: &crate::authorization::identity::SubjectIdentity,
+	lists: bool,
+	work: impl for<'a> FnOnce(&'a mut Access) -> futures_util::future::BoxFuture<'a, Result<T>>
+	+ Send
+	+ 'static,
+) -> Result<Response> {
+	let work_store = store.clone();
+	let denial = std::sync::Arc::new(std::sync::Mutex::new(None));
+	let denial_in_work = denial.clone();
+	let result = Access::scoped_boxed_with(
+		&mut *outside,
+		store,
+		identity,
+		move |access| {
+			Box::pin(async move {
+				if lists {
+					access.lists = true;
+				}
+				super::storage::lock(&mut access.tx, false).await
+			})
+		},
+		move |access| {
+			Box::pin(async move {
+				let value = work(access).await;
+				let (response, recorded) = finish_handoff(&work_store, access, value).await?;
+				*denial_in_work.lock().expect("denial lock") = recorded;
+				response
+			})
+		},
+	)
+	.await;
+	let recorded = denial.lock().expect("denial lock").take();
+	record_denial(store, recorded).await?;
 	result
 }
 
@@ -161,52 +268,77 @@ fn next_page(response: &mut Response, offset: Option<usize>) {
 impl MarketplaceManagement {
 	pub(crate) async fn browse(&self, actor: Actor, input: Browse) -> Result<Response> {
 		let f = self.runtime.clone();
-		let mut access = begin(&f.store, subject(&actor)?, false).await?;
-		let result = aidash_application::marketplace::management::browse(
-			&mut crate::bootstrap::marketplace_distribution_scope(&mut access),
-			&aidash_application::marketplace::management::BrowseQuery {
-				q: input.q,
-				offset: input.offset,
-				limit: input.limit,
+		let identity = subject(&actor)?;
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				with_handoff(outside, &f.store, identity, false, async |access| {
+					aidash_application::marketplace::management::browse(
+						&mut crate::bootstrap::marketplace_distribution_scope(access),
+						&aidash_application::marketplace::management::BrowseQuery {
+							q: input.q,
+							offset: input.offset,
+							limit: input.limit,
+						},
+						f.store.deployment.as_str(),
+					)
+					.await
+					.map_err(Into::into)
+				})
+				.await
 			},
-			f.store.deployment.as_str(),
-		)
+		))
 		.await
-		.map_err(Into::into);
-		handoff(&f.store, access, result).await
 	}
 
 	pub(crate) async fn detail(&self, actor: Actor, key: String) -> Result<Response> {
 		let f = self.runtime.clone();
-		let mut access = begin(&f.store, subject(&actor)?, false).await?;
-		let result = distribution::detail(&mut access, &key, f.store.deployment.as_str()).await;
-		handoff(&f.store, access, result).await
+		let identity = subject(&actor)?;
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				with_handoff(outside, &f.store, identity, false, async |access| {
+					distribution::detail(access, &key, f.store.deployment.as_str()).await
+				})
+				.await
+			},
+		))
+		.await
 	}
 
 	pub(crate) async fn publish(&self, actor: Actor, input: Publish) -> Result<Response> {
 		let f = self.runtime.clone();
-		let mut access = begin(&f.store, subject(&actor)?, true).await?;
-		let result = distribution::publish(&f.store, &mut access, &input).await;
-		handoff(&f.store, access, result).await
+		let identity = subject(&actor)?;
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				with_handoff(outside, &f.store, identity, true, async |access| {
+					distribution::publish(&f.store, access, &input).await
+				})
+				.await
+			},
+		))
+		.await
 	}
 
 	pub(crate) async fn sources(&self, actor: Actor, input: SourceQuery) -> Result<Response> {
 		let f = self.runtime.clone();
-		let mut access = begin(&f.store, subject(&actor)?, false).await?;
-		let result = aidash_application::marketplace::management::sources(
-			&mut crate::bootstrap::marketplace_distribution_scope(&mut access),
-			&aidash_application::marketplace::management::SourceQuery {
-				offset: input.offset,
-				limit: input.limit,
-			},
-			f.store.deployment.as_str(),
+		let identity = subject(&actor)?;
+		let (mut response, next) = crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async |outside| {
+				with_handoff_meta(outside, &f.store, identity, false, async |access| {
+					let page = aidash_application::marketplace::management::sources(
+						&mut crate::bootstrap::marketplace_distribution_scope(access),
+						&aidash_application::marketplace::management::SourceQuery {
+							offset: input.offset,
+							limit: input.limit,
+						},
+						f.store.deployment.as_str(),
+					)
+					.await?;
+					Ok((page.entries, page.next_offset))
+				})
+				.await
+			}),
 		)
-		.await;
-		let (result, next) = match result {
-			Ok(page) => (Ok(page.entries), page.next_offset),
-			Err(error) => (Err(error.into()), None),
-		};
-		let mut response = handoff(&f.store, access, result).await?;
+		.await?;
 		next_page(&mut response, next);
 		Ok(response)
 	}
@@ -218,9 +350,16 @@ impl MarketplaceManagement {
 		input: Install,
 	) -> Result<Response> {
 		let f = self.runtime.clone();
-		let mut access = begin_install(&f.store, subject(&actor)?).await?;
-		let result = installations::install(&f.store, &mut access, &key, &input).await;
-		handoff(&f.store, access, result).await
+		let identity = subject(&actor)?;
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				with_install_handoff(outside, &f.store, identity, async |access| {
+					installations::install(&f.store, access, &key, &input).await
+				})
+				.await
+			},
+		))
+		.await
 	}
 
 	pub(crate) async fn share(
@@ -253,17 +392,22 @@ impl MarketplaceManagement {
 		input: AudienceInput,
 	) -> Result<Response> {
 		let f = self.runtime.clone();
-		let mut access = begin(&f.store, subject(&actor)?, true).await?;
-		let (result, announcements) =
-			match distribution::share(&f.store, &mut access, key, redistributor, input).await {
-				Ok(shared) => (Ok(shared.audience), shared.announcements),
-				Err(error) => (Err(error), vec![]),
-			};
-		let response = handoff(&f.store, access, result).await?;
-		// The change is committed and each recipient still reads the package
-		// through its audience, so a failed delivery loses a notification only.
-		if let Err(error) = distribution::deliver(&f.store, announcements).await {
-			tracing::error!(%error, "audience events were not delivered");
+		let identity = subject(&actor)?;
+		let (response, ticket) = crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async |outside| {
+				with_handoff_meta(outside, &f.store, identity, true, async |access| {
+					let shared =
+						distribution::share(&f.store, access, key, redistributor, input).await?;
+					distribution::prepare(access, key, shared).await
+				})
+				.await
+			}),
+		)
+		.await?;
+		if let Some(ticket) = ticket
+			&& let Err(error) = super::deliver(&f.store, &ticket).await
+		{
+			tracing::info!(%error, "audience committed with a pending Marketplace delivery");
 		}
 		Ok(response)
 	}
@@ -275,27 +419,41 @@ impl MarketplaceManagement {
 	) -> Result<Response> {
 		let f = self.runtime.clone();
 		crate::authorization::policy::identifier(&tenant)?;
-		let mut access = begin(&f.store, subject(&actor)?, false).await?;
-		let result = aidash_application::marketplace::management::read_consent(
-			&mut crate::bootstrap::marketplace_distribution_scope(&mut access),
-			&key,
-			&tenant,
-		)
+		let identity = subject(&actor)?;
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				with_handoff(outside, &f.store, identity, false, async |access| {
+					aidash_application::marketplace::management::read_consent(
+						&mut crate::bootstrap::marketplace_distribution_scope(access),
+						&key,
+						&tenant,
+					)
+					.await
+					.map_err(Into::into)
+				})
+				.await
+			},
+		))
 		.await
-		.map_err(Into::into);
-		handoff(&f.store, access, result).await
 	}
 
 	pub(crate) async fn list_installations(&self, actor: Actor) -> Result<Response> {
 		let f = self.runtime.clone();
-		let mut access = begin(&f.store, subject(&actor)?, false).await?;
-		let result = aidash_application::marketplace::management::list_installations(
-			&mut crate::bootstrap::marketplace_distribution_scope(&mut access),
-			f.store.deployment.as_str(),
-		)
+		let identity = subject(&actor)?;
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				with_handoff(outside, &f.store, identity, false, async |access| {
+					aidash_application::marketplace::management::list_installations(
+						&mut crate::bootstrap::marketplace_distribution_scope(access),
+						f.store.deployment.as_str(),
+					)
+					.await
+					.map_err(Into::into)
+				})
+				.await
+			},
+		))
 		.await
-		.map_err(Into::into);
-		handoff(&f.store, access, result).await
 	}
 
 	pub(crate) async fn installation(
@@ -305,15 +463,17 @@ impl MarketplaceManagement {
 		query: RevisionQuery,
 	) -> Result<Response> {
 		let f = self.runtime.clone();
-		let mut access = begin(&f.store, subject(&actor)?, false).await?;
-		let result = installations::view(
-			&mut access,
-			&id,
-			query.revision,
-			f.store.deployment.as_str(),
-		)
-		.await;
-		handoff(&f.store, access, result).await
+		let identity = subject(&actor)?;
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				with_handoff(outside, &f.store, identity, false, async |access| {
+					installations::view(access, &id, query.revision, f.store.deployment.as_str())
+						.await
+				})
+				.await
+			},
+		))
+		.await
 	}
 
 	pub(crate) async fn configure(
@@ -323,9 +483,16 @@ impl MarketplaceManagement {
 		input: Configure,
 	) -> Result<Response> {
 		let f = self.runtime.clone();
-		let mut access = begin(&f.store, subject(&actor)?, true).await?;
-		let result = installations::configure(&f.store, &mut access, &id, &input).await;
-		handoff(&f.store, access, result).await
+		let identity = subject(&actor)?;
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				with_handoff(outside, &f.store, identity, true, async |access| {
+					installations::configure(&f.store, access, &id, &input).await
+				})
+				.await
+			},
+		))
+		.await
 	}
 
 	/// Activating an installed revision approves it in the subject's Tenant,
@@ -338,51 +505,61 @@ impl MarketplaceManagement {
 	) -> Result<Installation> {
 		let f = self.runtime.clone();
 		let identity = approving_subject(&actor, &input.tenant)?;
-		let mut access = Access::begin_change(&f.store, &identity, &["catalog.approve"]).await?;
-		let result = async {
-			let revision = crate::apps::marketplace::repositories::installations::revision(
-				&mut access.tx,
-				&id,
-				input.revision,
-			)
-			.await?;
-			require_approval(&mut access, &revision).await?;
-			let enabled = input.enabled;
-			let installation = aidash_application::marketplace::operations::activate(
-				&mut crate::bootstrap::marketplace_tenant_activation_scope(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				Access::scoped_change(
+					outside,
 					&f.store,
-					&mut access.tx,
-					principal(&actor),
-					identity.tenant.clone(),
-				),
-				&id,
-				&aidash_application::marketplace::operations::ActivationCommand {
-					tenant: input.tenant,
-					revision: input.revision,
-					expected_activation_revision: input.expected_activation_revision,
-					expected_catalog_revision: input.expected_catalog_revision,
-					enabled: input.enabled,
-				},
-			)
-			.await?;
-			crate::apps::identity::services::policies::finish_installed_model_approval(
-				&mut access,
-				&revision.entry,
-			)
-			.await?;
-			if enabled {
-				let node = access.catalog_address().await?;
-				crate::apps::identity::repositories::catalog_approvals::admit_agents(
-					&mut access,
-					&node,
-					&[revision.entry],
+					&identity,
+					&["catalog.approve"],
+					async |access| {
+						let revision =
+							crate::apps::marketplace::repositories::installations::revision(
+								&mut access.tx,
+								&id,
+								input.revision,
+							)
+							.await?;
+						require_approval(access, &revision).await?;
+						let enabled = input.enabled;
+						let installation = aidash_application::marketplace::operations::activate(
+							&mut crate::bootstrap::marketplace_tenant_activation_scope(
+								&f.store,
+								&mut access.tx,
+								principal(&actor),
+								identity.tenant.clone(),
+							),
+							&id,
+							&aidash_application::marketplace::operations::ActivationCommand {
+								tenant: input.tenant,
+								revision: input.revision,
+								expected_activation_revision: input.expected_activation_revision,
+								expected_catalog_revision: input.expected_catalog_revision,
+								enabled: input.enabled,
+							},
+						)
+						.await?;
+						crate::apps::identity::services::policies::finish_installed_model_approval(
+							access,
+							&revision.entry,
+						)
+						.await?;
+						if enabled {
+							let node = access.catalog_address().await?;
+							crate::apps::identity::repositories::catalog_approvals::admit_agents(
+								access,
+								&node,
+								&[revision.entry],
+							)
+							.await?;
+						}
+						Ok(installation)
+					},
 				)
-				.await?;
-			}
-			Ok(installation)
-		}
-		.await;
-		access.finish(result).await
+				.await
+			},
+		))
+		.await
 	}
 
 	pub(crate) async fn approve_set(
@@ -392,72 +569,81 @@ impl MarketplaceManagement {
 	) -> Result<Vec<Installation>> {
 		let f = self.runtime.clone();
 		let identity = approving_subject(&actor, &input.tenant)?;
-		let mut access = Access::begin_change(&f.store, &identity, &["catalog.approve"]).await?;
-		let result = async {
-			// An absent Node keeps the existing default-Node behaviour.
-			let node = match &input.node {
-				Some(node) => {
-					crate::apps::identity::repositories::nodes::get(
-						&mut **access.tx,
-						&identity.tenant,
-						node.as_str(),
-					)
-					.await?;
-					access.set_node(node.clone());
-					node.clone()
-				}
-				None => access.catalog_address().await?.node,
-			};
-			let mut entries = Vec::with_capacity(input.installations.len());
-			for selection in &input.installations {
-				let revision = crate::apps::marketplace::repositories::installations::revision(
-					&mut access.tx,
-					&selection.installation,
-					selection.revision,
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				Access::scoped_change(
+					outside,
+					&f.store,
+					&identity,
+					&["catalog.approve"],
+					async |access| {
+						// An absent Node keeps the existing default-Node behaviour.
+						let node = match &input.node {
+							Some(node) => {
+								crate::apps::identity::repositories::nodes::get(
+									&mut **access.tx,
+									&identity.tenant,
+									node.as_str(),
+								)
+								.await?;
+								access.set_node(node.clone());
+								node.clone()
+							}
+							None => access.catalog_address().await?.node,
+						};
+						let mut entries = Vec::with_capacity(input.installations.len());
+						for selection in &input.installations {
+							let revision =
+								crate::apps::marketplace::repositories::installations::revision(
+									&mut access.tx,
+									&selection.installation,
+									selection.revision,
+								)
+								.await?;
+							require_approval(access, &revision).await?;
+							entries.push(revision.entry);
+						}
+						let installations =
+							aidash_application::marketplace::operations::approval_set::approve_and_activate(
+								&mut crate::bootstrap::marketplace_tenant_activation_scope_at(
+									&f.store,
+									&mut access.tx,
+									principal(&actor),
+									identity.tenant.clone(),
+									node.clone(),
+								),
+								&crate::bootstrap::registry_validation_for(&f.store),
+								&input,
+								f.store.deployment.as_str(),
+							)
+							.await?;
+						for entry in &entries {
+							crate::apps::identity::services::policies::finish_installed_model_approval(
+								access, entry,
+							)
+							.await?;
+						}
+						crate::apps::identity::repositories::catalog_approvals::admit_agents(
+							access,
+							&f.config.deployment.node(node.clone()),
+							&entries,
+						)
+						.await?;
+						crate::apps::identity::services::policies::refresh_requests_on_node(
+							access,
+							&f.store,
+							&f.config.deployment,
+							&identity,
+							&node,
+						)
+						.await?;
+						Ok(installations)
+					},
 				)
-				.await?;
-				require_approval(&mut access, &revision).await?;
-				entries.push(revision.entry);
-			}
-			let installations =
-				aidash_application::marketplace::operations::approval_set::approve_and_activate(
-					&mut crate::bootstrap::marketplace_tenant_activation_scope_at(
-						&f.store,
-						&mut access.tx,
-						principal(&actor),
-						identity.tenant.clone(),
-						node.clone(),
-					),
-					&crate::bootstrap::registry_validation_for(&f.store),
-					&input,
-					f.store.deployment.as_str(),
-				)
-				.await?;
-			for entry in &entries {
-				crate::apps::identity::services::policies::finish_installed_model_approval(
-					&mut access,
-					entry,
-				)
-				.await?;
-			}
-			crate::apps::identity::repositories::catalog_approvals::admit_agents(
-				&mut access,
-				&f.config.deployment.node(node.clone()),
-				&entries,
-			)
-			.await?;
-			crate::apps::identity::services::policies::refresh_requests_on_node(
-				&mut access,
-				&f.store,
-				&f.config.deployment,
-				&identity,
-				&node,
-			)
-			.await?;
-			Ok(installations)
-		}
-		.await;
-		access.finish(result).await
+				.await
+			},
+		))
+		.await
 	}
 
 	pub(crate) async fn administration(
@@ -470,25 +656,64 @@ impl MarketplaceManagement {
 		deployment_administrator(&actor)?;
 		crate::authorization::policy::identifier(&query.tenant)?;
 		let origin = browser.as_ref();
-		let mut tx = deployment_administrator_begin(&f.store, origin).await?;
-		let page = aidash_application::marketplace::operations::administration(
-			&mut crate::bootstrap::marketplace_deployment_administrator_scope(
-				&f.store,
-				&mut tx,
-				principal(&actor),
-			),
-			&aidash_application::marketplace::operations::AdministrationQuery {
-				tenant: query.tenant,
-				offset: query.offset,
-				limit: query.limit,
-			},
+		let (mut response, next_offset) = crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async |outside| {
+				with_deployment_administrator(outside, &f.store, origin, async |tx| {
+					let page = aidash_application::marketplace::operations::administration(
+						&mut crate::bootstrap::marketplace_deployment_administrator_scope(
+							&f.store,
+							tx,
+							principal(&actor),
+						),
+						&aidash_application::marketplace::operations::AdministrationQuery {
+							tenant: query.tenant,
+							offset: query.offset,
+							limit: query.limit,
+						},
+					)
+					.await?;
+					// Serialize into the bounded queue before releasing browser and Deployment Administrator leases.
+					Ok((bounded_json(&page.entries)?, page.next_offset))
+				})
+				.await
+			}),
 		)
 		.await?;
-		// Serialize into the bounded queue before releasing browser and Deployment Administrator leases.
-		let mut response = bounded_json(&page.entries)?;
-		deployment_administrator_commit(tx, origin).await?;
-		next_page(&mut response, page.next_offset);
+		next_page(&mut response, next_offset);
 		Ok(response)
+	}
+
+	/// A Deployment Administrator stops one exact Playbook package version for
+	/// every Tenant (contract section 8). Running Threads continue; the Duties
+	/// that start with it are halted and told, and the version leaves search.
+	pub(crate) async fn recall(
+		&self,
+		actor: Actor,
+		browser: Option<BrowserOrigin>,
+		key: String,
+		input: RecallInput,
+	) -> Result<Response> {
+		let f = self.runtime.clone();
+		deployment_administrator(&actor)?;
+		let recall = crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async |outside| {
+				with_deployment_administrator(outside, &f.store, browser.as_ref(), async |tx| {
+					let mut scope = super::recalls::RecallScope { tx, tenant: None };
+					aidash_application::marketplace::playbooks::recall(
+						&mut scope,
+						&key,
+						&input.reason,
+						"deployment_administrator",
+						chrono::Utc::now(),
+					)
+					.await
+					.map_err(Error::from)
+				})
+				.await
+			}),
+		)
+		.await?;
+		Ok(Response::ok().with_json(&recall)?)
 	}
 
 	pub(crate) async fn publication_access(
@@ -497,16 +722,23 @@ impl MarketplaceManagement {
 		input: Publish,
 	) -> Result<Response> {
 		let f = self.runtime.clone();
-		let mut access = begin(&f.store, subject(&actor)?, false).await?;
-		let result = aidash_application::marketplace::publication::preview(
-			&mut crate::bootstrap::marketplace_publication_scope(&f.store, &mut access),
-			&crate::bootstrap::registry_validation_for(&self.runtime.store),
-			&distribution::command(&input),
-			f.store.deployment.as_str(),
-		)
+		let identity = subject(&actor)?;
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				with_handoff(outside, &f.store, identity, false, async |access| {
+					aidash_application::marketplace::publication::preview(
+						&mut crate::bootstrap::marketplace_publication_scope(&f.store, access),
+						&crate::bootstrap::registry_validation_for(&self.runtime.store),
+						&distribution::command(&input),
+						f.store.deployment.as_str(),
+					)
+					.await
+					.map_err(Into::into)
+				})
+				.await
+			},
+		))
 		.await
-		.map_err(Into::into);
-		handoff(&f.store, access, result).await
 	}
 
 	/// Readiness facts for each Secret slot a package's install plan declares
@@ -516,43 +748,50 @@ impl MarketplaceManagement {
 	pub(crate) async fn secret_readiness(&self, actor: Actor, key: String) -> Result<Response> {
 		let f = self.runtime.clone();
 		let identity = subject(&actor)?.clone();
-		let mut access = begin(&f.store, &identity, false).await?;
-		let result = async {
-			let detail =
-				distribution::detail(&mut access, &key, f.store.deployment.as_str()).await?;
-			let can_manage = tenant_secret_readiness::can_manage(&mut access).await?;
-			let target =
-				aidash_domain::tenant_secrets::definition_shared_target(&detail.manifest.entity);
-			// A personal-only package is satisfied by each person's own secret, so
-			// it has no shared Tenant Secret to report on.
-			let slots =
-				if aidash_domain::tenant_secrets::definition_personal_only(&detail.manifest.entity)
-				{
-					Vec::new()
-				} else {
-					detail.manifest.secrets
-				};
-			let targets: Vec<Target> = slots
-				.into_iter()
-				.map(|slot| {
-					let endpoint = target
-						.as_ref()
-						.filter(|(name, _)| name == &slot)
-						.map(|(_, endpoint)| endpoint.clone());
-					Target {
-						item: slot,
-						kind: Kind::Slot,
-						tenant_secret_name: None,
-						endpoint,
-					}
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				with_handoff(outside, &f.store, &identity, false, async |access| {
+					let detail =
+						distribution::detail(access, &key, f.store.deployment.as_str()).await?;
+					let can_manage = tenant_secret_readiness::can_manage(access).await?;
+					let target = aidash_domain::tenant_secrets::definition_shared_target(
+						&detail.manifest.entity,
+					);
+					// A personal-only package is satisfied by each person's own secret, so
+					// it has no shared Tenant Secret to report on.
+					let slots = if aidash_domain::tenant_secrets::definition_personal_only(
+						&detail.manifest.entity,
+					) {
+						Vec::new()
+					} else {
+						detail.manifest.secrets
+					};
+					let targets: Vec<Target> = slots
+						.into_iter()
+						.map(|slot| {
+							let endpoint = target
+								.as_ref()
+								.filter(|(name, _)| name == &slot)
+								.map(|(_, endpoint)| endpoint.clone());
+							Target {
+								item: slot,
+								kind: Kind::Slot,
+								tenant_secret_name: None,
+								endpoint,
+							}
+						})
+						.collect::<Vec<_>>();
+					let facts: Vec<Fact> =
+						tenant_secret_readiness::facts(&f.store, access, can_manage, targets)
+							.await?;
+					Ok(facts)
 				})
-				.collect::<Vec<_>>();
-			let facts: Vec<Fact> =
-				tenant_secret_readiness::facts(&f.store, &identity.tenant, can_manage, targets)
-					.await?;
-			Ok(facts)
-		}
-		.await;
-		handoff(&f.store, access, result).await
+				.await
+			},
+		))
+		.await
 	}
 }
+
+#[cfg(test)]
+mod tests;

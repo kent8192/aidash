@@ -29,9 +29,8 @@ fn run() -> RunMetadata {
 		ledger_worker_ready: false,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: None,
-		lease_until: None,
 		updated_at: Utc::now(),
 	}
 }
@@ -42,7 +41,10 @@ struct Scope {
 	calls: Vec<String>,
 	fail: Option<String>,
 	deny: Option<String>,
+	refusal: Option<crate::ports::authorization::guard::RunRefusal>,
 	changed: Option<String>,
+	/// The definition the Node serves now, where it is not the pinned one.
+	served: Option<Entry>,
 	reference_available: bool,
 }
 #[fixture]
@@ -77,7 +79,9 @@ fn scope() -> Scope {
 		calls: vec![],
 		fail: None,
 		deny: None,
+		refusal: None,
 		changed: None,
+		served: None,
 		reference_available: true,
 	}
 }
@@ -94,6 +98,11 @@ impl Scope {
 		Ok(())
 	}
 	fn current(&self, reference: &EntityRef) -> Entry {
+		if let Some(served) = &self.served
+			&& served.id == reference.id
+		{
+			return served.clone();
+		}
 		let mut entry = self
 			.snapshot
 			.definitions
@@ -153,6 +162,17 @@ impl RunGuardScope for Scope {
 	async fn run_visible(&mut self, _: &RunMetadata) -> Result<bool> {
 		self.record("visible")?;
 		Ok(self.visible)
+	}
+	async fn run_refusal(
+		&mut self,
+		_: &RunMetadata,
+	) -> Result<crate::ports::authorization::guard::RunRefusal> {
+		self.record("refusal")?;
+		Ok(self.refusal.clone().unwrap_or(
+			crate::ports::authorization::guard::RunRefusal::Authority {
+				check: "run.read".into(),
+			},
+		))
 	}
 	async fn task_read(&mut self, id: Uuid) -> Result<Task> {
 		self.record("task_read")?;
@@ -214,7 +234,10 @@ async fn unavailable_reference_embedding_requires_new_version_but_policy_denial_
 	}
 	let error = authorize(&mut scope, &run, true).await.unwrap_err();
 	if available {
-		assert!(matches!(error, Error::Forbidden));
+		assert!(matches!(
+			error,
+			Error::Forbidden | Error::ForbiddenBecause(_)
+		));
 	} else {
 		assert!(error.to_string().contains("register a new agent version"));
 	}
@@ -294,7 +317,7 @@ async fn revocation_of_any_admitted_dependency_prevents_accepting_output(
 	scope.deny = Some(format!("{path}:{dependency}:registry.read"));
 	assert!(matches!(
 		authorize(&mut scope, &run, true).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden | Error::ForbiddenBecause(_))
 	));
 }
 #[rstest]
@@ -314,6 +337,53 @@ async fn a_changed_immutable_definition_cannot_replace_the_admitted_one(
 		authorize(&mut scope, &run, true).await,
 		Err(Error::Conflict(_))
 	));
+}
+/// The Node serves the built-in Memory of its own release under the version an
+/// earlier release used. A Run of that release resumes with the exact bytes it
+/// pinned; an altered copy with a matching digest does not.
+#[rstest]
+#[case::retired_query_policy(false)]
+#[case::per_call_caps(true)]
+#[tokio::test]
+async fn a_run_keeps_the_builtin_memory_of_an_earlier_release(
+	mut scope: Scope,
+	run: RunMetadata,
+	#[case] per_call_caps: bool,
+) {
+	use aidash_domain::registry::bindings::memory_defaults::{MEMORY_ID, VERSION, definition};
+	let served = definition(MEMORY_ID, VERSION).unwrap().unwrap();
+	let mut pinned = served.clone();
+	pinned.config["context_source"]["query"] = json!("task-inputs@1");
+	if per_call_caps {
+		pinned.config["policy"]["bounds"]["max_model_tokens"] = json!(65_536);
+		pinned.config["policy"]["bounds"]["max_cost_micros"] = json!(1_000_000);
+	}
+	assert_ne!(pinned, served);
+	scope.served = Some(served);
+	let pin = |scope: &mut Scope, entry: &Entry| {
+		let digest = aidash_domain::registry::rules::digest(&json!(entry));
+		for saved in &mut scope.snapshot.definitions {
+			if saved.identity.id == MEMORY_ID {
+				saved.definition = entry.clone();
+				saved.digest = digest.clone();
+			}
+		}
+		for saved in &mut scope.snapshot.bindings {
+			if saved.identity.id == MEMORY_ID {
+				saved.definition = entry.clone();
+				saved.digest = digest.clone();
+			}
+		}
+	};
+
+	pin(&mut scope, &pinned);
+	authorize(&mut scope, &run, true).await.unwrap();
+	assert_eq!(use_recheck(&mut scope, &run).await.unwrap(), None);
+
+	pinned.config["policy"]["bounds"]["max_units"] = json!(63);
+	pin(&mut scope, &pinned);
+	assert!(authorize(&mut scope, &run, true).await.is_err());
+	assert!(use_recheck(&mut scope, &run).await.is_err());
 }
 #[rstest]
 #[case("visible")]
@@ -365,9 +435,9 @@ async fn hidden_run_stops_before_any_registry_disclosure(mut scope: Scope, run: 
 	scope.visible = false;
 	assert!(matches!(
 		authorize(&mut scope, &run, true).await,
-		Err(Error::Forbidden)
+		Err(Error::AuthorityRefused(_))
 	));
-	assert_eq!(scope.calls, ["visible"]);
+	assert_eq!(scope.calls, ["visible", "refusal"]);
 }
 #[rstest]
 #[tokio::test]
@@ -375,7 +445,7 @@ async fn a_missing_agent_subject_is_rejected(mut scope: Scope, run: RunMetadata)
 	scope.bundle.subjects.clear();
 	assert!(matches!(
 		authorize(&mut scope, &run, true).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden | Error::ForbiddenBecause(_))
 	));
 	// The Use Recheck reads the Binding first; nothing past the subject check runs.
 	assert!(!scope.calls.contains(&"pinned".into()));
@@ -414,7 +484,7 @@ async fn terminal_delivery_retains_current_task_agent_and_installation_authority
 	scope.deny = Some(boundary.into());
 	assert!(matches!(
 		authorize(&mut scope, &run, false).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden | Error::ForbiddenBecause(_))
 	));
 	assert!(!scope.calls.contains(&"snapshot".into()));
 }
@@ -534,6 +604,57 @@ async fn a_withdrawn_definition_refuses_authorize_as_forbidden(mut scope: Scope,
 	scope.deny = Some("catalog:aidash.memory:registry.read".into());
 	assert!(matches!(
 		authorize(&mut scope, &run, true).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden | Error::ForbiddenBecause(_))
 	));
+}
+
+#[rstest]
+#[case::run_policy(None, "run.read")]
+#[case::read_policy(
+	Some(crate::ports::authorization::guard::RunRefusal::Authority { check: "message read".into() }),
+	"message read"
+)]
+#[tokio::test]
+async fn a_refused_read_walk_pauses_the_run_naming_its_check(
+	mut scope: Scope,
+	run: RunMetadata,
+	#[case] refusal: Option<crate::ports::authorization::guard::RunRefusal>,
+	#[case] check: &str,
+) {
+	scope.visible = false;
+	scope.refusal = refusal;
+	let error = authorize(&mut scope, &run, true).await.unwrap_err();
+	assert!(
+		matches!(&error, Error::AuthorityRefused(refusal)
+			if refusal.tool == "step admission" && refusal.action.as_deref() == Some(check)),
+		"{error:?}"
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_read_that_is_gone_fails_the_step_naming_its_check_and_never_pauses(
+	mut scope: Scope,
+	run: RunMetadata,
+) {
+	scope.visible = false;
+	scope.refusal = Some(crate::ports::authorization::guard::RunRefusal::Removed {
+		check: "message read".into(),
+	});
+	let error = authorize(&mut scope, &run, true).await.unwrap_err();
+	assert!(
+		matches!(&error, Error::Conflict(message) if message.contains("step admission: message read refused")),
+		"{error:?}"
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn failure_delivery_proceeds_past_a_read_that_is_gone(mut scope: Scope, run: RunMetadata) {
+	// Delivering a failure only closes the Task, so a gone source must not strand it.
+	scope.visible = false;
+	scope.refusal = Some(crate::ports::authorization::guard::RunRefusal::Removed {
+		check: "message read".into(),
+	});
+	authorize(&mut scope, &run, false).await.unwrap();
 }

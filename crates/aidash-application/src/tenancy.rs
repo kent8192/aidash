@@ -76,6 +76,10 @@ pub enum DeploymentScopeReason {
 	/// Pruning inference progress, purging workbench and incident evidence,
 	/// and display retention.
 	Retention,
+	/// Discover closed Threads with pending continuation judgments.
+	ThreadReopening,
+	/// Discover Conducted Cards whose Work Queues have items to scale or start.
+	WorkQueueEvaluation,
 	/// Listing atomic transactions that need recovery.
 	TransactionRecovery,
 	/// Preparing, committing and rolling back an atomic transaction's
@@ -128,6 +132,9 @@ pub enum DeploymentScopeReason {
 	/// Tenants (#557, #1011). Each one is then handled in its Tenant's scope,
 	/// as its Requester.
 	DutyTicks,
+	/// Finding the Cards whose Settle Requests no Card Writer is handling
+	/// (#1847). Each Card is then settled in its own Tenant's scope.
+	SettleSweep,
 	/// Reading current Data Protection policies along a Run's delegation ancestry.
 	DataProtectionEvaluation,
 	/// Finding the owner, and so the Tenant, of a Plan Connection a Run's
@@ -155,6 +162,8 @@ pub enum DeploymentScopeReason {
 	RemoteGrantRenewal,
 	/// Read-only discovery of Node purges; erasure uses the owning Tenant.
 	NodePurge,
+	/// Discover Nodes outside their Tenant's home for shared policy refresh.
+	CellRefresh,
 	/// The `demo-data` command and the sign-in step that fulfils Demo
 	/// Reservations. Each Tenant it fills is entered in that Tenant's own scope.
 	DemoData,
@@ -174,6 +183,8 @@ impl DeploymentScopeReason {
 			Self::SemanticIndexing => "semantic-indexing",
 			Self::SemanticMaintenance => "semantic-maintenance",
 			Self::Retention => "retention",
+			Self::ThreadReopening => "thread-reopening",
+			Self::WorkQueueEvaluation => "work-queue-evaluation",
 			Self::TransactionRecovery => "transaction-recovery",
 			Self::AtomicParticipant => "atomic-participant",
 			Self::CapabilityMaintenance => "capability-maintenance",
@@ -192,6 +203,7 @@ impl DeploymentScopeReason {
 			Self::RunTenant => "run-tenant",
 			Self::ScratchSpaceTenant => "scratch-space-tenant",
 			Self::DutyTicks => "duty-ticks",
+			Self::SettleSweep => "settle-sweep",
 			Self::DataProtectionEvaluation => "data-protection-evaluation",
 			Self::PlanConnectionOwner => "plan-connection-owner",
 			Self::OAuthAuthorization => "oauth-authorization",
@@ -202,6 +214,7 @@ impl DeploymentScopeReason {
 			Self::TenantPurge => "tenant-purge",
 			Self::RemoteGrantRenewal => "remote-grant-renewal",
 			Self::NodePurge => "node-purge",
+			Self::CellRefresh => "cell-refresh",
 			Self::DemoData => "demo-data",
 			#[cfg(feature = "test-support")]
 			Self::TestFixture => "test-fixture",
@@ -234,6 +247,8 @@ impl DeploymentScopeReason {
 			| Self::AtomicParticipant
 			| Self::OAuthAuthorization => true,
 			Self::SemanticIndexing
+			| Self::ThreadReopening
+			| Self::WorkQueueEvaluation
 			| Self::TransactionRecovery
 			| Self::CredentialReconcile
 			| Self::DeploymentAdministratorList
@@ -241,13 +256,15 @@ impl DeploymentScopeReason {
 			| Self::RunTenant
 			| Self::ScratchSpaceTenant
 			| Self::DutyTicks
+			| Self::SettleSweep
 			| Self::DataProtectionEvaluation
 			| Self::PlanConnectionOwner
 			| Self::ActivityObserver
 			| Self::PreviewGateway
 			| Self::UsageSampling
 			| Self::RemoteGrantRenewal
-			| Self::NodePurge => false,
+			| Self::NodePurge
+			| Self::CellRefresh => false,
 			#[cfg(feature = "test-support")]
 			Self::TestFixture => true,
 		}
@@ -265,6 +282,8 @@ mod tests {
 				.read_only()
 		);
 		assert!(TenancyScope::Deployment(DeploymentScopeReason::ScratchSpaceTenant).read_only());
+		assert!(TenancyScope::Deployment(DeploymentScopeReason::DutyTicks).read_only());
+		assert!(!TenancyScope::Deployment(DeploymentScopeReason::SecretStoreRecovery).read_only());
 		assert!(!TenancyScope::Deployment(DeploymentScopeReason::Retention).read_only());
 		assert!(!TenancyScope::tenant("acme").unwrap().read_only());
 		assert!(!TenancyScope::NoTenant.read_only());
@@ -279,6 +298,8 @@ mod tests {
 			DeploymentScopeReason::SemanticIndexing,
 			DeploymentScopeReason::SemanticMaintenance,
 			DeploymentScopeReason::Retention,
+			DeploymentScopeReason::ThreadReopening,
+			DeploymentScopeReason::WorkQueueEvaluation,
 			DeploymentScopeReason::TransactionRecovery,
 			DeploymentScopeReason::AtomicParticipant,
 			DeploymentScopeReason::CapabilityMaintenance,
@@ -297,6 +318,7 @@ mod tests {
 			DeploymentScopeReason::RunTenant,
 			DeploymentScopeReason::ScratchSpaceTenant,
 			DeploymentScopeReason::DutyTicks,
+			DeploymentScopeReason::SettleSweep,
 			DeploymentScopeReason::DataProtectionEvaluation,
 			DeploymentScopeReason::PlanConnectionOwner,
 			DeploymentScopeReason::OAuthAuthorization,
@@ -306,6 +328,7 @@ mod tests {
 			DeploymentScopeReason::TenantPurge,
 			DeploymentScopeReason::RemoteGrantRenewal,
 			DeploymentScopeReason::NodePurge,
+			DeploymentScopeReason::CellRefresh,
 			DeploymentScopeReason::DemoData,
 		];
 		let labels = reasons

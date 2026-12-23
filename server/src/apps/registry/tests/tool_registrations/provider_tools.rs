@@ -40,13 +40,8 @@ async fn register(client: &APIClient, entry: Value) -> (u16, Value) {
 	post(client, "/api/registry", entry).await
 }
 
-#[rstest]
-#[tokio::test]
-async fn a_provider_tool_binding_pins_caps_within_limits_on_an_eligible_openrouter_model(
-	#[future] endpoint: EndpointFixture,
-) {
-	// Arrange: a credential-backed model requires a configured Secret Store.
-	let mut fixture = endpoint.await;
+/// A credential-backed model requires a configured Secret Store.
+async fn with_provider_credentials(mut fixture: EndpointFixture) -> EndpointFixture {
 	let key = tempfile::NamedTempFile::new().unwrap();
 	std::fs::write(key.path(), "11".repeat(32)).unwrap();
 	aidash_server::bootstrap::configure_provider_credentials(
@@ -65,6 +60,105 @@ async fn a_provider_tool_binding_pins_caps_within_limits_on_an_eligible_openrout
 		.clone()
 		.with_provider_credentials(true);
 	fixture.context.set_singleton(fixture.runtime.clone());
+	fixture
+}
+
+/// Registering an OpenRouter model over HTTP without a Wire API or Cache Mode
+/// stores the ones its family passed the live probe on (ADR 0251), and the
+/// public read returns them. A format Responses refuses is a 400 at once.
+#[rstest]
+#[tokio::test]
+async fn registration_pins_the_wire_api_and_cache_mode_of_the_model_family(
+	#[future] endpoint: EndpointFixture,
+) {
+	// Arrange
+	let fixture = with_provider_credentials(endpoint.await).await;
+	let (owner, _) = tenant(&fixture).await;
+	let config = |model_id: &str, modalities: &[&str]| {
+		let mut config = openrouter("chat");
+		config.as_object_mut().unwrap().remove("wire_api");
+		config["model_id"] = json!(model_id);
+		config["modalities"] = json!(modalities);
+		config
+	};
+	let audio = &["text", "image", "audio"];
+	for (id, model_id, modalities, wire_api, cache_mode) in [
+		(
+			"claude",
+			"anthropic/claude-haiku-5.5",
+			&["text"][..],
+			"responses",
+			json!("explicit"),
+		),
+		(
+			"claude-unestablished",
+			"anthropic/claude-sonnet-5.6",
+			&["text"],
+			"chat",
+			json!("explicit"),
+		),
+		(
+			"gpt-audio",
+			"openai/gpt-6.3-astra",
+			audio,
+			"responses",
+			json!("explicit"),
+		),
+		(
+			"gemini",
+			"google/gemini-3.8-flash",
+			&["text"],
+			"responses",
+			Value::Null,
+		),
+		(
+			"gemini-audio",
+			"google/gemini-3.8-flash",
+			audio,
+			"chat",
+			Value::Null,
+		),
+		(
+			"unprobed",
+			"deepseek/deepseek-v4",
+			&["text"],
+			"chat",
+			Value::Null,
+		),
+	] {
+		// Act
+		let (status, created) = register(&owner, model(id, config(model_id, modalities))).await;
+		// Assert
+		assert_eq!(status, 200, "{created}");
+		crate::support::approve(&fixture, "acme", id, "1.0.0").await;
+		let stored = assert_json(
+			owner
+				.get(&format!("/api/registry/{id}/1.0.0"))
+				.await
+				.unwrap(),
+			200,
+		);
+		assert_eq!(stored["config"]["wire_api"], wire_api, "{id}");
+		assert_eq!(stored["config"]["cache_mode"], cache_mode, "{id}");
+		assert_eq!(stored["config"], created["config"], "{id}");
+	}
+	let mut flac = config("openai/gpt-6.3-astra", audio);
+	flac["wire_api"] = json!("responses");
+	flac["media_routes"] = json!([{"tag":"openai","formats":["wav","flac"],"source":"approval",
+		"verified_at":"2026-12-22T00:00:00Z","expires_at":"2027-12-22T00:00:00Z"}]);
+	refused(
+		register(&owner, model("refused-format", flac)).await,
+		"a flac media route",
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_provider_tool_binding_pins_caps_within_limits_on_an_eligible_openrouter_model(
+	#[future] endpoint: EndpointFixture,
+) {
+	// Arrange
+	let fixture = with_provider_credentials(endpoint.await).await;
 	let (owner, _) = tenant(&fixture).await;
 	for (id, config) in [
 		("router-chat", openrouter("chat")),
@@ -405,11 +499,8 @@ async fn every_provider_tool_accepts_only_its_own_bounded_parameters(
 			"router-responses",
 			search(3, json!({"max_results":5})),
 		),
-		(
-			"experimental__search_models",
-			"router-responses",
-			search(3, json!({"max_results":5})),
-		),
+		// `experimental__search_models` is not seeded until OpenRouter
+		// documents it (9e7a277dec), so it has no Binding to register.
 		(
 			"subagent",
 			"router-responses",

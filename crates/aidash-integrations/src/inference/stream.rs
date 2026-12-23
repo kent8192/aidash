@@ -11,6 +11,7 @@
 use super::{parse_openai, provider_identity, safe_upstream_reason};
 use crate::{Error, Result};
 use aidash_application::ports::InferenceProgressSink;
+use aidash_application::upstream::Service;
 use aidash_domain::provider::{
 	ModelResponse,
 	progress::{InferenceProgress, MAX_PROGRESS_ITEM_BYTES},
@@ -134,9 +135,11 @@ impl<'a> StreamAssembler<'a> {
 	pub(crate) fn push(&mut self, mut chunk: &[u8]) -> Result<bool> {
 		let stream_limit = self.limit.saturating_mul(STREAM_ENVELOPE_FACTOR);
 		if chunk.len() > stream_limit.saturating_sub(self.received) {
-			return Err(Error::External(format!(
-				"response stream exceeds {stream_limit} bytes"
-			)));
+			return Err(Error::upstream(
+				Service::ModelProvider,
+				"read provider stream",
+				format!("response stream exceeds {stream_limit} bytes"),
+			));
 		}
 		self.received += chunk.len();
 		let mut live = false;
@@ -169,13 +172,17 @@ impl<'a> StreamAssembler<'a> {
 	/// Validate the complete stream exactly like a non-streamed completion.
 	pub(crate) fn finish(self) -> Result<ModelResponse> {
 		if !self.done {
-			return Err(Error::External(
-				"provider stream ended before completion".into(),
+			return Err(Error::upstream(
+				Service::ModelProvider,
+				"read provider stream",
+				"provider stream ended before completion",
 			));
 		}
 		let Some(finish_reason) = self.finish_reason else {
-			return Err(Error::External(
-				"provider stream ended without a finish reason".into(),
+			return Err(Error::upstream(
+				Service::ModelProvider,
+				"read provider stream",
+				"provider stream ended without a finish reason",
 			));
 		};
 		let mut message = Map::new();
@@ -227,13 +234,22 @@ impl<'a> StreamAssembler<'a> {
 			provider_route: self.identity.reported_route,
 			id: self.identity.provider_request_id,
 		};
-		let body = serde_json::to_vec(&completion)
-			.map_err(|error| Error::External(format!("invalid response JSON: {error}")))?;
+		let body = serde_json::to_vec(&completion).map_err(|error| {
+			Error::upstream(
+				Service::ModelProvider,
+				"read provider stream",
+				format!("invalid response JSON: {error}"),
+			)
+		})?;
 		parse_openai(&body)
 	}
 
 	fn overflow(&self) -> Error {
-		Error::External(format!("response exceeds {} bytes", self.limit))
+		Error::upstream(
+			Service::ModelProvider,
+			"read provider stream",
+			format!("response exceeds {} bytes", self.limit),
+		)
 	}
 
 	fn field(&mut self, mut line: &[u8]) -> Result<bool> {
@@ -279,8 +295,13 @@ impl<'a> StreamAssembler<'a> {
 			self.done = true;
 			return Ok(());
 		}
-		let chunk: Value = serde_json::from_slice(data)
-			.map_err(|error| Error::External(format!("invalid response JSON: {error}")))?;
+		let chunk: Value = serde_json::from_slice(data).map_err(|error| {
+			Error::upstream(
+				Service::ModelProvider,
+				"read provider stream",
+				format!("invalid response JSON: {error}"),
+			)
+		})?;
 		if let Some(error) = chunk.get("error").filter(|error| !error.is_null()) {
 			return Err(rejected(error));
 		}
@@ -326,8 +347,10 @@ impl<'a> StreamAssembler<'a> {
 			// choice of a chunk; with several, it is ambiguous.
 			let unindexed = |choice: &Value| choice.get("index").is_none_or(Value::is_null);
 			if choices.len() > 1 && choices.iter().any(unindexed) {
-				return Err(Error::External(
-					"provider stream returned ambiguous unindexed choices".into(),
+				return Err(Error::upstream(
+					Service::ModelProvider,
+					"read provider stream",
+					"provider stream returned ambiguous unindexed choices",
 				));
 			}
 			let mut zero = choices
@@ -335,16 +358,23 @@ impl<'a> StreamAssembler<'a> {
 				.filter(|choice| unindexed(choice) || choice["index"] == 0);
 			if let Some(choice) = zero.next() {
 				if zero.next().is_some() {
-					return Err(Error::External(
-						"provider stream returned duplicate choice 0".into(),
+					return Err(Error::upstream(
+						Service::ModelProvider,
+						"read provider stream",
+						"provider stream returned duplicate choice 0",
 					));
 				}
 				self.choice(choice)?;
 			}
 		}
 		if chunk.get("usage").is_some_and(Value::is_object) {
-			let raw = serde_json::from_slice::<RawUsage>(data)
-				.map_err(|error| Error::External(format!("invalid response JSON: {error}")))?;
+			let raw = serde_json::from_slice::<RawUsage>(data).map_err(|error| {
+				Error::upstream(
+					Service::ModelProvider,
+					"read provider stream",
+					format!("invalid response JSON: {error}"),
+				)
+			})?;
 			self.usage = raw.usage.map(ToOwned::to_owned);
 		}
 		Ok(())
@@ -372,7 +402,11 @@ impl<'a> StreamAssembler<'a> {
 			self.assembled += size;
 			self.annotations.extend(annotations.iter().cloned());
 		}
-		let reason = choice.get("finish_reason").and_then(Value::as_str);
+		let reason = if choice["native_finish_reason"] == "model_context_window_exceeded" {
+			Some("model_context_window_exceeded")
+		} else {
+			choice.get("finish_reason").and_then(Value::as_str)
+		};
 		if let Some(finish_reason) = &self.finish_reason {
 			// A completed choice takes no further output, like a whole completion.
 			let delta = choice.get("delta");
@@ -386,16 +420,24 @@ impl<'a> StreamAssembler<'a> {
 						_ => true,
 					})
 			});
-			// OpenRouter repeats the terminal reason on its usage chunk and
-			// documents that second appearance as accounting, not a new
-			// terminal event. Accept it only while it repeats the same reason
-			// and carries no output; `native_finish_reason` and every other
-			// field of that chunk are ignored.
-			let repeats = reason.is_none_or(|reason| reason == finish_reason);
+			// OpenRouter may repeat "length" on its usage chunk and supply
+			// the more specific native reason on either chunk. Keep both
+			// the strongest stop reason and the terminal usage.
+			let repeats = reason.is_none_or(|reason| reason == finish_reason)
+				|| matches!(
+					(finish_reason.as_str(), reason),
+					("length", Some("model_context_window_exceeded"))
+						| ("model_context_window_exceeded", Some("length"))
+				);
 			if !repeats || output {
-				return Err(Error::External(
-					"provider stream continued after its finish reason".into(),
+				return Err(Error::upstream(
+					Service::ModelProvider,
+					"read provider stream",
+					"provider stream continued after its finish reason",
 				));
+			}
+			if reason == Some("model_context_window_exceeded") {
+				self.finish_reason = reason.map(str::to_owned);
 			}
 			return Ok(());
 		}
@@ -449,8 +491,10 @@ impl<'a> StreamAssembler<'a> {
 			if (unindexed && (calls.len() > 1 || self.calls.keys().any(|index| *index != 0)))
 				|| (self.unindexed && later)
 			{
-				return Err(Error::External(
-					"provider stream returned ambiguous unindexed tool calls".into(),
+				return Err(Error::upstream(
+					Service::ModelProvider,
+					"read provider stream",
+					"provider stream returned ambiguous unindexed tool calls",
 				));
 			}
 			self.unindexed |= unindexed;
@@ -461,8 +505,10 @@ impl<'a> StreamAssembler<'a> {
 			unique.sort_unstable();
 			unique.dedup();
 			if unique.len() != indices.len() {
-				return Err(Error::External(
-					"provider stream repeated a tool call index in one delta".into(),
+				return Err(Error::upstream(
+					Service::ModelProvider,
+					"read provider stream",
+					"provider stream repeated a tool call index in one delta",
 				));
 			}
 			for (index, call) in indices.into_iter().zip(calls) {
@@ -594,7 +640,13 @@ fn call_index(fragment: &Value) -> Result<u64> {
 		Some(index) => index
 			.as_u64()
 			.filter(|index| u32::try_from(*index).is_ok())
-			.ok_or_else(|| Error::External("invalid streamed tool call index".into())),
+			.ok_or_else(|| {
+				Error::upstream(
+					Service::ModelProvider,
+					"read provider stream",
+					"invalid streamed tool call index",
+				)
+			}),
 		None => Ok(0),
 	}
 }
@@ -608,8 +660,10 @@ fn set_identity(slot: &mut Option<String>, value: Option<&str>) -> Result<()> {
 			Ok(())
 		}
 		(Some(current), Some(value)) if current == value => Ok(()),
-		_ => Err(Error::External(
-			"invalid or duplicate model tool call".into(),
+		_ => Err(Error::upstream(
+			Service::ModelProvider,
+			"read provider stream",
+			"invalid or duplicate model tool call",
 		)),
 	}
 }
@@ -644,6 +698,9 @@ fn rejected(error: &Value) -> Error {
 	if let Some(error) =
 		super::unnamed_input_too_large(status, Some(&json!({"error": error})), true)
 	{
+		return error;
+	}
+	if let Some(error) = crate::response::throttle(status, None, Some(&json!({"error": error}))) {
 		return error;
 	}
 	let detail = error

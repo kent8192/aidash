@@ -200,7 +200,7 @@ fn workbench(
 				.await
 				.unwrap();
 		}
-		assert_eq!(request(&app, &f.config.api_token, "POST", "/api/authorization/acme", json!({"expected_revision":0,"bundle":{"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]}})).await.0, 200);
+		assert_eq!(request(&app, &common::administrator_token(&f.store.pool).await, "POST", "/api/authorization/acme", json!({"expected_revision":0,"bundle":{"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]}})).await.0, 200);
 		let token = common::subject_credential(&f.store, "acme", "alice").await;
 		let (status, draft) = request(&app, &token, "POST", "/api/workbench/drafts", json!({"entry":{"id":"","version":"1.0.0","kind":"agent","name":{"en":"Regression fixture"},"description":{"en":"Fixture"},"config":{"model":{"id":"fixture-model","version":"1.0.0"},"instructions":"Summarize","bindings":[{"kind":"tool","target":{"registry_deployment":f.config.deployment,"id":"fixture-tool","version":"1.0.0"},"alias":"plugin_0","narrow":{}}],"remove_default":["memory_mutate","memory_recall","memory_reflect"]}}})).await;
 		assert_eq!(status, 200, "draft: {draft}");
@@ -430,6 +430,44 @@ async fn incomplete_usage_is_recorded_without_blocking_the_test(
 		"calls: {calls:?}"
 	);
 
+	// Both dispatches stay visible with incomplete usage. They belong to
+	// distinct logical calls, so neither is the other's previous request.
+	let rows = Query::select()
+		.columns(["run_id", "model_call_id", "body"])
+		.from("cache_diagnostics")
+		.and_where(Expr::col("tenant").eq(Expr::value("acme")))
+		.to_string(PostgresQueryBuilder);
+	let diagnostics: Vec<(Option<uuid::Uuid>, uuid::Uuid, Value)> = sqlx::query_as(&rows)
+		.fetch_all(wb.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(diagnostics.len(), 2);
+	assert_ne!(diagnostics[0].1, diagnostics[1].1);
+	for (run, _, body) in &diagnostics {
+		assert!(run.is_none());
+		assert_eq!(body["evidence"]["cause"], "initial");
+		assert!(body["evidence"]["previous"].is_null());
+		assert!(!body.to_string().contains("Use the tool"));
+	}
+	let future = chrono::Utc::now() + chrono::Duration::days(31);
+	assert_eq!(wb.f.store.prune_cache_diagnostics(future).await.unwrap(), 2);
+	let groups = Query::select()
+		.columns(["run_id", "model_call_id", "body"])
+		.from("cache_daily")
+		.and_where(Expr::col("tenant").eq(Expr::value("acme")))
+		.to_string(PostgresQueryBuilder);
+	let sums: Vec<(Option<uuid::Uuid>, uuid::Uuid, Value)> = sqlx::query_as(&groups)
+		.fetch_all(wb.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(sums.len(), 2);
+	for (run, owner, body) in sums {
+		assert!(run.is_none());
+		assert!(diagnostics.iter().any(|entry| entry.1 == owner));
+		assert_eq!(body["attempts"], 1);
+		assert!(body.get("snapshot").is_none());
+	}
+
 	wb.cleanup().await;
 }
 
@@ -550,9 +588,11 @@ async fn incident_expiry_drains_multiple_batches_in_one_invocation(
 ) {
 	let wb = expired_incidents;
 	assert_eq!(
-		aidash_server::workbench::purge_incident_evidence(&wb.f.store.pool)
-			.await
-			.unwrap(),
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::workbench::purge_incident_evidence(outside, &wb.f.store.pool).await
+		}))
+		.await
+		.unwrap(),
 		101
 	);
 	let copies: Vec<Value> = sqlx::query_scalar(
@@ -571,9 +611,11 @@ async fn incident_expiry_drains_multiple_batches_in_one_invocation(
 			.all(|copy| copy[0]["content"].is_null() && copy[0]["sha256"].is_string())
 	);
 	assert_eq!(
-		aidash_server::workbench::purge_incident_evidence(&wb.f.store.pool)
-			.await
-			.unwrap(),
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::workbench::purge_incident_evidence(outside, &wb.f.store.pool).await
+		}))
+		.await
+		.unwrap(),
 		0
 	);
 	wb.cleanup().await;
@@ -606,7 +648,7 @@ async fn trust_permissions_use_worker_transport_and_registry_read(
 	if !registry_allowed {
 		policies.push(json!({"id":"registry","effect":"deny","subjects":{"any":true},"actions":["registry.read"],"resources":{"kinds":["model"]}}));
 	}
-	assert_eq!(request(&wb.app, &wb.f.config.api_token, "POST", "/api/authorization/acme", json!({"expected_revision":wb.policy_revision().await,"bundle":{"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},"policies":policies}})).await.0, 200);
+	assert_eq!(request(&wb.app, &common::administrator_token(&wb.f.store.pool).await, "POST", "/api/authorization/acme", json!({"expected_revision":wb.policy_revision().await,"bundle":{"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},"policies":policies}})).await.0, 200);
 	let path = format!(
 		"/api/workbench/versions/{}/1.0.0/permissions",
 		wb.draft["entry"]["id"].as_str().unwrap()
@@ -741,7 +783,7 @@ async fn hidden_incident_backlog(
 		.await;
 	if other_tenant {
 		common::tenant_root(&wb.f, "other").await;
-		assert_eq!(request(&wb.app, &wb.f.config.api_token, "POST", "/api/authorization/other", json!({"expected_revision":0,"bundle":{"tenant":"other","subjects":{"bob":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]}})).await.0, 200);
+		assert_eq!(request(&wb.app, &common::administrator_token(&wb.f.store.pool).await, "POST", "/api/authorization/other", json!({"expected_revision":0,"bundle":{"tenant":"other","subjects":{"bob":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]}})).await.0, 200);
 		let acme = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 		let other = aidash_domain::tenancy::TenantName::new("other").unwrap();
 		for id in ["fixture-model", "fixture-tool"] {
@@ -768,7 +810,7 @@ async fn hidden_incident_backlog(
 		hidden.push(incident["id"].clone());
 	}
 	if !other_tenant {
-		assert_eq!(request(&wb.app, &wb.f.config.api_token, "POST", "/api/authorization/acme", json!({"expected_revision":1,"bundle":{"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}},{"id":"incident-denial","effect":"deny","subjects":{"any":true},"actions":["agent_incident.read"],"resources":{"kinds":["agent_incident"],"ids":hidden}}]}})).await.0, 200);
+		assert_eq!(request(&wb.app, &common::administrator_token(&wb.f.store.pool).await, "POST", "/api/authorization/acme", json!({"expected_revision":1,"bundle":{"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}},{"id":"incident-denial","effect":"deny","subjects":{"any":true},"actions":["agent_incident.read"],"resources":{"kinds":["agent_incident"],"ids":hidden}}]}})).await.0, 200);
 	}
 	(wb, older)
 }
@@ -1029,7 +1071,7 @@ async fn pre_dispatch_revocation_is_denied_without_an_unknown_external_outcome(
 			let credential = authorization.credentials("acme").await.unwrap().remove(0);
 			authorization.revoke_credential("acme", credential.id).await.unwrap();
 		}
-		"policy" => assert_eq!(request(&wb.app, &wb.f.config.api_token, "POST", "/api/authorization/acme", json!({"expected_revision":1,"bundle":{"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}},{"id":"test-denial","effect":"deny","subjects":{"any":true},"actions":["agent_draft.test"],"resources":{"kinds":["agent_draft"]}}]}})).await.0, 200),
+		"policy" => assert_eq!(request(&wb.app, &common::administrator_token(&wb.f.store.pool).await, "POST", "/api/authorization/acme", json!({"expected_revision":1,"bundle":{"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}},{"id":"test-denial","effect":"deny","subjects":{"any":true},"actions":["agent_draft.test"],"resources":{"kinds":["agent_draft"]}}]}})).await.0, 200),
 		_ => unreachable!(),
 	}
 	wb.model_gate.release.notify_one();
@@ -1247,53 +1289,68 @@ async fn trust_run_backlog(
 				)
 				.await
 				.unwrap();
-		let query = Query::insert()
-			.into_table(Alias::new("task_executions"))
-			.columns(
-				[
-					"id",
-					"task_id",
-					"thread_id",
-					"home_node",
-					"node",
-					"agent_id",
-					"agent_version",
-					"phase",
-					"tenant",
-				]
-				.map(Alias::new),
-			)
-			.from_subquery(
-				reinhardt::query::Query::select()
-					.expr(Expr::cust("$1"))
-					.expr(Expr::cust("$2"))
-					.expr(Expr::cust("$3"))
-					.expr(Expr::cust(
-						"$4 || '/' || (SELECT node FROM threads WHERE id = $3)",
-					))
-					.expr(Expr::cust("(SELECT node FROM threads WHERE id = $3)"))
-					.expr(Expr::cust("$5"))
-					.expr(Expr::cust("'1.0.0'"))
-					.expr(Expr::cust("'COMPLETED'"))
-					.expr(Expr::cust("(SELECT tenant FROM threads WHERE id = $3)"))
-					.to_owned(),
-			)
-			.to_string(PostgresQueryBuilder);
 		let run_id = uuid::Uuid::now_v7();
+		let deployment = wb.f.config.deployment.as_str().to_owned();
+		let agent_id = wb.draft["entry"]["id"].as_str().unwrap().to_owned();
+		let mut tx =
+			wb.f.store
+				.pool
+				.begin(&aidash_application::tenancy::TEST_FIXTURE)
+				.await
+				.unwrap();
+		aidash_server::database::lock_order::execute_fresh_row(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			aidash_server::database::lock_order::LockKey::Uuid(run_id),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"task_id",
+							"thread_id",
+							"home_node",
+							"node",
+							"agent_id",
+							"agent_version",
+							"phase",
+							"tenant",
+						]
+						.map(Alias::new),
+					)
+					.from_subquery(
+						reinhardt::query::Query::select()
+							.expr(Expr::value(run_id))
+							.expr(Expr::value(task.id))
+							.expr(Expr::value(thread))
+							.expr(reinhardt::query::SimpleExpr::CustomWithExpr(
+								"? || '/' || (SELECT node FROM threads WHERE id = ?)".into(),
+								vec![Expr::value(deployment).into(), Expr::value(thread).into()],
+							))
+							.expr(reinhardt::query::SimpleExpr::CustomWithExpr(
+								"(SELECT node FROM threads WHERE id = ?)".into(),
+								vec![Expr::value(thread).into()],
+							))
+							.expr(Expr::value(agent_id))
+							.expr(Expr::value("1.0.0"))
+							.expr(Expr::value("COMPLETED"))
+							.expr(reinhardt::query::SimpleExpr::CustomWithExpr(
+								"(SELECT tenant FROM threads WHERE id = ?)".into(),
+								vec![Expr::value(thread).into()],
+							))
+							.to_owned(),
+					);
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
 		if n > 0 {
 			hidden_runs.push(run_id);
 		}
-		sqlx::query(&query)
-			.bind(run_id)
-			.bind(task.id)
-			.bind(thread)
-			.bind(wb.f.config.deployment.as_str())
-			.bind(wb.draft["entry"]["id"].as_str().unwrap())
-			.execute(wb.f.store.pool.fixture_driver())
-			.await
-			.unwrap();
 	}
-	assert_eq!(request(&wb.app,&wb.f.config.api_token,"POST","/api/authorization/acme",json!({"expected_revision":1,"bundle":{"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}},{"id":"hidden-thread","effect":"deny","subjects":{"any":true},"actions":[denied_action],"resources":{"kinds":[if denied_action == "thread.read" {"thread"} else {"run"}],"ids":if denied_action == "thread.read" {json!([hidden["id"]])} else {json!(hidden_runs)}}}]}})).await.0,200);
+	assert_eq!(request(&wb.app,&common::administrator_token(&wb.f.store.pool).await,"POST","/api/authorization/acme",json!({"expected_revision":1,"bundle":{"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}},{"id":"hidden-thread","effect":"deny","subjects":{"any":true},"actions":[denied_action],"resources":{"kinds":[if denied_action == "thread.read" {"thread"} else {"run"}],"ids":if denied_action == "thread.read" {json!([hidden["id"]])} else {json!(hidden_runs)}}}]}})).await.0,200);
 	(wb, visible)
 }
 
@@ -1733,7 +1790,7 @@ async fn incident_audit_workbench(#[future(awt)] workbench: Workbench) -> (Workb
 			json!({"severity":"low","owner":"alice","notes":"Initial"}),
 		)
 		.await;
-	assert_eq!(request(&wb.app,&wb.f.config.api_token,"POST","/api/authorization/acme",json!({"expected_revision":1,"bundle":{"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}},{"id":"hidden-incident","effect":"deny","subjects":{"any":true},"actions":["agent_incident.read"],"resources":{"kinds":["agent_incident"]},"condition":{"op":"eq","left":{"source":"resource","path":"/owner"},"right":{"source":"literal","value":"bob"}}}]}})).await.0,200);
+	assert_eq!(request(&wb.app,&common::administrator_token(&wb.f.store.pool).await,"POST","/api/authorization/acme",json!({"expected_revision":1,"bundle":{"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}},{"id":"hidden-incident","effect":"deny","subjects":{"any":true},"actions":["agent_incident.read"],"resources":{"kinds":["agent_incident"]},"condition":{"op":"eq","left":{"source":"resource","path":"/owner"},"right":{"source":"literal","value":"bob"}}}]}})).await.0,200);
 	(wb, incident)
 }
 
@@ -2240,7 +2297,7 @@ async fn deployment_and_other_tenant_authority_never_reaches_a_tenants_workbench
 	let limits = "/api/workbench/test-limits/acme";
 	let current = wb.call("GET", limits, Value::Null).await;
 	common::tenant_root(&wb.f, "other").await;
-	assert_eq!(request(&wb.app, &wb.f.config.api_token, "POST", "/api/authorization/other", json!({"expected_revision":0,"bundle":{"tenant":"other","subjects":{"bob":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]}})).await.0, 200);
+	assert_eq!(request(&wb.app, &common::administrator_token(&wb.f.store.pool).await, "POST", "/api/authorization/other", json!({"expected_revision":0,"bundle":{"tenant":"other","subjects":{"bob":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]}})).await.0, 200);
 	let bob = common::subject_credential(&wb.f.store, "other", "bob").await;
 	let browser = common::BrowserAdministrator::new(&wb.f).await;
 	let mut changed = current["limits"].clone();
@@ -2279,7 +2336,13 @@ async fn deployment_and_other_tenant_authority_never_reaches_a_tenants_workbench
 			.app
 			.api_http
 			.request(method.parse().unwrap(), path)
-			.header("Authorization", format!("Bearer {}", wb.f.config.api_token));
+			.header(
+				"Authorization",
+				format!(
+					"Bearer {}",
+					common::administrator_token(&wb.f.store.pool).await
+				),
+			);
 		if matches!(*method, "POST" | "PUT") {
 			probe = probe.json(body);
 		}
@@ -2348,7 +2411,7 @@ async fn deferred_sandbox_replays_loads_and_unloads_only_between_model_requests(
 	let path = "/api/workbench/test-limits/acme";
 	let current = wb.call("GET", path, Value::Null).await;
 	let mut limits = current["limits"].clone();
-	for field in ["max_input_bytes", "max_total_tokens", "max_steps"] {
+	for field in ["max_input_bytes", "max_steps"] {
 		limits[field] = current["ceilings"][field].clone();
 	}
 	wb.call("PUT", path, limits).await;

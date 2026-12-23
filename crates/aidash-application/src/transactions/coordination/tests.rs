@@ -118,7 +118,7 @@ impl Adapter {
 		let mut state = self.state.lock().unwrap();
 		state.log.push(event.clone());
 		if state.fail_event.as_ref() == Some(&event) {
-			return Err(Error::External(event));
+			return Err(Error::Internal(event));
 		}
 		Ok(())
 	}
@@ -325,7 +325,7 @@ impl ParticipantTransport for Adapter {
 			coordinator: share.coordinator.clone(),
 			digest: state.status.digest.clone(),
 			manifest: json!(share),
-			phase: operation.expected_phase(&state.status).into(),
+			phase: operation.expected_phase(&state.status).as_str().into(),
 			updated_at: state.status.created_at,
 		}))
 	}
@@ -465,7 +465,7 @@ async fn failed_settlement_cannot_acknowledge_the_vote(manifest: Manifest, #[cas
 	let adapter = Adapter::new(&manifest);
 	adapter.state.lock().unwrap().fail_event = Some(failure.into());
 	assert!(
-		matches!(adapter.coordinator().advance(manifest.id).await, Err(Error::External(message)) if message == failure)
+		matches!(adapter.coordinator().advance(manifest.id).await, Err(Error::Internal(message)) if message == failure)
 	);
 	assert_eq!(adapter.state.lock().unwrap().votes[0].phase, "PENDING");
 	let log = adapter.log();
@@ -594,7 +594,7 @@ async fn lease_release_failure_takes_priority_over_advance_failure(manifest: Man
 		.advance(Uuid::from_u128(99))
 		.await
 		.unwrap_err();
-	assert!(matches!(error, Error::External(message) if message == "lease.release"));
+	assert!(matches!(error, Error::Internal(message) if message == "lease.release"));
 }
 
 #[rstest]
@@ -734,4 +734,44 @@ async fn each_participant_receives_only_its_own_share(mut manifest: Manifest) {
 			}
 		}
 	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_restart_after_the_final_acknowledgement_completes_exactly_once(manifest: Manifest) {
+	use aidash_domain::transactions::coordination::resolver::{
+		Coordinator2pcActivity, Coordinator2pcWaitResolver,
+	};
+	let adapter = Adapter::new(&manifest);
+	let activity = |adapter: &Adapter| {
+		let state = adapter.state.lock().unwrap();
+		state.status.activity(&state.votes).unwrap()
+	};
+	// Reserve, prepare, decide, apply, publish, then the final acknowledgement.
+	let first = adapter.coordinator();
+	for _ in 0..6 {
+		first.advance(manifest.id).await.unwrap();
+	}
+	{
+		let state = adapter.state.lock().unwrap();
+		assert_eq!(state.votes[0].phase, "COMMITTED");
+		assert_eq!((state.status.visible, state.status.complete), (true, false));
+	}
+	assert_eq!(
+		activity(&adapter),
+		Coordinator2pcActivity::Suspended(Coordinator2pcWaitResolver::ReadyToComplete)
+	);
+	drop(first);
+	// A new coordinator over the same durable state picks the step up.
+	let restarted = adapter.coordinator();
+	restarted.advance(manifest.id).await.unwrap();
+	assert!(adapter.state.lock().unwrap().status.complete);
+	assert_eq!(activity(&adapter), Coordinator2pcActivity::Terminal);
+	restarted.advance(manifest.id).await.unwrap();
+	let completions = adapter
+		.log()
+		.iter()
+		.filter(|event| *event == "transition:COMPLETE")
+		.count();
+	assert_eq!(completions, 1);
 }

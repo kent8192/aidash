@@ -3,6 +3,11 @@
 version: 0.1
 cli:
   version: 1.25.0
+# Trunk starts one daemon per checkout from its Git hooks, and without an
+# idle timeout it never exits. Across many agent worktrees these idle daemons
+# held about 7.7 GB on a host that was out of swap (2026-12-15).
+daemon:
+  idle_timeout: 10m
 # Trunk provides extensibility via plugins. (https://docs.trunk.io/plugins)
 plugins:
   sources:
@@ -34,6 +39,9 @@ lint:
         - deploy/helm/**/templates/**
         - enterprise/infra/gcp/helm/**/templates/**
         - enterprise/deploy/**/templates/**
+        # Rust and Python compare their generated JSON byte for byte (#1730).
+        - runner/fixtures/server-requests.json
+        - runner/fixtures/wire-parity-golden.json
         # Compact JSON is the byte-exact baseline for legacy policy serialization.
         - tests/fixtures/native_memory_policy_baseline.json
         # Compact JSON is the byte-exact baseline for legacy model requests.
@@ -46,6 +54,8 @@ lint:
         - web/src/generated/**
         # Pinned, licensed upstream browser modules; packaging verifies their digests.
         - enterprise/auth/static/assets/vendor/**
+        # Pinned Anthropic Skill files retain the upstream blob bytes.
+        - crates/aidash-application/src/registry/system/skills/skill-creator/**
         # Pinned Anthropic Office Skill bodies and license notices are upstream bytes.
         - crates/aidash-application/src/registry/office/**
         - third_party/anthropic-office-skills/**

@@ -35,6 +35,9 @@ fn subnode_read_only(context: &serde_json::Value, id: &serde_json::Value) -> boo
 /// condition that `/duty_id` exists names exactly the Duty Threads.
 pub fn attributes(id: Uuid, owner: &ThreadOwner) -> serde_json::Value {
 	let mut attributes = json!({"owner":owner.owner,"thread_id":id});
+	if owner.conducted {
+		attributes["conducted"] = true.into();
+	}
 	if let Some(duty) = owner.duty_id {
 		attributes["duty_id"] = json!(duty);
 	}
@@ -80,14 +83,44 @@ pub fn node_administer(subject: String, node: Resource, environment: Value) -> E
 		environment,
 	}
 }
-pub async fn decision(
-	scope: &mut dyn ThreadAuthorityScope,
+
+/// A Thread read may be checked for the recorded requester even when a
+/// credentialless worker is doing the recall. Use the same policy decision
+/// and live Node fallback as a direct Thread read.
+#[async_trait::async_trait]
+pub trait ThreadReadPolicy: Send {
+	fn reader(&self) -> (&str, &str);
+	fn read_policy(&self) -> &crate::authorization::Snapshot;
+	fn read_environment(&self) -> &Value;
+	fn person(&self) -> bool;
+	async fn node_for_read(&mut self, id: Uuid) -> Result<Resource>;
+}
+#[async_trait::async_trait]
+impl ThreadReadPolicy for dyn ThreadAuthorityScope + '_ {
+	fn reader(&self) -> (&str, &str) {
+		self.identity()
+	}
+	fn read_policy(&self) -> &crate::authorization::Snapshot {
+		self.snapshot()
+	}
+	fn read_environment(&self) -> &Value {
+		self.environment()
+	}
+	fn person(&self) -> bool {
+		!self.inherited() && !self.reads_for_run()
+	}
+	async fn node_for_read(&mut self, id: Uuid) -> Result<Resource> {
+		self.thread_node_resource(id).await
+	}
+}
+pub async fn read_decisions<S: ThreadReadPolicy + ?Sized>(
+	scope: &mut S,
 	id: Uuid,
 	action: &str,
 	owner: Option<&ThreadOwner>,
-) -> Result<bool> {
+) -> Result<(bool, Vec<(Evaluation, Decision)>)> {
 	let (tenant, subject) = {
-		let (tenant, subject) = scope.identity();
+		let (tenant, subject) = scope.reader();
 		(tenant.to_owned(), subject.to_owned())
 	};
 	let input = Evaluation {
@@ -101,26 +134,40 @@ pub async fn decision(
 				.map(|owner| attributes(id, owner))
 				.unwrap_or_else(|| json!({})),
 		},
-		environment: scope.environment().clone(),
+		environment: scope.read_environment().clone(),
 	};
-	let mut decision = scope.snapshot().bundle.evaluate(&input);
-	decision.revision = scope.snapshot().revision;
+	let mut decision = scope.read_policy().bundle.evaluate(&input);
+	decision.revision = scope.read_policy().revision;
 	if owner.is_none() {
 		decision.allowed = false;
 		decision.reason = "resource_unavailable".into();
 	}
 	let mut allowed = decision.allowed;
-	let person = !scope.inherited() && !scope.reads_for_run();
+	let person = scope.person();
+	let member_readable = owner.is_some_and(|row| row.conducted);
+	let member_only = member_readable && owner.is_some_and(|row| row.owner != subject);
 	let administrator = owner.is_some() && node_administrator_reads(action, &decision, person);
 	let mut decisions = vec![(input, decision)];
-	if administrator {
-		let node = scope.thread_node_resource(id).await?;
-		let input = node_administer(subject, node, scope.environment().clone());
-		let mut administers = scope.snapshot().bundle.evaluate(&input);
-		administers.revision = scope.snapshot().revision;
+	if administrator || (allowed && member_only) {
+		let node = scope.node_for_read(id).await?;
+		let mut input = node_administer(subject, node, scope.read_environment().clone());
+		if member_readable {
+			input.action = "node.use".into();
+		}
+		let mut administers = scope.read_policy().bundle.evaluate(&input);
+		administers.revision = scope.read_policy().revision;
 		allowed = administers.allowed;
 		decisions.push((input, administers));
 	}
+	Ok((allowed, decisions))
+}
+pub async fn decision(
+	scope: &mut dyn ThreadAuthorityScope,
+	id: Uuid,
+	action: &str,
+	owner: Option<&ThreadOwner>,
+) -> Result<bool> {
+	let (allowed, decisions) = read_decisions(scope, id, action, owner).await?;
 	scope.record(&decisions).await?;
 	Ok(allowed)
 }

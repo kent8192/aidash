@@ -1,9 +1,8 @@
 //! Deliver complete provider allocations independently of execution authority.
 use crate::{Error, Result, ports::capabilities::pod_usage::*, usage::PodTime};
+use aidash_runner_proof::allocation_digest;
 use chrono::{DateTime, Utc};
-use serde_json::Value;
-use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use uuid::Uuid;
 
 #[derive(Default)]
@@ -12,21 +11,7 @@ pub struct Cursor {
 	instance: Option<Uuid>,
 }
 fn unavailable() -> Error {
-	Error::External("allocation provider evidence or journal identity unavailable".into())
-}
-fn canonical(value: Value) -> Value {
-	match value {
-		Value::Object(values) => Value::Object(
-			values
-				.into_iter()
-				.collect::<BTreeMap<_, _>>()
-				.into_iter()
-				.map(|(key, value)| (key, canonical(value)))
-				.collect(),
-		),
-		Value::Array(values) => Value::Array(values.into_iter().map(canonical).collect()),
-		value => value,
-	}
+	Error::Unavailable("allocation provider evidence or journal identity unavailable".into())
 }
 fn timestamp(value: &str) -> Result<DateTime<Utc>> {
 	DateTime::parse_from_rfc3339(value)
@@ -71,15 +56,7 @@ fn event(receipt: &AllocationReceipt, instance: Uuid) -> Result<PodTime> {
 	if latest != ended_at {
 		return Err(unavailable());
 	}
-	let mut value = serde_json::to_value(receipt)?;
-	value
-		.as_object_mut()
-		.ok_or_else(unavailable)?
-		.remove("digest");
-	let digest = format!(
-		"{:x}",
-		Sha256::digest(serde_json::to_vec(&canonical(value))?)
-	);
+	let digest = allocation_digest(&serde_json::to_value(receipt)?);
 	if digest != receipt.digest {
 		return Err(unavailable());
 	}
@@ -91,8 +68,14 @@ fn event(receipt: &AllocationReceipt, instance: Uuid) -> Result<PodTime> {
 		ended_at,
 	})
 }
-pub async fn sweep(repository: &dyn PodUsageRepository, cursor: &mut Cursor) -> Result<()> {
-	let page = repository.pending_allocations(cursor.after).await?;
+pub async fn sweep(
+	outside: &mut crate::OutsideTx,
+	repository: &dyn PodUsageRepository,
+	cursor: &mut Cursor,
+) -> Result<()> {
+	let page = repository
+		.pending_allocations(outside, cursor.after)
+		.await?;
 	if cursor
 		.instance
 		.is_some_and(|instance| instance != page.instance)
@@ -124,21 +107,30 @@ pub async fn sweep(repository: &dyn PodUsageRepository, cursor: &mut Cursor) -> 
 		if let Err(error) = repository.deliver_allocation(event).await {
 			failed += 1;
 			failure.get_or_insert_with(|| {
-				Error::External(format!(
-					"allocation {} delivery failed: {error}",
-					receipt.allocation_id
-				))
+				Error::upstream(
+					crate::upstream::Service::Cloud,
+					"deliver allocation",
+					format!(
+						"allocation {} delivery failed: {error}",
+						receipt.allocation_id
+					),
+				)
 			});
 			continue;
 		}
-		if let Err(error) = repository.acknowledge_allocation(receipt).await {
+		if let Err(error) = repository.acknowledge_allocation(outside, receipt).await {
 			failed += 1;
 			failure.get_or_insert_with(|| {
-				Error::External(format!(
-					"allocation {} acknowledgement failed: {error}",
-					receipt.allocation_id
-				))
+				Error::upstream(
+					crate::upstream::Service::Cloud,
+					"acknowledge allocation",
+					format!(
+						"allocation {} acknowledgement failed: {error}",
+						receipt.allocation_id
+					),
+				)
 			});
+			outside.continue_after(error)?;
 		}
 	}
 	// Advance despite individual failures; wrapping retries retained receipts and new lower UUIDs.

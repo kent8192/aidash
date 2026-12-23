@@ -22,7 +22,7 @@ fn keep_step_state(run: &mut Run, request: &ModelRequest) {
 		.rev()
 		.take_while(|message| match message {
 			NativeMessage::StepState { .. } => true,
-			NativeMessage::Data { envelope } => {
+			NativeMessage::Data { envelope, .. } => {
 				envelope.source == aidash_domain::projection::native::Source::Evidence
 			}
 			_ => false,
@@ -36,7 +36,7 @@ fn keep_step_state(run: &mut Run, request: &ModelRequest) {
 					harness: harness.as_ref().map(|harness| harness.content.clone()),
 				})
 			}
-			NativeMessage::Data { envelope } => {
+			NativeMessage::Data { envelope, .. } => {
 				let mut items = Vec::new();
 				for (key, value) in envelope.content.as_object().unwrap() {
 					match value {
@@ -184,6 +184,205 @@ async fn native_request_bytes_match_the_multi_round_golden_fixture(mut canonical
 #[case::chat(false)]
 #[case::responses(true)]
 #[tokio::test]
+async fn service_guidance_follows_discovery_without_changing_the_request_head(
+	mut canonical: Fixture,
+	#[case] responses: bool,
+) {
+	use aidash_domain::projection::rollout::{Features, Pin};
+	Arc::get_mut(&mut canonical.backend.0)
+		.unwrap()
+		.plan_connection = responses;
+	canonical.run.context = multi_round_journal();
+	canonical.run.context.native_revision = ProjectionVersion::NativeV5;
+	canonical.run.context.cache_pin = Some(Pin {
+		features: Features {
+			rendering: true,
+			on_demand_service_guidance: true,
+			..Default::default()
+		},
+		task_state: false,
+		salt_version: 1,
+	});
+	for (step, name) in [None, Some("private-search"), Some("private-help"), None]
+		.into_iter()
+		.enumerate()
+	{
+		Arc::get_mut(&mut canonical.backend.0)
+			.unwrap()
+			.external_services = name
+			.map(|id| vec![service_line(id, &["GET"], "untrusted description")])
+			.unwrap_or_default();
+		assert!(advance_sources(&mut canonical).await.is_err());
+		keep_step_state(
+			&mut canonical.run,
+			&canonical.backend.0.requests.lock().unwrap()[step],
+		);
+		let id = format!("call-{}", step + 4);
+		canonical
+			.run
+			.context
+			.push(turn(4 + step as i64, "", &[&id]));
+		canonical.run.context.push(result(
+			&id,
+			"workspace_read",
+			json!({"kind":"task"}),
+			json!({"title":"Task"}),
+		));
+		canonical.run.step += 1;
+	}
+	let requests = canonical.backend.0.requests.lock().unwrap();
+	assert_eq!(requests.len(), 4);
+	for (turn, request) in requests.iter().enumerate() {
+		assert_eq!(request.instructions, requests[0].instructions);
+		assert_eq!(request.tools, requests[0].tools);
+		assert!(!request.instructions.contains("current_services"));
+		let native = native_context(request);
+		if turn > 0 {
+			assert!(
+				native
+					.history
+					.starts_with(&native_context(&requests[turn - 1]).history)
+			);
+		}
+		let history = serde_json::to_string(&native.history).unwrap();
+		assert!(!history.contains("private-"));
+		assert!(!history.contains("untrusted description"));
+		// Earlier guidance is still visible. Only the latest state applies.
+		let current = native
+			.history
+			.iter()
+			.rev()
+			.find(|message| matches!(message, NativeMessage::StepState { .. }));
+		let guidance = match current {
+			Some(NativeMessage::StepState {
+				harness: Some(harness),
+				..
+			}) => {
+				assert_eq!(
+					harness.trust,
+					aidash_domain::projection::native::Trust::Aidash
+				);
+				harness.content["turn_instructions"]
+					.as_array()
+					.is_some_and(|paragraphs| {
+						paragraphs
+							.iter()
+							.any(|p| p.as_str() == Some(SERVICE_DISCOVERY))
+					})
+			}
+			_ => false,
+		};
+		assert_eq!(guidance, matches!(turn, 1 | 2));
+		assert_eq!(native.volatile.contains("private-search"), turn == 1);
+		assert_eq!(native.volatile.contains("private-help"), turn == 2);
+	}
+}
+
+#[rstest]
+#[case::chat(false)]
+#[case::responses(true)]
+#[tokio::test]
+async fn first_journal_tools_follow_the_existing_head_after_offload(
+	mut canonical: Fixture,
+	#[case] responses: bool,
+) {
+	use aidash_domain::projection::rollout::{Features, Pin};
+	let backend = Arc::get_mut(&mut canonical.backend.0).unwrap();
+	backend.plan_connection = responses;
+	backend.tools = vec!["file_read", "thread_read"];
+	canonical.run.context = multi_round_journal();
+	canonical.run.context.native_revision = ProjectionVersion::NativeV5;
+	canonical.run.context.cache_pin = Some(Pin {
+		features: Features {
+			rendering: true,
+			..Default::default()
+		},
+		task_state: false,
+		salt_version: 1,
+	});
+	assert!(advance_sources(&mut canonical).await.is_err());
+	// The resolver supplies only authorized Journal tools once there is
+	// material to read. Its BTreeMap would put them before thread_read.
+	canonical.run.context.offloaded.get_or_insert_default();
+	canonical.run.context.compactions += 1;
+	canonical.run.step += 1;
+	Arc::get_mut(&mut canonical.backend.0)
+		.unwrap()
+		.tools
+		.extend(["journal_read", "journal_search"]);
+	assert!(advance_sources(&mut canonical).await.is_err());
+	canonical.run.step += 1;
+	assert!(advance_sources(&mut canonical).await.is_err());
+	let requests = canonical.backend.0.requests.lock().unwrap();
+	assert_eq!(requests.len(), 3);
+	assert_eq!(requests[0].tools.len(), 2);
+	assert_eq!(requests[1].tools[..2], requests[0].tools);
+	assert_eq!(requests[1].tools[2].name, "journal_read");
+	assert_eq!(requests[1].tools[3].name, "journal_search");
+	assert_eq!(requests[1].tools, requests[2].tools);
+	assert_eq!(requests[0].instructions, requests[1].instructions);
+	assert!(
+		requests[0]
+			.instructions
+			.contains("Use only the latest current_services")
+	);
+}
+
+#[rstest]
+#[case::chat(false)]
+#[case::responses(true)]
+#[tokio::test]
+async fn pinned_cache_rendering_keeps_initial_context_on_summary_refresh(
+	mut canonical: Fixture,
+	#[case] responses: bool,
+) {
+	use aidash_domain::projection::rollout::{Features, Pin};
+	Arc::get_mut(&mut canonical.backend.0)
+		.unwrap()
+		.plan_connection = responses;
+	canonical.run.context = multi_round_journal();
+	canonical.run.context.native_revision = ProjectionVersion::NativeV5;
+	canonical.run.context.cache_pin = Some(Pin {
+		features: Features {
+			rendering: true,
+			..Default::default()
+		},
+		task_state: false,
+		salt_version: 1,
+	});
+	let mut rendered = Vec::new();
+	for step in 1..=3 {
+		canonical.run.context.run_message_summary = format!("summary on step {step}");
+		canonical.run.context.run_message_summary_seq = step;
+		assert!(advance_sources(&mut canonical).await.is_err());
+		let request = canonical
+			.backend
+			.0
+			.requests
+			.lock()
+			.unwrap()
+			.last()
+			.unwrap()
+			.clone();
+		let native = native_context(&request);
+		assert_eq!(native.revision, ProjectionVersion::NativeV5);
+		assert!(native.run_message_summary.is_some());
+		rendered.push((
+			request.instructions.clone(),
+			request.tools.clone(),
+			native.attachments.clone(),
+			native.history.clone(),
+		));
+		canonical.run.step += 1;
+	}
+	assert_eq!(rendered[0], rendered[1]);
+	assert_eq!(rendered[1], rendered[2]);
+}
+
+#[rstest]
+#[case::chat(false)]
+#[case::responses(true)]
+#[tokio::test]
 async fn native_steps_extend_the_stable_prefix_message_by_message(
 	mut canonical: Fixture,
 	#[case] plan: bool,
@@ -226,14 +425,7 @@ async fn native_steps_extend_the_stable_prefix_message_by_message(
 					aidash_domain::provider::InputFormat::Responses
 				);
 				let body = aidash_domain::provider::responses::encoded_input_body(request).unwrap();
-				let required = body.to_string().len()
-					+ aidash_domain::projection::CACHE_SALT_LINE_RESERVE
-					+ request.max_output_tokens as usize
-					+ aidash_domain::provider::estimate::FRAMING_RESERVE;
-				assert_eq!(request.estimated_total_tokens(), required);
-				// Preliminary quotas never authorize an oversized final request.
-				assert!(request.ensure_fits(required - 1).is_err());
-				assert!(request.ensure_fits(required).is_ok());
+				assert_eq!(request.max_output_tokens, None);
 				body
 			} else {
 				assert_eq!(
@@ -254,11 +446,6 @@ async fn native_steps_extend_the_stable_prefix_message_by_message(
 	assert_eq!(
 		second[second.len() - 3][if plan { "call_id" } else { "tool_call_id" }],
 		"call-4"
-	);
-	let usage = canonical.backend.0.usage.lock().unwrap();
-	assert_eq!(
-		usage[1].0.estimate.tokens as usize,
-		requests[1].estimated_total_tokens()
 	);
 }
 
@@ -365,15 +552,68 @@ async fn a_native_final_answer_is_a_model_turn_without_calls(mut fixture: Fixtur
 	respond(&mut fixture.run, vec![]);
 	fixture.run.state.tool_mut().unwrap().response.text = "Final answer".into();
 	fixture.run.state.tool_mut().unwrap().response_epoch = 5;
+	let mut checkpoint = fixture.run.clone();
+	checkpoint.state.tool_mut().unwrap().finalizing = true;
 	// Act
 	advance_sources(&mut fixture).await.unwrap();
 	// Assert
+	for _ in 0..2 {
+		assert_eq!(
+			record_final_turn(&mut checkpoint).unwrap(),
+			FinalTurn::Recorded
+		);
+	}
+	assert_eq!(
+		checkpoint.context.events().collect::<Vec<_>>(),
+		[&turn(5, "Final answer", &[])]
+	);
 	let (event, saved) = last_write(&fixture);
 	assert_eq!(event, "execution.completed");
 	assert_eq!(
 		saved.context.events().collect::<Vec<_>>(),
 		[&turn(5, "Final answer", &[])]
 	);
+}
+
+/// The Card Writer reads the Run in Settle Wait, which keeps the final response.
+#[rstest]
+fn the_final_answer_is_found_in_settle_wait(mut fixture: Fixture) {
+	let settle = |run: &mut Run| {
+		run.suspend(|resume| WaitingState::Settle {
+			request_id: Uuid::from_u128(1),
+			resume,
+		})
+		.unwrap();
+	};
+	respond(&mut fixture.run, vec![]);
+	let tool = fixture.run.state.tool_mut().unwrap();
+	tool.response.text = "Final answer".into();
+	tool.response_epoch = 5;
+	tool.finalizing = true;
+	let mut settling = fixture.run.clone();
+	settle(&mut settling);
+	for _ in 0..2 {
+		assert_eq!(
+			record_final_turn(&mut settling).unwrap(),
+			FinalTurn::Recorded
+		);
+	}
+	assert_eq!(
+		settling.context.events().collect::<Vec<_>>(),
+		[&turn(5, "Final answer", &[])]
+	);
+
+	// A response that never became final is reported, not passed over.
+	let mut unfinished = fixture.run.clone();
+	unfinished.state.tool_mut().unwrap().finalizing = false;
+	settle(&mut unfinished);
+	let mut without_response = fixture.run.clone();
+	without_response.state = RunState::default();
+	settle(&mut without_response);
+	for mut run in [unfinished, without_response] {
+		assert_eq!(record_final_turn(&mut run).unwrap(), FinalTurn::Missing);
+		assert_eq!(run.context.events().len(), 0);
+	}
 }
 
 #[rstest]
@@ -494,39 +734,17 @@ fn native_estimate_counts_the_complete_request_near_the_window(#[case] turns: u3
 		window,
 		instructions: "Do the task",
 		tools: &tools,
-		reply_room: 4096,
+
 		projection: &scope,
-		estimate: Default::default(),
 	};
 	// Act
 	let request = budget(128_000).request(&context, &pinned);
-	let estimate = request.estimated_total_tokens();
-	// Assert: every message, the tool schemas, the salt line, the breakpoint
-	// framing, the output reservation and the framing reserve.
+	let estimate = request.projection_bytes();
 	let mut marked = request.clone();
 	marked.cache_breakpoints = true;
-	assert_eq!(marked.estimated_total_tokens(), estimate);
-	assert_eq!(
-		estimate,
-		marked.input_body().to_string().len()
-			+ aidash_domain::projection::CACHE_SALT_LINE_RESERVE
-			+ 4096 + 1024
-	);
+	assert_eq!(marked.projection_bytes(), estimate);
 	assert!(marked.input_body()["tools"].is_array());
-	// The final fitting decision uses the same complete estimate, so a
-	// request one unit over the window is refused.
-	assert!(request.ensure_fits(estimate).is_ok());
-	assert!(request.ensure_fits(estimate - 1).is_err());
 	assert_eq!(budget(estimate).remaining(&context, &pinned), 0);
-	// Media parts add their framing and allowance to the same estimate.
-	let image = aidash_domain::provider::ContentPart::from_media(
-		"image/png",
-		b"\x89PNG\r\n\x1a\nfixture".to_vec(),
-	)
-	.unwrap();
-	assert!(
-		request.estimated_total_tokens_with_parts(std::slice::from_ref(&image)) > estimate + 4096
-	);
 	// The next Model Turn grows the request by exactly the recorded growth of
 	// its events, which batch planning and result fitting add up.
 	let ids = [format!("call-{turns}-a")];
@@ -545,18 +763,10 @@ fn native_estimate_counts_the_complete_request_near_the_window(#[case] turns: u3
 		grown.push(event);
 	}
 	assert_eq!(
-		budget(128_000)
-			.request(&grown, &pinned)
-			.estimated_total_tokens()
-			- estimate,
+		budget(128_000).request(&grown, &pinned).projection_bytes() - estimate,
 		growth
 	);
-	assert!(
-		budget(estimate)
-			.request(&grown, &pinned)
-			.ensure_fits(estimate)
-			.is_err()
-	);
+	assert!(budget(estimate).request(&grown, &pinned).projection_bytes() > estimate);
 }
 
 /// A Native Run over its window: a Human answer, 40 old Model Turns with
@@ -568,7 +778,7 @@ fn native_thinking_over_the_window(fixture: &mut Fixture) {
 		request_kind: "INFORMATION_REQUEST".into(),
 		response: json!("Never deploy on Fridays"),
 	});
-	for (prefix, count, size) in [("old", 40, 4000), ("recent", 6, 10)] {
+	for (prefix, count, size) in [("old", 40, 16000), ("recent", 6, 10)] {
 		for i in 0..count {
 			let id = format!("{prefix}-{i}");
 			fixture
@@ -628,14 +838,11 @@ async fn native_offloading_keeps_calls_and_original_journal_results(mut fixture:
 		NativeMessage::Tool { envelope, .. } if aidash_application::context::offload::is_marker(&envelope.content))));
 }
 
-/// Evidence admitted in the step that offloads it is journaled with its
-/// original bytes, not with the marker that replaces it (#942).
+/// Offloading other history must journal new evidence in full (#942).
+/// Only a later compaction may replace it, after delivery (#1661).
 #[rstest]
 #[tokio::test]
-async fn evidence_offloaded_in_its_own_step_is_journaled_whole(mut fixture: Fixture) {
-	// Arrange: a Run over its window whose older turns hold nothing worth
-	// offloading, and a small protected tail, so this step's new thread
-	// evidence is the one item compaction offloads.
+async fn evidence_is_journaled_whole_and_only_offloaded_after_delivery(mut fixture: Fixture) {
 	let large = "q".repeat(60_000);
 	{
 		let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
@@ -661,15 +868,22 @@ async fn evidence_offloaded_in_its_own_step_is_journaled_whole(mut fixture: Fixt
 			calls: vec![id.clone()],
 			reasoning: None,
 		});
-		fixture
-			.run
-			.context
-			.push(result(&id, "read", json!({"path": id}), json!("ok")));
+		fixture.run.context.push(result(
+			&id,
+			"read",
+			json!({"path": id}),
+			if i == 0 {
+				json!("x".repeat(20_000))
+			} else {
+				json!("ok")
+			},
+		));
 	}
 	fixture.run.context.journal.inferred_through = fixture.run.context.journal.head;
 	// Act
 	advance_sources(&mut fixture).await.unwrap();
-	// Assert: the projection holds a marker for it, the Journal the original.
+	assert_eq!(events(&fixture).last().unwrap(), "context.offloaded");
+	// The evidence still awaits its first ordinary inference.
 	let notes = |history: &[aidash_domain::context::HistoryEntry]| {
 		history
 			.iter()
@@ -681,6 +895,26 @@ async fn evidence_offloaded_in_its_own_step_is_journaled_whole(mut fixture: Fixt
 			.filter(|item| item.field.as_deref() == Some("notes"))
 			.collect::<Vec<_>>()
 	};
+	let pending = notes(&fixture.run.context.history);
+	assert_eq!(pending.len(), 1);
+	assert!(!aidash_application::context::offload::is_marker(
+		&pending[0].content
+	));
+
+	// Model a subsequent checkpoint with these inputs accepted and a new tail.
+	for i in 40..48 {
+		let id = format!("next-{i}");
+		fixture
+			.run
+			.context
+			.push(turn_event(i, std::slice::from_ref(&id)));
+		fixture
+			.run
+			.context
+			.push(result(&id, "read", json!({"path": id}), json!("ok")));
+	}
+	fixture.run.context.journal.inferred_through = fixture.run.context.journal.head;
+	advance_sources(&mut fixture).await.unwrap();
 	let projected = notes(&fixture.run.context.history);
 	assert_eq!(projected.len(), 1, "{:?}", events(&fixture));
 	assert!(aidash_application::context::offload::is_marker(
@@ -696,6 +930,8 @@ async fn evidence_offloaded_in_its_own_step_is_journaled_whole(mut fixture: Fixt
 	// The Journal holds the bytes the item was admitted with, as its digest
 	// attests, not the marker.
 	let original = &journaled[0];
+	assert_eq!(original.content, pending[0].content);
+	assert_eq!(original.digest, projected[0].digest);
 	assert!(!aidash_application::context::offload::is_marker(
 		&original.content
 	));
@@ -893,21 +1129,55 @@ fn native_summary_due(fixture: &mut Fixture, prefix: Vec<ContextEvent>) {
 	fixture.run.context.offload_reads.summary_pending = true;
 }
 
+fn pin_summary_cache(fixture: &mut Fixture) {
+	use aidash_domain::projection::rollout::{Features, Pin};
+	fixture.run.context.native_revision = ProjectionVersion::NativeV5;
+	fixture.run.context.cache_pin = Some(Pin {
+		features: Features {
+			rendering: true,
+			tool_results: true,
+			model_calls: true,
+			..Default::default()
+		},
+		task_state: false,
+		salt_version: 1,
+	});
+}
+
 #[rstest]
+#[case::existing(false)]
+#[case::cached(true)]
 #[tokio::test]
-async fn native_summaries_continue_the_main_request_with_its_reasoning(mut fixture: Fixture) {
+async fn native_summaries_continue_the_main_request_with_its_reasoning(
+	mut fixture: Fixture,
+	#[case] cached: bool,
+) {
 	// Arrange
+	if cached {
+		pin_summary_cache(&mut fixture);
+		// Two intake summaries do not alter the stable history. Only the
+		// earlier execution fold is visible to this continuation.
+		fixture.run.context.compactions = 3;
+		fixture.run.context.intake_compactions = 2;
+	}
 	native_summary_due(&mut fixture, vec![]);
 	// Act
 	advance_sources(&mut fixture).await.unwrap();
 	// Assert
 	assert_eq!(events(&fixture).last().unwrap(), "context.compacted");
+	if cached {
+		assert_eq!(*fixture.backend.0.summary_folds.lock().unwrap(), vec![1]);
+	}
 	let requests = fixture.backend.0.requests.lock().unwrap();
 	let summary = requests
 		.iter()
 		.find(|request| request.response_format.is_some())
 		.unwrap();
 	assert_eq!(summary.routing_run, Some(fixture.run.id));
+	assert_eq!(
+		native_context(summary).revision,
+		fixture.run.context.native_revision
+	);
 	let messages = summary.input_body()["messages"].as_array().unwrap().clone();
 	let last = messages.last().unwrap()["content"].as_array().unwrap();
 	assert!(
@@ -930,8 +1200,9 @@ async fn native_summaries_continue_the_main_request_with_its_reasoning(mut fixtu
 	);
 	assert_eq!(
 		configs.last().unwrap().provider_max_output_tokens,
-		summary.max_output_tokens
+		Some(1024)
 	);
+	assert!(summary.max_output_tokens.is_none());
 }
 
 #[rstest]
@@ -951,7 +1222,7 @@ async fn a_summary_that_acts_is_never_adopted(mut fixture: Fixture, #[case] tool
 	advance_sources(&mut fixture).await.unwrap();
 	// Assert: the forced summary is skipped, never adopted.
 	assert!(calls(&fixture).contains(&"summarizer.infer"));
-	assert_eq!(events(&fixture).last().unwrap(), "context.summary_skipped");
+	assert_eq!(events(&fixture).last().unwrap(), "model.completed");
 	assert!(fixture.run.context.execution_summary.is_none());
 	assert_eq!(
 		fixture.backend.0.compaction_attempts.lock().unwrap()[0].1,
@@ -960,24 +1231,44 @@ async fn a_summary_that_acts_is_never_adopted(mut fixture: Fixture, #[case] tool
 }
 
 #[rstest]
+#[case::journal_evidence(false, false)]
+#[case::trailing_summary(true, false)]
+#[case::cached_journal_evidence(false, true)]
+#[case::cached_trailing_summary(true, true)]
 #[tokio::test]
 async fn withdrawing_a_source_only_the_continuation_rendered_discards_the_summary(
 	mut fixture: Fixture,
+	#[case] summarized: bool,
+	#[case] cached: bool,
 ) {
-	// Arrange: a Run message admitted as evidence before the folded turns;
-	// the summary folds no read of it.
-	let message = Uuid::from_u128(0x77);
-	native_summary_due(
-		&mut fixture,
-		vec![ContextEvent::Evidence {
-			items: vec![aidash_domain::context::EvidenceItem::new(
-				"run_messages",
-				None,
-				true,
-				json!({"seq": 1, "record": {"kind": "message", "id": message}}),
-			)],
-		}],
-	);
+	// The folded tool calls never read this message. Only one source in
+	// each request can put it in the dependency set.
+	let message = if summarized {
+		run_message(&mut fixture);
+		native_summary_due(&mut fixture, vec![]);
+		fixture.run.context.native_revision = ProjectionVersion::NativeV4;
+		fixture.run.context.run_message_summary = "Keep release instructions.".into();
+		fixture.run.context.run_message_summary_seq = 2;
+		fixture.run.observed_input_seq = 2;
+		fixture.backend.0.messages[0].id
+	} else {
+		let message = Uuid::from_u128(0x77);
+		native_summary_due(
+			&mut fixture,
+			vec![ContextEvent::Evidence {
+				items: vec![aidash_domain::context::EvidenceItem::new(
+					"run_messages",
+					None,
+					true,
+					json!({"seq": 1, "record": {"kind": "message", "id": message}}),
+				)],
+			}],
+		);
+		message
+	};
+	if cached {
+		pin_summary_cache(&mut fixture);
+	}
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.summary_checks_before_revocation = Some(0);
 	state.revoked_message = Some(message);
@@ -1032,4 +1323,93 @@ async fn pinned_standing_instructions_reach_the_system_text(mut canonical: Fixtu
 		.find("# Agent instructions\n\nDo the task")
 		.unwrap();
 	assert!(tenant < agent);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_pinned_role_precedes_agent_instructions_in_the_provider_request(mut canonical: Fixture) {
+	use aidash_domain::role_prompts::{Participant, Pinned, Position, Requester};
+
+	let role = Pinned::new(
+		Requester::Duty,
+		Position::Participant(Participant {
+			entry: true,
+			exit: true,
+			moderator: true,
+			..Default::default()
+		}),
+	);
+	canonical.run.context.role_prompt = Some(role.clone());
+	let _ = advance_sources(&mut canonical).await;
+	let requests = canonical.backend.0.requests.lock().unwrap();
+	let instructions = &requests[0].instructions;
+	assert!(instructions.starts_with(&role.text()));
+	assert!(instructions[role.text().len()..].contains("# Agent instructions\n\nDo the task"));
+}
+
+#[rstest]
+#[case::child_thread("thread_id", false)]
+#[case::legacy_child("workspace_id", false)]
+#[case::parent_thread("thread_id", true)]
+#[case::legacy_parent("workspace_id", true)]
+#[tokio::test]
+async fn summary_respects_the_thread_of_a_message_read(
+	mut fixture: Fixture,
+	#[case] field: &str,
+	#[case] local: bool,
+) {
+	let message = Uuid::from_u128(0x99);
+	let target = if local {
+		fixture.run.thread_id
+	} else {
+		Uuid::new_v4()
+	};
+	let call = "earlier-read".to_owned();
+	native_summary_due(
+		&mut fixture,
+		vec![
+			turn_event(-1, std::slice::from_ref(&call)),
+			result(
+				&call,
+				"renamed_reader",
+				json!({"kind":"message","id":message,(field):target}),
+				json!({"head":"child result sentinel","truncated":true}),
+			),
+		],
+	);
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state
+		.tools_by_alias
+		.insert("renamed_reader".into(), Arc::new(RecordReader));
+	// A parent-scoped message lookup cannot resolve a child record. For
+	// the local control this same refusal means withdrawal of the source.
+	state.summary_checks_before_revocation = Some(0);
+	state.revoked_message = Some(message);
+
+	let outcome = advance_sources(&mut fixture).await;
+
+	if local {
+		assert!(
+			matches!(outcome, Err(Error::AuthorityRefused(ref refusal)) if refusal.tool == "compaction")
+		);
+		assert!(!calls(&fixture).contains(&"summarizer.infer"));
+		return;
+	}
+	outcome.unwrap();
+	assert_eq!(events(&fixture).last().unwrap(), "context.compacted");
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	let summary = requests
+		.iter()
+		.find(|request| request.response_format.is_some())
+		.unwrap();
+	let input = summary.input_body().to_string();
+	assert!(!input.contains("child result sentinel"));
+	assert!(!input.contains(&call));
+	let context = &fixture.run.context;
+	assert!(context.history.iter().any(
+		|entry| matches!(&entry.event, ContextEvent::Tool {call: tool, ..} if tool.id == call)
+	));
+	let dependencies = &context.execution_summary.as_ref().unwrap().dependencies;
+	assert!(!dependencies.message_ids.contains(&message));
+	assert!(!dependencies.tool_call_ids.contains(&call));
 }

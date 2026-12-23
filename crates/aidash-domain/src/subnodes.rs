@@ -22,6 +22,10 @@ pub const COORDINATION_TOOLS: &[&str] = &[
 	"task_outcome",
 ];
 
+/// Tools only a conducted participant receives, independently of its
+/// Bindings: a request to the Conductor to change the Topology.
+pub const CONDUCTED_TOOLS: &[&str] = &["topology_request"];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SubnodeId(pub Uuid);
 
@@ -82,7 +86,7 @@ pub struct Subnode {
 	pub creator_run_id: Uuid,
 	pub creator_task_id: Uuid,
 	pub creator_agent: EntityRef,
-	pub leader: EntityRef,
+	pub leader: Option<EntityRef>,
 	pub members: Vec<Member>,
 	pub allowance: Allowance,
 	pub thread_id: Uuid,
@@ -104,11 +108,26 @@ impl Subnode {
 		self.state == State::Active && self.members.iter().any(|member| member.is_agent(target))
 	}
 
+	/// The exact member `agent` names. An Agent belongs at one version, so a
+	/// reference without a version names that member, not the newest version.
+	pub fn member_reference(&self, agent: &EntityRef) -> EntityRef {
+		self.members
+			.iter()
+			.find(|member| agent.is_latest() && member.agent_id == agent.id)
+			.map_or_else(
+				|| agent.clone(),
+				|member| EntityRef {
+					id: member.agent_id.clone(),
+					version: member.agent_version.clone(),
+				},
+			)
+	}
+
 	pub fn check_removal(&self, agent: &EntityRef, has_active_run: bool) -> Result<(), Refusal> {
 		if !self.members.iter().any(|member| member.is_agent(agent)) {
 			return Err(Refusal::NotMember);
 		}
-		if &self.leader == agent {
+		if self.leader.as_ref() == Some(agent) {
 			return Err(Refusal::LeaderRemoval);
 		}
 		if has_active_run {
@@ -312,7 +331,7 @@ mod tests {
 			creator_run_id: Uuid::nil(),
 			creator_task_id: Uuid::nil(),
 			creator_agent: outsider.clone(),
-			leader: leader.clone(),
+			leader: Some(leader.clone()),
 			members,
 			allowance: Allowance::default(),
 			thread_id: Uuid::nil(),
@@ -336,6 +355,17 @@ mod tests {
 		assert_eq!(
 			subnode.check_removal(&outsider, false),
 			Err(Refusal::NotMember)
+		);
+		// A reference without a version names the member at its own version.
+		let latest = |id: &str| EntityRef {
+			id: id.into(),
+			version: crate::registry::LATEST.into(),
+		};
+		assert_eq!(subnode.member_reference(&latest("worker")), worker);
+		assert_eq!(subnode.member_reference(&outsider), outsider);
+		assert_eq!(
+			subnode.member_reference(&latest("absent")),
+			latest("absent")
 		);
 		subnode.state = State::Dissolved;
 		assert!(!subnode.allows_delegation(&worker));

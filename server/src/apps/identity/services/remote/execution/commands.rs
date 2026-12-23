@@ -4,9 +4,50 @@ use aidash_application::authorization::commands::effects;
 use aidash_application::federation::inbound::Admitted;
 use aidash_application::ports::authorization::commands::effects::RemoteCommandEffects as _;
 pub(crate) async fn handle(f: Federation, admitted: Admitted, input: Input) -> Result<Value> {
+	use crate::apps::execution::models::subnode_journal::batch;
+	if matches!(
+		input.operation.as_str(),
+		"transition"
+			| "run_message_terminal_transition"
+			| "run_message_complete"
+			| "queue_delivery_decide"
+	) {
+		batch::retry!(handle_once(&f, &admitted, &input, true)).await
+	} else {
+		handle_once(&f, &admitted, &input, false).await
+	}
+}
+
+async fn handle_once(
+	f: &Federation,
+	admitted: &Admitted,
+	input: &Input,
+	journal: bool,
+) -> Result<Value> {
+	use crate::apps::execution::models::subnode_journal::batch;
+
 	let node = &admitted.sender.to_string();
 	let (mut access, description) =
-		super::super::description_lease_mode(&f, node, input.grant_id, true).await?;
+		super::super::description_lease_mode(f, node, input.grant_id, true).await?;
+	let supplied = (
+		input.causing_event,
+		input.dedup_key.as_deref(),
+		input.trace_id,
+	);
+	if supplied != (None, None, None)
+		&& !description.node_handoff.as_ref().is_some_and(|route| {
+			supplied
+				== (
+					route.causing_event,
+					route.dedup_key.as_deref(),
+					route.trace_id,
+				)
+		}) {
+		return access.finish(Err(crate::Error::Forbidden)).await;
+	}
+	if journal {
+		batch::begin(&mut **access.tx).await?;
+	}
 	access.worker();
 	access.read_grant = Some(input.grant_id);
 	let agent = &description.inspection.agent;
@@ -18,7 +59,63 @@ pub(crate) async fn handle(f: Federation, admitted: Admitted, input: Input) -> R
 		Ok(request) => request,
 		Err(error) => return access.finish(Err(error.into())).await,
 	};
-	let mut command_scope = crate::bootstrap::remote_command_scope(&f, &mut access);
+	if matches!(
+		input.operation.as_str(),
+		super::queue_deliveries::READ_OPERATION | super::queue_deliveries::DECIDE_OPERATION
+	) {
+		let result = super::queue_deliveries::handle(
+			&mut access,
+			f,
+			admitted,
+			&description,
+			request.as_ref(),
+			input,
+		)
+		.await;
+		if let Err(error) = &result {
+			tracing::warn!(
+				operation = %input.operation,
+				error = %error,
+				"scoped home delivery command rejected"
+			);
+		}
+		let result = if journal {
+			batch::finish(&mut **access.tx, result).await
+		} else {
+			result
+		};
+		return access.finish(result).await;
+	}
+	// Resolve only the exact record named in the verified Node handoff. The
+	// receiver's current Peer Mapping must also be allowed to see the source.
+	let pin = if matches!(
+		input.operation.as_str(),
+		"thread_record" | "thread_record_chunk"
+	) && let Some(handoff) = &description.node_handoff
+		&& let Some(kind) = input.data["kind"].as_str()
+		&& let Ok(id) = serde_json::from_value::<Uuid>(input.data["id"].clone())
+		&& let Some(pin) = handoff.input_record(kind, id)
+	{
+		let check = async {
+			let binding = super::binding(&mut access, input.grant_id)
+				.await?
+				.ok_or(crate::Error::Forbidden)?;
+			if binding.admission_id != input.admission_id || binding.task_id != description.task.id
+			{
+				return Err(crate::Error::Forbidden);
+			}
+			require_mapped_record(f, admitted, pin.thread, kind, id).await
+		}
+		.await;
+		if let Err(error) = check {
+			return access.finish(Err(error)).await;
+		}
+		Some(pin)
+	} else {
+		None
+	};
+	let mut command_scope = crate::bootstrap::remote_command_scope(f, &mut access);
+	command_scope.confirmed_input = pin;
 	command_scope.bindings = Some(&description.inspection.binding_snapshot);
 	let command = aidash_application::authorization::commands::Command {
 		grant_id: input.grant_id,
@@ -30,6 +127,145 @@ pub(crate) async fn handle(f: Federation, admitted: Admitted, input: Input) -> R
 		version: &agent.version,
 		request: request.as_ref(),
 	};
+	if matches!(
+		input.operation.as_str(),
+		"thread_search" | "memory_recall" | "memory_reflect"
+	) {
+		enum External {
+			Replay(Value),
+			Search {
+				thread: Uuid,
+				query: Value,
+			},
+			Memory {
+				key: String,
+				query: aidash_domain::memory::RecallQuery,
+				reflect: bool,
+			},
+		}
+		let only_fields = |data: &Value, allowed: &[&str]| -> Result<()> {
+			let Some(object) = data.as_object() else {
+				return Err(crate::Error::Invalid(
+					"request data must be an object".into(),
+				));
+			};
+			if let Some(unknown) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
+				return Err(crate::Error::Invalid(format!(
+					"unknown request field: {unknown}"
+				)));
+			}
+			Ok(())
+		};
+		let next =
+			match aidash_application::authorization::commands::prepare(&mut command_scope, command)
+				.await
+				.map_err(crate::Error::from)
+			{
+				Ok(aidash_application::authorization::commands::Admission::Replay(result)) => {
+					Ok(External::Replay(result))
+				}
+				Ok(aidash_application::authorization::commands::Admission::Ready(prepared)) => {
+					let task = prepared.task;
+					if input.operation == "thread_search" {
+						async {
+							only_fields(&input.data, &["run_id", "input"])?;
+							let resource = command_scope.thread(task.thread_id).await?;
+							command_scope.require(&resource, "thread.read").await?;
+							if input.data["input"]
+								.get("image")
+								.is_some_and(|image| !image.is_null())
+							{
+								return Err(crate::Error::Invalid(
+								"a Run executing for another Home searches this Thread by text only"
+									.into(),
+							));
+							}
+							Ok(External::Search {
+								thread: task.thread_id,
+								query: input.data["input"].clone(),
+							})
+						}
+						.await
+					} else {
+						async {
+							only_fields(&input.data, &["run_id", "key", "query"])?;
+							let key = input.data["key"]
+								.as_str()
+								.ok_or_else(|| crate::Error::Invalid("missing key".into()))?
+								.to_owned();
+							let query: aidash_domain::memory::RecallQuery =
+								serde_json::from_value(input.data["query"].clone())?;
+							Ok(External::Memory {
+								key,
+								query,
+								reflect: input.operation == "memory_reflect",
+							})
+						}
+						.await
+					}
+				}
+				Err(error) => Err(error),
+			};
+		let next = match next {
+			Ok(next) => next,
+			Err(error) => return access.finish(Err(error)).await,
+		};
+		if let External::Replay(result) = next {
+			return access.finish(Ok(result)).await;
+		}
+		let lists = input.operation == "thread_search" || matches!(next, External::Memory { .. });
+		access.lists = lists;
+		access.durable_audit = input.operation == "thread_search";
+		let saved = crate::semantic::native_memory::SavedLease::from_access(access).await?;
+		let store = f.store.clone();
+		let grant_id = input.grant_id;
+		let admission_id = input.admission_id;
+		return crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async move |outside| {
+				let value = match next {
+					External::Replay(_) => unreachable!(),
+					External::Search { thread, query } => Box::pin(
+						crate::apps::identity::repositories::remote_commands::search::thread_search(
+							outside, &saved, &store, thread, &query,
+						),
+					)
+					.await?,
+					External::Memory {
+						key,
+						query,
+						reflect,
+					} => {
+						Box::pin(
+							crate::apps::knowledge::services::remote_memory::tools::recall(
+								&store,
+								outside,
+								&saved,
+								grant_id,
+								admission_id,
+								&key,
+								query,
+								reflect,
+							),
+						)
+						.await?
+					}
+				};
+				saved
+					.scoped_boxed(outside, &store, Uuid::nil(), move |lease, _| {
+						Box::pin(async move {
+							let access = lease.access().ok_or(crate::Error::Forbidden)?;
+							if crate::authorization::remote::live(access, grant_id).await? {
+								Ok(value)
+							} else {
+								Err(crate::Error::Forbidden)
+							}
+						})
+					})
+					.await
+			},
+		))
+		.await;
+	}
 	if effects::is_onward(command_scope.local_node(), &input.operation, &input.data) {
 		// Multi-hop delegation (#654): check the child under this lease, release
 		// it, and only then prepare and activate this Home's own grant, which
@@ -60,12 +296,20 @@ pub(crate) async fn handle(f: Federation, admitted: Admitted, input: Input) -> R
 			Next::HandOn(onward, chain) => {
 				let root = identity.subject.clone();
 				let home = HandOnHome {
-					federation: &f,
+					federation: f.clone(),
 					identity,
 				};
-				effects::hand_on(&home, &root, input.grant_id, chain, onward)
+				let grant_id = input.grant_id;
+				let output =
+					crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+						Box::pin(async move {
+							effects::hand_on(&home, outside, &root, grant_id, chain, onward).await
+						})
+					})
 					.await
-					.map_err(Into::into)
+					.map_err(|_| crate::Error::Conflict("node is draining".into()))?;
+				output.apply_refusal_note();
+				output.value.map_err(Into::into)
 			}
 		};
 	}
@@ -75,83 +319,141 @@ pub(crate) async fn handle(f: Federation, admitted: Admitted, input: Input) -> R
 	if let Err(error) = &result {
 		tracing::warn!(operation=%input.operation,error=%error,"scoped home command rejected");
 	}
+	let result = if journal {
+		batch::finish(&mut **access.tx, result).await
+	} else {
+		result
+	};
 	access.finish(result).await
+}
+
+fn require_mapped_record<'a>(
+	f: &'a Federation,
+	admitted: &'a Admitted,
+	thread: Uuid,
+	kind: &'a str,
+	id: Uuid,
+) -> futures_util::future::BoxFuture<'a, Result<()>> {
+	Box::pin(async move {
+		let mut mapped = crate::authorization::peer::access(f, admitted).await?;
+		let result = mapped.thread_record(thread, kind, id).await.map(|_| ());
+		mapped.finish(result).await
+	})
 }
 
 /// The Home's side of handing an onward delegation on (#654, ADR 0109), as
 /// the grant's root person acting for its whole chain. Each step is a short
 /// transaction of its own, so none spans the peer calls of preparing and
 /// activating the next grant.
-struct HandOnHome<'a> {
-	federation: &'a Federation,
+struct HandOnHome {
+	federation: Federation,
 	identity: crate::authorization::identity::SubjectIdentity,
 }
 
 /// One check of [`HandOnHome`]: the asking grant's liveness and the chain's
 /// authority, in one transaction under the chain's subjects.
-struct HandOnAccess(crate::authorization::access::Access);
+struct HandOnAccess<'a>(&'a mut crate::authorization::access::Access);
 
-#[async_trait::async_trait]
-impl effects::HandOnRepository for HandOnHome<'_> {
-	type Scope = HandOnAccess;
-
-	async fn begin(&self, chain: &[String]) -> aidash_application::Result<HandOnAccess> {
-		let mut access =
-			crate::authorization::access::Access::begin(&self.federation.store, &self.identity)
-				.await?;
-		access.subjects = chain.to_vec();
-		Ok(HandOnAccess(access))
+impl effects::HandOnRepository for HandOnHome {
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut aidash_application::OutsideTx,
+		chain: &'o [String],
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn effects::HandOnScope,
+					aidash_application::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<
+					's,
+					aidash_application::Result<()>,
+				> + Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, aidash_application::Result<()>> {
+		let store = &self.federation.store;
+		let identity = &self.identity;
+		let chain = chain.to_vec();
+		let fut = crate::authorization::access::Access::scoped_boxed_mode(
+			outside,
+			store,
+			identity,
+			false,
+			move |access, _within| {
+				Box::pin(async move {
+					access.subjects = chain;
+					let mut scope = HandOnAccess(access);
+					work(&mut scope, std::marker::PhantomData)
+						.await
+						.map_err(crate::Error::from)
+				})
+			},
+		);
+		Box::pin(async move { fut.await.map_err(Into::into) })
 	}
 
-	async fn delegate(
-		&self,
+	fn delegate<'o>(
+		&'o self,
 		chain: Vec<String>,
-		onward: &effects::Onward,
-	) -> aidash_application::Result<aidash_domain::federation::Delegation> {
-		let repository = crate::apps::identity::repositories::home_execution::Repository {
-			runtime: self.federation.clone(),
-			actor: Some(crate::authorization::identity::Actor::Subject(
-				self.identity.clone(),
-			)),
-			worker: None,
-			chain: Some(chain),
-		};
-		aidash_application::authorization::home::delegate_with_model(
-			&repository,
-			onward.child,
-			&onward.node,
-			&onward.agent,
-			true,
-			onward.task_model.as_ref(),
-		)
-		.await
+		onward: &'o effects::Onward,
+	) -> futures_util::future::BoxFuture<
+		'o,
+		aidash_application::Result<aidash_domain::federation::Delegation>,
+	> {
+		Box::pin(async move {
+			let repository = crate::apps::identity::repositories::home_execution::Repository {
+				runtime: self.federation.clone(),
+				actor: Some(crate::authorization::identity::Actor::Subject(
+					self.identity.clone(),
+				)),
+				worker: None,
+				chain: Some(chain),
+			};
+			aidash_application::authorization::home::delegate_with_model(
+				&repository,
+				onward.child,
+				&onward.node,
+				&onward.agent,
+				true,
+				onward.task_model.as_ref(),
+			)
+			.await
+		})
 	}
 
-	async fn save_replay(
-		&self,
+	fn save_replay<'o>(
+		&'o self,
+		outside: &'o mut aidash_application::OutsideTx,
 		grant: Uuid,
-		replay: &effects::OnwardReplay,
-		result: &Value,
-	) -> aidash_application::Result<()> {
-		let mut access =
-			crate::authorization::access::Access::begin(&self.federation.store, &self.identity)
-				.await?;
-		let saved =
-			crate::apps::identity::repositories::remote_grants::persistence::save_onward_replay(
-				&mut access,
-				grant,
-				(&replay.request_key, &replay.digest),
-				result,
-			)
-			.await;
-		access.finish(saved).await.map_err(Into::into)
+		replay: &'o effects::OnwardReplay,
+		result: &'o Value,
+	) -> futures_util::future::BoxFuture<'o, aidash_application::Result<()>> {
+		let store = &self.federation.store;
+		let identity = &self.identity;
+		let fut = crate::authorization::access::Access::scoped_boxed_mode(
+			outside,
+			store,
+			identity,
+			false,
+			move |access, _within| {
+				Box::pin(async move {
+					crate::apps::identity::repositories::remote_grants::persistence::save_onward_replay(
+						access,
+						grant,
+						(&replay.request_key, &replay.digest),
+						result,
+					)
+					.await
+				})
+			},
+		);
+		Box::pin(async move { fut.await.map_err(Into::into) })
 	}
 }
 
 #[async_trait::async_trait]
-impl effects::HandOnScope for HandOnAccess {
+impl effects::HandOnScope for HandOnAccess<'_> {
 	async fn live(&mut self, grant: Uuid) -> aidash_application::Result<bool> {
-		crate::apps::identity::repositories::remote_grants::persistence::live(&mut self.0, grant)
+		crate::apps::identity::repositories::remote_grants::persistence::live(self.0, grant)
 			.await
 			.map_err(Into::into)
 	}
@@ -179,16 +481,6 @@ impl effects::HandOnScope for HandOnAccess {
 	) -> aidash_application::Result<()> {
 		self.0.require(resource, action).await.map_err(Into::into)
 	}
-
-	async fn finish(
-		self,
-		result: aidash_application::Result<()>,
-	) -> aidash_application::Result<()> {
-		self.0
-			.finish(result.map_err(crate::Error::from))
-			.await
-			.map_err(Into::into)
-	}
 }
 
 /// Fetch only for the direct delegate, under both the live grant and the
@@ -215,7 +507,11 @@ pub(crate) async fn thread_attachment(
 	.await?;
 	access.worker();
 	access.read_grant = Some(input.grant_id);
-	let thread = description.task.thread_id;
+	let pin = description
+		.node_handoff
+		.as_ref()
+		.and_then(|handoff| handoff.input_record("attachment", input.attachment_id));
+	let thread = pin.map_or(description.task.thread_id, |result| result.thread);
 	let mut lease = crate::collaboration::access::Lease::from_access(access);
 	let result: Result<AttachmentResponse> = async {
 		let binding = super::binding(lease.access_mut(), input.grant_id)
@@ -224,16 +520,14 @@ pub(crate) async fn thread_attachment(
 		if binding.admission_id != input.admission_id || binding.task_id != description.task.id {
 			return Err(crate::Error::Forbidden);
 		}
-		let mut mapped = crate::authorization::peer::access(&f, &admitted).await?;
-		let readable = mapped
-			.thread_record(thread, "attachment", input.attachment_id)
-			.await
-			.map(|_| ());
-		mapped.finish(readable).await?;
+		require_mapped_record(&f, &admitted, thread, "attachment", input.attachment_id).await?;
 		let record = lease
 			.access_mut()
 			.thread_record(thread, "attachment", input.attachment_id)
 			.await?;
+		if let Some(result) = pin {
+			result.check_attachment(input.attachment_id, &record)?;
+		}
 		// Attachment reads must remain visible to grant provenance after the lease closes.
 		{
 			use aidash_application::ports::authorization::journals::{

@@ -1,4 +1,5 @@
 //! Bound transport bytes before either SSE framing or JSON-RPC decoding.
+use aidash_application::upstream::Service;
 use aidash_application::{
 	Error,
 	tenant_secrets::{BearerSource, CallSecret, SecretRouteSource},
@@ -218,11 +219,21 @@ pub(crate) fn initialization_error(error: &ClientInitializeError) -> Error {
 		ClientInitializeError::TransportError { error: source, .. } => broker_failure(source)
 			.or_else(|| auth_error(source))
 			.or_else(|| classify_transport(source))
-			.unwrap_or_else(|| Error::External(format!("MCP initialization failed: {error}"))),
+			.unwrap_or_else(|| {
+				Error::upstream(
+					Service::Plugin,
+					"call Plugin session",
+					format!("MCP initialization failed: {error}"),
+				)
+			}),
 		ClientInitializeError::LegacyFallbackFailed { fallback, .. } => {
 			initialization_error(fallback)
 		}
-		_ => Error::External(format!("MCP initialization failed: {error}")),
+		_ => Error::upstream(
+			Service::Plugin,
+			"call Plugin session",
+			format!("MCP initialization failed: {error}"),
+		),
 	}
 }
 
@@ -232,8 +243,18 @@ pub(crate) fn call_error(error: &ServiceError) -> Error {
 		ServiceError::TransportSend(source) => broker_failure(source)
 			.or_else(|| auth_error(source))
 			.or_else(|| classify_transport(source))
-			.unwrap_or_else(|| Error::External(format!("MCP call failed: {error}"))),
-		_ => Error::External(format!("MCP call failed: {error}")),
+			.unwrap_or_else(|| {
+				Error::upstream(
+					Service::Plugin,
+					"call Plugin session",
+					format!("MCP call failed: {error}"),
+				)
+			}),
+		_ => Error::upstream(
+			Service::Plugin,
+			"call Plugin session",
+			format!("MCP call failed: {error}"),
+		),
 	}
 }
 

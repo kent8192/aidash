@@ -315,12 +315,11 @@ struct Controller {
 	owner: Value,
 	directory: PathBuf,
 	endpoint: String,
-	token: String,
 	client: reqwest::Client,
 	restarted: Option<tokio::process::Child>,
 }
 impl Controller {
-	fn owned(profile: &aidash_server::capabilities::Profile) -> Self {
+	async fn owned(profile: &aidash_server::capabilities::Profile) -> Self {
 		let owner_path = PathBuf::from(
 			std::env::var("AIDASH_ALLOCATION_GATE_OWNER")
 				.expect("use the Enterprise runtime selector"),
@@ -341,11 +340,9 @@ impl Controller {
 			owner,
 			directory,
 			endpoint: runner.endpoint.clone(),
-			token: std::env::var(&runner.token_env).unwrap(),
-			client: reqwest::Client::builder()
-				.no_proxy()
-				.timeout(Wait::from_secs(10))
-				.build()
+			client: aidash_integrations::runner::RunnerTls::default()
+				.client(&runner.endpoint)
+				.await
 				.unwrap(),
 			restarted: None,
 		}
@@ -353,7 +350,6 @@ impl Controller {
 	async fn get(&self, path: &str) -> reqwest::Result<Value> {
 		self.client
 			.get(format!("{}{path}", self.endpoint))
-			.bearer_auth(&self.token)
 			.send()
 			.await?
 			.error_for_status()?
@@ -476,41 +472,6 @@ impl Controller {
 			})
 			.map(|pod| only(&pod["metadata"], &["uid", "name", "resourceVersion"]))
 			.collect()
-	}
-	async fn running_uid(
-		&self,
-		runner: &aidash_server::capabilities::RunnerProfile,
-		name: &str,
-	) -> Option<String> {
-		let output = tokio::process::Command::new(runner.kubectl.as_ref().unwrap())
-			.arg("--kubeconfig")
-			.arg(runner.kubeconfig.as_ref().unwrap())
-			.args([
-				"--namespace",
-				&runner.namespace,
-				"get",
-				"pod",
-				name,
-				"--ignore-not-found",
-				"-o",
-				"json",
-			])
-			.output()
-			.await
-			.unwrap();
-		assert!(
-			output.status.success(),
-			"owned provider running query failed"
-		);
-		if output.stdout.is_empty() {
-			return None;
-		}
-		let pod: Value = serde_json::from_slice(&output.stdout).unwrap();
-		pod["status"]["containerStatuses"]
-			.as_array()?
-			.iter()
-			.any(|state| state["name"] == "execution" && state["state"].get("running").is_some())
-			.then(|| pod["metadata"]["uid"].as_str().unwrap().to_owned())
 	}
 }
 
@@ -1052,7 +1013,7 @@ async fn actual_allocation_receipts_reach_frozen_usage_before_independent_ack(
 	#[from(isolated_runtime)] runtime: common::RuntimeFuture,
 ) {
 	let profile = (*Runtime::from_env().unwrap().0).clone();
-	let mut controller = Controller::owned(&profile);
+	let mut controller = Controller::owned(&profile).await;
 	let provider_directory = controller.directory.join("allocation-evidence");
 	let evidence = Evidence::new(&provider_directory);
 	let health = controller.get("/v1/health").await.unwrap();
@@ -1348,31 +1309,28 @@ async fn actual_allocation_receipts_reach_frozen_usage_before_independent_ack(
 	let authority_dispatched = tokio::time::Instant::now();
 	let authority = dispatch.call(&d, "shell", json!({"expected_revision":third_done["revision"],"command":"printf 'authority active\\n'; sleep 110"})).await;
 	let authority_id: Uuid = serde_json::from_value(authority["operation_id"].clone()).unwrap();
-	let authority_name = format!("operation-{authority_id}");
-	let authority_uid = eventually(
-		&worker,
-		&recorder,
-		"authority-loss allocation is really running",
-		async || controller.running_uid(runner, &authority_name).await,
-	)
-	.await;
+	use aidash_application::ports::capabilities::execution_pod::ExecutionPodRuntime as _;
+	let commands = aidash_integrations::runner::RunnerHttp {
+		directory: Some(std::sync::Arc::new(d.federation.store.clone())),
+		placement: None,
+		endpoint: runner.endpoint.clone(),
+		tls: aidash_integrations::runner::RunnerTls::default(),
+	};
 	let authority_native = eventually(
 		&worker,
 		&recorder,
-		"authority-loss command is executing in the native operation",
+		"authority-loss Task command is running",
 		async || {
-			let native = controller
-				.get(&format!("/v1/operations/{authority_id}"))
-				.await
-				.unwrap();
-			assert_eq!(native["operation_id"], authority_id.to_string());
-			(native["status"] == "running" && native["executed"] == true).then_some(native)
+			let native = commands.result(&authority_id.to_string()).await.ok()?;
+			assert_eq!(native.operation_id, authority_id.to_string());
+			(native.status == "running" && native.pod_uid.is_some()).then_some(native)
 		},
 	)
 	.await;
+	let authority_uid = authority_native.pod_uid.clone().unwrap();
 	let authority_binding = only(
-		&authority_native,
-		&["operation_id", "digest", "area_id", "epoch"],
+		&json!(authority_native),
+		&["operation_id", "run_id", "scratch_space_id", "pod_uid"],
 	);
 	assert!(
 		authority_dispatched.elapsed() < Wait::from_secs(60),
@@ -1433,17 +1391,13 @@ async fn actual_allocation_receipts_reach_frozen_usage_before_independent_ack(
 		"authority withdrawal requests cancellation and native writer stops",
 		async || {
 			let row = operation(&d, &dispatch.tenant, authority_id).await;
-			let native = controller
-				.get(&format!("/v1/operations/{authority_id}"))
-				.await
-				.unwrap();
-			assert_eq!(only(&native, &["operation_id", "digest", "area_id", "epoch"]), authority_binding);
-			(matches!(row["state"].as_str(), Some("cancelling" | "withdrawn"))
-				&& row["result"]["error"] == "AUTHORITY_WITHDRAWN"
-				&& native["executed"] == true
-				&& native["cancel_requested"] == true
-				&& native["termination_confirmed"] == true)
-				.then(|| json!({"binding":authority_binding,"state":row["state"],"native":only(&native, &["status", "executed", "cancel_requested", "termination_confirmed"])}))
+			let native=commands.result(&authority_id.to_string()).await.ok()?;
+assert_eq!(only(&json!(native), &["operation_id","run_id","scratch_space_id","pod_uid"]),authority_binding);
+(matches!(row["state"].as_str(),Some("cancelling"|"withdrawn"))
+ && row["result"]["error"]=="AUTHORITY_WITHDRAWN"
+ && matches!(native.status.as_str(),"stopped"|"cancelled")
+ && native.stop_pending!=Some(true))
+.then(||json!({"binding":authority_binding,"state":row["state"],"native":only(&json!(native), &["status","stop_reason","stop_pending"])}))
 		},
 	)
 	.await;

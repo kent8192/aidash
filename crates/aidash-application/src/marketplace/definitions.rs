@@ -1,10 +1,17 @@
 //! Resolve all dependencies under one current scope; never return a partial graph.
-use crate::{Error, Result, ports::marketplace::DefinitionScope, registry::DefinitionValidation};
+use crate::{
+	Error, Result,
+	ports::marketplace::DefinitionScope,
+	registry::{DefinitionValidation, agent_model, apply_new_definition_defaults},
+};
 use aidash_domain::{
 	marketplace::definitions::{content, installation_id, manifest, reference, rewrite},
 	marketplace::{Dependency, DependencyBinding, Version},
 	registry::rules::overlay_config,
-	registry::{AgentConfig, ClusterConfig, EntityRef, Entry},
+	registry::{
+		AgentConfig, EntityRef, Entry,
+		fields::{AGENT_INSTALLATION, MODEL_INSTALLATION, OnInstall, SOURCE_INSTALLATION},
+	},
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -114,9 +121,37 @@ pub fn refs(entry: &Entry, node: &str) -> Result<Vec<(EntityRef, String)>> {
 				refs.push((reference.local(), kind));
 			}
 		}
-		"cluster" => {
-			let c: ClusterConfig = serde_json::from_value(entry.config.clone())?;
-			refs.push((c.coordinator, "agent".into()));
+		aidash_domain::playbook::KIND => {
+			let playbook: aidash_domain::playbook::Playbook =
+				serde_json::from_value(entry.config.clone()).map_err(|error| {
+					Error::Invalid(format!("invalid Playbook document: {error}"))
+				})?;
+			// A seat that recommends an Agent at an exact version is a
+			// dependency. A recommendation without one resolves when the
+			// Playbook is used, and publication resolves it against the
+			// publisher's Registry, so it is no reference here.
+			for task in &playbook.tasks {
+				for seat in task.seats() {
+					if seat.kind != aidash_domain::playbook::SeatKind::Agent {
+						continue;
+					}
+					let Some(recommended) = &seat.r#ref else {
+						continue;
+					};
+					let (id, version) = super::playbooks::split(recommended);
+					let Some(version) = version else {
+						continue;
+					};
+					let reference = EntityRef {
+						id: id.to_owned(),
+						version: version.to_owned(),
+					};
+					if crate::registry::system::builtin_reference(&reference) {
+						continue;
+					}
+					refs.push((reference, "agent".into()));
+				}
+			}
 		}
 		_ => {}
 	}
@@ -233,12 +268,40 @@ pub async fn publication_graph(
 	result.sort_by_key(|d| (d.reference.id.clone(), d.reference.version.clone()));
 	Ok(result)
 }
+/// Only the host stages a Playbook's dependency tree. User bindings are
+/// always limited to references authored directly on the submitted entry.
+pub(super) enum Resolution<'a> {
+	Submitted(&'a [DependencyBinding]),
+	PlaybookChild,
+}
+
 pub async fn resolve(
 	scope: &mut dyn DefinitionScope,
 	validation: &DefinitionValidation,
 	source: &Version,
 	config: &Value,
 	submitted: &[DependencyBinding],
+	secrets: &BTreeMap<String, String>,
+	node: &str,
+) -> Result<(Entry, Vec<EntityRef>, Vec<DependencyBinding>)> {
+	resolve_with(
+		scope,
+		validation,
+		source,
+		config,
+		Resolution::Submitted(submitted),
+		secrets,
+		node,
+	)
+	.await
+}
+
+pub(super) async fn resolve_with(
+	scope: &mut dyn DefinitionScope,
+	validation: &DefinitionValidation,
+	source: &Version,
+	config: &Value,
+	resolution: Resolution<'_>,
 	secrets: &BTreeMap<String, String>,
 	node: &str,
 ) -> Result<(Entry, Vec<EntityRef>, Vec<DependencyBinding>)> {
@@ -255,15 +318,15 @@ pub async fn resolve(
 	// Configuration may tune local behavior, but executable references must
 	// pass through the exact dependency bindings below (including tool kind).
 	let protected: &[&str] = match entry.kind.as_str() {
-		"agent" => &[
-			"model",
-			"bindings",
-			"remove_default",
-			"cluster",
-			"schema_version",
-			"tools",
-			"skills",
-		],
+		"agent" => {
+			require_overridable(AGENT_INSTALLATION, config)?;
+			// Fields that named dependencies before Agent Bindings.
+			&["cluster", "schema_version", "tools", "skills"]
+		}
+		"model" => {
+			require_overridable(MODEL_INSTALLATION, config)?;
+			&[]
+		}
 		"tool" if aidash_domain::tool::legacy_config(&entry.config)?.is_some() => {
 			&["transport", "node_id", "agent"]
 		}
@@ -276,18 +339,27 @@ pub async fn resolve(
 			"lifecycle",
 		],
 		"bundle" => &["members"],
-		"cluster" => &["coordinator"],
 		"memory" if entry.config.get("schema_version").is_none() => &["engine", "policy"],
 		"source" if entry.config.get("schema_version").is_none() => &["memory"],
 		// The adapter decides which files a Source binds, so an installer cannot swap it.
 		"memory" | "source" => &["source"],
 		"reranker" => &["provider", "model"],
+		// A Playbook is its document: installing one copies it as written, and
+		// only the seat references are rewritten from the resolved bindings.
+		aidash_domain::playbook::KIND => &["description", "inputs", "goal_example", "tasks"],
 		_ => &[],
 	};
 	if protected.iter().any(|field| config.get(*field).is_some()) {
-		return Err(Error::Invalid(
-			"dependency references require bindings, not configuration overrides".into(),
-		));
+		return Err(requires_binding());
+	}
+	if matches!(entry.kind.as_str(), "memory" | "source")
+		&& let Some(declaration) = config.get("context_source")
+		&& !declaration.is_null()
+	{
+		if !declaration.is_object() {
+			return Err(Error::Invalid("context_source must be an object".into()));
+		}
+		require_overridable(SOURCE_INSTALLATION, declaration)?;
 	}
 	if entry.kind == "tool"
 		&& aidash_domain::tool::legacy_config(&entry.config)?.is_none()
@@ -315,13 +387,28 @@ pub async fn resolve(
 			node
 		},
 	)?;
+	// A Playbook seat may recommend its Agent without a version, so it names no
+	// exact reference until the package's own dependency supplies one. The seat
+	// still stands for that dependency.
+	let seats = if entry.kind == aidash_domain::playbook::KIND {
+		super::playbooks::unversioned_agent_ids(&entry.config)
+	} else {
+		Default::default()
+	};
+	let is_direct = |reference: &EntityRef| {
+		direct.iter().any(|(r, _)| *r == *reference) || seats.contains(&reference.id)
+	};
+	let (submitted, use_package_tree) = match resolution {
+		Resolution::Submitted(bindings) => (bindings, source.kind == aidash_domain::playbook::KIND),
+		Resolution::PlaybookChild => (&[][..], true),
+	};
 	let mut bindings = vec![];
 	let mut seen = BTreeSet::new();
 	for binding in submitted {
 		if !seen.insert((binding.source.id.clone(), binding.source.version.clone())) {
 			return Err(Error::Invalid("duplicate dependency binding".into()));
 		}
-		if !direct.iter().any(|(r, _)| *r == binding.source)
+		if !is_direct(&binding.source)
 			|| !source
 				.dependencies
 				.iter()
@@ -334,8 +421,10 @@ pub async fn resolve(
 		let target = if let Some(binding) = submitted.iter().find(|b| b.source == dep.reference) {
 			binding.target.clone()
 		} else if let Some(package) = &dep.package
-			&& direct.iter().any(|(r, _)| *r == dep.reference)
+			&& (is_direct(&dep.reference) || use_package_tree)
 		{
+			// The transaction already maps each frozen package to its staged
+			// Tenant copy. Check the copy's kind and provenance below as usual.
 			let id = installation_id(scope.tenant(), package);
 			let installed = scope.installation(&id).await?;
 			if let Some(installed) = installed {
@@ -383,6 +472,21 @@ pub async fn resolve(
 			target,
 		});
 	}
+	// The copy is a new definition of this Tenant, so it pins its policies like
+	// any registration. This comes before the typed rewrite, which writes the
+	// meaning of an omitted policy instead.
+	let model = match agent_model(&entry) {
+		Some(reference) => {
+			let target = bindings
+				.iter()
+				.find(|binding| binding.source == reference)
+				.map(|binding| binding.target.clone())
+				.unwrap_or(reference);
+			Some(local(scope, &target).await?)
+		}
+		None => None,
+	};
+	apply_new_definition_defaults(&mut entry, model.as_ref());
 	rewrite(&mut entry, &bindings, node)?;
 	let mut roots = refs(&entry, node).map_err(|_| Error::Forbidden)?;
 	roots.extend(bindings.iter().map(|b| (b.target.clone(), String::new())));
@@ -433,6 +537,30 @@ pub async fn resolve(
 	}
 	Ok((entry, graph.iter().map(reference).collect(), bindings))
 }
+fn requires_binding() -> Error {
+	Error::Invalid("dependency references require bindings, not configuration overrides".into())
+}
+
+/// Refuse an override of any field the installer may not set. Unknown keys are
+/// left to the strict definition schema, which rejects them after the overlay.
+fn require_overridable(table: &[(&str, OnInstall)], config: &Value) -> Result<()> {
+	for (field, class) in table {
+		if config.get(*field).is_none() {
+			continue;
+		}
+		match class {
+			OnInstall::Overridable => {}
+			OnInstall::Dependency => return Err(requires_binding()),
+			OnInstall::Protected => {
+				return Err(Error::Invalid(format!(
+					"installation config cannot override {field}"
+				)));
+			}
+		}
+	}
+	Ok(())
+}
+
 /// Maps each Tenant Secret a package declares to the installing Tenant's own.
 fn fill_secrets(
 	entry: &mut Entry,

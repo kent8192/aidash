@@ -7,7 +7,7 @@ use crate::apps::execution::test_database::{DatabaseFixture, database};
 use crate::tenant_roots;
 
 use crate::apps::execution::capabilities::models::egress::{RequestRecord, RunRevocation};
-use crate::apps::execution::repositories::egress::ServiceSecrets;
+use crate::apps::execution::repositories::egress::{ServiceSecrets, Usability, usable_version};
 use crate::authorization::Authorization;
 use aidash_application::egress::{
 	Admission, ExternalAdmission, ScopeSettings, ServiceRefusal, TunnelLimits,
@@ -41,7 +41,7 @@ fn tenant_secrets(
 		store: encrypted.clone(),
 		reader: Some(encrypted),
 		calls,
-		fingerprint_key: "tenant-secret-fingerprint-fixture-32-bytes".into(),
+		fingerprint_key: Some("tenant-secret-fingerprint-fixture-32-bytes".into()),
 		max_per_tenant: 64,
 	})
 }
@@ -97,20 +97,26 @@ pub(crate) async fn set_approval(
 		.unwrap()
 		.into_iter()
 		.find(|binding| binding.entry_id == id && binding.entry_version == version);
-	authorization
-		.set_catalog(
-			"acme",
-			node,
-			&EntityRef {
-				id: id.to_owned(),
-				version: version.to_owned(),
-			},
-			current.map_or(0, |binding| binding.revision),
-			enabled,
-			"deployment_administrator",
-		)
-		.await
-		.unwrap();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			authorization
+				.set_catalog(
+					outside,
+					"acme",
+					node,
+					&EntityRef {
+						id: id.to_owned(),
+						version: version.to_owned(),
+					},
+					current.map_or(0, |binding| binding.revision),
+					enabled,
+					"deployment_administrator",
+				)
+				.await
+		},
+	))
+	.await
+	.unwrap();
 }
 
 async fn insert_space(f: &crate::federation::Federation, services: &[&str]) -> Uuid {
@@ -240,6 +246,7 @@ async fn lowered_egress_limits_are_reflected_in_settings_and_task_instructions(
 	Arc::make_mut(&mut f.store.capabilities.0).egress = Some(
 		serde_json::from_value(json!({
 			"listen": "127.0.0.1:0",
+			"in_process": false,
 			"limits": Limits { received_bytes: 4095, ..Limits::default() },
 		}))
 		.unwrap(),
@@ -363,6 +370,42 @@ async fn a_scratch_space_uses_the_newest_version_approved_for_everyone_on_its_no
 	.execute(f.store.pool.fixture_driver())
 	.await
 	.unwrap();
+	for id in ["images", "pending"] {
+		register(
+			&f,
+			id,
+			"4.0.0-rc.1",
+			"https://candidate.example.test/",
+			None,
+		)
+		.await;
+		set_approval(&f, &node, id, "4.0.0-rc.1", true).await;
+	}
+	let mut tx = f
+		.store
+		.pool
+		.begin(&TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
+	assert!(matches!(
+		usable_version(
+			&mut tx,
+			"acme",
+			node.as_str(),
+			"pending",
+			Some("4.0.0-rc.1")
+		)
+		.await
+		.unwrap(),
+		Usability::Usable(_)
+	));
+	assert!(matches!(
+		usable_version(&mut tx, "acme", node.as_str(), "pending", None)
+			.await
+			.unwrap(),
+		Usability::Refused(SERVICE_NOT_APPROVED)
+	));
+	tx.commit().await.unwrap();
 	let space = insert_space(&f, &["images", "secured-images", "limited", "pending"]).await;
 	let run = Uuid::new_v4();
 	let services = ServiceSecrets::new(f.store.clone());
@@ -600,10 +643,11 @@ async fn external_agent_gateway_admission_checks_running_state_and_mints_fresh_b
 ) {
 	use crate::apps::execution::capabilities::models::CoreOperations;
 	use crate::apps::execution::repositories::egress::{
-		admit_external_agent_gateway, external_agent_gateway_active, mint_gateway_token, runner_key,
+		admit_external_agent_gateway, external_agent_gateway_active, mint_gateway_token,
 	};
-	use aidash_domain::external_agent::{CLAUDE_API_KEY_SECRET, CLAUDE_API_ORIGIN, TOOL};
-	use secrecy::ExposeSecret as _;
+	use aidash_domain::external_agent::{
+		CLAUDE_API_KEY_SECRET, CLAUDE_API_ORIGIN, SecretOwnerScope, TOOL,
+	};
 
 	let database = database.await;
 	let context = reinhardt::InjectionContext::builder(reinhardt::SingletonScope::new()).build();
@@ -617,7 +661,6 @@ async fn external_agent_gateway_admission_checks_running_state_and_mints_fresh_b
 	profile.runner = Some(
 		serde_json::from_value(json!({
 			"endpoint": "http://127.0.0.1:9",
-			"token_env": "PATH",
 			"image": format!("fixture@sha256:{}", "b".repeat(64)),
 			"runtime_class": "fixture",
 			"namespace": "fixture",
@@ -637,8 +680,9 @@ async fn external_agent_gateway_admission_checks_running_state_and_mints_fresh_b
 	);
 	let calls = Arc::new(RecordedCalls::default());
 	let secrets = tenant_secrets(&f, encrypted, Some(calls.clone()));
-	// Shared fallback secret + personal secret for alice; personal must win.
-	secrets
+	// A shared and a personal secret for alice. The owner recorded when the job
+	// was sent decides which of them every later call carries.
+	let shared = secrets
 		.put(
 			"acme",
 			CLAUDE_API_KEY_SECRET,
@@ -668,7 +712,7 @@ async fn external_agent_gateway_admission_checks_running_state_and_mints_fresh_b
 	f.store.tenant_secrets = Some(secrets);
 
 	let op_id = Uuid::new_v4();
-	let run_id = Uuid::new_v4();
+	let run_id = tenant_roots::egress_run(&f.store, "acme").await;
 	let mut tx = f
 		.store
 		.pool
@@ -701,12 +745,17 @@ async fn external_agent_gateway_admission_checks_running_state_and_mints_fresh_b
 		.insert_with_executor(&mut *tx, &op)
 		.await
 		.unwrap();
-	tx.commit().await.unwrap();
-
-	let key = runner_key(&f.store).unwrap();
 	let exp = Utc::now().timestamp() + 300;
-	let token =
-		mint_gateway_token(key.expose_secret().as_bytes(), op_id, "acme", "alice", exp).unwrap();
+	let mut tokens = Vec::new();
+	for owner in [SecretOwnerScope::Personal, SecretOwnerScope::Tenant] {
+		tokens.push(
+			mint_gateway_token(&mut tx, op_id, run_id, "acme", "alice", owner, exp)
+				.await
+				.unwrap(),
+		);
+	}
+	let [token, tenant_token] = <[String; 2]>::try_from(tokens).unwrap();
+	tx.commit().await.unwrap();
 
 	// 1. Valid running operation admits and mints a fresh broker route for personal secret.
 	let admission = admit_external_agent_gateway(&f.store, op_id, &token, "POST", "v1/messages")
@@ -731,6 +780,12 @@ async fn external_agent_gateway_admission_checks_running_state_and_mints_fresh_b
 			}
 		);
 	}
+
+	// A job sent with the shared key keeps it although alice now has her own.
+	admit_external_agent_gateway(&f.store, op_id, &tenant_token, "POST", "v1/messages")
+		.await
+		.unwrap();
+	assert_eq!(calls.0.lock().unwrap()[1].secret, shared.id);
 
 	// 2. Wrong operation_id or invalid token is rejected.
 	assert!(matches!(

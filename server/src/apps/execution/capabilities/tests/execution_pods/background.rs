@@ -3,6 +3,7 @@
 //! input, and a finished Run stops its foreground commands but leaves its
 //! Background processes running.
 use super::*;
+use reinhardt::query::ExprTrait as _;
 
 fn background(command: &str, notify: bool) -> Value {
 	json!({"idempotency_key":Uuid::new_v4(),"command":command,"expected_revision":1,
@@ -35,12 +36,30 @@ async fn a_background_exit_reaches_the_waiting_run_as_an_input(#[future] pod: Po
 		&Default::default(),
 	)
 	.unwrap();
-	sqlx::query("UPDATE task_executions SET phase = 'WAITING', pending = $2 WHERE id = $1")
-		.bind(run.id)
-		.bind(waiting)
-		.execute(p.f.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	let mut tx =
+		p.f.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(reinhardt::query::Alias::new("phase"), "WAITING")
+				.value(reinhardt::query::Alias::new("pending"), waiting)
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(run.id)),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 
 	// Act: the process exits in the Pod.
 	{
@@ -85,7 +104,7 @@ async fn a_run_lists_reads_and_stops_only_its_own_background_processes(#[future]
 	let p = pod.await;
 	let run = p.admit().await;
 	let space = p.scratch_space(&run).await;
-	let _worker = CapabilityWorker::start(&p);
+	let worker = CapabilityWorker::start(&p);
 	let (status, admitted) = p.shell(run.id, background("serve", false)).await;
 	assert_eq!(status, 200, "{admitted}");
 	let mine = admitted["operation_id"].clone();
@@ -111,6 +130,9 @@ async fn a_run_lists_reads_and_stops_only_its_own_background_processes(#[future]
 		call("process_stop", json!({"operation_id":mine})),
 	]);
 
+	// Keep the worker renewing the lease while the model drives the calls.
+	// The stop must carry a valid deadline for the running Pod.
+	let driven_at = chrono::Utc::now().timestamp();
 	let current = p.drive(run.id).await;
 
 	let results = tool_results(&current);
@@ -149,14 +171,32 @@ async fn a_run_lists_reads_and_stops_only_its_own_background_processes(#[future]
 	assert_eq!(stops[1]["status"], "stopped", "{}", stops[1]);
 	// Only this Run's process was stopped, and every list named the Pod.
 	let stopped = p.runner.bodies("/v2/background/stop");
-	assert_eq!(stopped.len(), 1);
+	assert_eq!(stopped.len(), 1, "{stopped:?}");
 	assert_eq!(stopped[0]["operation_id"], mine);
 	let submitted = p.runner.bodies("/v2/commands/submit");
-	assert_eq!(stopped[0]["placement"], submitted[0]["placement"]);
+	// The stop reaches the Pod the process runs in. A loaded runner can let the
+	// 30-second lease lapse in between; the Pod is then adopted again under a
+	// new generation, which is lease bookkeeping, not another Pod.
+	let pod = |placement: &Value| {
+		let mut placement = placement.clone();
+		let fields = placement.as_object_mut().unwrap();
+		fields.remove("pod_generation");
+		fields.remove("task_generation");
+		placement
+	};
+	assert_eq!(
+		pod(&stopped[0]["placement"]),
+		pod(&submitted[0]["placement"])
+	);
+	assert_eq!(
+		stopped[0]["placement"]["scratch_space_id"],
+		space.to_string()
+	);
 	assert!(
 		stopped[0]["lease_expires_at"]
 			.as_i64()
-			.is_some_and(|expires| expires > chrono::Utc::now().timestamp())
+			.is_some_and(|expires| expires > driven_at),
+		"{stopped:?}"
 	);
 	assert!(
 		p.runner
@@ -165,9 +205,10 @@ async fn a_run_lists_reads_and_stops_only_its_own_background_processes(#[future]
 			.all(|body| body["scratch_space_id"] == space.to_string())
 	);
 	assert_eq!(p.runner.lock().commands[&other].result["status"], "running");
-	// The worker then records the process's end.
+	// The worker records the process's end.
 	let result = p.operation_until(&mine, "cancelled").await;
 	assert_eq!(result["termination_confirmed"], true, "{result}");
+	worker.stop().await;
 	p.close().await;
 }
 
@@ -190,6 +231,7 @@ async fn a_finished_run_stops_foreground_commands_and_keeps_background_ones(#[fu
 	let kept = kept["operation_id"].clone();
 	p.poll_until(run.id, &foreground, &["running"]).await;
 	p.poll_until(run.id, &kept, &["running"]).await;
+
 	// Act: the model answers, so the Run completes.
 	let current = p.drive(run.id).await;
 	assert!(current.phase().is_terminal(), "{:?}", current.state);

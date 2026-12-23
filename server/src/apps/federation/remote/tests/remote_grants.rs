@@ -112,8 +112,12 @@ async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revoca
 	let ba = second.application;
 	let (_, token, task) = bootstrap(&a, &aa, "http://localhost:1").await;
 	bootstrap(&b, &ba, "http://localhost:1").await;
-	let (status, current_policy) =
-		common::get(&aa, &a.config.api_token, "/api/authorization/acme").await;
+	let (status, current_policy) = common::get(
+		&aa,
+		&common::administrator_token(&a.store.pool).await,
+		"/api/authorization/acme",
+	)
+	.await;
 	assert_eq!(status, 200, "{current_policy}");
 	let mut policy = current_policy["bundle"].clone();
 	let executor = aidash_domain::agent_subject(
@@ -125,7 +129,7 @@ async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revoca
 		json!({"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")});
 	let (status, written) = common::post(
 		&aa,
-		&a.config.api_token,
+		&common::administrator_token(&a.store.pool).await,
 		"/api/authorization/acme",
 		json!({"expected_revision":current_policy["revision"],"bundle":policy}),
 	)
@@ -152,9 +156,14 @@ async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revoca
 	assert_eq!(grants, 0, "inspection must not grant execution authority");
 	assert_eq!(
 		// A Deployment Administrator holds no authority over a Tenant's Tasks (#484).
-		common::post(&aa, &a.config.api_token, &path, input.clone())
-			.await
-			.0,
+		common::post(
+			&aa,
+			&common::administrator_token(&a.store.pool).await,
+			&path,
+			input.clone()
+		)
+		.await
+		.0,
 		403
 	);
 	let (status, prepared) = common::post(&aa, &token, &path, input.clone()).await;
@@ -192,26 +201,32 @@ async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revoca
 		.await
 	}
 	.unwrap();
-	let (status, sibling) = common::post(
-		&aa,
-		&token,
-		&format!("/api/threads/{thread}/tasks"),
-		json!({"title":"Sibling secret","description":"Scoped snapshot fixture"}),
+	let sibling = common::seed_thread_root(
+		&a.store,
+		"acme",
+		thread,
+		"alice",
+		"Sibling secret",
+		"Scoped snapshot fixture",
 	)
 	.await;
-	assert_eq!(status, 200);
-	let sibling_id = sibling["id"].as_str().unwrap();
+	let sibling_id = sibling.id.to_string();
+	let sibling_id = sibling_id.as_str();
 	// Registration and restart fixtures may seed built-in Agent subjects.
 	// Preserve the current bundle before testing policy changes on the grant.
-	let (status, current_policy) =
-		common::get(&aa, &a.config.api_token, "/api/authorization/acme").await;
+	let (status, current_policy) = common::get(
+		&aa,
+		&common::administrator_token(&a.store.pool).await,
+		"/api/authorization/acme",
+	)
+	.await;
 	assert_eq!(status, 200, "{current_policy}");
 	policy = current_policy["bundle"].clone();
 	let mut hidden = policy.clone();
 	hidden["policies"].as_array_mut().unwrap().push(json!({"id":"hide-sibling","effect":"deny","subjects":{"ids":[executor]},"actions":["task.read"],"resources":{"kinds":["task"],"ids":[sibling_id]}}));
 	let (status, written) = common::post(
 		&aa,
-		&a.config.api_token,
+		&common::administrator_token(&a.store.pool).await,
 		"/api/authorization/acme",
 		json!({"expected_revision":current_policy["revision"],"bundle":hidden}),
 	)
@@ -249,7 +264,7 @@ async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revoca
 	);
 	let (status, written) = common::post(
 		&aa,
-		&a.config.api_token,
+		&common::administrator_token(&a.store.pool).await,
 		"/api/authorization/acme",
 		json!({"expected_revision":written["revision"],"bundle":policy}),
 	)
@@ -283,7 +298,7 @@ async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revoca
 	assert_eq!(tracked, 1, "record reads before releasing the response");
 	let (status, written) = common::post(
 		&aa,
-		&a.config.api_token,
+		&common::administrator_token(&a.store.pool).await,
 		"/api/authorization/acme",
 		json!({"expected_revision":written["revision"],"bundle":hidden}),
 	)
@@ -300,7 +315,7 @@ async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revoca
 	);
 	let (status, written) = common::post(
 		&aa,
-		&a.config.api_token,
+		&common::administrator_token(&a.store.pool).await,
 		"/api/authorization/acme",
 		json!({"expected_revision":written["revision"],"bundle":policy}),
 	)
@@ -367,7 +382,7 @@ async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revoca
 	denied["policies"].as_array_mut().unwrap().push(json!({"id":"deny-remote-model","effect":"deny","subjects":{"ids":[executor]},"actions":["model.infer"],"resources":{"kinds":["model"]},"condition":{"op":"eq","left":{"source":"resource","path":"/config/provider"},"right":{"source":"literal","value":"openai_compatible"}}}));
 	let (status, written) = common::post(
 		&aa,
-		&a.config.api_token,
+		&common::administrator_token(&a.store.pool).await,
 		"/api/authorization/acme",
 		json!({"expected_revision":written["revision"],"bundle":denied}),
 	)
@@ -381,7 +396,7 @@ async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revoca
 	assert!(denied_preview.get("memory_available").is_none());
 	let (status, written) = common::post(
 		&aa,
-		&a.config.api_token,
+		&common::administrator_token(&a.store.pool).await,
 		"/api/authorization/acme",
 		json!({"expected_revision":written["revision"],"bundle":policy}),
 	)
@@ -396,7 +411,7 @@ async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revoca
 	denied_read["policies"].as_array_mut().unwrap().push(json!({"id":"hide-task","effect":"deny","subjects":{"ids":["alice"]},"actions":["task.read"],"resources":{"kinds":["task"],"ids":[task.to_string()]}}));
 	let (status, written) = common::post(
 		&aa,
-		&a.config.api_token,
+		&common::administrator_token(&a.store.pool).await,
 		"/api/authorization/acme",
 		json!({"expected_revision":written["revision"],"bundle":denied_read}),
 	)
@@ -410,7 +425,7 @@ async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revoca
 	);
 	let (status, written) = common::post(
 		&aa,
-		&a.config.api_token,
+		&common::administrator_token(&a.store.pool).await,
 		"/api/authorization/acme",
 		json!({"expected_revision":written["revision"],"bundle":policy}),
 	)

@@ -1,5 +1,6 @@
 //! Reinhardt records for Drive metadata and background work.
 use chrono::{DateTime, Utc};
+use reinhardt::db::associations::ForeignKeyField;
 use reinhardt::{db::orm::Json, model};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -27,8 +28,13 @@ pub struct DriveVersionsRow {
 	pub id: Uuid,
 	#[field(field_type = "text")]
 	pub tenant: String,
-	#[field]
-	pub drive_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "drive_versions_drives_fkey",
+		db_index = false
+	)]
+	pub drive: ForeignKeyField<DrivesRow>,
 	#[field]
 	pub version: i64,
 	#[field(field_type = "text")]
@@ -52,8 +58,13 @@ pub struct DriveEntriesRow {
 	pub id: Uuid,
 	#[field(field_type = "text")]
 	pub tenant: String,
-	#[field]
-	pub drive_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "drive_entries_drives_fkey",
+		db_index = false
+	)]
+	pub drive: ForeignKeyField<DrivesRow>,
 	#[field(field_type = "text")]
 	pub path: String,
 	#[field(field_type = "text")]
@@ -79,12 +90,22 @@ pub struct DriveTrashRow {
 	pub id: Uuid,
 	#[field(field_type = "text")]
 	pub tenant: String,
-	#[field]
-	pub drive_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "drive_trash_drives_fkey",
+		db_index = false
+	)]
+	pub drive: ForeignKeyField<DrivesRow>,
 	#[field(field_type = "text")]
 	pub path: String,
-	#[field]
-	pub entry_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "drive_trash_drive_entries_fkey",
+		db_index = false
+	)]
+	pub entry: ForeignKeyField<DriveEntriesRow>,
 	#[field]
 	pub removed_in_version: i64,
 	#[field]
@@ -98,8 +119,13 @@ pub struct DriveJobsRow {
 	pub id: Uuid,
 	#[field(field_type = "text")]
 	pub tenant: String,
-	#[field]
-	pub drive_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "drive_jobs_drives_fkey",
+		db_index = false
+	)]
+	pub drive: ForeignKeyField<DrivesRow>,
 	#[field]
 	pub run_id: Uuid,
 	#[field]
@@ -119,6 +145,38 @@ pub struct DriveJobsRow {
 	pub attempts: i64,
 	#[field(null = true)]
 	pub retry_at: Option<DateTime<Utc>>,
+	/// Immutable token generated per job claim so staging reservations and
+	/// renewals stay fenced to one claim generation across lease extensions.
+	#[field(null = true)]
+	pub owner_token: Option<Uuid>,
+}
+
+#[model(app_label = "execution", table_name = "drive_job_staging")]
+#[derive(Serialize, Deserialize)]
+pub struct DriveJobStagingRow {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "drive_job_staging_drive_jobs_fkey",
+		db_index = false
+	)]
+	pub job: ForeignKeyField<DriveJobsRow>,
+	#[field]
+	pub owner_token: Uuid,
+	#[field(field_type = "text")]
+	pub digest: String,
+	#[field]
+	pub size: i64,
+	#[field(field_type = "text")]
+	pub state: String,
+	#[field]
+	pub lease_until: DateTime<Utc>,
+	#[field]
+	pub created_at: DateTime<Utc>,
 }
 
 #[model(app_label = "execution", table_name = "drive_job_blobs")]
@@ -128,8 +186,13 @@ pub struct DriveJobBlobsRow {
 	pub id: Uuid,
 	#[field(field_type = "text")]
 	pub tenant: String,
-	#[field]
-	pub job_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "drive_job_blobs_drive_jobs_fkey",
+		db_index = false
+	)]
+	pub job: ForeignKeyField<DriveJobsRow>,
 	#[field(field_type = "text")]
 	pub digest: String,
 }
@@ -156,8 +219,13 @@ pub struct DriveIndexRequestsRow {
 	pub id: Uuid,
 	#[field(field_type = "text")]
 	pub tenant: String,
-	#[field]
-	pub drive_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "drive_index_requests_drives_fkey",
+		db_index = false
+	)]
+	pub drive: ForeignKeyField<DrivesRow>,
 	#[field]
 	pub version: i64,
 	#[field(field_type = "text")]
@@ -222,8 +290,14 @@ pub struct DriveReadDependenciesRow {
 	pub id: Uuid,
 	#[field(field_type = "text")]
 	pub tenant: String,
-	#[field]
-	pub run_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "drive_read_dependencies_run_id_fk",
+		db_index = false,
+		on_delete = Cascade
+	)]
+	pub run: ForeignKeyField<crate::apps::execution::models::Run>,
 	#[field]
 	pub drive_id: Uuid,
 	#[field]
@@ -245,10 +319,22 @@ pub struct DriveSnapshotPinsRow {
 	pub id: Uuid,
 	#[field(field_type = "text")]
 	pub tenant: String,
-	#[field]
-	pub run_id: Uuid,
-	#[field]
-	pub drive_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "drive_snapshot_pins_run_id_fk",
+		db_index = false,
+		on_delete = Cascade
+	)]
+	pub run: ForeignKeyField<crate::apps::execution::models::Run>,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "drive_snapshot_pins_drive_id_fk",
+		db_index = false,
+		on_delete = Cascade
+	)]
+	pub drive: ForeignKeyField<DrivesRow>,
 	#[field]
 	pub version: i64,
 }
@@ -260,10 +346,94 @@ pub struct DriveCsvKeysRow {
 	pub id: Uuid,
 	#[field(field_type = "text")]
 	pub tenant: String,
-	#[field]
-	pub drive_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "drive_csv_keys_drive_id_fk",
+		db_index = false,
+		on_delete = Cascade
+	)]
+	pub drive: ForeignKeyField<DrivesRow>,
 	#[field(field_type = "text")]
 	pub path: String,
 	#[field(field_type = "text")]
 	pub key_column: String,
+}
+
+#[model(app_label = "knowledge", table_name = "drive_index_builds")]
+#[derive(Serialize, Deserialize)]
+pub struct DriveIndexBuild {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field(null = true)]
+	pub request_id: Option<Uuid>,
+	#[field]
+	pub revision: i64,
+	#[field(field_type = "text")]
+	pub target: String,
+	#[field(null = true)]
+	pub owner: Option<Uuid>,
+	#[field]
+	pub lease_until: DateTime<Utc>,
+}
+
+#[model(app_label = "knowledge", table_name = "drive_index_inputs")]
+#[derive(Serialize, Deserialize)]
+pub struct DriveIndexInput {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_column = "build_id",
+		db_constraint = "drive_index_inputs_build_id_fkey",
+		db_index = false,
+		on_delete = Cascade
+	)]
+	pub index_build: ForeignKeyField<DriveIndexBuild>,
+	#[field]
+	pub entry_id: Uuid,
+	#[field]
+	pub version: i64,
+	#[field(field_type = "text")]
+	pub digest: String,
+	#[field(field_type = "text")]
+	pub embedding_key: String,
+	#[field(field_type = "text")]
+	pub state: String,
+	#[field(field_type = "text", null = true)]
+	pub reason: Option<String>,
+	#[field(null = true)]
+	pub passage_count: Option<i64>,
+}
+
+#[model(app_label = "knowledge", table_name = "drive_index_parts")]
+#[derive(Serialize, Deserialize)]
+pub struct DriveIndexPart {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "drive_index_parts_input_id_fkey",
+		db_index = false,
+		on_delete = Cascade
+	)]
+	pub input: ForeignKeyField<DriveIndexInput>,
+	#[field]
+	pub ordinal: i64,
+	#[field(null = true)]
+	pub start_line: Option<i64>,
+	#[field(null = true)]
+	pub end_line: Option<i64>,
+	#[field(field_type = "text", null = true)]
+	pub body: Option<String>,
+	#[field]
+	pub vector: Json<Value>,
 }

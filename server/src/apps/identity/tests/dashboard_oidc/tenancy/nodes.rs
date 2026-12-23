@@ -98,6 +98,10 @@ async fn every_way_to_create_a_tenant_leaves_one_default_node(
 	);
 	assert_eq!(d.count("SELECT count(*) FROM nodes").await, tenants);
 	assert_eq!(d.count("SELECT count(*) FROM node_names").await, tenants);
+	assert_eq!(
+		d.count("SELECT count(*) FROM tenants t JOIN node_names n ON n.tenant=t.name WHERE t.home_cell='default' AND n.cell=t.home_cell").await,
+		tenants
+	);
 	let nodes = d.nodes_of(&alice, &context, &by_person).await;
 	assert_eq!(nodes.len(), 1, "{nodes:?}");
 	assert_eq!(nodes[0]["default"], true);
@@ -291,10 +295,21 @@ async fn a_tenant_cannot_reach_another_tenants_nodes(
 
 impl Deployment {
 	async fn thread_on(&self, person: &Person, context: &str, node: Option<&str>) -> (u16, Value) {
-		let mut body = json!({"title":"Work"});
-		if let Some(node) = node {
-			body["node"] = json!(node);
-		}
+		let default_node;
+		let node = match node {
+			Some(node) => node,
+			None => {
+				let tenant = context.split(':').nth(1).unwrap();
+				default_node = common::default_node(&self.federation.store, tenant)
+					.await
+					.node;
+				default_node.as_str()
+			}
+		};
+		let body = json!({
+			"title":"Work","request":"Keep the work on this Node",
+			"target_kind":"node","target":{"id":node,"version":"1"}
+		});
 		self.as_person(person, "POST", "/api/threads", Some(context), body)
 			.await
 	}
@@ -714,6 +729,8 @@ async fn node_lifecycle_releases_capacity_and_keeps_each_deletion_history(
 		.await;
 	assert_eq!(status, 200, "{requested}");
 	assert_eq!(requested["state"], "deleting");
+	assert_eq!(requested["deletion"]["id"], deleted_again["deletion"]["id"]);
+	assert_eq!(requested["deletion"]["purge_step"], "capability_objects");
 	assert_eq!(
 		requested["deletion"]["purge_after"],
 		deleted_again["deletion"]["purge_after"]
@@ -981,5 +998,95 @@ async fn node_lifecycle_browser_administrator_only_purges_and_requires_current_g
 		"a disabled grant cannot retain browser purge authority: {body}"
 	);
 	assert_eq!(d.count(&history).await, 1);
+	d.finish().await;
+}
+
+/// A Deployment Administrator's grant can end after the request was admitted.
+/// Each write checks it again in its own transaction, which waits for the
+/// revocation and then refuses.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_grant_that_ends_during_a_request_refuses_the_write(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let d = Deployment::new(runtime, open_rules()).await;
+	let alice = d.person("alice").await;
+	let (tenant, _) = d.node_tenant(&alice, "Revoked during a request").await;
+	d.host_token().await;
+	let bundle = json!({
+		"tenant": tenant, "subjects": {"alice": {"kind": "user"}}, "policies": []
+	});
+	let limits = json!({"retained_bytes": 1_073_741_824, "expected_revision": 0});
+	for (method, path, body) in [
+		(
+			"PUT",
+			"/api/capacity-limits/deployment".to_owned(),
+			limits.clone(),
+		),
+		(
+			"PUT",
+			format!("/api/capacity-limits/tenants/{tenant}"),
+			limits,
+		),
+		(
+			"DELETE",
+			format!("/api/capacity-limits/tenants/{tenant}"),
+			Value::Null,
+		),
+		(
+			"POST",
+			format!("/api/authorization/{tenant}/evaluate"),
+			json!({"subject":"alice","action":"thread.read","resource":{"kind":"thread","id":"one","attributes":{}}}),
+		),
+		(
+			"POST",
+			format!("/api/authorization/{tenant}"),
+			json!({"expected_revision":1,"bundle":bundle}),
+		),
+	] {
+		let driver = d.federation.store.pool.fixture_driver();
+		let mut revocation = driver.begin().await.unwrap();
+		sqlx::query(
+			"UPDATE dashboard_deployment_administrator_grants SET enabled = false, revision = revision + 1",
+		)
+		.execute(&mut *revocation)
+		.await
+		.unwrap();
+		let request = d.as_deployment_administrator(method, &path, body);
+		tokio::pin!(request);
+		let waiting = async {
+			while d
+				.count("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'")
+				.await == 0
+			{
+				tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+			}
+		};
+		tokio::select! {
+			() = waiting => {}
+			answer = &mut request => panic!("{method} {path} did not check the grant again: {answer:?}"),
+		}
+		revocation.commit().await.unwrap();
+		let (status, body) = request.await;
+		assert_eq!(status, 403, "{method} {path}: {body}");
+		sqlx::query(
+			"UPDATE dashboard_deployment_administrator_grants SET enabled = true, revision = revision - 1",
+		)
+		.execute(driver)
+		.await
+		.unwrap();
+	}
+	assert_eq!(
+		d.count("SELECT count(*) FROM core_capacity_limits").await,
+		0,
+		"no refused change was kept"
+	);
+	assert_eq!(
+		d.count(&format!(
+			"SELECT count(*) FROM authorization_decisions WHERE tenant = '{tenant}' AND subject = 'alice' AND action = 'thread.read'"
+		))
+		.await,
+		0
+	);
 	d.finish().await;
 }

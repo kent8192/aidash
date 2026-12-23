@@ -77,11 +77,13 @@ export function ReasoningSlider({
  *  [`OpenRouterModelPicker`] instead. */
 export function TaskModelPicker({
   onNameChange,
+  required = true,
   tenant,
   entries = [],
   onChoice,
   value,
 }: {
+  required?: boolean;
   onNameChange?: (name: string) => void;
   /** Only a Tenant Administrator can read the level; others see no refusals. */
   tenant?: string;
@@ -229,7 +231,7 @@ export function TaskModelPicker({
             }
             placeholder={t("modelSearch")}
             autoComplete="off"
-            required
+            required={required}
             value={
               search ||
               (choice && selectedEntry

@@ -143,50 +143,55 @@ async fn a_steps_scope_controls_access_to_its_persisted_provider_credential_pin(
 		.await
 		.unwrap();
 	let node = aidash_domain::nodes::NodeAddress::derived(store.deployment.as_str(), "acme");
-	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
-	let (sql, values) = Query::insert()
-		.into_table(Alias::new("task_executions"))
-		.columns(
-			[
-				"id",
-				"task_id",
-				"thread_id",
-				"home_node",
-				"node",
-				"agent_id",
-				"agent_version",
-				"context",
-				"tenant",
-			]
-			.map(Alias::new),
-		)
-		.from_subquery(
-			Query::select()
-				.expr(Expr::value(run))
-				.expr(Expr::value(task.id))
-				.expr(Expr::value(thread.id))
-				.expr(Expr::value(node.to_string()))
-				.expr(Expr::value(node.node.as_str()))
-				.expr(Expr::value("fixture-agent"))
-				.expr(Expr::value("1.0.0"))
-				.expr(Expr::value(serde_json::json!(
-					crate::context::Context::default()
-				)))
-				.expr(Expr::value("acme"))
-				.to_owned(),
-		)
-		.build(PostgresQueryBuilder);
+	use reinhardt::query::{Alias, Expr, Query};
 	let pin = RunProviderCredential::build()
 		.id(format!("{run}:openrouter"))
 		.run_id(run)
 		.tenant("acme")
 		.provider("openrouter")
-		.provider_credential_id(credential.id)
+		.provider_credential(credential.id)
 		.finish();
 	let mut tx = database.begin_in(&tenant).await;
-	tx.execute(&sql, reinhardt::db::orm::execution::convert_values(values))
-		.await
-		.unwrap();
+	aidash_server::database::lock_order::execute_fresh_row(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		aidash_server::database::lock_order::LockKey::Uuid(run),
+		None,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"task_id",
+						"thread_id",
+						"home_node",
+						"node",
+						"agent_id",
+						"agent_version",
+						"context",
+						"tenant",
+					]
+					.map(Alias::new),
+				)
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(run))
+						.expr(Expr::value(task.id))
+						.expr(Expr::value(thread.id))
+						.expr(Expr::value(node.to_string()))
+						.expr(Expr::value(node.node.as_str()))
+						.expr(Expr::value("fixture-agent"))
+						.expr(Expr::value("1.0.0"))
+						.expr(Expr::value(serde_json::json!(
+							crate::context::Context::default()
+						)))
+						.expr(Expr::value("acme"))
+						.to_owned(),
+				);
+		},
+	)
+	.await
+	.unwrap();
 	RunProviderCredential::objects()
 		.insert_with_executor(tx.as_mut(), &pin)
 		.await
@@ -205,15 +210,37 @@ async fn a_steps_scope_controls_access_to_its_persisted_provider_credential_pin(
 
 	// Act: use the same admitted lookup as worker inference, including its ORM
 	// query under row-level security, rather than checking only the Tenant name.
-	let result = access
-		.resolve(
-			&context,
-			Provider::Openrouter.base_url(),
-			&Source::Tenant {
-				provider: "openrouter".into(),
-			},
+	let result = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			access
+				.resolve(
+					outside,
+					&context,
+					Provider::Openrouter.base_url(),
+					&Source::Tenant {
+						provider: "openrouter".into(),
+					},
+				)
+				.await
+		},
+	))
+	.await;
+
+	let delivery_pin =
+		crate::apps::identity::repositories::provider_credentials::delivery_credential(
+			&access.store,
+			&context.tenant,
+			run,
 		)
-		.await;
+		.await
+		.ok()
+		.flatten();
+	assert_eq!(
+		delivery_pin,
+		refused
+			.is_none()
+			.then_some((credential.id, credential.revision))
+	);
 
 	// Assert: only the pin's Tenant can read the admitted key. No mutable
 	// Provider binding is needed to resolve an already admitted Run.
@@ -224,9 +251,19 @@ async fn a_steps_scope_controls_access_to_its_persisted_provider_credential_pin(
 		assert_eq!(resolved.endpoint, Provider::Openrouter.base_url());
 		assert_eq!(resolved.bearer.expose_secret(), "step-tenant-provider-key");
 	}
-	let keyless = access
-		.resolve(&context, Provider::Openrouter.base_url(), &Source::Keyless)
-		.await;
+	let keyless = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			access
+				.resolve(
+					outside,
+					&context,
+					Provider::Openrouter.base_url(),
+					&Source::Keyless,
+				)
+				.await
+		},
+	))
+	.await;
 	if context.tenant == "other" {
 		assert_eq!(keyless.unwrap_err().to_string(), "forbidden");
 	} else {

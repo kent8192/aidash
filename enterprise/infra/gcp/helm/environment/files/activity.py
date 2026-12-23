@@ -8,11 +8,14 @@ The observer and edge contract is documented in "Activity observation contract"
 in enterprise/infra/gcp/helm/environment/README.md.
 """
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
 import re
+import socket
 import ssl
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -91,19 +94,79 @@ def unavailable():
             'observation_gap': True, 'error': 'activity unavailable'}
 
 
-def main():
+def configmap():
     account = Path('/var/run/secrets/kubernetes.io/serviceaccount')
     token = (account / 'token').read_text().strip()
     namespace = (account / 'namespace').read_text().strip()
     api = f'https://{os.environ["KUBERNETES_SERVICE_HOST"]}:{os.environ["KUBERNETES_SERVICE_PORT"]}'
     url = f'{api}/api/v1/namespaces/{namespace}/configmaps/{os.environ["ACTIVITY_CONFIGMAP"]}'
     context = ssl.create_default_context(cafile=str(account / 'ca.crt'))
+    return url, token, context
+
+
+MATERIAL = Path('/run/aidash/workload')
+
+
+def runner_activity():
+    name = 'runner.' + os.environ['WORKLOAD_CELL'] + '.workload.aidash.internal'
+    context = ssl.create_default_context(cafile=str(MATERIAL / 'ca.pem'))
+    context.load_cert_chain(MATERIAL / 'tls.crt', MATERIAL / 'tls.key')
+    with socket.create_connection((os.environ['RUNNER_SERVICE'], 8949), timeout=10) as stream:
+        with context.wrap_socket(stream, server_hostname=name) as tls:
+            client = http.client.HTTPSConnection(name, context=context, timeout=10)
+            client.sock = tls
+            client.request('GET', '/v1/activity')
+            response = client.getresponse()
+            if response.status != 200:
+                raise ValueError('Runner activity unavailable')
+            return json.loads(response.read(MAX_OBSERVATION_BYTES + 1))
+
+
+def await_release(job, expiry):
+    if not job:
+        raise ValueError('missing observation Job name')
+    if re.fullmatch(r'seal-[0-9a-f]{32}', job):
+        url, token, context = configmap()
+        deadline = time.monotonic() + 480  # 300-second drain and 180 seconds for release.
+        request(url, token, method='PATCH', context=context,
+                data=json.dumps({'data': {'prepared.' + job: 'true'}}).encode())
+        while time.monotonic() < deadline:
+            data = request(url, token, context=context).get('data', {})
+            if data.get('released.' + job) == 'true' and time.monotonic() < deadline:
+                break
+            time.sleep(2)
+        else:
+            return False
+    return expiry - time.time() >= 300
+
+
+def prepare():
+    # The image installs this module alongside the Runner. Isolated mode excludes
+    # the current working directory and user site packages.
+    sys.path.insert(0, '/opt/aidash')
+    import workload_enrol
+    try:
+        config = {'host': os.environ['ISSUER_SERVICE'],
+                  'identity': {'workload': 'activity', 'cell': os.environ['WORKLOAD_CELL']}}
+        expiry = workload_enrol.enrol(config, MATERIAL, Path('/run/aidash/enrolment/token').read_text().strip(),
+                                      Path('/run/aidash/trust/ca.pem').read_bytes(), workload_enrol.new_request(MATERIAL))
+        if await_release(os.environ['OBSERVATION_JOB'], expiry):
+            workload_enrol.publish(MATERIAL / 'observe', b'released')
+    except Exception as error:
+        # A failed init still lets the collector publish the existing busy result.
+        print('activity preparation unavailable:', type(error).__name__, file=sys.stderr)
+
+
+def main():
+    url, token, context = configmap()
     previous = request(url, token, context=context)
     try:
+        if not (MATERIAL / 'observe').is_file():
+            raise ValueError('observation was not released')
         observed = (
             read_observation(Path('/snapshot/database.json')),
             request(os.environ['EDGE_ACTIVITY_ENDPOINT'] + '/activity'),
-            request(os.environ['RUNNER_ENDPOINT'] + '/v1/activity', os.environ['AIDASH_CORE_RUNNER_TOKEN']),
+            runner_activity(),
         )
     except Exception:
         observed = None
@@ -130,4 +193,4 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    prepare() if sys.argv[1:] == ['prepare'] else main()

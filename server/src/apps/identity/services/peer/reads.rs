@@ -24,30 +24,57 @@ impl Access {
 		&mut self,
 		agents: &[DiscoveredAgent],
 		same_tenant: &std::collections::BTreeSet<String>,
+		run_only: bool,
 	) -> Result<()> {
 		let Some(run) = self.read_run else {
 			return Ok(());
 		};
 		let own = self.node_reference().to_owned();
-		let local: Vec<_> = agents
+		let (ids, versions) = agents
 			.iter()
-			.filter(|agent| agent.node_id == own)
-			.map(|agent| agent.entity.clone())
-			.collect();
-		self.track_registry(&local).await?;
+			.filter(|card| card.node_id == own)
+			.map(|card| (card.entity.id.clone(), card.entity.version.clone()))
+			.unzip();
+		crate::bootstrap::run_visibility_scope(self)
+			.record_registry_reads(run, ids, versions, run_only)
+			.await?;
 		// This independent commit precedes invocation/context persistence, so a
 		// killed worker cannot retain metadata without its visibility dependency.
-		let mut tx = self.pool.begin(&self.tenancy()?).await?;
-		for agent in agents.iter().filter(|agent| agent.node_id != own) {
-			let metadata = serde_json::to_value(&agent.entity)?;
+		let remote = agents
+			.iter()
+			.filter(|agent| agent.node_id != own)
+			.map(|agent| {
+				let metadata = serde_json::to_value(&agent.entity)?;
+				Ok((
+					agent.node_id.clone(),
+					agent.entity.id.clone(),
+					agent.entity.version.clone(),
+					digest(&metadata),
+					metadata,
+					same_tenant.contains(&agent.node_id),
+				))
+			})
+			.collect::<Result<Vec<_>>>()?;
+		if remote.is_empty() {
+			return Ok(());
+		}
+		self.commit_read_membership(async |tx| {
+			for (node_id, entry_id, entry_version, digest_value, metadata, is_same_tenant) in remote
 			{
-				let query_bind_1 = run;
-				let query_bind_2 = &agent.node_id;
-				let query_bind_3 = &agent.entity.id;
-				let query_bind_4 = &agent.entity.version;
-				let query_bind_5 = digest(&metadata);
-				let query_bind_6 = metadata;
-				let query_bind_7 = same_tenant.contains(&agent.node_id);
+				let conflict = OnConflict::columns([
+					"run_id",
+					"node_id",
+					"entry_id",
+					"entry_version",
+					"digest",
+				]);
+				let conflict = if run_only {
+					conflict.do_nothing()
+				} else {
+					conflict
+						.update_columns(["run_only"])
+						.action_and_where(Expr::col(("authorization_run_remote_reads", "run_only")))
+				};
 				crate::database::native::query(
 					&Query::insert()
 						.into_table(Alias::new("authorization_run_remote_reads"))
@@ -60,58 +87,51 @@ impl Access {
 							Alias::new("metadata"),
 							Alias::new("tenant"),
 							Alias::new("same_tenant"),
+							Alias::new("run_only"),
 						])
 						.from_subquery(
 							Query::select()
 								.expr(SimpleExpr::CustomWithExpr(
 									"(?)".to_owned(),
-									vec![Expr::value(query_bind_1.to_owned()).into()],
+									vec![Expr::value(run.to_owned()).into()],
 								))
 								.expr(SimpleExpr::CustomWithExpr(
 									"(?)".to_owned(),
-									vec![Expr::value(query_bind_2.to_owned()).into()],
+									vec![Expr::value(node_id).into()],
 								))
 								.expr(SimpleExpr::CustomWithExpr(
 									"(?)".to_owned(),
-									vec![Expr::value(query_bind_3.to_owned()).into()],
+									vec![Expr::value(entry_id).into()],
 								))
 								.expr(SimpleExpr::CustomWithExpr(
 									"(?)".to_owned(),
-									vec![Expr::value(query_bind_4.to_owned()).into()],
+									vec![Expr::value(entry_version).into()],
 								))
 								.expr(SimpleExpr::CustomWithExpr(
 									"(?)".to_owned(),
-									vec![Expr::value(query_bind_5.to_owned()).into()],
+									vec![Expr::value(digest_value).into()],
 								))
 								.expr(SimpleExpr::CustomWithExpr(
 									"(?)".to_owned(),
-									vec![Expr::value(query_bind_6.to_owned()).into()],
+									vec![Expr::value(metadata).into()],
 								))
 								.expr(crate::database::scope::tenant())
 								.expr(SimpleExpr::CustomWithExpr(
 									"(?)".to_owned(),
-									vec![Expr::value(query_bind_7).into()],
+									vec![Expr::value(is_same_tenant).into()],
 								))
+								.expr(Expr::value(run_only))
 								.to_owned(),
 						)
-						.on_conflict(
-							OnConflict::columns([
-								"run_id",
-								"node_id",
-								"entry_id",
-								"entry_version",
-								"digest",
-							])
-							.do_nothing()
-							.to_owned(),
-						)
+						.on_conflict(conflict)
 						.to_string(PostgresQueryBuilder),
 				)
-				.execute(&mut *tx)
-				.await?
-			};
-		}
-		tx.commit().await?;
+				.execute(&mut **tx)
+				.await?;
+			}
+			Ok(())
+		})
+		.await?;
 		Ok(())
 	}
 

@@ -186,6 +186,19 @@ pub async fn tenant_scope(
 	scope
 }
 
+/// The Cache Salt Key a test Store needs before it can queue a Native Run.
+#[allow(dead_code)]
+pub fn cache_salt() -> aidash_integrations::inference::CacheSaltKeys {
+	aidash_integrations::inference::CacheSaltKeys::new(
+		&[aidash_integrations::inference::CacheSaltKey {
+			version: 1,
+			secret: "fixture-cache-salt-secret".into(),
+		}],
+		1,
+	)
+	.unwrap()
+}
+
 #[allow(dead_code)]
 pub async fn local_run(
 	store: &aidash_server::store::Store,
@@ -202,7 +215,7 @@ pub async fn local_run(
 		store
 			.claim(scope, task.id, task.revision, &owner, agent)
 			.await
-			.expect("the local Run is queued");
+			.expect("the local Run is queued; build the Store with `.with_cache_salt(Some(tenant_roots::cache_salt()))`");
 	}
 	store
 		.runs(scope)
@@ -266,57 +279,100 @@ pub async fn remote_run_in(
 	agent_id: &str,
 	agent_version: &str,
 ) -> aidash_server::domain::Run {
-	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
+	run_with_ids(
+		store,
+		tenant,
+		task.id,
+		task.thread_id,
+		home,
+		agent_id,
+		agent_version,
+	)
+	.await
+}
+
+#[allow(dead_code)]
+pub async fn egress_run(store: &aidash_server::store::Store, tenant: &str) -> uuid::Uuid {
+	// Local Egress fixtures have no peer admission or peer host restrictions.
+	let home = fixture_node(store.deployment.as_str(), tenant).to_string();
+	run_with_ids(
+		store,
+		tenant,
+		uuid::Uuid::new_v4(),
+		uuid::Uuid::new_v4(),
+		&home,
+		"egress-fixture",
+		"1.0.0",
+	)
+	.await
+	.id
+}
+
+async fn run_with_ids(
+	store: &aidash_server::store::Store,
+	tenant: &str,
+	task: uuid::Uuid,
+	thread: uuid::Uuid,
+	home: &str,
+	agent_id: &str,
+	agent_version: &str,
+) -> aidash_server::domain::Run {
+	use reinhardt::query::{Alias, Expr, Query};
 	tenant_root_in(store.pool.fixture_driver(), tenant).await;
 	let id = uuid::Uuid::new_v4();
-	let sql = Query::insert()
-		.into_table(Alias::new("task_executions"))
-		.columns(
-			[
-				"id",
-				"task_id",
-				"thread_id",
-				"home_node",
-				"node",
-				"agent_id",
-				"agent_version",
-				"context",
-				"tenant",
-			]
-			.map(Alias::new),
-		)
-		.from_subquery(
-			Query::select()
-				.expr(Expr::cust("$1"))
-				.expr(Expr::cust("$2"))
-				.expr(Expr::cust("$3"))
-				.expr(Expr::cust("$4"))
-				.expr(Expr::cust(
-					"(SELECT name FROM nodes WHERE tenant = $8 AND is_default)",
-				))
-				.expr(Expr::cust("$5"))
-				.expr(Expr::cust("$6"))
-				.expr(Expr::cust("$7"))
-				.expr(Expr::cust("$8"))
-				.to_owned(),
-		)
-		.to_string(PostgresQueryBuilder);
-	sqlx::query(&sql)
-		.bind(id)
-		.bind(task.id)
-		.bind(task.thread_id)
-		.bind(home)
-		.bind(agent_id)
-		.bind(agent_version)
-		.bind(serde_json::json!(aidash_server::context::Context::default()))
-		.bind(tenant)
-		.execute(store.pool.fixture_driver())
+	let mut tx = store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
-		.expect("the admitted remote Run is written");
+		.unwrap();
+	aidash_server::database::lock_order::execute_fresh_row(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		aidash_server::database::lock_order::LockKey::Uuid(id),
+		None,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"task_id",
+						"thread_id",
+						"home_node",
+						"node",
+						"agent_id",
+						"agent_version",
+						"context",
+						"tenant",
+					]
+					.map(Alias::new),
+				)
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(id))
+						.expr(Expr::value(task))
+						.expr(Expr::value(thread))
+						.expr(Expr::value(home))
+						.expr(Expr::cust(format!(
+							"(SELECT name FROM nodes WHERE tenant = '{}' AND is_default)",
+							tenant.replace('\'', "''")
+						)))
+						.expr(Expr::value(agent_id))
+						.expr(Expr::value(agent_version))
+						.expr(Expr::value(serde_json::json!(
+							aidash_server::context::Context::default()
+						)))
+						.expr(Expr::value(tenant))
+						.to_owned(),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	store
 		.run(&aidash_application::tenancy::TEST_FIXTURE, id)
 		.await
-		.expect("the remote Run is readable")
+		.expect("the fixture Run is readable")
 }
 
 #[allow(dead_code)]
@@ -438,17 +494,21 @@ pub async fn approve_agent_on(
 		if current.as_ref().is_some_and(|binding| binding.enabled) {
 			continue;
 		}
-		authorization
-			.set_catalog(
-				tenant,
-				&node.node,
-				&reference,
-				current.map_or(0, |binding| binding.revision),
-				true,
-				"deployment_administrator",
-			)
-			.await
-			.expect("the definition is approved");
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			authorization
+				.set_catalog(
+					outside,
+					tenant,
+					&node.node,
+					&reference,
+					current.map_or(0, |binding| binding.revision),
+					true,
+					"deployment_administrator",
+				)
+				.await
+		}))
+		.await
+		.expect("the definition is approved");
 	}
 }
 

@@ -4,6 +4,8 @@
 mod endpoint_fixtures;
 #[path = "../../execution/tests/support/native_database.rs"]
 mod native_database;
+#[path = "../../execution/tests/support/process_authority.rs"]
+mod process_authority;
 use aidash_application::tenancy::{TEST_FIXTURE, TenancyScope};
 use aidash_application::{
 	Result,
@@ -60,8 +62,10 @@ impl Store for FakeStore {
 	}
 	async fn create(&self, _tenant: &str, id: Uuid) -> Result<()> {
 		if self.fail_create {
-			return Err(aidash_application::Error::External(
-				"Secret Store unavailable".into(),
+			return Err(aidash_application::Error::upstream(
+				aidash_application::upstream::Service::SecretStore,
+				"create secret",
+				"Secret Store unavailable",
 			));
 		}
 		self.secrets
@@ -533,17 +537,21 @@ async fn lifecycle_api_uses_live_tenant_policy_and_never_persists_or_returns_key
 	.await
 	.unwrap();
 	let created = serde_json::to_value(
-		management
-			.complete_authorization(
-				alpha_actor.clone(),
-				"alpha".into(),
-				Provider::Openrouter,
-				Target::Connect { id: Uuid::now_v7() },
-				canary,
-				&"verifier".into(),
-			)
-			.await
-			.unwrap(),
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			management
+				.complete_authorization(
+					outside,
+					alpha_actor.clone(),
+					"alpha".into(),
+					Provider::Openrouter,
+					Target::Connect { id: Uuid::now_v7() },
+					canary,
+					&"verifier".into(),
+				)
+				.await
+		}))
+		.await
+		.unwrap(),
 	)
 	.unwrap();
 	assert!(!created.to_string().contains(canary));
@@ -623,31 +631,39 @@ async fn lifecycle_api_uses_live_tenant_policy_and_never_persists_or_returns_key
 	assert_eq!(disclosed["id"], id);
 	assert!(!disclosed.to_string().contains(canary));
 	let second = serde_json::to_value(
-		management
-			.complete_authorization(
-				alpha_actor.clone(),
-				"alpha".into(),
-				Provider::Openrouter,
-				Target::Connect { id: Uuid::now_v7() },
-				canary,
-				&"verifier".into(),
-			)
-			.await
-			.unwrap(),
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			management
+				.complete_authorization(
+					outside,
+					alpha_actor.clone(),
+					"alpha".into(),
+					Provider::Openrouter,
+					Target::Connect { id: Uuid::now_v7() },
+					canary,
+					&"verifier".into(),
+				)
+				.await
+		}))
+		.await
+		.unwrap(),
 	)
 	.unwrap();
 	assert!(!second.to_string().contains(canary));
 	assert!(matches!(
-		management
-			.complete_authorization(
-				alpha_actor.clone(),
-				"alpha".into(),
-				Provider::Openrouter,
-				Target::Connect { id: Uuid::now_v7() },
-				canary,
-				&"verifier".into(),
-			)
-			.await,
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			management
+				.complete_authorization(
+					outside,
+					alpha_actor.clone(),
+					"alpha".into(),
+					Provider::Openrouter,
+					Target::Connect { id: Uuid::now_v7() },
+					canary,
+					&"verifier".into(),
+				)
+				.await
+		}),)
+		.await,
 		Err(AuthorizationFailure {
 			error: aidash_server::Error::Conflict(_),
 			key_settings_url: None,
@@ -701,7 +717,7 @@ async fn lifecycle_api_uses_live_tenant_policy_and_never_persists_or_returns_key
 	] {
 		let response = reqwest::Client::new()
 			.request(method.parse().unwrap(), format!("{}{path}", f.server.url))
-			.bearer_auth(&f.runtime.config.api_token)
+			.bearer_auth(&endpoint_fixtures::administrator_token(&f.runtime.store.pool).await)
 			.json(&body)
 			.send()
 			.await
@@ -743,20 +759,24 @@ async fn lifecycle_api_uses_live_tenant_policy_and_never_persists_or_returns_key
 		.unwrap();
 	assert_eq!(response.status_code(), 409);
 	let rotated = serde_json::to_value(
-		management
-			.complete_authorization(
-				alpha_actor.clone(),
-				"alpha".into(),
-				Provider::Openrouter,
-				Target::Reconnect {
-					id: Uuid::parse_str(id).unwrap(),
-					expected_revision: revision,
-				},
-				canary,
-				&"verifier".into(),
-			)
-			.await
-			.unwrap(),
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			management
+				.complete_authorization(
+					outside,
+					alpha_actor.clone(),
+					"alpha".into(),
+					Provider::Openrouter,
+					Target::Reconnect {
+						id: Uuid::parse_str(id).unwrap(),
+						expected_revision: revision,
+					},
+					canary,
+					&"verifier".into(),
+				)
+				.await
+		}))
+		.await
+		.unwrap(),
 	)
 	.unwrap();
 	assert!(!rotated.to_string().contains(canary));
@@ -922,6 +942,219 @@ async fn lifecycle_api_uses_live_tenant_policy_and_never_persists_or_returns_key
 	assert!(!database.contains("authenticated Deployment Administrator authority"));
 }
 
+/// Drive search embeds with the Tenant Embedding Model whatever the Agent's own
+/// model uses, so admission pins that provider when the Tenant binds it, and
+/// the pending model's provider during an Embedding Switch (#1476).
+#[rstest]
+#[tokio::test]
+async fn tenant_embedding_provider_is_pinned_optionally_for_environment_model_admission(
+	#[future] endpoint: EndpointFixture,
+) {
+	use aidash_server::apps::identity::models::provider_credentials::RunProviderCredential as Pin;
+	use reinhardt::db::orm::Model;
+	use reinhardt::query::OnConflict;
+	let mut f = endpoint.await;
+	authorize_tenant(&f, "beta").await;
+	let service = Arc::new(Service {
+		repository: Arc::new(NativeRepository {
+			pool: f.runtime.store.control_pool.clone(),
+			node: f.runtime.store.deployment.to_string(),
+		}),
+		store: Arc::new(FakeStore::default()),
+		validator: Arc::new(Validator),
+		exchange: Arc::new(CodeIsKey),
+		fingerprint_key: "test-fingerprint-key-that-is-at-least-32-bytes".into(),
+		max_per_tenant: 20,
+		supplied_keys: false,
+	});
+	f.runtime.store.provider_credentials = Some(service.clone());
+	f.runtime.registry = f.runtime.registry.clone().with_provider_credentials(true);
+	let beta = aidash_domain::tenancy::TenantName::new("beta").unwrap();
+	for (kind, id, config) in [
+		(
+			"model",
+			"environment-agent-fixture-model",
+			json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}),
+		),
+		(
+			"agent",
+			"environment-agent",
+			json!({"model":{"id":"environment-agent-fixture-model","version":"1.0.0"},"instructions":"Embedding admission fixture","bindings":[],"remove_default":["file_search","file_read","drive_search"]}),
+		),
+		(
+			"embedding",
+			"local-embedding",
+			json!({"provider":"openai_compatible","endpoint":"http://127.0.0.1:1/v1","model":"fixture","model_version":"1","dimensions":3}),
+		),
+		(
+			"embedding",
+			"openrouter-embedding",
+			json!({"provider":"openrouter","endpoint":"https://openrouter.ai/api/v1","provider_credential":"openrouter","model":"fixture","model_version":"1","dimensions":3}),
+		),
+	] {
+		f.runtime.registry.register(&beta, serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Embedding admission fixture"},"config":config})).unwrap()).await.unwrap();
+	}
+	f.context.set_singleton(f.runtime.clone());
+	for id in ["environment-agent-fixture-model", "environment-agent"] {
+		endpoint_fixtures::approve(&f, "beta", id, "1.0.0").await;
+	}
+	let token = endpoint_fixtures::issued_credential(&f.runtime.store, "beta", "actor").await;
+	let actor = reinhardt::test::fixtures::api_client_from_url(&f.server.url);
+	actor
+		.set_header(
+			"Authorization",
+			&format!("Bearer {}", token["token"].as_str().unwrap()),
+		)
+		.await
+		.unwrap();
+	let thread = f
+		.runtime
+		.store
+		.create_thread(
+			&aidash_application::tenancy::TenancyScope::tenant("beta").unwrap(),
+			"actor",
+			"Drive search pins",
+		)
+		.await
+		.unwrap();
+	let local = json!({"id":"local-embedding","version":"1.0.0"});
+	let remote = json!({"id":"openrouter-embedding","version":"1.0.0"});
+	let select = async |active: &Value, pending: Option<&Value>| {
+		let (sql, values) = Query::insert()
+			.into_table(Alias::new("tenant_embedding_settings"))
+			.columns(["tenant", "active", "pending", "revision", "next_attempt"].map(Alias::new))
+			.values_panic([
+				Expr::value("beta"),
+				Expr::value(active.clone()),
+				Expr::value(pending.cloned()),
+				Expr::value(1_i64),
+				Expr::value(chrono::Utc::now()),
+			])
+			.on_conflict(
+				OnConflict::column(Alias::new("tenant"))
+					.update_columns(
+						["active", "pending", "revision", "next_attempt"].map(Alias::new),
+					)
+					.to_owned(),
+			)
+			.build(PostgresQueryBuilder);
+		let mut tx = f.database.begin_fixture().await;
+		tx.execute(&sql, convert_values(values)).await.unwrap();
+		tx.commit().await.unwrap();
+	};
+	let claim = async || {
+		let task = f
+			.runtime
+			.store
+			.create_task(
+				&TEST_FIXTURE,
+				thread.id,
+				&aidash_domain::NewTask {
+					task_model: None,
+					title: "Drive search pins".into(),
+					description: "Env model, Tenant embedding".into(),
+					goal: None,
+					requirements: json!({}),
+					dependencies: vec![],
+					parent_id: None,
+				},
+				"actor",
+				None,
+			)
+			.await
+			.unwrap();
+		let claim =
+			json!({"revision":task.revision,"agent":{"id":"environment-agent","version":"1.0.0"}});
+		let response = actor
+			.post(&format!("/api/tasks/{}/claim", task.id), &claim, "json")
+			.await
+			.unwrap();
+		(task.id, response)
+	};
+	let admit = async || {
+		let (task_id, response) = claim().await;
+		assert_json(response, 200);
+		let run = f
+			.runtime
+			.store
+			.runs(&TEST_FIXTURE)
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|run| run.task_id == task_id)
+			.unwrap();
+		let mut tx = f.database.begin_fixture().await;
+		let pins = Pin::objects()
+			.filter(Pin::field_run_id().eq(run.id))
+			.all_with_executor(tx.as_mut())
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		pins.into_iter().map(|pin| pin.provider).collect::<Vec<_>>()
+	};
+	// Switch to a Provider Credential model in progress, nothing bound: the
+	// Run is still admitted, and holds no pin.
+	select(&local, Some(&remote)).await;
+	assert!(admit().await.is_empty());
+	let credential = service
+		.create(
+			"beta",
+			Uuid::now_v7(),
+			Provider::Openrouter,
+			"beta-embedding-provider-key-5678".into(),
+			"actor",
+		)
+		.await
+		.unwrap()
+		.provider_credential;
+	service
+		.bind("beta", Provider::Openrouter, credential.id, 0, "actor")
+		.await
+		.unwrap();
+	// The pending model's provider is pinned so a promotion mid-Run keeps search.
+	assert_eq!(admit().await, ["openrouter"]);
+	// An active keyless model needs no pin.
+	select(&local, None).await;
+	assert!(admit().await.is_empty());
+	// The active Provider Credential model is pinned.
+	select(&remote, None).await;
+	assert_eq!(admit().await, ["openrouter"]);
+
+	// Revocation leaves the binding in place. Neither Drive pin is mandatory.
+	service
+		.revoke("beta", credential.id, credential.revision, "actor")
+		.await
+		.unwrap();
+	assert!(admit().await.is_empty());
+	select(&local, Some(&remote)).await;
+	assert!(admit().await.is_empty());
+
+	// The same provider is mandatory for an explicit Thread index.
+	require_thread_embedding(&f, thread.id).await;
+	let (_, response) = claim().await;
+	let rejected = assert_json(response, 400);
+	assert!(rejected.to_string().contains("not active"), "{rejected}");
+}
+
+async fn require_thread_embedding(f: &EndpointFixture, thread_id: Uuid) {
+	use aidash_server::apps::knowledge::models::SemanticIndexe;
+	use reinhardt::db::orm::{Json, Model};
+	let mut tx = f.database.begin_fixture().await;
+	let index = SemanticIndexe::build()
+		.thread_id(thread_id).tenant("beta").revision(1)
+		.spec(Json(json!({
+			"embedding":{"provider":"openrouter","endpoint":"https://openrouter.ai/api/v1","provider_credential":"openrouter","model":"fixture","model_version":"1","dimensions":3},
+			"vector":{"provider":"postgres","endpoint":"local","credential_env":null},
+			"enabled":true,"auto_context":true,"max_sources":64,"max_results":10,"max_result_tokens":4096,"max_input_bytes":8192
+		})))
+		.collection("thread-embedding-fixture").finish();
+	SemanticIndexe::objects()
+		.insert_with_executor(tx.as_mut(), &index)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+}
+
 #[rstest]
 #[tokio::test]
 async fn thread_embedding_credential_is_pinned_with_environment_model_admission(
@@ -929,8 +1162,7 @@ async fn thread_embedding_credential_is_pinned_with_environment_model_admission(
 ) {
 	use aidash_application::provider_access::{Context, ProviderAccess, Source};
 	use aidash_server::apps::identity::models::provider_credentials::RunProviderCredential as Pin;
-	use aidash_server::apps::knowledge::models::SemanticIndexe;
-	use reinhardt::db::orm::{Json, Model};
+	use reinhardt::db::orm::Model;
 	let mut f = endpoint.await;
 	authorize_tenant(&f, "beta").await;
 	let service = Arc::new(Service {
@@ -985,20 +1217,7 @@ async fn thread_embedding_credential_is_pinned_with_environment_model_admission(
 		)
 		.await
 		.unwrap();
-	let mut tx = f.database.begin_fixture().await;
-	let index = SemanticIndexe::build()
-		.thread_id(thread.id).tenant("beta").revision(1)
-		.spec(Json(json!({
-			"embedding":{"provider":"openrouter","endpoint":"https://openrouter.ai/api/v1","provider_credential":"openrouter","model":"fixture","model_version":"1","dimensions":3},
-			"vector":{"provider":"postgres","endpoint":"local","credential_env":null},
-			"enabled":true,"auto_context":true,"max_sources":64,"max_results":10,"max_result_tokens":4096,"max_input_bytes":8192
-		})))
-		.collection("thread-embedding-fixture").finish();
-	SemanticIndexe::objects()
-		.insert_with_executor(tx.as_mut(), &index)
-		.await
-		.unwrap();
-	tx.commit().await.unwrap();
+	require_thread_embedding(&f, thread.id).await;
 	let task = f
 		.runtime
 		.store
@@ -1092,36 +1311,48 @@ async fn thread_embedding_credential_is_pinned_with_environment_model_admission(
 	// Resolution reaches the deliberately unbound broker, proving it found the
 	// admitted embedding pin rather than failing at the Env-only Agent closure.
 	assert!(
-		access
-			.resolve(&context, Provider::Openrouter.base_url(), &source)
-			.await
-			.unwrap_err()
-			.to_string()
-			.contains("credential broker not configured")
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access
+				.resolve(outside, &context, Provider::Openrouter.base_url(), &source)
+				.await
+		))
+		.await
+		.unwrap_err()
+		.to_string()
+		.contains("credential broker not configured")
 	);
 	service
 		.bind("beta", Provider::Openrouter, None, 1, "actor")
 		.await
 		.unwrap();
 	assert!(
-		access
-			.resolve(&context, Provider::Openrouter.base_url(), &source)
-			.await
-			.unwrap_err()
-			.to_string()
-			.contains("credential broker not configured")
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access
+				.resolve(outside, &context, Provider::Openrouter.base_url(), &source)
+				.await
+		))
+		.await
+		.unwrap_err()
+		.to_string()
+		.contains("credential broker not configured")
 	);
 	service
 		.revoke("beta", credential.id, credential.revision, "actor")
 		.await
 		.unwrap();
 	assert!(
-		access
-			.resolve(&context, Provider::Openrouter.base_url(), &source)
-			.await
-			.unwrap_err()
-			.to_string()
-			.contains("not active")
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access
+				.resolve(outside, &context, Provider::Openrouter.base_url(), &source)
+				.await
+		))
+		.await
+		.unwrap_err()
+		.to_string()
+		.contains("not active")
 	);
 }
 
@@ -1373,41 +1604,111 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 		observation: None,
 	};
 	assert!(
-		access
-			.resolve(&maintenance, Provider::Openrouter.base_url(), &source)
-			.await
-			.unwrap_err()
-			.to_string()
-			.contains("maintenance purpose")
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access
+				.resolve(
+					outside,
+					&maintenance,
+					Provider::Openrouter.base_url(),
+					&source
+				)
+				.await
+		))
+		.await
+		.unwrap_err()
+		.to_string()
+		.contains("maintenance purpose")
 	);
 	maintenance.maintenance =
 		Some(aidash_application::provider_access::MaintenancePurpose::MemoryIndexing);
+	// Another Tenant's ID differs from this Tenant's binding and is refused.
+	assert!(matches!(
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access
+				.resolve(
+					outside,
+					&maintenance,
+					Provider::Openrouter.base_url(),
+					&source
+				)
+				.await
+		))
+		.await
+		.unwrap_err(),
+		aidash_application::Error::Forbidden
+	));
+	// This Tenant's own pin reaches the credential broker.
+	maintenance.provider_credential_id = Some(b.id);
+	let error =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				access
+					.resolve(
+						outside,
+						&maintenance,
+						Provider::Openrouter.base_url(),
+						&source,
+					)
+					.await
+			},
+		))
+		.await
+		.unwrap_err()
+		.to_string();
 	assert!(
-		access
-			.resolve(&maintenance, Provider::Openrouter.base_url(), &source)
-			.await
-			.unwrap_err()
-			.to_string()
-			.contains("credential broker not configured")
+		error.contains("credential broker not configured"),
+		"{error}"
+	);
+	// Without a pin, maintenance follows the Tenant's current binding.
+	maintenance.provider_credential_id = None;
+	assert!(
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access
+				.resolve(
+					outside,
+					&maintenance,
+					Provider::Openrouter.base_url(),
+					&source
+				)
+				.await
+		))
+		.await
+		.unwrap_err()
+		.to_string()
+		.contains("credential broker not configured")
 	);
 	assert!(
-		access
-			.resolve(&context, Provider::Openrouter.base_url(), &source)
-			.await
-			.unwrap_err()
-			.to_string()
-			.contains("credential broker not configured")
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access
+				.resolve(outside, &context, Provider::Openrouter.base_url(), &source)
+				.await
+		))
+		.await
+		.unwrap_err()
+		.to_string()
+		.contains("credential broker not configured")
 	);
+	let mut unconfigured = AdmittedAccess {
+		store: f.runtime.store.clone(),
+	};
+	unconfigured.store.provider_credentials = None;
+	assert!(matches!(
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(|_| {}, async |outside| unconfigured.check(outside, &context, Provider::Openrouter.base_url(), &source).await)).await,
+		Err(aidash_application::Error::Invalid(message)) if message == "Secret Store is not configured"
+	));
 	context.tenant = "alpha".into();
-	// Row-level policies hide `beta`'s pin from `alpha`, which finds none.
-	assert!(
-		access
-			.resolve(&context, Provider::Openrouter.base_url(), &source)
-			.await
-			.unwrap_err()
-			.to_string()
-			.contains("Run has no admitted Provider Credential pin")
-	);
+	// Row-level policies hide beta's pin from alpha, even without a Secret Store.
+	for resolver in [&access, &unconfigured] {
+		assert!(matches!(
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(|_| {}, async |outside| resolver.resolve(outside, &context, Provider::Openrouter.base_url(), &source).await)).await,
+			Err(aidash_application::Error::ProviderUnbound { provider }) if provider == "openrouter"
+		));
+	}
 	context.tenant = "beta".into();
 	let rotated = service
 		.rotate(
@@ -1421,12 +1722,16 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 		.unwrap()
 		.provider_credential;
 	assert!(
-		access
-			.resolve(&context, Provider::Openrouter.base_url(), &source)
-			.await
-			.unwrap_err()
-			.to_string()
-			.contains("credential broker not configured")
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access
+				.resolve(outside, &context, Provider::Openrouter.base_url(), &source)
+				.await
+		))
+		.await
+		.unwrap_err()
+		.to_string()
+		.contains("credential broker not configured")
 	);
 	let replacement = service
 		.create(
@@ -1474,6 +1779,7 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 	impl aidash_application::provider_access::TokenIssuer for Issuer {
 		async fn mint(
 			&self,
+			_outside: &mut aidash_application::OutsideTx,
 			context: &Context,
 			row: &aidash_domain::provider_credentials::ProviderCredential,
 		) -> Result<aidash_application::provider_access::Access> {
@@ -1498,29 +1804,42 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 		provider_tools: vec![],
 		model: "test/model".into(),
 		operations: vec![aidash_application::provider_access::Operation::Chat],
-		max_output_tokens: 1024,
+		max_output_tokens: None,
 		cache_breakpoints: false,
 		call: None,
 		hosts: vec![],
 	});
 	assert_eq!(
-		enabled
-			.resolve(&scoped, Provider::Openrouter.base_url(), &source)
-			.await
-			.unwrap()
-			.endpoint,
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				enabled
+					.resolve(outside, &scoped, Provider::Openrouter.base_url(), &source)
+					.await
+			},
+		))
+		.await
+		.unwrap()
+		.endpoint,
 		"https://broker.test/api/v1"
 	);
 	let mut scoped_maintenance = maintenance.clone();
 	scoped_maintenance.inference = scoped.inference.clone();
-	enabled
-		.resolve(
-			&scoped_maintenance,
-			Provider::Openrouter.base_url(),
-			&source,
-		)
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			enabled
+				.resolve(
+					outside,
+					&scoped_maintenance,
+					Provider::Openrouter.base_url(),
+					&source,
+				)
+				.await
+		},
+	))
+	.await
+	.unwrap();
 	let mut metadata = service.repository.begin("beta").await.unwrap();
 	let current = metadata.get(b.id).await.unwrap();
 	let current_pin = current.require_active().unwrap().to_owned();
@@ -1545,20 +1864,33 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 		.unwrap();
 	// Maintenance sees the current replacement, while the Run retains revoked B.
 	assert!(
-		access
-			.resolve(&maintenance, Provider::Openrouter.base_url(), &source)
-			.await
-			.unwrap_err()
-			.to_string()
-			.contains("credential broker not configured")
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access
+				.resolve(
+					outside,
+					&maintenance,
+					Provider::Openrouter.base_url(),
+					&source
+				)
+				.await
+		))
+		.await
+		.unwrap_err()
+		.to_string()
+		.contains("credential broker not configured")
 	);
 	assert!(
-		access
-			.resolve(&context, Provider::Openrouter.base_url(), &source)
-			.await
-			.unwrap_err()
-			.to_string()
-			.contains("not active")
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access
+				.resolve(outside, &context, Provider::Openrouter.base_url(), &source)
+				.await
+		))
+		.await
+		.unwrap_err()
+		.to_string()
+		.contains("not active")
 	);
 	let mut tx = f
 		.database
@@ -1815,12 +2147,16 @@ async fn postgres_store_service_lifecycle_resolves_pins_and_never_leaks_canary(
 		provider: "openrouter".into(),
 	};
 	assert_eq!(
-		access
-			.resolve(&context, Provider::Openrouter.base_url(), &source)
-			.await
-			.unwrap()
-			.bearer
-			.expose_secret(),
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access
+				.resolve(outside, &context, Provider::Openrouter.base_url(), &source)
+				.await
+		))
+		.await
+		.unwrap()
+		.bearer
+		.expose_secret(),
 		canary
 	);
 	assert!(store.read("beta", &resource, &old).await.is_err());
@@ -1854,22 +2190,30 @@ async fn postgres_store_service_lifecycle_resolves_pins_and_never_leaks_canary(
 	assert_eq!(store.versions("alpha", &resource).await.unwrap(), versions);
 	assert!(store.read("alpha", &resource, &old).await.is_err());
 	assert_eq!(
-		access
-			.resolve(&context, Provider::Openrouter.base_url(), &source)
-			.await
-			.unwrap()
-			.bearer
-			.expose_secret(),
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access
+				.resolve(outside, &context, Provider::Openrouter.base_url(), &source)
+				.await
+		))
+		.await
+		.unwrap()
+		.bearer
+		.expose_secret(),
 		"replacement-provider-key-157"
 	);
 	// Scan all persisted rows while ciphertext exists, not only after deletion.
 	let mut persisted = all_database_text(&f).await;
 	service.revoke("alpha", row.id, 3, "actor").await.unwrap();
 	assert!(
-		access
-			.resolve(&context, Provider::Openrouter.base_url(), &source)
-			.await
-			.is_err()
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access
+				.resolve(outside, &context, Provider::Openrouter.base_url(), &source)
+				.await
+		))
+		.await
+		.is_err()
 	);
 	assert!(
 		store
@@ -1885,14 +2229,15 @@ async fn postgres_store_service_lifecycle_resolves_pins_and_never_leaks_canary(
 	use aidash_server::apps::identity::models::secret_store::{Resource, Version};
 	use reinhardt::db::orm::Model;
 	let mut tx = f.database.begin_fixture().await;
-	assert!(
-		Resource::objects()
-			.all()
-			.all_with_executor(tx.as_mut())
-			.await
-			.unwrap()
-			.is_empty()
-	);
+	// Only the name of the deleted resource stays, so nothing can reuse it.
+	let resources = Resource::objects()
+		.all()
+		.all_with_executor(tx.as_mut())
+		.await
+		.unwrap();
+	assert_eq!(resources.len(), 1);
+	assert_eq!(resources[0].resource, resource);
+	assert!(resources[0].retired_at.is_some());
 	assert!(
 		Version::objects()
 			.all()
@@ -1912,6 +2257,137 @@ async fn postgres_store_service_lifecycle_resolves_pins_and_never_leaks_canary(
 	] {
 		assert!(!persisted.contains(&value), "canary leaked");
 	}
+}
+
+/// A cleanup or a change that lost its claim reaches the Store after the next
+/// owner. It can neither delete what that owner wrote nor bring back a secret
+/// that owner deleted.
+/// A deadline over a model call must not drop the transaction that reads the
+/// credential (ADR 0234).
+#[rstest]
+#[tokio::test]
+async fn a_deadline_waits_for_the_credential_read_and_keeps_its_owner(
+	#[future] endpoint: EndpointFixture,
+) {
+	use aidash_application::{
+		OutsideTx,
+		provider_access::{Context, KeylessAccess, ProviderAccess, Source, TenantAccess},
+	};
+	use std::time::Duration;
+	let f = endpoint.await;
+	let store = postgres_store(&f, &"44".repeat(32), vec![]).await;
+	let access = TenantAccess {
+		keyless: KeylessAccess::default(),
+		repository: Arc::new(NativeRepository {
+			pool: f.runtime.store.control_pool.clone(),
+			node: f.runtime.store.deployment.to_string(),
+		}),
+		reader: Some(store),
+		issuer: None,
+	};
+	// The Tenant has no such credential, which a finished read reports.
+	let context = Context {
+		tenant: "alpha".into(),
+		run: Some(Uuid::now_v7()),
+		provider_credential_id: Some(Uuid::now_v7()),
+		..Default::default()
+	};
+	let source = Source::Tenant {
+		provider: "openrouter".into(),
+	};
+	let mut writer = f.runtime.store.pool.fixture_driver().begin().await.unwrap();
+	sqlx::query(
+		&Query::select()
+			.expr(Expr::cust(
+				"pg_advisory_xact_lock(hashtextextended('alpha', 71003236))",
+			))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *writer)
+	.await
+	.unwrap();
+	let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+	let release = {
+		let released = released.clone();
+		tokio::spawn(async move {
+			tokio::time::sleep(Duration::from_millis(600)).await;
+			released.store(true, std::sync::atomic::Ordering::SeqCst);
+			writer.rollback().await.unwrap();
+		})
+	};
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			let endpoint = Provider::Openrouter.base_url();
+			let _ended = outside
+				.deadline(Duration::from_millis(100))
+				.run(access.check(outside, &context, endpoint, &source))
+				.await;
+			assert!(
+				released.load(std::sync::atomic::Ordering::SeqCst),
+				"the deadline dropped an open transaction"
+			);
+			assert!(outside.is_usable());
+			let next = access.check(outside, &context, endpoint, &source).await;
+			assert!(
+				matches!(next, Err(aidash_application::Error::NotFound(_))),
+				"{next:?}"
+			);
+		},
+	))
+	.await;
+	release.await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn postgres_store_refuses_the_late_calls_of_an_expired_owner(
+	#[future] endpoint: EndpointFixture,
+) {
+	use aidash_application::Error;
+	use aidash_application::provider_access::KeyMaterialReader;
+	let f = endpoint.await;
+	let store = postgres_store(&f, &"33".repeat(32), vec![]).await;
+	let id = Uuid::now_v7();
+	let resource = store.plan_resource(id);
+	store.create_plan("alpha", id).await.unwrap();
+	let old = store
+		.add_version("alpha", &resource, &"first-owner-key".into())
+		.await
+		.unwrap();
+	// The expired owner destroyed what it had listed; then it was reconnected.
+	store.destroy("alpha", &old).await.unwrap();
+	let new = store
+		.add_version("alpha", &resource, &"second-owner-key".into())
+		.await
+		.unwrap();
+	let late = store.delete_emptied("alpha", &resource).await;
+	assert!(matches!(late, Err(Error::Conflict(_))), "{late:?}");
+	let kept = store.read("alpha", &resource, &new).await.unwrap();
+	assert_eq!(kept.expose_secret(), "second-owner-key");
+
+	let id = Uuid::now_v7();
+	let client = store.oauth_client_resource(id);
+	store.create_oauth_client("alpha", id).await.unwrap();
+	// An interrupted write continues with the resource it created.
+	store.create_oauth_client("alpha", id).await.unwrap();
+	store.delete("alpha", &client).await.unwrap();
+	let late = store.create_oauth_client("alpha", id).await;
+	assert!(matches!(late, Err(Error::Conflict(_))), "{late:?}");
+	let late = store
+		.add_version("alpha", &client, &"late-client-secret".into())
+		.await;
+	assert!(matches!(late, Err(Error::Conflict(_))), "{late:?}");
+	assert!(store.versions("alpha", &client).await.unwrap().is_empty());
+
+	// A deletion that comes before the create it raced with also wins.
+	let id = Uuid::now_v7();
+	store
+		.delete("alpha", &store.oauth_client_resource(id))
+		.await
+		.unwrap();
+	let late = store.create_oauth_client("alpha", id).await;
+	assert!(matches!(late, Err(Error::Conflict(_))), "{late:?}");
 }
 
 #[rstest]
@@ -1940,12 +2416,12 @@ async fn postgres_store_reports_database_outages_as_retryable_and_rejections_as_
 			"{error:?}"
 		);
 	}
-	// Semantic indexing retries External failures; a database outage must not
+	// Semantic indexing retries outside failures; a database outage must not
 	// permanently fail indexing or execution work.
 	f.runtime.store.control_pool.close().await;
 	let error = store.read("alpha", &resource, &version).await.unwrap_err();
 	assert!(
-		matches!(error, aidash_application::Error::External(_)),
+		matches!(error, aidash_application::Error::Upstream(_)),
 		"{error:?}"
 	);
 }
@@ -2462,6 +2938,11 @@ async fn manage_migrate_does_not_load_configured_store_keys(#[future] database: 
 		std::fs::write(
 			dir.path().join("base.toml"),
 			r#"
+[core]
+secret_key = "migration-fixture-secret-key-not-for-production"
+[deployment]
+id = "aidash://migration-fixture"
+endpoint = "http://127.0.0.1:1"
 [provider_credentials]
 fingerprint_key = { env = "AIDASH_PROVIDER_MISSING_FINGERPRINT_157" }
 [provider_credentials.store]
@@ -2476,6 +2957,7 @@ master_key = { file = "/definitely-missing/aidash157-master-key" }
 			.env("DATABASE_URL", &f.owner_url)
 			.env("REINHARDT_SETTINGS_DIR", dir.path())
 			.env("REINHARDT_ENV", "local")
+			.envs(process_authority::environment(&f.owner_url, dir.path()))
 			.env_remove("AIDASH_PROVIDER_MISSING_FINGERPRINT_157");
 		let output = case.output("manage migrate", &mut command).await;
 		assert!(
@@ -2503,7 +2985,6 @@ secret_key = "recovery-fixture-secret-key-not-for-production-at-least-50-bytes-1
 [deployment]
 id = "{}"
 endpoint = "http://127.0.0.1:8080"
-api_token = "recovery-fixture-token-at-least-16"
 [provider_credentials]
 fingerprint_key = {{ file = {:?} }}
 [provider_credentials.store]
@@ -3238,32 +3719,42 @@ async fn subject_mutations_return_committed_results_when_decision_audit_fails(
 	let mut tx = f.database.owner_connection.begin().await.unwrap();
 	tx.execute(&statement, vec![]).await.unwrap();
 	tx.commit().await.unwrap();
-	let created = management
-		.complete_authorization(
-			actor.clone(),
-			"alpha".into(),
-			Provider::Openrouter,
-			Target::Connect { id: Uuid::now_v7() },
-			"valid-provider-key-1234",
-			&"verifier".into(),
-		)
+	let created =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			management
+				.complete_authorization(
+					outside,
+					actor.clone(),
+					"alpha".into(),
+					Provider::Openrouter,
+					Target::Connect { id: Uuid::now_v7() },
+					"valid-provider-key-1234",
+					&"verifier".into(),
+				)
+				.await
+		}))
 		.await
 		.unwrap()
 		.provider_credential;
 	let id = created.id;
 	assert_eq!(created.revision, 2);
-	let rotated = management
-		.complete_authorization(
-			actor,
-			"alpha".into(),
-			Provider::Openrouter,
-			Target::Reconnect {
-				id,
-				expected_revision: created.revision,
-			},
-			"rotated-provider-key-5678",
-			&"verifier".into(),
-		)
+	let rotated =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			management
+				.complete_authorization(
+					outside,
+					actor,
+					"alpha".into(),
+					Provider::Openrouter,
+					Target::Reconnect {
+						id,
+						expected_revision: created.revision,
+					},
+					"rotated-provider-key-5678",
+					&"verifier".into(),
+				)
+				.await
+		}))
 		.await
 		.unwrap()
 		.provider_credential;
@@ -3444,23 +3935,29 @@ async fn failed_subject_creates_preserve_the_operation_error_and_durable_allow_a
 		runtime.store.provider_credentials = Some(service.clone());
 		let management = Management { runtime };
 		let canary = "failed-create-key-material-canary-9a72";
-		let failure = management
-			.complete_authorization(
-				actor.clone(),
-				"alpha".into(),
-				Provider::Openrouter,
-				Target::Connect { id: Uuid::now_v7() },
-				canary,
-				&"verifier".into(),
-			)
-			.await
-			.unwrap_err();
+		let failure = aidash_server::database::run_owner(aidash_server::database::run_root(
+			async |outside| {
+				management
+					.complete_authorization(
+						outside,
+						actor.clone(),
+						"alpha".into(),
+						Provider::Openrouter,
+						Target::Connect { id: Uuid::now_v7() },
+						canary,
+						&"verifier".into(),
+					)
+					.await
+			},
+		))
+		.await
+		.unwrap_err();
 		// The provider already issued the key, so its settings page survives.
 		assert!(failure.key_settings_url.is_some());
 		let error = failure.error;
 		if fail_store {
 			assert!(
-				matches!(error, aidash_server::Error::External(ref message) if message == "Secret Store unavailable")
+				matches!(error, aidash_server::Error::Upstream(ref failure) if failure.to_string() == "Secret Store unavailable")
 			);
 		} else {
 			assert!(
@@ -3520,7 +4017,7 @@ async fn tenant_secrets_are_host_bound_write_only_and_purged_with_their_tenant(
 		store: encrypted.clone(),
 		reader: Some(encrypted.clone()),
 		calls: None,
-		fingerprint_key: "tenant-secret-fingerprint-at-least-32-bytes".into(),
+		fingerprint_key: Some("tenant-secret-fingerprint-at-least-32-bytes".into()),
 		max_per_tenant: 64,
 	};
 	let canary = "tenant-secret-canary-never-in-storage-or-output-296";
@@ -3631,7 +4128,7 @@ async fn tenant_secret_http_management_refuses_other_tenants_and_deployment_admi
 		store: encrypted.clone(),
 		reader: Some(encrypted),
 		calls: None,
-		fingerprint_key: "tenant-secret-fingerprint-at-least-32-bytes".into(),
+		fingerprint_key: Some("tenant-secret-fingerprint-at-least-32-bytes".into()),
 		max_per_tenant: 64,
 	}));
 	f.context.set_singleton(f.runtime.clone());
@@ -3684,7 +4181,10 @@ async fn tenant_secret_http_management_refuses_other_tenants_and_deployment_admi
 		tool.config["transport"]["endpoint"] = json!("https://other.example.test/rpc");
 		assert!(registry.register(&tenant, tool).await.is_err());
 	}
-	for token in [&beta, &f.runtime.config.api_token] {
+	for token in [
+		&beta,
+		&endpoint_fixtures::administrator_token(&f.runtime.store.pool).await,
+	] {
 		let response = client.get(&url).bearer_auth(token).send().await.unwrap();
 		assert_eq!(response.status().as_u16(), 403);
 		let response = client
@@ -3806,7 +4306,7 @@ async fn tenant_secret_management_enforces_quota_revisions_and_value_rules(
 		store: encrypted.clone(),
 		reader: Some(encrypted),
 		calls: None,
-		fingerprint_key: "tenant-secret-fingerprint-at-least-32-bytes".into(),
+		fingerprint_key: Some("tenant-secret-fingerprint-at-least-32-bytes".into()),
 		max_per_tenant: 1,
 	}));
 	f.context.set_singleton(f.runtime.clone());

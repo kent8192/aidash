@@ -51,8 +51,8 @@ impl From<TenantDeletion> for TenantDeletionView {
 
 /// Who deletes or restores a Tenant.
 enum Steward {
-	/// The bearer token (no origin) or a browser session holding a grant.
-	DeploymentAdministrator(Option<BrowserOrigin>),
+	/// A named Deployment Administrator.
+	DeploymentAdministrator(BrowserOrigin),
 	/// A subject of the Tenant acting through its Mapping.
 	TenantAdministrator(Arc<TenantAdministrator>),
 }
@@ -62,7 +62,7 @@ impl Steward {
 		match self {
 			Self::DeploymentAdministrator(origin) => DeletionActor {
 				kind: deletion::Actor::DeploymentAdministrator,
-				identity: origin.as_ref().map(|origin| origin.identity_id),
+				identity: Some(origin.identity_id),
 			},
 			Self::TenantAdministrator(administrator) => DeletionActor {
 				kind: deletion::Actor::TenantAdministrator,
@@ -73,14 +73,9 @@ impl Steward {
 
 	fn administration_actor(&self) -> AdministrationActor {
 		match self {
-			Self::DeploymentAdministrator(None) => {
-				AdministrationActor::DeploymentAdministratorBearer
-			}
-			Self::DeploymentAdministrator(Some(origin)) => {
-				AdministrationActor::DeploymentAdministrator {
-					identity: origin.identity_id,
-				}
-			}
+			Self::DeploymentAdministrator(origin) => AdministrationActor::DeploymentAdministrator {
+				identity: origin.identity_id,
+			},
 			Self::TenantAdministrator(administrator) => {
 				AdministrationActor::TenantAdministrator(administrator.clone())
 			}
@@ -110,9 +105,7 @@ impl Steward {
 	) -> Result<()> {
 		match self {
 			Self::DeploymentAdministrator(origin) => {
-				if let Some(origin) = origin {
-					origin.require_deployment_administrator(tx, true).await?;
-				}
+				origin.require_deployment_administrator(tx, true).await?;
 				if !Tenant::exists(tx, tenant).await? {
 					return Err(Error::NotFound("tenant".into()));
 				}
@@ -140,7 +133,11 @@ impl Steward {
 
 	/// A Tenant Administrator's denial is audited after its transaction rolled back.
 	async fn finish<T>(&self, f: &Federation, result: Result<T>) -> Result<T> {
-		if let (Self::TenantAdministrator(administrator), Err(Error::Forbidden)) = (self, &result) {
+		if let (
+			Self::TenantAdministrator(administrator),
+			Err(Error::Forbidden | Error::ForbiddenBecause(_)),
+		) = (self, &result)
+		{
 			administrator.record_denial(&f.store.pool).await?;
 		}
 		result
@@ -182,7 +179,9 @@ impl TenantDeletions {
 		aidash_domain::policy::identifier(&tenant)?;
 		deletion::confirm(&tenant, &input.confirmation)?;
 		let steward = match (actor, origin) {
-			(Actor::DeploymentAdministrator, origin) => Steward::DeploymentAdministrator(origin),
+			(Actor::DeploymentAdministrator, Some(origin)) => {
+				Steward::DeploymentAdministrator(origin)
+			}
 			(Actor::Subject(identity), Some(origin)) => {
 				identity.check_binding(&self.runtime.store.pool).await?;
 				Steward::TenantAdministrator(self.tenant_administrator(identity, &origin, &tenant)?)
@@ -225,6 +224,8 @@ impl TenantDeletions {
 		let scope = TenancyScope::tenant(&tenant)?;
 		// The serialization claim borrows Work capacity. Retirement keeps its
 		// separate Control capacity while the claim is held.
+		// Each inner `f.store.pool` operation runs on an isolated root so it
+		// never shares the caller task holding the restoration_pool claim (ADR 0234).
 		let mut serialization = f.store.restoration_pool.begin(&scope).await?;
 		tenant_deletions::lock_restore(&mut serialization, &tenant).await?;
 		let result = async {
@@ -233,16 +234,44 @@ impl TenantDeletions {
 			// is known to restore a deleted Tenant. The check rolls back; the
 			// restore below decides again under its locks and keeps that
 			// decision, and a denial here is audited as one there would be.
-			let mut check = f.store.pool.begin(&scope).await?;
-			let checked = async {
-				refuse_purged(&mut check, &tenant).await?;
-				steward.authorize(&mut check, &tenant, true, true).await?;
-				tenant_deletions::current_locked(&mut check, &tenant)
-					.await?
-					.ok_or_else(|| Error::Conflict("the Tenant is not deleted".into()))
-			}
-			.await;
-			check.rollback().await?;
+			let checked = {
+				let pool = f.store.pool.clone();
+				let scope = scope.clone();
+				let tenant = tenant.clone();
+				let steward_check = match &steward {
+					Steward::DeploymentAdministrator(origin) => {
+						Steward::DeploymentAdministrator(origin.clone())
+					}
+					Steward::TenantAdministrator(administrator) => {
+						Steward::TenantAdministrator(administrator.clone())
+					}
+				};
+				let output =
+					crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+						Box::pin(async move {
+							let mut restorable = false;
+							let ended: Result<()> = pool
+								.scoped_with(outside, &scope, async |check| {
+									refuse_purged(check, &tenant).await?;
+									steward_check.authorize(check, &tenant, true, true).await?;
+									tenant_deletions::current_locked(check, &tenant)
+										.await?
+										.ok_or_else(|| {
+											Error::Conflict("the Tenant is not deleted".into())
+										})?;
+									restorable = true;
+									// An error is what rolls the check back.
+									Err(Error::Conflict("the restore check ends here".into()))
+								})
+								.await;
+							if restorable { Ok(()) } else { ended }
+						})
+					})
+					.await
+					.map_err(|error| Error::Conflict(error.to_string()))?;
+				output.apply_refusal_note();
+				output.value
+			};
 			steward.finish(f, checked).await?;
 			// A retirement that failed at deletion is retried before the Tenant
 			// works again: no Plan Connection outlives its Tenant's deletion, and
@@ -255,33 +284,66 @@ impl TenantDeletions {
 					.retire_tenant(&tenant, &steward.administration_actor().decision_actor())
 					.await?;
 			}
-			let result = f
-				.store
-				.pool
-				.scoped(&scope, async |tx| {
-					refuse_purged(&mut **tx, &tenant).await?;
-					steward.authorize(&mut **tx, &tenant, true, true).await?;
-					let deletion = tenant_deletions::current_locked(&mut **tx, &tenant)
-						.await?
-						.ok_or_else(|| Error::Conflict("the Tenant is not deleted".into()))?;
-					tenant_deletions::restore(&mut **tx, &deletion, steward.actor()).await?;
-					let mut snapshot =
-						AuthorizationBundle::lock_frozen_for_maintenance(&mut **tx, &tenant)
-							.await?;
-					crate::apps::registry::repositories::seed_with_carry(
-						tx,
-						&mut snapshot,
-						&tenant,
-						&f.config.deployment,
-					)
-					.await?;
-					steward
-						.administration_actor()
-						.record(&mut **tx, event("tenant.restore", &tenant))
-						.await?;
-					Ok(deletion)
-				})
-				.await;
+			let result = {
+				let f = f.clone();
+				let scope = scope.clone();
+				let tenant = tenant.clone();
+				let steward_restore = match &steward {
+					Steward::DeploymentAdministrator(origin) => {
+						Steward::DeploymentAdministrator(origin.clone())
+					}
+					Steward::TenantAdministrator(administrator) => {
+						Steward::TenantAdministrator(administrator.clone())
+					}
+				};
+				let output =
+					crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+						Box::pin(async move {
+							f.store
+								.pool
+								.scoped_with(outside, &scope, async |tx| {
+									refuse_purged(&mut **tx, &tenant).await?;
+									steward_restore
+										.authorize(&mut **tx, &tenant, true, true)
+										.await?;
+									let deletion =
+										tenant_deletions::current_locked(&mut **tx, &tenant)
+											.await?
+											.ok_or_else(|| {
+												Error::Conflict("the Tenant is not deleted".into())
+											})?;
+									tenant_deletions::restore(
+										&mut **tx,
+										&deletion,
+										steward_restore.actor(),
+									)
+									.await?;
+									let mut snapshot =
+										AuthorizationBundle::lock_frozen_for_maintenance(
+											&mut **tx, &tenant,
+										)
+										.await?;
+									crate::apps::registry::repositories::seed_with_carry(
+										tx,
+										&mut snapshot,
+										&tenant,
+										&f.config.deployment,
+									)
+									.await?;
+									steward_restore
+										.administration_actor()
+										.record(&mut **tx, event("tenant.restore", &tenant))
+										.await?;
+									Ok(deletion)
+								})
+								.await
+						})
+					})
+					.await
+					.map_err(|error| Error::Conflict(error.to_string()))?;
+				output.apply_refusal_note();
+				output.value
+			};
 			let deletion = steward.finish(f, result).await?;
 			Ok(deletion.into())
 		}
@@ -305,7 +367,8 @@ impl TenantDeletions {
 		if !matches!(actor, Actor::DeploymentAdministrator) {
 			return Err(Error::Forbidden);
 		}
-		let steward = Steward::DeploymentAdministrator(origin);
+		let steward =
+			Steward::DeploymentAdministrator(crate::dashboard_auth::required_origin(origin)?);
 		let f = &self.runtime;
 		let result = f
 			.store
@@ -331,13 +394,16 @@ impl TenantDeletions {
 		let deletion = steward.finish(f, result).await?;
 		let store = f.store.clone();
 		let audit_days = f.config.tenancy.audit_retention_days;
-		tokio::spawn(async move {
-			if let Err(error) =
-				crate::apps::identity::services::tenant_purge::sweep(&store, audit_days).await
-			{
-				tracing::warn!(%error, "the purge started by a Deployment Administrator failed");
-			}
-		});
+		let _ = crate::database::provider_io::spawn_detached_under(
+			store.run_drains.service_slot("tenant_purge"),
+			async move {
+				if let Err(error) =
+					crate::apps::identity::services::tenant_purge::sweep(&store, audit_days).await
+				{
+					tracing::warn!(%error, "the purge started by a Deployment Administrator failed");
+				}
+			},
+		);
 		Ok(deletion.into())
 	}
 
@@ -348,11 +414,8 @@ impl TenantDeletions {
 		let f = &self.runtime;
 		let desktop = crate::apps::identity::repositories::desktop::access_token(headers).is_some();
 		if !desktop && let Some(token) = bearer(headers) {
-			return if crate::config::same_secret(token, &f.config.api_token) {
-				Ok(Steward::DeploymentAdministrator(None))
-			} else {
-				Err(Error::Unauthorized)
-			};
+			let origin = super::deployment_administrator_token::origin(f, token).await?;
+			return Ok(Steward::DeploymentAdministrator(origin));
 		}
 		let config = required_config(f)?;
 		let session = session_from_headers(f, headers).await?;
@@ -364,8 +427,8 @@ impl TenantDeletions {
 			.and_then(|value| value.to_str().ok())
 			.ok_or(Error::Forbidden)?;
 		if selector == "deployment_administrator" {
-			return Ok(Steward::DeploymentAdministrator(Some(
-				BrowserOrigin::unmapped(config, &session),
+			return Ok(Steward::DeploymentAdministrator(BrowserOrigin::unmapped(
+				config, &session,
 			)));
 		}
 		let (named, id) = aidash_domain::identity::credentials::parse_mapping_selector(selector)
@@ -391,7 +454,7 @@ impl TenantDeletions {
 			..origin
 		};
 		let identity = SubjectIdentity {
-			http_session: Some(origin.session.clone()),
+			http_session: Some(origin.session()?.clone()),
 			credential_id: mapping.credential_id(),
 			tenant: mapping.tenant,
 			subject: mapping.subject,

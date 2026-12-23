@@ -17,7 +17,11 @@ impl SemanticDisclosureScope for NativeReads<'_> {
 	async fn unit(&mut self, id: Uuid, thread: Uuid) -> Result<Option<String>> {
 		let mut lease = crate::semantic::service::Lease::Inherited(self.access);
 		match crate::apps::knowledge::repositories::units::text(&mut lease, id, thread).await {
-			Err(crate::Error::Forbidden | crate::Error::Conflict(_)) => Ok(None),
+			Err(
+				crate::Error::Forbidden
+				| crate::Error::ForbiddenBecause(_)
+				| crate::Error::Conflict(_),
+			) => Ok(None),
 			result => result.map_err(Into::into),
 		}
 	}
@@ -77,7 +81,7 @@ impl SemanticMemoryReadSession for NativeReads<'_> {
 		&mut self,
 		run: Uuid,
 	) -> Result<Option<aidash_domain::semantic::Failure>> {
-		crate::apps::knowledge::repositories::memory_reads::invalidity(
+		crate::apps::knowledge::repositories::memory_reads::walk_invalidity(
 			&mut crate::semantic::service::Lease::Inherited(self.access),
 			run,
 		)
@@ -85,7 +89,7 @@ impl SemanticMemoryReadSession for NativeReads<'_> {
 		.map_err(Into::into)
 	}
 	async fn native_reads_visible(&mut self, run: Uuid) -> Result<bool> {
-		crate::apps::knowledge::repositories::memory_reads::visible(
+		crate::apps::knowledge::repositories::memory_reads::walk_visible(
 			&mut crate::semantic::service::Lease::Inherited(self.access),
 			run,
 		)

@@ -74,3 +74,57 @@ fn withheld_text_is_not_streamed_but_tool_progress_is() {
 		InferenceProgress::ToolCall { .. }
 	));
 }
+
+#[test]
+fn closing_capture_spools_to_disk_drops_media_and_handles_spool_full_and_abort() {
+	use aidash_domain::model::WireApi;
+	use serde_json::json;
+	let dir = std::env::temp_dir().join(format!("aidash-progress-spool-{}", Uuid::new_v4()));
+	let spool = WorkerSpool::new(dir.clone(), 4096).unwrap();
+	let buffer = ProgressBuffer::new(Instant::now()).with_spool_capture(
+		true,
+		spool.clone(),
+		"tenant-a".into(),
+	);
+	let plain = json!({"messages":[{"role":"user","content":"image_url is just text"}]});
+	let encoded = plain.to_string();
+	let mut sink = buffer
+		.begin_request_capture(WireApi::Chat, "openrouter", None, encoded.len() as u64)
+		.expect("spool capture opens");
+	sink.write_chunk(encoded.as_bytes()).unwrap();
+	sink.finish().unwrap();
+	assert_eq!(buffer.take_request().unwrap().body, encoded);
+	assert_eq!(spool.snapshot().used_bytes, 0);
+
+	// Abort cleans up spool file and releases reservation immediately.
+	let aborted = buffer
+		.begin_request_capture(WireApi::Chat, "openrouter", None, 100)
+		.expect("spool capture opens");
+	assert_eq!(spool.snapshot().used_bytes, 100);
+	aborted.abort();
+	assert_eq!(spool.snapshot().used_bytes, 0);
+	assert!(buffer.take_captured_request().is_none());
+
+	// Spool exhaustion returns None so ordinary inference never fails.
+	assert!(
+		buffer
+			.begin_request_capture(WireApi::Chat, "openrouter", None, 8192)
+			.is_none()
+	);
+
+	// Media-bearing retries clear previous captures.
+	for part in [
+		json!({"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}),
+		json!({"type":"input_audio","input_audio":{"data":"AA==","format":"wav"}}),
+	] {
+		buffer.offer_request(WireApi::Chat, "openrouter", &plain, None);
+		let body = json!({"messages":[
+			{"role":"user","content":[part]},
+			{"role":"tool","tool_call_id":"read","content":"text"}
+		]});
+		buffer.offer_request(WireApi::Chat, "openrouter", &body, None);
+		assert!(buffer.take_request().is_none());
+	}
+	assert_eq!(spool.snapshot().used_bytes, 0);
+	let _ = std::fs::remove_dir_all(&dir);
+}

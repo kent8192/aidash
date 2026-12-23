@@ -195,7 +195,7 @@ pub(super) async fn bind_agent(c: &mut CoreFixture, sources: &[(&str, Value)]) {
 		.push(json!({"id":"agent-reads-no-reference","effect":"deny","subjects":{"ids":[subject]},"actions":["reference.read","reference.upload","reference.delete"],"resources":{"kinds":["reference"]}}));
 	let (status, updated) = request(
 		&c.app,
-		&c.f.config.api_token,
+		&common::administrator_token(&c.f.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":2,"bundle":c.policy}),
@@ -323,7 +323,7 @@ async fn another_person_can_run_the_agent_but_cannot_download_its_files(
 		&bob,
 		"POST",
 		&format!("/api/threads/{}/tasks", run.thread_id),
-		json!({"title":"Bob's work","description":"Read the plan"}),
+		json!({"title":"Bob's work","description":"Read the plan","parent_id":run.task_id}),
 	)
 	.await;
 	assert_eq!(status, 200, "{task}");
@@ -607,7 +607,7 @@ async fn source_versions_offer_reference_revocation_without_auditing_the_hint(
 	}));
 	let (status, policy) = request(
 		&c.app,
-		&c.f.config.api_token,
+		&common::administrator_token(&c.f.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":2,"bundle":c.policy}),
@@ -689,7 +689,7 @@ async fn source_versions_offer_reference_revocation_without_auditing_the_hint(
 	]);
 	let (status, policy) = request(
 		&c.app,
-		&c.f.config.api_token,
+		&common::administrator_token(&c.f.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":3,"bundle":c.policy}),

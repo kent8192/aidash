@@ -90,6 +90,51 @@ pub(crate) async fn definition(
 	Ok(Definition::read_in(&mut **tx, &reference.id, &reference.version).await?)
 }
 
+/// Checks a definition's immutable `kind` without taking a `Registry` lock so
+/// callers can order `AdvisoryNodeCreation` (150) before `Registry` (1300).
+pub(crate) async fn is_model(
+	tx: &mut crate::database::native::Transaction,
+	reference: &EntityRef,
+) -> Result<bool> {
+	if let Some(definition) = aidash_domain::registry::bindings::memory_defaults::definition(
+		&reference.id,
+		&reference.version,
+	)
+	.map_err(crate::Error::from)?
+	{
+		return Ok(definition.kind == "model");
+	}
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+	let (sql, values) = Query::select()
+		.column(Alias::new("kind"))
+		.from(Alias::new("registry"))
+		.and_where(Expr::col("tenant").eq(Expr::cust("current_setting('aidash.tenant', true)")))
+		.and_where(Expr::col("id").eq(Expr::value(&reference.id)))
+		.and_where(Expr::col("version").eq(Expr::value(&reference.version)))
+		.build(PostgresQueryBuilder);
+	let Some(row) = reinhardt::db::backends::TransactionExecutor::fetch_optional(
+		&mut **tx,
+		&sql,
+		reinhardt::db::orm::execution::convert_values(values),
+	)
+	.await
+	.map_err(crate::Error::from)?
+	else {
+		return Err(crate::Error::NotFound(format!(
+			"entity {}@{}",
+			reference.id, reference.version
+		))
+		.into());
+	};
+	let kind: String = row
+		.get("kind")
+		.map_err(reinhardt::core::exception::Error::from)
+		.map_err(crate::Error::from)?;
+	Ok(kind == "model")
+}
+
 /// Whether this Node of the Tenant currently approves this exact version.
 pub(crate) async fn approved(
 	tx: &mut crate::database::native::Transaction,
@@ -110,6 +155,45 @@ pub(crate) async fn approved(
 		.is_empty())
 }
 
+pub(crate) async fn require_current(
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	node: &aidash_domain::nodes::NodeName,
+	reference: &EntityRef,
+) -> crate::Result<()> {
+	use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+	use reinhardt::query::{Alias, Expr, ExprTrait, Query};
+	let query = Query::select()
+		.column(Alias::new("entry_id"))
+		.from(Alias::new(AuthorizationCatalog::table_name()))
+		.and_where(Expr::col("tenant").eq(tenant))
+		.and_where(Expr::col("node").eq(node.as_str()))
+		.and_where(Expr::col("entry_id").eq(reference.id.as_str()))
+		.and_where(Expr::col("entry_version").eq(reference.version.as_str()))
+		.and_where(Expr::col("enabled").eq(true))
+		.to_owned();
+	if lock_order::query_optional(
+		&mut **tx,
+		LockResource::AuthorizationCatalog,
+		vec![LockKey::Text(format!(
+			"{}:{}@{}",
+			node.as_str(),
+			reference.id,
+			reference.version
+		))],
+		LockMode::Share,
+		None,
+		query,
+		None,
+	)
+	.await?
+	.is_none()
+	{
+		return Err(crate::Error::Forbidden);
+	}
+	Ok(())
+}
+
 #[async_trait]
 impl CatalogApprovalScope for TenantCatalog<'_> {
 	fn tenant(&self) -> &str {
@@ -124,10 +208,37 @@ impl CatalogApprovalScope for TenantCatalog<'_> {
 	fn actor(&self) -> &str {
 		&self.access.identity.subject
 	}
+	fn direct_person(&self) -> bool {
+		let subject = &self.access.identity.subject;
+		self.access.subjects.as_slice() == std::slice::from_ref(subject)
+			&& self
+				.access
+				.snapshot
+				.bundle
+				.subjects
+				.get(subject)
+				.is_some_and(|s| s.kind == aidash_domain::policy::SubjectKind::User)
+	}
 	async fn definition(&mut self, reference: &EntityRef) -> Result<Entry> {
 		definition(&mut self.access.tx, reference).await
 	}
 	async fn approved(&mut self, reference: &EntityRef) -> Result<bool> {
+		if reference.id.starts_with("aidash.") || reference.id.starts_with("provider.openrouter.") {
+			let expected = crate::bootstrap::pinned_system_declarations(
+				self.node.deployment.as_str(),
+				reference,
+			)?;
+			if !expected.is_empty()
+				&& expected
+					.iter()
+					.all(aidash_application::registry::system::can_admit_without_catalog_approval)
+			{
+				// The stored row must exist; its bytes are not compared, because
+				// the running build owns its system declarations (ADR 0202).
+				definition(&mut self.access.tx, reference).await?;
+				return Ok(true);
+			}
+		}
 		let tenant = self.access.identity.tenant.clone();
 		approved(&mut self.access.tx, &tenant, &self.node.node, reference).await
 	}

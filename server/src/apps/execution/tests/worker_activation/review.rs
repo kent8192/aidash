@@ -204,7 +204,16 @@ async fn slow_publication_ack_does_not_hold_the_visibility_gate(
 	);
 	let runtime = aidash_server::activation::Runtime::new(f.clone(), settings, false);
 	let (stop, stopping) = tokio::sync::watch::channel(false);
-	let task = tokio::spawn(runtime.run(stopping));
+	let slot = f.store.run_drains.service_slot("activation");
+	let task = tokio::spawn(aidash_server::database::run_owner(
+		aidash_server::database::run_root(async move |outside| {
+			aidash_application::task_group::run_under_drain_slot(outside, &slot, move |child| {
+				Box::pin(runtime.run(child, stopping))
+			})
+			.await
+			.unwrap_or(Ok(()))
+		}),
+	));
 	let reached = tokio::time::timeout(Duration::from_secs(5), held).await;
 	if reached.is_err() {
 		let obligations: Vec<Value> = sqlx::query_scalar(
@@ -220,9 +229,15 @@ async fn slow_publication_ack_does_not_hold_the_visibility_gate(
 	}
 	reached.unwrap().unwrap();
 	// A participant could take the gate's exclusive lock now (ADR 0153).
-	let lock: Result<bool, _> = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(71153001)")
-		.fetch_one(f.store.control_pool.fixture_driver())
-		.await;
+	let mut probe = f.store.control_pool.begin(&TEST_FIXTURE).await.unwrap();
+	let lock: Result<bool, _> = aidash_server::database::lock_order::try_advisory_xact(
+		&mut *probe,
+		aidash_server::database::lock_order::LockResource::AdvisoryVisibility,
+		aidash_server::database::lock_order::LockKey::Int(71_153_001),
+		vec![reinhardt::query::Expr::value(71_153_001_i64).into()],
+	)
+	.await;
+	probe.rollback().await.unwrap();
 	release.notify_one();
 	stop.send_replace(true);
 	task.await.unwrap().unwrap();
@@ -290,14 +305,25 @@ async fn completed_dependencies_release_wait_without_expiring_timer(
 	let runtime = runtime.await;
 	let (f, url, schema) = runtime.parts();
 	let app = fixture.application.clone();
-	let (_, token, dependency) = bootstrap(&f, &app, "http://localhost:1").await;
-	let parent = f.store.task(&TEST_FIXTURE, dependency).await.unwrap();
+	let (_, token, root) = bootstrap(&f, &app, "http://localhost:1").await;
+	let parent = f.store.task(&TEST_FIXTURE, root).await.unwrap();
+	// A dependency on the parent would close a cycle through its child.
+	let (status, dependency) = request(
+		&app,
+		&token,
+		"POST",
+		&format!("/api/threads/{}/tasks", parent.thread_id),
+		json!({"title":"Prerequisite","description":"Work","parent_id":root}),
+	)
+	.await;
+	assert_eq!(status, 200, "{dependency}");
+	let dependency: Uuid = serde_json::from_value(dependency["id"].clone()).unwrap();
 	let (status, task) = request(
 		&app,
 		&token,
 		"POST",
 		&format!("/api/threads/{}/tasks", parent.thread_id),
-		json!({"title":"Dependent","description":"Wait"}),
+		json!({"title":"Dependent","description":"Wait","parent_id":root}),
 	)
 	.await;
 	assert_eq!(status, 200, "{task}");
@@ -620,6 +646,82 @@ async fn notification_deferral_waits_for_its_authoritative_unblock(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn a_saved_declaration_ends_the_task_as_failed_after_cancel(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+	#[future(awt)]
+	#[from(common::native_application)]
+	#[with(Default::default(), aidash_server::sse::Service::new(Default::default()), Arc::new(|router| router), runtime.clone())]
+	fixture: common::ApplicationFixture,
+	#[from(upstream_fixtures::hits)] calls: Arc<AtomicUsize>,
+	#[from(failure_delivery_resumes_after_authority_is_restored_without_replaying_effects_router)]
+	#[with(calls.clone())]
+	_router: Arc<Router>,
+	#[future(awt)]
+	#[from(upstream)]
+	#[with(_router.clone())]
+	effects: TestServerGuard,
+) {
+	let runtime = runtime.await;
+	let (f, url, schema) = runtime.parts();
+
+	let endpoint = effects.url.clone();
+	let app = fixture.application.clone();
+	let (_, token, task) = bootstrap(&f, &app, &endpoint).await;
+	let (status, claimed) = common::request(
+		&app,
+		&token,
+		"POST",
+		&format!("/api/tasks/{task}/claim"),
+		json!({"revision":0,"agent":{"id":"research","version":"1.0.0"}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{claimed}");
+	let run = f
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|r| r.task_id == task)
+		.unwrap()
+		.id;
+	let pending = aidash_domain::run_state::encode(
+		&aidash_domain::RunState::Waiting(Box::new(aidash_domain::WaitingState::FailureDelivery {
+			target: aidash_domain::FailureTarget::Failed,
+			wake_at: chrono::Utc::now() - chrono::Duration::seconds(1),
+			last_delivery_error: None,
+		})),
+		&Default::default(),
+	)
+	.unwrap();
+	let reason = "page is unreadable";
+	sqlx::query(&Query::update()
+		.table(a("task_executions"))
+		.value(a("control"), "CANCELLED")
+		.value(a("phase"), "WAITING")
+		.value(a("pending"), pending)
+		.value(a("causes"), json!({"terminal_cause":{"kind":"could_not","detail":reason},"current_wait":{"kind":"delivery","detail":"delivering"}}))
+		.and_where(Expr::col(a("id")).eq(Expr::value(run)))
+		.to_string(PostgresQueryBuilder))
+		.execute(f.store.pool.fixture_driver()).await.unwrap();
+	let harness = aidash_server::harness::Harness {
+		federation: f.clone(),
+	};
+	harness.worker_once().await.unwrap();
+	let ended = f.store.task(&TEST_FIXTURE, task).await.unwrap();
+	assert_eq!(ended.status, aidash_domain::TaskStatus::Failed);
+	assert_eq!(
+		ended.outcome,
+		Some(aidash_domain::goal::TaskOutcome::CouldNot)
+	);
+	assert_eq!(ended.outcome_reason.as_deref(), Some(reason));
+	assert_eq!(calls.load(Ordering::SeqCst), 0);
+	drop(effects);
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn failure_delivery_resumes_after_authority_is_restored_without_replaying_effects(
 	#[from(common::runtime)] runtime: common::RuntimeFuture,
 	#[future(awt)]
@@ -686,20 +788,24 @@ async fn failure_delivery_resumes_after_authority_is_restored_without_replaying_
 			.unwrap()
 			.failure_delivery()
 	);
-	aidash_server::authorization::Authorization {
-		pool: f.store.pool.clone(),
-	}
-	.set_catalog(
-		"acme",
-		&aidash_domain::nodes::NodeName::derived("acme"),
-		&aidash_server::registry::EntityRef {
-			id: "research".into(),
-			version: "1.0.0".into(),
-		},
-		1,
-		false,
-		"deployment_administrator",
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: f.store.pool.clone(),
+		}
+		.set_catalog(
+			outside,
+			"acme",
+			&aidash_domain::nodes::NodeName::derived("acme"),
+			&aidash_server::registry::EntityRef {
+				id: "research".into(),
+				version: "1.0.0".into(),
+			},
+			1,
+			false,
+			"deployment_administrator",
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	let harness = aidash_server::harness::Harness {
@@ -745,20 +851,24 @@ async fn failure_delivery_resumes_after_authority_is_restored_without_replaying_
 			.control,
 		aidash_server::domain::RunControl::Paused
 	);
-	aidash_server::authorization::Authorization {
-		pool: f.store.pool.clone(),
-	}
-	.set_catalog(
-		"acme",
-		&aidash_domain::nodes::NodeName::derived("acme"),
-		&aidash_server::registry::EntityRef {
-			id: "research".into(),
-			version: "1.0.0".into(),
-		},
-		2,
-		true,
-		"deployment_administrator",
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: f.store.pool.clone(),
+		}
+		.set_catalog(
+			outside,
+			"acme",
+			&aidash_domain::nodes::NodeName::derived("acme"),
+			&aidash_server::registry::EntityRef {
+				id: "research".into(),
+				version: "1.0.0".into(),
+			},
+			2,
+			true,
+			"deployment_administrator",
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	let (status, resumed) = common::request(
@@ -872,6 +982,68 @@ impl Drop for AckProxy {
 		self.task.abort();
 	}
 }
+// NATS sends INFO before upgrading the connection. Terminate both mTLS
+// legs with the fixture identities so the proxy can recognize the exact
+// activation subject before holding the broker's reply.
+async fn proxy_nats_tls(
+	mut client: tokio::net::TcpStream,
+	mut server: tokio::net::TcpStream,
+	address: &reqwest::Url,
+) -> (
+	tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+	tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
+) {
+	use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+	use tokio_rustls::{
+		TlsAcceptor, TlsConnector,
+		rustls::{
+			ClientConfig, RootCertStore, ServerConfig,
+			pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
+			server::WebPkiClientVerifier,
+		},
+	};
+	let dir = address
+		.query_pairs()
+		.find(|(k, _)| k == "workload_dir")
+		.unwrap()
+		.1;
+	let workload = std::path::Path::new(dir.as_ref());
+	let broker = workload.parent().unwrap().join("nats");
+	let chain = |dir: &std::path::Path| {
+		CertificateDer::pem_file_iter(dir.join("tls.crt"))
+			.unwrap()
+			.collect::<std::result::Result<Vec<_>, _>>()
+			.unwrap()
+	};
+	let key = |dir: &std::path::Path| PrivateKeyDer::from_pem_file(dir.join("tls.key")).unwrap();
+	let mut roots = RootCertStore::empty();
+	roots
+		.add(CertificateDer::from_pem_file(workload.join("ca.pem")).unwrap())
+		.unwrap();
+	let verifier = WebPkiClientVerifier::builder(Arc::new(roots.clone()))
+		.build()
+		.unwrap();
+	let inbound = ServerConfig::builder()
+		.with_client_cert_verifier(verifier)
+		.with_single_cert(chain(&broker), key(&broker))
+		.unwrap();
+	let outbound = ClientConfig::builder()
+		.with_root_certificates(roots)
+		.with_client_auth_cert(chain(workload), key(workload))
+		.unwrap();
+	let acceptor = TlsAcceptor::from(Arc::new(inbound));
+	let connector = TlsConnector::from(Arc::new(outbound));
+	let name = ServerName::try_from(address.host_str().unwrap().to_owned()).unwrap();
+	let mut info = Vec::new();
+	BufReader::new(&mut server)
+		.read_until(b'\n', &mut info)
+		.await
+		.unwrap();
+	assert!(info.starts_with(b"INFO "));
+	client.write_all(&info).await.unwrap();
+	tokio::try_join!(acceptor.accept(client), connector.connect(name, server)).unwrap()
+}
+
 #[rstest::fixture]
 fn ack_proxy(
 	#[from(common::runtime)] runtime: common::RuntimeFuture,
@@ -896,15 +1068,20 @@ fn ack_proxy(
 			address.port().unwrap()
 		);
 		let listener = listener.await;
-		let endpoint = format!("nats://{}", listener.local_addr().unwrap());
+		let mut endpoint = address.clone();
+		endpoint
+			.set_port(Some(listener.local_addr().unwrap().port()))
+			.unwrap();
+		let endpoint = endpoint.to_string();
 		let blocked = ack_signals.blocked.clone();
 		let ack_held = ack_signals.ack_held.lock().unwrap().take().unwrap();
 		let resume = ack_signals.release.clone();
 		let proxy = tokio::spawn(async move {
 			let (client, _) = listener.accept().await.unwrap();
 			let server = tokio::net::TcpStream::connect(upstream).await.unwrap();
-			let (mut client_read, mut client_write) = client.into_split();
-			let (mut server_read, mut server_write) = server.into_split();
+			let (client, server) = proxy_nats_tls(client, server, &address).await;
+			let (mut client_read, mut client_write) = tokio::io::split(client);
+			let (mut server_read, mut server_write) = tokio::io::split(server);
 			let blocked_read = blocked.subscribe();
 			let upstream = async move {
 				let mut carry = Vec::new();

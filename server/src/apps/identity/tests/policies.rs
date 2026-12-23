@@ -244,6 +244,7 @@ fn thread_policy(tenant: &str) -> Value {
             "condition":{"op":"eq","left":{"source":"resource","path":"/owner"},
                 "right":{"source":"literal","value":"alice"}}},
             {"id":"node-use","effect":"allow","subjects":{"ids":["alice"]},"actions":["node.use"],"resources":{"kinds":["node"]}},
+            {"id":"conversation","effect":"allow","subjects":{"ids":["alice"]},"actions":["conversation.create","conversation.read"],"resources":{"kinds":["conversation"]}},
             {"id":"thread-content","effect":"allow","subjects":{"ids":["alice"]},"actions":["task.read","message.read"],"resources":{"kinds":["task","message"]},"condition":{"op":"eq","left":{"source":"resource","path":"/owner"},"right":{"source":"literal","value":"alice"}}}]})
 }
 
@@ -272,7 +273,7 @@ async fn subject_credentials_enforce_thread_isolation_and_live_revocation(
 	}
 	let token = tokens[0]["token"].as_str().unwrap();
 	let other = tokens[1]["token"].as_str().unwrap();
-	let thread_body = json!({"title":"private"});
+	let thread_body = json!({"title":"private","request":"private-description","target_kind":"node","target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}});
 	let (status, thread) =
 		scoped_request(&app, token, "POST", "/api/threads", thread_body.clone()).await;
 	assert_eq!(status, 200, "thread creation: {thread}");
@@ -345,15 +346,7 @@ async fn subject_credentials_enforce_thread_isolation_and_live_revocation(
 		.0,
 		422 // Unknown JSON fields preserve the existing request contract.
 	);
-	let (status, task) = scoped_request(
-		&app,
-		token,
-		"POST",
-		&format!("{path}/tasks"),
-		json!({"title":"private-task","description":"private-description"}),
-	)
-	.await;
-	assert_eq!(status, 200, "task creation: {task}");
+	let task = &thread["task"];
 	assert_eq!(task["created_by"], "alice");
 	let stored_task = store
 		.task(
@@ -378,8 +371,8 @@ async fn subject_credentials_enforce_thread_isolation_and_live_revocation(
 			&app,
 			token,
 			"POST",
-			&format!("{path}/messages"),
-			json!({"content":"private-message"})
+			&format!("{path}/channel-messages"),
+			json!({"content":"private-message","idempotency_key":uuid::Uuid::new_v4()})
 		)
 		.await
 		.0,
@@ -543,15 +536,13 @@ async fn subject_fixture(endpoint: EndpointFixture) -> (Arc<EndpointFixture>, St
 		200
 	);
 	let credential = crate::endpoint::issued_credential(&app.runtime.store, "acme", "alice").await;
-	let (status, thread) = scoped_request(
-		&app,
-		credential["token"].as_str().unwrap(),
-		"POST",
-		"/api/threads",
-		json!({"title":"stream"}),
-	)
-	.await;
-	assert_eq!(status, 200);
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	let thread = json!(
+		store
+			.create_thread(&scope, "alice", "stream")
+			.await
+			.unwrap()
+	);
 	(app, store, credential, thread)
 }
 
@@ -579,9 +570,7 @@ async fn a_large_scoped_response_retains_every_authorization_decision(
 		.await
 		.unwrap()
 		.last()
-		.unwrap()["sequence"]
-		.as_i64()
-		.unwrap();
+		.map_or(0, |row| row["sequence"].as_i64().unwrap());
 	// Act: the real HTTP boundary commits every pending decision with its response.
 	let (status, state) = scoped_request(
 		&app,
@@ -786,13 +775,11 @@ async fn credential_revocation_serializes_with_thread_mutation(
 	// Pause at the durable event boundary, after the authorized UPDATE and
 	// before commit, to test the actual HTTP mutation rather than a dry run.
 	let mut barrier = app.database.connection.begin().await.unwrap();
-	let lock = Query::select()
-		.expr(SimpleExpr::FunctionCall(
-			"pg_advisory_xact_lock".into_iden(),
-			vec![Expr::value(71003201_i64).into()],
-		))
-		.to_string(PostgresQueryBuilder);
-	barrier.execute(&lock, vec![]).await.unwrap();
+	// Fixture-only LOCK TABLE pauses both event writer policies before publication.
+	barrier
+		.execute("LOCK TABLE public.events IN SHARE MODE", vec![])
+		.await
+		.unwrap();
 	let patch = tokio::spawn({
 		let app = app.clone();
 		let token = token.clone();
@@ -817,7 +804,8 @@ async fn credential_revocation_serializes_with_thread_mutation(
 				vec![],
 			)),
 		)
-		.and_where(Expr::col(Alias::new("wait_event")).eq("advisory"))
+		.and_where(Expr::col(Alias::new("wait_event")).eq("relation"))
+        .and_where(Expr::cust("pid IN (SELECT pid FROM pg_locks WHERE NOT granted AND mode = 'RowExclusiveLock' AND relation = 'public.events'::regclass)"))
 		.limit(1)
 		.to_string(PostgresQueryBuilder);
 	tokio::time::timeout(Duration::from_secs(5), async {
@@ -1206,6 +1194,7 @@ async fn authorization_api_enforces_policy_revision_revocation_and_audit(
 	for path in [
 		"/api/authorization/acme/revisions?after=1&limit=1",
 		"/api/authorization/acme/decisions?limit=1",
+		"/api/authorization/acme/decisions?limit=1&include_counts=true",
 		"/api/authorization/unknown/decisions",
 	] {
 		let (status, refused) = get(&app, path).await;
@@ -1216,7 +1205,11 @@ async fn authorization_api_enforces_policy_revision_revocation_and_audit(
 	let history = service.revisions("acme", 1, 1).await.unwrap();
 	assert_eq!(history.len(), 1);
 	assert_eq!(history[0]["revision"], 2);
-	assert_eq!(history[0]["actor"], "deployment_administrator");
+	let administrator = crate::endpoint::administrator_identity(&app.runtime.store.pool).await;
+	assert_eq!(
+		history[0]["actor"],
+		format!("deployment_administrator:oidc:{administrator}")
+	);
 	let decisions = service.decisions("acme", 0, 1).await.unwrap();
 	assert_eq!(decisions.len(), 1);
 	assert_eq!(decisions[0]["decision"]["allowed"], true);

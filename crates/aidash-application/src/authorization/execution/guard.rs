@@ -1,12 +1,21 @@
 //! Recheck current execution and every pinned dependency before accepting worker output.
 use crate::{
 	Error, Result,
-	ports::authorization::guard::{RunGuardScope, UseRecheckScope},
+	ports::authorization::guard::{RunGuardScope, RunRefusal, UseRecheckScope},
 };
+use aidash_domain::registry::bindings::builtin_agents::optional_tool;
 use aidash_domain::{
 	RunMetadata,
+	external_agent::ExternalAgentSnapshot,
 	registry::{AgentConfig, EntityRef, Entry, bindings::BindingSnapshot},
 };
+
+/// Discriminated authorized execution target returned by [`authorize_target`] (ADR 0252).
+#[derive(Debug, Clone)]
+pub enum AuthorizedRunTarget {
+	Internal(Box<AgentConfig>),
+	External(Box<ExternalAgentSnapshot>),
+}
 
 /// What a [`recheck`] of the definitions a Run uses found.
 pub enum UseRecheck {
@@ -14,6 +23,12 @@ pub enum UseRecheck {
 	Usable {
 		entry: Box<Entry>,
 		agent: Box<AgentConfig>,
+	},
+	/// The Run's direct External Agent seat entry still has active `agent.execute`
+	/// Catalog Approval without requiring a `BindingSnapshot` or Aidash model (ADR 0252).
+	ExternalUsable {
+		entry: Box<Entry>,
+		seat: Box<ExternalAgentSnapshot>,
 	},
 	/// The first definition the Run may not use.
 	Blocked(EntityRef),
@@ -27,7 +42,7 @@ impl UseRecheck {
 	/// The definition the Run may not use, if there is one.
 	pub fn blocked(self) -> Option<EntityRef> {
 		match self {
-			Self::Usable { .. } => None,
+			Self::Usable { .. } | Self::ExternalUsable { .. } => None,
 			Self::Blocked(reference) | Self::EmbeddingUnavailable(reference) => Some(reference),
 		}
 	}
@@ -58,6 +73,21 @@ pub async fn recheck(
 	run: &RunMetadata,
 	read_context: bool,
 ) -> Result<UseRecheck> {
+	if let Some(seat) = scope.external_agent_seat(run).await? {
+		if seat.entry.id != run.agent_id || seat.entry.version != run.agent_version {
+			return Ok(UseRecheck::Blocked(seat.entry));
+		}
+		return match scope.catalog(&seat.entry, "agent.execute").await {
+			Ok(entry) if entry.kind == "external_agent" => Ok(UseRecheck::ExternalUsable {
+				entry: Box::new(entry),
+				seat: Box::new(seat),
+			}),
+			Ok(_) | Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {
+				Ok(UseRecheck::Blocked(seat.entry))
+			}
+			Err(error) => Err(error),
+		};
+	}
 	let entry = match approved_agent(scope, run).await? {
 		Ok(entry) => entry,
 		Err(reference) => return Ok(UseRecheck::Blocked(reference)),
@@ -97,7 +127,7 @@ async fn approved_agent(
 	};
 	match scope.catalog(&reference, "agent.execute").await {
 		Ok(entry) => Ok(Ok(entry)),
-		Err(Error::Forbidden) => Ok(Err(reference)),
+		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => Ok(Err(reference)),
 		Err(error) => Err(error),
 	}
 }
@@ -129,13 +159,10 @@ async fn check_binding(
 		{
 			return Ok(UseRecheck::EmbeddingUnavailable(saved.identity.local()));
 		}
-		let current = if crate::registry::system::configurator::sandbox_operation(
-			&snapshot.agent,
-			&saved.identity,
-		)
-		.is_some()
+		let current = if optional_tool(&snapshot.agent, &saved.identity)
+			|| crate::registry::system::switchable(&saved.definition)
 		{
-			scope.sandbox_metadata(&saved.identity.local()).await
+			scope.optional_tool_metadata(&saved.identity.local()).await
 		} else if aidash_domain::registry::bindings::sources::is_selection_decider(
 			&saved.definition,
 		) {
@@ -158,7 +185,9 @@ async fn check_binding(
 		};
 		let mut current = match current {
 			Ok(current) => current,
-			Err(Error::Forbidden) => return Ok(UseRecheck::Blocked(saved.identity.local())),
+			Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {
+				return Ok(UseRecheck::Blocked(saved.identity.local()));
+			}
 			Err(error) => return Err(error),
 		};
 		// A Built-in agent is stored without binding normalization; admission
@@ -166,6 +195,10 @@ async fn check_binding(
 		if current.binding_normalization.is_none() && current.kind == "agent" {
 			current.binding_normalization = saved.definition.binding_normalization.clone();
 		}
+		let current = aidash_domain::registry::bindings::memory_defaults::as_pinned(
+			current,
+			&saved.definition,
+		);
 		if aidash_domain::registry::rules::digest(&serde_json::to_value(current)?) != saved.digest {
 			return Err(if is_reference_embedding {
 				embedding_unavailable()
@@ -180,13 +213,32 @@ async fn check_binding(
 	})
 }
 
-pub async fn authorize(
+/// The refusal as the worker reports it: a policy denial that names its check pauses the Run, a
+/// source that is gone fails it. Neither is a bare `Forbidden`.
+fn refusal_error(refusal: RunRefusal) -> Error {
+	match refusal {
+		RunRefusal::Authority { check } => {
+			crate::authorization::worker_entry::policy_refusal(&check)
+		}
+		RunRefusal::Removed { check } => crate::authorization::worker_entry::unliftable_refusal(
+			&check,
+			"a record this Run read was deleted or withdrawn",
+		),
+	}
+}
+
+pub async fn authorize_target(
 	scope: &mut dyn RunGuardScope,
 	run: &RunMetadata,
 	read_context: bool,
-) -> Result<AgentConfig> {
+) -> Result<AuthorizedRunTarget> {
 	if !scope.run_visible(run).await? {
-		return Err(Error::Forbidden);
+		match scope.run_refusal(run).await? {
+			// Failure delivery only closes the Task and reads nothing a Run read, so a source
+			// that is gone must not strand it.
+			RunRefusal::Removed { .. } if !read_context => {}
+			refusal => return Err(refusal_error(refusal)),
+		}
 	}
 	let task = scope.task_read(run.task_id).await?;
 	let resource = scope.task_resource(&task).await?;
@@ -196,23 +248,43 @@ pub async fn authorize(
 		version: run.agent_version.clone(),
 	};
 	scope.require_live(run.task_id, &reference).await?;
-	let (entry, agent) = match recheck(scope, run, read_context).await? {
-		UseRecheck::Usable { entry, agent } => (entry, agent),
-		UseRecheck::Blocked(_) => return Err(Error::Forbidden),
-		UseRecheck::EmbeddingUnavailable(_) => return Err(embedding_unavailable()),
-	};
-	super::require_agent(scope.bundle(), &run.executor_subject(scope.node_id()))?;
-	scope.check_pinned(&entry).await?;
-	if !read_context {
-		// Failure delivery only closes the Task under current Task, Agent and
-		// installation authority. It cannot infer, read Sources or invoke Tools.
-		// A damaged inference context must not strand that durable obligation.
-		return Ok(*agent);
+	match recheck(scope, run, read_context).await? {
+		UseRecheck::Usable { entry, agent } => {
+			super::require_agent(scope.bundle(), &run.executor_subject(scope.node_id()))?;
+			scope.check_pinned(&entry).await?;
+			if !read_context {
+				// Failure delivery only closes the Task under current Task, Agent and
+				// installation authority. It cannot infer, read Sources or invoke Tools.
+				// A damaged inference context must not strand that durable obligation.
+				return Ok(AuthorizedRunTarget::Internal(agent));
+			}
+			if agent.needs_context_authority() {
+				scope.context_authority(run).await?;
+			}
+			Ok(AuthorizedRunTarget::Internal(agent))
+		}
+		UseRecheck::ExternalUsable { entry, seat } => {
+			// Direct External Agent seats retain the delegating requester's chain
+			// without requiring a synthetic internal `kind == "agent"` subject.
+			scope.check_pinned(&entry).await?;
+			Ok(AuthorizedRunTarget::External(seat))
+		}
+		UseRecheck::Blocked(_) => Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ReadRecheckFailed,
+		)),
+		UseRecheck::EmbeddingUnavailable(_) => Err(embedding_unavailable()),
 	}
-	if agent.needs_context_authority() {
-		scope.context_authority(run).await?;
+}
+
+pub async fn authorize(
+	scope: &mut dyn RunGuardScope,
+	run: &RunMetadata,
+	read_context: bool,
+) -> Result<AgentConfig> {
+	match authorize_target(scope, run, read_context).await? {
+		AuthorizedRunTarget::Internal(agent) => Ok(*agent),
+		AuthorizedRunTarget::External(_) => Err(Error::Forbidden),
 	}
-	Ok(*agent)
 }
 #[cfg(test)]
 mod tests;

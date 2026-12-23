@@ -17,11 +17,11 @@ pub(crate) async fn cut(id: Uuid, point: &str) -> Result<()> {
 	let marker = directory.join(format!("{id}.{point}.reached"));
 	tokio::fs::write(&marker, b"reached\n")
 		.await
-		.map_err(|e| Error::External(format!("fault marker: {e}")))?;
+		.map_err(|e| Error::Internal(format!("fault marker: {e}")))?;
 	let release = directory.join(format!("{id}.{point}.release"));
 	while !tokio::fs::try_exists(&release)
 		.await
-		.map_err(|e| Error::External(format!("fault release: {e}")))?
+		.map_err(|e| Error::Internal(format!("fault release: {e}")))?
 	{
 		tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 	}

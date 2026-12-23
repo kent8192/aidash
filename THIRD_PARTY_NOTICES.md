@@ -1,7 +1,8 @@
 # Third-party notices
 
 Aidash contains material adapted from the projects below. That material keeps
-its own license, and each notice is kept verbatim under `third_party/`.
+its own license. Notices are kept verbatim under `third_party/` or alongside
+the vendored files.
 Dependencies that Cargo and npm resolve are not listed here; their notices
 belong to the licensing work in [#124](https://github.com/kent8192/aidash/issues/124).
 
@@ -59,35 +60,6 @@ The content search looked for "Hindsight" across the tree and found no further
 adapted material. The other matches name the `hindsight_rust` engine or label
 it in the UI.
 
-## gpt-oss
-
-- Source: <https://huggingface.co/openai/gpt-oss-120b>
-- Revision: `b5c939de8f754692c1647ca79fbf85e8c1e70f8a`
-- License: Apache-2.0, in [third_party/gpt-oss/LICENSE](third_party/gpt-oss/LICENSE)
-
-Files that contain upstream material:
-
-- `crates/aidash-domain/assets/token-encodings/o200k_base.json.zst`: the upstream `tokenizer.json`, compressed with zstd, which counts the `o200k_base` Token Encoding (copy)
-
-The server embeds the file and checks it against the SHA-256 of the upstream
-`tokenizer.json` at the pinned revision before it counts anything. The notice
-is the upstream `LICENSE` at the same revision.
-
-## Gemma 4
-
-- Source: <https://huggingface.co/google/gemma-4-E4B-it>
-- Revision: `ee0ef6023621cff504d758262d4e04895a5af4a2`
-- License: Apache-2.0, in [third_party/gemma-4/LICENSE](third_party/gemma-4/LICENSE)
-
-Files that contain upstream material:
-
-- `crates/aidash-domain/assets/token-encodings/gemma4.json.zst`: the upstream `tokenizer.json`, compressed with zstd, which counts the `gemma4` Token Encoding (copy)
-
-The server embeds the file and checks it against the SHA-256 of the upstream
-`tokenizer.json` at the pinned revision before it counts anything. The model
-card names its terms and links to them rather than shipping a notice file, so
-the notice is the text published at <https://www.apache.org/licenses/LICENSE-2.0.txt>.
-
 ## Simple Icons
 
 - Source: <https://github.com/simple-icons/simple-icons>, packaged as
@@ -106,6 +78,17 @@ entry, and so under CC0-1.0, are copied: MiniMax carries its own terms and,
 like vendors without an icon, shows a one-letter mark. CC0 covers the drawings
 only; the logos remain their owners' trademarks. The notice is the package's
 `LICENSE.md` at the same version.
+
+## Anthropic skill-creator
+
+- Source [Anthropic Skills](https://github.com/anthropics/skills/tree/b9e19e6f44773509fbdd7001d77ff41a49a486c1/skills/skill-creator)
+- Revision `b9e19e6f44773509fbdd7001d77ff41a49a486c1`
+- License [Apache-2.0](crates/aidash-application/src/registry/system/skills/skill-creator/LICENSE.txt)
+
+The directory `crates/aidash-application/src/registry/system/skills/skill-creator/`
+contains the upstream files verbatim at their original relative paths (copy).
+Aidash publishes this material as a versioned Registry Skill. The separate
+`skill-creator-aidash.md` file describes how to use it within Aidash.
 
 ## Enterprise
 

@@ -83,6 +83,19 @@ pub async fn registry_create(
 }
 
 #[post(
+	"/api/registry/playbooks/import",
+	name = "registry-playbook-import",
+	auth = "protected"
+)]
+pub async fn import_playbook(
+	#[inject] service: Depends<RegistryManagement>,
+	#[inject] actor: Actor,
+	Json(file): Json<crate::apps::registry::serializers::contracts::PlaybookFile>,
+) -> ViewResult<Response> {
+	crate::http::json(service.import_playbook(actor, file).await)
+}
+
+#[post(
 	"/api/registry/mcp-tool-hint",
 	name = "registry-mcp-tool-hint",
 	auth = "protected"

@@ -1,6 +1,9 @@
 use super::*;
-use crate::ports::capabilities::outbound::{AuthorizedRun, FetchPolicy, OutboundScope};
-use aidash_domain::capabilities::outbound::failure_disclosure;
+use crate::ports::capabilities::outbound::FetchPolicy;
+use aidash_domain::capabilities::{
+	outbound::{attempted, completed, failure_disclosure},
+	records::Record,
+};
 use async_trait::async_trait;
 use rstest::{fixture, rstest};
 use serde_json::{Value, json};
@@ -27,6 +30,8 @@ struct State {
 	scopes: usize,
 	failures: Vec<String>,
 	load_state: Option<&'static str>,
+	/// How long an authority check waits for the database during the fetch.
+	check_wait: StdDuration,
 }
 fn temporary() -> Error {
 	Error::TemporaryDatabase(Box::new(std::io::Error::other("pool timed out")))
@@ -79,7 +84,32 @@ fn repository() -> Repository {
 		scopes: 0,
 		failures: vec![],
 		load_state: None,
+		check_wait: StdDuration::ZERO,
 	})))
+}
+impl Repository {
+	fn begin_scope(&self, record: &Record) -> Result<Scope> {
+		let mut state = self.0.lock().unwrap();
+		assert_eq!(record.owner, "owner");
+		assert_eq!(record.tenant, "tenant");
+		state.calls.push("begin".into());
+		state.pause("begin_temporary")?;
+		if state.in_flight() {
+			state.pause("monitor_begin_temporary")?;
+		}
+		if state.failure == "begin" || (state.failure == "begin_after_fetch" && state.fetched) {
+			return Err(Error::Forbidden);
+		}
+		state.scopes += 1;
+		Ok(Scope {
+			state: self.0.clone(),
+			pending: None,
+		})
+	}
+}
+struct AuthorizedRun {
+	id: Uuid,
+	thread_id: Uuid,
 }
 #[async_trait]
 impl OutboundRepository for Repository {
@@ -98,28 +128,64 @@ impl OutboundRepository for Repository {
 		state.calls.push("snapshot".into());
 		state.pause("snapshot_temporary")?;
 		if state.failure == "snapshot" {
-			Err(Error::External("snapshot failed".into()))
+			Err(Error::Internal("snapshot failed".into()))
 		} else {
 			Ok(state.record.clone())
 		}
 	}
-	async fn begin(&self, record: &Record) -> Result<Box<dyn OutboundScope + '_>> {
-		let mut state = self.0.lock().unwrap();
-		assert_eq!(record.owner, "owner");
-		assert_eq!(record.tenant, "tenant");
-		state.calls.push("begin".into());
-		state.pause("begin_temporary")?;
-		if state.in_flight() {
-			state.pause("monitor_begin_temporary")?;
+	async fn check_withdrawn(&self, _outside: &mut OutsideTx, record: &Record) -> Result<()> {
+		let wait = self.0.lock().unwrap().check_wait;
+		tokio::time::sleep(wait).await;
+		let mut scope = self.begin_scope(record)?;
+		let checked = async {
+			let current = scope.load(record.id).await?;
+			scope.authorize(&current).await?;
+			Ok(None)
 		}
-		if state.failure == "begin" || (state.failure == "begin_after_fetch" && state.fetched) {
-			return Err(Error::Forbidden);
+		.await;
+		scope.finish(checked).await.map(|_| ())
+	}
+	async fn admit_attempt(
+		&self,
+		_outside: &mut OutsideTx,
+		snapshot: &Record,
+		now: chrono::DateTime<chrono::Utc>,
+		deadline: chrono::DateTime<chrono::Utc>,
+	) -> Result<Option<Record>> {
+		let mut scope = self.begin_scope(snapshot)?;
+		let accepted = async {
+			let mut record = scope.load(snapshot.id).await?;
+			if record.state != "approved" {
+				return Ok(None);
+			}
+			attempted(&mut record, now, deadline);
+			scope.authorize(&record).await?;
+			scope.update(&mut record).await?;
+			Ok(Some(record))
 		}
-		state.scopes += 1;
-		Ok(Box::new(Scope {
-			state: self.0.clone(),
-			pending: None,
-		}))
+		.await;
+		scope.finish(accepted).await
+	}
+	async fn complete_attempt(
+		&self,
+		_outside: &mut OutsideTx,
+		record: &Record,
+		status: u16,
+		bytes: &[u8],
+		final_url: &str,
+	) -> Result<()> {
+		let mut scope = self.begin_scope(record)?;
+		let result = async {
+			let mut record = scope.load(record.id).await?;
+			let run = scope.authorize(&record).await?;
+			let (file_id, digest) = scope.put(record.area_id, bytes).await?;
+			completed(&mut record, file_id, digest, status, bytes, final_url);
+			scope.update(&mut record).await?;
+			scope.event(&run, record.id, status).await?;
+			Ok(None)
+		}
+		.await;
+		scope.finish(result).await.map(|_| ())
 	}
 	async fn fail(&self, id: Uuid, message: &str) -> Result<()> {
 		let mut state = self.0.lock().unwrap();
@@ -127,7 +193,7 @@ impl OutboundRepository for Repository {
 		state.calls.push(format!("fail:{message}"));
 		state.failures.push(message.into());
 		if state.failure == "fail" {
-			return Err(Error::External("uncertain update failed".into()));
+			return Err(Error::Internal("uncertain update failed".into()));
 		}
 		if matches!(state.record.state.as_str(), "approved" | "attempted") {
 			state.record.state = "uncertain".into();
@@ -140,6 +206,7 @@ impl OutboundRepository for Repository {
 impl OutboundTransport for Repository {
 	async fn fetch(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		url: &str,
 		targets: &Value,
 		policy: &FetchPolicy,
@@ -166,13 +233,16 @@ impl OutboundTransport for Repository {
 				Ok((201, b"hello".to_vec(), "https://example.com/final".into()))
 			}
 			Fetch::Limit => Err(Error::Invalid("OUTBOUND_RESPONSE_LIMIT".into())),
-			Fetch::Rejected => Err(Error::External("transport rejected".into())),
+			Fetch::Rejected => Err(Error::upstream(
+				crate::upstream::Service::Web,
+				"fetch outbound document",
+				"transport rejected",
+			)),
 			Fetch::Pending => std::future::pending().await,
 		}
 	}
 }
-#[async_trait]
-impl OutboundScope for Scope {
+impl Scope {
 	async fn load(&mut self, id: Uuid) -> Result<Record> {
 		let mut state = self.state.lock().unwrap();
 		assert_eq!(id, state.record.id);
@@ -211,7 +281,7 @@ impl OutboundScope for Scope {
 			let mut state = self.state.lock().unwrap();
 			state.calls.push(format!("update:{}", record.state));
 			if state.failure == "update" && record.state == "completed" {
-				return Err(Error::External("update failed".into()));
+				return Err(Error::Internal("update failed".into()));
 			}
 		}
 		record.revision += 1;
@@ -224,7 +294,7 @@ impl OutboundScope for Scope {
 		assert_eq!(bytes, b"hello");
 		state.calls.push("put".into());
 		if state.failure == "put" {
-			Err(Error::External("put failed".into()))
+			Err(Error::Internal("put failed".into()))
 		} else {
 			Ok((Uuid::from_u128(6), "digest".into()))
 		}
@@ -237,12 +307,12 @@ impl OutboundScope for Scope {
 		let mut state = self.state.lock().unwrap();
 		state.calls.push("event".into());
 		if state.failure == "event" {
-			Err(Error::External("event failed".into()))
+			Err(Error::Internal("event failed".into()))
 		} else {
 			Ok(())
 		}
 	}
-	async fn finish(self: Box<Self>, result: Result<Option<Record>>) -> Result<Option<Record>> {
+	async fn finish(self, result: Result<Option<Record>>) -> Result<Option<Record>> {
 		let mut state = self.state.lock().unwrap();
 		if result.is_err() {
 			state.calls.push("rollback".into());
@@ -256,7 +326,7 @@ impl OutboundScope for Scope {
 		if (state.failure == "admission_commit" && phase == "attempted")
 			|| (state.failure == "finish" && phase == "completed")
 		{
-			return Err(Error::External(format!("{phase} commit failed")));
+			return Err(Error::Internal(format!("{phase} commit failed")));
 		}
 		if let Some(record) = &self.pending {
 			state.record = record.clone();
@@ -265,7 +335,21 @@ impl OutboundScope for Scope {
 	}
 }
 async fn execute(repository: &Repository) -> Result<()> {
-	drive(repository, repository, Uuid::from_u128(1)).await
+	let transport: Arc<dyn OutboundTransport> = Arc::new(repository.clone());
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| drive(outside, repository, transport, Uuid::from_u128(1)).await,
+	))
+	.await
+}
+
+async fn reconcile(repository: &Repository, _transport: &Repository, id: Uuid) {
+	let transport: Arc<dyn OutboundTransport> = Arc::new(repository.clone());
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| super::reconcile(outside, repository, transport, id).await,
+	))
+	.await
 }
 
 #[rstest]
@@ -430,13 +514,29 @@ async fn withdrawn_authority_cancels_the_pending_channel_and_does_not_publish(
 
 #[rstest]
 #[tokio::test(start_paused = true)]
+async fn a_check_that_outlasts_the_time_limit_keeps_a_fetch_that_already_finished(
+	repository: Repository,
+) {
+	{
+		let mut state = repository.0.lock().unwrap();
+		state.fetch = Fetch::Slow;
+		state.check_wait = StdDuration::from_secs(100);
+	}
+	execute(&repository).await.unwrap();
+	let state = repository.0.lock().unwrap();
+	assert_eq!(state.record.state, "completed");
+	assert!(state.failures.is_empty());
+}
+
+#[rstest]
+#[tokio::test(start_paused = true)]
 async fn the_sixty_second_timeout_keeps_the_original_outer_recovery_classification(
 	repository: Repository,
 ) {
 	repository.0.lock().unwrap().fetch = Fetch::Pending;
 	let before = tokio::time::Instant::now();
 	let error = execute(&repository).await.unwrap_err();
-	assert!(matches!(error,Error::External(message) if message=="outbound timeout"));
+	assert!(matches!(error,Error::Upstream(failure) if failure.to_string()=="outbound timeout"));
 	assert_eq!(before.elapsed(), StdDuration::from_secs(60));
 	let state = repository.0.lock().unwrap();
 	assert_eq!(state.record.state, "attempted");
@@ -486,7 +586,7 @@ async fn a_failed_uncertain_update_is_returned_without_reporting_success(reposit
 		state.failure = "fail";
 	}
 	assert!(
-		matches!(execute(&repository).await,Err(Error::External(message)) if message=="uncertain update failed")
+		matches!(execute(&repository).await,Err(Error::Internal(message)) if message=="uncertain update failed")
 	);
 	let state = repository.0.lock().unwrap();
 	assert!(!state.fetched);

@@ -56,6 +56,7 @@ struct State {
 	/// The Home events written for a declined call.
 	declined: Vec<Value>,
 	requests: Vec<(String, Value)>,
+	non_human: bool,
 }
 #[derive(Clone, Default)]
 struct Repository {
@@ -129,6 +130,7 @@ fn grant(required: bool) -> Grant {
 }
 fn description() -> Description {
 	Description {
+		node_handoff: None,
 		authorization_details: Vec::new(),
 		grant_id: Uuid::from_u128(4),
 		source_node: "aidash://home/airy-hawk-2lu4as22".into(),
@@ -221,7 +223,11 @@ impl HomeRepository for Repository {
 		let value = {
 			let mut state = self.state.lock().unwrap();
 			if state.rpc_fails {
-				return Err(Error::External("receiver unavailable".into()));
+				return Err(Error::upstream(
+					crate::upstream::Service::Federation,
+					"call receiver",
+					"receiver unavailable",
+				));
 			}
 			if state
 				.rpc_error
@@ -282,7 +288,7 @@ impl HomeScope for Scope {
 			tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 		}
 		if fail {
-			return Err(Error::External("journal unavailable".into()));
+			return Err(Error::Internal("journal unavailable".into()));
 		}
 		Ok(())
 	}
@@ -299,6 +305,9 @@ impl HomeScope for Scope {
 
 	fn identity(&self) -> ExecutionPrincipal {
 		principal()
+	}
+	fn is_human(&self) -> bool {
+		!self.repository.state.lock().unwrap().non_human
 	}
 	fn resource(&self, kind: &str, id: Uuid, attributes: Value) -> Resource {
 		Resource {
@@ -372,7 +381,12 @@ impl HomeScope for Scope {
 		Ok(())
 	}
 	async fn requester_grant(&mut self, _: Uuid, _: Uuid) -> Result<Option<Grant>> {
-		Ok(Some(grant(self.repository.state.lock().unwrap().semantic)))
+		let state = self.repository.state.lock().unwrap();
+		// The repository filters requester grants by the signed-in subject.
+		Ok(state
+			.grant_root
+			.is_none_or(|root| root == "requester")
+			.then(|| grant(state.semantic)))
 	}
 	async fn binding(&mut self, grant: Uuid) -> Result<Option<HomeBinding>> {
 		let changed = self.repository.state.lock().unwrap().binding_changed;
@@ -446,7 +460,7 @@ impl HomeScope for Scope {
 	async fn mark_activated(&mut self, _: Uuid) -> Result<()> {
 		self.repository.call("mark_activated");
 		if self.repository.state.lock().unwrap().mark_activated_fails {
-			return Err(Error::External("binding unavailable".into()));
+			return Err(Error::Internal("binding unavailable".into()));
 		}
 		Ok(())
 	}
@@ -546,7 +560,7 @@ async fn failed_receiver_cancel_keeps_home_ledger_open() {
 		RemoteExecutionControl::Cancel,
 	)
 	.await;
-	assert!(matches!(result, Err(Error::External(_))));
+	assert!(matches!(result, Err(Error::Upstream(_))));
 	assert!(!repository.calls().contains(&"revoke".into()));
 	assert!(repository.state.lock().unwrap().cancelled.is_none());
 }
@@ -636,7 +650,11 @@ const ACTIVATE: &str = "/activate";
 #[case::refused(Error::RemoteExecutionRefused(
 	aidash_domain::federation::execution::Refusal::Policy
 ))]
-#[case::unreachable(Error::External("remote execution authority unavailable".into()))]
+#[case::unreachable(Error::upstream(
+	crate::upstream::Service::Federation,
+	"call receiver",
+	"remote execution authority unavailable"
+))]
 #[tokio::test]
 async fn a_refused_activation_after_admission_tells_the_tool_the_delegation_may_have_partly_happened(
 	#[case] error: Error,
@@ -802,7 +820,11 @@ async fn delegation_reuses_the_attested_task_model_of_a_fixed_model_agent(
 		// Observe grant selection before the receiver performs admission.
 		state.rpc_error = Some((
 			"/admissions",
-			Error::External("admission unavailable".into()),
+			Error::upstream(
+				crate::upstream::Service::Federation,
+				"call receiver",
+				"admission unavailable",
+			),
 		));
 	}
 	// A fixed-model Agent's binding snapshot has no Task Model; its inspection
@@ -827,7 +849,9 @@ async fn delegation_reuses_the_attested_task_model_of_a_fixed_model_agent(
 		Some(&requested),
 	)
 	.await;
-	assert!(matches!(result, Err(Error::External(message)) if message == "admission unavailable"));
+	assert!(
+		matches!(result, Err(Error::Upstream(failure)) if failure.to_string() == "admission unavailable")
+	);
 	assert_eq!(
 		repository
 			.calls()
@@ -945,7 +969,14 @@ async fn status_fanout_is_bounded_and_preserves_grant_order() {
 		state.grants = GRANTS;
 		state.delay_status = true;
 	}
-	let statuses = list(&repository, task().id).await.unwrap();
+	let repository = Arc::new(repository);
+	let repo = Arc::clone(&repository);
+	let statuses = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| list(outside, repo, task().id).await,
+	))
+	.await
+	.unwrap();
 	assert_eq!(
 		statuses.iter().map(|s| s.grant.id).collect::<Vec<_>>(),
 		(4..4 + GRANTS as u128)
@@ -977,7 +1008,14 @@ async fn slow_peer_status_preserves_home_owned_human_continuations() {
 		state.human_requests = vec![request.clone()];
 	}
 	let start = tokio::time::Instant::now();
-	let statuses = list(&repository, task().id).await.unwrap();
+	let repository = Arc::new(repository);
+	let repo = Arc::clone(&repository);
+	let statuses = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| list(outside, repo, task().id).await,
+	))
+	.await
+	.unwrap();
 	assert_eq!(start.elapsed(), std::time::Duration::from_secs(2));
 	assert!(statuses[0].unavailable);
 	assert_eq!(statuses[0].human_requests.len(), 1);
@@ -1005,7 +1043,14 @@ async fn authority_recheck_uses_the_same_status_deadline() {
 		state.delay_recheck = true;
 	}
 	let start = tokio::time::Instant::now();
-	let statuses = list(&repository, task().id).await.unwrap();
+	let repository = Arc::new(repository);
+	let repo = Arc::clone(&repository);
+	let statuses = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| list(outside, repo, task().id).await,
+	))
+	.await
+	.unwrap();
 	assert_eq!(start.elapsed(), std::time::Duration::from_secs(2));
 	assert!(statuses[0].unavailable);
 	assert_eq!(statuses[0].semantic.reason, Some(Failure::Unavailable));
@@ -1037,7 +1082,14 @@ async fn ended_grant_cleanup_failure_is_isolated(
 		state.replies = vec![activation(), ended];
 	}
 
-	let statuses = list(&repository, task().id).await.unwrap();
+	let repository = Arc::new(repository);
+	let repo = Arc::clone(&repository);
+	let statuses = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| list(outside, repo, task().id).await,
+	))
+	.await
+	.unwrap();
 
 	assert_eq!(statuses.len(), 2);
 	assert!(!statuses[0].unavailable);
@@ -1094,7 +1146,13 @@ async fn terminal_remote_run_reports_its_cause_without_recovery(
 	}
 
 	// Act
-	let statuses = list(&repository, task().id).await.unwrap();
+	let repository = Arc::new(repository);
+	let statuses = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| list(outside, repository, task().id).await,
+	))
+	.await
+	.unwrap();
 
 	// Assert
 	assert_eq!(statuses[0].semantic.reason, Some(Failure::Unavailable));
@@ -1127,7 +1185,13 @@ async fn paused_remote_run_never_waits_on_a_scheduled_semantic_retry(
 	}
 
 	// Act
-	let statuses = list(&repository, task().id).await.unwrap();
+	let repository = Arc::new(repository);
+	let statuses = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| list(outside, repository, task().id).await,
+	))
+	.await
+	.unwrap();
 
 	// Assert
 	assert_eq!(
@@ -1337,7 +1401,13 @@ async fn a_list_shows_the_paused_call_only_to_someone_who_may_decline_it() {
 			state.replies = vec![paused.clone()];
 			state.denied = denied;
 		}
-		let statuses = list(&repository, task().id).await.unwrap();
+		let repository = Arc::new(repository);
+		let statuses = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async move |outside| list(outside, repository, task().id).await,
+		))
+		.await
+		.unwrap();
 		let call = statuses[0]
 			.execution
 			.as_ref()
@@ -1350,7 +1420,13 @@ async fn a_list_shows_the_paused_call_only_to_someone_who_may_decline_it() {
 async fn requester_list_survives_unreachable_holder_task_read() {
 	let repository = Repository::default();
 	repository.state.lock().unwrap().task_read_unreachable = true;
-	let statuses = list(&repository, task().id).await.unwrap();
+	let repository = Arc::new(repository);
+	let statuses = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| list(outside, repository, task().id).await,
+	))
+	.await
+	.unwrap();
 	assert_eq!(statuses.len(), 1);
 	assert!(statuses[0].requester);
 }
@@ -1423,4 +1499,89 @@ async fn a_person_answers_a_sleeping_remote_run_after_its_grants_lifetime() {
 	.await;
 	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
 	assert!(!repository.calls().contains(&"answer_human".to_owned()));
+}
+
+#[rstest]
+#[tokio::test]
+async fn recompact_rechecks_semantic_authority_forwards_pause_id_and_preserves_exhaustion() {
+	let pause_id = Uuid::from_u128(88);
+	let exhaustion: aidash_domain::context::recovery::SummaryExhaustion =
+		serde_json::from_value(json!({
+			"pause_id": pause_id,
+			"scope": "until_accepted",
+			"used": 8,
+			"limit": 8,
+			"last_reduction_tokens": 900,
+			"needed_tokens": 3100
+		}))
+		.unwrap();
+	let repository = Repository::default();
+	{
+		let mut state = repository.state.lock().unwrap();
+		state.semantic = true;
+		state.replies.push(json!({
+			"grant_id": Uuid::from_u128(4),
+			"admission_id": Uuid::from_u128(5),
+			"run_id": Uuid::from_u128(5),
+			"phase": RemoteExecutionPhase::Thinking,
+			"control": RemoteExecutionControlState::Paused,
+			"error": null,
+			"context_reason": "summary_allowance_exhausted",
+			"summary_exhaustion": exhaustion
+		}));
+	}
+	let activation = control(
+		&repository,
+		task().id,
+		Uuid::from_u128(4),
+		RemoteExecutionControl::Recompact { pause_id },
+	)
+	.await
+	.unwrap();
+	assert_eq!(activation.summary_exhaustion, Some(exhaustion));
+	let calls = repository.calls();
+	let reset = calls.iter().position(|c| c == "resume_semantic").unwrap();
+	let rpc = calls.iter().position(|c| c.ends_with("/control")).unwrap();
+	assert!(reset < rpc);
+	assert!(calls.contains(&"task.read".into()));
+	let requests = repository.state.lock().unwrap().requests.clone();
+	let (_, body) = requests.last().unwrap();
+	assert_eq!(body["action"], json!({"recompact": {"pause_id": pause_id}}));
+}
+
+#[rstest]
+#[case::agent(true, false, false)]
+#[case::administrator(false, true, false)]
+#[case::non_requester(false, false, true)]
+#[tokio::test]
+async fn recompact_rejects_agents_administrators_and_non_requesters_before_peer_rpc(
+	#[case] non_human: bool,
+	#[case] administrator: bool,
+	#[case] non_requester: bool,
+) {
+	let repository = Repository {
+		deployment_administrator: administrator,
+		..Default::default()
+	};
+	{
+		let mut state = repository.state.lock().unwrap();
+		state.non_human = non_human;
+		if non_requester {
+			state.grant_root = Some("other");
+		}
+	}
+	let result = control(
+		&repository,
+		task().id,
+		Uuid::from_u128(4),
+		RemoteExecutionControl::Recompact {
+			pause_id: Uuid::from_u128(88),
+		},
+	)
+	.await;
+	assert!(
+		matches!(result, Err(Error::Forbidden | Error::ForbiddenBecause(_))),
+		"{result:?}"
+	);
+	assert!(repository.state.lock().unwrap().requests.is_empty());
 }

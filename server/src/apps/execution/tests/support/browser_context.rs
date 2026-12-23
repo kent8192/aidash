@@ -1,6 +1,6 @@
 //! Browser contexts for #484 regressions and Tenant administration fixtures.
 //!
-//! The shared `api_token` bearer is one Deployment Administrator; a browser
+//! A Host Access token acts for a Deployment Administrator; a browser
 //! session acting in the `deployment_administrator` context is the other. Both
 //! must be refused on every Tenant content route. Tenant administration
 //! (credentials, Nodes, Node registrations, Peer Mappings) is only open to a

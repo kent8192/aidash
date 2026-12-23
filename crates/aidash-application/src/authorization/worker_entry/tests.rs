@@ -1,6 +1,6 @@
 use super::*;
 use crate::Error;
-use aidash_domain::{RawRun, context::Context};
+use aidash_domain::{RawRun, context::Context, registry::AgentConfig};
 use async_trait::async_trait;
 use rstest::{fixture, rstest};
 use serde_json::json;
@@ -17,7 +17,7 @@ fn run() -> Run {
 		"node":"brave-otter-k3m9q2xa","home_node":"aidash://home","agent_id":"agent","agent_version":"1",
 		"phase":"READY","control":"ACTIVE","step":4,"revision":7,
 		"observed_input_seq":9,"ledger_worker_ready":true,"error":null,
-		"lease_owner":null,"lease_until":null,"updated_at":"2030-01-01T00:00:00Z",
+		"lease_owner":null,"updated_at":"2030-01-01T00:00:00Z",
 		"context":Context::default(),
 		"pending":{"state_version":1,"data":{},"recovery":{"retry":null,"lease_recoveries":1}}
 	}))
@@ -111,7 +111,7 @@ impl WorkerEntryRepository<Scope> for Repository {
 		scope: &mut Scope,
 		run: &RunMetadata,
 		read_context: bool,
-	) -> Result<AgentConfig> {
+	) -> Result<crate::authorization::execution::guard::AuthorizedRunTarget> {
 		assert!(!scope.remote);
 		assert_eq!(run.thread_id, Uuid::from_u128(3));
 		self.step(if read_context {
@@ -120,7 +120,11 @@ impl WorkerEntryRepository<Scope> for Repository {
 			"authorize_delivery"
 		})
 		.await?;
-		Ok(agent(self.0.lock().unwrap().files))
+		Ok(
+			crate::authorization::execution::guard::AuthorizedRunTarget::Internal(Box::new(agent(
+				self.0.lock().unwrap().files,
+			))),
+		)
 	}
 	async fn initialize(&self, scope: &Scope, run: &Run, config: &AgentConfig) -> Result<()> {
 		assert!(!scope.remote);
@@ -165,7 +169,12 @@ async fn local_execution_authorizes_before_optional_initialization(
 	run.control = control;
 	let entry = execution(&repository, &run).await.unwrap();
 	assert!(!entry.remote);
-	assert_eq!(entry.agent.core_capabilities.enabled(), files);
+	let crate::authorization::execution::guard::AuthorizedRunTarget::Internal(admitted) =
+		&entry.agent
+	else {
+		panic!("expected internal agent target");
+	};
+	assert_eq!(admitted.core_capabilities.enabled(), files);
 	let mut expected = vec!["receiver", "local", "authorize_execution", "scratch"];
 	assert_eq!(entry.scratch_space_id, Some(Uuid::from_u128(42)));
 	if initialized {
@@ -259,7 +268,20 @@ async fn runs_without_a_grant_never_execute(
 	} else {
 		execution(&repository, &run).await
 	};
-	assert!(matches!(entry, Err(crate::Error::Forbidden)));
+	// Both name the check. Execution fails the Run, which no person can lift; delivery of a
+	// failure cannot fail again, so it pauses.
+	match entry {
+		Err(Error::Conflict(message)) if !delivery_only => {
+			assert!(
+				message.contains("step admission: local_lease refused"),
+				"{message}"
+			)
+		}
+		Err(Error::AuthorityRefused(refusal)) if delivery_only => {
+			assert_eq!(refusal.action.as_deref(), Some("local_lease"))
+		}
+		other => panic!("{:?}", other.err()),
+	}
 	let state = repository.0.lock().unwrap();
 	assert_eq!(state.calls, vec!["receiver", "local"]);
 	assert_eq!(state.alive, 0);
@@ -298,8 +320,21 @@ async fn every_entry_denial_stops_before_effects_and_releases_owned_authority(
 		assert!(
 			matches!(result, Err(Error::AuthorityRefused(ref refusal)) if refusal.tool == "scratch_space")
 		);
-	} else {
+	} else if failure == "receiver" {
 		assert!(matches!(result, Err(Error::Forbidden)));
+	} else {
+		// Every other refusal names its check instead of reaching the harness as a bare
+		// `Forbidden`.
+		let check = match failure {
+			"local" => "local_lease",
+			"authorize_execution" => "authorize",
+			other => other,
+		};
+		assert!(
+			matches!(result, Err(Error::AuthorityRefused(ref refusal))
+				if refusal.tool == "step admission" && refusal.action.as_deref() == Some(check)),
+			"{failure}"
+		);
 	}
 	let state = repository.0.lock().unwrap();
 	let mut expected = vec![

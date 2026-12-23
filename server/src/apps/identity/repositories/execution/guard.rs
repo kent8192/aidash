@@ -54,7 +54,7 @@ impl UseRecheckScope for UseGuard<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn sandbox_metadata(&mut self, reference: &EntityRef) -> Result<Entry> {
+	async fn optional_tool_metadata(&mut self, reference: &EntityRef) -> Result<Entry> {
 		catalog::readable(self.access, reference)
 			.await
 			.map_err(Into::into)
@@ -67,6 +67,14 @@ impl UseRecheckScope for UseGuard<'_> {
 			aidash_application::Error::Invalid("Run has no admitted Binding snapshot".into())
 		})
 	}
+	async fn external_agent_seat(
+		&mut self,
+		run: &RunMetadata,
+	) -> Result<Option<aidash_domain::external_agent::ExternalAgentSnapshot>> {
+		crate::apps::execution::models::Run::external_agent_seat_in(&mut **self.access.tx, run.id)
+			.await
+			.map_err(Into::into)
+	}
 }
 
 /// The Binding snapshot a Run executing here was admitted with, if it has one. A damaged
@@ -76,9 +84,28 @@ async fn stored_snapshot(
 	access: &mut Access,
 	run: &RunMetadata,
 ) -> Result<Option<aidash_domain::registry::bindings::BindingSnapshot>> {
-	crate::apps::execution::models::Run::binding_snapshot_in(&mut **access.tx, run.id)
-		.await
-		.map_err(Into::into)
+	let Some(value) = crate::apps::execution::models::Run::cached_binding_snapshot_in(
+		&mut **access.tx,
+		&access.journal_cache,
+		&access.node_id,
+		run.id,
+		&access.identity.tenant,
+		Some(run.node.as_str()),
+		Some(run.thread_id),
+	)
+	.await?
+	else {
+		return Ok(None);
+	};
+	match serde_json::from_value::<aidash_domain::registry::bindings::BindingSnapshot>(value) {
+		Ok(snapshot) => Ok(Some(snapshot)),
+		// Match `Run::binding_snapshot_in`: a damaged context yields None rather than an error.
+		Err(_) => {
+			crate::apps::execution::models::Run::binding_snapshot_in(&mut **access.tx, run.id)
+				.await
+				.map_err(Into::into)
+		}
+	}
 }
 
 /// The first definition a Run may no longer use, or none (the Use Recheck). A Run without a
@@ -95,7 +122,14 @@ pub(crate) async fn use_block(
 	if local_only && !run.is_local(&access.node_id) {
 		return Ok(None);
 	}
-	let binding = stored_snapshot(access, run).await?.is_some();
+	let is_external =
+		crate::apps::execution::models::Run::is_external_agent_seat_in(&mut **access.tx, run.id)
+			.await?;
+	let binding = if is_external {
+		false
+	} else {
+		stored_snapshot(access, run).await?.is_some()
+	};
 	Ok(recheck(&mut UseGuard { access }, run, binding)
 		.await?
 		.blocked())
@@ -129,7 +163,15 @@ impl RunGuardScope for RunGuard<'_> {
 			run.id,
 		)
 		.await?;
+		// A block left by an earlier walk of this authority is not this check's.
+		self.access.read_block = None;
 		self.access.run_visible(run).await.map_err(Into::into)
+	}
+	async fn run_refusal(
+		&mut self,
+		_: &RunMetadata,
+	) -> Result<aidash_application::ports::authorization::guard::RunRefusal> {
+		self.access.run_refusal().map_err(Into::into)
 	}
 	async fn task_read(&mut self, task: Uuid) -> Result<Task> {
 		self.access.task_read(task).await.map_err(Into::into)
@@ -195,7 +237,7 @@ impl UseRecheckScope for RunGuard<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn sandbox_metadata(&mut self, reference: &EntityRef) -> Result<Entry> {
+	async fn optional_tool_metadata(&mut self, reference: &EntityRef) -> Result<Entry> {
 		catalog::readable(self.access, reference)
 			.await
 			.map_err(Into::into)
@@ -213,5 +255,13 @@ impl UseRecheckScope for RunGuard<'_> {
 			.ok_or_else(|| {
 				aidash_application::Error::Invalid("Run has no admitted Binding snapshot".into())
 			})
+	}
+	async fn external_agent_seat(
+		&mut self,
+		run: &RunMetadata,
+	) -> Result<Option<aidash_domain::external_agent::ExternalAgentSnapshot>> {
+		crate::apps::execution::models::Run::external_agent_seat_in(&mut **self.access.tx, run.id)
+			.await
+			.map_err(Into::into)
 	}
 }

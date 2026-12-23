@@ -1,0 +1,363 @@
+[
+  {
+    "name": "delegated ask",
+    "document": {
+      "participants": [
+        {
+          "id": "a",
+          "agent": "research@1.0.0",
+          "why": "standard"
+        },
+        {
+          "id": "b",
+          "agent": "research@1.0.0",
+          "why": "standard"
+        },
+        {
+          "id": "c",
+          "agent": "research@1.0.0",
+          "why": "standard"
+        }
+      ],
+      "threads": [
+        {
+          "id": "link-ab",
+          "participants": ["a", "b"],
+          "writers": ["a", "b"],
+          "ask": [["a", "b"]],
+          "pass": [],
+          "why": "standard"
+        },
+        {
+          "id": "link-bc",
+          "participants": ["b", "c"],
+          "writers": ["b", "c"],
+          "ask": [["b", "c"]],
+          "pass": [],
+          "why": "standard"
+        }
+      ],
+      "entry_points": ["a"],
+      "exit_points": ["a"],
+      "why_entry_exit": "standard"
+    },
+    "steps": ["ask:ab:b", "ask:bc:c", "return", "return", "return"]
+  },
+  {
+    "name": "bounded return to entry",
+    "document": {
+      "participants": [
+        {
+          "id": "a",
+          "agent": "research@1.0.0",
+          "why": "standard"
+        },
+        {
+          "id": "b",
+          "agent": "research@1.0.0",
+          "why": "standard"
+        }
+      ],
+      "threads": [
+        {
+          "id": "link-ab",
+          "participants": ["a", "b"],
+          "writers": ["a", "b"],
+          "ask": [],
+          "pass": [["a", "b"]],
+          "why": "standard"
+        },
+        {
+          "id": "link-ba",
+          "participants": ["a", "b"],
+          "writers": ["a", "b"],
+          "ask": [],
+          "pass": [["b", "a"]],
+          "why": "standard",
+          "back": [
+            {
+              "pair": ["b", "a"],
+              "rounds": 2
+            }
+          ]
+        }
+      ],
+      "entry_points": ["a"],
+      "exit_points": ["a"],
+      "why_entry_exit": "standard"
+    },
+    "steps": ["pass", "pass", "pass", "pass", "return"]
+  },
+  {
+    "name": "reciprocal asks",
+    "document": {
+      "participants": [
+        {
+          "id": "a",
+          "agent": "research@1.0.0",
+          "why": "standard"
+        },
+        {
+          "id": "b",
+          "agent": "research@1.0.0",
+          "why": "standard"
+        }
+      ],
+      "threads": [
+        {
+          "id": "link-ab",
+          "participants": ["a", "b"],
+          "writers": ["a", "b"],
+          "ask": [
+            ["a", "b"],
+            ["b", "a"]
+          ],
+          "pass": [],
+          "why": "standard"
+        }
+      ],
+      "entry_points": ["a"],
+      "exit_points": ["a"],
+      "why_entry_exit": "standard"
+    },
+    "steps": ["ask:ab:b", "return", "return"]
+  },
+  {
+    "name": "board",
+    "document": {
+      "participants": [
+        {
+          "id": "a",
+          "agent": "research@1.0.0",
+          "why": "standard"
+        },
+        {
+          "id": "b",
+          "agent": "research@1.0.0",
+          "why": "standard"
+        },
+        {
+          "id": "c",
+          "agent": "research@1.0.0",
+          "why": "standard"
+        }
+      ],
+      "threads": [
+        {
+          "id": "link-abc",
+          "participants": ["a", "b", "c"],
+          "writers": ["a", "b", "c"],
+          "ask": [
+            ["a", "b"],
+            ["a", "c"],
+            ["b", "a"],
+            ["b", "c"],
+            ["c", "a"],
+            ["c", "b"]
+          ],
+          "pass": [],
+          "why": "standard",
+          "wake": "named"
+        }
+      ],
+      "entry_points": ["a"],
+      "exit_points": ["a"],
+      "why_entry_exit": "standard"
+    },
+    "steps": ["ask:abc:c", "return", "return"]
+  },
+  {
+    "name": "independent entries",
+    "document": {
+      "participants": [
+        {
+          "id": "a",
+          "agent": "research@1.0.0",
+          "why": "standard"
+        },
+        {
+          "id": "b",
+          "agent": "research@1.0.0",
+          "why": "standard"
+        }
+      ],
+      "threads": [],
+      "entry_points": ["a", "b"],
+      "exit_points": ["a", "b"],
+      "why_entry_exit": "standard"
+    },
+    "steps": ["return", "return"]
+  },
+  {
+    "name": "two entries join",
+    "document": {
+      "participants": [
+        {
+          "id": "a",
+          "agent": "research@1.0.0",
+          "why": "standard"
+        },
+        {
+          "id": "b",
+          "agent": "research@1.0.0",
+          "why": "standard"
+        },
+        {
+          "id": "c",
+          "agent": "research@1.0.0",
+          "why": "standard"
+        }
+      ],
+      "threads": [
+        {
+          "id": "link-ac",
+          "participants": ["a", "c"],
+          "writers": ["a", "c"],
+          "ask": [],
+          "pass": [["a", "c"]],
+          "why": "standard"
+        },
+        {
+          "id": "link-bc",
+          "participants": ["b", "c"],
+          "writers": ["b", "c"],
+          "ask": [],
+          "pass": [["b", "c"]],
+          "why": "standard"
+        }
+      ],
+      "entry_points": ["a", "b"],
+      "exit_points": ["c"],
+      "why_entry_exit": "standard"
+    },
+    "steps": ["pass", "pass", "return"]
+  },
+  {
+    "name": "asked work passes before returning",
+    "document": {
+      "participants": [
+        {
+          "id": "a",
+          "agent": "research@1.0.0",
+          "why": "standard"
+        },
+        {
+          "id": "b",
+          "agent": "research@1.0.0",
+          "why": "standard"
+        },
+        {
+          "id": "c",
+          "agent": "research@1.0.0",
+          "why": "standard"
+        }
+      ],
+      "threads": [
+        {
+          "id": "link-ab",
+          "participants": ["a", "b"],
+          "writers": ["a", "b"],
+          "ask": [["a", "b"]],
+          "pass": [],
+          "why": "standard"
+        },
+        {
+          "id": "link-bc",
+          "participants": ["b", "c"],
+          "writers": ["b", "c"],
+          "ask": [],
+          "pass": [["b", "c"]],
+          "why": "standard"
+        }
+      ],
+      "entry_points": ["a"],
+      "exit_points": ["a"],
+      "why_entry_exit": "standard"
+    },
+    "steps": ["ask:ab:b", "pass", "return", "return"]
+  },
+  {
+    "name": "fixed Back Pass",
+    "document": {
+      "participants": [
+        {
+          "id": "a",
+          "agent": "research@1.0.0",
+          "why": "standard"
+        },
+        {
+          "id": "b",
+          "agent": "research@1.0.0",
+          "why": "standard"
+        }
+      ],
+      "threads": [
+        {
+          "id": "link-ab",
+          "participants": ["a", "b"],
+          "writers": ["a", "b"],
+          "ask": [],
+          "pass": [["a", "b"]],
+          "why": "standard"
+        },
+        {
+          "id": "link-ba",
+          "participants": ["a", "b"],
+          "writers": ["a", "b"],
+          "ask": [],
+          "pass": [["b", "a"]],
+          "why": "standard",
+          "back": [
+            {
+              "pair": ["b", "a"],
+              "rounds": 1
+            }
+          ]
+        }
+      ],
+      "entry_points": ["a"],
+      "exit_points": ["b"],
+      "why_entry_exit": "standard"
+    },
+    "steps": ["pass", "pass", "pass", "return"]
+  },
+  {
+    "name": "ask then pass",
+    "document": {
+      "participants": [
+        {
+          "id": "a",
+          "agent": "research@1.0.0",
+          "why": "standard"
+        },
+        {
+          "id": "b",
+          "agent": "research@1.0.0",
+          "why": "standard"
+        }
+      ],
+      "threads": [
+        {
+          "id": "link-ab",
+          "participants": ["a", "b"],
+          "writers": ["a", "b"],
+          "ask": [["a", "b"]],
+          "pass": [],
+          "why": "standard"
+        },
+        {
+          "id": "link-ab-pass",
+          "participants": ["a", "b"],
+          "writers": ["a", "b"],
+          "ask": [],
+          "pass": [["a", "b"]],
+          "why": "standard"
+        }
+      ],
+      "entry_points": ["a"],
+      "exit_points": ["b"],
+      "why_entry_exit": "standard"
+    },
+    "steps": ["ask:ab:b", "return", "pass", "return"]
+  }
+]

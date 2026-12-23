@@ -157,7 +157,11 @@ impl Dispatch {
 			)
 			.await
 			.unwrap();
-		tool.invoke(&self.context, input, key).await
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| tool.invoke(outside, &self.context, input, key).await,
+		))
+		.await
 	}
 
 	/// The invocation row of `key`, as JSON.
@@ -204,7 +208,7 @@ fn not_delivered(result: aidash_server::Result<Value>) -> Option<Duration> {
 /// Uncertain: the request may have taken effect and no answer arrived.
 fn uncertain(result: aidash_server::Result<Value>) {
 	match result {
-		Err(aidash_server::Error::External(_)) => {}
+		Err(aidash_server::Error::Upstream(_)) => {}
 		other => panic!("expected an Uncertain call, got {other:?}"),
 	}
 }
@@ -415,8 +419,11 @@ async fn brokered_run_calls_never_fall_back_and_only_expose_public_error_details
 		let tool = d.tool("brokered_tool", transport);
 		let error = d.call(&tool, json!({}), path).await.unwrap_err();
 		match error {
-			aidash_server::Error::Invalid(message) | aidash_server::Error::External(message) => {
+			aidash_server::Error::Invalid(message) => {
 				assert_eq!(message.as_str(), expected);
+			}
+			aidash_server::Error::Upstream(failure) => {
+				assert_eq!(failure.to_string(), expected);
 			}
 			other => panic!("unexpected refusal for {path}: {other:?}"),
 		}
@@ -505,8 +512,8 @@ async fn http_outcomes_split_failed_not_delivered_and_uncertain_calls(
 	);
 	assert_eq!(
 		not_delivered(call("/patient", "read_only", "patient").await),
-		Some(Duration::from_secs(32)),
-		"Retry-After is honoured up to 32 seconds"
+		Some(Duration::from_secs(3600)),
+		"Retry-After is honoured as the tool sends it; the Run pauses past 24 hours"
 	);
 	let value = failed_status(call("/broken", "unsafe", "broken-unsafe").await, 500);
 	assert_eq!(

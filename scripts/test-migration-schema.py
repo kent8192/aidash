@@ -16,7 +16,7 @@ import re
 import secrets
 import subprocess
 import tempfile
-from urllib.parse import quote
+from workload_fixture import issuer_environment
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -136,8 +136,9 @@ def main():
 
     @contextlib.contextmanager
     def database():
-        psql("postgres", 'CREATE DATABASE "' + target + '" TEMPLATE template0;')
+        psql("postgres", 'CREATE DATABASE "' + target + '" OWNER aidash_owner TEMPLATE template0;')
         try:
+            psql(target, "CREATE EXTENSION pg_jsonschema WITH SCHEMA public; CREATE EXTENSION vector; CREATE EXTENSION pgroonga;")
             yield
         finally:
             psql("postgres", 'DROP DATABASE "' + target + '" WITH (FORCE);')
@@ -200,15 +201,9 @@ def main():
         environment.update(
             REINHARDT_ENV="local",
             REINHARDT_SETTINGS_DIR=str(settings),
-            DATABASE_URL="postgres://"
-            + quote(user, safe="")
-            + ":"
-            + quote(config["POSTGRES_PASSWORD"], safe="")
-            + "@127.0.0.1:"
-            + str(args.postgres_port)
-            + "/"
-            + target,
-            AIDASH_API_TOKEN=secrets.token_urlsafe(32),
+            DATABASE_URL=f"postgres://aidash_owner@127.0.0.1:{args.postgres_port}/{target}?sslmode=verify-full",
+            **issuer_environment(Path(os.environ["AIDASH_TEST_PKI"]).resolve(strict=True), Path(private) / "migration"),
+            REINHARDT_SECRET_KEY=secrets.token_urlsafe(32),
             AIDASH_DEPLOYMENT_ID="aidash://schema-parity",
         )
         try:

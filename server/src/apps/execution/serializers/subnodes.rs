@@ -25,7 +25,7 @@ pub struct SubnodeView {
 	pub id: Uuid,
 	pub title: Option<String>,
 	pub thread_id: Uuid,
-	pub leader: EntityRef,
+	pub leader: Option<EntityRef>,
 	pub members: Vec<SubnodeMember>,
 	pub allowance: Allowance,
 	pub state: String,

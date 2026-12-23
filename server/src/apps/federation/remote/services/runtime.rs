@@ -1,4 +1,5 @@
 use crate::apps::execution::repositories::node_cancellations::home_commands;
+use crate::apps::execution::repositories::settlement::terminal::{self, Ending};
 use crate::apps::federation::remote::repositories::routes;
 use crate::{
 	Error, Result,
@@ -8,6 +9,7 @@ use crate::{
 	store::{RunResponseMessage, Store},
 };
 use aidash_application::tenancy::TenancyScope;
+use aidash_domain::federation::execution::settlement::{FrozenSettlement, SettlementVersion};
 use aidash_domain::federation::route::{Route, Sender};
 use reinhardt::DiError;
 use reinhardt::DiResult;
@@ -17,6 +19,10 @@ use reqwest::Method;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use uuid::Uuid;
+
+fn route_draining(_: aidash_application::task_group::DrainError) -> Error {
+	Error::Unavailable("the peer route lookup is stopping".into())
+}
 
 /// One part of a remote attachment: its bytes and where the next one starts.
 struct AttachmentPart {
@@ -34,7 +40,13 @@ fn decode_attachment_part(
 	offset: u64,
 ) -> Result<AttachmentPart> {
 	use base64::Engine as _;
-	let invalid = || Error::External("invalid attachment response".into());
+	let invalid = || {
+		Error::upstream(
+			aidash_application::upstream::Service::Federation,
+			"read attachment",
+			"invalid attachment response",
+		)
+	};
 	let text = |key: &str| {
 		response[key]
 			.as_str()
@@ -151,6 +163,32 @@ impl InProcess {
 }
 
 impl Federation {
+	/// Bind the data connections together so callbacks and Registry reads
+	/// follow the same placement as the request transaction.
+	pub(crate) async fn in_cell(&self, cell: &str) -> Result<Self> {
+		let mut runtime = self.clone();
+		if cell == "default" {
+			return Ok(runtime);
+		}
+		let pools = self.store.cells.named(cell).await?;
+		let work = pools
+			.work
+			.clone()
+			.with_dashboard_policy(self.store.pool.dashboard_policy())
+			.with_journal_cache(self.store.journal_cache.clone());
+		runtime.registry = runtime.registry.with_pool(work.clone());
+		runtime.store.control_pool = pools
+			.control
+			.clone()
+			.with_dashboard_policy(self.store.control_pool.dashboard_policy());
+		runtime.store.process_recovery_pool = Some(pools.recovery.clone());
+		runtime.store.restoration_pool = work.clone();
+		runtime.store.scratch_upload_pool = work.clone();
+		runtime.store.pool = work;
+		runtime.store.in_process = Default::default();
+		Ok(runtime.bind_in_process())
+	}
+
 	/// Keep protocol work on the pool available to callers holding Work connections.
 	pub(crate) fn using_control_pool(&self) -> Self {
 		let mut runtime = self.clone();
@@ -244,15 +282,6 @@ impl Federation {
 		aidash_application::execution::headroom::media_routes(
 			&crate::bootstrap::execution_headroom(self),
 			run,
-		)
-		.await
-		.map_err(Into::into)
-	}
-
-	pub(crate) async fn run_request_headroom(&self, run: &Run) -> Result<usize> {
-		aidash_application::execution::headroom::request(
-			&crate::bootstrap::execution_headroom(self),
-			&run.metadata(),
 		)
 		.await
 		.map_err(Into::into)
@@ -364,14 +393,24 @@ impl Federation {
 			.await
 	}
 	/// The sender's way to `node`, or `Unauthorized` when it has none.
+	///
+	/// Callers send to several Nodes at once from one task, so each lookup runs
+	/// its transaction on a task of its own (ADR 0220, ADR 0234).
 	pub async fn route(&self, sender: &Sender, node: &str) -> Result<Route> {
-		self.store
-			.pool
-			.atomic(&TenancyScope::Tenant(sender.tenant.clone()), async |tx| {
-				routes::route_to(tx, &self.config.deployment, sender, node, false).await
-			})
-			.await?
-			.ok_or_else(routes::unregistered)
+		let (runtime, sender, node) = (self.clone(), sender.clone(), node.to_owned());
+		crate::database::provider_io::try_isolated_task(async move {
+			let own = &runtime.config.deployment;
+			runtime
+				.store
+				.pool
+				.atomic(&TenancyScope::Tenant(sender.tenant.clone()), async |tx| {
+					routes::route_to(tx, own, &sender, &node, false).await
+				})
+				.await
+		})
+		.await
+		.map_err(route_draining)??
+		.ok_or_else(routes::unregistered)
 	}
 	/// Delivery of an immutable durable obligation may outlive its sending Node.
 	pub(crate) async fn route_delivery(
@@ -383,14 +422,28 @@ impl Federation {
 		let target =
 			aidash_domain::nodes::NodeAddress::parse(node).map_err(|_| routes::unregistered())?;
 		let pool = if super::inbound::is_transaction_protocol(request) {
-			&self.store.control_pool
+			self.store.control_pool.clone()
 		} else {
-			&self.store.pool
+			self.store.pool.clone()
 		};
-		pool.atomic(&TenancyScope::Tenant(sender.tenant.clone()), async |tx| {
-			routes::route_delivery(tx, &self.config.deployment, sender, &target, request).await
+		let (own, sender) = (self.config.deployment.clone(), sender.clone());
+		let (method, path) = (request.method.to_owned(), request.path.to_owned());
+		let body = request.body.to_vec();
+		// On a task of its own, as in `route`: a submission sends to every
+		// participant at once while its own transaction is open.
+		crate::database::provider_io::try_isolated_task(async move {
+			let request = aidash_application::federation::inbound::RequestDigest {
+				method: &method,
+				path: &path,
+				body: &body,
+			};
+			pool.atomic(&TenancyScope::Tenant(sender.tenant.clone()), async |tx| {
+				routes::route_delivery(tx, &own, &sender, &target, &request).await
+			})
+			.await
 		})
-		.await?
+		.await
+		.map_err(route_draining)??
 		.ok_or_else(routes::unregistered)
 	}
 	/// Every Node the sender addresses.
@@ -412,21 +465,6 @@ impl Federation {
 	) -> Result<T> {
 		crate::bootstrap::federation(self, sender)
 			.request(node, method.as_str(), path, body)
-			.await
-			.map_err(Into::into)
-	}
-	pub(crate) async fn peer_response(
-		&self,
-		sender: &Sender,
-		node: &str,
-		method: Method,
-		path: &str,
-		body: Option<&Value>,
-	) -> Result<reqwest::Response> {
-		let route = self.route(sender, node).await?;
-		super::wire::Wire::of(self)
-			.http
-			.send(&route, method.as_str(), path, body)
 			.await
 			.map_err(Into::into)
 	}
@@ -587,6 +625,30 @@ impl Home {
 		&self,
 		search: &Search,
 	) -> Result<aidash_domain::federation::DiscoveryCards> {
+		self.discover_cards_on(search, None).await
+	}
+
+	pub(crate) async fn discover_cards_on(
+		&self,
+		search: &Search,
+		target: Option<&aidash_domain::nodes::NodeAddress>,
+	) -> Result<aidash_domain::federation::DiscoveryCards> {
+		if self.run.agent_id == aidash_domain::tool::conductor::ID {
+			let authority = match self.receiving_card().await? {
+				Some((authority, _)) => authority,
+				None => self.authority.as_ref().ok_or(Error::Forbidden)?,
+			};
+			return Ok(aidash_domain::federation::DiscoveryCards::from(
+				&authority
+					.discover_for_conductor(&self.federation, search, target)
+					.await?,
+			));
+		}
+		if target.is_some() {
+			return Err(Error::Invalid(
+				"Node-scoped discovery is available to a Conductor.".into(),
+			));
+		}
 		if crate::authorization::peer::admission::run_grant(&self.federation.store, &self.run)
 			.await?
 			.is_some()
@@ -608,43 +670,76 @@ impl Home {
 	/// The Node at which this remote Run executes, as the Home's callbacks are
 	/// sent from it. A callback acts as the Node and names no subject.
 	pub(crate) async fn admitted_sender(&self, operation: &str, data: &Value) -> Result<Sender> {
+		Ok(self.admitted_origin(operation, data).await?.0)
+	}
+
+	async fn admitted_origin(
+		&self,
+		operation: &str,
+		data: &Value,
+	) -> Result<(
+		Sender,
+		Option<aidash_domain::federation::execution::node_handoff::NodeHandoff>,
+	)> {
 		let scope = self.tenancy().await?;
 		let tenant = scope.tenant_name().ok_or(Error::Forbidden)?.clone();
-		let node: String = self
+		let (node, handoff): (String, Option<Value>) = self
 			.federation
 			.store
 			.pool
 			.atomic(&scope, async |tx| {
-				use reinhardt::db::orm::execution::convert_values;
 				use reinhardt::query::{
 					Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 				};
 				home_commands::require_in(tx, tenant.as_str(), &self.run, operation, data).await?;
-				let (sql, values) = Query::select()
+				let sql = Query::select()
 					.column(Alias::new("node"))
+					.expr_as(
+						Expr::cust("description -> 'node_handoff'"),
+						Alias::new("handoff"),
+					)
 					.from(Alias::new("authorization_remote_admissions"))
 					.and_where(Expr::col("id").eq(Expr::value(self.run.id)))
-					.build(PostgresQueryBuilder);
-				let row = reinhardt::db::backends::TransactionExecutor::fetch_optional(
-					tx,
-					&sql,
-					convert_values(values),
-				)
-				.await?
-				.ok_or(Error::Forbidden)?;
-				Ok(row
-					.get("node")
-					.map_err(reinhardt::core::exception::Error::from)?)
+					.to_string(PostgresQueryBuilder);
+				let row = crate::database::native::query(&sql)
+					.fetch_optional(&mut *tx)
+					.await?
+					.ok_or(Error::Forbidden)?;
+				Ok((row.try_get("node")?, row.try_get("handoff")?))
 			})
 			.await?;
-		Ok(Sender {
-			tenant,
-			node: Some(aidash_domain::nodes::NodeName::parse(&node)?),
-			subject: None,
-		})
+		Ok((
+			Sender {
+				tenant,
+				node: Some(aidash_domain::nodes::NodeName::parse(&node)?),
+				subject: None,
+			},
+			handoff
+				.filter(|h| !h.is_null())
+				.map(serde_json::from_value)
+				.transpose()?,
+		))
 	}
 	/// Fetch an immutable attachment from the direct Home without caching it.
 	pub(crate) async fn thread_attachment(
+		&self,
+		id: Uuid,
+		message_id: Uuid,
+		expected_digest: &str,
+	) -> Result<Option<(String, String, Vec<u8>)>> {
+		if self.local() {
+			let Some(parent) = self.confirmed_input_home("attachment", id).await? else {
+				return Ok(None);
+			};
+			return parent
+				.fetch_home_attachment(id, message_id, expected_digest)
+				.await;
+		}
+		self.fetch_home_attachment(id, message_id, expected_digest)
+			.await
+	}
+
+	async fn fetch_home_attachment(
 		&self,
 		id: Uuid,
 		message_id: Uuid,
@@ -658,7 +753,13 @@ impl Home {
 		.await
 		{
 			Ok(Some(grant)) => grant,
-			Ok(None) | Err(Error::Forbidden | Error::Unauthorized | Error::NotFound(_)) => {
+			Ok(None)
+			| Err(
+				Error::Forbidden
+				| Error::ForbiddenBecause(_)
+				| Error::Unauthorized
+				| Error::NotFound(_),
+			) => {
 				return Ok(None);
 			}
 			Err(error) => return Err(error),
@@ -699,7 +800,12 @@ impl Home {
 			.await
 			{
 				Ok(value) => value,
-				Err(Error::Forbidden | Error::Unauthorized | Error::NotFound(_)) => {
+				Err(
+					Error::Forbidden
+					| Error::ForbiddenBecause(_)
+					| Error::Unauthorized
+					| Error::NotFound(_),
+				) => {
 					return Ok(None);
 				}
 				Err(error) => return Err(error),
@@ -721,15 +827,16 @@ impl Home {
 				crate::authorization::peer::admission::run_grant(&self.federation.store, &self.run)
 					.await?
 					.ok_or(Error::Forbidden)?;
-			let sender = self.admitted_sender(op, &data).await?;
-			Ok::<_, Error>((grant, sender))
+			let (sender, handoff) = self.admitted_origin(op, &data).await?;
+			Ok::<_, Error>((grant, sender, handoff))
 		}
 		.await;
-		let (grant, sender) = preflight.map_err(|error| {
+		let (grant, sender, handoff) = preflight.map_err(|error| {
 			if op == aidash_domain::identity::commands::connections::CALL
 				&& !matches!(
 					error,
 					Error::Forbidden
+						| Error::ForbiddenBecause(_)
 						| Error::TenantDeleted
 						| Error::Unauthorized
 						| Error::AuthorityRefused(_)
@@ -743,12 +850,22 @@ impl Home {
 				error
 			}
 		})?;
+		let mut command =
+			json!({"grant_id":grant,"admission_id":self.run.id,"operation":op,"data":data});
+		if let Some(route) = handoff
+			&& let (Some(seq), Some(key), Some(trace)) =
+				(route.causing_event, route.dedup_key, route.trace_id)
+		{
+			command["causing_event"] = json!(seq);
+			command["dedup_key"] = json!(key);
+			command["trace_id"] = json!(trace);
+		}
 		crate::authorization::peer::authority_request_keeping_not_found(
 			&self.federation,
 			&sender,
 			&self.run.home_node,
 			"/scoped/execution/commands",
-			&json!({"grant_id":grant,"admission_id":self.run.id,"operation":op,"data":data}),
+			&command,
 		)
 		.await
 	}
@@ -759,7 +876,126 @@ impl Home {
 	) -> Result<Option<T>> {
 		self.command(op, data).await.map(Some)
 	}
+	async fn receiving_card(
+		&self,
+	) -> Result<Option<(&crate::authorization::execution::WorkerAuthority, Task)>> {
+		if self.local() || self.run.agent_id != aidash_domain::tool::conductor::ID {
+			return Ok(None);
+		}
+		let authority = self.receiver.as_ref().ok_or(Error::Forbidden)?;
+		Ok(Some((
+			authority,
+			authority.receiving_card(self.run.id).await?,
+		)))
+	}
+	/// Find the direct Home for a pinned input owned by this Run or handed to
+	/// its exact Entry Point. Every other record takes the usual local path.
+	pub(crate) async fn confirmed_input_home(&self, kind: &str, id: Uuid) -> Result<Option<Self>> {
+		use aidash_application::ports::authorization::peer::PeerAdmissionRecords as _;
+		if !matches!(kind, "message" | "attachment") {
+			return Ok(None);
+		}
+		let admission = if self.local() {
+			let Some(authority) = &self.authority else {
+				return Ok(None);
+			};
+			let Some(admission) = authority.node_input_admission(&self.run).await? else {
+				return Ok(None);
+			};
+			admission
+		} else if self.run.agent_id == aidash_domain::tool::conductor::ID {
+			self.run.id
+		} else {
+			return Ok(None);
+		};
+		let records = crate::bootstrap::peer_admission_records(&self.federation.store);
+		let description = records.description(admission).await?;
+		let handoff: aidash_domain::federation::execution::node_handoff::NodeHandoff =
+			serde_json::from_value(description["node_handoff"].clone())?;
+		if handoff.input_record(kind, id).is_none() {
+			return Ok(None);
+		}
+		let tenancy = self.tenancy().await?;
+		let run = self.federation.store.run(&tenancy, admission).await?;
+		Ok(Some(Self::new(self.federation.clone(), run)))
+	}
+
+	async fn confirmed_input_record(
+		&self,
+		operation: &str,
+		kind: &str,
+		id: Uuid,
+		data: Value,
+	) -> Result<Option<Value>> {
+		use aidash_application::ports::authorization::peer::PeerAdmissionRecords as _;
+		let Some(home) = self.confirmed_input_home(kind, id).await? else {
+			return Ok(None);
+		};
+		let record = crate::bootstrap::peer_admission_records(&home.federation.store)
+			.record(home.run.id)
+			.await?
+			.ok_or(Error::Forbidden)?;
+		let mut sender = home.admitted_sender(operation, &data).await?;
+		if record.source_node != home.run.home_node {
+			return Err(Error::Forbidden);
+		}
+		sender.subject = Some(
+			record
+				.subject_chain
+				.first()
+				.cloned()
+				.ok_or(Error::Forbidden)?,
+		);
+		crate::authorization::peer::authority_request_keeping_not_found(
+			&home.federation,
+			&sender,
+			&home.run.home_node,
+			"/scoped/execution/commands",
+			&json!({
+				"grant_id":record.grant_id,"admission_id":home.run.id,
+				"operation":operation,"data":data
+			}),
+		)
+		.await
+		.map(Some)
+	}
+
+	/// Fetch the bytes through the live source lease before placing them in
+	/// the receiving Entry Point's private Task Layer.
+	pub(crate) async fn download_confirmed_attachment(
+		&self,
+		id: Uuid,
+	) -> Result<Option<(Value, Vec<u8>)>> {
+		let Some(record) = self
+			.confirmed_input_record(
+				"thread_record",
+				"attachment",
+				id,
+				json!({"kind":"attachment","id":id}),
+			)
+			.await?
+		else {
+			return Ok(None);
+		};
+		let message = serde_json::from_value(record["message_id"].clone())?;
+		let digest = record["sha256"].as_str().ok_or(Error::Forbidden)?;
+		let Some((filename, media_type, bytes)) =
+			self.thread_attachment(id, message, digest).await?
+		else {
+			return Err(Error::Forbidden);
+		};
+		if record["attachment"]["filename"] != filename
+			|| record["attachment"]["media_type"] != media_type
+		{
+			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+		}
+		Ok(Some((record, bytes)))
+	}
+
 	pub async fn snapshot(&self) -> Result<ThreadSnapshot> {
+		if let Some((authority, root)) = self.receiving_card().await? {
+			return authority.snapshot(root.thread_id).await;
+		}
 		let scope = self.tenancy().await?;
 		if crate::authorization::peer::admission::run_grant(&self.federation.store, &self.run)
 			.await?
@@ -810,6 +1046,11 @@ impl Home {
 		limit: usize,
 		exclude_run: Option<Uuid>,
 	) -> Result<Value> {
+		if let Some((authority, root)) = self.receiving_card().await? {
+			return authority
+				.workspace_observation(root.thread_id, offset, limit, exclude_run)
+				.await;
+		}
 		if let Some(authority) = &self.authority {
 			return authority
 				.workspace_observation(self.run.thread_id, offset, limit, exclude_run)
@@ -855,12 +1096,22 @@ impl Home {
 				for name in ["tasks", "events", "messages"] {
 					output[name]
 						.as_array_mut()
-						.ok_or_else(|| Error::External("invalid remote observation".into()))?
+						.ok_or_else(|| {
+							Error::upstream(
+								aidash_application::upstream::Service::Federation,
+								"read observation",
+								"invalid remote observation",
+							)
+						})?
 						.truncate(candidate);
 					let page = &mut output["pages"][name];
-					let total = page["total"]
-						.as_u64()
-						.ok_or_else(|| Error::External("invalid remote observation".into()))?;
+					let total = page["total"].as_u64().ok_or_else(|| {
+						Error::upstream(
+							aidash_application::upstream::Service::Federation,
+							"read observation",
+							"invalid remote observation",
+						)
+					})?;
 					let end = (offset as u64).saturating_add(candidate as u64).min(total);
 					page["limit"] = json!(candidate);
 					page["next_offset"] = json!((end < total).then_some(end));
@@ -875,24 +1126,39 @@ impl Home {
 		crate::context::observation::fit_projection(&snapshot, offset, limit, fits)
 	}
 	pub async fn read_record(&self, kind: &str, id: &str) -> Result<Value> {
-		let scope = self.tenancy().await?;
+		let record_id = id
+			.parse()
+			.map_err(|_| Error::Invalid("invalid thread record id".into()))?;
+		if let Some(record) = self
+			.confirmed_input_record(
+				"thread_record",
+				kind,
+				record_id,
+				json!({"kind":kind,"id":record_id}),
+			)
+			.await?
+		{
+			return Ok(record);
+		}
+		if let Some((authority, root)) = self.receiving_card().await? {
+			return authority
+				.thread_record(root.thread_id, kind, record_id)
+				.await;
+		}
 		if let Some(authority) = &self.authority {
-			let id = id
-				.parse::<Uuid>()
-				.map_err(|_| Error::Invalid("invalid thread record id".into()))?;
-			return authority.thread_record(self.run.thread_id, kind, id).await;
+			return authority
+				.thread_record(self.run.thread_id, kind, record_id)
+				.await;
 		}
 		if self.local() {
-			let id = id
-				.parse::<Uuid>()
-				.map_err(|_| Error::Invalid("invalid thread record id".into()))?;
+			let scope = self.tenancy().await?;
 			return self
 				.federation
 				.store
-				.thread_record(&scope, self.run.thread_id, kind, id)
+				.thread_record(&scope, self.run.thread_id, kind, record_id)
 				.await;
 		}
-		self.command("thread_record", json!({"kind":kind,"id":id}))
+		self.command("thread_record", json!({"kind":kind,"id":record_id}))
 			.await
 	}
 	/// Model calls get a corrective message for missing records. Run-wide reads
@@ -902,6 +1168,12 @@ impl Home {
 			let id = id
 				.parse::<Uuid>()
 				.map_err(|_| Error::Invalid("invalid thread record id".into()))?;
+			if let Some(record) = self
+				.confirmed_input_record("thread_record", kind, id, json!({"kind":kind,"id":id}))
+				.await?
+			{
+				return Ok(record);
+			}
 			return authority
 				.tool_thread_record(self.run.thread_id, kind, id)
 				.await;
@@ -918,6 +1190,25 @@ impl Home {
 		let id = id
 			.parse::<Uuid>()
 			.map_err(|_| Error::Invalid("invalid thread record id".into()))?;
+		let data = json!({"kind":kind,"id":id,"offset":offset,"max_chars":max_chars.min(16000)});
+		if let Some(chunk) = self
+			.confirmed_input_record("thread_record_chunk", kind, id, data.clone())
+			.await?
+		{
+			return Ok(chunk);
+		}
+		if let Some((authority, root)) = self.receiving_card().await? {
+			let record = authority
+				.tool_thread_record(root.thread_id, kind, id)
+				.await?;
+			return crate::context::observation::chunk_record(
+				record,
+				kind,
+				&id.to_string(),
+				offset,
+				max_chars,
+			);
+		}
 		if kind == "thread" && id != self.run.thread_id && self.tool_authority().is_some() {
 			return self
 				.read_subnode_record_chunk(id, kind, &id.to_string(), offset, max_chars)
@@ -950,11 +1241,7 @@ impl Home {
 				max_chars,
 			);
 		}
-		self.command(
-			"thread_record_chunk",
-			json!({"kind":kind,"id":id,"offset":offset,"max_chars":max_chars.min(16000)}),
-		)
-		.await
+		self.command("thread_record_chunk", data).await
 	}
 	pub(crate) async fn read_subnode_record_chunk(
 		&self,
@@ -975,6 +1262,14 @@ impl Home {
 		crate::context::observation::chunk_record(record, kind, &id.to_string(), offset, max_chars)
 	}
 	pub(crate) async fn child_summary(&self, parent: Uuid) -> Result<ChildTaskSummary> {
+		if let Some((authority, root)) = self.receiving_card().await? {
+			let parent = if parent == self.run.task_id {
+				root.id
+			} else {
+				parent
+			};
+			return authority.thread_child_summary(root.thread_id, parent).await;
+		}
 		let scope = self.tenancy().await?;
 		if let Some(authority) = &self.authority {
 			return authority
@@ -1011,8 +1306,10 @@ impl Home {
 				return Ok(items);
 			};
 			if after.is_some_and(|previous| next <= previous) {
-				return Err(Error::External(
-					"peer snapshot cursor did not advance".into(),
+				return Err(Error::upstream(
+					aidash_application::upstream::Service::Federation,
+					"read snapshot",
+					"peer snapshot cursor did not advance",
 				));
 			}
 			after = Some(next);
@@ -1074,12 +1371,78 @@ impl Home {
 	) -> Result<Task> {
 		let scope = self.tenancy().await?;
 		let task = self.task().await?;
+		// A could_not the Agent declared before the Run failed is how its Task
+		// ends, with the Agent's reason (#1848).
+		let declared = self
+			.run
+			.causes
+			.terminal_cause
+			.as_ref()
+			.filter(|cause| cause.kind == aidash_domain::run_state::TerminalKind::CouldNot)
+			.map(|cause| cause.detail.clone());
 		if self.local() {
-			return self
-				.federation
-				.store
-				.transition(&scope, task.id, task.revision, &self.owner(), next)
-				.await;
+			let reason = reason.or_else(|| declared.as_ref().and_then(|detail| detail.as_deref()));
+			let could_not = declared
+				.clone()
+				.filter(|_| next == TaskStatus::Failed)
+				.map(|reason| aidash_domain::goal::OutcomeDeclaration {
+					outcome: aidash_domain::goal::TaskOutcome::CouldNot,
+					reason,
+				});
+			let store = self.federation.store.clone();
+			let owner = self.owner();
+			let reason = reason.map(str::to_owned);
+			let task_id = task.id;
+			let task_revision = task.revision;
+			let run_id = self.run.id;
+			let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+				Box::pin(async move {
+					let ending = Ending {
+						evidence: aidash_domain::settlement::AttemptEvidence {
+							declared: could_not.as_ref(),
+							..Default::default()
+						},
+						..Default::default()
+					};
+					store
+						.pool
+						.scoped_with(outside, &scope, async |tx| {
+							let card =
+								crate::authorization::execution::conductor::settlement::lock_card(
+									&mut **tx, task_id,
+								)
+								.await?;
+							let mut ended = store
+								.transition_in(tx, task_id, task_revision, &owner, next, &ending)
+								.await?;
+							if let Some(detail) =
+								declared.as_ref().filter(|_| next == TaskStatus::Failed)
+							{
+								crate::authorization::execution::conductor::settlement::could_not(
+									&mut *tx,
+									&mut ended,
+									detail.clone(),
+								)
+								.await?;
+							}
+							crate::authorization::execution::conductor::settlement::failed(
+								&store,
+								tx,
+								card,
+								&mut ended,
+								Some(run_id),
+								reason.as_deref(),
+							)
+							.await?;
+							Ok(ended)
+						})
+						.await
+				})
+			})
+			.await
+			.map_err(|error| Error::Conflict(error.to_string()))?;
+			output.apply_refusal_note();
+			return output.value;
 		}
 		let mut data = json!({
 			"revision":task.revision,
@@ -1088,9 +1451,22 @@ impl Home {
 			"keys":[],
 			"through_seq":through_seq
 		});
+		// Only the declared kind crosses the Node boundary (#1848).
+		let reason = reason.or_else(|| {
+			(next == TaskStatus::Failed && declared.is_some())
+				.then(|| aidash_domain::goal::TaskOutcome::CouldNot.as_str())
+		});
 		if let Some(reason) = reason {
 			data["reason"] = json!(reason);
 		}
+		let phase = match next {
+			TaskStatus::Completed => RunPhase::Completed,
+			TaskStatus::Failed => RunPhase::Failed,
+			_ => RunPhase::Cancelled,
+		};
+		let frozen = self.freeze(phase, None).await?;
+		data["key"] = json!(frozen.request_key());
+		frozen.attach(&mut data)?;
 		if let Some(task) = self
 			.optional_command("run_message_terminal_transition", data)
 			.await?
@@ -1101,21 +1477,106 @@ impl Home {
 		// split fence-consumption operation to race on that peer.
 		self.transition(next).await
 	}
+	/// Fix how this Run ends and the version the Home hears it in, before the
+	/// Home hears anything (ADR 0253 Section 1). A later call returns what the
+	/// first one fixed.
+	async fn freeze(
+		&self,
+		phase: RunPhase,
+		completion: Option<&aidash_domain::deliverable::Completion>,
+	) -> Result<FrozenSettlement> {
+		let scope = self.tenancy().await?;
+		let store = &self.federation.store;
+		let mut tx = store.pool.begin(&scope).await?;
+		let earlier = terminal::frozen_in(&mut *tx, self.run.id, phase).await?;
+		tx.commit().await?;
+		if let Some(earlier) = earlier {
+			return Ok(earlier);
+		}
+		let capability: Value = self
+			.command("run_message_delivery_capability", json!({}))
+			.await?;
+		// The words an Agent or Aidash left on the Run stay on this Node; the
+		// Home learns the kind and the typed failure (#1848). A completion
+		// already carries the reason the Agent gave the Home.
+		let mut causes = self.run.causes.clone();
+		if let Some(cause) = causes.terminal_cause.as_mut() {
+			cause.detail = None;
+		}
+		let declared = (completion.is_none()
+			&& causes.ended_by() == Some(aidash_domain::run_state::TerminalKind::CouldNot))
+		.then_some(aidash_domain::goal::OutcomeDeclaration {
+			outcome: aidash_domain::goal::TaskOutcome::CouldNot,
+			reason: None,
+		});
+		let ending = Ending {
+			evidence: aidash_domain::settlement::AttemptEvidence {
+				causes: Some(&causes),
+				completion,
+				declared: declared.as_ref(),
+				..Default::default()
+			},
+			message: completion.map(|completion| completion.message_id),
+			..Default::default()
+		};
+		let mut tx = store.pool.begin(&scope).await?;
+		crate::apps::execution::models::Run::worker_context(&mut *tx).await?;
+		let frozen = terminal::freeze_in(
+			&mut *tx,
+			self.run.id,
+			phase,
+			&ending,
+			SettlementVersion::advertised(&capability),
+		)
+		.await?;
+		tx.commit().await?;
+		Ok(frozen)
+	}
 	pub(crate) async fn record_goal_verdict(
 		&self,
 		verdict: &aidash_domain::goal::VerdictRecord,
 	) -> Result<aidash_domain::goal::VerdictRecord> {
-		if self.local() {
+		if let Some((_, root)) = self.receiving_card().await? {
+			let pool = self.federation.store.pool.clone();
 			let scope = self.tenancy().await?;
-			let mut tx = self.federation.store.pool.begin(&scope).await?;
-			let recorded = crate::apps::workspaces::repositories::goals::record(
-				&mut *tx,
-				self.run.task_id,
-				verdict,
-			)
-			.await?;
-			tx.commit().await?;
-			Ok(recorded)
+			let root_id = root.id;
+			let verdict = verdict.clone();
+			let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+				Box::pin(async move {
+					pool.scoped_with(outside, &scope, async |tx| {
+						crate::apps::workspaces::repositories::goals::record(
+							&mut **tx, root_id, &verdict,
+						)
+						.await
+					})
+					.await
+				})
+			})
+			.await
+			.map_err(|error| Error::Conflict(error.to_string()))?;
+			output.apply_refusal_note();
+			output.value?;
+		}
+		if self.local() {
+			let pool = self.federation.store.pool.clone();
+			let scope = self.tenancy().await?;
+			let task_id = self.run.task_id;
+			let verdict = verdict.clone();
+			let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+				Box::pin(async move {
+					pool.scoped_with(outside, &scope, async |tx| {
+						crate::apps::workspaces::repositories::goals::record(
+							&mut **tx, task_id, &verdict,
+						)
+						.await
+					})
+					.await
+				})
+			})
+			.await
+			.map_err(|error| Error::Conflict(error.to_string()))?;
+			output.apply_refusal_note();
+			output.value
 		} else {
 			self.command("goal_verdict", json!({
 				"run_id": self.run.id,
@@ -1130,29 +1591,114 @@ impl Home {
 		completion: &aidash_domain::deliverable::Completion,
 		abandon: &[Uuid],
 	) -> Result<aidash_domain::deliverable::Completion> {
-		let scope = self.tenancy().await?;
 		if self.local() {
-			self.federation
+			let scope = self.tenancy().await?;
+			let ended = self
+				.federation
 				.store
-				.complete_from_run(
+				.complete_from_worker(
 					&scope,
 					self.run.task_id,
+					self.run.id,
 					&self.owner(),
 					key,
 					completion,
-					crate::store::Publication::by(self.run.id, self.authority.is_some()),
-					None,
+					self.authority.is_some(),
 					abandon,
 				)
+				.await;
+			let (task, message) = match ended {
+				Ok(ended) => ended,
+				Err(crate::store::Settling::Failed(error)) => return Err(error),
+				Err(crate::store::Settling::Card(card)) => {
+					crate::apps::execution::repositories::settle::start(
+						self.federation.clone(),
+						scope,
+						card,
+					);
+					return Err(Error::Settling);
+				}
+			};
+			let f_dispatch = self.federation.clone();
+			let scope_dispatch = scope.clone();
+			let thread_id = task.thread_id;
+			if let Some(authority) = &self.authority {
+				authority
+					.outside_transaction(&self.federation.store, self.execution.as_ref(), async {
+						let settled =
+							crate::database::provider_io::try_isolated_root(move |outside| {
+								Box::pin(async move {
+									crate::authorization::execution::conductor::work_queues::dispatch_pending_for_thread(
+										outside,
+										&f_dispatch,
+										&scope_dispatch,
+										thread_id,
+									)
+									.await
+								})
+							})
+							.await;
+						match settled {
+							Ok(Ok(())) => {}
+							Ok(Err(error)) => {
+								tracing::warn!(task = %task.id, %error, "failed to dispatch next Work Queue batch");
+							}
+							Err(error) => {
+								tracing::warn!(task = %task.id, %error, "failed to dispatch next Work Queue batch");
+							}
+						}
+					})
+					.await?;
+			} else {
+				match crate::database::provider_io::try_isolated_root(move |outside| {
+					Box::pin(async move {
+						crate::authorization::execution::conductor::work_queues::dispatch_pending_for_thread(
+								outside,
+								&f_dispatch,
+								&scope_dispatch,
+								thread_id,
+							)
+							.await
+					})
+				})
 				.await
-				.map(|(_, message)| message)
+				{
+					Ok(Ok(())) => {}
+					Ok(Err(error)) => {
+						tracing::warn!(task = %task.id, %error, "failed to dispatch next Work Queue batch");
+					}
+					Err(error) => {
+						tracing::warn!(task = %task.id, %error, "failed to dispatch next Work Queue batch");
+					}
+				}
+			}
+			Ok(message)
 		} else {
+			let abandon = if self.run.agent_id == aidash_domain::tool::conductor::ID {
+				self.receiver
+					.as_ref()
+					.ok_or(Error::Forbidden)?
+					.complete_receiving_card(&self.federation, &self.run, key, completion, abandon)
+					.await?;
+				&[][..]
+			} else {
+				abandon
+			};
 			let through_seq = self.included_input_seq;
-			let mut data = json!({"run_id":self.run.id,"through_seq":through_seq,"key":key,"completion":completion,"settlement_version":2});
+			let mut data = json!({"run_id":self.run.id,"through_seq":through_seq,"key":key,"completion":completion});
 			// Absent when empty, so an ordinary completion keeps its shape.
 			if !abandon.is_empty() {
 				data["abandon"] = json!(abandon);
 			}
+			let phase = if completion.failed() {
+				RunPhase::Failed
+			} else {
+				RunPhase::Completed
+			};
+			let frozen = self.freeze(phase, Some(completion)).await?;
+			// A completion names its version even when the Home settles alone.
+			data["settlement_version"] = json!(frozen.version);
+			frozen.attach(&mut data)?;
 			self.command("run_message_complete", data).await
 		}
 	}
@@ -1165,7 +1711,7 @@ impl Home {
 		if self.local() {
 			self.federation
 				.store
-				.abandon_unassigned(&scope, parent, &self.owner(), ids)
+				.abandon_unassigned_for_run(&scope, parent, &self.owner(), self.run.id, ids)
 				.await
 		} else {
 			// The same ids replay as the same command.
@@ -1245,25 +1791,40 @@ impl Home {
 			return Ok(());
 		}
 		use crate::apps::workspaces::repositories::goals;
+		let pool = self.federation.store.pool.clone();
 		let scope = self.tenancy().await?;
-		let mut tx = self.federation.store.pool.begin(&scope).await?;
-		let task = goals::locked_task(&mut *tx, child).await?;
-		if task.parent_id != Some(self.run.task_id) || task.thread_id != self.run.thread_id {
-			return Err(Error::Forbidden);
-		}
-		goals::change(
-			&mut *tx,
-			&task,
-			&self.owner(),
-			goals::Change {
-				goal: Some(goal.to_owned()),
-				expected_revision: task.revision,
-				resume: false,
-			},
-		)
-		.await?;
-		tx.commit().await?;
-		Ok(())
+		let owner = self.owner();
+		let parent_task_id = self.run.task_id;
+		let thread_id = self.run.thread_id;
+		let goal = goal.to_owned();
+		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				pool.scoped_with(outside, &scope, async |tx| {
+					let task = goals::locked_task(&mut **tx, child).await?;
+					if task.parent_id != Some(parent_task_id) || task.thread_id != thread_id {
+						return Err(Error::Forbidden);
+					}
+					goals::change(
+						&mut **tx,
+						&task,
+						&owner,
+						goals::Change {
+							goal: Some(goal),
+							expected_revision: task.revision,
+							resume: false,
+							operation_id: None,
+						},
+					)
+					.await?;
+					Ok(())
+				})
+				.await
+			})
+		})
+		.await
+		.map_err(|error| Error::Conflict(error.to_string()))?;
+		output.apply_refusal_note();
+		output.value
 	}
 	pub async fn delegate(
 		&self,
@@ -1329,8 +1890,9 @@ impl Home {
 						call: None,
 					})),
 					Error::RemoteExecutionRefused(reason) => Error::Invalid(reason.to_string()),
-					Error::External(message)
-						if message == "remote execution authority unavailable" =>
+					error
+						if error.flattened_text().as_deref()
+							== Some("remote execution authority unavailable") =>
 					{
 						Error::Invalid("the target Node is unreachable".into())
 					}
@@ -1358,6 +1920,23 @@ impl Home {
 		self.command("delegate", command).await
 	}
 	pub async fn message(&self, key: &str, content: &str) -> Result<()> {
+		if let Some((_, root)) = self.receiving_card().await? {
+			let mut local = self.execution_run()?.metadata();
+			local.thread_id = root.thread_id;
+			local.task_id = root.id;
+			return self
+				.federation
+				.store
+				.message_from_run(
+					&self.tenancy().await?,
+					&local,
+					&self.owner(),
+					content,
+					key,
+					false,
+				)
+				.await;
+		}
 		let scope = self.tenancy().await?;
 		if self.authority.is_some() || self.local() {
 			let run = match self.authority {
@@ -1383,16 +1962,39 @@ impl Home {
 	}
 	pub async fn response_message(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		worker: Uuid,
 		included_input_seq: i64,
 		key: &str,
 		content: &str,
 	) -> Result<()> {
+		if let Some((_, root)) = self.receiving_card().await? {
+			let mut local = self.execution_run()?.clone();
+			local.thread_id = root.thread_id;
+			local.task_id = root.id;
+			return self
+				.federation
+				.store
+				.response_message_in_run(
+					outside,
+					&self.tenancy().await?,
+					RunResponseMessage {
+						run: &local,
+						worker,
+						included_input_seq,
+						sender: &self.owner(),
+						content,
+						key,
+					},
+				)
+				.await;
+		}
 		let scope = self.tenancy().await?;
 		if self.authority.is_some() || self.local() {
 			self.federation
 				.store
 				.response_message_in_run(
+					outside,
 					&scope,
 					RunResponseMessage {
 						run: self.execution_run()?,
@@ -1401,7 +2003,6 @@ impl Home {
 						sender: &self.owner(),
 						content,
 						key,
-						track_output: self.authority.is_some(),
 					},
 				)
 				.await
@@ -1409,7 +2010,9 @@ impl Home {
 			self.federation
 				.store
 				.with_run_response_fence(
-					&scope, self.run.id,
+					outside,
+					&scope,
+					self.run.id,
 					worker,
 					included_input_seq,
 					self.command::<Value>(
@@ -1486,7 +2089,7 @@ impl Home {
 		.map_err(Into::into)
 	}
 	pub async fn report(&self, key: &str, kind: &str, data: Value) -> Result<()> {
-		if self.local() {
+		if self.run.agent_id == aidash_domain::tool::conductor::ID || self.local() {
 			return Ok(());
 		}
 		self.command::<Value>("event", json!({"key":key,"kind":kind,"data":data}))

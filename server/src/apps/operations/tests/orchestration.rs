@@ -40,7 +40,7 @@ async fn simultaneous_replica_startup_reuses_the_preapplied_native_schema(
 			&token,
 			"POST",
 			"/api/threads",
-			json!({"title":"Replica startup"}),
+			json!({"title":"Replica startup","request":"Replica startup","target_kind":"node","target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
 		)
 		.await;
 		assert_eq!(status, 200, "{thread}");
@@ -85,7 +85,7 @@ async fn probes_report_draining_without_restarting_for_dependency_failure(
 	assert_eq!(
 		common::request(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"GET",
 			"/api/deployment",
 			Value::Null
@@ -151,7 +151,13 @@ fn probe_context(
 ) -> ProbeContextFuture {
 	async move {
 		let application = application.await;
-		ProcessLifecycle::register(&application.application.context, shutdown.clone());
+		let directory = common::process_authority::certificate_directory(&application.runtime.url)
+			.expect("the probe uses its server Workload certificate");
+		ProcessLifecycle::register_with_workload(
+			&application.application.context,
+			shutdown.clone(),
+			directory,
+		);
 		(application, shutdown)
 	}
 	.boxed()
@@ -335,8 +341,8 @@ async fn e2e_knowledge_evaluation_queries_read_run_counters_inside_tenant_scope(
 					json!({
 						"run_id":run.id, "task_id":task.id, "phase":run.phase().as_str(),
 						"control":run.control.as_str(), "step":run.step, "semantic_retry_cycle":0,
-						"compactions":0, "overflow_attempts":0, "overflow_request_tokens":null,
-						"window_permille":1000, "estimator_demoted":false, "context_reason":null,
+						"compactions":0, "overflow_attempts":0,
+						"context_reason":null,
 					})
 				);
 			} else {
@@ -354,9 +360,13 @@ async fn e2e_knowledge_evaluation_queries_read_run_counters_inside_tenant_scope(
 #[case::nats_scheme(
 	"nats_url",
 	r#""https://127.0.0.1:9""#,
-	"deployment.nats_url must identify a NATS server"
+	"deployment.nats_url: NATS requires a verified TLS address without credentials"
 )]
-#[case::nats_unparsable("nats_url", r#""not a url""#, "deployment.nats_url must be a NATS URL")]
+#[case::nats_unparsable(
+	"nats_url",
+	r#""not a url""#,
+	"deployment.nats_url: NATS requires a verified TLS address without credentials"
+)]
 #[case::key_both(
 	"key",
 	r#"{ file = "key.pem", kms = "projects/p/locations/l/keyRings/r/cryptoKeys/k/cryptoKeyVersions/1" }"#,
@@ -407,8 +417,7 @@ async fn e2e_knowledge_management_startup_rejects_invalid_deployment_settings(
 		.unwrap()
 		.as_table_mut()
 		.unwrap();
-	let token = "deployment-validation-test-token";
-	deployment.insert("api_token".into(), toml::Value::String(token.into()));
+	let token = "deployment-validation-fixture-only";
 	let value: toml::Table = toml::from_str(&format!("value = {value}")).unwrap();
 	deployment.insert(key.into(), value["value"].clone());
 	std::fs::write(root.join("base.toml"), toml::to_string(&settings).unwrap()).unwrap();
@@ -430,7 +439,7 @@ async fn e2e_knowledge_management_startup_rejects_invalid_deployment_settings(
 	assert!(output.stdout.is_empty());
 }
 
-/// The acceptance, remote-memory and calibration documents are the queries the
+/// The acceptance and remote-memory documents are the queries the
 /// deployment acceptance harness runs through `psql`. Each stays valid against
 /// the migrated schema and selects the rows its fixture names.
 #[rstest]
@@ -451,7 +460,7 @@ async fn e2e_knowledge_acceptance_diagnostics_select_their_fixture_rows_from_the
 	std::fs::write(directory.path().join("base.toml"), "invalid settings!").unwrap();
 
 	let mut documents = serde_json::Map::new();
-	for profile in ["acceptance", "remote-memory", "calibration"] {
+	for profile in ["acceptance", "remote-memory"] {
 		let exported = manage(directory.path(), &["diagnostics", profile]).await;
 		assert!(
 			exported.status.success(),
@@ -514,24 +523,5 @@ async fn e2e_knowledge_acceptance_diagnostics_select_their_fixture_rows_from_the
 		let found = rows("remote-memory", name).await;
 		assert!(found.is_empty(), "a local Run has no {name}: {found:?}");
 	}
-	sqlx::query("INSERT INTO estimate_calibration_samples (id, upstream_model, projection_version, byte_basis, prompt_tokens, completed_at) VALUES ($1, 'knowledge-fixture', 1, 100, 20, now()), ($2, 'knowledge-fixture', 1, 100, 40, now())")
-		.bind(uuid::Uuid::new_v4()).bind(uuid::Uuid::new_v4())
-		.execute(pool).await.unwrap();
-	let pools = rows("calibration", "calibration_pools").await;
-	assert_eq!(pools.len(), 1, "{pools:?}");
-	let mut aggregate = pools.into_iter().next().unwrap();
-	assert!(
-		aggregate
-			.as_object_mut()
-			.unwrap()
-			.remove("latest")
-			.unwrap()
-			.is_string()
-	);
-	assert_eq!(
-		aggregate,
-		json!({"upstream_model":"knowledge-fixture", "projection_version":1,
-		"samples":2, "ratio_ppm":400000, "calibrated":false})
-	);
 	common::cleanup(f, &url, &schema).await;
 }

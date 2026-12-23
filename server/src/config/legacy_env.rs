@@ -2,7 +2,6 @@
 use indexmap::IndexMap;
 use reinhardt::conf::settings::sources::{ConfigSource, ScopedSource, SourceError};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 pub struct LegacyEnvironment {
 	oidc_configured: bool,
@@ -43,7 +42,6 @@ fn values_with_oidc(
 	for (key, name) in [
 		("id", "AIDASH_DEPLOYMENT_ID"),
 		("endpoint", "AIDASH_ENDPOINT"),
-		("api_token", "AIDASH_API_TOKEN"),
 		("nats_url", "NATS_URL"),
 		("worker_count", "AIDASH_WORKER_SLOTS"),
 		("probe_listen", "AIDASH_PROBE_LISTEN"),
@@ -69,16 +67,8 @@ fn values_with_oidc(
 		node.insert("web_dir".into(), json!(path));
 	}
 	let mut core = serde_json::Map::new();
-	if let Some(token) = read("AIDASH_API_TOKEN") {
-		// Native command validation requires a framework key even though Aidash
-		// session/CSRF protocols keep their own keys. Derive a stable separate key.
-		core.insert(
-			"secret_key".into(),
-			json!(format!(
-				"{:x}",
-				Sha256::digest(format!("aidash-framework:{token}"))
-			)),
-		);
+	if let Some(key) = read("REINHARDT_SECRET_KEY") {
+		core.insert("secret_key".into(), Value::String(key));
 	}
 	if let Some(url) = read("DATABASE_URL") {
 		core.insert("databases".into(), json!({"default": database(&url)?}));
@@ -148,6 +138,9 @@ fn values_with_oidc(
 		preview.insert("in_process".into(), in_process);
 	}
 	let mut result = IndexMap::new();
+	if let Some(file) = read("AIDASH_WORKLOAD_ISSUER_FILE") {
+		result.insert("workload".into(), json!({"issuer_file": file}));
+	}
 	if !preview.is_empty() {
 		result.insert("preview".into(), Value::Object(preview));
 	}
@@ -185,6 +178,22 @@ fn values_with_oidc(
 		};
 		result.insert("demo_data".into(), json!({"enabled": enabled}));
 	}
+	if let Some(url) = read("AIDASH_REDIS_URL")
+		.or_else(|| read("REDIS_URL"))
+		.map(|value| value.trim().to_owned())
+		.filter(|value| !value.is_empty())
+	{
+		result.insert("cache".into(), json!({"backend": "redis", "location": url}));
+	}
+	if let Some(value) = read("AIDASH_CACHE_HISTORY_GENERATION") {
+		let generation = value.trim().parse::<u64>().map_err(|_| {
+			SourceError::Parse("AIDASH_CACHE_HISTORY_GENERATION must be a positive integer".into())
+		})?;
+		result.insert(
+			"journal_cache".into(),
+			json!({"history_generation": generation}),
+		);
+	}
 	Ok(result)
 }
 
@@ -194,11 +203,12 @@ fn values(read: impl Fn(&str) -> Option<String>) -> Result<IndexMap<String, Valu
 }
 
 fn database(value: &str) -> Result<Value, SourceError> {
-	let invalid = || SourceError::Parse("DATABASE_URL must be a PostgreSQL URL".into());
-	let url = reqwest::Url::parse(value).map_err(|_| invalid())?;
-	if !matches!(url.scheme(), "postgres" | "postgresql") || url.fragment().is_some() {
-		return Err(invalid());
-	}
+	let invalid = || {
+		SourceError::Parse(
+			"DATABASE_URL must use PostgreSQL certificate authentication with verify-full".into(),
+		)
+	};
+	let url = crate::database::workload::certificate_address(value).map_err(|_| invalid())?;
 	let decode = |value: &str| {
 		percent_encoding::percent_decode_str(value)
 			.decode_utf8()
@@ -214,7 +224,6 @@ fn database(value: &str) -> Result<Value, SourceError> {
 		"engine": "postgresql",
 		"name": url.path().strip_prefix('/').unwrap_or(url.path()),
 		"user": if url.username().is_empty() { None } else { Some(decode(url.username())?) },
-		"password": url.password().map(decode).transpose()?,
 		"host": url.host_str(),
 		"port": url.port(),
 		"options": options,
@@ -337,7 +346,7 @@ mod tests {
 		#[case] expected: &str,
 	) {
 		// Arrange: compose the same native database settings used by CLI/runtime.
-		let input = format!("postgres://fixture:p%40ss@localhost:5433/{path}?sslmode=require");
+		let input = format!("postgres://fixture@localhost:5433/{path}?sslmode=verify-full");
 		let composed: reinhardt::conf::settings::DatabaseConfig =
 			serde_json::from_value(database(&input).unwrap()).unwrap();
 
@@ -351,17 +360,18 @@ mod tests {
 	}
 
 	#[rstest::rstest]
-	fn deployment_variables_preserve_database_credentials_and_options() {
+	fn deployment_variables_preserve_workload_login_and_options() {
 		let data = values(|name| match name {
-            "DATABASE_URL" => Some("postgres://user:p%40ss@localhost:5433/aidash?sslmode=require&application_name=worker".into()),
+            "DATABASE_URL" => Some("postgres://aidash_worker@localhost:5433/aidash?sslmode=verify-full&application_name=worker".into()),
             "AIDASH_DEPLOYMENT_ID" => Some("aidash://test".into()),
             "AIDASH_WORKER_SLOTS" => Some("2".into()),
             _ => None,
         }).unwrap();
 		let db = &data["core"]["databases"]["default"];
-		assert_eq!(db["password"], "p@ss");
+		assert!(db.get("password").is_none());
+		assert_eq!(db["user"], "aidash_worker");
 		assert_eq!(db["port"], 5433);
-		assert_eq!(db["options"]["sslmode"], "require");
+		assert_eq!(db["options"]["sslmode"], "verify-full");
 		assert_eq!(db["options"]["application_name"], "worker");
 		assert_eq!(data["deployment"]["worker_count"], "2");
 		assert!(!data.contains_key("dashboard"));
@@ -534,10 +544,47 @@ mod tests {
 
 	#[rstest::rstest]
 	fn invalid_database_urls_do_not_expose_credentials() {
-		let error = database("https://secret:password@example.test/database").unwrap_err();
+		for value in [
+			"https://secret:password@example.test/database",
+			"postgres://worker:password@example.test/database",
+			"postgres://worker@example.test/database?password=hidden",
+			"postgres://worker@example.test/database?ssl-mode=disable",
+		] {
+			let error = database(value).unwrap_err();
+			assert_eq!(
+				error.to_string(),
+				"Parse error: DATABASE_URL must use PostgreSQL certificate authentication with verify-full"
+			);
+		}
+	}
+
+	#[rstest::rstest]
+	fn optional_redis_and_history_generation_map_into_cache_settings() {
+		let absent = values(|_| None).unwrap();
+		assert!(!absent.contains_key("cache"));
+		assert!(!absent.contains_key("journal_cache"));
+
+		let redis_only = values(|name| match name {
+			"REDIS_URL" => Some("redis://127.0.0.1:6379".into()),
+			_ => None,
+		})
+		.unwrap();
 		assert_eq!(
-			error.to_string(),
-			"Parse error: DATABASE_URL must be a PostgreSQL URL"
+			redis_only["cache"],
+			json!({"backend": "redis", "location": "redis://127.0.0.1:6379"})
 		);
+
+		let preferred = values(|name| match name {
+			"AIDASH_REDIS_URL" => Some("rediss://cache.internal:6380".into()),
+			"REDIS_URL" => Some("redis://127.0.0.1:6379".into()),
+			"AIDASH_CACHE_HISTORY_GENERATION" => Some("4".into()),
+			_ => None,
+		})
+		.unwrap();
+		assert_eq!(
+			preferred["cache"],
+			json!({"backend": "redis", "location": "rediss://cache.internal:6380"})
+		);
+		assert_eq!(preferred["journal_cache"], json!({"history_generation": 4}));
 	}
 }

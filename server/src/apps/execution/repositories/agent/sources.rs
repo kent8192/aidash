@@ -74,7 +74,7 @@ impl ContextSourceProvider for NativeContribution<'_> {
 		if serde_json::to_vec(&batch)?.len() > request.max_bytes {
 			if request.declaration.required_home {
 				return Err(aidash_application::Error::Context(
-					aidash_domain::context::recovery::Failure::ContextUnreducible,
+					aidash_domain::context::recovery::Failure::SourceTooLarge,
 				));
 			}
 			return Ok(SourceBatch {
@@ -84,7 +84,11 @@ impl ContextSourceProvider for NativeContribution<'_> {
 		}
 		Ok(batch)
 	}
-	async fn detail(&self, request: &DetailRequest) -> Result<SourceBatch> {
+	async fn detail(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		request: &DetailRequest,
+	) -> Result<SourceBatch> {
 		let candidate = self
 			.fragments
 			.iter()
@@ -144,7 +148,7 @@ impl ContextSourceProvider for NativeContribution<'_> {
 			authority.tool(&call, &contract).await?;
 		}
 		let mut output = tool
-			.invoke(self.run, arguments, &request.identity.key())
+			.invoke(outside, self.run, arguments, &request.identity.key())
 			.await?;
 		let original = output["content"]
 			.as_str()
@@ -269,6 +273,7 @@ impl Slot {
 impl Environment<'_> {
 	pub(super) async fn collect_context_source(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		handle: &ContextSourceHandle,
 		_worker: Uuid,
@@ -338,8 +343,8 @@ impl Environment<'_> {
 						tools: SourceTools::default(),
 						pin: PinPolicy::Always,
 						volatility: Volatility::Step,
-						query: QueryPolicy::default(),
-						refresh: RefreshPolicy::default(),
+						query: QueryPolicy::latest().into(),
+						refresh: RefreshPolicy::from_omitted(),
 						disclosure: SourceDisclosure::default(),
 						required_home: false,
 					}),
@@ -392,7 +397,7 @@ impl Environment<'_> {
 				};
 			}
 		};
-		let mut result = self.native_context_payload(run, slot, frame).await;
+		let mut result = self.native_context_payload(outside, run, slot, frame).await;
 		let Ok(Some(content)) = &result.result else {
 			return result;
 		};
@@ -404,7 +409,7 @@ impl Environment<'_> {
 			let mut selected = std::collections::BTreeSet::new();
 			let mut retained = false;
 			for (source, declaration, _) in declarations {
-				let query = query_material(declaration.query, "", &[], MAX_SOURCE_BYTES);
+				let query = query_material("", &[], MAX_SOURCE_BYTES);
 				let request = SourceRequest {
 					run_id: run.id,
 					source,
@@ -671,15 +676,12 @@ impl Environment<'_> {
 				}
 				Slot::RegistrySkills => {
 					let mut offset = 0;
-					for skill in snapshot.bindings.iter().filter(|binding| {
-						binding.excluded_reason.is_none() && binding.definition.kind == "skill"
-					}) {
-						let block = format!(
-							"\nSkill {}@{}:\n{}",
-							skill.identity.id,
-							skill.identity.version,
-							self.catalog().skill_instructions(&skill.definition)?
-						);
+					for skill in snapshot
+						.bindings
+						.iter()
+						.filter(|binding| Slot::RegistrySkills.matches(binding))
+					{
+						let block = self.registry_skill_block(run, skill).await?;
 						let end = offset + block.len();
 						if &skill.identity == source {
 							if content.as_str().and_then(|text| text.get(offset..end))
@@ -698,12 +700,8 @@ impl Environment<'_> {
 										revision: pin.revision_digest.clone(),
 										range: None,
 									},
-									content: json!(block),
-									preview: utf8_prefix(
-										&self.catalog().skill_instructions(&skill.definition)?,
-										MAX_PREVIEW_BYTES,
-									)
-									.into(),
+									content: json!(&block),
+									preview: utf8_prefix(&block, MAX_PREVIEW_BYTES).into(),
 									provenance: vec![pin.clone()],
 									dependencies: vec![pin.clone()],
 									completeness: Completeness::Complete,
@@ -909,7 +907,19 @@ impl Environment<'_> {
 								resource: format!("skill:{}", item.metadata.skill_id),
 								revision_digest: item.metadata.digest.clone(),
 							};
-							let detail=declaration.tools.detail.as_ref().map(|tool|DetailRoute{tool:tool.clone(),arguments:json!({"skill_id":item.metadata.skill_id,"digest":item.metadata.digest,"path":"SKILL.md","offset":0,"max_chars":2048}),revision:item.metadata.digest.clone()});
+							let detail =
+								declaration.tools.detail.as_ref().map(|tool| DetailRoute {
+									tool: tool.clone(),
+									arguments: json!(
+										aidash_domain::capabilities::skills::SkillDetailArguments {
+											skill_id: item.metadata.skill_id,
+											path: "SKILL.md".into(),
+											offset: Some(0),
+											max_chars: Some(2048),
+										}
+									),
+									revision: item.metadata.digest.clone(),
+								});
 							fragments.push(Fragment {
 								pointer: format!("/@text/{offset}/{end}"),
 								candidate: SourceCandidate {
@@ -1058,7 +1068,7 @@ fn fragment_batches(fragments: &[Fragment], max_bytes: usize) -> Result<Vec<Vec<
 		};
 		if serde_json::to_vec(&singleton)?.len() > max_bytes {
 			return Err(aidash_application::Error::Context(
-				aidash_domain::context::recovery::Failure::ContextUnreducible,
+				aidash_domain::context::recovery::Failure::SourceTooLarge,
 			));
 		}
 		let mut proposed = current.clone();
@@ -1073,7 +1083,7 @@ fn fragment_batches(fragments: &[Fragment], max_bytes: usize) -> Result<Vec<Vec<
 		if proposed.len() > MAX_CANDIDATES || serde_json::to_vec(&batch)?.len() > max_bytes {
 			if current.is_empty() {
 				return Err(aidash_application::Error::Context(
-					aidash_domain::context::recovery::Failure::ContextUnreducible,
+					aidash_domain::context::recovery::Failure::SourceTooLarge,
 				));
 			}
 			batches.push(std::mem::take(&mut current));
@@ -1175,7 +1185,7 @@ mod tests {
 			assert!(matches!(
 				fragment_batches(&fragments, 1024),
 				Err(aidash_application::Error::Context(
-					aidash_domain::context::recovery::Failure::ContextUnreducible
+					aidash_domain::context::recovery::Failure::SourceTooLarge
 				))
 			));
 		}

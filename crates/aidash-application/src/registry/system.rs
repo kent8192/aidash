@@ -6,16 +6,84 @@ use aidash_domain::{
 		policy::StateRetention,
 	},
 	registry::{
-		Entry,
+		EntityRef, Entry,
 		bindings::{
 			DEFAULT_TOOLS, EXPLICIT_MEMORY_TOOLS, EXPOSURE_TOOLS, REQUIRED_TOOLS, SKILL_ASSET_READ,
 			pre_scratch_tool_version,
 		},
+		fields::{AGENT_SYSTEM, OnSystem},
 	},
 	tool::providers::core_descriptor,
 };
 use serde_json::json;
+pub mod agents;
+pub mod conductor;
 pub mod configurator;
+pub(crate) mod internal_memory;
+mod preinstalled;
+pub(crate) mod skills;
+
+/// Decode an Agent definition that a builder of this release wrote. The JSON
+/// stays as written, because published versions keep their bytes, but it may set
+/// only what [`AGENT_SYSTEM`] lets a builder choose (ADR 0249).
+fn agent_definition(definition: serde_json::Value) -> Result<Entry> {
+	let entry: Entry = serde_json::from_value(definition)?;
+	let chosen = |field: &str| {
+		AGENT_SYSTEM
+			.iter()
+			.any(|(name, class)| *name == field && *class == OnSystem::Chosen)
+	};
+	let refused = entry
+		.config
+		.as_object()
+		.and_then(|config| config.keys().find(|field| !chosen(field.as_str())).cloned());
+	if let Some(field) = refused {
+		return Err(crate::Error::Invalid(format!(
+			"the system Agent {} sets {field}, which AGENT_SYSTEM does not let it choose",
+			entry.id
+		)));
+	}
+	Ok(entry)
+}
+
+/// Run-only subjects installed alongside the Configurator for each live Node.
+pub fn agent_subjects() -> impl Iterator<Item = (&'static str, &'static str)> {
+	conductor::INSTALLED
+		.into_iter()
+		.map(|version| (conductor::ID, version))
+		.chain(agents::IDS.map(|id| (id, agents::VERSION)))
+}
+
+/// Install each release-owned Agent as a Run-only subject. Built-in workers use
+/// the ordinary Agent groups. The Conductor borrows the requester's subject chain.
+pub fn install_subjects(
+	bundle: &mut aidash_domain::policy::PolicyBundle,
+	node: &aidash_domain::nodes::NodeAddress,
+) -> bool {
+	let mut changed = configurator::install_subject(bundle, node);
+	let worker_groups =
+		aidash_domain::identity::tenant_administration::default_agent_groups(bundle);
+	for (agent, version) in agent_subjects() {
+		let id = aidash_domain::qualified_agent(node, agent, version);
+		if let std::collections::btree_map::Entry::Vacant(slot) = bundle.subjects.entry(id) {
+			slot.insert(aidash_domain::policy::Subject {
+				kind: aidash_domain::policy::SubjectKind::Agent,
+				node: Some(node.node.clone()),
+				groups: if agent == conductor::ID {
+					Default::default()
+				} else {
+					worker_groups.clone()
+				},
+				roles: Default::default(),
+				enabled: true,
+				delegated_by: None,
+				attributes: json!({}),
+			});
+			changed = true;
+		}
+	}
+	changed
+}
 
 /// The Decider that judges pending Tool calls in the Auto Approval Mode (ADR 0077).
 pub const APPROVAL_DECIDER_ID: &str = "aidash.approval-decider";
@@ -34,7 +102,21 @@ pub fn operations() -> impl Iterator<Item = &'static str> {
 		.chain(JOURNAL_TOOLS.iter().copied())
 		.chain(NODE_TOOLS.iter().copied())
 		.chain(NOTIFY_TOOLS.iter().copied())
+		.chain(EVENT_TOOLS.iter().copied())
+		.chain(COLLECTION_TOOLS.iter().copied())
 		.chain(aidash_domain::tool::configurator::TOOLS.iter().copied())
+		.chain(aidash_domain::tool::conductor::TOOLS.iter().copied())
+		// The pinned 0.1.3/0.1.4 Conductors still bind `topology_search`.
+		.chain(
+			aidash_domain::tool::conductor::LEGACY_TOOLS
+				.iter()
+				.copied()
+				.filter(|name| !aidash_domain::tool::conductor::TOOLS.contains(name)),
+		)
+		.chain(aidash_domain::tool::conductor::TASK_PLAN_TOOLS.iter().copied())
+		.chain(aidash_domain::tool::conductor::REQUEST_TOOLS.iter().copied())
+		.chain(["queue_wave_read", aidash_domain::tool::conductor::BREAKER_RESUME])
+		.chain(aidash_domain::tool::conductor::DECISION_TOOLS.iter().copied())
 		// The Workspace tools the Thread tools replace (#1008): saved Agent
 		// versions pin them, so they stay declared with their original bytes.
 		.chain(aidash_domain::tool::thread_tools::WORKSPACE_TOOLS)
@@ -43,6 +125,19 @@ pub fn operations() -> impl Iterator<Item = &'static str> {
 /// Sending an event to another Node's Duty (#1013). An Agent definition binds
 /// it explicitly; it is not a default tool, so no saved Agent changes.
 pub const NOTIFY_TOOLS: &[&str] = &["duty_notify"];
+
+/// Topic & Delayed Event tools under `core.duties@1` (#1656). Bound
+/// explicitly so `DEFAULT_TOOLS` and saved Agents stay untouched.
+pub const EVENT_TOOLS: &[&str] = &["event_emit", "event_cancel"];
+
+/// Versioned Collection tools under `core.collections@1` (#1655). Bound
+/// explicitly so `DEFAULT_TOOLS` and saved Agents stay untouched.
+pub const COLLECTION_TOOLS: &[&str] = &[
+	"collection_create",
+	"collection_rule_set",
+	"record_query",
+	"record_write",
+];
 
 /// The `core.nodes@1` operations (#1012, ADR 0143). An Agent definition binds
 /// them explicitly, like the Subnode tools: they are not default tools, so
@@ -233,27 +328,26 @@ pub fn legacy_file_entries(validation: &DefinitionValidation, node: &str) -> Res
 				.insert("en".into(), spec.description.clone());
 			entry.schema = spec.parameters.clone();
 		}
+		if operation == "file_search"
+			&& let Some(scopes) = entry
+				.schema
+				.pointer_mut("/properties/scope/enum")
+				.and_then(serde_json::Value::as_array_mut)
+		{
+			scopes.retain(|scope| scope != "reference_documents");
+		}
 	}
-	old.push(pdf_reader_declaration(validation, node, false)?);
+	old.push(pdf_reader_declaration(validation, node)?);
 	Ok(old)
 }
 
-fn pdf_reader_declaration(
-	validation: &DefinitionValidation,
-	node: &str,
-	drive_snapshots: bool,
-) -> Result<Entry> {
+fn pdf_reader_declaration(validation: &DefinitionValidation, node: &str) -> Result<Entry> {
 	let mut reader = entries(validation, node)?
 		.into_iter()
 		.find(|entry| entry.id == "aidash.file_read")
 		.ok_or_else(|| crate::Error::Invalid("missing file_read declaration".into()))?;
 	reader.version = "1.2.0".into();
-	let snapshot_description = if drive_snapshots {
-		" Set pin_snapshot to pin its version for this Run, or snapshot_prefix to read the pinned directory manifest. Drive reads track files, absence and requested prefix membership for publication."
-	} else {
-		""
-	};
-	reader.description.insert("en".into(), format!("Read authorized text or metadata. Give file_id for a Reference file, or path for a file relative to the Scratch Space root. Give scope=reference_documents with a file_id from your Reference Documents' table of contents to read one of them. Use drive={{node,path,version?}} to read a Drive file.{snapshot_description} Continue text reads with next_offset. Use model_input to select a Scratch Space image, or use it with the exact digest of a Reference or Drive file. Use page_image with page (counted from 1) to see one page of a PDF Reference file, Reference Document or Drive file as an image in the next inference, for pages whose text is missing or whose layout matters."));
+	reader.description.insert("en".into(), "Read authorized text or metadata. Give file_id for a Reference file, or path for a file relative to the Scratch Space root. Give scope=reference_documents with a file_id from your Reference Documents' table of contents to read one of them. Use drive={node,path,version?} to read a Drive file. Continue text reads with next_offset. Use model_input to select a Scratch Space image, or use it with the exact digest of a Reference or Drive file. Use page_image with page (counted from 1) to see one page of a PDF Reference file, Reference Document or Drive file as an image in the next inference, for pages whose text is missing or whose layout matters.".into());
 	if let Some(props) = reader
 		.schema
 		.get_mut("properties")
@@ -261,10 +355,8 @@ fn pdf_reader_declaration(
 	{
 		props.remove("visual");
 		props.remove("attachment_id");
-		if !drive_snapshots {
-			props.remove("pin_snapshot");
-			props.remove("snapshot_prefix");
-		}
+		props.remove("pin_snapshot");
+		props.remove("snapshot_prefix");
 		if let Some(page) = props.get_mut("page") {
 			page["description"] =
 				json!("With representation=page_image: the PDF page to draw, counted from 1.");
@@ -392,6 +484,25 @@ pub fn legacy_task_model_entries(
 			| "aidash.duty_update" => "1.0.0",
 			_ => continue,
 		};
+		if matches!(
+			entry.id.as_str(),
+			"aidash.duty_create" | "aidash.duty_update"
+		) {
+			let mut saved_topology = entry.clone();
+			saved_topology.version = "1.2.0".into();
+			let definition = saved_topology.schema["properties"]
+				.as_object_mut()
+				.expect("Duty tool properties");
+			let property = definition.remove("playbook").expect("Playbook input");
+			definition.insert("saved_topology".into(), property);
+			legacy.push(saved_topology);
+			if let Some(properties) = entry.schema["properties"].as_object_mut() {
+				properties.remove("playbook");
+			}
+			let mut before_topologies = entry.clone();
+			before_topologies.version = "1.1.0".into();
+			legacy.push(before_topologies);
+		}
 		strip_goal(&mut entry);
 		if entry.id == "aidash.task_create" {
 			entry.description.insert("en".into(),"Decompose a goal or task. Create a subtask in this workspace; returns its ID. Delegate it next. A subtask nobody is given is abandoned when this Run finishes.".into());
@@ -413,6 +524,265 @@ pub fn legacy_task_model_entries(
 		legacy.push(entry);
 	}
 	Ok(legacy)
+}
+
+fn legacy_memory_and_skill_entries(
+	validation: &DefinitionValidation,
+	node: &str,
+) -> Result<Vec<Entry>> {
+	let mut legacy = Vec::new();
+	let digest_skills = validation.digest_skill_node_specifications();
+	for entry in entries(validation, node)? {
+		// The Skill tools before #1844 took and showed Skill digests.
+		let digest_version = match entry.id.as_str() {
+			"aidash.skill_list" | "aidash.skill_load" => Some("1.0.0"),
+			"aidash.skill_read" => Some("1.1.0"),
+			_ => None,
+		};
+		if let Some(version) = digest_version {
+			let mut old = entry.clone();
+			old.version = version.into();
+			if let Some(spec) = digest_skills.get(entry.id.trim_start_matches("aidash.")) {
+				old.description
+					.insert("en".into(), spec.description.clone());
+				old.schema = spec.parameters.clone();
+			}
+			legacy.push(old);
+		}
+		// memory_mutate 1.2.0 is the Topology's (#1271); 1.3.0 added the
+		// versioned learning sources' Evidence kinds (#1205).
+		let archived: &[(&str, &str)] = match entry.id.as_str() {
+			"aidash.memory_mutate" => &[
+				(
+					"1.1.0",
+					include_str!("system/legacy/memory_mutate_1_1_0.json"),
+				),
+				(
+					"1.2.0",
+					include_str!("system/legacy/memory_mutate_1_2_0.json"),
+				),
+			],
+			"aidash.skill_read" => {
+				&[("1.0.0", include_str!("system/legacy/skill_read_1_0_0.json"))]
+			}
+			_ => continue,
+		};
+		for (version, schema) in archived {
+			let mut old = entry.clone();
+			old.version = (*version).into();
+			old.schema = serde_json::from_str(schema)?;
+			legacy.push(old);
+		}
+	}
+	Ok(legacy)
+}
+
+/// The `human_request` versions beside 1.1.0, which every Agent requires.
+/// 1.0.0 predates a person Participant in a Topology (stage 3 of #1271), so its
+/// schema has no `participant`. 1.2.0 asks about a lost tool call (ADR 0240);
+/// only the current Conductor binds it.
+pub fn pinned_human_entries(validation: &DefinitionValidation, node: &str) -> Result<Vec<Entry>> {
+	let mut pinned = Vec::new();
+	for mut entry in entries(validation, node)? {
+		if entry.id != "aidash.human_request" {
+			continue;
+		}
+		let mut lost_call = entry.clone();
+		lost_call.version = aidash_domain::tool::conductor::LOST_CALL_HUMAN_REQUEST.into();
+		crate::tools::conductor::add_uncertain_call(&mut lost_call.schema);
+		entry.version = "1.0.0".into();
+		if let Some(properties) = entry.schema["properties"].as_object_mut() {
+			properties.remove("participant");
+		}
+		pinned.extend([entry, lost_call]);
+	}
+	Ok(pinned)
+}
+
+fn legacy_conducted_tool_entries(
+	validation: &DefinitionValidation,
+	node: &str,
+) -> Result<Vec<Entry>> {
+	let specs: std::collections::BTreeMap<String, aidash_domain::provider::ToolSpec> =
+		serde_json::from_str(include_str!("system/legacy/conducted_tool_specs.json"))?;
+	let descriptions: std::collections::BTreeMap<String, String> = serde_json::from_str(
+		include_str!("system/legacy/topology_descriptions_1_0_0.json"),
+	)?;
+	let playbook_specs: std::collections::BTreeMap<
+		String,
+		(String, aidash_domain::provider::ToolSpec),
+	> = serde_json::from_str(include_str!("system/legacy/playbook_tool_specs.json"))?;
+	let prior_goal: aidash_domain::provider::ToolSpec =
+		serde_json::from_str(include_str!("system/legacy/goal_propose_1_1_0.json"))?;
+	// Version 1.1 embedded the written Threads schema in all three tool
+	// descriptions before a Node seat could also name a remote Agent.
+	let participant = &aidash_domain::topology::schema()["$defs"]["TopologyParticipant"];
+	let mut prior_participant = participant.clone();
+	let node_fields = prior_participant["anyOf"]
+		.as_array_mut()
+		.and_then(|seats| {
+			seats
+				.iter_mut()
+				.find(|seat| seat["properties"].get("node").is_some())
+		})
+		.and_then(|seat| seat["properties"].as_object_mut())
+		.expect("a Topology has a Node seat");
+	node_fields.retain(|name, _| name != "agent");
+	let participant = serde_json::to_string(participant)?;
+	let prior_participant = serde_json::to_string(&prior_participant)?;
+	let mut legacy = Vec::new();
+	for mut entry in entries(validation, node)? {
+		let operation = entry.id.trim_start_matches("aidash.");
+		// Conductor Requests (ADR 0240) added `resolves` (and `dispositions`)
+		// to the change tools and a required reason to task_plan_reject. The
+		// declaration before them is frozen here, and every earlier version
+		// below is derived from it, so their bytes stay as published.
+		if let Some(version) = crate::tools::conductor::version_before_requests(operation) {
+			crate::tools::conductor::strip_request_fields(operation, &mut entry.schema);
+			let mut frozen = entry.clone();
+			frozen.version = version.into();
+			legacy.push(frozen);
+		}
+		use crate::tools::conductor::{prior_media_schema, restore_evidence};
+		let prior_version = match operation {
+			"queue_enqueue" => {
+				let fields =
+					&mut entry.schema["properties"]["items"]["items"]["oneOf"][1]["properties"];
+				fields["inputs"]["items"] = serde_json::json!({"type":"string"});
+				let evidence = &mut fields["evidence_requirements"]["items"];
+				restore_evidence(evidence);
+				evidence["$schema"] =
+					serde_json::json!("https://json-schema.org/draft/2020-12/schema");
+				evidence["title"] = serde_json::json!("EvidenceRequirement");
+				Some("1.1.0")
+			}
+			"work_return" => {
+				entry.schema["properties"]["independent_reading"]["properties"]["source"] =
+					serde_json::json!({"type":"string","minLength":1});
+				Some("1.1.0")
+			}
+			"topology_check" | "task_plan_apply" => {
+				let description = entry
+					.description
+					.get_mut("en")
+					.expect("English tool description");
+				let schema = if operation == "topology_check" {
+					aidash_domain::topology::task_plan::schema()
+				} else {
+					aidash_domain::topology::task_plan::change_schema()
+				};
+				*description = description.replace(
+					&serde_json::to_string(schema)?,
+					&serde_json::to_string(&prior_media_schema(schema))?,
+				);
+				Some(if operation == "topology_check" {
+					"1.3.0"
+				} else {
+					"1.2.0"
+				})
+			}
+			"topology_apply" => Some("1.3.0"),
+			_ => None,
+		};
+		if let Some(version) = prior_version {
+			entry.version = version.into();
+			legacy.push(entry.clone());
+		}
+		for (version, spec) in [
+			specs.get(operation).map(|spec| ("1.0.0", spec)),
+			playbook_specs
+				.get(operation)
+				.map(|(version, spec)| (version.as_str(), spec)),
+		]
+		.into_iter()
+		.flatten()
+		{
+			let mut old = entry.clone();
+			old.version = version.into();
+			old.description
+				.insert("en".into(), spec.description.clone());
+			old.schema = spec.parameters.clone();
+			legacy.push(old);
+		}
+		match entry.id.as_str() {
+			"aidash.goal_propose" => {
+				entry.version = "1.1.0".into();
+				entry
+					.description
+					.insert("en".into(), prior_goal.description.clone());
+				entry.schema = prior_goal.parameters.clone();
+			}
+			id if descriptions.contains_key(id) => {
+				let prior_description = match id {
+					"aidash.topology_check" => {
+						Some(crate::tools::conductor::topology_check_description_1_2_0().to_owned())
+					}
+					"aidash.topology_apply" => {
+						Some(crate::tools::conductor::topology_apply_description_1_2_0().to_owned())
+					}
+					_ => None,
+				};
+				let base_1_2_0 = if let Some(description) = prior_description {
+					let mut prior = entry.clone();
+					prior.version = "1.2.0".into();
+					prior.description.insert("en".into(), description);
+					prior.schema["properties"]
+						.as_object_mut()
+						.expect("tool properties")
+						.remove("migration");
+					legacy.push(prior.clone());
+					prior
+				} else {
+					entry.clone()
+				};
+				let mut playbook = base_1_2_0.clone();
+				playbook.version = "1.1.0".into();
+				playbook.description.insert(
+					"en".into(),
+					base_1_2_0.description["en"].replace(&participant, &prior_participant),
+				);
+				legacy.push(playbook);
+				entry.version = "1.0.0".into();
+				entry
+					.description
+					.insert("en".into(), descriptions[id].clone());
+				let properties = entry.schema["properties"]
+					.as_object_mut()
+					.expect("tool properties");
+				properties.remove("departure_reasons");
+				properties.remove("migration");
+			}
+			_ => continue,
+		}
+		legacy.push(entry);
+	}
+	Ok(legacy)
+}
+
+fn legacy_agent_discovery_entries(
+	validation: &DefinitionValidation,
+	node: &str,
+) -> Result<Vec<Entry>> {
+	let Some(mut targeted) = entries(validation, node)?
+		.into_iter()
+		.find(|entry| entry.id == "aidash.agent_discover")
+	else {
+		return Ok(Vec::new());
+	};
+	targeted.version = "1.2.0".into();
+	targeted.description.insert("en".into(), "Find local and federated agents by query, capability, tag, language or model. Choose an exact node_id, entity id and version from these results.".into());
+	targeted.schema["properties"]["node"]["description"] = json!(
+		"For a Conductor, scope this lookup to a full Node address. Omit to search the current Node."
+	);
+	if let Some(properties) = targeted.schema["properties"].as_object_mut() {
+		properties.remove("skill");
+	}
+	let mut previous = targeted.clone();
+	previous.version = "1.1.0".into();
+	if let Some(properties) = previous.schema["properties"].as_object_mut() {
+		properties.remove("node");
+	}
+	Ok(vec![targeted, previous])
 }
 
 /// Keep the original fixed-length Goal tool schemas available to pinned
@@ -439,11 +809,32 @@ pub fn legacy_fixed_goal_entries(
 /// Binding snapshots for built-in Memory.
 pub fn declarations(validation: &DefinitionValidation, node: &str) -> Result<Vec<Entry>> {
 	let mut declared = entries(validation, node)?;
+	declared.extend(preinstalled::entries(node)?);
 	declared.extend(configurator::definitions(node)?);
+	declared.extend(agents::definitions(node)?);
+	declared.extend(conductor::installed_definitions(node)?);
+	declared.extend(skills::definitions()?);
 	declared.push(tenant_default_embedding()?);
 	declared.push(aidash_domain::registry::bindings::source_defaults::workspace_observation()?);
 	declared.extend(aidash_domain::registry::bindings::memory_defaults::definitions()?);
 	Ok(declared)
+}
+
+fn legacy_tool_entries(
+	validation: &DefinitionValidation,
+	node: &str,
+) -> Result<impl Iterator<Item = Entry>> {
+	Ok(legacy_workspace_entries(validation, node)?
+		.into_iter()
+		.chain(legacy_goal_entries(validation, node)?)
+		.chain(legacy_fixed_goal_entries(validation, node)?)
+		.chain(legacy_journal_entries(validation, node)?)
+		.chain(legacy_task_model_entries(validation, node)?)
+		.chain(legacy_memory_and_skill_entries(validation, node)?)
+		.chain(legacy_conducted_tool_entries(validation, node)?)
+		.chain(legacy_agent_discovery_entries(validation, node)?)
+		.chain(pinned_human_entries(validation, node)?)
+		.chain(legacy_file_entries(validation, node)?))
 }
 
 /// All current and historical declarations that a Binding can pin.
@@ -453,14 +844,22 @@ pub fn pinned_declarations(
 ) -> Result<impl Iterator<Item = Entry>> {
 	Ok(declarations(validation, node)?
 		.into_iter()
-		.chain(legacy_workspace_entries(validation, node)?)
-		.chain(legacy_goal_entries(validation, node)?)
-		.chain(legacy_fixed_goal_entries(validation, node)?)
-		.chain(legacy_journal_entries(validation, node)?)
-		.chain(legacy_task_model_entries(validation, node)?)
-		.chain(legacy_file_entries(validation, node)?)
-		.chain([pdf_reader_declaration(validation, node, true)?])
+		.chain(preinstalled_entries(validation, node)?)
+		.chain(offered_entries(validation, node)?)
+		.chain(legacy_tool_entries(validation, node)?)
 		.chain(pre_scratch_entries(validation, node)?))
+}
+
+/// Keep the old package and tool bytes for Agents that pin those identities.
+pub fn preinstalled_entries(validation: &DefinitionValidation, node: &str) -> Result<Vec<Entry>> {
+	let mut entries: Vec<_> = packages::declarations(validation, node)?
+		.into_iter()
+		.filter(|group| group.operations.iter().all(is_preinstalled))
+		.flat_map(|group| group.operations.into_iter().chain([group.bundle]))
+		.collect();
+	entries.push(crate::web_request::definition(node)?);
+	entries.extend(internal_memory::entries(node)?);
+	Ok(entries)
 }
 
 /// Resolve a pinned system definition, including versions no longer listed.
@@ -560,56 +959,96 @@ fn tenant_default_embedding() -> Result<Entry> {
 	})
 }
 
+/// Offered groups supply local bytes for pins but still need Catalog Approval.
+fn offered_entries(validation: &DefinitionValidation, node: &str) -> Result<Vec<Entry>> {
+	let mut offered = Vec::new();
+	for group in packages::offered(validation, validation, node)? {
+		if group.operations.iter().all(is_preinstalled) {
+			continue;
+		}
+		offered.extend(packages::legacy_entries(node, &group)?);
+		offered.extend(group.operations);
+		offered.push(group.bundle);
+	}
+	Ok(offered)
+}
+
 /// Seeds the Tenant's built-in definitions and the groups the Deployment offers
-/// for Tenant approval. The caller owns one transaction. Conflicting bytes fail.
+/// for Tenant approval. The caller owns one transaction. A stored system
+/// declaration whose bytes differ from this build's is overwritten (ADR 0202).
 pub async fn seed(
 	scope: &mut dyn DefinitionWriter,
 	validation: &DefinitionValidation,
 	node: &str,
 ) -> Result<()> {
-	let offered = packages::offered(validation, validation, node)?
-		.into_iter()
-		.flat_map(|group| group.operations.into_iter().chain([group.bundle]));
 	let entries: Vec<_> = entries(validation, node)?
 		.into_iter()
-		.chain(legacy_workspace_entries(validation, node)?)
-		.chain(legacy_goal_entries(validation, node)?)
-		.chain(legacy_fixed_goal_entries(validation, node)?)
-		.chain(legacy_journal_entries(validation, node)?)
-		.chain(legacy_task_model_entries(validation, node)?)
-		.chain(legacy_file_entries(validation, node)?)
+		.chain(legacy_tool_entries(validation, node)?)
 		.chain(pre_scratch_entries(validation, node)?)
-		.chain(offered)
+		.chain(offered_entries(validation, node)?)
+		.chain(preinstalled::entries(node)?)
 		.chain([tenant_default_embedding()?])
 		.chain(configurator::definitions(node)?)
+		.chain(agents::definitions(node)?)
+		.chain(conductor::installed_definitions(node)?)
+		.chain(skills::definitions()?)
 		.chain([aidash_domain::registry::bindings::source_defaults::workspace_observation()?])
+		.chain(preinstalled_entries(validation, node)?)
 		.collect();
-	// Task Execution Pods extended file_read 1.2.0 before the document
-	// reader advanced the version. Existing Registries can contain either
-	// exact declaration for 1.2.0.
-	let pdf_reader_with_snapshots = pdf_reader_declaration(validation, node, true)?;
-	for entry in dependencies_first(entries, node) {
-		aidash_domain::registry::rules::validate_metadata(&entry, false)?;
+	let entries: Vec<_> = entries
+		.into_iter()
+		.filter(|entry| {
+			!matches!(
+				entry.id.as_str(),
+				"provider.openrouter.experimental__search_models"
+					| "aidash.bundle.provider_search_models"
+			)
+		})
+		.collect();
+	for entry in &entries {
+		aidash_domain::registry::rules::validate_metadata(entry, false)?;
+	}
+	// Pre-acquire Registry (1300) Share locks in deterministic ascending
+	// "{id}@{version}" order before dependency-ordered writes (ADR 0256).
+	let mut lock_keys: Vec<(String, String)> = scope.prepare_seed(&entries).await?;
+	lock_keys.extend(
+		entries
+			.iter()
+			.map(|entry| (entry.id.clone(), entry.version.clone())),
+	);
+	lock_keys.sort_by(|a, b| format!("{}@{}", a.0, a.1).cmp(&format!("{}@{}", b.0, b.1)));
+	lock_keys.dedup();
+	let mut existing = std::collections::BTreeMap::new();
+	for (id, version) in lock_keys {
 		// Restart may precede recovery of a prepared transaction. Even an
 		// INSERT that does nothing takes Registry's statement-level write guard.
-		match scope.definition(&entry.id, &entry.version).await {
-			Ok(saved)
-				if saved == entry
-					|| (entry.id == "aidash.file_read"
-						&& entry.version == "1.2.0"
-						&& saved == pdf_reader_with_snapshots) =>
-			{
-				continue;
-			}
-			Ok(_) => {
-				return Err(crate::Error::Conflict(
-					"system declaration bytes changed".into(),
-				));
-			}
-			Err(crate::Error::NotFound(_)) => {}
+		let saved = match scope.definition(&id, &version).await {
+			Ok(saved) => Some(saved),
+			Err(crate::Error::NotFound(_)) => None,
 			Err(error) => return Err(error),
+		};
+		existing.insert((id, version), saved);
+	}
+	for entry in dependencies_first(entries, node) {
+		match existing
+			.get(&(entry.id.clone(), entry.version.clone()))
+			.and_then(Option::as_ref)
+		{
+			Some(saved) if saved == &entry => {}
+			Some(_) => {
+				tracing::warn!(
+					id = %entry.id,
+					version = %entry.version,
+					"system declaration differs from this build; overwriting it with the build's bytes"
+				);
+				scope.replace_system_definition(&entry).await?;
+				existing.insert((entry.id.clone(), entry.version.clone()), Some(entry));
+			}
+			None => {
+				scope.insert_definition(&entry).await?;
+				existing.insert((entry.id.clone(), entry.version.clone()), Some(entry));
+			}
 		}
-		scope.insert_definition(&entry).await?;
 	}
 	Ok(())
 }
@@ -643,15 +1082,28 @@ fn dependencies_first(entries: Vec<Entry>, node: &str) -> Vec<Entry> {
 }
 
 pub fn is_builtin(entry: &Entry) -> bool {
-	if entry.version == configurator::VERSION
-		&& matches!(entry.id.as_str(), configurator::ID | configurator::GUIDE)
-	{
-		let node = entry
-			.config
-			.pointer("/bindings/0/target/registry_deployment")
-			.and_then(|v| v.as_str())
-			.unwrap_or("");
-		return configurator::definitions(node).is_ok_and(|canonical| canonical.contains(entry));
+	if aidash_domain::registry::bindings::builtin_skills::contains(&entry.id, &entry.version) {
+		return skills::definitions().is_ok_and(|canonical| canonical.contains(entry));
+	}
+	let node = entry
+		.config
+		.pointer("/bindings/0/target/registry_deployment")
+		.and_then(|v| v.as_str())
+		.unwrap_or("");
+	if agents::is_builtin(entry, node) {
+		return true;
+	}
+	let conductor = matches!(entry.id.as_str(), conductor::ID | conductor::GUIDE)
+		&& aidash_domain::tool::conductor::supports_version(&entry.version);
+	let configurator = matches!(entry.id.as_str(), configurator::ID | configurator::GUIDE)
+		&& entry.version == configurator::VERSION;
+	if conductor || configurator {
+		let definitions = if conductor {
+			conductor::definitions_for_version(node, &entry.version)
+		} else {
+			configurator::definitions(node)
+		};
+		return definitions.is_ok_and(|canonical| canonical.contains(entry));
 	}
 	if aidash_domain::registry::bindings::memory_defaults::definitions()
 		.is_ok_and(|entries| entries.contains(entry))
@@ -672,12 +1124,19 @@ pub fn is_builtin(entry: &Entry) -> bool {
 }
 
 pub fn builtin_reference(reference: &aidash_domain::registry::EntityRef) -> bool {
-	use aidash_domain::registry::bindings::memory_defaults;
-	if reference.version == configurator::VERSION
-		&& matches!(
-			reference.id.as_str(),
-			configurator::ID | configurator::GUIDE
-		) {
+	use aidash_domain::registry::bindings::{builtin_skills, memory_defaults};
+	if (reference.version == agents::VERSION && agents::IDS.contains(&reference.id.as_str()))
+		|| builtin_skills::contains(&reference.id, &reference.version)
+	{
+		return true;
+	}
+	if (matches!(
+		reference.id.as_str(),
+		configurator::ID | configurator::GUIDE
+	) && reference.version == configurator::VERSION)
+		|| (matches!(reference.id.as_str(), conductor::ID | conductor::GUIDE)
+			&& aidash_domain::tool::conductor::supports_version(&reference.version))
+	{
 		return true;
 	}
 	if reference.version == memory_defaults::VERSION
@@ -695,28 +1154,51 @@ pub fn builtin_reference(reference: &aidash_domain::registry::EntityRef) -> bool
 	(reference.version == current.version
 		|| pre_scratch_tool_version(operation) == Some(reference.version.as_str())
 		|| reference.version == "1.0.0"
+		|| (reference.version == "1.1.0" && matches!(operation, "queue_enqueue" | "work_return"))
+		|| (reference.version == "1.2.0" && operation == "task_plan_apply")
+		// The declarations before Conductor Requests (ADR 0240).
+		|| (reference.version == "1.4.0" && operation == "topology_apply")
+		|| (reference.version == "1.3.0" && operation == "task_plan_apply")
+		|| (reference.version == aidash_domain::tool::conductor::LOST_CALL_HUMAN_REQUEST
+			&& operation == "human_request")
 		|| (reference.version == "1.2.0"
 			&& matches!(
 				reference.id.as_str(),
 				"aidash.subnode_task"
 					| "aidash.task_create"
 					| "aidash.task_delegate"
+					| "aidash.memory_mutate"
 					| "aidash.file_read"
-			)) || (reference.version == "1.3.0" && reference.id == "aidash.subnode_task")
-		|| (matches!(
+					| "aidash.agent_discover"
+					| "aidash.goal_propose"
+					| "aidash.duty_create"
+					| "aidash.duty_update"
+					| "aidash.topology_check"
+					| "aidash.topology_apply"
+			)) || (reference.version == "1.3.0"
+		&& matches!(
 			reference.id.as_str(),
-			"aidash.workspace_read"
-				| "aidash.workspace_search"
-				| "aidash.workspace_message"
-				| "aidash.memory_mutate"
-				| "aidash.subnode_task"
-				| "aidash.task_create"
-				| "aidash.task_delegate"
-				| "aidash.duty_create"
-				| "aidash.duty_update"
-				| "aidash.task_assign"
-				| "aidash.workspace_wait"
-		) && reference.version == "1.1.0")
+			"aidash.subnode_task" | "aidash.topology_check" | "aidash.topology_apply"
+		)) || (matches!(
+		reference.id.as_str(),
+		"aidash.workspace_read"
+			| "aidash.workspace_search"
+			| "aidash.workspace_message"
+			| "aidash.memory_mutate"
+			| "aidash.subnode_task"
+			| "aidash.task_create"
+			| "aidash.task_delegate"
+			| "aidash.duty_create"
+			| "aidash.duty_update"
+			| "aidash.goal_propose"
+			| "aidash.topology_check"
+			| "aidash.topology_apply"
+			| "aidash.task_plan_apply"
+			| "aidash.task_assign"
+			| "aidash.workspace_wait"
+			| "aidash.agent_discover"
+			| "aidash.skill_read"
+	) && reference.version == "1.1.0")
 		|| (reference.version == "1.0.1"
 			&& matches!(
 				reference.id.as_str(),
@@ -742,6 +1224,90 @@ pub fn is_deployment_definition(entry: &Entry) -> bool {
 		|| entry.id.starts_with("provider.openrouter.")
 }
 
+fn preinstalled_descriptor(
+	entry: &Entry,
+) -> Option<aidash_domain::tool::providers::ToolDescriptor> {
+	if entry.kind != "tool" || !is_deployment_definition(entry) || entry.installation.is_some() {
+		return None;
+	}
+	serde_json::from_value::<aidash_domain::tool::providers::ToolDescriptor>(entry.config.clone())
+		.ok()
+		.filter(|descriptor| descriptor.is_preinstalled())
+}
+
+pub fn is_preinstalled(entry: &Entry) -> bool {
+	preinstalled_descriptor(entry).is_some()
+}
+
+pub fn is_external_preinstalled(entry: &Entry) -> bool {
+	preinstalled_descriptor(entry).is_some_and(|descriptor| {
+		descriptor.preinstalled() == Some(aidash_domain::tool::preinstalled::Preinstalled::External)
+	})
+}
+
+/// Pinned tools whose availability can change independently of their metadata.
+/// Legacy Memory definitions remain Built-ins while sharing the new switches.
+pub fn switchable(entry: &Entry) -> bool {
+	entry.kind == "tool"
+		&& (is_preinstalled(entry)
+			|| entry.id.starts_with("aidash.")
+				&& aidash_domain::tool::preinstalled::MemoryGroup::for_tool(&entry.id).is_some())
+}
+
+/// Web request's read methods are available before its effect approval.
+pub fn can_admit_without_catalog_approval(entry: &Entry) -> bool {
+	approval_exempt(entry)
+		|| (entry.id == aidash_domain::tool::preinstalled::WEB_REQUEST_ID && is_preinstalled(entry))
+}
+
+/// Only release-owned references may be checked for an implicit approval
+/// outside an inherited lease's approved set. The stored definition still
+/// determines whether the reference is exempt.
+pub(crate) fn may_have_implicit_approval(reference: &EntityRef) -> bool {
+	use aidash_domain::tool::{
+		preinstalled::WEB_REQUEST_ID,
+		provider_tools::TOOLS,
+		providers::{PAGE_READING_VERSION, page_reading_target},
+	};
+	let id = reference.id.as_str();
+	builtin_reference(reference)
+		|| (reference.version == PAGE_READING_VERSION
+			&& (id == "aidash.bundle.research_page" || *reference == page_reading_target()))
+		|| (reference.version == "1.0.0"
+			&& (matches!(
+				id,
+				WEB_REQUEST_ID | "aidash.outbound_get" | "aidash.bundle.outbound_get"
+			) || id.starts_with("aidash.preinstalled.")
+				|| id.strip_prefix("aidash.").is_some_and(|op| {
+					aidash_domain::tool::preinstalled::MemoryGroup::operation(op).is_some()
+				}) || TOOLS.iter().filter(|tool| tool.is_read_only()).any(|tool| {
+				id == tool.id.trim_end_matches("@1")
+					|| id.strip_prefix("aidash.bundle.") == Some(tool.alias)
+			})))
+}
+
+pub fn approval_exempt(entry: &Entry) -> bool {
+	is_builtin(entry)
+		|| preinstalled_descriptor(entry).is_some_and(|descriptor| {
+			matches!(
+				descriptor.preinstalled(),
+				Some(aidash_domain::tool::preinstalled::Preinstalled::Internal(_))
+			) || descriptor.preinstalled_effect() == Some(aidash_domain::tool::ToolEffect::ReadOnly)
+		}) || entry.kind == "bundle"
+		&& entry.installation.is_none()
+		&& (matches!(
+			entry.id.as_str(),
+			"aidash.bundle.research_page" | "aidash.bundle.outbound_get"
+		) || entry
+			.id
+			.strip_prefix("aidash.bundle.")
+			.is_some_and(|alias| {
+				aidash_domain::tool::provider_tools::TOOLS
+					.iter()
+					.any(|tool| tool.alias == alias && tool.is_read_only())
+			}))
+}
+
 pub fn reject_distribution(entry: &Entry) -> Result<()> {
 	if is_deployment_definition(entry) {
 		return Err(crate::Error::Invalid("system builtin declarations cannot be published, installed or mutated through Marketplace".into()));
@@ -761,6 +1327,7 @@ pub fn reject_owner_definition(entry: &Entry) -> Result<()> {
 				// Node providers are declared only by the Node's packages.
 				descriptor.provider.starts_with("core.")
 					|| descriptor.provider.starts_with("research.")
+					|| descriptor.is_preinstalled()
 					|| aidash_domain::tool::provider_tools::declaration(&descriptor.provider)
 						.is_some()
 			}) {

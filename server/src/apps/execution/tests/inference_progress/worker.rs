@@ -148,7 +148,7 @@ async fn admit_streaming_agent(
 	token: &str,
 	mut policy: Value,
 ) {
-	let deployment_administrator = &f.config.api_token;
+	let deployment_administrator = &common::administrator_token(&f.store.pool).await;
 	let subject = qualified_agent(
 		&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme"),
 		"research",
@@ -222,7 +222,7 @@ async fn a_streamed_reply_is_shown_live_and_accepted_once(
 	#[from(long_lease_runtime)] _runtime: common::RuntimeFuture,
 	#[future(awt)]
 	#[from(common::native_application)]
-	#[with(aidash_server::http::Settings::default(), service.clone(), Arc::new(|router| router), _runtime.clone())]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(), service.clone(), Arc::new(|router| router), _runtime.clone())]
 	fixture: common::ApplicationFixture,
 	#[future(awt)] provider: Provider,
 ) {

@@ -12,9 +12,13 @@ mod conversations;
 pub use conversations::Conversation;
 mod messages;
 pub use messages::Message;
+pub(crate) use messages::{NewMessage, Publisher};
 mod message_file_versions;
 pub use message_file_versions::MessageFileVersion;
+mod lineage;
+pub use lineage::DeliverableLineageEvent;
 mod task_dependencies;
+mod task_plan_revisions;
 pub use task_dependencies::TaskDependency;
 mod tasks;
 pub use tasks::Task;
@@ -23,11 +27,14 @@ pub use threads::Thread;
 
 pub mod states;
 
+mod scratch_space_heartbeats;
+pub use scratch_space_heartbeats::ScratchSpaceHeartbeat;
 mod scratch_spaces;
 pub use scratch_spaces::{ScratchSpace, ScratchSpaceMember, ScratchSpaceSettings};
 
 mod duties;
+pub(crate) mod duty_plan_waits;
 pub use duties::{
-	DutyBookingRecord, DutyEventRecord, DutyRecord, DutyScriptRunRecord, DutyScriptVersionRecord,
-	DutyTickRecord, DutyTriggerRecord,
+	DutyBookingRecord, DutyDelayedEventRecord, DutyEventRecord, DutyRecord, DutyScriptRunRecord,
+	DutyScriptVersionRecord, DutyTickRecord, DutyTriggerRecord,
 };

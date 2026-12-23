@@ -188,12 +188,12 @@ async fn subnodes(
 /// and `administers`): Duty Threads and originating Threads they may read,
 /// and whether they hold `duty.administer`.
 async fn duty_visibility(
+	outside: &mut aidash_application::OutsideTx,
 	store: &crate::store::Store,
 	identity: &crate::authorization::identity::SubjectIdentity,
 	tenant: &str,
 ) -> Result<(BTreeSet<Uuid>, bool)> {
-	let mut access = crate::authorization::access::Access::begin(store, identity).await?;
-	let result = async {
+	crate::authorization::access::Access::scoped(outside, store, identity, async |access| {
 		let threads: Vec<(Uuid, Option<Uuid>)> = native::query_as(
 			&Query::select()
 				.distinct()
@@ -213,7 +213,11 @@ async fn duty_visibility(
 		for thread in threads {
 			let resource = match access.thread(thread).await {
 				Ok(resource) => resource,
-				Err(crate::Error::NotFound(_) | crate::Error::Forbidden) => continue,
+				Err(
+					crate::Error::NotFound(_)
+					| crate::Error::Forbidden
+					| crate::Error::ForbiddenBecause(_),
+				) => continue,
 				Err(error) => return Err(error),
 			};
 			if access.decide(&resource, "thread.read").await? {
@@ -225,28 +229,33 @@ async fn duty_visibility(
 			.decide(&resource, aidash_domain::duties::ADMINISTER)
 			.await?;
 		Ok((readable, administers))
-	}
-	.await;
-	access.finish(result).await
+	})
+	.await
 }
 
 impl TenantAdministrations {
 	/// `GET /api/tenants/{tenant}/org-chart`.
 	pub(crate) async fn org_chart(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
 	) -> Result<OrgChart> {
 		let administrator = self.administrator(actor, origin, &tenant).await?;
 		let since = chart::month_start(Utc::now());
-		let (threads, duty_administrator) =
-			duty_visibility(&self.runtime.store, &administrator.identity, &tenant).await?;
+		let (threads, duty_administrator) = duty_visibility(
+			outside,
+			&self.runtime.store,
+			&administrator.identity,
+			&tenant,
+		)
+		.await?;
 		let result = self
 			.runtime
 			.store
 			.pool
-			.atomic(&administrator.scope()?, async |tx| {
+			.atomic_with(outside, &administrator.scope()?, async |tx| {
 				let snapshot = administrator.lock(tx, false).await?;
 				let mut viewer = Viewer {
 					subject: administrator.identity.subject.clone(),
@@ -324,6 +333,7 @@ impl TenantAdministrations {
 							title: duty.definition.title.clone(),
 							requester: duty.requester.clone(),
 							agent: duty.definition.agent.clone(),
+							playbook: duty.definition.playbook.clone(),
 							created_by_task: creating.get(&duty.id).copied(),
 						})
 					})

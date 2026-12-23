@@ -30,9 +30,6 @@ pub struct TenantInvitation {
 	/// The Mapping whose authority must still allow approval at redemption.
 	#[field(null = true)]
 	pub issued_by_mapping: Option<uuid::Uuid>,
-	/// Domain-separated fingerprint of a Deployment Administrator bearer.
-	#[field(null = true)]
-	pub issued_by_token_hash: Option<Vec<u8>>,
 	#[field(default = false)]
 	pub join_directly: bool,
 	#[field(null = true)]

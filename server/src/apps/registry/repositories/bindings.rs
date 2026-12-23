@@ -6,11 +6,54 @@ use crate::{
 		marketplace::models::{InstalledPackage, InstalledRevision},
 	},
 };
+use aidash_application::{
+	ports::{
+		bindings::{BindingCatalog, StoredAgentPlugin},
+		registry::DefinitionLookup,
+	},
+	registry::bindings::catalog::{LocalCatalog, LookupCatalog},
+};
+use aidash_domain::registry::{
+	Entry,
+	bindings::{QualifiedRef, builtin_agents::optional_tool},
+};
 use aidash_domain::{
 	marketplace::{Installation, Revision, definitions::key},
 	registry::Projection,
 };
 use reinhardt::db::orm::{Model, OrmExecutor};
+
+/// A snapshot needs the same declaration as Catalog authorization. Look up the
+/// stored row first so a missing dependency still fails and seeding sees raw rows.
+struct SnapshotCatalog<'a>(&'a mut dyn BindingCatalog);
+
+#[async_trait::async_trait]
+impl BindingCatalog for SnapshotCatalog<'_> {
+	async fn definition(&mut self, reference: &QualifiedRef) -> aidash_application::Result<Entry> {
+		let stored = self.0.definition(reference).await?;
+		Ok(crate::bootstrap::system_declaration(
+			&reference.registry_deployment,
+			&reference.id,
+			&reference.version,
+		)?
+		.unwrap_or(stored))
+	}
+
+	async fn agent_plugin(
+		&mut self,
+		digest: &str,
+	) -> aidash_application::Result<Option<StoredAgentPlugin>> {
+		self.0.agent_plugin(digest).await
+	}
+
+	async fn installation(&mut self, projection: &Projection) -> aidash_application::Result<()> {
+		self.0.installation(projection).await
+	}
+
+	async fn source(&mut self, definition: &Entry) -> aidash_application::Result<()> {
+		self.0.source(definition).await
+	}
+}
 
 pub(crate) async fn snapshot(
 	tx: &mut crate::database::native::Transaction,
@@ -21,6 +64,73 @@ pub(crate) async fn snapshot(
 ) -> Result<aidash_domain::registry::bindings::BindingSnapshot> {
 	snapshot_mode(tx, node, agent, remote, true, configured, None).await
 }
+struct DiscoveringScope<'a> {
+	tx: &'a mut crate::database::native::Transaction,
+	discovered: std::collections::BTreeMap<String, Entry>,
+}
+
+#[async_trait::async_trait]
+impl DefinitionLookup for DiscoveringScope<'_> {
+	async fn unsettled_documents(
+		&mut self,
+		entry: &Entry,
+	) -> aidash_application::Result<aidash_domain::registry::knowledge::extraction::Unsettled> {
+		super::sql::SqlScope(self.tx)
+			.unsettled_documents(entry)
+			.await
+	}
+	async fn definition(&mut self, id: &str, version: &str) -> aidash_application::Result<Entry> {
+		if let Some(builtin) =
+			aidash_domain::registry::bindings::memory_defaults::definition(id, version)?
+		{
+			return Ok(builtin);
+		}
+		let entry = crate::apps::registry::models::Definition::read_in_unlocked(
+			&mut **self.tx,
+			id,
+			version,
+		)
+		.await?
+		.expect("non-builtin definition returns Entry or NotFound");
+		self.discovered
+			.insert(format!("{id}@{version}"), entry.clone());
+		Ok(entry)
+	}
+	async fn agent_plugin(
+		&mut self,
+		digest: &str,
+	) -> aidash_application::Result<Option<StoredAgentPlugin>> {
+		super::sql::SqlScope(self.tx).agent_plugin(digest).await
+	}
+	async fn binding_installation(
+		&mut self,
+		projection: &Projection,
+	) -> aidash_application::Result<()> {
+		super::sql::SqlScope(self.tx)
+			.binding_installation(projection)
+			.await
+	}
+	async fn executor_kind(
+		&mut self,
+		id: &str,
+		version: &str,
+	) -> aidash_application::Result<Option<String>> {
+		match self.definition(id, version).await {
+			Ok(entry) => Ok(Some(entry.kind)),
+			Err(aidash_application::Error::NotFound(_)) => Ok(None),
+			Err(error) => Err(error),
+		}
+	}
+	async fn tenant_secret_hosts(
+		&mut self,
+		name: &str,
+	) -> aidash_application::Result<Option<Vec<String>>> {
+		super::sql::SqlScope(self.tx)
+			.tenant_secret_hosts(name)
+			.await
+	}
+}
+
 pub(crate) async fn snapshot_mode(
 	tx: &mut crate::database::native::Transaction,
 	node: &str,
@@ -30,30 +140,119 @@ pub(crate) async fn snapshot_mode(
 	configured: bool,
 	task_model: Option<&aidash_domain::TaskModel>,
 ) -> Result<aidash_domain::registry::bindings::BindingSnapshot> {
-	let mut definitions = super::sql::SqlScope(tx);
-	let mut catalog = aidash_application::registry::bindings::catalog::LocalCatalog(
-		aidash_application::registry::bindings::catalog::LookupCatalog {
-			definitions: &mut definitions,
-			node,
-		},
-	);
-	Ok(aidash_application::registry::bindings::resolve_with_model(
-		if foreign {
-			&mut catalog.0
-		} else {
-			&mut catalog
-		},
-		&crate::bootstrap::registry_validation().with_provider_credentials(configured),
-		aidash_domain::registry::bindings::QualifiedRef {
-			registry_deployment: node.into(),
-			id: agent.id.clone(),
-			version: agent.version.clone(),
-		},
+	snapshot_mode_with_embeddings(
+		tx,
+		node,
 		agent,
 		remote,
+		foreign,
+		configured,
 		task_model,
+		&[],
 	)
-	.await?)
+	.await
+	.map(|(snapshot, _)| snapshot)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn snapshot_mode_with_embeddings(
+	tx: &mut crate::database::native::Transaction,
+	node: &str,
+	agent: &aidash_domain::registry::Entry,
+	remote: bool,
+	foreign: bool,
+	configured: bool,
+	task_model: Option<&aidash_domain::TaskModel>,
+	embedding_refs: &[aidash_application::embedding::EmbeddingRef],
+) -> Result<(
+	aidash_domain::registry::bindings::BindingSnapshot,
+	std::collections::BTreeSet<String>,
+)> {
+	// Discover the binding closure without taking Registry locks, then lock
+	// every referenced Registry (1300) key (plus any Tenant embedding refs) in
+	// ascending "{id}@{version}" order and verify none changed (ADR 0256).
+	let (snapshot, discovered) = {
+		let mut definitions = DiscoveringScope {
+			tx,
+			discovered: std::collections::BTreeMap::new(),
+		};
+		let mut catalog = LocalCatalog(LookupCatalog {
+			definitions: &mut definitions,
+			node,
+		});
+		let snapshot = aidash_application::registry::bindings::resolve_with_model(
+			&mut SnapshotCatalog(if foreign {
+				&mut catalog.0
+			} else {
+				&mut catalog
+			}),
+			&crate::bootstrap::registry_validation().with_provider_credentials(configured),
+			QualifiedRef {
+				registry_deployment: node.into(),
+				id: agent.id.clone(),
+				version: agent.version.clone(),
+			},
+			agent,
+			remote,
+			task_model,
+		)
+		.await?;
+		(snapshot, definitions.discovered)
+	};
+	let mut lock_keys: std::collections::BTreeSet<String> = discovered.keys().cloned().collect();
+	let mut embedding_keys: std::collections::BTreeMap<
+		String,
+		&aidash_application::embedding::EmbeddingRef,
+	> = std::collections::BTreeMap::new();
+	for reference in embedding_refs {
+		let key = format!("{}@{}", reference.id, reference.version);
+		lock_keys.insert(key.clone());
+		embedding_keys.insert(key, reference);
+	}
+	let mut embedding_providers = std::collections::BTreeSet::new();
+	for key in lock_keys {
+		if let Some(expected) = discovered.get(&key) {
+			let locked = crate::apps::registry::models::Definition::read_in(
+				&mut **tx,
+				&expected.id,
+				&expected.version,
+			)
+			.await?;
+			if locked != *expected {
+				return Err(Error::Conflict(format!(
+					"definition {}@{} changed during binding resolution",
+					expected.id, expected.version
+				)));
+			}
+			if embedding_keys.contains_key(&key)
+				&& let Some(provider) =
+					crate::apps::identity::repositories::provider_credentials::embedding_provider_of(
+						&locked,
+					)? {
+				embedding_providers.insert(provider);
+			}
+		} else if let Some(reference) = embedding_keys.get(&key) {
+			match crate::apps::registry::models::Definition::read_in(
+				&mut **tx,
+				&reference.id,
+				&reference.version,
+			)
+			.await
+			{
+				Ok(locked) => {
+					if let Some(provider) =
+						crate::apps::identity::repositories::provider_credentials::embedding_provider_of(
+							&locked,
+						)? {
+						embedding_providers.insert(provider);
+					}
+				}
+				Err(Error::NotFound(_)) => {}
+				Err(error) => return Err(error),
+			}
+		}
+	}
+	Ok((snapshot, embedding_providers))
 }
 
 /// Registration previews check current pointers without a row lease; execution
@@ -113,44 +312,24 @@ pub(crate) async fn installation_executor(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	projection: &Projection,
 ) -> Result<()> {
+	use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 	use reinhardt::{
 		core::exception::Error as FrameworkError,
-		db::orm::{QueryRow, execution::convert_values},
-		query::{
-			Alias, ColumnRef, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query,
-			QueryStatementBuilder,
-		},
+		query::{Alias, ColumnRef, Expr, ExprTrait, Query},
 	};
-	let (sql, _) = Query::select()
-		.expr(Expr::cust("pg_advisory_xact_lock_shared(74003201)"))
-		.build(PostgresQueryBuilder);
-	tx.execute(&sql, vec![]).await?;
+	lock_order::advisory_xact_shared(
+		tx,
+		LockResource::AdvisoryDistribution,
+		LockKey::Int(74_003_201),
+		vec![Expr::value(74_003_201_i64).into()],
+	)
+	.await?;
 	if projection.contract != 1 {
 		return Err(Error::Forbidden);
 	}
-	// Validation is read-only. Shared row leases fence activation changes while
-	// allowing a Host operation's inherited transaction to recheck the same
-	// installed definition without waiting on its own outer authority lease.
-	let (sql, values) = Query::select()
-		.column(ColumnRef::Asterisk)
-		.from(Alias::new(InstalledPackage::table_name()))
-		.and_where(Expr::col("key").eq(Expr::value(&projection.installation)))
-		.lock(LockType::Share)
-		.build(PostgresQueryBuilder);
-	let row: InstalledPackage = serde_json::from_value(
-		QueryRow::from_backend_row(
-			tx.fetch_optional(&sql, convert_values(values))
-				.await?
-				.ok_or(Error::Forbidden)?,
-		)
-		.data,
-	)?;
-	let installed: Installation = serde_json::from_value(row.document.0)?;
-	if installed.tenant != projection.tenant
-		|| installed.active_revision != Some(projection.revision)
-	{
-		return Err(Error::Forbidden);
-	}
+	// A published revision never changes, so it names the approval before either
+	// row is locked. The approval ranks before the installation (ADR 0256), and
+	// a closure with several installed entries reaches later approvals late.
 	let row = InstalledRevision::objects()
 		.filter(
 			InstalledRevision::field_key()
@@ -162,19 +341,56 @@ pub(crate) async fn installation_executor(
 		.pop()
 		.ok_or(Error::Forbidden)?;
 	let revision: Revision = serde_json::from_value(row.document.0)?;
-	let (sql, values) = Query::select()
-		.column(ColumnRef::Asterisk)
-		.from(Alias::new(AuthorizationCatalog::table_name()))
-		.and_where(Expr::col("tenant").eq(Expr::value(&projection.tenant)))
-		.and_where(Expr::col("entry_id").eq(Expr::value(&revision.entry.id)))
-		.and_where(Expr::col("entry_version").eq(Expr::value(&revision.entry.version)))
-		.and_where(Expr::col("enabled").eq(true))
-		.lock(LockType::Share)
-		.build(PostgresQueryBuilder);
-	if tx
-		.fetch_optional(&sql, convert_values(values))
-		.await?
-		.is_none()
+	let approval = vec![LockKey::Text(format!(
+		"{}:{}@{}",
+		projection.tenant, revision.entry.id, revision.entry.version
+	))];
+	let behavior = lock_order::late_in(tx, LockResource::AuthorizationCatalog, &approval).await?;
+	let approved = lock_order::query_all(
+		tx,
+		LockResource::AuthorizationCatalog,
+		approval,
+		LockMode::Share,
+		behavior,
+		Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new(AuthorizationCatalog::table_name()))
+			.and_where(Expr::col("tenant").eq(Expr::value(&projection.tenant)))
+			.and_where(Expr::col("entry_id").eq(Expr::value(&revision.entry.id)))
+			.and_where(Expr::col("entry_version").eq(Expr::value(&revision.entry.version)))
+			.and_where(Expr::col("enabled").eq(true))
+			.order_by(Alias::new("node"), reinhardt::query::Order::Asc)
+			.to_owned(),
+		None,
+		None,
+	)
+	.await?;
+	if approved.is_empty() {
+		return Err(Error::Forbidden);
+	}
+	// Validation is read-only. Shared row leases fence activation changes while
+	// allowing a Host operation's inherited transaction to recheck the same
+	// installed definition without waiting on its own outer authority lease.
+	let installation = vec![LockKey::Text(projection.installation.clone())];
+	let behavior =
+		lock_order::late_in(tx, LockResource::MarketplaceInstallations, &installation).await?;
+	let row: InstalledPackage = lock_order::queries::query_optional_model(
+		tx,
+		LockResource::MarketplaceInstallations,
+		installation,
+		LockMode::Share,
+		behavior,
+		Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new(InstalledPackage::table_name()))
+			.and_where(Expr::col("key").eq(Expr::value(&projection.installation)))
+			.to_owned(),
+	)
+	.await?
+	.ok_or(Error::Forbidden)?;
+	let installed: Installation = serde_json::from_value(row.document.0)?;
+	if installed.tenant != projection.tenant
+		|| installed.active_revision != Some(projection.revision)
 	{
 		return Err(Error::Forbidden);
 	}
@@ -266,10 +482,12 @@ pub(crate) async fn check_task_model(
 				result => result,
 			}
 		}
-		Err(Error::Forbidden | Error::AuthorityRefused(_)) => Err(TaskModelUnusable {
-			reasons: vec!["The current authority cannot use this model".into()],
+		Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::AuthorityRefused(_)) => {
+			Err(TaskModelUnusable {
+				reasons: vec!["The current authority cannot use this model".into()],
+			}
+			.into())
 		}
-		.into()),
 		Err(error) => Err(error),
 	}
 }
@@ -377,11 +595,8 @@ async fn authorized_mode(
 		};
 		let reference = definition.identity.local();
 		let serial = access.decision_serial;
-		let current = if aidash_application::registry::system::configurator::sandbox_operation(
-			&snapshot.agent,
-			&definition.identity,
-		)
-		.is_some()
+		let current = if optional_tool(&snapshot.agent, &definition.identity)
+			|| aidash_application::registry::system::switchable(&definition.definition)
 		{
 			// Pin readable metadata before the first Catalog Approval. Dispatch
 			// still requires the ordinary approval on each use.
@@ -437,14 +652,12 @@ async fn preview_mode(
 	configured: bool,
 ) -> aidash_application::Result<aidash_domain::registry::bindings::BindingSnapshot> {
 	aidash_application::registry::bindings::resolve(
-		&mut aidash_application::registry::bindings::catalog::LocalCatalog(
-			aidash_application::registry::bindings::catalog::LookupCatalog {
-				definitions: &mut super::NativeScope(tx),
-				node,
-			},
-		),
+		&mut SnapshotCatalog(&mut LocalCatalog(LookupCatalog {
+			definitions: &mut super::NativeScope(tx),
+			node,
+		})),
 		&crate::bootstrap::registry_validation().with_provider_credentials(configured),
-		aidash_domain::registry::bindings::QualifiedRef {
+		QualifiedRef {
 			registry_deployment: node.into(),
 			id: entry.id.clone(),
 			version: entry.version.clone(),
@@ -455,7 +668,10 @@ async fn preview_mode(
 	.await
 }
 
-/// System visibility verifies the exact Node-owned bytes and grants no resource permission.
+/// System visibility returns this build's declaration and grants no resource
+/// permission. The stored row must exist, but its bytes are not compared: the
+/// running build owns its system declarations (ADR 0202), so during a rolling
+/// deploy each server serves its own text.
 pub(crate) async fn system_definition(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	node: &str,
@@ -467,21 +683,13 @@ pub(crate) async fn system_definition(
 	)? {
 		return Ok(definition);
 	}
-	let expected = crate::bootstrap::pinned_system_declarations(node, reference)?;
-	if expected.is_empty() {
-		return Err(crate::Error::Forbidden);
-	}
-	let saved = crate::apps::registry::models::transaction_records::definition(
+	let entry = crate::bootstrap::system_declaration(node, &reference.id, &reference.version)?
+		.ok_or(crate::Error::Forbidden)?;
+	crate::apps::registry::models::transaction_records::definition(
 		tx,
 		&reference.id,
 		&reference.version,
 	)
 	.await?;
-	let entry: aidash_domain::registry::Entry = serde_json::from_value(saved.metadata.0)?;
-	if !expected.contains(&entry) {
-		return Err(crate::Error::Conflict(
-			"system declaration bytes changed".into(),
-		));
-	}
 	Ok(entry)
 }

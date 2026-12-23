@@ -80,7 +80,7 @@ impl Wire {
 		body: Option<&Value>,
 	) -> Result<local::Outcome> {
 		let Some(runtime) = &self.runtime else {
-			return Err(aidash_application::Error::External(
+			return Err(aidash_application::Error::Unavailable(
 				"in-process Federation needs the runtime".into(),
 			));
 		};
@@ -99,6 +99,7 @@ impl PeerTransport for Wire {
 		path: &str,
 		body: Option<&Value>,
 	) -> Result<PeerReply> {
+		crate::authorization::access::before_worker_effect().await?;
 		if !route.local() {
 			return PeerTransport::request(&self.http, route, method, path, body).await;
 		}
@@ -116,6 +117,7 @@ impl PeerTransport for Wire {
 #[async_trait]
 impl Transport for Wire {
 	async fn request(&self, route: &Route, path: &str, body: &Value) -> Result<Reply> {
+		crate::authorization::access::before_worker_effect().await?;
 		if !route.local() {
 			return Transport::request(&self.http, route, path, body).await;
 		}
@@ -146,6 +148,9 @@ impl Transport for Wire {
 #[async_trait]
 impl RegistryTransport for Wire {
 	async fn verify(&self, route: &Route, references: &[Reference]) -> Verification {
+		if let Err(error) = crate::authorization::access::before_worker_effect().await {
+			return unavailable(route, &error);
+		}
 		if !route.local() {
 			return self.http.verify(route, references).await;
 		}
@@ -184,6 +189,10 @@ fn unavailable(route: &Route, cause: &dyn std::fmt::Display) -> Verification {
 #[async_trait]
 impl DependencyTransport for Wire {
 	async fn check(&self, route: &Route, input: &Input, remaining: Duration) -> Check {
+		if let Err(error) = crate::authorization::access::before_worker_effect().await {
+			tracing::warn!(%error, "audit failed before dependency verification");
+			return Check::Unavailable;
+		}
 		if !route.local() {
 			return self.http.check(route, input, remaining).await;
 		}
@@ -235,6 +244,7 @@ impl Wire {
 	) -> Result<T> {
 		let value = body.map(serde_json::to_value).transpose()?;
 		let route = route.await?;
+		crate::authorization::access::before_worker_effect().await?;
 		if !route.local() {
 			return self
 				.http
@@ -247,8 +257,10 @@ impl Wire {
 		)
 		.await
 		.map_err(|_| {
-			aidash_application::Error::External(
-				"transaction participant response timed out; outcome retained for recovery".into(),
+			aidash_application::Error::upstream(
+				aidash_application::upstream::Service::Federation,
+				"call transaction participant",
+				"transaction participant response timed out; outcome retained for recovery",
 			)
 		})??;
 		local::classify_transaction(outcome)

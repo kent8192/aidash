@@ -131,6 +131,11 @@ fn compile_context_source_plan(
 			continue;
 		}
 		let refresh_each_step = admitted.iter().any(|binding| {
+			if matches!(slot, Slot::RegistrySkills)
+				&& aidash_domain::registry::rules::is_release_skill(&binding.definition)
+			{
+				return true;
+			}
 			binding
 				.definition
 				.config
@@ -205,8 +210,42 @@ impl Environment<'_> {
 		}
 	}
 
+	pub(super) async fn registry_skill_block(
+		&self,
+		run: &Run,
+		binding: &ResolvedBinding,
+	) -> Result<String> {
+		let entry = self
+			.catalog()
+			.get_for_run(run, &binding.identity.id, &binding.identity.version)
+			.await?;
+		let instructions = if aidash_domain::registry::rules::is_release_skill(&entry) {
+			let loaded = if let Some(authority) = self.authority.as_ref() {
+				authority
+					.guard
+					.authority()
+					.release_skill_loaded(run, binding)
+					.await?
+			} else {
+				false
+			};
+			if loaded {
+				self.catalog().skill_instructions(&entry)?
+			} else {
+				aidash_application::capabilities::skills::release_summary(&entry)
+			}
+		} else {
+			self.catalog().skill_instructions(&entry)?
+		};
+		Ok(format!(
+			"\nSkill {}@{}:\n{}",
+			binding.identity.id, binding.identity.version, instructions
+		))
+	}
+
 	pub(super) async fn native_context_payload(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		slot: Slot,
 		frame: ContextSourceFrame<'_>,
@@ -231,17 +270,8 @@ impl Environment<'_> {
 						})?
 						.bindings
 					{
-						if binding.excluded_reason.is_none() && binding.definition.kind == "skill" {
-							let entry = self
-								.catalog()
-								.get_for_run(run, &binding.identity.id, &binding.identity.version)
-								.await?;
-							text.push_str(&format!(
-								"\nSkill {}@{}:\n{}",
-								binding.identity.id,
-								binding.identity.version,
-								self.catalog().skill_instructions(&entry)?
-							));
+						if Slot::RegistrySkills.matches(binding) {
+							text.push_str(&self.registry_skill_block(run, binding).await?);
 						}
 					}
 					Ok(Some(json!(text)))
@@ -255,16 +285,11 @@ impl Environment<'_> {
 						.authority
 						.as_ref()
 						.ok_or(aidash_application::Error::Forbidden)?;
-					let query = aidash_application::execution::semantic_context::query_material(
-						run,
-						frame.task,
-						frame.inputs,
-						MAX_SOURCE_BYTES,
-					)?
-					.text;
+					let query =
+						QueryMaterial::for_task(frame.task, frame.inputs, MAX_SOURCE_BYTES).text;
 					authority
 						.guard
-						.reference_image_context(&self.federation.store, &query)
+						.reference_image_context(outside, &self.federation.store, &query)
 						.await
 						.map_err(Into::into)
 				}
@@ -279,6 +304,7 @@ impl Environment<'_> {
 			Slot::Semantic => {
 				return self
 					.semantic_context(
+						outside,
 						run,
 						frame.task,
 						frame.inputs,

@@ -1,16 +1,22 @@
-//! Ordered event insertion in a caller-owned native transaction.
-use super::Event;
-use crate::database::scope::thread_node;
-use crate::{Result, database::scope::event_tenant};
+//! Shared event writers. A caller can refer to its event by UUID immediately.
+//! Only a committed row has a sequence usable as a public cursor.
+use crate::Result;
+use crate::database::scope::{event_tenant, tenant_of, thread_node};
+use reinhardt::core::exception::{DatabaseError, DatabaseErrorKind, Error as FrameworkError};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::execution::convert_values;
-use reinhardt::db::orm::{AtomicTransaction, Model};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait as _, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	SimpleExpr,
+	Expr, ExprTrait as _, IntoValue, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 };
 use serde_json::Value;
 use uuid::Uuid;
+
+pub(crate) mod publication;
+mod reads;
+pub(crate) use reads::{CompletionOrder, completion_order, readable};
+
+#[cfg(test)]
+use publication::try_sequence;
 
 pub(crate) async fn append(
 	tx: &mut dyn TransactionExecutor,
@@ -18,20 +24,45 @@ pub(crate) async fn append(
 	kind: &str,
 	data: Value,
 ) -> Result<()> {
-	insert(
-		tx,
-		thread,
-		event_tenant(thread),
-		event_node(thread),
-		kind,
-		data,
-	)
-	.await?;
+	record(tx, thread, kind, data, None).await?;
 	Ok(())
 }
 
-/// An event with no Thread that belongs to `tenant`, for a transaction whose
-/// Deployment Scope names no Tenant of its own.
+pub(crate) async fn record(
+	tx: &mut dyn TransactionExecutor,
+	thread: Option<Uuid>,
+	kind: &str,
+	data: Value,
+	completion_task: Option<Uuid>,
+) -> Result<Uuid> {
+	record_id(tx, Uuid::new_v4(), thread, kind, data, completion_task).await
+}
+
+// Standalone emit owns a receipt even when COMMIT loses its reply.
+pub(crate) async fn record_id(
+	tx: &mut dyn TransactionExecutor,
+	id: Uuid,
+	thread: Option<Uuid>,
+	kind: &str,
+	data: Value,
+	completion_task: Option<Uuid>,
+) -> Result<Uuid> {
+	insert(
+		tx,
+		id,
+		Owner {
+			thread,
+			tenant: event_tenant(thread),
+			node: thread.map_or_else(|| Expr::cust("NULL::text").into(), thread_node),
+		},
+		kind,
+		data,
+		completion_task,
+	)
+	.await
+}
+
+/// A copy owed to a named Tenant by a Deployment-scoped writer.
 pub(crate) async fn append_for_tenant(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -40,43 +71,48 @@ pub(crate) async fn append_for_tenant(
 ) -> Result<()> {
 	insert(
 		tx,
-		None,
-		Expr::value(tenant.to_owned()).into(),
-		event_node(None),
+		Uuid::new_v4(),
+		Owner {
+			thread: None,
+			tenant: Expr::value(tenant.to_owned()).into(),
+			node: Expr::cust("NULL::text").into(),
+		},
 		kind,
 		data,
+		None,
 	)
 	.await?;
 	Ok(())
 }
 
-/// An event with no Thread that concerns the Run `run`, such as the end of a
-/// Run whose Home is another Node: it belongs to the Run's Tenant and Node.
+/// An event without a local Thread belongs to the Run's executing Node.
 pub(crate) async fn append_for_run(
 	tx: &mut dyn TransactionExecutor,
 	run: Uuid,
 	kind: &str,
 	data: Value,
 ) -> Result<()> {
-	let owner = |column: &str| {
-		SimpleExpr::SubQuery(
-			None,
-			Box::new(
-				Query::select()
-					.column(Alias::new(column))
-					.from(Alias::new("task_executions"))
-					.and_where(Expr::col("id").eq(Expr::value(run)))
-					.to_owned(),
-			),
-		)
-	};
-	insert(tx, None, owner("tenant"), owner("node"), kind, data).await?;
+	let node = Query::select()
+		.column("node")
+		.from("task_executions")
+		.and_where(Expr::col("id").eq(Expr::value(run)))
+		.to_owned();
+	insert(
+		tx,
+		Uuid::new_v4(),
+		Owner {
+			thread: None,
+			tenant: tenant_of("task_executions", "id", run),
+			node: SimpleExpr::SubQuery(None, Box::new(node)),
+		},
+		kind,
+		data,
+		None,
+	)
+	.await?;
 	Ok(())
 }
 
-/// An event of the Run `run`. `thread` is the Run's Thread when the Run
-/// executes where its Thread lives; otherwise the event has none and belongs
-/// to the Run's Tenant and executing Node, whatever scope the transaction holds.
 pub(crate) async fn append_run(
 	tx: &mut dyn TransactionExecutor,
 	run: Uuid,
@@ -90,72 +126,135 @@ pub(crate) async fn append_run(
 	}
 }
 
-pub(crate) async fn create(
-	tx: &mut AtomicTransaction,
-	thread: Option<Uuid>,
+/// Claim evidence for a remote Home has neither a local Thread nor a Node.
+/// This differs from append_for_run. Preserve its existing visibility.
+pub(crate) async fn activation(
+	tx: &mut dyn TransactionExecutor,
+	run: Uuid,
+	local: Option<(Uuid, String)>,
 	kind: &str,
 	data: Value,
-) -> Result<Event> {
-	let id = insert(
+) -> Result<()> {
+	#[cfg(test)]
+	tests::legacy_claim(tx).await?;
+	let (thread, node) = local.unzip();
+	insert(
 		tx,
-		thread,
-		event_tenant(thread),
-		event_node(thread),
+		Uuid::new_v4(),
+		Owner {
+			thread,
+			tenant: tenant_of("task_executions", "id", run),
+			node: Expr::value(node).into(),
+		},
 		kind,
 		data,
+		None,
 	)
 	.await?;
-	Ok(Event::objects()
-		.filter(Event::field_id().eq(id))
-		.get_with_db(tx)
-		.await?)
+	Ok(())
 }
 
-/// The Node of the Thread an event concerns; a Tenant-level event has none.
-pub(crate) fn event_node(thread: Option<Uuid>) -> SimpleExpr {
-	thread.map_or_else(|| Expr::cust("NULL::text").into(), thread_node)
+struct Owner {
+	thread: Option<Uuid>,
+	tenant: SimpleExpr,
+	node: SimpleExpr,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("event publication lock busy")]
+struct PublicationBusy;
+
+pub(crate) fn yielded(error: &crate::Error) -> bool {
+	matches!(error, crate::Error::Framework(error)
+        if error.database_error().and_then(std::error::Error::source)
+            .is_some_and(|source| source.is::<PublicationBusy>()))
+}
+
+fn busy() -> FrameworkError {
+	crate::database::contention::refused_by_aidash("event_publication");
+	DatabaseError::new(
+		DatabaseErrorKind::Transaction,
+		"event publication lock busy",
+	)
+	.with_code("55P03")
+	.with_source(PublicationBusy)
+	.into()
 }
 
 async fn insert(
 	tx: &mut dyn TransactionExecutor,
-	thread: Option<Uuid>,
-	tenant: SimpleExpr,
-	node: SimpleExpr,
+	id: Uuid,
+	owner: Owner,
 	kind: &str,
 	data: Value,
+	completion_task: Option<Uuid>,
 ) -> Result<Uuid> {
-	// Last-Event-ID relies on sequence allocation following commit order.
-	let (lock, values) = Query::select()
-		.expr(SimpleExpr::FunctionCall(
-			"pg_advisory_xact_lock".into_iden(),
-			vec![Expr::value(71003201_i64).into()],
+	let mut fields = vec![
+		IntoValue::into_value(id).into(),
+		owner.node,
+		IntoValue::into_value(owner.thread).into(),
+		IntoValue::into_value(kind).into(),
+		IntoValue::into_value(data).into(),
+		owner.tenant,
+	];
+	if !publication::open(tx).await? {
+		#[cfg(test)]
+		if tests::legacy_owner(tx).await? {
+			tests::immediate(tx, fields, completion_task).await?;
+			return Ok(id);
+		}
+		return Err(FrameworkError::from(DatabaseError::new(
+			DatabaseErrorKind::Transaction,
+			"event writer has no publication owner",
 		))
-		.build(PostgresQueryBuilder);
-	TransactionExecutor::execute(tx, &lock, convert_values(values)).await?;
-	// PostgreSQL owns the event sequence; omit its generated primary key.
-	let id = Uuid::new_v4();
-	let (statement, values) = Query::insert()
-		.into_table(Alias::new("events"))
+		.into());
+	}
+	fields.push(IntoValue::into_value(completion_task).into());
+	let mut statement = Query::insert();
+	statement
+		.into_table(("pg_temp", publication::BUFFER))
 		.columns([
-			Alias::new("id"),
-			Alias::new("node"),
-			Alias::new("thread_id"),
-			Alias::new("kind"),
-			Alias::new("data"),
-			Alias::new("tenant"),
+			"id",
+			"node",
+			"thread_id",
+			"kind",
+			"data",
+			"tenant",
+			"completion_task",
 		])
-		.values_expr(vec![
-			IntoValue::into_value(id).into(),
-			node,
-			IntoValue::into_value(thread).into(),
-			IntoValue::into_value(kind).into(),
-			IntoValue::into_value(data).into(),
-			tenant,
-		])
-		.expect("one value per column")
-		.build(PostgresQueryBuilder);
-	TransactionExecutor::execute(tx, &statement, convert_values(values)).await?;
+		.values_expr(fields)
+		.expect("one value per column");
+	let (sql, values) = statement.build(PostgresQueryBuilder);
+	// Classify lock refusals from staging, including parent key checks.
+	// Never classify an unrelated transaction lock or an unknown commit this way.
+	let staged = tx
+		.execute(&sql, convert_values(values))
+		.await
+		.map_err(|error| {
+			let error = crate::Error::from(error);
+			if error.has_database_code("55P03") {
+				crate::Error::from(busy())
+			} else {
+				error
+			}
+		})?;
+	if staged.rows_affected != 1 {
+		return Err(FrameworkError::from(DatabaseError::new(
+			DatabaseErrorKind::Transaction,
+			"event writer did not record exactly one row",
+		))
+		.into());
+	}
 	Ok(id)
 }
 
-use reinhardt::query::IntoValue;
+#[cfg(test)]
+pub(crate) async fn hold_sequence(tx: &mut dyn TransactionExecutor) {
+	assert!(
+		try_sequence(tx).await.unwrap(),
+		"isolated fixture must own the event key"
+	);
+}
+
+#[cfg(test)]
+mod tests;

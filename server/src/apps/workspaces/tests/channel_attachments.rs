@@ -4,8 +4,9 @@ use crate::endpoint::{EndpointFixture, endpoint};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-/// Uploads `bytes` through tus 1.0 (ADR 0168), in parts of at most 8 MiB,
-/// and returns the upload id.
+#[path = "../../execution/tests/support/tus.rs"]
+mod tus;
+
 pub(crate) async fn tus_upload(
 	app: &EndpointFixture,
 	token: &str,
@@ -13,52 +14,8 @@ pub(crate) async fn tus_upload(
 	media_type: &str,
 	bytes: &[u8],
 ) -> String {
-	use base64::Engine as _;
-	let encode = |value: &str| base64::engine::general_purpose::STANDARD.encode(value);
 	let client = client_for(&app.server.url, token).await;
-	let created = client
-		.request(http::Method::POST, "/api/uploads")
-		.header("Tus-Resumable", "1.0.0")
-		.header("Upload-Length", bytes.len().to_string())
-		.header(
-			"Upload-Metadata",
-			format!(
-				"filename {},filetype {},sha256 {}",
-				encode(filename),
-				encode(media_type),
-				encode(&aidash_server::capabilities::objects::digest(bytes))
-			),
-		)
-		.send()
-		.await
-		.unwrap();
-	assert_eq!(
-		created.status_code(),
-		201,
-		"{}",
-		String::from_utf8_lossy(created.body())
-	);
-	let location = created.header("Location").unwrap().to_owned();
-	let mut offset = 0;
-	for part in bytes.chunks(8 * 1024 * 1024) {
-		let sent = client
-			.request(http::Method::PATCH, &location)
-			.header("Tus-Resumable", "1.0.0")
-			.header("Upload-Offset", offset.to_string())
-			.header("Content-Type", "application/offset+octet-stream")
-			.body(bytes::Bytes::copy_from_slice(part))
-			.send()
-			.await
-			.unwrap();
-		assert_eq!(
-			sent.status_code(),
-			204,
-			"{}",
-			String::from_utf8_lossy(sent.body())
-		);
-		offset += part.len();
-	}
-	location.strip_prefix("/api/uploads/").unwrap().to_owned()
+	tus::tus_upload(&client, filename, media_type, bytes).await
 }
 
 /// Attaches a finished upload to the Thread.
@@ -93,7 +50,9 @@ async fn object_blob(app: &EndpointFixture, object_id: Uuid) -> std::path::PathB
 			.fetch_one(app.runtime.store.pool.fixture_driver())
 			.await
 			.unwrap();
-	app.runtime
+	// The upload stored the bytes at one generation (ADR 0255 §1a).
+	let generations = app
+		.runtime
 		.store
 		.capabilities
 		.0
@@ -102,10 +61,17 @@ async fn object_blob(app: &EndpointFixture, object_id: Uuid) -> std::path::PathB
 		.join(aidash_server::capabilities::objects::digest(
 			tenant.as_bytes(),
 		))
-		.join("sha256")
+		.join("sha256-g")
 		.join(&digest[..2])
 		.join(&digest[2..4])
-		.join(&digest)
+		.join(&digest);
+	std::fs::read_dir(&generations)
+		.into_iter()
+		.flatten()
+		.flatten()
+		.map(|entry| entry.path())
+		.next()
+		.unwrap_or(generations)
 }
 
 #[rstest::rstest]
@@ -119,7 +85,8 @@ async fn attachment_upload_is_idempotent_and_download_requires_current_message_a
 		token: alice,
 		thread,
 	} = Box::pin(scoped_channel).await;
-	let deployment_administrator = app.runtime.config.api_token.clone();
+	let deployment_administrator =
+		crate::endpoint::administrator_token(&app.runtime.store.pool).await;
 	let upload_id = tus_upload(
 		&app,
 		&alice,
@@ -301,8 +268,9 @@ async fn attachments_cannot_be_rebound_or_linked_from_another_channel(
 ) {
 	let app = endpoint.await;
 	let token = crate::endpoint::tenant_token(&app.runtime.store, "acme").await;
-	let (_, a) = request(&app, &token, "POST", "/api/threads", json!({"title":"A"})).await;
-	let (_, b) = request(&app, &token, "POST", "/api/threads", json!({"title":"B"})).await;
+	let client = client_for(&app.server.url, &token).await;
+	let a = crate::endpoint::node_thread(&client, "acme", "A").await;
+	let b = crate::endpoint::node_thread(&client, "acme", "B").await;
 	let a = a["id"].as_str().unwrap();
 	let b = b["id"].as_str().unwrap();
 	let (status, file) = upload(&app, &token, a, b"one").await;
@@ -344,15 +312,15 @@ async fn media_only_channel_message_preserves_attachment_order_and_retry_identit
 	let f = app.runtime.clone();
 	let token = crate::endpoint::tenant_token(&f.store, "acme").await;
 
-	let (_, thread) = request(
-		&app,
-		&token,
-		"POST",
-		"/api/threads",
-		json!({"title":"Media"}),
-	)
-	.await;
-	let thread = thread["id"].as_str().unwrap();
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	let thread = f
+		.store
+		.create_thread(&scope, "alice", "Media")
+		.await
+		.unwrap()
+		.id
+		.to_string();
+	let thread = thread.as_str();
 	let (_, first) = upload(&app, &token, thread, b"first").await;
 	let (_, second) = upload(&app, &token, thread, b"second").await;
 	let mut ids = [
@@ -944,7 +912,7 @@ async fn posted_images_enter_the_index_with_the_description_only_their_writer_ed
 	policy["subjects"]["bob"] = json!({"kind":"user"});
 	let (status, changed) = request(
 		&app,
-		&app.runtime.config.api_token.clone(),
+		&crate::endpoint::administrator_token(&app.runtime.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":1,"bundle":policy}),
@@ -965,13 +933,18 @@ async fn posted_images_enter_the_index_with_the_description_only_their_writer_ed
 	.authenticate(&alice)
 	.await
 	.unwrap();
-	let index = aidash_server::semantic::service::configure(
-		&app.runtime.store,
-		&actor,
-		thread.parse().unwrap(),
-		serde_json::from_value(json!({"expected_revision":0,"spec":spec})).unwrap(),
-	)
-	.await;
+	let index =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::semantic::service::configure(
+				outside,
+				&app.runtime.store,
+				&actor,
+				thread.parse().unwrap(),
+				serde_json::from_value(json!({"expected_revision":0,"spec":spec})).unwrap(),
+			)
+			.await
+		}))
+		.await;
 	assert!(index.is_ok(), "{index:?}");
 	let backfilled = image_entry(&app, early_id).await;
 	let (status, late) = upload_image(&app, &alice, &thread, None).await;
@@ -1171,12 +1144,16 @@ async fn a_posted_image_over_the_index_byte_limit_is_kept_without_being_embedded
 		"enabled":true,"auto_context":false,"max_sources":10,"max_results":5,
 		"max_result_tokens":128,"max_input_bytes":256,"max_image_bytes":1
 	});
-	aidash_server::semantic::service::configure(
-		&app.runtime.store,
-		&actor,
-		thread.parse().unwrap(),
-		serde_json::from_value(json!({"expected_revision":0,"spec":spec})).unwrap(),
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::semantic::service::configure(
+			outside,
+			&app.runtime.store,
+			&actor,
+			thread.parse().unwrap(),
+			serde_json::from_value(json!({"expected_revision":0,"spec":spec})).unwrap(),
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 
@@ -1283,7 +1260,7 @@ async fn backfill_pages_past_images_the_configuring_person_cannot_read(
 	policy["policies"].as_array_mut().unwrap().push(json!({"id":"hide-bob","effect":"deny","subjects":{"ids":["alice"]},"actions":["message.read"],"resources":{"kinds":["message"]},"condition":{"op":"eq","left":{"source":"resource","path":"/sender"},"right":{"source":"literal","value":"bob"}}}));
 	let (status, changed) = request(
 		&app,
-		&app.runtime.config.api_token.clone(),
+		&crate::endpoint::administrator_token(&app.runtime.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":1,"bundle":policy}),
@@ -1469,7 +1446,7 @@ async fn a_description_edit_requeues_an_image_its_writer_could_not_index(
 	policy["policies"].as_array_mut().unwrap().push(json!({"id":"bob-cannot-index","effect":"deny","subjects":{"ids":["bob"]},"actions":["semantic.write"],"resources":{"kinds":["*"]}}));
 	let (status, changed) = request(
 		&app,
-		&app.runtime.config.api_token.clone(),
+		&crate::endpoint::administrator_token(&app.runtime.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":1,"bundle":policy}),

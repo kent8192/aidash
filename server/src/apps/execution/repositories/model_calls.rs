@@ -1,5 +1,12 @@
 //! Model Call ownership, durable dispatch and prompt-free usage.
-use crate::{Error, Result, database::native, store::Store};
+use crate::{
+	Error, Result,
+	database::{
+		lock_order::{self, LockKey, LockMode, LockResource},
+		native,
+	},
+	store::Store,
+};
 use aidash_application::{
 	ports::authorization::run_details::{InspectionCursor, InspectionPage, StintPage},
 	tenancy::TenancyScope,
@@ -196,6 +203,11 @@ pub(crate) struct Auxiliary<'a> {
 pub(crate) struct Attempt {
 	pub id: Uuid,
 	pub call: Uuid,
+	pub run: Option<Uuid>,
+	pub purpose: Purpose,
+	tenant: String,
+	deadline: chrono::DateTime<chrono::Utc>,
+	usage: UsageDispatch,
 }
 
 pub(crate) async fn start_auxiliary(
@@ -236,34 +248,80 @@ pub(crate) async fn start_auxiliary(
 		model_id: model.id.clone(),
 		model_version: model.version.clone(),
 		projection_version: request.context.projection_version().number(),
-		harness_contract: aidash_domain::harness_contract::HarnessContract::default().number(),
+		harness_contract: aidash_domain::harness_contract::HarnessContract::from_omitted().number(),
 		upstream_model: config.model_id.clone(),
-		estimate: request.request_estimate(),
 		requested_route: config
 			.provider_route
 			.as_ref()
 			.map(|route| route.tag.clone()),
-		shadow_estimates: vec![],
-		calibration_sample: false,
 		cache_identity: request.cache_identity(),
 	};
-	InferenceUsage::insert_dispatch(tx, owner.tenant.clone(), run, Some(call), &usage).await?;
 	let deadline = chrono::Utc::now()
 		+ chrono::TimeDelta::from_std(timeout)
 			.map_err(|_| Error::Invalid("model call timeout is out of range".into()))?
 		+ chrono::TimeDelta::minutes(1);
-	native::query(
-		&Query::update()
-			.table(Alias::new("inference_usage"))
-			.value_expr(Alias::new("recovery_after"), Expr::value(deadline))
-			.value_expr("auxiliary_deployment", Expr::value(deployment.as_str()))
-			.and_where(Expr::col("attempt_id").eq(Expr::value(id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *tx)
-	.await?;
+	let attempt = Attempt {
+		id,
+		call,
+		run,
+		purpose,
+		tenant: owner.tenant.clone(),
+		deadline,
+		usage,
+	};
+	attempt.insert(tx, deployment).await?;
+	Ok(attempt)
+}
 
-	Ok(Attempt { id, call })
+impl Attempt {
+	async fn insert(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		deployment: &DeploymentId,
+	) -> Result<()> {
+		let id = self.usage.attempt;
+		let deadline = self.deadline;
+		InferenceUsage::insert_dispatch(
+			tx,
+			self.tenant.clone(),
+			self.run,
+			Some(self.call),
+			&self.usage,
+		)
+		.await?;
+		native::query(
+			&Query::update()
+				.table(Alias::new("inference_usage"))
+				.value_expr(Alias::new("recovery_after"), Expr::value(deadline))
+				.value_expr("auxiliary_deployment", Expr::value(deployment.as_str()))
+				.and_where(Expr::col("attempt_id").eq(Expr::value(id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await?;
+
+		Ok(())
+	}
+
+	pub(super) async fn retry(&mut self, store: &Store, scope: &TenancyScope) -> Result<()> {
+		let next = Uuid::new_v4();
+		self.usage.attempt = next;
+		self.usage.lease = next;
+		store
+			.control_pool
+			.atomic(scope, async |tx| {
+				let refused = UsageOutcome::Rejected {
+					class: "provider_refused".into(),
+				};
+				if !InferenceUsage::write_completion(tx, self.id, &refused).await? {
+					return Err(Error::Conflict("Plan attempt already settled".into()));
+				}
+				self.insert(tx, &store.deployment).await
+			})
+			.await?;
+		self.id = next;
+		Ok(())
+	}
 }
 
 /// Resume the same logical call while allocating a new physical attempt.
@@ -335,7 +393,7 @@ async fn reopen_call(tx: &mut dyn TransactionExecutor, call: Uuid) -> Result<()>
 
 pub(crate) async fn finish_auxiliary(
 	tx: &mut dyn TransactionExecutor,
-	attempt: Attempt,
+	attempt: &Attempt,
 	result: &aidash_application::Result<aidash_domain::provider::ModelResponse>,
 ) -> Result<bool> {
 	let usage = aidash_application::model_calls::usage(result);
@@ -352,6 +410,18 @@ pub(crate) async fn finish_auxiliary(
 	Ok(true)
 }
 
+/// End an attempt whose request is known never to have been sent, so that the
+/// expiry of unfinished calls does not report it as lost.
+pub(crate) async fn finish_unsent(
+	tx: &mut dyn TransactionExecutor,
+	attempt: &Attempt,
+) -> Result<()> {
+	if InferenceUsage::write_completion(tx, attempt.id, &UsageOutcome::not_dispatched()).await? {
+		settle(tx, attempt.call, Some(Outcome::Refused), None).await?;
+	}
+	Ok(())
+}
+
 /// Accumulate each persisted attempt's reported use. A late result supplies
 /// provider facts without changing the logical call's current outcome.
 pub(crate) async fn settle(
@@ -361,16 +431,18 @@ pub(crate) async fn settle(
 	reported: Option<&ReportedUsage>,
 ) -> Result<()> {
 	use aidash_domain::provider::usage::ProviderCost;
-	use reinhardt::query::LockType;
-	let previous: Option<serde_json::Value> = native::query_scalar(
-		&Query::select()
+	let previous: Option<serde_json::Value> = lock_order::scalar_one(
+		&mut *tx,
+		LockResource::ModelCalls,
+		vec![LockKey::Uuid(call)],
+		LockMode::Update,
+		None,
+		Query::select()
 			.column(Alias::new("usage"))
 			.from(Alias::new("model_calls"))
 			.and_where(Expr::col("id").eq(Expr::value(call)))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.scalar_one(&mut *tx)
 	.await?;
 	let mut total: Option<ReportedUsage> = previous.map(serde_json::from_value).transpose()?;
 	if let Some(reported) = reported {
@@ -442,6 +514,7 @@ pub(crate) struct WorkbenchProvider {
 impl aidash_application::ports::ModelProvider for WorkbenchProvider {
 	async fn infer(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		request: ModelRequest,
 		progress: &dyn aidash_application::ports::InferenceProgressSink,
 	) -> aidash_application::Result<aidash_domain::provider::ModelResponse> {
@@ -450,7 +523,7 @@ impl aidash_application::ports::ModelProvider for WorkbenchProvider {
 		use chrono::Utc;
 
 		let scope = TenancyScope::tenant(&self.tenant)?;
-		let (attempt, charge) = self
+		let (mut attempt, charge) = self
 			.store
 			.control_pool
 			.atomic(&scope, async |tx| {
@@ -484,21 +557,35 @@ impl aidash_application::ports::ModelProvider for WorkbenchProvider {
 				Ok((attempt, charge))
 			})
 			.await?;
-		let result = tokio::time::timeout(
-			WORKBENCH_MODEL_TIMEOUT,
-			self.provider.infer(request, progress),
-		)
-		.await
-		.unwrap_or_else(|_| {
-			Err(aidash_application::Error::External(
-				"Workbench model request timed out".into(),
+		let mut observation =
+			super::cache::Observation::new(&self.store, &scope, progress, &attempt, &request, None)
+				.await;
+		let result = outside
+			.deadline(WORKBENCH_MODEL_TIMEOUT)
+			.run(observation.infer(
+				outside,
+				&self.store,
+				&scope,
+				&mut attempt,
+				self.provider.as_ref(),
+				request,
 			))
-		});
+			.await
+			.unwrap_or_else(|_| {
+				Err(aidash_application::Error::upstream(
+					aidash_application::upstream::Service::ModelProvider,
+					"infer",
+					"Workbench model request timed out",
+				))
+			});
 		let usage = model_calls::usage(&result);
+		observation
+			.record(&self.store, &scope, reported(&usage))
+			.await;
 		self.store
 			.control_pool
 			.atomic(&scope, async |tx| {
-				if finish_auxiliary(tx, attempt, &result).await?
+				if finish_auxiliary(tx, &attempt, &result).await?
 					&& !matches!(usage, UsageOutcome::Rejected { .. })
 				{
 					budgets::record_charge(
@@ -522,7 +609,6 @@ impl aidash_application::ports::ModelProvider for WorkbenchProvider {
 /// are posted only when a provider report arrives, including a late report.
 pub(crate) async fn recover_auxiliary(store: &Store) -> Result<usize> {
 	use aidash_application::tenancy::DeploymentScopeReason;
-	use reinhardt::query::LockType;
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::Retention);
 	store
 		.control_pool
@@ -533,8 +619,13 @@ pub(crate) async fn recover_auxiliary(store: &Store) -> Result<usize> {
 				.or(Expr::col("recovery_after").is_null().and(
 					Expr::col("created_at").lt(Expr::value(now - chrono::TimeDelta::minutes(15))),
 				));
-			let rows = native::query(
-				&Query::select()
+			let rows = lock_order::query_all(
+				&mut *tx,
+				LockResource::InferenceUsage,
+				vec![LockKey::All],
+				LockMode::Update,
+				None,
+				Query::select()
 					.columns(["attempt_id", "model_call_id"].map(Alias::new))
 					.from(Alias::new("inference_usage"))
 					.and_where(
@@ -553,10 +644,10 @@ pub(crate) async fn recover_auxiliary(store: &Store) -> Result<usize> {
 					.order_by("recovery_after", Order::Asc)
 					.order_by("attempt_id", Order::Asc)
 					.limit(100)
-					.lock(LockType::Update)
-					.to_string(PostgresQueryBuilder),
+					.to_owned(),
+				None,
+				Some("attempt_id"),
 			)
-			.fetch_all(&mut *tx)
 			.await?;
 			for row in &rows {
 				let id = row.try_get("attempt_id")?;

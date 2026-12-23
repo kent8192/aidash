@@ -18,7 +18,10 @@ headers {
 
 body:json {
   {
-    "title": "Bruno real API thread"
+    "title": "Bruno real API thread",
+    "request": "Exercise the scoped workspace API",
+    "target_kind": "node",
+    "target": { "id": "{{tenant_node}}", "version": "1" }
   }
 }
 
@@ -30,9 +33,14 @@ tests {
     expect(res.getHeader("content-type")).to.include("application/json");
     expect(res.getBody().revision).to.equal(0);
     expect(res.getBody().title).to.equal("Bruno real API thread");
+    expect(res.getBody().task.thread_id).to.equal(res.getBody().id);
+    expect(res.getBody().task.parent_id).to.equal(null);
+    expect(res.getBody().task.status).to.equal("OPEN");
   });
 
   if (res.getStatus() === 200) {
     bru.setVar("thread_id", res.getBody().id);
+    bru.setVar("root_task_id", res.getBody().task.id);
+    bru.setVar("root_task", JSON.stringify(res.getBody().task));
   }
 }

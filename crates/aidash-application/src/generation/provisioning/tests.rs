@@ -54,7 +54,7 @@ impl Failure {
 			Self::DomainInvalid => aidash_domain::Error::Invalid("rejected".into()).into(),
 			Self::DomainConflict => aidash_domain::Error::Conflict("rejected".into()).into(),
 			Self::Json => Error::Json(serde_json::from_str::<Value>("{").unwrap_err()),
-			Self::External => Error::External("database unavailable".into()),
+			Self::External => Error::Internal("database unavailable".into()),
 			Self::Busy => Error::PolicyBusy { retry_after: 30 },
 		}
 	}
@@ -240,7 +240,7 @@ impl GenerationProvisioning for Repository {
 		self.0.lock().unwrap().visibility += 1;
 		Ok(Box::new(Read(self.0.clone())))
 	}
-	async fn visible_shared(&self, job: &Request) -> Result<bool> {
+	async fn visible_shared(&self, _outside: &mut crate::OutsideTx, job: &Request) -> Result<bool> {
 		point(&self.0, "visible_shared").await?;
 		let state = self.0.lock().unwrap();
 		if state.silent_for == Some(job.id) {
@@ -251,23 +251,94 @@ impl GenerationProvisioning for Repository {
 		}
 		Ok(state.shared_visible)
 	}
-	async fn begin_activation(
-		&self,
-		job: &Request,
-	) -> Result<Box<dyn GenerationActivationSession>> {
-		assert_eq!(job.credential_id, Uuid::from_u128(4));
-		point(&self.0, "activation_begin").await?;
-		Ok(Box::new(Session::new(self.0.clone(), "activation")))
+	fn with_activation<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
+		job: &'o Request,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn GenerationActivationScope,
+					crate::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			outside.assert_current_task("GenerationProvisioning::with_activation");
+			assert_eq!(job.credential_id, Uuid::from_u128(4));
+			point(&self.0, "activation_begin").await?;
+			let mut session = Session::new(self.0.clone(), "activation");
+			let result = work(&mut session, std::marker::PhantomData).await;
+			Box::new(session).finish(result).await
+		})
 	}
-	async fn begin_terminal(&self, _: &Request) -> Result<Box<dyn GenerationTerminalSession>> {
-		point(&self.0, "terminal_begin").await?;
-		let session = Session::new(self.0.clone(), "terminal");
-		point(&self.0, "terminal_authority").await?;
-		Ok(Box::new(session))
+	fn with_terminal<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
+		_: &'o Request,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn GenerationTerminalScope,
+					crate::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			outside.assert_current_task("GenerationProvisioning::with_terminal");
+			point(&self.0, "terminal_begin").await?;
+			let mut session = Session::new(self.0.clone(), "terminal");
+			point(&self.0, "terminal_authority").await?;
+			let result = work(&mut session, std::marker::PhantomData).await;
+			Box::new(session).finish(result).await
+		})
 	}
 	async fn completion_ready(&self, _: &Request) -> Result<bool> {
 		Ok(self.0.lock().unwrap().completion_ready)
 	}
+}
+async fn activate(
+	repository: &dyn GenerationProvisioning,
+	requested: &Request,
+	validation: &DefinitionValidation,
+) -> Result<()> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::activate(outside, repository, requested, validation).await,
+	))
+	.await
+}
+async fn terminal(
+	repository: &dyn GenerationProvisioning,
+	requested: &Request,
+	status: &str,
+	reason: &str,
+) -> Result<()> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::terminal(outside, repository, requested, status, reason).await,
+	))
+	.await
+}
+async fn reconcile(
+	repository: &dyn GenerationProvisioning,
+	validation: &DefinitionValidation,
+) -> Result<usize> {
+	let remote = super::reconcile_remote(repository).await;
+	let jobs = match remote {
+		Ok(()) => {
+			crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+				|_| {},
+				async |outside| super::reconcile_local(outside, repository, validation).await,
+			))
+			.await
+		}
+		Err(error) => Err(error),
+	};
+	let retirements = repository.reconcile_retirements().await;
+	jobs.and_then(|count| retirements.map(|()| count))
 }
 
 #[rstest]
@@ -336,12 +407,6 @@ impl GenerationPublication for Session {
 	}
 	async fn may_approve(&mut self, _: &str, _: &Entry) -> Result<bool> {
 		Ok(true)
-	}
-}
-#[async_trait]
-impl GenerationActivationSession for Session {
-	async fn finish(self: Box<Self>, result: Result<()>) -> Result<()> {
-		Session::finish(self, result).await
 	}
 }
 #[async_trait]
@@ -428,7 +493,7 @@ impl GenerationActivationScope for Session {
 	}
 }
 #[async_trait]
-impl GenerationTerminalSession for Session {
+impl GenerationTerminalScope for Session {
 	async fn load(&mut self, _: &str, _: Uuid) -> Result<Request> {
 		point(&self.state, "terminal_load").await?;
 		Ok(self.state.lock().unwrap().job.clone())
@@ -449,9 +514,6 @@ impl GenerationTerminalSession for Session {
 		reason: &str,
 	) -> Result<()> {
 		Session::transition(self, status, actor, reason).await
-	}
-	async fn finish(self: Box<Self>, result: Result<()>) -> Result<()> {
-		Session::finish(self, result).await
 	}
 }
 
@@ -786,6 +848,21 @@ async fn recovery_failure_releases_visibility_without_notifying_or_starting_loca
 			.iter()
 			.any(|call| call == "activation_begin" || call == "notify")
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_pending_request_whose_task_ended_is_withdrawn_as_stopped(
+	repository: Repository,
+	validation: DefinitionValidation,
+) {
+	{
+		let mut state = repository.0.lock().unwrap();
+		state.job.status = "PENDING_APPROVAL".into();
+		state.scan = vec![state.job.clone()];
+	}
+	assert_eq!(reconcile(&repository, &validation).await.unwrap(), 1);
+	assert_eq!(repository.0.lock().unwrap().job.status, "STOPPED");
 }
 
 #[rstest]

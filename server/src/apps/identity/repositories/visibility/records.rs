@@ -41,7 +41,7 @@ const CREATOR_THREAD_BOUNDARY: &str = "That record is in the Thread of the Agent
 
 pub(crate) fn wrong_thread(kind: &str, id: Uuid) -> crate::Error {
 	crate::Error::Invalid(format!(
-		"{kind} {id} is not in the Thread this call reads. To read a Subnode this Run created, pass its thread_id. Do not repeat this call unchanged."
+		"{kind} {id} is not in the Thread this call reads. Pass the thread_id of a Subnode this Run created or a member of your Task Plan. Do not repeat this call unchanged."
 	))
 }
 
@@ -109,6 +109,15 @@ impl ThreadRecordScope for Reads<'_> {
 	async fn decide(&mut self, resource: &Resource, action: &str) -> Result<bool> {
 		Box::pin(self.access.decide(resource, action))
 			.await
+			.map_err(Into::into)
+	}
+	async fn ledger(&mut self) -> Result<Option<aidash_domain::provenance::Ledger>> {
+		let Some(run) = self.access.read_run else {
+			return Ok(None);
+		};
+		crate::apps::identity::services::run_inputs::ledger(&mut **self.access.tx, run)
+			.await
+			.map(Some)
 			.map_err(Into::into)
 	}
 	async fn task_visible(&mut self, row: &Task) -> Result<bool> {
@@ -373,6 +382,15 @@ crate::native_record!(ChildTaskSummaryRow {
 
 #[async_trait]
 impl ChildSummaryScope for Reads<'_> {
+	async fn ledger(&mut self) -> Result<Option<aidash_domain::provenance::Ledger>> {
+		let Some(run) = self.access.read_run else {
+			return Ok(None);
+		};
+		crate::apps::identity::services::run_inputs::ledger(&mut **self.access.tx, run)
+			.await
+			.map(Some)
+			.map_err(Into::into)
+	}
 	async fn thread(&mut self, id: Uuid) -> Result<Resource> {
 		self.access.thread(id).await.map_err(Into::into)
 	}

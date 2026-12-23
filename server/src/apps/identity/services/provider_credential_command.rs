@@ -13,7 +13,6 @@ use super::super::{
 	serializers::provider_credentials::StoreConfig,
 };
 use crate::config::Config;
-use crate::database::native::Pool;
 use crate::{Error, Result};
 use aidash_application::{
 	provider_authorization::Target,
@@ -93,8 +92,8 @@ async fn run(tenant: &str, provider: &str, target: Target, key: SecretString) ->
 	let fingerprint_key = settings.provider_credentials.load_fingerprint_key().await?;
 	let (current, retired) = keys.load_postgres_keys().await?;
 	let config = Config::from_settings(&settings)?;
-	let database = crate::database::runtime::connect_command(&config.database_url, 4).await?;
-	let pool = Pool::from(database.into_postgres().ok_or(Error::Forbidden)?);
+	let pool =
+		crate::database::cells::command_home(&settings, &config.database_url, tenant).await?;
 	let client = aidash_integrations::semantic::client()?;
 	let service = Service {
 		repository: Arc::new(NativeRepository {

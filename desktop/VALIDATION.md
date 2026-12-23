@@ -4,6 +4,19 @@ Implementation checkout: `feat/tauri-desktop`, based on
 `d1201622a4110a5d4fb908a15025752f9cae10d2` (`develop/0.1.0`, including PR #100).
 These are local results for the working tree, not hosted CI or release evidence.
 
+## Current desktop Kanban checks (#1272)
+
+The Linux smoke and three-platform WebdriverIO suite share the Product Lab
+Thread in `desktop/tests/scene.mjs`. Both sign in as the `acme / alice` Mapping,
+open Kanban, and check the five ordered column names and the completed
+`T-1` Card in Ended. The WebdriverIO test also checks that the connection
+toolbar and dashboard fit the window.
+
+The Linux smoke writes `desktop/artifacts/linux-webkitgtk-kanban.png` and
+`desktop/artifacts/native-results.json`. WebdriverIO writes
+`desktop/artifacts/wdio/<platform>/kanban.png`. The Desktop CI jobs run
+the packaged checks. The results below were recorded before this change.
+
 ## Browser policy review fixes — 2026-10-03
 
 The production consent page now permits only its validated callback origin and
@@ -67,7 +80,7 @@ WebKitGTK 2.50.6 and GNOME Keyring 42.1. Tauri Rust/API/CLI 2.12.1; native
 credential adapter keyring 3.6.3. The Rust lockfile is included with the sources.
 
 The Linux smoke runs the actual Tauri binary with embedded production assets.
-Its API/broker fixtures reuse the Web Graph scene. It confirmed:
+The October run used the Product Lab fixture and confirmed the following.
 
 - System-browser opener → temporary loopback callback → native credential storage.
 - Persistent Secret Service login restored after exiting and restarting the app.
@@ -83,7 +96,7 @@ Graph View. Shared CSS now supplies their appearance, and the native screenshot
 was checked after the fix. The desktop frame also reserves height for its
 connection toolbar without extending the shared dashboard below the window.
 
-Evidence is generated in the ignored `desktop/artifacts/` directory:
+The October run generated evidence in the ignored `desktop/artifacts/` directory:
 `native-results.json`, `linux-webkitgtk-graph.png`, `driver.log`, and the local
 macOS `Aidash.app`. The reproducible commands are in [README.md](README.md).
 

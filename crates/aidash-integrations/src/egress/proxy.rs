@@ -262,7 +262,7 @@ fn stopped_by(
 		Ok(Err(Error::Refused(code))) if code == "egress_budget_exhausted" => {
 			Some((StatusCode::TOO_MANY_REQUESTS, "egress_budget_exhausted"))
 		}
-		Ok(Err(Error::Forbidden | Error::Unauthorized)) => {
+		Ok(Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized)) => {
 			Some((StatusCode::FORBIDDEN, "egress_credential_revoked"))
 		}
 		_ => None,
@@ -406,16 +406,16 @@ impl TunnelManager {
 	#[cfg(test)]
 	fn try_acquire(&self, scope: &ScopeSettings) -> Option<TunnelPermit> {
 		let mut counts = self.capacity.counts.lock().unwrap();
-		self.try_admit(&mut counts, scope, None).unwrap()
+		self.try_admit(&mut counts, &scope.id, None).unwrap()
 	}
 
 	fn try_admit(
 		&self,
 		counts: &mut CapacityCounts,
-		scope: &ScopeSettings,
+		scope: &aidash_domain::egress::ScopeId,
 		ticket: Option<uuid::Uuid>,
 	) -> Result<Option<TunnelPermit>, Stopped> {
-		let tenant = &scope.id.tenant;
+		let tenant = &scope.tenant;
 		let open = counts.open.get(tenant).copied().unwrap_or(0);
 		// Comparing to the floored mean is exact for integer connection counts.
 		let over_share = open > counts.total / counts.open.len().max(1);
@@ -452,6 +452,14 @@ impl TunnelManager {
 		scope: &ScopeSettings,
 		watch: impl FnOnce() -> Option<tokio::sync::watch::Receiver<Option<Stopped>>>,
 	) -> Result<(TunnelPermit, std::time::Duration), Stopped> {
+		self.acquire_watched_for(&scope.id, watch).await
+	}
+
+	pub(super) async fn acquire_watched_for(
+		&self,
+		scope: &aidash_domain::egress::ScopeId,
+		watch: impl FnOnce() -> Option<tokio::sync::watch::Receiver<Option<Stopped>>>,
+	) -> Result<(TunnelPermit, std::time::Duration), Stopped> {
 		let mut stopping = self.stopping.clone();
 		let shutdown = (hyper::StatusCode::SERVICE_UNAVAILABLE, "egress_stopping");
 		if is_stopping(&stopping) {
@@ -464,17 +472,17 @@ impl TunnelManager {
 				return Ok((permit, std::time::Duration::ZERO));
 			}
 			let ticket = uuid::Uuid::new_v4();
-			*counts.waiting.entry(scope.id.clone()).or_default() += 1;
+			*counts.waiting.entry(scope.clone()).or_default() += 1;
 			counts
 				.queue
-				.entry(scope.id.tenant.clone())
+				.entry(scope.tenant.clone())
 				.or_default()
 				.push_back(ticket);
 			counts.waiting_total += 1;
 			metrics::gauge!("aidash_egress_waiting_connections").set(counts.waiting_total as f64);
 			WaitTurn {
 				capacity: self.capacity.clone(),
-				scope: scope.id.clone(),
+				scope: scope.clone(),
 				ticket,
 			}
 		};
@@ -506,6 +514,7 @@ impl TunnelManager {
 					return Ok((permit, started.elapsed()));
 				}
 			}
+			// allow-same-task-mux: pure in-memory egress admission wait racing Notify, shutdown watch, and space stop; no DB tx, provider, or Runner work
 			tokio::select! {
 				_ = changed => {},
 				_ = stopping.changed() => {},
@@ -717,7 +726,9 @@ fn debit_failed(error: aidash_application::Error) -> io::Error {
 	use aidash_application::Error;
 	match error {
 		Error::Refused(code) => io::Error::other(code),
-		Error::Forbidden | Error::Unauthorized => io::Error::other("egress_credential_revoked"),
+		Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized => {
+			io::Error::other("egress_credential_revoked")
+		}
 		error => io::Error::other(format!("egress_authority_unavailable: {error}")),
 	}
 }
@@ -907,12 +918,14 @@ async fn pump<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 		if *cancel.borrow() {
 			return Err(io::Error::other("egress_cancelled"));
 		}
+		// allow-same-task-mux: pure egress TCP byte pump read racing cancel watch; no DB tx, provider, or Runner work
 		let (buffer, n) = tokio::select! {
 			chunk = buffers.read(&mut read) => chunk?,
 			_ = cancel.changed() => return Err(io::Error::other("egress_cancelled")),
 		};
 		if n == 0 {
 			drop(buffer);
+			// allow-same-task-mux: pure egress TCP byte pump shutdown racing cancel watch; no DB tx, provider, or Runner work
 			return tokio::select! {
 				result = write.shutdown() => result,
 				_ = cancel.changed() => Err(io::Error::other("egress_cancelled")),
@@ -921,6 +934,7 @@ async fn pump<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 		activity.send_replace(());
 		{
 			let _charging = Charging::start(charging);
+			// allow-same-task-mux: pure egress byte-budget debit wait racing cancel watch; no DB tx, provider, or Runner work
 			tokio::select! {
 				result = tokio::time::timeout(DEBIT_WAIT, batch.charge(n)) => result.map_err(|_| match batch.unanswered.take() {
 					Some(cause) => io::Error::other(format!("{BUDGET_WAIT_TIMEOUT}: {cause}")),
@@ -934,6 +948,7 @@ async fn pump<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 			if *cancel.borrow() {
 				return Err(io::Error::other("egress_cancelled"));
 			}
+			// allow-same-task-mux: pure egress TCP byte pump write racing cancel watch; no DB tx, provider, or Runner work
 			let result = tokio::select! {
 				result = write.write(&buffer.bytes()[written..n]) => result,
 				_ = cancel.changed() => return Err(io::Error::other("egress_cancelled")),
@@ -1077,6 +1092,7 @@ where
 					}
 				})
 			};
+			// allow-same-task-mux: pure bidirectional egress TCP tunnel pump; no DB tx, provider, or Runner work
 			let (sent, received) = tokio::join!(send, receive);
 			match (sent, received) {
 				(Err(first), Err(second)) if first.to_string() == "egress_cancelled" => Err(second),
@@ -1119,6 +1135,7 @@ where
 					}
 					Ok(Err(
 						aidash_application::Error::Forbidden
+						| aidash_application::Error::ForbiddenBecause(_)
 						| aidash_application::Error::Unauthorized,
 					)) => break io::Error::other("egress_credential_revoked"),
 					Ok(Err(error)) => error.to_string().replace(&credential, "[token]"),
@@ -1138,6 +1155,7 @@ where
 			if *stopping.borrow() {
 				break (Some(io::Error::other("egress_shutdown")), None);
 			}
+			// allow-same-task-mux: pure egress tunnel supervisor racing transfer, idle/lifetime timers, reclaim check, shutdown watch, and authority monitor; no DB tx, provider, or Runner work
 			tokio::select! {
 				result = &mut transfer => break (None, Some(result)),
 				_ = &mut idle => break (Some(io::Error::new(io::ErrorKind::TimedOut, "egress_idle_timeout")), None),
@@ -1180,6 +1198,7 @@ where
 	// the way its transfer did (#909).
 	let settling = std::time::Instant::now();
 	// The terminal audit retries any tail that this bounded attempt could not post.
+	// allow-same-task-mux: pure egress proxy final forwarded-byte HTTP reports; no DB tx, provider, or Runner work
 	let _ = tokio::join!(
 		tokio::time::timeout(REFUND_WAIT, sent_batch.report_forwarded()),
 		tokio::time::timeout(REFUND_WAIT, received_batch.report_forwarded()),
@@ -1298,6 +1317,7 @@ async fn settle_record(
 			Err(_) => "attempt timed out".to_owned(),
 		};
 		let retrying = !is_stopping(&stopping)
+			// allow-same-task-mux: pure backoff retry sleep racing shutdown watch in egress connection record reporting; no DB tx, provider, or Runner work
 			&& tokio::select! {
 				waited = settling.wait() => waited,
 				_ = stopping.changed() => true,
@@ -1458,7 +1478,9 @@ fn refusal(error: &aidash_application::Error) -> (hyper::StatusCode, &'static st
 			hyper::StatusCode::PROXY_AUTHENTICATION_REQUIRED,
 			"proxy_auth_required",
 		),
-		Error::Forbidden => (hyper::StatusCode::FORBIDDEN, "egress_forbidden"),
+		Error::Forbidden | Error::ForbiddenBecause(_) => {
+			(hyper::StatusCode::FORBIDDEN, "egress_forbidden")
+		}
 		Error::Refused(code) if code == "egress_budget_exhausted" => (
 			hyper::StatusCode::TOO_MANY_REQUESTS,
 			"egress_budget_exhausted",
@@ -1500,7 +1522,7 @@ async fn still_active(
 		Ok(Err(Error::Refused(code))) if code == "egress_budget_exhausted" => {
 			Err((StatusCode::TOO_MANY_REQUESTS, "egress_budget_exhausted"))
 		}
-		Ok(Err(Error::Forbidden | Error::Unauthorized)) => {
+		Ok(Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized)) => {
 			Err((StatusCode::FORBIDDEN, "egress_credential_revoked"))
 		}
 		_ => Err((
@@ -1936,6 +1958,7 @@ async fn forward_http(
 	let pending_response = sender.send_request(hyper::Request::from_parts(parts, body));
 	tokio::pin!(pending_response);
 	let mut transfer_completed = false;
+	// allow-same-task-mux: pure egress HTTP proxy send racing duplex transfer completion; no DB tx, provider, or Runner work
 	let response = tokio::select! {
 		response = &mut pending_response => response,
 		outcome = &mut transfer => match outcome {
@@ -2001,6 +2024,7 @@ async fn forward_http(
 #[cfg(test)]
 mod tests {
 	use aidash_application::egress::{EgressScopes, ScopeSettings, test_support::MemoryScopes};
+	use aidash_application::upstream::Service;
 	use aidash_domain::egress::{AllowedHosts, AnomalyRule, DailyBudget, ScopeId};
 	use std::sync::{Arc, atomic::Ordering};
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2469,8 +2493,10 @@ mod tests {
 				})
 				.is_ok()
 			{
-				return Err(aidash_application::Error::External(
-					"temporary audit failure".into(),
+				return Err(aidash_application::Error::upstream(
+					Service::Egress,
+					"call Egress gateway",
+					"temporary audit failure",
 				));
 			}
 			self.0.record(r).await
@@ -3925,9 +3951,11 @@ mod tests {
 	impl EgressScopes for FaultyScopes {
 		async fn resolve(&self, c: &str) -> aidash_application::Result<ScopeSettings> {
 			if self.resolve_fails {
-				return Err(aidash_application::Error::External(format!(
-					"pool timed out resolving {c}"
-				)));
+				return Err(aidash_application::Error::upstream(
+					Service::Egress,
+					"call Egress gateway",
+					format!("pool timed out resolving {c}"),
+				));
 			}
 			self.memory.resolve(c).await
 		}
@@ -3968,8 +3996,10 @@ mod tests {
 				})
 				.is_ok();
 			if self.debit_fails || failing {
-				return Err(aidash_application::Error::External(
-					"pool timed out debiting".into(),
+				return Err(aidash_application::Error::upstream(
+					Service::Egress,
+					"call Egress gateway",
+					"pool timed out debiting",
 				));
 			}
 			self.memory.debit(s, d, n, day, reservation).await
@@ -3982,8 +4012,10 @@ mod tests {
 			day: chrono::NaiveDate,
 		) -> aidash_application::Result<()> {
 			if self.refund_fails {
-				return Err(aidash_application::Error::External(
-					"pool timed out refunding".into(),
+				return Err(aidash_application::Error::upstream(
+					Service::Egress,
+					"call Egress gateway",
+					"pool timed out refunding",
 				));
 			}
 			self.memory.refund(s, d, n, day).await
@@ -3996,10 +4028,11 @@ mod tests {
 				return std::future::pending().await;
 			}
 			if (self.record_fails)(&r) {
-				return Err(aidash_application::Error::External(format!(
-					"pool timed out recording {}",
-					r.host
-				)));
+				return Err(aidash_application::Error::upstream(
+					Service::Egress,
+					"call Egress gateway",
+					format!("pool timed out recording {}", r.host),
+				));
 			}
 			self.memory.record(r).await
 		}

@@ -221,7 +221,11 @@ async fn policy_failure_on_thread_insert_is_private_and_atomic(
 	// Force a genuine WITH CHECK violation on just this fixture database.
 	sqlx::query("CREATE POLICY fixture_deny_thread ON public.threads AS RESTRICTIVE FOR INSERT WITH CHECK (false)")
 		.execute(&owner).await.unwrap();
-	let input = json!({"title":"policy check fixture"});
+	let input = json!({
+		"title":"policy check fixture", "request":"Check the database policy",
+		"target_kind":"node",
+		"target":{"id":aidash_domain::nodes::NodeName::derived("endpoint"),"version":"1"}
+	});
 	let rejected = member.post("/api/threads", &input, "json").await.unwrap();
 	assert_eq!(
 		assert_json(rejected, 500),

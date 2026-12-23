@@ -21,6 +21,11 @@ pub trait ExecutionAdmissionSession: ExecutionGrantSession {
 	async fn task_resource(&mut self, task: &Task) -> Result<Resource>;
 	async fn require_live_agent(&mut self, task: Uuid, agent: &EntityRef) -> Result<()>;
 	async fn executable_entry(&mut self, agent: &EntityRef) -> Result<Entry>;
+	/// Resolve an executor selector on the Task's Node before it owns the Task.
+	async fn latest_executor(&mut self, _agent: &EntityRef) -> Result<EntityRef> {
+		Err(crate::Error::Forbidden)
+	}
+
 	/// A pinned Decider's current entry, once the Run's subject may invoke it on
 	/// this Node (`decision.invoke`): its Catalog Approval.
 	async fn active_installation(&mut self, entry: &Entry) -> Result<bool>;
@@ -41,6 +46,14 @@ pub trait ExecutionAdmissionSession: ExecutionGrantSession {
 		config: &AgentConfig,
 		agent: &str,
 	) -> Result<Option<Uuid>>;
+	/// Prepare a Working Area thread for a direct External Agent seat (ADR 0252).
+	async fn prepare_external_thread(
+		&mut self,
+		_task: &Task,
+		_entry: &Entry,
+	) -> Result<Option<Uuid>> {
+		Ok(None)
+	}
 	async fn claim(
 		&mut self,
 		task: &Task,
@@ -49,6 +62,18 @@ pub trait ExecutionAdmissionSession: ExecutionGrantSession {
 		entry: &Entry,
 		snapshot: &aidash_domain::registry::bindings::BindingSnapshot,
 	) -> Result<Task>;
+	/// Claim a Task directly for an External Agent seat without an internal
+	/// `BindingSnapshot` or Aidash model (ADR 0252).
+	async fn claim_external(
+		&mut self,
+		_task: &Task,
+		_revision: i64,
+		_owner: &str,
+		_entry: &Entry,
+		_seat: &aidash_domain::external_agent::ExternalAgentSnapshot,
+	) -> Result<Task> {
+		Err(crate::Error::Forbidden)
+	}
 	async fn claimed_run(&mut self, task: Uuid) -> Result<Uuid>;
 	async fn persist_grant(&mut self, grant: &ExecutionGrant) -> Result<()>;
 	/// Pins the Plan Connection of the grant's delegation-chain root for every
@@ -75,6 +100,16 @@ pub trait ExecutionAdmissionSession: ExecutionGrantSession {
 		config: &AgentConfig,
 		agent: &str,
 	) -> Result<()>;
+	/// Bind a Working Area for a direct External Agent seat (ADR 0252).
+	async fn admit_external_thread(
+		&mut self,
+		_task: &Task,
+		_run: Uuid,
+		_thread: Option<Uuid>,
+		_entry: &Entry,
+	) -> Result<()> {
+		Ok(())
+	}
 	async fn local_delegation(&mut self, task: Uuid, agent: &EntityRef) -> Result<Delegation>;
 	async fn delegation_event(&mut self, thread: Uuid, delegation: &Delegation) -> Result<()>;
 }

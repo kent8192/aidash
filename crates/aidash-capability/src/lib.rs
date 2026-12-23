@@ -9,6 +9,7 @@ pub mod connection;
 pub mod federation;
 mod jws;
 pub mod tenant_secret;
+pub mod webhook;
 
 pub const TOKEN_TTL_SECS: u64 = 60;
 pub const TOKEN_TYPE: &str = "aidash-capability+jwt";
@@ -74,6 +75,31 @@ impl DataProtectionRequirement {
 	}
 }
 
+/// Only the explicit string "model_default" authorizes a missing wire cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputLimit {
+	Capped(u64),
+	ModelDefault,
+}
+
+impl<'de> Deserialize<'de> for OutputLimit {
+	fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+		// Derived enum decoding would also accept {"model_default":null}.
+		#[derive(Deserialize)]
+		#[serde(untagged, deny_unknown_fields)]
+		enum Wire {
+			Name(String),
+			Bound { capped: u64 },
+		}
+		match Wire::deserialize(d)? {
+			Wire::Name(name) if name == "model_default" => Ok(Self::ModelDefault),
+			Wire::Bound { capped } => Ok(Self::Capped(capped)),
+			_ => Err(serde::de::Error::custom("unknown output limit")),
+		}
+	}
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Claims {
@@ -96,7 +122,21 @@ pub struct Claims {
 	pub sub: TokenSubject,
 	pub ops: Vec<Operation>,
 	pub model: String,
-	pub max_output_tokens: u64,
+	/// New generative scopes must explicitly sign either mode.
+	#[serde(
+		default,
+		skip_serializing_if = "Option::is_none",
+		deserialize_with = "present"
+	)]
+	pub output_limit: Option<OutputLimit>,
+	/// Legacy finite Chat authority, or the operation-specific numeric claim
+	/// for non-generative scopes. A discovery marker is never a body limit.
+	#[serde(
+		default,
+		skip_serializing_if = "Option::is_none",
+		deserialize_with = "present"
+	)]
+	pub max_output_tokens: Option<u64>,
 	/// Authorizes `{"type":"ephemeral"}` prompt-cache breakpoints on message text
 	/// parts (ADR 0019). Omitted from the wire when unset, so tokens without the
 	/// authority keep their shape and older brokers still read them.
@@ -107,6 +147,45 @@ pub struct Claims {
 	/// token, including a System One Decision Attempt's, and then omitted.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub hosts: Vec<String>,
+}
+
+// Absence and explicit JSON null are different on a signed boundary.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+	d: D,
+) -> Result<Option<T>, D::Error> {
+	T::deserialize(d).map(Some)
+}
+
+impl Claims {
+	/// Resolve old finite grants without giving a legacy token any new authority.
+	pub fn generative_limit(&self) -> Option<OutputLimit> {
+		if !self.ops.contains(&Operation::Chat) {
+			return None;
+		}
+		match (self.output_limit, self.max_output_tokens) {
+			(Some(OutputLimit::ModelDefault), None) => Some(OutputLimit::ModelDefault),
+			(Some(OutputLimit::Capped(n)), None) | (None, Some(n)) if n > 0 => {
+				Some(OutputLimit::Capped(n))
+			}
+			_ => None,
+		}
+	}
+
+	fn valid_output_authority(&self) -> bool {
+		if self.ops.contains(&Operation::Chat) {
+			return self.generative_limit().is_some();
+		}
+		// A Decision uses zero. Discovery and Embeddings retain their
+		// positive numeric markers and authorize no completion.
+		self.output_limit.is_none()
+			&& self.max_output_tokens.is_some_and(|n| {
+				if self.ops == [Operation::Decision] {
+					n == 0
+				} else {
+					n > 0
+				}
+			})
+	}
 }
 
 /// Safe, stable broker-owned failure codes. No rejected input is retained.
@@ -300,10 +379,12 @@ impl PublicKeys {
 				return Err(Failure::ClaimViolation);
 			}
 		}
+		if !claims.valid_output_authority() {
+			return Err(Failure::ClaimViolation);
+		}
 		// A Decision Attempt returns probabilities, not completion tokens (ADR 0041).
 		if claims.ops.contains(&Operation::Decision) {
 			if claims.ops.len() != 1
-				|| claims.max_output_tokens != 0
 				|| claims.cache_breakpoints
 				|| !matches!(
 					claims.sub,
@@ -311,11 +392,10 @@ impl PublicKeys {
 				) {
 				return Err(Failure::ClaimViolation);
 			}
-		} else if claims.max_output_tokens == 0
-			|| !claims.hosts.is_empty()
+		} else if !claims.hosts.is_empty()
 			|| (matches!(claims.sub, TokenSubject::ApprovalObservation { .. })
 				&& (claims.ops != [Operation::Discovery]
-					|| claims.max_output_tokens != 1
+					|| claims.max_output_tokens != Some(1)
 					|| claims.cache_breakpoints))
 		{
 			return Err(Failure::ClaimViolation);

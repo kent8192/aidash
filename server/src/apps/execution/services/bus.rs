@@ -13,22 +13,55 @@ impl std::ops::Deref for EventBus {
 	}
 }
 impl EventBus {
-	/// Broker connection and consumer recovery never gate HTTP or worker startup.
+	/// Retry outages in the background. A rejected workload identity is fatal.
 	pub async fn run(f: Federation) -> Result<()> {
 		loop {
-			let result = async {
-				let bus = tokio::time::timeout(
-					Duration::from_secs(15),
-					Self::connect(&f.config.nats_url, f.config.deployment.as_str()),
+			let bus = tokio::time::timeout(
+				Duration::from_secs(15),
+				Self::connect(&f.config.nats_url, f.config.deployment.as_str()),
+			)
+			.await
+			.map_err(|_| {
+				Error::upstream(
+					aidash_application::upstream::Service::Nats,
+					"connect",
+					"event bus connection timed out",
 				)
-				.await
-				.map_err(|_| Error::External("event bus connection timed out".into()))??;
-				tokio::select! {
-					result = bus.publisher(f.clone()) => result,
-					result = bus.consumer(f.clone()) => result,
+			});
+			let result = match bus {
+				Ok(Ok(bus)) => {
+					let publisher_bus = bus.clone();
+					let publisher_f = f.clone();
+					let consumer_bus = bus.clone();
+					let consumer_f = f.clone();
+					let run_both = crate::database::provider_io::try_isolated_root(move |child| {
+						Box::pin(async move {
+							let mut group = aidash_application::TaskGroup::new();
+							group.spawn(child, async move {
+								publisher_bus.publisher(publisher_f).await
+							});
+							group.spawn(
+								child,
+								async move { consumer_bus.consumer(consumer_f).await },
+							);
+							let outcome = group.join_first().await;
+							outcome.apply_refusal_note();
+							outcome.value
+						})
+					});
+					match tokio::time::timeout(
+						aidash_integrations::nats::connection::connection_lifetime(),
+						run_both,
+					)
+					.await
+					{
+						Ok(Ok(result)) => result,
+						Ok(Err(_)) | Err(_) => Ok(()),
+					}
 				}
-			}
-			.await;
+				Ok(Err(error @ Error::Invalid(_))) => return Err(error),
+				Ok(Err(error)) | Err(error) => Err(error),
+			};
 			if let Err(error) = result {
 				tracing::warn!(%error, "event bus unavailable; durable state retained for retry");
 			}
@@ -41,11 +74,16 @@ impl EventBus {
 		})
 	}
 	pub async fn publish_once(&self, f: &Federation) -> Result<usize> {
-		aidash_application::events::publish(
-			&crate::bootstrap::event_outbox(&f.store),
-			&self.transport,
-		)
+		let outbox = crate::bootstrap::event_outbox(&f.store);
+		let broker: std::sync::Arc<dyn aidash_application::ports::events::EventPublisher> =
+			std::sync::Arc::new(self.transport.clone());
+		crate::database::provider_io::try_isolated_root(move |child| {
+			Box::pin(
+				async move { aidash_application::events::publish(child, &outbox, broker).await },
+			)
+		})
 		.await
+		.map_err(|_| Error::Unavailable("event publication draining".into()))?
 		.map_err(Into::into)
 	}
 	pub async fn publisher(&self, f: Federation) -> Result<()> {
@@ -82,6 +120,3 @@ impl EventBus {
 		}
 	}
 }
-#[path = "bus/connection.rs"]
-mod connection;
-pub(crate) use connection::options as connection_options;

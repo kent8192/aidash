@@ -374,7 +374,10 @@ async fn member_context(fixture: &Fixture) -> String {
 			("content-type", "application/json"),
 			(
 				"authorization",
-				&format!("Bearer {}", fixture.f.config.api_token),
+				&format!(
+					"Bearer {}",
+					common::administrator_token(&fixture.f.store.pool).await
+				),
 			),
 		],
 		json!({"tenant":"alpha","subject":"alice"}),
@@ -1000,7 +1003,10 @@ async fn mapped_subjects_need_the_provider_credential_management_permission(
 			("content-type", "application/json"),
 			(
 				"authorization",
-				&format!("Bearer {}", fixture.f.config.api_token),
+				&format!(
+					"Bearer {}",
+					common::administrator_token(&fixture.f.store.pool).await
+				),
 			),
 		],
 		json!({"tenant":"alpha","subject":"alice"}),

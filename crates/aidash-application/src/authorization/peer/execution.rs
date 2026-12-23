@@ -18,12 +18,15 @@ use aidash_domain::{
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
+/// `saved` is the definition the snapshot pinned: an earlier Run keeps the built-in
+/// Memory it was admitted with, also in the returned metadata (ADR 0202).
 async fn definition(
 	access: &mut dyn PeerInspectionScope,
 	reference: &EntityRef,
 	kind: &str,
 	action: &str,
 	users: &[EntityRef],
+	saved: Option<&Entry>,
 	definitions: &mut BTreeMap<(String, String), Definition>,
 ) -> Result<Entry> {
 	let entry = if users.is_empty() {
@@ -34,9 +37,11 @@ async fn definition(
 	.map_err(|error| match error {
 		// A definition this Node lacks is refused like an unapproved one, so a peer
 		// cannot tell the two apart (#813 keeps `NotFound` for local callers only).
-		Error::Forbidden | Error::NotFound(_) => Error::RemoteExecutionRefused(
-			aidash_domain::federation::execution::Refusal::CatalogApproval,
-		),
+		Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_) => {
+			Error::RemoteExecutionRefused(
+				aidash_domain::federation::execution::Refusal::CatalogApproval,
+			)
+		}
 		Error::AuthorityRefused(_) => {
 			Error::RemoteExecutionRefused(aidash_domain::federation::execution::Refusal::Policy)
 		}
@@ -50,6 +55,10 @@ async fn definition(
 			"executor dependency has the wrong kind".into(),
 		));
 	}
+	let entry = match saved {
+		Some(saved) => aidash_domain::registry::bindings::memory_defaults::as_pinned(entry, saved),
+		None => entry,
+	};
 	definitions.insert(
 		(entry.id.clone(), entry.version.clone()),
 		Definition {
@@ -76,11 +85,24 @@ async fn inspect_in(
 		.require(&resource, "federation.execute")
 		.await
 		.map_err(|error| match error {
-			Error::Forbidden => {
+			Error::Forbidden | Error::ForbiddenBecause(_) => {
 				Error::RemoteExecutionRefused(aidash_domain::federation::execution::Refusal::Policy)
 			}
 			other => other,
 		})?;
+	let resolved;
+	let input = if input.agent.is_latest() {
+		if pinned.is_some() {
+			return Err(Error::RemoteExecutionRefused(Refusal::DefinitionChanged));
+		}
+		resolved = InspectInput {
+			agent: access.latest_agent(&input.agent).await?,
+			..input.clone()
+		};
+		&resolved
+	} else {
+		input
+	};
 	// The agent runs on the receiving Node, whose address names its subject.
 	let executor = aidash_domain::agent_subject(
 		&access.receiver_address(),
@@ -111,16 +133,17 @@ async fn inspect_in(
 	// names the missing approval instead of an authority-approval pause.
 	if !valid_executor {
 		return match authorized {
-			Ok(()) | Err(Error::Forbidden | Error::RemoteExecutionRefused(_)) => {
-				Err(Error::RemoteExecutionRefused(
-					aidash_domain::federation::execution::Refusal::CatalogApproval,
-				))
-			}
+			Ok(())
+			| Err(
+				Error::Forbidden | Error::ForbiddenBecause(_) | Error::RemoteExecutionRefused(_),
+			) => Err(Error::RemoteExecutionRefused(
+				aidash_domain::federation::execution::Refusal::CatalogApproval,
+			)),
 			Err(other) => Err(other),
 		};
 	}
 	authorized.map_err(|error| match error {
-		Error::Forbidden => {
+		Error::Forbidden | Error::ForbiddenBecause(_) => {
 			Error::RemoteExecutionRefused(aidash_domain::federation::execution::Refusal::Policy)
 		}
 		other => other,
@@ -132,6 +155,7 @@ async fn inspect_in(
 		"agent",
 		"agent.execute",
 		&[],
+		None,
 		&mut definitions,
 	)
 	.await?;
@@ -146,11 +170,25 @@ async fn inspect_in(
 			"executor does not satisfy task requirements".into(),
 		));
 	}
+	let selected = if let Some(pinned) = pinned {
+		pinned.task_model.clone()
+	} else if input.agent.id == aidash_domain::tool::conductor::ID {
+		let model = access
+			.conductor_model()
+			.await?
+			.ok_or(Error::RemoteExecutionRefused(Refusal::Policy))?;
+		if input.task_model.as_ref().is_some_and(|m| m != &model) {
+			return Err(Error::RemoteExecutionRefused(Refusal::DefinitionChanged));
+		}
+		Some(model)
+	} else {
+		input.task_model.clone()
+	};
 	let snapshot = if let Some(pinned) = pinned {
 		pinned.binding_snapshot.validate()?;
 		pinned.binding_snapshot.clone()
 	} else {
-		match access.bindings(&entry, input.task_model.as_ref()).await {
+		match access.bindings(&entry, selected.as_ref()).await {
 			Ok(snapshot) => snapshot,
 			Err(Error::RemoteExecutionRefused(Refusal::ReceiverRefused(reason))) => {
 				return Err(record_binding_refusal(access, &resource, reason).await?);
@@ -220,19 +258,34 @@ async fn inspect_in(
 			&pinned.definition.kind,
 			action,
 			&users,
+			Some(&pinned.definition),
 			&mut definitions,
 		)
 		.await?;
 		access.pinned_installation(&current).await?;
 		if digest(&serde_json::to_value(current)?) != pinned.digest {
+			tracing::warn!(
+				dependency = %pinned.identity.id,
+				version = %pinned.identity.version,
+				"pinned dependency digest changed on the receiving Node"
+			);
 			return Err(Error::RemoteExecutionRefused(
 				aidash_domain::federation::execution::Refusal::DefinitionChanged,
 			));
 		}
 	}
+	if input.agent.id == aidash_domain::tool::conductor::ID && input.tool_request.is_none() {
+		return Err(Error::RemoteExecutionRefused(Refusal::Policy));
+	}
 	if let Some(request) = &input.tool_request {
 		let lists = access.federation_tool_lists(node).await?;
-		let required = required_binding_tools(&snapshot)?;
+		let mut required = required_binding_tools(&snapshot)?;
+		if input.agent.id == aidash_domain::tool::conductor::ID {
+			if lists.is_none() {
+				return Err(Error::RemoteExecutionRefused(Refusal::Policy));
+			}
+			required.extend(aidash_domain::tool::conductor::TEAM_TOOLS.iter().copied());
+		}
 		if let Some(tool) = required
 			.iter()
 			.find(|tool| snapshot.operation(tool).is_err())
@@ -254,7 +307,7 @@ async fn inspect_in(
 	}
 	let source_subject = access.context()["source_subject"].clone();
 	Ok(Inspection {
-		task_model: input.task_model.clone(),
+		task_model: selected,
 		binding_snapshot: snapshot,
 		generation,
 		lineage: access.lineage().await?,

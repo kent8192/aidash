@@ -10,6 +10,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+aidash-runner-proof.workspace = true
+aidash-runner-protocol.workspace = true
 hmac = "0.12"
 secrecy = { version = "0.10", features = ["serde"] }
 aidash-capability.workspace = true
@@ -35,7 +37,7 @@ base64 = "0.22"
 
 regex = "1"
 
-metrics = "0.24"
+metrics.workspace = true
 
 [features]
 # Test-only Provider Credential write port (ADR 0006). Production dependencies

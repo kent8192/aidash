@@ -1,0 +1,398 @@
+{
+  "type": "object",
+  "$defs": {
+    "Bank": {
+      "type": "object",
+      "required": ["home", "tenant", "workspace"],
+      "properties": {
+        "home": {
+          "type": "string"
+        },
+        "tenant": {
+          "type": "string"
+        },
+        "workspace": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "participant": {
+          "type": ["string", "null"],
+          "format": "uuid",
+          "description": "`None` is the explicitly published Workspace bank."
+        }
+      },
+      "description": "Issued by the Home authority for a participant, independently of a definition version.",
+      "additionalProperties": false
+    },
+    "Kind": {
+      "enum": ["world", "experience", "observation", "mental_model"],
+      "type": "string"
+    },
+    "Link": {
+      "type": "object",
+      "required": ["target", "revision", "kind", "weight"],
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/LinkKind"
+        },
+        "target": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "weight": {
+          "type": "number",
+          "format": "double"
+        },
+        "revision": {
+          "type": "integer",
+          "format": "int64"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Change": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["operation", "id", "content"],
+          "properties": {
+            "id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "content": {
+              "$ref": "#/$defs/Content"
+            },
+            "operation": {
+              "type": "string",
+              "const": "add"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["operation", "id", "expected_revision", "content"],
+          "properties": {
+            "id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "content": {
+              "$ref": "#/$defs/Content"
+            },
+            "operation": {
+              "type": "string",
+              "const": "correct"
+            },
+            "expected_revision": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["operation", "id", "expected_revision"],
+          "properties": {
+            "id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "operation": {
+              "type": "string",
+              "const": "delete"
+            },
+            "expected_revision": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Entity": {
+      "type": "object",
+      "required": ["name", "category"],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "aliases": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Explicit source/model-resolved names, including cross-language aliases."
+        },
+        "category": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Content": {
+      "type": "object",
+      "required": ["text", "kind", "learning", "entities", "evidence", "links"],
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/Kind"
+        },
+        "text": {
+          "type": "string"
+        },
+        "links": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Link"
+          }
+        },
+        "entities": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Entity"
+          }
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Evidence"
+          }
+        },
+        "learning": {
+          "$ref": "#/$defs/Learning"
+        },
+        "occurred": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TimeRange"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mental_model": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MentalModel"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "A recurring question, retained independently of the current generated answer."
+        },
+        "verification": {
+          "$ref": "#/$defs/Verification",
+          "default": "unverified"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Evidence": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["kind", "id", "revision"],
+          "properties": {
+            "id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "kind": {
+              "type": "string",
+              "const": "publication"
+            },
+            "revision": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          "description": "Exact selected disclosure grant; source lineage is resolved at the Home.",
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["kind", "bank", "id", "revision"],
+          "properties": {
+            "id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "bank": {
+              "$ref": "#/$defs/Bank"
+            },
+            "kind": {
+              "type": "string",
+              "const": "unit"
+            },
+            "revision": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["kind", "id", "revision", "digest"],
+          "properties": {
+            "id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "kind": {
+              "type": "string",
+              "const": "message"
+            },
+            "digest": {
+              "type": "string"
+            },
+            "revision": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["kind", "id", "revision", "digest"],
+          "properties": {
+            "id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "kind": {
+              "type": "string",
+              "const": "artifact"
+            },
+            "digest": {
+              "type": "string"
+            },
+            "revision": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["kind", "id", "revision", "digest"],
+          "properties": {
+            "id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "kind": {
+              "type": "string",
+              "const": "run"
+            },
+            "digest": {
+              "type": "string"
+            },
+            "revision": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["kind", "run_id", "from_seq", "through_seq"],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "journal_range"
+            },
+            "run_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "from_seq": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "through_seq": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "description": "Inclusive positions in the originating Run's Context Journal.",
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Learning": {
+      "enum": ["fact", "preference", "procedure", "failure"],
+      "type": "string"
+    },
+    "LinkKind": {
+      "enum": ["entity", "semantic", "temporal", "causes", "caused_by"],
+      "type": "string"
+    },
+    "TimeRange": {
+      "type": "object",
+      "required": ["start", "end"],
+      "properties": {
+        "end": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "start": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "additionalProperties": false
+    },
+    "MentalModel": {
+      "type": "object",
+      "required": ["question", "automatic_refresh"],
+      "properties": {
+        "question": {
+          "type": "string"
+        },
+        "automatic_refresh": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Verification": {
+      "oneOf": [
+        {
+          "enum": ["unverified", "supported", "contradicted"],
+          "type": "string"
+        },
+        {
+          "type": "string",
+          "const": "recorded",
+          "description": "Automatically recorded with provenance, without an assertion of truth."
+        }
+      ],
+      "description": "Verification is separate from admission and model confidence."
+    }
+  },
+  "title": "MemoryMutationInput",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "required": ["changes"],
+  "properties": {
+    "changes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Change"
+      }
+    }
+  },
+  "additionalProperties": false
+}

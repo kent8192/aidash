@@ -4,7 +4,7 @@ use crate::{Error, Result as NativeResult};
 use aidash_application::{Result, ports::semantic::visibility::SemanticDisclosureScope};
 use aidash_domain::{Message, policy::Resource};
 use async_trait::async_trait;
-use reinhardt::query::{Expr, QueryStatementBuilder as _, SimpleExpr};
+use reinhardt::query::{Expr, SimpleExpr};
 use serde_json::Value;
 use uuid::Uuid;
 pub(crate) struct Disclosure<'a, 'scope> {
@@ -14,17 +14,14 @@ pub(crate) struct Disclosure<'a, 'scope> {
 impl SemanticDisclosureScope for Disclosure<'_, '_> {
 	async fn unit(&mut self, id: Uuid, thread: Uuid) -> Result<Option<String>> {
 		match super::units::text(self.lease, id, thread).await {
-			Err(Error::Forbidden | Error::Conflict(_)) => Ok(None),
+			Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_)) => Ok(None),
 			result => result.map_err(Into::into),
 		}
 	}
 	fn scoped(&self) -> bool {
 		!matches!(
 			self.lease,
-			Lease::WithoutSubject(_)
-				| Lease::BorrowedWithoutSubject(_)
-				| Lease::ProofWithoutSubject(_)
-				| Lease::BorrowedProofWithoutSubject(_)
+			Lease::BorrowedWithoutSubject(_) | Lease::BorrowedProofWithoutSubject(_)
 		)
 	}
 	async fn deployment_administrator_visible(&mut self, thread: Uuid) -> Result<bool> {
@@ -56,28 +53,29 @@ impl SemanticDisclosureScope for Disclosure<'_, '_> {
 	}
 	async fn message(&mut self, id: Uuid, thread: Uuid) -> Result<Option<Message>> {
 		let result: NativeResult<Option<Message>> = async {
-			let row: Option<Message> = {
-				let query_bind_1 = &id;
-				let query_bind_2 = thread;
-				aidash_server::database::query_as(
-					&reinhardt::query::Query::select()
-						.expr(reinhardt::query::SimpleExpr::from(
-							reinhardt::query::Expr::col(reinhardt::query::ColumnRef::Asterisk),
-						))
-						.from(reinhardt::query::Alias::new("messages"))
-						.and_where(SimpleExpr::CustomWithExpr(
-							"(id = ? AND thread_id = ?)".to_owned(),
-							vec![
-								Expr::value(query_bind_1.to_owned()).into(),
-								Expr::value(query_bind_2.to_owned()).into(),
-							],
-						))
-						.lock(reinhardt::query::LockType::Share)
-						.to_string(reinhardt::query::PostgresQueryBuilder),
-				)
-				.fetch_optional(&mut **self.lease.tx())
-				.await?
-			};
+			let query_bind_1 = &id;
+			let query_bind_2 = thread;
+			let mut query = reinhardt::query::Query::select();
+			query
+				.expr(reinhardt::query::SimpleExpr::from(
+					reinhardt::query::Expr::col(reinhardt::query::ColumnRef::Asterisk),
+				))
+				.from(reinhardt::query::Alias::new("messages"))
+				.and_where(SimpleExpr::CustomWithExpr(
+					"(id = ? AND thread_id = ?)".to_owned(),
+					vec![
+						Expr::value(query_bind_1.to_owned()).into(),
+						Expr::value(query_bind_2.to_owned()).into(),
+					],
+				));
+			let row = crate::database::lock_order::queries::gateway_select_optional(
+				self.lease.tx(),
+				query,
+				crate::database::lock_order::GatewayLock::Message { id, thread }.late(),
+			)
+			.await?
+			.map(|row| <Message as crate::database::Record>::decode(&row))
+			.transpose()?;
 			Ok(row)
 		}
 		.await;

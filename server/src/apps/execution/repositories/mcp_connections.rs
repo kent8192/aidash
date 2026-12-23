@@ -231,7 +231,13 @@ impl Sessions {
 			&[config.url.as_str(), &server.digest, &credential],
 			self.run.id,
 		);
-		let ticket = gate.admit(timeout).await?;
+		let gate_admit = gate.clone();
+		let ticket = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move { gate_admit.admit(outside, timeout).await })
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value?;
 		let result = operation.await;
 		let failure = match &result {
 			Err(Error::ToolNotDelivered {
@@ -254,13 +260,28 @@ impl Sessions {
 			_ => None,
 		};
 		if let Some((reason, minimum)) = failure {
-			if let Some(wait) = gate.failed(ticket, reason, minimum).await? {
+			if let Some(wait) =
+				crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+					Box::pin(async move { gate.failed(outside, ticket, reason, minimum).await })
+				})
+				.await
+				.map_err(|_| Error::Conflict("node is draining".into()))?
+				.value?
+			{
 				return Err(Error::Port(Box::new(wait)));
 			}
 		} else if result.is_ok() {
-			gate.answered(ticket).await;
+			crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+				Box::pin(async move { gate.answered(outside, ticket).await })
+			})
+			.await
+			.map_err(|_| Error::Conflict("node is draining".into()))?;
 		} else {
-			gate.yield_retry(ticket).await;
+			crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+				Box::pin(async move { gate.yield_retry(outside, ticket).await })
+			})
+			.await
+			.map_err(|_| Error::Conflict("node is draining".into()))?;
 		}
 		result
 	}
@@ -433,6 +454,7 @@ fn secret_refusal(error: Error) -> Result<Value> {
 impl PluginSessions for Sessions {
 	async fn list(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		server: &PluginServer,
 		config: &RemoteServer,
@@ -470,12 +492,13 @@ impl PluginSessions for Sessions {
 			&config,
 			auth.as_ref(),
 			chrono::Duration::seconds(15),
-			sessions.list(run, server, &config, auth.as_ref()),
+			sessions.list(outside, run, server, &config, auth.as_ref()),
 		)
 		.await
 	}
 	async fn call(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		server: &PluginServer,
 		config: &RemoteServer,
@@ -512,6 +535,7 @@ impl PluginSessions for Sessions {
 			auth.as_ref(),
 			chrono::Duration::minutes(5),
 			sessions.call(
+				outside,
 				run,
 				server,
 				&config,
@@ -527,6 +551,7 @@ impl PluginSessions for Sessions {
 	}
 	async fn round(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		server: &PluginServer,
 		config: &RemoteServer,
@@ -567,6 +592,7 @@ impl PluginSessions for Sessions {
 		};
 		let sessions = self.local_sessions()?;
 		let operation = sessions.round(
+			outside,
 			run,
 			server,
 			&config,
@@ -580,7 +606,9 @@ impl PluginSessions for Sessions {
 			auth.as_ref(),
 		);
 		// A continuing server request already owns an effect and its checkpoint.
-		if checkpoint.is_some() {
+		if checkpoint.is_some_and(|checkpoint| {
+			checkpoint.input.is_some() || checkpoint.continuation_sends > 0
+		}) {
 			return operation.await;
 		}
 		self.endpoint_call(
@@ -592,11 +620,11 @@ impl PluginSessions for Sessions {
 		)
 		.await
 	}
-	async fn close(&self, run: Uuid) {
+	async fn close(&self, outside: &mut aidash_application::OutsideTx, run: Uuid) {
 		// The browser first: the stdio close stops every Runner MCP session, the browser's too.
-		self.store.browser_sessions.close(run).await;
-		self.store.plugin_sessions.close(run).await;
-		self.store.stdio_sessions.close(run).await;
+		self.store.browser_sessions.close(outside, run).await;
+		self.store.plugin_sessions.close(outside, run).await;
+		self.store.stdio_sessions.close(outside, run).await;
 	}
 	fn stdio(&self) -> Option<Arc<dyn aidash_application::ports::tools::StdioPluginSessions>> {
 		self.stdio.clone()

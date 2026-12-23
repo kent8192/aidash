@@ -15,14 +15,6 @@ fn plan_model(modalities: &[&str]) -> ModelConfig {
 	.unwrap()
 }
 
-#[test]
-fn reply_room_is_a_quarter_window_bounded_by_provider_output() {
-	let mut model = plan_model(&["text"]);
-	assert_eq!(model.reply_room(model.context_window), 16_384);
-	model.context_window = 32_000;
-	assert_eq!(model.reply_room(model.context_window), 8_000);
-}
-
 /// A plan model has no OpenRouter routes; its declared image modality is
 /// still advertised so clients can offer image uploads, and audio never is.
 #[test]
@@ -141,41 +133,6 @@ fn openrouter_model_ids_refuse_variant_suffixes(
 }
 
 #[rstest::rstest]
-#[case::not_calibrated(crate::projection::ProjectionVersion::Native, 19, vec!["bytes"])]
-#[case::frozen_calibration(crate::projection::ProjectionVersion::Native, 20, vec!["bytes", "calibrated"])]
-fn diagnostic_snapshots_use_only_the_frozen_projection_calibration(
-	#[case] projection: crate::projection::ProjectionVersion,
-	#[case] samples: u32,
-	#[case] expected: Vec<&str>,
-) {
-	use crate::{
-		projection::ProjectionVersion,
-		provider::estimate::{Calibration, EstimateSnapshot},
-	};
-	let mut model = plan_model(&["text"]);
-	model.estimate_diagnostics = Some(EstimateDiagnostics {
-		token_encoding: None,
-		calibrations: std::collections::BTreeMap::from([(
-			ProjectionVersion::Native,
-			Calibration {
-				ratio_ppm: 250_000,
-				samples,
-			},
-		)]),
-	});
-	model.validate_estimate_diagnostics().unwrap();
-	let snapshots = model.diagnostic_snapshots(projection, 7);
-	assert_eq!(
-		snapshots
-			.iter()
-			.map(EstimateSnapshot::id)
-			.collect::<Vec<_>>(),
-		expected
-	);
-	assert!(snapshots.iter().all(|snapshot| snapshot.step == 7));
-}
-
-#[rstest::rstest]
 fn omitted_observability_options_do_not_add_model_fields() {
 	let model = plan_model(&["text"]);
 	let value = serde_json::to_value(model).unwrap();
@@ -234,8 +191,95 @@ fn wire_api_requires_an_openrouter_provider_credential(
 	assert!(model.validate_wire_api().is_err());
 }
 
+fn media_route(formats: &[&str], opt_out: Option<&str>) -> MediaRouteEvidence {
+	let now = chrono::Utc::now();
+	MediaRouteEvidence {
+		compression_opt_out: opt_out.map(str::to_owned),
+		tag: "vendor/route".into(),
+		formats: formats.iter().map(|format| (*format).to_owned()).collect(),
+		source: "approval".into(),
+		verified_at: now - chrono::Duration::minutes(1),
+		expires_at: now + chrono::Duration::days(1),
+	}
+}
+
+/// Only families the live probe found at parity default to Responses, and only
+/// for the modalities at parity (ADR 0251).
+#[rstest::rstest]
+#[case::claude("anthropic/claude-haiku-5.5", &["image"], WireApi::Responses)]
+#[case::claude_without_a_checked_salt("anthropic/claude-sonnet-5.6", &["image"], WireApi::Chat)]
+#[case::gpt_5_6("openai/gpt-5.6-luna", &["image"], WireApi::Responses)]
+#[case::gpt_6("openai/gpt-6.1-terra", &["image"], WireApi::Responses)]
+#[case::gpt_with_audio("openai/gpt-6.3-astra", &["image", "audio"], WireApi::Responses)]
+#[case::gpt_with_unprobed_audio("openai/gpt-6.1-terra", &["audio"], WireApi::Chat)]
+#[case::gemini("google/gemini-4-hydrogen", &["image"], WireApi::Responses)]
+#[case::gemini_with_audio("google/gemini-3.8-flash", &["image", "audio"], WireApi::Chat)]
+#[case::gemini_without_a_checked_salt("google/gemini-3.1-flash-lite", &["image"], WireApi::Chat)]
+#[case::older_gemini("google/gemini-2.5-pro", &[], WireApi::Chat)]
+#[case::older_gpt("openai/gpt-5.5", &[], WireApi::Chat)]
+#[case::audio_only_gpt("openai/gpt-audio-mini", &["audio"], WireApi::Chat)]
+#[case::unprobed_vendor("deepseek/deepseek-v4", &[], WireApi::Chat)]
+fn the_default_wire_api_follows_the_probed_family_and_its_modalities(
+	#[case] model_id: &str,
+	#[case] modalities: &[&str],
+	#[case] expected: WireApi,
+) {
+	let mut model = openrouter_model(None);
+	model.model_id = model_id.into();
+	model
+		.modalities
+		.extend(modalities.iter().map(|kind| (*kind).to_owned()));
+	assert_eq!(model.default_wire_api(), Some(expected));
+	model.wire_api = model.default_wire_api();
+	model.validate_wire_api().unwrap();
+}
+
+#[rstest::rstest]
+#[case::accepted_formats(&["wav", "mp3", "m4a", "ogg", "webm"], None, WireApi::Responses)]
+#[case::aac(&["wav", "aac"], None, WireApi::Chat)]
+#[case::flac(&["flac"], None, WireApi::Chat)]
+#[case::approved_for_chat(&["image/png"], Some("sha256:approval"), WireApi::Chat)]
+fn a_media_route_responses_cannot_serve_keeps_chat(
+	#[case] formats: &[&str],
+	#[case] opt_out: Option<&str>,
+	#[case] expected: WireApi,
+) {
+	let mut model = openrouter_model(None);
+	model.model_id = "openai/gpt-6.3-astra".into();
+	model.modalities.push("audio".into());
+	model.media_routes = vec![media_route(formats, opt_out)];
+	assert_eq!(model.default_wire_api(), Some(expected));
+}
+
 #[test]
-fn request_estimates_follow_the_model_wire_api() {
+fn only_an_openrouter_provider_credential_model_has_a_default_wire_api() {
+	let mut keyless = openrouter_model(None);
+	keyless.model_id = "openai/gpt-6.1-terra".into();
+	keyless.provider_credential = None;
+	assert_eq!(keyless.default_wire_api(), None);
+	assert_eq!(plan_model(&["text"]).default_wire_api(), None);
+}
+
+/// OpenRouter's Responses API answers these formats with HTTP 400, so an
+/// explicit choice is refused before any upload can reach it.
+#[rstest::rstest]
+#[case::aac("aac")]
+#[case::flac("flac")]
+fn responses_refuses_a_media_route_with_an_unsupported_audio_format(#[case] format: &str) {
+	let mut model = openrouter_model(Some("responses"));
+	model.modalities.push("audio".into());
+	model.media_routes = vec![media_route(&["wav", format], None)];
+	let error = model.validate_wire_api().unwrap_err().to_string();
+	assert!(
+		error.contains(&format!("a {format} media route")),
+		"{error}"
+	);
+	model.wire_api = Some(WireApi::Chat);
+	model.validate_wire_api().unwrap();
+}
+
+#[test]
+fn input_formats_follow_the_model_wire_api() {
 	use crate::provider::InputFormat;
 	assert_eq!(
 		InputFormat::for_model(&openrouter_model(None)),
@@ -251,27 +295,20 @@ fn request_estimates_follow_the_model_wire_api() {
 	);
 }
 
+/// ADR 0251: the wire API decides neither modality nor Cache Mode. The slug
+/// allowlist still decides which models may declare explicit caching.
 #[test]
-fn responses_definitions_cannot_advertise_unsupported_input_or_explicit_caching() {
+fn responses_definitions_may_declare_audio_and_explicit_caching() {
 	let mut model = openrouter_model(Some("responses"));
 	model.modalities.push("audio".into());
-	assert!(
-		model
-			.validate_wire_api()
-			.unwrap_err()
-			.to_string()
-			.contains("audio")
-	);
-	model.modalities = vec!["text".into()];
 	model.model_id = "anthropic/claude-fixture".into();
 	model.cache_mode = Some(CacheMode::Explicit);
-	assert!(
-		model
-			.validate_wire_api()
-			.unwrap_err()
-			.to_string()
-			.contains("explicit")
-	);
+	model.validate_wire_api().unwrap();
+	model.validate_cache_mode().unwrap();
+	assert!(model.accepts_cache_breakpoints());
+	model.model_id = "google/gemini-fixture".into();
+	assert!(!model.accepts_cache_breakpoints());
+	assert!(model.validate_cache_mode().is_err());
 }
 
 #[rstest::rstest]
@@ -294,6 +331,7 @@ fn pinned_media_admission_advertises_only_the_selected_route() {
 	]
 	.into_iter()
 	.map(|(tag, format)| MediaRouteEvidence {
+		compression_opt_out: None,
 		tag: tag.into(),
 		formats: vec![format.into()],
 		source: "media probe".into(),
@@ -309,25 +347,53 @@ fn pinned_media_admission_advertises_only_the_selected_route() {
 	assert!(model.require_media_types(["image/jpeg"]).is_err());
 }
 
-#[rstest::rstest]
-#[case::zero_ratio(0, 20, false)]
-#[case::oversized_ratio(1_000_001, 20, false)]
-#[case::unbounded_samples(250_000, 201, false)]
-#[case::frozen_window(250_000, 200, true)]
-fn diagnostic_configuration_bounds_the_frozen_inputs(
-	#[case] ratio_ppm: u32,
-	#[case] samples: u32,
-	#[case] accepted: bool,
-) {
-	let mut model = plan_model(&["text"]);
-	model.estimate_diagnostics = Some(EstimateDiagnostics {
-		token_encoding: None,
-		calibrations: std::collections::BTreeMap::from([(
-			crate::projection::ProjectionVersion::Native,
-			crate::provider::estimate::Calibration { ratio_ppm, samples },
-		)]),
+#[test]
+fn only_current_verified_openrouter_routes_can_supply_page_evidence() {
+	use crate::provider::ContentPart;
+	use uuid::Uuid;
+	let parts = [ContentPart::Image {
+		media_type: "image/png".into(),
+		bytes: b"\x89PNG\r\n\x1a\nimage".to_vec(),
+	}];
+	let pin = Some((Uuid::from_u128(1), 2));
+	let mut model = openrouter_model(None);
+	model.modalities.push("image".into());
+	let route = json!({
+		"tag":"vendor/leaf", "source":"probe 7", "formats":["image/png"],
+		"verified_at":"2025-01-01T00:00:00Z", "expires_at":"2100-01-01T00:00:00Z"
 	});
-	assert_eq!(model.validate_estimate_diagnostics().is_ok(), accepted);
+	model
+		.media_routes
+		.push(serde_json::from_value(route.clone()).unwrap());
+	// An existing media approval still permits dispatch and round-trips unchanged.
+	assert!(model.has_current_media_route_for_parts(&parts));
+	assert_eq!(serde_json::to_value(&model.media_routes[0]).unwrap(), route);
+	assert!(!model.permits_delivery_evidence(&parts, pin));
+
+	// Independent digests from the documented operator protocol.
+	model.media_routes[0].compression_opt_out =
+		Some("sha256:c51805daeccaee044b451dd8f71284c170575d22d8f8b0ab32a05ff21102fcb4".into());
+	assert!(model.permits_delivery_evidence(&parts, pin));
+	assert!(!model.permits_delivery_evidence(&parts, None));
+	assert!(!model.permits_delivery_evidence(&parts, Some((Uuid::from_u128(2), 2))));
+	assert!(!model.permits_delivery_evidence(&parts, Some((Uuid::from_u128(1), 3))));
+	model.wire_api = Some(WireApi::Responses);
+	assert!(!model.permits_delivery_evidence(&parts, pin));
+	model.media_routes[0].compression_opt_out =
+		Some("sha256:eb77b2cd574916f594b4d68ab574fd4aa51b2d93ca6bb17e188ee1eb0ead7e6e".into());
+	assert!(model.permits_delivery_evidence(&parts, pin));
+	let mut fallback = model.media_routes[0].clone();
+	fallback.tag = "vendor/other".into();
+	model.media_routes.push(fallback);
+	assert!(!model.permits_delivery_evidence(&parts, pin));
+	model.media_routes[1].formats = vec!["image/jpeg".into()];
+	assert!(model.permits_delivery_evidence(&parts, pin));
+	model.model_id = "vendor/changed".into();
+	assert!(!model.permits_delivery_evidence(&parts, pin));
+	model.model_id = "vendor/model".into();
+	model.media_routes[0].expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+	assert!(!model.permits_delivery_evidence(&parts, pin));
+	assert!(plan_model(&["text", "image"]).permits_delivery_evidence(&parts, None));
 }
 
 fn cached_model(model_id: &str, cache_mode: Option<&str>) -> ModelConfig {
@@ -375,18 +441,27 @@ fn only_checked_routes_accept_breakpoints_or_default_to_them(
 }
 
 #[rstest::rstest]
-#[case::keyless_endpoint(|config: &mut serde_json::Value| {
-	config["endpoint"] = serde_json::json!("http://127.0.0.1:11434/v1");
-})]
-#[case::responses_api(|config: &mut serde_json::Value| {
-	config["wire_api"] = serde_json::json!("responses");
-})]
-fn other_transports_keep_the_omitted_cache_mode(#[case] change: fn(&mut serde_json::Value)) {
-	let mut config =
-		serde_json::to_value(cached_model("anthropic/claude-haiku-5.5", None)).unwrap();
-	change(&mut config);
+#[case::keyless_endpoint(
+	"anthropic/claude-haiku-5.5",
+	"endpoint",
+	"http://127.0.0.1:11434/v1",
+	false
+)]
+#[case::chat_api("anthropic/claude-haiku-5.5", "wire_api", "chat", true)]
+#[case::probed_responses_api("anthropic/claude-haiku-5.5", "wire_api", "responses", true)]
+#[case::unprobed_responses_api("anthropic/unprobed-fixture", "wire_api", "responses", false)]
+#[case::unestablished_responses_api("anthropic/claude-sonnet-5.6", "wire_api", "responses", false)]
+#[case::unestablished_chat_api("anthropic/claude-sonnet-5.6", "wire_api", "chat", true)]
+fn only_a_checked_route_defaults_to_explicit_caching(
+	#[case] model_id: &str,
+	#[case] field: &str,
+	#[case] value: &str,
+	#[case] explicit: bool,
+) {
+	let mut config = serde_json::to_value(cached_model(model_id, None)).unwrap();
+	config[field] = serde_json::json!(value);
 	let config: ModelConfig = serde_json::from_value(config).unwrap();
-	assert!(!config.explicit_cache_by_default());
+	assert_eq!(config.explicit_cache_by_default(), explicit);
 }
 
 #[rstest::rstest]
@@ -512,11 +587,7 @@ fn stored_keyless_openrouter_models_read_as_openai_compatible() {
 
 #[test]
 fn stored_models_keep_the_best_known_provider_maximum() {
-	for (legacy, provider, expected) in [
-		(Some(1024), None, 1024),
-		(Some(1024), Some(8192), 8192),
-		(None, None, 2048),
-	] {
+	for (legacy, provider) in [(Some(1024), None), (Some(1024), Some(8192)), (None, None)] {
 		let mut config = json!({
 			"provider": "openai_compatible",
 			"model_id": "fixture",
@@ -529,9 +600,12 @@ fn stored_models_keep_the_best_known_provider_maximum() {
 		if let Some(legacy) = legacy {
 			config["max_output_tokens"] = json!(legacy);
 		}
-		assert!(serde_json::from_value::<ModelConfig>(config.clone()).is_err());
+		assert_eq!(
+			serde_json::from_value::<ModelConfig>(config.clone()).is_err(),
+			legacy.is_some()
+		);
 		let admitted = ModelConfig::from_stored(config).unwrap();
-		assert_eq!(admitted.provider_max_output_tokens, expected);
+		assert_eq!(admitted.provider_max_output_tokens, provider.or(legacy));
 		assert!(
 			serde_json::to_value(admitted)
 				.unwrap()
@@ -539,4 +613,131 @@ fn stored_models_keep_the_best_known_provider_maximum() {
 				.is_none()
 		);
 	}
+}
+
+/// Each wire route has its own Exposure Entry switch, and none is on until its
+/// live probe passes (ADR 0188).
+#[rstest::rstest]
+#[case::anthropic_chat(
+	"openrouter",
+	None,
+	"anthropic/claude-haiku-5.5",
+	Some(ExposureRoute::OpenRouterChatAnthropic)
+)]
+#[case::other_chat(
+	"openrouter",
+	None,
+	"openai/gpt-6.1-terra",
+	Some(ExposureRoute::OpenRouterChat)
+)]
+#[case::responses(
+	"openrouter",
+	Some("responses"),
+	"openai/gpt-6.1-terra",
+	Some(ExposureRoute::OpenRouterResponses)
+)]
+#[case::keyless("openai_compatible", None, "anthropic/claude-haiku-5.5", None)]
+fn exposure_routes_are_off_until_probed(
+	#[case] provider: &str,
+	#[case] wire_api: Option<&str>,
+	#[case] model_id: &str,
+	#[case] route: Option<ExposureRoute>,
+) {
+	let mut config = grant_model(provider, provider == "openrouter", None);
+	config.model_id = model_id.into();
+	if wire_api.is_some() {
+		config.wire_api = Some(WireApi::Responses);
+	}
+	assert_eq!(config.exposure_route(), route);
+	assert_eq!(
+		config.supports_in_history_exposure(),
+		route.is_some_and(|route| IN_HISTORY_EXPOSURE_ROUTES.contains(&route))
+	);
+	assert!(
+		IN_HISTORY_EXPOSURE_ROUTES.is_empty(),
+		"no route is enabled before its probe"
+	);
+}
+
+#[rstest::rstest]
+#[case::below_automatic_ceiling(272_000, None, 272_000)]
+#[case::at_automatic_ceiling(400_000, None, 400_000)]
+#[case::above_automatic_ceiling(872_000, None, 400_000)]
+#[case::maximum_on_smaller_window(272_000, Some(json!("maximum")), 272_000)]
+#[case::maximum_on_large_window(872_000, Some(json!("maximum")), 872_000)]
+#[case::custom_equal_to_window(272_000, Some(json!(272_000)), 272_000)]
+#[case::custom_positive(872_000, Some(json!(500_000)), 500_000)]
+#[case::custom_one(272_000, Some(json!(1)), 1)]
+#[case::null_uses_automatic(872_000, Some(Value::Null), 400_000)]
+fn compaction_threshold_resolves_per_setting_and_context_window(
+	#[case] context_window: usize,
+	#[case] threshold: Option<Value>,
+	#[case] expected: usize,
+) {
+	let mut raw = json!({
+		"provider": "openrouter",
+		"model_id": "openai/gpt-5.4",
+		"endpoint": "https://openrouter.ai/api/v1",
+		"provider_credential": "openrouter",
+		"context_window": context_window,
+		"provider_max_output_tokens": 128_000,
+		"modalities": ["text"],
+		"cost": {},
+	});
+	if let Some(value) = &threshold {
+		raw["compaction_threshold"] = value.clone();
+	}
+	let model: ModelConfig = serde_json::from_value(raw.clone()).unwrap();
+	model.validate_compaction_threshold().unwrap();
+	assert_eq!(model.compaction_threshold(), expected);
+	let serialized = serde_json::to_value(&model).unwrap();
+	match threshold {
+		None | Some(Value::Null) => assert!(serialized.get("compaction_threshold").is_none()),
+		Some(value) => assert_eq!(serialized["compaction_threshold"], value),
+	}
+	let stored = ModelConfig::from_stored(raw).unwrap();
+	assert_eq!(stored.compaction_threshold(), expected);
+}
+
+#[rstest::rstest]
+#[case::zero(272_000, json!(0))]
+#[case::above_window(272_000, json!(272_001))]
+fn compaction_threshold_rejects_zero_or_values_above_context_window(
+	#[case] context_window: usize,
+	#[case] threshold: Value,
+) {
+	let model: ModelConfig = serde_json::from_value(json!({
+		"provider": "chatgpt",
+		"model_id": "gpt-fixture",
+		"endpoint": "https://api.openai.com/v1",
+		"plan_connection": "chatgpt",
+		"context_window": context_window,
+		"provider_max_output_tokens": 128_000,
+		"modalities": ["text"],
+		"cost": {},
+		"compaction_threshold": threshold,
+	}))
+	.unwrap();
+	assert!(model.validate_compaction_threshold().is_err());
+}
+
+#[rstest::rstest]
+#[case::automatic_string(json!("automatic"))]
+#[case::unknown_string(json!("custom"))]
+#[case::negative(json!(-1))]
+#[case::float(json!(272000.5))]
+#[case::boolean(json!(true))]
+#[case::numeric_string(json!("272000"))]
+fn compaction_threshold_rejects_invalid_wire_representations(#[case] threshold: Value) {
+	let raw = json!({
+		"provider": "openai_compatible",
+		"model_id": "fixture",
+		"endpoint": "https://example.test/v1",
+		"context_window": 272_000,
+		"provider_max_output_tokens": 4096,
+		"modalities": ["text"],
+		"cost": {},
+		"compaction_threshold": threshold,
+	});
+	assert!(serde_json::from_value::<ModelConfig>(raw).is_err());
 }

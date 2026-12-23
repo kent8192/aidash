@@ -14,8 +14,8 @@ use aidash_domain::{
 };
 use async_trait::async_trait;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, JoinType, LockType, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder, TableRef,
+	Alias, Expr, ExprTrait, JoinType, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	TableRef,
 };
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -198,18 +198,24 @@ impl DeploymentAdministratorScope for NativeDeploymentAdministrator<'_> {
 				name
 			}
 		};
-		Ok(crate::database::native::query_scalar(
-			&Query::select()
+		Ok(crate::database::lock_order::scalar_optional(
+			&mut **self.staging.tx,
+			crate::database::lock_order::LockResource::AuthorizationCatalog,
+			vec![crate::database::lock_order::LockKey::Text(format!(
+				"{node}:{}@{}",
+				reference.id, reference.version
+			))],
+			crate::database::lock_order::LockMode::Share,
+			None,
+			Query::select()
 				.column(Alias::new("revision"))
 				.from(Alias::new("authorization_catalog"))
 				.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
 				.and_where(Expr::col("node").eq(Expr::value(node)))
 				.and_where(Expr::col("entry_id").eq(Expr::value(&reference.id)))
 				.and_where(Expr::col("entry_version").eq(Expr::value(&reference.version)))
-				.lock(LockType::Share)
-				.to_string(PostgresQueryBuilder),
+				.to_owned(),
 		)
-		.scalar_optional(&mut **self.staging.tx)
 		.await?
 		.unwrap_or(0))
 	}

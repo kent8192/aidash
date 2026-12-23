@@ -3,7 +3,7 @@ use crate::{Error, Result};
 use aidash_domain::HumanRequest;
 use reinhardt::{
 	db::{backends::TransactionExecutor, orm::execution::convert_values},
-	query::{Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder},
+	query::{Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder},
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -34,14 +34,23 @@ async fn records(tx: &mut dyn TransactionExecutor, grant: Uuid, lock: bool) -> R
 		.columns([Alias::new("human_requests"), Alias::new("admission_id")])
 		.from(Alias::new("authorization_remote_execution"))
 		.and_where(Expr::col("grant_id").eq(Expr::value(grant)));
-	if lock {
-		query.lock(LockType::Update);
-	}
-	let (sql, values) = query.build(PostgresQueryBuilder);
-	let row = tx
-		.fetch_optional(&sql, convert_values(values))
+	let row = if lock {
+		crate::database::lock_order::query_optional(
+			tx,
+			crate::database::lock_order::LockResource::AuthorizationRemoteExecution,
+			vec![crate::database::lock_order::LockKey::Uuid(grant)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			query,
+			None,
+		)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.map(crate::database::native::Row::into_inner)
+	} else {
+		let (sql, values) = query.build(PostgresQueryBuilder);
+		tx.fetch_optional(&sql, convert_values(values)).await?
+	}
+	.ok_or(Error::Forbidden)?;
 	let row = reinhardt::db::orm::QueryRow::from_backend_row(row);
 	let admission = row.get("admission_id").ok_or(Error::Forbidden)?;
 	let entries = row.data["human_requests"]
@@ -293,4 +302,23 @@ pub(crate) async fn answer(
 	actor: &str,
 ) -> Result<HumanRequest> {
 	answer_in(tx, grant, admission, id, response, actor).await
+}
+
+/// Loaded from the child created by the approved topology; peer commands cannot choose a recipient.
+pub(crate) async fn asking_run(
+	tx: &mut dyn TransactionExecutor,
+	task: Uuid,
+) -> Result<Option<Uuid>> {
+	let value: Option<Value> = crate::database::native::query_scalar(
+		&Query::select()
+			.column(Alias::new("node_handoff"))
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("id").eq(Expr::value(task)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(tx)
+	.await?;
+	let route: Option<aidash_domain::federation::execution::node_handoff::NodeHandoff> =
+		value.map(serde_json::from_value).transpose()?;
+	Ok(route.map(|r| r.asking_run))
 }

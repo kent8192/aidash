@@ -1,9 +1,30 @@
 # Aidash chart
 
-The default chart runs the server, worker and frontend. Set `frontend.enabled:
-false` when the application image serves the web bundle itself. Provision role
-Secrets, PostgreSQL, JetStream, and an independently retained and initialized
-Home recovery ledger before enabling native memory. See [orchestration](../../../docs/orchestration.md).
+The default chart starts the application, PostgreSQL, JetStream and a migration Job.
+Provision the application Secret and an independently retained Home ledger for native memory.
+Set `frontend.enabled: false` when the application image serves the web bundle.
+
+## Workload Certificates
+
+Create a ConfigMap named `<release>-workload-trust` with the public P-256 CA PEM in
+`ca.pem`. Supply a Secret named by `workloadCertificates.rootKeySecret` with the
+private key in `root.key`, or set `workloadCertificates.kmsVersion` to the immutable
+P-256 Cloud KMS version. Grant signing access only to the server and migration identities.
+Each Deployment needs its own root. Set `workloadCertificates.cell` to its permanent
+Cell name. The default is `default`. The chart sets the passwordless connection URLs.
+Enrolment uses 600-second projected ServiceAccount tokens and the server's TokenReview RBAC.
+
+For existing services set `workloadCertificates.postgresService` and
+`workloadCertificates.natsService` to DNS names in their server certificates.
+Configure client certificate login and renewal on those services. PostgreSQL uses
+`hostssl ... cert clientname=DN` and the exact DN map from `deploy/postgres/start.py`.
+NATS uses `verify_and_map` and the allowlist from `deploy/nats/start.py` for the
+Deployment ID, activation namespace and Cell. Both trust the Deployment's public root.
+Only deployment-wide server and migration can hold additional `core.databases.cell_<name>`
+bindings. Each Cell-bound process receives its own database as `core.databases.default`.
+
+See [orchestration](../../../docs/orchestration.md) for the startup order and
+[ADR 0200](../../../docs/adr/0200-workload-certificates.md) for root replacement.
 
 `image.digest` (`sha256:<hex>`) pins server and worker to
 `<repository>@<digest>` and takes precedence over `image.tag`. `release.sourceSha`
@@ -44,6 +65,141 @@ that replace their one Pod in place, keeping the same affinity. With
 the Pod and force-attaches its regional disks wherever it is rescheduled. This
 needs the cluster's Stateful HA add-on and claims on a regional
 `regional-hard-failover` StorageClass; production uses both (ADR 0067).
+
+## Telemetry (OpenTelemetry)
+
+Server, worker and Egress gateway processes no longer serve Prometheus
+`/metrics`; `AIDASH_METRICS_LISTEN`, `worker.metrics` and
+`execution.egress.metricsScrapeNamespaces` are gone, and so are the
+`prometheus.io/*` annotations and the `metrics` container ports on those Pods.
+Traces, logs and metrics leave over OTLP/HTTP when `OTEL_EXPORTER_OTLP_ENDPOINT`
+is set; nothing is exported otherwise. Stderr text logs always stay. Metric names
+are unchanged (for example `aidash_work_queue_runnable_items`); labels become
+OTLP attributes.
+
+Every workload gets `OTEL_SERVICE_NAME` (`aidash-server`, `aidash-worker`,
+`aidash-egress`) and `OTEL_RESOURCE_ATTRIBUTES`
+(`k8s.namespace.name`, `k8s.pod.name`, `service.instance.id`, from the Downward
+API). Choose one destination:
+
+- `telemetry.otlpEndpoint`: an external OTLP/HTTP endpoint (no in-chart Collector).
+- `otelCollector.enabled: true`: an in-chart OpenTelemetry Collector
+  (`otel/opentelemetry-collector-contrib`, pinned by tag and digest) receiving OTLP
+  on 4317 (grpc) and 4318 (http), with `memory_limiter`, `resourcedetection` and
+  `batch` processors and one pipeline each for traces, logs and metrics. The
+  workloads' endpoint is set to its Service. Exporters, each optional:
+  `otelCollector.exporters.otlphttp` (any OTLP/HTTP backend),
+  `googlecloud` (Cloud Trace, Cloud Logging and Cloud Monitoring through
+  Workload Identity on `otelCollector.serviceAccount.annotations`) and
+  `prometheus` (metrics only, on `otelCollector.prometheusPort`, default `8889`).
+  A pipeline with no exporter falls back to the `debug` exporter. `k8sattributes`
+  is not used: the Downward API attributes avoid Kubernetes API RBAC.
+
+`telemetry.traceSampleRatio` (`OTEL_TRACES_SAMPLER_ARG`, ParentBased, default `1.0`)
+and `telemetry.metricExportIntervalMs` (`OTEL_METRIC_EXPORT_INTERVAL`, default
+`60000`) tune the application.
+
+### Alerts and series labels
+
+`executionAlerts.enabled` renders a `PrometheusRule` (needs the
+`monitoring.coreos.com` CRD) and Prometheus must scrape the Collector's exporter
+(its Pod carries `prometheus.io/scrape` and `prometheus.io/port`; add Prometheus's
+namespace to `otelCollector.metricsScrapeNamespaces` for the NetworkPolicy). The
+exporter copies resource attributes to labels, so `job` and `instance` now name
+the Collector. Series carry `k8s_namespace_name`, `k8s_pod_name`, `service_name`
+and `service_instance_id`; the alert guards join on
+`k8s_namespace_name, k8s_pod_name` instead of `instance, job`.
+
+## Archive spool
+
+Server and worker Pods read a Task Layer archive by spooling it whole
+([ADR 0255](../../../docs/adr/0255-keep-blob-io-outside-transactions-and-materialize-checkpoint-trees-asynchronously.md)
+section 4): the worker while it builds a Checkpoint Tree, the server while it
+inspects a live volume. Each Pod gets a private `emptyDir` at
+`/var/lib/aidash/archive-spool`, separate from the `64Mi` `/tmp`.
+
+`server.archiveSpool.sizeLimit` and `worker.archiveSpool.sizeLimit` (default
+`2Gi`, a whole number of `Mi`, `Gi` or `Ti`) size the volume and, through
+`AIDASH_ARCHIVE_SPOOL_BYTES`, the bytes one process may spool at once. An
+archive larger than the limit is refused, so set it above the largest
+checkpoint a Task may save. A larger value also lets archives spool side by
+side. Raise `resources.*.ephemeral-storage` with it: rendering fails unless the
+limit covers this spool, the worker spool below, `/tmp`, and some room for the
+logs and the writable layer. A process that cannot create a file there fails to
+start.
+
+## Worker spool
+
+Each worker Pod gets a private, disk-backed `emptyDir` at
+`worker.spool.path` (default `/var/lib/aidash/spool`). The root filesystem
+stays read-only and `/tmp` keeps its separate `64Mi` volume. Use the spool for
+in-flight media and Closing Extraction under [ADR 0246](../../../docs/adr/0246-worker-inference-streams-media-under-a-process-wide-memory-budget.md).
+Files can survive a container restart within the same Pod. The worker must
+clean up abandoned files. Pod replacement discards the volume.
+
+The chart sets `AIDASH_WORKER_SPOOL_DIR` to the mount path and
+`AIDASH_WORKER_SPOOL_MAX_BYTES` to the process budget in decimal bytes.
+`worker.spool.sizeLimit` accepts a positive whole number of `Ki`, `Mi`, `Gi` or
+`Ti`. It defaults to `2Gi` (2147483648 bytes). Set `worker.spool.maxBytes` to
+reserve part of the volume for filesystem overhead. Leaving it unset gives
+the worker the full volume budget. Choose an absolute path that does not
+overlap another mount. Use `worker.spool.enabled: false` only with images that
+can run without the spool. This omits the volume, mount and both variables.
+
+Both `worker.resources.requests.ephemeral-storage` and
+`worker.resources.limits.ephemeral-storage` default to `5Gi` per Pod. That
+leaves `960Mi` for logs and the container writable layer after both spools and
+`/tmp` fill. When resizing, keep the limit above the sum of the three volumes and
+request enough storage for the expected peak. Before rollout, check Node
+capacity for all replicas and any rolling update surge. Treat these defaults
+as starting values and tune them from observed spool, log, RSS and cgroup usage.
+
+## Worker autoscaling
+
+Workers push the Work Queue gauges, including `aidash_work_queue_runnable_items`
+(runnable backlog) and `aidash_work_queue_active_concurrency`, over OTLP.
+
+Set `worker.autoscaling.enabled: true` to opt into an `autoscaling/v2`
+`HorizontalPodAutoscaler` (`<release>-aidash-worker`) targeting the worker
+Deployment or StatefulSet. The chart omits fixed `spec.replicas` on the worker
+workload so Helm upgrades do not override HPA-managed scaling, sizes
+`AIDASH_DATABASE_CONNECTION_BUDGET` and `AIDASH_DATABASE_CONNECTION_REPLICAS`
+for `max(worker.replicas, worker.autoscaling.maxReplicas)`, and configures:
+
+- `worker.autoscaling.minReplicas` (default `1`) and `worker.autoscaling.maxReplicas` (default `8`)
+- `worker.autoscaling.targetRunnableItemsPerPod` (default `4`): scales using the
+  `Pods` metric `aidash_work_queue_runnable_items` with `AverageValue` target
+
+The HPA reads that metric through the custom metrics API. The chart does not install
+Prometheus or a Prometheus Adapter; the Deployment must provide both:
+
+1. Prometheus scraping the Collector's exporter port (`otelCollector.prometheusPort`).
+2. A Prometheus Adapter rule that maps the exporter's labels to Pods:
+
+   ```yaml
+   rules:
+     - seriesQuery: 'aidash_work_queue_runnable_items{k8s_namespace_name!="",k8s_pod_name!=""}'
+       resources:
+         overrides:
+           k8s_namespace_name: { resource: namespace }
+           k8s_pod_name: { resource: pod }
+       name: { matches: "^(.*)$", as: "${1}" }
+       metricsQuery: "sum(<<.Series>>{<<.LabelMatchers>>}) by (<<.GroupBy>>)"
+   ```
+
+Rendering fails when `worker.autoscaling.enabled` is set without
+`otelCollector.enabled` and its `prometheus` exporter. Set
+`worker.autoscaling.metricsPipelineManagedExternally: true` to acknowledge a pipeline
+the Deployment owns that exports the same series with those labels. Autoscaled
+workers export metrics every 15 seconds (`telemetry.metricExportIntervalMs`
+overrides) so the HPA sees backlog changes within a scrape or two.
+
+When `memoryRecovery.existingClaim` or `capabilities.storage.existingClaim`
+(ReadWriteOnce shared claim) is set, required Pod affinity co-locates all
+worker Pods on the same Cluster Node as the server, so `worker.autoscaling`
+remains bounded by that single Cluster Node's CPU, memory and ephemeral storage.
+Deployments without shared RWO claims scale worker Pods horizontally across
+Cluster Nodes.
 
 ## Edge, settings and network
 
@@ -185,19 +341,19 @@ not a verified profile.
 
 Inventory of Pod kinds (`yes` means the Pod is on the allowlist):
 
-| Pod kind                   | Chart             | Metadata server | Why                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| -------------------------- | ----------------- | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| server                     | `aidash`          | yes             | Writes Provider Credentials to Secret Manager with its Workload Identity                                                                                                                                                                                                                                                                                                                                                                                |
-| worker                     | `aidash`          | yes             | Signs with Cloud KMS with its Workload Identity                                                                                                                                                                                                                                                                                                                                                                                                         |
-| frontend (Nginx)           | `aidash`          | no              | Serves the web bundle; holds no Google identity                                                                                                                                                                                                                                                                                                                                                                                                         |
-| Runner                     | `aidash`          | no              | Talks to the Kubernetes API with its own ServiceAccount; no IAM grants                                                                                                                                                                                                                                                                                                                                                                                  |
-| node guard DaemonSet       | `aidash`          | no              | Local host state and `kubectl exec` from the Runner; no API token                                                                                                                                                                                                                                                                                                                                                                                       |
-| gVisor installer DaemonSet | `aidash`          | no              | Patches Cluster Node labels through the Kubernetes API                                                                                                                                                                                                                                                                                                                                                                                                  |
-| migration Job              | controller        | no              | Copies the server's Pod template, ServiceAccount and Workload Identity, then replaces the labels, so it fails closed. Its `DATABASE_URL` comes from the `app-migration` Secret and names the `aidash_owner` login, which the server never receives. It talks only to PostgreSQL, NATS (JetStream, for `activation-provision`) and the recovery volume. Created outside Helm by `enterprise/infra/gcp/control/kube.py`, so the chart tests cannot see it |
-| Execution Pod              | `aidash` (Runner) | no              | Own namespace; the Runner denies all of its ingress and egress (`aidash-deny`)                                                                                                                                                                                                                                                                                                                                                                          |
-| PostgreSQL, NATS           | `environment`     | no              | Retained state; no IAM grants                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| edge (Caddy and admission) | `environment`     | no              | Public traffic and Firebase helper proxy                                                                                                                                                                                                                                                                                                                                                                                                                |
-| activity CronJob           | `environment`     | no              | Kubernetes API and the Runner only                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| Pod kind                   | Chart                           | Metadata server | Why                                                                                                                                                  |
+| -------------------------- | ------------------------------- | --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| server                     | `aidash`                        | yes             | Writes Provider Credentials to Secret Manager with its Workload Identity                                                                             |
+| worker                     | `aidash`                        | yes             | Signs with Cloud KMS with its Workload Identity                                                                                                      |
+| frontend (Nginx)           | `aidash`                        | no              | Serves the web bundle; holds no Google identity                                                                                                      |
+| Runner                     | `aidash`                        | no              | Talks to the Kubernetes API with its own ServiceAccount; no IAM grants                                                                               |
+| node guard DaemonSet       | `aidash`                        | no              | Local host state and `kubectl exec` from the Runner; no API token                                                                                    |
+| gVisor installer DaemonSet | `aidash`                        | no              | Patches Cluster Node labels through the Kubernetes API                                                                                               |
+| migration Job              | product chart or GKE controller | yes             | Dedicated migration ServiceAccount. Self-issues its owner certificate and provisions activation. Only migration and server can use the signing root. |
+| Execution Pod              | `aidash` (Runner)               | no              | Own namespace; the Runner denies all of its ingress and egress (`aidash-deny`)                                                                       |
+| PostgreSQL, NATS           | `environment`                   | no              | Retained state; no IAM grants                                                                                                                        |
+| edge (Caddy and admission) | `environment`                   | no              | Public traffic and Firebase helper proxy                                                                                                             |
+| activity CronJob           | `environment`                   | no              | Kubernetes API and the Runner only                                                                                                                   |
 
 ### Verifying on GKE (needs cloud access; not run by CI)
 
@@ -308,11 +464,19 @@ Enable `execution.createNamespaces`, `execution.runtimeClass.create`,
 `execution.installer.enabled`, `execution.guard.enabled` and
 `execution.runner.enabled` for the complete profile. Every component is disabled
 by default. `execution.sandboxImage` must contain an immutable digest. Build it
-with `runner/Dockerfile`. Build the trusted image with:
+with `docker buildx build -f runner/Dockerfile .`. Build both trusted targets from the repository root:
 
 ```sh
-docker buildx build -f runner/control.Dockerfile -t your-registry/aidash-runner:0.1.0 runner\ndocker buildx build -f runner/control.Dockerfile --target pod-base -t your-registry/aidash-pod-base:0.1.0 runner
+docker buildx build -f runner/control.Dockerfile -t your-registry/aidash-runner:0.1.0 .
+docker buildx build -f runner/control.Dockerfile --target pod-base -t your-registry/aidash-pod-base:0.1.0 .
 ```
+
+Pin `execution.pods.helperImage` to the platform manifest digest of the
+static Rust base. Its helper must speak the Runner's Pod helper protocol
+major, so roll the Runner and base digests back together. Existing Pods keep
+their original helper. Only timed Background processes can
+defer an update, for at most 24 hours per Pod UID. Use
+`execution.pods.baseApplyImmediately` for urgent replacement.
 
 Set **separate** `execution.runner.image`, `execution.guard.image` and
 `execution.installer.image` values. All three must be built from the trusted
@@ -328,8 +492,8 @@ The only verified GCP profile is GKE Standard on Ubuntu/containerd N2 pools with
 upstream gVisor; GKE Sandbox and Autopilot are excluded. The installer installs
 only the release archive bundled in its image at build time, pinned by version and
 SHA-256 in `runner/gvisor.json`; it never downloads at install time, so a new
-Cluster Node needs only its image registry. Keep `execution.gvisor` equal to that
-pin: a version the image does not bundle fails before any host change. The
+Cluster Node needs only its image registry. The installer selects the SHA-256 for x86_64 or aarch64 on each node.
+Keep `execution.gvisor.version` equal to the bundled version because a version the image does not bundle fails before any host change. The
 installer checks the archive SHA-256, validates all archive paths and regular files, writes
 every binary (including `gvisor-bin`), verifies a receipt against installed file
 hashes, registers containerd's version-2 `runsc` runtime, and restarts containerd
@@ -372,15 +536,16 @@ and runtime ClusterRoles and their bindings are named
 The trusted namespace must contain only the guard; never schedule workloads from
 the deployed source there. Kubernetes RBAC cannot constrain exec to
 DaemonSet-generated Pod names by label, so its namespace is the boundary.
-The Runner gets `get`/`list` Pods and `create` `pods/exec` there, execution and
+The Runner gets `get`/`list` Pods and `create` `pods/exec` there, and execution,
+`pods/resize` and
 NetworkPolicy rights in its sandbox namespace, and `get` on its named RuntimeClass.
 It has no rights in the installer namespace, so a compromised Runner cannot exec
 into the installer, which mounts the host root. It cannot read Secrets or patch
 Cluster Nodes. The guard has no API token.
 
 The Runner has one replica, `Recreate` updates, and a ReadWriteOnce journal. It
-requires Kubernetes 1.34 or later, because Execution Pods set pod-level
-`spec.resources`; the chart refuses to render it on older clusters.
+requires Kubernetes 1.37 or later, because Execution Pods resize their pod-level
+requests in place; the chart refuses to render it on older clusters.
 Set `execution.runner.journal.existingClaim` to reuse a retained journal, or
 provide a storage class and size for its kept claim. Use a class with reclaim
 `Retain` on GCP. Supply its bearer token using `execution.runner.existingSecret`
@@ -448,8 +613,11 @@ cleanup requires a settled frozen-session handoff. Operation ACK cannot erase it
 An internal durable terminal harvest stamp replays an interrupted handoff after
 restart, and recovered Python dispatch revokes the old handoff before starting.
 
-Task Pods use one 20 GiB RWO claim per Task Layer and request one core and
-2 GiB of memory. Every Task operation carries its Task and Pod generations.
+Task Pods use one 20 GiB RWO claim per Task Layer and keep a one-core / 2 GiB
+capacity, but their reservation starts at 250m / 512 MiB and follows use: it
+grows above 80 % of the request and shrinks from the 10-minute peak, never
+outside the 100m / 256 MiB floor and the capacity. Every Task operation carries
+its Task and Pod generations.
 The Runner observes Pods every 10 seconds. The server advances the generation
 after 30 seconds without a renewal. A Pod idles after five minutes and resumes
 with its existing claim. An active time-limited Background process or Live preview
@@ -506,7 +674,7 @@ guest/resource limits (without the Runner-only `host_tasks`), stores objects in
 `capabilities.storage.existingClaim` (required), caps the operation and install
 limits at `maximum_seconds`, and names the `<release>-execution-runner:8949`
 endpoint, Execution Pod image, RuntimeClass and sandbox namespace. Server and
-worker read `AIDASH_CORE_RUNNER_TOKEN` from the Runner's own Secret key.
+worker verify the Runner's Cell DNS name and present their Workload Certificates.
 
 The profile keeps guest `processes=128` (16 to 4096, the application capability
 profile's range). The Sentry's own host threads share `pids.max` with the guest
@@ -535,9 +703,6 @@ The Runner requires the guard (`execution.guard.enabled`).
 `execution.paths` configures the runtime root, executable paths and cgroup root.
 The guard state defaults to `/var/lib/aidash-node-guard/<release>`: each guard holds
 an exclusive `watch.lock`, so releases sharing a Cluster Node must not share it.
-Each guard migrates the shared legacy `/var/lib/aidash-node-guard` records: a live
-record moves only after its container validates against this release's namespace,
-while a terminal tombstone is copied without one, preserving termination proof.
 
 The Runner selects the guard on the Execution Pod's recorded Cluster Node and
 uses `kubectl exec -i` with the existing stdin/stdout JSON protocol. Old journals
@@ -562,3 +727,9 @@ of a dedicated CONNECT proxy for the permitted vendor hosts. Enable
 `preview.enabled` to let the Run's requester sign in through Browser Handover.
 The Preview gateway can reach the authentication desktop on
 `preview.handoverPort`. Each person's profile is scoped to the selected harness.
+
+Jobs of one profile run one at a time on its `ReadWriteOncePod` claim, whatever
+`snapshotStrategy` says. ACP sessions live on the profile and nothing stores them
+across Pods yet, so no job runs on a copy (ADR 0252). `snapshotStrategy`,
+`snapshotHarnesses` and `snapshotWaitSeconds` are checked and reported, and take
+effect only once sessions have their own storage.

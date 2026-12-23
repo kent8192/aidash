@@ -1,21 +1,40 @@
 //! Drive-specific passages. The manifest and current authority own visibility.
 use super::repository as db;
-use crate::{Error, Result, apps::identity::repositories::embedding_settings, store::Store};
+use crate::apps::execution::capabilities::services::extraction::StagedText;
+use crate::apps::knowledge::repositories::paid;
+pub(super) mod consent;
+mod staging;
+use crate::{
+	Error, Result,
+	apps::identity::repositories::embedding_settings,
+	database::leased_settlement::{
+		self, AttemptState, CommitOutcome, ReconciliationOutcome, SettlementDeadline,
+		SettlementError,
+	},
+	store::Store,
+};
 use aidash_application::{
 	embedding::{EmbeddingRef, tenant_embedding},
-	ports::EmbeddingProvider,
+	ports::{EmbeddingProvider, semantic::embedding::EmbeddingDispatch},
 	provider_access::MaintenancePurpose,
 	tenancy::{DeploymentScopeReason, TenancyScope},
 };
 use aidash_domain::semantic::{EmbeddingConfig, EmbeddingInput, EmbeddingInputKind};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, IntoValue, LockType, OnConflict, Order, PostgresQueryBuilder, Query,
+	Alias, Expr, ExprTrait, IntoValue, OnConflict, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+pub(super) use staging::retain;
+use std::{
+	collections::{BTreeMap, BTreeSet},
+	sync::{
+		Arc,
+		atomic::{AtomicBool, Ordering},
+	},
+};
 use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
@@ -63,8 +82,17 @@ pub struct Request {
 	pub estimated_micros: Option<i64>,
 }
 
+#[derive(Serialize, JsonSchema)]
+#[schemars(rename = "DriveIndexProgress")]
+pub struct Progress {
+	pub version: i64,
+	pub prepared: i64,
+	pub total: i64,
+}
+
 #[derive(Debug, Deserialize)]
 struct Pending {
+	requester: String,
 	id: Uuid,
 	tenant: String,
 	drive_id: Uuid,
@@ -87,6 +115,7 @@ pub struct FileIndexState {
 pub(super) async fn file_states(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
+	drive: Uuid,
 	files: &[aidash_domain::drive::File],
 ) -> Result<Vec<FileIndexState>> {
 	if files.is_empty() {
@@ -98,28 +127,55 @@ pub(super) async fn file_states(
 	#[derive(Deserialize)]
 	struct Row {
 		digest: String,
+		embedding_key: String,
 		state: String,
 		reason: Option<String>,
 	}
 	let query = db::select("drive_index_files", tenant)
-		.and_where(db::col("embedding_key").eq(Expr::value(&key)))
-		.and_where(db::col("digest").is_in(files.iter().map(|file| file.digest.clone())))
+		.and_where(db::col("digest").is_in(files.iter().map(|file| file.digest.as_str())))
 		.to_owned();
-	let rows: std::collections::BTreeMap<String, Row> = db::rows::<Row>(tx, &query)
+	let rows: BTreeMap<_, _> = db::rows::<Row>(tx, &query)
 		.await?
 		.into_iter()
-		.map(|row| (row.digest.clone(), row))
+		.map(|row| ((row.digest.clone(), row.embedding_key.clone()), row))
 		.collect();
-	Ok(files
-		.iter()
-		.filter_map(|file| {
-			rows.get(&file.digest).map(|row| FileIndexState {
+	let mut query = db::select("drive_entries", tenant);
+	query
+		.and_where(db::col("drive_id").eq(Expr::value(drive)))
+		.and_where(db::col("path").is_in(files.iter().map(|file| file.path.as_str())))
+		.and_where(db::col("indexed").eq(true))
+		.and_where(db::col("removed_in_version").is_null())
+		.and_where(Expr::exists(ready_publication(tenant)));
+	let visible: BTreeSet<_> = db::rows::<db::Entry>(tx, &query)
+		.await?
+		.into_iter()
+		.map(|entry| (entry.file.path, entry.file.added_in_version))
+		.collect();
+	let mut states = Vec::new();
+	for file in files {
+		if visible.contains(&(file.path.clone(), file.added_in_version))
+			&& let Some(row) = rows
+				.get(&(file.digest.clone(), staging::cache_key(&key, file)))
+				.or_else(|| rows.get(&(file.digest.clone(), key.clone())))
+		{
+			states.push(FileIndexState {
 				path: file.path.clone(),
 				state: row.state.clone(),
 				reason: row.reason.clone(),
-			})
-		})
-		.collect())
+			});
+		}
+	}
+	// Runner waits belong to the exact publication, never to another
+	// request for the same bytes. Only include already visible paths.
+	let requests = db::select("drive_index_requests", tenant)
+		.and_where(db::col("drive_id").eq(Expr::value(drive)))
+		.and_where(db::col("state").is_in(["pending", "confirmed"]))
+		.and_where(db::col("version").is_in(files.iter().map(|file| file.added_in_version)))
+		.to_owned();
+	for request in db::rows::<Pending>(tx, &requests).await? {
+		states.extend(staging::waits(tx, &request, &key, files).await?);
+	}
+	Ok(states)
 }
 
 pub(super) async fn confirmations(
@@ -176,15 +232,22 @@ pub(super) async fn tick(store: &Store) -> Result<()> {
 			db::rows::<Pending>(tx, &queue).await
 		})
 		.await?;
-	for request in requests {
-		if let Err(error) = process(store, &request).await {
-			tracing::warn!(request = %request.id, %error, "Drive indexing will retry");
-			let deferred = defer(store, &request).await;
-			if let Err(error) = deferred {
-				tracing::warn!(request = %request.id, %error, "Drive indexing retry not recorded");
-			}
+	// Let a second request make progress during a slow provider call on its
+	// own isolated task so concurrent items never share an OutsideTx root.
+	let _ = crate::database::provider_io::map_isolated_roots(requests, 2, |request| {
+		let store = store.clone();
+		move |outside| {
+			Box::pin(async move {
+				if let Err(error) = process(&store, outside, &request).await {
+					tracing::warn!(request = %request.id, %error, "Drive indexing will retry");
+					if let Err(error) = defer(&store, &request).await {
+						tracing::warn!(request = %request.id, %error, "Drive indexing retry not recorded");
+					}
+				}
+			})
 		}
-	}
+	})
+	.await;
 	rebuild_pending(store).await
 }
 
@@ -193,6 +256,9 @@ async fn defer(store: &Store, request: &Pending) -> Result<()> {
 	store
 		.pool
 		.atomic(&scope, async |tx| {
+			if !lock_request_in(tx, request).await? || staging::owned(tx, request).await? {
+				return Ok(());
+			}
 			db::defer(
 				tx,
 				"drive_index_requests",
@@ -206,129 +272,547 @@ async fn defer(store: &Store, request: &Pending) -> Result<()> {
 }
 
 /// Lock the request and the Tenant's active embedding generation for one
-/// step. `None` when another worker settled the request meanwhile.
-async fn lock_request(
+/// scoped step. Returns `None` when another worker settled the request
+/// meanwhile.
+async fn with_request_lock<T>(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	pending: &Pending,
-) -> Result<Option<crate::database::native::Transaction>> {
+	// Not `&mut dyn TransactionExecutor`: a closure over that higher-ranked
+	// trait object cannot be shown `Send`.
+	work: impl for<'t> AsyncFnOnce(&'t mut crate::database::native::Transaction) -> Result<T>,
+) -> Result<Option<T>> {
 	let tenant = &pending.tenant;
 	let scope = TenancyScope::tenant(tenant)?;
-	let mut tx = store.pool.begin(&scope).await?;
+	store
+		.pool
+		.scoped_with(outside, &scope, async |tx| {
+			if lock_request_in(tx.as_mut(), pending).await? {
+				work(tx).await.map(Some)
+			} else {
+				Ok(None)
+			}
+		})
+		.await
+}
+
+async fn lock_request_in(tx: &mut dyn TransactionExecutor, pending: &Pending) -> Result<bool> {
+	lock_request_in_inner(tx, None, "drive_index_request", pending).await
+}
+
+async fn lock_request_in_with_deadline(
+	tx: &mut dyn TransactionExecutor,
+	deadline: &SettlementDeadline,
+	stage: &'static str,
+	pending: &Pending,
+) -> Result<bool> {
+	lock_request_in_inner(tx, Some(deadline), stage, pending).await
+}
+
+async fn lock_request_in_inner(
+	tx: &mut dyn TransactionExecutor,
+	deadline: Option<&SettlementDeadline>,
+	stage: &'static str,
+	pending: &Pending,
+) -> Result<bool> {
+	let tenant = &pending.tenant;
 	// Serialize the active generation with Tenant embedding promotion.
 	let tenant_fence = Query::select()
 		.expr(Expr::value(1_i32))
 		.from(Alias::new("tenants"))
 		.and_where(db::col("name").eq(Expr::value(tenant)))
-		.lock(LockType::Share)
 		.to_owned();
-	let (sql, values) = tenant_fence.build(PostgresQueryBuilder);
-	tx.as_mut()
-		.fetch_optional(&sql, reinhardt::db::orm::execution::convert_values(values))
-		.await?;
+	let tenant_guard = match deadline {
+		Some(deadline) => Some(deadline.begin_lock(stage, &mut *tx).await?),
+		None => None,
+	};
+	let tenant_held = crate::database::lock_order::query_optional(
+		&mut *tx,
+		crate::database::lock_order::LockResource::Tenants,
+		vec![crate::database::lock_order::LockKey::Text(
+			tenant.to_owned(),
+		)],
+		crate::database::lock_order::LockMode::Share,
+		None,
+		tenant_fence,
+		None,
+	)
+	.await;
+	match tenant_guard {
+		Some(guard) => {
+			guard.settle(&mut *tx, tenant_held).await?;
+		}
+		None => {
+			tenant_held?;
+		}
+	}
 	let request = db::select("drive_index_requests", tenant)
 		.and_where(db::col("id").eq(Expr::value(pending.id)))
-		.and_where(db::col("state").eq(Expr::value(&pending.state)))
-		.lock(LockType::Update)
-		.to_owned();
-	if db::rows::<Pending>(tx.as_mut(), &request).await?.is_empty() {
-		return Ok(None);
-	}
-	Ok(Some(tx))
-}
-
-async fn process(store: &Store, pending: &Pending) -> Result<()> {
-	let tenant = &pending.tenant;
-	// First find what this version adds that has no passages yet. Documents are
-	// then extracted on the Runner with no transaction open, since a book can
-	// take minutes (#1168 decision 7); the second step embeds them.
-	let Some(mut tx) = lock_request(store, pending).await? else {
-		return Ok(());
-	};
-	let (key, embedding) = config(tx.as_mut(), tenant).await?;
-	let query = db::select("drive_entries", tenant)
+		.and_where(db::col("version").eq(pending.version))
 		.and_where(db::col("drive_id").eq(Expr::value(pending.drive_id)))
-		.and_where(db::col("added_in_version").eq(Expr::value(pending.version)))
-		.and_where(db::col("indexed").eq(true))
-		.and_where(db::col("removed_in_version").is_null())
+		.and_where(db::col("requester").eq(Expr::value(&pending.requester)))
+		.and_where(db::col("state").eq(Expr::value(&pending.state)))
 		.to_owned();
-	let entries = db::rows::<db::Entry>(tx.as_mut(), &query).await?;
-	let mut missing = Vec::new();
-	let mut seen = BTreeSet::new();
-	for entry in entries {
-		if !seen.insert(entry.file.digest.clone()) {
-			continue;
-		}
-		if passages(tx.as_mut(), tenant, &entry.file.digest, &key)
-			.await?
-			.is_empty()
-		{
-			missing.push(entry);
-		}
-	}
-	tx.commit().await?;
-	let prepared = prepare_all(store, tenant, &key, missing, &embedding).await?;
-	let result = index_prepared(store, pending, &key, &embedding, &prepared).await;
-	release_all(store, tenant, &prepared).await;
-	result
+	let request_guard = match deadline {
+		Some(deadline) => Some(deadline.begin_lock(stage, &mut *tx).await?),
+		None => None,
+	};
+	let request_held = crate::database::lock_order::query_optional(
+		&mut *tx,
+		crate::database::lock_order::LockResource::DriveIndexRequests,
+		vec![crate::database::lock_order::LockKey::Uuid(pending.id)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		request,
+		None,
+	)
+	.await;
+	let row = match request_guard {
+		Some(guard) => guard.settle(&mut *tx, request_held).await?,
+		None => request_held?,
+	};
+	Ok(row.is_some())
 }
 
-/// Embed what [`prepare_all`] found, unless the estimate asks the requester to
-/// confirm first. Text is streamed in parts twice: once to estimate, once to
-/// embed, so no text is held whole.
-async fn index_prepared(
+async fn process(
 	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
 	pending: &Pending,
-	key: &str,
-	embedding: &EmbeddingConfig,
-	prepared: &[Prepared],
 ) -> Result<()> {
-	let tenant = &pending.tenant;
-	// Apply the built-in memory rate to what the provider will actually see.
-	// Compressed documents can yield far more input tokens than their blob size.
-	let estimate = if pending.state == "pending" {
-		estimate_indexing(store, tenant, prepared).await?
-	} else {
-		0
-	};
-	let Some(mut tx) = lock_request(store, pending).await? else {
+	let Some(held) = consent::with_requester(outside, store, pending, async |access, _node| {
+		paid::blocked(
+			access.tx.as_mut(),
+			&pending.tenant,
+			paid::Build::Drive(pending.id),
+		)
+		.await
+	})
+	.await?
+	else {
 		return Ok(());
 	};
-	if estimate > CONFIRM_MICROS {
-		db::update(
-			tx.as_mut(),
-			"drive_index_requests",
+	if held {
+		// Check authority periodically even while held, without taking a queue
+		// slot from independent requests or preparing any document.
+		with_request_lock(outside, store, pending, async |tx| {
+			if paid::blocked(tx.as_mut(), &pending.tenant, paid::Build::Drive(pending.id)).await? {
+				db::update(
+					tx.as_mut(),
+					"drive_index_requests",
+					&pending.tenant,
+					pending.id,
+					[(
+						"retry_at",
+						Expr::value(chrono::Utc::now() + chrono::Duration::seconds(30)).into(),
+					)],
+				)
+				.await?;
+			}
+			Ok(())
+		})
+		.await?;
+		return Ok(());
+	}
+	let tenant = &pending.tenant;
+	let claimed = with_request_lock(outside, store, pending, async |tx| {
+		let work = IndexWork::Personal(pending);
+		if paid::blocked(tx.as_mut(), tenant, work.build()).await? {
+			return Ok(None);
+		}
+		let settings = embedding_settings::read(tx.as_mut(), tenant).await?;
+		let (key, embedding) = config_for_reference(tx.as_mut(), tenant, &settings.active).await?;
+		let plan = staging::claim(tx.as_mut(), tenant, work, key, settings.revision).await?;
+		Ok(plan.map(|plan| (embedding, plan)))
+	})
+	.await?
+	.flatten();
+	if let Some((embedding, plan)) = claimed {
+		run_plan(
+			store,
+			outside,
 			tenant,
-			pending.id,
-			[
-				("state", Expr::value("awaiting_confirmation").into()),
-				(
-					"estimated_micros",
-					Expr::value(i64::try_from(estimate).unwrap_or(i64::MAX)).into(),
-				),
-			],
+			IndexWork::Personal(pending),
+			&embedding,
+			plan,
 		)
 		.await?;
-		tx.commit().await?;
-		return Ok(());
 	}
-	populate(store, tx.as_mut(), tenant, key, embedding, prepared).await?;
-	db::update(
-		tx.as_mut(),
-		"drive_index_requests",
-		tenant,
-		pending.id,
-		[
-			("state", Expr::value("ready").into()),
-			("attempts", Expr::value(0_i64).into()),
-			("retry_at", Expr::cust("NULL").into()),
-		],
-	)
-	.await?;
-	tx.commit().await?;
 	Ok(())
 }
 
-async fn estimate_indexing(store: &Store, tenant: &str, prepared: &[Prepared]) -> Result<u64> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PostPlanRelease {
+	ReleaseClean,
+	ReconcileNeverDispatched,
+	RetainPaidPartial { state: AttemptState },
+	ReleasePreservingPaidLedger,
+}
+
+fn is_commit_failure(error: &Error) -> bool {
+	error.is_database()
+		|| !matches!(
+			leased_settlement::classify_commit_outcome(error),
+			CommitOutcome::Failed
+		)
+}
+
+fn classify_post_plan_release(
+	result: &Result<()>,
+	dispatched: bool,
+	has_durable_paid_work: bool,
+) -> PostPlanRelease {
+	match result {
+		Ok(()) => PostPlanRelease::ReleaseClean,
+		Err(error) if is_commit_failure(error) && (dispatched || has_durable_paid_work) => {
+			let state = match leased_settlement::classify_commit_outcome(error) {
+				CommitOutcome::UnknownLostReply | CommitOutcome::RollbackUnconfirmed => {
+					AttemptState::DispatchedOutcomeUnknown
+				}
+				CommitOutcome::ConfirmedRollback | CommitOutcome::Failed => {
+					AttemptState::ResponseObtainedReceiptPending
+				}
+			};
+			PostPlanRelease::RetainPaidPartial { state }
+		}
+		Err(_) if !dispatched && !has_durable_paid_work => {
+			PostPlanRelease::ReconcileNeverDispatched
+		}
+		Err(_) => PostPlanRelease::ReleasePreservingPaidLedger,
+	}
+}
+
+async fn has_durable_paid_work_fail_closed(
+	store: &Store,
+	tenant: &str,
+	claim: &staging::Claim,
+	work_build: paid::Build,
+) -> bool {
+	let Ok(scope) = TenancyScope::tenant(tenant) else {
+		return true;
+	};
+	let build_id = claim.id;
+	match leased_settlement::retry_settlement(
+		"drive_index_check_paid",
+		staging::SETTLE_POLICY,
+		|_deadline| {
+			let scope = scope.clone();
+			async move {
+				store
+					.pool
+					.atomic(&scope, async |tx| {
+						staging::has_paid_or_partial_work(tx, tenant, build_id, work_build).await
+					})
+					.await
+			}
+		},
+	)
+	.await
+	{
+		Ok(has_paid) => has_paid,
+		Err(error) => {
+			// Fail closed: never release a lease if the paid/partial ledger
+			// could not be verified.
+			tracing::warn!(
+				build = %build_id,
+				%error,
+				"could not verify Drive index paid ledger; retaining lease"
+			);
+			true
+		}
+	}
+}
+
+fn report_unexecuted_release(claim: &staging::Claim, outcome: &Result<ReconciliationOutcome>) {
+	match outcome {
+		Ok(
+			ReconciliationOutcome::Released { .. } | ReconciliationOutcome::AlreadyReleased { .. },
+		) => {}
+		Ok(outcome) => {
+			tracing::warn!(
+				build = %claim.id,
+				?outcome,
+				"Drive index unexecuted lease release retained or deferred"
+			);
+		}
+		Err(error) => {
+			tracing::warn!(
+				build = %claim.id,
+				%error,
+				"Drive index unexecuted lease release failed"
+			);
+		}
+	}
+}
+
+async fn run_plan(
+	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
+	tenant: &str,
+	work: IndexWork<'_>,
+	embedding: &EmbeddingConfig,
+	plan: staging::Plan,
+) -> Result<()> {
+	let staging::Plan { claim, missing } = plan;
+	// A book can spend minutes on a Runner. Renew independently without
+	// holding a transaction open or cancelling a provider already in flight.
+	let dispatched = Arc::new(AtomicBool::new(false));
+	let renewal_store = store.clone();
+	let renewal_tenant = tenant.to_owned();
+	let renewal_claim = claim.clone();
+	let mut renewal = aidash_application::TaskGroup::<()>::new();
+	renewal.spawn(outside, async move {
+		loop {
+			tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+			if let Err(error) = renewal_claim.renew(&renewal_store, &renewal_tenant).await {
+				tracing::warn!(%error, "Drive index lease renewal failed");
+			}
+		}
+	});
+	let result = async {
+		let prepared = prepare_all(store, outside, tenant, &claim, missing, embedding).await?;
+		if let IndexWork::Personal(request) = work
+			&& !confirmed(store, outside, request, &claim, &prepared).await?
+		{
+			return Ok(());
+		}
+		populate(
+			store,
+			outside,
+			tenant,
+			&claim,
+			embedding,
+			&prepared,
+			work,
+			&dispatched,
+		)
+		.await?;
+		if let IndexWork::Personal(request) = work {
+			publish(store, outside, request, &claim).await?;
+		}
+		Ok(())
+	}
+	.await;
+	// The release writes the row a renewal may still hold.
+	renewal.abort_and_join().await;
+	let dispatched = dispatched.load(Ordering::Acquire);
+	let has_durable_paid_work = match &result {
+		Ok(()) => false,
+		Err(_) if !dispatched => {
+			has_durable_paid_work_fail_closed(store, tenant, &claim, work.build()).await
+		}
+		Err(_) => false,
+	};
+	match classify_post_plan_release(&result, dispatched, has_durable_paid_work) {
+		PostPlanRelease::ReleaseClean | PostPlanRelease::ReleasePreservingPaidLedger => {
+			let released = claim.release(store, tenant).await;
+			result.and(released)
+		}
+
+		PostPlanRelease::ReconcileNeverDispatched => {
+			let build = work.build();
+			let state = AttemptState::ReservedNeverDispatched;
+			let outcome = claim.reconcile_release(store, tenant, build, state).await;
+			if matches!(
+				outcome,
+				Ok(ReconciliationOutcome::DeferredForNextSweep { .. })
+			) {
+				// A busy build row must not keep this worker from other builds.
+				let (store, tenant, claim) = (store.clone(), tenant.to_owned(), claim.clone());
+				tokio::spawn(async move {
+					let outcome =
+						leased_settlement::reconcile_until_expiry(staging::LEASE_TIME, || {
+							claim.reconcile_release(&store, &tenant, build, state)
+						})
+						.await;
+					report_unexecuted_release(&claim, &outcome);
+				});
+			} else {
+				report_unexecuted_release(&claim, &outcome);
+			}
+			result
+		}
+		PostPlanRelease::RetainPaidPartial { state } => {
+			let outcome = claim
+				.reconcile_release(store, tenant, work.build(), state)
+				.await;
+			tracing::warn!(
+				build = %claim.id,
+				state = state.as_str(),
+				reconciliation = ?outcome,
+				"retaining Drive index lease after staging/publication commit failure with paid/partial ledger"
+			);
+			result
+		}
+	}
+}
+
+async fn current_with_deadline(
+	tx: &mut dyn TransactionExecutor,
+	deadline: &SettlementDeadline,
+	stage: &'static str,
+	request: &Pending,
+	claim: &staging::Claim,
+) -> Result<bool> {
+	let tenant = &request.tenant;
+	if !lock_request_in_with_deadline(tx, deadline, stage, request).await? {
+		return Ok(false);
+	}
+	let settings = embedding_settings::read(tx, tenant).await?;
+	Ok(settings.revision == claim.revision
+		&& embedding_key(&settings.active) == claim.target
+		&& !paid::blocked(tx, tenant, paid::Build::Drive(request.id)).await?)
+}
+
+/// Stream the actual extracted inputs for the estimate outside the lock.
+async fn confirmed(
+	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
+	request: &Pending,
+	claim: &staging::Claim,
+	prepared: &[Prepared],
+) -> Result<bool> {
+	let tenant = &request.tenant;
+	let estimate = if request.state == "pending" {
+		estimate_indexing(store, outside, tenant, prepared).await?
+	} else {
+		0
+	};
+	let scope = TenancyScope::tenant(tenant)?;
+	leased_settlement::retry_settlement("drive_index_confirm", staging::SETTLE_POLICY, |deadline| {
+		let scope = scope.clone();
+		async move {
+			store
+				.pool
+				.atomic(&scope, async |tx| {
+					if !current_with_deadline(tx, &deadline, "drive_index_confirm", request, claim)
+						.await?
+					{
+						return Ok(false);
+					}
+					claim
+						.lock_with_deadline(tx, &deadline, "drive_index_confirm", tenant)
+						.await?;
+					if estimate <= CONFIRM_MICROS {
+						return Ok(true);
+					}
+					db::update(
+						tx,
+						"drive_index_requests",
+						tenant,
+						request.id,
+						[
+							("state", Expr::value("awaiting_confirmation").into()),
+							(
+								"estimated_micros",
+								Expr::value(i64::try_from(estimate).unwrap_or(i64::MAX)).into(),
+							),
+						],
+					)
+					.await?;
+					Ok(false)
+				})
+				.await
+		}
+	})
+	.await
+	.map_err(SettlementError::into_error)
+}
+
+// Producer checks can reach peers. Only take business locks after they
+// finish, then verify that the checked Node still owns the same Drive.
+async fn lock_drive(tx: &mut dyn TransactionExecutor, request: &Pending, node: &str) -> Result<()> {
+	lock_drive_inner(tx, None, request, node).await
+}
+
+async fn lock_drive_with_deadline(
+	tx: &mut dyn TransactionExecutor,
+	deadline: &SettlementDeadline,
+	request: &Pending,
+	node: &str,
+) -> Result<()> {
+	lock_drive_inner(tx, Some(deadline), request, node).await
+}
+
+async fn lock_drive_inner(
+	tx: &mut dyn TransactionExecutor,
+	deadline: Option<&SettlementDeadline>,
+	request: &Pending,
+	node: &str,
+) -> Result<()> {
+	let tenant = &request.tenant;
+	let drive = db::select("drives", tenant)
+		.and_where(db::col("id").eq(Expr::value(request.drive_id)))
+		.and_where(db::col("node").eq(Expr::value(node)))
+		.to_owned();
+	let guard = match deadline {
+		Some(deadline) => Some(deadline.begin_lock("drive_index_publish", &mut *tx).await?),
+		None => None,
+	};
+	let held = crate::database::lock_order::query_optional(
+		&mut *tx,
+		crate::database::lock_order::LockResource::Drives,
+		vec![crate::database::lock_order::LockKey::Uuid(request.drive_id)],
+		crate::database::lock_order::LockMode::Share,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		drive,
+		None,
+	)
+	.await;
+	let row = match guard {
+		Some(guard) => guard.settle(&mut *tx, held).await?,
+		None => held?,
+	};
+	if row.is_none() {
+		return Err(Error::Conflict("Drive moved during indexing".into()));
+	}
+	Ok(())
+}
+
+async fn publish(
+	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
+	request: &Pending,
+	claim: &staging::Claim,
+) -> Result<()> {
+	// Checking the requester can reach another Node. Its time does not count
+	// against the short budget of the database work that follows.
+	leased_settlement::settle_prepared!("drive_index_publish", staging::SETTLE_POLICY, |clock| {
+		consent::with_requester(outside, store, request, async |access, node| {
+			let deadline = clock.start();
+			let tenant = &request.tenant;
+			let tx = access.tx.as_mut();
+			if !current_with_deadline(tx, &deadline, "drive_index_publish", request, claim).await? {
+				return Ok(());
+			}
+			if claim.owner.node.as_ref() != Some(&node) {
+				return Err(Error::Conflict("Drive moved before publication".into()));
+			}
+			lock_drive_with_deadline(tx, &deadline, request, &node).await?;
+			staging::publish_with_deadline(tx, &deadline, request, claim).await?;
+			db::update(
+				tx,
+				"drive_index_requests",
+				tenant,
+				request.id,
+				[
+					("state", Expr::value("ready").into()),
+					("attempts", Expr::value(0_i64).into()),
+					("retry_at", Expr::null().into()),
+				],
+			)
+			.await
+		})
+	})
+	.map(|_published| ())
+	.map_err(SettlementError::into_error)
+}
+
+async fn estimate_indexing(
+	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
+	tenant: &str,
+	prepared: &[Prepared],
+) -> Result<u64> {
 	let mut tokens = 0_u64;
 	for item in prepared {
 		match &item.body {
@@ -341,7 +825,7 @@ async fn estimate_indexing(store: &Store, tenant: &str, prepared: &[Prepared]) -
 			}
 			Body::Text(source) => {
 				let mut counter = Passages::counting();
-				stream(store, tenant, source, &mut counter).await?;
+				stream(store, outside, tenant, source, &mut counter).await?;
 				tokens = tokens.saturating_add(counter.tokens);
 			}
 			Body::Skip(_) => {}
@@ -354,13 +838,31 @@ async fn estimate_indexing(store: &Store, tenant: &str, prepared: &[Prepared]) -
 	Ok(rate.charge(tokens, 0)?)
 }
 
+#[derive(Clone, Copy)]
+enum IndexWork<'a> {
+	Personal(&'a Pending),
+	Switch(i64),
+}
+
+impl IndexWork<'_> {
+	fn build(self) -> paid::Build {
+		match self {
+			Self::Personal(request) => paid::Build::Drive(request.id),
+			Self::Switch(revision) => paid::Build::Switch(revision),
+		}
+	}
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn populate(
 	store: &Store,
-	tx: &mut dyn TransactionExecutor,
+	outside: &mut aidash_application::OutsideTx,
 	tenant: &str,
-	key: &str,
+	claim: &staging::Claim,
 	embedding: &EmbeddingConfig,
 	prepared: &[Prepared],
+	work: IndexWork<'_>,
+	dispatched: &Arc<AtomicBool>,
 ) -> Result<()> {
 	let transport = crate::bootstrap::admitted_semantic_transport(
 		store,
@@ -370,208 +872,192 @@ async fn populate(
 	);
 	for item in prepared {
 		let file = &item.entry.file;
+		let mut operation = Embedding {
+			store,
+			work,
+			transport: &transport,
+			config: embedding,
+			tenant,
+			entry: &item.entry,
+			input: item.input,
+			claim,
+			dispatched,
+		};
+		let mut parts = staging::Parts::default();
 		match &item.body {
-			Body::Skip(reason) => {
-				record(tx, tenant, &file.digest, key, 0, None, vec![]).await?;
-				record_state(tx, tenant, &file.digest, key, "not_indexed", Some(reason)).await?;
-			}
+			Body::Skip(reason) => parts.finish(&operation, Some(reason)).await?,
 			Body::Image(bytes) => {
 				let input = EmbeddingInput::Image {
 					media_type: &file.media_type,
 					bytes,
 				};
-				let vector = transport.embed(embedding, input).await?.vector;
-				record(tx, tenant, &file.digest, key, 0, None, vector).await?;
-				record_state(tx, tenant, &file.digest, key, "indexed", None).await?;
+				let vector = operation.vector(outside, 0, &file.digest, input).await?;
+				parts.push(&operation, None, vector).await?;
+				parts.finish(&operation, None).await?;
 			}
 			Body::Text(source) => {
 				let mut embedder = Passages {
-					embedding: Some(Embedding {
-						tx: &mut *tx,
-						transport: &transport,
-						config: embedding,
-						tenant,
-						digest: &file.digest,
-						key,
-					}),
+					embedding: Some(operation),
 					..Passages::counting()
 				};
-				stream(store, tenant, source, &mut embedder).await?;
-				if embedder.ordinal == 0 {
-					record(tx, tenant, &file.digest, key, 0, None, vec![]).await?;
+				stream(store, outside, tenant, source, &mut embedder).await?;
+				if let Some(op) = embedder.embedding {
+					embedder.parts.finish(&op, None).await?;
 				}
-				record_state(tx, tenant, &file.digest, key, "indexed", None).await?;
 			}
 		}
 	}
 	Ok(())
 }
 
-/// Record why a Drive file's content is or is not indexed under `key`; the
-/// Drive shows it on the file (#1168).
-async fn record_state(
-	tx: &mut dyn TransactionExecutor,
-	tenant: &str,
-	digest: &str,
-	key: &str,
-	state: &str,
-	reason: Option<&str>,
-) -> Result<()> {
-	let (sql, values) = Query::insert()
-		.into_table(Alias::new("drive_index_files"))
-		.columns(["id", "tenant", "digest", "embedding_key", "state", "reason"].map(Alias::new))
-		.values_panic::<_, reinhardt::query::Value>([
-			Uuid::new_v4().into(),
-			tenant.into(),
-			digest.into(),
-			key.into(),
-			state.into(),
-			reason.map(str::to_owned).into_value(),
-		])
-		.on_conflict(
-			OnConflict::columns(["tenant", "digest", "embedding_key"].map(Alias::new))
-				.update_columns(["state", "reason"].map(Alias::new))
-				.to_owned(),
-		)
-		.build(PostgresQueryBuilder);
-	tx.execute(&sql, reinhardt::db::orm::execution::convert_values(values))
-		.await?;
-	Ok(())
-}
-
-/// Record `state` for each of `entries` in its own transaction.
-async fn record_states(
-	store: &Store,
-	tenant: &str,
-	key: &str,
-	entries: &[&db::Entry],
-	state: &str,
-	reason: &str,
-) -> Result<()> {
-	let scope = TenancyScope::tenant(tenant)?;
-	let mut tx = store.pool.begin(&scope).await?;
-	for entry in entries {
-		record_state(
-			tx.as_mut(),
-			tenant,
-			&entry.file.digest,
-			key,
-			state,
-			Some(reason),
-		)
-		.await?;
-	}
-	tx.commit().await?;
-	Ok(())
-}
-
-fn entries_for_pending(tenant: &str, key: &str, limit: u64) -> reinhardt::query::SelectStatement {
+fn ready_publication(tenant: &str) -> reinhardt::query::SelectStatement {
 	let entry = |name: &str| Expr::col((Alias::new("drive_entries"), Alias::new(name)));
-	let ready = Query::select()
+	Query::select()
 		.expr(Expr::value(1_i32))
 		.from(Alias::new("drive_index_requests"))
 		.and_where(db::col("tenant").eq(Expr::value(tenant)))
 		.and_where(db::col("drive_id").eq(entry("drive_id")))
 		.and_where(db::col("version").eq(entry("added_in_version")))
 		.and_where(db::col("state").eq(Expr::value("ready")))
-		.to_owned();
-	let exists = Query::select()
-		.expr(Expr::value(1_i32))
-		.from(Alias::new("drive_passages"))
-		.and_where(db::col("tenant").eq(Expr::value(tenant)))
-		.and_where(db::col("digest").eq(entry("digest")))
-		.and_where(db::col("embedding_key").eq(Expr::value(key)))
-		.to_owned();
-	db::select("drive_entries", tenant)
-		.and_where(db::col("removed_in_version").is_null())
-		.and_where(db::col("indexed").eq(true))
-		.and_where(Expr::exists(ready))
-		.and_where(Expr::not_exists(exists))
-		.distinct_on([Alias::new("digest")])
-		.order_by(Alias::new("digest"), Order::Asc)
-		.limit(limit)
 		.to_owned()
 }
 
-/// Whether ready Drive publications have been indexed with the pending Tenant model.
+/// A read-only preflight. Activation must repeat it under the Tenant fence.
 pub(crate) async fn reembedding_ready(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	pending: &EmbeddingRef,
 ) -> Result<bool> {
-	Ok(
-		db::rows::<db::Entry>(tx, &entries_for_pending(tenant, &embedding_key(pending), 1))
-			.await?
-			.is_empty(),
-	)
+	let revision = embedding_settings::read(tx, tenant).await?.revision;
+	staging::switch(tx, tenant, pending, revision, false).await
+}
+
+/// Called inside the same transaction as the Thread and settings switch,
+/// after locking the Tenant. A false result requires the caller to yield.
+pub(crate) async fn publish_reembedding(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	pending: &EmbeddingRef,
+	revision: i64,
+) -> Result<bool> {
+	staging::switch(tx, tenant, pending, revision, true).await
 }
 
 async fn rebuild_pending(store: &Store) -> Result<()> {
 	#[derive(Deserialize)]
 	struct Generation {
+		revision: i64,
 		tenant: String,
 		pending: EmbeddingRef,
 	}
-	let mut tx = store.pool.begin(&MAINTENANCE).await?;
 	let query = Query::select()
-		.columns(["tenant", "pending"].map(Alias::new))
+		.columns(["tenant", "pending", "revision"].map(Alias::new))
 		.from(Alias::new("tenant_embedding_settings"))
 		.and_where(db::col("pending").is_not_null())
 		.to_owned();
-	let generations = db::rows::<Generation>(tx.as_mut(), &query).await?;
-	tx.commit().await?;
-	for generation in generations {
-		let result = rebuild_generation(store, &generation.tenant, &generation.pending).await;
-		if let Err(error) = result {
-			tracing::warn!(tenant = %generation.tenant, %error, "Drive re-embedding will retry");
+	let generations = crate::database::provider_io::run_owner(
+		crate::database::provider_io::run_root(async |outside| {
+			store
+				.pool
+				.scoped_with(outside, &MAINTENANCE, async |tx| {
+					db::rows::<Generation>(tx.as_mut(), &query).await
+				})
+				.await
+		}),
+	)
+	.await?;
+	let _ = crate::database::provider_io::map_isolated_roots(generations, 2, |generation| {
+		let store = store.clone();
+		move |outside| {
+			Box::pin(async move {
+				if let Err(error) = rebuild_generation(
+					&store,
+					outside,
+					&generation.tenant,
+					&generation.pending,
+					generation.revision,
+				)
+				.await
+				{
+					tracing::warn!(tenant = %generation.tenant, %error, "Drive re-embedding will retry");
+				}
+			})
 		}
-	}
+	})
+	.await;
 	Ok(())
 }
 
-/// The Tenant's settings row, locked, while `reference` is still the pending
-/// generation; `None` once another generation replaced it.
-async fn lock_pending(
+/// Run `work` while the Tenant's settings row is locked and `reference` is
+/// still the pending generation; returns `None` once another generation
+/// replaced it.
+async fn with_pending_lock<T>(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	tenant: &str,
 	reference: &EmbeddingRef,
-) -> Result<Option<crate::database::native::Transaction>> {
-	let mut tx = store.pool.begin(&TenancyScope::tenant(tenant)?).await?;
-	let settings = db::select("tenant_embedding_settings", tenant)
-		.lock(LockType::Update)
-		.to_owned();
-	#[derive(Deserialize)]
-	struct PendingSetting {
-		pending: Option<EmbeddingRef>,
-	}
-	let current = db::rows::<PendingSetting>(tx.as_mut(), &settings)
-		.await?
-		.pop()
-		.and_then(|row| row.pending);
-	Ok((current.as_ref() == Some(reference)).then_some(tx))
+	revision: i64,
+	work: impl for<'t> AsyncFnOnce(&'t mut crate::database::native::Transaction) -> Result<T>,
+) -> Result<Option<T>> {
+	store
+		.pool
+		.scoped_with(outside, &TenancyScope::tenant(tenant)?, async |tx| {
+			embedding_settings::lock_tenant(
+				tx.as_mut(),
+				tenant,
+				crate::database::lock_order::LockMode::KeyShare,
+			)
+			.await?;
+			let settings = db::select("tenant_embedding_settings", tenant)
+				.and_where(db::col("revision").eq(revision))
+				.to_owned();
+			#[derive(Deserialize)]
+			struct PendingSetting {
+				pending: Option<EmbeddingRef>,
+			}
+			let current =
+				crate::database::lock_order::queries::query_optional_model::<PendingSetting>(
+					tx.as_mut(),
+					crate::database::lock_order::LockResource::TenantEmbeddingSettings,
+					vec![crate::database::lock_order::LockKey::Text(
+						tenant.to_owned(),
+					)],
+					crate::database::lock_order::LockMode::Update,
+					None,
+					settings,
+				)
+				.await?
+				.and_then(|row| row.pending);
+			if current.as_ref() != Some(reference)
+				|| paid::blocked(tx.as_mut(), tenant, paid::Build::Switch(revision)).await?
+			{
+				return Ok(None);
+			}
+			work(tx).await.map(Some)
+		})
+		.await
 }
 
-async fn rebuild_generation(store: &Store, tenant: &str, reference: &EmbeddingRef) -> Result<()> {
-	let Some(mut tx) = lock_pending(store, tenant, reference).await? else {
-		return Ok(());
-	};
-	let (key, embedding) = config_for_reference(tx.as_mut(), tenant, reference).await?;
-	let missing =
-		db::rows::<db::Entry>(tx.as_mut(), &entries_for_pending(tenant, &key, 16)).await?;
-	tx.commit().await?;
-	// Documents are extracted on the Runner with no transaction open (#1168).
-	let prepared = prepare_all(store, tenant, &key, missing, &embedding).await?;
-	let result = async {
-		let Some(mut tx) = lock_pending(store, tenant, reference).await? else {
-			return Ok(());
-		};
-		populate(store, tx.as_mut(), tenant, &key, &embedding, &prepared).await?;
-		tx.commit().await?;
-		Ok(())
+async fn rebuild_generation(
+	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
+	tenant: &str,
+	reference: &EmbeddingRef,
+	revision: i64,
+) -> Result<()> {
+	let work = IndexWork::Switch(revision);
+	let claimed = with_pending_lock(outside, store, tenant, reference, revision, async |tx| {
+		let (key, embedding) = config_for_reference(tx.as_mut(), tenant, reference).await?;
+		let plan = staging::claim(tx.as_mut(), tenant, work, key, revision).await?;
+		Ok(plan.map(|plan| (embedding, plan)))
+	})
+	.await?
+	.flatten();
+	if let Some((embedding, mut plan)) = claimed {
+		plan.missing.truncate(16);
+		run_plan(store, outside, tenant, work, &embedding, plan).await?;
 	}
-	.await;
-	release_all(store, tenant, &prepared).await;
-	result
+	Ok(())
 }
 
 #[derive(Deserialize)]
@@ -608,27 +1094,177 @@ enum Body {
 enum TextSource {
 	/// A Drive text file in the Tenant's blob store.
 	Blob { digest: String, size: u64 },
-	/// A document's extracted text, held on the Runner until released.
-	Held(Box<aidash_application::capabilities::extraction::Held>),
+	/// Verified text downloaded before the indexing transaction.
+	// Boxed: the staged buffer is much larger than a Blob reference.
+	Staged(Box<tokio::sync::Mutex<StagedText>>),
 }
 
 struct Prepared {
+	input: Uuid,
 	entry: db::Entry,
 	body: Body,
 }
 
 struct Embedding<'a> {
-	tx: &'a mut dyn TransactionExecutor,
+	store: &'a Store,
+	work: IndexWork<'a>,
+	claim: &'a staging::Claim,
+	input: Uuid,
 	transport: &'a crate::apps::knowledge::repositories::postgres_vector::Transport,
 	config: &'a EmbeddingConfig,
 	tenant: &'a str,
-	digest: &'a str,
-	key: &'a str,
+	entry: &'a db::Entry,
+	dispatched: &'a Arc<AtomicBool>,
+}
+
+/// Notes that a send was admitted. A refused admission sent nothing, so its
+/// build can be released at once.
+struct AdmittedSend {
+	dispatch: paid::Dispatch,
+	admitted: Arc<AtomicBool>,
+	/// Whether this send is the first of its build that was admitted.
+	first: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl EmbeddingDispatch for AdmittedSend {
+	async fn begin(
+		&self,
+		outside: Option<&mut aidash_application::OutsideTx>,
+	) -> aidash_application::Result<()> {
+		self.dispatch.begin(outside).await?;
+		let earlier = self.admitted.swap(true, Ordering::AcqRel);
+		self.first.store(!earlier, Ordering::Release);
+		Ok(())
+	}
+
+	async fn withdraw(
+		&self,
+		outside: Option<&mut aidash_application::OutsideTx>,
+	) -> aidash_application::Result<()> {
+		self.dispatch.withdraw(outside).await?;
+		if self.first.swap(false, Ordering::AcqRel) {
+			self.admitted.store(false, Ordering::Release);
+		}
+		Ok(())
+	}
+
+	async fn received(
+		&self,
+		outside: Option<&mut aidash_application::OutsideTx>,
+		vector: &[f32],
+	) -> aidash_application::Result<()> {
+		self.dispatch.received(outside, vector).await
+	}
+}
+
+impl Embedding<'_> {
+	async fn vector(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		ordinal: i64,
+		digest: &str,
+		input: EmbeddingInput<'_>,
+	) -> Result<Vec<f32>> {
+		let portion = paid::Portion::drive(
+			&self.claim.target,
+			self.entry.id,
+			&self.entry.file,
+			ordinal,
+			digest,
+			self.claim.owner.clone(),
+		);
+		let expected_node = self.claim.owner.node.as_deref();
+		let config = self.config;
+		let work = self.work;
+		let store = self.store;
+		let dispatched = self.dispatched;
+		let mut transport = self.transport.clone();
+		let vector = paid::run(
+			store,
+			self.tenant,
+			work.build(),
+			portion,
+			|dispatch| async move {
+				let dispatch = AdmittedSend {
+					dispatch,
+					admitted: dispatched.clone(),
+					first: AtomicBool::new(false),
+				};
+				if let IndexWork::Personal(request) = work {
+					// Check consent before preparing the request so a revoked
+					// requester never leaves an uncertain paid attempt or
+					// performs unnecessary provider metadata calls.
+					let Some(()) =
+						consent::with_requester(outside, store, request, async |_access, node| {
+							if Some(node.as_str()) != expected_node {
+								return Err(Error::Conflict("Drive moved before dispatch".into()));
+							}
+							Ok(())
+						})
+						.await?
+					else {
+						return Err(aidash_application::Error::Forbidden);
+					};
+					let prepared = transport
+						.embedding
+						.prepare_embed(outside, config, input)
+						.await?;
+					// Commit the paid dispatch row before opening the policy
+					// lease so this task never holds two transactions.
+					dispatch.begin(Some(&mut *outside)).await?;
+					let mut sending = false;
+					let mut vector = None;
+					let ended =
+						consent::with_requester(outside, store, request, async |access, node| {
+							if Some(node.as_str()) != expected_node {
+								return Err(Error::Conflict("Drive moved before dispatch".into()));
+							}
+							// The policy lease stays open for this single send via the
+							// narrow ADR 0224 exception token (#1908), which cannot
+							// issue `OutsideTx` or cover a second send.
+							sending = true;
+							let reply =
+								crate::database::provider_io::with_drive_personal_index_send(
+									access,
+									async |token| {
+										prepared.send_once_for_drive_index(token, None).await
+									},
+								)
+								.await?;
+							vector = Some(reply.vector);
+							Ok(())
+						})
+						.await;
+					if !sending && let Err(error) = dispatch.withdraw(Some(&mut *outside)).await {
+						// The attempt stays uncertain, and a person decides.
+						tracing::warn!(%error, "an unsent Drive embedding stays charged");
+					}
+					// Keep a paid vector even if the lease could not end.
+					if let Some(vector) = &vector {
+						dispatch.received(Some(&mut *outside), vector).await?;
+					}
+					ended?;
+					vector.ok_or(aidash_application::Error::Forbidden)
+				} else {
+					transport.embedding.dispatch = Some(Arc::new(dispatch));
+					transport
+						.embed(outside, config, input)
+						.await
+						.map(|reply| reply.vector)
+				}
+			},
+		)
+		.await?;
+		dispatched.store(true, Ordering::Release);
+		Ok(vector)
+	}
 }
 
 /// Turns text arriving in parts into passages: counts their tokens, or embeds
 /// and records each one as it completes.
 struct Passages<'a> {
+	parts: staging::Parts,
 	stream: Option<aidash_application::drive::PassageStream>,
 	embedding: Option<Embedding<'a>>,
 	tokens: u64,
@@ -639,13 +1275,18 @@ impl Passages<'_> {
 	fn counting() -> Self {
 		Self {
 			stream: Some(aidash_application::drive::PassageStream::new()),
+			parts: staging::Parts::default(),
 			embedding: None,
 			tokens: 0,
 			ordinal: 0,
 		}
 	}
 
-	async fn take(&mut self, passages: Vec<aidash_application::drive::OwnedPassage>) -> Result<()> {
+	async fn take(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		passages: Vec<aidash_application::drive::OwnedPassage>,
+	) -> Result<()> {
 		for passage in passages {
 			if passage.text.trim().is_empty() {
 				continue;
@@ -658,22 +1299,12 @@ impl Passages<'_> {
 						.saturating_add(input.reservation_amount()? as u64);
 				}
 				Some(embedding) => {
+					let input_digest =
+						aidash_domain::semantic::indexing::content_digest(&passage.text);
 					let vector = embedding
-						.transport
-						.embed(embedding.config, input)
-						.await?
-						.vector;
-					let (digest, key, tenant) = (embedding.digest, embedding.key, embedding.tenant);
-					record_passage(
-						&mut *embedding.tx,
-						tenant,
-						digest,
-						key,
-						self.ordinal,
-						&passage,
-						vector,
-					)
-					.await?;
+						.vector(outside, self.ordinal, &input_digest, input)
+						.await?;
+					self.parts.push(embedding, Some(&passage), vector).await?;
 				}
 			}
 			self.ordinal += 1;
@@ -681,48 +1312,53 @@ impl Passages<'_> {
 		Ok(())
 	}
 
-	async fn push(&mut self, part: &[u8]) -> Result<()> {
+	async fn push(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		part: &[u8],
+	) -> Result<()> {
 		let passages = self
 			.stream
 			.as_mut()
 			.ok_or_else(|| Error::Conflict("passages already finished".into()))?
 			.push(part);
-		self.take(passages).await
+		self.take(outside, passages).await
 	}
 
-	async fn close(&mut self) -> Result<()> {
+	async fn close(&mut self, outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		let passages = self
 			.stream
 			.take()
 			.map(|stream| stream.finish())
 			.unwrap_or_default();
-		self.take(passages).await
-	}
-}
-
-#[async_trait::async_trait]
-impl aidash_application::capabilities::extraction::OutputSink for Passages<'_> {
-	async fn begin(&mut self, _: u64) -> aidash_application::Result<()> {
-		Ok(())
-	}
-	async fn write(&mut self, bytes: &[u8]) -> aidash_application::Result<()> {
-		self.push(bytes).await.map_err(Into::into)
-	}
-	async fn finish(&mut self, _: &str) -> aidash_application::Result<()> {
-		self.close().await.map_err(Into::into)
+		self.take(outside, passages).await
 	}
 }
 
 /// Stream `source` into `passages` in parts.
 async fn stream(
 	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
 	tenant: &str,
 	source: &TextSource,
 	passages: &mut Passages<'_>,
 ) -> Result<()> {
 	use crate::apps::execution::capabilities::services::extraction;
 	match source {
-		TextSource::Held(held) => extraction::stream_text(store, tenant, held, passages).await,
+		TextSource::Staged(text) => {
+			use aidash_application::capabilities::extraction::OriginalSource as _;
+			let mut text = text.lock().await;
+			let mut offset = 0;
+			loop {
+				let part = text.read_part(offset).await?;
+				if part.is_empty() {
+					break;
+				}
+				offset += part.len() as u64;
+				passages.push(outside, &part).await?;
+			}
+			passages.close(outside).await
+		}
 		TextSource::Blob { digest, size } => {
 			use aidash_application::capabilities::extraction::OriginalSource as _;
 			let mut source = extraction::BlobSource::new(store, tenant, digest, *size).await?;
@@ -733,87 +1369,11 @@ async fn stream(
 					return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 				}
 				offset += part.len() as u64;
-				passages.push(&part).await?;
+				passages.push(outside, &part).await?;
 			}
-			passages.close().await
+			passages.close(outside).await
 		}
 	}
-}
-
-async fn record_passage(
-	tx: &mut dyn TransactionExecutor,
-	tenant: &str,
-	digest: &str,
-	key: &str,
-	ordinal: i64,
-	passage: &aidash_application::drive::OwnedPassage,
-	vector: Vec<f32>,
-) -> Result<()> {
-	record(
-		tx,
-		tenant,
-		digest,
-		key,
-		ordinal,
-		Some((
-			passage.start_line as i64,
-			passage.end_line as i64,
-			passage.text.as_str(),
-		)),
-		vector,
-	)
-	.await
-}
-
-async fn record(
-	tx: &mut dyn TransactionExecutor,
-	tenant: &str,
-	digest: &str,
-	key: &str,
-	ordinal: i64,
-	content: Option<(i64, i64, &str)>,
-	vector: Vec<f32>,
-) -> Result<()> {
-	let (start, end, text) = match content {
-		Some((start, end, text)) => (Some(start), Some(end), Some(text.to_owned())),
-		None => (None, None, None),
-	};
-	let (sql, values) = Query::insert()
-		.into_table(Alias::new("drive_passages"))
-		.columns(
-			[
-				"id",
-				"tenant",
-				"digest",
-				"embedding_key",
-				"ordinal",
-				"start_line",
-				"end_line",
-				"body",
-				"vector",
-			]
-			.map(Alias::new),
-		)
-		.values_panic::<_, reinhardt::query::Value>([
-			Uuid::new_v4().into(),
-			tenant.into(),
-			digest.into(),
-			key.into(),
-			ordinal.into(),
-			start.into_value(),
-			end.into_value(),
-			text.into_value(),
-			serde_json::to_value(vector)?.into(),
-		])
-		.on_conflict(
-			OnConflict::columns(["tenant", "digest", "embedding_key", "ordinal"].map(Alias::new))
-				.do_nothing()
-				.to_owned(),
-		)
-		.build(PostgresQueryBuilder);
-	tx.execute(&sql, reinhardt::db::orm::execution::convert_values(values))
-		.await?;
-	Ok(())
 }
 
 fn supported(media: &str, file: &str) -> bool {
@@ -841,31 +1401,35 @@ fn supported(media: &str, file: &str) -> bool {
 /// without its text.
 async fn prepare_all(
 	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
 	tenant: &str,
-	key: &str,
-	missing: Vec<db::Entry>,
+	claim: &staging::Claim,
+	missing: Vec<staging::File>,
 	embedding: &EmbeddingConfig,
 ) -> Result<Vec<Prepared>> {
 	let documents: Vec<_> = missing
 		.iter()
-		.filter(|entry| document(&entry.file.media_type, &entry.file.path))
+		.filter(|entry| document(&entry.entry.file.media_type, &entry.entry.file.path))
 		.collect();
 	if !documents.is_empty()
 		&& let Err(error) =
-			crate::apps::execution::capabilities::services::extraction::ready(store).await
+			crate::apps::execution::capabilities::services::extraction::ready(store, outside).await
 	{
 		let reason = format!("waiting for a Runner to extract it: {error}");
-		record_states(store, tenant, key, &documents, "waiting", &reason).await?;
+		staging::waiting(store, tenant, claim, &documents, &reason).await?;
 		return Err(error);
 	}
 	let mut prepared = Vec::with_capacity(missing.len());
-	for entry in missing {
-		match prepare(store, tenant, &entry, embedding).await {
-			Ok(body) => prepared.push(Prepared { entry, body }),
+	for file in missing {
+		match prepare(store, outside, tenant, &file.entry, embedding).await {
+			Ok(body) => prepared.push(Prepared {
+				input: file.id,
+				entry: file.entry,
+				body,
+			}),
 			Err(error) => {
-				release_all(store, tenant, &prepared).await;
 				if let Some(reason) = waiting(&error) {
-					record_states(store, tenant, key, &[&entry], "waiting", &reason).await?;
+					staging::waiting(store, tenant, claim, &[&file], &reason).await?;
 				}
 				return Err(error);
 			}
@@ -877,24 +1441,23 @@ async fn prepare_all(
 /// A refusal that clears up on its own, such as a full Runner volume; the file
 /// shows it and the batch retries.
 fn waiting(error: &Error) -> Option<String> {
+	let clears_up = |reason: &str| reason.starts_with("RUNTIME_UNAVAILABLE");
 	match error {
-		Error::External(reason) | Error::Conflict(reason)
-			if reason.contains("runner_disk_full") || reason.starts_with("RUNTIME_UNAVAILABLE") =>
+		Error::Conflict(reason) | Error::Internal(reason) | Error::Unavailable(reason)
+			if clears_up(reason) =>
 		{
 			Some(format!("waiting for a Runner to extract it: {reason}"))
 		}
-		_ => None,
-	}
-}
-
-async fn release_all(store: &Store, tenant: &str, prepared: &[Prepared]) {
-	for item in prepared {
-		if let Body::Text(TextSource::Held(held)) = &item.body {
-			crate::apps::execution::capabilities::services::extraction::release(
-				store, tenant, held,
-			)
-			.await;
+		Error::Upstream(failure) if clears_up(&failure.to_string()) => {
+			Some(format!("waiting for a Runner to extract it: {failure}"))
 		}
+		Error::Runner(refusal)
+			if refusal.code
+				== aidash_application::ports::capabilities::execution_pod::ExecutionPodErrorCode::RunnerDiskFull =>
+		{
+			Some(format!("waiting for a Runner to extract it: {refusal}"))
+		}
+		_ => None,
 	}
 }
 
@@ -906,6 +1469,7 @@ fn document(media: &str, file: &str) -> bool {
 
 async fn prepare(
 	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
 	tenant: &str,
 	entry: &db::Entry,
 	config: &EmbeddingConfig,
@@ -918,14 +1482,23 @@ async fn prepare(
 		use crate::apps::execution::capabilities::services::extraction;
 		let mut source =
 			extraction::BlobSource::new(store, tenant, &file.digest, file.size as u64).await?;
-		let held = extraction::extract_held(store, tenant, &mut source).await?;
+		let held = extraction::extract_held(store, outside, tenant, &mut source).await?;
 		let state = held.extracted.summary.state.clone();
-		return Ok(if held.text_bytes().is_some() {
-			Body::Text(TextSource::Held(Box::new(held)))
-		} else {
-			extraction::release(store, tenant, &held).await;
-			Body::Skip(format!("its text could not be extracted: {state}"))
-		});
+		let result = async {
+			if held.text_bytes().is_none() {
+				return Ok(Body::Skip(format!(
+					"its text could not be extracted: {state}"
+				)));
+			}
+			let mut text = StagedText::new()?;
+			extraction::stream_text(store, outside, tenant, &held, &mut text).await?;
+			Ok(Body::Text(TextSource::Staged(Box::new(
+				tokio::sync::Mutex::new(text),
+			))))
+		}
+		.await;
+		extraction::release(store, outside, tenant, &held).await;
+		return result;
 	}
 	if file.media_type.starts_with("image/") {
 		if !config.inputs.contains(&EmbeddingInputKind::Image) {
@@ -1013,67 +1586,168 @@ struct Hit {
 	score: f32,
 }
 
-pub(super) async fn search(
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum SearchPlan {
+	Ready(serde_json::Value),
+	Embed {
+		query: String,
+		node: Option<String>,
+		limit: usize,
+		key: String,
+		embedding: EmbeddingConfig,
+		call: Box<dyn aidash_application::ports::semantic::embedding::PendingEmbedding>,
+	},
+}
+
+fn search_query(
+	store: &Store,
+	tenant: &str,
+	node: Option<&str>,
+) -> Result<reinhardt::query::SelectStatement> {
+	let mut query = db::select("drives", tenant);
+	if let Some(node) = node {
+		let node = store.deployment.parse_tool_node(node)?;
+		query.and_where(db::col("node").eq(Expr::value(node.into_string())));
+	}
+	Ok(query)
+}
+
+/// Phase 1 (Read): validate query, check embedding config/allowance, and
+/// prepare the query embedding without leaving the transaction open across I/O.
+pub(crate) async fn prepare_search(
 	store: &Store,
 	access: &mut crate::authorization::access::Access,
 	run: &aidash_domain::Run,
 	input: Search,
-) -> Result<serde_json::Value> {
+) -> Result<SearchPlan> {
+	use crate::apps::identity::repositories::provider_credentials::pinned_credential_id;
+
 	let limit = input.limit.unwrap_or(20);
 	if input.query.len() > 4096 || input.query.trim().is_empty() || !(1..=100).contains(&limit) {
 		return Err(Error::Invalid("invalid Drive search query or limit".into()));
 	}
 	let tenant = access.identity.tenant.clone();
-	let mut query = db::select("drives", &tenant);
-	if let Some(node) = &input.node {
-		query.and_where(db::col("node").eq(Expr::value(node)));
-	}
-	let drives = db::rows::<db::Drive>(access.tx.as_mut(), &query).await?;
-	let embedding = {
-		// Name and path search remains available if no model is configured yet.
-		match config(access.tx.as_mut(), &tenant).await {
-			Ok((key, config)) => {
-				let mut lease = crate::semantic::service::Lease::Inherited(access);
-				let vector = crate::semantic::service::embed(
-					store,
-					&mut lease,
-					run.thread_id,
-					&config,
-					&input.query,
-					aidash_domain::generation::embedding::Origin::Query(Some(run.id)),
-				)
-				.await?;
-				Some((key, vector))
-			}
-			Err(Error::NotFound(_)) => None,
-			Err(error) => return Err(error),
+	let query = search_query(store, &tenant, input.node.as_deref())?;
+	let (key, embedding) = match config(access.tx.as_mut(), &tenant).await {
+		Ok(found) => found,
+		Err(Error::NotFound(_)) => {
+			let hits = ranked_hits(access, &query, &input.query, None, limit).await?;
+			db::record_reads(access, run, hits.iter().map(|hit| hit.entry)).await?;
+			return Ok(SearchPlan::Ready(serde_json::json!({
+				"matches": hits,
+				"semantic": unavailable("embedding_not_configured"),
+			})));
 		}
+		Err(error) => return Err(error),
 	};
-	let query_lower = input.query.to_lowercase();
+	// Embedding reserves a generated Agent's call allowance before provider I/O.
+	if let Some(provider) = &embedding.provider_credential
+		&& pinned_credential_id(
+			access.tx.as_mut(),
+			&access.identity.tenant,
+			run.id,
+			provider,
+		)
+		.await?
+		.is_none()
+	{
+		let hits = ranked_hits(access, &query, &input.query, None, limit).await?;
+		db::record_reads(access, run, hits.iter().map(|hit| hit.entry)).await?;
+		return Ok(SearchPlan::Ready(serde_json::json!({
+			"matches": hits,
+			"semantic": unavailable("embedding_provider_unbound"),
+		})));
+	}
+	let mut lease = crate::semantic::service::Lease::Inherited(access);
+	let call = crate::semantic::service::prepare_embedding(
+		store,
+		&mut lease,
+		run.thread_id,
+		&embedding,
+		&input.query,
+		aidash_domain::generation::embedding::Origin::Query(Some(run.id)),
+	)
+	.await?;
+	Ok(SearchPlan::Embed {
+		query: input.query,
+		node: input.node,
+		limit,
+		key,
+		embedding,
+		call: Box::new(call),
+	})
+}
+
+/// Phase 3 (Write/Verify): re-check the Tenant's embedding config in a fresh
+/// transaction after the query embedding call completed outside any transaction.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn finish_search(
+	store: &Store,
+	access: &mut crate::authorization::access::Access,
+	run: &aidash_domain::Run,
+	node: Option<&str>,
+	query_text: &str,
+	limit: usize,
+	key: &str,
+	embedding: &EmbeddingConfig,
+	vector: Result<Vec<f32>>,
+) -> Result<serde_json::Value> {
+	let tenant = access.identity.tenant.clone();
+	match config(access.tx.as_mut(), &tenant).await {
+		Ok((now, current)) if now == key && current == *embedding => {}
+		Ok(_) | Err(Error::NotFound(_)) => {
+			return Err(Error::Conflict(
+				"Drive embedding changed during the query; retry".into(),
+			));
+		}
+		Err(error) => return Err(error),
+	}
+	let (vector, semantic) = match vector {
+		Ok(vector) => (
+			Some((key.to_owned(), vector)),
+			serde_json::json!({"state": "available"}),
+		),
+		Err(Error::ProviderUnbound { .. }) => (None, unavailable("embedding_provider_unbound")),
+		Err(error) => return Err(error),
+	};
+	let query = search_query(store, &tenant, node)?;
+	let hits = ranked_hits(access, &query, query_text, vector, limit).await?;
+	db::record_reads(access, run, hits.iter().map(|hit| hit.entry)).await?;
+	Ok(serde_json::json!({"matches": hits, "semantic": semantic}))
+}
+
+async fn ranked_hits(
+	access: &mut crate::authorization::access::Access,
+	query: &reinhardt::query::SelectStatement,
+	text: &str,
+	embedding: Option<(String, Vec<f32>)>,
+	limit: usize,
+) -> Result<Vec<Hit>> {
+	let tenant = access.identity.tenant.clone();
+	// Fetch current heads after provider I/O. An earlier head may now
+	// describe a deleted file or a Drive that moved or closed.
+	let drives = db::rows::<db::Drive>(access.tx.as_mut(), query).await?;
+	let query_lower = text.to_lowercase();
 	let mut hits = Vec::new();
+	let heads: BTreeMap<_, _> = drives
+		.iter()
+		.map(|d| (d.node.clone(), (d.id, d.closed)))
+		.collect();
 	for drive in drives {
 		let node = aidash_domain::nodes::NodeName::parse(&drive.node)?;
 		let grant = match db::grant(access, &node).await {
 			Ok(grant) if grant.authority().reads(drive.closed, "") => grant,
-			Ok(_) | Err(Error::NotFound(_) | Error::Forbidden) => continue,
+			Ok(_) | Err(Error::NotFound(_) | Error::Forbidden | Error::ForbiddenBecause(_)) => {
+				continue;
+			}
 			Err(error) => return Err(error),
 		};
 		let mut query = db::snapshot(&drive, &tenant, drive.head)?;
 		db::readable(&mut query, &grant);
-		{
-			let entry = |name: &str| Expr::col((Alias::new("drive_entries"), Alias::new(name)));
-			let approved = Query::select()
-				.expr(Expr::value(1_i32))
-				.from(Alias::new("drive_index_requests"))
-				.and_where(db::col("tenant").eq(Expr::value(&tenant)))
-				.and_where(db::col("drive_id").eq(entry("drive_id")))
-				.and_where(db::col("version").eq(entry("added_in_version")))
-				.and_where(db::col("state").eq(Expr::value("ready")))
-				.to_owned();
-			query
-				.and_where(db::col("indexed").eq(true))
-				.and_where(Expr::exists(approved));
-		}
+		query
+			.and_where(db::col("removed_in_version").is_null())
+			.and_where(db::col("indexed").eq(true))
+			.and_where(Expr::exists(ready_publication(&tenant)));
 
 		let mut readable = std::collections::BTreeMap::new();
 		for entry in db::rows::<db::Entry>(access.tx.as_mut(), &query).await? {
@@ -1101,7 +1775,14 @@ pub(super) async fn search(
 				hits.push(hit(1.0, None, None, None));
 			}
 			if let Some((key, vector)) = &embedding {
-				for passage in passages(access.tx.as_mut(), &tenant, &file.digest, key).await? {
+				let exact = staging::cache_key(key, &file);
+				let mut matches =
+					passages(access.tx.as_mut(), &tenant, &file.digest, &exact).await?;
+				if matches.is_empty() && &exact != key {
+					// Published before the media-specific cache key existed.
+					matches = passages(access.tx.as_mut(), &tenant, &file.digest, key).await?;
+				}
+				for passage in matches {
 					if let Some(score) =
 						cosine(vector, &passage.vector).filter(|score| *score > 0.0)
 					{
@@ -1123,8 +1804,71 @@ pub(super) async fn search(
 			.then_with(|| left.path.cmp(&right.path))
 	});
 	hits.truncate(limit);
-	db::record_reads(access, run, hits.iter().map(|hit| hit.entry)).await?;
-	Ok(serde_json::json!({"matches": hits}))
+	recheck_hits(access.tx.as_mut(), &tenant, &heads, &mut hits).await?;
+	Ok(hits)
+}
+
+// Close the window between candidate selection and recording the Run's
+// reads. Neither the provider nor producer authority lookups run under
+// these locks. A concurrent mutation makes the search yield.
+async fn recheck_hits(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	heads: &BTreeMap<String, (Uuid, bool)>,
+	hits: &mut Vec<Hit>,
+) -> Result<()> {
+	if hits.is_empty() {
+		return Ok(());
+	}
+	let drives = db::select("drives", tenant)
+		.and_where(db::col("node").is_in(hits.iter().map(|hit| hit.node.as_str())))
+		.order_by(Alias::new("id"), Order::Asc)
+		.to_owned();
+	let current: BTreeSet<_> = crate::database::lock_order::queries::query_all_models::<db::Drive>(
+		tx,
+		crate::database::lock_order::LockResource::Drives,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Share,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		drives,
+		Some("id"),
+	)
+	.await?
+	.into_iter()
+	.filter(|drive| heads.get(&drive.node) == Some(&(drive.id, drive.closed)))
+	.map(|drive| drive.node)
+	.collect();
+	let entry_ids = crate::database::lock_order::SortedIds::new(hits.iter().map(|hit| hit.entry));
+	let query = db::select("drive_entries", tenant)
+		.and_where(db::col("id").is_in(entry_ids.iter().copied().map(Expr::value)))
+		.and_where(db::col("removed_in_version").is_null())
+		.and_where(db::col("indexed").eq(true))
+		.and_where(Expr::exists(ready_publication(tenant)))
+		.order_by(Alias::new("id"), Order::Asc)
+		.to_owned();
+	let live: BTreeSet<_> = crate::database::lock_order::queries::query_all_models::<db::Entry>(
+		tx,
+		crate::database::lock_order::LockResource::DriveEntries,
+		entry_ids
+			.iter()
+			.copied()
+			.map(crate::database::lock_order::LockKey::Uuid)
+			.collect(),
+		crate::database::lock_order::LockMode::Share,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		query,
+		Some("id"),
+	)
+	.await?
+	.into_iter()
+	.map(|e| e.id)
+	.collect();
+	hits.retain(|hit| current.contains(&hit.node) && live.contains(&hit.entry));
+	Ok(())
+}
+
+fn unavailable(reason: &str) -> serde_json::Value {
+	serde_json::json!({"state": "unavailable", "reason": reason})
 }
 
 fn cosine(left: &[f32], right: &[f32]) -> Option<f32> {
@@ -1145,6 +1889,7 @@ fn cosine(left: &[f32], right: &[f32]) -> Option<f32> {
 /// manifest entry. The Drive and Runner adapters verify the bytes in transit.
 pub(crate) async fn memory_text(
 	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
 	tenant: &str,
 	file: &aidash_domain::drive::File,
 	limit: usize,
@@ -1159,7 +1904,7 @@ pub(crate) async fn memory_text(
 	let size = u64::try_from(file.size).map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
 	let bytes = if document(&file.media_type, &file.path) {
 		let mut source = extraction::BlobSource::new(store, tenant, &file.digest, size).await?;
-		let held = extraction::extract_held(store, tenant, &mut source).await?;
+		let held = extraction::extract_held(store, outside, tenant, &mut source).await?;
 		let result = async {
 			let Some(size) = held.text_bytes() else {
 				return Ok(None);
@@ -1168,11 +1913,11 @@ pub(crate) async fn memory_text(
 				return Err(too_large());
 			}
 			let mut collected = Collected::default();
-			extraction::stream_text(store, tenant, &held, &mut collected).await?;
+			extraction::stream_text(store, outside, tenant, &held, &mut collected).await?;
 			Ok(Some(collected.bytes))
 		}
 		.await;
-		extraction::release(store, tenant, &held).await;
+		extraction::release(store, outside, tenant, &held).await;
 		let Some(bytes) = result? else {
 			return Ok(None);
 		};
@@ -1208,3 +1953,6 @@ pub(crate) async fn memory_text(
 		.ok()
 		.filter(|text| !text.contains('\0')))
 }
+
+#[cfg(test)]
+mod tests;

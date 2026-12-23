@@ -25,6 +25,14 @@ version, operations, and the model. Expiry is checked only at admission; a
 stream may continue until the inference deadline. Tokens are replayable until
 expiry. There is no single-use or cumulative-spend state.
 
+Deploy the Broker before Workers start signing the new output policy
+([ADR 0005](../../../docs/adr/0005-capability-tokens-are-the-only-broker-authentication.md)).
+Legacy numeric grants remain finite. A `ModelDefault` grant has no finite
+Broker ceiling on output per call. Anyone replaying it before expiry can
+consume the provider's full default output on each admitted call. Money
+Budgets record spend after the call. Short expiry, Credential rate limits,
+model and ZDR pinning, and audit logs limit this exposure or make it visible.
+
 Tenant ownership of a Provider Credential, its active state, and its current
 pinned version are checked by Cloud `ProviderAccess` **before minting**. Runs
 use the Provider Credential ID pinned at admission; maintenance uses the
@@ -58,14 +66,20 @@ their existing paths unchanged.
 | Operation  | Method and broker path                 | Success response limit |
 | ---------- | -------------------------------------- | ---------------------- |
 | chat       | `POST /api/v1/chat/completions`        | 1 MiB                  |
+| chat       | `POST /api/v1/responses`               | 1 MiB                  |
 | decision   | `POST /api/v1/systemone`               | 16 MiB                 |
 | discovery  | `GET /api/v1/models/{model}/endpoints` | 2 MiB                  |
 | discovery  | `GET /api/v1/endpoints/zdr`            | 8 MiB                  |
 | embeddings | `POST /api/v1/embeddings`              | 1 MiB                  |
 
-Chat bodies must name the exact model, reject the `models` fallback field,
-include positive `max_tokens` no greater
-than `max_output_tokens`, and set both `provider.zdr: true` and
+A Chat or Responses capability signs its output policy. `ModelDefault` requires
+omission of all output limits. `Capped(n)` requires a positive integer at most
+`n` under `max_tokens` for Chat or `max_output_tokens` for Responses. Aliases
+are rejected in both modes. A missing, null, unknown or conflicting claim
+cannot authorize default output. Decisions retain their numeric zero marker,
+discovery requires an empty GET body, and embeddings authorize no completion.
+Generative calls must name the exact model, omit the
+`models` fallback field, and set both `provider.zdr: true` and
 `provider.require_parameters: true`. The latter rejects routing to endpoints
 that [ignore requested parameters](https://openrouter.ai/docs/guides/routing/provider-selection#requiring-providers-to-support-all-parameters).
 OpenRouter embeddings
@@ -85,16 +99,18 @@ path traversal are rejected. Violations are rejected, never rewritten.
 OpenRouter's [model fallback list](https://openrouter.ai/docs/guides/routing/model-fallbacks)
 would add authority outside the single signed model, so even empty, null or
 same-model fallback lists are rejected before Key Material lookup.
-Chat uses only `max_tokens` for the signed completion limit. OpenRouter also
-documents [`max_completion_tokens`](https://openrouter.ai/docs/api/api-reference/chat/send-chat-completion-request);
-the broker rejects that alternate field, including equal or null values, before
-Key Material lookup so two limit names cannot have different interpretations.
-Chat `tools`, when present, must be an array containing only `type: "function"`
-tools executed by the client. Provider-executed tool types and any `plugins`
-field are rejected before Key Material lookup. OpenRouter's
-[server tools](https://openrouter.ai/docs/guides/features/server-tools/web-search)
-can execute external searches and add charges beyond model tokens, which the
-signed inference capability does not authorize.
+The Broker rejects top-level `max_completion_tokens`, including equal or null
+values. A Provider Tool may still carry an approved internal completion cap.
+The Broker checks the tool's parameters and call count against its signed
+Binding. Unsigned provider-executed tools are rejected before Key Material lookup.
+
+For both Chat and Responses the only accepted `plugins` value is
+`[{"id":"context-compression","enabled":false}]`. Workers also send
+`transforms: []` on Chat and `truncation: "disabled"` on Responses.
+A conflicting transform, truncation mode or extra plugin is refused.
+Verify that the account allows request overrides before relying on page
+delivery evidence, and verify again when routing or account settings change.
+
 Top-level `web_search_options` is also rejected: OpenRouter can activate
 [native search](https://github.com/OpenRouterTeam/docs/blob/main/guides/features/plugins/web-search.mdx)
 with a separate provider charge without a plugin or function tool.
@@ -141,12 +157,17 @@ media validation; decoded media across all messages must fit the application's
 
 Capability failures use `401` for signature, key, expiry or audience failures,
 and `403` for tenant, credential, operation, model or claim violations:
-`{"error":{"code":"capability_<reason>"}}`. Workers must treat these as
+`{"error":{"class":"capability_violation","code":"capability_<reason>"}}`.
+Workers must treat these as
 non-retryable configuration/mint errors, including expiry; never re-mint to
 retry. Unavailable pinned Key Material returns `403 capability_credential`.
-Provider statuses are preserved while error messages are sanitized using the
-same fixed reasons as `safe_upstream_reason`, with at most 16 KiB read.
-Redirect `Location` headers are discarded.
+A Chat or Responses body above 16 MiB returns `413 broker_request_body_too_large`
+before forwarding. A recognized upstream size refusal returns
+`400 provider_context_overflow` or `413 provider_payload_too_large` in
+`error.code`. A bare upstream 413 means payload size. A failed request read,
+timeout or unavailable provider returns `error.class` of `uncertain_failure`.
+The Broker reads up to 16 KiB of upstream error data for classification and
+discards raw messages and redirect `Location` headers.
 
 Streams relay chunks before upstream completion without accumulating the body.
 Their total-byte limit equals the non-streaming limit. The total inference
@@ -177,7 +198,8 @@ It receives `AIDASH_TENANT_SECRET_PREFIX` (the `aidash-<environment>-tsec-`
 namespace), `AIDASH_SECRET_CALL_AUDIENCE` (`<environment>-tsec`),
 `AIDASH_SECRET_CALL_ISSUERS` (a JSON map from `kid` to the one issuer that key
 may speak for), `AIDASH_CAPABILITY_PUBLIC_KEYS`, `AIDASH_BYOK_PROJECT_NUMBER`
-and the shared rate and timeout variables. A `kid` absent from the issuer map is
+and the shared rate and timeout variables. `AIDASH_WEBHOOK_VERIFY_ISSUERS`
+contains only the server signing keys. A `kid` absent from the issuer map is
 unknown, and a token whose `iss` disagrees with its `kid`'s issuer is refused.
 
 Workers and the server call `{METHOD} /v1/forward{rest}` with the Tenant Secret
@@ -203,6 +225,13 @@ the body is re-streamed. `cache-control: no-store` is the default when upstream
 sends none. The signed `max_response_bytes`, when present, cuts the response
 stream. `mcp-session-id`, `last-event-id`, `content-type` and `accept` pass
 through. The per-secret token bucket is keyed by Tenant and Tenant Secret.
+
+For Duty webhooks the server calls `POST /v1/webhooks/verify` with the dedicated
+Capability Token in `x-aidash-webhook-verify`, `x-aidash-signature` and the
+original body of at most 256 KiB. The token has its own type and audience and
+names the Tenant, trigger and numeric Secret Manager version. The broker reads
+that version without using the forwarding cache, returns `{"valid":true}` or
+`{"valid":false}`, and records `webhook_verify` with Tenant, trigger and result.
 
 Broker-owned errors are `{"error":"<code>"}` with `x-aidash-broker-error` and,
 once a token is verified, `x-aidash-correlation: <jti>`:

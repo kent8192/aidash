@@ -1,3 +1,5 @@
+// Nested futures of the Router and the Duty tests exceed the default query depth.
+#![recursion_limit = "256"]
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 #[path = "../../tests/support/fixtures.rs"]
 mod common;
@@ -25,7 +27,8 @@ async fn working_files_require_explicit_agent_settings(
 ) {
 	let (f, url, schema) = application.runtime.parts();
 	let app = application.application;
-	let (mut policy, token, task) = bootstrap(&f, &app, "http://localhost:19999").await;
+	let (mut policy, token, task) =
+		common::bootstrap_unassigned(&f, &app, "http://localhost:19999", false, false).await;
 	let mut stripped = f
 		.registry
 		.get(
@@ -97,10 +100,11 @@ async fn fixture_blob(pool: &sqlx::PgPool, root: &std::path::Path, digest: &str,
 	let path = root
 		.join("tenants")
 		.join(tenant_hash)
-		.join("sha256")
+		.join("sha256-g")
 		.join(&digest[..2])
 		.join(&digest[2..4])
-		.join(digest);
+		.join(digest)
+		.join("g1");
 	tokio::fs::create_dir_all(path.parent().unwrap())
 		.await
 		.unwrap();
@@ -108,11 +112,12 @@ async fn fixture_blob(pool: &sqlx::PgPool, root: &std::path::Path, digest: &str,
 	sqlx::query(
 		&Query::insert()
 			.into_table(Alias::new("core_blobs"))
-			.columns(["tenant", "digest", "size"].map(Alias::new))
+			.columns(["tenant", "digest", "size", "storage_generation"].map(Alias::new))
 			.values(vec![
 				"acme".into(),
 				digest.into(),
 				(bytes.len() as i64).into(),
+				1_i64.into(),
 			])
 			.unwrap()
 			.on_conflict(
@@ -130,7 +135,7 @@ async fn fixture_blob(pool: &sqlx::PgPool, root: &std::path::Path, digest: &str,
 #[derive(Clone)]
 struct CoreFixture {
 	_storage: Arc<tempfile::TempDir>,
-	http_client: reqwest::Client,
+	_runner_fixture: Option<Arc<aidash_integrations::runner::fixture::Fixture>>,
 	f: Federation,
 	app: common::TestApplication,
 	token: String,
@@ -147,13 +152,6 @@ struct CoreFixture {
 impl CoreFixture {
 	#[cfg(feature = "capability-runtime-tests")]
 	fn task_pod_runner(&self) -> aidash_integrations::runner::RunnerHttp {
-		struct EnvironmentCredentials;
-		impl aidash_application::ports::Credentials for EnvironmentCredentials {
-			fn resolve(&self, reference: &str) -> aidash_application::Result<String> {
-				std::env::var(reference)
-					.map_err(|error| aidash_application::Error::Invalid(error.to_string()))
-			}
-		}
 		let store = &self.f.store;
 		let profile = store
 			.capabilities
@@ -165,8 +163,7 @@ impl CoreFixture {
 			directory: Some(Arc::new(store.clone())),
 			placement: None,
 			endpoint: profile.endpoint.clone(),
-			credential_env: profile.token_env.clone(),
-			credentials: Arc::new(EnvironmentCredentials),
+			tls: store.capabilities.runner_tls(),
 		}
 	}
 
@@ -187,7 +184,7 @@ impl CoreFixture {
 				&Query::select()
 					.column(Alias::new("data"))
 					.from(Alias::new("core_records"))
-					.and_where(Expr::col(Alias::new("kind")).eq("python_session"))
+					.and_where(Expr::col(Alias::new("kind")).eq("journal_session"))
 					.and_where(
 						Expr::col(Alias::new("state")).is_in(["initial", "frozen", "running"]),
 					)
@@ -198,14 +195,23 @@ impl CoreFixture {
 			.unwrap();
 
 			for session in sessions {
+				if session["profile"] != "journal_eval" {
+					continue;
+				}
 				let sid: Uuid = serde_json::from_value(session["session_id"].clone()).unwrap();
 				let reply: Value = self
-					.http_client
+					.f
+					.store
+					.capabilities
+					.runner_tls()
+					.client(&runner.endpoint)
+					.await
+					.unwrap()
 					.post(format!(
-						"{}/v1/sessions/{sid}/stop",
+						"{}/v2/journal-eval/sessions/{sid}/stop",
 						runner.endpoint.trim_end_matches('/')
 					))
-					.bearer_auth(std::env::var(&runner.token_env).unwrap())
+					.json(&json!({"run_id":session["run"],"instance":session["runner_instance"]}))
 					.timeout(std::time::Duration::from_secs(60))
 					.send()
 					.await
@@ -304,6 +310,7 @@ fn core_runtime(
 	async move {
 		let mut owner = runtime.await;
 		let f = &mut owner.federation;
+		common::configure_webhook_store(f).await;
 		f.config.deployment = node.clone();
 		f.store.deployment = node.clone();
 		f.registry = aidash_server::registry::Registry::new(f.store.pool.clone(), &node)
@@ -311,7 +318,12 @@ fn core_runtime(
 			.with_keyless_origins(f.store.keyless.clone());
 		let mut profile = match runner {
 			#[cfg(feature = "capability-runtime-tests")]
-			FixtureRunner::Profile => (*Runtime::from_env().unwrap().0).clone(),
+			FixtureRunner::Profile => {
+				// A live capacity check should not wait the default ten minutes
+				// before a tool call gives up on cluster room (#1384).
+				f.config.scratch_policy.task_pods.capacity_wait_minutes = Some(1);
+				(*Runtime::from_env().unwrap().0).clone()
+			}
 			FixtureRunner::Disabled | FixtureRunner::Stub(_) => Profile {
 				admission: true,
 				outbound_origins: vec!["https://example.com".into()],
@@ -319,16 +331,20 @@ fn core_runtime(
 				..Profile::default()
 			},
 		};
+		profile.storage = core_storage.path().to_owned();
 		if let FixtureRunner::Stub(endpoint) = runner {
+			let stub = aidash_integrations::runner::fixture::Fixture::new(&endpoint.await).await;
 			profile.runner = Some(
 				serde_json::from_value(json!({
-					"endpoint":endpoint.await,"token_env":"AIDASH_COMMAND_CLEANUP_TEST_TOKEN",
+					"endpoint":stub.endpoint,
 					"image":"stub","runtime_class":"stub","namespace":"stub",
 				}))
 				.unwrap(),
 			);
+			f.store.capabilities = Runtime::new(profile).unwrap().with_runner_tls(stub.tls());
+			owner.runner_fixture = Some(Arc::new(stub));
+			return owner;
 		}
-		profile.storage = core_storage.path().to_owned();
 		f.store.capabilities = Runtime::new(profile).unwrap();
 		owner
 	}
@@ -345,19 +361,21 @@ fn capability_fixture(
 	#[with(_node,storage.clone(),_runner.clone())]
 	_runtime: common::RuntimeFuture,
 	#[from(common::native_application)]
-	#[with(Default::default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|router|router),_runtime.clone())]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|router|router),_runtime.clone())]
 	application: common::ApplicationFuture,
-	#[from(reinhardt::test::fixtures::http_client)] http_client: reqwest::Client,
 ) -> CoreFuture {
 	async move {let application=application.await;let (f,url,schema)=application.runtime.parts();let owner_url=application.runtime.owner_url().to_owned();let app=application.application;let root=storage.path().to_owned();let endpoint=endpoint.await;
-let (mut policy, token, task) = bootstrap(&f, &app, &endpoint).await;
+let (mut policy, token, task) = common::bootstrap_unassigned(&f, &app, &endpoint, false, false).await;
 	policy["subjects"]
 		[aidash_server::domain::qualified_agent(&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme"), "research", "1.1.0")] =
 		json!({"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")});
 	policy["subjects"]["bob"] = json!({"kind":"user"});
+	let mut bundle = serde_json::from_value(policy).unwrap();
+	aidash_application::registry::system::install_subjects(&mut bundle, &aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(),"acme"));
+	let policy = json!(bundle);
 	let (status, response) = request(
 		&app,
-		&f.config.api_token,
+		&common::administrator_token(&f.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":1,"bundle":policy.clone()}),
@@ -444,7 +462,7 @@ let (mut policy, token, task) = bootstrap(&f, &app, &endpoint).await;
 
 	CoreFixture {
 		_storage: storage,
-http_client,
+		_runner_fixture: application.runtime.runner_fixture.clone(),
 		f,
 		app,
 		token,
@@ -839,6 +857,8 @@ async fn direct_skills_are_pinned_and_loaded_progressively(
 	assert_ne!(skills[0]["skill_id"], skills[1]["skill_id"]);
 	assert_ne!(skills[0]["origin"], skills[1]["origin"]);
 	assert!(!list.to_string().contains("Load this only"));
+	// #1844: a pinned Skill is selected by its ID alone, so no digest is listed.
+	assert!(skills.iter().all(|skill| skill.get("digest").is_none()));
 	let (status, page) = request(
 		&c.app,
 		&c.token,
@@ -867,7 +887,7 @@ async fn direct_skills_are_pinned_and_loaded_progressively(
 		&c.token,
 		"POST",
 		&format!("{base}/load"),
-		json!({"skill_id":skill["skill_id"],"expected_digest":skill["digest"]}),
+		json!({"skill_id":skill["skill_id"]}),
 	)
 	.await;
 	assert_eq!(status, 200, "{loaded}");
@@ -878,31 +898,28 @@ async fn direct_skills_are_pinned_and_loaded_progressively(
 			.contains("Load this only")
 	);
 	assert_eq!(loaded["skill"]["license"], "MIT");
-	let (status,read)=request(&c.app,&c.token,"POST",&format!("{base}/read"),json!({"skill_id":skill["skill_id"],"digest":skill["digest"],"path":"references/guide.md","max_chars":1})).await;
+	let (status, read) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("{base}/read"),
+		json!({"skill_id":skill["skill_id"],"path":"references/guide.md","max_chars":1}),
+	)
+	.await;
 	assert_eq!(status, 200, "{read}");
 	assert_eq!(read["content"], "東");
 	assert_eq!(read["next_offset"], 1);
-	let (status, tail) = request(&c.app,&c.token,"POST",&format!("{base}/read"),json!({"skill_id":skill["skill_id"],"digest":skill["digest"],"path":"references/guide.md","offset":read["next_offset"],"max_chars":2})).await;
+	let (status, tail) = request(&c.app,&c.token,"POST",&format!("{base}/read"),json!({"skill_id":skill["skill_id"],"path":"references/guide.md","offset":read["next_offset"],"max_chars":2})).await;
 	assert_eq!(status, 200, "{tail}");
 	assert_eq!(tail["content"], "京\n");
 	assert_eq!(tail["truncated"], false);
-	for (path, digest, expected) in [
-		("references/guide.md", "stale", 409),
-		(
-			"../scripts/analyze.py",
-			skill["digest"].as_str().unwrap(),
-			400,
-		),
+	for input in [
+		json!({"skill_id":skill["skill_id"],"digest":"stale","path":"references/guide.md"}),
+		json!({"skill_id":skill["skill_id"],"path":"../scripts/analyze.py"}),
 	] {
-		let (status, result) = request(
-			&c.app,
-			&c.token,
-			"POST",
-			&format!("{base}/read"),
-			json!({"skill_id":skill["skill_id"],"digest":digest,"path":path}),
-		)
-		.await;
-		assert_eq!(status, expected, "{result}");
+		let (status, result) =
+			request(&c.app, &c.token, "POST", &format!("{base}/read"), input).await;
+		assert_eq!(status, 400, "{result}");
 	}
 	let (_, area) = request(
 		&c.app,
@@ -1084,20 +1101,24 @@ async fn withdrawing_the_agents_approval_stops_an_approved_request_before_it_is_
 		})
 		.unwrap()
 		.revision;
-	authorization
-		.set_catalog(
-			"acme",
-			&run.node,
-			&aidash_server::registry::EntityRef {
-				id: run.agent_id.clone(),
-				version: run.agent_version.clone(),
-			},
-			revision,
-			false,
-			"deployment_administrator",
-		)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		authorization
+			.set_catalog(
+				outside,
+				"acme",
+				&run.node,
+				&aidash_server::registry::EntityRef {
+					id: run.agent_id.clone(),
+					version: run.agent_version.clone(),
+				},
+				revision,
+				false,
+				"deployment_administrator",
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 	let WorkerControl { stop, receiver } = worker_control;
 	let worker = tokio::spawn(aidash_server::capabilities::operations::run(
 		c.f.store.clone(),
@@ -1202,6 +1223,14 @@ mod agent_node_tests;
 #[cfg(feature = "capability-runtime-tests")]
 #[path = "core_capabilities/runtime_faults.rs"]
 mod runtime_fault_tests;
+
+#[cfg(feature = "capability-runtime-tests")]
+#[path = "core_capabilities/task_layer_room.rs"]
+mod task_layer_room_tests;
+
+#[cfg(feature = "capability-runtime-tests")]
+#[path = "core_capabilities/task_layer_lifecycle.rs"]
+mod task_layer_lifecycle_tests;
 
 #[path = "core_capabilities/configuration.rs"]
 mod configuration_tests;

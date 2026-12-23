@@ -92,7 +92,7 @@ impl Adapter {
 		let mut state = self.0.lock().unwrap();
 		state.log.push(event.into());
 		if state.failure.as_deref() == Some(event) {
-			return Err(Error::External(event.into()));
+			return Err(Error::Internal(event.into()));
 		}
 		Ok(())
 	}
@@ -375,7 +375,7 @@ async fn failed_submission_preserves_its_commit_boundary(
 	let adapter = Adapter::new();
 	adapter.0.lock().unwrap().failure = Some(point.into());
 	assert!(
-		matches!(submit(&adapter, &manifest, None).await, Err(Error::External(message)) if message == point)
+		matches!(submit(&adapter, &manifest, None).await, Err(Error::Internal(message)) if message == point)
 	);
 	let log = adapter.log();
 	assert_eq!(log.contains(&"rollback".into()), !committed);

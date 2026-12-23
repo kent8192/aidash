@@ -1,8 +1,13 @@
 //! Ports describe atomic business operations, not database query syntax.
+pub mod cache;
+pub mod lineage;
+pub mod reporting;
+pub mod settlement;
 use crate::tenancy::TenancyScope;
-use crate::{Result, authorization::Snapshot};
+use crate::{OutsideTx, Result, authorization::Snapshot, outside_tx::Within};
 use aidash_domain::policy::{Decision, Evaluation, PolicyBundle};
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
 
 /// A transaction keeps policy locks until commit or rollback on drop.
 /// Implementations must use the same transaction for the policy, its history,
@@ -18,7 +23,7 @@ pub trait AuthorizationScope: Send {
 	) -> Result<()>;
 }
 
-/// An owned transaction can replace policy and commit; borrowed scopes cannot.
+/// A scoped transaction can replace policy; closure return commits or rolls back.
 #[async_trait]
 pub trait AuthorizationTransaction: AuthorizationScope {
 	async fn replace(
@@ -28,12 +33,25 @@ pub trait AuthorizationTransaction: AuthorizationScope {
 		bundle: &PolicyBundle,
 		actor: &str,
 	) -> Result<i64>;
-	async fn commit(self: Box<Self>) -> Result<()>;
 }
 
-#[async_trait]
+/// Work that borrows one [`AuthorizationTransaction`] and leaves the transaction with its scope.
+pub type AuthorizationTransactionWork<'o> = Box<
+	dyn for<'s> FnOnce(
+			&'s mut dyn AuthorizationTransaction,
+			Within<'s, 'o>,
+		) -> BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 pub trait AuthorizationStore: Send + Sync {
-	async fn begin(&self, scope: &TenancyScope) -> Result<Box<dyn AuthorizationTransaction>>;
+	fn with_transaction<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		scope: &'o TenancyScope,
+		work: AuthorizationTransactionWork<'o>,
+	) -> BoxFuture<'o, Result<()>>;
 }
 
 #[async_trait]
@@ -48,9 +66,21 @@ pub trait ModelCatalog: Send + Sync {
 	}
 }
 
+/// Sink receiving streamed request bytes for disk-backed Closing Extraction
+/// capture (ADR 0246). Implementations never retain the request body in RAM.
+pub trait RequestCaptureSink: Send {
+	fn write_chunk(&mut self, bytes: &[u8]) -> Result<()>;
+	fn finish(self: Box<Self>) -> Result<()>;
+	fn abort(self: Box<Self>);
+}
+
 /// Receives sanitized Inference Progress while an adapter streams. `offer`
 /// never blocks inference; implementations coalesce or drop under pressure.
 pub trait InferenceProgressSink: Send + Sync {
+	/// Present only for an instrumented Native inference.
+	fn cache_probe(&self) -> Option<&cache::CacheProbe> {
+		None
+	}
 	fn offer(&self, progress: aidash_domain::provider::progress::InferenceProgress);
 
 	/// Optional capture of the body sent by the provider adapter. No transport
@@ -62,6 +92,18 @@ pub trait InferenceProgressSink: Send + Sync {
 		_body: &serde_json::Value,
 		_session: Option<&str>,
 	) {
+	}
+	/// Begin streaming a text-only Closing Extraction capture straight to disk
+	/// (ADR 0246). Returns `None` when disabled or when the disk spool is full
+	/// (spool exhaustion never fails ordinary inference).
+	fn begin_request_capture(
+		&self,
+		_wire: aidash_domain::model::WireApi,
+		_provider: &str,
+		_session: Option<&str>,
+		_content_length: u64,
+	) -> Option<Box<dyn RequestCaptureSink>> {
+		None
 	}
 	fn replay_request(
 		&self,
@@ -91,54 +133,43 @@ impl InferenceProgressSink for NoProgress {
 	fn offer(&self, _: aidash_domain::provider::progress::InferenceProgress) {}
 }
 
-/// Pre-dispatch admission permit returned by [`ModelProvider::admit`].
-/// Holds any dependency-outage lease acquired before durable dispatch state is
-/// written; callers that abort before [`Self::infer`] must invoke
-/// [`Self::release`].
-#[async_trait]
-pub trait AdmittedInference: Send {
-	async fn infer(
-		self: Box<Self>,
-		request: aidash_domain::provider::ModelRequest,
-		progress: &dyn InferenceProgressSink,
-	) -> Result<aidash_domain::provider::ModelResponse>;
-
-	/// Release any held pre-dispatch admission lease when the caller aborts
-	/// before calling [`Self::infer`].
-	async fn release(self: Box<Self>) {}
-}
-
-struct DirectInference<'a, P: ?Sized>(&'a P);
-
-#[async_trait]
-impl<P: ModelProvider + ?Sized> AdmittedInference for DirectInference<'_, P> {
-	async fn infer(
-		self: Box<Self>,
-		request: aidash_domain::provider::ModelRequest,
-		progress: &dyn InferenceProgressSink,
-	) -> Result<aidash_domain::provider::ModelResponse> {
-		self.0.infer(request, progress).await
-	}
-}
-
 /// One inference includes validation and the complete response body deadline.
 /// Streaming adapters assemble and validate the complete response themselves and
 /// offer only display data to `progress`; partial output never leaves the adapter
 /// as a `ModelResponse`.
 #[async_trait]
 pub trait ModelProvider: Send + Sync {
-	/// Acquire any pre-dispatch admission permit (such as a shared dependency
-	/// outage gate lease) before recording durable dispatch state or contacting
-	/// the provider.
-	async fn admit(&self) -> Result<Box<dyn AdmittedInference + '_>> {
-		Ok(Box::new(DirectInference(self)))
-	}
-
 	async fn infer(
 		&self,
+		outside: &mut crate::OutsideTx,
 		request: aidash_domain::provider::ModelRequest,
 		progress: &dyn InferenceProgressSink,
 	) -> Result<aidash_domain::provider::ModelResponse>;
+
+	/// Pass the provider's shared gate before anything about the call is
+	/// recorded, so a refusal here leaves no Usage Record or Inference Attempt
+	/// and spends no allowance (#1707). The grant waits in `retry` for
+	/// [`Self::infer_attempt`]; dropping `retry` gives an unused grant back.
+	async fn admit(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_retry: &mut crate::model_calls::PlanRetry,
+	) -> Result<()> {
+		Ok(())
+	}
+
+	/// Issue at most one provider request for an admitted Inference Attempt.
+	/// A refreshed Plan credential returns the unsatisfied request to the
+	/// caller for a fresh admission after settling the refused attempt.
+	async fn infer_attempt(
+		&self,
+		outside: &mut crate::OutsideTx,
+		request: aidash_domain::provider::ModelRequest,
+		progress: &dyn InferenceProgressSink,
+		_retry: &mut crate::model_calls::PlanRetry,
+	) -> Result<aidash_domain::provider::ModelResponse> {
+		self.infer(outside, request, progress).await
+	}
 }
 
 /// Resolve a named credential at use time so rotation does not require a restart.
@@ -157,6 +188,7 @@ pub trait DeploymentObserver: Send + Sync {
 pub trait EmbeddingProvider: Send + Sync {
 	async fn embed(
 		&self,
+		outside: &mut crate::OutsideTx,
 		config: &aidash_domain::semantic::EmbeddingConfig,
 		input: aidash_domain::semantic::EmbeddingInput<'_>,
 	) -> Result<aidash_domain::semantic::Embedding>;
@@ -219,6 +251,11 @@ pub trait ExecutionRecoveryStore: Send + Sync {
 	) -> Result<Option<crate::connection_wait::Policy>> {
 		Ok(None)
 	}
+	/// Whether the Run's Task belongs to the Task tree of a Work Queue item
+	/// (#1403). Such a Run waits out a Throttle without spending an attempt.
+	async fn work_queue_item(&self, _run: &aidash_domain::Run) -> Result<bool> {
+		Ok(false)
+	}
 	async fn connection_request(
 		&self,
 		_run: &aidash_domain::Run,
@@ -228,13 +265,18 @@ pub trait ExecutionRecoveryStore: Send + Sync {
 		Err(crate::Error::Forbidden)
 	}
 	async fn leased_run(&self, token: uuid::Uuid) -> Result<Option<aidash_domain::Run>>;
-	async fn save(&self, run: &aidash_domain::Run, token: uuid::Uuid, event: &str) -> Result<()>;
+	async fn save(
+		&self,
+		run: &aidash_domain::Run,
+		token: uuid::Uuid,
+		event: aidash_domain::run_state::RunEventKind,
+	) -> Result<()>;
 	async fn pause(
 		&self,
 		run: &aidash_domain::Run,
 		token: uuid::Uuid,
 		reason: &str,
-		event: &str,
+		event: crate::recovery::Pause,
 		refusal: Option<&aidash_domain::tool::AuthorityRefusal>,
 	) -> Result<()>;
 	async fn pause_semantic(
@@ -281,8 +323,6 @@ pub mod nodes;
 pub mod semantic;
 
 pub mod authorization;
-
-pub mod graph;
 
 pub mod capabilities;
 

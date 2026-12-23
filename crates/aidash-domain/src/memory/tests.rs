@@ -12,6 +12,115 @@ fn tenant_memory_scope_widens_only_for_the_same_agent_and_tenant() {
 }
 
 #[test]
+fn foreign_facts_keep_their_admission_audience_and_duty() {
+	let default = RecallAudience {
+		scope: SharingScope::default(),
+		same_thread: false,
+		legacy_agent_sharing: false,
+		duty: None,
+	};
+	assert_eq!(default.scope, SharingScope::TenantAgent);
+	assert!(!default.permits(false, true, None));
+	let opted_in = RecallAudience {
+		legacy_agent_sharing: true,
+		..default
+	};
+	assert!(opted_in.permits(false, true, None));
+	assert!(!opted_in.permits(false, false, None));
+	assert!(default.permits(true, true, None));
+	assert!(!default.permits(true, false, None));
+	let duty = Some(Uuid::new_v4());
+	let peer = RecallAudience { duty, ..default };
+	assert!(peer.permits(true, false, duty));
+	assert!(!default.permits(true, true, duty));
+	assert!(!peer.permits(true, true, Some(Uuid::new_v4())));
+	// A Duty's facts cross its Threads even where the Tenant stays within one.
+	assert!(
+		RecallAudience {
+			scope: SharingScope::Thread,
+			..peer
+		}
+		.permits(true, true, duty)
+	);
+	let local = RecallAudience {
+		same_thread: true,
+		..default
+	};
+	assert!(local.permits(false, false, duty));
+	assert!(local.permits(true, false, None));
+	assert!(local.permits(true, true, duty));
+	assert!(
+		RecallAudience {
+			scope: SharingScope::Thread,
+			..local
+		}
+		.permits(true, false, None)
+	);
+}
+
+#[test]
+fn a_node_shared_fact_from_a_duty_stays_with_that_duty() {
+	let duty = Some(Uuid::new_v4());
+	let other = RecallAudience {
+		scope: SharingScope::Thread,
+		same_thread: false,
+		legacy_agent_sharing: false,
+		duty: None,
+	};
+	// Node sharing ignores the Tenant scope and the Agent...
+	assert!(other.permits_node_shared(None));
+	// ...but not the Duty that a source Run worked for.
+	assert!(!other.permits_node_shared(duty));
+	let peer = RecallAudience { duty, ..other };
+	assert!(peer.permits_node_shared(duty));
+	assert!(peer.permits_node_shared(None));
+	assert!(!peer.permits_node_shared(Some(Uuid::new_v4())));
+	assert!(
+		RecallAudience {
+			same_thread: true,
+			..other
+		}
+		.permits_node_shared(duty)
+	);
+}
+
+#[test]
+fn only_a_drive_file_has_no_source_thread_and_run_sources_name_their_run() {
+	let run = Uuid::new_v4();
+	let journal = Evidence::JournalRange {
+		run_id: run,
+		from_seq: 1,
+		through_seq: 1,
+	};
+	let result = Evidence::Run {
+		id: run,
+		revision: 1,
+		digest: "d".into(),
+	};
+	let message = Evidence::Message {
+		id: Uuid::new_v4(),
+		revision: 1,
+		digest: "d".into(),
+	};
+	let file = Evidence::DriveFile {
+		file: crate::drive::FileEvidence {
+			drive_id: Uuid::new_v4(),
+			version: 1,
+			entry_id: Uuid::new_v4(),
+			digest: "d".into(),
+		},
+	};
+	assert_eq!(journal.run_id(), Some(run));
+	assert_eq!(result.run_id(), Some(run));
+	assert_eq!(message.run_id(), None);
+	assert_eq!(file.run_id(), None);
+	assert!(file.threadless());
+	for source in [&journal, &result, &message] {
+		assert!(!source.threadless(), "{source:?}");
+	}
+}
+
+#[test]
 fn policy_accepts_agent_roles_without_embedding() {
 	let mut value: serde_json::Value = serde_json::from_str(include_str!(
 		"../../../../tests/fixtures/native_memory_policy_baseline.json"
@@ -372,6 +481,9 @@ fn causal_extraction_binds_only_admitted_batch_ids_and_keeps_claims_unverified()
 			effect: 1,
 			weight: 0.8,
 		}],
+		topic_slug: None,
+		title: None,
+		summary: None,
 	};
 	let admit = |batch: Extraction| batch.admit(std::slice::from_ref(&proof), &bounds());
 	let result = admit(batch())
@@ -461,6 +573,9 @@ fn an_unadmittable_fact_is_dropped_without_losing_the_batch(
 				weight: 0.7,
 			},
 		],
+		topic_slug: None,
+		title: None,
+		summary: None,
 	};
 
 	// Act
@@ -1167,6 +1282,8 @@ fn decay_policy_validation_and_legacy_serde_byte_identity() {
 #[case::change_class("change_class", serde_json::json!("metadata_only"))]
 #[case::exemption("exempt", serde_json::json!(true))]
 #[case::index_only("index_only", serde_json::json!(true))]
+#[case::verification("verification", serde_json::json!("verified"))]
+#[case::verified_flag("verified", serde_json::json!(true))]
 fn a_caller_label_cannot_exempt_a_memory_change(
 	#[case] key: &str,
 	#[case] label: serde_json::Value,

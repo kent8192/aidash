@@ -67,7 +67,7 @@ impl Scope {
 	fn call(&mut self, name: &str) -> Result<()> {
 		self.calls.push(name.into());
 		if self.failure.as_deref() == Some(name) {
-			Err(Error::External(format!("fault:{name}")))
+			Err(Error::Internal(format!("fault:{name}")))
 		} else {
 			Ok(())
 		}
@@ -243,14 +243,18 @@ impl RemoteCommandEffects for Scope {
 				revision,
 				next,
 				through,
-				..
-			} => json!({"kind":"transition","revision":revision,"next":next,"through":through}),
+				reason,
+				settlement,
+			} => {
+				json!({"kind":"transition","revision":revision,"next":next,"through":through,"reason":reason,"settlement":settlement})
+			}
 			Effect::Complete {
 				completion,
 				through,
 				abandon,
+				settlement,
 			} => {
-				json!({"kind":"completion","completion":completion,"through":through,"abandon":abandon})
+				json!({"kind":"completion","completion":completion,"through":through,"abandon":abandon,"settlement":settlement})
 			}
 			Effect::ChildGoal { child, goal } => json!({"child":child,"goal":goal}),
 			Effect::GoalVerdict { verdict } => json!({"kind":"goal_verdict","verdict":verdict}),
@@ -492,7 +496,7 @@ async fn port_failures_stop_the_procedure_at_the_failed_boundary(
 ) {
 	scope.failure = Some(failure.into());
 	assert!(
-		matches!(run(&mut scope,"message",&json!({"key":"id","content":"saved"})).await,Err(Error::External(message)) if message==format!("fault:{failure}"))
+		matches!(run(&mut scope,"message",&json!({"key":"id","content":"saved"})).await,Err(Error::Internal(message)) if message==format!("fault:{failure}"))
 	);
 	assert_eq!(scope.calls.last().unwrap(), failure);
 }
@@ -730,43 +734,76 @@ impl HandingScope {
 		}
 	}
 }
-#[async_trait]
 impl HandOnRepository for Handing {
-	type Scope = HandingScope;
-	async fn begin(&self, chain: &[String]) -> Result<Self::Scope> {
-		self.calls
-			.lock()
-			.unwrap()
-			.push(format!("begin:{}", chain.join(",")));
-		Ok(HandingScope {
-			revoked: self.revoked,
-			refused: self.refused,
-			calls: self.calls.clone(),
-			chain: chain.to_vec(),
+	fn with_scope<'o>(
+		&'o self,
+		_outside: &'o mut crate::OutsideTx,
+		chain: &'o [String],
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn HandOnScope,
+					crate::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			self.calls
+				.lock()
+				.unwrap()
+				.push(format!("begin:{}", chain.join(",")));
+			let mut scope = HandingScope {
+				revoked: self.revoked,
+				refused: self.refused,
+				calls: self.calls.clone(),
+				chain: chain.to_vec(),
+			};
+			let result = work(&mut scope, std::marker::PhantomData).await;
+			scope
+				.calls
+				.lock()
+				.unwrap()
+				.push(if result.is_ok() { "commit" } else { "refuse" }.into());
+			result
 		})
 	}
-	async fn delegate(&self, chain: Vec<String>, onward: &Onward) -> Result<Delegation> {
-		self.calls
-			.lock()
-			.unwrap()
-			.push(format!("delegate:{}", chain.len()));
-		Ok(Delegation {
-			task_id: onward.child,
-			node_id: onward.node.clone(),
-			agent_id: onward.agent.id.clone(),
-			agent_version: onward.agent.version.clone(),
+	fn delegate<'o>(
+		&'o self,
+		chain: Vec<String>,
+		onward: &'o Onward,
+	) -> futures_util::future::BoxFuture<'o, Result<Delegation>> {
+		Box::pin(async move {
+			self.calls
+				.lock()
+				.unwrap()
+				.push(format!("delegate:{}", chain.len()));
+			Ok(Delegation {
+				task_id: onward.child,
+				node_id: onward.node.clone(),
+				agent_id: onward.agent.id.clone(),
+				agent_version: onward.agent.version.clone(),
+			})
 		})
 	}
-	async fn save_replay(&self, grant: Uuid, replay: &OnwardReplay, result: &Value) -> Result<()> {
-		self.calls.lock().unwrap().push("save".into());
-		if self.save_fails {
-			return Err(Error::External("fault:save".into()));
-		}
-		self.saved
-			.lock()
-			.unwrap()
-			.push((grant, replay.clone(), result.clone()));
-		Ok(())
+	fn save_replay<'o>(
+		&'o self,
+		_outside: &'o mut crate::OutsideTx,
+		grant: Uuid,
+		replay: &'o OnwardReplay,
+		result: &'o Value,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			self.calls.lock().unwrap().push("save".into());
+			if self.save_fails {
+				return Err(Error::Internal("fault:save".into()));
+			}
+			self.saved
+				.lock()
+				.unwrap()
+				.push((grant, replay.clone(), result.clone()));
+			Ok(())
+		})
 	}
 }
 #[async_trait]
@@ -811,10 +848,6 @@ impl HandOnScope for HandingScope {
 		}
 		Ok(())
 	}
-	async fn finish(self, result: Result<()>) -> Result<()> {
-		self.call(if result.is_ok() { "commit" } else { "refuse" });
-		result
-	}
 }
 fn handed() -> Onward {
 	Onward {
@@ -847,7 +880,21 @@ async fn a_grant_revoked_after_the_lease_hands_nothing_on() {
 		revoked: true,
 		..Default::default()
 	};
-	let result = hand_on(&home, "root", Uuid::from_u128(4), chain(), handed()).await;
+	let result = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			hand_on(
+				&home,
+				outside,
+				"root",
+				Uuid::from_u128(4),
+				chain(),
+				handed(),
+			)
+			.await
+		},
+	))
+	.await;
 	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
 	assert_eq!(
 		home.calls(),
@@ -878,7 +925,11 @@ async fn a_live_grant_hands_on_only_what_its_whole_chain_may(
 		refused,
 		..Default::default()
 	};
-	let result = hand_on(&home, root, Uuid::from_u128(4), chain(), handed()).await;
+	let result = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| hand_on(&home, outside, root, Uuid::from_u128(4), chain(), handed()).await,
+	))
+	.await;
 	let calls = home.calls();
 	if handed_on {
 		let result = result.unwrap();
@@ -914,9 +965,22 @@ async fn a_hand_on_whose_answer_is_not_saved_still_answers_it() {
 		save_fails: true,
 		..Default::default()
 	};
-	let result = hand_on(&home, "root", Uuid::from_u128(4), chain(), handed())
-		.await
-		.unwrap();
+	let result = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			hand_on(
+				&home,
+				outside,
+				"root",
+				Uuid::from_u128(4),
+				chain(),
+				handed(),
+			)
+			.await
+		},
+	))
+	.await
+	.unwrap();
 	assert_eq!(result["node_id"], "aidash://third/quiet-falcon-4f8k2m1z");
 	assert_eq!(home.calls().last().unwrap(), "save");
 }
@@ -993,8 +1057,110 @@ async fn a_remote_run_discovers_from_its_homes_task_node_and_rechecks_the_grant(
 	));
 }
 #[rstest]
+#[tokio::test]
+async fn remote_failure_accepts_the_declared_kind_without_private_text(mut scope: Scope) {
+	let data =
+		json!({"key":"id","revision":8,"status":"FAILED","through_seq":0,"reason":"could_not"});
+	run(&mut scope, "run_message_terminal_transition", &data)
+		.await
+		.unwrap();
+	assert_eq!(scope.applied[0]["effect"]["reason"], "could_not");
+}
+
+fn frozen(disposition: aidash_domain::settlement::RunDisposition) -> Value {
+	use aidash_domain::settlement::{AttemptId, SettlementId, SettlementOutcome, SettlementRecord};
+	let run = Uuid::from_u128(1);
+	let attempt = AttemptId::for_run(run, 0);
+	json!(
+		SettlementRecord::new(
+			SettlementId::for_attempt(attempt),
+			SettlementOutcome::RunAttempt {
+				task_id: Uuid::from_u128(2),
+				run_id: run,
+				attempt_id: attempt,
+				disposition,
+			},
+			vec![],
+			vec![],
+			vec![aidash_domain::settlement::UnrecordedCallRecord {
+				invocation_id: Uuid::from_u128(77),
+				tool: "shell".into(),
+				moved_on: false,
+			}],
+			None,
+			"2030-01-01T00:00:00Z".parse().unwrap(),
+		)
+		.unwrap()
+	)
+}
+
+/// The Home stores what the executing Node froze, so the effect has to carry
+/// it: a checked but dropped record loses its Unrecorded Calls.
+#[rstest]
+#[tokio::test]
+async fn a_frozen_settlement_reaches_the_home_effect(mut scope: Scope) {
+	use aidash_domain::settlement::{ApplicationFailureCode, BoundaryFailure, RunDisposition};
+	let completed = frozen(RunDisposition::Completed { verdict_ref: None });
+	let failed = frozen(RunDisposition::Failed {
+		failure: BoundaryFailure::Application(ApplicationFailureCode::Unclassified),
+	});
+	let task = Uuid::from_u128(2);
+	let key = "id";
+	let mut complete = json!({
+		"key":key,"settlement_version":3,"settlement":completed,"through_seq":0,
+		"completion":aidash_domain::deliverable::Completion::new(
+			task,
+			key,
+			"saved".into(),
+			None,
+		),
+	});
+	complete["completion"]["message_id"] = json!(
+		aidash_domain::deliverable::Completion::message_id(task, key)
+	);
+	run(&mut scope, "run_message_complete", &complete)
+		.await
+		.unwrap();
+	assert_eq!(scope.applied[0]["effect"]["settlement"], completed);
+
+	let transition = json!({
+		"revision":8,"status":"FAILED","through_seq":0,"settlement_version":3,"settlement":failed
+	});
+	run(&mut scope, "run_message_terminal_transition", &transition)
+		.await
+		.unwrap();
+	assert_eq!(scope.applied[1]["effect"]["settlement"], failed);
+}
+
+#[rstest]
+#[case::another_end(json!({"settlement_version":3,"settlement":frozen(
+	aidash_domain::settlement::RunDisposition::Completed { verdict_ref: None }
+)}), "The settlement does not end the Task that way")]
+#[case::none(json!({"settlement_version":3}), "Invalid v3 completion settlement record")]
+#[case::earlier_version(json!({"settlement_version":2,"settlement":{}}), "This settlement version carries no settlement record")]
+#[case::unknown_version(json!({"settlement_version":4}), "Unsupported completion settlement version")]
+#[tokio::test]
+async fn a_terminal_transition_needs_the_settlement_its_version_names(
+	mut scope: Scope,
+	#[case] extra: Value,
+	#[case] message: &str,
+) {
+	let mut data = json!({"revision":8,"status":"FAILED","through_seq":0});
+	for (name, value) in extra.as_object().unwrap() {
+		data[name] = value.clone();
+	}
+	assert!(matches!(
+		run(&mut scope, "run_message_terminal_transition", &data).await,
+		Err(Error::Invalid(error)) if error == message
+	));
+	assert!(scope.applied.is_empty());
+}
+
+#[rstest]
+#[case::private("run_message_terminal_transition",json!({"key":"id","revision":8,"status":"FAILED","through_seq":0,"reason":"private"}),"invalid remote failure reason")]
 #[case::terminal("run_message_terminal_transition",json!({"key":"id","revision":8,"status":"COMPLETED","through_seq":-1}),"invalid terminal sequence")]
 #[case::complete("run_message_complete",json!({"key":"id","settlement_version":2,"completion":aidash_domain::deliverable::Completion::new(Uuid::nil(), "id", "saved".into(), None),"through_seq":-1}),"Invalid completion settlement identity")]
+#[case::complete_v3_bad_record("run_message_complete",json!({"key":"id","settlement_version":3,"completion":aidash_domain::deliverable::Completion::new(Uuid::from_u128(2), "id", "saved".into(), None),"through_seq":0,"settlement":{"invalid":true}}),"Invalid v3 completion settlement record")]
 #[tokio::test]
 async fn negative_terminal_boundaries_fail_before_persistence(
 	mut scope: Scope,
@@ -1111,6 +1277,9 @@ async fn audit_effects_bind_the_saved_task_grant_and_admission_without_protected
 async fn history_rechecks_disclosure_for_every_stored_message(mut scope: Scope) {
 	scope.history = (10..12)
 		.map(|id| Message {
+			causing_event: None,
+			dedup_key: None,
+			trace_id: None,
 			id: Uuid::from_u128(id),
 			thread_id: scope.task.thread_id,
 			sender: "human@aidash://peer".into(),
@@ -1156,7 +1325,7 @@ async fn chunk_size_errors_follow_the_original_record_disclosure_check(mut scope
 async fn a_missing_output_identifier_rejects_the_effect_before_journaling(mut scope: Scope) {
 	scope.output = None;
 	assert!(
-		matches!(run(&mut scope,"message",&json!({"key":"id","content":"saved"})).await,Err(Error::External(message)) if message=="remote output identifier missing")
+		matches!(run(&mut scope,"message",&json!({"key":"id","content":"saved"})).await,Err(Error::Upstream(failure)) if failure.to_string()=="remote output identifier missing")
 	);
 	assert!(scope.journal.is_empty());
 	assert_eq!(scope.calls.last().unwrap(), "apply");

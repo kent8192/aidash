@@ -9,7 +9,7 @@ use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::db::orm::{Model, QueryRow};
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait, LockType, OnConflict, PostgresQueryBuilder, Query,
+	Alias, ColumnRef, Expr, ExprTrait, OnConflict, PostgresQueryBuilder, Query,
 	QueryStatementBuilder, SimpleExpr,
 };
 use serde_json::Value;
@@ -60,6 +60,39 @@ impl Definition {
 			definition(tx, id, version).await?.metadata.into_inner(),
 		)?)
 	}
+
+	/// Reads a stored definition without taking a `Registry` lock so callers
+	/// can discover a full binding closure and lock its keys in ascending order.
+	pub(crate) async fn read_in_unlocked(
+		tx: &mut dyn TransactionExecutor,
+		id: &str,
+		version: &str,
+	) -> Result<Option<Entry>> {
+		if let Some(definition) =
+			aidash_domain::registry::bindings::memory_defaults::definition(id, version)?
+		{
+			return Ok(Some(definition));
+		}
+		let (sql, values) = Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new(Definition::table_name()))
+			.and_where(Expr::col("tenant").eq(Expr::cust(SCOPE_TENANT)))
+			.and_where(
+				Expr::col("kind").is_in(
+					aidash_domain::registry::rules::REGISTRY_KINDS
+						.iter()
+						.copied(),
+				),
+			)
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.and_where(Expr::col("version").eq(Expr::value(version)))
+			.build(PostgresQueryBuilder);
+		let Some(row) = tx.fetch_optional(&sql, convert_values(values)).await? else {
+			return Err(Error::NotFound(format!("entity {id}@{version}")));
+		};
+		let row: Definition = serde_json::from_value(QueryRow::from_backend_row(row).data)?;
+		Ok(Some(serde_json::from_value(row.metadata.into_inner())?))
+	}
 }
 
 pub(crate) async fn definition(
@@ -67,7 +100,18 @@ pub(crate) async fn definition(
 	id: &str,
 	version: &str,
 ) -> Result<Definition> {
-	definition_where(tx, Expr::cust(SCOPE_TENANT).into(), id, version).await
+	if !crate::database::lock_order::gateway_found_late(
+		tx,
+		crate::database::lock_order::GatewayLock::Definition {
+			id: id.to_owned(),
+			version: version.to_owned(),
+		},
+	)
+	.await?
+	{
+		return Err(Error::NotFound(format!("entity {id}@{version}")));
+	}
+	definition_where(tx, Expr::cust(SCOPE_TENANT).into(), id, version, false).await
 }
 
 /// A definition of a named Tenant, for work in a Deployment Scope that acts
@@ -78,7 +122,7 @@ pub(crate) async fn definition_of(
 	id: &str,
 	version: &str,
 ) -> Result<Definition> {
-	definition_where(tx, Expr::value(tenant).into(), id, version).await
+	definition_where(tx, Expr::value(tenant).into(), id, version, true).await
 }
 
 async fn definition_where(
@@ -86,8 +130,10 @@ async fn definition_where(
 	tenant: SimpleExpr,
 	id: &str,
 	version: &str,
+	direct_lock: bool,
 ) -> Result<Definition> {
-	let (sql, values) = Query::select()
+	let mut selection = Query::select();
+	selection
 		.column(ColumnRef::Asterisk)
 		.from(Alias::new(Definition::table_name()))
 		.and_where(Expr::col("tenant").eq(tenant))
@@ -99,13 +145,27 @@ async fn definition_where(
 			),
 		)
 		.and_where(Expr::col("id").eq(Expr::value(id)))
-		.and_where(Expr::col("version").eq(Expr::value(version)))
-		.lock(LockType::Share)
-		.build(PostgresQueryBuilder);
-	let row = tx
-		.fetch_optional(&sql, convert_values(values))
+		.and_where(Expr::col("version").eq(Expr::value(version)));
+	let row = if direct_lock {
+		use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+		let keys = vec![LockKey::Text(format!("{id}@{version}"))];
+		let behavior = lock_order::late_in(tx, LockResource::Registry, &keys).await?;
+		lock_order::query_optional(
+			tx,
+			LockResource::Registry,
+			keys,
+			LockMode::Share,
+			behavior,
+			selection,
+			None,
+		)
 		.await?
-		.ok_or_else(|| Error::NotFound(format!("entity {id}@{version}")))?;
+		.map(crate::database::native::Row::into_inner)
+	} else {
+		let (sql, values) = selection.build(PostgresQueryBuilder);
+		tx.fetch_optional(&sql, convert_values(values)).await?
+	}
+	.ok_or_else(|| Error::NotFound(format!("entity {id}@{version}")))?;
 	Ok(serde_json::from_value(
 		QueryRow::from_backend_row(row).data,
 	)?)
@@ -137,23 +197,58 @@ pub(crate) async fn insert_definition(
 			.do_nothing()
 			.to_owned(),
 		)
+		.returning([Alias::new("id")])
 		.build(PostgresQueryBuilder);
 	let inserted = tx
-		.execute(&sql, convert_values(values))
+		.fetch_optional(&sql, convert_values(values))
 		.await?
-		.rows_affected
-		!= 0;
-	if definition(tx, &entry.id, &entry.version)
-		.await?
-		.metadata
-		.into_inner()
-		!= value
+		.is_some();
+	// Only check an existing row on conflict; a freshly inserted row already
+	// matches `value` and re-locking it after a sorted pre-lock pass inverts
+	// Registry's key order.
+	if !inserted
+		&& definition(tx, &entry.id, &entry.version)
+			.await?
+			.metadata
+			.into_inner()
+			!= value
 	{
 		return Err(Error::Conflict(
 			"published versions are immutable; choose a new version".into(),
 		));
 	}
 	Ok(inserted)
+}
+
+/// Overwrites a system declaration's stored bytes with the running build's.
+/// Only startup seeding calls this (ADR 0202); Tenant registration never does.
+pub(crate) async fn replace_definition(
+	tx: &mut dyn TransactionExecutor,
+	entry: &Entry,
+) -> Result<()> {
+	let (sql, values) = Query::update()
+		.table(Alias::new(Definition::table_name()))
+		.value(Alias::new("kind"), Expr::value(&entry.kind))
+		.value(
+			Alias::new("metadata"),
+			Expr::value(serde_json::to_value(entry)?),
+		)
+		.and_where(Expr::col("tenant").eq(Expr::cust(SCOPE_TENANT)))
+		.and_where(Expr::col("id").eq(Expr::value(&entry.id)))
+		.and_where(Expr::col("version").eq(Expr::value(&entry.version)))
+		.build(PostgresQueryBuilder);
+	if tx
+		.execute(&sql, convert_values(values))
+		.await?
+		.rows_affected
+		!= 1
+	{
+		return Err(Error::NotFound(format!(
+			"entity {}@{}",
+			entry.id, entry.version
+		)));
+	}
+	Ok(())
 }
 
 pub(crate) async fn documents(

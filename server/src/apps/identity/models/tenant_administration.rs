@@ -30,9 +30,7 @@ use uuid::Uuid;
 /// Who decided a Registration Request or disabled a Mapping.
 #[derive(Clone)]
 pub(crate) enum AdministrationActor {
-	/// The deployment's Deployment Administrator bearer token.
-	DeploymentAdministratorBearer,
-	/// A browser session holding an enabled Deployment Administrator grant.
+	/// A named person holding an enabled Deployment Administrator grant.
 	DeploymentAdministrator {
 		identity: Uuid,
 	},
@@ -78,7 +76,6 @@ impl AdministrationActor {
 	/// Retains the existing `decision_actor` format of Registration Requests.
 	pub(crate) fn decision_actor(&self) -> String {
 		match self {
-			Self::DeploymentAdministratorBearer => "deployment-administrator-bearer".into(),
 			Self::DeploymentAdministrator { identity } => format!("oidc:{identity}"),
 			Self::TenantAdministrator(administrator) => {
 				if let Some(caller) =
@@ -109,7 +106,6 @@ impl AdministrationActor {
 
 	fn parts(&self) -> (&'static str, Option<Uuid>, Option<Uuid>) {
 		match self {
-			Self::DeploymentAdministratorBearer => ("deployment_administrator", None, None),
 			Self::DeploymentAdministrator { identity } => {
 				("deployment_administrator", Some(*identity), None)
 			}
@@ -328,7 +324,7 @@ impl TenantAdministrator {
 				.all_with_db(tx)
 				.await?
 				.into_iter()
-				.filter_map(|tenant| tenant.created_by_identity)
+				.filter_map(|tenant| tenant.created_by_identity_id)
 				.filter(|identity| ids.contains(identity)),
 		);
 		Ok(chose)
@@ -429,6 +425,25 @@ impl TenantAdministrator {
 	) -> Result<Snapshot> {
 		self.identity
 			.lock_native(tx, exclusive, Some(&self.policy))
+			.await
+	}
+
+	/// [`Self::lock`], with the Tenant row locked for a change of its settings.
+	pub(crate) async fn lock_settings(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		exclusive: bool,
+	) -> Result<Snapshot> {
+		let snapshot =
+			super::AuthorizationBundle::lock_snapshot(tx, self.tenant(), exclusive).await?;
+		crate::apps::identity::repositories::embedding_settings::lock_tenant(
+			tx,
+			self.tenant(),
+			crate::database::lock_order::LockMode::Update,
+		)
+		.await?;
+		self.identity
+			.lock_holder(tx, snapshot, Some(&self.policy))
 			.await
 	}
 
@@ -541,8 +556,8 @@ impl TenantAdministrator {
 		let Some((evaluation, decision)) = self.denial.lock().expect("denial lock").take() else {
 			return Ok(());
 		};
-		let mut tx = pool.begin(&self.scope()?).await?.into_executor().await?;
-		AuthorizationDecision::append(tx.as_mut(), self.tenant(), &evaluation, &decision).await?;
+		let mut tx = pool.begin_audit(&self.scope()?).await?;
+		AuthorizationDecision::append(&mut *tx, self.tenant(), &evaluation, &decision).await?;
 		tx.commit().await?;
 		Ok(())
 	}
@@ -576,6 +591,31 @@ impl TenantAdministrator {
 }
 
 impl TenantAdministrator {
+	pub(crate) async fn cache_diagnostics(
+		&self,
+		db: &Pool,
+		filters: &crate::apps::execution::repositories::cache_report::Filters,
+	) -> Result<aidash_domain::provider::cache::report::Report> {
+		db.atomic(&self.scope()?, async |tx| {
+			let snapshot = self.lock(tx, false).await?;
+			if !self
+				.allowed(
+					tx,
+					&snapshot,
+					rules::BUDGET_MANAGE,
+					self.tenant(),
+					json!({}),
+				)
+				.await?
+			{
+				return Err(Error::Forbidden);
+			}
+			crate::apps::execution::repositories::cache_report::read(tx, self.tenant(), filters)
+				.await
+		})
+		.await
+	}
+
 	/// The Tenant Administrator and Registry actions this caller holds.
 	/// Ordinary members receive no administration actions and no policy details.
 	pub(crate) async fn overview(&self, db: &Pool) -> Result<TenantAdministration> {
@@ -654,7 +694,7 @@ impl TenantAdministrator {
 			let mut decisions = vec![];
 			for (id, subject) in candidates {
 				if mapped.contains(id)
-					|| aidash_domain::identity::tenant_administration::is_configurator_subject(id)
+					|| aidash_domain::identity::tenant_administration::is_builtin_agent_subject(id)
 				{
 					continue;
 				}
@@ -937,14 +977,12 @@ impl TenantAdministrator {
 			if self.own_subjects(tx).await?.contains(&subject) {
 				return Err(Error::Forbidden);
 			}
-			self.require(
-				tx,
+			let (evaluation, decision) = self.authorize(
 				&snapshot,
 				rules::SUBJECT_GROUP_UPDATE,
 				&subject,
 				json!({"groups": input.groups}),
-			)
-			.await?;
+			)?;
 			if rules::replace_assignable_memberships(&mut snapshot.bundle, &subject, &input.groups)?
 			{
 				self.require_remaining_administrator(tx, &snapshot.bundle, None)
@@ -965,6 +1003,7 @@ impl TenantAdministrator {
 					)
 					.await?;
 			}
+			AuthorizationDecision::append(tx, self.tenant(), &evaluation, &decision).await?;
 			Ok(Membership {
 				groups: rules::memberships(&snapshot.bundle, &subject),
 				subject,

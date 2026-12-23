@@ -14,6 +14,7 @@ struct Memory {
 	binding: Option<(Uuid, String)>,
 	bound_run: Option<Uuid>,
 	cleared: Vec<Uuid>,
+	stopped_duties_for: Vec<Uuid>,
 	read_loads: usize,
 	locked_loads: usize,
 	runtime_hosts: Vec<HostAllowlist>,
@@ -131,6 +132,11 @@ impl ScratchScope for Memory {
 	}
 	async fn delete(&mut self, id: Uuid) -> Result<()> {
 		self.spaces.remove(&id);
+		Ok(())
+	}
+	async fn stop_duties(&mut self, space: &ScratchSpace) -> Result<()> {
+		assert_eq!(space.state, ScratchState::Deleted);
+		self.stopped_duties_for.push(space.id);
 		Ok(())
 	}
 	async fn clear_contents(&mut self, id: Uuid) -> Result<()> {
@@ -281,6 +287,8 @@ async fn only_the_named_space_creator_can_clear_or_delete() {
 	clear(&mut scope, id, later).await.unwrap();
 	assert!(read(&mut scope, id, later).await.is_ok());
 	assert_eq!(scope.cleared, vec![id]);
+	// Clearing keeps the space in use, so it stops no Duty (#1377).
+	assert!(scope.stopped_duties_for.is_empty());
 	delete(&mut scope, id, later + Duration::days(15))
 		.await
 		.unwrap();
@@ -290,6 +298,7 @@ async fn only_the_named_space_creator_can_clear_or_delete() {
 			.is_err()
 	);
 	assert_eq!(scope.cleared, vec![id, id]);
+	assert_eq!(scope.stopped_duties_for, vec![id]);
 }
 
 #[tokio::test]

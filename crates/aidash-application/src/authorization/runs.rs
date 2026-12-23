@@ -2,27 +2,80 @@
 //! Pausing and cancelling never depend on what the Run has read, so they have
 //! their own check where a Subject's content-free management route answers them.
 use crate::{
-	Error, Result,
+	Error, OutsideTx, Result,
 	ports::authorization::runs::{RunControlRepository, RunControlScope},
 };
 use aidash_domain::{RunInspection, run_state::RunReadsBlock};
 use serde_json::json;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
-pub async fn resume(repository: &dyn RunControlRepository, id: Uuid) -> Result<RunInspection> {
-	let mut scope = repository.begin().await?;
-	let result = resume_in(scope.as_mut(), id).await;
-	let run = scope.finish(result).await?;
+
+async fn with_run_control(
+	repository: &dyn RunControlRepository,
+	outside: &mut OutsideTx,
+	work: impl for<'s> FnOnce(
+		&'s mut dyn RunControlScope,
+	) -> futures_util::future::BoxFuture<'s, Result<RunInspection>>
+	+ Send
+	+ '_,
+) -> Result<RunInspection> {
+	let slot = Arc::new(Mutex::new(None::<RunInspection>));
+	let slot_for_work = Arc::clone(&slot);
+	repository
+		.with_scope(
+			outside,
+			Box::new(move |scope, _within| {
+				Box::pin(async move {
+					let run = work(scope).await?;
+					*slot_for_work.lock().expect("run control slot") = Some(run);
+					Ok(())
+				})
+			}),
+		)
+		.await?;
+	slot.lock()
+		.expect("run control slot")
+		.take()
+		.ok_or_else(|| Error::Internal("run control scope lost its run".into()))
+}
+
+pub async fn resume(
+	repository: &dyn RunControlRepository,
+	outside: &mut OutsideTx,
+	id: Uuid,
+) -> Result<RunInspection> {
+	let run = with_run_control(repository, outside, move |scope| {
+		Box::pin(resume_in(scope, id))
+	})
+	.await?;
+	repository.committed(&run);
+	repository.notify();
+	Ok(run)
+}
+pub async fn recompact(
+	repository: &dyn RunControlRepository,
+	outside: &mut OutsideTx,
+	id: Uuid,
+	pause_id: Uuid,
+) -> Result<RunInspection> {
+	let run = with_run_control(repository, outside, move |scope| {
+		Box::pin(recompact_in(scope, id, pause_id))
+	})
+	.await?;
+	repository.committed(&run);
 	repository.notify();
 	Ok(run)
 }
 /// Whether the caller may control `id`, committing the authority read.
 pub async fn authorize_run(
 	repository: &dyn RunControlRepository,
+	outside: &mut OutsideTx,
 	id: Uuid,
 ) -> Result<RunInspection> {
-	let mut scope = repository.begin().await?;
-	let result = authorize(scope.as_mut(), id).await;
-	scope.finish(result).await
+	with_run_control(repository, outside, move |scope| {
+		Box::pin(authorize(scope, id))
+	})
+	.await
 }
 
 /// The current authority to control `id`: the Run is visible and `run.control`
@@ -118,6 +171,20 @@ pub async fn resume_in(scope: &mut dyn RunControlScope, id: Uuid) -> Result<RunI
 	scope.resume_run(id).await
 }
 
+pub async fn recompact_in(
+	scope: &mut dyn RunControlScope,
+	id: Uuid,
+	pause_id: Uuid,
+) -> Result<RunInspection> {
+	if !scope.is_human() {
+		return Err(Error::Forbidden);
+	}
+	authorize_resume(scope, id).await?;
+	let credential = scope.identity().credential_id;
+	scope.update_credential(id, credential).await?;
+	scope.recompact_run(id, pause_id).await
+}
+
 /// The local permissions a resume of `id` needs: the Thread, `run.control`, being the
 /// subject the Run acts for, and what the Run read and uses. A manual resume and the automatic
 /// resume after a lifted suspension (#876 decision 16) both ask it.
@@ -150,13 +217,17 @@ const CALL_KEY_LIMIT: usize = 256;
 /// A person answers the call a Run is paused on, so the Run goes on without it (#763).
 pub async fn decline_call(
 	repository: &dyn RunControlRepository,
+	outside: &mut OutsideTx,
 	id: Uuid,
 	call: &str,
 	rest_of_run: bool,
 ) -> Result<RunInspection> {
-	let mut scope = repository.begin().await?;
-	let result = decline_call_in(scope.as_mut(), id, call, rest_of_run).await;
-	let run = scope.finish(result).await?;
+	let call = call.to_owned();
+	let run = with_run_control(repository, outside, move |scope| {
+		Box::pin(async move { decline_call_in(scope, id, &call, rest_of_run).await })
+	})
+	.await?;
+	repository.committed(&run);
 	repository.notify();
 	Ok(run)
 }

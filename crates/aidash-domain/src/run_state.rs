@@ -10,16 +10,37 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 mod capability;
+mod causes;
+pub use causes::{
+	ACCOUNT_SUSPENDED, CurrentWait, IDENTITY_STATUS_UNAVAILABLE, RunCauses, TerminalCause,
+	TerminalKind, TransientError, UnrecordedCall, WaitKind,
+};
+pub mod contracts;
+pub use contracts::{
+	ActivationTrigger, AutoRecovery, EndingState, ExecutionLifecycle, HandoffBlock, HandoffContext,
+	HandoffReadiness, InputAdmission, InputDeferral, InputRefusal, ProgressContext,
+	ProgressContract, SchedulingContract, SettlementContract, TerminalOutcome,
+};
+pub mod machine;
+pub use machine::{
+	CardHandoffRequest, ControlEffect, EventPayload, InferenceCloseEffect, InterventionEffect,
+	LeaseEffect, OutageWaitRequest, RetryKind, RunEffects, RunEvent, RunEventKind, RunSlot,
+	RunTransition, StepObservation, TaskWaitCause, TaskWaitEntry, keep_safety_stop, next,
+};
+mod placement;
+pub use placement::PlacementWait;
 mod reads;
 mod row;
 mod summary;
 #[cfg(test)]
 mod tests;
+mod wake;
 pub use capability::{LeaseWait, PersistedCapability, StateRequirements};
 pub use reads::RunReadsBlock;
 pub use row::RawRun;
 pub use row::{RunInspection, RunMetadata};
 pub use summary::RunSummary;
+pub use wake::{WakeKind, WakeSchedule, wake_schedule};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -137,6 +158,7 @@ pub struct ToolCallState {
 	pub abandoning: Vec<crate::unassigned::UnassignedTask>,
 	pub media_inferred_seq_before_response: i64,
 	pub observed_input_seq_before_response: i64,
+	/// First delivery in this response. Anchored selections replay from history after a correction.
 	pub inferred_selected_media: Vec<ModelMedia>,
 	pub deferred_selected_media: Vec<ModelMedia>,
 	pub selected_media: Vec<ModelMedia>,
@@ -191,13 +213,43 @@ impl ToolCallState {
 	) -> ThinkingState {
 		context.media_inferred_seq = self.media_inferred_seq_before_response;
 		*observed = self.observed_input_seq_before_response;
-		let mut selected_media = Vec::new();
-		for value in self
+		// A fresh read can select the same immutable bytes at a new history
+		// position. Only the latest matching Tool read can still be pending.
+		let latest_read = |selection: &ModelMedia| {
+			context.history.iter().rev().find_map(|entry| {
+				let crate::context::ContextEvent::Tool {
+					media: Some(reference),
+					..
+				} = &entry.event
+				else {
+					return None;
+				};
+				reference
+					.selection
+					.same_source(selection)
+					.then_some(entry.seq)
+			})
+		};
+		// Only legacy deliveries without an anchor need explicit replay.
+		let legacy = self
 			.inferred_selected_media
 			.iter()
-			.chain(&self.deferred_selected_media)
+			.filter(|item| latest_read(item).is_none());
+		let pending = self
+			.deferred_selected_media
+			.iter()
 			.chain(&self.selected_media)
-		{
+			.filter(|item| {
+				latest_read(item).is_none_or(|seq| {
+					!context
+						.media_replay
+						.omitted
+						.iter()
+						.any(|(key, _)| key.seq == seq)
+				})
+			});
+		let mut selected_media = Vec::new();
+		for value in legacy.chain(pending) {
 			if !selected_media.contains(value) {
 				selected_media.push(value.clone());
 			}
@@ -224,6 +276,15 @@ pub enum ResumeState {
 	ToolCall(Box<ToolCallState>),
 }
 impl ResumeState {
+	/// A tool may have been issued before a team notice was read. Neither
+	/// form of team wait can move behind the Run's observed cursor.
+	pub fn wait_input_cursor(&self, observed: i64, team_wait: bool) -> i64 {
+		match self {
+			Self::ToolCall(state) if team_wait => state.included_input_seq.max(observed),
+			Self::ToolCall(state) => state.included_input_seq,
+			_ => observed,
+		}
+	}
 	pub fn into_state(self) -> RunState {
 		match self {
 			Self::Ready(s) => RunState::Ready(s),
@@ -233,7 +294,7 @@ impl ResumeState {
 	}
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, schemars::JsonSchema)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum FailureTarget {
 	Failed,
@@ -313,6 +374,15 @@ pub enum WaitingState {
 		resets_at: Option<DateTime<Utc>>,
 		resume: Box<ToolCallState>,
 	},
+	/// The turn in `resume` was proven never sent and waits for a hold the
+	/// Profile Coordinator owns (ADR 0252 §6). No timer ends it: the Run wakes
+	/// when its own subscription to this hold generation is resolved.
+	ProfileHold {
+		hold_id: Uuid,
+		hold_generation: u64,
+		hold: crate::external_agent::ProfileHoldKind,
+		resume: Box<ToolCallState>,
+	},
 	Dependencies {
 		wake_at: DateTime<Utc>,
 		resume: ReadyState,
@@ -340,6 +410,12 @@ pub enum WaitingState {
 		key: String,
 		resume: Box<ToolCallState>,
 	},
+	/// Waiting for the Card Writer to settle held Card work and end the Run
+	/// (ADR 0222, ADR 0227 §1). Preserves `resume` so handback restores execution.
+	Settle {
+		request_id: Uuid,
+		resume: ResumeState,
+	},
 	FailureDelivery {
 		target: FailureTarget,
 		wake_at: DateTime<Utc>,
@@ -353,7 +429,7 @@ impl WaitingState {
 	/// that answers again (an Outage Wait) wakes it. A wait for a failure to be
 	/// delivered is the worker's own retry and keeps the Stint open. The database records Stints from the same rule.
 	pub fn ends_stint(&self) -> bool {
-		!matches!(self, Self::FailureDelivery { .. })
+		!matches!(self, Self::FailureDelivery { .. } | Self::Settle { .. })
 	}
 
 	/// The persisted name of this wait, which a Stint records as why it ended.
@@ -363,12 +439,50 @@ impl WaitingState {
 			Self::TaskWait { .. } => "task_wait",
 			Self::Operation { .. } => "operation",
 			Self::ExternalAgentAllowance { .. } => "external_agent_allowance",
+			Self::ProfileHold { .. } => "profile_hold",
 			Self::Dependencies { .. } => "dependencies",
 			Self::Timer { .. } => "timer",
 			Self::Human { .. } => "human",
 			Self::Approval { .. } => "approval",
 			Self::Reconciliation { .. } => "reconciliation",
+			Self::Settle { .. } => "settle",
 			Self::FailureDelivery { .. } => "failure_delivery",
+		}
+	}
+
+	/// What a Run in this wait goes on with when the Card Writer hands its end
+	/// back (ADR 0227 §1). A worker ends an External Agent seat straight from the
+	/// wait that woke it (ADR 0252), so the row still holds that wait.
+	///
+	/// The saved turn is enough for every one of them: the seat finds its
+	/// Operation again, and with it the same hold or the same reconciliation
+	/// request, which keeps the person's answer.
+	fn before_settle(self) -> Result<ResumeState> {
+		match self {
+			Self::Outage { resume, .. }
+			| Self::TaskWait { resume, .. }
+			| Self::Timer { resume, .. }
+			| Self::Human { resume, .. } => Ok(resume),
+			Self::Dependencies { resume, .. } => Ok(ResumeState::Ready(resume)),
+			Self::Operation { resume, .. }
+			| Self::ExternalAgentAllowance { resume, .. }
+			| Self::ProfileHold { resume, .. }
+			| Self::Reconciliation { resume, .. } => Ok(ResumeState::ToolCall(resume)),
+			// A call that waits for approval has not ended, and the last two are
+			// ends already.
+			Self::Approval { .. } | Self::Settle { .. } | Self::FailureDelivery { .. } => {
+				Err(Error::Invalid(format!(
+					"a Run in the {} wait cannot enter Settle Wait",
+					self.reason()
+				)))
+			}
+		}
+	}
+
+	pub fn settle_request_id(&self) -> Option<Uuid> {
+		match self {
+			Self::Settle { request_id, .. } => Some(*request_id),
+			_ => None,
 		}
 	}
 
@@ -409,7 +523,7 @@ pub const SEMANTIC_CONTEXT_OUTAGE: &str = "Semantic context";
 pub const OUTAGE_BOUND: chrono::Duration = chrono::Duration::hours(24);
 
 /// Retry interval for an external service or a plan allowance.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum OutageCadence {
 	Service,
@@ -473,6 +587,15 @@ impl RunState {
 			Self::Cancelled(_) => RunPhase::Cancelled,
 		}
 	}
+	pub fn settle_wait(&self) -> Option<(Uuid, &ResumeState)> {
+		match self {
+			Self::Waiting(s) => match s.as_ref() {
+				WaitingState::Settle { request_id, resume } => Some((*request_id, resume)),
+				_ => None,
+			},
+			_ => None,
+		}
+	}
 	pub fn failure_delivery(&self) -> bool {
 		matches!(self, Self::Waiting(s) if matches!(**s, WaitingState::FailureDelivery{..}))
 	}
@@ -486,6 +609,43 @@ impl RunState {
 		match self {
 			Self::ToolCall(s) => Ok(s),
 			_ => Err(Error::Invalid("expected ToolCall state".into())),
+		}
+	}
+	/// The ToolCall whose response ends the Run: the current one, or the one its
+	/// Settle Wait keeps for the Card Writer. `None` when the Run ends from any
+	/// other state.
+	pub fn ending_tool(&self) -> Option<&ToolCallState> {
+		match self {
+			Self::ToolCall(s) => Some(s),
+			Self::Waiting(wait) => match wait.as_ref() {
+				WaitingState::Settle {
+					resume: ResumeState::ToolCall(s),
+					..
+				} => Some(s),
+				_ => None,
+			},
+			_ => None,
+		}
+	}
+	pub fn ending_tool_mut(&mut self) -> Option<&mut ToolCallState> {
+		match self {
+			Self::ToolCall(s) => Some(s),
+			Self::Waiting(wait) => match wait.as_mut() {
+				WaitingState::Settle {
+					resume: ResumeState::ToolCall(s),
+					..
+				} => Some(s),
+				_ => None,
+			},
+			_ => None,
+		}
+	}
+	/// The state Settle Wait keeps. Unlike [`Self::resume`], it also takes the
+	/// waits a Run can end from.
+	pub(crate) fn before_settle(self) -> Result<ResumeState> {
+		match self {
+			Self::Waiting(wait) => wait.before_settle(),
+			state => state.resume(),
 		}
 	}
 	pub fn resume(self) -> Result<ResumeState> {
@@ -507,28 +667,7 @@ impl RunState {
 				Ok(())
 			}
 		};
-		match self {
-			Self::ToolCall(s) => check(s),
-			Self::Waiting(s) => match s.as_ref() {
-				WaitingState::Approval { resume, .. }
-				| WaitingState::ExternalAgentAllowance { resume, .. }
-				| WaitingState::Reconciliation { resume, .. } => check(resume),
-				WaitingState::Timer {
-					resume: ResumeState::ToolCall(s),
-					..
-				}
-				| WaitingState::Outage {
-					resume: ResumeState::ToolCall(s),
-					..
-				}
-				| WaitingState::Human {
-					resume: ResumeState::ToolCall(s),
-					..
-				} => check(s),
-				_ => Ok(()),
-			},
-			_ => Ok(()),
-		}
+		self.tool_states().map_or(Ok(()), check)
 	}
 }
 /// Maximum consecutive Lease Recoveries before a Crash Loop Failure (#604),
@@ -565,9 +704,38 @@ impl HomePollBackoff {
 	}
 }
 
+/// A retry pause is actionable by a person who passes the Run's ordinary
+/// Resume authorization. Recording this resolver grants no authority.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextRetryResolver {
+	AuthorizedResume,
+}
+
+/// Private detail of the open context retry Intervention. Resume clears this
+/// marker but preserves the rejected request history and pinned retry limit.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ContextRetryIntervention {
+	pub id: Uuid,
+	pub resolver: ContextRetryResolver,
+	pub rejection_class: String,
+	/// Includes the first rejection, before any retry was used.
+	pub attempts_used: usize,
+	pub retry_limit: u8,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RecoveryState {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub wait_continuation: Option<crate::WaitContinuation>,
+	/// Only an Egress hard limit stops background traffic during a pause.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub egress_budget_paused: bool,
+	/// No change to the Run phase or its admitted Queue slot.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub placement: Option<PlacementWait>,
 	/// The Stint whose layer reconciliation and notices were saved with this Run.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub task_layer_stint: Option<uuid::Uuid>,
@@ -586,6 +754,36 @@ pub struct RecoveryState {
 		alias = "workspace_event_cursor"
 	)]
 	pub thread_event_cursor: Option<i64>,
+	/// The single Entry Point Task whose return may wake this Conductor.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub handoff_task: Option<uuid::Uuid>,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub team_wait: bool,
+	/// The Conductor Request this Participant waits on (ADR 0240 §2). Its Task
+	/// Wait resumes only once the reply reached this Run.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub conductor_request: Option<crate::conductor_request::ConductorRequestGate>,
+	/// The Conductor's consecutive refused turn ends over the same open
+	/// Conductor Requests (ADR 0240 §6).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub conductor_refusals: Option<crate::conductor_request::ConductorRefusals>,
+	/// The Conductor was told once that Task Plan Tasks have not started. A tool call
+	/// resets it; a second tool-less turn end then reaches the Goal judge.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub plan_not_started_told: bool,
+	/// A provider saw this Run's Skill source envelopes without their integrity pins
+	/// (#2014). Kept for the rest of the Run, so a Worker that renders them pinned
+	/// never resumes it (ADR 0203 rollback boundary).
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub public_skill_rendering: bool,
+	/// A new delivery or movement of held work starts a new notice count.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub held_work_revision: Option<u64>,
+	#[serde(default, skip_serializing_if = "is_zero")]
+	pub held_work_notices: u32,
+	/// The active team's Task failures also wake its Conductor.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub team_tasks: Vec<uuid::Uuid>,
 	/// Fingerprint of remote terminal child Tasks observed before inference.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub remote_task_fingerprint: Option<String>,
@@ -602,6 +800,16 @@ pub struct RecoveryState {
 	/// Typed context-recovery reason for a paused Run; cleared on resume.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub context_reason: Option<crate::context::recovery::Failure>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub context_retry_intervention: Option<ContextRetryIntervention>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub summary_exhaustion: Option<crate::context::recovery::SummaryExhaustion>,
+	/// One person-authorized dispatch, fenced by the consumption count.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub manual_summary: Option<crate::context::recovery::SummaryExhaustion>,
+	/// End of a whole-turn prefix after a truncated summary.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub summary_retry_through: Option<u64>,
 	/// The common Account suspension that paused this Run.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub account_suspension_epoch: Option<u64>,
@@ -609,7 +817,9 @@ pub struct RecoveryState {
 	/// resume; people never read it, only whether they may decline.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub paused_call: Option<PausedCall>,
-	/// Unassigned Tasks this Run abandoned before it could finish.
+	/// Unassigned Tasks this attempt abandoned before it could finish, as people
+	/// see them on the Run. The Home's own rows decide what the settlement and
+	/// the published answer name (#1952).
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub early_abandoned_tasks: Vec<crate::unassigned::UnassignedTask>,
 	/// Calls a person declined, kept until the worker has answered them. Separate from
@@ -728,6 +938,25 @@ pub struct RepeatedRefusal {
 }
 
 impl RecoveryState {
+	/// A team and a pending handoff share one event cursor. Both must be
+	/// visible before it advances. An empty team still watches Duty events.
+	pub fn watched_tasks(&self) -> Option<std::borrow::Cow<'_, [Uuid]>> {
+		use std::borrow::Cow;
+		if !self.team_wait {
+			return self
+				.handoff_task
+				.as_ref()
+				.map(|id| Cow::Borrowed(std::slice::from_ref(id)));
+		}
+		let mut tasks = Cow::Borrowed(self.team_tasks.as_slice());
+		if let Some(child) = self.handoff_task
+			&& !tasks.contains(&child)
+		{
+			tasks.to_mut().push(child);
+		}
+		Some(tasks)
+	}
+
 	/// Observe a refusal classified by the tool adapter, before projecting it into model output.
 	pub fn record_agent_refusal(
 		&mut self,
@@ -783,11 +1012,18 @@ impl RecoveryState {
 pub struct RetryState {
 	pub count: u32,
 	pub at: DateTime<Utc>,
+	/// Consecutive retries spent waiting for the database. Each one waits
+	/// longer, up to 30 seconds (#1847). Any other retry starts again at zero.
+	#[serde(default, skip_serializing_if = "is_zero")]
+	pub waits: u32,
 }
 
 #[derive(Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct PendingState {
+	/// Owned by Tenant Deletion through restore, independent of diagnostics.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	tenant_deletion: Option<Uuid>,
 	state_version: StateVersion,
 	#[serde(deserialize_with = "super::required_json")]
 	data: Value,
@@ -808,13 +1044,23 @@ pub fn encode(state: &RunState, recovery: &RecoveryState) -> Result<Value> {
 		}
 	};
 	Ok(serde_json::to_value(PendingState {
+		tenant_deletion: None,
 		state_version: StateVersion::default(),
 		data,
 		recovery: recovery.clone(),
 		requires: StateRequirements::of(state, recovery),
 	})?)
 }
-pub fn decode(phase: RunPhase, mut pending: Value) -> Result<(RunState, RecoveryState)> {
+pub fn decode(phase: RunPhase, pending: Value) -> Result<(RunState, RecoveryState)> {
+	let (state, recovery, _) = decode_with_deletion(phase, pending)?;
+	Ok((state, recovery))
+}
+
+/// Decode the Tenant Deletion owner alongside the worker continuation.
+pub fn decode_with_deletion(
+	phase: RunPhase,
+	mut pending: Value,
+) -> Result<(RunState, RecoveryState, Option<Uuid>)> {
 	// Older persisted Runs carry a boolean instead of the recovery counter.
 	if let Some(recovery) = pending.get_mut("recovery").and_then(Value::as_object_mut)
 		&& let Some(Value::Bool(recovered)) = recovery.get("lease_recovered")
@@ -881,7 +1127,7 @@ pub fn decode(phase: RunPhase, mut pending: Value) -> Result<(RunState, Recovery
 			"stored capability requirement does not cover the state".into(),
 		));
 	}
-	Ok((state, pending.recovery))
+	Ok((state, pending.recovery, pending.tenant_deletion))
 }
 impl Run {
 	/// Whether the Run's Home is its own executing Node in `deployment`.
@@ -922,7 +1168,7 @@ impl Run {
 				"Bindings must be admitted before Run activation".into(),
 			));
 		}
-		self.context.binding_snapshot = Some(Box::new(snapshot));
+		self.context.install_binding(snapshot);
 		Ok(())
 	}
 	pub fn phase(&self) -> RunPhase {
@@ -934,6 +1180,7 @@ impl Run {
 			RunState::Waiting(wait) => match wait.as_ref() {
 				WaitingState::Approval { resume, .. }
 				| WaitingState::ExternalAgentAllowance { resume, .. }
+				| WaitingState::ProfileHold { resume, .. }
 				| WaitingState::Reconciliation { resume, .. } => resume.included_input_seq,
 				WaitingState::Human {
 					resume: ResumeState::ToolCall(s),
@@ -944,6 +1191,10 @@ impl Run {
 					..
 				}
 				| WaitingState::Outage {
+					resume: ResumeState::ToolCall(s),
+					..
+				}
+				| WaitingState::Settle {
 					resume: ResumeState::ToolCall(s),
 					..
 				} => s.included_input_seq,
@@ -963,13 +1214,37 @@ impl Run {
 }
 
 impl Run {
-	/// Receiver cleanup changes only the cancelled disposition and clears its prior execution error.
+	/// Name why the Run ended from its final completion, or `otherwise` when
+	/// the completion does not end it as failed (#1848). A cause settled
+	/// earlier stays.
+	pub fn end_from_completion(&mut self, otherwise: Option<TerminalKind>) {
+		let cause = self
+			.context
+			.final_completion
+			.as_deref()
+			.and_then(TerminalCause::of_completion)
+			.or(otherwise.map(TerminalCause::new));
+		match cause {
+			Some(cause) => self.causes.end(cause),
+			None => self.causes.current_wait = None,
+		}
+	}
+
+	/// Receiver cleanup changes only the cancelled disposition. A cause an
+	/// earlier declaration settled stays (#1848).
 	pub fn cancelled_delivery(&self) -> Self {
 		let mut cancelled = self.clone();
 		cancelled.state = RunState::Cancelled(TerminalState {});
-		cancelled.error = None;
+		cancelled
+			.causes
+			.end(TerminalCause::new(TerminalKind::Cancelled));
 		cancelled
 	}
 }
 
 pub mod persistence;
+pub mod resolver;
+pub use resolver::{
+	ActivationWatchKind, AllowanceWait, HumanWaitKind, IdentityAutoRecoveryKind, PauseOwner,
+	RunActivity, RunControlState, TimerWaitKind, WaitResolver, WaitResolverSummary,
+};

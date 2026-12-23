@@ -15,7 +15,11 @@ impl ModelCatalog for Upstream {
 		self.calls.fetch_add(1, Ordering::SeqCst);
 		tokio::task::yield_now().await;
 		if self.failing.load(Ordering::SeqCst) {
-			return Err(crate::Error::External("OpenRouter is down".into()));
+			return Err(crate::Error::upstream(
+				crate::upstream::Service::ModelProvider,
+				"list models",
+				"OpenRouter is down",
+			));
 		}
 		Ok(vec![])
 	}
@@ -68,7 +72,7 @@ async fn without_a_catalog_the_upstream_failure_is_returned() {
 	upstream.failing.store(true, Ordering::SeqCst);
 	assert!(matches!(
 		cache.get(&upstream, || at(0)).await,
-		Err(crate::Error::External(message)) if message == "OpenRouter is down"
+		Err(crate::Error::Upstream(failure)) if failure.to_string() == "OpenRouter is down"
 	));
 	assert!(cache.get(&upstream, || at(1)).await.is_err());
 	assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);

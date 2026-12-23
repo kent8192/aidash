@@ -64,7 +64,7 @@ fn peer_application(
 	#[with(_node_id,_listener.clone(),_base.clone())]
 	_runtime: RuntimeFuture,
 	#[from(native_application)]
-	#[with(Default::default(), _streams.clone(), _transform.clone(), _runtime.clone())]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(), _streams.clone(), _transform.clone(), _runtime.clone())]
 	_application: ApplicationFuture,
 ) -> PeerApplicationFuture {
 	async move {

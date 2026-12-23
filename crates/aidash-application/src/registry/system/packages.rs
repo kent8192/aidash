@@ -10,6 +10,7 @@ use aidash_domain::{
 use std::collections::BTreeMap;
 
 pub const SANDBOXED_GROUPS: &[(&str, &[&str])] = &[
+	("documents", aidash_domain::tool::providers::DOCUMENT_TOOLS),
 	("shell", &["shell", "shell_poll", "shell_cancel"]),
 	(
 		"python",
@@ -104,6 +105,43 @@ pub fn offered(
 		.collect())
 }
 
+fn previous_description(operation: &str) -> Option<&'static str> {
+	match operation {
+		"aidash.shell" => Some(
+			"Start a Shell operation. Set background to true and provide timeout_seconds to keep it running without waiting. Set notify_on_exit to receive a Task input when it ends. wait_seconds defaults to 300 for foreground commands and zero for Background processes, and is capped at 3600. Cancellation cannot undo earlier effects. expected_revision is the revision from the previous result; a new area starts at 1.",
+		),
+		"aidash.code_interpreter" => Some(
+			"Execute in the live isolated Python kernel and wait for completion without another model call. wait_seconds defaults to 300, is capped at 3600, and zero returns immediately. Pass the previous result's session_id as expected_session_id when relying on variables or imports. On SESSION_RESET, rebuild state using the new ID if supplied, or omit expected_session_id to start fresh. Saved files survive heap loss. expected_revision is the revision from the previous result; a new area starts at 1.",
+		),
+		"aidash.process_list" => Some(
+			"List this Run's Background processes in the Execution Pod: what a command left running when it ended (its result names it in left_running) and Live previews.",
+		),
+		_ => None,
+	}
+}
+
+/// Keeps the last Working Area package and operation revisions resolvable
+/// after their descriptions move to Scratch Space terminology.
+pub fn legacy_entries(node: &str, group: &PackageGroup) -> Result<Vec<Entry>> {
+	let mut operations = group.operations.clone();
+	let mut entries = Vec::new();
+	for operation in &mut operations {
+		if let Some(description) = previous_description(&operation.id) {
+			operation.version = "1.0.0".into();
+			operation
+				.description
+				.insert("en".into(), description.into());
+			entries.push(operation.clone());
+		}
+	}
+	if !entries.is_empty() {
+		let mut bundle = bundle_entry(node, &group.name, "sandboxed", &operations)?;
+		bundle.version = "1.0.0".into();
+		entries.push(bundle);
+	}
+	Ok(entries)
+}
+
 /// Every Sandboxed and research group, whether or not the Deployment runs it.
 pub fn declarations(validation: &DefinitionValidation, node: &str) -> Result<Vec<PackageGroup>> {
 	aidash_domain::nodes::DeploymentId::parse(node)?;
@@ -127,7 +165,9 @@ pub fn declarations(validation: &DefinitionValidation, node: &str) -> Result<Vec
 						binding_normalization: None,
 						installation: None,
 						id: format!("aidash.{operation}"),
-						version: if matches!(*name, "apply_patch" | "live_preview") { "1.1.0" } else { "1.0.0" }.into(),
+						version: if matches!(*name, "apply_patch" | "live_preview")
+							|| matches!(*operation, "shell" | "code_interpreter" | "process_list")
+						{ "1.1.0" } else { "1.0.0" }.into(),
 						kind: "tool".into(),
 						name: BTreeMap::from([("en".into(), operation.to_string())]),
 						description: BTreeMap::from([("en".into(), spec.description.clone())]),
@@ -203,7 +243,7 @@ fn bundle_entry(node: &str, name: &str, tag: &str, operations: &[Entry]) -> Resu
 		id: format!("aidash.bundle.{name}"),
 		version: match name {
 			"research_page" => PAGE_READING_VERSION,
-			"apply_patch" | "live_preview" => "1.1.0",
+			"apply_patch" | "live_preview" | "shell" | "python" | "background_processes" => "1.1.0",
 			_ => "1.0.0",
 		}
 		.into(),

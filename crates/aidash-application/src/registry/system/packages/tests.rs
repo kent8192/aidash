@@ -93,7 +93,7 @@ fn a_deployment_without_a_runner_offers_no_runner_groups() {
 }
 
 #[test]
-fn page_reading_is_one_ordinary_tool_that_waits_for_tool_call_approval() {
+fn page_reading_binds_as_a_read_only_preinstalled_tool() {
 	let validation = validation(true);
 	let groups = declarations(&validation, "aidash://node").unwrap();
 	let page = groups
@@ -119,7 +119,8 @@ fn page_reading_is_one_ordinary_tool_that_waits_for_tool_call_approval() {
 			version: entry.version.clone(),
 		})
 		.unwrap();
-	assert!(contract.behavior.tool_call_approval);
+	assert!(!contract.behavior.tool_call_approval);
+	assert!(crate::registry::system::approval_exempt(entry));
 	assert_eq!(entry.schema["required"], json!(["url"]));
 }
 
@@ -154,7 +155,7 @@ fn owners_cannot_declare_research_node_providers() {
 }
 
 #[test]
-fn provider_tools_need_approval_and_cannot_be_replaced_or_distributed() {
+fn a_provider_read_has_implicit_catalog_approval_and_is_immutable() {
 	let validation = validation(false);
 	let group = declarations(&validation, "aidash://node")
 		.unwrap()
@@ -168,6 +169,7 @@ fn provider_tools_need_approval_and_cannot_be_replaced_or_distributed() {
 		.next()
 		.expect("Provider tool definition");
 	assert!(!crate::registry::system::is_builtin(&entry));
+	assert!(crate::registry::system::approval_exempt(&entry));
 	assert!(crate::registry::system::reject_owner_definition(&entry).is_err());
 	assert!(crate::registry::system::reject_distribution(&entry).is_err());
 	let mut disguised = entry;

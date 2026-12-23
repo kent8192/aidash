@@ -10,7 +10,12 @@ use serde_json::Value;
 #[async_trait]
 pub trait CatalogScope: Send {
 	fn tenant(&self) -> &str;
+	/// Whether an outer lease confines this scope to the entries it approved.
 	fn inherited_lease(&self) -> bool;
+	/// Whether that lease is still open and holds the locks its approvals need.
+	fn lease_holds_locks(&self) -> bool {
+		self.inherited_lease()
+	}
 	fn approved(&self, reference: &EntityRef) -> bool;
 	fn remember(&mut self, reference: &EntityRef);
 	/// The subject that uses `reference` directly. An agent's exact version is
@@ -111,6 +116,8 @@ pub trait CatalogApprovalScope: CatalogMutation {
 	fn node(&self) -> &aidash_domain::nodes::NodeAddress;
 	/// The history label of the approving subject.
 	fn actor(&self) -> &str;
+	/// Whether a person is acting directly in this approval transaction.
+	fn direct_person(&self) -> bool;
 	/// The server has locked the Node inventory and will apply every scoped row.
 	fn deployment_scope_orchestrated(&self) -> bool {
 		false

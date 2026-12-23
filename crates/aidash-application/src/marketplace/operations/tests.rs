@@ -15,18 +15,18 @@ use rstest::rstest;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-pub(super) struct DeploymentAdministratorFixture {
-	pub(super) inner: Fixture,
-	pub(super) principal: Principal,
-	pub(super) approving: Option<String>,
-	pub(super) approved: BTreeSet<(String, String)>,
+pub(crate) struct DeploymentAdministratorFixture {
+	pub(crate) inner: Fixture,
+	pub(crate) principal: Principal,
+	pub(crate) approving: Option<String>,
+	pub(crate) approved: BTreeSet<(String, String)>,
 	requests: BTreeMap<String, Value>,
-	pub(super) events: Vec<(String, Value)>,
-	pub(super) approvals: Vec<(String, EntityRef, i64, bool)>,
-	pub(super) restrictions: Vec<aidash_domain::identity::catalog::RestrictionChange>,
+	pub(crate) events: Vec<(String, Value)>,
+	pub(crate) approvals: Vec<(String, EntityRef, i64, bool)>,
+	pub(crate) restrictions: Vec<aidash_domain::identity::catalog::RestrictionChange>,
 }
 impl DeploymentAdministratorFixture {
-	pub(super) fn new() -> Self {
+	pub(crate) fn new() -> Self {
 		Self {
 			inner: published(),
 			principal: Principal::DeploymentAdministrator,
@@ -38,7 +38,7 @@ impl DeploymentAdministratorFixture {
 			restrictions: vec![],
 		}
 	}
-	pub(super) async fn installed() -> (Self, String) {
+	pub(crate) async fn installed() -> (Self, String) {
 		let mut scope = Self::new();
 		let request = input(&scope.inner);
 		let installation =

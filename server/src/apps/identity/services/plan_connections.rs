@@ -45,7 +45,7 @@ fn plan_provider(provider: &str) -> Result<Provider> {
 /// The owner is the subject of the caller's own Mapping in the path's Tenant,
 /// acting through a dashboard or desktop session.
 fn owner(actor: &Actor, origin: Option<&BrowserOrigin>, tenant: &str) -> Result<Owner> {
-	let origin = origin.ok_or(Error::Forbidden)?;
+	let origin = crate::dashboard_auth::required_origin(origin)?;
 	match actor {
 		Actor::Subject(identity) if identity.tenant == tenant && origin.mapping_id.is_some() => {
 			Ok(Owner {
@@ -58,13 +58,17 @@ fn owner(actor: &Actor, origin: Option<&BrowserOrigin>, tenant: &str) -> Result<
 }
 
 /// The listener key of the owner's pending authorization in this session.
-fn listener_key(origin: &BrowserOrigin, owner: &Owner, provider: Provider) -> loopback::Key {
-	loopback::Key {
-		session: origin.session.id,
+fn listener_key(
+	origin: &BrowserOrigin,
+	owner: &Owner,
+	provider: Provider,
+) -> Result<loopback::Key> {
+	Ok(loopback::Key {
+		session: origin.session()?.id,
 		tenant: owner.tenant.clone(),
 		subject: owner.subject.clone(),
 		provider: provider.id().to_owned(),
-	}
+	})
 }
 
 /// Recorded on Plan Connection events: the External Identity that acted.
@@ -114,7 +118,7 @@ impl PlanConnections {
 			.store
 			.plan_service()
 			.map_err(domain::Failure::from)?;
-		let origin = origin.ok_or(Error::Forbidden)?;
+		let origin = crate::dashboard_auth::required_origin(origin)?;
 		let context = headers
 			.get("x-aidash-context")
 			.and_then(|value| value.to_str().ok())
@@ -124,7 +128,7 @@ impl PlanConnections {
 		let saved_client = service.check(&owner, origin.identity_id).await?;
 		let pool = &self.runtime.store.pool;
 		let host = domain::host_id(PlanConnectionHost::current(pool).await?)?;
-		let key = listener_key(&origin, &owner, provider);
+		let key = listener_key(&origin, &owner, provider)?;
 		let dashboard = oidc::required_config(&self.runtime)?
 			.public_origin
 			.to_owned();
@@ -137,7 +141,7 @@ impl PlanConnections {
 			tokio::time::Instant::now() + (expires_at - Utc::now()).to_std().unwrap_or_default();
 		let pending = PlanAuthorization::build()
 			.state_hash(state_hash.clone())
-			.session_id(origin.session.id)
+			.session_id(origin.session()?.id)
 			.context(context)
 			.tenant(owner.tenant)
 			.subject(owner.subject)
@@ -152,14 +156,21 @@ impl PlanConnections {
 			.await
 			.map_err(|_| PlanAuthorization::ended())??;
 		let pool = pool.clone();
-		let listening = loopback::install(
-			key,
-			state_hash.clone(),
-			listener,
-			deadline,
-			dashboard,
-			move |key, id| key.check_pending(pool.clone(), id),
-		);
+		let install_id = state_hash.clone();
+		let listening = crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async move |outside| {
+				loopback::install(
+					outside,
+					key,
+					install_id,
+					listener,
+					deadline,
+					dashboard,
+					move |key, id| key.check_pending(pool.clone(), id),
+				)
+			}),
+		)
+		.await;
 		let mut response = Response::ok().with_json(&Started {
 			attempt_id: state_hash,
 			expires_at,
@@ -184,7 +195,7 @@ impl PlanConnections {
 	) -> Result<Response> {
 		let provider = plan_provider(&provider)?;
 		let owner = owner(&actor, origin.as_ref(), &tenant)?;
-		let origin = origin.ok_or(Error::Forbidden)?;
+		let origin = crate::dashboard_auth::required_origin(origin)?;
 		let completed = self
 			.finish(
 				&owner,
@@ -210,8 +221,8 @@ impl PlanConnections {
 	) -> Result<Response> {
 		let provider = plan_provider(&provider)?;
 		let owner = owner(&actor, origin.as_ref(), &tenant)?;
-		let origin = origin.ok_or(Error::Forbidden)?;
-		let key = listener_key(&origin, &owner, provider);
+		let origin = crate::dashboard_auth::required_origin(origin)?;
+		let key = listener_key(&origin, &owner, provider)?;
 		let captured = input
 			.receipt
 			.as_deref()
@@ -267,7 +278,7 @@ impl PlanConnections {
 			},
 			&pending.state_hash,
 		);
-		if pending.session_id != origin.session.id
+		if pending.session_id != origin.session()?.id
 			|| pending.tenant != owner.tenant
 			|| pending.subject != owner.subject
 			|| pending.provider != provider.id()
@@ -309,7 +320,7 @@ impl PlanConnections {
 	) -> Result<Disconnection> {
 		plan_provider(&provider)?;
 		let owner = owner(&actor, origin.as_ref(), &tenant)?;
-		let origin = origin.ok_or(Error::Forbidden)?;
+		let origin = crate::dashboard_auth::required_origin(origin)?;
 		Ok(self
 			.runtime
 			.store

@@ -456,9 +456,12 @@ pub struct Run {
 	pub revision: i64,
 	pub observed_input_seq: i64,
 	pub ledger_worker_ready: bool,
-	pub error: Option<String>,
+	/// Why the Run waits, last tried again, and ended (#1848).
+	#[serde(default)]
+	pub causes: crate::run_state::RunCauses,
+	/// The worker that holds the Run. Its lease clock is kept apart, so
+	/// renewing it does not write the Run (#1847).
 	pub lease_owner: Option<Uuid>,
-	pub lease_until: Option<DateTime<Utc>>,
 	pub updated_at: DateTime<Utc>,
 }
 
@@ -531,6 +534,13 @@ mod tests {
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Message {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub causing_event: Option<i64>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub dedup_key: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub trace_id: Option<Uuid>,
+
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub completion: Option<crate::deliverable::CompletionDetails>,
 	pub id: Uuid,

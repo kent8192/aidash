@@ -24,12 +24,28 @@ pub struct Command {
 
 #[derive(Default)]
 pub struct State {
+	pub uploads: BTreeMap<String, Vec<u8>>,
 	/// The Scratch Space as the Pod sees it.
 	pub files: BTreeMap<String, Vec<u8>>,
+	pub applied_patches: usize,
 	/// Commands the Runner accepted, by operation id.
 	pub commands: BTreeMap<String, Command>,
-	/// Task Pods accepted by ensure, keyed by Pod id.
+	/// When true, `documents.py` submissions start in `running` until completed via `complete_command`.
+	pub async_documents: bool,
+	/// Task Pods accepted by ensure, keyed by Pod id. The observation poll
+	/// lists each one as started (#1731 contract).
 	pub pods: BTreeMap<String, Value>,
+	/// Accept ensure but withhold Running until the test releases startup.
+	pub delay_pod_start: bool,
+	/// The volume claim of each Task Layer, keyed by Layer id. The poll lists
+	/// them; `/v2/layer/release` deletes one.
+	pub claims: BTreeMap<String, String>,
+	/// Makes each new claim uid unique, as Kubernetes does.
+	pub claim_serial: u64,
+	/// Pod IDs that currently host an uninterruptible live process for `/v2/layer/quiesce`.
+	pub live_processes: std::collections::BTreeSet<String>,
+	/// Upper-layer files the `/v2/layer/checkpoint` archive holds.
+	pub layer_entries: BTreeMap<String, Vec<u8>>,
 	/// An error `/v2/pods/ensure` answers instead of a receipt.
 	pub ensure_error: Option<(u16, Value)>,
 	/// An error `/v2/commands/submit` answers instead of accepting.
@@ -37,10 +53,20 @@ pub struct State {
 	/// The submit reply is lost: the request never reaches the journal and
 	/// the caller sees a broken response.
 	pub submit_lost: bool,
+	/// The next submit reaches the journal, but its reply is lost (#1822).
+	pub submit_reply_lost: bool,
+	/// The journal holds the submit under this Run credential instead of the
+	/// one sent, as a Runner holding an earlier request for the id does.
+	pub journaled_credential: Option<String>,
 	/// The answer to `/v2/commands/refuse`; `None` answers a broken response.
 	pub refuse: Option<bool>,
 	/// The Runner restarted and lost its journal: every lookup is unknown.
 	pub forgot: bool,
+	/// A one-shot refusal of a chunk after a successful manifest.
+	pub read_error: Option<(u16, Value)>,
+	pub next_manifest_error: Option<(u16, Value)>,
+	/// Signal a read after the worker has obtained its placement lease.
+	pub read_started: Option<tokio::sync::oneshot::Sender<()>>,
 	/// The manifest says more files exist than it lists.
 	pub manifest_truncated: bool,
 	/// Entries the manifest lists after the real ones; a later entry for a
@@ -56,14 +82,17 @@ pub struct State {
 	pub page_instance: Option<uuid::Uuid>,
 	/// Deployment probe fields `/v1/health` reports beside the identity.
 	pub probe: Value,
-	/// What `GET /v1/operations/{id}` answers for a Check the Runner holds.
-	pub check: Option<Value>,
 	/// Pod-time allocation receipts the Runner has not had acknowledged.
 	pub allocations: Vec<Value>,
 	/// Model replies, oldest first. An empty script answers "Done.".
 	pub script: VecDeque<Value>,
 	/// Model requests, in order.
 	pub model_requests: Vec<Value>,
+	/// The Scratch Space of each `/v2/pods/delete` the Runner accepted.
+	pub deleted_pods: Vec<Value>,
+	pub missing_layer: Option<String>,
+	/// An error `/v2/layer/checkpoint` answers instead of the archive.
+	pub checkpoint_error: Option<(u16, Value)>,
 }
 
 impl State {
@@ -77,7 +106,10 @@ impl State {
 		});
 		let mut result = base;
 		let object = result.as_object_mut().unwrap();
-		if request["background"] == true || code.starts_with("sleep") {
+		if request["background"] == true
+			|| code.starts_with("sleep")
+			|| (self.async_documents && code.starts_with("python -I /opt/aidash/documents.py "))
+		{
 			object.insert("status".into(), json!("running"));
 			object.insert("stdout".into(), json!(STANDARD.encode("started\n")));
 		} else if let Some(text) = code.strip_prefix("echo ") {
@@ -85,6 +117,12 @@ impl State {
 			object.insert("outcome".into(), json!("exited"));
 			object.insert("exit_code".into(), json!(0));
 			object.insert("stdout".into(), json!(STANDARD.encode(format!("{text}\n"))));
+			object.insert("stderr".into(), json!(STANDARD.encode("")));
+		} else if code.contains("quick_validate.py") {
+			object.insert("status".into(), json!("completed"));
+			object.insert("outcome".into(), json!("exited"));
+			object.insert("exit_code".into(), json!(0));
+			object.insert("stdout".into(), json!(STANDARD.encode("Skill is valid!\n")));
 			object.insert("stderr".into(), json!(STANDARD.encode("")));
 		} else if code.starts_with("rm -rf -- '.aidash/") {
 			object.insert("status".into(), json!("completed"));
@@ -108,6 +146,7 @@ impl State {
 }
 
 pub struct FakeRunner {
+	staging: Option<Mutex<Option<tokio::task::JoinHandle<()>>>>,
 	pub worker: MockServiceWorker,
 	pub state: Arc<Mutex<State>>,
 }
@@ -129,6 +168,31 @@ fn broken() -> MockResponse {
 	MockResponse::text("upstream connection reset").with_status(502)
 }
 
+/// A ustar archive of `entries`, as a Runner snapshot streams it.
+pub(super) fn tar(entries: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
+	let mut out = Vec::new();
+	for (path, data) in entries {
+		let mut header = [0u8; 512];
+		header[..path.len()].copy_from_slice(path.as_bytes());
+		header[100..108].copy_from_slice(b"0000644\0");
+		header[108..116].copy_from_slice(b"0000000\0");
+		header[116..124].copy_from_slice(b"0000000\0");
+		header[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+		header[136..148].copy_from_slice(b"00000000000\0");
+		header[148..156].fill(b' ');
+		header[156] = b'0';
+		header[257..263].copy_from_slice(b"ustar\0");
+		header[263..265].copy_from_slice(b"00");
+		let sum: u32 = header.iter().map(|b| u32::from(*b)).sum();
+		header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+		out.extend_from_slice(&header);
+		out.extend_from_slice(data);
+		out.resize(out.len().next_multiple_of(512), 0);
+	}
+	out.resize(out.len() + 1024, 0);
+	out
+}
+
 fn task_route(path: &str) -> String {
 	match path.strip_prefix("/v2/") {
 		Some(route) => format!("/v3/tasks/:task/{route}"),
@@ -139,6 +203,7 @@ fn task_route(path: &str) -> String {
 impl FakeRunner {
 	pub fn new() -> Self {
 		let runner = Self {
+			staging: None,
 			worker: MockServiceWorker::new(),
 			state: Arc::default(),
 		};
@@ -146,9 +211,21 @@ impl FakeRunner {
 		runner
 	}
 
+	pub fn with_staging() -> Arc<Self> {
+		super::runner_profile();
+		let mut runner = Self::new();
+		runner.staging = Some(Mutex::new(None));
+		Arc::new(runner)
+	}
+
 	pub async fn start(&self) -> String {
 		self.worker.start().await;
-		self.worker.url()
+		let Some(staging) = &self.staging else {
+			return self.worker.url();
+		};
+		let (endpoint, task) = staging_endpoint(self.worker.url(), self.state.clone()).await;
+		*staging.lock().unwrap() = Some(task);
+		endpoint
 	}
 
 	pub fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -158,6 +235,20 @@ impl FakeRunner {
 	/// Queue model replies: each element is an assistant message.
 	pub fn script(&self, replies: impl IntoIterator<Item = Value>) {
 		self.lock().script.extend(replies);
+	}
+
+	/// Transition a running command to completed so operation-wait polls finish it.
+	pub fn complete_command(&self, operation_id: &str, stdout: &str) {
+		let mut state = self.lock();
+		let command = state
+			.commands
+			.get_mut(operation_id)
+			.expect("command submitted to runner");
+		command.result["status"] = json!("completed");
+		command.result["outcome"] = json!("exited");
+		command.result["exit_code"] = json!(0);
+		command.result["stdout"] = json!(STANDARD.encode(stdout));
+		command.result["stderr"] = json!(STANDARD.encode(""));
 	}
 
 	/// Recorded bodies sent to `path`, oldest first.
@@ -189,7 +280,28 @@ impl FakeRunner {
 					{
 						fields.remove("lease_expires_at");
 					}
-					answer(&mut state.lock().unwrap(), &body)
+					let mut state = state.lock().unwrap();
+					// A scripted refusal belongs to the first attempt, even if this
+					// generation would also be refused before ensure.
+					if path == "/v2/files/manifest"
+						&& let Some(answer) = state.next_manifest_error.take()
+					{
+						return error(answer);
+					}
+					// Like TaskPods.request, refuse file access before ensure has
+					// adopted this generation. Only adopted Pods can renew a lease.
+					if path.starts_with("/v2/files/") {
+						let placement = &body["placement"];
+						let pod = placement["pod_id"]
+							.as_str()
+							.and_then(|id| state.pods.get(id));
+						if pod.is_none_or(|row| {
+							row["generation"] != placement["pod_generation"] || row["ready"] != true
+						}) {
+							return error(refusal(409, "stale_generation"));
+						}
+					}
+					answer(&mut state, &body)
 				},
 			));
 	}
@@ -218,37 +330,6 @@ impl FakeRunner {
 			}
 			None => error(refusal(503, "runner_unavailable")),
 		});
-		// The per-command `/v1` path, which only Completion Checks still use.
-		self.route("/v1/operations", |state, _| {
-			state
-				.check
-				.get_or_insert_with(|| json!({"status":"running","stdout":""}));
-			reply(json!({"status":"accepted","stdout":""}))
-		});
-		for (pattern, answer) in [
-			(r"^/v1/operations/[0-9a-f-]+$", "observe"),
-			(r"^/v1/operations/[0-9a-f-]+/ack$", "ack"),
-			(r"^/v1/operations/[0-9a-f-]+/cancel$", "cancel"),
-		] {
-			let state = self.state.clone();
-			let matcher = reinhardt_test::msw::UrlMatcher::regex(pattern);
-			let handler = if answer == "observe" {
-				rest::get(matcher)
-			} else {
-				rest::post(matcher)
-			};
-			self.worker
-				.handle(handler.respond_with(move |_: &InterceptedRequest| {
-					let state = state.lock().unwrap();
-					match (answer, &state.check) {
-						(_, None) => error(refusal(404, "absent")),
-						("observe", Some(check)) => reply(check.clone()),
-						("ack", Some(_)) => reply(json!({"acknowledged": true})),
-						(_, Some(_)) => reply(json!({"status":"cancelled",
-							"termination_confirmed":true,"executed":false})),
-					}
-				}));
-		}
 		self.get_route("/v1/allocations/receipts", |state| {
 			let Some(instance) = state.page_instance.or(state.instance) else {
 				return error(refusal(503, "runner_unavailable"));
@@ -293,12 +374,37 @@ impl FakeRunner {
 				"usage":{"prompt_tokens":1,"completion_tokens":1},
 			}))
 		});
-		self.get_route("/v3/task-pods/leases", |state| {
-			let pods: Vec<_> = state.pods.values().cloned().collect();
-			reply(json!({"observed_at":chrono::Utc::now().timestamp(),"pods":pods}))
-		});
-		self.route("/v3/task-pods/leases/confirm", |_, _| {
-			reply(json!({"confirmed":true}))
+		self.get_route("/v3/task-pods/observations", |state| {
+			let pods: Vec<_> = state
+				.pods
+				.values()
+				.map(|row| {
+					json!({
+						"pod_id": row["pod_id"], "task_layer_id": row["task_layer_id"],
+						"pod_generation": row["generation"], "task_generation": row["task_generation"],
+						"uid": format!("uid-{}", row["pod_id"].as_str().unwrap_or_default()),
+						"node": "node-1", "ready": !state.delay_pod_start && row["ready"] == true,
+						"claim_uid": row["claim_uid"],
+						"reservation": null, "capacity": null,
+					})
+				})
+				.collect();
+			let volumes: Vec<_> = state
+				.claims
+				.iter()
+				.filter(|(layer, _)| state.missing_layer.as_ref() != Some(*layer))
+				.map(
+					|(layer, claim)| json!({"task_layer_id": layer, "claim_uid": claim, "bytes": null}),
+				)
+				.collect();
+			reply(json!({
+				"boot": uuid::Uuid::from_u128(1), "next": 0,
+				"observed_at": chrono::Utc::now().timestamp(),
+				"settled_at": chrono::Utc::now().timestamp(), "complete": true,
+				"snapshot": {"pods": pods, "volumes": volumes,
+					"nodes": [{"name": "node-1", "uid": "node-uid", "boot_id": "boot-1"}]},
+				"observations": [],
+			}))
 		});
 		self.route("/v2/pods/ensure", |state, body| {
 			if let Some(answer) = &state.ensure_error {
@@ -306,21 +412,102 @@ impl FakeRunner {
 			}
 			let placement = &body["placement"];
 			let id = placement["pod_id"].as_str().unwrap().to_owned();
+			let layer = placement["layer_id"]
+				.as_str()
+				.unwrap_or_default()
+				.to_owned();
+			// A named claim must exist: the Runner never mounts a blank volume
+			// in its place (#1731 contract).
+			if let Some(claim) = body["claim_uid"].as_str()
+				&& (state.missing_layer.as_ref() == Some(&layer)
+					|| state.claims.get(&layer).is_some_and(|known| known != claim))
+			{
+				return error(refusal(409, "layer_gone"));
+			}
+			let claim = match state.claims.get(&layer) {
+				Some(claim) => claim.clone(),
+				None => {
+					state.claim_serial += 1;
+					let claim = format!("claim-{layer}-{}", state.claim_serial);
+					state.claims.insert(layer.clone(), claim.clone());
+					claim
+				}
+			};
+			// Like the Runner, take the generations from the placement: the
+			// worker's own ensure names them only there.
 			state.pods.insert(
 				id,
 				json!({
-					"pod_id":placement["pod_id"],"generation":placement["pod_generation"],"ready":true
+					"pod_id": placement["pod_id"], "generation": placement["pod_generation"],
+					"task_layer_id": layer, "task_generation": placement["task_generation"],
+					"claim_uid": claim, "ready": true,
 				}),
 			);
-			reply(json!({"protocol":"aidash-runner/3","pod":"pod-1","claim":"claim-1"}))
+			reply(json!({"protocol":"aidash-runner/3","pod":"pod-1","claim":claim}))
 		});
-		self.route("/v2/layer/checkpoint", |_, body| {
-			reply(json!({"local":body["snapshot"] == true}))
+		self.route("/v2/layer/quiesce", |state, body| {
+			let pod_id = body["placement"]["pod_id"].as_str().unwrap_or_default();
+			let running_command = state.commands.values().any(|c| {
+				c.result["status"] == "running"
+					&& c.request["placement"]["pod_id"]
+						.as_str()
+						.is_none_or(|p| p == pod_id)
+			});
+			if state.live_processes.contains(pod_id) || running_command {
+				return reply(json!({"quiescent": false}));
+			}
+			reply(json!({"quiescent": true}))
 		});
-		self.route("/v2/layer/manifest", |_, _| {
-			reply(json!({"entries":[],"next":null}))
+		// The response body is the archive (#1731 contract).
+		self.route("/v2/layer/checkpoint", |state, body| {
+			let missing = state
+				.missing_layer
+				.as_ref()
+				.is_some_and(|id| body["placement"]["layer_id"].as_str() == Some(id.as_str()));
+			if missing {
+				return error(refusal(409, "layer_gone"));
+			}
+			if let Some(answer) = &state.checkpoint_error {
+				return error(answer.clone());
+			}
+			let archive = tar(&state.layer_entries);
+			MockResponse {
+				status: 200,
+				headers: [("content-type".to_owned(), "application/x-tar".to_owned())].into(),
+				body: String::from_utf8(archive).expect("fake Runner archives hold ASCII files"),
+			}
 		});
-		self.route("/v2/layer/release", |_, _| reply(json!({"released":true})));
+		self.route("/v2/layer/prune", |state, body| {
+			if body["confirm_missing"] == true
+				&& state
+					.missing_layer
+					.as_ref()
+					.is_some_and(|id| body["placement"]["layer_id"].as_str() == Some(id.as_str()))
+			{
+				return error(refusal(409, "layer_gone"));
+			}
+			error(refusal(409, "layer_present"))
+		});
+		self.route("/v2/layer/release", |state, body| {
+			if let Some(layer) = body["placement"]["layer_id"].as_str() {
+				state.claims.remove(layer);
+			}
+			reply(json!({"released":true}))
+		});
+		// The Pod is gone at once, so the answer says so (#1731 contract).
+		self.route("/v2/pods/stop", |state, body| {
+			if let Some(pod_id) = body["placement"]["pod_id"].as_str() {
+				state.pods.remove(pod_id);
+			}
+			reply(json!({"gone":true}))
+		});
+		self.route("/v2/pods/delete", |state, body| {
+			if let Some(pod_id) = body["placement"]["pod_id"].as_str() {
+				state.pods.remove(pod_id);
+			}
+			state.deleted_pods.push(body["scratch_space_id"].clone());
+			reply(json!({"gone":true}))
+		});
 		self.route("/v2/commands/submit", |state, body| {
 			if let Some(answer) = &state.submit_error {
 				return error(answer.clone());
@@ -329,7 +516,8 @@ impl FakeRunner {
 				return broken();
 			}
 			let id = body["operation_id"].as_str().unwrap_or_default().to_owned();
-			// The Runner compares the whole body of a repeated submit.
+			// Stricter than the Runner, which leaves the Run credential out of a
+			// command's identity (#1822): a resend must repeat the whole body.
 			if let Some(existing) = state.commands.get(&id) {
 				if existing.request != *body {
 					return error(refusal(409, "command_conflict"));
@@ -337,13 +525,20 @@ impl FakeRunner {
 				return reply(existing.result.clone());
 			}
 			let result = state.command_result(body);
+			let mut request = body.clone();
+			if let Some(credential) = &state.journaled_credential {
+				request["proxy_credential"] = json!(credential);
+			}
 			state.commands.insert(
 				id,
 				Command {
-					request: body.clone(),
+					request,
 					result: result.clone(),
 				},
 			);
+			if std::mem::take(&mut state.submit_reply_lost) {
+				return broken();
+			}
 			reply(result)
 		});
 		self.route("/v2/commands/result", |state, body| {
@@ -479,9 +674,15 @@ impl FakeRunner {
 				"truncated": state.manifest_truncated}))
 		});
 		self.route("/v2/files/read", |state, body| {
+			if let Some(answer) = state.read_error.take() {
+				return error(answer);
+			}
 			let Some(bytes) = state.files.get(body["path"].as_str().unwrap_or_default()) else {
 				return error(refusal(409, "file_error"));
 			};
+			if let Some(started) = state.read_started.take() {
+				let _ = started.send(());
+			}
 			let offset = body["offset"].as_u64().unwrap_or(0) as usize;
 			let limit = body["limit"].as_u64().unwrap_or(0) as usize;
 			let end = bytes.len().min(offset + limit);
@@ -518,6 +719,9 @@ impl FakeRunner {
 			reply(json!({"size": size}))
 		});
 		self.route("/v2/files/patch", |state, body| {
+			if body["apply"] == true {
+				state.applied_patches += 1;
+			}
 			let patch = body["patch"].as_str().unwrap_or_default();
 			let mut changed = vec![];
 			let mut current: Option<String> = None;
@@ -545,4 +749,87 @@ impl FakeRunner {
 			reply(json!({"changed": changed}))
 		});
 	}
+}
+
+impl Drop for FakeRunner {
+	fn drop(&mut self) {
+		if let Some(staging) = &self.staging
+			&& let Some(task) = staging.lock().unwrap().take()
+		{
+			task.abort();
+		}
+	}
+}
+
+/// MSW has no HEAD handler. Serve the small, single-segment Space Base
+/// uploads here and forward the rest of this fixture's traffic to MSW.
+async fn staging_endpoint(
+	upstream: String,
+	state: Arc<Mutex<State>>,
+) -> (String, tokio::task::JoinHandle<()>) {
+	use http_body_util::{BodyExt as _, Full};
+	use hyper::{
+		Method, Request, Response,
+		body::{Bytes, Incoming},
+		server::conn::http1,
+		service::service_fn,
+	};
+	use hyper_util::rt::TokioIo;
+	use sha2::{Digest as _, Sha256};
+
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let url = format!("http://{}", listener.local_addr().unwrap());
+	let client = reqwest::Client::new();
+	let task = tokio::spawn(async move {
+		while let Ok((stream, _)) = listener.accept().await {
+			let client = client.clone();
+			let upstream = upstream.clone();
+			let state = state.clone();
+			let service = service_fn(move |request: Request<Incoming>| {
+				let client = client.clone();
+				let upstream = upstream.clone();
+				let state = state.clone();
+				async move {
+					let (parts, body) = request.into_parts();
+					let bytes = body.collect().await.unwrap().to_bytes();
+					if let Some((_, digest)) = parts.uri.path().split_once("/base/blobs/") {
+						let mut state = state.lock().unwrap();
+						let mut response = Response::builder();
+						match parts.method {
+							Method::HEAD => {
+								let size = state.uploads.get(digest).map(Vec::len);
+								response = response.header("Upload-Offset", size.unwrap_or(0));
+								if let Some(size) = size {
+									response = response.header("Upload-Length", size);
+								}
+							}
+							Method::PATCH => {
+								assert_eq!(parts.headers["Upload-Offset"], "0");
+								assert_eq!(parts.headers["Upload-Length"], bytes.len().to_string());
+								assert_eq!(format!("{:x}", Sha256::digest(&bytes)), digest);
+								state.uploads.insert(digest.to_owned(), bytes.to_vec());
+								response =
+									response.status(204).header("Upload-Offset", bytes.len());
+							}
+							method => panic!("unexpected staging method {method}"),
+						}
+						return Ok::<_, reqwest::Error>(
+							response.body(Full::new(Bytes::new())).unwrap(),
+						);
+					}
+					let reply = client
+						.request(parts.method, format!("{upstream}{}", parts.uri))
+						.headers(parts.headers)
+						.body(bytes)
+						.send()
+						.await?;
+					let mut response = Response::builder().status(reply.status());
+					*response.headers_mut().unwrap() = reply.headers().clone();
+					Ok(response.body(Full::new(reply.bytes().await?)).unwrap())
+				}
+			});
+			tokio::spawn(http1::Builder::new().serve_connection(TokioIo::new(stream), service));
+		}
+	});
+	(url, task)
 }

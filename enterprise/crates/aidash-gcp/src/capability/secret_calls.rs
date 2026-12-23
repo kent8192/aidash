@@ -69,6 +69,12 @@ impl SecretCalls for SecretCallsAdapter {
 /// `{endpoint}/v1/forward`. The endpoint is the bare service URI: HTTPS, or
 /// HTTP only on a literal loopback address for local runs.
 pub(super) fn forward_base(endpoint: &str) -> Result<reqwest::Url> {
+	let mut url = broker_base(endpoint)?;
+	url.set_path(FORWARD_PATH);
+	Ok(url)
+}
+
+pub(super) fn broker_base(endpoint: &str) -> Result<reqwest::Url> {
 	let endpoint = endpoint.trim_end_matches('/');
 	let url = reqwest::Url::parse(endpoint)
 		.map_err(|_| Error::Invalid("invalid Tenant Secret broker endpoint URL".into()))?;
@@ -89,8 +95,7 @@ pub(super) fn forward_base(endpoint: &str) -> Result<reqwest::Url> {
 			"invalid Tenant Secret broker endpoint URL".into(),
 		));
 	}
-	reqwest::Url::parse(&format!("{endpoint}{FORWARD_PATH}"))
-		.map_err(|_| Error::Invalid("invalid Tenant Secret broker endpoint URL".into()))
+	Ok(url)
 }
 
 #[cfg(test)]

@@ -145,7 +145,7 @@ async fn inbound_discovery_requires_exact_mapping_and_current_local_authority(
 	assert_eq!(
 		request(
 			app,
-			&f.config.api_token,
+			&crate::endpoint::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":policy})
@@ -167,9 +167,15 @@ async fn inbound_discovery_requires_exact_mapping_and_current_local_authority(
 	let mut mapping = json!({"node":receiving_node(f).await,"source_node":remote.node(&sender()),"source_subject":"bob","credential_id":credential,"enabled":true,"expected_revision":0});
 	let path = "/api/authorization/acme/peer-mappings";
 	assert_eq!(
-		request(app, &f.config.api_token, "POST", path, mapping.clone())
-			.await
-			.0,
+		request(
+			app,
+			&crate::endpoint::administrator_token(&f.store.pool).await,
+			"POST",
+			path,
+			mapping.clone()
+		)
+		.await
+		.0,
 		403
 	);
 	let (status, binding) = acme_admin.send("POST", path, mapping.clone()).await;
@@ -206,9 +212,15 @@ async fn inbound_discovery_requires_exact_mapping_and_current_local_authority(
 		403
 	);
 	assert_eq!(
-		request(app, &f.config.api_token, "GET", path, json!({}))
-			.await
-			.0,
+		request(
+			app,
+			&crate::endpoint::administrator_token(&f.store.pool).await,
+			"GET",
+			path,
+			json!({})
+		)
+		.await
+		.0,
 		403
 	);
 	for path in [
@@ -263,12 +275,26 @@ async fn inbound_discovery_requires_exact_mapping_and_current_local_authority(
 		(Bearer::Signed(&remote, unregistered), "bob", 401),
 		(Bearer::Signed(&stranger, sender()), "bob", 401),
 		(Bearer::Raw(subject_token), "bob", 401),
-		(Bearer::Raw(f.config.api_token.as_str()), "bob", 401),
+		(
+			Bearer::Raw(
+				crate::endpoint::administrator_token(&f.store.pool)
+					.await
+					.as_str(),
+			),
+			"bob",
+			401,
+		),
 	] {
 		let (status, body) = discover(app, bearer, subject).await;
 		assert_eq!(status, expected, "{subject}: {body}");
 		if status == 200 {
-			assert_eq!(body.as_array().unwrap().len(), 1);
+			// The mapped Agent plus the eight built-in Agents seeded into every
+			// Tenant Registry (#1356); the newest definition sorts first.
+			assert_eq!(
+				body.as_array().unwrap().len(),
+				1 + aidash_domain::registry::bindings::builtin_agents::IDS.len(),
+				"{subject}: {body}"
+			);
 			assert_eq!(body[0]["id"], "research");
 		}
 	}
@@ -285,42 +311,58 @@ async fn inbound_discovery_requires_exact_mapping_and_current_local_authority(
 	mapping["enabled"] = json!(true);
 	assert_eq!(acme_admin.send("POST", path, mapping.clone()).await.0, 200);
 	// Tenant approval is independent of the mapped subject's wildcard policy.
-	aidash_server::authorization::Authorization {
-		pool: f.store.pool.clone(),
-	}
-	.set_catalog(
-		"acme",
-		&aidash_domain::nodes::NodeName::derived("acme"),
-		&aidash_server::registry::EntityRef {
-			id: "research".into(),
-			version: "1.0.0".into(),
-		},
-		1,
-		false,
-		"deployment_administrator",
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: f.store.pool.clone(),
+		}
+		.set_catalog(
+			outside,
+			"acme",
+			&aidash_domain::nodes::NodeName::derived("acme"),
+			&aidash_server::registry::EntityRef {
+				id: "research".into(),
+				version: "1.0.0".into(),
+			},
+			1,
+			false,
+			"deployment_administrator",
+		)
+		.await
+	}))
 	.await
 	.unwrap();
-	assert_eq!(
-		discover(app, Bearer::Signed(&remote, sender()), "bob")
-			.await
-			.1,
-		json!([])
-	);
-	aidash_server::authorization::Authorization {
-		pool: f.store.pool.clone(),
-	}
-	.set_catalog(
-		"acme",
-		&aidash_domain::nodes::NodeName::derived("acme"),
-		&aidash_server::registry::EntityRef {
-			id: "research".into(),
-			version: "1.0.0".into(),
-		},
-		2,
-		true,
-		"deployment_administrator",
-	)
+	// Disabling the mapped Agent hides it; the eight seeded built-in Agents
+	// are available to every Tenant and remain discoverable.
+	let (status, body) = discover(app, Bearer::Signed(&remote, sender()), "bob").await;
+	assert_eq!(status, 200, "{body}");
+	let mut ids = body
+		.as_array()
+		.expect("discovery array")
+		.iter()
+		.map(|agent| agent["id"].as_str().expect("agent id"))
+		.collect::<Vec<_>>();
+	ids.sort();
+	let mut builtin = aidash_domain::registry::bindings::builtin_agents::IDS.to_vec();
+	builtin.sort();
+	assert_eq!(ids, builtin);
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: f.store.pool.clone(),
+		}
+		.set_catalog(
+			outside,
+			"acme",
+			&aidash_domain::nodes::NodeName::derived("acme"),
+			&aidash_server::registry::EntityRef {
+				id: "research".into(),
+				version: "1.0.0".into(),
+			},
+			2,
+			true,
+			"deployment_administrator",
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	// An explicit deny on the mapped local identity filters the remote result.
@@ -328,7 +370,7 @@ async fn inbound_discovery_requires_exact_mapping_and_current_local_authority(
 	assert_eq!(
 		request(
 			app,
-			&f.config.api_token,
+			&crate::endpoint::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":2,"bundle":policy})
@@ -401,7 +443,7 @@ async fn inbound_discovery_requires_exact_mapping_and_current_local_authority(
 	assert_eq!(
 		request(
 			app,
-			&f.config.api_token,
+			&crate::endpoint::administrator_token(&f.store.pool).await,
 			"GET",
 			"/api/authorization/acme/peer-mapping-history",
 			json!({})
@@ -437,7 +479,7 @@ async fn mappings_cannot_cross_tenants_and_expiry_or_disabled_subject_denies_dis
 	assert_eq!(
 		request(
 			app,
-			&f.config.api_token,
+			&crate::endpoint::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":policy})
@@ -467,7 +509,7 @@ async fn mappings_cannot_cross_tenants_and_expiry_or_disabled_subject_denies_dis
 	assert_eq!(
 		request(
 			app,
-			&f.config.api_token,
+			&crate::endpoint::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/other",
 			json!({"expected_revision":0,"bundle":other_policy})
@@ -550,7 +592,7 @@ async fn mappings_cannot_cross_tenants_and_expiry_or_disabled_subject_denies_dis
 	assert_eq!(
 		request(
 			app,
-			&f.config.api_token,
+			&crate::endpoint::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":2,"bundle":policy})
@@ -570,7 +612,7 @@ async fn mappings_cannot_cross_tenants_and_expiry_or_disabled_subject_denies_dis
 	assert_eq!(
 		request(
 			app,
-			&f.config.api_token,
+			&crate::endpoint::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":3,"bundle":policy})
@@ -634,7 +676,7 @@ async fn node_closure_mapping_creation_requires_the_non_user_subjects_owning_nod
 	// Adding the sibling installed its Tenant Configurator subject, a new policy revision.
 	let (status, current) = request(
 		app,
-		&f.config.api_token,
+		&crate::endpoint::administrator_token(&f.store.pool).await,
 		"GET",
 		"/api/authorization/acme",
 		Value::Null,
@@ -644,7 +686,7 @@ async fn node_closure_mapping_creation_requires_the_non_user_subjects_owning_nod
 	assert_eq!(
 		request(
 			app,
-			&f.config.api_token,
+			&crate::endpoint::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":current["revision"],"bundle":policy})

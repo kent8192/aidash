@@ -1,4 +1,5 @@
 use super::*;
+use crate::outside_tx::Within;
 use crate::ports::registry::workbench::audit::AuditScope;
 use aidash_domain::{
 	policy::Decision,
@@ -9,9 +10,23 @@ use aidash_domain::{
 };
 use async_trait::async_trait;
 use chrono::{DateTime, TimeZone, Utc};
+use futures_util::future::BoxFuture;
 use rstest::rstest;
+use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
+
+async fn read(
+	repository: &Repository,
+	reference: EntityRef,
+	query: AuditQuery,
+) -> Result<AuditPage> {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| super::read(repository, outside, reference, query).await,
+	))
+	.await
+}
 struct State {
 	active: bool,
 	committed: bool,
@@ -70,13 +85,33 @@ impl AuditRepository for Repository {
 	fn principal(&self) -> Principal {
 		self.principal.clone()
 	}
-	async fn begin(&self) -> Result<Box<dyn AuditScope + '_>> {
-		let mut state = self.state.lock().unwrap();
-		state.active = true;
-		state.calls.push("begin");
-		Ok(Box::new(Scope { repository: self }))
+	fn with_scope<'o>(
+		&'o self,
+		_outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(&'s mut dyn AuditScope, Within<'s, 'o>) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			{
+				let mut state = self.state.lock().unwrap();
+				state.active = true;
+				state.calls.push("begin");
+			}
+			let mut scope = Scope { repository: self };
+			let result = work(&mut scope, PhantomData).await;
+			if result.is_ok() {
+				let mut state = self.state.lock().unwrap();
+				state.calls.push("commit");
+				state.committed = true;
+			}
+			drop(scope);
+			result
+		})
 	}
-	async fn incidents(&self, entry: &EntityRef) -> Result<Vec<Uuid>> {
+	async fn incidents(&self, _outside: &mut OutsideTx, entry: &EntityRef) -> Result<Vec<Uuid>> {
 		assert_eq!(*entry, reference());
 		let mut s = self.state.lock().unwrap();
 		assert!(!s.active);
@@ -84,11 +119,15 @@ impl AuditRepository for Repository {
 		s.calls.push("incidents");
 		Ok(vec![Uuid::from_u128(99)])
 	}
-	async fn incident_events(&self, id: Uuid) -> Result<Vec<IncidentChange>> {
+	async fn incident_events(
+		&self,
+		_outside: &mut OutsideTx,
+		id: Uuid,
+	) -> Result<Vec<IncidentChange>> {
 		assert_eq!(id, Uuid::from_u128(99));
 		self.state.lock().unwrap().calls.push("incident_events");
 		if self.incident_failure {
-			return Err(Error::External("incident unavailable".into()));
+			return Err(Error::Internal("incident unavailable".into()));
 		}
 		if self.incident_denied {
 			return Err(Error::Forbidden);
@@ -211,12 +250,6 @@ impl AuditScope for Scope<'_> {
 			actor: "administrator".into(),
 			created_at: at(700),
 		}])
-	}
-	async fn commit(self: Box<Self>) -> Result<()> {
-		let mut state = self.repository.state.lock().unwrap();
-		state.calls.push("commit");
-		state.committed = true;
-		Ok(())
 	}
 }
 #[rstest]
@@ -393,7 +426,7 @@ async fn incident_storage_failure_is_not_silently_classified_as_hidden_history()
 			}
 		)
 		.await,
-		Err(Error::External(_))
+		Err(Error::Internal(_))
 	));
 	assert!(repo.state.lock().unwrap().committed);
 }

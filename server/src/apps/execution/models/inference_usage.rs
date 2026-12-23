@@ -1,5 +1,5 @@
-//! One Usage Record per Inference Attempt. Reported counts, provider cost and the
-//! request estimate stay separate; unknown values stay NULL.
+//! One Usage Record per Inference Attempt. Unknown values stay NULL.
+//! Legacy estimates are read-only historical evidence.
 use crate::{Error, Result};
 use aidash_domain::provider::usage::{UsageDispatch, UsageOutcome, UsagePurpose};
 use chrono::{DateTime, Utc};
@@ -19,6 +19,8 @@ const DISPATCHED: &str = "dispatched";
 #[model(app_label = "execution", table_name = "inference_usage")]
 #[derive(Serialize, Deserialize)]
 pub struct InferenceUsage {
+	#[field(null = true)]
+	pub subnode_cost: Option<Json<serde_json::Value>>,
 	#[field(primary_key = true, field_type = "uuid")]
 	pub attempt_id: Uuid,
 	#[field(field_type = "text")]
@@ -74,14 +76,14 @@ pub struct InferenceUsage {
 	pub cost_nanocredits: Option<i64>,
 	#[field(null = true)]
 	pub upstream_cost_nanocredits: Option<i64>,
-	#[field]
-	pub estimated_tokens: i64,
-	#[field(field_type = "text")]
-	pub estimator: String,
-	#[field]
-	pub estimator_version: i32,
-	#[field(field_type = "text")]
-	pub estimate_confidence: String,
+	#[field(null = true)]
+	pub estimated_tokens: Option<i64>,
+	#[field(field_type = "text", null = true)]
+	pub estimator: Option<String>,
+	#[field(null = true)]
+	pub estimator_version: Option<i32>,
+	#[field(field_type = "text", null = true)]
+	pub estimate_confidence: Option<String>,
 	/// The upstream model slug, the calibration key; NULL before #179.
 	#[field(field_type = "text", null = true)]
 	pub upstream_model: Option<String>,
@@ -94,9 +96,9 @@ pub struct InferenceUsage {
 	/// The Estimate Snapshot's ratio in parts per million; NULL for bytes.
 	#[field(null = true)]
 	pub estimate_ratio_ppm: Option<i64>,
-	/// A complete outcome becomes a Deployment-wide calibration sample.
-	#[field]
-	pub calibration_sample: bool,
+	/// Historical calibration flag (ADR 0017).
+	#[field(null = true)]
+	pub calibration_sample: Option<bool>,
 	/// The Stable Prefix cache identity of a salted request; NULL for Legacy.
 	#[field(field_type = "text", null = true)]
 	pub cache_identity: Option<String>,
@@ -175,6 +177,68 @@ impl InferenceUsage {
 		Ok(())
 	}
 
+	async fn attribute_to_subnode(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+		dispatch: &UsageDispatch,
+	) -> Result<Option<Json<serde_json::Value>>> {
+		use crate::database::native;
+		// A remote Run can dispatch here while its Task row lives at the Home.
+		let row = native::query(
+			&Query::select()
+				.column(("task_executions", "task_id"))
+				.column(("tasks", "work_queue_item_task_id"))
+				.from("task_executions")
+				.left_join(
+					"tasks",
+					Expr::col(("tasks", "id"))
+						.equals(("task_executions", "task_id"))
+						.and(Expr::col(("tasks", "tenant")).equals(("task_executions", "tenant"))),
+				)
+				.and_where(Expr::col(("task_executions", "id")).eq(Expr::value(run)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_one(&mut *tx)
+		.await?;
+		let task: Uuid = row.try_get("task_id")?;
+		let item: Option<Uuid> = row.try_get("work_queue_item_task_id")?;
+		let (table, field, id) = match item {
+			Some(item) => ("subnode_journal_items", "child_task", item),
+			None => ("subnode_journal_participants", "member_task", task),
+		};
+		let Some(row) = native::query(
+			&Query::select()
+				.columns(["card", "participant", "subnode"].map(Alias::new))
+				.from(Alias::new(table))
+				.and_where(Expr::col(field).eq(Expr::value(id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_optional(&mut *tx)
+		.await?
+		else {
+			return Ok(None);
+		};
+		let charge = crate::apps::identity::repositories::budgets::charge_of(tx, run)
+			.await?
+			.ok_or_else(|| {
+				Error::Internal("Missing budget owner for Participant dispatch".into())
+			})?;
+		let cost = aidash_domain::topology::journal::CostAttribution {
+			requester: charge.root_subject,
+			card: row.try_get("card")?,
+			participant: row.try_get("participant")?,
+			model: aidash_domain::registry::EntityRef {
+				id: dispatch.model_id.clone(),
+				version: dispatch.model_version.clone(),
+			},
+		};
+		let mut value = serde_json::to_value(cost)?;
+		value["subnode"] = serde_json::json!(row.try_get::<Uuid>("subnode")?);
+		if item.is_none() {
+			value["member_task"] = serde_json::json!(task);
+		}
+		Ok(Some(Json(value)))
+	}
 	pub(crate) async fn insert_dispatch(
 		tx: &mut dyn TransactionExecutor,
 		tenant: String,
@@ -182,7 +246,12 @@ impl InferenceUsage {
 		model_call: Option<Uuid>,
 		dispatch: &UsageDispatch,
 	) -> Result<()> {
+		let attribution = match run {
+			Some(run) => Self::attribute_to_subnode(tx, run, dispatch).await?,
+			None => None,
+		};
 		let record = Self::build()
+			.subnode_cost(attribution)
 			.tenant(tenant)
 			.attempt_id(dispatch.attempt)
 			.run_id(run)
@@ -197,9 +266,7 @@ impl InferenceUsage {
 			.requested_route(dispatch.requested_route.clone())
 			.provider_identity(None)
 			.server_tool_use(None)
-			.shadow_estimates(Some(Json(serde_json::to_value(
-				&dispatch.shadow_estimates,
-			)?)))
+			.shadow_estimates(None)
 			.input_tokens(None)
 			.output_tokens(None)
 			.cache_read_tokens(None)
@@ -207,15 +274,15 @@ impl InferenceUsage {
 			.reasoning_tokens(None)
 			.cost_nanocredits(None)
 			.upstream_cost_nanocredits(None)
-			.estimated_tokens(i64::try_from(dispatch.estimate.tokens).unwrap_or(i64::MAX))
-			.estimator(dispatch.estimate.estimator.clone())
-			.estimator_version(i32::try_from(dispatch.estimate.version).unwrap_or(i32::MAX))
-			.estimate_confidence(dispatch.estimate.confidence.as_str().to_owned())
+			.estimated_tokens(None)
+			.estimator(None)
+			.estimator_version(None)
+			.estimate_confidence(None)
 			.upstream_model(Some(dispatch.upstream_model.clone()))
-			.byte_basis(stored(Some(dispatch.estimate.byte_basis)))
-			.output_reservation(stored(Some(dispatch.estimate.output_reservation)))
-			.estimate_ratio_ppm(dispatch.estimate.ratio_ppm.map(i64::from))
-			.calibration_sample(dispatch.calibration_sample && dispatch.purpose.as_str() == "main")
+			.byte_basis(None)
+			.output_reservation(None)
+			.estimate_ratio_ppm(None)
+			.calibration_sample(None)
 			.cache_identity(dispatch.cache_identity.clone())
 			.outcome(DISPATCHED.to_owned())
 			.rejection_class(None)
@@ -237,6 +304,13 @@ impl InferenceUsage {
 		lease: Uuid,
 	) -> Result<()> {
 		Self::abandon(tx, run, Some(lease), None).await
+	}
+
+	/// A terminal worker save relinquishes the last lease. There will be no
+	/// next claim to recover interrupted Run attempts. Keep late-report handling
+	/// identical to lease recovery and leave independent auxiliary calls alone.
+	pub(crate) async fn abandon_at_end(tx: &mut dyn TransactionExecutor, run: Uuid) -> Result<()> {
+		Self::abandon(tx, run, None, None).await
 	}
 
 	fn abandon_update() -> UpdateStatement {
@@ -289,8 +363,6 @@ impl InferenceUsage {
 	}
 
 	/// Complete a still-dispatched record once. Returns whether it was written.
-	/// A complete outcome of a calibration-sample attempt also records its
-	/// Deployment-wide sample in the same transaction (ADR 0017).
 	pub(crate) async fn complete(
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
@@ -298,9 +370,6 @@ impl InferenceUsage {
 		outcome: &UsageOutcome,
 	) -> Result<bool> {
 		let written = Self::write_completion_for(tx, attempt, Some(run), outcome, false).await?;
-		if written && matches!(outcome, UsageOutcome::Completed(_)) {
-			Self::record_calibration_sample(tx, attempt).await?;
-		}
 		// The Budget ledger (#1012): a reported cost, or one call whose cost
 		// is unknown. A rejected call cost nothing.
 		if written {
@@ -351,6 +420,46 @@ impl InferenceUsage {
 		outcome: &UsageOutcome,
 	) -> Result<bool> {
 		Self::write_completion_for(tx, attempt, None, outcome, false).await
+	}
+
+	pub(crate) async fn record_subnode_spend(
+		store: &crate::store::Store,
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+		attempt: Uuid,
+		outcome: &UsageOutcome,
+	) -> Result<()> {
+		let UsageOutcome::Completed(usage) = outcome else {
+			return Ok(());
+		};
+		let Some(cost) = usage.cost else {
+			return Ok(());
+		};
+		let Some(row) = crate::database::native::query(
+			&Query::select()
+				.column("subnode_cost")
+				.from(Self::table_name())
+				.and_where(Expr::col("attempt_id").eq(Expr::value(attempt)))
+				.and_where(Expr::col("run_id").eq(Expr::value(run)))
+				.and_where(Expr::col("cost_nanocredits").eq(cost.nanocredits))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_optional(&mut *tx)
+		.await?
+		else {
+			return Ok(());
+		};
+		let Some(attribution) = row.try_get::<Option<serde_json::Value>>("subnode_cost")? else {
+			return Ok(());
+		};
+		crate::authorization::execution::conductor::journal::record_spend(
+			store,
+			tx,
+			attempt,
+			&attribution,
+			cost.nanocredits,
+		)
+		.await
 	}
 
 	pub(crate) async fn model_call(
@@ -478,39 +587,5 @@ impl InferenceUsage {
 		.scalar_optional(&mut *tx)
 		.await?;
 		Ok(outcome.as_deref() == Some(UsageOutcome::Unknown.as_str()))
-	}
-
-	async fn record_calibration_sample(
-		tx: &mut dyn TransactionExecutor,
-		attempt: Uuid,
-	) -> Result<()> {
-		let records = Self::objects()
-			.filter(Self::field_attempt_id().eq(attempt))
-			.all_with_executor(tx)
-			.await
-			.map_err(FrameworkError::from)?;
-		let Some(record) = records
-			.first()
-			.filter(|record| record.calibration_sample && record.purpose == "main")
-		else {
-			return Ok(());
-		};
-		if let (Some(model), Some(byte_basis), Some(prompt_tokens)) = (
-			&record.upstream_model,
-			record.byte_basis,
-			record.input_tokens,
-		) && byte_basis > 0
-			&& prompt_tokens > 0
-		{
-			super::estimate_calibration::EstimateCalibrationSample::record(
-				tx,
-				model,
-				record.projection_version,
-				byte_basis,
-				prompt_tokens,
-			)
-			.await?;
-		}
-		Ok(())
 	}
 }

@@ -189,7 +189,17 @@ pub(crate) async fn worker_lease(
 			tracing::warn!(run = %run.id, "invalidated receiver quotation cleanup remains pending or failed");
 		}
 	}
-	result
+	let Some((mut access, agent)) = result? else {
+		return Ok(None);
+	};
+	if run.agent_id == aidash_domain::tool::conductor::ID {
+		let root =
+			crate::apps::workspaces::repositories::conducted::received_root(&mut access, run.id)
+				.await?
+				.ok_or(crate::Error::Forbidden)?;
+		access.context["thread_id"] = serde_json::json!(root.thread_id);
+	}
+	Ok(Some((access, agent)))
 }
 pub(crate) async fn leaf_lease(
 	f: &Federation,

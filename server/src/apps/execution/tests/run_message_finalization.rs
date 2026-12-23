@@ -1,7 +1,9 @@
+#![recursion_limit = "256"] // Layout of nested run message finalization futures exceeds 128 queries.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
 use common::upstream_fixtures;
 use reinhardt::ServerRouter as Router;
+use reinhardt::query::{Alias, ExprTrait as _, Query};
 use reinhardt::test::fixtures::server::TestServerGuard;
 use upstream_fixtures::{reply, upstream};
 #[path = "support/fixtures.rs"]
@@ -9,7 +11,7 @@ mod common;
 
 use aidash_server::{domain::qualified_agent, federation::Home, harness::Harness};
 
-use common::{bootstrap, cleanup};
+use common::{bootstrap_subject, cleanup};
 use serde_json::{Value, json};
 use std::sync::{
 	Arc,
@@ -17,6 +19,50 @@ use std::sync::{
 };
 use tokio::sync::{Mutex, Notify};
 use uuid::Uuid;
+
+/// Start a Root Task without a Conductor. A handoff already admits an input
+/// and requires a ledger-aware worker, before the first message under test.
+async fn root_run(
+	f: &aidash_server::federation::Federation,
+	app: &common::TestApplication,
+	token: &str,
+	title: &str,
+	request: &str,
+) -> aidash_server::domain::Run {
+	let task =
+		common::start_agent_on_node(app, token, "acme", title, request, None, "research").await;
+	let run = f
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.task_id == task)
+		.expect("claimed Root Task has a Run");
+	assert!(
+		f.store
+			.run_inputs(&TEST_FIXTURE, run.id)
+			.await
+			.unwrap()
+			.is_empty()
+	);
+	run
+}
+
+/// Starts the lease clock for the Run's current `lease_owner`, ending at the
+/// SQL expression `until`. The clock lives in run_leases, apart from the Run
+/// row (#1847).
+async fn lease_clock(pool: &sqlx::PgPool, run: Uuid, until: &str) {
+	sqlx::query(&format!(
+		"INSERT INTO run_leases (run_id, tenant, owner, until) \
+		 SELECT id, tenant, lease_owner, {until} FROM task_executions WHERE id = $1 \
+		 ON CONFLICT (run_id) DO UPDATE SET owner = EXCLUDED.owner, until = EXCLUDED.until"
+	))
+	.bind(run)
+	.execute(pool)
+	.await
+	.unwrap();
+}
 
 #[rstest::rstest]
 #[tokio::test]
@@ -27,21 +73,14 @@ async fn old_worker_cannot_lease_after_input_ledger_admission(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Worker rollout fence","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
-	.await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let run = root_run(&f, &app, &token, "Legacy worker", "Reply").await;
 	let old_worker = Uuid::new_v4();
 	let old_lease = reinhardt::query::Query::update()
 		.table(reinhardt::query::Alias::new("task_executions"))
 		.value_expr(
 			reinhardt::query::Alias::new("lease_owner"),
 			reinhardt::query::Expr::cust("$2"),
-		)
-		.value_expr(
-			reinhardt::query::Alias::new("lease_until"),
-			reinhardt::query::Expr::cust("CURRENT_TIMESTAMP + INTERVAL '30 seconds'"),
 		)
 		.and_where(reinhardt::query::Expr::cust("id = $1"))
 		.to_string(reinhardt::query::PostgresQueryBuilder);
@@ -51,6 +90,12 @@ async fn old_worker_cannot_lease_after_input_ledger_admission(
 		.execute(f.store.pool.fixture_driver())
 		.await
 		.unwrap();
+	lease_clock(
+		f.store.pool.fixture_driver(),
+		run.id,
+		"CURRENT_TIMESTAMP + INTERVAL '30 seconds'",
+	)
+	.await;
 	let key = format!("human:{}:{}", run.id, Uuid::new_v4());
 	let limit = f.run_message_limit(&run).await.unwrap();
 	assert!(matches!(
@@ -106,52 +151,32 @@ async fn old_worker_cannot_lease_after_input_ledger_admission(
 		.unwrap();
 	assert_eq!(leased.id, run.id);
 	assert!(leased.ledger_worker_ready);
+	// #1847 PR 4 dropped the legacy message triggers that fenced a stale
+	// old-server response by its output key: deploys stop every process and
+	// start together, so no old server writes messages any more.
 	let output_key = format!("{}:{}:output", run.id, run.step);
-	assert!(
-		f.store
-			.message_record(
-				&TEST_FIXTURE,
-				run.thread_id,
-				"agent",
-				"stale legacy response",
-				Some(&output_key),
+	let seq = f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap()[0].seq;
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		Home::new(f.clone(), leased.clone())
+			.response_message(
+				outside,
+				upgraded_worker,
+				seq,
+				&output_key,
+				"response after observing the correction",
 			)
 			.await
-			.is_err()
-	);
-	let peer_output_key = format!(
-		"{}:{}:{}:{}:output",
-		f.store.deployment, run.task_id, run.id, run.step
-	);
-	assert!(
-		f.store
-			.message_record(
-				&TEST_FIXTURE,
-				run.thread_id,
-				"agent",
-				"stale peer-prefixed response",
-				Some(&peer_output_key),
-			)
-			.await
-			.is_err(),
-		"peer-prefixed legacy output must be fenced too"
-	);
-	Home::new(f.clone(), leased.clone())
-		.response_message(
-			upgraded_worker,
-			f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap()[0].seq,
-			&output_key,
-			"response after observing the correction",
-		)
-		.await
-		.unwrap();
+	}))
+	.await
+	.unwrap();
 	assert!(
 		f.store
 			.renew_lease(&TEST_FIXTURE, run.id, upgraded_worker, 30)
 			.await
 			.unwrap()
 	);
-	// An old worker cannot extend an upgraded worker's lease either.
+	// An old worker cannot extend an upgraded worker's lease either: its
+	// renewal writes task_executions.lease_until, which #1847 removed.
 	assert!(
 		{
 			let query_bind_1 = run.id;
@@ -194,10 +219,6 @@ async fn old_worker_cannot_lease_after_input_ledger_admission(
 					reinhardt::query::Alias::new("lease_owner"),
 					Expr::value(query_bind_2.to_owned()),
 				)
-				.value_expr(
-					reinhardt::query::Alias::new("lease_until"),
-					reinhardt::query::Expr::cust("CURRENT_TIMESTAMP + INTERVAL '30 seconds'"),
-				)
 				.and_where(SimpleExpr::CustomWithExpr(
 					"(id = ? AND set_config('aidash.input_ledger_worker', 'true', true) = 'true')"
 						.into(),
@@ -209,6 +230,12 @@ async fn old_worker_cannot_lease_after_input_ledger_admission(
 		.await
 	}
 	.unwrap();
+	lease_clock(
+		f.store.pool.fixture_driver(),
+		run.id,
+		"CURRENT_TIMESTAMP + INTERVAL '30 seconds'",
+	)
+	.await;
 	let mut stale = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
 	stale.state = aidash_server::domain::RunState::Thinking(Default::default());
 	let error = f
@@ -217,7 +244,7 @@ async fn old_worker_cannot_lease_after_input_ledger_admission(
 			&TEST_FIXTURE,
 			&stale,
 			stale_worker,
-			"execution.message_received",
+			aidash_domain::run_state::RunEventKind::MessageReceived,
 		)
 		.await
 		.unwrap_err();
@@ -283,11 +310,8 @@ async fn upgraded_control_updates_remain_available_while_a_legacy_worker_is_fenc
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Control rollout fence","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
-	.await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let run = root_run(&f, &app, &token, "Legacy worker", "Reply").await;
 	let old_worker = Uuid::new_v4();
 	{
 		let query_bind_1 = run.id;
@@ -302,10 +326,6 @@ async fn upgraded_control_updates_remain_available_while_a_legacy_worker_is_fenc
 						vec![Expr::value(query_bind_2.to_owned()).into()],
 					),
 				)
-				.value_expr(
-					reinhardt::query::Alias::new("lease_until"),
-					reinhardt::query::Expr::cust("CURRENT_TIMESTAMP + INTERVAL '30 seconds'"),
-				)
 				.and_where(SimpleExpr::CustomWithExpr(
 					"(id = ?)".to_owned(),
 					vec![Expr::value(query_bind_1.to_owned()).into()],
@@ -316,6 +336,12 @@ async fn upgraded_control_updates_remain_available_while_a_legacy_worker_is_fenc
 		.await
 	}
 	.unwrap();
+	lease_clock(
+		f.store.pool.fixture_driver(),
+		run.id,
+		"CURRENT_TIMESTAMP + INTERVAL '30 seconds'",
+	)
+	.await;
 	let mut tx = f.store.pool.fixture_driver().begin().await.unwrap();
 	sqlx::query_scalar::<_, String>(
 		"SELECT set_config('aidash.input_ledger_worker', 'true', true)",
@@ -355,11 +381,8 @@ async fn old_worker_cannot_start_tool_invocation_after_input_backfill(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Invocation rollout fence","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
-	.await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let run = root_run(&f, &app, &token, "Legacy worker", "Reply").await;
 	let pending = common::tool_pending(json!({
 		"included_input_seq":1,
 		"response":{"text":"","tool_calls":[{"id":"stale-call","name":"unsafe","arguments":{"action":"write"}}],"input_tokens":0,"output_tokens":0},
@@ -406,10 +429,6 @@ async fn old_worker_cannot_start_tool_invocation_after_input_backfill(
 						vec![Expr::value(query_bind_2.to_owned()).into()],
 					),
 				)
-				.value_expr(
-					reinhardt::query::Alias::new("lease_until"),
-					reinhardt::query::Expr::cust("CURRENT_TIMESTAMP + INTERVAL '30 seconds'"),
-				)
 				.and_where(SimpleExpr::CustomWithExpr(
 					"(id = ?)".to_owned(),
 					vec![Expr::value(query_bind_1.to_owned()).into()],
@@ -420,6 +439,12 @@ async fn old_worker_cannot_start_tool_invocation_after_input_backfill(
 		.await
 	}
 	.unwrap();
+	lease_clock(
+		f.store.pool.fixture_driver(),
+		run.id,
+		"CURRENT_TIMESTAMP + INTERVAL '30 seconds'",
+	)
+	.await;
 	let input_key = format!("human:{}:{}", run.id, Uuid::new_v4());
 	let mut backfill = f.store.pool.fixture_driver().begin().await.unwrap();
 	sqlx::query_scalar::<_, String>(
@@ -519,21 +544,32 @@ async fn upgraded_worker_reclaims_an_expired_legacy_lease_after_input_backfill(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Reclaim a legacy lease","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
-	.await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let run = root_run(&f, &app, &token, "Reclaim a legacy lease", "Reply").await;
 	assert!(!run.ledger_worker_ready);
 	let old_worker = Uuid::new_v4();
-	sqlx::query(
-		"UPDATE task_executions SET lease_owner = $2, lease_until = CURRENT_TIMESTAMP + INTERVAL '30 seconds' WHERE id = $1",
+	let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update.value("lease_owner", old_worker).and_where(
+				reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(run.id)),
+			);
+		},
 	)
-	.bind(run.id)
-	.bind(old_worker)
-	.execute(f.store.pool.fixture_driver())
 	.await
 	.unwrap();
+	tx.commit().await.unwrap();
+	lease_clock(
+		f.store.pool.fixture_driver(),
+		run.id,
+		"CURRENT_TIMESTAMP + INTERVAL '30 seconds'",
+	)
+	.await;
 	let mut tx = f.store.pool.fixture_driver().begin().await.unwrap();
 	sqlx::query_scalar::<_, String>(
 		"SELECT set_config('aidash.input_ledger_worker', 'true', true)",
@@ -551,7 +587,7 @@ async fn upgraded_worker_reclaims_an_expired_legacy_lease_after_input_backfill(
 	.unwrap();
 	tx.commit().await.unwrap();
 	sqlx::query(
-		"UPDATE task_executions SET lease_until = CURRENT_TIMESTAMP - INTERVAL '1 second' WHERE id = $1",
+		"UPDATE run_leases SET until = CURRENT_TIMESTAMP - INTERVAL '1 second' WHERE run_id = $1",
 	)
 	.bind(run.id)
 	.execute(f.store.pool.fixture_driver())
@@ -595,11 +631,8 @@ async fn messages_accepted_during_and_after_inference_are_seen_before_completion
 	let endpoint = server.url.clone();
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (policy, token, _) = bootstrap(&f, &app, &endpoint).await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Finalization race","request":"Give a short answer","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
-	.await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (policy, token) = bootstrap_subject(&f, &app, &endpoint).await;
+	let run = root_run(&f, &app, &token, "Finalization race", "Give a short answer").await;
 	let first_key = Uuid::new_v4();
 	let path = format!("/api/executions/{}/message", run.id);
 	let composer = format!("/api/threads/{}/channel-messages", run.thread_id);
@@ -611,7 +644,7 @@ async fn messages_accepted_during_and_after_inference_are_seen_before_completion
 	}));
 	let (status, body) = common::post(
 		&app,
-		&f.config.api_token,
+		&common::administrator_token(&f.store.pool).await,
 		"/api/authorization/acme",
 		json!({"expected_revision":1,"bundle":denied}),
 	)
@@ -621,7 +654,7 @@ async fn messages_accepted_during_and_after_inference_are_seen_before_completion
 	assert_eq!(status, 403, "{body}");
 	let (status, body) = common::post(
 		&app,
-		&f.config.api_token,
+		&common::administrator_token(&f.store.pool).await,
 		"/api/authorization/acme",
 		json!({"expected_revision":2,"bundle":policy}),
 	)
@@ -862,11 +895,8 @@ async fn included_reference_can_reach_tool_calls_without_becoming_finalizable(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Read reference","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
-	.await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let run = root_run(&f, &app, &token, "Read reference", "Reply").await;
 	assert!(
 		Harness {
 			federation: f.clone()
@@ -898,7 +928,12 @@ async fn included_reference_can_reach_tool_calls_without_becoming_finalizable(
 		"cursor":0
 	}))));
 	f.store
-		.save_run(&TEST_FIXTURE, &leased, worker, "model.completed")
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			aidash_domain::run_state::RunEventKind::ModelCompleted,
+		)
 		.await
 		.expect("the provider request included the reference");
 	let leased = f.store.lease_run(worker, 30).await.unwrap().unwrap();
@@ -931,11 +966,8 @@ async fn the_commit_fence_persists_the_completion_basis(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Verified answer","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
-	.await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let run = root_run(&f, &app, &token, "Verified answer", "Reply").await;
 	assert!(
 		Harness {
 			federation: f.clone()
@@ -953,7 +985,12 @@ async fn the_commit_fence_persists_the_completion_basis(
 		"cursor":0
 	}))));
 	f.store
-		.save_run(&TEST_FIXTURE, &leased, worker, "model.completed")
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			aidash_domain::run_state::RunEventKind::ModelCompleted,
+		)
 		.await
 		.unwrap();
 	let mut leased = f.store.lease_run(worker, 30).await.unwrap().unwrap();
@@ -1095,19 +1132,20 @@ async fn the_commit_fence_persists_the_completion_basis(
 /// (#772): without the saved list the completion would fail on the unresolved
 /// child and the cancel would retry forever.
 #[rstest::rstest]
+#[case::before_task_commit(false, "COMPLETED")]
+#[case::after_failed_task_commit(true, "FAILED")]
 #[tokio::test]
 async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
+	#[case] task_already_failed: bool,
+	#[case] terminal_status: &str,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Unassigned child","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
-	.await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let run = root_run(&f, &app, &token, "Unassigned child", "Reply").await;
 	assert!(
 		Harness {
 			federation: f.clone()
@@ -1156,17 +1194,28 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 		"cursor":0
 	}))));
 	f.store
-		.save_run(&TEST_FIXTURE, &leased, worker, "model.completed")
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			aidash_domain::run_state::RunEventKind::ModelCompleted,
+		)
 		.await
 		.unwrap();
 	let mut leased = f.store.lease_run(worker, 30).await.unwrap().unwrap();
 	leased.state.tool_mut().unwrap().abandoning = abandoning.clone();
-	leased.context.final_completion = Some(Box::new(aidash_domain::deliverable::Completion::new(
-		run.task_id,
-		&leased.completion_key(),
-		aidash_domain::unassigned::answer_with_abandoned("Done.", &abandoning),
-		None,
-	)));
+	let key = leased.completion_key();
+	let mut completion =
+		aidash_domain::deliverable::Completion::new(run.task_id, &key, "Done.".into(), None);
+	if task_already_failed {
+		let reason = "Report publication failed.";
+		completion.harness_failure = Some(reason.into());
+		completion.text = format!(
+			"Aidash ended the Task as failed: {reason}\n\n{}",
+			completion.text
+		);
+	}
+	leased.context.final_completion = Some(Box::new(completion.clone()));
 	assert!(
 		f.store
 			.begin_final_completion(&TEST_FIXTURE, &leased, worker)
@@ -1175,6 +1224,23 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 	);
 	let saved = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
 	assert_eq!(saved.state.tool().unwrap().abandoning, abandoning);
+	if task_already_failed {
+		// Simulate the worker stopping after committing the Task's message.
+		let result = Home::new(f.clone(), leased)
+			.complete(&key, &completion, &[child.id])
+			.await
+			.unwrap();
+		assert!(result.failed());
+		assert_eq!(
+			f.store
+				.task(&TEST_FIXTURE, run.task_id)
+				.await
+				.unwrap()
+				.status
+				.as_str(),
+			"FAILED"
+		);
+	}
 
 	// The Node is deleted and restored: its Runs are cancelled and the saved
 	// completion is settled.
@@ -1222,7 +1288,7 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 			.unwrap()
 			.phase()
 			.as_str(),
-		"COMPLETED"
+		terminal_status
 	);
 	assert_eq!(
 		f.store
@@ -1231,7 +1297,7 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 			.unwrap()
 			.status
 			.as_str(),
-		"COMPLETED"
+		terminal_status
 	);
 	assert_eq!(
 		f.store
@@ -1242,12 +1308,13 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 			.as_str(),
 		"ABANDONED"
 	);
-	let sentence = aidash_domain::unassigned::answer_with_abandoned("Done.", &abandoning);
 	let snapshot = f
 		.store
 		.snapshot(&TEST_FIXTURE, run.thread_id)
 		.await
 		.unwrap();
+	// The Home names the abandoned child once, after the saved answer.
+	let answer = aidash_domain::unassigned::answer_with_abandoned(&completion.text, &abandoning);
 	assert_eq!(
 		snapshot
 			.messages
@@ -1255,10 +1322,20 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 			.filter(|message| message.completion.is_some())
 			.collect::<Vec<_>>()
 			.iter()
-			.filter(|artifact| artifact.content == sentence)
+			.filter(|artifact| artifact.content == answer)
 			.count(),
 		1
 	);
+	if task_already_failed {
+		let mut retry = completion.clone();
+		retry.harness_failure = None;
+		let settled = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+		let replay = Home::new(f.clone(), settled)
+			.complete(&key, &retry, &[])
+			.await
+			.unwrap();
+		assert_eq!(replay.harness_failure, completion.harness_failure);
+	}
 	cleanup(f, &url, &schema).await;
 }
 
@@ -1271,12 +1348,8 @@ async fn a_new_input_discards_pending_tool_calls_without_advancing_the_step(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({
-		"title":"Stale tool response","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"
-	})).await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let run = root_run(&f, &app, &token, "Stale tool response", "Reply").await;
 	let harness = Harness {
 		federation: f.clone(),
 	};
@@ -1293,7 +1366,12 @@ async fn a_new_input_discards_pending_tool_calls_without_advancing_the_step(
 		"cursor":0
 	}))));
 	f.store
-		.save_run(&TEST_FIXTURE, &leased, worker, "model.completed")
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			aidash_domain::run_state::RunEventKind::ModelCompleted,
+		)
 		.await
 		.unwrap();
 	let publish_worker = Uuid::new_v4();
@@ -1303,19 +1381,18 @@ async fn a_new_input_discards_pending_tool_calls_without_advancing_the_step(
 		.await
 		.unwrap()
 		.unwrap();
-	Home::new(f.clone(), published.clone())
-		.response_message(
-			publish_worker,
-			0,
-			&format!(
-				"{}:{}:output",
-				run.id,
-				published.state.tool().unwrap().response_epoch
-			),
-			"stale tool output",
-		)
-		.await
-		.unwrap();
+	let output_key = format!(
+		"{}:{}:output",
+		run.id,
+		published.state.tool().unwrap().response_epoch
+	);
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		Home::new(f.clone(), published.clone())
+			.response_message(outside, publish_worker, 0, &output_key, "stale tool output")
+			.await
+	}))
+	.await
+	.unwrap();
 	let (status, body) = common::post(
 		&app,
 		&token,
@@ -1358,15 +1435,20 @@ async fn a_new_input_discards_pending_tool_calls_without_advancing_the_step(
 		.last()
 		.unwrap()
 		.seq;
-	Home::new(f.clone(), corrected.clone())
-		.response_message(
-			corrected_worker,
-			corrected_seq,
-			&format!("{}:{}:output", run.id, corrected_output_epoch),
-			"corrected tool output",
-		)
-		.await
-		.expect("the corrected inference uses a fresh deterministic output key");
+	let corrected_output_key = format!("{}:{}:output", run.id, corrected_output_epoch);
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		Home::new(f.clone(), corrected.clone())
+			.response_message(
+				outside,
+				corrected_worker,
+				corrected_seq,
+				&corrected_output_key,
+				"corrected tool output",
+			)
+			.await
+	}))
+	.await
+	.expect("the corrected inference uses a fresh deterministic output key");
 	assert!(
 		f.store
 			.snapshot(&TEST_FIXTURE, run.thread_id)
@@ -1396,11 +1478,8 @@ async fn rejected_catchup_summary_consumes_one_step(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Summary retry","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
-	.await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let run = root_run(&f, &app, &token, "Summary retry", "Reply").await;
 	assert!(
 		(Harness {
 			federation: f.clone()
@@ -1431,7 +1510,12 @@ async fn rejected_catchup_summary_consumes_one_step(
 		"run_message_summary_limit":8
 	}))));
 	f.store
-		.save_run(&TEST_FIXTURE, &leased, worker, "model.completed")
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			aidash_domain::run_state::RunEventKind::ModelCompleted,
+		)
 		.await
 		.unwrap();
 	assert!(
@@ -1475,11 +1559,8 @@ async fn empty_media_observation_consumes_a_step(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Media observation retry", "request":"Inspect", "target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
-	.await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let run = root_run(&f, &app, &token, "Media observation retry", "Inspect").await;
 	assert!(
 		Harness {
 			federation: f.clone()
@@ -1503,7 +1584,12 @@ async fn empty_media_observation_consumes_a_step(
 		"observed_input_seq_before_response":0
 	}))));
 	f.store
-		.save_run(&TEST_FIXTURE, &leased, worker, "model.completed")
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			aidash_domain::run_state::RunEventKind::ModelCompleted,
+		)
 		.await
 		.unwrap();
 	assert!(
@@ -1529,11 +1615,8 @@ async fn reference_only_inputs_suppress_uninformed_tool_calls(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Referenced correction","request":"Respond","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
-	.await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let run = root_run(&f, &app, &token, "Referenced correction", "Respond").await;
 	let key = format!("human:{}:{}", run.id, Uuid::new_v4());
 	f.store
 		.accept_run_message(
@@ -1580,7 +1663,12 @@ async fn reference_only_inputs_suppress_uninformed_tool_calls(
 		"cursor":0
 	}))));
 	f.store
-		.save_run(&TEST_FIXTURE, &leased, worker, "model.completed")
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			aidash_domain::run_state::RunEventKind::ModelCompleted,
+		)
 		.await
 		.unwrap();
 	f.store
@@ -1633,11 +1721,10 @@ async fn effects_recheck_input_sequence_under_the_run_lock(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Effect fence","request":"Respond","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
-	.await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let created =
+		common::start_research_handoff(&f, &token, "Effect fence", "Respond", "Respond").await;
+	let run = created.agent_run;
 	let previously_observed = f
 		.store
 		.run_inputs(&TEST_FIXTURE, run.id)
@@ -1662,15 +1749,20 @@ async fn effects_recheck_input_sequence_under_the_run_lock(
 	leased.state = aidash_server::domain::RunState::ToolCall(Box::new(common::tool_call(
 		json!({"included_input_seq":previously_observed}),
 	)));
+	let lost_lease_key = format!("{}:lost-lease-output", run.id);
 	assert!(matches!(
-		aidash_server::federation::Home::new(f.clone(), run.clone())
-			.response_message(
-				Uuid::new_v4(),
-				previously_observed,
-				&format!("{}:lost-lease-output", run.id),
-				"output after lease loss",
-			)
-			.await,
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::federation::Home::new(f.clone(), run.clone())
+				.response_message(
+					outside,
+					Uuid::new_v4(),
+					previously_observed,
+					&lost_lease_key,
+					"output after lease loss",
+				)
+				.await
+		}),)
+		.await,
 		Err(aidash_server::error::Error::Conflict(_))
 	));
 	assert!(matches!(
@@ -1687,15 +1779,20 @@ async fn effects_recheck_input_sequence_under_the_run_lock(
 			.await,
 		Err(aidash_server::error::Error::StaleInference)
 	));
+	let stale_output_key = format!("{}:stale-output", run.id);
 	assert!(matches!(
-		aidash_server::federation::Home::new(f.clone(), run.clone())
-			.response_message(
-				worker,
-				previously_observed,
-				&format!("{}:stale-output", run.id),
-				"stale model text",
-			)
-			.await,
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::federation::Home::new(f.clone(), run.clone())
+				.response_message(
+					outside,
+					worker,
+					previously_observed,
+					&stale_output_key,
+					"stale model text",
+				)
+				.await
+		}),)
+		.await,
 		Err(aidash_server::error::Error::StaleInference)
 	));
 	let stale_invocation_count: i64 = sqlx::query_scalar(
@@ -1724,15 +1821,20 @@ async fn effects_recheck_input_sequence_under_the_run_lock(
 		.last()
 		.unwrap()
 		.seq;
-	aidash_server::federation::Home::new(f.clone(), run.clone())
-		.response_message(
-			worker,
-			included_now,
-			&format!("{}:fresh-output", run.id),
-			"fresh response text",
-		)
-		.await
-		.unwrap();
+	let fresh_output_key = format!("{}:fresh-output", run.id);
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::federation::Home::new(f.clone(), run.clone())
+			.response_message(
+				outside,
+				worker,
+				included_now,
+				&fresh_output_key,
+				"fresh response text",
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 	assert!(
 		f.store
 			.snapshot(&TEST_FIXTURE, run.thread_id)
@@ -1759,11 +1861,11 @@ async fn channel_messages_a_local_run_publishes_record_that_run(
 	// Arrange
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Channel provenance","request":"Publish","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
-	.await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let created =
+		common::start_research_handoff(&f, &token, "Channel provenance", "Publish", "Publish")
+			.await;
+	let run = created.agent_run;
 
 	// Act: the agent publishes through the channel, not as its response.
 	Home::new(f.clone(), run.clone())
@@ -1799,16 +1901,13 @@ async fn a_message_key_replayed_for_another_run_is_rejected(
 	// Arrange: a Run has published a message under a key.
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Replay provenance","request":"Publish","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
-	.await;
-	assert_eq!(status, 200, "{created}");
-	let (status, second) = common::post(&app, &token, "/api/threads", json!({"title":"Other Run","request":"Publish","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
-	.await;
-	assert_eq!(status, 200, "{second}");
-	let mut runs = f.store.runs(&TEST_FIXTURE).await.unwrap();
-	let run = runs.remove(0);
-	let other = runs.remove(0);
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let created =
+		common::start_research_handoff(&f, &token, "Replay provenance", "Publish", "Publish").await;
+	let run = created.agent_run;
+	let second =
+		common::start_research_handoff(&f, &token, "Other Run", "Publish", "Publish").await;
+	let other = second.agent_run;
 	let key = format!("{}:channel-message", run.id);
 	Home::new(f.clone(), run.clone())
 		.message(&key, "published once")
@@ -1850,12 +1949,8 @@ async fn run_message_limit_rejects_oversized_input_before_recording_it(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({
-		"title":"Run message budget","request":"Respond","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"
-	})).await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let run = root_run(&f, &app, &token, "Run message budget", "Respond").await;
 	let path = format!("/api/executions/{}/message", run.id);
 	let large = "x".repeat(32_768);
 	let (status, body) = common::post(
@@ -1893,6 +1988,200 @@ async fn run_message_limit_rejects_oversized_input_before_recording_it(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn summarized_inputs_release_inline_budget_while_preserving_unsummarized_and_limits(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let created =
+		common::start_research_handoff(&f, &token, "Summarized budget", "Respond", "Respond").await;
+	let run = created.agent_run;
+	let limit = f.run_message_limit(&run).await.unwrap();
+	let path = format!("/api/executions/{}/message", run.id);
+
+	// The conducted handoff already admitted its request. Keep it in the
+	// ledger and allow for its serialized size in the fixture's budget.
+	let seed = f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
+	let seed_bytes: usize = seed
+		.iter()
+		.filter(|row| !row.reference_only)
+		.map(|row| {
+			json!({"seq":i64::MAX,"sender": row.sender,"content": row.content})
+				.to_string()
+				.len()
+		})
+		.sum();
+	// Fill the inline input budget with four valid inputs so
+	// remaining inline headroom is smaller than a short follow-up.
+	let filler_len = ((limit - seed_bytes) / 4).saturating_sub(80);
+	for index in 0..4 {
+		let key = Uuid::new_v4();
+		let content = format!("{index}:{}", "a".repeat(filler_len));
+		let (status, body) = common::post(
+			&app,
+			&token,
+			&path,
+			json!({"content":content,"idempotency_key":key}),
+		)
+		.await;
+		assert_eq!(status, 200, "{body}");
+	}
+	let initial_inputs = f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
+	assert_eq!(initial_inputs.len(), seed.len() + 4);
+	assert!(
+		initial_inputs[seed.len()..]
+			.iter()
+			.all(|input| !input.reference_only)
+	);
+	let seq_2 = initial_inputs[seed.len() + 1].seq;
+	let latest_seq = initial_inputs.last().unwrap().seq;
+
+	// While unsummarized, a short follow-up exceeding the remaining budget is rejected.
+	let (status, body) = common::post(
+		&app,
+		&token,
+		&path,
+		json!({"content":"x".repeat(128),"idempotency_key":Uuid::new_v4()}),
+	)
+	.await;
+	assert_eq!(status, 400, "{body}");
+
+	// An observed-but-unsummarized frontier must still keep prior inputs in budget.
+	let worker = Uuid::new_v4();
+	let mut leased = f.store.lease_run(worker, 30).await.unwrap().unwrap();
+	assert_eq!(leased.id, run.id);
+	leased.observed_input_seq = seq_2;
+	f.store
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			aidash_domain::run_state::RunEventKind::MessageSummarized,
+		)
+		.await
+		.unwrap();
+	let (status, body) = common::post(
+		&app,
+		&token,
+		&path,
+		json!({"content":"x".repeat(128),"idempotency_key":Uuid::new_v4()}),
+	)
+	.await;
+	assert_eq!(
+		status, 400,
+		"observed unsummarized inputs stay budgeted: {body}"
+	);
+
+	// A committed summary ahead of observed_input_seq only frees inputs up to
+	// the observed frontier; inputs 3..=4 remain in the pending budget.
+	let mut leased = f.store.lease_run(worker, 30).await.unwrap().unwrap();
+	assert_eq!(leased.id, run.id);
+	leased.context.run_message_summary = "Committed summary through latest.".into();
+	leased.context.run_message_summary_seq = latest_seq;
+	leased.observed_input_seq = seq_2;
+	f.store
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			aidash_domain::run_state::RunEventKind::MessageSummarized,
+		)
+		.await
+		.unwrap();
+	let (status, body) = common::post(
+		&app,
+		&token,
+		&path,
+		json!({"content":"y".repeat(limit / 2 + 512),"idempotency_key":Uuid::new_v4()}),
+	)
+	.await;
+	assert_eq!(
+		status, 400,
+		"unobserved inputs remain in pending budget: {body}"
+	);
+
+	// Once both committed summary and observed frontier cover latest_seq,
+	// prior inline records are excluded from pending budget and follow-ups succeed.
+	let mut leased = f.store.lease_run(worker, 30).await.unwrap().unwrap();
+	assert_eq!(leased.id, run.id);
+	leased.observed_input_seq = latest_seq;
+	f.store
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			aidash_domain::run_state::RunEventKind::MessageSummarized,
+		)
+		.await
+		.unwrap();
+
+	let followup_key = Uuid::new_v4();
+	let followup_content = "Please inspect the updated constraints.";
+	let (status, body) = common::post(
+		&app,
+		&token,
+		&path,
+		json!({"content":followup_content,"idempotency_key":followup_key}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+
+	// Duplicate delivery with the same idempotency key succeeds without duplicating.
+	let (status, body) = common::post(
+		&app,
+		&token,
+		&path,
+		json!({"content":followup_content,"idempotency_key":followup_key}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	f.store
+		.accept_run_message(
+			&TEST_FIXTURE,
+			run.id,
+			&initial_inputs[seed.len()].sender,
+			&initial_inputs[seed.len()].content,
+			&initial_inputs[seed.len()].idempotency_key,
+			limit,
+		)
+		.await
+		.expect("replaying an already-summarized input key remains idempotent");
+
+	// Oversized new content is still rejected against the model input limit.
+	let oversized = "z".repeat(limit + 256);
+	let (status, body) = common::post(
+		&app,
+		&token,
+		&path,
+		json!({"content":oversized,"idempotency_key":Uuid::new_v4()}),
+	)
+	.await;
+	assert_eq!(status, 400, "{body}");
+	assert!(
+		body.to_string()
+			.contains("run messages exceed the selected model's input limit"),
+		"{body}"
+	);
+
+	// All prior ledger records and message bindings remain intact.
+	let final_inputs = f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
+	assert_eq!(final_inputs.len(), initial_inputs.len() + 1);
+	for (before, after) in initial_inputs.iter().zip(final_inputs.iter()) {
+		assert_eq!(after.seq, before.seq);
+		assert_eq!(after.idempotency_key, before.idempotency_key);
+		assert_eq!(after.message_id, before.message_id);
+		assert_eq!(after.reference_only, before.reference_only);
+		assert_eq!(after.content, before.content);
+	}
+	assert_eq!(final_inputs.last().unwrap().content, followup_content);
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn scoped_run_never_infers_from_an_unreadable_message(
 	#[future(awt)]
 	#[from(common::native_application)]
@@ -1900,12 +2189,8 @@ async fn scoped_run_never_infers_from_an_unreadable_message(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (mut policy, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({
-		"title":"Private correction","request":"Respond","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"
-	})).await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (mut policy, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let run = root_run(&f, &app, &token, "Private correction", "Respond").await;
 	let worker = Harness {
 		federation: f.clone(),
 	};
@@ -1934,7 +2219,7 @@ async fn scoped_run_never_infers_from_an_unreadable_message(
 	assert_eq!(
 		common::post(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":policy})
 		)
@@ -1958,20 +2243,9 @@ async fn queued_terminal_transitions_reject_new_run_messages(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	for (index, terminal) in ["cancel", "failure_pending"].iter().enumerate() {
-		let (status, created) = common::post(&app, &token, "/api/threads", json!({
-			"title":format!("Terminal {index}"),"request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"
-		})).await;
-		assert_eq!(status, 200, "{created}");
-		let run = f
-			.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| run.thread_id.to_string() == created["id"].as_str().unwrap())
-			.unwrap();
+		let run = root_run(&f, &app, &token, &format!("Terminal {index}"), "Reply").await;
 		if *terminal == "cancel" {
 			f.store
 				.control(
@@ -2051,12 +2325,8 @@ async fn composer_message_to_a_cancelled_unended_root_task_is_kept_undelivered(
 	// Arrange: the Root Task's Run is cancelled but the Task has not ended yet.
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({
-		"title":"Cancelling","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"
-	})).await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let run = root_run(&f, &app, &token, "Cancelling", "Reply").await;
 	f.store
 		.control(
 			&TEST_FIXTURE,
@@ -2096,7 +2366,10 @@ async fn composer_message_to_a_cancelled_unended_root_task_is_kept_undelivered(
 			.unwrap()
 			.is_empty()
 	);
-	assert_eq!(f.store.runs(&TEST_FIXTURE).await.unwrap().len(), 1);
+	let runs = f.store.runs(&TEST_FIXTURE).await.unwrap();
+	assert_eq!(runs.len(), 1);
+	assert_eq!(runs[0].id, run.id);
+	assert_eq!(runs[0].task_id, task.id);
 	cleanup(f, &url, &schema).await;
 }
 
@@ -2109,12 +2382,8 @@ async fn expired_worker_lease_cannot_begin_final_completion(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({
-		"title":"Expired lease", "request":"Reply", "target":{"id":"research","version":"1.0.0"},"target_kind":"agent"
-	})).await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let run = root_run(&f, &app, &token, "Expired lease", "Reply").await;
 	let worker = Uuid::new_v4();
 	{ let query_bind_1 = run.id; let query_bind_2 = worker; let query_bind_3 = common::tool_pending(json!({"response":{"text":"answer","tool_calls":[],"input_tokens":1,"output_tokens":1},"cursor":0})); sqlx::query(&reinhardt::query::Query::update()
 			.table(reinhardt::query::Alias::new("task_executions"))
@@ -2130,15 +2399,17 @@ async fn expired_worker_lease_cannot_begin_final_completion(
 				reinhardt::query::Alias::new("lease_owner"),
 				SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_2.to_owned()).into()]),
 			)
-			.value_expr(
-				reinhardt::query::Alias::new("lease_until"),
-				reinhardt::query::Expr::cust("CURRENT_TIMESTAMP - INTERVAL '1 second'"),
-			)
 			.and_where(SimpleExpr::CustomWithExpr("(id = ?)".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into()]))
 			.to_string(reinhardt::query::PostgresQueryBuilder))
 	.execute(f.store.pool.fixture_driver())
 	.await }
 	.unwrap();
+	lease_clock(
+		f.store.pool.fixture_driver(),
+		run.id,
+		"CURRENT_TIMESTAMP - INTERVAL '1 second'",
+	)
+	.await;
 	let stale = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
 	assert!(matches!(
 		f.store
@@ -2201,4 +2472,121 @@ fn finalization_router(
 				}
 			}
 		})).into_server_router())
+}
+
+/// Ending a Task does not wait for a worker holding the Run row (#1847,
+/// execution 0315). It waits for a sender holding the Run's inbox head, so an
+/// input cannot slip past the unobserved-input check.
+#[rstest::rstest]
+#[tokio::test]
+async fn ending_a_task_waits_for_its_runs_inbox_not_for_the_run_row(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	// Arrange
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let run = root_run(&f, &app, &token, "Ending", "Reply").await;
+	let pool = f.store.pool.fixture_driver();
+	let mut worker = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::query_one(
+		&mut *worker,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		None,
+		Query::select()
+			.column("id")
+			.from("task_executions")
+			.and_where(Expr::col("id").eq(Expr::value(run.id)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
+	// Act: end the Task while the worker holds the Run row.
+	let mut ending = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::native::query("SET LOCAL lock_timeout = '2s'")
+		.execute(&mut *ending)
+		.await
+		.unwrap();
+	let past_worker = aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *ending,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			run.task_id,
+		)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value("status", "FAILED")
+				.value_expr(
+					Alias::new("revision"),
+					Expr::col("revision").add(Expr::value(1_i64)),
+				)
+				.and_where(Expr::col("id").eq(Expr::value(run.task_id)));
+		},
+	)
+	.await;
+	ending.rollback().await.unwrap();
+	worker.rollback().await.unwrap();
+	// Act: end it while a sender holds the inbox head.
+	let mut sender = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let source = Query::select()
+		.columns(["id", "tenant"])
+		.from("task_executions")
+		.and_where(Expr::col("id").eq(Expr::value(run.id)))
+		.to_owned();
+	aidash_server::database::lock_order::execute_insert_for_mode(
+		&mut *sender,
+		aidash_server::database::lock_order::LockResource::RunInboxHeads,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|insert| {
+			insert
+				.columns(["run_id", "tenant"])
+				.from_subquery(source)
+				.on_conflict(
+					reinhardt::query::OnConflict::column("run_id")
+						.update_columns(["tenant"])
+						.to_owned(),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	let mut ending = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::native::query("SET LOCAL lock_timeout = '200ms'")
+		.execute(&mut *ending)
+		.await
+		.unwrap();
+	let past_sender = aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *ending,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			run.task_id,
+		)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value("status", "FAILED")
+				.value_expr(
+					Alias::new("revision"),
+					Expr::col("revision").add(Expr::value(1_i64)),
+				)
+				.and_where(Expr::col("id").eq(Expr::value(run.task_id)));
+		},
+	)
+	.await;
+	ending.rollback().await.unwrap();
+	sender.rollback().await.unwrap();
+	// Assert
+	assert!(past_worker.is_ok(), "{past_worker:?}");
+	let error = past_sender.expect_err("ending waits for the inbox sender");
+	assert!(error.has_database_code("55P03"), "{error:?}");
+	cleanup(f, &url, &schema).await;
 }

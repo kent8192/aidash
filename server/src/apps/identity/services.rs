@@ -4,11 +4,13 @@ pub mod policy;
 
 pub use super::models::states;
 
+pub(crate) mod credential_cells;
 pub mod policies;
 
 pub mod management;
 
 pub mod http_auth;
+pub(crate) mod person;
 
 pub mod core;
 pub use core::*;
@@ -23,6 +25,7 @@ pub mod approval_preferences;
 pub mod bootstrap_command;
 pub(crate) mod configurator;
 pub mod demo_data;
+pub mod deployment_administrator_token;
 pub mod embedding_settings_command;
 pub mod invitations;
 pub mod node_registrations;
@@ -32,6 +35,7 @@ pub mod provider_authorizations;
 pub mod provider_credential_command;
 pub mod provider_credentials;
 pub(crate) mod receiving_keys;
+pub(crate) mod run_inputs;
 pub mod secret_store_recovery;
 pub mod sign_in;
 pub mod subject_credential_command;
@@ -54,6 +58,8 @@ pub(crate) mod manual_keys;
 pub(crate) mod memory_scope;
 pub mod oauth_clients;
 pub(crate) mod org_chart;
+pub mod reports;
+pub(crate) mod secret_authority;
 pub(crate) mod standing_instructions;
 
 pub mod oauth_connections;

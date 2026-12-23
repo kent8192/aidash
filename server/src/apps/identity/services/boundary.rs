@@ -1,13 +1,10 @@
 //! Authentication and transaction visibility at the HTTP boundary.
+use super::deployment_administrator_token;
 use super::http_auth::{InboundCall, bearer, browser_deployment_administrator_allowed};
 use crate::apps::identity::models::DashboardRegistrationRequest;
 use crate::{
-	Error, Result,
-	authorization::{Authorization, identity::Actor},
-	config::{PROTOCOL_VERSION, same_secret},
-	dashboard_auth,
-	database::visibility::VisibilityEpoch,
-	federation::Federation,
+	Error, Result, authorization::identity::Actor, config::PROTOCOL_VERSION, dashboard_auth,
+	database::visibility::VisibilityEpoch, federation::Federation,
 };
 use aidash_application::{
 	federation::inbound::{Inbound, Proof},
@@ -73,7 +70,7 @@ impl AccessBoundary {
 	}
 	/// A Tenant route: only a Tenant Subject (browser Mapping or Subject
 	/// Credential) is admitted. A Deployment Administrator, whether a browser
-	/// grant context or the shared `api_token` bearer, is refused with 403
+	/// grant context or a Host Access token, is refused with 403
 	/// before the handler runs, so Tenant content never reaches it (#484, #301).
 	pub fn authenticated() -> Self {
 		Self {
@@ -145,19 +142,45 @@ impl AccessBoundary {
 			| Requirement::DeploymentAdministrator => {}
 		}
 		let token = bearer(&request.headers);
+		let mut binding = runtime.store.pool.clone();
+		let mut app_token = false;
 		let actor = if let Some(caller) = request.extensions.get::<super::configurator::Caller>() {
 			Actor::Subject(caller.identity)
-		} else if token.is_some_and(|token| same_secret(token, &runtime.config.api_token)) {
+		} else if let Some(token) =
+			token.filter(|token| crate::apps::collections::scope_token::recognizes(token))
+		{
+			if !matches!(request.uri.path(), "/api/app" | "/api/app/drive/content") {
+				return Err(Error::Forbidden);
+			}
+			let (identity, scope) = crate::apps::collections::scope_token::verify(runtime, token)?;
+			request.extensions.insert(scope);
+			app_token = true;
+			Actor::Subject(identity)
+		} else if let Some(token) =
+			token.filter(|token| deployment_administrator_token::recognizes(token))
+		{
+			let origin = deployment_administrator_token::origin(runtime, token).await?;
+			// Preserve the former bearer route policy. The browser has its own
+			// write allowlist because it acts in an interactive context.
+			if !matches!(
+				self.requirement,
+				Requirement::Administered | Requirement::DeploymentAdministrator
+			) {
+				return Err(Error::Forbidden);
+			}
+			request.extensions.insert(origin);
 			Actor::DeploymentAdministrator
 		} else if request.headers.contains_key(AUTHORIZATION)
 			&& crate::apps::identity::repositories::desktop::access_token(&request.headers)
 				.is_none()
 		{
-			Authorization {
-				pool: runtime.store.pool.clone(),
-			}
-			.authenticate(token.ok_or(Error::Unauthorized)?)
-			.await?
+			let (actor, owner) = super::credential_cells::authenticate(
+				&runtime.store,
+				token.ok_or(Error::Unauthorized)?,
+			)
+			.await?;
+			binding = owner;
+			actor
 		} else {
 			if runtime.config.dashboard_session().is_none() {
 				return Err(Error::Unauthorized);
@@ -173,11 +196,11 @@ impl AccessBoundary {
 			request.extensions.insert(origin);
 			actor
 		};
-		if let Actor::Subject(identity) = &actor {
+		if !app_token && let Actor::Subject(identity) = &actor {
 			// Even identity-only endpoints that do not open an Access transaction
 			// are new protected operations. User-issued bearer credentials retain
 			// their original source Mapping and must check the common authority.
-			identity.check_binding(&runtime.store.pool).await?;
+			identity.check_binding(&binding).await?;
 		}
 		if matches!(self.requirement, Requirement::DeploymentAdministrator)
 			&& !matches!(actor, Actor::DeploymentAdministrator)
@@ -201,16 +224,18 @@ impl Middleware for AccessBoundary {
 		let result: Result<Response> = async {
 			let context = request
 				.get_di_context::<Arc<InjectionContext>>()
-				.ok_or_else(|| Error::External("HTTP dependency context is unavailable".into()))?;
+				.ok_or_else(|| {
+					Error::Unavailable("HTTP dependency context is unavailable".into())
+				})?;
 			let runtime = Federation::inject(&context)
 				.await
-				.map_err(|error| Error::External(error.to_string()))?;
+				.map_err(|error| Error::Unavailable(error.to_string()))?;
 			self.authorize(&runtime, &request).await?;
 			let protection = reinhardt::Depends::<crate::http::Protection>::resolve_from_registry(
 				&context, true,
 			)
 			.await
-			.map_err(|e| Error::External(e.to_string()))?;
+			.map_err(|e| Error::Unavailable(e.to_string()))?;
 			let actor = request.extensions.get::<Actor>();
 			if !protection.authenticated(&request, actor.as_ref()) {
 				return Ok(Response::new(reinhardt::StatusCode::TOO_MANY_REQUESTS)
@@ -254,9 +279,9 @@ impl Middleware for AccessBoundary {
 			if let (Some(origin), Some(registration)) = (browser.as_ref(), registration_decision)
 				&& request.method != Method::GET
 			{
-				// A decision locks the registration's identity for update in its own
-				// transaction, while the Deployment Administrator lease below holds a shared lock on
-				// the Deployment Administrator's identity: deciding one's own request could never finish.
+				// Nobody decides their own registration. Every other write checks the
+				// Deployment Administrator's grant in the transaction that writes
+				// (ADR 0234), so no transaction of this boundary is open beside it.
 				let identity = runtime
 					.store
 					.pool
@@ -268,31 +293,12 @@ impl Middleware for AccessBoundary {
 					return Err(Error::Forbidden);
 				}
 			}
-			let mut deployment_administrator_lease =
-				if matches!(actor, Some(Actor::DeploymentAdministrator))
-					&& request.method != Method::GET
-					&& request.method != Method::HEAD
-					&& request.method != Method::OPTIONS
-					&& let Some(origin) = browser
-				{
-					// Deployment Administrator grants are Deployment-wide.
-					let mut lease = runtime.store.pool.begin(&TenancyScope::NoTenant).await?;
-					origin
-						.require_deployment_administrator(&mut lease, true)
-						.await?;
-					Some(lease)
-				} else {
-					None
-				};
 			let _visibility = if self.visibility {
 				Some(VisibilityEpoch::begin_for(&runtime.store, "http").await?)
 			} else {
 				None
 			};
 			let mut response = next.handle(request).await?;
-			if let Some(lease) = deployment_administrator_lease.take() {
-				lease.commit().await?;
-			}
 			if matches!(
 				self.requirement,
 				Requirement::Authenticated

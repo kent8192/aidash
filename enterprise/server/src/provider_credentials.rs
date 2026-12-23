@@ -151,6 +151,25 @@ pub fn connection_calls(
 	)))
 }
 
+pub fn managed_webhook_secrets(
+	store: &serde_json::Map<String, serde_json::Value>,
+	tenant_secret_broker: Option<&serde_json::Value>,
+) -> Result<Option<Arc<dyn aidash_application::duties::ManagedWebhookSecrets>>> {
+	let Some((endpoint, configuration)) = call_configuration(None, tenant_secret_broker, false)?
+	else {
+		return Ok(None);
+	};
+	let StoreConfig::SecretManager {
+		byok_project_id,
+		environment_id,
+	} = serde_json::from_value(store.clone().into())
+		.map_err(|error| Error::Invalid(format!("invalid Secret Store: {error}")))?;
+	let store = SecretManager::new(byok_project_id, environment_id)?;
+	Ok(Some(Arc::new(
+		aidash_gcp::capability::webhooks::WebhookSecrets::new(store, &endpoint, configuration)?,
+	)))
+}
+
 fn call_configuration(
 	broker: Option<&serde_json::Value>,
 	tenant_secret_broker: Option<&serde_json::Value>,

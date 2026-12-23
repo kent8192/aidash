@@ -1,15 +1,40 @@
+FROM rust:1.96-bookworm@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663 AS helper-builder
+ARG TARGETARCH
+ARG CARGO_BUILD_JOBS=2
+WORKDIR /build
+RUN apt-get update && apt-get install -y --no-install-recommends musl-tools \
+    && case "$TARGETARCH" in amd64) arch=x86_64 ;; arm64) arch=aarch64 ;; *) exit 1 ;; esac \
+    && echo "$arch-unknown-linux-musl" > /target-triple \
+    && rustup target add "$(cat /target-triple)"
+COPY crates/aidash-runner-protocol/ crates/aidash-runner-protocol/
+COPY crates/aidash-runner-proof/ crates/aidash-runner-proof/
+COPY runner/Cargo.toml runner/Cargo.lock runner/cli.rs runner/
+COPY runner/crates/ runner/crates/
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    target="$(cat /target-triple)" && cargo build --manifest-path runner/Cargo.toml \
+    --locked --release --target "$target" -p aidash-pod-helper --bin aidash-pod-helper \
+    && install -s runner/target/"$target"/release/aidash-pod-helper /aidash-pod-helper
+
+FROM scratch AS pod-base
+COPY --from=helper-builder /aidash-pod-helper /opt/aidash/aidash-pod-helper
+ENTRYPOINT ["/opt/aidash/aidash-pod-helper"]
+
 # Shared trusted image for the Runner, node guard and upstream installer.
 # It runs privileged with host PID, containerd and host-root access, so a
 # rebuild must not pick up different binaries: the base is pinned by digest and
 # packages (curl, util-linux's nsenter) come from one immutable, signed Debian
 # archive snapshot at exact versions. Update them together in a reviewed change.
-FROM python:3.13-slim-bookworm@sha256:2325bb286ec344af3e5898cc224b5844e2707ac6e26b1632516fd3edc84a5e26 AS pod-base
-RUN python3 -c "import ctypes; ctypes.CDLL('libseccomp.so.2')"
-COPY prepare_helpers.py pod_base.py task_layer.py layer_checkpoint.py system_changes.py helper_launcher.py /opt/aidash/
+FROM rust:1.96-bookworm@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663 AS control-build
+WORKDIR /build
+COPY crates/aidash-runner-protocol/ crates/aidash-runner-protocol/
+COPY crates/aidash-runner-proof/ crates/aidash-runner-proof/
+COPY runner/Cargo.toml runner/Cargo.lock runner/python_session.py runner/cli.rs runner/gvisor.json runner/
+COPY runner/crates/ runner/crates/
+RUN cargo build --locked --release --manifest-path runner/Cargo.toml -p aidash-node-guard -p aidash-runner
 
-FROM pod-base AS control
+FROM python:3.13-slim-bookworm@sha256:2325bb286ec344af3e5898cc224b5844e2707ac6e26b1632516fd3edc84a5e26 AS control
 ARG TARGETARCH
-ARG KUBECTL_VERSION=v1.34.0
+ARG KUBECTL_VERSION=v1.37.0
 ARG DEBIAN_SNAPSHOT=20261001T000000Z
 # Snapshot Release files keep their original Valid-Until; the signature still
 # authenticates every index and package.
@@ -29,8 +54,12 @@ RUN printf '%s\n' 'Types: deb' "URIs: https://snapshot.debian.org/archive/debian
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 # The pinned gVisor release ships in the image, verified against gvisor.json, so
 # a new or recreated Cluster Node installs it without reaching Google's release
-# bucket (#394). Only these two files invalidate the downloaded layer.
-COPY gvisor.json gvisor_installer.py /opt/aidash/
-RUN python3 -I /opt/aidash/gvisor_installer.py bundle "${TARGETARCH}"
-COPY control.py external_agent_jobs.py external_agent_files.py node_guard.py node_cache.py base_transfer.py allocation_usage.py runner_journal.py task_pods.py execution_pod.py sandbox_v2.py system_changes.py helper_protocol.py helper_transport.py python_session.py mcp_session.py files_v2.py network_probe.py network_canary.py user_probe.py /opt/aidash/
-ENTRYPOINT ["python3", "-I", "/opt/aidash/control.py"]
+# bucket (#394).
+COPY runner/gvisor.json /opt/aidash/
+COPY --from=control-build /build/runner/target/release/aidash-node-guard /opt/aidash/aidash-node-guard
+RUN /opt/aidash/aidash-node-guard gvisor-installer bundle "${TARGETARCH}"
+COPY --from=control-build /build/runner/target/release/aidash-runner /opt/aidash/aidash-runner
+# Keep python3 and workload_enrol.py solely for _workload.tpl and Enterprise
+# activity.py until their migration in #2036.
+COPY runner/workload_enrol.py /opt/aidash/
+ENTRYPOINT ["/opt/aidash/aidash-runner"]

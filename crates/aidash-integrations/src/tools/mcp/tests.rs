@@ -123,7 +123,7 @@ async fn connection_failure_is_not_delivered_and_closed_transport_is_uncertain()
 	));
 	assert!(matches!(
 		call_error(&ServiceError::TransportClosed),
-		Error::External(_)
+		Error::Upstream(_)
 	));
 }
 
@@ -178,7 +178,7 @@ async fn auth_refusal_mid_stream_after_a_tool_request_was_accepted_stays_a_norma
 		error: Box::new(failure),
 	}));
 	assert!(
-		matches!(error, Error::External(_)),
+		matches!(error, Error::Upstream(_)),
 		"cannot reconnect and replay an accepted operation: {error:?}"
 	);
 	server.abort();
@@ -189,7 +189,11 @@ struct UnusedRouteSource;
 #[async_trait::async_trait]
 impl SecretRouteSource for UnusedRouteSource {
 	async fn route(&self) -> aidash_application::Result<SecretRoute> {
-		Err(Error::External("unexpected refresh".into()))
+		Err(Error::upstream(
+			aidash_application::upstream::Service::Mcp,
+			"refresh credentials",
+			"unexpected refresh",
+		))
 	}
 }
 

@@ -4,6 +4,7 @@ use aidash_server::apps::execution::models::{
 	HumanRequest, Run,
 	states::{HumanRequestKind, RunControl, RunPhase},
 };
+use aidash_server::store::Store;
 use reinhardt::db::orm::Model;
 use rstest::rstest;
 use uuid::Uuid;
@@ -16,6 +17,8 @@ async fn cancelling_a_run_preserves_its_old_agent_snapshot(
 ) {
 	let database = database.await;
 	database.tenant("acme").await;
+	let pool =
+		aidash_server::database::native::Pool::from(database.connection.into_postgres().unwrap());
 	let mut db = database.lease.handle();
 	let definition: aidash_domain::registry::Entry = serde_json::from_value(serde_json::json!({
 		"id":"fixture", "version":"1.0.0", "kind":"agent",
@@ -36,13 +39,9 @@ async fn cancelling_a_run_preserves_its_old_agent_snapshot(
 			.contains("cluster")
 	);
 	run.context.0["binding_snapshot"] = snapshot.clone();
-	Run::objects()
-		.create_with_conn(&mut db, &run)
-		.await
-		.unwrap();
+	crate::run_fixtures::insert_run(&pool, &run).await;
 	run.control = RunControl::Cancelled;
-	Run::objects()
-		.update_with_conn(&mut db, &run)
+	crate::run_fixtures::try_update_run(&pool, &run)
 		.await
 		.unwrap();
 	let saved = Run::objects()
@@ -62,15 +61,14 @@ async fn remote_waiting_requests_keep_home_identity_without_a_local_request(
 ) {
 	let database = database.await;
 	database.tenant("acme").await;
+	let pool =
+		aidash_server::database::native::Pool::from(database.connection.into_postgres().unwrap());
 	let mut db = database.lease.handle();
 	let request = Uuid::new_v4();
 	run.context.0["binding_snapshot"] = serde_json::json!({"schema_version":1,"agent":{"registry_deployment":"aidash://receiver","id":"fixture","version":"1.0.0"},"remote":true,"bindings":[],"definitions":[]});
 	run.phase = RunPhase::Waiting;
 	run.pending = human_pending(request).into();
-	Run::objects()
-		.create_with_conn(&mut db, &run)
-		.await
-		.unwrap();
+	crate::run_fixtures::insert_run(&pool, &run).await;
 	let saved = Run::objects()
 		.get(run.id)
 		.get_with_db(&mut db)
@@ -100,6 +98,8 @@ async fn remote_approval_waits_keep_home_identity_and_capability_waits_name_no_r
 	// Arrange: neither wait names a row of the local request table.
 	let database = database.await;
 	database.tenant("acme").await;
+	let pool =
+		aidash_server::database::native::Pool::from(database.connection.into_postgres().unwrap());
 	let mut db = database.lease.handle();
 	let approval = Uuid::new_v4();
 	let mut remote = run.clone();
@@ -116,10 +116,7 @@ async fn remote_approval_waits_keep_home_identity_and_capability_waits_name_no_r
 
 	// Act
 	for waiting in [&remote, &local] {
-		Run::objects()
-			.create_with_conn(&mut db, waiting)
-			.await
-			.unwrap();
+		crate::run_fixtures::insert_run(&pool, waiting).await;
 	}
 
 	// Assert: the Home request lives at Home, and a capability approval is no request.
@@ -147,27 +144,33 @@ async fn remote_approval_waits_keep_home_identity_and_capability_waits_name_no_r
 #[tokio::test]
 async fn waiting_requests_enforce_identity_ownership_and_reverse_references(
 	#[future] database: DatabaseFixture,
-	run: Run,
+	mut run: Run,
 ) {
-	// Arrange: two independent runs each own one request.
+	// Arrange: two independent runs share a Thread and each own one request.
 	let database = database.await;
-	database.tenant("acme").await;
+	let store = Store::from_pool(
+		database.connection.into_postgres().unwrap(),
+		aidash_domain::nodes::DeploymentId::parse("aidash://waiting-test").unwrap(),
+	)
+	.await
+	.unwrap();
+	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+	run.thread_id = store
+		.create_thread(&scope, "alice", "Waiting ownership fixture")
+		.await
+		.unwrap()
+		.id;
 	let mut db = database.lease.handle();
-	let mut waiting = Run::objects()
-		.create_with_conn(&mut db, &run)
-		.await
-		.unwrap();
-	let other = Run::objects()
-		.create_with_conn(
-			&mut db,
-			&Run {
-				id: Uuid::new_v4(),
-				task_id: Uuid::new_v4(),
-				..run.clone()
-			},
-		)
-		.await
-		.unwrap();
+	let mut waiting = crate::run_fixtures::insert_run(&store.pool, &run).await;
+	let other = crate::run_fixtures::insert_run(
+		&store.pool,
+		&Run {
+			id: Uuid::new_v4(),
+			task_id: Uuid::new_v4(),
+			..run.clone()
+		},
+	)
+	.await;
 	let mut requests = Vec::new();
 	for owner in [&waiting, &other] {
 		let request = HumanRequest::build()
@@ -180,6 +183,7 @@ async fn waiting_requests_enforce_identity_ownership_and_reverse_references(
 			.response(None)
 			.request_key(format!("waiting-relation-{}", owner.id))
 			.answered_by(None)
+			.participant_recipient(None)
 			.finish();
 		requests.push(
 			HumanRequest::objects()
@@ -193,7 +197,7 @@ async fn waiting_requests_enforce_identity_ownership_and_reverse_references(
 	waiting.phase = RunPhase::Waiting;
 	for invalid in [Uuid::new_v4(), requests[1].id] {
 		waiting.pending = human_pending(invalid).into();
-		let rejected = Run::objects().update_with_conn(&mut db, &waiting).await;
+		let rejected = crate::run_fixtures::try_update_run(&store.pool, &waiting).await;
 		assert!(rejected.is_err(), "invalid waiting reference was saved");
 		let unchanged = Run::objects()
 			.get(waiting.id)
@@ -207,8 +211,7 @@ async fn waiting_requests_enforce_identity_ownership_and_reverse_references(
 	waiting.pending = human_pending(requests[0].id).into();
 	// Callers cannot override the projected identity by supplying another scalar.
 	waiting.pending_human_request_id = Some(requests[1].id);
-	Run::objects()
-		.update_with_conn(&mut db, &waiting)
+	crate::run_fixtures::try_update_run(&store.pool, &waiting)
 		.await
 		.unwrap();
 	let saved = Run::objects()
@@ -234,8 +237,7 @@ async fn waiting_requests_enforce_identity_ownership_and_reverse_references(
 	// Clearing the pending state releases the FK without manual column updates.
 	waiting.phase = RunPhase::Ready;
 	waiting.pending = pending(Default::default(), Default::default()).into();
-	Run::objects()
-		.update_with_conn(&mut db, &waiting)
+	crate::run_fixtures::try_update_run(&store.pool, &waiting)
 		.await
 		.unwrap();
 	let resumed = Run::objects()

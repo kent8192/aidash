@@ -6,6 +6,7 @@ const baseURL = `http://127.0.0.1:${port}`;
 const dist = process.env.AIDASH_UI_DIST ?? "dist";
 export default defineConfig({
   testDir: "./tests",
+  metadata: { mockDashboard: true },
   testMatch: [
     "precision-light.spec.ts",
     "policy-busy.spec.ts",
@@ -16,8 +17,9 @@ export default defineConfig({
     "collaboration.spec.ts",
     "inference-progress.spec.ts",
     "core-capabilities.spec.ts",
-    "mesh-graph.spec.ts",
-    "federated-graph.spec.ts",
+    "kanban.spec.ts",
+    "playbook.spec.ts",
+    "playbook-part2.spec.ts",
     "agent-graph.spec.ts",
     "agent-skills.spec.ts",
     "entity-configuration.spec.ts",

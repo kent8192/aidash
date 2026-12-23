@@ -1,14 +1,15 @@
 //! Provider Credential lifecycle; all Key Material stays in write-only ports.
-use crate::{Error, Result, provider_authorization::Target};
+use crate::{Error, OutsideTx, Result, outside_tx::Within, provider_authorization::Target};
 use aidash_domain::provider_credentials::{
 	Binding, KeyOrigin, Provider, ProviderCredential, State,
 };
 use async_trait::async_trait;
 use chrono::{Duration, Utc};
+use futures_util::future::BoxFuture;
 use hmac::{Hmac, Mac};
 use secrecy::{ExposeSecret, SecretString};
 use sha2::Sha256;
-use std::sync::Arc;
+use std::{marker::PhantomData, sync::Arc};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -42,7 +43,30 @@ pub trait Store: Send + Sync {
 	async fn versions(&self, tenant: &str, resource: &str) -> Result<Vec<String>>;
 	async fn disable(&self, tenant: &str, version: &str) -> Result<()>;
 	async fn destroy(&self, tenant: &str, version: &str) -> Result<()>;
+	/// Ends a resource for good, with every version it still holds. A resource
+	/// lives once: a later create or write of the same name is refused, so a
+	/// writer that lost its claim on the owning record cannot bring the secret
+	/// back. A record that starts a new life takes a new name. An adapter of a
+	/// remote Store only deletes; the server wraps it to keep the names.
 	async fn delete(&self, tenant: &str, resource: &str) -> Result<()>;
+	/// Deletes again what reached a deleted name after its deletion, because it
+	/// was sent before. Returns how many names could not be cleaned. A Store that
+	/// refuses such a write itself has nothing to do.
+	async fn sweep_retired(&self, _outside: &mut OutsideTx) -> Result<usize> {
+		Ok(0)
+	}
+	/// Ends a resource whose versions the caller has destroyed one by one. It
+	/// is refused with a conflict while the resource holds a version: a newer
+	/// owner of the same record wrote it, so the caller's claim has expired. A
+	/// Store inside the database decides this and deletes atomically. The
+	/// default checks first and suits a Store whose callers hold a lock over
+	/// the whole cleanup.
+	async fn delete_emptied(&self, tenant: &str, resource: &str) -> Result<()> {
+		if !self.versions(tenant, resource).await?.is_empty() {
+			return Err(not_empty());
+		}
+		self.delete(tenant, resource).await
+	}
 	/// Whether this Store implements OAuth Client secret storage.
 	fn supports_oauth_client_secrets(&self) -> bool {
 		false
@@ -88,6 +112,60 @@ pub trait Store: Send + Sync {
 			"this Secret Store does not hold Plan Tokens".into(),
 		))
 	}
+	/// Capability-bound variants for ADR 0234 callers. Database-backed stores
+	/// override these to execute each call inside a short `Pool::scoped_with`
+	/// transaction that closes before any external HTTP call.
+	async fn create_plan_with(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+		id: Uuid,
+	) -> Result<()> {
+		outside
+			.exclusive(async || self.create_plan(tenant, id).await)
+			.await
+	}
+	async fn add_version_with(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+		resource: &str,
+		key: &SecretString,
+	) -> Result<String> {
+		outside
+			.exclusive(async || self.add_version(tenant, resource, key).await)
+			.await
+	}
+	async fn versions_with(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+		resource: &str,
+	) -> Result<Vec<String>> {
+		outside
+			.exclusive(async || self.versions(tenant, resource).await)
+			.await
+	}
+	async fn destroy_with(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+		version: &str,
+	) -> Result<()> {
+		outside
+			.exclusive(async || self.destroy(tenant, version).await)
+			.await
+	}
+	async fn delete_with(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+		resource: &str,
+	) -> Result<()> {
+		outside
+			.exclusive(async || self.delete(tenant, resource).await)
+			.await
+	}
 	/// The resource holding one Tenant Secret's values, under its own
 	/// namespace (ADR 0051).
 	fn secret_resource(&self, id: Uuid) -> String {
@@ -132,6 +210,55 @@ pub trait Store: Send + Sync {
 		self.add_version(tenant, resource, value).await
 	}
 }
+/// A write named a resource that was deleted. The writer decided on it before
+/// the deletion; the record that owned the resource has ended or moved on.
+pub fn retired() -> Error {
+	Error::Conflict("the stored secret was deleted".into())
+}
+/// A cleanup found a version it did not destroy, which a newer owner wrote.
+pub fn not_empty() -> Error {
+	Error::Conflict("the stored secret was replaced while it was being deleted".into())
+}
+/// Settles every version `resource` holds beside `pinned`, the one its record
+/// names. The caller holds the record, so no write of the resource is under
+/// way. A version numbered after the pin was written for a change that never
+/// committed: its value was refused and is destroyed. An earlier one was
+/// replaced and is disabled. `refused` names the version of a write that has
+/// just failed; it goes first and is destroyed whatever is pinned by now.
+pub(crate) async fn settle_versions(
+	store: &dyn Store,
+	tenant: &str,
+	resource: &str,
+	pinned: &str,
+	refused: Option<&str>,
+) -> Result<()> {
+	let number = |version: &str| {
+		version
+			.rsplit_once("/versions/")
+			.and_then(|(_, number)| number.parse::<u64>().ok())
+	};
+	let mut versions = store.versions(tenant, resource).await?;
+	versions.sort_by_key(|version| refused != Some(version.as_str()));
+	for version in versions {
+		if version == pinned {
+			continue;
+		}
+		if refused == Some(version.as_str())
+			|| number(&version)
+				.zip(number(pinned))
+				.is_some_and(|(version, pinned)| version > pinned)
+		{
+			store.destroy(tenant, &version).await?;
+		} else {
+			store.disable(tenant, &version).await?;
+		}
+	}
+	Ok(())
+}
+/// What one scope of [`Repository::with_scope`] does.
+pub type ScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(&'s mut dyn Scope, Within<'s, 'o>) -> BoxFuture<'s, Result<()>> + Send + 'o,
+>;
 /// Every mutating scope serializes one Tenant, including quota and binding races.
 #[async_trait]
 pub trait Scope: Send {
@@ -147,6 +274,31 @@ pub trait Scope: Send {
 #[async_trait]
 pub trait Repository: Send + Sync {
 	async fn begin(&self, tenant: &str) -> Result<Box<dyn Scope>>;
+	/// Runs `work` in one scope of `tenant` on the caller's owner, and commits
+	/// it if `work` succeeds. The owner waits for the end of the scope, so a
+	/// deadline over a model call never drops an open transaction (ADR 0234).
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		tenant: &'o str,
+		work: ScopeWork<'o>,
+	) -> BoxFuture<'o, Result<()>> {
+		let operation: BoxFuture<'o, Result<()>> = Box::pin(async move {
+			let mut scope = self.begin(tenant).await?;
+			work(scope.as_mut(), PhantomData).await?;
+			scope.commit().await
+		});
+		Box::pin(async move {
+			outside
+				.exclusive_disposing("provider credential scope", async move || {
+					let ended = operation.await;
+					// The adapter could not confirm how its transaction ended.
+					let unknown = matches!(ended, Err(Error::TemporaryDatabase(_)));
+					(ended, !unknown)
+				})
+				.await
+		})
+	}
 	/// A bounded UUID keyset page of live metadata and deleted tombstones whose
 	/// private version pin still marks unfinished cleanup. PostgreSQL is the
 	/// cleanup inventory; Secret Manager secrets are never listed.
@@ -453,10 +605,17 @@ impl Service {
 		row.pinned_version = Some(version);
 		row.state = State::Active;
 		row.revision += 1;
-		scope
-			.save(&row, "provider_credential.created", actor)
-			.await?;
-		scope.commit().await?;
+		let committed = match scope.save(&row, "provider_credential.created", actor).await {
+			Ok(()) => scope.commit().await,
+			Err(error) => {
+				drop(scope);
+				Err(error)
+			}
+		};
+		if let Err(error) = committed {
+			self.settle_failed_write(&row).await;
+			return Err(error);
+		}
 		Ok(Validated {
 			provider_credential: row.into(),
 			warnings: validation.warnings,
@@ -490,18 +649,22 @@ impl Service {
 			.as_deref()
 			.filter(|previous| key_digest.as_deref() != Some(*previous))
 			.and_then(|previous| row.provider.key_settings_url(previous));
-		row.pinned_version = Some(version.clone());
+		row.pinned_version = Some(version);
 		row.fingerprint = fingerprint;
 		row.last4 = last4;
 		row.key_digest = key_digest;
 		row.key_origin = key_origin;
 		row.rotated_at = Some(Utc::now());
 		row.revision += 1;
-		scope
-			.save(&row, "provider_credential.rotated", actor)
-			.await?;
-		if let Err(error) = scope.commit().await {
-			let _cleanup = self.store.disable(&row.tenant, &version).await;
+		let committed = match scope.save(&row, "provider_credential.rotated", actor).await {
+			Ok(()) => scope.commit().await,
+			Err(error) => {
+				drop(scope);
+				Err(error)
+			}
+		};
+		if let Err(error) = committed {
+			self.settle_failed_write(&row).await;
 			return Err(error);
 		}
 		// The pin and revision are already committed. PostgreSQL's active row
@@ -517,6 +680,15 @@ impl Service {
 			warnings,
 			previous_key_settings_url,
 		})
+	}
+	/// Destroys what a write stored whose record did not commit. The record,
+	/// read again once the write's own transaction has ended, decides: a commit
+	/// that only lost its answer pinned the version, which then stays. What
+	/// fails here is retried by reconciliation from the same record.
+	async fn settle_failed_write(&self, row: &ProviderCredential) {
+		if self.settle_candidate(row, true).await.is_err() {
+			tracing::warn!("a refused Provider Credential value is not destroyed yet");
+		}
 	}
 	/// Stores Key Material that a person pasted or Host Access supplied, as a
 	/// new Provider Credential or, on `Reconnect`, as its new version (#892).
@@ -714,8 +886,10 @@ impl Service {
 	pub async fn reconcile(&self) -> Result<usize> {
 		let result = self.reconcile_page(None).await?;
 		if result.failed != 0 {
-			return Err(Error::External(
-				"Provider Credential cleanup is pending".into(),
+			return Err(Error::upstream(
+				crate::upstream::Service::SecretStore,
+				"clean up Provider Credentials",
+				"Provider Credential cleanup is pending",
 			));
 		}
 		Ok(result.cleaned)
@@ -747,11 +921,24 @@ impl Service {
 		Ok(result)
 	}
 	async fn reconcile_candidate(&self, candidate: ProviderCredential) -> Result<bool> {
+		self.settle_candidate(&candidate, false).await
+	}
+	/// `abandoned` says that the write behind `candidate` has failed. The
+	/// version it pins there is then the one the write stored.
+	async fn settle_candidate(
+		&self,
+		candidate: &ProviderCredential,
+		abandoned: bool,
+	) -> Result<bool> {
 		let mut scope = self.repository.begin(&candidate.tenant).await?;
 		let mut row = scope.get(candidate.id).await?;
+		let refused = candidate
+			.pinned_version
+			.as_deref()
+			.filter(|written| abandoned && row.pinned_version.as_deref() != Some(*written));
 		let mut cleaned = false;
 		match row.state {
-			State::Pending if row.created_at <= Utc::now() - Duration::minutes(5) => {
+			State::Pending if abandoned || row.created_at <= Utc::now() - Duration::minutes(5) => {
 				// Delete is idempotent across crashes before/after Secret creation.
 				self.store.delete(&row.tenant, &row.secret_resource).await?;
 				row.state = State::Deleted;
@@ -766,16 +953,14 @@ impl Service {
 				cleaned = true;
 			}
 			State::Active => {
-				let pinned = row.require_active()?;
-				for version in self
-					.store
-					.versions(&row.tenant, &row.secret_resource)
-					.await?
-				{
-					if version != pinned {
-						self.store.disable(&row.tenant, &version).await?;
-					}
-				}
+				settle_versions(
+					self.store.as_ref(),
+					&row.tenant,
+					&row.secret_resource,
+					row.require_active()?,
+					refused,
+				)
+				.await?;
 			}
 			State::Revoked => {
 				for version in self
@@ -783,7 +968,11 @@ impl Service {
 					.versions(&row.tenant, &row.secret_resource)
 					.await?
 				{
-					self.store.disable(&row.tenant, &version).await?;
+					if refused == Some(version.as_str()) {
+						self.store.destroy(&row.tenant, &version).await?;
+					} else {
+						self.store.disable(&row.tenant, &version).await?;
+					}
 				}
 			}
 			State::Deleted if row.pinned_version.is_some() => {

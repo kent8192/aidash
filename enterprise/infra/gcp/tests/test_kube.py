@@ -6,6 +6,7 @@
 
 import base64
 import json
+import hashlib
 import os
 from pathlib import Path
 import stat
@@ -21,11 +22,13 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "control"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import kube
-from kubefake import PROJECT, FakeCluster
+from kubefake import PROJECT, WORKLOAD_ROOT, FakeCluster
 from policy import IMAGE_KINDS, Refused
 
 HANDLE = f"projects/{PROJECT}/zones/us-central1-a/disks/aidash-preview-tls"
 OUTPUT = {
+    "workload_root": WORKLOAD_ROOT,
+    "egress_service_account": "egress@example.test",
     "hostname": "pr-2.aidash.run",
     "runtime_secret": "pr-2",
     "provider_credentials": None,
@@ -33,7 +36,7 @@ OUTPUT = {
 RUNTIME = {"AIDASH_OIDC_CLIENT_ID": "client", "AIDASH_OIDC_CLIENT_SECRET": "client-secret"}
 RANDOM_HOST = "0123456789abcdef" * 2 + ".preview.aidash.run"
 # PostgreSQL role passwords are 64 hex digits.
-PASSWORDS = {"observer": "0" * 64, "owner": "1" * 64, "server": "2" * 64, "memory-recovery": "3" * 64}
+PASSWORDS = {"owner": "1" * 64, "server": "2" * 64, "memory-recovery": "3" * 64}
 
 
 class ClusterCommandTests(unittest.TestCase):
@@ -82,7 +85,7 @@ class ClusterCommandTests(unittest.TestCase):
         self.assertTrue(all("--server-side" in args for args, _, _ in commands if "apply" in args))
         self.assertEqual(
             {item["metadata"]["name"] for item in applied},
-            {"app-runtime", "app-migration", "app-memory-recovery", "app-runner", "env-postgres", "env-activity"},
+            {"app-runtime", "app-workload-trust"},
         )
         # Role passwords reach PostgreSQL only through exec stdin: the legacy
         # ownership check, the roles, PGroonga, then the observer.
@@ -90,7 +93,7 @@ class ClusterCommandTests(unittest.TestCase):
         self.assertEqual(len(execs), 5)
         self.assertTrue(all("-i" in args for args, _ in execs))
         for password in PASSWORDS.values():
-            self.assertIn(b"PASSWORD '" + password.encode() + b"'", stdin)
+            self.assertNotIn(password.encode(), stdin)
 
 
 class RuntimeConfigurationTests(unittest.TestCase):
@@ -133,10 +136,11 @@ class RuntimeConfigurationTests(unittest.TestCase):
         self.assertEqual(runtime["AIDASH_OIDC_PUBLIC_ORIGIN"], "https://pr-2.aidash.run")
         self.assertEqual(runtime["AIDASH_PROVIDER_FINGERPRINT_KEY"], legacy)
         self.assertNotIn("AIDASH_SECRET_PROVIDER_FINGERPRINT", runtime)
-        self.assertEqual(runtime["NATS_URL"], "nats://env-environment-nats:4222")
+        self.assertNotIn("NATS_URL", runtime)
         tokens = self.cluster.secret("aidash-pr-2", "aidash-identity")
-        self.assertEqual(self.cluster.secret("aidash-pr-2", "env-activity")["AIDASH_CORE_RUNNER_TOKEN"], tokens["runner"])
-        self.assertEqual(self.cluster.secret("aidash-pr-2", "app-runner"), {"AIDASH_CORE_RUNNER_TOKEN": tokens["runner"]})
+        self.assertIsNone(self.cluster.get("secret", "env-activity", "aidash-pr-2"))
+        self.assertIsNone(self.cluster.get("secret", "app-runner", "aidash-pr-2"))
+        self.assertEqual(set(tokens), {"framework"})
 
     def test_common_auth_materializes_only_cloud_credentials_and_private_tls_files(self):
         runtime = {
@@ -207,36 +211,12 @@ class RuntimeConfigurationTests(unittest.TestCase):
     def test_observer_never_receives_the_application_database_login(self):
         self.materialize(RUNTIME)
         tokens = self.cluster.secret("aidash-pr-2", "aidash-identity")
-        self.assertEqual(set(tokens), {"database", "api", "runner", "observer", "owner", "server", "memory-recovery"})
-        self.assertEqual(len({tokens[name] for name in ("database", "observer", "owner", "server", "memory-recovery")}), 5)
-        maintenance = self.cluster.secret("aidash-pr-2", "app-memory-recovery")
-        self.assertEqual(set(maintenance), {"DATABASE_URL", "AIDASH_API_TOKEN"})
-        self.assertRegex(maintenance["AIDASH_API_TOKEN"], r"^[0-9a-f]{64}$")
-        self.assertNotIn(maintenance["AIDASH_API_TOKEN"], tokens.values())
-        self.assertIn("postgres://aidash_memory_recovery:", maintenance["DATABASE_URL"])
-        for role in ("owner", "server", "observer"):
-            self.assertNotIn(tokens[role], maintenance["DATABASE_URL"])
-        activity = self.cluster.secret("aidash-pr-2", "env-activity")
-        self.assertEqual(
-            activity["DATABASE_URL"],
-            f"postgres://aidash_observer:{tokens['observer']}@env-environment-postgres:5432/aidash_a",
-        )
-        self.assertNotIn(tokens["database"], json.dumps(activity))
-        # Servers log in as the role row-level security binds; only the
-        # migration Job receives the owner's login, and nobody the superuser's.
-        runtime = self.cluster.secret("aidash-pr-2", "app-runtime")
-        self.assertEqual(
-            runtime["DATABASE_URL"],
-            f"postgres://aidash_server:{tokens['server']}@env-environment-postgres:5432/aidash_a",
-        )
-        self.assertEqual(
-            self.cluster.secret("aidash-pr-2", "app-migration"),
-            {"DATABASE_URL": f"postgres://aidash_owner:{tokens['owner']}@env-environment-postgres:5432/aidash_a"},
-        )
-        for secret in ("database", "owner"):
-            self.assertNotIn(tokens[secret], json.dumps(runtime))
+        self.assertEqual(set(tokens), {"framework"})
+        for name in ("app-runner", "app-memory-recovery", "env-activity", "app-migration", "env-postgres"):
+            self.assertIsNone(self.cluster.get("secret", name, "aidash-pr-2"))
+        self.assertNotIn("DATABASE_URL", self.cluster.secret("aidash-pr-2", "app-runtime"))
 
-    def test_existing_identity_gains_the_observer_token_once_and_keeps_its_tokens(self):
+    def test_existing_identity_gains_missing_tokens_once_and_keeps_its_tokens(self):
         existing = {name: name[0] * 64 for name in ("database", "api", "runner")}
         manifest = kube.secret("aidash-pr-2", "aidash-identity", existing, environment=False)
         manifest["metadata"]["resourceVersion"] = "7"
@@ -251,13 +231,9 @@ class RuntimeConfigurationTests(unittest.TestCase):
         with patch.object(self.cluster, "apply", recorded_apply):
             self.materialize(RUNTIME)
         tokens = self.cluster.secret("aidash-pr-2", "aidash-identity")
-        self.assertEqual({name: tokens[name] for name in existing}, existing)
-        self.assertRegex(tokens["observer"], "^[0-9a-f]{64}$")
-        # A concurrent addition fails on the precondition rather than being replaced.
-        identity = next(item for item in applied if item["metadata"]["name"] == "aidash-identity")
-        self.assertEqual(identity["metadata"]["resourceVersion"], "7")
-        self.materialize(RUNTIME)
-        self.assertEqual(self.cluster.secret("aidash-pr-2", "aidash-identity"), tokens)
+        self.assertEqual(tokens, {"framework": hashlib.sha256(("aidash-framework:" + existing["api"]).encode()).hexdigest()})
+        identity_update = next(m for m in applied if m["metadata"]["name"] == "aidash-identity")
+        self.assertEqual(identity_update["metadata"]["resourceVersion"], "7")
 
     def test_gcip_is_public_chart_settings_without_oidc_defaults(self):
         gcip = {
@@ -312,7 +288,7 @@ class RuntimeConfigurationTests(unittest.TestCase):
         gcip = {"project_id": PROJECT, "web_api_key": "public", "public_origin": "https://pr-2.aidash.run", "tenant_bindings": {}}
         for runtime in [
             dict(RUNTIME, DATABASE_URL="postgres://elsewhere"),
-            dict(RUNTIME, AIDASH_API_TOKEN="forged"),
+            dict(RUNTIME, REINHARDT_SECRET_KEY="forged"),
             {"AIDASH_OIDC_CLIENT_ID": "client"},
             dict(RUNTIME, dashboard={"gcip": gcip}),
             {"dashboard": {"gcip": dict(gcip, public_origin="https://other.aidash.run")}},
@@ -454,7 +430,7 @@ class WildcardTlsTests(unittest.TestCase):
         output = dict(OUTPUT, hostname=RANDOM_HOST)
         settings = {"gcip": {"dashboard": {"gcip": {"project_id": PROJECT}}}, "provider": None}
         rendered = subprocess.check_output([
-            "helm", "template", "env", str(kube.ENV_CHART), "--namespace", "aidash-pr-2", "-f", "-",
+            "helm", "template", "--kube-version", "1.37.0", "env", str(kube.ENV_CHART), "--namespace", "aidash-pr-2", "-f", "-",
         ], input=json.dumps(kube.env_values("pr-2", output, release, settings)).encode())
         objects = [obj for obj in yaml.safe_load_all(rendered) if obj]
         pod = next(obj for obj in objects if obj["kind"] == "Deployment")["spec"]["template"]["spec"]
@@ -520,6 +496,16 @@ class SealAndMigrationTests(unittest.TestCase):
         self.assertEqual(self.cluster.replicas("aidash-test", "deployment", "app-aidash-server"), 0)
         self.assertIsNotNone(self.cluster.get("persistentvolumeclaim", kube.JOURNAL_CLAIM, "aidash-test"))
 
+    def test_leftover_issuer_pod_cannot_block_a_seal_or_count_as_a_writer(self):
+        issuer = {"metadata": {"labels": {"app.kubernetes.io/component": "bootstrap-issuer"}},
+                  "status": {"phase": "Running", "containerStatuses": [{"state": {"running": {}}}]}}
+        def items(kind, namespace, selector=None):
+            return [issuer] if kind == "pods" and selector is None else []
+        with patch.object(self.cluster, "items", items):
+            self.assertFalse(kube.running_producers(self.cluster, "aidash-test"))
+            self.assertTrue(kube.seal(self.cluster, "test"))
+        self.assertEqual(self.calls, [])
+
     def test_a_started_runner_still_requires_an_idle_observation(self):
         # Crashing writers alone do not prove the Environment idle: the Runner may hold a Run.
         self.workloads(edge=1, writers=1, dependencies=1)
@@ -557,6 +543,7 @@ class SealAndMigrationTests(unittest.TestCase):
         self.workloads(edge=0, writers=1)
         self.assertTrue(kube.seal(self.cluster, "test"))
         self.assertEqual(self.calls, [
+            ("prepare_observation", "test"), ("activity", "test"),
             ("scale", "test", "server", 0), ("scale", "test", "worker", 0), ("observe", "test"), ("activity", "test"),
         ])
         self.workloads(edge=1, writers=1)
@@ -585,6 +572,8 @@ class SealAndMigrationTests(unittest.TestCase):
                 kube.migrate(self.cluster, "test", "a" * 40)
                 (key,) = [key for key in self.cluster.objects if key[0] == "job"]
                 pod = self.cluster.objects.pop(key)["spec"]["template"]
+                self.assertEqual(pod["spec"]["serviceAccountName"], "app-aidash-migration")
+                self.assertFalse(pod["spec"]["automountServiceAccountToken"])
                 selected = pod["metadata"]["labels"]
                 # With the writers at zero, the Job Pod must match its own required term.
                 for required in pod["spec"]["affinity"].get("podAffinity", {}).get("requiredDuringSchedulingIgnoredDuringExecution", []):
@@ -602,7 +591,7 @@ class SealAndMigrationTests(unittest.TestCase):
             }}},
         })
         previous = ("job", "aidash-test", "migrate-previous")
-        self.cluster.put({"kind": "Job", "metadata": {"name": previous[2], "namespace": previous[1]}, "status": {"active": 1}})
+        self.cluster.put({"kind": "Job", "metadata": {"name": previous[2], "namespace": previous[1], "labels": {"app.kubernetes.io/instance": "app", "app.kubernetes.io/component": "migration"}}, "status": {"active": 1}})
 
         def jobs():
             return [key for key in self.cluster.objects if key[0] == "job"]
@@ -631,7 +620,7 @@ class SealAndMigrationTests(unittest.TestCase):
         values = kube.app_values(self.cluster, "test", output, release, "a" * 40, settings)
         self.assertEqual(values["deployment"]["settings"], descriptor)
         rendered = subprocess.check_output([
-            "helm", "template", "app", str(kube.APP_CHART), "--namespace", "aidash-test", "-f", "-",
+            "helm", "template", "--kube-version", "1.37.0", "app", str(kube.APP_CHART), "--namespace", "aidash-test", "-f", "-",
         ], input=json.dumps(values).encode())
         objects = [obj for obj in yaml.safe_load_all(rendered) if obj]
         self.workloads(edge=0, writers=0)
@@ -669,7 +658,7 @@ class SealAndMigrationTests(unittest.TestCase):
         self.assertTrue(protection["required"])
         self.assertEqual(protection["historyBucket"], "fixture-history")
         self.assertEqual(protection["archiveBucket"], "fixture-archives")
-        self.assertEqual(protection["existingSecret"], "app-memory-recovery")
+        self.assertNotIn("existingSecret", protection)
         self.assertEqual(protection["pruneServiceAccount"]["annotations"]["iam.gke.io/gcp-service-account"], "prune@fixture")
         full_release = {"images": {kind: f"registry.example/{kind}@sha256:" + "a" * 64 for kind in IMAGE_KINDS}}
         rendered = []
@@ -677,7 +666,7 @@ class SealAndMigrationTests(unittest.TestCase):
             (kube.APP_CHART, "app", values),
             (kube.ENV_CHART, "env", kube.env_values("test", output, full_release, {"provider": None, "gcip": None})),
         ):
-            manifest = subprocess.check_output(["helm", "template", name, str(chart), "-f", "-"], input=json.dumps(chart_values).encode())
+            manifest = subprocess.check_output(["helm", "template", "--kube-version", "1.37.0", name, str(chart), "-f", "-"], input=json.dumps(chart_values).encode())
             rendered.extend(obj for obj in yaml.safe_load_all(manifest) if obj)
         ingress = next(obj for obj in rendered if obj["kind"] == "NetworkPolicy" and obj["metadata"]["name"].endswith("-dependencies"))["spec"]["ingress"]
         for job in (obj for obj in rendered if obj["kind"] == "CronJob" and "-memory-" in obj["metadata"]["name"]):
@@ -724,7 +713,7 @@ class SealAndMigrationTests(unittest.TestCase):
         values = kube.app_values(self.cluster, "develop", output, release, "a" * 40, {"provider": provider("develop"), "gcip": None})
         self.assertEqual(values["execution"]["egress"], {"enabled": True, "clusterIP": "10.48.0.200",
                                                        "ipGroups": {}, "suspended": True})
-        manifest = subprocess.check_output(["helm", "template", "app", str(kube.APP_CHART), "-f", "-"], input=json.dumps(values).encode())
+        manifest = subprocess.check_output(["helm", "template", "--kube-version", "1.37.0", "app", str(kube.APP_CHART), "-f", "-"], input=json.dumps(values).encode())
         service = next(obj for obj in yaml.safe_load_all(manifest) if obj and obj["kind"] == "Service" and obj["metadata"]["name"] == "app-egress")
         self.assertEqual(service["spec"]["clusterIP"], "10.48.0.200")
         # Preview Environments run no broker, so they have no reserved address either.
@@ -874,7 +863,7 @@ class SealAndMigrationTests(unittest.TestCase):
         # Unlike the server, the Job logs in as the owner of every table.
         self.assertEqual(container["env"], [
             {"name": "AIDASH_MEMORY_RECOVERY_DIR", "value": recovery["directory"]},
-            {"name": "DATABASE_URL", "valueFrom": {"secretKeyRef": {"name": "app-migration", "key": "DATABASE_URL"}}},
+            {"name": "DATABASE_URL", "value": "postgres://aidash_owner@env-environment-postgres.aidash-test.svc:5432/aidash_a?sslmode=verify-full&sslrootcert=/run/aidash/workload/ca.pem&sslcert=/run/aidash/workload/tls.crt&sslkey=/run/aidash/workload/tls.key"},
         ])
         # The copied server template keeps reading app-runtime, which carries
         # AIDASH_DEMO_DATA_ENABLED for a non-production Environment.
@@ -984,7 +973,7 @@ class MemoryScheduleTests(unittest.TestCase):
             upgrade(namespace, name, chart, values)
             if chart == kube.APP_CHART:
                 # Use the actual chart's schedules, including upgrade resets.
-                manifest = subprocess.check_output(["helm", "template", name, str(chart), "--namespace", namespace, "-f", "-"],
+                manifest = subprocess.check_output(["helm", "template", "--kube-version", "1.37.0", name, str(chart), "--namespace", namespace, "-f", "-"],
                                                    input=json.dumps(values).encode())
                 for obj in yaml.safe_load_all(manifest):
                     if obj and obj["kind"] == "CronJob":
@@ -1076,22 +1065,14 @@ class DatabaseRoleTests(unittest.TestCase):
         self.cluster.workload("statefulset", "aidash-test", "env-environment-postgres", 1)
 
     def test_roles_are_unprivileged_and_the_server_holds_only_dml(self):
-        sql = kube.database_roles_sql("1" * 64, "2" * 64)
-        for role in ("aidash_owner", "aidash_server"):
-            (attributes,) = [line for line in sql.splitlines() if line.startswith(f"ALTER ROLE {role} ")]
-            for attribute in ("NOSUPERUSER", "NOCREATEDB", "NOCREATEROLE", "NOBYPASSRLS"):
-                self.assertIn(attribute, attributes)
-        self.assertIn("ALTER DATABASE aidash_a OWNER TO aidash_owner;", sql)
-        grants = [line for line in sql.splitlines() if line.startswith("ALTER DEFAULT PRIVILEGES")]
-        self.assertEqual(grants, [
-            "ALTER DEFAULT PRIVILEGES FOR ROLE aidash_owner GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO aidash_server;",
-            "ALTER DEFAULT PRIVILEGES FOR ROLE aidash_owner GRANT USAGE, SELECT ON SEQUENCES TO aidash_server;",
-        ])
-        # TRUNCATE skips row-level security, so it is never granted.
+        sql = (Path(__file__).resolve().parents[4] / "deploy/postgres/workload-roles.sql").read_text()
+        self.assertIn("NOBYPASSRLS INHERIT PASSWORD NULL", sql)
+        self.assertIn("GRANT aidash_dml TO aidash_worker, aidash_server", sql)
+        self.assertIn("SELECT, INSERT, UPDATE, DELETE ON TABLES TO aidash_server", sql)
+        self.assertIn("REVOKE SELECT, INSERT, UPDATE, DELETE ON TABLES FROM aidash_dml", sql)
+        self.assertNotIn("GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO aidash_dml", sql)
         self.assertNotIn("TRUNCATE", sql)
         self.assertNotIn("GRANT ALL", sql)
-        with self.assertRaises(Refused):
-            kube.database_roles_sql("owner'; DROP ROLE aidash_owner; --", "2" * 64)
 
     def test_a_database_that_predates_the_roles_is_refused_before_any_change(self):
         self.cluster.legacy_tables.add("aidash-test")
@@ -1205,14 +1186,14 @@ class AdmissionTests(unittest.TestCase):
         self.assertLess(self.calls.index(("database_roles", "test")), self.calls.index(("pgroonga", "test")))
         self.assertLess(self.calls.index(("pgroonga", "test")), self.calls.index(("migrate", "test")))
         self.assertLess(self.calls.index(("migrate", "test")), self.calls.index(("observer_role", "test")))
-        tokens = self.cluster.secret("aidash-test", "aidash-identity")
-        self.assertEqual(self.cluster.role_sql["aidash-test"], kube.database_roles_sql(tokens["owner"], tokens["server"]))
+        self.assertIn("/usr/local/share/aidash/workload-roles.sql", self.cluster.role_sql["aidash-test"])
         sql = self.cluster.sql["aidash-test"]
-        password = self.cluster.secret("aidash-test", "aidash-identity")["observer"]
-        self.assertEqual(sql, kube.observer_sql(password))
+        self.assertEqual(sql, kube.observer_sql())
+        self.assertIn("PASSWORD NULL", sql)
         self.assertIn("GRANT pg_read_all_stats TO aidash_observer;", sql)
         self.assertIn("NOSUPERUSER", sql)
         granted = next(line for line in sql.splitlines() if line.startswith("GRANT SELECT ON TABLE"))
+        self.assertIn("run_leases", granted)
         self.assertEqual(granted, "GRANT SELECT ON TABLE " + ", ".join(kube.OBSERVER_TABLES) + " TO aidash_observer;")
         self.assertNotIn("GRANT ALL", sql)
 

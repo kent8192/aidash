@@ -243,7 +243,12 @@ impl DecisionJournal for Fixture {
 			}
 		})
 	}
-	async fn recover(&self, decision: Uuid, _: &Boundary) -> Result<Vec<RecoveredAttempt>> {
+	async fn recover(
+		&self,
+		_: &mut crate::OutsideTx,
+		decision: Uuid,
+		_: &Boundary,
+	) -> Result<Vec<RecoveredAttempt>> {
 		if self.omit_recovery {
 			return Ok(vec![]);
 		}
@@ -267,14 +272,18 @@ impl DecisionJournal for Fixture {
 			})
 			.collect())
 	}
-	async fn reserve(&self, record: &DispatchRecord) -> Result<Reservation> {
+	async fn reserve(
+		&self,
+		_: &mut crate::OutsideTx,
+		record: &DispatchRecord,
+	) -> Result<Reservation> {
 		assert!(self.preparations.load(Ordering::SeqCst) > 0);
 		if let Some(kind) = self.setup_error {
 			if kind == 1 {
 				return Err(Error::Conflict("worker lease lost".into()));
 			}
 			if kind == 2 {
-				return Err(Error::External("journal unavailable".into()));
+				return Err(Error::Internal("journal unavailable".into()));
 			}
 		}
 		let mut saved = self.saved.lock().unwrap();
@@ -325,6 +334,7 @@ impl DecisionJournal for Fixture {
 	}
 	async fn finish_attempt(
 		&self,
+		_: &mut crate::OutsideTx,
 		permit: &DispatchPermit,
 		answers: Option<&BTreeMap<String, Probability>>,
 		status: AttemptStatus,
@@ -338,7 +348,7 @@ impl DecisionJournal for Fixture {
 					.iter()
 					.any(|q| q.ends_with("_result"))
 		{
-			return Err(Error::External("journal failed".into()));
+			return Err(Error::Internal("journal failed".into()));
 		}
 		assert_eq!(answers.is_some(), status == AttemptStatus::Answered);
 		self.saved
@@ -352,7 +362,7 @@ impl DecisionJournal for Fixture {
 		Ok(())
 	}
 
-	async fn commit_approval(&self, _: &ApprovalEvidence) -> Result<()> {
+	async fn commit_approval(&self, _: &mut crate::OutsideTx, _: &ApprovalEvidence) -> Result<()> {
 		unreachable!("source selection commits no approval evidence")
 	}
 }
@@ -389,6 +399,7 @@ impl DecisionProvider for Fixture {
 	}
 	async fn prepare(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		route: usize,
 		request: &PreparedRequest,
 		_: Uuid,
@@ -413,6 +424,7 @@ struct FixtureDispatch<'a> {
 impl PreparedDispatch for FixtureDispatch<'_> {
 	async fn dispatch(
 		self: Box<Self>,
+		_outside: &mut crate::OutsideTx,
 	) -> std::result::Result<BTreeMap<String, Probability>, DispatchError> {
 		let fixture = self.fixture;
 		let request = &self.request;
@@ -437,14 +449,24 @@ impl PreparedDispatch for FixtureDispatch<'_> {
 		fixture.dispatched_routes.lock().unwrap().push(self.route);
 		match fixture.faults.get(&self.route) {
 			Some(Fault::Transport) => {
-				return Err(Error::External("route outage".into()).into());
+				return Err(Error::upstream(
+					crate::upstream::Service::ModelProvider,
+					"route decision",
+					"route outage",
+				)
+				.into());
 			}
 			Some(Fault::Invalid) => return Err(DispatchError::InvalidAnswers),
 			Some(Fault::Refused) => return Err(DispatchError::Refused(402)),
 			None => {}
 		}
 		if fixture.fail_transport {
-			return Err(Error::External("RAW_PRIVATE_PROVIDER_BODY".into()).into());
+			return Err(Error::upstream(
+				crate::upstream::Service::ModelProvider,
+				"route decision",
+				"RAW_PRIVATE_PROVIDER_BODY",
+			)
+			.into());
 		}
 		if fixture.invalid_response {
 			return Err(DispatchError::InvalidAnswers);

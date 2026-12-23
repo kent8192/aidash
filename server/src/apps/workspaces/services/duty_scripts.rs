@@ -19,7 +19,7 @@ use aidash_domain::{
 	TaskStatus,
 	duties::{
 		Duty, Halt, Tick, TickStatus,
-		events::{self, DutyEvent, EventOutcome, TriggerKind},
+		events::{self, DutyEvent, EventOutcome, EventSource, TriggerKind},
 		scripts::{self, Invocation, Role, RouterAction, Script},
 	},
 };
@@ -34,7 +34,7 @@ const BATCH: u64 = 32;
 /// records what it runs. Returns the Task.
 async fn start_script(
 	f: &Federation,
-	lease: &mut Lease,
+	lease: &mut Lease<'_>,
 	duty: &Duty,
 	(role, event): (Role, Option<Uuid>),
 	invocation: &Invocation,
@@ -51,14 +51,24 @@ async fn start_script(
 		),
 	};
 	// Each start has a key of its own: several may start in one pass.
-	let task = start_with(
+	let root = start_with(
 		f,
 		lease,
 		duty,
 		(Utc::now(), ""),
 		(title, description.to_owned()),
+		Some(role),
 	)
 	.await?;
+	let run = crate::apps::execution::capabilities::services::endpoints::run_of_task(
+		lease.access_mut(),
+		root,
+	)
+	.await?;
+	let task = run
+		.recovery
+		.handoff_task
+		.ok_or_else(|| Error::Conflict("Duty script has no Entry Point Task".into()))?;
 	let tenant = lease.access_mut().identity.tenant.clone();
 	repository::insert_run(
 		lease.tx(),
@@ -81,7 +91,7 @@ async fn start_script(
 /// Tasks on stdin.
 pub(crate) async fn route(
 	f: &Federation,
-	lease: &mut Lease,
+	lease: &mut Lease<'_>,
 	duty: &Duty,
 	router: &Script,
 	(kind, event): (&TriggerKind, &DutyEvent),
@@ -130,89 +140,110 @@ async fn load(f: &Federation, tenant: &str, id: Uuid) -> Result<Option<Duty>> {
 /// Runs every Watcher that is due, each as its Duty's Requester. Returns the
 /// Tasks started. A Watcher whose previous run is still open waits for the
 /// next interval; one that cannot start records a failed event and waits too.
-pub(crate) async fn run_watchers(f: &Federation, now: DateTime<Utc>) -> Vec<Uuid> {
+pub(crate) async fn run_watchers(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	now: DateTime<Utc>,
+) -> Result<Vec<Uuid>> {
 	let due = match repository::due_watchers(&f.store.pool, now, BATCH).await {
 		Ok(due) => due,
 		Err(error) => {
 			tracing::warn!(%error, "due Watchers could not be read");
-			return vec![];
+			return Ok(vec![]);
 		}
 	};
 	let mut started = vec![];
 	for (tenant, id) in due {
-		match watch(f, &tenant, id, now).await {
+		match watch(outside, f, &tenant, id, now).await {
 			Ok(Some(task)) => started.push(task),
 			Ok(None) => {}
 			// A database outage leaves the Watcher due for the next pass.
 			Err(error) if error.is_transient_database() => {
 				tracing::warn!(%error, duty = %id, "a Duty's Watcher waits for the database");
+				outside.continue_after(error)?;
 			}
 			Err(error) => {
 				tracing::warn!(%error, duty = %id, "a Duty's Watcher could not start");
-				if let Err(error) = watcher_failed(f, &tenant, id, now, &error.to_string()).await {
+				let reason = error.to_string();
+				outside.continue_after(error)?;
+				if let Err(error) = watcher_failed(outside, f, &tenant, id, now, &reason).await {
 					tracing::warn!(%error, duty = %id, "a Watcher failure could not be recorded");
+					outside.continue_after(error)?;
 				}
 			}
 		}
 	}
-	started
+	Ok(started)
 }
 
 /// Claims one due Watcher and starts its Task, unless its previous run is open.
-async fn watch(f: &Federation, tenant: &str, id: Uuid, now: DateTime<Utc>) -> Result<Option<Uuid>> {
+async fn watch(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	tenant: &str,
+	id: Uuid,
+	now: DateTime<Utc>,
+) -> Result<Option<Uuid>> {
 	let Some(duty) = load(f, tenant, id).await? else {
 		return Ok(None);
 	};
-	let access = match Access::begin(&f.store, &requester(tenant, &duty)).await {
-		Ok(access) => access,
-		Err(error) if requester_refused(&error) => {
+	let mut authorized = false;
+	match Access::scoped(
+		outside,
+		&f.store,
+		&requester(tenant, &duty),
+		async |access| {
+			authorized = true;
+			let mut lease = Lease::from_borrowed(access);
+			let Some(duty) = repository::claim_watcher(lease.tx(), tenant, id, now).await? else {
+				return Ok(None);
+			};
+			let Some(watcher) = duty.definition.watcher.clone() else {
+				return Ok(None);
+			};
+			repository::advance_watcher(
+				lease.tx(),
+				tenant,
+				duty.id,
+				Some(now + Duration::seconds(watcher.every_seconds)),
+			)
+			.await?;
+			if repository::watching(lease.tx(), tenant, duty.id).await? {
+				return Ok(None);
+			}
+			let invocation = Invocation {
+				language: watcher.script.language,
+				source: watcher.script.source,
+				stdin: String::new(),
+			};
+			start_script(
+				f,
+				&mut lease,
+				&duty,
+				(Role::Watcher, None),
+				&invocation,
+				now,
+			)
+			.await
+			.map(Some)
+		},
+	)
+	.await
+	{
+		Ok(value) => Ok(value),
+		Err(error) if !authorized && requester_refused(&error) => {
 			// The Requester left or lost access: the Duty stops, as a tick would.
-			stop_for_requester(f, tenant, id, now).await?;
-			return Ok(None);
+			stop_for_requester(outside, f, tenant, id, now).await?;
+			Ok(None)
 		}
-		Err(error) => return Err(error),
-	};
-	let mut lease = Lease::from_access(access);
-	let result: Result<Option<Uuid>> = async {
-		let Some(duty) = repository::claim_watcher(lease.tx(), tenant, id, now).await? else {
-			return Ok(None);
-		};
-		let Some(watcher) = duty.definition.watcher.clone() else {
-			return Ok(None);
-		};
-		repository::advance_watcher(
-			lease.tx(),
-			tenant,
-			duty.id,
-			Some(now + Duration::seconds(watcher.every_seconds)),
-		)
-		.await?;
-		if repository::watching(lease.tx(), tenant, duty.id).await? {
-			return Ok(None);
-		}
-		let invocation = Invocation {
-			language: watcher.script.language,
-			source: watcher.script.source,
-			stdin: String::new(),
-		};
-		start_script(
-			f,
-			&mut lease,
-			&duty,
-			(Role::Watcher, None),
-			&invocation,
-			now,
-		)
-		.await
-		.map(Some)
+		Err(error) => Err(error),
 	}
-	.await;
-	lease.finish(result).await
 }
 
 /// A Watcher that could not start waits for its next interval, and its
 /// Duty's events say why.
 async fn watcher_failed(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	tenant: &str,
 	id: Uuid,
@@ -220,71 +251,69 @@ async fn watcher_failed(
 	reason: &str,
 ) -> Result<()> {
 	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
-	let mut tx = f.store.pool.begin(&scope).await?;
-	let result: Result<()> = async {
-		let Some(duty) = duty_repository::load(&mut tx, tenant, id, true).await? else {
-			return Ok(());
-		};
-		let Some(watcher) = &duty.definition.watcher else {
-			return Ok(());
-		};
-		repository::advance_watcher(
-			&mut tx,
-			tenant,
-			id,
-			Some(now + Duration::seconds(watcher.every_seconds)),
-		)
-		.await?;
-		let event = script_event(
-			&duty,
-			now,
-			EventOutcome::Failed,
-			format!("Watcher: {reason}"),
-		);
-		event_repository::insert_event(&mut tx, tenant, duty.thread_id, &event, None).await
-	}
-	.await;
-	match result {
-		Ok(()) => tx.commit().await,
-		Err(error) => {
-			tx.rollback().await?;
-			Err(error)
-		}
-	}
+	f.store
+		.pool
+		.scoped_with(outside, &scope, async |tx| {
+			let Some(duty) = duty_repository::load(tx, tenant, id, true).await? else {
+				return Ok(());
+			};
+			let Some(watcher) = &duty.definition.watcher else {
+				return Ok(());
+			};
+			repository::advance_watcher(
+				tx,
+				tenant,
+				id,
+				Some(now + Duration::seconds(watcher.every_seconds)),
+			)
+			.await?;
+			let event = script_event(
+				&duty,
+				now,
+				EventOutcome::Failed,
+				format!("Watcher: {reason}"),
+			);
+			event_repository::insert_event(
+				tx,
+				tenant,
+				duty.thread_id,
+				&event,
+				None,
+				event_repository::StorageCheck::Unchecked,
+			)
+			.await?;
+			Ok(())
+		})
+		.await
 }
 
 async fn stop_for_requester(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	tenant: &str,
 	id: Uuid,
 	now: DateTime<Utc>,
 ) -> Result<()> {
 	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
-	let mut tx = f.store.pool.begin(&scope).await?;
-	let result: Result<()> = async {
-		let Some(mut duty) = duty_repository::load(&mut tx, tenant, id, true).await? else {
-			return Ok(());
-		};
-		if duty.halt.is_some() {
-			return Ok(());
-		}
-		duty.stop_because(
-			Halt::RequesterLeft,
-			Some("the Requester lost access".into()),
-			now,
-		);
-		duty.updated_at = now;
-		duty_repository::save(&mut tx, tenant, &duty).await?;
-		Ok(())
-	}
-	.await;
-	match result {
-		Ok(()) => tx.commit().await,
-		Err(error) => {
-			tx.rollback().await?;
-			Err(error)
-		}
-	}
+	f.store
+		.pool
+		.scoped_with(outside, &scope, async |tx| {
+			let Some(mut duty) = duty_repository::load(tx, tenant, id, true).await? else {
+				return Ok(());
+			};
+			if duty.halt.is_some() {
+				return Ok(());
+			}
+			duty.stop_because(
+				Halt::RequesterLeft,
+				Some("the Requester lost access".into()),
+				now,
+			);
+			duty.updated_at = now;
+			duty_repository::save(tx, tenant, &duty).await?;
+			Ok(())
+		})
+		.await
 }
 
 /// An event a Watcher run itself records: why it failed, or what it dropped.
@@ -294,12 +323,25 @@ fn script_event(
 	outcome: EventOutcome,
 	reason: String,
 ) -> DutyEvent {
+	let id = Uuid::now_v7();
 	DutyEvent {
-		id: Uuid::now_v7(),
+		id,
 		duty_id: duty.id,
 		trigger_id: duty.id,
+		seq: 0,
+		source: EventSource::Watcher,
+		topic: None,
+		event_key: None,
+		event_id: id,
+		cause_task_id: None,
+		cause_duty_id: None,
+		chain_depth: 0,
+		redelivered_from: None,
+		attempts: 0,
+		next_retry_at: None,
 		received_at: now,
 		payload: Value::Null,
+		payload_visible: true,
 		outcome,
 		reason: Some(reason),
 		task_id: None,
@@ -309,118 +351,146 @@ fn script_event(
 
 /// Applies the outcome of every script Task that ended. Returns how many were
 /// settled.
-pub(crate) async fn settle_all(f: &Federation, now: DateTime<Utc>) -> usize {
+pub(crate) async fn settle_all(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	now: DateTime<Utc>,
+) -> Result<usize> {
 	let ended = match repository::ended(&f.store.pool, BATCH).await {
 		Ok(ended) => ended,
 		Err(error) => {
 			tracing::warn!(%error, "ended Duty scripts could not be read");
-			return 0;
+			return Ok(0);
 		}
 	};
 	let mut settled = 0;
 	for script in ended {
-		match settle(f, &script, now).await {
+		match settle(outside, f, &script, now).await {
 			Ok(true) => settled += 1,
 			Ok(false) => {}
 			Err(error) => {
 				tracing::warn!(%error, task = %script.task, "a Duty script could not be settled");
+				outside.continue_after(error)?;
 			}
 		}
 	}
-	settled
+	Ok(settled)
 }
 
 /// Settles one ended script Task as its Duty's Requester, exactly once.
-async fn settle(f: &Federation, script: &repository::Ended, now: DateTime<Utc>) -> Result<bool> {
+async fn settle(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	script: &repository::Ended,
+	now: DateTime<Utc>,
+) -> Result<bool> {
 	let tenant = script.tenant.as_str();
 	let Some(duty) = load(f, tenant, script.duty).await? else {
 		return Ok(false);
 	};
-	let access = match Access::begin(&f.store, &requester(tenant, &duty)).await {
-		Ok(access) => access,
-		Err(error) if requester_refused(&error) => {
-			// Nothing can act for a Requester who lost access: the outcome is
-			// recorded as failed and nothing else happens.
-			return settle_failed(f, script, &duty, now, "the Requester lost access").await;
-		}
-		// Anything else, such as a database outage, waits for the next pass.
-		Err(error) => return Err(error),
-	};
-	let mut lease = Lease::from_access(access);
-	let result: Result<bool> = async {
-		if !repository::settle(lease.tx(), tenant, script.task, now).await? {
-			return Ok(false);
-		}
-		// Events of one Duty are applied one at a time, as they are delivered.
-		let Some(duty) = duty_repository::load(lease.tx(), tenant, duty.id, true).await? else {
-			return Ok(false);
-		};
-		let (stdout, error) = repository::outcome(lease.tx(), tenant, script.task).await?;
-		let output = match script.status {
-			TaskStatus::Completed => Ok(stdout.unwrap_or_default()),
-			TaskStatus::Cancelled | TaskStatus::Abandoned => {
-				Err("its Task was cancelled".to_owned())
+	let mut authorized = false;
+	match Access::scoped(
+		outside,
+		&f.store,
+		&requester(tenant, &duty),
+		async |access| {
+			authorized = true;
+			let mut lease = Lease::from_borrowed(access);
+			if !repository::settle(lease.tx(), tenant, script.task, now).await? {
+				return Ok(false);
 			}
-			_ => Err(error.unwrap_or_else(|| "its Task failed".into())),
-		};
-		match script.role {
-			Role::Router => {
-				let event_id = script
-					.event
-					.ok_or_else(|| Error::Invalid("a Router run names no event".into()))?;
-				decide(f, &mut lease, &duty, event_id, output, now).await?;
-			}
-			Role::Watcher => match output.and_then(|stdout| scripts::parse_watcher(&stdout)) {
-				Ok(found) => {
-					if let Some(dropped) = found.dropped {
-						let event = script_event(&duty, now, EventOutcome::Dropped, dropped);
+			// Events of one Duty are applied one at a time, as they are delivered.
+			let Some(duty) = duty_repository::load(lease.tx(), tenant, duty.id, true).await? else {
+				return Ok(false);
+			};
+			let (stdout, error) = repository::outcome(lease.tx(), tenant, script.task).await?;
+			let output = match script.status {
+				TaskStatus::Completed => Ok(stdout.unwrap_or_default()),
+				TaskStatus::Cancelled | TaskStatus::Abandoned => {
+					Err("its Task was cancelled".to_owned())
+				}
+				_ => Err(error.unwrap_or_else(|| "its Task failed".into())),
+			};
+			match script.role {
+				Role::Router => {
+					let event_id = script
+						.event
+						.ok_or_else(|| Error::Invalid("a Router run names no event".into()))?;
+					decide(f, &mut lease, &duty, event_id, output, now).await?;
+				}
+				Role::Watcher => match output.and_then(|stdout| scripts::parse_watcher(&stdout)) {
+					Ok(found) => {
+						if let Some(dropped) = found.dropped {
+							let event = script_event(&duty, now, EventOutcome::Dropped, dropped);
+							event_repository::insert_event(
+								lease.tx(),
+								tenant,
+								duty.thread_id,
+								&event,
+								None,
+								event_repository::StorageCheck::Unchecked,
+							)
+							.await?;
+						}
+						for payload in found.events {
+							event_repository::enqueue(
+								lease.tx(),
+								tenant,
+								duty.thread_id,
+								duty.id,
+								None,
+								EventSource::Watcher,
+								None,
+								now,
+								payload,
+								None,
+							)
+							.await?;
+						}
+					}
+					Err(reason) => {
+						let event = script_event(
+							&duty,
+							now,
+							EventOutcome::Failed,
+							format!("Watcher: {reason}"),
+						);
 						event_repository::insert_event(
 							lease.tx(),
 							tenant,
 							duty.thread_id,
 							&event,
 							None,
+							event_repository::StorageCheck::Unchecked,
 						)
 						.await?;
 					}
-					for payload in found.events {
-						event_repository::enqueue(lease.tx(), tenant, duty.id, None, now, payload)
-							.await?;
-					}
-				}
-				Err(reason) => {
-					let event = script_event(
-						&duty,
-						now,
-						EventOutcome::Failed,
-						format!("Watcher: {reason}"),
-					);
-					event_repository::insert_event(
-						lease.tx(),
-						tenant,
-						duty.thread_id,
-						&event,
-						None,
-					)
-					.await?;
-				}
-			},
+				},
+			}
+			Ok(true)
+		},
+	)
+	.await
+	{
+		Err(error) if !authorized && requester_refused(&error) => {
+			// Nothing can act for a Requester who lost access: the outcome is
+			// recorded as failed and nothing else happens.
+			settle_failed(outside, f, script, &duty, now, "the Requester lost access").await
 		}
-		Ok(true)
-	}
-	.await;
-	match lease.finish(result).await {
+		// Anything else, such as a database outage, waits for the next pass.
+		Err(error) if !authorized => Err(error),
 		// Watcher output failures are recorded above. If writing the receipts
 		// or pending events fails, keep the script unsettled for the next pass.
 		Err(error) if script.role == Role::Watcher || error.is_transient_database() => Err(error),
 		// A Router decision that was refused is recorded on its event.
-		Err(error) => settle_failed(f, script, &duty, now, &error.to_string()).await,
+		Err(error) => settle_failed(outside, f, script, &duty, now, &error.to_string()).await,
 		settled => settled,
 	}
 }
 
 /// Settles a script Task whose outcome cannot be applied, recording why.
 async fn settle_failed(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	script: &repository::Ended,
 	duty: &Duty,
@@ -429,54 +499,52 @@ async fn settle_failed(
 ) -> Result<bool> {
 	let tenant = script.tenant.as_str();
 	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
-	let mut tx = f.store.pool.begin(&scope).await?;
-	let result: Result<bool> = async {
-		if !repository::settle(&mut tx, tenant, script.task, now).await? {
-			return Ok(false);
-		}
-		match (script.role, script.event) {
-			(Role::Router, Some(event)) => {
-				event_repository::conclude(
-					&mut tx,
-					tenant,
-					event,
-					(EventOutcome::Failed, Some(format!("Router: {reason}"))),
-					None,
-					(None, None),
-				)
-				.await?;
+	f.store
+		.pool
+		.scoped_with(outside, &scope, async |tx| {
+			if !repository::settle(tx, tenant, script.task, now).await? {
+				return Ok(false);
 			}
-			_ => {
-				let event = script_event(
-					duty,
-					now,
-					EventOutcome::Failed,
-					format!("Watcher: {reason}"),
-				);
-				event_repository::insert_event(&mut tx, tenant, duty.thread_id, &event, None)
+			match (script.role, script.event) {
+				(Role::Router, Some(event)) => {
+					event_repository::conclude(
+						tx,
+						tenant,
+						event,
+						(EventOutcome::Failed, Some(format!("Router: {reason}"))),
+						None,
+						(None, None),
+					)
 					.await?;
+				}
+				_ => {
+					let event = script_event(
+						duty,
+						now,
+						EventOutcome::Failed,
+						format!("Watcher: {reason}"),
+					);
+					event_repository::insert_event(
+						tx,
+						tenant,
+						duty.thread_id,
+						&event,
+						None,
+						event_repository::StorageCheck::Unchecked,
+					)
+					.await?;
+				}
 			}
-		}
-		Ok(true)
-	}
-	.await;
-	match result {
-		Ok(value) => {
-			tx.commit().await?;
-			Ok(value)
-		}
-		Err(error) => {
-			tx.rollback().await?;
-			Err(error)
-		}
-	}
+			Ok(true)
+		})
+		.await
 }
 
 /// Applies a Router's decision about one event, as the Duty's Requester, in
 /// the lease that settles the Router's Task.
 async fn decide(
 	f: &Federation,
-	lease: &mut Lease,
+	lease: &mut Lease<'_>,
 	duty: &Duty,
 	event_id: Uuid,
 	output: std::result::Result<String, String>,
@@ -513,11 +581,11 @@ async fn decide(
 			if let Some(reason) = super::duties::budget_skip(lease, &tenant, duty, now).await? {
 				(EventOutcome::Skipped, Some(reason), None, None)
 			} else {
-				let description = events::routed_task_description(
+				let description = events::event_task_description(
 					&duty.definition.mission,
+					&event,
 					&kind,
-					&event.payload,
-					(title, description),
+					Some((title, description)),
 				);
 				// The Task keeps the Duty's own title: a Router often copies
 				// event fields (a pull request title, a mail subject) into
@@ -531,6 +599,7 @@ async fn decide(
 					duty,
 					(Utc::now(), ""),
 					(duty.definition.title.clone(), description),
+					None,
 				)
 				.await?;
 				duty_repository::insert_tick(

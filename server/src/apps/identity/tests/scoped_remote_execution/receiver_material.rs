@@ -1,6 +1,17 @@
 //! Receiver material is pinned and read under the live authority of a Remote Grant.
 use super::*;
 use aidash_domain::federation::tool_lists::DEFAULT_TOOLS;
+use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
+
+/// `columns` of the rows in `table` that name one record.
+fn rows_naming(table: &str, columns: &[&str], kind: &str, id: Uuid) -> String {
+	Query::select()
+		.columns(columns.iter().map(|column| Alias::new(*column)))
+		.from(Alias::new(table))
+		.and_where(Expr::col("resource_kind").eq(Expr::value(kind)))
+		.and_where(Expr::col("resource_id").eq(Expr::value(id)))
+		.to_string(PostgresQueryBuilder)
+}
 
 fn registration_path(peer: &Federation) -> String {
 	let node = aidash_domain::nodes::NodeName::derived("acme");
@@ -62,17 +73,21 @@ async fn approve(p: &Pair, reference: &EntityRef, revision: i64, enabled: bool) 
 	let authorization = aidash_server::authorization::Authorization {
 		pool: p.b.store.pool.clone(),
 	};
-	authorization
-		.set_catalog(
-			"acme",
-			&aidash_domain::nodes::NodeName::derived("acme"),
-			reference,
-			revision,
-			enabled,
-			"deployment_administrator",
-		)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		authorization
+			.set_catalog(
+				outside,
+				"acme",
+				&aidash_domain::nodes::NodeName::derived("acme"),
+				reference,
+				revision,
+				enabled,
+				"deployment_administrator",
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 }
 
 async fn register_source(p: &Pair, id: &str, source: &Value) -> EntityRef {
@@ -180,8 +195,8 @@ pub(super) async fn read_result(p: &Pair, round: usize) -> Value {
 		if let Some(found) = result(&run, round) {
 			return found;
 		}
-		assert_eq!(run.control.as_str(), "ACTIVE", "{:?}", run.error);
-		assert!(!run.phase().is_terminal(), "{:?}", run.error);
+		assert_eq!(run.control.as_str(), "ACTIVE", "{:?}", run.causes);
+		assert!(!run.phase().is_terminal(), "{:?}", run.causes);
 		p.step().await;
 	}
 	panic!("tool result not recorded: {:?}", p.run().await);
@@ -217,7 +232,7 @@ async fn remote_librarian_reads_only_its_pinned_references_and_stops_on_withdraw
 	common::tenant_root(&p.b, "other").await;
 	let (status, policy) = request(
 		&p.ba,
-		&p.b.config.api_token,
+		&common::administrator_token(&p.b.store.pool).await,
 		"POST",
 		"/api/authorization/other",
 		json!({"expected_revision":0,"bundle":{
@@ -356,9 +371,20 @@ async fn a_remote_legacy_run_lists_and_loads_only_its_bound_skill(
 		),
 	]);
 	let listed = read_result(&p, 1).await;
-	let skills = listed["skills"].as_array().unwrap();
-	assert_eq!(skills.len(), 1, "{listed}");
-	assert_eq!(skills[0]["skill_id"], json!(skill.skill_id));
+	// Every Agent also lists the built-in Skills (#1349 decision 15); of the
+	// Source Skills, only the bound one is listed.
+	let sourced: Vec<&Value> = listed["skills"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter(|listed| {
+			!listed["origin"]
+				.as_str()
+				.is_some_and(|origin| origin.contains("/tools/aidash."))
+		})
+		.collect();
+	assert_eq!(sourced.len(), 1, "{listed}");
+	assert_eq!(sourced[0]["skill_id"], json!(skill.skill_id));
 	let loaded = read_result(&p, 2).await;
 	assert_eq!(loaded["content"], skill.instructions);
 	assert_unavailable(&read_result(&p, 3).await, "skill unavailable");
@@ -473,21 +499,52 @@ async fn a_list_holder_can_answer_a_real_remote_tool_ask(
 	assert_eq!(status, 409, "{stale}");
 	// Each side's resume must respect a pause imposed by a person or a Safety Stop.
 	for source in ["tenant", "deployment_administrator"] {
-		sqlx::query("UPDATE task_executions SET control_source = $1 WHERE id = $2")
-			.bind(source)
-			.bind(p.admission)
-			.execute(p.b.store.pool.fixture_driver())
-			.await
-			.unwrap();
+		let mut tx = p.b.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(
+				p.admission,
+			)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value(reinhardt::query::Alias::new("control_source"), source)
+					.and_where(
+						reinhardt::query::Expr::col("id")
+							.eq(reinhardt::query::Expr::value(p.admission)),
+					);
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
 		let (status, refused) = administrator.send("POST", &answer, response.clone()).await;
 		assert_eq!(status, 409, "{source}: {refused}");
 		assert_eq!(p.run().await.control.as_str(), "PAUSED");
 	}
-	sqlx::query("UPDATE task_executions SET control_source = 'system' WHERE id = $1")
-		.bind(p.admission)
-		.execute(p.b.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	let mut tx = p.b.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			p.admission,
+		)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(reinhardt::query::Alias::new("control_source"), "system")
+				.and_where(
+					reinhardt::query::Expr::col("id")
+						.eq(reinhardt::query::Expr::value(p.admission)),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 
 	let policy = if home {
 		&p.source_policy
@@ -574,7 +631,7 @@ async fn a_list_holder_can_answer_a_real_remote_tool_ask(
 		p.step().await;
 	}
 	let run = p.run().await;
-	assert_eq!(run.phase().as_str(), "COMPLETED", "{:?}", run.error);
+	assert_eq!(run.phase().as_str(), "COMPLETED", "{:?}", run.causes);
 	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
 	let snapshot =
 		p.a.store
@@ -590,9 +647,12 @@ async fn a_list_holder_can_answer_a_real_remote_tool_ask(
 }
 
 #[rstest::rstest]
+#[case::person_only(false)]
+#[case::receiving_card(true)]
 #[tokio::test]
 async fn the_home_checks_its_request_before_staging_a_message_without_a_delegating_area(
 	#[future(awt)] scoped_pair: Pair,
+	#[case] receiving_card: bool,
 ) {
 	let p = scoped_pair;
 	let bytes = b"message attachment";
@@ -651,6 +711,34 @@ async fn the_home_checks_its_request_before_staging_a_message_without_a_delegati
 	.await;
 	assert_eq!(status, 200, "{chunked}");
 
+	// Only the Home's receiving Card can name a local recipient. The
+	// executing peer's admission is never a substitute for that Run.
+	let home = p.a.store.pool.fixture_driver();
+	let recipient = receiving_card.then(Uuid::new_v4);
+	if let Some(run) = recipient {
+		let thread =
+			p.a.store
+				.task(&TEST_FIXTURE, p.task)
+				.await
+				.unwrap()
+				.thread_id;
+		let mut tx = p.a.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::Threads,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(thread)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value_expr(Alias::new("incoming_admission"), Expr::value(run))
+					.and_where(Expr::col("id").eq(Expr::value(thread)));
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
 	let path = "/federation/v0.1/scoped/execution/deliveries/commit";
 	let (status, committed) =
 		common::peer_request(&p.aa, (&p.b, "acme"), &destination, "", path, open.clone()).await;
@@ -664,6 +752,49 @@ async fn the_home_checks_its_request_before_staging_a_message_without_a_delegati
 		common::peer_request(&p.aa, (&p.b, "acme"), &destination, "", path, open).await;
 	assert_eq!(status, 200, "{replayed}");
 	assert_eq!(replayed, committed);
+	let receipt = &committed["receipt"];
+	let message: Uuid = serde_json::from_value(receipt["message_id"].clone()).unwrap();
+	let attachment: Uuid =
+		serde_json::from_value(receipt["files"][0]["attachment_id"].clone()).unwrap();
+	for (kind, id) in [("message", message), ("attachment", attachment)] {
+		let outputs: Vec<Uuid> = sqlx::query_scalar(&rows_naming(
+			"authorization_remote_outputs",
+			&["grant_id"],
+			kind,
+			id,
+		))
+		.fetch_all(home)
+		.await
+		.unwrap();
+		assert_eq!(outputs, vec![p.grant]);
+		let addressed: Vec<(String, Uuid)> = sqlx::query_as(&rows_naming(
+			"authorization_publications",
+			&["audience_scope", "audience_id"],
+			kind,
+			id,
+		))
+		.fetch_all(home)
+		.await
+		.unwrap();
+		assert_eq!(
+			addressed,
+			recipient
+				.map(|run| ("run".to_string(), run))
+				.into_iter()
+				.collect::<Vec<_>>(),
+			"{kind} must not be replayed to future Thread members"
+		);
+		let inputs: Vec<Uuid> = sqlx::query_scalar(&rows_naming(
+			"authorization_run_inputs",
+			&["run_id"],
+			kind,
+			id,
+		))
+		.fetch_all(home)
+		.await
+		.unwrap();
+		assert_eq!(inputs, recipient.into_iter().collect::<Vec<_>>(), "{kind}");
+	}
 	let (status, late) =
 		common::peer_request(&p.aa, (&p.b, "acme"), &destination, "", chunk_path, chunk).await;
 	assert_eq!(status, 409, "{late}");
@@ -867,5 +998,47 @@ async fn peer_tool_discovery_reads_the_receivers_current_allowance_and_block(
 			assert_eq!(keys, ["thread_read"]);
 		}
 	}
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn remote_run_thread_read_normalizes_empty_and_current_selectors_while_refusing_unrelated(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	let run = p.run().await;
+	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	let unrelated_thread = Uuid::new_v4();
+	{
+		let mut calls = p.model.material_calls.lock().await;
+		calls.push_back(("thread_read".into(), json!({"kind":"task","id":p.task})));
+		calls.push_back((
+			"thread_read".into(),
+			json!({"kind":"task","id":p.task,"thread_id":""}),
+		));
+		calls.push_back((
+			"thread_read".into(),
+			json!({"kind":"task","id":p.task,"thread_id":run.thread_id}),
+		));
+		calls.push_back((
+			"thread_read".into(),
+			json!({"kind":"task","id":p.task,"thread_id":unrelated_thread}),
+		));
+	}
+	for round in 1..=3 {
+		let read = read_result(&p, round).await;
+		assert!(
+			read["content"]
+				.as_str()
+				.is_some_and(|content| content.contains(&task.title)),
+			"round {round}: {read}"
+		);
+	}
+	let refused = read_result(&p, 4).await;
+	assert!(
+		refused["error"].is_string(),
+		"unrelated thread must refuse without retrying locally: {refused}"
+	);
 	p.close().await;
 }

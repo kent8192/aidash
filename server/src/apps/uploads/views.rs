@@ -6,6 +6,7 @@
 //! is visible only to the person who started it. Consumers take a finished
 //! upload by its id through their own endpoints.
 use super::service::{self, Upload};
+use crate::apps::identity::services::credential_cells::{Beside, Issuer, Routes};
 use crate::{
 	Error, Result,
 	authorization::{access::Access, identity::Actor},
@@ -70,11 +71,29 @@ fn answer(result: Result<Response>) -> ViewResult<Response> {
 	})
 }
 
-async fn subject(f: &Federation, actor: Actor) -> Result<Access> {
+/// Uploads stay on the original database. Hold the policy at Tenant home
+/// and the credential on its serving Node until the upload operation ends.
+async fn with_upload<T>(
+	f: &Federation,
+	actor: &Actor,
+	operation: impl AsyncFnOnce(Access) -> Result<T>,
+) -> Result<T> {
 	let Actor::Subject(identity) = actor else {
 		return Err(Error::Forbidden);
 	};
-	Access::begin(&f.store, &identity).await
+	let routes = Routes::load(f, actor, &identity.tenant).await?;
+	// `issuer` keeps the credential's own Cell open until the operation ends. When
+	// that Cell is the original database, the upload's transaction holds it.
+	let mut issuer = routes.issuer(identity, Beside::Directory).await?;
+	if routes.home_is_default() {
+		let Issuer { access, cells, .. } = issuer;
+		let result = operation(access).await;
+		drop(cells);
+		return result;
+	}
+	let source =
+		Access::under_lease_with(&issuer.access, &f.store.pool, issuer.cells.take("default")?)?;
+	operation(source).await
 }
 
 fn progress(upload: &Upload, status: StatusCode) -> Response {
@@ -140,8 +159,7 @@ pub async fn create(
 	};
 	let expiry = f.config.upload_expiry_seconds;
 	answer(
-		async {
-			let mut access = subject(&f, actor.clone()).await?;
+		with_upload(&f, &actor, async |mut access| {
 			let result = service::create(&mut access, length, metadata, expiry).await;
 			let mut upload = access.finish(result).await?;
 			// An empty upload is assembled at once; one still assembling
@@ -159,7 +177,7 @@ pub async fn create(
 				.with_header("Location", &location(upload.id))
 				.with_header("Upload-Offset", "0")
 				.with_header("Upload-Expires", &http_date(upload.expires_at)))
-		}
+		})
 		.await,
 	)
 }
@@ -177,12 +195,11 @@ pub async fn status(
 		return Ok(response);
 	}
 	answer(
-		async {
-			let mut access = subject(&f, actor).await?;
+		with_upload(&f, &actor, async |mut access| {
 			let result = service::status(&mut access, id).await;
 			let upload = access.finish(result).await?;
 			Ok(progress(&upload, StatusCode::OK).with_header("Cache-Control", "no-store"))
-		}
+		})
 		.await,
 	)
 }
@@ -243,13 +260,36 @@ pub async fn append(
 	let expiry = f.config.upload_expiry_seconds;
 	answer(
 		async {
-			let access = subject(&f, actor.clone()).await?;
-			let mut upload =
-				service::append(&f.store, access, id, offset, request.body(), expiry).await?;
-			// The last byte (or an empty PATCH at the end, which a client
-			// sends to wait for assembly) assembles the upload. 204 means
-			// it is assembled; `UPLOAD_ASSEMBLING` (409) asks the client to
-			// send it again shortly.
+			let body = request.body().clone();
+			let (mut upload, plan) = with_upload(&f, &actor, async |mut access| {
+				let result = service::begin_append(&f.store, &mut access, id, offset, body).await;
+				access.finish(result).await
+			})
+			.await?;
+			if let Some(plan) = plan {
+				// Sending user data requires a live issuer lease. Reopen the
+				// normal route for adoption, including when the issuer moved.
+				let started = std::time::Instant::now();
+				let (stored, transport) = with_upload(&f, &actor, async |mut access| {
+					let result = plan.transfer(&f.store, &mut access).await;
+					access.finish(result).await
+				})
+				.await?;
+				let authorized_transfer = started.elapsed();
+				let publication = std::time::Instant::now();
+				let (committed, locked) = with_upload(&f, &actor, async |mut access| {
+					let result = plan.publish(&mut access, stored, expiry).await;
+					access.finish(result).await
+				})
+				.await?;
+				upload = committed;
+				plan.committed();
+				tracing::debug!(
+					%id, ?transport, ?authorized_transfer, publication = ?publication.elapsed(),
+					row_held = ?locked.elapsed(), "upload part committed"
+				);
+			}
+			// The final PATCH waits for assembly with no request transaction.
 			if upload.received == upload.length && !upload.assembled {
 				upload = assemble(&f, &actor, id).await?;
 			}
@@ -270,12 +310,11 @@ pub async fn terminate(
 		return Ok(response);
 	}
 	answer(
-		async {
-			let mut access = subject(&f, actor).await?;
+		with_upload(&f, &actor, async |mut access| {
 			let result = service::terminate(&mut access, id).await;
 			access.finish(result).await?;
 			Ok(Response::new(StatusCode::NO_CONTENT))
-		}
+		})
 		.await,
 	)
 }
@@ -297,16 +336,18 @@ impl Handler for Discovery {
 /// PATCH could not, so a client that saw its upload complete never has to
 /// send it again. An assembly still running answers `UPLOAD_ASSEMBLING`.
 pub(crate) async fn ensure_assembled(f: &Federation, actor: Actor, id: Uuid) -> Result<()> {
-	let mut access = subject(f, actor.clone()).await?;
-	let result = service::status(&mut access, id).await;
-	let upload = access.finish(result).await?;
-	if upload.assembled {
-		return Ok(());
-	}
-	if upload.received < upload.length {
-		return Err(Error::Conflict("UPLOAD_INCOMPLETE".into()));
-	}
-	assemble(f, &actor, id).await.map(|_| ())
+	with_upload(f, &actor, async |mut access| {
+		let result = service::status(&mut access, id).await;
+		let upload = access.finish(result).await?;
+		if upload.assembled {
+			return Ok(());
+		}
+		if upload.received < upload.length {
+			return Err(Error::Conflict("UPLOAD_INCOMPLETE".into()));
+		}
+		assemble(f, &actor, id).await.map(|_| ())
+	})
+	.await
 }
 
 pub(crate) fn openapi(

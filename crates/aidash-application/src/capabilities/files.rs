@@ -1,11 +1,13 @@
 //! File tools share current authority, immutable content and generation-bound search cursors.
+pub mod documents;
+
 use super::pod::files as pod_files;
 use crate::{
 	Error, Result,
 	ports::capabilities::{
-		execution_pod::ManifestFile,
-		files::{Action, FileScopePort, VerifiedFile},
-		pod_operations::PodContext,
+		execution_pod::{self, ManifestFile},
+		files::{Action, FileScopePort, ScratchSource, VerifiedFile},
+		pod_operations::{PodAdmission, PodContext},
 	},
 };
 use aidash_domain::capabilities::extraction::{
@@ -101,6 +103,12 @@ async fn admit(
 	settings(scope, run).await?;
 	let binding = scope.binding_snapshot()?.operation(name)?.clone();
 	if binding.identity.registry_deployment != scope.local_node() {
+		if aidash_domain::tool::concurrency::pod_file_call(name, &input) {
+			return Err(scratch_access_denied(
+				run.id,
+				"the Binding belongs to a different Registry Deployment",
+			));
+		}
 		return Err(Error::Forbidden);
 	}
 	let current = scope
@@ -152,12 +160,50 @@ pub async fn invoke(
 	) {
 		return Err(Error::NotFound(format!("retired file tool: {name}")));
 	}
-	let input = admit(scope, run, name, input).await?;
-	let mut area = scope.for_run(run).await?;
+	let scratch_run =
+		aidash_domain::tool::concurrency::pod_file_call(name, &input).then_some(run.id);
+	let input = admit(scope, run, name, input)
+		.await
+		.map_err(scratch_check(scratch_run, "tool admission failed"))?;
+	let mut area = scope
+		.for_run(run)
+		.await
+		.map_err(scratch_check(scratch_run, "Working Area access was denied"))?;
 	// Tools on the Scratch Space reach the Run's Execution Pod (#745).
 	let scratch = aidash_domain::tool::concurrency::scratch_file_read(name, &input);
+	// A Run without a Task Layer reads the Space Base, and a named Task's Layer
+	// is read in place: neither places a Layer or a Pod for this Run (#1384).
+	if scratch && matches!(name, "file_read" | "file_search") {
+		let named = input["task"].as_str().map(str::to_owned);
+		// Checked before anything is read: the read itself runs with the
+		// Run's transaction released (ADR 0255 §4), and this call is then
+		// made again, which checks it once more before answering.
+		require_scratch_read(scope, run, &area).await?;
+		let query = ScratchQuery::of(name, &input, scope.limits()?)?;
+		if let ScratchSource::Elsewhere {
+			mut value,
+			read,
+			unfolded,
+		} = scope
+			.scratch_source(run, named.as_deref(), &query)
+			.await
+			.map_err(scratch_check(
+				scratch_run,
+				"Scratch source access was denied",
+			))? {
+			value["read"] = read;
+			if !unfolded.is_empty() {
+				value["unfolded"] = json!(unfolded);
+			}
+
+			return Ok(Invocation::Complete(envelope(scope, &area, key, value)?));
+		}
+	}
 	let pod = if scratch || POD_TOOLS.contains(&name) {
-		scope.pod(run).await?
+		scope.pod(run).await.map_err(scratch_check(
+			scratch_run,
+			"Execution Pod access was denied",
+		))?
 	} else {
 		None
 	};
@@ -179,6 +225,7 @@ pub async fn invoke(
 				access: PodFileAccess {
 					area,
 					pod: pod.clone(),
+					run_id: run.id,
 					policy_revision: scope.policy_revision(),
 				},
 				input,
@@ -187,15 +234,47 @@ pub async fn invoke(
 	}
 	let result = match (name, pod.as_ref()) {
 		("process_list", Some(pod)) => {
-			super::pod::processes::list(pod, &run.id.to_string()).await?
+			return Ok(Invocation::Pod(Box::new(DeferredPodFile {
+				operation: PodFile::ProcessList,
+				access: PodFileAccess {
+					area,
+					pod: pod.clone(),
+					run_id: run.id,
+					policy_revision: scope.policy_revision(),
+				},
+				input,
+			})));
 		}
 		("process_log", Some(pod)) => {
-			super::pod::processes::log(pod, &run.id.to_string(), parse(input)?).await?
+			let log_input = parse(input.clone())?;
+			return Ok(Invocation::Pod(Box::new(DeferredPodFile {
+				operation: PodFile::ProcessLog(log_input),
+				access: PodFileAccess {
+					area,
+					pod: pod.clone(),
+					run_id: run.id,
+					policy_revision: scope.policy_revision(),
+				},
+				input,
+			})));
 		}
 		("process_stop", Some(pod)) => {
-			super::pod::processes::stop(pod, &run.id.to_string(), parse(input)?).await?
+			let stop_input = parse(input.clone())?;
+			return Ok(Invocation::Pod(Box::new(DeferredPodFile {
+				operation: PodFile::ProcessStop(stop_input),
+				access: PodFileAccess {
+					area,
+					pod: pod.clone(),
+					run_id: run.id,
+					policy_revision: scope.policy_revision(),
+				},
+				input,
+			})));
 		}
-		_ => dispatch(scope, run, name, &mut area, legacy_input(name, input), key).await?,
+		_ => match dispatch(scope, run, name, &mut area, legacy_input(name, input), key).await? {
+			Some(result) => result,
+			None => return Ok(Invocation::DrawPage),
+		},
 	};
 	Ok(Invocation::Complete(envelope(scope, &area, key, result)?))
 }
@@ -234,6 +313,7 @@ pub(crate) enum Prepared<T> {
 }
 
 pub enum Invocation {
+	DrawPage,
 	Complete(Envelope),
 	Pod(Box<DeferredPodFile>),
 }
@@ -248,28 +328,95 @@ enum PodFile {
 		claim: Uuid,
 		apply: bool,
 	},
+	ProcessList,
+	ProcessLog(super::pod::processes::ProcessLog),
+	ProcessStop(super::pod::processes::ProcessStop),
 }
 
 struct PodFileAccess {
 	pod: PodContext,
 	area: Area,
+	run_id: Uuid,
 	policy_revision: i64,
 }
 
+pub fn scratch_access_denied(run: Uuid, check: &'static str) -> Error {
+	tracing::warn!(%run, check, "Scratch Space access denied");
+	Error::ScratchAccessDenied(check)
+}
+
+fn scratch_check(run: Option<Uuid>, check: &'static str) -> impl FnOnce(Error) -> Error {
+	move |error| match (run, error) {
+		(Some(run), Error::Forbidden | Error::ForbiddenBecause(_)) => {
+			scratch_access_denied(run, check)
+		}
+		(_, error) => error,
+	}
+}
+
+pub fn scratch_policy_changed(run: Uuid, name: &str) -> Error {
+	scratch_context_changed(run, name, "the Tenant policy")
+}
+
+fn scratch_context_changed(run: Uuid, name: &str, moved: &str) -> Error {
+	tracing::warn!(%run, name, moved, "Scratch Space result withheld at settlement");
+	let advice = match name {
+		"apply_patch" => {
+			"The patch may already have been applied. Check the affected files before retrying."
+		}
+		"file_search" => "No results were returned. Submit the search again.",
+		_ => "No content was returned. Submit the read again.",
+	};
+	Error::Conflict(format!(
+		"SCRATCH_CONTEXT_CHANGED: {moved} changed while {name} ran. {advice}"
+	))
+}
+
 impl PodFileAccess {
-	async fn recheck(&self, scope: &mut dyn FileScopePort, run: &RunMetadata) -> Result<Area> {
-		if scope.policy_revision() != self.policy_revision {
+	async fn recheck(
+		&self,
+		scope: &mut dyn FileScopePort,
+		run: &RunMetadata,
+		name: &str,
+		input: Value,
+	) -> Result<Area> {
+		if run.id != self.run_id {
 			return Err(Error::Forbidden);
 		}
-		let area = scope.for_run(run).await?;
-		let pod = scope.recheck_pod(run).await?.ok_or(Error::Forbidden)?;
-		if pod.settings != self.pod.settings
-			|| pod.credential != self.pod.credential
-			|| area.id != self.area.id
-			|| area.generation != self.area.generation
-			|| area.epoch != self.area.epoch
-		{
-			return Err(Error::Forbidden);
+		if scope.policy_revision() != self.policy_revision {
+			return Err(scratch_policy_changed(run.id, name));
+		}
+		admit(scope, run, name, input)
+			.await
+			.map_err(scratch_check(Some(run.id), "tool admission failed"))?;
+		let area = scope.for_run(run).await.map_err(scratch_check(
+			Some(run.id),
+			"Working Area access was denied",
+		))?;
+		let pod = scope.recheck_pod(run).await.map_err(scratch_check(
+			Some(run.id),
+			"Execution Pod access was denied",
+		))?;
+		let moved = match &pod {
+			None => Some("the Run's Execution Pod"),
+			Some(pod) if !pod.settings.same_pod(&self.pod.settings) => {
+				Some("the Execution Pod settings")
+			}
+			// Runner credentials are reissued for the same Run and Scratch Space.
+			Some(pod) if pod.credential.is_some() != self.pod.credential.is_some() => {
+				Some("the Execution Pod credential")
+			}
+			Some(_)
+				if area.id != self.area.id
+					|| area.generation != self.area.generation
+					|| area.epoch != self.area.epoch =>
+			{
+				Some("the Working Area")
+			}
+			Some(_) => None,
+		};
+		if let Some(moved) = moved {
+			return Err(scratch_context_changed(run.id, name, moved));
 		}
 		Ok(area)
 	}
@@ -283,6 +430,7 @@ pub struct DeferredPodFile {
 
 enum PodFileResult {
 	Read(Value),
+	Process(Value),
 	Patch {
 		value: Value,
 		key: Uuid,
@@ -306,11 +454,11 @@ async fn prepare_pod_file(
 ) -> Result<Prepared<PodFile>> {
 	Ok(Prepared::Call(match name {
 		"file_read" => {
-			scope.authorize(area, "file.read").await?;
+			require_scratch_read(scope, run, area).await?;
 			PodFile::Read(parse(input.clone())?, scope.limits()?.read_bytes)
 		}
 		"file_search" => {
-			scope.authorize(area, "file.read").await?;
+			require_scratch_read(scope, run, area).await?;
 			PodFile::Search(parse(input.clone())?, scope.limits()?)
 		}
 		"apply_patch" => {
@@ -328,6 +476,11 @@ async fn prepare_pod_file(
 				Some(value) => return Ok(Prepared::Replay(value)),
 				None => {
 					aidash_domain::capabilities::patch::parse(&patch)?;
+					if aidash_domain::capabilities::patch::parse_delete_only(&patch).is_err()
+						&& let Some(pending) = scope.storage_write_hold(run).await?
+					{
+						return Err(Error::TaskPodCapacityPending(pending));
+					}
 					// Under the request's advisory lock, reserve the principal's key.
 					// A string UUID is the pending claim; the completed result is an object.
 					let claim = Uuid::new_v4();
@@ -347,12 +500,26 @@ async fn prepare_pod_file(
 	}))
 }
 
+async fn require_scratch_read(
+	scope: &mut dyn FileScopePort,
+	run: &RunMetadata,
+	area: &Area,
+) -> Result<()> {
+	scope
+		.authorize(area, "file.read")
+		.await
+		.map_err(scratch_check(Some(run.id), "file.read was denied"))
+}
+
 async fn require_scratch_write(
 	scope: &mut dyn FileScopePort,
 	run: &RunMetadata,
 	area: &Area,
 ) -> Result<()> {
-	scope.authorize(area, "file.write").await?;
+	scope
+		.authorize(area, "file.write")
+		.await
+		.map_err(scratch_check(Some(run.id), "file.write was denied"))?;
 	if run.phase.is_terminal() || run.control != aidash_domain::RunControl::Active {
 		return Err(Error::Conflict("RUN_NOT_ACTIVE".into()));
 	}
@@ -361,21 +528,35 @@ async fn require_scratch_write(
 
 impl DeferredPodFile {
 	/// Run the Pod calls with the authority and Working Area transactions released.
-	pub async fn execute(self, run: &RunMetadata) -> Result<CompletedPodFile> {
+	pub async fn execute(
+		self,
+		outside: &mut crate::OutsideTx,
+		run: &RunMetadata,
+	) -> Result<CompletedPodFile> {
 		let Self {
 			operation,
 			access,
 			input,
 		} = self;
 		let pod = &access.pod;
+		// Every Scratch Space read says what it read (#1384 decision 4).
+		let own = || json!({"source": "own_task_layer", "task": run.task_id});
 		let result = match operation {
-			PodFile::Read(read, bytes) => {
-				PodFileResult::Read(pod_files::read(pod, read, bytes).await?)
-			}
+			PodFile::Read(read, bytes) => PodFileResult::Read({
+				let mut value = pod_files::read(outside, pod, read, bytes)
+					.await
+					.map_err(stale_read)?;
+				value["read"] = own();
+				value
+			}),
 			// The Runner stops at the slice and answers with a cursor; it never refuses for time.
-			PodFile::Search(search, limits) => {
-				PodFileResult::Read(pod_files::search(pod, search, limits).await?)
-			}
+			PodFile::Search(search, limits) => PodFileResult::Read({
+				let mut value = pod_files::search(outside, pod, search, limits)
+					.await
+					.map_err(stale_read)?;
+				value["read"] = own();
+				value
+			}),
 			PodFile::Patch {
 				patch,
 				key,
@@ -383,11 +564,21 @@ impl DeferredPodFile {
 				claim,
 				apply,
 			} => PodFileResult::Patch {
-				value: pod_files::patch(pod, &run.id.to_string(), patch, claim, apply).await?,
+				value: pod_files::patch(outside, pod, &run.id.to_string(), patch, claim, apply)
+					.await?,
 				key,
 				digest,
 				claim,
 			},
+			PodFile::ProcessList => PodFileResult::Process(
+				super::pod::processes::list(outside, pod, &run.id.to_string()).await?,
+			),
+			PodFile::ProcessLog(input) => PodFileResult::Process(
+				super::pod::processes::log(outside, pod, &run.id.to_string(), input).await?,
+			),
+			PodFile::ProcessStop(input) => PodFileResult::Process(
+				super::pod::processes::stop(outside, pod, &run.id.to_string(), input).await?,
+			),
 		};
 		Ok(CompletedPodFile {
 			result,
@@ -395,6 +586,89 @@ impl DeferredPodFile {
 			input,
 		})
 	}
+}
+
+/// One `file_read` or `file_search` of a Scratch Space tree that is not the
+/// Run's own Layer, for whoever draws it outside the Run's transaction.
+#[derive(Clone, Debug)]
+pub struct ScratchQuery(Query);
+
+#[derive(Clone, Debug)]
+enum Query {
+	Read(ScratchRead, usize),
+	Search(ScratchSearch, crate::ports::capabilities::files::Limits),
+}
+
+impl ScratchQuery {
+	/// The query of a call to the tool `name`.
+	pub fn of(
+		name: &str,
+		input: &Value,
+		limits: crate::ports::capabilities::files::Limits,
+	) -> Result<Self> {
+		Ok(Self(match name {
+			"file_read" => Query::Read(parse(input.clone())?, limits.read_bytes),
+			"file_search" => Query::Search(parse(input.clone())?, limits),
+			_ => {
+				return Err(Error::Invalid(format!(
+					"{name} reads no Scratch Space tree"
+				)));
+			}
+		}))
+	}
+
+	/// Answer the query from the tree or live Pod behind `context`, which is
+	/// only inspected: nothing is placed or started for it. Reads blobs or
+	/// calls the Runner; the caller holds no transaction.
+	pub async fn run(&self, outside: &mut crate::OutsideTx, context: &PodContext) -> Result<Value> {
+		let context = PodContext {
+			admission: Some(std::sync::Arc::new(InspectionOnly)),
+			..context.clone()
+		};
+		match &self.0 {
+			Query::Read(read, bytes) => {
+				pod_files::read(outside, &context, read.clone(), *bytes).await
+			}
+			Query::Search(search, limits) => {
+				pod_files::search(outside, &context, search.clone(), *limits).await
+			}
+		}
+		.map_err(stale_read)
+	}
+}
+
+/// A read of another Task may inspect its live Pod, but cannot start one
+/// or adopt a replacement generation on that Task's behalf.
+struct InspectionOnly;
+
+#[async_trait::async_trait]
+impl PodAdmission for InspectionOnly {
+	async fn ensure(
+		&self,
+		_: &mut crate::OutsideTx,
+		_: &PodContext,
+	) -> execution_pod::Result<execution_pod::PodReceipt> {
+		Err(stale_task_read().into())
+	}
+}
+
+fn stale_task_read() -> Error {
+	Error::StaleTaskPodRead
+}
+
+/// A stale fenced read has no effects to recover. Finish this invocation
+/// with a recoverable tool result so the Run can use a current placement or
+/// verify an already published attachment.
+fn stale_read(error: Error) -> Error {
+	use crate::ports::capabilities::execution_pod::{ExecutionPodErrorCode, PodOutage};
+	if let Error::Port(source) = &error
+		&& source
+			.downcast_ref::<PodOutage>()
+			.is_some_and(|outage| outage.code == ExecutionPodErrorCode::StaleGeneration)
+	{
+		return stale_task_read();
+	}
+	error
 }
 
 impl CompletedPodFile {
@@ -406,13 +680,13 @@ impl CompletedPodFile {
 		name: &str,
 		key: &str,
 	) -> Result<Envelope> {
-		admit(scope, run, name, self.input).await?;
-		let area = self.access.recheck(scope, run).await?;
+		let area = self.access.recheck(scope, run, name, self.input).await?;
 		let value = match self.result {
 			PodFileResult::Read(value) => {
-				scope.authorize(&area, "file.read").await?;
+				require_scratch_read(scope, run, &area).await?;
 				value
 			}
+			PodFileResult::Process(value) => value,
 			PodFileResult::Patch {
 				value,
 				key,
@@ -441,13 +715,16 @@ async fn dispatch(
 	area: &mut Area,
 	input: Value,
 	key: &str,
-) -> Result<Value> {
-	Ok(match name {
-		"code_interpreter" | "shell" => {
-			let kind = if name == "shell" {
-				super::pod::SHELL
-			} else {
-				super::pod::PYTHON
+) -> Result<Option<Value>> {
+	Ok(Some(match name {
+		"code_interpreter" | "shell" | "document_read" | "document_create" => {
+			let (kind, input) = match name {
+				"shell" => (super::pod::SHELL, input),
+				"code_interpreter" => (super::pod::PYTHON, input),
+				_ => {
+					let command = parse::<documents::Convert>(input)?.command(name)?;
+					("document", serde_json::to_value(command)?)
+				}
 			};
 			// Commands run only in the Execution Pod of the Run's Scratch Space (#745).
 			let pod = scope.pod(run).await?.ok_or_else(|| {
@@ -463,16 +740,17 @@ async fn dispatch(
 		"skill_list" | "skill_load" | "skill_read" => {
 			scope.execute(Action::Skill(name), area, input, key).await?
 		}
-		"shell_poll" | "shell_cancel" | "python_poll" | "python_cancel" => {
+		"shell_poll" | "shell_cancel" | "python_poll" | "python_cancel" | "document_poll"
+		| "document_cancel" => {
 			scope
 				.execute(
 					Action::Control {
-						kind: if name.starts_with("python_") {
-							"code_interpreter"
-						} else {
-							"shell"
+						kind: match name {
+							"python_poll" | "python_cancel" => super::pod::PYTHON,
+							"document_poll" | "document_cancel" => "document",
+							_ => super::pod::SHELL,
 						},
-						cancel: matches!(name, "shell_cancel" | "python_cancel"),
+						cancel: name.ends_with("_cancel"),
 					},
 					area,
 					input,
@@ -576,7 +854,8 @@ async fn dispatch(
 					Error::Invalid(format!(
 						"SEARCH_STALLED: a Reference Document did not answer within {stalled} s; retry"
 					))
-				})?;
+				})?
+				.map(Some);
 			}
 			if selection.scope != FileScope::References {
 				return Err(Error::Invalid(
@@ -601,7 +880,7 @@ async fn dispatch(
 			})??
 		}
 		_ => return Err(Error::Forbidden),
-	})
+	}))
 }
 /// The model the Run uses: its Task Model when one was selected, else its
 /// Agent version's model, as the admitted Binding snapshot pinned them.
@@ -653,7 +932,7 @@ async fn page_image(
 	area: &Area,
 	input: FileRead,
 	private: bool,
-) -> Result<Value> {
+) -> Result<Option<Value>> {
 	let file = files(area)?
 		.into_iter()
 		.find(|file| file.file_id == input.file_id)
@@ -667,13 +946,19 @@ async fn page_image(
 	}
 	let target = requested_page(&input, &run_model(scope, run).await?)?;
 	let (digest, view) = if private {
-		let (original, view) = scope.render_reference_document_page(&file, &target).await?;
+		let Some((original, view)) = scope.render_reference_document_page(&file, &target).await?
+		else {
+			return Ok(None);
+		};
 		(original.digest, view)
 	} else {
 		require_usable(scope, &file).await?;
 		(
 			file.digest.clone(),
-			scope.render_page(&file, &target).await?,
+			match scope.render_page(&file, &target).await? {
+				Some(view) => view,
+				None => return Ok(None),
+			},
 		)
 	};
 	let source = private.then(|| aidash_domain::media::ReferenceDocumentSource {
@@ -684,16 +969,21 @@ async fn page_image(
 		aidash_domain::media::PageImageSelection {
 			page_image,
 			page: target.page,
-			source_path: file.path.clone(),
+			origin: match source {
+				Some(source) => aidash_domain::media::PageImageOrigin::ReferenceDocument {
+					path: file.path.clone(),
+					source,
+				},
+				None => aidash_domain::media::PageImageOrigin::Reference {
+					path: file.path.clone(),
+				},
+			},
 			visual: (target.visual != Default::default()).then(|| target.visual.clone()),
 			source_digest: digest,
-			drive_entry: None,
-			thread_attachment: None,
-			reference_document: source,
 		}
 	});
 	result["metadata"] = json!(file);
-	Ok(result)
+	Ok(Some(result))
 }
 
 /// The Run's Reference Documents as an Area manifest, under the Run's current
@@ -881,7 +1171,11 @@ pub async fn search(
 		input.path,
 		&area.manifest
 	]));
-	let mut cursor = match &input.cursor {
+	let mut cursor = match input
+		.cursor
+		.as_deref()
+		.filter(|value| !value.trim().is_empty())
+	{
 		Some(encoded) if encoded.len() <= 2048 => serde_json::from_slice::<Cursor>(
 			&URL_SAFE_NO_PAD
 				.decode(encoded)
@@ -1103,38 +1397,32 @@ pub struct MessageFiles {
 }
 impl MessageFiles {
 	/// The bytes of file `index` from `offset`, at most one Runner part.
-	pub async fn part(&self, index: usize, offset: u64) -> Result<Vec<u8>> {
+	pub async fn part(
+		&self,
+		outside: &mut crate::OutsideTx,
+		index: usize,
+		offset: u64,
+	) -> Result<Vec<u8>> {
 		let (_, file) = self
 			.files
 			.get(index)
 			.ok_or_else(|| Error::Invalid("message file index out of range".into()))?;
-		pod_files::read_part(&self.pod, file, offset).await
+		pod_files::read_part(outside, &self.pod, file, offset).await
 	}
 }
-/// Name each requested Scratch Space file for a message.
-/// A committed message receipt is checked before reading mutable files; the
-/// owner must cache the receipt in the same transaction as the message.
-pub async fn snapshot_message_files_once(
+/// Check the receipt and resolve the Execution Pod for a message's Scratch Space
+/// files while inside the authority transaction. Call [`snapshot_message_files`]
+/// after releasing the transaction.
+pub async fn prepare_message_files_once(
 	scope: &mut dyn FileScopePort,
 	run: &RunMetadata,
 	key: Uuid,
 	digest: &str,
 	committed: bool,
-	paths: &[String],
-) -> Result<Option<MessageFiles>> {
+) -> Result<Option<PodContext>> {
 	if scope.cached(key, digest).await?.is_some() || committed {
 		return Ok(None);
 	}
-	snapshot_message_files(scope, run, paths).await.map(Some)
-}
-
-pub async fn snapshot_message_files(
-	scope: &mut dyn FileScopePort,
-	run: &RunMetadata,
-	paths: &[String],
-) -> Result<MessageFiles> {
-	// No count or size cap: Tenant storage bounds the attachments these become
-	// (#1168 decision 12).
 	if !settings(scope, run).await?.core_capabilities.files {
 		return Err(Error::Forbidden);
 	}
@@ -1142,14 +1430,26 @@ pub async fn snapshot_message_files(
 		.pod(run)
 		.await?
 		.ok_or_else(|| Error::Conflict("RUNTIME_UNAVAILABLE: no Execution Pod".into()))?;
+	Ok(Some(pod))
+}
+
+/// Name each requested Scratch Space file for a message outside any database
+/// transaction.
+pub async fn snapshot_message_files(
+	outside: &mut crate::OutsideTx,
+	pod: PodContext,
+	paths: &[String],
+) -> Result<MessageFiles> {
+	// No count or size cap: Tenant storage bounds the attachments these become
+	// (#1168 decision 12).
 	let mut files = Vec::with_capacity(paths.len());
 	for path in paths {
-		let file = pod_files::snapshot_file(&pod, path).await?;
+		let file = pod_files::snapshot_file(outside, &pod, path).await?;
 		// The first part tells an image by its signature.
 		let head = if file.size == 0 {
 			Vec::new()
 		} else {
-			pod_files::read_part(&pod, &file, 0).await?
+			pod_files::read_part(outside, &pod, &file, 0).await?
 		};
 		let entry = FileEntry {
 			file_id: Uuid::new_v4(),

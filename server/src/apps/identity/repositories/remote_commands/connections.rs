@@ -19,7 +19,10 @@ use uuid::Uuid;
 mod journal;
 
 enum Target {
-	Registry(ToolConfig),
+	Registry {
+		config: ToolConfig,
+		preinstalled: bool,
+	},
 	Plugin {
 		server: PluginServer,
 		config: RemoteServer,
@@ -102,7 +105,10 @@ fn target(snapshot: &BindingSnapshot, call: &ConnectionCall, list: bool) -> Resu
 					&& call.kind == Kind::PersonalSecret => {}
 				_ => return Err(Error::Forbidden),
 			}
-			Target::Registry(config)
+			Target::Registry {
+				config,
+				preinstalled: aidash_application::registry::system::is_external_preinstalled(entry),
+			}
 		}
 		ToolKey::Plugin {
 			plugin,
@@ -179,9 +185,10 @@ pub(super) fn authorization<'a>(
 
 fn endpoint(target: &Target) -> &str {
 	match target {
-		Target::Registry(ToolConfig::Mcp { endpoint, .. } | ToolConfig::Http { endpoint, .. }) => {
-			endpoint
-		}
+		Target::Registry {
+			config: ToolConfig::Mcp { endpoint, .. } | ToolConfig::Http { endpoint, .. },
+			..
+		} => endpoint,
 		Target::Plugin { config, .. } => config.url.as_str(),
 		_ => unreachable!("external target"),
 	}
@@ -189,15 +196,16 @@ fn endpoint(target: &Target) -> &str {
 fn personal_only(target: &Target) -> bool {
 	matches!(
 		target,
-		Target::Registry(
-			ToolConfig::Http {
+		Target::Registry {
+			config: ToolConfig::Http {
 				secret_owner: SecretOwner::Personal,
 				..
 			} | ToolConfig::Mcp {
 				secret_owner: SecretOwner::Personal,
 				..
-			}
-		)
+			},
+			..
+		}
 	)
 }
 pub(super) fn unowned(
@@ -209,10 +217,13 @@ pub(super) fn unowned(
 	Ok(
 		if matches!(
 			&target,
-			Target::Registry(ToolConfig::Http {
-				oauth_connection: Some(_),
+			Target::Registry {
+				config: ToolConfig::Http {
+					oauth_connection: Some(_),
+					..
+				},
 				..
-			})
+			}
 		) {
 			json!({"outcome":"result","result":{"error":"connection_required","hint":aidash_domain::oauth_connections::reconnect(&call.resource)}})
 		} else if personal_only(&target) {
@@ -229,10 +240,13 @@ async fn auth(
 	target: &Target,
 	admission: Uuid,
 ) -> Result<Option<CallSecret>> {
-	if let Target::Registry(ToolConfig::Http {
-		oauth_connection: Some(resource),
+	if let Target::Registry {
+		config: ToolConfig::Http {
+			oauth_connection: Some(resource),
+			..
+		},
 		..
-	}) = target
+	} = target
 	{
 		return crate::apps::execution::repositories::mcp_connections::for_owner(
 			store,
@@ -295,7 +309,13 @@ async fn auth(
 fn secret_call(target: &Target, admission: Uuid) -> Result<SecretCall> {
 	Ok(SecretCall {
 		destination: endpoint_destination(endpoint(target))?,
-		methods: if matches!(target, Target::Registry(ToolConfig::Http { .. })) {
+		methods: if matches!(
+			target,
+			Target::Registry {
+				config: ToolConfig::Http { .. },
+				..
+			}
+		) {
 			vec!["POST".into()]
 		} else {
 			vec!["POST".into(), "GET".into(), "DELETE".into()]
@@ -316,7 +336,7 @@ fn error_value(error: &Error, resource: &str) -> Value {
 		) {
 		return json!({"error":message,"resource":resource});
 	}
-	if matches!(error, Error::External(message) if message == "connection_unavailable") {
+	if error.is_external() && error.to_string() == "connection_unavailable" {
 		return json!({"error":"connection_unavailable","resource":resource});
 	}
 	if let Error::Port(source) = error
@@ -356,68 +376,79 @@ pub(super) async fn execute(
 		if let Some(id) = journal {
 			journal::authentication(store, owner, id, &auth).await?;
 		}
-		match target {
-			Target::Registry(config) => {
-				crate::bootstrap::tool_transport(store)
-					.invoke(
-						&config,
-						call.arguments.clone(),
-						&call.idempotency_key,
-						Some(&auth),
-					)
-					.await
-			}
-			Target::Plugin {
-				server,
-				config,
-				schema_digest,
-			} => {
-				// A fresh session per call; it is always ended before returning across Nodes.
-				let sessions =
-					crate::apps::execution::repositories::mcp_connections::session_manager(store)
-						.scoped(&owner.tenant);
-				let session = Uuid::now_v7();
-				let result = if list {
-					sessions
-						.list(session, &server, &config, Some(&auth))
-						.await
-						.and_then(|tools| serde_json::to_value(tools).map_err(Into::into))
-				} else {
-					let refusing = Arc::new(RefuseInput::default());
-					let result = match sessions
-						.round(
-							session,
-							&server,
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| match target {
+				Target::Registry {
+					config,
+					preinstalled,
+				} => {
+					crate::bootstrap::tool_transport(store)
+						.with_preinstalled(preinstalled)
+						.invoke(
+							outside,
 							&config,
-							&call.tool_name,
-							schema_digest.as_deref().unwrap_or_default(),
-							// The Home journal executes at most once. Any peer response is
-							// definitive, including an unsafe 5xx; do not retry it here.
-							false,
 							call.arguments.clone(),
 							&call.idempotency_key,
-							None,
-							Some(refusing.clone()),
 							Some(&auth),
 						)
 						.await
-					{
-						Ok(ToolRound::Complete(value)) => Ok(value),
-						Ok(ToolRound::InputRequired(_)) => {
-							Ok(json!({"error":"connection_remote_refused"}))
-						}
-						Err(error) => Err(error),
-					};
-					if refusing.0.load(std::sync::atomic::Ordering::SeqCst) {
-						Ok(json!({"error":"connection_remote_refused"}))
+				}
+				Target::Plugin {
+					server,
+					config,
+					schema_digest,
+				} => {
+					// A fresh session per call; it is always ended before returning across Nodes.
+					let sessions =
+						crate::apps::execution::repositories::mcp_connections::session_manager(
+							store,
+						)
+						.scoped(&owner.tenant);
+					let session = Uuid::now_v7();
+					let result = if list {
+						sessions
+							.list(outside, session, &server, &config, Some(&auth))
+							.await
+							.and_then(|tools| serde_json::to_value(tools).map_err(Into::into))
 					} else {
-						result
-					}
-				};
-				sessions.close(session).await;
-				result
-			}
-		}
+						let refusing = Arc::new(RefuseInput::default());
+						let result = match sessions
+							.round(
+								outside,
+								session,
+								&server,
+								&config,
+								&call.tool_name,
+								schema_digest.as_deref().unwrap_or_default(),
+								// The Home journal executes at most once. Any peer response is
+								// definitive, including an unsafe 5xx; do not retry it here.
+								false,
+								call.arguments.clone(),
+								&call.idempotency_key,
+								None,
+								Some(refusing.clone()),
+								Some(&auth),
+							)
+							.await
+						{
+							Ok(ToolRound::Complete(value)) => Ok(value),
+							Ok(ToolRound::InputRequired(_)) => {
+								Ok(json!({"error":"connection_remote_refused"}))
+							}
+							Err(error) => Err(error),
+						};
+						if refusing.0.load(std::sync::atomic::Ordering::SeqCst) {
+							Ok(json!({"error":"connection_remote_refused"}))
+						} else {
+							result
+						}
+					};
+					sessions.close(outside, session).await;
+					result
+				}
+			},
+		))
+		.await
 		.map(Some)
 	}
 	.await;

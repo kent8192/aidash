@@ -100,6 +100,8 @@ struct Scope {
 	embedded: Option<(Uuid, EmbeddingConfig, String, Option<Uuid>)>,
 	embed_failure: Option<Failure>,
 	attachment_seen: bool,
+	/// The Run may read the attachment this often before it is withdrawn.
+	attachment_reads: usize,
 	/// The next source reads stop at a Node that did not answer (#770).
 	silent_sources: usize,
 	silence: Option<String>,
@@ -121,6 +123,7 @@ impl Scope {
 			embedded: None,
 			embed_failure: None,
 			attachment_seen: false,
+			attachment_reads: usize::MAX,
 			silent_sources: 0,
 			silence: None,
 		}
@@ -190,16 +193,18 @@ impl SemanticRetrievalSession for Scope {
 		assert_eq!(thread, index().thread_id);
 		Ok(self.images.pop_front().unwrap_or(None))
 	}
-	async fn embed_image(
+	async fn prepare_embed_image(
 		&mut self,
 		_: Uuid,
 		_: &EmbeddingConfig,
 		_: &crate::ports::semantic::IndexImage,
 		_: Option<Uuid>,
-	) -> Result<Vec<f32>> {
+	) -> Result<Box<dyn crate::ports::semantic::embedding::PendingEmbedding>> {
 		self.touch("embed_image");
 		self.image_embedded = true;
-		Ok(vec![0.25, 0.75])
+		Ok(Box::new(crate::ports::semantic::embedding::Ready(Ok(
+			vec![0.25, 0.75],
+		))))
 	}
 	async fn attachment_seen(
 		&mut self,
@@ -215,6 +220,10 @@ impl SemanticRetrievalSession for Scope {
 		_: usize,
 	) -> Result<crate::ports::semantic::IndexImage> {
 		self.touch("query_attachment");
+		if self.attachment_reads == 0 {
+			return Err(Error::Forbidden);
+		}
+		self.attachment_reads -= 1;
 		Ok(crate::ports::semantic::IndexImage {
 			media_type: "image/png".into(),
 			bytes: b"\x89PNG\r\n\x1a\nattachment".to_vec(),
@@ -226,19 +235,20 @@ impl SemanticRetrievalSession for Scope {
 		assert_eq!(point, entry().point_id);
 		Ok(self.digest.clone())
 	}
-	async fn embed(
+	async fn prepare_embed(
 		&mut self,
 		thread: Uuid,
 		config: &EmbeddingConfig,
 		text: &str,
 		run: Option<Uuid>,
-	) -> Result<Vec<f32>> {
+	) -> Result<Box<dyn crate::ports::semantic::embedding::PendingEmbedding>> {
 		self.touch("embed");
 		self.embedded = Some((thread, config.clone(), text.into(), run));
-		if let Some(failure) = self.embed_failure {
-			return Err(Error::RemoteSemantic(failure));
-		}
-		Ok(vec![0.25, 0.75])
+		let reply = match self.embed_failure {
+			Some(failure) => Err(Error::RemoteSemantic(failure)),
+			None => Ok(vec![0.25, 0.75]),
+		};
+		Ok(Box::new(crate::ports::semantic::embedding::Ready(reply)))
 	}
 }
 struct Vector {
@@ -323,6 +333,187 @@ fn controls(memory: bool, thread: bool) -> AgentConfig {
 	controls
 }
 
+struct TestPhases<'a>(&'a mut Scope);
+
+struct TestPhase<'a>(&'a mut Scope);
+
+impl crate::ports::authorization::visibility::RowOutcome for TestPhase<'_> {
+	fn begin_row(&mut self) {
+		self.0.begin_row();
+	}
+	fn row_silence(&self) -> Option<String> {
+		self.0.row_silence()
+	}
+	fn take_row_silence(&mut self) -> Option<String> {
+		self.0.take_row_silence()
+	}
+}
+
+#[async_trait]
+impl SemanticRetrievalSession for TestPhase<'_> {
+	async fn thread(&mut self, thread: Uuid, action: &str) -> Result<()> {
+		self.0.thread(thread, action).await
+	}
+	async fn index(&mut self, thread: Uuid) -> Result<Index> {
+		self.0.index(thread).await
+	}
+	async fn configured(&mut self, thread: Uuid) -> Result<Option<Index>> {
+		self.0.configured(thread).await
+	}
+	async fn candidates(&mut self, thread: Uuid) -> Result<Vec<Entry>> {
+		self.0.candidates(thread).await
+	}
+	async fn permits(&mut self, entry: &Entry, action: &str) -> Result<bool> {
+		self.0.permits(entry, action).await
+	}
+	async fn source(&mut self, thread: Uuid, source: &Source) -> Result<Option<String>> {
+		self.0.source(thread, source).await
+	}
+	async fn image_pointer(&mut self, thread: Uuid, source: &Source) -> Result<Option<Value>> {
+		self.0.image_pointer(thread, source).await
+	}
+	async fn attachment_seen(
+		&mut self,
+		query: &aidash_domain::semantic::retrieval::AttachmentImageQuery,
+	) -> Result<bool> {
+		self.0.attachment_seen(query).await
+	}
+	async fn query_attachment(
+		&mut self,
+		thread: Uuid,
+		query: &aidash_domain::semantic::retrieval::AttachmentImageQuery,
+		max_bytes: usize,
+	) -> Result<crate::ports::semantic::IndexImage> {
+		self.0.query_attachment(thread, query, max_bytes).await
+	}
+	async fn prepare_embed_image(
+		&mut self,
+		thread: Uuid,
+		config: &EmbeddingConfig,
+		image: &crate::ports::semantic::IndexImage,
+		run: Option<Uuid>,
+	) -> Result<Box<dyn crate::ports::semantic::embedding::PendingEmbedding>> {
+		self.0.prepare_embed_image(thread, config, image, run).await
+	}
+	async fn digest(&mut self, point: Uuid) -> Result<String> {
+		self.0.digest(point).await
+	}
+	async fn prepare_embed(
+		&mut self,
+		thread: Uuid,
+		config: &EmbeddingConfig,
+		text: &str,
+		run: Option<Uuid>,
+	) -> Result<Box<dyn crate::ports::semantic::embedding::PendingEmbedding>> {
+		self.0.prepare_embed(thread, config, text, run).await
+	}
+}
+
+impl SemanticRetrievalPhases for TestPhases<'_> {
+	fn with_phase<'o>(
+		&'o mut self,
+		_outside: &'o mut crate::OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn SemanticRetrievalSession,
+					crate::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			self.0.calls.lock().unwrap().push("phase_open");
+			let result = {
+				let mut phase = TestPhase(self.0);
+				work(&mut phase, std::marker::PhantomData).await
+			};
+			self.0.calls.lock().unwrap().push("phase_close");
+			result
+		})
+	}
+}
+
+async fn run_search(
+	scope: &mut Scope,
+	vector: &dyn VectorIndex,
+	thread: Uuid,
+	input: &Search,
+	run: Option<Uuid>,
+	controls: Option<&AgentConfig>,
+) -> Result<SearchResult> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			search(
+				outside,
+				&mut TestPhases(scope),
+				vector,
+				thread,
+				input,
+				run,
+				controls,
+			)
+			.await
+		},
+	))
+	.await
+}
+
+async fn run_context(
+	scope: &mut Scope,
+	vector: &dyn VectorIndex,
+	run: &aidash_domain::Run,
+	query: &str,
+	budget: usize,
+	controls: &AgentConfig,
+) -> Result<Option<SearchResult>> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			context(
+				outside,
+				&mut TestPhases(scope),
+				vector,
+				run,
+				query,
+				budget,
+				controls,
+			)
+			.await
+		},
+	))
+	.await
+}
+
+async fn run_thread_context(
+	scope: &mut Scope,
+	vector: &dyn VectorIndex,
+	run: &aidash_domain::Run,
+	query: &str,
+	budget: usize,
+	controls: &AgentConfig,
+	degrade_on_outage: bool,
+) -> Result<ThreadContext> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			thread_context(
+				outside,
+				&mut TestPhases(scope),
+				vector,
+				run,
+				query,
+				budget,
+				controls,
+				degrade_on_outage,
+			)
+			.await
+		},
+	))
+	.await
+}
+
 #[rstest]
 #[case::native_bank_only(false)]
 #[case::explicit_thread_source(true)]
@@ -335,7 +526,7 @@ async fn native_memory_does_not_implicitly_enable_ordinary_thread_search(#[case]
 		id: "native-memory".into(),
 		version: "1.0.0".into(),
 	});
-	let result = context(&mut scope, &vector, &run(), "query", 1024, &agent)
+	let result = run_context(&mut scope, &vector, &run(), "query", 1024, &agent)
 		.await
 		.unwrap();
 	assert_eq!(result.is_some(), thread);
@@ -371,10 +562,13 @@ async fn invalid_input_stops_before_candidate_or_provider_reads(
 	}
 	// Act / Assert
 	assert!(matches!(
-		search(&mut scope, &vector, index().thread_id, &request, None, None).await,
+		run_search(&mut scope, &vector, index().thread_id, &request, None, None).await,
 		Err(Error::Domain(aidash_domain::Error::Invalid(_)))
 	));
-	assert_eq!(*calls.lock().unwrap(), ["thread", "index"]);
+	assert_eq!(
+		*calls.lock().unwrap(),
+		["phase_open", "thread", "index", "phase_close"]
+	);
 }
 #[rstest]
 #[tokio::test]
@@ -382,10 +576,13 @@ async fn denied_thread_stops_before_configuration_or_external_effects() {
 	let (calls, mut scope, vector) = fixture();
 	scope.denied = true;
 	assert!(matches!(
-		search(&mut scope, &vector, index().thread_id, &input(), None, None).await,
+		run_search(&mut scope, &vector, index().thread_id, &input(), None, None).await,
 		Err(Error::Forbidden)
 	));
-	assert_eq!(*calls.lock().unwrap(), ["thread"]);
+	assert_eq!(
+		*calls.lock().unwrap(),
+		["phase_open", "thread", "phase_close"]
+	);
 }
 #[rstest]
 #[case::configuration(true)]
@@ -404,15 +601,15 @@ async fn malformed_persisted_json_is_not_hidden_by_filters(#[case] configuration
 		..input()
 	};
 	assert!(matches!(
-		search(&mut scope, &vector, index().thread_id, &request, None, None).await,
+		run_search(&mut scope, &vector, index().thread_id, &request, None, None).await,
 		Err(Error::Json(_))
 	));
 	assert_eq!(
 		*calls.lock().unwrap(),
 		if configuration {
-			vec!["thread", "index"]
+			vec!["phase_open", "thread", "index", "phase_close"]
 		} else {
-			vec!["thread", "index", "candidates"]
+			vec!["phase_open", "thread", "index", "candidates", "phase_close"]
 		}
 	);
 }
@@ -427,7 +624,7 @@ async fn agent_controls_filter_before_reading_source_content(
 ) {
 	let (calls, mut scope, vector) = fixture();
 	scope.rows[0].source = source;
-	let result = search(
+	let result = run_search(
 		&mut scope,
 		&vector,
 		index().thread_id,
@@ -439,7 +636,10 @@ async fn agent_controls_filter_before_reading_source_content(
 	.unwrap();
 	assert_eq!(result.matches.len(), 0);
 	assert_eq!(scope.embedded, None);
-	assert_eq!(*calls.lock().unwrap(), ["thread", "index", "candidates"]);
+	assert_eq!(
+		*calls.lock().unwrap(),
+		["phase_open", "thread", "index", "candidates", "phase_close"]
+	);
 }
 #[tokio::test]
 async fn native_agent_never_unions_unconfigured_legacy_memory_sources() {
@@ -450,7 +650,7 @@ async fn native_agent_never_unions_unconfigured_legacy_memory_sources() {
 		id: "native".into(),
 		version: "1.0.0".into(),
 	});
-	let result = search(
+	let result = run_search(
 		&mut scope,
 		&vector,
 		index().thread_id,
@@ -462,7 +662,10 @@ async fn native_agent_never_unions_unconfigured_legacy_memory_sources() {
 	.unwrap();
 	assert!(result.matches.is_empty());
 	assert_eq!(scope.embedded, None);
-	assert_eq!(*calls.lock().unwrap(), ["thread", "index", "candidates"]);
+	assert_eq!(
+		*calls.lock().unwrap(),
+		["phase_open", "thread", "index", "candidates", "phase_close"]
+	);
 }
 #[rstest]
 #[case::agent(0)]
@@ -482,7 +685,7 @@ async fn inaccessible_candidates_do_not_consume_provider_allowance(#[case] rejec
 	}
 	// An inaccessible pending entry cannot make another authority's search incomplete.
 	scope.rows[0].state = "PENDING".into();
-	let result = search(&mut scope, &vector, index().thread_id, &request, None, None)
+	let result = run_search(&mut scope, &vector, index().thread_id, &request, None, None)
 		.await
 		.unwrap();
 	assert_eq!(result.matches.len(), 0);
@@ -515,7 +718,7 @@ async fn incomplete_images_do_not_block_text_retrieval_or_use_text_source_quota(
 	image.state = state.into();
 	scope.rows.push(image);
 	let controls = controls(true, true);
-	let result = search(
+	let result = run_search(
 		&mut scope,
 		&vector,
 		index().thread_id,
@@ -538,7 +741,7 @@ async fn a_withdrawn_builtin_projection_does_not_block_other_thread_search_resul
 	projection.state = "REVOKED".into();
 	scope.rows.push(projection);
 
-	let result = search(&mut scope, &vector, index().thread_id, &input(), None, None)
+	let result = run_search(&mut scope, &vector, index().thread_id, &input(), None, None)
 		.await
 		.unwrap();
 	assert_eq!(result.matches.len(), 1);
@@ -562,7 +765,7 @@ async fn incomplete_authorized_candidates_stop_before_provider_effects(
 		_ => unreachable!(),
 	}
 	let controls = controls(true, true);
-	let error = search(
+	let error = run_search(
 		&mut scope,
 		&vector,
 		index().thread_id,
@@ -586,12 +789,14 @@ async fn incomplete_authorized_candidates_stop_before_provider_effects(
 	assert_eq!(
 		*calls.lock().unwrap(),
 		[
+			"phase_open",
 			"thread",
 			"index",
 			"candidates",
 			"permits",
 			"source",
-			"digest"
+			"digest",
+			"phase_close"
 		]
 	);
 }
@@ -601,7 +806,7 @@ async fn incomplete_authorized_candidates_stop_before_provider_effects(
 /// pause instead of waiting (ADR 0059).
 #[rstest]
 #[case::missing(|| Ok(false), Some(Failure::IndexRepair))]
-#[case::provider_error(|| Err(Error::External("provider failed".into())), Some(Failure::Unavailable))]
+#[case::provider_error(|| Err(Error::upstream(crate::upstream::Service::Semantic, "embed", "provider failed")), Some(Failure::Unavailable))]
 #[case::permanent_database(
 	|| Err(Error::Port(Box::new(std::io::Error::other("undefined table")))),
 	None
@@ -615,7 +820,7 @@ async fn physical_point_check_precedes_embedding_allowance(
 	let (calls, mut scope, mut vector) = fixture();
 	vector.presence = presence;
 	// Act
-	let error = search(&mut scope, &vector, index().thread_id, &input(), None, None)
+	let error = run_search(&mut scope, &vector, index().thread_id, &input(), None, None)
 		.await
 		.unwrap_err();
 	// Assert
@@ -639,7 +844,7 @@ async fn a_database_outage_does_not_degrade_optional_thread_context() {
 			"database unavailable",
 		))))
 	};
-	let result = thread_context(
+	let result = run_thread_context(
 		&mut scope,
 		&vector,
 		&run(),
@@ -662,7 +867,7 @@ async fn authorized_search_uses_current_source_bytes_and_same_scope_for_embeddin
 	let (calls, mut scope, vector) = fixture();
 	let run = Uuid::from_u128(10);
 	// Act
-	let result = search(
+	let result = run_search(
 		&mut scope,
 		&vector,
 		index().thread_id,
@@ -691,17 +896,49 @@ async fn authorized_search_uses_current_source_bytes_and_same_scope_for_embeddin
 	assert_eq!(
 		*calls.lock().unwrap(),
 		[
+			// Phase 1a: Read authorized candidates.
+			"phase_open",
 			"thread",
 			"index",
 			"candidates",
 			"permits",
 			"source",
 			"digest",
+			"phase_close",
+			// Outside DB TX: vector presence check.
 			"present",
-			"embed",
-			"query",
+			// Phase 1b: Re-verify generation and reserve query embedding.
+			"phase_open",
+			"thread",
+			"index",
+			"candidates",
 			"permits",
-			"source"
+			"source",
+			"digest",
+			"embed",
+			"phase_close",
+			// Phase 2b: Refresh authorized candidates before vector query outside TX.
+			"phase_open",
+			"thread",
+			"index",
+			"candidates",
+			"permits",
+			"source",
+			"digest",
+			"phase_close",
+			// Outside DB TX: vector search.
+			"query",
+			// Phase 3: Re-verify index generation, sources and deliver.
+			"phase_open",
+			"thread",
+			"index",
+			"candidates",
+			"permits",
+			"source",
+			"digest",
+			"permits",
+			"source",
+			"phase_close"
 		]
 	);
 }
@@ -745,7 +982,7 @@ async fn local_search_skips_invalid_provider_points(#[case] field: &str, #[case]
 		"duplicate" => vector.points.push(point()),
 		field => vector.points[0].payload[field] = json!("wrong"),
 	}
-	let result = search(&mut scope, &vector, index().thread_id, &input(), None, None)
+	let result = run_search(&mut scope, &vector, index().thread_id, &input(), None, None)
 		.await
 		.unwrap();
 	assert_eq!(result.matches.len(), expected);
@@ -831,7 +1068,7 @@ async fn token_budget_retains_empty_provenance_without_partial_match_content() {
 		max_tokens: budget,
 		..input()
 	};
-	let result = search(&mut scope, &vector, index().thread_id, &request, None, None)
+	let result = run_search(&mut scope, &vector, index().thread_id, &request, None, None)
 		.await
 		.unwrap();
 	assert_eq!(result.matches.len(), 0);
@@ -904,9 +1141,8 @@ fn run() -> aidash_domain::Run {
 		ledger_worker_ready: true,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: None,
-		lease_until: None,
 		updated_at: Utc::now(),
 	}
 }
@@ -937,7 +1173,7 @@ async fn automatic_context_respects_configuration_and_provenance_budget_before_p
 	scope.index.spec = serde_json::to_value(configuration).unwrap();
 	let agent = controls(reason != 5, reason != 5);
 	// Act / Assert
-	let result = context(&mut scope, &vector, &run(), "query", budget, &agent)
+	let result = run_context(&mut scope, &vector, &run(), "query", budget, &agent)
 		.await
 		.unwrap();
 	assert!(result.is_none());
@@ -947,7 +1183,7 @@ async fn automatic_context_respects_configuration_and_provenance_budget_before_p
 		if reason == 5 {
 			vec![]
 		} else {
-			vec!["configured"]
+			vec!["phase_open", "configured", "phase_close"]
 		}
 	);
 }
@@ -969,7 +1205,7 @@ async fn automatic_context_truncates_query_at_utf8_boundary_and_keeps_run_origin
 	let agent =
 		aidash_domain::agent_subject(&run().home_node, &run().agent_id, &run().agent_version);
 	scope.rows[0].agent = Some(agent.clone());
-	let result = context(
+	let result = run_context(
 		&mut scope,
 		&vector,
 		&run(),
@@ -991,7 +1227,7 @@ async fn automatic_context_truncates_query_at_utf8_boundary_and_keeps_run_origin
 		))
 	);
 	assert!(result.estimated_tokens <= 512);
-	assert_eq!(calls.lock().unwrap().first(), Some(&"configured"));
+	assert_eq!(calls.lock().unwrap().get(1), Some(&"configured"));
 }
 #[rstest]
 #[tokio::test]
@@ -999,7 +1235,7 @@ async fn malformed_automatic_context_configuration_retains_storage_error_identit
 	let (calls, mut scope, vector) = fixture();
 	scope.index.spec = json!({});
 	assert!(matches!(
-		context(
+		run_context(
 			&mut scope,
 			&vector,
 			&run(),
@@ -1010,7 +1246,10 @@ async fn malformed_automatic_context_configuration_retains_storage_error_identit
 		.await,
 		Err(Error::Json(_))
 	));
-	assert_eq!(*calls.lock().unwrap(), ["configured"]);
+	assert_eq!(
+		*calls.lock().unwrap(),
+		["phase_open", "configured", "phase_close"]
+	);
 }
 
 #[tokio::test]
@@ -1024,7 +1263,7 @@ async fn disabled_auto_context_does_not_read_or_embed_ordinary_candidates() {
 		id: "native".into(),
 		version: "1.0.0".into(),
 	});
-	let result = search(
+	let result = run_search(
 		&mut scope,
 		&vector,
 		index().thread_id,
@@ -1036,13 +1275,16 @@ async fn disabled_auto_context_does_not_read_or_embed_ordinary_candidates() {
 	.unwrap();
 	assert!(result.matches.is_empty());
 	assert_eq!(scope.embedded, None);
-	assert_eq!(*calls.lock().unwrap(), ["thread", "index"]);
+	assert_eq!(
+		*calls.lock().unwrap(),
+		["phase_open", "thread", "index", "phase_close"]
+	);
 }
 /// Only an outage that waiting can fix is returned as a cause the caller may
 /// degrade (ADR 0059). Missing points and a key rejection stay errors.
 #[rstest]
 #[case::missing_points(|_: &mut Scope, v: &mut Vector| v.presence = || Ok(false), None)]
-#[case::vector_check_outage(|_: &mut Scope, v: &mut Vector| v.presence = || Err(Error::External("down".into())), Some(OutageCause::VectorBackend))]
+#[case::vector_check_outage(|_: &mut Scope, v: &mut Vector| v.presence = || Err(Error::upstream(crate::upstream::Service::Semantic, "check vectors", "down")), Some(OutageCause::VectorBackend))]
 #[case::embedding_outage(|s: &mut Scope, _: &mut Vector| s.embed_failure = Some(Failure::Unavailable), Some(OutageCause::EmbeddingProvider))]
 #[case::embedding_key_rejection(|s: &mut Scope, _: &mut Vector| s.embed_failure = Some(Failure::Configuration), None)]
 #[case::vector_query_outage(|_: &mut Scope, v: &mut Vector| v.failure = Some(Failure::Unavailable), Some(OutageCause::VectorBackend))]
@@ -1053,7 +1295,7 @@ async fn automatic_context_reports_only_recoverable_outages_as_a_cause(
 ) {
 	let (_, mut scope, mut vector) = fixture();
 	fault(&mut scope, &mut vector);
-	let result = thread_context(
+	let result = run_thread_context(
 		&mut scope,
 		&vector,
 		&run(),
@@ -1089,12 +1331,14 @@ async fn an_attachment_match_points_at_its_message_with_text_and_description() {
 	let (_, mut scope, vector) = fixture();
 	scope.rows[0].source = attachment_source();
 	let pointer = attachment_pointer(Some("A red shop front"));
-	scope.images = VecDeque::from([Some(pointer.clone()), Some(pointer)]);
+	// Read before the query embedding, again after it (ADR 0224), and once
+	// more for the result.
+	scope.images = VecDeque::from(vec![Some(pointer); 5]);
 	scope.digest =
 		aidash_domain::semantic::indexing::image_digest("bytes-digest", Some("A red shop front"));
 
 	// Act
-	let result = search(&mut scope, &vector, index().thread_id, &input(), None, None)
+	let result = run_search(&mut scope, &vector, index().thread_id, &input(), None, None)
 		.await
 		.unwrap();
 
@@ -1124,12 +1368,12 @@ async fn an_attachment_point_from_before_a_description_edit_is_not_delivered() {
 	let (_, mut scope, vector) = fixture();
 	scope.rows[0].source = attachment_source();
 	let pointer = attachment_pointer(Some("A blue shop front"));
-	scope.images = VecDeque::from([Some(pointer.clone()), Some(pointer)]);
+	scope.images = VecDeque::from(vec![Some(pointer); 5]);
 	scope.digest =
 		aidash_domain::semantic::indexing::image_digest("bytes-digest", Some("A red shop front"));
 
 	// Act
-	let result = search(&mut scope, &vector, index().thread_id, &input(), None, None)
+	let result = run_search(&mut scope, &vector, index().thread_id, &input(), None, None)
 		.await
 		.unwrap();
 
@@ -1149,7 +1393,7 @@ async fn a_pending_attachment_image_does_not_fail_text_search() {
 	scope.rows.push(pending);
 
 	// Act
-	let result = search(&mut scope, &vector, index().thread_id, &input(), None, None).await;
+	let result = run_search(&mut scope, &vector, index().thread_id, &input(), None, None).await;
 
 	// Assert
 	assert_eq!(result.unwrap().matches.len(), 1);
@@ -1176,7 +1420,7 @@ async fn an_attachment_the_run_never_selected_is_refused_as_a_query() {
 	scope.attachment_seen = false;
 
 	// Act
-	let result = search(
+	let result = run_search(
 		&mut scope,
 		&vector,
 		index().thread_id,
@@ -1208,7 +1452,7 @@ async fn a_run_cannot_query_with_another_runs_selection(#[case] invoking_run: Op
 	scope.attachment_seen = true;
 
 	// Act
-	let result = search(
+	let result = run_search(
 		&mut scope,
 		&vector,
 		index().thread_id,
@@ -1233,7 +1477,7 @@ async fn a_selected_attachment_is_embedded_as_the_query() {
 	scope.attachment_seen = true;
 
 	// Act
-	let result = search(
+	let result = run_search(
 		&mut scope,
 		&vector,
 		index().thread_id,
@@ -1252,9 +1496,35 @@ async fn a_selected_attachment_is_embedded_as_the_query() {
 			.iter()
 			.filter(|call| **call == "query_attachment")
 			.count(),
-		2,
-		"the attachment is read again after the vector search"
+		3,
+		"the attachment is read again before it is sent and after the vector search"
 	);
+}
+
+#[tokio::test]
+async fn an_attachment_withdrawn_during_the_point_check_is_never_embedded() {
+	// Arrange
+	let (calls, mut scope, vector) = fixture();
+	let run_id = Uuid::from_u128(12);
+	scope.index.spec["embedding"]["inputs"] = json!(["text", "image"]);
+	scope.attachment_seen = true;
+	scope.attachment_reads = 1;
+
+	// Act
+	let result = run_search(
+		&mut scope,
+		&vector,
+		index().thread_id,
+		&attachment_query(run_id),
+		Some(run_id),
+		None,
+	)
+	.await;
+
+	// Assert
+	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+	assert!(calls.lock().unwrap().contains(&"present"));
+	assert!(!scope.image_embedded);
 }
 
 fn silent_entry() -> aidash_domain::unconfirmed::Unconfirmed {

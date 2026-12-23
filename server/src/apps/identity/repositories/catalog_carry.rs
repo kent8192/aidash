@@ -24,13 +24,17 @@ pub(crate) struct TenantCarry<'a> {
 	pub deployment: &'a DeploymentId,
 }
 
-/// Read under the shared policy lease; an approval writer cannot create a
-/// source until that lease is released.
-pub(crate) async fn has_source(
+/// Return all enabled carrying approval `(id, version)` keys when `entry` has
+/// a carry-over source version. Read under the shared policy lease without
+/// taking locks.
+pub(crate) async fn source_keys(
 	tx: &mut crate::database::native::Transaction,
 	tenant: &str,
 	entry: &Entry,
-) -> Result<bool> {
+) -> Result<Vec<(String, String)>> {
+	if entry.kind == "playbook" {
+		return Ok(Vec::new());
+	}
 	let rows = AuthorizationCatalog::objects()
 		.filter(AuthorizationCatalog::field_tenant().eq(tenant.to_owned()))
 		.filter(AuthorizationCatalog::field_entry_key().eq(entry.id.clone()))
@@ -48,12 +52,27 @@ pub(crate) async fn has_source(
 			carry_over: true,
 		})
 		.collect();
-	Ok(
-		aidash_domain::catalog::carry_over::source_version(&entry.version, &candidates)
-			.ok()
-			.flatten()
-			.is_some(),
-	)
+	if aidash_domain::catalog::carry_over::source_version(&entry.version, &candidates)
+		.ok()
+		.flatten()
+		.is_none()
+	{
+		return Ok(Vec::new());
+	}
+	Ok(rows
+		.into_iter()
+		.map(|row| (row.entry_key, row.entry_version))
+		.collect())
+}
+
+/// Read under the shared policy lease; an approval writer cannot create a
+/// source until that lease is released.
+pub(crate) async fn has_source(
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	entry: &Entry,
+) -> Result<bool> {
+	Ok(!source_keys(tx, tenant, entry).await?.is_empty())
 }
 
 impl TenantCarry<'_> {

@@ -230,7 +230,6 @@ impl SummaryContent {
 		intent: &str,
 		previous: Option<&ExecutionSummary>,
 		absorbed: &[HistoryEntry],
-		_max_tokens: u32,
 	) -> Result<Self, Rejection> {
 		let draft: SummaryDraft =
 			serde_json::from_str(text.trim()).map_err(|_| Rejection::Malformed)?;
@@ -288,7 +287,7 @@ impl SummaryContent {
 						});
 					}
 				}
-				ContextEvent::Tool { call, result } => {
+				ContextEvent::Tool { call, result, .. } => {
 					if let Some(label) = draft.labels.iter().find(|item| {
 						item.call_id == call.id
 							&& !item.label.trim().is_empty()
@@ -399,7 +398,7 @@ impl SummaryContent {
 		let evidence: BTreeMap<&str, &Value> = absorbed
 			.iter()
 			.filter_map(|entry| match &entry.event {
-				ContextEvent::Tool { call, result } => Some((call.id.as_str(), result)),
+				ContextEvent::Tool { call, result, .. } => Some((call.id.as_str(), result)),
 				_ => None,
 			})
 			.collect();
@@ -581,7 +580,7 @@ fn failed_result(result: &Value) -> bool {
 /// `src/parser.rs.bak` for `src/parser.rs`, is no evidence, and a failed call
 /// produced nothing even though its arguments name the artifact.
 fn states(event: &ContextEvent, artifact: &ArtifactRef) -> bool {
-	let ContextEvent::Tool { call, result } = event else {
+	let ContextEvent::Tool { call, result, .. } = event else {
 		return false;
 	};
 	if failed_result(result) {

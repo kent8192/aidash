@@ -53,7 +53,7 @@ async fn point(world: &Arc<Mutex<World>>, name: &'static str) -> Result<()> {
 		std::future::pending::<()>().await;
 	}
 	if failure == Some(name) {
-		return Err(Error::External(format!("{name} failed")));
+		return Err(Error::Internal(format!("{name} failed")));
 	}
 	Ok(())
 }
@@ -65,10 +65,10 @@ impl Drop for Scope {
 	}
 }
 impl Repository {
-	fn scope(&self, record: Option<&Record>) -> Box<dyn HomeGenerationScope> {
+	fn scope(&self, record: Option<&Record>) -> Scope {
 		let mut w = self.world.lock().unwrap();
 		w.leases += 1;
-		Box::new(Scope {
+		Scope {
 			world: self.world.clone(),
 			authority: Authority {
 				tenant: "tenant".into(),
@@ -78,7 +78,7 @@ impl Repository {
 			snapshot: w.snapshot.clone(),
 			pending: None,
 			now: self.now,
-		})
+		}
 	}
 }
 #[fixture]
@@ -181,18 +181,54 @@ impl HomeGenerationRepository for Repository {
 			.clone()
 			.ok_or(Error::Forbidden)
 	}
-	async fn begin(&self) -> Result<Box<dyn HomeGenerationScope>> {
-		point(&self.world, "begin").await?;
-		Ok(self.scope(None))
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn HomeGenerationScope,
+					crate::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			outside.assert_current_task("HomeGenerationRepository::with_scope");
+			point(&self.world, "begin").await?;
+			let mut scope = self.scope(None);
+			let result = work(&mut scope, std::marker::PhantomData).await;
+			match result {
+				Ok(()) => scope.finish_inner().await,
+				Err(error) => Err(scope.abort_inner(error)),
+			}
+		})
 	}
-	async fn begin_saved(
-		&self,
-		record: &Record,
+	fn with_saved<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
+		record: &'o Record,
 		exclusive: bool,
-	) -> Result<Box<dyn HomeGenerationScope>> {
-		point(&self.world, if exclusive { "exclusive" } else { "shared" }).await?;
-		assert_eq!(record.root_subject, "root");
-		Ok(self.scope(Some(record)))
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn HomeGenerationScope,
+					crate::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			outside.assert_current_task("HomeGenerationRepository::with_saved");
+			point(&self.world, if exclusive { "exclusive" } else { "shared" }).await?;
+			assert_eq!(record.root_subject, "root");
+			let mut scope = self.scope(Some(record));
+			let result = work(&mut scope, std::marker::PhantomData).await;
+			match result {
+				Ok(()) => scope.finish_inner().await,
+				Err(error) => Err(scope.abort_inner(error)),
+			}
+		})
 	}
 	async fn prepare(&self, home: &str, target: &str, id: Uuid) -> Result<Prepared> {
 		assert_eq!(
@@ -338,7 +374,9 @@ impl HomeGenerationScope for Scope {
 	async fn save_snapshot(&mut self) -> Result<()> {
 		point(&self.world, "save_snapshot").await
 	}
-	async fn finish(self: Box<Self>) -> Result<()> {
+}
+impl Scope {
+	async fn finish_inner(self) -> Result<()> {
 		point(&self.world, "commit").await?;
 		let mut w = self.world.lock().unwrap();
 		if let Some(record) = &self.pending {
@@ -347,10 +385,66 @@ impl HomeGenerationScope for Scope {
 		w.snapshot = self.snapshot.clone();
 		Ok(())
 	}
-	async fn abort(self: Box<Self>, error: Error) -> Error {
+	fn abort_inner(self, error: Error) -> Error {
 		self.world.lock().unwrap().events.push("rollback".into());
 		error
 	}
+}
+async fn lease(
+	repository: &dyn HomeGenerationRepository,
+	source: &str,
+	id: Uuid,
+	exclusive: bool,
+) -> Result<Intent> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			with_lease(
+				outside,
+				repository,
+				source,
+				id,
+				exclusive,
+				|_, intent, _| Box::pin(async move { Ok(intent.clone()) }),
+			)
+			.await
+		},
+	))
+	.await
+}
+async fn request(
+	repository: &dyn HomeGenerationRepository,
+	task_id: Uuid,
+	input: Input,
+) -> Result<Prepared> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::request(outside, repository, task_id, input).await,
+	))
+	.await
+}
+async fn describe(
+	repository: &dyn HomeGenerationRepository,
+	source: &str,
+	id: Uuid,
+) -> Result<Intent> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::describe(outside, repository, source, id).await,
+	))
+	.await
+}
+async fn cancel(
+	repository: &dyn HomeGenerationRepository,
+	maintenance: &dyn crate::ports::generation::foreign::maintenance::ForeignGenerationMaintenance,
+	task: Uuid,
+	id: Uuid,
+) -> Result<bool> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::cancel(outside, repository, maintenance, task, id).await,
+	))
+	.await
 }
 #[rstest]
 #[tokio::test]
@@ -461,7 +555,7 @@ async fn local_failure_preserves_error_and_skips_rpc(
 ) {
 	repository.world.lock().unwrap().failure = Some(operation);
 	assert!(
-		matches!(request(&repository,Uuid::from_u128(1),input()).await,Err(Error::External(message)) if message==format!("{operation} failed"))
+		matches!(request(&repository,Uuid::from_u128(1),input()).await,Err(Error::Internal(message)) if message==format!("{operation} failed"))
 	);
 	let w = repository.world.lock().unwrap();
 	assert!(w.record.is_none());
@@ -473,7 +567,7 @@ async fn local_failure_preserves_error_and_skips_rpc(
 async fn rpc_failure_leaves_retryable_committed_intent(repository: Repository) {
 	repository.world.lock().unwrap().failure = Some("rpc");
 	assert!(
-		matches!(request(&repository,Uuid::from_u128(1),input()).await,Err(Error::External(message)) if message=="rpc failed")
+		matches!(request(&repository,Uuid::from_u128(1),input()).await,Err(Error::Internal(message)) if message=="rpc failed")
 	);
 	let w = repository.world.lock().unwrap();
 	assert!(w.record.is_some());
@@ -570,7 +664,7 @@ async fn an_exclusive_lease_stops_when_the_shared_check_refuses(repository: Repo
 		.await
 		.err()
 		.unwrap();
-	assert!(matches!(error, Error::External(_)));
+	assert!(matches!(error, Error::Internal(_)));
 	let w = repository.world.lock().unwrap();
 	assert!(!w.events.contains(&"exclusive".into()));
 	assert_eq!(w.leases, 0);

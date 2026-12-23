@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 #[fixture]
 fn run() -> RunMetadata {
-	serde_json::from_value(json!({"id":Uuid::from_u128(1),"task_id":Uuid::from_u128(2),"thread_id":Uuid::from_u128(3),"node":"brave-otter-k3m9q2xa","home_node":"aidash://home/airy-hawk-2lu4as22","agent_id":"agent","agent_version":"1","phase":"READY","control":"ACTIVE","step":0,"revision":0,"observed_input_seq":0,"ledger_worker_ready":false,"error":null,"lease_owner":null,"lease_until":null,"updated_at":"2030-01-01T00:00:00Z"})).unwrap()
+	serde_json::from_value(json!({"id":Uuid::from_u128(1),"task_id":Uuid::from_u128(2),"thread_id":Uuid::from_u128(3),"node":"brave-otter-k3m9q2xa","home_node":"aidash://home/airy-hawk-2lu4as22","agent_id":"agent","agent_version":"1","phase":"READY","control":"ACTIVE","step":0,"revision":0,"observed_input_seq":0,"ledger_worker_ready":false,"error":null,"lease_owner":null,"updated_at":"2030-01-01T00:00:00Z"})).unwrap()
 }
 #[fixture]
 fn input() -> Preflight {
@@ -73,7 +73,7 @@ impl Scope {
 	fn call(&mut self, name: String) -> Result<()> {
 		self.calls.push(name.clone());
 		if self.failure.as_deref() == Some(name.as_str()) {
-			return Err(Error::External(format!("fault:{name}")));
+			return Err(Error::Internal(format!("fault:{name}")));
 		}
 		Ok(())
 	}
@@ -285,7 +285,7 @@ async fn errors_stop_authority_checks_before_later_targets_and_preserve_error_id
 		"transaction.prepare",
 	)
 	.await;
-	assert!(matches!(result,Err(Error::External(message)) if message==format!("fault:{failure}")));
+	assert!(matches!(result,Err(Error::Internal(message)) if message==format!("fault:{failure}")));
 	assert_eq!(scope.calls.last().unwrap(), failure);
 }
 #[rstest]
@@ -481,7 +481,7 @@ async fn denied_source_permission_stops_source_checks(mut scope: Scope, input: P
 	let failure = "transaction.submit:thread:aidash://peer/airy-hawk-2lu4as22";
 	scope.failure = Some(failure.into());
 	assert!(
-		matches!(source_checks(&mut scope,&manifest,SEED,&input.origin,"transaction.submit").await,Err(Error::External(message)) if message==format!("fault:{failure}"))
+		matches!(source_checks(&mut scope,&manifest,SEED,&input.origin,"transaction.submit").await,Err(Error::Internal(message)) if message==format!("fault:{failure}"))
 	);
 	assert_eq!(scope.calls.last().unwrap(), failure);
 }

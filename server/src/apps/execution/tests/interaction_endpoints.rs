@@ -6,6 +6,7 @@ use aidash_server::apps::execution::models::HumanRequest;
 use aidash_server::apps::identity::models::AuthorizationExecution;
 use aidash_server::{domain::Run, harness::Harness};
 use reinhardt::db::orm::Model;
+use reinhardt::query::ExprTrait as _;
 use rstest::rstest;
 use serde_json::json;
 use uuid::Uuid;
@@ -231,7 +232,12 @@ async fn external_agent_history_round_trips_under_run_visibility(
 		reader
 			.post(
 				"/api/threads",
-				&json!({"title":"Outside the source Thread"}),
+				&json!({
+					"title":"Outside the source Thread",
+					"request":"Use this separate Thread",
+					"target_kind":"node",
+					"target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"},
+				}),
 				"json",
 			)
 			.await
@@ -751,9 +757,23 @@ async fn human_request_list_filters_answered_and_reports_waiting_deadline(
 		let mut row = aidash_server::apps::execution::models::Run::objects()
 			.filter(aidash_server::apps::execution::models::Run::field_id().eq(run.id))
 			.get_with_db(tx).await?;
-			row.phase = aidash_server::apps::execution::models::states::RunPhase::Waiting;
-		row.pending = DbJson(json!({"state_version": 1, "data": json!(state)["data"], "recovery": {"retry": null, "lease_recovered": false}}));
-		aidash_server::apps::execution::models::Run::objects().update_with_conn(tx, &row).await?;
+		let pending = DbJson(json!({"state_version": 1, "data": json!(state)["data"], "recovery": {"retry": null, "lease_recovered": false}}));
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx,
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(row.id)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value("phase", "WAITING")
+					.value("pending", pending.0)
+					.and_where(
+						reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(row.id)),
+					);
+			},
+		)
+		.await?;
 		Ok(())
 	}).await;
 	let path = format!("/api/human-requests?run={}", run.id);
@@ -952,17 +972,17 @@ async fn a_worker_leaves_future_run_state_intact_until_the_person_cancels(
 	};
 	assert!(!harness.worker_once().await.unwrap());
 	let path = format!("/api/executions/{}", run.id);
-	// A detail read derives the Run's media input routes from its state, so a
-	// state a newer worker wrote is reported as the capability gap instead of
-	// being rendered. The Run itself stays untouched.
-	let refused = execution.subject.get(&path).await.unwrap();
-	let refused = assert_json(refused, 409);
+	let detail = assert_json(execution.subject.get(&path).await.unwrap(), 200);
+	assert_eq!(detail["run"]["control"], "ACTIVE");
+	assert_eq!(detail["run"]["phase"], "READY");
+	assert!(detail["run"]["state"].is_null(), "{detail}");
+	assert_eq!(detail["media_input_routes"], json!([]));
 	assert!(
-		refused["error"]
+		detail["run"]["state_error"]
 			.as_str()
 			.unwrap()
 			.contains("run state version 2"),
-		"{refused}"
+		"{detail}"
 	);
 	let still_pending = app
 		.database

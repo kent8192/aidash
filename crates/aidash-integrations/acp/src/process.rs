@@ -16,8 +16,8 @@ use tokio::{process::Command, time::Instant};
 
 pub use crate::GatewayConfig;
 use crate::{
-	AuthenticationMethod, CancellationToken, ExternalAgentRecord, Outcome, Request, StopReason,
-	TurnError, TurnEvent, capture::CapturedHistory, exchange_with_gateway,
+	AuthenticationMethod, CancellationToken, ExternalAgentRecord, Outcome, PermissionBroker,
+	Request, StopReason, TurnError, TurnEvent, capture::CapturedHistory, exchange_with_permissions,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -63,6 +63,21 @@ pub struct Job {
 	pub request: JobRequest,
 	#[serde(default)]
 	pub gateway: Option<GatewayConfig>,
+	/// The longest one permission request waits for an answer. The server sets
+	/// it from the longest a person has to answer an approval; absent means ten
+	/// minutes. The job's own deadline cuts it shorter.
+	#[serde(default)]
+	pub permission_wait_seconds: Option<u64>,
+}
+
+/// How long a permission request waits when the server names no limit.
+pub const DEFAULT_PERMISSION_WAIT: Duration = Duration::from_secs(600);
+
+impl Job {
+	pub fn permission_wait(&self) -> Duration {
+		self.permission_wait_seconds
+			.map_or(DEFAULT_PERMISSION_WAIT, Duration::from_secs)
+	}
 }
 
 #[derive(Deserialize)]
@@ -127,9 +142,11 @@ pub enum JobOutcome {
 	AuthenticationInspected,
 	Authenticated,
 	Failed {
-		reason: &'static str,
+		reason: String,
 		#[serde(skip_serializing_if = "Option::is_none")]
 		resets_at_unix: Option<i64>,
+		#[serde(skip_serializing_if = "Option::is_none")]
+		retry_after_secs: Option<u64>,
 	},
 }
 
@@ -141,28 +158,20 @@ impl From<Result<Outcome, TurnError>> for JobOutcome {
 			Ok(Outcome::AuthenticationInspected) => Self::AuthenticationInspected,
 			Ok(Outcome::Authenticated) => Self::Authenticated,
 			Err(error) => {
-				let (reason, resets_at_unix) = match error {
-					TurnError::UnsupportedVersion(_) => ("unsupported_protocol", None),
-					TurnError::RestorationUnsupported => ("restoration_unsupported", None),
-					TurnError::HistoryUnsupported => ("history_unsupported", None),
-					TurnError::ModelUnavailable => ("model_unavailable", None),
-					TurnError::ModelUnconfirmed => ("model_unconfirmed", None),
-					TurnError::AuthenticationRequired => ("authentication_required", None),
-					TurnError::AllowanceExhausted { resets_at_unix } => {
-						("allowance_exhausted", resets_at_unix)
-					}
-					TurnError::AuthenticationUnavailable => ("authentication_unavailable", None),
-					TurnError::InteractiveAuthenticationRequired => {
-						("interactive_authentication_required", None)
-					}
-					TurnError::CancelledBeforePrompt => ("cancelled_before_prompt", None),
-					TurnError::Disconnected => ("disconnected", None),
-					TurnError::TimedOut => ("timed_out", None),
-					TurnError::Protocol(_) => ("protocol_error", None),
+				let (resets_at_unix, retry_after_secs) = match &error {
+					TurnError::AllowanceExhausted { resets_at_unix } => (*resets_at_unix, None),
+					TurnError::RateLimited { retry_after_secs } => (None, *retry_after_secs),
+					TurnError::AdapterReason {
+						resets_at_unix,
+						retry_after_secs,
+						..
+					} => (*resets_at_unix, *retry_after_secs),
+					_ => (None, None),
 				};
 				Self::Failed {
-					reason,
+					reason: error.reason().to_owned(),
 					resets_at_unix,
+					retry_after_secs,
 				}
 			}
 		}
@@ -206,6 +215,14 @@ pub struct Mounts<'a> {
 	pub adapters: &'a Path,
 	pub profile: &'a Path,
 	pub work: &'a Path,
+	/// Optional job-scoped directory for XDG state and cache. May be disjoint
+	/// from `work` or a dedicated subdirectory inside `work`.
+	///
+	/// This does not separate ACP sessions from credentials. `HOME` stays on
+	/// the profile, and a harness that keeps its sessions under `HOME` ignores
+	/// the XDG variables. The Runner therefore never sets this directory and
+	/// does not advertise profile snapshots.
+	pub session: Option<&'a Path>,
 	pub authentication_challenge_file: Option<&'a Path>,
 	/// A Deployment-owned CONNECT proxy selected outside the model request.
 	pub proxy: Option<SocketAddr>,
@@ -240,6 +257,18 @@ pub async fn run_observed(
 	cancel: CancellationToken,
 	accepted: impl Fn(&ExternalAgentRecord) + Send + Sync + 'static,
 ) -> Result<Reply, ProcessError> {
+	run_with_permissions(mounts, job, cancel, accepted, None).await
+}
+
+/// As [`run_observed`], asking `permissions` about each permission request of
+/// the root session. Without one, every request is rejected.
+pub async fn run_with_permissions(
+	mounts: Mounts<'_>,
+	job: Job,
+	cancel: CancellationToken,
+	accepted: impl Fn(&ExternalAgentRecord) + Send + Sync + 'static,
+	permissions: Option<Arc<dyn PermissionBroker>>,
+) -> Result<Reply, ProcessError> {
 	if !matches!(job.timeout_seconds, 1..=3_600) {
 		return Err(ProcessError::InvalidDeadline);
 	}
@@ -248,7 +277,19 @@ pub async fn run_observed(
 		.as_ref()
 		.map(|gateway| gateway.validate().map_err(|_| ProcessError::InvalidGateway))
 		.transpose()?;
-	let (adapters, profile, work) = directories(mounts)?;
+	let (adapters, profile, work, session) = directories(mounts)?;
+	let session_dir = if matches!(
+		job.request,
+		JobRequest::Prompt { .. } | JobRequest::RecoverHistory { .. }
+	) {
+		session
+	} else {
+		None
+	};
+	if let Some(ref session_dir) = session_dir {
+		std::fs::create_dir_all(session_dir.join("state")).map_err(ProcessError::Launch)?;
+		std::fs::create_dir_all(session_dir.join("cache")).map_err(ProcessError::Launch)?;
+	}
 	let history = Arc::new(CapturedHistory::default());
 	let mut progress = Progress::default();
 	if let JobRequest::RecoverHistory { session } = &job.request {
@@ -308,6 +349,7 @@ pub async fn run_observed(
 			&adapters,
 			&profile,
 			&work,
+			session_dir.as_deref(),
 			program,
 			auth,
 			mounts.proxy,
@@ -324,12 +366,13 @@ pub async fn run_observed(
 		let stdout = child.stdout.take().expect("piped adapter stdout");
 		let observed_history = Arc::clone(&history);
 		let observed_progress = Arc::clone(&progress);
-		let result = exchange_with_gateway(
+		let result = exchange_with_permissions(
 			stdin,
 			stdout,
 			work,
 			job.request.into_request(job.harness),
 			job.gateway,
+			permissions,
 			deadline.saturating_duration_since(Instant::now()),
 			cancel,
 			move |event| {
@@ -385,7 +428,7 @@ async fn claude_login_required(
 	}
 
 	let (program, _) = Harness::ClaudeCode.command();
-	let mut status = command(adapters, profile, profile, program, None, proxy, None);
+	let mut status = command(adapters, profile, profile, None, program, None, proxy, None);
 	status
 		.args(["--cli", "auth", "status", "--json"])
 		.stdin(Stdio::null())
@@ -420,6 +463,7 @@ async fn claude_account_login(
 		adapters,
 		profile,
 		work,
+		None,
 		program,
 		Some((Harness::ClaudeCode, challenge_file)),
 		proxy,
@@ -448,10 +492,12 @@ async fn claude_account_login(
 	Ok(outcome)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn command(
 	adapters: &Path,
 	profile: &Path,
 	work: &Path,
+	session: Option<&Path>,
 	program: &str,
 	auth: Option<(Harness, &Path)>,
 	proxy: Option<SocketAddr>,
@@ -459,6 +505,11 @@ fn command(
 ) -> Command {
 	let mut command = Command::new(adapters.join(program));
 	command.env_clear().env("HOME", profile).current_dir(work);
+	if let Some(session) = session {
+		command
+			.env("XDG_STATE_HOME", session.join("state"))
+			.env("XDG_CACHE_HOME", session.join("cache"));
+	}
 	let no_proxy = match gateway_host {
 		Some(host)
 			if !host.eq_ignore_ascii_case("localhost") && host != "127.0.0.1" && host != "::1" =>
@@ -498,7 +549,9 @@ fn command(
 	command
 }
 
-fn directories(mounts: Mounts<'_>) -> Result<(PathBuf, PathBuf, PathBuf), ProcessError> {
+fn directories(
+	mounts: Mounts<'_>,
+) -> Result<(PathBuf, PathBuf, PathBuf, Option<PathBuf>), ProcessError> {
 	let dir = |path: &Path| {
 		path.is_absolute()
 			.then(|| path.canonicalize().ok())
@@ -514,5 +567,16 @@ fn directories(mounts: Mounts<'_>) -> Result<(PathBuf, PathBuf, PathBuf), Proces
 			return Err(ProcessError::InvalidMounts);
 		}
 	}
-	Ok((adapters, profile, work))
+	let session = mounts.session.map(dir).transpose()?;
+	if let Some(ref session) = session {
+		for other in [&adapters, &profile] {
+			if session.starts_with(other) || other.starts_with(session) {
+				return Err(ProcessError::InvalidMounts);
+			}
+		}
+		if work.starts_with(session) {
+			return Err(ProcessError::InvalidMounts);
+		}
+	}
+	Ok((adapters, profile, work, session))
 }

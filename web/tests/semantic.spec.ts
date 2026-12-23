@@ -1,5 +1,6 @@
 import { test, expect } from "@playwright/test";
 import {
+  deploymentAdministratorToken,
   installBearerDashboard,
   selectDashboardLanguage,
 } from "./auth-fixture";
@@ -24,11 +25,11 @@ test("semantic dashboard configures, searches, reconfigures and deletes persiste
   const id = `semantic-${randomUUID()}`;
   const tenant = await createTenant(
     request,
-    "acceptance-access-token",
+    deploymentAdministratorToken(),
     `tenant-${id}`,
   );
   const policy = await request.post(`/api/authorization/${tenant}`, {
-    headers: { authorization: "Bearer acceptance-access-token" },
+    headers: { authorization: `Bearer ${deploymentAdministratorToken()}` },
     data: {
       expected_revision: 1,
       bundle: {
@@ -99,8 +100,12 @@ test("semantic dashboard configures, searches, reconfigures and deletes persiste
     node: node.name,
   });
   expect(setTenantEmbedding(tenant, embedding).active).toEqual(embedding);
-  // A Thread opened without a target takes a title alone (#1008).
-  const thread = await api("/api/threads", { title: "Semantic dashboard" });
+  const thread = await api("/api/threads", {
+    title: "Semantic dashboard",
+    request: "Prepare the semantic index",
+    target_kind: "node",
+    target: { id: node.name, version: "1" },
+  });
   const root = `/api/threads/${thread.id}/semantic`;
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));

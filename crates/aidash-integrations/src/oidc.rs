@@ -1,5 +1,6 @@
 //! OIDC discovery and signed token verification are external adapters.
 use crate::{Error, Result};
+use aidash_application::upstream::Service;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header, jwk::JwkSet};
 use openidconnect::{
@@ -61,7 +62,13 @@ fn oidc_http_client() -> Result<openidconnect::reqwest::Client> {
 		.user_agent(crate::USER_AGENT)
 		.timeout(std::time::Duration::from_secs(10))
 		.build()
-		.map_err(|_| Error::External("OIDC client unavailable".into()))
+		.map_err(|_| {
+			Error::upstream(
+				Service::Oidc,
+				"reach OpenID Connect provider",
+				"OIDC client unavailable",
+			)
+		})
 }
 
 pub async fn provider_metadata(issuer: &str) -> Result<CoreProviderMetadata> {
@@ -76,7 +83,13 @@ pub async fn provider_metadata(issuer: &str) -> Result<CoreProviderMetadata> {
 		.map_err(|_| Error::Invalid("invalid OIDC issuer".into()))?;
 	let metadata = CoreProviderMetadata::discover_async(issuer_url, &oidc_http_client()?)
 		.await
-		.map_err(|_| Error::External("OIDC discovery unavailable".into()))?;
+		.map_err(|_| {
+			Error::upstream(
+				Service::Oidc,
+				"reach OpenID Connect provider",
+				"OIDC discovery unavailable",
+			)
+		})?;
 	entries.insert(issuer.to_owned(), (Instant::now(), metadata.clone()));
 	Ok(metadata)
 }
@@ -104,24 +117,45 @@ pub async fn logout_decoding_key(
 		.timeout(std::time::Duration::from_secs(10))
 		.send()
 		.await
-		.map_err(|_| Error::External("OIDC key set unavailable".into()))?;
+		.map_err(|_| {
+			Error::upstream(
+				Service::Oidc,
+				"reach OpenID Connect provider",
+				"OIDC key set unavailable",
+			)
+		})?;
 	if !response.status().is_success() {
-		return Err(Error::External("OIDC key set unavailable".into()));
+		return Err(Error::upstream(
+			Service::Oidc,
+			"reach OpenID Connect provider",
+			"OIDC key set unavailable",
+		));
 	}
 	let mut response = response;
 	let mut body = Vec::new();
-	while let Some(chunk) = response
-		.chunk()
-		.await
-		.map_err(|_| Error::External("OIDC key set unavailable".into()))?
-	{
+	while let Some(chunk) = response.chunk().await.map_err(|_| {
+		Error::upstream(
+			Service::Oidc,
+			"reach OpenID Connect provider",
+			"OIDC key set unavailable",
+		)
+	})? {
 		if body.len() + chunk.len() > 1_048_576 {
-			return Err(Error::External("OIDC key set unavailable".into()));
+			return Err(Error::upstream(
+				Service::Oidc,
+				"reach OpenID Connect provider",
+				"OIDC key set unavailable",
+			));
 		}
 		body.extend_from_slice(&chunk);
 	}
-	let keys: JwkSet = serde_json::from_slice(&body)
-		.map_err(|_| Error::External("OIDC key set unavailable".into()))?;
+	let keys: JwkSet = serde_json::from_slice(&body).map_err(|_| {
+		Error::upstream(
+			Service::Oidc,
+			"reach OpenID Connect provider",
+			"OIDC key set unavailable",
+		)
+	})?;
 	let result = decoding_key(&keys, kid);
 	entries.insert(issuer.to_owned(), (Instant::now(), keys));
 	result

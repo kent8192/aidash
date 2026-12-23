@@ -123,18 +123,25 @@ async fn deletion_removes_administrator_data_access_but_keeps_restore_available(
 	// A protected read waits for the same policy lock that deletion owns.
 	{
 		let mut policy_lock = d.federation.store.pool.begin(&scope).await.unwrap();
-		let lock = reinhardt::query::Query::select()
-			.column(reinhardt::query::Alias::new("tenant"))
-			.from(reinhardt::query::Alias::new("authorization_bundles"))
-			.and_where(
-				reinhardt::query::Expr::col("tenant").eq(reinhardt::query::Expr::value(&tenant)),
-			)
-			.lock(reinhardt::query::LockType::Update)
-			.to_string(reinhardt::query::PostgresQueryBuilder);
-		let _: String = aidash_server::database::native::query_scalar(&lock)
-			.scalar_one(&mut *policy_lock)
-			.await
-			.unwrap();
+		let _: String = aidash_server::database::lock_order::scalar_one(
+			policy_lock.as_mut(),
+			aidash_server::database::lock_order::LockResource::AuthorizationBundles,
+			vec![aidash_server::database::lock_order::LockKey::Text(
+				tenant.clone(),
+			)],
+			aidash_server::database::lock_order::LockMode::Update,
+			None,
+			reinhardt::query::Query::select()
+				.column(reinhardt::query::Alias::new("tenant"))
+				.from(reinhardt::query::Alias::new("authorization_bundles"))
+				.and_where(
+					reinhardt::query::Expr::col("tenant")
+						.eq(reinhardt::query::Expr::value(&tenant)),
+				)
+				.to_owned(),
+		)
+		.await
+		.unwrap();
 		let read = d.as_person(&alice, "GET", &path, Some(&context), Value::Null);
 		tokio::pin!(read);
 		assert!(
@@ -356,13 +363,13 @@ async fn a_deleted_tenant_refuses_everyone_until_its_administrator_restores_it(
 		.await;
 	assert_eq!(status, 201, "{bearer_invitation}");
 	let bearer_id = Uuid::parse_str(bearer_invitation["id"].as_str().unwrap()).unwrap();
-	let tag: Option<Vec<u8>> =
-		sqlx::query_scalar("SELECT issued_by_token_hash FROM tenant_invitations WHERE id = $1")
+	let issuer: Option<Uuid> =
+		sqlx::query_scalar("SELECT issued_by_identity FROM tenant_invitations WHERE id = $1")
 			.bind(bearer_id)
 			.fetch_one(d.federation.store.pool.fixture_driver())
 			.await
 			.unwrap();
-	assert!(tag.is_some());
+	assert_eq!(issuer, Some(d.host_token().await.identity_id));
 
 	let (status, snapshot) = d
 		.as_deployment_administrator("GET", &format!("/api/authorization/{tenant}"), Value::Null)
@@ -384,13 +391,13 @@ async fn a_deleted_tenant_refuses_everyone_until_its_administrator_restores_it(
 	assert_eq!(status, 400, "{body}");
 	let (status, deletion) = d.delete(&alice, &context, &tenant).await;
 	assert_eq!(status, 200, "{deletion}");
-	let tag: Option<Vec<u8>> =
-		sqlx::query_scalar("SELECT issued_by_token_hash FROM tenant_invitations WHERE id = $1")
+	let revoked: bool =
+		sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM tenant_invitations WHERE id = $1")
 			.bind(bearer_id)
 			.fetch_one(d.federation.store.pool.fixture_driver())
 			.await
 			.unwrap();
-	assert!(tag.is_none());
+	assert!(revoked);
 	// Startup reconciliation must leave a deleted Tenant's authority frozen
 	// and must not prevent a later restore.
 	d.federation.registry.seed_system().await.unwrap();
@@ -468,8 +475,15 @@ async fn a_deleted_tenant_refuses_everyone_until_its_administrator_restores_it(
 	assert_eq!(status, 403, "{body}");
 	assert_eq!(d.deletions(&tenant, "restored_at IS NULL").await, 1);
 
+	let allows = format!(
+		"SELECT count(*) FROM authorization_decisions WHERE tenant = '{tenant}' AND action = '{}' AND (decision->>'allowed')::boolean",
+		aidash_domain::identity::tenancy::TENANT_DELETE
+	);
+	let before = d.count(&allows).await;
 	let (status, body) = d.restore(&alice, &context, &tenant).await;
 	assert_eq!(status, 200, "{body}");
+	// The check before the external retirement leaves no decision of its own.
+	assert_eq!(d.count(&allows).await, before + 1);
 	assert_eq!(
 		d.deletions(&tenant, "restored_by_kind = 'tenant_administrator'")
 			.await,
@@ -577,12 +591,22 @@ async fn only_a_deployment_administrator_restores_a_tenant_one_deleted(
 	let d = Deployment::new(runtime, open_rules()).await;
 	let alice = d.person("alice").await;
 	let (tenant, context) = d.tenant_of(&alice, "Team").await;
+	let operator = d.person("tenant-deletion-operator").await;
+	let issued = d.issue_host_token(&operator).await;
+	let path = format!("/api/tenants/{tenant}/deletion");
+	let input = json!({"confirmation": tenant});
 	let (status, body) = d
-		.as_deployment_administrator(
+		.as_person(
+			&operator,
 			"POST",
-			&format!("/api/tenants/{tenant}/deletion"),
-			json!({"confirmation":tenant}),
+			&path,
+			Some("deployment_administrator"),
+			input.clone(),
 		)
+		.await;
+	assert_eq!(status, 403, "{body}");
+	let (status, body, _) = d
+		.send("POST", &path, None, None, Some(&issued.token), input)
 		.await;
 	assert_eq!(status, 200, "{body}");
 	assert_eq!(body["deleted_by_kind"], "deployment_administrator");
@@ -794,42 +818,79 @@ async fn deletion_stops_the_tenants_runs_and_a_restore_cancels_them(
 			"POST",
 			"/api/threads",
 			Some(&context),
-			json!({"title":"Work"}),
+			json!({"title":"Work","request":"keep working","target_kind":"node","target":{"id":common::default_node(&d.federation.store, &tenant).await.node,"version":"1"}}),
 		)
 		.await;
 	assert_eq!(status, 200, "{thread}");
-	let thread: Uuid = thread["id"].as_str().unwrap().parse().unwrap();
-	let (status, task) = d
-		.as_person(
-			&alice,
-			"POST",
-			&format!("/api/threads/{thread}/tasks"),
-			Some(&context),
-			json!({"title":"work","description":"keep working"}),
-		)
-		.await;
-	assert_eq!(status, 200, "{task}");
-	let task: Uuid = task["id"].as_str().unwrap().parse().unwrap();
+	let task: Uuid = serde_json::from_value(thread["task"]["id"].clone()).unwrap();
+	let thread: Uuid = serde_json::from_value(thread["id"].clone()).unwrap();
 	// A Run of the Tenant as a worker would hold it, recorded directly.
 	let pool = d.federation.store.pool.fixture_driver();
 	let run = Uuid::new_v4();
-	let mut tx = pool.begin().await.unwrap();
-	sqlx::query("SELECT set_config('aidash.input_ledger_worker', 'true', true)")
-		.execute(&mut *tx)
+	let mut tx = d
+		.federation
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
-	sqlx::query(
-		"INSERT INTO task_executions (id, task_id, thread_id, home_node, node, agent_id, agent_version, phase, control, context, pending, tenant) \
-		 VALUES ($1, $2, $3, $4 || '/' || (SELECT node FROM threads WHERE id = $3), (SELECT node FROM threads WHERE id = $3), 'agent', '1.0.0', 'THINKING', 'ACTIVE', '{}'::jsonb, '{}'::jsonb, (SELECT tenant FROM threads WHERE id = $3))",
+	aidash_server::database::native::query(
+		"SELECT set_config('aidash.input_ledger_worker', 'true', true)",
 	)
-	.bind(run)
-	.bind(task)
-	.bind(thread)
-	.bind(d.federation.config.deployment.as_str())
-	.execute(&mut *tx)
+	.execute(tx.as_mut())
 	.await
 	.unwrap();
-	sqlx::query(
+	aidash_server::database::lock_order::execute_insert_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"task_id",
+						"thread_id",
+						"home_node",
+						"node",
+						"agent_id",
+						"agent_version",
+						"phase",
+						"control",
+						"context",
+						"pending",
+						"tenant",
+					]
+					.map(Alias::new),
+				)
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(run))
+						.expr(Expr::value(task))
+						.expr(Expr::value(thread))
+						.expr(Expr::cust_with_values(
+							"? || '/' || node",
+							[Expr::value(d.federation.config.deployment.as_str())],
+						))
+						.column(Alias::new("node"))
+						.expr(Expr::value("agent"))
+						.expr(Expr::value("1.0.0"))
+						.expr(Expr::value("THINKING"))
+						.expr(Expr::value("ACTIVE"))
+						.expr(Expr::cust("'{}'::jsonb"))
+						.expr(Expr::cust("'{}'::jsonb"))
+						.column(Alias::new("tenant"))
+						.from(Alias::new("threads"))
+						.and_where(Expr::col("id").eq(Expr::value(thread)))
+						.to_owned(),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	aidash_server::database::native::query(
 		"INSERT INTO authorization_execution (run_id, task_id, thread_id, tenant, credential_id, root_subject, subject_chain) \
 		 SELECT $1, $2, $3, $4, credential_id, subject, ARRAY[subject, 'agent'] FROM dashboard_mappings WHERE tenant = $4",
 	)
@@ -837,11 +898,11 @@ async fn deletion_stops_the_tenants_runs_and_a_restore_cancels_them(
 	.bind(task)
 	.bind(thread)
 	.bind(&tenant)
-	.execute(&mut *tx)
+	.execute(tx.as_mut())
 	.await
 	.unwrap();
 	let question = Uuid::new_v4();
-	sqlx::query(
+	aidash_server::database::native::query(
 		"INSERT INTO human_requests (id, tenant, thread_id, run_id, kind, prompt, request_key) \
 		 VALUES ($1, $2, $3, $4, 'QUESTION', 'Continue?', 'pending-question')",
 	)
@@ -849,7 +910,7 @@ async fn deletion_stops_the_tenants_runs_and_a_restore_cancels_them(
 	.bind(&tenant)
 	.bind(thread)
 	.bind(run)
-	.execute(&mut *tx)
+	.execute(tx.as_mut())
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
@@ -870,18 +931,23 @@ async fn deletion_stops_the_tenants_runs_and_a_restore_cancels_them(
 		),
 	] {
 		if table == "tasks" {
-			let query = Query::update()
-				.table(Alias::new("tasks"))
-				.value(Alias::new("status"), "FAILED")
-				.and_where(Expr::col("id").eq(Expr::value(task)))
-				.to_string(PostgresQueryBuilder);
 			d.federation
 				.store
 				.pool
 				.atomic(&scope, async |tx| {
-					aidash_server::database::native::query(&query)
-						.execute(tx)
-						.await?;
+					aidash_server::database::lock_order::execute_update_for_mode(
+						tx,
+						aidash_server::database::lock_order::LockResource::Tasks,
+						vec![aidash_server::database::lock_order::LockKey::Uuid(task)],
+						aidash_server::database::lock_order::LockMode::Update,
+						true,
+						|update| {
+							update
+								.value(Alias::new("status"), "FAILED")
+								.and_where(Expr::col("id").eq(Expr::value(task)));
+						},
+					)
+					.await?;
 					Ok(())
 				})
 				.await
@@ -896,16 +962,22 @@ async fn deletion_stops_the_tenants_runs_and_a_restore_cancels_them(
 		.scalar_one(&mut *row_lock)
 		.await
 		.unwrap();
-		let query = Query::select()
-			.column(Alias::new("id"))
-			.from(Alias::new(table))
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder);
-		let _: Uuid = aidash_server::database::native::query_scalar(&query)
-			.scalar_one(&mut *row_lock)
-			.await
-			.unwrap();
+		let resource = aidash_server::database::lock_order::LockResource::from_table(table)
+			.expect("core table");
+		let _: Uuid = aidash_server::database::lock_order::scalar_one(
+			row_lock.as_mut(),
+			resource,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(id)],
+			aidash_server::database::lock_order::LockMode::Update,
+			None,
+			Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new(table))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.to_owned(),
+		)
+		.await
+		.unwrap();
 		// Safety Stop is a Deployment administration route; abandoning a Task is
 		// the Tenant member's act (#484).
 		let operation = async {
@@ -924,17 +996,23 @@ async fn deletion_stops_the_tenants_runs_and_a_restore_cancels_them(
 		}
 		let mut deletion_fence = d.federation.store.pool.begin(&scope).await.unwrap();
 		{
-			let query = Query::select()
-				.column(Alias::new("tenant"))
-				.from(Alias::new("authorization_bundles"))
-				.and_where(Expr::col("tenant").eq(Expr::value(&tenant)))
-				.lock(LockType::Update)
-				.to_string(PostgresQueryBuilder);
 			let acquire = async {
-				aidash_server::database::native::query_scalar::<String>(&query)
-					.scalar_one(&mut *deletion_fence)
-					.await
-					.unwrap()
+				aidash_server::database::lock_order::scalar_one::<String>(
+					deletion_fence.as_mut(),
+					aidash_server::database::lock_order::LockResource::AuthorizationBundles,
+					vec![aidash_server::database::lock_order::LockKey::Text(
+						tenant.clone(),
+					)],
+					aidash_server::database::lock_order::LockMode::Update,
+					None,
+					Query::select()
+						.column(Alias::new("tenant"))
+						.from(Alias::new("authorization_bundles"))
+						.and_where(Expr::col("tenant").eq(Expr::value(&tenant)))
+						.to_owned(),
+				)
+				.await
+				.unwrap()
 			};
 			tokio::pin!(acquire);
 			assert!(
@@ -952,7 +1030,7 @@ async fn deletion_stops_the_tenants_runs_and_a_restore_cancels_them(
 	}
 	let state = || async {
 		sqlx::query_as::<_, (String, Option<String>)>(
-			"SELECT control, error FROM task_executions WHERE id = $1",
+			"SELECT control, causes->'current_wait'->>'detail' FROM task_executions WHERE id = $1",
 		)
 		.bind(run)
 		.fetch_one(pool)
@@ -960,8 +1038,28 @@ async fn deletion_stops_the_tenants_runs_and_a_restore_cancels_them(
 		.unwrap()
 	};
 
+	let interventions = || async {
+		sqlx::query_as::<_, (String, String)>(
+			"SELECT state, kind FROM run_interventions WHERE run_id = $1 ORDER BY generation",
+		)
+		.bind(run)
+		.fetch_all(pool)
+		.await
+		.unwrap()
+	};
+	let before = interventions().await;
+	assert_eq!(before, vec![("open".into(), "safety_stop".into())]);
 	let (status, body) = d.delete(&alice, &context, &tenant).await;
 	assert_eq!(status, 200, "{body}");
+	assert_eq!(interventions().await, before);
+	let marker: Uuid = sqlx::query_scalar(
+		"SELECT (pending->>'tenant_deletion')::uuid FROM task_executions WHERE id = $1",
+	)
+	.bind(run)
+	.fetch_one(pool)
+	.await
+	.unwrap();
+	assert!(!marker.is_nil());
 	// Paused, so no worker reclaims a Run whose authority is now refused.
 	assert_eq!(
 		state().await,
@@ -969,6 +1067,10 @@ async fn deletion_stops_the_tenants_runs_and_a_restore_cancels_them(
 	);
 	let (status, body) = d.restore(&alice, &context, &tenant).await;
 	assert_eq!(status, 200, "{body}");
+	assert_eq!(
+		interventions().await,
+		vec![("resolved".into(), "safety_stop".into())]
+	);
 	// Restoring brings the data back, never the work.
 	assert_eq!(
 		state().await,
@@ -986,6 +1088,186 @@ async fn deletion_stops_the_tenants_runs_and_a_restore_cancels_them(
 			Some(json!({"answered":false,"reason":"run_ended"})),
 			Some("system".into())
 		),
+	);
+	d.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn deletion_records_marker_and_restore_resolves_interventions(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let d = Deployment::new(runtime, open_rules()).await;
+	let alice = d.person("alice").await;
+	let (tenant, context) = d.tenant_of(&alice, "Team").await;
+	let (status, thread) = d
+		.as_person(
+			&alice,
+			"POST",
+			"/api/threads",
+			Some(&context),
+			json!({"title":"Work","request":"keep working","target_kind":"node","target":{"id":common::default_node(&d.federation.store, &tenant).await.node,"version":"1"}}),
+		)
+		.await;
+	assert_eq!(status, 200, "{thread}");
+	let task: Uuid = serde_json::from_value(thread["task"]["id"].clone()).unwrap();
+	let thread: Uuid = serde_json::from_value(thread["id"].clone()).unwrap();
+	let pool = d.federation.store.pool.fixture_driver();
+	let run = Uuid::new_v4();
+	let node: String = sqlx::query_scalar("SELECT node FROM threads WHERE id = $1")
+		.bind(thread)
+		.fetch_one(pool)
+		.await
+		.unwrap();
+	let mut tx = d
+		.federation
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	aidash_server::database::native::query(
+		"SELECT set_config('aidash.input_ledger_worker', 'true', true)",
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	aidash_server::database::lock_order::execute_fresh_row(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		aidash_server::database::lock_order::LockKey::Uuid(run),
+		None,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"task_id",
+						"thread_id",
+						"home_node",
+						"node",
+						"agent_id",
+						"agent_version",
+						"phase",
+						"control",
+						"context",
+						"pending",
+						"tenant",
+					]
+					.map(reinhardt::query::Alias::new),
+				)
+				.values_panic([
+					reinhardt::query::Expr::value(run),
+					reinhardt::query::Expr::value(task),
+					reinhardt::query::Expr::value(thread),
+					reinhardt::query::Expr::value(format!(
+						"{}/{node}",
+						d.federation.config.deployment.as_str()
+					)),
+					reinhardt::query::Expr::value(node.as_str()),
+					reinhardt::query::Expr::value("agent"),
+					reinhardt::query::Expr::value("1.0.0"),
+					reinhardt::query::Expr::value("THINKING"),
+					reinhardt::query::Expr::value("ACTIVE"),
+					reinhardt::query::Expr::value(json!({})),
+					reinhardt::query::Expr::value(json!({})),
+					reinhardt::query::Expr::value(tenant.as_str()),
+				]);
+		},
+	)
+	.await
+	.unwrap();
+	aidash_server::database::native::query(
+		"INSERT INTO authorization_execution (run_id, task_id, thread_id, tenant, credential_id, root_subject, subject_chain) \
+		 SELECT $1, $2, $3, $4, credential_id, subject, ARRAY[subject, 'agent'] FROM dashboard_mappings WHERE tenant = $4",
+	)
+	.bind(run)
+	.bind(task)
+	.bind(thread)
+	.bind(&tenant)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	let (status, body) = d
+		.as_deployment_administrator_keyed(
+			&format!("/api/executions/{run}/management"),
+			Uuid::new_v4(),
+			json!({"tenant":tenant,"action":"pause","expected_control_revision":0,"reason":"Safety Stop"}),
+		)
+		.await;
+	assert_eq!(status, 200, "{body}");
+	let interventions = || async {
+		sqlx::query_as::<_, (String, String)>(
+			"SELECT state, kind FROM run_interventions WHERE run_id = $1 ORDER BY generation",
+		)
+		.bind(run)
+		.fetch_all(pool)
+		.await
+		.unwrap()
+	};
+	assert_eq!(
+		interventions().await,
+		vec![("open".into(), "safety_stop".into())]
+	);
+	let (status, body) = d.delete(&alice, &context, &tenant).await;
+	assert_eq!(status, 200, "{body}");
+	assert_eq!(
+		interventions().await,
+		vec![("open".into(), "safety_stop".into())]
+	);
+	let marker: Uuid = sqlx::query_scalar(
+		"SELECT (pending->>'tenant_deletion')::uuid FROM task_executions WHERE id = $1",
+	)
+	.bind(run)
+	.fetch_one(pool)
+	.await
+	.unwrap();
+	assert!(!marker.is_nil());
+	// Change diagnostic text to confirm restore depends on the typed marker, not RunCauses.
+	{
+		let mut tx = d
+			.federation
+			.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(run)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value_expr(
+						reinhardt::query::Alias::new("causes"),
+						reinhardt::query::Expr::cust(
+							r#"jsonb_set(causes, '{current_wait,detail}', '"unrelated"'::jsonb, true)"#,
+						),
+					)
+					.and_where(
+						reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
+							.eq(reinhardt::query::Expr::value(run)),
+					);
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+	let (status, body) = d.restore(&alice, &context, &tenant).await;
+	assert_eq!(status, 200, "{body}");
+	let control: String = sqlx::query_scalar("SELECT control FROM task_executions WHERE id = $1")
+		.bind(run)
+		.fetch_one(pool)
+		.await
+		.unwrap();
+	assert_eq!(control, "CANCELLED");
+	assert_eq!(
+		interventions().await,
+		vec![("resolved".into(), "safety_stop".into())]
 	);
 	d.finish().await;
 }
@@ -1190,7 +1472,7 @@ async fn a_schedule_runs_on_the_registrants_mapping_and_outlives_the_token_it_wa
 			None,
 			None,
 			Some(&token),
-			json!({"title":"Reports"}),
+			json!({"title":"Reports","request":"Prepare reports","target_kind":"node","target":{"id":common::default_node(&d.federation.store, &tenant).await.node,"version":"1"}}),
 		)
 		.await;
 	assert_eq!(status, 200, "{thread}");

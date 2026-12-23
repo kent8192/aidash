@@ -68,9 +68,8 @@ fn run() -> RunMetadata {
 		ledger_worker_ready: true,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: None,
-		lease_until: None,
 		updated_at: chrono::Utc::now(),
 	}
 }
@@ -131,7 +130,7 @@ impl Definitions for Scope {
 	) -> Result<Value> {
 		self.trace.lock().unwrap().push("documents".into());
 		if self.document_error {
-			Err(Error::External("private contents unavailable".into()))
+			Err(Error::Internal("private contents unavailable".into()))
 		} else {
 			Ok(json!(
 				sources
@@ -200,7 +199,7 @@ async fn failed_private_read_precedes_capability_profile_resolution(
 ) {
 	scope.document_error = true;
 	match request(&scope, &run).await {
-		Err(Error::External(message)) => assert_eq!(message, "private contents unavailable"),
+		Err(Error::Internal(message)) => assert_eq!(message, "private contents unavailable"),
 		other => panic!("unexpected private read outcome: {other:?}"),
 	}
 	assert_eq!(*scope.trace.lock().unwrap(), ["snapshot", "documents"]);

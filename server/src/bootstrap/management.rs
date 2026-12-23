@@ -40,6 +40,45 @@ impl CapabilityProvider for ProjectProvider {
 	}
 }
 
+/// Returns the explicit stack size for debug builds when `RUST_MIN_STACK` is unset.
+#[cfg(not(target_arch = "wasm32"))]
+fn debug_stack_size(
+	debug_assertions: bool,
+	rust_min_stack: Option<&std::ffi::OsStr>,
+) -> Option<usize> {
+	if debug_assertions && rust_min_stack.is_none() {
+		Some(DEBUG_WORKER_STACK_BYTES)
+	} else {
+		None
+	}
+}
+
+/// Runs `body` on a dedicated OS thread with `stack_size` bytes when requested
+/// (or inheriting `RUST_MIN_STACK` when `stack_size` is `None`), avoiding the
+/// platform's fixed OS main-thread stack limit (e.g. 8 MiB on macOS) in debug
+/// builds (#2126).
+#[cfg(not(target_arch = "wasm32"))]
+fn run_with_debug_stack<F>(use_dedicated_thread: bool, stack_size: Option<usize>, body: F)
+where
+	F: FnOnce() + Send + 'static,
+{
+	if !use_dedicated_thread {
+		body();
+		return;
+	}
+	let mut builder = std::thread::Builder::new().name("aidash-main".to_owned());
+	if let Some(bytes) = stack_size {
+		builder = builder.stack_size(bytes);
+	}
+	let result = builder
+		.spawn(body)
+		.expect("the management main thread starts")
+		.join();
+	if let Err(payload) = result {
+		std::panic::resume_unwind(payload);
+	}
+}
+
 /// The whole entry point of an `aidash` or `manage` binary of `build`.
 /// `compatibility` makes a run without arguments serve, as `aidash` does.
 #[cfg(not(target_arch = "wasm32"))]
@@ -60,20 +99,36 @@ pub fn main(build: &'static Build, compatibility: bool) {
 			eprintln!("Warning: the open file limit could not be raised: {error}");
 		}
 	}
-	let mut runtime = tokio::runtime::Builder::new_multi_thread();
-	runtime.enable_all();
 	// An explicit RUST_MIN_STACK still decides, as it does for every other
-	// thread; release builds keep Tokio's default.
-	if cfg!(debug_assertions) && std::env::var_os("RUST_MIN_STACK").is_none() {
-		runtime.thread_stack_size(DEBUG_WORKER_STACK_BYTES);
-	}
-	runtime
-		.build()
-		.expect("the Tokio runtime starts")
-		.block_on(async {
-			reinhardt::commands::shell_runtime_hook();
-			run(compatibility).await;
-		});
+	// thread; release builds keep Tokio's default. In debug builds, polling
+	// `run(compatibility)` on a dedicated thread ensures the configured stack
+	// size applies to the startup future as well as Tokio workers (#2126).
+	let stack_size = debug_stack_size(
+		cfg!(debug_assertions),
+		std::env::var_os("RUST_MIN_STACK").as_deref(),
+	);
+	run_with_debug_stack(cfg!(debug_assertions), stack_size, move || {
+		let mut runtime = tokio::runtime::Builder::new_multi_thread();
+		runtime.enable_all();
+		if let Some(bytes) = stack_size {
+			runtime.thread_stack_size(bytes);
+		}
+		runtime
+			.build()
+			.expect("the Tokio runtime starts")
+			.block_on(async {
+				reinhardt::commands::shell_runtime_hook();
+				run(compatibility).await;
+			});
+	});
+	// Flush the spans, logs and metrics still queued for OTLP export (#1428).
+	crate::telemetry::shutdown();
+}
+
+/// Exit after flushing queued telemetry (#1428).
+fn exit(code: i32) -> ! {
+	crate::telemetry::shutdown();
+	process::exit(code)
 }
 
 async fn run(compatibility: bool) {
@@ -88,7 +143,7 @@ async fn run(compatibility: bool) {
 	if let Some(result) = crate::bootstrap::migrations::manage(&provider).await {
 		if let Err(error) = result {
 			eprintln!("Error: {error}");
-			process::exit(command_error_exit_code(&error));
+			exit(command_error_exit_code(&error));
 		}
 		return;
 	}
@@ -111,11 +166,11 @@ async fn run(compatibility: bool) {
 		};
 		if let Err(error) = result {
 			eprintln!("Error: {error}");
-			process::exit(command_error_exit_code(&error));
+			exit(command_error_exit_code(&error));
 		}
 		if let Err(error) = crate::config::startup::shutdown().await {
 			eprintln!("Error: {error}");
-			process::exit(1);
+			exit(1);
 		}
 		return;
 	}
@@ -142,11 +197,70 @@ async fn run(compatibility: bool) {
 	let drained = crate::config::startup::shutdown().await;
 	if let Err(error) = drained {
 		eprintln!("Error: {error}");
-		process::exit(1);
+		exit(1);
 	}
 	if let Err(e) = result {
 		let exit_code = command_error_exit_code(e.as_ref());
 		eprintln!("Error: {}", e);
-		process::exit(exit_code);
+		exit(exit_code);
+	}
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+	use super::*;
+	use std::ffi::OsStr;
+
+	#[inline(never)]
+	fn touch_stack_frames(remaining: usize, seed: u8) -> u8 {
+		let mut buf = [seed; 64 * 1024];
+		std::hint::black_box(&mut buf);
+		if remaining == 0 {
+			buf[0]
+		} else {
+			touch_stack_frames(remaining - 1, buf[0].wrapping_add(1))
+		}
+	}
+
+	#[test]
+	fn debug_stack_size_applies_only_to_debug_without_rust_min_stack() {
+		assert_eq!(debug_stack_size(true, None), Some(DEBUG_WORKER_STACK_BYTES));
+		assert_eq!(debug_stack_size(true, Some(OsStr::new("33554432"))), None);
+		assert_eq!(debug_stack_size(false, None), None);
+		assert_eq!(debug_stack_size(false, Some(OsStr::new("33554432"))), None);
+	}
+
+	#[test]
+	fn run_with_debug_stack_exceeds_default_8mib_main_thread_stack() {
+		let result = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+		let out = std::sync::Arc::clone(&result);
+		run_with_debug_stack(true, Some(DEBUG_WORKER_STACK_BYTES), move || {
+			// 160 * 64 KiB = 10 MiB (> 8 MiB macOS default main-thread stack).
+			let value = touch_stack_frames(160, 7);
+			out.store(value, std::sync::atomic::Ordering::SeqCst);
+		});
+		assert_eq!(
+			result.load(std::sync::atomic::Ordering::SeqCst),
+			7u8.wrapping_add(160)
+		);
+	}
+
+	#[test]
+	fn run_with_debug_stack_uses_current_thread_when_disabled() {
+		let caller = std::thread::current().id();
+		let ran_on = std::sync::Arc::new(std::sync::Mutex::new(None));
+		let out = std::sync::Arc::clone(&ran_on);
+		run_with_debug_stack(false, None, move || {
+			*out.lock().unwrap() = Some(std::thread::current().id());
+		});
+		assert_eq!(*ran_on.lock().unwrap(), Some(caller));
+	}
+
+	#[test]
+	#[should_panic(expected = "boom")]
+	fn run_with_debug_stack_propagates_panics() {
+		run_with_debug_stack(true, Some(DEBUG_WORKER_STACK_BYTES), || {
+			panic!("boom");
+		});
 	}
 }

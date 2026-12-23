@@ -5,10 +5,13 @@ use crate::{
 	registry::{EntityRef, Entry, Search},
 	store::Store,
 };
+use aidash_application::OutsideTx;
 
 impl Authorization {
+	#[allow(clippy::too_many_arguments)]
 	pub async fn set_catalog(
 		&self,
+		outside: &mut OutsideTx,
 		tenant: &str,
 		node: &aidash_domain::nodes::NodeName,
 		entry: &EntityRef,
@@ -17,62 +20,66 @@ impl Authorization {
 		actor: &str,
 	) -> Result<Binding> {
 		aidash_domain::identity::catalog::validate_revision(expected_revision)?;
-		let mut tx = self
-			.pool
-			.begin(&aidash_application::tenancy::TenancyScope::tenant(tenant)?)
-			.await?;
-		let model =
-			crate::apps::identity::repositories::catalog_approvals::definition(&mut tx, entry)
-				.await?
-				.kind == "model";
-		if model {
-			crate::apps::identity::repositories::nodes::lock_tenant(&mut *tx, tenant).await?;
-		}
-		let binding = aidash_application::authorization::catalog::set_catalog(
-			&mut crate::bootstrap::catalog_administrator_scope(
-				&mut tx,
-				aidash_domain::identity::Principal::DeploymentAdministrator,
-			),
-			tenant,
-			node,
-			entry,
-			expected_revision,
-			enabled,
-			actor,
-		)
-		.await?;
-		if model {
-			use crate::apps::identity::repositories::{catalog_mutation, nodes};
-			use aidash_domain::identity::catalog::ApprovalScope;
-			catalog_mutation::set_scope(&mut tx, &binding, ApprovalScope::Deployment).await?;
-			for target in nodes::list_live(&mut *tx, tenant).await? {
-				if target.name == *node {
-					continue;
+		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
+		self.pool
+			.scoped_with(outside, &scope, async |tx| {
+				// Follow ADR 0256 order: AuthorizationBundles (140) -> AdvisoryNodeCreation (150) -> Registry (1300).
+				// Check the immutable `kind` without taking a Registry lock before deciding whether to lock Nodes.
+				Authorization::load(tx, tenant).await?;
+
+				let model =
+					crate::apps::identity::repositories::catalog_approvals::is_model(tx, entry)
+						.await?;
+				if model {
+					crate::apps::identity::repositories::nodes::lock_tenant(&mut **tx, tenant)
+						.await?;
 				}
-				let row = catalog_row(&mut *tx, tenant, &target.name, entry).await?;
-				let revision = row.as_ref().map_or(0, |r| r.revision);
-				if row.is_none() && !enabled {
-					continue;
-				}
-				// An administrator's unrestricted write never drops an existing restriction.
-				let other = aidash_application::authorization::catalog::set_catalog(
+				let binding = aidash_application::authorization::catalog::set_catalog(
 					&mut crate::bootstrap::catalog_administrator_scope(
-						&mut tx,
+						tx,
 						aidash_domain::identity::Principal::DeploymentAdministrator,
 					),
 					tenant,
-					&target.name,
+					node,
 					entry,
-					revision,
+					expected_revision,
 					enabled,
 					actor,
 				)
 				.await?;
-				catalog_mutation::set_scope(&mut tx, &other, ApprovalScope::Deployment).await?;
-			}
-		}
-		tx.commit().await?;
-		Ok(binding)
+				if model {
+					use crate::apps::identity::repositories::{catalog_mutation, nodes};
+					use aidash_domain::identity::catalog::ApprovalScope;
+					catalog_mutation::set_scope(tx, &binding, ApprovalScope::Deployment).await?;
+					for target in nodes::list_live(&mut **tx, tenant).await? {
+						if target.name == *node {
+							continue;
+						}
+						let row = catalog_row(&mut **tx, tenant, &target.name, entry).await?;
+						let revision = row.as_ref().map_or(0, |r| r.revision);
+						if row.is_none() && !enabled {
+							continue;
+						}
+						// An administrator's unrestricted write never drops an existing restriction.
+						let other = aidash_application::authorization::catalog::set_catalog(
+							&mut crate::bootstrap::catalog_administrator_scope(
+								tx,
+								aidash_domain::identity::Principal::DeploymentAdministrator,
+							),
+							tenant,
+							&target.name,
+							entry,
+							revision,
+							enabled,
+							actor,
+						)
+						.await?;
+						catalog_mutation::set_scope(tx, &other, ApprovalScope::Deployment).await?;
+					}
+				}
+				Ok(binding)
+			})
+			.await
 	}
 
 	pub async fn catalog(
@@ -97,6 +104,34 @@ pub(crate) async fn entry(
 	)
 	.await
 	.map_err(Into::into)
+}
+
+pub(crate) async fn resolve(
+	access: &mut Access,
+	reference: &EntityRef,
+	kind: &str,
+	action: &str,
+) -> Result<Entry> {
+	aidash_application::authorization::catalog::resolve(
+		&mut crate::bootstrap::catalog_scope(access),
+		reference,
+		kind,
+		action,
+	)
+	.await
+	.map_err(Into::into)
+}
+
+/// Pin a Task Model selector before its Task or Run is stored.
+pub(crate) async fn pin_task_model(
+	access: &mut Access,
+	selection: &mut aidash_domain::TaskModel,
+) -> Result<()> {
+	if selection.model.is_latest() {
+		let entry = resolve(access, &selection.model, "model", "registry.read").await?;
+		selection.model = EntityRef::from(&entry);
+	}
+	Ok(())
 }
 
 /// [`entry`] for a definition of an executing agent's Binding closure that
@@ -146,15 +181,20 @@ async fn read_definition(access: &mut Access, reference: &EntityRef) -> Result<E
 	)? {
 		return Ok(entry);
 	}
-	if let Some(entry) = access.state_definition(reference) {
-		return entry;
-	}
-	crate::apps::registry::models::Definition::read_in(
-		&mut **access.tx,
-		&reference.id,
-		&reference.version,
+	let stored = if let Some(entry) = access.state_definition(reference) {
+		entry?
+	} else {
+		crate::apps::registry::models::Definition::read_in(
+			&mut **access.tx,
+			&reference.id,
+			&reference.version,
+		)
+		.await?
+	};
+	Ok(
+		crate::bootstrap::system_declaration(&access.node_id, &reference.id, &reference.version)?
+			.unwrap_or(stored),
 	)
-	.await
 }
 
 pub(crate) async fn metadata(access: &mut Access, reference: &EntityRef) -> Result<Entry> {
@@ -273,28 +313,32 @@ pub(crate) async fn list_in(access: &mut Access, search: &Search) -> Result<Vec<
 }
 
 pub async fn list(
+	outside: &mut OutsideTx,
 	store: &Store,
 	identity: &SubjectIdentity,
 	search: &Search,
 ) -> Result<Vec<Entry>> {
-	let mut access = Access::begin(store, identity).await?;
-	let result = list_in(&mut access, search).await;
-	access.finish(result).await
+	Access::scoped(outside, store, identity, async |access| {
+		list_in(access, search).await
+	})
+	.await
 }
 
 pub async fn get(
+	outside: &mut OutsideTx,
 	store: &Store,
 	identity: &SubjectIdentity,
 	reference: &EntityRef,
 ) -> Result<Entry> {
-	let mut access = Access::begin(store, identity).await?;
-	let result = aidash_application::authorization::catalog::get(
-		&mut crate::bootstrap::catalog_scope(&mut access),
-		reference,
-	)
+	Access::scoped(outside, store, identity, async |access| {
+		aidash_application::authorization::catalog::get(
+			&mut crate::bootstrap::catalog_scope(access),
+			reference,
+		)
+		.await
+		.map_err(Into::into)
+	})
 	.await
-	.map_err(Into::into);
-	access.finish(result).await
 }
 
 pub use crate::apps::identity::serializers::catalog::Binding;

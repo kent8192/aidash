@@ -10,7 +10,10 @@ use aidash_domain::{
 		operations::{FileScope, MountedFile as FileEntry},
 		sessions::Area,
 		skills::{
-			Pinned, SkillList, SkillLoad, SkillMetadata, SkillRead, content_digest, validate,
+			Pinned, PinnedSkillLoad, PublicSkillFileEntry, PublicSkillFileMetadata,
+			PublicSkillMetadata, SkillCorrection, SkillFileProvenance, SkillList, SkillListOutcome,
+			SkillLoadCall, SkillLoadOutcome, SkillMetadata, SkillRead, SkillReadOutcome,
+			content_digest, validate,
 		},
 	},
 	exposure::{DirectSkill, SkillOriginKind},
@@ -166,6 +169,39 @@ pub async fn pin(
 	scope.insert_skills(run, area.id, json!(pinned)).await?;
 	Ok(())
 }
+/// The resident name of a release Skill before the Agent loads its body.
+pub fn release_summary(entry: &aidash_domain::registry::Entry) -> String {
+	format!(
+		"{} — use skill_list and skill_load to read the instructions.",
+		entry
+			.name
+			.get("en")
+			.map(String::as_str)
+			.unwrap_or(&entry.id),
+	)
+}
+
+pub fn list_page(skills: &[PublicSkillMetadata], input: Value) -> Result<SkillListOutcome> {
+	let request: SkillList =
+		serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
+	let requested = request.limit.unwrap_or(16);
+	let start = request.cursor.unwrap_or(0);
+	let limit = requested.min(16);
+	if start > skills.len() || limit == 0 {
+		return Err(Error::Invalid(format!(
+			"INVALID_SKILL_PAGE: cursor must be between 0 and {} and limit must be positive. Try {{\"cursor\":0,\"limit\":16}}.",
+			skills.len()
+		)));
+	}
+	let end = (start + limit).min(skills.len());
+	Ok(SkillListOutcome {
+		skills: skills[start..end].to_vec(),
+		next_cursor: (end < skills.len()).then_some(end),
+		truncated: end < skills.len(),
+		input_correction: SkillCorrection::clamped("limit", requested, limit),
+	})
+}
+
 pub async fn invoke(
 	scope: &mut dyn SkillScope,
 	run: &RunMetadata,
@@ -186,29 +222,16 @@ pub async fn invoke(
 			}
 			Err(error) => return Err(error),
 		};
-		let p: SkillList =
-			serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
-		let requested = p.limit.unwrap_or(16);
-		let start = p.cursor.unwrap_or(0);
-		let limit = requested.min(16);
-		if start > pinned.len() || limit == 0 {
-			return Err(Error::Invalid(format!(
-				"INVALID_SKILL_PAGE: cursor must be between 0 and {} and limit must be positive. Try {{\"cursor\":0,\"limit\":16}}.",
-				pinned.len()
-			)));
-		}
-		let end = (start + limit).min(pinned.len());
-		let mut result = json!({"skills":pinned[start..end].iter().map(|p|&p.metadata).collect::<Vec<_>>(),"next_cursor":(end<pinned.len()).then_some(end),"truncated":end<pinned.len()});
-		if limit != requested {
-			result["input_correction"] =
-				json!({"field":"limit","requested":requested,"used":limit});
-		}
-		return Ok(result);
+		let skills: Vec<_> = pinned
+			.iter()
+			.map(|skill| PublicSkillMetadata::from(&skill.metadata))
+			.collect();
+		return Ok(json!(list_page(&skills, input)?));
 	}
 	let mut record = record?;
 	let mut pinned: Vec<Pinned> = serde_json::from_value(record.data.clone())?;
 	let (id, digest, path, offset, limit) = if name == "skill_load" {
-		let p: SkillLoad =
+		let p: SkillLoadCall =
 			serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
 		(
 			p.skill_id,
@@ -232,8 +255,8 @@ pub async fn invoke(
 		.iter_mut()
 		.find(|p| p.metadata.skill_id == id)
 		.ok_or_else(|| Error::NotFound("skill unavailable".into()))?;
-	if skill.metadata.digest != digest {
-		return Err(Error::Conflict("SKILL_CONTENT_CHANGED".into()));
+	if digest.is_some_and(|digest| digest != skill.metadata.digest) {
+		return Err(Error::Invalid("SKILL_CONTENT_CHANGED".into()));
 	}
 	aidash_domain::registry::rules::validate_path(&path)?;
 	let file = skill
@@ -243,9 +266,24 @@ pub async fn invoke(
 		.ok_or_else(|| Error::NotFound("skill file unavailable".into()))?;
 	let bytes = scope.read_skill_file(file).await?;
 	let Ok(text) = std::str::from_utf8(&bytes) else {
-		return Ok(
-			json!({"skill":skill.metadata,"metadata":file,"encoding":"binary","truncated":false}),
-		);
+		return Ok(json!(SkillReadOutcome::PinnedBinary {
+			skill: (&skill.metadata).into(),
+			encoding: "binary".into(),
+			truncated: false,
+			metadata: PublicSkillFileMetadata {
+				file_id: file.file_id,
+				path: file.path.clone(),
+				size: file.size,
+				media_type: file.media_type.clone(),
+				scope: file.scope,
+				provenance: SkillFileProvenance {
+					kind: "skill".into(),
+					skill_id: id,
+					origin: skill.metadata.origin.clone(),
+					encoding: file.provenance["encoding"].as_str().map(str::to_owned)
+				}
+			}
+		}));
 	};
 	let maximum = if name == "skill_load" {
 		65536
@@ -256,20 +294,38 @@ pub async fn invoke(
 	let requested = offset;
 	let offset = offset.min(text.chars().count());
 	let (content, next) = text_chunk(text, offset, limit, maximum)?;
-	let mut result = json!({"skill":skill.metadata,"path":path,"content":content,"digest":file.digest,"next_offset":next,"truncated":next.is_some(),"files":if name=="skill_load"{json!(skill.files.iter().map(|f|json!({"path":f.path,"digest":f.digest,"size":f.size})).collect::<Vec<_>>())}else{Value::Null}});
-	if offset != requested {
-		result["input_correction"] = json!({"field":"offset","requested":requested,"used":offset});
+	let metadata = PublicSkillMetadata::from(&skill.metadata);
+	if name != "skill_load" {
+		return Ok(json!(SkillReadOutcome::Text {
+			skill: metadata,
+			path,
+			content: content.into(),
+			next_offset: next,
+			truncated: next.is_some(),
+			files: (),
+			release: None,
+			input_correction: SkillCorrection::clamped("offset", requested, offset)
+		}));
 	}
+	let result = SkillLoadOutcome::Pinned(PinnedSkillLoad {
+		skill: metadata,
+		path,
+		content: content.into(),
+		next_offset: next,
+		truncated: next.is_some(),
+		files: skill.files.iter().map(PublicSkillFileEntry::from).collect(),
+	});
 	// Under `deferred@1` all load state lives in the Run's Exposure set.
-	if name == "skill_load" && !deferred(scope)? {
+	if !deferred(scope)? {
 		skill.loaded = true;
 		record.data = json!(pinned);
 		scope.update_skills(&mut record).await?;
 	}
-	Ok(result)
+	Ok(json!(result))
 }
+
 /// Scalar-value cursors are independent of the encoded-byte resource cap.
-pub(crate) fn text_chunk(
+pub fn text_chunk(
 	text: &str,
 	offset: usize,
 	max_chars: usize,
@@ -402,10 +458,11 @@ pub async fn context_items(
 ) -> Result<Vec<ContextItem>> {
 	let sources = context_sources(scope)?;
 	scope.context_authority(run).await?;
-	let support = if deferred(scope)? {
-		SKILL_ASSET_READ
+	// Deferred Skill selection still takes a digest (#1856).
+	let (support, digests) = if deferred(scope)? {
+		(SKILL_ASSET_READ, true)
 	} else {
-		"skill_list"
+		("skill_list", false)
 	};
 	let resource = scope.resource(
 		"tool",
@@ -424,7 +481,11 @@ pub async fn context_items(
 		if !automatic_skill(&sources, &skill.metadata) {
 			continue;
 		}
-		let mut text = serde_json::to_string(&skill.metadata)?;
+		let mut text = if digests {
+			serde_json::to_string(&skill.metadata)?
+		} else {
+			serde_json::to_string(&json!(PublicSkillMetadata::from(&skill.metadata)))?
+		};
 		text.push('\n');
 		if skill.loaded {
 			let file = skill

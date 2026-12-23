@@ -23,14 +23,16 @@ impl TenantAdministrations {
 		update: Option<Update>,
 	) -> Result<Instructions> {
 		let administrator = self.administrator(actor, origin, &tenant).await?;
-		let result = self
-			.runtime
-			.store
-			.pool
+		let store = &self.runtime.store;
+		let pool = store
+			.cells
+			.work(&store.pool, &tenant, crate::database::cells::Data::Tenant)
+			.await?;
+		let result = pool
 			.atomic(&administrator.scope()?, async |tx| {
-				if let Some(update) = update {
-					administrator
-						.locked_for(tx, TENANT_INSTRUCTIONS_UPDATE, true)
+				let audit = if let Some(update) = update {
+					let (_, audit) = administrator
+						.locked_settings(tx, TENANT_INSTRUCTIONS_UPDATE, true)
 						.await?;
 					let by = AdministrationActor::TenantAdministrator(administrator.clone());
 					repository::set(
@@ -55,8 +57,21 @@ impl TenantAdministrations {
 						},
 					)
 					.await?;
+					Some(audit)
+				} else {
+					None
+				};
+				let instructions = repository::get(tx, &tenant, Target::Tenant).await?.into();
+				if let Some((evaluation, decision)) = audit {
+					crate::apps::identity::models::AuthorizationDecision::append(
+						tx,
+						administrator.tenant(),
+						&evaluation,
+						&decision,
+					)
+					.await?;
 				}
-				Ok(repository::get(tx, &tenant, Target::Tenant).await?.into())
+				Ok(instructions)
 			})
 			.await;
 		self.finish(&administrator, result).await
@@ -73,12 +88,31 @@ impl TenantAdministrations {
 		update: Option<Update>,
 	) -> Result<Instructions> {
 		let administrator = self.administrator(actor, origin, &tenant).await?;
-		let result = self
-			.runtime
-			.store
-			.pool
-			.atomic(&administrator.scope()?, async |tx| {
-				let snapshot = administrator.lock(tx, false).await?;
+		let store = &self.runtime.store;
+		let (pool, placement) = store
+			.cells
+			.work_with_home(
+				&store.pool,
+				&tenant,
+				crate::database::cells::Data::TenantAndNode(&node),
+			)
+			.await?;
+		// Keep a separate credential lease only if this subject requires one.
+		let scope = administrator.scope()?;
+		let mut policy = None;
+		let result = pool
+			.atomic(&scope, async |tx| {
+				placement.lock_serving(tx, &tenant, &node).await?;
+				let snapshot = if let Some(home) = &placement.home {
+					let (snapshot, guard) = administrator
+						.identity
+						.lock_on_copy(store, tx, &node, home, update.is_none())
+						.await?;
+					policy = guard;
+					snapshot
+				} else {
+					administrator.lock(tx, false).await?
+				};
 				let current =
 					crate::apps::identity::repositories::nodes::get_live(tx, &tenant, &node)
 						.await?;
@@ -128,6 +162,7 @@ impl TenantAdministrations {
 					.into())
 			})
 			.await;
+		drop(policy);
 		self.finish(&administrator, result).await
 	}
 }

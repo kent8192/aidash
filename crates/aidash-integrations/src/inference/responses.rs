@@ -10,6 +10,7 @@ use super::{CacheSaltKeys, MAX_RESPONSE_BYTES, safe_upstream_reason};
 use crate::{Error, Result};
 use aidash_application::ports::{InferenceProgressSink, ModelProvider};
 use aidash_application::provider_access::{Context, Inference, Operation, ProviderAccess, Source};
+use aidash_application::upstream::Service;
 use aidash_domain::provider::responses::{self as input, TOOL_NAMESPACE};
 use aidash_domain::{
 	context::recovery::Failure as ContextFailure,
@@ -36,12 +37,15 @@ pub struct ResponsesProvider {
 	pub access: Arc<dyn ProviderAccess>,
 	pub context: Context,
 	pub cache_salt: Option<CacheSaltKeys>,
+	/// Optional opener for streaming [`aidash_domain::media::MediaHandle`] parts (ADR 0246).
+	pub media_opener: Option<Arc<dyn aidash_application::ports::execution::media::MediaOpener>>,
 }
 
 impl ResponsesProvider {
 	fn call_context(
 		&self,
-		max_output_tokens: u32,
+		max_output_tokens: Option<u32>,
+		cache_breakpoints: bool,
 		provider_tools: Vec<aidash_domain::tool::provider_tools::PinnedTool>,
 	) -> Context {
 		let mut context = self.context.clone();
@@ -50,7 +54,7 @@ impl ResponsesProvider {
 			model: self.config.model_id.clone(),
 			operations: vec![Operation::Chat],
 			max_output_tokens,
-			cache_breakpoints: false,
+			cache_breakpoints,
 			call: None,
 			hosts: vec![],
 		});
@@ -165,7 +169,11 @@ pub(crate) fn plan_rejection(status: u16, body: Option<&Value>) -> PlanRejection
 }
 
 fn plan_unavailable() -> Error {
-	Error::External("ChatGPT plan usage is temporarily unavailable".into())
+	Error::upstream(
+		Service::ModelProvider,
+		"call model provider",
+		"ChatGPT plan usage is temporarily unavailable",
+	)
 }
 
 /// The model-visible Responses body is shared with request accounting. The
@@ -197,7 +205,9 @@ pub(crate) fn request_body(
 	// Plan usage requires both; neither is configurable (ADR 0007).
 	body["store"] = json!(false);
 	body["stream"] = json!(true);
-	body["max_output_tokens"] = json!(request.max_output_tokens);
+	if let Some(cap) = request.max_output_tokens {
+		body["max_output_tokens"] = json!(cap);
+	}
 	// With `store: false` the provider keeps no reasoning item, so a replayed
 	// item is usable only with its encrypted content, which the provider
 	// returns only when asked (#942). A route with passback off replays none.
@@ -226,7 +236,7 @@ pub(crate) fn request_body(
 /// `instructions` before `input` anyway, so for them only the message
 /// wrapper changes. A body without an `input` array keeps them top-level
 /// rather than losing them.
-fn lead_with_instructions(body: &mut Value, text: &str) {
+pub(super) fn lead_with_instructions(body: &mut Value, text: &str) {
 	let moved = match body["input"].as_array_mut() {
 		Some(items) => {
 			if !text.is_empty() {
@@ -247,7 +257,7 @@ fn lead_with_instructions(body: &mut Value, text: &str) {
 /// resending it would be rejected; it is left out of every request alike, so
 /// the cached prefix stays stable. Other Responses routes resend items as
 /// received (#942).
-fn drop_unreplayable_reasoning(body: &mut Value) {
+pub(super) fn drop_unreplayable_reasoning(body: &mut Value) {
 	if let Some(items) = body["input"].as_array_mut() {
 		items.retain(|item| {
 			item["type"] != "reasoning"
@@ -263,7 +273,7 @@ fn drop_unreplayable_reasoning(body: &mut Value) {
 /// sends conversation state or a previous response ID. A Run's opaque
 /// `session_id` keeps it on one provider, as on chat. Streaming
 /// is added by the caller only when the model streams.
-fn openrouter_request_body(
+pub(super) fn openrouter_request_body(
 	config: &ModelConfig,
 	request: &ModelRequest,
 	salt: Option<&str>,
@@ -277,10 +287,11 @@ fn openrouter_request_body(
 		&mut body,
 		&format!("{}{}", salt.unwrap_or_default(), request.instructions),
 	);
-	body["max_output_tokens"] = json!(request.max_output_tokens);
-	if request.disable_provider_transforms {
-		body["truncation"] = json!("disabled");
+	if let Some(cap) = request.max_output_tokens {
+		body["max_output_tokens"] = json!(cap);
 	}
+	body["truncation"] = json!("disabled");
+	body["plugins"] = aidash_domain::tool::provider_tools::compression_disabled();
 	body["provider"] = super::provider_preferences(config, media_routes, requirement);
 	if let Some(effort) = config.reasoning_effort {
 		body["reasoning"] = if matches!(effort, aidash_domain::model::ReasoningEffort::None) {
@@ -292,6 +303,9 @@ fn openrouter_request_body(
 	if let Some(session) = session {
 		body["session_id"] = json!(session);
 	}
+	if config.explicit_cache_only() {
+		body["prompt_cache_options"] = json!({"mode": "explicit"});
+	}
 	Ok(body)
 }
 
@@ -299,35 +313,66 @@ fn openrouter_request_body(
 impl ModelProvider for ResponsesProvider {
 	async fn infer(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		request: ModelRequest,
 		progress: &dyn InferenceProgressSink,
 	) -> Result<ModelResponse> {
-		let deadline = self.config.request_timeout()?;
-		let stall = self.config.stream_stall_timeout()?;
-		tokio::time::timeout(deadline, async {
-			request.validate()?;
+		aidash_application::model_calls::PlanRetry::unmetered(outside, self, request, progress)
+			.await
+	}
 
-			if request.cache_breakpoints {
-				return Err(Error::Invalid(format!(
-					"model {} does not accept cache breakpoints",
-					self.config.model_id
-				)));
-			}
-			if self.is_plan() {
-				aidash_application::provider_tools::admit_request(
-					&self.config,
-					&self.context,
-					&request.provider_tools,
-				)?;
-				self.infer_plan(&request, progress, deadline, stall).await
-			} else {
-				self.infer_openrouter(&request, progress, deadline, stall)
-					.await
-			}
-		})
-		.await
-		.map_err(|_| Error::External("model inference timed out".into()))?
-		.map_err(|error| super::name_input_too_large(error, &self.config))
+	async fn infer_attempt(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		mut request: ModelRequest,
+		progress: &dyn InferenceProgressSink,
+		retry: &mut aidash_application::model_calls::PlanRetry,
+	) -> Result<ModelResponse> {
+		let timeout = self.config.request_timeout()?;
+		let now = std::time::Instant::now();
+		let until = retry.deadline().unwrap_or_else(|| now + timeout);
+		let deadline = until.saturating_duration_since(now);
+		if deadline.is_zero() {
+			return Err(Error::InferenceStalled);
+		}
+		let stall = self.config.stream_stall_timeout()?;
+		outside
+			.deadline(deadline)
+			.run(async {
+				request.validate()?;
+
+				// A plan never takes breakpoints, and an OpenRouter route only
+				// when its definition declares them (ADR 0019, ADR 0251).
+				if request.cache_breakpoints
+					&& (self.is_plan() || !self.config.accepts_cache_breakpoints())
+				{
+					return Err(Error::Invalid(format!(
+						"model {} does not accept cache breakpoints",
+						self.config.model_id
+					)));
+				}
+				if self.is_plan() {
+					aidash_application::provider_tools::admit_request(
+						&self.config,
+						&self.context,
+						&request.provider_tools,
+					)?;
+					self.infer_plan(outside, &mut request, progress, until, stall, retry)
+						.await
+				} else {
+					self.infer_openrouter(outside, &request, progress, deadline, stall)
+						.await
+				}
+			})
+			.await
+			.map_err(|_| {
+				Error::upstream(
+					Service::ModelProvider,
+					"call model provider",
+					"model inference timed out",
+				)
+			})?
+			.map_err(|error| super::name_input_too_large(error, &self.config))
 	}
 }
 
@@ -335,20 +380,28 @@ impl ResponsesProvider {
 	/// OpenAI's plan Responses API, with the Plan Connection refresh rules.
 	async fn infer_plan(
 		&self,
-		request: &ModelRequest,
+		outside: &mut aidash_application::OutsideTx,
+		request: &mut ModelRequest,
 		progress: &dyn InferenceProgressSink,
-		deadline: std::time::Duration,
+		until: std::time::Instant,
 		stall: std::time::Duration,
+		retry: &mut aidash_application::model_calls::PlanRetry,
 	) -> Result<ModelResponse> {
 		for part in &request.content_parts {
 			let modality = match part {
+				ContentPart::Handle(handle) if handle.is_image() => "image",
+				ContentPart::Handle(handle) if handle.is_audio() => {
+					return Err(Error::Plan(Failure::Unsupported(
+						aidash_domain::plan_connections::Unsupported::Input,
+					)));
+				}
 				ContentPart::Image { .. } | ContentPart::EncodedImage { .. } => "image",
 				ContentPart::Audio { .. } => {
 					return Err(Error::Plan(Failure::Unsupported(
 						aidash_domain::plan_connections::Unsupported::Input,
 					)));
 				}
-				ContentPart::Text(_) => continue,
+				_ => continue,
 			};
 			if !self.config.modalities.iter().any(|value| value == modality) {
 				return Err(Error::Invalid(format!(
@@ -365,51 +418,143 @@ impl ResponsesProvider {
 		// 1,024 tokens on 21 of 23 calls instead of none. The value is the
 		// opaque Sticky-routing id (ADR 0115).
 		let session = super::routing_session(self.cache_salt.as_ref(), request)?;
-		let body = request_body(&self.config, request, salt.as_deref(), session.as_deref())?;
-		let (body, session) = super::closing_replay(
+		let controls_envelope = responses_controls_envelope(
+			&self.config,
+			request,
+			&request.provider_tools,
+			true,
+			None,
+			true,
+		);
+		let replayed = super::closing_replay_opt(
 			&self.config,
 			aidash_domain::model::WireApi::Responses,
-			body,
-			session,
+			&controls_envelope,
+			session.clone(),
 			progress,
 		)?;
-		let context = self.call_context(request.max_output_tokens, request.provider_tools.clone());
+		let effective_session = replayed
+			.as_ref()
+			.map(|(_, s)| s.clone())
+			.unwrap_or_else(|| session.clone());
+		let context = self.call_context(
+			request.max_output_tokens,
+			false,
+			request.provider_tools.clone(),
+		);
 		let source = self.source();
+		let in_history_exposure = request.in_history_exposure;
 		// OpenAI may reject an access token that has not expired; one
 		// forced refresh may follow before the owner is asked to reconnect.
-		for attempt in 0..2 {
-			let access = self
-				.access
-				.resolve(&context, &self.config.endpoint, &source)
-				.await?;
-			#[cfg(feature = "test-support")]
-			let access = plan_endpoint_for_test::apply(&self.config.model_id, access);
-			let client = self.clients.select(&access)?;
-			let mut call = client
-				.post(format!(
-					"{}/responses",
-					access.endpoint.trim_end_matches('/')
-				))
-				.timeout(deadline)
-				.bearer_auth(access.bearer.expose_secret());
-			if let Some(session) = &session {
-				call = call.header("session-id", session);
-			}
-			progress.offer_request(
+		// On retry, the caller re-enters with `retry` carrying the deadline
+		// and `ModelRequest` (ADR 0246 — no buffered body retained).
+		let (wire_body, parts_ref): (aidash_domain::provider::wire::WireBody, &[ContentPart]) =
+			match &replayed {
+				Some((body, _)) => (
+					aidash_domain::provider::wire::WireBody::from_json_value(body)?,
+					&[],
+				),
+				None => (
+					aidash_domain::provider::wire::build_responses_wire_body(
+						request,
+						&aidash_domain::provider::wire::ResponsesWireControls {
+							model: &self.config.model_id,
+							salt: salt.as_deref(),
+							is_plan: true,
+							provider_tools: &request.provider_tools,
+							reasoning_passback: self.config.reasoning_passback(),
+							reasoning_effort: self.config.reasoning_effort,
+							provider_preferences: None,
+							session_id: effective_session.as_deref(),
+							explicit_cache_only: false,
+							streaming: true,
+						},
+					)?,
+					&request.content_parts,
+				),
+			};
+		let content_length = wire_body.content_length(parts_ref)?;
+		super::cache::observe_wire_body(
+			&wire_body,
+			parts_ref,
+			request,
+			&self.config.provider,
+			effective_session.as_deref(),
+			self.cache_salt.as_ref(),
+			progress,
+		)?;
+		// Rechecks current execution authority and pre-egress integrity on
+		// BOTH initial send and 401 refresh retry.
+		let prepared_media = super::streaming_body::prepare_media(
+			&wire_body,
+			parts_ref,
+			self.media_opener.as_deref(),
+		)
+		.await?;
+		let capture_sink = if wire_body.is_text_only()
+			&& content_length <= aidash_domain::memory::closing::MAX_WIRE_REQUEST_BYTES as u64
+		{
+			progress.begin_request_capture(
 				aidash_domain::model::WireApi::Responses,
 				&self.config.provider,
-				&body,
-				session.as_deref(),
-			);
-			let started = std::time::Instant::now();
-			let response = tokio::time::timeout(stall, call.json(&body).send())
-				.await
-				.map_err(|_| Error::InferenceStalled)?
-				.map_err(crate::keyless::send_error)?;
-			metrics::histogram!("aidash_model_response_headers_seconds")
-				.record(started.elapsed().as_secs_f64());
-			if response.status().is_success() {
-				let result = read_stream(response, progress, stall, false).await;
+				effective_session.as_deref(),
+				content_length,
+			)
+		} else {
+			None
+		};
+		let access = self
+			.access
+			.resolve(outside, &context, &self.config.endpoint, &source)
+			.await?;
+		#[cfg(feature = "test-support")]
+		let access = plan_endpoint_for_test::apply(&self.config.model_id, access);
+		let client = self.clients.select(&access)?;
+		let (body, upload_progress) = super::streaming_body::build_streaming_body(
+			wire_body,
+			content_length,
+			prepared_media,
+			capture_sink,
+			stall,
+		);
+		let remaining = until.saturating_duration_since(std::time::Instant::now());
+		if remaining.is_zero() {
+			return Err(Error::InferenceStalled);
+		}
+		let mut call = client
+			.post(format!(
+				"{}/responses",
+				access.endpoint.trim_end_matches('/')
+			))
+			.timeout(remaining)
+			.bearer_auth(access.bearer.expose_secret());
+		if let Some(session) = &effective_session {
+			call = call.header("session-id", session);
+		}
+		let call = super::streaming_body::apply_streaming_body(call, content_length, body);
+		let started = std::time::Instant::now();
+		let outcome = outside
+			.exclusive(async || {
+				let response = super::streaming_body::send_with_timeouts(
+					call,
+					upload_progress,
+					true,
+					stall,
+					stall,
+				)
+				.await?;
+				metrics::histogram!("aidash_model_response_headers_seconds")
+					.record(started.elapsed().as_secs_f64());
+				if response.status().is_success() {
+					return Ok(Ok(read_stream(response, progress, stall, false).await));
+				}
+				let status = response.status().as_u16();
+				let body = crate::response::json::<Value>(response, 16_384).await.ok();
+				Ok::<_, Error>(Err((status, body)))
+			})
+			.await?;
+		match outcome {
+			Ok(result) => {
 				// A rejected bearer reported after the stream opened still
 				// needs its refresh or reconnection. Progress was shown, so
 				// this call is not replayed; a refreshed token serves the
@@ -422,39 +567,46 @@ impl ResponsesProvider {
 					_ => None,
 				};
 				if let Some(disposition) = disposition
-					&& self.access.plan_rejected(&context, disposition).await?
+					&& self
+						.access
+						.plan_rejected(outside, &context, disposition)
+						.await?
 				{
 					return Err(plan_unavailable());
 				}
-				return result;
+				result
 			}
-			let status = response.status().as_u16();
-			let body = crate::response::json::<Value>(response, 16_384).await.ok();
-			let rejection = plan_rejection(status, body.as_ref());
-			match rejection.disposition {
-				Some(Disposition::RefreshThenReconnect) if attempt == 0 => {
-					if self
-						.access
-						.plan_rejected(&context, Disposition::RefreshThenReconnect)
-						.await?
-					{
-						continue;
+			Err((status, body)) => {
+				if let Some(error) =
+					super::exposure_rejection_flag(status, body.as_ref(), in_history_exposure)
+				{
+					return Err(error);
+				}
+				let rejection = plan_rejection(status, body.as_ref());
+				match rejection.disposition {
+					Some(Disposition::RefreshThenReconnect) if retry.deadline().is_none() => {
+						if self
+							.access
+							.plan_rejected(outside, &context, Disposition::RefreshThenReconnect)
+							.await?
+						{
+							return Err(retry.refreshed(std::mem::take(request), until));
+						}
 					}
+					// OpenAI asks for a new sign-in only after a terminal refresh
+					// error or a confirmed revocation; a freshly refreshed token's
+					// rejection is neither, so it is retried as unavailability.
+					Some(Disposition::RefreshThenReconnect) => return Err(plan_unavailable()),
+					Some(Disposition::MarkIneligible) => {
+						self.access
+							.plan_rejected(outside, &context, Disposition::MarkIneligible)
+							.await?;
+					}
+					_ => {}
 				}
-				// OpenAI asks for a new sign-in only after a terminal refresh
-				// error or a confirmed revocation; a freshly refreshed token's
-				// rejection is neither, so it is retried as unavailability.
-				Some(Disposition::RefreshThenReconnect) => return Err(plan_unavailable()),
-				Some(Disposition::MarkIneligible) => {
-					self.access
-						.plan_rejected(&context, Disposition::MarkIneligible)
-						.await?;
-				}
-				_ => {}
+				Err(rejection.error)
 			}
-			return Err(rejection.error);
 		}
-		Err(plan_unavailable())
 	}
 
 	/// OpenRouter's Responses API, authenticated by the Tenant's Provider
@@ -462,6 +614,7 @@ impl ResponsesProvider {
 	/// preferences, salt and rejection mapping, and reports usage and cost.
 	async fn infer_openrouter(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		request: &ModelRequest,
 		progress: &dyn InferenceProgressSink,
 		deadline: std::time::Duration,
@@ -469,13 +622,11 @@ impl ResponsesProvider {
 	) -> Result<ModelResponse> {
 		for part in &request.content_parts {
 			let modality = match part {
+				ContentPart::Handle(handle) if handle.is_image() => Some("image"),
+				ContentPart::Handle(handle) if handle.is_audio() => Some("audio"),
 				ContentPart::Image { .. } | ContentPart::EncodedImage { .. } => Some("image"),
-				ContentPart::Audio { .. } => {
-					return Err(Error::Invalid(
-						"The OpenRouter Responses adapter does not accept audio input".into(),
-					));
-				}
-				ContentPart::Text(_) => None,
+				ContentPart::Audio { .. } => Some("audio"),
+				_ => None,
 			};
 			if let Some(modality) = modality
 				&& !self.config.modalities.iter().any(|value| value == modality)
@@ -487,8 +638,13 @@ impl ResponsesProvider {
 			}
 		}
 		let mut context = crate::data_protection::context(
+			outside,
 			self.access.as_ref(),
-			&self.call_context(request.max_output_tokens, request.provider_tools.clone()),
+			&self.call_context(
+				request.max_output_tokens,
+				request.cache_breakpoints,
+				request.provider_tools.clone(),
+			),
 		)
 		.await?;
 		aidash_application::provider_tools::admit_request(
@@ -496,12 +652,15 @@ impl ResponsesProvider {
 			&context,
 			&request.provider_tools,
 		)?;
-		let mut prepared = request.clone();
-		for tool in &mut prepared.provider_tools {
+		// Clone only the small provider_tools metadata vector — never clone the
+		// full ModelRequest/history/media (ADR 0246).
+		let mut provider_tools = request.provider_tools.clone();
+		for tool in &mut provider_tools {
 			if tool.tool_type == "openrouter:shell" {
 				let id = self
 					.access
 					.provider_container(
+						outside,
 						&context,
 						&tool.binding.parameters["environment"]["network_policy"],
 					)
@@ -516,11 +675,11 @@ impl ResponsesProvider {
 			.inference
 			.as_mut()
 			.expect("inference context")
-			.provider_tools = prepared.provider_tools.clone();
-		let request = &prepared;
+			.provider_tools = provider_tools.clone();
 		let salt = salt_line(self, request)?;
 		let session = super::routing_session(self.cache_salt.as_ref(), request)?;
 		let media_routes = super::verified_routes(
+			outside,
 			&self.clients,
 			&self.config,
 			self.access.as_ref(),
@@ -528,30 +687,112 @@ impl ResponsesProvider {
 			request,
 		)
 		.await?;
-		let mut body = openrouter_request_body(
+		let preferences = super::provider_preferences(
 			&self.config,
-			request,
-			salt.as_deref(),
-			session.as_deref(),
 			media_routes,
 			context.data_protection.requirement(),
-		)?;
-		super::validate_provider_tools(&body, request)?;
+		);
 		let streaming = self.config.streaming();
-		if streaming {
-			body["stream"] = json!(true);
-		}
-		let (body, session) = super::closing_replay(
+		let controls_envelope = responses_controls_envelope(
+			&self.config,
+			request,
+			&provider_tools,
+			false,
+			Some(&preferences),
+			streaming,
+		);
+		super::validate_provider_tools_slice(&controls_envelope, &provider_tools)?;
+		let replayed = super::closing_replay_opt(
 			&self.config,
 			aidash_domain::model::WireApi::Responses,
-			body,
-			session,
+			&controls_envelope,
+			session.clone(),
 			progress,
 		)?;
+		let (wire_body, session, parts_ref): (
+			aidash_domain::provider::wire::WireBody,
+			Option<String>,
+			&[ContentPart],
+		) = match replayed {
+			Some((body, replay_session)) => {
+				// A captured prefix keeps the markers it was sent with, so
+				// this call needs the authority to send them again. It is only
+				// replayed when this model accepts them.
+				context
+					.inference
+					.as_mut()
+					.expect("inference context")
+					.cache_breakpoints |= input::has_breakpoints(&body);
+				(
+					aidash_domain::provider::wire::WireBody::from_json_value(&body)?,
+					replay_session,
+					&[],
+				)
+			}
+			None => (
+				aidash_domain::provider::wire::build_responses_wire_body(
+					request,
+					&aidash_domain::provider::wire::ResponsesWireControls {
+						model: &self.config.model_id,
+						salt: salt.as_deref(),
+						is_plan: false,
+						provider_tools: &provider_tools,
+						reasoning_passback: false,
+						reasoning_effort: self.config.reasoning_effort,
+						provider_preferences: Some(&preferences),
+						session_id: session.as_deref(),
+						explicit_cache_only: self.config.explicit_cache_only(),
+						streaming,
+					},
+				)?,
+				session,
+				&request.content_parts,
+			),
+		};
+		let content_length = wire_body.content_length(parts_ref)?;
+		super::cache::observe_wire_body(
+			&wire_body,
+			parts_ref,
+			request,
+			&self.config.provider,
+			session.as_deref(),
+			self.cache_salt.as_ref(),
+			progress,
+		)?;
+		let prepared_media = super::streaming_body::prepare_media(
+			&wire_body,
+			parts_ref,
+			self.media_opener.as_deref(),
+		)
+		.await?;
+		let capture_sink = if wire_body.is_text_only()
+			&& content_length <= aidash_domain::memory::closing::MAX_WIRE_REQUEST_BYTES as u64
+		{
+			progress.begin_request_capture(
+				aidash_domain::model::WireApi::Responses,
+				&self.config.provider,
+				session.as_deref(),
+				content_length,
+			)
+		} else {
+			None
+		};
 		let access = self
 			.access
-			.resolve(&context, &self.config.endpoint, &self.source())
+			.resolve(outside, &context, &self.config.endpoint, &self.source())
 			.await?;
+		let in_history_exposure = request.in_history_exposure;
+		// Drop request-side buffers before awaiting the response stream.
+		let (body, upload_progress) = super::streaming_body::build_streaming_body(
+			wire_body,
+			content_length,
+			prepared_media,
+			capture_sink,
+			stall,
+		);
+		drop(controls_envelope);
+		drop(preferences);
+		drop(provider_tools);
 		let mut call = self
 			.clients
 			.select(&access)?
@@ -559,39 +800,102 @@ impl ResponsesProvider {
 				"{}/responses",
 				access.endpoint.trim_end_matches('/')
 			))
-			.timeout(deadline)
-			.json(&body);
+			.timeout(deadline);
 		if !access.bearer.expose_secret().is_empty() {
 			call = call.bearer_auth(access.bearer.expose_secret());
 		}
-		progress.offer_request(
-			aidash_domain::model::WireApi::Responses,
-			&self.config.provider,
-			&body,
-			session.as_deref(),
-		);
+		let call = super::streaming_body::apply_streaming_body(call, content_length, body);
 		let started = std::time::Instant::now();
-		let response = if streaming {
-			tokio::time::timeout(stall, call.send())
-				.await
-				.map_err(|_| Error::InferenceStalled)?
-		} else {
-			call.send().await
-		}
-		.map_err(crate::keyless::send_error)?;
-		metrics::histogram!("aidash_model_response_headers_seconds")
-			.record(started.elapsed().as_secs_f64());
-		if !response.status().is_success() {
-			return Err(super::model_rejection(response, &self.config).await);
-		}
-		let result = if streaming {
-			read_stream(response, progress, stall, true).await
-		} else {
-			parse_response(&crate::response::bytes(response, MAX_RESPONSE_BYTES).await?)
-		};
+		let result = outside
+			.exclusive(async || {
+				let response = super::streaming_body::send_with_timeouts(
+					call,
+					upload_progress,
+					streaming,
+					stall,
+					stall,
+				)
+				.await?;
+				metrics::histogram!("aidash_model_response_headers_seconds")
+					.record(started.elapsed().as_secs_f64());
+				if !response.status().is_success() {
+					return Err(super::model_rejection_for_exposure(
+						response,
+						&self.config,
+						in_history_exposure,
+					)
+					.await);
+				}
+				if streaming {
+					read_stream(response, progress, stall, true).await
+				} else {
+					parse_response(&crate::response::bytes(response, MAX_RESPONSE_BYTES).await?)
+				}
+			})
+			.await;
 		record_token_metrics(&result, self.config.metric_family());
 		result
 	}
+}
+
+/// Lightweight control-only JSON envelope for `provider_tools::authorize` and
+/// Closing Extraction compatibility checks (excludes input items and media bytes).
+fn responses_controls_envelope(
+	config: &ModelConfig,
+	request: &ModelRequest,
+	provider_tools: &[aidash_domain::tool::provider_tools::PinnedTool],
+	is_plan: bool,
+	preferences: Option<&Value>,
+	streaming: bool,
+) -> Value {
+	let mut body = json!({"model": config.model_id});
+	if !request.tools.is_empty() && !request.in_history_exposure {
+		body["tools"] = Value::Array(
+			request
+				.tools
+				.iter()
+				.map(|t| {
+					json!({
+						"type": "function",
+						"name": t.name,
+						"description": t.description,
+						"parameters": t.parameters,
+					})
+				})
+				.collect(),
+		);
+	}
+	aidash_domain::tool::provider_tools::append(&mut body, provider_tools);
+	if let Some(cap) = request.max_output_tokens {
+		body["max_output_tokens"] = json!(cap);
+	}
+	if is_plan {
+		body["store"] = json!(false);
+		body["stream"] = json!(true);
+		if config.reasoning_passback() {
+			body["include"] = json!(["reasoning.encrypted_content"]);
+		}
+		if let Some(effort) = config.reasoning_effort {
+			body["reasoning"] = json!({"effort": effort});
+		}
+	} else {
+		body["truncation"] = json!("disabled");
+		body["plugins"] = aidash_domain::tool::provider_tools::compression_disabled();
+		if let Some(prefs) = preferences {
+			body["provider"] = prefs.clone();
+		}
+		if let Some(effort) = config.reasoning_effort {
+			body["reasoning"] = if matches!(effort, aidash_domain::model::ReasoningEffort::None) {
+				json!({"enabled": false})
+			} else {
+				json!({"effort": effort})
+			};
+		}
+		if streaming {
+			body["stream"] = json!(true);
+		}
+	}
+	body
 }
 
 /// Resolve the Tenant Cache Salt line before any provider traffic: a node
@@ -617,15 +921,24 @@ fn salt_line(provider: &ResponsesProvider, request: &ModelRequest) -> Result<Opt
 }
 
 fn parse_response(body: &[u8]) -> Result<ModelResponse> {
-	let value: Value = serde_json::from_slice(body)
-		.map_err(|error| Error::External(format!("invalid response JSON: {error}")))?;
+	let value: Value = serde_json::from_slice(body).map_err(|error| {
+		Error::upstream(
+			Service::ModelProvider,
+			"call model provider",
+			format!("invalid response JSON: {error}"),
+		)
+	})?;
 	let cost = super::provider_cost(body);
 	match value["status"].as_str() {
 		Some("incomplete") => incomplete(&value, cost, true),
-		Some("failed") => Err(openrouter_stream_failure(value.get("error"))),
-		_ if value.get("error").is_some_and(Value::is_object) => {
-			Err(openrouter_stream_failure(value.get("error")))
-		}
+		Some("failed") => Err(openrouter_stream_failure(
+			value.get("error"),
+			value.get("error_type"),
+		)),
+		_ if value.get("error").is_some_and(Value::is_object) => Err(openrouter_stream_failure(
+			value.get("error"),
+			value.get("error_type"),
+		)),
 		_ => completed_with_cost(&value, cost, true),
 	}
 }
@@ -670,13 +983,14 @@ async fn read_stream(
 			return parse_response(&crate::response::bytes(response, MAX_RESPONSE_BYTES).await?);
 		}
 		_ => {
-			return Err(Error::External(
+			return Err(Error::upstream(
+				Service::ModelProvider,
+				"call model provider",
 				if openrouter {
 					"Responses API answered without an event stream"
 				} else {
 					"ChatGPT plan usage answered without an event stream"
-				}
-				.into(),
+				},
 			));
 		}
 	}
@@ -757,9 +1071,11 @@ impl<'a> Assembler<'a> {
 	pub(crate) fn push(&mut self, mut chunk: &[u8]) -> Result<bool> {
 		let stream_limit = self.limit.saturating_mul(STREAM_ENVELOPE_FACTOR);
 		if chunk.len() > stream_limit.saturating_sub(self.received) {
-			return Err(Error::External(format!(
-				"response stream exceeds {stream_limit} bytes"
-			)));
+			return Err(Error::upstream(
+				Service::ModelProvider,
+				"call model provider",
+				format!("response stream exceeds {stream_limit} bytes"),
+			));
 		}
 		self.received += chunk.len();
 		let mut live = false;
@@ -791,14 +1107,20 @@ impl<'a> Assembler<'a> {
 
 	pub(crate) fn finish(self) -> Result<ModelResponse> {
 		self.finished.unwrap_or_else(|| {
-			Err(Error::External(
-				"provider stream ended before completion".into(),
+			Err(Error::upstream(
+				Service::ModelProvider,
+				"call model provider",
+				"provider stream ended before completion",
 			))
 		})
 	}
 
 	fn overflow(&self) -> Error {
-		Error::External(format!("response exceeds {} bytes", self.limit))
+		Error::upstream(
+			Service::ModelProvider,
+			"call model provider",
+			format!("response exceeds {} bytes", self.limit),
+		)
 	}
 
 	fn field(&mut self, mut line: &[u8]) -> Result<bool> {
@@ -842,8 +1164,13 @@ impl<'a> Assembler<'a> {
 		if data == b"[DONE]" {
 			return Ok(());
 		}
-		let event: Value = serde_json::from_slice(data)
-			.map_err(|error| Error::External(format!("invalid response JSON: {error}")))?;
+		let event: Value = serde_json::from_slice(data).map_err(|error| {
+			Error::upstream(
+				Service::ModelProvider,
+				"call model provider",
+				format!("invalid response JSON: {error}"),
+			)
+		})?;
 		let kind = event["type"].as_str().unwrap_or_default();
 		let output_delta = kind == "response.output_text.delta"
 			|| (self.openrouter && kind == "response.content_part.delta")
@@ -937,14 +1264,14 @@ impl<'a> Assembler<'a> {
 			Some("response.failed") => {
 				let error = event.pointer("/response/error").cloned();
 				self.finished = Some(Err(if self.openrouter {
-					openrouter_stream_failure(error.as_ref())
+					openrouter_stream_failure(error.as_ref(), event.pointer("/response/error_type"))
 				} else {
 					stream_failure(error.as_ref())
 				}));
 			}
 			Some("error") => {
 				self.finished = Some(Err(if self.openrouter {
-					openrouter_stream_failure(event.get("error").or(Some(&event)))
+					openrouter_stream_failure(event.get("error").or(Some(&event)), None)
 				} else {
 					stream_failure(
 						event
@@ -1016,21 +1343,44 @@ fn stream_failure(error: Option<&Value>) -> Error {
 	}
 	let rejection = plan_rejection(status, body.as_ref());
 	match rejection.error {
-		Error::External(_) => Error::External(safe_upstream_reason(
-			error
-				.and_then(|error| error.get("message"))
-				.and_then(Value::as_str)
-				.unwrap_or_default(),
-		)),
-		error => error,
+		rejected if rejected.is_flattened() => Error::upstream(
+			Service::ModelProvider,
+			"call model provider",
+			safe_upstream_reason(
+				error
+					.and_then(|error| error.get("message"))
+					.and_then(Value::as_str)
+					.unwrap_or_default(),
+			),
+		),
+		rejected => rejected,
 	}
 }
 
 /// An OpenRouter failure that arrived after the stream opened. It is mapped
 /// like a rejected request, but nothing is replayed because progress was
 /// already shown.
-fn openrouter_stream_failure(error: Option<&Value>) -> Error {
-	let body = error.map(|error| json!({"error": error}));
+fn openrouter_stream_failure(error: Option<&Value>, error_type: Option<&Value>) -> Error {
+	let mut body = error.map(|error| json!({"error": error}));
+	// A failed Responses object carries OpenRouter's canonical `error_type`
+	// beside `error`. Move it where Chat places it so both wires classify alike.
+	if let Some(kind) = error_type.filter(|kind| kind.is_string()) {
+		let body = body.get_or_insert_with(|| json!({"error": {}}));
+		if let Some(error) = body["error"].as_object_mut() {
+			match error
+				.entry("metadata")
+				.or_insert_with(|| json!({}))
+				.as_object_mut()
+			{
+				Some(metadata) => {
+					metadata.entry("error_type").or_insert_with(|| kind.clone());
+				}
+				None => {
+					error.insert("metadata".into(), json!({"error_type": kind}));
+				}
+			}
+		}
+	}
 	let code = error.and_then(|error| error.get("code"));
 	// An explicit HTTP-equivalent code takes precedence over message heuristics,
 	// just as it does for Chat Completions and pre-stream HTTP rejections.
@@ -1038,12 +1388,18 @@ fn openrouter_stream_failure(error: Option<&Value>) -> Error {
 		.and_then(Value::as_u64)
 		.and_then(|code| u16::try_from(code).ok())
 		.filter(|code| (400..=599).contains(code))
-		.unwrap_or_else(|| match code.and_then(Value::as_str) {
-			Some("rate_limit_exceeded") => 429,
-			Some(code) if code.ends_with("_unavailable") => 503,
-			_ if body.as_ref().is_some_and(super::context_overflow) => 400,
-			_ => 502,
-		});
+		.unwrap_or_else(
+			|| match body.as_ref().and_then(super::openrouter_error_type) {
+				Some("context_length_exceeded") => 400,
+				Some("payload_too_large") => 413,
+				_ => match code.and_then(Value::as_str) {
+					Some("rate_limit_exceeded") => 429,
+					Some(code) if code.ends_with("_unavailable") => 503,
+					_ if body.as_ref().is_some_and(super::context_overflow) => 400,
+					_ => 502,
+				},
+			},
+		);
 	// A failure inside an open stream names no model, so it keeps the plain mapping.
 	super::stream_rejection(status, body.as_ref(), true)
 }
@@ -1058,16 +1414,22 @@ fn incomplete(
 		.and_then(Value::as_str)
 	{
 		Some("max_output_tokens" | "max_messages") => ContextFailure::OutputTruncated,
+		Some("model_context_window_exceeded") => ContextFailure::ModelContextWindowExceeded,
 		Some("content_filter") => ContextFailure::Refused,
 		_ => {
-			return Err(Error::External(
-				"provider returned an incomplete response".into(),
+			return Err(Error::upstream(
+				Service::ModelProvider,
+				"call model provider",
+				"provider returned an incomplete response",
 			));
 		}
 	};
 	let mut result = usage_only_with_cost(response, cost, openrouter);
-	if failure == ContextFailure::OutputTruncated {
-		// Only terminal text is eligible for bounded sampling; partial calls never escape.
+	if matches!(
+		failure,
+		ContextFailure::OutputTruncated | ContextFailure::ModelContextWindowExceeded
+	) {
+		// Keep partial text for terminal accounting. Never parse incomplete calls.
 		for item in response["output"].as_array().into_iter().flatten() {
 			if item["type"] == "message" {
 				for part in item["content"].as_array().into_iter().flatten() {
@@ -1137,14 +1499,20 @@ fn completed_with_cost(
 		.as_str()
 		.is_some_and(|status| status != "completed")
 	{
-		return Err(Error::External(
-			"provider completed a response that is not complete".into(),
+		return Err(Error::upstream(
+			Service::ModelProvider,
+			"call model provider",
+			"provider completed a response that is not complete",
 		));
 	}
 	let usage = usage_only_with_cost(response, cost, openrouter);
-	let output = response["output"]
-		.as_array()
-		.ok_or_else(|| Error::External("provider returned no output".into()))?;
+	let output = response["output"].as_array().ok_or_else(|| {
+		Error::upstream(
+			Service::ModelProvider,
+			"call model provider",
+			"provider returned no output",
+		)
+	})?;
 	let mut result = usage.clone();
 	if openrouter {
 		result.provider_activity = super::provider_activity::responses(response);
@@ -1170,8 +1538,10 @@ fn completed_with_cost(
 			}
 			Some("function_call") => {
 				if item.get("subagent_id").is_some() || item.get("subagent_items").is_some() {
-					return Err(Error::External(
-						"Subagent function inheritance is not supported".into(),
+					return Err(Error::upstream(
+						Service::ModelProvider,
+						"call model provider",
+						"Subagent function inheritance is not supported",
 					));
 				}
 				if openrouter
@@ -1183,18 +1553,20 @@ fn completed_with_cost(
 					continue;
 				}
 				let field = |key: &str| {
-					item[key]
-						.as_str()
-						.map(str::to_owned)
-						.ok_or_else(|| Error::External(format!("provider omitted {key}")))
+					item[key].as_str().map(str::to_owned).ok_or_else(|| {
+						Error::upstream(
+							Service::ModelProvider,
+							"call model provider",
+							format!("provider omitted {key}"),
+						)
+					})
 				};
-				result.tool_calls.push(ToolCall {
-					id: field("call_id")?,
-					name: tool_name(field("name")?),
-					arguments: serde_json::from_str(&field("arguments")?).map_err(|error| {
-						Error::External(format!("invalid provider tool arguments: {error}"))
-					})?,
-				});
+				// Argument text that is not a JSON object becomes a Rejected Call (#1193).
+				result.tool_calls.push(ToolCall::from_provider_text(
+					field("call_id")?,
+					tool_name(field("name")?),
+					&field("arguments")?,
+				));
 			}
 			// Reasoning was captured above; other items carry no output.
 			_ => {}
@@ -1212,12 +1584,18 @@ fn completed_with_cost(
 	}
 	let mut ids = std::collections::HashSet::new();
 	if result.text.is_empty() && result.tool_calls.is_empty() {
-		return Err(Error::External("empty model response".into()));
+		return Err(Error::upstream(
+			Service::ModelProvider,
+			"call model provider",
+			"empty model response",
+		));
 	}
 	for call in &result.tool_calls {
 		if call.id.is_empty() || !ids.insert(&call.id) || !call.arguments.is_object() {
-			return Err(Error::External(
-				"invalid or duplicate model tool call".into(),
+			return Err(Error::upstream(
+				Service::ModelProvider,
+				"call model provider",
+				"invalid or duplicate model tool call",
 			));
 		}
 	}

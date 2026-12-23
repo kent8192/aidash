@@ -19,6 +19,12 @@ pub trait CoreToolCatalog: Send + Sync {
 	fn pre_scratch_specifications(&self) -> BTreeMap<String, ToolSpec> {
 		BTreeMap::new()
 	}
+	/// The Skill tool declarations that needed a Skill digest from the model:
+	/// `skill_list` 1.0.0, `skill_load` 1.0.0 and `skill_read` 1.1.0 (#1844).
+	/// A tool missing here keeps its current declaration for that version.
+	fn digest_skill_specifications(&self) -> BTreeMap<String, ToolSpec> {
+		BTreeMap::new()
+	}
 	fn provider_available(
 		&self,
 		descriptor: &aidash_domain::tool::providers::ToolDescriptor,
@@ -36,6 +42,18 @@ pub trait CoreToolCatalog: Send + Sync {
 #[async_trait]
 pub trait DefinitionLookup: Send {
 	async fn definition(&mut self, id: &str, version: &str) -> Result<Entry>;
+	/// Resolve a new definition's selector under the writing Node's Catalog.
+	async fn latest_version(
+		&mut self,
+		reference: &aidash_domain::registry::EntityRef,
+		_kind: &str,
+	) -> Result<String> {
+		Err(crate::Error::Invalid(format!(
+			"{}@latest must be resolved on its writing Node",
+			reference.id
+		)))
+	}
+
 	/// The documents of a private Source that keep its Runs from starting:
 	/// still being extracted or cancelled (#1168). A lookup that stores no
 	/// extractions has none.
@@ -97,6 +115,21 @@ pub struct DefinitionDocument {
 #[async_trait]
 pub trait DefinitionWriter: DefinitionLookup {
 	async fn insert_definition(&mut self, entry: &Entry) -> Result<bool>;
+	/// Overwrites the stored bytes of a system declaration with the running
+	/// build's (ADR 0202). Only startup seeding calls this. A writer that
+	/// serves Tenant registration keeps the default, which refuses: Tenant
+	/// entries stay immutable per version.
+	/// Called before `seed` locks `Registry` rows in ascending key order so a
+	/// carrying writer can take earlier locks (such as Node inventory) and
+	/// return any carry-source `(id, version)` keys to include in that sort.
+	async fn prepare_seed(&mut self, _entries: &[Entry]) -> Result<Vec<(String, String)>> {
+		Ok(Vec::new())
+	}
+	async fn replace_system_definition(&mut self, _entry: &Entry) -> Result<()> {
+		Err(crate::Error::Conflict(
+			"published versions are immutable; choose a new version".into(),
+		))
+	}
 }
 
 /// Idempotency reservation, the authority check, the immutable insert and its
@@ -104,6 +137,11 @@ pub trait DefinitionWriter: DefinitionLookup {
 #[async_trait]
 pub trait RegistrationScope: DefinitionWriter {
 	async fn assign_id(&mut self, entry: &mut Entry, key: Option<Uuid>) -> Result<()>;
+	/// A saved result for this exact selector request, before selecting again.
+	async fn replay_selectors(&mut self, _entry: &Entry, _key: Uuid) -> Result<Option<Entry>> {
+		Ok(None)
+	}
+
 	/// Whether the requester may create this definition or version in its
 	/// Tenant (`registry.create`), decided in the same transaction as the write.
 	async fn authorize(&mut self, entry: &Entry) -> Result<()>;

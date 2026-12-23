@@ -39,7 +39,6 @@ secret_key = "demo-data-fixture-secret-key-not-for-production-at-least-50-bytes"
 [deployment]
 id = {DEPLOYMENT:?}
 endpoint = "http://127.0.0.1:8080"
-api_token = "demo-data-fixture-token-at-least-16"
 [demo_data]
 enabled = {enabled}
 "#
@@ -104,7 +103,7 @@ async fn demo_inputs_are_validated_before_writes_and_people_load_additively(
 			let records = DemoReservation::objects().all().all_with_db(tx).await?;
 			Ok(records
 				.into_iter()
-				.map(|row| (row.email, (row.tenant, row.subject, row.spent_by)))
+				.map(|row| (row.email, (row.tenant, row.subject, row.spent_by_id)))
 				.collect::<BTreeMap<_, _>>())
 		})
 		.await

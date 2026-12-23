@@ -33,7 +33,10 @@ pub const DEFAULT_TOOLS: &[&str] = &[
 	"memory_recall",
 	"memory_reflect",
 	"memory_mutate",
+	"memory_amend",
 	"human_request",
+	"skill_list",
+	"skill_load",
 	"skill_read",
 	"skill_asset_read",
 ];

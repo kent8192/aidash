@@ -112,9 +112,9 @@ pub fn build_approval_state(
 					skip -= 1;
 					None
 				}
-				Earlier::Call(call) => {
-					Some(json!({"call": call.name, "arguments": abridge(&call.arguments, limit)}))
-				}
+				Earlier::Call(call) => Some(
+					json!({"call": call.name, "arguments": abridge(&call.model_arguments(), limit)}),
+				),
 				Earlier::Answer(response) => Some(json!({"person_answered": response})),
 			})
 			.collect();

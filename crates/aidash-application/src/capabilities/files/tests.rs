@@ -3,6 +3,26 @@ use crate::capabilities::pod::tests::{Runtime, context};
 use crate::ports::capabilities::files::Limits;
 use aidash_domain::{policy::Resource, registry::Entry};
 use std::sync::Arc;
+#[test]
+fn stale_read_finishes_with_an_actionable_refusal() {
+	use crate::ports::capabilities::execution_pod::{ExecutionPodErrorCode, PodOutage};
+	let outage = |code| {
+		Error::Port(Box::new(PodOutage {
+			code,
+			message: "Runner cannot use the placement".into(),
+			may_have_run: true,
+		}))
+	};
+	let err = stale_read(outage(ExecutionPodErrorCode::StaleGeneration));
+	assert!(matches!(err, Error::StaleTaskPodRead));
+	assert!(err.to_string().contains("STALE_TASK_POD_READ"));
+	assert!(err.to_string().contains("published attachment"));
+	assert!(matches!(
+		stale_read(outage(ExecutionPodErrorCode::PodUnavailable)),
+		Error::Port(_)
+	));
+}
+
 async fn invoke(
 	scope: &mut dyn FileScopePort,
 	run: &RunMetadata,
@@ -12,7 +32,7 @@ async fn invoke(
 ) -> Result<Envelope> {
 	match super::invoke(scope, run, name, input, key).await? {
 		Invocation::Complete(result) => Ok(result),
-		Invocation::Pod(_) => panic!("expected a Working Area result"),
+		Invocation::DrawPage | Invocation::Pod(_) => panic!("expected a Working Area result"),
 	}
 }
 
@@ -45,11 +65,15 @@ struct Scope {
 	/// The Reference Document pages drawn; `None` where no page may be drawn.
 	rendered: Option<Vec<(Uuid, u32)>>,
 	pod: Option<PodContext>,
+	policy_revision: i64,
+	deny_pod: bool,
+	storage_write_hold: Option<crate::CapacityPending>,
+	local_node: &'static str,
 }
 #[async_trait::async_trait]
 impl FileScopePort for Scope {
 	fn local_node(&self) -> &str {
-		"aidash://local"
+		self.local_node
 	}
 	fn binding_snapshot(&self) -> Result<&aidash_domain::registry::bindings::BindingSnapshot> {
 		self.snapshot.as_ref().ok_or(Error::Forbidden)
@@ -62,7 +86,7 @@ impl FileScopePort for Scope {
 		})
 	}
 	fn policy_revision(&self) -> i64 {
-		0
+		self.policy_revision
 	}
 	fn resource(&self, _kind: &str, _id: &str, _attributes: Value) -> Resource {
 		assert!(self.snapshot.is_some());
@@ -77,12 +101,12 @@ impl FileScopePort for Scope {
 		if self.deny_entry.as_deref() == Some(reference.id.as_str()) {
 			return Err(Error::Forbidden);
 		}
-		let mut current = self
-			.binding_snapshot()?
+		let snapshot = self.binding_snapshot()?;
+		let mut current = snapshot
 			.definitions
 			.iter()
 			.find(|saved| {
-				saved.identity.registry_deployment == self.local_node()
+				saved.identity.registry_deployment == snapshot.agent.registry_deployment
 					&& saved.identity.local() == *reference
 			})
 			.unwrap()
@@ -120,20 +144,32 @@ impl FileScopePort for Scope {
 		}
 		Ok(entry)
 	}
+	async fn render_page(
+		&mut self,
+		file: &FileEntry,
+		page: &aidash_domain::capabilities::extraction::PageTarget,
+	) -> Result<Option<PageView>> {
+		Ok(self
+			.render_reference_document_page(file, page)
+			.await?
+			.map(|(_, view)| view))
+	}
 	async fn render_reference_document_page(
 		&mut self,
 		file: &FileEntry,
 		page: &aidash_domain::capabilities::extraction::PageTarget,
-	) -> Result<(
-		aidash_domain::registry::DocumentOriginal,
-		aidash_domain::capabilities::extraction::PageView,
-	)> {
+	) -> Result<
+		Option<(
+			aidash_domain::registry::DocumentOriginal,
+			aidash_domain::capabilities::extraction::PageView,
+		)>,
+	> {
 		self.rendered
 			.as_mut()
 			.expect("a page image was drawn")
 			.push((file.file_id, page.page));
 		if page.text_only {
-			return Ok((
+			return Ok(Some((
 				aidash_domain::registry::DocumentOriginal {
 					digest: "b".repeat(64),
 					size: 4096,
@@ -143,9 +179,9 @@ impl FileScopePort for Scope {
 					truncated: false,
 					page_count: Some(9),
 				},
-			));
+			)));
 		}
-		Ok((
+		Ok(Some((
 			aidash_domain::registry::DocumentOriginal {
 				digest: "b".repeat(64),
 				size: 4096,
@@ -157,7 +193,7 @@ impl FileScopePort for Scope {
 					page_count: Some(9),
 				},
 			),
-		))
+		)))
 	}
 	async fn require(&mut self, _resource: &Resource, _action: &str) -> Result<()> {
 		assert!(self.snapshot.is_some());
@@ -167,7 +203,39 @@ impl FileScopePort for Scope {
 		Ok(self.area.as_ref().expect("admitted area").clone())
 	}
 	async fn pod(&mut self, _: &RunMetadata) -> Result<Option<PodContext>> {
+		if self.deny_pod {
+			return Err(Error::Forbidden);
+		}
 		Ok(self.pod.clone())
+	}
+	async fn storage_write_hold(
+		&mut self,
+		_: &RunMetadata,
+	) -> Result<Option<crate::CapacityPending>> {
+		Ok(self.storage_write_hold.clone())
+	}
+	async fn scratch_source(
+		&mut self,
+		_: &RunMetadata,
+		task: Option<&str>,
+		query: &ScratchQuery,
+	) -> Result<ScratchSource> {
+		let Some(target) = task else {
+			return Ok(ScratchSource::Own);
+		};
+		// The Server reads with the Run's transaction released and answers the
+		// repeated call from that; this fake reads at once from its own root.
+		let pod = self.pod.as_ref().unwrap();
+		let value = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| query.run(outside, pod).await,
+		))
+		.await?;
+		Ok(ScratchSource::Elsewhere {
+			value,
+			read: json!({"source":"task_layer","task":target,"live":true}),
+			unfolded: Vec::new(),
+		})
 	}
 	async fn bound_references(&mut self, _: &AgentConfig) -> Result<Vec<FileEntry>> {
 		Ok(self.references.clone())
@@ -239,6 +307,16 @@ impl FileScopePort for Scope {
 		self.cache_entry = Some((key, digest.to_owned(), result.clone()));
 		Ok(())
 	}
+	async fn complete_patch(
+		&mut self,
+		key: Uuid,
+		digest: &str,
+		claim: Uuid,
+		result: &Value,
+	) -> Result<()> {
+		assert_eq!(self.cached(key, digest).await?, Some(json!(claim)));
+		self.cache(key, digest, result).await
+	}
 }
 fn fixture(bytes: &[u8]) -> (Scope, Area, FileEntry) {
 	let file = FileEntry {
@@ -288,6 +366,10 @@ fn fixture(bytes: &[u8]) -> (Scope, Area, FileEntry) {
 			document_ranges: Vec::new(),
 			rendered: None,
 			pod: None,
+			policy_revision: 0,
+			deny_pod: false,
+			storage_write_hold: None,
+			local_node: "aidash://local",
 		},
 		area,
 		file,
@@ -451,6 +533,51 @@ async fn search_reconnection_resumes_at_the_first_undelivered_match() {
 	assert_eq!(second["matches"][0]["location"]["line"], 2);
 	assert_eq!(second["next_cursor"], Value::Null);
 }
+
+#[rstest::rstest]
+#[case::references("references")]
+#[case::reference_documents("reference_documents")]
+#[tokio::test]
+async fn reference_search_starts_at_page_one_for_blank_cursors(#[case] source: &str) {
+	let (mut scope, run, _) = invoke_fixture("file_search", json!({}));
+	let text = "abc\nabc\n";
+	scope.bytes = text.as_bytes().to_vec();
+	scope.documents = vec![reference_document("notes.pdf", text)];
+	let mut input = json!({"scope":source,"mode":"literal","query":"abc","limit":1});
+	let first = invoke(&mut scope, &run, "file_search", input.clone(), "request")
+		.await
+		.unwrap()
+		.result;
+	assert_eq!(first["matches"][0]["location"]["line"], 1);
+	for blank in ["", " \t\n"] {
+		input["cursor"] = json!(blank);
+		let page = invoke(&mut scope, &run, "file_search", input.clone(), "request")
+			.await
+			.unwrap();
+		assert_eq!(page.result, first);
+	}
+
+	input["cursor"] = json!("invalid!");
+	assert!(matches!(
+		invoke(&mut scope, &run, "file_search", input.clone(), "request").await,
+		Err(Error::Invalid(message)) if message == "INVALID_CURSOR"
+	));
+
+	input["cursor"] = first["next_cursor"].clone();
+	let second = invoke(&mut scope, &run, "file_search", input.clone(), "request")
+		.await
+		.unwrap()
+		.result;
+	assert_eq!(second["matches"][0]["location"]["line"], 2);
+	assert_eq!(second["next_cursor"], Value::Null);
+
+	input["query"] = json!("other");
+	assert!(matches!(
+		invoke(&mut scope, &run, "file_search", input, "request").await,
+		Err(Error::Conflict(message)) if message == "STALE_CURSOR"
+	));
+}
+
 fn three_files(area: &mut Area) {
 	let file = files(area).unwrap().remove(0);
 	area.manifest = json!(["a.md", "b.md", "c.md"].map(|path| FileEntry {
@@ -746,9 +873,8 @@ fn invoke_fixture(operation: &str, narrow: Value) -> (Scope, RunMetadata, FileEn
 		ledger_worker_ready: true,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: None,
-		lease_until: None,
 		updated_at: chrono::Utc::now(),
 	};
 	file.scope = FileScope::References;
@@ -759,43 +885,118 @@ fn invoke_fixture(operation: &str, narrow: Value) -> (Scope, RunMetadata, FileEn
 }
 
 #[tokio::test]
+async fn inspecting_another_task_cannot_restart_its_pod() {
+	let (mut scope, run, _) = invoke_fixture("file_read", json!({}));
+	let runtime = Arc::new(Runtime::default());
+	runtime.file("report", b"saved");
+	scope.pod = Some(context(runtime.clone()));
+	let input = json!({"path":"report","task":Uuid::new_v4(),"representation":"metadata"});
+	for refusal in [&runtime.stale, &runtime.unavailable] {
+		*refusal.lock().unwrap() = 1;
+		let result = match super::invoke(&mut scope, &run, "file_read", input.clone(), "read").await
+		{
+			Ok(Invocation::Pod(call)) => crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+				|_| {},
+				async |outside| call.execute(outside, &run).await,
+			))
+			.await
+			.map(|_| ()),
+			Ok(Invocation::Complete(_)) => Ok(()),
+			Ok(Invocation::DrawPage) => panic!("unexpected DrawPage"),
+			Err(error) => Err(error),
+		};
+		assert!(
+			matches!(&result, Err(Error::StaleTaskPodRead))
+				&& result
+					.as_ref()
+					.unwrap_err()
+					.to_string()
+					.contains("STALE_TASK_POD_READ"),
+			"{result:?}"
+		);
+	}
+	assert_eq!(runtime.calls(), ["file_manifest", "file_manifest"]);
+}
+
+#[tokio::test]
 async fn message_files_are_bounded_snapshots_of_scratch_paths() {
-	let (mut scope, run, file) = invoke_fixture("file_read", json!({}));
+	let (mut scope, _run, file) = invoke_fixture("file_read", json!({}));
 	let runtime = Arc::new(Runtime::default());
 	runtime.file(&file.path, b"abcdefgh");
 	scope.pod = Some(context(runtime.clone()));
 
-	let files = snapshot_message_files(&mut scope, &run, std::slice::from_ref(&file.path))
-		.await
-		.unwrap();
+	let files = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			snapshot_message_files(
+				outside,
+				scope.pod.clone().unwrap(),
+				std::slice::from_ref(&file.path),
+			)
+			.await
+		},
+	))
+	.await
+	.unwrap();
 	assert_eq!(files.files[0].0.path, file.path);
 	assert_eq!(files.files[0].0.size, 8);
-	assert_eq!(files.part(0, 0).await.unwrap(), b"abcdefgh");
+	assert_eq!(
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| { files.part(outside, 0, 0).await }
+		))
+		.await
+		.unwrap(),
+		b"abcdefgh"
+	);
 	assert_eq!(runtime.calls(), ["file_manifest", "file_read", "file_read"]);
 	assert_eq!(scope.opens, 0);
 
 	assert!(matches!(
-		snapshot_message_files(&mut scope, &run, &["missing.png".into()]).await,
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				snapshot_message_files(outside, scope.pod.clone().unwrap(), &["missing.png".into()])
+					.await
+			}
+		))
+		.await,
 		Err(Error::NotFound(_))
 	));
 	// Neither a ninth file nor one over 8 MiB is refused (#1168 decision 12).
 	assert_eq!(
-		snapshot_message_files(&mut scope, &run, &vec![file.path; 9])
-			.await
-			.unwrap()
-			.files
-			.len(),
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				snapshot_message_files(outside, scope.pod.clone().unwrap(), &vec![file.path; 9])
+					.await
+			}
+		))
+		.await
+		.unwrap()
+		.files
+		.len(),
 		9
 	);
 	// A large file is named, not read: it is read part by part as it is sent.
 	runtime.file("large.txt", &vec![0; 8 * 1024 * 1024 + 1]);
-	let large = snapshot_message_files(&mut scope, &run, &["large.txt".into()])
-		.await
-		.unwrap();
+	let large = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			snapshot_message_files(outside, scope.pod.clone().unwrap(), &["large.txt".into()]).await
+		},
+	))
+	.await
+	.unwrap();
 	assert_eq!(large.files[0].0.size, 8 * 1024 * 1024 + 1);
 	let mut offset = 0;
 	while offset < large.files[0].0.size {
-		let part = large.part(0, offset).await.unwrap();
+		let part = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| large.part(outside, 0, offset).await,
+		))
+		.await
+		.unwrap();
 		assert!(part.len() <= crate::capabilities::pod::files::CHUNK_BYTES);
 		offset += part.len() as u64;
 	}
@@ -803,24 +1004,41 @@ async fn message_files_are_bounded_snapshots_of_scratch_paths() {
 	// A file that changed size since it was named is refused.
 	runtime.file("large.txt", b"short");
 	assert!(matches!(
-		large.part(0, 0).await,
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(|_| {}, async |outside| {
+			large.part(outside, 0, 0).await
+		}))
+		.await,
 		Err(Error::Conflict(code)) if code == "FILE_CHANGED"
 	));
 }
 
 #[tokio::test]
 async fn an_agent_attachment_takes_the_type_of_a_generated_html_file() {
-	let (mut scope, run, _) = invoke_fixture("file_read", json!({}));
+	let (mut scope, _run, _) = invoke_fixture("file_read", json!({}));
 	let runtime = Arc::new(Runtime::default());
 	runtime.file("index.html", b"abcdefgh");
 	scope.pod = Some(context(runtime));
 
-	let attachments = snapshot_message_files(&mut scope, &run, &["index.html".into()])
-		.await
-		.unwrap();
+	let attachments = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			snapshot_message_files(outside, scope.pod.clone().unwrap(), &["index.html".into()])
+				.await
+		},
+	))
+	.await
+	.unwrap();
 
 	assert_eq!(attachments.files[0].0.media_type, "text/html");
-	assert_eq!(attachments.part(0, 0).await.unwrap(), b"abcdefgh");
+	assert_eq!(
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| { attachments.part(outside, 0, 0).await }
+		))
+		.await
+		.unwrap(),
+		b"abcdefgh"
+	);
 }
 
 #[tokio::test]
@@ -832,10 +1050,16 @@ async fn committed_message_replay_never_reopens_a_changed_or_deleted_file() {
 	let key = Uuid::new_v4();
 	let digest = "original request";
 	let paths = vec![file.path];
-	let first = snapshot_message_files_once(&mut scope, &run, key, digest, false, &paths)
+	let pod = prepare_message_files_once(&mut scope, &run, key, digest, false)
 		.await
 		.unwrap()
 		.unwrap();
+	let first = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| snapshot_message_files(outside, pod, &paths).await,
+	))
+	.await
+	.unwrap();
 	assert_eq!(first.files[0].0.size, 8);
 	scope
 		.cache(key, digest, &json!({"sent":true}))
@@ -844,14 +1068,14 @@ async fn committed_message_replay_never_reopens_a_changed_or_deleted_file() {
 
 	runtime.file(&paths[0], b"changed");
 	assert!(
-		snapshot_message_files_once(&mut scope, &run, key, digest, false, &paths)
+		prepare_message_files_once(&mut scope, &run, key, digest, false)
 			.await
 			.unwrap()
 			.is_none()
 	);
 	scope.cache_entry = None;
 	assert!(
-		snapshot_message_files_once(&mut scope, &run, key, digest, true, &paths)
+		prepare_message_files_once(&mut scope, &run, key, digest, true)
 			.await
 			.unwrap()
 			.is_none()
@@ -1146,10 +1370,27 @@ async fn a_reference_document_page_names_its_agent_version_and_original() {
 	assert_eq!(selection["page"], 4);
 	assert_eq!(selection["source_digest"], "b".repeat(64));
 	assert_eq!(
-		selection["reference_document"],
+		selection["origin"]["source"],
 		json!({"agent_id": run.agent_id, "agent_version": run.agent_version})
 	);
 	assert_eq!(result.result["page_count"], 9);
+	use aidash_domain::{media::MediaSourceRef, tool::ToolBehavior};
+	let checked=ToolBehavior::checked_page_image(&json!({"scope":"reference_documents","file_id":document.file_id,"representation":"page_image","page":4}),&result.result).unwrap();
+	assert!(matches!(
+		checked.origin.source_ref(),
+		MediaSourceRef::ReferenceDocument { .. }
+	));
+	let file = reference_file("book.pdf", Uuid::new_v4());
+	scope.references = vec![file.clone()];
+	let args = json!({"file_id":file.file_id,"representation":"page_image","page":2});
+	let result = invoke(&mut scope, &run, "file_read", args.clone(), "reference")
+		.await
+		.unwrap();
+	let selection = ToolBehavior::checked_page_image(&args, &result.result).unwrap();
+	assert_eq!(
+		selection.origin.source_ref(),
+		MediaSourceRef::Reference { path: file.path }
+	);
 }
 
 #[tokio::test]
@@ -1254,14 +1495,16 @@ async fn rejected_file_arguments_get_a_page_or_an_actionable_scope_refusal() {
 		let Invocation::Pod(call) = reply.unwrap() else {
 			panic!("expected a Scratch Space request")
 		};
-		let page = call
-			.execute(run)
-			.await
-			.unwrap()
-			.settle(scope, run, name, "test")
-			.await
-			.unwrap()
-			.result;
+		let page = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| call.execute(outside, run).await,
+		))
+		.await
+		.unwrap()
+		.settle(scope, run, name, "test")
+		.await
+		.unwrap()
+		.result;
 		if mid_character {
 			assert_eq!(page["content"], "界");
 			assert_eq!(page["input_correction"]["used"], offset - 1);
@@ -1346,4 +1589,330 @@ async fn an_attachment_is_opened_only_as_one_page_image(
 		matches!(&result, Err(Error::Invalid(message)) if message == refusal),
 		"{result:?}"
 	);
+}
+
+/// A Scratch read is prepared against a Pod context built while placing, which
+/// carries the Tenant's Task capacity, and settled against one rebuilt without
+/// placing, which does not. The read is the same Pod's, so it settles (#1483).
+#[tokio::test]
+async fn a_scratch_read_settles_when_only_the_placement_input_differs() {
+	let runtime = Arc::new(Runtime::default());
+	runtime.file("shared/drive/book.pdf", b"%PDF-1.7");
+	let (mut scope, run, _) = invoke_fixture("file_read", json!({}));
+	let mut placed = context(runtime.clone());
+	placed.settings.task_capacity = Some(placed.settings.capacity());
+	scope.pod = Some(placed);
+	let Invocation::Pod(call) = super::invoke(
+		&mut scope,
+		&run,
+		"file_read",
+		json!({"path":"shared/drive/book.pdf","representation":"metadata"}),
+		"test",
+	)
+	.await
+	.unwrap() else {
+		panic!("expected a Scratch Space request")
+	};
+	let completed = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| call.execute(outside, &run).await,
+	))
+	.await
+	.unwrap();
+	scope.pod = Some(context(runtime));
+	let page = completed
+		.settle(&mut scope, &run, "file_read", "test")
+		.await
+		.unwrap()
+		.result;
+	assert_eq!(page["metadata"]["size"], 8);
+}
+
+async fn completed_scratch_call(
+	name: &str,
+	input: Value,
+) -> (Scope, RunMetadata, CompletedPodFile) {
+	let runtime = Arc::new(Runtime::default());
+	runtime.file("notes.md", b"notes");
+	let (mut scope, run, _) = invoke_fixture(name, json!({}));
+	scope.pod = Some(context(runtime));
+	let Invocation::Pod(call) = super::invoke(&mut scope, &run, name, input, "test")
+		.await
+		.unwrap()
+	else {
+		panic!("expected a Scratch Space request")
+	};
+	let completed = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| call.execute(outside, &run).await,
+	))
+	.await
+	.unwrap();
+	(scope, run, completed)
+}
+
+#[tokio::test]
+async fn a_scratch_read_names_what_moved_before_settlement() {
+	let (mut scope, run, completed) =
+		completed_scratch_call("file_read", json!({"path":"notes.md"})).await;
+	scope.pod.as_mut().unwrap().settings.memory_bytes += 1;
+	let refused = completed
+		.settle(&mut scope, &run, "file_read", "test")
+		.await
+		.expect_err("a moved Pod is refused");
+	assert!(
+		matches!(&refused, Error::Conflict(message)
+			if message.starts_with("SCRATCH_CONTEXT_CHANGED: the Execution Pod settings")
+			&& message.contains("Submit the read again")),
+		"{refused:?}"
+	);
+}
+
+#[rstest::rstest]
+#[case::policy_changed(1, "SCRATCH_CONTEXT_CHANGED: the Tenant policy")]
+#[case::access_denied(0, "SCRATCH_ACCESS_DENIED: ")]
+#[tokio::test]
+async fn a_scratch_read_distinguishes_policy_changes_from_denials(
+	#[case] revision: i64,
+	#[case] reason: &str,
+) {
+	let (mut scope, run, completed) =
+		completed_scratch_call("file_read", json!({"path":"notes.md"})).await;
+	scope.policy_revision = revision;
+	scope.deny_pod = true;
+	let refused = completed
+		.settle(&mut scope, &run, "file_read", "test")
+		.await
+		.expect_err("access was withdrawn");
+	assert!(refused.to_string().starts_with(reason), "{refused:?}");
+}
+
+#[tokio::test]
+async fn a_scratch_patch_warns_that_the_write_may_have_happened() {
+	let (mut scope, run, completed) = completed_scratch_call(
+		"apply_patch",
+		json!({
+			"idempotency_key":Uuid::new_v4(),
+			"patch":"*** Begin Patch\n*** Add File: a.txt\n+changed\n*** End Patch",
+		}),
+	)
+	.await;
+	scope.area.as_mut().unwrap().epoch += 1;
+	let refused = completed
+		.settle(&mut scope, &run, "apply_patch", "test")
+		.await
+		.expect_err("the Area changed");
+	assert!(
+		matches!(&refused, Error::Conflict(message)
+		if message.starts_with("SCRATCH_CONTEXT_CHANGED: the Working Area")
+		&& message.contains("may already have been applied")
+		&& !message.contains("Submit the read again")),
+		"{refused:?}"
+	);
+}
+
+#[tokio::test]
+async fn a_scratch_read_names_a_nonlocal_binding() {
+	let (mut scope, run, _) = invoke_fixture("file_read", json!({}));
+	scope.local_node = "aidash://other";
+	let refused = invoke(
+		&mut scope,
+		&run,
+		"file_read",
+		json!({"path":"notes.md"}),
+		"test",
+	)
+	.await
+	.expect_err("a nonlocal Binding is refused");
+	assert!(
+		refused
+			.to_string()
+			.starts_with("SCRATCH_ACCESS_DENIED: the Binding"),
+		"{refused:?}"
+	);
+}
+
+#[tokio::test]
+async fn apply_patch_defers_writes_during_storage_hold_but_allows_deletes_and_reads() {
+	let runtime = Arc::new(Runtime::default());
+	runtime.file("notes.md", b"notes");
+	let (mut scope, run, _) = invoke_fixture("apply_patch", json!({}));
+	scope.pod = Some(context(runtime.clone()));
+	scope.storage_write_hold = Some(crate::CapacityPending {
+		reason: "node storage pressure".into(),
+		waited_seconds: 120,
+	});
+
+	let write_key = Uuid::new_v4();
+	let deferred = super::invoke(
+		&mut scope,
+		&run,
+		"apply_patch",
+		json!({
+			"idempotency_key": write_key,
+			"patch": "*** Begin Patch\n*** Add File: a.txt\n+changed\n*** End Patch",
+		}),
+		"test",
+	)
+	.await;
+	assert!(matches!(
+		&deferred,
+		Err(Error::TaskPodCapacityPending(pending))
+			if pending.reason == "node storage pressure" && pending.waited_seconds == 120
+	));
+	assert!(
+		scope.cache_entry.is_none(),
+		"held write must not reserve an idempotency claim"
+	);
+
+	let mixed = super::invoke(
+		&mut scope,
+		&run,
+		"apply_patch",
+		json!({
+			"idempotency_key": Uuid::new_v4(),
+			"patch": "*** Begin Patch\n*** Delete File: notes.md\n*** Add File: sneaked.txt\n+hi\n*** End Patch",
+		}),
+		"test",
+	)
+	.await;
+	assert!(matches!(mixed, Err(Error::TaskPodCapacityPending(_))));
+
+	let delete_ok = super::invoke(
+		&mut scope,
+		&run,
+		"apply_patch",
+		json!({
+			"idempotency_key": Uuid::new_v4(),
+			"patch": "*** Begin Patch\n*** Delete File: notes.md\n*** End Patch",
+		}),
+		"test",
+	)
+	.await
+	.expect("delete-only apply_patch must proceed during storage write hold");
+	let Invocation::Pod(call) = delete_ok else {
+		panic!("expected Pod file operation");
+	};
+	let completed = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| call.execute(outside, &run).await,
+	))
+	.await
+	.unwrap();
+	let settled = completed
+		.settle(&mut scope, &run, "apply_patch", "test")
+		.await
+		.unwrap();
+	assert!(settled.result["changed"].as_array().is_some());
+	assert_eq!(scope.cache_entry.as_ref().unwrap().2, settled.result);
+	{
+		let requests = runtime.patches.lock().unwrap();
+		assert_eq!(requests.len(), 1);
+		assert!(requests[0].apply && requests[0].delete_only);
+	}
+
+	// Receipt recovery for an already-claimed patch proceeds during hold.
+	let pending_key = Uuid::new_v4();
+	let pending_patch = "*** Begin Patch\n*** Add File: in_flight.txt\n+ok\n*** End Patch";
+	let pending_digest =
+		aidash_domain::registry::rules::digest(&json!(["scratch_patch", run.id, pending_patch]));
+	let pending_claim = Uuid::new_v4();
+	scope.cache_entry = Some((pending_key, pending_digest, json!(pending_claim)));
+	let recovered = super::invoke(
+		&mut scope,
+		&run,
+		"apply_patch",
+		json!({
+			"idempotency_key": pending_key,
+			"patch": pending_patch,
+		}),
+		"test",
+	)
+	.await
+	.expect("in-flight patch receipt harvest must not be blocked by storage hold");
+	let Invocation::Pod(recovery) = recovered else {
+		panic!("expected receipt recovery from the Runner");
+	};
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| recovery.execute(outside, &run).await,
+	))
+	.await
+	.unwrap();
+	{
+		let requests = runtime.patches.lock().unwrap();
+		assert_eq!(requests.len(), 2);
+		assert_eq!(requests[1].claim_id, pending_claim);
+		assert!(!requests[1].apply);
+	}
+
+	let runtime2 = Arc::new(Runtime::default());
+	runtime2.file("notes.md", b"notes");
+	let (mut scope2, run2, _) = invoke_fixture("file_read", json!({}));
+	scope2.pod = Some(context(runtime2));
+	scope2.storage_write_hold = Some(crate::CapacityPending {
+		reason: "node storage pressure".into(),
+		waited_seconds: 120,
+	});
+	let read_ok = super::invoke(
+		&mut scope2,
+		&run2,
+		"file_read",
+		json!({"path": "notes.md"}),
+		"test",
+	)
+	.await
+	.expect("file_read must remain allowed during storage write hold");
+	assert!(matches!(read_ok, Invocation::Pod(_)));
+}
+
+#[tokio::test]
+async fn delete_only_apply_patch_requires_write_authority_during_storage_hold() {
+	let runtime = Arc::new(Runtime::default());
+	runtime.file("notes.md", b"notes");
+	let (mut scope, mut run, _) = invoke_fixture("apply_patch", json!({}));
+	scope.pod = Some(context(runtime));
+	scope.storage_write_hold = Some(crate::CapacityPending {
+		reason: "node storage pressure".into(),
+		waited_seconds: 60,
+	});
+	run.control = aidash_domain::RunControl::Paused;
+
+	let err = super::invoke(
+		&mut scope,
+		&run,
+		"apply_patch",
+		json!({
+			"idempotency_key": Uuid::new_v4(),
+			"patch": "*** Begin Patch\n*** Delete File: notes.md\n*** End Patch",
+		}),
+		"test",
+	)
+	.await;
+	assert!(matches!(err, Err(Error::Conflict(ref msg)) if msg == "RUN_NOT_ACTIVE"));
+}
+
+/// A search meets the same moved Pod as a read (#1344): one call, its typed end
+/// and no second attempt under it. The harness turns the error into the answer
+/// that lets the Run go on.
+#[tokio::test]
+async fn a_search_of_a_moved_task_pod_ends_typed_after_one_call() {
+	use aidash_domain::settlement::{BoundaryFailure, PlacementFailureCode};
+
+	let runtime = Arc::new(Runtime::default());
+	runtime.file("report.md", b"settled");
+	*runtime.stale.lock().unwrap() = 1;
+	let (mut scope, run, _) = invoke_fixture("file_search", json!({}));
+	scope.pod = Some(context(runtime.clone()));
+	let input = json!({"task":Uuid::new_v4(),"scope":"scratch","mode":"literal","query":"settled"});
+
+	let error = invoke(&mut scope, &run, "file_search", input, "final-check")
+		.await
+		.expect_err("a moved Task Pod must end the search");
+	assert!(matches!(error, Error::StaleTaskPodRead), "{error:?}");
+	assert_eq!(
+		crate::settlement_mappers::map_application_error(&error),
+		BoundaryFailure::Placement(PlacementFailureCode::StaleGeneration)
+	);
+	assert_eq!(runtime.calls(), ["file_search"]);
 }

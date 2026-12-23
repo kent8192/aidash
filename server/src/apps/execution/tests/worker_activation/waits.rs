@@ -51,16 +51,21 @@ async fn thread_wait_wakes_for_child_input_and_resume(
 	prepared: PreparedActivationFuture,
 	#[future(awt)]
 	#[from(initial_process)]
-	#[with(prepared.clone(), "serve", 0, true, false)]
+	#[with(prepared.clone(), "server", 0, true, false)]
+	server: Process,
+	#[future(awt)]
+	#[from(initial_process)]
+	#[with(prepared.clone(), "worker", 0, true, false)]
 	process: Process,
 ) {
+	let mut server = server;
 	let mut process = process;
 	let prepared = prepared.await;
 	let (f, url, schema) = prepared.runtime.parts();
 	let token = prepared.token.clone();
 	let broker = prepared.broker.clone();
 	let provider = prepared.provider.clone();
-	process.ready().await;
+	tokio::join!(server.ready(), process.ready());
 	for scenario in ["child", "input", "paused", "ceiling"] {
 		let task = if scenario == "child" {
 			prepared.task
@@ -96,11 +101,26 @@ async fn thread_wait_wakes_for_child_input_and_resume(
 			let child = Uuid::parse_str(child["id"].as_str().unwrap()).unwrap();
 			let db = f.store.pool.fixture_driver();
 			sqlx::query("INSERT INTO authorization_task_origins (task_id, tenant, source_run_id, root_subject, subject_chain) VALUES ($1, 'acme', $2, 'alice', ARRAY['alice','fixture-agent'])").bind(child).bind(run).execute(db).await.unwrap();
-			sqlx::query("UPDATE tasks SET status = 'RUNNING', owner = 'alice' WHERE id = $1")
-				.bind(child)
-				.execute(db)
-				.await
-				.unwrap();
+			let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+			aidash_server::database::lock_order::execute_update_for_mode(
+				&mut *tx,
+				aidash_server::database::lock_order::LockResource::Tasks,
+				vec![aidash_server::database::lock_order::LockKey::Uuid(child)],
+				aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+				true,
+				|update| {
+					update
+						.value("status", "RUNNING")
+						.value("owner", "alice")
+						.and_where(
+							reinhardt::query::Expr::col("id")
+								.eq(reinhardt::query::Expr::value(child)),
+						);
+				},
+			)
+			.await
+			.unwrap();
+			tx.commit().await.unwrap();
 			tokio::time::sleep(Duration::from_secs(2)).await;
 			assert_eq!(
 				calls.load(Ordering::SeqCst),
@@ -108,17 +128,40 @@ async fn thread_wait_wakes_for_child_input_and_resume(
 				"starting a child must not wake the parent"
 			);
 			if scenario == "paused" {
-				sqlx::query("UPDATE task_executions SET control = 'PAUSED' WHERE id = $1")
-					.bind(run)
-					.execute(db)
-					.await
-					.unwrap();
-			}
-			sqlx::query("UPDATE tasks SET status = 'COMPLETED' WHERE id = $1")
-				.bind(child)
-				.execute(db)
+				let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+				aidash_server::database::lock_order::execute_update_for_mode(
+					&mut *tx,
+					aidash_server::database::lock_order::LockResource::TaskExecutions,
+					vec![aidash_server::database::lock_order::LockKey::Uuid(run)],
+					aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+					true,
+					|update| {
+						update.value("control", "PAUSED").and_where(
+							reinhardt::query::Expr::col("id")
+								.eq(reinhardt::query::Expr::value(run)),
+						);
+					},
+				)
 				.await
 				.unwrap();
+				tx.commit().await.unwrap();
+			}
+			let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+			aidash_server::database::lock_order::execute_update_for_mode(
+				&mut *tx,
+				aidash_server::database::lock_order::LockResource::Tasks,
+				vec![aidash_server::database::lock_order::LockKey::Uuid(child)],
+				aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+				true,
+				|update| {
+					update.value("status", "COMPLETED").and_where(
+						reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(child)),
+					);
+				},
+			)
+			.await
+			.unwrap();
+			tx.commit().await.unwrap();
 			if scenario == "paused" {
 				tokio::time::sleep(Duration::from_secs(2)).await;
 				assert_eq!(
@@ -126,11 +169,23 @@ async fn thread_wait_wakes_for_child_input_and_resume(
 					before,
 					"paused Run must remain asleep"
 				);
-				sqlx::query("UPDATE task_executions SET control = 'ACTIVE' WHERE id = $1")
-					.bind(run)
-					.execute(db)
-					.await
-					.unwrap();
+				let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+				aidash_server::database::lock_order::execute_update_for_mode(
+					&mut *tx,
+					aidash_server::database::lock_order::LockResource::TaskExecutions,
+					vec![aidash_server::database::lock_order::LockKey::Uuid(run)],
+					aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+					true,
+					|update| {
+						update.value("control", "ACTIVE").and_where(
+							reinhardt::query::Expr::col("id")
+								.eq(reinhardt::query::Expr::value(run)),
+						);
+					},
+				)
+				.await
+				.unwrap();
+				tx.commit().await.unwrap();
 			}
 		}
 		complete(&f, run).await;
@@ -142,6 +197,8 @@ async fn thread_wait_wakes_for_child_input_and_resume(
 	}
 	process.stop();
 	drop(process);
+	server.stop();
+	drop(server);
 	drop(provider);
 	broker
 		.context
@@ -193,7 +250,7 @@ async fn operation_completion_wakes_worker_without_intermediate_model_call(
 	} else {
 		let directory = tempfile::tempdir().unwrap();
 		let path = directory.path().join("profile.json");
-		std::fs::write(&path, serde_json::to_vec(&json!({"admission":true,"storage":directory.path().join("storage"),"runner":{"endpoint":"http://127.0.0.1:1","token_env":"AIDASH_COMMAND_CLEANUP_TEST_TOKEN","image":format!("sandbox@sha256:{}", "a".repeat(64)),"runtime_class":"fixture","namespace":"fixture"}})).unwrap()).unwrap();
+		std::fs::write(&path, serde_json::to_vec(&json!({"admission":true,"storage":directory.path().join("storage"),"runner":{"endpoint":"http://127.0.0.1:1","image":format!("sandbox@sha256:{}", "a".repeat(64)),"runtime_class":"fixture","namespace":"fixture"}})).unwrap()).unwrap();
 		let path = path.to_string_lossy().into_owned();
 		owned_profile = Some(directory);
 		path
@@ -220,39 +277,28 @@ async fn operation_completion_wakes_worker_without_intermediate_model_call(
 	let mut agent = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
 	agent.version = "1.1.0".into();
 	agent.binding_normalization = None;
-	let offered = f
-		.registry
-		.list(
-			&tenant,
-			&aidash_server::registry::Search {
-				kind: Some("bundle".into()),
-				..Default::default()
-			},
-		)
-		.await
-		.unwrap()
-		.into_iter()
-		.filter(|bundle| bundle.tags.iter().any(|tag| tag == "sandboxed"))
-		.collect::<Vec<_>>();
+	// Registry history also contains superseded bundles that share poll and
+	// cancel declarations with the current packages.
+	let validation = aidash_server::bootstrap::registry_validation_for(&f.store);
+	let offered = aidash_application::registry::system::packages::offered(
+		&validation,
+		&validation,
+		f.config.deployment.as_str(),
+	)
+	.unwrap()
+	.into_iter()
+	.filter(|group| group.bundle.tags.iter().any(|tag| tag == "sandboxed"))
+	.collect::<Vec<_>>();
 	assert!(
 		offered
 			.iter()
-			.any(|bundle| bundle.config["members"].to_string().contains("shell_poll")),
-		"offered bundles: {:?}",
-		offered.iter().map(|bundle| &bundle.id).collect::<Vec<_>>()
+			.flat_map(|group| &group.operations)
+			.any(|entry| entry.id == "aidash.shell_poll")
 	);
 	let approvals = offered
 		.iter()
-		.flat_map(|bundle| {
-			std::iter::once(json!({"id":bundle.id,"version":bundle.version})).chain(
-				bundle.config["members"]
-					.as_array()
-					.unwrap()
-					.iter()
-					.map(|member| json!({"id":member["id"],"version":member["version"]})),
-			)
-		})
-		.map(|entry| json!({"entry":entry,"enabled":true,"expected_revision":0}))
+		.flat_map(|group| std::iter::once(&group.bundle).chain(&group.operations))
+		.map(|entry| json!({"entry":{"id":entry.id,"version":entry.version},"enabled":true,"expected_revision":0,"scope":"node"}))
 		.collect::<Vec<_>>();
 	let (status, body) = request(
 		&app,
@@ -263,7 +309,7 @@ async fn operation_completion_wakes_worker_without_intermediate_model_call(
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	agent.config["bindings"].as_array_mut().unwrap().extend(offered.iter().map(|bundle| json!({"kind":"bundle","target":{"registry_deployment":f.config.deployment,"id":bundle.id,"version":bundle.version},"narrow":{}})));
+	agent.config["bindings"].as_array_mut().unwrap().extend(offered.iter().map(|group| json!({"kind":"bundle","target":{"registry_deployment":f.config.deployment,"id":group.bundle.id,"version":group.bundle.version},"narrow":{}})));
 	let (status, body) = request(&app, &token, "POST", "/api/registry", json!(agent)).await;
 	assert_eq!(status, 200, "{body}");
 	let (status, body) = request(&app, &token, "POST", "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"research","version":"1.1.0"},"expected_revision":0,"enabled":true})).await;
@@ -280,7 +326,7 @@ async fn operation_completion_wakes_worker_without_intermediate_model_call(
 			.unwrap();
 	let (status, body) = request(
 		&app,
-		&f.config.api_token,
+		&common::administrator_token(&f.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":policy_revision,"bundle":policy}),

@@ -2,6 +2,8 @@ use super::{Authorization, Snapshot};
 use crate::apps::identity::models::{
 	AuthorizationBundle, AuthorizationCredential, DashboardSession,
 };
+use crate::apps::identity::services::{credential_cells, subject_credential_command::Host};
+use crate::database::cells::{CellRole, CrossCellPlan, CrossCellPrepared};
 use crate::{Error, Result};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::identity::credentials;
@@ -12,7 +14,7 @@ use reinhardt::DiResult;
 use reinhardt::Injectable;
 use reinhardt::InjectionContext;
 use reinhardt::db::backends::TransactionExecutor;
-use reinhardt::query::{Alias, Condition, Expr, LockType, PostgresQueryBuilder, Query};
+use reinhardt::query::{Alias, Condition, Expr, PostgresQueryBuilder, Query};
 use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
 use sha2::{Digest, Sha256};
 
@@ -66,28 +68,9 @@ pub(crate) async fn require_live_subject(
 	snapshot: &Snapshot,
 	subject: &str,
 ) -> Result<()> {
-	require_live_subject_on(Some(tx), snapshot, subject).await
-}
-
-/// Variant for a lease that may be suspended. A plain user needs no database
-/// read, while a Node-backed subject is rejected instead of dereferencing a
-/// suspended authorization transaction.
-pub(crate) async fn require_live_subject_on(
-	tx: Option<&mut dyn TransactionExecutor>,
-	snapshot: &Snapshot,
-	subject: &str,
-) -> Result<()> {
-	let mut tx = tx;
 	for node in subject_nodes(snapshot, subject)? {
-		let transaction = tx
-			.as_deref_mut()
-			.ok_or_else(|| Error::Conflict("authorization transaction is suspended".into()))?;
-		crate::apps::identity::repositories::nodes::require_live(
-			transaction,
-			&snapshot.bundle.tenant,
-			node,
-		)
-		.await?;
+		crate::apps::identity::repositories::nodes::require_live(tx, &snapshot.bundle.tenant, node)
+			.await?;
 	}
 	Ok(())
 }
@@ -117,15 +100,32 @@ impl Authorization {
 		lifetime: i64,
 		actor: &str,
 	) -> Result<IssuedCredential> {
+		self.issue_host_credential(tenant, subject, lifetime, actor, None)
+			.await
+	}
+
+	pub(in crate::apps::identity::services) async fn issue_host_credential(
+		&self,
+		tenant: &str,
+		subject: &str,
+		lifetime: i64,
+		actor: &str,
+		host: Option<&Host<'_>>,
+	) -> Result<IssuedCredential> {
 		let name = TenantName::new(tenant)?;
 		super::policy::identifier(actor)?;
 		credentials::validate_lifetime(lifetime)?;
 		// The token names its Tenant, so presenting it never reads across
 		// Tenants (ADR 0047).
 		let token = credentials::subject_token(&name);
+		let scope = TenancyScope::Tenant(name);
+		let mut cells = match host {
+			Some(host) => self.open_owner(host, &scope, tenant, subject).await?,
+			None => CrossCellPrepared::empty(),
+		};
 		let credential = self
 			.pool
-			.atomic(&TenancyScope::Tenant(name), async |tx| {
+			.atomic(&scope, async |tx| {
 				let snapshot = AuthorizationBundle::lock_snapshot(tx, tenant, false).await?;
 				if !enabled(&snapshot, subject) {
 					return Err(Error::Invalid(
@@ -134,19 +134,54 @@ impl Authorization {
 					));
 				}
 				require_live_subject(tx, &snapshot, subject).await?;
-				AuthorizationCredential::issue(
-					tx,
+				let issuance = credential_cells::Issuance {
 					tenant,
 					subject,
-					digest(&token),
+					token_hash: digest(&token),
 					lifetime,
 					actor,
-					None,
-				)
-				.await
+					mapping: None,
+				};
+				let Some(host) = host else {
+					return issuance.issue(tx).await;
+				};
+				if snapshot.bundle.subjects[subject].kind
+					!= aidash_domain::policy::SubjectKind::User
+				{
+					let maximum = crate::apps::identity::models::Tenant::credential_maximum(
+						tx,
+						tenant,
+						host.config.credential_max_seconds,
+						false,
+					)
+					.await?;
+					credentials::validate_tenant_lifetime(lifetime, maximum)?;
+				}
+				issuance
+					.on_owner(&host.layout, tx, &snapshot, &mut cells)
+					.await
 			})
 			.await?;
 		Ok(IssuedCredential { credential, token })
+	}
+
+	/// Open the Cell that owns `subject` before the home policy is locked.
+	async fn open_owner(
+		&self,
+		host: &Host<'_>,
+		scope: &TenancyScope,
+		tenant: &str,
+		subject: &str,
+	) -> Result<CrossCellPrepared> {
+		if host.layout.nodes.is_empty() {
+			return Ok(CrossCellPrepared::empty());
+		}
+		let policy = self.snapshot(tenant).await?;
+		let mut plan = CrossCellPlan::at_home(&host.layout.home, &self.pool);
+		if let Some(cell) = credential_cells::owner_away(&host.layout, &policy, subject) {
+			plan = plan.with(cell, CellRole::NodeOwner, &host.connect(cell).await?);
+		}
+		plan.open(scope).await
 	}
 
 	pub async fn credentials(&self, tenant: &str) -> Result<Vec<Credential>> {
@@ -213,6 +248,15 @@ impl Actor {
 			)),
 		}
 	}
+
+	/// The Subject behind the actor, who must belong to `tenant`. A Deployment
+	/// Administrator is in no Tenant.
+	pub(crate) fn in_tenant(&self, tenant: &str) -> Result<&SubjectIdentity> {
+		match self {
+			Self::Subject(identity) if identity.tenant == tenant => Ok(identity),
+			_ => Err(Error::Forbidden),
+		}
+	}
 }
 
 impl SubjectIdentity {
@@ -237,6 +281,29 @@ impl SubjectIdentity {
 		pool: &crate::database::native::Pool,
 		persist: bool,
 	) -> Result<()> {
+		let row = pool
+			.scoped(&self.tenancy()?, async |tx| self.binding(&mut **tx).await)
+			.await?;
+		if let Some(id) = self.removed_binding(pool, row).await? {
+			if persist {
+				Self::retire_binding(pool, id).await?;
+			}
+			return Err(Error::Forbidden);
+		}
+		Ok(())
+	}
+
+	/// A Queue reader already holds a Tenant transaction. Retiring a missing
+	/// Binding affects all Tenants and must wait until that owner releases it.
+	pub(super) async fn removed_binding_in(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+	) -> Result<Option<Uuid>> {
+		let row = self.binding(&mut **tx).await?;
+		self.removed_binding(tx.pool(), row).await
+	}
+
+	async fn binding(&self, tx: &mut dyn TransactionExecutor) -> Result<Option<(Uuid, String)>> {
 		let col = |table: &str, name: &str| Expr::col((Alias::new(table), Alias::new(name)));
 		let query = Query::select()
 			.columns(
@@ -266,16 +333,19 @@ impl SubjectIdentity {
 					),
 			)
 			.to_string(PostgresQueryBuilder);
-		let row: Option<(Uuid, String)> = pool
-			.scoped(&self.tenancy()?, async |tx| {
-				crate::database::native::query_as(&query)
-					.columns(&["id", "issuer"])
-					.fetch_optional(&mut **tx)
-					.await
-			})
-			.await?;
+		crate::database::native::query_as(&query)
+			.columns(&["id", "issuer"])
+			.fetch_optional(tx)
+			.await
+	}
+
+	async fn removed_binding(
+		&self,
+		pool: &crate::database::native::Pool,
+		row: Option<(Uuid, String)>,
+	) -> Result<Option<Uuid>> {
 		let Some((id, issuer)) = row else {
-			return Ok(());
+			return Ok(None);
 		};
 		if let Some(authority) = pool.dashboard_policy().and_then(|policy| policy.authority) {
 			if let Some(session) = &self.http_session {
@@ -290,12 +360,15 @@ impl SubjectIdentity {
 				authority.validate_origin(id).await?;
 			}
 		}
-		if admits_identity(pool.dashboard_policy().as_ref(), &issuer) {
-			return Ok(());
-		}
-		if persist
-			&& crate::apps::identity::models::DashboardIdentity::disable_if_current(pool, id, None)
-				.await?
+		Ok((!admits_identity(pool.dashboard_policy().as_ref(), &issuer)).then_some(id))
+	}
+
+	pub(super) async fn retire_binding(
+		pool: &crate::database::native::Pool,
+		id: Uuid,
+	) -> Result<()> {
+		if crate::apps::identity::models::DashboardIdentity::disable_if_current(pool, id, None)
+			.await?
 		{
 			// The identity's Runs may belong to any Tenant.
 			let scope = TenancyScope::Deployment(DeploymentScopeReason::IdentityStatus);
@@ -307,7 +380,7 @@ impl SubjectIdentity {
 			})
 			.await?;
 		}
-		Err(Error::Forbidden)
+		Ok(())
 	}
 	pub(crate) async fn lock_native(
 		&self,
@@ -332,8 +405,51 @@ impl SubjectIdentity {
 		self.lock_holder(tx, snapshot, policy).await
 	}
 
+	/// A moved Node owns its non-user credentials. Keep Tenant-wide
+	/// credentials and browser sessions on the separate authority connection
+	/// through the Node commit. Never trust an unrelated local user record.
+	pub(crate) async fn lock_on_copy(
+		&self,
+		directory: &crate::store::Store,
+		tx: &mut dyn TransactionExecutor,
+		node: &str,
+		home: &str,
+		read: bool,
+	) -> Result<(Snapshot, Option<crate::database::native::Transaction>)> {
+		let policy = directory.pool.dashboard_policy();
+		let local = AuthorizationBundle::lock_snapshot(tx, &self.tenant, false).await?;
+		let owners = subject_nodes(&local, &self.subject)?;
+		if owners.iter().any(|owner| *owner != node)
+			|| (!owners.is_empty() && self.http_session.is_some())
+		{
+			return Err(Error::Forbidden);
+		}
+		let local_bearer = !owners.is_empty();
+		if read && local_bearer {
+			return Ok((self.lock_holder(tx, local, policy.as_ref()).await?, None));
+		}
+		let pool = directory.cells.pool(&directory.pool, home).await?;
+		crate::database::native::in_other_cell(self.check_binding(&pool)).await?;
+		let mut authority = pool.begin_in_cell(&self.tenancy()?).await?;
+		let snapshot = if local_bearer {
+			match AuthorizationBundle::lock_snapshot(&mut *authority, &self.tenant, false).await {
+				Ok(current) if current.revision != local.revision => {
+					Err(Error::Unavailable("Node policy is catching up".into()))
+				}
+				Ok(current) => self.lock_holder(tx, current, policy.as_ref()).await,
+				Err(error) => Err(error),
+			}
+		} else {
+			self.lock_with_mode(&mut authority, false).await
+		};
+		match snapshot {
+			Ok(snapshot) => Ok((snapshot, Some(authority))),
+			Err(error) => Err(authority.abandon(error).await),
+		}
+	}
+
 	/// Locks this subject's credential and session under an already-held policy.
-	async fn lock_holder(
+	pub(crate) async fn lock_holder(
 		&self,
 		tx: &mut dyn TransactionExecutor,
 		snapshot: Snapshot,
@@ -370,10 +486,47 @@ impl SubjectIdentity {
 		exclusive: bool,
 	) -> Result<Snapshot> {
 		let snapshot = Authorization::load_with_mode(tx, &self.tenant, exclusive).await?;
-		self.lock_credential(tx).await?;
-		require_live_subject(&mut **tx, &snapshot, &self.subject).await?;
-		self.session_current(tx, true).await?;
+		self.lock_under_policy(tx, &snapshot).await?;
 		Ok(snapshot)
+	}
+
+	/// [`Self::lock_with_mode`] for a saved authority that may hold no
+	/// credential: a Node of the same Tenant acting for one of its subjects
+	/// (ADR 0064). Its policy and its subject are what keeps it valid.
+	pub(crate) async fn lock_saved(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+	) -> Result<Snapshot> {
+		if !self.credential_id.is_nil() {
+			return self.lock_with_mode(tx, false).await;
+		}
+		let snapshot = Authorization::load_with_mode(tx, &self.tenant, false).await?;
+		require_live_subject(&mut **tx, &snapshot, &self.subject).await?;
+		Ok(snapshot)
+	}
+
+	pub(super) async fn lock_under_policy(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		snapshot: &Snapshot,
+	) -> Result<()> {
+		self.lock_credential(tx).await?;
+		require_live_subject(&mut **tx, snapshot, &self.subject).await?;
+		self.session_current(tx, true).await
+	}
+
+	/// Re-validates the policy/session checks for a borrowed recipient that uses
+	/// the owner's already-locked Credential in the same transaction, avoiding
+	/// a redundant late `DashboardMappings` (530) probe when no mapping row existed.
+	pub(super) async fn recheck_same_credential(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		snapshot: &Snapshot,
+	) -> Result<()> {
+		let common_policy = tx.pool().dashboard_policy();
+		self.validate_common(tx, common_policy.as_ref()).await?;
+		require_live_subject(&mut **tx, snapshot, &self.subject).await?;
+		self.session_current(tx, true).await
 	}
 
 	/// Check another saved publisher on the already-held policy transaction.
@@ -383,141 +536,14 @@ impl SubjectIdentity {
 	) -> Result<()> {
 		let common_policy = tx.pool().dashboard_policy();
 		self.validate_common(tx, common_policy.as_ref()).await?;
-		let valid: Option<(Uuid, Option<Uuid>)> = {
-			let query_bind_1 = self.credential_id;
-			let query_bind_2 = &self.tenant;
-			let query_bind_3 = &self.subject;
-			crate::database::native::query_as(
-				&Query::select()
-					.columns([Alias::new("id"), Alias::new("mapping_id")])
-					.from(Alias::new("authorization_credentials"))
-					.and_where(
-						Condition::all()
-							.add(
-								reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id"))).eq(
-									SimpleExpr::CustomWithExpr(
-										"(?)".to_owned(),
-										vec![Expr::value(query_bind_1.to_owned()).into()],
-									),
-								),
-							)
-							.add(
-								reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("tenant")))
-									.eq(SimpleExpr::CustomWithExpr(
-										"(?)".to_owned(),
-										vec![Expr::value(query_bind_2.to_owned()).into()],
-									)),
-							)
-							.add(
-								reinhardt::query::SimpleExpr::from(Expr::col(Alias::new(
-									"subject",
-								)))
-								.eq(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_3.to_owned()).into()],
-								)),
-							)
-							.add(Expr::col(Alias::new("revoked_at")).is_null())
-							.add(Expr::cust("expires_at>clock_timestamp()")),
-					)
-					.lock(LockType::Share)
-					.to_string(PostgresQueryBuilder),
-			)
-			.columns(&["id", "mapping_id"])
-			.fetch_optional(&mut **tx)
-			.await?
-		};
-		let Some((_, issued_through)) = valid else {
-			AuthorizationCredential::explain_ended(
-				tx,
-				self.credential_id,
-				&self.tenant,
-				&self.subject,
-			)
-			.await?;
-			return Err(Error::Unauthorized);
-		};
-		AuthorizationCredential::lock_parent(tx, self.credential_id, &self.tenant, &self.subject)
-			.await?;
-		// Dashboard credentials are never exported as bearer secrets. Their
-		// original mapping and external identity remain part of every durable
-		// execution lease, including leases obtained after browser logout. A
-		// credential a member issued for itself follows the Mapping it was
-		// issued through in the same way (ADR 0063).
-		let mapping: Option<(Uuid, bool, String)> = {
-			let (column, query_bind_1) = match issued_through {
-				Some(mapping) => ("id", mapping),
-				None => ("credential_id", self.credential_id),
-			};
-			crate::database::native::query_as(
-				&Query::select()
-					.columns([
-						Alias::new("identity_id"),
-						Alias::new("enabled"),
-						Alias::new("tenant"),
-					])
-					.from(Alias::new("dashboard_mappings"))
-					.and_where(
-						reinhardt::query::SimpleExpr::from(Expr::col(Alias::new(column))).eq(
-							SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_1.to_owned()).into()],
-							),
-						),
-					)
-					.lock(LockType::Share)
-					.to_string(PostgresQueryBuilder),
-			)
-			.columns(&["identity_id", "enabled", "tenant"])
-			.fetch_optional(&mut **tx)
-			.await?
-		};
-		if let Some((identity_id, mapping_enabled, mapping_tenant)) = mapping {
-			if !mapping_enabled {
-				return Err(Error::CredentialForbidden(
-					crate::error::CredentialReason::MappingDisabled,
-				));
-			}
-			if mapping_tenant != self.tenant {
-				return Err(Error::Forbidden);
-			}
-			let validity: Option<IdentityValidity> = {
-				let query_bind_1 = identity_id;
-				crate::database::native::query_as(
-					&Query::select()
-						.columns([
-							Alias::new("issuer"),
-							Alias::new("last_valid_at"),
-							Alias::new("disabled_at"),
-						])
-						.from(Alias::new("dashboard_identities"))
-						.and_where(
-							reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id"))).eq(
-								SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_1.to_owned()).into()],
-								),
-							),
-						)
-						.lock(LockType::Share)
-						.to_string(PostgresQueryBuilder),
-				)
-				.columns(&["issuer", "last_valid_at", "disabled_at"])
-				.fetch_optional(&mut **tx)
-				.await?
-			};
-			let (issuer, valid, disabled) = validity.ok_or(Error::Forbidden)?;
-			require_dashboard_mapping(
-				tx.pool().dashboard_policy().as_ref(),
-				&issuer,
-				&mapping_tenant,
-			)?;
-			validate_local_status(
-				tx.pool().dashboard_policy().as_ref(),
-				Some((issuer, valid, disabled)),
-			)?;
-		}
-		Ok(())
+		AuthorizationCredential::lock_valid(
+			&mut **tx,
+			self.credential_id,
+			&self.tenant,
+			&self.subject,
+			common_policy.as_ref(),
+		)
+		.await
 	}
 
 	/// Original source authority is checked independently of a departed browser
@@ -580,11 +606,7 @@ impl SubjectIdentity {
 }
 
 impl HttpSession {
-	pub(crate) async fn current<E: TransactionExecutor + ?Sized>(
-		&self,
-		tx: &mut E,
-		lock: bool,
-	) -> Result<()> {
+	pub(crate) async fn current(&self, tx: &mut dyn TransactionExecutor, lock: bool) -> Result<()> {
 		if let Some(authority) = &self.common_authority {
 			authority
 				.check_interactive(
@@ -595,21 +617,35 @@ impl HttpSession {
 				.await?;
 		}
 		let mut query = Query::select();
-		query.column(Alias::new("id")).from(Alias::new("dashboard_sessions"))
-			.and_where(Expr::cust("id=$1 AND identity_id=$2 AND revoked_at IS NULL AND expires_at>clock_timestamp() AND last_activity_at>clock_timestamp()-$3::bigint*interval '1 second'"));
+		query
+			.column(Alias::new("id"))
+			.from(Alias::new("dashboard_sessions"))
+			.and_where(Expr::col("id").eq(Expr::value(self.id)))
+			.and_where(Expr::col("identity_id").eq(Expr::value(self.identity_id)))
+			.and_where(Expr::col("revoked_at").is_null())
+			.and_where(Expr::cust("expires_at > clock_timestamp()"))
+			.and_where(Expr::cust_with_values(
+				"last_activity_at > clock_timestamp() - ?::bigint * interval '1 second'",
+				[Expr::value(self.idle_seconds)],
+			));
 		if let Some(expires) = self.access_expires_at {
 			query.and_where(Expr::value(expires).gt(Expr::cust("clock_timestamp()")));
 		}
-		if lock {
-			query.lock(LockType::Share);
-		}
-		let valid: Option<Uuid> =
+		let valid: Option<Uuid> = if lock {
+			crate::database::lock_order::scalar_optional(
+				&mut *tx,
+				crate::database::lock_order::LockResource::DashboardSessions,
+				vec![crate::database::lock_order::LockKey::Uuid(self.id)],
+				crate::database::lock_order::LockMode::Share,
+				None,
+				query,
+			)
+			.await?
+		} else {
 			crate::database::native::query_scalar(&query.to_string(PostgresQueryBuilder))
-				.bind(self.id)
-				.bind(self.identity_id)
-				.bind(self.idle_seconds)
 				.scalar_optional(&mut *tx)
-				.await?;
+				.await?
+		};
 		if valid.is_none() {
 			return Err(Error::Unauthorized);
 		}
@@ -656,8 +692,6 @@ pub(crate) fn validate_local_status(
 	}
 	validate_dashboard_status(validity)
 }
-
-use reinhardt::query::SimpleExpr;
 
 /// Whether `issuer` reports Account Status: only the sign-in a build adds
 /// reads it, for the issuers it owns.

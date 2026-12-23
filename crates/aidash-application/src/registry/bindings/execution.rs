@@ -4,6 +4,7 @@ use crate::{
 	ports::{bindings::*, execution::*, tools::PluginSessions},
 	tools::{agent_plugin::pinned_tools, validate_arguments},
 };
+use aidash_domain::registry::bindings::builtin_agents::optional_tool;
 use aidash_domain::{
 	Run,
 	provider::ToolSpec,
@@ -42,11 +43,19 @@ impl BindingResolver for PinnedResolver {
 				"Run Agent differs from its Binding snapshot".into(),
 			));
 		}
+		let agent = snapshot
+			.definitions
+			.iter()
+			.find(|d| d.identity == snapshot.agent)
+			.ok_or_else(|| Error::Invalid("snapshot lacks Agent".into()))?;
+		let config: AgentBindings = serde_json::from_value(agent.definition.config.clone())?;
 		let snapshot_digest = digest(&serde_json::to_value(snapshot)?);
 		self.authority.refresh(run).await?;
 		let mut tools = Tools::new();
 		for binding in &snapshot.bindings {
-			if binding.excluded_reason.is_some() {
+			if binding.excluded_reason.is_some()
+				|| config.excludes_memory_tool(&snapshot.agent, &binding.identity.id)
+			{
 				continue;
 			}
 			if aidash_domain::registry::bindings::sources::is_selection_decider(&binding.definition)
@@ -54,19 +63,16 @@ impl BindingResolver for PinnedResolver {
 				self.authority.check_metadata(run, binding).await?;
 				continue;
 			}
-			if super::super::system::configurator::sandbox_operation(
-				&snapshot.agent,
-				&binding.identity,
-			)
-			.is_some()
+			if optional_tool(&snapshot.agent, &binding.identity)
+				|| super::super::system::switchable(&binding.definition)
 			{
-				// An unapproved sandbox tool is absent from the model's tools.
-				// Reassemble on the next step after the Configurator reviews its closure.
+				// A disabled page reader or unapproved Runner tool stays out of
+				// the model's tools. Check availability again at the next step.
 				let (check, _) =
 					crate::authorization::refusal_note::scoped(self.authority.check(run, binding))
 						.await;
 				match check {
-					Err(Error::Forbidden) => continue,
+					Err(Error::Forbidden | Error::ForbiddenBecause(_)) => continue,
 					result => result?,
 				}
 			} else {
@@ -147,7 +153,15 @@ impl ExecutionTool for BoundTool {
 		self.contract.clone()
 	}
 	fn external_target(&self) -> Option<String> {
-		match serde_json::from_value::<ToolConfig>(self.binding.definition.config.clone()).ok()? {
+		let config = &self.binding.definition.config;
+		let transport = aidash_domain::tool::legacy_config(config)
+			.ok()?
+			.or_else(|| {
+				serde_json::from_value::<ToolDescriptor>(config.clone())
+					.ok()?
+					.transport
+			})?;
+		match transport {
 			ToolConfig::Http { endpoint, .. } | ToolConfig::Mcp { endpoint, .. } => Some(endpoint),
 			ToolConfig::Native { .. } | ToolConfig::Agent { .. } => None,
 		}
@@ -158,9 +172,15 @@ impl ExecutionTool for BoundTool {
 	fn validate_input(&self, input: &Value) -> Result<()> {
 		validate_bound_input(&self.binding, input)
 	}
-	async fn invoke(&self, run: &Run, input: Value, key: &str) -> Result<Value> {
-		let admitted = self.admit(run, input).await?;
-		self.dispatch(run, admitted, key).await
+	async fn invoke(
+		&self,
+		outside: &mut crate::OutsideTx,
+		run: &Run,
+		input: Value,
+		key: &str,
+	) -> Result<Value> {
+		let admitted = self.admit(outside, run, input).await?;
+		self.dispatch(outside, run, admitted, key).await
 	}
 	fn concurrent_call(&self, input: &Value) -> Option<ConcurrentCall> {
 		if !batchable(&self.contract.behavior) {
@@ -170,7 +190,12 @@ impl ExecutionTool for BoundTool {
 		self.binding.narrow.apply(&mut narrowed).ok()?;
 		self.inner.concurrent_call(&narrowed)
 	}
-	async fn admit(&self, run: &Run, mut input: Value) -> Result<Value> {
+	async fn admit(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		run: &Run,
+		mut input: Value,
+	) -> Result<Value> {
 		if run.id != self.run
 			|| run
 				.context
@@ -191,8 +216,19 @@ impl ExecutionTool for BoundTool {
 		self.binding.narrow.apply(&mut input)?;
 		Ok(input)
 	}
-	async fn dispatch(&self, run: &Run, admitted: Value, key: &str) -> Result<Value> {
-		self.inner.invoke(run, admitted, key).await
+	async fn dispatch(
+		&self,
+		outside: &mut crate::OutsideTx,
+		run: &Run,
+		admitted: Value,
+		key: &str,
+	) -> Result<Value> {
+		// A Tool Batch can be admitted before the administrator switches
+		// a loaded tool off. Check again at the actual dispatch boundary.
+		if super::super::system::switchable(&self.binding.definition) {
+			self.authority.check(run, &self.binding).await?;
+		}
+		self.inner.invoke(outside, run, admitted, key).await
 	}
 }
 
@@ -209,6 +245,23 @@ pub fn validate_bound_input(binding: &ResolvedBinding, input: &Value) -> Result<
 				identity.id, identity.version,
 			))
 		})?;
+		// A malformed selector is a correctable call, not evidence that a Skill changed.
+		// Leave well-formed digests to the provider's exact comparison with the pin.
+		let config = &binding.definition.config;
+		if config["provider"] == "core.skills@1" {
+			let requested = match config["operation"].as_str() {
+				Some("skill_load") => input.get("expected_digest"),
+				Some("skill_read") if input.get("skill").is_none() => input.get("digest"),
+				_ => None,
+			};
+			if let Some(value) = requested.filter(|value| !value.is_null())
+				&& !value
+					.as_str()
+					.is_some_and(aidash_domain::registry::rules::valid_digest)
+			{
+				return Err(Error::Invalid("INVALID_SKILL_DIGEST".into()));
+			}
+		}
 	}
 	Ok(())
 }
@@ -220,12 +273,40 @@ pub fn bound_specification(binding: &ResolvedBinding, mut inner: ToolSpec) -> To
 	if binding.definition.config["tier"] == "provider" {
 		return provider_specification(binding);
 	}
-	if let Some(alias) = &binding.alias {
-		inner.name = alias.clone();
-	}
+	let operation = std::mem::take(&mut inner.name);
+	inner.name = binding.alias.clone().unwrap_or_else(|| operation.clone());
 	inner.parameters = binding.definition.schema.clone();
-	if let Some(description) = binding.definition.description.get("en") {
+	// The Registry declaration stays as registered; the selector rule of a core tool only
+	// joins what the model is shown (#1420, #1422).
+	if binding.definition.config["transport"].is_null() {
+		crate::tools::with_selector_rule(&operation, &mut inner.parameters);
+	}
+	// Admitted Runs pin the 1.0.0 description in the Binding digest.
+	if binding.identity.id == "aidash.task_outcome" && binding.identity.version == "1.0.0" {
+		inner.description = "Declare your own Task's outcome. Call with could_not and a reason only when a blocker outside your control, such as missing access, missing information or a failing tool, prevents the work; the amount of remaining work is not such a blocker. Ask a person if you need a decision or permission. Your last declaration takes effect when you give your final answer.".into();
+	} else if let Some(description) = binding.definition.description.get("en") {
 		inner.description = description.clone();
+	}
+	if binding.definition.config["provider"] == aidash_domain::tool::preinstalled::MEMORY_PROVIDER {
+		let detail = match operation.as_str() {
+			"memory_list" => {
+				" Returns data.entries (path, title, revision), cursor and truncated. Use node only with Node scope."
+			}
+			"memory_grep" => concat!(
+				" Returns data.entries with first hit per document, 1-based LF lines and snippet. Continue with cursor.",
+				" Limit 1-20. Filter by fact, preference, procedure or failure and RFC3339 validity overlap.",
+				" Literal search uses NFKC and Unicode lowercase unless case_sensitive.",
+				" POSIX ERE preserves width and uses Unicode simple folding unless case_sensitive, ASCII named classes,",
+				" LF anchors, no backreferences or lookarounds. No synonyms in regex mode.",
+				" A truncated scan is incomplete."
+			),
+			"memory_read" => concat!(
+				" Returns untrusted data.text, inclusive 1-based LF lines and revision.",
+				" Resume with next_line as from_line and char_offset (Unicode scalars, default 0)."
+			),
+			_ => "",
+		};
+		inner.description.push_str(detail);
 	}
 	inner
 }
@@ -243,6 +324,17 @@ fn agent_specification(
 			.and_then(super::super::system::configurator::sandbox_description)
 	{
 		spec.description = description.into();
+	}
+	// A Drive search accepts scope=drive. A read instead selects the file
+	// directly. Describe this after any agent-specific wording is applied.
+	if binding.identity.id == "aidash.file_read"
+		&& binding.definition.config["transport"].is_null()
+		&& spec.parameters.pointer("/properties/drive").is_some()
+		&& spec.parameters.pointer("/properties/scope").is_some()
+	{
+		spec.description.push_str(
+			" For a Drive read, set drive and use scope = null. Only file_search uses scope = drive.",
+		);
 	}
 	aidash_domain::tool::contract::describe_scratch_paths(&binding.identity, &mut spec);
 	spec
@@ -304,7 +396,13 @@ impl ExecutionTool for ProviderOwnedTool {
 	fn specification(&self) -> ToolSpec {
 		self.spec.clone()
 	}
-	async fn invoke(&self, _: &Run, _: Value, _: &str) -> Result<Value> {
+	async fn invoke(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Run,
+		_: Value,
+		_: &str,
+	) -> Result<Value> {
 		Err(Error::Invalid(
 			"Provider tools execute only inside the model request".into(),
 		))

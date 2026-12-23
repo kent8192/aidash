@@ -18,7 +18,7 @@ use openidconnect::{
 	core::{CoreJsonWebKeySet, CoreRsaPrivateSigningKey},
 };
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -288,15 +288,13 @@ async fn desktop_authentication_bursts_complete_with_one_pool_connection(
 #[case(false)]
 #[case(true)]
 #[tokio::test]
-async fn deployment_administrator_token_with_desktop_prefix_retains_api_access(
+async fn host_token_retains_api_access_with_or_without_desktop_sign_in(
 	#[future(awt)]
 	#[from(review_fixture)]
 	fixture: Fixture,
 	#[case] oidc_enabled: bool,
 ) {
 	let mut fixture = fixture;
-	fixture.f.config.api_token =
-		format!("aidash_desktop_{}", "deployment_administrator".repeat(10));
 	if !oidc_enabled {
 		fixture.f.config.oidc = None;
 	}
@@ -310,7 +308,17 @@ async fn deployment_administrator_token_with_desktop_prefix_retains_api_access(
 	)
 	.await;
 	let app = fixture.app.clone();
-	let token = format!("Bearer {}", fixture.f.config.api_token);
+	// The administrator belongs to the issuer that sign-in is configured for, if any.
+	let issuer = fixture
+		.f
+		.config
+		.oidc
+		.as_ref()
+		.map_or("https://accounts.google.com", |oidc| &oidc.issuer);
+	let token = format!(
+		"Bearer {}",
+		common::administrator_token_for_issuer(&fixture.f.store.pool, issuer).await
+	);
 	let response = request(
 		&app,
 		"GET",
@@ -430,15 +438,30 @@ async fn backchannel_logout_revokes_a_concurrently_issued_desktop_session(
 		.execute(fixture.f.store.pool.driver())
 		.await
 		.unwrap();
-	let mut tx = fixture.f.store.pool.driver().begin().await.unwrap();
+	let mut tx = fixture
+		.f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
 	// The exchange obtains identity SHARE before waiting for this browser row.
-	let lock = Query::select()
-		.column(Alias::new("id"))
-		.from(Alias::new("dashboard_sessions"))
-		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(fixture.browser)))
-		.lock(LockType::Update)
-		.to_string(PostgresQueryBuilder);
-	sqlx::query(&lock).fetch_one(&mut *tx).await.unwrap();
+	aidash_server::database::lock_order::scalar_one::<uuid::Uuid>(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::DashboardSessions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			fixture.browser,
+		)],
+		aidash_server::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("dashboard_sessions"))
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(fixture.browser)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
 	let issuing = tokio::spawn({
 		let app = app.clone();
 		async move { exchange(&app, input).await }
@@ -497,14 +520,29 @@ async fn handoff_cannot_issue_after_backchannel_logout_wins_identity_lock(
 ) {
 	let input = fixture.handoff().await;
 	let app = fixture.app.clone();
-	let mut tx = fixture.f.store.pool.driver().begin().await.unwrap();
-	let lock = Query::select()
-		.column(Alias::new("id"))
-		.from(Alias::new("dashboard_sessions"))
-		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(fixture.browser)))
-		.lock(LockType::Share)
-		.to_string(PostgresQueryBuilder);
-	sqlx::query(&lock).fetch_one(&mut *tx).await.unwrap();
+	let mut tx = fixture
+		.f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	aidash_server::database::lock_order::scalar_one::<uuid::Uuid>(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::DashboardSessions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			fixture.browser,
+		)],
+		aidash_server::database::lock_order::LockMode::Share,
+		None,
+		Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("dashboard_sessions"))
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(fixture.browser)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
 	let revoking = tokio::spawn({
 		let app = app.clone();
 		let token = fixture.logout_token("both");

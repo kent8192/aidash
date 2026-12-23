@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
 	generation::test_support,
-	ports::{catalog::CatalogScope, generation::reservation::GenerationReservationSession},
+	ports::{catalog::CatalogScope, generation::reservation::GenerationReservationScope},
 };
 use aidash_domain::{
 	generation::{
@@ -145,7 +145,7 @@ async fn point(world: &World, name: String) -> Result<()> {
 		return Err(Error::Forbidden);
 	}
 	if fail {
-		return Err(Error::External("adapter failure".into()));
+		return Err(Error::Internal("adapter failure".into()));
 	}
 	if pause {
 		std::future::pending::<()>().await;
@@ -266,20 +266,36 @@ impl GenerationReservationRepository for Repository {
 	fn node_id(&self) -> &str {
 		"aidash://origin"
 	}
-	async fn begin(&self) -> Result<Box<dyn GenerationReservationSession>> {
+	async fn reserve_all(
+		&self,
+		jobs: &[Request],
+		usage: &Usage,
+		digest: &str,
+	) -> Result<Vec<Reserved>> {
 		point(&self.0, "begin".into()).await?;
-		let mut state = self.0.0.lock().unwrap();
-		state.active += 1;
-		Ok(Box::new(Session {
-			world: self.0.clone(),
-			existing: state.existing.clone(),
-			effects: vec![],
-			committed: false,
-		}))
+		let mut session = {
+			let mut state = self.0.0.lock().unwrap();
+			state.active += 1;
+			Session {
+				world: self.0.clone(),
+				existing: state.existing.clone(),
+				effects: vec![],
+				committed: false,
+			}
+		};
+		let reserved = reserve_in(&mut session, self.node_id(), jobs, usage, digest).await?;
+		point(&session.world, "commit".into()).await?;
+		{
+			let mut state = session.world.0.lock().unwrap();
+			state.committed.append(&mut session.effects);
+			state.existing = session.existing.clone();
+		}
+		session.committed = true;
+		Ok(reserved)
 	}
 }
 #[async_trait]
-impl GenerationReservationSession for Session {
+impl GenerationReservationScope for Session {
 	async fn lock_attempt(&mut self, attempt: Uuid, _: &str) -> Result<Attempt> {
 		assert_eq!(attempt, Uuid::from_u128(2));
 		point(&self.world, "attempt".into()).await?;
@@ -314,16 +330,6 @@ impl GenerationReservationSession for Session {
 			},
 		);
 		self.effects.push(format!("insert:{}", job.id));
-		Ok(())
-	}
-	async fn commit(mut self: Box<Self>) -> Result<()> {
-		point(&self.world, "commit".into()).await?;
-		{
-			let mut state = self.world.0.lock().unwrap();
-			state.committed.append(&mut self.effects);
-			state.existing = self.existing.clone();
-		}
-		self.committed = true;
 		Ok(())
 	}
 }
@@ -706,7 +712,7 @@ async fn adapter_failures_return_no_receipts_or_partial_debits(
 	world.0.lock().unwrap().fail = Some(phase);
 	let (mut authority, repository) = adapters(&world);
 	assert!(
-		matches!(reserve(&mut authority,&repository,&usage).await,Err(Error::External(ref message)) if message=="adapter failure")
+		matches!(reserve(&mut authority,&repository,&usage).await,Err(Error::Internal(ref message)) if message=="adapter failure")
 	);
 	world.clean();
 }

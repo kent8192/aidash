@@ -1,4 +1,9 @@
 //! Aidash backend, implemented by Reinhardt applications.
+// The Conductor settlement chain (`judge::settle_ready_items`) and nested remote
+// command futures exceed rustc's default query depth of 128. The limit is
+// compile-time bookkeeping only; prefer boxing a future at a module boundary
+// before raising it again.
+#![recursion_limit = "256"]
 #![cfg_attr(test, allow(clippy::disallowed_methods))] // Unit-test fixtures reach the database outside a tenancy scope.
 extern crate self as aidash_server;
 
@@ -10,7 +15,8 @@ pub mod apps;
 pub mod config;
 pub mod error;
 pub mod http;
-pub(crate) mod response;
+/// Process telemetry: stderr logs and OTLP export (#1428).
+pub(crate) mod telemetry;
 pub use apps::execution::context;
 pub use apps::execution::repositories::store;
 pub use apps::execution::{activation, capabilities, generation};
@@ -38,6 +44,8 @@ pub use apps::execution::services::capabilities as tool;
 pub(crate) mod api_schema;
 
 pub mod bootstrap;
+
+pub mod cache;
 
 pub mod database;
 

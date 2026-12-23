@@ -8,6 +8,7 @@ use aidash_application::{
 	provider_credentials::{ClientBinding, Store},
 };
 use aidash_capability::tenant_secret::sealed;
+use aidash_capability::webhook;
 use async_trait::async_trait;
 use base64::Engine;
 use secrecy::{ExposeSecret, SecretString};
@@ -29,6 +30,31 @@ pub struct SecretManager {
 	oauth_prefix: String,
 	api: String,
 	metadata: String,
+}
+/// What Secret Manager answered to a request that reached it.
+enum Answer {
+	Done(Option<Value>),
+	/// 404
+	Missing,
+	/// 409
+	Conflict,
+}
+impl Answer {
+	fn value(self, missing_ok: bool) -> Result<Option<Value>> {
+		match self {
+			Self::Done(value) => Ok(value),
+			Self::Missing if missing_ok => Ok(None),
+			Self::Missing => Err(refused(reqwest::StatusCode::NOT_FOUND)),
+			Self::Conflict => Err(refused(reqwest::StatusCode::CONFLICT)),
+		}
+	}
+}
+fn refused(status: reqwest::StatusCode) -> Error {
+	Error::upstream(
+		aidash_application::upstream::Service::SecretStore,
+		"call",
+		format!("Secret Store request failed ({})", status.as_u16()),
+	)
 }
 impl SecretManager {
 	pub fn new(project: String, environment: String) -> Result<Self> {
@@ -75,7 +101,13 @@ impl SecretManager {
 		let oauth = format!("projects/{}/secrets/{}", self.project, self.oauth_prefix);
 		let id = resource
 			.strip_prefix(&credential)
-			.or_else(|| resource.strip_prefix(&tenant))
+			.or_else(|| {
+				resource.strip_prefix(&tenant).map(|suffix| {
+					suffix
+						.strip_prefix(webhook::SECRET_PREFIX)
+						.unwrap_or(suffix)
+				})
+			})
 			.or_else(|| resource.strip_prefix(&oauth))
 			.ok_or_else(|| {
 				Error::Invalid("Secret Store resource is outside its environment".into())
@@ -124,7 +156,11 @@ impl SecretManager {
 				.and_then(|v| v.to_str().ok())
 				!= Some("Google")
 		{
-			return Err(Error::External("Secret Store token is unavailable".into()));
+			return Err(Error::upstream(
+				aidash_application::upstream::Service::SecretStore,
+				"fetch token",
+				"Secret Store token is unavailable",
+			));
 		}
 		let token: Token = aidash_integrations::response::json(response, 16384).await?;
 		Ok(token.access_token)
@@ -136,6 +172,14 @@ impl SecretManager {
 		body: Option<Value>,
 		missing_ok: bool,
 	) -> Result<Option<Value>> {
+		self.send(method, path, body).await?.value(missing_ok)
+	}
+	async fn send(
+		&self,
+		method: reqwest::Method,
+		path: &str,
+		body: Option<Value>,
+	) -> Result<Answer> {
 		let token = self.token().await?;
 		let mut request = self
 			.client
@@ -148,55 +192,70 @@ impl SecretManager {
 			.send()
 			.await
 			.map_err(aidash_integrations::http_error)?;
-		if response.status() == reqwest::StatusCode::NOT_FOUND && missing_ok {
-			return Ok(None);
+		match response.status() {
+			reqwest::StatusCode::NOT_FOUND => return Ok(Answer::Missing),
+			reqwest::StatusCode::CONFLICT => return Ok(Answer::Conflict),
+			reqwest::StatusCode::NO_CONTENT => return Ok(Answer::Done(None)),
+			status if !status.is_success() => return Err(refused(status)),
+			_ => {}
 		}
-		if !response.status().is_success() {
-			return Err(Error::External(format!(
-				"Secret Store request failed ({})",
-				response.status().as_u16()
-			)));
-		}
-		if response.status() == reqwest::StatusCode::NO_CONTENT {
-			return Ok(None);
-		}
-		Ok(Some(
+		Ok(Answer::Done(Some(
 			aidash_integrations::response::json(response, 1024 * 1024)
 				.await
-				.map_err(|_| Error::External("Secret Store response is unavailable".into()))?,
-		))
+				.map_err(|_| {
+					Error::upstream(
+						aidash_application::upstream::Service::SecretStore,
+						"call",
+						"Secret Store response is unavailable",
+					)
+				})?,
+		)))
 	}
 	async fn create_resource(&self, resource: &str, labels: Value) -> Result<()> {
+		if self.try_create(resource, labels).await? {
+			return Ok(());
+		}
+		Err(refused(reqwest::StatusCode::CONFLICT))
+	}
+	/// Creates an empty secret and reports `false` when its name is taken.
+	async fn try_create(&self, resource: &str, labels: Value) -> Result<bool> {
 		self.validate_resource(resource)?;
 		let secret = resource
 			.rsplit('/')
 			.next()
 			.ok_or_else(|| Error::Invalid("invalid Secret Store resource".into()))?;
-		self.call(
-			reqwest::Method::POST,
-			&format!("projects/{}/secrets?secretId={secret}", self.project),
-			Some(json!({
-				"replication": {"userManaged": {"replicas": [{"location": "us-central1"}]}},
-				"labels": labels,
-			})),
-			false,
-		)
-		.await?;
+		let body = json!({
+			"replication": {"userManaged": {"replicas": [{"location": "us-central1"}]}},
+			"labels": labels,
+		});
+		match self
+			.send(
+				reqwest::Method::POST,
+				&format!("projects/{}/secrets?secretId={secret}", self.project),
+				Some(body),
+			)
+			.await?
+		{
+			Answer::Conflict => Ok(false),
+			answer => answer.value(false).map(|_| true),
+		}
+	}
+	/// Creates a secret that a retried write may continue. It keeps the
+	/// versions of one that is already there.
+	async fn ensure_resource(&self, resource: &str, labels: Value) -> Result<()> {
+		self.validate_resource(resource)?;
+		if self
+			.call(reqwest::Method::GET, resource, None, true)
+			.await?
+			.is_none()
+		{
+			self.try_create(resource, labels).await?;
+		}
 		Ok(())
 	}
 	async fn create_oauth_resource(&self, id: Uuid) -> Result<()> {
-		let resource = self.connection_resource(id);
-		// Retried OAuth writes must preserve the existing version inventory.
-		self.validate_resource(&resource)?;
-		if self
-			.call(reqwest::Method::GET, &resource, None, true)
-			.await?
-			.is_some()
-		{
-			return Ok(());
-		}
-		self.create_resource(
-			&resource,
+		self.ensure_resource(
+			&self.connection_resource(id),
 			json!({"environment":self.environment,"oauth-id":id.to_string()}),
 		)
 		.await
@@ -213,14 +272,55 @@ impl SecretManager {
 				false,
 			)
 			.await?
-			.ok_or_else(|| Error::External("Secret Store returned no version".into()))?;
-		let name = response["name"]
-			.as_str()
-			.ok_or_else(|| Error::External("Secret Store returned no version".into()))?;
+			.ok_or_else(|| {
+				Error::upstream(
+					aidash_application::upstream::Service::SecretStore,
+					"call",
+					"Secret Store returned no version",
+				)
+			})?;
+		let name = response["name"].as_str().ok_or_else(|| {
+			Error::upstream(
+				aidash_application::upstream::Service::SecretStore,
+				"call",
+				"Secret Store returned no version",
+			)
+		})?;
 		let id = name.rsplit('/').next().unwrap_or_default();
 		let version = format!("{resource}/versions/{id}");
 		self.validate_version(&version)?;
 		Ok(version)
+	}
+
+	pub(crate) fn webhook_resource(&self, trigger: Uuid) -> String {
+		format!(
+			"projects/{}/secrets/{}{}{trigger}",
+			self.project,
+			self.tenant_prefix,
+			webhook::SECRET_PREFIX
+		)
+	}
+
+	pub(crate) async fn add_webhook_version(
+		&self,
+		tenant: &str,
+		trigger: Uuid,
+		secret: &SecretString,
+	) -> Result<String> {
+		let resource = self.webhook_resource(trigger);
+		self.ensure_resource(
+			&resource,
+			json!({"environment": self.environment, "webhook-trigger-id": trigger.to_string()}),
+		)
+		.await?;
+		let payload = webhook::seal(tenant, trigger, secret)
+			.map_err(|_| Error::Invalid("invalid webhook signing secret".into()))?;
+		let version = self.add_version_bytes(&resource, &payload).await?;
+		Ok(version
+			.rsplit('/')
+			.next()
+			.expect("a version name has a numeric suffix")
+			.to_owned())
 	}
 }
 #[async_trait]
@@ -340,7 +440,13 @@ impl Store for SecretManager {
 		hosts: &[String],
 		value: &SecretString,
 	) -> Result<String> {
-		if !self.is_tenant_resource(resource) {
+		if !self.is_tenant_resource(resource)
+			|| resource.starts_with(&format!(
+				"projects/{}/secrets/{}{}",
+				self.project,
+				self.tenant_prefix,
+				webhook::SECRET_PREFIX
+			)) {
 			return Err(Error::Invalid("invalid Tenant Secret resource".into()));
 		}
 		self.validate_resource(resource)?;
@@ -373,7 +479,11 @@ impl Store for SecretManager {
 						continue;
 					}
 					let name = v["name"].as_str().ok_or_else(|| {
-						Error::External("Secret Store returned an invalid version".into())
+						Error::upstream(
+							aidash_application::upstream::Service::SecretStore,
+							"call",
+							"Secret Store returned an invalid version",
+						)
 					})?;
 					let version = format!(
 						"{resource}/versions/{}",
@@ -388,8 +498,10 @@ impl Store for SecretManager {
 				break;
 			}
 			if versions.len() > 10000 {
-				return Err(Error::External(
-					"Secret Store version inventory exceeds its limit".into(),
+				return Err(Error::upstream(
+					aidash_application::upstream::Service::SecretStore,
+					"call",
+					"Secret Store version inventory exceeds its limit",
 				));
 			}
 		}
@@ -432,8 +544,8 @@ impl Store for SecretManager {
 	async fn delete(&self, _tenant: &str, resource: &str) -> Result<()> {
 		self.validate_resource(resource)?;
 		self.call(reqwest::Method::DELETE, resource, None, true)
-			.await?;
-		Ok(())
+			.await
+			.map(drop)
 	}
 }
 #[cfg(test)]

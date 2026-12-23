@@ -1,4 +1,6 @@
 //! Two native HTTP nodes with disposable databases and controllable network links.
+#[path = "../../../execution/tests/support/administrator.rs"]
+mod administrator;
 use crate::native_database::{DatabaseFixture, DatabaseFuture, database};
 #[path = "../../../execution/tests/support/browser_context.rs"]
 pub(crate) mod browser_context;
@@ -240,7 +242,10 @@ impl Node {
 			.request(http::Method::GET, path)
 			.header(
 				"Authorization",
-				format!("Bearer {}", self.f.config.api_token),
+				format!(
+					"Bearer {}",
+					administrator::administrator_token(&self.f.store.pool).await
+				),
 			)
 			.send()
 			.await
@@ -259,7 +264,10 @@ impl Node {
 			.request(http::Method::POST, path)
 			.header(
 				"Authorization",
-				format!("Bearer {}", self.f.config.api_token),
+				format!(
+					"Bearer {}",
+					administrator::administrator_token(&self.f.store.pool).await
+				),
 			)
 			.json(body)
 			.send()
@@ -461,8 +469,8 @@ fn protocol_runtime(
 		let mut settings = settings_for(&database.url);
 		settings.deployment.id = format!("aidash://atomic-{suffix}");
 		settings.deployment.endpoint = guard.as_ref().unwrap().url.clone();
-		settings.deployment.api_token = "atomic-deployment-administrator-fixture-token".into();
-		settings.deployment.nats_url = "nats://127.0.0.1:0".into();
+
+		settings.deployment.nats_url = "tls://127.0.0.1:0".into();
 		// The Deployment signs with a key file, as `[deployment.key] file` names it.
 		let key = peering::KeyFile::generate();
 		peering::configure_key(&mut settings, &key);
@@ -510,7 +518,10 @@ fn protocol_client(
 			client
 				.set_header(
 					"Authorization",
-					&format!("Bearer {}", runtime.f.config.api_token),
+					&format!(
+						"Bearer {}",
+						administrator::administrator_token(&runtime.f.store.pool).await
+					),
 				)
 				.await
 				.unwrap();

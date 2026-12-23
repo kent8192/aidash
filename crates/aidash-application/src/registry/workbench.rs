@@ -173,6 +173,7 @@ pub async fn validate_content(
 	let mut entry: Entry = serde_json::from_value(draft.entry.clone())?;
 	let documents: Vec<ReferenceDocument> = serde_json::from_value(draft.documents.clone())?;
 	check_content(&entry, &documents, &draft.release_notes)?;
+	registry::selectors::pin(scope, &mut entry, node).await?;
 	// Sandbox tests and registration both start here, so behavioral evidence
 	// describes the configuration that is published, defaults included.
 	registry::apply_definition_defaults(scope, &mut entry).await;
@@ -196,6 +197,15 @@ pub async fn validate_content(
 			&serde_json::to_value(canonical)?,
 		)?)
 	};
+	registry::bindings::normalize_agent(
+		&mut registry::bindings::catalog::LookupCatalog {
+			definitions: scope,
+			node,
+		},
+		&mut entry,
+		node,
+	)
+	.await?;
 	let snapshot = if let Some(source) = &source {
 		let mut preview = registry::bindings::private::Preview { scope, source };
 		let mut catalog = registry::bindings::catalog::LookupCatalog {
@@ -254,11 +264,6 @@ pub async fn validate_content(
 			return Err(Error::Forbidden);
 		}
 	}
-	entry.binding_normalization = snapshot
-		.definitions
-		.iter()
-		.find(|definition| definition.identity == snapshot.agent)
-		.and_then(|definition| definition.definition.binding_normalization.clone());
 	Ok(entry)
 }
 #[cfg(test)]

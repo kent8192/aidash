@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 struct Fixture {
 	inherited: bool,
+	lease_ended: bool,
 	approved: BTreeSet<(String, String)>,
 	admissions: BTreeMap<(String, String), Entry>,
 	documents: Vec<Value>,
@@ -31,6 +32,7 @@ impl Fixture {
 	fn new() -> Self {
 		Self {
 			inherited: false,
+			lease_ended: false,
 			approved: BTreeSet::new(),
 			admissions: BTreeMap::new(),
 			documents: vec![definition("first"), definition("second")],
@@ -51,6 +53,9 @@ impl CatalogScope for Fixture {
 	}
 	fn inherited_lease(&self) -> bool {
 		self.inherited
+	}
+	fn lease_holds_locks(&self) -> bool {
+		self.inherited && !self.lease_ended
 	}
 	fn approved(&self, reference: &EntityRef) -> bool {
 		self.approved
@@ -139,7 +144,7 @@ impl CatalogScope for Fixture {
 		self.calls.push(format!("pinned:{}", entry.id));
 		match self.denied.as_deref() {
 			Some("pinned") => Err(Error::Forbidden),
-			Some("external") => Err(Error::External("fixture dependency read failed".into())),
+			Some("external") => Err(Error::Internal("fixture dependency read failed".into())),
 			_ => Ok(()),
 		}
 	}
@@ -207,6 +212,28 @@ async fn inherited_exact_read_reuses_its_outer_lock_and_rechecks_current_policy(
 			"remember:first"
 		]
 	);
+}
+#[rstest]
+#[tokio::test]
+async fn an_ended_lease_still_confines_the_catalog_but_holds_no_lock() {
+	let mut scope = Fixture::new();
+	scope.inherited = true;
+	scope.lease_ended = true;
+	scope.approved.insert(("first".into(), "1.0.0".into()));
+	entry(&mut scope, &reference("first"), "registry.read")
+		.await
+		.unwrap();
+	assert_eq!(
+		scope.calls,
+		vec![
+			"lock",
+			"document:first",
+			"require:first:registry.read",
+			"remember:first"
+		]
+	);
+	let result = entry(&mut scope, &reference("second"), "registry.read").await;
+	assert!(matches!(result, Err(Error::Forbidden)));
 }
 #[rstest]
 #[tokio::test]
@@ -461,7 +488,7 @@ async fn dependency_connection_failure_retains_the_external_retry_error() {
 	scope.denied = Some("external".into());
 	let result = get(&mut scope, &reference("first")).await;
 	assert!(
-		matches!(result,Err(Error::External(message)) if message=="fixture dependency read failed")
+		matches!(result,Err(Error::Internal(message)) if message=="fixture dependency read failed")
 	);
 }
 

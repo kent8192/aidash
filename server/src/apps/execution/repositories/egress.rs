@@ -6,6 +6,7 @@
 //! boundary (ADR 0136). A service is usable when it is on the Scratch Space and
 //! a Catalog Approval for the Space's Node, limited to no subjects or Agents,
 //! covers one of its versions; the newest such version is used.
+pub(crate) mod attachment;
 use super::super::capabilities::models::egress::{RequestRecord, RunRevocation};
 use crate::apps::identity::models::AuthorizationCatalog;
 use crate::apps::identity::repositories::{node_deletions, tenant_deletions};
@@ -27,107 +28,53 @@ use aidash_domain::egress::{
 	ExternalService, SERVICE_APPROVAL_LIMITED, SERVICE_METHOD_FORBIDDEN, SERVICE_NOT_APPROVED,
 	SERVICE_NOT_AVAILABLE, ScopeId,
 };
-use aidash_domain::external_agent::{CLAUDE_API_KEY_SECRET, CLAUDE_API_ORIGIN, TOOL};
+use aidash_domain::external_agent::{
+	CLAUDE_API_KEY_SECRET, CLAUDE_API_ORIGIN, SecretOwnerScope, TOOL,
+};
 use aidash_domain::scratch::ScratchState;
 use async_trait::async_trait;
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
-use hmac::{Hmac, Mac};
 use reinhardt::db::orm::Model;
-use secrecy::ExposeSecret as _;
-use serde::{Deserialize, Serialize};
-use sha2::Sha256;
 use std::sync::Arc;
 use uuid::Uuid;
 
-pub(crate) fn runner_key(store: &Store) -> Result<secrecy::SecretString> {
-	let runner = store
-		.capabilities
-		.0
-		.runner
-		.as_ref()
-		.ok_or_else(|| Error::Invalid("Egress gateway requires a Runner".into()))?;
-	let key = std::env::var(&runner.token_env)
-		.map_err(|_| Error::Invalid("Egress credential unavailable".into()))?;
-	Ok(secrecy::SecretString::from(key))
+/// Limits a call to the API key whose owner was fixed when the job was sent. A key
+/// that the person or the Tenant adds later must not take over a running job.
+pub(crate) fn key_of(
+	owner: SecretOwnerScope,
+	subject: &str,
+) -> (Option<&str>, aidash_domain::tool::SecretOwner) {
+	use aidash_domain::tool::SecretOwner;
+	match owner {
+		SecretOwnerScope::Personal => (Some(subject), SecretOwner::Personal),
+		// Without a person there is only the shared secret to find.
+		SecretOwnerScope::Tenant => (None, SecretOwner::Any),
+	}
 }
 
-const GATEWAY_TOKEN_DOMAIN: &[u8] = b"aidash-external-agent-gateway-v1\0";
-const GATEWAY_TOKEN_PREFIX: &str = "aidash-ea-gw-v1";
-
-#[derive(Serialize, Deserialize)]
-struct GatewayTokenPayload {
-	op: Uuid,
-	tenant: String,
-	subject: String,
-	exp: i64,
-}
-
-fn gateway_mac(key: &[u8], payload_b64: &str) -> Hmac<Sha256> {
-	let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts every key length");
-	mac.update(GATEWAY_TOKEN_DOMAIN);
-	mac.update(payload_b64.as_bytes());
-	mac
-}
-
-/// Mints an HMAC-signed per-operation gateway token bound to `(operation_id, tenant, subject, exp)`.
-pub(crate) fn mint_gateway_token(
-	key: &[u8],
-	operation_id: Uuid,
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn mint_gateway_token(
+	tx: &mut Transaction,
+	operation: Uuid,
+	run: Uuid,
 	tenant: &str,
 	subject: &str,
-	exp: i64,
-) -> aidash_application::Result<String> {
-	let payload = serde_json::to_vec(&GatewayTokenPayload {
-		op: operation_id,
-		tenant: tenant.to_owned(),
-		subject: subject.to_owned(),
-		exp,
-	})?;
-	let payload_b64 = URL_SAFE_NO_PAD.encode(payload);
-	let sig = gateway_mac(key, &payload_b64).finalize().into_bytes();
-	Ok(format!(
-		"{GATEWAY_TOKEN_PREFIX}.{payload_b64}.{}",
-		URL_SAFE_NO_PAD.encode(sig)
-	))
-}
-
-/// Verifies an HMAC-signed gateway token against `operation_id` and current time.
-pub(crate) fn verify_gateway_token(
-	key: &[u8],
-	operation_id: Uuid,
-	token: &str,
-) -> aidash_application::Result<(String, String, i64)> {
-	let mut parts = token.split('.');
-	let (Some(prefix), Some(payload_b64), Some(sig_b64), None) =
-		(parts.next(), parts.next(), parts.next(), parts.next())
-	else {
-		return Err(aidash_application::Error::Unauthorized);
-	};
-	if prefix != GATEWAY_TOKEN_PREFIX {
-		return Err(aidash_application::Error::Unauthorized);
+	key_owner: SecretOwnerScope,
+	expires: i64,
+) -> Result<String> {
+	super::egress_credentials::Owner {
+		kind: super::egress_credentials::EXTERNAL,
+		tenant,
+		space: None,
+		run: Some(run),
+		id: operation,
+		subject: Some(subject),
+		key_owner: Some(key_owner),
+		expires: Some(expires),
 	}
-	let sig = URL_SAFE_NO_PAD
-		.decode(sig_b64)
-		.map_err(|_| aidash_application::Error::Unauthorized)?;
-	gateway_mac(key, payload_b64)
-		.verify_slice(&sig)
-		.map_err(|_| aidash_application::Error::Unauthorized)?;
-	let raw = URL_SAFE_NO_PAD
-		.decode(payload_b64)
-		.map_err(|_| aidash_application::Error::Unauthorized)?;
-	let payload: GatewayTokenPayload =
-		serde_json::from_slice(&raw).map_err(|_| aidash_application::Error::Unauthorized)?;
-	if payload.op != operation_id
-		|| payload.tenant.is_empty()
-		|| payload.subject.is_empty()
-		|| Utc::now().timestamp() > payload.exp
-	{
-		return Err(aidash_application::Error::Unauthorized);
-	}
-	Ok((payload.tenant, payload.subject, payload.exp))
+	.issue(tx)
+	.await
 }
-
 pub(crate) fn resolve_gateway_origin(
 	egress: Option<&crate::apps::execution::capabilities::serializers::core::EgressSettings>,
 	env_endpoint: Option<&str>,
@@ -206,41 +153,60 @@ pub(crate) fn claude_secret_call(operation_id: Uuid, tenant: &str) -> SecretCall
 }
 
 async fn require_active_external_agent_operation(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	operation_id: Uuid,
 	tenant: &str,
 	subject: Option<&str>,
-) -> aidash_application::Result<()> {
+) -> aidash_application::Result<String> {
 	use crate::apps::execution::capabilities::models::CoreOperations;
-	let result: Result<()> = async {
-		let mut tx = store.pool.begin(&TenancyScope::tenant(tenant)?).await?;
-		if tenant_deletions::is_deleted(&mut *tx, tenant).await? {
-			return Err(Error::Forbidden);
-		}
-		let row = CoreOperations::objects()
-			.filter(CoreOperations::field_id().eq(operation_id))
-			.filter(CoreOperations::field_tenant().eq(tenant.to_owned()))
-			.filter(CoreOperations::field_kind().eq(TOOL.to_owned()))
-			.filter(CoreOperations::field_state().eq("running".to_owned()))
-			.all_with_executor(&mut *tx)
-			.await
-			.map_err(reinhardt::core::exception::Error::from)?
-			.pop()
-			.ok_or(Error::Forbidden)?;
-		if subject.is_some_and(|expected| row.principal != expected) {
-			return Err(Error::Forbidden);
-		}
-		if revoked(&mut tx, tenant, row.run_id).await? {
-			return Err(Error::Forbidden);
-		}
-		tx.commit().await
-	}
-	.await;
-	result.map_err(Into::into)
+	let scope = TenancyScope::tenant(tenant)?;
+	store
+		.pool
+		.scoped_with(outside, &scope, async |tx| {
+			if tenant_deletions::is_deleted(&mut **tx, tenant).await? {
+				return Err(Error::Forbidden);
+			}
+			let row = CoreOperations::objects()
+				.filter(CoreOperations::field_id().eq(operation_id))
+				.filter(CoreOperations::field_tenant().eq(tenant.to_owned()))
+				.filter(CoreOperations::field_kind().eq(TOOL.to_owned()))
+				.filter(CoreOperations::field_state().eq("running".to_owned()))
+				.all_with_executor(&mut **tx)
+				.await
+				.map_err(reinhardt::core::exception::Error::from)?
+				.pop()
+				.ok_or(Error::Forbidden)?;
+			if subject.is_some_and(|expected| row.principal != expected) {
+				return Err(Error::Forbidden);
+			}
+			// External Agent credentials identify the operation, not a Scratch Space.
+			use reinhardt::query::{
+				Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+			};
+			let query = Query::select()
+				.column(Alias::new("node"))
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("tenant").eq(tenant))
+				.and_where(Expr::col("id").eq(Expr::value(row.run_id)))
+				.to_string(PostgresQueryBuilder);
+			let node: String = crate::database::native::query(&query)
+				.fetch_optional(&mut **tx)
+				.await?
+				.ok_or(Error::Forbidden)?
+				.try_get("node")?;
+			require_writable(tx, tenant, &node).await?;
+			if revoked(tx, tenant, row.run_id).await? {
+				return Err(Error::Forbidden);
+			}
+			Ok(node)
+		})
+		.await
+		.map_err(Into::into)
 }
 
 /// Admits one request on `/v3/external-agent-gateway/{operation_id}` by verifying
-/// its HMAC token, confirming the operation is active (`running`), and minting a
+/// its stored token digest, confirming the operation is active (`running`), and minting a
 /// fresh Tenant Secret route (or direct value fallback when no broker is configured).
 pub(crate) async fn admit_external_agent_gateway(
 	store: &Store,
@@ -249,24 +215,86 @@ pub(crate) async fn admit_external_agent_gateway(
 	method: &str,
 	_path: &str,
 ) -> aidash_application::Result<ExternalAgentGatewayAdmission> {
-	let key = runner_key(store).map_err(|_| aidash_application::Error::Unauthorized)?;
-	let (tenant, subject, exp) =
-		verify_gateway_token(key.expose_secret().as_bytes(), operation_id, token)?;
-	if !matches!(method, "GET" | "POST" | "PUT" | "DELETE") {
-		return Err(aidash_application::Error::Forbidden);
+	admit_agent_call(store, operation_id, token, method, async |_, _| Ok(None)).await
+}
+
+async fn admit_agent_call<'a>(
+	store: &'a Store,
+	operation_id: Uuid,
+	token: &str,
+	method: &str,
+	separate_home: impl AsyncFnOnce(&str, &str) -> Result<Option<&'a Store>>,
+) -> aidash_application::Result<ExternalAgentGatewayAdmission> {
+	let (credential, key_owner, node) = crate::database::provider_io::run_owner(
+		crate::database::provider_io::run_root(async |outside| {
+			let credential = super::egress_credentials::lookup(outside, store, token).await?;
+			if credential.kind != super::egress_credentials::EXTERNAL
+				|| credential.owner_id != operation_id
+			{
+				return Err(aidash_application::Error::Unauthorized);
+			}
+			let tenant = credential.tenant.clone();
+			let subject = credential
+				.subject
+				.as_deref()
+				.ok_or(aidash_application::Error::Unauthorized)?;
+			let _exp = credential
+				.expires
+				.ok_or(aidash_application::Error::Unauthorized)?;
+			let key_owner: SecretOwnerScope = credential
+				.key_owner
+				.clone()
+				.and_then(|owner| serde_json::from_value(owner.into()).ok())
+				.ok_or(aidash_application::Error::Unauthorized)?;
+			if !matches!(method, "GET" | "POST" | "PUT" | "DELETE") {
+				return Err(aidash_application::Error::Forbidden);
+			}
+			let node = require_active_external_agent_operation(
+				outside,
+				store,
+				operation_id,
+				&tenant,
+				Some(subject),
+			)
+			.await?;
+			Ok((credential, key_owner, node))
+		}),
+	)
+	.await?;
+	let tenant = credential.tenant;
+	let subject = credential
+		.subject
+		.ok_or(aidash_application::Error::Unauthorized)?;
+	let exp = credential
+		.expires
+		.ok_or(aidash_application::Error::Unauthorized)?;
+	if store.server_attaches_secrets() {
+		return Ok(ExternalAgentGatewayAdmission {
+			operation_id,
+			tenant,
+			expires_at: chrono::DateTime::from_timestamp(exp, 0).ok_or(Error::Forbidden)?,
+			destination: store.keyless.destination(CLAUDE_API_ORIGIN)?,
+			credential: None,
+			attach: Attach::Header {
+				name: "x-api-key".into(),
+			},
+			route: None,
+		});
 	}
-	require_active_external_agent_operation(store, operation_id, &tenant, Some(&subject)).await?;
-	let tenant_secrets = store
+	let tenant_secrets = separate_home(&tenant, &node)
+		.await?
+		.unwrap_or(store)
 		.tenant_secrets
 		.as_ref()
 		.ok_or_else(|| aidash_application::Error::Invalid("secret_unavailable".into()))?;
 	let call = claude_secret_call(operation_id, &tenant);
+	let (person, owner) = key_of(key_owner, &subject);
 	let resolved = tenant_secrets
 		.call_secret_for(
 			&tenant,
-			Some(&subject),
+			person,
 			CLAUDE_API_KEY_SECRET,
-			aidash_domain::tool::SecretOwner::Any,
+			owner,
 			CLAUDE_API_ORIGIN,
 			call,
 		)
@@ -303,11 +331,18 @@ pub(crate) async fn external_agent_gateway_active(
 	operation_id: Uuid,
 	tenant: &str,
 ) -> aidash_application::Result<()> {
-	require_active_external_agent_operation(store, operation_id, tenant, None).await
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			require_active_external_agent_operation(outside, store, operation_id, tenant, None)
+				.await
+				.map(|_| ())
+		},
+	))
+	.await
 }
 
 /// Whether one External service may be used from a Scratch Space now.
-enum Usability {
+pub(crate) enum Usability {
 	Usable(Box<Entry>),
 	Refused(&'static str),
 }
@@ -315,11 +350,12 @@ enum Usability {
 /// The newest version of `service` that a Catalog Approval on `node` covers
 /// for everyone. An approval limited to certain subjects or Agents does not
 /// count: code in a shared Execution Pod can claim another Run (#738).
-async fn usable_version(
+pub(crate) async fn usable_version(
 	tx: &mut Transaction,
 	tenant: &str,
 	node: &str,
 	service: &str,
+	exact: Option<&str>,
 ) -> Result<Usability> {
 	let approvals = AuthorizationCatalog::objects()
 		.filter(AuthorizationCatalog::field_tenant().eq(tenant.to_owned()))
@@ -338,15 +374,22 @@ async fn usable_version(
 			.is_some_and(|value| !value.0.is_null());
 		if restricted {
 			limited = true;
-		} else if let Ok(version) = semver::Version::parse(&approval.entry_version) {
-			open.push((version, approval.entry_version));
+		} else {
+			open.push(approval.entry_version);
 		}
 	}
-	open.sort_by(|a, b| b.0.cmp(&a.0));
-	for (_, version) in open {
+	let versions = match exact {
+		Some(pin) => open
+			.iter()
+			.filter(|v| v.as_str() == pin)
+			.map(String::as_str)
+			.collect(),
+		None => aidash_domain::registry::newest_stable(open.iter().map(String::as_str)),
+	};
+	for version in versions {
 		let reference = EntityRef {
 			id: service.to_owned(),
-			version,
+			version: version.to_owned(),
 		};
 		let entry = match crate::apps::identity::repositories::catalog_approvals::definition(
 			tx, &reference,
@@ -394,7 +437,28 @@ async fn space_services(
 	{
 		return Err(Error::Forbidden);
 	}
+	require_writable(tx, &scope.tenant, &scope.node).await?;
 	Ok(space.settings.external_services)
+}
+
+/// Recheck before every outside effect, including attachment and metering.
+async fn require_writable(tx: &mut Transaction, tenant: &str, node: &str) -> Result<()> {
+	use reinhardt::query::{Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
+	let sql = Query::select()
+		.expr(Expr::cust_with_values(
+			"public.aidash_node_writable(?, ?)",
+			[Expr::value(tenant), Expr::value(node)],
+		))
+		.to_string(PostgresQueryBuilder);
+	if !crate::database::native::query_scalar::<bool>(&sql)
+		.scalar_one(&mut **tx)
+		.await?
+	{
+		return Err(Error::Unavailable(
+			"Node is fenced or Tenant home is silent".into(),
+		));
+	}
+	Ok(())
 }
 
 async fn revoked(tx: &mut Transaction, tenant: &str, run: Uuid) -> Result<bool> {
@@ -416,7 +480,7 @@ async fn available(
 	let mut usable = Vec::new();
 	for service in services {
 		if let Usability::Usable(_) =
-			usable_version(tx, &scope.tenant, &scope.node, service).await?
+			usable_version(tx, &scope.tenant, &scope.node, service, None).await?
 		{
 			usable.push(service.clone());
 		}
@@ -491,7 +555,10 @@ impl ServiceSecrets {
 				{
 					aidash_application::Error::Invalid(message)
 				}
-				aidash_application::Error::Invalid(_) | aidash_application::Error::External(_) => {
+				aidash_application::Error::Invalid(_)
+				| aidash_application::Error::Upstream(_)
+				| aidash_application::Error::Internal(_)
+				| aidash_application::Error::Unavailable(_) => {
 					aidash_application::Error::Invalid("broker_unavailable".into())
 				}
 				other => other,
@@ -638,131 +705,150 @@ impl ServiceSecrets {
 		// Preparation commands have no Run and get no External service.
 		let run = scope.run_id.ok_or(Error::Forbidden)?;
 		let store = &self.store;
-		let mut tx = store
-			.pool
-			.begin(&TenancyScope::tenant(&scope.id.tenant)?)
-			.await?;
-		if revoked(&mut tx, &scope.id.tenant, run).await? {
-			return Err(Error::Forbidden);
-		}
-		let services = space_services(&mut tx, &scope.id).await?;
-		let refusal = |code, available| {
-			Ok(ExternalAdmission::Refused(ServiceRefusal {
-				code,
-				available,
-			}))
-		};
-		if !services.contains(service) {
-			let available = available(&mut tx, &scope.id, &services).await?;
-			tx.commit().await?;
-			return refusal(SERVICE_NOT_AVAILABLE, available);
-		}
-		let entry = match usable_version(&mut tx, &scope.id.tenant, &scope.id.node, service).await?
-		{
-			Usability::Usable(entry) => *entry,
-			Usability::Refused(code) => {
-				let available = available(&mut tx, &scope.id, &services).await?;
-				tx.commit().await?;
-				return refusal(code, available);
-			}
-		};
-		let definition = aidash_domain::egress::definition(&entry)?;
-		if !definition.methods.iter().any(|allowed| allowed == method) {
-			tx.commit().await?;
-			return refusal(SERVICE_METHOD_FORBIDDEN, Vec::new());
-		}
-		let destination = store.keyless.destination(&definition.base_url)?;
-		if destination == aidash_domain::keyless::Destination::Forbidden {
-			return Err(Error::Forbidden);
-		}
-		check_service_limits(store, &definition)?;
-		// The Space's daily allowance and the service's own daily share are
-		// read in the transaction that writes the request record, before any
-		// secret is attached. A spent budget, or a failed read, rolls back:
-		// no request record is left unfinished and no broker route is minted.
-		super::scope_egress::check_budget(
-			&mut tx,
-			scope,
-			definition.limits.map(|limits| (service, limits)),
-		)
-		.await?;
-		let key = format!("{service}@{}", entry.version);
-		let (credential, route, secret) = if let Some(resource) = &definition.oauth_connection {
-			match self
-				.connection_material(&mut tx, &scope.id, run, resource, &definition)
-				.await
-			{
-				Ok((token, route)) => (token, route, None),
-				// Only a missing, refused or lapsed connection asks the person to
-				// reconnect; a database or broker outage stays an error.
-				Err(Error::Forbidden | Error::NotFound(_)) => {
-					return Ok(ExternalAdmission::Reconnect {
-						resource: resource.clone(),
-					});
-				}
-				Err(Error::Invalid(message))
-					if message == aidash_domain::oauth_connections::CONNECTION_REQUIRED =>
-				{
-					return Ok(ExternalAdmission::Reconnect {
-						resource: resource.clone(),
-					});
-				}
-				Err(error) => return Err(error),
-			}
-		} else {
-			self.material(&scope.id, &key, &definition).await?
-		};
-		let id = Uuid::now_v7();
-		let record = RequestRecord::build()
-			.id(id)
-			.tenant(scope.id.tenant.clone())
-			.run_id(run)
-			.via("pod".to_owned())
-			.service(service.to_owned())
-			.method(method.to_owned())
-			.path(path.to_owned())
-			.query_digest(query_digest.to_owned())
-			.status(0)
-			.sent_bytes(0)
-			.received_bytes(0)
-			.scope_charged_sent(0)
-			.scope_charged_received(0)
-			.duration_ms(0)
-			.admission_ms(None)
-			.settle_ms(None)
-			.error(None)
-			.secret_id(secret.as_ref().map(|secret| secret.id))
-			.secret_version(secret.as_ref().map(|secret| secret.version.clone()))
-			.secret_host(secret_host(secret.as_ref(), &definition))
-			.created_at(Utc::now())
-			.finish();
-		RequestRecord::objects()
-			.insert_with_executor(&mut *tx, &record)
-			.await
-			.map_err(reinhardt::core::exception::Error::from)?;
-		tx.commit().await?;
-		let expires_at = Utc::now()
-			+ chrono::Duration::from_std(scope.tunnel_limits.max_lifetime)
-				.unwrap_or_else(|_| chrono::Duration::days(1));
-		Ok(ExternalAdmission::Admitted(Box::new(Admission {
-			destination,
-			request: id,
-			service: service.to_owned(),
-			definition,
-			expires_at,
-			credential,
-			route,
-			meter: Arc::new(ServiceMeter {
-				store: store.clone(),
-				scope: scope.id.clone(),
-				run,
-				request: id,
-				service: EntityRef {
-					id: service.to_owned(),
-					version: entry.version,
-				},
-			}),
-		})))
+		let tenant = TenancyScope::tenant(&scope.id.tenant)?;
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				store
+					.pool
+					.scoped_with(outside, &tenant, async |tx| {
+						if revoked(tx, &scope.id.tenant, run).await? {
+							return Err(Error::Forbidden);
+						}
+						let services = space_services(tx, &scope.id).await?;
+						let refusal = |code, available| {
+							Ok(ExternalAdmission::Refused(ServiceRefusal {
+								code,
+								available,
+							}))
+						};
+						if !services.contains(service) {
+							let available = available(tx, &scope.id, &services).await?;
+							return refusal(SERVICE_NOT_AVAILABLE, available);
+						}
+						let entry = match usable_version(
+							tx,
+							&scope.id.tenant,
+							&scope.id.node,
+							service,
+							None,
+						)
+						.await?
+						{
+							Usability::Usable(entry) => *entry,
+							Usability::Refused(code) => {
+								let available = available(tx, &scope.id, &services).await?;
+								return refusal(code, available);
+							}
+						};
+						let definition = aidash_domain::egress::definition(&entry)?;
+						if !definition.methods.iter().any(|allowed| allowed == method) {
+							return refusal(SERVICE_METHOD_FORBIDDEN, Vec::new());
+						}
+						let destination = store.keyless.destination(&definition.base_url)?;
+						if destination == aidash_domain::keyless::Destination::Forbidden {
+							return Err(Error::Forbidden);
+						}
+						check_service_limits(store, &definition)?;
+						// The Space's daily allowance and the service's own daily share are
+						// read in the transaction that writes the request record, before any
+						// secret is attached. A spent budget, or a failed read, rolls back:
+						// no request record is left unfinished and no broker route is minted.
+						super::scope_egress::check_budget(
+							tx,
+							scope,
+							definition.limits.map(|limits| (service, limits)),
+						)
+						.await?;
+						let key = format!("{service}@{}", entry.version);
+						let (credential, route, secret) = if store.server_attaches_secrets() {
+							(None, None, None)
+						} else if let Some(resource) = &definition.oauth_connection {
+							match self
+								.connection_material(tx, &scope.id, run, resource, &definition)
+								.await
+							{
+								Ok((token, route)) => (token, route, None),
+								// Only a missing, refused or lapsed connection asks the person to
+								// reconnect; a database or broker outage stays an error.
+								Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
+									return Ok(ExternalAdmission::Reconnect {
+										resource: resource.clone(),
+									});
+								}
+								Err(Error::Invalid(message))
+									if message
+										== aidash_domain::oauth_connections::CONNECTION_REQUIRED =>
+								{
+									return Ok(ExternalAdmission::Reconnect {
+										resource: resource.clone(),
+									});
+								}
+								Err(error) => return Err(error),
+							}
+						} else {
+							self.material(&scope.id, &key, &definition).await?
+						};
+						let id = Uuid::now_v7();
+						let created_at = Utc::now();
+						let expires_at = created_at
+							+ chrono::Duration::from_std(scope.tunnel_limits.max_lifetime)
+								.unwrap_or_else(|_| chrono::Duration::days(1));
+						let attach = store.server_attaches_secrets()
+							&& (definition.secret.is_some()
+								|| definition.oauth_connection.is_some());
+						let record = RequestRecord::build()
+							.id(id)
+							.tenant(scope.id.tenant.clone())
+							.run_id(run)
+							.via("pod".to_owned())
+							.service(service.to_owned())
+							.service_version(Some(entry.version.clone()))
+							.attachment_deadline(attach.then_some(expires_at))
+							.method(method.to_owned())
+							.path(path.to_owned())
+							.query_digest(query_digest.to_owned())
+							.status(0)
+							.sent_bytes(0)
+							.received_bytes(0)
+							.scope_charged_sent(0)
+							.scope_charged_received(0)
+							.duration_ms(0)
+							.admission_ms(None)
+							.settle_ms(None)
+							.error(None)
+							.secret_id(secret.as_ref().map(|secret| secret.id))
+							.secret_version(secret.as_ref().map(|secret| secret.version.clone()))
+							.secret_host(secret_host(secret.as_ref(), &definition))
+							.created_at(created_at)
+							.finish();
+						RequestRecord::objects()
+							.insert_with_executor(&mut **tx, &record)
+							.await
+							.map_err(reinhardt::core::exception::Error::from)?;
+						Ok(ExternalAdmission::Admitted(Box::new(Admission {
+							destination,
+							request: id,
+							service: service.to_owned(),
+							definition,
+							expires_at,
+							credential,
+							route,
+							meter: Arc::new(ServiceMeter {
+								store: store.clone(),
+								scope: scope.id.clone(),
+								run,
+								request: id,
+								service: EntityRef {
+									id: service.to_owned(),
+									version: entry.version,
+								},
+							}),
+						})))
+					})
+					.await
+			},
+		))
+		.await
 	}
 }
 
@@ -849,40 +935,65 @@ impl ServiceMeter {
 		bytes: i64,
 		cumulative: bool,
 	) -> Result<Result<()>> {
-		let mut tx = self
-			.store
-			.pool
-			.begin(&TenancyScope::tenant(&self.scope.tenant)?)
-			.await?;
-		let mut record = RequestRecord::objects()
-			.filter(RequestRecord::field_id().eq(self.request))
-			.select_for_update()
-			.all_with_executor(&mut *tx)
-			.await
-			.map_err(reinhardt::core::exception::Error::from)?
-			.pop()
-			.ok_or(Error::Forbidden)?;
-		let counter = match direction {
-			Direction::Sent => &mut record.sent_bytes,
-			Direction::Received => &mut record.received_bytes,
-		};
-		*counter = if cumulative {
-			(*counter).max(bytes)
-		} else {
-			counter.saturating_add(bytes)
-		};
-		RequestRecord::objects()
-			.save_with_executor(&mut *tx, &record)
-			.await
-			.map_err(reinhardt::core::exception::Error::from)?;
-		// A refusal is a decision about bytes already forwarded: they stay.
-		let decision = match self.still_usable(&mut tx).await {
-			Ok(()) => Ok(()),
-			Err(Error::Forbidden) => Err(Error::Forbidden),
-			Err(error) => return Err(error),
-		};
-		tx.commit().await?;
-		Ok(decision)
+		let scope = TenancyScope::tenant(&self.scope.tenant)?;
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				self.store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						use reinhardt::query::ExprTrait as _;
+						let mut query = reinhardt::query::Query::select();
+						query
+							.column(reinhardt::query::ColumnRef::Asterisk)
+							.from(reinhardt::query::Alias::new(RequestRecord::table_name()))
+							.and_where(
+								reinhardt::query::Expr::col("id")
+									.eq(reinhardt::query::Expr::value(self.request)),
+							);
+						let mut record = crate::database::lock_order::query_optional(
+							tx.as_mut(),
+							crate::database::lock_order::LockResource::EgressRequests,
+							vec![crate::database::lock_order::LockKey::Uuid(self.request)],
+							crate::database::lock_order::LockMode::Update,
+							None,
+							query,
+							None,
+						)
+						.await?
+						.map(|row| {
+							serde_json::from_value::<RequestRecord>(
+								reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner())
+									.data,
+							)
+						})
+						.transpose()?
+						.ok_or(Error::Forbidden)?;
+						let counter = match direction {
+							Direction::Sent => &mut record.sent_bytes,
+							Direction::Received => &mut record.received_bytes,
+						};
+						*counter = if cumulative {
+							(*counter).max(bytes)
+						} else {
+							counter.saturating_add(bytes)
+						};
+						RequestRecord::objects()
+							.save_with_executor(&mut **tx, &record)
+							.await
+							.map_err(reinhardt::core::exception::Error::from)?;
+						// A refusal is a decision about bytes already forwarded: they stay.
+						match self.still_usable(tx).await {
+							Ok(()) => Ok(Ok(())),
+							Err(error @ (Error::Forbidden | Error::ForbiddenBecause(_))) => {
+								Ok(Err(error))
+							}
+							Err(error) => Err(error),
+						}
+					})
+					.await
+			},
+		))
+		.await
 	}
 }
 
@@ -894,19 +1005,19 @@ fn column(value: u64) -> i64 {
 #[async_trait]
 impl Meter for ServiceMeter {
 	async fn check_active(&self) -> aidash_application::Result<()> {
-		let result: Result<()> = async {
-			// One transaction, so that the gateway's one-second budget for a
-			// check covers all of it.
-			let mut tx = self
-				.store
-				.pool
-				.begin(&TenancyScope::tenant(&self.scope.tenant)?)
-				.await?;
-			self.still_usable(&mut tx).await?;
-			tx.commit().await
-		}
-		.await;
-		result.map_err(Into::into)
+		// One transaction, so that the gateway's one-second budget for a
+		// check covers all of it.
+		let scope = TenancyScope::tenant(&self.scope.tenant)?;
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				self.store
+					.pool
+					.scoped_with(outside, &scope, async |tx| self.still_usable(tx).await)
+					.await
+			},
+		))
+		.await
+		.map_err(Into::into)
 	}
 	async fn charge(&self, direction: Direction, bytes: usize) -> aidash_application::Result<()> {
 		let bytes = i64::try_from(bytes).map_err(|_| aidash_application::Error::Forbidden)?;
@@ -937,36 +1048,59 @@ impl Meter for ServiceMeter {
 		times: RequestTimes,
 		error: Option<&str>,
 	) -> aidash_application::Result<()> {
-		let result: Result<()> = async {
-			// Finishing records must remain possible after a refusal.
-			let mut tx = self
-				.store
-				.pool
-				.begin(&TenancyScope::tenant(&self.scope.tenant)?)
-				.await?;
-			let Some(mut record) = RequestRecord::objects()
-				.filter(RequestRecord::field_id().eq(self.request))
-				.select_for_update()
-				.all_with_executor(&mut *tx)
-				.await
-				.map_err(reinhardt::core::exception::Error::from)?
-				.pop()
-			else {
-				return Ok(());
-			};
-			record.status = i32::from(status);
-			record.duration_ms = column(times.duration_ms);
-			record.admission_ms = Some(column(times.admission_ms));
-			record.settle_ms = Some(column(times.settle_ms));
-			record.error = error.map(str::to_owned);
-			RequestRecord::objects()
-				.save_with_executor(&mut *tx, &record)
-				.await
-				.map_err(reinhardt::core::exception::Error::from)?;
-			tx.commit().await
-		}
-		.await;
-		result.map_err(Into::into)
+		// Finishing records must remain possible after a refusal.
+		let scope = TenancyScope::tenant(&self.scope.tenant)?;
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				self.store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						use reinhardt::query::ExprTrait as _;
+						let mut query = reinhardt::query::Query::select();
+						query
+							.column(reinhardt::query::ColumnRef::Asterisk)
+							.from(reinhardt::query::Alias::new(RequestRecord::table_name()))
+							.and_where(
+								reinhardt::query::Expr::col("id")
+									.eq(reinhardt::query::Expr::value(self.request)),
+							);
+						let Some(mut record) = crate::database::lock_order::query_optional(
+							tx.as_mut(),
+							crate::database::lock_order::LockResource::EgressRequests,
+							vec![crate::database::lock_order::LockKey::Uuid(self.request)],
+							crate::database::lock_order::LockMode::Update,
+							None,
+							query,
+							None,
+						)
+						.await?
+						.map(|row| {
+							serde_json::from_value::<RequestRecord>(
+								reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner())
+									.data,
+							)
+						})
+						.transpose()?
+						else {
+							return Ok(());
+						};
+						record.attachment_deadline = None;
+						record.status = i32::from(status);
+						record.duration_ms = column(times.duration_ms);
+						record.admission_ms = Some(column(times.admission_ms));
+						record.settle_ms = Some(column(times.settle_ms));
+						record.error = error.map(str::to_owned);
+						RequestRecord::objects()
+							.save_with_executor(&mut **tx, &record)
+							.await
+							.map_err(reinhardt::core::exception::Error::from)?;
+						Ok(())
+					})
+					.await
+			},
+		))
+		.await
+		.map_err(Into::into)
 	}
 }
 
@@ -979,7 +1113,7 @@ pub(crate) async fn usable_services(
 ) -> Result<Vec<(String, std::result::Result<Entry, &'static str>)>> {
 	let mut out = Vec::new();
 	for service in services {
-		let usable = match usable_version(tx, tenant, node, service).await? {
+		let usable = match usable_version(tx, tenant, node, service, None).await? {
 			Usability::Usable(entry) => Ok(*entry),
 			Usability::Refused(reason) => Err(reason),
 		};
@@ -990,33 +1124,6 @@ pub(crate) async fn usable_services(
 
 #[cfg(test)]
 mod external_agent_gateway_tests {
-	use super::{mint_gateway_token, verify_gateway_token};
-	use chrono::Utc;
-	use uuid::Uuid;
-
-	#[test]
-	fn gateway_token_round_trips_and_binds_operation_and_expiry() {
-		let key = b"test-runner-hmac-key";
-		let op = Uuid::new_v4();
-		let exp = Utc::now().timestamp() + 300;
-		let token = mint_gateway_token(key, op, "acme", "alice", exp).unwrap();
-		let (tenant, subject, verified_exp) = verify_gateway_token(key, op, &token).unwrap();
-		assert_eq!(tenant, "acme");
-		assert_eq!(subject, "alice");
-		assert_eq!(verified_exp, exp);
-
-		// Different operation_id is rejected
-		assert!(verify_gateway_token(key, Uuid::new_v4(), &token).is_err());
-		// Wrong key is rejected
-		assert!(verify_gateway_token(b"other-key", op, &token).is_err());
-		// Tampered token is rejected
-		assert!(verify_gateway_token(key, op, &format!("{token}x")).is_err());
-		// Expired token is rejected
-		let expired =
-			mint_gateway_token(key, op, "acme", "alice", Utc::now().timestamp() - 1).unwrap();
-		assert!(verify_gateway_token(key, op, &expired).is_err());
-	}
-
 	#[test]
 	fn gateway_origin_resolves_endpoint_env_and_in_process_consistently() {
 		use super::resolve_gateway_origin;

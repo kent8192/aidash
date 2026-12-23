@@ -5,12 +5,13 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-pub mod estimate;
+pub mod cache;
 pub mod reasoning;
 pub mod responses;
 pub mod usage;
+pub mod wire;
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ToolSpec {
 	pub name: String,
 	pub description: String,
@@ -24,6 +25,186 @@ pub struct ToolCall {
 	pub name: String,
 	#[serde(deserialize_with = "crate::entities::required_json")]
 	pub arguments: Value,
+}
+
+/// Marks a Tool Call whose arguments held a NUL (U+0000). PostgreSQL `jsonb`
+/// cannot store NUL and a process cannot receive it, so the arguments are
+/// replaced by `{marker: [offending paths]}` before the response is persisted.
+/// The Application layer turns that marker into a correctable Rejected Call
+/// (#1373), never a Task failure.
+pub const NUL_ARGUMENTS_MARKER: &str = "__aidash_nul_arguments";
+
+/// Replace every NUL (U+0000) in a JSON string value or object key with
+/// U+FFFD and report whether one was found. Keys are rebuilt in place so the
+/// result stays storable in `jsonb`.
+pub fn strip_nul(value: &mut Value) -> bool {
+	match value {
+		Value::String(text) => strip_nul_text(text),
+		Value::Array(items) => items
+			.iter_mut()
+			.fold(false, |found, item| strip_nul(item) | found),
+		Value::Object(map) => {
+			if map.keys().any(|key| key.contains('\0')) {
+				let previous = std::mem::take(map);
+				for (key, mut item) in previous {
+					strip_nul(&mut item);
+					map.insert(key.replace('\0', "\u{FFFD}"), item);
+				}
+				true
+			} else {
+				map.values_mut()
+					.fold(false, |found, item| strip_nul(item) | found)
+			}
+		}
+		_ => false,
+	}
+}
+
+/// Replace NUL in a text field, reporting whether it held one.
+pub fn strip_nul_text(text: &mut String) -> bool {
+	if !text.contains('\0') {
+		return false;
+	}
+	*text = text.replace('\0', "\u{FFFD}");
+	true
+}
+
+/// Paths of every string in `value` that holds a NUL, for a correctable
+/// tool-argument error. At most the first three are named.
+pub fn nul_paths(value: &Value) -> Vec<String> {
+	fn join(path: &str, key: &str) -> String {
+		if path.is_empty() {
+			key.into()
+		} else {
+			format!("{path}.{key}")
+		}
+	}
+	fn walk(value: &Value, path: &str, found: &mut Vec<String>) {
+		match value {
+			Value::String(text) if text.contains('\0') => found.push(path.into()),
+			Value::Array(items) => {
+				for (index, item) in items.iter().enumerate() {
+					walk(item, &format!("{path}[{index}]"), found);
+				}
+			}
+			Value::Object(map) => {
+				for (key, item) in map {
+					let child = join(path, key);
+					if key.contains('\0') {
+						found.push(child.clone());
+					}
+					walk(item, &child, found);
+				}
+			}
+			_ => {}
+		}
+	}
+	let mut found = Vec::new();
+	walk(value, "", &mut found);
+	found.truncate(3);
+	found
+}
+
+impl ToolCall {
+	/// Quarantine a call whose arguments hold a NUL before the response is
+	/// persisted. The marker value names the offending fields so the model can
+	/// correct the call. Returns whether the call must be refused.
+	pub fn quarantine_nul_arguments(&mut self) -> bool {
+		let paths = nul_paths(&self.arguments);
+		if paths.is_empty() {
+			return false;
+		}
+		strip_nul(&mut self.arguments);
+		if let Some(arguments) = self.arguments.as_object_mut() {
+			arguments.insert(NUL_ARGUMENTS_MARKER.into(), json!(paths));
+		} else {
+			self.arguments = json!({NUL_ARGUMENTS_MARKER: paths});
+		}
+		true
+	}
+
+	/// Build a call from the argument text a provider returned (#1193). Blank
+	/// text is a call without arguments, since some OpenAI-compatible providers
+	/// send `""` for one. Text that is not a JSON object is kept behind
+	/// [`UNPARSED_ARGUMENTS_MARKER`], so the Run answers the call as a Rejected
+	/// Call instead of failing the model call.
+	pub fn from_provider_text(id: String, name: String, text: &str) -> Self {
+		let arguments = if text.trim().is_empty() {
+			json!({})
+		} else {
+			match serde_json::from_str::<Value>(text) {
+				Ok(arguments @ Value::Object(_)) => arguments,
+				Ok(other) => unparsed(
+					text,
+					format!(
+						"invalid arguments: expected a JSON object, got {}",
+						json_kind(&other)
+					),
+				),
+				Err(error) => unparsed(
+					text,
+					format!(
+						"invalid arguments: not valid JSON ({error}); send the whole arguments object again"
+					),
+				),
+			}
+		};
+		Self {
+			id,
+			name,
+			arguments,
+		}
+	}
+
+	/// The Rejected Call message of a call whose arguments were not a JSON
+	/// object, if this is one.
+	pub fn unparsed_arguments(&self) -> Option<&str> {
+		unparsed_arguments(&self.arguments)
+	}
+
+	/// The arguments a model request carries for this call. A call whose
+	/// arguments did not parse is sent back as `{}`: some providers reject a
+	/// history whose arguments are not JSON, and its text is for people only.
+	pub fn model_arguments(&self) -> std::borrow::Cow<'_, Value> {
+		if self.unparsed_arguments().is_some() {
+			std::borrow::Cow::Owned(json!({}))
+		} else {
+			std::borrow::Cow::Borrowed(&self.arguments)
+		}
+	}
+}
+
+/// Marks a Tool Call whose argument text was not a JSON object (#1193). The
+/// value holds the model-facing error and the text as received, which people
+/// can read in the call's record and which is never sent back to a model.
+pub const UNPARSED_ARGUMENTS_MARKER: &str = "__aidash_unparsed_arguments";
+
+/// The Rejected Call message held by arguments that did not parse, if these
+/// are such arguments.
+pub fn unparsed_arguments(arguments: &Value) -> Option<&str> {
+	arguments
+		.get(UNPARSED_ARGUMENTS_MARKER)?
+		.get("error")?
+		.as_str()
+}
+
+fn unparsed(text: &str, error: String) -> Value {
+	// The text is stored in `jsonb`, which cannot hold NUL; replacing it here
+	// also keeps the NUL quarantine from claiming the call.
+	let mut text = text.to_owned();
+	strip_nul_text(&mut text);
+	json!({UNPARSED_ARGUMENTS_MARKER: {"error": error, "text": text}})
+}
+
+fn json_kind(value: &Value) -> &'static str {
+	match value {
+		Value::Null => "null",
+		Value::Bool(_) => "boolean",
+		Value::Number(_) => "number",
+		Value::String(_) => "string",
+		Value::Array(_) => "array",
+		Value::Object(_) => "object",
+	}
 }
 
 /// The provider's model-visible request format, independent of Projection Version.
@@ -64,37 +245,44 @@ pub struct ModelRequest {
 	pub tools: Vec<ToolSpec>,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub provider_tools: Vec<crate::tool::provider_tools::PinnedTool>,
-	pub max_output_tokens: u32,
+	/// Only explicit protocol limits, such as MCP Sampling.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub max_output_tokens: Option<u32>,
 	/// Structured-output schema for non-tool requests such as the Summary
 	/// Stage. Absent for ordinary inference, whose body stays unchanged.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub response_format: Option<Value>,
-	/// Resolved, authorized input for this inference only. Never persist bytes
-	/// in the durable context or serialize them with the request metadata.
+	/// Resolved, authorized input for this inference. History holds only references.
+	/// The bytes are resolved again under current authority on the next request.
 	#[serde(skip)]
 	pub content_parts: Vec<ContentPart>,
+	/// The positions in content_parts that belong to each projected history item.
+	#[serde(skip)]
+	pub media_anchors: std::collections::BTreeMap<crate::media::MediaKey, std::ops::Range<usize>>,
 	/// Present on Run step requests. The transport derives the Tenant Cache Salt.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub cache_scope: Option<crate::projection::CacheScope>,
 	/// Mark the end of `system` and the Stable Prefix (ADR 0019).
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub cache_breakpoints: bool,
+	/// The model may not call a tool this turn, though `tools` stays as the
+	/// Request Head has it: the wire says `tool_choice: "none"`. An in-history
+	/// Run sets it for media intake instead of clearing the tools (ADR 0188).
+	/// Omitted when false, so other requests keep their bytes and digests.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub tool_choice_none: bool,
+	/// The Run delivers Load/Unload as Exposure Entries (ADR 0188). The wire
+	/// then keeps the Request Head fixed: no top-level tools on a Responses
+	/// route, a fixed `capability_call` dispatcher on a Chat route. Set by the
+	/// Harness from the Run's delivery mode; omitted when false, so other
+	/// requests keep their bytes and digests.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub in_history_exposure: bool,
 	/// The Run this request belongs to. With a Cache Scope, the transport
 	/// adapter derives an opaque sticky-routing id from it (ADR 0115). Never
 	/// serialized, so the request metadata and inference digest keep their bytes.
 	#[serde(skip)]
 	pub routing_run: Option<uuid::Uuid>,
-	/// Set for Agents that opted into a Context Policy, whose recovery alone
-	/// may reduce context: OpenRouter then receives `transforms: []`. Prune-only
-	/// requests keep the provider default; omitted when false, so their
-	/// request metadata and inference digests keep their bytes.
-	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
-	pub disable_provider_transforms: bool,
-	/// The Run step's Estimate Snapshot (ADR 0017). Requests built outside a
-	/// Run step keep the conservative byte estimate. Never serialized, so the
-	/// request metadata and inference digest keep their bytes.
-	#[serde(skip)]
-	pub estimate: estimate::EstimateSnapshot,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -131,6 +319,8 @@ impl ModelContext {
 		let mut data = data.clone();
 		data.sort_all_objects();
 		Self::Native(crate::projection::native::NativeContext {
+			revision: Default::default(),
+			run_message_summary: None,
 			standalone: true,
 			attachments: Vec::new(),
 			history: Vec::new(),
@@ -152,7 +342,10 @@ impl ModelContext {
 
 	/// Version recorded for Native inference accounting.
 	pub fn projection_version(&self) -> crate::projection::ProjectionVersion {
-		crate::projection::ProjectionVersion::Native
+		match self {
+			Self::Native(native) => native.revision,
+			Self::Sampling(_) => crate::projection::ProjectionVersion::Native,
+		}
 	}
 
 	/// Whether this context may carry cache breakpoints (ADR 0019).
@@ -183,9 +376,50 @@ pub struct ModelResponse {
 	pub reported: usage::ReportedUsage,
 }
 
+impl ModelResponse {
+	/// Make this response storable in PostgreSQL `jsonb` before any write. NUL
+	/// in provider text, activity or reasoning becomes U+FFFD, as Inference
+	/// Progress already does. A Tool Call whose arguments held a NUL is
+	/// quarantined behind [`NUL_ARGUMENTS_MARKER`] so the Application layer
+	/// answers it as a Rejected Call instead of failing the Task (#1373).
+	/// Returns the number of quarantined calls.
+	pub fn sanitize_for_storage(&mut self) -> usize {
+		strip_nul_text(&mut self.text);
+		for activity in &mut self.provider_activity {
+			strip_nul(activity);
+		}
+		if let Some(reasoning) = &mut self.reasoning {
+			match reasoning {
+				reasoning::Reasoning::ChatText { text, .. } => {
+					strip_nul_text(text);
+				}
+				reasoning::Reasoning::ChatDetails { details } => {
+					for detail in details {
+						strip_nul(detail);
+					}
+				}
+				reasoning::Reasoning::Responses { items } => {
+					for item in items {
+						strip_nul(item);
+					}
+				}
+			}
+		}
+		let mut quarantined = 0;
+		for call in &mut self.tool_calls {
+			strip_nul_text(&mut call.id);
+			strip_nul_text(&mut call.name);
+			quarantined += usize::from(call.quarantine_nul_arguments());
+		}
+		quarantined
+	}
+}
+
 #[derive(Debug, Clone)]
 pub enum ContentPart {
 	Text(String),
+	/// Lightweight, reopenable handle streamed directly at HTTP dispatch (ADR 0246).
+	Handle(Box<crate::media::MediaHandle>),
 	Image {
 		media_type: String,
 		bytes: Vec<u8>,
@@ -326,9 +560,48 @@ impl ContentPart {
 		Ok(part)
 	}
 
+	pub fn memory_bytes(&self) -> usize {
+		match self {
+			Self::Text(_) | Self::Handle(_) => 0,
+			Self::Image { bytes, .. } | Self::Audio { bytes, .. } => bytes.len(),
+			Self::EncodedImage { base64, .. } => base64.len(),
+		}
+	}
+
+	/// Decoded media byte size used for request payload-shape tracking (ADR 0245),
+	/// distinct from worker heap usage ([`Self::memory_bytes`]).
+	pub fn payload_bytes(&self) -> u64 {
+		match self {
+			Self::Text(_) => 0,
+			Self::Handle(handle) => handle.size_bytes,
+			Self::Image { bytes, .. } | Self::Audio { bytes, .. } => bytes.len() as u64,
+			Self::EncodedImage { size, .. } => *size as u64,
+		}
+	}
+
+	pub fn route_format(&self) -> Option<&str> {
+		match self {
+			Self::Text(_) => None,
+			Self::Handle(handle) => handle.route_format(),
+			Self::Image { media_type, .. } | Self::EncodedImage { media_type, .. } => {
+				Some(media_type)
+			}
+			Self::Audio { format, .. } => Some(format),
+		}
+	}
+
+	pub fn is_image(&self) -> bool {
+		match self {
+			Self::Handle(handle) => handle.is_image(),
+			Self::Image { .. } | Self::EncodedImage { .. } => true,
+			Self::Text(_) | Self::Audio { .. } => false,
+		}
+	}
+
 	fn openrouter(&self) -> Value {
 		match self {
 			Self::Text(text) => json!({"type":"text","text":text}),
+			Self::Handle(_) => self.part_frame(),
 			Self::Image { media_type, bytes } => {
 				json!({"type":"image_url","image_url":{"url":format!("data:{media_type};base64,{}",base64::engine::general_purpose::STANDARD.encode(bytes))}})
 			}
@@ -345,9 +618,16 @@ impl ContentPart {
 
 	/// Transport framing of this part with any encoded media payload left
 	/// empty, so estimates keep the array shape without counting base64 bytes.
-	fn estimate_frame(&self) -> Value {
+	fn part_frame(&self) -> Value {
 		match self {
 			Self::Text(_) => self.openrouter(),
+			Self::Handle(handle) if handle.is_image() => {
+				json!({"type":"image_url","image_url":{"url":format!("data:{};base64,", handle.media_type)}})
+			}
+			Self::Handle(handle) => {
+				let format = Self::format_for_media_type(&handle.media_type).unwrap_or("wav");
+				json!({"type":"input_audio","input_audio":{"data":"","format":format}})
+			}
 			Self::Image { media_type, .. } | Self::EncodedImage { media_type, .. } => {
 				json!({"type":"image_url","image_url":{"url":format!("data:{media_type};base64,")}})
 			}
@@ -360,41 +640,59 @@ impl ContentPart {
 	fn validate(&self) -> Result<()> {
 		match self {
 			Self::Text(_) => Ok(()),
+			Self::Handle(handle) => handle.validate_metadata(),
 			Self::Image { media_type, bytes } => validate_image(media_type, bytes),
 			// Its signature was checked as it was read.
 			Self::EncodedImage { .. } => Ok(()),
-			Self::Audio { format, bytes } => {
-				let valid = match format.as_str() {
-					"wav" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE"),
-					"mp3" => {
-						bytes.starts_with(b"ID3")
-							|| bytes.get(..4).is_some_and(|header| {
-								header[0] == 0xff
-							&& header[1] & 0xe0 == 0xe0 // 11-bit sync word
-							&& (header[1] >> 3) & 0x03 != 0x01 // reserved version
-							&& (header[1] >> 1) & 0x03 == 0x01 // Layer III
-							&& header[2] >> 4 != 0x0f // reserved bitrate
-							&& (header[2] >> 2) & 0x03 != 0x03 // reserved sample rate
-							})
-					}
-					"m4a" => bytes.get(4..8) == Some(b"ftyp"),
-					"aac" => bytes
-						.get(..2)
-						.is_some_and(|header| header[0] == 0xff && header[1] & 0xf6 == 0xf0),
-					"ogg" => bytes.starts_with(b"OggS"),
-					"webm" => bytes.starts_with(b"\x1a\x45\xdf\xa3"),
-					"flac" => bytes.starts_with(b"fLaC"),
-					_ => false,
-				};
-				if !valid {
-					return Err(Error::Invalid(
-						"audio format does not match a supported file signature".into(),
-					));
-				}
-				Ok(())
-			}
+			Self::Audio { format, bytes } => validate_audio_format(format, bytes),
 		}
 	}
+}
+
+/// Number of leading bytes needed to validate every supported image or audio signature.
+pub const MEDIA_HEADER_BYTES: usize = IMAGE_SIGNATURE_BYTES;
+
+/// Validate the first bytes (up to [`MEDIA_HEADER_BYTES`]) of a declared image
+/// or audio MIME type without reading the full file.
+pub fn validate_media_header(media_type: &str, head: &[u8]) -> Result<()> {
+	match ContentPart::modality_for_media_type(media_type)? {
+		"image" => validate_image(media_type, head),
+		_ => {
+			let format = ContentPart::format_for_media_type(media_type)?;
+			validate_audio_format(format, head)
+		}
+	}
+}
+
+fn validate_audio_format(format: &str, bytes: &[u8]) -> Result<()> {
+	let valid = match format {
+		"wav" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE"),
+		"mp3" => {
+			bytes.starts_with(b"ID3")
+				|| bytes.get(..4).is_some_and(|header| {
+					header[0] == 0xff
+						&& header[1] & 0xe0 == 0xe0 // 11-bit sync word
+						&& (header[1] >> 3) & 0x03 != 0x01 // reserved version
+						&& (header[1] >> 1) & 0x03 == 0x01 // Layer III
+						&& header[2] >> 4 != 0x0f // reserved bitrate
+						&& (header[2] >> 2) & 0x03 != 0x03 // reserved sample rate
+				})
+		}
+		"m4a" => bytes.get(4..8) == Some(b"ftyp"),
+		"aac" => bytes
+			.get(..2)
+			.is_some_and(|header| header[0] == 0xff && header[1] & 0xf6 == 0xf0),
+		"ogg" => bytes.starts_with(b"OggS"),
+		"webm" => bytes.starts_with(b"\x1a\x45\xdf\xa3"),
+		"flac" => bytes.starts_with(b"fLaC"),
+		_ => false,
+	};
+	if !valid {
+		return Err(Error::Invalid(
+			"audio format does not match a supported file signature".into(),
+		));
+	}
+	Ok(())
 }
 
 /// Validate a declared image MIME type against the supported file signatures.
@@ -456,74 +754,26 @@ pub fn generated_file_media_type(path: &str, prefix: &[u8]) -> Option<&'static s
 	})
 }
 
-/// Conservative provider-side image token estimate shared by inference and embeddings.
-pub fn image_token_allowance(byte_len: usize) -> Option<usize> {
-	4096usize.checked_add(byte_len.div_ceil(256))
-}
-
 /// A five-minute provider cache breakpoint, the provider default (ADR 0019).
 pub fn cache_control() -> Value {
 	json!({"type":"ephemeral"})
 }
 
+/// Whether an encoded Chat body carries a cache breakpoint. The Responses
+/// counterpart is [`responses::has_breakpoints`].
+pub fn has_breakpoints(body: &Value) -> bool {
+	body["messages"]
+		.as_array()
+		.into_iter()
+		.flatten()
+		.filter_map(|message| message["content"].as_array())
+		.flatten()
+		.any(|part| part.get("cache_control").is_some())
+}
+
 impl ModelRequest {
-	fn media_tokens(parts: &[ContentPart]) -> usize {
-		parts.iter().fold(0_usize, |total, part| {
-			total.saturating_add(match part {
-				ContentPart::Text(_) => 0,
-				ContentPart::Image { bytes, .. } => {
-					image_token_allowance(bytes.len()).unwrap_or(usize::MAX)
-				}
-				ContentPart::EncodedImage { size, .. } => {
-					image_token_allowance(*size).unwrap_or(usize::MAX)
-				}
-				ContentPart::Audio { bytes, .. } => {
-					1024_usize.saturating_add(bytes.len().div_ceil(16))
-				}
-			})
-		})
-	}
-
-	/// Space added to a media-free Native request by these parts,
-	/// including text labels, media part framing, and the conservative
-	/// provider-side media token allowance.
-	pub fn content_parts_reservation(
-		parts: &[ContentPart],
-		input_format: InputFormat,
-	) -> Result<usize> {
-		if parts.is_empty() {
-			return Ok(0);
-		}
-		if input_format == InputFormat::Responses {
-			let request = Self {
-				input_format,
-				context: ModelContext::Native(crate::projection::native::native_context(
-					&crate::context::Context::default(),
-					&Value::Null,
-				)),
-				..Self::default()
-			};
-			let before = request.estimate_body(&[])?;
-			let after = request.estimate_body(parts)?;
-			return Ok(after
-				.to_string()
-				.len()
-				.saturating_sub(before.to_string().len())
-				.saturating_add(Self::media_tokens(parts)));
-		}
-		let mut reserved = 64_usize.saturating_add(Self::media_tokens(parts));
-		// Array/text framing replaces a plain context string; media parts keep
-		// their framing but not their encoded payload bytes. Native sends text
-		// labels inside a data envelope, escaped once more.
-		for part in parts {
-			let frame = crate::projection::native::media_part(part.estimate_frame());
-			reserved = reserved.saturating_add(frame.to_string().len().saturating_add(1));
-		}
-		Ok(reserved)
-	}
-
 	/// Canonical Chat payload, shared by Chat transport and accounting.
-	/// Responses accounting measures [`responses::estimate_input_body`], which
+	/// Responses accounting measures [`responses::projection_input_body`], which
 	/// covers both Responses transports.
 	/// Context is encoded as message text, including its JSON escaping. A salted
 	/// request's Tenant Cache Salt is prepended by the transport adapter only.
@@ -531,10 +781,12 @@ impl ModelRequest {
 		let mut body = self.body(
 			self.content_parts.iter().map(ContentPart::openrouter),
 			self.cache_breakpoints,
+			false,
 		);
 		for message in body["messages"].as_array_mut().into_iter().flatten() {
 			if let Some(object) = message.as_object_mut() {
 				object.remove("_provider_activity");
+				object.remove(crate::projection::native::EXPOSURE_KEY);
 				// Responses reasoning items never go to a Chat route.
 				object.remove(reasoning::RESPONSES_ITEMS_KEY);
 			}
@@ -548,11 +800,19 @@ impl ModelRequest {
 		body
 	}
 
-	fn estimate_body(&self, parts: &[ContentPart]) -> Result<Value> {
+	fn projection_frame(&self, parts: &[ContentPart]) -> Result<Value> {
 		let mut body = match self.input_format {
-			InputFormat::Chat => self.body(parts.iter().map(ContentPart::estimate_frame), true),
+			InputFormat::Chat => {
+				let mut body = self.body(parts.iter().map(ContentPart::part_frame), true, false);
+				for message in body["messages"].as_array_mut().into_iter().flatten() {
+					if let Some(object) = message.as_object_mut() {
+						object.remove(crate::projection::native::EXPOSURE_KEY);
+					}
+				}
+				body
+			}
 			InputFormat::Responses => {
-				responses::estimate_input_body(self, parts.iter().map(ContentPart::estimate_frame))?
+				responses::projection_input_body(self, parts.iter().map(ContentPart::part_frame))?
 			}
 		};
 		// The durable id is resolved only at send time; reserve its maximum wire size now.
@@ -573,7 +833,12 @@ impl ModelRequest {
 		Ok(body)
 	}
 
-	fn body(&self, parts: impl Iterator<Item = Value>, breakpoints: bool) -> Value {
+	fn body(
+		&self,
+		parts: impl Iterator<Item = Value>,
+		breakpoints: bool,
+		inline_tool_media: bool,
+	) -> Value {
 		let breakpoints = breakpoints && self.context.caches();
 		let system = if breakpoints {
 			json!([{"type":"text","text":self.instructions,"cache_control":cache_control()}])
@@ -583,7 +848,12 @@ impl ModelRequest {
 		let mut messages = vec![json!({"role":"system","content":system})];
 		match &self.context {
 			ModelContext::Native(native) => {
-				messages.extend(native.chat_messages(parts, breakpoints));
+				messages.extend(native.chat_messages(
+					parts,
+					&self.media_anchors,
+					breakpoints,
+					inline_tool_media,
+				));
 			}
 			ModelContext::Sampling(sample) => {
 				messages.extend(
@@ -595,8 +865,16 @@ impl ModelRequest {
 			}
 		}
 		let mut body = json!({ "messages": messages });
-		if !self.tools.is_empty() {
-			body["tools"] = Value::Array(self.tools.iter().map(|t| json!({"type":"function","function":{"name":t.name,"description":t.description,"parameters":t.parameters}})).collect());
+		// A Chat route cannot add a definition mid-conversation, so an in-history
+		// Run always sends the dispatcher beside its head tools (ADR 0188).
+		let dispatcher = self
+			.in_history_exposure
+			.then(crate::exposure::capability_call_spec);
+		if !self.tools.is_empty() || dispatcher.is_some() {
+			body["tools"] = Value::Array(self.tools.iter().chain(dispatcher.as_ref()).map(|t| json!({"type":"function","function":{"name":t.name,"description":t.description,"parameters":t.parameters}})).collect());
+		}
+		if self.tool_choice_none && body.get("tools").is_some() {
+			body["tool_choice"] = json!("none");
 		}
 		if let Some(format) = &self.response_format {
 			body["response_format"] = format.clone();
@@ -605,86 +883,17 @@ impl ModelRequest {
 		body
 	}
 
-	/// The Request Estimate under this request's Estimate Snapshot. It is
-	/// never above the byte estimate and never the provider's own count.
-	/// Completion tokens and framing are reserved in the same unit at every gate.
-	pub fn estimated_total_tokens(&self) -> usize {
-		self.estimate.tokens(&self.byte_estimate())
-	}
-
-	pub fn estimated_total_tokens_with_parts(&self, parts: &[ContentPart]) -> usize {
-		self.estimate.tokens(&self.byte_estimate_with_parts(parts))
-	}
-
-	/// The labeled Request Estimate recorded with the Inference Attempt.
-	pub fn request_estimate(&self) -> usage::RequestEstimate {
-		self.estimate.request_estimate(&self.byte_estimate())
-	}
-
-	/// Measure this same request with a separate, frozen snapshot without
-	/// changing execution estimates, prompts, fitting or compaction decisions.
-	pub fn request_estimate_with_snapshot(
-		&self,
-		snapshot: &estimate::EstimateSnapshot,
-	) -> Option<usage::RequestEstimate> {
-		snapshot.usable().then(|| {
-			snapshot
-				.request_estimate(&self.byte_estimate_for_snapshot(&self.content_parts, snapshot))
-		})
-	}
-
-	/// Conservative UTF-8 byte estimate, split by unit.
-	pub fn byte_estimate(&self) -> estimate::ByteEstimate {
-		self.byte_estimate_with_parts(&self.content_parts)
-	}
-
-	pub fn byte_estimate_with_parts(&self, parts: &[ContentPart]) -> estimate::ByteEstimate {
-		self.byte_estimate_for_snapshot(parts, &self.estimate)
-	}
-
-	fn byte_estimate_for_snapshot(
-		&self,
-		parts: &[ContentPart],
-		snapshot: &estimate::EstimateSnapshot,
-	) -> estimate::ByteEstimate {
-		// Infallible fitting rejects malformed input even under calibration.
-		// Admission and validation return the original serialization error.
-		self.checked_byte_estimate(parts, snapshot)
-			.unwrap_or(estimate::ByteEstimate {
-				media: usize::MAX,
-				..Default::default()
-			})
-	}
-
-	fn checked_byte_estimate(
-		&self,
-		parts: &[ContentPart],
-		snapshot: &estimate::EstimateSnapshot,
-	) -> Result<estimate::ByteEstimate> {
-		// Base64 is a transport encoding, not text for the model tokenizer.
-		// Keep the transmitted array framing, excluding only encoded media
-		// payload bytes, and reserve a bounded media estimate.
-		// Chat estimates always count cache breakpoint framing, so whether a
-		// step carries breakpoints never changes a fitting decision (ADR 0019).
-		let body = self.estimate_body(parts)?;
-		let salt = if self.cache_scope.is_some() {
-			crate::projection::CACHE_SALT_LINE_RESERVE
-		} else {
-			0
+	/// UTF-8 projection size, excluding binary payloads and output capacity.
+	pub fn projection_bytes(&self) -> usize {
+		let Ok(body) = self.projection_frame(&self.content_parts) else {
+			return usize::MAX;
 		};
-		// A tokenized snapshot counts the same body, so the count covers
-		// exactly the text the byte basis measures (ADR 0017).
-		let tokenized = snapshot
-			.encoding()
-			.and_then(|encoding| encoding.count_body(&body))
-			.map(|tokens| tokens.saturating_add(salt));
-		Ok(estimate::ByteEstimate {
-			basis: body.to_string().len().saturating_add(salt),
-			media: Self::media_tokens(parts),
-			output: self.max_output_tokens as usize,
-			framing: estimate::FRAMING_RESERVE,
-			tokenized,
-		})
+		let mut count = crate::digest::CountWriter::new();
+		if crate::digest::write_canonical_value(&mut count, &body).is_ok() {
+			count.count()
+		} else {
+			usize::MAX
+		}
 	}
 
 	pub fn validate(&self) -> Result<()> {
@@ -696,7 +905,7 @@ impl ModelRequest {
 			}
 		}
 		if self.input_format == InputFormat::Responses {
-			self.estimate_body(&self.content_parts)?;
+			self.projection_frame(&self.content_parts)?;
 		}
 		if self.cache_breakpoints && !self.context.caches() {
 			return Err(Error::Invalid(
@@ -706,8 +915,7 @@ impl ModelRequest {
 		if let ModelContext::Native(native) = &self.context {
 			crate::projection::native::check_model_turns(&native.history)?;
 		}
-		// No media count or size is checked beforehand: a provider that refuses
-		// the size says so as `provider_input_too_large` (#1168 decision 12).
+		// Run admission enforces the model's declared limits and the worker budget.
 		for part in &self.content_parts {
 			part.validate()?;
 		}
@@ -715,44 +923,90 @@ impl ModelRequest {
 	}
 }
 
-impl ModelRequest {
-	pub fn ensure_fits(&self, window: usize) -> Result<()> {
-		self.ensure_fits_with_parts(window, &self.content_parts)
-	}
-	/// Fit the provider's maximum output to the space left after the estimated input.
-	/// Sampling also supplies the MCP server's requested maximum.
-	pub fn fit_output(&mut self, window: usize, cap: usize) -> Result<usize> {
-		self.max_output_tokens = 0;
-		// Surface an oversized or malformed input with the estimator's own error.
-		self.ensure_fits(window)?;
-		let room = window.saturating_sub(self.estimated_total_tokens());
-		let output = cap.min(room).min(u32::MAX as usize);
-		if output == 0 {
-			return Err(Error::Invalid(
-				"model input leaves no room for a response in the context window".into(),
-			));
+impl ModelContext {
+	/// Stream canonical sorted-key JSON matching `serde_json::to_value(self)` without
+	/// materializing a `Value` DOM for the full history array.
+	pub(crate) fn write_canonical_json(&self, writer: &mut impl std::io::Write) -> Result<()> {
+		use crate::digest::{CanonicalObject, write_canonical_slice};
+		match self {
+			Self::Native(native) => {
+				let mut obj = CanonicalObject::begin(writer)?;
+				obj.field_with("attachments", |w| {
+					write_canonical_slice(w, &native.attachments)
+				})?;
+				if let Some(harness) = &native.harness {
+					obj.field_str("harness", harness)?;
+				}
+				obj.field_with("history", |w| write_canonical_slice(w, &native.history))?;
+				if !native.revision.is_original_native() {
+					obj.field_json("revision", &native.revision)?;
+				}
+				if let Some(summary) = &native.run_message_summary {
+					obj.field_json("run_message_summary", summary)?;
+				}
+				if native.standalone {
+					obj.field_bool("standalone", true)?;
+				}
+				obj.field_str("volatile", &native.volatile)?;
+				obj.finish()
+			}
+			Self::Sampling(sampling) => {
+				let mut obj = CanonicalObject::begin(writer)?;
+				obj.field_with("sampling_messages", |w| {
+					write_canonical_slice(w, &sampling.sampling_messages)
+				})?;
+				obj.finish()
+			}
 		}
-		self.max_output_tokens = output as u32;
-		self.ensure_fits(window)?;
-		Ok(output)
-	}
-	pub fn ensure_fits_with_parts(&self, window: usize, parts: &[ContentPart]) -> Result<()> {
-		let bytes = self.checked_byte_estimate(parts, &self.estimate)?;
-		Self::check_estimate(window, self.max_output_tokens, self.estimate.tokens(&bytes))
-	}
-	fn check_estimate(window: usize, max_output_tokens: u32, estimated: usize) -> Result<()> {
-		if estimated > window {
-			return Err(Error::Invalid(format!(
-				"model request exceeds context window: estimated total {estimated}, window {window}, output reserve {}, framing reserve {}",
-				max_output_tokens,
-				estimate::FRAMING_RESERVE
-			)));
-		}
-		Ok(())
 	}
 }
 
 impl ModelRequest {
+	/// Stream canonical sorted-key JSON matching `serde_json::to_value(self)` without
+	/// materializing a full `serde_json::Value` DOM.
+	pub(crate) fn write_canonical_json(&self, writer: &mut impl std::io::Write) -> Result<()> {
+		use crate::digest::{CanonicalObject, write_canonical_slice};
+		let mut obj = CanonicalObject::begin(writer)?;
+		if self.cache_breakpoints {
+			obj.field_bool("cache_breakpoints", true)?;
+		}
+		if let Some(scope) = &self.cache_scope {
+			obj.field_json("cache_scope", scope)?;
+		}
+		obj.field_with("context", |w| self.context.write_canonical_json(w))?;
+		if self.in_history_exposure {
+			obj.field_bool("in_history_exposure", true)?;
+		}
+		if !self.input_format.is_chat() {
+			obj.field_json("input_format", &self.input_format)?;
+		}
+		obj.field_str("instructions", &self.instructions)?;
+		if let Some(cap) = self.max_output_tokens {
+			obj.field_u64("max_output_tokens", u64::from(cap))?;
+		}
+		if !self.provider_tools.is_empty() {
+			obj.field_with("provider_tools", |w| {
+				write_canonical_slice(w, &self.provider_tools)
+			})?;
+		}
+		if let Some(format) = &self.response_format {
+			obj.field_json("response_format", format)?;
+		}
+		if self.tool_choice_none {
+			obj.field_bool("tool_choice_none", true)?;
+		}
+		obj.field_with("tools", |w| write_canonical_slice(w, &self.tools))?;
+		obj.finish()
+	}
+
+	/// Canonical digest of this request's serialized metadata without materializing
+	/// a `serde_json::Value` DOM (matches `registry::rules::digest(&serde_json::to_value(self)?)`).
+	pub fn source_request_digest(&self) -> Result<String> {
+		let mut writer = crate::digest::Sha256Writer::new();
+		self.write_canonical_json(&mut writer)?;
+		Ok(writer.finish_prefixed())
+	}
+
 	/// Identity of the fixed head of a salted request's Stable Prefix: its
 	/// Projection Version, Tenant, Cache Salt Key version, `system` and tool
 	/// definitions. It changes exactly when a provider can no longer reuse a
@@ -763,20 +1017,32 @@ impl ModelRequest {
 	/// `None` for an unsalted request.
 	pub fn cache_identity(&self) -> Option<String> {
 		let scope = self.cache_scope.as_ref()?;
-		let mut identity = json!({
-			"projection_version": self.context.projection_version(),
-			"tenant": scope.tenant,
-			"key_version": scope.key_version,
-			"instructions": self.instructions,
-			"tools": self.tools,
-		});
-		if !self.provider_tools.is_empty() {
-			identity["provider_tools"] = json!(self.provider_tools);
+		let mut writer = crate::digest::Sha256Writer::new();
+		let mut obj = crate::digest::CanonicalObject::begin(&mut writer).ok()?;
+		if self.in_history_exposure {
+			obj.field_bool("in_history_exposure", true).ok()?;
 		}
 		if !self.input_format.is_chat() {
-			identity["input_format"] = json!(self.input_format);
+			obj.field_json("input_format", &self.input_format).ok()?;
 		}
-		Some(crate::registry::rules::digest(&identity))
+		obj.field_str("instructions", &self.instructions).ok()?;
+		obj.field_u64("key_version", u64::from(scope.key_version))
+			.ok()?;
+		obj.field_json("projection_version", &self.context.projection_version())
+			.ok()?;
+		if !self.provider_tools.is_empty() {
+			obj.field_with("provider_tools", |w| {
+				crate::digest::write_canonical_slice(w, &self.provider_tools)
+			})
+			.ok()?;
+		}
+		obj.field_str("tenant", &scope.tenant).ok()?;
+		obj.field_with("tools", |w| {
+			crate::digest::write_canonical_slice(w, &self.tools)
+		})
+		.ok()?;
+		obj.finish().ok()?;
+		Some(writer.finish_prefixed())
 	}
 
 	/// Canonical model-visible input before transport-specific controls.
@@ -787,30 +1053,82 @@ impl ModelRequest {
 		}
 	}
 
-	/// Bind the exact request metadata and ordered media hashes without persisting media bytes.
+	/// Bind the exact request metadata and ordered media hashes without persisting
+	/// media bytes or materializing a `serde_json::Value` DOM.
 	pub fn inference_digest(&self) -> String {
-		use sha2::{Digest, Sha256};
-		let media = self
-			.content_parts
-			.iter()
-			.map(|part| match part {
-				ContentPart::Text(text) => {
-					json!({"text":format!("{:x}",Sha256::digest(text.as_bytes()))})
+		use std::io::Write as _;
+		let mut writer = crate::digest::Sha256Writer::new();
+		let result: Result<()> = (|| {
+			let mut obj = crate::digest::CanonicalObject::begin(&mut writer)?;
+			obj.field_with("media", |w| {
+				w.write_all(b"[")
+					.map_err(|e| Error::Invalid(e.to_string()))?;
+				for (i, part) in self.content_parts.iter().enumerate() {
+					if i > 0 {
+						w.write_all(b",")
+							.map_err(|e| Error::Invalid(e.to_string()))?;
+					}
+					let mut item = crate::digest::CanonicalObject::begin(w)?;
+					match part {
+						ContentPart::Text(text) => {
+							item.field_str(
+								"text",
+								&crate::digest::raw_hex_sha256(text.as_bytes()),
+							)?;
+						}
+						ContentPart::Handle(handle) if handle.is_image() => {
+							item.field_str("digest", &handle.sha256)?;
+							item.field_str("media_type", &handle.media_type)?;
+						}
+						ContentPart::Handle(handle) => {
+							let format = ContentPart::format_for_media_type(&handle.media_type)
+								.unwrap_or("wav");
+							item.field_str("digest", &handle.sha256)?;
+							item.field_str("format", format)?;
+						}
+						ContentPart::Image { media_type, bytes } => {
+							item.field_str("digest", &crate::digest::raw_hex_sha256(bytes))?;
+							item.field_str("media_type", media_type)?;
+						}
+						// The same digest the bytes would have, so a cached request
+						// keys alike either way.
+						ContentPart::EncodedImage {
+							media_type, sha256, ..
+						} => {
+							item.field_str("digest", sha256)?;
+							item.field_str("media_type", media_type)?;
+						}
+						ContentPart::Audio { format, bytes } => {
+							item.field_str("digest", &crate::digest::raw_hex_sha256(bytes))?;
+							item.field_str("format", format)?;
+						}
+					}
+					item.finish()?;
 				}
-				ContentPart::Image { media_type, bytes } => {
-					json!({"media_type":media_type,"digest":format!("{:x}",Sha256::digest(bytes))})
-				}
-				// The same digest the bytes would have, so a cached request
-				// keys alike either way.
-				ContentPart::EncodedImage {
-					media_type, sha256, ..
-				} => json!({"media_type":media_type,"digest":sha256}),
-				ContentPart::Audio { format, bytes } => {
-					json!({"format":format,"digest":format!("{:x}",Sha256::digest(bytes))})
-				}
-			})
-			.collect::<Vec<_>>();
-		crate::registry::rules::digest(&json!({"request":self,"media":media}))
+				w.write_all(b"]").map_err(|e| Error::Invalid(e.to_string()))
+			})?;
+			if !self.media_anchors.is_empty() {
+				obj.field_with("media_anchors", |w| {
+					w.write_all(b"[")
+						.map_err(|e| Error::Invalid(e.to_string()))?;
+					for (i, entry) in self.media_anchors.iter().enumerate() {
+						if i > 0 {
+							w.write_all(b",")
+								.map_err(|e| Error::Invalid(e.to_string()))?;
+						}
+						crate::digest::write_canonical_serialize(w, &entry)?;
+					}
+					w.write_all(b"]").map_err(|e| Error::Invalid(e.to_string()))
+				})?;
+			}
+			obj.field_with("request", |w| self.write_canonical_json(w))?;
+			obj.finish()
+		})();
+		debug_assert!(
+			result.is_ok(),
+			"streaming inference_digest failed: {result:?}"
+		);
+		writer.finish_prefixed()
 	}
 }
 
@@ -822,5 +1140,10 @@ mod admission_tests;
 mod cache_breakpoint_tests;
 #[cfg(test)]
 mod encoded_image_tests;
+
 #[cfg(test)]
-mod fit_output_tests;
+mod in_history_tests;
+#[cfg(test)]
+mod nul_tests;
+#[cfg(test)]
+mod unparsed_arguments_tests;

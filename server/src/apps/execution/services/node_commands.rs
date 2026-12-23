@@ -34,12 +34,24 @@ impl CapabilityCommand for RunNode {
 				"Run the Preview gateway apart from the API server",
 			),
 		};
-		clap::Command::new(name).about(description)
+		let command = clap::Command::new(name).about(description);
+		if matches!(self.0, Role::Serve) {
+			command.arg(
+				clap::Arg::new("issuer-only")
+					.long("issuer-only")
+					.action(clap::ArgAction::SetTrue)
+					.help(
+						"Serve Workload enrolment without opening the application or its databases",
+					),
+			)
+		} else {
+			command
+		}
 	}
 	fn requirements(&self, _: &clap::ArgMatches) -> Vec<CapabilityRequirement> {
 		Vec::new()
 	}
-	async fn execute(&self, _: &clap::ArgMatches, _: &CapabilityContext) -> CommandResult<()> {
+	async fn execute(&self, args: &clap::ArgMatches, _: &CapabilityContext) -> CommandResult<()> {
 		async {
 			let _ = tracing_subscriber::fmt()
 				.with_env_filter(
@@ -47,10 +59,20 @@ impl CapabilityCommand for RunNode {
 						.unwrap_or_else(|_| "aidash=info".into()),
 				)
 				.try_init();
+			// `pg_stat_activity` names which process holds a session (#1823).
+			crate::database::labels::set_process(match self.0 {
+				Role::Serve | Role::Server => "server",
+				Role::Worker => "worker",
+				Role::EgressGateway => "egress-gateway",
+				Role::PreviewGateway => "preview-gateway",
+			});
 			// Each startup path confirms the migration state itself.
 			let settings = load_settings()?;
 			match self.0 {
 				Role::Worker => super::worker::run(None).await,
+				Role::Serve if args.get_flag("issuer-only") => {
+					bootstrap::workload::issuer_only(&settings).await
+				}
 				Role::Serve => bootstrap::serve(settings, true).await,
 				Role::Server => bootstrap::serve(settings, false).await,
 				Role::PreviewGateway => bootstrap::preview_gateway(settings).await,

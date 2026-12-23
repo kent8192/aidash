@@ -2,7 +2,7 @@
 use crate::apps::identity::models::{
 	AuthorizationBundle, AuthorizationCredential, DashboardDeploymentAdministratorGrant,
 	DashboardIdentity, DashboardLoginTransaction, DashboardMapping, DashboardRegistrationRequest,
-	DashboardSession, database_time,
+	DashboardSession, IdentityRestoration, database_time,
 };
 use crate::http::validate;
 use http::header;
@@ -115,7 +115,7 @@ pub(crate) fn set_cookie<'a>(
 		header::SET_COOKIE,
 		cookie
 			.parse()
-			.map_err(|_| Error::External("invalid session cookie".into()))?,
+			.map_err(|_| Error::Internal("invalid session cookie".into()))?,
 	);
 	Ok(())
 }
@@ -182,12 +182,15 @@ pub async fn refresh_active(
 	f: Federation,
 	stopping: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-	aidash_runtime::dashboard::refresh_active(
-		std::sync::Arc::new(crate::bootstrap::dashboard_authority(&f)),
-		stopping,
-		f.store.pool.usage().max as usize,
-	)
+	let authority = std::sync::Arc::new(crate::bootstrap::dashboard_authority(&f));
+	let pool_size = f.store.pool.usage().max as usize;
+	crate::database::provider_io::try_isolated_root(move |child| {
+		Box::pin(async move {
+			aidash_runtime::dashboard::refresh_active(child, authority, stopping, pool_size).await
+		})
+	})
 	.await
+	.map_err(|_| Error::Unavailable("OIDC refresh draining".into()))?
 	.map_err(Into::into)
 }
 
@@ -211,9 +214,11 @@ pub async fn enforce_display_retention(
 		if let Some(error) = pass {
 			tracing::warn!(%error, "display retention pass failed; retrying after interval");
 		}
-		tokio::select! {
-			_ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {},
-			_ = stopping.changed() => if *stopping.borrow() { return Ok(()); },
+		if tokio::time::timeout(std::time::Duration::from_secs(60), stopping.changed())
+			.await
+			.is_ok() && *stopping.borrow()
+		{
+			return Ok(());
 		}
 	}
 }
@@ -360,10 +365,36 @@ pub fn csrf_allowed<'a>(
 pub struct BrowserOrigin {
 	pub identity_id: Uuid,
 	pub mapping_id: Option<Uuid>,
-	pub(crate) session: identity::HttpSession,
+	pub(crate) credential: OriginCredential,
+}
+
+#[derive(Clone)]
+pub(crate) enum OriginCredential {
+	Session(identity::HttpSession),
+	HostToken(Vec<u8>),
+}
+
+/// The browser session of a request that only a signed-in browser may make.
+pub(crate) fn required_origin<T>(origin: Option<T>) -> Result<T> {
+	origin.ok_or(Error::Forbidden)
 }
 
 impl BrowserOrigin {
+	pub(crate) fn host_token(identity_id: Uuid, hash: Vec<u8>) -> Self {
+		Self {
+			identity_id,
+			mapping_id: None,
+			credential: OriginCredential::HostToken(hash),
+		}
+	}
+
+	pub(crate) fn session(&self) -> Result<&identity::HttpSession> {
+		match &self.credential {
+			OriginCredential::Session(session) => Ok(session),
+			OriginCredential::HostToken(_) => Err(Error::Forbidden),
+		}
+	}
+
 	/// A browser session acting without a Mapping: as a Deployment
 	/// Administrator, whose grant [`Self::require_deployment_administrator`]
 	/// checks, or as the External Identity itself.
@@ -374,7 +405,7 @@ impl BrowserOrigin {
 		Self {
 			identity_id: session.identity_id(),
 			mapping_id: None,
-			session: http_session(config, session),
+			credential: OriginCredential::Session(http_session(config, session)),
 		}
 	}
 }
@@ -466,7 +497,7 @@ async fn actor_from_headers_with_recheck(
 			BrowserOrigin {
 				identity_id: session.identity_id(),
 				mapping_id: None,
-				session: http_session,
+				credential: OriginCredential::Session(http_session),
 			},
 		));
 	}
@@ -507,13 +538,26 @@ async fn actor_from_headers_with_recheck(
 		tenant: mapping.tenant,
 		subject: mapping.subject,
 	};
-	let _lease = Access::begin(&f.store, &identity).await?;
+	let lease_store = f.store.clone();
+	let lease_identity = identity.clone();
+	let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+		Box::pin(async move {
+			Access::scoped(outside, &lease_store, &lease_identity, async |_access| {
+				Ok(())
+			})
+			.await
+		})
+	})
+	.await
+	.map_err(|error| Error::Conflict(error.to_string()))?;
+	output.apply_refusal_note();
+	output.value?;
 	Ok((
 		Actor::Subject(identity),
 		BrowserOrigin {
 			identity_id: session.identity_id(),
 			mapping_id: Some(id),
-			session: http_session.clone(),
+			credential: OriginCredential::Session(http_session.clone()),
 		},
 	))
 }
@@ -539,6 +583,7 @@ pub async fn session_identity(
 /// Administrator context, a Subject Credential and a Mapping of another
 /// Tenant are refused.
 pub async fn authorize_mapping(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	headers: &HeaderMap,
 	method: &Method,
@@ -552,25 +597,25 @@ pub async fn authorize_mapping(
 	if identity.tenant != tenant {
 		return Err(Error::Forbidden);
 	}
-	let mut access = crate::authorization::access::NativeAccess::begin(&f.store, &identity).await?;
-	let resource = access.resource("tenant", tenant, serde_json::json!({}));
-	let allowed = access.decide(&resource, action).await;
-	if access.finish(allowed).await? {
+	let allowed = Access::scoped(outside, &f.store, &identity, async |access| {
+		let resource = access.resource("tenant", tenant, serde_json::json!({}));
+		access.decide(&resource, action).await
+	})
+	.await?;
+	if allowed {
 		Ok(origin.identity_id)
 	} else {
 		Err(Error::Forbidden)
 	}
 }
 
-/// `/api/dashboard` routes admit only Deployment Administrators: the bearer token or a browser
-/// session holding a Deployment Administrator grant.
+/// The authenticated administrator whose identity is recorded by dashboard writes.
 fn deployment_administrator_actor(
 	origin: Option<BrowserOrigin>,
-) -> crate::apps::identity::models::AdministrationActor {
-	use crate::apps::identity::models::AdministrationActor;
-	origin.map_or(
-		AdministrationActor::DeploymentAdministratorBearer,
-		|origin| AdministrationActor::DeploymentAdministrator {
+) -> Result<crate::apps::identity::models::AdministrationActor> {
+	let origin = crate::dashboard_auth::required_origin(origin)?;
+	Ok(
+		crate::apps::identity::models::AdministrationActor::DeploymentAdministrator {
 			identity: origin.identity_id,
 		},
 	)
@@ -1047,40 +1092,74 @@ impl DashboardSessions {
 			.await?
 			.contract())
 	}
-	pub(crate) async fn admin_restore_identity(&self, id: Uuid) -> Result<http::StatusCode> {
+	pub(crate) async fn admin_restore_identity(
+		&self,
+		actor: Option<BrowserOrigin>,
+		id: Uuid,
+	) -> Result<http::StatusCode> {
+		let origin = crate::dashboard_auth::required_origin(actor)?;
+		let pool = &self.runtime.store.pool;
 		if let Some(authority) = &self.runtime.config.common_auth {
-			let pool = &self.runtime.store.pool;
-			let row = pool
-				.atomic(&TenancyScope::NoTenant, async |tx| {
-					DashboardIdentity::find(tx, id).await
-				})
-				.await?;
-			self.runtime
+			let policy = self
+				.runtime
 				.config
 				.dashboard_policy()
-				.ok_or(Error::Forbidden)?
-				.require_identity(&row.issuer)?;
-			// This product-admin RPC is separate from AccountAdministration.
-			// The authentication server must freshly verify the original upstream.
-			authority
-				.restore_identity(
-					id,
-					"Cloud Deployment Administrator restored source identity".into(),
-				)
-				.await?;
-			if row.disabled_at.is_some() {
-				let scope = TenancyScope::Deployment(
-					aidash_application::tenancy::DeploymentScopeReason::IdentityStatus,
-				);
-				pool.atomic(&scope, async |tx| {
-					DashboardIdentity::restore_common(tx, id, Utc::now()).await
+				.ok_or(Error::Forbidden)?;
+			// Nothing holds the administrator's grant during the call below. The
+			// restoration is recorded first, so that whatever ends this request,
+			// one that is not confirmed afterwards is withdrawn.
+			let (row, restoration) = pool
+				.atomic(&TenancyScope::NoTenant, async |tx| {
+					origin.require_deployment_administrator(tx, true).await?;
+					let row = DashboardIdentity::find(tx, id).await?;
+					policy.require_identity(&row.issuer)?;
+					let restoration = IdentityRestoration::begin(tx, id).await?;
+					Ok((row, restoration))
 				})
 				.await?;
-				self.runtime.notify.notify_waiters();
+			// This product-admin RPC is separate from AccountAdministration.
+			// The authentication server must freshly verify the original upstream.
+			let restored = authority
+				.restore_identity(
+					id,
+					restoration,
+					"Cloud Deployment Administrator restored source identity".into(),
+				)
+				.await
+				.map_err(Error::from);
+			let confirmed = match restored {
+				Ok(()) => {
+					let scope = TenancyScope::Deployment(DeploymentScopeReason::IdentityStatus);
+					pool.atomic(&scope, async |tx| {
+						origin.require_deployment_administrator(tx, true).await?;
+						IdentityRestoration::confirm(tx, id, restoration).await?;
+						if row.disabled_at.is_some() {
+							DashboardIdentity::restore_common(tx, id, Utc::now()).await?;
+						}
+						Ok(())
+					})
+					.await
+				}
+				// The service answered that it changed nothing.
+				Err(error) if error.is_forbidden() || matches!(error, Error::Unauthorized) => {
+					IdentityRestoration::withdrawn(pool, id, restoration).await?;
+					return Err(error);
+				}
+				Err(error) => Err(error),
+			};
+			if let Err(error) = confirmed {
+				if withdraw_restoration(pool, authority, id, restoration)
+					.await
+					.is_err()
+				{
+					tracing::warn!("an unconfirmed identity restoration is withdrawn later");
+				}
+				return Err(error);
 			}
+			self.runtime.notify.notify_waiters();
 			return Ok(http::StatusCode::NO_CONTENT);
 		}
-		crate::bootstrap::dashboard_authority(&self.runtime)
+		crate::bootstrap::dashboard_authority_as(&self.runtime, Some(origin))
 			.restore(id)
 			.await?;
 		Ok(http::StatusCode::NO_CONTENT)
@@ -1114,7 +1193,8 @@ impl DashboardSessions {
 		input: Approval,
 	) -> Result<ApprovedMapping> {
 		validate(&input)?;
-		let actor = deployment_administrator_actor(actor);
+		let origin = actor.clone();
+		let actor = deployment_administrator_actor(actor)?;
 		let approve = || {
 			DashboardRegistrationRequest::approve(
 				&self.runtime.store.pool,
@@ -1126,6 +1206,7 @@ impl DashboardSessions {
 				},
 				Default::default(),
 				&actor,
+				origin.as_ref(),
 				digest(&random_secret()),
 				self.runtime.config.dashboard_policy(),
 			)
@@ -1158,10 +1239,12 @@ impl DashboardSessions {
 			.config
 			.dashboard_session()
 			.map(|config| config.session_idle_seconds);
+		let origin = actor.clone();
 		DashboardRegistrationRequest::reject(
 			&self.runtime.store.pool,
 			id,
-			&deployment_administrator_actor(actor),
+			&deployment_administrator_actor(actor)?,
+			origin.as_ref(),
 			idle_seconds,
 		)
 		.await
@@ -1171,22 +1254,27 @@ impl DashboardSessions {
 		actor: Option<BrowserOrigin>,
 		id: Uuid,
 	) -> Result<IdentityView> {
+		let origin = actor.clone();
 		DashboardIdentity::erase_display(
 			&self.runtime.store.pool,
 			id,
-			deployment_administrator_actor(actor).decision_actor(),
+			origin.as_ref(),
+			deployment_administrator_actor(actor)?.decision_actor(),
 		)
 		.await
 	}
 	pub(crate) async fn deployment_administrator_grant(
 		&self,
+		actor: Option<BrowserOrigin>,
 		id: Uuid,
 		input: DeploymentAdministratorGrantInput,
 	) -> Result<DeploymentAdministratorGrant> {
 		validate(&input)?;
+		let origin = crate::dashboard_auth::required_origin(actor)?;
 		DashboardDeploymentAdministratorGrant::change_enabled(
 			&self.runtime.store.pool,
 			id,
+			Some(&origin),
 			input.enabled,
 			input.expected_revision,
 		)
@@ -1210,12 +1298,14 @@ impl DashboardSessions {
 		input: MappingRevision,
 	) -> Result<http::StatusCode> {
 		validate(&input)?;
-		let actor = deployment_administrator_actor(actor);
+		let origin = actor.clone();
+		let actor = deployment_administrator_actor(actor)?;
 		DashboardMapping::disable(
 			&self.runtime.store.pool,
 			id,
 			input.expected_revision,
 			&actor,
+			origin.as_ref(),
 		)
 		.await?;
 		crate::apps::identity::services::plan_connections::retire_disabled_mapping(
@@ -1344,65 +1434,159 @@ async fn exchange_identity(
 	.map_err(Into::into)
 }
 
+/// Undoes a restoration that no administrator confirmed. A confirmation whose
+/// answer was lost left no record, and is kept.
+async fn withdraw_restoration(
+	pool: &crate::database::native::Pool,
+	authority: &aidash_integrations::authentication::Client,
+	identity: Uuid,
+	restoration: Uuid,
+) -> Result<()> {
+	if !IdentityRestoration::withdraw(pool, identity, restoration).await? {
+		return Ok(());
+	}
+	authority
+		.withdraw_restoration(
+			identity,
+			restoration,
+			"the Deployment Administrator's grant was not confirmed after the restoration".into(),
+		)
+		.await?;
+	IdentityRestoration::withdrawn(pool, identity, restoration).await
+}
+
+/// Withdraws the restorations whose request stopped before it settled them, and
+/// those whose withdrawal failed. Returns how many are left for a later pass.
+pub async fn settle_restorations(runtime: &Federation) -> Result<usize> {
+	let Some(authority) = &runtime.config.common_auth else {
+		return Ok(0);
+	};
+	let pool = &runtime.store.pool;
+	let mut failed = 0;
+	for row in IdentityRestoration::unsettled(pool).await? {
+		let settled =
+			withdraw_restoration(pool, authority, row.identity_id, row.restoration_id).await;
+		failed += usize::from(settled.is_err());
+	}
+	Ok(failed)
+}
+
+/// Evidence that a Deployment Administrator's identity, grant, and session or
+/// host token were checked (and share-locked when requested) in the wrapped
+/// transaction.
+pub(crate) struct CheckedDeploymentAdministrator<'a>(&'a mut crate::database::native::Transaction);
+
+impl CheckedDeploymentAdministrator<'_> {
+	pub(crate) fn executor(&mut self) -> &mut crate::database::native::Transaction {
+		self.0
+	}
+}
+
 impl BrowserOrigin {
-	pub(crate) async fn require_deployment_administrator<E: TransactionExecutor + ?Sized>(
+	pub(crate) async fn prove_deployment_administrator<'a>(
 		&self,
-		tx: &mut E,
+		tx: &'a mut crate::database::native::Transaction,
+		lock: bool,
+	) -> Result<CheckedDeploymentAdministrator<'a>> {
+		self.require_deployment_administrator(&mut **tx, lock)
+			.await?;
+		Ok(CheckedDeploymentAdministrator(tx))
+	}
+
+	pub(crate) async fn require_deployment_administrator(
+		&self,
+		tx: &mut dyn TransactionExecutor,
 		lock: bool,
 	) -> Result<()> {
 		if self.mapping_id.is_some() {
 			return Err(Error::Forbidden);
 		}
-		// Deployment Administrator grant writes lock the identity before the grant. Retain that
-		// order, followed by the session, through the Marketplace commit.
-		let mut query = Query::select();
-		query
-			.columns(["issuer", "last_valid_at", "disabled_at"].map(Alias::new))
-			.from(Alias::new("dashboard_identities"))
-			.and_where(
-				reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id")))
-					.eq(Expr::cust("$1")),
-			);
-		if lock {
-			query.lock(LockType::Share);
-		}
-		let status = crate::database::native::query_as(&query.to_string(PostgresQueryBuilder))
-			.columns(&["issuer", "last_valid_at", "disabled_at"])
-			.bind(self.identity_id)
-			.fetch_optional(&mut *tx)
-			.await?;
-		if self.session.common_authority.is_some() {
-			if !matches!(status, Some((_, _, None))) {
-				return Err(Error::Forbidden);
+		let (status, revision) = deployment_administrator_grant(tx, self.identity_id, lock).await?;
+		match &self.credential {
+			OriginCredential::Session(session) => {
+				if session.common_authority.is_some() {
+					if status.2.is_some() {
+						return Err(Error::Forbidden);
+					}
+				} else {
+					identity::validate_dashboard_status(Some(status))?;
+				}
+				session.current(tx, lock).await
 			}
-		} else {
-			identity::validate_dashboard_status(status)?;
+			OriginCredential::HostToken(hash) => {
+				if status.2.is_some() {
+					return Err(Error::Forbidden);
+				}
+				crate::apps::identity::services::deployment_administrator_token::current(
+					tx,
+					hash,
+					self.identity_id,
+					revision,
+					lock,
+				)
+				.await
+			}
 		}
-		let mut query = Query::select();
-		query
-			.column(Alias::new("enabled"))
-			.from(Alias::new("dashboard_deployment_administrator_grants"))
-			.and_where(
-				reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("identity_id")))
-					.eq(Expr::cust("$1")),
-			);
-		if lock {
-			query.lock(LockType::Share);
-		}
-		let enabled: Option<bool> =
-			crate::database::native::query_scalar(&query.to_string(PostgresQueryBuilder))
-				.bind(self.identity_id)
-				.scalar_optional(&mut *tx)
-				.await?;
-		if enabled != Some(true) {
-			return Err(Error::Forbidden);
-		}
-		self.session.current(tx, lock).await
 	}
 }
 
+/// Grant mutations lock the identity before the grant. Credential checks
+/// retain that order and hold the shared locks through protected writes.
+pub(crate) async fn deployment_administrator_grant(
+	tx: &mut dyn TransactionExecutor,
+	identity: Uuid,
+	lock: bool,
+) -> Result<(identity::IdentityValidity, i64)> {
+	let identity_query = Query::select()
+		.columns(["issuer", "last_valid_at", "disabled_at"].map(Alias::new))
+		.from(Alias::new("dashboard_identities"))
+		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(identity)))
+		.to_owned();
+	let status = if lock {
+		crate::database::lock_order::queries::query_optional_columns(
+			tx,
+			crate::database::lock_order::LockResource::DashboardIdentities,
+			vec![crate::database::lock_order::LockKey::Uuid(identity)],
+			crate::database::lock_order::LockMode::Share,
+			None,
+			identity_query,
+			&["issuer", "last_valid_at", "disabled_at"],
+		)
+		.await?
+	} else {
+		crate::database::native::query_as(&identity_query.to_string(PostgresQueryBuilder))
+			.columns(&["issuer", "last_valid_at", "disabled_at"])
+			.fetch_optional(&mut *tx)
+			.await?
+	}
+	.ok_or(Error::Forbidden)?;
+	let grant_query = Query::select()
+		.column(Alias::new("revision"))
+		.from(Alias::new("dashboard_deployment_administrator_grants"))
+		.and_where(Expr::col(Alias::new("identity_id")).eq(Expr::value(identity)))
+		.and_where(Expr::col(Alias::new("enabled")).eq(true))
+		.to_owned();
+	let revision = if lock {
+		crate::database::lock_order::scalar_optional(
+			tx,
+			crate::database::lock_order::LockResource::DashboardDeploymentAdministratorGrants,
+			vec![crate::database::lock_order::LockKey::Uuid(identity)],
+			crate::database::lock_order::LockMode::Share,
+			None,
+			grant_query,
+		)
+		.await?
+	} else {
+		crate::database::native::query_scalar(&grant_query.to_string(PostgresQueryBuilder))
+			.scalar_optional(tx)
+			.await?
+	}
+	.ok_or(Error::Forbidden)?;
+	Ok((status, revision))
+}
+
 use reinhardt::db::backends::TransactionExecutor;
-use reinhardt::query::{Alias, Expr, LockType, PostgresQueryBuilder, Query};
+use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 
 use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
 

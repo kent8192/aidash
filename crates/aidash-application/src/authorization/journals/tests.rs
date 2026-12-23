@@ -37,6 +37,9 @@ fn snapshot() -> ThreadSnapshot {
 			created_at: Utc::now(),
 		}],
 		messages: vec![Message {
+			causing_event: None,
+			dedup_key: None,
+			trace_id: None,
 			id: Uuid::from_u128(5),
 			thread_id: Uuid::from_u128(1),
 			sender: "saved".into(),
@@ -87,6 +90,7 @@ struct Scope {
 	run_checks: Vec<Uuid>,
 	denied_source: Option<Uuid>,
 	denied_run: Option<Uuid>,
+	ledger: Option<aidash_domain::provenance::Ledger>,
 }
 #[fixture]
 fn scope() -> Scope {
@@ -111,6 +115,7 @@ fn scope() -> Scope {
 		run_checks: vec![],
 		denied_source: None,
 		denied_run: None,
+		ledger: None,
 	}
 }
 impl Scope {
@@ -127,6 +132,21 @@ impl Scope {
 impl ReadJournalScope for Scope {
 	fn membership(&self) -> (Option<Uuid>, Option<Uuid>) {
 		(self.run, self.grant)
+	}
+	async fn ledger(&mut self, _run: Uuid) -> Result<aidash_domain::provenance::Ledger> {
+		if let Some(ledger) = &self.ledger {
+			return Ok(ledger.clone());
+		}
+		let mut ledger = aidash_domain::provenance::Ledger::default();
+		for id in 1_u128..=100 {
+			for kind in aidash_domain::provenance::ContentKind::ALL {
+				ledger.inputs.insert(
+					aidash_domain::provenance::Content::new(kind, Uuid::from_u128(id)),
+					aidash_domain::provenance::Walk::Producer,
+				);
+			}
+		}
+		Ok(ledger)
 	}
 	async fn legacy_messages(
 		&mut self,
@@ -427,6 +447,29 @@ async fn message_runs_are_looked_up_once_for_the_whole_page(mut scope: Scope) {
 		.collect();
 	assert_eq!(runs, vec![&("run".to_owned(), Uuid::from_u128(13))]);
 }
+#[rstest]
+#[tokio::test]
+async fn a_task_event_alone_records_the_task_and_completion_message(mut scope: Scope) {
+	let mut snapshot = snapshot();
+	snapshot.messages.clear();
+	snapshot.tasks.clear();
+	snapshot.events = vec![event(
+		"task.completed",
+		json!({
+			"task": {"id": Uuid::from_u128(6)}, "message_id": Uuid::from_u128(15),
+		}),
+	)];
+	track_snapshot(&mut scope, &snapshot).await.unwrap();
+	assert_eq!(
+		scope.records[0].2,
+		vec![
+			("message".into(), Uuid::from_u128(15)),
+			("task".into(), Uuid::from_u128(6)),
+			("workspace_events".into(), snapshot.thread.id),
+		]
+	);
+}
+
 #[rstest]
 #[tokio::test]
 async fn other_events_keep_their_run_without_a_thread_lookup(mut scope: Scope) {
@@ -773,4 +816,42 @@ async fn child_membership_write_failure_cannot_return_success(mut scope: Scope) 
 	};
 	assert!(error.is::<std::io::Error>());
 	assert!(scope.records.is_empty());
+}
+#[rstest]
+#[tokio::test]
+async fn run_snapshot_and_child_tracking_filter_out_content_not_in_run_ledger(mut scope: Scope) {
+	let mut ledger = aidash_domain::provenance::Ledger::default();
+	ledger.inputs.insert(
+		aidash_domain::provenance::Content::new(
+			aidash_domain::provenance::ContentKind::Message,
+			Uuid::from_u128(5),
+		),
+		aidash_domain::provenance::Walk::Producer,
+	);
+	ledger
+		.outputs
+		.insert(aidash_domain::provenance::Content::new(
+			aidash_domain::provenance::ContentKind::Task,
+			Uuid::from_u128(2),
+		));
+	scope.ledger = Some(ledger);
+	let mut snap = snapshot();
+	snap.events = vec![event("message.created", json!({"id":Uuid::from_u128(5)}))];
+	track_snapshot(&mut scope, &snap).await.unwrap();
+	assert_eq!(
+		scope.records[0].2,
+		vec![("message".into(), Uuid::from_u128(5))]
+	);
+	scope.records.clear();
+	track_tasks(
+		&mut scope,
+		Uuid::from_u128(1),
+		&[Uuid::from_u128(2), Uuid::from_u128(9)],
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		scope.records[0].2,
+		vec![("task".into(), Uuid::from_u128(2))]
+	);
 }

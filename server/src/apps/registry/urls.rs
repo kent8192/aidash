@@ -26,6 +26,8 @@ pub fn url_patterns() -> UnifiedRouter {
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(management::registry_create)
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
+			.endpoint(management::import_playbook)
+			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(management::mcp_tool_hint)
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(management::skill_import)

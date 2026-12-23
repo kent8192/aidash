@@ -204,7 +204,7 @@ async fn world_with(fixture: ApplicationFixture, down: bool, secret: Option<Valu
 			store: store.clone(),
 			reader: Some(store),
 			calls: None,
-			fingerprint_key: "tenant-secret-fingerprint-at-least-32-bytes".into(),
+			fingerprint_key: Some("tenant-secret-fingerprint-at-least-32-bytes".into()),
 			max_per_tenant: 64,
 		});
 		let host = reqwest::Url::parse(&endpoint)
@@ -230,7 +230,7 @@ async fn world_with(fixture: ApplicationFixture, down: bool, secret: Option<Valu
 		// HTTP routes resolve the runtime the application injects.
 		app.context.set_singleton(f.clone());
 	}
-	let deployment_administrator = &f.config.api_token;
+	let deployment_administrator = &common::administrator_token(&f.store.pool).await;
 	let (status, snapshot) = request(
 		&app,
 		deployment_administrator,
@@ -295,35 +295,40 @@ async fn world_with(fixture: ApplicationFixture, down: bool, secret: Option<Valu
 			.register(&tenant, serde_json::from_value(entry).unwrap())
 			.await
 			.unwrap();
-		authorization
-			.set_catalog(
-				"acme",
-				&aidash_domain::nodes::NodeName::derived("acme"),
-				&EntityRef {
-					id: id.into(),
-					version: "1.0.0".into(),
-				},
-				0,
-				true,
-				"deployment_administrator",
-			)
-			.await
-			.unwrap();
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			authorization
+				.set_catalog(
+					outside,
+					"acme",
+					&aidash_domain::nodes::NodeName::derived("acme"),
+					&EntityRef {
+						id: id.into(),
+						version: "1.0.0".into(),
+					},
+					0,
+					true,
+					"deployment_administrator",
+				)
+				.await
+		}))
+		.await
+		.unwrap();
 	}
 
 	let token = common::subject_credential(&f.store, "acme", "alice").await;
+	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let (status, thread) = request(
 		&app,
 		&token,
 		"POST",
 		"/api/threads",
-		json!({"title":"Plugin work"}),
+		json!({"title":"Plugin work","request":"Look it up, then update it","target_kind":"node",
+			"target":{"id":node,"version":"1"}}),
 	)
 	.await;
 	assert_eq!(status, 200, "{thread}");
 	// Threads work in the Node's shared default Scratch Space (ADR 0162),
 	// which exists before any Run reaches worker admission.
-	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let (status, spaces) = request(
 		&app,
 		&token,
@@ -340,15 +345,7 @@ async fn world_with(fixture: ApplicationFixture, down: bool, secret: Option<Valu
 			.iter()
 			.any(|space| space["is_default"] == true && space["node"] == node.as_str())
 	);
-	let (status, task) = request(
-		&app,
-		&token,
-		"POST",
-		&format!("/api/threads/{}/tasks", thread["id"].as_str().unwrap()),
-		json!({"title":"Research","description":"Look it up, then update it"}),
-	)
-	.await;
-	assert_eq!(status, 200, "{task}");
+	let task = &thread["task"];
 	let (status, claimed) = request(
 		&app,
 		&token,
@@ -396,7 +393,7 @@ async fn step_until(harness: &Harness, world: &World, mut done: impl FnMut(&Run)
 	panic!(
 		"the Run did not reach the expected state: phase={} error={:?} state={:?}",
 		current.phase().as_str(),
-		current.error,
+		current.causes,
 		current.state
 	);
 }
@@ -418,7 +415,7 @@ fn results(run: &Run) -> Vec<(String, Value)> {
 	run.context
 		.events()
 		.filter_map(|event| match event {
-			aidash_server::context::ContextEvent::Tool { call, result } => {
+			aidash_server::context::ContextEvent::Tool { call, result, .. } => {
 				Some((call.name.clone(), result.clone()))
 			}
 			_ => None,
@@ -467,7 +464,11 @@ async fn wait_for_run(world: &World, mut done: impl FnMut(&Run) -> bool) -> Run 
 				.run(&TEST_FIXTURE, world.run.id)
 				.await
 				.unwrap();
-			assert!(run.error.is_none(), "worker failed: {:?}", run.error);
+			assert!(
+				run.causes.current_wait.is_none(),
+				"worker failed: {:?}",
+				run.causes
+			);
 			if done(&run) {
 				return run;
 			}
@@ -525,13 +526,18 @@ async fn expire_worker_lease_and_admitted_approval(world: &World, approval: uuid
 		.store
 		.pool
 		.atomic(&TEST_FIXTURE, async |tx| {
-			let mut record = Run::objects().get(world.run.id).get_with_db(tx).await?;
+			let record = Run::objects().get(world.run.id).get_with_db(tx).await?;
 			assert!(
 				record.lease_owner.is_some(),
 				"live callbacks retain their worker lease"
 			);
-			record.lease_until = Some(chrono::Utc::now() - chrono::Duration::seconds(1));
-			Run::objects().update_with_conn(tx, &record).await?;
+			use aidash_server::apps::execution::models::RunLease;
+			let mut lease = RunLease::objects()
+				.get(world.run.id)
+				.get_with_db(tx)
+				.await?;
+			lease.until = chrono::Utc::now() - chrono::Duration::seconds(1);
+			RunLease::objects().update_with_conn(tx, &lease).await?;
 			let mut admitted = CoreRecords::objects().get(approval).get_with_db(tx).await?;
 			assert_eq!(admitted.kind, "tool_call");
 			assert_eq!(admitted.state, "consumed");
@@ -752,7 +758,7 @@ async fn a_rate_limited_plugin_call_recovers_or_pauses_after_the_outage(
 		assert!(
 			!matches!(current.phase().as_str(), "FAILED" | "CANCELLED"),
 			"error={:?} state={:?}",
-			current.error,
+			current.causes,
 			current.state
 		);
 		if let Some(retry) = &current.recovery.retry
@@ -803,14 +809,18 @@ async fn a_rate_limited_plugin_call_recovers_or_pauses_after_the_outage(
 		assert_eq!(recorded[0].0, alias("lookup"));
 		assert_eq!(recorded[0].1["isError"], false, "{recorded:?}");
 		assert_eq!(recorded[0].1["content"][0]["text"], r#"{"q":"call 0"}"#);
-		assert!(finished.error.is_none(), "{:?}", finished.error);
+		assert!(
+			finished.causes.current_wait.is_none(),
+			"{:?}",
+			finished.causes
+		);
 	} else {
 		assert_eq!(finished.control.as_str(), "PAUSED");
 		assert!(recorded.is_empty(), "{recorded:?}");
 		assert!(
 			finished
-				.error
-				.as_deref()
+				.causes
+				.wait_detail()
 				.is_some_and(|error| error.contains("HTTP 429"))
 		);
 	}
@@ -1259,7 +1269,10 @@ async fn a_paused_or_cancelled_run_ends_its_retained_sessions_after_control_comm
 				)
 				.header(
 					"Authorization",
-					format!("Bearer {}", world.f.config.api_token),
+					format!(
+						"Bearer {}",
+						common::administrator_token(&world.f.store.pool).await
+					),
 				)
 				.header("Idempotency-Key", uuid::Uuid::new_v4().to_string())
 				.json(&json!({
@@ -1405,8 +1418,10 @@ async fn modern_inputs_release_the_lease_resume_serially_and_charge_each_samplin
 	assert_eq!(world.mcp.sessions_issued(), 0);
 
 	// A real Native worker stores the current structured contract in the
-	// database for the Run step and both of its samples.
-	let versions: Vec<(i32, i32)> = sqlx::query_as(
+	// database for the Run step and both of its samples. The step records the
+	// Native revision pinned at admission (4); a sample renders no Native
+	// history, so it keeps the original Native number (3, #1627).
+	let mut versions: Vec<(i32, i32)> = sqlx::query_as(
 		&Query::select()
 			.columns(["projection_version", "harness_contract"])
 			.from("inference_usage")
@@ -1416,7 +1431,8 @@ async fn modern_inputs_release_the_lease_resume_serially_and_charge_each_samplin
 	.fetch_all(world.f.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	assert_eq!(versions, [(3, 5); 3]);
+	versions.sort_unstable();
+	assert_eq!(versions, [(3, 5), (3, 5), (4, 5)]);
 
 	let provenance: Vec<(uuid::Uuid, Option<uuid::Uuid>, Option<uuid::Uuid>, String)> =
 		sqlx::query_as(
@@ -1473,12 +1489,40 @@ async fn modern_inputs_release_the_lease_resume_serially_and_charge_each_samplin
 				.get_with_db(tx)
 				.await?;
 			record.phase = serde_json::from_value(json!(waiting.phase()))?;
-			record.pending = waiting.stored_pending().unwrap().into();
-			record.context = serde_json::to_value(&waiting.context)?.into();
-			record.lease_owner = None;
-			record.lease_until = None;
-			record.ledger_worker_ready = true;
-			RunRecord::objects().update_with_conn(tx, &record).await?;
+			let pending = waiting.stored_pending().unwrap();
+			let context = serde_json::to_value(&waiting.context)?;
+			aidash_server::database::lock_order::execute_update_for_mode(
+				tx,
+				aidash_server::database::lock_order::LockResource::TaskExecutions,
+				vec![aidash_server::database::lock_order::LockKey::Uuid(
+					record.id,
+				)],
+				aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+				true,
+				|update| {
+					update
+						.value("phase", waiting.phase().as_str())
+						.value("pending", pending)
+						.value("context", context)
+						.value_expr(
+							reinhardt::query::Alias::new("lease_owner"),
+							reinhardt::query::Expr::null(),
+						)
+						.value("ledger_worker_ready", true)
+						.and_where(
+							reinhardt::query::Expr::col("id")
+								.eq(reinhardt::query::Expr::value(record.id)),
+						);
+				},
+			)
+			.await?;
+			{
+				use aidash_server::apps::execution::models::RunLease;
+				RunLease::objects()
+					.filter(RunLease::field_run_id().eq(world.run.id))
+					.delete_with_conn(tx)
+					.await?;
+			}
 			Ok(())
 		})
 		.await
@@ -1965,7 +2009,15 @@ async fn worker_loss_during_a_live_callback_reconciles_the_original_send_once(
 	});
 	assert_eq!(original_send.input, expected_input);
 	worker.stop().await;
-	world.f.store.plugin_sessions.close(world.run.id).await;
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		world
+			.f
+			.store
+			.plugin_sessions
+			.close(outside, world.run.id)
+			.await;
+	}))
+	.await;
 	let consumed_at = expire_worker_lease_and_admitted_approval(&world, tool_approval).await;
 
 	if modern_sampling {
@@ -2152,7 +2204,8 @@ async fn thread_api_binds_a_selected_existing_scratch_space(
 		&world.token,
 		"POST",
 		"/api/threads",
-		json!({"title":"Reuse","scratch_space_id":selected}),
+		json!({"title":"Reuse","request":"Reuse the selected space","scratch_space_id":selected,
+			"target_kind":"node","target":{"id":node,"version":"1"}}),
 	)
 	.await;
 	assert_eq!(status, 200, "{thread}");

@@ -6,7 +6,7 @@ use aidash_domain::{entities::*, run_state::RawRun};
 impl Record for aidash_domain::run_input::RunInput {
 	fn decode(row: &PgRow) -> NativeResult<Self> {
 		let idempotency_key: String = row.try_get("idempotency_key")?;
-		let is_data = idempotency_key.starts_with(aidash_domain::run_input::SUBNODE_RESULT_PREFIX);
+		let is_data = aidash_domain::run_input::RunInputKind::classify(&idempotency_key).is_data();
 		Ok(Self {
 			seq: row.try_get("seq")?,
 			sender: row.try_get("sender")?,
@@ -29,6 +29,12 @@ fn text<T: serde::de::DeserializeOwned>(row: &PgRow, column: &str) -> NativeResu
 }
 
 macro_rules! record {
+    // Opt in when the decoder reads exactly the named columns, including
+    // special fields decoded from their same-named text columns.
+    ($columns:ident => $name:ident { $($field:ident),* $(,)? } $(, $special:ident = $value:expr)*) => {
+        pub const $columns: &[&str] = &[$(stringify!($field),)* $(stringify!($special),)*];
+        record!($name { $($field),* } $(, $special = $value)*);
+    };
     ($name:ident { $($field:ident),* $(,)? } $(, $special:ident = $value:expr)*) => {
         impl Record for $name {
             fn decode(row: &PgRow) -> NativeResult<Self> {
@@ -47,7 +53,7 @@ record!(Thread {
 	created_at
 });
 record!(
-	Task {
+	TASK_COLUMNS => Task {
 		id,
 		thread_id,
 		title,
@@ -104,6 +110,9 @@ record!(
 );
 record!(
 	Message {
+		causing_event,
+		dedup_key,
+		trace_id,
 		id,
 		thread_id,
 		sender,
@@ -119,7 +128,7 @@ record!(
 		.map_err(Error::from)
 );
 record!(
-	RunMetadata {
+	RUN_METADATA_COLUMNS => RunMetadata {
 		id,
 		task_id,
 		thread_id,
@@ -132,14 +141,14 @@ record!(
 		observed_input_seq,
 		ledger_worker_ready,
 		control_revision,
-		error,
 		lease_owner,
-		lease_until,
 		updated_at
 	},
 	phase = |row| text(row, "phase"),
 	control = |row| text(row, "control"),
-	control_source = |row| text(row, "control_source")
+	control_source = |row| text(row, "control_source"),
+	causes = |row: &PgRow| serde_json::from_value(row.try_get::<serde_json::Value>("causes")?)
+		.map_err(Error::from)
 );
 
 impl Record for TaskStatus {

@@ -27,12 +27,18 @@ impl Tool for CoreTool {
 	fn replay_safe(&self) -> bool {
 		self.contract().replay_safe()
 	}
-	async fn invoke(&self, ctx: &ToolContext, input: Value, key: &str) -> Result<Value> {
+	async fn invoke(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		ctx: &ToolContext,
+		input: Value,
+		key: &str,
+	) -> Result<Value> {
 		if self.name == "skill_read" && input.get("skill").is_some() {
 			return crate::tool::builtins()
 				.get("skill_read")
 				.expect("legacy Skill reader")
-				.invoke(ctx, input, key)
+				.invoke(outside, ctx, input, key)
 				.await;
 		}
 		if self.name == "mcp_stdio" {
@@ -55,6 +61,7 @@ impl Tool for CoreTool {
 				.store
 				.browser_sessions
 				.invoke(
+					outside,
 					ctx.run.id,
 					authority.browser_host(&ctx.store, &ctx.run),
 					self.name,
@@ -74,18 +81,26 @@ impl Tool for CoreTool {
 		}
 		if crate::apps::drives::tools::handles(self.name, &input) {
 			return authority
-				.drive_tool(&ctx.store, &ctx.run, self.name, input, key)
+				.drive_tool(outside, &ctx.store, &ctx.run, self.name, input, key)
 				.await;
 		}
 		if self.name == aidash_domain::external_agent::TOOL {
 			return authority
-				.external_agent(&ctx.store, &ctx.run, self.name, input, key)
+				.external_agent(outside, &ctx.store, &ctx.run, self.name, input, key)
 				.await;
 		}
 		let shared_read = aidash_domain::tool::concurrency::batchable(&self.contract.behavior)
 			&& aidash_domain::tool::concurrency::shares_every_resource(self.name, &input);
 		authority
-			.core_tool(&ctx.store, &ctx.run, self.name, input, key, shared_read)
+			.core_tool(
+				outside,
+				&ctx.store,
+				&ctx.run,
+				self.name,
+				input,
+				key,
+				shared_read,
+			)
 			.await
 	}
 }
@@ -193,6 +208,71 @@ pub(crate) fn pre_scratch_specifications() -> BTreeMap<String, ToolSpec> {
 	.map(|(name, description, parameters)| (name.to_owned(), ToolSpec { name: name.into(), description: description.into(), parameters }))
 	.collect()
 }
+/// The Skill tool declarations that took a required Skill digest, before #1844.
+pub(crate) fn digest_skill_specifications() -> BTreeMap<String, ToolSpec> {
+	use super::skills::SkillList;
+
+	#[derive(schemars::JsonSchema)]
+	#[serde(deny_unknown_fields)]
+	#[schemars(rename = "SkillLoad")]
+	#[allow(dead_code)]
+	struct DigestSkillLoad {
+		skill_id: uuid::Uuid,
+		expected_digest: String,
+	}
+
+	#[derive(schemars::JsonSchema)]
+	#[serde(deny_unknown_fields)]
+	#[schemars(rename = "SkillRead")]
+	#[allow(dead_code)]
+	struct DigestSkillRead {
+		skill_id: uuid::Uuid,
+		digest: String,
+		path: String,
+		/// Zero-based Unicode scalar-value position in the text file.
+		offset: Option<usize>,
+		/// Maximum scalar values; encoded-byte resource limits apply independently.
+		max_chars: Option<usize>,
+	}
+
+	let legacy_reader = crate::tool::builtins()
+		.get("skill_read")
+		.expect("legacy Skill reader")
+		.specification()
+		.parameters;
+	[
+		("skill_list", SKILL_LIST_DESCRIPTION, schema::<SkillList>()),
+		(
+			"skill_load",
+			SKILL_LOAD_DESCRIPTION,
+			schema::<DigestSkillLoad>(),
+		),
+		(
+			"skill_read",
+			SKILL_READ_DESCRIPTION,
+			json!({"oneOf":[schema::<DigestSkillRead>(),legacy_reader]}),
+		),
+	]
+	.into_iter()
+	.map(|(name, description, parameters)| {
+		(
+			name.to_owned(),
+			ToolSpec {
+				name: name.into(),
+				description: description.into(),
+				parameters,
+			},
+		)
+	})
+	.collect()
+}
+
+const SKILL_LIST_DESCRIPTION: &str =
+	"List pinned Skill metadata. Select by UUID and origin because names can collide.";
+const SKILL_LOAD_DESCRIPTION: &str = "Load complete immutable Skill instructions and inventory. Loading never executes scripts or raises permissions.";
+const SKILL_READ_DESCRIPTION: &str =
+	"Read a bounded pinned Skill file or an exact legacy Registry Skill.";
+
 /// Provider implementation inventory; capability availability comes from Bindings.
 pub(crate) fn implementations() -> BTreeMap<String, Arc<dyn Tool>> {
 	let mut tools = BTreeMap::<String, Arc<dyn Tool>>::new();
@@ -226,7 +306,7 @@ pub(crate) fn implementations() -> BTreeMap<String, Arc<dyn Tool>> {
 		),
 		(
 			"drive_search",
-			"Search authorized Drive passages and paths by meaning. The optional node limits the search to one Node Drive.",
+			"Search authorized Drive passages and paths by meaning. The optional node limits the search to one Node Drive. The result has semantic.state: available, or unavailable with a reason (embedding_not_configured or embedding_provider_unbound) when only name and path matches could be returned.",
 			schema::<crate::apps::drives::tools::Search>(),
 		),
 		(
@@ -248,6 +328,26 @@ pub(crate) fn implementations() -> BTreeMap<String, Arc<dyn Tool>> {
 			"process_stop",
 			"Stop one of this Run's Background processes.",
 			schema::<pod::ProcessStop>(),
+		),
+		(
+			"document_read",
+			"Extract the text of a DOCX, XLSX, PPTX or PDF in Scratch Space to a new .txt file. Copy a Thread attachment with attachment_copy first. Paths are relative to the Scratch Space root. Read the result with file_read in Scratch scope. Use the current area revision (a new area starts at 1).",
+			schema::<aidash_application::capabilities::files::documents::Convert>(),
+		),
+		(
+			"document_create",
+			"Create a new DOCX, XLSX, PPTX or PDF in Scratch Space. Source is UTF-8 plain text, or CSV for XLSX. For PPTX use blank lines to separate slides and the first line of each slide as its title. Paths are relative to the Scratch Space root. Use the current area revision (a new area starts at 1).",
+			schema::<aidash_application::capabilities::files::documents::Convert>(),
+		),
+		(
+			"document_poll",
+			"Wait for an existing document_read or document_create operation and see its result.",
+			schema::<OperationInput>(),
+		),
+		(
+			"document_cancel",
+			"Cancel a document_read or document_create operation. A file already written remains in Scratch Space.",
+			schema::<OperationInput>(),
 		),
 		(
 			"shell",
@@ -304,21 +404,9 @@ pub(crate) fn implementations() -> BTreeMap<String, Arc<dyn Tool>> {
 			"Lets the stdio MCP servers of this Agent's plugins run in the Run's Execution Pod. Call their tools by the names they were given; this tool does nothing itself.",
 			json!({"type":"object","properties":{},"additionalProperties":false}),
 		),
-		(
-			"skill_list",
-			"List pinned Skill metadata. Select by UUID and origin because names can collide.",
-			schema::<SkillList>(),
-		),
-		(
-			"skill_load",
-			"Load complete immutable Skill instructions and inventory. Loading never executes scripts or raises permissions.",
-			schema::<SkillLoad>(),
-		),
-		(
-			"skill_read",
-			"Read a bounded pinned Skill file or an exact legacy Registry Skill.",
-			schema::<SkillRead>(),
-		),
+		("skill_list", SKILL_LIST_DESCRIPTION, schema::<SkillList>()),
+		("skill_load", SKILL_LOAD_DESCRIPTION, schema::<SkillLoad>()),
+		("skill_read", SKILL_READ_DESCRIPTION, schema::<SkillRead>()),
 	] {
 		if name == "skill_read" {
 			let legacy = crate::tool::builtins()

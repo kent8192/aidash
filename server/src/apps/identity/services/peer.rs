@@ -8,16 +8,24 @@ pub(crate) mod admission;
 pub(crate) mod discovery;
 #[path = "peer/execution.rs"]
 pub(crate) mod execution;
-#[path = "peer/graph.rs"]
-pub(crate) mod graph;
+#[path = "peer/parent.rs"]
+pub(crate) mod parent;
 #[path = "peer/reads.rs"]
 pub(crate) mod reads;
 
-use super::{access::Access, catalog, policy::identifier};
+use super::{access::Access, catalog, identity::SubjectIdentity, policy::identifier};
 use crate::{
 	Result,
+	apps::identity::repositories::{node_registrations, peer_mappings},
+	database::native::Transaction,
 	federation::Federation,
 	registry::{Entry, Search},
+};
+use aidash_application::authorization::peer::mappings;
+use aidash_domain::{
+	identity::peer_mapping::Mapping,
+	nodes::{DeploymentId, NodeAddress, NodeName},
+	tenancy::TenantName,
 };
 
 use serde_json::json;
@@ -35,17 +43,26 @@ pub(crate) async fn write_as(
 	input: PeerMappingInput,
 	administrator: Option<std::sync::Arc<crate::apps::identity::models::TenantAdministrator>>,
 ) -> Result<PeerMapping> {
-	aidash_application::authorization::peer::mappings::write(
-		&crate::apps::identity::repositories::peer_mappings::Repository {
-			runtime: f,
-			administrator,
-		},
-		tenant,
-		input,
-	)
+	let f = f.clone();
+	let tenant = tenant.to_owned();
+	let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+		Box::pin(async move {
+			aidash_application::authorization::peer::mappings::write(
+				outside,
+				&crate::apps::identity::repositories::peer_mappings::Repository {
+					runtime: &f,
+					administrator,
+				},
+				&tenant,
+				input,
+			)
+			.await
+		})
+	})
 	.await
-	.map(Into::into)
-	.map_err(Into::into)
+	.map_err(|error| crate::Error::Conflict(error.to_string()))?;
+	output.apply_refusal_note();
+	output.value.map(Into::into).map_err(Into::into)
 }
 
 /// The Sender of work that a Tenant's Node does as itself, naming no subject:
@@ -152,6 +169,120 @@ pub(crate) async fn mapped_access_mode(
 	.await
 	.map(|scope| *scope.access)
 	.map_err(Into::into)
+}
+
+/// Whom a subject of another Node acts for at a receiving Node, as a
+/// transaction that is already open reads it. [`Self::hold`] checks it again
+/// under locks.
+pub(crate) struct Source {
+	deployment: DeploymentId,
+	tenant: TenantName,
+	receiver: NodeName,
+	node: NodeAddress,
+	subject: String,
+	/// `None` for a Node of the receiver's own Tenant, whose subjects need no
+	/// Peer Mapping.
+	mapping: Option<Mapping>,
+	local_subject: String,
+}
+
+impl Source {
+	/// Resolve `subject` of `node` at `receiver`, a Node of `tenant`. This locks
+	/// nothing, so the policy and the credential can still be locked first.
+	pub(crate) async fn resolve(
+		tx: &mut Transaction,
+		deployment: &DeploymentId,
+		tenant: &str,
+		receiver: &NodeName,
+		node: &str,
+		subject: &str,
+	) -> aidash_application::Result<Self> {
+		let node = NodeAddress::parse(node)?;
+		identifier(subject)?;
+		let tenant = TenantName::new(tenant)?;
+		if node_registrations::name_tenant(&mut **tx, receiver.as_str())
+			.await?
+			.as_deref()
+			!= Some(tenant.as_str())
+		{
+			return Err(aidash_application::Error::Forbidden);
+		}
+		let sibling = node.deployment == *deployment
+			&& node_registrations::name_tenant(&mut **tx, node.node.as_str())
+				.await?
+				.ok_or_else(|| aidash_application::Error::NotFound("node not found".into()))?
+				== tenant.as_str();
+		let (mapping, local_subject) = if sibling {
+			(None, subject.to_owned())
+		} else {
+			let mapping = peer_mappings::resolved_in(&mut **tx, &tenant, receiver, &node, subject)
+				.await?
+				.ok_or(aidash_application::Error::Forbidden)?;
+			let local = peer_mappings::credential_subject_in(&mut **tx, &mapping)
+				.await?
+				.ok_or(aidash_application::Error::Forbidden)?;
+			(Some(mapping), local)
+		};
+		Ok(Self {
+			deployment: deployment.clone(),
+			tenant,
+			receiver: receiver.clone(),
+			node,
+			subject: subject.to_owned(),
+			mapping,
+			local_subject,
+		})
+	}
+
+	pub(crate) fn is_mapped(&self) -> bool {
+		self.mapping.is_some()
+	}
+
+	/// The receiving Tenant's authority. A Node of the same Tenant acts for its
+	/// subject without a credential (ADR 0064).
+	pub(crate) fn identity(&self) -> SubjectIdentity {
+		SubjectIdentity {
+			http_session: None,
+			credential_id: self
+				.mapping
+				.as_ref()
+				.map_or_else(uuid::Uuid::nil, |mapping| mapping.credential_id),
+			tenant: self.tenant.to_string(),
+			subject: self.local_subject.clone(),
+		}
+	}
+
+	/// Hold the source until the transaction of `access` ends: its Peer Mapping
+	/// is still the resolved one and its Node is still registered, or its
+	/// subject may still use the receiving Node of its own Tenant. `access`
+	/// then decides as a request from the source would, with the same context
+	/// and environment. It must have locked the policy and the credential of
+	/// [`Self::identity`] already, which every writer locks before the mapping.
+	pub(crate) async fn hold(&self, access: &mut Access) -> aidash_application::Result<()> {
+		access.set_node(self.receiver.clone());
+		let scope = peer_mappings::AccessScope {
+			access: &mut *access,
+		};
+		match &self.mapping {
+			Some(mapping) => {
+				mappings::check_mapping(
+					scope,
+					&self.deployment,
+					&self.tenant,
+					&self.receiver,
+					&self.node,
+					&self.subject,
+					mapping,
+				)
+				.await?;
+			}
+			None => {
+				mappings::same_tenant(scope, &self.node, &self.subject)?;
+				access.use_node(self.receiver.clone()).await?;
+			}
+		}
+		Ok(())
+	}
 }
 
 pub(crate) async fn access(f: &Federation, admitted: &Admitted) -> Result<Access> {
@@ -327,41 +458,47 @@ pub(crate) async fn discover_for(
 ) -> Result<Vec<Entry>> {
 	let mut access = access(&f, &admitted).await?;
 	let result = async {
-		let node = crate::apps::identity::repositories::nodes::get(
-			&mut *access.tx,
-			admitted.tenant.as_str(),
-			admitted.receiver.node.as_str(),
-		)
-		.await?;
-		let resource = access.resource(
-			"node",
-			node.name.as_str(),
-			json!({"label":node.label,"default":node.default}),
-		);
-		access.require(&resource, "federation.discover").await?;
 		let block = sender_block(&mut access, &admitted).await?;
-		let mut search = input.search;
-		search.kind = Some("agent".into());
-		let mut visible = vec![];
-		for mut entry in catalog::list_in(&mut access, &search)
-			.await?
-			.into_iter()
-			.filter(discovery::discoverable)
-		{
-			if access
-				.decide(&catalog::resource(&access, &entry), "agent.execute")
-				.await?
-			{
-				if let Some(block) = &block {
-					hide_blocked_tools(&mut access, &mut entry, block).await;
-				}
-				visible.push(entry);
-			}
-		}
-		Ok(visible)
+		discovery_cards(
+			&mut access,
+			&admitted.receiver.node,
+			&input.search,
+			block.as_ref(),
+		)
+		.await
 	}
 	.await;
 	access.finish(result).await
+}
+
+/// Build cards with the receiving Node's approval and discovery policy.
+async fn discovery_cards(
+	access: &mut Access,
+	receiver: &aidash_domain::nodes::NodeName,
+	search: &Search,
+	block: Option<&aidash_domain::federation::tool_lists::ToolList>,
+) -> Result<Vec<Entry>> {
+	let resource = access.node_resource(receiver).await?;
+	access.require(&resource, "federation.discover").await?;
+	let mut search = search.clone();
+	search.kind = Some("agent".into());
+	let mut visible = vec![];
+	for mut entry in catalog::list_in(access, &search)
+		.await?
+		.into_iter()
+		.filter(discovery::discoverable)
+	{
+		if access
+			.decide(&catalog::resource(access, &entry), "agent.execute")
+			.await?
+		{
+			if let Some(block) = block {
+				hide_blocked_tools(access, &mut entry, block).await;
+			}
+			visible.push(entry);
+		}
+	}
+	Ok(visible)
 }
 
 /// The Federation Tool Block this Node keeps for the sender, or `None` for a sender of this
@@ -514,6 +651,7 @@ pub(crate) async fn task_models_for(
 				Err(
 					crate::Error::TaskModel(_)
 					| crate::Error::Forbidden
+					| crate::Error::ForbiddenBecause(_)
 					| crate::Error::AuthorityRefused(_),
 				) => continue,
 				Err(other) => return Err(other),

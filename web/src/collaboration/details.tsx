@@ -5,7 +5,12 @@ import { SafetyStopPanel } from "./safety-stop";
 import { SettingRequest } from "./setting-request";
 import { ElicitationForm, elicitationMessage } from "./elicitation";
 import { BrowserHandover } from "./browser-handover";
+import { ConnectionRequestActions } from "../connections/connection-actions";
+import { connectionAction } from "../notifications/connection";
+import { useTenantAdministration } from "../tenant-administration";
 import { ExternalAgentSignIn } from "./external-agent-sign-in";
+import { ExternalAgentChoice } from "./external-agent-choice";
+import { parseExternalAgentChoice } from "./external-agent-choice-model";
 import { RunPlanUsage } from "../model-source";
 import { X } from "lucide-react";
 import { Button } from "../components/ui/button";
@@ -21,6 +26,8 @@ import { DeclineCall } from "./decline-call";
 import { offeredDecline } from "./decline-call-model";
 import { RemoteExecutions } from "./remote-executions";
 import { FlowStopButton } from "../org-chart";
+import { PromoteEpisodeButton } from "../memory-promotion";
+import { canOfferPromotion } from "../memory-promotion-model";
 import { ReferenceName } from "../record-view";
 import {
   Alert,
@@ -84,7 +91,9 @@ import { collaborationCopy } from "./copy";
 import { threadCopy } from "./thread-copy";
 import { InferenceProgress } from "./inference-progress";
 import { OutageWait } from "./outage-wait";
-import { abandonable, resumableRun } from "./thread-model";
+import { ContextRecoveryDiagnostics } from "./context-recovery";
+import { exhaustedSummary } from "./context-recovery-model";
+import { abandonable, canRecompactRun, resumableRun } from "./thread-model";
 import { isLocalRun } from "../node-selection";
 import {
   runMediaAccept,
@@ -93,6 +102,7 @@ import {
 } from "./conversation-model";
 
 export type Selection = {
+  configurator?: boolean;
   kind: string;
   task?: Task;
   entity?: Entry;
@@ -174,6 +184,18 @@ export function OperationsDialog({
   const continues = request ? continuesAt(request) : null;
   const isDeploymentAdministrator =
     data.access.kind === "deployment_administrator";
+  const subjectTenant =
+    data.access.kind === "subject" ? data.access.tenant : undefined;
+  const administration = useTenantAdministration(subjectTenant ?? null);
+  const canSaveTenantKey =
+    Boolean(subjectTenant) &&
+    administration.data?.actions.includes("tenant.update") === true &&
+    administration.data.actions.includes("secret.manage");
+  const externalAgentChoice = request && parseExternalAgentChoice(request);
+  const pendingConnection =
+    request?.kind === "MCP_CONNECTION"
+      ? connectionAction(request, subjectTenant)
+      : null;
   const unavailable = isDeploymentAdministrator && d.kind === "entity";
   const execution = ["thread", "goal", "task", "assign", "human"].includes(
     d.kind,
@@ -281,9 +303,7 @@ export function OperationsDialog({
               <RequestForm
                 data={data}
                 submit={submit}
-                initialAgent={
-                  d.entity ? `${d.entity.id}@${d.entity.version}` : undefined
-                }
+                configurator={d.configurator}
               />
             )}
             {d.kind === "task" && (
@@ -351,8 +371,37 @@ export function OperationsDialog({
                     request={request}
                     submit={submit}
                   />
+                ) : externalAgentChoice ? (
+                  <ExternalAgentChoice
+                    key={request.id}
+                    request={request}
+                    prompt={externalAgentChoice}
+                    submit={submit}
+                  />
                 ) : request.kind === "MCP_ELICITATION" ? (
                   <ElicitationForm request={request} submit={submit} />
+                ) : pendingConnection ? (
+                  <div className="grid min-w-0 justify-items-start gap-3">
+                    <Badge value={request.kind} />
+                    <p className="whitespace-pre-wrap text-[13px] leading-relaxed text-foreground [overflow-wrap:anywhere]">
+                      {elicitationMessage(request)}
+                    </p>
+                    {continues && (
+                      <Hint>
+                        {copy.continuesAt.replace(
+                          "{time}",
+                          deadlineTime(continues, locale),
+                        )}
+                      </Hint>
+                    )}
+                    <ConnectionRequestActions
+                      action={pendingConnection}
+                      locale={locale}
+                      canSaveTenantKey={canSaveTenantKey}
+                      onResolved={close}
+                      inline
+                    />
+                  </div>
                 ) : (
                   <form
                     className={formClass}
@@ -679,6 +728,11 @@ function RunPanel({
     if (action === "cancel" && !window.confirm(t("confirmCancel"))) return;
     void submit(() => executionControl(id, { action }));
   };
+  const recompact = (pauseId: string) => {
+    void submit(() =>
+      executionControl(id, { action: "resume", manual_recompaction: pauseId }),
+    );
+  };
   const invocations =
     query.data?.pages.flatMap((page) => page.invocations) ?? [];
   const managed =
@@ -690,6 +744,7 @@ function RunPanel({
   const home = isLocalRun(run, data);
   // The server offers the paused call only to someone who may decline it.
   const declinable = offeredDecline(query.data?.pages[0], run.control);
+  const localExhaustion = exhaustedSummary(run.recovery, run.control);
   return (
     <>
       <header className="grid min-w-0 gap-1.5">
@@ -704,6 +759,10 @@ function RunPanel({
           <ReferenceName id={node} />
         </p>
       </header>
+      {run.control === "ACTIVE" &&
+        (run.recovery?.placement?.collisions ?? 0) >= 3 && (
+          <Hint role="status">{t("wqPlacementWait")}</Hint>
+        )}
       {controllable &&
         run.control === "PAUSED" &&
         run.recovery?.semantic_reason && (
@@ -716,6 +775,12 @@ function RunPanel({
             }
           </Hint>
         )}
+      {controllable && !administrator && run.control === "PAUSED" && (
+        <ContextRecoveryDiagnostics
+          state={run.recovery}
+          control={run.control}
+        />
+      )}
       {(controllable || home) && (
         <div className="flex min-w-0 flex-wrap gap-2">
           {controllable && !administrator && (
@@ -730,6 +795,15 @@ function RunPanel({
               >
                 {t(run.control === "PAUSED" ? "resume" : "pause")}
               </Button>
+              {canRecompactRun(run) && localExhaustion && (
+                <Button
+                  variant="outline"
+                  type="button"
+                  onClick={() => recompact(localExhaustion.pause_id)}
+                >
+                  {t("manualRecompaction")}
+                </Button>
+              )}
               <Button
                 variant="destructive"
                 type="button"
@@ -774,6 +848,17 @@ function RunPanel({
         </div>
       )}
       {controllable && administrator && <SafetyStopPanel run={id} />}
+      {canOfferPromotion(run.phase) &&
+        home &&
+        !administrator &&
+        data.access.kind === "subject" && (
+          <div className="flex flex-wrap gap-2">
+            <PromoteEpisodeButton
+              thread={run.thread_id}
+              source={{ kind: "run", run_id: run.id }}
+            />
+          </div>
+        )}
       {run.control !== "ACTIVE" &&
         run.control_source === "deployment_administrator" && (
           <Hint role="status">
@@ -784,11 +869,7 @@ function RunPanel({
         )}
       <RunPlanUsage run={run} data={data} />
       {run.state_error && <Alert>{run.state_error}</Alert>}
-      {run.error && (
-        <p className="text-xs leading-relaxed text-destructive [overflow-wrap:anywhere]">
-          {run.error}
-        </p>
-      )}
+      <RunCauses causes={run.causes} copy={copy.causes} />
       {query.data?.pages[0].memory_notice_received && (
         <Hint role="status">
           {locale === "ja-JP"
@@ -1077,5 +1158,57 @@ function RunPanel({
         <JsonView value={query.data?.pages[0].memory ?? {}} />
       </Disclosure>
     </>
+  );
+}
+
+/** Why the Run waits, what it last retried after and why it ended (#1848). */
+function RunCauses({
+  causes,
+  copy,
+}: {
+  causes: Run["causes"] | undefined;
+  copy: (typeof collaborationCopy)[keyof typeof collaborationCopy]["causes"];
+}) {
+  const wait = causes?.current_wait;
+  const transient = causes?.last_transient_error;
+  const terminal = causes?.terminal_cause;
+  const unrecorded = causes?.unrecorded_calls ?? [];
+  if (!wait && !transient && !terminal && unrecorded.length === 0) return null;
+  return (
+    <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs leading-relaxed">
+      {wait && (
+        <>
+          <dt className="text-muted-foreground">{copy.currentWait}</dt>
+          <dd className="[overflow-wrap:anywhere]">
+            {copy.wait[wait.kind]}: {wait.detail}
+          </dd>
+        </>
+      )}
+      {terminal && (
+        <>
+          <dt className="text-muted-foreground">{copy.terminalCause}</dt>
+          <dd className="text-destructive [overflow-wrap:anywhere]">
+            {copy.terminal[terminal.kind]}
+            {terminal.detail && `: ${terminal.detail}`}
+          </dd>
+        </>
+      )}
+      {transient && (
+        <>
+          <dt className="text-muted-foreground">{copy.lastTransientError}</dt>
+          <dd>{copy.transient[transient]}</dd>
+        </>
+      )}
+      {unrecorded.length > 0 && (
+        <>
+          <dt className="text-muted-foreground">{copy.unrecordedCalls}</dt>
+          <dd className="[overflow-wrap:anywhere]">
+            {unrecorded
+              .map((call) => copy.unrecordedCall(call.tool, call.moved_on))
+              .join(" ")}
+          </dd>
+        </>
+      )}
+    </dl>
   );
 }

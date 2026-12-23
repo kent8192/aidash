@@ -6,6 +6,7 @@ use crate::{
 };
 use rstest::rstest;
 
+mod in_history;
 mod plugin_tools;
 
 const NODE: &str = "aidash://node-a";
@@ -121,7 +122,8 @@ impl Run {
 		self.bind_tool(
 			reference(alias),
 			alias,
-			core_descriptor(NODE, "outbound_get").unwrap(),
+			// A builtin operation: preinstalled Tools are never eager (#1359).
+			core_descriptor(NODE, "workspace_read").unwrap(),
 			description,
 			pad,
 			BindingOrigin::Explicit,
@@ -304,6 +306,14 @@ fn search_scores_orders_and_pages() {
 	assert_eq!(aliases, ["weather_lookup", "forecast"]);
 	assert_eq!(found["truncated"], false);
 	assert_eq!(found["next_cursor"], Value::Null);
+	// Strict model outputs send an omitted cursor as "".
+	for blank in ["", "  "] {
+		assert_eq!(
+			search(&catalog, &state, "Weather LOOKUP!", Some(blank)).unwrap(),
+			found
+		);
+	}
+	assert!(search(&catalog, &state, "Weather LOOKUP!", Some("next")).is_err());
 	let item = &found["results"][0];
 	assert_eq!(item["kind"], "tool");
 	assert_eq!(item["loaded"], false);
@@ -1020,7 +1030,7 @@ fn the_agent_model_decides_whether_page_images_can_be_delivered(
 }
 
 #[test]
-fn intrinsic_journal_tools_are_mandatory_in_a_deferred_catalog() {
+fn intrinsic_coordination_and_journal_tools_are_mandatory_in_a_deferred_catalog() {
 	let mut run = Run::default();
 	run.mandatory();
 	for index in 0..30 {
@@ -1033,14 +1043,16 @@ fn intrinsic_journal_tools_are_mandatory_in_a_deferred_catalog() {
 		description: format!("Intrinsic {name}"),
 		parameters: json!({"type":"object"}),
 	};
-	let intrinsic: BTreeMap<String, ToolSpec> = ["journal_query", "subnode_message"]
-		.into_iter()
-		.filter(|name| is_intrinsic(name))
-		.map(|name| (name.to_owned(), spec(name)))
-		.collect();
+	let intrinsic: BTreeMap<String, ToolSpec> =
+		["journal_query", "subnode_message", "topology_request"]
+			.into_iter()
+			.filter(|name| is_intrinsic(name))
+			.map(|name| (name.to_owned(), spec(name)))
+			.collect();
 	assert!(intrinsic.contains_key("journal_query"));
 	include_subnode_intrinsics(&snapshot, &mut catalog, &intrinsic).unwrap();
 	assert!(capability(&catalog, "journal_query").mandatory);
+	assert!(capability(&catalog, "topology_request").mandatory);
 	let selection = select(
 		&DeferredBudgets::default(),
 		&catalog,
@@ -1048,6 +1060,74 @@ fn intrinsic_journal_tools_are_mandatory_in_a_deferred_catalog() {
 	)
 	.unwrap();
 	assert!(selection.tools.contains("journal_query"));
+	assert!(selection.tools.contains("topology_request"));
 	let unknown: BTreeMap<String, ToolSpec> = [("tool_00".to_owned(), spec("tool_00"))].into();
 	assert!(include_subnode_intrinsics(&snapshot, &mut catalog, &unknown).is_err());
+}
+
+#[test]
+fn memory_lookup_is_eager_and_budget_exempt_when_builtin_l0_is_enabled() {
+	let mut run = Run::default();
+	run.mandatory();
+	for op in ["memory_list", "memory_grep", "memory_read", "memory_amend"] {
+		run.bind_tool(
+			QualifiedRef::builtin(NODE, op),
+			op,
+			core_descriptor(NODE, op).unwrap(),
+			&format!("Memory {op}"),
+			4_000,
+			BindingOrigin::Default,
+		);
+	}
+	// Fill eager schema budget nearly to the 16 KiB limit with a regular eager tool.
+	run.tool("big_eager", "Large eager tool", 10_000);
+	run.eager("tool", "big_eager");
+	let snapshot = run.snapshot();
+	let catalog = catalog(&snapshot, &run.specs, &[], None).unwrap();
+
+	for lookup in ["memory_list", "memory_grep", "memory_read"] {
+		let cap = capability(&catalog, lookup);
+		assert!(cap.mandatory, "{lookup} should be eagerly exposed");
+		assert!(
+			cap.budget_exempt,
+			"{lookup} should be exempt from the 16 KiB Eager schema budget"
+		);
+	}
+	let amend = capability(&catalog, "memory_amend");
+	assert!(!amend.mandatory, "memory_amend stays deferred");
+	assert!(!amend.eager, "memory_amend stays deferred");
+	assert!(!amend.budget_exempt);
+
+	let selection = select(
+		&DeferredBudgets::default(),
+		&catalog,
+		&ExposureState::default(),
+	)
+	.unwrap();
+	assert!(selection.tools.contains("memory_list"));
+	assert!(selection.tools.contains("memory_grep"));
+	assert!(selection.tools.contains("memory_read"));
+	assert!(!selection.tools.contains("memory_amend"));
+	assert!(selection.tools.contains("big_eager"));
+	assert!(
+		selection.usage.schema_bytes <= DEFAULT_SCHEMA_BYTES,
+		"exempt Memory Lookup schemas must not push eager tools over 16 KiB"
+	);
+
+	// Disabling memory_lookup via remove_default suppresses eager exposure.
+	let mut removed_snapshot = snapshot;
+	if let Some(agent_def) = removed_snapshot
+		.definitions
+		.iter_mut()
+		.find(|d| d.identity == removed_snapshot.agent)
+	{
+		agent_def.definition.config["remove_default"] = json!(["memory_lookup"]);
+	}
+	let filtered_catalog = super::catalog(&removed_snapshot, &run.specs, &[], None).unwrap();
+	for lookup in ["memory_list", "memory_grep", "memory_read"] {
+		assert!(
+			filtered_catalog.iter().all(|c| c.alias != lookup),
+			"{lookup} must be absent when removed via remove_default"
+		);
+	}
 }

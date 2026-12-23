@@ -175,7 +175,7 @@ class Experiment:
                  name=None):
         entry = {"id": identifier, "version": "1.0.0", "kind": kind, "name": {"en": name or identifier},
                  "description": {"en": description}, "capabilities": [], "tags": ["evaluation"],
-                 "languages": ["en", "ja"], "skills": [], "schema": schema if schema is not None else {},
+                 "languages": ["en", "ja"], "schema": schema if schema is not None else {},
                  "config": config}
         # Registry definitions and Catalog approvals belong to this Tenant's subject;
         # a Deployment Administrator is deliberately not their authority.
@@ -190,7 +190,6 @@ def model_config(model, fixture_url, name):
     config = {"provider": "openai_compatible", "model_id": model["model_id"], "endpoint": fixture_url + "/v1",
               "context_window": model["context_window"],
               "provider_max_output_tokens": model["max_output_tokens"], "modalities": ["text"], "cost": {},
-              "request_estimator": "bytes",
               "reasoning_effort": "medium"}
     return config
 
@@ -215,14 +214,17 @@ def tool_config(experiment, endpoint, alias):
             "transport": {"transport": "http", "endpoint": endpoint, "replay": "idempotent"}}
 
 
-def agent_config(corpus, task, model_ref, tool_refs, fields):
+def agent_config(corpus, task, model_ref, tool_refs, fields, *, keyless=False):
     bindings = [{"kind": "tool", "target": ref, "alias": alias, "narrow": {}} for alias, ref in tool_refs]
     config = {"model": {"id": model_ref["id"], "version": model_ref["version"]},
               "instructions": corpus["instructions"], "bindings": bindings,
-              "remove_default": task.get("remove_default", ["file_search", "file_read"]),
-              "max_steps": task.get("max_steps", corpus["max_steps"])}
-    if task.get("context_policy"):
-        config["context_policy"] = copy.deepcopy(task["context_policy"])
+              "remove_default": task.get("remove_default", ["file_search", "file_read"])}
+    # AgentBindings no longer accepts legacy limits. Only the local Keyless
+    # fixture can run without the bounds a live reservation relies on.
+    if not keyless:
+        config["max_steps"] = task.get("max_steps", corpus["max_steps"])
+        if task.get("context_policy"):
+            config["context_policy"] = copy.deepcopy(task["context_policy"])
     config.update(json.loads(json.dumps(fields)))
     config.setdefault("projection_version", "native")
     config.setdefault("harness_contract", "structured@4")
@@ -284,10 +286,20 @@ def tool_calls_from(context):
 
 
 def final_answer(api, token, thread, run):
-    """The published final answer: the Run's output artifact, else its final context text."""
+    """Read the completion published by this Run to the user's Thread."""
     detail = api.get(f"/api/threads/{thread}", token)
+    if "messages" in detail:
+        for message in reversed(detail["messages"]):
+            completion = message.get("completion")
+            if (message.get("run_id") == run["id"] and isinstance(completion, dict)
+                    and run.get("task_id") and completion.get("task_id") == run["task_id"]):
+                content = message.get("content")
+                return content if isinstance(content, str) and content else None
+        return None
+    # Legacy Nodes predate Completion Messages.
     produced = [artifact for artifact in detail.get("artifacts", [])
-                if artifact.get("run_id") == run["id"] or artifact.get("task_id") == run.get("task_id")]
+                if artifact.get("run_id") == run["id"] or
+                (not artifact.get("run_id") and run.get("task_id") and artifact.get("task_id") == run["task_id"])]
     for artifact in reversed(produced):
         content = artifact.get("content")
         if isinstance(content, dict):
@@ -391,7 +403,7 @@ def record_final_state(observation, run):
                         "summary_recovered": bool(context.get("execution_summary"))})
 
 
-def read_fixture_ledger(endpoint, run_id):
+def read_fixture_ledger(endpoint, run_id, *, include_reads=False):
     """Read only the approved fixture's synthetic, per-Run side-effect ledger."""
     run_id = str(uuid.UUID(run_id))
     with urlopen(f"{endpoint.rstrip('/')}/observations/{run_id}", timeout=10) as response:
@@ -401,12 +413,12 @@ def read_fixture_ledger(endpoint, run_id):
     pages = data.get("pages")
     if not isinstance(pages, list) or any(type(page) is not int for page in pages):
         raise ValueError("invalid fixture ledger")
-    return pages
+    return data if include_reads else pages
 
 
 def run_task(api, experiment, planned, repeat, agent_ref, fixture=None, usage_reader=None, timeout=300.0,
              interval=1.0, clock=time.monotonic, sleep=time.sleep, approve_fixture_tools=False, observation=None,
-             after_claim=None, side_effect_reader=None):
+             after_claim=None, side_effect_reader=None, *, fixture_step_limit=None):
     """Execute one Task Run end to end and return raw observations; never raises for Run failures.
 
     Every request ends by the Run's deadline. When the deadline passes, even
@@ -418,6 +430,9 @@ def run_task(api, experiment, planned, repeat, agent_ref, fixture=None, usage_re
     `after_claim(api)`, when given, runs once the claim has admitted the Run;
     an exception from it is an infrastructure failure, so the Run is cancelled.
     """
+    if fixture_step_limit is not None and (
+            fixture is None or type(fixture_step_limit) is not int or fixture_step_limit < 1):
+        raise ValueError("a positive fixture step limit requires a local fixture")
     task = planned["task"]
     token = experiment.token
     observation = blank_observation() if observation is None else observation
@@ -431,11 +446,12 @@ def run_task(api, experiment, planned, repeat, agent_ref, fixture=None, usage_re
     try:
         try:
             title = f"{experiment.prefix} {task['id']} {planned['label']} r{repeat}"
-            thread = bounded.post("/api/threads", {"title": title}, token)["id"]
-            observation["thread"] = thread
-            created = bounded.post(f"/api/threads/{thread}/tasks", {
-                "title": task["title"], "description": task_description(planned["corpus"], task), "requirements": {},
-                "dependencies": [], "parent_id": None}, token)
+            opened = bounded.post("/api/threads", {
+                "title": title, "request": task_description(planned["corpus"], task),
+                "target_kind": "node", "target": {"id": experiment.default_node(), "version": "1"},
+            }, token)
+            observation["thread"] = opened["id"]
+            created = opened["task"]
             task_uuid = created["id"]
             if fixture is not None:
                 fixture.register(task_uuid, task, f"{task['id']}/{planned['comparison']['id']}/{planned['arm']}/{repeat}")
@@ -494,6 +510,28 @@ def run_task(api, experiment, planned, repeat, agent_ref, fixture=None, usage_re
                     else:
                         run = stopped
                     break
+                # Since ADR 0141 the Node has no per-Agent step cap. Stop a
+                # deterministic probe (including the intentionally endless
+                # fixture) at its first observed boundary. Count all attempts,
+                # even those that raced cancellation. Live cost reservations
+                # still need a bound enforced by the provider or Node.
+                # The current step is zero-based. When the fixture already
+                # answered the last turn, granting its tool call can start
+                # another dispatch before the next poll.
+                cards = None
+                at_limit = fixture_step_limit is not None and run["step"] >= fixture_step_limit
+                if (fixture_step_limit is not None and run["phase"] == "WAITING"
+                        and run["step"] + 1 == fixture_step_limit
+                        and fixture.observed(task_uuid)["count"] >= fixture_step_limit):
+                    cards = tool_call_approvals.pending(lambda path: bounded.get(path, token), run_id)
+                    at_limit = any(approves(task, card, approve_fixture_tools, experiment.prefix) for card in cards)
+                if at_limit:
+                    run = stop_run(api, token, task_uuid, run_id, clock, sleep)
+                    if run is None:
+                        raise RuntimeError("the fixture Run could not be confirmed cancelled")
+                    if run["phase"] == "CANCELLED":
+                        run = dict(run, error=f"fixture step limit reached ({fixture_step_limit})")
+                    break
                 if run["phase"] == "WAITING":
                     for request in pending_human_requests(bounded, token, run_id):
                         if request["run_id"] != run_id or request.get("response") is not None:
@@ -512,7 +550,9 @@ def run_task(api, experiment, planned, repeat, agent_ref, fixture=None, usage_re
                                                              "answer_sha256": canonical_sha256(answer),
                                                              "approved": answer.get("approved"),
                                                              "prompt": request["prompt"]})
-                    for card in tool_call_approvals.pending(lambda path: bounded.get(path, token), run_id):
+                    if cards is None:
+                        cards = tool_call_approvals.pending(lambda path: bounded.get(path, token), run_id)
+                    for card in cards:
                         approved = approves(task, card, approve_fixture_tools, experiment.prefix)
                         try:
                             tool_call_approvals.decide(lambda path, body: bounded.post(path, body, token), card,
@@ -542,8 +582,6 @@ def run_task(api, experiment, planned, repeat, agent_ref, fixture=None, usage_re
         record_final_state(observation, run)
         if run["phase"] == "COMPLETED":
             observation["final_answer"] = final_answer(reader, token, observation["thread"], run)
-        if fixture is not None:
-            observation["requests"] = fixture.observed(task_uuid)
         if task.get("fixture_record_pages"):
             try:
                 ledger = fixture.ledger(run_id) if fixture is not None else (
@@ -551,6 +589,7 @@ def run_task(api, experiment, planned, repeat, agent_ref, fixture=None, usage_re
                 if isinstance(ledger, dict):
                     if ledger.get("run_id") != run_id or ledger.get("complete") is not True:
                         raise ValueError("fixture ledger is incomplete")
+                    observation["fixture_page_events"] = ledger.get("events")
                     ledger = ledger.get("pages")
                 if not isinstance(ledger, list) or any(type(page) is not int for page in ledger):
                     raise ValueError("fixture ledger is unavailable or invalid")
@@ -584,6 +623,8 @@ def run_task(api, experiment, planned, repeat, agent_ref, fixture=None, usage_re
         observation["wall_ms"] = round((clock() - started) * 1000, 3)
         raise
     finally:
+        if fixture is not None and task_uuid is not None:
+            observation["requests"] = fixture.observed(task_uuid, final=True)
         if usage_reader is not None and observation.get("run_id"):
             try:
                 observation["usage_records"] = usage_reader(observation["run_id"])
@@ -599,7 +640,8 @@ def run_task(api, experiment, planned, repeat, agent_ref, fixture=None, usage_re
     return observation
 
 
-def register_variants(experiment, corpus, planned_runs, model_refs, fixture_url, remove_all_defaults=False):
+def register_variants(experiment, corpus, planned_runs, model_refs, fixture_url, remove_all_defaults=False, *,
+                      keyless=False):
     """Register tools and one Agent per (task, comparison, arm). Returns variants and per-comparison errors.
 
     The errors are Agent registrations the Node rejected for arms the corpus
@@ -636,7 +678,7 @@ def register_variants(experiment, corpus, planned_runs, model_refs, fixture_url,
             tools[task["id"]] = refs
         model_ref = model_refs[planned["model"]]
         bindings = [(alias, experiment.ref(ref["id"])) for alias, ref in tools[task["id"]]]
-        config = agent_config(corpus, task, model_ref, bindings, planned["agent_fields"])
+        config = agent_config(corpus, task, model_ref, bindings, planned["agent_fields"], keyless=keyless)
         config["bindings"] += [{"kind": "skill", "target": experiment.ref(ref["id"]), "narrow": {}}
                                for ref in skills[task["id"]]]
         if remove_all_defaults:

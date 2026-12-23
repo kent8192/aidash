@@ -25,7 +25,7 @@ These enter an Outage Wait:
 - Every Decider Route failing (ADR 0066, formerly a `decider_unavailable` pause).
 - Required semantic context whose embedding service or vector store does not answer, and optional context whose sources chose to wait (ADR 0059).
 - An index that is not complete yet, where `Unavailable` used to spend retries (ADR 0020). Required-Home context waits for the complete index.
-- Another Node not answering after a call already had its effect (ADR 0117, formerly a `run.node_unreachable` pause). A call that has not had its effect still returns to the model as a Rejected Call after its retries.
+- Another Node not answering after a call already had its effect (ADR 0117, formerly a `run.node_unreachable` pause). A call that has not had its effect still returns to the model as a Rejected Call after its retries. For `task_plan_read`, [ADR 0116](0116-a-repeated-check-adds-no-audit-row-and-what-a-run-has-read-is-rechecked-on-its-own-schedule.md#when-a-node-does-not-answer) specifies the retry schedule and pause at the outage bound.
 - A Read Recheck whose Node does not answer (#906). The check now records the miss as unconfirmed instead of an error. A Live preview withholds its responses (`503`) while unconfirmed, serves again once a check is confirmed, and stops as `node_unreachable` at the bound or at its own limit, whichever comes first. A running command still goes on to its own limit (ADR 0116).
 - An exhausted plan allowance (ADR 0007). The Run is no longer failed. It waits and retries once an hour, because OpenAI gives no reset time.
 - Native memory of a Home that is closed because a write outcome is unknown (ADR 0083). The Home stays closed for reads too, to keep the never-rewind guarantee. Only the way the Run stops changes.

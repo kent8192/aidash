@@ -179,7 +179,7 @@ fn incomplete_streams_produce_no_response(#[case] chunks: Vec<Value>, #[case] do
 	let (response, _) = assemble(&sse(&chunks, done), 4096, 1_048_576);
 
 	// Assert
-	assert!(matches!(response, Err(Error::External(_))));
+	assert!(matches!(response, Err(Error::Upstream(_))));
 }
 
 #[rstest::rstest]
@@ -220,24 +220,6 @@ fn incomplete_streams_produce_no_response(#[case] chunks: Vec<Value>, #[case] do
 		{"id":"one","function":{"name":"a","arguments":"{}"}}
 	]}})
 )]
-#[case::arguments_are_not_an_object(
-	vec![
-		delta(json!({"tool_calls":[{"index":0,"id":"one","function":{"name":"a","arguments":"[1]"}}]})),
-		finish("tool_calls"),
-	],
-	json!({"finish_reason":"tool_calls","message":{"tool_calls":[
-		{"id":"one","function":{"name":"a","arguments":"[1]"}}
-	]}})
-)]
-#[case::arguments_are_not_json(
-	vec![
-		delta(json!({"tool_calls":[{"index":0,"id":"one","function":{"name":"a","arguments":"{\"a\":"}}]})),
-		finish("tool_calls"),
-	],
-	json!({"finish_reason":"tool_calls","message":{"tool_calls":[
-		{"id":"one","function":{"name":"a","arguments":"{\"a\":"}}
-	]}})
-)]
 fn invalid_streams_fail_like_non_streamed_responses(
 	#[case] chunks: Vec<Value>,
 	#[case] choice: Value,
@@ -248,6 +230,37 @@ fn invalid_streams_fail_like_non_streamed_responses(
 	// Assert
 	assert!(response.is_err());
 	same_outcome(response, json!({"choices":[choice]}));
+}
+
+/// Broken argument text in a complete response is a Rejected Call, not a
+/// failed model call, and streaming does not change that (#1193).
+#[rstest::rstest]
+#[case::arguments_are_not_an_object("[1]", "invalid arguments: expected a JSON object, got array")]
+#[case::arguments_are_not_json("{\"a\":", "invalid arguments: not valid JSON (")]
+fn broken_arguments_stream_like_non_streamed_responses(
+	#[case] arguments: &str,
+	#[case] error: &str,
+) {
+	// Arrange
+	let chunks = [
+		delta(
+			json!({"tool_calls":[{"index":0,"id":"one","function":{"name":"a","arguments":arguments}}]}),
+		),
+		finish("tool_calls"),
+	];
+
+	// Act
+	let (response, _) = assemble(&sse(&chunks, true), 4096, 1_048_576);
+
+	// Assert
+	let call = &response.as_ref().unwrap().tool_calls[0];
+	assert!(call.unparsed_arguments().unwrap().starts_with(error));
+	same_outcome(
+		response,
+		json!({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[
+			{"id":"one","function":{"name":"a","arguments":arguments}}
+		]}}]}),
+	);
 }
 
 #[rstest::rstest]
@@ -268,10 +281,42 @@ fn streamed_rejections_require_context_evidence_for_recovery(
 	// Assert: transport size alone never proves context exhaustion.
 	if overflow {
 		assert!(matches!(result, Err(Error::ContextOverflow)));
+	} else if status == 413 {
+		assert!(matches!(
+			result,
+			Err(Error::ProviderInputTooLarge { status: 413, .. })
+		));
 	} else {
 		assert!(
 			matches!(result, Err(Error::ProviderRejected { status: actual, .. }) if actual == status)
 		);
+	}
+}
+
+/// OpenRouter's canonical `error_type` alone separates an input context
+/// refusal and a payload refusal from other failures, whatever the message.
+#[rstest::rstest]
+#[case::context(400, "context_length_exceeded", Some(true))]
+#[case::payload(400, "payload_too_large", Some(false))]
+#[case::other(400, "invalid_request", None)]
+fn streamed_typed_rejections_need_no_provider_prose(
+	#[case] status: u16,
+	#[case] kind: &str,
+	#[case] overflow: Option<bool>,
+) {
+	let error = json!({"error": {"code": status, "message": "Provider returned error",
+		"metadata": {"error_type": kind}}});
+	let (result, _) = assemble(&sse(&[error], true), 4096, 1_048_576);
+	match overflow {
+		Some(true) => assert!(matches!(result, Err(Error::ContextOverflow)), "{result:?}"),
+		Some(false) => assert!(
+			matches!(result, Err(Error::ProviderInputTooLarge { .. })),
+			"{result:?}"
+		),
+		None => assert!(
+			matches!(result, Err(Error::ProviderRejected { .. })),
+			"{result:?}"
+		),
 	}
 }
 
@@ -324,7 +369,7 @@ fn oversized_streams_fail_like_oversized_bodies() {
 	// Assert
 	for result in [assembled, line] {
 		assert!(
-			matches!(result, Err(Error::External(message)) if message == "response exceeds 64 bytes")
+			matches!(result, Err(Error::Upstream(message)) if message.to_string() == "response exceeds 64 bytes")
 		);
 	}
 }
@@ -342,7 +387,7 @@ fn events_without_assembled_text_count_toward_the_stream_cap(#[case] event: Valu
 
 	// Assert
 	assert!(
-		matches!(result, Err(Error::External(message)) if message == "response stream exceeds 8192 bytes")
+		matches!(result, Err(Error::Upstream(message)) if message.to_string() == "response stream exceeds 8192 bytes")
 	);
 }
 
@@ -367,7 +412,7 @@ fn ambiguous_choice_zero_is_rejected(#[case] choices: Value, #[case] expected: &
 	let (result, _) = assemble(&body, 4096, 1_048_576);
 
 	// Assert
-	assert!(matches!(result, Err(Error::External(message)) if message == expected));
+	assert!(matches!(result, Err(Error::Upstream(message)) if message.to_string() == expected));
 }
 
 #[rstest::rstest]
@@ -481,7 +526,7 @@ fn choice_output_after_the_finish_reason_is_rejected(#[case] late: Value) {
 
 	// Assert
 	assert!(
-		matches!(result, Err(Error::External(message)) if message == "provider stream continued after its finish reason")
+		matches!(result, Err(Error::Upstream(message)) if message.to_string() == "provider stream continued after its finish reason")
 	);
 }
 
@@ -654,7 +699,7 @@ fn repeated_tool_call_indices_in_one_delta_are_rejected(#[case] calls: Value) {
 
 	// Assert
 	assert!(
-		matches!(result, Err(Error::External(message)) if message == "provider stream repeated a tool call index in one delta")
+		matches!(result, Err(Error::Upstream(message)) if message.to_string() == "provider stream repeated a tool call index in one delta")
 	);
 }
 
@@ -684,7 +729,7 @@ fn unindexed_fragments_are_rejected_once_several_calls_exist(#[case] mut chunks:
 
 	// Assert
 	assert!(
-		matches!(result, Err(Error::External(message)) if message == "provider stream returned ambiguous unindexed tool calls")
+		matches!(result, Err(Error::Upstream(message)) if message.to_string() == "provider stream returned ambiguous unindexed tool calls")
 	);
 }
 
@@ -731,11 +776,11 @@ fn each_new_tool_call_is_charged_its_structure() {
 
 	// Assert: the fifth call exceeds the cap; fragments of one call do not.
 	assert!(
-		matches!(distinct, Err(Error::External(message)) if message == format!("response exceeds {limit} bytes"))
+		matches!(distinct, Err(Error::Upstream(message)) if message.to_string() == format!("response exceeds {limit} bytes"))
 	);
 	assert_eq!(progress.len(), 4);
 	assert!(
-		!matches!(same, Err(Error::External(message)) if message.starts_with("response exceeds"))
+		!matches!(same, Err(Error::Upstream(message)) if message.to_string().starts_with("response exceeds"))
 	);
 }
 
@@ -860,7 +905,7 @@ fn streamed_reasoning_counts_toward_the_assembled_limit() {
 	// its fields, passes the limit.
 	let (result, _) = assemble(&body, 4096, 400);
 	assert!(
-		matches!(result, Err(Error::External(message)) if message == "response exceeds 400 bytes")
+		matches!(result, Err(Error::Upstream(message)) if message.to_string() == "response exceeds 400 bytes")
 	);
 }
 
@@ -899,7 +944,42 @@ fn a_reused_reasoning_index_with_another_type_is_a_new_entry() {
 fn a_size_refusal_inside_a_stream_is_kept_for_the_provider_to_name() {
 	let error = rejected(&json!({"message":"Image file size exceeds the maximum allowed size"}));
 	assert!(
-		matches!(&error, Error::ProviderRejected { reason, .. } if reason.starts_with("provider_input_too_large")),
+		matches!(&error, Error::ProviderInputTooLarge { reason, .. } if reason=="Image file size exceeds the maximum allowed size"),
 		"{error:?}"
 	);
+}
+
+#[rstest::rstest]
+#[case::terminal_only(true, false)]
+#[case::accounting_only(false, true)]
+fn native_window_exhaustion_bills_a_partial_stream_without_accepting_calls(
+	#[case] on_terminal: bool,
+	#[case] on_accounting: bool,
+) {
+	let mut end = finish("length");
+	let mut totals = accounting("length");
+	if on_terminal {
+		end["choices"][0]["native_finish_reason"] = json!("model_context_window_exceeded");
+	}
+	if on_accounting {
+		totals["choices"][0]["native_finish_reason"] = json!("model_context_window_exceeded");
+	}
+	let chunks = [
+		delta(json!({"content":"partial"})),
+		delta(
+			json!({"tool_calls":[{"index":0,"id":"cut","function":{"name":"write","arguments":"{"}}]}),
+		),
+		end,
+		totals,
+	];
+	let error = assemble(&sse(&chunks, true), 7, 1_048_576).0.unwrap_err();
+	let response = error.terminal_usage().unwrap();
+	assert_eq!(response.text, "partial");
+	assert_eq!(response.reported.input_tokens, Some(12));
+	assert_eq!(response.reported.output_tokens, Some(7));
+	assert!(response.tool_calls.is_empty());
+	assert!(matches!(
+		error.settled(),
+		Error::Context(aidash_domain::context::recovery::Failure::ModelContextWindowExceeded)
+	));
 }

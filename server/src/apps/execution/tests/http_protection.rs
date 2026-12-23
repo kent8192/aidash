@@ -172,7 +172,6 @@ async fn production_router_enforces_auth_validation_rate_and_sse_resume(
 	] {
 		let response = http_client
 			.request(method.parse().unwrap(), app.url(path))
-			.bearer_auth("deployment-administrator-execution-fixture")
 			.header(http::header::CONTENT_LENGTH, (limit + 1).to_string())
 			.body(vec![b' '; limit + 1])
 			.send()
@@ -186,7 +185,6 @@ async fn production_router_enforces_auth_validation_rate_and_sse_resume(
 	// refuses the body before the Gateway sees it.
 	let part = http_client
 		.patch(app.url("/api/uploads/00000000-0000-0000-0000-000000000001"))
-		.bearer_auth("deployment-administrator-execution-fixture")
 		.header(http::header::CONTENT_LENGTH, ((16 << 20) + 1).to_string())
 		.body(vec![b' '; (16 << 20) + 1])
 		.send()
@@ -200,7 +198,6 @@ async fn production_router_enforces_auth_validation_rate_and_sse_resume(
 		]));
 		let response = http_client
 			.post(app.url(path))
-			.bearer_auth("deployment-administrator-execution-fixture")
 			.header("content-type", "application/json")
 			.body(body)
 			.send()
@@ -230,16 +227,20 @@ async fn production_router_enforces_auth_validation_rate_and_sse_resume(
 		)
 		.await
 		.unwrap();
+	// A Deployment Administrator is refused before the body is read.
 	assert_eq!(refused.status_code(), 403);
-	let invalid_conversation = member.post("/api/threads", &json!({"title":" ", "request":" ", "target":{"id":"missing", "version":"1.0.0"}, "target_kind":"agent"}), "json").await.unwrap();
+	let invalid_conversation = member
+		.post("/api/threads", &json!({"title":" ", "request":" "}), "json")
+		.await
+		.unwrap();
 	assert_eq!(invalid_conversation.status_code(), 400);
 	assert_eq!(
 		invalid_conversation.json_value().unwrap()["error"],
-		"invalid request fields: title"
+		"Thread title is required"
 	);
 	for (body, content_type, status) in [
 		("{", "application/json", 400),
-		("{}", "application/json", 422),
+		(r#"{"title":42}"#, "application/json", 422),
 		("{}", "text/plain", 415),
 	] {
 		let response = member
@@ -252,15 +253,16 @@ async fn production_router_enforces_auth_validation_rate_and_sse_resume(
 			"invalid JSON request"
 		);
 	}
-	let invalid = member
-		.post("/api/threads", &json!({"title":"   "}), "json")
-		.await
-		.unwrap();
-	assert_eq!(invalid.status_code(), 400);
-	assert_eq!(
-		invalid.json_value().unwrap()["error"],
-		"invalid request fields: title"
-	);
+	// A conducted request can supply its own title (#1272). An empty
+	// object now parses, then fails the same check as a blank title.
+	for input in [json!({}), json!({"title":"   "})] {
+		let invalid = member.post("/api/threads", &input, "json").await.unwrap();
+		assert_eq!(invalid.status_code(), 400);
+		assert_eq!(
+			invalid.json_value().unwrap()["error"],
+			"Thread title is required"
+		);
+	}
 	let scope = common::tenant_scope(&federation.store, "acme").await;
 	federation
 		.store

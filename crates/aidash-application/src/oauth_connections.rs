@@ -139,6 +139,8 @@ pub struct DynamicClient {
 pub trait Scope: Send {
 	async fn list(&mut self) -> Result<Vec<OAuthConnection>>;
 	async fn save(&mut self, row: &OAuthConnection) -> Result<()>;
+	/// Persist only an existing connection's refresh receipt or terminal state.
+	async fn save_refresh(&mut self, row: &OAuthConnection) -> Result<()>;
 	async fn delete(&mut self, id: Uuid) -> Result<()>;
 	async fn cancel_attempts(&mut self, resource: Option<&str>) -> Result<()>;
 	async fn commit(self: Box<Self>) -> Result<()>;
@@ -147,6 +149,11 @@ pub trait Scope: Send {
 pub trait Repository: Send + Sync {
 	async fn begin(&self, owner: &Owner) -> Result<Box<dyn Scope>>;
 	async fn owners(&self, tenant: &str) -> Result<Vec<Owner>>;
+	async fn prune_candidates(
+		&self,
+		after: Option<Uuid>,
+		limit: usize,
+	) -> Result<Vec<OAuthConnection>>;
 	async fn dynamic_client(
 		&self,
 		tenant: &str,
@@ -155,6 +162,10 @@ pub trait Repository: Send + Sync {
 	) -> Result<Option<DynamicClient>>;
 	/// Returns the winner of a concurrent registration. The loser destroys its unused resource.
 	async fn cache_client(&self, client: &DynamicClient) -> Result<DynamicClient>;
+	/// The registration stored for the same server and redirect as `client`,
+	/// read under the lock that orders registrations. One whose answer was lost
+	/// has ended by then, so this tells whether it took effect.
+	async fn settled_client(&self, client: &DynamicClient) -> Result<Option<DynamicClient>>;
 	async fn dynamic_clients(&self, tenant: &str) -> Result<Vec<DynamicClient>>;
 	async fn delete_dynamic_client(&self, tenant: &str, id: Uuid) -> Result<()>;
 	async fn answer_requests(&self, owner: &Owner, resource: &str) -> Result<()>;
@@ -185,7 +196,11 @@ fn seal<T: Serialize>(v: &T) -> Result<SecretString> {
 	Ok(serde_json::to_string(v)?.into())
 }
 fn unavailable() -> Error {
-	Error::External(domain::CONNECTION_UNAVAILABLE.into())
+	Error::upstream(
+		crate::upstream::Service::OAuth,
+		"use connection",
+		domain::CONNECTION_UNAVAILABLE,
+	)
 }
 fn require_space(row: &OAuthConnection, space: Uuid) -> Result<()> {
 	if matches!(&row.client,ClientRef::Configured{scratch_space:Some(approved),..} if *approved==space)
@@ -408,6 +423,7 @@ impl Service {
 			.await?
 			.into_iter()
 			.find(|r| r.resource == resource);
+		let new = existing.is_none();
 		let row = match existing {
 			Some(r) => r,
 			None => {
@@ -433,8 +449,17 @@ impl Service {
 				}
 			}
 		};
-		scope.save(&row).await?;
-		scope.commit().await?;
+		let saved = match scope.save(&row).await {
+			Ok(()) => scope.commit().await,
+			Err(error) => Err(error),
+		};
+		if let Err(error) = saved {
+			// A refused start leaves no resource that no row names.
+			if new && error.is_forbidden() {
+				let _ = self.store.delete(&owner.tenant, &row.secret_resource).await;
+			}
+			return Err(error);
+		}
 		let state = SecretString::from(random_secret());
 		let verifier = SecretString::from(random_secret());
 		let mut url = server.authorization_endpoint;
@@ -517,7 +542,8 @@ impl Service {
 				let payload = seal(
 					&serde_json::json!({"client_secret":issued.client_secret.as_ref().map(ExposeSecret::expose_secret)}),
 				)?;
-				self.store
+				let written = self
+					.store
 					.add_client_version(
 						&owner.tenant,
 						&resource,
@@ -529,7 +555,12 @@ impl Service {
 						},
 						&payload,
 					)
-					.await?
+					.await;
+				if written.is_err() {
+					// No row names this resource yet.
+					let _ = self.store.delete(&owner.tenant, &resource).await;
+				}
+				written?
 			} else {
 				String::new()
 			};
@@ -542,11 +573,24 @@ impl Service {
 				secret_resource: resource.clone(),
 				pinned_version: pin,
 			};
-			let winner = match self.repository.cache_client(&candidate).await {
+			let cached = match self.repository.cache_client(&candidate).await {
+				Ok(winner) => Ok(winner),
+				// The commit may have taken effect without an answer. Asked
+				// again, the cache returns the row that was stored.
+				Err(_) => self.repository.cache_client(&candidate).await,
+			};
+			let winner = match cached {
 				Ok(winner) => winner,
-				Err(e) => {
-					let _ = self.store.delete(&owner.tenant, &resource).await;
-					return Err(e);
+				Err(error) => {
+					match self.repository.settled_client(&candidate).await {
+						Ok(stored) if stored.as_ref().is_none_or(|row| row.id != id) => {
+							let _ = self.store.delete(&owner.tenant, &resource).await;
+						}
+						_ => tracing::warn!(
+							"an unconfirmed OAuth registration keeps its client secret"
+						),
+					}
+					return Err(error);
 				}
 			};
 			if winner.id != id {
@@ -690,13 +734,13 @@ impl Service {
 				Ok(receipt) => {
 					let requested = row.scopes.clone();
 					apply_receipt(&mut row, &receipt, &requested)?;
-					scope.save(&row).await?;
+					scope.save_refresh(&row).await?;
 				}
 				Err(RefreshFailure::Terminal) => {
 					row.state = ConnectionState::NeedsReconnection;
 					row.updated_at = Utc::now();
 					row.revision += 1;
-					scope.save(&row).await?;
+					scope.save_refresh(&row).await?;
 					scope.commit().await?;
 					return Err(required());
 				}
@@ -711,7 +755,7 @@ impl Service {
 			.route(&row.tenant, row.id, numeric_pin(&row.pinned_version)?, call)
 			.await?;
 		scope.commit().await?;
-		self.prune(&row).await?;
+
 		Ok(route)
 	}
 
@@ -842,10 +886,17 @@ impl Service {
 			}
 			.await;
 			if let Err(e) = saved {
-				let _ = calls.revoke(&owner.tenant, row.id, &receipt.version).await;
-				return Err(e);
+				match self.settled(&owner, &row, &e).await {
+					Settled::Stored => {}
+					Settled::Refused => {
+						let _ = calls.revoke(&owner.tenant, row.id, &receipt.version).await;
+						let _ = self.store.destroy(&row.tenant, &row.pinned_version).await;
+						return Err(e);
+					}
+					Settled::Unknown => return Err(e),
+				}
 			}
-			self.prune(&row).await?;
+
 			self.repository
 				.answer_requests(&owner, &row.resource)
 				.await?;
@@ -889,6 +940,7 @@ impl Service {
 			}
 		};
 		stored.redirect_uri = pending.redirect_uri;
+		let replaced = row.pinned_version.clone();
 		let written = async {
 			let pin = self
 				.store
@@ -907,16 +959,31 @@ impl Service {
 		}
 		.await;
 		if let Err(e) = written {
-			let token = SecretString::from(
-				stored
-					.refresh_token
-					.clone()
-					.unwrap_or(stored.access_token.clone()),
-			);
-			let _ = self.tokens.revoke(&server, &client, &token).await;
-			return Err(e);
+			let added = row.pinned_version != replaced;
+			let settled = if added {
+				self.settled(&owner, &row, &e).await
+			} else {
+				Settled::Refused
+			};
+			match settled {
+				Settled::Stored => {}
+				Settled::Refused => {
+					let token = SecretString::from(
+						stored
+							.refresh_token
+							.clone()
+							.unwrap_or(stored.access_token.clone()),
+					);
+					let _ = self.tokens.revoke(&server, &client, &token).await;
+					if added {
+						let _ = self.store.destroy(&row.tenant, &row.pinned_version).await;
+					}
+					return Err(e);
+				}
+				Settled::Unknown => return Err(e),
+			}
 		}
-		self.prune(&row).await?;
+
 		self.repository
 			.answer_requests(&owner, &row.resource)
 			.await?;
@@ -926,6 +993,35 @@ impl Service {
 			Outcome::Connected
 		})
 	}
+	/// What became of the grant that `row` names, after its save ended with
+	/// `error`. Reads the connection under its owner's lock, so the failed
+	/// transaction has ended by then.
+	async fn settled(&self, owner: &Owner, row: &OAuthConnection, error: &Error) -> Settled {
+		let stored = async {
+			let mut scope = self.repository.begin(owner).await?;
+			let rows = scope.list().await?;
+			scope.commit().await?;
+			Result::Ok(rows.into_iter().find(|stored| stored.id == row.id))
+		}
+		.await;
+		match stored {
+			Ok(Some(stored)) if stored.pinned_version == row.pinned_version => Settled::Stored,
+			_ if error.is_refusal() => Settled::Refused,
+			// Each change raises the revision by one, so a connection that is
+			// not past this one never held the grant.
+			Ok(stored)
+				if stored
+					.as_ref()
+					.is_none_or(|stored| stored.revision <= row.revision) =>
+			{
+				Settled::Refused
+			}
+			Ok(_) | Err(_) => {
+				tracing::warn!("an OAuth grant is kept: its commit is unconfirmed");
+				Settled::Unknown
+			}
+		}
+	}
 	async fn read(&self, row: &OAuthConnection, pin: &str) -> Result<Journal> {
 		let secret = self
 			.reader()?
@@ -934,65 +1030,79 @@ impl Service {
 			.map_err(|_| unavailable())?;
 		serde_json::from_str(secret.expose_secret()).map_err(|_| unavailable())
 	}
-	async fn prune(&self, row: &OAuthConnection) -> Result<()> {
+	/// Scan one page from the server's credential reconciliation pass.
+	pub async fn prune_page(
+		&self,
+		after: Option<Uuid>,
+	) -> Result<crate::provider_credentials::Reconciliation> {
+		use crate::provider_credentials::{RECONCILIATION_BATCH_SIZE, Reconciliation};
+		let rows = self
+			.repository
+			.prune_candidates(after, RECONCILIATION_BATCH_SIZE)
+			.await?;
+		let next = if rows.len() == RECONCILIATION_BATCH_SIZE {
+			rows.last().map(|row| row.id)
+		} else {
+			None
+		};
+		let mut result = Reconciliation {
+			next,
+			cleaned: 0,
+			failed: 0,
+		};
+		for row in rows {
+			match self.prune(&row).await {
+				Ok(true) => result.cleaned += 1,
+				Ok(false) => {}
+				Err(_) => result.failed += 1,
+			}
+		}
+		Ok(result)
+	}
+
+	async fn prune(&self, candidate: &OAuthConnection) -> Result<bool> {
 		let owner = Owner {
-			tenant: row.tenant.clone(),
-			subject: row.subject.clone(),
+			tenant: candidate.tenant.clone(),
+			subject: candidate.subject.clone(),
 		};
 		let mut scope = self.repository.begin(&owner).await?;
-		if !scope
-			.list()
-			.await?
-			.iter()
-			.any(|r| r.id == row.id && r.revision == row.revision)
-		{
-			return scope.commit().await;
-		}
+		let Some(row) = scope.list().await?.into_iter().find(|row| {
+			row.id == candidate.id
+				&& row.revision == candidate.revision
+				&& row.state == ConnectionState::Active
+				&& row.pinned_version == candidate.pinned_version
+		}) else {
+			scope.commit().await?;
+			return Ok(false);
+		};
+		let current = numeric_pin(&row.pinned_version)?;
 		let versions = self
 			.store
 			.versions(&row.tenant, &row.secret_resource)
 			.await?;
-		if self.calls.is_some() {
-			let current = numeric_pin(&row.pinned_version)?;
-			for pin in versions {
-				let candidate = numeric_pin(&pin)?;
-				// A newer broker version can be the receipt of a refresh whose
-				// database commit was lost. A delayed cleanup must retain it.
-				if candidate.len() < current.len()
-					|| (candidate.len() == current.len() && candidate < current)
-				{
-					gone(self.store.destroy(&row.tenant, &pin).await)?;
-				}
-			}
-			return scope.commit().await;
+		// A newer version can be an uncommitted refresh intent or receipt. Only
+		// the route's recovery protocol can resolve it. Keep the whole journal.
+		if !versions.contains(&row.pinned_version) {
+			scope.commit().await?;
+			return Ok(false);
 		}
-		let base = Intent {
-			connection: row.id,
-			revision: row.revision,
-			pin: row.pinned_version.clone(),
-		};
-		// A later caller may have refreshed this same pin after our commit.
-		// Never let delayed cleanup erase that caller's uncertainty evidence.
+		let mut older = Vec::new();
 		for pin in &versions {
-			if pin == &row.pinned_version {
-				continue;
-			}
-			match self.read(row, pin).await? {
-				Journal::Intent { refresh_intent } if refresh_intent == base => {
-					return scope.commit().await;
+			let version = numeric_pin(pin)?;
+			match (version.len(), version).cmp(&(current.len(), current)) {
+				std::cmp::Ordering::Greater => {
+					scope.commit().await?;
+					return Ok(false);
 				}
-				Journal::Tokens(s) if s.replacement.as_ref() == Some(&base) => {
-					return scope.commit().await;
-				}
-				_ => {}
+				std::cmp::Ordering::Less => older.push(pin),
+				std::cmp::Ordering::Equal => {}
 			}
 		}
-		for pin in versions {
-			if pin != row.pinned_version {
-				gone(self.store.destroy(&row.tenant, &pin).await)?;
-			}
+		for pin in &older {
+			gone(self.store.destroy(&row.tenant, pin).await)?;
 		}
-		scope.commit().await
+		scope.commit().await?;
+		Ok(!older.is_empty())
 	}
 	/// A durable intent is never replayed after an uncertain refresh. A receipt
 	/// written before a database commit can instead finish that exact rotation.
@@ -1030,12 +1140,12 @@ impl Service {
 			row.scopes = s.scope;
 			row.updated_at = Utc::now();
 			row.revision += 1;
-			scope.save(row).await?;
+			scope.save_refresh(row).await?;
 		} else if intent {
 			row.state = ConnectionState::NeedsReconnection;
 			row.updated_at = Utc::now();
 			row.revision += 1;
-			scope.save(row).await?;
+			scope.save_refresh(row).await?;
 		}
 		Ok(changed)
 	}
@@ -1106,7 +1216,7 @@ impl Service {
 			.is_none_or(|t| t > Utc::now() + Duration::seconds(60))
 		{
 			scope.commit().await?;
-			self.prune(&row).await?;
+
 			return Ok(Bearer {
 				connection: row.id,
 				access_token: old.access_token.into(),
@@ -1116,7 +1226,7 @@ impl Service {
 			row.state = ConnectionState::NeedsReconnection;
 			row.updated_at = Utc::now();
 			row.revision += 1;
-			scope.save(&row).await?;
+			scope.save_refresh(&row).await?;
 			scope.commit().await?;
 			return Err(required());
 		};
@@ -1164,7 +1274,7 @@ impl Service {
 				row.state = ConnectionState::NeedsReconnection;
 				row.updated_at = Utc::now();
 				row.revision += 1;
-				scope.save(&row).await?;
+				scope.save_refresh(&row).await?;
 				scope.commit().await?;
 				return Err(required());
 			}
@@ -1216,9 +1326,9 @@ impl Service {
 		row.scopes = stored.scope.clone();
 		row.updated_at = Utc::now();
 		row.revision += 1;
-		scope.save(&row).await?;
+		scope.save_refresh(&row).await?;
 		scope.commit().await?;
-		self.prune(&row).await?;
+
 		Ok(Bearer {
 			connection: row.id,
 			access_token: stored.access_token.into(),
@@ -1279,7 +1389,11 @@ impl Service {
 				}
 				gone(self.store.destroy(&row.tenant, &pin).await)?;
 			}
-			gone(self.store.delete(&row.tenant, &row.secret_resource).await)?;
+			gone(
+				self.store
+					.delete_emptied(&row.tenant, &row.secret_resource)
+					.await,
+			)?;
 			scope.delete(id).await?;
 			scope.commit().await?;
 			return Ok(Disconnection { revoked });
@@ -1313,7 +1427,11 @@ impl Service {
 			}
 			gone(self.store.destroy(&row.tenant, &pin).await)?;
 		}
-		gone(self.store.delete(&row.tenant, &row.secret_resource).await)?;
+		gone(
+			self.store
+				.delete_emptied(&row.tenant, &row.secret_resource)
+				.await,
+		)?;
 		scope.delete(id).await?;
 		scope.commit().await?;
 		Ok(Disconnection { revoked })
@@ -1358,6 +1476,16 @@ fn numeric_pin(pin: &str) -> Result<&str> {
 	}
 	Ok(v)
 }
+/// What became of a grant whose save ended with an error.
+enum Settled {
+	/// The connection names it; only the answer was lost.
+	Stored,
+	/// No connection names it, and none will.
+	Refused,
+	/// A connection may name it. A disconnection finds it and revokes it.
+	Unknown,
+}
+
 fn apply_receipt(row: &mut OAuthConnection, receipt: &Receipt, requested: &[String]) -> Result<()> {
 	if !aidash_capability::connection::version_valid(&receipt.version) {
 		return Err(unavailable());

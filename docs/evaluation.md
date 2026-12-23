@@ -122,10 +122,7 @@ task's `fixture_agent` behavior using only that content. When compaction drops
 a correction, the probe cannot see it and answers with the stale value, which
 the oracle then catches. Its token counts (one token per byte), synthetic
 prices and simulated prefix cache are deterministic; they test accounting,
-request shape and Usage Records, not provider prices. Reporting at least one
-token per byte keeps a calibrated Request Estimate (ADR 0017, capped at the
-byte estimate) equal to the conservative one, so compaction decisions do not
-drift as Usage Records accumulate. Memory embeddings are 8-dimension hash
+request shape and Usage Records, not provider prices. Provider-reported input anchors the next soft compaction check. Memory embeddings are 8-dimension hash
 vectors with no semantic similarity. The deterministic tier skips the dedicated
 recovery diagnostics; it does not establish live recovery quality. The provider rejects
 a request larger than the model's declared window with an OpenRouter-style
@@ -555,9 +552,8 @@ verifier results, and for fixture traces the whole answer.
 
 Usage follows ADR 0018: each token field is reported as `known` plus an
 `unknown` count, never with unknown values as zero; a Run with any unknown
-attempt has no total. Actual (`input_tokens`) and estimated
-(`estimated_tokens`, the pinned Request Estimate) are separate, cache reads and
-writes are breakdowns of input, and cost is split into known nanocredits and
+attempt has no total. New attempts leave legacy `estimated_tokens` null.
+Cache reads and writes are breakdowns of input. Cost is split into known nanocredits and
 uncertain attempts.
 
 `aggregates[]` gives, per task, comparison and arm, the attempted count, every
@@ -616,3 +612,15 @@ utility; this branch measures only the first deterministically.
 - The live tier refuses legacy compaction Decider approvals. Its auxiliary
   reservations are declared amounts, not provider-enforced monetary caps.
 - The deterministic tier does not measure context recovery quality.
+
+## Role prompt evaluation
+
+Set `AIDASH_ROLE_PROMPTS=true` on the executing Deployment to opt in for new Runs.
+The default is off. A Run pins the selected template IDs, versions and exact
+text at admission. Conducted Participants inherit the request origin and opt-in
+from their Conductor. A receiving Deployment uses its own setting for Runs
+admitted from another Node.
+
+Compare the two settings with the same model, effort, Task, Topology, tools and
+budget. Capture the Run's `role_prompt` inspection field with the evaluation
+results and include conducted, direct, Duty and cross-Node requests.

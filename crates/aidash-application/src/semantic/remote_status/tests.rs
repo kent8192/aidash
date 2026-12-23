@@ -116,7 +116,7 @@ impl GenerationVisibility for Scope {
 	async fn task(&mut self, _: Uuid, _: Uuid) -> Result<Option<Task>> {
 		panic!("foreign request visibility uses qualified task authority")
 	}
-	async fn task_visible(&mut self, _: &Task) -> Result<bool> {
+	async fn person_visible_task(&mut self, _: &Task) -> Result<bool> {
 		panic!("foreign request visibility uses qualified task authority")
 	}
 	async fn decide(&mut self, resource: &Resource, action: &str) -> Result<bool> {
@@ -242,7 +242,7 @@ struct Repository {
 impl StatusRepository for Repository {
 	async fn latest(&self, _: Uuid) -> Result<Option<Record>> {
 		self.calls.fetch_add(1, Ordering::SeqCst);
-		Err(Error::External("must not query disabled binding".into()))
+		Err(Error::Internal("must not query disabled binding".into()))
 	}
 }
 #[rstest]

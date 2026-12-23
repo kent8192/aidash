@@ -97,7 +97,7 @@ fn unknown_auth_helper_is_rejected() {
 }
 
 #[rstest::rstest]
-#[case::other_section(json!({"dashboard": {"gcip": {}}, "node": {"api_token": "override"}}))]
+#[case::other_section(json!({"dashboard": {"gcip": {}}, "node": {"setting": "override"}}))]
 #[case::other_issuer(json!({"dashboard": {"gcip": {}, "oidc": {}}}))]
 #[case::missing_file(Value::Null)]
 fn invalid_managed_source_is_not_silently_ignored(#[case] mut value: Value) {

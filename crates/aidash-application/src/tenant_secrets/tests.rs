@@ -5,6 +5,8 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 #[derive(Clone, Default)]
 struct Data {
 	rows: BTreeMap<Uuid, TenantSecret>,
+	/// The next save is refused, as when its author lost the authority.
+	refuse_save: bool,
 	events: Vec<(String, i64)>,
 }
 #[derive(Clone, Default)]
@@ -91,6 +93,9 @@ impl Scope for Lease {
 		Ok(())
 	}
 	async fn save(&mut self, value: &TenantSecret, event: &str, _: &str) -> Result<()> {
+		if std::mem::take(&mut self.guard.refuse_save) {
+			return Err(Error::Forbidden);
+		}
 		self.data.rows.insert(value.id, value.clone());
 		self.data.events.push((event.into(), value.revision));
 		Ok(())
@@ -225,7 +230,7 @@ fn service_with(store: FakeStore) -> (Service, Repo, FakeStore) {
 			store: Arc::new(store.clone()),
 			reader: Some(Arc::new(store.clone())),
 			calls: None,
-			fingerprint_key: "test-fingerprint-root-key".into(),
+			fingerprint_key: Some("test-fingerprint-root-key".into()),
 			max_per_tenant: 2,
 		},
 		repo,
@@ -257,7 +262,7 @@ fn service_with_calls(store: FakeStore) -> (Service, RecordedGrant, FakeStore) {
 			// A brokered Store is write-only: this reader must never be called.
 			reader: None,
 			calls: Some(Arc::new(FakeCalls(grants.clone()))),
-			fingerprint_key: "test-fingerprint-root-key".into(),
+			fingerprint_key: Some("test-fingerprint-root-key".into()),
 			max_per_tenant: 2,
 		},
 		grants,
@@ -374,6 +379,59 @@ async fn replacing_the_value_keeps_the_name_and_disables_the_old_version() {
 		&s.put("alpha", "search", put(None, None, second.revision), "actor")
 			.await
 	));
+}
+
+/// A refused value is destroyed: the replacement's version, or the whole
+/// resource of a secret that was never created.
+#[rstest::rstest]
+#[case::replaced(true)]
+#[case::created(false)]
+#[tokio::test]
+async fn a_refused_value_is_destroyed(#[case] exists: bool) {
+	let (s, repo, store) = service();
+	let mut revision = 0;
+	if exists {
+		revision = s
+			.put(
+				"alpha",
+				"search",
+				put(Some("first-value-aaaa"), Some(&["api.example.com"]), 0),
+				"actor",
+			)
+			.await
+			.unwrap()
+			.revision;
+	}
+	repo.0.lock().await.refuse_save = true;
+	let refused = s
+		.put(
+			"alpha",
+			"search",
+			put(
+				Some("second-value-bbbb"),
+				Some(&["api.example.com"]),
+				revision,
+			),
+			"actor",
+		)
+		.await;
+	assert!(matches!(refused, Err(Error::Forbidden)), "{refused:?}");
+	let state = store.state.lock().await;
+	assert_eq!(state.len(), usize::from(exists));
+	assert!(
+		state
+			.values()
+			.flat_map(|versions| versions.values())
+			.all(|(value, _)| !value.contains("second-value-bbbb"))
+	);
+	assert_eq!(
+		state
+			.values()
+			.flat_map(|versions| versions.values())
+			.filter(|(_, state)| *state == "enabled")
+			.count(),
+		usize::from(exists)
+	);
 }
 
 #[tokio::test]
@@ -973,7 +1031,7 @@ async fn a_brokered_call_secret_records_metadata_and_refreshes_one_route() {
 	);
 	drop(service);
 	assert!(
-		matches!(source.route().await, Err(Error::External(message)) if message.contains("no longer available"))
+		matches!(source.route().await, Err(Error::Internal(message)) if message.contains("no longer available"))
 	);
 	assert_eq!(grants.0.lock().await.len(), 2);
 }

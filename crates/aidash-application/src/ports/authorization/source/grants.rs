@@ -29,6 +29,13 @@ pub trait GrantScope: HomeScope + SourceAuthorityScope + SourcePeerScope {
 	/// The address of the Home Node that issued the grant, known once the
 	/// task's Thread has been read in this scope.
 	fn home_address(&self) -> String;
+	/// Written by the topology handoff in the transaction that creates its child Task.
+	async fn node_handoff(
+		&mut self,
+		_task: Uuid,
+	) -> Result<Option<aidash_domain::federation::execution::node_handoff::NodeHandoff>> {
+		Ok(None)
+	}
 	async fn require_discoverable_agent(
 		&mut self,
 		receiver: &aidash_domain::nodes::NodeAddress,

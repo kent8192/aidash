@@ -44,7 +44,7 @@ async fn point(world: &Arc<Mutex<World>>, name: &'static str) -> Result<()> {
 		std::future::pending::<()>().await;
 	}
 	if failure == Some(name) {
-		return Err(Error::External(format!("{name} failed")));
+		return Err(Error::Internal(format!("{name} failed")));
 	}
 	Ok(())
 }
@@ -480,7 +480,7 @@ async fn preparation_failure_preserves_error_and_does_not_commit(
 ) {
 	repository.0.lock().unwrap().failure = Some(operation);
 	assert!(
-		matches!(prepare(&repository,"aidash://home/brave-otter-k3m9q2xa",Uuid::from_u128(4)).await,Err(Error::External(message)) if message==format!("{operation} failed"))
+		matches!(prepare(&repository,"aidash://home/brave-otter-k3m9q2xa",Uuid::from_u128(4)).await,Err(Error::Internal(message)) if message==format!("{operation} failed"))
 	);
 	let w = repository.0.lock().unwrap();
 	assert_eq!(w.committed, 0);

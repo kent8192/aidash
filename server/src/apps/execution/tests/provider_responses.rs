@@ -34,6 +34,7 @@ struct PlanAccess {
 impl ProviderAccess for PlanAccess {
 	async fn resolve(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Context,
 		_: &str,
 		source: &Source,
@@ -45,11 +46,18 @@ impl ProviderAccess for PlanAccess {
 			keyless: None,
 		})
 	}
-	async fn check(&self, _: &Context, _: &str, _: &Source) -> aidash_application::Result<()> {
+	async fn check(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		_: &Context,
+		_: &str,
+		_: &Source,
+	) -> aidash_application::Result<()> {
 		Ok(())
 	}
 	async fn plan_rejected(
 		&self,
+		_: &mut aidash_application::OutsideTx,
 		_: &Context,
 		disposition: Disposition,
 	) -> aidash_application::Result<bool> {
@@ -94,6 +102,7 @@ fn plan(
 		access: access.clone(),
 		context: Default::default(),
 		cache_salt: None,
+		media_opener: None,
 	};
 	(provider, access)
 }
@@ -107,7 +116,7 @@ fn request() -> ModelRequest {
 			description: "Read notes".into(),
 			parameters: json!({"type":"object","properties":{"path":{"type":"string"}}}),
 		}],
-		max_output_tokens: 512,
+		max_output_tokens: None,
 		..Default::default()
 	}
 }
@@ -142,7 +151,13 @@ async fn plan_calls_stream_unstored_and_return_reasoning_for_passback() {
 		])),
 	])));
 	let (provider, access) = plan(&server, false);
-	let response = provider.infer(request(), &NoProgress).await.unwrap();
+	let response =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| provider.infer(outside, request(), &NoProgress).await,
+		))
+		.await
+		.unwrap();
 	assert_eq!(response.text, "Done");
 	assert_eq!(response.tool_calls.len(), 1);
 	assert_eq!(response.tool_calls[0].arguments, json!({"path":"notes"}));
@@ -193,7 +208,12 @@ async fn plan_refusals_are_classified_for_the_run(
 	};
 	server.handle(rest::post("/responses").respond(answer));
 	let (provider, access) = plan(&server, refreshes);
-	let result = provider.infer(request(), &NoProgress).await;
+	let result =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| provider.infer(outside, request(), &NoProgress).await,
+		))
+		.await;
 	let reported = access.reported.lock().unwrap().clone();
 	let sent = server.calls_to("/responses").all();
 	match (status, code) {
@@ -221,14 +241,14 @@ async fn plan_refusals_are_classified_for_the_run(
 		(401, _) => {
 			// One forced refresh, one retry with the refreshed token, then
 			// unavailability: OpenAI did not ask for a new sign-in.
-			assert!(matches!(result, Err(Error::External(_))), "{result:?}");
+			assert!(matches!(result, Err(Error::Upstream(_))), "{result:?}");
 			assert_eq!(reported, [Disposition::RefreshThenReconnect]);
 			assert_eq!(sent.len(), 2);
 			assert_eq!(sent[0].headers["authorization"], "Bearer plan-bearer-0");
 			assert_eq!(sent[1].headers["authorization"], "Bearer plan-bearer-1");
 		}
 		_ => {
-			assert!(matches!(result, Err(Error::External(_))), "{result:?}");
+			assert!(matches!(result, Err(Error::Upstream(_))), "{result:?}");
 			assert_eq!(sent.len(), 1, "the Run's recovery retries, not the adapter");
 		}
 	}
@@ -251,7 +271,13 @@ async fn a_refreshed_plan_token_completes_and_a_broken_connection_is_transient()
 		json!([{"type":"message","content":[{"type":"output_text","text":"Refreshed"}]}]),
 	)])));
 	let (provider, access) = plan(&server, true);
-	let response = provider.infer(request(), &NoProgress).await.unwrap();
+	let response =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| provider.infer(outside, request(), &NoProgress).await,
+		))
+		.await
+		.unwrap();
 	assert_eq!(response.text, "Refreshed");
 	assert_eq!(
 		*access.reported.lock().unwrap(),
@@ -262,7 +288,12 @@ async fn a_refreshed_plan_token_completes_and_a_broken_connection_is_transient()
 	broken.start().await;
 	broken.handle(rest::post("/responses").network_error());
 	let (provider, access) = plan(&broken, false);
-	let result = provider.infer(request(), &NoProgress).await;
-	assert!(matches!(result, Err(Error::External(_))), "{result:?}");
+	let result =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| provider.infer(outside, request(), &NoProgress).await,
+		))
+		.await;
+	assert!(matches!(result, Err(Error::Upstream(_))), "{result:?}");
 	assert!(access.reported.lock().unwrap().is_empty());
 }

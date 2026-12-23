@@ -34,7 +34,12 @@ impl ScopedCancellationRepository for Cancellation<'_> {
 		.await
 		.map(|grant| grant.is_some())
 	}
-	async fn save_receiver(&self, run: &Run, token: Uuid, event: &str) -> Result<()> {
+	async fn save_receiver(
+		&self,
+		run: &Run,
+		token: Uuid,
+		event: aidash_domain::run_state::RunEventKind,
+	) -> Result<()> {
 		self.store
 			.save_run(
 				&crate::apps::execution::repositories::worker::claimed(),

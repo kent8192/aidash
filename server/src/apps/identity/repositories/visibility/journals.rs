@@ -10,7 +10,6 @@ use aidash_application::{
 	ports::authorization::journals::{GrantJournalScope, ReadJournalScope, ReadMembership},
 };
 use async_trait::async_trait;
-use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
 	Alias, Condition, Expr, ExprTrait as _, OnConflict, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _, SimpleExpr,
@@ -20,6 +19,11 @@ use uuid::Uuid;
 impl ReadJournalScope for Reads<'_> {
 	fn membership(&self) -> (Option<Uuid>, Option<Uuid>) {
 		(self.access.read_run, self.access.read_grant)
+	}
+	async fn ledger(&mut self, run: Uuid) -> Result<aidash_domain::provenance::Ledger> {
+		crate::apps::identity::services::run_inputs::ledger(&mut **self.access.tx, run)
+			.await
+			.map_err(Into::into)
 	}
 	async fn legacy_messages(
 		&mut self,
@@ -95,23 +99,18 @@ impl ReadJournalScope for Reads<'_> {
 		thread: Uuid,
 		sources: &[(String, Uuid)],
 	) -> Result<()> {
-		let result: NativeResult<()> = async {
-			let mut tx: Box<dyn TransactionExecutor> = Box::new(
-				self.access
-					.journal_pool()
-					.begin(&self.access.tenancy()?)
-					.await?,
-			);
-			if let ReadMembership::RemoteGrant(scope) = membership {
-				AuthorizationRemoteGrantRead::record_sources(tx.as_mut(), scope, thread, sources)
-					.await?;
-			} else if let ReadMembership::Run(scope) = membership {
-				AuthorizationRunRead::record_sources(tx.as_mut(), scope, thread, sources).await?;
-			}
-			tx.commit().await?;
-			Ok(())
-		}
-		.await;
+		let result = self
+			.access
+			.commit_read_membership(async |tx| {
+				if let ReadMembership::RemoteGrant(scope) = membership {
+					AuthorizationRemoteGrantRead::record_sources(tx, scope, thread, sources)
+						.await?;
+				} else if let ReadMembership::Run(scope) = membership {
+					AuthorizationRunRead::record_sources(tx, scope, thread, sources).await?;
+				}
+				Ok(())
+			})
+			.await;
 		result.map_err(Into::into)
 	}
 	async fn record_registry(
@@ -120,53 +119,91 @@ impl ReadJournalScope for Reads<'_> {
 		ids: Vec<String>,
 		versions: Vec<String>,
 	) -> Result<()> {
-		let result: NativeResult<()> = async {
-			{
-				let query_bind_1 = run;
-				let query_bind_2 = ids;
-				let query_bind_3 = versions;
-				crate::database::native::query(
-					&Query::insert()
-						.into_table(Alias::new("authorization_run_registry_reads"))
-						.columns([
-							Alias::new("run_id"),
-							Alias::new("entry_id"),
-							Alias::new("entry_version"),
-							Alias::new("tenant"),
-						])
-						.from_subquery(
-							Query::select()
-								.expr(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_1.to_owned()).into()],
-								))
-								.expr(SimpleExpr::CustomWithExpr(
-									"(unnest(?::text[]))".to_owned(),
-									vec![crate::database::text_array(query_bind_2.to_owned())],
-								))
-								.expr(SimpleExpr::CustomWithExpr(
-									"(unnest(?::text[]))".to_owned(),
-									vec![crate::database::text_array(query_bind_3.to_owned())],
-								))
-								.expr(crate::database::scope::tenant())
-								.to_owned(),
-						)
-						.on_conflict(
-							OnConflict::columns(["run_id", "entry_id", "entry_version"])
-								.do_nothing()
-								.to_owned(),
-						)
-						.to_string(PostgresQueryBuilder),
-				)
-				.execute(self.access.journal_pool().in_scope(&self.access.tenancy()?))
-				.await?
-			};
-			Ok(())
-		}
-		.await;
-		result.map_err(Into::into)
+		self.record_registry_reads(run, ids, versions, false).await
 	}
 }
+
+impl Reads<'_> {
+	pub(crate) async fn record_registry_reads(
+		&mut self,
+		run: Uuid,
+		ids: Vec<String>,
+		versions: Vec<String>,
+		run_only: bool,
+	) -> Result<()> {
+		self.access
+			.record_registry_reads(RegistryReads {
+				run,
+				ids,
+				versions,
+				run_only,
+			})
+			.await
+			.map_err(Into::into)
+	}
+}
+
+/// The Registry entries a Run read, on their way to its journal.
+pub(crate) struct RegistryReads {
+	run: Uuid,
+	ids: Vec<String>,
+	versions: Vec<String>,
+	run_only: bool,
+}
+
+impl RegistryReads {
+	pub(crate) async fn write(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+	) -> NativeResult<()> {
+		let conflict = OnConflict::columns(["run_id", "entry_id", "entry_version"]);
+		let conflict = if self.run_only {
+			conflict.do_nothing()
+		} else {
+			// An ordinary Registry read of the same revision remains inheritable.
+			conflict
+				.update_columns(["run_only"])
+				.action_and_where(Expr::col(("authorization_run_registry_reads", "run_only")))
+		};
+		crate::database::native::query(
+			&Query::insert()
+				.into_table(Alias::new("authorization_run_registry_reads"))
+				.columns([
+					Alias::new("run_id"),
+					Alias::new("entry_id"),
+					Alias::new("entry_version"),
+					Alias::new("tenant"),
+					Alias::new("run_only"),
+				])
+				.from_subquery(
+					Query::select()
+								.distinct()
+								// DISTINCT resolves an untyped literal to text, so the Run id is cast.
+								.expr(SimpleExpr::CustomWithExpr(
+									"(?::uuid)".to_owned(),
+									vec![Expr::value(self.run).into()],
+								))
+								.expr(SimpleExpr::CustomWithExpr(
+									"(unnest(?::text[]))".to_owned(),
+									vec![crate::database::text_array(self.ids.clone())],
+								))
+								.expr(SimpleExpr::CustomWithExpr(
+									"(unnest(?::text[]))".to_owned(),
+									vec![crate::database::text_array(self.versions.clone())],
+								))
+								.expr(crate::database::scope::tenant())
+								.expr(Expr::value(self.run_only))
+								.to_owned(),
+				)
+				.on_conflict(conflict)
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(tx)
+		.await?;
+		Ok(())
+	}
+}
+
 #[async_trait]
 impl GrantJournalScope for Reads<'_> {
 	async fn remote_semantic_sources(&mut self, grant: Uuid) -> Result<()> {

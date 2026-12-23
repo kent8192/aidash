@@ -47,12 +47,34 @@ async fn guarded_child_summary_pages_minimal_visible_rows(
 			.await
 			.unwrap();
 	}
-	sqlx::query("UPDATE tasks SET status = 'ABANDONED' WHERE thread_id = $1 AND parent_id = $2")
-		.bind(parent.thread_id)
-		.bind(parent_id)
-		.execute(f.store.pool.fixture_driver())
+	let mut tx = f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::All],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(reinhardt::query::Alias::new("status"), "ABANDONED")
+				.and_where(
+					reinhardt::query::Expr::col("thread_id")
+						.eq(reinhardt::query::Expr::value(parent.thread_id)),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("parent_id")
+						.eq(reinhardt::query::Expr::value(parent_id)),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
 		"SELECT id FROM tasks WHERE thread_id = $1 AND parent_id = $2 ORDER BY id",
 	)
@@ -62,11 +84,39 @@ async fn guarded_child_summary_pages_minimal_visible_rows(
 	.await
 	.unwrap();
 	let open_children = [ids[ids.len() - 2], ids[ids.len() - 1]];
-	sqlx::query("UPDATE tasks SET status = 'OPEN' WHERE id = ANY($1)")
-		.bind(open_children.as_slice())
-		.execute(f.store.pool.fixture_driver())
+	let sorted_open = aidash_server::database::lock_order::SortedIds::new(open_children);
+	let mut tx = f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::Tasks,
+		sorted_open
+			.iter()
+			.copied()
+			.map(aidash_server::database::lock_order::LockKey::Uuid)
+			.collect(),
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(reinhardt::query::Alias::new("status"), "OPEN")
+				.and_where(
+					reinhardt::query::Expr::col("id").is_in(
+						sorted_open
+							.iter()
+							.copied()
+							.map(reinhardt::query::Expr::value),
+					),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	let authorization = aidash_server::authorization::Authorization {
 		pool: f.store.pool.clone(),
 	};
@@ -79,8 +129,12 @@ async fn guarded_child_summary_pages_minimal_visible_rows(
 		store: f.store.clone(),
 		identity,
 	};
-	let summary = scope
-		.child_task_summary(parent.thread_id, parent_id)
+	let summary =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			scope
+				.child_task_summary(outside, parent.thread_id, parent_id)
+				.await
+		}))
 		.await
 		.unwrap();
 	assert!(summary.has_pending && !summary.has_failed);
@@ -97,7 +151,7 @@ async fn guarded_child_summary_pages_minimal_visible_rows(
 	assert_eq!(
 		common::post(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":bundle})
 		)
@@ -105,8 +159,12 @@ async fn guarded_child_summary_pages_minimal_visible_rows(
 		.0,
 		200
 	);
-	let summary = scope
-		.child_task_summary(parent.thread_id, parent_id)
+	let summary =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			scope
+				.child_task_summary(outside, parent.thread_id, parent_id)
+				.await
+		}))
 		.await
 		.unwrap();
 	assert!(!summary.has_pending && !summary.has_failed);
@@ -123,6 +181,25 @@ async fn task_and_message_denials_filter_aggregate_events_and_run_details(
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (mut bundle, token, task) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	// Keep the denied Task payload distinct from the readable Thread request.
+	{
+		use aidash_server::apps::workspaces::models::Task;
+		use reinhardt::db::orm::Model;
+		let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		let mut row = Task::objects()
+			.filter(Task::field_id().eq(task))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()
+			.pop()
+			.unwrap();
+		row.description = "private-task-content".into();
+		Task::objects()
+			.save_with_executor(&mut *tx, &row)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+	}
 	let task_record = f.store.task(&TEST_FIXTURE, task).await.unwrap();
 	assert_eq!(
 		common::post(
@@ -160,8 +237,8 @@ async fn task_and_message_denials_filter_aggregate_events_and_run_details(
 		common::post(
 			&app,
 			&token,
-			&format!("/api/threads/{}/messages", task_record.thread_id),
-			json!({"content":"private-message-content"})
+			&format!("/api/threads/{}/channel-messages", task_record.thread_id),
+			json!({"content":"private-message-content","idempotency_key":uuid::Uuid::new_v4()})
 		)
 		.await
 		.0,
@@ -173,6 +250,7 @@ async fn task_and_message_denials_filter_aggregate_events_and_run_details(
 		&format!("/api/threads/{}", task_record.thread_id),
 	)
 	.await;
+	assert!(before["tasks"].to_string().contains("private-task-content"));
 	let message = before["messages"]
 		.as_array()
 		.unwrap()
@@ -191,7 +269,7 @@ async fn task_and_message_denials_filter_aggregate_events_and_run_details(
 	assert_eq!(
 		common::post(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":bundle})
 		)
@@ -215,7 +293,7 @@ async fn task_and_message_denials_filter_aggregate_events_and_run_details(
 			"message leaked through {path}"
 		);
 		assert!(
-			!body.to_string().contains("Use approved tools"),
+			!body.to_string().contains("private-task-content"),
 			"task leaked through {path}"
 		);
 	}
@@ -233,7 +311,20 @@ async fn task_and_message_denials_filter_aggregate_events_and_run_details(
 	)
 	.await;
 	assert_eq!(snapshot["tasks"], json!([]));
-	assert_eq!(snapshot["messages"], json!([]));
+	// The conducted Thread records its request as a message the reader may see;
+	// only the denied Task, message and source leave the snapshot.
+	assert!(
+		!snapshot["messages"]
+			.to_string()
+			.contains("private-message-content"),
+		"the denied message stayed in the Thread snapshot"
+	);
+	assert!(
+		!snapshot["messages"]
+			.to_string()
+			.contains("private-source-content"),
+		"the denied source stayed in the Thread snapshot"
+	);
 	cleanup(f, &url, &schema).await;
 }
 
@@ -248,11 +339,23 @@ async fn hidden_task_cannot_be_claimed_or_used_as_a_dependency(
 	let app = fixture.application;
 	let (mut bundle, token, task) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
 	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
-	bundle["policies"].as_array_mut().unwrap().push(json!({"id":"deny-task","effect":"deny","subjects":{"ids":["alice"]},"actions":["task.read"],"resources":{"kinds":["task"],"ids":[task]}}));
+	// A top-level Thread starts from its request and refuses a new Root Task, so
+	// the Task this reader may not see is a child of the Root Task, and both
+	// probes below are children the reader may reach.
+	let (status, hidden) = common::post(
+		&app,
+		&token,
+		&format!("/api/threads/{thread}/tasks"),
+		json!({"title":"Hidden","description":"Hidden relationship","parent_id":task}),
+	)
+	.await;
+	assert_eq!(status, 200, "{hidden}");
+	let hidden: uuid::Uuid = serde_json::from_value(hidden["id"].clone()).unwrap();
+	bundle["policies"].as_array_mut().unwrap().push(json!({"id":"deny-task","effect":"deny","subjects":{"ids":["alice"]},"actions":["task.read"],"resources":{"kinds":["task"],"ids":[hidden]}}));
 	assert_eq!(
 		common::post(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":bundle})
 		)
@@ -264,43 +367,41 @@ async fn hidden_task_cannot_be_claimed_or_used_as_a_dependency(
 		common::post(
 			&app,
 			&token,
-			&format!("/api/tasks/{task}/claim"),
+			&format!("/api/tasks/{hidden}/claim"),
 			json!({"revision":0,"agent":{"id":"research","version":"1.0.0"}})
 		)
 		.await
 		.0,
 		403
 	);
-	for field in ["parent_id", "dependencies"] {
-		let mut input = json!({"title":"Probe","description":"Hidden relationship"});
-		input[field] = if field == "dependencies" {
-			json!([task])
-		} else {
-			json!(task)
-		};
-		assert_eq!(
-			common::post(&app, &token, &format!("/api/threads/{thread}/tasks"), input)
-				.await
-				.0,
-			403
-		);
+	for (field, hidden_ref) in [
+		("parent_id", json!(hidden)),
+		("dependencies", json!([hidden])),
+	] {
+		let mut input =
+			json!({"title":"Probe","description":"Hidden relationship","parent_id":task});
+		input[field] = hidden_ref;
+		let (status, body) =
+			common::post(&app, &token, &format!("/api/threads/{thread}/tasks"), input).await;
+		assert_eq!(status, 403, "{field}: {body}");
 	}
 	assert_eq!(
 		f.store
-			.task(&TEST_FIXTURE, task)
+			.task(&TEST_FIXTURE, hidden)
 			.await
 			.unwrap()
 			.status
 			.as_str(),
 		"OPEN"
 	);
+	// The Root Task and the hidden child; both probes were refused.
 	assert_eq!(
 		f.store
 			.tasks(&TEST_FIXTURE, Some(thread))
 			.await
 			.unwrap()
 			.len(),
-		1
+		2
 	);
 	assert!(f.store.runs(&TEST_FIXTURE).await.unwrap().is_empty());
 	cleanup(f, &url, &schema).await;
@@ -404,12 +505,23 @@ async fn retained_snapshot_revocation(
 		store: f.store.clone(),
 		identity,
 	};
-	let buffered = scope.events(0, Some(thread), 500).await.unwrap();
+	let (buffered, allowed_before) =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			let buffered = scope.events(outside, 0, Some(thread), 500).await?;
+			let protected = buffered
+				.iter()
+				.find(|event| event.kind == "tool.completed")
+				.unwrap();
+			let allowed = scope.can_emit(outside, protected).await?;
+			Ok::<_, aidash_server::Error>((buffered, allowed))
+		}))
+		.await
+		.unwrap();
 	let protected = buffered
 		.iter()
 		.find(|event| event.kind == "tool.completed")
 		.unwrap();
-	assert!(scope.can_emit(protected).await.unwrap());
+	assert!(allowed_before);
 	let denial = if events_only {
 		json!({"id":"revoke-events","effect":"deny","subjects":{"ids":["alice"]},"actions":["thread.events"],"resources":{"kinds":["thread"],"ids":[thread]}})
 	} else {
@@ -419,7 +531,7 @@ async fn retained_snapshot_revocation(
 	assert_eq!(
 		common::post(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":bundle})
 		)
@@ -428,7 +540,11 @@ async fn retained_snapshot_revocation(
 		200
 	);
 	assert!(
-		!scope.can_emit(protected).await.unwrap(),
+		!aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			scope.can_emit(outside, protected).await
+		}))
+		.await
+		.unwrap(),
 		"buffered raw journals must be rechecked"
 	);
 	assert_eq!(
@@ -482,7 +598,7 @@ async fn stored_message_author_controls_visibility_and_forged_authorship_is_reje
 	assert_eq!(
 		common::post(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":bundle})
 		)
@@ -492,7 +608,7 @@ async fn stored_message_author_controls_visibility_and_forged_authorship_is_reje
 	);
 	let bob = common::issued_credential(&f.store, "acme", "bob").await;
 	let bob = bob["token"].as_str().unwrap();
-	let path = format!("/api/threads/{thread}/messages");
+	let path = format!("/api/threads/{thread}/channel-messages");
 	let authorization = format!("Bearer {bob}");
 	// Keep the shared
 	// anonymous client free of default credentials so later Alice requests stay isolated.
@@ -501,7 +617,7 @@ async fn stored_message_author_controls_visibility_and_forged_authorship_is_reje
 		let mut request = client
 			.request(http::Method::POST, &path)
 			.body(bytes::Bytes::copy_from_slice(
-				json!({"content":"bob-private","sender":"alice"})
+				json!({"content":"bob-private","sender":"alice","idempotency_key":uuid::Uuid::new_v4()})
 					.to_string()
 					.as_bytes(),
 			))
@@ -519,21 +635,32 @@ async fn stored_message_author_controls_visibility_and_forged_authorship_is_reje
 		"forged authorship must retain the existing text rejection"
 	);
 	assert_eq!(
-		common::post(&app, bob, &path, json!({"content":"bob-private"}))
-			.await
-			.0,
+		common::post(
+			&app,
+			bob,
+			&path,
+			json!({"content":"bob-private","idempotency_key":uuid::Uuid::new_v4()})
+		)
+		.await
+		.0,
 		200
 	);
 	assert_eq!(
-		common::post(&app, &alice, &path, json!({"content":"alice-visible"}))
-			.await
-			.0,
+		common::post(
+			&app,
+			&alice,
+			&path,
+			json!({"content":"alice-visible","idempotency_key":uuid::Uuid::new_v4()})
+		)
+		.await
+		.0,
 		200
 	);
 	let (_, snapshot) = common::get(&app, &alice, &format!("/api/threads/{thread}")).await;
 	assert!(snapshot.to_string().contains("alice-visible"));
 	assert!(!snapshot.to_string().contains("bob-private"));
-	assert_eq!(snapshot["messages"].as_array().unwrap().len(), 1);
+	// The Thread request and the message Alice wrote; Bob's private one is hidden.
+	assert_eq!(snapshot["messages"].as_array().unwrap().len(), 2);
 	let (_, snapshot) = common::get(&app, bob, &format!("/api/threads/{thread}")).await;
 	assert!(snapshot.to_string().contains("bob-private"));
 	cleanup(f, &url, &schema).await;
@@ -554,7 +681,7 @@ async fn denied_new_task_read_rolls_back_creation_but_retains_the_decision(
 	assert_eq!(
 		common::post(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":bundle})
 		)
@@ -567,7 +694,7 @@ async fn denied_new_task_read_rolls_back_creation_but_retains_the_decision(
 			&app,
 			&token,
 			&format!("/api/threads/{thread}/tasks"),
-			json!({"title":"Blocked new task","description":"Must roll back"})
+			json!({"title":"Blocked new task","description":"Must roll back","parent_id":task})
 		)
 		.await
 		.0,
@@ -620,7 +747,7 @@ async fn cyclic_journal_dependencies_terminate_and_propagate_revocation(
 		&app,
 		&token,
 		&format!("/api/threads/{thread}/tasks"),
-		json!({"title":"Second","description":"Second journal"}),
+		json!({"title":"Second","description":"Second journal","parent_id":first}),
 	)
 	.await;
 	for id in [first.to_string(), second["id"].as_str().unwrap().into()] {
@@ -640,7 +767,7 @@ async fn cyclic_journal_dependencies_terminate_and_propagate_revocation(
 	use aidash_server::apps::identity::models::{
 		AuthorizationRunRead, states::AuthorizationRunReadResourceKind,
 	};
-	use reinhardt::db::orm::{Json, Model};
+	use reinhardt::db::orm::Model;
 
 	let mut journal = aidash_server::context::Context::default();
 	for _ in 0..512 {
@@ -661,14 +788,24 @@ async fn cyclic_journal_dependencies_terminate_and_propagate_revocation(
 				let mut context = run.context.clone();
 				context.history = journal.history.clone();
 				context.journal = journal.journal;
-				updated += RunRecord::objects()
-					.filter(RunRecord::field_id().eq(run.id))
-					.update_fields_with_conn(
-						db,
-						[(RunRecord::field_context(), Json(json!(context)))],
-					)
-					.await
-					.unwrap();
+				let context_value = json!(context);
+				updated += aidash_server::database::lock_order::execute_update_for_mode(
+					db,
+					aidash_server::database::lock_order::LockResource::TaskExecutions,
+					vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+					aidash_server::database::lock_order::LockMode::Update,
+					true,
+					|update| {
+						update
+							.value(reinhardt::query::Alias::new("context"), context_value)
+							.and_where(
+								reinhardt::query::Expr::col("id")
+									.eq(reinhardt::query::Expr::value(run.id)),
+							);
+					},
+				)
+				.await
+				.unwrap();
 			}
 			assert_eq!(
 				updated, 2,
@@ -749,7 +886,7 @@ async fn cyclic_journal_dependencies_terminate_and_propagate_revocation(
 	assert_eq!(
 		common::post(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":bundle})
 		)
@@ -822,25 +959,30 @@ async fn worker_continues_with_visible_subset_and_never_sends_denied_records(
 		)
 		.await
 		.unwrap();
-	assert_eq!(
-		common::post(
-			&app,
-			&token,
-			&format!("/api/threads/{thread}/messages"),
-			json!({"content":"hidden-message"})
-		)
-		.await
-		.0,
-		200
-	);
+	// Stage a historical Thread record. The composer also delivers new input
+	// to the active Run, which has its own authority boundary.
 	let hidden_message = f
 		.store
-		.snapshot(&TEST_FIXTURE, thread)
+		.message_record(
+			&TEST_FIXTURE,
+			thread,
+			"alice",
+			"hidden-message",
+			Some("hidden-message"),
+		)
 		.await
 		.unwrap()
-		.messages
-		.iter()
-		.find(|message| message.content == "hidden-message")
+		.id;
+	let visible_message = f
+		.store
+		.message_record(
+			&TEST_FIXTURE,
+			thread,
+			"alice",
+			"visible-provider-source",
+			Some("visible-provider-source"),
+		)
+		.await
 		.unwrap()
 		.id;
 	bundle["policies"].as_array_mut().unwrap().push(json!({"id":"hide-source","effect":"deny","subjects":{"ids":["alice"]},"actions":["message.read"],"resources":{"kinds":["message"],"ids":[source.id]}}));
@@ -848,7 +990,7 @@ async fn worker_continues_with_visible_subset_and_never_sends_denied_records(
 	assert_eq!(
 		common::post(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":bundle})
 		)
@@ -919,11 +1061,11 @@ async fn worker_continues_with_visible_subset_and_never_sends_denied_records(
 		recorded, 1,
 		"the Completion Message retains its read requirements"
 	);
-	bundle["policies"].as_array_mut().unwrap().push(json!({"id":"deny-produced-output","effect":"deny","subjects":{"ids":["alice"]},"actions":["message.read"],"resources":{"kinds":["message"],"ids":[output.id]}}));
+	bundle["policies"].as_array_mut().unwrap().push(json!({"id":"deny-consumed-source","effect":"deny","subjects":{"ids":["alice"]},"actions":["message.read"],"resources":{"kinds":["message"],"ids":[visible_message]}}));
 	assert_eq!(
 		common::post(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":2,"bundle":bundle})
 		)
@@ -961,7 +1103,8 @@ async fn discovered_registry_entries_remain_live_journal_dependencies(
 	let server = fixture.server;
 	let endpoint = server.url.clone();
 	let _calls = fixture.calls;
-	let (mut bundle, token, mut task) = bootstrap(&f, &app, &endpoint).await;
+	let (mut bundle, token, mut task) =
+		common::bootstrap_unassigned(&f, &app, &endpoint, false, false).await;
 	let mut entry = f
 		.registry
 		.get(
@@ -992,19 +1135,11 @@ async fn discovered_registry_entries_remain_live_journal_dependencies(
 			&app,
 			&token,
 			"/api/threads",
-			json!({"node":node.node,"title":"Named Node discovery"}),
+			json!({"title":"Named Node discovery","request":"Use approved tools","target_kind":"node","target":{"id":node.node,"version":"1"}}),
 		)
 		.await;
 		assert_eq!(status, 200, "{thread}");
-		let (status, created) = common::post(
-			&app,
-			&token,
-			&format!("/api/threads/{}/tasks", thread["id"].as_str().unwrap()),
-			json!({"title":"Discover on the Run's Node","description":"Use approved tools"}),
-		)
-		.await;
-		assert_eq!(status, 200, "{created}");
-		task = created["id"].as_str().unwrap().parse().unwrap();
+		task = serde_json::from_value(thread["task"]["id"].clone()).unwrap();
 		node.node
 	} else {
 		default_node.clone()
@@ -1256,7 +1391,7 @@ fn retained_snapshot_revocation_provider(
 	#[with(_router.clone())]
 	_server: upstream_fixtures::UpstreamFuture,
 	#[from(common::native_application)]
-	#[with(Default::default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
 	_application: common::ApplicationFuture,
 ) -> BoxFuture<'static, RetainedSnapshotRevocationProvider> {
 	async move {
@@ -1290,6 +1425,7 @@ fn worker_continues_with_visible_subset_and_never_sends_denied_records_provider_
         seen.fetch_add(1,Ordering::SeqCst);
         assert!(!body.to_string().contains("hidden-provider-source"));assert!(!body.to_string().contains("hidden-message"));
         assert!(body.to_string().contains("Use approved tools"));
+        assert!(body.to_string().contains("visible-provider-source"));
         reinhardt::Response::ok().with_json(&json!({"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Visible work completed"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}})).unwrap()
     }})).into_server_router();
 
@@ -1316,7 +1452,7 @@ fn worker_continues_with_visible_subset_and_never_sends_denied_records_provider(
 	#[with(_router.clone())]
 	_server: upstream_fixtures::UpstreamFuture,
 	#[from(common::native_application)]
-	#[with(Default::default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
 	_application: common::ApplicationFuture,
 ) -> BoxFuture<'static, WorkerContinuesWithVisibleSubsetAndNeverSendsDeniedRecordsProvider> {
 	async move {
@@ -1414,7 +1550,7 @@ fn discovered_registry_entries_remain_live_journal_dependencies_provider(
 	#[with(_router.clone())]
 	_server: upstream_fixtures::UpstreamFuture,
 	#[from(common::native_application)]
-	#[with(Default::default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
 	_application: common::ApplicationFuture,
 ) -> BoxFuture<'static, DiscoveredRegistryEntriesRemainLiveJournalDependenciesProvider> {
 	async move {

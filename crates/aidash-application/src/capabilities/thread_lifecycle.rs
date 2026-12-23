@@ -53,21 +53,30 @@ pub async fn delete(
 	}
 	scope.lock_for_deletion(thread).await?;
 	scope.visible_thread(thread).await?;
-	scope.delete_attachments(thread).await?;
-	scope.stop_schedules(thread).await?;
-	scope.mark_deleted(thread).await?;
-	// The Thread is gone for everyone, so is its work: another person's Run
-	// left running would find its Thread refused and pause where nobody can
-	// see or stop it (#1008).
-	scope.stop_work(thread).await?;
-	// The tombstone hides the Thread everywhere (#1008, ADR 0140).
-	scope.record_tombstone(thread).await?;
+	erase(scope, thread).await?;
 	let result = json!({"thread_id":thread,"state":"deleted"});
 	scope.cache(input.idempotency_key, &digest, &result).await?;
+	Ok(result)
+}
+
+/// Apply deletion after the caller has locked and authorized the live Thread or verified archive expiry.
+pub async fn erase(scope: &mut dyn ThreadScope, thread: Uuid) -> Result<()> {
+	// Duties come before the search index of the attachments (ADR 0256).
+	scope.stop_schedules(thread).await?;
+	scope.delete_attachments(thread).await?;
+	// The Thread is going for everyone, so is its work: another person's Run
+	// left running would find its Thread refused and pause where nobody can
+	// see or stop it (#1008). Stopping a Conductor writes its Card's Journal,
+	// which needs a Card that is not deleted yet. The locks taken for the
+	// deletion keep new work out until the mark commits.
+	scope.stop_work(thread).await?;
+	scope.mark_deleted(thread).await?;
+	// The tombstone hides the Thread everywhere (#1008, ADR 0140).
+	scope.record_tombstone(thread).await?;
 	scope
 		.event(thread, "thread.deleted", json!({"thread_id":thread}))
 		.await?;
-	Ok(result)
+	Ok(())
 }
 
 #[cfg(test)]

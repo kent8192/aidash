@@ -1,6 +1,11 @@
 //! Human requests and their answers on caller-owned native transactions.
+mod handover;
+#[cfg(test)]
+mod tests;
+
 use super::HumanRequest;
 use crate::apps::execution::serializers::human_requests::HumanRequest as Contract;
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use crate::{Error, Result};
 use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::backends::TransactionExecutor;
@@ -12,24 +17,46 @@ use serde_json::Value;
 use uuid::Uuid;
 
 impl HumanRequest {
+	pub(crate) async fn recipient(
+		tx: &mut dyn TransactionExecutor,
+		id: Uuid,
+	) -> Result<Option<String>> {
+		crate::database::native::query_scalar(
+			&Query::select()
+				.column(Alias::new("participant_recipient"))
+				.from(Alias::new(Self::table_name()))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(tx)
+		.await
+	}
+
 	/// Serialize admission and answers with Run termination.
 	pub(crate) async fn require_active_run(
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
 	) -> Result<()> {
-		use reinhardt::query::LockType;
-		let (sql, values) = Query::select()
+		let mut query = Query::select();
+		query
 			.column(Alias::new("id"))
 			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("id").eq(Expr::value(run)))
 			.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
-			.and_where(Expr::col("control").ne("CANCELLED"))
-			.lock(LockType::NoKeyUpdate)
-			.build(PostgresQueryBuilder);
-		if tx
-			.fetch_optional(&sql, convert_values(values))
-			.await?
-			.is_none()
+			.and_where(Expr::col("control").ne("CANCELLED"));
+		let keys = vec![LockKey::Uuid(run)];
+		let behavior = lock_order::late_in(tx, LockResource::TaskExecutions, &keys).await?;
+		if lock_order::query_optional(
+			tx,
+			LockResource::TaskExecutions,
+			keys,
+			LockMode::NoKeyUpdate,
+			behavior,
+			query,
+			None,
+		)
+		.await?
+		.is_none()
 		{
 			return Err(Error::Conflict("run has ended".into()));
 		}
@@ -57,12 +84,31 @@ impl HumanRequest {
 		id: Uuid,
 		lock: bool,
 	) -> Result<Option<Contract>> {
-		let query = Self::objects().filter(Self::field_id().eq(id));
-		let records = if lock {
-			query.select_for_update().all_with_executor(tx).await
-		} else {
-			query.all_with_executor(tx).await
-		};
+		if lock {
+			let mut query = Query::select();
+			query
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(Alias::new(Self::table_name()))
+				.and_where(Expr::col("id").eq(Expr::value(id)));
+			let row = lock_order::late::query_optional(
+				tx,
+				LockResource::HumanRequests,
+				vec![LockKey::Uuid(id)],
+				LockMode::Update,
+				query,
+			)
+			.await?;
+			let record: Option<Self> = row
+				.map(|row| {
+					serde_json::from_value(QueryRow::from_backend_row(row.into_inner()).data)
+				})
+				.transpose()?;
+			return Ok(record.map(Into::into));
+		}
+		let records = Self::objects()
+			.filter(Self::field_id().eq(id))
+			.all_with_executor(tx)
+			.await;
 		Ok(records.map_err(FrameworkError::from)?.pop().map(Into::into))
 	}
 
@@ -73,6 +119,7 @@ impl HumanRequest {
 		kind: &str,
 		prompt: &str,
 		key: &str,
+		recipient: Option<&str>,
 	) -> Result<(Contract, bool)> {
 		let request = Contract {
 			id: Uuid::new_v4(),
@@ -85,7 +132,7 @@ impl HumanRequest {
 			answered_by: None,
 			answer_by: None,
 		};
-		Self::admit_home(tx, &request, key).await
+		Self::admit_record(tx, &request, key, recipient).await
 	}
 
 	/// Mirror a Home-owned request only under its real execution Run.
@@ -93,6 +140,15 @@ impl HumanRequest {
 		tx: &mut dyn TransactionExecutor,
 		request: &Contract,
 		key: &str,
+	) -> Result<(Contract, bool)> {
+		Self::admit_record(tx, request, key, None).await
+	}
+
+	async fn admit_record(
+		tx: &mut dyn TransactionExecutor,
+		request: &Contract,
+		key: &str,
+		recipient: Option<&str>,
 	) -> Result<(Contract, bool)> {
 		let thread = request.thread_id;
 		let run = request.run_id;
@@ -110,6 +166,7 @@ impl HumanRequest {
 					"prompt",
 					"request_key",
 					"created_at",
+					"participant_recipient",
 					"tenant",
 				]
 				.map(Alias::new),
@@ -122,6 +179,7 @@ impl HumanRequest {
 				IntoValue::into_value(prompt).into(),
 				IntoValue::into_value(key).into(),
 				IntoValue::into_value(request.created_at).into(),
+				IntoValue::into_value(recipient).into(),
 				crate::database::scope::tenant_of("task_executions", "id", run),
 			])
 			.expect("one value per column")
@@ -206,6 +264,17 @@ impl HumanRequest {
 		Ok(serde_json::from_value(
 			QueryRow::from_backend_row(row).data,
 		)?)
+	}
+
+	/// Transfer pending or unconsumed in-flight information questions from
+	/// `from_run` to `to_run` inside an authorized atomic local handoff before
+	/// ending `from_run` (ADR 0213).
+	pub(crate) async fn transfer_questions(
+		tx: &mut dyn TransactionExecutor,
+		from_run: Uuid,
+		to_run: Uuid,
+	) -> Result<()> {
+		handover::transfer_questions(tx, from_run, to_run).await
 	}
 }
 

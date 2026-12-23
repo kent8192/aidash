@@ -369,9 +369,8 @@ fn run() -> RunMetadata {
 		ledger_worker_ready: false,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: None,
-		lease_until: None,
 		updated_at: Utc::now(),
 	}
 }
@@ -433,7 +432,6 @@ struct Repository {
 	missing_request: bool,
 	unreadable_task: bool,
 	remote: bool,
-	active: bool,
 	replace: bool,
 	fault: Option<&'static str>,
 	stall: Option<String>,
@@ -447,6 +445,7 @@ struct Repository {
 	snapshot: Option<BindingSnapshot>,
 	plugin_tools: Option<aidash_domain::agent_plugin::PluginTools>,
 	subnode_allowance: Option<aidash_domain::subnodes::Allowance>,
+	conducted: bool,
 	/// The Tasks the Home records as outputs of the Run's Remote Grant.
 	outputs: Vec<Uuid>,
 	/// What a remote Run's lists are; `None` is a Home of the receiver's own Tenant.
@@ -458,7 +457,6 @@ fn repository() -> Repository {
 		missing_request: false,
 		unreadable_task: false,
 		remote: false,
-		active: true,
 		replace: true,
 		fault: None,
 		stall: None,
@@ -472,6 +470,7 @@ fn repository() -> Repository {
 		snapshot: None,
 		plugin_tools: None,
 		subnode_allowance: None,
+		conducted: false,
 		outputs: vec![],
 		lists: None,
 	}
@@ -542,16 +541,16 @@ impl AgentToolScope for Scope<'_> {
 			.filter(|(expected, _)| *expected == id)
 			.map(|(_, text)| text.clone()))
 	}
-	async fn subnode_allowance(&mut self) -> Result<Option<aidash_domain::subnodes::Allowance>> {
-		Ok(self.0.subnode_allowance.clone())
-	}
-	fn transaction_active(&self) -> bool {
-		self.0.record("active");
-		self.0.active
-	}
-	async fn suspend(&mut self) -> Result<()> {
-		self.0.record("suspend");
-		self.0.check("suspend")
+	async fn subnode_allowance(
+		&mut self,
+	) -> Result<Option<crate::ports::authorization::tools::MemberAuthority>> {
+		Ok(self.0.subnode_allowance.clone().map(|allowance| {
+			crate::ports::authorization::tools::MemberAuthority {
+				allowance,
+				conducted: self.0.conducted,
+				routed: None,
+			}
+		}))
 	}
 	async fn replace_remote_authority(&mut self) -> Result<bool> {
 		self.0.record("replace");
@@ -724,28 +723,19 @@ async fn disabled_local_tool_flags_precede_acquiring_authority(
 	assert!(repository.calls().is_empty());
 }
 #[rstest]
-#[case::active(true)]
-#[case::suspended(false)]
 #[tokio::test]
 async fn remote_refresh_precedes_even_a_disabled_tool_flag(
 	mut repository: Repository,
 	run: RunMetadata,
 	mut agent: AgentConfig,
-	#[case] active: bool,
 ) {
 	repository.remote = true;
-	repository.active = active;
 	agent.operations.remove("task_create");
 	assert!(matches!(
 		authorize(&repository, &run, &agent, &call("task_create", json!({}))).await,
 		Err(Error::AuthorityRefused(ref refusal)) if refusal.check == RefusalCheck::AgentFlag
 	));
-	let mut expected = vec!["lease", "active"];
-	if active {
-		expected.push("suspend");
-	}
-	expected.extend(["replace", "release"]);
-	assert_eq!(repository.calls(), expected);
+	assert_eq!(repository.calls(), vec!["lease", "replace", "release"]);
 	assert!(repository.decisions().is_empty());
 }
 #[rstest]
@@ -773,15 +763,11 @@ async fn missing_remote_lease_denies_before_tool_authorization(
 		.await,
 		Err(Error::AuthorityRefused(ref refusal)) if refusal.check == RefusalCheck::RemoteAuthority
 	));
-	assert_eq!(
-		repository.calls(),
-		vec!["lease", "active", "suspend", "replace", "release"]
-	);
+	assert_eq!(repository.calls(), vec!["lease", "replace", "release"]);
 	assert!(repository.decisions().is_empty());
 }
 #[rstest]
-#[case::suspend("suspend",vec!["lease","active","suspend","release"])]
-#[case::replace("replace",vec!["lease","active","suspend","replace","release"])]
+#[case::replace("replace", vec!["lease", "replace", "release"])]
 #[tokio::test]
 async fn refresh_failures_release_authority_and_keep_the_adapter_fault(
 	mut repository: Repository,
@@ -826,8 +812,6 @@ async fn remote_tool_evaluation_reacquires_after_releasing_its_refresh_lease(
 		repository.calls(),
 		vec![
 			"lease",
-			"active",
-			"suspend",
 			"replace",
 			"release",
 			"lease",
@@ -2010,10 +1994,7 @@ async fn explicit_remote_thread_actions_refresh_and_keep_current_context(
 	);
 	assert_eq!(decision.0.attributes, repository.context);
 	assert_eq!(decision.1, "thread.read");
-	assert_eq!(
-		repository.calls()[..5],
-		vec!["lease", "active", "suspend", "replace", "release"]
-	);
+	assert_eq!(repository.calls()[..3], vec!["lease", "replace", "release"]);
 }
 #[rstest]
 #[case::thread("thread")]
@@ -2032,9 +2013,7 @@ async fn explicit_remote_actions_cannot_escape_the_admitted_resource(
 	));
 	assert_eq!(
 		repository.calls(),
-		vec![
-			"lease", "active", "suspend", "replace", "release", "lease", "release"
-		]
+		vec!["lease", "replace", "release", "lease", "release"]
 	);
 	assert!(repository.decisions().is_empty());
 }
@@ -2475,6 +2454,56 @@ async fn subnode_tool_allowance_is_enforced_for_advertising_and_calls(
 		.unwrap();
 	assert!(tools.contains_key("coordinate"));
 	assert!(!tools.contains_key("restricted"));
+	repository.conducted = true;
+	let create = aidash_domain::tool::builtin_contract("task_create").unwrap();
+	assert!(matches!(
+		super::authorize(
+			&repository,
+			&run,
+			&agent,
+			&call("task_create", json!({})),
+			&create
+		)
+		.await,
+		Err(Error::AuthorityRefused(_))
+	));
+	super::filter(&repository, &agent, &mut tools, Clone::clone)
+		.await
+		.unwrap();
+	assert!(tools.is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn journal_tools_are_offered_to_a_subnode_member_only_when_not_conducted(
+	mut repository: Repository,
+	agent: AgentConfig,
+) {
+	// #1379: the server inserts the journal tools before this filter, so what a conducted
+	// member is offered matches what `authorize` admits.
+	repository.subnode_allowance = Some(aidash_domain::subnodes::Allowance::default());
+	let journal = || {
+		["journal_query", "journal_search", "journal_read"]
+			.map(|name| {
+				(
+					name.to_owned(),
+					aidash_domain::tool::builtin_contract(name).unwrap(),
+				)
+			})
+			.into_iter()
+			.collect::<BTreeMap<_, _>>()
+	};
+	let mut tools = journal();
+	super::filter(&repository, &agent, &mut tools, Clone::clone)
+		.await
+		.unwrap();
+	assert_eq!(tools.len(), 3);
+	repository.conducted = true;
+	let mut tools = journal();
+	super::filter(&repository, &agent, &mut tools, Clone::clone)
+		.await
+		.unwrap();
+	assert!(tools.is_empty(), "{:?}", tools.keys().collect::<Vec<_>>());
 }
 
 #[rstest]
@@ -2829,4 +2858,125 @@ async fn without_lists_only_reach_never_is_refused(
 			if message == aidash_domain::federation::tool_lists::UNAVAILABLE_TOOL),
 		"{result:?}"
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn conducted_participant_skill_support_requires_bound_skills(
+	mut repository: Repository,
+	run: RunMetadata,
+	mut agent: AgentConfig,
+) {
+	use aidash_domain::registry::Entry;
+	use aidash_domain::registry::bindings::{
+		EXPOSURE_TOOLS, ResolvedBinding, SKILL_ASSET_READ, SKILL_TOOLS,
+	};
+
+	repository.conducted = true;
+	repository.subnode_allowance = Some(aidash_domain::subnodes::Allowance::default());
+	agent.core_capabilities.skills = true;
+	let empty_snapshot = crate::test_support::snapshot("aidash://home", "producer");
+	repository.snapshot = Some(empty_snapshot.clone());
+
+	// Without any bound Skill, plugin Skill, or skill root, skill support tools are refused.
+	for name in SKILL_TOOLS
+		.iter()
+		.chain(EXPOSURE_TOOLS)
+		.copied()
+		.chain([SKILL_ASSET_READ])
+	{
+		assert!(
+			matches!(
+				authorize(&repository, &run, &agent, &call(name, json!({}))).await,
+				Err(Error::AuthorityRefused(_))
+			),
+			"{name} must be refused without bound skills"
+		);
+	}
+
+	// Binding a Skill grants skill_support tools for the conducted Participant.
+	let mut with_skill = empty_snapshot;
+	with_skill.bindings.push(ResolvedBinding {
+		identity: QualifiedRef {
+			registry_deployment: run.home_node.clone(),
+			id: "aidash.skill-creator".into(),
+			version: "1.0.0".into(),
+		},
+		definition: Entry {
+			binding_normalization: None,
+			installation: None,
+			id: "aidash.skill-creator".into(),
+			version: "1.0.0".into(),
+			kind: "skill".into(),
+			name: [("en".into(), "Skill creator".into())].into(),
+			description: [("en".into(), "Skill".into())].into(),
+			capabilities: vec![],
+			tags: vec![],
+			languages: vec![],
+			schema: json!({}),
+			config: json!({"instructions":"Follow steps"}),
+		},
+		digest: "digest".into(),
+		origin: BindingOrigin::Explicit,
+		alias: None,
+		narrow: Narrowing::default(),
+		installation: None,
+		provider_contract_digest: None,
+		provider_implementation: None,
+		excluded_reason: None,
+	});
+	repository.snapshot = Some(with_skill);
+	for name in SKILL_TOOLS
+		.iter()
+		.chain(EXPOSURE_TOOLS)
+		.copied()
+		.chain([SKILL_ASSET_READ])
+	{
+		// A legacy skill read names no skill_id, and an asset read needs the
+		// alias a Discoverable capability would supply.
+		let arguments = match name {
+			"skill_read" => json!({"skill_id": null}),
+			SKILL_ASSET_READ => json!({"alias": "skill-creator"}),
+			_ => json!({}),
+		};
+		authorize(&repository, &run, &agent, &call(name, arguments))
+			.await
+			.unwrap_or_else(|err| panic!("{name} should be permitted via skill_support: {err:?}"));
+	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_named_topology_participant_cannot_discover_or_delegate(
+	mut repository: Repository,
+	run: RunMetadata,
+	agent: AgentConfig,
+) {
+	repository.remote = true;
+	repository.context["named_topology_participant"] = json!(true);
+	let blocked = ["agent_discover", "task_delegate"];
+	let mut tools = blocked
+		.into_iter()
+		.chain(["thread_read"])
+		.map(|name| {
+			(
+				name.to_owned(),
+				aidash_domain::tool::builtin_contract(name).unwrap(),
+			)
+		})
+		.collect();
+	super::filter_remote(&repository, &mut tools, Clone::clone)
+		.await
+		.unwrap();
+	assert_eq!(
+		tools.keys().map(String::as_str).collect::<Vec<_>>(),
+		["thread_read"]
+	);
+	for name in blocked {
+		let result = authorize(&repository, &run, &agent, &call(name, json!({}))).await;
+		assert!(matches!(
+			result,
+			Err(Error::AuthorityRefused(refusal)) if refusal.check == RefusalCheck::Policy
+		));
+	}
 }

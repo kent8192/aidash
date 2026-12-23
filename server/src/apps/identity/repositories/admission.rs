@@ -29,6 +29,7 @@ use uuid::Uuid;
 pub(crate) struct Admission<'a> {
 	pub f: &'a Federation,
 	pub access: &'a mut Access,
+	pub(crate) pending_claim: Option<(Task, Option<crate::store::ClaimFinalization>)>,
 }
 #[async_trait]
 impl ExecutionGrantSession for Admission<'_> {
@@ -408,6 +409,12 @@ impl ExecutionAdmissionSession for Admission<'_> {
 		.await
 		.map_err(Into::into)
 	}
+	async fn latest_executor(&mut self, agent: &EntityRef) -> Result<EntityRef> {
+		let entry =
+			crate::authorization::catalog::resolve(self.access, agent, "agent", "agent.execute")
+				.await?;
+		Ok(EntityRef::from(&entry))
+	}
 	async fn executable_entry(&mut self, agent: &EntityRef) -> Result<Entry> {
 		catalog::entry(self.access, agent, "agent.execute")
 			.await
@@ -434,7 +441,18 @@ impl ExecutionAdmissionSession for Admission<'_> {
 		task_model: Option<&aidash_domain::TaskModel>,
 		entry: &Entry,
 	) -> Result<aidash_domain::registry::bindings::BindingSnapshot> {
-		let caller = self.access.subjects[..self.access.subjects.len().saturating_sub(1)].to_vec();
+		let mut selected = task_model.cloned();
+		if entry.config["model"].is_null()
+			&& let Some(model) = &mut selected
+		{
+			crate::authorization::catalog::pin_task_model(self.access, model).await?;
+		}
+		let task_model = selected.as_ref();
+		let caller = if entry.id == aidash_domain::tool::conductor::ID {
+			self.access.subjects.clone()
+		} else {
+			self.access.subjects[..self.access.subjects.len().saturating_sub(1)].to_vec()
+		};
 		crate::apps::registry::repositories::bindings::check_task_model(
 			&self.f.store,
 			false,
@@ -471,6 +489,15 @@ impl ExecutionAdmissionSession for Admission<'_> {
 		.await
 		.map_err(Into::into)
 	}
+	async fn prepare_external_thread(
+		&mut self,
+		task: &Task,
+		_entry: &Entry,
+	) -> Result<Option<Uuid>> {
+		crate::capabilities::sessions::prepare_external_admission(&self.f.store, self.access, task)
+			.await
+			.map_err(Into::into)
+	}
 	async fn claim(
 		&mut self,
 		task: &Task,
@@ -479,7 +506,7 @@ impl ExecutionAdmissionSession for Admission<'_> {
 		entry: &Entry,
 		snapshot: &aidash_domain::registry::bindings::BindingSnapshot,
 	) -> Result<Task> {
-		let claimed = self
+		let (claimed, finalization) = self
 			.f
 			.store
 			.claim_in(
@@ -499,7 +526,24 @@ impl ExecutionAdmissionSession for Admission<'_> {
 			entry,
 		)
 		.await?;
+		// Defer admit_thread (2740), run_inboxes (3500), and task.claimed (3510)
+		// until admit_thread finishes CoreExecutionScopes (2110).
+		self.pending_claim = Some((claimed.clone(), finalization));
 		Ok(claimed)
+	}
+	async fn claim_external(
+		&mut self,
+		task: &Task,
+		revision: i64,
+		owner: &str,
+		entry: &Entry,
+		seat: &aidash_domain::external_agent::ExternalAgentSnapshot,
+	) -> Result<Task> {
+		self.f
+			.store
+			.claim_external_in(&mut self.access.tx, task, revision, owner, entry, seat)
+			.await
+			.map_err(aidash_application::Error::from)
 	}
 	async fn admit_thread(
 		&mut self,
@@ -517,6 +561,31 @@ impl ExecutionAdmissionSession for Admission<'_> {
 			thread,
 			config,
 			agent,
+		)
+		.await?;
+		if let Some((claimed, finalization)) = self.pending_claim.take() {
+			self.f
+				.store
+				.finish_claim_in(&mut self.access.tx, &claimed, finalization)
+				.await
+				.map_err(aidash_application::Error::from)?;
+		}
+		Ok(())
+	}
+	async fn admit_external_thread(
+		&mut self,
+		task: &Task,
+		run: Uuid,
+		thread: Option<Uuid>,
+		entry: &Entry,
+	) -> Result<()> {
+		crate::capabilities::sessions::admit_external(
+			&self.f.store,
+			self.access,
+			task,
+			run,
+			thread,
+			&entry.id,
 		)
 		.await
 		.map_err(Into::into)
@@ -542,30 +611,41 @@ pub(crate) async fn persist_grant_in(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	grant: &ExecutionGrant,
 ) -> NativeResult<()> {
-	use reinhardt::{db::orm::execution::convert_values, query::LockType};
-	for (table, key, id) in [
-		("task_executions", "id", grant.run_id),
-		("authorization_threads", "thread_id", grant.thread_id),
-		("tasks", "id", grant.task_id),
+	use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+	use reinhardt::db::orm::execution::convert_values;
+	// Acquire in strict ADR 0256 order: AuthorizationThreads (1570) -> Tasks (1690) -> TaskExecutions (1720).
+	for (resource, key, id) in [
+		(
+			LockResource::AuthorizationThreads,
+			"thread_id",
+			grant.thread_id,
+		),
+		(LockResource::Tasks, "id", grant.task_id),
+		(LockResource::TaskExecutions, "id", grant.run_id),
 	] {
 		let mut query = Query::select();
 		query
 			.column(Alias::new(key))
-			.from(Alias::new(table))
+			.from(Alias::new(resource.name()))
 			.and_where(Expr::col(key).eq(Expr::value(id)))
-			.and_where(Expr::col("tenant").eq(Expr::value(&grant.tenant)))
-			.lock(LockType::KeyShare);
-		if table == "task_executions" || table == "tasks" {
+			.and_where(Expr::col("tenant").eq(Expr::value(&grant.tenant)));
+		if matches!(resource, LockResource::TaskExecutions | LockResource::Tasks) {
 			query.and_where(Expr::col("thread_id").eq(Expr::value(grant.thread_id)));
 		}
-		if table == "task_executions" {
+		if matches!(resource, LockResource::TaskExecutions) {
 			query.and_where(Expr::col("task_id").eq(Expr::value(grant.task_id)));
 		}
-		let (sql, values) = query.build(PostgresQueryBuilder);
-		if tx
-			.fetch_optional(&sql, convert_values(values))
-			.await?
-			.is_none()
+		if lock_order::query_optional(
+			tx,
+			resource,
+			vec![LockKey::Uuid(id)],
+			LockMode::KeyShare,
+			None,
+			query,
+			None,
+		)
+		.await?
+		.is_none()
 		{
 			return Err(crate::Error::Forbidden);
 		}

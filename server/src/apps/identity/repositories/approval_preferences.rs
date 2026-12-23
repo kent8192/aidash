@@ -37,21 +37,17 @@ pub(crate) async fn lock_owner(
 	tenant: &str,
 	subject: &str,
 ) -> crate::Result<()> {
-	let (sql, values) = Query::select()
-		.expr(SimpleExpr::FunctionCall(
-			"pg_advisory_xact_lock".into_iden(),
-			vec![SimpleExpr::FunctionCall(
-				"hashtextextended".into_iden(),
-				vec![
-					// A JSON pair names one owner unambiguously.
-					Expr::value(json!([tenant, subject]).to_string()).into(),
-					Expr::value(OWNER_LOCK).into(),
-				],
-			)],
-		))
-		.build(PostgresQueryBuilder);
-	tx.execute(&sql, convert_values(values)).await?;
-	Ok(())
+	let key = json!([tenant, subject]).to_string();
+	crate::database::lock_order::advisory_xact(
+		tx,
+		crate::database::lock_order::LockResource::AdvisoryApprovalPreference,
+		crate::database::lock_order::LockKey::Text(key.clone()),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![Expr::value(key).into(), Expr::value(OWNER_LOCK).into()],
+		)],
+	)
+	.await
 }
 
 /// Reads a snake case enum stored as text.
@@ -349,7 +345,7 @@ pub(crate) async fn configurator_thread(
 	thread: Uuid,
 ) -> crate::Result<bool> {
 	use aidash_application::registry::system::configurator::{ID, VERSION};
-	let (sql, values) = Query::select()
+	let direct = Query::select()
 		.expr(Expr::value(1))
 		.from(Alias::new("conversations"))
 		.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
@@ -357,6 +353,32 @@ pub(crate) async fn configurator_thread(
 		.and_where(Expr::col("created_by").eq(subject))
 		.and_where(Expr::col("target_kind").eq("agent"))
 		.and_where(Expr::col("target").eq(format!("{ID}@{VERSION}")))
+		.to_owned();
+	let fixed = Query::select()
+		.expr(Expr::value(1))
+		.from(Alias::new("subnodes"))
+		.inner_join(
+			Alias::new("authorization_execution"),
+			Expr::col(("subnodes", "creator_run_id")).equals(("authorization_execution", "run_id")),
+		)
+		.inner_join(
+			Alias::new("threads"),
+			Expr::col(("authorization_execution", "thread_id")).equals(("threads", "id")),
+		)
+		.and_where(Expr::col(("subnodes", "thread_id")).eq(Expr::value(thread)))
+		.and_where(Expr::col(("subnodes", "leader_agent_id")).eq(ID))
+		.and_where(Expr::col(("subnodes", "leader_agent_version")).eq(VERSION))
+		.and_where(Expr::col(("threads", "tenant")).eq(tenant))
+		.and_where(Expr::col(("threads", "created_by")).eq(subject))
+		.and_where(
+			Expr::col(("threads", "playbooks")).eq(Expr::value(serde_json::json!(
+				crate::authorization::execution::conductor::FIXED_CONFIGURATOR
+			))),
+		)
+		.to_owned();
+	let (sql, values) = Query::select()
+		.expr(Expr::value(1))
+		.and_where(Expr::exists(direct).or(Expr::exists(fixed)))
 		.limit(1)
 		.build(PostgresQueryBuilder);
 	Ok(tx

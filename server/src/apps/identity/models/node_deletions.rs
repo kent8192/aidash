@@ -2,6 +2,7 @@
 //! deletion: a restore closes the row, and a later deletion opens another.
 
 use chrono::{DateTime, Utc};
+use reinhardt::db::associations::ForeignKeyField;
 use reinhardt::model;
 use serde::{Deserialize, Serialize};
 
@@ -21,16 +22,28 @@ pub struct NodeDeletion {
 	pub deleted_by_kind: String,
 	/// The deleting External Identity; absent for the Deployment Administrator
 	/// bearer token.
-	#[field(null = true)]
-	pub deleted_by_identity: Option<uuid::Uuid>,
+	#[rel(
+		foreign_key,
+		db_column = "deleted_by_identity",
+		db_constraint = "node_deletions_deleted_by_identity_fkey",
+		db_index = false,
+		null = true
+	)]
+	pub deleted_by_identity: ForeignKeyField<crate::apps::identity::models::DashboardIdentity>,
 	#[field]
 	pub purge_after: DateTime<Utc>,
 	#[field(null = true)]
 	pub restored_at: Option<DateTime<Utc>>,
 	#[field(field_type = "text", null = true)]
 	pub restored_by_kind: Option<String>,
-	#[field(null = true)]
-	pub restored_by_identity: Option<uuid::Uuid>,
+	#[rel(
+		foreign_key,
+		db_column = "restored_by_identity",
+		db_constraint = "node_deletions_restored_by_identity_fkey",
+		db_index = false,
+		null = true
+	)]
+	pub restored_by_identity: ForeignKeyField<crate::apps::identity::models::DashboardIdentity>,
 	#[field(null = true)]
 	pub purged_at: Option<DateTime<Utc>>,
 	/// The purge step that runs next, or keeps failing; absent before the first

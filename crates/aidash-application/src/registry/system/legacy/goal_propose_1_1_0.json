@@ -1,0 +1,40 @@
+{
+  "name": "goal_propose",
+  "description": "Propose the completion conditions for this Root Task. Use null or omit saved_topology unless selecting an exact result from topology_search.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "goal": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 4000
+      },
+      "saved_topology": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+              },
+              "version": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^[0-9]+[.][0-9]+[.][0-9]+"
+              }
+            },
+            "required": ["id", "version"],
+            "additionalProperties": false
+          },
+          {
+            "type": "null"
+          }
+        ]
+      }
+    },
+    "required": ["goal"],
+    "additionalProperties": false
+  }
+}

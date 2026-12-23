@@ -18,13 +18,12 @@ pub const WINDOW_READ_CAP_BYTES: usize = 1 << 20;
 pub const WINDOW_READ_SHARE: usize = 8;
 
 /// The most bytes one `file_read` call or one search page returns, and its
-/// default: the model's window / 8 in tokens, converted to bytes with the
-/// harness's own estimator, between [`WINDOW_READ_FLOOR_BYTES`] and
+/// default is one byte per eight units of the registered window, between [`WINDOW_READ_FLOOR_BYTES`] and
 /// [`WINDOW_READ_CAP_BYTES`]. Without a known window (a call outside a Run)
 /// it is the floor.
 pub fn window_read_bytes(context_window: Option<usize>) -> usize {
 	context_window
-		.map(|tokens| crate::context::bytes_within_tokens(tokens / WINDOW_READ_SHARE))
+		.map(|window| window / WINDOW_READ_SHARE)
 		.unwrap_or(WINDOW_READ_FLOOR_BYTES)
 		.clamp(WINDOW_READ_FLOOR_BYTES, WINDOW_READ_CAP_BYTES)
 }
@@ -111,6 +110,9 @@ pub struct ScratchRead {
 	/// name rather than as an unknown field.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub page: Option<u32>,
+	/// Read another Task's Task Layer: its Card number or Task id (#1384).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub task: Option<String>,
 }
 /// A `file_search` of the Run's Scratch Space (#745). `path` narrows it to a
 /// directory or file and `glob` to matching paths.
@@ -126,6 +128,9 @@ pub struct ScratchSearch {
 	#[serde(default)]
 	pub cursor: Option<String>,
 	pub limit: Option<usize>,
+	/// Search another Task's Task Layer: its Card number or Task id (#1384).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub task: Option<String>,
 }
 /// Register Scratch Space files in the Working Area (#745). Each of `paths` is
 /// a file or a directory; `include` beats `exclude`, which beats the rules of

@@ -27,9 +27,7 @@ use aidash_domain::identity::tenant_administration::{
 use http::{HeaderMap, Method};
 use reinhardt::db::orm::{AtomicTransaction, Model};
 use reinhardt::injectable;
-use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
-};
+use reinhardt::query::{Alias, Expr, ExprTrait, Query};
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -47,21 +45,16 @@ pub async fn provide(#[inject] runtime: Federation) -> Invitations {
 
 /// Who administers a Tenant's Invitations.
 enum Issuer {
-	DeploymentAdministrator(Option<BrowserOrigin>),
+	DeploymentAdministrator(BrowserOrigin),
 	TenantAdministrator(Arc<TenantAdministrator>),
 }
 
 impl Issuer {
 	fn actor(&self) -> AdministrationActor {
 		match self {
-			Self::DeploymentAdministrator(None) => {
-				AdministrationActor::DeploymentAdministratorBearer
-			}
-			Self::DeploymentAdministrator(Some(origin)) => {
-				AdministrationActor::DeploymentAdministrator {
-					identity: origin.identity_id,
-				}
-			}
+			Self::DeploymentAdministrator(origin) => AdministrationActor::DeploymentAdministrator {
+				identity: origin.identity_id,
+			},
 			Self::TenantAdministrator(administrator) => {
 				AdministrationActor::TenantAdministrator(administrator.clone())
 			}
@@ -82,9 +75,7 @@ impl Issuer {
 					return Err(Error::NotFound("tenant".into()));
 				}
 				let snapshot = AuthorizationBundle::lock_snapshot(tx, tenant, false).await?;
-				if action == INVITATION_CREATE
-					&& let Some(origin) = origin
-				{
+				if matches!(action, INVITATION_CREATE | INVITATION_REVOKE) {
 					origin.require_deployment_administrator(tx, true).await?;
 				}
 				Ok(snapshot)
@@ -116,7 +107,10 @@ impl Invitations {
 	) -> Result<Issuer> {
 		aidash_domain::policy::identifier(tenant)?;
 		match (actor, origin) {
-			(Actor::DeploymentAdministrator, origin) => Ok(Issuer::DeploymentAdministrator(origin)),
+			(Actor::DeploymentAdministrator, Some(origin)) => {
+				Ok(Issuer::DeploymentAdministrator(origin))
+			}
+			(Actor::DeploymentAdministrator, None) => Err(Error::Forbidden),
 			(Actor::Subject(identity), origin) => {
 				let (identity_id, mapping) =
 					super::configurator::mapping(&identity, origin.as_ref())?;
@@ -139,8 +133,10 @@ impl Invitations {
 
 	/// Audits a Tenant Administrator's denial after its transaction rolled back.
 	async fn finish<T>(&self, issuer: &Issuer, result: Result<T>) -> Result<T> {
-		if let (Issuer::TenantAdministrator(administrator), Err(Error::Forbidden)) =
-			(issuer, &result)
+		if let (
+			Issuer::TenantAdministrator(administrator),
+			Err(Error::Forbidden | Error::ForbiddenBecause(_)),
+		) = (issuer, &result)
 		{
 			administrator
 				.record_denial(&self.runtime.store.pool)
@@ -200,12 +196,6 @@ impl Invitations {
 					lifetime,
 					&issuer.actor(),
 					join_directly,
-					match &issuer {
-						Issuer::DeploymentAdministrator(None) if join_directly => {
-							Some(self.runtime.config.api_token.as_str())
-						}
-						_ => None,
-					},
 				)
 				.await
 			})
@@ -333,7 +323,6 @@ impl Invitations {
 		&self,
 		tx: &mut AtomicTransaction,
 		invitation: &TenantInvitation,
-		secret: &str,
 		exclusive: bool,
 		decision: &JoinDecision<'_>,
 	) -> Result<Option<(AdministrationActor, crate::authorization::Snapshot)>> {
@@ -342,52 +331,38 @@ impl Invitations {
 			return Ok(None);
 		}
 		if invitation.issued_by_kind == "deployment_administrator" {
+			let Some(identity) = invitation.issued_by_identity else {
+				return Ok(None);
+			};
 			// A revoked grant cannot approve and need not contend for a policy
 			// change lock. A positive read is checked again under the grant lock.
-			if let Some(identity) = invitation.issued_by_identity
-				&& !DashboardDeploymentAdministratorGrant::enabled_for_identity(tx, identity)
-					.await?
-			{
-				return Ok(None);
-			}
-			if invitation.issued_by_identity.is_none()
-				&& invitation
-					.issued_by_token_hash
-					.as_deref()
-					.is_none_or(|tag| {
-						!invitations::bearer_matches(secret, &self.runtime.config.api_token, tag)
-					}) {
+			if !DashboardDeploymentAdministratorGrant::enabled_for_identity(tx, identity).await? {
 				return Ok(None);
 			}
 			let snapshot = AuthorizationBundle::lock_snapshot(tx, tenant, true).await?;
-			let actor = match invitation.issued_by_identity {
-				None => AdministrationActor::DeploymentAdministratorBearer,
-				Some(identity) => {
-					let Some((issuer, last_valid_at, disabled_at)) =
-						lock_deployment_grant(tx, identity).await?
-					else {
-						return Ok(None);
-					};
-					let policy = self.runtime.config.dashboard_policy();
-					if policy
-						.as_ref()
-						.is_none_or(|p| p.require_identity(&issuer).is_err())
-						|| crate::authorization::identity::validate_local_status(
-							policy.as_ref(),
-							Some((issuer, last_valid_at, disabled_at)),
-						)
-						.is_err()
-					{
-						return Ok(None);
-					}
-					if let Some(authority) = policy.as_ref().and_then(|p| p.authority.as_ref())
-						&& authority.validate_origin(identity).await.is_err()
-					{
-						return Ok(None);
-					}
-					AdministrationActor::DeploymentAdministrator { identity }
-				}
+			let Some((issuer, last_valid_at, disabled_at)) =
+				lock_deployment_grant(tx, identity).await?
+			else {
+				return Ok(None);
 			};
+			let policy = self.runtime.config.dashboard_policy();
+			if policy
+				.as_ref()
+				.is_none_or(|p| p.require_identity(&issuer).is_err())
+				|| crate::authorization::identity::validate_local_status(
+					policy.as_ref(),
+					Some((issuer, last_valid_at, disabled_at)),
+				)
+				.is_err()
+			{
+				return Ok(None);
+			}
+			if let Some(authority) = policy.as_ref().and_then(|p| p.authority.as_ref())
+				&& authority.validate_origin(identity).await.is_err()
+			{
+				return Ok(None);
+			}
+			let actor = AdministrationActor::DeploymentAdministrator { identity };
 			return Ok(Some((actor, snapshot)));
 		}
 		if invitation.issued_by_kind != "tenant_administrator" {
@@ -423,7 +398,9 @@ impl Invitations {
 				self.runtime.config.dashboard_policy(),
 			) {
 				Ok(administrator) => Arc::new(administrator),
-				Err(Error::Forbidden | Error::Unauthorized) => continue,
+				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized) => {
+					continue;
+				}
 				Err(error) => return Err(error),
 			};
 			let snapshot = match administrator
@@ -433,6 +410,7 @@ impl Invitations {
 				Ok(snapshot) => snapshot,
 				Err(
 					Error::Forbidden
+					| Error::ForbiddenBecause(_)
 					| Error::Unauthorized
 					| Error::CredentialForbidden(_)
 					| Error::AccountSuspended { .. },
@@ -564,7 +542,7 @@ impl Invitations {
 				let preview = invitations::usable(tx, &input.tenant, &input.secret, false)
 					.await?
 					.ok_or_else(invalid_link)?;
-				let identity = holder.session.identity_id;
+				let identity = holder.identity_id;
 				let registration_id = Uuid::new_v4();
 				let groups = invitations::proposed(&preview);
 				// Reuse the one previously mapped subject, just as manual Rejoin
@@ -611,7 +589,7 @@ impl Invitations {
 				let invitation = invitations::usable(tx, &input.tenant, &input.secret, true)
 					.await?
 					.ok_or_else(invalid_link)?;
-				invitations::redeem(tx, invitation, &holder.session, registration_id).await
+				invitations::redeem(tx, invitation, holder.session()?, registration_id).await
 			})
 			.await?;
 		Ok(registration.contract())
@@ -633,7 +611,7 @@ impl Invitations {
 		subject: String,
 		groups: BTreeSet<String>,
 	) -> Result<Option<DashboardRegistrationRequest>> {
-		let identity = holder.session.identity_id;
+		let identity = holder.identity_id;
 		let decision = JoinDecision {
 			registration: registration_id,
 			identity,
@@ -641,7 +619,7 @@ impl Invitations {
 			groups: &groups,
 		};
 		let Some((actor, snapshot)) = self
-			.invitation_approver(tx, preview, &input.secret, exclusive, &decision)
+			.invitation_approver(tx, preview, exclusive, &decision)
 			.await?
 		else {
 			return Ok(None);
@@ -650,7 +628,7 @@ impl Invitations {
 			.await?
 			.ok_or_else(invalid_link)?;
 		let registration =
-			invitations::redeem(tx, invitation, &holder.session, registration_id).await?;
+			invitations::redeem(tx, invitation, holder.session()?, registration_id).await?;
 		// A direct join is bound by the current Assignable Groups for every
 		// issuer, including Deployment Administrators.
 		let assignable =
@@ -707,6 +685,7 @@ fn approval_refusal(error: &Error) -> bool {
 			| Error::NotFound(_)
 			| Error::Unauthorized
 			| Error::Forbidden
+			| Error::ForbiddenBecause(_)
 			| Error::Unprocessable(_)
 			| Error::Refused(_)
 			| Error::TenantDeleted
@@ -728,27 +707,33 @@ async fn lock_deployment_grant(
 		Option<chrono::DateTime<chrono::Utc>>,
 	)>,
 > {
-	let sql = Query::select()
-		.columns(["issuer", "last_valid_at", "disabled_at"].map(Alias::new))
-		.from(Alias::new("dashboard_identities"))
-		.and_where(Expr::col(Alias::new("id")).eq(Expr::cust("$1")))
-		.lock(LockType::Share)
-		.to_string(PostgresQueryBuilder);
-	let person = crate::database::native::query_as(&sql)
-		.columns(&["issuer", "last_valid_at", "disabled_at"])
-		.bind(identity)
-		.fetch_optional(&mut *tx)
-		.await?;
-	let sql = Query::select()
-		.column(Alias::new("enabled"))
-		.from(Alias::new("dashboard_deployment_administrator_grants"))
-		.and_where(Expr::col(Alias::new("identity_id")).eq(Expr::cust("$1")))
-		.lock(LockType::Share)
-		.to_string(PostgresQueryBuilder);
-	let enabled: Option<bool> = crate::database::native::query_scalar(&sql)
-		.bind(identity)
-		.scalar_optional(tx)
-		.await?;
+	let person = crate::database::lock_order::queries::query_optional_columns(
+		tx,
+		crate::database::lock_order::LockResource::DashboardIdentities,
+		vec![crate::database::lock_order::LockKey::Uuid(identity)],
+		crate::database::lock_order::LockMode::Share,
+		None,
+		Query::select()
+			.columns(["issuer", "last_valid_at", "disabled_at"].map(Alias::new))
+			.from(Alias::new("dashboard_identities"))
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(identity)))
+			.to_owned(),
+		&["issuer", "last_valid_at", "disabled_at"],
+	)
+	.await?;
+	let enabled: Option<bool> = crate::database::lock_order::scalar_optional(
+		tx,
+		crate::database::lock_order::LockResource::DashboardDeploymentAdministratorGrants,
+		vec![crate::database::lock_order::LockKey::Uuid(identity)],
+		crate::database::lock_order::LockMode::Share,
+		None,
+		Query::select()
+			.column(Alias::new("enabled"))
+			.from(Alias::new("dashboard_deployment_administrator_grants"))
+			.and_where(Expr::col(Alias::new("identity_id")).eq(Expr::value(identity)))
+			.to_owned(),
+	)
+	.await?;
 	Ok(if enabled == Some(true) { person } else { None })
 }
 

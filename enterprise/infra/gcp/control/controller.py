@@ -1538,6 +1538,10 @@ def reconcile_locked(config, store, terraform, managed):
                     if identity in managed:
                         managed[identity].update(published=False, address=None)
                         try:
+                            kube.delete_bootstrap_issuer(terraform.cluster(), identity)
+                        except Exception:
+                            pass
+                        try:
                             kube.gate(terraform.cluster(), identity)
                         except Exception:
                             pass

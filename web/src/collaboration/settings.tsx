@@ -59,7 +59,6 @@ import { registryDeployment } from "../node-selection";
 import {
   useTenantActions,
   useConfiguratorAccess,
-  TENANT_CONFIGURATOR,
 } from "../tenant-administration";
 import { SubnodeLimits } from "../subnode-limits";
 import { WorkbenchTestSettings } from "../workbench-test-settings";
@@ -555,9 +554,6 @@ export function Configuration({
 }) {
   const { t, locale } = useI18n();
   const { can } = useTenantActions(data.access);
-  const configurator = data.registry.find(
-    (entry) => entry.id === TENANT_CONFIGURATOR,
-  );
   const admin = useConfiguratorAccess(data.access);
   const nodeSelection = useNodes();
   const selectedNode = nodeSelection.selected;
@@ -722,6 +718,7 @@ export function Configuration({
                 data={data}
                 key={`${data.node.id}:${data.access.tenant}:${data.access.subject}`}
                 scope={{ kind: "mine" }}
+                initialDuty={link.get("duty")}
                 administrator={can("duty.administer")}
               />
             ) : (
@@ -747,9 +744,9 @@ export function Configuration({
             ))}
           {section === "node" && (
             <>
-              {admin && configurator && (
+              {admin && (
                 <Button
-                  onClick={() => open({ kind: "goal", entity: configurator })}
+                  onClick={() => open({ kind: "goal", configurator: true })}
                 >
                   {locale === "ja-JP"
                     ? "エージェントに設定を頼む"

@@ -11,6 +11,26 @@ use aidash_domain::{
 };
 
 pub async fn activate(
+	outside: &mut crate::OutsideTx,
+	repository: &dyn GenerationProvisioning,
+	requested: &Request,
+	validation: &DefinitionValidation,
+) -> Result<()> {
+	for attempt in 1..=crate::subnode_journal::MAX_ATTEMPTS {
+		let result = activate_once(outside, repository, requested, validation).await;
+		if attempt == crate::subnode_journal::MAX_ATTEMPTS
+			|| !result
+				.as_ref()
+				.is_err_and(crate::subnode_journal::is_conflict)
+		{
+			return result;
+		}
+	}
+	unreachable!()
+}
+
+async fn activate_once(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn GenerationProvisioning,
 	requested: &Request,
 	validation: &DefinitionValidation,
@@ -19,19 +39,30 @@ pub async fn activate(
 	// under the exclusive lock; a shared lease checks them first. A real refusal
 	// is the admission denial it always was; a Node that did not answer leaves
 	// the job queued (#751).
-	if !repository.visible_shared(requested).await? {
+	if !repository.visible_shared(outside, requested).await? {
 		return Err(Error::Conflict("generated agent admission denied".into()));
 	}
-	let mut scope = repository.begin_activation(requested).await?;
-	let result = activate_in(scope.as_mut(), requested, validation).await;
-	// A rejected admission must roll back its proposed policy revision. A denial
-	// referencing that uncommitted revision cannot be retained independently;
-	// reconciliation records the durable failure through a separate transaction.
-	let result = result.map_err(|error| match error {
-		Error::Forbidden => Error::Conflict("generated agent admission denied".into()),
-		error => error,
-	});
-	scope.finish(result).await
+	repository
+		.with_activation(
+			outside,
+			requested,
+			Box::new(move |scope, _| {
+				Box::pin(async move {
+					// A rejected admission must roll back its proposed policy revision. A denial
+					// referencing that uncommitted revision cannot be retained independently;
+					// reconciliation records the durable failure through a separate transaction.
+					activate_in(scope, requested, validation)
+						.await
+						.map_err(|error| match error {
+							Error::Forbidden | Error::ForbiddenBecause(_) => {
+								Error::Conflict("generated agent admission denied".into())
+							}
+							error => error,
+						})
+				})
+			}),
+		)
+		.await
 }
 
 pub async fn activate_in(
@@ -100,6 +131,27 @@ pub async fn activate_in(
 }
 
 pub async fn terminal(
+	outside: &mut crate::OutsideTx,
+	repository: &dyn GenerationProvisioning,
+	requested: &Request,
+	status: &str,
+	reason: &str,
+) -> Result<()> {
+	for attempt in 1..=crate::subnode_journal::MAX_ATTEMPTS {
+		let result = terminal_once(outside, repository, requested, status, reason).await;
+		if attempt == crate::subnode_journal::MAX_ATTEMPTS
+			|| !result
+				.as_ref()
+				.is_err_and(crate::subnode_journal::is_conflict)
+		{
+			return result;
+		}
+	}
+	unreachable!()
+}
+
+async fn terminal_once(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn GenerationProvisioning,
 	requested: &Request,
 	status: &str,
@@ -114,62 +166,63 @@ pub async fn terminal(
 	{
 		return Ok(());
 	}
-	let mut scope = repository.begin_terminal(requested).await?;
-	let result = async {
-		let job = scope.load(&requested.tenant, requested.id).await?;
-		if matches!(
-			job.status.as_str(),
-			"PENDING_APPROVAL" | "QUEUED" | "ACTIVE"
-		) {
-			// A reconciler may have completed this Run while waiting for the lock.
-			let phase = scope.run_phase(&job).await?;
-			let terminal = match phase.as_deref() {
-				Some("COMPLETED") => Some("COMPLETED"),
-				Some("FAILED") => Some("FAILED"),
-				Some("CANCELLED") => Some("STOPPED"),
-				_ => None,
-			};
-			// A generated agent outlives the Run it was generated for while
-			// another chain of the same root person uses it, a Duty included;
-			// its lifetime, when one is set, still ends it (#1012 decision 49).
-			if terminal.is_some()
-				&& status != "EXPIRED"
-				&& job.status == "ACTIVE"
-				&& scope.in_use(&job).await?
-			{
-				return Ok(());
-			}
-			let (status, reason) = if let Some(status) = terminal {
-				(status, "run reached terminal state")
-			} else {
-				(status, reason)
-			};
-			scope
-				.transition(&job, status, "generation-service", reason)
-				.await?;
-		}
-		Ok(())
-	}
-	.await;
-	scope.finish(result).await
+	repository
+		.with_terminal(
+			outside,
+			requested,
+			Box::new(move |scope, _| {
+				Box::pin(async move {
+					let job = scope.load(&requested.tenant, requested.id).await?;
+					if matches!(
+						job.status.as_str(),
+						"PENDING_APPROVAL" | "QUEUED" | "ACTIVE"
+					) {
+						// A reconciler may have completed this Run while waiting for the lock.
+						let phase = scope.run_phase(&job).await?;
+						let terminal = match phase.as_deref() {
+							Some("COMPLETED") => Some("COMPLETED"),
+							Some("FAILED") => Some("FAILED"),
+							Some("CANCELLED") => Some("STOPPED"),
+							_ => None,
+						};
+						// A generated agent outlives the Run it was generated for while
+						// another chain of the same root person uses it, a Duty included;
+						// its lifetime, when one is set, still ends it (#1012 decision 49).
+						if terminal.is_some()
+							&& status != "EXPIRED"
+							&& job.status == "ACTIVE"
+							&& scope.in_use(&job).await?
+						{
+							return Ok(());
+						}
+						let (status, reason) = if let Some(status) = terminal {
+							(status, "run reached terminal state")
+						} else {
+							(status, reason)
+						};
+						scope
+							.transition(&job, status, "generation-service", reason)
+							.await?;
+					}
+					Ok(())
+				})
+			}),
+		)
+		.await
 }
 
 /// Recover a bounded batch while preserving remote-before-local and lock order.
-pub async fn reconcile(
-	repository: &dyn GenerationProvisioning,
-	validation: &DefinitionValidation,
-) -> Result<usize> {
-	let jobs = reconcile_jobs(repository, validation).await;
-	let retirements = repository.reconcile_retirements().await;
-	jobs.and_then(|count| retirements.map(|()| count))
-}
-
-async fn reconcile_jobs(
-	repository: &dyn GenerationProvisioning,
-	validation: &DefinitionValidation,
-) -> Result<usize> {
+pub async fn reconcile_remote(repository: &dyn GenerationProvisioning) -> Result<()> {
 	next_pass_if_busy(repository.dispatch_remote().await)?;
 	next_pass_if_busy(repository.reconcile_foreign().await)?;
+	Ok(())
+}
+
+pub async fn reconcile_local(
+	outside: &mut crate::OutsideTx,
+	repository: &dyn GenerationProvisioning,
+	validation: &DefinitionValidation,
+) -> Result<usize> {
 	let mut visibility = repository.begin_read().await?;
 	let jobs = visibility.jobs().await?;
 	let count = jobs.len();
@@ -179,9 +232,16 @@ async fn reconcile_jobs(
 		drop(visibility);
 		visibility = repository.begin_read().await?;
 		let result = if job.expires_at <= repository.now() {
-			terminal(repository, &job, "EXPIRED", "generation lifetime elapsed").await
+			terminal(
+				outside,
+				repository,
+				&job,
+				"EXPIRED",
+				"generation lifetime elapsed",
+			)
+			.await
 		} else if job.status == "QUEUED" {
-			match activate(repository, &job, validation).await {
+			match activate(outside, repository, &job, validation).await {
 				Err(Error::NodeUnreachable { node, .. }) => {
 					// Nothing was refused: the job stays queued for the next tick,
 					// and the others in this one still run.
@@ -189,13 +249,34 @@ async fn reconcile_jobs(
 					Ok(())
 				}
 				Err(error) if admission_rejected(&error) => {
-					terminal(repository, &job, "FAILED", &error.to_string()).await
+					terminal(outside, repository, &job, "FAILED", &error.to_string()).await
 				}
 				result => result,
 			}
+		} else if job.status == "PENDING_APPROVAL" {
+			// No Run exists before approval, so only its ended Task selects a
+			// pending request: the request is withdrawn (#1408).
+			terminal(
+				outside,
+				repository,
+				&job,
+				"STOPPED",
+				"its Task ended before approval",
+			)
+			.await
 		} else {
-			terminal(repository, &job, "FAILED", "run reached terminal state").await
+			terminal(
+				outside,
+				repository,
+				&job,
+				"FAILED",
+				"run reached terminal state",
+			)
+			.await
 		};
+		if !outside.is_usable() {
+			return result.map(|()| count);
+		}
 		next_pass_if_busy(result)?;
 	}
 	if count > 0 {
@@ -224,6 +305,7 @@ fn admission_rejected(error: &Error) -> bool {
 		error,
 		Error::Unauthorized
 			| Error::Forbidden
+			| Error::ForbiddenBecause(_)
 			| Error::Invalid(_)
 			| Error::Conflict(_)
 			| Error::Domain(aidash_domain::Error::Invalid(_) | aidash_domain::Error::Conflict(_))

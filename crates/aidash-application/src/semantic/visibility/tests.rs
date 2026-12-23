@@ -29,6 +29,9 @@ fn entry() -> Entry {
 #[fixture]
 fn message() -> Message {
 	Message {
+		causing_event: None,
+		dedup_key: None,
+		trace_id: None,
 		id: Uuid::from_u128(8),
 		thread_id: Uuid::from_u128(2),
 		sender: "stored-sender".into(),

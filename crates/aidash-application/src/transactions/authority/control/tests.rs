@@ -6,6 +6,7 @@ use aidash_domain::{
 	transactions::{Isolation, Mutation, Participant, authority::SourceAdmission},
 };
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
 use rstest::{fixture, rstest};
 use serde_json::Value;
 use std::sync::{
@@ -149,7 +150,7 @@ impl Repository {
 			return Err(Error::Forbidden);
 		}
 		if state.failure.as_ref() == Some(&event) {
-			return Err(Error::External(event));
+			return Err(Error::Internal(event));
 		}
 		Ok(())
 	}
@@ -163,6 +164,9 @@ impl Repository {
 			subjects: self.state.lock().unwrap().subjects.clone(),
 			binding: None,
 			attempt: None,
+			status: None,
+			abort: false,
+			entered_submission: false,
 			finished: false,
 		}
 	}
@@ -174,37 +178,65 @@ struct Control {
 	subjects: Vec<String>,
 	binding: Option<Binding>,
 	attempt: Option<(Uuid, String)>,
+	status: Option<Status>,
+	abort: bool,
+	entered_submission: bool,
 	finished: bool,
 }
 impl Drop for Control {
 	fn drop(&mut self) {
 		if !self.finished {
-			self.repository
-				.state
-				.lock()
-				.unwrap()
-				.log
-				.push("drop:control".into());
+			self.repository.state.lock().unwrap().log.push(
+				if self.entered_submission {
+					"drop:submission"
+				} else {
+					"drop:control"
+				}
+				.into(),
+			);
 		}
 	}
 }
-struct Submission {
-	repository: Repository,
-	status: Option<Status>,
-	binding: Option<Binding>,
-	abort: bool,
-	finished: bool,
-}
-impl Drop for Submission {
-	fn drop(&mut self) {
-		if !self.finished {
-			self.repository
-				.state
-				.lock()
-				.unwrap()
-				.log
-				.push("drop:submission".into());
+impl Control {
+	fn settle(mut self, result: Result<()>) -> Result<()> {
+		self.finished = true;
+		if self.entered_submission {
+			self.repository.event(if result.is_ok() {
+				"commit:submission"
+			} else {
+				"rollback:submission"
+			})?;
+			if result.is_ok() {
+				let mut state = self.repository.state.lock().unwrap();
+				if let Some(status) = self.status.take() {
+					state.status = Some(status);
+				}
+				if let Some(binding) = self.binding.take() {
+					state.binding = Some(binding);
+				}
+				if self.abort {
+					state.status.as_mut().unwrap().decision = Some("ABORT".into());
+				}
+			}
+			return result;
 		}
+		self.repository.event(if result.is_ok() {
+			"commit:control"
+		} else if matches!(&result, Err(Error::Forbidden)) {
+			"rollback:denied"
+		} else {
+			"rollback:control"
+		})?;
+		if result.is_ok() {
+			let mut state = self.repository.state.lock().unwrap();
+			if let Some(binding) = self.binding.take() {
+				state.binding = Some(binding);
+			}
+			if let Some(attempt) = self.attempt.take() {
+				state.attempts.push(attempt);
+			}
+		}
+		result
 	}
 }
 
@@ -340,41 +372,15 @@ impl ControlScope for Control {
 		self.repository.event("pending-attempt")?;
 		Ok(self.repository.state.lock().unwrap().pending)
 	}
-	fn into_submission(mut self: Box<Self>) -> Result<Box<dyn SubmissionScope>> {
+	fn submission(&mut self) -> Result<&mut dyn SubmissionScope> {
 		self.repository.event("transfer")?;
-		self.finished = true;
-		Ok(Box::new(Submission {
-			repository: self.repository.clone(),
-			status: None,
-			binding: self.binding.take(),
-			abort: false,
-			finished: false,
-		}))
-	}
-	async fn finish(mut self: Box<Self>, result: Result<()>) -> Result<()> {
-		self.finished = true;
-		self.repository.event(if result.is_ok() {
-			"commit:control"
-		} else if matches!(&result, Err(Error::Forbidden)) {
-			"rollback:denied"
-		} else {
-			"rollback:control"
-		})?;
-		if result.is_ok() {
-			let mut state = self.repository.state.lock().unwrap();
-			if let Some(binding) = self.binding.take() {
-				state.binding = Some(binding);
-			}
-			if let Some(attempt) = self.attempt.take() {
-				state.attempts.push(attempt);
-			}
-		}
-		result
+		self.entered_submission = true;
+		Ok(self)
 	}
 }
 
 #[async_trait]
-impl SubmissionScope for Submission {
+impl SubmissionScope for Control {
 	async fn submit(&mut self, manifest: &Manifest, seed: &str, _: &Origin) -> Result<Status> {
 		self.repository.event("submit")?;
 		let seed = {
@@ -430,27 +436,6 @@ impl SubmissionScope for Submission {
 		}
 		Ok(status)
 	}
-	async fn finish(mut self: Box<Self>, result: Result<()>) -> Result<()> {
-		self.finished = true;
-		self.repository.event(if result.is_ok() {
-			"commit:submission"
-		} else {
-			"rollback:submission"
-		})?;
-		if result.is_ok() {
-			let mut state = self.repository.state.lock().unwrap();
-			if let Some(status) = self.status.take() {
-				state.status = Some(status);
-			}
-			if let Some(binding) = self.binding.take() {
-				state.binding = Some(binding);
-			}
-			if self.abort {
-				state.status.as_mut().unwrap().decision = Some("ABORT".into());
-			}
-		}
-		result
-	}
 }
 
 struct RemoteLease(Arc<AtomicUsize>);
@@ -490,16 +475,27 @@ impl AuthorityRepository for Repository {
 	async fn binding(&self, _: Uuid) -> Result<Option<Binding>> {
 		Ok(self.state.lock().unwrap().binding.clone())
 	}
-	async fn source(&self, origin: &Origin, _: SourcePurpose) -> Result<Box<dyn ControlScope>> {
+	async fn with_source(
+		&self,
+		origin: &Origin,
+		_: SourcePurpose,
+		work: Box<dyn for<'s> FnOnce(&'s mut dyn ControlScope) -> BoxFuture<'s, Result<()>> + Send>,
+	) -> Result<()> {
 		self.event("source")?;
 		self.state
 			.lock()
 			.unwrap()
 			.source_credentials
 			.push(origin.credential_id);
-		Ok(Box::new(self.control(origin)))
+		let mut scope = self.control(origin);
+		let result = work(&mut scope).await;
+		scope.settle(result)
 	}
-	async fn mapped(&self, input: &Preflight) -> Result<Box<dyn ControlScope>> {
+	async fn with_mapped(
+		&self,
+		input: &Preflight,
+		work: Box<dyn for<'s> FnOnce(&'s mut dyn ControlScope) -> BoxFuture<'s, Result<()>> + Send>,
+	) -> Result<()> {
 		self.event("mapped")?;
 		let origin = self
 			.state
@@ -508,7 +504,9 @@ impl AuthorityRepository for Repository {
 			.local
 			.clone()
 			.unwrap_or_else(|| input.origin.clone());
-		Ok(Box::new(self.control(&origin)))
+		let mut scope = self.control(&origin);
+		let result = work(&mut scope).await;
+		scope.settle(result)
 	}
 	async fn remote_preflight(&self, node: &str, input: &Preflight) -> Result<()> {
 		self.event(format!("preflight:{node}"))?;
@@ -557,7 +555,7 @@ async fn submission_holds_admission_until_remote_preflight_then_commits_before_w
 	// Arrange: admission starts without a coordinator record.
 	let repository = Repository::new(origin.clone());
 	// Act.
-	let result = submit(&repository, &principal(&origin), &manifest)
+	let result = submit(Arc::new(repository.clone()), &principal(&origin), &manifest)
 		.await
 		.unwrap();
 	// Assert: no durable record or binding precedes successful remote admission.
@@ -614,7 +612,7 @@ async fn failed_submission_keeps_no_record_and_never_wakes(
 			state.failure = Some(fault.into());
 		}
 	}
-	let result = submit(&repository, &principal(&origin), &manifest).await;
+	let result = submit(Arc::new(repository.clone()), &principal(&origin), &manifest).await;
 	assert!(result.is_err());
 	let state = repository.state.lock().unwrap();
 	assert_eq!(state.status, None);
@@ -638,7 +636,7 @@ async fn replay_rechecks_current_permissions_and_never_sends_another_preflight(
 	let existing = status(&manifest);
 	repository.state.lock().unwrap().status = Some(existing.clone());
 	assert_eq!(
-		submit(&repository, &principal(&origin), &manifest)
+		submit(Arc::new(repository.clone()), &principal(&origin), &manifest)
 			.await
 			.unwrap(),
 		existing
@@ -655,7 +653,7 @@ async fn replay_rechecks_current_permissions_and_never_sends_another_preflight(
 		state.denial = Some("require:transaction.submit:thread".into());
 	}
 	assert!(matches!(
-		submit(&repository, &principal(&origin), &manifest).await,
+		submit(Arc::new(repository.clone()), &principal(&origin), &manifest).await,
 		Err(Error::Forbidden)
 	));
 	assert!(!repository.log().iter().any(|call| call == "status"));
@@ -673,7 +671,7 @@ async fn preflight_reservation_is_immutable_and_denials_do_not_replace_it(
 ) {
 	let repository = Repository::new(origin.clone());
 	let input = sealed_request(&manifest, SEED, &origin, &repository.node).unwrap();
-	preflight(&repository, &manifest.coordinator, &input)
+	preflight(Arc::new(repository.clone()), &manifest.coordinator, &input)
 		.await
 		.unwrap();
 	let reserved = repository.state.lock().unwrap().binding.clone().unwrap();
@@ -684,7 +682,7 @@ async fn preflight_reservation_is_immutable_and_denials_do_not_replace_it(
 		.subjects
 		.push("new-agent".into());
 	assert!(matches!(
-		preflight(&repository, &manifest.coordinator, &input).await,
+		preflight(Arc::new(repository.clone()), &manifest.coordinator, &input).await,
 		Err(Error::Conflict(_))
 	));
 	assert_eq!(
@@ -693,7 +691,7 @@ async fn preflight_reservation_is_immutable_and_denials_do_not_replace_it(
 	);
 	repository.state.lock().unwrap().log.clear();
 	assert!(matches!(
-		preflight(&repository, "aidash://untrusted", &input).await,
+		preflight(Arc::new(repository.clone()), "aidash://untrusted", &input).await,
 		Err(Error::Forbidden)
 	));
 	assert_eq!(repository.log(), Vec::<String>::new());
@@ -719,7 +717,12 @@ async fn ticket_requires_an_undecided_record_and_a_pending_attempt(
 		state.pending = pending;
 	}
 	assert!(matches!(
-		ticket(&repository, manifest.id, "aidash://peer/airy-hawk-2lu4as22").await,
+		ticket(
+			Arc::new(repository.clone()),
+			manifest.id,
+			"aidash://peer/airy-hawk-2lu4as22"
+		)
+		.await,
 		Err(Error::Forbidden)
 	));
 	let calls = repository.log();
@@ -732,7 +735,7 @@ async fn ticket_requires_an_undecided_record_and_a_pending_attempt(
 }
 
 #[rstest]
-#[case("authority.issue.before", false, "drop:control")]
+#[case("authority.issue.before", false, "rollback:control")]
 #[case("authority.issue.after", true, "authority.issue.after")]
 #[tokio::test]
 async fn issue_faults_preserve_only_committed_attempts(
@@ -745,8 +748,8 @@ async fn issue_faults_preserve_only_committed_attempts(
 	let repository = Repository::new(origin);
 	repository.state.lock().unwrap().failure = Some(fault.into());
 	assert!(matches!(
-		issue(&repository, &status(&manifest), PEER).await,
-		Err(Error::External(_))
+		issue(Arc::new(repository.clone()), &status(&manifest), PEER).await,
+		Err(Error::Internal(_))
 	));
 	let state = repository.state.lock().unwrap();
 	assert_eq!(
@@ -768,7 +771,9 @@ async fn deployment_administrator_recovery_does_not_invent_subject_authority(
 ) {
 	let repository = Repository::new(origin);
 	repository.state.lock().unwrap().origin = None;
-	issue(&repository, &status(&manifest), PEER).await.unwrap();
+	issue(Arc::new(repository.clone()), &status(&manifest), PEER)
+		.await
+		.unwrap();
 	assert_eq!(repository.log(), Vec::<String>::new());
 	let share = manifest.share(SEED, &manifest.coordinator).unwrap();
 	assert_eq!(
@@ -805,9 +810,14 @@ async fn immutable_owner_survives_rotation_but_reads_use_the_current_credential(
 			.unwrap(),
 		origin
 	);
-	manage(&repository, &identity, &stored, "transaction.read")
-		.await
-		.unwrap();
+	manage(
+		Arc::new(repository.clone()),
+		&identity,
+		&stored,
+		"transaction.read",
+	)
+	.await
+	.unwrap();
 	let calls = repository.log();
 	assert_eq!(
 		repository.state.lock().unwrap().source_credentials,
@@ -894,10 +904,13 @@ async fn read_access_rejects_current_local_identity_changes_before_policy_checks
 		state.local = Some(changed);
 	}
 	assert!(matches!(
-		read_access(&repository, &manifest.coordinator, &input).await,
+		read_access(Arc::new(repository.clone()), &manifest.coordinator, &input).await,
 		Err(Error::Forbidden)
 	));
-	assert_eq!(repository.log(), ["mapped", "audit:false", "drop:control"]);
+	assert_eq!(
+		repository.log(),
+		["mapped", "audit:false", "rollback:denied"]
+	);
 }
 
 #[rstest]
@@ -915,7 +928,7 @@ async fn submission_fanout_is_bounded_to_eight_independent_participants(
 		});
 	}
 	let repository = Repository::new(origin.clone());
-	submit(&repository, &principal(&origin), &manifest)
+	submit(Arc::new(repository.clone()), &principal(&origin), &manifest)
 		.await
 		.unwrap();
 	assert_eq!(repository.peak.load(Ordering::SeqCst), 8);
@@ -939,8 +952,9 @@ async fn cancellation_drops_the_uncommitted_submission_and_all_inflight_requests
 	let repository = Repository::new(origin.clone());
 	repository.state.lock().unwrap().pause_remote = true;
 	let task_repository = repository.clone();
-	let task =
-		tokio::spawn(async move { submit(&task_repository, &principal(&origin), &manifest).await });
+	let task = tokio::spawn(async move {
+		submit(Arc::new(task_repository), &principal(&origin), &manifest).await
+	});
 	repository.started.notified().await;
 	task.abort();
 	assert!(task.await.unwrap_err().is_cancelled());
@@ -969,9 +983,13 @@ async fn live_trust_revocation_blocks_ticket_even_when_an_attempt_remains_pendin
 	let repository = Repository::new(origin.clone());
 	repository.state.lock().unwrap().status = Some(status(&manifest));
 	assert_eq!(
-		ticket(&repository, manifest.id, "aidash://peer/airy-hawk-2lu4as22")
-			.await
-			.unwrap(),
+		ticket(
+			Arc::new(repository.clone()),
+			manifest.id,
+			"aidash://peer/airy-hawk-2lu4as22"
+		)
+		.await
+		.unwrap(),
 		sealed_request(&manifest, SEED, &origin, PEER).unwrap()
 	);
 	assert_eq!(
@@ -984,7 +1002,12 @@ async fn live_trust_revocation_blocks_ticket_even_when_an_attempt_remains_pendin
 		state.denial = Some("trusted".into());
 	}
 	assert!(matches!(
-		ticket(&repository, manifest.id, "aidash://peer/airy-hawk-2lu4as22").await,
+		ticket(
+			Arc::new(repository.clone()),
+			manifest.id,
+			"aidash://peer/airy-hawk-2lu4as22"
+		)
+		.await,
 		Err(Error::Forbidden)
 	));
 	assert_eq!(repository.log(), ["source", "trusted", "rollback:denied"]);
@@ -1012,7 +1035,7 @@ async fn abort_requires_both_live_subject_permission_and_remote_read_access(
 	}
 	assert!(
 		manage(
-			&repository,
+			Arc::new(repository.clone()),
 			&principal(&origin),
 			&stored,
 			"transaction.abort"
@@ -1044,7 +1067,7 @@ async fn abort_requires_both_live_subject_permission_and_remote_read_access(
 		state.failure = None;
 	}
 	manage(
-		&repository,
+		Arc::new(repository.clone()),
 		&principal(&origin),
 		&stored,
 		"transaction.abort",
@@ -1087,7 +1110,7 @@ async fn concurrent_commit_remains_irrevocable_after_authorized_subject_abort(
 	committed.decision = Some("COMMIT".into());
 	repository.state.lock().unwrap().status = Some(committed);
 	let result = manage(
-		&repository,
+		Arc::new(repository.clone()),
 		&principal(&origin),
 		&stale,
 		"transaction.abort",
@@ -1139,7 +1162,7 @@ async fn subject_abort_faults_preserve_the_native_commit_boundary(
 		state.failure = Some(failure.into());
 	}
 	assert!(
-		matches!(manage(&repository, &principal(&origin), &stored, "transaction.abort").await, Err(Error::External(message)) if message == failure)
+		matches!(manage(Arc::new(repository.clone()), &principal(&origin), &stored, "transaction.abort").await, Err(Error::Internal(message)) if message == failure)
 	);
 	assert_eq!(
 		repository
@@ -1263,7 +1286,7 @@ async fn a_participant_refuses_a_share_whose_part_is_for_another_node(
 async fn a_policy_denying_disclosure_does_not_block_submission(origin: Origin, manifest: Manifest) {
 	let repository = Repository::new(origin.clone());
 	repository.state.lock().unwrap().denial = Some("require:transaction.disclose:thread".into());
-	submit(&repository, &principal(&origin), &manifest)
+	submit(Arc::new(repository.clone()), &principal(&origin), &manifest)
 		.await
 		.unwrap();
 	let log = repository.log();
@@ -1287,7 +1310,7 @@ async fn submission_binds_and_preflights_under_the_stored_seed(
 	let repository = Repository::new(origin.clone());
 	// A concurrent submission sealed the same manifest first.
 	repository.state.lock().unwrap().sealed = Some(SEED.into());
-	let result = submit(&repository, &principal(&origin), &manifest)
+	let result = submit(Arc::new(repository.clone()), &principal(&origin), &manifest)
 		.await
 		.unwrap();
 	assert_eq!(result, status(&manifest));

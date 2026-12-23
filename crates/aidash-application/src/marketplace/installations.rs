@@ -3,7 +3,7 @@ use super::{definitions, distribution};
 use crate::{
 	Error, Result,
 	ports::marketplace::{DefinitionScope, InstallationRead, InstallationScope, StagingScope},
-	registry::DefinitionValidation,
+	registry::{DefinitionValidation, keep_stored_defaults},
 };
 use aidash_domain::{
 	marketplace::definitions::{
@@ -11,7 +11,7 @@ use aidash_domain::{
 	},
 	marketplace::installations::{same, stage_revision},
 	marketplace::*,
-	registry::{EntityRef, Entry},
+	registry::{EntityRef, Entry, rules::overlay_config},
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -129,22 +129,12 @@ pub(super) fn secret_assignments(revision: &Revision) -> Result<BTreeMap<String,
 	}
 	Ok(assignments)
 }
-pub async fn install(
+async fn admit_install(
 	scope: &mut dyn InstallationScope,
-	validation: &DefinitionValidation,
-	package: &str,
-	input: &InstallCommand,
-	node: &str,
-) -> Result<InstallationRevision> {
-	scope.operation(
-		"marketplace.install",
-		json!({"package":package,"digest":input.digest,"installation":id(scope.tenant(),package)}),
-		Some(input.idempotency_key),
-	);
-	let source = distribution::load(scope, package, "marketplace.read").await?;
-	distribution::readable(scope, &source, node).await?;
+	source: &Version,
+) -> Result<Installation> {
 	scope
-		.require(&scope.package_resource(&source), "marketplace.install")
+		.require(&scope.package_resource(source), "marketplace.install")
 		.await?;
 	// A Duty template becomes a Duty, never a Registry copy (#1011 D4).
 	if source.kind == aidash_domain::duties::templates::KIND {
@@ -161,12 +151,104 @@ pub async fn install(
 			"registry.create",
 		)
 		.await?;
-	let install = prospective(scope.tenant(), package);
+	let install = prospective(scope.tenant(), &source.key);
 	for action in ["installation.create", "installation.read"] {
 		scope
 			.require(&scope.installation_resource(&install, None), action)
 			.await?;
 	}
+
+	Ok(install)
+}
+
+/// Stage the frozen Listings bottom up in the parent's transaction. A pending
+/// copy is sufficient for review. Nothing here activates or updates a copy.
+async fn stage_dependencies(
+	scope: &mut dyn InstallationScope,
+	validation: &DefinitionValidation,
+	root: &Version,
+	input: &InstallCommand,
+	node: &str,
+) -> Result<()> {
+	let mut pending = vec![(root.clone(), false)];
+	let mut seen = std::collections::BTreeSet::new();
+	while let Some((source, ready)) = pending.pop() {
+		if ready {
+			let install = admit_install(scope, &source).await?;
+			let resolved = definitions::resolve_with(
+				scope,
+				validation,
+				&source,
+				&json!({}),
+				definitions::Resolution::PlaybookChild,
+				&BTreeMap::new(),
+				node,
+			)
+			.await?;
+			require_secret_use(scope, &resolved.0).await?;
+			stage(scope, validation, install, &source, json!({}), resolved).await?;
+			continue;
+		}
+		if !seen.insert(source.key.clone()) {
+			continue;
+		}
+		if seen.len() > 128 {
+			return Err(Error::Forbidden);
+		}
+		if source.key != root.key {
+			pending.push((source.clone(), true));
+		}
+		for dep in &source.dependencies {
+			let Some(package) = &dep.package else {
+				continue;
+			};
+			if source.key == root.key
+				&& input
+					.bindings
+					.iter()
+					.any(|binding| binding.source == dep.reference)
+			{
+				continue;
+			}
+			if scope
+				.installation(&id(scope.tenant(), package))
+				.await?
+				.is_some()
+			{
+				continue;
+			}
+			let child = distribution::load(scope, package, "marketplace.read").await?;
+			if child.kind != dep.kind || child.kind == aidash_domain::playbook::KIND {
+				return Err(Error::Forbidden);
+			}
+			distribution::readable(scope, &child, node).await?;
+			pending.push((child, false));
+		}
+	}
+	Ok(())
+}
+
+pub async fn install(
+	scope: &mut dyn InstallationScope,
+	validation: &DefinitionValidation,
+	package: &str,
+	input: &InstallCommand,
+	node: &str,
+) -> Result<InstallationRevision> {
+	scope.operation(
+		"marketplace.install",
+		json!({"package":package,"digest":input.digest,"installation":id(scope.tenant(),package)}),
+		Some(input.idempotency_key),
+	);
+	let source = distribution::load(scope, package, "marketplace.read").await?;
+	distribution::readable(scope, &source, node).await?;
+	// A recalled Playbook version starts nothing new, in any Tenant.
+	if source.kind == aidash_domain::playbook::KIND
+		&& let Some(recall) = scope.playbook_recall(&source.key, &source.version).await?
+	{
+		return Err(Error::Invalid(recall.refusal(&source.source)));
+	}
+	let install = admit_install(scope, &source).await?;
 	if source.digest != input.digest {
 		return Err(conflict());
 	}
@@ -174,6 +256,9 @@ pub async fn install(
 	if let Some(saved) = replay(scope, "install", input.idempotency_key, &fingerprint, node).await?
 	{
 		return view(scope, &install.id, saved["revision"].as_i64(), node).await;
+	}
+	if source.kind == aidash_domain::playbook::KIND {
+		stage_dependencies(scope, validation, &source, input, node).await?;
 	}
 	let resolved = definitions::resolve(
 		scope,
@@ -190,7 +275,7 @@ pub async fn install(
 		let current = scope
 			.revision(&install.id, existing.latest_revision)
 			.await?;
-		if !same(&current, &resolved.0, &input.config, &resolved.2) {
+		if !unchanged(&current, &source, &input.config, &resolved)? {
 			return Err(conflict());
 		}
 		remember(
@@ -271,7 +356,7 @@ pub async fn configure(
 	require_secret_use(scope, &resolved.0).await?;
 	// Unchanged retries do not manufacture a new pending revision, including
 	// retries with an old optimistic revision after the identical change won.
-	let next = if same(&current, &resolved.0, &input.config, &resolved.2) {
+	let next = if unchanged(&current, &current.source, &input.config, &resolved)? {
 		current.revision
 	} else {
 		if input.expected_revision != install.latest_revision {
@@ -296,6 +381,25 @@ pub async fn configure(
 	)
 	.await?;
 	view(scope, id, Some(next), node).await
+}
+
+/// Whether `resolved` is what `current` already holds. A field that neither the
+/// package nor the configuration names was filled by the defaults of the release
+/// that staged it, so a revision staged by another release stays the same one
+/// and keeps its bytes. The next real change pins the current defaults.
+fn unchanged(
+	current: &Revision,
+	source: &Version,
+	config: &Value,
+	resolved: &(Entry, Vec<EntityRef>, Vec<DependencyBinding>),
+) -> Result<bool> {
+	let mut candidate = resolved.0.clone();
+	if current.source.digest == source.digest {
+		let mut declared = manifest(source)?.entity.config;
+		overlay_config(&mut declared, config)?;
+		keep_stored_defaults(&mut candidate, &declared, &current.entry);
+	}
+	Ok(same(current, &candidate, config, &resolved.2))
 }
 
 /// Naming a Tenant Secret needs `secret.use` on it, which is separate from

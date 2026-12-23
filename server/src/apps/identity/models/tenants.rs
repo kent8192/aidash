@@ -2,6 +2,7 @@
 //! never deleted: purge clears only the label, so a Tenant name is never reused.
 
 use chrono::{DateTime, Utc};
+use reinhardt::db::associations::ForeignKeyField;
 use reinhardt::model;
 use serde::{Deserialize, Serialize};
 
@@ -10,6 +11,8 @@ use serde::{Deserialize, Serialize};
 pub struct Tenant {
 	#[field(primary_key = true, field_type = "text")]
 	pub name: String,
+	#[field(null = true)]
+	pub conductor_model: Option<reinhardt::db::orm::Json<serde_json::Value>>,
 	#[field(null = true)]
 	pub goal_judge_model: Option<reinhardt::db::orm::Json<serde_json::Value>>,
 	/// The Tenant label; absent only after purge or for Tenants that predate it.
@@ -27,16 +30,21 @@ pub struct Tenant {
 	pub created_by_kind: String,
 	/// The creating External Identity: the Tenant Creator, or the Deployment
 	/// Administrator's own identity when one acted through a browser session.
-	#[field(null = true)]
-	pub created_by_identity: Option<uuid::Uuid>,
+	#[rel(
+		foreign_key,
+		db_column = "created_by_identity",
+		db_constraint = "tenants_created_by_identity_fkey",
+		db_index = false,
+		null = true
+	)]
+	pub created_by_identity: ForeignKeyField<crate::apps::identity::models::DashboardIdentity>,
 }
 
-use crate::Result;
+use crate::{Result, database::native};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::Model;
-use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 
 impl Tenant {
@@ -47,50 +55,88 @@ impl Tenant {
 		deployment: i64,
 		exclusive: bool,
 	) -> Result<i64> {
-		let (sql, values) = Query::select()
-			.column(Alias::new("credential_max_seconds"))
-			.from(Alias::new(Self::table_name()))
-			.and_where(Expr::col("name").eq(tenant.to_owned()))
-			.lock(if exclusive {
-				LockType::Update
+		let row = crate::database::lock_order::query_optional(
+			tx,
+			crate::database::lock_order::LockResource::Tenants,
+			vec![crate::database::lock_order::LockKey::Text(
+				tenant.to_owned(),
+			)],
+			if exclusive {
+				crate::database::lock_order::LockMode::Update
 			} else {
-				LockType::Share
-			})
-			.build(PostgresQueryBuilder);
-		let row = tx
-			.fetch_optional(&sql, convert_values(values))
-			.await?
-			.ok_or(crate::Error::Forbidden)?;
+				crate::database::lock_order::LockMode::Share
+			},
+			None,
+			Query::select()
+				.column(Alias::new("credential_max_seconds"))
+				.from(Alias::new(Self::table_name()))
+				.and_where(Expr::col("name").eq(tenant.to_owned()))
+				.to_owned(),
+			None,
+		)
+		.await?
+		.ok_or(crate::Error::Forbidden)?;
 		// A NULL maximum reads as `None` through `QueryRow`: the Deployment's applies.
 		let configured: Option<i64> =
-			reinhardt::db::orm::QueryRow::from_backend_row(row).get("credential_max_seconds");
+			reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner())
+				.get("credential_max_seconds");
 		Ok(configured.unwrap_or(deployment).min(deployment))
 	}
-	/// The name of every Tenant, oldest first.
-	pub(crate) async fn names<E: reinhardt::db::orm::OrmExecutor>(
-		db: &mut E,
+	/// Registry seeding and usage sampling also run as a worker. The default
+	/// ORM projection would include the server-only home_cell column.
+	pub(crate) async fn names(
+		tx: &mut dyn TransactionExecutor,
 	) -> Result<Vec<aidash_domain::tenancy::TenantName>> {
-		Self::objects()
-			.all()
-			.order_by(&["created_at", "name"])
-			.all_with_db(db)
+		let sql = Query::select()
+			.column(Alias::new("name"))
+			.from(Alias::new(Self::table_name()))
+			.order_by("created_at", Order::Asc)
+			.order_by("name", Order::Asc)
+			.to_string(PostgresQueryBuilder);
+		native::query_scalar::<String>(&sql)
+			.scalar_all(tx)
 			.await?
 			.into_iter()
-			.map(|tenant| Ok(aidash_domain::tenancy::TenantName::new(tenant.name)?))
+			.map(|name| Ok(aidash_domain::tenancy::TenantName::new(name)?))
+			.collect()
+	}
+
+	/// Startup checks issuer restrictions under the same column grants.
+	pub(crate) async fn personal_flags(
+		tx: &mut dyn TransactionExecutor,
+		names: &std::collections::BTreeSet<String>,
+	) -> Result<std::collections::BTreeMap<String, bool>> {
+		let sql = Query::select()
+			.columns(["name", "personal"].map(Alias::new))
+			.from(Alias::new(Self::table_name()))
+			.and_where(Expr::col("name").is_in(names.iter().cloned()))
+			.to_string(PostgresQueryBuilder);
+		native::query(&sql)
+			.fetch_all(tx)
+			.await?
+			.into_iter()
+			.map(|row| Ok((row.try_get("name")?, row.try_get("personal")?)))
 			.collect()
 	}
 	/// Whether `tenant` has a root record, held against deletion until the
 	/// transaction ends.
 	pub(crate) async fn exists(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<bool> {
-		let (sql, values) = Query::select()
-			.column(Alias::new("name"))
-			.from(Alias::new(Self::table_name()))
-			.and_where(Expr::col("name").eq(Expr::value(tenant)))
-			.lock(LockType::KeyShare)
-			.build(PostgresQueryBuilder);
-		Ok(tx
-			.fetch_optional(&sql, convert_values(values))
-			.await?
-			.is_some())
+		Ok(crate::database::lock_order::query_optional(
+			tx,
+			crate::database::lock_order::LockResource::Tenants,
+			vec![crate::database::lock_order::LockKey::Text(
+				tenant.to_owned(),
+			)],
+			crate::database::lock_order::LockMode::KeyShare,
+			None,
+			Query::select()
+				.column(Alias::new("name"))
+				.from(Alias::new(Self::table_name()))
+				.and_where(Expr::col("name").eq(Expr::value(tenant)))
+				.to_owned(),
+			None,
+		)
+		.await?
+		.is_some())
 	}
 }

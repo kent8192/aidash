@@ -95,17 +95,16 @@ impl Scenario {
 		let app = fixture.application.clone();
 		provider.start().await;
 		let (_, token, _) = common::bootstrap(&f, &app, &provider.url()).await;
-		let mut thread = json!({
-			"title":"Goal judgment","request":"Do the work",
-			"target":{"id":"research","version":"1.0.0"},"target_kind":"agent"
-		});
-		if let Some(goal) = goal {
-			thread["goal"] = json!(goal);
-		}
-		let (status, created) = common::post(&app, &token, "/api/threads", thread).await;
-		assert_eq!(status, 200, "{created}");
-		let task = Uuid::parse_str(created["task"]["id"].as_str().expect("a Root Task"))
-			.expect("a Task id");
+		let task = common::start_agent_on_node(
+			&app,
+			&token,
+			"acme",
+			"Goal judgment",
+			"Do the work",
+			goal,
+			"research",
+		)
+		.await;
 		let worker = Harness {
 			federation: f.for_workers().await.unwrap(),
 		};
@@ -431,7 +430,7 @@ async fn three_not_yet_verdicts_ask_a_person_and_the_answer_lets_the_run_finish(
 	assert_eq!(s.judge_calls(), 3, "{waiting:?}");
 	let prompt = s.prompt(&waiting).await;
 	assert!(
-		prompt.contains("judged not yet met three times"),
+		prompt.contains("The Goal was judged not yet met three times"),
 		"{prompt}"
 	);
 	// The last working request carried the judge's guidance as Goal feedback.
@@ -635,8 +634,8 @@ async fn an_unpublishable_final_answer_is_told_to_the_model_once(
 	if repeated {
 		assert_eq!(run.phase(), RunPhase::Failed, "{run:?}");
 		assert!(
-			run.error
-				.as_deref()
+			run.causes
+				.end_detail()
 				.unwrap_or_default()
 				.contains("INVALID_PATH"),
 			"{run:?}"
@@ -720,7 +719,7 @@ async fn an_oversized_provider_rejection_fails_once_without_the_private_body(
 	assert_eq!(run.phase(), RunPhase::Failed, "{run:?}");
 	assert_eq!(s.working_calls(), 1, "a 4xx is not retried: {run:?}");
 	assert_eq!(s.judge_calls(), 0);
-	let error = run.error.clone().unwrap_or_default();
+	let error = run.causes.end_detail().unwrap_or_default().to_owned();
 	assert!(error.contains("400"), "{error}");
 	assert!(!error.contains("private-provider-detail"), "{error}");
 	s.cleanup().await;

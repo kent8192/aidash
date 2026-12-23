@@ -118,6 +118,7 @@ pub enum CapabilityResult {
 	Runtime(RuntimeResult),
 	Patch(PatchResult),
 	Skills(SkillListResult),
+	SkillLoad(SkillLoadOutcome),
 	Skill(SkillReadResult),
 	Outbound(OutboundResult),
 	/// Scratch Space reads and searches, saves, copies and Background
@@ -205,32 +206,10 @@ pub struct PatchResult {
 	pub digest: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, reinhardt::Validate)]
-pub struct SkillListResult {
-	pub skills: Vec<super::skills::SkillMetadata>,
-	pub next_cursor: Option<usize>,
-	pub truncated: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, reinhardt::Validate)]
-pub struct SkillInventoryEntry {
-	pub path: String,
-	pub digest: String,
-	pub size: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, reinhardt::Validate)]
-pub struct SkillReadResult {
-	pub skill: super::skills::SkillMetadata,
-	pub path: Option<String>,
-	pub content: Option<String>,
-	pub digest: Option<String>,
-	pub encoding: Option<String>,
-	pub metadata: Option<FileEntry>,
-	pub next_offset: Option<usize>,
-	pub truncated: bool,
-	pub files: Option<Vec<SkillInventoryEntry>>,
-}
+pub use aidash_domain::capabilities::skills::{
+	PublicSkillFileEntry as SkillInventoryEntry, SkillListOutcome as SkillListResult,
+	SkillLoadOutcome, SkillReadOutcome as SkillReadResult,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, reinhardt::Validate)]
 pub struct OutboundResult {
@@ -392,6 +371,9 @@ pub struct OperationResult {
 	pub left_running: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub stop_reason: Option<String>,
+	/// Why a command that has not started is still waiting, for example a busy Scratch Space. Absent once it starts or ends.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub waiting_reason: Option<String>,
 }
 
 use uuid::Uuid;
@@ -442,6 +424,11 @@ pub struct ToolFileRead {
 	/// With representation=page_image: the document page or slide to draw, counted from 1.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub page: Option<u32>,
+	/// With path: read the Task Layer of another Task of your Thread instead of
+	/// your own, by its Card number (such as 12) or Task id. Without it, a Run
+	/// that has written nothing reads the Space Base.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub task: Option<String>,
 }
 
 /// Where `file_search` looks; `scratch` is the Run's Scratch Space (#745).
@@ -469,6 +456,10 @@ pub struct ToolFileSearch {
 	pub glob: Option<String>,
 	pub cursor: Option<String>,
 	pub limit: Option<usize>,
+	/// Scratch Space only: search the Task Layer of another Task of your Thread
+	/// by its Card number (such as 12) or Task id.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub task: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]

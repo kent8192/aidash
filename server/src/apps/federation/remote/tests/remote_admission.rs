@@ -37,8 +37,9 @@ async fn receiver_admission_checks_pins_and_revalidates_after_reconnect(
 	let (b, bu, bschema) = second.runtime.parts();
 	let aa = first.application;
 	let ba = second.application;
-	let (mut ap, at, task) = bootstrap(&a, &aa, "http://localhost:1").await;
-	let (_, bt, _) = bootstrap(&b, &ba, "http://localhost:1").await;
+	let (mut ap, at, task) =
+		bootstrap_unassigned(&a, &aa, "http://localhost:1", false, false).await;
+	let (_, bt, _) = bootstrap_unassigned(&b, &ba, "http://localhost:1", false, false).await;
 	ap["subjects"][aidash_domain::agent_subject(
 		&default_node(&b.store, "acme").await.to_string(),
 		"research",
@@ -47,7 +48,7 @@ async fn receiver_admission_checks_pins_and_revalidates_after_reconnect(
 	assert_eq!(
 		common::post(
 			&aa,
-			&a.config.api_token,
+			&common::administrator_token(&a.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":ap})
 		)
@@ -182,7 +183,7 @@ async fn receiver_admission_checks_pins_and_revalidates_after_reconnect(
 	assert_eq!(
 		common::post(
 			&ba,
-			&b.config.api_token,
+			&common::administrator_token(&b.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":b_revision,"bundle":denied})
 		)
@@ -197,7 +198,7 @@ async fn receiver_admission_checks_pins_and_revalidates_after_reconnect(
 	assert_eq!(
 		common::post(
 			&ba,
-			&b.config.api_token,
+			&common::administrator_token(&b.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":b_revision + 1,"bundle":bp})
 		)
@@ -214,7 +215,7 @@ async fn receiver_admission_checks_pins_and_revalidates_after_reconnect(
 	assert_eq!(
 		common::post(
 			&ba,
-			&b.config.api_token,
+			&common::administrator_token(&b.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":b_revision + 2,"bundle":denied_model})
 		)
@@ -230,7 +231,7 @@ async fn receiver_admission_checks_pins_and_revalidates_after_reconnect(
 	assert_eq!(
 		common::post(
 			&ba,
-			&b.config.api_token,
+			&common::administrator_token(&b.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":b_revision + 3,"bundle":bp})
 		)
@@ -253,7 +254,7 @@ async fn receiver_admission_checks_pins_and_revalidates_after_reconnect(
 	assert_eq!(
 		common::post(
 			&aa,
-			&a.config.api_token,
+			&common::administrator_token(&a.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":a_revision,"bundle":denied})
 		)
@@ -267,7 +268,7 @@ async fn receiver_admission_checks_pins_and_revalidates_after_reconnect(
 	assert_eq!(
 		common::post(
 			&aa,
-			&a.config.api_token,
+			&common::administrator_token(&a.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":a_revision + 1,"bundle":ap})
 		)
@@ -360,7 +361,7 @@ async fn receiver_admission_checks_pins_and_revalidates_after_reconnect(
 		&aa,
 		&at,
 		&format!("/api/threads/{}/tasks", source_task.thread_id),
-		json!({"title":"Admission race","description":"Fixture"}),
+		json!({"title":"Admission race","description":"Fixture","parent_id":source_task.id}),
 	)
 	.await;
 	assert_eq!(status, 200);
@@ -452,7 +453,7 @@ use reinhardt::query::QueryStatementBuilder as _;
 
 use reinhardt::query::SimpleExpr;
 
-use reinhardt::query::Expr;
+use reinhardt::query::{Expr, ExprTrait as _};
 
 #[rstest::rstest]
 #[tokio::test]
@@ -469,8 +470,9 @@ async fn remote_home_child_summary_observes_terminal_transition(
 	let (b, bu, bschema) = second.runtime.parts();
 	let aa = first.application;
 	let ba = second.application;
-	let (mut policy, token, task) = bootstrap(&a, &aa, "http://localhost:1").await;
-	bootstrap(&b, &ba, "http://localhost:1").await;
+	let (mut policy, token, task) =
+		bootstrap_unassigned(&a, &aa, "http://localhost:1", false, false).await;
+	bootstrap_unassigned(&b, &ba, "http://localhost:1", false, false).await;
 	policy["subjects"][aidash_domain::agent_subject(
 		&default_node(&b.store, "acme").await.to_string(),
 		"research",
@@ -479,7 +481,7 @@ async fn remote_home_child_summary_observes_terminal_transition(
 	assert_eq!(
 		common::post(
 			&aa,
-			&a.config.api_token,
+			&common::administrator_token(&a.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":policy})
 		)
@@ -523,11 +525,27 @@ async fn remote_home_child_summary_observes_terminal_transition(
 	assert_eq!(status, 200, "{before}");
 	let fingerprint = before["terminal_fingerprint"].as_str().unwrap();
 	assert_eq!(fingerprint.len(), 32);
-	sqlx::query("UPDATE tasks SET status = 'COMPLETED' WHERE id = $1")
-		.bind(id)
-		.execute(a.store.pool.fixture_driver())
+	let mut tx = a
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(id)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(reinhardt::query::Alias::new("status"), "COMPLETED")
+				.and_where(reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(id)));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	let (status, after) = fetch().await;
 	assert_eq!(status, 200, "{after}");
 	assert_ne!(after["terminal_fingerprint"], fingerprint);

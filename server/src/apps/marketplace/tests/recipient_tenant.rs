@@ -99,17 +99,21 @@ async fn token(f: &EndpointFixture, tenant: &str) -> String {
 }
 
 async fn approve(f: &EndpointFixture, tenant: &str, entry: &aidash_server::registry::EntityRef) {
-	Authorization {
-		pool: f.runtime.store.pool.clone(),
-	}
-	.set_catalog(
-		tenant,
-		&aidash_domain::nodes::NodeName::derived(tenant),
-		entry,
-		0,
-		true,
-		"deployment_administrator",
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		Authorization {
+			pool: f.runtime.store.pool.clone(),
+		}
+		.set_catalog(
+			outside,
+			tenant,
+			&aidash_domain::nodes::NodeName::derived(tenant),
+			entry,
+			0,
+			true,
+			"deployment_administrator",
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 }
@@ -183,7 +187,7 @@ async fn a_recipient_fills_the_author_slot_with_its_own_secret_and_every_grant_n
 		store: store.clone(),
 		reader: None,
 		calls: Some(Arc::new(FakeCalls(grants.clone()))),
-		fingerprint_key: "tenant-secret-recipient-test-at-least-32-bytes".into(),
+		fingerprint_key: Some("tenant-secret-recipient-test-at-least-32-bytes".into()),
 		max_per_tenant: 64,
 	});
 	f.runtime.store.tenant_secrets = Some(service.clone());

@@ -10,6 +10,11 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+aidash-runner-protocol.workspace = true
+x509-parser = "0.18"
+rcgen = { version = "0.14", optional = true }
+tokio-rustls = { version = "0.26", features = ["ring"], optional = true }
+tempfile = { version = "3", optional = true }
 reinhardt = { workspace = true, features = ["grpc-tls"], optional = true }
 prost = { version = "0.14", optional = true }
 tonic-prost = { version = "0.14", optional = true }
@@ -26,8 +31,10 @@ aidash-capability.workspace = true
 aidash-domain.workspace = true
 async-trait.workspace = true
 thiserror.workspace = true
-metrics = "0.24"
+metrics.workspace = true
 tracing = "0.1"
+opentelemetry.workspace = true
+tracing-opentelemetry.workspace = true
 chrono.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
@@ -115,26 +122,31 @@ default = ["cloud-adapters"]
 cloud-adapters = [
   "dep:aidash-runtime",
   "dep:async-nats",
+  "dep:tokio-rustls",
   "dep:hayro",
   "dep:rmcp",
 ]
 authentication = ["dep:reinhardt", "dep:prost", "dep:tonic-prost"]
 # Fake-provider constructors for tests (ADR 0006). Production dependencies never
 # enable it.
-test-support = []
+test-support = [
+  "aidash-application/test-support",
+  "dep:rcgen",
+  "dep:tokio-rustls",
+  "dep:tempfile",
+]
 
 [dev-dependencies]
 aidash-application = { workspace = true, features = ["test-support"] }
-metrics-exporter-prometheus = { version = "0.18", default-features = false }
+aidash-runner-proof.workspace = true
+metrics-exporter-prometheus = { version = "0.19", default-features = false }
 socket2 = "0.6"
 tracing-subscriber = { version = "0.3", default-features = false, features = [
   "fmt",
 ] }
 rcgen = "0.14"
-tokio-rustls = "0.26"
+tokio-rustls = { version = "0.26", features = ["ring"] }
 tokio-stream = { version = "0.1", features = ["net"] }
-# The live Token Encoding checks count requests (ADR 0017).
-aidash-domain = { workspace = true, features = ["token-encodings"] }
 jsonwebtoken = { version = "11.1", default-features = false, features = [
   "aws_lc_rs",
   "use_pem",
@@ -145,6 +157,6 @@ tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
 flate2 = "1"
 # HTTP fakes for adapter tests come from reinhardt-test's msw (Issue #1127).
-reinhardt-test = { git = "https://github.com/kent8192/reinhardt-web", rev = "b1941d9c2239319ce8cd93c1638b2fcee614fc27", default-features = false, features = [
+reinhardt-test = { git = "https://github.com/kent8192/reinhardt-web", rev = "4660a68ed59bd790103feca71786b834fe0a762e", default-features = false, features = [
   "msw",
 ] }

@@ -1,6 +1,6 @@
 use super::*;
 use aidash_application::tenancy::TEST_FIXTURE;
-use reinhardt::query::{Expr, LockType};
+use reinhardt::query::Expr;
 use sha2::{Digest, Sha256};
 
 #[rstest::rstest]
@@ -14,25 +14,31 @@ async fn audited_frames_allocate_sequences_only_after_serialization_lock(
 	let fixture = root;
 	let ws = fixture.threads[0];
 	let event = fixture.emit(ws, 1).await;
-	let mut barrier = fixture.f.store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query(
-		&Query::select()
-			.expr(Expr::cust(
-				"pg_advisory_xact_lock(71003202, hashtext('acme'))",
-			))
-			.to_string(PostgresQueryBuilder),
+	let mut barrier = fixture.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::advisory_xact(
+		barrier.as_mut(),
+		aidash_server::database::lock_order::LockResource::AdvisoryAuthorizationDecision,
+		aidash_server::database::lock_order::LockKey::Text("acme".into()),
+		vec![
+			Expr::value(71_003_202_i64).into(),
+			reinhardt::query::SimpleExpr::FunctionCall(
+				reinhardt::query::IntoIden::into_iden("hashtext"),
+				vec![Expr::value("acme").into()],
+			),
+		],
 	)
-	.execute(&mut *barrier)
 	.await
 	.unwrap();
 	let sequence_sql = Query::select()
-		.column(Alias::new("last_value"))
+		.columns([Alias::new("last_value"), Alias::new("is_called")])
 		.from(Alias::new("authorization_decisions_sequence_seq"))
 		.to_string(PostgresQueryBuilder);
-	let before: i64 = sqlx::query_scalar(&sequence_sql)
+	let before: (i64, bool) = sqlx::query_as(&sequence_sql)
 		.fetch_one(fixture.f.store.pool.fixture_driver())
 		.await
 		.unwrap();
+	// The first nextval returns last_value itself on an unused sequence.
+	let first_sequence = before.0 + i64::from(before.1);
 	let mut observers = Vec::new();
 	for _ in 0..2 {
 		let mut response = fixture.open(event.sequence - 1, Some(ws), None).await;
@@ -53,7 +59,11 @@ async fn audited_frames_allocate_sequences_only_after_serialization_lock(
 						Expr::col((Alias::new("pg_locks"), Alias::new("pid")))
 							.equals((Alias::new("pg_stat_activity"), Alias::new("pid"))),
 					)
-					.and_where(Expr::col(Alias::new("application_name")).eq(fixture.schema.clone()))
+					// A transaction appends its label after `|` (#1847).
+					.and_where(Expr::cust_with_values(
+						"split_part(application_name, '|', 1) = ?",
+						[fixture.schema.clone()],
+					))
 					.and_where(Expr::col(Alias::new("locktype")).eq("advisory"))
 					.and_where(Expr::col(Alias::new("classid")).eq(71003202))
 					.and_where(
@@ -72,7 +82,7 @@ async fn audited_frames_allocate_sequences_only_after_serialization_lock(
 	})
 	.await
 	.expect("both per-frame audits must wait for serialization");
-	let blocked: i64 = sqlx::query_scalar(&sequence_sql)
+	let blocked: (i64, bool) = sqlx::query_as(&sequence_sql)
 		.fetch_one(fixture.f.store.pool.fixture_driver())
 		.await
 		.unwrap();
@@ -95,7 +105,7 @@ async fn audited_frames_allocate_sequences_only_after_serialization_lock(
 		&Query::select()
 			.columns([Alias::new("sequence"), Alias::new("action")])
 			.from(Alias::new("authorization_decisions"))
-			.and_where(Expr::col(Alias::new("sequence")).gt(before))
+			.and_where(Expr::col(Alias::new("sequence")).gte(first_sequence))
 			.order_by(Alias::new("sequence"), reinhardt::query::Order::Asc)
 			.to_string(PostgresQueryBuilder),
 	)
@@ -112,7 +122,7 @@ async fn audited_frames_allocate_sequences_only_after_serialization_lock(
 		]
 		.into_iter()
 		.enumerate()
-		.map(|(n, action)| (before + n as i64 + 1, action.to_owned()))
+		.map(|(n, action)| (first_sequence + n as i64, action.to_owned()))
 		.collect::<Vec<_>>()
 	);
 	fixture.finish().await;
@@ -202,7 +212,7 @@ async fn duplicate_flood_preserves_fallback_and_idle_revocation(
 	until(|| fixture.service.snapshot().query_causes[0] == 4).await;
 	let first = fixture.emit(fixture.threads[0], 1).await;
 	let missed = fixture.emit(fixture.threads[1], 2).await;
-	let nats = async_nats::connect(&fixture.f.config.nats_url)
+	let nats = aidash_integrations::nats::connection::connect(&fixture.f.config.nats_url)
 		.await
 		.unwrap();
 	let subject = format!(
@@ -291,15 +301,20 @@ async fn notification_during_initial_authority_read_is_retained(
 	let (stop, subscriber) = subscription;
 	let ws = fixture.threads[0];
 	let before = fixture.emit(ws, 1).await;
-	let mut ownership = fixture.f.store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query(
-		&Query::select()
+	let mut ownership = fixture.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::query_all(
+		ownership.as_mut(),
+		aidash_server::database::lock_order::LockResource::AuthorizationThreads,
+		vec![aidash_server::database::lock_order::LockKey::All],
+		aidash_server::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
 			.column(Alias::new("thread_id"))
 			.from(Alias::new("authorization_threads"))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
+		None,
+		None,
 	)
-	.execute(&mut *ownership)
 	.await
 	.unwrap();
 	// Initial liveness uses a read-only snapshot, but the canonical page reader
@@ -308,7 +323,7 @@ async fn notification_during_initial_authority_read_is_retained(
 	assert_eq!(response.status, 200);
 	until(|| fixture.service.snapshot().registered_scopes == 1).await;
 	let event = fixture.emit(ws, 2).await;
-	let nats = async_nats::connect(&fixture.f.config.nats_url)
+	let nats = aidash_integrations::nats::connection::connect(&fixture.f.config.nats_url)
 		.await
 		.unwrap();
 	hint(

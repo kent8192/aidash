@@ -379,7 +379,7 @@ impl McpPluginSessions {
 		let tenant = self
 			.tenant
 			.as_deref()
-			.ok_or_else(|| Error::External("MCP session requires a Tenant scope".into()))?;
+			.ok_or_else(|| Error::Internal(String::from("MCP session requires a Tenant scope")))?;
 		Ok(Key::new(tenant, run, server).with_auth(auth))
 	}
 
@@ -699,14 +699,14 @@ impl Fault {
 		match self {
 			Self::Early(error) => error,
 			Self::Init(error) => match initialization_error(&error) {
-				Error::Forbidden => Error::Forbidden,
+				error @ (Error::Forbidden | Error::ForbiddenBecause(_)) => error,
 				error if crate::tools::auth::is_connection(&error) => error,
 				error if crate::tools::auth::error_value(&error).is_some() => error,
 				_ if unreachable(&error) => ListFailure::Unreachable.into(),
 				_ => ListFailure::InitializeFailed.into(),
 			},
 			Self::Service(error) => match call_error(&error) {
-				Error::Forbidden => Error::Forbidden,
+				error @ (Error::Forbidden | Error::ForbiddenBecause(_)) => error,
 				error if crate::tools::auth::is_connection(&error) => error,
 				error if crate::tools::auth::error_value(&error).is_some() => error,
 				_ => service_failure(&error).into(),
@@ -721,7 +721,11 @@ impl Fault {
 			Self::Early(error) => error,
 			Self::Init(error) => initialization_error(&error),
 			Self::Service(error) => call_error(&error),
-			Self::Timeout => Error::External("MCP request timed out".into()),
+			Self::Timeout => Error::upstream(
+				aidash_application::upstream::Service::Plugin,
+				"call Plugin session",
+				"MCP request timed out",
+			),
 		}
 	}
 }
@@ -774,17 +778,20 @@ impl PluginSessions for McpPluginSessions {
 
 	async fn list(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		server: &PluginServer,
 		config: &RemoteServer,
 		auth: Option<&CallSecret>,
 	) -> Result<Vec<ListedTool>> {
-		let result = self.list_once(run, server, config, auth).await;
+		let result = outside
+			.exclusive(async || self.list_once(run, server, config, auth).await)
+			.await;
 		if let Err(error) = &result
 			&& crate::tools::auth::retry(error, auth).await
 		{
-			return self
-				.list_once(run, server, config, auth)
+			return outside
+				.exclusive(async || self.list_once(run, server, config, auth).await)
 				.await
 				.map_err(|error| crate::tools::auth::finish(error, auth));
 		}
@@ -792,6 +799,7 @@ impl PluginSessions for McpPluginSessions {
 	}
 	async fn call(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		server: &PluginServer,
 		config: &RemoteServer,
@@ -802,9 +810,10 @@ impl PluginSessions for McpPluginSessions {
 		key: &str,
 		auth: Option<&CallSecret>,
 	) -> Result<Value> {
-		match timeout(
-			TOOL_TIMEOUT,
-			self.round(
+		match outside
+			.deadline(TOOL_TIMEOUT)
+			.run(self.round(
+				outside,
 				run,
 				server,
 				config,
@@ -816,10 +825,9 @@ impl PluginSessions for McpPluginSessions {
 				None,
 				None,
 				auth,
-			),
-		)
-		.await
-		.map_err(|_| Fault::Timeout.for_call())??
+			))
+			.await
+			.map_err(|_| Fault::Timeout.for_call())??
 		{
 			ToolRound::Complete(value) => Ok(value),
 			ToolRound::InputRequired(_) => Err(Error::Invalid(
@@ -830,6 +838,7 @@ impl PluginSessions for McpPluginSessions {
 	}
 	async fn round(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		server: &PluginServer,
 		config: &RemoteServer,
@@ -842,38 +851,44 @@ impl PluginSessions for McpPluginSessions {
 		inputs: Option<Arc<dyn PluginInputs>>,
 		auth: Option<&CallSecret>,
 	) -> Result<ToolRound> {
-		let mut result = self
-			.round_once(
-				run,
-				server,
-				config,
-				tool,
-				expected_digest,
-				replay_safe,
-				arguments.clone(),
-				key,
-				checkpoint,
-				inputs.clone(),
-				auth,
-			)
-			.await;
-		if let Err(error) = &result
-			&& crate::tools::auth::retry(error, auth).await
-		{
-			result = self
-				.round_once(
+		let mut result = outside
+			.exclusive(async || {
+				self.round_once(
 					run,
 					server,
 					config,
 					tool,
 					expected_digest,
 					replay_safe,
-					arguments,
+					arguments.clone(),
 					key,
 					checkpoint,
-					inputs,
+					inputs.clone(),
 					auth,
 				)
+				.await
+			})
+			.await;
+		if let Err(error) = &result
+			&& crate::tools::auth::retry(error, auth).await
+		{
+			result = outside
+				.exclusive(async || {
+					self.round_once(
+						run,
+						server,
+						config,
+						tool,
+						expected_digest,
+						replay_safe,
+						arguments,
+						key,
+						checkpoint,
+						inputs,
+						auth,
+					)
+					.await
+				})
 				.await;
 		}
 		match result {
@@ -887,9 +902,13 @@ impl PluginSessions for McpPluginSessions {
 		}
 	}
 
-	async fn close(&self, run: Uuid) {
+	async fn close(&self, outside: &mut aidash_application::OutsideTx, run: Uuid) {
 		let ended = self.state().take_run(run);
-		futures_util::future::join_all(ended.into_iter().map(end)).await;
+		let mut group = aidash_application::TaskGroup::new();
+		for session in ended {
+			group.spawn(outside, end(session));
+		}
+		let _ = group.join_all_ordered().await;
 	}
 }
 

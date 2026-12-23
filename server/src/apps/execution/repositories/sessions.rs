@@ -4,7 +4,10 @@ use crate::apps::execution::capabilities::{
 	services::{references, skills, thread_lifecycle},
 };
 use crate::{
-	Error as NativeError, Result as NativeResult, authorization::access::Access, domain::Task,
+	Error as NativeError, Result as NativeResult,
+	authorization::access::Access,
+	database::lock_order::{self, LockKey, LockMode, LockResource},
+	domain::Task,
 	store::Store,
 };
 use aidash_application::{Error, Result, ports::capabilities::sessions::SessionScope};
@@ -15,8 +18,8 @@ use aidash_domain::{
 };
 use async_trait::async_trait;
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait as _, LockType, OnConflict, Order, PostgresQueryBuilder,
-	Query, QueryStatementBuilder as _, SimpleExpr,
+	Alias, ColumnRef, Expr, ExprTrait as _, OnConflict, Order, PostgresQueryBuilder, Query,
+	QueryStatementBuilder as _, SimpleExpr,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -27,7 +30,7 @@ pub(crate) struct Scope<'a> {
 impl Scope<'_> {
 	fn store(&self) -> Result<&Store> {
 		self.store
-			.ok_or_else(|| Error::External("session repository scope invariant".into()))
+			.ok_or_else(|| Error::Internal("session repository scope invariant".into()))
 	}
 }
 pub(crate) fn select(table: &str) -> reinhardt::query::SelectStatement {
@@ -41,12 +44,19 @@ pub(crate) fn select(table: &str) -> reinhardt::query::SelectStatement {
 pub(crate) async fn locked_area(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	query: &reinhardt::query::SelectStatement,
-	lock: LockType,
+	keys: Vec<LockKey>,
+	mode: LockMode,
 ) -> NativeResult<Option<NativeArea>> {
-	let mut locking = query.clone();
-	crate::database::native::query(&locking.lock(lock).to_string(PostgresQueryBuilder))
-		.execute(&mut *tx)
-		.await?;
+	let _ = lock_order::query_optional(
+		&mut *tx,
+		LockResource::CoreExecutionScopes,
+		keys,
+		mode,
+		None,
+		query.clone(),
+		None,
+	)
+	.await?;
 	crate::database::native::query_as(&query.to_string(PostgresQueryBuilder))
 		.fetch_optional(&mut *tx)
 		.await
@@ -163,7 +173,11 @@ async fn ensure_area_row(
 			.and_where(Expr::col(Alias::new("home_node")).eq(Expr::value(home.to_owned())))
 			.and_where(Expr::col(Alias::new("owner")).eq(Expr::value(owner.to_owned())))
 			.to_owned(),
-		LockType::Update,
+		vec![LockKey::Text(format!(
+			"{}:{thread}:{agent_id}:{home}:{owner}",
+			access.identity.tenant
+		))],
+		LockMode::Update,
 	)
 	.await?
 	.ok_or_else(|| crate::Error::NotFound("area unavailable".into()))
@@ -272,9 +286,9 @@ impl SessionScope for Scope<'_> {
 			let access = &mut *self.access;
 			// Batched reads share the row so they run concurrently; writers still exclude them.
 			let lock = if access.shared_area {
-				LockType::Share
+				LockMode::Share
 			} else {
-				LockType::Update
+				LockMode::Update
 			};
 			let area: Option<NativeArea> = {
 				let query_bind_1 = id;
@@ -299,6 +313,7 @@ impl SessionScope for Scope<'_> {
 							),
 						)
 						.to_owned(),
+					vec![LockKey::Uuid(query_bind_1)],
 					lock,
 				)
 				.await?
@@ -536,7 +551,7 @@ impl SessionScope for Scope<'_> {
 		super::node_cancellations::require_area_open(&mut **self.access.tx, area.id).await?;
 		let store = self
 			.store
-			.ok_or_else(|| Error::External("session repository scope invariant".into()))?;
+			.ok_or_else(|| Error::Internal("session repository scope invariant".into()))?;
 		let native: NativeArea = area.clone().into();
 		let result: NativeResult<()> = async {
 			references::require_bound(store, self.access, config).await?;
@@ -551,8 +566,13 @@ impl SessionScope for Scope<'_> {
 			let access = &mut *self.access;
 			// A Run owns this binding; the Area's lifetime is separate. Keep the
 			// former same-Tenant existence guarantee at insertion under KeyShare.
-			let source = crate::database::native::query(
-				&Query::select()
+			let source = lock_order::query_optional(
+				&mut **access.tx,
+				LockResource::CoreExecutionScopes,
+				vec![LockKey::Uuid(area.id)],
+				LockMode::KeyShare,
+				None,
+				Query::select()
 					.column(Alias::new("id"))
 					.from(Alias::new("core_execution_scopes"))
 					.and_where(Expr::col("id").eq(Expr::value(area.id)))
@@ -561,10 +581,9 @@ impl SessionScope for Scope<'_> {
 						"id",
 						run_id,
 					)))
-					.lock(LockType::KeyShare)
-					.to_string(PostgresQueryBuilder),
+					.to_owned(),
+				None,
 			)
-			.fetch_optional(&mut **access.tx)
 			.await?;
 			if source.is_none() {
 				return Err(NativeError::NotFound("area".into()));
@@ -625,19 +644,16 @@ impl SessionScope for Scope<'_> {
 				"core:{}:{}:{key}",
 				access.identity.tenant, access.identity.subject
 			);
-			{
-				let query_bind_1 = lock;
-				crate::database::native::query(
-					&Query::select()
-						.expr(SimpleExpr::CustomWithExpr(
-							"(pg_advisory_xact_lock(hashtextextended(?, 0)))".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
-						.to_string(PostgresQueryBuilder),
-				)
-				.execute(&mut **access.tx)
-				.await?
-			};
+			lock_order::advisory_xact(
+				&mut **access.tx,
+				LockResource::AdvisorySession,
+				LockKey::Text(lock.clone()),
+				vec![SimpleExpr::FunctionCall(
+					reinhardt::query::IntoIden::into_iden("hashtextextended"),
+					vec![Expr::value(lock).into(), Expr::value(0_i64).into()],
+				)],
+			)
+			.await?;
 			let previous = {
 				let query_bind_1 = &access.identity.tenant;
 				let query_bind_2 = &access.identity.subject;
@@ -710,7 +726,7 @@ impl SessionScope for Scope<'_> {
 	}
 	async fn event(&mut self, thread: Uuid, kind: &str, data: Value) -> Result<()> {
 		self.store
-			.ok_or_else(|| Error::External("session repository scope invariant".into()))?
+			.ok_or_else(|| Error::Internal("session repository scope invariant".into()))?
 			.event(&mut self.access.tx, Some(thread), kind, data)
 			.await
 			.map(|_| ())

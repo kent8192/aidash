@@ -1,6 +1,7 @@
 //! Native effects reuse the original SQL, locks and Store transaction methods.
 use super::Scope;
 use crate::Result as NativeResult;
+use crate::apps::execution::repositories::settlement::terminal::Ending;
 use aidash_application::{
 	Result,
 	ports::authorization::commands::effects::{
@@ -10,12 +11,59 @@ use aidash_application::{
 use aidash_domain::{Message, policy::Resource};
 use async_trait::async_trait;
 use reinhardt::query::{
-	Alias, ColumnRef::Asterisk, Expr, ExprTrait as _, LockType, OnConflict, PostgresQueryBuilder,
-	Query, QueryStatementBuilder as _, SimpleExpr,
+	Alias, ColumnRef::Asterisk, Expr, ExprTrait as _, OnConflict, PostgresQueryBuilder, Query,
+	QueryStatementBuilder as _, SimpleExpr,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
 impl Scope<'_> {
+	async fn send_node_question(
+		&mut self,
+		task: Uuid,
+		grant: Uuid,
+		owner: &str,
+		request: &aidash_domain::HumanRequest,
+	) -> NativeResult<()> {
+		if request.kind == "APPROVAL_REQUIRED" {
+			return Ok(());
+		}
+		let Some(asking) = super::humans::asking_run(&mut **self.access.tx, task).await? else {
+			return Ok(());
+		};
+		if !matches!(
+			request.kind.as_str(),
+			"QUESTION" | "INFORMATION_REQUEST" | "CONFIRMATION"
+		) {
+			return Err(crate::Error::Forbidden);
+		}
+		let sender =
+			crate::apps::execution::models::RunInput::read_run(&mut **self.access.tx, asking)
+				.await?;
+		let limit = self.runtime.run_message_limit(&sender).await?;
+		let key = format!(
+			"{}{grant}:{}",
+			aidash_domain::run_input::NODE_QUESTION_PREFIX,
+			request.id
+		);
+		let reply_tool = if sender.agent_id == aidash_domain::tool::conductor::ID {
+			"work_handoff"
+		} else {
+			"work_return"
+		};
+		let notice = json!({"kind":"node_question","prompt":request.prompt,"question":{"task":task,"grant":grant,"request":request.id},"reply_tool":reply_tool});
+		self.runtime
+			.store
+			.accept_run_message_in(
+				self.access.tx.as_mut(),
+				asking,
+				owner,
+				&notice.to_string(),
+				&key,
+				limit,
+			)
+			.await
+	}
+
 	/// Lock the Task before closing its journal, as requester and lifecycle cancels do.
 	async fn close_run_questions(
 		&mut self,
@@ -23,15 +71,18 @@ impl Scope<'_> {
 		grant: Uuid,
 		admission: Uuid,
 	) -> NativeResult<()> {
-		let id: Option<Uuid> = crate::database::native::query_scalar(
-			&Query::select()
+		let id: Option<Uuid> = crate::database::lock_order::scalar_optional(
+			&mut **self.access.tx,
+			crate::database::lock_order::LockResource::Tasks,
+			vec![crate::database::lock_order::LockKey::Uuid(task)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			None,
+			Query::select()
 				.column(Alias::new("id"))
 				.from(Alias::new("tasks"))
 				.and_where(Expr::col("id").eq(Expr::value(task)))
-				.lock(LockType::NoKeyUpdate)
-				.to_string(PostgresQueryBuilder),
+				.to_owned(),
 		)
-		.scalar_optional(&mut **self.access.tx)
 		.await?;
 		if id.is_none() {
 			return Err(crate::Error::Forbidden);
@@ -116,10 +167,21 @@ impl RemoteCommandEffects for Scope<'_> {
 			.map_err(Into::into)
 	}
 	async fn record(&mut self, thread: Uuid, kind: &str, id: Uuid) -> Result<Value> {
-		self.access
-			.thread_record(thread, kind, id)
-			.await
-			.map_err(Into::into)
+		let source = self.confirmed_input.map_or(thread, |input| input.thread);
+		let mut record = self.access.thread_record(source, kind, id).await?;
+		if let Some(input) = self.confirmed_input {
+			if kind == "attachment" {
+				input.check_attachment(id, &record)?;
+			} else if let Some(files) = record["attachments"].as_array_mut() {
+				files.retain(|file| {
+					input
+						.attachments
+						.iter()
+						.any(|pin| file["id"] == json!(pin.id))
+				});
+			}
+		}
+		Ok(record)
 	}
 	async fn children(&mut self, thread: Uuid, parent: Uuid) -> Result<Value> {
 		self.access
@@ -201,6 +263,8 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 						key,
 					)
 					.await?;
+					self.send_node_question(task.id, grant, owner, &request)
+						.await?;
 					store
 						.event(
 							&mut self.access.tx,
@@ -212,7 +276,7 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 					(json!(request), None)
 				}
 				Effect::Claim { revision, agent } => {
-					let claimed = store
+					let (claimed, finalization) = store
 						.claim_in(&mut self.access.tx, task, revision, owner, agent, None)
 						.await?;
 					crate::apps::knowledge::repositories::bindings::claimed(
@@ -222,6 +286,9 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 						agent,
 					)
 					.await?;
+					store
+						.finish_claim_in(&mut self.access.tx, &claimed, finalization)
+						.await?;
 					(json!(claimed), None)
 				}
 				Effect::Transition {
@@ -229,7 +296,42 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 					next,
 					through,
 					reason,
+					settlement,
 				} => {
+					// Only the declared kind crosses the Node boundary (#1848). A
+					// frozen settlement says it too.
+					let recorded = settlement.is_some_and(|record| {
+						matches!(
+							record.outcome(),
+							aidash_domain::settlement::SettlementOutcome::RunAttempt {
+								disposition: aidash_domain::settlement::RunDisposition::CouldNot { .. },
+								..
+							}
+						)
+					});
+					let declared = (recorded
+						|| reason == Some(aidash_domain::goal::TaskOutcome::CouldNot.as_str()))
+					.then_some(aidash_domain::goal::OutcomeDeclaration {
+						outcome: aidash_domain::goal::TaskOutcome::CouldNot,
+						reason: None,
+					});
+					let ending = Ending {
+						evidence: aidash_domain::settlement::AttemptEvidence {
+							declared: declared.as_ref(),
+							..Default::default()
+						},
+						received: settlement,
+						..Default::default()
+					};
+					let card = if next.is_terminal() {
+						crate::authorization::execution::conductor::settlement::lock_card(
+							&mut **self.access.tx,
+							task.id,
+						)
+						.await?
+					} else {
+						None
+					};
 					if matches!(
 						next,
 						aidash_domain::TaskStatus::Cancelled | aidash_domain::TaskStatus::Failed
@@ -237,7 +339,7 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 						let grant = self.access.read_grant.ok_or(crate::Error::Forbidden)?;
 						self.close_run_questions(task.id, grant, admission).await?;
 					}
-					let value = if let Some(seq) = through {
+					let mut value = if let Some(seq) = through {
 						store
 							.transition_remote_terminal_in(
 								&mut self.access.tx,
@@ -247,13 +349,40 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 								next,
 								admission,
 								crate::store::TerminalRunMessageInputs::Through(seq),
+								&ending,
 							)
 							.await?
 					} else {
 						store
-							.transition_in(&mut self.access.tx, task.id, revision, owner, next)
+							.transition_in(
+								&mut self.access.tx,
+								task.id,
+								revision,
+								owner,
+								next,
+								&ending,
+							)
 							.await?
 					};
+					if declared.is_some() {
+						crate::authorization::execution::conductor::settlement::could_not(
+							&mut **self.access.tx,
+							&mut value,
+							None,
+						)
+						.await?;
+					}
+					if next.is_terminal() {
+						crate::authorization::execution::conductor::settlement::failed(
+							store,
+							self.access.tx.native_mut(),
+							card,
+							&mut value,
+							None,
+							reason,
+						)
+						.await?;
+					}
 					if let Some(reason) = reason {
 						store
 							.event(
@@ -268,7 +397,13 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 				}
 				Effect::AbandonUnassigned { ids } => {
 					let abandoned = store
-						.abandon_unassigned_for_in(&mut self.access.tx, task.id, owner, ids)
+						.abandon_unassigned_for_in(
+							&mut self.access.tx,
+							task.id,
+							owner,
+							Some(admission),
+							ids,
+						)
 						.await?;
 					(json!({"abandoned":abandoned}), None)
 				}
@@ -283,6 +418,7 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 							goal: Some(goal.to_owned()),
 							expected_revision: task.revision,
 							resume: false,
+							operation_id: None,
 						},
 					)
 					.await?;
@@ -301,24 +437,36 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 					completion,
 					through,
 					abandon,
+					settlement,
 				} => {
 					let grant = self.access.read_grant.ok_or(crate::Error::Forbidden)?;
 					self.close_run_questions(task.id, grant, admission).await?;
 					let (_, message) = store
-						.complete_in(
+						.complete_remote_in(
 							&mut self.access.tx,
 							task.id,
 							owner,
 							key,
 							completion,
-							crate::store::Publication::default(),
-							Some((admission, through)),
+							(admission, through),
 							abandon,
+							settlement,
 						)
 						.await?;
 					for attachment in &message.attachments {
 						self.record_output(grant, task.thread_id, "attachment", *attachment)
 							.await?;
+					}
+					if !message.failed() {
+						crate::authorization::execution::conductor::teams::returned(
+							self.access,
+							self.runtime,
+							task,
+							owner,
+							&message.text,
+							Some(message.message_id),
+						)
+						.await?;
 					}
 					(json!(message), Some(message.message_id))
 				}
@@ -387,15 +535,21 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 							)
 							.await?
 					} else {
+						aidash_domain::nonempty(content, "message")?;
 						store
-							.message_in(
+							.remote_message_in(
 								&mut self.access.tx,
 								task.thread_id,
 								owner,
 								content,
-								Some(key),
+								key,
+								crate::store::RemotePost {
+									task: task.id,
+									attachments: &[],
+								},
 							)
 							.await?
+							.0
 					};
 					let id = value.id;
 					(json!(value), Some(id))
@@ -595,81 +749,19 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 		digest: &str,
 		result: &Value,
 	) -> Result<()> {
-		let result: NativeResult<()> = async {
-			let current: i64 = {
-				let query_bind_1 = task;
-				crate::database::native::query_scalar(
-					&Query::select()
-						.column(Alias::new("revision"))
-						.from(Alias::new("tasks"))
-						.and_where(SimpleExpr::CustomWithExpr(
-							"(id=?)".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
-						.to_string(PostgresQueryBuilder),
-				)
-				.scalar_one(&mut **self.access.tx)
-				.await?
-			};
-			{
-				let query_bind_1 = grant;
-				let query_bind_2 = current;
-				crate::database::native::query(
-					&Query::update()
-						.table(Alias::new("authorization_remote_execution"))
-						.value_expr(
-							Alias::new("task_revision"),
-							SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_2.to_owned()).into()],
-							),
-						)
-						.and_where(SimpleExpr::CustomWithExpr(
-							"(grant_id=?)".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
-						.to_string(PostgresQueryBuilder),
-				)
-				.execute(&mut **self.access.tx)
-				.await?
-			};
-			crate::database::native::query(
-				&Query::insert()
-					.into_table(Alias::new("authorization_remote_commands"))
-					.columns(
-						["grant_id", "request_key", "digest", "result", "tenant"].map(Alias::new),
-					)
-					.from_subquery(
-						Query::select()
-							.expr(Expr::cust("$1"))
-							.expr(Expr::cust("$2"))
-							.expr(Expr::cust("$3"))
-							.expr(Expr::cust("$4"))
-							.expr(crate::database::scope::tenant())
-							.to_owned(),
-					)
-					.to_string(PostgresQueryBuilder),
-			)
-			.bind(grant)
-			.bind(key)
-			.bind(digest)
-			.bind(result)
-			.execute(&mut **self.access.tx)
-			.await?;
-			Ok(())
-		}
-		.await;
-		result.map_err(Into::into)
+		super::persist_replay(self.access, grant, task, key, digest, result)
+			.await
+			.map_err(Into::into)
 	}
 	async fn live(&mut self, grant: Uuid) -> Result<bool> {
 		crate::authorization::remote::live(self.access, grant)
 			.await
 			.map_err(Into::into)
 	}
-	async fn thread_search(&mut self, thread: Uuid, input: &Value) -> Result<Value> {
-		super::search::thread_search(self.access, &self.runtime.store, thread, input)
-			.await
-			.map_err(Into::into)
+	async fn thread_search(&mut self, _thread: Uuid, _input: &Value) -> Result<Value> {
+		Err(aidash_application::Error::Internal(
+			"remote thread_search must execute outside the command transaction (ADR 0234)".into(),
+		))
 	}
 	async fn memory_deletion_notices(&mut self, grant: Uuid) -> Result<Value> {
 		let result: NativeResult<Value> = async {
@@ -683,30 +775,90 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 		.await;
 		result.map_err(Into::into)
 	}
+	async fn memory_start_l0(&mut self, grant: Uuid, _share_intended: bool) -> Result<Value> {
+		// A grant never gets Personal L0, so sharing intent has nothing to omit.
+		let memory = crate::apps::knowledge::services::memory_lookup::l0::remote_start_l0(
+			&self.runtime.store,
+			self.access,
+			grant,
+			self.bindings,
+		)
+		.await?;
+		Ok(serde_json::to_value(memory)?)
+	}
+	async fn memory_hydrate_l0(
+		&mut self,
+		grant: Uuid,
+		documents: &[aidash_domain::memory::l0::DeliveredDocument],
+	) -> Result<Value> {
+		let content = crate::apps::knowledge::services::memory_lookup::l0::remote_hydrate_l0(
+			&self.runtime.store,
+			self.access,
+			grant,
+			self.bindings,
+			documents,
+		)
+		.await?;
+		Ok(content)
+	}
+	async fn memory_lookup(
+		&mut self,
+		grant: Uuid,
+		operation: &str,
+		mut input: Value,
+	) -> Result<Value> {
+		let pin = self.bindings.ok_or(aidash_application::Error::Forbidden)?;
+		let binding = pin.operation(operation)?;
+		let agent = pin
+			.definitions
+			.iter()
+			.find(|entry| entry.identity == pin.agent)
+			.ok_or(aidash_application::Error::Forbidden)?;
+		let config: aidash_domain::registry::bindings::AgentBindings =
+			serde_json::from_value(agent.definition.config.clone())?;
+		if config.excludes_memory_tool(&pin.agent, &binding.identity.id) {
+			return Err(aidash_application::Error::Forbidden);
+		}
+		binding.narrow.apply(&mut input)?;
+		let (request, ere) = aidash_domain::memory::lookup::Lookup::parse(operation, input)?;
+		let data = crate::apps::knowledge::services::memory_lookup::remote(
+			&self.runtime.store,
+			self.access,
+			grant,
+			request,
+			ere,
+		)
+		.await?;
+		Ok(serde_json::to_value(data)?)
+	}
 	async fn memory_recall(
+		&mut self,
+		_grant: Uuid,
+		_admission: Uuid,
+		_key: &str,
+		_query: &aidash_domain::memory::RecallQuery,
+		_reflect: bool,
+	) -> Result<Value> {
+		Err(aidash_application::Error::Internal(
+			"remote memory_recall must execute outside the command transaction (ADR 0234)".into(),
+		))
+	}
+	async fn memory_amend(
 		&mut self,
 		grant: Uuid,
 		admission: Uuid,
-		key: &str,
-		query: &aidash_domain::memory::RecallQuery,
-		reflect: bool,
+		_key: &str,
+		edit: &aidash_domain::memory::edit::Amend,
 	) -> Result<Value> {
-		let result: NativeResult<Value> = async {
-			let mut lease = crate::semantic::service::Lease::Inherited(self.access);
-			lease.lists();
-			crate::apps::knowledge::services::remote_memory::tools::recall(
-				&self.runtime.store,
-				&mut lease,
-				grant,
-				admission,
-				key,
-				query.clone(),
-				reflect,
-			)
-			.await
-		}
-		.await;
-		result.map_err(Into::into)
+		crate::apps::knowledge::services::memory_edit::remote(
+			&self.runtime.store,
+			self.access,
+			grant,
+			admission,
+			edit,
+		)
+		.await
+		.map_err(Into::into)
 	}
 	async fn memory_mutate(
 		&mut self,

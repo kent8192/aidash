@@ -50,7 +50,8 @@ impl Context {
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn retrieve(
 	store: &Store,
-	lease: &mut Lease<'_>,
+	outside: &mut aidash_application::OutsideTx,
+	saved: &memory::SavedLease,
 	run: &Run,
 	task: &Task,
 	inputs: &[(InputRead, String)],
@@ -99,76 +100,91 @@ pub(crate) async fn retrieve(
 	if !primary_automatic && agent.sources.is_empty() {
 		return Ok(Context::status(None));
 	}
-	crate::apps::execution::services::task_evidence::record(lease.tx(), run, task).await?;
-	let binding = bindings::load(&mut **lease.tx(), &run.metadata())
-		.await?
-		.ok_or_else(|| {
-			Error::Conflict("enabled memory requires a Home-issued participant".into())
-		})?;
-	if agent.memory.as_ref() != Some(&binding.provider) {
-		return Err(Error::Conflict("Run memory definition changed".into()));
-	}
-	let mut declared = if primary_automatic {
-		vec![(binding.bank.clone(), binding.provider.clone(), budget)]
-	} else {
-		vec![]
-	};
-	for reference in &agent.sources {
-		let entry = memory::definition(lease, &binding.bank.tenant, reference, "source").await?;
-		let source: SourceConfig = serde_json::from_value(entry.config.clone())?;
-		if let Some(access) = lease.access() {
-			access.track_registry(&[entry]).await?;
-		}
-		if source.max_tokens == 0 {
-			return Err(Error::Invalid(
-				"memory Source needs a finite token budget".into(),
-			));
-		}
-		let mut bank = binding.bank.clone();
-		if source.scope == SourceScope::Thread {
-			bank.participant = None;
-		}
-		declare_bank(&mut declared, bank, source.memory, source.max_tokens);
-	}
-	let query = aidash_application::execution::semantic_context::query_material(
-		run,
-		task,
-		inputs,
-		aidash_domain::context::source::MAX_SOURCE_BYTES,
-	)?
-	.text;
-	let boundary = match key {
-		Some(key) => serde_json::to_value(key)?,
-		None => {
-			json!({"task_revision":task.revision,"inputs":inputs.iter().map(|(read,_)|read).collect::<Vec<_>>(),"step":run.step,"run_revision":run.revision})
-		}
-	};
+	let (binding, declared, query, boundary) = saved
+		.scoped(outside, store, run.thread_id, async |lease| {
+			crate::apps::execution::services::task_evidence::record(lease.tx(), run, task).await?;
+			let binding = bindings::load(lease.tx(), &run.metadata())
+				.await?
+				.ok_or_else(|| {
+					Error::Conflict("enabled memory requires a Home-issued participant".into())
+				})?;
+			if agent.memory.as_ref() != Some(&binding.provider) {
+				return Err(Error::Conflict("Run memory definition changed".into()));
+			}
+			let mut declared = if primary_automatic {
+				vec![(binding.bank.clone(), binding.provider.clone(), budget)]
+			} else {
+				vec![]
+			};
+			for reference in &agent.sources {
+				let entry =
+					memory::definition(lease, &binding.bank.tenant, reference, "source").await?;
+				let source: SourceConfig = serde_json::from_value(entry.config.clone())?;
+				if let Some(access) = lease.access() {
+					access.track_registry(&[entry]).await?;
+				}
+				if source.max_tokens == 0 {
+					return Err(Error::Invalid(
+						"memory Source needs a finite token budget".into(),
+					));
+				}
+				let mut bank = binding.bank.clone();
+				if source.scope == SourceScope::Thread {
+					bank.participant = None;
+				}
+				declare_bank(&mut declared, bank, source.memory, source.max_tokens);
+			}
+			let query = aidash_domain::context::source::QueryMaterial::for_task(
+				task,
+				inputs,
+				aidash_domain::context::source::MAX_SOURCE_BYTES,
+			)
+			.text;
+			let boundary = match key {
+				Some(key) => serde_json::to_value(key)?,
+				None => {
+					json!({"task_revision":task.revision,"inputs":inputs.iter().map(|(read,_)|read).collect::<Vec<_>>(),"step":run.step,"run_revision":run.revision})
+				}
+			};
+			Ok((binding, declared, query, boundary))
+		})
+		.await?;
 	let mut delivered = Vec::new();
 	let mut envelope =
 		json!({"home":store.deployment,"binding":binding,"boundary":boundary,"banks":[]});
 	// UTF-8 bytes are the declared conservative tokenizer's token upper bound.
 	// Count wrappers, identity, roles and complete source envelopes as well.
 	for (ordinal, (bank, provider, declared_tokens)) in declared.into_iter().enumerate() {
-		memory::scope(store, lease, &bank, "memory.read").await?;
-		memory::bank_provider(lease, &bank, &provider).await?;
-		let policy = memory::policy(lease, &bank.tenant, &provider).await?;
-		let roles = json!({"extraction":policy.extraction,"derivation":policy.derivation,"reflection":policy.reflection,"embedding":policy.embedding,"reranker":policy.reranker,"tokenizer":policy.tokenizer});
-		let mut dependencies =
-			vec![memory::definition(lease, &bank.tenant, &provider, "memory").await?];
-		for (reference, kind) in policy.role_references() {
-			dependencies.push(memory::definition(lease, &bank.tenant, reference, kind).await?);
-		}
-		if let Some(access) = lease.access() {
-			access.track_memory_registry(&dependencies).await?;
-		}
-		let tokenizer: TokenizerConfig = serde_json::from_value(
-			memory::definition(lease, &bank.tenant, &policy.tokenizer, "tokenizer")
-				.await?
-				.config,
-		)?;
-		match tokenizer {
-			TokenizerConfig::Utf8UpperBound => {}
-		}
+		let (policy, roles, exists) = saved
+			.scoped(outside, store, bank.thread, async |lease| {
+				memory::scope(store, lease, &bank, "memory.read").await?;
+				memory::bank_provider(lease, &bank, &provider).await?;
+				let policy = memory::policy(lease, &bank.tenant, &provider).await?;
+				let roles = json!({"extraction":policy.extraction,"derivation":policy.derivation,"reflection":policy.reflection,"embedding":policy.embedding,"reranker":policy.reranker,"tokenizer":policy.tokenizer});
+				let mut dependencies =
+					vec![memory::definition(lease, &bank.tenant, &provider, "memory").await?];
+				for (reference, kind) in policy.role_references() {
+					dependencies.push(
+						memory::definition(lease, &bank.tenant, reference, kind).await?,
+					);
+				}
+				if let Some(access) = lease.access() {
+					access.track_memory_registry(&dependencies).await?;
+				}
+				let tokenizer: TokenizerConfig = serde_json::from_value(
+					memory::definition(lease, &bank.tenant, &policy.tokenizer, "tokenizer")
+						.await?
+						.config,
+				)?;
+				match tokenizer {
+					TokenizerConfig::Utf8UpperBound => {}
+				}
+				let exists = repository::bank_id(lease, &bank, false)
+					.await?
+					.is_some();
+				Ok((policy, roles, exists))
+			})
+			.await?;
 		let placeholder =
 			json!({"bank":bank,"provider":provider,"roles":roles,"recall":{"status":"no_space"}});
 		let mut trial = envelope.clone();
@@ -189,7 +205,7 @@ pub(crate) async fn retrieve(
 			.min(policy.bounds.max_context_tokens);
 		let recall = if max_tokens == 0 {
 			Recall::NoSpace
-		} else if repository::bank_id(lease, &bank, false).await?.is_none() {
+		} else if !exists {
 			Recall::Empty
 		} else {
 			let limited_query = RecallQuery {
@@ -203,7 +219,8 @@ pub(crate) async fn retrieve(
 			)?;
 			let result = memory::operate_staged(
 				store,
-				lease,
+				outside,
+				saved,
 				Operation {
 					operation_id: memory::request_id(run.id, &key)?,
 					provider: provider.clone(),
@@ -348,7 +365,7 @@ pub(crate) trait CorpusReads: Send {
 }
 impl CorpusReads for crate::database::native::InScope<'_> {
 	fn executor(&mut self) -> impl crate::database::native::Executor + '_ {
-		*self
+		self.reborrow()
 	}
 }
 impl<T: reinhardt::db::backends::TransactionExecutor + ?Sized> CorpusReads for &mut T {
@@ -463,7 +480,7 @@ pub(crate) async fn recheck(
 		for bank in observed["memory"]["banks"].as_array().into_iter().flatten() {
 			for item in bank["recall"]["units"].as_array().into_iter().flatten() {
 				let unit: Unit = serde_json::from_value(item.clone())?;
-				current_unit(store, lease, &unit).await?;
+				current_unit(store, lease, run, &unit).await?;
 			}
 		}
 
@@ -478,13 +495,85 @@ pub(crate) async fn recheck(
 	Ok(())
 }
 
-async fn current_unit(store: &Store, lease: &mut Lease<'_>, unit: &Unit) -> Result<()> {
+pub(crate) async fn current_unit(
+	store: &Store,
+	lease: &mut Lease<'_>,
+	run: &Run,
+	unit: &Unit,
+) -> Result<()> {
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+	// Peek at the bank's settings unlocked so `sharing::Reader::for_bank`
+	// (Tenants 160 -> Threads 1560 -> AuthorizationThreads 1570 ->
+	// MemoryTenantScope 2640) runs BEFORE `scope` (2650/2660/2730) and
+	// `units::load` (2800).
+	let builtin_id = aidash_domain::registry::bindings::memory_defaults::MEMORY_ID;
+	let builtin_version = aidash_domain::registry::bindings::memory_defaults::VERSION;
+	let preview_provider = if let Some(bank_id) =
+		super::super::repositories::native_memory::bank_id(lease, &unit.bank, false).await?
+	{
+		crate::database::native::query(
+			&Query::select()
+				.columns(["provider_id", "provider_version"].map(Alias::new))
+				.from(Alias::new("memory_bank_settings"))
+				.and_where(Expr::col("bank_id").eq(Expr::value(bank_id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_optional(&mut **lease.tx())
+		.await?
+		.map(|row| -> Result<aidash_domain::registry::EntityRef> {
+			Ok(aidash_domain::registry::EntityRef {
+				id: row.try_get("provider_id")?,
+				version: row.try_get("provider_version")?,
+			})
+		})
+		.transpose()?
+	} else {
+		None
+	};
+	let preview_builtin = preview_provider
+		.as_ref()
+		.is_none_or(|p| p.id == builtin_id && p.version == builtin_version);
+	let metadata = run.metadata();
+	let reader = if preview_builtin {
+		Some(
+			super::super::repositories::sharing::Reader::for_bank(lease, &unit.bank, &metadata)
+				.await?,
+		)
+	} else {
+		None
+	};
 	super::native_memory::scope(store, lease, &unit.bank, "memory.read").await?;
 	let current = super::super::repositories::units::load(lease, unit.id, false).await?;
 	if current.as_ref() != Some(unit) || !unit.visible() {
 		return Err(Error::RemoteSemantic(
 			crate::semantic::remote::Failure::Invalidated,
 		));
+	}
+	// A bank without settings is the initial Built-in Memory bank. Its Units
+	// still need the requester's Thread read; only an explicitly non-built-in
+	// settings row may skip the check.
+	let settings = super::super::repositories::bank_settings::get(lease, &unit.bank).await?;
+	let provider = settings
+		.as_ref()
+		.map(|settings| settings.provider.clone())
+		.unwrap_or_else(|| aidash_domain::registry::EntityRef {
+			id: builtin_id.into(),
+			version: builtin_version.into(),
+		});
+	if provider.id == builtin_id && provider.version == builtin_version {
+		let policy = memory::policy(lease, &unit.bank.tenant, &provider).await?;
+		if let Some(reader) = reader {
+			if !reader
+				.permits(lease, unit, policy.bounds.max_graph_visits)
+				.await?
+			{
+				return Err(Error::Forbidden);
+			}
+		} else {
+			return Err(Error::Conflict("memory bank policy changed".into()));
+		}
 	}
 	Ok(())
 }
@@ -497,7 +586,7 @@ pub(crate) async fn accept(
 	units: &[Unit],
 ) -> Result<()> {
 	for unit in units {
-		current_unit(store, lease, unit).await?;
+		current_unit(store, lease, run, unit).await?;
 	}
 	if !units.is_empty() {
 		super::super::repositories::memory_reads::record(lease, run.id, units).await?;

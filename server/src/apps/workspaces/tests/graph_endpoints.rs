@@ -26,12 +26,12 @@ async fn missing_and_foreign_task_edges_cannot_create_partial_records(
 	let foreign = create(
 		&member,
 		&other_path,
-		&json!({"title":"Foreign","description":"Other thread"}),
+		&json!({"title":"Foreign","description":"Other thread","parent_id":other["task"]["id"]}),
 	)
 	.await;
 	for (target, status) in [(json!(Uuid::new_v4()), 403), (foreign["id"].clone(), 403)] {
 		for field in ["parent_id", "dependencies"] {
-			let mut input = json!({"title":"Rejected","description":"Invalid edge"});
+			let mut input = json!({"title":"Rejected","description":"Invalid edge","parent_id":home["task"]["id"]});
 			input[field] = if field == "dependencies" {
 				json!([target])
 			} else {
@@ -44,14 +44,13 @@ async fn missing_and_foreign_task_edges_cannot_create_partial_records(
 		}
 	}
 	let home_id = serde_json::from_value::<Uuid>(home["id"].clone()).unwrap();
-	assert!(
-		Task::objects()
-			.filter(Task::field_thread_id().eq(home_id))
-			.all_with_db(&mut app.database.lease.handle())
-			.await
-			.unwrap()
-			.is_empty()
-	);
+	let home_tasks = Task::objects()
+		.filter(Task::field_thread_id().eq(home_id))
+		.all_with_db(&mut app.database.lease.handle())
+		.await
+		.unwrap();
+	assert_eq!(home_tasks.len(), 1);
+	assert_eq!(json!(home_tasks[0].id), home["task"]["id"]);
 	assert!(
 		TaskDependency::objects()
 			.all()
@@ -60,14 +59,15 @@ async fn missing_and_foreign_task_edges_cannot_create_partial_records(
 			.unwrap()
 			.is_empty()
 	);
-	assert!(
+	assert_eq!(
 		Event::objects()
 			.filter(Event::field_thread_id().eq(Some(home_id)))
 			.filter(Event::field_kind().eq("task.created".to_owned()))
 			.all_with_db(&mut app.database.lease.handle())
 			.await
 			.unwrap()
-			.is_empty()
+			.len(),
+		1
 	);
 }
 
@@ -85,7 +85,7 @@ async fn diamond_graph_reachability_is_bounded_and_combined_cycles_are_rejected(
 		let dependencies = levels.last().cloned().unwrap_or_default();
 		let mut level = vec![];
 		for side in ["left", "right"] {
-			let task = create(&member, &path, &json!({"title":format!("{depth}-{side}"),"description":"Shared ancestors","dependencies":dependencies})).await;
+			let task = create(&member, &path, &json!({"title":format!("{depth}-{side}"),"description":"Shared ancestors","dependencies":dependencies,"parent_id":home["task"]["id"]})).await;
 			level.push(task["id"].clone());
 		}
 		levels.push(level);
@@ -110,7 +110,7 @@ async fn diamond_graph_reachability_is_bounded_and_combined_cycles_are_rejected(
 			.await
 			.unwrap()
 			.len(),
-		40
+		41
 	);
 	assert_eq!(
 		TaskDependency::objects()
@@ -135,13 +135,13 @@ async fn concurrent_parent_and_dependency_changes_cannot_commit_a_cycle(
 	let left = create(
 		&member,
 		&path,
-		&json!({"title":"Left","description":"Root"}),
+		&json!({"title":"Left","description":"Left branch","parent_id":home["task"]["id"]}),
 	)
 	.await;
 	let right = create(
 		&member,
 		&path,
-		&json!({"title":"Right","description":"Root"}),
+		&json!({"title":"Right","description":"Right branch","parent_id":home["task"]["id"]}),
 	)
 	.await;
 	let first = json!({"title":"First child","description":"Left to right","parent_id":left["id"],"dependencies":[right["id"]]});
@@ -173,7 +173,7 @@ async fn concurrent_parent_and_dependency_changes_cannot_commit_a_cycle(
 			.await
 			.unwrap()
 			.len(),
-		3
+		4
 	);
 	assert_eq!(
 		TaskDependency::objects()
@@ -191,6 +191,6 @@ async fn concurrent_parent_and_dependency_changes_cannot_commit_a_cycle(
 			.await
 			.unwrap()
 			.len(),
-		3
+		4
 	);
 }

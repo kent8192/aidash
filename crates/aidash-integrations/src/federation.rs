@@ -85,7 +85,8 @@ impl HttpTransport {
 			let client = self.endpoints.client(endpoint)?;
 			// Composite authority operations make further bounded peer calls. Native
 			// retrieval also executes separately bounded provider attempts before its
-			// receipt is finalized; the outer request must allow those calls to finish.
+			// receipt is finalized. A Duty event can admit and hand off a Run before
+			// returning its receipt.
 			let timeout = if path == "/scoped/semantic/query" {
 				Duration::from_secs(120)
 			} else if let Some(budget) =
@@ -95,16 +96,12 @@ impl HttpTransport {
 				budget
 			} else if matches!(
 				path,
-				"/scoped/execution/inspect" | "/scoped/generation/prepare"
+				"/scoped/execution/inspect" | "/scoped/generation/prepare" | "/scoped/duty-events"
 			) || path.starts_with("/scoped/execution/admissions")
+				|| path.starts_with("/scoped/execution/topology-migrations/")
 				|| path.starts_with("/scoped/usage/")
 			{
-				aidash_application::federation::authority::HOME_REQUEST_TIMEOUT
-			} else if path == "/scoped/graph" {
-				// The peer's projection may itself wait up to 10 s on a third Node
-				// that does not answer, and its dependency walk up to 20 s. Outlast
-				// that so the page arrives with its unconfirmed count (#799).
-				Duration::from_secs(30)
+				aidash_application::federation::authority::home_request_budget()
 			} else {
 				Duration::from_secs(10)
 			};
@@ -138,7 +135,7 @@ impl HttpTransport {
 			let token = claims
 				.mint(&Signing(key.as_ref()))
 				.await
-				.map_err(|_| Error::External("the Deployment Key could not sign".into()))?;
+				.map_err(|_| Error::Internal(String::from("the Deployment Key could not sign")))?;
 			let method = reqwest::Method::from_bytes(method.as_bytes())
 				.map_err(|_| Error::Invalid("invalid peer method".into()))?;
 			let mut request = client

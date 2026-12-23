@@ -15,7 +15,7 @@ use crate::apps::identity::serializers::tenants::{
 };
 use crate::apps::identity::services::http_auth::bearer;
 use crate::apps::workspaces::serializers::tasks::PageQuery;
-use crate::authorization::{access::NativeAccess, identity::Actor};
+use crate::authorization::identity::Actor;
 use crate::database::native::Pool;
 use crate::federation::Federation;
 use crate::http::validate;
@@ -108,15 +108,15 @@ impl Tenants {
 	/// such as a Subject Credential, is refused. A browser session's origin is
 	/// returned with it: the creation transaction rechecks the session, and a
 	/// Deployment Administrator's grant, under lock.
-	async fn creator(&self, headers: &HeaderMap) -> Result<(Creator, Option<BrowserOrigin>)> {
+	async fn creator(&self, headers: &HeaderMap) -> Result<(Creator, BrowserOrigin)> {
 		let f = &self.runtime;
 		let desktop = crate::apps::identity::repositories::desktop::access_token(headers).is_some();
 		if !desktop && let Some(token) = bearer(headers) {
-			return if crate::config::same_secret(token, &f.config.api_token) {
-				Ok((Creator::DeploymentAdministrator(None), None))
-			} else {
-				Err(Error::Forbidden)
-			};
+			if !super::deployment_administrator_token::recognizes(token) {
+				return Err(Error::Forbidden);
+			}
+			let origin = super::deployment_administrator_token::origin(f, token).await?;
+			return Ok((Creator::DeploymentAdministrator(origin.identity_id), origin));
 		}
 		let config = required_config(f)?;
 		let session = session_from_headers(f, headers).await?;
@@ -129,13 +129,13 @@ impl Tenants {
 			.and_then(|value| value.to_str().ok());
 		if context == Some("deployment_administrator") {
 			return Ok((
-				Creator::DeploymentAdministrator(Some(identity)),
-				Some(BrowserOrigin::unmapped(config, &session)),
+				Creator::DeploymentAdministrator(identity),
+				BrowserOrigin::unmapped(config, &session),
 			));
 		}
 		Ok((
 			Creator::Identity(identity),
-			Some(BrowserOrigin::unmapped(config, &session)),
+			BrowserOrigin::unmapped(config, &session),
 		))
 	}
 
@@ -156,21 +156,32 @@ impl Tenants {
 				// As at the authenticated write boundary, the identity, grant and
 				// session stay share-locked until the Tenant exists: a revocation
 				// committing meanwhile waits, or is seen here.
-				if let (Creator::DeploymentAdministrator(_), Some(origin)) = (creator, &origin) {
+				if let Creator::DeploymentAdministrator(_) = creator {
 					origin.require_deployment_administrator(tx, true).await?;
 				}
 				if let Creator::Identity(identity) = creator {
 					tenants::lock_creator(tx, identity).await?;
 					// Locked as Personal Tenant provisioning locks it: a
 					// disablement committing meanwhile waits, or is seen here.
-					let account = DashboardIdentity::objects()
-						.filter(DashboardIdentity::field_id().eq(identity))
-						.select_for_update()
-						.all_with_executor(tx)
-						.await
-						.map_err(reinhardt::core::exception::Error::from)?
-						.pop()
-						.ok_or(Error::Unauthorized)?;
+					let account = crate::database::lock_order::queries::query_optional_model::<
+						DashboardIdentity,
+					>(
+						tx,
+						crate::database::lock_order::LockResource::DashboardIdentities,
+						vec![crate::database::lock_order::LockKey::Uuid(identity)],
+						crate::database::lock_order::LockMode::Update,
+						None,
+						reinhardt::query::Query::select()
+							.column(reinhardt::query::ColumnRef::Asterisk)
+							.from(reinhardt::query::Alias::new(DashboardIdentity::table_name()))
+							.and_where(reinhardt::query::ExprTrait::eq(
+								reinhardt::query::Expr::col("id"),
+								reinhardt::query::Expr::value(identity),
+							))
+							.to_owned(),
+					)
+					.await?
+					.ok_or(Error::Unauthorized)?;
 					if account.disabled_at.is_some()
 						|| !f
 							.config
@@ -181,9 +192,7 @@ impl Tenants {
 					}
 					// The session, after the identity as at the write boundary:
 					// a logout committing meanwhile waits, or is seen here.
-					if let Some(origin) = &origin {
-						origin.session.current(tx, true).await?;
-					}
+					origin.session()?.current(tx, true).await?;
 					let now = database_time(tx).await?;
 					let (recent, total) = tenants::creations(tx, identity, now).await?;
 					tenancy::check_creation(&f.config.tenancy, now, &recent, total)
@@ -258,7 +267,7 @@ impl Tenants {
 			&f.store.pool,
 			f.config.deployment.as_str(),
 			identity,
-			&origin.session,
+			origin.session()?,
 		)
 		.await?
 		.into())
@@ -268,6 +277,7 @@ impl Tenants {
 	/// a browser Mapping, in the transaction that checks the authority.
 	pub(crate) async fn relabel(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -281,41 +291,42 @@ impl Tenants {
 		if identity.tenant != tenant {
 			return Err(Error::Forbidden);
 		}
-		let mut access = NativeAccess::begin(&self.runtime.store, &identity).await?;
-		let resource = Resource {
-			tenant: tenant.clone(),
-			kind: "tenant".into(),
-			id: tenant.clone(),
-			attributes: json!({}),
-		};
-		if let Err(error) = access.require(&resource, TENANT_UPDATE).await {
-			return access.finish(Err(error)).await;
-		}
-		let result = async {
-			let (tx, _) = access.tenant_transaction();
-			let label = tenants::relabel(tx, &tenant, &input.label).await?;
-			AdministrationActor::Identity {
-				identity: origin.identity_id,
-				mapping: origin.mapping_id,
-			}
-			.record(
-				tx,
-				AdministrationEvent {
-					action: TENANT_UPDATE,
-					identity: None,
-					registration: None,
-					mapping: None,
-					tenant: Some(&tenant),
-					// The event concerns the Tenant; who acted is in the actor.
-					subject: None,
-					invitation: None,
-				},
-			)
-			.await?;
-			Ok::<_, Error>(label)
-		}
-		.await;
-		let label = access.finish(result).await?;
+		let label = crate::authorization::access::Access::scoped(
+			outside,
+			&self.runtime.store,
+			&identity,
+			async |access| {
+				let resource = Resource {
+					tenant: tenant.clone(),
+					kind: "tenant".into(),
+					id: tenant.clone(),
+					attributes: json!({}),
+				};
+				access.require(&resource, TENANT_UPDATE).await?;
+				let tx = access.tx.as_mut();
+				let label = tenants::relabel(tx, &tenant, &input.label).await?;
+				AdministrationActor::Identity {
+					identity: origin.identity_id,
+					mapping: origin.mapping_id,
+				}
+				.record(
+					tx,
+					AdministrationEvent {
+						action: TENANT_UPDATE,
+						identity: None,
+						registration: None,
+						mapping: None,
+						tenant: Some(&tenant),
+						// The event concerns the Tenant; who acted is in the actor.
+						subject: None,
+						invitation: None,
+					},
+				)
+				.await?;
+				Ok(label)
+			},
+		)
+		.await?;
 		Ok(TenantLabel {
 			name: tenant,
 			label,

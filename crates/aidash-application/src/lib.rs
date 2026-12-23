@@ -3,6 +3,7 @@ pub mod accounts;
 pub mod authorization;
 pub mod browser;
 pub mod catalog;
+pub mod collections;
 pub mod connection_calls;
 pub mod connection_wait;
 pub mod context;
@@ -23,6 +24,10 @@ pub mod model_calls;
 pub mod nodes;
 pub mod oauth_connections;
 pub mod org_chart;
+pub mod outside_tx;
+pub use outside_tx::OutsideTx;
+pub mod task_group;
+pub use task_group::{TaskGroup, spawn_isolated};
 pub mod plan_connections;
 pub mod plugin_stdio;
 pub mod plugin_tools;
@@ -32,16 +37,60 @@ pub mod provider_access;
 pub mod provider_authorization;
 pub mod provider_credentials;
 pub mod recovery;
+/// Keyed suppression of repeated warnings (#1428).
+pub mod repeats;
 pub mod research;
 pub mod route_refusal;
 pub mod safety_stop;
 pub mod scratch;
+pub mod settlement_mappers;
 pub mod site_signins;
+pub mod subnode_journal;
 pub mod tenancy;
 pub mod tenant_secrets;
+pub mod upstream;
 pub mod usage;
+pub mod web_request;
+pub mod worker_budget;
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// A required placement resource was busy before this Pod could be used.
+/// A retry needs a new authorization boundary. The caller must still reconcile
+/// any other effects already issued for the invocation or its siblings.
+#[derive(Debug, thiserror::Error)]
+#[error("Task Pod placement is busy")]
+pub struct PlacementContention {
+	pub space: uuid::Uuid,
+	#[source]
+	source: Box<dyn std::error::Error + Send + Sync>,
+}
+
+impl PlacementContention {
+	pub fn new(space: uuid::Uuid, source: impl std::error::Error + Send + Sync + 'static) -> Self {
+		Self {
+			space,
+			source: Box::new(source),
+		}
+	}
+}
+
+/// A domain refusal becomes this layer's own, so a branch on a refusal need not look inside
+/// [`Error::Domain`].
+impl From<aidash_domain::Error> for Error {
+	fn from(error: aidash_domain::Error) -> Self {
+		match error {
+			aidash_domain::Error::ForbiddenBecause(reason) => Self::ForbiddenBecause(reason),
+			error => Self::Domain(error),
+		}
+	}
+}
+
+impl From<PlacementContention> for Error {
+	fn from(contention: PlacementContention) -> Self {
+		Self::TemporaryDatabase(Box::new(contention))
+	}
+}
 
 /// Errors at the use-case boundary contain no transport or database types.
 #[derive(Debug, thiserror::Error)]
@@ -52,17 +101,32 @@ pub enum Error {
 	#[error("{}", .0.code())]
 	Connection(aidash_domain::agent_plugin::ConnectionCause),
 	#[error(transparent)]
-	Domain(#[from] aidash_domain::Error),
+	Domain(aidash_domain::Error),
 	#[error(transparent)]
 	Json(#[from] serde_json::Error),
 	#[error("{0}")]
 	Invalid(String),
+	/// A document the caller supplied failed its own rules. Each violation
+	/// names the path to fix; the HTTP envelope lists them under `violations`.
+	#[error("the document has {} violations", .0.len())]
+	InvalidDocument(Vec<aidash_domain::topology::Violation>),
 	#[error("{0}")]
 	Conflict(String),
+	#[error(
+		"STALE_TASK_POD_READ: Task Pod placement changed. Submit a new file read or search to resolve the current placement, or verify the published attachment in its Thread."
+	)]
+	StaleTaskPodRead,
+	#[error("{0}")]
+	RecipientInputLimit(String),
 	#[error("QUEUE_LIMIT")]
 	QueueLimit,
-	#[error("Waiting for Task Pod capacity")]
-	TaskPodCapacityPending,
+	#[error("Waiting for Task Pod capacity: {}", .0.reason)]
+	TaskPodCapacityPending(CapacityPending),
+	/// The Task's completion was accepted and left to its Card Writer, which
+	/// settles the work the Task held and ends the Run (Settle Wait, ADR
+	/// 0222). The worker no longer holds the Run and stops here.
+	#[error("SETTLING")]
+	Settling,
 	/// Someone else decided the approval first (ADR 0135). Only a person who
 	/// may decide it now is told who and how.
 	#[error("APPROVAL_ALREADY_DECIDED")]
@@ -80,6 +144,10 @@ pub enum Error {
 	/// Key, so nothing is sent to another Deployment.
 	#[error("federation_disabled")]
 	FederationDisabled,
+	/// The Card Writer refused a Conductor's wait or completion (ADR 0240 §6).
+	/// The Conductor thinks again with the denial as Goal feedback.
+	#[error(transparent)]
+	ConductorWaitDenied(Box<aidash_domain::conductor_wait::ConductorWaitDenial>),
 	/// The build's admission gate refused new work; the code is shown to the caller.
 	#[error("{0}")]
 	Refused(String),
@@ -87,6 +155,12 @@ pub enum Error {
 	Unauthorized,
 	#[error("forbidden")]
 	Forbidden,
+	/// A refusal that knows why. Callers read it exactly like [`Error::Forbidden`]; only code and
+	/// logs inside this Node see the reason. A branch on `Forbidden` takes both variants.
+	#[error("forbidden")]
+	ForbiddenBecause(aidash_domain::ForbiddenReason),
+	#[error("SCRATCH_ACCESS_DENIED: {0}")]
+	ScratchAccessDenied(&'static str),
 	/// The Run's authority refused a tool call; it pauses naming the tool and
 	/// the check. Everywhere else it is a [`Error::Forbidden`].
 	#[error("forbidden")]
@@ -100,8 +174,22 @@ pub enum Error {
 	RunHidden(aidash_domain::run_state::RunReadsBlock),
 	#[error("{0}")]
 	RemoteExecutionRefused(aidash_domain::federation::execution::Refusal),
+	/// A call to an outside service failed (ADR 0196). It shows the source's
+	/// own text; the service and operation go to logs.
+	#[error(transparent)]
+	Upstream(Box<upstream::UpstreamFailure>),
+	/// An invariant this process relies on broke: a poisoned lock, an
+	/// impossible state or a value that cannot be encoded.
 	#[error("{0}")]
-	External(String),
+	Internal(String),
+	/// A local dependency this process needs is not available, such as missing
+	/// configuration or a stopped supervisor.
+	#[error("{0}")]
+	Unavailable(String),
+	/// A Runner refusal with the call it answered (#1428). It is handled
+	/// like [`Error::Upstream`]; only logs read the call.
+	#[error(transparent)]
+	Runner(Box<ports::capabilities::execution_pod::RunnerRefusal>),
 	#[error("OAuth Client secret storage is unavailable")]
 	OAuthClientSecretsUnavailable,
 	/// This Deployment's Secret Store cannot hold MCP OAuth Connections.
@@ -160,11 +248,20 @@ pub enum Error {
 	InferenceStalled,
 	#[error("semantic backend unavailable or invalid; inspect index status and retry")]
 	SemanticUnavailable,
+	/// The Tenant had no Provider Credential bound for `provider` when the
+	/// Run was admitted, so the Run holds no pin for it (ADR 0041). This is
+	/// a missing binding, not a missing permission (#1476).
+	#[error(
+		"PROVIDER_UNAVAILABLE: the Tenant has no Provider Credential bound for provider {provider}, so this Run cannot use it; this is not an access problem and retrying will not help"
+	)]
+	ProviderUnbound { provider: String },
 	/// Native memory of this Home is closed while a write's outcome is unknown
 	/// (ADR 0083). It reopens by itself once reconciled, so a Run waits for it
 	/// (ADR 0129).
 	#[error("native memory is closed until its last write is reconciled; it reopens by itself")]
 	MemoryClosed,
+	#[error("journal_expired")]
+	JournalExpired,
 	/// A Budget that covers the Run is at its Hard Limit (#1012). `stop`
 	/// pauses the Run for a person; otherwise it sleeps until the Budget has
 	/// room again.
@@ -182,6 +279,8 @@ pub enum Error {
 	/// Typed context-recovery pause; never retried as transport.
 	#[error("{0}")]
 	Context(aidash_domain::context::recovery::Failure),
+	#[error("The Summary Allowance is exhausted")]
+	SummaryExhausted(aidash_domain::context::recovery::SummaryBlock),
 	/// Every Decider Route was unavailable in this decision. The step is
 	/// retried a bounded number of times before it pauses as
 	/// `decider_unavailable` (ADR 0066).
@@ -199,9 +298,14 @@ pub enum Error {
 	/// transport and never answered by a Provider Credential.
 	#[error("{0}")]
 	Plan(#[from] aidash_domain::plan_connections::Failure),
-	/// Provider-proven Context Overflow. Only this enters compact-and-retry.
+	/// A provider-proven input overflow may require a Summary.
 	#[error("the provider reported that the request exceeded its context window")]
 	ContextOverflow,
+	#[error("The Enterprise Broker rejected the request body before sending it to the provider")]
+	BrokerRequestBodyTooLarge,
+	/// A payload-size rejection requires fewer bytes and skips the Summary Stage.
+	#[error("{reason}")]
+	ProviderInputTooLarge { status: u16, reason: String },
 	/// A stored Binding snapshot pins a retired Projection Version or Harness Contract.
 	#[error("PROJECTION_RETIRED: {0}")]
 	ProjectionRetired(String),
@@ -221,6 +325,9 @@ pub enum Error {
 	/// Another transaction holds the Run row during an activation claim.
 	#[error("Run row lock contended")]
 	RunLockContended,
+	/// An activation delivery must retry the exact obligation after rollback.
+	#[error("Activation obligation busy")]
+	ActivationObligationBusy,
 	/// The Tenant Secret broker could not serve the call. A person cannot repair
 	/// this: the message names no broker reason, only the Deployment Administrator-side fault
 	/// and the correlation the broker logged.
@@ -247,11 +354,110 @@ pub enum Error {
 }
 
 impl Error {
+	/// [`Error::Forbidden`], with or without a reason. Refusals that callers see differently,
+	/// such as [`Error::AuthorityRefused`], are not included.
+	pub fn is_forbidden(&self) -> bool {
+		match self {
+			Self::Forbidden | Self::ForbiddenBecause(_) => true,
+			Self::Domain(error) => error.is_forbidden(),
+			_ => false,
+		}
+	}
+
+	/// Whether a repository refused a change with this error. It then decided so
+	/// before it asked for a commit, so nothing was stored. After any other
+	/// error the commit may have taken effect.
+	pub(crate) fn is_refusal(&self) -> bool {
+		self.is_forbidden()
+			|| matches!(
+				self,
+				Self::Conflict(_) | Self::Invalid(_) | Self::NotFound(_) | Self::Unauthorized
+			)
+	}
+	pub fn forbidden_reason(&self) -> Option<aidash_domain::ForbiddenReason> {
+		match self {
+			Self::ForbiddenBecause(reason) => Some(*reason),
+			Self::Domain(error) => error.forbidden_reason(),
+			_ => None,
+		}
+	}
+
+	/// Only the placement owner can identify the resource that caused a wait.
+	pub fn placement_contention(&self) -> Option<&PlacementContention> {
+		match self {
+			Self::TemporaryDatabase(source) => source.downcast_ref(),
+			_ => None,
+		}
+	}
+
+	pub fn is_placement_contention(&self) -> bool {
+		self.placement_contention().is_some()
+	}
+
+	/// An outside call failed, a Runner refused, or a local failure occurred
+	/// that recovery treats the same way (ADR 0196).
+	pub fn is_external(&self) -> bool {
+		matches!(
+			self,
+			Self::Upstream(_) | Self::Internal(_) | Self::Unavailable(_) | Self::Runner(_)
+		)
+	}
+
+	/// Why the Runner refused a request, when this is such a refusal.
+	pub fn runner_code(
+		&self,
+	) -> Option<&ports::capabilities::execution_pod::ExecutionPodErrorCode> {
+		match self {
+			Self::Runner(refusal) => Some(&refusal.code),
+			_ => None,
+		}
+	}
+
+	/// The text of a failure that was once `External(String)`: an outside
+	/// call, a broken invariant or an unavailable dependency. Code that still
+	/// compares such text uses this so every kind takes the same branch, as
+	/// `External` did (ADR 0196).
+	pub fn flattened_text(&self) -> Option<String> {
+		match self {
+			Self::Upstream(failure) => Some(failure.to_string()),
+			Self::Internal(message) | Self::Unavailable(message) => Some(message.clone()),
+			_ => None,
+		}
+	}
+
+	/// Whether this is one of the kinds that replaced `External(String)`.
+	pub fn is_flattened(&self) -> bool {
+		matches!(
+			self,
+			Self::Upstream(_) | Self::Internal(_) | Self::Unavailable(_)
+		)
+	}
+
+	/// A failed call to an outside service, keeping its source (ADR 0196).
+	pub fn upstream(
+		service: upstream::Service,
+		operation: &'static str,
+		source: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+	) -> Self {
+		Self::Upstream(Box::new(upstream::UpstreamFailure::new(
+			service, operation, source,
+		)))
+	}
+
+	/// What makes two failures "the same" for [`repeats::Repeats`]: a Runner
+	/// refusal's code and Task, otherwise the start of the message.
+	pub fn repeat_key(&self) -> String {
+		match self {
+			Self::Runner(refusal) => refusal.repeat_key(),
+			error => error.to_string().chars().take(160).collect(),
+		}
+	}
+
 	/// The transport stopped answering after dispatch. The invocation journal must
 	/// reconcile this call before another worker considers replay.
 	pub fn answer_may_be_lost(&self) -> bool {
 		match self {
-			Self::External(_) => true,
+			Self::Upstream(_) | Self::Internal(_) | Self::Unavailable(_) | Self::Runner(_) => true,
 			Self::Port(source) => {
 				source.is::<ports::capabilities::execution_pod::RunnerTimeout>()
 					|| source
@@ -260,6 +466,39 @@ impl Error {
 			}
 			_ => false,
 		}
+	}
+
+	/// Admission and request encoding can both stop a call before provider I/O.
+	pub fn provider_dispatch_blocked(&self) -> bool {
+		matches!(self, Self::Port(source) if source.is::<recovery::ProviderAdmissionWait>()
+			|| source.is::<ports::cache::PrefixViolation>())
+	}
+
+	/// The provider's refusal to take the request now (#1403).
+	pub fn provider_throttle(&self) -> Option<&recovery::ProviderThrottle> {
+		match self {
+			Self::Port(source) => source.downcast_ref(),
+			_ => None,
+		}
+	}
+
+	/// Pre-inference size refusals release the reservation and carry no usage.
+	pub fn input_rejection(&self) -> Option<aidash_domain::context::recovery::InputRejection> {
+		use aidash_domain::context::recovery::InputRejection;
+		match self {
+			Self::ProviderInputTooLarge { .. } => Some(InputRejection::ProviderInputTooLarge),
+			Self::BrokerRequestBodyTooLarge => Some(InputRejection::BrokerRequestBodyTooLarge),
+			Self::ContextOverflow => Some(InputRejection::ContextOverflow),
+			_ => None,
+		}
+	}
+
+	/// The provider answered with a refusal, including a Throttle.
+	pub fn provider_refused(&self) -> bool {
+		matches!(
+			self,
+			Self::ProviderRejected { .. } | Self::ProviderInputTooLarge { .. }
+		) || self.provider_throttle().is_some()
 	}
 
 	/// Billable usage of a completed provider call, including a terminal one.
@@ -319,3 +558,19 @@ pub mod egress;
 pub mod oauth_clients;
 pub mod provider_tools;
 pub mod subnodes;
+
+/// Why a Task waits for room for its Task Pod, and how long it has waited
+/// (#1384 decision 10).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapacityPending {
+	pub reason: String,
+	pub waited_seconds: u64,
+}
+
+impl CapacityPending {
+	/// How long to wait before trying again: as long as the Task has already
+	/// waited, from 1 to 30 seconds, so the wait doubles (#1384 decision 10).
+	pub fn retry_after(&self) -> std::time::Duration {
+		std::time::Duration::from_secs(self.waited_seconds.clamp(1, 30))
+	}
+}

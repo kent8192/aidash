@@ -21,14 +21,16 @@ fn run() -> RunMetadata {
 		ledger_worker_ready: true,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: None,
-		lease_until: None,
 		updated_at: chrono::Utc::now(),
 	}
 }
 fn message(run: &RunMetadata, key: &str) -> Message {
 	Message {
+		causing_event: None,
+		dedup_key: None,
+		trace_id: None,
 		id: Uuid::new_v4(),
 		thread_id: run.thread_id,
 		sender: "human".into(),

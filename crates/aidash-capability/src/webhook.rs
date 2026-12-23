@@ -1,0 +1,138 @@
+//! A capability to verify one Duty webhook against a pinned Secret Manager version.
+use crate::{Failure, PublicKeys, SignError, TOKEN_TTL_SECS, TokenSigner, jws};
+use hmac::{Hmac, Mac};
+use secrecy::{ExposeSecret, SecretString};
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use std::collections::BTreeMap;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+const TOKEN_TYPE: &str = "aidash-webhook-verify+jwt";
+pub const VERIFY_PATH: &str = "/v1/webhooks/verify";
+pub const TOKEN_HEADER: &str = "x-aidash-webhook-verify";
+pub const SIGNATURE_HEADER: &str = "x-aidash-signature";
+pub const SECRET_PREFIX: &str = "webhook-";
+
+pub fn audience(tenant_secret_audience: &str) -> String {
+	format!("{tenant_secret_audience}:webhook-verify")
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Claims {
+	pub iss: String,
+	pub aud: String,
+	pub iat: u64,
+	pub exp: u64,
+	pub jti: Uuid,
+	pub kid: String,
+	pub tenant: String,
+	pub trigger: Uuid,
+	pub version: String,
+}
+
+fn valid_pin(version: &str) -> bool {
+	!version.starts_with('0')
+		&& version.parse::<u64>().is_ok_and(|id| id > 0)
+		&& version.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+pub async fn mint(claims: &Claims, signer: &dyn TokenSigner) -> Result<SecretString, SignError> {
+	jws::mint(claims, TOKEN_TYPE, &claims.kid, signer).await
+}
+
+impl PublicKeys {
+	pub fn verify_webhook(
+		&self,
+		token: &str,
+		issuers: &BTreeMap<String, String>,
+		audience: &str,
+		now: u64,
+	) -> Result<Claims, Failure> {
+		let (kid, claims): (String, Claims) =
+			jws::verify(token, TOKEN_TYPE, self).map_err(Failure::from)?;
+		if claims.kid != kid {
+			return Err(Failure::UnknownKid);
+		}
+		if issuers.get(&kid).ok_or(Failure::UnknownKid)? != &claims.iss || claims.aud != audience {
+			return Err(Failure::Audience);
+		}
+		if now >= claims.exp {
+			return Err(Failure::Expired);
+		}
+		if claims.iat > now
+			|| claims.exp <= claims.iat
+			|| claims.exp - claims.iat > TOKEN_TTL_SECS
+			|| claims.jti.is_nil()
+			|| claims.tenant.is_empty()
+			|| claims.tenant.len() > 256
+			|| claims.tenant.chars().any(char::is_control)
+			|| claims.trigger.get_version_num() != 7
+			|| !valid_pin(&claims.version)
+		{
+			return Err(Failure::ClaimViolation);
+		}
+		Ok(claims)
+	}
+}
+
+#[derive(Serialize)]
+struct SecretPayload<'a> {
+	tenant: &'a str,
+	trigger: Uuid,
+	value: &'a str,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredSecret {
+	tenant: String,
+	trigger: Uuid,
+	value: SecretString,
+}
+
+pub fn seal(
+	tenant: &str,
+	trigger: Uuid,
+	value: &SecretString,
+) -> Result<Zeroizing<Vec<u8>>, serde_json::Error> {
+	serde_json::to_vec(&SecretPayload {
+		tenant,
+		trigger,
+		value: value.expose_secret(),
+	})
+	.map(Zeroizing::new)
+}
+
+pub fn verify_sealed(claims: &Claims, bytes: &[u8], body: &[u8], signature: Option<&str>) -> bool {
+	serde_json::from_slice::<StoredSecret>(bytes).is_ok_and(|stored| {
+		stored.tenant == claims.tenant
+			&& stored.trigger == claims.trigger
+			&& signature_valid(stored.value.expose_secret(), body, signature)
+	})
+}
+
+/// Check the HMAC over the exact request body in constant time.
+pub fn signature_valid(secret: &str, body: &[u8], signature: Option<&str>) -> bool {
+	let Some(tag) = signature.and_then(|value| value.trim().strip_prefix("sha256=")) else {
+		return false;
+	};
+	if tag.len() != 64 {
+		return false;
+	}
+	let mut bytes = [0; 32];
+	for (index, byte) in bytes.iter_mut().enumerate() {
+		let Some(decoded) = tag
+			.get(index * 2..index * 2 + 2)
+			.and_then(|hex| u8::from_str_radix(hex, 16).ok())
+		else {
+			return false;
+		};
+		*byte = decoded;
+	}
+	let mut mac =
+		Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC accepts every key length");
+	mac.update(body);
+	mac.verify_slice(&bytes).is_ok()
+}

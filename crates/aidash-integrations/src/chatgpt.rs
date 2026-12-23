@@ -1,6 +1,7 @@
 //! Sign in with ChatGPT's OAuth endpoints and plan model list (#159). Token
 //! responses carry Plan Tokens, so bodies are never logged or copied into
 //! errors; only fixed reasons leave this module.
+use aidash_application::upstream::Service;
 use aidash_application::{
 	Error, Result,
 	plan_connections::{Authorization, ExchangeRequest, Issued, RefreshFailure},
@@ -179,7 +180,11 @@ fn instant(value: &serde_json::Value) -> Option<DateTime<Utc>> {
 }
 
 fn unavailable() -> Error {
-	Error::External("Sign in with ChatGPT is temporarily unavailable".into())
+	Error::upstream(
+		Service::ModelProvider,
+		"sign in with ChatGPT",
+		"Sign in with ChatGPT is temporarily unavailable",
+	)
 }
 fn rejected() -> Error {
 	Error::Invalid("Sign in with ChatGPT rejected the authorization".into())
@@ -249,7 +254,7 @@ impl Authorization for ChatgptAuthorization {
 			.map_err(|error| match error {
 				// The signing keys could not be read: retryable, never a verdict
 				// on the authorization itself.
-				Error::External(_) => unavailable(),
+				Error::Upstream(_) | Error::Internal(_) | Error::Unavailable(_) => unavailable(),
 				_ => Error::Unauthorized,
 			})?;
 		let mut validation = Validation::new(Algorithm::RS256);
@@ -386,6 +391,8 @@ struct ListedModel {
 	#[serde(default)]
 	context_window: Option<u64>,
 	#[serde(default)]
+	max_context_window: Option<u64>,
+	#[serde(default)]
 	max_output_tokens: Option<u64>,
 }
 
@@ -401,12 +408,21 @@ fn listed(list: ModelList) -> Vec<PlanModel> {
 				.context_window
 				.and_then(|tokens| usize::try_from(tokens).ok())
 				.filter(|tokens| *tokens >= 2048);
+			let max_context_window = model
+				.max_context_window
+				.and_then(|tokens| usize::try_from(tokens).ok())
+				.filter(|tokens| *tokens >= 2048);
 			let max_output_tokens = model
 				.max_output_tokens
 				.and_then(|tokens| u32::try_from(tokens).ok())
 				.filter(|tokens| *tokens > 0)?;
 			let defaulted = context_window.is_none();
-			let context_window = context_window.unwrap_or(DEFAULT_CONTEXT_WINDOW);
+			let context_window = context_window.unwrap_or_else(|| {
+				max_context_window.map_or(DEFAULT_CONTEXT_WINDOW, |max| {
+					DEFAULT_CONTEXT_WINDOW.min(max)
+				})
+			});
+			let max_context_window = max_context_window.filter(|max| *max >= context_window);
 			Some(PlanModel {
 				display_name: model
 					.display_name
@@ -414,6 +430,7 @@ fn listed(list: ModelList) -> Vec<PlanModel> {
 					.unwrap_or_else(|| model.slug.clone()),
 				slug: model.slug,
 				context_window,
+				max_context_window,
 				max_output_tokens,
 				defaulted,
 			})

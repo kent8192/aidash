@@ -94,33 +94,7 @@ _Avoid_: Latest configuration, permanent execution grant
 The name by which a model addresses a bound Tool. An alias is distinct from the Tool's identity and authority.
 _Avoid_: Tool identity, catalog resource
 
-**Exposure policy**:
-The versioned rule, fixed with a Run's Binding snapshot, that decides which bound capabilities and Skill bodies a model request carries. An Agent definition that names none uses the legacy policy, which exposes every bound capability.
-_Avoid_: Tool selection, prompt policy
-
-**Discoverable capability**:
-A capability in a Run's Binding snapshot that current authority still permits the Run's model to find and describe. Being discoverable does not place its definition in a model request.
-_Avoid_: Eligible binding, available tool
-
-**Exposure set**:
-The capability definitions and Skill bodies carried by one model request. Only a capability in the Exposure set can be invoked by its Model alias.
-_Avoid_: Active tools, visible tools, tool list
-
-**Load**:
-A Run's model bringing a Discoverable capability into the Exposure set of its later requests. Loading never installs a package, widens authority, or changes the Binding snapshot.
-_Avoid_: Activate, enable, install
-
-**Unload**:
-A Run's model removing a loaded capability or Skill body from the Exposure set of its later requests. Mandatory exposure cannot be unloaded.
-_Avoid_: Deactivate, disable, evict
-
-**Mandatory exposure**:
-The capabilities a deferred Exposure policy always carries: the Required Bindings and the means to find, describe, load and unload capabilities. An Agent definition whose Mandatory exposure cannot fit its model is rejected rather than run with less.
-_Avoid_: Core tools, always-on tools, mandatory envelope
-
-**Eager binding**:
-A Binding its Agent definition places in the Exposure set from a Run's first request under a deferred Exposure policy. Eagerness affects only exposure, never authority.
-_Avoid_: Pinned tool, preloaded tool
+Capability exposure terms (**Exposure policy**, **Discoverable capability**, **Pinned Skill**, **Exposure set**, **Load**, **Unload**, **Mandatory exposure**, and **Eager binding**) are defined authoritatively in [CONTEXT.md](../../CONTEXT.md#capability-exposure).
 
 **Tool bundle**:
 A versioned group of separately declared Tool operations distributed and bound together. A bundle is distinct from an executable operation.
@@ -248,7 +222,7 @@ One provider call for one Run step or for one Sampling approval. It has a public
 _Avoid_: attempt (unqualified), request, claim
 
 **Tool call approval**:
-An eligible person's authorization for one exact call of a Tenant's HTTP or MCP tool or of page reading, which the Run waits for and then makes. It is decided by an Eligible approver and may be given once or as a Run grant. A call to a remote MCP server of an Agent Plugin needs one too; a call to its stdio MCP server does not, because that server is Sandboxed.
+An eligible person's authorization for an exact tool call. For External Preinstalled tools this applies to operations with effects (Internal Preinstalled tools follow their own confirmation contracts, such as ADR 0241). It is decided by an Eligible approver and may be given once or as a Run grant. A call to a remote MCP server of an Agent Plugin needs one too; a call to its stdio MCP server does not, because that server is Sandboxed.
 _Avoid_: External approval, workbench approval, external write approval
 
 **Sampling approval**:
@@ -260,5 +234,5 @@ An MCP server's request, made as part of one of its tool operations, for a perso
 _Avoid_: human request (the model's question), server question, form prompt
 
 **Run grant**:
-An approver's decision to admit a Run's later requests of the same kind to the same destination until it expires. For a Tool call approval the destination is one operation of the tool, and new user input does not end it; for page reading it is the page's host, and the grant also ends at the Run's next user input. For a Sampling approval the destination is one MCP server of an Agent Plugin, and new user input does not end it either.
+An approver's decision to admit a Run's later requests of the same kind to the same destination until it expires. For a Tool call approval the destination is one operation of the tool, and new user input does not end it; for an effectful Web request it includes the request's origin and ends at the Run's next user input. For a Sampling approval the destination is one MCP server of an Agent Plugin, and new user input does not end it either.
 _Avoid_: standing approval, allowlist, allow for this Run (the button, not the record)

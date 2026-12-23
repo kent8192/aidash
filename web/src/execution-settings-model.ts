@@ -1,0 +1,177 @@
+export const MIB = 1 << 20;
+export const DEFAULT_START_STORAGE_BYTES = 2 * 1024 ** 3;
+export const DEFAULT_FLOOR_STORAGE_BYTES = 1 * 1024 ** 3;
+
+export type PodCapacitySource = "built_in" | "deployment" | "tenant";
+
+export type TaskPodNumericField =
+  | "cpu_millis"
+  | "memory_bytes"
+  | "storage_bytes"
+  | "start_storage_bytes"
+  | "floor_storage_bytes";
+
+export interface TaskPodOverrideValues {
+  cpu_millis?: number | null;
+  memory_bytes?: number | null;
+  storage_bytes?: number | null;
+  start_storage_bytes?: number | null;
+  floor_storage_bytes?: number | null;
+  adaptive_storage?: boolean | null;
+}
+
+export interface TaskPodStateSnapshot {
+  task_pod: {
+    capacity: {
+      cpu_millis: number;
+      memory_bytes: number;
+      storage_bytes: number;
+    };
+    start_storage_bytes: number;
+    floor_storage_bytes: number;
+    adaptive_storage: boolean;
+    cpu_source: PodCapacitySource;
+    memory_source: PodCapacitySource;
+    storage_source: PodCapacitySource;
+    start_storage_source: PodCapacitySource;
+    floor_storage_source: PodCapacitySource;
+    adaptive_storage_source: PodCapacitySource;
+  };
+  task_pod_minimum?: TaskPodOverrideValues | null;
+  task_pod_maximum?: TaskPodOverrideValues | null;
+}
+
+export type TaskPodProblem =
+  | "taskPodInvalidSize"
+  | "taskPodOutOfDeploymentBounds"
+  | "taskPodInvalidStorageHierarchy"
+  | "taskPodAdaptiveDisabledByDeployment"
+  | "taskPodAdaptiveRequiredByDeployment";
+
+export const TASK_POD_RESOURCE_FIELDS: readonly {
+  field: TaskPodNumericField;
+  source:
+    | "cpu_source"
+    | "memory_source"
+    | "storage_source"
+    | "start_storage_source"
+    | "floor_storage_source";
+  unit: number;
+  label: string;
+}[] = [
+  { field: "cpu_millis", source: "cpu_source", unit: 1, label: "taskPodCpu" },
+  {
+    field: "memory_bytes",
+    source: "memory_source",
+    unit: MIB,
+    label: "taskPodMemory",
+  },
+  {
+    field: "storage_bytes",
+    source: "storage_source",
+    unit: MIB,
+    label: "taskPodStorage",
+  },
+  {
+    field: "start_storage_bytes",
+    source: "start_storage_source",
+    unit: MIB,
+    label: "taskPodStartStorage",
+  },
+  {
+    field: "floor_storage_bytes",
+    source: "floor_storage_source",
+    unit: MIB,
+    label: "taskPodFloorStorage",
+  },
+];
+
+export type TaskPodRawInput = Record<TaskPodNumericField, string> & {
+  adaptive_storage: string;
+};
+
+export type TaskPodParseResult =
+  | { ok: true; taskPod: TaskPodOverrideValues }
+  | { ok: false; error: TaskPodProblem };
+
+export function effectiveTaskPodField(
+  taskPod: TaskPodStateSnapshot["task_pod"],
+  field: TaskPodNumericField,
+): number {
+  switch (field) {
+    case "cpu_millis":
+      return taskPod.capacity.cpu_millis;
+    case "memory_bytes":
+      return taskPod.capacity.memory_bytes;
+    case "storage_bytes":
+      return taskPod.capacity.storage_bytes;
+    case "start_storage_bytes":
+      return taskPod.start_storage_bytes;
+    case "floor_storage_bytes":
+      return taskPod.floor_storage_bytes;
+  }
+}
+
+export function parseTaskPodForm(
+  raw: TaskPodRawInput,
+  current: TaskPodStateSnapshot,
+): TaskPodParseResult {
+  const minimum = current.task_pod_minimum ?? {};
+  const maximum = current.task_pod_maximum ?? {};
+  const taskPod: TaskPodOverrideValues = {};
+
+  for (const { field, unit } of TASK_POD_RESOURCE_FIELDS) {
+    const trimmed = (raw[field] ?? "").trim();
+    if (!trimmed) continue;
+    const numeric = Number(trimmed);
+    const scaled = Math.round(numeric * unit);
+    if (
+      !Number.isFinite(numeric) ||
+      numeric <= 0 ||
+      !Number.isSafeInteger(scaled) ||
+      scaled <= 0
+    ) {
+      return { ok: false, error: "taskPodInvalidSize" };
+    }
+    const min = minimum[field];
+    const max = maximum[field];
+    if ((min != null && scaled < min) || (max != null && scaled > max)) {
+      return { ok: false, error: "taskPodOutOfDeploymentBounds" };
+    }
+    taskPod[field] = scaled;
+  }
+
+  const adaptive = (raw.adaptive_storage ?? "").trim();
+  if (adaptive === "true") {
+    if (maximum.adaptive_storage === false) {
+      return { ok: false, error: "taskPodAdaptiveDisabledByDeployment" };
+    }
+    taskPod.adaptive_storage = true;
+  } else if (adaptive === "false") {
+    if (minimum.adaptive_storage === true) {
+      return { ok: false, error: "taskPodAdaptiveRequiredByDeployment" };
+    }
+    taskPod.adaptive_storage = false;
+  } else if (adaptive !== "") {
+    return { ok: false, error: "taskPodInvalidSize" };
+  }
+
+  const ceiling =
+    taskPod.storage_bytes ?? current.task_pod.capacity.storage_bytes;
+  const start =
+    taskPod.start_storage_bytes ??
+    (current.task_pod.start_storage_source === "deployment"
+      ? current.task_pod.start_storage_bytes
+      : Math.min(DEFAULT_START_STORAGE_BYTES, ceiling));
+  const floor =
+    taskPod.floor_storage_bytes ??
+    (current.task_pod.floor_storage_source === "deployment"
+      ? current.task_pod.floor_storage_bytes
+      : Math.min(DEFAULT_FLOOR_STORAGE_BYTES, start));
+
+  if (floor <= 0 || floor > start || start > ceiling) {
+    return { ok: false, error: "taskPodInvalidStorageHierarchy" };
+  }
+
+  return { ok: true, taskPod };
+}

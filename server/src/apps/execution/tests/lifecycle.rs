@@ -1,6 +1,6 @@
 use crate::endpoint::{EndpointFixture, endpoint};
 use aidash_server::apps::execution::services::lifecycle::ProcessLifecycle;
-use reinhardt::query::{Alias, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder};
+use reinhardt::query::{Alias, Expr, Query};
 use reinhardt::server::ShutdownCoordinator;
 use rstest::rstest;
 use std::time::Duration;
@@ -13,14 +13,25 @@ async fn readiness_bypasses_visibility_and_becomes_unavailable_while_draining(
 	// Arrange
 	let app = endpoint.await;
 	let shutdown = ShutdownCoordinator::new(Duration::from_secs(3));
-	ProcessLifecycle::register(&app.context, shutdown.clone());
-	let mut held = app.database.connection.begin().await.unwrap();
-	let sql = Query::select()
-		.column(Alias::new("singleton"))
-		.from(Alias::new("atomic_gate"))
-		.lock(LockType::Update)
-		.to_string(PostgresQueryBuilder);
-	held.fetch_one(&sql, vec![]).await.unwrap();
+	ProcessLifecycle::register_with_workload(
+		&app.context,
+		shutdown.clone(),
+		app.database.workload_directory(),
+	);
+	let mut held = app.database.begin_fixture().await;
+	aidash_server::database::lock_order::scalar_one::<i32>(
+		&mut *held,
+		aidash_server::database::lock_order::LockResource::AtomicGate,
+		vec![aidash_server::database::lock_order::LockKey::All],
+		aidash_server::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
+			.expr(Expr::value(1_i32))
+			.from(Alias::new("atomic_gate"))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
 	// Act
 	let locked = app.anonymous.get("/ready").await.unwrap();
 	shutdown.shutdown();
@@ -44,6 +55,11 @@ async fn database_outage_fails_readiness_without_failing_liveness(
 ) {
 	// Arrange
 	let app = endpoint.await;
+	ProcessLifecycle::register_with_workload(
+		&app.context,
+		ShutdownCoordinator::new(Duration::from_secs(3)),
+		app.database.workload_directory(),
+	);
 	assert_eq!(
 		app.anonymous.get("/ready").await.unwrap().status_code(),
 		200

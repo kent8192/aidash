@@ -37,16 +37,32 @@ pub struct ChannelAttachment {
 	pub position: i32,
 	#[field(null = true)]
 	pub content: Option<Vec<u8>>,
-	#[field(null = true)]
-	pub object_id: Option<uuid::Uuid>,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "channel_attachments_object_fkey",
+		db_index = false,
+		null = true,
+		on_delete = Cascade,
+		on_update = Restrict
+	)]
+	pub object: ForeignKeyField<crate::apps::execution::capabilities::models::CoreObjects>,
 	#[field(null = true)]
 	pub width: Option<i32>,
 	#[field(null = true)]
 	pub height: Option<i32>,
 	#[field(null = true)]
 	pub duration_ms: Option<i64>,
-	#[field(null = true)]
-	pub wav_object_id: Option<uuid::Uuid>,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "channel_attachments_wav_object_fkey",
+		db_index = false,
+		null = true,
+		on_delete = Cascade,
+		on_update = Restrict
+	)]
+	pub wav_object: ForeignKeyField<crate::apps::execution::capabilities::models::CoreObjects>,
 	#[field(field_type = "text", null = true)]
 	pub wav_sha256: Option<String>,
 	#[field(null = true)]
@@ -59,8 +75,12 @@ pub struct ChannelAttachment {
 	/// The Image Description its uploader wrote for an image (#622).
 	#[field(field_type = "text", null = true)]
 	pub description: Option<String>,
+	/// The Deliverable this is a copy of, when a Task attached it (ADR 0253).
+	#[field(null = true)]
+	pub deliverable_id: Option<uuid::Uuid>,
 }
 
+use crate::apps::workspaces::repositories::lineage::outputs::hand_over_attachments_in;
 use crate::{Error, Result};
 use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::backends::TransactionExecutor;
@@ -99,6 +119,20 @@ impl ChannelAttachment {
 			.next()
 			.map(Into::into))
 	}
+	/// Name the Deliverable that `id` is a copy of. Copies of the row keep it.
+	pub(crate) async fn set_deliverable_in(
+		tx: &mut dyn TransactionExecutor,
+		id: Uuid,
+		deliverable: aidash_domain::settlement::DeliverableId,
+	) -> Result<()> {
+		let (sql, values) = Query::update()
+			.table(Alias::new("channel_attachments"))
+			.value(Alias::new("deliverable_id"), deliverable.as_uuid())
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.build(PostgresQueryBuilder);
+		tx.execute(&sql, convert_values(values)).await?;
+		Ok(())
+	}
 	pub(crate) async fn has_media_in(
 		tx: &mut dyn TransactionExecutor,
 		message: Uuid,
@@ -111,6 +145,137 @@ impl ChannelAttachment {
 			.map_err(FrameworkError::from)?
 			.is_empty())
 	}
+	/// Attach the existing content objects (or legacy bytes) to a new
+	/// same-Tenant message. Both the message and its references commit together.
+	pub(crate) async fn copy_message(
+		tx: &mut dyn TransactionExecutor,
+		source: &aidash_domain::Message,
+		destination: &aidash_domain::Message,
+	) -> Result<()> {
+		let attachments = Self::objects()
+			.filter(Self::field_thread_id().eq(source.thread_id))
+			.filter(Self::field_message_key().eq(Some(source.id)))
+			.all_with_executor(&mut *tx)
+			.await
+			.map_err(FrameworkError::from)?;
+		let Some(tenant) = attachments.first().map(|file| file.tenant.clone()) else {
+			return Ok(());
+		};
+		let mut copies = Vec::with_capacity(attachments.len());
+		for mut attachment in attachments {
+			attachment.id = Uuid::new_v4();
+			copies.push(attachment.id);
+			attachment.idempotency_key = attachment.id;
+			attachment.thread_id = destination.thread_id;
+			attachment.thread = ForeignKeyField::new();
+			attachment.message_key = Some(destination.id);
+			attachment.planned_completion = None;
+			Self::objects()
+				.insert_with_executor(&mut *tx, &attachment)
+				.await
+				.map_err(FrameworkError::from)?;
+		}
+		hand_over_attachments_in(tx, &tenant, destination.thread_id, destination.id, &copies).await
+	}
+
+	/// Bind the previously verified local snapshots to the sender's private Thread.
+	pub(crate) async fn attach_exchange(
+		tx: &mut dyn TransactionExecutor,
+		sender: &aidash_domain::Message,
+		exchange: Uuid,
+		ids: &[Uuid],
+		capacity: &aidash_domain::capacity::DeploymentCapacity,
+	) -> Result<Vec<Self>> {
+		let sorted = crate::database::lock_order::SortedIds::new(ids.iter().copied());
+		let query = Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(Alias::new(Self::table_name()))
+			.and_where(Expr::col("thread_id").eq(Expr::value(sender.thread_id)))
+			.and_where(Expr::col("uploaded_by").eq(Expr::value(&sender.sender)))
+			.and_where(Expr::col("planned_completion").eq(Expr::value(exchange)))
+			.and_where(Expr::col("id").is_in(sorted.iter().copied().map(Expr::value)))
+			.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
+			.to_owned();
+		let mut files = crate::database::lock_order::queries::query_all_models::<Self>(
+			&mut *tx,
+			crate::database::lock_order::LockResource::ChannelAttachments,
+			sorted
+				.iter()
+				.copied()
+				.map(crate::database::lock_order::LockKey::Uuid)
+				.collect(),
+			crate::database::lock_order::LockMode::Update,
+			None,
+			query,
+			Some("id"),
+		)
+		.await?;
+		if files.len() != ids.len()
+			|| files
+				.iter()
+				.any(|file| file.message_key.is_some() || file.object_id.is_none())
+		{
+			return Err(Error::Conflict(
+				"The staged file exchange is unavailable.".into(),
+			));
+		}
+		let limits = crate::apps::execution::repositories::capacity_limits::effective(
+			&mut *tx,
+			&files[0].tenant,
+			capacity,
+		)
+		.await?;
+		let bytes = files.iter().fold(0u64, |total, file| {
+			total.saturating_add(file.size_bytes as u64)
+		});
+		limits.check_completion_attachments(files.len(), bytes)?;
+		files.sort_by_key(|file| ids.iter().position(|id| id == &file.id));
+		for (position, file) in files.iter_mut().enumerate() {
+			let (sql, values) = Query::update()
+				.table(Alias::new("channel_attachments"))
+				.value_expr(Alias::new("message_id"), Expr::value(sender.id))
+				.value_expr(Alias::new("position"), Expr::value(position as i32))
+				.and_where(Expr::col("id").eq(Expr::value(file.id)))
+				.build(PostgresQueryBuilder);
+			tx.execute(&sql, convert_values(values)).await?;
+			file.message_key = Some(sender.id);
+			file.position = position as i32;
+		}
+		hand_over_attachments_in(tx, &files[0].tenant, sender.thread_id, sender.id, ids).await?;
+		Ok(files)
+	}
+
+	pub(crate) fn exchanged_id(source: Uuid, destination_key: &str) -> Uuid {
+		Uuid::new_v5(&source, destination_key.as_bytes())
+	}
+
+	pub(crate) async fn copy_exchange(
+		tx: &mut dyn TransactionExecutor,
+		files: &[Self],
+		destination: &aidash_domain::Message,
+		key: &str,
+	) -> Result<()> {
+		let Some(tenant) = files.first().map(|file| file.tenant.as_str()) else {
+			return Ok(());
+		};
+		let mut copies = Vec::with_capacity(files.len());
+		for file in files {
+			let mut file = file.clone();
+			file.id = Self::exchanged_id(file.id, key);
+			copies.push(file.id);
+			file.idempotency_key = file.id;
+			file.thread_id = destination.thread_id;
+			file.thread = ForeignKeyField::new();
+			file.message_key = Some(destination.id);
+			file.planned_completion = None;
+			Self::objects()
+				.insert_with_executor(&mut *tx, &file)
+				.await
+				.map_err(FrameworkError::from)?;
+		}
+		hand_over_attachments_in(tx, tenant, destination.thread_id, destination.id, &copies).await
+	}
+
 	pub(crate) async fn stage_completion(
 		tx: &mut dyn TransactionExecutor,
 		input: CompletionAttachment<'_>,
@@ -168,16 +333,30 @@ impl ChannelAttachment {
 				"Invalid Completion Message attachment count".into(),
 			));
 		}
-		let rows = Self::objects()
-			.filter(Self::field_thread_id().eq(thread))
-			.filter(Self::field_uploaded_by().eq(sender.to_owned()))
-			.filter(Self::field_planned_completion().eq(Some(message)))
-			.filter(Self::field_id().is_in(ids.to_vec()))
-			.order_by(&["id"])
-			.select_for_update()
-			.all_with_executor(&mut *tx)
-			.await
-			.map_err(FrameworkError::from)?;
+		let sorted = crate::database::lock_order::SortedIds::new(ids.iter().copied());
+		let query = Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(Alias::new(Self::table_name()))
+			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+			.and_where(Expr::col("uploaded_by").eq(Expr::value(sender)))
+			.and_where(Expr::col("planned_completion").eq(Expr::value(message)))
+			.and_where(Expr::col("id").is_in(sorted.iter().copied().map(Expr::value)))
+			.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
+			.to_owned();
+		let rows = crate::database::lock_order::queries::query_all_models::<Self>(
+			&mut *tx,
+			crate::database::lock_order::LockResource::ChannelAttachments,
+			sorted
+				.iter()
+				.copied()
+				.map(crate::database::lock_order::LockKey::Uuid)
+				.collect(),
+			crate::database::lock_order::LockMode::Update,
+			None,
+			query,
+			Some("id"),
+		)
+		.await?;
 		if rows.len() != ids.len()
 			|| rows
 				.iter()
@@ -223,15 +402,29 @@ impl ChannelAttachment {
 		if ids.iter().collect::<std::collections::HashSet<_>>().len() != ids.len() {
 			return Err(Error::Invalid("attachment ids must be unique".into()));
 		}
-		let mut records = Self::objects()
-			.filter(Self::field_thread_id().eq(thread))
-			.filter(Self::field_uploaded_by().eq(principal.to_owned()))
-			.filter(Self::field_id().is_in(ids.to_vec()))
-			.order_by(&["id"])
-			.select_for_update()
-			.all_with_executor(tx)
-			.await
-			.map_err(FrameworkError::from)?;
+		let sorted = crate::database::lock_order::SortedIds::new(ids.iter().copied());
+		let query = Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(Alias::new(Self::table_name()))
+			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+			.and_where(Expr::col("uploaded_by").eq(Expr::value(principal)))
+			.and_where(Expr::col("id").is_in(sorted.iter().copied().map(Expr::value)))
+			.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
+			.to_owned();
+		let mut records = crate::database::lock_order::queries::query_all_models::<Self>(
+			tx,
+			crate::database::lock_order::LockResource::ChannelAttachments,
+			sorted
+				.iter()
+				.copied()
+				.map(crate::database::lock_order::LockKey::Uuid)
+				.collect(),
+			crate::database::lock_order::LockMode::Update,
+			None,
+			query,
+			Some("id"),
+		)
+		.await?;
 		if records.len() != ids.len() {
 			return Err(Error::NotFound("attachment unavailable".into()));
 		}
@@ -298,15 +491,18 @@ impl crate::database::Record for ChannelAttachment {
 			position: row.try_get("position")?,
 			content: row.try_get("content")?,
 			object_id: row.try_get("object_id")?,
+			object: ForeignKeyField::new(),
 			width: row.try_get("width")?,
 			height: row.try_get("height")?,
 			duration_ms: row.try_get("duration_ms")?,
 			wav_object_id: row.try_get("wav_object_id")?,
+			wav_object: ForeignKeyField::new(),
 			wav_sha256: row.try_get("wav_sha256")?,
 			wav_size_bytes: row.try_get("wav_size_bytes")?,
 			message_key: row.try_get("message_id")?,
 			planned_completion: row.try_get("planned_completion")?,
 			description: row.try_get("description")?,
+			deliverable_id: row.try_get("deliverable_id")?,
 		})
 	}
 }

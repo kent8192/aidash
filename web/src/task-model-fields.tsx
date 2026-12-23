@@ -108,6 +108,7 @@ export function useTaskModel(
   // An optional choice: leaving it empty lets the server keep the model the
   // Working Area already runs (a queued follow-up).
   optional = false,
+  conductor = false,
 ) {
   const { locale, t, local } = useI18n();
   const { selected } = useNodes();
@@ -153,7 +154,7 @@ export function useTaskModel(
     choice: ModelChoice;
     ref?: EntityRef;
   }>(undefined);
-  const picker = needsTaskModel(agent);
+  const picker = conductor || needsTaskModel(agent);
   const required = picker && !optional;
   const run = async <T,>(
     action: (fields: TaskModelFields) => Promise<T>,
@@ -228,6 +229,7 @@ export function useTaskModel(
   };
   const fields = picker && (
     <TaskModelPicker
+      required={required}
       key={identity + generation}
       tenant={tenant}
       entries={data.registry}

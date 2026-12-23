@@ -124,6 +124,224 @@ async fn every_unit_change_takes_a_new_revision_regardless_of_its_shape(
 	}
 }
 
+/// A batch names its Units in any order, and a fact may depend on a Unit with a
+/// larger ID. The write takes the rows in lock order whatever the caller chose.
+#[rstest]
+#[tokio::test]
+async fn a_batch_deletes_units_in_any_order_with_their_dependents(
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+) {
+	let database = database.await;
+	let (store, _, thread) = setup(&database, bounds).await;
+	let actor = administrator(&store).await;
+	let agent = reference("a");
+	let bank =
+		memory::create_participant(&store, &actor, thread, memory::CreateParticipant { agent })
+			.await
+			.unwrap()
+			.bank;
+	let mut ids = [(); 3].map(|()| Uuid::now_v7());
+	ids.sort_unstable();
+	let [dependent, low, high] = ids;
+	let derived = Content {
+		evidence: vec![Evidence::Unit {
+			bank: bank.clone(),
+			id: high,
+			revision: 1,
+		}],
+		..content("Deployments leave from a reviewed branch.")
+	};
+	for (id, content) in [
+		(high, content("Deploy from the release branch only.")),
+		(low, content("Tag every release.")),
+		(dependent, derived),
+	] {
+		memory::mutate(&store, &actor, mutation(&bank, Change::Add { id, content }))
+			.await
+			.unwrap();
+	}
+
+	let written = memory::mutate(
+		&store,
+		&actor,
+		Mutation {
+			changes: [high, low]
+				.map(|id| Change::Delete {
+					id,
+					expected_revision: 1,
+				})
+				.into(),
+			..mutation(
+				&bank,
+				Change::Delete {
+					id: high,
+					expected_revision: 1,
+				},
+			)
+		},
+	)
+	.await
+	.unwrap();
+
+	let mut deleted: Vec<_> = written
+		.iter()
+		.filter(|unit| unit.deleted)
+		.map(|unit| unit.id)
+		.collect();
+	deleted.sort_unstable();
+	assert_eq!(deleted, [low, high]);
+	let visible = memory::list(
+		&store,
+		&actor,
+		memory::ReadBank {
+			provider: builtin_memory(),
+			bank,
+		},
+	)
+	.await
+	.unwrap();
+	assert!(
+		visible.iter().all(|unit| unit.id == dependent),
+		"{visible:?}"
+	);
+}
+
+/// A batch adds Units in any order, although their IDs are claimed in lock order.
+#[rstest]
+#[tokio::test]
+async fn a_batch_adds_units_in_any_order(#[future] database: DatabaseFixture, bounds: Bounds) {
+	let database = database.await;
+	let (store, _, thread) = setup(&database, bounds).await;
+	let actor = administrator(&store).await;
+	let bank = memory::create_participant(
+		&store,
+		&actor,
+		thread,
+		memory::CreateParticipant {
+			agent: reference("a"),
+		},
+	)
+	.await
+	.unwrap()
+	.bank;
+	let mut ids = [(); 3].map(|()| Uuid::now_v7());
+	ids.sort_unstable();
+	let [low, middle, high] = ids;
+	let add = |id| Change::Add {
+		id,
+		content: content(&format!("Fact {id}")),
+	};
+	let written = memory::mutate(
+		&store,
+		&actor,
+		Mutation {
+			changes: vec![add(high), add(low), add(middle)],
+			..mutation(&bank, add(high))
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		written.iter().map(|unit| unit.id).collect::<Vec<_>>(),
+		[high, low, middle]
+	);
+}
+
+/// A Unit may support a Unit of another bank, as a publication does. Correcting
+/// it writes that bank too, whose lock must not start as a reader's.
+#[rstest]
+#[tokio::test]
+async fn correcting_a_unit_reaches_its_dependent_in_another_bank(
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+) {
+	use aidash_server::database::native;
+	let database = database.await;
+	let (store, _, thread) = setup(&database, bounds).await;
+	let actor = administrator(&store).await;
+	let private = memory::create_participant(
+		&store,
+		&actor,
+		thread,
+		memory::CreateParticipant {
+			agent: reference("a"),
+		},
+	)
+	.await
+	.unwrap()
+	.bank;
+	let shared = Bank {
+		participant: None,
+		..private.clone()
+	};
+	let (source, dependent) = (Uuid::now_v7(), Uuid::now_v7());
+	for (bank, id) in [(&private, source), (&shared, dependent)] {
+		let content = content("Deploy from the release branch only.");
+		memory::mutate(&store, &actor, mutation(bank, Change::Add { id, content }))
+			.await
+			.unwrap();
+	}
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	native::query(
+		&Query::insert()
+			.into_table(Alias::new("memory_dependencies"))
+			.columns(
+				[
+					"unit_id",
+					"bank_id",
+					"tenant",
+					"source_kind",
+					"source_id",
+					"source_revision",
+				]
+				.map(Alias::new),
+			)
+			.from_subquery(
+				Query::select()
+					.columns(["id", "bank_id", "tenant"].map(Alias::new))
+					.expr(Expr::value("unit"))
+					.expr(Expr::value(source))
+					.expr(Expr::value(1_i64))
+					.from(Alias::new("memory_units"))
+					.and_where(Expr::col("id").eq(Expr::value(dependent)))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+
+	memory::mutate(
+		&store,
+		&actor,
+		mutation(
+			&private,
+			Change::Correct {
+				id: source,
+				expected_revision: 1,
+				content: content("Deploy from any reviewed branch."),
+			},
+		),
+	)
+	.await
+	.unwrap();
+
+	let stale: bool = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("stale"))
+			.from(Alias::new("memory_units"))
+			.and_where(Expr::col("id").eq(Expr::value(dependent)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(store.pool.in_scope(&TEST_FIXTURE))
+	.await
+	.unwrap();
+	assert!(stale, "the other bank's Unit must not outlive its source");
+}
+
 /// A stale observed revision is rejected by compare-and-set: the caller cannot
 /// override another writer's change by restating the revision it last saw.
 /// Readers of revision 1 are forgiven by Built-in Memory, not fenced (#852
@@ -228,7 +446,14 @@ async fn an_identical_write_changes_nothing_but_still_checks_its_revision(
 ) {
 	// Arrange
 	let database = database.await;
-	let (store, _, thread) = setup(&database, bounds).await;
+	let (store, _, thread) = setup_endpoint_flags_with_window(
+		&database,
+		bounds,
+		"http://127.0.0.1:9/v1",
+		(false, false, false),
+		65_536,
+	)
+	.await;
 	let actor = administrator(&store).await;
 	let bank = memory::create_participant(
 		&store,
@@ -258,6 +483,10 @@ async fn an_identical_write_changes_nothing_but_still_checks_its_revision(
 	// Fencing the reader of a changed Unit is the case above; this reader read
 	// only the Unit the batch repeats.
 	let (scope, kept_reader) = recorded_run(&store, &bank, &[kept]).await;
+	assert!(
+		run_visible(&scope, &store, kept_reader).await,
+		"the reader is visible before any mutation"
+	);
 	let history = |unit: Uuid| {
 		let store = store.clone();
 		async move {
@@ -506,7 +735,12 @@ async fn impact_lists_visible_dependents_before_and_after_a_change(
 	};
 
 	// Act: preview
-	let before = impact(&store, &actor, query.clone()).await.unwrap();
+	let before =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			impact(outside, &store, &actor, query.clone()).await
+		}))
+		.await
+		.unwrap();
 
 	// Assert
 	assert!(before.complete);
@@ -548,7 +782,12 @@ async fn impact_lists_visible_dependents_before_and_after_a_change(
 	)
 	.await
 	.unwrap();
-	let after = impact(&store, &actor, query.clone()).await.unwrap();
+	let after =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			impact(outside, &store, &actor, query.clone()).await
+		}))
+		.await
+		.unwrap();
 
 	// Assert
 	assert_eq!(after.units[0].readable_revision, Some(2));
@@ -583,7 +822,12 @@ async fn impact_lists_visible_dependents_before_and_after_a_change(
 	)
 	.await
 	.unwrap();
-	let hidden = impact(&store, &actor, query).await.unwrap();
+	let hidden =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			impact(outside, &store, &actor, query).await
+		}))
+		.await
+		.unwrap();
 
 	// Assert
 	assert!(hidden.units[0].runs.is_empty());
@@ -657,17 +901,22 @@ async fn impact_answers_a_foreign_unit_like_an_unknown_id(
 	let unknown = Uuid::now_v7();
 
 	// Act
-	let view = impact(
-		&store,
-		&actor,
-		ImpactQuery {
-			provider: builtin_memory(),
-			bank: shared,
-			units: vec![foreign.id, unknown],
-		},
-	)
-	.await
-	.unwrap();
+	let view =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			impact(
+				outside,
+				&store,
+				&actor,
+				ImpactQuery {
+					provider: builtin_memory(),
+					bank: shared,
+					units: vec![foreign.id, unknown],
+				},
+			)
+			.await
+		}))
+		.await
+		.unwrap();
 
 	// Assert
 	for unit in &view.units {

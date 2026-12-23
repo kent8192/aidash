@@ -30,16 +30,51 @@ pub async fn provide(#[inject] runtime: Federation) -> TenantAdministrations {
 }
 
 impl TenantAdministrations {
+	pub(crate) async fn configurator_thread(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		actor: Actor,
+		origin: Option<BrowserOrigin>,
+		tenant: String,
+		input: super::super::serializers::execution_settings::ConfiguratorThread,
+	) -> Result<aidash_domain::threads::ThreadOpened> {
+		let Actor::Subject(identity) = actor else {
+			return Err(Error::Forbidden);
+		};
+		if identity.tenant != tenant || origin.and_then(|o| o.mapping_id).is_none() {
+			return Err(Error::Forbidden);
+		}
+		super::interaction::conducted(
+			outside,
+			&self.runtime,
+			&identity,
+			super::interaction::ConductedStart {
+				title: "Tenant configuration",
+				request: &input.request,
+				node: input.node.as_ref(),
+				task_model: input.task_model,
+				playbooks: super::interaction::StartPlaybooks::Configurator,
+				scratch_space_id: None,
+				correction: None,
+				share_intended: false,
+			},
+		)
+		.await
+	}
+
 	pub(crate) async fn credential_maximum(
 		&self,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
 	) -> Result<crate::apps::identity::serializers::tenant_administration::CredentialMaximum> {
-		let administrator = self.administrator(actor, origin, &tenant).await?;
-		let maximum = self.runtime.config.credential_max_seconds;
-		let result =
-			self.runtime
+		let routes = super::credential_cells::Routes::load(&self.runtime, &actor, &tenant).await?;
+		let maximum = routes.home.config.credential_max_seconds;
+		let home = Self {
+			runtime: routes.home,
+		};
+		home.run(actor, origin, &tenant, async |administrator| {
+			home.runtime
 				.store
 				.pool
 				.atomic(&administrator.scope()?, async |tx| {
@@ -50,8 +85,9 @@ impl TenantAdministrations {
 					.await?;
 					Ok(crate::apps::identity::serializers::tenant_administration::CredentialMaximum { seconds })
 				})
-				.await;
-		self.finish(&administrator, result).await
+				.await
+		})
+		.await
 	}
 
 	pub(crate) async fn set_credential_maximum(
@@ -63,11 +99,16 @@ impl TenantAdministrations {
 	) -> Result<crate::apps::identity::serializers::tenant_administration::CredentialMaximum> {
 		let deployment = self.runtime.config.credential_max_seconds;
 		aidash_domain::identity::credentials::validate_tenant_maximum(input.seconds, deployment)?;
-		let administrator = self.administrator(actor, origin, &tenant).await?;
-		let result = administrator
-			.set_credential_maximum(&self.runtime.store.pool, input.seconds, deployment)
-			.await;
-		self.finish(&administrator, result).await?;
+		let routes = super::credential_cells::Routes::load(&self.runtime, &actor, &tenant).await?;
+		Self {
+			runtime: routes.home.clone(),
+		}
+		.run(actor, origin, &tenant, async |administrator| {
+			administrator
+				.set_credential_maximum(&routes, input.seconds, deployment)
+				.await
+		})
+		.await?;
 		Ok(input)
 	}
 	/// Bearer Subject Credentials and Deployment Administrators are never Tenant Administrators.
@@ -102,7 +143,7 @@ impl TenantAdministrations {
 		administrator: &TenantAdministrator,
 		result: Result<T>,
 	) -> Result<T> {
-		if matches!(result, Err(Error::Forbidden)) {
+		if matches!(result, Err(Error::Forbidden | Error::ForbiddenBecause(_))) {
 			administrator
 				.record_denial(&self.runtime.store.pool)
 				.await?;
@@ -121,6 +162,20 @@ impl TenantAdministrations {
 	) -> Result<T> {
 		let administrator = self.administrator(actor, origin, tenant).await?;
 		let result = operation(&administrator).await;
+		self.finish(&administrator, result).await
+	}
+
+	pub(crate) async fn cache_diagnostics(
+		&self,
+		actor: Actor,
+		origin: Option<BrowserOrigin>,
+		tenant: String,
+		filters: crate::apps::execution::repositories::cache_report::Filters,
+	) -> Result<aidash_domain::provider::cache::report::Report> {
+		let administrator = self.administrator(actor, origin, &tenant).await?;
+		let result = administrator
+			.cache_diagnostics(&self.runtime.store.pool, &filters)
+			.await;
 		self.finish(&administrator, result).await
 	}
 
@@ -253,6 +308,7 @@ impl TenantAdministrations {
 				},
 				input.groups.clone(),
 				&actor,
+				None,
 				digest(&random_secret()),
 				policy.clone(),
 			)
@@ -294,6 +350,7 @@ impl TenantAdministrations {
 			&self.runtime.store.pool,
 			id,
 			&AdministrationActor::TenantAdministrator(administrator.clone()),
+			None,
 			idle_seconds,
 		)
 		.await;
@@ -330,6 +387,7 @@ impl TenantAdministrations {
 			id,
 			input.expected_revision,
 			&actor,
+			None,
 		)
 		.await;
 		self.finish(&administrator, result).await?;

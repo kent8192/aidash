@@ -16,14 +16,36 @@ struct Data {
 struct Repo {
 	rows: Arc<Mutex<Data>>,
 	clients: StdMutex<Vec<DynamicClient>>,
+	/// The next registrations fail: applied without an answer, or refused.
+	failing_registrations: StdMutex<Vec<Registration>>,
 	answers: StdMutex<Vec<(String, String)>>,
 	fail_commit: Arc<AtomicBool>,
+	/// The caller's authority ended before the commit.
+	refuse_commit: Arc<AtomicBool>,
+	/// The next commit applies and then fails, as a connection lost before the
+	/// answer would.
+	lose_answer: Arc<AtomicBool>,
+	/// Scopes to open before one cannot be opened.
+	opens_before_failure: StdMutex<Option<usize>>,
+	/// A registration whose transaction ends only while the next caller waits
+	/// for the registration lock.
+	ending_registration: StdMutex<Option<DynamicClient>>,
+	unsettled_registrations: AtomicBool,
+}
+#[derive(Clone, Copy)]
+enum Registration {
+	Unanswered,
+	Refused,
+	/// Its commit is still under way when the caller gives up.
+	Ending,
 }
 struct Lease {
 	guard: OwnedMutexGuard<Data>,
 	data: Data,
 	owner: Owner,
 	fail: Arc<AtomicBool>,
+	refuse: Arc<AtomicBool>,
+	lose: Arc<AtomicBool>,
 }
 #[async_trait]
 impl Scope for Lease {
@@ -40,6 +62,23 @@ impl Scope for Lease {
 		self.data.rows.insert(r.id, r.clone());
 		Ok(())
 	}
+	async fn save_refresh(&mut self, row: &OAuthConnection) -> Result<()> {
+		let existing = self
+			.data
+			.rows
+			.get_mut(&row.id)
+			.filter(|existing| {
+				existing.tenant == self.owner.tenant && existing.subject == self.owner.subject
+			})
+			.ok_or(Error::Forbidden)?;
+		existing.state = row.state;
+		existing.pinned_version.clone_from(&row.pinned_version);
+		existing.scopes.clone_from(&row.scopes);
+		existing.access_expires_at = row.access_expires_at;
+		existing.updated_at = row.updated_at;
+		existing.revision = row.revision;
+		Ok(())
+	}
 	async fn delete(&mut self, id: Uuid) -> Result<()> {
 		self.data.rows.remove(&id);
 		Ok(())
@@ -51,13 +90,22 @@ impl Scope for Lease {
 		if self.fail.swap(false, Ordering::SeqCst) {
 			return Err(unavailable());
 		}
+		if self.refuse.swap(false, Ordering::SeqCst) {
+			return Err(Error::Forbidden);
+		}
 		*self.guard = self.data.clone();
+		if self.lose.swap(false, Ordering::SeqCst) {
+			return Err(unavailable());
+		}
 		Ok(())
 	}
 }
 #[async_trait]
 impl Repository for Repo {
 	async fn begin(&self, owner: &Owner) -> Result<Box<dyn Scope>> {
+		if let Some(left) = self.opens_before_failure.lock().unwrap().as_mut() {
+			*left = left.checked_sub(1).ok_or_else(unavailable)?;
+		}
 		let guard = self.rows.clone().lock_owned().await;
 		let data = guard.clone();
 		Ok(Box::new(Lease {
@@ -65,7 +113,25 @@ impl Repository for Repo {
 			data,
 			owner: owner.clone(),
 			fail: self.fail_commit.clone(),
+			refuse: self.refuse_commit.clone(),
+			lose: self.lose_answer.clone(),
 		}))
+	}
+	async fn prune_candidates(
+		&self,
+		after: Option<Uuid>,
+		limit: usize,
+	) -> Result<Vec<OAuthConnection>> {
+		Ok(self
+			.rows
+			.lock()
+			.await
+			.rows
+			.values()
+			.filter(|r| r.state == ConnectionState::Active && after.is_none_or(|id| r.id > id))
+			.take(limit)
+			.cloned()
+			.collect())
 	}
 	async fn owners(&self, tenant: &str) -> Result<Vec<Owner>> {
 		Ok(self
@@ -96,8 +162,40 @@ impl Repository for Repo {
 			.cloned())
 	}
 	async fn cache_client(&self, c: &DynamicClient) -> Result<DynamicClient> {
-		self.clients.lock().unwrap().push(c.clone());
-		Ok(c.clone())
+		let failing = self.failing_registrations.lock().unwrap().pop();
+		match failing {
+			Some(Registration::Refused) => return Err(Error::Forbidden),
+			Some(Registration::Ending) => {
+				self.ending_registration
+					.lock()
+					.unwrap()
+					.get_or_insert_with(|| c.clone());
+				return Err(unavailable());
+			}
+			_ => {}
+		}
+		let mut clients = self.clients.lock().unwrap();
+		let stored = clients.iter().find(|row| {
+			row.tenant == c.tenant && row.issuer == c.issuer && row.redirect_uri == c.redirect_uri
+		});
+		let winner = stored.unwrap_or(c).clone();
+		if stored.is_none() {
+			clients.push(c.clone());
+		}
+		match failing {
+			Some(_) => Err(unavailable()),
+			None => Ok(winner),
+		}
+	}
+	async fn settled_client(&self, c: &DynamicClient) -> Result<Option<DynamicClient>> {
+		if self.unsettled_registrations.load(Ordering::SeqCst) {
+			return Err(unavailable());
+		}
+		if let Some(ending) = self.ending_registration.lock().unwrap().take() {
+			self.clients.lock().unwrap().push(ending);
+		}
+		self.dynamic_client(&c.tenant, &c.issuer, &c.redirect_uri)
+			.await
 	}
 	async fn dynamic_clients(&self, tenant: &str) -> Result<Vec<DynamicClient>> {
 		Ok(self
@@ -124,7 +222,7 @@ impl Repository for Repo {
 type SecretVersions = BTreeMap<String, String>;
 type SecretResources = BTreeMap<String, (String, SecretVersions)>;
 #[derive(Default)]
-struct Secrets(StdMutex<SecretResources>, AtomicUsize);
+struct Secrets(StdMutex<SecretResources>, AtomicUsize, AtomicBool);
 /// A pre-Connection Store retains its existing operations and inherits the
 /// port's refusal for the new namespace.
 struct LegacyStore(Arc<Secrets>);
@@ -179,6 +277,9 @@ impl Store for Secrets {
 		Ok(pin)
 	}
 	async fn versions(&self, t: &str, r: &str) -> Result<Vec<String>> {
+		if self.2.load(Ordering::SeqCst) {
+			return Err(Error::Forbidden);
+		}
 		let data = self.0.lock().unwrap();
 		Ok(data
 			.get(r)
@@ -190,6 +291,9 @@ impl Store for Secrets {
 		self.destroy(t, v).await
 	}
 	async fn destroy(&self, t: &str, v: &str) -> Result<()> {
+		if self.2.load(Ordering::SeqCst) {
+			return Err(Error::Forbidden);
+		}
 		for (_, (tenant, versions)) in self.0.lock().unwrap().iter_mut() {
 			if tenant == t {
 				versions.remove(v);
@@ -525,6 +629,56 @@ async fn oauth_connections_owner_refresh_and_disconnect_lifecycle() {
 	);
 	assert!(f.oauth.revoked.load(Ordering::SeqCst) > 0);
 }
+#[rstest::rstest]
+#[case::readable(false)]
+#[case::unreadable_afterwards(true)]
+#[tokio::test]
+async fn oauth_connections_leave_no_secret_when_the_authority_ended_before_the_commit(
+	#[case] unreadable: bool,
+) {
+	let f = Fixture::new();
+	f.repo.refuse_commit.store(true, Ordering::SeqCst);
+	let refused = f
+		.service
+		.begin(
+			&f.owner,
+			"https://mcp.example/mcp/",
+			&["read".into()],
+			None,
+			&mut Lookup,
+			&Url::parse("https://aidash.example/auth/connections/callback").unwrap(),
+			"/settings",
+		)
+		.await;
+	assert!(matches!(refused, Err(Error::Forbidden)));
+	assert!(f.repo.rows.lock().await.rows.is_empty());
+	let client = f.repo.clients.lock().unwrap()[0].secret_resource.clone();
+	assert_eq!(
+		f.secrets.0.lock().unwrap().keys().collect::<Vec<_>>(),
+		[&client],
+		"only the registered client keeps a resource"
+	);
+
+	let begin = f.begin().await;
+	let id = begin.pending.connection;
+	f.repo.refuse_commit.store(true, Ordering::SeqCst);
+	if unreadable {
+		*f.repo.opens_before_failure.lock().unwrap() = Some(1);
+	}
+	let refused = f.service.complete(begin.pending, Some("code"), None).await;
+	assert!(matches!(refused, Err(Error::Forbidden)));
+	let row = f.repo.rows.lock().await.rows[&id].clone();
+	assert_eq!(row.state, ConnectionState::Pending);
+	assert!(
+		f.secrets
+			.versions(TENANT, &row.secret_resource)
+			.await
+			.unwrap()
+			.is_empty(),
+		"the token written for the refused change is destroyed"
+	);
+	assert_eq!(f.oauth.revoked.load(Ordering::SeqCst), 1);
+}
 #[tokio::test]
 async fn oauth_connections_recovers_receipt_after_failed_database_commit_without_refresh_replay() {
 	let f = Fixture::new();
@@ -550,7 +704,7 @@ async fn oauth_connections_ambiguous_rotation_requires_reconnect_and_never_repla
 	f.connect().await;
 	f.oauth.mode.store(1, Ordering::SeqCst);
 	assert!(
-		matches!(f.service.bearer(&f.owner,"https://mcp.example/mcp").await,Err(Error::External(s)) if s==domain::CONNECTION_UNAVAILABLE)
+		matches!(f.service.bearer(&f.owner,"https://mcp.example/mcp").await,Err(Error::Upstream(f)) if f.to_string()==domain::CONNECTION_UNAVAILABLE)
 	);
 	assert!(
 		matches!(f.service.bearer(&f.owner,"https://mcp.example/mcp").await,Err(Error::Invalid(s)) if s==domain::CONNECTION_REQUIRED)
@@ -620,6 +774,133 @@ async fn oauth_connections_scope_ceiling_cache_pkce_and_stale_callback() {
 	assert_eq!(f.oauth.exchanged.load(Ordering::SeqCst), 0);
 	f.service.retire_tenant(TENANT).await.unwrap();
 	assert!(f.secrets.0.lock().unwrap().is_empty());
+}
+
+#[rstest::rstest]
+#[case::unanswered(&[Registration::Unanswered], true)]
+#[case::refused(&[Registration::Refused, Registration::Refused], false)]
+#[tokio::test]
+async fn oauth_connections_a_failed_registration_keeps_only_a_stored_client_secret(
+	#[case] failing: &[Registration],
+	#[case] stored: bool,
+) {
+	let f = Fixture::new();
+	*f.repo.failing_registrations.lock().unwrap() = failing.to_vec();
+	let begun = f
+		.service
+		.begin(
+			&f.owner,
+			"https://mcp.example/mcp/",
+			&["read".into()],
+			None,
+			&mut Lookup,
+			&Url::parse("https://aidash.example/auth/connections/callback").unwrap(),
+			"/settings",
+		)
+		.await;
+	assert_eq!(begun.is_ok(), stored);
+	let clients = f.repo.clients.lock().unwrap().clone();
+	assert_eq!(clients.len(), usize::from(stored));
+	// A begun connection holds a resource of its own.
+	let connections = f.repo.rows.lock().await.rows.len();
+	assert_eq!(connections, usize::from(stored));
+	let secrets = f.secrets.0.lock().unwrap();
+	assert_eq!(secrets.len(), clients.len() + connections);
+	for client in clients {
+		assert!(
+			secrets[&client.secret_resource]
+				.1
+				.contains_key(&client.pinned_version)
+		);
+	}
+}
+
+/// A registration may still commit after its caller failed. Its client secret is
+/// deleted only once the registration lock shows that no row names it.
+#[rstest::rstest]
+#[case::committed_late(false)]
+#[case::never_read(true)]
+#[tokio::test]
+async fn oauth_connections_an_unsettled_registration_keeps_its_client_secret(
+	#[case] unsettled: bool,
+) {
+	let f = Fixture::new();
+	*f.repo.failing_registrations.lock().unwrap() =
+		vec![Registration::Ending, Registration::Ending];
+	f.repo
+		.unsettled_registrations
+		.store(unsettled, Ordering::SeqCst);
+	let begun = f
+		.service
+		.begin(
+			&f.owner,
+			"https://mcp.example/mcp/",
+			&["read".into()],
+			None,
+			&mut Lookup,
+			&Url::parse("https://aidash.example/auth/connections/callback").unwrap(),
+			"/settings",
+		)
+		.await;
+	assert!(begun.is_err());
+	let late = f.repo.ending_registration.lock().unwrap().take();
+	let client = late.unwrap_or_else(|| f.repo.clients.lock().unwrap()[0].clone());
+	assert!(
+		f.secrets.0.lock().unwrap()[&client.secret_resource]
+			.1
+			.contains_key(&client.pinned_version)
+	);
+}
+
+/// A grant is revoked upstream only when no connection names it.
+#[rstest::rstest]
+#[case::refused(false, false, 1)]
+#[case::answer_lost(true, false, 0)]
+#[case::never_settled(true, true, 0)]
+#[tokio::test]
+async fn oauth_connections_revoke_only_a_grant_that_was_not_stored(
+	#[values(false, true)] brokered: bool,
+	#[case] committed: bool,
+	#[case] unreadable: bool,
+	#[case] revoked: usize,
+) {
+	let mut f = Fixture::new();
+	let calls = Arc::new(Calls::default());
+	if brokered {
+		f.service.reader = None;
+		f.service.calls = Some(calls.clone());
+	}
+	let begin = f.begin().await;
+	let id = begin.pending.connection;
+	if committed {
+		f.repo.lose_answer.store(true, Ordering::SeqCst);
+	} else {
+		f.repo.fail_commit.store(true, Ordering::SeqCst);
+	}
+	if unreadable {
+		*f.repo.opens_before_failure.lock().unwrap() = Some(1);
+	}
+	let outcome = f.service.complete(begin.pending, Some("code"), None).await;
+	assert_eq!(outcome.is_ok(), committed && !unreadable);
+	assert_eq!(
+		f.oauth.revoked.load(Ordering::SeqCst) + calls.revokes.load(Ordering::SeqCst),
+		revoked
+	);
+	let row = f.repo.rows.lock().await.rows[&id].clone();
+	let state = if committed {
+		ConnectionState::Active
+	} else {
+		ConnectionState::Pending
+	};
+	assert_eq!(row.state, state);
+	if !brokered {
+		let versions = f
+			.secrets
+			.versions(TENANT, &row.secret_resource)
+			.await
+			.unwrap();
+		assert_eq!(versions.len(), usize::from(committed));
+	}
 }
 
 #[tokio::test]
@@ -790,6 +1071,9 @@ struct Calls {
 	revokes: AtomicUsize,
 	mode: AtomicUsize,
 	pins: StdMutex<Vec<String>>,
+	hold_route: AtomicBool,
+	entered: tokio::sync::Notify,
+	release: tokio::sync::Notify,
 }
 #[async_trait]
 impl ConnectionCalls for Calls {
@@ -840,6 +1124,10 @@ impl ConnectionCalls for Calls {
 	}
 	async fn route(&self, _: &str, _: Uuid, version: &str, _: SecretCall) -> Result<SecretRoute> {
 		self.pins.lock().unwrap().push(version.into());
+		if self.hold_route.load(Ordering::SeqCst) {
+			self.entered.notify_one();
+			self.release.notified().await;
+		}
 		Ok(SecretRoute {
 			base: Url::parse("https://broker.example/v1/forward").unwrap(),
 			token: "opaque-capability".into(),
@@ -1034,22 +1322,56 @@ async fn delayed_broker_cleanup_keeps_newer_rotation_receipts_until_a_pin_commit
 			);
 		}
 	}
+	f.secrets.2.store(true, Ordering::SeqCst);
 	f.service
 		.brokered_route(&f.owner, "https://mcp.example/mcp", broker_call())
 		.await
 		.unwrap();
-	let pins = f
-		.secrets
-		.versions(&f.owner.tenant, &row.secret_resource)
-		.await
-		.unwrap();
+	f.secrets.2.store(false, Ordering::SeqCst);
+	assert_eq!(f.service.prune_page(None).await.unwrap().cleaned, 0);
 	assert_eq!(
-		pins,
-		vec![
-			format!("{}/versions/100", row.secret_resource),
-			format!("{}/versions/101", row.secret_resource)
-		]
+		f.secrets
+			.versions(TENANT, &row.secret_resource)
+			.await
+			.unwrap()
+			.len(),
+		3
 	);
-	f.service.disconnect(&f.owner, row.id).await.unwrap();
-	assert_eq!(calls.revokes.load(Ordering::SeqCst), 2);
+	// An expired pin brings the route through refresh while the pass also
+	// considers this connection. Both use the same owner lock.
+	f.repo
+		.rows
+		.lock()
+		.await
+		.rows
+		.get_mut(&row.id)
+		.unwrap()
+		.access_expires_at = Some(Utc::now());
+	calls.hold_route.store(true, Ordering::SeqCst);
+	let route = f
+		.service
+		.brokered_route(&f.owner, "https://mcp.example/mcp", broker_call());
+	tokio::pin!(route);
+	tokio::select! {
+		_ = calls.entered.notified() => {},
+		result = &mut route => panic!("route returned before releasing the owner lock: {}", result.is_ok()),
+	}
+	let pass = f.service.prune_page(None);
+	tokio::pin!(pass);
+	assert!(futures_util::poll!(&mut pass).is_pending());
+	calls.release.notify_one();
+	route.await.unwrap();
+	assert_eq!(pass.await.unwrap().failed, 0);
+	let pass = f.service.prune_page(None).await.unwrap();
+	assert_eq!(pass.failed, 0);
+	assert_eq!(f.service.prune_page(None).await.unwrap().cleaned, 0);
+	let pin = format!("{}/versions/101", row.secret_resource);
+	assert_eq!(f.repo.rows.lock().await.rows[&row.id].pinned_version, pin);
+	assert_eq!(
+		f.secrets
+			.versions(TENANT, &row.secret_resource)
+			.await
+			.unwrap(),
+		[pin]
+	);
 }

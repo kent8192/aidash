@@ -1,21 +1,41 @@
 import type { Run } from "../types";
+import {
+  canManuallyRecompact,
+  exhaustedSummary,
+} from "./context-recovery-model.ts";
 
 export type LocatedRun = { run: Run; node: string };
 export const terminalRun = (run: Run) =>
   ["COMPLETED", "FAILED", "CANCELLED"].includes(run.phase);
-export const resumableRun = (
+
+const nonResumableSemanticReasons = [
+  "invalidated",
+  "context_budget",
+  "durable_memory_budget",
+  "embedding_model_not_found",
+];
+
+const hasResumableBaseState = (
   run: Pick<Run, "recovery" | "state_error" | "phase" | "state">,
 ) =>
-  ![
-    "invalidated",
-    "context_budget",
-    "durable_memory_budget",
-    "embedding_model_not_found",
-  ].includes(run.recovery?.semantic_reason ?? "") &&
+  !nonResumableSemanticReasons.includes(run.recovery?.semantic_reason ?? "") &&
   (!run.state_error ||
     (run.phase === "WAITING" &&
       run.state?.phase === "WAITING" &&
       run.state.data.reason === "failure_delivery"));
+
+export const resumableRun = (
+  run: Pick<Run, "recovery" | "state_error" | "phase" | "state">,
+) =>
+  hasResumableBaseState(run) &&
+  run.recovery?.context_reason !== "summary_allowance_exhausted";
+
+export const canRecompactRun = (
+  run: Pick<Run, "control" | "recovery" | "state_error" | "phase" | "state">,
+) =>
+  run.control === "PAUSED" &&
+  hasResumableBaseState(run) &&
+  canManuallyRecompact(exhaustedSummary(run.recovery, run.control));
 /**
  * Whether a person can abandon the task: a failed, blocked or cancelled one,
  * or an open one nobody has started. The server judges "started" under the

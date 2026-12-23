@@ -22,9 +22,9 @@ use uuid::Uuid;
 pub(crate) enum Creator {
 	/// A Tenant Creator: the External Identity receives the first Mapping.
 	Identity(Uuid),
-	/// A Deployment Administrator, through the bearer token (no identity) or a
-	/// browser session. Nobody is mapped into the new Tenant.
-	DeploymentAdministrator(Option<Uuid>),
+	/// A named Deployment Administrator using a Host Access token or browser session.
+	/// Nobody is mapped into the new Tenant.
+	DeploymentAdministrator(Uuid),
 	/// Host Access bootstraps administration.
 	HostAccess,
 }
@@ -39,17 +39,17 @@ impl Creator {
 	}
 	pub(crate) fn identity(self) -> Option<Uuid> {
 		match self {
-			Self::Identity(identity) | Self::DeploymentAdministrator(Some(identity)) => {
-				Some(identity)
-			}
-			Self::DeploymentAdministrator(None) | Self::HostAccess => None,
+			Self::Identity(identity) | Self::DeploymentAdministrator(identity) => Some(identity),
+			Self::HostAccess => None,
 		}
 	}
 	/// The first policy revision's actor.
 	fn revision_actor(self) -> String {
 		match self {
 			Self::Identity(identity) => format!("oidc:{identity}"),
-			Self::DeploymentAdministrator(_) => "deployment_administrator".into(),
+			Self::DeploymentAdministrator(identity) => {
+				format!("deployment_administrator:oidc:{identity}")
+			}
 			Self::HostAccess => "host_access".into(),
 		}
 	}
@@ -67,20 +67,19 @@ pub(crate) struct Created {
 /// Serializes one External Identity's creations so concurrent requests at a
 /// limit cannot all pass the count.
 pub(crate) async fn lock_creator(tx: &mut dyn TransactionExecutor, identity: Uuid) -> Result<()> {
-	let (sql, values) = Query::select()
-		.expr(SimpleExpr::FunctionCall(
-			"pg_advisory_xact_lock".into_iden(),
-			vec![SimpleExpr::FunctionCall(
-				"hashtextextended".into_iden(),
-				vec![
-					Expr::value(identity.to_string()).into(),
-					Expr::value(23_800_238_i64).into(),
-				],
-			)],
-		))
-		.build(PostgresQueryBuilder);
-	tx.execute(&sql, convert_values(values)).await?;
-	Ok(())
+	crate::database::lock_order::advisory_xact(
+		tx,
+		crate::database::lock_order::LockResource::AdvisoryTenantCreation,
+		crate::database::lock_order::LockKey::Uuid(identity),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![
+				Expr::value(identity.to_string()).into(),
+				Expr::value(23_800_238_i64).into(),
+			],
+		)],
+	)
+	.await
 }
 
 /// The creation times within the last hour, and the number not purged, of the
@@ -96,7 +95,7 @@ pub(crate) async fn creations(
 	let created = || {
 		Tenant::objects()
 			.filter(Tenant::field_created_by_kind().eq("identity".to_owned()))
-			.filter(Tenant::field_created_by_identity().eq(Some(identity)))
+			.filter(Tenant::field_created_by_identity_id().eq(Some(identity)))
 			.filter(Tenant::field_personal().eq(false))
 	};
 	// A Tenant still in its grace period counts; a purged one frees its slot.
@@ -207,7 +206,7 @@ pub(crate) async fn create(
 			matches!(creator, Creator::Identity(_) | Creator::HostAccess),
 		)?
 	};
-	aidash_application::registry::system::configurator::install_subject(
+	aidash_application::registry::system::install_subjects(
 		&mut bundle,
 		&aidash_domain::nodes::DeploymentId::parse(node)?.node(default_node.name),
 	);
@@ -233,10 +232,7 @@ pub(crate) async fn create(
 			identity,
 			mapping: None,
 		},
-		Creator::DeploymentAdministrator(None) => {
-			AdministrationActor::DeploymentAdministratorBearer
-		}
-		Creator::DeploymentAdministrator(Some(identity)) => {
+		Creator::DeploymentAdministrator(identity) => {
 			AdministrationActor::DeploymentAdministrator { identity }
 		}
 	};

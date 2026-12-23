@@ -100,7 +100,7 @@ async fn connection_wait_redispatches_the_unchanged_call_after_consent(
 	assert_ne!(keys[0], keys[1], "the saved refusal must not be reused");
 	assert!(keys[1].contains(":connection:1"));
 	assert!(
-		matches!(fixture.run.context.events().last(),Some(ContextEvent::Tool { call,result }) if call.id == "original" && *result == json!({"ok":true}))
+		matches!(fixture.run.context.events().last(),Some(ContextEvent::Tool { call, result, .. }) if call.id == "original" && *result == json!({"ok":true}))
 	);
 }
 
@@ -229,7 +229,7 @@ async fn explicit_connection_request_waits_under_dont_ask_and_returns_the_answer
 		.response = Some(json!({"connected":true}));
 	advance_sources(&mut fixture).await.unwrap();
 	assert!(
-		matches!(fixture.run.context.events().last(),Some(ContextEvent::Tool {call,result}) if call.id == "connect" && *result == json!({"connected":true}))
+		matches!(fixture.run.context.events().last(),Some(ContextEvent::Tool { call, result, .. }) if call.id == "connect" && *result == json!({"connected":true}))
 	);
 	assert!(fixture.backend.calls().contains(&"plugins.reconnect"));
 	assert!(
@@ -490,7 +490,7 @@ async fn a_connection_success_checkpoint_failure_does_not_journal_the_result(mut
 	seed_refusal(&mut fixture.run);
 	*fixture.backend.0.failing_save.lock().unwrap() = Some("execution.mcp_checkpoint");
 	let error = advance_sources(&mut fixture).await.unwrap_err();
-	assert!(matches!(error, Error::External(ref message) if message == "save failed"));
+	assert!(matches!(error, Error::Unavailable(ref message) if message == "save failed"));
 	assert_eq!(tool.invocations(), 1);
 	assert!(
 		fixture

@@ -31,9 +31,6 @@ pub async fn refresh(repository: &dyn AgentToolRepository) -> Result<()> {
 		return Ok(());
 	}
 	let mut scope = repository.lease().await?;
-	if scope.transaction_active() {
-		scope.suspend().await?;
-	}
 	if !scope.replace_remote_authority().await? {
 		return Err(Error::Forbidden);
 	}
@@ -168,7 +165,9 @@ fn named<T>(
 	action: Option<&str>,
 ) -> Result<T> {
 	result.map_err(|error| match error {
-		Error::Forbidden | Error::Unauthorized => refused(call, check, action),
+		Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized => {
+			refused(call, check, action)
+		}
 		error => error,
 	})
 }
@@ -177,7 +176,7 @@ fn named<T>(
 fn allowed_in_subnode(
 	repository: &dyn AgentToolRepository,
 	contract: &ToolContract,
-	allowance: &aidash_domain::subnodes::Allowance,
+	member: &crate::ports::authorization::tools::MemberAuthority,
 ) -> Result<bool> {
 	let journal = matches!(&contract.identity, ToolIdentity::Builtin(name)
 		if ["builtin:journal_query", "builtin:journal_search", "builtin:journal_read"].contains(&name.as_str()));
@@ -228,10 +227,35 @@ fn allowed_in_subnode(
 		}
 		ToolIdentity::AgentPlugin(_) => return Ok(false),
 	};
-	Ok((journal
-		|| aidash_domain::subnodes::COORDINATION_TOOLS.contains(&name.as_str())
-		|| allowance.tools.contains(&name))
-		&& secret.is_none_or(|secret| allowance.secrets.contains(&secret)))
+	// A conducted Participant reads the Skills its Agent version binds even when
+	// its ordinary tool allowance is narrower (#1339). Only the support operations
+	// of a Skill this Run actually holds are added; an unrelated Skill stays out.
+	use aidash_domain::registry::bindings::{EXPOSURE_TOOLS, SKILL_ASSET_READ, SKILL_TOOLS};
+	let skill_support = member.conducted
+		&& (SKILL_TOOLS.contains(&name.as_str())
+			|| EXPOSURE_TOOLS.contains(&name.as_str())
+			|| name == SKILL_ASSET_READ)
+		&& repository.binding_snapshot().is_some_and(|snapshot| {
+			snapshot
+				.agent_plugins
+				.iter()
+				.any(|plugin| !plugin.skills.is_empty())
+				|| snapshot.bindings.iter().any(|binding| {
+					binding.excluded_reason.is_none()
+						&& (binding.definition.kind == "skill"
+							|| aidash_domain::registry::bindings::sources::validate_definition(
+								&binding.definition,
+							)
+							.is_ok_and(|source| {
+								source.is_some_and(|source| source.requires_skill_support())
+							}))
+				})
+		});
+	Ok(((journal && !member.conducted)
+		|| skill_support
+		|| member.coordination().contains(&name.as_str())
+		|| member.allowance.tools.contains(&name))
+		&& secret.is_none_or(|secret| member.allowance.secrets.contains(&secret)))
 }
 
 pub async fn authorize(
@@ -264,6 +288,12 @@ pub async fn authorize(
 	let delegated = delegated_output(repository, run, call, contract).await?;
 	// Taking the lease only waits for the Access guard; it refuses nothing.
 	let mut scope = repository.lease().await?;
+	if repository.is_remote()
+		&& scope.context()["named_topology_participant"] == true
+		&& outside_topology(repository, contract)
+	{
+		return Err(refused(call, RefusalCheck::Policy, None));
+	}
 	let allowance = scope.subnode_allowance().await?;
 	if let Some(allowance) = &allowance
 		&& !allowed_in_subnode(repository, contract, allowance)?
@@ -293,7 +323,17 @@ pub async fn authorize(
 			)?;
 			let descriptor: aidash_domain::tool::providers::ToolDescriptor =
 				serde_json::from_value(entry.config)?;
-			current = descriptor.declared_contract(reference.clone())?;
+			current = descriptor
+				.declared_contract(reference.clone())?
+				.for_call(&call.arguments);
+			if current.is_web_request() && current.behavior.tool_call_approval {
+				named(
+					scope.require_effect_approval(&reference.local()).await,
+					call,
+					RefusalCheck::Catalog,
+					Some("tool.invoke"),
+				)?;
+			}
 			// Registry narrowing (or a Run pinned before the provider declared
 			// it) may only lower Concurrency; every other attribute must match.
 			current.behavior.concurrency = current
@@ -534,7 +574,9 @@ pub async fn authorize(
 						.explicitly_denied(&resource, "federation.execute")
 						.await?;
 					let decision = scope.require(&resource, "federation.execute").await;
-					if denied && matches!(decision, Err(Error::Forbidden)) {
+					if denied
+						&& matches!(decision, Err(Error::Forbidden | Error::ForbiddenBecause(_)))
+					{
 						return Err(Error::Invalid(
 							"policy denies federation.execute on the target Node".into(),
 						));
@@ -684,17 +726,17 @@ pub async fn filter_subnode<T: Send>(
 	repository: &dyn AgentToolRepository,
 	tools: &mut BTreeMap<String, T>,
 	contract: impl Fn(&T) -> ToolContract,
-) -> Result<bool> {
+) -> Result<Option<Vec<&'static str>>> {
 	let mut scope = repository.lease().await?;
 	let Some(allowance) = scope.subnode_allowance().await? else {
-		return Ok(false);
+		return Ok(None);
 	};
 	for name in tools.keys().cloned().collect::<Vec<_>>() {
 		if !allowed_in_subnode(repository, &contract(&tools[&name]), &allowance)? {
 			tools.remove(&name);
 		}
 	}
-	Ok(true)
+	Ok(Some(allowance.coordination().to_vec()))
 }
 
 /// The operation `list_key` needs for a tool, read from the Run's pinned Binding snapshot the
@@ -728,6 +770,12 @@ fn pinned_operation(
 	}
 }
 
+fn outside_topology(repository: &dyn AgentToolRepository, contract: &ToolContract) -> bool {
+	pinned_operation(repository, contract).is_some_and(|operation| {
+		aidash_domain::topology::team::prohibited_tool(&list_key(contract, &operation))
+	})
+}
+
 /// Take from a remote Run's tool map what it may never call: tools of Reach never, and tools the
 /// receiving Node blocks for the Home. Every other candidate stays, even one a side has yet to
 /// list, since calling it asks that side. A Block names only listable tools: a tool of Reach Run
@@ -740,7 +788,9 @@ pub async fn filter_remote<T: Send>(
 	if !repository.is_remote() {
 		return Ok(());
 	}
-	let block = repository.lease().await?.remote_tool_block().await?;
+	let mut scope = repository.lease().await?;
+	let named_participant = scope.context()["named_topology_participant"] == true;
+	let block = scope.remote_tool_block().await?;
 	for name in tools.keys().cloned().collect::<Vec<_>>() {
 		let declaration = contract(&tools[&name]);
 		let blocked = declaration.reach.listable()
@@ -748,7 +798,10 @@ pub async fn filter_remote<T: Send>(
 				pinned_operation(repository, &declaration)
 					.is_some_and(|operation| block.matches(&list_key(&declaration, &operation)))
 			});
-		if declaration.reach == ToolReach::Never || blocked {
+		if declaration.reach == ToolReach::Never
+			|| blocked
+			|| (named_participant && outside_topology(repository, &declaration))
+		{
 			tools.remove(&name);
 		}
 	}
@@ -785,7 +838,7 @@ pub async fn filter<T: Send>(
 		let resource = scope.resource("tool", &grant, json!({}));
 		match scope.require(&resource, "tool.invoke").await {
 			Ok(()) => {}
-			Err(Error::Forbidden | Error::NotFound(_)) => {
+			Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
 				tools.remove(&name);
 			}
 			Err(error) => return Err(error),
@@ -870,7 +923,9 @@ async fn protected_resource(
 				// does not exist, the same answer for both.
 				let task = if named_task {
 					task.map_err(|error| match error {
-						Error::Forbidden | Error::NotFound(_) => task_not_found(id),
+						Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_) => {
+							task_not_found(id)
+						}
 						// Named Task refusals are recoverable errors at the tool gate.
 						Error::Refused(message) => Error::Invalid(message),
 						error => error,

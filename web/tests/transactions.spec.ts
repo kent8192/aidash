@@ -4,7 +4,7 @@ import {
   selectDashboardLanguage,
 } from "./auth-fixture";
 import { randomUUID } from "node:crypto";
-import { acceptanceSubject } from "./tenant-fixture";
+import { acceptanceSubject, defaultNode } from "./tenant-fixture";
 
 // A participant in another Deployment takes a Node Registration with
 // `atomic_transactions` at the Tenant's Node, a Deployment Key on both sides,
@@ -28,14 +28,19 @@ test("transaction dashboard aborts a stale change safely and displays committed 
     expect(response.status(), await response.text()).toBe(200);
     return response.json();
   };
-  const session = await api("/api/session");
+  const node = await defaultNode(request, token, subject.tenant);
   const created = await request.post("/api/threads", {
     headers,
-    data: { title: "Atomic dashboard" },
+    data: {
+      title: "Atomic dashboard",
+      request: "Prepare a Thread title change",
+      target_kind: "node",
+      target: { id: node.name, version: "1" },
+    },
   });
   expect(created.status(), await created.text()).toBe(200);
   const thread = await created.json();
-  const nodeId = `${session.node_id}/${thread.node}`;
+  const nodeId = node.address;
   await installBearerDashboard(page, token, {
     tenant: subject.tenant,
     name: subject.name,

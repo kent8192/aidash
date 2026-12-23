@@ -43,6 +43,12 @@ Provider and domain-event permissions remain
 independent. Database readiness and the existing 20-second drain/30-second Pod
 termination grace period are unchanged; broker failure does not gate readiness.
 
+The chart provisions a [disk-backed spool](../../deploy/helm/aidash/README.md#worker-spool)
+for each worker Pod. Budget `3Gi` of ephemeral storage per replica with the
+default `2Gi` spool and `64Mi` temporary directory. Under [ADR 0246](../adr/0246-worker-inference-streams-media-under-a-process-wide-memory-budget.md),
+Step Admission also accounts for the process-wide working-memory budget
+within the `1Gi` memory limit. The 64 slots remain an upper bound.
+
 Provision using a NATS operator identity that can manage the exact activation stream
 and durable. Runtime publishers require the exact subject, stream-info API, and
 request/reply inbox access. Workers additionally require consumer-info and
@@ -131,7 +137,15 @@ delivery, and the retained thread event cursor and remote Task snapshot.
 
 `external_agent_allowance_wait` covers an External Agent delegation whose
 provider reported an exhausted subscription allowance. The Run can wake on
-new input or the reported reset. It resumes with the existing receipt.
+new input or when the shared outage of its External Agent account ends (ADR 0252).
+Without such an outage it wakes on the reported reset. It resumes with the existing
+receipt and never sends the exchange again.
+
+`profile_hold_wait` covers an External Agent seat whose Run waits for a sign-in, an
+API key or a subscription allowance of its account (ADR 0252). The account's hold
+outlives the Run. The Run wakes when its own subscription to that hold is resolved,
+also when somebody declines the hold. Roll out every worker before a Topology with an
+External Agent seat is applied.
 
 `outage_wait` covers a Run in an Outage Wait (ADR 0129): the `outage` wait reason and
 `RecoveryState.outage`, which keeps when the outage began across wake-ups so that the
@@ -145,6 +159,17 @@ workers carry the field through the resumed step until it makes progress.
 
 `unassigned_abandonment` covers a saved completion that names the Unassigned Tasks
 it abandons (#772). A cancel settles that completion with exactly those Tasks.
+
+`public_skill_rendering` is required once a provider has seen a Run's Skill source
+envelopes without their integrity pins (#2014). The worker saves
+`RecoveryState.public_skill_rendering` with `execution.skill_rendering_pinned`, keeping
+its lease, before the first main or summary request that carries such an envelope.
+The marker stays for the rest of the Run. An older worker cannot read the newer cache
+witness, so it sees an evidence gap. It would then render the pinned envelopes and put
+the pins back on the wire. Under a rollback, these Runs therefore wait as
+`capable_worker` and are not resumed in the old format (ADR 0203 rollout and rollback).
+Runs that never sent a Skill envelope carry no requirement. A Run whose witness
+predates #2014 is rebuilt once by the new worker, which then writes this marker.
 
 - Run leasing (`candidates`, hence notification claims, recovery scans and startup
   recovery) excludes uncancelled Runs whose `requires` is a list of names not covered by

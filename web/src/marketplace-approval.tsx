@@ -131,7 +131,9 @@ export function ApprovalSetReview({
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                 <Check
                   className="font-mono text-xs"
-                  disabled={busy || !catalog.isSuccess}
+                  disabled={
+                    busy || !catalog.isSuccess || item.entry.kind === "playbook"
+                  }
                   checked={
                     review?.installations.some(
                       (selection) =>

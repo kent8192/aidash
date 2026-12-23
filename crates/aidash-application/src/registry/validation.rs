@@ -11,13 +11,17 @@ use aidash_domain::registry::rules::skill_instructions;
 use aidash_domain::{
 	agent_plugin::McpServer,
 	configuration::validate_endpoint,
+	context::source::QueryPolicy,
 	keyless::Destination,
 	model::ModelConfig,
 	nodes::DeploymentId,
-	registry::{AgentConfig, Entry},
+	registry::{
+		AgentConfig, Entry,
+		bindings::{BindingOrigin, builtin_skills},
+	},
 	tool::ToolConfig,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::sync::Arc;
 
 /// A tool never names a Deployment secret: the value would go to an endpoint
@@ -70,6 +74,26 @@ pub(crate) fn check_registration_pins(entry: &Entry) -> Result<()> {
 						allowed.join(", ")
 					)));
 				}
+			}
+			Ok(())
+		}
+		"memory" | "source" => {
+			// Serde also reads a struct from an array of its fields, but the
+			// policies are pinned and later queried by name.
+			if entry
+				.config
+				.get("context_source")
+				.is_some_and(|declaration| !declaration.is_object() && !declaration.is_null())
+			{
+				return Err(Error::Invalid("context_source must be an object".into()));
+			}
+			if let Some(value) = entry.config.pointer("/context_source/query")
+				&& serde_json::from_value::<QueryPolicy>(value.clone()).is_err()
+			{
+				return Err(Error::Invalid(format!(
+					"query value {value} is invalid or retired. Allowed values: {}.",
+					json!(QueryPolicy::latest())
+				)));
 			}
 			Ok(())
 		}
@@ -254,6 +278,11 @@ impl DefinitionValidation {
 	) -> std::collections::BTreeMap<String, aidash_domain::provider::ToolSpec> {
 		self.core_tools.pre_scratch_specifications()
 	}
+	pub fn digest_skill_node_specifications(
+		&self,
+	) -> std::collections::BTreeMap<String, aidash_domain::provider::ToolSpec> {
+		self.core_tools.digest_skill_specifications()
+	}
 	pub fn node_specifications(
 		&self,
 	) -> std::collections::BTreeMap<String, aidash_domain::provider::ToolSpec> {
@@ -290,6 +319,14 @@ impl DefinitionValidation {
 	fn validate_definition(&self, e: &Entry, local: bool, stored: bool) -> Result<()> {
 		aidash_domain::registry::rules::validate_metadata(e, local)?;
 		match e.kind.as_str() {
+			"playbook" => {
+				let playbook = aidash_domain::playbook::Playbook::decode(&e.config.to_string())
+					.map_err(Error::InvalidDocument)?;
+				let violations = playbook.violations();
+				if !violations.is_empty() {
+					return Err(Error::InvalidDocument(violations));
+				}
+			}
 			"external_service" => {
 				let service = aidash_domain::egress::definition(e)?;
 				if let Some(limits) = service.limits {
@@ -372,11 +409,12 @@ impl DefinitionValidation {
 				if m.provider != provider
 					|| m.model_id.trim().is_empty()
 					|| m.context_window < 2048
-					|| m.provider_max_output_tokens == 0
+					|| m.provider_max_output_tokens == Some(0)
+					|| (m.provider != "openai_compatible" && m.provider_max_output_tokens.is_none())
 					|| !m.modalities.iter().any(|m| m == "text")
 				{
 					return Err(Error::Invalid(
-					"model requires openrouter with provider_credential, chatgpt with plan_connection or openai_compatible for a Keyless endpoint, model_id, text modality, context_window >= 2048 and a valid provider_max_output_tokens value"
+					"model requires openrouter with provider_credential, chatgpt with plan_connection or openai_compatible for a Keyless endpoint, model_id, text modality, context_window >= 2048 and positive provider_max_output_tokens (optional for Keyless)"
 						.into(),
 				));
 				}
@@ -385,11 +423,12 @@ impl DefinitionValidation {
 				m.validate_cache_mode()?;
 				m.validate_provider_route()?;
 				m.validate_wire_api()?;
+				m.validate_compaction_threshold()?;
 				if m.provider == "openrouter" {
 					aidash_domain::tool::provider_tools::reject_implicit_tools(&m.model_id)?;
 				}
 				m.validate_model_variant()?;
-				m.validate_estimate_diagnostics()?;
+
 				if m.provider_credential.is_some() || m.plan_connection.is_some() {
 					aidash_domain::provider_credentials::validate_model_id(&m.model_id)?;
 				}
@@ -644,7 +683,11 @@ impl DefinitionValidation {
 						"\nSkill {}@{}:\n{}",
 						binding.identity.id,
 						binding.identity.version,
-						skill_instructions(&binding.definition)?
+						if aidash_domain::registry::rules::is_release_skill(&binding.definition) {
+							crate::capabilities::skills::release_summary(&binding.definition)
+						} else {
+							skill_instructions(&binding.definition)?
+						}
 					),
 				));
 			} else if binding.definition.kind == "tool" {
@@ -669,14 +712,11 @@ impl DefinitionValidation {
 		);
 		aidash_domain::context::request_context_budget(
 			model.context_window,
-			model.reply_room(model.context_window),
 			&instructions,
 			&specifications,
 			private_context,
 			&registration_projection(),
 			aidash_domain::provider::InputFormat::for_model(&model),
-			// Registration measures the conservative byte estimate (ADR 0017).
-			aidash_domain::provider::estimate::EstimateSnapshot::default(),
 		)
 		.map_err(Into::into)
 	}
@@ -722,6 +762,16 @@ impl DefinitionValidation {
 				CapabilityKind::Skill => ("skill_bytes", budgets.skill_bytes),
 			};
 			if capability.definition_bytes > budget {
+				if capability.kind == CapabilityKind::Skill
+					&& !capability.eager
+					&& let CapabilityIdentity::Registry(identity) = &capability.identity
+					&& builtin_skills::contains(&identity.id, &identity.version)
+					&& snapshot.bindings.iter().any(|binding| {
+						binding.identity == *identity && binding.origin == BindingOrigin::Default
+					}) {
+					// Release Skills remain discoverable. Loading charges the Agent's Skill budget.
+					continue;
+				}
 				return Err(Error::Invalid(format!(
 					"{} {} needs {} bytes, over the deferred@1 {name} budget of {budget} bytes",
 					capability.kind.as_str(),
@@ -772,28 +822,19 @@ impl DefinitionValidation {
 			+ budgets
 				.skill_bytes
 				.saturating_sub(selection.usage.skill_bytes);
-		aidash_domain::context::request_context_budget(
+		let available = aidash_domain::context::request_context_budget(
 			model.context_window,
-			model.reply_room(model.context_window),
 			&instructions,
 			&exposed,
 			private_context,
 			&registration_projection(),
 			aidash_domain::provider::InputFormat::for_model(model),
-			// Registration measures the conservative byte estimate (ADR 0017).
-			aidash_domain::provider::estimate::EstimateSnapshot::default(),
-		)?
-		.checked_sub(reserve)
-		.ok_or_else(|| {
-			Error::Invalid(
-				"deferred@1 exposure budgets cannot fit the model window with output and context reserves"
-					.into(),
-			)
-		})
+		)?;
+		Ok(available.saturating_sub(reserve))
 	}
 }
 
-/// Only the presence of the Cache Scope affects the registration estimate.
+/// Only the presence of the Cache Scope affects the registration byte quota.
 fn registration_projection() -> aidash_domain::context::RequestProjection {
 	aidash_domain::context::RequestProjection::Native(aidash_domain::projection::CacheScope {
 		tenant: String::new(),

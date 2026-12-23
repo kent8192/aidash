@@ -249,7 +249,7 @@ async fn map(fixture: &Fixture, person: Person) -> String {
 	let registration = json_body(&registration);
 	let (status, mapping) = common::request(
 		&fixture.app,
-		&fixture.f.config.api_token,
+		&common::administrator_token(&fixture.f.store.pool).await,
 		"POST",
 		&format!(
 			"/api/dashboard/registrations/{}/approve",
@@ -843,7 +843,7 @@ async fn subject_credentials_and_deployment_administrators_never_reach_them(
 	// Arrange: a Subject Credential for the member who owns the settings.
 	let fixture = Fixture::new(application);
 	let people = people(&fixture).await;
-	let administrator = fixture.f.config.api_token.clone();
+	let administrator = common::administrator_token(&fixture.f.store.pool).await;
 	let credential = common::subject_credential(&fixture.f.store, TENANT, "member").await;
 	let thread = format!("/api/threads/{}/approval-mode", Uuid::new_v4());
 
@@ -1071,7 +1071,7 @@ async fn a_thread_mode_is_the_callers_own_and_needs_read_access_to_the_thread(
 	#[from(approval_application)]
 	application: common::ApplicationFixture,
 ) {
-	// Arrange: the member starts a Thread and a Thread.
+	// Arrange: the member starts a Thread.
 	let fixture = Fixture::new(application);
 	let people = people(&fixture).await;
 	let created = send(
@@ -1080,11 +1080,11 @@ async fn a_thread_mode_is_the_callers_own_and_needs_read_access_to_the_thread(
 		&people.member,
 		"POST",
 		"/api/threads",
-		json!({"title": "Approvals"}),
+		json!({"title":"Approvals","request":"Review approvals","target_kind":"node","target":{"id":aidash_domain::nodes::NodeName::derived(TENANT),"version":"1"}}),
 	)
 	.await;
+	assert_eq!(created.status(), 200, "{}", json_body(&created));
 	let thread = json_body(&created)["id"].as_str().unwrap().to_owned();
-	assert_eq!(created.status(), 200);
 	// The Approval Mode belongs to the Thread itself (#1008): there are no
 	// reply threads to set it on.
 	let path = format!("/api/threads/{thread}/approval-mode");

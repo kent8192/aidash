@@ -78,14 +78,28 @@ fn builtin_memory_algorithms_are_internal_but_custom_provider_roles_are_dependen
 			.iter()
 			.any(|(_, kind)| kind == "reranker" || kind == "tokenizer")
 	);
+	// Runs keep the bytes of the release that admitted them.
 	let mut pinned = entry.clone();
+	pinned.config["context_source"]["query"] = json!("task-inputs@1");
+	assert_eq!(
+		definition_references(&identity, &pinned).unwrap(),
+		references
+	);
 	pinned.config["policy"]["bounds"]["max_model_tokens"] = json!(65_536);
 	pinned.config["policy"]["bounds"]["max_cost_micros"] = json!(1_000_000);
 	assert_eq!(
 		definition_references(&identity, &pinned).unwrap(),
 		references
 	);
+	// No release shipped these bytes, so nothing excuses the retired policy.
 	pinned.config["policy"]["bounds"]["max_cost_micros"] = json!(99);
+	assert!(
+		definition_references(&identity, &pinned)
+			.unwrap_err()
+			.to_string()
+			.contains("task-inputs@1")
+	);
+	pinned.config["context_source"]["query"] = json!("accepted-inputs-first@1");
 	assert!(
 		definition_references(&identity, &pinned)
 			.unwrap()
@@ -211,12 +225,45 @@ fn normalization_records_trusted_origins_and_keeps_required_tools() {
 	assert!(agent.normalize("aidash://node-a").is_err());
 }
 
-/// A saved `workspace_wait` 1.0.0 resolves as 1.1.0, which only adds inputs.
-fn with_current_wait(mut bindings: Vec<NormalizedBinding>) -> Vec<NormalizedBinding> {
+/// Each memory_mutate schema stays bindable after a newer one: 1.2.0 is the
+/// Topology's (#1271), 1.3.0 adds the versioned learning sources (#1205).
+#[test]
+fn memory_mutate_keeps_an_explicit_pin_on_each_earlier_schema() {
+	let node = "aidash://node-a";
+	let versions = |config: &AgentBindings| {
+		config
+			.normalize(node)
+			.unwrap()
+			.into_iter()
+			.filter(|b| b.binding.target.id == "aidash.memory_mutate")
+			.map(|b| b.binding.target.version)
+			.collect::<Vec<_>>()
+	};
+	assert_eq!(versions(&agent()), ["1.3.0"]);
+	for version in ["1.0.0", "1.1.0", "1.2.0"] {
+		let mut config = agent();
+		config.bindings.push(Binding::tool(QualifiedRef {
+			version: version.into(),
+			..QualifiedRef::builtin(node, "memory_mutate")
+		}));
+		assert_eq!(versions(&config), [version]);
+	}
+}
+
+/// Saved pins that resolve to a later version: `workspace_wait` and
+/// `human_request` 1.1.0 only add inputs, and the Skill tools move as the set
+/// that selects a pinned Skill by `skill_id` (#1844).
+fn with_current_versions(mut bindings: Vec<NormalizedBinding>) -> Vec<NormalizedBinding> {
 	for item in &mut bindings {
-		if item.binding.target.id == "aidash.workspace_wait" {
-			item.binding.target.version = "1.1.0".into();
+		item.binding.target.version = match item.binding.target.id.as_str() {
+			"aidash.workspace_wait"
+			| "aidash.human_request"
+			| "aidash.skill_list"
+			| "aidash.skill_load" => "1.1.0",
+			"aidash.skill_read" => "1.2.0",
+			_ => continue,
 		}
+		.into();
 	}
 	bindings
 }
@@ -233,7 +280,7 @@ fn existing_agent_normalization_keeps_its_original_system_bindings() {
 	});
 	assert_eq!(
 		entry.normalized_bindings("aidash://node-a").unwrap(),
-		with_current_wait(old)
+		with_current_versions(old)
 	);
 	entry.version = "1.1.0".into();
 	entry.normalize_agent("aidash://node-a").unwrap();
@@ -267,7 +314,7 @@ fn historical_agent_normalization_remains_valid_and_tampering_is_rejected() {
 	assert!(current.supports_thread_attachment_selection(node).unwrap());
 	assert_eq!(
 		entry.normalized_bindings(node).unwrap(),
-		with_current_wait(old.clone())
+		with_current_versions(old.clone())
 	);
 	assert!(
 		!old.iter()
@@ -778,6 +825,38 @@ fn an_agent_normalized_before_the_schedule_tools_loads_without_them() {
 }
 
 #[test]
+fn an_agent_normalized_before_playbooks_resolves_its_duty_tools_at_today_s_version() {
+	// Arrange: today's defaults as stored before #1497 moved duty_create and
+	// duty_update from 1.2.0 to 1.3.0.
+	let node = "aidash://node-a";
+	let config = agent();
+	let today = config.normalize(node).unwrap();
+	let duty = |binding: &NormalizedBinding| {
+		matches!(
+			binding.binding.target.id.as_str(),
+			"aidash.duty_create" | "aidash.duty_update"
+		)
+	};
+	let mut saved = today.clone();
+	for item in saved.iter_mut().filter(|item| duty(item)) {
+		item.binding.target.version = "1.2.0".into();
+	}
+	assert_eq!(saved.iter().filter(|b| duty(b)).count(), 2);
+	let mut entry: Entry = serde_json::from_value(json!({"id":"agent","version":"1.0.0","kind":"agent","name":{"en":"Agent"},"description":{"en":"Agent"},"config":config})).unwrap();
+	entry.binding_normalization = Some(AgentNormalization {
+		schema_version: BINDING_SCHEMA,
+		registry_deployment: node.into(),
+		bindings: saved,
+	});
+
+	// Act
+	let resolved = entry.normalized_bindings(node).unwrap();
+
+	// Assert: the Agent still loads, with the Duty tools at 1.3.0.
+	assert_eq!(resolved, today);
+}
+
+#[test]
 fn an_agent_normalized_before_the_execution_pod_keeps_its_1_0_0_file_tools() {
 	// Arrange: the defaults before #1008 (set 7), schedule tools included, as
 	// stored before #745 moved file_read, file_search and attachment_copy to
@@ -907,4 +986,149 @@ fn an_agent_from_before_image_retrieval_binds_thread_message_1_1_0() {
 			.iter()
 			.any(|item| item.binding.target.id == "aidash.workspace_search")
 	);
+}
+
+#[test]
+fn preinstalled_memory_exclusions_survive_the_legacy_to_deferred_transition() {
+	use crate::tool::preinstalled::{MemoryGroup, disabled};
+	let id = QualifiedRef::builtin("aidash://node-a", "agent");
+	let mut config = agent();
+	assert!(!config.memory_lookup_disabled(&[]));
+	assert!(!config.memory_edit_disabled(&[]));
+	for (name, lookup) in [
+		("memory_recall", true),
+		("memory_reflect", true),
+		("memory_mutate", false),
+		("aidash.memory_lookup", true),
+		("memory_read", true),
+		("aidash.memory_edit", false),
+		("memory_amend", false),
+	] {
+		config.exposure = None;
+		config.remove_default = vec![name.into()];
+		config.validate().unwrap();
+		assert_eq!(config.memory_lookup_disabled(&[]), lookup);
+		assert_eq!(config.memory_edit_disabled(&[]), !lookup);
+		assert!(config.internal_memory_defaults(&id).is_empty());
+		assert_eq!(
+			config.exposure_policy().memory_group("memory_mutate"),
+			Some(MemoryGroup::Edit)
+		);
+		assert_eq!(
+			config.exposure_policy().memory_group("memory_recall"),
+			Some(MemoryGroup::Lookup)
+		);
+		config.exposure = Some(ExposurePolicy::Deferred(Default::default()));
+		let defaults = config.internal_memory_defaults(&id);
+		assert_eq!(defaults.len(), if lookup { 1 } else { 3 });
+		assert!(
+			defaults
+				.iter()
+				.all(|binding| (binding.binding.target.id == "aidash.memory_amend") == lookup)
+		);
+	}
+	for switch in [
+		"aidash.memory_lookup",
+		"aidash.memory_list",
+		"aidash.memory_grep",
+		"aidash.memory_read",
+	] {
+		let tenant = [switch.to_string()];
+		assert!(agent().memory_lookup_disabled(&tenant));
+		assert!(!agent().memory_edit_disabled(&tenant));
+		assert!(disabled("aidash.memory_semantic_search", &tenant));
+		assert!(disabled("aidash.memory_recall", &tenant));
+		assert!(!disabled("aidash.memory_mutate", &tenant));
+	}
+}
+
+#[test]
+fn the_conductor_keeps_document_lookup_without_the_legacy_recall_tools() {
+	use crate::tool::conductor;
+	let conductor = QualifiedRef {
+		registry_deployment: "aidash://node-a".into(),
+		id: conductor::ID.into(),
+		version: conductor::VERSION.into(),
+	};
+	let member = QualifiedRef::builtin("aidash://node-a", "agent");
+	let legacy = ["memory_mutate", "memory_recall", "memory_reflect"];
+	for (removed, conductor_loses, member_loses) in [
+		(&legacy[..], false, true),
+		(&["memory_mutate"][..], false, false),
+		(&["memory_lookup"][..], true, true),
+		(&["aidash.memory_lookup"][..], true, true),
+	] {
+		let mut config = agent();
+		config.remove_default = removed.iter().map(|name| (*name).into()).collect();
+		assert_eq!(
+			config.excludes_document_lookup(&conductor),
+			conductor_loses,
+			"{removed:?}"
+		);
+		assert_eq!(
+			config.excludes_document_lookup(&member),
+			member_loses,
+			"{removed:?}"
+		);
+	}
+}
+
+#[test]
+fn the_digest_skill_tools_resolve_together_as_the_set_that_selects_by_skill_id() {
+	// #1844: Agents saved with the Skill tools that took a digest move to the
+	// set that selects by skill_id; a new definition cannot mix the two sets.
+	let node = "aidash://node-a";
+	let skill_tools = |bindings: &[NormalizedBinding]| {
+		bindings
+			.iter()
+			.filter(|item| item.binding.target.id.starts_with("aidash.skill_"))
+			.map(|item| item.binding.target.version.clone())
+			.collect::<Vec<_>>()
+	};
+	assert_eq!(
+		skill_tools(&agent().normalize(node).unwrap()),
+		["1.1.0", "1.1.0", "1.2.0"]
+	);
+	for (skill_read, explicit) in [("1.0.0", false), ("1.1.0", false), ("1.1.0", true)] {
+		let mut config = agent();
+		if explicit {
+			for (tool, version) in [
+				("skill_list", "1.0.0"),
+				("skill_load", "1.0.0"),
+				("skill_read", skill_read),
+			] {
+				config.bindings.push(Binding::tool(QualifiedRef {
+					version: version.into(),
+					..QualifiedRef::builtin(node, tool)
+				}));
+			}
+		}
+		let mut saved = config.normalize_mode(node, 0, false).unwrap();
+		for item in &mut saved {
+			item.binding.target.version = match item.binding.target.id.as_str() {
+				"aidash.skill_list" | "aidash.skill_load" => "1.0.0",
+				"aidash.skill_read" => skill_read,
+				_ => continue,
+			}
+			.into();
+		}
+		let mut entry: Entry = serde_json::from_value(json!({"id":"agent","version":"1.0.0","kind":"agent","name":{"en":"Agent"},"description":{"en":"Agent"},"config":config})).unwrap();
+		entry.binding_normalization = Some(AgentNormalization {
+			schema_version: BINDING_SCHEMA,
+			registry_deployment: node.into(),
+			bindings: saved,
+		});
+		assert_eq!(
+			skill_tools(&entry.normalized_bindings(node).unwrap()),
+			["1.1.0", "1.1.0", "1.2.0"],
+			"skill_read {skill_read}, explicit {explicit}"
+		);
+	}
+	let mut mixed = agent();
+	mixed.bindings.push(Binding::tool(QualifiedRef {
+		version: "1.0.0".into(),
+		..QualifiedRef::builtin(node, "skill_read")
+	}));
+	let error = mixed.normalize(node).unwrap_err();
+	assert!(error.to_string().contains("SKILL_TOOLS_MIXED"), "{error}");
 }

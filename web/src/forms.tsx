@@ -1,13 +1,32 @@
+import { PlaybookAuthoringField } from "./topology/playbook-editor";
+import { PlaybookReading } from "./topology/playbook-view";
+import { startThread } from "./topology/api";
 import {
-  useConfiguratorAccess,
-  TENANT_CONFIGURATOR,
-} from "./tenant-administration";
+  editablePlaybook,
+  openSeats,
+  playbookViolations,
+  violationsFromError,
+  type Playbook,
+  type Violation,
+} from "./topology/playbook";
 import {
   useTaskModel,
   useRemoteTaskModel,
   taskModelError,
 } from "./task-model-fields";
-import { needsTaskModel, modelDefinitionConfig } from "./task-model";
+import {
+  needsTaskModel,
+  modelDefinitionConfig,
+  parsePositiveInt,
+  contextWindowValidation,
+  compactionThresholdValidation,
+  type CompactionThresholdMode,
+  type CompactionThreshold,
+} from "./task-model";
+import {
+  CompactionThresholdField,
+  formatThresholdError,
+} from "./compaction-threshold-field";
 import { useTaskPickerPages } from "./task-picker-pages";
 import { contextSourceConfiguration } from "./context-source-model";
 import { selfHostedPlanConnections } from "@slots/plan-connections";
@@ -46,7 +65,7 @@ import { AgentDocuments, type DocumentInput } from "./agent-documents";
 import { AgentPluginImport } from "./agent-plugin-import";
 import { agentPlugins } from "./agent-plugins";
 import type { ReferenceDocument } from "./generated/models";
-import { useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { EntityConfiguration } from "./entity-configuration";
 import { useNodes } from "./nodes";
@@ -54,7 +73,6 @@ import { RegistryModelPicker } from "./registry-model-picker";
 import { PlanModelPicker } from "./plan-model-picker";
 import { OpenRouterModelPicker } from "./openrouter-model-picker";
 import { EmbeddingModelFields } from "./embedding-model-fields";
-import { useForm } from "@tanstack/react-form";
 import { Field, useAgentLabel, useEntityLabel, useI18n } from "./ui";
 import type { State, EntityRef, Discovery, Task } from "./types";
 import {
@@ -111,30 +129,62 @@ const ref = (s: string): EntityRef => {
   const index = s.lastIndexOf("@");
   return { id: s.slice(0, index), version: s.slice(index + 1) };
 };
-// Cloudflare's Clef on its three zero-retention OpenRouter hosts, asked only
-// when Jev is unavailable (ADR 0066). Its threshold 0.2 (as binary64
-// bits) comes from docs/decisions/decider-route-thresholds.md, and only Jev
-// has a long-context mode.
 export function RequestForm({
   data,
   submit,
-  initialAgent,
+  configurator = false,
 }: {
   data: State;
   submit: Submit;
-  initialAgent?: string;
+  configurator?: boolean;
 }) {
-  const admin = useConfiguratorAccess(data.access);
   const { t } = useI18n();
   const where = useNodeChoice();
-  // A preselected agent (Tenant settings opens the Tenant Configurator) needs
-  // its Task Model picker before the person touches the select.
-  const [targetKey, setTargetKey] = useState(initialAgent ?? "");
   const taskModel = useTaskModel(
     data,
-    data.registry.find((e) => e.id + "@" + e.version === targetKey),
+    undefined,
     where.node,
+    undefined,
+    true,
+    true,
   );
+  const [request, setRequest] = useState("");
+  const [missing, setMissing] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [chosen, setChosen] = useState<string[]>([]);
+  const [playbookUse, setPlaybookUse] = useState<"adapted" | "as_written">(
+    "adapted",
+  );
+  const label = useEntityLabel(data.registry);
+  const playbooks = data.registry.filter((e) => String(e.kind) === "playbook");
+  const chosenEntries = playbooks.filter((e) =>
+    chosen.includes(e.id + "@" + e.version),
+  );
+  const chosenDoc: Playbook | null =
+    chosenEntries.length === 1
+      ? editablePlaybook(chosenEntries[0].config)
+      : null;
+  const openSeatList = chosenDoc ? openSeats(chosenDoc) : [];
+  // "As written" is a person's choice, and only for one Playbook the host can
+  // run without filling a seat (contract §3).
+  const asWrittenBlocked =
+    chosenEntries.length === 0
+      ? t("playbookAsWrittenNone")
+      : chosenEntries.length > 1
+        ? t("playbookAsWrittenMany")
+        : !chosenDoc
+          ? t("playbookAsWrittenUnreadable")
+          : openSeatList.length
+            ? t("playbookAsWrittenOpenSeat") +
+              ": " +
+              openSeatList.map(([task, seat]) => task + "/" + seat).join(", ")
+            : "";
+  const useMode =
+    playbookUse === "as_written" && !asWrittenBlocked
+      ? "as_written"
+      : "adapted";
+  // A named Scratch Space keeps this request's files apart from the Node's
+  // shared space; the Conductor cannot change it later (#1271 decision 44).
   const [scratchChoice, setScratchChoice] = useState<{
     node: string | undefined;
     id: string;
@@ -147,161 +197,173 @@ export function RequestForm({
       dashboardContext(),
       transportGeneration(),
     ],
-    enabled: Boolean(where.node),
+    enabled: !configurator && Boolean(where.node),
     queryFn: () => scratchList({ node: where.node ?? "" }),
-  });
-  const entityLabel = useEntityLabel(data.registry);
-  const targets = data.registry.filter(
-    (e) => e.kind === "agent" && (e.id !== TENANT_CONFIGURATOR || admin),
-  );
-  const form = useForm({
-    defaultValues: {
-      title: "",
-      request: "",
-      goal: "",
-      target: initialAgent ?? "",
-    },
-    onSubmit: async ({ value }) => {
-      const target = targets.find(
-        (e) => `${e.id}@${e.version}` === value.target,
-      );
-      const nodeTarget = value.target === "node" && where.node;
-      if (!target && !nodeTarget) throw new Error(t("choose"));
-      if (
-        await submit(() =>
-          taskModel.run((fields) =>
-            threadCreate({
-              ...fields,
-              ...value,
-              goal: value.goal.trim() || undefined,
-              target: nodeTarget
-                ? { id: nodeTarget, version: "" }
-                : ref(value.target),
-              target_kind: nodeTarget ? "node" : "agent",
-              node: where.node,
-              scratch_space_id: scratchId || undefined,
-            }),
-          ),
-        )
-      )
-        where.follow();
-    },
   });
   return (
     <form
       className={formClass}
-      onSubmit={(e) => {
-        e.preventDefault();
-        void form.handleSubmit();
+      onSubmit={async (event) => {
+        event.preventDefault();
+        if (saving || !request.trim()) return;
+        setSaving(true);
+        setMissing(false);
+        try {
+          if (
+            await submit(() =>
+              taskModel.run(async (fields) => {
+                try {
+                  return await startThread(
+                    configurator && data.access.kind === "subject"
+                      ? data.access.tenant
+                      : null,
+                    {
+                      ...fields,
+                      request: request.trim(),
+                      node: where.node,
+                      ...(chosen.length
+                        ? {
+                            playbooks: chosen.map(ref),
+                            playbook_use: useMode,
+                          }
+                        : {}),
+                      scratch_space_id:
+                        !configurator && scratchId ? scratchId : undefined,
+                    },
+                  );
+                } catch (e) {
+                  if (
+                    e instanceof ApiError &&
+                    e.detail?.code === "task_model_required"
+                  )
+                    setMissing(true);
+                  throw e;
+                }
+              }),
+            )
+          )
+            where.follow();
+        } finally {
+          setSaving(false);
+        }
       }}
     >
-      <form.Field name="title">
-        {(f) => (
-          <Field label={t("title")}>
-            <Input
-              required
-              value={f.state.value}
-              onChange={(e) => f.handleChange(e.target.value)}
-              placeholder={t("requestTitle")}
+      <Field label={t("request")}>
+        <Textarea
+          required
+          rows={5}
+          value={request}
+          placeholder={t("requestPlaceholder")}
+          onChange={(e) => setRequest(e.target.value)}
+        />
+      </Field>
+      {where.field}
+      {!configurator && playbooks.length > 0 && (
+        <fieldset className="grid gap-1">
+          <legend>{t("playbookChoose")}</legend>
+          {playbooks.map((e) => {
+            const key = e.id + "@" + e.version;
+            const checkbox = chosen.includes(key);
+            const doc = editablePlaybook(e.config);
+            const openCount = doc ? openSeats(doc).length : 0;
+            return (
+              <label key={key} className="flex items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={checkbox}
+                  disabled={!checkbox && chosen.length >= 3}
+                  onChange={(event) => {
+                    const next = event.target.checked
+                      ? [...chosen, key]
+                      : chosen.filter((value) => value !== key);
+                    setChosen(next);
+                    if (next.length !== 1) setPlaybookUse("adapted");
+                  }}
+                />
+                {label(e)}
+                {openCount > 0 &&
+                  ` · ${t("playbookOpenSeatCount")} ${openCount}`}
+              </label>
+            );
+          })}
+        </fieldset>
+      )}
+      {chosen.length > 0 && (
+        <fieldset className="grid gap-1">
+          <legend>{t("playbookUse")}</legend>
+          <label className="flex items-center gap-2 text-sm">
+            <input
+              type="radio"
+              name="playbook_use"
+              value="adapted"
+              checked={useMode === "adapted"}
+              onChange={() => setPlaybookUse("adapted")}
             />
-          </Field>
-        )}
-      </form.Field>
-      <form.Field name="request">
-        {(f) => (
-          <Field label={t("request")}>
-            <Textarea
-              required
-              value={f.state.value}
-              onChange={(e) => f.handleChange(e.target.value)}
-              placeholder={t("requestPlaceholder")}
-              rows={5}
+            {t("playbookUseAdapted")}
+          </label>
+          <label className="flex items-center gap-2 text-sm">
+            <input
+              type="radio"
+              name="playbook_use"
+              value="as_written"
+              checked={useMode === "as_written"}
+              disabled={Boolean(asWrittenBlocked)}
+              onChange={() => setPlaybookUse("as_written")}
             />
-          </Field>
-        )}
-      </form.Field>
-      <form.Field name="goal">
-        {(field) => (
-          <>
-            <Hint>{t("taskGoalCommands")}</Hint>
-            <Field label={t("taskGoal")}>
-              <Textarea
-                value={field.state.value}
-                onChange={(event) => field.handleChange(event.target.value)}
-                rows={3}
-              />
-            </Field>
-          </>
-        )}
-      </form.Field>
-      <form.Field name="target">
-        {(f) => (
-          <Field label={t("target")}>
+            {t("playbookUseAsWritten")}
+          </label>
+          {asWrittenBlocked && <Hint>{asWrittenBlocked}</Hint>}
+        </fieldset>
+      )}
+      {chosenDoc && (
+        <details>
+          <summary>{t("playbookRead")}</summary>
+          <PlaybookReading playbook={chosenDoc} />
+        </details>
+      )}
+      {!configurator && (
+        <>
+          <Field label={t("scratchSpace")}>
             <NativeSelect
-              required
-              value={f.state.value}
-              onChange={(e) => {
-                f.handleChange(e.target.value);
-                setTargetKey(e.target.value);
-              }}
+              aria-label={t("scratchSpace")}
+              value={scratchId}
+              onChange={(event) =>
+                setScratchChoice({ node: where.node, id: event.target.value })
+              }
             >
-              <option value="">{t("choose")}</option>
-              {where.node && (
-                <option value="node">
-                  {t("node")} · {where.node}
-                </option>
-              )}
-              {targets.map((e) => (
-                <option
-                  key={`${e.id}@${e.version}`}
-                  value={`${e.id}@${e.version}`}
-                >
-                  {entityLabel(e)} ({t(e.kind)})
-                </option>
-              ))}
+              <option value="">{t("scratchNodeDefault")}</option>
+              {spaces.data
+                ?.filter((space) => !space.is_default)
+                .map((space) => (
+                  <option key={space.id} value={space.id}>
+                    {space.name} · {space.id.slice(0, 8)}
+                  </option>
+                ))}
             </NativeSelect>
           </Field>
-        )}
-      </form.Field>
-      {taskModel.fields}
+          {!scratchId && <Hint>{t("scratchNodeVisibility")}</Hint>}
+          {spaces.isLoading && <Hint>{t("scratchLoading")}</Hint>}
+          {spaces.isError && (
+            <Notice role="alert">{t("scratchLoadError")}</Notice>
+          )}
+        </>
+      )}
+      <details open={missing || undefined}>
+        <summary>{t("topModel")}</summary>
+        {taskModel.fields}
+      </details>
       {taskModel.dialog}
-      {where.field}
-      <Field label={t("scratchSpace")}>
-        <NativeSelect
-          aria-label={t("scratchSpace")}
-          value={scratchId}
-          onChange={(event) =>
-            setScratchChoice({ node: where.node, id: event.target.value })
-          }
+      {missing && (
+        <a
+          className="underline"
+          href="/trust?view=authorization#conductor-model"
         >
-          <option value="">{t("scratchNodeDefault")}</option>
-          {spaces.data
-            ?.filter((space) => !space.is_default)
-            .map((space) => (
-              <option key={space.id} value={space.id}>
-                {space.name} · {space.id.slice(0, 8)}
-              </option>
-            ))}
-        </NativeSelect>
-      </Field>
-      {!scratchId && <Hint>{t("scratchNodeVisibility")}</Hint>}
-      {spaces.isLoading && <Hint>{t("scratchLoading")}</Hint>}
-      {spaces.isError && <Notice role="alert">{t("scratchLoadError")}</Notice>}
-      <form.Subscribe selector={(s) => s.isSubmitting}>
-        {(pending) => (
-          <Button
-            disabled={
-              pending ||
-              !taskModel.ready ||
-              (targets.length === 0 && !where.node)
-            }
-            className="justify-self-end"
-            type="submit"
-          >
-            {t("newRequest")}
-          </Button>
-        )}
-      </form.Subscribe>
+          {t("topDefaultModel")}
+        </a>
+      )}
+      <Button type="submit" disabled={saving || !request.trim()}>
+        {t("newRequest")}
+      </Button>
     </form>
   );
 }
@@ -313,11 +375,15 @@ export function ThreadForm({ submit }: { submit: Submit }) {
       className={formClass}
       onSubmit={(e) => {
         e.preventDefault();
+        const node = where.node;
+        if (!node) return;
         const d = new FormData(e.currentTarget);
         void submit(() =>
           threadCreate({
             title: String(d.get("title")),
-            node: where.node,
+            request: String(d.get("request")).trim(),
+            target_kind: "node",
+            target: { id: node, version: "1" },
           }),
         ).then((created) => {
           if (created) where.follow();
@@ -327,8 +393,13 @@ export function ThreadForm({ submit }: { submit: Submit }) {
       <Field label={t("title")}>
         <Input name="title" required />
       </Field>
+      <Field label={t("request")}>
+        <Textarea name="request" required rows={3} />
+      </Field>
       {where.field}
-      <Button className="justify-self-end">{t("create")}</Button>
+      <Button className="justify-self-end" disabled={!where.node}>
+        {t("create")}
+      </Button>
     </form>
   );
 }
@@ -357,6 +428,7 @@ export function TaskForm({
       className={formClass}
       onSubmit={(e) => {
         e.preventDefault();
+        if (!parent) return;
         const d = new FormData(e.currentTarget);
         let requirements;
         try {
@@ -374,7 +446,7 @@ export function TaskForm({
             goal: String(d.get("goal") ?? "").trim() || undefined,
             requirements,
             dependencies: d.getAll("dependencies").map(String),
-            parent_id: parent || null,
+            parent_id: parent,
           }),
         );
       }}
@@ -406,10 +478,11 @@ export function TaskForm({
       <Field label={t("parentTask")}>
         <NativeSelect
           name="parent_id"
+          required
           value={parent}
           onChange={(event) => setParent(event.target.value)}
         >
-          <option value="">{t("noParent")}</option>
+          <option value="">{t("choose")}</option>
           {tasks.map((task) => (
             <option key={task.id} value={task.id}>
               {task.title}
@@ -482,6 +555,28 @@ export function EntityForm({
   const [embeddingImage, setEmbeddingImage] = useState(true);
   const [modelName, setModelName] = useState("");
   const [customModelName, setCustomModelName] = useState<string | null>(null);
+  const [openRouterWindow, setOpenRouterWindow] = useState<number | null>(null);
+  const [planWindow, setPlanWindow] = useState<number | null>(null);
+  const [keylessWindowRaw, setKeylessWindowRaw] = useState("128000");
+  const [keylessWindowAttempted, setKeylessWindowAttempted] = useState(false);
+  const keylessWindowRef = useRef<HTMLInputElement>(null);
+  const keylessWindow = parsePositiveInt(keylessWindowRaw);
+  const keylessWindowError =
+    keylessWindow === null ? t("modelContextWindowInvalid") : null;
+  const showKeylessWindowError =
+    keylessWindowError !== null &&
+    (keylessWindowRaw.trim() !== "" || keylessWindowAttempted);
+  const isPlanModelSource =
+    selfHostedPlanConnections &&
+    modelSource === "chatgpt" &&
+    data.access.kind === "subject";
+  const isKeylessModelSource =
+    modelSource !== "openrouter" && !isPlanModelSource;
+  useEffect(() => {
+    if (kind === "model" && isKeylessModelSource) {
+      keylessWindowRef.current?.setCustomValidity(keylessWindowError ?? "");
+    }
+  }, [kind, isKeylessModelSource, keylessWindowError]);
   const [defaultName] = useState(() => {
     const adjectives = [
       "calm",
@@ -513,6 +608,7 @@ export function EntityForm({
   const [pluginConfig, setPluginConfig] = useState<Record<string, unknown>>({});
   const [coordinator, setCoordinator] = useState(false);
   const [readingDocuments, setReadingDocuments] = useState(false);
+  const [violations, setViolations] = useState<Violation[]>([]);
   return (
     <form
       className={formClass}
@@ -523,41 +619,93 @@ export function EntityForm({
         const s = (k: string) => String(d.get(k) ?? "");
         let config: Record<string, unknown>;
         try {
-          if (kind === "model" && !s("model_id"))
-            throw new Error(t("modelChoose"));
-          config =
-            kind === "agent"
-              ? {
-                  model: s("model") ? ref(s("model")) : null,
-                  instructions: s("instructions"),
-                  ...(s("reference_embedding")
-                    ? { reference_embedding: ref(s("reference_embedding")) }
-                    : {}),
-                  // Omitted lets registration turn caching on where it works.
-                  ...(s("prompt_cache")
-                    ? { prompt_cache: s("prompt_cache") }
-                    : {}),
-                  ...core,
-                  ...pluginConfig,
-                }
-              : kind === "model"
-                ? modelDefinitionConfig(
-                    modelSource,
-                    {
-                      model_id: s("model_id"),
-                      endpoint: s("endpoint"),
-                      reasoning_effort: s("reasoning_effort") || null,
-                      context_window: Number(s("context_window")),
-                      provider_max_output_tokens: Number(
-                        s("provider_max_output_tokens"),
-                      ),
-                      modalities: JSON.parse(s("modalities")),
-                      media_routes: JSON.parse(s("media_routes") || "[]"),
-                      cost: JSON.parse(s("cost")),
-                    },
-                    s("wire_api"),
-                    s("cache_mode"),
-                  )
+          if (kind === "model") {
+            if (!s("model_id")) throw new Error(t("modelChoose"));
+            const maxWindow =
+              modelSource === "chatgpt" && s("max_context_window")
+                ? parsePositiveInt(s("max_context_window"))
+                : null;
+            const windowCheck = contextWindowValidation(
+              s("context_window"),
+              maxWindow,
+            );
+            if (windowCheck.error === "invalid" || windowCheck.value === null) {
+              throw new Error(t("modelContextWindowInvalid"));
+            }
+            if (windowCheck.error === "exceeds_max" && maxWindow !== null) {
+              throw new Error(
+                t("modelContextWindowExceedsMax").replace(
+                  "{max}",
+                  maxWindow.toLocaleString(locale),
+                ),
+              );
+            }
+            const modeRaw = s("compaction_threshold_mode");
+            const thresholdMode: CompactionThresholdMode =
+              modeRaw === "maximum" || modeRaw === "custom" ? modeRaw : "auto";
+            const thresholdCheck = compactionThresholdValidation(
+              thresholdMode,
+              s("compaction_threshold_custom"),
+              windowCheck.value,
+            );
+            const thresholdError = formatThresholdError(
+              thresholdCheck.error,
+              windowCheck.value,
+              t,
+              locale,
+            );
+            if (thresholdError) throw new Error(thresholdError);
+            const modelConfigInput: {
+              model_id: string;
+              endpoint: string;
+              reasoning_effort: string | null;
+              context_window: number;
+              compaction_threshold?: CompactionThreshold;
+              provider_max_output_tokens?: number;
+              modalities: unknown;
+              media_routes: unknown;
+              cost: unknown;
+            } = {
+              model_id: s("model_id"),
+              endpoint: s("endpoint"),
+              reasoning_effort: s("reasoning_effort") || null,
+              context_window: windowCheck.value,
+              ...(thresholdCheck.value !== undefined
+                ? { compaction_threshold: thresholdCheck.value }
+                : {}),
+              ...(s("provider_max_output_tokens")
+                ? {
+                    provider_max_output_tokens: Number(
+                      s("provider_max_output_tokens"),
+                    ),
+                  }
+                : {}),
+              modalities: JSON.parse(s("modalities")),
+              media_routes: JSON.parse(s("media_routes") || "[]"),
+              cost: JSON.parse(s("cost")),
+            };
+            config = modelDefinitionConfig(
+              modelSource,
+              modelConfigInput,
+              s("wire_api"),
+              s("cache_mode"),
+            );
+          } else {
+            config =
+              kind === "agent"
+                ? {
+                    model: s("model") ? ref(s("model")) : null,
+                    instructions: s("instructions"),
+                    ...(s("reference_embedding")
+                      ? { reference_embedding: ref(s("reference_embedding")) }
+                      : {}),
+                    // Omitted lets registration turn caching on where it works.
+                    ...(s("prompt_cache")
+                      ? { prompt_cache: s("prompt_cache") }
+                      : {}),
+                    ...core,
+                    ...pluginConfig,
+                  }
                 : kind === "embedding"
                   ? {
                       provider: s("embedding_provider"),
@@ -575,6 +723,7 @@ export function EntityForm({
                         : ["text"],
                     }
                   : JSON.parse(s("config"));
+          }
           const declaration =
             kind === "source" ? contextSourceConfiguration(d) : undefined;
           if (declaration) config.context_source = declaration;
@@ -603,6 +752,19 @@ export function EntityForm({
             )
           )
             throw new Error(t("agentNeedsSkill"));
+          if (kind === "playbook") {
+            const doc = editablePlaybook(config);
+            const found = doc ? playbookViolations(doc) : [];
+            if (!doc || found.length) {
+              setViolations(
+                doc
+                  ? found
+                  : [{ path: "", message: t("playbookInvalidDocument") }],
+              );
+              throw new Error(t("playbookFixViolations"));
+            }
+            setViolations([]);
+          }
           if (readingDocuments) return;
           const personal = kind === "agent" && documents.length > 0;
           const body = JSON.stringify(personal ? { entry, documents } : entry);
@@ -614,10 +776,17 @@ export function EntityForm({
             (document) => (document as DocumentInput).upload_id,
           );
           void submit(async () => {
-            if (!personal)
-              return registryCreate(entry, {
-                headers: { "Idempotency-Key": key },
-              });
+            if (!personal) {
+              try {
+                return await registryCreate(entry, {
+                  headers: { "Idempotency-Key": key },
+                });
+              } catch (error) {
+                if (kind === "playbook")
+                  setViolations(violationsFromError(error));
+                throw error;
+              }
+            }
             const created = await personalAgentCreate(
               { entry, documents },
               { headers: { "Idempotency-Key": key } },
@@ -627,6 +796,8 @@ export function EntityForm({
             return { ...created, extracting_documents: uploaded };
           });
         } catch (err) {
+          const server = violationsFromError(err);
+          if (server.length) setViolations(server);
           setError(String(err));
         }
       }}
@@ -639,6 +810,10 @@ export function EntityForm({
               setKind(e.target.value);
               setModelName("");
               setCustomModelName(null);
+              setOpenRouterWindow(null);
+              setPlanWindow(null);
+              setKeylessWindowRaw("128000");
+              setKeylessWindowAttempted(false);
             }}
           >
             {[
@@ -650,6 +825,7 @@ export function EntityForm({
               "source",
               "bundle",
               "embedding",
+              "playbook",
             ].map((k) => (
               <option key={k}>{k}</option>
             ))}
@@ -803,6 +979,10 @@ export function EntityForm({
                   setModelSource(event.target.value);
                   setModelName("");
                   setCustomModelName(null);
+                  setOpenRouterWindow(null);
+                  setPlanWindow(null);
+                  setKeylessWindowRaw("128000");
+                  setKeylessWindowAttempted(false);
                 }}
               >
                 <option value="openrouter">
@@ -823,6 +1003,7 @@ export function EntityForm({
               {modelSource === "openrouter" ? (
                 <OpenRouterModelPicker
                   onNameChange={setModelName}
+                  onContextWindowChange={setOpenRouterWindow}
                   tenant={
                     data.access.kind === "subject"
                       ? data.access.tenant
@@ -834,13 +1015,12 @@ export function EntityForm({
                       : undefined
                   }
                 />
-              ) : selfHostedPlanConnections &&
-                modelSource === "chatgpt" &&
-                data.access.kind === "subject" ? (
+              ) : isPlanModelSource && data.access.kind === "subject" ? (
                 <PlanModelPicker
                   tenant={data.access.tenant}
                   subject={data.access.subject}
                   onNameChange={setModelName}
+                  onContextWindowChange={setPlanWindow}
                 />
               ) : (
                 <>
@@ -863,11 +1043,18 @@ export function EntityForm({
                   <div className={pairClass}>
                     <Field label={t("contextWindow")}>
                       <Input
+                        ref={keylessWindowRef}
                         name="context_window"
                         type="number"
                         min={1}
+                        step={1}
                         required
-                        defaultValue={128000}
+                        aria-invalid={showKeylessWindowError || undefined}
+                        value={keylessWindowRaw}
+                        onChange={(event) =>
+                          setKeylessWindowRaw(event.target.value)
+                        }
+                        onInvalid={() => setKeylessWindowAttempted(true)}
                       />
                     </Field>
                     <Field label={t("modelMaxOutputTokens")}>
@@ -875,14 +1062,26 @@ export function EntityForm({
                         name="provider_max_output_tokens"
                         type="number"
                         min={1}
-                        required
                       />
                     </Field>
                   </div>
+                  <Hint>{t("modelKeylessOutputHelp")}</Hint>
+                  {showKeylessWindowError && (
+                    <Alert>{keylessWindowError}</Alert>
+                  )}
                   <input type="hidden" name="modalities" value='["text"]' />
                   <input type="hidden" name="cost" value="{}" />
                 </>
               )}
+              <CompactionThresholdField
+                contextWindow={
+                  modelSource === "openrouter"
+                    ? openRouterWindow
+                    : isPlanModelSource
+                      ? planWindow
+                      : keylessWindow
+                }
+              />
             </div>
           </>
         ) : kind === "embedding" ? (
@@ -933,6 +1132,8 @@ export function EntityForm({
               {ja ? "画像入力に対応" : "Accept image input"}
             </Check>
           </>
+        ) : kind === "playbook" ? (
+          <PlaybookAuthoringField violations={violations} />
         ) : (
           <EntityConfiguration kind={kind} data={data} />
         )}

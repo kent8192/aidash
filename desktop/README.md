@@ -185,7 +185,7 @@ so the form POST retains its Origin for CSRF validation; no referrer is sent to
 the callback. The Linux native smoke uses actual IPC, HTTP, WebKitGTK, OS
 secret-store cleanup and process restarts. It exercises browser handoff against a deterministic
 broker fixture, not Google's live service. `desktop/artifacts/` contains its JSON
-report and a Graph screenshot. The fixture reuses the Web Graph test scene.
+report and a Kanban screenshot. The native suites share the Node and Card fixture.
 The container disables WebKit's sandbox only for the root/Xvfb test environment;
 the application does not disable it in production.
 
@@ -229,8 +229,8 @@ unlock an existing personal store. macOS CI uses a disposable test keychain.
 Local runs use the real OS store with a separate `dev.aidash.desktop.e2e`
 credential namespace and random profile IDs, then remove their test credentials.
 
-The tests cover startup, unsafe-origin rejection, fixture broker handoff, Graph
-canvas/labels/fit, connection changes, SSE resume/reset, cookie omission, denied
+The tests cover startup, unsafe-origin rejection, fixture broker handoff, Kanban
+columns and Card navigation, connection changes, SSE resume/reset, cookie omission, denied
 navigation/opener IPC, and the absence of refresh/revoke requests across profile
 changes and restarts. Three sequential WDIO launchers start distinct native
 processes, verified by a fresh UUID for each launch, while retaining the same

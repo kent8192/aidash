@@ -211,23 +211,28 @@ async fn setup_endpoint_policy_with_window(
 	.await
 	.unwrap()
 	.with_cache_salt(cache_salt);
-	let store = aidash_server::semantic::services::memory_recovery::initialize(
-		&store,
-		database.recovery_directory.path().to_owned(),
-	)
-	.await
-	.unwrap();
+	let store =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::semantic::services::memory_recovery::initialize(
+				outside,
+				&store,
+				database.recovery_directory.path().to_owned(),
+			)
+			.await
+		}))
+		.await
+		.unwrap();
 	// The model and embedding fixture is a Keyless endpoint on loopback (ADR 0036).
 	store.keyless.permit_origin_of(endpoint).unwrap();
 	// Every row of a Tenant references its root record (ADR 0050).
 	let tenant = Tenant::build()
+		.conductor_model(None)
 		.goal_judge_model(None)
 		.name("acme".to_owned())
 		.label(Some("acme".to_owned()))
 		.personal(false)
 		.created_at(chrono::Utc::now())
 		.created_by_kind("deployment_administrator".to_owned())
-		.created_by_identity(None)
 		.credential_max_seconds(None)
 		.finish();
 	store
@@ -276,9 +281,9 @@ async fn setup_endpoint_policy_with_window(
 	}
 	let mut bundle: aidash_domain::policy::PolicyBundle =
 		serde_json::from_value(json!({"tenant":"acme","subjects":{"alice":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]})).unwrap();
-	// Like `tenants::create`, the first policy holds the Tenant Configurator's
-	// subject, so a later `seed_system` leaves the revision alone.
-	aidash_application::registry::system::configurator::install_subject(
+	// Like `tenants::create`, the first policy holds all built-in Agent subjects,
+	// so a later `seed_system` leaves the revision alone.
+	aidash_application::registry::system::install_subjects(
 		&mut bundle,
 		&store
 			.deployment
@@ -300,7 +305,7 @@ async fn setup_endpoint_policy_with_window(
 		)
 		.await
 		.unwrap();
-	aidash_server::semantic::service::configure(
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| aidash_server::semantic::service::configure(outside,
 		&store,
 		&administrator(&store).await,
 		thread.id,
@@ -314,7 +319,7 @@ async fn setup_endpoint_policy_with_window(
 				max_result_tokens: 8192, max_input_bytes: 16384, max_image_bytes: 8 * 1024 * 1024, max_images: 256,
 			},
 		},
-	).await.unwrap();
+	).await)).await.unwrap();
 	(store, registry, thread.id)
 }
 pub(super) fn content(text: &str) -> Content {
@@ -363,16 +368,22 @@ pub(super) async fn subject_actor(
 			.await
 			.unwrap();
 	for (id, version) in entries {
-		let _ = authorization
-			.set_catalog(
-				"acme",
-				&aidash_domain::nodes::NodeName::derived("acme"),
-				&EntityRef { id, version },
-				0,
-				true,
-				"fixture",
-			)
-			.await;
+		let _ = aidash_server::database::run_owner(aidash_server::database::run_root(
+			async |outside| {
+				authorization
+					.set_catalog(
+						outside,
+						"acme",
+						&aidash_domain::nodes::NodeName::derived("acme"),
+						&EntityRef { id, version },
+						0,
+						true,
+						"fixture",
+					)
+					.await
+			},
+		))
+		.await;
 	}
 	let issued = authorization
 		.issue_credential("acme", subject, 3600, "fixture")
@@ -490,14 +501,15 @@ pub(super) async fn completed_run(store: &Store, bank: &Bank) -> Uuid {
 		row.expr(value);
 	}
 	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	aidash_server::database::native::query(
-		&Query::insert()
-			.into_table(Alias::new("task_executions"))
-			.columns(columns.map(Alias::new))
-			.from_subquery(row)
-			.to_string(PostgresQueryBuilder),
+	aidash_server::database::lock_order::execute_fresh_row(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		aidash_server::database::lock_order::LockKey::Uuid(run),
+		None,
+		|insert| {
+			insert.columns(columns.map(Alias::new)).from_subquery(row);
+		},
 	)
-	.execute(&mut *tx)
 	.await
 	.unwrap();
 	if let Some(participant) = bank.participant {

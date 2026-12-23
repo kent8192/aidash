@@ -7,6 +7,19 @@ use upstream_fixtures::reply;
 #[path = "../../execution/tests/support/fixtures.rs"]
 mod common;
 
+async fn administrator_bearer(app: &common::TestApplication) -> String {
+	let f = app
+		.context
+		.get_singleton::<aidash_server::federation::Federation>()
+		.unwrap();
+	let issuer = f
+		.config
+		.oidc
+		.as_ref()
+		.map_or("https://accounts.google.com", |oidc| &oidc.issuer);
+	common::administrator_token_for_issuer(&f.store.pool, issuer).await
+}
+
 use aidash_server::{
 	authorization::{Authorization, policy::PolicyBundle},
 	config::OidcConfig,
@@ -14,7 +27,7 @@ use aidash_server::{
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::future::join_all;
-use reinhardt::query::{Alias, Expr, LockType, PostgresQueryBuilder, Query};
+use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::{
@@ -83,15 +96,17 @@ async fn login_prunes_expired_transactions_and_bounds_pending_browser_logins(
 	let mut admission_probe = federation
 		.store
 		.pool
-		.fixture_driver()
-		.begin()
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
-	let admission_lock_available: bool =
-		sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(71003204)")
-			.fetch_one(&mut *admission_probe)
-			.await
-			.unwrap();
+	let admission_lock_available: bool = aidash_server::database::lock_order::try_advisory_xact(
+		admission_probe.as_mut(),
+		aidash_server::database::lock_order::LockResource::AdvisoryDashboardAuthentication,
+		aidash_server::database::lock_order::LockKey::Int(71_003_204),
+		vec![Expr::value(71_003_204_i64).into()],
+	)
+	.await
+	.unwrap();
 	assert!(
 		admission_lock_available,
 		"login admission lock stayed held during discovery"
@@ -226,7 +241,7 @@ async fn call_keyed(
 	if bearer {
 		request = request.header(
 			"authorization",
-			"Bearer deployment-administrator-execution-fixture",
+			format!("Bearer {}", administrator_bearer(app).await),
 		);
 	}
 	if let Some(key) = key {
@@ -625,23 +640,25 @@ async fn unmapped_identity_stays_denied_until_deployment_administrator_approves_
 	let mut worker = federation
 		.store
 		.pool
-		.fixture_driver()
-		.begin()
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
-	let lock_credential = Query::select()
-		.column(Alias::new("id"))
-		.from(Alias::new("authorization_credentials"))
-		.and_where(
-			reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id"))).eq(Expr::cust("$1")),
-		)
-		.lock(LockType::Share)
-		.to_string(PostgresQueryBuilder);
-	sqlx::query_scalar::<_, Uuid>(&lock_credential)
-		.bind(credential_id)
-		.fetch_one(&mut *worker)
-		.await
-		.unwrap();
+	aidash_server::database::lock_order::scalar_one::<Uuid>(
+		worker.as_mut(),
+		aidash_server::database::lock_order::LockResource::AuthorizationCredentials,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			credential_id,
+		)],
+		aidash_server::database::lock_order::LockMode::Share,
+		None,
+		Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("authorization_credentials"))
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(credential_id)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
 	let disable_app = app.clone();
 	let disable_path = path.clone();
 	let disable = tokio::spawn(async move {
@@ -659,19 +676,23 @@ async fn unmapped_identity_stays_denied_until_deployment_administrator_approves_
 		.0
 	});
 	tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-	let lock_mapping = Query::select()
-		.column(Alias::new("id"))
-		.from(Alias::new("dashboard_mappings"))
-		.and_where(
-			reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id"))).eq(Expr::cust("$1")),
-		)
-		.lock(LockType::Share)
-		.to_string(PostgresQueryBuilder);
+	let mapping_id = mapping["id"].as_str().unwrap().parse::<Uuid>().unwrap();
 	tokio::time::timeout(
 		std::time::Duration::from_secs(2),
-		sqlx::query_scalar::<_, Uuid>(&lock_mapping)
-			.bind(mapping["id"].as_str().unwrap().parse::<Uuid>().unwrap())
-			.fetch_one(&mut *worker),
+		aidash_server::database::lock_order::scalar_one::<Uuid>(
+			worker.as_mut(),
+			aidash_server::database::lock_order::LockResource::DashboardMappings,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(
+				mapping_id,
+			)],
+			aidash_server::database::lock_order::LockMode::Share,
+			None,
+			Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new("dashboard_mappings"))
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(mapping_id)))
+				.to_owned(),
+		),
 	)
 	.await
 	.unwrap()
@@ -1191,6 +1212,10 @@ async fn unmapped_identity_stays_denied_until_deployment_administrator_approves_
 	.unwrap();
 	stop.send(true).unwrap();
 	refresh.await.unwrap().unwrap();
+	let identities_before: i64 = sqlx::query_scalar("SELECT count(*) FROM dashboard_identities")
+		.fetch_one(federation.store.pool.fixture_driver())
+		.await
+		.unwrap();
 	for index in 0..205 {
 		sqlx::query(&insert_identity)
 			.bind(Uuid::new_v4())
@@ -1225,7 +1250,10 @@ async fn unmapped_identity_stays_denied_until_deployment_administrator_approves_
 	)
 	.await;
 	assert_eq!(status, 200);
-	assert_eq!(second_page.as_array().unwrap().len(), 6);
+	assert_eq!(
+		second_page.as_array().unwrap().len(),
+		usize::try_from(identities_before).unwrap() + 5
+	);
 	let first_ids: std::collections::HashSet<_> = first_page
 		.as_array()
 		.unwrap()
@@ -1828,7 +1856,7 @@ async fn google_session_provisions_private_access_without_registration(
 		true,
 		Some(&context),
 		false,
-		json!({"title":"Personal work"}),
+		json!({"title":"Personal work","request":"Organize personal work","target_kind":"node","target":{"id":common::default_node(&fixture.federation.store, personal["tenant"].as_str().unwrap()).await.node,"version":"1"}}),
 	)
 	.await;
 	assert_eq!(status, 200, "{own_thread}");
@@ -1876,7 +1904,7 @@ async fn google_session_provisions_private_access_without_registration(
 		true,
 		Some(&shared_context),
 		false,
-		json!({"title":"Shared work"}),
+		json!({"title":"Shared work","request":"Organize shared work","target_kind":"node","target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
 	)
 	.await;
 	assert_eq!(status, 200, "{shared_thread}");
@@ -2255,7 +2283,7 @@ async fn google_identity(
 }
 
 /// A browser request through the session `session`, optionally acting in
-/// `context`; `None` as the session sends the Deployment Administrator bearer token instead.
+/// `context`; `None` as the session sends a Host Access token.
 async fn browser_call(
 	app: &common::TestApplication,
 	method: &str,
@@ -2278,7 +2306,7 @@ async fn browser_call(
 			.header("x-aidash-csrf", format!("{session}-csrf")),
 		None => request.header(
 			"authorization",
-			"Bearer deployment-administrator-execution-fixture",
+			format!("Bearer {}", administrator_bearer(app).await),
 		),
 	};
 	if let Some(context) = context {
@@ -2437,9 +2465,9 @@ async fn tenant_administration_works_without_a_tenant_binding(
 			"INSERT INTO inference_usage
 			 (attempt_id, tenant, lease_token, response_epoch, model_id, model_version,
 			  projection_version, harness_contract, estimator, estimator_version, estimated_tokens,
-			  estimate_confidence, purpose, outcome, completed_at, model_call_id, input_tokens)
+			  estimate_confidence, purpose, outcome, completed_at, model_call_id, input_tokens, cache_read_tokens)
 			 VALUES ($1, 'acme', $1, 0, 'fixture', '1', 3, 1, 'bytes', 1, 32,
-			  'conservative', 'auxiliary', 'completed', now(), $2, $3)",
+			  'conservative', 'auxiliary', 'completed', now(), $2, $3, $3 / 2)",
 		)
 		.bind(Uuid::new_v4())
 		.bind(call_id)
@@ -2467,6 +2495,62 @@ async fn tenant_administration_works_without_a_tenant_binding(
 		json!([{"purpose":"workbench_test","calls":1,"input_tokens":32,
 			"output_tokens":null,"cost_nanocredits":null}])
 	);
+
+	// The same Node-owned call contributes both physical attempts exactly
+	// once. It cannot be assigned to any of the Tenant's Runs or Agents.
+	let (status, cache) = call(
+		"alice-session",
+		&alice_context,
+		"GET",
+		"/api/tenants/acme/cache-diagnostics?model=fixture&purpose=auxiliary",
+	)
+	.await;
+	assert_eq!(status, 200, "{cache}");
+	assert_eq!(cache["overall"]["attempts"], 2);
+	assert_eq!(cache["overall"]["hit"]["numerator"], 16);
+	assert_eq!(cache["overall"]["hit"]["denominator"], 32);
+	assert_eq!(cache["overall"]["hit"]["rate"], 0.5);
+	assert_eq!(cache["by_agent"], json!({}));
+	assert_eq!(cache["by_run"], json!({}));
+	assert_eq!(cache["by_purpose"]["auxiliary"], cache["overall"]);
+	assert_eq!(cache["by_model"]["fixture@1"], cache["overall"]);
+	assert_eq!(cache["overall"]["preservation"]["verdict"], "insufficient");
+	let (status, filtered) = call(
+		"alice-session",
+		&alice_context,
+		"GET",
+		"/api/tenants/acme/cache-diagnostics?model=fixture&purpose=auxiliary&agent=reader",
+	)
+	.await;
+	assert_eq!(status, 200, "{filtered}");
+	assert_eq!(filtered["overall"]["attempts"], 0);
+
+	let (status, cache) = call(
+		"alice-session",
+		&alice_context,
+		"GET",
+		"/api/tenants/acme/cache-diagnostics?model=luna&purpose=main&agent=reader",
+	)
+	.await;
+	assert_eq!(status, 200, "{cache}");
+	assert_eq!(cache["overall"]["attempts"], 0);
+	assert_eq!(cache["overall"]["hit"]["verdict"], "insufficient");
+	assert!(!cache.to_string().contains("digest"));
+	for (session, context, path) in [
+		(
+			"bob-session",
+			&bob_context,
+			"/api/tenants/acme/cache-diagnostics",
+		),
+		(
+			"alice-session",
+			&alice_context,
+			"/api/tenants/other/cache-diagnostics",
+		),
+	] {
+		let (status, _) = call(session, context, "GET", path).await;
+		assert_eq!(status, 403);
+	}
 
 	// No Registration Request is addressed to an unbound Tenant.
 	let (status, registrations) = call(
@@ -2749,7 +2833,7 @@ async fn login_prunes_expired_transactions_and_bounds_pending_browser_logins_fix
 	#[with(_listener.clone())]
 	_runtime: common::RuntimeFuture,
 	#[from(common::native_application)]
-	#[with(Default::default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
 	application: common::ApplicationFuture,
 	#[future(awt)]
 	#[from(upstream_fixtures::fixed_upstream)]
@@ -2808,7 +2892,7 @@ async fn unmapped_identity_stays_denied_until_deployment_administrator_approves_
 	#[with(_issuer)]
 	_runtime: common::RuntimeFuture,
 	#[from(common::native_application)]
-	#[with(Default::default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
 	application: common::ApplicationFuture,
 	browser_client: reinhardt::test::APIClientBuilder,
 ) -> common::ApplicationFixture {

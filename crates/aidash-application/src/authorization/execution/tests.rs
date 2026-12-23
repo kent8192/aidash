@@ -25,9 +25,8 @@ fn fixture() -> (RunMetadata, ExecutionGrant, ExecutionPrincipal) {
 		ledger_worker_ready: false,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: None,
-		lease_until: None,
 		updated_at: chrono::Utc::now(),
 	};
 	let grant = ExecutionGrant {
@@ -208,7 +207,7 @@ async fn invalid_scoped_binding_is_refused() {
 	};
 	assert!(matches!(
 		grant(&repository, &run).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden | Error::ForbiddenBecause(_))
 	));
 	assert_eq!(*repository.calls.lock().unwrap(), ["grant"]);
 }
@@ -268,7 +267,7 @@ async fn changed_authority_retries_before_thread_or_worker_selection(#[case] cre
 		scope.current.as_mut().unwrap().subject_chain[1] = "replacement".into();
 	}
 	assert!(
-		matches!(bind_worker(&mut scope,&run,&initial,true).await,Err(Error::External(message)) if message=="execution authority changed; retry boundary")
+		matches!(bind_worker(&mut scope,&run,&initial,true).await,Err(Error::Internal(message)) if message=="execution authority changed; retry boundary")
 	);
 	assert_eq!(scope.calls, ["required_grant"]);
 	assert!(scope.selected.is_none());
@@ -332,7 +331,10 @@ async fn management_inheritance_retains_the_existing_visibility_errors(#[case] m
 	if mismatch {
 		assert!(matches!(result,Err(Error::NotFound(message)) if message=="run unavailable"));
 	} else {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(
+			result,
+			Err(Error::Forbidden | Error::ForbiddenBecause(_))
+		));
 	}
 	assert_eq!(scope.calls, ["optional_grant"]);
 }
@@ -366,7 +368,7 @@ async fn refreshed_credential_mismatch_never_selects_a_worker() {
 	let mut scope = Scope::default();
 	scope.identity.credential_id = Uuid::from_u128(9);
 	assert!(
-		matches!(refresh_worker(&mut scope,"aidash://node",&fixture().0).await,Err(Error::External(message)) if message=="execution authority changed; retry boundary")
+		matches!(refresh_worker(&mut scope,"aidash://node",&fixture().0).await,Err(Error::Internal(message)) if message=="execution authority changed; retry boundary")
 	);
 	assert_eq!(scope.calls, ["refresh", "optional_grant"]);
 	assert!(scope.selected.is_none());
@@ -432,7 +434,7 @@ async fn task_origin_cannot_replace_an_already_delegated_authority() {
 	};
 	assert!(matches!(
 		inherit_task(&mut scope, fixture().0.task_id).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden | Error::ForbiddenBecause(_))
 	));
 	assert_eq!(scope.calls, ["local_origin"]);
 	assert_eq!(scope.subjects, ["root", "different-delegator"]);

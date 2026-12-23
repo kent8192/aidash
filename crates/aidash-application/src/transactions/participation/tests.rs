@@ -1,7 +1,7 @@
 use super::*;
 use crate::ports::transactions::{
 	coordination::{CoordinatorRepository, ParticipantTransport, RecoveryBatch, RecoveryScope},
-	participation::PendingParticipants,
+	participation::{ParticipantOps, ParticipantScope, PendingParticipants},
 };
 use aidash_domain::transactions::{
 	CoordinatorTransition, Isolation, Manifest, Mutation, Participant as Node,
@@ -10,6 +10,7 @@ use aidash_domain::transactions::{
 };
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
+use futures_util::future::BoxFuture;
 use rstest::{fixture, rstest};
 use serde_json::json;
 use std::sync::Mutex;
@@ -112,7 +113,7 @@ impl Adapter {
 		let mut state = self.0.lock().unwrap();
 		state.log.push(event.clone());
 		if state.failure.as_ref() == Some(&event) {
-			return Err(Error::External(event));
+			return Err(Error::Internal(event));
 		}
 		Ok(())
 	}
@@ -141,7 +142,7 @@ struct Scope {
 	finished: bool,
 }
 #[async_trait]
-impl ParticipantScope for Scope {
+impl ParticipantOps for Scope {
 	async fn now(&mut self) -> Result<DateTime<Utc>> {
 		Ok(self.adapter.0.lock().unwrap().clock)
 	}
@@ -189,6 +190,10 @@ impl ParticipantScope for Scope {
 		self.working.applied += 1;
 		Ok(())
 	}
+}
+
+#[async_trait]
+impl ParticipantScope for Scope {
 	async fn finish(mut self: Box<Self>, result: Result<LocalStatus>) -> Result<LocalStatus> {
 		match result {
 			Ok(row) => {
@@ -256,11 +261,15 @@ impl ParticipantRepository for Adapter {
 		self.event("begin")?;
 		Ok(self.scope(false))
 	}
-	async fn admission(
+	async fn with_admission(
 		&self,
 		_caller: &str,
 		_share: &Share,
-	) -> Result<Option<Box<dyn ParticipantScope>>> {
+		work: Box<
+			dyn for<'s> FnOnce(&'s mut dyn ParticipantOps) -> BoxFuture<'s, Result<LocalStatus>>
+				+ Send,
+		>,
+	) -> Result<Option<LocalStatus>> {
 		self.event("admission")?;
 		let (deny, admitted) = {
 			let state = self.0.lock().unwrap();
@@ -269,7 +278,17 @@ impl ParticipantRepository for Adapter {
 		if deny {
 			return Err(Error::Forbidden);
 		}
-		Ok(admitted.then(|| self.scope(true)))
+		if !admitted {
+			return Ok(None);
+		}
+		let mut scope = Box::new(Scope {
+			adapter: self.clone(),
+			working: self.0.lock().unwrap().persisted.clone(),
+			admitted: true,
+			finished: false,
+		});
+		let result = work(scope.as_mut()).await;
+		scope.finish(result).await.map(Some)
 	}
 	async fn pending(&self) -> Result<Box<dyn PendingParticipants>> {
 		self.event("pending")?;
@@ -296,7 +315,7 @@ impl ParticipantRepository for Adapter {
 }
 
 fn unexpected<T>() -> Result<T> {
-	Err(Error::External(
+	Err(Error::Internal(
 		"unexpected coordinator write or participant dispatch".into(),
 	))
 }
@@ -499,7 +518,7 @@ async fn failed_reservation_never_publishes_a_barrier_or_row(
 		state.failure = Some("participant.reserve.before".into());
 	}
 	assert!(
-		matches!(adapter.participant().reserve(&manifest.coordinator, &share(&manifest)).await, Err(Error::External(message)) if message == "participant.reserve.before")
+		matches!(adapter.participant().reserve(&manifest.coordinator, &share(&manifest)).await, Err(Error::Internal(message)) if message == "participant.reserve.before")
 	);
 	let state = adapter.0.lock().unwrap();
 	assert_eq!(state.persisted.row, None);
@@ -555,7 +574,7 @@ async fn prepare_validates_without_applying_mutations(manifest: Manifest, #[case
 		if fails { "RESERVED" } else { "PREPARED" }
 	);
 	if fails {
-		assert!(matches!(result, Err(Error::External(message)) if message == "validate_mutations"));
+		assert!(matches!(result, Err(Error::Internal(message)) if message == "validate_mutations"));
 	} else {
 		assert_eq!(result.unwrap().phase, "PREPARED");
 	}
@@ -678,7 +697,7 @@ async fn apply_faults_preserve_the_durable_commit_boundary(
 		state.failure = Some(point.into());
 	}
 	assert!(
-		matches!(adapter.participant().finish(&manifest.coordinator, &share(&manifest)).await, Err(Error::External(message)) if message == point)
+		matches!(adapter.participant().finish(&manifest.coordinator, &share(&manifest)).await, Err(Error::Internal(message)) if message == point)
 	);
 	let state = adapter.0.lock().unwrap();
 	assert_eq!(state.persisted.applied, applied);
@@ -705,7 +724,7 @@ async fn unavailable_or_missing_decision_cannot_release_the_barrier(
 		.finish(&manifest.coordinator, &share(&manifest))
 		.await;
 	if unavailable {
-		assert!(matches!(result, Err(Error::External(message)) if message == "proof"));
+		assert!(matches!(result, Err(Error::Internal(message)) if message == "proof"));
 	} else {
 		assert!(matches!(result, Err(Error::TransactionPending)));
 	}

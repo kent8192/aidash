@@ -2,7 +2,7 @@ use super::*;
 use crate::{
 	generation::test_support,
 	ports::generation::{
-		foreign::maintenance::ForeignGenerationVisibility, provisioning::GenerationTerminalSession,
+		foreign::maintenance::ForeignGenerationVisibility, provisioning::GenerationTerminalScope,
 	},
 };
 use aidash_domain::RunPhase;
@@ -50,7 +50,7 @@ async fn point(world: &Arc<Mutex<World>>, name: &'static str) -> Result<()> {
 		std::future::pending::<()>().await;
 	}
 	if failure == Some(name) {
-		return Err(Error::External(format!("{name} failed")));
+		return Err(Error::Internal(format!("{name} failed")));
 	}
 	Ok(())
 }
@@ -133,9 +133,28 @@ impl ForeignGenerationMaintenance for Repository {
 		point(&self.0, "phase").await?;
 		Ok(self.0.lock().unwrap().phase)
 	}
-	async fn begin_terminal(&self, _: &Request) -> Result<Box<dyn GenerationTerminalSession>> {
-		point(&self.0, "writer").await?;
-		Ok(Box::new(Terminal(self.0.clone())))
+	fn with_terminal<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
+		_: &'o Request,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn GenerationTerminalScope,
+					crate::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			outside.assert_current_task("ForeignGenerationMaintenance::with_terminal");
+			point(&self.0, "writer").await?;
+			let mut terminal = Terminal(self.0.clone());
+			work(&mut terminal, std::marker::PhantomData).await?;
+			point(&self.0, "commit").await?;
+			self.0.lock().unwrap().commits += 1;
+			Ok(())
+		})
 	}
 	fn warn_cancel(&self, id: Uuid, error: &Error, retry: bool) {
 		self.0
@@ -148,8 +167,37 @@ impl ForeignGenerationMaintenance for Repository {
 		self.0.lock().unwrap().notifications += 1;
 	}
 }
+async fn terminate(
+	repository: &dyn ForeignGenerationMaintenance,
+	requested: &Request,
+	status: &str,
+) -> Result<()> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::terminate(outside, repository, requested, status).await,
+	))
+	.await
+}
+async fn cancel_at(
+	repository: &dyn ForeignGenerationMaintenance,
+	source: &str,
+	id: Uuid,
+) -> Result<bool> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::cancel_at(outside, repository, source, id).await,
+	))
+	.await
+}
+async fn reconcile(repository: &dyn ForeignGenerationMaintenance) -> Result<()> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::reconcile(outside, repository).await,
+	))
+	.await
+}
 #[async_trait]
-impl GenerationTerminalSession for Terminal {
+impl GenerationTerminalScope for Terminal {
 	async fn load(&mut self, tenant: &str, id: Uuid) -> Result<Request> {
 		point(&self.0, "load").await?;
 		let w = self.0.lock().unwrap();
@@ -183,12 +231,6 @@ impl GenerationTerminalSession for Terminal {
 			.unwrap()
 			.transitions
 			.push((job.id, status.into()));
-		Ok(())
-	}
-	async fn finish(self: Box<Self>, result: Result<()>) -> Result<()> {
-		result?;
-		point(&self.0, "commit").await?;
-		self.0.lock().unwrap().commits += 1;
 		Ok(())
 	}
 }
@@ -242,7 +284,7 @@ async fn cancellation_failure_preserves_exact_error_and_durable_claim(
 ) {
 	repository.0.lock().unwrap().failure = Some(operation);
 	assert!(
-		matches!(deliver_cancel(&repository,Uuid::from_u128(4),"aidash://executor").await,Err(Error::External(message)) if message==format!("{operation} failed"))
+		matches!(deliver_cancel(&repository,Uuid::from_u128(4),"aidash://executor").await,Err(Error::Internal(message)) if message==format!("{operation} failed"))
 	);
 	let w = repository.0.lock().unwrap();
 	assert_eq!(w.claimed, claimed);
@@ -371,7 +413,7 @@ async fn terminal_failure_does_not_commit_or_notify(
 ) {
 	repository.0.lock().unwrap().failure = Some(operation);
 	assert!(
-		matches!(terminate(&repository,&test_support::request(9),"STOPPED").await,Err(Error::External(message)) if message==format!("{operation} failed"))
+		matches!(terminate(&repository,&test_support::request(9),"STOPPED").await,Err(Error::Internal(message)) if message==format!("{operation} failed"))
 	);
 	let w = repository.0.lock().unwrap();
 	assert_eq!(w.commits, 0);

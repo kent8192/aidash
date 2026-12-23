@@ -116,6 +116,18 @@ pub struct PinnedTool {
 }
 
 impl Declaration {
+	/// Operations whose published behavior reads data or discovers definitions.
+	/// https://openrouter.ai/docs/guides/features/server-tools/overview
+	pub fn is_read_only(&self) -> bool {
+		matches!(
+			self.tool_type,
+			"openrouter:web_search"
+				| "openrouter:web_fetch"
+				| "openrouter:datetime"
+				| "openrouter:tool_search"
+		)
+	}
+
 	pub fn defaults(&self) -> Parameters {
 		Parameters {
 			max_tool_calls: 3,
@@ -432,6 +444,12 @@ pub fn append(body: &mut Value, tools: &[PinnedTool]) {
 #[cfg(test)]
 mod tests;
 
+/// The only plugin setting permitted without provider tool authority.
+/// Both OpenRouter transports explicitly opt out of server-side compression.
+pub fn compression_disabled() -> Value {
+	serde_json::json!([{"id":"context-compression","enabled":false}])
+}
+
 /// Shared Self-hosted and broker boundary. Unknown controls cannot override pinned caps.
 pub fn authorize<'a>(
 	body: &Value,
@@ -441,16 +459,24 @@ pub fn authorize<'a>(
 	let bad = || {
 		Error::Invalid("PROVIDER_TOOL_AUTHORITY: request differs from its signed Binding".into())
 	};
-	if [
-		"plugins",
-		"web_search_options",
-		"x_search_filter",
-		"preset",
-		"deferred_tools",
-		"stop_server_tools_when",
-	]
-	.iter()
-	.any(|key| body.get(key).is_some())
+	if body
+		.get("plugins")
+		.is_some_and(|plugins| *plugins != compression_disabled())
+		|| body
+			.get("transforms")
+			.is_some_and(|transforms| transforms.as_array().is_none_or(|items| !items.is_empty()))
+		|| body
+			.get("truncation")
+			.is_some_and(|truncation| truncation != "disabled")
+		|| [
+			"web_search_options",
+			"x_search_filter",
+			"preset",
+			"deferred_tools",
+			"stop_server_tools_when",
+		]
+		.iter()
+		.any(|key| body.get(key).is_some())
 	{
 		return Err(bad());
 	}

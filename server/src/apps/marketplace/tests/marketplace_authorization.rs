@@ -1,6 +1,8 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
 use futures_util::FutureExt;
+#[path = "../../execution/tests/support/catalog_wait.rs"]
+mod catalog_wait;
 #[path = "../../execution/tests/support/fixtures.rs"]
 mod common;
 use aidash_server::{
@@ -95,17 +97,21 @@ async fn approve(f: &Federation, tenant: &str, entry: &EntityRef) {
 			}
 		}
 	}
-	Authorization {
-		pool: f.store.pool.clone(),
-	}
-	.set_catalog(
-		tenant,
-		&aidash_domain::nodes::NodeName::derived(tenant),
-		entry,
-		0,
-		true,
-		"deployment_administrator",
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		Authorization {
+			pool: f.store.pool.clone(),
+		}
+		.set_catalog(
+			outside,
+			tenant,
+			&aidash_domain::nodes::NodeName::derived(tenant),
+			entry,
+			0,
+			true,
+			"deployment_administrator",
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 }
@@ -280,20 +286,24 @@ async fn tenant_publication_pending_installation_and_revisions(
 		403
 	);
 	assert!(
-		Authorization {
-			pool: f.store.pool.clone()
-		}
-		.set_catalog(
-			"b",
-			&aidash_domain::nodes::NodeName::derived("b"),
-			&EntityRef {
-				id: entry.id.clone(),
-				version: entry.version.clone()
-			},
-			0,
-			true,
-			"deployment_administrator"
-		)
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			Authorization {
+				pool: f.store.pool.clone(),
+			}
+			.set_catalog(
+				outside,
+				"b",
+				&aidash_domain::nodes::NodeName::derived("b"),
+				&EntityRef {
+					id: entry.id.clone(),
+					version: entry.version.clone(),
+				},
+				0,
+				true,
+				"deployment_administrator",
+			)
+			.await
+		}))
 		.await
 		.is_err()
 	);
@@ -318,20 +328,26 @@ async fn tenant_publication_pending_installation_and_revisions(
 	assert_eq!(approver, "viewer");
 	for enabled in [false, true] {
 		assert!(
-			Authorization {
-				pool: f.store.pool.clone()
-			}
-			.set_catalog(
-				"a",
-				&aidash_domain::nodes::NodeName::derived("a"),
-				&EntityRef {
-					id: entry.id.clone(),
-					version: entry.version.clone()
-				},
-				1,
-				enabled,
-				"deployment_administrator"
-			)
+			aidash_server::database::run_owner(aidash_server::database::run_root(
+				async |outside| {
+					Authorization {
+						pool: f.store.pool.clone(),
+					}
+					.set_catalog(
+						outside,
+						"a",
+						&aidash_domain::nodes::NodeName::derived("a"),
+						&EntityRef {
+							id: entry.id.clone(),
+							version: entry.version.clone(),
+						},
+						1,
+						enabled,
+						"deployment_administrator",
+					)
+					.await
+				}
+			))
 			.await
 			.is_err(),
 			"projection catalog writes must use activation"
@@ -996,6 +1012,45 @@ async fn live_redistribution_consent_retains_local_copies_and_export_bytes(
 	common::cleanup(f, &url, &schema).await;
 }
 
+// Both an immediate INSERT and a staged writer need ROW EXCLUSIVE on events.
+// LOCK TABLE is a fixture synchronization command without a Query builder.
+async fn event_barrier(tx: &mut sqlx::PgConnection) {
+	sqlx::query("LOCK TABLE public.events IN SHARE MODE")
+		.execute(tx)
+		.await
+		.unwrap();
+}
+
+async fn wait_for_event_writer(f: &Federation, barrier: &mut sqlx::PgConnection) {
+	use reinhardt::query::{Expr, PostgresQueryBuilder, Query};
+	let holder: i32 = sqlx::query_scalar(&catalog_wait::pid_query())
+		.fetch_one(barrier)
+		.await
+		.unwrap();
+	let sql = Query::select()
+		.expr(Expr::cust("count(*)"))
+		.from("pg_locks")
+		.and_where(Expr::cust(
+			"NOT granted AND mode = 'RowExclusiveLock' AND relation = 'public.events'::regclass",
+		))
+		.and_where(SimpleExpr::CustomWithExpr(
+			"? = ANY(pg_blocking_pids(pid))".into(),
+			vec![Expr::value(holder).into()],
+		))
+		.to_string(PostgresQueryBuilder);
+	tokio::time::timeout(std::time::Duration::from_secs(5), async {
+		while sqlx::query_scalar::<_, i64>(&sql)
+			.fetch_one(f.store.pool.fixture_driver())
+			.await
+			.unwrap() == 0
+		{
+			tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+		}
+	})
+	.await
+	.expect("no event writer waiting on this barrier");
+}
+
 /// Finds the waiter by its database: a Deployment Scope relabels
 /// `application_name` for the transaction's duration.
 async fn wait_for_lock(f: &Federation, schema: &str, pattern: &str) {
@@ -1026,7 +1081,7 @@ async fn wait_for_lock(f: &Federation, schema: &str, pattern: &str) {
 		}
 		tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 	}
-	panic!("request did not reach its deterministic database barrier");
+	panic!("request did not reach its deterministic database barrier matching {pattern}");
 }
 
 #[rstest::rstest]
@@ -1072,19 +1127,24 @@ async fn audience_revocation_and_install_commit_have_a_durable_order(
 	);
 	// Revocation wins: hold the same distribution lock before the installing
 	// request reaches it, change the audience, then commit the barrier.
-	let mut barrier = f.store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query(
-		&Query::select()
-			.expr(Expr::cust("pg_advisory_xact_lock(74003201)"))
-			.to_string(PostgresQueryBuilder),
+	let mut barrier = f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	aidash_server::database::lock_order::advisory_xact(
+		barrier.as_mut(),
+		aidash_server::database::lock_order::LockResource::AdvisoryDistribution,
+		aidash_server::database::lock_order::LockKey::Int(74_003_201),
+		vec![Expr::value(74_003_201_i64).into()],
 	)
-	.execute(&mut *barrier)
 	.await
 	.unwrap();
 	{
 		let query_bind_1 = key;
 		let query_bind_2 = json!({"revision":3,"tenants":["a"]});
-		sqlx::query(
+		aidash_server::database::native::query(
 			&Query::update()
 				.table(Alias::new("marketplace_audiences"))
 				.value_expr(
@@ -1167,14 +1227,7 @@ async fn audience_revocation_and_install_commit_have_a_durable_order(
 		200
 	);
 	let mut barrier = f.store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query(
-		&Query::select()
-			.expr(Expr::cust("pg_advisory_xact_lock(71003201)"))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *barrier)
-	.await
-	.unwrap();
+	event_barrier(&mut barrier).await;
 	let (app2, b2, package2) = (app.clone(), b.clone(), package.clone());
 	let allowed =
 		tokio::spawn(
@@ -1183,7 +1236,7 @@ async fn audience_revocation_and_install_commit_have_a_durable_order(
 	environment
 		.bounded(
 			stage("reach the event barrier"),
-			wait_for_lock(&f, &schema, "%71003201%"),
+			wait_for_event_writer(&f, &mut barrier),
 		)
 		.await;
 	let (app2, a2) = (app.clone(), a.clone());
@@ -1318,9 +1371,9 @@ async fn revoked_authority_cannot_commit_a_waiting_installation(
 		&f,
 		&schema,
 		if authority == "credential" {
-			"%authorization_credentials%"
+			"%aidash_lock_credential(%"
 		} else {
-			"%authorization_bundles%"
+			"%aidash_lock_policy(%"
 		},
 	)
 	.await;
@@ -1407,22 +1460,25 @@ async fn new_runs_select_active_revision_and_restarted_runs_keep_exact_old_refer
 		&old_ref.version,
 	)] = json!({"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("a"),"roles":["manager"]});
 	policy(&f, "a", 1, authority.clone()).await;
-	let thread = request(&app, &a, "POST", "/api/threads", json!({"title":"Pinned"})).await;
-	assert_eq!(thread.0, 200, "{thread:?}");
-	let task_path = format!("/api/threads/{}/tasks", thread.1["id"].as_str().unwrap());
-	let task = request(
+	let thread = request(
 		&app,
 		&a,
 		"POST",
-		&task_path,
-		json!({"title":"First","description":"Pinned old run"}),
+		"/api/threads",
+		json!({
+			"title":"Pinned","request":"Pinned old run","target_kind":"node",
+			"target":{"id":aidash_domain::nodes::NodeName::derived("a"),"version":"1"}
+		}),
 	)
 	.await;
+	assert_eq!(thread.0, 200, "{thread:?}");
+	let task_path = format!("/api/threads/{}/tasks", thread.1["id"].as_str().unwrap());
+	let task = &thread.1["task"];
 	let claimed = request(
 		&app,
 		&a,
 		"POST",
-		&format!("/api/tasks/{}/claim", task.1["id"].as_str().unwrap()),
+		&format!("/api/tasks/{}/claim", task["id"].as_str().unwrap()),
 		json!({"revision":0,"agent":old_ref}),
 	)
 	.await;
@@ -1451,7 +1507,7 @@ async fn new_runs_select_active_revision_and_restarted_runs_keep_exact_old_refer
 		&a,
 		"POST",
 		&task_path,
-		json!({"title":"Second","description":"Select active revision"}),
+		json!({"title":"Second","description":"Select active revision","parent_id":task["id"]}),
 	)
 	.await;
 	let claim_path = format!("/api/tasks/{}/claim", task2.1["id"].as_str().unwrap());
@@ -1476,17 +1532,21 @@ async fn new_runs_select_active_revision_and_restarted_runs_keep_exact_old_refer
 		available.0, 200,
 		"default file Tools require an admitted working area: {available:?}"
 	);
-	authorization
-		.set_catalog(
-			"a",
-			&aidash_domain::nodes::NodeName::derived("a"),
-			&reference("model"),
-			1,
-			false,
-			"deployment_administrator",
-		)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		authorization
+			.set_catalog(
+				outside,
+				"a",
+				&aidash_domain::nodes::NodeName::derived("a"),
+				&reference("model"),
+				1,
+				false,
+				"deployment_administrator",
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 	let denied = request(&app, &a, "GET", &area_path, Value::Null).await;
 	assert_eq!(
 		denied.0, 403,
@@ -1504,17 +1564,21 @@ async fn new_runs_select_active_revision_and_restarted_runs_keep_exact_old_refer
 		.0,
 		403
 	);
-	authorization
-		.set_catalog(
-			"a",
-			&aidash_domain::nodes::NodeName::derived("a"),
-			&reference("model"),
-			2,
-			true,
-			"deployment_administrator",
-		)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		authorization
+			.set_catalog(
+				outside,
+				"a",
+				&aidash_domain::nodes::NodeName::derived("a"),
+				&reference("model"),
+				2,
+				true,
+				"deployment_administrator",
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 	assert_eq!(
 		request(
 			&app,
@@ -1878,10 +1942,16 @@ async fn readable_distribution_precedes_dependency_preparation_and_bindings_pin_
 		&b,
 		"POST",
 		&root_path,
-		json!({"expected_revision":1,"config":{},"bindings":bindings,"idempotency_key":Uuid::new_v4()}),
+		json!({"expected_revision":1,"config":{"projection_version":null,"harness_contract":null},"bindings":bindings,"idempotency_key":Uuid::new_v4()}),
 	)
 	.await;
 	assert_eq!(next.0, 200, "{next:?}");
+	// The installed copy names its policies even where the installer nulls them.
+	assert_eq!(next.1["entry"]["config"]["projection_version"], "native");
+	assert_eq!(
+		next.1["entry"]["config"]["harness_contract"],
+		"structured@4"
+	);
 	assert_eq!(next.1["revision"], 2);
 	assert_eq!(next.1["approved"], false);
 	assert_eq!(next.1["installation"]["active_revision"], 1);
@@ -2014,7 +2084,63 @@ async fn response_handoff_releases_locks_before_body_drain_and_rechecks_event_re
 	assert!(frame.contains("marketplace.published"), "{frame}");
 	assert!(frame.contains(key), "{frame}");
 	assert!(!frame.contains("marketplace.audit"), "{frame}");
+	let cursor: i64 = frame
+		.lines()
+		.find_map(|line| line.strip_prefix("id: "))
+		.unwrap()
+		.parse()
+		.unwrap();
 	drop(readable);
+
+	// Disconnect in the middle of the recipient batch. The browser cursor
+	// must identify the first copy, even when other Tenants interleave.
+	let copies = f
+		.store
+		.events(
+			&aidash_application::tenancy::TenancyScope::tenant("b").unwrap(),
+			0,
+			None,
+			1000,
+		)
+		.await
+		.unwrap()
+		.into_iter()
+		.filter(|event| {
+			event.data["key"] == key
+				&& matches!(
+					event.kind.as_str(),
+					"marketplace.published" | "marketplace.distribution_changed"
+				)
+		})
+		.collect::<Vec<_>>();
+	assert_eq!(copies.len(), 2);
+	assert_eq!(cursor, copies[0].sequence);
+	assert!(frame.contains(&copies[0].id.to_string()), "{frame}");
+	let mut reconnect = get("/api/events/stream?after=0");
+	reconnect
+		.headers_mut()
+		.insert("last-event-id", cursor.to_string().parse().unwrap());
+	let mut resumed = app.clone().native_oneshot(reconnect).await.unwrap();
+	assert_eq!(resumed.status, 200);
+	let mut resumed = resumed.take_stream_body().unwrap();
+	let chunk = tokio::time::timeout(std::time::Duration::from_secs(3), resumed.next())
+		.await
+		.expect("recipient cursor skipped the second copy")
+		.unwrap()
+		.unwrap();
+	let data = String::from_utf8_lossy(&chunk);
+	assert_eq!(
+		data.lines()
+			.find_map(|line| line.strip_prefix("id: "))
+			.unwrap()
+			.parse::<i64>()
+			.unwrap(),
+		copies[1].sequence
+	);
+	assert!(data.contains(&copies[1].id.to_string()), "{data}");
+	assert!(data.contains("marketplace.distribution_changed"), "{data}");
+	assert!(!data.contains("marketplace.audit"), "{data}");
+	drop(resumed);
 	// Do not poll either body until the distribution has been withdrawn.
 	let response = app
 		.clone()
@@ -2301,25 +2427,31 @@ async fn live_dependency_and_consent_leases_order_installation_with_revocation(
 			200
 		);
 	}
-	let mut barrier = f.store.pool.fixture_driver().begin().await.unwrap();
-	if installation_wins || boundary == "consent" {
-		let lock = if installation_wins {
-			"pg_advisory_xact_lock(71003201)"
-		} else {
-			"pg_advisory_xact_lock(74003201)"
-		};
-		sqlx::query(
-			&Query::select()
-				.expr(Expr::cust(lock))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *barrier)
-		.await
-		.unwrap();
-	}
-	if !installation_wins {
+	let mut event_barrier_tx = None;
+	let mut tracked_barrier = None;
+	if installation_wins {
+		let mut barrier = f.store.pool.fixture_driver().begin().await.unwrap();
+		event_barrier(&mut barrier).await;
+		event_barrier_tx = Some(barrier);
+	} else {
+		let mut barrier = f
+			.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		if boundary == "consent" {
+			aidash_server::database::lock_order::advisory_xact(
+				barrier.as_mut(),
+				aidash_server::database::lock_order::LockResource::AdvisoryDistribution,
+				aidash_server::database::lock_order::LockKey::Int(74_003_201),
+				vec![Expr::value(74_003_201_i64).into()],
+			)
+			.await
+			.unwrap();
+		}
 		if boundary == "dependency" {
-			sqlx::query(
+			aidash_server::database::native::query(
 				&Query::update()
 					.table(Alias::new("authorization_catalog"))
 					.value(Alias::new("enabled"), false)
@@ -2336,7 +2468,7 @@ async fn live_dependency_and_consent_leases_order_installation_with_revocation(
 			{
 				let query_bind_1 = consent_key;
 				let query_bind_2 = json!({"revision":2,"tenants":[]});
-				sqlx::query(
+				aidash_server::database::native::query(
 					&Query::update()
 						.table(Alias::new("marketplace_consents"))
 						.value_expr(
@@ -2357,40 +2489,46 @@ async fn live_dependency_and_consent_leases_order_installation_with_revocation(
 			}
 			.unwrap();
 		}
+		tracked_barrier = Some(barrier);
 	}
 	let (app2, c2, package2) = (app.clone(), c.clone(), package.clone());
 	let installing =
 		tokio::spawn(
 			async move { install(&app2, &c2, &package2, &install_input(&package2)).await },
 		);
-	wait_for_lock(
-		&f,
-		&schema,
-		if installation_wins {
-			"%71003201%"
-		} else if boundary == "consent" {
-			"%74003201%"
-		} else {
-			"%authorization_catalog%"
-		},
-	)
-	.await;
+	if installation_wins {
+		wait_for_event_writer(&f, event_barrier_tx.as_mut().unwrap()).await;
+	} else if boundary == "consent" {
+		wait_for_lock(&f, &schema, "%74003201%").await;
+	} else {
+		let holder: i32 = aidash_server::database::native::query_scalar(&catalog_wait::pid_query())
+			.scalar_one(&mut **tracked_barrier.as_mut().unwrap())
+			.await
+			.unwrap();
+		catalog_wait::wait(f.store.pool.fixture_driver(), holder).await;
+	}
 	let revoking = if installation_wins {
 		let (app2, a2, f2) = (app.clone(), a.clone(), f.clone());
 		let dependency = boundary == "dependency";
 		let task = tokio::spawn(async move {
 			if dependency {
-				Authorization {
-					pool: f2.store.pool.clone(),
-				}
-				.set_catalog(
-					"c",
-					&aidash_domain::nodes::NodeName::derived("c"),
-					&reference("race-dependency"),
-					1,
-					false,
-					"deployment_administrator",
-				)
+				aidash_server::database::run_owner(aidash_server::database::run_root(
+					async |outside| {
+						Authorization {
+							pool: f2.store.pool.clone(),
+						}
+						.set_catalog(
+							outside,
+							"c",
+							&aidash_domain::nodes::NodeName::derived("c"),
+							&reference("race-dependency"),
+							1,
+							false,
+							"deployment_administrator",
+						)
+						.await
+					},
+				))
 				.await
 				.unwrap();
 			} else {
@@ -2414,7 +2552,7 @@ async fn live_dependency_and_consent_leases_order_installation_with_revocation(
 			if dependency {
 				// Installation may carry approvals, so it holds the Tenant policy
 				// before the catalog row; withdrawal waits at that earlier lock.
-				"%authorization_bundles%"
+				"%aidash_lock_policy(%"
 			} else {
 				"%74003201%"
 			},
@@ -2424,7 +2562,12 @@ async fn live_dependency_and_consent_leases_order_installation_with_revocation(
 	} else {
 		None
 	};
-	barrier.commit().await.unwrap();
+	if let Some(barrier) = event_barrier_tx {
+		barrier.commit().await.unwrap();
+	}
+	if let Some(barrier) = tracked_barrier {
+		barrier.commit().await.unwrap();
+	}
 	let result = installing.await.unwrap();
 	if let Some(task) = revoking {
 		task.await.unwrap();
@@ -2790,7 +2933,7 @@ async fn marketplace_event_polling_bounds_candidates_and_advances_past_denials(
 			.await
 			.unwrap();
 	}
-	let mut denied_cursor = after;
+	let mut denied_id = None;
 	for i in 0..4097 {
 		let event = f
 			.store
@@ -2803,10 +2946,16 @@ async fn marketplace_event_polling_bounds_candidates_and_advances_past_denials(
 			.await
 			.unwrap();
 		if i == 4095 {
-			denied_cursor = event.sequence;
+			denied_id = Some(event);
 		}
 	}
 	tx.commit().await.unwrap();
+	let denied_cursor = f
+		.store
+		.committed_event(&scope_a, denied_id.unwrap())
+		.await
+		.unwrap()
+		.sequence;
 	// A state snapshot must release its authority lease after bounded work,
 	// even when older visible events exist behind thousands of denials.
 	let state = request(&app, &a, "GET", "/api/state", Value::Null).await;
@@ -2824,6 +2973,7 @@ async fn marketplace_event_polling_bounds_candidates_and_advances_past_denials(
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();
+	let visible = f.store.committed_event(&scope_a, visible).await.unwrap();
 	let response = app
 		.clone()
 		.native_oneshot(
@@ -2857,7 +3007,12 @@ async fn marketplace_event_polling_bounds_candidates_and_advances_past_denials(
 	assert_eq!(page.1["cursor"], visible.sequence);
 	assert_eq!(page.1["partial"], false);
 	assert_eq!(page.1["events"][0]["sequence"], visible.sequence);
-	let (events, cursor) = reader.poll_events(after, None, 1000).await.unwrap();
+	let (events, cursor) =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			reader.poll_events(outside, after, None, 1000).await
+		}))
+		.await
+		.unwrap();
 	assert!(
 		events.is_empty(),
 		"one poll must stop before the distant visible event"
@@ -2866,7 +3021,12 @@ async fn marketplace_event_polling_bounds_candidates_and_advances_past_denials(
 		cursor, denied_cursor,
 		"audits and foreign tenants must not consume the candidate budget"
 	);
-	let (events, cursor) = reader.poll_events(cursor, None, 1000).await.unwrap();
+	let (events, cursor) =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			reader.poll_events(outside, cursor, None, 1000).await
+		}))
+		.await
+		.unwrap();
 	assert_eq!(
 		events.iter().map(|e| e.sequence).collect::<Vec<_>>(),
 		vec![visible.sequence]
@@ -3142,31 +3302,38 @@ async fn browser_authority_is_ordered_with_pending_marketplace_requests(
 			.body(bytes::Bytes::from(value.to_string()))
 			.unwrap()
 	};
-	let mut barrier = f.store.pool.fixture_driver().begin().await.unwrap();
+	let mut event_barrier_tx = None;
+	let mut tracked_barrier = None;
 	let wait_at_commit = mutation_wins || revocation == "expiry";
-	if wait_at_commit {
-		sqlx::query(
-			&Query::select()
-				.expr(Expr::cust(if operation == "administration" {
-					"pg_advisory_xact_lock(74003201)"
-				} else {
-					"pg_advisory_xact_lock(71003201)"
-				}))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *barrier)
-		.await
-		.unwrap();
-	} else if revocation == "deployment_administrator_grant" {
-		sqlx::query(&grant_revoke)
-			.bind(identity)
-			.execute(&mut *barrier)
+	if wait_at_commit && operation != "administration" {
+		let mut barrier = f.store.pool.fixture_driver().begin().await.unwrap();
+		event_barrier(&mut barrier).await;
+		event_barrier_tx = Some(barrier);
+	} else {
+		let mut barrier = f
+			.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
 			.await
 			.unwrap();
-	} else {
-		{
+		if wait_at_commit {
+			aidash_server::database::lock_order::advisory_xact(
+				barrier.as_mut(),
+				aidash_server::database::lock_order::LockResource::AdvisoryDistribution,
+				aidash_server::database::lock_order::LockKey::Int(74_003_201),
+				vec![Expr::value(74_003_201_i64).into()],
+			)
+			.await
+			.unwrap();
+		} else if revocation == "deployment_administrator_grant" {
+			aidash_server::database::native::query(&grant_revoke)
+				.bind(identity)
+				.execute(&mut *barrier)
+				.await
+				.unwrap();
+		} else {
 			let query_bind_1 = session;
-			sqlx::query(
+			aidash_server::database::native::query(
 				&Query::update()
 					.table(Alias::new("dashboard_sessions"))
 					.value_expr(Alias::new("revoked_at"), Expr::cust("clock_timestamp()"))
@@ -3178,28 +3345,29 @@ async fn browser_authority_is_ordered_with_pending_marketplace_requests(
 			)
 			.execute(&mut *barrier)
 			.await
+			.unwrap();
 		}
-		.unwrap();
+		tracked_barrier = Some(barrier);
 	}
 	let request = cookie_request(method, &path, input);
 	let app2 = app.clone();
 	let installing = tokio::spawn(async move { app2.native_oneshot(request).await.unwrap() });
-	wait_for_lock(
-		&f,
-		&schema,
-		if wait_at_commit {
-			if operation == "administration" {
+	if wait_at_commit && operation != "administration" {
+		wait_for_event_writer(&f, event_barrier_tx.as_mut().unwrap()).await;
+	} else {
+		wait_for_lock(
+			&f,
+			&schema,
+			if wait_at_commit {
 				"%74003201%"
+			} else if revocation == "deployment_administrator_grant" {
+				"%dashboard_deployment_administrator_grants%"
 			} else {
-				"%71003201%"
-			}
-		} else if revocation == "deployment_administrator_grant" {
-			"%dashboard_deployment_administrator_grants%"
-		} else {
-			"%dashboard_sessions%"
-		},
-	)
-	.await;
+				"%dashboard_sessions%"
+			},
+		)
+		.await;
+	}
 	let revoking = if mutation_wins {
 		let task = if revocation == "deployment_administrator_grant" {
 			let pool = f.store.pool.fixture_driver().clone();
@@ -3234,7 +3402,12 @@ async fn browser_authority_is_ordered_with_pending_marketplace_requests(
 	if revocation == "expiry" {
 		tokio::time::sleep(std::time::Duration::from_secs(3)).await;
 	}
-	barrier.commit().await.unwrap();
+	if let Some(barrier) = event_barrier_tx {
+		barrier.commit().await.unwrap();
+	}
+	if let Some(barrier) = tracked_barrier {
+		barrier.commit().await.unwrap();
+	}
 	assert_eq!(
 		installing.await.unwrap().status.as_u16(),
 		if mutation_wins {
@@ -3293,7 +3466,17 @@ async fn global_event_cursors_bound_thread_and_marketplace_candidates(
 	let (f, url, schema) = application_fixture.runtime.parts();
 	let app = application_fixture.application.clone();
 	let a = token(&f, "a", "user").await;
-	let thread = request(&app, &a, "POST", "/api/threads", json!({"title":"Cursor"})).await;
+	let thread = request(
+		&app,
+		&a,
+		"POST",
+		"/api/threads",
+		json!({
+			"title":"Cursor","request":"Track event cursors","target_kind":"node",
+			"target":{"id":aidash_domain::nodes::NodeName::derived("a"),"version":"1"}
+		}),
+	)
+	.await;
 	assert_eq!(thread.0, 200);
 	let ws = thread.1["id"].as_str().unwrap().parse().unwrap();
 	let mut after = 0;
@@ -3643,7 +3826,7 @@ async fn source_and_administration_pages_preserve_candidate_progress(
 	assert_eq!(staged.0, 200, "{staged:?}");
 	let first = request(
 		&app,
-		&f.config.api_token,
+		&common::administrator_token(&f.store.pool).await,
 		"GET",
 		"/api/marketplace/administration?tenant=a&limit=1",
 		Value::Null,
@@ -3654,7 +3837,7 @@ async fn source_and_administration_pages_preserve_candidate_progress(
 	assert_eq!(first.1[0]["revision"], 1);
 	let second = request(
 		&app,
-		&f.config.api_token,
+		&common::administrator_token(&f.store.pool).await,
 		"GET",
 		"/api/marketplace/administration?tenant=a&limit=1&offset=1",
 		Value::Null,
@@ -3818,7 +4001,7 @@ fn browser_oidc_runtime(
 fn browser_oidc_application(
 	#[from(browser_oidc_runtime)] runtime: common::RuntimeFuture,
 	#[from(common::native_application)]
-	#[with(Default::default(),aidash_server::sse::Service::new(Default::default()),std::sync::Arc::new(|r|r),runtime.clone())]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(),aidash_server::sse::Service::new(Default::default()),std::sync::Arc::new(|r|r),runtime.clone())]
 	application: common::ApplicationFuture,
 ) -> common::ApplicationFuture {
 	drop(runtime);
@@ -3838,4 +4021,405 @@ async fn finite_body(mut response: reinhardt::Response) -> bytes::Bytes {
 	} else {
 		response.body
 	}
+}
+
+// ------------------------------------------------------------- Playbooks
+
+fn model_entry() -> Entry {
+	serde_json::from_value(json!({"id":"writer-model","version":"1.0.0","kind":"model","name":{"en":"Model"},"description":{"en":"Model"},"config":{"provider":"openai_compatible","model_id":"fixture/model","endpoint":"http://localhost:9","context_window":128000,"provider_max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap()
+}
+
+fn writer_agent() -> Entry {
+	serde_json::from_value(json!({"id":"writer","version":"1.0.0","kind":"agent","name":{"en":"Writer"},"description":{"en":"Writes a Skill."},"config":{"model":reference("writer-model"),"instructions":"Write one Skill.","bindings":[],"remove_default":[]}})).unwrap()
+}
+
+fn one_seat_playbook() -> Entry {
+	serde_json::from_value(
+		json!({"id":"books-to-skills","version":"1.0.0","kind":"playbook",
+		"name":{"en":"Books to Skills"},"description":{"en":"One Skill per book."},
+		"config":{"description":"Turn a book into a Skill.","tasks":[{
+			"id":"write","deliverable":"One Skill.","completion_criteria":"The Skill passes the check.",
+			"topology":{
+				"participants":[{"id":"writer","kind":"agent","ref":"writer@1.0.0","why":"Writes the Skill."}],
+				"threads":[],
+				"entry_points":["writer"],"exit_points":["writer"],
+				"why_entry_exit":"The writer returns the Skill."
+			}}]}}),
+	)
+	.unwrap()
+}
+
+async fn publish_named(app: &Router, token: &str, id: &str, package_id: &str) -> Value {
+	let mut input = json!({"source":reference(id), "package_id":package_id,
+		"author":"display only", "idempotency_key":Uuid::new_v4()});
+	let preview = request(
+		app,
+		token,
+		"POST",
+		"/api/marketplace/publication-access",
+		input.clone(),
+	)
+	.await;
+	assert_eq!(preview.0, 200, "{preview:?}");
+	if let Some(digest) = preview.1.get("document_digest") {
+		input["document_digest"] = digest.clone();
+	}
+	let result = request(app, token, "POST", "/api/marketplace/packages", input).await;
+	assert_eq!(result.0, 200, "{result:?}");
+	result.1
+}
+
+#[rstest::rstest]
+#[timeout(common::TEST_BOUND)]
+#[tokio::test]
+async fn a_playbook_publication_refusal_carries_the_seat_violation(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let _fixture = FIXTURE_LOCK.lock().await;
+	let (f, url, schema) = fixture.runtime.parts();
+	let a = token(&f, "a", "user").await;
+	let mut entry = one_seat_playbook();
+	let topology = &mut entry.config["tasks"][0]["topology"];
+	topology["participants"][0]["ref"] = json!("aidash.writer-translator@1.0.0");
+	topology["participants"].as_array_mut().unwrap().push(
+		json!({"id":"reviewer","kind":"person","ref":"requester","why":"Reviews the Skill."}),
+	);
+
+	topology["threads"] = json!([{"id":"review","participants":["reviewer","writer"],"writers":["reviewer","writer"],"ask":[],"pass":[],"why":"Review the Skill."}]);
+	let tenant = aidash_domain::tenancy::TenantName::new("a").unwrap();
+	f.registry.register(&tenant, entry).await.unwrap();
+	approve(&f, "a", &reference("books-to-skills")).await;
+	let (status, refused) = request(
+		&fixture.application,
+		&a,
+		"POST",
+		"/api/marketplace/publication-access",
+		json!({"source":reference("books-to-skills"),"package_id":"books",
+			"author":"test","idempotency_key":Uuid::new_v4()}),
+	)
+	.await;
+	assert_eq!(status, 400, "{refused}");
+	assert!(
+		refused["violations"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|violation| {
+				violation["path"] == "/tasks/write/topology/participants/reviewer/ref"
+					&& violation["code"] == "person_or_node_seat_filled"
+					&& violation["rule"].is_string()
+					&& violation["message"].is_string()
+			}),
+		"{refused}"
+	);
+	common::cleanup(f, &url, &schema).await;
+}
+
+/// A Playbook install resolves its seat's Agent Listing to the installing
+/// Tenant's copy, including its Tool and nested Agent in one Approval Review.
+#[rstest::rstest]
+#[timeout(common::TEST_BOUND)]
+#[tokio::test]
+async fn a_playbook_install_reads_its_seat_as_the_installed_agent_copy(
+	#[future(awt)]
+	#[from(common::native_application)]
+	application_fixture: common::ApplicationFixture,
+) {
+	let _fixture = FIXTURE_LOCK.lock().await;
+	let (f, url, schema) = application_fixture.runtime.parts();
+	let app = application_fixture.application.clone();
+	let a = token(&f, "a", "user").await;
+	trace_errors();
+	let mut playbook = one_seat_playbook();
+	playbook.config["tasks"][0]["topology"]["participants"][0]["ref"] = json!("writer");
+	playbook.config["tasks"][0]["required_byproducts"] = json!(["audit/result.txt"]);
+	let mut nested = writer_agent();
+	nested.id = "nested".into();
+	let mut bridge = tool("bridge");
+	bridge.config = json!({
+		"registry_deployment":f.config.deployment,"provider":"integration.agent@1",
+		"operation":"invoke","default_alias":"delegate","tier":"integration",
+		"transport":{"transport":"agent","node_id":f.config.deployment,"agent":reference("nested")}
+	});
+	let mut root = writer_agent();
+	root.config["bindings"] = json!([{"kind":"tool","target":{
+		"registry_deployment":f.config.deployment,"id":"bridge","version":"1.0.0"},"narrow":{}}]);
+	for entry in [model_entry(), nested, bridge, root, playbook] {
+		f.registry
+			.register(
+				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+				entry,
+			)
+			.await
+			.unwrap();
+	}
+	for id in [
+		"writer-model",
+		"nested",
+		"bridge",
+		"writer",
+		"books-to-skills",
+	] {
+		approve(&f, "a", &reference(id)).await;
+	}
+	let b = token(&f, "b", "user").await;
+	let tenant = aidash_domain::tenancy::TenantName::new("b").unwrap();
+	f.registry.register(&tenant, model_entry()).await.unwrap();
+	approve(&f, "b", &reference("writer-model")).await;
+	let nested = publish_named(&app, &a, "nested", "nested-package").await;
+	let bridge = publish_named(&app, &a, "bridge", "bridge-package").await;
+	let writer = publish_named(&app, &a, "writer", "writer-package").await;
+	let books = publish_named(&app, &a, "books-to-skills", "books-package").await;
+	for package in [&nested, &bridge, &writer, &books] {
+		let key = package["key"].as_str().unwrap();
+		let shared = request(
+			&app,
+			&a,
+			"PUT",
+			&format!("/api/marketplace/packages/{key}/audience"),
+			json!({"expected_revision":1,"tenants":["a","b"]}),
+		)
+		.await;
+		assert_eq!(shared.0, 200, "{shared:?}");
+	}
+	let mut invalid = install_input(&books);
+	invalid["bindings"] = json!([{"source":reference("nested"),"target":reference("writer")}]);
+	assert_eq!(install(&app, &b, &books, &invalid).await.0, 403);
+	let input = install_input(&books);
+	let (status, installed) = install(&app, &b, &books, &input).await;
+	assert_eq!(status, 200, "{installed}");
+	let retry = install(&app, &b, &books, &input).await;
+	assert_eq!(retry.0, 200, "{retry:?}");
+	assert_eq!(retry.1["entry"], installed["entry"]);
+	let entry: Entry = serde_json::from_value(installed["entry"].clone()).unwrap();
+	assert_eq!(
+		entry.config["tasks"][0]["required_byproducts"],
+		json!(["audit/result.txt"])
+	);
+	let seat = entry.config["tasks"][0]["topology"]["participants"][0]["ref"]
+		.as_str()
+		.unwrap();
+	assert!(
+		seat.starts_with("mkt-") && seat.ends_with("@1.0.0"),
+		"{seat}"
+	);
+	let node = aidash_domain::nodes::NodeName::derived("b");
+	let path = format!(
+		"/api/authorization/b/catalog/review?node={node}&entry=playbook/{}@{}",
+		entry.id, entry.version
+	);
+	let (status, review) = request(&app, &b, "GET", &path, Value::Null).await;
+	assert_eq!(status, 200, "{review}");
+	let items = review["items"].as_array().unwrap();
+	assert!(items.iter().any(|i| i["kind"] == "agent"
+		&& format!(
+			"{}@{}",
+			i["reference"]["id"].as_str().unwrap(),
+			i["reference"]["version"].as_str().unwrap()
+		) == seat));
+	assert!(
+		items
+			.iter()
+			.any(|i| i["kind"] == "playbook" && i["playbook"] == entry.config)
+	);
+	let activations = items
+		.iter()
+		.filter_map(|item| {
+			let i = &item["installation"];
+			i.is_object().then(|| {
+				json!({
+				"installation":i["installation"],
+				"revision":i["revision"],
+				"digest":i["digest"],
+				"expected_activation_revision":i["expected_activation_revision"]
+				})
+			})
+		})
+		.collect::<Vec<_>>();
+	assert_eq!(activations.len(), 4, "{review}");
+	let active = request(
+		&app,
+		&b,
+		"POST",
+		"/api/authorization/b/catalog/review",
+		json!({
+		"node":node,
+		"root":review["root"],
+		"closure_digest":review["closure_digest"],
+		"installations":activations
+		}),
+	)
+	.await;
+	assert_eq!(active.0, 200, "{active:?}");
+	assert_eq!(active.1["installations"].as_array().unwrap().len(), 4);
+	common::cleanup(f, &url, &schema).await;
+}
+
+/// A Deployment Administrator recalls one exact Playbook version for every
+/// Tenant: the package read shows it, a new install is refused, and a Tenant
+/// Administrator cannot recall (contract section 8).
+#[rstest::rstest]
+#[timeout(common::TEST_BOUND)]
+#[tokio::test]
+async fn a_recalled_playbook_version_is_shown_and_its_install_is_refused(
+	#[future(awt)]
+	#[from(common::native_application)]
+	application_fixture: common::ApplicationFixture,
+) {
+	let _fixture = FIXTURE_LOCK.lock().await;
+	let (f, url, schema) = application_fixture.runtime.parts();
+	let app = application_fixture.application.clone();
+	let a = token(&f, "a", "user").await;
+	trace_errors();
+	f.registry
+		.register(
+			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+			model_entry(),
+		)
+		.await
+		.unwrap();
+	f.registry
+		.register(
+			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+			writer_agent(),
+		)
+		.await
+		.unwrap();
+	f.registry
+		.register(
+			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+			one_seat_playbook(),
+		)
+		.await
+		.unwrap();
+	for id in ["writer-model", "writer", "books-to-skills"] {
+		approve(&f, "a", &reference(id)).await;
+	}
+	// A seat's recommended Agent is a dependency only when it is a Listing.
+	let _writer_package = publish_named(&app, &a, "writer", "writer-package").await;
+	let package = publish_named(&app, &a, "books-to-skills", "books-package").await;
+	let key = package["key"].as_str().unwrap();
+	let path = format!("/api/marketplace/packages/{key}/recall");
+	// A Tenant Administrator is not a Deployment Administrator.
+	let denied = request(&app, &a, "POST", &path, json!({"reason": "Changed."})).await;
+	assert_eq!(denied.0, 403, "{denied:?}");
+	// The Deployment Administrator recalls it.
+	let admin = &application_fixture.deployment_administrator;
+	let recalled = admin
+		.post(
+			&path,
+			&json!({"reason": "The Skill format changed."}),
+			"json",
+		)
+		.await
+		.unwrap();
+	assert_eq!(recalled.status_code(), 200, "{}", recalled.text());
+	let recall: Value = recalled.json_value().unwrap();
+	assert_eq!(recall["reason"], "The Skill format changed.");
+	// Recalling twice changes nothing and returns the first Recall.
+	let again = admin
+		.post(&path, &json!({"reason": "A second reason."}), "json")
+		.await
+		.unwrap();
+	assert_eq!(again.status_code(), 200);
+	let again: Value = again.json_value().unwrap();
+	assert_eq!(again["reason"], "The Skill format changed.");
+	// The package read shows the Recall.
+	let detail = request(
+		&app,
+		&a,
+		"GET",
+		&format!("/api/marketplace/packages/{key}"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(detail.0, 200, "{detail:?}");
+	assert_eq!(detail.1["recall"]["reason"], "The Skill format changed.");
+	// A new install of that version is refused.
+	let refused = install(&app, &a, &package, &install_input(&package)).await;
+	assert_eq!(refused.0, 400, "{refused:?}");
+	assert!(
+		refused.1.to_string().contains("PLAYBOOK_RECALLED"),
+		"{refused:?}"
+	);
+	common::cleanup(f, &url, &schema).await;
+}
+
+/// A Recall reaches a Tenant's Playbook only through that Tenant's own
+/// publication or installation: another Tenant's local entry with the same id
+/// and version is not the recalled one (contract section 8).
+#[rstest::rstest]
+#[timeout(common::TEST_BOUND)]
+#[tokio::test]
+async fn a_recall_does_not_reach_another_tenants_playbook_with_the_same_reference(
+	#[future(awt)]
+	#[from(common::native_application)]
+	application_fixture: common::ApplicationFixture,
+) {
+	use aidash_application::ports::marketplace::PlaybookRecallScope;
+	let _fixture = FIXTURE_LOCK.lock().await;
+	let (f, url, schema) = application_fixture.runtime.parts();
+	let app = application_fixture.application.clone();
+	let a = token(&f, "a", "user").await;
+	let b = token(&f, "b", "user").await;
+	trace_errors();
+	for tenant in ["a", "b"] {
+		let name = aidash_domain::tenancy::TenantName::new(tenant).unwrap();
+		f.registry.register(&name, model_entry()).await.unwrap();
+		f.registry.register(&name, writer_agent()).await.unwrap();
+		f.registry
+			.register(&name, one_seat_playbook())
+			.await
+			.unwrap();
+		for id in ["writer-model", "writer", "books-to-skills"] {
+			approve(&f, tenant, &reference(id)).await;
+		}
+	}
+	// Only Tenant a publishes; Tenant b keeps its own unpublished copy.
+	let _writer_package = publish_named(&app, &a, "writer", "writer-package").await;
+	let package = publish_named(&app, &a, "books-to-skills", "books-package").await;
+	let key = package["key"].as_str().unwrap();
+	let recalled = application_fixture
+		.deployment_administrator
+		.post(
+			&format!("/api/marketplace/packages/{key}/recall"),
+			&json!({"reason": "Changed."}),
+			"json",
+		)
+		.await
+		.unwrap();
+	assert_eq!(recalled.status_code(), 200, "{}", recalled.text());
+	let source = reference("books-to-skills");
+	for (tenant, expected) in [("a", true), ("b", false)] {
+		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant).unwrap();
+		let mut tx = f.store.pool.begin(&scope).await.unwrap();
+		let mut recalls = aidash_server::apps::marketplace::services::recalls::RecallScope {
+			tx: &mut tx,
+			tenant: Some(tenant),
+		};
+		let found = recalls.recall_of(&source).await.unwrap();
+		assert_eq!(found.is_some(), expected, "tenant {tenant}");
+		tx.rollback().await.unwrap();
+	}
+	// Publishing the same slug and version in Tenant b still describes a
+	// different Listing. Recall must follow the canonical version key.
+	publish_named(&app, &b, "writer", "writer-package").await;
+	let b_package = publish_named(&app, &b, "books-to-skills", "books-package").await;
+	assert_ne!(package["key"], b_package["key"]);
+	let detail = request(
+		&app,
+		&b,
+		"GET",
+		&format!(
+			"/api/marketplace/packages/{}",
+			b_package["key"].as_str().unwrap()
+		),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(detail.0, 200, "{detail:?}");
+	assert!(detail.1["recall"].is_null(), "{detail:?}");
+	common::cleanup(f, &url, &schema).await;
 }

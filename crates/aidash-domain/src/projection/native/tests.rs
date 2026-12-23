@@ -355,6 +355,7 @@ fn delivered_evidence_leaves_out_offloaded_items() {
 fn run_start_memory_is_projected_as_data() {
 	let context = context(vec![ContextEvent::MemoryRecall {
 		sources: vec![],
+		documents: vec![],
 		content: Some(json!({"facts":["prior fact"]})),
 		legacy_unavailable: Default::default(),
 	}]);
@@ -398,8 +399,9 @@ fn shape(history: &[NativeMessage]) -> Vec<String> {
 		.iter()
 		.map(|message| match message {
 			NativeMessage::ProviderActivity { .. } => "provider_activity".into(),
+			NativeMessage::Exposure { .. } => "exposure".into(),
 			NativeMessage::Human { .. } => "human".into(),
-			NativeMessage::Data { envelope } => format!("data:{:?}", envelope.source),
+			NativeMessage::Data { envelope, .. } => format!("data:{:?}", envelope.source),
 			NativeMessage::Assistant {
 				tool_calls, text, ..
 			} => format!(
@@ -516,6 +518,7 @@ fn elided_results_keep_their_call_id() {
 	let NativeMessage::Tool {
 		tool_call_id,
 		envelope,
+		..
 	} = &native.history[1]
 	else {
 		panic!("expected a tool message")
@@ -702,6 +705,57 @@ fn goal_feedback_survives_turns_with_tools() {
 }
 
 #[test]
+fn a_saved_summary_closes_its_requirement_before_the_next_model_turn() {
+	let marker = ContextEvent::RunMessageSummaryRequired {
+		through_seq: 577,
+		max_bytes: None,
+		reason: None,
+	};
+	let mut run = context(vec![marker.clone()]);
+	let catch_up = json!({
+		"agent_state": {"phase": "THINKING"},
+		HARNESS_REQUIREMENTS: {"turn_instructions": ["Return only the updated summary."]},
+	});
+	assert!(record_step_state(&mut run, &catch_up));
+	let previous = run.history.clone();
+
+	// The harness commits the summary without appending an Assistant event.
+	run.run_message_summary = "Continue the independent review.".into();
+	run.run_message_summary_seq = 577;
+	let ordinary = json!({
+		"agent_state": {"phase": "THINKING"},
+		HARNESS_REQUIREMENTS: {"turn_instructions": ["Resume the task."]},
+	});
+	let pending = request_messages_unrecorded(&run, &ordinary);
+	assert!(record_step_state(&mut run, &ordinary));
+	let recorded = request_messages_unrecorded(&run, &ordinary);
+	assert_eq!(pending, recorded);
+	assert_eq!(run.history[..previous.len()], previous);
+	let last = recorded.last().unwrap();
+	let harness: Envelope =
+		serde_json::from_str(last["content"][1]["text"].as_str().unwrap()).unwrap();
+	assert_eq!(harness.trust, Trust::Aidash);
+	assert_eq!(harness.content, ordinary[HARNESS_REQUIREMENTS]);
+}
+
+#[test]
+fn a_saved_summary_leaves_later_and_unrelated_requirements_open() {
+	let summary = |through_seq| ContextEvent::RunMessageSummaryRequired {
+		through_seq,
+		max_bytes: None,
+		reason: None,
+	};
+	let read = ContextEvent::RunMessageReadRequired {
+		message_ids: vec![uuid::Uuid::from_u128(1)],
+	};
+	let mut run = context(vec![summary(2), read.clone(), summary(4)]);
+	run.run_message_summary = "Check the first two inputs.".into();
+	run.run_message_summary_seq = 3;
+	let native = native_context(&run, &json!({"agent_state": {"step": 2}}));
+	assert_eq!(last_state(&native)["markers"], json!([read, summary(4)]));
+}
+
+#[test]
 fn a_turn_that_renders_nothing_answers_no_marker() {
 	// Arrange: the response's only call was deferred before it ran.
 	let marker = ContextEvent::RunMessageSummaryRequired {
@@ -731,7 +785,7 @@ fn setting_request_answers_reach_inference_as_person_data() {
 		response: response.clone(),
 	}]);
 	let native = native_context(&context, &json!({}));
-	let NativeMessage::Data { envelope } = &native.history[0] else {
+	let NativeMessage::Data { envelope, .. } = &native.history[0] else {
 		panic!("expected person data")
 	};
 	assert_eq!(envelope.trust, Trust::Data);
@@ -826,12 +880,14 @@ fn the_invariant_rejects_partial_turns_and_orphan_results() {
 			reasoning: None,
 		},
 		NativeMessage::Tool {
+			media: Vec::new(),
 			tool_call_id: "a".into(),
 			envelope: tool_envelope(1, &call("a"), json!({})),
 		},
 	];
 	assert!(check_model_turns(&partial).is_err());
 	let orphan = vec![NativeMessage::Tool {
+		media: Vec::new(),
 		tool_call_id: "a".into(),
 		envelope: tool_envelope(1, &call("a"), json!({})),
 	}];
@@ -842,7 +898,7 @@ fn request(native: NativeContext, breakpoints: bool) -> crate::provider::ModelRe
 	crate::provider::ModelRequest {
 		instructions: "Do the task".into(),
 		context: crate::provider::ModelContext::Native(native),
-		max_output_tokens: 100,
+		max_output_tokens: Some(100),
 		cache_breakpoints: breakpoints,
 		..Default::default()
 	}
@@ -947,6 +1003,8 @@ fn without_history_the_breakpoint_ends_the_attachments() {
 #[test]
 fn a_partial_turn_is_rejected_before_any_request_is_sent() {
 	let native = NativeContext {
+		revision: Default::default(),
+		run_message_summary: None,
 		standalone: false,
 		attachments: vec![],
 		history: vec![NativeMessage::Assistant {
@@ -1156,14 +1214,14 @@ fn responses_reasoning_items_lead_their_turn_and_stay_off_chat() {
 	assert_eq!(input[2]["role"], "assistant");
 	assert_eq!(input[3]["type"], "function_call");
 	assert!(!request.input_body().to_string().contains("enc-1"));
-	// The request estimate counts the replayed items.
+	// The projection includes the replayed items.
 	let mut without = request.clone();
 	if let crate::provider::ModelContext::Native(native) = &mut without.context
 		&& let NativeMessage::Assistant { reasoning, .. } = &mut native.history[0]
 	{
 		*reasoning = None;
 	}
-	assert!(request.byte_estimate().basis > without.byte_estimate().basis + 60);
+	assert!(request.projection_bytes() > without.projection_bytes() + 60);
 }
 
 /// Contexts recorded before #942 have no reasoning field and still load;
@@ -1497,4 +1555,630 @@ fn changed_page_counts_record_a_new_step_state() {
 		})
 		.expect("a step state");
 	assert_eq!(last["thread_pages"]["events"]["total"], json!(3));
+}
+
+/// A call whose argument text did not parse is replayed with `{}`: some
+/// providers reject a history whose arguments are not JSON, and the text is
+/// kept for people only (#1193).
+#[test]
+fn an_unparsed_call_is_replayed_without_its_text() {
+	// Arrange
+	let broken = ToolCall::from_provider_text(
+		"bad".into(),
+		"workspace_read".into(),
+		r#"{"kind":"task","id":"secret-draft"#,
+	);
+	let error = broken.unparsed_arguments().unwrap().to_owned();
+	let mut context = context(vec![
+		assistant(1, "", &["bad"]),
+		ContextEvent::tool(broken, json!({"error": error})),
+	]);
+
+	// Act
+	let messages = request_messages(&mut context, &json!({}));
+
+	// Assert
+	let call = messages
+		.iter()
+		.find_map(|message| message["tool_calls"].get(0))
+		.expect("the assistant turn carries the call");
+	assert_eq!(call["function"]["arguments"], "{}");
+	assert!(
+		!serde_json::to_string(&messages)
+			.unwrap()
+			.contains("secret-draft")
+	);
+}
+
+#[test]
+fn page_images_replay_at_their_tool_result_in_all_transports() {
+	use crate::{
+		media::{MediaReference, ModelMedia, PageImageSelection},
+		provider::{ContentPart, ModelRequest, responses},
+	};
+	let mut run = context(vec![
+		assistant(1, "", &["read", "other"]),
+		tool("read"),
+		tool("other"),
+	]);
+	let ContextEvent::Tool { media, .. } = &mut run.history[1].event else {
+		panic!("page read");
+	};
+	*media = Some(Box::new(MediaReference {
+		selection: ModelMedia::PageImage(PageImageSelection {
+			visual: None,
+			page_image: "a".repeat(64),
+			page: 12,
+			origin: crate::media::PageImageOrigin::Reference {
+				path: "books/x.pdf".into(),
+			},
+			source_digest: "b".repeat(64),
+		}),
+		name: "Page 12 of books/x.pdf".into(),
+		audio: false,
+		unavailable: false,
+		format: None,
+	}));
+	let key = run.history[1].media().next().unwrap().key;
+	let build = |run: &Context| ModelRequest {
+		context: crate::provider::ModelContext::Native(native_context(run, &Value::Null)),
+		content_parts: vec![
+			ContentPart::Text("Page 12 of books/x.pdf".into()),
+			ContentPart::Image {
+				media_type: "image/png".into(),
+				bytes: b"\x89PNG\r\n\x1a\nfixture".to_vec(),
+			},
+		],
+		media_anchors: [(key, 0..2)].into(),
+		cache_breakpoints: true,
+		..Default::default()
+	};
+	let first = build(&run);
+	run.push(assistant(2, "Later answer", &[]));
+	let later = build(&run);
+	let chat = |request: &ModelRequest| {
+		let body = request.input_body();
+		let messages = body["messages"].as_array().unwrap();
+		let anchor = messages
+			.iter()
+			.position(|message| message["tool_call_id"] == "read")
+			.unwrap();
+		assert_eq!(messages[anchor + 1]["tool_call_id"], "other");
+		let parts = messages[anchor + 2]["content"].as_array().unwrap();
+		assert_eq!(parts[1]["type"], "image_url");
+		assert!(parts[1].get("cache_control").is_none());
+		parts[1].clone()
+	};
+	assert_eq!(chat(&first), chat(&later));
+
+	for request in [&first, &later] {
+		let body = responses::encoded_input_body(request).unwrap();
+		let input = body["input"].as_array().unwrap();
+		let result = input
+			.iter()
+			.find(|item| item["type"] == "function_call_output" && item["call_id"] == "read")
+			.unwrap();
+		assert_eq!(result["output"][2]["type"], "input_image");
+		let body = responses::encoded_openrouter_input_body(request).unwrap();
+		let input = body["input"].as_array().unwrap();
+		let other = input
+			.iter()
+			.position(|item| item["type"] == "function_call_output" && item["call_id"] == "other")
+			.unwrap();
+		assert_eq!(input[other + 1]["role"], "user");
+		assert_eq!(input[other + 1]["content"][1]["type"], "input_image");
+	}
+
+	let mut text_only = later;
+	text_only.content_parts.clear();
+	text_only.media_anchors.clear();
+	let wire = text_only.input_body().to_string();
+	assert!(!wire.contains("image_url"));
+	assert!(wire.contains("Page 12 of books/x.pdf: image left out"));
+	assert!(!serde_json::to_string(&first).unwrap().contains("base64"));
+
+	run.history.drain(..3);
+	let wire = build(&run).input_body().to_string();
+	assert!(
+		!wire.contains("image_url"),
+		"folded media must not move to the trailing message"
+	);
+}
+
+#[test]
+fn run_message_attachment_stays_inside_its_evidence_message() {
+	use crate::{
+		media::{MediaReference, ModelMedia, ThreadAttachmentSelection},
+		provider::{ContentPart, ModelRequest},
+	};
+	let mut run = Context::default();
+	let mut pinned = json!({"run_messages": [{"seq":1,"content":"Inspect this attachment"}]});
+	record_evidence_with_media(
+		&mut run,
+		&mut pinned,
+		0,
+		&[(
+			1,
+			MediaReference {
+				selection: ModelMedia::ThreadAttachment(ThreadAttachmentSelection {
+					attachment_id: uuid::Uuid::from_u128(1),
+					message_id: uuid::Uuid::from_u128(2),
+					expected_digest: "digest".into(),
+					wav: false,
+				}),
+				name: "capture.png".into(),
+				audio: false,
+				unavailable: false,
+				format: None,
+			},
+		)],
+	);
+	let key = run.history[0].media().next().unwrap().key;
+	run.push(assistant(1, "Later answer", &[]));
+	let request = ModelRequest {
+		context: crate::provider::ModelContext::Native(native_context(&run, &Value::Null)),
+		content_parts: vec![ContentPart::Image {
+			media_type: "image/png".into(),
+			bytes: b"\x89PNG\r\n\x1a\nfixture".to_vec(),
+		}],
+		media_anchors: [(key, 0..1)].into(),
+		..Default::default()
+	};
+	let body = request.input_body();
+	let messages = body["messages"].as_array().unwrap();
+	let evidence = messages
+		.iter()
+		.position(|message| message.to_string().contains("Inspect this attachment"))
+		.unwrap();
+	assert_eq!(messages[evidence]["role"], "user");
+	assert_eq!(messages[evidence]["content"][1]["type"], "image_url");
+	assert_eq!(messages[evidence + 1]["role"], "assistant");
+}
+
+fn exposure_entry(generation: u32, name: &str) -> ContextEvent {
+	ContextEvent::ExposureEntry {
+		entry: crate::exposure::ExposureEntry {
+			generation,
+			tools: vec![],
+			skills: vec![],
+			withdrawn: vec![name.into()],
+			available_again: vec![],
+		},
+	}
+}
+
+fn exposure_messages(context: &Context) -> Vec<String> {
+	native_context(context, &json!({}))
+		.history
+		.iter()
+		.filter_map(|message| match message {
+			NativeMessage::Exposure { entry } => Some(entry.withdrawn.join(",")),
+			_ => None,
+		})
+		.collect()
+}
+
+/// An Exposure Entry renders after the tool outputs of its step while its head
+/// is current, and never on a route that rebuilds the head (ADR 0188).
+#[test]
+fn exposure_entries_render_only_for_the_current_head() {
+	let mut run = context(vec![
+		assistant(1, "Loading", &["a"]),
+		tool("a"),
+		exposure_entry(0, "first"),
+		assistant(2, "More", &["b"]),
+		tool("b"),
+		exposure_entry(1, "second"),
+	]);
+	assert!(
+		exposure_messages(&run).is_empty(),
+		"head rebuild renders none"
+	);
+
+	run.exposure.decide_delivery(true, true);
+	run.exposure.head_generation = 1;
+	assert_eq!(
+		exposure_messages(&run),
+		["second"],
+		"a rewrite dropped the first"
+	);
+
+	let history = native_context(&run, &json!({})).history;
+	let kinds = history
+		.iter()
+		.filter(|message| !matches!(message, NativeMessage::StepState { .. }))
+		.map(|message| match message {
+			NativeMessage::Assistant { .. } => "assistant",
+			NativeMessage::Tool { .. } => "tool",
+			NativeMessage::Exposure { .. } => "entry",
+			_ => "other",
+		})
+		.collect::<Vec<_>>();
+	assert_eq!(kinds, ["assistant", "tool", "assistant", "tool", "entry"]);
+	check_model_turns(&history).unwrap();
+	let rendered = NativeMessage::Exposure {
+		entry: crate::exposure::ExposureEntry {
+			generation: 1,
+			tools: vec![],
+			skills: vec![],
+			withdrawn: vec!["x".into()],
+			available_again: vec![],
+		},
+	}
+	.chat();
+	assert_eq!(rendered["role"], "user");
+}
+
+#[test]
+fn grouped_step_states_and_evidence_render_as_one_range_while_preserving_identity() {
+	// Arrange: two historical steps with grouped markers, a latest step state
+	// and ungrouped evidence, plus a rendered turn after them.
+	let mut run = context(vec![]);
+	let mut pinned_one = json!({
+		"agent_state": {"phase": "first"},
+		"thread": thread(&["a", "b"]),
+	});
+	record_step_state(&mut run, &pinned_one);
+	record_evidence(&mut run, &mut pinned_one, usize::MAX);
+	let mut pinned_two = json!({
+		"agent_state": {"phase": "second"},
+		"thread": thread(&["a", "b", "c"]),
+	});
+	record_step_state(&mut run, &pinned_two);
+	record_evidence(&mut run, &mut pinned_two, usize::MAX);
+	let mut pinned_latest = json!({
+		"agent_state": {"phase": "latest"},
+		"thread": thread(&["a", "b", "c", "d"]),
+	});
+	record_step_state(&mut run, &pinned_latest);
+	record_evidence(&mut run, &mut pinned_latest, usize::MAX);
+	run.push(assistant(1, "Working.", &["x"]));
+	run.push(tool("x"));
+
+	// Mark entries 0..=3 (seq 1..=4) as grouped while preserving seq and digests.
+	let original_digests: Vec<Vec<String>> = run
+		.history
+		.iter()
+		.filter_map(|entry| match &entry.event {
+			ContextEvent::Evidence { items } => {
+				Some(items.iter().map(|item| item.digest.clone()).collect())
+			}
+			_ => None,
+		})
+		.collect();
+	for entry in &mut run.history[..4] {
+		let seq = entry.seq;
+		match &mut entry.event {
+			ContextEvent::StepState { state, harness } => {
+				*state = crate::context::offload::grouped_marker(seq);
+				if let Some(harness) = harness {
+					*harness = crate::context::offload::grouped_marker(seq);
+				}
+			}
+			ContextEvent::Evidence { items } => {
+				for item in items {
+					item.content = crate::context::offload::grouped_marker(seq);
+				}
+			}
+			_ => {}
+		}
+	}
+
+	// Act
+	let native = native_context(&run, &pinned_latest);
+
+	// Assert: the four grouped entries collapsed into one range message, while
+	// the latest state, ungrouped evidence, and Model Turn remain intact.
+	check_model_turns(&native.history).unwrap();
+	assert_eq!(
+		shape(&native.history),
+		[
+			"data:Step",
+			"state",
+			"data:Evidence",
+			"assistant[x]:Working.",
+			"tool:x"
+		]
+	);
+	let NativeMessage::Data { envelope, .. } = &native.history[0] else {
+		panic!("expected grouped range message");
+	};
+	assert_eq!(envelope.trust, Trust::Data);
+	assert_eq!(
+		envelope.content["contract"],
+		crate::context::offload::RANGE_MARKER_CONTRACT
+	);
+	assert_eq!(
+		envelope.content["journal"],
+		json!({"from_seq": 1, "through_seq": 4})
+	);
+	assert_eq!(
+		last_state(&native),
+		json!({"agent_state": {"phase": "latest"}, "thread_pages": {"tasks": {"total": 4}}})
+	);
+
+	// Evidence digests, delivered evidence, and unchanged state detection remain intact.
+	let after_digests: Vec<Vec<String>> = run
+		.history
+		.iter()
+		.filter_map(|entry| match &entry.event {
+			ContextEvent::Evidence { items } => {
+				Some(items.iter().map(|item| item.digest.clone()).collect())
+			}
+			_ => None,
+		})
+		.collect();
+	assert_eq!(after_digests, original_digests);
+	assert_eq!(record_evidence(&mut run, &mut pinned_latest, usize::MAX), 0);
+	assert_eq!(evidence(&run).len(), 3);
+	assert!(!record_step_state(&mut run, &pinned_latest));
+	let delivered = delivered_evidence(&run, &pinned_latest, "thread").unwrap();
+	assert_eq!(
+		delivered["tasks"],
+		json!([null, null, null, {"title": "d"}])
+	);
+}
+
+#[test]
+fn summary_continuation_prefix_matches_grouped_history() {
+	let mut run = context(vec![]);
+	for phase in ["first", "second"] {
+		let mut pinned = json!({"agent_state": {"phase": phase}});
+		record_step_state(&mut run, &pinned);
+		record_evidence(&mut run, &mut pinned, usize::MAX);
+	}
+	for entry in &mut run.history {
+		let seq = entry.seq;
+		if let ContextEvent::StepState { state, harness } = &mut entry.event {
+			*state = crate::context::offload::grouped_marker(seq);
+			if let Some(harness) = harness {
+				*harness = crate::context::offload::grouped_marker(seq);
+			}
+		}
+	}
+	run.push(assistant(1, "", &["a"]));
+	run.push(tool("a"));
+	run.push(assistant(2, "", &["b"]));
+	run.push(tool("b"));
+	let through_seq = run.history[3].seq;
+	let pinned = json!({"task": {"id": "t"}});
+	let main = native_context(&run, &pinned).chat_messages(
+		std::iter::empty(),
+		&Default::default(),
+		false,
+		false,
+	);
+	let continuation = summary_continuation(
+		&run,
+		&pinned,
+		through_seq,
+		json!({"call_ids": ["a"]}),
+		"Summarize",
+	)
+	.chat_messages(std::iter::empty(), &Default::default(), false, false);
+	assert_eq!(
+		&continuation[..continuation.len() - 1],
+		&main[..continuation.len() - 1]
+	);
+}
+
+#[test]
+fn refreshed_message_summary_follows_complete_turns_outside_the_breakpoint_in_both_formats() {
+	let mut run = context(vec![assistant(1, "", &["a"]), tool("a")]);
+	run.native_revision = crate::projection::ProjectionVersion::NativeV4;
+	run.legacy_summary = "Earlier execution".into();
+	run.run_message_summary_seq = 3;
+	run.run_message_summary = "Old destination".into();
+	let pinned = json!({"task":{"id":"t"}, "semantic_memory":{"id":"w"}});
+	let build = |run: &Context| {
+		let mut req = request(native_context(run, &pinned), true);
+		req.cache_scope = Some(crate::projection::CacheScope {
+			tenant: "t".into(),
+			key_version: 1,
+		});
+		req
+	};
+	let before = build(&run);
+	run.run_message_summary_seq = 5;
+	run.run_message_summary = "New destination".into();
+	let mut after = build(&run);
+	assert!(before.cache_identity().is_some());
+	assert_eq!(before.cache_identity(), after.cache_identity());
+	let body = after.input_body();
+	let messages = body["messages"].as_array().unwrap();
+	assert_eq!(
+		&before.input_body()["messages"].as_array().unwrap()[..4],
+		&messages[..4]
+	);
+	assert!(messages[1].to_string().contains("execution_summary"));
+	assert_eq!(messages[3]["role"], "tool");
+	assert_eq!(
+		messages[3]["content"][0]["cache_control"]["type"],
+		"ephemeral"
+	);
+	assert_eq!(body.to_string().matches("cache_control").count(), 2);
+	assert!(!body.to_string().contains("Old destination"));
+	assert_eq!(body.to_string().matches("New destination").count(), 1);
+	assert!(messages[5].to_string().contains("semantic_memory"));
+	after.input_format = crate::provider::InputFormat::Responses;
+	let responses = after.model_input_body().unwrap();
+	assert_eq!(responses["input"][2]["type"], "function_call_output");
+	for part in 0..2 {
+		assert_eq!(
+			responses["input"][3]["content"][part]["text"],
+			messages[4]["content"][part]["text"]
+		);
+	}
+}
+
+#[test]
+fn only_later_human_input_sequences_reach_the_ordering_instruction() {
+	let mut run = Context {
+		native_revision: crate::projection::ProjectionVersion::NativeV4,
+		run_message_summary_seq: 7,
+		run_message_summary: "untrusted summary".into(),
+		..Default::default()
+	};
+	let mut page = json!({"run_messages":[
+		{"seq":6}, {"seq":7},
+		{"source":"subnode_result","trust":"data","content":{"seq":88,"text":"untrusted task"}},
+		{"seq":9,"content":"untrusted correction"}
+	]});
+	let before = native_context(&run, &page);
+	record_step_state(&mut run, &page);
+	record_evidence(&mut run, &mut page, 0);
+	let recorded = native_context(&run, &page);
+	assert_eq!(before, recorded);
+	let summary = recorded.run_message_summary.unwrap();
+	assert_eq!(summary.data.trust, Trust::Data);
+	assert_eq!(summary.data.provenance, json!({"through_input_seq":7}));
+	let guide = summary.order.unwrap();
+	assert_eq!(guide.trust, Trust::Aidash);
+	assert_eq!(guide.source, Source::Harness);
+	assert!(guide.text().contains("only input 9 is later"));
+	assert!(!guide.text().contains("untrusted"));
+	page["run_messages"]
+		.as_array_mut()
+		.unwrap()
+		.push(json!({"seq":10}));
+	assert!(
+		message_order(7, &page)
+			.text()
+			.contains("after 7 on this page in sequence order")
+	);
+	assert!(
+		message_order(10, &page)
+			.text()
+			.contains("no later user inputs")
+	);
+}
+
+#[test]
+fn continuation_keeps_only_folded_turns_then_message_data_and_its_own_instruction() {
+	let mut run = context(vec![assistant(1, "", &["a"]), tool("a"), human("future")]);
+	run.native_revision = crate::projection::ProjectionVersion::NativeV4;
+	run.run_message_summary_seq = 8;
+	run.run_message_summary = "Current task".into();
+	let page = json!({"task":{"id":"t"}});
+	let main = request(native_context(&run, &page), false).input_body();
+	let continuation =
+		summary_continuation(&run, &page, 2, json!({"through_seq":2}), "Fold these turns");
+	let folded = request(continuation, false).input_body();
+	let messages = folded["messages"].as_array().unwrap();
+	assert_eq!(&main["messages"].as_array().unwrap()[..4], &messages[..4]);
+	assert_eq!(messages.len(), 6);
+	assert_eq!(messages[4]["content"].as_array().unwrap().len(), 1);
+	assert_eq!(messages[4]["content"][0], main["messages"][5]["content"][0]);
+	assert!(messages[4].to_string().contains("Current task"));
+	assert!(!folded.to_string().contains("future"));
+	assert!(!folded.to_string().contains("run_message_order"));
+	assert!(
+		messages[5]["content"][1]
+			.to_string()
+			.contains("Fold these turns")
+	);
+}
+
+#[rstest::rstest]
+fn cache_policy_keeps_authorized_state_in_history_and_refreshes_only_the_tail() {
+	use crate::projection::{
+		ProjectionVersion,
+		rollout::{Features, Pin},
+	};
+	let mut run = Context {
+		native_revision: ProjectionVersion::NativeV5,
+		cache_pin: Some(Pin {
+			features: Features {
+				rendering: true,
+				..Default::default()
+			},
+			task_state: false,
+			salt_version: 1,
+		}),
+		..Default::default()
+	};
+	let mut pinned = json!({
+		"agent_state":{"phase":"working"},
+		"deferred_thread_read":"reference".repeat(128),
+		"deferred_skill_read":"completed-on-next-step",
+		"current_services":{"mcp_connections_pending":["old-connection"]},
+		"clock":1,"remaining_budget":400
+	});
+	let first = request_messages(&mut run, &pinned);
+	pinned["agent_state"]["phase"] = json!("waiting");
+	pinned
+		.as_object_mut()
+		.unwrap()
+		.remove("deferred_skill_read");
+	pinned["current_services"] = json!({"external_services":[]});
+	pinned["clock"] = json!(4);
+	pinned["remaining_budget"] = json!(100);
+	let second = request_messages(&mut run, &pinned);
+	assert_eq!(&first[..first.len() - 1], &second[..first.len() - 1]);
+	assert!(
+		!serde_json::to_string(&second)
+			.unwrap()
+			.contains("old-connection")
+	);
+	let native = native_context(&run, &pinned);
+	let NativeMessage::StepState { state, .. } = native.history.last().unwrap() else {
+		panic!("missing state");
+	};
+	assert_eq!(state.provenance["scope"], "step_delta");
+	assert_eq!(state.content["changed"]["agent_state"]["phase"], "waiting");
+	assert_eq!(state.content["removed"], json!(["deferred_skill_read"]));
+	// When compaction drops the base the projection must supply the full state.
+	run.history.remove(0);
+	let rebuilt = native_context(&run, &pinned);
+	let NativeMessage::StepState { state, .. } = rebuilt.history.last().unwrap() else {
+		panic!("missing state");
+	};
+	assert_eq!(
+		state.content["deferred_thread_read"],
+		pinned["deferred_thread_read"]
+	);
+}
+
+#[test]
+fn accepting_a_goal_appends_task_state_without_rewriting_the_first_message() {
+	use crate::projection::{
+		ProjectionVersion,
+		rollout::{Features, Pin},
+	};
+	let mut run = Context {
+		native_revision: ProjectionVersion::NativeV5,
+		cache_pin: Some(Pin {
+			features: Features {
+				rendering: true,
+				..Default::default()
+			},
+			task_state: true,
+			salt_version: 1,
+		}),
+		..Default::default()
+	};
+	let mut pinned = json!({"task":{"id":"task-1","description":"Read the books","revision":1,"status":"RUNNING"}});
+	let first = request_messages(&mut run, &pinned);
+	run.push(assistant(1, "Propose a goal", &[]));
+	pinned["task"]["goal"] = json!("Produce a verified index");
+	pinned["task"]["revision"] = json!(2);
+	let before = request_messages_unrecorded(&run, &pinned);
+	let second = request_messages(&mut run, &pinned);
+	assert_eq!(before, second);
+	assert_eq!(first, second[..first.len()]);
+	let native = native_context(&run, &pinned);
+	let task = &native.attachments[0];
+	assert_eq!(task.content["description"], "Read the books");
+	assert!(task.content.get("goal").is_none());
+	let NativeMessage::StepState { state, .. } = native.history.last().unwrap() else {
+		panic!("missing goal update")
+	};
+	assert_eq!(state.content["task"]["goal"], "Produce a verified index");
+	assert_eq!(state.content["task"]["revision"], 2);
+	let mut legacy = run.clone();
+	legacy.cache_pin.as_mut().unwrap().task_state = false;
+	assert_eq!(
+		native_context(&legacy, &pinned).attachments[0].content,
+		pinned["task"]
+	);
 }

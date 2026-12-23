@@ -1,5 +1,6 @@
 //! Persistent Run-scoped Subnodes, membership, and Tenant limits.
 use chrono::{DateTime, Utc};
+use reinhardt::db::associations::ForeignKeyField;
 use reinhardt::{db::orm::Json, model};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -14,22 +15,33 @@ pub struct SubnodeRecord {
 	pub tenant: String,
 	#[field(field_type = "text")]
 	pub node: String,
-	#[field]
-	pub creator_run_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "subnodes_creator_run_fkey",
+		db_index = false,
+		on_delete = Cascade
+	)]
+	pub creator_run: ForeignKeyField<crate::apps::execution::models::Run>,
 	#[field]
 	pub creator_task_id: Uuid,
 	#[field(field_type = "text")]
 	pub creator_agent_id: String,
 	#[field(field_type = "text")]
 	pub creator_agent_version: String,
-	#[field(field_type = "text")]
-	pub leader_agent_id: String,
-	#[field(field_type = "text")]
-	pub leader_agent_version: String,
+	#[field(field_type = "text", null = true)]
+	pub leader_agent_id: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub leader_agent_version: Option<String>,
 	#[field]
 	pub allowance: Json<Value>,
-	#[field]
-	pub thread_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "subnodes_thread_fkey",
+		db_index = false
+	)]
+	pub thread: ForeignKeyField<crate::apps::workspaces::models::Thread>,
 	#[field(field_type = "text", null = true)]
 	pub title: Option<String>,
 	#[field(field_type = "text")]
@@ -47,30 +59,65 @@ pub struct SubnodeRecord {
 }
 
 impl SubnodeRecord {
-	/// The Threads of the Subnodes `run` created or works in, ended ones included.
+	/// The Run's Subnodes and the Threads of its explicitly delivered inputs.
+	/// The flag marks the latter so the provenance walk also checks Thread policy.
 	pub(crate) async fn threads_of_run(
 		tx: impl crate::database::native::Executor,
 		tenant: &str,
 		run: Uuid,
-	) -> crate::Result<Vec<Uuid>> {
+	) -> crate::Result<Vec<(Uuid, bool)>> {
+		use reinhardt::query::{Condition, JoinType, TableRef};
 		let own = Query::select()
 			.column(Alias::new("thread_id"))
 			.from(Alias::new("authorization_execution"))
 			.and_where(Expr::col("run_id").eq(Expr::value(run)))
 			.to_owned();
-		crate::database::native::query_scalar(
+		crate::database::native::query_as(
 			&Query::select()
 				.column(Alias::new("thread_id"))
+				.expr_as(Expr::val(false), Alias::new("delivered_input"))
 				.from(Alias::new("subnodes"))
 				.and_where(Expr::col("tenant").eq(tenant))
 				.and_where(
 					Expr::col("creator_run_id")
 						.eq(Expr::value(run))
-						.or(Expr::col("thread_id").in_subquery(own)),
+						.or(Expr::col("thread_id").in_subquery(own.clone())),
+				)
+				.union_all(
+					super::RunInput::delivered_inputs(run)
+						.column(("messages", "thread_id"))
+						.expr(Expr::val(true))
+						.distinct()
+						.to_owned(),
+				)
+				// A private link can be outside the inherited lease. Open it for
+				// proof only when this Run actually read a delivered message.
+				.union_all(
+					Query::select()
+						.column(("r", "thread_id"))
+						.expr(Expr::val(true))
+						.from_as("authorization_run_reads", "r")
+						.join(
+							JoinType::InnerJoin,
+							TableRef::table_alias(Alias::new("authorization_run_inputs"), Alias::new("i")),
+							Condition::all()
+								.add(Expr::col(("i", "tenant")).equals(("r", "tenant")))
+								.add(Expr::col(("i", "run_id")).equals(("r", "run_id")))
+								.add(Expr::col(("i", "thread_id")).equals(("r", "thread_id")))
+								.add(Expr::col(("i", "resource_kind")).equals(("r", "resource_kind")))
+								.add(Expr::col(("i", "resource_id")).equals(("r", "resource_id"))),
+						)
+						.and_where(Expr::col(("r", "tenant")).eq(tenant))
+						.and_where(Expr::col(("r", "run_id")).eq(Expr::value(run)))
+						.and_where(Expr::col(("r", "resource_kind")).eq("message"))
+						.and_where(Expr::col(("r", "thread_id")).not_in_subquery(own))
+						.distinct()
+						.to_owned(),
 				)
 				.to_string(PostgresQueryBuilder),
 		)
-		.scalar_all(tx)
+		.columns(&["thread_id", "delivered_input"])
+		.fetch_all(tx)
 		.await
 	}
 
@@ -102,10 +149,15 @@ pub struct SubnodeMemberRecord {
 	pub agent_id: String,
 	#[field(field_type = "text")]
 	pub tenant: String,
-	#[field(field_type = "text")]
+	#[field(primary_key = true, field_type = "text")]
 	pub agent_version: String,
-	#[field]
-	pub added_by_run_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "subnode_members_added_by_fkey",
+		db_index = false
+	)]
+	pub added_by_run: ForeignKeyField<crate::apps::execution::models::Run>,
 	#[field]
 	pub added_at: DateTime<Utc>,
 }
@@ -123,6 +175,7 @@ pub struct SubnodeLimitRecord {
 	pub updated_by: String,
 }
 
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use crate::{Error, Result};
 use aidash_domain::{
 	registry::EntityRef,
@@ -133,7 +186,7 @@ use reinhardt::db::{
 	orm::{Model, execution::convert_values},
 };
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, IntoValue, LockType, OnConflict, PostgresQueryBuilder, Query,
+	Alias, Expr, ExprTrait, IntoValue, OnConflict, PostgresQueryBuilder, Query,
 	QueryStatementBuilder,
 };
 
@@ -178,10 +231,10 @@ impl SubnodeRecord {
 				id: self.creator_agent_id,
 				version: self.creator_agent_version,
 			},
-			leader: EntityRef {
-				id: self.leader_agent_id,
-				version: self.leader_agent_version,
-			},
+			leader: self
+				.leader_agent_id
+				.zip(self.leader_agent_version)
+				.map(|(id, version)| EntityRef { id, version }),
 			members,
 			allowance: serde_json::from_value(self.allowance.0)?,
 			thread_id: self.thread_id,
@@ -219,39 +272,39 @@ impl SubnodeRecord {
 		{
 			return Err(Error::Invalid("new Subnode must be active".into()));
 		}
-		let row = Self {
-			id: value.id.0,
-			tenant: value.tenant.clone(),
-			node: value.node.clone(),
-			creator_run_id: value.creator_run_id,
-			creator_task_id: value.creator_task_id,
-			creator_agent_id: value.creator_agent.id.clone(),
-			creator_agent_version: value.creator_agent.version.clone(),
-			leader_agent_id: value.leader.id.clone(),
-			leader_agent_version: value.leader.version.clone(),
-			allowance: Json(serde_json::to_value(&value.allowance)?),
-			thread_id: value.thread_id,
-			title: value.title.clone(),
-			state: "active".into(),
-			created_at: value.created_at,
-			ended_at: None,
-			ended_reason: None,
-			creation_key: key.into(),
-			creation_fingerprint: fingerprint.into(),
-		};
+		let row = Self::build()
+			.id(value.id.0)
+			.tenant(value.tenant.clone())
+			.node(value.node.clone())
+			.creator_run(value.creator_run_id)
+			.creator_task_id(value.creator_task_id)
+			.creator_agent_id(value.creator_agent.id.clone())
+			.creator_agent_version(value.creator_agent.version.clone())
+			.leader_agent_id(value.leader.as_ref().map(|agent| agent.id.clone()))
+			.leader_agent_version(value.leader.as_ref().map(|agent| agent.version.clone()))
+			.allowance(Json(serde_json::to_value(&value.allowance)?))
+			.thread(value.thread_id)
+			.title(value.title.clone())
+			.state("active".to_owned())
+			.created_at(value.created_at)
+			.ended_at(None)
+			.ended_reason(None)
+			.creation_key(key.to_owned())
+			.creation_fingerprint(fingerprint.to_owned())
+			.finish();
 		Self::objects()
 			.insert_with_executor(tx, &row)
 			.await
 			.map_err(framework)?;
 		for member in &value.members {
-			let row = SubnodeMemberRecord {
-				subnode_id: value.id.0,
-				tenant: value.tenant.clone(),
-				agent_id: member.agent_id.clone(),
-				agent_version: member.agent_version.clone(),
-				added_by_run_id: member.added_by_run_id,
-				added_at: member.added_at,
-			};
+			let row = SubnodeMemberRecord::build()
+				.subnode_id(value.id.0)
+				.tenant(value.tenant.clone())
+				.agent_id(member.agent_id.clone())
+				.agent_version(member.agent_version.clone())
+				.added_by_run(member.added_by_run_id)
+				.added_at(member.added_at)
+				.finish();
 			SubnodeMemberRecord::objects()
 				.insert_with_executor(tx, &row)
 				.await
@@ -267,19 +320,25 @@ impl SubnodeLimitRecord {
 		tenant: &str,
 		exclusive: bool,
 	) -> Result<()> {
-		let (sql, values) = Query::select()
+		let mut query = Query::select();
+		query
 			.column(Alias::new("name"))
 			.from(Alias::new("tenants"))
-			.and_where(Expr::col("name").eq(tenant.to_owned()))
-			.lock(if exclusive {
-				LockType::Update
+			.and_where(Expr::col("name").eq(tenant.to_owned()));
+		lock_order::scalar_optional::<String>(
+			tx,
+			LockResource::Tenants,
+			vec![LockKey::Text(tenant.to_owned())],
+			if exclusive {
+				LockMode::Update
 			} else {
-				LockType::Share
-			})
-			.build(PostgresQueryBuilder);
-		tx.fetch_optional(&sql, convert_values(values))
-			.await?
-			.ok_or(Error::Forbidden)?;
+				LockMode::Share
+			},
+			None,
+			query,
+		)
+		.await?
+		.ok_or(Error::Forbidden)?;
 		Ok(())
 	}
 	pub(crate) async fn get(
@@ -395,7 +454,41 @@ impl SubnodeOperationReceipt {
 		Self::objects()
 			.insert_with_executor(tx, &row)
 			.await
-			.map_err(framework)?;
+			.map_err(framework)
+			.map_err(super::subnode_journal::batch::receipt_error)?;
+		Ok(())
+	}
+	/// Replace the result of a receipt saved earlier in this transaction, when
+	/// a later step of the same call adds to what it reports (the Conductor
+	/// Requests a change resolved, ADR 0240 §3).
+	pub(crate) async fn amend(
+		tx: &mut dyn TransactionExecutor,
+		tenant: &str,
+		run: Uuid,
+		key: &str,
+		result: Value,
+	) -> Result<()> {
+		use reinhardt::db::orm::execution::convert_values;
+		use reinhardt::query::{
+			Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+		};
+		let (sql, values) = Query::update()
+			.table(Alias::new(<Self as reinhardt::db::orm::Model>::table_name()))
+			.value_expr(Alias::new("result"), Expr::value(result))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.and_where(Expr::col("call_key").eq(Expr::value(key)))
+			.build(PostgresQueryBuilder);
+		if tx
+			.execute(&sql, convert_values(values))
+			.await?
+			.rows_affected
+			!= 1
+		{
+			return Err(Error::Internal(
+				"the receipt to amend is missing in this transaction".into(),
+			));
+		}
 		Ok(())
 	}
 }

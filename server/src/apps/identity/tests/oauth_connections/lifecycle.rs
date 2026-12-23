@@ -586,7 +586,7 @@ async fn forced_disconnect_and_losing_the_mapping_revoke_the_grant_at_the_issuer
 	let mapping = context.rsplit(':').next().unwrap();
 	let (status, body) = common::request(
 		&t.browser.app,
-		&t.f.config.api_token,
+		&common::administrator_token(&t.f.store.pool).await,
 		"POST",
 		&format!("/api/dashboard/mappings/{mapping}/disable"),
 		json!({"expected_revision": 1}),
@@ -611,9 +611,16 @@ async fn dispatch_refreshes_expired_tokens_and_types_scope_and_grant_refusals(
 	fixture: common::ApplicationFixture,
 ) {
 	let t = Lifecycle::new(fixture, None).await;
-	let (status, created) = common::post(&t.browser.app, &t.token, "/api/threads",
-		json!({"title":"Connected MCP","request":"Use the connected server","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"})).await;
-	assert_eq!(status, 200, "{created}");
+	common::start_agent_on_node(
+		&t.browser.app,
+		&t.token,
+		"acme",
+		"Connected MCP",
+		"Use the connected server",
+		None,
+		"research",
+	)
+	.await;
 	let run = t.f.store.runs(&TEST_FIXTURE).await.unwrap().pop().unwrap();
 	let entry = json!({"id":"personal-mcp","version":"1.0.0","kind":"tool","name":{"en":"personal MCP"},"description":{"en":"owner connection"},"schema":{"type":"object"},"config":{"registry_deployment":t.f.config.deployment,"provider":"integration.mcp@1","operation":"invoke","default_alias":"personal_mcp","tier":"integration","transport":{"transport":"mcp","endpoint":t.resource,"tool_name":"lookup","replay":"idempotent","idempotency_argument":"request_id"}}});
 	let context = ToolContext {
@@ -645,8 +652,14 @@ async fn dispatch_refreshes_expired_tokens_and_types_scope_and_grant_refusals(
 	};
 
 	// Not connected yet: the call is refused before anything is sent.
-	let refused = tool
-		.invoke(&context, json!({"q":"a"}), "before-consent")
+	let refused =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				tool.invoke(outside, &context, json!({"q":"a"}), "before-consent")
+					.await
+			},
+		))
 		.await;
 	assert!(
 		matches!(
@@ -659,8 +672,14 @@ async fn dispatch_refreshes_expired_tokens_and_types_scope_and_grant_refusals(
 	assert!(calls(&t).is_empty());
 
 	t.connect().await;
-	let called = tool
-		.invoke(&context, json!({"q":"a"}), "current-token")
+	let called =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				tool.invoke(outside, &context, json!({"q":"a"}), "current-token")
+					.await
+			},
+		))
 		.await
 		.unwrap();
 	assert_eq!(called["content"][0]["text"], "connected call");
@@ -668,9 +687,15 @@ async fn dispatch_refreshes_expired_tokens_and_types_scope_and_grant_refusals(
 
 	// An expired token is refreshed at dispatch, once, before the call.
 	t.expire().await;
-	tool.invoke(&context, json!({"q":"b"}), "refreshed-token")
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			tool.invoke(outside, &context, json!({"q":"b"}), "refreshed-token")
+				.await
+		},
+	))
+	.await
+	.unwrap();
 	let refreshes: Vec<_> = t
 		.forms("/token")
 		.into_iter()
@@ -683,8 +708,14 @@ async fn dispatch_refreshes_expired_tokens_and_types_scope_and_grant_refusals(
 
 	// The server wants more scope: a typed cause naming what to consent to.
 	t.state.lock().unwrap().narrow = Some("oauth-access-2-canary".into());
-	let narrow = tool
-		.invoke(&context, json!({"q":"c"}), "narrow-token")
+	let narrow =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				tool.invoke(outside, &context, json!({"q":"c"}), "narrow-token")
+					.await
+			},
+		))
 		.await;
 	assert!(
 		matches!(
@@ -699,7 +730,15 @@ async fn dispatch_refreshes_expired_tokens_and_types_scope_and_grant_refusals(
 	t.state.lock().unwrap().refresh = None;
 	t.expire().await;
 	let sent = t.issuer.calls_to("/mcp").count();
-	let ended = tool.invoke(&context, json!({"q":"d"}), "ended-grant").await;
+	let ended =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				tool.invoke(outside, &context, json!({"q":"d"}), "ended-grant")
+					.await
+			},
+		))
+		.await;
 	assert!(
 		matches!(
 			&ended,
@@ -799,9 +838,16 @@ async fn a_run_handles_missing_consent_according_to_its_approval_mode(
 	t.f.registry.register(&tenant, tool).await.unwrap();
 	t.f.registry.register(&tenant, agent.clone()).await.unwrap();
 	common::approve_agent(&t.f, "acme", &agent).await;
-	let (status, created) = common::post(&t.browser.app, &t.token, "/api/threads",
-		json!({"title":"Consent","request":"Look it up","target":{"id":"research-mcp","version":"1.0.0"},"target_kind":"agent"})).await;
-	assert_eq!(status, 200, "{created}");
+	common::start_agent_on_node(
+		&t.browser.app,
+		&t.token,
+		"acme",
+		"Consent",
+		"Look it up",
+		None,
+		"research-mcp",
+	)
+	.await;
 	let worker = aidash_server::harness::Harness {
 		federation: t.f.for_workers().await.unwrap(),
 	};

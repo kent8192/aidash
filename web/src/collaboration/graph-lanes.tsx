@@ -1,11 +1,21 @@
 import type { Run, Task } from "../types";
 import { cn } from "../lib/utils";
-import { statusTone, type StatusTone } from "../ui";
-import type { MeshCopy } from "./mesh-copy";
-import type { MeshNode } from "./mesh-model";
-import type { TimelineEvent } from "./graph-timeline";
-
-export type LaneEvent = TimelineEvent & { run?: string; task?: string };
+import { statusTone, useI18n, type StatusTone } from "../ui";
+export type LaneNode = {
+  id: string;
+  kind: string;
+  nodeId: string;
+  resourceId?: string;
+  entity?: { id: string; version: string };
+};
+export type LaneEvent = {
+  id: string;
+  kind: string;
+  created_at: string;
+  reference: string | null;
+  run?: string;
+  task?: string;
+};
 
 const system = "system";
 const minute = 60_000;
@@ -35,7 +45,6 @@ export function ExecutionLanes({
   nodes,
   label,
   select,
-  copy,
   locale,
   hours,
   now,
@@ -44,15 +53,15 @@ export function ExecutionLanes({
   tasks: Task[];
   runs: { run: Run; node: string }[];
   events: LaneEvent[];
-  nodes: MeshNode[];
-  label: (node: MeshNode) => string;
+  nodes: LaneNode[];
+  label: (node: LaneNode) => string;
   select: (id: string) => void;
-  copy: MeshCopy;
   locale: string;
   hours: number;
   now: number;
   limit?: number;
 }) {
+  const { t } = useI18n();
   const principal = (node: string, agent: string, version: string) =>
     `${node}/agents/${agent}@${version}`;
   const runLane = new Map(
@@ -127,10 +136,10 @@ export function ExecutionLanes({
     return (
       <section
         className="mesh-timeline flex h-12 shrink-0 items-center gap-3 border-t border-border bg-surface px-4"
-        aria-label={copy.timeline}
+        aria-label={t("laneTimeline")}
       >
-        <h2 className="text-[13px] font-medium">{copy.timeline}</h2>
-        <p className="text-xs text-faint">{copy.noTimeline}</p>
+        <h2 className="text-[13px] font-medium">{t("laneTimeline")}</h2>
+        <p className="text-xs text-faint">{t("laneNoTimeline")}</p>
       </section>
     );
   const first = Math.max(windowStart, Math.min(now - 15 * minute, ...times));
@@ -177,7 +186,7 @@ export function ExecutionLanes({
     ...keys,
   ];
   const laneName = (key: string) => {
-    if (key === system) return copy.systemLane;
+    if (key === system) return t("laneSystemLane");
     const node = agentNodes.get(key);
     return node
       ? label(node)
@@ -186,31 +195,31 @@ export function ExecutionLanes({
   return (
     <section
       className="mesh-timeline flex h-[212px] shrink-0 flex-col border-t border-border bg-surface max-md:h-[180px]"
-      aria-label={copy.timeline}
+      aria-label={t("laneTimeline")}
     >
       <header className="flex h-9 shrink-0 items-center gap-3 border-b border-border px-4">
-        <h2 className="text-[13px] font-medium">{copy.timeline}</h2>
+        <h2 className="text-[13px] font-medium">{t("laneTimeline")}</h2>
         <span className="font-mono text-[11px] text-faint tabular">
           {time(first)} – {time(now)}
         </span>
         <span className="ml-auto flex items-center gap-3 text-[11px] text-faint max-md:hidden">
           <span className="flex items-center gap-1.5">
             <i className="h-2 w-4 rounded-sm border border-border-strong bg-neutral-soft" />
-            {copy.legendTask}
+            {t("laneLegendTask")}
           </span>
           <span className="flex items-center gap-1.5">
             <i className="h-2.5 w-0.5 rounded-sm bg-edge-strong" />
-            {copy.legendEvent}
+            {t("laneLegendEvent")}
           </span>
           <span className="flex items-center gap-1.5">
             <i className="h-2.5 w-0.5 rounded-sm bg-destructive" />
-            {copy.legendAlert}
+            {t("laneLegendAlert")}
           </span>
         </span>
         <span className="font-mono text-[11px] text-muted-foreground tabular max-md:ml-auto">
-          {events.length} {copy.events}
+          {events.length} {t("laneEvents")}
           {events.length > shown.length &&
-            ` · ${copy.omitted}: ${events.length - shown.length}`}
+            ` · ${t("laneOmitted")}: ${events.length - shown.length}`}
         </span>
       </header>
       <div className="min-h-0 flex-1 overflow-auto">
@@ -322,7 +331,7 @@ export function ExecutionLanes({
             <span
               className="absolute top-0.5 -translate-x-1/2 rounded-sm bg-primary px-1 font-mono text-[10px] font-medium leading-4 text-primary-foreground tabular"
               style={{ left: `${x(now)}%` }}
-              title={copy.now}
+              title={t("laneNow")}
             >
               {time(now)}
             </span>

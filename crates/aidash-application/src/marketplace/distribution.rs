@@ -125,7 +125,7 @@ pub async fn readable(scope: &mut dyn DistributionScope, root: &Version, node: &
 					{
 						continue;
 					}
-					Ok(_) | Err(Error::Forbidden) => {}
+					Ok(_) | Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {}
 					Err(error) => return Err(error),
 				}
 			}
@@ -147,7 +147,7 @@ pub async fn summary(
 	let can_read = scope.decide(&resource, "marketplace.read").await?
 		&& match readable(scope, version, node).await {
 			Ok(()) => true,
-			Err(Error::Forbidden) => false,
+			Err(Error::Forbidden | Error::ForbiddenBecause(_)) => false,
 			Err(e) => return Err(e),
 		};
 	if can_read {
@@ -208,6 +208,13 @@ pub async fn detail(scope: &mut dyn DistributionScope, key: &str, node: &str) ->
 		summary,
 		manifest: manifest(&version)?,
 		audience,
+		recall: scope
+			.playbook_recall(&version.key, &version.version)
+			.await?
+			.map(|recall| aidash_domain::marketplace::Recall {
+				reason: recall.reason,
+				recalled_at: recall.recalled_at,
+			}),
 	})
 }
 

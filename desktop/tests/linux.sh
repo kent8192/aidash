@@ -4,9 +4,9 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
 mkdir -p desktop/artifacts
 node --input-type=module - <<'JS'
-import { meshScene } from './web/tests/mesh-scene.mjs';
+import { desktopScene } from './desktop/tests/scene.mjs';
 import { writeFileSync } from 'node:fs';
-writeFileSync('desktop/artifacts/scene.json', JSON.stringify(meshScene()));
+writeFileSync('desktop/artifacts/scene.json', JSON.stringify(desktopScene()));
 JS
 docker build -t aidash-desktop-test:local -f desktop/tests/Dockerfile desktop/tests
 docker run --rm \

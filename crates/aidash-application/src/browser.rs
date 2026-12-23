@@ -51,7 +51,7 @@ pub struct ActingPerson {
 pub trait BrowserHost: Send + Sync {
 	/// The Execution Pod of the Run's Scratch Space with the Run's credentials. `None` when
 	/// this Deployment runs none.
-	async fn pod(&self) -> Result<Option<PodContext>>;
+	async fn pod(&self, outside: &mut crate::OutsideTx) -> Result<Option<PodContext>>;
 	/// The gates a bound sandbox tool passes at dispatch: capabilities admission, a writable
 	/// Subnode, `tool.invoke` for the Run's principals on this browser operation, and the
 	/// Sandboxed tool usage gate. A refusal is [`Error::Refused`] or [`Error::Forbidden`].
@@ -97,6 +97,7 @@ impl BrowserSessions {
 	/// Runs one browser tool call of `run`: a forwarded Playwright tool, or the handover.
 	pub async fn invoke(
 		&self,
+		outside: &mut crate::OutsideTx,
 		run: Uuid,
 		host: Arc<dyn BrowserHost>,
 		tool: &str,
@@ -117,8 +118,8 @@ impl BrowserSessions {
 		host.admit_call(tool).await?;
 		let mut state = self.lock(run, &host).await;
 		state.host = host;
-		ensure_started(&mut state, run).await?;
-		save_after_handover(&mut state, run).await;
+		ensure_started(outside, &mut state, run).await?;
+		save_after_handover(outside, &mut state, run).await;
 		if tool == HANDOVER_TOOL {
 			return handover(&mut state, run, &input, key).await;
 		}
@@ -126,15 +127,18 @@ impl BrowserSessions {
 		let reply = browser
 			.pod
 			.runtime
-			.browser_call(&BrowserCallRequest {
-				run_id: run.to_string(),
-				tool: tool.to_owned(),
-				arguments: input,
-			})
+			.browser_call(
+				outside,
+				&BrowserCallRequest {
+					run_id: run.to_string(),
+					tool: tool.to_owned(),
+					arguments: input,
+				},
+			)
 			.await;
 		match reply {
 			Ok(result) => Ok(call_result(result)),
-			Err(ExecutionPodError::Remote { code, message }) if unsent(&code) => {
+			Err(ExecutionPodError::Remote { code, message, .. }) if unsent(&code) => {
 				// The Pod lost the browser, so the call never ran; the next one starts it again.
 				state.browser = None;
 				Err(Error::ToolNotDelivered {
@@ -145,24 +149,29 @@ impl BrowserSessions {
 			Err(ExecutionPodError::Remote {
 				code: ExecutionPodErrorCode::InvalidRequest,
 				message,
+				..
 			}) => Err(Error::Invalid(format!(
 				"BROWSER_REQUEST_INVALID: {message}"
 			))),
-			Err(ExecutionPodError::Remote { code, message }) if outcome_unknown(&code) => {
+			Err(ExecutionPodError::Remote { code, message, .. }) if outcome_unknown(&code) => {
 				// The Runner sent the call but lost its answer: reconciled, never resent.
 				tracing::warn!(%run, tool, %code, "browser call outcome unknown");
-				Err(Error::External(format!(
-					"BROWSER_OUTCOME_UNKNOWN: {message}"
-				)))
+				Err(Error::upstream(
+					crate::upstream::Service::Browser,
+					"call tool",
+					format!("BROWSER_OUTCOME_UNKNOWN: {message}"),
+				))
 			}
-			Err(ExecutionPodError::Remote { code, message }) => {
+			Err(ExecutionPodError::Remote { code, message, .. }) => {
 				Err(Error::Invalid(format!("BROWSER_ERROR: {code}: {message}")))
 			}
 			Err(error) => {
 				// The request may have reached the browser, so it is reconciled, never resent.
 				tracing::warn!(%run, tool, %error, "browser call outcome unknown");
-				Err(Error::External(
-					"the browser's answer was lost after send".into(),
+				Err(Error::upstream(
+					crate::upstream::Service::Browser,
+					"call tool",
+					"the browser's answer was lost after send",
 				))
 			}
 		}
@@ -200,7 +209,7 @@ impl BrowserSessions {
 
 	/// Stops the Run's browser and saves its storage state for the person it acted for. A stop
 	/// the Runner did not confirm leaves the session in place, so a later close tries again.
-	pub async fn close(&self, run: Uuid) {
+	pub async fn close(&self, outside: &mut crate::OutsideTx, run: Uuid) {
 		let Some(entry) = self
 			.runs
 			.lock()
@@ -217,7 +226,12 @@ impl BrowserSessions {
 			return;
 		}
 		if let Some(browser) = state.browser.as_mut() {
-			match browser.pod.runtime.browser_stop(&run.to_string()).await {
+			match browser
+				.pod
+				.runtime
+				.browser_stop(outside, &run.to_string())
+				.await
+			{
 				Ok(stopped) => {
 					if let Some(current) = stopped.storage_state {
 						save(browser, run, current).await;
@@ -260,11 +274,15 @@ fn not_delivered(cause: impl std::fmt::Display) -> Error {
 
 /// Starts the Run's browser if this process has none: finds the Pod, loads the person's Saved
 /// Site Sign-in when the Run acts for one, and asks the Runner to start.
-async fn ensure_started(state: &mut RunBrowser, run: Uuid) -> Result<()> {
+async fn ensure_started(
+	outside: &mut crate::OutsideTx,
+	state: &mut RunBrowser,
+	run: Uuid,
+) -> Result<()> {
 	if state.browser.is_some() {
 		return Ok(());
 	}
-	let pod = state.host.pod().await?.ok_or_else(|| {
+	let pod = state.host.pod(outside).await?.ok_or_else(|| {
 		Error::Conflict("RUNTIME_UNAVAILABLE: this Deployment runs no Execution Pods".into())
 	})?;
 	if pod.browser_credential.is_empty() {
@@ -285,7 +303,7 @@ async fn ensure_started(state: &mut RunBrowser, run: Uuid) -> Result<()> {
 			}),
 		_ => None,
 	};
-	pod.ensure().await.map_err(|error| match error {
+	pod.ensure(outside).await.map_err(|error| match error {
 		ExecutionPodError::Transport(Error::Port(source))
 			if source.is::<crate::recovery::DependencyWait>() =>
 		{
@@ -295,15 +313,18 @@ async fn ensure_started(state: &mut RunBrowser, run: Uuid) -> Result<()> {
 	})?;
 	let started = pod
 		.runtime
-		.browser_start(&BrowserStartRequest {
-			// The Runner keys commands by canonical UUID and answers a reused id with its old
-			// (possibly ended) command, so every start needs a fresh one.
-			operation_id: Uuid::now_v7().to_string(),
-			scratch_space_id: pod.scratch_space_id().to_owned(),
-			run_id: run.to_string(),
-			proxy_credential: pod.browser_credential.clone(),
-			storage_state: loaded.clone(),
-		})
+		.browser_start(
+			outside,
+			&BrowserStartRequest {
+				// The Runner keys commands by canonical UUID and answers a reused id with its old
+				// (possibly ended) command, so every start needs a fresh one.
+				operation_id: Uuid::now_v7().to_string(),
+				scratch_space_id: pod.scratch_space_id().to_owned(),
+				run_id: run.to_string(),
+				proxy_credential: pod.browser_credential.clone(),
+				storage_state: loaded.clone(),
+			},
+		)
 		.await
 		.map_err(not_delivered)?;
 	state.browser = Some(Browser {
@@ -318,12 +339,17 @@ async fn ensure_started(state: &mut RunBrowser, run: Uuid) -> Result<()> {
 }
 
 /// A person may have signed in during a handover that has ended: keep what the browser holds.
-async fn save_after_handover(state: &mut RunBrowser, run: Uuid) {
+async fn save_after_handover(outside: &mut crate::OutsideTx, state: &mut RunBrowser, run: Uuid) {
 	let Some(browser) = state.browser.as_mut().filter(|browser| browser.handed_over) else {
 		return;
 	};
 	browser.handed_over = false;
-	match browser.pod.runtime.browser_state(&run.to_string()).await {
+	match browser
+		.pod
+		.runtime
+		.browser_state(outside, &run.to_string())
+		.await
+	{
 		Ok(current) => save(browser, run, current.storage_state).await,
 		Err(error) => {
 			tracing::warn!(%run, %error, "the browser's state was not read after a handover");
@@ -380,12 +406,9 @@ async fn handover(state: &mut RunBrowser, run: Uuid, input: &Value, key: &str) -
 		.expect("started by the caller")
 		.handed_over = true;
 	let answer_by = request.created_at + chrono::Duration::seconds(HANDOVER_SECONDS);
-	Ok(json!({
-		"human_request_id": request.id,
-		"kind": HANDOVER_REQUEST_KIND,
-		"handover_answer_by": answer_by.to_rfc3339(),
-		"message": "The person was asked to operate the browser. Do not use it until they answer.",
-	}))
+	Ok(serde_json::to_value(browser::HandoverReceipt::new(
+		request.id, answer_by,
+	))?)
 }
 
 /// What a model sees of a forwarded call: the text of the page, and a note where an image was.

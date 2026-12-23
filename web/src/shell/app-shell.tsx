@@ -30,6 +30,7 @@ import {
   ShieldHalf,
   Store,
   Sun,
+  Columns3,
   Waypoints,
 } from "lucide-react";
 import aidashIcon from "../assets/brand/aidash-app-icon.svg?no-inline";
@@ -82,7 +83,7 @@ export type Go = (
 
 const destinations = [
   { section: "collaboration", icon: MessagesSquare, key: "1" },
-  { section: "graph", icon: Waypoints, key: "2" },
+  { section: "kanban", icon: Columns3, key: "2" },
   { section: "creator", icon: PencilRuler, key: "3" },
   { section: "trust", icon: ShieldHalf, key: "4" },
 ] as const;
@@ -113,11 +114,11 @@ const menuItem =
   "flex h-8 w-full items-center gap-2.5 rounded-md px-2 text-left text-[13px] text-foreground transition-colors duration-150 hover:bg-accent aria-[current=page]:bg-brand-soft [&_svg]:size-[15px] [&_svg]:shrink-0 [&_svg]:text-muted-foreground";
 
 function useSectionLabel() {
-  const { locale } = useI18n();
+  const { locale, t } = useI18n();
   const copy = shellCopy[locale];
   const labels: Record<Destination, string> = {
     collaboration: copy.request,
-    graph: collaborationCopy[locale].graph,
+    kanban: t("kanban"),
     creator: copy.creator,
     trust: copy.trust,
     settings: collaborationCopy[locale].settings,

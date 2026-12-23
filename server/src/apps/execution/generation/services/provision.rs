@@ -4,12 +4,33 @@ use uuid::Uuid;
 
 /// Resume durable generation work through the application-owned recovery flow.
 pub async fn reconcile(f: &Federation) -> Result<usize> {
-	aidash_application::generation::provisioning::reconcile(
-		&crate::bootstrap::generation_provisioning_repository(f),
-		&crate::bootstrap::registry_validation_for(&f.store),
-	)
+	use aidash_application::ports::generation::provisioning::GenerationProvisioning as _;
+	let repository = crate::bootstrap::generation_provisioning_repository(f);
+	let validation = crate::bootstrap::registry_validation_for(&f.store);
+	crate::apps::execution::models::subnode_journal::batch::scope(async {
+		let remote =
+			aidash_application::generation::provisioning::reconcile_remote(&repository).await;
+		let jobs = match remote {
+			Ok(()) => {
+				crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+					async |outside| {
+						aidash_application::generation::provisioning::reconcile_local(
+							outside,
+							&repository,
+							&validation,
+						)
+						.await
+					},
+				))
+				.await
+			}
+			Err(error) => Err(error),
+		};
+		let retirements = repository.reconcile_retirements().await;
+		jobs.and_then(|count| retirements.map(|()| count))
+			.map_err(Into::into)
+	})
 	.await
-	.map_err(Into::into)
 }
 
 /// Retain the caller's inherited authority lease for every generation ancestor.

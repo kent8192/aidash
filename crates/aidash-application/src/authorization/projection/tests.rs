@@ -40,6 +40,10 @@ fn task(id: usize, visible: bool) -> Task {
 }
 fn message(id: usize, visible: bool) -> Message {
 	Message {
+		causing_event: None,
+		dedup_key: None,
+		trace_id: None,
+
 		id: Uuid::from_u128(id as u128),
 		thread_id: Uuid::from_u128(1),
 		sender: if visible { "visible" } else { "hidden" }.into(),
@@ -80,6 +84,7 @@ struct Scope {
 	/// Tasks, artifacts and messages whose check stops at a silent Node (#770).
 	silent: std::collections::BTreeSet<Uuid>,
 	silence: Option<String>,
+	ledger: Option<aidash_domain::provenance::Ledger>,
 }
 const SILENT_NODE: &str = "aidash://other/silent";
 impl crate::ports::authorization::visibility::RowOutcome for Scope {
@@ -113,6 +118,7 @@ fn scope() -> Scope {
 		fail: None,
 		silent: Default::default(),
 		silence: None,
+		ledger: None,
 	}
 }
 impl Scope {
@@ -163,6 +169,9 @@ impl ThreadProjection for Scope {
 			.filter(|row| ids.contains(&row.message_id))
 			.cloned()
 			.collect())
+	}
+	async fn ledger(&mut self) -> Result<Option<aidash_domain::provenance::Ledger>> {
+		Ok(self.ledger.clone())
 	}
 	async fn task_visible(&mut self, row: &Task) -> Result<bool> {
 		self.touch("task_visible")?;
@@ -712,4 +721,53 @@ async fn a_snapshot_counts_tasks_artifacts_and_messages_a_silent_node_left_out(m
 		.collect();
 	assert_eq!(counts, vec![(Kind::Task, 2), (Kind::Message, 3)]);
 	assert_eq!(snapshot.tasks.len(), 2);
+}
+#[rstest]
+#[tokio::test]
+async fn run_snapshot_shows_only_content_visible_in_its_ledger(mut scope: Scope) {
+	use aidash_domain::provenance::{Content, ContentKind, Ledger, Walk};
+	scope.tasks = vec![task(10, true), task(11, true)];
+	scope.messages = vec![message(20, true), message(21, true)];
+	let mut ev_shown = event(1, true);
+	ev_shown.kind = "message.created".into();
+	ev_shown.data = json!({"id": Uuid::from_u128(20), "visible": true});
+	let mut ev_hidden = event(2, true);
+	ev_hidden.kind = "message.created".into();
+	ev_hidden.data = json!({"id": Uuid::from_u128(21), "visible": true});
+	let mut sibling = event(3, true);
+	sibling.kind = "execution.updated".into();
+	sibling.data = json!({"run_id": Uuid::from_u128(30), "visible": true});
+	let mut hidden_result = event(4, true);
+	hidden_result.kind = "task.completed".into();
+	hidden_result.data =
+		json!({"task_id": Uuid::from_u128(10), "message_id": Uuid::from_u128(21), "visible": true});
+	scope.events = vec![hidden_result, sibling, ev_hidden, ev_shown];
+	let mut ledger = Ledger::default();
+	ledger.inputs.insert(
+		Content::new(ContentKind::Task, Uuid::from_u128(10)),
+		Walk::Producer,
+	);
+	ledger
+		.outputs
+		.insert(Content::new(ContentKind::Message, Uuid::from_u128(20)));
+	ledger.inputs.insert(
+		Content::new(ContentKind::WorkspaceEvents, Uuid::from_u128(1)),
+		Walk::Producer,
+	);
+	scope.ledger = Some(ledger);
+	let snap = snapshot_untracked(&mut scope, Uuid::from_u128(1), None)
+		.await
+		.unwrap();
+	assert_eq!(
+		snap.tasks.iter().map(|t| t.id).collect::<Vec<_>>(),
+		vec![Uuid::from_u128(10)]
+	);
+	assert_eq!(
+		snap.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+		vec![Uuid::from_u128(20)]
+	);
+	assert_eq!(
+		snap.events.iter().map(|e| e.sequence).collect::<Vec<_>>(),
+		vec![1]
+	);
 }

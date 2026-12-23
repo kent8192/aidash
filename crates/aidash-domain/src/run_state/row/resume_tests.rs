@@ -9,7 +9,7 @@ fn raw() -> RawRun {
         "node":"brave-otter-k3m9q2xa","home_node":"aidash://home/brave-otter-k3m9q2xa","agent_id":"producer","agent_version":"1",
         "phase":"THINKING","control":"PAUSED","step":3,"revision":7,
         "observed_input_seq":9,"ledger_worker_ready":true,"error":"semantic pause",
-        "lease_owner":null,"lease_until":null,"updated_at":"2030-01-01T00:00:00Z",
+        "lease_owner":null,"updated_at":"2030-01-01T00:00:00Z",
         "context":Context::default(),
         "pending":{"state_version":1,"data":{"force_thread_read_compaction":true,
             "deferred_thread_read":null,"deferred_skill_read":null,"deferred_thread_observation":null,
@@ -256,4 +256,62 @@ fn a_pause_that_asked_no_retry_of_a_node_is_left_alone(mut raw: RawRun) {
 		.unwrap()
 		.remove("semantic_reason");
 	assert_eq!(raw.resumed_pending().unwrap(), None);
+}
+
+#[rstest]
+fn a_resumed_run_keeps_its_media_eviction_boundary(mut raw: RawRun) {
+	let key = crate::media::MediaKey { seq: 2, index: 1 };
+	raw.context["media_replay"] = json!({"left_out_through": key});
+	let context: Context = serde_json::from_value(raw.context.clone()).unwrap();
+	assert_eq!(context.media_replay.left_out_through, Some(key));
+	assert_eq!(
+		raw.resumed_pending().unwrap().unwrap()["data"],
+		raw.pending["data"]
+	);
+}
+
+#[rstest]
+fn recompaction_requires_the_current_default_pause_and_only_extends_it_once(mut raw: RawRun) {
+	use crate::context::recovery::{SummaryAllowance, SummaryScope};
+	let id = Uuid::new_v4();
+	let pause = json!({"pause_id":id, "scope":"until_accepted", "used":8, "limit":8,
+		"last_reduction_tokens":127, "needed_tokens":17});
+	raw.pending["recovery"] = json!({"context_reason":"summary_allowance_exhausted",
+		"summary_exhaustion":pause, "summary_retry_through":43, "retry":null});
+	assert!(
+		raw.resumed_pending_with_recompaction(Some(Uuid::new_v4()))
+			.is_err()
+	);
+	let ordinary = raw.resumed_pending().unwrap().unwrap();
+	assert!(ordinary["recovery"]["manual_summary"].is_null());
+	assert!(ordinary["recovery"]["summary_exhaustion"].is_null());
+	let manual = raw
+		.resumed_pending_with_recompaction(Some(id))
+		.unwrap()
+		.unwrap();
+	assert_eq!(manual["recovery"]["manual_summary"], pause);
+	assert_eq!(manual["recovery"]["summary_retry_through"], 43);
+	assert_eq!(manual["data"], raw.pending["data"]);
+	let grant = decode(raw.phase, manual.clone()).unwrap().1.manual_summary;
+	let default = SummaryAllowance {
+		scope: SummaryScope::UntilAccepted,
+		limit: 8,
+	};
+	assert!(default.permits(8, grant));
+	assert!(!default.permits(9, grant));
+	assert!(
+		!SummaryAllowance {
+			scope: SummaryScope::Run,
+			limit: 8
+		}
+		.permits(8, grant)
+	);
+	raw.pending["recovery"]["summary_exhaustion"]["scope"] = json!("run");
+	assert!(raw.resumed_pending_with_recompaction(Some(id)).is_err());
+	raw.pending["recovery"]["summary_exhaustion"] = pause;
+	raw.pending["recovery"]["context_reason"] = json!("summary_unavailable");
+	assert!(raw.resumed_pending_with_recompaction(Some(id)).is_err());
+	raw.pending = manual;
+	raw.metadata.control = RunControl::Active;
+	assert!(raw.resumed_pending_with_recompaction(Some(id)).is_err());
 }

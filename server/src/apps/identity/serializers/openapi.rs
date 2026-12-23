@@ -9,9 +9,9 @@ use crate::apps::identity::serializers::peer::MappingPage;
 use crate::apps::identity::serializers::peer::MappingRevision as AuthorizationPeerMappingRevision;
 use crate::apps::identity::serializers::peer::PeerMapping;
 use crate::apps::identity::serializers::peer::PeerMappingInput;
-use crate::apps::identity::serializers::policies::AuthorizationPage;
 use crate::apps::identity::serializers::policies::AuthorizationUpdate;
 use crate::apps::identity::serializers::policies::CredentialInput;
+use crate::apps::identity::serializers::policies::{AuthorizationPage, DecisionPage};
 use crate::apps::identity::serializers::policies::{
 	CatalogApprovalRequestPage, CatalogApprovalRequestView, CatalogApprovals, CatalogImpactQuery,
 	CatalogInput, CatalogMailPreference, CatalogPendingCount, CatalogRequestDecline,
@@ -56,6 +56,17 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 	{
 		use super::{oidc, tenant_administration as a};
 		use views::tenant_administration as v;
+		contracts.path(document, v::cache_diagnostics, &["String"])?;
+		contracts.query::<_, crate::apps::execution::repositories::cache_report::Filters>(
+			document,
+			v::cache_diagnostics,
+		)?;
+		contracts.response::<_, aidash_domain::provider::cache::report::Report>(
+			document,
+			v::cache_diagnostics,
+			200,
+			"application/json",
+		)?;
 		contracts.path(document, v::registrations, &["String"])?;
 		contracts.query::<_, oidc::AdminMappingPage>(document, v::registrations)?;
 		contracts.response::<_, Vec<a::TenantRegistration>>(
@@ -202,6 +213,35 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		contracts.response::<_, GoalJudgeModel>(
 			document,
 			view::judge_update,
+			200,
+			"application/json",
+		)?;
+		contracts.path(document, view::configurator_thread, &["String"])?;
+		contracts.request::<_, super::execution_settings::ConfiguratorThread>(
+			document,
+			view::configurator_thread,
+		)?;
+		contracts.response::<_, aidash_domain::threads::ThreadOpened>(
+			document,
+			view::configurator_thread,
+			200,
+			"application/json",
+		)?;
+		contracts.path(document, view::conductor_get, &["String"])?;
+		contracts.path(document, view::conductor_update, &["String"])?;
+		contracts.request::<_, super::execution_settings::ConductorModel>(
+			document,
+			view::conductor_update,
+		)?;
+		contracts.response::<_, super::execution_settings::ConductorModel>(
+			document,
+			view::conductor_get,
+			200,
+			"application/json",
+		)?;
+		contracts.response::<_, super::execution_settings::ConductorModel>(
+			document,
+			view::conductor_update,
 			200,
 			"application/json",
 		)?;
@@ -1168,7 +1208,7 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		200,
 		"application/json",
 	)?;
-	contracts.query::<_, AuthorizationPage>(document, views::policies::decisions)?;
+	contracts.query::<_, DecisionPage>(document, views::policies::decisions)?;
 	contracts.path(document, views::policies::decisions, &["String"])?;
 	contracts.response::<_, Vec<aidash_domain::safety_stop::Record>>(
 		document,
@@ -1252,26 +1292,6 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		"application/json",
 	)?;
 	contracts.path(document, views::remote_grants::revoke, &["Uuid", "Uuid"])?;
-	contracts.response::<_, Vec<crate::apps::identity::serializers::peer_graph::GraphPeer>>(
-		document,
-		views::graph::peers,
-		200,
-		"application/json",
-	)?;
-	contracts.query::<_, crate::apps::federation::peer::views::management::SendingNode>(
-		document,
-		views::graph::peers,
-	)?;
-	contracts.response::<_, crate::apps::identity::serializers::peer_graph::GraphPage>(
-		document,
-		views::graph::expand,
-		200,
-		"application/json",
-	)?;
-	contracts.request::<_, crate::apps::identity::serializers::peer_graph::GraphExpandInput>(
-		document,
-		views::graph::expand,
-	)?;
 	contracts.response::<_, crate::apps::identity::serializers::remote_execution::RemoteExecutionMessageReceipt>(document,views::remote_execution::message,200,"application/json")?;
 	contracts
 		.request::<_, crate::apps::identity::serializers::remote_execution::RemoteExecutionMessageInput>(
@@ -1353,16 +1373,6 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		views::remote_execution::activate,
 		&["Uuid", "Uuid"],
 	)?;
-	contracts.response::<_, crate::apps::identity::serializers::peer_graph::GraphPage>(
-		document,
-		views::graph::project,
-		200,
-		"application/json",
-	)?;
-	contracts.request::<_, crate::apps::identity::serializers::peer_graph::GraphRequest>(
-		document,
-		views::graph::project,
-	)?;
 	contracts.response::<_, aidash_domain::federation::execution::admission::Activation>(
 		document,
 		views::peer_execution::activate,
@@ -1386,6 +1396,37 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 			views::peer_execution::control,
 		)?;
 	contracts.path(document, views::peer_execution::control, &["Uuid"])?;
+	use aidash_domain::topology::migration::nodes as migration;
+	contracts.request::<_, migration::PrepareRequest>(
+		document,
+		views::execution::topology_migration_prepare,
+	)?;
+	contracts.response::<_, migration::PrepareResponse>(
+		document,
+		views::execution::topology_migration_prepare,
+		200,
+		"application/json",
+	)?;
+	contracts.request::<_, migration::ApplyDecisionRequest>(
+		document,
+		views::execution::topology_migration_apply,
+	)?;
+	contracts.response::<_, migration::ParticipantRecord>(
+		document,
+		views::execution::topology_migration_apply,
+		200,
+		"application/json",
+	)?;
+	contracts.request::<_, migration::RereadRequest>(
+		document,
+		views::execution::topology_migration_outcome,
+	)?;
+	contracts.response::<_, migration::RereadResponse>(
+		document,
+		views::execution::topology_migration_outcome,
+		200,
+		"application/json",
+	)?;
 	contracts.response::<_, aidash_domain::federation::execution::admission::Declined>(
 		document,
 		views::peer_execution::decline_call,

@@ -103,6 +103,10 @@ pub struct Runtime(
 	/// startup reads them; a Runtime built without the Deployment's settings,
 	/// as by a test or a command, does not measure the object store volume.
 	pub(crate) Option<aidash_domain::capacity::DeploymentCapacity>,
+	Option<aidash_integrations::runner::RunnerTls>,
+	/// Registers the background release of abandoned uploads; see
+	/// [`Runtime::upload_releases`].
+	Arc<tokio::sync::Mutex<aidash_application::task_group::DrainSupervisor>>,
 );
 impl std::fmt::Debug for Runtime {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -110,6 +114,36 @@ impl std::fmt::Debug for Runtime {
 	}
 }
 impl Runtime {
+	pub fn with_runner_tls(mut self, tls: aidash_integrations::runner::RunnerTls) -> Self {
+		self.3 = Some(tls);
+		self
+	}
+
+	pub fn runner_tls(&self) -> aidash_integrations::runner::RunnerTls {
+		self.3.clone().unwrap_or_default()
+	}
+
+	/// The slot of the tasks that release abandoned uploads. Dropping a transfer
+	/// starts one, so shutdown drains this slot after the work that holds
+	/// transfers (ADR 0234).
+	pub(crate) fn upload_releases(
+		&self,
+	) -> Arc<tokio::sync::Mutex<aidash_application::task_group::DrainSupervisor>> {
+		self.4.clone()
+	}
+
+	pub(crate) fn require_egress_isolation(&self, has_store: bool) -> Result<()> {
+		if has_store
+			&& self
+				.0
+				.egress
+				.as_ref()
+				.is_some_and(|egress| egress.in_process)
+		{
+			return Err(Error::Invalid("provider_credentials.store requires egress.in_process=false; run egress-gateway with its own Workload Certificate".into()));
+		}
+		Ok(())
+	}
 	/// The Deployment's capacity values, set at startup from `[deployment]`.
 	pub fn with_capacity(mut self, capacity: aidash_domain::capacity::DeploymentCapacity) -> Self {
 		self.2 = Some(capacity);
@@ -193,6 +227,10 @@ impl Runtime {
 			Arc::new(profile),
 			Arc::new(tokio::sync::OnceCell::new()),
 			None,
+			None,
+			Arc::new(tokio::sync::Mutex::new(
+				aidash_application::task_group::DrainSupervisor::new(1),
+			)),
 		))
 	}
 	pub(crate) async fn blob_store(

@@ -22,6 +22,7 @@ struct Scope {
 	task_reads: Vec<Vec<Uuid>>,
 	fail: Option<&'static str>,
 	silence: Option<String>,
+	ledger: Option<aidash_domain::provenance::Ledger>,
 }
 #[fixture]
 fn scope() -> Scope {
@@ -57,6 +58,10 @@ fn scope() -> Scope {
 			created_at: now,
 		},
 		message: Message {
+			causing_event: None,
+			dedup_key: None,
+			trace_id: None,
+
 			id: Uuid::from_u128(13),
 			thread_id: thread,
 			sender: "saved-sender".into(),
@@ -88,6 +93,7 @@ fn scope() -> Scope {
 		cursors: vec![],
 		task_reads: vec![],
 		fail: None,
+		ledger: None,
 	}
 }
 impl Scope {
@@ -125,6 +131,9 @@ impl Scope {
 }
 #[async_trait]
 impl ThreadRecordScope for Scope {
+	async fn ledger(&mut self) -> Result<Option<aidash_domain::provenance::Ledger>> {
+		Ok(self.ledger.clone())
+	}
 	async fn thread(&mut self, id: Uuid) -> Result<Resource> {
 		self.owned_resource(id).await
 	}
@@ -217,6 +226,9 @@ impl crate::ports::authorization::visibility::RowOutcome for Scope {
 }
 #[async_trait]
 impl ChildSummaryScope for Scope {
+	async fn ledger(&mut self) -> Result<Option<aidash_domain::provenance::Ledger>> {
+		Ok(self.ledger.clone())
+	}
 	async fn thread(&mut self, id: Uuid) -> Result<Resource> {
 		self.owned_resource(id).await
 	}
@@ -658,9 +670,27 @@ async fn attachment_record_requires_current_message_visibility(mut scope: Scope)
 	assert_eq!(output["message_id"], json!(message_id));
 	assert_eq!(scope.tracked.last().unwrap().messages[0].id, message_id);
 	assert!(output["attachment"].get("content").is_none());
+	// The check of the host follows the same policy and tracks no read.
+	let tracked = scope.tracked.len();
+	let thread = Uuid::from_u128(1);
+	let readable = readable_attachment(&mut scope, thread, id).await.unwrap();
+	assert_eq!(readable.unwrap().attachment.id, id);
+	let missing = readable_attachment(&mut scope, thread, Uuid::from_u128(98)).await;
+	assert!(missing.unwrap().is_none());
+	scope.ledger = Some(aidash_domain::provenance::Ledger::default());
+	assert!(matches!(
+		readable_attachment(&mut scope, thread, id).await,
+		Err(Error::Forbidden)
+	));
+	scope.ledger = None;
 	scope.visible = false;
 	assert!(matches!(
-		record(&mut scope, Uuid::from_u128(1), "attachment", id).await,
+		readable_attachment(&mut scope, thread, id).await,
+		Err(Error::Forbidden)
+	));
+	assert_eq!(scope.tracked.len(), tracked);
+	assert!(matches!(
+		record(&mut scope, thread, "attachment", id).await,
 		Err(Error::Forbidden)
 	));
 }
@@ -702,4 +732,42 @@ async fn a_silent_open_child_is_not_discarded_after_a_visible_open_child(mut sco
 	assert!(
 		matches!(result, Err(Error::NodeUnreachable { ref node, after_effect: false }) if node == "aidash://other/silent")
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn run_record_and_children_filter_by_ledger(mut scope: Scope) {
+	use aidash_domain::provenance::{Content, ContentKind, Ledger, Walk};
+	let mut ledger = Ledger::default();
+	ledger.inputs.insert(
+		Content::new(ContentKind::Task, Uuid::from_u128(1)),
+		Walk::Producer,
+	);
+	ledger
+		.outputs
+		.insert(Content::new(ContentKind::Message, Uuid::from_u128(13)));
+	scope.ledger = Some(ledger);
+	assert!(matches!(
+		record(&mut scope, Uuid::from_u128(1), "task", Uuid::from_u128(11)).await,
+		Err(Error::Forbidden)
+	));
+	assert!(
+		record(
+			&mut scope,
+			Uuid::from_u128(1),
+			"message",
+			Uuid::from_u128(13)
+		)
+		.await
+		.is_ok()
+	);
+	scope.children = vec![
+		(Uuid::from_u128(1), "visible".into(), TaskStatus::Open),
+		(Uuid::from_u128(2), "visible".into(), TaskStatus::Open),
+	];
+	let summary = children(&mut scope, Uuid::from_u128(1), Uuid::from_u128(99))
+		.await
+		.unwrap();
+	assert_eq!(summary.open_tasks, 1);
+	assert_eq!(scope.task_reads, vec![vec![Uuid::from_u128(1)]]);
 }

@@ -32,9 +32,15 @@ pub fn definitions(node: &str) -> crate::Result<[Entry; 2]> {
 	let mut bindings = vec![
 		json!({"kind":"skill","target":{"registry_deployment":node,"id":GUIDE,"version":VERSION}}),
 	];
-	for &operation in ["node_create", "setting_request"]
-		.iter()
-		.chain(aidash_domain::tool::configurator::TOOLS)
+	for &operation in [
+		"node_create",
+		"setting_request",
+		"event_emit",
+		"event_cancel",
+	]
+	.iter()
+	.chain(super::COLLECTION_TOOLS)
+	.chain(aidash_domain::tool::configurator::TOOLS)
 	{
 		bindings.push(
 			json!({"kind":"tool","target":QualifiedRef::builtin(node,operation),"alias":operation}),
@@ -55,7 +61,7 @@ pub fn definitions(node: &str) -> crate::Result<[Entry; 2]> {
 			"bindings":bindings}});
 	Ok([
 		serde_json::from_value(guide)?,
-		serde_json::from_value(agent)?,
+		super::agent_definition(agent)?,
 	])
 }
 
@@ -101,6 +107,8 @@ mod tests {
 		for tool in aidash_domain::browser::FORWARDED_TOOLS
 			.iter()
 			.chain([&aidash_domain::browser::HANDOVER_TOOL])
+			.chain(["event_emit", "event_cancel"].iter())
+			.chain(super::super::COLLECTION_TOOLS.iter())
 		{
 			assert!(
 				bindings
@@ -114,6 +122,10 @@ mod tests {
 		for text in [instructions, guidance] {
 			assert!(text.contains("browser_handover") && text.contains("tenant_secret_set"));
 			assert!(text.contains("setting_request"));
+		}
+		assert!(guidance.contains("event_emit") && guidance.contains("event_cancel"));
+		for tool in super::super::COLLECTION_TOOLS {
+			assert!(guidance.contains(tool), "{tool}");
 		}
 		// The fallback is last: the guide asks for a key only after the browser failed.
 		assert!(guidance.contains("Only if creating or saving the key fails"));

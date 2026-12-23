@@ -120,6 +120,34 @@ impl ResourceVisibilityScope for NativeReads<'_> {
 }
 #[async_trait]
 impl ResourceAccessScope for Reads<'_> {
+	async fn direct_task_output_visible(&mut self, task: &Task) -> Result<bool> {
+		use aidash_domain::provenance::{Content, ContentKind, Walk, shows};
+		if let Some(run) = self.access.read_run {
+			let ledger =
+				crate::apps::identity::services::run_inputs::ledger(self.access.tx.as_mut(), run)
+					.await?;
+			let content = Content::new(ContentKind::Task, task.id);
+			if !shows(&ledger, &content) {
+				return Ok(false);
+			}
+			if ledger.inputs.get(&content) == Some(&Walk::Cut) {
+				use aidash_application::ports::authorization::visibility::provenance::ReadProvenanceScope;
+				// A handoff cuts local producers only. Remote Grants still apply.
+				return Ok(self
+					.output_producers(task.thread_id, "task", task.id)
+					.await?
+					.is_some());
+			}
+		}
+		aidash_application::authorization::visibility::provenance::output_visible(
+			self,
+			task.thread_id,
+			"task",
+			task.id,
+		)
+		.await
+	}
+
 	async fn task_any(&mut self, id: Uuid) -> Result<Option<Task>> {
 		let result: NativeResult<Option<Task>> = async {
 			let this = &mut *self.access;
@@ -193,6 +221,9 @@ impl ResourceEventScope for Reads<'_> {
 		result.map_err(Into::into)
 	}
 	async fn messages_id(&mut self, id: Uuid, thread: Option<Uuid>) -> Result<Vec<Message>> {
+		if let Some(row) = thread.and_then(|thread| self.access.state_source_message(id, thread)) {
+			return Ok(row.into_iter().collect());
+		}
 		let result: NativeResult<Vec<Message>> = async {
 			let this = &mut *self.access;
 			let messages: Vec<Message> = {

@@ -23,9 +23,12 @@ pub struct RunMetadata {
 	pub revision: i64,
 	pub observed_input_seq: i64,
 	pub ledger_worker_ready: bool,
-	pub error: Option<String>,
+	/// Why the Run waits, last tried again, and ended (#1848).
+	#[serde(default)]
+	pub causes: RunCauses,
+	/// The worker that holds the Run. Its lease clock is kept apart, so
+	/// renewing it does not write the Run (#1847).
 	pub lease_owner: Option<Uuid>,
-	pub lease_until: Option<DateTime<Utc>>,
 	pub updated_at: DateTime<Utc>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,9 +63,8 @@ impl RawRun {
 			revision: m.revision,
 			observed_input_seq: m.observed_input_seq,
 			ledger_worker_ready: m.ledger_worker_ready,
-			error: m.error.clone(),
+			causes: m.causes.clone(),
 			lease_owner: m.lease_owner,
-			lease_until: m.lease_until,
 			updated_at: m.updated_at,
 		})
 	}
@@ -82,20 +84,25 @@ impl RawRun {
 			}
 			call
 		});
-		let lease_wait = StateRequirements::from_pending(&self.pending)
+		let mut lease_wait = StateRequirements::from_pending(&self.pending)
 			.ok()
 			.and_then(|requires| self.metadata.lease_wait(&requires));
 		match self.decode() {
-			Ok(run) => RunInspection {
-				state_version: StateVersion::default(),
-				metadata: self.metadata,
-				state: Some(run.state),
-				recovery: Some(run.recovery.hide_declines()),
-				context: Some(run.context),
-				state_error: None,
-				lease_wait,
-				declinable_call,
-			},
+			Ok(run) => {
+				if run.recovery.placement.is_some() {
+					lease_wait = None;
+				}
+				RunInspection {
+					state_version: StateVersion::default(),
+					metadata: self.metadata,
+					state: Some(run.state),
+					recovery: Some(run.recovery.hide_declines()),
+					context: Some(run.context),
+					state_error: None,
+					lease_wait,
+					declinable_call,
+				}
+			}
 			Err(error) => {
 				// A validated failure disposition is inspectable without making its
 				// diagnostic Context executable or inventing a replacement Context.
@@ -139,9 +146,8 @@ impl Run {
 			revision: self.revision,
 			observed_input_seq: self.observed_input_seq,
 			ledger_worker_ready: self.ledger_worker_ready,
-			error: self.error.clone(),
+			causes: self.causes.clone(),
 			lease_owner: self.lease_owner,
-			lease_until: self.lease_until,
 			updated_at: self.updated_at,
 		}
 	}
@@ -230,10 +236,12 @@ impl RunMetadata {
 		self.phase
 	}
 	/// A runnable Run that needs capabilities is waiting for a capable worker
-	/// whenever no live lease holds it; this is not a stuck or damaged Run. A
+	/// whenever no worker holds it; this is not a stuck or damaged Run. A
 	/// cancelled Run is not waiting: any worker finishes its cancellation.
+	/// An expired lease still holds the Run until a worker takes it over
+	/// (#1847: the lease clock is not part of the Run).
 	pub fn lease_wait(&self, requires: &StateRequirements) -> Option<LeaseWait> {
-		let held = self.lease_until.is_some_and(|until| until > Utc::now());
+		let held = self.lease_owner.is_some();
 		(!requires.is_empty()
 			&& !held && !self.phase.is_terminal()
 			&& self.control == RunControl::Active)
@@ -248,15 +256,41 @@ impl RawRun {
 	/// retry schedule while retaining the execution state. A pause after a Node
 	/// did not answer clears its retry schedule and count the same way.
 	pub fn resumed_pending(&self) -> crate::Result<Option<Value>> {
+		self.resumed_pending_with_recompaction(None)
+	}
+
+	/// The caller holds the individual Run row lock and has authorized Resume.
+	pub fn resumed_pending_with_recompaction(
+		&self,
+		pause_id: Option<Uuid>,
+	) -> crate::Result<Option<Value>> {
+		use crate::context::recovery::{Failure, SummaryScope};
 		let (state, mut recovery) = decode(self.phase, self.pending.clone())?;
 		if !state.failure_delivery() {
 			self.decode()?;
+		}
+		if let Some(id) = pause_id {
+			let grant = recovery
+				.summary_exhaustion
+				.filter(|pause| {
+					self.control == RunControl::Paused
+						&& !self.phase.is_terminal()
+						&& recovery.context_reason == Some(Failure::SummaryAllowanceExhausted)
+						&& pause.pause_id == id
+						&& pause.scope == SummaryScope::UntilAccepted
+						&& pause.used >= u64::from(pause.limit)
+				})
+				.ok_or_else(|| {
+					crate::Error::Conflict("no matching renewable Summary Allowance pause".into())
+				})?;
+			recovery.manual_summary = Some(grant);
 		}
 		if self.control != RunControl::Paused {
 			return Ok(None);
 		}
 		// Resuming lifts the refusal, so the call is paused on no longer. Declined calls stay
 		// until the worker has answered them.
+		let egress = std::mem::take(&mut recovery.egress_budget_paused);
 		let repeated = recovery.repeated_refusal.take().is_some();
 		let had_call = recovery.paused_call.take().is_some();
 		let had_outage = recovery.outage.take().is_some();
@@ -265,6 +299,8 @@ impl RawRun {
 			recovery.retry = None;
 			recovery.semantic_reason = None;
 			recovery.context_reason = None;
+			recovery.context_retry_intervention = None;
+			recovery.summary_exhaustion = None;
 			recovery.decision_cycle = recovery.decision_cycle.saturating_add(1);
 			recovery.decider_retry = 0;
 			recovery.node_retry = 0;
@@ -276,7 +312,7 @@ impl RawRun {
 			recovery.retry = None;
 			recovery.node_retry = 0;
 			Ok(Some(encode(&state, &recovery)?))
-		} else if repeated || had_call || had_outage || had_suspension {
+		} else if egress || repeated || had_call || had_outage || had_suspension {
 			Ok(Some(encode(&state, &recovery)?))
 		} else {
 			Ok(None)

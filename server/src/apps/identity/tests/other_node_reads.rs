@@ -222,7 +222,7 @@ fn provider(
 	#[with(_router.clone())]
 	_server: upstream_fixtures::UpstreamFuture,
 	#[from(common::native_application)]
-	#[with(Default::default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
 	_application: common::ApplicationFuture,
 ) -> BoxFuture<'static, Provider> {
 	async move {
@@ -278,13 +278,12 @@ async fn world(provider: Provider) -> World {
 		.authenticate(&common::tenant_token(&f.store, "acme").await)
 		.await
 		.unwrap();
-		let configured = aidash_server::semantic::service::configure(
+		let configured = aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| aidash_server::semantic::service::configure(outside,
 			&f.store,
 			&actor,
 			thread,
 			serde_json::from_value(json!({"expected_revision":0,"spec":{"embedding":embedding,"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":true,"max_sources":100,"max_results":10,"max_result_tokens":4096,"max_input_bytes":32768}})).unwrap(),
-		)
-		.await;
+		).await)).await;
 		assert!(configured.is_ok(), "{configured:?}");
 	}
 	// The second Node comes from the real route, as a Tenant Administrator uses it.
@@ -305,7 +304,7 @@ async fn world(provider: Provider) -> World {
 		// The receiver rechecks the entire executor chain for a RequiredHome Run.
 		let (status, current) = request(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"GET",
 			"/api/authorization/acme",
 			Value::Null,
@@ -318,7 +317,7 @@ async fn world(provider: Provider) -> World {
 			json!({"kind":"agent", "node": sibling.node});
 		let (status, body) = request(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":current["revision"],"bundle":bundle}),
@@ -380,9 +379,9 @@ impl World {
 				worker.worker_once().await.unwrap();
 				let run = self.coordinator().await;
 				assert!(
-					run.error.is_none(),
+					run.causes.current_wait.is_none(),
 					"the coordinator stopped: {:?} {}",
-					run.error,
+					run.causes,
 					serde_json::to_string(&run.recovery).unwrap()
 				);
 				if self.script.stage.load(std::sync::atomic::Ordering::SeqCst) >= requests {
@@ -478,7 +477,7 @@ fn listed(tasks: &Value, task: Uuid) -> bool {
 async fn add_policies(world: &World, subjects: &[&str], policies: Vec<Value>) {
 	let (status, current) = common::get(
 		&world.app,
-		&world.f.config.api_token,
+		&common::administrator_token(&world.f.store.pool).await,
 		"/api/authorization/acme",
 	)
 	.await;
@@ -490,7 +489,7 @@ async fn add_policies(world: &World, subjects: &[&str], policies: Vec<Value>) {
 	bundle["policies"].as_array_mut().unwrap().extend(policies);
 	let (status, body) = common::post(
 		&world.app,
-		&world.f.config.api_token,
+		&common::administrator_token(&world.f.store.pool).await,
 		"/api/authorization/acme",
 		json!({"expected_revision":current["revision"],"bundle":bundle}),
 	)
@@ -517,14 +516,14 @@ fn carol_reads_nothing() -> Value {
 /// endpoints (#961), so the fixture's Keyless model endpoint is refused. The
 /// refusal is legitimate; delegation itself worked (#751, item 17).
 fn stops_at_data_protection(receiver: &Run) {
-	assert_eq!(receiver.phase().as_str(), "FAILED", "{:?}", receiver.error);
+	assert_eq!(receiver.phase().as_str(), "FAILED", "{:?}", receiver.causes);
 	assert!(
 		receiver
-			.error
-			.as_deref()
+			.causes
+			.end_detail()
 			.is_some_and(|error| error.contains("forbids Keyless endpoints")),
 		"{:?}",
-		receiver.error
+		receiver.causes
 	);
 }
 
@@ -599,17 +598,21 @@ async fn a_withdrawn_approval_on_the_other_node_hides_nothing(#[future(awt)] pro
 		.into_iter()
 		.find(|binding| binding.entry_id == reference.id)
 		.expect("the approval exists");
-	authorization
-		.set_catalog(
-			"acme",
-			&world.sibling.node,
-			&reference,
-			binding.revision,
-			false,
-			"deployment_administrator",
-		)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		authorization
+			.set_catalog(
+				outside,
+				"acme",
+				&world.sibling.node,
+				&reference,
+				binding.revision,
+				false,
+				"deployment_administrator",
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 	for path in [&path, &run] {
 		let (status, body) = world.get(path).await;
 		assert_eq!(status, 200, "{path}: {body}");
@@ -927,7 +930,7 @@ fn unconfirmed_of(body: &Value, kind: &str) -> Vec<(String, String, u64)> {
 async fn credential_without_discovery(world: &World) -> String {
 	let (status, current) = request(
 		&world.app,
-		&world.f.config.api_token,
+		&common::administrator_token(&world.f.store.pool).await,
 		"GET",
 		"/api/authorization/acme",
 		Value::Null,
@@ -942,7 +945,7 @@ async fn credential_without_discovery(world: &World) -> String {
 	}));
 	let (status, body) = request(
 		&world.app,
-		&world.f.config.api_token,
+		&common::administrator_token(&world.f.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":current["revision"],"bundle":bundle}),
@@ -972,7 +975,7 @@ async fn establish_delegated_read(world: &World, created: usize) -> Task {
 		receiver.phase().as_str(),
 		"COMPLETED",
 		"{:?}",
-		receiver.error
+		receiver.causes
 	);
 	use reinhardt::query::{
 		Alias, Expr, ExprTrait as _, JoinType, PostgresQueryBuilder, Query, QueryStatementBuilder,
@@ -1138,20 +1141,6 @@ async fn a_list_counts_the_tasks_that_follow_a_delegated_run_under_the_silent_no
 	let children = world.all_handed_over().await;
 	assert_eq!(children.len(), 4);
 	let thread = children[0].thread_id.to_string();
-	let source =
-		common::register_source(&world.f, &world.app, "aidash://graph-asker", "acme").await;
-	let credential = common::issued_credential(&world.f.store, "acme", "alice").await;
-	let (status, mapping) = common::set_peer_mapping(
-		&world.f,
-		"acme",
-		"alice",
-		json!({
-			"node": source.receiver.node, "source_node": source.address(), "source_subject": "viewer",
-			"credential_id": credential["credential"]["id"], "enabled": true, "expected_revision": 0,
-		}),
-	)
-	.await;
-	assert_eq!(status, 200, "{mapping}");
 	let bob = credential_without_discovery(&world).await;
 	// Arrange: every Node answers, so nothing is left out.
 	let (status, tasks) = world.get("/api/tasks").await;
@@ -1201,26 +1190,6 @@ async fn a_list_counts_the_tasks_that_follow_a_delegated_run_under_the_silent_no
 	assert_eq!(status, 200, "{tasks}");
 	assert_eq!(unconfirmed_of(&tasks, "task"), expected, "{tasks}");
 	assert_eq!(attempts, 0, "the second list remembers the silent Node");
-	let (status, graph) = common::post_graph(
-		&world.app,
-		&source,
-		"viewer",
-		&json!({
-			"subject":"viewer", "scope_thread":null, "mode":"mesh", "kinds":["task"],
-			"relations":[], "hours":0, "limit":80, "cursor":null
-		}),
-	)
-	.await;
-	assert_eq!(status, 200, "{graph}");
-	assert_eq!(
-		unconfirmed_of(&graph, "task"),
-		vec![(source.receiver.to_string(), thread.clone(), 4)],
-		"{graph}"
-	);
-	assert!(
-		!graph.to_string().contains(&world.sibling.to_string()),
-		"{graph}"
-	);
 	let single = format!("/api/tasks/{}/executions", hidden[0].id);
 	// The same Node is named in the state and the Thread.
 	let (status, state) = world.get("/api/state").await;
@@ -1300,7 +1269,7 @@ async fn a_reader_refused_run_read_is_told_of_no_unconfirmed_run(
 	// Carol may read and discover, but not read Runs.
 	let (status, current) = request(
 		&world.app,
-		&world.f.config.api_token,
+		&common::administrator_token(&world.f.store.pool).await,
 		"GET",
 		"/api/authorization/acme",
 		Value::Null,
@@ -1315,7 +1284,7 @@ async fn a_reader_refused_run_read_is_told_of_no_unconfirmed_run(
 	}));
 	let (status, body) = request(
 		&world.app,
-		&world.f.config.api_token,
+		&common::administrator_token(&world.f.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":current["revision"],"bundle":bundle}),
@@ -1362,7 +1331,7 @@ async fn a_task_the_other_node_refuses_is_not_counted(#[future(awt)] provider: P
 	assert_eq!(children.len(), 2);
 	let (status, current) = request(
 		&world.app,
-		&world.f.config.api_token,
+		&common::administrator_token(&world.f.store.pool).await,
 		"GET",
 		"/api/authorization/acme",
 		Value::Null,
@@ -1373,7 +1342,7 @@ async fn a_task_the_other_node_refuses_is_not_counted(#[future(awt)] provider: P
 	bundle["subjects"]["bob"] = json!({"kind":"user"});
 	let (status, body) = request(
 		&world.app,
-		&world.f.config.api_token,
+		&common::administrator_token(&world.f.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":current["revision"],"bundle":bundle}),
@@ -1402,15 +1371,20 @@ async fn a_task_the_other_node_refuses_is_not_counted(#[future(awt)] provider: P
 		.into_iter()
 		.find(|entry| entry.entry_id == reference.id)
 		.unwrap();
-	let revoked = authorization
-		.set_catalog(
-			"acme",
-			&world.sibling.node,
-			&reference,
-			binding.revision,
-			false,
-			"deployment_administrator",
-		)
+	let revoked =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			authorization
+				.set_catalog(
+					outside,
+					"acme",
+					&world.sibling.node,
+					&reference,
+					binding.revision,
+					false,
+					"deployment_administrator",
+				)
+				.await
+		}))
 		.await
 		.unwrap();
 	let (status, refused_by_peer) =
@@ -1427,20 +1401,24 @@ async fn a_task_the_other_node_refuses_is_not_counted(#[future(awt)] provider: P
 		json!([]),
 		"{refused_by_peer}"
 	);
-	authorization
-		.set_catalog(
-			"acme",
-			&world.sibling.node,
-			&reference,
-			revoked.revision,
-			true,
-			"deployment_administrator",
-		)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		authorization
+			.set_catalog(
+				outside,
+				"acme",
+				&world.sibling.node,
+				&reference,
+				revoked.revision,
+				true,
+				"deployment_administrator",
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 	let (status, current) = request(
 		&world.app,
-		&world.f.config.api_token,
+		&common::administrator_token(&world.f.store.pool).await,
 		"GET",
 		"/api/authorization/acme",
 		Value::Null,
@@ -1451,7 +1429,7 @@ async fn a_task_the_other_node_refuses_is_not_counted(#[future(awt)] provider: P
 	bundle["subjects"]["alice"]["enabled"] = json!(false);
 	let (status, body) = request(
 		&world.app,
-		&world.f.config.api_token,
+		&common::administrator_token(&world.f.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":current["revision"],"bundle":bundle}),
@@ -1683,7 +1661,7 @@ async fn a_real_refusal_at_activation_still_fails_the_request(#[future(awt)] pro
 	let job = queued_generation(&world).await;
 	let (status, current) = common::get(
 		&world.app,
-		&world.f.config.api_token,
+		&common::administrator_token(&world.f.store.pool).await,
 		"/api/authorization/acme",
 	)
 	.await;
@@ -1695,7 +1673,7 @@ async fn a_real_refusal_at_activation_still_fails_the_request(#[future(awt)] pro
 	}));
 	let (status, body) = common::post(
 		&world.app,
-		&world.f.config.api_token,
+		&common::administrator_token(&world.f.store.pool).await,
 		"/api/authorization/acme",
 		json!({"expected_revision":current["revision"],"bundle":bundle}),
 	)
@@ -1805,13 +1783,22 @@ async fn a_read_does_not_wait_for_a_writer_holding_the_distribution_lock(
 	world.run_coordinator(WITHOUT_DELEGATION).await;
 	let child = world.handed_over().await;
 	let path = format!("/api/tasks/{}/executions", child.id);
-	let driver = world.f.store.pool.fixture_driver().clone();
 	// The key is the one `marketplace::services::storage::lock` takes.
-	let mut writer = driver.begin().await.unwrap();
-	sqlx::query("SELECT pg_advisory_xact_lock(74003201)")
-		.execute(&mut *writer)
+	let mut writer = world
+		.f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
+	aidash_server::database::lock_order::advisory_xact(
+		writer.as_mut(),
+		aidash_server::database::lock_order::LockResource::AdvisoryDistribution,
+		aidash_server::database::lock_order::LockKey::Int(74_003_201),
+		vec![reinhardt::query::Expr::value(74_003_201_i64).into()],
+	)
+	.await
+	.unwrap();
 	let started = std::time::Instant::now();
 	let (status, body) = tokio::time::timeout(Duration::from_secs(30), world.get(&path))
 		.await
@@ -1958,7 +1945,9 @@ async fn a_denied_registry_read_stops_a_running_run_that_found_the_agent(
 				"the coordinator went on: {:?}",
 				run.phase()
 			);
-			if run.error.is_some() || matches!(run.phase().as_str(), "FAILED" | "CANCELLED") {
+			if run.causes.current_wait.is_some()
+				|| matches!(run.phase().as_str(), "FAILED" | "CANCELLED")
+			{
 				return run;
 			}
 			tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1966,6 +1955,11 @@ async fn a_denied_registry_read_stops_a_running_run_that_found_the_agent(
 	})
 	.await
 	.expect("the coordinator stops");
-	assert_ne!(stopped.phase().as_str(), "COMPLETED", "{:?}", stopped.error);
+	assert_ne!(
+		stopped.phase().as_str(),
+		"COMPLETED",
+		"{:?}",
+		stopped.causes
+	);
 	world.close().await;
 }

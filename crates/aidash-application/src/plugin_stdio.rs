@@ -4,7 +4,9 @@
 //! when the Run's sessions close. `${PLUGIN_DATA}` is restored before a plugin's first session in
 //! the Run and saved, after a check, when they close.
 use crate::{
-	Error, Result, mcp_listing,
+	Error, Result,
+	capabilities::pod::files as pod_files,
+	mcp_listing,
 	ports::{
 		capabilities::execution_pod::{
 			CommandRefusal, CommandRequest, ExecutionPodError, ExecutionPodErrorCode,
@@ -13,6 +15,7 @@ use crate::{
 		},
 		tools::{ListFailure, PluginServer, StdioPluginHost, StdioPluginSessions, StdioPod},
 	},
+	upstream::Service,
 };
 use aidash_domain::agent_plugin::{
 	ListedTool, PluginFile, PluginName, STDIO_UNAVAILABLE, ServerName, StdioServer,
@@ -128,33 +131,46 @@ impl Session {
 }
 
 /// Why a session could not start: a cause code for a finding or a not-delivered call.
-struct Setup(String);
+enum Setup {
+	Placement(Error),
+	Cause(String),
+	CapacityPending(crate::CapacityPending),
+}
 impl Setup {
 	fn new(cause: &str) -> Self {
-		Self(cause.to_owned())
+		Self::Cause(cause.to_owned())
+	}
+	fn cause(self) -> String {
+		match self {
+			Self::Placement(_) => START_FAILED.into(),
+			Self::Cause(cause) => cause,
+			Self::CapacityPending(pending) => pending.reason,
+		}
 	}
 }
 impl From<Error> for Setup {
 	fn from(error: Error) -> Self {
 		match error {
-			Error::Invalid(cause) if !cause.contains(' ') => Self(cause),
+			error if error.is_placement_contention() => Self::Placement(error),
+			Error::TaskPodCapacityPending(pending) => Self::CapacityPending(pending),
+			Error::Invalid(cause) if !cause.contains(' ') => Self::Cause(cause),
 			_ => Self::new(START_FAILED),
 		}
 	}
 }
 impl From<ListFailure> for Setup {
 	fn from(failure: ListFailure) -> Self {
-		Self(failure.to_string())
+		Self::Cause(failure.to_string())
 	}
 }
 impl From<ExecutionPodError> for Setup {
 	fn from(error: ExecutionPodError) -> Self {
 		match error {
-			ExecutionPodError::Remote { code, .. } => Self(code.to_string()),
+			ExecutionPodError::Remote { code, .. } => Self::Cause(code.to_string()),
 			ExecutionPodError::Transport(Error::Port(error))
 				if error.is::<crate::ports::capabilities::execution_pod::RunnerTimeout>() =>
 			{
-				Self(format!("runner_timeout: {error}"))
+				Self::Cause(format!("runner_timeout: {error}"))
 			}
 			ExecutionPodError::Transport(_) => Self::new(START_FAILED),
 		}
@@ -199,7 +215,7 @@ impl StdioSessions {
 	/// Stops every stdio session of the Run and saves the data of each plugin it restored. A
 	/// later use starts them again. While an MCP process of the Run may still run, its data is
 	/// neither saved nor removed and the state stays, so the next close or start tries again.
-	pub async fn close(&self, run: Uuid) {
+	pub async fn close(&self, outside: &mut crate::OutsideTx, run: Uuid) {
 		let Some(entry) = self
 			.runs
 			.lock()
@@ -217,7 +233,7 @@ impl StdioSessions {
 			return;
 		}
 		if let Some(pod) = state.pod.clone()
-			&& !close_sessions(&mut state, &pod, run).await
+			&& !close_sessions(outside, &mut state, &pod, run).await
 		{
 			return;
 		}
@@ -237,11 +253,11 @@ impl RunEntry {
 		self.state.lock().await.processes.remove(operation_id);
 	}
 
-	async fn recover(&self, run: Uuid) -> bool {
+	async fn recover(&self, outside: &mut crate::OutsideTx, run: Uuid) -> bool {
 		let _exclusive = self.activity.write().await;
 		let mut state = self.state.lock().await;
 		if let Some(pod) = state.pod.clone() {
-			settle(&mut state, &pod, run).await;
+			settle(outside, &mut state, &pod, run).await;
 		}
 		!state.has_abandoned()
 	}
@@ -250,21 +266,26 @@ impl RunEntry {
 /// Stops the Run's sessions and accounts for every MCP process it may have started, then saves
 /// and removes its plugin data. False when a process is still unaccounted for: nothing is saved
 /// or removed then.
-async fn close_sessions(state: &mut RunSessions, pod: &StdioPod, run: Uuid) -> bool {
+async fn close_sessions(
+	outside: &mut crate::OutsideTx,
+	state: &mut RunSessions,
+	pod: &StdioPod,
+	run: Uuid,
+) -> bool {
 	for operation_id in state.detach_sessions() {
-		if stop_session(pod, run, &operation_id).await {
+		if stop_session(outside, pod, run, &operation_id).await {
 			state.processes.remove(&operation_id);
 		}
 	}
 	// The Runner's own records reach a process whose id this server never kept.
 	if let Err(error) = pod
 		.runtime
-		.mcp_stop_run(&pod.settings.scratch_space_id, &run.to_string())
+		.mcp_stop_run(outside, &pod.settings.scratch_space_id, &run.to_string())
 		.await
 	{
 		tracing::info!(%run, %error, "the Runner did not stop the Run's stdio sessions");
 	}
-	settle(state, pod, run).await;
+	settle(outside, state, pod, run).await;
 	if !state.processes.is_empty() {
 		tracing::warn!(%run, pending = state.processes.len(), "stdio MCP processes not accounted for; plugin data kept in place");
 		return false;
@@ -273,13 +294,13 @@ async fn close_sessions(state: &mut RunSessions, pod: &StdioPod, run: Uuid) -> b
 	// again when it saves, so a Run that lost its lease or authority keeps the previous
 	// version.
 	for plugin in std::mem::take(&mut state.restored) {
-		if let Err(cause) = save_data(&state.host, pod, run, &plugin).await {
+		if let Err(cause) = save_data(outside, &state.host, pod, run, &plugin).await {
 			tracing::warn!(%run, plugin = plugin.as_str(), cause, "plugin data not saved");
 			state.host.data_not_saved(&plugin, &cause).await;
 		}
 		// The next start restores the saved version, so the live area goes either way.
 		let live = stdio_session::plugin_data(run, &plugin);
-		if command(pod, run, format!("rm -rf -- {}", quote(&live)))
+		if command(outside, pod, run, format!("rm -rf -- {}", quote(&live)))
 			.await
 			.is_err()
 		{
@@ -288,7 +309,7 @@ async fn close_sessions(state: &mut RunSessions, pod: &StdioPod, run: Uuid) -> b
 	}
 	// Each Run has its own plugin trees, so another Run's sessions never lose theirs.
 	let trees = stdio_session::run_plugins(run);
-	if command(pod, run, format!("rm -rf -- {}", quote(&trees)))
+	if command(outside, pod, run, format!("rm -rf -- {}", quote(&trees)))
 		.await
 		.is_err()
 	{
@@ -299,7 +320,12 @@ async fn close_sessions(state: &mut RunSessions, pod: &StdioPod, run: Uuid) -> b
 
 /// Accounts for abandoned processes under the exclusive activity guard. A Run-wide stop may
 /// end cached siblings too, so detach those sessions before sending it.
-async fn settle(state: &mut RunSessions, pod: &StdioPod, run: Uuid) {
+async fn settle(
+	outside: &mut crate::OutsideTx,
+	state: &mut RunSessions,
+	pod: &StdioPod,
+	run: Uuid,
+) {
 	let abandoned: Vec<_> = state
 		.processes
 		.iter()
@@ -307,7 +333,10 @@ async fn settle(state: &mut RunSessions, pod: &StdioPod, run: Uuid) {
 		.map(|(id, _)| id.clone())
 		.collect();
 	for operation_id in abandoned {
-		match account(pod, run, &operation_id).await {
+		if !outside.is_usable() {
+			return;
+		}
+		match account(outside, pod, run, &operation_id).await {
 			Accounting::Confirmed => {
 				state.processes.remove(&operation_id);
 			}
@@ -315,7 +344,7 @@ async fn settle(state: &mut RunSessions, pod: &StdioPod, run: Uuid) {
 				let cached = state.detach_sessions();
 				match pod
 					.runtime
-					.mcp_stop_run(&pod.settings.scratch_space_id, &run.to_string())
+					.mcp_stop_run(outside, &pod.settings.scratch_space_id, &run.to_string())
 					.await
 				{
 					Ok(()) => {
@@ -342,10 +371,16 @@ enum Accounting {
 
 /// Fence a delayed start, or stop the process by id. Only exclusive recovery may fall back
 /// to stopping every process in the Run.
-async fn account(pod: &StdioPod, run: Uuid, operation_id: &str) -> Accounting {
+async fn account(
+	outside: &mut crate::OutsideTx,
+	pod: &StdioPod,
+	run: Uuid,
+	operation_id: &str,
+) -> Accounting {
 	match pod
 		.runtime
 		.refuse_command(
+			outside,
 			operation_id,
 			&pod.settings.scratch_space_id,
 			&run.to_string(),
@@ -353,7 +388,7 @@ async fn account(pod: &StdioPod, run: Uuid, operation_id: &str) -> Accounting {
 		.await
 	{
 		Ok(CommandRefusal { refused: true, .. }) => Accounting::Confirmed,
-		Ok(_) if stop_session(pod, run, operation_id).await => Accounting::Confirmed,
+		Ok(_) if stop_session(outside, pod, run, operation_id).await => Accounting::Confirmed,
 		// A stop by id cannot confirm a session whose Pod was replaced. The Runner's Run
 		// stop can check that the Pod is gone or contains no process for the operation.
 		Ok(_) => Accounting::NeedsRunStop,
@@ -378,9 +413,9 @@ struct OpenSession {
 }
 
 impl OpenSession {
-	async fn retire(&mut self, run: Uuid) {
+	async fn retire(&mut self, outside: &mut crate::OutsideTx, run: Uuid) {
 		let session = self.slot.take().expect("session was open");
-		if stop_session(&self.pod, run, &session.operation_id).await {
+		if stop_session(outside, &self.pod, run, &session.operation_id).await {
 			self.entry.forget(&session.operation_id).await;
 		}
 	}
@@ -397,6 +432,7 @@ impl RunStdio {
 
 	async fn refresh_pod(
 		&self,
+		outside: &mut crate::OutsideTx,
 		entry: &RunEntry,
 		admitted: bool,
 	) -> std::result::Result<(), Setup> {
@@ -410,13 +446,26 @@ impl RunStdio {
 		let Some(old) = observed else { return Ok(()) };
 		let current = self
 			.host
-			.pod()
+			.pod(outside)
 			.await?
 			.ok_or_else(|| Setup::new(STDIO_UNAVAILABLE))?;
 		let Some(next) = current.runtime.execution_fence() else {
 			return Err(Setup::new(STDIO_UNAVAILABLE));
 		};
 		if old == next {
+			// In-place Task Layer growth keeps the fence but changes the placed
+			// capacity, and the Runner refuses the earlier one. The same Pod
+			// generation still runs the sessions, so adopt the new placement
+			// without restarting them.
+			let mut state = entry.state.lock().await;
+			let resized = !state.closed
+				&& state.pod.as_ref().is_some_and(|pod| {
+					pod.runtime.execution_fence() == Some(old)
+						&& pod.settings.capacity() != current.settings.capacity()
+				});
+			if resized {
+				state.pod = Some(current);
+			}
 			return Ok(());
 		}
 		if old.pod_id != next.pod_id
@@ -433,7 +482,7 @@ impl RunStdio {
 			return Ok(());
 		}
 		// A successful ensure on the higher generation confirms the previous writer stopped.
-		current.runtime.ensure(&current.settings).await?;
+		current.runtime.ensure(outside, &current.settings).await?;
 		state.sessions.clear();
 		state.processes.clear();
 		state.pod = Some(current);
@@ -442,6 +491,7 @@ impl RunStdio {
 
 	async fn open(
 		&self,
+		outside: &mut crate::OutsideTx,
 		run: Uuid,
 		server: &PluginServer,
 		config: &StdioServer,
@@ -450,7 +500,7 @@ impl RunStdio {
 		let key = key(server);
 		loop {
 			let entry = self.sessions.run(run, &self.host);
-			self.refresh_pod(&entry, admitted).await?;
+			self.refresh_pod(outside, &entry, admitted).await?;
 			let activity = entry.activity.clone().read_owned().await;
 			let slot = {
 				let mut state = entry.state.lock().await;
@@ -478,18 +528,18 @@ impl RunStdio {
 					drop(state);
 					drop(slot);
 					drop(activity);
-					if !entry.recover(run).await {
+					if !entry.recover(outside, run).await {
 						return Err(Setup::new(START_FAILED));
 					}
 					continue;
 				}
 				let (pod, request, session) =
-					prepare_start(&mut state, run, server, config).await?;
+					prepare_start(outside, &mut state, run, server, config).await?;
 				(pod, Some((request, session)))
 			};
 			drop(state);
 			if let Some((request, session)) = startup {
-				*slot = Some(start(&entry, &pod, run, request, session).await?);
+				*slot = Some(start(outside, &entry, &pod, run, request, session).await?);
 			}
 			return Ok(OpenSession {
 				entry,
@@ -509,10 +559,15 @@ impl RunStdio {
 		if !admitted {
 			match self.host.admit_call().await {
 				Ok(()) => {}
-				Err(Error::Forbidden | Error::Unauthorized | Error::AuthorityRefused(_)) => {
+				Err(
+					Error::Forbidden
+					| Error::ForbiddenBecause(_)
+					| Error::Unauthorized
+					| Error::AuthorityRefused(_),
+				) => {
 					return Err(Setup::new(REFUSED));
 				}
-				Err(Error::Refused(code)) => return Err(Setup(code.to_ascii_lowercase())),
+				Err(Error::Refused(code)) => return Err(Setup::Cause(code.to_ascii_lowercase())),
 				Err(_) => return Err(Setup::new(START_FAILED)),
 			}
 		}
@@ -524,15 +579,20 @@ impl RunStdio {
 impl StdioPluginSessions for RunStdio {
 	async fn list(
 		&self,
+		outside: &mut crate::OutsideTx,
 		run: Uuid,
 		server: &PluginServer,
 		config: &StdioServer,
 	) -> Result<Vec<ListedTool>> {
 		self.check(run)?;
 		let opened = self
-			.open(run, server, config, false)
+			.open(outside, run, server, config, false)
 			.await
-			.map_err(|Setup(cause)| Error::Invalid(cause))?;
+			.map_err(|setup| match setup {
+				Setup::Cause(cause) => Error::Invalid(cause),
+				Setup::Placement(error) => error,
+				Setup::CapacityPending(pending) => Error::TaskPodCapacityPending(pending),
+			})?;
 		Ok(opened
 			.slot
 			.as_ref()
@@ -543,6 +603,7 @@ impl StdioPluginSessions for RunStdio {
 
 	async fn call(
 		&self,
+		outside: &mut crate::OutsideTx,
 		run: Uuid,
 		server: &PluginServer,
 		config: &StdioServer,
@@ -564,9 +625,13 @@ impl StdioPluginSessions for RunStdio {
 		}
 		self.host.admit_call().await?;
 		let mut opened = self
-			.open(run, server, config, true)
+			.open(outside, run, server, config, true)
 			.await
-			.map_err(|Setup(cause)| not_delivered(&cause))?;
+			.map_err(|setup| match setup {
+				Setup::Cause(cause) => not_delivered(&cause),
+				Setup::Placement(error) => error,
+				Setup::CapacityPending(pending) => Error::TaskPodCapacityPending(pending),
+			})?;
 		let session = opened.slot.as_mut().expect("session was open");
 		// Every call checks the tool the Run pinned (ADR 0073), not only the call that started
 		// the session: a kept session must not run a tool whose schema changed.
@@ -579,18 +644,21 @@ impl StdioPluginSessions for RunStdio {
 		let reply = opened
 			.pod
 			.runtime
-			.mcp_call(&McpCallRequest {
-				operation_id: session.operation_id.clone(),
-				message,
-				timeout_seconds: CALL_SECONDS,
-			})
+			.mcp_call(
+				outside,
+				&McpCallRequest {
+					operation_id: session.operation_id.clone(),
+					message,
+					timeout_seconds: CALL_SECONDS,
+				},
+			)
 			.await;
 		match reply {
 			Ok(reply) => call_result(reply.message),
-			Err(ExecutionPodError::Remote { code, message }) if unsent(&code) => {
+			Err(ExecutionPodError::Remote { code, message, .. }) if unsent(&code) => {
 				// The session is gone or busy, so the request never reached the server. A busy
 				// one still runs, so it is stopped before it is forgotten.
-				opened.retire(run).await;
+				opened.retire(outside, run).await;
 				Err(Error::ToolNotDelivered {
 					message: format!("{code}: {message}"),
 					retry_after: None,
@@ -599,11 +667,12 @@ impl StdioPluginSessions for RunStdio {
 			Err(ExecutionPodError::Remote {
 				code: ExecutionPodErrorCode::InvalidRequest,
 				message,
+				..
 			}) => Err(Error::Invalid(format!("MCP_REQUEST_INVALID: {message}"))),
 			Err(error) => {
 				// The helper ends a session whose call failed; the request may have reached the
 				// server, so it is reconciled and never sent again. The stop makes sure it ended.
-				opened.retire(run).await;
+				opened.retire(outside, run).await;
 				tracing::warn!(%run, %error, "stdio MCP call outcome unknown");
 				match error {
 					ExecutionPodError::Transport(Error::Port(source))
@@ -612,7 +681,11 @@ impl StdioPluginSessions for RunStdio {
 					{
 						Err(Error::Port(source))
 					}
-					_ => Err(Error::External("MCP answer was lost after send".into())),
+					_ => Err(Error::upstream(
+						Service::Plugin,
+						"call tool",
+						"MCP answer was lost after send",
+					)),
 				}
 			}
 		}
@@ -621,8 +694,13 @@ impl StdioPluginSessions for RunStdio {
 
 /// Stops a session that is being dropped. False when the stop was not confirmed: the caller
 /// keeps its id pending, so the Run's close or next start stops it.
-async fn stop_session(pod: &StdioPod, run: Uuid, operation_id: &str) -> bool {
-	match pod.runtime.mcp_stop(operation_id).await {
+async fn stop_session(
+	outside: &mut crate::OutsideTx,
+	pod: &StdioPod,
+	run: Uuid,
+	operation_id: &str,
+) -> bool {
+	match pod.runtime.mcp_stop(outside, operation_id).await {
 		Ok(()) => true,
 		Err(error) => {
 			tracing::info!(%run, operation_id, %error, "stdio session stop failed");
@@ -679,12 +757,17 @@ fn call_result(message: Value) -> Result<Value> {
 		return Ok(json!({"error": {"kind": "mcp_error", "message": &text[..end]}}));
 	}
 	// The server answered something that is not a response; whether the call ran is unknown.
-	Err(Error::External("MCP answer was unreadable".into()))
+	Err(Error::upstream(
+		Service::Plugin,
+		"read tool answer",
+		"MCP answer was unreadable",
+	))
 }
 
 /// Prepares the shared Pod and plugin files while holding the Run state lock. Register the
 /// operation before releasing the lock, so a sibling keeps this tree even during startup.
 async fn prepare_start(
+	outside: &mut crate::OutsideTx,
 	state: &mut RunSessions,
 	run: Uuid,
 	server: &PluginServer,
@@ -697,20 +780,20 @@ async fn prepare_start(
 		None => {
 			let pod = state
 				.host
-				.pod()
+				.pod(outside)
 				.await?
 				.ok_or_else(|| Setup::new(STDIO_UNAVAILABLE))?;
 			state.pod = Some(pod.clone());
 			pod
 		}
 	};
-	pod.ensure().await?;
+	pod.ensure(outside).await?;
 	let restore = !state.restored.contains(&server.plugin);
 	let tree = state.host.plugin_files(&server.digest).await?;
 	// Without a saved version the live area stays as it is: a Run's area starts empty, and one
 	// that paused keeps what its servers wrote.
 	let data = if restore {
-		state.host.load_data(&pod, &server.plugin).await?
+		state.host.load_data(outside, &pod, &server.plugin).await?
 	} else {
 		None
 	};
@@ -718,7 +801,16 @@ async fn prepare_start(
 		.processes
 		.values()
 		.any(|process| process.plugin_root == launch.plugin_root);
-	prepare(&pod, run, &launch, &tree, data.as_deref(), write_tree).await?;
+	prepare(
+		outside,
+		&pod,
+		run,
+		&launch,
+		&tree,
+		data.as_deref(),
+		write_tree,
+	)
+	.await?;
 	if restore {
 		state.restored.insert(server.plugin.clone());
 	}
@@ -754,23 +846,24 @@ async fn prepare_start(
 
 /// Start and list one server without holding the Run state lock.
 async fn start(
+	outside: &mut crate::OutsideTx,
 	entry: &RunEntry,
 	pod: &StdioPod,
 	run: Uuid,
 	request: McpStartRequest,
 	mut session: Session,
 ) -> std::result::Result<Session, Setup> {
-	if let Err(error) = pod.runtime.mcp_start(&request).await {
+	if let Err(error) = pod.runtime.mcp_start(outside, &request).await {
 		if matches!(
-			account(pod, run, &session.operation_id).await,
+			account(outside, pod, run, &session.operation_id).await,
 			Accounting::Confirmed
 		) {
 			entry.forget(&session.operation_id).await;
 		}
 		return Err(error.into());
 	}
-	if let Err(error) = handshake(pod, &mut session).await {
-		if stop_session(pod, run, &session.operation_id).await {
+	if let Err(error) = handshake(outside, pod, &mut session).await {
+		if stop_session(outside, pod, run, &session.operation_id).await {
 			entry.forget(&session.operation_id).await;
 		}
 		return Err(error);
@@ -778,7 +871,11 @@ async fn start(
 	Ok(session)
 }
 
-async fn handshake(pod: &StdioPod, session: &mut Session) -> std::result::Result<(), Setup> {
+async fn handshake(
+	outside: &mut crate::OutsideTx,
+	pod: &StdioPod,
+	session: &mut Session,
+) -> std::result::Result<(), Setup> {
 	let initialize = session.request(
 		"initialize",
 		json!({
@@ -787,7 +884,7 @@ async fn handshake(pod: &StdioPod, session: &mut Session) -> std::result::Result
 			"clientInfo": {"name": "aidash", "version": env!("CARGO_PKG_VERSION")},
 		}),
 	);
-	let answer = exchange(pod, session, initialize).await?;
+	let answer = exchange(outside, pod, session, initialize).await?;
 	if answer
 		.get("result")
 		.is_none_or(|result| !result.is_object())
@@ -795,30 +892,43 @@ async fn handshake(pod: &StdioPod, session: &mut Session) -> std::result::Result
 		return Err(Setup::new(INITIALIZE_FAILED));
 	}
 	exchange(
+		outside,
 		pod,
 		session,
 		json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
 	)
 	.await?;
 	let operation_id = session.operation_id.clone();
-	let tools = mcp_listing::list(|cursor| {
-		let params = cursor.map_or_else(|| json!({}), |cursor| json!({"cursor": cursor}));
-		let message = session.request("tools/list", params);
-		let request = McpCallRequest {
-			operation_id: operation_id.clone(),
-			message,
-			timeout_seconds: mcp_listing::MCP_LIST_TIMEOUT.as_secs() as u32,
-		};
-		async move {
-			let mut answer = pod.runtime.mcp_call(&request).await?.message;
-			let page = answer
-				.get_mut("result")
-				.ok_or_else(|| Setup::new(INVALID_RESPONSE))?;
-			serde_json::from_value::<mcp_listing::Page<Value>>(page.take())
-				.map_err(|_| Setup::new(INVALID_RESPONSE))
-		}
-	})
-	.await?;
+	let tools = outside
+		.deadline(mcp_listing::MCP_LIST_TIMEOUT)
+		.run(async {
+			let mut tools = Vec::new();
+			let mut cursor = None;
+			let mut remaining = mcp_listing::Remaining::new(mcp_listing::MAX_LISTED_SCHEMA_BYTES);
+			loop {
+				let params = cursor.map_or_else(|| json!({}), |cursor| json!({"cursor": cursor}));
+				let message = session.request("tools/list", params);
+				let request = McpCallRequest {
+					operation_id: operation_id.clone(),
+					message,
+					timeout_seconds: mcp_listing::MCP_LIST_TIMEOUT.as_secs() as u32,
+				};
+				let mut answer = pod.runtime.mcp_call(outside, &request).await?.message;
+				let page = answer
+					.get_mut("result")
+					.ok_or_else(|| Setup::new(INVALID_RESPONSE))?;
+				let page = serde_json::from_value::<mcp_listing::Page<Value>>(page.take())
+					.map_err(|_| Setup::new(INVALID_RESPONSE))?;
+				remaining.account(&page)?;
+				tools.extend(page.tools);
+				cursor = page.next_cursor;
+				if cursor.is_none() {
+					return Ok::<_, Setup>(tools);
+				}
+			}
+		})
+		.await
+		.map_err(|_| crate::ports::tools::ListFailure::ListingTimeout)??;
 	for tool in tools {
 		let listed = ListedTool {
 			name: tool
@@ -842,17 +952,21 @@ async fn handshake(pod: &StdioPod, session: &mut Session) -> std::result::Result
 }
 
 async fn exchange(
+	outside: &mut crate::OutsideTx,
 	pod: &StdioPod,
 	session: &Session,
 	message: Value,
 ) -> std::result::Result<Value, Setup> {
 	Ok(pod
 		.runtime
-		.mcp_call(&McpCallRequest {
-			operation_id: session.operation_id.clone(),
-			message,
-			timeout_seconds: SETUP_SECONDS,
-		})
+		.mcp_call(
+			outside,
+			&McpCallRequest {
+				operation_id: session.operation_id.clone(),
+				message,
+				timeout_seconds: SETUP_SECONDS,
+			},
+		)
 		.await?
 		.message)
 }
@@ -876,6 +990,7 @@ fn directories<'a>(base: &str, files: impl Iterator<Item = &'a str>) -> BTreeSet
 /// Writes the plugin tree afresh, since anything in the Pod could have changed it, and, on a
 /// plugin's first session in the Run, its saved data in place of the live area.
 async fn prepare(
+	outside: &mut crate::OutsideTx,
 	pod: &StdioPod,
 	run: Uuid,
 	launch: &Launch,
@@ -907,7 +1022,7 @@ async fn prepare(
 			script.push(' ');
 			script.push_str(&quote(directory));
 		}
-		command(pod, run, script).await?;
+		command(outside, pod, run, script).await?;
 	}
 	for file in tree {
 		let executable = launch.executable.as_deref() == Some(file.path.as_str());
@@ -917,32 +1032,40 @@ async fn prepare(
 		}
 		let mode = if executable { 0o755 } else { 0o644 };
 		let path = format!("{}/{}", launch.plugin_root, file.path);
-		write(pod, run, &path, &file.bytes, mode).await?;
+		write(outside, pod, run, &path, &file.bytes, mode).await?;
 	}
 	for file in data.unwrap_or_default() {
 		let path = format!("{}/{}", launch.plugin_data, file.path);
-		write(pod, run, &path, &file.bytes, 0o600).await?;
+		write(outside, pod, run, &path, &file.bytes, 0o600).await?;
 	}
 	Ok(())
 }
 
 /// Runs a short preparation command in the Pod and waits for it to succeed.
-async fn command(pod: &StdioPod, run: Uuid, code: String) -> std::result::Result<(), Setup> {
+async fn command(
+	outside: &mut crate::OutsideTx,
+	pod: &StdioPod,
+	run: Uuid,
+	code: String,
+) -> std::result::Result<(), Setup> {
 	let operation_id = Uuid::new_v4().to_string();
 	let mut result = pod
 		.runtime
-		.execute(&CommandRequest {
-			operation_id: operation_id.clone(),
-			scratch_space_id: pod.settings.scratch_space_id.clone(),
-			run_id: run.to_string(),
-			code,
-			expected_session_id: None,
-			cwd: None,
-			timeout_seconds: Some(PREPARE_SECONDS),
-			background: false,
-			notify_on_exit: false,
-			proxy_credential: None,
-		})
+		.execute(
+			outside,
+			&CommandRequest {
+				operation_id: operation_id.clone(),
+				scratch_space_id: pod.settings.scratch_space_id.clone(),
+				run_id: run.to_string(),
+				code,
+				expected_session_id: None,
+				cwd: None,
+				timeout_seconds: Some(PREPARE_SECONDS),
+				background: false,
+				notify_on_exit: false,
+				proxy_credential: None,
+			},
+		)
 		.await?;
 	let deadline =
 		tokio::time::Instant::now() + Duration::from_secs(u64::from(PREPARE_SECONDS) + 30);
@@ -951,7 +1074,7 @@ async fn command(pod: &StdioPod, run: Uuid, code: String) -> std::result::Result
 			return Err(Setup::new(START_FAILED));
 		}
 		tokio::time::sleep(PREPARE_POLL).await;
-		result = pod.runtime.result(&operation_id).await?;
+		result = pod.runtime.result(outside, &operation_id).await?;
 	}
 	if result.exit_code == Some(0) {
 		Ok(())
@@ -961,6 +1084,7 @@ async fn command(pod: &StdioPod, run: Uuid, code: String) -> std::result::Result
 }
 
 async fn write(
+	outside: &mut crate::OutsideTx,
 	pod: &StdioPod,
 	run: Uuid,
 	path: &str,
@@ -974,15 +1098,18 @@ async fn write(
 		let chunk = chunks.next().unwrap_or_default();
 		let last = chunks.peek().is_none();
 		pod.runtime
-			.file_write(&FileWriteRequest {
-				scratch_space_id: pod.settings.scratch_space_id.clone(),
-				run_id: run.to_string(),
-				path: path.to_owned(),
-				data: STANDARD.encode(chunk),
-				offset,
-				final_chunk: last,
-				mode: Some(mode),
-			})
+			.file_write(
+				outside,
+				&FileWriteRequest {
+					scratch_space_id: pod.settings.scratch_space_id.clone(),
+					run_id: run.to_string(),
+					path: path.to_owned(),
+					data: STANDARD.encode(chunk),
+					offset,
+					final_chunk: last,
+					mode: Some(mode),
+				},
+			)
 			.await?;
 		offset += chunk.len() as u64;
 		if last {
@@ -994,27 +1121,33 @@ async fn write(
 /// Lists, checks, reads and replaces one plugin's saved data. Any failure keeps the previous
 /// version; the cause is returned.
 async fn save_data(
+	outside: &mut crate::OutsideTx,
 	host: &Arc<dyn StdioPluginHost>,
 	pod: &StdioPod,
 	run: Uuid,
 	plugin: &PluginName,
 ) -> std::result::Result<(), String> {
 	let root = stdio_session::plugin_data(run, plugin);
+	// Only the session's live Pod can supply these files. Restarting it here
+	// could replace the saved version with an empty directory.
 	let manifest = pod
 		.runtime
-		.file_manifest(&FileManifestRequest {
-			scratch_space_id: pod.settings.scratch_space_id.clone(),
-			root: root.clone(),
-			ignore_files: Vec::new(),
-			exclude: Vec::new(),
-			// `.git` is listed only when included.
-			include: vec!["**".into()],
-			max_files: None,
-			after: None,
-			missing_ok: false,
-		})
+		.file_manifest(
+			outside,
+			&FileManifestRequest {
+				scratch_space_id: pod.settings.scratch_space_id.clone(),
+				root: root.clone(),
+				ignore_files: Vec::new(),
+				exclude: Vec::new(),
+				// `.git` is listed only when included.
+				include: vec!["**".into()],
+				max_files: None,
+				after: None,
+				missing_ok: false,
+			},
+		)
 		.await
-		.map_err(|error| Setup::from(error).0)?;
+		.map_err(|error| Setup::from(error).cause())?;
 	let prefix = format!("{root}/");
 	let relative: Vec<(&str, u64, &str)> = manifest
 		.files
@@ -1033,7 +1166,7 @@ async fn save_data(
 	.map_err(str::to_owned)?;
 	let mut files = Vec::with_capacity(relative.len());
 	for (path, size, sha256) in relative {
-		let bytes = read(pod, &format!("{prefix}{path}"), size).await?;
+		let bytes = read(outside, pod, &format!("{prefix}{path}"), size).await?;
 		let digest = hex(&Sha256::digest(&bytes));
 		if bytes.len() as u64 != size || digest != sha256.trim_start_matches("sha256:") {
 			return Err("plugin_data_changed_while_saving".into());
@@ -1043,25 +1176,33 @@ async fn save_data(
 			bytes,
 		});
 	}
-	host.save_data(pod, plugin, files)
+	host.save_data(outside, pod, plugin, files)
 		.await
 		.map_err(|error| format!("plugin_data_save_failed: {error}"))
 }
 
-async fn read(pod: &StdioPod, path: &str, size: u64) -> std::result::Result<Vec<u8>, String> {
+async fn read(
+	outside: &mut crate::OutsideTx,
+	pod: &StdioPod,
+	path: &str,
+	size: u64,
+) -> std::result::Result<Vec<u8>, String> {
 	let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
 	let mut offset = 0u64;
 	loop {
 		let chunk = pod
 			.runtime
-			.file_read(&FileReadRequest {
-				scratch_space_id: pod.settings.scratch_space_id.clone(),
-				path: path.to_owned(),
-				offset: Some(offset),
-				limit: CHUNK as u32,
-			})
+			.file_read(
+				outside,
+				&FileReadRequest {
+					scratch_space_id: pod.settings.scratch_space_id.clone(),
+					path: path.to_owned(),
+					offset: Some(offset),
+					limit: CHUNK as u32,
+				},
+			)
 			.await
-			.map_err(|error| Setup::from(error).0)?;
+			.map_err(|error| Setup::from(error).cause())?;
 		bytes.extend(
 			STANDARD
 				.decode(chunk.data.as_bytes())
@@ -1085,10 +1226,15 @@ fn hex(bytes: &[u8]) -> String {
 mod tests;
 
 /// Read a stable, packed plugin version from the Task Layer.
-pub async fn read_layer_data(pod: &StdioPod, path: &str) -> Result<Option<Vec<PluginFile>>> {
-	let manifest = pod
-		.runtime
-		.file_manifest(&FileManifestRequest {
+pub async fn read_layer_data(
+	outside: &mut crate::OutsideTx,
+	pod: &StdioPod,
+	path: &str,
+) -> Result<Option<Vec<PluginFile>>> {
+	let manifest = pod_files::manifest_page(
+		outside,
+		pod,
+		&FileManifestRequest {
 			scratch_space_id: pod.settings.scratch_space_id.clone(),
 			root: path.to_owned(),
 			ignore_files: Vec::new(),
@@ -1097,9 +1243,9 @@ pub async fn read_layer_data(pod: &StdioPod, path: &str) -> Result<Option<Vec<Pl
 			max_files: Some(2),
 			after: None,
 			missing_ok: true,
-		})
-		.await
-		.map_err(|e| Error::External(e.to_string()))?;
+		},
+	)
+	.await?;
 	if manifest.files.is_empty() && manifest.skipped_symlinks.is_empty() && !manifest.truncated {
 		return Ok(None);
 	}
@@ -1109,7 +1255,10 @@ pub async fn read_layer_data(pod: &StdioPod, path: &str) -> Result<Option<Vec<Pl
 	if file.path != path || file.size > stdio_session::MAX_PACKED_DATA_BYTES || manifest.truncated {
 		return Err(Error::Conflict("invalid saved plugin snapshot".into()));
 	}
-	let bytes = read(pod, path, file.size).await.map_err(Error::Conflict)?;
+	let mut bytes = Vec::with_capacity(file.size as usize);
+	while (bytes.len() as u64) < file.size {
+		bytes.extend(pod_files::read_part(outside, pod, file, bytes.len() as u64).await?);
+	}
 	if hex(&Sha256::digest(&bytes)) != file.sha256.trim_start_matches("sha256:") {
 		return Err(Error::Conflict("plugin data changed during read".into()));
 	}
@@ -1119,6 +1268,7 @@ pub async fn read_layer_data(pod: &StdioPod, path: &str) -> Result<Option<Vec<Pl
 }
 
 pub async fn save_layer_data(
+	outside: &mut crate::OutsideTx,
 	pod: &StdioPod,
 	run: Uuid,
 	path: &str,
@@ -1131,7 +1281,14 @@ pub async fn save_layer_data(
 		false,
 	)
 	.map_err(|e| Error::Invalid(e.into()))?;
-	write(pod, run, path, &stdio_session::pack_data(files), 0o600)
-		.await
-		.map_err(|e| Error::External(e.0))
+	write(
+		outside,
+		pod,
+		run,
+		path,
+		&stdio_session::pack_data(files),
+		0o600,
+	)
+	.await
+	.map_err(|e| Error::upstream(Service::Runner, "write plugin snapshot", e.cause()))
 }

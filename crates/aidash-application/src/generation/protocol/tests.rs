@@ -1,6 +1,6 @@
 use super::*;
 use crate::ports::generation::{
-	dispatch::{DispatchPreparation, DispatchVisibility},
+	dispatch::DispatchVisibility,
 	protocol::{GenerationProtocolLease, GenerationProtocolReservation},
 };
 use aidash_domain::{
@@ -95,9 +95,8 @@ fn world() -> World {
 		ledger_worker_ready: true,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: None,
-		lease_until: None,
 		updated_at: now,
 	};
 	let model = entry(
@@ -120,6 +119,7 @@ fn world() -> World {
 		configuration_digest: digest(),
 	};
 	let description = Description {
+		node_handoff: None,
 		authorization_details: Vec::new(),
 		grant_id: Uuid::from_u128(104),
 		source_node: run.home_node.clone(),
@@ -244,7 +244,7 @@ impl World {
 			(state.failure == Some(name), state.pause == Some(name))
 		};
 		if fail {
-			return Err(Error::External(format!("{name} failed")));
+			return Err(Error::Internal(format!("{name} failed")));
 		}
 		if pause {
 			std::future::pending::<()>().await;
@@ -446,34 +446,6 @@ impl GenerationProtocolRepository for World {
 		Ok(state.ready)
 	}
 }
-struct Preparation {
-	world: World,
-	record: Option<Record>,
-}
-#[async_trait]
-impl DispatchPreparation for Preparation {
-	async fn insert(&mut self, input: &Input, peer: &str, digest: &str) -> Result<()> {
-		self.world.point("prepare.insert").await?;
-		self.record = Some(Record {
-			usage: json!(input.usage),
-			digest: digest.into(),
-			peer_node: peer.into(),
-			boundary: input.boundary.clone(),
-			state: "PREPARING".into(),
-			finalization: None,
-			peer_finalized: false,
-		});
-		Ok(())
-	}
-	async fn record(&mut self, _: Uuid) -> Result<Record> {
-		Ok(self.record.clone().unwrap())
-	}
-	async fn commit(self: Box<Self>) -> Result<()> {
-		self.world.point("prepare.commit").await?;
-		self.world.0.lock().unwrap().record = self.record;
-		Ok(())
-	}
-}
 struct Visibility(World);
 #[async_trait]
 impl DispatchVisibility for Visibility {
@@ -492,12 +464,22 @@ impl GenerationDispatchRepository for World {
 	fn node_id(&self) -> &str {
 		"aidash://executor"
 	}
-	async fn begin_preparation(&self) -> Result<Box<dyn DispatchPreparation>> {
+	async fn prepare(&self, input: &Input, peer: &str, digest: &str) -> Result<()> {
 		self.point("prepare.begin").await?;
-		Ok(Box::new(Preparation {
-			world: self.clone(),
-			record: None,
-		}))
+		self.point("prepare.insert").await?;
+		let record = Record {
+			usage: json!(input.usage),
+			digest: digest.into(),
+			peer_node: peer.into(),
+			boundary: input.boundary.clone(),
+			state: "PREPARING".into(),
+			finalization: None,
+			peer_finalized: false,
+		};
+		crate::generation::dispatch::verify_prepared(&record, input, peer, digest)?;
+		self.point("prepare.commit").await?;
+		self.0.lock().unwrap().record = Some(record);
+		Ok(())
 	}
 	async fn record(&self, _: Uuid) -> Result<Option<Record>> {
 		self.point("dispatch.record").await?;
@@ -717,7 +699,7 @@ async fn reservation_failures_preserve_adapter_errors_and_no_charge(
 	world.0.lock().unwrap().failure = Some(failed);
 	assert!(
 		matches!(reserve(&world, "aidash://executor", world.input()).await,
-        Err(Error::External(message)) if message == format!("{failed} failed"))
+        Err(Error::Internal(message)) if message == format!("{failed} failed"))
 	);
 	let state = world.0.lock().unwrap();
 	assert_eq!((state.active, state.charges), (0, 0));
@@ -901,7 +883,7 @@ async fn admission_errors_preserve_the_failure_after_durable_abort(
 ) {
 	world.0.lock().unwrap().failure = Some(failed);
 	assert!(
-		matches!(admit_fixture(&world).await, Err(Error::External(message)) if message == format!("{failed} failed"))
+		matches!(admit_fixture(&world).await, Err(Error::Internal(message)) if message == format!("{failed} failed"))
 	);
 	let state = world.0.lock().unwrap();
 	assert_eq!(state.active, 0);

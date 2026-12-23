@@ -47,24 +47,33 @@ async fn infer_after(
 	let model = fixture_provider(client, serde_json::from_value(config).unwrap()).unwrap();
 	let result = server
 		.respond_after(
-			model.infer(
-				ModelRequest {
-					provider_tools: vec![],
-					instructions: "test".into(),
-					context: json!({}).into(),
-					tools: vec![],
-					max_output_tokens: 512,
-					response_format: None,
-					content_parts: vec![],
-					cache_scope: None,
-					cache_breakpoints: false,
-					routing_run: None,
-					disable_provider_transforms: false,
-					input_format: Default::default(),
-					estimate: Default::default(),
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					model
+						.infer(
+							outside,
+							ModelRequest {
+								provider_tools: vec![],
+								instructions: "test".into(),
+								context: json!({}).into(),
+								tools: vec![],
+								max_output_tokens: None,
+								response_format: None,
+								media_anchors: Default::default(),
+								content_parts: vec![],
+								cache_scope: None,
+								cache_breakpoints: false,
+								tool_choice_none: false,
+								in_history_exposure: false,
+								routing_run: None,
+								input_format: Default::default(),
+							},
+							&aidash_application::ports::NoProgress,
+						)
+						.await
 				},
-				&aidash_application::ports::NoProgress,
-			),
+			)),
 			delay_secs,
 		)
 		.await;
@@ -118,7 +127,7 @@ async fn shorter_provider_timeout_is_enforced(
 	shared_client: reqwest::Client,
 ) {
 	let (response, elapsed) = infer_after(delayed_server.await, Some(30), 60, shared_client).await;
-	assert!(matches!(response, Err(Error::External(_))));
+	assert!(matches!(response, Err(Error::Upstream(_))));
 	assert!(
 		(29..=31).contains(&elapsed.as_secs()),
 		"elapsed: {elapsed:?}"
@@ -132,7 +141,7 @@ async fn omitted_provider_timeout_expires_at_900_seconds(
 	shared_client: reqwest::Client,
 ) {
 	let (response, elapsed) = infer_after(delayed_server.await, None, 1000, shared_client).await;
-	assert!(matches!(response, Err(Error::External(_))));
+	assert!(matches!(response, Err(Error::Upstream(_))));
 	assert!(
 		(899..=901).contains(&elapsed.as_secs()),
 		"elapsed: {elapsed:?}"

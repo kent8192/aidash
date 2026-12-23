@@ -5,6 +5,7 @@
 //! discovery bodies never enter errors or logs; every request uses the
 //! public-address-only client, follows no redirects and is bounded in size.
 use crate::{Error, Result};
+use aidash_application::upstream::Service;
 use aidash_application::{
 	plan_connections::RefreshFailure,
 	ports::oauth::{
@@ -677,7 +678,7 @@ fn invalid(message: &str) -> Error {
 }
 
 fn external(message: &str) -> Error {
-	Error::External(message.into())
+	Error::upstream(Service::OAuth, "call authorization server", message)
 }
 
 fn malformed() -> Error {

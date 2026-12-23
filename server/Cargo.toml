@@ -27,12 +27,19 @@ name = "local-dev-db"
 path = "src/bin/local-dev-db.rs"
 
 [dependencies]
+unicode-normalization = "0.1"
+redis = { version = "1", default-features = false, features = ["tokio-comp"] }
+rcgen = { version = "0.14", features = ["x509-parser"] }
+tokio-rustls = { version = "0.26", features = ["ring"] }
+x509-parser = { version = "0.18", features = ["verify"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
 aes-gcm = "=0.10.3"
 hkdf = "=0.12.4"
 zeroize = "1.9"
 secrecy = { version = "0.10", features = ["serde"] }
-# The server counts tokenized Request Estimates (ADR 0017).
-aidash-domain = { workspace = true, features = ["token-encodings"] }
+aidash-domain.workspace = true
 aidash-application.workspace = true
 aidash-capability.workspace = true
 aidash-harness.workspace = true
@@ -55,6 +62,7 @@ reinhardt = { workspace = true, features = [
   "browsable-api",
   "websockets",
   "cache",
+  "redis-backend",
   "mail",
   "tasks",
   "conf",
@@ -62,6 +70,7 @@ reinhardt = { workspace = true, features = [
   "client-router",
   "api",
   "commands-contract",
+  "graphql",
 ] }
 clap = { version = "4", features = ["derive"] }
 http = "1"
@@ -81,10 +90,12 @@ chrono = { version = "0.4", features = ["serde"] }
 rust_decimal = "1"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 
+async-graphql.workspace = true
 async-trait = "0.1.89"
 async-nats = "0.46"
 async-stream = "0.3"
 base64 = "0.22"
+getrandom = "0.3"
 futures-util = "0.3"
 jsonschema = { version = "0.33", default-features = false }
 jsonwebtoken = { version = "11.1", default-features = false, features = [
@@ -107,8 +118,7 @@ icu_segmenter = { version = "2.3", default-features = false, features = [
 indexmap = "2"
 regex = "1.12"
 libc = "0.2"
-metrics = "0.24"
-metrics-exporter-prometheus = { version = "0.18", default-features = false }
+metrics.workspace = true
 time = "0.3"
 tempfile = "3"
 sqlx = { version = "0.8.6", default-features = false, features = [
@@ -123,19 +133,33 @@ sqlx = { version = "0.8.6", default-features = false, features = [
 ] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+opentelemetry.workspace = true
+opentelemetry_sdk.workspace = true
+opentelemetry-otlp.workspace = true
+opentelemetry-appender-tracing.workspace = true
+tracing-opentelemetry.workspace = true
+metrics-opentelemetry.workspace = true
 
 [build-dependencies]
 cfg_aliases = "0.2"
 
 [dev-dependencies]
+# In-process recorder for unit tests that read counters (#1428).
+metrics-exporter-prometheus = { version = "0.19", default-features = false }
+# Test OTLP receiver for process tests that check metrics (#1428).
+opentelemetry-proto = { version = "0.33", default-features = false, features = [
+  "gen-tonic-messages",
+  "metrics",
+  "trace",
+  "logs",
+] }
+prost = "0.14"
 # Keep the framework browser-fixture feature and locked test dependency versions
 # aligned with the standalone Pages projects in the Enterprise workspace.
-reinhardt-test = { git = "https://github.com/kent8192/reinhardt-web", rev = "b1941d9c2239319ce8cd93c1638b2fcee614fc27", default-features = false, features = [
+reinhardt-test = { git = "https://github.com/kent8192/reinhardt-web", rev = "4660a68ed59bd790103feca71786b834fe0a762e", default-features = false, features = [
   "e2e",
   "msw",
 ] }
-rcgen = "0.14"
-tokio-rustls = { version = "0.26", features = ["ring"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 flate2 = "1"
 # Test-only Provider Credential write port and fake-provider constructors
@@ -158,6 +182,10 @@ capability-runtime-tests = []
 
 # Keep every test target with its owning application. Shared fixture modules are
 # not independent test binaries. Cargo still provides CARGO_BIN_EXE_manage.
+
+[[test]]
+name = "receiving_keys"
+path = "src/apps/identity/tests/receiving_keys.rs"
 
 [[test]]
 name = "agent_plugin_runs"
@@ -246,6 +274,10 @@ path = "src/apps/identity/tests/plan_connections.rs"
 [[test]]
 name = "approval_preferences"
 path = "src/apps/identity/tests/approval_preferences.rs"
+
+[[test]]
+name = "conducted_scenarios"
+path = "src/apps/workspaces/tests/conductor_scenarios_suite.rs"
 
 [[test]]
 name = "endpoints"
@@ -420,18 +452,6 @@ name = "other_node_reads"
 path = "src/apps/identity/tests/other_node_reads.rs"
 
 [[test]]
-name = "peer_graph"
-path = "src/apps/identity/tests/peer_graph.rs"
-
-[[test]]
-name = "peer_graph_nodes"
-path = "src/apps/identity/tests/peer_graph_nodes.rs"
-
-[[test]]
-name = "peer_graph_review"
-path = "src/apps/identity/tests/peer_graph_review.rs"
-
-[[test]]
 name = "scoped_remote_execution"
 path = "src/apps/identity/tests/scoped_remote_execution.rs"
 
@@ -509,6 +529,10 @@ name = "state_statement_count"
 path = "src/apps/identity/tests/state_statement_count.rs"
 
 [[test]]
+name = "thread_statement_count"
+path = "src/apps/identity/tests/thread_statement_count.rs"
+
+[[test]]
 name = "state_light_runs"
 path = "src/apps/identity/tests/state_light_runs.rs"
 
@@ -519,3 +543,7 @@ path = "src/apps/registry/tests/domain_definitions.rs"
 [[test]]
 name = "domain_duties"
 path = "src/apps/workspaces/tests/domain_duties.rs"
+
+[[test]]
+name = "journal_hybrid_cache"
+path = "src/apps/workspaces/tests/journal_hybrid_cache.rs"
