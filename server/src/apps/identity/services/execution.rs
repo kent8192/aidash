@@ -972,10 +972,11 @@ mod image_search_tests {
 }
 
 fn attachment_copy_ids(input: &Value) -> Result<(Uuid, Uuid)> {
+	use aidash_domain::capabilities::faults::PodFault;
 	let attachment_id: Uuid = serde_json::from_value(input["id"].clone())
-		.map_err(|_| Error::Invalid("invalid attachment id".into()))?;
+		.map_err(|_| Error::from(PodFault::AttachmentIdInvalid))?;
 	let key: Uuid = serde_json::from_value(input["idempotency_key"].clone())
-			.map_err(|_| Error::Invalid("Invalid idempotency_key: use a UUID and keep it for retries of this copy. Example format: 2f402ea2-6d6f-487b-a135-6b1fec5398b0.".into()))?;
+		.map_err(|_| Error::from(PodFault::AttachmentCopyKeyNotUuid))?;
 	Ok((attachment_id, key))
 }
 
@@ -991,11 +992,11 @@ mod attachment_copy_arguments {
                                "idempotency_key":"copy-sample","expected_revision":revision});
 			let error = attachment_copy_ids(&input).unwrap_err().to_string();
 			assert!(error.contains("idempotency_key") && error.contains("UUID"));
-			assert!(error.contains("keep it for retries"));
+			assert!(error.contains("across its retries"));
 			assert!(
 				error
 					.split_whitespace()
-					.any(|word| Uuid::parse_str(word.trim_end_matches('.')).is_ok())
+					.any(|word| Uuid::parse_str(word.trim_end_matches(',')).is_ok())
 			);
 		}
 	}
@@ -1659,6 +1660,7 @@ impl WorkerAuthority {
 			workspaces::repositories::scratch,
 		};
 		use aidash_application::{capabilities::pod::files, scratch::copy_would_disclose};
+		use aidash_domain::capabilities::faults::{PodFault, RuntimeGap};
 		use aidash_domain::registry::rules::validate_path;
 
 		let (attachment_id, key) = attachment_copy_ids(&input)?;
@@ -1686,7 +1688,7 @@ impl WorkerAuthority {
 				subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
 				if metadata.phase.is_terminal() || run.control != aidash_domain::RunControl::Active
 				{
-					return Err(Error::Conflict("RUN_NOT_ACTIVE".into()));
+					return Err(PodFault::RunNotActive.into());
 				}
 				let local_input = open_delivered_attachment(access,
 					run.id,
@@ -1715,8 +1717,11 @@ impl WorkerAuthority {
 					placed.as_ref(),
 					pods::space_refused,)
 					.await?
-					.ok_or_else(||
-						Error::Conflict("RUNTIME_UNAVAILABLE: no Execution Pod".into()))?;
+					.ok_or_else(|| {
+						Error::from(PodFault::RuntimeUnavailable {
+							gap: RuntimeGap::NoExecutionPod,
+						})
+					})?;
 				use reinhardt::query::{Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder};
 				let message: Uuid = serde_json::from_value(record["message_id"].clone())?;
 				let exchange = remote_attachment.is_some() || local_input.is_some() || crate::database::native::query(
@@ -1781,14 +1786,17 @@ impl WorkerAuthority {
 					None => {
 						let filename =
 							record["attachment"]["filename"].as_str().ok_or_else(|| {
-								Error::Invalid("attachment filename is required".into())
+								Error::from(PodFault::AttachmentFilenameMissing)
 							})?;
 						validate_path(filename)?;
 						format!("threads/{}/{filename}", run.thread_id)
 					}
 				};
 				if exchange && !path.starts_with(&format!("threads/{}/", run.thread_id)) {
-					return Err(Error::Invalid("Import team files below the receiving Task Layer's Thread directory.".into()));
+					return Err(PodFault::CopyOutsideTaskLayer {
+						directory: format!("threads/{}/", run.thread_id),
+					}
+					.into());
 				}
 				validate_path(&path)?;
 				let digest = crate::registry::digest(&json!([

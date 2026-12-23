@@ -388,6 +388,54 @@ fn words() -> String {
 	FAILS
 )]
 #[case(
+	PodFault::AttachmentIdInvalid,
+	FaultKind::Invalid,
+	"invalid_attachment_id",
+	"invalid attachment id",
+	"id is not an attachment UUID.",
+	FAILS
+)]
+#[case(
+	PodFault::AttachmentCopyKeyNotUuid,
+	FaultKind::Invalid,
+	"invalid_idempotency_key",
+	"Invalid idempotency_key: use a UUID and keep it for retries of this copy. Example format: 2f402ea2-6d6f-487b-a135-6b1fec5398b0.",
+	"idempotency_key is not a UUID. A UUID looks like 2f402ea2-6d6f-487b-a135-6b1fec5398b0, and one key identifies one copy across its retries.",
+	FAILS
+)]
+#[case(
+	PodFault::AttachmentFilenameMissing,
+	FaultKind::Invalid,
+	"attachment_filename_missing",
+	"attachment filename is required",
+	"The attachment has no filename, and the call gives no path.",
+	FAILS
+)]
+#[case(
+	PodFault::CopyOutsideTaskLayer { directory: "threads/t/".into() },
+	FaultKind::Invalid,
+	"copy_outside_task_layer",
+	"Import team files below the receiving Task Layer's Thread directory.",
+	"A team file is copied only below the receiving Task Layer's Thread directory, which is quoted. path is outside it.",
+	FAILS
+)]
+#[case(
+	PodFault::ExpectedDigestInvalid,
+	FaultKind::Invalid,
+	"invalid_expected_digest",
+	"expected_sha256 must be a SHA-256 digest in hexadecimal",
+	"expected_sha256 is not a SHA-256 digest in hexadecimal.",
+	FAILS
+)]
+#[case(
+	PodFault::AttachmentDigestMismatch { actual: "a".into(), expected: "b".into() },
+	FaultKind::Invalid,
+	"attachment_digest_mismatch",
+	"ATTACHMENT_DIGEST_MISMATCH: the attachment is a, not b",
+	"The attachment's SHA-256 digest differs from expected_sha256, so it was not copied.",
+	FAILS
+)]
+#[case(
 	PodFault::TaskPodPlacementChanged,
 	FaultKind::Invalid,
 	"task_pod_placement_changed",

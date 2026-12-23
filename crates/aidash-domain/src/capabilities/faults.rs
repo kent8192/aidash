@@ -331,6 +331,18 @@ pub enum PodFault {
 	},
 	ObjectIntegrity,
 	CopyWouldDisclose,
+	// `attachment_copy`'s own arguments.
+	AttachmentIdInvalid,
+	AttachmentCopyKeyNotUuid,
+	AttachmentFilenameMissing,
+	CopyOutsideTaskLayer {
+		directory: String,
+	},
+	ExpectedDigestInvalid,
+	AttachmentDigestMismatch {
+		actual: String,
+		expected: String,
+	},
 	// The Task Pod and the Scratch Space volume.
 	TaskPodPlacementChanged,
 	TaskPodStopped,
@@ -889,6 +901,60 @@ impl PodFault {
 				),
 				FailsAgain,
 			),
+			Self::AttachmentIdInvalid => Row::new(
+				Invalid,
+				"invalid attachment id",
+				agent_code!("invalid_attachment_id"),
+				statement!("id is not an attachment UUID."),
+				FailsAgain,
+			),
+			Self::AttachmentCopyKeyNotUuid => Row::new(
+				Invalid,
+				"Invalid idempotency_key: use a UUID and keep it for retries of this copy. Example format: 2f402ea2-6d6f-487b-a135-6b1fec5398b0.",
+				agent_code!("invalid_idempotency_key"),
+				statement!(
+					"idempotency_key is not a UUID. A UUID looks like 2f402ea2-6d6f-487b-a135-6b1fec5398b0, and one key identifies one copy across its retries."
+				),
+				FailsAgain,
+			),
+			Self::AttachmentFilenameMissing => Row::new(
+				Invalid,
+				"attachment filename is required",
+				agent_code!("attachment_filename_missing"),
+				statement!("The attachment has no filename, and the call gives no path."),
+				FailsAgain,
+			),
+			Self::CopyOutsideTaskLayer { directory } => Row::new(
+				Invalid,
+				"Import team files below the receiving Task Layer's Thread directory.",
+				agent_code!("copy_outside_task_layer"),
+				statement!(
+					"A team file is copied only below the receiving Task Layer's Thread directory, which is quoted. path is outside it."
+				),
+				FailsAgain,
+			)
+			.quoting(QuoteAuthor::Node, directory),
+			Self::ExpectedDigestInvalid => Row::new(
+				Invalid,
+				"expected_sha256 must be a SHA-256 digest in hexadecimal",
+				agent_code!("invalid_expected_digest"),
+				statement!("expected_sha256 is not a SHA-256 digest in hexadecimal."),
+				FailsAgain,
+			),
+			Self::AttachmentDigestMismatch { actual, expected } => {
+				let words =
+					format!("ATTACHMENT_DIGEST_MISMATCH: the attachment is {actual}, not {expected}");
+				Row::new(
+					Invalid,
+					words.clone(),
+					agent_code!("attachment_digest_mismatch"),
+					statement!(
+						"The attachment's SHA-256 digest differs from expected_sha256, so it was not copied."
+					),
+					FailsAgain,
+				)
+				.quoting(QuoteAuthor::Node, &words)
+			}
 			Self::TaskPodPlacementChanged => Row::new(
 				Invalid,
 				"TASK_POD_PLACEMENT_CHANGED: the Task Pod was replaced while this call was sent, and the call did not run. Send the same call again.",
