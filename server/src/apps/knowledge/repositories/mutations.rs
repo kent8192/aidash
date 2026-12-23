@@ -10,7 +10,7 @@ use crate::apps::{
 	identity::models::AuthorizationThread, workspaces::models::Thread as ThreadRecord,
 };
 use crate::authorization::identity::Actor;
-use crate::{Error, Result as NativeResult, store::Store};
+use crate::{Result as NativeResult, store::Store};
 use aidash_application::{Result, ports::semantic::mutations::*};
 use aidash_domain::semantic::{
 	Source,

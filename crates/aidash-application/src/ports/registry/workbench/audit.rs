@@ -31,17 +31,20 @@ pub trait AuditScope: Send {
 		reference: &EntityRef,
 	) -> Result<Vec<CatalogChange>>;
 }
+/// Work that borrows one [`AuditScope`] and leaves the transaction with its scope.
+pub type AuditScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(&'s mut dyn AuditScope, Within<'s, 'o>) -> BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 #[async_trait]
 pub trait AuditRepository: Send + Sync {
 	fn principal(&self) -> Principal;
 	fn with_scope<'o>(
 		&'o self,
 		outside: &'o mut OutsideTx,
-		work: Box<
-			dyn for<'s> FnOnce(&'s mut dyn AuditScope, Within<'s, 'o>) -> BoxFuture<'s, Result<()>>
-				+ Send
-				+ 'o,
-		>,
+		work: AuditScopeWork<'o>,
 	) -> BoxFuture<'o, Result<()>>;
 	/// This is a separately authorized incident read after the audit transaction has committed.
 	async fn incidents(&self, outside: &mut OutsideTx, reference: &EntityRef) -> Result<Vec<Uuid>>;

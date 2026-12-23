@@ -11,10 +11,7 @@ use aidash_application::ports::generation::{
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::{
 	entities::Task,
-	generation::{
-		policy::Spec,
-		requests::{History, Request, Usage},
-	},
+	generation::requests::{History, Request, Usage},
 	identity::Principal,
 	policy::Resource,
 };

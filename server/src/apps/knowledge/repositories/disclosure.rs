@@ -21,10 +21,7 @@ impl SemanticDisclosureScope for Disclosure<'_, '_> {
 	fn scoped(&self) -> bool {
 		!matches!(
 			self.lease,
-			Lease::WithoutSubject(_)
-				| Lease::BorrowedWithoutSubject(_)
-				| Lease::ProofWithoutSubject(_)
-				| Lease::BorrowedProofWithoutSubject(_)
+			Lease::BorrowedWithoutSubject(_) | Lease::BorrowedProofWithoutSubject(_)
 		)
 	}
 	async fn deployment_administrator_visible(&mut self, thread: Uuid) -> Result<bool> {

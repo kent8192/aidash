@@ -394,7 +394,6 @@ impl Repository for NativeRepository {
 						.filter(OAuthDynamicClient::field_tenant().eq(tenant.as_str()))
 						.filter(OAuthDynamicClient::field_id().eq(id))
 						.delete_query()
-						.map_err(reinhardt::core::exception::Error::from)
 						.map_err(crate::Error::from)?;
 					let (sql, values) = query.build(PostgresQueryBuilder);
 					tx.execute(&sql, convert_values(values))

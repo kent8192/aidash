@@ -2,7 +2,7 @@
 use super::coordination::Coordinator;
 use crate::{
 	Error, Result,
-	ports::transactions::participation::{ParticipantOps, ParticipantRepository, ParticipantScope},
+	ports::transactions::participation::{ParticipantOps, ParticipantRepository},
 };
 use aidash_domain::ForbiddenReason;
 use aidash_domain::transactions::{

@@ -734,13 +734,21 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 	// a new session, and the next cell runs there.
 	let gone = reset["session_id"].as_str().unwrap().to_owned();
 	*lost_session.lock().unwrap() = Some(gone.clone());
-	let reset = tool
-		.invoke(&context, input.clone(), "journal-lost")
+	let reset =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &context, input.clone(), "journal-lost")
+				.await
+		}))
 		.await
 		.unwrap();
 	assert_eq!(reset["error"]["code"], "SESSION_RESET");
 	assert_ne!(reset["session_id"], gone);
-	let resumed = tool.invoke(&context, input, "journal-lost").await.unwrap();
+	let resumed =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &context, input, "journal-lost").await
+		}))
+		.await
+		.unwrap();
 	assert!(
 		resumed["stdout"]
 			.as_str()

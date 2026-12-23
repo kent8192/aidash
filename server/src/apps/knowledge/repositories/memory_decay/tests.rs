@@ -119,7 +119,6 @@ async fn deliveries(store: &Store, id: Uuid) -> Option<i64> {
 }
 
 async fn competing_receipt_request(
-	store: &Store,
 	lease: &mut Lease<'_>,
 	request: &memory::Operation,
 	kind: &str,
@@ -172,8 +171,8 @@ async fn competing_receipt_request(
 async fn concurrent_receipt_writers_respect_the_winning_transaction_and_rollback_losing_effects(
 	#[future] database: DatabaseFixture,
 	bounds: Bounds,
-	#[case] winner_kind: &str,
-	#[case] contender_kind: &str,
+	#[case] winner_kind: &'static str,
+	#[case] contender_kind: &'static str,
 	#[case] commit_winner: bool,
 ) {
 	use reinhardt::query::SimpleExpr;
@@ -333,7 +332,6 @@ async fn concurrent_receipt_writers_respect_the_winning_transaction_and_rollback
 		crate::database::run_owner(crate::database::run_root(async |outside| {
 			Lease::scoped_within(outside, &winner_store, &TEST_FIXTURE, async |winner| {
 				competing_receipt_request(
-					&winner_store,
 					winner,
 					&winner_request,
 					winner_kind,
@@ -376,7 +374,6 @@ async fn concurrent_receipt_writers_respect_the_winning_transaction_and_rollback
 				.unwrap();
 				send.send(pid).unwrap();
 				competing_receipt_request(
-					&contender_store,
 					lease,
 					&contender_request,
 					contender_kind,
@@ -439,7 +436,7 @@ async fn concurrent_receipt_writers_respect_the_winning_transaction_and_rollback
 		.fetch_one(store.pool.in_scope(&TEST_FIXTURE))
 		.await
 		.unwrap();
-	let (unit_after, bank_after) =
+	let (unit_after, bank_after, expected_bank, actual_bank) =
 		crate::database::run_owner(crate::database::run_root(async |outside| {
 			Lease::scoped_within(outside, &store, &TEST_FIXTURE, async |lease| {
 				let unit_after = units::load(lease, losing_id, false).await.unwrap().unwrap();
@@ -447,7 +444,22 @@ async fn concurrent_receipt_writers_respect_the_winning_transaction_and_rollback
 					.scalar_one(&mut **lease.tx())
 					.await
 					.unwrap();
-				Ok((unit_after, bank_after))
+				let expected_bank =
+					repository::bank_id(lease, &requests[usize::from(!commit_winner)].bank, false)
+						.await
+						.unwrap()
+						.unwrap();
+				let actual_bank: Uuid = native::query_scalar(
+					&Query::select()
+						.column(Alias::new("bank_id"))
+						.from(Alias::new("memory_receipts"))
+						.and_where(Expr::col("operation_id").eq(Expr::value(operation_id)))
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_one(&mut **lease.tx())
+				.await
+				.unwrap();
+				Ok((unit_after, bank_after, expected_bank, actual_bank))
 			})
 			.await
 			.unwrap()
@@ -486,26 +498,7 @@ async fn concurrent_receipt_writers_respect_the_winning_transaction_and_rollback
 			assert_eq!(bank_after, bank_before + 1);
 		}
 	}
-	let expected_bank = repository::bank_id(
-		&mut lease,
-		&requests[usize::from(!commit_winner)].bank,
-		false,
-	)
-	.await
-	.unwrap()
-	.unwrap();
-	let actual_bank: Uuid = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("bank_id"))
-			.from(Alias::new("memory_receipts"))
-			.and_where(Expr::col("operation_id").eq(Expr::value(operation_id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_one(&mut **lease.tx())
-	.await
-	.unwrap();
 	assert_eq!(actual_bank, expected_bank);
-	lease.finish(Ok(())).await.unwrap();
 }
 
 #[rstest]

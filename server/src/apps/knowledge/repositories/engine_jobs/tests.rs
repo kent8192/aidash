@@ -1,4 +1,7 @@
-use super::{CHANGED_DURING_CALL, ERROR_DETAIL_BYTES, error_detail, settle_while_claimed, settled};
+use super::{
+	CHANGED_DURING_CALL, DUTY_AUTHORITY_UNAVAILABLE, ERROR_DETAIL_BYTES, error_detail,
+	settle_while_claimed, settled,
+};
 use crate::apps::execution::test_database::{DatabaseFixture, database};
 use crate::{Error, semantic::remote::Failure};
 use rstest::rstest;
@@ -37,7 +40,7 @@ fn a_live_model_attempt_waits_without_consuming_a_job_attempt(
 	crate::semantic::repositories::candidates::QUEUE_FULL,
 	crate::semantic::repositories::candidates::QUEUE_FULL
 )]
-#[case::duty_authority(super::DUTY_AUTHORITY_UNAVAILABLE, super::DUTY_AUTHORITY_UNAVAILABLE)]
+#[case::duty_authority(DUTY_AUTHORITY_UNAVAILABLE, DUTY_AUTHORITY_UNAVAILABLE)]
 fn a_conflict_after_the_model_call_is_a_change_during_it(#[case] met: &str, #[case] kept: &str) {
 	let error = super::changed_during_call(uuid::Uuid::nil(), Error::Conflict(met.into()));
 	assert!(matches!(error, Error::Conflict(message) if message == kept));

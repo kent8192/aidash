@@ -29,18 +29,18 @@ pub trait AdmissionScope: ExecutionScope {
 		conversation: Value,
 	) -> Result<TestSession>;
 }
+/// Work that borrows one [`AdmissionScope`] and leaves the transaction with its scope.
+pub type AdmissionScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(&'s mut dyn AdmissionScope, Within<'s, 'o>) -> BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 pub trait AdmissionRepository: ExecutionRepository + SandboxRepository {
 	fn with_admission<'o>(
 		&'o self,
 		outside: &'o mut OutsideTx,
-		work: Box<
-			dyn for<'s> FnOnce(
-					&'s mut dyn AdmissionScope,
-					Within<'s, 'o>,
-				) -> BoxFuture<'s, Result<()>>
-				+ Send
-				+ 'o,
-		>,
+		work: AdmissionScopeWork<'o>,
 	) -> BoxFuture<'o, Result<()>>;
 }
 

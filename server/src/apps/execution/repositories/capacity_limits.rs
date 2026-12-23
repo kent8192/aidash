@@ -112,10 +112,7 @@ fn require_administrator(actor: &Actor) -> Result<()> {
 }
 
 async fn set_in(
-	mut checked: crate::apps::identity::oidc::CheckedDeploymentAdministrator<
-		'_,
-		crate::database::native::Transaction,
-	>,
+	mut checked: crate::apps::identity::oidc::CheckedDeploymentAdministrator<'_>,
 	key: &str,
 	limits: &CapacityLimits,
 	expected_revision: i64,
@@ -172,10 +169,7 @@ async fn set_in(
 }
 
 async fn remove_in(
-	mut checked: crate::apps::identity::oidc::CheckedDeploymentAdministrator<
-		'_,
-		crate::database::native::Transaction,
-	>,
+	mut checked: crate::apps::identity::oidc::CheckedDeploymentAdministrator<'_>,
 	tenant: &str,
 ) -> Result<()> {
 	let tx = checked.executor();
@@ -260,7 +254,7 @@ pub(crate) async fn set(
 		}
 		None => DEPLOYMENT_ROW,
 	};
-	let scope = TenancyScope::Deployment(DeploymentScopeReason::DeploymentAdministration)?;
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::DeploymentAdministration);
 	let model = store
 		.pool
 		.scoped_with(outside, &scope, async |tx| {

@@ -106,6 +106,7 @@ impl Attempts {
 }
 
 /// What inheriting a Layer's checkpoint gave placement.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum Inherited {
 	/// A ready tree: the merged work and the complete restore layout, and the
 	/// Space Base both were captured over when the copy recorded it.
@@ -567,6 +568,7 @@ async fn release(prepared: Prepared) {
 
 /// What a read of a Stowed Layer's selected checkpoint finds (ADR 0255 §2c,
 /// consumer 6).
+#[allow(clippy::large_enum_variant)]
 pub(super) enum Stowed {
 	Ready(ReadyTree),
 	/// The tree is not built yet: the read asks for it and is retried.

@@ -39,19 +39,19 @@ pub trait IncidentScope: Send {
 	async fn events(&mut self, id: Uuid, limit: usize) -> Result<Vec<IncidentEvent>>;
 	async fn evidence_days(&mut self, tenant: &str) -> Result<i32>;
 }
+/// Work that borrows one [`IncidentScope`] and leaves the transaction with its scope.
+pub type IncidentScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(&'s mut dyn IncidentScope, Within<'s, 'o>) -> BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 pub trait IncidentRepository: Send + Sync {
 	fn principal(&self) -> Principal;
 	fn with_scope<'o>(
 		&'o self,
 		outside: &'o mut OutsideTx,
-		work: Box<
-			dyn for<'s> FnOnce(
-					&'s mut dyn IncidentScope,
-					Within<'s, 'o>,
-				) -> BoxFuture<'s, Result<()>>
-				+ Send
-				+ 'o,
-		>,
+		work: IncidentScopeWork<'o>,
 	) -> BoxFuture<'o, Result<()>>;
 }
 #[async_trait]
@@ -60,18 +60,21 @@ pub trait IncidentRetentionScope: Send {
 	async fn expired(&mut self) -> Result<Vec<Incident>>;
 	async fn discard(&mut self, id: Uuid, evidence: Value) -> Result<()>;
 }
+/// Work that borrows one [`IncidentRetentionScope`] and leaves the transaction with its scope.
+pub type IncidentRetentionScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(
+			&'s mut dyn IncidentRetentionScope,
+			Within<'s, 'o>,
+		) -> BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 pub trait IncidentRetentionRepository: Send + Sync {
 	fn with_scope<'o>(
 		&'o self,
 		outside: &'o mut OutsideTx,
-		work: Box<
-			dyn for<'s> FnOnce(
-					&'s mut dyn IncidentRetentionScope,
-					Within<'s, 'o>,
-				) -> BoxFuture<'s, Result<()>>
-				+ Send
-				+ 'o,
-		>,
+		work: IncidentRetentionScopeWork<'o>,
 	) -> BoxFuture<'o, Result<()>>;
 }
 

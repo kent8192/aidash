@@ -516,7 +516,7 @@ async fn finish(
 		return Ok(());
 	}
 	ledger.revision += 1;
-	mirror(store, tx, before, &ledger.ledger, ledger.revision, held).await?;
+	mirror(tx, before, &ledger.ledger, ledger.revision, held).await?;
 	if !ConductorRequestLedgerRow::save(tx, &ledger.ledger, ledger.revision).await? {
 		return Err(Error::Conflict("The Card is gone.".into()));
 	}
@@ -883,7 +883,6 @@ pub(crate) fn reply_notice(request: &ConductorRequest) -> String {
 /// Mirror every changed stage into the Subnode Journal that routed the
 /// request, so `finished()`, Run ends and item settlement read it there.
 async fn mirror(
-	store: &Store,
 	tx: &mut dyn TransactionExecutor,
 	before: &ConductorRequestLedger,
 	after: &ConductorRequestLedger,
@@ -911,7 +910,7 @@ async fn mirror(
 	let mut by_stream: BTreeMap<Uuid, Vec<(ConductorRequestId, RequestStage)>> = BTreeMap::new();
 	for (subnode, stages) in by_subnode {
 		match held.as_mut().filter(|held| held.subnode == subnode) {
-			Some(held) => stage_in(store, tx, held.team, &stages, revision).await?,
+			Some(held) => stage_in(tx, held.team, &stages, revision).await?,
 			None => {
 				if let Some(stream) = team_card(tx, subnode).await? {
 					by_stream.entry(stream).or_default().extend(stages);
@@ -928,7 +927,7 @@ async fn mirror(
 		let Some(mut team) = super::journal::read(tx, stream).await? else {
 			continue;
 		};
-		stage_in(store, tx, &mut team, &stages, revision).await?;
+		stage_in(tx, &mut team, &stages, revision).await?;
 	}
 	Ok(())
 }
@@ -937,7 +936,6 @@ async fn mirror(
 /// transition: a reply owed again after a second Run ended unread is a new
 /// transition, not a replay of the first one.
 async fn stage_in(
-	store: &Store,
 	tx: &mut dyn TransactionExecutor,
 	team: &mut Saved,
 	stages: &[(ConductorRequestId, RequestStage)],
@@ -1330,7 +1328,7 @@ async fn evaluate(
 	conductor: Uuid,
 	wait: Option<AbandoningWait>,
 	tasks: &[Uuid],
-) -> Result<std::result::Result<(), ConductorWaitDenial>> {
+) -> Result<std::result::Result<(), Box<ConductorWaitDenial>>> {
 	let (graph, awaits) = wait_graph(store, tx, ledger.card(), conductor, tasks).await?;
 	let snapshot = CardWaitSnapshot::new(ledger, graph);
 	let intent = match wait {
@@ -1407,7 +1405,7 @@ pub(crate) async fn conductor_wait(
 	saves: bool,
 	wait: Option<AbandoningWait>,
 	tasks: &[Uuid],
-) -> Result<Option<(ConductorWaitDenial, Value)>> {
+) -> Result<Option<(Box<ConductorWaitDenial>, Value)>> {
 	let Some(ledger) = wait_ledger(store, tx, conductor, saves).await? else {
 		return Ok(None);
 	};
@@ -1447,7 +1445,7 @@ pub(crate) async fn decide_wait(
 	conductor: &Run,
 	wait: Option<AbandoningWait>,
 	tasks: &[Uuid],
-) -> Result<Option<(ConductorWaitDenial, Value)>> {
+) -> Result<Option<(Box<ConductorWaitDenial>, Value)>> {
 	let current = hold_readers(tx, &ledger.ledger).await?;
 	let tasks = match (wait, tasks.is_empty()) {
 		(Some(_), true) => unfinished_children(tx, conductor.task_id).await?,

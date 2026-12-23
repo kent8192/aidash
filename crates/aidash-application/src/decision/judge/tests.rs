@@ -42,6 +42,12 @@ struct Saved {
 	/// The Route of every dispatched request.
 	dispatched: Vec<usize>,
 }
+type BatchHook = std::sync::Arc<
+	dyn Fn(&[String]) -> Option<std::result::Result<BTreeMap<String, Probability>, DispatchError>>
+		+ Send
+		+ Sync,
+>;
+
 struct Fixture {
 	mode: Mode,
 	routes: Vec<DeciderRoute>,
@@ -62,15 +68,7 @@ struct Fixture {
 	/// Optional expected Visibility Epoch passed in `Judgement`.
 	expected_visibility_epoch: Option<crate::task_group::ExpectedVisibilityEpoch>,
 	/// Optional per-batch callback keyed by batch question IDs.
-	batch_hook: Option<
-		std::sync::Arc<
-			dyn Fn(
-					&[String],
-				) -> Option<std::result::Result<BTreeMap<String, Probability>, DispatchError>>
-				+ Send
-				+ Sync,
-		>,
-	>,
+	batch_hook: Option<BatchHook>,
 	saved: Mutex<Saved>,
 }
 impl Fixture {

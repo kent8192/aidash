@@ -1601,12 +1601,13 @@ fn task_and_queue_classifiers_preserve_retried_success_and_logical_failures() {
 			reason: reason("Missing prerequisite"),
 		},
 	};
+	let impossible_attempt = AttemptId::new();
 	let impossible_outcome = SettlementOutcome::RunAttempt {
 		task_id: Uuid::new_v4(),
 		run_id: Uuid::new_v4(),
-		attempt_id: AttemptId::new(),
+		attempt_id: impossible_attempt,
 		disposition: RunDisposition::GoalImpossible {
-			verdict_ref: verdict_for(AttemptId::new()),
+			verdict_ref: verdict_for(impossible_attempt),
 		},
 	};
 	let cancelled_outcome = SettlementOutcome::RunAttempt {

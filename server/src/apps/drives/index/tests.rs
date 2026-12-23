@@ -303,9 +303,9 @@ impl Fixture {
 		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 			async |outside| {
 				with_request_lock(outside, &self.store, request, async |tx| {
-					let settings = embedding_settings::read(tx, TENANT).await?;
+					let settings = embedding_settings::read(tx.as_mut(), TENANT).await?;
 					let plan = staging::claim(
-						tx,
+						tx.as_mut(),
 						TENANT,
 						IndexWork::Personal(request),
 						TARGET.into(),

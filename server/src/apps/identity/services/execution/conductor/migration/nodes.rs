@@ -632,6 +632,7 @@ pub(crate) async fn handle_prepare(
 				)
 				.await
 			})
+			.await
 		},
 	))
 	.await
@@ -757,6 +758,7 @@ pub(crate) async fn handle_apply_decision(
 				)
 				.await
 			})
+			.await
 		},
 	))
 	.await
@@ -1455,6 +1457,7 @@ async fn coordinate_for_topology_inner(
 
 /// Execute the idempotent two-phase coordinator state machine for a prepared
 /// `CoordinationStart`. Holds no database transaction across Federation calls.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn coordinate_migration(
 	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,

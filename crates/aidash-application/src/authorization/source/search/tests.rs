@@ -382,6 +382,7 @@ struct JournalLease {
 	trace: Trace,
 	record: Arc<Mutex<JournalRecord>>,
 }
+#[async_trait]
 impl JournalRepository for Journal {
 	fn with_scope<'o>(
 		&'o self,
@@ -1160,17 +1161,18 @@ async fn empty_candidates_complete_one_attempt_without_provider_effects_and_reac
 			"binding",
 			"worker",
 			"receiver",
-			"journal",
 			// Read before the candidates and recorded with the receipt: a corpus
 			// change in between leaves an older digest, so reuse fails closed.
 			"corpus",
 			"candidates",
+			// The Read lease ends before the first journal write (ADR 0234).
+			"finish_ok",
+			"drop_lease",
+			"journal",
 			"journal",
 			"claim",
 			"journal",
 			"complete",
-			"finish_ok",
-			"drop_lease",
 			"description",
 			"finish_ok",
 			"drop_lease"
@@ -1245,8 +1247,8 @@ async fn queued_revocation_is_observed_after_release_before_cached_or_new_receip
 	assert_eq!(repo.authority.lock().unwrap().active, 0);
 	let trace = repo.trace.lock().unwrap();
 	assert_eq!(
-		&trace[trace.len() - 3..],
-		["finish_ok", "drop_lease", "description"]
+		&trace[trace.len() - 2..],
+		[if cached { "journal" } else { "complete" }, "description"]
 	);
 }
 #[rstest]

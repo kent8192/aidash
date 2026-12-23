@@ -695,9 +695,9 @@ impl SettlementRepositoryPort for SettlementRepository {
 			.ok_or(aidash_application::Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::PolicyDenied,
 			))?;
-		let mut tx = self.store.pool.begin(scope).await.map_err(Error::from)?;
+		let mut tx = self.store.pool.begin(scope).await?;
 		let record = terminal::apply_in(tx.as_mut(), tenant.as_str(), transition, fence).await?;
-		tx.commit().await.map_err(Error::from)?;
+		tx.commit().await?;
 		Ok(record)
 	}
 
@@ -711,9 +711,9 @@ impl SettlementRepositoryPort for SettlementRepository {
 			.ok_or(aidash_application::Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::PolicyDenied,
 			))?;
-		let mut tx = self.store.pool.begin(scope).await.map_err(Error::from)?;
+		let mut tx = self.store.pool.begin(scope).await?;
 		let record = by_id_in(tx.as_mut(), tenant.as_str(), id).await?;
-		tx.commit().await.map_err(Error::from)?;
+		tx.commit().await?;
 		Ok(record)
 	}
 
@@ -722,9 +722,9 @@ impl SettlementRepositoryPort for SettlementRepository {
 		scope: &TenancyScope,
 		task_id: Uuid,
 	) -> aidash_application::Result<Option<SettlementRecord>> {
-		let mut tx = self.store.pool.begin(scope).await.map_err(Error::from)?;
+		let mut tx = self.store.pool.begin(scope).await?;
 		let record = latest_for_task_in(tx.as_mut(), task_id).await?;
-		tx.commit().await.map_err(Error::from)?;
+		tx.commit().await?;
 		Ok(record)
 	}
 
@@ -733,9 +733,9 @@ impl SettlementRepositoryPort for SettlementRepository {
 		scope: &TenancyScope,
 		run_id: Uuid,
 	) -> aidash_application::Result<Option<SettlementRecord>> {
-		let mut tx = self.store.pool.begin(scope).await.map_err(Error::from)?;
+		let mut tx = self.store.pool.begin(scope).await?;
 		let record = latest_for_run_in(tx.as_mut(), run_id).await?;
-		tx.commit().await.map_err(Error::from)?;
+		tx.commit().await?;
 		Ok(record)
 	}
 
@@ -744,9 +744,9 @@ impl SettlementRepositoryPort for SettlementRepository {
 		scope: &TenancyScope,
 		settlement_id: SettlementId,
 	) -> aidash_application::Result<Vec<ExternalEffectAcknowledgement>> {
-		let mut tx = self.store.pool.begin(scope).await.map_err(Error::from)?;
+		let mut tx = self.store.pool.begin(scope).await?;
 		let acks = acknowledgements_for_in(tx.as_mut(), settlement_id).await?;
-		tx.commit().await.map_err(Error::from)?;
+		tx.commit().await?;
 		Ok(acks)
 	}
 
@@ -761,10 +761,10 @@ impl SettlementRepositoryPort for SettlementRepository {
 			.ok_or(aidash_application::Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::PolicyDenied,
 			))?;
-		let mut tx = self.store.pool.begin(scope).await.map_err(Error::from)?;
+		let mut tx = self.store.pool.begin(scope).await?;
 		let ack =
 			acknowledge_in(tx.as_mut(), tenant.as_str(), settlement_id, acknowledgement).await?;
-		tx.commit().await.map_err(Error::from)?;
+		tx.commit().await?;
 		Ok(ack)
 	}
 }

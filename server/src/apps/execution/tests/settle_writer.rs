@@ -1,6 +1,8 @@
 //! #1847, ADR 0222: the Card Writer settles a Settle Request that a previous
 //! process left behind, and gives up on one that keeps failing.
 use super::Store;
+// The execution store tests load the same fixtures privately.
+#[allow(clippy::duplicate_mod)]
 #[path = "run_fixtures.rs"]
 mod run_fixtures;
 use crate::apps::execution::models::{Run as Record, SettleRequest};

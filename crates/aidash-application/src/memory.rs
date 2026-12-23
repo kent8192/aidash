@@ -1183,18 +1183,15 @@ impl Engine<'_> {
 		let provider = self.provider.clone();
 		let bank_owned = bank.clone();
 
-		enum RecallRead {
-			Empty,
-			Ready {
-				authority_revision: String,
-				units: Vec<Unit>,
-				allowed: BTreeSet<Uuid>,
-				graph_edges: Vec<graph::Edge>,
-				keyword: Vec<Uuid>,
-				retention: BTreeMap<Uuid, f64>,
-				prepared_semantic: Option<PreparedSemantic>,
-				prepared_thread: Option<PreparedSemantic>,
-			},
+		struct RecallRead {
+			authority_revision: String,
+			units: Vec<Unit>,
+			allowed: BTreeSet<Uuid>,
+			graph_edges: Vec<graph::Edge>,
+			keyword: Vec<Uuid>,
+			retention: BTreeMap<Uuid, f64>,
+			prepared_semantic: Option<PreparedSemantic>,
+			prepared_thread: Option<PreparedSemantic>,
 		}
 
 		let read = phases
@@ -1236,7 +1233,7 @@ impl Engine<'_> {
 						scope
 							.deliver(&bank, &snapshot.authority_revision, &[])
 							.await?;
-						return Ok(RecallRead::Empty);
+						return Ok(None);
 					}
 					let ids: Vec<_> = allowed.iter().copied().collect();
 					let prepared_semantic = if let Some(role) = &embedding_role {
@@ -1267,7 +1264,7 @@ impl Engine<'_> {
 					} else {
 						BTreeMap::new()
 					};
-					Ok(RecallRead::Ready {
+					Ok(Some(RecallRead {
 						authority_revision: snapshot.authority_revision,
 						units,
 						allowed,
@@ -1276,11 +1273,11 @@ impl Engine<'_> {
 						retention,
 						prepared_semantic,
 						prepared_thread,
-					})
+					}))
 				})
 			})
 			.await?;
-		let RecallRead::Ready {
+		let Some(RecallRead {
 			authority_revision,
 			units,
 			allowed,
@@ -1289,7 +1286,7 @@ impl Engine<'_> {
 			retention,
 			prepared_semantic,
 			prepared_thread,
-		} = read
+		}) = read
 		else {
 			return Ok(Recall::Empty);
 		};

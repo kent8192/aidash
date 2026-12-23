@@ -951,7 +951,6 @@ async fn inspecting_another_task_cannot_restart_its_pod() {
 				async |outside| {
 					call.execute(outside, &run, &Claims(scope.cache_entry.clone()))
 						.await
-						.and_then(|done| Ok(done))
 				},
 			))
 			.await

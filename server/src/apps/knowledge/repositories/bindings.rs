@@ -292,13 +292,11 @@ pub(crate) async fn admit(
 	.fetch_optional(&mut **lease.tx())
 	.await?
 	.is_some();
-	if existing_binding {
-		if let Some(binding) = load(lease.tx(), run).await? {
-			if binding.provider != provider {
-				return Err(Error::Conflict("Run memory provider changed".into()));
-			}
-			return Ok(Some(binding));
+	if existing_binding && let Some(binding) = load(lease.tx(), run).await? {
+		if binding.provider != provider {
+			return Err(Error::Conflict("Run memory provider changed".into()));
 		}
+		return Ok(Some(binding));
 	}
 	crate::semantic::native_memory::policy(lease, &tenant, &provider).await?;
 	let assigned_hint = native::query(

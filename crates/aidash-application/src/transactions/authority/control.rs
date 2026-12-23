@@ -99,7 +99,12 @@ pub async fn submit(
 	// The same manifest always gets the same seed, so a resubmission after a
 	// crash seals it as the preflights already sent did.
 	let seed = repository.seed(manifest)?;
-	let slot = Arc::new(Mutex::new(None::<Status>));
+	enum Submitted {
+		/// An earlier submission stored it: nothing new to run.
+		Replayed(Status),
+		Stored(Status),
+	}
+	let slot = Arc::new(Mutex::new(None::<Submitted>));
 	let slot_for_work = Arc::clone(&slot);
 	let repo_for_work = Arc::clone(&repository);
 	let manifest_for_work = manifest.clone();
@@ -128,7 +133,8 @@ pub async fn submit(
 									"transaction manifest is immutable".into(),
 								));
 							}
-							*slot_for_work.lock().expect("submission status slot") = Some(existing);
+							*slot_for_work.lock().expect("submission status slot") =
+								Some(Submitted::Replayed(existing));
 							return Ok(());
 						}
 						Err(Error::NotFound(_)) => {}
@@ -184,17 +190,22 @@ pub async fn submit(
 					repo_for_work
 						.fault(manifest_for_work.id, "coordinator.submit.before")
 						.await?;
-					*slot_for_work.lock().expect("submission status slot") = Some(stored);
+					*slot_for_work.lock().expect("submission status slot") =
+						Some(Submitted::Stored(stored));
 					Ok(())
 				})
 			}),
 		)
 		.await?;
-	let stored = slot
+	let submitted = slot
 		.lock()
 		.expect("submission status slot")
 		.take()
 		.ok_or_else(|| Error::Internal("authority scope lost its submission".into()))?;
+	let stored = match submitted {
+		Submitted::Replayed(existing) => return Ok(existing),
+		Submitted::Stored(stored) => stored,
+	};
 	repository
 		.fault(manifest.id, "coordinator.submit.after")
 		.await?;

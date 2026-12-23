@@ -221,6 +221,7 @@ impl Executor<'_> {
 			.await
 	}
 
+	#[allow(clippy::too_many_arguments)]
 	pub(super) async fn connection_answer(
 		&self,
 		outside: &mut aidash_application::OutsideTx,

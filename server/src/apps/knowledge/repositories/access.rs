@@ -24,10 +24,8 @@ pub(crate) const WITHOUT_SUBJECT: &str = "without_subject";
 
 pub(crate) enum Lease<'a> {
 	/// A transaction that no Subject's authority limits, for Aidash's own work.
-	WithoutSubject(crate::database::native::Transaction),
 	BorrowedWithoutSubject(&'a mut crate::database::native::Transaction),
 	/// Recovery revalidation retains this mode through credentialless lineage.
-	ProofWithoutSubject(crate::database::native::Transaction),
 	BorrowedProofWithoutSubject(&'a mut crate::database::native::Transaction),
 	Scoped(Box<Access>),
 	Inherited(&'a mut Access),
@@ -105,22 +103,6 @@ impl Lease<'_> {
 			})
 			.await
 	}
-	/// [`Self::scoped_within`] with a boxed `Send` future.
-	pub(crate) fn scoped_boxed_within<'o, T: Send + 'o>(
-		outside: &'o mut OutsideTx,
-		store: &'o Store,
-		scope: &TenancyScope,
-		work: impl for<'l, 'a> FnOnce(&'l mut Lease<'a>, Within<'a, 'o>) -> BoxFuture<'l, Result<T>>
-		+ Send
-		+ 'o,
-	) -> BoxFuture<'o, Result<T>> {
-		store.pool.scoped_boxed(outside, scope, move |tx, _within| {
-			Box::pin(async move {
-				let mut lease = Lease::BorrowedWithoutSubject(tx);
-				work(&mut lease, PhantomData).await
-			})
-		})
-	}
 	/// Run system work that reaches every Tenant's knowledge for `reason`.
 	pub(crate) async fn scoped_deployment<T>(
 		outside: &mut OutsideTx,
@@ -129,17 +111,6 @@ impl Lease<'_> {
 		work: impl for<'l, 'a> AsyncFnOnce(&'l mut Lease<'a>) -> Result<T>,
 	) -> Result<T> {
 		Self::scoped_within(outside, store, &TenancyScope::Deployment(reason), work).await
-	}
-	/// [`Self::scoped_deployment`] with a boxed `Send` future.
-	pub(crate) fn scoped_boxed_deployment<'o, T: Send + 'o>(
-		outside: &'o mut OutsideTx,
-		store: &'o Store,
-		reason: DeploymentScopeReason,
-		work: impl for<'l, 'a> FnOnce(&'l mut Lease<'a>, Within<'a, 'o>) -> BoxFuture<'l, Result<T>>
-		+ Send
-		+ 'o,
-	) -> BoxFuture<'o, Result<T>> {
-		Self::scoped_boxed_within(outside, store, &TenancyScope::Deployment(reason), work)
 	}
 	/// Run `work` under the authority saved with work on `thread`.
 	pub(crate) async fn scoped_restore<T>(
@@ -318,7 +289,6 @@ impl Lease<'_> {
 	}
 	pub(crate) fn tx(&mut self) -> &mut crate::database::native::Transaction {
 		match self {
-			Self::WithoutSubject(tx) | Self::ProofWithoutSubject(tx) => tx,
 			Self::BorrowedWithoutSubject(tx) | Self::BorrowedProofWithoutSubject(tx) => tx,
 			Self::Scoped(a) => &mut a.tx,
 			Self::Inherited(a) => &mut a.tx,
@@ -326,10 +296,7 @@ impl Lease<'_> {
 	}
 	pub(crate) fn access(&mut self) -> Option<&mut Access> {
 		match self {
-			Self::WithoutSubject(_)
-			| Self::BorrowedWithoutSubject(_)
-			| Self::ProofWithoutSubject(_)
-			| Self::BorrowedProofWithoutSubject(_) => None,
+			Self::BorrowedWithoutSubject(_) | Self::BorrowedProofWithoutSubject(_) => None,
 			Self::Scoped(a) => Some(a),
 			Self::Inherited(a) => Some(a),
 		}
@@ -396,8 +363,8 @@ impl Lease<'_> {
 	}
 	pub(crate) fn proof(&self) -> bool {
 		match self {
-			Self::ProofWithoutSubject(_) | Self::BorrowedProofWithoutSubject(_) => true,
-			Self::WithoutSubject(_) | Self::BorrowedWithoutSubject(_) => false,
+			Self::BorrowedProofWithoutSubject(_) => true,
+			Self::BorrowedWithoutSubject(_) => false,
 			Self::Scoped(access) => !access.audit,
 			Self::Inherited(access) => !access.audit,
 		}
@@ -426,14 +393,6 @@ impl Lease<'_> {
 	}
 	pub(crate) async fn finish<T>(self, result: Result<T>) -> Result<T> {
 		match self {
-			Self::WithoutSubject(tx) | Self::ProofWithoutSubject(tx) => {
-				if result.is_ok() {
-					tx.commit().await?;
-				} else {
-					tx.rollback().await?;
-				}
-				result
-			}
 			Self::Scoped(a) => a.finish(result).await,
 			Self::Inherited(_)
 			| Self::BorrowedWithoutSubject(_)

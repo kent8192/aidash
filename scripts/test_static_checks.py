@@ -788,6 +788,19 @@ class RunnerOutsideLocksTests(unittest.TestCase):
         )
         self.assertEqual(static_checks.check_runner_outside_locks(tree.root), [])
 
+    def test_a_judge_evidence_snapshot_is_data_and_a_layer_snapshot_is_not(self):
+        for kind, expected in (("evidence::Snapshot", 0), ("snapshot::Snapshot", 1), ("Snapshot", 1)):
+            with self.subTest(kind=kind):
+                tree = Tree()
+                self.addCleanup(tree.cleanup)
+                tree.write(
+                    "server/src/apps/identity/services/execution/conductor/work_queues/judge.rs",
+                    f"fn payload(snapshot: &{kind}) {{ let _: Option<&RunnerHttp> = None; }}\n"
+                    "async fn record(tx: &mut dyn TransactionExecutor) { payload(x); }\n",
+                )
+                errors = static_checks.check_runner_outside_locks(tree.root, known_exceptions=frozenset())
+                self.assertEqual(len(errors), expected, errors)
+
     def test_rejects_runner_methods_on_reconciliation_ports(self):
         tree = Tree()
         self.addCleanup(tree.cleanup)
@@ -1904,6 +1917,7 @@ class ConductorJournalTests(unittest.TestCase):
                 """
             ),
         )
+        tree.write(f"{self.BASE}/work_queues/judge/tests/recovery.rs", "fn lose() { exec.judge_generation += 1; }\n")
         self.assertEqual(static_checks.check_conductor_queue_writes(tree.root), [])
 
         for snippet in (
@@ -2452,7 +2466,7 @@ class OutsideTxRootsTests(unittest.TestCase):
         tree.write(
             "crates/aidash-application/src/task_group.rs",
             "use crate::OutsideTx;\n"
-            "async fn run_child_body<T>(check: fn(&'static str), work: T) {\n"
+            "fn lend_root<T>(check: fn(&'static str), work: T) {\n"
             "    OutsideTx::with_root(check, work).await\n"
             "}\n",
         )

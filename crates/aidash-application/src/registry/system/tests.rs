@@ -123,9 +123,11 @@ fn historical_conductor_declarations_keep_their_bytes() {
 	}
 }
 
-/// Every declaration served before Conductor Requests (ADR 0240, 7f1d1f8538)
-/// keeps its exact bytes: Agents pinned to Conductor 0.1.3 to 0.1.16 and
-/// their tool versions never see the new fields.
+/// Conductor Requests (ADR 0240, 7f1d1f8538) changed no declaration served
+/// before them: Agents pinned to Conductor 0.1.3 to 0.1.16 and their tool
+/// versions never see the new fields. Another feature may change a declaration
+/// on purpose, because the running build owns them (ADR 0202); it then updates
+/// the digest here.
 #[test]
 fn declarations_before_conductor_requests_keep_their_bytes() {
 	use sha2::{Digest, Sha256};
@@ -145,8 +147,22 @@ fn declarations_before_conductor_requests_keep_their_bytes() {
 		"legacy/declarations_before_conductor_requests_digests.json"
 	))
 	.unwrap();
-	for (reference, digest) in &expected {
-		assert_eq!(actual.get(reference), Some(digest), "{reference}");
+	let changed: Vec<_> = expected
+		.iter()
+		.filter(|(reference, digest)| actual.get(*reference) != Some(*digest))
+		.map(|(reference, _)| reference)
+		.collect();
+	assert!(changed.is_empty(), "{changed:?}");
+	for entry in pinned_declarations(&validation, NODE).unwrap() {
+		let reference = format!("{}@{}", entry.id, entry.version);
+		if expected.contains_key(&reference) {
+			for field in ["resolves", "dispositions", "uncertain_call"] {
+				assert!(
+					entry.schema["properties"].get(field).is_none(),
+					"{reference}: {field}"
+				);
+			}
+		}
 	}
 	// The new versions exist beside them.
 	for reference in [
@@ -968,53 +984,66 @@ async fn the_seeded_conductor_fits_its_eager_schemas_in_a_128k_model() {
 	for entry in aidash_domain::registry::bindings::memory_defaults::definitions().unwrap() {
 		writer.insert_definition(&entry).await.unwrap();
 	}
-	let model = crate::test_support::entry(
-		"fixture-model",
-		"model",
-		json!({
-			"provider": "openai_compatible",
-			"model_id": "fixture",
-			"endpoint": "https://fixture.invalid/v1",
-			"context_window": 128_000,
-			"provider_max_output_tokens": 4096,
-			"modalities": ["text"],
-			"cost": {}
-		}),
-	);
-	writer.insert_definition(&model).await.unwrap();
-	let agent = writer
-		.definition(conductor::ID, conductor::VERSION)
+	// Registration admits it on a 128k model. The headroom is a byte quota for
+	// optional context and may reach zero there (ADR 0245), so a wider window
+	// shows how many bytes the prompt takes with its exposure budgets spent.
+	const WIDE: usize = 272_000;
+	let mut headrooms = vec![];
+	for context_window in [128_000, WIDE] {
+		let model = crate::test_support::entry(
+			&format!("fixture-model-{context_window}"),
+			"model",
+			json!({
+				"provider": "openai_compatible",
+				"model_id": "fixture",
+				"endpoint": "https://fixture.invalid/v1",
+				"context_window": context_window,
+				"provider_max_output_tokens": 4096,
+				"modalities": ["text"],
+				"cost": {}
+			}),
+		);
+		writer.insert_definition(&model).await.unwrap();
+		let agent = writer
+			.definition(conductor::ID, conductor::VERSION)
+			.await
+			.unwrap();
+		let identity = QualifiedRef {
+			registry_deployment: NODE.into(),
+			id: agent.id.clone(),
+			version: agent.version.clone(),
+		};
+		let task_model = TaskModel {
+			model: EntityRef {
+				id: model.id,
+				version: model.version,
+			},
+			reasoning_effort: None,
+		};
+		let snapshot = resolve_with_model(
+			&mut LookupCatalog {
+				definitions: &mut writer,
+				node: NODE,
+			},
+			&validation,
+			identity,
+			&agent,
+			false,
+			Some(&task_model),
+		)
 		.await
 		.unwrap();
-	let identity = QualifiedRef {
-		registry_deployment: NODE.into(),
-		id: agent.id.clone(),
-		version: agent.version.clone(),
-	};
-	let task_model = TaskModel {
-		model: EntityRef {
-			id: model.id,
-			version: model.version,
-		},
-		reasoning_effort: None,
-	};
-	let snapshot = resolve_with_model(
-		&mut LookupCatalog {
-			definitions: &mut writer,
-			node: NODE,
-		},
-		&validation,
-		identity,
-		&agent,
-		false,
-		Some(&task_model),
-	)
-	.await
-	.unwrap();
-	let headroom = validation
-		.bound_prompt_headroom(&snapshot, &json!(null))
-		.unwrap();
-	assert!(headroom > 0, "the model needs room for Thread input");
+		let headroom = validation
+			.bound_prompt_headroom(&snapshot, &json!(null))
+			.unwrap();
+		headrooms.push(headroom);
+	}
+	let fixed = WIDE - headrooms[1];
+	// Three bytes a token overstates the tokens of English text and JSON.
+	assert!(
+		fixed / 3 < 128_000 / 2,
+		"{fixed} bytes leave a 128k model too little room for Thread input"
+	);
 }
 
 #[tokio::test]

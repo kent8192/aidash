@@ -235,7 +235,7 @@ async fn admit_agent_call<'a>(
 	method: &str,
 	separate_home: impl AsyncFnOnce(&str, &str) -> Result<Option<&'a Store>>,
 ) -> aidash_application::Result<ExternalAgentGatewayAdmission> {
-	let (credential, node) = crate::database::provider_io::run_owner(
+	let (credential, key_owner, node) = crate::database::provider_io::run_owner(
 		crate::database::provider_io::run_root(async |outside| {
 			let credential = super::egress_credentials::lookup(outside, store, token).await?;
 			if credential.kind != super::egress_credentials::EXTERNAL
@@ -253,6 +253,7 @@ async fn admit_agent_call<'a>(
 				.ok_or(aidash_application::Error::Unauthorized)?;
 			let key_owner: SecretOwnerScope = credential
 				.key_owner
+				.clone()
 				.and_then(|owner| serde_json::from_value(owner.into()).ok())
 				.ok_or(aidash_application::Error::Unauthorized)?;
 			if !matches!(method, "GET" | "POST" | "PUT" | "DELETE") {
@@ -268,7 +269,7 @@ async fn admit_agent_call<'a>(
 				Some(subject),
 			)
 			.await?;
-			Ok((credential, node))
+			Ok((credential, key_owner, node))
 		}),
 	)
 	.await?;

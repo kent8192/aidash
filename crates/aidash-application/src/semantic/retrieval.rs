@@ -505,7 +505,7 @@ enum Retrieval {
 enum SearchPhase {
 	Done(Retrieval),
 	CheckPoints {
-		prepared: PreparedSearch,
+		prepared: Box<PreparedSearch>,
 		query_image: Option<crate::ports::semantic::IndexImage>,
 	},
 }
@@ -536,6 +536,7 @@ async fn reread_image(
 /// Search, returning an outage that waiting can fix as its cause instead of an
 /// error (ADR 0059). Runs Read -> Vector/Embedding I/O (`&mut OutsideTx`) ->
 /// Verify outside both database transactions (ADR 0234).
+#[allow(clippy::too_many_arguments)]
 async fn search_or_outage(
 	outside: &mut crate::OutsideTx,
 	phases: &mut impl SemanticRetrievalPhases,
@@ -586,7 +587,7 @@ async fn search_or_outage(
 					return Ok(SearchPhase::Done(found(prepared.result)));
 				}
 				Ok(SearchPhase::CheckPoints {
-					prepared,
+					prepared: Box::new(prepared),
 					query_image,
 				})
 			})
@@ -772,6 +773,7 @@ pub async fn context(
 /// `partial`: return the READY part of an incomplete index as
 /// [`ThreadContext::Partial`] for a step that may degrade (ADR 0129). A step
 /// that may not fails before embedding, so waiting costs no provider call.
+#[allow(clippy::too_many_arguments)]
 pub async fn thread_context(
 	outside: &mut crate::OutsideTx,
 	phases: &mut impl SemanticRetrievalPhases,

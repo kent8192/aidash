@@ -76,7 +76,6 @@ impl ActivationRepository for Repository {
 	) -> aidash_application::Result<aidash_application::activation::Handoff> {
 		let store = &self.harness.federation.store;
 		let scope = TenancyScope::Deployment(DeploymentScopeReason::ActivationClaim);
-		let capabilities = aidash_domain::run_state::PersistedCapability::supported();
 		let holds_recoveries = store
 			.recovery_cursors
 			.outage
@@ -86,12 +85,8 @@ impl ActivationRepository for Repository {
 		store
 			.pool
 			.scoped_with(outside, &scope, async |tx| {
-				let mut claim_scope = scheduling::Scope {
-					capabilities,
-					holds_recoveries,
-					candidate_savepoint: false,
-					tx: tx.as_mut(),
-				};
+				let mut claim_scope =
+					crate::bootstrap::activation_scheduling_scope(tx.as_mut(), holds_recoveries);
 				aidash_application::activation::claim_with_scope(
 					&mut claim_scope,
 					node_id,
@@ -268,7 +263,7 @@ impl ClaimScope for scheduling::Scope<&mut dyn TransactionExecutor> {
 			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("id").eq(Expr::value(id)));
 		crate::database::lock_order::query_optional(
-			self.tx.as_mut(),
+			&mut *self.tx,
 			crate::database::lock_order::LockResource::TaskExecutions,
 			vec![crate::database::lock_order::LockKey::Uuid(id)],
 			crate::database::lock_order::LockMode::Update,
@@ -298,7 +293,7 @@ impl ClaimScope for scheduling::Scope<&mut dyn TransactionExecutor> {
 			.from(Alias::new("run_activations"))
 			.and_where(Expr::col("id").eq(Expr::value(id)));
 		let result = crate::database::lock_order::query_optional(
-			self.tx.as_mut(),
+			&mut *self.tx,
 			crate::database::lock_order::LockResource::RunActivations,
 			vec![crate::database::lock_order::LockKey::Uuid(id)],
 			crate::database::lock_order::LockMode::Update,

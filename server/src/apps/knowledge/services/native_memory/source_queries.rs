@@ -63,10 +63,10 @@ async fn run_source_query_once(
 			aidash_domain::ForbiddenReason::LocalRunOnly,
 		));
 	}
-	// The binding below ranks after the Thread its bank belongs to.
-	repository::lock_thread(lease, run.thread_id, false).await?;
 	let Some((binding, policy, readable, cycle)) = saved
 		.scoped(outside, store, run.thread_id, async |lease| {
+			// The binding below ranks after the Thread its bank belongs to.
+			repository::lock_thread(lease, run.thread_id, false).await?;
 			let binding =
 				bindings::for_run(store, lease, run)
 					.await?

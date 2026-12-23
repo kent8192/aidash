@@ -25,30 +25,10 @@ impl Lease<'static> {
 		Self(Inner::Owned(Box::new(access)))
 	}
 
-	pub(crate) async fn authorize(
-		mut access: Access,
-		thread: Uuid,
-		action: &str,
-		require_thread_read: bool,
-	) -> Result<Self> {
-		let result = Self::authorize_ref(&mut access, thread, action, require_thread_read).await;
-		if let Err(error) = result {
-			return access.finish(Err(error)).await;
-		}
-		Ok(Self(Inner::Owned(Box::new(access))))
-	}
-
 	pub async fn finish<T>(self, result: Result<T>) -> Result<T> {
 		match self.0 {
 			Inner::Owned(access) => (*access).finish(result).await,
 			Inner::Borrowed(_) => unreachable!("borrowed Lease is settled by Access::scoped"),
-		}
-	}
-
-	pub(crate) async fn into_native(self) -> Result<NativeLease> {
-		match self.0 {
-			Inner::Owned(access) => Ok(NativeLease(Box::new((*access).into_native()?))),
-			Inner::Borrowed(_) => unreachable!("borrowed Lease cannot become owned NativeLease"),
 		}
 	}
 }
@@ -262,18 +242,3 @@ impl<'a> Lease<'a> {
 }
 
 use reinhardt::query::ColumnRef;
-
-use crate::authorization::access::NativeAccess;
-use reinhardt::db::backends::TransactionExecutor;
-pub(crate) struct NativeLease(Box<NativeAccess>);
-impl NativeLease {
-	pub(crate) fn access_mut(&mut self) -> &mut Access {
-		&mut self.0
-	}
-	pub(crate) fn tx(&mut self) -> &mut dyn TransactionExecutor {
-		self.0.tx.as_mut()
-	}
-	pub(crate) async fn finish<T>(self, result: Result<T>) -> Result<T> {
-		(*self.0).finish(result).await
-	}
-}

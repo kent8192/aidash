@@ -163,7 +163,7 @@ pub async fn start_conducted_handoff(
 					Ok((thread, task, run, agent_task))
 				})
 				.await?;
-			Ok((thread, task, run, agent_task, delegation))
+			Ok::<_, Error>((thread, task, run, agent_task, delegation))
 		}),
 	)
 	.await?;
@@ -595,7 +595,7 @@ pub async fn raise_pilot_threshold_for_test(
 	root_thread_id: Uuid,
 	queue_name: &str,
 ) -> Result<()> {
-	use aidash_domain::settlement::{PilotGate, PilotGateConfig, PilotGateInput, QueueId};
+	use aidash_domain::settlement::{PilotGateConfig, PilotGateInput, QueueId};
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme")?;
 	let mut tx = f.store.pool.begin(&scope).await?;
 	let mut saved = conductor::journal::read(&mut *tx, root_thread_id)
@@ -1042,7 +1042,7 @@ pub async fn conductor_wait_around(
 	}
 	decided.await;
 	tx.rollback().await?;
-	Ok(denial.map(|(denial, _)| denial))
+	Ok(denial.map(|(denial, _)| *denial))
 }
 
 /// Whether an operation that can bind a successor on the team of `member`

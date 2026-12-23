@@ -399,10 +399,8 @@ fn unreferenced_version_filter(space: Uuid) -> reinhardt::query::DeleteStatement
 					]
 					.into_iter()
 					.map(|column| {
-						SimpleExpr::from(
-							Expr::col(("execution_layer_checkpoints", column))
-								.equals(("execution_space_base_versions", "id")),
-						)
+						Expr::col(("execution_layer_checkpoints", column))
+							.equals(("execution_space_base_versions", "id"))
 					})
 					.fold(
 						SimpleExpr::from(Expr::cust(

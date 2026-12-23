@@ -1879,6 +1879,7 @@ impl PolicyAdministration {
 		.await
 	}
 
+	#[allow(clippy::too_many_arguments)]
 	async fn approve_with_withdrawal(
 		&self,
 		outside: &mut OutsideTx,

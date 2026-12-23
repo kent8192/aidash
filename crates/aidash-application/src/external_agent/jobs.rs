@@ -1409,6 +1409,7 @@ pub(crate) async fn reconcile(
 /// Approval Mode and Approval Rules decide it. A request still waiting for the
 /// person is asked again on the next pass; the harness rejects it itself when
 /// it waits too long, when the job stops or when this server is unreachable.
+#[allow(clippy::too_many_arguments)]
 async fn answer_permissions(
 	outside: &mut crate::OutsideTx,
 	repository: &dyn OperationReconciliationRepository,

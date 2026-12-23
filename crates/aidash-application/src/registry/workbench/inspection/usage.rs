@@ -1,7 +1,9 @@
 //! Usage bounds count authorized Runs, including hidden-page scanning on one audit lease.
 use crate::{
 	Error, OutsideTx, Result,
-	ports::registry::workbench::inspection::{InspectionRepository, with_inspection},
+	ports::registry::workbench::inspection::{
+		InspectionRepository, InspectionScope, with_inspection,
+	},
 };
 use aidash_domain::ForbiddenReason;
 use aidash_domain::{

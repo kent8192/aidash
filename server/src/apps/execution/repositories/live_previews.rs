@@ -801,7 +801,11 @@ mod database_failure_tests {
 			driver.acquire().await.err(),
 			Some(sqlx::Error::PoolTimedOut)
 		));
-		let error = serving(&store).await.unwrap_err();
+		let error = crate::database::run_owner(crate::database::run_root(async |outside| {
+			serving(outside, &store).await
+		}))
+		.await
+		.unwrap_err();
 		assert!(matches!(
 			crate::apps::execution::repositories::worker::classify_failure(&error),
 			aidash_application::recovery::ExecutionFailure::DatabaseUnavailable
@@ -840,7 +844,11 @@ mod database_failure_tests {
 			.execute(&mut *lock)
 			.await
 			.unwrap();
-		let error = serving(&store).await.unwrap_err();
+		let error = crate::database::run_owner(crate::database::run_root(async |outside| {
+			serving(outside, &store).await
+		}))
+		.await
+		.unwrap_err();
 		assert!(error.has_database_code("57014"), "{error:?}");
 		assert!(error.is_transient_database(), "{error:?}");
 		assert!(matches!(

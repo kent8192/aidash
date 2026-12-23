@@ -674,8 +674,7 @@ mod tests {
 			.unwrap();
 		let (task, run) = (Uuid::new_v4(), Uuid::new_v4());
 		let attempt = queue.state.items["p1"].attempts;
-		let mut exec =
-			ItemExecution::new("p1", i64::from(attempt), BTreeSet::from(["reader".into()]));
+		let mut exec = ItemExecution::new("p1", attempt.into(), BTreeSet::from(["reader".into()]));
 		exec.participants.insert(
 			"reader".into(),
 			ItemParticipant {

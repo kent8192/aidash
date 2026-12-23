@@ -90,6 +90,7 @@ impl ProviderAuthorizations {
 	}
 	/// Starts one authorization for a browser dashboard session. Bearer-token
 	/// callers have no browser to bind and are refused.
+	#[allow(clippy::too_many_arguments)]
 	pub(crate) async fn start(
 		&self,
 		outside: &mut aidash_application::OutsideTx,

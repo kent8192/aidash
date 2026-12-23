@@ -12,6 +12,9 @@ use reinhardt::{core::exception::Error as FrameworkError, db::orm::Model};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+/// Topic slug, title and summary of one stored part.
+type PartMeta = (Option<String>, Option<String>, Option<String>);
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Source {
 	pub id: Uuid,
@@ -427,8 +430,7 @@ impl Source {
 			authorized.insert(part, episode.facts.clone());
 		} else {
 			let mut prior: BTreeMap<usize, (Vec<Content>, bool)> = stored(&meta["parts"])?;
-			let mut prior_meta: BTreeMap<usize, (Option<String>, Option<String>, Option<String>)> =
-				stored(&meta["part_meta"])?;
+			let mut prior_meta: BTreeMap<usize, PartMeta> = stored(&meta["part_meta"])?;
 			// The hints that the answer for each stored part had seen.
 			let mut prior_hints: BTreeMap<usize, Sources> = stored(&meta["part_hints"])?;
 			prior_hints.remove(&part);

@@ -431,6 +431,7 @@ pub(crate) async fn stamp(
 /// Recall for a remote Run runs Read/Call/Write phases outside any database
 /// transaction across embeddings and reranking (ADR 0234). A bank that changed
 /// in between conflicts; the recall then runs again from new snapshots.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn retrieve(
 	runtime: &Federation,
 	outside: &mut aidash_application::OutsideTx,

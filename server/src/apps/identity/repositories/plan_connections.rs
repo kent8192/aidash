@@ -376,7 +376,8 @@ async fn save_claim(tx: &mut dyn TransactionExecutor, claim: &ClaimRecord) -> Re
 	ClaimRecord::objects()
 		.save_with_executor(tx, claim)
 		.await
-		.map_err(framework)
+		.map_err(framework)?;
+	Ok(())
 }
 
 fn set_claim_idle(claim: &mut ClaimRecord, generation: i64, now: DateTime<Utc>) {

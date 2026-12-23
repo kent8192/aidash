@@ -451,6 +451,7 @@ pub(crate) async fn preload_projection(
 	Ok(Some((index, entries)))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn mutate_from(
 	lease: &mut Lease<'_>,
 	mutation: &Mutation,
@@ -1271,6 +1272,7 @@ pub(crate) async fn save(
 	)
 	.await
 }
+#[allow(clippy::too_many_arguments)]
 async fn save_origin(
 	lease: &mut Lease<'_>,
 	bank_id: Uuid,

@@ -889,6 +889,16 @@ pub async fn onward(
 	}))
 }
 
+/// Work that borrows one [`HandOnScope`] and leaves the transaction with its scope.
+pub type HandOnScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(
+			&'s mut dyn HandOnScope,
+			crate::outside_tx::Within<'s, 'o>,
+		) -> futures_util::future::BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 /// The Home's side of [`hand_on`]. Every step takes its own short transaction,
 /// because handing on talks to the target Node.
 pub trait HandOnRepository: Send + Sync {
@@ -898,14 +908,7 @@ pub trait HandOnRepository: Send + Sync {
 		&'o self,
 		outside: &'o mut crate::OutsideTx,
 		chain: &'o [String],
-		work: Box<
-			dyn for<'s> FnOnce(
-					&'s mut dyn HandOnScope,
-					crate::outside_tx::Within<'s, 'o>,
-				) -> futures_util::future::BoxFuture<'s, Result<()>>
-				+ Send
-				+ 'o,
-		>,
+		work: HandOnScopeWork<'o>,
 	) -> futures_util::future::BoxFuture<'o, Result<()>>;
 	/// Prepares, or reuses, and activates this Home's Remote Grant of the child
 	/// for exactly `chain`.

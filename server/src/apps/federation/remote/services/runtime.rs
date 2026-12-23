@@ -1424,13 +1424,6 @@ impl Home {
 					outcome: aidash_domain::goal::TaskOutcome::CouldNot,
 					reason,
 				});
-			let ending = Ending {
-				evidence: aidash_domain::settlement::AttemptEvidence {
-					declared: could_not.as_ref(),
-					..Default::default()
-				},
-				..Default::default()
-			};
 			let store = self.federation.store.clone();
 			let owner = self.owner();
 			let reason = reason.map(str::to_owned);
@@ -1439,6 +1432,13 @@ impl Home {
 			let run_id = self.run.id;
 			let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
 				Box::pin(async move {
+					let ending = Ending {
+						evidence: aidash_domain::settlement::AttemptEvidence {
+							declared: could_not.as_ref(),
+							..Default::default()
+						},
+						..Default::default()
+					};
 					store
 						.pool
 						.scoped_with(outside, &scope, async |tx| {

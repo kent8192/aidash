@@ -11,20 +11,23 @@ use serde_json::Value;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
+/// Work that borrows one [`SemanticConfigurationSession`] and leaves the transaction with its scope.
+pub type SemanticConfigurationSessionWork<'o> = Box<
+	dyn for<'s> FnOnce(
+			&'s mut dyn SemanticConfigurationSession,
+			Within<'s, 'o>,
+		) -> BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 pub trait SemanticConfigurationRepository: Send + Sync {
 	/// Resolve credentials and validate the existing local provider contract before opening a scope.
 	fn validate(&self, spec: &IndexingSpec) -> Result<()>;
 	fn with_session<'o>(
 		&'o self,
 		outside: &'o mut OutsideTx,
-		work: Box<
-			dyn for<'s> FnOnce(
-					&'s mut dyn SemanticConfigurationSession,
-					Within<'s, 'o>,
-				) -> BoxFuture<'s, Result<()>>
-				+ Send
-				+ 'o,
-		>,
+		work: SemanticConfigurationSessionWork<'o>,
 	) -> BoxFuture<'o, Result<()>>;
 }
 

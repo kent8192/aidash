@@ -1510,21 +1510,22 @@ pub async fn settle_restorations(runtime: &Federation) -> Result<usize> {
 /// Evidence that a Deployment Administrator's identity, grant, and session or
 /// host token were checked (and share-locked when requested) in the wrapped
 /// transaction.
-pub(crate) struct CheckedDeploymentAdministrator<'a, E: TransactionExecutor + ?Sized>(&'a mut E);
+pub(crate) struct CheckedDeploymentAdministrator<'a>(&'a mut crate::database::native::Transaction);
 
-impl<'a, E: TransactionExecutor + ?Sized> CheckedDeploymentAdministrator<'a, E> {
-	pub(crate) fn executor(&mut self) -> &mut E {
+impl CheckedDeploymentAdministrator<'_> {
+	pub(crate) fn executor(&mut self) -> &mut crate::database::native::Transaction {
 		self.0
 	}
 }
 
 impl BrowserOrigin {
-	pub(crate) async fn prove_deployment_administrator<'a, E: TransactionExecutor + ?Sized>(
+	pub(crate) async fn prove_deployment_administrator<'a>(
 		&self,
-		tx: &'a mut E,
+		tx: &'a mut crate::database::native::Transaction,
 		lock: bool,
-	) -> Result<CheckedDeploymentAdministrator<'a, E>> {
-		self.require_deployment_administrator(tx, lock).await?;
+	) -> Result<CheckedDeploymentAdministrator<'a>> {
+		self.require_deployment_administrator(&mut **tx, lock)
+			.await?;
 		Ok(CheckedDeploymentAdministrator(tx))
 	}
 

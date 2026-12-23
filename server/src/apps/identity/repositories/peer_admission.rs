@@ -1421,6 +1421,7 @@ impl PeerAdmissionRepository for Repository<'_> {
 						Ok(activation)
 					},
 				)
+				.await
 			}),
 		)
 		.await?;
@@ -1520,6 +1521,7 @@ impl PeerAdmissionRepository for Repository<'_> {
 						Ok((run, wait))
 					},
 				)
+				.await
 			},
 		))
 		.await
@@ -1568,8 +1570,7 @@ impl PeerAdmissionRepository for Repository<'_> {
 							&declined.run,
 							store.pool.dashboard_policy().is_some(),
 						)
-						.await
-						.map_err(crate::Error::from)?;
+						.await?;
 						Ok((declined, wait))
 					})
 					.await

@@ -1,6 +1,6 @@
 //! Home intent sessions keep credential, policy and intent locks through commit.
 use super::ForeignGenerationGuard;
-use crate::{Error, Result, authorization::Snapshot};
+use crate::{Result, authorization::Snapshot};
 use aidash_domain::{
 	Task,
 	generation::intent::{Intent, Prepared, guards::Record},
@@ -34,6 +34,16 @@ pub trait HomeGenerationScope: ForeignGenerationGuard {
 	async fn set_cancelled(&mut self, id: Uuid) -> Result<()>;
 }
 
+/// Work that borrows one [`HomeGenerationScope`] and leaves the transaction with its scope.
+pub type HomeGenerationScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(
+			&'s mut dyn HomeGenerationScope,
+			crate::outside_tx::Within<'s, 'o>,
+		) -> futures_util::future::BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 #[async_trait]
 pub trait HomeGenerationRepository: Send + Sync {
 	/// The local principal, or `None` for a request that a peer Node
@@ -50,14 +60,7 @@ pub trait HomeGenerationRepository: Send + Sync {
 	fn with_scope<'o>(
 		&'o self,
 		outside: &'o mut crate::OutsideTx,
-		work: Box<
-			dyn for<'s> FnOnce(
-					&'s mut dyn HomeGenerationScope,
-					crate::outside_tx::Within<'s, 'o>,
-				) -> futures_util::future::BoxFuture<'s, Result<()>>
-				+ Send
-				+ 'o,
-		>,
+		work: HomeGenerationScopeWork<'o>,
 	) -> futures_util::future::BoxFuture<'o, Result<()>>;
 	/// Saved durable authority intentionally carries no browser session.
 	fn with_saved<'o>(
@@ -65,14 +68,7 @@ pub trait HomeGenerationRepository: Send + Sync {
 		outside: &'o mut crate::OutsideTx,
 		record: &'o Record,
 		exclusive: bool,
-		work: Box<
-			dyn for<'s> FnOnce(
-					&'s mut dyn HomeGenerationScope,
-					crate::outside_tx::Within<'s, 'o>,
-				) -> futures_util::future::BoxFuture<'s, Result<()>>
-				+ Send
-				+ 'o,
-		>,
+		work: HomeGenerationScopeWork<'o>,
 	) -> futures_util::future::BoxFuture<'o, Result<()>>;
 	/// Called after committing the Home intent, without holding a local lease.
 	/// The request is sent as `home`, the Node the Task's Thread belongs to.

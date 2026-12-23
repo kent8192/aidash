@@ -1317,6 +1317,7 @@ impl Models {
 		.await?;
 		tx.commit().await
 	}
+	#[allow(clippy::too_many_arguments)]
 	async fn model<T: DeserializeOwned + Serialize>(
 		&self,
 		outside: &mut aidash_application::OutsideTx,

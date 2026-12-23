@@ -140,6 +140,26 @@ pub trait SemanticCleanupSession: Send {
 	async fn record_collection(&mut self, collection: &str, failure: Option<&str>) -> Result<()>;
 }
 
+/// Work that borrows one [`SemanticCleanupSession`] and leaves the transaction with its scope.
+pub type SemanticCleanupSessionWork<'o> = Box<
+	dyn for<'s> FnOnce(
+			&'s mut dyn SemanticCleanupSession,
+			crate::outside_tx::Within<'s, 'o>,
+		) -> futures_util::future::BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
+/// Work that borrows one [`SemanticIndexingSession`] and leaves the transaction with its scope.
+pub type SemanticIndexingSessionWork<'o> = Box<
+	dyn for<'s> FnOnce(
+			&'s mut dyn SemanticIndexingSession,
+			crate::outside_tx::Within<'s, 'o>,
+		) -> futures_util::future::BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 #[async_trait]
 pub trait SemanticIndexingRepository: Send + Sync {
 	/// Native adapters can run bounded maintenance alongside index cleanup.
@@ -157,14 +177,7 @@ pub trait SemanticIndexingRepository: Send + Sync {
 		outside: &'o mut crate::OutsideTx,
 		thread: Uuid,
 		authority: &'o Value,
-		work: Box<
-			dyn for<'s> FnOnce(
-					&'s mut dyn SemanticIndexingSession,
-					crate::outside_tx::Within<'s, 'o>,
-				) -> futures_util::future::BoxFuture<'s, Result<()>>
-				+ Send
-				+ 'o,
-		>,
+		work: SemanticIndexingSessionWork<'o>,
 	) -> futures_util::future::BoxFuture<'o, Result<()>>;
 	async fn revoke(
 		&self,
@@ -177,14 +190,7 @@ pub trait SemanticIndexingRepository: Send + Sync {
 	fn with_cleanup<'o>(
 		&'o self,
 		outside: &'o mut crate::OutsideTx,
-		work: Box<
-			dyn for<'s> FnOnce(
-					&'s mut dyn SemanticCleanupSession,
-					crate::outside_tx::Within<'s, 'o>,
-				) -> futures_util::future::BoxFuture<'s, Result<()>>
-				+ Send
-				+ 'o,
-		>,
+		work: SemanticCleanupSessionWork<'o>,
 	) -> futures_util::future::BoxFuture<'o, Result<()>>;
 }
 

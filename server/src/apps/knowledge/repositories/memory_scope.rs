@@ -28,6 +28,16 @@ pub(crate) struct Scope<'a, 'scope> {
 	pub reopened: bool,
 }
 
+/// What one phase does under its lease.
+pub(crate) type PhaseWork<'o> = Box<
+	dyn for<'l, 'a> FnOnce(
+			&'l mut Lease<'a>,
+			aidash_application::outside_tx::Within<'a, 'o>,
+		) -> futures_util::future::BoxFuture<'l, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 /// Opens a fresh short-lived [`Lease`] for each Memory Read or Write phase so
 /// no database transaction spans a provider call (ADR 0234).
 pub(crate) trait PhaseLease: Send + Sync {
@@ -35,14 +45,7 @@ pub(crate) trait PhaseLease: Send + Sync {
 		&'o self,
 		outside: &'o mut aidash_application::OutsideTx,
 		writes: bool,
-		work: Box<
-			dyn for<'l, 'a> FnOnce(
-					&'l mut Lease<'a>,
-					aidash_application::outside_tx::Within<'a, 'o>,
-				) -> futures_util::future::BoxFuture<'l, Result<()>>
-				+ Send
-				+ 'o,
-		>,
+		work: PhaseWork<'o>,
 	) -> futures_util::future::BoxFuture<'o, Result<()>>;
 	/// Collect any unconfirmed Peer notices observed before finishing a lease.
 	fn drain(&self, _lease: &mut Lease<'_>) {}
@@ -413,7 +416,6 @@ impl Scope<'_, '_> {
 	}
 	/// Lock the Thread's index again in a fresh read transaction and require
 	/// the generation the points were read from.
-
 	async fn same_index(
 		&mut self,
 		bank: &Bank,

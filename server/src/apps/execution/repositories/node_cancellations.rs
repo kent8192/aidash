@@ -606,6 +606,7 @@ async fn stop_run(f: &Federation, job: &NodeCancellationJob) -> Result<bool> {
 					Ok(Some((raw, owned)))
 				},
 			)
+			.await
 		},
 	))
 	.await?;

@@ -500,7 +500,6 @@ impl SwitchClaim {
 			native::query(&query.to_string(PostgresQueryBuilder))
 				.fetch_optional(tx)
 				.await?
-				.map(native::Row::from)
 		}
 		.ok_or_else(changed)?;
 		Ok(())

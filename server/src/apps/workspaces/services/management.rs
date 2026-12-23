@@ -585,7 +585,7 @@ impl CollaborationManagement {
 						let sql = Query::update()
 							.table(Alias::new("nodes"))
 							.value(Alias::new("threads_node_readable"), input.node_readable)
-							.and_where(Expr::col("tenant").eq(identity.tenant))
+							.and_where(Expr::col("tenant").eq(identity.tenant.as_str()))
 							.and_where(Expr::col("name").eq(node))
 							.to_string(PostgresQueryBuilder);
 						crate::database::native::query(&sql)

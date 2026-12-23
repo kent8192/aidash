@@ -1790,7 +1790,8 @@ impl ExecutionEnvironment for Environment<'_> {
 	}
 	async fn run_start_memory(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
+		// The read opens and ends its own transaction before it returns.
+		_outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		task: &Task,
 	) -> Result<Option<StartMemory>> {

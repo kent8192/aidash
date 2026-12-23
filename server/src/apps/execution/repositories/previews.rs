@@ -578,6 +578,7 @@ struct Resolved {
 }
 
 impl Gateway {
+	#[allow(clippy::too_many_arguments)]
 	async fn with_viewer_access<T>(
 		&self,
 		outside: &mut aidash_application::OutsideTx,

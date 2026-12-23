@@ -35,19 +35,22 @@ pub trait AuthorizationTransaction: AuthorizationScope {
 	) -> Result<i64>;
 }
 
+/// Work that borrows one [`AuthorizationTransaction`] and leaves the transaction with its scope.
+pub type AuthorizationTransactionWork<'o> = Box<
+	dyn for<'s> FnOnce(
+			&'s mut dyn AuthorizationTransaction,
+			Within<'s, 'o>,
+		) -> BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 pub trait AuthorizationStore: Send + Sync {
 	fn with_transaction<'o>(
 		&'o self,
 		outside: &'o mut OutsideTx,
 		scope: &'o TenancyScope,
-		work: Box<
-			dyn for<'s> FnOnce(
-					&'s mut dyn AuthorizationTransaction,
-					Within<'s, 'o>,
-				) -> BoxFuture<'s, Result<()>>
-				+ Send
-				+ 'o,
-		>,
+		work: AuthorizationTransactionWork<'o>,
 	) -> BoxFuture<'o, Result<()>>;
 }
 

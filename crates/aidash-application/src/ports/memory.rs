@@ -291,6 +291,7 @@ pub trait MemoryModels: Send + Sync {
 		bounds: &Bounds,
 		allowance: Allowance,
 	) -> Result<Produced<Vec<Evidence>>>;
+	#[allow(clippy::too_many_arguments)]
 	async fn extract(
 		&self,
 		outside: &mut crate::OutsideTx,
@@ -303,6 +304,7 @@ pub trait MemoryModels: Send + Sync {
 	) -> Result<Produced<extraction::Extraction>>;
 	/// Extract facts with bounded existing `(slug, title)` topic hints from the
 	/// target scope's current `INDEX.md` (ADR 0242). Hints are grouping keys only.
+	#[allow(clippy::too_many_arguments)]
 	async fn extract_with_hints(
 		&self,
 		outside: &mut crate::OutsideTx,
@@ -318,6 +320,7 @@ pub trait MemoryModels: Send + Sync {
 		self.extract(outside, model, text, evidence, mode, bounds, allowance)
 			.await
 	}
+	#[allow(clippy::too_many_arguments)]
 	async fn derive(
 		&self,
 		outside: &mut crate::OutsideTx,

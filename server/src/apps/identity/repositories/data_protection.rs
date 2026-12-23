@@ -434,7 +434,7 @@ async fn record_plan_disclosure(
 			let key = format!("plan-disclosure:{run}");
 			use reinhardt::query::IntoIden;
 			crate::database::lock_order::advisory_xact(
-				tx.as_mut(),
+				&mut *tx,
 				crate::database::lock_order::LockResource::AdvisoryDataProtection,
 				crate::database::lock_order::LockKey::Text(key.clone()),
 				vec![SimpleExpr::FunctionCall(

@@ -1240,6 +1240,7 @@ async fn execute(outside: &mut OutsideTx, store: &Store, owner: &mut Claim<'_>) 
 		})
 		.await?;
 	let metadata = run.metadata();
+	#[allow(clippy::large_enum_variant)]
 	enum Admission {
 		Exchange(Value),
 		Stage {

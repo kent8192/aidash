@@ -2,10 +2,7 @@
 use super::visibility::GenerationVisibility;
 use crate::Result;
 use aidash_domain::{
-	generation::{
-		policy::Spec,
-		requests::{History, Request, Usage},
-	},
+	generation::requests::{History, Request, Usage},
 	identity::Principal,
 };
 use async_trait::async_trait;
@@ -22,6 +19,16 @@ pub trait GenerationReadScope: GenerationVisibility {
 	async fn usage(&mut self, tenant: &str, id: Uuid) -> Result<Usage>;
 	async fn specification(&mut self, tenant: &str, id: Uuid) -> Result<Value>;
 }
+/// Work that borrows one [`GenerationReadScope`] and leaves the transaction with its scope.
+pub type GenerationReadScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(
+			&'s mut dyn GenerationReadScope,
+			crate::outside_tx::Within<'s, 'o>,
+		) -> futures_util::future::BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 #[async_trait]
 pub trait GenerationReads: Send + Sync {
 	fn principal(&self) -> &Principal;
@@ -29,14 +36,7 @@ pub trait GenerationReads: Send + Sync {
 	fn with_scope<'o>(
 		&'o self,
 		outside: &'o mut crate::OutsideTx,
-		work: Box<
-			dyn for<'s> FnOnce(
-					&'s mut dyn GenerationReadScope,
-					crate::outside_tx::Within<'s, 'o>,
-				) -> futures_util::future::BoxFuture<'s, Result<()>>
-				+ Send
-				+ 'o,
-		>,
+		work: GenerationReadScopeWork<'o>,
 	) -> futures_util::future::BoxFuture<'o, Result<()>>;
 }
 

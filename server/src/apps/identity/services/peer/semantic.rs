@@ -43,6 +43,7 @@ pub(crate) async fn admission(
 	Ok(serde_json::from_value(description)?)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn context(
 	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,

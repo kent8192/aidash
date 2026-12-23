@@ -279,7 +279,9 @@ async fn with_request_lock<T>(
 	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	pending: &Pending,
-	work: impl for<'t> AsyncFnOnce(&'t mut dyn TransactionExecutor) -> Result<T>,
+	// Not `&mut dyn TransactionExecutor`: a closure over that higher-ranked
+	// trait object cannot be shown `Send`.
+	work: impl for<'t> AsyncFnOnce(&'t mut crate::database::native::Transaction) -> Result<T>,
 ) -> Result<Option<T>> {
 	let tenant = &pending.tenant;
 	let scope = TenancyScope::tenant(tenant)?;
@@ -287,7 +289,7 @@ async fn with_request_lock<T>(
 		.pool
 		.scoped_with(outside, &scope, async |tx| {
 			if lock_request_in(tx.as_mut(), pending).await? {
-				work(tx.as_mut()).await.map(Some)
+				work(tx).await.map(Some)
 			} else {
 				Ok(None)
 			}
@@ -394,9 +396,9 @@ async fn process(
 		// Check authority periodically even while held, without taking a queue
 		// slot from independent requests or preparing any document.
 		with_request_lock(outside, store, pending, async |tx| {
-			if paid::blocked(tx, &pending.tenant, paid::Build::Drive(pending.id)).await? {
+			if paid::blocked(tx.as_mut(), &pending.tenant, paid::Build::Drive(pending.id)).await? {
 				db::update(
-					tx,
+					tx.as_mut(),
 					"drive_index_requests",
 					&pending.tenant,
 					pending.id,
@@ -415,12 +417,12 @@ async fn process(
 	let tenant = &pending.tenant;
 	let claimed = with_request_lock(outside, store, pending, async |tx| {
 		let work = IndexWork::Personal(pending);
-		if paid::blocked(tx, tenant, work.build()).await? {
+		if paid::blocked(tx.as_mut(), tenant, work.build()).await? {
 			return Ok(None);
 		}
-		let settings = embedding_settings::read(tx, tenant).await?;
-		let (key, embedding) = config_for_reference(tx, tenant, &settings.active).await?;
-		let plan = staging::claim(tx, tenant, work, key, settings.revision).await?;
+		let settings = embedding_settings::read(tx.as_mut(), tenant).await?;
+		let (key, embedding) = config_for_reference(tx.as_mut(), tenant, &settings.active).await?;
+		let plan = staging::claim(tx.as_mut(), tenant, work, key, settings.revision).await?;
 		Ok(plan.map(|plan| (embedding, plan)))
 	})
 	.await?
@@ -852,6 +854,7 @@ impl IndexWork<'_> {
 	}
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn populate(
 	store: &Store,
 	outside: &mut aidash_application::OutsideTx,
@@ -995,7 +998,7 @@ async fn with_pending_lock<T>(
 	tenant: &str,
 	reference: &EmbeddingRef,
 	revision: i64,
-	work: impl for<'t> AsyncFnOnce(&'t mut dyn TransactionExecutor) -> Result<T>,
+	work: impl for<'t> AsyncFnOnce(&'t mut crate::database::native::Transaction) -> Result<T>,
 ) -> Result<Option<T>> {
 	store
 		.pool
@@ -1031,7 +1034,7 @@ async fn with_pending_lock<T>(
 			{
 				return Ok(None);
 			}
-			work(tx.as_mut()).await.map(Some)
+			work(tx).await.map(Some)
 		})
 		.await
 }
@@ -1045,8 +1048,8 @@ async fn rebuild_generation(
 ) -> Result<()> {
 	let work = IndexWork::Switch(revision);
 	let claimed = with_pending_lock(outside, store, tenant, reference, revision, async |tx| {
-		let (key, embedding) = config_for_reference(tx, tenant, reference).await?;
-		let plan = staging::claim(tx, tenant, work, key, revision).await?;
+		let (key, embedding) = config_for_reference(tx.as_mut(), tenant, reference).await?;
+		let plan = staging::claim(tx.as_mut(), tenant, work, key, revision).await?;
 		Ok(plan.map(|plan| (embedding, plan)))
 	})
 	.await?
@@ -1130,7 +1133,7 @@ impl EmbeddingDispatch for AdmittedSend {
 		&self,
 		mut outside: Option<&mut aidash_application::OutsideTx>,
 	) -> aidash_application::Result<()> {
-		self.dispatch.begin(outside.as_deref_mut()).await?;
+		self.dispatch.begin(outside).await?;
 		let earlier = self.admitted.swap(true, Ordering::AcqRel);
 		self.first.store(!earlier, Ordering::Release);
 		Ok(())
@@ -1588,6 +1591,7 @@ struct Hit {
 	score: f32,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum SearchPlan {
 	Ready(serde_json::Value),
 	Embed {

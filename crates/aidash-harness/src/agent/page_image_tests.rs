@@ -1653,11 +1653,11 @@ impl ExecutionTool for FakePageReadTool {
 			parameters: json!({
 				"type": "object",
 				"properties": {
-					"path": {"type": "string"},
+					"file_id": {"type": "string"},
 					"page": {"type": "integer"},
 					"representation": {"type": "string"}
 				},
-				"required": ["path", "page", "representation"]
+				"required": ["file_id", "page", "representation"]
 			}),
 		}
 	}
@@ -1705,11 +1705,11 @@ impl ExecutionTool for FakePageReadTool {
 		input: Value,
 		_: &str,
 	) -> Result<Value> {
-		let path = input["path"].as_str().unwrap_or("book.pdf");
 		let p = input["page"].as_u64().unwrap_or(1) as u32;
 		Ok(json!({
 			"status": "completed",
-			"selection": page(path, p, "src-v1", &format!("img-{p}")),
+			"metadata": {"file_id": input["file_id"], "path": "book.pdf"},
+			"selection": page("book.pdf", p, "src-v1", &format!("img-{p}")),
 		}))
 	}
 }
@@ -1723,12 +1723,13 @@ async fn twenty_sequential_media_selections_resolve_o_n_not_o_n_squared() {
 		.lock()
 		.unwrap()
 		.insert("file_read".into(), Arc::new(FakePageReadTool));
+	let file_id = Uuid::new_v4();
 	let calls: Vec<ToolCall> = (1..=20)
 		.map(|p| ToolCall {
 			id: format!("read-{p}"),
 			name: "file_read".into(),
 			arguments: json!({
-				"path": "book.pdf",
+				"file_id": file_id,
 				"page": p,
 				"representation": "page_image"
 			}),

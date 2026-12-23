@@ -359,7 +359,7 @@ impl StatusRecovery for Recovery {
 									.map_err(reinhardt::core::exception::Error::from)
 									.map_err(crate::Error::from)?;
 				let recovery = row
-					.resume_recovery(&mut **access.tx, self.federation.store.deployment.as_str())
+					.resume_recovery(&mut **access.tx, federation.store.deployment.as_str())
 					.await?;
 				crate::apps::execution::repositories::interventions::transition(
 					&mut **access.tx,
@@ -397,7 +397,7 @@ impl StatusRecovery for Recovery {
 						}
 						// One transaction holds the owner's authority until the Run resumes.
 						Run::resume_identity_pause(access.tx.as_mut(), run,
-			self.federation.store.deployment.as_str(),).await
+			federation.store.deployment.as_str(),).await
 					})
 					.await?
 					.unwrap_or(false);

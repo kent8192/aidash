@@ -154,6 +154,7 @@ pub(crate) async fn snapshot_mode(
 	.map(|(snapshot, _)| snapshot)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn snapshot_mode_with_embeddings(
 	tx: &mut crate::database::native::Transaction,
 	node: &str,
