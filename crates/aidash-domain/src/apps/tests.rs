@@ -657,6 +657,14 @@ fn a_file_with_a_credential_is_not_listed() {
 	assert!(refuse_secrets(&files(&[("server.ts", "// set a ghp_ token")])).is_ok());
 }
 
+#[test]
+fn a_manifest_with_a_credential_is_not_listed() {
+	let mut manifest = app_listing().manifest;
+	assert!(refuse_manifest_secrets(&manifest).is_ok());
+	manifest.description = "Token:\nghp_0123456789abcdefghijABCDEFGHIJ".into();
+	assert!(refuse_manifest_secrets(&manifest).is_err());
+}
+
 fn origin(owner: &str, version: &str) -> ListingOrigin {
 	ListingOrigin {
 		key: format!("{owner}-{version}"),

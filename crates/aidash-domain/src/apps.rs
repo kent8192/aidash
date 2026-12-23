@@ -33,7 +33,8 @@ pub use cdn::{
 };
 pub use duty_template::{AppDutyTemplate, DutyDraft, TemplateParameter, TemplateTrigger};
 pub use listing::{
-	AppListing, ListingOrigin, files_digest, is_later, parse_lineage, refuse_secrets, same_place,
+	AppListing, ListingOrigin, files_digest, is_later, parse_lineage, refuse_manifest_secrets,
+	refuse_secrets, same_place,
 };
 pub use manifest::{
 	AppManifest, AppSource, BundledToolManifest, BundledToolRuntime, DutyTemplateRef,

@@ -34,7 +34,8 @@ use aidash_application::{
 use aidash_domain::{
 	apps::{
 		AppListing, AppManifest, AppSource, Conflict, ListingOrigin, MANIFEST_FILE, files_digest,
-		is_later, merge_upstream, parse_lineage, refuse_secrets, same_place,
+		is_later, merge_upstream, parse_lineage, refuse_manifest_secrets, refuse_secrets,
+		same_place,
 	},
 	marketplace::{Summary, Version, definitions::manifest},
 	registry::EntityRef,
@@ -150,14 +151,7 @@ pub(crate) async fn publish(
 			AppSource::Marketplace,
 		)?;
 		refuse_secrets(&stored.package_files)?;
-		// The Listing shows the manifest as the Registry keeps it.
-		refuse_secrets(
-			&[(
-				MANIFEST_FILE.to_owned(),
-				serde_json::to_string(&stored.manifest)?,
-			)]
-			.into(),
-		)?;
+		refuse_manifest_secrets(&stored.manifest)?;
 		let listing = AppListing {
 			files_digest: files_digest(&stored.package_files)?,
 			customizable: input.customizable,

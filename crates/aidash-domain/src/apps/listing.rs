@@ -56,6 +56,27 @@ pub fn refuse_secrets(files: &BTreeMap<String, String>) -> Result<()> {
 	Ok(())
 }
 
+/// Refuses a manifest whose text looks like it holds a credential. Each string
+/// is read by itself: JSON escapes would hide where a token starts.
+pub fn refuse_manifest_secrets(manifest: &AppManifest) -> Result<()> {
+	fn found(value: &serde_json::Value) -> bool {
+		match value {
+			serde_json::Value::String(text) => secret_like(text),
+			serde_json::Value::Array(items) => items.iter().any(found),
+			serde_json::Value::Object(fields) => fields
+				.iter()
+				.any(|(name, value)| secret_like(name) || found(value)),
+			_ => false,
+		}
+	}
+	if found(&serde_json::to_value(manifest)?) {
+		return Err(Error::Invalid(
+			"the manifest looks like it holds a credential; a Listing carries no secrets".into(),
+		));
+	}
+	Ok(())
+}
+
 impl AppListing {
 	/// The Marketplace package of this Listing. Its package id is the app id, so
 	/// every version of one app is a version of one package.
