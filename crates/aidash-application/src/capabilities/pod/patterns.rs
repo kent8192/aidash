@@ -37,7 +37,13 @@ fn translate(source: &str, search: bool) -> String {
 				if chars.next_if_eq(&'!').is_some() {
 					pattern.push('^');
 				}
-				for c in chars.by_ref() {
+				while let Some(c) = chars.next() {
+					if c == '\\' {
+						// The next character itself, never a regex class like `\w`.
+						let literal = chars.next_if(|&c| c != ']').unwrap_or(c);
+						pattern.push_str(&regex::escape(&literal.to_string()));
+						continue;
+					}
 					pattern.push(c);
 					if c == ']' {
 						break;
@@ -85,8 +91,13 @@ fn parents(path: &str) -> impl Iterator<Item = &str> {
 	path.match_indices('/').map(|(end, _)| &path[..end])
 }
 
-/// The largest compiled form of one directory's ignore rules.
-const COMPILED_RULES: usize = 64 << 20;
+/// The compiled size one directory's ignore rules may take, for each rule and
+/// for each byte of them. It follows the source, so the limits on a listing's
+/// rules also bound what all its directories hold together.
+const COMPILED_RULE: usize = 8 << 10;
+const COMPILED_RULE_BYTE: usize = 512;
+/// The most a directory's rules take for a matching cache.
+const MATCH_CACHE: usize = 2 << 20;
 
 /// The rules of one directory's ignore files, compiled together: a server
 /// holds them for every directory of a tree a Task wrote.
@@ -118,9 +129,12 @@ impl IgnoreRules {
 				(source, line.starts_with('!'))
 			})
 		};
+		let bytes: usize = lines.iter().map(String::len).sum();
+		let size = lines.len() * COMPILED_RULE + bytes * COMPILED_RULE_BYTE;
 		Ok(Self {
 			set: RegexSetBuilder::new(rules().map(|(source, _)| translate(source, false)))
-				.size_limit(COMPILED_RULES)
+				.size_limit(size)
+				.dfa_size_limit(size.min(MATCH_CACHE))
 				.build()?,
 			kinds: rules()
 				.map(|(source, negated)| (source.ends_with('/'), negated))
@@ -159,6 +173,9 @@ mod tests {
 	#[case::class("*.[ch]", "hello.c", true)]
 	#[case::negated_class("*.[!ch]", "hello.c", false)]
 	#[case::negated_range("*.[!0-9]", "hello.c", true)]
+	#[case::class_escape_is_literal(r"[\w]", "a", false)]
+	#[case::class_escaped_letter(r"[\w]", "w", true)]
+	#[case::class_escaped_dash(r"[a\-z]", "b", false)]
 	#[case::open_bracket("a[b", "a[b", true)]
 	#[case::dot_is_literal("a.c", "abc", false)]
 	#[case::whole_path("src", "src/main.rs", false)]
@@ -182,5 +199,35 @@ mod tests {
 		#[case] matches: bool,
 	) {
 		assert_eq!(Rule::new(pattern).unwrap().matches(path), matches);
+	}
+
+	#[rstest]
+	#[case::file_rule(&["*.tmp", "!keep.tmp"], "keep.tmp", false, Some(false))]
+	#[case::later_directory_rule(&["generated/", "!generated/"], "generated/out", false, Some(false))]
+	#[case::later_ignore(&["!generated/", "generated/"], "generated/out", false, Some(true))]
+	#[case::directory_itself(&["generated/"], "generated", true, Some(true))]
+	#[case::no_rule(&["generated/"], "generated", false, None)]
+	fn the_last_ignore_rule_for_a_path_decides(
+		#[case] lines: &[&str],
+		#[case] path: &str,
+		#[case] is_directory: bool,
+		#[case] verdict: Option<bool>,
+	) {
+		let lines: Vec<_> = lines.iter().map(|line| line.to_string()).collect();
+		assert_eq!(
+			IgnoreRules::new(&lines)
+				.unwrap()
+				.verdict(path, is_directory),
+			verdict
+		);
+	}
+
+	#[rstest]
+	#[case::wildcards("**/node_modules/**/*.min.js")]
+	#[case::classes("*.[!0-9][^a-z]?")]
+	#[case::one_star("*")]
+	#[case::accents("ドキュメント/**/*.草稿")]
+	fn a_common_ignore_rule_fits_its_compiled_size(#[case] rule: &str) {
+		assert!(IgnoreRules::new(&[rule.to_owned()]).is_ok());
 	}
 }

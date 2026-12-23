@@ -158,6 +158,11 @@ impl StoredTree {
 				let directory = parts[..depth].join("/");
 				if !cache.directories.contains_key(&directory) {
 					let rules = self.ignore_rules(&directory, names, cache).await?;
+					// The files come directory by directory, so only those
+					// above this one are read again.
+					cache.directories.retain(|above, _| {
+						above.is_empty() || directory.starts_with(&format!("{above}/"))
+					});
 					cache.directories.insert(directory.clone(), rules);
 				}
 				let relative = parts[depth..end].join("/");
@@ -210,7 +215,10 @@ impl StoredTree {
 		if rules.is_empty() {
 			return Ok(IgnoreRules::default());
 		}
-		IgnoreRules::new(&rules).map_err(|_| refused("invalid ignore rule"))
+		IgnoreRules::new(&rules).map_err(|error| match error {
+			regex::Error::CompiledTooBig(_) => refused("the ignore rules are too complex"),
+			_ => refused("invalid ignore rule"),
+		})
 	}
 
 	pub async fn file_manifest(&self, request: &FileManifestRequest) -> Result<FileManifestResult> {
@@ -236,7 +244,7 @@ impl StoredTree {
 		entries.sort_by_cached_key(|(path, _)| manifest_order(path));
 		let after = request.after.as_deref().map(manifest_order);
 		for (seen, (path, file)) in entries.into_iter().enumerate() {
-			if seen % 64 == 0 {
+			if seen % 64 == 0 || cache.rules > 64 {
 				// Matching alone never waits. Let others run, and the time limit act.
 				tokio::task::yield_now().await;
 			}
