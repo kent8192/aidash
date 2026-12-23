@@ -683,7 +683,7 @@ async fn plugin_call_definitive_and_retryable_results_are_classified() {
 		.unwrap();
 	assert_eq!(
 		rejected,
-		json!({"error":{"kind":"mcp_error","message":"call rejected"}})
+		crate::tools::mcp_protocol_failure("call rejected")
 	);
 }
 
