@@ -384,7 +384,7 @@ async fn uploaded_documents_are_extracted_after_registration_and_settle_by_their
 		.await
 		.unwrap()
 	);
-	let (_, kept) = status(status_path).await;
+	let (_, kept) = status(status_path.clone()).await;
 	assert_eq!(kept["documents"][position]["state"], "extracting", "{kept}");
 	for (_, count, delay) in waits().await {
 		assert_eq!((count, delay), (0, None));

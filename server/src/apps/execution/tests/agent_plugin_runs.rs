@@ -1501,7 +1501,7 @@ async fn modern_inputs_release_the_lease_resume_serially_and_charge_each_samplin
 				true,
 				|update| {
 					update
-						.value("phase", record.phase.as_str())
+						.value("phase", waiting.phase().as_str())
 						.value("pending", pending)
 						.value("context", context)
 						.value_expr(

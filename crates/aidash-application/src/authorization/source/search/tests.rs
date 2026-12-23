@@ -575,7 +575,10 @@ struct Repository {
 	journal: Journal,
 	effects: NoEffects,
 	denied: Option<&'static str>,
-	revoked_at_delivery: bool,
+	/// The grant is revoked once this many leases were opened.
+	revoked_after: Option<usize>,
+	/// Every lease sees another version of native memory.
+	memory_changes: bool,
 	blocked: bool,
 	tenant_embedding: bool,
 }
@@ -589,7 +592,8 @@ impl Repository {
 			journal: Journal::new(trace),
 			effects: NoEffects,
 			denied: None,
-			revoked_at_delivery: false,
+			revoked_after: None,
+			memory_changes: false,
 			blocked: false,
 			tenant_embedding: false,
 		}
@@ -603,6 +607,7 @@ impl Repository {
 struct Scope<'a> {
 	_outside: &'a mut crate::OutsideTx,
 	native: Option<NativeFixture>,
+	stamp: Option<String>,
 	trace: Trace,
 	authority: Arc<Mutex<Authority>>,
 	denied: Option<&'static str>,
@@ -653,7 +658,10 @@ impl SemanticSearchRepository for Repository {
 		let mut authority = self.authority.lock().unwrap();
 		assert_eq!(authority.active, 0);
 		self.trace.lock().unwrap().push("description");
-		if authority.opened > 0 && self.revoked_at_delivery {
+		if self
+			.revoked_after
+			.is_some_and(|leases| authority.opened >= leases)
+		{
 			return Err(Error::Forbidden);
 		}
 		authority.opened += 1;
@@ -669,6 +677,11 @@ impl SemanticSearchRepository for Repository {
 			Scope {
 				_outside: outside,
 				native: self.native.clone(),
+				stamp: if self.memory_changes {
+					Some(format!("native-{}", authority.opened))
+				} else {
+					self.native.as_ref().map(|_| "native".into())
+				},
 				trace: self.trace.clone(),
 				authority: self.authority.clone(),
 				denied: self.denied,
@@ -823,7 +836,7 @@ impl SemanticSearchScope for Scope<'_> {
 		result
 	}
 	async fn native_stamp(&mut self, _: &Binding) -> Result<Option<String>> {
-		Ok(self.native.as_ref().map(|_| "native".into()))
+		Ok(self.stamp.clone())
 	}
 }
 
@@ -1150,7 +1163,7 @@ async fn empty_candidates_complete_one_attempt_without_provider_effects_and_reac
 	assert!(receipt.result.matches.is_empty());
 	assert!(receipt.sources.is_empty());
 	assert_eq!(repo.authority.lock().unwrap().active, 0);
-	assert_eq!(repo.authority.lock().unwrap().opened, 2);
+	assert_eq!(repo.authority.lock().unwrap().opened, 3);
 	assert_eq!(
 		*repo.trace.lock().unwrap(),
 		vec![
@@ -1168,6 +1181,13 @@ async fn empty_candidates_complete_one_attempt_without_provider_effects_and_reac
 			"journal",
 			"journal",
 			"claim",
+			// An empty answer is saved only for candidates that are still current.
+			"description",
+			"binding",
+			"worker",
+			"candidates",
+			"finish_ok",
+			"drop_lease",
 			"journal",
 			"complete",
 			"description",
@@ -1206,6 +1226,30 @@ async fn changed_candidate_set_expires_cached_receipt_before_claiming_a_new_atte
 	assert!(expiry < claim);
 	assert!(trace.contains(&"complete"));
 }
+/// Native memory changed after this search read it. Its reading is the stale one,
+/// so it neither expires the receipt of a newer search nor saves its own answer.
+#[rstest]
+#[case::cached(true)]
+#[case::empty(false)]
+#[tokio::test]
+async fn an_outdated_reading_neither_expires_a_receipt_nor_saves_one(#[case] cached: bool) {
+	let mut repo = Repository::new();
+	repo.memory_changes = true;
+	if cached {
+		repo.cached("newer candidates");
+	}
+	assert!(matches!(
+		run_search(&repo, "aidash://receiver", operation()).await,
+		Err(Error::RemoteSemantic(Failure::Unavailable))
+	));
+	let trace = repo.trace.lock().unwrap();
+	assert!(!trace.contains(&"expire_cache"));
+	assert!(!trace.contains(&"complete"));
+	assert_eq!(trace.contains(&"claim"), !cached);
+	let record = repo.journal.record.lock().unwrap();
+	assert_eq!(record.state, if cached { "READY" } else { "WAITING" });
+	assert_eq!(record.receipt.is_some(), cached);
+}
 #[rstest]
 #[tokio::test]
 async fn expiring_a_stale_receipt_keeps_the_one_another_search_stored_since() {
@@ -1231,7 +1275,8 @@ async fn queued_revocation_is_observed_after_release_before_cached_or_new_receip
 	#[case] cached: bool,
 ) {
 	let mut repo = Repository::new();
-	repo.revoked_at_delivery = true;
+	// A new empty answer is confirmed in a lease of its own before it is saved.
+	repo.revoked_after = Some(if cached { 1 } else { 2 });
 	if cached {
 		repo.cached(&digest(&json!([])));
 	}

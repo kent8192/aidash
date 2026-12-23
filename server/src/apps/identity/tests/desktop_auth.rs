@@ -1005,7 +1005,10 @@ async fn desktop_exchange_rechecks_revocation_after_waiting_for_identity(
 		.table(Alias::new("dashboard_sessions"))
 		.value_expr(Alias::new("revoked_at"), Expr::cust("clock_timestamp()"))
 		.to_string(PostgresQueryBuilder);
-	sqlx::query(&revoke).execute(&mut *tx).await.unwrap();
+	aidash_server::database::native::query(&revoke)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
 	tx.commit().await.unwrap();
 	json_response(
 		tokio::time::timeout(std::time::Duration::from_secs(10), pending)

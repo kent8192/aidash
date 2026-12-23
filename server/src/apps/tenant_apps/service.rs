@@ -1970,17 +1970,12 @@ pub async fn warm_recent_placements(
 			}
 			let app = placement.spec.app_id;
 			let serving = repository::get_serving_version(&mut **access.tx, &tenant, &app).await?;
-			let always_on = serving.as_ref().is_some_and(|row| row.always_on);
 			let version = match builtins::find_builtin(builtins, &app) {
 				Some(package) => Some(package.manifest.version.clone()),
 				None => serving.and_then(|row| row.version),
 			};
 			if let Some(version) = version {
-				targets.push(WarmApp {
-					app,
-					version,
-					always_on,
-				});
+				targets.push(WarmApp { app, version });
 			}
 		}
 		Ok(targets)

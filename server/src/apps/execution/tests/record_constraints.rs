@@ -2210,6 +2210,17 @@ async fn semantic_specs_and_sources_reject_undecodable_records(
 	cleanup(f, &url, &schema).await;
 }
 
+fn uuid_array(ids: Vec<uuid::Uuid>) -> reinhardt::query::Value {
+	reinhardt::query::Value::Array(
+		reinhardt::query::ArrayType::Uuid,
+		Some(Box::new(
+			ids.into_iter()
+				.map(reinhardt::query::IntoValue::into_value)
+				.collect(),
+		)),
+	)
+}
+
 async fn set_task_dependencies_in(
 	tx: &mut aidash_server::database::native::Transaction,
 	task_id: uuid::Uuid,
@@ -2223,7 +2234,10 @@ async fn set_task_dependencies_in(
 		true,
 		|update| {
 			update
-				.value_expr(Alias::new("dependencies"), Expr::value(dependencies))
+				.value_expr(
+					Alias::new("dependencies"),
+					Expr::value(uuid_array(dependencies)),
+				)
 				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(task_id)));
 		},
 	)
@@ -2706,7 +2720,7 @@ async fn task_dependencies_enforce_existence_ownership_and_reverse_changes(
 						.expr(Expr::value("Direct"))
 						.expr(Expr::value("human"))
 						.expr(Expr::value("Work"))
-						.expr(Expr::value(vec![foreign.id]))
+						.expr(Expr::value(uuid_array(vec![foreign.id])))
 						.to_owned(),
 				);
 		},
