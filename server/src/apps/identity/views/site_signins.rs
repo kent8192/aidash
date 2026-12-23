@@ -19,7 +19,12 @@ pub async fn mine(
 	#[inject] actor: Actor,
 	Path(tenant): Path<String>,
 ) -> ViewResult<Response> {
-	response(service.mine(actor, tenant).await)
+	response(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.mine(outside, actor, tenant).await,
+		))
+		.await,
+	)
 }
 #[delete(
 	"/api/tenants/{tenant}/site-signins/mine/{domain}",
@@ -31,7 +36,12 @@ pub async fn delete_mine(
 	#[inject] actor: Actor,
 	Path((tenant, domain)): Path<(String, String)>,
 ) -> ViewResult<Response> {
-	response(service.delete_mine(actor, tenant, domain).await)
+	response(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.delete_mine(outside, actor, tenant, domain).await,
+		))
+		.await,
+	)
 }
 #[delete(
 	"/api/tenants/{tenant}/site-signins",
@@ -44,5 +54,14 @@ pub async fn administer(
 	Path(tenant): Path<String>,
 	Query(query): Query<AdministerQuery>,
 ) -> ViewResult<Response> {
-	response(service.administer(actor, tenant, query.subject).await)
+	response(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				service
+					.administer(outside, actor, tenant, query.subject)
+					.await
+			},
+		))
+		.await,
+	)
 }

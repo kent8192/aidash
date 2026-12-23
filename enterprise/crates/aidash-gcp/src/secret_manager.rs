@@ -31,6 +31,31 @@ pub struct SecretManager {
 	api: String,
 	metadata: String,
 }
+/// What Secret Manager answered to a request that reached it.
+enum Answer {
+	Done(Option<Value>),
+	/// 404
+	Missing,
+	/// 409
+	Conflict,
+}
+impl Answer {
+	fn value(self, missing_ok: bool) -> Result<Option<Value>> {
+		match self {
+			Self::Done(value) => Ok(value),
+			Self::Missing if missing_ok => Ok(None),
+			Self::Missing => Err(refused(reqwest::StatusCode::NOT_FOUND)),
+			Self::Conflict => Err(refused(reqwest::StatusCode::CONFLICT)),
+		}
+	}
+}
+fn refused(status: reqwest::StatusCode) -> Error {
+	Error::upstream(
+		aidash_application::upstream::Service::SecretStore,
+		"call",
+		format!("Secret Store request failed ({})", status.as_u16()),
+	)
+}
 impl SecretManager {
 	pub fn new(project: String, environment: String) -> Result<Self> {
 		if project.is_empty()
@@ -147,6 +172,14 @@ impl SecretManager {
 		body: Option<Value>,
 		missing_ok: bool,
 	) -> Result<Option<Value>> {
+		self.send(method, path, body).await?.value(missing_ok)
+	}
+	async fn send(
+		&self,
+		method: reqwest::Method,
+		path: &str,
+		body: Option<Value>,
+	) -> Result<Answer> {
 		let token = self.token().await?;
 		let mut request = self
 			.client
@@ -159,23 +192,14 @@ impl SecretManager {
 			.send()
 			.await
 			.map_err(aidash_integrations::http_error)?;
-		if response.status() == reqwest::StatusCode::NOT_FOUND && missing_ok {
-			return Ok(None);
+		match response.status() {
+			reqwest::StatusCode::NOT_FOUND => return Ok(Answer::Missing),
+			reqwest::StatusCode::CONFLICT => return Ok(Answer::Conflict),
+			reqwest::StatusCode::NO_CONTENT => return Ok(Answer::Done(None)),
+			status if !status.is_success() => return Err(refused(status)),
+			_ => {}
 		}
-		if !response.status().is_success() {
-			return Err(Error::upstream(
-				aidash_application::upstream::Service::SecretStore,
-				"call",
-				format!(
-					"Secret Store request failed ({})",
-					response.status().as_u16()
-				),
-			));
-		}
-		if response.status() == reqwest::StatusCode::NO_CONTENT {
-			return Ok(None);
-		}
-		Ok(Some(
+		Ok(Answer::Done(Some(
 			aidash_integrations::response::json(response, 1024 * 1024)
 				.await
 				.map_err(|_| {
@@ -185,39 +209,53 @@ impl SecretManager {
 						"Secret Store response is unavailable",
 					)
 				})?,
-		))
+		)))
 	}
 	async fn create_resource(&self, resource: &str, labels: Value) -> Result<()> {
+		if self.try_create(resource, labels).await? {
+			return Ok(());
+		}
+		Err(refused(reqwest::StatusCode::CONFLICT))
+	}
+	/// Creates an empty secret and reports `false` when its name is taken.
+	async fn try_create(&self, resource: &str, labels: Value) -> Result<bool> {
 		self.validate_resource(resource)?;
 		let secret = resource
 			.rsplit('/')
 			.next()
 			.ok_or_else(|| Error::Invalid("invalid Secret Store resource".into()))?;
-		self.call(
-			reqwest::Method::POST,
-			&format!("projects/{}/secrets?secretId={secret}", self.project),
-			Some(json!({
-				"replication": {"userManaged": {"replicas": [{"location": "us-central1"}]}},
-				"labels": labels,
-			})),
-			false,
-		)
-		.await?;
+		let body = json!({
+			"replication": {"userManaged": {"replicas": [{"location": "us-central1"}]}},
+			"labels": labels,
+		});
+		match self
+			.send(
+				reqwest::Method::POST,
+				&format!("projects/{}/secrets?secretId={secret}", self.project),
+				Some(body),
+			)
+			.await?
+		{
+			Answer::Conflict => Ok(false),
+			answer => answer.value(false).map(|_| true),
+		}
+	}
+	/// Creates a secret that a retried write may continue. It keeps the
+	/// versions of one that is already there.
+	async fn ensure_resource(&self, resource: &str, labels: Value) -> Result<()> {
+		self.validate_resource(resource)?;
+		if self
+			.call(reqwest::Method::GET, resource, None, true)
+			.await?
+			.is_none()
+		{
+			self.try_create(resource, labels).await?;
+		}
 		Ok(())
 	}
 	async fn create_oauth_resource(&self, id: Uuid) -> Result<()> {
-		let resource = self.connection_resource(id);
-		// Retried OAuth writes must preserve the existing version inventory.
-		self.validate_resource(&resource)?;
-		if self
-			.call(reqwest::Method::GET, &resource, None, true)
-			.await?
-			.is_some()
-		{
-			return Ok(());
-		}
-		self.create_resource(
-			&resource,
+		self.ensure_resource(
+			&self.connection_resource(id),
 			json!({"environment":self.environment,"oauth-id":id.to_string()}),
 		)
 		.await
@@ -270,17 +308,11 @@ impl SecretManager {
 		secret: &SecretString,
 	) -> Result<String> {
 		let resource = self.webhook_resource(trigger);
-		if self
-			.call(reqwest::Method::GET, &resource, None, true)
-			.await?
-			.is_none()
-		{
-			self.create_resource(
-				&resource,
-				json!({"environment": self.environment, "webhook-trigger-id": trigger.to_string()}),
-			)
-			.await?;
-		}
+		self.ensure_resource(
+			&resource,
+			json!({"environment": self.environment, "webhook-trigger-id": trigger.to_string()}),
+		)
+		.await?;
 		let payload = webhook::seal(tenant, trigger, secret)
 			.map_err(|_| Error::Invalid("invalid webhook signing secret".into()))?;
 		let version = self.add_version_bytes(&resource, &payload).await?;
@@ -512,8 +544,8 @@ impl Store for SecretManager {
 	async fn delete(&self, _tenant: &str, resource: &str) -> Result<()> {
 		self.validate_resource(resource)?;
 		self.call(reqwest::Method::DELETE, resource, None, true)
-			.await?;
-		Ok(())
+			.await
+			.map(drop)
 	}
 }
 #[cfg(test)]

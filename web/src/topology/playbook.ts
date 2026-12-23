@@ -542,12 +542,17 @@ export function isBuiltinAgent(id: string, version?: string): boolean {
   return version ? pinned === version : pinned !== undefined;
 }
 
+/** An omitted version and `latest` mean the same, so neither names one. */
 export function splitRef(ref: string): { id: string; version?: string } {
   const at = ref.lastIndexOf("@");
-  return at > 0
-    ? { id: ref.slice(0, at), version: ref.slice(at + 1) }
-    : { id: ref };
+  if (at <= 0) return { id: ref };
+  const id = ref.slice(0, at);
+  const version = ref.slice(at + 1);
+  return version === "latest" ? { id } : { id, version };
 }
+
+/** `latest` never selects a pre-release such as `1.0.0-rc.1`. */
+const isStable = (version: string) => !version.split("+")[0].includes("-");
 
 /** The recommended Agents this Playbook names. */
 export function recommendedAgents(playbook: Playbook): string[] {
@@ -570,7 +575,9 @@ export function missingAgents(
       (entry) =>
         entry.kind === "agent" &&
         entry.id === id &&
-        (version === undefined || entry.version === version),
+        (version === undefined
+          ? isStable(entry.version)
+          : entry.version === version),
     );
   });
 }

@@ -6,7 +6,7 @@ use aidash_domain::{
 	transactions::authority::SourceAdmission,
 };
 use async_trait::async_trait;
-use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, SimpleExpr};
+use reinhardt::query::{Alias, Expr, Query, SimpleExpr};
 use serde_json::Value;
 use uuid::Uuid;
 pub(crate) struct Scope<A> {
@@ -79,8 +79,13 @@ where
 			let query_bind_1 = run.id;
 			let query_bind_2 = coordinator;
 			let query_bind_3 = run.task_id;
-			crate::database::native::query_as(
-				&Query::select()
+			crate::database::lock_order::queries::query_optional_columns(
+				&mut **self.access.tx,
+				crate::database::lock_order::LockResource::AuthorizationRemoteAdmissions,
+				vec![crate::database::lock_order::LockKey::Uuid(query_bind_1)],
+				crate::database::lock_order::LockMode::Share,
+				None,
+				Query::select()
 					.columns([
 						Alias::new("tenant"),
 						Alias::new("credential_id"),
@@ -96,11 +101,9 @@ where
 							Expr::value(query_bind_3.to_owned()).into(),
 						],
 					))
-					.lock(reinhardt::query::LockType::Share)
-					.to_string(PostgresQueryBuilder),
+					.to_owned(),
+				&["tenant", "credential_id", "subject_chain", "description"],
 			)
-			.columns(&["tenant", "credential_id", "subject_chain", "description"])
-			.fetch_optional(&mut **self.access.tx)
 			.await?
 		};
 
@@ -136,8 +139,6 @@ where
 		self.access.task_resource(task).await.map_err(Into::into)
 	}
 }
-
-use reinhardt::query::QueryStatementBuilder as _;
 
 pub(in crate::apps::federation::transactions) mod persistence;
 

@@ -37,21 +37,17 @@ pub(crate) async fn lock_owner(
 	tenant: &str,
 	subject: &str,
 ) -> crate::Result<()> {
-	let (sql, values) = Query::select()
-		.expr(SimpleExpr::FunctionCall(
-			"pg_advisory_xact_lock".into_iden(),
-			vec![SimpleExpr::FunctionCall(
-				"hashtextextended".into_iden(),
-				vec![
-					// A JSON pair names one owner unambiguously.
-					Expr::value(json!([tenant, subject]).to_string()).into(),
-					Expr::value(OWNER_LOCK).into(),
-				],
-			)],
-		))
-		.build(PostgresQueryBuilder);
-	tx.execute(&sql, convert_values(values)).await?;
-	Ok(())
+	let key = json!([tenant, subject]).to_string();
+	crate::database::lock_order::advisory_xact(
+		tx,
+		crate::database::lock_order::LockResource::AdvisoryApprovalPreference,
+		crate::database::lock_order::LockKey::Text(key.clone()),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![Expr::value(key).into(), Expr::value(OWNER_LOCK).into()],
+		)],
+	)
+	.await
 }
 
 /// Reads a snake case enum stored as text.

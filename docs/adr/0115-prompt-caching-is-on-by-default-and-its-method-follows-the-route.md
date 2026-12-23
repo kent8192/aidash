@@ -90,3 +90,11 @@ Not taken:
 - **A WebSocket transport with `previous_response_id`.**
 
 The Sticky-routing id now reaches OpenAI on this route as well as OpenRouter. It stays the opaque HMAC of the Tenant and the Run.
+
+## Amendment (2026-12-22, #2133)
+
+With Task Models (`model: null`, #1154) and `Tenant Configurator`, writing `prompt_cache: "explicit"` only when an Agent pins an allowlisted model left Task Model Agents and `Tenant Configurator` without cache breakpoints, while forcing `"explicit"` rejected Runs whenever a person chose a model without explicit breakpoint support. Furthermore, [ADR 0203](0203-native-prompt-cache-goals.md) assigns prompt cache optimization to the Harness rather than to Agent behavior versioning.
+
+- **Omitted means enabled; `"off"` opts out.** An Agent definition that omits `prompt_cache` follows its effective model's Cache Mode at runtime: Aidash emits explicit cache breakpoints when the Run's resolved model `accepts_cache_breakpoints()`, and otherwise runs without breakpoints. Setting `"prompt_cache": "off"` disables Aidash-placed breakpoints. `"off"` does not disable provider-side automatic caching (such as ChatGPT plan or Gemini) and does not remove the Tenant Cache Salt or Sticky-routing id; the UI states this explicitly.
+- **No `"auto"` string; `"explicit"` accepted on read only.** New Agent definitions omit `prompt_cache` rather than writing `"explicit"` or introducing a new `"auto"` literal (keeping PostgreSQL's Agent validator compatible without rewriting existing definitions). Stored definitions that already carry `"prompt_cache": "explicit"` continue to read as enabled so recently registered Agents do not break, while new registrations reject `"explicit"`.
+- **Single runtime resolution and Cache Diagnostic attribution.** Breakpoint emission is resolved once after the Run's effective model (fixed or Task Model) is known, preserving existing rules: no breakpoints on catch-up or media-deferral steps, aligned summary continuation caching, and no OpenRouter-only controls on Keyless or Plan Connection routes. Removing the hard `require_prompt_cache` refusal is paired with recording the resolved cache decision and reason (`markers`, `provider_automatic`, `unsupported`, `off`) in the attempt's Cache Diagnostic (ADR 0203) so silent cache loss remains observable.

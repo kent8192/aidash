@@ -80,7 +80,7 @@ impl Reader {
 
 /// Resolve all Thread assignments and definitions in bounded query batches.
 pub(crate) async fn annotate(
-	lease: &mut Lease,
+	lease: &mut Lease<'_>,
 	thread: Uuid,
 	node: &str,
 	attachments: &mut [&mut ChannelAttachment],

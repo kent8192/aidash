@@ -10,6 +10,15 @@ struct BuiltinSemanticState {
 	embedding_calls: Arc<AtomicUsize>,
 	reflection_calls: Arc<AtomicUsize>,
 	replay_reflection: Arc<AtomicBool>,
+	/// Holds the next embedding request until the test releases it.
+	hold: Arc<std::sync::Mutex<Option<Hold>>>,
+}
+#[derive(Clone, Default)]
+struct Hold {
+	entered: Arc<tokio::sync::Notify>,
+	release: Arc<tokio::sync::Notify>,
+	/// Hold only a request whose input contains this text.
+	only: Option<&'static str>,
 }
 #[fixture]
 fn builtin_semantic_state() -> BuiltinSemanticState {
@@ -18,6 +27,7 @@ fn builtin_semantic_state() -> BuiltinSemanticState {
 		embedding_calls: Arc::new(AtomicUsize::new(0)),
 		reflection_calls: Arc::new(AtomicUsize::new(0)),
 		replay_reflection: Arc::new(AtomicBool::new(false)),
+		hold: Arc::default(),
 	}
 }
 #[fixture]
@@ -26,6 +36,7 @@ fn builtin_semantic_router(
 ) -> std::sync::Arc<Router> {
 	let fail = state.fail_embeddings;
 	let calls = state.embedding_calls;
+	let hold = state.hold;
 	let reflections = state.reflection_calls;
 	let replay_reflection = state.replay_reflection;
 	std::sync::Arc::new(
@@ -37,9 +48,22 @@ fn builtin_semantic_router(
 					let input = request.json::<serde_json::Value>().unwrap();
 					let fail = fail.clone();
 					let calls = calls.clone();
+					let text = input["input"].to_string();
+					let held = {
+						let mut slot = hold.lock().unwrap();
+						match slot.as_ref() {
+							Some(held) if held.only.is_none_or(|only| text.contains(only)) => {
+								slot.take()
+							}
+							_ => None,
+						}
+					};
 					async move {
 						calls.fetch_add(1, Ordering::SeqCst);
-						let text = input["input"].to_string();
+						if let Some(held) = held {
+							held.entered.notify_one();
+							held.release.notified().await;
+						}
 						if fail.load(Ordering::SeqCst) {
 							return reinhardt::Response::new(http::StatusCode::SERVICE_UNAVAILABLE);
 						}
@@ -127,7 +151,7 @@ fn index_change(
 	}
 }
 
-async fn projection_state(store: &Store, id: Uuid) -> Option<String> {
+pub(super) async fn projection_state(store: &Store, id: Uuid) -> Option<String> {
 	aidash_server::database::native::query_scalar(
 		&Query::select()
 			.column(Alias::new("state"))
@@ -140,8 +164,8 @@ async fn projection_state(store: &Store, id: Uuid) -> Option<String> {
 	.unwrap()
 }
 
-async fn recall(store: &Store, bank: &Bank, text: &str) -> Recall {
-	let operation = memory::Operation {
+fn recall_operation(bank: &Bank, text: &str) -> memory::Operation {
+	memory::Operation {
 		operation_id: Uuid::now_v7(),
 		provider: reference("aidash.memory"),
 		bank: bank.clone(),
@@ -153,7 +177,11 @@ async fn recall(store: &Store, bank: &Bank, text: &str) -> Recall {
 				max_tokens: 8192,
 			},
 		},
-	};
+	}
+}
+
+async fn recall(store: &Store, bank: &Bank, text: &str) -> Recall {
+	let operation = recall_operation(bank, text);
 	match memory::operate(store, &administrator(store).await, operation)
 		.await
 		.unwrap()
@@ -254,12 +282,16 @@ async fn builtin_memory_uses_thread_index_embedding(
 	.await
 	.unwrap();
 	assert_eq!(projection_state(&store, friday).await, None);
-	aidash_server::semantic::service::configure(
-		&store,
-		&actor,
-		thread,
-		index_change(&endpoint, 1, true, false),
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::semantic::service::configure(
+			outside,
+			&store,
+			&actor,
+			thread,
+			index_change(&endpoint, 1, true, false),
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	assert!(projection_state(&store, friday).await.is_some());
@@ -437,23 +469,32 @@ async fn builtin_memory_uses_thread_index_embedding(
 
 	// The warning counts the two vectors, excluding the pending projection.
 	// Disabling the index deletes the facts' embeddings, so it must be confirmed.
-	let refused = aidash_server::semantic::service::configure(
-		&store,
-		&actor,
-		thread,
-		index_change(&endpoint, 2, false, false),
-	)
-	.await;
+	let refused =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::semantic::service::configure(
+				outside,
+				&store,
+				&actor,
+				thread,
+				index_change(&endpoint, 2, false, false),
+			)
+			.await
+		}))
+		.await;
 	assert!(
 		matches!(&refused, Err(aidash_server::Error::Conflict(message)) if message.contains("deletes the embeddings of 2 memory facts")),
 		"unexpected unconfirmed change: {refused:?}"
 	);
-	aidash_server::semantic::service::configure(
-		&store,
-		&actor,
-		thread,
-		index_change(&endpoint, 2, false, true),
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::semantic::service::configure(
+			outside,
+			&store,
+			&actor,
+			thread,
+			index_change(&endpoint, 2, false, true),
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	assert_eq!(recall(&store, &bank, question).await, Recall::Empty);
@@ -480,12 +521,16 @@ async fn builtin_memory_uses_thread_index_embedding(
 		projection_state(&store, friday).await.as_deref(),
 		Some("DELETED")
 	);
-	aidash_server::semantic::service::configure(
-		&store,
-		&actor,
-		thread,
-		index_change(&endpoint, 3, true, false),
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::semantic::service::configure(
+			outside,
+			&store,
+			&actor,
+			thread,
+			index_change(&endpoint, 3, true, false),
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	assert_eq!(
@@ -585,8 +630,12 @@ pub(super) async fn missing_vector_replay(
 		.store(true, Ordering::SeqCst);
 	let embeddings = || fixture.state.embedding_calls.load(Ordering::SeqCst);
 	let before = embeddings();
-	let failed = reflect
-		.invoke(&ctx, query.clone(), "missing-vector")
+	let failed =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			reflect
+				.invoke(outside, &ctx, query.clone(), "missing-vector")
+				.await
+		}))
 		.await
 		.unwrap();
 	assert_eq!(failed["error"]["kind"], "memory_unavailable");
@@ -621,7 +670,12 @@ pub(super) async fn missing_vector_replay(
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
-	let replayed = reflect.invoke(&ctx, query, "missing-vector").await.unwrap();
+	let replayed =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			reflect.invoke(outside, &ctx, query, "missing-vector").await
+		}))
+		.await
+		.unwrap();
 	assert!(replayed.get("error").is_none(), "{replayed}");
 	assert_eq!(fixture.state.reflection_calls.load(Ordering::SeqCst), 2);
 	assert_eq!(
@@ -629,4 +683,268 @@ pub(super) async fn missing_vector_replay(
 		before + 1,
 		"replay must retain keyword fallback even after vector repair"
 	);
+}
+
+/// A configured bank whose two facts the Thread index has embedded: the
+/// Friday fact, returned, and one about plants.
+async fn embedded_bank(store: &Store, thread: Uuid) -> (Bank, Evidence, Uuid) {
+	let (proof, _) = super::review_lifecycle::journal_proof_with_bank(store, thread).await;
+	let actor = administrator(store).await;
+	let bank = Bank {
+		home: aidash_domain::nodes::NodeAddress::derived(store.deployment.as_str(), "acme")
+			.to_string(),
+		tenant: "acme".into(),
+		thread,
+		participant: None,
+	};
+	memory::operate(
+		store,
+		&actor,
+		memory::Operation {
+			operation_id: Uuid::now_v7(),
+			provider: reference("aidash.memory"),
+			bank: bank.clone(),
+			action: memory::Action::ConfigureBank {
+				expected_revision: 0,
+			},
+		},
+	)
+	.await
+	.unwrap();
+	let friday = Uuid::now_v7();
+	for (id, text) in [
+		(friday, "Releases are frozen on Fridays."),
+		(Uuid::now_v7(), "The office plants need water."),
+	] {
+		memory::mutate(
+			store,
+			&actor,
+			Mutation {
+				provider: reference("aidash.memory"),
+				..mutation(
+					&bank,
+					Change::Add {
+						id,
+						content: Content {
+							evidence: vec![proof.clone()],
+							..content(text)
+						},
+					},
+				)
+			},
+		)
+		.await
+		.unwrap();
+	}
+	tokio::time::timeout(std::time::Duration::from_secs(30), async {
+		while projection_state(store, friday).await.as_deref() != Some("READY") {
+			aidash_server::semantic::worker::sweep(store).await.unwrap();
+			tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+		}
+	})
+	.await
+	.expect("the Thread index embeds the facts");
+	(bank, proof, friday)
+}
+
+/// #1823: a recall commits before its query embedding (ADR 0224), so a policy
+/// change does not wait for the provider, and the recall that comes back
+/// under the changed policy delivers nothing.
+#[rstest]
+#[tokio::test]
+async fn a_policy_change_does_not_wait_for_a_recall_embedding_and_revokes_it(
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+	#[future(awt)]
+	#[from(builtin_semantic_provider)]
+	fixture: BuiltinSemanticProvider,
+) {
+	let endpoint = format!("{}/v1", fixture.server.url);
+	let database = database.await;
+	let (store, _registry, thread) = setup_endpoint(&database, bounds, &endpoint).await;
+	let (bank, _proof, _friday) = embedded_bank(&store, thread).await;
+	let actor = administrator(&store).await;
+	let held = Hold::default();
+	*fixture.state.hold.lock().unwrap() = Some(held.clone());
+	let recalling = tokio::spawn({
+		let (store, operation) = (
+			store.clone(),
+			recall_operation(&bank, "金曜日にデプロイしてもいい?"),
+		);
+		async move { memory::operate(&store, &actor, operation).await }
+	});
+	tokio::time::timeout(std::time::Duration::from_secs(30), held.entered.notified())
+		.await
+		.expect("the recall sends its query embedding");
+	let revision: i64 =
+		sqlx::query_scalar("SELECT revision FROM authorization_bundles WHERE tenant = 'acme'")
+			.fetch_one(store.pool.fixture_driver())
+			.await
+			.unwrap();
+	tokio::time::timeout(
+		std::time::Duration::from_secs(10),
+		aidash_server::authorization::Authorization {
+			pool: store.pool.clone(),
+		}
+		.replace(
+			"acme",
+			revision,
+			serde_json::from_value(json!({"tenant":"acme","subjects":{"alice":{"kind":"user"}},"policies":[
+				{"id":"all","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}},
+				{"id":"forget","effect":"deny","subjects":{"any":true},"actions":["memory.read"],"resources":{"kinds":["*"]}}
+			]}))
+			.unwrap(),
+			"deployment_administrator",
+		),
+	)
+	.await
+	.expect("the policy change must not wait for the recall's provider call")
+	.unwrap();
+	held.release.notify_one();
+	let outcome = recalling.await.unwrap();
+	assert!(
+		matches!(outcome, Err(aidash_server::Error::Forbidden)),
+		"a recall that comes back without memory.read delivers nothing: {outcome:?}"
+	);
+}
+
+/// #1823: a write to the bank does not wait for a recall's query embedding.
+/// The recall's delivery then sees the bank moved and reads again, replaying
+/// its saved embedding instead of calling the provider a second time.
+#[rstest]
+#[tokio::test]
+async fn a_write_during_a_recall_embedding_replays_it_without_a_second_request(
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+	#[future(awt)]
+	#[from(builtin_semantic_provider)]
+	fixture: BuiltinSemanticProvider,
+) {
+	let endpoint = format!("{}/v1", fixture.server.url);
+	let database = database.await;
+	let (store, _registry, thread) = setup_endpoint(&database, bounds, &endpoint).await;
+	let (bank, proof, friday) = embedded_bank(&store, thread).await;
+	let actor = administrator(&store).await;
+	let held = Hold::default();
+	*fixture.state.hold.lock().unwrap() = Some(held.clone());
+	let before = fixture.state.embedding_calls.load(Ordering::SeqCst);
+	let recalling = tokio::spawn({
+		let (store, actor) = (store.clone(), actor.clone());
+		let operation = recall_operation(&bank, "金曜日にデプロイしてもいい?");
+		async move { memory::operate(&store, &actor, operation).await }
+	});
+	tokio::time::timeout(std::time::Duration::from_secs(30), held.entered.notified())
+		.await
+		.expect("the recall sends its query embedding");
+	tokio::time::timeout(
+		std::time::Duration::from_secs(10),
+		memory::mutate(
+			&store,
+			&actor,
+			Mutation {
+				provider: reference("aidash.memory"),
+				..mutation(
+					&bank,
+					Change::Add {
+						id: Uuid::now_v7(),
+						content: Content {
+							evidence: vec![proof],
+							..content("The lobby clock runs fast.")
+						},
+					},
+				)
+			},
+		),
+	)
+	.await
+	.expect("the write must not wait for the recall's provider call")
+	.unwrap();
+	held.release.notify_one();
+	let outcome = recalling.await.unwrap().unwrap();
+	let memory::Outcome::Recall(Recall::Ready { units }) = outcome else {
+		panic!("the recall reads again after the write: {outcome:?}");
+	};
+	assert_eq!(units[0].id, friday, "the closest fact still ranks first");
+	assert_eq!(
+		fixture.state.embedding_calls.load(Ordering::SeqCst),
+		before + 1,
+		"the replay reuses the saved query embedding"
+	);
+}
+
+/// #1823: an indexer claims its entry, commits, and embeds with no transaction
+/// open. A writer that reschedules the entry meanwhile does not wait for the
+/// call, and the indexer that lost its claim publishes nothing.
+#[rstest]
+#[tokio::test]
+async fn an_indexer_that_lost_its_claim_during_the_embedding_publishes_nothing(
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+	#[future(awt)]
+	#[from(builtin_semantic_provider)]
+	fixture: BuiltinSemanticProvider,
+) {
+	let endpoint = format!("{}/v1", fixture.server.url);
+	let database = database.await;
+	let (store, _registry, thread) = setup_endpoint(&database, bounds, &endpoint).await;
+	let (bank, proof, _friday) = embedded_bank(&store, thread).await;
+	let actor = administrator(&store).await;
+	let held = Hold {
+		only: Some("lobby clock"),
+		..Hold::default()
+	};
+	*fixture.state.hold.lock().unwrap() = Some(held.clone());
+	let clock = Uuid::now_v7();
+	memory::mutate(
+		&store,
+		&actor,
+		Mutation {
+			provider: reference("aidash.memory"),
+			..mutation(
+				&bank,
+				Change::Add {
+					id: clock,
+					content: Content {
+						evidence: vec![proof],
+						..content("The lobby clock runs fast.")
+					},
+				},
+			)
+		},
+	)
+	.await
+	.unwrap();
+	let sweeping = tokio::spawn({
+		let store = store.clone();
+		async move { aidash_server::semantic::worker::sweep(&store).await }
+	});
+	tokio::time::timeout(std::time::Duration::from_secs(30), held.entered.notified())
+		.await
+		.expect("the indexer embeds the new fact");
+	tokio::time::timeout(
+		std::time::Duration::from_secs(10),
+		sqlx::query("UPDATE semantic_entries SET next_attempt = now() WHERE id = $1")
+			.bind(clock)
+			.execute(store.pool.fixture_driver()),
+	)
+	.await
+	.expect("the claimed entry must not stay locked during the call")
+	.unwrap();
+	held.release.notify_one();
+	sweeping.await.unwrap().unwrap();
+	assert_eq!(
+		projection_state(&store, clock).await.as_deref(),
+		Some("PENDING"),
+		"an indexer whose claim was lost publishes nothing"
+	);
+	tokio::time::timeout(std::time::Duration::from_secs(30), async {
+		while projection_state(&store, clock).await.as_deref() != Some("READY") {
+			aidash_server::semantic::worker::sweep(&store)
+				.await
+				.unwrap();
+			tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+		}
+	})
+	.await
+	.expect("the next sweep indexes the rescheduled entry");
 }
