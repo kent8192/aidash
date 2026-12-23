@@ -12,7 +12,11 @@ use super::archive::{JOURNALS, locked, update};
 use crate::{
 	Error, Result,
 	apps::{
-		execution::models::subnode_journal::JournalItem,
+		execution::{
+			capabilities::models::CoreOperations,
+			models::subnode_journal::{JournalItem, Stream},
+			repositories::external_agent_history,
+		},
 		knowledge::repositories::{closing_prefixes, memory_documents::phase2, purge},
 	},
 	authorization::execution::conductor::{settlement, work_queues},
@@ -27,7 +31,7 @@ use aidash_application::{OutsideTx, tenancy::TenancyScope};
 use aidash_domain::{
 	ControlSource, RunControlAction, RunPhase,
 	context::{Context, lifecycle::JournalState},
-	topology::{QueueItemStatus, journal::Event},
+	topology::{QueueItemStatus, journal::ErasedItem},
 };
 use chrono::{Duration, Utc};
 use reinhardt::query::{
@@ -41,13 +45,17 @@ use uuid::Uuid;
 /// How long the workers get to end a cancelled Run before the next look.
 const SETTLING: i64 = 10;
 
+/// How long an operation without an outcome gets before the next look.
+const UNSETTLED: i64 = 300;
+
 /// A Work Queue item that the Run worked on.
 struct Item {
-	card: Uuid,
-	subnode: Uuid,
+	stream: Stream,
 	queue: String,
 	item: String,
 	settled: bool,
+	/// What the item's own row states. Other work can quote it.
+	results: Vec<String>,
 }
 
 impl Store {
@@ -124,18 +132,30 @@ impl Store {
 			})
 			.await?;
 		purge::erase_run(outside, self, run).await?;
-		self.pool
+		let complete = self
+			.pool
 			.scoped_with(outside, &scope, async |tx| {
+				// An operation can outlast its Run, for example while a person has
+				// to say how it ended. The erasure looks again until none is left.
+				let complete = operations_erased(tx, run).await?;
 				update(tx, run, |update| {
-					update
-						.value("provider_activity_summary", Option::<Value>::None)
-						.value("erasure_pending", false)
-						.value("purge_pending", true);
+					update.value("provider_activity_summary", Option::<Value>::None);
+					if complete {
+						update
+							.value("erasure_pending", false)
+							.value("purge_pending", true);
+					} else {
+						update.value("maintenance_at", Utc::now() + Duration::seconds(UNSETTLED));
+					}
 				})
-				.await
+				.await?;
+				Ok(complete)
 			})
 			.await?;
-		self.prune_journal(outside, &scope, run).await
+		if complete {
+			self.prune_journal(outside, &scope, run).await?;
+		}
+		Ok(())
 	}
 
 	/// Stop what still works with the erased content. Returns whether the Run and
@@ -329,8 +349,17 @@ async fn items(tx: &mut Transaction, task: Uuid) -> Result<Vec<Item>> {
 			// The column also has states that `QueueItemStatus` does not name.
 			settled: serde_json::from_value::<QueueItemStatus>(json!(row.status))
 				.is_ok_and(QueueItemStatus::is_terminal),
-			card: row.card,
-			subnode: row.subnode,
+			results: ["/summary", "/error", "/pass/content"]
+				.iter()
+				.filter_map(|path| row.record.0.pointer(path)?.as_str())
+				.map(str::to_owned)
+				.collect(),
+			stream: Stream {
+				tenant: row.tenant,
+				node: row.node,
+				card: row.card,
+				subnode: row.subnode,
+			},
 			queue: row.queue,
 			item: row.item,
 		})
@@ -349,7 +378,11 @@ async fn redact(tx: &mut Transaction, run: Uuid) -> Result<()> {
 		None => vec![],
 	};
 	// The Card lock keeps a queue writer from publishing what it read before.
-	for card in items.iter().map(|item| item.card).collect::<BTreeSet<_>>() {
+	for card in items
+		.iter()
+		.map(|item| item.stream.card)
+		.collect::<BTreeSet<_>>()
+	{
 		settlement::lock_card_thread(&mut **tx, card).await?;
 	}
 	for task in item.into_iter().chain([task]).collect::<BTreeSet<_>>() {
@@ -391,20 +424,18 @@ async fn redact(tx: &mut Transaction, run: Uuid) -> Result<()> {
 		},
 	)
 	.await?;
-	for item in &items {
-		redact_item(tx, item).await?;
-	}
-	// The events are the replay source of the items.
+	// The events are the replay source of the rows. What they project is
+	// written again before the item's own row loses its evidence.
 	for item in &items {
 		redact_events(tx, item).await?;
 	}
-	for resource in [
-		LockResource::RunTaskSnapshots,
-		LockResource::MemoryJournalProofs,
-		LockResource::InferenceProgress,
-	] {
-		remove(tx, resource, run).await?;
+	for item in &items {
+		redact_item(tx, item).await?;
 	}
+	remove(tx, LockResource::RunTaskSnapshots, run).await?;
+	redact_operations(tx, run).await?;
+	remove(tx, LockResource::MemoryJournalProofs, run).await?;
+	remove(tx, LockResource::InferenceProgress, run).await?;
 	lock_order::execute_update_for_mode(
 		&mut **tx,
 		LockResource::Invocations,
@@ -425,7 +456,67 @@ async fn redact(tx: &mut Transaction, run: Uuid) -> Result<()> {
 	] {
 		remove(tx, resource, run).await?;
 	}
+	external_agent_history::erase(tx, run).await
+}
+
+/// Remove what the ended operations of the Run read and wrote.
+async fn redact_operations(tx: &mut Transaction, run: Uuid) -> Result<()> {
+	for operation in operations(tx, run).await? {
+		let Some((input, result)) = operation.erased() else {
+			continue;
+		};
+		if input == operation.input.0 && result == operation.result.0 {
+			continue;
+		}
+		lock_order::execute_update_for_mode(
+			&mut **tx,
+			LockResource::CoreOperations,
+			vec![LockKey::Uuid(operation.id)],
+			LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value("input", input)
+					.value("result", result)
+					.and_where(Expr::col("id").eq(Expr::value(operation.id)))
+					// Nothing may overwrite what a Runner recorded meanwhile.
+					.and_where(Expr::col("state").eq(operation.state.clone()))
+					.and_where(Expr::col("result").eq(Expr::value(operation.result.0.clone())));
+			},
+		)
+		.await?;
+	}
 	Ok(())
+}
+
+async fn operations(tx: &mut Transaction, run: Uuid) -> Result<Vec<CoreOperations>> {
+	CoreOperations::objects()
+		.filter(CoreOperations::field_run_id().eq(run))
+		.order_by(&["id"])
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(|error| FrameworkError::from(error).into())
+}
+
+impl CoreOperations {
+	fn erased(&self) -> Option<(Value, Value)> {
+		aidash_domain::capabilities::operations::erasure::erased(
+			&self.kind,
+			&self.state,
+			&self.input.0,
+			&self.result.0,
+			self.runner_instance.as_deref(),
+		)
+	}
+}
+
+/// Whether every operation of the Run has ended and lost its texts.
+async fn operations_erased(tx: &mut Transaction, run: Uuid) -> Result<bool> {
+	Ok(operations(tx, run).await?.iter().all(|operation| {
+		operation.erased().is_some_and(|(input, result)| {
+			input == operation.input.0 && result == operation.result.0
+		})
+	}))
 }
 
 /// Delete the rows that a table keeps for the Run.
@@ -448,13 +539,13 @@ async fn redact_item(tx: &mut Transaction, item: &Item) -> Result<()> {
 	let mut record: Value = lock_order::late::scalar_one(
 		&mut **tx,
 		LockResource::SubnodeJournalItems,
-		vec![LockKey::Uuid(item.subnode)],
+		vec![LockKey::Uuid(item.stream.subnode)],
 		LockMode::NoKeyUpdate,
 		// orm-query-exception: `lock_order` adds the row lock to this query
 		Query::select()
 			.column("record")
 			.from("subnode_journal_items")
-			.and_where(Expr::col("subnode").eq(Expr::value(item.subnode)))
+			.and_where(Expr::col("subnode").eq(Expr::value(item.stream.subnode)))
 			.and_where(named("queue", &item.queue))
 			.and_where(named("item", &item.item))
 			.to_owned(),
@@ -464,13 +555,13 @@ async fn redact_item(tx: &mut Transaction, item: &Item) -> Result<()> {
 	lock_order::execute_update_for_mode(
 		&mut **tx,
 		LockResource::SubnodeJournalItems,
-		vec![LockKey::Uuid(item.subnode)],
+		vec![LockKey::Uuid(item.stream.subnode)],
 		LockMode::NoKeyUpdate,
 		true,
 		|update| {
 			update
 				.value("record", record)
-				.and_where(Expr::col("subnode").eq(Expr::value(item.subnode)))
+				.and_where(Expr::col("subnode").eq(Expr::value(item.stream.subnode)))
 				.and_where(named("queue", &item.queue))
 				.and_where(named("item", &item.item));
 		},
@@ -480,43 +571,21 @@ async fn redact_item(tx: &mut Transaction, item: &Item) -> Result<()> {
 }
 
 async fn redact_events(tx: &mut Transaction, item: &Item) -> Result<()> {
-	let rows = lock_order::late::query_all(
-		&mut **tx,
-		LockResource::SubnodeJournalEvents,
-		vec![LockKey::Uuid(item.subnode)],
-		LockMode::NoKeyUpdate,
-		// orm-query-exception: `lock_order` adds the row lock to this query
-		Query::select()
-			.columns(["sequence", "event"])
-			.from("subnode_journal_events")
-			.and_where(Expr::col("subnode").eq(Expr::value(item.subnode)))
-			.order_by("sequence", Order::Asc)
-			.to_owned(),
-		None,
-	)
-	.await?;
-	for row in rows {
-		let mut event: Event = row.try_get("event")?;
-		if !event.change.erase_item_evidence(&item.queue, &item.item) {
-			continue;
-		}
-		let (sequence, event): (i64, _) = (row.try_get("sequence")?, serde_json::to_value(event)?);
-		lock_order::execute_update_for_mode(
-			&mut **tx,
-			LockResource::SubnodeJournalEvents,
-			vec![LockKey::Uuid(item.subnode)],
-			LockMode::NoKeyUpdate,
-			true,
-			|update| {
-				update
-					.value("event", event)
-					.and_where(Expr::col("subnode").eq(Expr::value(item.subnode)))
-					.and_where(Expr::col("sequence").eq(sequence));
-			},
-		)
-		.await?;
-	}
-	Ok(())
+	let mut erased = ErasedItem::new(
+		item.queue.clone(),
+		item.item.clone(),
+		item.results.iter().cloned(),
+	);
+	item.stream
+		.rewrite(&mut **tx, |events| {
+			for event in events.iter() {
+				erased.learn(&event.change);
+			}
+			for event in events {
+				event.change.erase(&erased);
+			}
+		})
+		.await
 }
 
 fn redact_record(record: &mut Value) {

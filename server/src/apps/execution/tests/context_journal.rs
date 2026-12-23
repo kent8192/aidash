@@ -1191,13 +1191,6 @@ async fn journal_lifecycle_terminal_save(
 	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (mut run, worker) = leased(&f, &app, &token).await;
 	assert!(!released(&f.store, run.id).await);
-	if !dreaming {
-		let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
-		Store::set_journal_dreaming(&mut tx, run.id, false)
-			.await
-			.unwrap();
-		tx.commit().await.unwrap();
-	}
 	project(&mut run, 3, 0);
 	let kind;
 	(run.state, kind) = match phase {
@@ -1215,6 +1208,13 @@ async fn journal_lifecycle_terminal_save(
 		.save_run(&TEST_FIXTURE, &run, worker, kind)
 		.await
 		.unwrap();
+	if !dreaming {
+		let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		Store::journal_not_extracted(&mut *tx, run.id)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+	}
 	let metadata: (String, String, i64, bool) = sqlx::query_as(
 		"SELECT journal_state, extraction_outcome, last_seq, grace_until = closed_at + interval '7 days' FROM run_context_journals WHERE run_id = $1"
 	).bind(run.id).fetch_one(f.store.pool.fixture_driver()).await.unwrap();
@@ -1684,6 +1684,19 @@ async fn journal_lifecycle_erase_preempts_lease_and_unsettled_proof(
 	.await
 	.unwrap();
 
+	let exchange = Uuid::new_v4();
+	let history = format!("/api/executions/{id}/external-agent-history/{exchange}");
+	let report = json!({"records":[{
+		"actor": "external_agent",
+		"source": "client",
+		"sequence": 1,
+		"session_id": "session",
+		"method": "session/prompt",
+		"payload": {"text": "observation 4"},
+	}]});
+	let (status, stored) = request(&app, &token, "PUT", &history, report.clone()).await;
+	assert_eq!(status, 200, "{stored}");
+
 	// The worker still holds the Run. Its journal is closed to readers at once,
 	// and nothing is redacted that the worker could write again.
 	f.store.erase_run_journal("acme", id).await.unwrap();
@@ -1766,6 +1779,19 @@ async fn journal_lifecycle_erase_preempts_lease_and_unsettled_proof(
 			.await
 			.unwrap();
 	assert_eq!(record, json!({}));
+	// The transcript of the External Agent is gone, and no late report returns it.
+	let exchanges: i64 =
+		sqlx::query_scalar("SELECT count(*) FROM external_agent_exchanges WHERE run_id=$1")
+			.bind(id)
+			.fetch_one(db)
+			.await
+			.unwrap();
+	assert_eq!(exchanges, 0);
+	for (method, body) in [("GET", Value::Null), ("PUT", report)] {
+		let (status, refused) = request(&app, &token, method, &history, body).await;
+		assert_eq!(status, 410, "{method}: {refused}");
+		assert_eq!(refused["code"], "journal_expired");
+	}
 	f.store.erase_run_journal("acme", id).await.unwrap();
 	assert!(journal_rows(&f.store, id).await.is_empty());
 	cleanup(f, &url, &schema).await;

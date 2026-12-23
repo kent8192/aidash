@@ -673,7 +673,7 @@ impl Store {
 					.pool
 					.scoped_with(outside, &scope, async |tx| {
 						fence(tx, run.id, worker).await?;
-						append(tx, run.id, &run.context).await
+						append(tx, run.id, &run.context, false).await
 					})
 					.await
 			})

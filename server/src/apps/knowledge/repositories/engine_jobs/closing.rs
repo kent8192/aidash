@@ -834,7 +834,8 @@ async fn prepare(
 		crate::semantic::native_memory::policy(lease, &binding.bank.tenant, &binding.provider)
 			.await?;
 	if !policy.learn_from_runs {
-		return Ok(());
+		// Nothing will be extracted, so retention does not wait for it.
+		return Store::journal_not_extracted(lease.tx().as_mut(), id).await;
 	}
 	let ranges = eligible(lease, &run, deadline).await?;
 	let bank = Bank {

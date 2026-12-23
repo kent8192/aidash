@@ -40,7 +40,9 @@ export function ExternalAgentChoice({
                 type="button"
                 variant="outline"
                 aria-describedby={`${request.id}-${choice}`}
-                onClick={() => void submit(() => humanAnswer(request.id, choice))}
+                onClick={() =>
+                  void submit(() => humanAnswer(request.id, choice))
+                }
               >
                 {t(key)}
               </Button>

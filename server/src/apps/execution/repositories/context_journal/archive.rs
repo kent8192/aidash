@@ -296,7 +296,15 @@ impl Store {
 					.add(Expr::col("maintenance_at").is_null())
 					.add(Expr::col("maintenance_at").lte(Expr::value(now))),
 			)
-			.order_by("maintenance_at", Order::Asc)
+			// Every journal waits since the time it became due. Neither new ones nor
+			// retries can hold back the others.
+			.order_by_expr(
+				SimpleExpr::from(Func::coalesce(vec![
+					Expr::col("maintenance_at").into(),
+					Expr::col("grace_until").into(),
+				])),
+				Order::Asc,
+			)
 			.order_by((JOURNALS, "run_id"), Order::Asc)
 			.limit(PAGE)
 			.to_string(PostgresQueryBuilder);
@@ -476,7 +484,9 @@ impl Store {
 		let published = self
 			.pool
 			.scoped_with(outside, scope, async |tx| {
-				// The locks of the digest and of the Tenant precede those of the Run.
+				// Lock the digest and the Tenant first, because this can wait for
+				// them. The locks of the Run come earlier in the order, so they are
+				// taken without waiting, and a conflict retries the publication.
 				let current = policy(tx, tenant).await?.journal_archive;
 				if let Some((reservations, ..)) = &archive {
 					staging::lock(tx, reservations).await?;

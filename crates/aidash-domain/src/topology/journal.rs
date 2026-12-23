@@ -4,6 +4,7 @@ mod erasure;
 use super::{QueueItemSpec, Topology, team::Work, work_queue::*};
 use crate::conductor_request::{ConductorRequestId, ConductorRequestKind, ItemScope, RequestStage};
 use chrono::{DateTime, Utc};
+pub use erasure::ErasedItem;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;

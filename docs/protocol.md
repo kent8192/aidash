@@ -298,8 +298,8 @@ enforces it.
 
 After grace, pending or partial Phase 1 extraction waits until the hard TTL
 (14 days after closing). At that deadline the removal outcome is
-`unextracted_expired`. Cancelled Runs and Runs with Dreaming disabled keep
-`not_applicable`. Maintenance handles up to two Runs at a time through Database
+`unextracted_expired`. Cancelled Runs and Runs that end while Dreaming is disabled
+get `not_applicable` and do not wait. Maintenance handles up to two Runs at a time through Database
 fair share and deletes at most 128 events per transaction. With archiving
 disabled, eligible journals expire directly. Otherwise the server compresses
 each Run as gzip JSONL, stages it in the blob store without an open transaction
@@ -322,8 +322,12 @@ Explicit erasure takes precedence over active work and retention. The server fir
 commits the Erased state as a read fence, for the Run and for every Run that read
 it or received a range of its journal. It then stops the ones that still work,
 removes their context, cached closing requests, model progress, tool inputs and
-results, goal verdicts and queue evidence, and withdraws the memory that was
-learned from them, with its versions. The events and the archive go last.
+results, External Agent reports, goal verdicts and queue evidence, and withdraws the
+memory that was learned from them, with its versions. In the Subnode Journal it also
+removes what the texts of other work quote from the erased queue item. Messages and
+Files that a Run published belong to their Thread and stay. A tool operation whose
+outcome is still unknown keeps its record until a person settles it, and the erasure
+waits for that. The events and the archive go last.
 Interrupted cleanup resumes from the durable fence, and no late writer can put the
 content back.
 

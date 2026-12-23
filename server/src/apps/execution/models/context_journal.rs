@@ -123,6 +123,35 @@ pub struct ContextCompactionAttempt {
 }
 
 impl RunContextJournal {
+	/// Whether the content of the Run was erased. An erasure that starts later
+	/// waits until this transaction ends, and then finds what it wrote.
+	pub(crate) async fn erased(
+		tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+		run: Uuid,
+	) -> crate::Result<bool> {
+		use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+		use aidash_domain::context::lifecycle::JournalState;
+		use reinhardt::db::orm::Model;
+		use reinhardt::query::{Expr, ExprTrait, Query};
+		let row = lock_order::late::query_optional(
+			tx,
+			LockResource::RunContextJournals,
+			vec![LockKey::Uuid(run)],
+			LockMode::KeyShare,
+			// orm-query-exception: `lock_order` adds the row lock to this query
+			Query::select()
+				.column("journal_state")
+				.from(Self::table_name())
+				.and_where(Expr::col("run_id").eq(Expr::value(run)))
+				.to_owned(),
+		)
+		.await?;
+		Ok(match row {
+			Some(row) => row.try_get::<JournalState>("journal_state")? == JournalState::Erased,
+			None => false,
+		})
+	}
+
 	/// Keep the state stable until the caller has finished reading raw events.
 	pub(crate) async fn require_events(
 		tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
