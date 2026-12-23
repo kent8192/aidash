@@ -973,7 +973,6 @@ async fn conclude_in(
 	reader: &dyn ConsumerReader,
 ) -> Result<PilotVerificationStepResult> {
 	let queue = &at.queue_name;
-	let root = at.root_thread_id;
 	let check = &sample.check;
 	if !state.state.queues.contains_key(queue) {
 		return Ok(PilotVerificationStepResult::Stale);

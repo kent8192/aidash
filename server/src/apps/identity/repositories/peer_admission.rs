@@ -1409,6 +1409,7 @@ impl PeerAdmissionRepository for Repository<'_> {
 						Ok(activation)
 					},
 				)
+				.await
 			}),
 		)
 		.await?;
@@ -1508,6 +1509,7 @@ impl PeerAdmissionRepository for Repository<'_> {
 						Ok((run, wait))
 					},
 				)
+				.await
 			},
 		))
 		.await

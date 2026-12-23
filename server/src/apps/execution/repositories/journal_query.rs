@@ -78,6 +78,7 @@ async fn authorized(store: &Store, run: &aidash_domain::Run) -> Result<Access> {
 		true,
 	)
 	.await
+	.map_err(Into::into)
 }
 
 async fn open_record(access: &mut Access, run: Uuid) -> Result<Record> {
@@ -584,6 +585,7 @@ async fn discard_operation(
 			Ok(true)
 		})
 		.await
+		.map_err(Into::into)
 }
 
 async fn finish_discard(
@@ -782,7 +784,7 @@ async fn recover(
 	let expected = store
 		.pool
 		.scoped_with(outside, &MAINTENANCE, async |tx| {
-			cleanup_record(tx, id, run, terminal).await
+			Ok(cleanup_record(tx, id, run, terminal).await?)
 		})
 		.await?;
 	let Some(expected) = expected else {
@@ -829,6 +831,7 @@ async fn recover(
 			Ok(())
 		})
 		.await
+		.map_err(Into::into)
 }
 
 #[cfg(test)]

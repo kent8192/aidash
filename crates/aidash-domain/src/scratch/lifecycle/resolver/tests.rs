@@ -132,7 +132,7 @@ fn handover_keeps_retirement_visible_during_replacement_and_save() {
 	let proof = P(R::RetiringProof {
 		generations: vec![FIRST],
 	});
-	assert_eq!(slot.wait_resolvers(), [proof.clone()]);
+	assert_eq!(slot.wait_resolvers(), std::slice::from_ref(&proof));
 	apply(
 		&mut slot,
 		Event::Place {

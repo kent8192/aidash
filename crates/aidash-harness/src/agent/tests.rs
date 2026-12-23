@@ -8866,9 +8866,11 @@ async fn changed_skill_record_revision_reloads_only_the_skill_context(mut canoni
 
 	assert_eq!(count(&canonical, "source.skill"), 2);
 	assert_eq!(count(&canonical, "source.memory"), 1);
-	let requests = canonical.backend.0.requests.lock().unwrap();
-	assert!(requests[1].instructions.contains("Pinned Skills: changed"));
-	drop(requests);
+	assert!(
+		canonical.backend.0.requests.lock().unwrap()[1]
+			.instructions
+			.contains("Pinned Skills: changed")
+	);
 	assert_eq!(count(&canonical, "provider.compatibility_rebuild"), 1);
 
 	// A second load of the same Skill bumps the revision without
@@ -10789,7 +10791,7 @@ fn card_denial(
 			}))
 			.unwrap();
 	}
-	aidash_domain::conductor_wait::CardWaitSnapshot::new(&ledger, Default::default())
+	*aidash_domain::conductor_wait::CardWaitSnapshot::new(&ledger, Default::default())
 		.evaluate(intent)
 		.map(|_| ())
 		.unwrap_err()

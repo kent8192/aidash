@@ -505,7 +505,7 @@ impl PendingObject {
 									.value("digest", hash.clone())
 									.value_expr(
 										"storage_generation",
-										Expr::value(target.generation.get()).into(),
+										Expr::value(target.generation.get()),
 									)
 									.and_where(Expr::col("id").eq(Expr::value(id)))
 									.and_where(Expr::col("tenant").eq(tenant.as_str()))

@@ -9,7 +9,7 @@ use aidash_application::{
 	OutsideTx, Result,
 	outside_tx::Within,
 	ports::authorization::run_details::{
-		InspectionPage, RunDetails, RunDetailsRepository, RunDetailsScope, StintPage,
+		InspectionPage, RunDetailsRepository, RunDetailsScope, StintPage,
 	},
 };
 use aidash_domain::{
@@ -250,7 +250,7 @@ impl RunDetailsScope for Scope<'_> {
 		id: Uuid,
 		local: bool,
 	) -> Result<Option<(aidash_domain::intervention::Summary, Option<String>)>> {
-		let tx = &mut **self.access.get().tx;
+		let tx = &mut **self.access_mut().tx;
 		let Some(summary) =
 			crate::apps::execution::repositories::interventions::summaries(tx, &[id])
 				.await?

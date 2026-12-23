@@ -2089,13 +2089,17 @@ async fn send_held_files(
 	who: &str,
 ) -> Result<bool> {
 	let exec = &state.runtime.queues[queue_name].executions[item_id];
-	let mut results = exec
-		.deliveries
-		.values()
-		.filter(|d| d.recipient == who)
-		.peekable();
-	if results.peek().is_none() || !results.all(Delivery::delivered) {
-		return Ok(false);
+	{
+		// Ends before the first await: its closure borrows `who`, and a future
+		// that holds it cannot be shown `Send`.
+		let mut results = exec
+			.deliveries
+			.values()
+			.filter(|d| d.recipient == who)
+			.peekable();
+		if results.peek().is_none() || !results.all(Delivery::delivered) {
+			return Ok(false);
+		}
 	}
 	if let Some(member) = seat_member(&state.runtime, who)
 		&& !files_follow(exec, who, Some(member.task), |_, _| false)

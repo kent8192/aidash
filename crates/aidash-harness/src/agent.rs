@@ -693,6 +693,8 @@ impl<'a> Executor<'a> {
 			};
 			dispatch.push((offset, tool, input, fixable[offset]));
 		}
+		// Lives only from the race to its match, so its size costs nothing.
+		#[allow(clippy::large_enum_variant)]
 		enum BatchEvent {
 			Interrupted,
 			/// A child ended without a result: it panicked or was aborted.
@@ -1621,6 +1623,8 @@ impl<'a> Executor<'a> {
 				});
 			}
 			let progress = std::sync::Arc::new(cache::Silent(probe));
+			// Lives only from the race to its match, so its size costs nothing.
+			#[allow(clippy::large_enum_variant)]
 			enum SummaryRace {
 				Interrupted(Result<InferenceInterruption>),
 				Completed {
@@ -3403,6 +3407,8 @@ impl<'a> Executor<'a> {
 						probe.strict = cache_features.rendering;
 					}
 					let progress = std::sync::Arc::new(progress);
+					// Lives only from the race to its match, so its size costs nothing.
+					#[allow(clippy::large_enum_variant)]
 					enum StepRace {
 						Interrupted(Result<InferenceInterruption>),
 						Revoked,
@@ -6298,6 +6304,7 @@ fn capture_declared_coverage(context: &mut Context, tools: &Tools, inference: bo
 }
 
 /// Source-specific adapters share fitting, prepared-state reuse and deferral.
+#[allow(clippy::too_many_arguments)]
 async fn prepare_tool_result(
 	outside: &mut aidash_application::OutsideTx,
 	home: &dyn ExecutionHome,
@@ -6541,6 +6548,7 @@ fn remote_budget(guard: Option<&dyn ExecutionAuthority>, error: Error) -> Error 
 
 /// A bound Authority Change needs the Run's lease to validate and narrow
 /// the call. Dispatch then needs that lease released to change policy.
+#[allow(clippy::too_many_arguments)]
 async fn invoke_sequential(
 	outside: &mut aidash_application::OutsideTx,
 	tool: &dyn ExecutionTool,

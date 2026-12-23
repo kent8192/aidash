@@ -467,6 +467,7 @@ struct SeatStep<'a> {
 impl Executor<'_> {
 	/// Execute one worker step for a direct External Agent seat without
 	/// invoking any Aidash LLM model.
+	#[allow(clippy::too_many_arguments)]
 	pub(super) async fn advance_external_agent_seat(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
@@ -996,6 +997,7 @@ impl Executor<'_> {
 		self.advance_seat(outside, run, step, Some(turn)).await
 	}
 
+	#[allow(clippy::too_many_arguments)]
 	async fn send_answer(
 		&self,
 		outside: &mut aidash_application::OutsideTx,

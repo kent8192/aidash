@@ -89,6 +89,7 @@ async fn heartbeat(
 ///   isolated task the step and the renewals started, is drained before this
 ///   returns or a panic goes on. Recovery and settlement therefore never
 ///   overlap a renewal, a progress write or the physical rollback of one.
+#[allow(clippy::too_many_arguments)]
 async fn keepalive<T>(
 	outside: &mut OutsideTx,
 	admitted: AdmittedRun,

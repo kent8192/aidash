@@ -61,7 +61,7 @@ impl WorkQueueState {
 		if self.stopped || gate.is_closed() {
 			return Ok(Vec::new());
 		}
-		if !gate.is_active() && !(occasion.enqueued && self.items.len() > config.threshold()) {
+		if !(gate.is_active() || occasion.enqueued && self.items.len() > config.threshold()) {
 			return Ok(Vec::new());
 		}
 		let waiting: Vec<String> = self

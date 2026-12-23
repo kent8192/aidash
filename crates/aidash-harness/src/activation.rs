@@ -70,7 +70,6 @@ impl RecoveryPace {
 struct RecoveryGuard<'a> {
 	pace: &'a std::sync::Mutex<RecoveryPace>,
 	notify: &'a Notify,
-	cadence: Duration,
 	start_epoch: u64,
 	finished: bool,
 }
@@ -83,11 +82,7 @@ impl RecoveryGuard<'_> {
 			.finish_claimed();
 		self.notify.notify_waiters();
 	}
-	fn finish_idle(self) {
-		let cadence = self.cadence;
-		self.finish_idle_with(cadence);
-	}
-	fn finish_idle_with(mut self, delay: Duration) {
+	fn finish_idle(mut self, delay: Duration) {
 		self.finished = true;
 		self.pace
 			.lock()
@@ -196,7 +191,7 @@ impl Runtime {
 			tokio::time::sleep(activation::MIN_RETRY_FLOOR).await;
 		}
 	}
-	fn try_start_recovery(&self, cadence: Duration) -> Option<RecoveryGuard<'_>> {
+	fn try_start_recovery(&self) -> Option<RecoveryGuard<'_>> {
 		let start_epoch = self
 			.recovery_pace
 			.lock()
@@ -205,7 +200,6 @@ impl Runtime {
 		Some(RecoveryGuard {
 			pace: &self.recovery_pace,
 			notify: &self.recovery_notify,
-			cadence,
 			start_epoch,
 			finished: false,
 		})
@@ -555,7 +549,7 @@ impl Runtime {
 					if *stopping.borrow() {
 						break;
 					}
-				} else if recovery_due && let Some(guard) = self.try_start_recovery(cadence) {
+				} else if recovery_due && let Some(guard) = self.try_start_recovery() {
 					audited_last = false;
 					let mut claimed = None;
 					let mut idle_delay = None;
@@ -624,7 +618,7 @@ impl Runtime {
 								cadence,
 							)
 						});
-						guard.finish_idle_with(delay);
+						guard.finish_idle(delay);
 						if let Err(error) = result {
 							tracing::warn!(%error,"activation recovery deferred");
 							outside.continue_after(error)?;
