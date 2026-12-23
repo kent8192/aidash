@@ -610,6 +610,7 @@ pub fn map_application_error(error: &Error) -> BoundaryFailure {
 		| Error::Unprocessable(_)
 		| Error::TaskModel(_)
 		| Error::Refused(_)
+		| Error::ToolRefused(_)
 		| Error::ProjectionRetired(_) => {
 			BoundaryFailure::Application(ApplicationFailureCode::InvalidRequest)
 		}
@@ -665,7 +666,9 @@ pub fn map_application_error(error: &Error) -> BoundaryFailure {
 
 fn map_domain_error(error: &aidash_domain::Error) -> BoundaryFailure {
 	match error {
-		aidash_domain::Error::ScratchSettings(_) | aidash_domain::Error::Invalid(_) => {
+		aidash_domain::Error::ScratchSettings(_)
+		| aidash_domain::Error::Invalid(_)
+		| aidash_domain::Error::ToolRefused(_) => {
 			BoundaryFailure::Application(ApplicationFailureCode::InvalidRequest)
 		}
 		aidash_domain::Error::Conflict(_) => {
