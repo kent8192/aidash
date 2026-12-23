@@ -31,6 +31,7 @@ import {
   MIN_BATCH_MINUTES,
   ownFollow,
 } from "./follow.ts";
+import { type Messages, messages } from "./i18n.ts";
 import {
   AGGREGATIONS,
   canAdministerKgi,
@@ -104,13 +105,30 @@ function htmlResponse(body: string, status = 200): Response {
   });
 }
 
-const invalid = (message: string) => new AppApiError(message, "INVALID", 422);
-const forbidden = (message: string) =>
-  new AppApiError(message, "FORBIDDEN", 403);
-const notFound = (message: string) =>
-  new AppApiError(message, "NOT_FOUND", 404);
-const conflict = (message: string) =>
-  new AppApiError(message, "VERSION_CONFLICT", 409);
+/** Wording that waits until the viewer's language is known. */
+type Say = (m: Messages) => string;
+
+/** A refusal of this app's own, worded when it is shown. */
+class Refusal extends AppApiError {
+  constructor(
+    readonly say: Say,
+    code: string,
+    status: number,
+  ) {
+    super(say(messages("en")), code, status);
+  }
+}
+
+const invalid = (say: Say) => new Refusal(say, "INVALID", 422);
+const forbidden = (say: Say) => new Refusal(say, "FORBIDDEN", 403);
+const notFound = (say: Say) => new Refusal(say, "NOT_FOUND", 404);
+const conflict = (say: Say) => new Refusal(say, "VERSION_CONFLICT", 409);
+
+function wordError(err: AppApiError, m: Messages): string {
+  return err instanceof Refusal
+    ? err.say(m)
+    : m.apiRefused(err.code, err.message);
+}
 
 interface Placement {
   placementId: string | null;
@@ -170,16 +188,16 @@ function texts(form: FormData, name: string): string[] {
   ];
 }
 
-function requiredText(form: FormData, name: string, label: string): string {
+function requiredText(form: FormData, name: string, label: Say): string {
   const value = text(form, name);
-  if (!value) throw invalid(`${label} is required.`);
+  if (!value) throw invalid((m) => m.fieldRequired(label(m)));
   return value;
 }
 
-function requiredNumber(form: FormData, name: string, label: string): number {
+function requiredNumber(form: FormData, name: string, label: Say): number {
   const value = Number(requiredText(form, name, label));
   if (!Number.isFinite(value)) {
-    throw invalid(`${label} must be a valid number.`);
+    throw invalid((m) => m.fieldNumber(label(m)));
   }
   return value;
 }
@@ -188,20 +206,21 @@ function requiredNumber(form: FormData, name: string, label: string): number {
 function choice<T extends string>(
   form: FormData,
   name: string,
-  label: string,
+  label: Say,
   allowed: readonly T[],
   fallback: T,
 ): T {
   const value = text(form, name) || fallback;
-  if (!allowed.includes(value as T)) throw invalid(`${label} is not known.`);
+  if (!allowed.includes(value as T))
+    throw invalid((m) => m.fieldUnknown(label(m)));
   return value as T;
 }
 
 function paceThreshold(form: FormData, fallback: number): number {
   if (!text(form, "pace_threshold")) return fallback;
-  const value = requiredNumber(form, "pace_threshold", "Pace threshold");
+  const value = requiredNumber(form, "pace_threshold", (m) => m.fPaceShort);
   if (value <= 0 || value > 1) {
-    throw invalid("Pace threshold must be above 0 and at most 1.");
+    throw invalid((m) => m.paceRange);
   }
   return value;
 }
@@ -212,7 +231,7 @@ function timeZone(form: FormData, fallback: string): string {
     new Intl.DateTimeFormat("en", { timeZone: value });
     return value;
   } catch {
-    throw invalid(`"${value}" is not a time zone.`);
+    throw invalid((m) => m.badTimeZone(value));
   }
 }
 
@@ -220,7 +239,7 @@ function deadline(form: FormData): string | null {
   const value = text(form, "deadline");
   if (!value) return null;
   const at = Date.parse(value);
-  if (Number.isNaN(at)) throw invalid("Deadline must be an ISO-8601 time.");
+  if (Number.isNaN(at)) throw invalid((m) => m.badDeadline);
   return new Date(at).toISOString();
 }
 
@@ -228,7 +247,7 @@ function successor(form: FormData, state: LoadedReport): string | null {
   const id = text(form, "successor_id");
   if (!id) return null;
   if (!state.people.some((p) => p.id === id && p.kind === "member")) {
-    throw invalid(`Successor "${id}" is not a member in your view.`);
+    throw invalid((m) => m.badSuccessor(id));
   }
   return id;
 }
@@ -236,9 +255,7 @@ function successor(form: FormData, state: LoadedReport): string | null {
 /** The version the person saw. Acting on another one would act unseen (d9). */
 function requireShownVersion(form: FormData, record: { version: number }) {
   if (Number(text(form, "expected_version")) !== record.version) {
-    throw conflict(
-      `This changed since you opened it (now v${record.version}). Look at it again.`,
-    );
+    throw conflict((m) => m.changedSince(record.version));
   }
 }
 
@@ -247,13 +264,13 @@ async function readForm(request: Request): Promise<FormData> {
   try {
     return await request.formData();
   } catch {
-    throw invalid("The form could not be read.");
+    throw invalid((m) => m.formUnreadable);
   }
 }
 
 function requireReadableNode(viewer: ViewerContext, node: string) {
   if (!viewer.readableNodes.includes(node)) {
-    throw forbidden("Node is outside your readable view.");
+    throw forbidden((m) => m.nodeOutside);
   }
 }
 
@@ -268,9 +285,7 @@ function requireCollection(
 ): CollectionStatus & { id: string } {
   const collection = managedCollection(state.collections, node, kind);
   if (!collection) {
-    throw invalid(
-      `Reports is not set up in ${node}: it has no ${kind} Collection of its own there. An administrator of the Node can set it up.`,
-    );
+    throw invalid((m) => m.collectionMissing(node, kind));
   }
   return collection;
 }
@@ -338,7 +353,7 @@ async function requireScriptTool(
 ): Promise<{ bundledApp: string | null }> {
   const at = pin.lastIndexOf("@");
   if (at <= 0 || at === pin.length - 1) {
-    throw invalid(`"${pin}" must name a Script tool as id@version.`);
+    throw invalid((m) => m.scriptPin(pin));
   }
   try {
     const { scriptTool } = await client.graphql<{
@@ -352,7 +367,7 @@ async function requireScriptTool(
     return scriptTool;
   } catch (err) {
     if (err instanceof AppApiError && err.code === "NOT_FOUND") {
-      throw invalid(`Script tool "${pin}" was not found in ${node}.`);
+      throw invalid((m) => m.scriptNotFound(pin, node));
     }
     throw err;
   }
@@ -369,12 +384,12 @@ async function measurementChoice(
   const measurementMethod = choice(
     form,
     "measurement_method",
-    "Measurement method",
+    (m) => m.fMethod,
     MEASUREMENT_METHODS,
     current?.measurementMethod ?? "certified_script",
   );
   if (kind === "kgi" && measurementMethod === "self_reported") {
-    throw invalid("A number a model wrote never counts for a KGI.");
+    throw invalid((m) => m.modelNeverKgi);
   }
   let scriptToolVersion: string | null = null;
   let marketplaceVersion: string | null = null;
@@ -389,7 +404,7 @@ async function measurementChoice(
     marketplaceVersion =
       text(form, "marketplace_version") || current?.marketplaceVersion || null;
     if (!marketplaceVersion) {
-      throw invalid("Name the Marketplace measurement as id@version.");
+      throw invalid((m) => m.marketplacePin);
     }
   }
   if (
@@ -402,11 +417,10 @@ async function measurementChoice(
     marketplaceVersion &&
     marketplaceVersion !== (current?.marketplaceVersion ?? null)
   ) {
-    const tool = await requireScriptTool(client, node, marketplaceVersion);
+    const pin = marketplaceVersion;
+    const tool = await requireScriptTool(client, node, pin);
     if (tool.bundledApp !== null) {
-      throw invalid(
-        `"${marketplaceVersion}" comes with an app; it is not a Marketplace measurement.`,
-      );
+      throw invalid((m) => m.notMarketplace(pin));
     }
   }
   return { measurementMethod, scriptToolVersion, marketplaceVersion };
@@ -472,6 +486,11 @@ class ReportsRequest {
     return this.placement.settings;
   }
 
+  /** The viewer's language. */
+  get m(): Messages {
+    return messages(this.state.viewer.locale);
+  }
+
   get retentionDays(): number {
     return retentionMonthsToDays(this.settings.measurement_retention_months);
   }
@@ -494,6 +513,7 @@ class ReportsRequest {
           renderRetentionDriftBanner(
             this.driftedRetention(),
             this.retentionDays,
+            state.viewer.locale,
           ),
       ),
       status,
@@ -593,9 +613,7 @@ class ReportsRequest {
         this.state.kpis,
       );
       if (count >= limit) {
-        throw invalid(
-          `The limit of ${limit} is reached (${count} active). End one first, or ask a Tenant Administrator to raise the limit.`,
-        );
+        throw invalid((m) => m.limitReached(limit, count));
       }
       const marker = collection.marker as { id: string; version: number };
       try {
@@ -621,12 +639,10 @@ class ReportsRequest {
 
   async setUpCollections(form: FormData): Promise<Response> {
     const { viewer, collections } = this.state;
-    const node = requiredText(form, "node", "Node");
+    const node = requiredText(form, "node", (m) => m.fNode);
     requireReadableNode(viewer, node);
     if (!administers(viewer, node)) {
-      throw forbidden(
-        `Only administrators of ${node} may set Reports up there.`,
-      );
+      throw forbidden((m) => m.setupForbidden(node));
     }
     const missing = neededCollections(collections, viewer.defaultNode).filter(
       (c) => c.node === node && c.state === "missing",
@@ -646,29 +662,27 @@ class ReportsRequest {
       );
       await this.claim(node, kind, createCollection.id);
     }
-    return this.done(`Reports is set up in ${node}.`);
+    return this.done(this.m.didSetUp(node));
   }
 
   /** An administrator hands an existing Collection to Reports, by its ID. */
   async adoptCollection(form: FormData): Promise<Response> {
     const { viewer, collections } = this.state;
-    const node = requiredText(form, "node", "Node");
-    const kind = choice(form, "kind", "Kind", COLLECTION_KINDS, "kgi");
-    const id = requiredText(form, "collection_id", "Collection");
+    const node = requiredText(form, "node", (m) => m.fNode);
+    const kind = choice(form, "kind", (m) => m.fKind, COLLECTION_KINDS, "kgi");
+    const id = requiredText(form, "collection_id", (m) => m.fCollection);
     requireReadableNode(viewer, node);
     if (!administers(viewer, node)) {
-      throw forbidden(
-        `Only administrators of ${node} may give Reports a Collection there.`,
-      );
+      throw forbidden((m) => m.adoptForbidden(node));
     }
     const found = neededCollections(collections, viewer.defaultNode).find(
       (c) => c.node === node && c.kind === kind && c.state === "foreign",
     );
     if (found?.id !== id) {
-      throw conflict("That Collection is no longer waiting to be adopted.");
+      throw conflict((m) => m.adoptGone);
     }
     await this.claim(node, kind, id);
-    return this.done(`Reports now uses the ${kind} Collection of ${node}.`);
+    return this.done(this.m.didAdopt(kind, node));
   }
 
   private claim(
@@ -691,20 +705,12 @@ class ReportsRequest {
     const { viewer } = this.state;
     const nodes = viewer.readableNodes.filter((n) => administers(viewer, n));
     if (nodes.length === 0) {
-      throw forbidden(
-        "Only Tenant Administrators or Node Administrators may update measurement retention.",
-      );
+      throw forbidden((m) => m.retentionForbidden);
     }
     const updated = await this.syncRetention(nodes);
     let expired = 0;
     for (const node of nodes) expired += await this.expireMeasurements(node);
-    return this.done(
-      `${
-        updated.length > 0
-          ? `Updated measurement retention to ${this.retentionDays} days on: ${updated.join(", ")}.`
-          : `Measurement retention is already ${this.retentionDays} days on every Node you administer.`
-      }${expired > 0 ? ` ${expired} older measurements expired.` : ""}`,
-    );
+    return this.done(this.m.didRetention(this.retentionDays, updated, expired));
   }
 
   // --- The previous Report (F13) ---
@@ -749,31 +755,35 @@ class ReportsRequest {
 
   async createKgi(form: FormData): Promise<Response> {
     const { viewer } = this.state;
-    const scope = choice(form, "scope", "Scope", ["node", "tenant"], "node");
+    const scope = choice(
+      form,
+      "scope",
+      (m) => m.fScope,
+      ["node", "tenant"],
+      "node",
+    );
     if (scope === "tenant") {
       if (!viewer.isTenantAdmin) {
-        throw forbidden("Only Tenant Administrators may set Tenant KGIs.");
+        throw forbidden((m) => m.tenantKgiForbidden);
       }
       if (viewer.defaultNode === null) {
-        throw forbidden(
-          "Tenant KGIs live in the Tenant's default Node, which is outside this view.",
-        );
+        throw forbidden((m) => m.tenantOutside);
       }
     }
     const node =
       scope === "tenant"
         ? (viewer.defaultNode as string)
-        : requiredText(form, "node", "Node");
+        : requiredText(form, "node", (m) => m.fNode);
     requireReadableNode(viewer, node);
     if (!administers(viewer, node)) {
-      throw forbidden(`Only administrators of ${node} may set its Node KGIs.`);
+      throw forbidden((m) => m.nodeKgiForbidden(node));
     }
     requireCollection(this.state, node, "kgi");
     const data: KgiData = {
       scope,
-      name: requiredText(form, "name", "KGI name"),
+      name: requiredText(form, "name", (m) => m.fKgiName),
       ...meaning(form),
-      target: requiredNumber(form, "target", "Target"),
+      target: requiredNumber(form, "target", (m) => m.fTarget),
       deadline: deadline(form),
       timeZone: timeZone(form, effectiveTimeZone(viewer)),
       ...(await measurementChoice(this.client, form, "kgi", node, null)),
@@ -793,23 +803,23 @@ class ReportsRequest {
       scope === "tenant" ? "tenant" : node,
     );
     await this.syncRetention([node]);
-    return this.done(`Created KGI "${data.name}".`);
+    return this.done(this.m.didCreateKgi(data.name));
   }
 
   /** The KGI as the Report shows it, for a viewer who may decide about it. */
   private decidableKgi(
     id: string,
-    action: string,
+    action: keyof Messages["kgiForbidden"],
   ): { shown: EvaluatedKgi; record: RecordEntry<KgiData> } {
     const { report, kgis, viewer } = this.state;
     const shown = report.kgis.find((k) => k.id === id);
     const record = kgis.find((k) => k.id === id);
-    if (!shown || !record) throw notFound("KGI not found.");
+    if (!shown || !record) throw notFound((m) => m.kgiNotFound);
     if (!canAdministerKgi(shown, viewer)) {
-      throw forbidden(`Not authorized to ${action} this KGI.`);
+      throw forbidden((m) => m.kgiForbidden[action]);
     }
     if (shown.lifecycle === "ended") {
-      throw invalid("Ended KGIs cannot be edited or reopened.");
+      throw invalid((m) => m.kgiIsEnded);
     }
     return { shown, record };
   }
@@ -827,7 +837,7 @@ class ReportsRequest {
     const patch = changedOnly(
       {
         ...(text(form, "target")
-          ? { target: requiredNumber(form, "target", "Target") }
+          ? { target: requiredNumber(form, "target", (m) => m.fTarget) }
           : {}),
         ...(text(form, "pace_threshold")
           ? { paceThreshold: paceThreshold(form, 0) }
@@ -848,7 +858,7 @@ class ReportsRequest {
         patch,
       );
     }
-    return this.done(`Updated KGI "${record.data.name}".`);
+    return this.done(this.m.didUpdateKgi(record.data.name));
   }
 
   /** An unchanged successor may have left; only a new one must be a member. */
@@ -875,15 +885,13 @@ class ReportsRequest {
         endedBy: this.state.viewer.subject,
       },
     );
-    return this.done(
-      `Ended KGI "${record.data.name}". Linked KPIs now show "KGI ended".`,
-    );
+    return this.done(this.m.didEndKgi(record.data.name));
   }
 
   async takeOverKgi(id: string, form: FormData): Promise<Response> {
-    const { shown, record } = this.decidableKgi(id, "take over");
+    const { shown, record } = this.decidableKgi(id, "takeOver");
     if (shown.lifecycle !== "awaiting_takeover") {
-      throw invalid("This KGI is not waiting for anyone to take it over.");
+      throw invalid((m) => m.notAwaitingTakeover);
     }
     requireShownVersion(form, record);
     await updateRecord(
@@ -892,7 +900,7 @@ class ReportsRequest {
       record,
       { ownerId: this.state.viewer.subject },
     );
-    return this.done(`Took over KGI "${record.data.name}".`);
+    return this.done(this.m.didTakeOver(record.data.name));
   }
 
   async certifyKgi(id: string, form: FormData): Promise<Response> {
@@ -908,32 +916,28 @@ class ReportsRequest {
         certifiedAt: this.now.toISOString(),
       },
     );
-    return this.done(
-      `Certified KGI "${record.data.name}" measurement at v${record.version}.`,
-    );
+    return this.done(this.m.didCertifyKgi(record.data.name, record.version));
   }
 
   // --- KPIs ---
 
   private requireServableKgi(id: string, node: string): void {
     if (!servableKgis(this.state.report.kgis, node).some((k) => k.id === id)) {
-      throw invalid(
-        `A KPI in ${node} serves an active KGI of that Node, or a Tenant KGI.`,
-      );
+      throw invalid((m) => m.kgiNotServable(node));
     }
   }
 
   async createKpi(form: FormData): Promise<Response> {
-    const dutyId = requiredText(form, "duty_id", "Duty");
-    const kgiId = requiredText(form, "kgi_id", "Served KGI");
+    const dutyId = requiredText(form, "duty_id", (m) => m.fDuty);
+    const kgiId = requiredText(form, "kgi_id", (m) => m.fServedKgi);
     const duty = this.state.duties.find((d) => d.id === dutyId);
-    if (!duty) throw invalid("That Duty is outside your view.");
+    if (!duty) throw invalid((m) => m.dutyOutside);
     this.requireServableKgi(kgiId, duty.node);
     requireCollection(this.state, duty.node, "kpi");
     const data: KpiData = {
-      name: requiredText(form, "name", "KPI name"),
+      name: requiredText(form, "name", (m) => m.fKpiName),
       ...meaning(form),
-      target: requiredNumber(form, "target", "Target"),
+      target: requiredNumber(form, "target", (m) => m.fTarget),
       timeZone: timeZone(form, effectiveTimeZone(this.state.viewer)),
       ...(await measurementChoice(this.client, form, "kpi", duty.node, null)),
       kgiId,
@@ -941,9 +945,7 @@ class ReportsRequest {
       status: "active",
     };
     await this.admit("kpi", duty.node, data, "duty_kpi", dutyId);
-    return this.done(
-      `Created KPI "${data.name}" (uncertified until reviewed).`,
-    );
+    return this.done(this.m.didCreateKpi(data.name));
   }
 
   private shownKpi(id: string): RecordEntry<KpiData> {
@@ -952,7 +954,7 @@ class ReportsRequest {
       (k) => k.id === id,
     );
     const record = kpis.find((k) => k.id === id);
-    if (!shown || !record) throw notFound("KPI not found.");
+    if (!shown || !record) throw notFound((m) => m.kpiNotFound);
     return record;
   }
 
@@ -973,7 +975,7 @@ class ReportsRequest {
     const patch = changedOnly(
       {
         ...(text(form, "target")
-          ? { target: requiredNumber(form, "target", "Target") }
+          ? { target: requiredNumber(form, "target", (m) => m.fTarget) }
           : {}),
         ...meaning(form, record.data),
         kgiId,
@@ -995,15 +997,13 @@ class ReportsRequest {
         patch,
       );
     }
-    return this.done(`Updated KPI "${record.data.name}".`);
+    return this.done(this.m.didUpdateKpi(record.data.name));
   }
 
   async certifyKpi(id: string, form: FormData): Promise<Response> {
     const record = this.shownKpi(id);
     if (!administers(this.state.viewer, record.node)) {
-      throw forbidden(
-        "Only Tenant Administrators or the Duty's Node Administrators may certify KPIs.",
-      );
+      throw forbidden((m) => m.kpiCertifyForbidden);
     }
     requireShownVersion(form, record);
     await insertRecord(
@@ -1016,9 +1016,7 @@ class ReportsRequest {
         certifiedAt: this.now.toISOString(),
       },
     );
-    return this.done(
-      `Certified KPI "${record.data.name}" at v${record.version}.`,
-    );
+    return this.done(this.m.didCertifyKpi(record.data.name, record.version));
   }
 
   // --- Measurements ---
@@ -1032,9 +1030,9 @@ class ReportsRequest {
       ...report.uncertifiedKpis,
     ].find((i) => `${i.node}|${i.id}` === ref);
     if (!indicator) {
-      throw invalid("Select an indicator in your view that has not ended.");
+      throw invalid((m) => m.indicatorUnknown);
     }
-    const value = requiredNumber(form, "value", "Value");
+    const value = requiredNumber(form, "value", (m) => m.fNumber);
     await insertRecord(
       this.client,
       requireCollection(this.state, indicator.node, "measurement"),
@@ -1049,7 +1047,7 @@ class ReportsRequest {
     );
     await this.syncRetention([indicator.node]);
     return this.done(
-      `Recorded manual measurement (${value} ${indicator.unit}) for "${indicator.name}".`,
+      this.m.didMeasure(String(value), indicator.unit, indicator.name),
     );
   }
 
@@ -1065,22 +1063,21 @@ class ReportsRequest {
 
   private requireOwnFollow(id: string): OwnFollow {
     const found = this.ownFollows().find((f) => f.record.id === id);
-    if (!found) throw notFound("Follow not found.");
+    if (!found) throw notFound((m) => m.followNotFound);
     return found;
   }
 
   /** Why this person cannot follow Reports, or null. */
-  private followProblem(): string | null {
+  private followProblem(): Say | null {
     const { viewer, collections } = this.state;
-    if (viewer.defaultNode === null) {
-      return "Report Duties live in the Tenant's default Node, which is outside this view.";
+    const node = viewer.defaultNode;
+    if (node === null) {
+      return (m) => m.followOutside;
     }
-    if (!managedCollection(collections, viewer.defaultNode, "follow")) {
-      return `Reports is not set up in ${viewer.defaultNode} yet. An administrator of that Node can set it up.`;
+    if (!managedCollection(collections, node, "follow")) {
+      return (m) => m.followNotSetUp(node);
     }
-    return this.placement.placementId
-      ? null
-      : "This Placement has no page a notice could open.";
+    return this.placement.placementId ? null : (m) => m.followNoPage;
   }
 
   followDrawer(id: string | null): Response {
@@ -1091,7 +1088,7 @@ class ReportsRequest {
         this.settings,
         problem ? [] : this.ownFollows(),
         problem || id === null ? null : this.requireOwnFollow(id),
-        problem,
+        problem?.(this.m) ?? null,
       ),
     );
   }
@@ -1101,14 +1098,14 @@ class ReportsRequest {
     const mode = choice(
       form,
       "mode",
-      "Scope",
+      (m) => m.fScope,
       ["all_followed", "selected"],
       "all_followed",
     );
     const picked = (name: string, readable: readonly string[]) => {
       const ids = mode === "selected" ? texts(form, name) : [];
       if (ids.some((id) => !readable.includes(id))) {
-        throw invalid("The selection names something outside your view.");
+        throw invalid((m) => m.selectionOutside);
       }
       return ids;
     };
@@ -1125,26 +1122,26 @@ class ReportsRequest {
       mode === "selected" &&
       nodeIds.length + dutyIds.length + kgiIds.length === 0
     ) {
-      throw invalid("Select at least one Node, Duty or KGI to follow.");
+      throw invalid((m) => m.selectionEmpty);
     }
     let batchMinutes: number | null = null;
     if (text(form, "every_time") !== "true") {
       batchMinutes = text(form, "batch_minutes")
-        ? requiredNumber(form, "batch_minutes", "Batch interval")
+        ? requiredNumber(form, "batch_minutes", (m) => m.fBatchInterval)
         : this.settings.default_follow_rules.default_batch_minutes;
       if (
         !Number.isInteger(batchMinutes) ||
         batchMinutes < MIN_BATCH_MINUTES ||
         batchMinutes > MAX_BATCH_MINUTES
       ) {
-        throw invalid(
-          `Batch interval must be ${MIN_BATCH_MINUTES} to ${MAX_BATCH_MINUTES} whole minutes.`,
+        throw invalid((m) =>
+          m.batchRange(MIN_BATCH_MINUTES, MAX_BATCH_MINUTES),
         );
       }
     }
-    const name = requiredText(form, "name", "Name");
+    const name = requiredText(form, "name", (m) => m.fName);
     if ([...name].length > MAX_NAME_CHARS) {
-      throw invalid(`Name must be at most ${MAX_NAME_CHARS} characters.`);
+      throw invalid((m) => m.nameTooLong(MAX_NAME_CHARS));
     }
     const { tenant_kgis, administered_node_kgis, requested_duties } =
       this.settings.default_follow_rules;
@@ -1185,10 +1182,8 @@ class ReportsRequest {
     await this.reload();
     const created = this.requireOwnFollow(id);
     return this.page(
-      renderAlertBanner(
-        `Added the follow "${data.name}". Confirm its Report Duty to be told of changes.`,
-        "success",
-      ) + renderFollowDutyButton(created, this.state),
+      renderAlertBanner(this.m.didAddFollow(data.name), "success") +
+        renderFollowDutyButton(created, this.state, this.state.viewer.locale),
     );
   }
 
@@ -1205,10 +1200,10 @@ class ReportsRequest {
     const stale =
       duty && (before.batchMinutes === null) !== (data.batchMinutes === null);
     return this.page(
-      renderAlertBanner(`Saved the follow "${data.name}".`, "success") +
+      renderAlertBanner(this.m.didSaveFollow(data.name), "success") +
         (duty
           ? renderAlertBanner(
-              `The Report Duty "${duty.name}" keeps the Duties it listens to${stale ? " and how it gathers them" : ""}. If you changed those, edit the Duty too.`,
+              this.m.dutyKeepsOwn(duty.name, Boolean(stale)),
               "warning",
             )
           : ""),
@@ -1220,14 +1215,16 @@ class ReportsRequest {
     const { record, data } = this.requireOwnFollow(id);
     requireShownVersion(form, record);
     await updateRecord(this.client, collection, record, { status: "ended" });
-    return this.done(
-      `Ended the follow "${data.name}". Its Report Duty tells you nothing more.`,
-    );
+    return this.done(this.m.didEndFollow(data.name));
   }
 
   // --- Routes ---
 
-  drawer(kind: string, id: string | null): Response {
+  drawer(
+    kind: string,
+    id: string | null,
+    dutyId: string | null = null,
+  ): Response {
     const { state, settings } = this;
     if (kind === "follow") return this.followDrawer(id);
     if (kind === "kgi") {
@@ -1237,20 +1234,22 @@ class ReportsRequest {
           : renderKgiEditDrawer(
               this.decidableKgi(id, "edit").record,
               settings.default_follow_rules.default_pace_threshold_ratio,
+              state.viewer.locale,
+              state.people,
             ),
       );
     }
     if (kind === "kpi") {
       return htmlResponse(
         id === null
-          ? renderKpiCreateDrawer(state, settings)
+          ? renderKpiCreateDrawer(state, settings, dutyId)
           : renderKpiEditDrawer(state, this.shownKpi(id)),
       );
     }
     if (kind === "measurement" && id === null) {
       return htmlResponse(renderMeasurementDrawer(state));
     }
-    throw notFound("Not found.");
+    throw notFound((m) => m.notFound);
   }
 
   /** A refused write leaves the Report on the screen, with the reason above. */
@@ -1259,7 +1258,7 @@ class ReportsRequest {
       return await this.write(parts, form);
     } catch (err) {
       if (!(err instanceof AppApiError)) throw err;
-      return this.page(renderAlertBanner(err.message), err.status);
+      return this.page(renderAlertBanner(wordError(err, this.m)), err.status);
     }
   }
 
@@ -1300,7 +1299,7 @@ class ReportsRequest {
       case "follows/:id/end":
         return this.endFollow(id, form);
       default:
-        throw notFound("Not found.");
+        throw notFound((m) => m.notFound);
     }
   }
 }
@@ -1313,25 +1312,25 @@ function meaning(
   return {
     unit: current
       ? text(form, "unit") || current.unit
-      : requiredText(form, "unit", "Unit"),
+      : requiredText(form, "unit", (m) => m.fUnit),
     direction: choice(
       form,
       "direction",
-      "Direction",
+      (m) => m.fDirectionShort,
       DIRECTIONS,
       current?.direction ?? "higher_is_better",
     ),
     period: choice(
       form,
       "period",
-      "Period",
+      (m) => m.fPeriod,
       PERIODS,
       current?.period ?? "month",
     ),
     aggregation: choice(
       form,
       "aggregation",
-      "Aggregation",
+      (m) => m.fAggregation,
       AGGREGATIONS,
       current?.aggregation ?? "sum",
     ),
@@ -1344,12 +1343,11 @@ export function createHandler(
   const apiUrl = options?.apiUrl ?? resolveDefaultApiUrl();
 
   return async function fetch(request: Request): Promise<Response> {
+    // Until the viewer is known, the browser says which language to use.
+    let m = messages(request.headers.get("accept-language"));
     const token = request.headers.get(VIEWER_TOKEN_HEADER)?.trim() || "";
     if (!token) {
-      return htmlResponse(
-        renderAlertBanner("Missing viewer session token."),
-        401,
-      );
+      return htmlResponse(renderAlertBanner(m.noSession), 401);
     }
     try {
       const { pathname } = new URL(request.url);
@@ -1359,7 +1357,7 @@ export function createHandler(
         .map(decodeURIComponent);
       const method = request.method.toUpperCase();
       if (method !== "GET" && method !== "POST") {
-        throw new AppApiError("Method not allowed.", "INVALID", 405);
+        throw new Refusal((m) => m.methodNotAllowed, "INVALID", 405);
       }
       const form = method === "POST" ? await readForm(request) : null;
       const page = await ReportsRequest.open(
@@ -1371,18 +1369,23 @@ export function createHandler(
         options?.now ?? (() => new Date()),
         method === "POST" && pathname === "/open",
       );
+      m = page.m;
       if (form) return await page.post(parts, form);
       if (pathname === "/" || pathname === "/view") return page.page();
       if (parts[0] === "forms" && (parts.length === 2 || parts.length === 3)) {
-        return page.drawer(parts[1], parts[2] ?? null);
+        return page.drawer(
+          parts[1],
+          parts[2] ?? null,
+          new URL(request.url).searchParams.get("duty_id"),
+        );
       }
       if (pathname === "/duty-template/reports.follow") {
         return page.followDrawer(null);
       }
-      throw notFound("Not found.");
+      throw notFound((m) => m.notFound);
     } catch (err) {
       if (err instanceof AppApiError) {
-        return htmlResponse(renderAlertBanner(err.message), err.status);
+        return htmlResponse(renderAlertBanner(wordError(err, m)), err.status);
       }
       const message = err instanceof Error ? err.message : String(err);
       return htmlResponse(

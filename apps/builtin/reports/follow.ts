@@ -9,6 +9,7 @@
  */
 
 import { fieldAuthors } from "./history.ts";
+import { messages } from "./i18n.ts";
 import type {
   DefaultFollowRules,
   DutyItem,
@@ -166,6 +167,8 @@ export interface FollowedItem {
 
 /** A Report with the Duties and Tasks its rows came from. */
 export interface FollowSource {
+  /** Whose language the items are worded in. */
+  viewer: { locale: string };
   report: FullReport;
   duties: readonly DutyItem[];
   tasks: readonly TaskItem[];
@@ -236,7 +239,7 @@ export function followedDuties(
 }
 
 function show(value: number | null): string {
-  return value === null ? "none" : String(value);
+  return value === null ? "—" : String(value);
 }
 
 /**
@@ -247,6 +250,17 @@ export function followedItems(
   follow: FollowData,
   source: FollowSource,
 ): FollowedItem[] {
+  const m = messages(source.viewer.locale);
+  const goalWord = {
+    met: m.goalMet,
+    not_yet_met: m.goalNotYet,
+    impossible: m.goalImpossible,
+  };
+  const budgetWord = {
+    ok: m.budgetOk,
+    soft_limit: m.budgetSoft,
+    hard_limit: m.budgetHard,
+  };
   const { report } = source;
   const scope = scopeOf(follow, source);
   const items: Array<Omit<FollowedItem, "salt"> & { node: string | null }> = [];
@@ -276,7 +290,9 @@ export function followedItems(
       node: decision.node,
       key: `decision:${decision.cardId ?? decision.id}`,
       state: "pending",
-      label: `Waiting for you: ${decision.title ?? decision.kind}`,
+      label: m.noticeWaiting(
+        decision.title ?? m.decisionKinds[decision.kind] ?? m.decisionOther,
+      ),
     });
   }
   for (const kgi of report.kgis.filter(scope.kgi)) {
@@ -327,8 +343,8 @@ export function followedItems(
     items.push({
       node: stop.node,
       key: `stopped:${stop.id}`,
-      state: stop.kind === "hard_limit" ? "stopped" : stop.reason,
-      label: stop.title,
+      state: stop.dutyStop ?? "stopped",
+      label: `${m.stoppedKinds[stop.kind]}: ${stop.title}`,
     });
   }
   const heard = new Set(followedDuties(follow, source).map((d) => d.id));
@@ -338,7 +354,7 @@ export function followedItems(
       node: row.node,
       key: `duty:${row.dutyId}`,
       state: String(row.finishedCount),
-      label: `${row.dutyName}: ${row.finishedCount} finished Tasks`,
+      label: m.noticeFinished(row.dutyName, row.finishedCount),
     });
   }
   for (const goal of report.goalJudgments) {
@@ -347,7 +363,7 @@ export function followedItems(
       node: goal.node,
       key: `goal:${goal.taskId}`,
       state: goal.judgment,
-      label: `${goal.title}: ${goal.judgment.replaceAll("_", " ")}`,
+      label: `${goal.title}: ${goalWord[goal.judgment]}`,
     });
   }
   for (const budget of report.spend.budgets) {
@@ -360,7 +376,7 @@ export function followedItems(
       node: budget.node,
       key: `budget:${budget.ref}`,
       state: budget.status,
-      label: `Budget ${budget.label}: ${budget.status.replaceAll("_", " ")}`,
+      label: `Budget ${budget.label}: ${budgetWord[budget.status]}`,
     });
   }
   return items.flatMap(({ node, ...item }): FollowedItem[] => {

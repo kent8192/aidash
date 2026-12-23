@@ -272,14 +272,32 @@ export interface PaceEvaluation {
   elapsedShare: number | null;
   deltaRatio: number | null;
   threshold: number;
-  reason?: string;
+  /** Why pace is not judged. */
+  reason?: PaceReason;
 }
+
+export type PaceReason =
+  | "ended"
+  | "awaiting_takeover"
+  | "no_value"
+  | "no_deadline"
+  | "invalid_period"
+  | "proposed";
+
+/** What an indicator's Certification no longer covers, or never did. */
+export type CertificationReason =
+  | { code: "authority_unknown" }
+  | { code: "history_gone"; version: number }
+  | { code: "changed"; meaning: string[]; measurement: string[] }
+  | { code: "no_marketplace_version" }
+  | { code: "marketplace_not_measured"; pin: string };
 
 export interface CertificationEvaluation {
   state: "certified" | "uncertified" | "invalidated";
-  label: string;
   certifiedVersion: number | null;
-  reason: string | null;
+  /** The Marketplace measurement whose choice is the Certification. */
+  marketplaceVersion: string | null;
+  reason: CertificationReason | null;
   certifierLeft: boolean;
   certifiedBy: string | null;
   certifiedAt: string | null;
@@ -357,23 +375,37 @@ export interface LimitWarning {
   targetId: string;
   currentCount: number;
   limit: number;
-  message: string;
+  /** The Node or Duty the limit is about; null for the Tenant. */
+  name: string | null;
 }
+
+/** Why a Record is not what it claims to be. */
+export type RecordProblem =
+  | {
+      code: "missing" | "unknown" | "not_number" | "not_time" | "not_text";
+      field: string;
+    }
+  | { code: "duty_outside_node"; name: string };
 
 /** A Record the Report leaves out, and why. */
 export interface IgnoredRecord {
   kind: CollectionKind;
   id: string;
   node: string;
-  reason: string;
+  reason: RecordProblem;
 }
 
 export interface StoppedWorkItem {
   id: string;
   kind: "stuck_task" | "stopped_duty" | "failed_measurement" | "hard_limit";
+  /** The name of the Card, Duty, indicator or Budget. */
   title: string;
   node: string | null;
-  reason: string;
+  /** Why the Duty stopped. */
+  dutyStop?: DutyStop;
+  /** What the failed measurement reported. */
+  error?: string | null;
+  spent?: { amount: number; hardLimit: number | null; currency: string };
   cardId?: string;
   dutyId?: string;
   kgiId?: string;
@@ -388,7 +420,6 @@ export interface DutyFinishedRow {
   node: string;
   finishedCount: number;
   delta: number | null;
-  tasksPath: string;
 }
 
 export interface GoalJudgmentRow {
@@ -569,44 +600,51 @@ function isTimestamp(value: unknown): value is string {
   return typeof value === "string" && !Number.isNaN(Date.parse(value));
 }
 
+function problem(
+  code: Exclude<RecordProblem["code"], "duty_outside_node">,
+  field: string,
+): RecordProblem {
+  return { code, field };
+}
+
 /** What is wrong with the fields a KGI and a KPI share, or null. */
-function indicatorProblem(data: Record<string, unknown>): string | null {
-  if (!isText(data.name)) return "name is missing";
-  if (!isText(data.unit)) return "unit is missing";
+function indicatorProblem(data: Record<string, unknown>): RecordProblem | null {
+  if (!isText(data.name)) return problem("missing", "name");
+  if (!isText(data.unit)) return problem("missing", "unit");
   if (!DIRECTIONS.includes(data.direction as Direction)) {
-    return "direction is not known";
+    return problem("unknown", "direction");
   }
   if (!PERIODS.includes(data.period as IndicatorPeriod)) {
-    return "period is not known";
+    return problem("unknown", "period");
   }
   if (!AGGREGATIONS.includes(data.aggregation as IndicatorAggregation)) {
-    return "aggregation is not known";
+    return problem("unknown", "aggregation");
   }
   if (
     !MEASUREMENT_METHODS.includes(data.measurementMethod as MeasurementMethod)
   ) {
-    return "measurement method is not known";
+    return problem("unknown", "measurementMethod");
   }
   if (
     data.target !== null &&
     data.target !== undefined &&
     (typeof data.target !== "number" || !Number.isFinite(data.target))
   ) {
-    return "target is not a number";
+    return problem("not_number", "target");
   }
   if (
     data.deadline !== null &&
     data.deadline !== undefined &&
     !isTimestamp(data.deadline)
   ) {
-    return "deadline is not a time";
+    return problem("not_time", "deadline");
   }
   if (
     data.status !== undefined &&
     data.status !== "active" &&
     data.status !== "ended"
   ) {
-    return "status is not known";
+    return problem("unknown", "status");
   }
   for (const key of [
     "timeZone",
@@ -615,7 +653,7 @@ function indicatorProblem(data: Record<string, unknown>): string | null {
     "successorId",
     "ownerId",
   ]) {
-    if (!isOptionalText(data[key])) return `${key} is not text`;
+    if (!isOptionalText(data[key])) return problem("not_text", key);
   }
   return null;
 }
@@ -624,48 +662,51 @@ function indicatorProblem(data: Record<string, unknown>): string | null {
 export function recordProblem(
   kind: "kgi" | "kpi" | "measurement" | "certification",
   data: Record<string, unknown>,
-): string | null {
+): RecordProblem | null {
   switch (kind) {
     case "kgi":
       if (data.scope !== "tenant" && data.scope !== "node") {
-        return "scope is not known";
+        return problem("unknown", "scope");
       }
       return indicatorProblem(data);
     case "kpi":
-      if (!isText(data.kgiId)) return "the served KGI is missing";
-      if (!isText(data.dutyId)) return "the Duty is missing";
+      if (!isText(data.kgiId)) return problem("missing", "kgiId");
+      if (!isText(data.dutyId)) return problem("missing", "dutyId");
       return indicatorProblem(data);
     case "measurement":
-      if (!isText(data.indicatorId)) return "the indicator is missing";
-      if (!isTimestamp(data.measuredAt)) return "measuredAt is not a time";
+      if (!isText(data.indicatorId)) return problem("missing", "indicatorId");
+      if (!isTimestamp(data.measuredAt))
+        return problem("not_time", "measuredAt");
       if (
         data.status !== undefined &&
         data.status !== "ok" &&
         data.status !== "failed"
       ) {
-        return "status is not known";
+        return problem("unknown", "status");
       }
       if (
         data.status !== "failed" &&
         (typeof data.value !== "number" || !Number.isFinite(data.value))
       ) {
-        return "value is not a number";
+        return problem("not_number", "value");
       }
-      return isOptionalText(data.error) ? null : "error is not text";
+      return isOptionalText(data.error) ? null : problem("not_text", "error");
     case "certification":
       if (data.targetKind !== "kgi" && data.targetKind !== "kpi") {
-        return "the certified kind is not known";
+        return problem("unknown", "targetKind");
       }
       if (!isText(data.targetKind === "kgi" ? data.kgiId : data.kpiId)) {
-        return "the certified indicator is missing";
+        return problem("missing", `${data.targetKind}Id`);
       }
       if (
         !Number.isInteger(data.certifiedVersion) ||
         (data.certifiedVersion as number) < 1
       ) {
-        return "the certified version is missing";
+        return problem("missing", "certifiedVersion");
       }
-      return isTimestamp(data.certifiedAt) ? null : "certifiedAt is not a time";
+      return isTimestamp(data.certifiedAt)
+        ? null
+        : problem("not_time", "certifiedAt");
   }
 }
 
@@ -1080,6 +1121,11 @@ export function resolvePeriodBounds(
   }
 }
 
+/** Whether values add up over the period, so that a share of them is expected by now. */
+export function accumulates(aggregation: IndicatorAggregation): boolean {
+  return aggregation === "sum" || aggregation === "count";
+}
+
 export function evaluatePace(params: {
   target: number | null;
   current: number | null;
@@ -1110,7 +1156,7 @@ export function evaluatePace(params: {
       elapsedShare: null,
       deltaRatio: null,
       threshold,
-      reason: params.lifecycle === "ended" ? "KGI ended" : "awaiting takeover",
+      reason: params.lifecycle,
     };
   }
   if (params.target === null || params.current === null) {
@@ -1120,7 +1166,7 @@ export function evaluatePace(params: {
       elapsedShare: null,
       deltaRatio: null,
       threshold,
-      reason: "missing value or target",
+      reason: "no_value",
     };
   }
   if (params.period === "cumulative" && !params.deadline) {
@@ -1130,12 +1176,13 @@ export function evaluatePace(params: {
       elapsedShare: null,
       deltaRatio: null,
       threshold,
-      reason: "cumulative without deadline",
+      reason: "no_deadline",
     };
   }
 
-  // Latest-value KGIs compare directly against target (no elapsed-share scaling).
-  if (params.aggregation === "latest") {
+  // A latest value and an average do not add up over the period, so they compare
+  // directly against the target (no elapsed-share scaling).
+  if (!accumulates(params.aggregation)) {
     if (params.target === 0) {
       const worse =
         params.direction === "higher_is_better"
@@ -1195,7 +1242,7 @@ export function evaluatePace(params: {
       elapsedShare: null,
       deltaRatio: null,
       threshold,
-      reason: "invalid period window",
+      reason: "invalid_period",
     };
   }
 
@@ -1392,27 +1439,21 @@ export function aggregateMeasurements(params: {
   return result;
 }
 
-const MEANING_LABELS: Record<string, string> = {
-  unit: "unit",
-  direction: "direction",
-  period: "period",
-  aggregation: "aggregation",
-  kgiId: "served KGI",
-};
-const MEASUREMENT_LABELS: Record<string, string> = {
-  measurementMethod: "measurement method",
-  scriptToolVersion: "script version",
-  marketplaceVersion: "marketplace version",
-};
+const MEANING_FIELDS = [
+  "unit",
+  "direction",
+  "period",
+  "aggregation",
+  "kgiId",
+] as const;
 
 function uncertified(
-  label: string,
-  reason: string | null = null,
+  reason: CertificationReason | null = null,
 ): CertificationEvaluation {
   return {
     state: "uncertified",
-    label,
     certifiedVersion: null,
+    marketplaceVersion: null,
     reason,
     certifierLeft: false,
     certifiedBy: null,
@@ -1438,8 +1479,6 @@ export function evaluateCertification(params: {
   const tenantAdminOnly =
     kind === "kgi" && (target.data as KgiData).scope === "tenant";
   const idField = kind === "kgi" ? "kgiId" : "kpiId";
-  const plainLabel =
-    kind === "kpi" ? "uncertified (agent-proposed)" : "uncertified";
 
   const naming = params.certifications.filter(
     (c) =>
@@ -1475,10 +1514,7 @@ export function evaluateCertification(params: {
       if (marketplace) return marketplace;
     }
     return uncertified(
-      plainLabel,
-      naming.length > 0
-        ? "a Certification exists, but its writer's authority cannot be shown"
-        : null,
+      naming.length > 0 ? { code: "authority_unknown" } : null,
     );
   }
 
@@ -1486,15 +1522,13 @@ export function evaluateCertification(params: {
   const baseline = historyAt(target.versions, certifiedVersion)?.[0];
   const later = versionsAfter(target.versions, certifiedVersion);
   if (!baseline || !later) {
-    return uncertified(
-      plainLabel,
-      `version ${certifiedVersion} is no longer in the kept history`,
-    );
+    return uncertified({ code: "history_gone", version: certifiedVersion });
   }
 
   const certifierId = fieldAuthor(newest.versions, "certifiedVersion").id;
   const common = {
     certifiedVersion,
+    marketplaceVersion: null,
     certifierLeft: hasLeftNode(certifierId, target.node, peopleById),
     certifiedBy: certifierId,
     certifiedAt: newest.data.certifiedAt,
@@ -1504,14 +1538,14 @@ export function evaluateCertification(params: {
   const measurement = new Set<string>();
   let marketplaceVersion = baseline.data.marketplaceVersion ?? null;
   for (const row of later) {
-    for (const [field, label] of Object.entries(MEANING_LABELS)) {
+    for (const field of MEANING_FIELDS) {
       if ((row.data[field] ?? null) !== (baseline.data[field] ?? null)) {
-        meaning.add(label);
+        meaning.add(field);
       }
     }
     for (const field of ["measurementMethod", "scriptToolVersion"]) {
       if ((row.data[field] ?? null) !== (baseline.data[field] ?? null)) {
-        measurement.add(MEASUREMENT_LABELS[field]);
+        measurement.add(field);
       }
     }
     const next = row.data.marketplaceVersion ?? null;
@@ -1526,31 +1560,22 @@ export function evaluateCertification(params: {
         ]).every((author) =>
           hadAuthority(author, target.node, tenantAdminOnly, peopleById),
         );
-      if (!carried) measurement.add(MEASUREMENT_LABELS.marketplaceVersion);
+      if (!carried) measurement.add("marketplaceVersion");
       marketplaceVersion = next;
     }
   }
 
-  const reasons: string[] = [];
-  if (meaning.size > 0) {
-    reasons.push(`meaning changed (${[...meaning].join(", ")})`);
-  }
-  if (measurement.size > 0) {
-    reasons.push(`measurement changed (${[...measurement].join(", ")})`);
-  }
-  return reasons.length > 0
+  return meaning.size + measurement.size > 0
     ? {
         ...common,
         state: "invalidated",
-        label: `certification lapsed (was v${certifiedVersion})`,
-        reason: reasons.join("; "),
+        reason: {
+          code: "changed",
+          meaning: [...meaning],
+          measurement: [...measurement],
+        },
       }
-    : {
-        ...common,
-        state: "certified",
-        label: `certified (v${certifiedVersion})`,
-        reason: null,
-      };
+    : { ...common, state: "certified", reason: null };
 }
 
 /**
@@ -1567,7 +1592,7 @@ function marketplaceCertification(
   if (kgi.data.measurementMethod !== "marketplace_measurement") return null;
   const pinned = kgi.data.marketplaceVersion?.trim();
   if (!pinned) {
-    return uncertified("uncertified", "no Marketplace version is chosen");
+    return uncertified({ code: "no_marketplace_version" });
   }
   const chosen = fieldAuthor(kgi.versions, "marketplaceVersion");
   if (!hadAuthority(chosen, kgi.node, tenantAdminOnly, peopleById)) return null;
@@ -1577,15 +1602,12 @@ function marketplaceCertification(
     return value.kind === "script_tool" && value.scriptToolVersion === pinned;
   });
   if (!ran) {
-    return uncertified(
-      "uncertified",
-      `${pinned} has not written a measurement yet`,
-    );
+    return uncertified({ code: "marketplace_not_measured", pin: pinned });
   }
   return {
     state: "certified",
-    label: `certified (Marketplace ${pinned})`,
     certifiedVersion: chosen.version,
+    marketplaceVersion: pinned,
     reason: null,
     certifierLeft: hasLeftNode(chosen.id, kgi.node, peopleById),
     certifiedBy: chosen.id,
@@ -1624,24 +1646,16 @@ function collectLimitWarnings(
   kpis: readonly RecordEntry<KpiData>[],
   dutyName: (id: string) => string,
 ): LimitWarning[] {
-  const checks: Array<[LimitScope, string, string]> = [
-    ["tenant_kgi", "tenant", "Tenant KGIs"],
+  const checks: Array<[LimitScope, string, string | null]> = [
+    ["tenant_kgi", "tenant", null],
     ...[...new Set(kgis.map((k) => k.node))].map(
-      (node): [LimitScope, string, string] => [
-        "node_kgi",
-        node,
-        `KGIs of Node ${node}`,
-      ],
+      (node): [LimitScope, string, string] => ["node_kgi", node, node],
     ),
     ...[...new Set(kpis.map((k) => k.data.dutyId))].map(
-      (id): [LimitScope, string, string] => [
-        "duty_kpi",
-        id,
-        `KPIs of Duty ${dutyName(id)}`,
-      ],
+      (id): [LimitScope, string, string] => ["duty_kpi", id, dutyName(id)],
     ),
   ];
-  return checks.flatMap(([scope, targetId, label]) => {
+  return checks.flatMap(([scope, targetId, name]) => {
     const limit = limits[scope];
     const currentCount = countForLimit(scope, targetId, kgis, kpis);
     return currentCount > limit
@@ -1651,7 +1665,7 @@ function collectLimitWarnings(
             targetId,
             currentCount,
             limit,
-            message: `${label}: ${currentCount}, over the limit of ${limit}. Nothing is removed.`,
+            name,
           },
         ]
       : [];
@@ -1692,12 +1706,6 @@ function spendUpTo(
 export function monthStart(at: Date, timeZone: string): Date {
   return resolvePeriodBounds("month", at, null, null, timeZone).start as Date;
 }
-
-const STOP_LABELS: Record<DutyStop, string> = {
-  requester_left: "requester left",
-  hard_limit: "Hard Limit reached",
-  repeated_trigger_failure: "repeated time-trigger failure",
-};
 
 function difference(now: number | null, before: number | null): number | null {
   return now === null || before === null ? null : roundMetric(now - before);
@@ -1860,9 +1868,9 @@ export function buildReport(input: ReportInputs): FullReport {
           elapsedShare: null,
           deltaRatio: null,
           threshold: defaultThreshold,
-          reason: "proposed KGI",
+          reason: "proposed",
         },
-        certification: uncertified("uncertified"),
+        certification: uncertified(),
         excludedModelCount: 0,
         excludedToolCount: 0,
         lastGoodValue: null,
@@ -1934,7 +1942,7 @@ export function buildReport(input: ReportInputs): FullReport {
       takeovers.push({
         id: `kgi-takeover:${kgi.id}`,
         kind: "kgi_takeover",
-        title: `KGI awaiting takeover: ${kgi.name}`,
+        title: kgi.name,
         node: kgi.node,
         // Aidash records no departure time, so none is claimed.
         waitedSeconds: null,
@@ -1945,9 +1953,9 @@ export function buildReport(input: ReportInputs): FullReport {
       stoppedWork.push({
         id: `failed-measurement:${kgi.id}`,
         kind: "failed_measurement",
-        title: `Failed measurement on KGI: ${kgi.name}`,
+        title: kgi.name,
         node: kgi.node,
-        reason: kgi.latestFailedError ?? "measurement failed",
+        error: kgi.latestFailedError,
         indicatorId: kgi.id,
         kgiId: kgi.id,
         lastGoodValue: kgi.lastGoodValue,
@@ -1971,7 +1979,7 @@ export function buildReport(input: ReportInputs): FullReport {
       kind: "kpi",
       id: record.id,
       node: record.node,
-      reason: `"${record.data.name}" names a Duty that is not in this Node`,
+      reason: { code: "duty_outside_node", name: record.data.name },
     });
     return false;
   });
@@ -2020,9 +2028,9 @@ export function buildReport(input: ReportInputs): FullReport {
       stoppedWork.push({
         id: `failed-measurement:${kpi.id}`,
         kind: "failed_measurement",
-        title: `Failed measurement on KPI: ${kpi.name}`,
+        title: kpi.name,
         node: kpi.node,
-        reason: kpi.latestFailedError ?? "measurement failed",
+        error: kpi.latestFailedError,
         indicatorId: kpi.id,
         kgiId: kpi.kgiId,
         dutyId: kpi.dutyId,
@@ -2039,7 +2047,6 @@ export function buildReport(input: ReportInputs): FullReport {
       kind: "stuck_task",
       title: task.cardTitle,
       node: task.node,
-      reason: "stuck on the Kanban",
       cardId: task.cardId,
       dutyId: task.dutyId ?? undefined,
     });
@@ -2049,9 +2056,9 @@ export function buildReport(input: ReportInputs): FullReport {
     stoppedWork.push({
       id: `stopped-duty:${duty.id}`,
       kind: "stopped_duty",
-      title: `Stopped Duty: ${duty.name}`,
+      title: duty.name,
       node: duty.node,
-      reason: STOP_LABELS[duty.stoppedReason],
+      dutyStop: duty.stoppedReason,
       dutyId: duty.id,
     });
   }
@@ -2062,12 +2069,9 @@ export function buildReport(input: ReportInputs): FullReport {
       stoppedWork.push({
         id: `hard-limit:${b.ref}`,
         kind: "hard_limit",
-        title: `Hard Limit reached: ${b.label}`,
+        title: b.label,
         node: b.node,
-        reason:
-          b.hardLimit !== null
-            ? `Spent ${b.spent} / ${b.hardLimit} ${currency}`
-            : `Spent ${b.spent} ${currency}`,
+        spent: { amount: b.spent, hardLimit: b.hardLimit, currency },
       });
     }
     return {
@@ -2121,7 +2125,6 @@ export function buildReport(input: ReportInputs): FullReport {
               Date.parse(t.completedAt) > previousAt.getTime(),
           ).length
         : null,
-      tasksPath: `/collaboration?node=${encodeURIComponent(duty.node)}&duty=${encodeURIComponent(duty.id)}`,
     };
   });
 

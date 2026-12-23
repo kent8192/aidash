@@ -573,7 +573,10 @@ Deno.test(
     const { html } = await bob.post(`/kpis/${kpi}/certify`, {
       expected_version: 1,
     });
-    assertIncludes(section(html, "certified_kpis"), "certified (v1)");
+    assertIncludes(
+      section(html, "certified_kpis"),
+      'rp-badge-success">certified<',
+    );
     const [stored] = api
       .live("eng", "certification")
       .filter((r) => r.kpiId === kpi);
@@ -660,10 +663,9 @@ Deno.test(
         ...decision,
         id: "q3",
         kind: "catalog_approval",
-        node: null,
         cardThreadId: null,
         cardNumber: null,
-        link: "/settings?view=registry&request=q3",
+        link: "/settings?view=registry&tenant=acme&node=eng&request=q3",
       },
     ];
     const { html } = await visit(api, "bob").get("/view");
@@ -672,7 +674,7 @@ Deno.test(
       openRequests(pending).map((o) => [o.target, o.id, o.params.node ?? null]),
       [
         ["card", "card-a", "eng"],
-        ["link", "/settings?view=registry&request=q3", null],
+        ["catalog_request", "q3", "eng"],
       ],
     );
     assertIncludes(pending, `href="#kgi-${kgi}"`);
@@ -688,14 +690,30 @@ Deno.test(
 );
 
 Deno.test(
-  "each Duty row links to its Tasks through the dashboard",
+  "a Duty opens for its requester and administrators, wherever it is listed",
   async () => {
     const api = createFakeTenant();
     addDuty(api, "d1", "eng", "dave");
-    const { html } = await visit(api, "dave").get("/view");
-    assertEquals(openRequests(section(html, "duty_finished_tasks")), [
-      { target: "link", id: "/collaboration?node=eng&duty=d1", params: {} },
-    ]);
+    addDuty(api, "d2", "eng", "dave", { halt: "failures" });
+    const opened = async (who: string, id: string) =>
+      openRequests(
+        section((await visit(api, who).get("/view")).html, id),
+      ).filter((o) => o.target === "duty");
+    const open = (id: string) => ({
+      target: "duty",
+      id,
+      params: { node: "eng" },
+    });
+    for (const who of ["dave", "alice"]) {
+      assertEquals(
+        (await opened(who, "duty_finished_tasks")).map((o) => o.id).sort(),
+        ["d1", "d2"],
+      );
+      assertEquals(await opened(who, "stopped_work"), [open("d2")]);
+    }
+    // The dashboard would list neither for bob, so there is no way in.
+    assertEquals(await opened("bob", "duty_finished_tasks"), []);
+    assertEquals(await opened("bob", "stopped_work"), []);
   },
 );
 
@@ -1000,7 +1018,7 @@ Deno.test(
       "kpi",
       kpi,
     );
-    assertIncludes(shown, "certified (v1)");
+    assertIncludes(shown, 'rp-badge-success">certified<');
     assertIncludes(shown, "certifier left (kept)");
     assertIncludes(shown, "target 50");
   },
@@ -1020,15 +1038,15 @@ Deno.test(
       expected_version: 2,
       unit: "tasks",
     });
-    assertIncludes(
-      section(html, "uncertified_kpis"),
-      "certification lapsed (was v1)",
-    );
+    assertIncludes(section(html, "uncertified_kpis"), "certification lapsed");
     assertIncludes(section(html, "uncertified_kpis"), "meaning changed (unit)");
     const again = await bob.post(`/kpis/${kpi}/certify`, {
       expected_version: 3,
     });
-    assertIncludes(section(again.html, "certified_kpis"), "certified (v3)");
+    assertIncludes(
+      section(again.html, "certified_kpis"),
+      'rp-badge-success">certified<',
+    );
   },
 );
 
@@ -1102,7 +1120,10 @@ Deno.test(
       marketplace_version: "acme.sales@2.1.0",
       carry_over: "true",
     });
-    assertIncludes(section(kept.html, "certified_kpis"), "certified (v1)");
+    assertIncludes(
+      section(kept.html, "certified_kpis"),
+      'rp-badge-success">certified<',
+    );
     // dave may edit the KPI, but his tick is not an administrator's word.
     const lapsed = await visit(api, "dave").post(`/kpis/${kpi}/edit`, {
       expected_version: 2,
@@ -1332,7 +1353,7 @@ Deno.test("Records and histories are read past the first page", async () => {
     addMeasurement(api, "eng", kgi, 1, script("bob"));
   }
   const shown = card((await visit(api, "bob").get("/view")).html, "kgi", kgi);
-  assertIncludes(shown, "1100 <small>tasks</small>");
+  assertIncludes(shown, "1,100 <small>tasks</small>");
   assertIncludes(shown, "1 model value excluded");
 });
 
@@ -1353,7 +1374,7 @@ Deno.test(
     const dave = visit(api, "dave");
     const first = await dave.post("/open");
     assertIncludes(first.html, "no earlier Report to compare with");
-    assertIncludes(card(first.html, "kgi", kgi), "Δ —");
+    assert(!card(first.html, "kgi", kgi).includes("since the last Report"));
 
     // The same month, an hour later: the period itself has not changed.
     api.now = new Date("2026-12-16T13:00:00Z");
@@ -1376,12 +1397,15 @@ Deno.test(
       (await dave.get("/view")).html,
       (await dave.get("/view")).html,
     ]) {
-      assertIncludes(card(html, "kgi", kgi), "Δ +7");
+      assertIncludes(card(html, "kgi", kgi), "+7 since the last Report");
       assertIncludes(section(html, "duty_finished_tasks"), "+1");
-      assertIncludes(section(html, "spend"), "Δ +3");
+      assertIncludes(section(html, "spend"), "+3");
     }
     api.now = new Date("2026-12-16T14:00:00Z");
-    assertIncludes(card((await dave.post("/open")).html, "kgi", kgi), "Δ 0");
+    assertIncludes(
+      card((await dave.post("/open")).html, "kgi", kgi),
+      "no change since the last Report",
+    );
     assertIncludes(
       (await visit(api, "bob").post("/open")).html,
       "no earlier Report to compare with",
@@ -1465,14 +1489,13 @@ Deno.test(
     assertIncludes(spend, "<td>total</td>");
     const top = spend.slice(spend.indexOf("Top 5 Duties"));
     assertEquals(
-      [...top.matchAll(/<td>(Duty d\d)<\/td>/g)].map((m) => m[1]),
+      [...top.matchAll(/<th scope="row">(Duty d\d)<\/th>/g)].map((m) => m[1]),
       ["Duty d6", "Duty d5", "Duty d4", "Duty d3", "Duty d2"],
     );
     assertIncludes(top, "16 USD");
-    assertIncludes(
-      section(html, "stopped_work"),
-      "Hard Limit reached: Duty d1",
-    );
+    const stopped = section(html, "stopped_work");
+    assertIncludes(stopped, "<strong>Duty d1</strong>");
+    assertIncludes(stopped, "Hard Limit reached");
   },
 );
 
@@ -1554,5 +1577,30 @@ Deno.test(
       api.live("eng", "kgi").filter((r) => r.unit),
       [],
     );
+  },
+);
+
+Deno.test(
+  "a Japanese viewer reads refusals and reasons in Japanese",
+  async () => {
+    const api = createFakeTenant();
+    for (const member of api.members) member.locale = "ja";
+    const kgi = addKgi(api, "eng");
+    const viewer = visit(api, "alice");
+    await viewer.post(`/kgis/${kgi}/certify`, { expected_version: 1 });
+    api.update(kgi, { unit: "hours" }, viaReports("alice"));
+    addKgi(api, "eng", { name: "" });
+
+    const { html } = await viewer.get("/view");
+    assertIncludes(html, "name がありません");
+    assertIncludes(card(html, "kgi", kgi), "意味が変わりました（単位）");
+    const stale = await viewer.post(`/kgis/${kgi}/end`, {
+      expected_version: 1,
+    });
+    assertEquals(stale.status, 409);
+    assertIncludes(stale.html, "現在 v2");
+    const refused = await viewer.post("/kgis", { ...NEW_KGI, target: "many" });
+    assertEquals(refused.status, 422);
+    assertIncludes(refused.html, "「目標値」には数値を入力してください。");
   },
 );

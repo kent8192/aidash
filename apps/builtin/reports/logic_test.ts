@@ -63,7 +63,7 @@ Deno.test(
       now: midMonth,
     });
     assertEquals(cumulativeNoDeadline.status, "not_applicable");
-    assertEquals(cumulativeNoDeadline.reason, "cumulative without deadline");
+    assertEquals(cumulativeNoDeadline.reason, "no_deadline");
 
     // Latest-value compares directly against target (no elapsed share)
     const latestBehind = evaluatePace({
@@ -85,6 +85,20 @@ Deno.test(
       now: midMonth,
     });
     assertEquals(latestLowerOver.status, "over_pace");
+
+    // An average does not add up either: half the month does not halve it.
+    const average = (current: number) =>
+      evaluatePace({
+        target: 2,
+        current,
+        direction: "lower_is_better",
+        period: "month",
+        aggregation: "average",
+        now: midMonth,
+      });
+    assertEquals(average(1.9).status, "on_track");
+    assertEquals(average(2.55).status, "over_pace");
+    assertEquals(average(2.55).deltaRatio, 0.275);
   },
 );
 

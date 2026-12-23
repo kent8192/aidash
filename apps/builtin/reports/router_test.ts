@@ -436,3 +436,11 @@ Deno.test(
     }
   },
 );
+
+Deno.test("a Japanese follower's bell is worded in Japanese", async () => {
+  const { api, kgi } = await reportDuty();
+  for (const member of api.members) member.locale = "ja";
+  addMeasurement(api, "eng", kgi, 5, script("bob"));
+  await fire(api);
+  assertEquals(api.notices[0].title, "My Report: 変化 1 件");
+});

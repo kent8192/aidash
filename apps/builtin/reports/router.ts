@@ -29,7 +29,8 @@ import {
   ownFollow,
   type RouterState,
 } from "./follow.ts";
-import { DEFAULT_PLACEMENT_SETTINGS } from "./logic.ts";
+import { messages } from "./i18n.ts";
+import { accumulates, DEFAULT_PLACEMENT_SETTINGS } from "./logic.ts";
 
 const MAX_LISTED_CHANGES = 6;
 const MAX_TITLE_CHARS = 120;
@@ -236,18 +237,23 @@ export async function routeReport(
   });
   if (!saved || quiet) return DROP;
 
+  const m = messages(loaded.viewer.locale);
   const lines = [
-    ...behind.map(
-      (k) =>
-        `${k.name} is ${k.pace.status === "over_pace" ? "over" : "behind"} pace by ${Math.round((k.pace.deltaRatio ?? 0) * 100)}%`,
+    ...behind.map((k) =>
+      m.noticePace(
+        k.name,
+        Math.round((k.pace.deltaRatio ?? 0) * 100),
+        k.pace.status === "over_pace",
+        !accumulates(k.aggregation),
+      ),
     ),
     ...compared.changed,
-    ...(compared.gone > 0 ? [`${compared.gone} no longer in your Report`] : []),
-    ...(untold > 0 ? [`${untold} from an earlier check`] : []),
+    ...(compared.gone > 0 ? [m.noticeGone(compared.gone)] : []),
+    ...(untold > 0 ? [m.noticeUntold(untold)] : []),
   ];
   const shown = lines.slice(0, MAX_LISTED_CHANGES);
   if (lines.length > shown.length) {
-    shown.push(`and ${lines.length - shown.length} more`);
+    shown.push(m.noticeMore(lines.length - shown.length));
   }
   const total = fresh + untold;
   await client.graphql(
@@ -255,10 +261,7 @@ export async function routeReport(
       notify(title: $title, body: $body, link: $link) { id }
     }`,
     {
-      title: clip(
-        `${data.name}: ${total} ${total === 1 ? "change" : "changes"}`,
-        MAX_TITLE_CHARS,
-      ),
+      title: clip(m.noticeTitle(data.name, total), MAX_TITLE_CHARS),
       body: clip(shown.join("; "), MAX_BODY_CHARS),
       link: data.link,
     },

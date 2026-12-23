@@ -30,8 +30,14 @@
       <p
         id="app-notice"
         class="rp-alert rp-alert-warning"
-        role="status"
+        role="alert"
         hidden
+      ></p>
+      <p
+        id="app-status"
+        class="rp-sr-only"
+        role="status"
+        aria-live="polite"
       ></p>
       <main
         id="app-content"
@@ -39,30 +45,39 @@
         hx-get="/view"
         hx-trigger="sse:data_change, rp-refresh from:body"
         hx-swap="innerHTML"
-        aria-live="polite"
+        aria-busy="true"
       >
         <section
           class="rp-skeleton"
-          aria-label="Loading Reports"
           hx-post="/open"
           hx-trigger="load"
           hx-target="#app-content"
           hx-swap="innerHTML"
         >
-          <div class="rp-skeleton-header">
-            <div class="rp-skel-bar rp-skel-title"></div>
-            <div class="rp-skel-bar rp-skel-pill"></div>
+          <p class="rp-skeleton-caption" role="status">Building your Report…</p>
+          <div class="rp-skeleton-row" aria-hidden="true">
+            <div class="rp-skeleton-surface">
+              <div class="rp-skel-bar rp-skel-big"></div>
+              <div class="rp-skel-bar rp-skel-short"></div>
+            </div>
+            <div class="rp-skeleton-surface">
+              <div class="rp-skel-bar rp-skel-big"></div>
+              <div class="rp-skel-bar rp-skel-short"></div>
+            </div>
+            <div class="rp-skeleton-surface">
+              <div class="rp-skel-bar rp-skel-big"></div>
+              <div class="rp-skel-bar rp-skel-short"></div>
+            </div>
           </div>
-          <div class="rp-skeleton-surface">
-            <div class="rp-skel-bar rp-skel-row"></div>
+          <div class="rp-skeleton-surface" aria-hidden="true">
+            <div class="rp-skel-bar rp-skel-title"></div>
             <div class="rp-skel-bar rp-skel-row"></div>
             <div class="rp-skel-bar rp-skel-row"></div>
             <div class="rp-skel-bar rp-skel-row rp-skel-short"></div>
           </div>
-          <p class="rp-skeleton-caption">Starting Reports...</p>
         </section>
       </main>
-      <div id="drawer-slot" class="rp-drawer-slot" aria-live="polite"></div>
+      <div id="drawer-slot" class="rp-drawer-slot"></div>
     </div>
   </body>
 </html>

@@ -14,6 +14,7 @@ const APP_DIR = new URL("../", import.meta.url);
 const MODULES = [
   "history.ts",
   "logic.ts",
+  "i18n.ts",
   "follow.ts",
   "app_data.ts",
   "router.ts",
@@ -45,7 +46,7 @@ if (import.meta.main) {
 `;
 
 const LOCAL_IMPORT =
-  /^import(?: type)? \{[^}]*\} from "\.\/([a-z_]+\.ts)";\n/gm;
+  /^import(?: type)? \{[^}]*\} from "\.\/([a-z0-9_]+\.ts)";\n/gm;
 
 export async function buildReportRouter(): Promise<string> {
   const parts = [HEADER];
