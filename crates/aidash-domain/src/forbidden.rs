@@ -36,6 +36,8 @@ pub enum ForbiddenReason {
 	LocalRunOnly,
 	// A binding, declaration or approval the call needs is not there.
 	NotGranted,
+	// The creator of a Subnode reads its Thread and never writes it.
+	SubnodeThreadReadOnly,
 }
 
 /// What an Agent reads for a row that does not exist, and so for one that is hidden from it.
@@ -110,6 +112,13 @@ impl Explain for ForbiddenReason {
 				),
 				SameCall::FailsAgain,
 			),
+			Self::SubnodeThreadReadOnly => (
+				agent_code!("subnode_thread_read_only"),
+				statement!(
+					"A Subnode's Thread is read-only to the Agent that created the Subnode: it can be read, not written."
+				),
+				SameCall::FailsAgain,
+			),
 			Self::NotGranted => (
 				agent_code!("not_granted"),
 				statement!(
@@ -147,6 +156,7 @@ mod tests {
 	#[case(ForbiddenReason::AuthorityChanged, "authority_changed")]
 	#[case(ForbiddenReason::LocalRunOnly, "local_run_only")]
 	#[case(ForbiddenReason::NotGranted, "not_granted")]
+	#[case(ForbiddenReason::SubnodeThreadReadOnly, "subnode_thread_read_only")]
 	fn a_visible_resource_states_its_reason(#[case] reason: ForbiddenReason, #[case] code: &str) {
 		let explanation = reason.explain();
 

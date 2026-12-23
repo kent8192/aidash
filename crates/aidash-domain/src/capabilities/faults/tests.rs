@@ -359,27 +359,6 @@ fn words() -> String {
 	FAILS
 )]
 #[case(
-	PodFault::ScratchFileTooLarge,
-	FaultKind::Invalid,
-	"file_too_large",
-	"Scratch Space file read exceeds its byte limit",
-	"The file is larger than this call reads.",
-	FAILS
-)]
-#[case(
-	PodFault::NotARegularFile { path: "a.md".into() },
-	FaultKind::Invalid, "not_a_regular_file", "a.md is not a regular Scratch Space file",
-	"That path is not a regular Scratch Space file.", FAILS
-)]
-#[case(
-	PodFault::ObjectIntegrity,
-	FaultKind::Conflict,
-	"object_integrity",
-	"OBJECT_INTEGRITY",
-	"The bytes to write did not match the declared size, so the file was not created.",
-	UNKNOWN
-)]
-#[case(
 	PodFault::CopyWouldDisclose,
 	FaultKind::Conflict,
 	"copy_would_disclose",
@@ -540,14 +519,6 @@ fn words() -> String {
 	"CAPABILITIES_DISABLED",
 	"Capability admission is turned off, so the command did not run.",
 	MAY
-)]
-#[case(
-	PodFault::OperationUnavailable,
-	FaultKind::NotFound,
-	"operation_unavailable",
-	"operation unavailable",
-	"No operation of this Run has that operation_id.",
-	FAILS
 )]
 #[case(
 	PodFault::ProcessUnavailable { id: "p1".into() },

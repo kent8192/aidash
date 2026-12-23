@@ -2425,7 +2425,7 @@ impl Access {
 				self.denied = true;
 				self.denial_events += 1;
 				Err(Error::ForbiddenBecause(
-					aidash_domain::ForbiddenReason::ActorNotAllowed,
+					aidash_domain::ForbiddenReason::SubnodeThreadReadOnly,
 				))
 			}
 			Verdict::Denied => {

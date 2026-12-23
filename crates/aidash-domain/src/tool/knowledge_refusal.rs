@@ -123,9 +123,6 @@ pub enum KnowledgeRefusal {
 	SkillPageInvalid,
 	SkillReadRangeInvalid,
 	SkillReadBudget,
-
-	SearchNeedsOneQuery,
-	SearchImageNotAttachment,
 }
 
 impl KnowledgeRefusal {
@@ -515,17 +512,6 @@ impl Explain for KnowledgeRefusal {
 				statement!(
 					"The read budget cannot hold the next character, which takes up to 4 bytes."
 				),
-				FailsAgain,
-			),
-
-			Self::SearchNeedsOneQuery => new(
-				agent_code!("search_query_invalid"),
-				statement!("A search takes exactly one text query or one image query."),
-				FailsAgain,
-			),
-			Self::SearchImageNotAttachment => new(
-				agent_code!("search_image_invalid"),
-				statement!("An image query names a selected Thread Attachment."),
 				FailsAgain,
 			),
 		}

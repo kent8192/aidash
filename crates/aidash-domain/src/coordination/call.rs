@@ -15,9 +15,6 @@ pub enum CallRefusal {
 	MembersNotArray,
 	MemberReferenceInvalid,
 	NodeAddressInvalid,
-	ArgumentsNotAccepted {
-		words: String,
-	},
 	/// `words` are the parser's.
 	ArgumentsNotDecoded {
 		words: String,

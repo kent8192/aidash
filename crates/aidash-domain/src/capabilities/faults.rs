@@ -327,11 +327,6 @@ pub enum PodFault {
 	},
 	ScratchImageWithRange,
 	UnsupportedScratchImage,
-	ScratchFileTooLarge,
-	NotARegularFile {
-		path: String,
-	},
-	ObjectIntegrity,
 	CopyWouldDisclose,
 	// `attachment_copy`'s own arguments.
 	AttachmentIdInvalid,
@@ -375,7 +370,6 @@ pub enum PodFault {
 		maximum: u64,
 	},
 	CapabilitiesDisabled,
-	OperationUnavailable,
 	ProcessUnavailable {
 		id: String,
 	},
@@ -526,9 +520,6 @@ impl PodFault {
 			| Self::ScratchAccessDenied { .. }
 			| Self::ScratchImageWithRange
 			| Self::UnsupportedScratchImage
-			| Self::ScratchFileTooLarge
-			| Self::NotARegularFile { .. }
-			| Self::ObjectIntegrity
 			| Self::CopyWouldDisclose
 			| Self::AttachmentIdInvalid
 			| Self::AttachmentCopyKeyNotUuid
@@ -548,7 +539,6 @@ impl PodFault {
 			| Self::IdempotencyConflict
 			| Self::BackgroundTimeLimitRequired
 			| Self::BackgroundTimeLimitExceeded { .. }
-			| Self::OperationUnavailable
 			| Self::ProcessUnavailable { .. }
 			| Self::InvalidLogStream
 			| Self::InvalidLogLimit { .. }
@@ -976,29 +966,6 @@ impl PodFault {
 				statement!("The file is not a supported image."),
 				FailsAgain,
 			),
-			Self::ScratchFileTooLarge => Row::new(
-				Invalid,
-				"Scratch Space file read exceeds its byte limit",
-				agent_code!("file_too_large"),
-				statement!("The file is larger than this call reads."),
-				FailsAgain,
-			),
-			Self::NotARegularFile { path } => Row::new(
-				Invalid,
-				format!("{path} is not a regular Scratch Space file"),
-				agent_code!("not_a_regular_file"),
-				statement!("That path is not a regular Scratch Space file."),
-				FailsAgain,
-			),
-			Self::ObjectIntegrity => Row::new(
-				Conflict,
-				"OBJECT_INTEGRITY",
-				agent_code!("object_integrity"),
-				statement!(
-					"The bytes to write did not match the declared size, so the file was not created."
-				),
-				Unknown,
-			),
 			Self::CopyWouldDisclose => Row::new(
 				Conflict,
 				"copy_would_disclose",
@@ -1191,13 +1158,6 @@ impl PodFault {
 				agent_code!("capabilities_disabled"),
 				statement!("Capability admission is turned off, so the command did not run."),
 				MaySucceed,
-			),
-			Self::OperationUnavailable => Row::new(
-				NotFound,
-				"operation unavailable",
-				agent_code!("operation_unavailable"),
-				statement!("No operation of this Run has that operation_id."),
-				FailsAgain,
 			),
 			Self::ProcessUnavailable { id } => Row::new(
 				NotFound,
