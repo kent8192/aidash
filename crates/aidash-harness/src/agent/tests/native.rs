@@ -1428,6 +1428,7 @@ async fn large_run_messages_preserve_pinned_native_attachments(mut canonical: Fi
 			..Default::default()
 		},
 		salt_version: 1,
+		task_state: true,
 	});
 	// Step 1: empty run_messages.
 	assert!(advance_sources(&mut canonical).await.is_err());
