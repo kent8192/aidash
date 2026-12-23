@@ -1,14 +1,19 @@
 //! Phase 1 receipts and publication share the worker's fenced transaction.
-use super::super::memory_documents::{Address, Audit, phase2, version};
+use super::super::memory_documents::{Address, Audit, version};
 use super::*;
 use crate::apps::knowledge::models::memory_documents::{MemoryDocument, MemoryDocumentVersion};
+use crate::semantic::services::memory_models::Models;
 use aidash_domain::memory::{
 	documents::{DocumentKind, DocumentPath, MemoryScope, PersonalOwner, ProvenanceRef},
 	dreaming::{Episode, Origin, Rationale, destination},
+	synthesis::Sources,
 };
 use reinhardt::{core::exception::Error as FrameworkError, db::orm::Model};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+
+/// Topic slug, title and summary of one stored part.
+type PartMeta = (Option<String>, Option<String>, Option<String>);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Source {
@@ -25,7 +30,7 @@ pub(super) async fn describe(
 	run: Option<Uuid>,
 	proof: Option<&Evidence>,
 ) -> Result<Source> {
-	let access = lease.access().ok_or(Error::Forbidden)?;
+	let access = lease.require_access()?;
 	let subject = access.identity.subject.clone();
 	let node = access.thread_node(bank.thread).await?;
 	let mut producer = run.or_else(|| proof.and_then(Evidence::run_id));
@@ -38,15 +43,17 @@ pub(super) async fn describe(
 				crate::apps::drives::repository::memory_file(access, &node, file).await?;
 			producer = origin.run_id;
 			private = aidash_domain::drive::private_owner(&entry.path).is_some();
-			let closed: bool = native::query_scalar(
-				&Query::select()
+			let closed: bool = crate::database::lock_order::late::scalar_one(
+				&mut *access.tx,
+				crate::database::lock_order::LockResource::Drives,
+				vec![crate::database::lock_order::LockKey::Uuid(file.drive_id)],
+				crate::database::lock_order::LockMode::Share,
+				Query::select()
 					.column("closed")
 					.from("drives")
 					.and_where(Expr::col("id").eq(Expr::value(file.drive_id)))
-					.lock(LockType::Share)
-					.to_string(PostgresQueryBuilder),
+					.to_owned(),
 			)
-			.scalar_one(&mut *access.tx)
 			.await?;
 			public_drive = !private && !closed && producer.is_none();
 			("drive", file.entry_id, file.version)
@@ -126,8 +133,12 @@ pub(super) async fn describe(
 	let mut owner = PersonalOwner::Subject(subject.clone());
 	let mut shared = kind == "drive" && producer.is_none() && !private;
 	if kind != "drive" || producer.is_some() {
-		let row = native::query(
-			&Query::select()
+		let row = crate::database::lock_order::late::query_one(
+			&mut **lease.tx(),
+			crate::database::lock_order::LockResource::Threads,
+			vec![crate::database::lock_order::LockKey::Uuid(thread)],
+			crate::database::lock_order::LockMode::Share,
+			Query::select()
 				.columns([
 					"created_by",
 					"node_readable",
@@ -137,17 +148,15 @@ pub(super) async fn describe(
 				.from("threads")
 				.and_where(Expr::col("id").eq(Expr::value(thread)))
 				.and_where(Expr::col("deleted_at").is_null())
-				.lock(LockType::Share)
-				.to_string(PostgresQueryBuilder),
+				.to_owned(),
 		)
-		.fetch_one(&mut **lease.tx())
 		.await?;
 		case = row
 			.try_get::<Option<Uuid>>("card_thread_id")?
 			.unwrap_or(thread);
 		shared = row.try_get("node_readable")?;
 		let other_people = if !shared {
-			let access = lease.access().ok_or(Error::Forbidden)?;
+			let access = lease.require_access()?;
 			let resource = access.thread(thread).await?;
 			access.snapshot.bundle.subjects.iter().any(|(id, person)| {
 				id != &subject
@@ -186,29 +195,31 @@ pub(super) async fn describe(
 			}
 			if let Some(duty_id) = duty {
 				// A replacement gets a fresh Thread UUID. Handover preserves it.
-				let generation: Uuid = native::query_scalar(
-					&Query::select()
+				let generation: Uuid = crate::database::lock_order::late::scalar_one(
+					&mut **lease.tx(),
+					crate::database::lock_order::LockResource::Duties,
+					vec![crate::database::lock_order::LockKey::Uuid(duty_id)],
+					crate::database::lock_order::LockMode::Share,
+					Query::select()
 						.column("thread_id")
 						.from("duties")
 						.and_where(Expr::col("id").eq(Expr::value(duty_id)))
 						.and_where(Expr::col("requester").eq(subject.as_str()))
-						.lock(LockType::Share)
-						.to_string(PostgresQueryBuilder),
+						.to_owned(),
 				)
-				.scalar_one(&mut **lease.tx())
 				.await?;
 				if generation != case {
 					return Err(Error::Forbidden);
 				}
 				owner = PersonalOwner::Duty {
 					duty_id,
-					thread_generation: generation.as_u128() as i64 & i64::MAX,
+					thread_generation: PersonalOwner::duty_thread_generation(generation),
 				};
 			}
 		}
 	}
 	let (node_enabled, tenant_enabled) =
-		memory_learning::dreaming::sharing(lease.access().ok_or(Error::Forbidden)?, &node).await?;
+		memory_learning::dreaming::sharing(lease.require_access()?, &node).await?;
 	let scope = destination(
 		owner,
 		private,
@@ -258,9 +269,105 @@ impl Source {
 		Ok(self.open(lease).await?.is_some())
 	}
 
-	pub async fn open(&self, lease: &mut Lease<'_>) -> Result<Option<Value>> {
-		let meta: Option<Value> = native::query_scalar(
+	/// The sources of the published document: this one, and whatever its Run had
+	/// read from memory.
+	async fn inherited(&self, lease: &mut Lease<'_>, bank: &Bank) -> Result<Sources> {
+		let mut refs = if let Some(run) = self.origin.origin_run_id {
+			phase2::delivered(lease.tx(), &bank.tenant, run, &self.origin.scope).await?
+		} else {
+			Sources::new()
+		};
+		refs.insert(ProvenanceRef {
+			source_id: self.id,
+			source_revision: self.revision,
+			grant_id: None,
+		});
+		Ok(refs)
+	}
+
+	/// Refuse the answer at hand if it saw a hint withdrawn since, like
+	/// [`require_hints`], and name the stored parts whose answers did. All of
+	/// these sources and `refs` are locked at once, because taking them in more
+	/// than one step could deadlock with a deletion that withdraws several.
+	async fn check_hints(
+		&self,
+		lease: &mut Lease<'_>,
+		models: &Models,
+		refs: &Sources,
+		parts: &BTreeMap<usize, Sources>,
+	) -> Result<Vec<usize>> {
+		let subjects = lease.require_access()?.subjects.clone();
+		let audience = phase2::Audience::new(&self.origin.scope, &subjects);
+		let seen: Vec<_> = models
+			.hints_seen()
+			.map(|(_, seen)| seen.into_iter().collect())
+			.unwrap_or_default();
+		let all: Sources = parts
+			.values()
+			.flatten()
+			.chain(refs)
+			.chain(&seen)
+			.copied()
+			.collect();
+		let all: Vec<_> = all.into_iter().collect();
+		let authority = Authority::load(lease.tx(), &models.bank.tenant, &all, true).await?;
+		if !audience.may_read(&authority, &seen) {
+			return Err(Error::Conflict(CHANGED_DURING_CALL.into()));
+		}
+		Ok(parts
+			.iter()
+			.filter(|(_, seen)| {
+				let seen: Vec<_> = seen.iter().copied().collect();
+				!audience.may_read(&authority, &seen)
+			})
+			.map(|(part, _)| *part)
+			.collect())
+	}
+
+	/// Let the finished job of one part of this source run again.
+	async fn repeat(&self, lease: &mut Lease<'_>, bank: &Bank, part: usize) -> Result<()> {
+		let jobs = native::query(
 			&Query::select()
+				.columns(["id", "input"])
+				.from("memory_engine_jobs")
+				.and_where(Expr::col("tenant").eq(bank.tenant.as_str()))
+				.and_where(Expr::col("state").eq("complete"))
+				.and_where(Expr::cust_with_values(
+					"input @> ?",
+					[Expr::value(json!({"episode":{"id":self.id}}))],
+				))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(&mut **lease.tx())
+		.await?;
+		for row in jobs {
+			let input: Input = row.try_get("input")?;
+			if !matches!(input, Input::VersionedSource { part: of, .. } if of == part) {
+				continue;
+			}
+			native::query(
+				&Query::update()
+					.table("memory_engine_jobs")
+					.value("state", "pending")
+					.value("attempts", 0)
+					.value("next_attempt", Utc::now())
+					.value("updated_at", Utc::now())
+					.and_where(Expr::col("id").eq(Expr::value(row.try_get::<Uuid>("id")?)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut **lease.tx())
+			.await?;
+		}
+		Ok(())
+	}
+
+	pub async fn open(&self, lease: &mut Lease<'_>) -> Result<Option<Value>> {
+		let meta: Option<Value> = crate::database::lock_order::late::scalar_optional(
+			&mut **lease.tx(),
+			crate::database::lock_order::LockResource::MemorySources,
+			vec![crate::database::lock_order::LockKey::Uuid(self.id)],
+			crate::database::lock_order::LockMode::Update,
+			Query::select()
 				.column("metadata")
 				.from("memory_sources")
 				.and_where(Expr::col("id").eq(Expr::value(self.id)))
@@ -269,10 +376,8 @@ impl Source {
 				.and_where(Expr::col("revocation_kind").is_null())
 				.and_where(Expr::col("do_not_relearn").eq(false))
 				.and_where(Expr::col("fence_epoch").eq(0i64))
-				.lock(LockType::Update)
-				.to_string(PostgresQueryBuilder),
+				.to_owned(),
 		)
-		.scalar_optional(&mut **lease.tx())
 		.await?;
 		if meta
 			.as_ref()
@@ -283,36 +388,87 @@ impl Source {
 		Ok(meta)
 	}
 
+	/// Store the answer for one of `total` parts, and the document once every part
+	/// has one. Returns the facts of each part as soon as all answers are
+	/// authorized. Nothing may be derived from them before.
 	pub async fn publish(
 		&self,
 		lease: &mut Lease<'_>,
-		bank: &Bank,
+		models: &Models,
 		mut episode: Episode,
-		part: usize,
-		total: usize,
+		(part, total): (usize, usize),
 		rationale: &Rationale,
-	) -> Result<()> {
+	) -> Result<BTreeMap<usize, Vec<Content>>> {
+		fn stored<T: Default + serde::de::DeserializeOwned>(value: &Value) -> Result<T> {
+			if value.is_null() {
+				return Ok(T::default());
+			}
+			Ok(serde_json::from_value(value.clone())?)
+		}
+		let bank = &models.bank;
 		let mut meta = self.open(lease).await?.ok_or(Error::Forbidden)?;
-		if total > 1 {
-			let mut prior: BTreeMap<usize, (Vec<Content>, bool)> = if meta["parts"].is_null() {
-				BTreeMap::new()
-			} else {
-				serde_json::from_value(meta["parts"].clone())?
-			};
+		let mut refs = Sources::new();
+		let mut authorized = BTreeMap::new();
+		if total == 1 {
+			if episode.status() == "complete" {
+				refs = self.inherited(lease, bank).await?;
+			}
+			self.check_hints(lease, models, &refs, &BTreeMap::new())
+				.await?;
+			authorized.insert(part, episode.facts.clone());
+		} else {
+			let mut prior: BTreeMap<usize, (Vec<Content>, bool)> = stored(&meta["parts"])?;
+			let mut prior_meta: BTreeMap<usize, PartMeta> = stored(&meta["part_meta"])?;
+			// The hints that the answer for each stored part had seen.
+			let mut prior_hints: BTreeMap<usize, Sources> = stored(&meta["part_hints"])?;
+			prior_hints.remove(&part);
 			prior.insert(part, (episode.facts, episode.incomplete));
+			prior_meta.insert(part, (episode.topic_slug, episode.title, episode.summary));
+			let finishes = prior.len() == total;
+			if finishes
+				&& prior.values().all(|(_, incomplete)| !incomplete)
+				&& prior.values().any(|(facts, _)| !facts.is_empty())
+			{
+				refs = self.inherited(lease, bank).await?;
+			}
+			let checked = if finishes {
+				&prior_hints
+			} else {
+				&BTreeMap::new()
+			};
+			// A part that was stored earlier can rest on a hint withdrawn since.
+			// Nothing of it may be published, so its job has to answer again.
+			for stale in self.check_hints(lease, models, &refs, checked).await? {
+				prior.remove(&stale);
+				prior_meta.remove(&stale);
+				prior_hints.remove(&stale);
+				self.repeat(lease, bank, stale).await?;
+			}
 			episode = Episode::default();
 			if prior.len() < total {
+				if let Some((_, seen)) = models.hints_seen() {
+					prior_hints.insert(part, seen);
+				}
 				meta["parts"] = json!(prior);
+				meta["part_meta"] = json!(prior_meta);
+				meta["part_hints"] = json!(prior_hints);
 				episode.incomplete = true;
 			} else {
-				meta.as_object_mut().unwrap().remove("parts");
-				for (_, (facts, partial)) in prior {
+				for key in ["parts", "part_meta", "part_hints"] {
+					meta.as_object_mut().unwrap().remove(key);
+				}
+				for (idx, (facts, partial)) in prior {
+					authorized.insert(idx, facts.clone());
 					episode.merge(facts, partial);
+					if let Some((slug, title, summary)) = prior_meta.remove(&idx) {
+						episode.merge_meta(slug, title, summary);
+					}
 				}
 			}
 		}
 		if episode.status() == "complete" {
 			let path = DocumentPath::parse(&format!("episodes/{}.md", self.id))?;
+			let default_title = format!("{} episode", self.kind);
 			let mut doc = Address {
 				tenant: &bank.tenant,
 				path: &path,
@@ -320,7 +476,7 @@ impl Source {
 			}
 			.row(
 				DocumentKind::Episode,
-				&format!("{} episode", self.kind),
+				episode.title.as_deref().unwrap_or(&default_title),
 				&episode.markdown(),
 			);
 			doc.metadata = episode
@@ -359,16 +515,6 @@ impl Source {
 					idempotency_key: &self.id.to_string(),
 				},
 			);
-			let mut refs = if let Some(run) = self.origin.origin_run_id {
-				phase2::delivered(lease.tx(), &bank.tenant, run, &self.origin.scope).await?
-			} else {
-				Default::default()
-			};
-			refs.insert(ProvenanceRef {
-				source_id: self.id,
-				source_revision: self.revision,
-				grant_id: None,
-			});
 			let subject = lease
 				.access()
 				.ok_or(Error::Forbidden)?
@@ -416,6 +562,6 @@ impl Source {
 				return Err(Error::Conflict("Closing Journal unavailable".into()));
 			}
 		}
-		Ok(())
+		Ok(authorized)
 	}
 }

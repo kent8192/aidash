@@ -22,6 +22,9 @@ pub struct Learned {
 	pub facts: Vec<Content>,
 	pub candidates: Vec<Candidate>,
 	pub dropped: usize,
+	pub topic_slug: Option<String>,
+	pub title: Option<String>,
+	pub summary: Option<String>,
 }
 
 /// An authority-checked bank snapshot filtered before query execution.
@@ -180,9 +183,11 @@ impl Engine<'_> {
 	/// cannot be admitted is dropped and logged on its own (#1163).
 	async fn extract(
 		&self,
+		outside: &mut crate::OutsideTx,
 		text: &str,
 		evidence: &[Evidence],
 		mode: extraction::Mode,
+		hints: &[aidash_domain::memory::dreaming::TopicHint],
 		budget: &mut Budget,
 	) -> Result<extraction::Admitted> {
 		if text.trim().is_empty()
@@ -194,12 +199,14 @@ impl Engine<'_> {
 		}
 		let output = self
 			.models
-			.extract(
+			.extract_with_hints(
+				outside,
 				&self.models.resolve_model(&self.policy.extraction)?,
 				text,
 				evidence,
 				mode,
 				&self.policy.bounds,
+				hints,
 				budget.allowance()?,
 			)
 			.await?;
@@ -216,25 +223,38 @@ impl Engine<'_> {
 	/// Caller explicitly requested admission. Run learning uses `learn` and remains a candidate.
 	pub async fn retain(
 		&self,
-		scope: &mut dyn MemoryScope,
+		outside: &mut crate::OutsideTx,
+		phases: &mut impl MemoryPhases,
 		bank: &Bank,
 		operation_id: Uuid,
 		text: &str,
 		evidence: &[Evidence],
 	) -> Result<Retained> {
 		self.validate()?;
-		scope.authorize(bank, self.provider, "memory.write").await?;
-		scope.current(bank, evidence).await?;
-		scope.leave().await?;
+		let provider = self.provider.clone();
+		let bank_owned = bank.clone();
+		let evidence_owned = evidence.to_vec();
+		phases
+			.read(outside, move |scope| {
+				let provider = provider.clone();
+				let bank = bank_owned.clone();
+				let evidence = evidence_owned.clone();
+				Box::pin(async move {
+					scope.authorize(&bank, &provider, "memory.write").await?;
+					scope.current(&bank, &evidence).await
+				})
+			})
+			.await?;
 		let extracted = self
 			.extract(
+				outside,
 				text,
 				evidence,
 				extraction::Mode::Retain,
+				&[],
 				&mut Budget::new(&self.policy.bounds),
 			)
 			.await?;
-		scope.reenter().await?;
 		let dropped = extracted.dropped().len();
 		let ids: Vec<_> = (0..extracted.facts.len())
 			.map(|index| operation_unit(operation_id, index))
@@ -259,16 +279,33 @@ impl Engine<'_> {
 				})
 				.collect(),
 		};
-		// The adapter locks and rechecks all evidence after model I/O.
-		Ok(Retained {
-			units: self.mutate(scope, &mutation).await?,
-			dropped,
-		})
+		// Reopen with write locks and recheck all evidence after model I/O.
+		let policy = self.policy.clone();
+		let provider = self.provider.clone();
+		let units = phases
+			.write(outside, move |scope| {
+				let mutation = mutation.clone();
+				let policy = policy.clone();
+				let provider = provider.clone();
+				Box::pin(async move {
+					mutation.validate(&policy)?;
+					if mutation.provider != provider {
+						return Err(Error::Conflict("memory provider binding changed".into()));
+					}
+					scope
+						.authorize(&mutation.bank, &provider, "memory.write")
+						.await?;
+					scope.mutate(&mutation, &policy.bounds).await
+				})
+			})
+			.await?;
+		Ok(Retained { units, dropped })
 	}
 
 	pub async fn learn(
 		&self,
-		scope: &mut dyn MemoryScope,
+		outside: &mut crate::OutsideTx,
+		phases: &mut impl MemoryPhases,
 		bank: &Bank,
 		run: &Evidence,
 		text: &str,
@@ -296,18 +333,44 @@ impl Engine<'_> {
 		} else {
 			(extraction::Mode::RunCandidate, "memory.candidate.propose")
 		};
-		self.learn_evidence(scope, bank, run, text, evidence, mode, permission)
-			.await
+		self.learn_evidence(
+			outside,
+			phases,
+			bank,
+			run,
+			text,
+			evidence,
+			mode,
+			&[],
+			permission,
+		)
+		.await
 	}
 
 	/// Learn directly from the immutable input selected by a managed Duty.
 	/// A source reader supplies both the bytes and the matching authority proof.
 	pub async fn learn_versioned_source(
 		&self,
-		scope: &mut dyn MemoryScope,
+		outside: &mut crate::OutsideTx,
+		phases: &mut impl MemoryPhases,
 		bank: &Bank,
 		source: &Evidence,
 		text: &str,
+	) -> Result<Learned> {
+		self.learn_versioned_source_with_hints(outside, phases, bank, source, text, &[])
+			.await
+	}
+
+	/// Learn from a versioned source while supplying bounded existing topic
+	/// `(slug, title)` hints from the target scope's `INDEX.md` (ADR 0242).
+	pub async fn learn_versioned_source_with_hints(
+		&self,
+		outside: &mut crate::OutsideTx,
+		phases: &mut impl MemoryPhases,
+		bank: &Bank,
+		source: &Evidence,
+		text: &str,
+		hints: &[aidash_domain::memory::dreaming::TopicHint],
 	) -> Result<Learned> {
 		self.validate()?;
 		if self.provider.id != aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
@@ -317,12 +380,14 @@ impl Engine<'_> {
 			return Err(Error::Forbidden);
 		}
 		self.learn_evidence(
-			scope,
+			outside,
+			phases,
 			bank,
 			source,
 			text,
 			std::slice::from_ref(source),
 			extraction::Mode::VersionedSource,
+			hints,
 			"memory.write",
 		)
 		.await
@@ -331,22 +396,40 @@ impl Engine<'_> {
 	#[allow(clippy::too_many_arguments)] // Input evidence and memory authority are independent.
 	async fn learn_evidence(
 		&self,
-		scope: &mut dyn MemoryScope,
+		outside: &mut crate::OutsideTx,
+		phases: &mut impl MemoryPhases,
 		bank: &Bank,
 		source: &Evidence,
 		text: &str,
 		evidence: &[Evidence],
 		mode: extraction::Mode,
-		permission: &str,
+		hints: &[aidash_domain::memory::dreaming::TopicHint],
+		permission: &'static str,
 	) -> Result<Learned> {
-		scope.authorize(bank, self.provider, permission).await?;
-		scope.current(bank, evidence).await?;
-		scope.leave().await?;
-		let extracted = self
-			.extract(text, evidence, mode, &mut Budget::new(&self.policy.bounds))
+		let provider = self.provider.clone();
+		let bank_owned = bank.clone();
+		let evidence_owned = evidence.to_vec();
+		phases
+			.read(outside, move |scope| {
+				let provider = provider.clone();
+				let bank = bank_owned.clone();
+				let evidence = evidence_owned.clone();
+				Box::pin(async move {
+					scope.authorize(&bank, &provider, permission).await?;
+					scope.current(&bank, &evidence).await
+				})
+			})
 			.await?;
-		scope.reenter().await?;
-		// Proposal rechecks every source against the rows as they are now.
+		let extracted = self
+			.extract(
+				outside,
+				text,
+				evidence,
+				mode,
+				hints,
+				&mut Budget::new(&self.policy.bounds),
+			)
+			.await?;
 		if !extracted.causal.is_empty() {
 			return Err(Error::Invalid(
 				"automatic extraction cannot bind causal links to unadmitted batch identities"
@@ -354,12 +437,27 @@ impl Engine<'_> {
 			));
 		}
 		let dropped = extracted.dropped().len();
+		let bank_owned = bank.clone();
+		let source_owned = source.clone();
+		let facts = extracted.facts;
+		let proposed = facts.clone();
+		let bounds = self.policy.bounds.clone();
+		let candidates = phases
+			.write(outside, move |scope| {
+				let bank = bank_owned.clone();
+				let source = source_owned.clone();
+				let facts = proposed.clone();
+				let bounds = bounds.clone();
+				Box::pin(async move { scope.propose(&bank, &source, &facts, &bounds).await })
+			})
+			.await?;
 		Ok(Learned {
-			candidates: scope
-				.propose(bank, source, &extracted.facts, &self.policy.bounds)
-				.await?,
-			facts: extracted.facts,
+			facts,
+			candidates,
 			dropped,
+			topic_slug: extracted.topic_slug,
+			title: extracted.title,
+			summary: extracted.summary,
 		})
 	}
 
@@ -367,14 +465,12 @@ impl Engine<'_> {
 	/// selection cannot remove a conflict or introduce a foreign revision.
 	pub async fn consolidate(
 		&self,
-		scope: &mut dyn MemoryScope,
+		outside: &mut crate::OutsideTx,
+		phases: &mut impl MemoryPhases,
 		trigger: &Unit,
 		snapshot: &[Unit],
 	) -> Result<Consolidated> {
 		self.validate()?;
-		scope
-			.authorize(&trigger.bank, self.provider, "memory.derive")
-			.await?;
 		let initial = consolidation::sources(trigger, snapshot, &self.policy.bounds)?;
 		let mandatory =
 			consolidation::preserve_observations(&initial, snapshot, &self.policy.bounds)?;
@@ -387,37 +483,84 @@ impl Engine<'_> {
 					&& unit.content.learning == trigger.content.learning
 					&& !mandatory.iter().any(|base| base.id == unit.id)
 			})
-			.map(|unit| (unit.id, unit))
+			.map(|unit| (unit.id, unit.clone()))
 			.collect();
 		let mut budget = Budget::new(&self.policy.bounds);
 		if known.is_empty() {
-			scope.reactivate_support(&trigger.bank, &mandatory).await?;
+			let provider = self.provider.clone();
+			let bank = trigger.bank.clone();
+			let mandatory_owned = mandatory.clone();
+			phases
+				.write(outside, move |scope| {
+					let provider = provider.clone();
+					let bank = bank.clone();
+					let mandatory = mandatory_owned.clone();
+					Box::pin(async move {
+						scope.authorize(&bank, &provider, "memory.derive").await?;
+						scope.reactivate_support(&bank, &mandatory).await
+					})
+				})
+				.await?;
 			return Ok(Consolidated {
 				units: mandatory,
 				allowance: budget.allowance()?,
 			});
 		}
+		let allowed_ids: Vec<_> = known.keys().copied().collect();
 		let semantic = if let Some(embedding) = &self.policy.embedding {
-			let output = scope
-				.semantic(
-					&trigger.bank,
-					embedding,
-					&trigger.content.text,
-					&known.keys().copied().collect::<Vec<_>>(),
-					self.policy.bounds.max_candidates,
-					budget.allowance()?,
-				)
+			let provider = self.provider.clone();
+			let bank = trigger.bank.clone();
+			let model = embedding.clone();
+			let ids = allowed_ids.clone();
+			let prepared = phases
+				.read(outside, move |scope| {
+					let provider = provider.clone();
+					let bank = bank.clone();
+					let model = model.clone();
+					let ids = ids.clone();
+					Box::pin(async move {
+						scope.authorize(&bank, &provider, "memory.derive").await?;
+						scope.prepare_semantic(&bank, &model, &ids).await
+					})
+				})
+				.await?;
+			let allowance = budget.allowance()?;
+			let embedded = self
+				.models
+				.embed(outside, embedding, &trigger.content.text, allowance)
 				.await?;
 			budget.charge()?;
-			output.output
+			let bank = trigger.bank.clone();
+			let limit = self.policy.bounds.max_candidates;
+			phases
+				.read(outside, move |scope| {
+					let bank = bank.clone();
+					let prepared = prepared.clone();
+					let vector = embedded.output.clone();
+					Box::pin(
+						async move { scope.query_semantic(&bank, &prepared, &vector, limit).await },
+					)
+				})
+				.await?
 		} else {
-			scope
-				.keyword(
-					&trigger.bank,
-					KeywordQuery::Text(&trigger.content.text),
-					&known.keys().copied().collect::<Vec<_>>(),
-					self.policy.bounds.max_candidates,
-				)
+			let provider = self.provider.clone();
+			let bank = trigger.bank.clone();
+			let text = trigger.content.text.clone();
+			let ids = allowed_ids.clone();
+			let limit = self.policy.bounds.max_candidates;
+			phases
+				.read(outside, move |scope| {
+					let provider = provider.clone();
+					let bank = bank.clone();
+					let text = text.clone();
+					let ids = ids.clone();
+					Box::pin(async move {
+						scope.authorize(&bank, &provider, "memory.derive").await?;
+						scope
+							.keyword(&bank, KeywordQuery::Text(&text), &ids, limit)
+							.await
+					})
+				})
 				.await?
 		};
 		if semantic.len() > self.policy.bounds.max_candidates
@@ -434,16 +577,24 @@ impl Engine<'_> {
 			.map(|id| known[id].clone())
 			.collect();
 		if candidates.is_empty() {
-			scope.reactivate_support(&trigger.bank, &mandatory).await?;
+			let bank = trigger.bank.clone();
+			let mandatory_owned = mandatory.clone();
+			phases
+				.write(outside, move |scope| {
+					let bank = bank.clone();
+					let mandatory = mandatory_owned.clone();
+					Box::pin(async move { scope.reactivate_support(&bank, &mandatory).await })
+				})
+				.await?;
 			return Ok(Consolidated {
 				units: mandatory,
 				allowance: budget.allowance()?,
 			});
 		}
-		scope.leave().await?;
 		let selection = self
 			.models
 			.consolidate(
+				outside,
 				&self.models.resolve_model(&self.policy.derivation)?,
 				&mandatory,
 				&candidates,
@@ -451,7 +602,6 @@ impl Engine<'_> {
 				budget.allowance()?,
 			)
 			.await?;
-		scope.reenter().await?;
 		budget.charge()?;
 		let selected = consolidation::select(
 			&mandatory,
@@ -460,13 +610,19 @@ impl Engine<'_> {
 			&self.policy.bounds,
 		)?;
 		let units = consolidation::preserve_observations(&selected, snapshot, &self.policy.bounds)?;
-		scope
-			.current(
-				&trigger.bank,
-				&units.iter().map(Unit::evidence).collect::<Vec<_>>(),
-			)
+		let bank = trigger.bank.clone();
+		let units_owned = units.clone();
+		phases
+			.write(outside, move |scope| {
+				let bank = bank.clone();
+				let units = units_owned.clone();
+				Box::pin(async move {
+					let evidence: Vec<_> = units.iter().map(Unit::evidence).collect();
+					scope.current(&bank, &evidence).await?;
+					scope.reactivate_support(&bank, &units).await
+				})
+			})
 			.await?;
-		scope.reactivate_support(&trigger.bank, &units).await?;
 		Ok(Consolidated {
 			units,
 			allowance: budget.allowance()?,
@@ -476,13 +632,15 @@ impl Engine<'_> {
 	/// Maintenance admits no new Run knowledge and cannot rewrite its source units.
 	pub async fn maintain(
 		&self,
-		scope: &mut dyn MemoryScope,
+		outside: &mut crate::OutsideTx,
+		phases: &mut impl MemoryPhases,
 		mutation: &Mutation,
 		kind: Kind,
 		sources: &[Unit],
 	) -> Result<Vec<Unit>> {
 		self.maintain_with_allowance(
-			scope,
+			outside,
+			phases,
 			mutation,
 			kind,
 			sources,
@@ -492,7 +650,8 @@ impl Engine<'_> {
 	}
 	async fn maintain_with_allowance(
 		&self,
-		scope: &mut dyn MemoryScope,
+		outside: &mut crate::OutsideTx,
+		phases: &mut impl MemoryPhases,
 		mutation: &Mutation,
 		kind: Kind,
 		sources: &[Unit],
@@ -509,7 +668,8 @@ impl Engine<'_> {
 		};
 		let content = self
 			.derive_checked(
-				scope,
+				outside,
+				phases,
 				&mutation.bank,
 				kind,
 				mental_model,
@@ -527,21 +687,40 @@ impl Engine<'_> {
 			} => *target = content,
 			Change::Delete { .. } => unreachable!("checked above"),
 		}
-		self.mutate(scope, &publication).await
+		let policy = self.policy.clone();
+		let provider = self.provider.clone();
+		phases
+			.write(outside, move |scope| {
+				let mutation = publication.clone();
+				let policy = policy.clone();
+				let provider = provider.clone();
+				Box::pin(async move {
+					mutation.validate(&policy)?;
+					if mutation.provider != provider {
+						return Err(Error::Conflict("memory provider binding changed".into()));
+					}
+					scope
+						.authorize(&mutation.bank, &provider, "memory.write")
+						.await?;
+					scope.mutate(&mutation, &policy.bounds).await
+				})
+			})
+			.await
 	}
 
-	/// Derive the Observation of consolidated sources. It returns with the
-	/// scope back in the database, so the caller decides whether to add,
-	/// correct or skip the Observation against the rows as they are after the
-	/// model call (ADR 0224), then publishes it with [`Self::mutate`].
+	/// Derive the Observation of consolidated sources. It returns outside any
+	/// transaction, so the caller opens a fresh write phase to check and
+	/// publish the Observation (ADR 0224, ADR 0234).
 	pub async fn derive_observation(
 		&self,
-		scope: &mut dyn MemoryScope,
+		outside: &mut crate::OutsideTx,
+		phases: &mut impl MemoryPhases,
 		bank: &Bank,
 		sources: &Consolidated,
 	) -> Result<Content> {
 		self.derive_checked(
-			scope,
+			outside,
+			phases,
 			bank,
 			Kind::Observation,
 			None,
@@ -553,9 +732,11 @@ impl Engine<'_> {
 
 	/// Check the sources, ask the derivation model outside the database and
 	/// verify that the answer invents no support.
+	#[allow(clippy::too_many_arguments)]
 	async fn derive_checked(
 		&self,
-		scope: &mut dyn MemoryScope,
+		outside: &mut crate::OutsideTx,
+		phases: &mut impl MemoryPhases,
 		bank: &Bank,
 		kind: Kind,
 		mental_model: Option<&MentalModel>,
@@ -578,15 +759,25 @@ impl Engine<'_> {
 			));
 		}
 		let evidence: Vec<_> = sources.iter().map(Unit::evidence).collect();
-		scope
-			.authorize(bank, self.provider, "memory.derive")
+		let provider = self.provider.clone();
+		let bank_owned = bank.clone();
+		let evidence_owned = evidence.clone();
+		phases
+			.read(outside, move |scope| {
+				let provider = provider.clone();
+				let bank = bank_owned.clone();
+				let evidence = evidence_owned.clone();
+				Box::pin(async move {
+					scope.authorize(&bank, &provider, "memory.derive").await?;
+					scope.current(&bank, &evidence).await
+				})
+			})
 			.await?;
-		scope.current(bank, &evidence).await?;
 		let mut budget = Budget(allowance);
-		scope.leave().await?;
 		let result = self
 			.models
 			.derive(
+				outside,
 				&self.models.resolve_model(&self.policy.derivation)?,
 				kind,
 				mental_model,
@@ -595,7 +786,6 @@ impl Engine<'_> {
 				budget.allowance()?,
 			)
 			.await?;
-		scope.reenter().await?;
 		budget.charge()?;
 		let mut content = result.output;
 		content.validate(&self.policy.bounds)?;
@@ -620,12 +810,14 @@ impl Engine<'_> {
 
 	pub async fn recall(
 		&self,
-		scope: &mut dyn MemoryScope,
+		outside: &mut crate::OutsideTx,
+		phases: &mut impl MemoryPhases,
 		bank: &Bank,
 		query: &RecallQuery,
 	) -> Result<Recall> {
 		self.recall_in(
-			scope,
+			outside,
+			phases,
 			bank,
 			query,
 			&mut Budget::new(&self.policy.bounds),
@@ -637,13 +829,15 @@ impl Engine<'_> {
 	/// ranks and packs the combined results from all eligible banks.
 	pub async fn recall_at_task_start(
 		&self,
-		scope: &mut dyn MemoryScope,
+		outside: &mut crate::OutsideTx,
+		phases: &mut impl MemoryPhases,
 		bank: &Bank,
 		query: &RecallQuery,
 		keywords: &[&str],
 	) -> Result<Recall> {
 		self.recall_in(
-			scope,
+			outside,
+			phases,
 			bank,
 			query,
 			&mut Budget::new(&self.policy.bounds),
@@ -654,39 +848,40 @@ impl Engine<'_> {
 
 	/// The Thread index arm is optional: an embedding outage, missing balance
 	/// or a not yet embedded Unit leaves keyword, time and link search (#1123).
+	#[allow(clippy::too_many_arguments)]
 	async fn thread_semantic(
 		&self,
-		scope: &mut dyn MemoryScope,
+		outside: &mut crate::OutsideTx,
+		phases: &mut impl MemoryPhases,
 		bank: &Bank,
 		text: &str,
 		allowed: &BTreeSet<Uuid>,
+		prepared: Option<PreparedSemantic>,
 		limit: usize,
 		budget: &mut Budget,
 	) -> Result<Vec<Uuid>> {
-		let ids: Vec<_> = allowed.iter().copied().collect();
+		let Some(prepared) = prepared else {
+			self.models.record_thread_index_fallback();
+			return Ok(Vec::new());
+		};
+		let Some(config) = prepared.thread_index_embedding.clone() else {
+			self.models.record_thread_index_fallback();
+			return Ok(Vec::new());
+		};
 		let allowance = match budget.allowance() {
 			Ok(allowance) => allowance,
 			Err(error) => {
 				tracing::warn!(thread = %bank.thread, %error, "memory search by meaning skipped");
+				self.models.record_thread_index_fallback();
 				return Ok(Vec::new());
 			}
 		};
-		match scope
-			.thread_semantic(bank, text, &ids, limit, allowance)
+		let embedded = match self
+			.models
+			.embed_thread_index(outside, &config, text, allowance)
 			.await
 		{
-			Ok(Some(output)) => {
-				budget.charge()?;
-				if output.output.len() > limit
-					|| output.output.iter().any(|id| !allowed.contains(id))
-				{
-					return Err(Error::Invalid(
-						"memory search by meaning escaped its authorized candidates".into(),
-					));
-				}
-				Ok(output.output)
-			}
-			Ok(None) => Ok(Vec::new()),
+			Ok(embedded) => embedded,
 			Err(
 				error @ (Error::SemanticUnavailable
 				| Error::RemoteSemantic(_)
@@ -696,22 +891,76 @@ impl Engine<'_> {
 				| Error::BudgetExhausted { .. }),
 			) => {
 				tracing::warn!(thread = %bank.thread, %error, "memory search by meaning skipped");
+				self.models.record_thread_index_fallback();
+				return Ok(Vec::new());
+			}
+			Err(error) => {
+				self.models.record_thread_index_fallback();
+				return Err(error);
+			}
+		};
+		let bank_owned = bank.clone();
+		let queried = phases
+			.read(outside, move |scope| {
+				let bank = bank_owned.clone();
+				let prepared = prepared.clone();
+				let vector = embedded.output.clone();
+				Box::pin(
+					async move { scope.query_semantic(&bank, &prepared, &vector, limit).await },
+				)
+			})
+			.await;
+		match queried {
+			Ok(ids) => {
+				budget.charge()?;
+				if ids.len() > limit || ids.iter().any(|id| !allowed.contains(id)) {
+					return Err(Error::Invalid(
+						"memory search by meaning escaped its authorized candidates".into(),
+					));
+				}
+				Ok(ids)
+			}
+			Err(
+				error @ (Error::SemanticUnavailable
+				| Error::RemoteSemantic(_)
+				| Error::Upstream(_)
+				| Error::Internal(_)
+				| Error::Unavailable(_)
+				| Error::BudgetExhausted { .. }),
+			) => {
+				tracing::warn!(thread = %bank.thread, %error, "memory search by meaning skipped");
+				self.models.record_thread_index_fallback();
 				Ok(Vec::new())
 			}
-			Err(error) => Err(error),
+			Err(error) => {
+				self.models.record_thread_index_fallback();
+				Err(error)
+			}
 		}
 	}
 	pub async fn recall_including_dormant(
 		&self,
-		scope: &mut dyn MemoryScope,
+		outside: &mut crate::OutsideTx,
+		phases: &mut impl MemoryPhases,
 		bank: &Bank,
 		query: &RecallQuery,
 	) -> Result<Recall> {
-		scope
-			.authorize(bank, self.provider, "memory.read_dormant")
+		let provider = self.provider.clone();
+		let bank_owned = bank.clone();
+		phases
+			.read(outside, move |scope| {
+				let provider = provider.clone();
+				let bank = bank_owned.clone();
+				Box::pin(async move {
+					scope
+						.authorize(&bank, &provider, "memory.read_dormant")
+						.await
+				})
+			})
 			.await?;
 		self.recall_in(
-			scope,
+			outside,
+			phases,
 			bank,
 			query,
 			&mut Budget::new(&self.policy.bounds),
@@ -765,7 +1014,8 @@ impl Engine<'_> {
 	/// Meaning queries require an available index and never call the keyword arm.
 	pub async fn query_sources(
 		&self,
-		scope: &mut dyn MemoryScope,
+		outside: &mut crate::OutsideTx,
+		phases: &mut impl MemoryPhases,
 		bank: &Bank,
 		candidates: SourceQueryCandidates<'_>,
 	) -> Result<Recall> {
@@ -776,7 +1026,6 @@ impl Engine<'_> {
 			authority_revision,
 		} = candidates;
 		let bounds = &self.policy.bounds;
-		scope.authorize(bank, self.provider, "memory.read").await?;
 		if query.max_tokens == 0 {
 			return Ok(Recall::NoSpace);
 		}
@@ -786,28 +1035,106 @@ impl Engine<'_> {
 		let ids: Vec<_> = units.iter().map(|unit| unit.id).collect();
 		let limit = bounds.max_results;
 		let ranked = match mode {
-			SourceQueryMode::Lookup => match &query.text {
-				Some(text) => {
-					scope
-						.keyword(bank, KeywordQuery::Text(text), &ids, limit)
-						.await?
-				}
-				None => ids.iter().copied().take(limit).collect(),
-			},
+			SourceQueryMode::Lookup => {
+				let provider = self.provider.clone();
+				let bank_owned = bank.clone();
+				let text = query.text.clone();
+				let ids_owned = ids.clone();
+				phases
+					.read(outside, move |scope| {
+						let provider = provider.clone();
+						let bank = bank_owned.clone();
+						let text = text.clone();
+						let ids = ids_owned.clone();
+						Box::pin(async move {
+							scope.authorize(&bank, &provider, "memory.read").await?;
+							match &text {
+								Some(text) => {
+									scope
+										.keyword(&bank, KeywordQuery::Text(text), &ids, limit)
+										.await
+								}
+								None => Ok(ids.iter().copied().take(limit).collect()),
+							}
+						})
+					})
+					.await?
+			}
 			SourceQueryMode::Semantic => {
 				let text = query.text.as_deref().expect("validated semantic query");
 				let allowance = Budget::new(bounds).allowance()?;
 				if let Some(model) = &self.policy.embedding {
-					scope
-						.semantic(bank, model, text, &ids, limit, allowance)
+					let provider = self.provider.clone();
+					let bank_owned = bank.clone();
+					let model_owned = model.clone();
+					let ids_owned = ids.clone();
+					let prepared = phases
+						.read(outside, move |scope| {
+							let provider = provider.clone();
+							let bank = bank_owned.clone();
+							let model = model_owned.clone();
+							let ids = ids_owned.clone();
+							Box::pin(async move {
+								scope.authorize(&bank, &provider, "memory.read").await?;
+								scope.prepare_semantic(&bank, &model, &ids).await
+							})
+						})
+						.await?;
+					let embedded = self.models.embed(outside, model, text, allowance).await?;
+					let bank_owned = bank.clone();
+					phases
+						.read(outside, move |scope| {
+							let bank = bank_owned.clone();
+							let prepared = prepared.clone();
+							let vector = embedded.output.clone();
+							Box::pin(async move {
+								scope.query_semantic(&bank, &prepared, &vector, limit).await
+							})
+						})
 						.await?
-						.output
 				} else if self.policy.thread_index_embedding {
-					scope
-						.thread_semantic(bank, text, &ids, limit, allowance)
+					let provider = self.provider.clone();
+					let bank_owned = bank.clone();
+					let ids_owned = ids.clone();
+					let prepared = phases
+						.read(outside, move |scope| {
+							let provider = provider.clone();
+							let bank = bank_owned.clone();
+							let ids = ids_owned.clone();
+							Box::pin(async move {
+								scope.authorize(&bank, &provider, "memory.read").await?;
+								scope.prepare_thread_semantic(&bank, &ids).await
+							})
+						})
 						.await?
-						.ok_or(Error::SemanticUnavailable)?
-						.output
+						.ok_or(Error::SemanticUnavailable)?;
+					let config = prepared
+						.thread_index_embedding
+						.clone()
+						.ok_or(Error::SemanticUnavailable)?;
+					let embedded = match self
+						.models
+						.embed_thread_index(outside, &config, text, allowance)
+						.await
+					{
+						Ok(embedded) => embedded,
+						Err(error) => {
+							self.models.record_thread_index_fallback();
+							return Err(error);
+						}
+					};
+					let bank_owned = bank.clone();
+					phases
+						.read(outside, move |scope| {
+							let bank = bank_owned.clone();
+							let prepared = prepared.clone();
+							let vector = embedded.output.clone();
+							Box::pin(async move {
+								scope.query_semantic(&bank, &prepared, &vector, limit).await
+							})
+						})
+						.await
+						.inspect_err(|_| self.models.record_thread_index_fallback())?
 				} else {
 					return Err(Error::SemanticUnavailable);
 				}
@@ -835,7 +1162,16 @@ impl Engine<'_> {
 			}
 		}
 		let evidence: Vec<_> = selected.iter().map(Unit::evidence).collect();
-		scope.deliver(bank, &authority_revision, &evidence).await?;
+		let bank_owned = bank.clone();
+		let revision = authority_revision.clone();
+		phases
+			.read(outside, move |scope| {
+				let bank = bank_owned.clone();
+				let revision = revision.clone();
+				let evidence = evidence.clone();
+				Box::pin(async move { scope.deliver(&bank, &revision, &evidence).await })
+			})
+			.await?;
 		Ok(match (matched, selected.is_empty()) {
 			(false, _) => Recall::Empty,
 			(true, true) => Recall::NoSpace,
@@ -845,7 +1181,8 @@ impl Engine<'_> {
 
 	async fn recall_in(
 		&self,
-		scope: &mut dyn MemoryScope,
+		outside: &mut crate::OutsideTx,
+		phases: &mut impl MemoryPhases,
 		bank: &Bank,
 		query: &RecallQuery,
 		budget: &mut Budget,
@@ -853,88 +1190,193 @@ impl Engine<'_> {
 	) -> Result<Recall> {
 		self.validate()?;
 		self.query(query)?;
-		scope.authorize(bank, self.provider, "memory.read").await?;
 		if query.max_tokens == 0 {
+			let provider = self.provider.clone();
+			let bank_owned = bank.clone();
+			phases
+				.read(outside, move |scope| {
+					let provider = provider.clone();
+					let bank = bank_owned.clone();
+					Box::pin(async move { scope.authorize(&bank, &provider, "memory.read").await })
+				})
+				.await?;
 			return Ok(Recall::NoSpace);
 		}
 		let limit = self.policy.bounds.max_units;
+		let cand_limit = self.policy.bounds.max_candidates;
 		let include_dormant = matches!(mode, RecallMode::IncludingDormant);
-		let snapshot = if include_dormant {
-			scope.recall_including_dormant_snapshot(bank, limit).await?
-		} else {
-			scope.recall_snapshot(bank, limit).await?
-		};
 		let snapshot_limit = limit
 			.checked_mul(if include_dormant { 2 } else { 1 })
 			.ok_or_else(|| Error::Invalid("memory snapshot bound overflow".into()))?;
-		if snapshot.units.len() > snapshot_limit {
-			return Err(Error::Invalid(
-				"memory snapshot exceeded source limit".into(),
-			));
+		let query_kinds = query.kinds.clone();
+		let query_text = query.text.clone();
+		let task_start_keywords = match mode {
+			RecallMode::TaskStart { keywords } => {
+				Some(keywords.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())
+			}
+			_ => None,
+		};
+		let has_decay = self.policy.decay.is_some();
+		let embedding_role = self.policy.embedding.clone();
+		let use_thread_index = self.policy.thread_index_embedding;
+		let provider = self.provider.clone();
+		let bank_owned = bank.clone();
+
+		struct RecallRead {
+			authority_revision: String,
+			units: Vec<Unit>,
+			allowed: BTreeSet<Uuid>,
+			graph_edges: Vec<graph::Edge>,
+			keyword: Vec<Uuid>,
+			retention: BTreeMap<Uuid, f64>,
+			prepared_semantic: Option<PreparedSemantic>,
+			prepared_thread: Option<PreparedSemantic>,
 		}
-		let units: Vec<_> = snapshot
-			.units
-			.iter()
-			.filter(|u| {
-				u.visible() && (query.kinds.is_empty() || query.kinds.contains(&u.content.kind))
+
+		let read = phases
+			.read(outside, move |scope| {
+				let provider = provider.clone();
+				let bank = bank_owned.clone();
+				let query_kinds = query_kinds.clone();
+				let query_text = query_text.clone();
+				let task_start_keywords = task_start_keywords.clone();
+				let embedding_role = embedding_role.clone();
+				Box::pin(async move {
+					scope.authorize(&bank, &provider, "memory.read").await?;
+					let snapshot = if include_dormant {
+						scope
+							.recall_including_dormant_snapshot(&bank, limit)
+							.await?
+					} else {
+						scope.recall_snapshot(&bank, limit).await?
+					};
+					if snapshot.units.len() > snapshot_limit {
+						return Err(Error::Invalid(
+							"memory snapshot exceeded source limit".into(),
+						));
+					}
+					let units: Vec<_> = snapshot
+						.units
+						.iter()
+						.filter(|u| {
+							u.visible()
+								&& (query_kinds.is_empty() || query_kinds.contains(&u.content.kind))
+						})
+						.cloned()
+						.collect();
+					let allowed: BTreeSet<_> = units.iter().map(|u| u.id).collect();
+					if allowed.len() != units.len() || units.iter().any(|u| u.bank != bank) {
+						return Err(Error::Invalid("invalid memory snapshot".into()));
+					}
+					if units.is_empty() {
+						scope
+							.deliver(&bank, &snapshot.authority_revision, &[])
+							.await?;
+						return Ok(None);
+					}
+					let ids: Vec<_> = allowed.iter().copied().collect();
+					let prepared_semantic = if let Some(role) = &embedding_role {
+						Some(scope.prepare_semantic(&bank, role, &ids).await?)
+					} else {
+						None
+					};
+					let prepared_thread = if embedding_role.is_none() && use_thread_index {
+						scope.prepare_thread_semantic(&bank, &ids).await?
+					} else {
+						None
+					};
+					let keyword = match &task_start_keywords {
+						Some(keywords) => {
+							let refs: Vec<&str> = keywords.iter().map(String::as_str).collect();
+							scope
+								.keyword(&bank, KeywordQuery::Any(&refs), &ids, cand_limit)
+								.await?
+						}
+						None => {
+							scope
+								.keyword(&bank, KeywordQuery::Text(&query_text), &ids, cand_limit)
+								.await?
+						}
+					};
+					let retention = if has_decay {
+						scope.retention_scores(&bank, &units).await?
+					} else {
+						BTreeMap::new()
+					};
+					Ok(Some(RecallRead {
+						authority_revision: snapshot.authority_revision,
+						units,
+						allowed,
+						graph_edges: snapshot.graph,
+						keyword,
+						retention,
+						prepared_semantic,
+						prepared_thread,
+					}))
+				})
 			})
-			.cloned()
-			.collect();
-		let allowed: BTreeSet<_> = units.iter().map(|u| u.id).collect();
-		if allowed.len() != units.len() || units.iter().any(|u| &u.bank != bank) {
-			return Err(Error::Invalid("invalid memory snapshot".into()));
-		}
-		if units.is_empty() {
-			scope
-				.deliver(bank, &snapshot.authority_revision, &[])
-				.await?;
+			.await?;
+		let Some(RecallRead {
+			authority_revision,
+			units,
+			allowed,
+			graph_edges,
+			keyword,
+			retention,
+			prepared_semantic,
+			prepared_thread,
+		}) = read
+		else {
 			return Ok(Recall::Empty);
-		}
-		let ids: Vec<_> = allowed.iter().copied().collect();
-		let limit = self.policy.bounds.max_candidates;
-		let semantic = if let Some(embedding) = &self.policy.embedding {
-			let output = scope
-				.semantic(
-					bank,
-					embedding,
-					&query.text,
-					&ids,
-					limit,
-					budget.allowance()?,
-				)
+		};
+		let semantic = if let (Some(embedding), Some(prepared)) =
+			(&self.policy.embedding, prepared_semantic)
+		{
+			let embedded = self
+				.models
+				.embed(outside, embedding, &query.text, budget.allowance()?)
 				.await?;
 			budget.charge()?;
-			output.output
-		} else if self.policy.thread_index_embedding {
-			// Boxed: recall runs deep inside worker turns, and this optional
-			// arm's state would otherwise widen every recall future's stack frame.
-			Box::pin(self.thread_semantic(scope, bank, &query.text, &allowed, limit, budget))
+			let bank_owned = bank.clone();
+			phases
+				.read(outside, move |scope| {
+					let bank = bank_owned.clone();
+					let prepared = prepared.clone();
+					let vector = embedded.output.clone();
+					Box::pin(async move {
+						scope
+							.query_semantic(&bank, &prepared, &vector, cand_limit)
+							.await
+					})
+				})
 				.await?
+		} else if self.policy.thread_index_embedding {
+			Box::pin(self.thread_semantic(
+				outside,
+				phases,
+				bank,
+				&query.text,
+				&allowed,
+				prepared_thread,
+				cand_limit,
+				budget,
+			))
+			.await?
 		} else {
 			Vec::new()
 		};
-		let keyword_query = match mode {
-			RecallMode::TaskStart { keywords } => KeywordQuery::Any(keywords),
-			_ => KeywordQuery::Text(&query.text),
-		};
-		let keyword = scope.keyword(bank, keyword_query, &ids, limit).await?;
-		if semantic.len() > limit || keyword.len() > limit {
+		if semantic.len() > cand_limit || keyword.len() > cand_limit {
 			return Err(Error::Invalid(
 				"memory search exceeded candidate limit".into(),
 			));
 		}
-		let temporal = recall::temporal(&units, query.time.as_ref(), limit);
+		let temporal = recall::temporal(&units, query.time.as_ref(), cand_limit);
 		let mut graph_seeds = semantic.clone();
 		if self.policy.embedding.is_none() {
 			graph_seeds.extend(keyword.iter().chain(&temporal).copied());
 		}
 		let graph =
-			recall::graph_with_edges(&units, &graph_seeds, &snapshot.graph, &self.policy.bounds);
-		let retention = if self.policy.decay.is_some() {
-			scope.retention_scores(bank, &units).await?
-		} else {
-			BTreeMap::new()
-		};
+			recall::graph_with_edges(&units, &graph_seeds, &graph_edges, &self.policy.bounds);
 		let mut fused = recall::fuse_with_prior(
 			&recall::Rankings {
 				semantic,
@@ -951,12 +1393,18 @@ impl Engine<'_> {
 		fused.sort_by_key(|hit| !by_id[&hit.id].deletion_marks.is_empty());
 		let candidates: Vec<_> = fused
 			.iter()
-			.take(limit)
+			.take(cand_limit)
 			.map(|ranked| by_id[&ranked.id].clone())
 			.collect();
 		if candidates.is_empty() {
-			scope
-				.deliver(bank, &snapshot.authority_revision, &[])
+			let bank_owned = bank.clone();
+			let revision = authority_revision.clone();
+			phases
+				.read(outside, move |scope| {
+					let bank = bank_owned.clone();
+					let revision = revision.clone();
+					Box::pin(async move { scope.deliver(&bank, &revision, &[]).await })
+				})
 				.await?;
 			return Ok(Recall::Empty);
 		}
@@ -966,20 +1414,17 @@ impl Engine<'_> {
 		} else {
 			Allowance { calls: 0 }
 		};
-		// A model reranker is a provider call: leave the database around it
-		// (ADR 0224). Delivery below rechecks what the candidates were read
-		// from. A local reranker calls nothing and stays.
-		if uses_model {
-			scope.leave().await?;
-		}
+		// Rerank outside both database transactions (ADR 0234).
 		let ranked = self
 			.models
-			.rerank(&self.policy.reranker, &query.text, &candidates, allowance)
-			.await;
-		if uses_model {
-			scope.reenter().await?;
-		}
-		let ranked = ranked?;
+			.rerank(
+				outside,
+				&self.policy.reranker,
+				&query.text,
+				&candidates,
+				allowance,
+			)
+			.await?;
 		if uses_model {
 			budget.charge()?;
 		} else if ranked.usage.tokens != 0 || ranked.usage.cost_micros != 0 {
@@ -1005,21 +1450,56 @@ impl Engine<'_> {
 				self.policy.decay.as_ref().map(|_| &retention),
 			)
 		});
-		let mut scores = match self.policy.diversity_lambda_millionths {
+		let diversity_lambda = self.policy.diversity_lambda_millionths;
+		let bank_owned = bank.clone();
+		let candidates_owned = candidates.clone();
+		let (vectors, corrections) = phases
+			.read(outside, move |scope| {
+				let bank = bank_owned.clone();
+				let candidates = candidates_owned.clone();
+				Box::pin(async move {
+					let vectors = if diversity_lambda.is_some() {
+						scope.vectors(&bank, &candidates).await?
+					} else {
+						BTreeMap::new()
+					};
+					let corrections = scope.corrections(&candidates).await?;
+					Ok((vectors, corrections))
+				})
+			})
+			.await?;
+		let mut scores = match diversity_lambda {
 			Some(lambda) if scores.len() > 1 => {
-				self.diversify(
-					scope,
-					bank,
-					&candidates,
-					scores,
+				let ranked: Vec<_> = scores
+					.iter()
+					.map(|(id, score)| recall::Ranked {
+						id: *id,
+						score: *score,
+					})
+					.collect();
+				let diversified = recall::diversify(
+					&ranked,
+					&vectors,
+					&recall::related(&candidates),
 					self.policy.decay.as_ref().map(|_| &retention),
 					lambda,
-				)
-				.await?
+					self.policy.bounds.max_results,
+				)?;
+				if !diversified.skipped.is_empty() {
+					tracing::debug!(
+						skipped = diversified.skipped.len(),
+						ids = ?diversified.skipped,
+						"memory diversification skipped candidates without a current embedding"
+					);
+				}
+				diversified
+					.selected
+					.into_iter()
+					.map(|hit| (hit.id, hit.score))
+					.collect()
 			}
 			_ => scores,
 		};
-		let corrections = scope.corrections(&candidates).await?;
 		scores.sort_by_key(|(id, _)| {
 			(
 				!by_id[id].deletion_marks.is_empty(),
@@ -1053,99 +1533,89 @@ impl Engine<'_> {
 			}
 		}
 		if selected.is_empty() {
-			scope
-				.deliver(bank, &snapshot.authority_revision, &[])
+			let bank_owned = bank.clone();
+			let revision = authority_revision.clone();
+			phases
+				.read(outside, move |scope| {
+					let bank = bank_owned.clone();
+					let revision = revision.clone();
+					Box::pin(async move { scope.deliver(&bank, &revision, &[]).await })
+				})
 				.await?;
 			return Ok(Recall::NoSpace);
 		}
 		let evidence: Vec<_> = selected.iter().map(Unit::evidence).collect();
-		scope
-			.deliver(bank, &snapshot.authority_revision, &evidence)
+		let bank_owned = bank.clone();
+		let revision = authority_revision.clone();
+		phases
+			.read(outside, move |scope| {
+				let bank = bank_owned.clone();
+				let revision = revision.clone();
+				let evidence = evidence.clone();
+				Box::pin(async move { scope.deliver(&bank, &revision, &evidence).await })
+			})
 			.await?;
 		Ok(Recall::Ready { units: selected })
-	}
-
-	/// Reorder the reranked, already authorized candidates by Maximal Marginal Relevance
-	/// before token packing. It only reorders or drops those candidates; a candidate
-	/// without a current vector keeps competing on relevance and is reported, never dropped.
-	async fn diversify(
-		&self,
-		scope: &mut dyn MemoryScope,
-		bank: &Bank,
-		candidates: &[Unit],
-		scores: Vec<(Uuid, f64)>,
-		retention: Option<&BTreeMap<Uuid, f64>>,
-		lambda_millionths: u32,
-	) -> Result<Vec<(Uuid, f64)>> {
-		let vectors = scope.vectors(bank, candidates).await?;
-		let ranked: Vec<_> = scores
-			.iter()
-			.map(|(id, score)| recall::Ranked {
-				id: *id,
-				score: *score,
-			})
-			.collect();
-		let diversified = recall::diversify(
-			&ranked,
-			&vectors,
-			&recall::related(candidates),
-			retention,
-			lambda_millionths,
-			self.policy.bounds.max_results,
-		)?;
-		if !diversified.skipped.is_empty() {
-			tracing::debug!(
-				skipped = diversified.skipped.len(),
-				ids = ?diversified.skipped,
-				"memory diversification skipped candidates without a current embedding"
-			);
-		}
-		Ok(diversified
-			.selected
-			.into_iter()
-			.map(|hit| (hit.id, hit.score))
-			.collect())
 	}
 
 	/// Reflection is explicitly invoked and reads admitted, currently authorized memory only.
 	pub async fn reflect(
 		&self,
-		scope: &mut dyn MemoryScope,
+		outside: &mut crate::OutsideTx,
+		phases: &mut impl MemoryPhases,
 		bank: &Bank,
 		query: &RecallQuery,
 	) -> Result<Reflection> {
 		self.validate()?;
 		self.query(query)?;
-		scope
-			.authorize(bank, self.provider, "memory.reflect")
+		let provider = self.provider.clone();
+		let bank_owned = bank.clone();
+		phases
+			.read(outside, move |scope| {
+				let provider = provider.clone();
+				let bank = bank_owned.clone();
+				Box::pin(async move { scope.authorize(&bank, &provider, "memory.reflect").await })
+			})
 			.await?;
 		let mut budget = Budget::new(&self.policy.bounds);
 		let mut context = Vec::<Unit>::new();
 		let initial = self
-			.recall_in(scope, bank, query, &mut budget, RecallMode::Active)
+			.recall_in(
+				outside,
+				phases,
+				bank,
+				query,
+				&mut budget,
+				RecallMode::Active,
+			)
 			.await?;
 		if let Recall::Ready { units } = initial {
 			context = units;
 		}
 		loop {
 			let evidence: Vec<_> = context.iter().map(Unit::evidence).collect();
-			scope.current(bank, &evidence).await?;
+			let bank_owned = bank.clone();
+			let evidence_owned = evidence.clone();
+			phases
+				.read(outside, move |scope| {
+					let bank = bank_owned.clone();
+					let evidence = evidence_owned.clone();
+					Box::pin(async move { scope.current(&bank, &evidence).await })
+				})
+				.await?;
 			let model = self.models.resolve_model(&self.policy.reflection)?;
 			let allowance = budget.allowance()?;
-			// The answer is checked against current memory after the call.
-			scope.leave().await?;
 			let output = self
 				.models
 				.reflect(
+					outside,
 					&model,
 					&query.text,
 					&context,
 					&self.policy.bounds,
 					allowance,
 				)
-				.await;
-			scope.reenter().await?;
-			let output = output?;
+				.await?;
 			budget.charge()?;
 			match output.output {
 				ReflectStep::Answer { reflection } => {
@@ -1162,10 +1632,20 @@ impl Engine<'_> {
 							"reflection lacks current citations or exceeds budget".into(),
 						));
 					}
-					scope
-						.authorize(bank, self.provider, "memory.reflect")
+					let provider = self.provider.clone();
+					let bank_owned = bank.clone();
+					let ref_evidence = reflection.evidence.clone();
+					phases
+						.read(outside, move |scope| {
+							let provider = provider.clone();
+							let bank = bank_owned.clone();
+							let ref_evidence = ref_evidence.clone();
+							Box::pin(async move {
+								scope.authorize(&bank, &provider, "memory.reflect").await?;
+								scope.current(&bank, &ref_evidence).await
+							})
+						})
 						.await?;
-					scope.current(bank, &reflection.evidence).await?;
 					return Ok(reflection);
 				}
 				ReflectStep::Recall { query: followup } => {
@@ -1173,15 +1653,27 @@ impl Engine<'_> {
 						return Err(Error::Invalid("reflection context budget exhausted".into()));
 					}
 					let recall = self
-						.recall_in(scope, bank, &followup, &mut budget, RecallMode::Active)
+						.recall_in(
+							outside,
+							phases,
+							bank,
+							&followup,
+							&mut budget,
+							RecallMode::Active,
+						)
 						.await?;
 					if let Recall::Ready { units } = recall {
 						context = units;
 					}
 				}
 				ReflectStep::Read { id, revision } => {
-					let snapshot = scope
-						.recall_snapshot(bank, self.policy.bounds.max_units)
+					let bank_owned = bank.clone();
+					let max_units = self.policy.bounds.max_units;
+					let snapshot = phases
+						.read(outside, move |scope| {
+							let bank = bank_owned.clone();
+							Box::pin(async move { scope.recall_snapshot(&bank, max_units).await })
+						})
 						.await?;
 					let unit = snapshot
 						.units
@@ -1207,8 +1699,17 @@ impl Engine<'_> {
 						return Err(Error::Invalid("reflection context budget exhausted".into()));
 					}
 					let evidence: Vec<_> = proposed.iter().map(Unit::evidence).collect();
-					scope
-						.deliver(bank, &snapshot.authority_revision, &evidence)
+					let bank_owned = bank.clone();
+					let authority_revision = snapshot.authority_revision.clone();
+					phases
+						.read(outside, move |scope| {
+							let bank = bank_owned.clone();
+							let authority_revision = authority_revision.clone();
+							let evidence = evidence.clone();
+							Box::pin(async move {
+								scope.deliver(&bank, &authority_revision, &evidence).await
+							})
+						})
 						.await?;
 					context = proposed;
 				}

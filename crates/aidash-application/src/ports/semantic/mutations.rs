@@ -1,19 +1,64 @@
 //! Mutation scopes retain their original index, credential, and policy locks.
-use crate::Result;
+use crate::{OutsideTx, Result, outside_tx::Within};
 use aidash_domain::semantic::{
 	Source,
 	indexing::IndexingSpec,
 	mutations::{Entry, History, Index},
 };
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
 use serde_json::Value;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
-#[async_trait]
+/// Work that borrows one [`SemanticConfigurationSession`] and leaves the transaction with its scope.
+pub type SemanticConfigurationSessionWork<'o> = Box<
+	dyn for<'s> FnOnce(
+			&'s mut dyn SemanticConfigurationSession,
+			Within<'s, 'o>,
+		) -> BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 pub trait SemanticConfigurationRepository: Send + Sync {
 	/// Resolve credentials and validate the existing local provider contract before opening a scope.
 	fn validate(&self, spec: &IndexingSpec) -> Result<()>;
-	async fn begin(&self) -> Result<Box<dyn SemanticConfigurationSession>>;
+	fn with_session<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		work: SemanticConfigurationSessionWork<'o>,
+	) -> BoxFuture<'o, Result<()>>;
+}
+
+pub async fn with_configuration<'o, T: Send + 'static>(
+	repository: &'o dyn SemanticConfigurationRepository,
+	outside: &'o mut OutsideTx,
+	work: impl for<'s> FnOnce(
+		&'s mut dyn SemanticConfigurationSession,
+		Within<'s, 'o>,
+	) -> BoxFuture<'s, Result<T>>
+	+ Send
+	+ 'o,
+) -> Result<T> {
+	let slot = Arc::new(Mutex::new(None::<T>));
+	let slot_for_work = Arc::clone(&slot);
+	repository
+		.with_session(
+			outside,
+			Box::new(move |scope, within| {
+				Box::pin(async move {
+					let value = work(scope, within).await?;
+					*slot_for_work.lock().expect("configuration scope slot") = Some(value);
+					Ok(())
+				})
+			}),
+		)
+		.await?;
+	slot.lock()
+		.expect("configuration scope slot")
+		.take()
+		.ok_or_else(|| crate::Error::Internal("configuration scope lost its value".into()))
 }
 
 #[async_trait]
@@ -61,7 +106,6 @@ pub trait SemanticConfigurationSession: Send {
 		Ok(0)
 	}
 	async fn history(&mut self, thread: Uuid, revision: i64) -> Result<()>;
-	async fn commit(self: Box<Self>) -> Result<()>;
 }
 
 #[async_trait]

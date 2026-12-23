@@ -26,12 +26,22 @@ async fn sweep_implicit_write_wait_is_bounded_and_does_not_change_foreground_tra
 	let (layer, _) = rig.place(rig.task().await).await;
 	let pod = rig.rows(layer).await.pod.unwrap();
 	let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-	let rows = TaskPod::objects()
-		.filter(TaskPod::field_id().eq(pod.id))
-		.select_for_update()
-		.all_with_executor(&mut *holder)
-		.await
-		.unwrap();
+	let rows: Vec<TaskPod> = crate::database::lock_order::queries::query_all_models(
+		&mut *holder,
+		crate::database::lock_order::LockResource::ExecutionTaskPods,
+		vec![crate::database::lock_order::LockKey::Uuid(pod.id)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(reinhardt::query::Alias::new(TaskPod::table_name()))
+			.and_where(reinhardt::query::Expr::col("id").eq(Expr::value(pod.id)))
+			.order_by("id", reinhardt::query::Order::Asc)
+			.to_owned(),
+		Some("id"),
+	)
+	.await
+	.unwrap();
 	assert_eq!(rows.len(), 1);
 	let setting = Query::select()
 		.expr(SimpleExpr::FunctionCall(
@@ -132,25 +142,45 @@ async fn sweep_release_passes_a_busy_layer_and_returns_after_unlock(
 		Required::Pod => {
 			let id = before.pod.as_ref().unwrap().id;
 			assert_eq!(
-				TaskPod::objects()
-					.filter(TaskPod::field_id().eq(id))
-					.select_for_update()
-					.all_with_executor(&mut *holder)
-					.await
-					.unwrap()
-					.len(),
+				crate::database::lock_order::queries::query_all_models::<TaskPod>(
+					&mut *holder,
+					crate::database::lock_order::LockResource::ExecutionTaskPods,
+					vec![crate::database::lock_order::LockKey::Uuid(id)],
+					crate::database::lock_order::LockMode::Update,
+					None,
+					reinhardt::query::Query::select()
+						.column(reinhardt::query::ColumnRef::Asterisk)
+						.from(reinhardt::query::Alias::new(TaskPod::table_name()))
+						.and_where(reinhardt::query::Expr::col("id").eq(Expr::value(id)))
+						.order_by("id", reinhardt::query::Order::Asc)
+						.to_owned(),
+					Some("id"),
+				)
+				.await
+				.unwrap()
+				.len(),
 				1
 			);
 		}
 		Required::LatestCheckpoint => {
 			let newest = before.checkpoints.last().unwrap();
 			assert_eq!(
-				LayerCheckpoint::objects()
-					.filter(LayerCheckpoint::field_id().eq(newest.id))
-					.select_for_update()
-					.all_with_executor(&mut *holder)
-					.await
-					.unwrap(),
+				crate::database::lock_order::queries::query_all_models::<LayerCheckpoint>(
+					&mut *holder,
+					crate::database::lock_order::LockResource::ExecutionLayerCheckpoints,
+					vec![crate::database::lock_order::LockKey::Uuid(newest.id)],
+					crate::database::lock_order::LockMode::Update,
+					None,
+					reinhardt::query::Query::select()
+						.column(reinhardt::query::ColumnRef::Asterisk)
+						.from(reinhardt::query::Alias::new(LayerCheckpoint::table_name()))
+						.and_where(reinhardt::query::Expr::col("id").eq(Expr::value(newest.id)))
+						.order_by("id", reinhardt::query::Order::Asc)
+						.to_owned(),
+					Some("id"),
+				)
+				.await
+				.unwrap(),
 				vec![newest.clone()]
 			);
 		}
@@ -215,13 +245,23 @@ async fn sweep_stint_feed_passes_a_full_page_but_never_overtakes_its_locked_head
 	tx.commit().await.unwrap();
 	let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 	assert_eq!(
-		LayerStintEnd::objects()
-			.filter(LayerStintEnd::field_id().eq(ids[0]))
-			.select_for_update()
-			.all_with_executor(&mut *holder)
-			.await
-			.unwrap()
-			.len(),
+		crate::database::lock_order::queries::query_all_models::<LayerStintEnd>(
+			&mut *holder,
+			crate::database::lock_order::LockResource::ExecutionLayerStintEnds,
+			vec![crate::database::lock_order::LockKey::Uuid(ids[0])],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			reinhardt::query::Query::select()
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(reinhardt::query::Alias::new(LayerStintEnd::table_name()))
+				.and_where(reinhardt::query::Expr::col("id").eq(Expr::value(ids[0])))
+				.order_by("id", reinhardt::query::Order::Asc)
+				.to_owned(),
+			Some("id"),
+		)
+		.await
+		.unwrap()
+		.len(),
 		1
 	);
 	timeout(Duration::from_secs(5), events::deliver(&rig.store))
@@ -286,13 +326,23 @@ async fn sweep_warm_retirement_keeps_a_busy_generation_charged_and_applies_other
 	let lock_busy = || async {
 		let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 		assert_eq!(
-			TaskPod::objects()
-				.filter(TaskPod::field_id().eq(busy))
-				.select_for_update()
-				.all_with_executor(&mut *holder)
-				.await
-				.unwrap()
-				.len(),
+			crate::database::lock_order::queries::query_all_models::<TaskPod>(
+				&mut *holder,
+				crate::database::lock_order::LockResource::ExecutionTaskPods,
+				vec![crate::database::lock_order::LockKey::Uuid(busy)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				reinhardt::query::Query::select()
+					.column(reinhardt::query::ColumnRef::Asterisk)
+					.from(reinhardt::query::Alias::new(TaskPod::table_name()))
+					.and_where(reinhardt::query::Expr::col("id").eq(Expr::value(busy)))
+					.order_by("id", reinhardt::query::Order::Asc)
+					.to_owned(),
+				Some("id"),
+			)
+			.await
+			.unwrap()
+			.len(),
 			1
 		);
 		holder
@@ -401,13 +451,23 @@ async fn sweep_node_loss_applies_to_free_pods_before_replaying_the_busy_one(
 	*reply.lock().unwrap() = json!({"boot":Uuid::new_v4(),"next":9,"observed_at":now.timestamp(),"settled_at":now.timestamp(),"complete":false,"observations":[lost]});
 	let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 	assert_eq!(
-		TaskPod::objects()
-			.filter(TaskPod::field_id().eq(pods[0].id))
-			.select_for_update()
-			.all_with_executor(&mut *holder)
-			.await
-			.unwrap()
-			.len(),
+		crate::database::lock_order::queries::query_all_models::<TaskPod>(
+			&mut *holder,
+			crate::database::lock_order::LockResource::ExecutionTaskPods,
+			vec![crate::database::lock_order::LockKey::Uuid(pods[0].id)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			reinhardt::query::Query::select()
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(reinhardt::query::Alias::new(TaskPod::table_name()))
+				.and_where(reinhardt::query::Expr::col("id").eq(Expr::value(pods[0].id)))
+				.order_by("id", reinhardt::query::Order::Asc)
+				.to_owned(),
+			Some("id"),
+		)
+		.await
+		.unwrap()
+		.len(),
 		1
 	);
 	let error = timeout(Duration::from_secs(5), observations::poll(&rig.store))
@@ -469,13 +529,23 @@ async fn sweep_retake_keeps_a_locked_newest_checkpoint_and_visits_the_next_layer
 	let before = rig.rows(first).await.checkpoints;
 	let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 	assert_eq!(
-		LayerCheckpoint::objects()
-			.filter(LayerCheckpoint::field_id().eq(before[1].id))
-			.select_for_update()
-			.all_with_executor(&mut *holder)
-			.await
-			.unwrap()
-			.len(),
+		crate::database::lock_order::queries::query_all_models::<LayerCheckpoint>(
+			&mut *holder,
+			crate::database::lock_order::LockResource::ExecutionLayerCheckpoints,
+			vec![crate::database::lock_order::LockKey::Uuid(before[1].id)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			reinhardt::query::Query::select()
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(reinhardt::query::Alias::new(LayerCheckpoint::table_name()))
+				.and_where(reinhardt::query::Expr::col("id").eq(Expr::value(before[1].id)))
+				.order_by("id", reinhardt::query::Order::Asc)
+				.to_owned(),
+			Some("id"),
+		)
+		.await
+		.unwrap()
+		.len(),
 		1
 	);
 	timeout(Duration::from_secs(5), events::tick(&rig.store))

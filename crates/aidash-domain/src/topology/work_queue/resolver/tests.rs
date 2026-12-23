@@ -2,7 +2,7 @@ use super::*;
 use crate::topology::{
 	team::deadlock::{WaitGraph, WaitNode},
 	work_queue::{
-		AcpProfileKey,
+		AcpProfileKey, ProfileHoldKind, ProfileHoldRecord, ProfileHoldResolution,
 		execution::{OpenRequest, OpenRequestKind, PendingCrossQueue, PendingItemNotice},
 	},
 };
@@ -19,6 +19,34 @@ fn record() -> QueueItemRecord {
 		"wave":"w","output_dir":"/work/queues/q/i/","status":"pending","attempts":0
 	}))
 	.unwrap()
+}
+
+#[test]
+fn only_a_seat_with_work_left_holds_its_item() {
+	let mut exec = execution();
+	assert!(exec.held_by("a"));
+	assert!(!exec.held_by("absent"));
+	for (status, holds) in [
+		(ItemParticipantStatus::Returned, false),
+		(ItemParticipantStatus::Waiting, false),
+		(ItemParticipantStatus::RetryPending, true),
+		(ItemParticipantStatus::Completed, false),
+	] {
+		exec.participants.get_mut("a").unwrap().status = status;
+		assert_eq!(exec.held_by("a"), holds, "{status:?}");
+	}
+	// A question it asked and did not get an answer to still holds the item.
+	exec.open_requests.push(OpenRequest {
+		request_id: "ask-1".into(),
+		asker: "a".into(),
+		asker_task: Uuid::nil(),
+		target: "b".into(),
+		thread: "a-b".into(),
+		kind: OpenRequestKind::Internal,
+		child_task_id: None,
+		files: None,
+	});
+	assert!(exec.held_by("a"));
 }
 
 fn execution() -> ItemExecution {
@@ -269,6 +297,44 @@ fn phase_witnesses_advance_through_judgment_routing_and_fold() {
 }
 
 #[test]
+fn a_held_item_names_its_holds_and_a_released_one_asks_for_a_slot() {
+	let mut q = WorkQueueState::new("q", None);
+	q.items.insert("i".into(), record());
+	let hold = ProfileHoldRecord {
+		hold_id: Uuid::from_u128(1),
+		profile: from_value(json!({
+			"tenant":"tenant-a","requester_subject":"alice","harness":"claude_code"
+		}))
+		.unwrap(),
+		kind: ProfileHoldKind::SignIn,
+		hold_generation: 1,
+		credential_generation: 0,
+		reason: "sign in".into(),
+		resets_at: None,
+		expired: false,
+	};
+	assert!(q.open_profile_hold(hold.clone(), Some("i")));
+	let mut exec = execution();
+	exec.phase = ItemPhase::WaitingForRecovery;
+	assert_eq!(
+		activity(&q, &q.items["i"], Some(&exec)),
+		Suspended(Wait::ProfileHolds(vec![hold.clone()]))
+	);
+	// Another item is free to start.
+	let mut other = record();
+	other.item_id = "j".into();
+	assert_eq!(activity(&q, &other, None), Runnable);
+	q.resolve_profile_hold(
+		hold.hold_id,
+		1,
+		&ProfileHoldResolution::Released {
+			credential_generation: 1,
+		},
+	);
+	assert_eq!(activity(&q, &q.items["i"], Some(&exec)), Runnable);
+}
+
+#[test]
 fn participant_witnesses_and_run_owners_feed_the_graph() {
 	use ItemParticipantStatus::*;
 	let mut exec = execution();
@@ -332,6 +398,7 @@ fn running_item_waits_only_when_no_participant_can_advance() {
 		thread: "t".into(),
 		kind: OpenRequestKind::Internal,
 		child_task_id: None,
+		files: None,
 	});
 	let mut b = exec.participants["a"].clone();
 	b.name = "b".into();
@@ -364,10 +431,7 @@ fn running_item_waits_only_when_no_participant_can_advance() {
 		)])))
 	);
 	let mut graph = WaitGraph::default();
-	let node = WaitNode::QueueItem {
-		queue: "q".into(),
-		item_id: "i".into(),
-	};
+	let node = WaitNode::queue_item("q", "i");
 	graph.register_node(node.clone(), (&waiting).into());
 	assert_eq!(graph.owner(&node), Some(&ProgressOwner::WorkQueueWait));
 	assert!(graph.find_unresolvable_waits().is_empty());
@@ -377,6 +441,7 @@ fn running_item_waits_only_when_no_participant_can_advance() {
 	exec.deferred_notices.push(PendingItemNotice {
 		recipient: None,
 		messages: vec!["reply".into()],
+		pieces: Vec::new(),
 	});
 	assert_eq!(
 		observe(&exec),
@@ -428,6 +493,7 @@ fn conductor_transition_work_keeps_a_waiting_item_runnable() {
 	exec.pending_notices.push(PendingItemNotice {
 		recipient: Some("a".into()),
 		messages: vec!["reply".into()],
+		pieces: Vec::new(),
 	});
 	assert!(exec.transition_due());
 	assert_eq!(activity(&q, &item, Some(&exec)), Runnable);

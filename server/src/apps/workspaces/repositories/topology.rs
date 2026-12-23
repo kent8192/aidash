@@ -190,15 +190,7 @@ pub(crate) struct SendHoldView {
 }
 
 pub(crate) async fn require_hold_person(access: &mut Access) -> Result<()> {
-	if access
-		.snapshot
-		.bundle
-		.subjects
-		.get(&access.identity.subject)
-		.is_none_or(|subject| subject.kind != aidash_domain::policy::SubjectKind::User)
-	{
-		return Err(Error::Forbidden);
-	}
+	access.require_user()?;
 	crate::apps::identity::services::person::require_person(access).await
 }
 
@@ -713,7 +705,12 @@ async fn read_inner(
 	let can_write = !super::conducted::read_only(&mut access.tx, id).await?
 		&& match access.decide_hint(&thread, "message.create").await {
 			Ok(allowed) => allowed,
-			Err(Error::Forbidden | Error::Conflict(_) | Error::AuthorityRefused(_)) => false,
+			Err(
+				Error::Forbidden
+				| Error::ForbiddenBecause(_)
+				| Error::Conflict(_)
+				| Error::AuthorityRefused(_),
+			) => false,
 			Err(error) => return Err(error),
 		};
 	let mut card = CardTopology {
@@ -781,7 +778,14 @@ async fn read_inner(
 			.map(|hold| SendHoldView {
 				id: hold.id.to_string(),
 				participant: hold.participant.clone(),
-				reason: hold.reason.to_string(),
+				reason: match &hold.item {
+					// The same seat name may hold in several items.
+					Some(scope) => format!(
+						"{} (Work Queue {} item {}, attempt {})",
+						hold.reason, scope.queue, scope.item, scope.attempt
+					),
+					None => hold.reason.to_string(),
+				},
 			})
 			.collect();
 		if !card.send_holds.is_empty() && !task.status.is_terminal() {
@@ -790,7 +794,7 @@ async fn read_inner(
 					let resource = access.task_resource(&task).await?;
 					card.can_lift_send_hold = access.decide_hint(&resource, "task.abandon").await?;
 				}
-				Err(Error::Forbidden | Error::Unauthorized) => {}
+				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized) => {}
 				Err(error) => return Err(error),
 			}
 		}
@@ -917,8 +921,8 @@ async fn read_inner(
 }
 
 #[cfg(test)]
-#[path = "topology_test_fixtures.rs"]
-pub(super) mod test_fixtures;
+#[path = "topology_tests/fixtures.rs"]
+pub(crate) mod test_fixtures;
 
 #[cfg(test)]
 mod tests {
@@ -977,30 +981,32 @@ mod tests {
 		let env = FixtureEnv::new(&database, "topology-read-mig").await;
 		let doc = doc_with_handoff(&["writer_a", "writer_b"]);
 
-		let mut tx = env.begin().await;
 		let (card_id, run) = env
-			.seed_conducted_card(&mut tx, "Migration Read Card")
+			.with_tx(async |tx| {
+				let (card_id, run) = env.seed_conducted_card(tx, "Migration Read Card").await;
+				env.seed_saved_topology(tx, card_id, run.id, &doc, Some("SECRET_HANDOFF_BODY"))
+					.await;
+				env.store
+					.event(
+						tx,
+						Some(card_id),
+						MIGRATION_MODE_EVENT_KIND,
+						json!({"mode": "approval_required", "by": "alice"}),
+					)
+					.await
+					.unwrap();
+				event_records::append(
+					&mut **tx,
+					Some(card_id),
+					"topology.updated",
+					updated_payload(run.id, 2, &doc, "mig-1"),
+				)
+				.await
+				.unwrap();
+				Ok((card_id, run))
+			})
 			.await;
-		env.seed_saved_topology(&mut tx, card_id, run.id, &doc, Some("SECRET_HANDOFF_BODY"))
-			.await;
-		env.store
-			.event(
-				&mut tx,
-				Some(card_id),
-				MIGRATION_MODE_EVENT_KIND,
-				json!({"mode": "approval_required", "by": "alice"}),
-			)
-			.await
-			.unwrap();
-		event_records::append(
-			&mut *tx,
-			Some(card_id),
-			"topology.updated",
-			updated_payload(run.id, 2, &doc, "mig-1"),
-		)
-		.await
-		.unwrap();
-		tx.commit().await.unwrap();
+		let _ = run;
 
 		let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
 		let res = read(&mut access, card_id).await;
@@ -1039,30 +1045,31 @@ mod tests {
 		let env = FixtureEnv::new(&database, "topology-read-hide").await;
 		let doc = doc_with_handoff(&["writer_a", "writer_b"]);
 
-		let mut tx = env.begin().await;
 		let (card_id, run) = env
-			.seed_conducted_card(&mut tx, "Hidden Migration Card")
+			.with_tx(async |tx| {
+				let (card_id, run) = env.seed_conducted_card(tx, "Hidden Migration Card").await;
+				env.seed_saved_topology(tx, card_id, run.id, &doc, None)
+					.await;
+				env.store
+					.event(
+						tx,
+						Some(card_id),
+						MIGRATION_MODE_EVENT_KIND,
+						json!({"mode": "approval_required", "by": "alice"}),
+					)
+					.await
+					.unwrap();
+				event_records::append(
+					&mut **tx,
+					Some(card_id),
+					"topology.updated",
+					updated_payload(run.id, 2, &doc, "mig-hidden"),
+				)
+				.await
+				.unwrap();
+				Ok((card_id, run))
+			})
 			.await;
-		env.seed_saved_topology(&mut tx, card_id, run.id, &doc, None)
-			.await;
-		env.store
-			.event(
-				&mut tx,
-				Some(card_id),
-				MIGRATION_MODE_EVENT_KIND,
-				json!({"mode": "approval_required", "by": "alice"}),
-			)
-			.await
-			.unwrap();
-		event_records::append(
-			&mut *tx,
-			Some(card_id),
-			"topology.updated",
-			updated_payload(run.id, 2, &doc, "mig-hidden"),
-		)
-		.await
-		.unwrap();
-		tx.commit().await.unwrap();
 
 		env.hide_run_from(1, "bob", run.id).await;
 		let mut access = Access::begin(&env.store, &env.bob).await.unwrap();
@@ -1080,30 +1087,31 @@ mod tests {
 		let env = FixtureEnv::new(&database, "topology-mig-seq").await;
 		let doc = doc_with_handoff(&["writer_a", "writer_b"]);
 
-		let mut tx = env.begin().await;
-		let (card_id, run) = env
-			.seed_conducted_card(&mut tx, "Sequence Cutoff Card")
+		let (card_id, first) = env
+			.with_tx(async |tx| {
+				let (card_id, run) = env.seed_conducted_card(tx, "Sequence Cutoff Card").await;
+				let first = env
+					.store
+					.event(
+						tx,
+						Some(card_id),
+						"topology.updated",
+						updated_payload(run.id, 2, &doc, "mig-1"),
+					)
+					.await
+					.unwrap();
+				env.store
+					.event(
+						tx,
+						Some(card_id),
+						"topology.updated",
+						updated_payload(run.id, 3, &doc, "mig-2"),
+					)
+					.await
+					.unwrap();
+				Ok((card_id, first))
+			})
 			.await;
-		let first = env
-			.store
-			.event(
-				&mut tx,
-				Some(card_id),
-				"topology.updated",
-				updated_payload(run.id, 2, &doc, "mig-1"),
-			)
-			.await
-			.unwrap();
-		env.store
-			.event(
-				&mut tx,
-				Some(card_id),
-				"topology.updated",
-				updated_payload(run.id, 3, &doc, "mig-2"),
-			)
-			.await
-			.unwrap();
-		tx.commit().await.unwrap();
 
 		let first = env
 			.store

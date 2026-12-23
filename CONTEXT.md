@@ -357,7 +357,7 @@ An open Task that nobody is working on or can start: none of its Runs is under w
 _Avoid_: orphan Task, unstarted child, undelegated Task
 
 **Run**:
-One attempt by one agent version at one Task. Authority, budgets, cancellation and recovery all apply per Run. A Task can have several Runs, such as a follow-up after new input or a delegated attempt elsewhere. A Run is not tied to any container: the place its commands execute outlives it.
+One execution life of one agent version at one Task. Authority, budgets, cancellation and recovery all apply per Run, and a Run that is retried after an eligible failure or a rewritten Goal keeps its history and records a separate Task Settlement for each terminal attempt. A Task can have several Runs, such as a follow-up after new input or a delegated attempt elsewhere. A Run is not tied to any container: the place its commands execute outlives it.
 _Avoid_: session, job, execution (unqualified), container, Sprint (considered and rejected in #1271)
 
 **Current Wait** (#1848):
@@ -749,7 +749,7 @@ The set of requests that may share a provider's cached prefix. It is never wider
 _Avoid_: cache key, cache namespace
 
 **Tenant Cache Salt**:
-The first line of `system` in every request of a Run: a truncated HMAC of the Tenant ID under a Cache Salt Key, labeled with that key's version. Only the transport adapter computes it; it never appears in request metadata, logs, diagnostics or Usage Records.
+The first line of the leading instruction block in every request of a Run (`system` on Chat routes, or the leading `developer` message on Responses routes): a truncated HMAC of the Tenant ID under a Cache Salt Key, labeled with that key's version. Only the transport adapter computes it; it never appears in request metadata, logs, diagnostics or Usage Records.
 _Avoid_: cache key, tenant hash, prompt salt
 
 **Sticky-routing id**:
@@ -764,6 +764,10 @@ _Avoid_: cache key, salt secret, Master Key
 The inputs that determine one Run's semantic retrieval: query inputs, the Run-fixed retrieval budget, binding digest, authorization scope and the authority and index revisions. While it is unchanged and current authority still permits the result, later steps reuse the same Source observation.
 _Avoid_: cache key, retrieval cache key, boundary
 
+**Query Policy**:
+The versioned rule that orders authorized accepted inputs and the Task seed into bounded semantic retrieval query text. `accepted-inputs-first@1`, newest input first and the Task seed last, is the only one, and registration writes it into every new declaration. A stored declaration that names `task-inputs@1`, or names none, is refused (ADR 0249).
+_Avoid_: retrieval order, search prompt
+
 **Outage**:
 A shared dependency failure. The affected Runs elect one representative to retry the dependency and wait for its result.
 
@@ -772,7 +776,7 @@ A provider response saying it cannot take the request now: 429, a 503 with Retry
 _Avoid_: rate limit error, outage (that is a Shared Outage)
 
 **Outage Wait**:
-A Run waiting without a worker for a dependency to recover. Budget waits and Sleep belong to the individual Run. Attempts during a service outage incur no charge and consume no turn. After 24 hours of outage the Run pauses for a person to resume it.
+A Run waiting without a worker for a dependency to recover. Budget waits and Sleep belong to the individual Run. Attempts during a service outage incur no charge and consume no turn. After 24 hours of outage the Run pauses for a person to resume it. Once #2199 lands, a Runner is waited for only when it gives no answer or is in a condition that ends by itself; for a condition a person must fix, or one Aidash does not know, a person is told after short retries (ADR 0258).
 
 **Placement contention**:
 A delay in assigning a Task its Execution Pod because another operation is changing placement in the same Scratch Space. The Pod might fit, and a Work Queue Item that has already started still counts as running.
@@ -785,7 +789,7 @@ The check that an Execution Pod has a foreground command slot, enough free memor
 An observed addition, modification or removal in an Execution Pod's writable system files. The record names the active command or lists candidates when commands overlap.
 
 **Repeat Pause**:
-A Run pause after three consecutive identical calls return the same Agent-fixable error. The second result warns the Agent; resuming clears the count.
+A Run pause after three consecutive identical calls return the same Agent-fixable error. The second result warns the Agent; resuming clears the count. Once #2199 lands, only refusals in which nothing ran count, compared by refusal code; failures of outside services and waits do not, and the second refusal states that a third pauses the Run (ADR 0258).
 
 **Input Correction**:
 A harmless adjustment the tool makes when the intended input is clear. The tool reports what it changed.
@@ -799,7 +803,7 @@ The span of one semantic operation between authorized manual retries of its Run.
 _Avoid_: resume count, retry round, cycle (unqualified)
 
 **Cache Mode**:
-A model definition's declared prompt-caching behavior: none, automatic or explicit. Only an Agent definition that opts in, on a model declaring explicit, sends cache breakpoints.
+A model definition's declared prompt-caching behavior: none, automatic or explicit. Only an Agent definition that opts in, on a model declaring explicit, sends cache breakpoints. Once #2133 lands, a Run sends them whenever its effective model declares explicit, unless the Agent definition turns them off (ADR 0115).
 _Avoid_: cache profile, caching support
 
 **Usage Record**:
@@ -831,7 +835,7 @@ _Avoid_: stream status, delta state
 ### Capability exposure
 
 **Exposure policy**:
-The versioned rule, fixed with a Run's Binding snapshot, that decides which bound capabilities and Skill bodies a model request carries. An Agent definition that names none uses the legacy policy, which exposes every bound capability.
+The versioned rule, fixed with a Run's Binding snapshot, that decides which bound capabilities and Skill bodies a model request carries. An Agent definition that names none uses the legacy policy, which exposes every bound capability. ADR 0250 makes `deferred@1` the only policy after its prerequisites hold and #2136 and #2137 land.
 _Avoid_: Tool selection, prompt policy
 
 **Discoverable capability**:
@@ -1035,15 +1039,15 @@ An operation of a Tenant's HTTP or MCP tool definition that the definition's ver
 _Avoid_: Read-only hint, safe tool
 
 **Rejected Call**:
-A tool call that Aidash refuses or cannot carry out for a reason no change of authority on the Run's own Node could lift: its arguments are wrong, what it names is missing or not visible to the Run, the current state does not allow it, a boundary of the Run stands in the way, or another Node denied it. It comes back to the model as the call's error, saying what to change or that another way is needed, and whether the call may have partly happened, and the Run goes on. A refusal that a change of authority on that Node could lift is never one; that is an Authority Pause.
+A tool call that Aidash refuses or cannot carry out for a reason no change of authority on the Run's own Node could lift: its arguments are wrong, what it names is missing or not visible to the Run, the current state does not allow it, a boundary of the Run stands in the way, or another Node denied it. It comes back to the model as the call's error, saying what to change or that another way is needed, and whether the call may have partly happened, and the Run goes on. A refusal that a change of authority on that Node could lift is never one; that is an Authority Pause. Once #2199 lands, a call is rejected only when none of it has run, and the error states why and any means the Run has, without saying what to do. A refusal for lack of authority over a resource the Agent can see then gives the reason and the kind of permission needed; over one it cannot see, it reads as if the resource did not exist (ADR 0258).
 _Avoid_: denied call, forbidden call, authority error (for argument mistakes)
 
 **Failed Call**:
-A call of a Tenant's HTTP or MCP tool, or of an Agent Plugin's MCP server, whose service answered with a failure or that certainly never reached the service. It comes back to the model as the call's error, with what the service said, and the Run goes on. When the service failed after it may have started the change, the error says so. Unlike a Rejected Call, the answer comes from the service, not from Aidash.
+A call of a Tenant's HTTP or MCP tool, or of an Agent Plugin's MCP server, whose service answered with a failure or that certainly never reached the service. It comes back to the model as the call's error, with what the service said, and the Run goes on. When the service failed after it may have started the change, the error says so. Unlike a Rejected Call, the answer comes from the service, not from Aidash. Once #2199 lands, this covers any tool call that was attempted and is known not to have succeeded, and what an outside service said is quoted under its name, apart from Aidash's own words (ADR 0258).
 _Avoid_: tool outage, external error
 
 **Uncertain Call**:
-A tool call that may have reached its service but whose outcome Aidash never learned, because the worker stopped or the answer was lost after the request was sent. A replay-safe tool is called again under the same idempotency key; any other tool waits for a person to reconcile what the service did, told which of the two happened.
+A tool call that may have reached its service but whose outcome Aidash never learned, because the worker stopped or the answer was lost after the request was sent. A replay-safe tool is called again under the same idempotency key; any other tool waits for a person to reconcile what the service did, told which of the two happened. Once #2199 lands, Aidash first consults its own records for such a tool, then leaves the check to the Agent when the tool names the Agent as its checker and the Run can read what is in question, and only otherwise waits for a person (ADR 0258).
 _Avoid_: unfinished invocation, maybe-completed call
 
 **Unrecorded Call**:
@@ -1164,11 +1168,16 @@ The way an outside agent harness, such as Claude Code, Codex or an ACP client, h
 _Avoid_: ACP server, MCP server (unqualified), outward adapter, connector
 
 **External harness**:
-An agent program an Aidash Agent calls to do part of its Task, such as preparing slides from a brief. The Aidash Agent decides how to use the result and remains responsible for completing the Task.
+An agent program, such as Claude Code, Codex or Antigravity, that Aidash drives over the Agent Client Protocol either through tool delegation from an Aidash Agent or directly for an External Agent Participant.
 _Avoid_: Harness Bridge, model provider
 
-**External Agent**:
-The participant in a Task's work history that performs delegated work through an External harness. A record attributed to this participant may describe a request Aidash sent or an event it received from the harness.
+**External Agent** (ADRs 0187, 0193 and 0252):
+An approved Registry definition that binds one External harness with its optional model and guidance to run directly as a Topology Participant without a wrapper Aidash model, and the work-history actor that performs work through an External harness. Each run executes in an isolated ACP Pod using either an External Agent Profile or an API-key Gateway depending on the Deployment Offering.
+_Avoid_: CLI wrapper, host agent, BYOK agent, wrapper agent
+
+**External Agent Profile** (ADR 0252):
+The Tenant-scoped boundary of one requester and one External harness that owns sign-in credentials, credential generations, coalesced sign-in or API-key holds, and shared subscription allowance outages. Runs on one profile are serialized by default. A harness with a recorded refresh-token test may instead run concurrently on isolated snapshots that never write back to the master profile. How the profile authenticates is fixed by the Deployment Offering and the harness.
+_Avoid_: harness account, ACP session, shared profile
 
 **Page Image**:
 An image of one PDF page, drawn for the Run's model when it reads that page. It stays in the Run's history like the read's other results.
@@ -1218,13 +1227,25 @@ _Avoid_: reindex (same model), migration (schema)
 A current administrator's separate consent to risk a second charge for part of a switch they have authority to make. An explicit refusal cancels that switch, while an unanswered request keeps new paid work for it on hold.
 _Avoid_: Drive indexing confirmation, estimate approval
 
-**Deliverable**:
-The Drive versions, Completion Message attachments and Outside Versions that a Task presents as its result.
+**Deliverable** (updated for #2075):
+A result a Task produces, assigned an immutable identity at generation time and verified by content digest; Drive versions, Fold targets, Completion Message attachments, deliveries and Outside Versions attach to that identity as each stage commits.
 _Avoid_: artifact, output, result (unqualified)
 
 **Correction Request**:
 A person's request in a Thread to change one Deliverable, naming the exact Drive Versions it concerns. It starts a new Task that records what it corrects; the corrected Drive Versions stay as they were, and nothing the earlier Task did outside Aidash is repeated or approved again without a fresh approval.
 _Avoid_: revision (use Drive Version), redo, rerun, retry
+
+**Deliverable Taint** (#2075, #1510):
+A confirmed mark in a Task Plan that a specific settled Deliverable (or Drive path) is invalid or superseded, raised by a Correction Request, a Conductor `Replace` with explicit deliverable invalidation, a confirmed Consumer Receipt digest mismatch, or a Conductor confirming a Taint Dispute. Transient unverifiability and ordinary plan-improvement `Replace` never create taint; confirmed taint never mutates the immutable Task Settlement and propagates along recorded consumption links to block downstream dispatch, reuse and parent completion without cancelling running Tasks.
+_Avoid_: mutable Deliverable status, corrupted Task
+
+**Taint Dispute** (#2075, #1510):
+A downstream Task's typed report that a specific upstream Deliverable it consumed is invalid. It wakes the Conductor for review without blocking sibling work until the Conductor confirms it as Deliverable Taint or explicitly invalidates the producer's deliverable.
+_Avoid_: Deliverable Taint, prose complaint
+
+**Taint Waiver** (#2075, #1510):
+The Conductor's explicit, reason-bearing decision bound to one specific Deliverable Taint, target, operation kind and input version to accept a Deliverable Taint without re-running the target. Once recorded, that bound taint does not re-block the waived target while leaving every other taint visible, including one raised by the same event.
+_Avoid_: silent ignore, override (unqualified)
 
 **Schedule**:
 A recurring trigger, a cron expression in a time zone or a fixed interval, that starts a Task for one Agent of its Tenant with a fixed request, each time as a Run whose delegation chain starts at its Registrant. A tick missed while Aidash was down runs once late, unless it is later than the Schedule allows; a tick that comes while the previous Run is unfinished is skipped. A person registers one directly, or an Agent registers one for the person at the root of its Run's chain; a Run started by a Schedule never registers or changes one. There are no Tenant-owned Schedules.
@@ -1356,9 +1377,17 @@ _Avoid_: bare Goal string, Audience, queue-wide criteria
 A shell command whose newest matching execution must succeed for the Goal to be met. An Item Task names it in an Evidence Requirement, while other Tasks name it in an inline code span in the Goal.
 _Avoid_: command example, suggested command
 
-**Completion Message**:
-The Thread message that records a Task's final answer, Deliverable, any declared outcome and reason, and any terminal Goal verdict. A `could_not` declaration produces a Completion Message with the Agent's reason.
-_Avoid_: completion report, Report, artifact, result message
+**Task Settlement** (#2075):
+The immutable terminal record committed once with the terminal transition of each Run attempt, Work Queue Item attempt, or pre-start Task/Item termination, whether or not the model produced prose. Identified by an immutable attempt ID with a subject-coupled terminal disposition, it records any Boundary Failure and failure-time retry classification, produced Deliverable identities and digests settled at that moment, Home-reconciled abandoned Unassigned Tasks, and recovered unrecorded external calls; post-settlement stages (Fold, Drive publication, delivery and consumer verification) attach as subsequent bindings to the same Deliverable identity. An outcome a Goal judge decided names the adopted verdict. Erasure redacts its reasons and titles while IDs, outcome kind and times stay.
+_Avoid_: SettlementEnvelope (implementation type), LeasedSettlement (the leased work-queue judgment handoff protocol), Completion Message
+
+**Boundary Failure** (#2075, #1736, ADR 0196):
+A nested, origin-indexed failure provenance record for technical failures across Runner, Provider, Goal judge, Tool, Authority, Fold, Drive publication, Placement, Budget, Context and Database boundaries without flattening to bare strings, kept distinct from logical terminal outcomes (`could_not`, `goal_impossible`, `cancelled`). Unknown external codes are represented explicitly as non-retryable, and disclosure follows three tiers (logs, authorized requester or same-Node Conductor, and fixed public code for lists, models and other Nodes).
+_Avoid_: external error string, flattened error, bare error message, logical outcome
+
+**Completion Message** (updated for #2075):
+The optional Thread message that carries a Task's human-facing final answer prose and attachments, linked to its Task Settlement. Absence of a Completion Message never prevents settlement or an eligible technical retry.
+_Avoid_: completion report, Report, artifact, result message, Task Settlement
 
 **Agent-declared outcome**:
 The Agent's optional declaration of `done` or `could_not` for its Task. The last declaration applies when the Agent stops. A `could_not` declaration includes a reason and fails the Task without a judge call. The Task lifecycle records Harness failures, Budget stops, and human waits independently of the declaration.
@@ -1409,8 +1438,8 @@ _Avoid_: team (unqualified), sub-Node, child Node, Crew
 **Subnode Journal** (ADR 0197):
 The ordered history of one Subnode. It records who joined or left, how work moved and ended, which Topology applied, and which requests the team refused. The Task Plan reads the team's progress from that history.
 
-**Send Hold** (ADR 0197):
-A pause on a Participant's sends in one Subnode after repeated identical sends or spending far more than the rest of the team. The Conductor can replace the Participant or stop the Task. A person can lift the hold.
+**Send Hold** (ADR 0197; clarified by ADR 0240):
+A pause on a Participant's subsequent sends in one Subnode after repeated identical sends or spending far more than the rest of the team. It does not retroactively cancel the triggering send that already succeeded. The Conductor can replace the Participant or stop the Task; a person can lift the hold to restore send rights without recreating prior requests.
 
 **Topology** (from stage 1 for one Agent; any structure from #1513, ADR 0207):
 The structure of one Subnode: its Participants, the Threads that link them, who may ask or pass work to whom, the Back Passes that close its intended cycles, its Entry Points and Exit Points, and any Work Queues bound to their members by `load_balancing` declarations. The Conductor writes it as one document, and the written Threads are the whole structure: it names no shape, and the host validates the whole document without checking it against any shape.
@@ -1504,6 +1533,14 @@ _Avoid_: Send Hold, missing delivery, no decision
 The start of one eligible Work Queue Item, including delivery to all its entries. A Work Queue Wave can span several dispatches.
 _Avoid_: Work Queue Wave, concurrency limit
 
+**Pilot Gate** (#2075, #1849):
+A Work Queue safeguard that holds bulk items above a size threshold until one sample item has a Consumer Receipt. It amends ADR 0244, which only recommended a trial. The threshold counts every item the queue ever accepted, so small waves do not get around it. A sample that ends without proof is replaced by the next pending item; after a fixed number of such losses, or when results stay unverifiable past a fixed deadline, the gate waits for an operator, who retries, waives it with a recorded reason, or closes the queue. A Breaker Hold comes before it.
+_Avoid_: Breaker Hold (stops after consecutive failures), Send Hold
+
+**Consumer Receipt** (#2075, #1849):
+A record proving that the intended consuming role (or a verifier acting under that role's authority) read one delivered result and matched its content digest. It counts only for the exact queue, item, attempt, delivery version, producer, consumer, tool set, destination and configuration it names, and is distinct from the producer's own claim of saving output and from transient unverifiability.
+_Avoid_: Ask Evidence, Recipient Decision (an optional acceptance judgment after delivery)
+
 **Work Queue readmission** (ADR 0215):
 The return of an existing Item Task to a running slot. Resuming an attempt keeps its identity and takes the same turn as starting a new item.
 _Avoid_: new Item Task, resuming placement in a slot already held
@@ -1512,13 +1549,9 @@ _Avoid_: new Item Task, resuming placement in a slot already held
 The number of items running at the same time in one Work Queue. An item with several active Participants counts once.
 _Avoid_: Run count, Pod count
 
-**Deadlock** (ADRs 0177 and 0209):
-A cycle of waits in which each party needs another in the cycle to make progress and none can proceed. It can span items, shared Participants and Task Dependencies.
-_Avoid_: slow response, Back Pass, capacity wait
-
-**External Agent** (the ACP delegation ADR proposed in #1321, ADR 0193):
-A Registry-approved ACP harness definition (such as Claude Code, Codex, or Antigravity) that can serve directly as a Topology Participant or inside a Work Queue. Each run executes in an isolated ACP Pod using a snapshot of the requester's signed-in profile and respects subscription allowance waits.
-_Avoid_: CLI wrapper, host agent, BYOK agent
+**Deadlock** (ADRs 0177, 0209 and 0240):
+A cycle of waits in which each party needs another in the cycle to make progress and none can proceed. It is distinct from both a valid wait backed by an external resolver and a non-cyclic wait with a missing progress owner, and can span items, shared Participants, Task Dependencies, and Conductor waits.
+_Avoid_: slow response, Back Pass, capacity wait, external approval wait
 
 **Entry Point** (from stage 1):
 A Participant of a Subnode that receives work from the Conductor. All Entry Points of a Subnode receive their work at the same time.
@@ -1559,17 +1592,25 @@ _Avoid_: finished, settling (as a Run status), pending
 What a finishing Run leaves for the Card Writer, asking it to Settle the Run's held work. It names who asked and with what authority. If that authority has been withdrawn by the time the Card Writer handles it, the work becomes Orphaned Work. Stops and cancellations inside a Card are requested the same way.
 _Avoid_: settlement job, settle event
 
-**Card Writer** (#1847, #1934; ADR 0222):
-Whoever currently holds the right to change one Card's team state. It handles Settle Requests, stops and Interventions one at a time. Other changes to the team state wait their turn.
+**Card Writer** (#1847, #1934, #2016; ADRs 0222, 0227 and 0233):
+Whoever currently holds the right to change one Card's team state. It handles Settle Requests, stops, Interventions and the application of Work Queue judgment outcomes one at a time (never dispatching external judge models itself). Other changes to the team state wait their turn.
 _Avoid_: Conductor (the Agent that plans the Card), leader, owner (unqualified)
 
-**Finished** (ADRs 0197 and 0218):
-The state of a Subnode or Task Plan entry once no work remains, all Work Queue Items are terminal, no Item Task or Participant Task has a live Run, no Participant is waiting for a reply, and all requested stops are confirmed.
+**Finished** (ADRs 0197, 0218 and 0240):
+The state of a Subnode or Task Plan entry once no work remains, all Work Queue Items are terminal, no Item Task or Participant Task has a live Run, no Participant is waiting for a reply, no blocking Conductor Request or pending resolution delivery belonging to that Subnode or entry remains open, and all requested stops are confirmed.
 _Avoid_: Stop (the logical decision to halt), Participant Run (say Participant Task and its Run)
 
-**Topology Request** (from stage 2):
-A request to the Conductor to change a Subnode's Topology, with its reason. A Participant sends one from inside the Subnode; a person sends one by editing the Graph View.
+**Conductor Request** (ADR 0240):
+A request for a decision by a Card's Conductor. A Participant waits for the decision until its resolution is delivered; a person can submit a structural change through Graph View. Each request keeps its original sender and identifies who currently owes the decision and who is authorized to receive the outcome.
+_Avoid_: Escalation (overloaded with human Intervention), request (unqualified)
+
+**Topology Request** (from stage 2; amended by ADR 0240):
+A Conductor Request to change a Subnode's Topology or the Root Task's Task Plan, with a reason for the change.
 _Avoid_: request (unqualified), change request
+
+**Conductor Question** (ADR 0240):
+A Participant's Conductor Request for clarification, guidance, or missing context from the Conductor without requesting a Topology change. The answer is delivered only to the authorized Participant responsible for the work.
+_Avoid_: Ask (used only between neighbouring Participants inside a Subnode)
 
 **Playbook** (#1497; ADR 0205):
 A reusable way of doing one kind of work, kept in the Registry: several Tasks with their order and dependencies, each with its own team, together with when it suits, the inputs it needs, an example Goal and an instruction for each seat. A person approves each exact version before it can be used. The Conductor either adapts it to the request, departing from it freely while the host records what changed and why, or the host runs it as written. A Duty runs its Playbook as written. A Playbook grants nothing: tools and Secrets come only from the Agent definitions.
@@ -1668,6 +1709,10 @@ _Avoid_: Task Pod reservation (CPU and memory), bytes used
 **Task Layer checkpoint** (#1577):
 A copy of a Task Layer's changes captured for a particular Stint, relative to the Space Base and any inherited version in use at capture. A verified checkpoint may predate the Task's last write.
 _Avoid_: Fold, Space Base
+
+**Checkpoint Tree** (#2101, #1903, ADR 0255):
+An immutable, content-addressed representation of a Task Layer checkpoint's upper changes, effective file tree, layout and restore footprint, derived once so child Tasks, retries, Folds, Stint Rebases, Stowed reads and inspections need not unpack the archive again.
+_Avoid_: materialized checkpoint, inherited version, recovered tree, saved snapshot
 
 **Runner archive** (#1710):
 The copy of a Task Layer checkpoint that the Runner keeps for each Task Pod. It is separate from the checkpoint saved in the Tenant's storage. It can outlive the Pod's replacement, so a replaced Pod's Runner archives still count as a copy location.

@@ -1,8 +1,5 @@
 use super::*;
-use aidash_application::{
-	Error,
-	ports::capabilities::outbound::{FetchPolicy, OutboundScope},
-};
+use aidash_application::{Error, OutsideTx, ports::capabilities::outbound::FetchPolicy};
 use aidash_domain::capabilities::records::Record;
 use async_trait::async_trait;
 use rstest::rstest;
@@ -75,7 +72,26 @@ impl OutboundRepository for Repository {
 			expires_at: None,
 		})
 	}
-	async fn begin(&self, _: &Record) -> Result<Box<dyn OutboundScope + '_>> {
+	async fn check_withdrawn(&self, _outside: &mut OutsideTx, _: &Record) -> Result<()> {
+		Err(Error::Forbidden)
+	}
+	async fn admit_attempt(
+		&self,
+		_outside: &mut OutsideTx,
+		_: &Record,
+		_: chrono::DateTime<chrono::Utc>,
+		_: chrono::DateTime<chrono::Utc>,
+	) -> Result<Option<Record>> {
+		Err(Error::Forbidden)
+	}
+	async fn complete_attempt(
+		&self,
+		_outside: &mut OutsideTx,
+		_: &Record,
+		_: u16,
+		_: &[u8],
+		_: &str,
+	) -> Result<()> {
 		Err(Error::Forbidden)
 	}
 	async fn fail(&self, _: Uuid, message: &str) -> Result<()> {
@@ -85,7 +101,13 @@ impl OutboundRepository for Repository {
 }
 #[async_trait]
 impl OutboundTransport for Repository {
-	async fn fetch(&self, _: &str, _: &Value, _: &FetchPolicy) -> Result<(u16, Vec<u8>, String)> {
+	async fn fetch(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &str,
+		_: &Value,
+		_: &FetchPolicy,
+	) -> Result<(u16, Vec<u8>, String)> {
 		Err(Error::Forbidden)
 	}
 }
@@ -93,20 +115,35 @@ impl OutboundTransport for Repository {
 #[rstest]
 #[tokio::test]
 async fn stopping_before_admission_does_not_scan_outbound_work() {
-	let repository = Repository::new(1, false);
+	let repository = Arc::new(Repository::new(1, false));
 	let (_stop, receiver) = watch::channel(true);
-	run(&repository, &repository, receiver).await.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			run(outside, repository.clone(), repository.clone(), receiver)
+				.await
+				.unwrap();
+		},
+	))
+	.await;
 	assert_eq!(repository.scans.load(Ordering::SeqCst), 0);
 }
 
 #[rstest]
 #[tokio::test]
 async fn outbound_concurrency_is_bounded_and_stop_drains_the_owned_batch() {
-	let repository = Repository::new(16, true);
+	let repository = Arc::new(Repository::new(16, true));
 	let (stop, receiver) = watch::channel(false);
 	let finished = AtomicBool::new(false);
 	let work = async {
-		let result = run(&repository, &repository, receiver).await;
+		let result =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					run(outside, repository.clone(), repository.clone(), receiver).await
+				},
+			))
+			.await;
 		finished.store(true, Ordering::SeqCst);
 		result
 	};
@@ -131,7 +168,7 @@ async fn outbound_concurrency_is_bounded_and_stop_drains_the_owned_batch() {
 #[rstest]
 #[tokio::test(start_paused = true)]
 async fn an_empty_batch_retains_the_original_polling_interval() {
-	let repository = Repository::new(0, false);
+	let repository = Arc::new(Repository::new(0, false));
 	let (stop, receiver) = watch::channel(false);
 	let observe = async {
 		repository.entered.notified().await;
@@ -145,6 +182,11 @@ async fn an_empty_batch_retains_the_original_polling_interval() {
 		assert_eq!(repository.scans.load(Ordering::SeqCst), 2);
 		stop.send_replace(true);
 	};
-	let (result, ()) = tokio::join!(run(&repository, &repository, receiver), observe);
+	let run_loop =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| run(outside, repository.clone(), repository.clone(), receiver).await,
+		));
+	let (result, ()) = tokio::join!(run_loop, observe);
 	result.unwrap();
 }

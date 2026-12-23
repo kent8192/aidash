@@ -305,6 +305,61 @@ impl Described {
 }
 
 impl Inspection {
+	/// This fresh inspection naming the built-in Memory by the bytes `saved` pins. A
+	/// receiver serves the running release's bytes under the version earlier releases
+	/// used (ADR 0202), so a continuing Grant compares its own canonical bytes instead.
+	/// Every other difference stays, an altered built-in Memory included.
+	pub fn pinned_by(mut self, saved: &Self) -> Self {
+		use crate::registry::{bindings::memory_defaults::as_pinned, rules::digest};
+		let align = |current: &mut Entry, current_digest: &mut String, saved: &Entry| {
+			if current == saved {
+				return;
+			}
+			let pinned = as_pinned(current.clone(), saved);
+			if pinned != *current {
+				// The digest follows the definition; a saved one that disagrees stays a difference.
+				*current_digest = digest(&serde_json::json!(pinned));
+				*current = pinned;
+			}
+		};
+		let snapshot = &saved.binding_snapshot;
+		for current in &mut self.binding_snapshot.definitions {
+			let saved = snapshot
+				.definitions
+				.iter()
+				.find(|saved| saved.identity == current.identity);
+			if let Some(saved) = saved {
+				align(
+					&mut current.definition,
+					&mut current.digest,
+					&saved.definition,
+				);
+			}
+		}
+		for current in &mut self.binding_snapshot.bindings {
+			let saved = snapshot
+				.bindings
+				.iter()
+				.find(|saved| saved.identity == current.identity);
+			if let Some(saved) = saved {
+				align(
+					&mut current.definition,
+					&mut current.digest,
+					&saved.definition,
+				);
+			}
+		}
+		for current in &mut self.definitions {
+			let saved = saved
+				.definitions
+				.iter()
+				.find(|saved| saved.entry == current.entry);
+			if let Some(saved) = saved {
+				align(&mut current.metadata, &mut current.digest, &saved.metadata);
+			}
+		}
+		self
+	}
 	pub fn satisfies(&self, pinned: &Self) -> bool {
 		self.task_model == pinned.task_model
 			&& self.binding_snapshot == pinned.binding_snapshot

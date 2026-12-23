@@ -41,7 +41,7 @@ pub(crate) fn declaration(operation: &str) -> crate::Result<(&'static str, serde
 			}),
 		),
 		"memory_amend" => (
-			"Amend a Memory document at its expected revision. Only a person can confirm verification.",
+			"Incrementally amend a topic Memory document (not INDEX.md, which is host-managed). Use create at revision 0 or append_amendment with content and optional one-line summary. Use a stable section_id for replace_section, mark_superseded or propose_verification. Propose promote or modify with applicability and optional replacement content, or clear without content. Only a person can confirm. Re-read and re-evaluate on conflict.",
 			vec![
 				"scope",
 				"path",
@@ -54,7 +54,12 @@ pub(crate) fn declaration(operation: &str) -> crate::Result<(&'static str, serde
 				"path":{"type":"string","minLength":1},
 				"operation":{"type":"string","enum":["create","append_amendment","replace_section","mark_superseded","propose_verification"]},
 				"expected_revision":{"type":"integer","minimum":0}, "idempotency_key":{"type":"string","minLength":1},
-				"reason":{"type":"string","minLength":1}, "section_id":{"type":"string"}, "content":{"type":"string"}
+				"reason":{"type":"string","minLength":1},
+				"section_id":{"type":"string","pattern":"^[a-zA-Z0-9_-]+$"},
+				"content":{"type":"string","minLength":1},
+				"summary":{"type":"string","minLength":1},
+				"proposal":{"type":"string","enum":["promote","modify","clear"]},
+				"applicability":{"type":"string","minLength":1}
 			}),
 		),
 		_ => {
@@ -64,9 +69,7 @@ pub(crate) fn declaration(operation: &str) -> crate::Result<(&'static str, serde
 		}
 	};
 	fields["scope"] = json!({"type":"string","enum":["tenant","node","personal"]});
-	if MemoryGroup::operation(operation) == Some(MemoryGroup::Lookup) {
-		fields["node"] = json!({"type":"string"});
-	}
+	fields["node"] = json!({"type":"string"});
 	Ok((
 		description,
 		json!({"type":"object","required":required,"properties":fields,"additionalProperties":false}),

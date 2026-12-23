@@ -1,12 +1,19 @@
-"""Disposable Linux container test. Mount the static helper at /helper and
-runner at /runner, set PYTHONPATH=/runner, AIDASH_POD_UID=pod,
-AIDASH_PROCESS_LIMIT=128 and no-new-privileges. Use a separate 8 MiB tmpfs
-at /scratch-system/scratch and python:3.13-slim with networking disabled.
+r"""Disposable Linux container test. $HELPER and $TOOLS are Linux builds of
+aidash-pod-helper and aidash-sandbox-tools. Docker mounts a tmpfs noexec by
+default, and the guest root on it holds the commands the test runs.
+
+    docker run --rm --network none --security-opt no-new-privileges \
+        --tmpfs /scratch-system:exec --tmpfs /scratch-system/scratch:exec,size=8m \
+        -e AIDASH_POD_UID=pod -e AIDASH_PROCESS_LIMIT=128 \
+        -v $HELPER:/helper:ro -v $TOOLS:/sandbox-tools:ro -v $PWD/pod.py:/pod.py:ro \
+        python:3.13-slim python3 -B /pod.py
 """
 import base64
 import hashlib
 import hmac
 import json
+import os
+import signal
 import sys
 from pathlib import Path
 import shutil
@@ -15,15 +22,13 @@ import subprocess
 import time
 import uuid
 
-from helper_protocol import validate_manifest
-
 
 def verify_adopted_result(result, key):
     auth = result.get('auth')
     if not isinstance(auth, str):
         return False
     payload = {k: v for k, v in result.items() if k != 'auth'}
-    canonical = json.dumps(payload, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()
+    canonical = json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()
     expected = hmac.new(key, canonical, hashlib.sha256).hexdigest()
     return hmac.compare_digest(auth, expected)
 
@@ -53,7 +58,38 @@ def operation(code, seconds='4', kind='command', mode='normal'):
     return op, result
 
 
+def until(condition):
+    for _ in range(500):
+        if condition():
+            return
+        time.sleep(.01)
+    raise AssertionError(condition)
+
+
+def foreground(code, seconds='10'):
+    """Start a command, and return its shell once `code` runs, without its result."""
+    op = str(uuid.uuid4())
+    pid = root / 'work/shell'
+    pid.unlink(missing_ok=True)
+    child = subprocess.Popen(['/helper', 'supervise', 'normal', 'command', op, 'run', '.', seconds, 'pod',
+                              'echo $$ > shell; ' + code, '3', 'proof-stdin'],
+                             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+    child.stdin.write(proof + b'\n')
+    child.stdin.close()
+    until(lambda: pid.exists() and pid.read_text().endswith('\n'))
+    return op, child, int(pid.read_text())
+
+
+def status(pid):
+    """The state letter of a process. One that is gone counts as a zombie."""
+    try:
+        return Path('/proc', str(pid), 'stat').read_text().rsplit(')', 1)[1].split()[0]
+    except (FileNotFoundError, ProcessLookupError):
+        return 'Z'
+
+
 def receipt(op):
+    assert call('result', str(uuid.uuid4())) is None
     for _ in range(250):
         if (state / 'operations' / (op + '.json')).exists():
             result = call('result', op)
@@ -85,7 +121,7 @@ def test_files():
     (scratch / 'kept.log').write_text('abc')
     read_res = files('read', path='sample', offset=2, limit=3)['result']
     assert base64.b64decode(read_res['data']) == b'c\na'
-    assert files('usage')['result']['files'] >= 1
+    assert files('usage')['result']['bytes'] >= len(b'c\na')
     manifest_res = files('manifest', ignore_files=['.gitignore'], include=['kept.log'], exclude=[])['result']
     manifest_paths = {entry['path'] for entry in manifest_res['files']}
     assert 'kept.log' in manifest_paths and 'ignored.log' not in manifest_paths
@@ -160,6 +196,51 @@ def test_supervise():
     assert verify_adopted_result(marker, proof)
     invoke('stop', op, 'pod')
     assert receipt(op)['status'] == 'stopped'
+    # A stop of the command alone ends the command, also before it starts.
+    for kind in ('command', 'background'):
+        op = str(uuid.uuid4())
+        early = subprocess.run(['/helper', 'stop-command', op, 'pod'], capture_output=True, timeout=12)
+        assert early.returncode, early
+        invoke('supervise', 'normal', kind, op, 'run', '.', '10', 'pod', ': > started',
+               '3', 'proof-stdin', data=proof + b'\n')
+        assert receipt(op)['status'] == 'stopped' and not (root / 'work/started').exists()
+    op, _ = operation('sleep 30', '10', 'background')
+    invoke('stop-command', op, 'pod')
+    assert receipt(op)['status'] == 'stopped'
+    op, child, _ = foreground('sleep 30 & sleep 30')
+    with child:
+        invoke('stop-command', op, 'pod')
+        assert receipt(op)['status'] == 'stopped' and child.wait(timeout=5) == 0
+    # It spares what the command left running, and so does the time limit. Both
+    # are due here before the supervisor has seen that the command ended.
+    for seconds in ('10', '4'):
+        (root / 'work/go').unlink(missing_ok=True)
+        op, child, shell = foreground('sleep 30 & while [ ! -e go ]; do sleep .05; done; exit 4', seconds)
+        with child:
+            supervisor = call('running', op)['supervisor']['pid']
+            os.kill(supervisor, signal.SIGSTOP)
+            try:
+                until(lambda pid=supervisor: status(pid) == 'T')
+                (root / 'work/go').touch()
+                until(lambda pid=shell: status(pid) == 'Z')
+                if seconds == '4':
+                    time.sleep(4)
+                else:
+                    invoke('stop-command', op, 'pod')
+                    # Longer than the 100 ms between two looks for the marker.
+                    time.sleep(.3)
+            finally:
+                os.kill(supervisor, signal.SIGCONT)
+            result = receipt(op)
+            assert (result['status'], result['exit_code']) == ('completed', 4), result
+            assert child.wait(timeout=5) == 0
+        # The supervisor looks for the marker every 100 ms.
+        invoke('stop-command', op, 'pod')
+        time.sleep(1)
+        left = result['left_running']
+        assert call('running', left)['running']
+        invoke('stop', left, 'pod')
+        assert receipt(left)['status'] == 'stopped'
     op, _ = operation('sleep 3 & exit 4')
     assert receipt(op)['left_running'] == op + '.left'
     assert receipt(op + '.left')['status'] == 'completed'
@@ -174,7 +255,7 @@ def test_supervise():
 
 
 def test_probe():
-    invoke('probe', 'image-volume', '/runner')
+    invoke('probe', 'image-volume', '/helper')
     with socket.socket() as server, socket.socket() as closed:
         server.bind(('127.0.0.1', 0))
         server.listen()
@@ -194,9 +275,7 @@ def test_browser():
     (helpers / 'aidash-pod-helper').symlink_to('/helper')
     (helpers / 'manifest.json').write_bytes(invoke('manifest').stdout)
     Path('/run/aidash').mkdir()
-    sys.path.insert(0, '/runner/browser')
-    import session
-    path = session.mcp_socket('test')
+    path = '/run/aidash/mcp-browser-test.sock'
     script = """
 import json, sys
 for line in sys.stdin:
@@ -206,15 +285,14 @@ for line in sys.stdin:
             {'type':'text','text':m.get('params', {}).get('name','init')}]})), flush=True)
 """
     config = dict(command=[sys.executable, '-c', script], install='', env={}, plugin_data='.')
-    with subprocess.Popen([*session.mcp_bridge.command(), 'serve', path, json.dumps(config)],
+    with subprocess.Popen([helpers / 'aidash-pod-helper', 'mcp', 'serve', path, json.dumps(config)],
                           cwd=scratch) as bridge:
         try:
             for _ in range(200):
                 if Path(path).exists():
                     break
                 time.sleep(.02)
-            session.Browser.initialize_mcp(path)
-            answer = subprocess.run([sys.executable, '/runner/browser/ctl.py', 'call', 'test', '3'],
+            answer = subprocess.run(['/sandbox-tools', 'browser', 'ctl', 'call', 'test', '3'],
                                     input=b'{"tool":"browser_snapshot"}', check=True,
                                     capture_output=True, timeout=8)
             assert json.loads(answer.stdout) == dict(is_error=False, content=[
@@ -223,11 +301,11 @@ for line in sys.stdin:
             bridge.terminate()
             assert bridge.wait(timeout=7) == 0
     assert not Path(path).exists()
-    print('browser: session initialization and ctl.py CLI with mounted Rust bridge passed')
+    print('browser: sandbox tool call through the mounted bridge passed')
 
 
 if __name__ == '__main__':
-    validate_manifest(call('manifest'))
+    assert call('manifest')['protocol_version'].startswith('2.')
     test_files()
     test_supervise()
     test_probe()

@@ -20,11 +20,19 @@ async fn pinned(settings: Value) -> Pinned {
 		Listed::Tools(vec![listed_tool("search"), listed_tool("read")]),
 	);
 	let mut run = run_of(snapshot);
-	let pin = pin_for_run(
-		sessions.as_ref(),
-		run.id,
-		run.context.binding_snapshot.as_deref().unwrap(),
-	)
+	let dyn_sessions: Arc<dyn PluginSessions> = sessions.clone();
+	let pin = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			pin_for_run(
+				outside,
+				&dyn_sessions,
+				run.id,
+				run.context.binding_snapshot.as_deref().unwrap(),
+			)
+			.await
+		},
+	))
 	.await
 	.unwrap();
 	run.context.plugin_tools = Some(pin);
@@ -106,10 +114,16 @@ async fn a_call_runs_over_the_runs_session_with_the_pinned_server_and_schema_dig
 		.sessions
 		.reply(Ok(json!({"content": [{"text": "found"}]})));
 
-	let result = pinned.tools["acme__docs__search"]
-		.invoke(&pinned.run, json!({"q": "rust"}), "key-1")
-		.await
-		.unwrap();
+	let result = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			pinned.tools["acme__docs__search"]
+				.invoke(outside, &pinned.run, json!({"q": "rust"}), "key-1")
+				.await
+		},
+	))
+	.await
+	.unwrap();
 
 	assert_eq!(result, json!({"content": [{"text": "found"}]}));
 	let calls = pinned.sessions.calls();
@@ -132,10 +146,16 @@ async fn arguments_outside_the_pinned_schema_never_reach_the_server() {
 	let pinned = pinned(Value::Null).await;
 
 	for arguments in [json!({}), json!({"q": 7}), json!({"q": "x", "extra": true})] {
-		let error = pinned.tools["acme__docs__search"]
-			.invoke(&pinned.run, arguments, "key")
-			.await
-			.unwrap_err();
+		let error = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				pinned.tools["acme__docs__search"]
+					.invoke(outside, &pinned.run, arguments, "key")
+					.await
+			},
+		))
+		.await
+		.unwrap_err();
 		assert!(matches!(error, Error::Invalid(_)), "{error}");
 	}
 	assert!(pinned.sessions.calls().is_empty());
@@ -148,10 +168,16 @@ async fn a_changed_schema_comes_back_as_a_recoverable_invalid_error() {
 		"CAPABILITY_CHANGED: search changed its input schema".into(),
 	)));
 
-	let error = pinned.tools["acme__docs__search"]
-		.invoke(&pinned.run, json!({"q": "rust"}), "key")
-		.await
-		.unwrap_err();
+	let error = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			pinned.tools["acme__docs__search"]
+				.invoke(outside, &pinned.run, json!({"q": "rust"}), "key")
+				.await
+		},
+	))
+	.await
+	.unwrap_err();
 
 	assert!(
 		matches!(&error, Error::Invalid(message) if message.starts_with("CAPABILITY_CHANGED")),
@@ -164,10 +190,16 @@ async fn a_refused_destination_stays_an_authority_failure() {
 	let pinned = pinned(Value::Null).await;
 	pinned.sessions.reply(Err(Error::Forbidden));
 
-	let error = pinned.tools["acme__docs__search"]
-		.invoke(&pinned.run, json!({"q": "rust"}), "key")
-		.await
-		.unwrap_err();
+	let error = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			pinned.tools["acme__docs__search"]
+				.invoke(outside, &pinned.run, json!({"q": "rust"}), "key")
+				.await
+		},
+	))
+	.await
+	.unwrap_err();
 
 	assert!(matches!(error, Error::Forbidden));
 }
@@ -187,10 +219,22 @@ async fn admission_refuses_a_tool_the_run_no_longer_pins() {
 	foreign.id = Uuid::new_v4();
 
 	for run in [&other_schema, &unpinned, &foreign] {
-		let error = tool.admit(run, input.clone()).await.unwrap_err();
+		let error = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| tool.admit(outside, run, input.clone()).await,
+		))
+		.await
+		.unwrap_err();
 		assert!(matches!(error, Error::Conflict(_)), "{error}");
 	}
-	assert!(tool.admit(&pinned.run, input).await.is_ok());
+	assert!(
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| { tool.admit(outside, &pinned.run, input).await }
+		))
+		.await
+		.is_ok()
+	);
 }
 
 #[tokio::test]
@@ -205,10 +249,16 @@ async fn admission_refuses_a_plugin_copy_the_agent_no_longer_references() {
 		.unwrap();
 	agent.definition.config["agent_plugins"] = json!([]);
 
-	let error = pinned.tools["acme__docs__search"]
-		.admit(&run, json!({"q": "rust"}))
-		.await
-		.unwrap_err();
+	let error = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			pinned.tools["acme__docs__search"]
+				.admit(outside, &run, json!({"q": "rust"}))
+				.await
+		},
+	))
+	.await
+	.unwrap_err();
 
 	assert!(matches!(error, Error::Conflict(_)), "{error}");
 }

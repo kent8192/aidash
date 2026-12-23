@@ -77,16 +77,28 @@ pub(super) async fn tenant_shareable(
 	tenant: &str,
 	doc: &Document,
 	refs: &Sources,
-) -> Result<bool> {
+) -> Result<Admission> {
 	if doc.revoked
 		|| !matches!(doc.scope_kind.as_str(), "node" | "tenant")
 		|| value_restricted(&doc.metadata.0)
-		|| refs.is_empty()
 	{
-		return Ok(false);
+		return Ok(Admission::Refused);
 	}
-	if !admit(tx, tenant, refs, None, false).await? {
-		return Ok(false);
+	sources_shareable(tx, tenant, refs).await
+}
+
+/// Whether a Tenant may use text that rests on exactly these sources.
+pub(super) async fn sources_shareable(
+	tx: &mut Tx,
+	tenant: &str,
+	refs: &Sources,
+) -> Result<Admission> {
+	if refs.is_empty() {
+		return Ok(Admission::Refused);
+	}
+	let admission = fences::decide(tx, tenant, refs, None, false).await?;
+	if admission == Admission::Refused {
+		return Ok(admission);
 	}
 	for r in refs {
 		let Some(src) = Source::objects()
@@ -97,7 +109,7 @@ pub(super) async fn tenant_shareable(
 			.map_err(FrameworkError::from)?
 			.pop()
 		else {
-			return Ok(false);
+			return Ok(Admission::Refused);
 		};
 		let grant_scope = if let Some(gid) = r.grant_id {
 			let Some(grant) = Grant::objects()
@@ -108,13 +120,13 @@ pub(super) async fn tenant_shareable(
 				.map_err(FrameworkError::from)?
 				.pop()
 			else {
-				return Ok(false);
+				return Ok(Admission::Refused);
 			};
 			if grant.revoked_at.is_some()
 				|| grant.source_id != r.source_id
 				|| grant.source_revision != r.source_revision
 			{
-				return Ok(false);
+				return Ok(Admission::Refused);
 			}
 			Some(grant.scope_kind)
 		} else {
@@ -125,10 +137,10 @@ pub(super) async fn tenant_shareable(
 			value_restricted(&src.metadata.0),
 			grant_scope.as_deref(),
 		) {
-			return Ok(false);
+			return Ok(Admission::Refused);
 		}
 	}
-	Ok(true)
+	Ok(admission)
 }
 
 /// Automatically draft an unapproved `Skill` or Open-Seat `Playbook` candidate
@@ -321,10 +333,22 @@ pub(super) async fn revoke_for_source(
 		Kind::AccessLoss { .. } => unreachable!(),
 	};
 	for candidate_id in candidate_ids {
+		lock_order::late::query_optional(
+			&mut **tx,
+			LockResource::MemoryDistilledCandidates,
+			vec![LockKey::Uuid(candidate_id)],
+			LockMode::Update,
+			Query::select()
+				.column("id")
+				.from("memory_distilled_candidates")
+				.and_where(Expr::col("tenant").eq(tenant))
+				.and_where(Expr::col("id").eq(Expr::value(candidate_id)))
+				.to_owned(),
+		)
+		.await?;
 		let Some(mut candidate) = CandidateRow::objects()
 			.filter(CandidateRow::field_tenant().eq(tenant))
 			.filter(CandidateRow::field_id().eq(candidate_id))
-			.select_for_update()
 			.all_with_executor(&mut **tx)
 			.await
 			.map_err(FrameworkError::from)?
@@ -332,8 +356,12 @@ pub(super) async fn revoke_for_source(
 		else {
 			continue;
 		};
-		let approved_rows = native::query(
-			&Query::select()
+		let approved_rows = lock_order::late::query_all(
+			&mut **tx,
+			lock_order::LockResource::AuthorizationCatalog,
+			vec![lock_order::LockKey::All],
+			lock_order::LockMode::Update,
+			Query::select()
 				.columns(["node", "revision"])
 				.from("authorization_catalog")
 				.and_where(Expr::col("tenant").eq(tenant))
@@ -341,10 +369,9 @@ pub(super) async fn revoke_for_source(
 				.and_where(Expr::col("entry_version").eq(candidate.entry_version.as_str()))
 				.and_where(Expr::col("enabled").eq(true))
 				.order_by("node", Order::Asc)
-				.lock(LockType::Update)
-				.to_string(PostgresQueryBuilder),
+				.to_owned(),
+			None,
 		)
-		.fetch_all(&mut **tx)
 		.await?;
 		let mut approved_nodes = BTreeSet::new();
 		let mut approved_bindings = Vec::with_capacity(approved_rows.len());
@@ -498,8 +525,12 @@ async fn withdraw_open_requests(
 	actor: &str,
 	now: DateTime<Utc>,
 ) -> Result<()> {
-	let rows = native::query(
-		&Query::select()
+	let rows = lock_order::late::query_all(
+		&mut **tx,
+		lock_order::LockResource::CatalogApprovalRequests,
+		vec![lock_order::LockKey::All],
+		lock_order::LockMode::Update,
+		Query::select()
 			.columns([
 				"id",
 				"tenant",
@@ -521,10 +552,9 @@ async fn withdraw_open_requests(
 			.and_where(Expr::col("root_id").eq(entry_id))
 			.and_where(Expr::col("root_version").eq(entry_version))
 			.and_where(Expr::col("state").eq("open"))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
+		None,
 	)
-	.fetch_all(&mut **tx)
 	.await?;
 	for row in rows {
 		let node_name: String = row.try_get("node")?;
@@ -621,7 +651,7 @@ pub(crate) async fn distill_tenant(pool: &Pool, tenant: &str) -> Result<TenantDr
 			continue;
 		}
 		let refs = sources(&mut tx, &doc).await?;
-		if tenant_shareable(&mut tx, tenant, &doc, &refs).await? {
+		if tenant_shareable(&mut tx, tenant, &doc, &refs).await? == Admission::Granted {
 			let path = root(&doc);
 			if !path.is_empty() {
 				paths.insert(path);

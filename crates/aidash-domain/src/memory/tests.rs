@@ -481,6 +481,9 @@ fn causal_extraction_binds_only_admitted_batch_ids_and_keeps_claims_unverified()
 			effect: 1,
 			weight: 0.8,
 		}],
+		topic_slug: None,
+		title: None,
+		summary: None,
 	};
 	let admit = |batch: Extraction| batch.admit(std::slice::from_ref(&proof), &bounds());
 	let result = admit(batch())
@@ -594,6 +597,9 @@ fn an_unadmittable_fact_is_dropped_without_losing_the_batch(
 				weight: 0.7,
 			},
 		],
+		topic_slug: None,
+		title: None,
+		summary: None,
 	};
 
 	// Act

@@ -106,10 +106,17 @@ pub async fn run(address: Option<SocketAddr>) -> crate::Result<()> {
 		None,
 	)
 	.await?;
-	tokio::select! {
-		_ = shutdown_signal() => {},
-		_ = stopped.recv() => {},
-	}
+	let _ = crate::database::run_owner(crate::database::run_root(async move |outside| {
+		let mut group = aidash_application::TaskGroup::new();
+		group.spawn(outside, async move {
+			shutdown_signal().await;
+		});
+		group.spawn(outside, async move {
+			let _ = stopped.recv().await;
+		});
+		group.join_first().await
+	}))
+	.await;
 	shutdown.shutdown();
 	let drained = tasks.shutdown().await;
 	let closed = match probes {

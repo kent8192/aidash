@@ -417,29 +417,47 @@ std::thread_local! {
 	static SERIALIZED_ITEMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Serialize a Chat message once. Borrow its model-visible ranges directly
-/// from the HTTP payload, even if a text breakpoint moved past large images.
-/// The API represents marked strings as one text block. A marker itself
-/// is transport metadata and does not belong to the model-visible prefix.
+/// Whether a member of a text part is a cache breakpoint, in the Chat or the
+/// Responses spelling.
+fn is_breakpoint(key: &str) -> bool {
+	matches!(
+		key,
+		"cache_control" | aidash_domain::provider::responses::CACHE_BREAKPOINT_KEY
+	)
+}
+
+/// Serialize a message or tool result once. Borrow its model-visible ranges
+/// directly from the HTTP payload, even if a text breakpoint moved past large
+/// images. A marked string becomes one text block: message content on Chat,
+/// a tool result on Responses, whose messages are arrays either way. A marker
+/// itself is transport metadata and does not belong to the model-visible prefix.
 fn message<'a>(out: &'a mut Vec<u8>, item: &Value, breakpoints: bool) -> Result<[&'a [u8]; 3]> {
 	#[cfg(test)]
 	SERIALIZED_ITEMS.set(SERIALIZED_ITEMS.get() + 1);
 	let start = out.len();
-	let parts = item.get("content").and_then(Value::as_array);
+	let (body, text_type) = if item["type"] == "function_call_output" {
+		("output", "input_text")
+	} else {
+		("content", "text")
+	};
+	let parts = item.get(body).and_then(Value::as_array);
 	let Some(parts) = parts.filter(|_| breakpoints) else {
 		serde_json::to_writer(&mut *out, item)?;
 		return Ok([&out[start..], &[], &[]]);
 	};
 	let single = parts.len() == 1
-		&& parts[0]["type"] == "text"
+		&& parts[0]["type"] == text_type
 		&& parts[0]["text"].is_string()
 		&& parts[0].as_object().is_some_and(|part| {
 			part.keys()
-				.all(|name| matches!(name.as_str(), "type" | "text" | "cache_control"))
+				.all(|name| matches!(name.as_str(), "type" | "text") || is_breakpoint(name))
 		});
-	let marked = parts
-		.iter()
-		.rposition(|p| p["type"] == "text" && p.get("cache_control").is_some());
+	let marked = parts.iter().rposition(|part| {
+		matches!(part["type"].as_str(), Some("text" | "input_text"))
+			&& part
+				.as_object()
+				.is_some_and(|part| part.keys().any(|key| is_breakpoint(key)))
+	});
 	if !single && marked.is_none() {
 		serde_json::to_writer(&mut *out, item)?;
 		return Ok([&out[start..], &[], &[]]);
@@ -452,7 +470,7 @@ fn message<'a>(out: &'a mut Vec<u8>, item: &Value, breakpoints: bool) -> Result<
 	out.push(b'{');
 	for (i, (name, value)) in item
 		.as_object()
-		.expect("content belongs to a message")
+		.expect("an input item with parts")
 		.iter()
 		.enumerate()
 	{
@@ -460,7 +478,7 @@ fn message<'a>(out: &'a mut Vec<u8>, item: &Value, breakpoints: bool) -> Result<
 			out.push(b',');
 		}
 		field(out, name)?;
-		if name != "content" {
+		if name != body {
 			serde_json::to_writer(&mut *out, value)?;
 			continue;
 		}
@@ -487,7 +505,7 @@ fn message<'a>(out: &'a mut Vec<u8>, item: &Value, breakpoints: bool) -> Result<
 				serde_json::to_writer(&mut *out, member)?;
 				if single && key == "text" {
 					kept = value_start..out.len();
-				} else if !single && key == "cache_control" {
+				} else if !single && is_breakpoint(key) {
 					before = member_start;
 					// Remove the adjacent comma, whichever side it is on.
 					after = out.len() + usize::from(position == 0);
@@ -1103,6 +1121,123 @@ mod tests {
 	}
 
 	#[rstest]
+	#[case::chat(InputFormat::Chat, "messages", "system")]
+	#[case::responses(InputFormat::Responses, "input", "developer")]
+	fn native_v5_summary_refresh_requires_intact_history_prefix(
+		#[case] input_format: InputFormat,
+		#[case] array: &str,
+		#[case] role: &str,
+	) {
+		use aidash_domain::projection::{
+			ProjectionVersion,
+			native::{Envelope, NativeContext, RunMessageSummary, Source, Trust},
+		};
+		let make_request = |seq: u64, summary: &str| ModelRequest {
+			input_format,
+			context: ModelContext::Native(NativeContext {
+				revision: ProjectionVersion::NativeV5,
+				standalone: false,
+				attachments: vec![Envelope {
+					source: Source::Evidence,
+					provenance: json!({}),
+					revision: None,
+					trust: Trust::Data,
+					content: json!("goal"),
+				}],
+				history: vec![],
+				run_message_summary: Some(Box::new(
+					serde_json::from_value::<RunMessageSummary>(json!({
+						"data": {
+							"source": Source::RunMessageSummary,
+							"provenance": {"through_input_seq": seq},
+							"revision": seq,
+							"trust": Trust::Data,
+							"content": summary
+						},
+						"order": {
+							"source": Source::Harness,
+							"provenance": "aidash",
+							"revision": Value::Null,
+							"trust": Trust::Aidash,
+							"content": {
+								"run_message_order": format!("Inputs 1 through {seq} have been summarized.")
+							}
+						}
+					}))
+					.unwrap(),
+				)),
+				volatile: "{}".into(),
+				harness: None,
+			}),
+			..Default::default()
+		};
+		let body = |tool_content: &str, summary: &str| {
+			json!({
+				array: [
+					{"role": role, "content": "secret-instructions"},
+					{"role": "user", "content": "goal"},
+					{"role": "user", "content": tool_content},
+					{"role": "user", "content": summary}
+				]
+			})
+		};
+		let first_req = make_request(185, "Summary through 185.");
+		let mut first_probe = probe("tenant-a", 1, None);
+		first_probe.strict = true;
+		let first = observe(
+			&first_probe,
+			&first_req,
+			&body("full thread_read payload", "Summary through 185."),
+		);
+		assert_eq!(first.evidence.cause, Cause::Initial);
+
+		let second_req = make_request(186, "Summary through 186.");
+		let mut preserved_probe = probe("tenant-a", 1, Some(first.snapshot.clone()));
+		preserved_probe.strict = true;
+		let preserved = observe(
+			&preserved_probe,
+			&second_req,
+			&body("full thread_read payload", "Summary through 186."),
+		);
+		assert!(!preserved.evidence.violation);
+		assert_eq!(preserved.evidence.divergence, None);
+		assert_eq!(preserved.evidence.cause, Cause::NewInput);
+		assert_eq!(
+			preserved.evidence.preserved_bytes,
+			preserved.evidence.required_bytes
+		);
+
+		let mut offloaded_probe = probe("tenant-a", 1, Some(first.snapshot.clone()));
+		let offloaded = observe(
+			&offloaded_probe,
+			&second_req,
+			&body("aidash.context.offloaded-result/1", "Summary through 186."),
+		);
+		assert!(offloaded.evidence.violation);
+		assert_eq!(offloaded.evidence.divergence, Some(Section::History));
+		assert_eq!(offloaded.evidence.cause, Cause::UnexpectedHistory);
+
+		offloaded_probe = probe("tenant-a", 1, Some(first.snapshot));
+		offloaded_probe.strict = true;
+		let changed = body("aidash.context.offloaded-result/1", "Summary through 186.");
+		let result = encode_fixture(&offloaded_probe, &second_req, &changed);
+		if cfg!(debug_assertions) {
+			let error = result.unwrap_err();
+			assert!(error.provider_dispatch_blocked());
+			let crate::Error::Port(source) = error else {
+				panic!("expected a dispatch refusal")
+			};
+			let failure = source
+				.downcast_ref::<aidash_application::ports::cache::PrefixViolation>()
+				.unwrap();
+			assert_eq!(failure.0, Some(Section::History));
+		} else {
+			assert_eq!(result.unwrap(), serde_json::to_vec(&changed).unwrap());
+		}
+		assert!(offloaded_probe.take().unwrap().evidence.violation);
+	}
+
+	#[rstest]
 	#[case("messages", "system", InputFormat::Chat)]
 	#[case("input", "developer", InputFormat::Responses)]
 	fn third_request_distinguishes_a_load_from_a_changed_head(
@@ -1347,6 +1482,60 @@ mod tests {
 			.push(json!({"role":"assistant","content":"new"}));
 		let next = observe(&probe("tenant-a", 1, Some(first.snapshot)), &request, &body);
 		assert_eq!(next.evidence.cause, Cause::NewInput);
+	}
+
+	/// The Responses marker moves from one tool result to the next, and an
+	/// unmarked request sends the same results as strings.
+	#[rstest]
+	fn responses_markers_move_without_fabricating_a_history_rewrite() {
+		let request = ModelRequest {
+			input_format: InputFormat::Responses,
+			context: ModelContext::native_data(&json!({})),
+			cache_breakpoints: true,
+			..Default::default()
+		};
+		let text = |text: &str, marked: bool| {
+			aidash_domain::provider::responses::input_text(json!(text), marked)
+		};
+		let result = |id: &str, output: Value| json!({"type":"function_call_output","call_id":id,"output":output});
+		let mut body = json!({"input":[
+			{"role":"developer","content":[text("system", true)]},
+			{"role":"user","content":[text("task", false)]},
+			result("a", json!([text("private-history", true)])),
+		]});
+		let first = observe(&probe("tenant-a", 1, None), &request, &body);
+		body["input"][2] = result("a", json!([text("private-history", false)]));
+		body["input"]
+			.as_array_mut()
+			.unwrap()
+			.push(result("b", json!([text("new", true)])));
+		let next = observe(
+			&probe("tenant-a", 1, Some(first.snapshot.clone())),
+			&request,
+			&body,
+		);
+		assert_eq!(next.evidence.cause, Cause::NewInput);
+		// Turning markers off changes only their framing.
+		body["input"][0]["content"] = json!([text("system", false)]);
+		body["input"][2] = result("a", json!("private-history"));
+		let unmarked = ModelRequest {
+			cache_breakpoints: false,
+			..request.clone()
+		};
+		let plain = observe(
+			&probe("tenant-a", 1, Some(first.snapshot.clone())),
+			&unmarked,
+			&body,
+		);
+		assert_eq!(plain.evidence.cause, Cause::NewInput);
+		// A changed result is still a rewrite.
+		body["input"][2] = result("a", json!("rewritten"));
+		let changed = observe(
+			&probe("tenant-a", 1, Some(first.snapshot)),
+			&unmarked,
+			&body,
+		);
+		assert_eq!(changed.evidence.cause, Cause::UnexpectedHistory);
 	}
 
 	#[rstest]
@@ -1722,5 +1911,72 @@ mod tests {
 		);
 		assert_eq!(restored.evidence.cause, Cause::Authorization);
 		assert!(!restored.evidence.violation);
+	}
+
+	#[test]
+	fn record_media_observation_preserves_pinned_native_cache_probe_prefix() {
+		use aidash_application::execution::{media_observation_budget, record_media_observation};
+		use aidash_domain::{
+			ToolCallState,
+			context::{Context, ContextEvent},
+			projection::{
+				ProjectionVersion, native,
+				rollout::{Features, Pin},
+			},
+		};
+		let mut context = Context {
+			native_revision: ProjectionVersion::NativeV5,
+			cache_pin: Some(Pin {
+				features: Features {
+					rendering: true,
+					..Default::default()
+				},
+				task_state: false,
+				salt_version: 1,
+			}),
+			..Default::default()
+		};
+		let pinned = json!({"task_id": Uuid::nil().to_string(), "goal": "summarize pages"});
+		let budget = media_observation_budget(&ToolCallState {
+			request_window: 8192,
+			..Default::default()
+		});
+		assert_eq!(budget, 512);
+		let mut previous = None;
+		for step in 1..=6 {
+			record_media_observation(
+				&mut context,
+				&format!("step-{step} {}", "obs".repeat(200)),
+				Some(step),
+				budget,
+			);
+			let request = ModelRequest {
+				instructions: "contract".into(),
+				context: ModelContext::Native(native::native_context(&context, &pinned)),
+				..Default::default()
+			};
+			let body = request.input_body();
+			let mut next = probe("tenant-a", 1, previous.take());
+			next.strict = true;
+			next.compactions = context.prefix_rewrites();
+			let diagnostic = observe(&next, &request, &body);
+			assert!(
+				!diagnostic.evidence.violation,
+				"step {step}: {diagnostic:?}"
+			);
+			assert_ne!(
+				diagnostic.evidence.cause,
+				Cause::UnexpectedHistory,
+				"step {step}: {diagnostic:?}"
+			);
+			previous = Some(diagnostic.snapshot);
+		}
+		let total_bytes: usize = context
+			.events()
+			.filter(|event| matches!(event, ContextEvent::ModelMediaObservation { .. }))
+			.map(|event| event.to_string().len())
+			.sum();
+		assert!(total_bytes > budget);
+		assert_eq!(context.prefix_rewrites(), 0);
 	}
 }

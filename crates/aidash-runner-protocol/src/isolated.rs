@@ -38,6 +38,14 @@ pub struct JournalSession {
 	pub instance: Uuid,
 }
 
+/// Whether the next query can use a session. Each query runs in a sandbox of
+/// its own, so a session stays live until it is stopped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JournalSessionState {
+	pub session_id: Uuid,
+	pub live: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StopJournalSession {
@@ -92,6 +100,20 @@ pub struct JournalQuery {
 	pub input: IsolatedInput<ExportPath>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub chunk: Option<InputChunk>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JournalAck {
+	pub operation_id: Uuid,
+	pub result_digest: String,
+}
+
+/// The largest `output_bytes` and `disk_bytes` a [`DocumentJob`] may ask for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentLimits {
+	pub output_bytes: u32,
+	pub disk_bytes: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -255,7 +277,7 @@ pub struct DocumentAck {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DocumentAcknowledged {
+pub struct IsolatedAcknowledged {
 	pub acknowledged: bool,
 }
 
@@ -278,6 +300,13 @@ mod tests {
 			to_value(from_value::<DocumentAck>(ack.clone()).unwrap()).unwrap(),
 			ack
 		);
+		let ack = json!({"operation_id":Uuid::nil(),"result_digest":proof});
+		assert_eq!(
+			to_value(from_value::<JournalAck>(ack.clone()).unwrap()).unwrap(),
+			ack
+		);
+		// A Journal receipt always names the query it acknowledges.
+		assert!(from_value::<JournalAck>(json!({"result_digest":proof})).is_err());
 	}
 
 	#[test]

@@ -544,6 +544,10 @@ async fn an_active_task_plan_refuses_team_work_and_a_local_stop_ends_its_member(
 		read["plan"]["entries"]["source"]["execution"], "stopped",
 		"{read}"
 	);
+	assert_eq!(
+		read["plan"]["entries"]["source"]["execution_reason"], "The report was withdrawn.",
+		"{read}"
+	);
 	let tasks: Vec<String> = sqlx::query_scalar(
 		"SELECT tk.status::text FROM tasks tk JOIN threads t ON t.id = tk.thread_id \
 		 WHERE t.card_thread_id = $1 AND t.id <> $1",
@@ -669,7 +673,12 @@ async fn team_wait_events_wake_the_conductor_once_past_the_window(
 	};
 	*cursor = next.recovery.thread_event_cursor.unwrap();
 	let saved = store
-		.save_run(&TEST_FIXTURE, &next, token, "execution.waiting_for_team")
+		.save_run(
+			&TEST_FIXTURE,
+			&next,
+			token,
+			aidash_domain::run_state::RunEventKind::WaitingForTeam,
+		)
 		.await
 		.unwrap();
 	let restarted = worker(&scenario);
@@ -775,7 +784,12 @@ async fn older_member_survives_a_handoff_burst_and_both_deliver_once(
 	};
 	*cursor = next.recovery.thread_event_cursor.unwrap();
 	let saved = store
-		.save_run(&TEST_FIXTURE, &next, token, "execution.waiting_for_team")
+		.save_run(
+			&TEST_FIXTURE,
+			&next,
+			token,
+			aidash_domain::run_state::RunEventKind::WaitingForTeam,
+		)
 		.await
 		.unwrap();
 	let restarted = worker(&scenario);

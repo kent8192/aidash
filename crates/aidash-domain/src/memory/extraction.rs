@@ -70,6 +70,12 @@ pub struct ExtractedFact {
 pub struct Extraction {
 	pub facts: Vec<ExtractedFact>,
 	pub causal: Vec<CausalRelation>,
+	#[serde(default)]
+	pub topic_slug: Option<String>,
+	#[serde(default)]
+	pub title: Option<String>,
+	#[serde(default)]
+	pub summary: Option<String>,
 }
 
 /// Why the host did not admit a fact. It never quotes the fact, so it is safe
@@ -154,6 +160,9 @@ pub struct Admitted {
 	dropped: Vec<Dropped>,
 	/// Entity repairs across the admitted facts.
 	pub canonicalization: EntityCanonicalizationCounts,
+	pub topic_slug: Option<String>,
+	pub title: Option<String>,
+	pub summary: Option<String>,
 }
 
 impl Extraction {
@@ -161,10 +170,11 @@ impl Extraction {
 	/// require every property, so optional values are nullable instead.
 	pub fn response_format() -> Value {
 		let string = json!({"type":"string"});
+		let nullable_string = json!({"anyOf":[{"type":"string"},{"type":"null"}]});
 		let time = json!({"type":"string","format":"date-time"});
 		json!({"type":"json_schema","json_schema":{"name":"memory_extraction","strict":true,"schema":{
 			"type":"object","additionalProperties":false,
-			"required":["facts","causal"],
+			"required":["facts","causal","topic_slug","title","summary"],
 			"properties":{
 				"facts":{"type":"array","items":{
 					"type":"object","additionalProperties":false,
@@ -189,7 +199,10 @@ impl Extraction {
 					"type":"object","additionalProperties":false,
 					"required":["cause","effect","weight"],
 					"properties":{"cause":{"type":"integer"},"effect":{"type":"integer"},"weight":{"type":"number"}}
-				}}
+				}},
+				"topic_slug":nullable_string,
+				"title":nullable_string,
+				"summary":nullable_string
 			}
 		}}})
 	}
@@ -248,6 +261,18 @@ impl Extraction {
 			causal,
 			dropped,
 			canonicalization,
+			topic_slug: self
+				.topic_slug
+				.as_deref()
+				.and_then(super::dreaming::normalize_slug),
+			title: self
+				.title
+				.as_deref()
+				.and_then(super::dreaming::sanitize_title),
+			summary: self
+				.summary
+				.as_deref()
+				.and_then(super::dreaming::sanitize_summary),
 		})
 	}
 }

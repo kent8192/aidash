@@ -27,7 +27,7 @@ use aidash_server::{
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::future::join_all;
-use reinhardt::query::{Alias, Expr, LockType, PostgresQueryBuilder, Query};
+use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::{
@@ -96,15 +96,17 @@ async fn login_prunes_expired_transactions_and_bounds_pending_browser_logins(
 	let mut admission_probe = federation
 		.store
 		.pool
-		.fixture_driver()
-		.begin()
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
-	let admission_lock_available: bool =
-		sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(71003204)")
-			.fetch_one(&mut *admission_probe)
-			.await
-			.unwrap();
+	let admission_lock_available: bool = aidash_server::database::lock_order::try_advisory_xact(
+		admission_probe.as_mut(),
+		aidash_server::database::lock_order::LockResource::AdvisoryDashboardAuthentication,
+		aidash_server::database::lock_order::LockKey::Int(71_003_204),
+		vec![Expr::value(71_003_204_i64).into()],
+	)
+	.await
+	.unwrap();
 	assert!(
 		admission_lock_available,
 		"login admission lock stayed held during discovery"
@@ -638,23 +640,25 @@ async fn unmapped_identity_stays_denied_until_deployment_administrator_approves_
 	let mut worker = federation
 		.store
 		.pool
-		.fixture_driver()
-		.begin()
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
-	let lock_credential = Query::select()
-		.column(Alias::new("id"))
-		.from(Alias::new("authorization_credentials"))
-		.and_where(
-			reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id"))).eq(Expr::cust("$1")),
-		)
-		.lock(LockType::Share)
-		.to_string(PostgresQueryBuilder);
-	sqlx::query_scalar::<_, Uuid>(&lock_credential)
-		.bind(credential_id)
-		.fetch_one(&mut *worker)
-		.await
-		.unwrap();
+	aidash_server::database::lock_order::scalar_one::<Uuid>(
+		worker.as_mut(),
+		aidash_server::database::lock_order::LockResource::AuthorizationCredentials,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			credential_id,
+		)],
+		aidash_server::database::lock_order::LockMode::Share,
+		None,
+		Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("authorization_credentials"))
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(credential_id)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
 	let disable_app = app.clone();
 	let disable_path = path.clone();
 	let disable = tokio::spawn(async move {
@@ -672,19 +676,23 @@ async fn unmapped_identity_stays_denied_until_deployment_administrator_approves_
 		.0
 	});
 	tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-	let lock_mapping = Query::select()
-		.column(Alias::new("id"))
-		.from(Alias::new("dashboard_mappings"))
-		.and_where(
-			reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id"))).eq(Expr::cust("$1")),
-		)
-		.lock(LockType::Share)
-		.to_string(PostgresQueryBuilder);
+	let mapping_id = mapping["id"].as_str().unwrap().parse::<Uuid>().unwrap();
 	tokio::time::timeout(
 		std::time::Duration::from_secs(2),
-		sqlx::query_scalar::<_, Uuid>(&lock_mapping)
-			.bind(mapping["id"].as_str().unwrap().parse::<Uuid>().unwrap())
-			.fetch_one(&mut *worker),
+		aidash_server::database::lock_order::scalar_one::<Uuid>(
+			worker.as_mut(),
+			aidash_server::database::lock_order::LockResource::DashboardMappings,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(
+				mapping_id,
+			)],
+			aidash_server::database::lock_order::LockMode::Share,
+			None,
+			Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new("dashboard_mappings"))
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(mapping_id)))
+				.to_owned(),
+		),
 	)
 	.await
 	.unwrap()

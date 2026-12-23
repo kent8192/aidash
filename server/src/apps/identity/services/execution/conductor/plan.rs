@@ -9,16 +9,17 @@ mod cache_tests;
 mod migration;
 
 use super::*;
-use crate::apps::workspaces::models::Publisher;
+use crate::apps::workspaces::{models::Publisher, repositories::card_work::Silence};
 use crate::authorization::access::{RowVisibility, read_lookups::PlanSources};
-use aidash_application::ports::execution::{PlanActivity, PlanTaskActivity, QueueProgress};
+use aidash_application::ports::execution::{
+	PlanActivity, PlanFailure, PlanSettlement, PlanTaskActivity, QueueProgress,
+};
 use aidash_domain::threads::playbooks::{
 	FilledSeat, PendingTask, PendingTaskStatus, PlaybookItem, PlaybookUse, PlaybookView,
 	SeatAssignment,
 };
-use aidash_domain::topology::work_queue::QueueItemStatus;
 use aidash_domain::{
-	Message, Task,
+	HandoffOutcome, Message, Task, ToolOutcome,
 	topology::task_plan::{
 		ActivePlan, Change, Confirmation, DutyObservation, Execution, Operation, PlannedTask,
 		TaskDependency,
@@ -52,6 +53,37 @@ struct Proposal {
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	migrations: BTreeMap<String, topology::migration::Plan>,
 	status: ProposalStatus,
+	/// The Conductor Request the proposal opened when it was admitted for
+	/// review under the Conductor Request contract (ADR 0240 §3). Only the
+	/// proposal's own transitions (adopt, reject, withdraw) close it; a
+	/// proposal written before the contract has none.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	request: Option<aidash_domain::conductor_request::ConductorRequestId>,
+}
+
+impl Proposal {
+	/// Whether `change` with `migrations` is what the proposal asks for. The
+	/// plan may have moved on since it was written, so the base revision is
+	/// left to the apply's own check.
+	fn holds(
+		&self,
+		change: &Change,
+		migrations: &BTreeMap<String, topology::migration::Plan>,
+	) -> Result<bool> {
+		Ok(serde_json::to_value(&self.change.operations)?
+			== serde_json::to_value(&change.operations)?
+			&& serde_json::to_value(&self.migrations)? == serde_json::to_value(migrations)?)
+	}
+}
+
+/// How a new proposal meets one already under review (ADR 0240 §3).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProposalConflict {
+	/// Keep it as an unadmitted Draft: a Graph View edit, or any proposal
+	/// before the Conductor Request contract.
+	Draft,
+	/// Refuse it at once; the Participant may resubmit later.
+	Refuse,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,21 +280,28 @@ async fn write_tx(tx: &mut dyn TransactionExecutor, thread: Uuid, state: &State)
 			entry.remove("last_change_at");
 		}
 	}
-	let mut update = Query::update();
-	update
-		.table(Alias::new("threads"))
-		.value(Alias::new("task_plan"), structural)
-		.and_where(Expr::col("id").eq(Expr::value(thread)));
-	match &state.stored {
-		Some(raw) => update.and_where(Expr::col("task_plan").eq(Expr::value(raw.clone()))),
-		None => update.and_where(Expr::col("task_plan").is_null()),
-	};
-	if native::query(&update.to_string(PostgresQueryBuilder))
-		.execute(tx)
-		.await?
-		.rows_affected()
-		!= 1
-	{
+	let affected = crate::database::lock_order::execute_update_for_mode(
+		tx,
+		crate::database::lock_order::LockResource::Threads,
+		vec![crate::database::lock_order::LockKey::Uuid(thread)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(Alias::new("task_plan"), structural)
+				.and_where(Expr::col("id").eq(Expr::value(thread)));
+			match &state.stored {
+				Some(raw) => {
+					update.and_where(Expr::col("task_plan").eq(Expr::value(raw.clone())));
+				}
+				None => {
+					update.and_where(Expr::col("task_plan").is_null());
+				}
+			}
+		},
+	)
+	.await?;
+	if affected != 1 {
 		return Err(crate::apps::execution::models::subnode_journal::batch::conflict());
 	}
 	Ok(())
@@ -274,29 +313,34 @@ async fn read_team(tx: &mut dyn TransactionExecutor, subnode: Uuid) -> Result<Sa
 		.ok_or_else(|| Error::NotFound("Subnode Journal".into()))
 }
 
-/// Read execution from the Subnode. Stopping also waits for physical acknowledgements.
+/// How far the work of `team` is. Stopping also waits for physical acknowledgements.
+pub(super) fn execution_of(team: &Saved) -> Execution {
+	if !team.state.deferred_stops.is_empty() {
+		Execution::Stopping
+	} else if team.state.orphaned_by.is_some() {
+		// Orphaned Work failed the team; its other work is being stopped (ADR 0216).
+		Execution::Failed
+	} else if team.state.stopped.is_some() {
+		if team.is_stop_settled() {
+			Execution::Stopped
+		} else {
+			Execution::Stopping
+		}
+	} else if team.state.finished() && teams::is_settled(team) {
+		Execution::Finished
+	} else {
+		Execution::Running
+	}
+}
+
+/// Read execution from the Subnode.
 fn refresh(state: &mut State, teams: &Teams) {
 	for (id, entry) in &mut state.plan.entries {
 		let Some(stream) = state.subnodes.get(id) else {
 			continue;
 		};
 		let team = &teams[stream];
-		entry.execution = if !team.state.deferred_stops.is_empty() {
-			Execution::Stopping
-		} else if team.state.orphaned_by.is_some() {
-			// Orphaned Work failed the team; its other work is being stopped (ADR 0216).
-			Execution::Failed
-		} else if team.state.stopped.is_some() {
-			if team.is_stop_settled() {
-				Execution::Stopped
-			} else {
-				Execution::Stopping
-			}
-		} else if team.state.finished() && teams::is_settled(team) {
-			Execution::Finished
-		} else {
-			Execution::Running
-		};
+		entry.execution = execution_of(team);
 		entry.last_change_at = team.state.last_change_at.or(entry.started_at);
 	}
 }
@@ -324,6 +368,40 @@ pub(crate) async fn subnode_name(
 		.subnodes
 		.into_iter()
 		.find_map(|(name, id)| (id == subnode).then_some(name)))
+}
+
+/// Read the committed Task Plan and its Subnode thread map for `thread`.
+pub(crate) async fn stored_plan_and_subnodes(
+	tx: &mut dyn TransactionExecutor,
+	thread: Uuid,
+) -> Result<(ActivePlan, BTreeMap<String, Uuid>)> {
+	let state = stored(tx, thread).await?;
+	Ok((state.plan, state.subnodes))
+}
+
+/// The Task Plan of a Card with every team it started.
+pub(crate) struct StoredPlan {
+	pub(crate) plan: ActivePlan,
+	/// The Subnode Thread of each plan entry.
+	pub(crate) subnodes: BTreeMap<String, Uuid>,
+	pub(crate) teams: BTreeMap<Uuid, Saved>,
+}
+
+/// Read the Task Plan on `thread` and its teams through the read's own journal
+/// cache. A Card without a plan has an empty one.
+pub(crate) async fn stored_with_teams(access: &mut Access, thread: Uuid) -> Result<StoredPlan> {
+	let (state, teams) = read_cached_teams(
+		&mut **access.tx,
+		thread,
+		&access.node_id,
+		&access.journal_cache,
+	)
+	.await?;
+	Ok(StoredPlan {
+		plan: state.plan,
+		subnodes: state.subnodes,
+		teams,
+	})
 }
 
 /// The Subnode Threads of the Task Plan on `thread`.
@@ -413,34 +491,14 @@ fn task_activities(
 			// Work returned and items settled change the team, not the entry.
 			last_change_at = last_change_at.max(team.runtime.last_change_at);
 			if !team.runtime.queues.is_empty() {
-				let mut progress = QueueProgress {
-					done: 0,
-					completed: 0,
-					failed: 0,
-					cancelled: 0,
-					running: 0,
-					left: 0,
-				};
-				for item in team
-					.runtime
-					.queues
-					.values()
-					.flat_map(|queue| queue.state.items.values())
-				{
-					match item.status {
-						QueueItemStatus::Completed => progress.completed += 1,
-						QueueItemStatus::Failed | QueueItemStatus::FoldConflict => {
-							progress.failed += 1;
-						}
-						QueueItemStatus::Cancelled => progress.cancelled += 1,
-						QueueItemStatus::Running => progress.running += 1,
-						QueueItemStatus::Pending
-						| QueueItemStatus::WaitingOutage
-						| QueueItemStatus::NeedsReconciliation => progress.left += 1,
-					}
-				}
-				progress.done = progress.completed + progress.failed + progress.cancelled;
-				queue = Some(progress);
+				let counts = aidash_domain::settlement::summarize_queue_items(
+					team.runtime
+						.queues
+						.values()
+						.flat_map(|queue| queue.state.items.values())
+						.map(|item| item.status),
+				);
+				queue = Some(QueueProgress::from(counts));
 			}
 		}
 		tasks.push(PlanTaskActivity {
@@ -488,16 +546,27 @@ pub(crate) async fn activity_cached(
 	cache: &crate::cache::JournalCache,
 ) -> Result<Option<PlanActivity>> {
 	let (state, teams) = read_cached_teams(tx, thread, deployment, cache).await?;
+	activity_of(&state, &teams)
+}
+
+/// `None` without a Task Plan.
+fn activity_of(state: &State, teams: &Teams) -> Result<Option<PlanActivity>> {
 	if state.plan.entries.is_empty() {
 		return Ok(None);
 	}
+	plan_activity(state, teams).map(Some)
+}
+
+/// What the entries of the Task Plan are doing; nothing where it has none.
+fn plan_activity(state: &State, teams: &Teams) -> Result<PlanActivity> {
 	let now = chrono::Utc::now();
-	Ok(Some(PlanActivity {
+	Ok(PlanActivity {
 		now,
-		wait_tasks: active_team_tasks(&state, &teams).into_iter().collect(),
-		not_started: not_started(&state),
-		tasks: task_activities(&teams, &state, now)?,
-	}))
+		wait_tasks: active_team_tasks(state, teams).into_iter().collect(),
+		not_started: not_started(state),
+		tasks: task_activities(teams, state, now)?,
+		settlement: None,
+	})
 }
 
 async fn has_pending_observation(tx: &mut dyn TransactionExecutor, run: Uuid) -> Result<bool> {
@@ -516,7 +585,81 @@ async fn has_pending_observation(tx: &mut dyn TransactionExecutor, run: Uuid) ->
 	Ok(pending.is_some())
 }
 
-pub(crate) async fn require_finished(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<()> {
+/// What the Root's completion rests on now: `own`, which is what the Root itself
+/// answers for, and for each Task still in the plan what it took in and what was
+/// confirmed of it last. A replaced Task and an earlier confirmation are history.
+fn current_work(
+	graph: &aidash_domain::settlement::LineageGraph,
+	own: BTreeSet<aidash_domain::settlement::DeliverableId>,
+	state: &State,
+) -> BTreeSet<aidash_domain::settlement::DeliverableId> {
+	let mut current = own;
+	let mut latest: BTreeMap<(&str, &str), Uuid> = BTreeMap::new();
+	for result in &state.results {
+		latest.insert((&result.task, &result.name), result.version);
+	}
+	for (id, entry) in &state.plan.entries {
+		if entry.retired.is_some() {
+			continue;
+		}
+		current.extend(graph.current_inputs(id));
+		current.extend(
+			entry
+				.task
+				.dependencies
+				.iter()
+				.flat_map(|dep| dep.consumed_deliverables.iter().copied()),
+		);
+	}
+	for ((task, _), message) in latest {
+		if state
+			.plan
+			.entries
+			.get(task)
+			.is_some_and(|entry| entry.retired.is_none())
+			&& let Some(confirmed) = graph.confirmed_deliverables(message)
+		{
+			current.extend(confirmed);
+		}
+	}
+	current
+}
+
+/// What a completion of `root_task`, conducted in `thread`, may rest on now. The
+/// completion is not written yet, so every file the Root handed over counts, and
+/// every one it published.
+pub(super) async fn current_deliverables(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	root_task: Uuid,
+	thread: Uuid,
+) -> Result<BTreeSet<aidash_domain::settlement::DeliverableId>> {
+	use crate::apps::workspaces::repositories::lineage;
+	let state = stored(&mut *tx, thread).await?;
+	let graph = lineage::load_graph_in(&mut *tx, tenant, root_task).await?;
+	let versions: Vec<_> =
+		crate::apps::drives::repository::published_versions(&mut *tx, tenant, root_task)
+			.await?
+			.into_iter()
+			.map(|version| aidash_domain::deliverable::DriveVersionRef {
+				drive_id: version.drive_id,
+				version: version.version,
+				paths: version.paths,
+			})
+			.collect();
+	let mut own = lineage::outputs::handed_over_in(&mut *tx, &graph, root_task).await?;
+	own.extend(lineage::outputs::published_in(tx, &graph, &[], &versions).await?);
+	Ok(current_work(&graph, own, &state))
+}
+
+/// Refuse `completion` of the Root of `thread` while the plan still has work, or
+/// while a confirmed taint reaches what the completion rests on.
+pub(crate) async fn require_finished(
+	tx: &mut dyn TransactionExecutor,
+	thread: Uuid,
+	completion: &aidash_domain::deliverable::Completion,
+) -> Result<()> {
+	use crate::apps::workspaces::repositories::lineage;
 	let (state, teams) = read_with_teams(tx, thread).await?;
 	if let Some((id, _)) = state.plan.entries.iter().find(|(_, entry)| {
 		entry.retired.is_none()
@@ -535,6 +678,38 @@ pub(crate) async fn require_finished(tx: &mut dyn TransactionExecutor, thread: U
 		return Err(Error::Refused(format!(
 			"Task {id} still needs its declared Duty observation."
 		)));
+	}
+	let tenant: Option<String> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("tenant"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(thread)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await?;
+	if let Some(tenant) = tenant
+		&& let Some(root_task_id) =
+			lineage::root_task_id_of_thread_in(&mut *tx, &tenant, thread).await?
+	{
+		let graph = lineage::load_graph_in(&mut *tx, &tenant, root_task_id).await?;
+		let own =
+			lineage::outputs::completed_in(&mut *tx, &graph, root_task_id, completion).await?;
+		let current = current_work(&graph, own, &state);
+		let eval = lineage::verify_clean_parent_completion_in(
+			&mut *tx,
+			&tenant,
+			root_task_id,
+			&root_task_id.to_string(),
+			&current,
+		)
+		.await?;
+		if let aidash_domain::settlement::TaintEvaluation::Blocked { unresolved_taints } = eval {
+			return Err(Error::Refused(format!(
+				"Parent completion blocked by {} unresolved confirmed Deliverable Taint(s).",
+				unresolved_taints.len()
+			)));
+		}
 	}
 	let required = state
 		.plan
@@ -763,6 +938,13 @@ async fn member_details(
 pub(crate) struct TaskPlanSnapshot {
 	playbooks: Option<PlaybookView>,
 	pub(crate) unconfirmed: bool,
+	/// Absent on an earlier revision: what had settled then is not kept, and
+	/// today's counts would misstate it.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub(crate) settlement_rollup: Option<aidash_domain::settlement::WorkRollupSnapshot>,
+	/// Absent on an earlier revision, like `settlement_rollup`.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub(crate) deliverables: Option<aidash_domain::settlement::DeliverableCounts>,
 	#[serde(flatten)]
 	fields: BTreeMap<String, Value>,
 }
@@ -822,6 +1004,34 @@ impl Drop for PlanRead<'_> {
 	}
 }
 
+/// Let a read under the Conductor's lease reach the Threads of its teams: those
+/// of the plan, and the one the Card at `card` runs without a plan.
+async fn admit_subnode_threads(access: &mut Access, card: Uuid, state: &State) -> Result<()> {
+	if !access.inherited_lease {
+		return Ok(());
+	}
+	let mut threads: Vec<Uuid> = state.subnodes.values().copied().collect();
+	for subnode in state.subnodes.values() {
+		threads.extend(super::teams::delivery_proof_threads(access, *subnode).await?);
+	}
+	let journals = state.subnodes.values().copied().chain([card]);
+	let children: Vec<Uuid> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("tenant").eq(Expr::value(access.identity.tenant.clone())))
+			.and_where(Expr::col("card_thread_id").is_in(journals.map(Expr::value)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(&mut **access.tx)
+	.await?;
+	threads.extend(children);
+	threads.sort_unstable();
+	threads.dedup();
+	access.context["subnode_read_threads"] = json!(threads);
+	Ok(())
+}
+
 pub(crate) async fn view_for_conductor_with_timeout(
 	access: &mut Access,
 	thread: Uuid,
@@ -842,34 +1052,7 @@ pub(crate) async fn view_for_conductor_with_timeout(
 				&access.journal_cache,
 			)
 			.await?;
-			if access.inherited_lease {
-				let mut threads: Vec<Uuid> = state.subnodes.values().copied().collect();
-				for subnode in state.subnodes.values() {
-					threads.extend(super::teams::delivery_proof_threads(access, *subnode).await?);
-				}
-				if !state.subnodes.is_empty() {
-					let card_threads: Vec<Uuid> = state.subnodes.values().copied().collect();
-					let children: Vec<Uuid> = crate::database::native::query_scalar(
-						&Query::select()
-							.column(Alias::new("id"))
-							.from(Alias::new("threads"))
-							.and_where(
-								Expr::col("tenant").eq(Expr::value(access.identity.tenant.clone())),
-							)
-							.and_where(
-								Expr::col("card_thread_id")
-									.is_in(card_threads.into_iter().map(Expr::value)),
-							)
-							.to_string(PostgresQueryBuilder),
-					)
-					.scalar_all(&mut **access.tx)
-					.await?;
-					threads.extend(children);
-				}
-				threads.sort_unstable();
-				threads.dedup();
-				access.context["subnode_read_threads"] = json!(threads);
-			}
+			admit_subnode_threads(access, thread, &state).await?;
 			Box::pin(view_state(access, thread, state, teams)).await
 		})
 		.await?;
@@ -880,6 +1063,14 @@ pub(crate) async fn view_for_conductor_with_timeout(
 		});
 	}
 	Ok(snapshot)
+}
+
+/// Keep the first Node that hid a row. The Conductor gets it as the error of the
+/// whole read, everybody else only as a warning without its name (ADR 0133).
+fn note_silence(silent_node: &mut Option<String>, silence: &Silence) {
+	if let Some(node) = silence.by_node().into_keys().next() {
+		silent_node.get_or_insert(node);
+	}
 }
 
 async fn view_state(
@@ -982,6 +1173,22 @@ async fn view_state(
 			}
 		}
 	}
+	// Say why an entry's work ended. Only entries the reader's projection kept
+	// are enriched.
+	for (id, entry) in &state.plan.entries {
+		if matches!(
+			entry.execution,
+			Execution::Failed | Execution::Stopped | Execution::Stopping
+		) && let Some(subnode) = state.subnodes.get(id)
+			&& let Some(reason) = &teams[subnode].state.stopped
+			&& let Some(entry) = projection
+				.fields
+				.get_mut("plan")
+				.and_then(|plan| plan["entries"].get_mut(id))
+		{
+			entry["execution_reason"] = json!(reason);
+		}
+	}
 	if silent_node.is_some() {
 		projection.unconfirmed = true;
 	}
@@ -1029,8 +1236,209 @@ async fn view_state(
 	);
 	// Elapsed times let a Conductor tell a quiet team from a stuck one (#1418).
 	projection.fields.insert("now".into(), json!(now));
+	if let Some(root_task_id) =
+		crate::apps::workspaces::repositories::lineage::root_task_id_of_thread_in(
+			&mut **access.tx,
+			&access.identity.tenant,
+			thread,
+		)
+		.await?
+	{
+		let graph = crate::apps::workspaces::repositories::lineage::load_graph_in(
+			&mut **access.tx,
+			&access.identity.tenant,
+			root_task_id,
+		)
+		.await?;
+		let mut tainted_tasks = state.plan.taint_affected_tasks(&graph);
+		let mut confirmed_taints: Vec<_> = graph.taints().values().cloned().collect();
+		let mut open_disputes: Vec<_> = state
+			.plan
+			.open_disputes(&graph)
+			.into_iter()
+			.cloned()
+			.collect();
+		if !owner {
+			let visible_entries: BTreeSet<&str> =
+				state.plan.entries.keys().map(String::as_str).collect();
+			tainted_tasks.retain(|id| visible_entries.contains(id.as_str()));
+			let visible_deliverables: BTreeSet<_> = state
+				.plan
+				.entries
+				.values()
+				.flat_map(|entry| entry.task.dependencies.iter())
+				.flat_map(|dep| dep.consumed_deliverables.iter().copied())
+				.chain(
+					graph
+						.produced()
+						.iter()
+						.filter(|(_, p)| visible_entries.contains(p.producer_task()))
+						.map(|(id, _)| *id),
+				)
+				.collect();
+			confirmed_taints.retain(|taint| visible_deliverables.contains(&taint.deliverable_id));
+			open_disputes.retain(|dispute| {
+				visible_deliverables.contains(&dispute.deliverable_id)
+					|| visible_entries.contains(dispute.reported_by_task.as_str())
+			});
+		}
+		let mut silence = Silence::default();
+		let confirmed_taints =
+			super::taint::taint_views(access, &graph, &confirmed_taints, owner, &mut silence)
+				.await?;
+		if !owner {
+			open_disputes =
+				super::taint::visible_disputes(access, open_disputes, &mut silence).await?;
+		}
+		// Where a taint comes from is part of the plan, so a silent source leaves
+		// the Conductor's read as incomplete as a silent team does.
+		note_silence(&mut silent_node, &silence);
+		projection
+			.fields
+			.insert("tainted_tasks".into(), json!(tainted_tasks));
+		projection
+			.fields
+			.insert("confirmed_taints".into(), json!(confirmed_taints));
+		projection
+			.fields
+			.insert("open_disputes".into(), json!(open_disputes));
+	} else {
+		projection.fields.insert("tainted_tasks".into(), json!([]));
+		projection
+			.fields
+			.insert("confirmed_taints".into(), json!([]));
+		projection.fields.insert("open_disputes".into(), json!([]));
+	}
 	projection.set_activity(activity);
+	let mut settlement = Box::pin(settlement(access, thread, &state, &teams, owner)).await?;
+	// A plan only warns that it is partial (ADR 0133). The Conductor's read names
+	// the Node in its error instead of returning a partial plan.
+	if let Some(node) = std::mem::take(&mut settlement.rollup.silent_nodes)
+		.into_keys()
+		.next()
+	{
+		silent_node.get_or_insert(node);
+	}
+	projection.unconfirmed |= silent_node.is_some();
+	projection.settlement_rollup = Some(settlement.rollup);
+	projection.deliverables = Some(settlement.deliverables);
 	Ok((projection, silent_node))
+}
+
+/// The settled state of the Card's work for the viewer of `access`. The plan
+/// read and the wake both use it, so a Conductor reads the same counts in both
+/// (ADR 0253 Section 5.6).
+async fn settlement(
+	access: &mut Access,
+	thread: Uuid,
+	state: &State,
+	teams: &Teams,
+	owner: bool,
+) -> Result<PlanSettlement> {
+	use crate::apps::workspaces::repositories::{
+		card_work::{CardWork, Waits},
+		conducted, reports,
+	};
+	let mut silence = Silence::default();
+	let mut collected = None;
+	if let Some(root) = conducted::latest_root(access, thread).await?
+		&& silence.task(access, &root).await?
+	{
+		let direct = super::saved(access, thread).await?;
+		let team = direct.as_ref().and_then(|team| team.subnode).map(|id| id.0);
+		let work = CardWork::read(access, thread, &root, team).await?;
+		let waits = Waits::read(access, &root, &work).await?;
+		let card = reports::CardScope {
+			thread,
+			owner,
+			root: &root,
+			work: &work,
+			waits: &waits,
+			plan: &state.plan,
+			subnodes: &state.subnodes,
+			teams: teams
+				.iter()
+				.map(|(id, team)| (*id, team))
+				.chain(direct.as_ref().map(|team| (thread, team)))
+				.collect(),
+		};
+		collected = reports::collect(access, std::slice::from_ref(&card), reports::Detail::Counts)
+			.await?
+			.pop();
+	}
+	let collected = collected.unwrap_or_default();
+	silence.merge(&collected.silence);
+	let node = access
+		.node
+		.as_ref()
+		.map(ToString::to_string)
+		.unwrap_or_else(|| access.node_id.clone());
+	let scoped = aidash_domain::settlement::ScopedWorkProjection::new(
+		aidash_domain::settlement::ViewerProjectionScope {
+			viewer_id: access.identity.subject.clone(),
+			placement_scope: format!("node:{node}"),
+			policy_revision: access.snapshot.revision,
+			silent_nodes: silence.by_node(),
+		},
+		collected.items,
+	)?;
+	Ok(PlanSettlement {
+		rollup: aidash_domain::settlement::build_rollup(&scoped),
+		deliverables: collected.deliverables,
+		failures_omitted: collected
+			.causes
+			.len()
+			.saturating_sub(PlanFailure::LIST_LIMIT),
+		failures: collected
+			.causes
+			.into_iter()
+			.take(PlanFailure::LIST_LIMIT)
+			.collect(),
+	})
+}
+
+/// The plan as the Conductor's own Run is told of it when it wakes. The progress
+/// and the settled counts come from one state of the plan and its teams, so an
+/// item that ends in between cannot be open in one and settled in the other.
+///
+/// Work the Conductor handed out without a Task Plan comes with an empty plan:
+/// how such a Task failed is as important to it (#1736). `None` when there is no
+/// work beside the Root.
+pub(crate) async fn wake_for_conductor(
+	access: &mut Access,
+	thread: Uuid,
+) -> Result<Option<PlanActivity>> {
+	let read = PlanRead {
+		original: access.context.clone(),
+		access,
+	};
+	let access = &mut *read.access;
+	run_with_read_timeout(
+		WHOLE_READ_TIMEOUT,
+		"Task Plan settlement read timed out",
+		async {
+			let (state, teams) = read_cached_teams(
+				&mut **access.tx,
+				thread,
+				&access.node_id,
+				&access.journal_cache,
+			)
+			.await?;
+			let mut activity = plan_activity(&state, &teams)?;
+			admit_subnode_threads(access, thread, &state).await?;
+			let owner = access.thread(thread).await?.attributes["owner"] == access.identity.subject;
+			let settled = Box::pin(settlement(access, thread, &state, &teams, owner)).await?;
+			if state.plan.entries.is_empty()
+				&& settled.rollup.total <= 1
+				&& settled.rollup.silent_nodes.is_empty()
+			{
+				return Ok(None);
+			}
+			activity.settlement = Some(settled);
+			Ok(Some(activity))
+		},
+	)
+	.await
 }
 
 async fn project_with_status(
@@ -1082,7 +1490,10 @@ async fn project_with_status(
 			}
 			Ok(_) => {}
 			Err(
-				error @ (Error::Forbidden | Error::NotFound(_) | Error::NodeUnreachable { .. }),
+				error @ (Error::Forbidden
+				| Error::ForbiddenBecause(_)
+				| Error::NotFound(_)
+				| Error::NodeUnreachable { .. }),
 			) => {
 				access.begin_row();
 				if let RowVisibility::Unconfirmed(node) = access.classify_row(Err(error)).await? {
@@ -1125,6 +1536,8 @@ async fn project_with_status(
 		TaskPlanSnapshot {
 			playbooks,
 			unconfirmed: silent_node.is_some(),
+			settlement_rollup: None,
+			deliverables: None,
 			fields: serde_json::from_value(projection)?,
 		},
 		silent_node,
@@ -1168,6 +1581,35 @@ async fn visible_cards_checked(
 			owned_team = read_team(&mut **access.tx, *card).await?;
 			&owned_team
 		};
+		let sight = Box::pin(TeamSight::of(access, *card, team)).await?;
+		if let Some((_, node)) = sight.silent.into_iter().next() {
+			silent_node.get_or_insert(node);
+		}
+		if sight.visible {
+			visible.insert(id.clone());
+		}
+	}
+	Ok(CheckedCards {
+		visible,
+		silent_node,
+	})
+}
+
+/// What a viewer who does not own the Card can tell about one team. Its Thread
+/// is checked by the caller.
+pub(crate) struct TeamSight {
+	/// Whether the viewer may see the team's work as a whole, its Work Queues
+	/// included: they can read a member's Task and the Run it works in, or a
+	/// Task given to another Node, or the team has no work yet.
+	pub(crate) visible: bool,
+	/// The Nodes that did not answer, once per member they hide.
+	pub(crate) silent: Vec<(Uuid, String)>,
+	/// The members' Tasks and Runs the viewer can read.
+	pub(crate) sources: crate::apps::workspaces::repositories::card_work::Sources,
+}
+
+impl TeamSight {
+	pub(crate) async fn of(access: &mut Access, card: Uuid, team: &Saved) -> Result<Self> {
 		let member_task_ids: BTreeSet<Uuid> = team
 			.runtime
 			.members
@@ -1181,17 +1623,21 @@ async fn visible_cards_checked(
 			.values()
 			.filter_map(|member| member.run)
 			.collect();
-		let all_task_ids: Vec<Uuid> = member_task_ids
+		let all_task_ids: BTreeSet<Uuid> = member_task_ids
 			.iter()
 			.chain(node_task_ids.iter())
 			.copied()
 			.collect();
-		let task_filter = if all_task_ids.is_empty() {
-			Expr::col("thread_id").eq(Expr::value(*card))
+		// Only a team without work is judged by what else its Thread holds, so a
+		// long history of settled work costs nothing here.
+		let idle = all_task_ids.is_empty();
+		let among = |column: &'static str, ids: &BTreeSet<Uuid>| {
+			Expr::col(column).is_in(ids.iter().copied().map(Expr::value))
+		};
+		let task_filter = if idle {
+			Expr::col("thread_id").eq(Expr::value(card))
 		} else {
-			Expr::col("thread_id")
-				.eq(Expr::value(*card))
-				.or(Expr::col("id").is_in(all_task_ids.iter().copied().map(Expr::value)))
+			among("id", &all_task_ids)
 		};
 		let tasks: Vec<aidash_domain::Task> = crate::database::query_as(
 			&Query::select()
@@ -1202,22 +1648,29 @@ async fn visible_cards_checked(
 		)
 		.fetch_all(&mut **access.tx)
 		.await?;
-		let run_filter = if member_run_ids.is_empty() {
-			Expr::col("thread_id").eq(Expr::value(*card))
+		let run_filter = if idle {
+			Expr::col("thread_id").eq(Expr::value(card))
 		} else {
-			Expr::col("thread_id")
-				.eq(Expr::value(*card))
-				.or(Expr::col("id").is_in(member_run_ids.iter().copied().map(Expr::value)))
+			among("id", &member_run_ids)
 		};
-		let runs: Vec<aidash_domain::RunMetadata> = crate::database::query_as(
-			&Query::select()
-				.column(reinhardt::query::ColumnRef::Asterisk)
-				.from(Alias::new("task_executions"))
-				.and_where(run_filter)
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_all(&mut **access.tx)
-		.await?;
+		let runs: Vec<aidash_domain::RunMetadata> = if !idle && member_run_ids.is_empty() {
+			Vec::new()
+		} else {
+			crate::database::query_as(
+				&Query::select()
+					.columns(
+						crate::database::RUN_METADATA_COLUMNS
+							.iter()
+							.copied()
+							.map(Alias::new),
+					)
+					.from(Alias::new("task_executions"))
+					.and_where(run_filter)
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_all(&mut **access.tx)
+			.await?
+		};
 		let checked_outcome: Result<(_, _)> = async {
 			let mut task_status = std::collections::HashMap::with_capacity(tasks.len());
 			for task in &tasks {
@@ -1235,12 +1688,22 @@ async fn visible_cards_checked(
 		}
 		.await;
 		let (task_status, run_status) = checked_outcome?;
-		let mut card_visible = false;
-		let mut record = |status: &RowVisibility| match status {
-			RowVisibility::Visible => card_visible = true,
-			RowVisibility::Unconfirmed(node) => {
-				silent_node.get_or_insert_with(|| node.clone());
+		let mut sources = crate::apps::workspaces::repositories::card_work::Sources::default();
+		for task in &tasks {
+			if matches!(task_status.get(&task.id), Some(RowVisibility::Visible)) {
+				sources.task(task);
 			}
+		}
+		for run in &runs {
+			if matches!(run_status.get(&run.id), Some(RowVisibility::Visible)) {
+				sources.run(run);
+			}
+		}
+		let mut card_visible = false;
+		let mut silent = Vec::new();
+		let mut record = |row: Uuid, status: &RowVisibility| match status {
+			RowVisibility::Visible => card_visible = true,
+			RowVisibility::Unconfirmed(node) => silent.push((row, node.clone())),
 			RowVisibility::Hidden => {}
 		};
 		for member in team.runtime.members.values() {
@@ -1251,25 +1714,27 @@ async fn visible_cards_checked(
 				Some(id) => run_status.get(&id).unwrap_or(&RowVisibility::Hidden),
 				None => &RowVisibility::Visible,
 			};
-			record(&task.and(run));
+			let row = match (member.run, task) {
+				(Some(run), RowVisibility::Visible) => run,
+				_ => member.task,
+			};
+			record(row, &task.and(run));
 		}
 		for id in &node_task_ids {
-			record(task_status.get(id).unwrap_or(&RowVisibility::Hidden));
+			record(*id, task_status.get(id).unwrap_or(&RowVisibility::Hidden));
 		}
 		if team.runtime.members.is_empty() && node_task_ids.is_empty() {
-			for direct in task_status.values().chain(run_status.values()) {
-				record(direct);
+			for (row, direct) in task_status.iter().chain(&run_status) {
+				record(*row, direct);
 			}
 			card_visible |= tasks.is_empty() && runs.is_empty();
 		}
-		if card_visible {
-			visible.insert(id.clone());
-		}
+		Ok(Self {
+			visible: card_visible,
+			silent,
+			sources,
+		})
 	}
-	Ok(CheckedCards {
-		visible,
-		silent_node,
-	})
 }
 
 fn filter_plan(plan: &mut ActivePlan, visible: &BTreeSet<String>) {
@@ -1335,6 +1800,10 @@ fn recover_review(state: &mut State, reviewer: Uuid) {
 	}
 }
 
+/// Save a Task Plan proposal. Under the Conductor Request contract an
+/// admitted (Reviewing) proposal carries `request`, the Conductor Request
+/// its admission opens; a Draft never does.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn propose(
 	access: &mut Access,
 	thread: Uuid,
@@ -1343,12 +1812,15 @@ pub(crate) async fn propose(
 	reviewer: Uuid,
 	change: Value,
 	reason: &str,
+	request: Option<aidash_domain::conductor_request::ConductorRequestId>,
+	conflict: ProposalConflict,
 ) -> Result<Value> {
 	teams::require_open_root(access, thread).await?;
 	let mut state = read(&mut **access.tx, thread).await?;
 	recover_review(&mut state, reviewer);
 	if let Some(prior) = state.proposals.iter().find(|proposal| proposal.id == id) {
-		return Ok(json!({"proposal":id,"status":prior.status}));
+		return Ok(json!({"proposal":id,"status":prior.status,
+			"request_id":prior.request.map(|request| request.to_string())}));
 	}
 	let (change, migrations) = match topology::task_plan::decode_change_with_migrations(
 		&serde_json::to_string(&change)?,
@@ -1364,11 +1836,22 @@ pub(crate) async fn propose(
 		.iter()
 		.find(|p| p.status == ProposalStatus::Reviewing)
 		.map(|p| p.id);
+	if let Some(current) = reviewing
+		&& conflict == ProposalConflict::Refuse
+	{
+		return Ok(json!({
+			"status":"refused",
+			"code":"proposal_under_review",
+			"reviewing":current,
+			"reason":format!("Proposal {current} is already under review. Resubmit once the Conductor decides it."),
+		}));
+	}
 	let status = if reviewing.is_some() {
 		ProposalStatus::Draft
 	} else {
 		ProposalStatus::Reviewing
 	};
+	let request = request.filter(|_| status == ProposalStatus::Reviewing);
 	state.proposals.push(Proposal {
 		id,
 		author: author.into(),
@@ -1377,13 +1860,58 @@ pub(crate) async fn propose(
 		change,
 		migrations,
 		status,
+		request,
 	});
 	write(access, thread, &state).await?;
-	Ok(json!({"proposal":id,"status":status,"reviewing":reviewing}))
+	Ok(json!({"proposal":id,"status":status,"reviewing":reviewing,
+		"request_id":request.map(|request| request.to_string())}))
 }
 
-pub(super) async fn reject(access: &mut Access, run: &Run, input: Value) -> Result<Value> {
+/// `WithdrawProposal` (ADR 0240 §3): the request's origin ended or moved,
+/// so its proposal leaves review and ADR 0177's single review slot frees.
+pub(crate) async fn withdraw_for_request(
+	tx: &mut dyn TransactionExecutor,
+	thread: Uuid,
+	id: Uuid,
+) -> Result<()> {
+	let mut state = read(&mut *tx, thread).await?;
+	let Some(proposal) = state
+		.proposals
+		.iter_mut()
+		.find(|proposal| proposal.id == id)
+	else {
+		return Ok(());
+	};
+	if matches!(
+		proposal.status,
+		ProposalStatus::Reviewing | ProposalStatus::Draft
+	) {
+		proposal.status = ProposalStatus::Withdrawn;
+		proposal.reviewer = None;
+		write_tx(tx, thread, &state).await?;
+	}
+	Ok(())
+}
+
+pub(super) async fn reject(
+	access: &mut Access,
+	f: &Federation,
+	run: &Run,
+	input: Value,
+) -> Result<Value> {
 	let id: Uuid = serde_json::from_value(input["proposal"].clone())?;
+	let reason = input["reason"].as_str().map(str::trim).unwrap_or("");
+	// The Conductor Request tool set requires the reason the proposer reads
+	// (ADR 0240 §3); an older binding's schema has no reason.
+	let requests_contract = super::requests::binds_requests(run);
+	if requests_contract && reason.is_empty() {
+		return Err(Error::Invalid(
+			"Say why the proposal is rejected; the proposer reads it.".into(),
+		));
+	}
+	// Take the Card's head before mutating the Task Plan so lock ordering
+	// stays `card_heads -> task_plans` (ADR 0240 §6).
+	let mut ledger = super::requests::lock(&mut **access.tx, run.thread_id).await?;
 	let mut state = read(&mut **access.tx, run.thread_id).await?;
 	recover_review(&mut state, run.id);
 	let proposal = state
@@ -1391,19 +1919,51 @@ pub(super) async fn reject(access: &mut Access, run: &Run, input: Value) -> Resu
 		.iter_mut()
 		.find(|proposal| proposal.id == id)
 		.ok_or(Error::NotFound("Task Plan proposal".into()))?;
+	let request = proposal.request;
 	match proposal.status {
 		ProposalStatus::Reviewing | ProposalStatus::Draft => {
 			proposal.status = ProposalStatus::Rejected;
 			proposal.reviewer = None;
 		}
-		ProposalStatus::Rejected => return Ok(json!({"proposal":id,"status":"rejected"})),
+		ProposalStatus::Rejected => {
+			return Ok(json!({"proposal":id,"status":"rejected",
+				"request_id":request.map(|request| request.to_string())}));
+		}
 		_ => return Err(Error::Refused("This proposal is not under review.".into())),
 	}
 	write(access, run.thread_id, &state).await?;
-	Ok(json!({"proposal":id,"status":"rejected"}))
+	if request.is_some() {
+		let mut ledger = ledger
+			.take()
+			.ok_or_else(|| Error::Conflict("The Card is closed or unavailable.".into()))?;
+		super::requests::decide(
+			&f.store,
+			&mut **access.tx,
+			&mut ledger,
+			aidash_domain::conductor_request::LedgerCommand::Proposal {
+				proposal: id,
+				transition: aidash_domain::conductor_request::ProposalTransition::Reject {
+					reason: reason.into(),
+				},
+			},
+			Some(run.id),
+			None,
+		)
+		.await?;
+	}
+	Ok(json!({"proposal":id,"status":"rejected",
+		"request_id":request.map(|request| request.to_string())}))
 }
 
-pub(crate) async fn withdraw(access: &mut Access, thread: Uuid, id: Uuid) -> Result<()> {
+pub(crate) async fn withdraw(
+	access: &mut Access,
+	store: &crate::store::Store,
+	thread: Uuid,
+	id: Uuid,
+) -> Result<()> {
+	// The Card's head comes before the Task Plan and any Run row (ADR 0240
+	// §6), and stays held for the coupled request below.
+	let mut ledger = super::requests::lock(&mut **access.tx, thread).await?;
 	teams::require_open_root(access, thread).await?;
 	let mut state = read(&mut **access.tx, thread).await?;
 	let proposal = state
@@ -1411,6 +1971,7 @@ pub(crate) async fn withdraw(access: &mut Access, thread: Uuid, id: Uuid) -> Res
 		.iter_mut()
 		.find(|proposal| proposal.id == id && proposal.author == access.identity.subject)
 		.ok_or(Error::NotFound("Task Plan proposal".into()))?;
+	let request = proposal.request;
 	match proposal.status {
 		ProposalStatus::Reviewing | ProposalStatus::Draft => {
 			proposal.status = ProposalStatus::Withdrawn;
@@ -1419,7 +1980,27 @@ pub(crate) async fn withdraw(access: &mut Access, thread: Uuid, id: Uuid) -> Res
 		ProposalStatus::Withdrawn => return Ok(()),
 		_ => return Err(Error::Refused("This proposal is no longer open.".into())),
 	}
-	write(access, thread, &state).await
+	write(access, thread, &state).await?;
+	if request.is_some() {
+		let mut ledger = ledger
+			.take()
+			.ok_or_else(|| Error::Conflict("The Card is closed or unavailable.".into()))?;
+		super::requests::decide(
+			store,
+			&mut **access.tx,
+			&mut ledger,
+			aidash_domain::conductor_request::LedgerCommand::Proposal {
+				proposal: id,
+				transition: aidash_domain::conductor_request::ProposalTransition::Withdraw {
+					reason: "The person withdrew the proposal.".into(),
+				},
+			},
+			None,
+			None,
+		)
+		.await?;
+	}
+	Ok(())
 }
 
 async fn source(access: &mut Access, id: Uuid) -> Result<Message> {
@@ -1478,7 +2059,9 @@ pub(super) async fn confirm(
 		.plan
 		.entries
 		.get(&input.task)
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ThreadVisibilityDenied,
+		))?;
 	if entry.execution == Execution::Ready {
 		return Err(Error::Refused(
 			"Choose a result from a Task that has started.".into(),
@@ -1489,7 +2072,9 @@ pub(super) async fn confirm(
 		.subnodes
 		.get(&input.task)
 		.copied()
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ThreadVisibilityDenied,
+		))?;
 	let team = &teams[&subnode];
 	let local_result = message.run_id.is_some_and(|producer| {
 		team.runtime
@@ -1510,7 +2095,9 @@ pub(super) async fn confirm(
 		result_visible(access, run.thread_id, None, &message, &mut None).await?,
 		crate::authorization::access::RowVisibility::Visible
 	) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ThreadVisibilityDenied,
+		));
 	}
 	if !state.results.iter().any(|record| {
 		record.task == input.task
@@ -1527,21 +2114,31 @@ pub(super) async fn confirm(
 		});
 		write(access, run.thread_id, &state).await?;
 	}
+	confirm_deliverables(access, &message, "conductor").await?;
 	// The host commits the next as-written Tasks in the same transaction.
 	let committed = commit_playbook_tasks(access, f, run, "confirm").await?;
 	let mut output = json!({"version":input.message});
-	for key in [
-		"revision",
-		"team_tasks",
-		"team_wait",
-		"wait_seconds",
-		"dispatch",
-	] {
+	for key in ["revision", "team_tasks", "dispatch"] {
 		if let Some(value) = committed.get(key) {
 			output[key] = value.clone();
 		}
 	}
+	// Confirming is an ordinary call: it reports the Tasks it started and the
+	// Conductor goes on. Its receipt must not announce a wait nobody enters.
+	ToolOutcome::Handoff(HandoffOutcome::Committed).write_receipt(&mut output);
 	Ok(output)
+}
+
+/// Fix which Deliverables the confirmed Message stands for.
+async fn confirm_deliverables(access: &mut Access, message: &Message, by: &str) -> Result<()> {
+	let tenant = access.identity.tenant.clone();
+	crate::apps::workspaces::repositories::lineage::outputs::confirm_in(
+		&mut **access.tx,
+		&tenant,
+		message,
+		by,
+	)
+	.await
 }
 
 pub(super) async fn confirm_exit(
@@ -1559,7 +2156,9 @@ pub(super) async fn confirm_exit(
 		.subnodes
 		.iter()
 		.find(|(_, id)| **id == subnode)
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ThreadVisibilityDenied,
+		))?;
 	let entry = &state.plan.entries[task];
 	if entry.retired.is_some() || entry.stop_reason.is_some() {
 		return Err(Error::Refused(
@@ -1574,6 +2173,7 @@ pub(super) async fn confirm_exit(
 		by: Confirmation::ExitPoint(seat.into()),
 	});
 	write(access, root, &state).await?;
+	confirm_deliverables(access, message, seat).await?;
 	let super::PlaybookChoice::Chosen(record) = super::choice(access, root).await? else {
 		return Ok(Vec::new());
 	};
@@ -1652,37 +2252,53 @@ pub(crate) async fn fills_person_seat(
 	Ok(false)
 }
 
-async fn require_approvals(access: &mut Access, root: Uuid, task: &PlannedTask) -> Result<()> {
-	use reinhardt::query::LockType;
-	for approval in &task.approvals {
-		let row = native::query(
-			&Query::select()
-				.columns(["response", "answered_by"].map(Alias::new))
-				.from(Alias::new("human_requests"))
-				.and_where(Expr::col("id").eq(Expr::value(*approval)))
-				.and_where(Expr::col("thread_id").eq(Expr::value(root)))
-				.and_where(Expr::col("kind").eq("APPROVAL_REQUIRED"))
-				.lock(LockType::Share)
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_optional(&mut **access.tx)
-		.await?;
-		let available = match row {
-			Some(row) => {
-				let answer: Option<Value> = row.try_get("response")?;
-				let approver: Option<String> = row.try_get("answered_by")?;
-				approver.is_some_and(|name| {
-					access
-						.snapshot
-						.bundle
-						.subjects
-						.get(&name)
-						.is_some_and(|subject| subject.enabled)
-				}) && answer.is_some_and(|answer| answer == true || answer["approved"] == true)
-			}
-			None => false,
-		};
-		if !available {
+/// Every Task needs its own current approvals. The Tasks share one key order,
+/// so the approvals of the whole transition are locked in one read (ADR 0256).
+async fn require_approvals(access: &mut Access, root: Uuid, tasks: &[&PlannedTask]) -> Result<()> {
+	use crate::database::lock_order::{self, LockKey, LockMode, LockResource, SortedIds};
+	let ids = SortedIds::new(tasks.iter().flat_map(|task| task.approvals.iter().copied()));
+	if ids.is_empty() {
+		return Ok(());
+	}
+	let keys: Vec<LockKey> = ids.iter().copied().map(LockKey::Uuid).collect();
+	let resource = LockResource::HumanRequests;
+	let behavior = lock_order::late_in(&mut **access.tx, resource, &keys).await?;
+	let rows = lock_order::query_all(
+		&mut **access.tx,
+		resource,
+		keys,
+		LockMode::Share,
+		behavior,
+		Query::select()
+			.columns(["id", "response", "answered_by"].map(Alias::new))
+			.from(Alias::new("human_requests"))
+			.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
+			.and_where(Expr::col("thread_id").eq(Expr::value(root)))
+			.and_where(Expr::col("kind").eq("APPROVAL_REQUIRED"))
+			.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
+			.to_owned(),
+		None,
+		Some("id"),
+	)
+	.await?;
+	let mut approved = BTreeSet::new();
+	for row in rows {
+		let answer: Option<Value> = row.try_get("response")?;
+		let approver: Option<String> = row.try_get("answered_by")?;
+		if approver.is_some_and(|name| {
+			access
+				.snapshot
+				.bundle
+				.subjects
+				.get(&name)
+				.is_some_and(|subject| subject.enabled)
+		}) && answer.is_some_and(|answer| answer == true || answer["approved"] == true)
+		{
+			approved.insert(row.try_get::<Uuid>("id")?);
+		}
+	}
+	for task in tasks {
+		if let Some(approval) = task.approvals.iter().find(|id| !approved.contains(*id)) {
 			return Err(Error::Refused(format!(
 				"Task {} requires current approval {approval} on this Card.",
 				task.id
@@ -1715,7 +2331,9 @@ async fn evidence(
 				result_visible(access, root, None, &message, &mut None).await?,
 				crate::authorization::access::RowVisibility::Visible
 			) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ThreadVisibilityDenied,
+			));
 		}
 		messages.push(message);
 	}
@@ -1787,14 +2405,18 @@ async fn create_subnode_thread(
 		)
 		.await?;
 	// Seal the Subnode Thread after inserting its Root Task.
-	native::query(
-		&Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("conducted"), true)
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.to_string(PostgresQueryBuilder),
+	crate::database::lock_order::execute_update_for_mode(
+		&mut **access.tx,
+		crate::database::lock_order::LockResource::Threads,
+		vec![crate::database::lock_order::LockKey::Uuid(id)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(Alias::new("conducted"), true)
+				.and_where(Expr::col("id").eq(Expr::value(id)));
+		},
 	)
-	.execute(&mut **access.tx)
 	.await?;
 	access.tx.forget_thread_owner(id);
 	Ok(root)
@@ -2011,6 +2633,14 @@ async fn apply_next_group(
 	{
 		return Ok(result);
 	}
+	// What the change resolves is checked whole before anything is applied
+	// (ADR 0240 §3). This also takes the Card's head before the plan.
+	let resolution = match origin {
+		ApplyOrigin::Conductor => {
+			super::requests::resolution::Resolution::prepare(access, run, &input, false).await?
+		}
+		ApplyOrigin::Host => None,
+	};
 	let (mut state, teams) = read_with_teams(&mut **access.tx, run.thread_id).await?;
 	let (change, migrations) = match origin {
 		ApplyOrigin::Host => (serde_json::from_str(document)?, BTreeMap::new()),
@@ -2025,6 +2655,11 @@ async fn apply_next_group(
 	if change.operations.is_empty() && migrations.is_empty() && input["proposal"].is_null() {
 		if change.revision != state.plan.revision {
 			return Err(Error::Conflict("The Task Plan revision changed.".into()));
+		}
+		if resolution.as_ref().is_some_and(|r| !r.is_empty()) {
+			return Err(Error::Invalid(
+				"resolves names what a change settles; this call changes nothing. Reply with request_reply instead.".into(),
+			));
 		}
 		// A final omission changes only the Thread's reasons. No Task
 		// operation, new plan revision or team wait is needed.
@@ -2041,7 +2676,9 @@ async fn apply_next_group(
 			let super::PlaybookChoice::Chosen(mut record) =
 				super::choice(access, run.thread_id).await?
 			else {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ThreadVisibilityDenied,
+				));
 			};
 			record.reasons.extend(departure_reasons);
 			super::write_playbooks(access, run.thread_id, &record).await?;
@@ -2098,10 +2735,31 @@ async fn apply_next_group(
 				after_effect: false,
 			});
 		}
-		let mut response = json!({
-			"revision":state.plan.revision,"violations":[],
-			"team_tasks":tasks,"team_wait":true,"wait_seconds":3600
-		});
+		// A wait that changes nothing is refused outright while the Card Writer
+		// would deny it (ADR 0240 §6): nothing committed to go on with.
+		let tasks: Vec<Uuid> = tasks.into_iter().collect();
+		if let Some((denial, open)) = super::requests::conductor_wait(
+			&f.store,
+			&mut **access.tx,
+			run,
+			true,
+			Some(aidash_domain::conductor_wait::AbandoningWait::TeamWait),
+			&tasks,
+		)
+		.await?
+		{
+			return Err(Error::Refused(format!(
+				"{} Open Conductor Requests: {open}",
+				denial.message()
+			)));
+		}
+		let mut response = ToolOutcome::Handoff(HandoffOutcome::Team {
+			tasks,
+			wait_tasks: None,
+		})
+		.receipt();
+		response["revision"] = json!(state.plan.revision);
+		response["violations"] = json!([]);
 		if !recoveries.all.is_empty() {
 			response["expert_recoveries"] = json!(recoveries.all);
 		}
@@ -2133,6 +2791,18 @@ async fn apply_next_group(
 			"This Task Plan proposal is no longer open.".into(),
 		));
 	}
+	// Adopting a Proposal applies what it holds, nothing else (ADR 0240 §3),
+	// whether or not it opened a Conductor Request.
+	let adopted = proposal.and_then(|id| state.proposals.iter().find(|p| p.id == id));
+	if let Some(stored) = adopted
+		&& !stored.holds(&change, &migrations)?
+	{
+		return Err(Error::Refused(format!(
+			"task_plan_apply(proposal={}) applies the Proposal as it was written, which this change differs from. Apply its stored change, or reject it with task_plan_reject and apply your own.",
+			stored.id
+		)));
+	}
+	let adopted_request = adopted.and_then(|stored| stored.request);
 	let migrated_tasks: BTreeSet<String> = migrations.keys().cloned().collect();
 	let transition = match state
 		.plan
@@ -2208,9 +2878,123 @@ async fn apply_next_group(
 	let mut checked = BTreeMap::new();
 	let mut violations = Vec::new();
 	let confirmed = Confirmations::new(&state.results);
+	let root_task_id = crate::apps::workspaces::repositories::lineage::root_task_id_of_thread_in(
+		&mut **access.tx,
+		&tenant,
+		run.thread_id,
+	)
+	.await?;
+	let mut lineage_graph = match root_task_id {
+		Some(root_id) => Some(
+			crate::apps::workspaces::repositories::lineage::load_graph_in(
+				&mut **access.tx,
+				&tenant,
+				root_id,
+			)
+			.await?,
+		),
+		None => None,
+	};
+	let mut admitted_inputs: BTreeMap<String, BTreeSet<aidash_domain::settlement::DeliverableId>> =
+		BTreeMap::new();
+	let mut replace_taints = Vec::new();
+	if let (Some(_root_id), Some(graph)) = (root_task_id, lineage_graph.as_mut()) {
+		let changed_at = chrono::Utc::now();
+		for invalidation in &transition.invalidate_deliverables {
+			let source_event_id = Uuid::new_v5(
+				&run.thread_id,
+				format!(
+					"task_plan_replace:{}:{}:{key}",
+					state.plan.revision, invalidation.replaced_task_id
+				)
+				.as_bytes(),
+			);
+			let reason = crate::apps::workspaces::repositories::lineage::format_reason_or_default(
+				&invalidation.reason,
+				"Conductor Replace invalidation",
+			);
+			let created = graph.apply_replace(
+				&invalidation.replaced_task_id,
+				&invalidation.deliverable_ids,
+				source_event_id,
+				reason,
+				changed_at,
+			)?;
+			replace_taints.extend(created);
+		}
+	}
 	for id in transition.admit.iter().chain(&transition.reconfigure) {
 		let task = &transition.plan.entries[id].task;
-		let mut topology = task.topology.clone().ok_or(Error::Forbidden)?;
+		let mut pinned_inputs: BTreeSet<aidash_domain::settlement::DeliverableId> = task
+			.dependencies
+			.iter()
+			.flat_map(|dep| dep.consumed_deliverables.iter().copied())
+			.collect();
+		if let Some(graph) = &lineage_graph {
+			for (index, dep) in task.dependencies.iter().enumerate() {
+				let handed_over = dep
+					.version
+					.and_then(|message| graph.confirmed_deliverables(message));
+				if dep.consumed_deliverables.is_empty() {
+					pinned_inputs.extend(handed_over.into_iter().flatten());
+				} else if !dep
+					.consumed_deliverables
+					.iter()
+					.all(|id| handed_over.as_ref().is_some_and(|known| known.contains(id)))
+				{
+					violations.push(Violation::new(
+						Rule::Form,
+						"deliverable_not_confirmed",
+						format!("/tasks/{id}/dependencies/{index}/consumed_deliverables"),
+						"Name only Deliverables that the confirmed result of this dependency handed over.".to_owned(),
+					));
+				}
+			}
+			if transition.admit.contains(id) && !pinned_inputs.is_empty() {
+				let eval = graph.evaluate_taint(
+					&aidash_domain::settlement::TaintTarget::Task {
+						task_id: id.clone(),
+					},
+					aidash_domain::settlement::WaiverOperation::Dispatch,
+					&pinned_inputs,
+				);
+				if let aidash_domain::settlement::TaintEvaluation::Blocked { unresolved_taints } =
+					eval
+				{
+					violations.push(Violation::new(
+						Rule::Form,
+						"deliverable_tainted",
+						format!("/tasks/{id}"),
+						format!(
+							"Task {id} depends on tainted Deliverables. Give it a sound input, or accept each with taint_waive: {}.",
+							unresolved_taints
+								.iter()
+								.flat_map(|taint| {
+									pinned_inputs
+										.iter()
+										.filter(|pinned| graph.reaches(taint.taint_id, **pinned))
+										.map(|pinned| {
+											format!(
+												"taint_id {} with pinned_input {}",
+												taint.taint_id.as_uuid(),
+												pinned.as_uuid()
+											)
+										})
+								})
+								.collect::<Vec<_>>()
+								.join(", ")
+						),
+					));
+					continue;
+				}
+			}
+		}
+		if transition.admit.contains(id) && !pinned_inputs.is_empty() {
+			admitted_inputs.insert(id.clone(), pinned_inputs);
+		}
+		let mut topology = task.topology.clone().ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))?;
 		let previous = if let Some(subnode) = state.subnodes.get(id) {
 			Some(read_team(&mut **access.tx, *subnode).await?)
 		} else {
@@ -2232,7 +3016,6 @@ async fn apply_next_group(
 				migration::check_task(id, previous.as_ref(), &topology, plan)?;
 			}
 		}
-		require_approvals(access, run.thread_id, task).await?;
 		let messages = evidence(access, run.thread_id, &confirmed, task).await?;
 		let node_inputs = if topology.participants.iter().any(|seat| {
 			matches!(seat, Participant::Node { .. })
@@ -2244,8 +3027,60 @@ async fn apply_next_group(
 		};
 		checked.insert(id, (topology, team, messages, node_inputs, previous));
 	}
+	let tasks: Vec<&PlannedTask> = transition
+		.admit
+		.iter()
+		.chain(&transition.reconfigure)
+		.map(|id| &transition.plan.entries[id].task)
+		.collect();
+	require_approvals(access, run.thread_id, &tasks).await?;
 	if !violations.is_empty() {
 		return Ok(json!({"violations":violations}));
+	}
+	if let Some(root_id) = root_task_id {
+		let changed_at = chrono::Utc::now();
+		for invalidation in &transition.invalidate_deliverables {
+			let source_event_id = Uuid::new_v5(
+				&run.thread_id,
+				format!(
+					"task_plan_replace:{}:{}:{key}",
+					state.plan.revision, invalidation.replaced_task_id
+				)
+				.as_bytes(),
+			);
+			let reason = crate::apps::workspaces::repositories::lineage::format_reason_or_default(
+				&invalidation.reason,
+				"Conductor Replace invalidation",
+			);
+			crate::apps::workspaces::repositories::lineage::apply_replace_in(
+				&mut **access.tx,
+				&tenant,
+				root_id,
+				&invalidation.replaced_task_id,
+				&invalidation.deliverable_ids,
+				source_event_id,
+				&reason,
+				changed_at,
+			)
+			.await?;
+		}
+		if !replace_taints.is_empty() {
+			super::work_queues::notify_run_caused(
+				&f.store,
+				access.tx.native_mut(),
+				run.id,
+				&format!(
+					"Task Plan Replace raised {} confirmed Deliverable Taint(s); unstarted consumers are held and running tasks continue.",
+					replace_taints.len()
+				),
+				format!(
+					"plan-replace-taint:{}:{}:{key}",
+					run.thread_id, state.plan.revision
+				),
+				None,
+			)
+			.await?;
+		}
 	}
 	if let Some(record) = playbooks_update {
 		super::write_playbooks(access, run.thread_id, &record).await?;
@@ -2276,7 +3111,9 @@ async fn apply_next_group(
 				run,
 				subnode,
 				&id,
-				entry.stop_reason.as_deref().ok_or(Error::Forbidden)?,
+				entry.stop_reason.as_deref().ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				))?,
 			)
 			.await?;
 		}
@@ -2293,7 +3130,9 @@ async fn apply_next_group(
 			teams::require_open_root(access, *subnode).await?;
 			crate::apps::workspaces::repositories::conducted::latest_root(access, *subnode)
 				.await?
-				.ok_or(Error::Forbidden)?
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ThreadVisibilityDenied,
+				))?
 		} else {
 			create_subnode_thread(access, f, run, &entry.task).await?
 		};
@@ -2324,6 +3163,24 @@ async fn apply_next_group(
 		)
 		.await?;
 		inherit_approval_mode(access, run.thread_id, &subnode).await?;
+		if let Some(root_id) = root_task_id
+			&& let Some(deliverables) = admitted_inputs.remove(id.as_str())
+		{
+			crate::apps::workspaces::repositories::lineage::record_consumed_input_in(
+				&mut **access.tx,
+				&tenant,
+				root_id,
+				&aidash_domain::settlement::ConsumedInput {
+					consumer_attempt: aidash_domain::settlement::AttemptId::for_plan_entry(
+						subnode.thread_id,
+					),
+					consumer_task: id.clone(),
+					source: aidash_domain::settlement::ConsumptionSource::TaskPlanDependency,
+					deliverables,
+				},
+			)
+			.await?;
+		}
 		if previous.is_some() {
 			let current = read_team(&mut **access.tx, subnode.thread_id).await?;
 			teams::require_entry_inputs(access, f, &current, &messages).await?;
@@ -2337,6 +3194,9 @@ async fn apply_next_group(
 				"\n\nConfirmed input from Thread {} Message {}",
 				message.thread_id, message.id
 			);
+		}
+		if let Some(graph) = &lineage_graph {
+			describe_selection(&mut text, graph, &entry.task);
 		}
 		let team_document = read_team(&mut **access.tx, subnode.thread_id).await?;
 		let (errors, workers) = check(access, &f.store, &mut document, Some((f, run))).await?;
@@ -2405,14 +3265,77 @@ async fn apply_next_group(
 	let current =
 		super::journal::read_many(&mut **access.tx, active_cards(&state).collect()).await?;
 	let team_tasks = active_team_tasks(&state, &current);
-	let mut result =
-		json!({"revision":state.plan.revision,"team_tasks":team_tasks,"violations":[]});
+	let outcome = if wait_for_team && (!team_tasks.is_empty() || unsettled_queues(&state, &current))
+	{
+		HandoffOutcome::Team {
+			tasks: team_tasks.iter().copied().collect(),
+			wait_tasks: None,
+		}
+	} else {
+		HandoffOutcome::Committed
+	};
+	let mut result = json!({"team_tasks":team_tasks});
+	ToolOutcome::Handoff(outcome).write_receipt(&mut result);
+	result["revision"] = json!(state.plan.revision);
+	result["violations"] = json!([]);
+	if let Some(graph) = &lineage_graph {
+		let tainted_tasks = state.plan.taint_affected_tasks(graph);
+		if !tainted_tasks.is_empty() {
+			result["tainted_tasks"] = json!(tainted_tasks);
+		}
+		if !graph.taints().is_empty() {
+			// The Conductor is shown the whole plan, but a person may have asked for
+			// the correction in a Thread it cannot read. Its lease reaches the same
+			// Threads as in `task_plan_read`.
+			let read = PlanRead {
+				original: access.context.clone(),
+				access: &mut *access,
+			};
+			admit_subnode_threads(read.access, run.thread_id, &state).await?;
+			let mut silence = Silence::default();
+			let taints = super::taint::taint_views(
+				read.access,
+				graph,
+				graph.taints().values(),
+				true,
+				&mut silence,
+			)
+			.await?;
+			drop(read);
+			result["confirmed_taints"] = json!(taints);
+			// The change stands, so a silent Node cannot refuse it. The Conductor
+			// is told that a source is missing and reads the plan for the rest.
+			if !silence.is_empty() {
+				result["unconfirmed"] = json!(true);
+			}
+		}
+	}
 	if !dispatch.is_empty() {
 		result["dispatch"] = json!(dispatch);
 	}
-	if wait_for_team && (!team_tasks.is_empty() || unsettled_queues(&state, &current)) {
-		result["team_wait"] = json!(true);
-		result["wait_seconds"] = json!(3600);
+	let change = format!(
+		"task_plan_apply: Task Plan revision {}",
+		state.plan.revision
+	);
+	if let (Some(id), Some(request)) = (proposal, adopted_request) {
+		super::requests::resolution::adopt_proposal(
+			f,
+			&mut **access.tx,
+			run.thread_id,
+			run.id,
+			id,
+			&change,
+		)
+		.await?;
+		result["resolved_proposal_request"] = json!(request.to_string());
+	}
+	if let Some(resolution) = resolution.filter(|r| !r.is_empty()) {
+		let report = resolution
+			.commit(access, f, run, &change, &change, key)
+			.await?;
+		if let (Some(fields), Value::Object(report)) = (result.as_object_mut(), report) {
+			fields.extend(report);
+		}
 	}
 	SubnodeOperationReceipt::save(
 		&mut **access.tx,
@@ -2424,6 +3347,32 @@ async fn apply_next_group(
 	)
 	.await?;
 	Ok(result)
+}
+
+/// Tell the consumer which Deliverables of a confirmed result it is to use when
+/// the plan selected only some of them.
+fn describe_selection(
+	text: &mut String,
+	graph: &aidash_domain::settlement::LineageGraph,
+	task: &PlannedTask,
+) {
+	use std::fmt::Write as _;
+	for dependency in &task.dependencies {
+		if dependency.consumed_deliverables.is_empty() {
+			continue;
+		}
+		let _ = write!(
+			text,
+			"\n\nUse only these Deliverables of result {:?} from Task {}. The rest of that result is not an input of this Task.",
+			dependency.result, dependency.producer
+		);
+		for reference in graph.resolve_settled_deliverable_references(
+			&dependency.consumed_deliverables,
+			Some(&task.id),
+		) {
+			let _ = write!(text, "\n- {}", json!(reference));
+		}
+	}
 }
 
 /// Commit the Tasks of the Thread's as-written Playbook whose dependencies
@@ -2853,7 +3802,9 @@ pub(super) async fn observe(
 	let duty = duties::load(&mut **access.tx, &tenant, input.duty, true)
 		.await?
 		.filter(|duty| duty.requester == access.identity.subject && duty.halt.is_none())
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ThreadVisibilityDenied,
+		))?;
 	access.require_thread(duty.thread_id, "thread.read").await?;
 	if input.observation_only {
 		let (_, teams) = read_cached_teams(
@@ -2897,10 +3848,15 @@ pub(super) async fn observe(
 	let team_tasks = active_team_tasks(&state, &teams);
 	let now = chrono::Utc::now();
 	let activity = task_activities(&teams, &state, now)?;
-	Ok(json!({
-		"wait_id":id,"team_wait":true,"wait_seconds":3600,"team_tasks":team_tasks,
-		"now":now,"activity":activity
-	}))
+	let mut result = ToolOutcome::Handoff(HandoffOutcome::Team {
+		tasks: team_tasks.into_iter().collect(),
+		wait_tasks: None,
+	})
+	.receipt();
+	result["wait_id"] = json!(id);
+	result["now"] = json!(now);
+	result["activity"] = json!(activity);
+	Ok(result)
 }
 
 async fn register_observation(
@@ -3016,6 +3972,23 @@ mod tests {
 		assert_eq!(Visible.and(&silent), silent);
 	}
 
+	/// A plan whose only silent row is the source of a taint is partial as well,
+	/// so the Conductor gets the Node as an error and never the plan (GvO-H).
+	#[test]
+	fn a_silent_taint_source_makes_the_whole_read_unconfirmed() {
+		let mut silent_node = None;
+		let mut silence = Silence::default();
+		note_silence(&mut silent_node, &silence);
+		assert_eq!(silent_node, None);
+		silence.note(Uuid::from_u128(1), "aidash://peer/source".into());
+		note_silence(&mut silent_node, &silence);
+		assert_eq!(silent_node.as_deref(), Some("aidash://peer/source"));
+		// A Node that was silent before keeps its place.
+		let mut earlier = Some("aidash://peer/member".to_owned());
+		note_silence(&mut earlier, &silence);
+		assert_eq!(earlier.as_deref(), Some("aidash://peer/member"));
+	}
+
 	#[test]
 	fn a_draft_identifies_the_result_missing_from_a_finished_producer() {
 		let mut state: State = serde_json::from_value(json!({
@@ -3045,6 +4018,14 @@ mod tests {
 				}
 			}]}
 		})).unwrap();
+		// The same operations on a later plan are still this proposal, with or
+		// without a Conductor Request; any other content is not.
+		assert_eq!(proposal.request, None);
+		let mut change = proposal.change.clone();
+		change.revision = 4;
+		assert!(proposal.holds(&change, &BTreeMap::new()).unwrap());
+		change.operations.clear();
+		assert!(!proposal.holds(&change, &BTreeMap::new()).unwrap());
 		let waits = proposal_waits(&state, &Confirmations::new(&state.results), &proposal);
 		assert_eq!(waits.len(), 1);
 		assert_eq!(waits[0].consumer, "verify");
@@ -3117,6 +4098,8 @@ mod tests {
 		let mut snapshot = TaskPlanSnapshot {
 			playbooks: None,
 			unconfirmed: false,
+			settlement_rollup: None,
+			deliverables: None,
 			fields: BTreeMap::from([("plan".into(), json!(plan))]),
 		};
 		snapshot.set_activity(activity);
@@ -3126,6 +4109,9 @@ mod tests {
 		assert_eq!(activity.len(), 1);
 		assert_eq!(activity[0]["task"], "shared");
 		assert_eq!(activity[0]["last_change_seconds_ago"], 12);
+		// An earlier revision gives no counts rather than zeros.
+		assert!(response.get("settlement_rollup").is_none());
+		assert!(response.get("deliverables").is_none());
 	}
 
 	#[test]

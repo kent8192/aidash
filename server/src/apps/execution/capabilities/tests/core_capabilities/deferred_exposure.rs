@@ -850,20 +850,24 @@ async fn deferred_discovery_never_reveals_foreign_unbound_or_unapproved_entries(
 		)
 		.await
 		.unwrap();
-	aidash_server::authorization::Authorization {
-		pool: d.c.f.store.pool.clone(),
-	}
-	.set_catalog(
-		"globex",
-		&aidash_domain::nodes::NodeName::derived("globex"),
-		&aidash_server::registry::EntityRef {
-			id: "zebra-foreign".into(),
-			version: "1.0.0".into(),
-		},
-		0,
-		true,
-		"deployment_administrator",
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: d.c.f.store.pool.clone(),
+		}
+		.set_catalog(
+			outside,
+			"globex",
+			&aidash_domain::nodes::NodeName::derived("globex"),
+			&aidash_server::registry::EntityRef {
+				id: "zebra-foreign".into(),
+				version: "1.0.0".into(),
+			},
+			0,
+			true,
+			"deployment_administrator",
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	const FORGED: [&str; 5] = [
@@ -1243,7 +1247,12 @@ async fn deferred_run_message_catch_up_advertises_only_thread_read(
 	leased.observed_input_seq = summarized;
 	d.c.f
 		.store
-		.save_run(&TEST_FIXTURE, &leased, worker, "execution.message_received")
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			aidash_domain::run_state::RunEventKind::MessageReceived,
+		)
 		.await
 		.unwrap();
 	d.c.f
@@ -2047,16 +2056,40 @@ async fn a_run_whose_pinned_bindings_changed_fails_before_any_model_request(
 	let d = Box::pin(deferred_fixture).await;
 	let run = d.delegate(d.c.task, LEGACY).await;
 	assert!(run.context.binding_snapshot.is_some());
-	let changed = sqlx::query(
-		"UPDATE task_executions SET context = jsonb_set(context, $1::text[], $2::jsonb) WHERE id = $3",
+	let mut tx =
+		d.c.f
+			.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+	let changed = aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value_expr(
+					reinhardt::query::Alias::new("context"),
+					reinhardt::query::SimpleExpr::CustomWithExpr(
+						"jsonb_set(context, ?::text[], ?::jsonb)".into(),
+						vec![
+							reinhardt::query::Expr::value(path).into(),
+							reinhardt::query::Expr::value(value.clone()).into(),
+						],
+					),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(run.id)),
+				);
+		},
 	)
-	.bind(path)
-	.bind(&value)
-	.bind(run.id)
-	.execute(d.c.f.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	assert_eq!(changed.rows_affected(), 1);
+	tx.commit().await.unwrap();
+	assert_eq!(changed, 1);
 
 	let failed = d.drive(run.id).await;
 

@@ -20,6 +20,9 @@ service AccountAdministration {
 // this grants no common Account administration authority.
 service SourceLifecycle {
   rpc RestoreIdentity(RestoreIdentityRequest) returns (RevocationResponse);
+  // Disables the source again if this restoration is what enabled it, and
+  // refuses the restoration from now on, also when it arrives later.
+  rpc WithdrawRestoration(WithdrawRestorationRequest) returns (RevocationResponse);
 }
 message ValidateInteractiveRequest {
   string external_identity_id = 1;
@@ -79,5 +82,12 @@ message AccountAdministrationRequest {
 message RestoreIdentityRequest {
   string external_identity_id = 1;
   string audit_reason = 2;
+  // Names this restoration in the product's records and in a withdrawal.
+  string restoration_id = 3;
+}
+message WithdrawRestorationRequest {
+  string external_identity_id = 1;
+  string restoration_id = 2;
+  string audit_reason = 3;
 }
 message RevocationResponse { bool completed = 1; }

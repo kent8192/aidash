@@ -374,20 +374,24 @@ async fn generated_embedding_catalog_policy_and_provider_changes_cannot_increase
 ) {
 	let fixture = semantic_fixture_1;
 	if reason == "catalog" {
-		aidash_server::authorization::Authorization {
-			pool: fixture.f.store.pool.clone(),
-		}
-		.set_catalog(
-			"acme",
-			&aidash_domain::nodes::NodeName::derived("acme"),
-			&aidash_server::registry::EntityRef {
-				id: "embedding".into(),
-				version: "1.0.0".into(),
-			},
-			1,
-			false,
-			"deployment_administrator",
-		)
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::authorization::Authorization {
+				pool: fixture.f.store.pool.clone(),
+			}
+			.set_catalog(
+				outside,
+				"acme",
+				&aidash_domain::nodes::NodeName::derived("acme"),
+				&aidash_server::registry::EntityRef {
+					id: "embedding".into(),
+					version: "1.0.0".into(),
+				},
+				1,
+				false,
+				"deployment_administrator",
+			)
+			.await
+		}))
 		.await
 		.unwrap();
 	} else if reason == "policy" {
@@ -428,9 +432,7 @@ async fn background_indexing_retains_failed_charges_across_recovery_and_cannot_o
 	#[with(Some(2), Some(2), false, false)]
 	semantic_fixture_1: Fixture,
 ) {
-	use reinhardt::query::{
-		Alias, Expr, IntoIden, LockBehavior, LockType, PostgresQueryBuilder, Query, SimpleExpr,
-	};
+	use reinhardt::query::{Alias, Expr, IntoIden, PostgresQueryBuilder, Query, SimpleExpr};
 	let fixture = semantic_fixture_1;
 	let entry = fixture.remember().await;
 	assert_eq!(fixture.usage().await["embedding_calls"], 1);
@@ -439,21 +441,29 @@ async fn background_indexing_retains_failed_charges_across_recovery_and_cannot_o
 	// source. Maintenance must not acquire the thread writer in this window:
 	// it could wait for those source locks while the reservation waits for the
 	// thread foreign-key lock held by maintenance.
-	let pool = fixture.f.store.pool.fixture_driver();
 	let request: Uuid = fixture.job["id"].as_str().unwrap().parse().unwrap();
-	let mut budget_barrier = pool.begin().await.unwrap();
-	sqlx::query(
-		&Query::select()
+	let mut budget_barrier = fixture
+		.f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	aidash_server::database::lock_order::query_one(
+		&mut *budget_barrier,
+		aidash_server::database::lock_order::LockResource::GenerationBudgets,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(request)],
+		aidash_server::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
 			.column(Alias::new("request_id"))
 			.from(Alias::new("generation_budgets"))
 			.and_where(Expr::col("request_id").eq(Expr::value(request)))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_one(&mut *budget_barrier)
 	.await
 	.unwrap();
-	let barrier_pid: i32 = sqlx::query_scalar(
+	let barrier_pid: i32 = aidash_server::database::native::query_scalar(
 		&Query::select()
 			.expr(SimpleExpr::FunctionCall(
 				Alias::new("pg_backend_pid").into_iden(),
@@ -461,16 +471,15 @@ async fn background_indexing_retains_failed_charges_across_recovery_and_cannot_o
 			))
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_one(&mut *budget_barrier)
+	.scalar_one(&mut *budget_barrier)
 	.await
 	.unwrap();
 	// sweep also performs native retention, purge, and durable engine maintenance.
 	// Allow coverage instrumentation of all maintenance passes while retaining
 	// a finite bound that catches lock cycles across the concurrent workers.
 	tokio::time::timeout(std::time::Duration::from_secs(60), async {
-		let (first, (second, writer)) = tokio::join!(
-			semantic::worker::sweep(&fixture.f.store),
-			async {
+		let (first, (second, writer)) =
+			tokio::join!(semantic::worker::sweep(&fixture.f.store), async {
 				let blocked_query = Query::select()
 					.column(Alias::new("pid"))
 					.from(Alias::new("pg_stat_activity"))
@@ -485,7 +494,7 @@ async fn background_indexing_retains_failed_charges_across_recovery_and_cannot_o
 				let blocked = tokio::time::timeout(std::time::Duration::from_secs(10), async {
 					loop {
 						if sqlx::query(&blocked_query)
-							.fetch_optional(pool)
+							.fetch_optional(fixture.f.store.pool.fixture_driver())
 							.await
 							.unwrap()
 							.is_some()
@@ -496,28 +505,37 @@ async fn background_indexing_retains_failed_charges_across_recovery_and_cannot_o
 					}
 				})
 				.await;
-				let mut maintenance = pool.begin().await.unwrap();
-				let writer = sqlx::query(
-					&Query::select()
+				let mut maintenance = fixture
+					.f
+					.store
+					.pool
+					.begin(&aidash_application::tenancy::TEST_FIXTURE)
+					.await
+					.unwrap();
+				let writer = aidash_server::database::lock_order::query_one(
+					&mut *maintenance,
+					aidash_server::database::lock_order::LockResource::Threads,
+					vec![aidash_server::database::lock_order::LockKey::Uuid(
+						fixture.thread,
+					)],
+					aidash_server::database::lock_order::LockMode::Update,
+					Some(aidash_server::database::lock_order::NonBlocking::Nowait),
+					Query::select()
 						.column(Alias::new("id"))
 						.from(Alias::new("threads"))
 						.and_where(Expr::col("id").eq(Expr::value(fixture.thread)))
-						.lock(LockType::Update)
-						.lock_behavior(LockBehavior::Nowait)
-						.to_string(PostgresQueryBuilder),
+						.to_owned(),
 				)
-				.fetch_one(&mut *maintenance)
 				.await;
 				maintenance.rollback().await.unwrap();
 				budget_barrier.rollback().await.unwrap();
 				blocked.expect("indexing must reach the independent durable reservation");
 				(semantic::worker::sweep(&fixture.f.store).await, writer)
-			}
-		);
+			});
 		first.unwrap();
 		second.unwrap();
 		assert!(
-			matches!(writer, Err(sqlx::Error::Database(ref error)) if error.code().as_deref() == Some("55P03")),
+			matches!(&writer, Err(error) if error.has_database_code("55P03")),
 			"maintenance must not acquire the thread writer while indexing reserves its charge"
 		);
 	})
@@ -1243,14 +1261,20 @@ async fn native_shared_synthesis_preserves_published_origins_and_unions_nested_b
 			participant: Some(participant),
 			..shared.clone()
 		};
-		let unit = memory::list(
-			&fixture.f.store,
-			&subject_actor(&fixture).await,
-			memory::ReadBank {
-				provider: provider.clone(),
-				bank: private,
+		let unit = aidash_server::database::run_owner(aidash_server::database::run_root(
+			async |outside| {
+				memory::list(
+					outside,
+					&fixture.f.store,
+					&subject_actor(&fixture).await,
+					memory::ReadBank {
+						provider: provider.clone(),
+						bank: private,
+					},
+				)
+				.await
 			},
-		)
+		))
 		.await
 		.unwrap()
 		.into_iter()
@@ -1503,34 +1527,48 @@ async fn model_memory_mutations_preserve_existing_human_verification(
 				evidence: vec![],
 				links: vec![],
 			};
-			memory::mutate(
-				&fixture.f.store,
-				&subject_actor(&fixture).await,
-				Mutation {
-					operation_id: Uuid::now_v7(),
-					provider: aidash_server::registry::EntityRef {
-						id: aidash_domain::registry::bindings::memory_defaults::MEMORY_ID.into(),
-						version: aidash_domain::registry::bindings::memory_defaults::VERSION.into(),
-					},
-					bank: bank.clone(),
-					changes: vec![Change::Add {
-						id,
-						content: original.clone(),
-					}],
+			aidash_server::database::run_owner(aidash_server::database::run_root(
+				async |outside| {
+					memory::mutate(
+						outside,
+						&fixture.f.store,
+						&subject_actor(&fixture).await,
+						Mutation {
+							operation_id: Uuid::now_v7(),
+							provider: aidash_server::registry::EntityRef {
+								id: aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
+									.into(),
+								version:
+									aidash_domain::registry::bindings::memory_defaults::VERSION
+										.into(),
+							},
+							bank: bank.clone(),
+							changes: vec![Change::Add {
+								id,
+								content: original.clone(),
+							}],
+						},
+					)
+					.await
 				},
-			)
+			))
 			.await
 			.unwrap();
 			let mut replacement = original.clone();
 			replacement.text = "Model replacement".into();
 			replacement.verification = Verification::Unverified;
-			let result = tool
-				.invoke(
-					&context,
-					json!({"changes":[Change::Correct { id, expected_revision: 1, content: replacement }]}),
-					&format!("correct-{id}"),
-				)
-				.await;
+			let result = aidash_server::database::run_owner(aidash_server::database::run_root(
+				async |outside| {
+					tool.invoke(
+						outside,
+						&context,
+						json!({"changes":[Change::Correct { id, expected_revision: 1, content: replacement }]}),
+						&format!("correct-{id}"),
+					)
+					.await
+				},
+			))
+			.await;
 			if verification == Verification::Unverified {
 				result.unwrap();
 			} else {
@@ -1541,13 +1579,18 @@ async fn model_memory_mutations_preserve_existing_human_verification(
 			} else {
 				1
 			};
-			let result = tool
-				.invoke(
-					&context,
-					json!({"changes":[Change::Delete { id, expected_revision }]}),
-					&format!("delete-{id}"),
-				)
-				.await;
+			let result = aidash_server::database::run_owner(aidash_server::database::run_root(
+				async |outside| {
+					tool.invoke(
+						outside,
+						&context,
+						json!({"changes":[Change::Delete { id, expected_revision }]}),
+						&format!("delete-{id}"),
+					)
+					.await
+				},
+			))
+			.await;
 			if verification == Verification::Unverified {
 				result.unwrap();
 			} else {
@@ -1755,13 +1798,18 @@ async fn completed_learning_origin_remains_live_through_failed_index_retry(
 		bank: bank_identity.clone(),
 		provider: provider.clone(),
 	};
-	let learned = aidash_server::semantic::native_memory::list(
-		&fixture.f.store,
-		&subject_actor(&fixture).await,
-		read,
-	)
-	.await
-	.unwrap();
+	let learned =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::semantic::native_memory::list(
+				outside,
+				&fixture.f.store,
+				&subject_actor(&fixture).await,
+				read,
+			)
+			.await
+		}))
+		.await
+		.unwrap();
 	let source = learned
 		.iter()
 		.find(|unit| unit.id == entry)
@@ -1771,22 +1819,27 @@ async fn completed_learning_origin_remains_live_through_failed_index_retry(
 	unrelated.text = "Unrelated prior knowledge".into();
 	unrelated.evidence.clear();
 	unrelated.links.clear();
-	let other = aidash_server::semantic::native_memory::mutate(
-		&fixture.f.store,
-		&subject_actor(&fixture).await,
-		aidash_domain::memory::Mutation {
-			operation_id: Uuid::now_v7(),
-			provider: provider.clone(),
-			bank: bank_identity.clone(),
-			changes: vec![aidash_domain::memory::Change::Add {
-				id: Uuid::now_v7(),
-				content: unrelated,
-			}],
-		},
-	)
-	.await
-	.unwrap()
-	.remove(0);
+	let other =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::semantic::native_memory::mutate(
+				outside,
+				&fixture.f.store,
+				&subject_actor(&fixture).await,
+				aidash_domain::memory::Mutation {
+					operation_id: Uuid::now_v7(),
+					provider: provider.clone(),
+					bank: bank_identity.clone(),
+					changes: vec![aidash_domain::memory::Change::Add {
+						id: Uuid::now_v7(),
+						content: unrelated,
+					}],
+				},
+			)
+			.await
+		}))
+		.await
+		.unwrap()
+		.remove(0);
 	let mut tx = fixture.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	native::query(
 		&Query::update()
@@ -1815,20 +1868,24 @@ async fn completed_learning_origin_remains_live_through_failed_index_retry(
 	.fetch_one(fixture.f.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	aidash_server::authorization::Authorization {
-		pool: fixture.f.store.pool.clone(),
-	}
-	.set_catalog(
-		"acme",
-		&aidash_domain::nodes::NodeName::derived("acme"),
-		&aidash_server::registry::EntityRef {
-			id: agent_id,
-			version: agent_version,
-		},
-		approval_revision,
-		true,
-		"deployment_administrator",
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: fixture.f.store.pool.clone(),
+		}
+		.set_catalog(
+			outside,
+			"acme",
+			&aidash_domain::nodes::NodeName::derived("acme"),
+			&aidash_server::registry::EntityRef {
+				id: agent_id,
+				version: agent_version,
+			},
+			approval_revision,
+			true,
+			"deployment_administrator",
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	let (status, deleted) = common::post(
@@ -1911,9 +1968,15 @@ fn recovery_runtime(
 ) -> common::RuntimeFuture {
 	async move {
 		let mut owner = runtime.await;
-		owner.federation.store = aidash_server::semantic::services::memory_recovery::initialize(
-			&owner.federation.store,
-			recovery_directory.path().to_owned(),
+		owner.federation.store = aidash_server::database::run_owner(
+			aidash_server::database::run_root(async |outside| {
+				aidash_server::semantic::services::memory_recovery::initialize(
+					outside,
+					&owner.federation.store,
+					recovery_directory.path().to_owned(),
+				)
+				.await
+			}),
 		)
 		.await
 		.unwrap();
@@ -2008,29 +2071,32 @@ async fn journal_provenance(f: &Federation, task: Uuid, thread: Uuid) -> Value {
 	let event = json!({"source":"generation semantic fixture"});
 	let digest = aidash_domain::registry::rules::digest(&event);
 	let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	native::query(
-		&Query::insert()
-			.into_table(Alias::new("task_executions"))
-			.columns(
-				[
-					"id",
-					"task_id",
-					"thread_id",
-					"home_node",
-					"node",
-					"agent_id",
-					"agent_version",
-					"phase",
-					"pending",
-					"revision",
-					"tenant",
-				]
-				.map(Alias::new),
-			)
-			.from_subquery(row)
-			.to_string(PostgresQueryBuilder),
+	aidash_server::database::lock_order::execute_fresh_row(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		aidash_server::database::lock_order::LockKey::Uuid(run),
+		None,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"task_id",
+						"thread_id",
+						"home_node",
+						"node",
+						"agent_id",
+						"agent_version",
+						"phase",
+						"pending",
+						"revision",
+						"tenant",
+					]
+					.map(Alias::new),
+				)
+				.from_subquery(row);
+		},
 	)
-	.execute(&mut *tx)
 	.await
 	.unwrap();
 	native::query(

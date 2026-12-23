@@ -14,7 +14,7 @@ use aidash_domain::{
 	run_input::TEAM_NOTICE_PREFIX,
 	topology::journal::{Change as JournalChange, Route as JournalRoute},
 };
-use reinhardt::{db::backends::TransactionExecutor, query::LockType};
+use reinhardt::db::backends::TransactionExecutor;
 
 async fn card_of(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<Option<Uuid>> {
 	native::query_scalar::<Option<Uuid>>(
@@ -49,6 +49,38 @@ pub(crate) async fn held_work_revision(
 		.iter()
 		.find(|(_, member)| member.run == Some(run.id) && member.task == run.task_id)
 		.and_then(|(seat, _)| team.runtime.work.held_revision(seat)))
+}
+
+/// Whether an External Agent seat still holds an Ask by ID. It answers each one by
+/// its ID before it ends, so one that is left arrived meanwhile. Its closing text
+/// belongs to other work and must not answer this Ask (ADR 0252 §3).
+fn holds_keyed_ask(team: &Saved, seat: &str) -> bool {
+	team.runtime
+		.members
+		.get(seat)
+		.is_some_and(|member| member.external_agent.is_some())
+		&& team
+			.runtime
+			.work
+			.held_requests(seat)
+			.iter()
+			.any(|request| request.request_id.is_some())
+}
+
+/// [`holds_keyed_ask`] for the seat `run` works in, under the Card's head lock.
+pub(crate) async fn seat_was_asked_again(
+	tx: &mut dyn TransactionExecutor,
+	card: Uuid,
+	run: Uuid,
+) -> Result<bool> {
+	let Some(team) = super::journal::read(tx, card).await? else {
+		return Ok(false);
+	};
+	Ok(team
+		.runtime
+		.members
+		.iter()
+		.any(|(seat, member)| member.run == Some(run) && holds_keyed_ask(&team, seat)))
 }
 
 #[derive(Debug)]
@@ -104,24 +136,29 @@ pub(crate) async fn lock_card(
 /// writes share it too (guard_conducted_task_write, execution 0315).
 /// Settlement can be reached with another Run already held; a cycle through
 /// that Run ends as a deadlock error, which the transaction owner retries.
-pub(super) async fn lock_card_thread(
+pub(crate) async fn lock_card_thread(
 	tx: &mut dyn TransactionExecutor,
 	card: Uuid,
 ) -> Result<Option<String>> {
-	if !crate::apps::execution::models::CardHead::lock(tx, card).await? {
+	if !crate::apps::execution::models::CardHead::lock_ordered(tx, card).await? {
 		return Ok(None);
 	}
-	let sql = Query::select()
-		.column(Alias::new("tenant"))
-		.from("threads")
-		.and_where(Expr::col("id").eq(Expr::value(card)))
-		.and_where(Expr::col("deleted_at").is_null())
-		.lock(LockType::Share)
-		.to_string(PostgresQueryBuilder);
 	crate::database::contention::row(
 		"threads",
 		card,
-		native::query_scalar(&sql).scalar_optional(tx),
+		crate::database::lock_order::scalar_optional(
+			tx,
+			crate::database::lock_order::LockResource::Threads,
+			vec![crate::database::lock_order::LockKey::Uuid(card)],
+			crate::database::lock_order::LockMode::Share,
+			None,
+			Query::select()
+				.column(Alias::new("tenant"))
+				.from("threads")
+				.and_where(Expr::col("id").eq(Expr::value(card)))
+				.and_where(Expr::col("deleted_at").is_null())
+				.to_owned(),
+		),
 	)
 	.await
 }
@@ -234,6 +271,11 @@ pub(crate) async fn ended(
 	};
 
 	let wake_for_node = node_holder.is_some();
+	if completion.is_some_and(|c| !c.failed()) && holds_keyed_ask(&team, &holder) {
+		return Err(Error::Conflict(
+			"another Ask arrived while the External Agent seat ended".into(),
+		));
+	}
 	if let Some(completion) = completion.filter(|c| !c.failed() && !c.text.trim().is_empty()) {
 		// A Node cannot read an unpinned attachment, so the files on the
 		// Completion Message travel with it (#1521 decision 9). The Message
@@ -304,7 +346,7 @@ pub(crate) async fn ended(
 	// A Node may have been dispatched after the Conductor began waiting.
 	// Its Task is then absent from the wait's original list of Tasks.
 	if wake_for_node {
-		let receiver = RunInput::inbox_receiver(&mut **tx, conductor).await?;
+		let receiver = RunInput::read_run(&mut **tx, conductor).await?;
 		if !closing(&receiver)
 			&& (!receiver.is_local(store.deployment.as_str())
 				|| !goals::task(&mut **tx, receiver.task_id, false)
@@ -426,15 +468,19 @@ pub(crate) async fn could_not(
 	detail: Option<String>,
 ) -> Result<()> {
 	let outcome = aidash_domain::goal::TaskOutcome::CouldNot;
-	native::query(
-		&Query::update()
-			.table("tasks")
-			.value("outcome", outcome.as_str())
-			.value("outcome_reason", detail.clone())
-			.and_where(Expr::col("id").eq(Expr::value(task.id)))
-			.to_string(PostgresQueryBuilder),
+	crate::database::lock_order::execute_update_for_mode(
+		tx,
+		crate::database::lock_order::LockResource::Tasks,
+		vec![crate::database::lock_order::LockKey::Uuid(task.id)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value("outcome", outcome.as_str())
+				.value("outcome_reason", detail.clone())
+				.and_where(Expr::col("id").eq(Expr::value(task.id)));
+		},
 	)
-	.execute(tx)
 	.await?;
 	task.outcome = Some(outcome);
 	task.outcome_reason = detail;
@@ -450,14 +496,18 @@ pub(crate) async fn failed(
 	reason: Option<&str>,
 ) -> Result<()> {
 	if let End::Orphaned(reason) = ended(store, tx, locked, task, run, None, reason).await? {
-		native::query(
-			&Query::update()
-				.table("tasks")
-				.value("outcome_reason", reason.clone())
-				.and_where(Expr::col("id").eq(Expr::value(task.id)))
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::execute_update_for_mode(
+			&mut **tx,
+			crate::database::lock_order::LockResource::Tasks,
+			vec![crate::database::lock_order::LockKey::Uuid(task.id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value("outcome_reason", reason.clone())
+					.and_where(Expr::col("id").eq(Expr::value(task.id)));
+			},
 		)
-		.execute(&mut **tx)
 		.await?;
 		task.outcome_reason = Some(reason);
 	}
@@ -664,14 +714,18 @@ mod tests {
 		)
 		.await
 		.unwrap();
-		native::query(
-			&Query::update()
-				.table("tasks")
-				.value("node_handoff_card_id", card.id)
-				.and_where(Expr::col("id").eq(Expr::value(delegated.id)))
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Tasks,
+			vec![crate::database::lock_order::LockKey::Uuid(delegated.id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value("node_handoff_card_id", card.id)
+					.and_where(Expr::col("id").eq(Expr::value(delegated.id)));
+			},
 		)
-		.execute(&mut *tx)
 		.await
 		.unwrap();
 		let locked = lock_card(&mut *tx, delegated.id).await.unwrap();
@@ -762,29 +816,45 @@ mod tests {
 			model: None,
 			allowance: Allowance::default(),
 			role_prompt: None,
+			external_agent: None,
 		};
 
 		let mut tx = store.pool.begin(&scope).await.unwrap();
-		native::query(
-			&Query::update()
-				.table("threads")
-				.value("card_thread_id", card.id)
-				.and_where(Expr::col("id").eq(Expr::value(child_thread.id)))
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Threads,
+			vec![crate::database::lock_order::LockKey::Uuid(child_thread.id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value("card_thread_id", card.id)
+					.and_where(Expr::col("id").eq(Expr::value(child_thread.id)));
+			},
 		)
-		.execute(&mut *tx)
 		.await
 		.unwrap();
-		for tid in [lead_task.id, holder_task.id, peer_task.id] {
-			native::query(
-				&Query::update()
-					.table("tasks")
-					.value("status", TaskStatus::Running.as_str())
-					.value("owner", "alice")
-					.and_where(Expr::col("id").eq(Expr::value(tid)))
-					.to_string(PostgresQueryBuilder),
+		for tid in crate::database::lock_order::SortedIds::new([
+			lead_task.id,
+			holder_task.id,
+			peer_task.id,
+		])
+		.iter()
+		.copied()
+		{
+			crate::database::lock_order::execute_update_for_mode(
+				&mut *tx,
+				crate::database::lock_order::LockResource::Tasks,
+				vec![crate::database::lock_order::LockKey::Uuid(tid)],
+				crate::database::lock_order::LockMode::NoKeyUpdate,
+				true,
+				|update| {
+					update
+						.value("status", TaskStatus::Running.as_str())
+						.value("owner", "alice")
+						.and_where(Expr::col("id").eq(Expr::value(tid)));
+				},
 			)
-			.execute(&mut *tx)
 			.await
 			.unwrap();
 		}
@@ -1081,29 +1151,45 @@ mod tests {
 			model: None,
 			allowance: Allowance::default(),
 			role_prompt: None,
+			external_agent: None,
 		};
 
 		let mut tx = store.pool.begin(&scope).await.unwrap();
-		native::query(
-			&Query::update()
-				.table("threads")
-				.value("card_thread_id", card.id)
-				.and_where(Expr::col("id").eq(Expr::value(child_thread.id)))
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Threads,
+			vec![crate::database::lock_order::LockKey::Uuid(child_thread.id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value("card_thread_id", card.id)
+					.and_where(Expr::col("id").eq(Expr::value(child_thread.id)));
+			},
 		)
-		.execute(&mut *tx)
 		.await
 		.unwrap();
-		for tid in [lead_task.id, holder_task.id, peer_task.id] {
-			native::query(
-				&Query::update()
-					.table("tasks")
-					.value("status", TaskStatus::Running.as_str())
-					.value("owner", "alice")
-					.and_where(Expr::col("id").eq(Expr::value(tid)))
-					.to_string(PostgresQueryBuilder),
+		for tid in crate::database::lock_order::SortedIds::new([
+			lead_task.id,
+			holder_task.id,
+			peer_task.id,
+		])
+		.iter()
+		.copied()
+		{
+			crate::database::lock_order::execute_update_for_mode(
+				&mut *tx,
+				crate::database::lock_order::LockResource::Tasks,
+				vec![crate::database::lock_order::LockKey::Uuid(tid)],
+				crate::database::lock_order::LockMode::NoKeyUpdate,
+				true,
+				|update| {
+					update
+						.value("status", TaskStatus::Running.as_str())
+						.value("owner", "alice")
+						.and_where(Expr::col("id").eq(Expr::value(tid)));
+				},
 			)
-			.execute(&mut *tx)
 			.await
 			.unwrap();
 		}

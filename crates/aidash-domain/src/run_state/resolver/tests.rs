@@ -62,6 +62,12 @@ fn all_waiting_states(t: DateTime<Utc>) -> Vec<WaitingState> {
 			resets_at: None,
 			resume: tool.clone(),
 		},
+		WaitingState::ProfileHold {
+			hold_id: id,
+			hold_generation: 3,
+			hold: ProfileHoldKind::SignIn,
+			resume: tool.clone(),
+		},
 		WaitingState::Dependencies {
 			wake_at: t + Duration::minutes(10),
 			resume: ReadyState {},
@@ -140,9 +146,7 @@ fn every_waiting_and_paused_combination_has_a_typed_resolver() {
 		.chain(std::iter::once(
 			RunState::Thinking(ThinkingState::default()),
 		))
-		.chain(std::iter::once(RunState::ToolCall(Box::new(
-			ToolCallState::default(),
-		))))
+		.chain(std::iter::once(RunState::ToolCall(Box::default())))
 		.chain(
 			all_waiting_states(t)
 				.into_iter()
@@ -180,6 +184,21 @@ fn every_waiting_and_paused_combination_has_a_typed_resolver() {
 			),
 			_ => assert_eq!(active, RunActivity::Runnable),
 		}
+		// Only a person's answer or approval is not a wait for the system.
+		let person = matches!(
+			state,
+			RunState::Waiting(wait) if matches!(
+				**wait,
+				WaitingState::Human { .. }
+					| WaitingState::Approval { .. }
+					| WaitingState::Reconciliation { .. }
+			)
+		);
+		assert_eq!(
+			active.waits_on_system(),
+			matches!(state, RunState::Waiting(_)) && !person,
+			"{state:?}"
+		);
 
 		// Every Paused(owner) is Suspended with matching owner resolver.
 		for &owner in &pause_owners {
@@ -236,12 +255,14 @@ fn retry_and_placement_capacity_waits_produce_timer_resolvers() {
 	let t = now();
 	let state = RunState::Thinking(ThinkingState::default());
 
-	let mut retry_recovery = RecoveryState::default();
-	retry_recovery.retry = Some(RetryState {
-		count: 1,
-		at: t + Duration::seconds(10),
-		waits: 0,
-	});
+	let retry_recovery = RecoveryState {
+		retry: Some(RetryState {
+			count: 1,
+			at: t + Duration::seconds(10),
+			waits: 0,
+		}),
+		..Default::default()
+	};
 	assert_eq!(
 		RunActivity::derive(&state, &retry_recovery, RunControlState::Active, None),
 		RunActivity::Suspended(WaitResolver::Timer {
@@ -375,6 +396,19 @@ impl ModelRun {
 						},
 					) => assert_eq!((operation_id, wake_at), (id, at)),
 					(
+						WaitResolver::ProfileHold {
+							hold_id,
+							hold_generation,
+							hold,
+						},
+						WaitingState::ProfileHold {
+							hold_id: id,
+							hold_generation: generation,
+							hold: kind,
+							..
+						},
+					) => assert_eq!((hold_id, hold_generation, hold), (id, generation, kind)),
+					(
 						WaitResolver::ActivationWatch {
 							wake_at,
 							watch: ActivationWatchKind::TaskWait { cursor, .. },
@@ -482,13 +516,53 @@ impl ModelRun {
 					self.state = RunState::Thinking(ThinkingState::default());
 				}
 			},
+			// A Conductor Request resolver ends when the reply reaches the Run.
 			WaitResolver::HumanRequest { .. }
 			| WaitResolver::CapabilityApproval { .. }
 			| WaitResolver::Operation { .. }
-			| WaitResolver::ActivationWatch { .. } => {
+			| WaitResolver::ActivationWatch { .. }
+			| WaitResolver::AwaitingConductorDecision { .. }
+			| WaitResolver::PendingConductorDelivery { .. }
+			| WaitResolver::ProfileHold { .. } => {
 				self.state = RunState::Thinking(ThinkingState::default());
 			}
 		}
+	}
+}
+
+#[test]
+fn a_profile_hold_names_its_coordinator_hold_and_hides_it_from_other_nodes() {
+	let hold_id = Uuid::from_u128(41);
+	for (kind, needs_person) in [
+		(ProfileHoldKind::SignIn, true),
+		(ProfileHoldKind::ApiKey, true),
+		(ProfileHoldKind::AllowanceOutage, false),
+	] {
+		let resolver = WaitResolver::from(&ProfileWaitSubscription {
+			hold_id,
+			profile: crate::external_agent::AcpProfileKey::new(
+				"acme",
+				"alice",
+				crate::external_agent::Harness::ClaudeCode,
+			)
+			.unwrap(),
+			kind,
+			hold_generation: 3,
+			credential_generation: 2,
+		});
+		assert_eq!(
+			resolver,
+			WaitResolver::ProfileHold {
+				hold_id,
+				hold_generation: 3,
+				hold: kind,
+			}
+		);
+		assert_eq!(resolver.requires_decision(), needs_person);
+		assert_eq!(
+			serde_json::to_value(resolver.summary()).unwrap(),
+			serde_json::json!({"kind": "profile_hold", "hold": kind})
+		);
 	}
 }
 
@@ -549,19 +623,21 @@ fn liveness_every_suspended_state_advances_to_runnable_or_terminal() {
 		control: RunControlState::Active,
 		settle: Some(Some(Uuid::from_u128(12))),
 	});
-	let mut retry_and_placement = RecoveryState::default();
-	retry_and_placement.retry = Some(RetryState {
-		count: 2,
-		at: t + Duration::seconds(15),
-		waits: 1,
-	});
-	retry_and_placement.placement = Some(PlacementWait::blocked(
-		None,
-		"op".into(),
-		Uuid::from_u128(1),
-		Uuid::from_u128(2),
-		t,
-	));
+	let retry_and_placement = RecoveryState {
+		retry: Some(RetryState {
+			count: 2,
+			at: t + Duration::seconds(15),
+			waits: 1,
+		}),
+		placement: Some(PlacementWait::blocked(
+			None,
+			"op".into(),
+			Uuid::from_u128(1),
+			Uuid::from_u128(2),
+			t,
+		)),
+		..Default::default()
+	};
 	samples.push(ModelRun {
 		state: RunState::Thinking(ThinkingState::default()),
 		recovery: retry_and_placement,
@@ -623,11 +699,30 @@ fn paused_raw() -> crate::run_state::RawRun {
 }
 
 #[test]
+fn a_settle_wait_names_its_own_request_even_under_a_pause() {
+	let request_id = Uuid::from_u128(0x5e);
+	let mut run = paused_raw().decode().unwrap();
+	run.state = RunState::Waiting(Box::new(WaitingState::Settle {
+		request_id,
+		resume: ResumeState::Ready(Default::default()),
+	}));
+	assert_eq!(
+		run.activity(Some(PauseOwner::Intervention {
+			kind: intervention::Kind::ManualPause,
+		}))
+		.unwrap(),
+		RunActivity::Suspended(WaitResolver::CardSettle {
+			request_id: Some(request_id),
+		})
+	);
+}
+
+#[test]
 fn terminal_after_pause_needs_no_owner() {
 	let mut run = paused_raw().decode().unwrap();
 	run.state = RunState::Completed(TerminalState {});
 	assert_eq!(
-		run.activity(None, false).unwrap(),
+		run.activity(None).unwrap(),
 		RunActivity::Terminal {
 			phase: RunPhase::Completed
 		}
@@ -669,5 +764,91 @@ fn cancelled_failure_delivery_is_claimable_immediately() {
 			None
 		),
 		RunActivity::Runnable
+	);
+}
+
+#[test]
+fn only_a_registered_duty_observation_turns_a_task_wait_into_its_own_proof() {
+	let observation = Uuid::from_u128(0x0b5);
+	let watch = WaitResolver::ActivationWatch {
+		wake_at: now(),
+		watch: ActivationWatchKind::TaskWait {
+			cursor: 42,
+			team_wait: false,
+		},
+	};
+	assert_eq!(
+		watch.summary(),
+		WaitResolverSummary::ActivationWatch {
+			wake_at: now(),
+			team_wait: false
+		}
+	);
+	let observed = watch.observing_duty(observation);
+	assert_eq!(
+		observed,
+		WaitResolver::ActivationWatch {
+			wake_at: now(),
+			watch: ActivationWatchKind::DutyObservation {
+				observation,
+				cursor: 42
+			},
+		}
+	);
+	assert_eq!(
+		observed.summary(),
+		WaitResolverSummary::DutyObservation { wake_at: now() }
+	);
+	assert!(!observed.requires_decision());
+	// Plan dependencies and other resolvers are no Duty observation.
+	for other in [
+		WaitResolver::ActivationWatch {
+			wake_at: now(),
+			watch: ActivationWatchKind::Dependencies,
+		},
+		WaitResolver::CardSettle { request_id: None },
+	] {
+		assert_eq!(other.clone().observing_duty(observation), other);
+	}
+	// No persisted waiting state maps to a Duty observation on its own.
+	for wait in all_waiting_states(now()) {
+		for team_wait in [false, true] {
+			assert!(
+				!matches!(
+					WaitResolver::from_waiting(&wait, team_wait),
+					WaitResolver::ActivationWatch {
+						watch: ActivationWatchKind::DutyObservation { .. },
+						..
+					}
+				),
+				"{wait:?}"
+			);
+		}
+	}
+}
+
+#[test]
+fn conductor_request_resolvers_are_content_free_and_only_a_decision_needs_one() {
+	let request_id = crate::conductor_request::ConductorRequestId::mint(Uuid::from_u128(1), "q");
+	let awaiting = WaitResolver::AwaitingConductorDecision { request_id };
+	let pending = WaitResolver::PendingConductorDelivery { request_id };
+	assert!(awaiting.requires_decision());
+	assert!(!pending.requires_decision());
+	assert_eq!(
+		awaiting.summary(),
+		WaitResolverSummary::AwaitingConductorDecision
+	);
+	assert_eq!(
+		pending.summary(),
+		WaitResolverSummary::PendingConductorDelivery
+	);
+	let wire = serde_json::to_value(awaiting.summary()).unwrap();
+	assert!(
+		!wire.to_string().contains(&request_id.to_string()),
+		"{wire}"
+	);
+	assert_eq!(
+		serde_json::from_value::<WaitResolver>(serde_json::to_value(&pending).unwrap()).unwrap(),
+		pending
 	);
 }

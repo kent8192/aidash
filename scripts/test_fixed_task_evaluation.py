@@ -2215,6 +2215,35 @@ class ToolCallApprovalsTest(unittest.TestCase):
 
 
 class MemoryTest(unittest.TestCase):
+    def test_each_memory_variant_opens_a_node_thread_before_indexing(self):
+        memory = evaluation.load_memory_corpus()
+        scenario = next(s for s in memory["scenarios"] if s["evidence"] == "deterministic-api")
+        experiment = mock.Mock(prefix="trial", token="user")
+        experiment.register.side_effect = lambda kind, name, spec: {"id": name}
+        experiment.default_node.return_value = "home"
+        opened = []
+        indexed = []
+
+        def post(path, body, token):
+            if path == "/api/threads":
+                self.assertEqual(body["target_kind"], "node")
+                self.assertEqual(body["target"], {"id": "home", "version": "1"})
+                self.assertTrue(body["request"].strip())
+                opened.append(body["title"])
+                return {"id": str(len(opened))}
+            if path.endswith("/semantic/index"):
+                indexed.append(path)
+                return {}
+            self.assertEqual(path, f"/api/threads/{len(opened)}/memory/participants")
+            return {"bank": str(len(opened))}
+
+        with mock.patch.object(runner, "run_memory_scenario", return_value=([], "seed")):
+            result = cli.memory_matrix_deterministic(mock.Mock(post=post), experiment, {},
+                dict(memory, scenarios=[scenario]), {"standard": {"id": "model"}}, "http://fixture", True, 1, None)
+        self.assertEqual(result[scenario["id"]]["status"], "passed", result)
+        self.assertEqual(len(set(opened)), len(memory["variants"]))
+        self.assertEqual(indexed, [f"/api/threads/{i+1}/semantic/index" for i in range(len(memory["variants"]))])
+
     def test_memory_corpus_covers_every_matrix_row(self):
         memory = evaluation.load_memory_corpus()
         rows = {item["matrix_row"] for item in memory["scenarios"]}
@@ -3571,7 +3600,7 @@ class DeterministicTest(unittest.TestCase):
             identity = mock.patch.object(evaluation, "source_identity", side_effect=source_identity) \
                 if source_identity else contextlib.nullcontext()
             with mock.patch.object(cli, "checked", side_effect=fake_checked), mock.patch.object(cli, "prepare_services"), identity, \
-                    mock.patch.object(cli.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)), \
+                    mock.patch.object(cli.subprocess, "run", side_effect=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "--identity --migrations-dir" if "--help" in cmd else None)), \
                     mock.patch.object(cli, "DEFAULT_OUTPUT", Path(directory)), \
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 status = cli.deterministic(args)
