@@ -297,7 +297,9 @@ async fn server_requests_through_tcp() {
 	let root = tempfile::tempdir().unwrap();
 	journal_receipt(root.path());
 	let cluster = Cluster::default();
-	let server = Server::start(&cluster, root.path()).await;
+	// The recorded script still runs, so its answer comes only when the hold ends.
+	let brief = json!({"script_answer_seconds": 1});
+	let server = Server::start_with(&cluster, root.path(), brief).await;
 	// The corpus names one claim that no Pod has mounted yet.
 	let claim = wire(&response("pod_ensure"))["claim"].clone();
 	let claim = claim.as_str().unwrap();
@@ -348,6 +350,10 @@ async fn server_requests_through_tcp() {
 					let ended = server.call(path, Some(&poll)).await;
 					assert_eq!(ended["status"], "stopped", "{operation}");
 				}
+			}
+			"script_test" => {
+				let frame = scripts::frame(1).into();
+				*cluster.example.lock().unwrap() = cluster::Example::Exit(0, frame);
 			}
 			"layer_prune" => cluster.bind(claim),
 			"layer_release" => mounted = cluster.claim(claim),
@@ -405,6 +411,17 @@ async fn server_requests_through_tcp() {
 			want["status"] = json!("completed");
 			want["writer_frozen"] = json!(true);
 			want["termination_confirmed"] = json!(true);
+		}
+		if scenario == "script_run" {
+			// The corpus shows a script that has ended. This one runs until it is stopped.
+			assert_eq!(want["status"], "completed");
+			want = json!({"operation_id": want["operation_id"], "status": "running", "ok": false});
+		}
+		if scenario == "script_stop" {
+			want["image_digest"] = json!(cluster::TASK_IMAGE);
+		}
+		if scenario == "script_test" {
+			want["image_digest"] = json!(cluster::RUNNER_IMAGE);
 		}
 		// Current responses can add observations absent from the Python fixtures.
 		if let Some(fields) = want.as_object() {
