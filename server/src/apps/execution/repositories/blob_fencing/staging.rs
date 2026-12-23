@@ -70,6 +70,8 @@ pub(crate) enum Purpose {
 	/// A file that a Drive publication stages (`capability_objects::drive_staging`).
 	/// Its lease is the one of the Drive job.
 	DriveJob,
+	/// The compressed events of a closed Context Journal (ADR 0243).
+	JournalArchive,
 }
 
 impl Purpose {
@@ -81,6 +83,7 @@ impl Purpose {
 			Self::StintRebase => "stint_rebase",
 			Self::SpaceBase => "space_base",
 			Self::DriveJob => "drive_job",
+			Self::JournalArchive => "journal_archive",
 		}
 	}
 

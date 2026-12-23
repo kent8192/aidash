@@ -1031,6 +1031,59 @@ async fn an_edit_outlives_the_source_of_a_title_that_was_copied_next_to_it(
 	assert_eq!(sources(&mut tx, &rebuilt).await.unwrap(), [edited].into());
 }
 
+/// An erased Run takes what was learned from it along. A message that the Run
+/// wrote is no copy of its journal.
+#[rstest]
+#[tokio::test]
+async fn the_erasure_of_a_run_withdraws_what_was_learned_from_it(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let (pool, tenant) = setup(&db).await;
+	let (run, other) = (Uuid::new_v4(), Uuid::new_v4());
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	let mut kept = Vec::new();
+	for (origin, kind) in [(run, None), (other, None), (run, Some("message"))] {
+		let id = source(&mut tx).await.unwrap().source_id;
+		let mut row = Source::objects()
+			.filter(Source::field_id().eq(id))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()
+			.pop()
+			.unwrap();
+		if let Some(kind) = kind {
+			row.source_kind = kind.into();
+		}
+		row.metadata = json!({"origin":{"origin_run_id":origin}}).into();
+		Source::objects()
+			.save_with_executor(&mut *tx, &row)
+			.await
+			.unwrap();
+		kept.push(id);
+	}
+	for _ in 0..2 {
+		super::fences::erase_run(&mut tx, TENANT, run)
+			.await
+			.unwrap();
+	}
+	let mut revoked = Vec::new();
+	for id in kept {
+		let row = Source::objects()
+			.filter(Source::field_id().eq(id))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()
+			.pop()
+			.unwrap();
+		revoked.push((
+			row.status == "revoked" && row.do_not_relearn,
+			row.fence_epoch,
+		));
+	}
+	assert_eq!(revoked, [(true, 1), (false, 0), (false, 0)]);
+}
+
 /// One lookup checks hundreds of sources, and many lookups run at once.
 #[rstest]
 #[tokio::test]
@@ -2713,4 +2766,35 @@ async fn phase2_dispatch_overlaps_topic_transactions(
 		);
 	}
 	read.commit().await.unwrap();
+}
+
+/// ADR 0242: the switch for direct edits does not stop Dreaming.
+#[rstest]
+#[tokio::test]
+async fn dreaming_continues_while_memory_edit_is_disabled(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let (pool, tenant) = setup(&db).await;
+	sqlx::query("INSERT INTO tenant_execution_settings(tenant,lease_recovery_limit,revision,updated_at,updated_by,disabled_preinstalled_tools) VALUES('acme',5,1,now(),'alice','[\"aidash.memory_edit\"]')")
+		.execute(pool.fixture_driver())
+		.await
+		.unwrap();
+	let target = job(
+		MemoryScope::Personal(PersonalOwner::Subject("alice".into())),
+		"dream.md",
+	);
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	let learned = source(&mut tx).await.unwrap();
+	episode(&mut tx, &target, [learned].into(), "still learned")
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	sweep(&pool).await.unwrap();
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	assert!(
+		active(&mut tx, &target)
+			.await
+			.unwrap()
+			.body
+			.contains("still learned")
+	);
 }

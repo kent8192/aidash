@@ -1196,3 +1196,107 @@ async fn failed_item_notification_is_recoverable_without_readmitting_the_task(
 		fresh.commit().await.unwrap();
 	}
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn an_erased_item_leaves_no_text_in_its_stream(#[future(awt)] database: DatabaseFixture) {
+	use aidash_domain::topology::journal::{ErasedItem, Outcome};
+	const RESULT: &str = "the private result of the first page";
+	database.tenant("acme").await;
+	let store = crate::store::Store::from_pool(
+		database.connection.clone().into_postgres().unwrap(),
+		aidash_domain::nodes::DeploymentId::parse("aidash://journal").unwrap(),
+	)
+	.await
+	.unwrap();
+	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+	let pool = database.pool().await;
+	let card = store
+		.create_thread(&scope, "alice", "Erased item")
+		.await
+		.unwrap();
+	let stream = Stream {
+		tenant: "acme".into(),
+		node: card.node.to_string(),
+		card: card.id,
+		subnode: card.id,
+	};
+	let task = Uuid::new_v4();
+	for (key, change) in [
+		("apply", queue_topology()),
+		(
+			"enqueue",
+			Change::Enqueued {
+				queue: "items".into(),
+				waiter: None,
+				wave: Some("pages".into()),
+				items: vec![
+					serde_json::from_value(json!({"item_id":"p1","instruction":"Read"})).unwrap(),
+				],
+			},
+		),
+		(
+			"dispatch",
+			Change::ItemDispatched {
+				queue: "items".into(),
+				item: "p1".into(),
+				task,
+				budget_refused: false,
+				thread: None,
+			},
+		),
+		(
+			"settle",
+			Change::Settled {
+				queue: "items".into(),
+				item: "p1".into(),
+				task,
+				outcome: Outcome::Failed(RESULT.into()),
+			},
+		),
+		(
+			"next",
+			Change::Enqueued {
+				queue: "items".into(),
+				waiter: None,
+				wave: Some("summary".into()),
+				items: vec![
+					serde_json::from_value(
+						json!({"item_id":"s1","instruction":format!("Summarize: {RESULT}")}),
+					)
+					.unwrap(),
+				],
+			},
+		),
+	] {
+		let (Append::Written(event, _, _), _) =
+			submit(&pool, &scope, &stream, key, &change).await.unwrap()
+		else {
+			panic!("missing {key}");
+		};
+		assert!(!matches!(event.change, Change::Refused(_)), "{event:?}");
+	}
+
+	let mut tx = pool.begin(&scope).await.unwrap();
+	stream
+		.rewrite(&mut *tx, |events| {
+			let mut erased = ErasedItem::new("items".into(), "p1".into(), [], []);
+			for event in events.iter() {
+				erased.learn(&event.change);
+			}
+			for event in events {
+				event.change.erase(&erased);
+			}
+		})
+		.await
+		.unwrap();
+	compare_projections(&mut *tx, &stream).await;
+	let events = stream.decode(stream.rows(&mut *tx).await.unwrap()).unwrap();
+	assert_eq!(events.len(), 5);
+	let state = journal::fold(&events).unwrap();
+	assert!(!json!(events).to_string().contains(RESULT));
+	let items = &state.queues["items"].state.items;
+	assert_eq!(json!(items["p1"].status), "failed");
+	assert_eq!(items["s1"].instruction, "Summarize: [erased]");
+	tx.commit().await.unwrap();
+}

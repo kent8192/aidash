@@ -1252,7 +1252,7 @@ PROTOCOLS = {
         "record_sources": {"commit_read_membership"},
         "record_registry_reads": {"commit_read_membership"},
     },
-    "execution/repositories/context_journal.rs": {"export": {"commit_read_membership"}},
+    "execution/repositories/context_journal.rs": {"read_journal": {"commit_read_membership"}},
     "identity/services/peer/reads.rs": {"track_discovery": {"commit_read_membership"}},
     "identity/models/tenant_administration.rs": {"record_denial": {"begin_audit"}},
     "identity/services/identity.rs": {"lock_on_copy": {"begin_in_cell", "in_other_cell"}},
