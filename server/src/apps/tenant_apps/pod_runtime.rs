@@ -8,13 +8,15 @@ use super::{
 use crate::{Error, Result, apps::registry::repositories::script_tools, store::Store};
 use aidash_application::{
 	OutsideTx,
-	ports::app_pods::{
-		AppPodKey, AppPodState, AppPodSummary, AppPods, AppToolReply, CallAppTool, EnsureAppPod,
-		StopAppPods, TOOL_SECONDS,
+	ports::{
+		app_pods::{
+			AppPodKey, AppPodState, AppPodSummary, AppPods, AppToolReply, CallAppTool,
+			EnsureAppPod, StopAppPods, TOOL_SECONDS,
+		},
+		capabilities::execution_pod::EgressCredential,
 	},
 	tenancy::TenancyScope,
 };
-use aidash_runner_protocol::EgressCredential;
 use aidash_runtime::app_pods::LocalAppPods;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
