@@ -2,7 +2,7 @@
 //! preview domain, exchanges a one-time ticket for a host-only cookie, adds the
 //! confinement headers every Preview response carries, and proxies a Live
 //! preview's HTTP and WebSocket traffic to its Pod (ADR 0069, ADR 0070).
-use aidash_application::preview::{Authority, MAX_PAGE_BYTES, Proxy};
+use aidash_application::preview::{AppUpstream, Authority, MAX_PAGE_BYTES, Proxy};
 use aidash_domain::preview::{COOKIE, TICKET_PATH, content_security_policy};
 use bytes::Bytes;
 use futures_util::TryStreamExt;
@@ -181,7 +181,9 @@ fn admit(slots: &Slots, connection: &Connection, host: &str) -> Result<(), Refus
 fn error_response(error: aidash_application::Error) -> Response<Body> {
 	use aidash_application::Error;
 	match error {
-		Error::Forbidden | Error::Unauthorized => plain(StatusCode::FORBIDDEN, "preview forbidden"),
+		Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized => {
+			plain(StatusCode::FORBIDDEN, "preview forbidden")
+		}
 		Error::NotFound(_) => plain(StatusCode::NOT_FOUND, "preview unavailable"),
 		Error::Conflict(message) if message == "FILE_VERSION_TOO_LARGE" => {
 			plain(StatusCode::PAYLOAD_TOO_LARGE, "file version too large")
@@ -476,14 +478,15 @@ async fn live_websocket(
 				let transfer = tokio::io::copy_bidirectional(&mut client, &mut stream);
 				tokio::pin!(transfer);
 				loop {
-					tokio::select! {
-						_ = &mut transfer => return,
-						_ = tokio::time::sleep(Duration::from_secs(60)) => {
-							let seen = activity.swap(false, Ordering::Relaxed);
-							if !matches!(authority.live(&host, &cookie, seen).await, Ok(Some(_))) {
-								return;
-							}
-						}
+					if tokio::time::timeout(Duration::from_secs(60), &mut transfer)
+						.await
+						.is_ok()
+					{
+						return;
+					}
+					let seen = activity.swap(false, Ordering::Relaxed);
+					if !matches!(authority.live(&host, &cookie, seen).await, Ok(Some(_))) {
+						return;
 					}
 				}
 			});
@@ -633,27 +636,48 @@ async fn respond(
 			if app::is_write_method(&method) && !app::is_same_origin_fetch(request.headers()) {
 				return plain(StatusCode::FORBIDDEN, "preview forbidden");
 			}
-			match authority.app(&host, cookie, method.as_str(), &path).await {
+			let found = app::resolve(
+				authority.as_ref(),
+				&host,
+				cookie,
+				&method,
+				&path,
+				request.headers(),
+			)
+			.await;
+			match found {
 				Ok(Some(mut target)) => {
-					if let Some(asset) = target.static_asset.take() {
-						if method != hyper::Method::GET && method != hyper::Method::HEAD {
-							return plain(StatusCode::METHOD_NOT_ALLOWED, "preview forbidden");
+					match std::mem::replace(&mut target.upstream, AppUpstream::Starting) {
+						AppUpstream::Static(asset) => {
+							if method != hyper::Method::GET && method != hyper::Method::HEAD {
+								return plain(StatusCode::METHOD_NOT_ALLOWED, "preview forbidden");
+							}
+							if let Err(refusal) = admit(slots, connection, &host) {
+								return refused(refusal);
+							}
+							app::serve_static_asset(
+								authority.as_ref(),
+								asset,
+								&method,
+								request.headers(),
+							)
+							.await
 						}
-						if let Err(refusal) = admit(slots, connection, &host) {
-							return refused(refusal);
+						AppUpstream::Pod {
+							address,
+							viewer_token,
+						} => {
+							if let Err(refusal) = admit(slots, connection, &host) {
+								return refused(refusal);
+							}
+							app::app_http(&client, &target, (&address, &viewer_token), request)
+								.await
 						}
-						return app::serve_static_asset(
-							authority.as_ref(),
-							asset,
-							&method,
-							request.headers(),
-						)
-						.await;
+						// `resolve` waited for one of the two above.
+						AppUpstream::Starting | AppUpstream::NoRoom | AppUpstream::Failed => {
+							app::waiting(app::Waiting::Starting, &method, request.headers())
+						}
 					}
-					if let Err(refusal) = admit(slots, connection, &host) {
-						return refused(refusal);
-					}
-					app::app_http(&client, &target, request).await
 				}
 				Ok(None) => {
 					file_view(authority.as_ref(), &host, cookie, &method, &path, || {
@@ -661,7 +685,7 @@ async fn respond(
 					})
 					.await
 				}
-				Err(error) => error_response(error),
+				Err(response) => response,
 			}
 		}
 		Err(error) => error_response(error),
@@ -722,6 +746,7 @@ async fn serve_with_slots(
 			connections.abort_all();
 			return Ok(());
 		}
+		// allow-same-task-mux: pure preview HTTP gateway accept loop racing shutdown watch and JoinSet connection completions; no DB tx, provider, or Runner work
 		tokio::select! {
 			_ = stopping.changed() => {},
 			Some(_) = connections.join_next(), if !connections.is_empty() => {},
@@ -827,15 +852,15 @@ async fn dispatch_with_headers(
 			if app::is_write_method(method) && !app::is_same_origin_fetch(headers) {
 				return plain(StatusCode::FORBIDDEN, "preview forbidden");
 			}
-			match authority.app(host, cookie, method.as_str(), path).await {
+			match app::resolve(authority, host, cookie, method, path, headers).await {
 				Ok(Some(target)) => {
-					if let Some(asset) = target.static_asset {
+					if let AppUpstream::Static(asset) = target.upstream {
 						return app::serve_static_asset(authority, asset, method, headers).await;
 					}
 					plain(StatusCode::INTERNAL_SERVER_ERROR, "app proxy under test")
 				}
 				Ok(None) => file_view(authority, host, cookie, method, path, || Ok(())).await,
-				Err(error) => error_response(error),
+				Err(response) => response,
 			}
 		}
 		Err(error) => error_response(error),

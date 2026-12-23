@@ -12,6 +12,9 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 DEFAULT_API_URL = "http://api.aidash.internal/"
 DEFAULT_TIMEOUT_SECONDS = 60.0
+# A Script tool or an Agent answers within 600 s. The client waits longer, so the
+# server's own answer arrives before the connection is given up.
+WAIT_TIMEOUT_SECONDS = 660.0
 _STREAM_CHUNK_BYTES = 64 * 1024
 
 
@@ -131,22 +134,19 @@ class AppClient:
         self,
         *,
         extra: Mapping[str, str] | None = None,
-        idempotency_key: str | None = None,
     ) -> dict[str, str]:
         headers: dict[str, str] = {}
         token = self.token
         if token:
             headers["Authorization"] = f"Bearer {token}"
-        if idempotency_key:
-            headers["Idempotency-Key"] = idempotency_key
         if extra:
             headers.update(extra)
         return headers
 
-    def _open(self, request: Request) -> Any:
+    def _open(self, request: Request, *, timeout: float | None = None) -> Any:
         opener = build_opener(_build_proxy_handler(self._proxy_url))
         try:
-            return opener.open(request, timeout=self._timeout)
+            return opener.open(request, timeout=max(self._timeout, timeout or 0.0))
         except HTTPError as err:
             raw_body = err.read().decode("utf-8", errors="replace")
             message = f"HTTP {err.code} from {request.full_url}"
@@ -173,6 +173,11 @@ class AppClient:
                 details=details,
                 status=err.code,
             ) from err
+        except TimeoutError as err:
+            raise AidashError(
+                f"no answer from {request.full_url} in time",
+                code="NETWORK_ERROR",
+            ) from err
         except URLError as err:
             raise AidashError(
                 f"network error calling {request.full_url}: {err.reason}",
@@ -184,9 +189,12 @@ class AppClient:
         query: str,
         variables: Mapping[str, Any] | None = None,
         *,
-        idempotency_key: str | None = None,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
-        """Execute a GraphQL query or mutation against `POST /api/app`."""
+        """Execute a GraphQL query or mutation against `POST /api/app`.
+
+        `timeout` raises the client's own limit for a call the server holds open.
+        """
         payload: dict[str, Any] = {"query": query}
         if variables is not None:
             payload["variables"] = {k: v for k, v in variables.items() if v is not None}
@@ -197,10 +205,9 @@ class AppClient:
             method="POST",
             headers=self._headers(
                 extra={"Content-Type": "application/json", "Accept": "application/json"},
-                idempotency_key=idempotency_key,
             ),
         )
-        with self._open(request) as response:
+        with self._open(request, timeout=timeout) as response:
             raw = response.read().decode("utf-8")
             status = getattr(response, "status", 200)
         try:

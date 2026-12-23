@@ -112,7 +112,7 @@ impl ScriptDependency {
 }
 
 /// One deterministic example test verified before a Script tool version registers (#1657 d1, d24).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ScriptExampleTest {
 	pub name: String,
@@ -181,12 +181,61 @@ pub struct ScriptToolConfig {
 }
 
 impl ScriptToolConfig {
+	/// The Script tool a registered `tool` definition describes. `None` for a
+	/// tool with another transport.
+	pub fn from_tool(config: &Value) -> Result<Option<Self>> {
+		let descriptor: super::providers::ToolDescriptor =
+			serde_json::from_value(config.clone())
+				.map_err(|error| Error::Invalid(error.to_string()))?;
+		let Some(super::ToolConfig::Script {
+			language,
+			source,
+			dependencies,
+			declared_effects,
+			replay,
+			input_schema,
+			output_schema,
+			examples,
+			bundled_app,
+			image,
+		}) = descriptor.transport
+		else {
+			return Ok(None);
+		};
+		Ok(Some(Self {
+			language,
+			source,
+			dependencies,
+			declared_effects,
+			replay,
+			input_schema,
+			output_schema,
+			examples,
+			bundled_app,
+			image,
+		}))
+	}
+
+	/// Whether a built-in app bundles it. Only a release registers one: the
+	/// Registry refuses `bundled_app` from an owner, and a Marketplace app
+	/// cannot carry the reserved prefix.
+	pub fn of_builtin_app(&self) -> bool {
+		self.bundled_app
+			.as_ref()
+			.is_some_and(|app| app.id.starts_with(crate::apps::BUILTIN_APP_PREFIX))
+	}
+
+	pub fn effects(&self) -> Result<DeclaredEffects> {
+		parse_declared_effects(&self.declared_effects)
+	}
+
 	pub fn validate(&self) -> Result<DeclaredEffects> {
 		validate_script_config(
 			self.language,
 			&self.source,
 			&self.dependencies,
 			&self.declared_effects,
+			self.replay,
 			&self.input_schema,
 			&self.output_schema,
 			&self.examples,
@@ -235,6 +284,30 @@ pub fn validate_bundled_effects(effects: &DeclaredEffects) -> Result<()> {
 	Ok(())
 }
 
+/// Refuse `read_only` beside an effect that changes something. A read-only tool
+/// is replayed without asking and needs no approval of its calls (ADR 0106), so
+/// the declaration must not hide a write.
+pub fn validate_replay(replay: ScriptReplay, effects: &DeclaredEffects) -> Result<()> {
+	if !replay.is_read_only() {
+		return Ok(());
+	}
+	let writes = effects.iter().find(|effect| match effect {
+		DeclaredEffect::RecordsWrite | DeclaredEffect::Notify | DeclaredEffect::Agent(_) => true,
+		// A model call changes nothing, and what a service does is the
+		// author's own claim, as for HTTP and MCP tools.
+		DeclaredEffect::RecordsRead
+		| DeclaredEffect::Aidash(_)
+		| DeclaredEffect::ExternalService(_)
+		| DeclaredEffect::Model(_) => false,
+	});
+	match writes {
+		Some(effect) => Err(Error::Invalid(format!(
+			"a read_only Script tool cannot declare {effect}; declare replay idempotent or unsafe"
+		))),
+		None => Ok(()),
+	}
+}
+
 /// Validate a Script tool transport definition without executing its code (#1657).
 #[allow(clippy::too_many_arguments)]
 pub fn validate_script_config(
@@ -242,6 +315,7 @@ pub fn validate_script_config(
 	source: &str,
 	dependencies: &[ScriptDependency],
 	declared_effects: &[String],
+	replay: ScriptReplay,
 	input_schema: &Value,
 	output_schema: &Value,
 	examples: &[ScriptExampleTest],
@@ -271,6 +345,7 @@ pub fn validate_script_config(
 	if bundled_app.is_some() {
 		validate_bundled_effects(&effects)?;
 	}
+	validate_replay(replay, &effects)?;
 	if !input_schema.is_object() {
 		return Err(Error::Invalid(
 			"script tool input_schema must be a JSON object".into(),

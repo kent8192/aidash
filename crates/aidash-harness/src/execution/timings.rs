@@ -3,12 +3,16 @@
 //! Different phases can overlap (e.g. a Read Recheck during a Tool Call).
 use aidash_application::Result;
 use aidash_domain::RunPhase;
-use std::{cell::RefCell, future::Future, sync::Arc, time::Duration};
+use std::{
+	future::Future,
+	sync::{Arc, Mutex, MutexGuard, PoisonError},
+	time::Duration,
+};
 use tokio::time::Instant;
 
 tokio::task_local! {
 	static LEASE: Duration;
-	static CURRENT: RefCell<Step>;
+	static CURRENT: Arc<Mutex<Step>>;
 }
 
 /// Carry the time to acquire a committed lease across the adapter that starts
@@ -25,9 +29,14 @@ struct Timer {
 	calls: u64,
 }
 
+impl Timer {
+	fn elapsed(&self) -> Duration {
+		self.elapsed + self.started.map_or(Duration::ZERO, |at| at.elapsed())
+	}
+}
+
 #[derive(Default)]
 struct Step {
-	identity: Arc<()>,
 	context: Timer,
 	reads: Timer,
 	model: Timer,
@@ -35,47 +44,44 @@ struct Step {
 	outcome: Option<&'static str>,
 }
 
-pub(crate) fn outcome(reason: &'static str) {
-	let _ = CURRENT.try_with(|slot| slot.borrow_mut().outcome = Some(reason));
+fn lock(step: &Mutex<Step>) -> MutexGuard<'_, Step> {
+	step.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+pub(crate) fn outcome(reason: &'static str) {
+	let _ = CURRENT.try_with(|step| lock(step).outcome = Some(reason));
+}
+
+/// Holds the step it entered, so a cancelled future that is dropped outside
+/// the scope that polled it never decrements another step's timer.
 struct Timing {
-	owner: Option<Arc<()>>,
+	owner: Option<Arc<Mutex<Step>>>,
 	field: fn(&mut Step) -> &mut Timer,
 }
 
 fn enter(field: fn(&mut Step) -> &mut Timer) -> Timing {
-	let owner = CURRENT
-		.try_with(|slot| {
-			let mut step = slot.borrow_mut();
-			let timer = field(&mut step);
-			timer.calls += 1;
-			timer.active += 1;
-			timer.started.get_or_insert_with(Instant::now);
-			step.identity.clone()
-		})
-		.ok();
+	let owner = CURRENT.try_with(Arc::clone).ok();
+	if let Some(owner) = &owner {
+		let mut step = lock(owner);
+		let timer = field(&mut step);
+		timer.calls += 1;
+		timer.active += 1;
+		timer.started.get_or_insert_with(Instant::now);
+	}
 	Timing { owner, field }
 }
 
 impl Drop for Timing {
 	fn drop(&mut self) {
-		// A cancelled future can be dropped outside the scope that polled
-		// it. Never decrement another step's timer, even in a nested scope.
 		let Some(owner) = &self.owner else { return };
-		let _ = CURRENT.try_with(|slot| {
-			let mut step = slot.borrow_mut();
-			if !Arc::ptr_eq(owner, &step.identity) {
-				return;
-			}
-			let timer = (self.field)(&mut step);
-			timer.active -= 1;
-			if timer.active == 0
-				&& let Some(started) = timer.started.take()
-			{
-				timer.elapsed += started.elapsed();
-			}
-		});
+		let mut step = lock(owner);
+		let timer = (self.field)(&mut step);
+		timer.active -= 1;
+		if timer.active == 0
+			&& let Some(started) = timer.started.take()
+		{
+			timer.elapsed += started.elapsed();
+		}
 	}
 }
 
@@ -119,16 +125,35 @@ impl Step {
 	}
 }
 
+/// The step the current task works for, to hand to its child tasks (ADR 0234).
+/// Parent and children time into the same step, so overlapping calls count
+/// once and a child that is aborted keeps what it measured.
+pub(crate) struct Share(Option<Arc<Mutex<Step>>>);
+
+pub(crate) fn share() -> Share {
+	Share(CURRENT.try_with(Arc::clone).ok())
+}
+
+impl Share {
+	pub(crate) async fn during<T>(self, work: impl Future<Output = T>) -> T {
+		match self.0 {
+			Some(step) => CURRENT.scope(step, work).await,
+			None => work.await,
+		}
+	}
+}
+
 pub(super) async fn record(
 	phase: RunPhase,
 	step: i32,
 	work: impl Future<Output = Result<()>>,
 ) -> Result<()> {
+	let shared = Arc::<Mutex<Step>>::default();
 	CURRENT
-		.scope(RefCell::default(), async {
+		.scope(shared.clone(), async {
 			let started = Instant::now();
 			let result = work.await;
-			let mut times = CURRENT.with(RefCell::take);
+			let mut times = lock(&shared);
 			if result.is_err() {
 				times.outcome = Some("error");
 			}
@@ -138,10 +163,10 @@ pub(super) async fn record(
 				outcome = times.outcome.unwrap_or("completed"),
 				lease_ms = LEASE.try_with(|time| time.as_millis() as u64).ok(),
 				step_ms = started.elapsed().as_millis() as u64,
-				context_build_ms = times.context.elapsed.as_millis() as u64,
-				read_recheck_ms = times.reads.elapsed.as_millis() as u64,
-				model_call_ms = times.model.elapsed.as_millis() as u64,
-				tool_call_ms = times.tool.elapsed.as_millis() as u64,
+				context_build_ms = times.context.elapsed().as_millis() as u64,
+				read_recheck_ms = times.reads.elapsed().as_millis() as u64,
+				model_call_ms = times.model.elapsed().as_millis() as u64,
+				tool_call_ms = times.tool.elapsed().as_millis() as u64,
 				model_calls = times.model.calls,
 				tool_calls = times.tool.calls,
 				no_model_reason = times.without_model(phase),

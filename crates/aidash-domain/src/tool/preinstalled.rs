@@ -113,6 +113,14 @@ impl ToolContract {
 	/// Binding snapshots pin the full Web request capability. Approval and
 	/// replay use the effect of the exact method in the call.
 	pub fn for_call(mut self, arguments: &Value) -> Self {
+		let memory_edit = match &self.identity {
+			ToolIdentity::Builtin(name) => name == "builtin:memory_amend",
+			ToolIdentity::Descriptor(r) => r.id == "aidash.memory_amend",
+			_ => false,
+		};
+		if memory_edit && arguments["operation"] == "propose_verification" {
+			self.behavior.continuation = super::Continuation::Human;
+		}
 		if self.is_web_request() {
 			self.behavior.effect = web_request_effect(arguments["method"].as_str().unwrap_or(""));
 			self.behavior.tool_call_approval = self.behavior.effect != ToolEffect::ReadOnly;
@@ -220,7 +228,7 @@ mod tests {
 				conductor::permits_tool(conductor::ID, conductor::VERSION, &descriptor, &contract),
 				lookup
 			);
-			assert_eq!(batchable(&contract.behavior), lookup);
+			assert!(batchable(&contract.behavior));
 			if lookup {
 				let mut narrow = Narrowing::default();
 				conductor::restrict_memory(conductor::ID, operation, &mut narrow).unwrap();

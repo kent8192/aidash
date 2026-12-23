@@ -79,6 +79,7 @@ fn script_config_validation_enforces_language_schemas_effects_and_examples() {
 		"console.log('{}')",
 		&[],
 		&["records:read".into(), "model:classifier".into()],
+		ScriptReplay::Idempotent,
 		&schema,
 		&schema,
 		std::slice::from_ref(&example),
@@ -94,6 +95,7 @@ fn script_config_validation_enforces_language_schemas_effects_and_examples() {
 			"cat",
 			&[],
 			&[],
+			ScriptReplay::Idempotent,
 			&schema,
 			&schema,
 			std::slice::from_ref(&example),
@@ -107,6 +109,7 @@ fn script_config_validation_enforces_language_schemas_effects_and_examples() {
 			"   ",
 			&[],
 			&[],
+			ScriptReplay::Idempotent,
 			&schema,
 			&schema,
 			std::slice::from_ref(&example),
@@ -120,6 +123,7 @@ fn script_config_validation_enforces_language_schemas_effects_and_examples() {
 			"print('{}')",
 			&[],
 			&[],
+			ScriptReplay::Idempotent,
 			&schema,
 			&schema,
 			&[],
@@ -133,6 +137,7 @@ fn script_config_validation_enforces_language_schemas_effects_and_examples() {
 			"print('{}')",
 			&[],
 			&[],
+			ScriptReplay::Idempotent,
 			&json!("not-an-object"),
 			&schema,
 			std::slice::from_ref(&example),
@@ -146,6 +151,7 @@ fn script_config_validation_enforces_language_schemas_effects_and_examples() {
 			"print('{}')",
 			&[],
 			&["external:stripe".into()],
+			ScriptReplay::Idempotent,
 			&schema,
 			&schema,
 			std::slice::from_ref(&example),
@@ -159,6 +165,7 @@ fn script_config_validation_enforces_language_schemas_effects_and_examples() {
 			"print('{}')",
 			&[],
 			&["records:read".into(), "records:read".into()],
+			ScriptReplay::Idempotent,
 			&schema,
 			&schema,
 			std::slice::from_ref(&example),
@@ -166,4 +173,25 @@ fn script_config_validation_enforces_language_schemas_effects_and_examples() {
 		)
 		.is_err()
 	);
+}
+
+#[rstest]
+#[case("records:write", false)]
+#[case("notify", false)]
+#[case("agent:triage", false)]
+#[case("records:read", true)]
+#[case("aidash:tasks", true)]
+#[case("model:classifier", true)]
+#[case("external:stripe", true)]
+fn read_only_cannot_hide_an_effect_that_changes_something(
+	#[case] effect: &str,
+	#[case] accepted: bool,
+) {
+	let effects = parse_declared_effects(&[effect.to_owned()]).unwrap();
+	assert_eq!(
+		validate_replay(ScriptReplay::ReadOnly, &effects).is_ok(),
+		accepted
+	);
+	validate_replay(ScriptReplay::Idempotent, &effects).unwrap();
+	validate_replay(ScriptReplay::Unsafe, &effects).unwrap();
 }

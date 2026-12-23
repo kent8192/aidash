@@ -26,6 +26,9 @@ class AppImageTests(unittest.TestCase):
         (backend / "http.rs").write_text('const SETTING: &str = "AIDASH_AUTH_TRUSTED_PROXY_IPS";\n')
         (self.source / "enterprise").mkdir()
         (self.source / "enterprise/Cargo.toml").write_text("[workspace]\n")
+        self.shared_crate = self.source / images.SANDBOX_SHARED_CRATE
+        self.shared_crate.parent.mkdir(parents=True)
+        self.shared_crate.write_text("[package]\n")
         self.sha = "a" * 40
         self.docker = Mock()
 
@@ -124,6 +127,19 @@ class AppImageTests(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "admission probe"):
                     self.build("sandbox")
                 self.docker.assert_not_called()
+
+    def test_sandbox_source_with_the_older_workspace_layout_is_rejected_before_build(self):
+        # The guard names a crate that the trusted Dockerfile really copies.
+        self.assertIn(f"COPY {Path(images.SANDBOX_SHARED_CRATE).parent}/ ",
+                      (images.ROOT / "runner/Dockerfile").read_text())
+        (self.source / "runner").mkdir()
+        (self.source / "runner/probe.py").write_text('PROTOCOL = "aidash-admission-probe/2"\n')
+        self.shared_crate.unlink()
+        with self.assertRaisesRegex(SystemExit, "predates the Runner workspace layout"):
+            self.build("sandbox")
+        self.docker.assert_not_called()
+        # Other kinds do not build that crate.
+        self.build("app")
 
     def test_caddy_is_copied_from_its_reviewed_digest(self):
         docker = self.build("caddy")

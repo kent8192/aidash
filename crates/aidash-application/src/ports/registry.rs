@@ -119,6 +119,12 @@ pub trait DefinitionWriter: DefinitionLookup {
 	/// build's (ADR 0202). Only startup seeding calls this. A writer that
 	/// serves Tenant registration keeps the default, which refuses: Tenant
 	/// entries stay immutable per version.
+	/// Called before `seed` locks `Registry` rows in ascending key order so a
+	/// carrying writer can take earlier locks (such as Node inventory) and
+	/// return any carry-source `(id, version)` keys to include in that sort.
+	async fn prepare_seed(&mut self, _entries: &[Entry]) -> Result<Vec<(String, String)>> {
+		Ok(Vec::new())
+	}
 	async fn replace_system_definition(&mut self, _entry: &Entry) -> Result<()> {
 		Err(crate::Error::Conflict(
 			"published versions are immutable; choose a new version".into(),
@@ -206,6 +212,29 @@ pub trait SkillSource: Send + Sync {
 		&self,
 		request: aidash_domain::registry::skill_import::ImportRequest,
 	) -> crate::Result<aidash_domain::registry::skill_import::ImportResult>;
+}
+
+/// One dependency file of a Script tool, checked against its pin and read but
+/// not extracted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptPackage {
+	pub filename: String,
+	pub bytes: Vec<u8>,
+	/// Every path inside the archive.
+	pub entries: Vec<String>,
+	/// A file in it is native code by its first bytes.
+	pub native: bool,
+}
+
+/// Fetches the exact file a Script tool dependency pins (#1657 d5).
+#[async_trait]
+pub trait ScriptPackages: Send + Sync {
+	/// Refuses a file that is larger than `limit` or does not match its pin.
+	async fn fetch(
+		&self,
+		dependency: &aidash_domain::tool::script::ScriptDependency,
+		limit: usize,
+	) -> Result<ScriptPackage>;
 }
 
 /// Names the Agent Plugin to import from a public GitHub URL.

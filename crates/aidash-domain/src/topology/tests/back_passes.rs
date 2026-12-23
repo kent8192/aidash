@@ -152,6 +152,7 @@ fn an_exit_point_returns_work_when_its_only_pass_is_back() {
 			[team::Notice {
 				recipient: None,
 				messages: vec!["done".into()],
+				pieces: Vec::new(),
 			}]
 		);
 		assert!(result.destinations.is_empty());
@@ -188,6 +189,7 @@ fn breaking_at_an_exit_point_returns_an_ask_on_its_original_thread() {
 		[team::Notice {
 			recipient: Some("asker".into()),
 			messages: vec!["checked".into()],
+			pieces: Vec::new(),
 		}]
 	);
 	assert_eq!(
@@ -406,7 +408,8 @@ fn fixed_ring_keeps_only_the_exit_fork_after_the_last_lap() {
 		work.answer(&doc, "c", "final result").unwrap(),
 		[team::Notice {
 			recipient: None,
-			messages: vec!["first result".into(), "final result".into()]
+			messages: vec!["first result".into(), "final result".into()],
+			pieces: Vec::new(),
 		}]
 	);
 }

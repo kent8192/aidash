@@ -359,20 +359,28 @@ function htmlResponse(
 
 function statusForErrorCode(code: string): number {
   switch (code) {
-    case "VERSION_CONFLICT":
-      return 409;
-    case "FORBIDDEN":
-      return 403;
-    case "NOT_FOUND":
-      return 404;
     case "UNAUTHORIZED":
       return 401;
+    case "FORBIDDEN":
+      return 403;
+    case "REFUSED":
+    case "BUDGET_EXHAUSTED":
+      return 402;
+    case "NOT_FOUND":
+      return 404;
+    case "CONFLICT":
+    case "VERSION_CONFLICT":
+      return 409;
     case "INVALID":
+    case "UNPROCESSABLE":
     case "RULE_VIOLATION":
     case "DUPLICATE_KEY":
     case "BROKEN_REFERENCE":
     case "QUOTA_EXCEEDED":
       return 422;
+    case "UNAVAILABLE":
+      return 503;
+    case "INTERNAL":
     default:
       return 502;
   }

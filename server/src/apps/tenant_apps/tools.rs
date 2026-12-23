@@ -12,9 +12,10 @@ use super::{
 };
 use crate::{
 	apps::identity::services::{access::Access, configurator::Caller},
+	database::provider_io,
 	federation::Federation,
 };
-use aidash_application::apps::validate_package_bundle;
+use aidash_application::OutsideTx;
 use aidash_domain::{
 	apps::{AppManifest, AppSource, PlacementScopeKind},
 	identity::tenant_administration::{COLLECTION, MARKETPLACE_INSTALL, NODE_READ},
@@ -168,26 +169,37 @@ pub(crate) async fn execute(
 	let caller = Caller::from_run(f, run).await?;
 	let identity = caller.actor();
 	let crate::authorization::identity::Actor::Subject(subject_identity) = identity else {
-		return Err(aidash_application::Error::Forbidden);
+		return Err(aidash_application::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		));
 	};
 	caller
-		.during(async {
-			match name {
-				"app_find" => handle_app_find(f, &subject_identity, builtins, input).await,
-				"app_request" => handle_app_request(f, &subject_identity, builtins, input).await,
-				"app_place" => handle_app_place(f, &subject_identity, builtins, input).await,
-				"app_scaffold" => handle_app_scaffold(f, &subject_identity, builtins, input).await,
+		.during(provider_io::run_owner(provider_io::run_root(
+			async |outside| match name {
+				"app_find" => handle_app_find(outside, f, &subject_identity, builtins, input).await,
+				"app_request" => {
+					handle_app_request(outside, f, &subject_identity, builtins, input).await
+				}
+				"app_place" => {
+					handle_app_place(outside, f, &subject_identity, builtins, input).await
+				}
+				"app_scaffold" => {
+					handle_app_scaffold(outside, f, &subject_identity, builtins, input).await
+				}
 				"app_validate" => handle_app_validate(input),
-				"app_register" => handle_app_register(f, &subject_identity, builtins, input).await,
+				"app_register" => {
+					handle_app_register(outside, f, &subject_identity, builtins, input).await
+				}
 				other => Err(aidash_application::Error::Invalid(format!(
 					"unknown Tenant App tool '{other}'"
 				))),
-			}
-		})
+			},
+		)))
 		.await
 }
 
 async fn handle_app_find(
+	outside: &mut OutsideTx,
 	f: &Federation,
 	identity: &crate::authorization::identity::SubjectIdentity,
 	builtins: &[BuiltinAppPackage],
@@ -200,7 +212,7 @@ async fn handle_app_find(
 		.map(str::trim)
 		.filter(|s| !s.is_empty())
 		.map(str::to_ascii_lowercase);
-	let apps = service::list_tenant_apps(f, identity, builtins, None)
+	let apps = service::list_tenant_apps(outside, f, identity, builtins, None)
 		.await
 		.map_err(map_error)?;
 	let matches: Vec<Value> = apps
@@ -235,6 +247,7 @@ async fn handle_app_find(
 }
 
 async fn handle_app_request(
+	outside: &mut OutsideTx,
 	f: &Federation,
 	identity: &crate::authorization::identity::SubjectIdentity,
 	builtins: &[BuiltinAppPackage],
@@ -247,18 +260,17 @@ async fn handle_app_request(
 		));
 	}
 	let node = NodeName::parse(&parsed.node)?;
-	let mut access = Access::begin(&f.store, identity).await?;
-	let tenant = access.identity.tenant.clone();
-	let requester = access.identity.subject.clone();
-	let now = Utc::now();
-	let reason = parsed
-		.reason
-		.as_deref()
-		.map(str::trim)
-		.filter(|s| !s.is_empty())
-		.unwrap_or("Requested via Tenant Configurator")
-		.to_owned();
-	let outcome: crate::Result<Value> = async {
+	Ok(Access::scoped(outside, &f.store, identity, async |access| {
+		let tenant = access.identity.tenant.clone();
+		let requester = access.identity.subject.clone();
+		let now = Utc::now();
+		let reason = parsed
+			.reason
+			.as_deref()
+			.map(str::trim)
+			.filter(|s| !s.is_empty())
+			.unwrap_or("Requested via Tenant Configurator")
+			.to_owned();
 		let node_res = access.node_resource(&node).await?;
 		access.require(&node_res, NODE_READ).await?;
 		let registry_res = access.resource(
@@ -351,12 +363,12 @@ async fn handle_app_request(
 			"version": parsed.version,
 			"node": node.as_str(),
 		}))
-	}
-	.await;
-	Ok(access.finish(outcome).await?)
+	})
+	.await?)
 }
 
 async fn handle_app_place(
+	outside: &mut OutsideTx,
 	f: &Federation,
 	identity: &crate::authorization::identity::SubjectIdentity,
 	builtins: &[BuiltinAppPackage],
@@ -373,6 +385,7 @@ async fn handle_app_place(
 			settings,
 			viewer_restriction,
 		} => match service::create_placement(
+			outside,
 			f,
 			identity,
 			builtins,
@@ -404,6 +417,7 @@ async fn handle_app_place(
 			viewer_restriction,
 			expected_revision,
 		} => match service::update_placement(
+			outside,
 			f,
 			identity,
 			builtins,
@@ -427,7 +441,7 @@ async fn handle_app_place(
 			Err(err) => Err(map_error(err)),
 		},
 		AppPlaceInput::Remove { placement_id } => {
-			service::delete_placement(f, identity, placement_id)
+			service::delete_placement(outside, f, identity, placement_id)
 				.await
 				.map_err(map_error)?;
 			Ok(json!({ "ok": true, "removed": true, "placement_id": placement_id }))
@@ -552,6 +566,7 @@ fn collect_template_warnings(
 }
 
 async fn handle_app_scaffold(
+	outside: &mut OutsideTx,
 	f: &Federation,
 	identity: &crate::authorization::identity::SubjectIdentity,
 	builtins: &[BuiltinAppPackage],
@@ -691,9 +706,8 @@ async fn handle_app_scaffold(
 				)));
 			}
 
-			let mut access = Access::begin(&f.store, identity).await?;
-			let tenant = access.identity.tenant.clone();
-			let stored_opt: crate::Result<Option<repository::StoredAppVersion>> = async {
+			let stored = Access::scoped(outside, &f.store, identity, async |access| {
+				let tenant = access.identity.tenant.clone();
 				if let Some(ver) = from_version {
 					repository::get_app_version(access.tx.native_mut(), &tenant, from_app_id, ver)
 						.await
@@ -703,9 +717,9 @@ async fn handle_app_scaffold(
 							.await?;
 					Ok(versions.into_iter().next())
 				}
-			}
-			.await;
-			let stored = access.finish(stored_opt).await?.ok_or_else(|| {
+			})
+			.await?
+			.ok_or_else(|| {
 				aidash_application::Error::NotFound(format!(
 					"app '{from_app_id}' was not found in built-in apps or the Tenant Registry"
 				))
@@ -759,11 +773,10 @@ async fn handle_app_scaffold(
 fn handle_app_validate(input: Value) -> aidash_application::Result<Value> {
 	let parsed: AppValidateInput = serde_json::from_value(input)?;
 	let allowlist = builtins::default_cdn_allowlist();
-	let file_paths: Vec<String> = parsed.files.keys().cloned().collect();
 	let warnings = collect_template_warnings(&parsed.manifest, &parsed.files);
-	match validate_package_bundle(
+	match service::check_package(
 		&parsed.manifest,
-		&file_paths,
+		&parsed.files,
 		&allowlist,
 		parsed.manifest.source,
 	) {
@@ -795,6 +808,7 @@ fn handle_app_validate(input: Value) -> aidash_application::Result<Value> {
 }
 
 async fn handle_app_register(
+	outside: &mut OutsideTx,
 	f: &Federation,
 	identity: &crate::authorization::identity::SubjectIdentity,
 	builtins: &[BuiltinAppPackage],
@@ -822,6 +836,7 @@ async fn handle_app_register(
 	let version = parsed.manifest.version.clone();
 	let allowlist = builtins::default_cdn_allowlist();
 	let summary = service::install_marketplace_package(
+		outside,
 		f,
 		identity,
 		builtins,
@@ -843,6 +858,7 @@ async fn handle_app_register(
 	{
 		Some(
 			handle_app_request(
+				outside,
 				f,
 				identity,
 				builtins,

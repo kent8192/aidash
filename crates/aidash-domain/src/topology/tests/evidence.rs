@@ -269,7 +269,8 @@ fn bounded_and_safe_fields_reject_unsafe_paths_commands_pages_and_limits() {
 		] {
 			let item = spec("p1", vec![req]);
 			assert!(
-				lb.validate_item_evidence(&doc, &item).is_err(),
+				lb.validate_item_evidence(&doc, &item, ValidationMode::Admission)
+					.is_err(),
 				"{unsafe_path:?}"
 			);
 		}
@@ -290,7 +291,8 @@ fn bounded_and_safe_fields_reject_unsafe_paths_commands_pages_and_limits() {
 			}],
 		);
 		assert!(
-			lb.validate_item_evidence(&doc, &item).is_err(),
+			lb.validate_item_evidence(&doc, &item, ValidationMode::Admission)
+				.is_err(),
 			"{bad_cmd:?}"
 		);
 	}
@@ -303,7 +305,10 @@ fn bounded_and_safe_fields_reject_unsafe_paths_commands_pages_and_limits() {
 			participant: "reader_a".into(),
 		}],
 	);
-	assert!(lb.validate_item_evidence(&doc, &zero_page).is_err());
+	assert!(
+		lb.validate_item_evidence(&doc, &zero_page, ValidationMode::Admission)
+			.is_err()
+	);
 
 	let dup_readers = spec(
 		"p1",
@@ -313,7 +318,10 @@ fn bounded_and_safe_fields_reject_unsafe_paths_commands_pages_and_limits() {
 			participants: vec!["reader_a".into(), "reader_a".into()],
 		}],
 	);
-	assert!(lb.validate_item_evidence(&doc, &dup_readers).is_err());
+	assert!(
+		lb.validate_item_evidence(&doc, &dup_readers, ValidationMode::Admission)
+			.is_err()
+	);
 
 	let one_reader = spec(
 		"p1",
@@ -323,7 +331,10 @@ fn bounded_and_safe_fields_reject_unsafe_paths_commands_pages_and_limits() {
 			participants: vec!["reader_a".into()],
 		}],
 	);
-	assert!(lb.validate_item_evidence(&doc, &one_reader).is_err());
+	assert!(
+		lb.validate_item_evidence(&doc, &one_reader, ValidationMode::Admission)
+			.is_err()
+	);
 
 	// Combined queue + item count beyond MAX_EVIDENCE_REQUIREMENTS is refused both dynamically and on authored sources.
 	let too_many: Vec<_> = (0..=MAX_EVIDENCE_REQUIREMENTS)
@@ -344,7 +355,7 @@ fn bounded_and_safe_fields_reject_unsafe_paths_commands_pages_and_limits() {
 		"/load_balancing/0/source/items/0/evidence_requirements",
 	);
 	assert!(
-		lb.validate_item_evidence(&doc, &spec("p1", too_many))
+		lb.validate_item_evidence(&doc, &spec("p1", too_many), ValidationMode::Admission)
 			.is_err()
 	);
 }
@@ -417,8 +428,12 @@ fn participants_and_declared_routes_are_validated_for_queue_items() {
 		},
 	] {
 		assert!(
-			lb.validate_item_evidence(&doc, &spec("p1", vec![handoff.clone()]))
-				.is_ok(),
+			lb.validate_item_evidence(
+				&doc,
+				&spec("p1", vec![handoff.clone()]),
+				ValidationMode::Admission
+			)
+			.is_ok(),
 			"expected valid handoff: {handoff:?}"
 		);
 	}
@@ -464,8 +479,12 @@ fn participants_and_declared_routes_are_validated_for_queue_items() {
 		},
 	] {
 		assert!(
-			lb.validate_item_evidence(&doc, &spec("p1", vec![bad.clone()]))
-				.is_err(),
+			lb.validate_item_evidence(
+				&doc,
+				&spec("p1", vec![bad.clone()]),
+				ValidationMode::Admission
+			)
+			.is_err(),
 			"expected rejection for {bad:?}"
 		);
 	}
@@ -523,6 +542,7 @@ fn participants_and_declared_routes_are_validated_for_queue_items() {
 						operation: HandoffOperation::BackPass,
 					}],
 				),
+				ValidationMode::Admission
 			)
 			.is_ok()
 	);
@@ -541,7 +561,11 @@ fn independent_reading_requires_guaranteed_entry_and_pass_reachability_from_all_
 	assert!(validate(&parallel, &ALL_PARTICIPANTS).is_empty());
 	assert!(
 		parallel.load_balancing[0]
-			.validate_item_evidence(&parallel, &spec("p1", vec![independent.clone()]))
+			.validate_item_evidence(
+				&parallel,
+				&spec("p1", vec![independent.clone()]),
+				ValidationMode::Admission
+			)
 			.is_ok()
 	);
 
@@ -596,7 +620,11 @@ fn independent_reading_requires_guaranteed_entry_and_pass_reachability_from_all_
 	);
 	assert!(
 		ask_only.load_balancing[0]
-			.validate_item_evidence(&ocr_ask_doc(), &spec("p1", vec![ask_req]))
+			.validate_item_evidence(
+				&ocr_ask_doc(),
+				&spec("p1", vec![ask_req]),
+				ValidationMode::Admission
+			)
 			.is_err()
 	);
 
@@ -632,7 +660,11 @@ fn independent_reading_requires_guaranteed_entry_and_pass_reachability_from_all_
 	);
 	assert!(
 		split_origin.load_balancing[0]
-			.validate_item_evidence(&split_origin, &spec("p1", vec![independent.clone()]))
+			.validate_item_evidence(
+				&split_origin,
+				&spec("p1", vec![independent.clone()]),
+				ValidationMode::Admission
+			)
 			.is_err()
 	);
 
@@ -686,9 +718,13 @@ fn playbook_page_selector_binds_to_exactly_one_item_input() {
 	let lb = &doc.load_balancing[0];
 	let mut item = spec("p3", vec![]);
 	item.inputs = vec![QueueItemInputValue::Text("books/book.pdf".into())];
-	assert!(lb.validate_item_evidence(&doc, &item).is_err());
+	assert!(
+		lb.validate_item_evidence(&doc, &item, ValidationMode::Admission)
+			.is_err()
+	);
 	item.inputs = vec![QueueItemInputValue::Media(book())];
-	lb.validate_item_evidence(&doc, &item).unwrap();
+	lb.validate_item_evidence(&doc, &item, ValidationMode::Admission)
+		.unwrap();
 	let mut duplicate = lb.evidence_requirements.last().unwrap().clone();
 	if let EvidenceRequirement::IndependentReading { source, .. } = &mut duplicate {
 		*source = EvidenceSource::Bound(book())
@@ -705,15 +741,22 @@ fn playbook_page_selector_binds_to_exactly_one_item_input() {
 				participant: None,
 			}),
 		);
-	lb.validate_item_evidence(&doc, &item).unwrap();
+	lb.validate_item_evidence(&doc, &item, ValidationMode::Admission)
+		.unwrap();
 	assert_eq!(
 		lb.effective_evidence(&item).unwrap().len(),
 		MAX_EVIDENCE_REQUIREMENTS
 	);
 	item.inputs.push(QueueItemInputValue::Media(book()));
-	assert!(lb.validate_item_evidence(&doc, &item).is_err());
+	assert!(
+		lb.validate_item_evidence(&doc, &item, ValidationMode::Admission)
+			.is_err()
+	);
 	item.inputs.clear();
-	assert!(lb.validate_item_evidence(&doc, &item).is_err());
+	assert!(
+		lb.validate_item_evidence(&doc, &item, ValidationMode::Admission)
+			.is_err()
+	);
 }
 
 #[test]
@@ -727,7 +770,7 @@ fn media_selectors_are_structured_and_independent_readers_need_openable_targets(
 	] {
 		let req:EvidenceRequirement=serde_json::from_value(json!({"kind":"independent_reading","source":target,"page":1,"participants":["reader_a","reader_b"]})).unwrap();
 		assert!(
-			lb.validate_item_evidence(&doc, &spec("item", vec![req]))
+			lb.validate_item_evidence(&doc, &spec("item", vec![req]), ValidationMode::Admission)
 				.unwrap_err()
 				.contains("Drive")
 		);

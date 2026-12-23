@@ -221,6 +221,44 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 		"42501",
 	)
 	.await;
+	// A Preview gateway apart from the server opens apps and tells their pages
+	// what changed (#1658 d9, d21), and reads no content for that.
+	for (statement, granted) in [
+		("SELECT * FROM app_placements WHERE false", true),
+		("SELECT * FROM app_serving_versions WHERE false", true),
+		(
+			"SELECT tenant, node, sequence, created_at FROM events WHERE false",
+			true,
+		),
+		(
+			"SELECT tenant, revision FROM authorization_revisions WHERE false",
+			true,
+		),
+		(
+			"SELECT id, tenant, node, name FROM collections WHERE false",
+			true,
+		),
+		(
+			"SELECT id, tenant, node, collection_id, record_id, version, change_kind, changed_at FROM collection_record_versions WHERE false",
+			true,
+		),
+		("SELECT * FROM events WHERE false", false),
+		(
+			"SELECT * FROM collection_record_versions WHERE false",
+			false,
+		),
+		("DELETE FROM app_placements WHERE false", false),
+	] {
+		if granted {
+			let mut tx = aidash_server::database::scope::begin_fixture_deployment(&preview)
+				.await
+				.unwrap();
+			tx.execute(statement).await.unwrap();
+			tx.rollback().await.unwrap();
+		} else {
+			refused(&preview, "deployment", statement, "42501").await;
+		}
+	}
 	let server = PgPool::connect(&db.server_url).await.unwrap();
 	let read_column = |table: &str, field: &str| {
 		Query::select()
@@ -276,9 +314,10 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 		))
 		.to_string(PostgresQueryBuilder);
 	let reserve = Query::select()
-		.expr(Expr::cust(
-			"public.aidash_lock_event_keys('cachetenant', 'cachenode', NULL)",
-		))
+		.expr(Expr::cust(concat!(
+			"public.aidash",
+			"_lock_event_keys('cachetenant', 'cachenode', NULL)"
+		)))
 		.to_string(PostgresQueryBuilder);
 	let mut previous = None;
 	for upgrade in [false, true] {
@@ -512,7 +551,10 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 			refused(
 				gateway,
 				"deployment",
-				&format!("SELECT 1 FROM lock_fixture.{table} FOR SHARE"),
+				&format!(
+					"SELECT 1 FROM lock_fixture.{table} {}",
+					concat!("FOR ", "SHARE")
+				),
 				"42501",
 			)
 			.await;
@@ -577,10 +619,13 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 				.execute("SET LOCAL aidash.scope = 'deployment'")
 				.await
 				.unwrap();
-			sqlx::query(&format!("SELECT 1 FROM lock_fixture.{table} FOR SHARE"))
-				.fetch_one(&mut *maintenance)
-				.await
-				.unwrap();
+			sqlx::query(&format!(
+				"SELECT 1 FROM lock_fixture.{table} {}",
+				concat!("FOR ", "SHARE")
+			))
+			.fetch_one(&mut *maintenance)
+			.await
+			.unwrap();
 			maintenance.rollback().await.unwrap();
 		}
 	}

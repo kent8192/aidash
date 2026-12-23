@@ -539,6 +539,8 @@ struct AppAuthority {
 	target: Option<aidash_application::preview::AppProxyTarget>,
 	events: Option<aidash_application::preview::AppEventStream>,
 	revoked: bool,
+	/// The look at which a starting app is ready.
+	ready_after: Option<usize>,
 	live_calls: std::sync::atomic::AtomicUsize,
 	app_calls: std::sync::atomic::AtomicUsize,
 	event_calls: std::sync::atomic::AtomicUsize,
@@ -554,6 +556,7 @@ impl AppAuthority {
 			target,
 			events,
 			revoked: false,
+			ready_after: None,
 			live_calls: std::sync::atomic::AtomicUsize::new(0),
 			app_calls: std::sync::atomic::AtomicUsize::new(0),
 			event_calls: std::sync::atomic::AtomicUsize::new(0),
@@ -565,7 +568,9 @@ impl AppAuthority {
 #[async_trait]
 impl Authority for AppAuthority {
 	async fn exchange(&self, _: &str, _: &str) -> aidash_application::Result<Exchange> {
-		Err(aidash_application::Error::Forbidden)
+		Err(aidash_application::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 	async fn view(&self, _: &str, _: &str, _: &str) -> aidash_application::Result<Page> {
 		Err(aidash_application::Error::NotFound("file".into()))
@@ -581,9 +586,17 @@ impl Authority for AppAuthority {
 		_: &str,
 		_: &str,
 	) -> aidash_application::Result<Option<aidash_application::preview::AppProxyTarget>> {
-		self.app_calls.fetch_add(1, Ordering::Relaxed);
+		let looks = 1 + self.app_calls.fetch_add(1, Ordering::Relaxed);
 		if self.revoked {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			));
+		}
+		if self.ready_after.is_some_and(|ready| looks >= ready) {
+			return Ok(Some(sample_app_target(AppUpstream::Pod {
+				address: "127.0.0.1:1".into(),
+				viewer_token: "viewer".into(),
+			})));
 		}
 		Ok(self.target.clone())
 	}
@@ -594,9 +607,19 @@ impl Authority for AppAuthority {
 	) -> aidash_application::Result<Option<aidash_application::preview::AppEventStream>> {
 		self.event_calls.fetch_add(1, Ordering::Relaxed);
 		if self.revoked {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			));
 		}
 		Ok(self.events.clone())
+	}
+	async fn app_changes(
+		&self,
+		_: &str,
+		_: &str,
+		_: &aidash_application::preview::AppEventStream,
+	) -> aidash_application::Result<Box<dyn aidash_application::preview::AppChangeFeed>> {
+		Ok(Box::new(Changes(Default::default())))
 	}
 	async fn served(
 		&self,
@@ -606,6 +629,23 @@ impl Authority for AppAuthority {
 	) -> aidash_application::Result<()> {
 		self.served.lock().unwrap().push((tenant.into(), bytes));
 		Ok(())
+	}
+}
+
+/// The looks a feed answers in turn; afterwards nothing changes, unless the
+/// last answer is `None`, when the viewer lost authority.
+struct Changes(std::collections::VecDeque<Option<Vec<aidash_application::preview::AppNotice>>>);
+
+#[async_trait]
+impl aidash_application::preview::AppChangeFeed for Changes {
+	async fn next(
+		&mut self,
+	) -> aidash_application::Result<Vec<aidash_application::preview::AppNotice>> {
+		match self.0.pop_front() {
+			None => Ok(Vec::new()),
+			Some(Some(notices)) => Ok(notices),
+			Some(None) => Err(aidash_application::Error::NotFound("gone".into())),
+		}
 	}
 }
 
@@ -619,14 +659,14 @@ fn sample_app_events(frame_ancestor: &str) -> aidash_application::preview::AppEv
 		frame_ancestor: frame_ancestor.into(),
 		cdn_allowlist: vec!["cdn.jsdelivr.net".into()],
 		subject: "alice".into(),
+		records: true,
 		declared_kinds: vec![aidash_domain::app_api::AidashDataKind::Tasks],
 		allowed_nodes: vec![aidash_domain::nodes::NodeName::parse("brave-otter-k3m9q2xa").unwrap()],
 	}
 }
 
 fn sample_app_target(
-	upstream: String,
-	static_asset: Option<aidash_application::preview::AppStaticAsset>,
+	upstream: aidash_application::preview::AppUpstream,
 ) -> aidash_application::preview::AppProxyTarget {
 	aidash_application::preview::AppProxyTarget {
 		preview_id: uuid::Uuid::from_u128(1),
@@ -637,9 +677,7 @@ fn sample_app_target(
 		frame_ancestor: "https://dashboard.example".into(),
 		cdn_allowlist: vec!["cdn.jsdelivr.net".into()],
 		upstream,
-		viewer_token: "minted-viewer-token".into(),
 		read_only: false,
-		static_asset,
 	}
 }
 
@@ -900,7 +938,7 @@ async fn reserved_theme_and_bridge_routes_bypass_live_and_app_pods() {
 	);
 	assert!(js.contains("aidash:context"), "{js}");
 	assert!(js.contains("aidash:navigate"), "{js}");
-	assert!(js.contains("aidash:open"), "{js}");
+	assert!(js.contains("{ type: \"aidash:open\", target, id }"), "{js}");
 	assert!(js.contains("HIDDEN_CLOSE_MS = 5 * 60 * 1000;"), "{js}");
 	assert!(js.contains("placementId"), "{js}");
 	assert!(js.contains("NAMED_EVENTS"), "{js}");
@@ -1052,35 +1090,42 @@ async fn reserved_events_route_streams_pointer_only_sse_and_sanitizes_last_event
 }
 
 #[tokio::test]
-async fn app_events_stream_emits_keepalives_and_forwards_events_until_source_closes() {
-	let mut keepalive_body = app::app_events_stream(
+async fn an_app_event_stream_tells_changes_until_the_viewer_may_no_longer_look() {
+	use aidash_application::preview::AppNotice;
+	let pointer = serde_json::json!({"node": "alpha"});
+	let changes = Changes(
+		[
+			Some(Vec::new()),
+			Some(vec![
+				AppNotice {
+					kind: Some(aidash_domain::app_api::AidashDataKind::Tasks),
+					pointer: pointer.clone(),
+				},
+				AppNotice {
+					kind: None,
+					pointer,
+				},
+			]),
+			None,
+		]
+		.into(),
+	);
+	let mut body = app::app_events_stream(
 		Bytes::from_static(b"event: ready\n\n"),
-		Duration::from_millis(15),
-		None,
+		(Duration::from_millis(5), Duration::ZERO),
+		Box::new(changes),
 	);
+	assert_eq!(next_data_frame(&mut body).await, b"event: ready\n\n");
+	assert_eq!(next_data_frame(&mut body).await, b": keepalive\n\n");
+	let told = String::from_utf8(next_data_frame(&mut body).await).unwrap();
 	assert_eq!(
-		next_data_frame(&mut keepalive_body).await,
-		b"event: ready\n\n"
+		told,
+		"event: data_change\ndata: {\"kind\":\"tasks\",\"node\":\"alpha\"}\n\n\
+		 event: tasks\ndata: {\"kind\":\"tasks\",\"node\":\"alpha\"}\n\n\
+		 event: data_change\ndata: {\"kind\":\"records\",\"node\":\"alpha\"}\n\n"
 	);
-	assert_eq!(
-		next_data_frame(&mut keepalive_body).await,
-		b": keepalive\n\n"
-	);
-	drop(keepalive_body);
-
-	let (tx, rx) = tokio::sync::mpsc::channel(4);
-	let mut stream_body = app::app_events_stream(
-		Bytes::from_static(b"event: ready\n\n"),
-		Duration::from_secs(5),
-		Some(rx),
-	);
-	assert_eq!(next_data_frame(&mut stream_body).await, b"event: ready\n\n");
-	let event = b"id: evt-9\nevent: tasks\ndata: {\"kind\":\"tasks\"}\n\n";
-	tx.send(Bytes::from_static(event)).await.unwrap();
-	assert_eq!(next_data_frame(&mut stream_body).await, event);
-	drop(tx);
 	assert!(
-		tokio::time::timeout(Duration::from_secs(2), stream_body.frame())
+		tokio::time::timeout(Duration::from_secs(2), body.frame())
 			.await
 			.expect("timed out waiting for SSE close")
 			.is_none()
@@ -1099,10 +1144,7 @@ async fn static_assets_short_circuit_without_waking_the_app_pod() {
 		media_type: "text/css; charset=utf-8".into(),
 		bytes: asset_bytes.clone(),
 	};
-	let authority = AppAuthority::new(
-		Some(sample_app_target("127.0.0.1:1".into(), Some(asset))),
-		None,
-	);
+	let authority = AppAuthority::new(Some(sample_app_target(AppUpstream::Static(asset))), None);
 	let expected_csp = aidash_domain::preview::app_content_security_policy(
 		"https://dashboard.example",
 		&["cdn.jsdelivr.net".into()],
@@ -1169,6 +1211,98 @@ async fn static_assets_short_circuit_without_waking_the_app_pod() {
 	assert_eq!(authority.served.lock().unwrap().len(), 1);
 }
 
+/// An app whose Pod becomes ready at the third look.
+#[tokio::test(start_paused = true)]
+async fn a_request_made_by_a_page_waits_for_the_app_pod() {
+	let mut authority = AppAuthority::new(Some(sample_app_target(AppUpstream::Starting)), None);
+	authority.ready_after = Some(3);
+	let found = app::resolve(
+		&authority,
+		"app.aidashusercontent.app",
+		"session",
+		&hyper::Method::GET,
+		"/rows",
+		&header_map(&[("hx-request", "true"), ("sec-fetch-dest", "empty")]),
+	)
+	.await;
+	let Ok(Some(target)) = found else {
+		panic!("the request waits until the Pod is ready");
+	};
+	assert!(matches!(target.upstream, AppUpstream::Pod { .. }));
+	assert_eq!(authority.app_calls.load(Ordering::Relaxed), 3);
+}
+
+#[rstest::rstest]
+#[case::page(&[("sec-fetch-dest", "iframe")], "text/html; charset=utf-8", 2)]
+#[case::fragment(&[("hx-request", "true")], "text/plain; charset=utf-8", 120)]
+#[tokio::test(start_paused = true)]
+async fn a_starting_app_answers_within_its_limit(
+	#[case] headers: &[(&str, &str)],
+	#[case] media_type: &str,
+	#[case] seconds: u64,
+) {
+	let authority = AppAuthority::new(Some(sample_app_target(AppUpstream::Starting)), None);
+	let began = tokio::time::Instant::now();
+	let mut headers = headers.to_vec();
+	headers.push(("cookie", "__Host-aidash-preview=session"));
+	let response = dispatch_with_headers(
+		&authority,
+		Some("app.aidashusercontent.app"),
+		&hyper::Method::GET,
+		"/",
+		"",
+		&header_map(&headers),
+	)
+	.await;
+	let waited = began.elapsed();
+	assert!(
+		(Duration::from_secs(seconds)..Duration::from_secs(seconds + 1)).contains(&waited),
+		"{waited:?}"
+	);
+	let (status, headers, _) = body(response).await;
+	assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+	assert_eq!(headers[header::CONTENT_TYPE], media_type);
+}
+
+#[tokio::test]
+async fn a_page_says_why_the_app_does_not_open() {
+	let page = |kind, language| {
+		app::waiting(
+			kind,
+			&hyper::Method::GET,
+			&header_map(&[("sec-fetch-dest", "iframe"), ("accept-language", language)]),
+		)
+	};
+	for (kind, language, status, text) in [
+		(
+			app::Waiting::Failed,
+			"en-US",
+			StatusCode::BAD_GATEWAY,
+			"The app does not start",
+		),
+		(
+			app::Waiting::Withdrawn,
+			"en-US",
+			StatusCode::GONE,
+			"This app was withdrawn",
+		),
+		(
+			app::Waiting::Withdrawn,
+			"ja,en;q=0.8",
+			StatusCode::GONE,
+			"取り下げられました",
+		),
+	] {
+		let (answered, headers, bytes) = body(page(kind, language)).await;
+		assert_eq!(answered, status);
+		assert_isolation_headers(&headers);
+		let html = String::from_utf8(bytes).unwrap();
+		assert!(html.contains(text), "{html}");
+		// Nothing changes by waiting, so the page does not load itself again.
+		assert!(!html.contains("aria-busy=\"true\""));
+	}
+}
+
 fn decode_http_body(head_lower: &str, raw_body: &str) -> String {
 	if !head_lower.contains("transfer-encoding: chunked") {
 		return raw_body.to_owned();
@@ -1222,7 +1356,10 @@ async fn app_proxy_injects_viewer_token_forwards_htmx_and_strips_token_from_resp
 	});
 
 	let authority = Arc::new(AppAuthority::new(
-		Some(sample_app_target(upstream_addr.to_string(), None)),
+		Some(sample_app_target(AppUpstream::Pod {
+			address: upstream_addr.to_string(),
+			viewer_token: "minted-viewer-token".into(),
+		})),
 		None,
 	));
 	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

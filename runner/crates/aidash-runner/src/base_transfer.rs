@@ -2,8 +2,10 @@
 use crate::{
 	Controller, Reply, bad,
 	kube_transport::{Exec, Outcome},
+	refusal::unwritten,
 	unavailable,
 };
+use aidash_runner_protocol::task::PruneChunk;
 use axum::{
 	body::Bytes,
 	http::{Method, StatusCode, request::Parts},
@@ -54,27 +56,24 @@ fn publish(path: &Path) -> std::io::Result<bool> {
 	File::open(path.parent().unwrap())?.sync_all()?;
 	Ok(ok)
 }
-pub(crate) fn chunk(folder: &Path, r: &Value) -> Reply<bool> {
+pub(crate) fn chunk(folder: &Path, r: &PruneChunk) -> Reply<bool> {
 	let _active = active(folder).map_err(|_| unavailable())?;
-	let path = folder.join(digest(r["digest"].as_str().ok_or_else(bad)?)?);
+	let path = folder.join(digest(&r.digest)?);
 	if path.is_file() {
 		return Ok(true);
 	}
-	let bytes = STANDARD
-		.decode(r["data"].as_str().ok_or_else(bad)?)
-		.map_err(|_| bad())?;
-	let at = r["offset"].as_u64().ok_or_else(bad)?;
-	let last = r["complete"].as_bool().ok_or_else(bad)?;
+	let bytes = STANDARD.decode(&r.data).map_err(|_| bad())?;
+	let (at, last) = (r.offset, r.complete);
 	if bytes.len() > 1 << 20 {
-		return Err(bad());
+		return Err(crate::too_large("a prune chunk exceeds 1 MiB"));
 	}
-	fs::create_dir_all(folder).map_err(|_| unavailable())?;
+	fs::create_dir_all(folder).map_err(unwritten)?;
 	let mut file = File::options()
 		.create(true)
 		.append(true)
 		.read(true)
 		.open(path.with_extension("partial"))
-		.map_err(|_| unavailable())?;
+		.map_err(unwritten)?;
 	let size = file.metadata().map_err(|_| unavailable())?.len();
 	if at > size || last && (!bytes.is_empty() || size != at) {
 		return Err(bad());
@@ -85,11 +84,10 @@ pub(crate) fn chunk(folder: &Path, r: &Value) -> Reply<bool> {
 		.and_then(|_| file.read_exact(&mut existing))
 		.map_err(|_| unavailable())?;
 	if existing != bytes[..overlap] {
-		return Err(bad());
+		return Err(crate::changed());
 	}
-	file.write_all(&bytes[overlap..])
-		.map_err(|_| unavailable())?;
-	if last && !publish(&path).map_err(|_| unavailable())? {
+	file.write_all(&bytes[overlap..]).map_err(unwritten)?;
+	if last && !publish(&path).map_err(unwritten)? {
 		return Err(bad());
 	}
 	Ok(true)
@@ -159,21 +157,21 @@ fn transfer(parts: &Parts, body: Bytes, path: &Path) -> Reply<Response> {
 			{
 				return Err(bad());
 			}
-			fs::create_dir_all(path.parent().unwrap()).map_err(|_| unavailable())?;
+			fs::create_dir_all(path.parent().unwrap()).map_err(unwritten)?;
 			if stored.is_none()
 				&& let Some(n) = declared
 			{
-				crate::journal::save(&side, &Value::from(n)).map_err(|_| unavailable())?;
+				crate::journal::save(&side, &Value::from(n)).map_err(unwritten)?;
 			}
 			let mut f = File::options()
 				.append(true)
 				.create(true)
 				.open(&tmp)
-				.map_err(|_| unavailable())?;
+				.map_err(unwritten)?;
 			f.write_all(&body)
 				.and_then(|_| f.sync_all())
-				.map_err(|_| unavailable())?;
-			if length == Some(offset) && !publish(path).map_err(|_| unavailable())? {
+				.map_err(unwritten)?;
+			if length == Some(offset) && !publish(path).map_err(unwritten)? {
 				return Ok(StatusCode::from_u16(460).unwrap().into_response());
 			}
 		}
@@ -188,13 +186,14 @@ impl Controller {
 		&self,
 		parts: &Parts,
 		body: Bytes,
-		space: &str,
+		space: Uuid,
 		id: &str,
 	) -> Reply<Response> {
-		let path = staging(&self.global_root, space)?.join(digest(id)?);
+		let path = staging(&self.global_root, &space.to_string())?.join(digest(id)?);
 		let _guard = self.task_lock.lock().await;
 		let _active = active(path.parent().unwrap()).map_err(|_| unavailable())?;
 		let mut r = transfer(parts, body, &path).into_response();
+		r.extensions_mut().insert(crate::refusal::Tus);
 		r.headers_mut()
 			.insert("tus-resumable", "1.0.0".parse().unwrap());
 		Ok(r)
@@ -272,16 +271,21 @@ impl Controller {
 fn duplicate_chunks_and_conflicting_offsets() {
 	let tmp = tempfile::tempdir().unwrap();
 	let id = hex::encode(Sha256::digest(b"abc"));
-	let mut r = serde_json::json!({"digest":id,"data":"YWJj","complete":false,"offset":0});
+	let mut r = PruneChunk {
+		digest: id.clone(),
+		data: "YWJj".into(),
+		complete: false,
+		offset: 0,
+	};
 	for _ in 0..2 {
 		assert!(chunk(tmp.path(), &r).is_ok())
 	}
-	r["data"] = "YQ==".into();
-	r["offset"] = 1.into();
+	r.data = "YQ==".into();
+	r.offset = 1;
 	assert!(chunk(tmp.path(), &r).is_err());
-	r["data"] = "".into();
-	r["offset"] = 3.into();
-	r["complete"] = true.into();
+	r.data = String::new();
+	r.offset = 3;
+	r.complete = true;
 	assert!(chunk(tmp.path(), &r).is_ok());
 	assert_eq!(fs::read(tmp.path().join(id)).unwrap(), b"abc");
 }

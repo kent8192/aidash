@@ -13,6 +13,7 @@ use std::time::Duration;
 /// Discover the model under the bound credential's current OpenRouter
 /// guardrails. The request has no inference body and consumes no model tokens.
 pub async fn structured_output_available(
+	outside: &mut aidash_application::OutsideTx,
 	clients: &crate::keyless::Clients,
 	access: &dyn ProviderAccess,
 	context: &Context,
@@ -31,6 +32,7 @@ pub async fn structured_output_available(
 	});
 	let access = access
 		.resolve(
+			outside,
 			&discovery,
 			provider.base_url(),
 			&Source::Tenant {
@@ -38,21 +40,28 @@ pub async fn structured_output_available(
 			},
 		)
 		.await?;
-	let response = clients
+	let request = clients
 		.select(&access)?
 		.get(format!(
 			"{}/models/user",
 			access.endpoint.trim_end_matches('/')
 		))
 		.bearer_auth(access.bearer.expose_secret())
-		.timeout(Duration::from_secs(8))
-		.send()
-		.await
-		.map_err(crate::keyless::send_error)?;
-	if !response.status().is_success() {
+		.timeout(Duration::from_secs(8));
+	let catalog: Option<CredentialCatalog> = outside
+		.exclusive(async || {
+			let response = request.send().await.map_err(crate::keyless::send_error)?;
+			if !response.status().is_success() {
+				return Ok(None);
+			}
+			crate::response::json(response, 8 * 1024 * 1024)
+				.await
+				.map(Some)
+		})
+		.await?;
+	let Some(catalog) = catalog else {
 		return Ok(false);
-	}
-	let catalog: CredentialCatalog = crate::response::json(response, 8 * 1024 * 1024).await?;
+	};
 	Ok(catalog.data.iter().any(|entry| {
 		entry.id == model
 			&& entry

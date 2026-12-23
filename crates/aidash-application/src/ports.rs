@@ -1,9 +1,14 @@
 //! Ports describe atomic business operations, not database query syntax.
+pub mod app_pods;
 pub mod cache;
+pub mod lineage;
+pub mod reporting;
+pub mod settlement;
 use crate::tenancy::TenancyScope;
-use crate::{Result, authorization::Snapshot};
+use crate::{OutsideTx, Result, authorization::Snapshot, outside_tx::Within};
 use aidash_domain::policy::{Decision, Evaluation, PolicyBundle};
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
 
 /// A transaction keeps policy locks until commit or rollback on drop.
 /// Implementations must use the same transaction for the policy, its history,
@@ -19,7 +24,7 @@ pub trait AuthorizationScope: Send {
 	) -> Result<()>;
 }
 
-/// An owned transaction can replace policy and commit; borrowed scopes cannot.
+/// A scoped transaction can replace policy; closure return commits or rolls back.
 #[async_trait]
 pub trait AuthorizationTransaction: AuthorizationScope {
 	async fn replace(
@@ -29,12 +34,25 @@ pub trait AuthorizationTransaction: AuthorizationScope {
 		bundle: &PolicyBundle,
 		actor: &str,
 	) -> Result<i64>;
-	async fn commit(self: Box<Self>) -> Result<()>;
 }
 
-#[async_trait]
+/// Work that borrows one [`AuthorizationTransaction`] and leaves the transaction with its scope.
+pub type AuthorizationTransactionWork<'o> = Box<
+	dyn for<'s> FnOnce(
+			&'s mut dyn AuthorizationTransaction,
+			Within<'s, 'o>,
+		) -> BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 pub trait AuthorizationStore: Send + Sync {
-	async fn begin(&self, scope: &TenancyScope) -> Result<Box<dyn AuthorizationTransaction>>;
+	fn with_transaction<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		scope: &'o TenancyScope,
+		work: AuthorizationTransactionWork<'o>,
+	) -> BoxFuture<'o, Result<()>>;
 }
 
 #[async_trait]
@@ -124,6 +142,7 @@ impl InferenceProgressSink for NoProgress {
 pub trait ModelProvider: Send + Sync {
 	async fn infer(
 		&self,
+		outside: &mut crate::OutsideTx,
 		request: aidash_domain::provider::ModelRequest,
 		progress: &dyn InferenceProgressSink,
 	) -> Result<aidash_domain::provider::ModelResponse>;
@@ -133,11 +152,12 @@ pub trait ModelProvider: Send + Sync {
 	/// caller for a fresh admission after settling the refused attempt.
 	async fn infer_attempt(
 		&self,
+		outside: &mut crate::OutsideTx,
 		request: aidash_domain::provider::ModelRequest,
 		progress: &dyn InferenceProgressSink,
 		_retry: &mut crate::model_calls::PlanRetry,
 	) -> Result<aidash_domain::provider::ModelResponse> {
-		self.infer(request, progress).await
+		self.infer(outside, request, progress).await
 	}
 }
 
@@ -157,6 +177,7 @@ pub trait DeploymentObserver: Send + Sync {
 pub trait EmbeddingProvider: Send + Sync {
 	async fn embed(
 		&self,
+		outside: &mut crate::OutsideTx,
 		config: &aidash_domain::semantic::EmbeddingConfig,
 		input: aidash_domain::semantic::EmbeddingInput<'_>,
 	) -> Result<aidash_domain::semantic::Embedding>;
@@ -233,7 +254,12 @@ pub trait ExecutionRecoveryStore: Send + Sync {
 		Err(crate::Error::Forbidden)
 	}
 	async fn leased_run(&self, token: uuid::Uuid) -> Result<Option<aidash_domain::Run>>;
-	async fn save(&self, run: &aidash_domain::Run, token: uuid::Uuid, event: &str) -> Result<()>;
+	async fn save(
+		&self,
+		run: &aidash_domain::Run,
+		token: uuid::Uuid,
+		event: aidash_domain::run_state::RunEventKind,
+	) -> Result<()>;
 	async fn pause(
 		&self,
 		run: &aidash_domain::Run,

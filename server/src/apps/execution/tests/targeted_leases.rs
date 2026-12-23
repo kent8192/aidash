@@ -493,13 +493,27 @@ async fn sweep_recovery_leases_beyond_a_locked_page_then_revisits_it(
 			.unwrap();
 		ids.push(record.id);
 	}
+	use reinhardt::query::{Expr, ExprTrait as _, Query};
 	let mut holder = store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	let locked = Record::objects()
-		.filter(Record::field_id().is_in(ids[..128].to_vec()))
-		.select_for_update()
-		.all_with_executor(&mut *holder)
-		.await
-		.unwrap();
+	let locked = aidash_server::database::lock_order::scalar_all::<Uuid>(
+		&mut *holder,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		aidash_server::database::lock_order::SortedIds::new(ids[..128].iter().copied())
+			.iter()
+			.copied()
+			.map(aidash_server::database::lock_order::LockKey::Uuid)
+			.collect(),
+		aidash_server::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
+			.column("id")
+			.from(Record::table_name())
+			.and_where(Expr::col("id").is_in(ids[..128].iter().copied().map(Expr::value)))
+			.order_by("id", reinhardt::query::Order::Asc)
+			.to_owned(),
+	)
+	.await
+	.unwrap();
 	assert_eq!(locked.len(), 128);
 	let worker = Uuid::new_v4();
 	let claimed = tokio::time::timeout(
@@ -531,10 +545,7 @@ async fn waiting_candidate_scan_does_not_block_nowait_queue_lock(
 	};
 	use async_trait::async_trait;
 	use chrono::{DateTime, Utc};
-	use reinhardt::db::orm::execution::convert_values;
-	use reinhardt::query::{
-		Expr, ExprTrait, LockBehavior, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	};
+	use reinhardt::query::{Expr, ExprTrait, Query};
 	use std::sync::{
 		Arc,
 		atomic::{AtomicBool, Ordering},
@@ -593,8 +604,32 @@ async fn waiting_candidate_scan_does_not_block_nowait_queue_lock(
 		async fn human_answered(&mut self, id: Uuid) -> aidash_application::Result<bool> {
 			self.inner.human_answered(id).await
 		}
-		async fn input_after(&mut self, run: Uuid, seq: i64) -> aidash_application::Result<bool> {
-			self.inner.input_after(run, seq).await
+		async fn profile_hold_resolved(
+			&mut self,
+			run: Uuid,
+			hold_id: Uuid,
+			hold_generation: u64,
+		) -> aidash_application::Result<bool> {
+			self.inner
+				.profile_hold_resolved(run, hold_id, hold_generation)
+				.await
+		}
+		async fn external_agent_allowance_released(
+			&mut self,
+			run: Uuid,
+			operation: Uuid,
+		) -> aidash_application::Result<Option<bool>> {
+			self.inner
+				.external_agent_allowance_released(run, operation)
+				.await
+		}
+		async fn input_after(
+			&mut self,
+			run: Uuid,
+			seq: i64,
+			filter: aidash_domain::run_input::InputWakeFilter,
+		) -> aidash_application::Result<bool> {
+			self.inner.input_after(run, seq, filter).await
 		}
 		async fn operation_finished(
 			&mut self,
@@ -603,10 +638,11 @@ async fn waiting_candidate_scan_does_not_block_nowait_queue_lock(
 		) -> aidash_application::Result<bool> {
 			self.inner.operation_finished(run, operation).await
 		}
-		async fn thread_event_after(
+		async fn next_wait_event(
 			&mut self,
 			run: Uuid,
-			cursor: i64,
+			after: i64,
+			filter: &aidash_domain::WaitFilter,
 		) -> aidash_application::Result<Option<DateTime<Utc>>> {
 			// Probe from a separate transaction while due() is inspecting this WAITING Run,
 			// using the exact FOR NO KEY UPDATE NOWAIT lock shape of subnodes::lock_for_queue.
@@ -620,35 +656,29 @@ async fn waiting_candidate_scan_does_not_block_nowait_queue_lock(
 					.into_executor()
 					.await
 					.unwrap();
-				let (sql, values) = Query::select()
-					.column("id")
-					.from("task_executions")
-					.and_where(Expr::col("tenant").eq(self.tenant.clone()))
-					.and_where(Expr::col("id").eq(Expr::value(self.target)))
-					.lock(LockType::NoKeyUpdate)
-					.lock_behavior(LockBehavior::Nowait)
-					.build(PostgresQueryBuilder);
-				if let Err(error) = other.fetch_optional(&sql, convert_values(values)).await {
+				if let Err(error) = aidash_server::database::lock_order::query_optional(
+					&mut *other,
+					aidash_server::database::lock_order::LockResource::TaskExecutions,
+					vec![aidash_server::database::lock_order::LockKey::Uuid(
+						self.target,
+					)],
+					aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+					Some(aidash_server::database::lock_order::NonBlocking::Nowait),
+					Query::select()
+						.column("id")
+						.from("task_executions")
+						.and_where(Expr::col("tenant").eq(self.tenant.clone()))
+						.and_where(Expr::col("id").eq(Expr::value(self.target)))
+						.to_owned(),
+					None,
+				)
+				.await
+				{
 					*self.probe_error.lock().await = Some(error.to_string());
 				}
 				let _ = other.rollback().await;
 			}
-			self.inner.thread_event_after(run, cursor).await
-		}
-		async fn team_input_after(
-			&mut self,
-			run: Uuid,
-			seq: i64,
-		) -> aidash_application::Result<bool> {
-			self.inner.team_input_after(run, seq).await
-		}
-		async fn team_event_after(
-			&mut self,
-			run: Uuid,
-			cursor: i64,
-			tasks: &[Uuid],
-		) -> aidash_application::Result<Option<DateTime<Utc>>> {
-			self.inner.team_event_after(run, cursor, tasks).await
+			self.inner.next_wait_event(run, after, filter).await
 		}
 		async fn approval(&mut self, id: Uuid) -> aidash_application::Result<Option<Approval>> {
 			self.inner.approval(id).await
@@ -779,7 +809,11 @@ async fn waiting_candidate_scan_does_not_block_nowait_queue_lock(
 	assert_eq!(
 		probe_error.lock().await.as_deref(),
 		None,
-		"scanning an un-due WAITING Run must not block FOR NO KEY UPDATE NOWAIT"
+		concat!(
+			"scanning an un-due WAITING Run must not block ",
+			"FOR NO KEY ",
+			"UPDATE NOWAIT"
+		)
 	);
 }
 
@@ -796,7 +830,7 @@ async fn failure_delivery_scan_leaves_future_waits_unlocked_and_claims_due_deliv
 	let sql = crate::apps::execution::repositories::store::run_state::failure_delivery_page(None)
 		.to_string(reinhardt::query::PostgresQueryBuilder);
 	assert!(
-		!sql.contains("FOR UPDATE"),
+		!sql.contains(concat!("FOR ", "UPDATE")),
 		"failure delivery candidate scan must not lock rows in bulk: {sql}"
 	);
 

@@ -97,6 +97,34 @@ fn parser_completion_preserves_the_original_and_schedules_only_a_receipt(mut rec
 }
 
 #[rstest]
+fn a_lost_extraction_starts_anew_until_its_last_attempt(mut record: Record) {
+	let mut operations = std::collections::BTreeSet::new();
+	for attempt in 2..=3 {
+		record.data["instance"] = json!("runner");
+		record.data["document_job"] = json!({"operation_id":"old"});
+		record.data["dispatch_pending"] = json!(true);
+		lose_extraction(&mut record, true);
+		assert_eq!(record.state, "extracting");
+		assert_eq!(view(&record).unwrap().extraction_attempt, Some(attempt));
+		assert!(record.data["instance"].is_null() && record.data["document_job"].is_null());
+		assert_eq!(record.data["dispatch_pending"], false);
+		assert!(operations.insert(record.data["operation_id"].as_str().unwrap().to_owned()));
+	}
+	lose_extraction(&mut record, true);
+	assert_eq!(record.state, "failed");
+	let shown = view(&record).unwrap();
+	assert_eq!(shown.extraction_state.as_deref(), Some("runtime_lost"));
+	assert_eq!(shown.extraction_attempt, None);
+}
+
+#[rstest]
+fn a_lost_extraction_fails_at_once_while_nothing_can_be_sent(mut record: Record) {
+	lose_extraction(&mut record, false);
+	assert_eq!(record.state, "failed");
+	assert_eq!(record.data["extraction_state"], "runtime_lost");
+}
+
+#[rstest]
 fn receipt_pages_advance_over_failed_rows_and_wrap_at_the_end() {
 	let page = vec![
 		(Uuid::from_u128(1), json!({})),

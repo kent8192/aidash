@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """App Pod supervisor for Tenant Apps (#1658).
 
-Responsibilities:
-- Expose `GET /_health` readiness reporting.
-- Launch the mounted `/app/pkg` Deno App Server via `host.ts` with
-  `--no-prompt --cached-only --allow-net=api.aidash.internal --allow-read=/app/pkg,...`
-  over a private Unix domain socket inside `/tmp`.
-- Proxy HTTP requests to the App Server, forwarding `X-Aidash-Viewer-Token` and
-  HTMX headers while stripping internal token headers from all responses.
-- Expose a loopback-only bundled Script tool runner (`POST /_tools/<name>`)
-  supporting Python (`python3 -I`) and TypeScript (Deno, zero permissions for
-  `pure` tools). Rejects `shell` tools and `external:*` / `agent:*` effects, and
-  terminates child process groups immediately if the HTTP client disconnects.
+- Launches the App Server of the mounted package with Deno via `host.ts`, over a
+  private Unix socket. It may reach only the App API, through the Egress gateway
+  that `HTTP_PROXY` names, and read only its package.
+- Answers `GET /_health` once the App Server serves.
+- Proxies every other request to it, and strips Aidash's internal headers from
+  the responses.
+- Ends when the App Server ends, so that Kubernetes starts both again, and lets
+  open requests finish when it is told to stop.
+
+Aidash checked the package before it sent it, and `receive.py` checked its digest.
+A screen's bundled tools run through `call_tool.py`.
 """
 
 from __future__ import annotations
@@ -21,7 +21,6 @@ import http.client
 import json
 import os
 import pathlib
-import select
 import shutil
 import signal
 import socket
@@ -32,7 +31,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import urlparse
 
 DEFAULT_API_URL = "http://api.aidash.internal/"
 DEFAULT_API_HOST = "api.aidash.internal"
@@ -40,17 +39,11 @@ DEFAULT_PKG_DIR = "/app/pkg"
 DEFAULT_HOST_TS = pathlib.Path(__file__).resolve().parent / "host.ts"
 
 MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024
-MAX_TOOL_OUTPUT_BYTES = 8 * 1024 * 1024
-POLL_INTERVAL_SECONDS = 0.05
 TERMINATE_GRACE_SECONDS = 0.5
-HEALTH_TIMEOUT_SECONDS = 15.0
+HEALTH_TIMEOUT_SECONDS = 90.0
+# An idle connection must not hold up the end of the Pod for longer.
+CLIENT_TIMEOUT_SECONDS = 30.0
 
-AIDASH_DATA_KINDS = frozenset(
-    {"tasks", "runs", "drive", "people", "duties", "decisions", "spend", "settings"}
-)
-ALLOWED_BUNDLED_LANGUAGES = frozenset({"python", "typescript", "deno"})
-FORBIDDEN_SHELL_LANGUAGES = frozenset({"shell", "sh", "bash", "zsh"})
-LOOPBACK_IPS = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1"})
 
 HOP_BY_HOP_HEADERS = frozenset(
     {
@@ -79,7 +72,7 @@ STRIPPED_RESPONSE_HEADERS = frozenset(
 
 
 class PodValidationError(ValueError):
-    """Raised when an app manifest or bundled Script tool violates App Pod policy."""
+    """The mounted package cannot be served."""
 
     def __init__(self, code: str, message: str, status: int = 403) -> None:
         super().__init__(message)
@@ -97,45 +90,6 @@ def strip_internal_headers(headers: list[tuple[str, str]]) -> list[tuple[str, st
             continue
         cleaned.append((name, value))
     return cleaned
-
-
-def validate_declared_effect(effect: Any) -> str:
-    """Validate one unified Declared Effect for an App Pod or bundled Script tool."""
-    if not isinstance(effect, str) or not effect or any(c.isspace() for c in effect):
-        raise PodValidationError("invalid_effect", f"Invalid declared effect: {effect!r}", 400)
-    if effect.startswith("external:"):
-        raise PodValidationError(
-            "forbidden_effect",
-            f"Bundled tools and App Pods cannot declare external effect {effect!r}.",
-            403,
-        )
-    if effect.startswith("agent:"):
-        raise PodValidationError(
-            "forbidden_effect",
-            f"Bundled tools and App Pods cannot declare agent effect {effect!r}.",
-            403,
-        )
-    if effect in {"records:read", "records:write", "notify"}:
-        return effect
-    if effect.startswith("aidash:"):
-        kind = effect.split(":", 1)[1]
-        if kind in AIDASH_DATA_KINDS:
-            return effect
-        raise PodValidationError("invalid_effect", f"Unknown aidash data kind: {effect!r}", 400)
-    if effect.startswith("model:"):
-        model_name = effect.split(":", 1)[1]
-        if model_name:
-            return effect
-        raise PodValidationError("invalid_effect", f"Empty model name in effect: {effect!r}", 400)
-    raise PodValidationError("invalid_effect", f"Unknown declared effect: {effect!r}", 400)
-
-
-def validate_effects_list(effects: Any) -> list[str]:
-    if effects is None:
-        return []
-    if not isinstance(effects, list):
-        raise PodValidationError("invalid_effect", "declared_effects must be a list.", 400)
-    return [validate_declared_effect(item) for item in effects]
 
 
 def resolve_inside_package(pkg_dir: pathlib.Path, rel_path: str) -> pathlib.Path:
@@ -165,72 +119,11 @@ def load_app_manifest(pkg_dir: pathlib.Path) -> dict[str, Any]:
         raise PodValidationError("invalid_manifest", f"Failed to parse app.json: {exc}", 500) from exc
     if not isinstance(manifest, dict):
         raise PodValidationError("invalid_manifest", "app.json must be a JSON object.", 500)
-    validate_effects_list(manifest.get("declared_effects", []))
     entry = manifest.get("entry", "server.ts")
     entry_path = resolve_inside_package(pkg_dir, entry)
     if not entry_path.is_file():
         raise PodValidationError("missing_entry", f"Entry module not found: {entry}", 500)
     return manifest
-
-
-def validate_bundled_tool(
-    manifest: dict[str, Any], pkg_dir: pathlib.Path, tool_name: str
-) -> dict[str, Any]:
-    """Find and policy-check a bundled Script tool declared in app.json."""
-    tools = manifest.get("bundled_tools", [])
-    if not isinstance(tools, list):
-        raise PodValidationError("invalid_manifest", "bundled_tools must be a list.", 500)
-
-    app_id = str(manifest.get("id", ""))
-    matched: dict[str, Any] | None = None
-    for item in tools:
-        if not isinstance(item, dict):
-            continue
-        name = item.get("name")
-        if not isinstance(name, str) or not name:
-            continue
-        qualified = f"{app_id}.{name}" if app_id else name
-        if tool_name == name or tool_name == qualified:
-            matched = item
-            break
-
-    if matched is None:
-        raise PodValidationError(
-            "tool_not_found", f"Bundled tool {tool_name!r} is not declared.", 404
-        )
-
-    raw_lang = matched.get("language", matched.get("runtime", ""))
-    lang = raw_lang.lower().strip() if isinstance(raw_lang, str) else ""
-    if lang in FORBIDDEN_SHELL_LANGUAGES:
-        raise PodValidationError(
-            "shell_tool_forbidden",
-            f"Bundled tool {tool_name!r} uses forbidden shell runtime {raw_lang!r}.",
-            403,
-        )
-    if lang not in ALLOWED_BUNDLED_LANGUAGES:
-        raise PodValidationError(
-            "unsupported_language",
-            f"Bundled tool {tool_name!r} uses unsupported runtime {raw_lang!r}.",
-            400,
-        )
-
-    effects = validate_effects_list(matched.get("declared_effects", []))
-    entry = matched.get("entry")
-    if not isinstance(entry, str) or not entry:
-        raise PodValidationError(
-            "invalid_tool", f"Bundled tool {tool_name!r} is missing an entry path.", 400
-        )
-    entry_path = resolve_inside_package(pkg_dir, entry)
-    if not entry_path.is_file():
-        raise PodValidationError(
-            "missing_tool_entry", f"Bundled tool entry not found: {entry}", 404
-        )
-    return {
-        "name": matched["name"],
-        "language": lang,
-        "entry_path": entry_path,
-        "declared_effects": effects,
-    }
 
 
 def api_net_allowlist(api_url: str) -> tuple[str, bool]:
@@ -276,235 +169,14 @@ def build_deno_command(
         "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
         "DENO_DIR": os.environ.get("DENO_DIR", "/tmp/deno-dir"),
     }
+    # Deno itself sends fetches through the proxy. The app cannot read its address.
+    if proxy := os.environ.get("HTTP_PROXY"):
+        env["HTTP_PROXY"] = proxy
     if is_override:
         cmd.append("--allow-env=AIDASH_API_URL")
         env["AIDASH_API_URL"] = api_url
     cmd.extend([str(host_ts), str(pkg_dir), str(sock_path), entry])
     return cmd, env
-
-
-def build_tool_command(
-    *,
-    tool: dict[str, Any],
-    python_bin: str,
-    deno_bin: str,
-    api_url: str,
-    viewer_token: str,
-) -> tuple[list[str], dict[str, str]]:
-    """Build the isolated subprocess command and env for a bundled Script tool."""
-    lang = tool["language"]
-    entry_path: pathlib.Path = tool["entry_path"]
-    effects: list[str] = tool["declared_effects"]
-    is_pure = len(effects) == 0
-
-    env = {
-        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-        "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
-        "DENO_DIR": os.environ.get("DENO_DIR", "/tmp/deno-dir"),
-    }
-
-    if lang == "python":
-        cmd = [python_bin, "-I", str(entry_path)]
-        if not is_pure:
-            env["AIDASH_API_URL"] = api_url
-            if viewer_token:
-                env["AIDASH_VIEWER_TOKEN"] = viewer_token
-        return cmd, env
-
-    # TypeScript via Deno: zero permissions when pure.
-    cmd = [deno_bin, "run", "--no-prompt", "--cached-only"]
-    if not is_pure:
-        allow_net, _ = api_net_allowlist(api_url)
-        cmd.append(f"--allow-net={allow_net}")
-        cmd.append("--allow-env=AIDASH_API_URL,AIDASH_VIEWER_TOKEN")
-        env["AIDASH_API_URL"] = api_url
-        if viewer_token:
-            env["AIDASH_VIEWER_TOKEN"] = viewer_token
-    cmd.append(str(entry_path))
-    return cmd, env
-
-
-def terminate_process_group(
-    proc: subprocess.Popen[bytes], grace_seconds: float = TERMINATE_GRACE_SECONDS
-) -> None:
-    """Terminate a subprocess and its entire process group cleanly."""
-    if proc.poll() is not None:
-        return
-    try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        return
-    deadline = time.monotonic() + grace_seconds
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            return
-        time.sleep(0.02)
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    try:
-        proc.wait(timeout=2.0)
-    except subprocess.TimeoutExpired:
-        pass
-
-
-def client_disconnected(sock: socket.socket) -> bool:
-    """Detect EOF or RST on an HTTP socket while waiting to emit a response."""
-    try:
-        readable, _, errored = select.select([sock], [], [sock], 0)
-        if errored:
-            return True
-        if not readable:
-            return False
-        peek = sock.recv(1, socket.MSG_PEEK)
-        return peek == b""
-    except (BlockingIOError, InterruptedError):
-        return False
-    except OSError:
-        return True
-
-
-def _drain_stream(stream: Any, limit: int, chunks: list[bytes], overflow: list[bool]) -> None:
-    total = 0
-    try:
-        while True:
-            chunk = stream.read(65536)
-            if not chunk:
-                break
-            if total < limit:
-                keep = chunk[: limit - total]
-                chunks.append(keep)
-                total += len(keep)
-                if len(keep) < len(chunk):
-                    overflow[0] = True
-            else:
-                overflow[0] = True
-    finally:
-        try:
-            stream.close()
-        except OSError:
-            pass
-
-
-def _write_stdin(stream: Any, payload: bytes) -> None:
-    try:
-        if payload:
-            stream.write(payload)
-        stream.flush()
-    except OSError:
-        pass
-    finally:
-        try:
-            stream.close()
-        except OSError:
-            pass
-
-
-def run_bundled_tool_process(
-    *,
-    cmd: list[str],
-    env: dict[str, str],
-    input_bytes: bytes,
-    conn: socket.socket | None,
-    timeout_seconds: float | None = None,
-    viewer_token: str = "",
-) -> tuple[str, int, bytes]:
-    """Run a bundled tool subprocess and kill it immediately on client disconnect.
-
-    Returns a tuple `(status, http_code, json_body_bytes)` where `status` is one
-    of `"ok"`, `"canceled"`, `"timeout"`, or `"error"`.
-    """
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=env,
-        start_new_session=True,
-        shell=False,
-    )
-    stdout_chunks: list[bytes] = []
-    stderr_chunks: list[bytes] = []
-    stdout_overflow = [False]
-    stderr_overflow = [False]
-
-    writer = threading.Thread(
-        target=_write_stdin, args=(proc.stdin, input_bytes), daemon=True
-    )
-    out_reader = threading.Thread(
-        target=_drain_stream,
-        args=(proc.stdout, MAX_TOOL_OUTPUT_BYTES, stdout_chunks, stdout_overflow),
-        daemon=True,
-    )
-    err_reader = threading.Thread(
-        target=_drain_stream,
-        args=(proc.stderr, 65536, stderr_chunks, stderr_overflow),
-        daemon=True,
-    )
-    writer.start()
-    out_reader.start()
-    err_reader.start()
-
-    deadline = (time.monotonic() + timeout_seconds) if timeout_seconds is not None else None
-    try:
-        while proc.poll() is None:
-            if conn is not None and client_disconnected(conn):
-                terminate_process_group(proc)
-                return ("canceled", 499, b"")
-            if deadline is not None and time.monotonic() >= deadline:
-                terminate_process_group(proc)
-                err_body = json.dumps(
-                    {"error": "tool_timeout", "message": "Bundled tool exceeded timeout."}
-                ).encode("utf-8")
-                return ("timeout", 504, err_body)
-            time.sleep(POLL_INTERVAL_SECONDS)
-    finally:
-        if proc.poll() is None:
-            terminate_process_group(proc)
-        writer.join(timeout=1.0)
-        out_reader.join(timeout=1.0)
-        err_reader.join(timeout=1.0)
-
-    raw_out = b"".join(stdout_chunks)
-    raw_err = b"".join(stderr_chunks).decode("utf-8", errors="replace")
-    if viewer_token:
-        raw_err = raw_err.replace(viewer_token, "[redacted]")
-
-    if stdout_overflow[0]:
-        return (
-            "error",
-            502,
-            json.dumps(
-                {"error": "output_too_large", "message": "Tool stdout exceeded 8 MiB."}
-            ).encode("utf-8"),
-        )
-    if proc.returncode != 0:
-        return (
-            "error",
-            502,
-            json.dumps(
-                {
-                    "error": "tool_failed",
-                    "exit_code": proc.returncode,
-                    "message": raw_err.strip() or f"Tool exited with code {proc.returncode}.",
-                }
-            ).encode("utf-8"),
-        )
-    try:
-        parsed = json.loads(raw_out.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return (
-            "error",
-            502,
-            json.dumps(
-                {
-                    "error": "invalid_tool_output",
-                    "message": "Bundled tool did not emit valid JSON on stdout.",
-                }
-            ).encode("utf-8"),
-        )
-    return ("ok", 200, json.dumps(parsed).encode("utf-8"))
 
 
 class UnixHTTPConnection(http.client.HTTPConnection):
@@ -530,16 +202,12 @@ class AppPodRuntime:
         pkg_dir: pathlib.Path,
         api_url: str = DEFAULT_API_URL,
         deno_bin: str = "deno",
-        python_bin: str = sys.executable,
         host_ts: pathlib.Path = DEFAULT_HOST_TS,
-        tool_timeout_seconds: float | None = None,
     ) -> None:
         self.pkg_dir = pkg_dir.resolve()
         self.api_url = api_url
         self.deno_bin = deno_bin
-        self.python_bin = python_bin
         self.host_ts = host_ts.resolve()
-        self.tool_timeout_seconds = tool_timeout_seconds
         self.manifest = load_app_manifest(self.pkg_dir)
         self._tmp_dir = pathlib.Path(tempfile.mkdtemp(prefix="aidash-app-pod-")).resolve()
         os.chmod(self._tmp_dir, 0o700)
@@ -574,13 +242,16 @@ class AppPodRuntime:
             for line in self.proc.stdout:
                 if line.strip() == "READY":
                     ready_event.set()
-                    break
+                else:
+                    # An unread pipe would block the app once it is full.
+                    print(line, end="", file=sys.stderr, flush=True)
 
         def _watch_stderr() -> None:
             assert self.proc is not None and self.proc.stderr is not None
             for line in self.proc.stderr:
                 if len(stderr_lines) < 50:
                     stderr_lines.append(line.rstrip())
+                print(line, end="", file=sys.stderr, flush=True)
 
         threading.Thread(target=_watch_stdout, daemon=True).start()
         threading.Thread(target=_watch_stderr, daemon=True).start()
@@ -634,6 +305,7 @@ class AppPodRuntime:
 def make_handler(runtime: AppPodRuntime) -> type[BaseHTTPRequestHandler]:
     class AppPodRequestHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = CLIENT_TIMEOUT_SECONDS
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             # Do not log request lines or headers that could carry sensitive values.
@@ -698,55 +370,6 @@ def make_handler(runtime: AppPodRuntime) -> type[BaseHTTPRequestHandler]:
             ).encode("utf-8")
             self._send_bytes(200 if healthy else 503, body, "application/json")
 
-        def _handle_tool(self, tool_name: str) -> None:
-            client_ip = self.client_address[0]
-            if client_ip not in LOOPBACK_IPS:
-                self._send_json_error(
-                    403, "loopback_only", "Bundled tool endpoint accepts loopback callers only."
-                )
-                return
-            if self.command != "POST":
-                self._send_json_error(405, "method_not_allowed", "Use POST to invoke bundled tools.")
-                return
-            body = self._read_request_body()
-            if body is None:
-                return
-            if body:
-                try:
-                    json.loads(body.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError):
-                    self._send_json_error(400, "invalid_json", "Tool input must be valid JSON.")
-                    return
-            else:
-                body = b"{}"
-
-            try:
-                tool = validate_bundled_tool(runtime.manifest, runtime.pkg_dir, tool_name)
-                viewer_token = self.headers.get("X-Aidash-Viewer-Token", "")
-                cmd, env = build_tool_command(
-                    tool=tool,
-                    python_bin=runtime.python_bin,
-                    deno_bin=runtime.deno_bin,
-                    api_url=runtime.api_url,
-                    viewer_token=viewer_token,
-                )
-            except PodValidationError as exc:
-                self._send_json_error(exc.status, exc.code, exc.message)
-                return
-
-            status, code, payload = run_bundled_tool_process(
-                cmd=cmd,
-                env=env,
-                input_bytes=body,
-                conn=self.connection,
-                timeout_seconds=runtime.tool_timeout_seconds,
-                viewer_token=viewer_token,
-            )
-            if status == "canceled":
-                self.close_connection = True
-                return
-            self._send_bytes(code, payload, "application/json")
-
         def _proxy_to_deno(self) -> None:
             if not runtime.is_healthy():
                 self._send_json_error(503, "app_not_ready", "App Server is not ready.")
@@ -789,10 +412,6 @@ def make_handler(runtime: AppPodRuntime) -> type[BaseHTTPRequestHandler]:
             if parsed.path == "/_health" and self.command in {"GET", "HEAD"}:
                 self._handle_health()
                 return
-            if parsed.path.startswith("/_tools/"):
-                tool_name = unquote(parsed.path[len("/_tools/") :])
-                self._handle_tool(tool_name)
-                return
             self._proxy_to_deno()
 
         def do_GET(self) -> None:  # noqa: N802
@@ -823,7 +442,8 @@ def create_server(
     host: str, port: int, runtime: AppPodRuntime
 ) -> ThreadingHTTPServer:
     server = ThreadingHTTPServer((host, port), make_handler(runtime))
-    server.daemon_threads = True
+    # Closing the server then waits for the requests it has (#1658 d12).
+    server.daemon_threads = False
     return server
 
 
@@ -854,14 +474,22 @@ def main(argv: list[str] | None = None) -> int:
     def _shutdown(_signum: int, _frame: Any) -> None:
         threading.Thread(target=server.shutdown, daemon=True).start()
 
+    def _watch_app() -> None:
+        proc = runtime.proc
+        if proc is not None:
+            proc.wait()
+            server.shutdown()
+
+    threading.Thread(target=_watch_app, daemon=True).start()
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
     try:
         server.serve_forever(poll_interval=0.2)
     finally:
         server.server_close()
+        ended = not runtime.is_healthy()
         runtime.stop()
-    return 0
+    return 1 if ended else 0
 
 
 if __name__ == "__main__":

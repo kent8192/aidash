@@ -9,8 +9,8 @@ use aidash_domain::{
 use chrono::{DateTime, Utc};
 use reinhardt::db::{backends::TransactionExecutor, orm::Model};
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait, Func, JoinType, LockBehavior, LockType, Order,
-	PostgresQueryBuilder, Query, QueryStatementBuilder, TableRef,
+	Alias, Condition, Expr, ExprTrait, Func, JoinType, Order, PostgresQueryBuilder, Query,
+	QueryStatementBuilder, TableRef,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -70,6 +70,9 @@ pub(crate) fn domain(row: DutyRecord) -> Result<Duty> {
 				.watcher
 				.map(|watcher| serde_json::from_value(watcher.0))
 				.transpose()?,
+			router_tool: row.router_tool,
+			watcher_tool: row.watcher_tool,
+			allowed_script_tools: serde_json::from_value(row.allowed_script_tools.0)?,
 		},
 		anchor: row.anchor,
 		next_scheduled_at: row.next_scheduled_at,
@@ -125,6 +128,10 @@ fn write(row: &mut DutyRecord, duty: &Duty) -> Result<()> {
 		.as_ref()
 		.map(|watcher| serde_json::to_value(watcher).map(reinhardt::db::orm::Json))
 		.transpose()?;
+	row.router_tool = definition.router_tool.clone();
+	row.watcher_tool = definition.watcher_tool.clone();
+	row.allowed_script_tools =
+		reinhardt::db::orm::Json(serde_json::to_value(&definition.allowed_script_tools)?);
 	row.watcher_next_at = duty.watcher_next_at;
 	row.anchor = duty.anchor;
 	row.next_scheduled_at = duty.next_scheduled_at;
@@ -188,6 +195,9 @@ pub(crate) async fn insert(
 		.watcher(None)
 		.watcher_next_at(None)
 		.template(None)
+		.router_tool(None)
+		.watcher_tool(None)
+		.allowed_script_tools(reinhardt::db::orm::Json(Value::Array(vec![])))
 		.finish();
 	write(&mut row, duty)?;
 	DutyRecord::objects()
@@ -374,15 +384,31 @@ async fn record(
 	id: Uuid,
 	lock: bool,
 ) -> Result<Option<DutyRecord>> {
-	let query = DutyRecord::objects()
-		.filter(DutyRecord::field_tenant().eq(tenant.to_owned()))
-		.filter(DutyRecord::field_id().eq(id));
-	let rows = if lock {
-		query.select_for_update().all_with_executor(tx).await
+	if lock {
+		let query = Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(Alias::new(DutyRecord::table_name()))
+			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.to_owned();
+		crate::database::lock_order::queries::query_optional_model::<DutyRecord>(
+			tx,
+			crate::database::lock_order::LockResource::Duties,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			query,
+		)
+		.await
 	} else {
-		query.all_with_executor(tx).await
-	};
-	Ok(rows.map_err(framework)?.pop())
+		Ok(DutyRecord::objects()
+			.filter(DutyRecord::field_tenant().eq(tenant.to_owned()))
+			.filter(DutyRecord::field_id().eq(id))
+			.all_with_executor(tx)
+			.await
+			.map_err(framework)?
+			.pop())
+	}
 }
 
 pub(crate) async fn load(
@@ -453,14 +479,15 @@ pub(crate) async fn delete(tx: &mut dyn TransactionExecutor, tenant: &str, id: U
 	let Some(row) = record(tx, tenant, id, true).await? else {
 		return Err(Error::NotFound("duty not found".into()));
 	};
+	// Lock order (ADR 0256): the Duty, its triggers, its Tasks, then their Runs.
+	super::duty_events::delete_duty_secrets(tx, tenant, id).await?;
+	preserve_flow_ancestry(tx, tenant, id).await?;
 	// Its open Router and Watcher Tasks stop before their script rows go
 	// with it (#1011).
 	super::duty_scripts::cancel_open(tx, tenant, row.id).await?;
-	preserve_flow_ancestry(tx, tenant, id).await?;
 	// Ticks go with their Duty through the cascading key; its Budgets go
 	// too, while its spend stays in the ledger (#1012).
 	crate::apps::identity::repositories::budgets::delete_for_duty(tx, tenant, row.id).await?;
-	super::duty_events::delete_duty_secrets(tx, tenant, id).await?;
 	DutyRecord::objects()
 		.delete_with_executor(tx, row.id)
 		.await
@@ -500,15 +527,19 @@ async fn preserve_flow_ancestry(
 	.scalar_one(&mut *tx)
 	.await?;
 	if let Some(parent) = parent {
-		native::query(
-			&Query::update()
-				.table(Alias::new("tasks"))
-				.value_expr(Alias::new("deleted_duty_parent_id"), Expr::value(parent))
-				.and_where(Expr::col("tenant").eq(tenant))
-				.and_where(Expr::col("duty_id").eq(Expr::value(duty)))
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::execute_ordered_update(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Tasks,
+			crate::database::lock_order::LockMode::Update,
+			|tasks| {
+				tasks
+					.and_where(Expr::col("tenant").eq(tenant))
+					.and_where(Expr::col("duty_id").eq(Expr::value(duty)));
+			},
+			|update| {
+				update.value_expr(Alias::new("deleted_duty_parent_id"), Expr::value(parent));
+			},
 		)
-		.execute(&mut *tx)
 		.await?;
 	}
 	Ok(())
@@ -649,22 +680,20 @@ pub(crate) async fn lock_registrations(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 ) -> Result<()> {
-	use reinhardt::db::orm::execution::convert_values;
 	use reinhardt::query::{IntoIden, SimpleExpr};
-	let (sql, values) = Query::select()
-		.expr(SimpleExpr::FunctionCall(
-			"pg_advisory_xact_lock".into_iden(),
-			vec![SimpleExpr::FunctionCall(
-				"hashtextextended".into_iden(),
-				vec![
-					Expr::value(tenant.to_owned()).into(),
-					Expr::value(DUTY_LOCK).into(),
-				],
-			)],
-		))
-		.build(PostgresQueryBuilder);
-	tx.execute(&sql, convert_values(values)).await?;
-	Ok(())
+	crate::database::lock_order::advisory_xact(
+		tx,
+		crate::database::lock_order::LockResource::AdvisoryDutyRegistration,
+		crate::database::lock_order::LockKey::Text(tenant.to_owned()),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![
+				Expr::value(tenant.to_owned()).into(),
+				Expr::value(DUTY_LOCK).into(),
+			],
+		)],
+	)
+	.await
 }
 
 /// The Duty `requester` installed from a template with this install request
@@ -935,14 +964,22 @@ pub(crate) async fn settle_tick(
 	status: TickStatus,
 	now: DateTime<Utc>,
 ) -> Result<bool> {
-	let Some(mut row) = DutyTickRecord::objects()
-		.filter(DutyTickRecord::field_tenant().eq(tenant.to_owned()))
-		.filter(DutyTickRecord::field_id().eq(tick))
-		.select_for_update()
-		.all_with_executor(tx)
-		.await
-		.map_err(framework)?
-		.pop()
+	let query = Query::select()
+		.column(reinhardt::query::ColumnRef::Asterisk)
+		.from(Alias::new(DutyTickRecord::table_name()))
+		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+		.and_where(Expr::col("id").eq(Expr::value(tick)))
+		.to_owned();
+	let Some(mut row) =
+		crate::database::lock_order::queries::query_optional_model::<DutyTickRecord>(
+			tx,
+			crate::database::lock_order::LockResource::DutyTicks,
+			vec![crate::database::lock_order::LockKey::Uuid(tick)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			query,
+		)
+		.await?
 	else {
 		return Ok(false);
 	};
@@ -1029,19 +1066,22 @@ pub(crate) async fn claim(
 	id: Uuid,
 	now: DateTime<Utc>,
 ) -> Result<Option<Duty>> {
-	let ids: Vec<Uuid> = native::query_scalar(
-		&Query::select()
+	let ids: Vec<Uuid> = crate::database::lock_order::locked_ids(
+		&mut *tx,
+		crate::database::lock_order::LockResource::Duties,
+		vec![crate::database::lock_order::LockKey::Uuid(id)],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::SkipLocked),
+		Query::select()
 			.column(Alias::new("id"))
 			.from(Alias::new("duties"))
 			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
 			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.and_where(Expr::col("halt").is_null())
 			.and_where(Expr::col("next_fire_at").lte(Expr::value(now)))
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::SkipLocked)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
+		"id",
 	)
-	.scalar_all(&mut *tx)
 	.await?;
 	if ids.is_empty() {
 		return Ok(None);
@@ -1066,6 +1106,75 @@ pub(crate) enum Stop<'a> {
 	Tenant,
 }
 
+fn keeps_existing_halt(target: Halt, current: Option<Halt>) -> bool {
+	match target {
+		// A paused Duty stays paused when its Thread or space goes;
+		// resuming it then refuses until that is changed.
+		Halt::ThreadDeleted | Halt::ScratchSpaceUnusable => current.is_some(),
+		Halt::RequesterLeft => matches!(current, Some(Halt::RequesterLeft | Halt::TenantDeleted)),
+		// A Duty already stopped keeps its reason through a Tenant
+		// Deletion and its restore, such as one waiting for a successor.
+		_ => current.is_some(),
+	}
+}
+
+/// Limits `query` to the Duties `stop` reaches. Discovery and the lock both use
+/// it: a Duty whose Requester, Thread or space changed between the two is left.
+fn reached(query: &mut reinhardt::query::SelectStatement, tenant: &str, stop: Stop<'_>) {
+	query.and_where(Expr::col("tenant").eq(tenant.to_owned()));
+	match stop {
+		Stop::Requester(subject) => {
+			query.and_where(Expr::col("requester").eq(subject.to_owned()));
+		}
+		Stop::Thread(thread) => {
+			query.and_where(Expr::col("thread_id").eq(Expr::value(thread)));
+		}
+		Stop::ScratchSpace(space, _) => {
+			query.and_where(Expr::col("scratch_space_id").eq(Expr::value(space)));
+		}
+		Stop::Flow(ids) => {
+			query.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)));
+		}
+		Stop::Tenant => {}
+	}
+}
+
+/// Unlocked discovery query for `stop()` so already-halted rows are never locked
+/// and rows are acquired once in ascending primary-key order.
+fn stop_candidate_query(
+	tenant: &str,
+	stop: Stop<'_>,
+) -> Option<(
+	reinhardt::query::SelectStatement,
+	Halt,
+	Option<String>,
+	bool,
+)> {
+	let mut select = Query::select();
+	select
+		.columns([Alias::new("id"), Alias::new("halt")])
+		.from(Alias::new(DutyRecord::table_name()));
+	let (halt, skip_locked) = match stop {
+		Stop::Requester(_) => (Halt::RequesterLeft, false),
+		// Deleting a Thread or a Scratch Space holds its row, and a tick holds
+		// its Duty while it reads that row: waiting here could deadlock. A Duty
+		// a tick holds is skipped; that tick then finds the Thread or space
+		// deleted and stops it.
+		Stop::Thread(_) => (Halt::ThreadDeleted, true),
+		Stop::ScratchSpace(..) => (Halt::ScratchSpaceUnusable, true),
+		Stop::Tenant => (Halt::TenantDeleted, false),
+		Stop::Flow([]) => return None,
+		Stop::Flow(_) => (Halt::Paused, false),
+	};
+	reached(&mut select, tenant, stop);
+	select.order_by(Alias::new("id"), Order::Asc);
+	let reason = match stop {
+		Stop::ScratchSpace(_, reason) => Some(reason.to_owned()),
+		_ => None,
+	};
+	Some((select, halt, reason, skip_locked))
+}
+
 /// Stops the Duties `stop` reaches and returns them. A Duty already
 /// waiting for a successor, or stopped with the Tenant, keeps that reason, and
 /// Tenant Deletion leaves every stopped Duty's reason as it was.
@@ -1075,85 +1184,67 @@ pub(crate) async fn stop(
 	stop: Stop<'_>,
 	now: DateTime<Utc>,
 ) -> Result<Vec<Duty>> {
-	let query = DutyRecord::objects().filter(DutyRecord::field_tenant().eq(tenant.to_owned()));
-	let (query, halt) = match stop {
-		Stop::Requester(subject) => (
-			query.filter(DutyRecord::field_requester().eq(subject.to_owned())),
-			Halt::RequesterLeft,
-		),
-		Stop::Thread(thread) => (
-			query.filter(DutyRecord::field_thread_id().eq(thread)),
-			Halt::ThreadDeleted,
-		),
-		Stop::ScratchSpace(space, _) => (
-			query.filter(DutyRecord::field_scratch_space_id().eq(Some(space))),
-			Halt::ScratchSpaceUnusable,
-		),
-		Stop::Tenant => (query, Halt::TenantDeleted),
-		Stop::Flow(ids) => (
-			query.filter(DutyRecord::field_id().is_in(ids.to_vec())),
-			Halt::Paused,
-		),
+	let Some((select, halt, reason, skip_locked)) = stop_candidate_query(tenant, stop) else {
+		return Ok(vec![]);
 	};
-	// Deleting a Thread or a Scratch Space holds its row, and a tick holds
-	// its Duty while it reads that row: waiting here could deadlock. A Duty
-	// a tick holds is skipped; that tick then finds the Thread or space
-	// deleted and stops it.
-	let unheld = match stop {
-		Stop::Thread(thread) => Some(("thread_id", thread)),
-		Stop::ScratchSpace(space, _) => Some(("scratch_space_id", space)),
-		Stop::Requester(_) | Stop::Tenant | Stop::Flow(_) => None,
-	};
-	let query = match unheld {
-		Some((column, value)) => {
-			let free: Vec<Uuid> = native::query_scalar(
-				&Query::select()
-					.column(Alias::new("id"))
-					.from(Alias::new("duties"))
-					.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-					.and_where(Expr::col(column).eq(Expr::value(value)))
-					.lock(LockType::Update)
-					.lock_behavior(LockBehavior::SkipLocked)
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_all(&mut *tx)
+	// Discover candidates without row locks first so already-halted Duties are
+	// skipped before locking, then lock and update each remaining row once in
+	// ascending ID order instead of double-locking a bulk batch.
+	let discovered: Vec<(Uuid, Option<String>)> =
+		native::query_as(&select.to_string(PostgresQueryBuilder))
+			.columns(&["id", "halt"])
+			.fetch_all(&mut *tx)
 			.await?;
-			if free.is_empty() {
-				return Ok(vec![]);
-			}
-			query.filter(DutyRecord::field_id().is_in(free))
+	let mut pending = Vec::new();
+	for (id, raw_halt) in discovered {
+		let current = raw_halt.as_deref().map(Halt::parse).transpose()?;
+		if !keeps_existing_halt(halt, current) {
+			pending.push(id);
 		}
-		None => query,
-	};
-	let reason = match stop {
-		Stop::ScratchSpace(_, reason) => Some(reason.to_owned()),
-		_ => None,
-	};
-	let rows = query
-		.select_for_update()
-		.all_with_executor(tx)
-		.await
-		.map_err(framework)?;
+	}
+	let ids = crate::database::lock_order::SortedIds::new(pending);
+	if ids.is_empty() {
+		return Ok(vec![]);
+	}
+	let behavior = skip_locked.then_some(crate::database::lock_order::NonBlocking::SkipLocked);
 	let mut stopped = vec![];
-	for row in rows {
-		let mut duty = domain(row)?;
-		let keep = match halt {
-			// A paused Duty stays paused when its Thread or space goes;
-			// resuming it then refuses until that is changed.
-			Halt::ThreadDeleted | Halt::ScratchSpaceUnusable => duty.halt.is_some(),
-			Halt::RequesterLeft => {
-				matches!(duty.halt, Some(Halt::RequesterLeft | Halt::TenantDeleted))
-			}
-			// A Duty already stopped keeps its reason through a Tenant
-			// Deletion and its restore, such as one waiting for a successor.
-			_ => duty.halt.is_some(),
+	for id in ids.iter().copied() {
+		let mut query = Query::select();
+		query
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(Alias::new(DutyRecord::table_name()))
+			.and_where(Expr::col("id").eq(Expr::value(id)));
+		reached(&mut query, tenant, stop);
+		let Some(mut row) =
+			crate::database::lock_order::queries::query_optional_model::<DutyRecord>(
+				tx,
+				crate::database::lock_order::LockResource::Duties,
+				vec![crate::database::lock_order::LockKey::Uuid(id)],
+				crate::database::lock_order::LockMode::Update,
+				behavior,
+				query,
+			)
+			.await?
+		else {
+			continue;
 		};
-		if keep {
+		let current = row.halt.as_deref().map(Halt::parse).transpose()?;
+		if keeps_existing_halt(halt, current) {
 			continue;
 		}
-		duty.stop_because(halt, reason.clone(), now);
-		duty.updated_at = now;
-		stopped.push(save(tx, tenant, &duty).await?);
+		row.halt = Some(halt.as_str().to_owned());
+		row.halted_at = Some(now);
+		row.halt_reason = reason.clone();
+		if halt != Halt::RequesterLeft {
+			row.successor = None;
+		}
+		row.updated_at = now;
+		row.revision += 1;
+		DutyRecord::objects()
+			.save_with_executor(tx, &row)
+			.await
+			.map_err(framework)?;
+		stopped.push(domain(row)?);
 	}
 	Ok(stopped)
 }

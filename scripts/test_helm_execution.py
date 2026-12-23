@@ -441,15 +441,41 @@ class ChartsTest(unittest.TestCase):
             self.assertIn({'name': 'tmp', 'mountPath': '/tmp'}, container['volumeMounts'])
             self.assertIn({'name': 'tmp', 'emptyDir': {'sizeLimit': '64Mi'}}, pod['volumes'])
 
+    def test_archive_spool_volume_and_process_budget_come_from_one_size(self):
+        # A Task Layer checkpoint of 1.81 GB does not fit the 64Mi /tmp (#2101).
+        path = '/var/lib/aidash/archive-spool'
+        for size, budget in ((None, 2 * 1024**3), ('768Mi', 768 * 1024**2), ('3Ti', 3 * 1024**4)):
+            values = {'archiveSpool': {'sizeLimit': size}} if size else {}
+            if size == '3Ti':
+                values['resources'] = {key: {'ephemeral-storage': '4Ti'} for key in ('requests', 'limits')}
+            objects = render(self.aidash, dict(self.base, server=values, worker=values))
+            for role in ('server', 'worker'):
+                with self.subTest(role=role, size=size):
+                    pod = select(objects, 'Deployment', '-aidash-' + role)['spec']['template']['spec']
+                    container = pod['containers'][0]
+                    env = {item['name']: item.get('value') for item in container['env']}
+                    self.assertEqual(env['AIDASH_ARCHIVE_SPOOL_DIR'], path)
+                    self.assertEqual(env['AIDASH_ARCHIVE_SPOOL_BYTES'], str(budget))
+                    self.assertIn({'name': 'archive-spool', 'mountPath': path}, container['volumeMounts'])
+                    self.assertIn({'name': 'archive-spool', 'emptyDir': {'sizeLimit': size or '2Gi'}}, pod['volumes'])
+                    default = '4Gi' if role == 'server' else '5Gi'
+                    self.assertEqual(container['resources']['limits']['ephemeral-storage'],
+                                     '4Ti' if size == '3Ti' else default)
+        # Beside the 2Gi worker spool and /tmp, 3008Mi leaves nothing of 5Gi for logs.
+        for invalid in ('0Gi', '2G', '1.5Gi', '', None, '3008Mi'):
+            with self.subTest(invalid=invalid), self.assertRaises(subprocess.CalledProcessError):
+                render(self.aidash, dict(self.base, worker={'archiveSpool': {'sizeLimit': invalid}}))
+
     def test_worker_spool_is_private_disk_with_room_for_tmp_and_logs(self):
         custom = {
             'spool': {'path': '/data/inference', 'sizeLimit': '768Mi', 'maxBytes': 700000000},
+            'archiveSpool': {'sizeLimit': '256Mi'},
             'resources': {'requests': {'ephemeral-storage': '1Gi'}, 'limits': {'ephemeral-storage': '1536Mi'}},
         }
         for kind, worker, path, size, budget, request, limit in (
-            ('Deployment', {}, '/var/lib/aidash/spool', '2Gi', 2 * 1024**3, '3Gi', '3Gi'),
+            ('Deployment', {}, '/var/lib/aidash/spool', '2Gi', 2 * 1024**3, '5Gi', '5Gi'),
             ('Deployment', {'spool': {'sizeLimit': '768Mi'}}, '/var/lib/aidash/spool',
-             '768Mi', 768 * 1024**2, '3Gi', '3Gi'),
+             '768Mi', 768 * 1024**2, '5Gi', '5Gi'),
             ('StatefulSet', custom, '/data/inference', '768Mi', 700000000, '1Gi', '1536Mi'),
         ):
             with self.subTest(kind=kind, worker=worker):
@@ -482,14 +508,14 @@ class ChartsTest(unittest.TestCase):
         mount = next(m for m in container['volumeMounts'] if m['mountPath'] == '/var/lib/aidash/spool')
         volume = next(v for v in pod['volumes'] if v['name'] == mount['name'])
         self.assertEqual(volume['emptyDir'], {'sizeLimit': '1Gi'})
-        self.assertEqual(container['resources']['requests']['ephemeral-storage'], '2Gi')
-        self.assertEqual(container['resources']['limits']['ephemeral-storage'], '2Gi')
+        self.assertEqual(container['resources']['requests']['ephemeral-storage'], '4Gi')
+        self.assertEqual(container['resources']['limits']['ephemeral-storage'], '4Gi')
         disabled = render(self.aidash, dict(self.base, server={'spool': {'enabled': False}}))
         self.assertFalse(any(name.startswith('AIDASH_WORKER_SPOOL_')
                              for name in self.container_env(disabled, '-aidash-server')))
         for server in (
             {'spool': {'path': '/tmp'}},
-            {'spool': {'sizeLimit': '1984Mi'}},  # 2Gi minus /tmp leaves no room for logs.
+            {'spool': {'sizeLimit': '1984Mi'}},  # 4Gi minus the archive spool and /tmp leaves no room for logs.
             {'resources': {'limits': {'ephemeral-storage': None}}},
         ):
             with self.subTest(server=server), self.assertRaises(subprocess.CalledProcessError):
@@ -511,9 +537,9 @@ class ChartsTest(unittest.TestCase):
             {'spool': {'sizeLimit': '0Mi'}},
             {'spool': {'maxBytes': 0}},
             {'spool': {'sizeLimit': '1Gi', 'maxBytes': 1024**3 + 1}},
-            {'spool': {'sizeLimit': '3008Mi'}},  # 3Gi minus /tmp leaves no room for logs.
+            {'spool': {'sizeLimit': '3008Mi'}},  # 5Gi minus the archive spool and /tmp leaves no room for logs.
             {'resources': {'requests': {'ephemeral-storage': '0'}}},
-            {'resources': {'requests': {'ephemeral-storage': '4Gi'}}},
+            {'resources': {'requests': {'ephemeral-storage': '6Gi'}}},
             {'resources': {'limits': {'ephemeral-storage': None}}},
         ):
             with self.subTest(worker=worker), self.assertRaises(subprocess.CalledProcessError):
@@ -734,6 +760,11 @@ class ChartsTest(unittest.TestCase):
         gateway = select(objects, 'Deployment', '-egress')['spec']
         self.assertEqual(gateway['selector']['matchLabels'], service['selector'])
         self.assertEqual(gateway['template']['spec']['containers'][0]['args'], ['aidash', 'egress-gateway'])
+        # It signs App API tokens as the server does, and gets no other key of that Secret.
+        self.assertIn({'name': 'AIDASH_APP_API_TOKEN_KEY', 'valueFrom': {'secretKeyRef': {
+            'name': self.base['existingSecret'], 'key': 'AIDASH_APP_API_TOKEN_KEY', 'optional': True}}},
+            gateway['template']['spec']['containers'][0]['env'])
+        self.assertNotIn('envFrom', gateway['template']['spec']['containers'][0])
         resources = gateway['template']['spec']['containers'][0]['resources']
         self.assertEqual((resources['requests']['memory'], resources['limits']['memory']), ('2Gi', '2Gi'))
         hpa = select(objects, 'HorizontalPodAutoscaler', '-egress')['spec']
@@ -782,6 +813,60 @@ class ChartsTest(unittest.TestCase):
             'podSelector': {'matchLabels': {'aidash-external-agent': 'true'}},
         }, ingress['from'])
 
+    def test_app_pods_answer_only_the_preview_gateway_and_reach_only_the_egress_gateway(self):
+        execution = {'sandboxImage': 'sandbox' + DIGEST, 'sandboxNamespace': 'fixture-sandbox',
+                     'runner': {'enabled': True, 'existingSecret': 'app-runner', 'image': 'control' + DIGEST,
+                                'appPods': {'image': 'apps' + DIGEST}},
+                     'guard': {'enabled': True, 'image': 'control' + DIGEST},
+                     'egress': {'enabled': True, 'clusterIP': '10.96.0.90', 'port': 8950},
+                     'pods': {'enabled': True, 'helperImage': 'control' + DIGEST, 'storageClassName': 'bounded'}}
+        def named(objects, name):
+            return [value for value in objects if value['kind'] == 'NetworkPolicy'
+                    and value['metadata']['name'] == name]
+        token_key = {'name': 'AIDASH_APP_API_TOKEN_KEY', 'valueFrom': {'secretKeyRef': {
+            'name': 'fixture', 'key': 'AIDASH_APP_API_TOKEN_KEY', 'optional': True}}}
+        for in_process, component in ((False, 'preview'), (True, 'server')):
+            with self.subTest(in_process=in_process):
+                preview = {'enabled': True, 'domain': 'aidashusercontent.app', 'inProcess': in_process}
+                objects = render(self.aidash, dict(self.base, execution=execution, preview=preview))
+                data = select(objects, 'ConfigMap', '-execution-profile')['data']
+                self.assertEqual(json.loads(data['profile.json'])['runner']['app_pods'], {'image': 'apps' + DIGEST})
+                self.assertEqual(json.loads(data['execution-pods.json'])['proxy_endpoint'], 'http://10.96.0.90:8950')
+                (policy,) = named(objects, 'fixture-app-pods')
+                self.assertEqual(policy['metadata']['namespace'], 'fixture-sandbox')
+                def peer(role):
+                    return {
+                        'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'environment'}},
+                        'podSelector': {'matchLabels': {'app.kubernetes.io/instance': 'fixture',
+                                                        'app.kubernetes.io/component': role}}}
+                self.assertEqual(policy['spec'], {
+                    'podSelector': {'matchLabels': {'aidash-app-pod': 'true'}},
+                    'policyTypes': ['Ingress', 'Egress'],
+                    'ingress': [{'from': [peer(component)], 'ports': [{'protocol': 'TCP', 'port': 8080}]}],
+                    'egress': [{'to': [peer('egress')], 'ports': [{'protocol': 'TCP', 'port': 8950}]}]})
+                # The policy of Live previews opens other ports, so it leaves App Pods out.
+                (live,) = named(objects, 'fixture-preview-sandbox')
+                self.assertIn({'key': 'aidash-app-pod', 'operator': 'DoesNotExist'},
+                              live['spec']['podSelector']['matchExpressions'])
+                (runner,) = named(objects, 'fixture-execution-runner')
+                callers = runner['spec']['ingress'][0]['from'][0]['podSelector']['matchExpressions'][0]['values']
+                self.assertEqual('preview' in callers, not in_process)
+                # A gateway gets the key of App API tokens and no other entry of the Secret.
+                for name in ['fixture-egress'] + ([] if in_process else ['fixture-preview']):
+                    (gateway,) = [value for value in objects if value['kind'] == 'Deployment'
+                                  and value['metadata']['name'] == name]
+                    (container,) = gateway['spec']['template']['spec']['containers']
+                    self.assertIn(token_key, container['env'], name)
+                    self.assertNotIn('envFrom', container)
+        plain = dict(execution, runner={key: value for key, value in execution['runner'].items() if key != 'appPods'})
+        objects = render(self.aidash, dict(self.base, execution=plain))
+        self.assertNotIn('app_pods', json.loads(select(objects, 'ConfigMap', '-execution-profile')['data']['profile.json'])['runner'])
+        self.assertEqual(named(objects, 'fixture-app-pods'), [])
+        for bad in (dict(execution, runner=dict(execution['runner'], appPods={'image': 'apps:latest'})),
+                    dict(execution, egress={'enabled': False})):
+            with self.assertRaises(subprocess.CalledProcessError):
+                render(self.aidash, dict(self.base, execution=bad))
+
     def test_external_agent_jobs_wires_gateway_from_egress_or_explicit_overrides(self):
         acp = {'enabled': True, 'image': 'acp' + DIGEST, 'storageClassName': 'csi-rwop',
                'proxyIP': '192.0.2.20', 'proxyPort': 3128}
@@ -828,6 +913,38 @@ class ChartsTest(unittest.TestCase):
         plain_objects = render(self.aidash, dict(self.base, execution=plain), 'app', namespace='tenant-app')
         plain_profile = json.loads(select(plain_objects, 'ConfigMap', '-execution-profile')['data']['profile.json'])
         self.assertNotIn('gateway_ip', plain_profile['runner']['external_agent_jobs'])
+
+    def test_external_agent_snapshots_are_opt_in_and_can_read_their_storage_class(self):
+        acp = {'enabled': True, 'image': 'acp' + DIGEST, 'storageClassName': 'csi-rwop',
+               'proxyIP': '192.0.2.20', 'proxyPort': 3128}
+
+        def objects(settings):
+            execution = {'sandboxImage': 'sandbox' + DIGEST,
+                         'runner': {'enabled': True, 'existingSecret': 'app-runner', 'image': 'control' + DIGEST,
+                                    'externalAgentJobs': settings},
+                         'guard': {'enabled': True, 'image': 'control' + DIGEST}}
+            return render(self.aidash, dict(self.base, execution=execution), 'app', namespace='tenant-app')
+
+        def profile(rendered):
+            return json.loads(select(rendered, 'ConfigMap', '-execution-profile')['data']['profile.json'])
+
+        plain = objects(acp)
+        self.assertNotIn('snapshot_strategy', profile(plain)['runner']['external_agent_jobs'])
+        self.assertFalse([value for value in plain if value['kind'] == 'ClusterRole'
+                          and value['metadata']['name'].endswith('-external-agent-storage')])
+
+        clones = objects({**acp, 'snapshotStrategy': 'csi_clone'})
+        settings = profile(clones)['runner']['external_agent_jobs']
+        self.assertEqual(settings['snapshot_strategy'], 'csi_clone')
+        self.assertEqual(settings['snapshot_harnesses'], [])
+        self.assertEqual(settings['snapshot_wait_seconds'], 120)
+        self.assertEqual(select(clones, 'ClusterRole', '-external-agent-storage')['rules'], [
+            {'apiGroups': ['storage.k8s.io'], 'resources': ['storageclasses'],
+             'resourceNames': ['csi-rwop'], 'verbs': ['get']}])
+        for invalid in ({'snapshotStrategy': 'shared'}, {'snapshotHarnesses': ['gemini']},
+                        {'snapshotWaitSeconds': 0}):
+            with self.subTest(invalid=invalid), self.assertRaises(subprocess.CalledProcessError):
+                objects({**acp, **invalid})
 
     def test_egress_refuses_an_unconfigured_address_runner_or_managed_store(self):
         execution = {'sandboxImage': 'sandbox' + DIGEST,
@@ -892,6 +1009,17 @@ class ChartsTest(unittest.TestCase):
             service = select(objects, 'Service', '-backend')['spec']
             self.assertEqual(service['selector']['app.kubernetes.io/component'], 'server')
             self.assertIn(8444, [p['port'] for p in service['ports']])
+            # Script tools reach the App API through the gateway (#1657).
+            self.assertEqual(env['AIDASH_APP_API_URL']['value'],
+                             env['AIDASH_SECRET_ATTACHER_HOST']['value'].join(('http://', ':8080/')))
+            self.assertIn(8080, [p['port'] for p in service['ports']])
+        guarded = render(self.aidash, dict(self.base, execution=execution, providerCredentials={'settings': postgres},
+                                           backendIngress={'podSelectors': [{'aidash.run/edge': 'env'}]}))
+        gateway = select(guarded, 'Deployment', '-egress')['spec']['selector']['matchLabels']
+        gateway = {key: value for key, value in gateway.items() if key != 'aidash.run/egress-ip-group'}
+        admitted = select(guarded, 'NetworkPolicy', '-backend')['spec']['ingress'][0]
+        self.assertIn({'podSelector': {'matchLabels': gateway}}, admitted['from'])
+        self.assertEqual(admitted['ports'], [{'protocol': 'TCP', 'port': 8080}])
         store = {'kind': 'secret_manager', 'byok_project_id': 'aidash-byok-1', 'environment_id': 'pr-1'}
         tenant = {'endpoint': 'https://tenant-broker.run.app', 'issuer': 'aidash-server',
                   'audience': 'pr-1-tsec', 'kid': 'server-key-1'}
@@ -1239,6 +1367,9 @@ class ChartsTest(unittest.TestCase):
             container = guard['containers'][0]
             path = next(volume['hostPath']['path'] for volume in guard['volumes'] if volume['name'] == 'state')
             self.assertEqual(path, '/var/lib/aidash-node-guard/' + release)
+            # The guard mounts no state directory that another release can also mount.
+            self.assertEqual([volume['hostPath']['path'] for volume in guard['volumes']
+                              if volume['hostPath']['path'].startswith('/var/lib/aidash-node-guard')], [path])
             self.assertIn({'name': 'AIDASH_GUARD_STATE', 'value': path}, container['env'])
             self.assertIn({'name': 'state', 'mountPath': path}, container['volumeMounts'])
             self.assertEqual(container['readinessProbe']['exec']['command'], ['/opt/aidash/aidash-node-guard', 'ready'])

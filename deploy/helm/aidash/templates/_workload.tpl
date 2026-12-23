@@ -63,7 +63,7 @@ spec:
 {{- mulf (trimSuffix $unit $quantity | float64) (get $scales $unit | default 1) -}}
 {{- end -}}
 
-{{- /* ADR 0246. The Pod limit covers both disk emptyDirs and container logs.
+{{- /* ADR 0246. The Pod limit covers every disk emptyDir and container logs.
 The server spools too: it renders WAV for uncached compressed audio when a Run
 admits a message. Return the process budget as decimal bytes, or zero when
 spooling is off. Takes the role name and its values. */ -}}
@@ -87,8 +87,10 @@ spooling is off. Takes the role name and its values. */ -}}
     {{- fail (printf "%s.spool.maxBytes (%d) must be positive and fit within %s.spool.sizeLimit (%s)" $role $budget $role $spool.sizeLimit) -}}
   {{- end -}}
 {{- end -}}
-{{- if le $limit (addf $size (mulf .tmpMiB 1048576)) -}}
-  {{- fail (printf "%s.resources.limits.ephemeral-storage (%v) must leave room for logs beyond the spool (%d bytes) and /tmp (%dMi)" $role $maximum $size .tmpMiB) -}}
+{{- /* The archive spool (ADR 0255 section 4) is a volume of the same Pod. */ -}}
+{{- $archive := include "aidash.quantityBytes" (dict "name" (printf "%s.archiveSpool.sizeLimit" $role) "value" .settings.archiveSpool.sizeLimit) | float64 | int64 -}}
+{{- if le $limit (addf $size $archive (mulf .tmpMiB 1048576)) -}}
+  {{- fail (printf "%s.resources.limits.ephemeral-storage (%v) must leave room for logs beyond the spool (%d bytes), the archive spool (%d bytes) and /tmp (%dMi)" $role $maximum $size $archive .tmpMiB) -}}
 {{- end -}}
 {{- $budget -}}
 {{- end -}}
@@ -192,4 +194,20 @@ readOnly: true
 
 {{- define "aidash.workloadReady" -}}
 exec: { command: [python3, -I, /opt/aidash/workload_enrol.py, --ready, {{ . | toString | quote }}] }
+{{- end -}}
+
+{{- define "aidash.runnerCallers" -}}
+{{- $callers := list "server" "worker" "migration" -}}
+{{- if and .Values.preview.enabled (not .Values.preview.inProcess) .Values.execution.runner.appPods.image -}}
+{{- $callers = append $callers "preview" -}}
+{{- end -}}
+{{- toJson $callers -}}
+{{- end -}}
+
+{{- /* A gateway that signs or checks App API tokens gets their key and no other
+entry of the server's Secret. */ -}}
+{{- define "aidash.appApiKeyEnv" -}}
+{{- with .Values.server.existingSecret | default .Values.existingSecret -}}
+- { name: AIDASH_APP_API_TOKEN_KEY, valueFrom: { secretKeyRef: { name: {{ . | quote }}, key: AIDASH_APP_API_TOKEN_KEY, optional: true } } }
+{{- end -}}
 {{- end -}}

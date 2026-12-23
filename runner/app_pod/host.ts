@@ -93,7 +93,8 @@ async function main(): Promise<void> {
           });
         }
         return stripInternalHeaders(response);
-      } catch {
+      } catch (error) {
+        console.error(error);
         return new Response("App Server failed to handle the request.", {
           status: 500,
           headers: { "content-type": "text/plain; charset=utf-8" },

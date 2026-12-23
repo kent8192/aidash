@@ -17,15 +17,19 @@ export type EventSource =
   | "watcher"
   | "topic"
   | "delayed";
-/** A Router's or Watcher's code (#1011): Python or shell that runs without
- *  a model. */
-export type ScriptLanguage = "python" | "shell";
+/** A Router's or Watcher's code (#1011): it runs without a model. */
+export type ScriptLanguage = "python" | "shell" | "typescript";
 export type Script = { language: ScriptLanguage; source: string };
 export type Watcher = {
-  script: Script;
+  /** Missing when the Duty's `watcher_tool` names a Script tool. */
+  script?: Script | null;
+  /** The least time between two runs. */
   every_seconds: number;
   while_busy?: "skip" | "all";
+  /** The clock times it runs at; without it, it runs every `every_seconds`. */
+  cron?: WatcherCron | null;
 };
+export type WatcherCron = { expression: string; time_zone: string };
 /** What a Router decided about one event. */
 export type RouterAction =
   | { action: "drop" }
@@ -67,8 +71,10 @@ export type ScriptVersion = {
   id: string;
   duty_id: string;
   role: "router" | "watcher";
-  language: ScriptLanguage;
-  source: string;
+  language?: ScriptLanguage;
+  source?: string;
+  /** The Script tool version it named, in place of code (#1657). */
+  tool?: string;
   every_seconds: number | null;
   author: string;
   created_at: string;
@@ -111,6 +117,12 @@ export type Duty = {
   router?: Script | null;
   /** Polls an outside service on its own interval and reports events. */
   watcher?: Watcher | null;
+  /** The exact Script tool versions it names in place of code, as
+   *  `id@version` (#1657). */
+  router_tool?: string | null;
+  watcher_tool?: string | null;
+  /** The Script tool versions its inline scripts may call. */
+  allowed_script_tools?: string[];
   /** The named Scratch Space its Tasks work in; null for the Node's own
    *  space (#1274). */
   scratch_space_id?: string | null;
@@ -197,23 +209,33 @@ export type DutyForm = {
   pauseAfterFailures: string;
   /** The Router, when the Duty has one. */
   routerOn: boolean;
-  routerLanguage: ScriptLanguage;
+  routerLanguage: ScriptProgram;
   routerSource: string;
+  /** The Script tool version, as id@version, when the language is "tool". */
+  routerTool: string;
   /** The Watcher, when the Duty has one. */
   watcherOn: boolean;
-  watcherLanguage: ScriptLanguage;
+  watcherLanguage: ScriptProgram;
   watcherSource: string;
+  watcherTool: string;
   watcherEveryMinutes: string;
   watcherWhileBusy: "skip" | "all";
+  /** The clock times of the Watcher being edited; the form keeps them. */
+  watcherCron?: WatcherCron | null;
+  /** The Script tool versions inline scripts may call, one per line. */
+  allowedScriptTools: string;
   /** A named Scratch Space id; "" for the Node's own space. */
   scratchSpace: string;
   /** The Playbook the Duty runs as written, as id@version; "" for none. */
   playbook: string;
 };
+/** What a Router or Watcher runs: code in a language, or a Script tool. */
+export type ScriptProgram = ScriptLanguage | "tool";
 export type FormProblem =
   | "router"
   | "watcher"
   | "watcher_interval"
+  | "script_tool"
   | "title"
   | "mission"
   | "procedure"
@@ -242,11 +264,14 @@ export function emptyForm(timeZone: string): DutyForm {
     routerOn: false,
     routerLanguage: "python",
     routerSource: "",
+    routerTool: "",
     watcherOn: false,
     watcherLanguage: "python",
     watcherSource: "",
+    watcherTool: "",
     watcherEveryMinutes: "5",
     watcherWhileBusy: "skip",
+    allowedScriptTools: "",
     scratchSpace: "",
     playbook: "",
   };
@@ -270,16 +295,24 @@ export function formOf(duty: Duty): DutyForm {
     approvalMode: duty.approval_mode ?? "default",
     maxLatenessMinutes: String(Math.round(duty.max_lateness_seconds / 60)),
     pauseAfterFailures: String(duty.pause_after_failures),
-    routerOn: Boolean(duty.router),
-    routerLanguage: duty.router?.language ?? "python",
+    routerOn: Boolean(duty.router || duty.router_tool),
+    routerLanguage: duty.router_tool
+      ? "tool"
+      : (duty.router?.language ?? "python"),
     routerSource: duty.router?.source ?? "",
+    routerTool: duty.router_tool ?? "",
     watcherOn: Boolean(duty.watcher),
-    watcherLanguage: duty.watcher?.script.language ?? "python",
-    watcherSource: duty.watcher?.script.source ?? "",
+    watcherLanguage: duty.watcher_tool
+      ? "tool"
+      : (duty.watcher?.script?.language ?? "python"),
+    watcherSource: duty.watcher?.script?.source ?? "",
+    watcherTool: duty.watcher_tool ?? "",
     watcherEveryMinutes: duty.watcher
       ? String(Math.round(duty.watcher.every_seconds / 60))
       : "5",
     watcherWhileBusy: duty.watcher?.while_busy === "all" ? "all" : "skip",
+    watcherCron: duty.watcher?.cron ?? null,
+    allowedScriptTools: (duty.allowed_script_tools ?? []).join("\n"),
     scratchSpace: duty.scratch_space_id ?? "",
     playbook: duty.playbook
       ? duty.playbook.id + "@" + duty.playbook.version
@@ -296,6 +329,30 @@ function scriptProblem(source: string): boolean {
     source.includes("\0") ||
     new TextEncoder().encode(source).length > MAX_SCRIPT_BYTES
   );
+}
+
+/** An exact Script tool version: a range or `latest` names none. */
+const SCRIPT_TOOL =
+  /^[A-Za-z0-9][A-Za-z0-9._-]*@\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/;
+
+function allowedTools(form: DutyForm): string[] {
+  return form.allowedScriptTools
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
+
+/** The Script tool versions the form names, wherever it names them. */
+function namedTools(form: DutyForm): string[] {
+  return [
+    ...(form.routerOn && form.routerLanguage === "tool"
+      ? [form.routerTool.trim()]
+      : []),
+    ...(form.watcherOn && form.watcherLanguage === "tool"
+      ? [form.watcherTool.trim()]
+      : []),
+    ...allowedTools(form),
+  ];
 }
 
 const CRON_FIELD = /^[\w*,/-]+$/;
@@ -326,32 +383,58 @@ export function formProblems(form: DutyForm): FormProblem[] {
   const lateness = Number(form.maxLatenessMinutes);
   if (!Number.isInteger(lateness) || lateness < 1 || lateness > 7 * 24 * 60)
     problems.push("lateness");
-  if (form.routerOn && scriptProblem(form.routerSource))
+  if (
+    form.routerOn &&
+    form.routerLanguage !== "tool" &&
+    scriptProblem(form.routerSource)
+  )
     problems.push("router");
   if (form.watcherOn) {
-    if (scriptProblem(form.watcherSource)) problems.push("watcher");
+    if (form.watcherLanguage !== "tool" && scriptProblem(form.watcherSource))
+      problems.push("watcher");
     // A Watcher runs every minute at most often, and at least once a year.
     const minutes = Number(form.watcherEveryMinutes);
     if (!Number.isInteger(minutes) || minutes < 1 || minutes > 366 * 24 * 60)
       problems.push("watcher_interval");
   }
+  const allowed = allowedTools(form);
+  if (
+    !namedTools(form).every((tool) => SCRIPT_TOOL.test(tool)) ||
+    new Set(allowed).size !== allowed.length
+  )
+    problems.push("script_tool");
   return problems;
 }
 
 function routerOf(form: DutyForm): Script | undefined {
-  return form.routerOn
+  return form.routerOn && form.routerLanguage !== "tool"
     ? { language: form.routerLanguage, source: form.routerSource }
+    : undefined;
+}
+
+/** The Script tool that takes the place of the Router's or Watcher's code. */
+function toolOf(form: DutyForm, role: "router" | "watcher") {
+  return form[`${role}On`] && form[`${role}Language`] === "tool"
+    ? form[`${role}Tool`].trim()
     : undefined;
 }
 
 function watcherOf(form: DutyForm): Watcher | undefined {
   return form.watcherOn
     ? {
-        script: { language: form.watcherLanguage, source: form.watcherSource },
+        ...(form.watcherLanguage === "tool"
+          ? {}
+          : {
+              script: {
+                language: form.watcherLanguage,
+                source: form.watcherSource,
+              },
+            }),
         every_seconds: Number(form.watcherEveryMinutes) * 60,
         ...(form.watcherWhileBusy === "skip"
           ? {}
           : { while_busy: form.watcherWhileBusy }),
+        ...(form.watcherCron ? { cron: form.watcherCron } : {}),
       }
     : undefined;
 }
@@ -372,6 +455,13 @@ export function definitionOf(form: DutyForm) {
     pause_after_failures: Number(form.pauseAfterFailures),
     ...(routerOf(form) ? { router: routerOf(form) } : {}),
     ...(watcherOf(form) ? { watcher: watcherOf(form) } : {}),
+    ...(toolOf(form, "router") ? { router_tool: toolOf(form, "router") } : {}),
+    ...(toolOf(form, "watcher")
+      ? { watcher_tool: toolOf(form, "watcher") }
+      : {}),
+    ...(allowedTools(form).length > 0
+      ? { allowed_script_tools: allowedTools(form) }
+      : {}),
     ...(form.scratchSpace ? { scratch_space_id: form.scratchSpace } : {}),
     ...(form.playbook ? { playbook: dutyReference(form.playbook) } : {}),
   };
@@ -442,6 +532,9 @@ export function patchOf(form: DutyForm, original?: Duty) {
           }
         : watcher
       : { kind: "none" as const },
+    router_tool: toolOf(form, "router") ?? { kind: "none" as const },
+    watcher_tool: toolOf(form, "watcher") ?? { kind: "none" as const },
+    allowed_script_tools: allowedTools(form),
     scratch_space_id: form.scratchSpace || ("default" as const),
     playbook: form.playbook ? dutyReference(form.playbook) : null,
   };
@@ -509,6 +602,57 @@ export function triggerSummary(trigger: Trigger | null, ja: boolean): string {
   if (minutes % 60 === 0)
     return ja ? `${minutes / 60}時間ごと` : `every ${minutes / 60} h`;
   return ja ? `${minutes}分ごと` : `every ${minutes} min`;
+}
+
+const WEEKDAYS = {
+  ja: ["日", "月", "火", "水", "木", "金", "土"],
+  en: [
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+  ],
+};
+const WEEKDAY_NAMES = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
+
+/** Clock times in words when they are hourly, daily, weekly or monthly, else
+ *  the cron expression itself. */
+export function clockSummary(cron: WatcherCron, ja: boolean): string {
+  const fields = cron.expression.trim().split(/\s+/);
+  const [minute, hour, day, month, weekday] = fields;
+  const number = (text: string, max: number) =>
+    /^\d{1,2}$/.test(text) && Number(text) <= max ? Number(text) : undefined;
+  const at = number(minute, 59);
+  const zone = ` (${cron.time_zone})`;
+  if (fields.length !== 5 || at === undefined || month !== "*")
+    return cron.expression + zone;
+  const two = (value: number) => String(value).padStart(2, "0");
+  if (hour === "*" && day === "*" && weekday === "*")
+    return (ja ? `毎時${at}分` : `every hour at :${two(at)}`) + zone;
+  const atHour = number(hour, 23);
+  if (atHour === undefined) return cron.expression + zone;
+  const time = `${two(atHour)}:${two(at)}`;
+  if (day === "*" && weekday === "*")
+    return (ja ? `毎日 ${time}` : `every day at ${time}`) + zone;
+  const named = WEEKDAY_NAMES.indexOf(weekday.toUpperCase());
+  const dayOfWeek = named >= 0 ? named : number(weekday, 7);
+  if (day === "*" && dayOfWeek !== undefined)
+    return (
+      (ja
+        ? `毎週${WEEKDAYS.ja[dayOfWeek % 7]}曜 ${time}`
+        : `every ${WEEKDAYS.en[dayOfWeek % 7]} at ${time}`) + zone
+    );
+  const dayOfMonth = number(day, 31);
+  if (dayOfMonth && weekday === "*")
+    return (
+      (ja
+        ? `毎月${dayOfMonth}日 ${time}`
+        : `on day ${dayOfMonth} of every month at ${time}`) + zone
+    );
+  return cron.expression + zone;
 }
 
 export const haltCopy: Record<Halt, { ja: string; en: string }> = {

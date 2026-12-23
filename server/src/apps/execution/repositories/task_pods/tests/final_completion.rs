@@ -1,5 +1,8 @@
 //! Completion without another Stint, with real completion events and immutable child deltas.
 use super::*;
+use crate::apps::execution::{
+	repositories::task_pods::publication::fixtures, test_database::DatabaseFuture,
+};
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::{NewTask, Task, TaskStatus, Thread, deliverable::Completion};
 use serde_json::json;
@@ -44,6 +47,34 @@ impl Family {
 		}
 	}
 
+	/// A Card with one Work Queue item, whose own Task is the family's parent.
+	/// The dispatcher makes that Task in a Subnode, a Thread `nested` in the Card.
+	async fn item(db: &DatabaseFixture, nested: bool) -> (Self, Uuid, String) {
+		use crate::authorization::execution::conductor::work_queues::pass_tests;
+		let (mut store, scope, card) = pass_tests::queue_card(db, &["reader"]).await;
+		let blobs = tempfile::tempdir().unwrap();
+		store.capabilities = store
+			.capabilities
+			.clone()
+			.with_blob_store(std::sync::Arc::new(
+				aidash_integrations::blob_store::LocalBlobStore::new(blobs.path()).unwrap(),
+			));
+		let mut thread = store.thread(&scope, card).await.unwrap();
+		if nested {
+			thread = subnode(&store, &scope, &thread).await;
+		}
+		let parent = running(&store, &scope, thread.id, None).await;
+		let item = pass_tests::dispatched_item(&store, &scope, card, parent.id).await;
+		let family = Self {
+			store,
+			scope,
+			thread,
+			parent,
+			_blobs: blobs,
+		};
+		(family, card, item)
+	}
+
 	// Seed the detached result a child would otherwise obtain by reading a Pod.
 	// The actual completion transaction assigns its ordering and persists its Message.
 	async fn child(&self, bytes: &'static [u8], paths: &[&str], activity: i64) -> (Uuid, Digest) {
@@ -65,37 +96,21 @@ impl Family {
 			Some(self.parent.id),
 		)
 		.await;
-		let d = Digest::from_bytes(sha2::Sha256::digest(bytes).into());
-		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
 		let space = self.thread.scratch_space_id;
-		let lower = base(&self.store, &mut tx, "acme", space).await.unwrap();
-		bases::store_content(
-			&self.store,
-			&mut tx,
-			"acme",
-			d,
-			bytes.len() as u64,
-			Box::pin(std::io::Cursor::new(bytes)),
-		)
-		.await
-		.unwrap();
+		let lower = bases::ensure(&self.store, "acme", space).await.unwrap();
+		let d = fixtures::store_blobs(&self.store, "acme", [bytes.to_vec()]).await[0];
 		let files = paths.iter().map(|p| (p.to_string(), d)).collect();
-		let version = bases::version(
-			&self.store,
-			&mut tx,
-			"acme",
-			space,
-			&SpaceBaseManifest::new(files).unwrap(),
-			false,
-		)
-		.await
-		.unwrap();
+		let version = fixtures::store_version(&self.store, "acme", space, files, false).await;
+		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
 		let mut layer = new_layer(
 			Uuid::new_v4(),
 			"acme",
 			space,
 			child.id,
-			lower.id,
+			SpaceAncestor {
+				id: lower.id,
+				seq: None,
+			},
 			&lower,
 			None,
 			0,
@@ -145,14 +160,18 @@ impl Family {
 	}
 
 	async fn complete(&self, task: Uuid) -> String {
-		let key = format!("complete-{task}");
+		self.complete_as(task, &format!("complete-{task}")).await
+	}
+
+	/// Complete `task` in the attempt that `key` names.
+	async fn complete_as(&self, task: Uuid, key: &str) -> String {
 		self.store
 			.complete_from_run(
 				&self.scope,
 				task,
 				"alice",
-				&key,
-				&Completion::new(task, &key, "done".into(), None),
+				key,
+				&Completion::new(task, key, "done".into(), None),
 				Default::default(),
 				None,
 				&[],
@@ -161,6 +180,65 @@ impl Family {
 			.unwrap()
 			.1
 			.text
+	}
+
+	/// A Layer of `task` that no sandbox used.
+	async fn unfolded_layer(&self, task: Uuid) {
+		let space = self.thread.scratch_space_id;
+		let lower = bases::ensure(&self.store, "acme", space).await.unwrap();
+		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
+		let layer = new_layer(
+			Uuid::new_v4(),
+			"acme",
+			space,
+			task,
+			SpaceAncestor {
+				id: lower.id,
+				seq: None,
+			},
+			&lower,
+			None,
+			0,
+		);
+		lifecycle::insert_without_volume(&mut tx, layer)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+	}
+
+	async fn hold_fold(&self, task: Uuid, pending: bool) {
+		sqlx::query("UPDATE execution_task_layers SET fold_pending = $1 WHERE task_id = $2")
+			.bind(pending)
+			.bind(task)
+			.execute(self.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	}
+
+	/// What a completed `task`'s Fold records when its copy cannot be read.
+	async fn refuse_fold(&self, task: Uuid) {
+		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
+		crate::apps::workspaces::models::Message::record_fold(
+			&mut *tx,
+			Completion::message_id(task, &format!("complete-{task}")),
+			"\n\nnot folded",
+			&aidash_domain::scratch::fold::FoldResult::Refused("unreadable".into()),
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+
+	/// How the attempt of the Work Queue item whose own Task is `task` settled.
+	async fn item_settlement(
+		&self,
+		task: Uuid,
+	) -> Option<aidash_domain::settlement::SettlementOutcome> {
+		let mut tx = self.store.pool.begin(&self.scope).await.unwrap();
+		crate::apps::execution::repositories::settlement::latest_for_task_in(&mut *tx, task)
+			.await
+			.unwrap()
+			.map(|record| record.outcome().clone())
 	}
 
 	async fn layer(&self, id: Uuid) -> Option<TaskLayer> {
@@ -174,14 +252,55 @@ impl Family {
 	}
 
 	async fn current_files(&self) -> fold::Files {
-		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
-		let row = base(&self.store, &mut tx, "acme", self.thread.scratch_space_id)
+		let row = bases::ensure(&self.store, "acme", self.thread.scratch_space_id)
 			.await
 			.unwrap();
 		fold::load_base(&self.store, "acme", &row.digest, row.manifest_bytes as u64)
 			.await
 			.unwrap()
 	}
+}
+
+/// A Subnode's Thread in `card`, which only a conducted Card can have.
+async fn subnode(store: &Store, scope: &TenancyScope, card: &Thread) -> Thread {
+	let mut tx = store.control_pool.begin(scope).await.unwrap();
+	crate::database::lock_order::execute_update_for(
+		&mut *tx,
+		crate::database::lock_order::LockResource::Threads,
+		vec![crate::database::lock_order::LockKey::Uuid(card.id)],
+		false,
+		|update| {
+			update
+				.value("conducted", true)
+				.and_where(Expr::col("id").eq(Expr::value(card.id)));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	// Creating a Thread asks for its Node first, which comes before Threads (ADR 0256).
+	let mut tx = store.control_pool.begin(scope).await.unwrap();
+	let thread = store
+		.create_thread_in(
+			&mut tx,
+			crate::store::ThreadInsert {
+				card_thread_id: Some(card.id),
+				id: Uuid::new_v4(),
+				tenant: "acme",
+				node: &card.node,
+				title: "Queue Subnode",
+				scratch_space_id: card.scratch_space_id,
+				created_by: "alice",
+			},
+		)
+		.await
+		.unwrap();
+	store
+		.record_thread_tenant_in(&mut tx, thread.id, "acme", "alice")
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	thread
 }
 
 pub(super) async fn running(
@@ -204,15 +323,19 @@ pub(super) async fn running(
 		.await
 		.unwrap();
 	let mut tx = store.control_pool.begin(scope).await.unwrap();
-	crate::database::native::query(
-		&Query::update()
-			.table("tasks")
-			.value("status", "RUNNING")
-			.value("owner", "alice")
-			.and_where(Expr::col("id").eq(Expr::value(task.id)))
-			.to_string(PostgresQueryBuilder),
+	crate::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		crate::database::lock_order::LockResource::Tasks,
+		vec![crate::database::lock_order::LockKey::Uuid(task.id)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value("status", "RUNNING")
+				.value("owner", "alice")
+				.and_where(Expr::col("id").eq(Expr::value(task.id)));
+		},
 	)
-	.execute(&mut *tx)
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
@@ -271,8 +394,12 @@ async fn publication_orders_pending_children_after_a_historical_result_before_sa
 		);
 	}
 	f.complete_in(&mut tx, f.parent.id).await;
-	// The Fold deletes the child Layers before the deferred INSERT.
+	// The completing transaction leaves the Fold to the feed, which orders
+	// the children by the sequences this commit publishes.
 	tx.commit().await.unwrap();
+	assert!(f.layer(f.parent.id).await.unwrap().fold_pending);
+	assert!(f.current_files().await.is_empty());
+	events::folds(&f.store).await.unwrap();
 	for task in [old, a, b] {
 		assert!(f.layer(task).await.is_none());
 	}
@@ -334,6 +461,7 @@ async fn parent_completion_consumes_children_in_completion_order_and_keeps_confl
 	assert!(layer.retained_bytes.unwrap() > 0);
 	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
 	let version = stint::version(&mut tx, retained).await.unwrap();
+	tx.commit().await.unwrap();
 	let files = fold::load_base(
 		&f.store,
 		"acme",
@@ -355,7 +483,6 @@ async fn parent_completion_consumes_children_in_completion_order_and_keeps_confl
 	for d in [a, b] {
 		assert_eq!(files[&format!("files/{d}")], d);
 	}
-	tx.commit().await.unwrap();
 	assert_eq!(f.complete(f.parent.id).await, message);
 	// The Task end reaches the Layer, which is then Released and can be cleared.
 	events::deliver(&f.store).await.unwrap();
@@ -372,6 +499,443 @@ async fn parent_completion_consumes_children_in_completion_order_and_keeps_confl
 			.is_empty()
 	);
 	tx.commit().await.unwrap();
+}
+
+/// How the Fold of a Work Queue item's Task ends without everything folded.
+#[derive(Clone, Copy, PartialEq)]
+enum Ending {
+	Conflict,
+	/// The changes cannot be evaluated.
+	Refused,
+	/// The Layer is cleared before the Fold runs.
+	Cleared,
+}
+
+/// A Queue Item's attempt that ended because its Fold left something out.
+fn assert_fold_failure(settled: Option<aidash_domain::settlement::SettlementOutcome>) {
+	use aidash_domain::settlement::{
+		BoundaryFailure, FoldFailureCode, QueueItemDisposition, SettlementOutcome,
+	};
+	assert!(
+		matches!(
+			settled,
+			Some(SettlementOutcome::QueueItemAttempt {
+				disposition: QueueItemDisposition::Failed {
+					failure: BoundaryFailure::Fold(FoldFailureCode::Conflict),
+				},
+				..
+			})
+		),
+		"{settled:?}"
+	);
+}
+
+/// Longer than a `.gitignore` that a Fold evaluates.
+static LONG_IGNORE: [u8; (1 << 20) + 1] = [b'#'; (1 << 20) + 1];
+
+/// A Work Queue item is not settled when its Task completes, but by what ends
+/// that Task's Fold: a conflicting or refused Fold, or the loss of the Layer
+/// before it. None of them releases the item as done.
+#[rstest::rstest]
+#[case::conflict(Ending::Conflict, "Fold conflicts:")]
+#[case::refused(Ending::Refused, "Task Layer retained: .gitignore")]
+#[case::cleared(Ending::Cleared, fold::NOT_FOLDED)]
+fn an_item_waits_for_the_fold_of_its_own_task(
+	#[case] ending: Ending,
+	#[case] reason: &'static str,
+	database: DatabaseFuture,
+) {
+	use crate::authorization::execution::conductor::work_queues::pass_tests;
+	use aidash_domain::topology::work_queue::QueueItemStatus;
+	pass_tests::run_settlement_test(database, move |db| async move {
+		let (f, card, item) = Family::item(&db, false).await;
+		let task = f.parent.id;
+		let status = async || pass_tests::item_status(&f.store, &f.scope, card, &item).await;
+		let path = format!("threads/{card}/file");
+		f.child(b"first", &[&path], 100).await;
+		f.child(b"second", &[&path], 200).await;
+		if ending == Ending::Refused {
+			let ignore = format!("threads/{card}/.gitignore");
+			f.child(&LONG_IGNORE, &[&ignore], 300).await;
+		}
+
+		let mut tx = f.store.pool.begin(&f.scope).await.unwrap();
+		f.complete_in(&mut tx, task).await;
+		tx.commit().await.unwrap();
+		assert_eq!(status().await, QueueItemStatus::Running);
+		assert_eq!(f.item_settlement(task).await, None);
+
+		let task = f.store.task(&f.scope, task).await.unwrap();
+		let mut tx = f.store.pool.begin(&f.scope).await.unwrap();
+		assert!(fold::lost(&mut tx, &task).await.unwrap().is_none());
+		tx.commit().await.unwrap();
+		if ending == Ending::Cleared {
+			sqlx::query("DELETE FROM execution_task_layers WHERE task_id = $1")
+				.bind(task.id)
+				.execute(f.store.pool.fixture_driver())
+				.await
+				.unwrap();
+			// What the evaluation pass does for an item whose Fold is gone.
+			let mut tx = f.store.pool.begin(&f.scope).await.unwrap();
+			let completion = fold::lost(&mut tx, &task).await.unwrap().unwrap();
+			fold::settle_item_as(&f.store, &mut tx, &task, &completion)
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+		} else {
+			events::folds(&f.store).await.unwrap();
+		}
+
+		assert_eq!(status().await, QueueItemStatus::FoldConflict);
+		assert_fold_failure(f.item_settlement(task.id).await);
+		let text = f.complete(task.id).await;
+		assert!(text.contains(reason), "{text}");
+	});
+}
+
+/// The dispatcher makes an item's Task in a Subnode, whose Thread is not the
+/// Card. The Fold of that Task waits for whoever writes the Card before it takes
+/// the Space, so a Card Writer that needs the Space next is not held up by it.
+#[rstest::rstest]
+fn the_fold_of_an_items_task_waits_for_the_card_without_the_space(database: DatabaseFuture) {
+	use crate::apps::execution::models::CardHead;
+	use crate::authorization::execution::conductor::work_queues::pass_tests;
+	use aidash_domain::topology::work_queue::QueueItemStatus;
+	use reinhardt::query::{IntoIden as _, SimpleExpr};
+	use tokio::time::{Duration, sleep, timeout};
+	pass_tests::run_settlement_test(database, move |db| async move {
+		let (f, card, item) = Family::item(&db, true).await;
+		assert_ne!(f.thread.id, card);
+		let task = f.parent.id;
+		let status = async || pass_tests::item_status(&f.store, &f.scope, card, &item).await;
+		let path = format!("threads/{}/file", f.thread.id);
+		f.child(b"first", &[&path], 100).await;
+		f.child(b"second", &[&path], 200).await;
+		f.complete(task).await;
+		assert_eq!(status().await, QueueItemStatus::Running);
+		let layer = f.layer(task).await.unwrap();
+		assert!(layer.fold_pending);
+
+		// A Fold refuses to run while its own task holds a transaction, so the
+		// Card Writer begins on another one.
+		let (pool, scope) = (f.store.pool.clone(), f.scope.clone());
+		let mut writer = tokio::spawn(async move { pool.begin(&scope).await.unwrap() })
+			.await
+			.unwrap();
+		assert!(CardHead::lock_ordered(&mut *writer, card).await.unwrap());
+		let backend: i32 = crate::database::native::query_scalar(
+			&Query::select()
+				.expr(SimpleExpr::FunctionCall(
+					"pg_backend_pid".into_iden(),
+					vec![],
+				))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(&mut *writer)
+		.await
+		.unwrap();
+
+		let write = async {
+			timeout(Duration::from_secs(20), async {
+				while !sqlx::query_scalar::<_, bool>(
+					"SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
+				)
+				.bind(backend)
+				.fetch_one(f.store.pool.fixture_driver())
+				.await
+				.unwrap()
+				{
+					sleep(Duration::from_millis(10)).await;
+				}
+			})
+			.await
+			.expect("the Fold never waited for the Card");
+			assert!(
+				Locked::try_slot_in(&mut *writer, "acme", f.thread.scratch_space_id)
+					.await
+					.unwrap(),
+				"the Fold kept the Space while it waited for the Card"
+			);
+			assert_eq!(status().await, QueueItemStatus::Running);
+			writer.commit().await.unwrap();
+		};
+		let (folded, ()) = tokio::join!(fold::complete_pending(&f.store, layer.id), write);
+		folded.unwrap();
+
+		assert!(!f.layer(task).await.unwrap().fold_pending);
+		assert_eq!(status().await, QueueItemStatus::FoldConflict);
+		assert_fold_failure(f.item_settlement(task).await);
+	});
+}
+
+/// A participant's Fold that is refused, before the item's own Task completes or
+/// while that Task's Fold waits for it, keeps the item from being released as
+/// done, although the item's Task has nothing of its own to fold.
+#[rstest::rstest]
+#[case::before(false)]
+#[case::while_waiting(true)]
+fn an_item_is_not_done_when_a_participants_fold_was_refused(
+	#[case] waiting: bool,
+	database: DatabaseFuture,
+) {
+	use crate::authorization::execution::conductor::work_queues::pass_tests;
+	use aidash_domain::topology::work_queue::QueueItemStatus;
+	pass_tests::run_settlement_test(database, move |db| async move {
+		let (f, card, item) = Family::item(&db, false).await;
+		let task = f.parent.id;
+		let child = running(&f.store, &f.scope, card, Some(task)).await.id;
+		if waiting {
+			f.unfolded_layer(child).await;
+		}
+		f.complete(child).await;
+
+		if waiting {
+			// The copy the child's Fold waits for keeps it pending.
+			f.hold_fold(child, true).await;
+			f.complete(task).await;
+			assert_eq!(
+				pass_tests::item_status(&f.store, &f.scope, card, &item).await,
+				QueueItemStatus::Running
+			);
+			assert_eq!(f.item_settlement(task).await, None);
+			f.refuse_fold(child).await;
+			f.hold_fold(child, false).await;
+			events::folds(&f.store).await.unwrap();
+		} else {
+			f.refuse_fold(child).await;
+			f.complete(task).await;
+		}
+
+		assert_eq!(
+			pass_tests::item_status(&f.store, &f.scope, card, &item).await,
+			QueueItemStatus::FoldConflict
+		);
+		assert_fold_failure(f.item_settlement(task).await);
+		let text = f.complete(task).await;
+		assert!(
+			text.contains(&format!("Child Task {child} did not hand over")),
+			"{text}"
+		);
+	});
+}
+
+/// A parent that starts another Stint after a child's Fold was refused is told
+/// so once and can make up for it: its own completion then counts as whole.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_stint_takes_a_childs_refused_fold_over(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let f = Family::new(&db).await;
+	f.unfolded_layer(f.parent.id).await;
+	let child = running(&f.store, &f.scope, f.thread.id, Some(f.parent.id))
+		.await
+		.id;
+	f.complete(child).await;
+	f.refuse_fold(child).await;
+
+	let told = |notices: Vec<String>| {
+		notices
+			.iter()
+			.any(|notice| notice.contains(&format!("Child Task {child} did not hand over")))
+	};
+	let start = || stint::start_task(&f.store, f.parent.id, "acme", Uuid::new_v4());
+	assert!(told(start().await.unwrap()));
+	assert!(!told(start().await.unwrap()));
+	assert_eq!(f.complete(f.parent.id).await, "done");
+}
+
+/// A reopened Task that completes again has two Completion Messages. Its Fold
+/// is recorded on the one it ended with; what the first completion came to
+/// stays as it was.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_fold_is_recorded_on_the_completion_it_belongs_to(#[future] database: DatabaseFixture) {
+	use aidash_domain::scratch::fold::FoldResult;
+	let db = database.await;
+	let f = Family::new(&db).await;
+	let task = f.parent.id;
+	let driver = f.store.pool.fixture_driver();
+	assert_eq!(f.complete(task).await, "done");
+
+	sqlx::query("UPDATE threads SET closed_at = NULL WHERE id = $1")
+		.bind(f.thread.id)
+		.execute(driver)
+		.await
+		.unwrap();
+	sqlx::query("UPDATE tasks SET status = 'RUNNING', completion_key = NULL WHERE id = $1")
+		.bind(task)
+		.execute(driver)
+		.await
+		.unwrap();
+	// Its second attempt's volume vanished before anything was saved.
+	f.unfolded_layer(task).await;
+	sqlx::query("UPDATE execution_task_layers SET lost = true WHERE task_id = $1")
+		.bind(task)
+		.execute(driver)
+		.await
+		.unwrap();
+	let text = f.complete_as(task, "again").await;
+	assert!(text.contains(fold::NOT_FOLDED), "{text}");
+
+	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
+	let mut completions = Vec::new();
+	for key in [format!("complete-{task}"), "again".to_owned()] {
+		let message = crate::apps::workspaces::models::Message::objects()
+			.filter(
+				crate::apps::workspaces::models::Message::field_id()
+					.eq(Completion::message_id(task, &key)),
+			)
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()
+			.pop()
+			.expect("each completion keeps its message");
+		completions.push(message.into_completion(task).unwrap());
+	}
+	assert_eq!(completions[0].text, "done");
+	assert_eq!(completions[0].fold, None);
+	assert!(matches!(completions[1].fold, Some(FoldResult::Refused(_))));
+
+	// A result with no message to stand on is an error, not a silent loss.
+	let missing = crate::apps::workspaces::models::Message::record_fold(
+		&mut *tx,
+		Uuid::new_v4(),
+		"",
+		&FoldResult::Published,
+	)
+	.await;
+	assert!(matches!(missing, Err(Error::Internal(_))), "{missing:?}");
+}
+
+/// Two workers that pick the same Layer do not block each other.
+#[test]
+fn a_layer_is_folded_by_one_worker_at_a_time() {
+	let layer = Uuid::new_v4();
+	let held = fold::Folding::start(layer).expect("nobody folds it");
+	assert!(fold::Folding::start(layer).is_none());
+	assert!(fold::Folding::start(Uuid::new_v4()).is_some());
+	drop(held);
+	assert!(fold::Folding::start(layer).is_some());
+}
+
+/// A person clears a child's saved copy after the parent completed but before
+/// the parent's own Fold ran: the copy goes, and what the child changed still
+/// reaches the parent.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_child_cleared_while_its_parents_fold_is_pending_still_folds(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let f = Family::new(&db).await;
+	let (child, digest) = f.child(b"kept", &["shared/kept"], 100).await;
+	// The ended child's Layer, which no sandbox used, is released empty.
+	events::deliver(&f.store).await.unwrap();
+	let mut tx = f.store.pool.begin(&f.scope).await.unwrap();
+	f.complete_in(&mut tx, f.parent.id).await;
+	tx.commit().await.unwrap();
+	assert!(f.layer(f.parent.id).await.unwrap().fold_pending);
+
+	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
+	inspection::clear_ended(
+		&mut tx,
+		"acme",
+		f.thread.scratch_space_id,
+		child,
+		TaskStatus::Completed,
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	assert!(f.layer(child).await.unwrap().result_version_id.is_some());
+
+	events::folds(&f.store).await.unwrap();
+	assert_eq!(f.current_files().await["shared/kept"], digest);
+	assert!(f.layer(child).await.is_none());
+}
+
+/// A child that completed first but whose own Fold still waits holds back the
+/// results that completed after it, at the first placement and at a Stint, so
+/// the last writer of a shared file is the one that completed last.
+#[rstest::rstest]
+#[tokio::test]
+async fn an_unfolded_child_holds_back_the_results_that_completed_after_it(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let f = Family::new(&db).await;
+	let space = f.thread.scratch_space_id;
+	let (first, _) = f.child(b"first", &["shared/order"], 100).await;
+	let (slow, _) = f.child(b"slow", &["shared/order"], 200).await;
+	let (last, digest) = f.child(b"last", &["shared/order"], 300).await;
+	let slow_result = f.layer(slow).await.unwrap().result_version_id;
+	let hold = async |pending: bool, result: Option<Uuid>| {
+		sqlx::query(
+			"UPDATE execution_task_layers SET fold_pending = $1, result_version_id = $2 WHERE task_id = $3",
+		)
+		.bind(pending)
+		.bind(result)
+		.bind(slow)
+		.execute(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	};
+	let ready = async || {
+		let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
+		let ready = stint::pending_for(&mut tx, space, f.parent.id)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		ready
+			.into_iter()
+			.map(|layer| layer.task_id)
+			.collect::<Vec<_>>()
+	};
+	hold(true, None).await;
+	assert_eq!(ready().await, [first]);
+
+	// A Layer of the parent, so that a Stint start takes the results in.
+	let lower = bases::ensure(&f.store, "acme", space).await.unwrap();
+	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
+	lifecycle::insert_without_volume(
+		&mut tx,
+		new_layer(
+			Uuid::new_v4(),
+			"acme",
+			space,
+			f.parent.id,
+			SpaceAncestor {
+				id: lower.id,
+				seq: None,
+			},
+			&lower,
+			None,
+			0,
+		),
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	let notices = stint::start_task(&f.store, f.parent.id, "acme", Uuid::new_v4())
+		.await
+		.unwrap();
+	assert!(
+		notices
+			.iter()
+			.any(|notice| notice.contains(&slow.to_string())),
+		"{notices:?}"
+	);
+	assert!(f.layer(first).await.is_none(), "taken in");
+	assert!(f.layer(last).await.is_some(), "held back");
+
+	hold(false, slow_result).await;
+	assert_eq!(ready().await, [slow, last]);
+	stint::start_task(&f.store, f.parent.id, "acme", Uuid::new_v4())
+		.await
+		.unwrap();
+	assert!(f.layer(last).await.is_none());
+	f.complete(f.parent.id).await;
+	assert_eq!(f.current_files().await["shared/order"], digest);
 }
 
 #[rstest::rstest]
@@ -602,7 +1166,6 @@ async fn publication_marketplace_overtakes_retried_completion_without_reordering
 async fn busy_child_completion_message_defers_the_entire_parent_fold(
 	#[future] database: DatabaseFixture,
 ) {
-	use reinhardt::query::LockType;
 	use tokio::time::{Duration, timeout};
 	let db = database.await;
 	let f = Family::new(&db).await;
@@ -610,16 +1173,19 @@ async fn busy_child_completion_message_defers_the_entire_parent_fold(
 	let (first, digest) = f.child(b"first", &["shared/first", &conflict], 200).await;
 	let (last, _) = f.child(b"last", &[&conflict], 100).await;
 	let mut other = f.store.control_pool.begin(&f.scope).await.unwrap();
-	crate::database::native::query(
-		&Query::select()
+	crate::database::lock_order::query_one(
+		&mut *other,
+		crate::database::lock_order::LockResource::Messages,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		None,
+		Query::select()
 			.column("id")
 			.from("messages")
 			.and_where(Expr::col("thread_id").eq(Expr::value(f.thread.id)))
 			.and_where(Expr::col("idempotency_key").eq(format!("complete-{last}")))
-			.lock(LockType::NoKeyUpdate)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_one(&mut *other)
 	.await
 	.unwrap();
 	let key = format!("complete-{}", f.parent.id);

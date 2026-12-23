@@ -110,7 +110,7 @@ async fn the_next_native_request_carries_the_notice(mut fixture: Fixture) {
 
 #[rstest]
 #[tokio::test]
-async fn the_next_final_answer_abandons_what_the_run_created_and_says_so(mut fixture: Fixture) {
+async fn the_next_final_answer_abandons_what_the_run_created(mut fixture: Fixture) {
 	set_children(&fixture, children(1, false, vec![task(1, true, false)]));
 	answer(&mut fixture.run, "All done.");
 	advance_sources(&mut fixture).await.unwrap();
@@ -122,9 +122,11 @@ async fn the_next_final_answer_abandons_what_the_run_created_and_says_so(mut fix
 		*fixture.backend.0.completed_abandoning.lock().unwrap(),
 		[vec![Uuid::from_u128(1)]]
 	);
-	let expected = unassigned::answer_with_abandoned("All done, twice.", &[task(1, true, false)]);
-	assert!(expected.contains("Task 1"));
-	assert_eq!(*fixture.backend.0.published.lock().unwrap(), [expected]);
+	// The Home adds their names from what it commits (#1952).
+	assert_eq!(
+		*fixture.backend.0.published.lock().unwrap(),
+		["All done, twice."]
+	);
 }
 
 #[rstest]
@@ -307,7 +309,7 @@ async fn a_handed_over_child_makes_the_parent_abandon_the_root_and_wait(mut fixt
 
 #[rstest]
 #[tokio::test]
-async fn early_abandonment_is_named_in_the_final_answer(mut fixture: Fixture) {
+async fn early_abandonment_is_left_to_the_home_to_name(mut fixture: Fixture) {
 	set_children(
 		&fixture,
 		children(2, false, vec![task(1, true, false), task(2, true, true)]),
@@ -327,9 +329,10 @@ async fn early_abandonment_is_named_in_the_final_answer(mut fixture: Fixture) {
 	set_children(&fixture, children(0, false, vec![]));
 	answer(&mut fixture.run, "Finished.");
 	advance_sources(&mut fixture).await.unwrap();
-	let published = fixture.backend.0.published.lock().unwrap();
-	let text = published.last().unwrap();
-	assert!(text.contains("Task 1"), "{text}");
+	assert_eq!(
+		fixture.backend.0.published.lock().unwrap().last().unwrap(),
+		"Finished."
+	);
 	assert_eq!(
 		*fixture.backend.0.completed_abandoning.lock().unwrap(),
 		[Vec::<Uuid>::new()]
@@ -368,10 +371,14 @@ async fn a_task_handed_over_before_abandonment_is_not_named_as_abandoned(mut fix
 	set_children(&fixture, children(0, false, vec![]));
 	answer(&mut fixture.run, "Finished.");
 	advance_sources(&mut fixture).await.unwrap();
-	let published = fixture.backend.0.published.lock().unwrap();
-	let text = published.last().unwrap();
-	assert!(text.contains("Task 1"), "{text}");
-	assert!(!text.contains("Task 2"), "{text}");
+	let given_up: Vec<_> = fixture
+		.run
+		.recovery
+		.early_abandoned_tasks
+		.iter()
+		.map(|task| task.id)
+		.collect();
+	assert_eq!(given_up, [Uuid::from_u128(1)]);
 }
 
 #[rstest]
@@ -390,6 +397,25 @@ async fn a_conflict_from_complete_reaches_the_same_decision(mut fixture: Fixture
 	let (event, saved) = last_write(&fixture);
 	assert_eq!(event, "execution.unassigned_tasks_told");
 	assert_eq!(saved.phase(), RunPhase::Thinking);
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_answer_the_task_refuses_goes_back_to_the_agent(mut fixture: Fixture) {
+	// The caller asked for JSON of a certain shape (#1657 d21).
+	answer(&mut fixture.run, "All done.");
+	*fixture.backend.0.complete_error.lock().unwrap() = Some(Error::Unprocessable(
+		"the final answer must be only JSON".into(),
+	));
+	advance_sources(&mut fixture).await.unwrap();
+	let (_, saved) = last_write(&fixture);
+	assert_eq!(saved.phase(), RunPhase::Thinking);
+	assert!(saved.context.final_completion.is_none());
+	assert!(saved.context.events().any(|event| matches!(
+		event,
+		ContextEvent::GoalFeedback { instruction }
+			if instruction.contains("the final answer must be only JSON")
+	)));
 }
 
 #[rstest]

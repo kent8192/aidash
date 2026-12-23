@@ -1,224 +1,285 @@
-//! Backend-agnostic App Pod lifecycle and scheduling coordinator (#1658).
-//!
-//! Enforces the invariants from #1658 Decisions 7, 12, 13, 17, 18, 19, 20, 21 and 31:
-//! - One App Pod per `(tenant, app_id, version)`, shared across all Placements and viewers of that
-//!   Tenant and version, and never shared across Tenants.
-//! - gVisor isolation, read-only root filesystem and package mount, non-root `uid`/`gid` 10000, and
-//!   egress restricted strictly to `api.aidash.internal` (no external service access).
-//! - No idle timeout clock and no fixed pod count cap; room is reclaimed least-recently-used first,
-//!   never evicting `Starting` or `Draining` pods, and evicting `always_on` pods last.
-//! - Version switching starts the new pod first and transitions the old pod to `Draining` (60 s)
-//!   only once the new pod is `Ready`.
-//! - Withdrawing a version makes it unavailable immediately and stops its pod within 60 s with no
-//!   automatic fallback.
-//! - Readiness waiting shares Live preview's 120 s limit.
-//! - `/_aidash/events` SSE connections do not pass through the App Pod and must not call
-//!   [`AppPodManager::record_request`].
-
-use aidash_application::{Error, Result};
+//! App Pods as processes of this host, for a Deployment without a cluster
+//! (`AIDASH_APP_POD_RUNTIME=local`). They run the programs of the App Pod image,
+//! without its isolation, so only a developer's own machine should use them.
+use aidash_application::{
+	Error, OutsideTx, Result,
+	ports::app_pods::{
+		AppPodKey, AppPodState, AppPodSummary, AppPods, AppToolReply, CallAppTool, EnsureAppPod,
+		StopAppPods,
+	},
+};
+use async_trait::async_trait;
 use std::{
-	fmt,
-	future::Future,
-	time::{Duration, Instant},
+	collections::HashMap,
+	net::TcpListener,
+	path::{Path, PathBuf},
+	process::Stdio,
+	sync::{Arc, Mutex, MutexGuard},
+	time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+	io::AsyncWriteExt,
+	process::{Child, Command},
 };
 
-mod eviction;
-mod lifecycle;
-#[cfg(test)]
-mod tests;
-
-pub use eviction::{EvictionCandidate, select_evictions};
-pub use lifecycle::{AppPodManager, AppPodRuntimeConfig, SwitchOutcome, TickReport};
-
-/// Maximum time an App Pod may stay in [`AppPodState::Starting`] before failing (#1658 Decision 19).
-pub const READINESS_TIMEOUT: Duration = Duration::from_secs(120);
-
-/// Maximum time an old Serving Version drains after the new version becomes ready (#1658 Decision 12).
-pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// Maximum time allowed to stop a withdrawn App Pod (#1658 Decision 13).
-pub const WITHDRAW_STOP_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// Lookback window for pre-warming apps a viewer recently opened (#1658 Decision 17).
-pub const PREWARM_LOOKBACK: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-
-/// Required sandbox runtime class for every App Pod (#1658 Decision 7).
-pub const APP_POD_RUNTIME_CLASS: &str = "gvisor";
-
-/// Required non-root user ID for every App Pod (#1658 Decision 7).
-pub const APP_POD_UID: u32 = 10_000;
-
-/// Required non-root group ID for every App Pod (#1658 Decision 7).
-pub const APP_POD_GID: u32 = 10_000;
-
-/// Sole egress host an App Pod may reach through the Egress gateway (#1658 Decision 7).
-pub const APP_API_HOST: &str = "api.aidash.internal";
-
-/// Default memory reservation estimate per App Pod when callers do not supply one (76 MiB).
-pub const DEFAULT_APP_POD_MEMORY_BYTES: u64 = 76 * 1024 * 1024;
-
-/// Identity of a running or pending App Pod.
-///
-/// Deliberately omits Placement and viewer identifiers so all Placements and viewers of the same
-/// Tenant and app version share one pod, while different Tenants can never share a pod.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct AppPodKey {
-	pub tenant: String,
-	pub app_id: String,
-	pub version: String,
+struct Local {
+	name: String,
+	/// Holds the package under `files`.
+	directory: PathBuf,
+	used_at: i64,
+	/// `None` until the package is there.
+	served: Option<(String, Child)>,
 }
 
-impl AppPodKey {
-	/// Build an [`AppPodKey`] for a Tenant, app, and version.
-	pub fn new(
-		tenant: impl Into<String>,
-		app_id: impl Into<String>,
-		version: impl Into<String>,
-	) -> Self {
+impl Drop for Local {
+	fn drop(&mut self) {
+		if let Some(id) = self.served.as_ref().and_then(|(_, child)| child.id()) {
+			// The supervisor ends its open requests and the app itself.
+			// SAFETY: `id` is our own child, which nothing has reaped yet.
+			unsafe { libc::kill(id.cast_signed(), libc::SIGTERM) };
+		}
+		let _ = std::fs::remove_dir_all(&self.directory);
+	}
+}
+
+pub struct LocalAppPods {
+	/// `runner/app_pod` of the checkout.
+	programs: PathBuf,
+	/// Where the apps find the App API.
+	api: String,
+	pods: Mutex<HashMap<AppPodKey, Local>>,
+}
+
+fn now() -> i64 {
+	SystemTime::now()
+		.duration_since(UNIX_EPOCH)
+		.map_or(0, |time| time.as_secs().cast_signed())
+}
+
+fn failed(what: &str, error: impl std::fmt::Display) -> Error {
+	Error::Unavailable(format!("local App Pod: {what}: {error}"))
+}
+
+/// The output of a program that got `input`.
+async fn output(mut command: Command, input: &[u8]) -> Result<Vec<u8>> {
+	let mut child = command
+		.stdin(Stdio::piped())
+		.stdout(Stdio::piped())
+		.stderr(Stdio::piped())
+		.kill_on_drop(true)
+		.spawn()
+		.map_err(|error| failed("start", error))?;
+	let mut stdin = child
+		.stdin
+		.take()
+		.ok_or_else(|| failed("start", "no stdin"))?;
+	let send = async {
+		// A program that refuses its input closes it and says why on stderr.
+		let _ = stdin.write_all(input).await;
+		drop(stdin);
+	};
+	// allow-same-task-mux: pure OS child-process stdin/stdout pipe pump; no DB transaction, provider call, or Runner call
+	let ((), done) = tokio::join!(send, child.wait_with_output());
+	let done = done.map_err(|error| failed("run", error))?;
+	if done.status.success() {
+		Ok(done.stdout)
+	} else {
+		Err(failed("run", String::from_utf8_lossy(&done.stderr)))
+	}
+}
+
+async fn healthy(address: &str) -> bool {
+	let probe = async {
+		let mut stream = tokio::net::TcpStream::connect(address).await.ok()?;
+		stream
+			.write_all(b"GET /_health HTTP/1.1\r\nhost: app\r\nconnection: close\r\n\r\n")
+			.await
+			.ok()?;
+		let mut status = [0; 12];
+		tokio::io::AsyncReadExt::read_exact(&mut stream, &mut status)
+			.await
+			.ok()?;
+		status.ends_with(b" 200").then_some(())
+	};
+	matches!(
+		tokio::time::timeout(Duration::from_secs(2), probe).await,
+		Ok(Some(()))
+	)
+}
+
+impl LocalAppPods {
+	pub fn new(programs: impl Into<PathBuf>, api: impl Into<String>) -> Self {
 		Self {
-			tenant: tenant.into(),
-			app_id: app_id.into(),
-			version: version.into(),
+			programs: programs.into(),
+			api: api.into(),
+			pods: Mutex::default(),
 		}
 	}
 
-	/// Whether this key belongs to the given Tenant and app.
-	pub fn same_app(&self, tenant: &str, app_id: &str) -> bool {
-		self.tenant == tenant && self.app_id == app_id
+	fn pods(&self) -> MutexGuard<'_, HashMap<AppPodKey, Local>> {
+		self.pods
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+	}
+
+	fn program(&self, name: &str) -> Command {
+		let mut command = Command::new("python3");
+		command
+			.arg("-I")
+			.arg(self.programs.join(name))
+			.env("AIDASH_API_URL", &self.api);
+		command
+	}
+
+	fn serve(&self, package: &Path) -> Result<(String, Child)> {
+		let port = TcpListener::bind(("127.0.0.1", 0))
+			.and_then(|listener| listener.local_addr())
+			.map_err(|error| failed("find a port", error))?
+			.port();
+		let child = self
+			.program("supervisor.py")
+			.args(["--host", "127.0.0.1", "--port", &port.to_string()])
+			.arg("--pkg-dir")
+			.arg(package)
+			.stdin(Stdio::null())
+			.stdout(Stdio::null())
+			.spawn()
+			.map_err(|error| failed("start", error))?;
+		Ok((format!("127.0.0.1:{port}"), child))
 	}
 }
 
-impl fmt::Display for AppPodKey {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		write!(f, "{}/{}@{}", self.tenant, self.app_id, self.version)
+#[async_trait]
+impl AppPods for LocalAppPods {
+	async fn ensure(&self, _outside: &mut OutsideTx, wanted: &EnsureAppPod) -> Result<AppPodState> {
+		let name = uuid::Uuid::new_v4().to_string();
+		let directory = std::env::temp_dir().join(format!("aidash-app-{name}"));
+		if !self.pods().contains_key(&wanted.key) {
+			tokio::fs::create_dir(&directory)
+				.await
+				.map_err(|error| failed("create", error))?;
+		}
+		let address = {
+			let mut pods = self.pods();
+			let new = Local {
+				name,
+				directory,
+				used_at: now(),
+				served: None,
+			};
+			// When another request was faster, dropping `new` removes its directory.
+			pods.entry(wanted.key.clone()).or_insert(new);
+			let Some(pod) = pods.get_mut(&wanted.key) else {
+				return Ok(AppPodState::Starting);
+			};
+			pod.used_at = now();
+			let Some((address, child)) = &mut pod.served else {
+				return Ok(AppPodState::NeedsPackage {
+					pod: pod.name.clone(),
+				});
+			};
+			if !matches!(child.try_wait(), Ok(None)) {
+				// It ended. The next request starts it again.
+				pods.remove(&wanted.key);
+				return Ok(AppPodState::Starting);
+			}
+			address.clone()
+		};
+		Ok(if healthy(&address).await {
+			AppPodState::Ready { address }
+		} else {
+			AppPodState::Starting
+		})
 	}
-}
 
-/// Lifecycle state tracked for each [`AppPodKey`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AppPodState {
-	/// Pod start has been issued and readiness has not yet succeeded.
-	Starting { started_at: Instant },
-	/// Pod passed readiness probing and may serve requests.
-	Ready {
-		endpoint: String,
-		started_at: Instant,
-		last_used_at: Instant,
-		always_on: bool,
-	},
-	/// Pod is draining in-flight requests after a newer Serving Version became ready.
-	Draining {
-		endpoint: String,
-		drain_deadline: Instant,
-	},
-	/// Pod has been stopped (by withdrawal, completed drain, or room reclamation).
-	Stopped,
-	/// Pod failed to start or exceeded [`READINESS_TIMEOUT`].
-	Failed { reason: String },
-}
-
-/// Outbound network restriction attached to an [`AppPodSpec`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EgressPolicy {
-	pub allowed_hosts: Vec<String>,
-	pub allow_external_services: bool,
-}
-
-/// Pure pod specification capturing the mandatory security invariants for an App Pod (#1658 Decision 7).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AppPodSpec {
-	pub key: AppPodKey,
-	pub image: String,
-	pub package_mount: String,
-	pub package_read_only: bool,
-	pub runtime_class: &'static str,
-	pub read_only_root_filesystem: bool,
-	pub uid: u32,
-	pub gid: u32,
-	pub allow_privilege_escalation: bool,
-	pub egress: EgressPolicy,
-}
-
-/// Validate `key`, `image`, `package_mount`, and `api_host` and build a locked-down [`AppPodSpec`].
-///
-/// Rejects empty or path-traversal key segments, empty image/mount values, and any egress host
-/// other than [`APP_API_HOST`].
-pub fn app_pod_spec(
-	key: AppPodKey,
-	image: impl Into<String>,
-	package_mount: impl Into<String>,
-	api_host: impl Into<String>,
-) -> Result<AppPodSpec> {
-	validate_key(&key)?;
-	let image = image.into();
-	let package_mount = package_mount.into();
-	let api_host = api_host.into();
-	if image.trim().is_empty() {
-		return Err(Error::Invalid("app pod image must not be empty".into()));
-	}
-	if package_mount.trim().is_empty() {
-		return Err(Error::Invalid(
-			"app pod package_mount must not be empty".into(),
-		));
-	}
-	if api_host != APP_API_HOST {
-		return Err(Error::Invalid(format!(
-			"app pod egress host must be {APP_API_HOST}, got {api_host}"
-		)));
-	}
-	Ok(AppPodSpec {
-		key,
-		image,
-		package_mount,
-		package_read_only: true,
-		runtime_class: APP_POD_RUNTIME_CLASS,
-		read_only_root_filesystem: true,
-		uid: APP_POD_UID,
-		gid: APP_POD_GID,
-		allow_privilege_escalation: false,
-		egress: EgressPolicy {
-			allowed_hosts: vec![api_host],
-			allow_external_services: false,
-		},
-	})
-}
-
-/// Backend adapter executed by [`AppPodManager`] to drive real or fake App Pods.
-///
-/// `timeout` passed to [`AppPodBackend::stop_pod`] is the remaining grace period:
-/// - [`WITHDRAW_STOP_TIMEOUT`] when withdrawing a version,
-/// - `Duration::ZERO` when reaping an expired `Draining` pod or timed-out `Starting` pod,
-/// - the caller-supplied timeout when stopping an evicted pod.
-pub trait AppPodBackend: Send + Sync {
-	/// Request pod startup from a validated [`AppPodSpec`].
-	fn start_pod(&self, spec: &AppPodSpec) -> impl Future<Output = Result<()>> + Send;
-
-	/// Probe readiness and return the pod's internal endpoint when ready.
-	fn probe_ready(&self, key: &AppPodKey) -> impl Future<Output = Result<Option<String>>> + Send;
-
-	/// Stop the pod within `timeout`.
-	fn stop_pod(
+	async fn send_package(
 		&self,
-		key: &AppPodKey,
-		timeout: Duration,
-	) -> impl Future<Output = Result<()>> + Send;
+		_outside: &mut OutsideTx,
+		pod: &str,
+		package: Arc<[u8]>,
+	) -> Result<()> {
+		let waiting = self
+			.pods()
+			.iter()
+			.find(|(_, local)| local.name == pod && local.served.is_none())
+			.map(|(key, local)| (key.clone(), local.directory.clone()));
+		let Some((key, directory)) = waiting else {
+			return Ok(());
+		};
+		let mut receive = self.program("receive.py");
+		receive.arg("receive").arg(&directory).arg(&key.package);
+		output(receive, &package).await?;
+		let mut pods = self.pods();
+		if let Some(local) = pods.get_mut(&key).filter(|local| local.served.is_none()) {
+			local.served = Some(self.serve(&directory.join("files"))?);
+		}
+		Ok(())
+	}
+
+	async fn stop(&self, _outside: &mut OutsideTx, named: &StopAppPods) -> Result<usize> {
+		let mut pods = self.pods();
+		let before = pods.len();
+		pods.retain(|key, _| {
+			key.tenant != named.tenant
+				|| key.app != named.app
+				|| key.version != named.version
+				|| named
+					.package
+					.as_ref()
+					.is_some_and(|one| *one != key.package)
+		});
+		Ok(before - pods.len())
+	}
+
+	async fn list(&self, _outside: &mut OutsideTx) -> Result<Vec<AppPodSummary>> {
+		let known: Vec<_> = self
+			.pods()
+			.iter()
+			.map(|(key, local)| {
+				let address = local.served.as_ref().map(|(address, _)| address.clone());
+				(key.clone(), local.used_at, address)
+			})
+			.collect();
+		let mut found = Vec::with_capacity(known.len());
+		for (key, used_at, address) in known {
+			found.push(AppPodSummary {
+				key,
+				ready: match address {
+					Some(address) => healthy(&address).await,
+					None => false,
+				},
+				ending: false,
+				failure: None,
+				used_at,
+			});
+		}
+		Ok(found)
+	}
+
+	async fn call_tool(
+		&self,
+		_outside: &mut OutsideTx,
+		call: &CallAppTool,
+	) -> Result<AppToolReply> {
+		let package = self
+			.pods()
+			.get(&call.key)
+			.filter(|local| local.served.is_some())
+			.map(|local| local.directory.join("files"))
+			.ok_or_else(|| Error::Unavailable("the App Pod is not ready".into()))?;
+		let mut run = self.program("call_tool.py");
+		run.env("AIDASH_APP_PKG_DIR", package);
+		let request = serde_json::to_vec(&serde_json::json!({
+			"tool": call.tool, "input": call.input, "token": call.token,
+			"node": call.node, "seconds": call.seconds,
+		}))?;
+		let limit = Duration::from_secs(u64::from(call.seconds) + 10);
+		let printed = tokio::time::timeout(limit, output(run, &request))
+			.await
+			.map_err(|_| Error::Unavailable("the tool did not end".into()))??;
+		Ok(serde_json::from_slice(&printed)?)
+	}
 }
 
-pub(crate) fn validate_key(key: &AppPodKey) -> Result<()> {
-	validate_segment("tenant", &key.tenant)?;
-	validate_segment("app_id", &key.app_id)?;
-	validate_segment("version", &key.version)?;
-	Ok(())
-}
-
-fn validate_segment(label: &str, value: &str) -> Result<()> {
-	if value.trim().is_empty() {
-		return Err(Error::Invalid(format!("app pod {label} must not be empty")));
-	}
-	if matches!(value, "." | "..") || value.contains(['/', '\\', '\0']) {
-		return Err(Error::Invalid(format!(
-			"app pod {label} must not contain path separators or traversal segments"
-		)));
-	}
-	Ok(())
-}
+#[cfg(test)]
+mod tests;

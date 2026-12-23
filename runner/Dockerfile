@@ -1,11 +1,8 @@
 FROM rust:1.96-bookworm AS tools
 WORKDIR /build
 COPY crates/aidash-runner-protocol/ crates/aidash-runner-protocol/
+COPY crates/aidash-runner-proof/ crates/aidash-runner-proof/
 COPY runner/ runner/
-# Supply the protocol crate's inherited metadata without copying the server workspace.
-RUN sed -e 's|^members = .*|members = ["crates/aidash-runner-protocol"]|' \
-        -e '/^aidash-runner-protocol =/c serde = { version = "1", features = ["derive"] }' \
-        runner/Cargo.toml > Cargo.toml
 ARG CARGO_BUILD_JOBS=2
 RUN cargo build --manifest-path runner/Cargo.toml --locked --release -p aidash-sandbox-tools
 
@@ -83,13 +80,12 @@ RUN set -eux; \
     mkdir 6e83444ffacecd38b93d1be8381967de84a427f6; \
     tar -xzf /tmp/anthropic-office-skills.tar.gz -C 6e83444ffacecd38b93d1be8381967de84a427f6; \
     rm /tmp/anthropic-office-skills.tar.gz
-COPY runner/mcp_session.py /opt/aidash/
 COPY runner/browser/state.mjs /opt/aidash/browser/
 COPY --from=tools /build/runner/target/release/aidash-sandbox-tools /opt/aidash/aidash-sandbox-tools
 # Accept probe.py or admission_probe.py from the selected sandbox source.
 COPY runner/[ap]*robe.py /opt/aidash/
 RUN cd /opt/aidash && mkdir -p ipython/profile_default/security ipython/profile_default/startup ipython/profile_default/log ipython/profile_default/pid
-COPY runner/isolated_worker.py runner/profile_io.py runner/journal_access.py runner/journal_client.py runner/script_exec.py runner/extract.py runner/documents.py runner/render_office.py runner/install.py /opt/aidash/
+COPY runner/isolated_worker.py runner/profile_io.py runner/journal_access.py runner/journal_client.py runner/script_exec.py runner/script_launch.py runner/extract.py runner/documents.py runner/render_office.py runner/install.py /opt/aidash/
 ENV PYTHONPATH=/opt/aidash/sdk/python
 ENV DENO_DIR=/opt/aidash/deno-cache
 COPY runner/sdk/python/aidash /opt/aidash/sdk/python/aidash

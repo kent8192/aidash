@@ -135,6 +135,9 @@ class RuntimeConfigurationTests(unittest.TestCase):
         self.assertEqual(runtime["AIDASH_OIDC_ISSUER"], "https://accounts.google.com")
         self.assertEqual(runtime["AIDASH_OIDC_PUBLIC_ORIGIN"], "https://pr-2.aidash.run")
         self.assertEqual(runtime["AIDASH_PROVIDER_FINGERPRINT_KEY"], legacy)
+        # The Egress gateway reads this entry alone, so it must not tell the framework key.
+        self.assertRegex(runtime["AIDASH_APP_API_TOKEN_KEY"], "^[0-9a-f]{64}$")
+        self.assertNotEqual(runtime["AIDASH_APP_API_TOKEN_KEY"], runtime["REINHARDT_SECRET_KEY"])
         self.assertNotIn("AIDASH_SECRET_PROVIDER_FINGERPRINT", runtime)
         self.assertNotIn("NATS_URL", runtime)
         tokens = self.cluster.secret("aidash-pr-2", "aidash-identity")

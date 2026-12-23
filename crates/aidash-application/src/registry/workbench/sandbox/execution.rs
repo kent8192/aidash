@@ -59,7 +59,12 @@ pub struct SessionExposure {
 	pub state: ExposureState,
 }
 
-pub async fn simulate(execution: &Execution, session_id: Uuid, job: &Job) -> Result<TestOutcome> {
+pub async fn simulate(
+	outside: &mut crate::OutsideTx,
+	execution: &Execution,
+	session_id: Uuid,
+	job: &Job,
+) -> Result<TestOutcome> {
 	let Job {
 		input,
 		profile,
@@ -89,40 +94,49 @@ pub async fn simulate(execution: &Execution, session_id: Uuid, job: &Job) -> Res
 			status = "stopped";
 			break;
 		}
-		let mut authority = execution.repository.begin_execution().await?;
-		authority.lock_identity().await?;
-		let current_draft = authority.draft(job.pinned_draft.id, false).await?;
-		authority
-			.authorize_draft(&current_draft, "agent_draft.test", true)
-			.await?;
-		if current_draft.archived || current_draft.revision != job.pinned_draft.revision {
-			return Err(Error::Conflict(
-				"draft revision changed during session".into(),
-			));
-		}
-		let entry = authority.validate_content(&job.pinned_draft).await?;
-		let snapshot = authority
-			.bindings(&job.pinned_draft, &entry)
-			.await?
-			.for_workbench_test();
-		let saved = admitted_session.scenario["binding_snapshot"].clone();
-		if saved != serde_json::to_value(&snapshot)? {
-			return Err(Error::Conflict(
-				"admitted test Binding graph changed".into(),
-			));
-		}
-		if let Some(pin) = profile {
-			let current = authority.profile(&pin.tenant, &pin.id).await?;
-			if !current.enabled
-				|| current.revision != pin.revision
-				|| current.rules != serde_json::to_value(&pin.rules)?
-			{
-				return Err(Error::Conflict(
-					"test profile changed during session".into(),
-				));
-			}
-		}
-		authority.commit().await?;
+		let admitted_saved = admitted_session.scenario["binding_snapshot"].clone();
+		let snapshot = crate::ports::registry::workbench::sandbox::execution::with_execution(
+			execution.repository.as_ref(),
+			outside,
+			|authority, _within| {
+				Box::pin(async move {
+					authority.lock_identity().await?;
+					let current_draft = authority.draft(job.pinned_draft.id, false).await?;
+					authority
+						.authorize_draft(&current_draft, "agent_draft.test", true)
+						.await?;
+					if current_draft.archived || current_draft.revision != job.pinned_draft.revision
+					{
+						return Err(Error::Conflict(
+							"draft revision changed during session".into(),
+						));
+					}
+					let entry = authority.validate_content(&job.pinned_draft).await?;
+					let snapshot = authority
+						.bindings(&job.pinned_draft, &entry)
+						.await?
+						.for_workbench_test();
+					if admitted_saved != serde_json::to_value(&snapshot)? {
+						return Err(Error::Conflict(
+							"admitted test Binding graph changed".into(),
+						));
+					}
+					if let Some(pin) = profile {
+						let current = authority.profile(&pin.tenant, &pin.id).await?;
+						if !current.enabled
+							|| current.revision != pin.revision
+							|| current.rules != serde_json::to_value(&pin.rules)?
+						{
+							return Err(Error::Conflict(
+								"test profile changed during session".into(),
+							));
+						}
+					}
+					Ok(snapshot)
+				})
+			},
+		)
+		.await?;
 		let discoverable = match &exposure {
 			Some(_) => deferred::Deferred::new(&snapshot, Some(&job.plugin_tools))?,
 			None => None,
@@ -133,7 +147,9 @@ pub async fn simulate(execution: &Execution, session_id: Uuid, job: &Job) -> Res
 		}
 		// A test still fails on tool-call arguments that did not parse, as before #1193.
 		let response = crate::model_calls::require_parsed_arguments(
-			model_provider.infer(request.clone(), &NoProgress).await?,
+			model_provider
+				.infer(outside, request.clone(), &NoProgress)
+				.await?,
 		)?;
 		input_tokens = input_tokens.saturating_add(response.input_tokens);
 		output_tokens = output_tokens.saturating_add(response.output_tokens);
@@ -198,8 +214,13 @@ pub async fn simulate(execution: &Execution, session_id: Uuid, job: &Job) -> Res
 					// meet a database error. Keep the model's tool-call message and
 					// its usage durable first, so settling does not lose them.
 					execution.repository.progress(session_id,json!(conversation),json!(calls),json!({"input_tokens":input_tokens,"output_tokens":output_tokens,"usage_complete":usage_complete})).await?;
-					super::approval::ask(execution.repository.as_ref(), session_id, approval)
-						.await?
+					super::approval::ask(
+						execution.repository.as_ref(),
+						outside,
+						session_id,
+						approval,
+					)
+					.await?
 				}
 				Ok(None) => true,
 				Err(_) => false,
@@ -231,6 +252,7 @@ pub async fn simulate(execution: &Execution, session_id: Uuid, job: &Job) -> Res
 						transport: execution.transport.as_ref(),
 						approval: approval.as_ref().ok().and_then(Option::as_ref),
 					},
+					outside,
 					session_id,
 					profile.as_ref().expect("real rule requires profile"),
 					rule,

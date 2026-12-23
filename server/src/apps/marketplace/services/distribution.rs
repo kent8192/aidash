@@ -161,9 +161,11 @@ pub(crate) async fn resume_deliveries(
 				Duration::from_secs(5)
 			}
 		};
-		tokio::select! {
-			_ = stopping.changed() => return Ok(()),
-			_ = tokio::time::sleep(delay) => {}
+		if tokio::time::timeout(delay, stopping.changed())
+			.await
+			.is_ok()
+		{
+			return Ok(());
 		}
 	}
 	Ok(())

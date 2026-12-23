@@ -17,7 +17,34 @@ pub const SCAN: Limits = Limits {
 	max_total_scanned_bytes: 4 * 1024 * 1024,
 };
 pub const PAGE: usize = 20;
-const READ_TOKENS: usize = 2000;
+/// Maximum serialized JSON bytes returned by `memory_list` / `memory_grep`.
+pub const PAGE_OUTPUT_BYTES: usize = 8192;
+/// Maximum UTF-8 bytes (including JSON escaping) returned per `memory_read` chunk (ADR 0241 / ADR 0245).
+pub const READ_BYTES: usize = 16 * 1024;
+/// Maximum serialized JSON bytes returned by `memory_read` (ADR 0241 / ADR 0245).
+pub const READ_OUTPUT_BYTES: usize = 20 * 1024;
+
+fn json_char_bytes(ch: char) -> usize {
+	match ch {
+		'"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
+		c if (c as u32) < 0x20 => 6,
+		c => c.len_utf8(),
+	}
+}
+
+fn prefix_within_json_bytes(line: &str, limit: usize) -> (usize, usize) {
+	let mut byte_end = 0;
+	let mut used = 0;
+	for (idx, ch) in line.char_indices() {
+		let cost = json_char_bytes(ch);
+		if used + cost > limit {
+			return (idx, used);
+		}
+		used += cost;
+		byte_end = idx + ch.len_utf8();
+	}
+	(byte_end, used)
+}
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -193,14 +220,14 @@ impl Read {
 			next_line: None,
 			char_offset: None,
 		};
-		let mut left = crate::context::bytes_within_tokens(READ_TOKENS);
+		let mut left = READ_BYTES;
 		loop {
-			if line.len() > left {
-				let i = line.floor_char_boundary(left);
-				result.text.push_str(&line[..i]);
+			let (byte_end, used) = prefix_within_json_bytes(line, left);
+			if byte_end < line.len() {
+				result.text.push_str(&line[..byte_end]);
 				result.next_line = Some(result.through_line);
 				result.char_offset = Some(
-					line[..i].chars().count()
+					line[..byte_end].chars().count()
 						+ if first == result.through_line {
 							offset
 						} else {
@@ -210,22 +237,22 @@ impl Read {
 				break;
 			}
 			result.text.push_str(line);
-			left -= line.len();
+			left -= used;
 			if result.through_line >= last || lines.peek().is_none() {
 				break;
 			}
-			if left <= 1
-				|| lines
-					.peek()?
-					.chars()
-					.next()
-					.is_some_and(|c| c.len_utf8() >= left)
-			{
+			let next_first = lines
+				.peek()?
+				.chars()
+				.next()
+				.map(json_char_bytes)
+				.unwrap_or(0);
+			if left < 2 + next_first {
 				result.next_line = Some(result.through_line + 1);
 				break;
 			}
 			result.text.push('\n');
-			left -= 1;
+			left -= 2;
 			result.through_line += 1;
 			line = lines.next()?;
 		}
@@ -243,20 +270,22 @@ mod tests {
 			json!({"scope":"tenant","path":"x","from_line":2,"through_line":3}),
 		)
 		.unwrap();
-		let body = format!("skip\n{}終\nend\nskip", "日".repeat(1332));
+		// 16 KiB / 3 bytes per Japanese char = 5461 chars per chunk.
+		let chars = 5461 * 2;
+		let body = format!("skip\n{}終\nend\nskip", "日".repeat(chars));
 		let mut chunks = Vec::new();
-		for expected in [Some(666), Some(1332), None] {
+		for expected in [Some(5461), Some(chars), None] {
 			let part = read.range(&body, 7).unwrap();
-			assert!(crate::context::estimated_tokens(&part.text) <= 2000);
+			assert!(part.text.len() <= READ_BYTES);
 			assert_eq!(part.char_offset, expected);
 			assert_eq!(part.next_line, expected.map(|_| 2));
 			chunks.push(part.text);
 			read.from_line = part.next_line;
 			read.char_offset = part.char_offset;
 		}
-		assert_eq!(chunks.concat(), format!("{}終\nend", "日".repeat(1332)));
+		assert_eq!(chunks.concat(), format!("{}終\nend", "日".repeat(chars)));
 		let part = read
-			.range(&format!("{}\nnext", "a".repeat(2000)), 7)
+			.range(&format!("{}\nnext", "a".repeat(READ_BYTES)), 7)
 			.unwrap();
 		assert_eq!((part.next_line, part.char_offset), (Some(2), None));
 	}

@@ -2,6 +2,25 @@ export type AppLocale = "ja-JP" | "en-US";
 
 export const tenantAppsCopy = {
   "ja-JP": {
+    dutyTitle: "職務を作成",
+    dutyHelp: "内容を準備しています…",
+    dutyDraftFailed: "職務の内容を準備できませんでした。",
+    dutyName: "名前",
+    dutyWhen: "動くとき",
+    dutyManual: "手動で実行したときだけ",
+    dutyInstructions: "Agent への指示",
+    dutyTools: "使うツール",
+    dutySettings: "すべての設定",
+    dutyRouter: "知らせを振り分けるコード",
+    dutyWatcher: "定期的に確認するコード",
+    dutyAsYou:
+      "この職務はあなたの権限で動きます。いつでも一時停止や削除ができます。",
+    dutyChanged:
+      "アプリが更新され、職務の内容が変わりました。もう一度確認してから作成してください。",
+    dutyCancel: "キャンセル",
+    dutyClose: "閉じる",
+    dutyCreate: "作成",
+    dutyCreating: "作成しています…",
     apps: "アプリ",
     appsMenu: "アプリ一覧",
     pinnedApps: "ピン留め",
@@ -121,6 +140,25 @@ export const tenantAppsCopy = {
     statusFailed: "失敗",
   },
   "en-US": {
+    dutyTitle: "Create a Duty",
+    dutyHelp: "Preparing what it will do…",
+    dutyDraftFailed: "The Duty could not be prepared.",
+    dutyName: "Name",
+    dutyWhen: "Runs",
+    dutyManual: "only when you run it",
+    dutyInstructions: "The Agent's instructions",
+    dutyTools: "Uses the tools",
+    dutySettings: "Every setting",
+    dutyRouter: "Code that sorts its events",
+    dutyWatcher: "Code that checks on a schedule",
+    dutyAsYou:
+      "This Duty runs with your permissions. You can pause or delete it at any time.",
+    dutyChanged:
+      "The app was updated and this Duty changed. Read it again before you create it.",
+    dutyCancel: "Cancel",
+    dutyClose: "Close",
+    dutyCreate: "Create",
+    dutyCreating: "Creating…",
     apps: "Apps",
     appsMenu: "Apps menu",
     pinnedApps: "Pinned",

@@ -13,7 +13,15 @@ pub struct AllocationPage {
 }
 #[async_trait]
 pub trait PodUsageRepository: Send + Sync {
-	async fn pending_allocations(&self, after: Option<Uuid>) -> Result<AllocationPage>;
+	async fn pending_allocations(
+		&self,
+		outside: &mut crate::OutsideTx,
+		after: Option<Uuid>,
+	) -> Result<AllocationPage>;
 	async fn deliver_allocation(&self, event: PodTime) -> Result<()>;
-	async fn acknowledge_allocation(&self, receipt: &AllocationReceipt) -> Result<()>;
+	async fn acknowledge_allocation(
+		&self,
+		outside: &mut crate::OutsideTx,
+		receipt: &AllocationReceipt,
+	) -> Result<()>;
 }

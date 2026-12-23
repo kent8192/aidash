@@ -20,11 +20,10 @@ use crate::{
 			approvals as cap_approvals, records::Record as CapRecord,
 		},
 		identity::{
-			models::AuthorizationRunRead,
 			repositories::{budgets as budget_repo, catalog_requests, nodes as node_repo},
-			services::policies::PendingReviews,
+			services::{policies::PendingReviews, run_inputs::record_reads},
 		},
-		workspaces::repositories::{duties as duty_repo, kanban},
+		workspaces::repositories::{duties as duty_repo, kanban, reports},
 	},
 	authorization::{access::Access, identity::SubjectIdentity},
 	database::native,
@@ -35,7 +34,7 @@ use aidash_application::tenancy::TenancyScope;
 use aidash_domain::{
 	RunMetadata, Task,
 	app_api::{
-		AidashDataKind, AppCallerKind, AppCallerScope, PlacementScope, validate_notification_link,
+		AidashDataKind, AppCallerKind, AppCallerScope, validate_notification_link,
 		validate_notification_text,
 	},
 	collections::{
@@ -50,15 +49,17 @@ use aidash_domain::{
 		},
 	},
 	nodes::NodeName,
+	provenance::{Content, ContentKind},
 	registry::Entry as RegistryEntry,
+	settlement::{ForbiddenReason, ReportSnapshot},
 	threads::kanban::Column,
 };
 use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, IntoValue, JoinType, OnConflict, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder, TableRef,
+	Alias, ColumnRef, Expr, ExprTrait, IntoValue, JoinType, OnConflict, Order,
+	PostgresQueryBuilder, Query, QueryStatementBuilder, TableRef,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -565,6 +566,27 @@ where
 			Box<dyn std::future::Future<Output = Result<T>> + Send + 'a>,
 		> + Send,
 {
+	run_aidash_gate_of(f, identity, scope, &[kind], requested_node, action).await
+}
+
+/// [`run_aidash_gate`] for a read that spans several kinds of data. The app must
+/// have declared every one of them, and each is audited on its own.
+async fn run_aidash_gate_of<T, Fut>(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	scope: &AppCallerScope,
+	kinds: &[AidashDataKind],
+	requested_node: Option<&str>,
+	action: Fut,
+) -> Result<T>
+where
+	Fut: for<'a> FnOnce(
+			&'a mut Access,
+			&'a [LocalNodeInfo],
+		) -> std::pin::Pin<
+			Box<dyn std::future::Future<Output = Result<T>> + Send + 'a>,
+		> + Send,
+{
 	let requested_parsed = match requested_node {
 		Some(raw) => Some(NodeName::parse(raw)?),
 		None => None,
@@ -578,7 +600,10 @@ where
 		.map_or("*", |n| n.as_str())
 		.to_owned();
 
-	if scope.require_aidash(kind).is_err() {
+	if let Some(kind) = kinds
+		.iter()
+		.find(|kind| scope.require_aidash(**kind).is_err())
+	{
 		let _ = access.finish::<()>(Err(Error::Forbidden)).await;
 		audit_denial(
 			&f.store,
@@ -597,17 +622,19 @@ where
 		&& scope.require_node(node).is_err()
 	{
 		let _ = access.finish::<()>(Err(Error::Forbidden)).await;
-		audit_denial(
-			&f.store,
-			&tenant,
-			policy_revision,
-			&subject,
-			scope.app_version_id,
-			kind.as_str(),
-			node.as_str(),
-			"placement_scope",
-		)
-		.await;
+		for kind in kinds {
+			audit_denial(
+				&f.store,
+				&tenant,
+				policy_revision,
+				&subject,
+				scope.app_version_id,
+				kind.as_str(),
+				node.as_str(),
+				"placement_scope",
+			)
+			.await;
+		}
 		return Err(Error::Forbidden);
 	}
 
@@ -634,18 +661,20 @@ where
 			}
 		};
 		if access.decide(&resource, NODE_READ).await? {
-			record_app_read(
-				access.tx.as_mut(),
-				&tenant,
-				policy_revision,
-				&subject,
-				scope.app_version_id,
-				kind.as_str(),
-				node.name.as_str(),
-				true,
-				None,
-			)
-			.await?;
+			for kind in kinds {
+				record_app_read(
+					access.tx.as_mut(),
+					&tenant,
+					policy_revision,
+					&subject,
+					scope.app_version_id,
+					kind.as_str(),
+					node.name.as_str(),
+					true,
+					None,
+				)
+				.await?;
+			}
 			readable.push(node);
 		} else if requested_parsed.as_ref() == Some(&node.name) {
 			denied_requested = true;
@@ -654,45 +683,51 @@ where
 
 	if denied_requested {
 		let _ = access.finish::<()>(Err(Error::Forbidden)).await;
-		audit_denial(
-			&f.store,
-			&tenant,
-			policy_revision,
-			&subject,
-			scope.app_version_id,
-			kind.as_str(),
-			&audit_node,
-			"node_read_denied",
-		)
-		.await;
+		for kind in kinds {
+			audit_denial(
+				&f.store,
+				&tenant,
+				policy_revision,
+				&subject,
+				scope.app_version_id,
+				kind.as_str(),
+				&audit_node,
+				"node_read_denied",
+			)
+			.await;
+		}
 		return Err(Error::Forbidden);
 	}
 	if requested_parsed.is_some() && readable.is_empty() {
 		let _ = access.finish::<()>(Err(Error::Forbidden)).await;
-		audit_denial(
-			&f.store,
-			&tenant,
-			policy_revision,
-			&subject,
-			scope.app_version_id,
-			kind.as_str(),
-			&audit_node,
-			"node_not_accessible",
-		)
-		.await;
+		for kind in kinds {
+			audit_denial(
+				&f.store,
+				&tenant,
+				policy_revision,
+				&subject,
+				scope.app_version_id,
+				kind.as_str(),
+				&audit_node,
+				"node_not_accessible",
+			)
+			.await;
+		}
 		return Err(Error::Forbidden);
 	}
 
 	if let Some(run_id) = scope.run_id {
 		for node in &readable {
-			record_run_aidash_read(
-				access.tx.as_mut(),
-				&tenant,
-				run_id,
-				Some(node.name.as_str()),
-				kind.as_str(),
-			)
-			.await?;
+			for kind in kinds {
+				record_run_aidash_read(
+					access.tx.as_mut(),
+					&tenant,
+					run_id,
+					Some(node.name.as_str()),
+					kind.as_str(),
+				)
+				.await?;
+			}
 		}
 	}
 
@@ -880,11 +915,11 @@ pub async fn list_tasks(
 							AppSource::Thread(thread),
 						)
 						.await?;
-						AuthorizationRunRead::record_sources(
+						record_reads(
 							access.tx.as_mut(),
 							run_id,
 							thread,
-							&[("task".to_owned(), id)],
+							&[Content::new(ContentKind::Task, id)],
 						)
 						.await?;
 					}
@@ -1087,16 +1122,106 @@ pub async fn list_runs(
 							AppSource::Thread(thread),
 						)
 						.await?;
-						AuthorizationRunRead::record_sources(
+						record_reads(
 							access.tx.as_mut(),
 							caller_run_id,
 							thread,
-							&[("run".to_owned(), id)],
+							&[Content::new(ContentKind::Run, id)],
 						)
 						.await?;
 					}
 				}
 				Ok(page)
+			})
+		},
+	)
+	.await
+}
+
+/// The report of one Node (ADR 0253 Section 5.6). It says how Tasks and their
+/// Runs stand, so the app must have declared `aidash:tasks` and `aidash:runs`.
+/// The viewer's own rights decide every row, as in the Node's own report.
+pub async fn work_report(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	scope: &AppCallerScope,
+	node: &str,
+) -> Result<ReportSnapshot> {
+	let caller_run_id = scope.run_id;
+	run_aidash_gate_of(
+		f,
+		identity,
+		scope,
+		&[AidashDataKind::Tasks, AidashDataKind::Runs],
+		Some(node),
+		|access, readable| {
+			Box::pin(async move {
+				let node = readable
+					.first()
+					.ok_or(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))?;
+				access.lists = true;
+				let (report, sources) = reports::report(access, node.name.clone()).await?;
+				let Some(run_id) = caller_run_id else {
+					return Ok(report);
+				};
+				let tenant = access.identity.tenant.clone();
+				if sources.owned {
+					let viewer = access.identity.subject.clone();
+					record_source(
+						access.tx.as_mut(),
+						&tenant,
+						run_id,
+						Some(node.name.as_str()),
+						"tasks",
+						AppSource::Viewer(viewer),
+					)
+					.await?;
+				}
+				let mut threads = BTreeMap::<Uuid, Vec<Content>>::new();
+				let mut kinds = BTreeSet::new();
+				for (thread, kind, id) in sources.records {
+					let content = ContentKind::parse(kind)
+						.map(|kind| Content::new(kind, id))
+						.ok_or_else(|| Error::Internal(format!("unknown content kind: {kind}")))?;
+					threads.entry(thread).or_default().push(content);
+					kinds.insert((
+						thread,
+						if content.kind == ContentKind::Run {
+							"runs"
+						} else {
+							"tasks"
+						},
+					));
+				}
+				// A team's queue has no row of its own to read again.
+				kinds.extend(sources.threads.into_iter().map(|thread| (thread, "tasks")));
+				for (thread, request) in sources.requests {
+					kinds.insert((thread, "runs"));
+					record_source(
+						access.tx.as_mut(),
+						&tenant,
+						run_id,
+						Some(node.name.as_str()),
+						"runs",
+						AppSource::HumanRequest(request),
+					)
+					.await?;
+				}
+				for (thread, kind) in kinds {
+					record_source(
+						access.tx.as_mut(),
+						&tenant,
+						run_id,
+						Some(node.name.as_str()),
+						kind,
+						AppSource::Thread(thread),
+					)
+					.await?;
+				}
+				for (thread, records) in threads {
+					record_reads(access.tx.as_mut(), run_id, thread, &records).await?;
+				}
+				Ok(report)
 			})
 		},
 	)
@@ -1259,7 +1384,8 @@ pub async fn list_drive(
 				for node in readable {
 					let (drive, grant) = match drive_repo::drive(access, &node.name, false).await {
 						Ok(pair) => pair,
-						Err(Error::NotFound(_)) | Err(Error::Forbidden) => continue,
+						Err(Error::NotFound(_))
+						| Err(Error::Forbidden | Error::ForbiddenBecause(_)) => continue,
 						Err(err) => return Err(err),
 					};
 					let target_version = version.unwrap_or(drive.head);
@@ -2522,7 +2648,7 @@ async fn record_budget_reads(
 }
 
 fn is_node_scoped(scope: &AppCallerScope, requested_node: Option<&str>) -> bool {
-	requested_node.is_some() || matches!(scope.placement, Some(PlacementScope::Node { .. }))
+	requested_node.is_some() || scope.only_node().is_some()
 }
 
 /// Lists spend and Budget standing within the viewer's view (`aidash:spend`).
@@ -2787,10 +2913,7 @@ pub async fn send_notification(
 	}
 	let id = Uuid::now_v7();
 	let now = Utc::now();
-	let node = scope.placement.as_ref().and_then(|p| match p {
-		PlacementScope::Node { node, .. } => Some(node.as_str().to_owned()),
-		PlacementScope::Tenant { .. } => None,
-	});
+	let node = scope.only_node().map(|node| node.as_str().to_owned());
 	let source_kind = match scope.caller_kind {
 		AppCallerKind::BrowserSession => "browser_session",
 		AppCallerKind::ViewerToken => "viewer_token",
@@ -3072,11 +3195,11 @@ pub async fn load_run_for_version(
 				AppSource::Thread(run.thread_id),
 			)
 			.await?;
-			AuthorizationRunRead::record_sources(
+			record_reads(
 				access.tx.as_mut(),
 				caller_run_id,
 				run.thread_id,
-				&[("run".to_owned(), run.id)],
+				&[Content::new(ContentKind::Run, run.id)],
 			)
 			.await?;
 		}
@@ -3207,7 +3330,7 @@ pub async fn load_evidence_drive_versions(
 			}
 			let (drive, grant) = match drive_repo::drive(&mut access, &source, false).await {
 				Ok(pair) => pair,
-				Err(Error::Forbidden | Error::NotFound(_)) => continue,
+				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => continue,
 				Err(error) => return Err(error),
 			};
 			let visible =
@@ -3481,8 +3604,12 @@ pub(super) async fn sources_visible(
 	let mut budgets = BTreeSet::new();
 	let mut drives: BTreeMap<String, Vec<Uuid>> = BTreeMap::new();
 	let mut agents = BTreeSet::new();
+	let mut requests = BTreeSet::new();
 	for (node, source) in sources {
 		match source {
+			AppSource::HumanRequest(id) => {
+				requests.insert(id);
+			}
 			AppSource::Node => {}
 			AppSource::NodeAdminister => {
 				let Some(name) = node else {
@@ -3531,7 +3658,9 @@ pub(super) async fn sources_visible(
 				let (drive, grant) =
 					match drive_repo::drive(access, &NodeName::parse(&name)?, false).await {
 						Ok(pair) => pair,
-						Err(Error::Forbidden | Error::NotFound(_)) => return Ok(false),
+						Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
+							return Ok(false);
+						}
 						Err(error) => return Err(error),
 					};
 				if drive.id != id || version > drive.head {
@@ -3557,6 +3686,27 @@ pub(super) async fn sources_visible(
 			AppSource::Agent { id, version } => {
 				agents.insert((node, id, version));
 			}
+		}
+	}
+	if !requests.is_empty() {
+		let rows: Vec<aidash_domain::HumanRequest> = crate::database::query_as(
+			&Query::select()
+				.column(ColumnRef::Asterisk)
+				.from(Alias::new("human_requests"))
+				.and_where(Expr::col("tenant").eq(Expr::value(&tenant)))
+				.and_where(Expr::col("id").is_in(requests.iter().copied().map(Expr::value)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(&mut **access.tx)
+		.await?;
+		for request in rows {
+			if !access.human_visible(&request).await? {
+				return Ok(false);
+			}
+			requests.remove(&request.id);
+		}
+		if !requests.is_empty() {
+			return Ok(false);
 		}
 	}
 	if !budgets.is_empty() {
@@ -3596,7 +3746,9 @@ pub(super) async fn sources_visible(
 		let (drive, grant) = match drive_repo::drive(access, &NodeName::parse(&name)?, false).await
 		{
 			Ok(pair) => pair,
-			Err(Error::Forbidden | Error::NotFound(_)) => return Ok(false),
+			Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
+				return Ok(false);
+			}
 			Err(error) => return Err(error),
 		};
 		if visible_versions_for_drive(access, &drive, &grant, Some(&ids), None)

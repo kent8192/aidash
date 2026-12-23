@@ -7,7 +7,6 @@ use crate::{
 };
 use aidash_application::drive::Change;
 use aidash_domain::drive::{BaseVersion, NewFile, PublishBase};
-use reinhardt::db::orm::Model;
 use serde_json::{Value as Json, json};
 
 // The execution store tests load the same fixtures privately.
@@ -62,8 +61,13 @@ impl Fixture {
 			db::insert(
 				tx.as_mut(),
 				"core_blobs",
-				["tenant", "digest", "size"],
-				["acme".into(), nibble.repeat(64).into(), 1_i64.into()],
+				["tenant", "digest", "size", "storage_generation"],
+				[
+					"acme".into(),
+					nibble.repeat(64).into(),
+					1_i64.into(),
+					1_i64.into(),
+				],
 			)
 			.await
 			.unwrap();
@@ -80,10 +84,7 @@ impl Fixture {
 	async fn run(&self) -> Run {
 		let mut row = run_fixtures::run();
 		row.home_node = format!("{}/{}", self.store.deployment, self.node);
-		crate::apps::execution::models::Run::objects()
-			.create_with_conn(&mut self.database.lease.handle(), &row)
-			.await
-			.unwrap();
+		run_fixtures::insert_run(&self.store.pool, &row).await;
 		self.store
 			.run(&aidash_application::tenancy::TEST_FIXTURE, row.id)
 			.await
@@ -98,9 +99,22 @@ impl Fixture {
 			"pin_snapshot":pin,
 			"snapshot_prefix":prefix
 		});
-		tools::invoke(&self.store, access, run, "file_read", input, "read")
-			.await
-			.unwrap()
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				tools::invoke(
+					outside,
+					&self.store,
+					access,
+					run,
+					"file_read",
+					input,
+					"read",
+				)
+				.await
+			},
+		))
+		.await
+		.unwrap()
 	}
 
 	async fn publish(
@@ -152,6 +166,7 @@ impl Fixture {
 				task_id: Some(run.task_id),
 				run_id: Some(run.id),
 				operation_id: Some(operation),
+				sources: None,
 			},
 			evidence,
 		)
@@ -205,11 +220,12 @@ async fn drive_file_read_paginates_from_inside_a_utf8_character(
 	db::insert(
 		tx.as_mut(),
 		"core_blobs",
-		["tenant", "digest", "size"],
+		["tenant", "digest", "size", "storage_generation"],
 		[
 			"acme".into(),
 			digest.to_string().into(),
 			(size as i64).into(),
+			1_i64.into(),
 		],
 	)
 	.await
@@ -243,19 +259,25 @@ async fn drive_file_read_paginates_from_inside_a_utf8_character(
 	for (effective, next, content) in [(1, Some(4), "日"), (4, Some(7), "本"), (7, None, "語z")]
 	{
 		let access = Access::begin(&f.store, &f.identity).await.unwrap();
-		let page = tools::invoke(
-			&f.store,
-			access,
-			&reader,
-			"file_read",
-			json!({
-				"drive":{"node":node,"path":path,"version":version},
-				"representation":"text",
-				"offset":offset,
-				"max_bytes":4
-			}),
-			"read",
-		)
+		let page = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				tools::invoke(
+					outside,
+					&f.store,
+					access,
+					&reader,
+					"file_read",
+					json!({
+						"drive":{"node":node,"path":path,"version":version},
+						"representation":"text",
+						"offset":offset,
+						"max_bytes":4
+					}),
+					"read",
+				)
+				.await
+			},
+		))
 		.await
 		.unwrap();
 		assert_eq!(page["encoding"], "utf8");
@@ -287,17 +309,23 @@ async fn drive_file_read_refuses_a_foreign_address_even_when_the_name_exists_loc
 	);
 	let reader = f.run().await;
 	let access = Access::begin(&f.store, &f.identity).await.unwrap();
-	let error = tools::invoke(
-		&f.store,
-		access,
-		&reader,
-		"file_read",
-		json!({
-			"drive":{"node":format!("aidash://other/{}", f.node),"path":"a","version":version},
-			"representation":"metadata"
-		}),
-		"read",
-	)
+	let error = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			tools::invoke(
+				outside,
+				&f.store,
+				access,
+				&reader,
+				"file_read",
+				json!({
+					"drive":{"node":format!("aidash://other/{}", f.node),"path":"a","version":version},
+					"representation":"metadata"
+				}),
+				"read",
+			)
+			.await
+		},
+	))
 	.await
 	.unwrap_err();
 	assert!(matches!(error, Error::Invalid(message)
@@ -444,8 +472,7 @@ async fn pinned_reads_reject_recreation_absence_and_prefix_phantoms(
 async fn absent_drive_page_keeps_the_original_step_lease(
 	#[from(test_database::database)] database: test_database::DatabaseFuture,
 ) {
-	use crate::{apps::identity::services::execution::WorkerAuthority, database::native};
-	use reinhardt::query::{LockBehavior, LockType};
+	use crate::apps::identity::services::execution::{AuthoritySlot, WorkerAuthority};
 	use std::sync::Arc;
 	use tokio::sync::RwLock;
 
@@ -470,29 +497,51 @@ async fn absent_drive_page_keeps_the_original_step_lease(
 		.from(Alias::new("core_blobs"))
 		.and_where(Expr::col("tenant").eq("acme"))
 		.and_where(Expr::col("digest").eq("b".repeat(64)))
-		.lock(LockType::Update)
-		.lock_behavior(LockBehavior::Nowait)
-		.to_string(PostgresQueryBuilder);
-	let size: i64 = native::query_scalar(&marker)
-		.scalar_one(lease.tx.native_mut())
-		.await
-		.unwrap();
+		.to_owned();
+	let size: i64 = crate::database::lock_order::scalar_one(
+		lease.tx.as_mut(),
+		crate::database::lock_order::LockResource::CoreBlobs,
+		vec![crate::database::lock_order::LockKey::Text(format!(
+			"acme:{}",
+			"b".repeat(64)
+		))],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		marker.clone(),
+	)
+	.await
+	.unwrap();
 	assert_eq!(size, 1);
-	let lease = Arc::new(RwLock::new(lease));
+	let lease = Arc::new(RwLock::new(AuthoritySlot::active(lease)));
 	let worker = WorkerAuthority::with_local_lease(lease.clone());
-	let result = worker
-		.drive_tool(
-			&f.store,
-			&reader,
-			"file_read",
-			json!({"drive":{"node": f.node, "path":"missing.pdf"}, "representation":"page_image", "page":1}),
-			"absent-page",
-		)
-		.await;
+	let result = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			worker
+				.drive_tool(
+					outside,
+					&f.store,
+					&reader,
+					"file_read",
+					json!({"drive":{"node": f.node, "path":"missing.pdf"}, "representation":"page_image", "page":1}),
+					"absent-page",
+				)
+				.await
+		},
+	))
+	.await;
 	let mut observer = f.database.begin_fixture().await;
-	let held: Result<i64> = native::query_scalar(&marker)
-		.scalar_one(&mut *observer)
-		.await;
+	let held: Result<i64> = crate::database::lock_order::scalar_one(
+		observer.as_mut(),
+		crate::database::lock_order::LockResource::CoreBlobs,
+		vec![crate::database::lock_order::LockKey::Text(format!(
+			"acme:{}",
+			"b".repeat(64)
+		))],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		marker.clone(),
+	)
+	.await;
 	observer.rollback().await.unwrap();
 	let error = held.unwrap_err();
 	assert!(error.has_database_code("55P03"), "{error:?}");
@@ -500,12 +549,21 @@ async fn absent_drive_page_keeps_the_original_step_lease(
 		result.unwrap(),
 		json!({"status":"absent", "path":"missing.pdf", "version":version})
 	);
-	lease.write().await.suspend().await.unwrap();
+	lease.write().await.release().await.unwrap();
 	let mut observer = f.database.begin_fixture().await;
-	let size: i64 = native::query_scalar(&marker)
-		.scalar_one(&mut *observer)
-		.await
-		.unwrap();
+	let size: i64 = crate::database::lock_order::scalar_one(
+		observer.as_mut(),
+		crate::database::lock_order::LockResource::CoreBlobs,
+		vec![crate::database::lock_order::LockKey::Text(format!(
+			"acme:{}",
+			"b".repeat(64)
+		))],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		marker,
+	)
+	.await
+	.unwrap();
 	assert_eq!(size, 1);
 	observer.rollback().await.unwrap();
 }

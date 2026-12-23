@@ -224,6 +224,7 @@ impl Registry {
 							&mut NativeScope(&mut **tx),
 							&crate::bootstrap::registry_validation(),
 							self.deployment.as_str(),
+							&crate::bootstrap::builtin_app_tools(self.deployment.as_str())?,
 						)
 						.await?);
 					};
@@ -413,6 +414,7 @@ pub(crate) async fn seed_with_carry(
 		},
 		&crate::bootstrap::registry_validation(),
 		deployment.as_str(),
+		&crate::bootstrap::builtin_app_tools(deployment.as_str())?,
 	)
 	.await?)
 }
@@ -426,6 +428,29 @@ impl DefinitionLookup for CarryingSeed<'_> {
 
 #[async_trait]
 impl DefinitionWriter for CarryingSeed<'_> {
+	async fn prepare_seed(
+		&mut self,
+		entries: &[Entry],
+	) -> aidash_application::Result<Vec<(String, String)>> {
+		let mut sources = Vec::new();
+		for entry in entries {
+			sources.extend(
+				crate::apps::identity::repositories::catalog_carry::source_keys(
+					self.tx,
+					self.tenant,
+					entry,
+				)
+				.await?,
+			);
+		}
+		// Lock Node inventory (150) before Registry (1300) whenever carry-over
+		// may run; entries without a source leave the inventory lock untouched.
+		if !sources.is_empty() {
+			crate::apps::identity::repositories::nodes::lock_tenant(&mut **self.tx, self.tenant)
+				.await?;
+		}
+		Ok(sources)
+	}
 	async fn insert_definition(&mut self, entry: &Entry) -> aidash_application::Result<bool> {
 		let inserted = sql::SqlScope(self.tx).insert_definition(entry).await?;
 		if inserted {
@@ -623,6 +648,7 @@ pub(crate) async fn seed_tenant<E: OrmExecutor>(
 		&mut OrmScope::new(db, tenant),
 		&crate::bootstrap::registry_validation(),
 		node,
+		&crate::bootstrap::builtin_app_tools(node)?,
 	)
 	.await?)
 }

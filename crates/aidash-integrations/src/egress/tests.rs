@@ -1255,6 +1255,27 @@ impl aidash_application::egress::EgressScopes for ScopeServiceFixture {
 			meter: self.audit.clone(),
 		})))
 	}
+	async fn admit_app_api(
+		&self,
+		credential: &str,
+		_: &str,
+		_: &str,
+	) -> Result<aidash_application::egress::AppApiAdmission> {
+		let scope = self.scopes.resolve(credential).await?;
+		Ok(aidash_application::egress::AppApiAdmission {
+			tenant: scope.id.tenant,
+			node: scope.id.node,
+			run_id: Some(Uuid::new_v4()),
+			operation_id: Some(Uuid::new_v4()),
+			tool: None,
+			declared_effects: Default::default(),
+			bearer_token: "minted-bearer".into(),
+			expires_at: chrono::Utc::now() + chrono::Duration::seconds(30),
+		})
+	}
+	async fn app_api_active(&self, _: &str) -> Result<()> {
+		Ok(())
+	}
 	async fn admit_connection(
 		&self,
 		scope: &aidash_application::egress::ScopeSettings,
@@ -1313,6 +1334,7 @@ fn scope_settings() -> aidash_application::egress::ScopeSettings {
 	use aidash_domain::egress::{AllowedHosts, AnomalyRule, DailyBudget, ScopeId};
 	aidash_application::egress::ScopeSettings {
 		run_id: None,
+		services: None,
 		id: ScopeId {
 			tenant: "tenant".into(),
 			node: "node".into(),
@@ -1349,6 +1371,85 @@ async fn memory_gateway() -> (
 			.unwrap()
 	});
 	(origin, scopes, gateway, stop)
+}
+
+/// The server may trust the gateway as a proxy, so nothing a script writes may
+/// name another client, and only the minted bearer says who is calling.
+#[tokio::test]
+async fn the_app_api_receives_the_minted_bearer_and_no_address_of_the_scripts_choice() {
+	let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let base_url = Url::parse(&format!("http://{}/", upstream.local_addr().unwrap())).unwrap();
+	let (seen, mut received) = tokio::sync::mpsc::unbounded_channel();
+	let upstream_task = tokio::spawn(async move {
+		axum::serve(
+			upstream,
+			Router::new().route(
+				"/{*path}",
+				any(move |request: Request<AxumBody>| async move {
+					seen.send((request.uri().to_string(), request.headers().clone()))
+						.unwrap();
+					"{}"
+				}),
+			),
+		)
+		.await
+		.unwrap();
+	});
+	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let origin = format!("http://{}", listener.local_addr().unwrap());
+	let (stop, stopping) = watch::channel(false);
+	let gateway = tokio::spawn(serve_with_scopes(
+		listener,
+		Arc::new(ScopeServiceFixture {
+			scopes: Arc::new(aidash_application::egress::test_support::MemoryScopes::new(
+				"scope-token".into(),
+				scope_settings(),
+			)),
+			upstream: String::new(),
+			audit: Arc::new(Audit::default()),
+		}),
+		GatewaySettings {
+			app_api: Some(AppApiAddress { base_url }),
+			..Default::default()
+		},
+		stopping,
+	));
+	let response = proxy_builder(&origin, "scope-token")
+		.build()
+		.unwrap()
+		.post(format!(
+			"http://{}/api/app",
+			aidash_domain::egress::API_HOST
+		))
+		.header("authorization", "Bearer forged")
+		.header("content-type", "application/json")
+		.header("cookie", "aidash_session=forged")
+		.header("idempotency-key", "call-1")
+		.header("forwarded", "for=203.0.113.9")
+		.header("x-forwarded-for", "203.0.113.9")
+		.header("x-real-ip", "203.0.113.9")
+		.body("{}")
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(response.status(), StatusCode::OK);
+	let (uri, headers) = received.recv().await.unwrap();
+	assert_eq!(uri, "/api/app");
+	assert_eq!(headers["authorization"], "Bearer minted-bearer");
+	assert_eq!(headers["content-type"], "application/json");
+	assert_eq!(headers["idempotency-key"], "call-1");
+	for name in [
+		"cookie",
+		"forwarded",
+		"proxy-authorization",
+		"x-forwarded-for",
+		"x-real-ip",
+	] {
+		assert!(!headers.contains_key(name), "{name}");
+	}
+	stop.send(true).unwrap();
+	gateway.await.unwrap().unwrap();
+	upstream_task.abort();
 }
 
 #[tokio::test]

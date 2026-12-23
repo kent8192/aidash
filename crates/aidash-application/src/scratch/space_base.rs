@@ -94,7 +94,11 @@ pub trait TaskPodDirectory: Send + Sync {
 
 	/// Whether the server saw this placement's Pod run (#1731: a command runs
 	/// only on a Pod the server saw Running). Never waits.
-	async fn pod_start(&self, _placement: &TaskPlacement) -> Result<PodStart> {
+	async fn pod_start(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_placement: &TaskPlacement,
+	) -> Result<PodStart> {
 		Ok(PodStart::Running)
 	}
 }

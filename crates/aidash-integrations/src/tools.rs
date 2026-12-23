@@ -206,6 +206,7 @@ impl HttpTools {
 impl ToolTransport for HttpTools {
 	async fn invoke(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		configuration: &ToolConfig,
 		input: Value,
 		key: &str,
@@ -240,12 +241,16 @@ impl ToolTransport for HttpTools {
 					.resolve_to_addrs(host, &addresses)
 					.build()
 					.map_err(crate::http_error)?;
-				let response = client
-					.get(url.clone())
-					.send()
+				outside
+					.exclusive(async || {
+						let response = client
+							.get(url.clone())
+							.send()
+							.await
+							.map_err(crate::http_error)?;
+						web_fetch_response(response, &url).await
+					})
 					.await
-					.map_err(crate::http_error)?;
-				web_fetch_response(response, &url).await
 			}
 			ToolConfig::Http {
 				endpoint,
@@ -257,7 +262,9 @@ impl ToolTransport for HttpTools {
 				// to the broker: the endpoint must still be one this call may use.
 				let endpoint_client = match self.client(endpoint) {
 					Ok(client) => client,
-					Err(Error::Forbidden) => return Ok(tool_policy_refusal()),
+					Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {
+						return Ok(tool_policy_refusal());
+					}
 					Err(error) => return Err(error),
 				};
 				if let Some(resource) = oauth_connection {
@@ -323,73 +330,84 @@ impl ToolTransport for HttpTools {
 						request
 					}
 				};
-				let mut response = match request.send().await {
-					Ok(response) => response,
-					Err(error) if crate::keyless::refused(&error) => {
-						return Ok(tool_policy_refusal());
-					}
-					Err(error) if is_brokered(secret) => return Err(brokered_send_error(error)),
-					Err(error) if error.is_connect() => {
-						return Err(Error::ToolNotDelivered {
-							message: format!("Tool connection failed: {}", error.without_url()),
-							retry_after: None,
-						});
-					}
-					Err(error) => return Err(crate::keyless::send_error(error)),
-				};
-				if let Some(failure) = broker_failure(secret, response.headers()) {
-					return Err(failure.into_error());
-				}
-				if let Some(error) =
-					auth::challenge(&response, endpoint, self.preinstalled && secret.is_none())
-				{
-					let error = auth::finish(error, secret);
-					return match auth::error_value(&error) {
-						Some(value) => Ok(value),
-						None => Err(error),
-					};
-				}
-				let status = response.status();
-				let unsafe_failure = status.is_server_error()
-					&& !matches!(replay.as_str(), "read_only" | "idempotent");
-				if matches!(status.as_u16(), 408 | 429)
-					|| (status.is_server_error() && !unsafe_failure)
-				{
-					let retry_after = tool_retry_after(response.headers());
-					return Err(Error::ToolNotDelivered {
-						message: format!("HTTP tool returned {status}"),
-						retry_after,
-					});
-				}
-				if (status.is_client_error() && !matches!(status.as_u16(), 408 | 429))
-					|| unsafe_failure
-				{
-					let mut body = Vec::new();
-					while body.len() < 4096 {
-						let Ok(Some(chunk)) = response.chunk().await else {
-							break;
+				outside
+					.exclusive(async || {
+						let mut response = match request.send().await {
+							Ok(response) => response,
+							Err(error) if crate::keyless::refused(&error) => {
+								return Ok(tool_policy_refusal());
+							}
+							Err(error) if is_brokered(secret) => {
+								return Err(brokered_send_error(error));
+							}
+							Err(error) if error.is_connect() => {
+								return Err(Error::ToolNotDelivered {
+									message: format!(
+										"Tool connection failed: {}",
+										error.without_url()
+									),
+									retry_after: None,
+								});
+							}
+							Err(error) => return Err(crate::keyless::send_error(error)),
 						};
-						let remaining = 4096 - body.len();
-						body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
-					}
-					let mut error = json!({"kind":"http_status","status":status.as_u16(),"body":bounded_tool_body(&body)});
-					if unsafe_failure {
-						error["message"] = json!("The change may have started.");
-					}
-					return Ok(json!({"error":error}));
-				}
-				if !response.status().is_success() {
-					return Err(Error::upstream(
-						Service::Web,
-						"call HTTP tool",
-						format!("HTTP tool returned {}", response.status()),
-					));
-				}
-				Ok(crate::response::json(response, 256_000)
+						if let Some(failure) = broker_failure(secret, response.headers()) {
+							return Err(failure.into_error());
+						}
+						if let Some(error) = auth::challenge(
+							&response,
+							endpoint,
+							self.preinstalled && secret.is_none(),
+						) {
+							let error = auth::finish(error, secret);
+							return match auth::error_value(&error) {
+								Some(value) => Ok(value),
+								None => Err(error),
+							};
+						}
+						let status = response.status();
+						let unsafe_failure = status.is_server_error()
+							&& !matches!(replay.as_str(), "read_only" | "idempotent");
+						if matches!(status.as_u16(), 408 | 429)
+							|| (status.is_server_error() && !unsafe_failure)
+						{
+							let retry_after = tool_retry_after(response.headers());
+							return Err(Error::ToolNotDelivered {
+								message: format!("HTTP tool returned {status}"),
+								retry_after,
+							});
+						}
+						if (status.is_client_error() && !matches!(status.as_u16(), 408 | 429))
+							|| unsafe_failure
+						{
+							let mut body = Vec::new();
+							while body.len() < 4096 {
+								let Ok(Some(chunk)) = response.chunk().await else {
+									break;
+								};
+								let remaining = 4096 - body.len();
+								body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+							}
+							let mut error = json!({"kind":"http_status","status":status.as_u16(),"body":bounded_tool_body(&body)});
+							if unsafe_failure {
+								error["message"] = json!("The change may have started.");
+							}
+							return Ok(json!({"error":error}));
+						}
+						if !response.status().is_success() {
+							return Err(Error::upstream(
+								Service::Web,
+								"call HTTP tool",
+								format!("HTTP tool returned {}", response.status()),
+							));
+						}
+						Ok(crate::response::json(response, 256_000)
+							.await
+							.unwrap_or_else(|_| {
+								json!({"message":"The call succeeded but its result could not be read."})
+							}))
+					})
 					.await
-					.unwrap_or_else(
-						|_| json!({"message":"The call succeeded but its result could not be read."}),
-					))
 			}
 			ToolConfig::Mcp {
 				endpoint,
@@ -419,31 +437,39 @@ impl ToolTransport for HttpTools {
 				if let Some(argument) = idempotency_argument {
 					args.insert(argument.clone(), json!(key));
 				}
-				let mut result = mcp_call(McpCall {
-					client,
-					endpoint,
-					tool: tool_name,
-					arguments: args.clone(),
-					secret,
-					replay_safe: matches!(replay.as_str(), "read_only" | "idempotent"),
-					preinstalled: self.preinstalled,
-					verify_read_only: self.preinstalled && replay == "read_only",
-				})
-				.await;
+				let mut result = outside
+					.exclusive(async || {
+						mcp_call(McpCall {
+							client,
+							endpoint,
+							tool: tool_name,
+							arguments: args.clone(),
+							secret,
+							replay_safe: matches!(replay.as_str(), "read_only" | "idempotent"),
+							preinstalled: self.preinstalled,
+							verify_read_only: self.preinstalled && replay == "read_only",
+						})
+						.await
+					})
+					.await;
 				if let Err(error) = &result
 					&& auth::retry(error, secret).await
 				{
-					result = mcp_call(McpCall {
-						client,
-						endpoint,
-						tool: tool_name,
-						arguments: args,
-						secret,
-						replay_safe: matches!(replay.as_str(), "read_only" | "idempotent"),
-						preinstalled: self.preinstalled,
-						verify_read_only: self.preinstalled && replay == "read_only",
-					})
-					.await;
+					result = outside
+						.exclusive(async || {
+							mcp_call(McpCall {
+								client,
+								endpoint,
+								tool: tool_name,
+								arguments: args,
+								secret,
+								replay_safe: matches!(replay.as_str(), "read_only" | "idempotent"),
+								preinstalled: self.preinstalled,
+								verify_read_only: self.preinstalled && replay == "read_only",
+							})
+							.await
+						})
+						.await;
 				}
 				match result {
 					Err(error) => {
@@ -460,7 +486,8 @@ impl ToolTransport for HttpTools {
 				}
 			}
 			ToolConfig::Script { .. } => Err(Error::Invalid(
-				"script tools execute through the Script tool runner".into(),
+				"a Script tool runs in its Run's Execution Pod, not through a tool transport"
+					.into(),
 			)),
 			_ => Err(Error::Invalid(
 				"tool configuration has no external transport".into(),
@@ -597,7 +624,7 @@ pub(crate) fn tool_service_failure(error: Error, replay_safe: bool) -> Result<Va
 				Ok(json!({"error":detail}))
 			}
 		}
-		Error::Forbidden => Ok(tool_policy_refusal()),
+		Error::Forbidden | Error::ForbiddenBecause(_) => Ok(tool_policy_refusal()),
 		other => Err(other),
 	}
 }

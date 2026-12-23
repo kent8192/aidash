@@ -5,22 +5,23 @@
 //! without code changes).
 use crate::{Error, Result};
 use aidash_application::apps::{ValidatedPackage, validate_package_bundle};
-use aidash_domain::apps::{AppManifest, AppSource, DEFAULT_CDN_ALLOWLIST, is_safe_relative_path};
+use aidash_domain::apps::{
+	AppDutyTemplate, AppManifest, AppSource, DEFAULT_CDN_ALLOWLIST, is_safe_relative_path,
+};
+use aidash_domain::registry::Entry;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 use uuid::Uuid;
 
-/// Default relative directory holding built-in Tenant App packages.
+/// Directory holding built-in Tenant App packages, from the repository root.
 pub const DEFAULT_BUILTIN_APPS_DIR: &str = "apps/builtin";
 
 /// Default relative directory holding the modular Tenant App starter template.
 pub const DEFAULT_APP_TEMPLATE_DIR: &str = "apps/template";
-
-/// Known first-wave built-in app directory names.
-pub const BUILTIN_APP_DIRS: &[&str] = &["collection-view", "reports"];
 
 /// Loaded and validated built-in app package, including its `static/` assets.
 #[derive(Debug, Clone)]
@@ -60,17 +61,15 @@ impl BuiltinAppPackage {
 		Some((media_type, bytes))
 	}
 
-	/// Reads a bundled Script tool entry source from disk inside `self.root_dir`.
-	pub fn read_tool_source(&self, entry: &str) -> Result<String> {
-		if !is_safe_relative_path(entry) {
-			return Err(Error::Invalid(format!(
-				"unsafe bundled tool entry path '{entry}'"
-			)));
+	/// Reads a text file of this package from disk inside `self.root_dir`.
+	pub fn read_text(&self, path: &str) -> Result<String> {
+		if !is_safe_relative_path(path) {
+			return Err(Error::Invalid(format!("unsafe package file path '{path}'")));
 		}
-		let joined = safe_join(&self.root_dir, entry)?;
+		let joined = safe_join(&self.root_dir, path)?;
 		fs::read_to_string(&joined).map_err(|error| {
 			Error::Invalid(format!(
-				"failed to read bundled tool entry '{entry}' for '{}': {error}",
+				"failed to read '{path}' of '{}': {error}",
 				self.manifest.id
 			))
 		})
@@ -112,7 +111,12 @@ pub fn default_cdn_allowlist() -> Vec<String> {
 /// Computes a deterministic UUID for one `(app_id, version)` built-in package
 /// so its identity stays stable across restarts without extra tables.
 pub fn builtin_version_id(app_id: &str, version: &str) -> Uuid {
-	let digest = Sha256::digest(format!("aidash:builtin:{app_id}@{version}").as_bytes());
+	stable_id(&format!("aidash:builtin:{app_id}@{version}"))
+}
+
+/// A UUID that is always the same for `name`.
+pub(super) fn stable_id(name: &str) -> Uuid {
+	let digest = Sha256::digest(name.as_bytes());
 	let mut bytes = [0_u8; 16];
 	bytes.copy_from_slice(&digest[..16]);
 	// Stamp RFC 4122 version/variant bits on the deterministic hash digest.
@@ -253,7 +257,7 @@ pub fn load_package_from_dir(
 	}
 
 	let version_id = builtin_version_id(&manifest.id, &manifest.version);
-	Ok(BuiltinAppPackage {
+	let package = BuiltinAppPackage {
 		version_id,
 		manifest,
 		files,
@@ -261,7 +265,13 @@ pub fn load_package_from_dir(
 		manifest_digest,
 		root_dir: dir.to_path_buf(),
 		static_files,
-	})
+	};
+	AppDutyTemplate::read_all(&package.manifest, |path| {
+		package
+			.read_text(path)
+			.map_err(|error| aidash_domain::Error::Invalid(error.to_string()))
+	})?;
+	Ok(package)
 }
 
 /// Loads and validates one built-in app package directory.
@@ -331,12 +341,50 @@ pub fn load_builtins(base_dir: &Path, cdn_allowlist: &[String]) -> Result<Vec<Bu
 	Ok(packages)
 }
 
-/// Loads built-in apps from [`DEFAULT_BUILTIN_APPS_DIR`] with the default CDN allowlist.
-pub fn load_default_builtins() -> Result<Vec<BuiltinAppPackage>> {
-	load_builtins(
-		Path::new(DEFAULT_BUILTIN_APPS_DIR),
-		&default_cdn_allowlist(),
-	)
+/// The built-in apps of this release, read once. `AIDASH_BUILTIN_APPS_DIR` names
+/// another directory. A release without them is broken, so their absence is an error.
+pub fn shipped() -> Result<&'static [BuiltinAppPackage]> {
+	static SHIPPED: OnceLock<Vec<BuiltinAppPackage>> = OnceLock::new();
+	if let Some(packages) = SHIPPED.get() {
+		return Ok(packages);
+	}
+	let directory = std::env::var("AIDASH_BUILTIN_APPS_DIR")
+		.ok()
+		.filter(|value| !value.trim().is_empty())
+		.map(PathBuf::from)
+		.into_iter()
+		.chain([
+			PathBuf::from(DEFAULT_BUILTIN_APPS_DIR),
+			PathBuf::from("..").join(DEFAULT_BUILTIN_APPS_DIR),
+		])
+		.find(|directory| directory.is_dir())
+		.ok_or_else(|| {
+			Error::Internal(format!(
+				"the built-in apps directory '{DEFAULT_BUILTIN_APPS_DIR}' was not found"
+			))
+		})?;
+	let packages = load_builtins(&directory, &default_cdn_allowlist())?;
+	Ok(SHIPPED.get_or_init(|| packages))
+}
+
+/// The Registry definitions of every bundled Script tool of `packages` (#1657 d30).
+pub fn bundled_tool_entries(
+	packages: &[BuiltinAppPackage],
+	deployment: &str,
+) -> Result<Vec<Entry>> {
+	let mut entries = Vec::new();
+	for package in packages {
+		let mut sources = BTreeMap::new();
+		for tool in &package.manifest.bundled_tools {
+			sources.insert(tool.entry.as_str(), package.read_text(&tool.entry)?);
+		}
+		entries.extend(aidash_application::apps::bundled_tool_entries(
+			&package.manifest,
+			deployment,
+			|path| sources.get(path).cloned(),
+		)?);
+	}
+	Ok(entries)
 }
 
 /// Finds a built-in package by `app_id`.

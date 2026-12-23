@@ -1,151 +1,343 @@
-//! Pointer-only `/_aidash/events` SSE frame builder and scope filter (#1658 d21, d38).
+//! The changes `/_aidash/events` tells an open app page about (#1658 d21, d38).
 //!
-//! Every emitted event carries only the data kind, Node, and opaque resource
-//! identifier; payloads never carry Record data, titles, or secrets.
-use crate::{Error, Result};
-use aidash_application::preview::AppEventStream;
-use aidash_domain::{app_api::AidashDataKind, nodes::NodeName};
-use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+//! A notice names what changed and where, never a value, title or Thread: the
+//! page refetches with the viewer's own authority. Work in a Node is one
+//! notice per data kind, however many events it wrote, because a page refetches
+//! the whole part anyway.
+use crate::{
+	Result,
+	database::native::{self, Transaction},
+};
+use aidash_application::preview::{AppEventStream, AppNotice};
+use aidash_domain::app_api::AidashDataKind;
+use chrono::{DateTime, Duration, Utc};
+use reinhardt::query::{
+	Alias, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+};
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
 
-const MAX_POINTER_FIELD_BYTES: usize = 256;
+/// A row is written before its transaction commits, so each look goes back this
+/// far and leaves out what it already told.
+const LOOK_BACK_SECONDS: i64 = 30;
+const LOOK_BACK_EVENTS: i64 = 1_000;
+const MAX_ROWS: u64 = 1_000;
 
-/// One pointer-only invalidation notice eligible for `/_aidash/events`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DataChangeNotice {
-	pub id: String,
-	pub kind: AidashDataKind,
-	pub node: NodeName,
-	pub resource_id: String,
-	pub occurred_at: DateTime<Utc>,
+/// The data every event of a Node's work may have changed.
+const WORK: [AidashDataKind; 5] = [
+	AidashDataKind::Tasks,
+	AidashDataKind::Runs,
+	AidashDataKind::Duties,
+	AidashDataKind::Decisions,
+	AidashDataKind::Spend,
+];
+/// The data an authorization revision may have changed.
+const AUTHORITY: [AidashDataKind; 2] = [AidashDataKind::People, AidashDataKind::Settings];
+
+struct WorkRow {
+	sequence: i64,
+	node: Option<String>,
+}
+crate::native_record!(WorkRow { sequence, node });
+
+struct RecordRow {
+	id: Uuid,
+	node: String,
+	collection: String,
+	record_id: Uuid,
+	version: i64,
+	change_kind: String,
+	changed_at: DateTime<Utc>,
+}
+crate::native_record!(RecordRow {
+	id,
+	node,
+	collection,
+	record_id,
+	version,
+	change_kind,
+	changed_at
+});
+
+struct StampRow {
+	node: String,
+	stamp: Option<i64>,
+}
+crate::native_record!(StampRow { node, stamp });
+
+/// Where one page's stream stands.
+#[derive(Debug, Default)]
+pub struct Position {
+	/// The newest event looked at; `None` before the first look.
+	sequence: Option<i64>,
+	told_events: BTreeSet<i64>,
+	told_records: BTreeMap<Uuid, DateTime<Utc>>,
+	/// Marks that grow or change with a Node's data, by kind and Node.
+	stamps: BTreeMap<(AidashDataKind, String), i64>,
 }
 
-fn sanitize_pointer_token(raw: &str, field: &str) -> Result<String> {
-	let trimmed = raw.trim();
-	if trimmed.is_empty()
-		|| trimmed.len() > MAX_POINTER_FIELD_BYTES
-		|| trimmed.chars().any(char::is_control)
-	{
-		return Err(Error::Invalid(format!(
-			"SSE notice field '{field}' is empty, oversized, or contains control characters"
-		)));
-	}
-	Ok(trimmed.to_owned())
-}
-
-/// Returns `true` only when `notice` matches the stream's declared Aidash data
-/// kinds, the Placement's narrowed Node set, and the viewer's live readable Nodes.
-pub fn should_deliver_notice(
-	stream: &AppEventStream,
-	notice: &DataChangeNotice,
-	viewer_readable_nodes: &BTreeSet<NodeName>,
-) -> bool {
-	stream.declared_kinds.contains(&notice.kind)
-		&& stream.allowed_nodes.contains(&notice.node)
-		&& viewer_readable_nodes.contains(&notice.node)
-}
-
-/// Formats one validated pointer-only SSE event frame.
-pub fn format_sse_frame(notice: &DataChangeNotice) -> Result<String> {
-	let event_id = sanitize_pointer_token(&notice.id, "id")?;
-	let resource_id = sanitize_pointer_token(&notice.resource_id, "resource_id")?;
-	let event_name = notice.kind.as_str();
-	let payload = json!({
-		"kind": event_name,
-		"node": notice.node.as_str(),
-		"resource_id": resource_id,
-		"occurred_at": notice.occurred_at.to_rfc3339(),
-	});
-	Ok(format!(
-		"id: {event_id}\nevent: {event_name}\ndata: {payload}\n\n"
-	))
-}
-
-/// Filters `notices` through Placement scope, Declared Effects, and live viewer
-/// authority, formatting only authorized pointer-only SSE frames.
-pub fn filter_notice_frames(
-	stream: &AppEventStream,
-	notices: &[DataChangeNotice],
-	viewer_readable_nodes: &BTreeSet<NodeName>,
-) -> Result<Vec<String>> {
-	let mut frames = Vec::new();
-	for notice in notices {
-		if should_deliver_notice(stream, notice, viewer_readable_nodes) {
-			frames.push(format_sse_frame(notice)?);
+impl Position {
+	/// Looks for changes. The first look only finds out where things stand.
+	pub async fn look(
+		&mut self,
+		tx: &mut Transaction,
+		stream: &AppEventStream,
+		now: DateTime<Utc>,
+	) -> Result<Vec<AppNotice>> {
+		let first = self.sequence.is_none();
+		let nodes: Vec<String> = stream
+			.allowed_nodes
+			.iter()
+			.map(|node| node.as_str().to_owned())
+			.collect();
+		if nodes.is_empty() {
+			self.sequence.get_or_insert(0);
+			return Ok(Vec::new());
 		}
+		let mut changed: BTreeSet<(AidashDataKind, String)> = BTreeSet::new();
+		if WORK.iter().any(|kind| stream.declared_kinds.contains(kind)) {
+			for node in self.work(tx, stream, &nodes, now).await? {
+				changed.extend(WORK.map(|kind| (kind, node.clone())));
+			}
+		} else {
+			self.sequence.get_or_insert(0);
+		}
+		if stream.declared_kinds.contains(&AidashDataKind::Duties) {
+			let rows = stamps(tx, duty_edits(stream, &nodes)).await?;
+			changed.extend(self.moved(AidashDataKind::Duties, rows));
+		}
+		if stream.declared_kinds.contains(&AidashDataKind::Drive) {
+			let rows = stamps(tx, drive_heads(stream, &nodes)).await?;
+			changed.extend(self.moved(AidashDataKind::Drive, rows));
+		}
+		if AUTHORITY
+			.iter()
+			.any(|kind| stream.declared_kinds.contains(kind))
+		{
+			let revision = revision(tx, stream).await?;
+			for kind in AUTHORITY {
+				let rows = nodes.iter().map(|node| (node.clone(), revision)).collect();
+				changed.extend(self.moved(kind, rows));
+			}
+		}
+		let mut notices: Vec<AppNotice> = changed
+			.into_iter()
+			.filter(|(kind, _)| stream.declared_kinds.contains(kind))
+			.map(|(kind, node)| AppNotice {
+				kind: Some(kind),
+				pointer: json!({"node": node}),
+			})
+			.collect();
+		if stream.records {
+			notices.extend(self.records(tx, stream, &nodes, now).await?);
+		}
+		Ok(if first { Vec::new() } else { notices })
 	}
-	Ok(frames)
+
+	/// The Nodes with new Thread, Task or Run events.
+	async fn work(
+		&mut self,
+		tx: &mut Transaction,
+		stream: &AppEventStream,
+		nodes: &[String],
+		now: DateTime<Utc>,
+	) -> Result<BTreeSet<String>> {
+		let mut query = Query::select();
+		query
+			.columns(["sequence", "node"].map(Alias::new))
+			.from(Alias::new("events"))
+			.and_where(Expr::col("tenant").eq(Expr::value(stream.tenant.as_str())))
+			.and_where(
+				Expr::col("created_at").gt(Expr::value(now - Duration::seconds(LOOK_BACK_SECONDS))),
+			)
+			.order_by(Alias::new("sequence"), Order::Desc)
+			.limit(MAX_ROWS);
+		if let Some(newest) = self.sequence {
+			query.and_where(Expr::col("sequence").gt(Expr::value(newest - LOOK_BACK_EVENTS)));
+		}
+		let rows: Vec<WorkRow> = native::query_as(&query.to_string(PostgresQueryBuilder))
+			.columns(&["sequence", "node"])
+			.fetch_all(&mut *tx)
+			.await?;
+		let newest = rows.first().map_or(0, |row| row.sequence);
+		let mut changed = BTreeSet::new();
+		let mut told = BTreeSet::new();
+		for row in rows {
+			if !self.told_events.contains(&row.sequence)
+				&& let Some(node) = row.node
+				&& nodes.contains(&node)
+			{
+				changed.insert(node);
+			}
+			told.insert(row.sequence);
+		}
+		self.told_events = told;
+		self.sequence = Some(self.sequence.unwrap_or(0).max(newest));
+		Ok(changed)
+	}
+
+	async fn records(
+		&mut self,
+		tx: &mut Transaction,
+		stream: &AppEventStream,
+		nodes: &[String],
+		now: DateTime<Utc>,
+	) -> Result<Vec<AppNotice>> {
+		let since = now - Duration::seconds(LOOK_BACK_SECONDS);
+		let version = |name: &'static str| Expr::col((Alias::new("v"), Alias::new(name)));
+		let collection = |name: &'static str| Expr::col((Alias::new("c"), Alias::new(name)));
+		// Through its Collections, so the versions are found by their index.
+		let query = Query::select()
+			.columns(
+				[
+					"id",
+					"node",
+					"record_id",
+					"version",
+					"change_kind",
+					"changed_at",
+				]
+				.map(|name| (Alias::new("v"), Alias::new(name))),
+			)
+			.expr_as(collection("name"), Alias::new("collection"))
+			.from_as(Alias::new("collections"), Alias::new("c"))
+			.inner_join_as(
+				Alias::new("collection_record_versions"),
+				Alias::new("v"),
+				version("collection_id")
+					.eq(collection("id"))
+					.and(version("tenant").eq(collection("tenant")))
+					.and(version("node").eq(collection("node"))),
+			)
+			.and_where(collection("tenant").eq(Expr::value(stream.tenant.as_str())))
+			.and_where(collection("node").is_in(nodes.to_vec()))
+			.and_where(version("changed_at").gt(Expr::value(since)))
+			.order_by((Alias::new("v"), Alias::new("changed_at")), Order::Desc)
+			.limit(MAX_ROWS)
+			.to_string(PostgresQueryBuilder);
+		let rows: Vec<RecordRow> = native::query_as(&query)
+			.columns(&[
+				"id",
+				"node",
+				"record_id",
+				"version",
+				"change_kind",
+				"changed_at",
+				"collection",
+			])
+			.fetch_all(&mut *tx)
+			.await?;
+		self.told_records.retain(|_, at| *at > since);
+		let mut notices = Vec::new();
+		for row in rows {
+			if self.told_records.insert(row.id, row.changed_at).is_none() {
+				notices.push(AppNotice {
+					kind: None,
+					pointer: json!({
+						"node": row.node,
+						"collection": row.collection,
+						"record_id": row.record_id,
+						"version": row.version,
+						"change": row.change_kind,
+					}),
+				});
+			}
+		}
+		notices.reverse();
+		Ok(notices)
+	}
+
+	/// The Nodes whose mark is another one than at the last look.
+	fn moved(
+		&mut self,
+		kind: AidashDataKind,
+		rows: Vec<(String, i64)>,
+	) -> Vec<(AidashDataKind, String)> {
+		rows.into_iter()
+			.filter_map(|(node, stamp)| {
+				let key = (kind, node);
+				(self.stamps.insert(key.clone(), stamp) != Some(stamp)).then_some(key)
+			})
+			.collect()
+	}
+}
+
+async fn stamps(tx: &mut Transaction, query: String) -> Result<Vec<(String, i64)>> {
+	let rows: Vec<StampRow> = native::query_as(&query)
+		.columns(&["node", "stamp"])
+		.fetch_all(&mut *tx)
+		.await?;
+	Ok(rows
+		.into_iter()
+		.map(|row| (row.node, row.stamp.unwrap_or(0)))
+		.collect())
+}
+
+/// Each Node's Duties, as a mark that moves when one is made, edited or removed.
+fn duty_edits(stream: &AppEventStream, nodes: &[String]) -> String {
+	let duty = |name: &'static str| Expr::col((Alias::new("d"), Alias::new(name)));
+	let thread = |name: &'static str| Expr::col((Alias::new("t"), Alias::new(name)));
+	Query::select()
+		.column((Alias::new("t"), Alias::new("node")))
+		.expr_as(
+			Expr::cust("(EXTRACT(EPOCH FROM MAX(d.updated_at)) * 1000000)::bigint + COUNT(*)"),
+			Alias::new("stamp"),
+		)
+		.from_as(Alias::new("duties"), Alias::new("d"))
+		.inner_join_as(
+			Alias::new("threads"),
+			Alias::new("t"),
+			thread("id")
+				.eq(duty("thread_id"))
+				.and(thread("tenant").eq(duty("tenant"))),
+		)
+		.and_where(duty("tenant").eq(Expr::value(stream.tenant.as_str())))
+		.and_where(thread("node").is_in(nodes.to_vec()))
+		.group_by((Alias::new("t"), Alias::new("node")))
+		.to_string(PostgresQueryBuilder)
+}
+
+/// Each Node's Drives, whose heads only grow.
+fn drive_heads(stream: &AppEventStream, nodes: &[String]) -> String {
+	Query::select()
+		.column(Alias::new("node"))
+		.expr_as(
+			Expr::cust("SUM(head)::bigint + COUNT(*)"),
+			Alias::new("stamp"),
+		)
+		.from(Alias::new("drives"))
+		.and_where(Expr::col("tenant").eq(Expr::value(stream.tenant.as_str())))
+		.and_where(Expr::col("node").is_in(nodes.to_vec()))
+		.group_by(Alias::new("node"))
+		.to_string(PostgresQueryBuilder)
+}
+
+async fn revision(tx: &mut Transaction, stream: &AppEventStream) -> Result<i64> {
+	let revision: Option<i64> = native::query_scalar(
+		&Query::select()
+			.expr(Expr::cust("MAX(revision)"))
+			.from(Alias::new("authorization_revisions"))
+			.and_where(Expr::col("tenant").eq(Expr::value(stream.tenant.as_str())))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *tx)
+	.await?;
+	Ok(revision.unwrap_or(0))
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use uuid::Uuid;
-
-	fn sample_stream(node: NodeName, kinds: Vec<AidashDataKind>) -> AppEventStream {
-		AppEventStream {
-			preview_id: Uuid::nil(),
-			placement_id: Uuid::nil(),
-			app_version_id: Uuid::nil(),
-			tenant: "acme".into(),
-			session: Uuid::nil(),
-			frame_ancestor: "https://dashboard.example".into(),
-			cdn_allowlist: Vec::new(),
-			subject: "alice".into(),
-			declared_kinds: kinds,
-			allowed_nodes: vec![node],
-		}
-	}
 
 	#[test]
-	fn delivers_only_declared_kinds_within_placement_and_viewer_nodes() {
-		let allowed_node = NodeName::parse("alpha").unwrap();
-		let other_node = NodeName::parse("beta").unwrap();
-		let stream = sample_stream(allowed_node.clone(), vec![AidashDataKind::Tasks]);
-		let mut readable = BTreeSet::new();
-		readable.insert(allowed_node.clone());
-		readable.insert(other_node.clone());
-
-		let ok_notice = DataChangeNotice {
-			id: "evt-1".into(),
-			kind: AidashDataKind::Tasks,
-			node: allowed_node.clone(),
-			resource_id: "card-42".into(),
-			occurred_at: Utc::now(),
+	fn a_mark_is_told_once_for_each_change() {
+		let mut position = Position::default();
+		let mut moved = |stamp| {
+			position
+				.moved(AidashDataKind::Drive, vec![("alpha".into(), stamp)])
+				.len()
 		};
-		let undeclared_kind = DataChangeNotice {
-			kind: AidashDataKind::Spend,
-			..ok_notice.clone()
-		};
-		let outside_placement = DataChangeNotice {
-			node: other_node,
-			..ok_notice.clone()
-		};
-		assert!(should_deliver_notice(&stream, &ok_notice, &readable));
-		assert!(!should_deliver_notice(&stream, &undeclared_kind, &readable));
-		assert!(!should_deliver_notice(
-			&stream,
-			&outside_placement,
-			&readable
-		));
-		assert!(!should_deliver_notice(
-			&stream,
-			&ok_notice,
-			&BTreeSet::new()
-		));
-	}
-
-	#[test]
-	fn rejects_crlf_injection_in_sse_pointer_fields() {
-		let notice = DataChangeNotice {
-			id: "evt-1\nevent: fake".into(),
-			kind: AidashDataKind::Runs,
-			node: NodeName::parse("alpha").unwrap(),
-			resource_id: "run-1".into(),
-			occurred_at: Utc::now(),
-		};
-		assert!(format_sse_frame(&notice).is_err());
+		assert_eq!([moved(1), moved(1), moved(2), moved(2)], [1, 0, 1, 0]);
 	}
 }

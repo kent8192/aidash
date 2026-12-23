@@ -295,6 +295,12 @@ pub struct EgressCredential {
 	pub owner_id: Uuid,
 	#[field(field_type = "text", null = true)]
 	pub subject: Option<String>,
+	/// `personal` or `tenant`: whose API key an External Agent job was sent with.
+	#[field(field_type = "text", null = true)]
+	pub key_owner: Option<String>,
 	#[field(null = true)]
 	pub expires: Option<i64>,
+	/// The Script tool call a command credential belongs to (#1657).
+	#[field(null = true)]
+	pub invocation_id: Option<Uuid>,
 }

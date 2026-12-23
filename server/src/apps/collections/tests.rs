@@ -360,18 +360,48 @@ impl TestEnv {
 		.await;
 		let thread_id = Uuid::new_v4();
 		let task_id = Uuid::new_v4();
-		sqlx::query(
-			"INSERT INTO threads (id, tenant, node, title, revision, scratch_space_id, created_by) \
-			 VALUES ($1, $2, $3, 'Collections', 1, $4, $5)",
-		)
-		.bind(thread_id)
-		.bind(tenant)
-		.bind(node)
-		.bind(scratch)
-		.bind(&owner.identity.subject)
-		.execute(self.driver())
-		.await
-		.unwrap();
+		{
+			let mut tx = self
+				.federation
+				.store
+				.pool
+				.begin(&aidash_application::tenancy::TEST_FIXTURE)
+				.await
+				.unwrap();
+			crate::database::lock_order::execute_fresh_row(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::Threads,
+				crate::database::lock_order::LockKey::Uuid(thread_id),
+				None,
+				|insert| {
+					insert
+						.columns(
+							[
+								"id",
+								"tenant",
+								"node",
+								"title",
+								"revision",
+								"scratch_space_id",
+								"created_by",
+							]
+							.map(reinhardt::query::Alias::new),
+						)
+						.values_panic([
+							reinhardt::query::Expr::value(thread_id),
+							reinhardt::query::Expr::value(tenant),
+							reinhardt::query::Expr::value(node),
+							reinhardt::query::Expr::value("Collections"),
+							reinhardt::query::Expr::value(1_i64),
+							reinhardt::query::Expr::value(scratch),
+							reinhardt::query::Expr::value(owner.identity.subject.as_str()),
+						]);
+				},
+			)
+			.await
+			.unwrap();
+			tx.commit().await.unwrap();
+		}
 		sqlx::query(
 			"INSERT INTO authorization_threads (thread_id, tenant, owner_subject) \
 			 VALUES ($1, $2, $3)",
@@ -382,27 +412,57 @@ impl TestEnv {
 		.execute(self.driver())
 		.await
 		.unwrap();
-		sqlx::query(
-			"INSERT INTO tasks (id, tenant, thread_id, title, description, status, revision, created_by) \
-			 VALUES ($1, $2, $3, 'Seed', 'Tool run', 'COMPLETED', 1, $4)",
-		)
-		.bind(task_id)
-		.bind(tenant)
-		.bind(thread_id)
-		.bind(&owner.identity.subject)
-		.execute(self.driver())
-		.await
-		.unwrap();
+		{
+			let mut tx = self
+				.federation
+				.store
+				.pool
+				.begin(&aidash_application::tenancy::TEST_FIXTURE)
+				.await
+				.unwrap();
+			crate::database::lock_order::execute_fresh_row(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::Tasks,
+				crate::database::lock_order::LockKey::Uuid(task_id),
+				None,
+				|insert| {
+					insert
+						.columns(
+							[
+								"id",
+								"tenant",
+								"thread_id",
+								"title",
+								"description",
+								"status",
+								"revision",
+								"created_by",
+							]
+							.map(reinhardt::query::Alias::new),
+						)
+						.values_panic([
+							reinhardt::query::Expr::value(task_id),
+							reinhardt::query::Expr::value(tenant),
+							reinhardt::query::Expr::value(thread_id),
+							reinhardt::query::Expr::value("Seed"),
+							reinhardt::query::Expr::value("Tool run"),
+							reinhardt::query::Expr::value("COMPLETED"),
+							reinhardt::query::Expr::value(1_i64),
+							reinhardt::query::Expr::value(owner.identity.subject.as_str()),
+						]);
+				},
+			)
+			.await
+			.unwrap();
+			tx.commit().await.unwrap();
+		}
 		let mut row = run_fixtures::run();
 		row.tenant = tenant.to_owned();
 		row.node = node.parse().unwrap();
 		row.thread_id = thread_id;
 		row.task_id = task_id;
 		row.home_node = format!("{}/{node}", self.federation.store.deployment);
-		crate::apps::execution::models::Run::objects()
-			.create_with_conn(&mut self.database.lease.handle(), &row)
-			.await
-			.unwrap();
+		run_fixtures::insert_run(&self.federation.store.pool, &row).await;
 		sqlx::query(
 			"INSERT INTO authorization_execution (run_id, task_id, thread_id, tenant, credential_id, root_subject, subject_chain) \
 			 VALUES ($1, $2, $3, $4, $5, $6, ARRAY[$6, 'fixture'])",
@@ -1646,9 +1706,11 @@ async fn delete_restore_and_purge_phase(
 	.await
 	.unwrap();
 	for deletion in node_purge::claim(&env.federation.store).await.unwrap() {
-		node_purge::purge_node(&env.federation.store, deletion)
-			.await
-			.unwrap();
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			node_purge::purge_node(outside, &env.federation.store, deletion).await
+		}))
+		.await
+		.unwrap();
 	}
 	assert_eq!(
 		env.count(&format!(
@@ -1702,13 +1764,16 @@ async fn records_scoped_reads_include_mutation_projections(
 				subject: "alice".into(),
 				caller_kind: AppCallerKind::ScriptRun,
 				app_version_id: None,
+				app: None,
 				placement: None,
 				placement_settings: json!({}),
+				node: Some(aidash_domain::nodes::NodeName::parse(&node).unwrap()),
 				declared_effects: DeclaredEffects::new([effect]),
 				run_id: Some(run.id),
 				run_task_id: Some(run.task_id),
 				duty_id: None,
 				script_tool_version: Some("tool@1".into()),
+				invocation_id: Some(Uuid::now_v7()),
 				exp: (Utc::now() + Duration::minutes(10)).timestamp(),
 			},
 		)
@@ -1775,5 +1840,166 @@ async fn records_scoped_reads_include_mutation_projections(
 			"SELECT count(*) FROM app_read_audit WHERE tenant = 'acme' AND node = '{node}' AND viewer = 'alice' AND kind = 'records:read' AND allowed = {allowed}"
 		);
 		assert_eq!(env.count(&audit).await, count);
+	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_repeated_record_write_under_one_key_happens_once(
+	#[from(database)] database: DatabaseFuture,
+) {
+	let env = TestEnv::new(database.await).await;
+	let (node, auth) = env
+		.seed_tenant_with_policy("acme", full_policy("acme", &["alice", "bob"]))
+		.await;
+	let alice = env.browser_person(&auth, "acme", "alice").await;
+	let bob = env.browser_person(&auth, "acme", "bob").await;
+	service::create_collection(&env.federation, &alice.identity, &node, "invoices", None)
+		.await
+		.unwrap();
+	const FIELDS: &str = "record { id version data createdBy createdAt updatedAt deletedAt purgeAfter } version changedFields";
+	let insert = format!(
+		"mutation($n: String!, $data: JSON!, $key: String) {{ insertRecord(node: $n, collectionName: \"invoices\", data: $data, idempotencyKey: $key) {{ {FIELDS} }} }}"
+	);
+	let update = format!(
+		"mutation($n: String!, $id: ID!, $v: Int!, $patch: JSON!, $key: String) {{ updateRecord(node: $n, collectionName: \"invoices\", id: $id, expectedVersion: $v, patch: $patch, idempotencyKey: $key) {{ {FIELDS} }} }}"
+	);
+	let delete = format!(
+		"mutation($n: String!, $id: ID!, $v: Int!, $key: String) {{ deleteRecord(node: $n, collectionName: \"invoices\", id: $id, expectedVersion: $v, idempotencyKey: $key) {{ {FIELDS} }} }}"
+	);
+	let restore = format!(
+		"mutation($n: String!, $id: ID!, $key: String) {{ restoreRecord(node: $n, collectionName: \"invoices\", id: $id, idempotencyKey: $key) {{ {FIELDS} }} }}"
+	);
+	let batch = "mutation($n: String!, $ops: JSON!, $key: String) { batchWriteRecords(node: $n, collectionName: \"invoices\", operations: $ops, idempotencyKey: $key) { changeKind record { id version data } } }";
+	let conflicts = |answer: &Value| {
+		assert_eq!(
+			answer["errors"][0]["extensions"]["code"], "CONFLICT",
+			"{answer}"
+		);
+	};
+	let versions = "SELECT count(*) FROM collection_record_versions WHERE tenant = 'acme'";
+
+	// Two equal inserts at once, then a late one, make one Record.
+	let first = json!({ "n": node, "data": { "code": "A-1", "amount": 1.5 }, "key": "k" });
+	let (one, two) = tokio::join!(
+		env.graphql(&alice, &insert, first.clone()),
+		env.graphql(&alice, &insert, first.clone())
+	);
+	assert!(one.get("errors").is_none(), "{one}");
+	assert_eq!(one, two);
+	assert_eq!(env.count(versions).await, 1);
+	let id = one["data"]["insertRecord"]["record"]["id"].clone();
+
+	conflicts(
+		&env.graphql(
+			&alice,
+			&insert,
+			json!({ "n": node, "data": { "code": "A-2" }, "key": "k" }),
+		)
+		.await,
+	);
+	// Another person's equal key is another key.
+	let of_bob = env.graphql(&bob, &insert, first.clone()).await;
+	assert_ne!(
+		of_bob["data"]["insertRecord"]["record"]["id"], id,
+		"{of_bob}"
+	);
+	assert_eq!(env.count(versions).await, 2);
+
+	// The answer stays that of the first write after the Record has moved on.
+	let change = json!({ "n": node, "id": id, "v": 1, "patch": { "amount": 2 }, "key": "k" });
+	let changed = env.graphql(&alice, &update, change.clone()).await;
+	assert_eq!(changed["data"]["updateRecord"]["version"], 2, "{changed}");
+	let moved_on = env
+		.graphql(
+			&alice,
+			&update,
+			json!({ "n": node, "id": id, "v": 2, "patch": { "amount": 3 } }),
+		)
+		.await;
+	assert_eq!(moved_on["data"]["updateRecord"]["version"], 3, "{moved_on}");
+	assert_eq!(env.graphql(&alice, &update, change).await, changed);
+	assert_eq!(env.graphql(&alice, &insert, first.clone()).await, one);
+	// The last patch has the same effect. To accept it would confirm a guess
+	// about data the caller may not read.
+	for patch in [
+		json!({ "amount": 9 }),
+		json!({ "code": "A-1" }),
+		json!({ "amount": 2, "code": "A-1" }),
+	] {
+		conflicts(
+			&env.graphql(
+				&alice,
+				&update,
+				json!({ "n": node, "id": id, "v": 1, "patch": patch, "key": "k" }),
+			)
+			.await,
+		);
+	}
+
+	let removal = json!({ "n": node, "id": id, "v": 3, "key": "k" });
+	let removed = env.graphql(&alice, &delete, removal.clone()).await;
+	assert!(
+		removed["data"]["deleteRecord"]["record"]["purgeAfter"].is_string(),
+		"{removed}"
+	);
+	let revival = json!({ "n": node, "id": id, "key": "k" });
+	let revived = env.graphql(&alice, &restore, revival.clone()).await;
+	assert_eq!(revived["data"]["restoreRecord"]["version"], 5, "{revived}");
+	assert_eq!(env.graphql(&alice, &delete, removal).await, removed);
+	assert_eq!(env.graphql(&alice, &restore, revival).await, revived);
+	assert_eq!(env.count(versions).await, 6);
+
+	let operations = json!([
+		{ "op": "insert", "data": { "code": "B-1" } },
+		{ "op": "update", "id": id, "expected_version": 5, "patch": { "amount": 6 } },
+	]);
+	let both = json!({ "n": node, "ops": operations, "key": "k" });
+	let written = env.graphql(&alice, batch, both.clone()).await;
+	assert_eq!(
+		written["data"]["batchWriteRecords"][1]["record"]["version"], 6,
+		"{written}"
+	);
+	assert_eq!(env.graphql(&alice, batch, both).await, written);
+	let longer = json!([
+		operations[0], operations[1],
+		{ "op": "insert", "data": { "code": "B-2" } },
+	]);
+	for other in [json!([operations[0]]), longer] {
+		conflicts(
+			&env.graphql(
+				&alice,
+				batch,
+				json!({ "n": node, "ops": other, "key": "k" }),
+			)
+			.await,
+		);
+	}
+	assert_eq!(env.count(versions).await, 8);
+
+	// Once retention has pruned the first version, a repeat is refused.
+	sqlx::query("DELETE FROM collection_record_versions WHERE record_id = $1 AND version = 1")
+		.bind(Uuid::parse_str(id.as_str().unwrap()).unwrap())
+		.execute(env.driver())
+		.await
+		.unwrap();
+	let late = env.graphql(&alice, &insert, first).await;
+	assert_eq!(
+		late["errors"][0]["extensions"]["code"], "DUPLICATE_KEY",
+		"{late}"
+	);
+
+	for key in ["", " ", "a\0b", &"x".repeat(257)] {
+		let refused = env
+			.graphql(
+				&alice,
+				&insert,
+				json!({ "n": node, "data": {}, "key": key }),
+			)
+			.await;
+		assert_eq!(
+			refused["errors"][0]["extensions"]["code"], "INVALID",
+			"{refused}"
+		);
 	}
 }

@@ -353,11 +353,13 @@ pub struct CommandRefusal {
 	pub status: Option<String>,
 }
 
+pub mod app_pod;
 pub mod canonical;
 pub mod control;
 pub mod isolated;
 pub mod job;
 pub use isolated::*;
+pub mod script;
 pub mod task;
 pub mod version;
 

@@ -1,11 +1,14 @@
 //! Pure validation of Tenant App packages and manifests (#1658 d1, d4, d5, d35, d36).
 use super::{
 	cdn::validate_cdn_dependency,
-	manifest::{AppManifest, BundledToolRuntime, MANIFEST_SCHEMA_VERSION},
+	manifest::{AppManifest, AppSource, BundledToolRuntime, MANIFEST_SCHEMA_VERSION},
 	settings::validate_settings_schema,
 };
 use crate::{Error, Result, app_api::DeclaredEffect};
 use std::collections::BTreeSet;
+
+/// The identifier prefix of the apps that ship with Aidash.
+pub const BUILTIN_APP_PREFIX: &str = "aidash.";
 
 /// Whether `path` is a safe relative POSIX path inside an app package archive.
 pub fn is_safe_relative_path(path: &str) -> bool {
@@ -87,6 +90,13 @@ pub fn validate_app_manifest(
 	}
 	if !is_valid_app_id(&manifest.id) {
 		errors.push(format!("invalid app id '{}'", manifest.id));
+	}
+	// Definitions under this prefix need no approval, so only built-in apps use it.
+	if manifest.id.starts_with(BUILTIN_APP_PREFIX) != (manifest.source == AppSource::Builtin) {
+		errors.push(format!(
+			"app id '{}' does not fit its source: '{BUILTIN_APP_PREFIX}' is for built-in apps only",
+			manifest.id
+		));
 	}
 	if semver::Version::parse(&manifest.version).is_err() {
 		errors.push(format!(
@@ -208,6 +218,16 @@ pub fn validate_app_manifest(
 				tool.name
 			));
 		}
+		if manifest.source == AppSource::Builtin && !tool.dependencies.is_empty() {
+			errors.push(format!(
+				"bundled tool '{}' of a built-in app must carry its dependencies in its entry",
+				tool.name
+			));
+		}
+		// The entry's text is checked where the package's bytes are read.
+		if let Err(error) = tool.script_config(&manifest.reference(), "-".into()) {
+			errors.push(format!("bundled tool '{}': {error}", tool.name));
+		}
 	}
 
 	for dep in &manifest.cdn_dependencies {
@@ -236,19 +256,6 @@ pub fn validate_app_manifest(
 				"duty template '{}' path '{}' is missing from package files",
 				template.id, template.path
 			));
-		}
-		if let Some(router_script) = &template.router_script {
-			if !is_safe_relative_path(router_script) {
-				errors.push(format!(
-					"duty template '{}' router_script '{router_script}' must be a safe relative path",
-					template.id
-				));
-			} else if !file_set.contains(router_script.as_str()) {
-				errors.push(format!(
-					"duty template '{}' router_script '{router_script}' is missing from package files",
-					template.id
-				));
-			}
 		}
 	}
 

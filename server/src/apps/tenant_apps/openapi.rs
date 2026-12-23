@@ -1,5 +1,6 @@
 //! OpenAPI contract registration for Tenant Apps REST endpoints (#1658).
 use super::{
+	duty_drafts::{CreateAppDutyRequest, CreatedAppDuty, DutyDraftRequest, ShownDutyDraft},
 	service::{
 		AppPlacementDto, AppTicketResponseDto, CreatePlacementRequest, IssueTicketRequest,
 		PlacementAuditEntryDto, SelectServingVersionRequest, ServingVersionDto, SetAlwaysOnRequest,
@@ -89,6 +90,14 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 
 	contracts.path(document, views::unpin_placement, &["Uuid"])?;
 	contracts.response::<_, AppPlacementDto>(document, views::unpin_placement, 200, json)?;
+
+	contracts.path(document, views::draft_duty, &["Uuid"])?;
+	contracts.request::<_, DutyDraftRequest>(document, views::draft_duty)?;
+	contracts.response::<_, ShownDutyDraft>(document, views::draft_duty, 200, json)?;
+
+	contracts.path(document, views::create_duty, &["Uuid"])?;
+	contracts.request::<_, CreateAppDutyRequest>(document, views::create_duty)?;
+	contracts.response::<_, CreatedAppDuty>(document, views::create_duty, 201, json)?;
 
 	Ok(())
 }

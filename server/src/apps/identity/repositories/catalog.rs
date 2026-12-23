@@ -2,7 +2,10 @@
 use crate::{
 	Result,
 	authorization::access::Access,
-	database::gateway_locks,
+	database::{
+		gateway_locks,
+		lock_order::{self, GatewayLock, LockKey, LockMode, LockResource},
+	},
 	registry::{EntityRef, Entry},
 };
 use aidash_application::ports::catalog::CatalogScope;
@@ -10,7 +13,7 @@ use aidash_domain::identity::catalog::CatalogRestriction;
 use aidash_domain::policy::Resource;
 use async_trait::async_trait;
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait, JoinType, LockType, Order, PostgresQueryBuilder, Query,
+	Alias, Condition, Expr, ExprTrait, JoinType, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder, TableRef,
 };
 use serde_json::Value;
@@ -19,7 +22,110 @@ fn agent_tail_matches(tail: &str, reference: &EntityRef) -> bool {
 	tail == format!("{}@{}", reference.id, reference.version)
 }
 
+/// A tool that an app version bundles, whoever published the app.
+async fn bundled_tool(
+	access: &mut Access,
+	reference: &EntityRef,
+) -> Result<Option<(aidash_domain::registry::Entry, EntityRef)>> {
+	// `<app>.<tool>`: an identifier without a dot names no bundled tool.
+	if !reference.id.contains('.') {
+		return Ok(None);
+	}
+	let stored = match access.state_definition(reference) {
+		Some(stored) => stored,
+		None => {
+			crate::apps::registry::models::Definition::read_in(
+				&mut **access.tx,
+				&reference.id,
+				&reference.version,
+			)
+			.await
+		}
+	};
+	let entry = match stored {
+		Ok(entry) => entry,
+		Err(crate::Error::NotFound(_)) => return Ok(None),
+		Err(error) => return Err(error),
+	};
+	if entry.kind != "tool" {
+		return Ok(None);
+	}
+	Ok(
+		aidash_domain::tool::script::ScriptToolConfig::from_tool(&entry.config)
+			.ok()
+			.flatten()
+			.and_then(|config| config.bundled_app)
+			.map(|app| (entry, app)),
+	)
+}
+
+/// The definition of `reference` where the Node may use it. An app version and
+/// its bundled tools are approved in one step (#1657 d30), so a tool follows its
+/// app; a built-in app's tool needs no approval, whichever release stored it.
 async fn document(access: &mut Access, reference: &EntityRef) -> Result<Option<Value>> {
+	if let Some(document) = own_document(access, reference).await? {
+		return Ok(Some(document));
+	}
+	let Some((entry, app)) = bundled_tool(access, reference).await? else {
+		return Ok(None);
+	};
+	if aidash_application::registry::system::is_builtin_app_tool(&entry)
+		|| (!decided_alone(access, reference).await? && own_document(access, &app).await?.is_some())
+	{
+		return Ok(Some(serde_json::to_value(entry)?));
+	}
+	Ok(None)
+}
+
+/// Whether someone decided this version's approval on the Node by itself. A
+/// withdrawal of one bundled tool then stands beside its app's approval.
+async fn decided_alone(access: &mut Access, reference: &EntityRef) -> Result<bool> {
+	let node = access.catalog_node().await?;
+	let row: Option<bool> = crate::database::native::query_scalar(
+		&Query::select()
+			.column(Alias::new("enabled"))
+			.from(Alias::new("authorization_catalog"))
+			.and_where(
+				Expr::col(Alias::new("tenant")).eq(Expr::value(access.identity.tenant.as_str())),
+			)
+			.and_where(Expr::col(Alias::new("entry_id")).eq(Expr::value(reference.id.as_str())))
+			.and_where(
+				Expr::col(Alias::new("entry_version")).eq(Expr::value(reference.version.as_str())),
+			)
+			.and_where(Expr::col(Alias::new("node")).eq(Expr::value(node.as_str())))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **access.tx)
+	.await?;
+	Ok(row.is_some())
+}
+
+/// The Marketplace app whose version bundles `reference`, if one does.
+async fn marketplace_app_of(
+	access: &mut Access,
+	reference: &EntityRef,
+) -> Result<Option<EntityRef>> {
+	let reserved = ["aidash.", "core.", "provider."];
+	if !reference.id.contains('.') || reserved.iter().any(|p| reference.id.starts_with(p)) {
+		return Ok(None);
+	}
+	let entry = crate::apps::registry::models::Definition::read_in_unlocked(
+		&mut **access.tx,
+		&reference.id,
+		&reference.version,
+	)
+	.await?;
+	Ok(entry
+		.filter(|entry| entry.kind == "tool")
+		.and_then(|entry| {
+			aidash_domain::tool::script::ScriptToolConfig::from_tool(&entry.config)
+				.ok()
+				.flatten()
+		})
+		.and_then(|config| config.bundled_app))
+}
+
+async fn own_document(access: &mut Access, reference: &EntityRef) -> Result<Option<Value>> {
 	use aidash_application::registry::system::{
 		builtin_reference, can_admit_without_catalog_approval,
 	};
@@ -43,7 +149,7 @@ async fn document(access: &mut Access, reference: &EntityRef) -> Result<Option<V
 		return system_document(access, reference, declared).await.map(Some);
 	}
 	let node = access.catalog_node().await?;
-	let mut query = Query::select()
+	let query = Query::select()
 		.column((Alias::new("r"), Alias::new("metadata")))
 		.from_as(Alias::new("authorization_catalog"), Alias::new("c"))
 		.join(
@@ -54,37 +160,49 @@ async fn document(access: &mut Access, reference: &EntityRef) -> Result<Option<V
 				.add(Expr::col(("r", "id")).equals(("c", "entry_id")))
 				.add(Expr::col(("r", "version")).equals(("c", "entry_version"))),
 		)
-		.and_where(Expr::col(("c", "tenant")).eq(Expr::cust("$1")))
-		.and_where(Expr::col(("c", "entry_id")).eq(Expr::cust("$2")))
-		.and_where(Expr::col(("c", "entry_version")).eq(Expr::cust("$3")))
-		.and_where(Expr::col(("c", "node")).eq(Expr::cust("$4")))
+		.and_where(Expr::col(("c", "tenant")).eq(Expr::value(access.identity.tenant.as_str())))
+		.and_where(Expr::col(("c", "entry_id")).eq(Expr::value(reference.id.as_str())))
+		.and_where(Expr::col(("c", "entry_version")).eq(Expr::value(reference.version.as_str())))
+		.and_where(Expr::col(("c", "node")).eq(Expr::value(node.as_str())))
 		.and_where(Expr::col(("c", "enabled")))
 		.to_owned();
-	if !access.inherited_lease {
-		if gateway_locks::deployment(&access.tx) {
-			query.lock(LockType::Share).lock_tables([Alias::new("c")]);
-		} else if !gateway_locks::found(
+	let row = if !access.lease_holds_locks() && gateway_locks::deployment(&access.tx) {
+		let keys = vec![LockKey::Text(format!(
+			"{}:{}@{}",
+			node.as_str(),
+			reference.id,
+			reference.version
+		))];
+		let behavior = lock_order::late(&mut access.tx, LockResource::AuthorizationCatalog, &keys);
+		lock_order::query_optional(
 			&mut **access.tx,
-			"public.aidash_lock_catalog_approval(?, ?, ?)",
-			vec![
-				Expr::value(node.as_str()).into(),
-				Expr::value(reference.id.as_str()).into(),
-				Expr::value(reference.version.as_str()).into(),
-			],
+			LockResource::AuthorizationCatalog,
+			keys,
+			LockMode::Share,
+			behavior,
+			query,
+			Some(&["c"]),
 		)
 		.await?
+	} else {
+		if !access.lease_holds_locks()
+			&& !lock_order::gateway_found_late(
+				&mut **access.tx,
+				GatewayLock::CatalogApproval {
+					node: node.as_str().to_owned(),
+					entry: reference.id.clone(),
+					version: reference.version.clone(),
+				},
+			)
+			.await?
 		{
 			return Ok(None);
 		}
-	}
-	let query = query.to_string(PostgresQueryBuilder);
-	let document: Option<Value> = crate::database::native::query_scalar(&query)
-		.bind(&access.identity.tenant)
-		.bind(&reference.id)
-		.bind(&reference.version)
-		.bind(node.as_str())
-		.scalar_optional(&mut **access.tx)
-		.await?;
+		crate::database::native::query(&query.to_string(PostgresQueryBuilder))
+			.fetch_optional(&mut **access.tx)
+			.await?
+	};
+	let document: Option<Value> = row.map(|row| row.try_get("metadata")).transpose()?;
 
 	if document.is_some()
 		&& let Some(entry) = declared
@@ -95,8 +213,8 @@ async fn document(access: &mut Access, reference: &EntityRef) -> Result<Option<V
 }
 async fn documents(access: &mut Access) -> Result<Vec<Value>> {
 	let node = access.catalog_node().await?;
-	let query = if access.inherited_lease {
-		Query::select()
+	let mut documents: Vec<Value> = if access.lease_holds_locks() {
+		let query = Query::select()
 			.column((Alias::new("r"), Alias::new("metadata")))
 			.from_as(Alias::new("authorization_catalog"), Alias::new("c"))
 			.join(
@@ -145,9 +263,14 @@ async fn documents(access: &mut Access) -> Result<Vec<Value>> {
 			)
 			.order_by((Alias::new("c"), Alias::new("entry_id")), Order::Asc)
 			.order_by((Alias::new("c"), Alias::new("entry_version")), Order::Asc)
-			.to_string(PostgresQueryBuilder)
+			.to_string(PostgresQueryBuilder);
+		crate::database::native::query_scalar(&query)
+			.bind(&access.identity.tenant)
+			.bind(node.as_str())
+			.scalar_all(&mut **access.tx)
+			.await?
 	} else {
-		Query::select()
+		let query = Query::select()
 			.column((Alias::new("r"), Alias::new("metadata")))
 			.from_as(Alias::new("authorization_catalog"), Alias::new("c"))
 			.join(
@@ -183,7 +306,7 @@ async fn documents(access: &mut Access) -> Result<Vec<Value>> {
 							Alias::new("c"),
 							Alias::new("tenant"),
 						)))
-						.eq(Expr::cust("$1")),
+						.eq(Expr::value(access.identity.tenant.as_str())),
 					)
 					.add(Expr::col((Alias::new("c"), Alias::new("enabled"))))
 					.add(
@@ -191,21 +314,35 @@ async fn documents(access: &mut Access) -> Result<Vec<Value>> {
 							Alias::new("c"),
 							Alias::new("node"),
 						)))
-						.eq(Expr::cust("$2")),
+						.eq(Expr::value(node.as_str())),
 					),
 			)
 			.order_by((Alias::new("c"), Alias::new("entry_id")), Order::Asc)
 			.order_by((Alias::new("c"), Alias::new("entry_version")), Order::Asc)
-			.lock(LockType::Share)
-			.lock_tables([Alias::new("c")])
-			.to_string(PostgresQueryBuilder)
-	};
-	let mut documents: Vec<Value> = crate::database::native::query_scalar(&query)
-		.bind(&access.identity.tenant)
-		.bind(node.as_str())
-		.scalar_all(&mut **access.tx)
-		.await?;
+			.to_owned();
 
+		let keys = vec![LockKey::Text(format!("{}:*", node.as_str()))];
+		let behavior = lock_order::late(&mut access.tx, LockResource::AuthorizationCatalog, &keys);
+		lock_order::query_all(
+			&mut **access.tx,
+			LockResource::AuthorizationCatalog,
+			keys,
+			LockMode::Share,
+			behavior,
+			query,
+			Some(&["c"]),
+			None,
+		)
+		.await?
+		.into_iter()
+		.map(|row| row.try_get("metadata"))
+		.collect::<Result<Vec<Value>>>()?
+	};
+
+	// The approvals (920) precede the built-in definitions (1300) they name.
+	if access.has_state_preload() {
+		access.prepare_state_builtin_definitions().await?;
+	}
 	// Hold the build's declarations across the read even if a concurrent
 	// request for another Deployment replaces the shared cache.
 	let pinned = crate::bootstrap::pinned_system_catalog(&access.node_id)?;
@@ -228,6 +365,10 @@ async fn documents(access: &mut Access) -> Result<Vec<Value>> {
 			.into_iter()
 			.filter(aidash_application::registry::system::can_admit_without_catalog_approval),
 	);
+	declared.extend(crate::bootstrap::builtin_app_tools(&access.node_id)?);
+	declared.sort_by(|left, right| {
+		format!("{}@{}", left.id, left.version).cmp(&format!("{}@{}", right.id, right.version))
+	});
 	for entry in declared.into_iter().filter(|entry| {
 		!aidash_application::registry::system::is_preinstalled(entry)
 			|| aidash_application::registry::system::can_admit_without_catalog_approval(entry)
@@ -239,9 +380,11 @@ async fn documents(access: &mut Access) -> Result<Vec<Value>> {
 			documents.push(system_document(access, &reference, Some(entry)).await?);
 		}
 	}
-	let disabled = super::execution_settings::get(&mut **access.tx, &access.identity.tenant)
-		.await?
-		.disabled_preinstalled_tools;
+	let disabled = super::execution_settings::disabled_preinstalled_tools(
+		&mut **access.tx,
+		&access.identity.tenant,
+	)
+	.await?;
 	documents.retain(|document| {
 		document["id"]
 			.as_str()
@@ -283,57 +426,9 @@ async fn system_document(
 	}
 	Ok(serde_json::to_value(entry)?)
 }
-#[async_trait]
-impl CatalogScope for NativeCatalog<'_> {
-	fn tenant(&self) -> &str {
-		&self.0.identity.tenant
-	}
-	fn inherited_lease(&self) -> bool {
-		self.0.inherited_lease
-	}
-	fn approved(&self, reference: &EntityRef) -> bool {
-		self.0
-			.approved_catalog
-			.contains(&(reference.id.clone(), reference.version.clone()))
-	}
-	fn remember(&mut self, reference: &EntityRef) {
-		self.0
-			.approved_catalog
-			.insert((reference.id.clone(), reference.version.clone()));
-	}
-	fn direct_user(&self, reference: &EntityRef) -> String {
-		// A Run's subject chain ends with the agent that is executing. The
-		// agent version itself is used by the subject before it (whoever
-		// started or delegated the Run); a dependency is used by the agent.
-		let identity = self.0.identity.subject.clone();
-		let Some(last) = self.0.subjects.last() else {
-			return identity;
-		};
-		let agent = last
-			.rsplit_once("/agents/")
-			.is_some_and(|(_, tail)| agent_tail_matches(tail, reference));
-		if agent {
-			self.0
-				.subjects
-				.iter()
-				.rev()
-				.nth(1)
-				.cloned()
-				.unwrap_or(identity)
-		} else {
-			last.clone()
-		}
-	}
-	fn agent_subject(&self, agent: &EntityRef) -> Option<String> {
-		// Closure agents run on the executing agent's Node.
-		let (node, _) = self.0.subjects.last()?.rsplit_once("/agents/")?;
-		Some(aidash_domain::agent_subject(
-			node,
-			&agent.id,
-			&agent.version,
-		))
-	}
-	async fn permits_restriction(
+impl NativeCatalog<'_> {
+	/// Whether the restriction on this version's own approval lets the user in.
+	async fn permits_own_restriction(
 		&mut self,
 		reference: &EntityRef,
 		direct_user: &str,
@@ -384,6 +479,76 @@ impl CatalogScope for NativeCatalog<'_> {
 			.map(|subject| subject.groups.clone())
 			.unwrap_or_default();
 		Ok(restriction.allows(direct_user, &groups))
+	}
+}
+
+#[async_trait]
+impl CatalogScope for NativeCatalog<'_> {
+	fn tenant(&self) -> &str {
+		&self.0.identity.tenant
+	}
+	fn inherited_lease(&self) -> bool {
+		self.0.inherited_lease
+	}
+	fn lease_holds_locks(&self) -> bool {
+		self.0.lease_holds_locks()
+	}
+	fn approved(&self, reference: &EntityRef) -> bool {
+		self.0
+			.approved_catalog
+			.contains(&(reference.id.clone(), reference.version.clone()))
+	}
+	fn remember(&mut self, reference: &EntityRef) {
+		self.0
+			.approved_catalog
+			.insert((reference.id.clone(), reference.version.clone()));
+	}
+	fn direct_user(&self, reference: &EntityRef) -> String {
+		// A Run's subject chain ends with the agent that is executing. The
+		// agent version itself is used by the subject before it (whoever
+		// started or delegated the Run); a dependency is used by the agent.
+		let identity = self.0.identity.subject.clone();
+		let Some(last) = self.0.subjects.last() else {
+			return identity;
+		};
+		let agent = last
+			.rsplit_once("/agents/")
+			.is_some_and(|(_, tail)| agent_tail_matches(tail, reference));
+		if agent {
+			self.0
+				.subjects
+				.iter()
+				.rev()
+				.nth(1)
+				.cloned()
+				.unwrap_or(identity)
+		} else {
+			last.clone()
+		}
+	}
+	fn agent_subject(&self, agent: &EntityRef) -> Option<String> {
+		// Closure agents run on the executing agent's Node.
+		let (node, _) = self.0.subjects.last()?.rsplit_once("/agents/")?;
+		Some(aidash_domain::agent_subject(
+			node,
+			&agent.id,
+			&agent.version,
+		))
+	}
+	async fn permits_restriction(
+		&mut self,
+		reference: &EntityRef,
+		direct_user: &str,
+	) -> aidash_application::Result<bool> {
+		if !self.permits_own_restriction(reference, direct_user).await? {
+			return Ok(false);
+		}
+		// A bundled tool is approved with its app version, so whoever that
+		// approval leaves out may not use the tool either.
+		match marketplace_app_of(self.0, reference).await? {
+			Some(app) => self.permits_own_restriction(&app, direct_user).await,
+			None => Ok(true),
+		}
 	}
 	fn admitted(&self, reference: &EntityRef, action: &str) -> Option<Entry> {
 		// Approval caching does not pin a Tenant's execution settings.

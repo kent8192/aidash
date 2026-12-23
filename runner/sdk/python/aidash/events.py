@@ -13,6 +13,7 @@ mutation EmitEvent(
   $topic: String!,
   $payload: JSON!,
   $key: String,
+  $idempotencyKey: String,
   $deliverAt: String
 ) {
   emitEvent(
@@ -20,6 +21,7 @@ mutation EmitEvent(
     topic: $topic,
     payload: $payload,
     key: $key,
+    idempotencyKey: $idempotencyKey,
     deliverAt: $deliverAt
   ) {
     eventId
@@ -57,12 +59,9 @@ def send(
         "topic": topic,
         "payload": payload,
         "key": key,
+        "idempotencyKey": idempotency_key,
     }
-    return c.graphql(
-        _MUTATION_EMIT_EVENT,
-        variables,
-        idempotency_key=idempotency_key,
-    )["emitEvent"]
+    return c.graphql(_MUTATION_EMIT_EVENT, variables)["emitEvent"]
 
 
 def send_later(
@@ -102,13 +101,10 @@ def send_later(
         "topic": topic,
         "payload": payload,
         "key": key,
+        "idempotencyKey": idempotency_key,
         "deliverAt": resolved_deliver_at,
     }
-    return c.graphql(
-        _MUTATION_EMIT_EVENT,
-        variables,
-        idempotency_key=idempotency_key,
-    )["emitEvent"]
+    return c.graphql(_MUTATION_EMIT_EVENT, variables)["emitEvent"]
 
 
 def cancel(
@@ -116,7 +112,6 @@ def cancel(
     key: str,
     *,
     node: str | None = None,
-    idempotency_key: str | None = None,
     client: AppClient | None = None,
 ) -> dict[str, Any]:
     """Cancel a previously scheduled delayed event by `(topic, key)` via GraphQL `cancelEvent`."""
@@ -130,8 +125,4 @@ def cancel(
         "topic": topic,
         "key": key,
     }
-    return c.graphql(
-        _MUTATION_CANCEL_EVENT,
-        variables,
-        idempotency_key=idempotency_key,
-    )["cancelEvent"]
+    return c.graphql(_MUTATION_CANCEL_EVENT, variables)["cancelEvent"]

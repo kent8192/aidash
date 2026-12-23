@@ -1,28 +1,64 @@
 //! Inspection discloses persisted diagnostics only after the current Run visibility decision.
 use crate::{
-	Error, Result,
+	Error, OutsideTx, Result,
 	ports::authorization::run_details::{
 		InspectionPage, RunDetails, RunDetailsRepository, RunDetailsScope,
 	},
 };
 use aidash_domain::RunInspection;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 pub async fn inspect(
 	repository: &dyn RunDetailsRepository,
+	outside: &mut OutsideTx,
 	id: Uuid,
 	page: InspectionPage,
 ) -> Result<RunDetails> {
-	let mut scope = repository.begin().await?;
-	let result = inspect_in(scope.as_mut(), id, page).await;
-	scope.finish(result).await
+	let slot = Arc::new(Mutex::new(None::<RunDetails>));
+	let slot_for_work = Arc::clone(&slot);
+	repository
+		.with_scope(
+			outside,
+			Box::new(move |scope, _within| {
+				Box::pin(async move {
+					let details = inspect_in(scope, id, page).await?;
+					*slot_for_work.lock().expect("run details slot") = Some(details);
+					Ok(())
+				})
+			}),
+		)
+		.await?;
+	slot.lock()
+		.expect("run details slot")
+		.take()
+		.ok_or_else(|| Error::Internal("run details scope lost its result".into()))
 }
 /// The same visibility decision as [`inspect`], without reading the Run's
 /// persisted diagnostics. A missing or invisible Run is `Forbidden`.
-pub async fn visible(repository: &dyn RunDetailsRepository, id: Uuid) -> Result<RunInspection> {
-	let mut scope = repository.begin().await?;
-	let result = visible_in(scope.as_mut(), id).await;
-	scope.finish_visible(result).await
+pub async fn visible(
+	repository: &dyn RunDetailsRepository,
+	outside: &mut OutsideTx,
+	id: Uuid,
+) -> Result<RunInspection> {
+	let slot = Arc::new(Mutex::new(None::<RunInspection>));
+	let slot_for_work = Arc::clone(&slot);
+	repository
+		.with_scope(
+			outside,
+			Box::new(move |scope, _within| {
+				Box::pin(async move {
+					let run = visible_in(scope, id).await?;
+					*slot_for_work.lock().expect("run visibility slot") = Some(run);
+					Ok(())
+				})
+			}),
+		)
+		.await?;
+	slot.lock()
+		.expect("run visibility slot")
+		.take()
+		.ok_or_else(|| Error::Internal("run visibility scope lost its run".into()))
 }
 pub async fn visible_in(scope: &mut dyn RunDetailsScope, id: Uuid) -> Result<RunInspection> {
 	let run = in_thread(scope, id).await?;
@@ -72,13 +108,13 @@ pub async fn visible_many_counted_in(
 	for (thread_id, runs) in local {
 		let thread = match scope.thread(thread_id).await {
 			Ok(thread) => thread,
-			Err(Error::Forbidden) => continue,
+			Err(Error::Forbidden | Error::ForbiddenBecause(_)) => continue,
 			Err(error) => return Err(error),
 		};
 		scope.set_context(thread.attributes.clone());
 		match scope.require(&thread, "thread.read").await {
 			Ok(()) => {}
-			Err(Error::Forbidden) => continue,
+			Err(Error::Forbidden | Error::ForbiddenBecause(_)) => continue,
 			Err(error) => return Err(error),
 		}
 		decide_prepared(scope, runs, &mut visible, &mut silent).await?;
@@ -98,12 +134,12 @@ async fn decide_prepared(
 	match scope.prepare_visible(&runs).await {
 		Ok(()) => {}
 		// The batch read refused as a whole: decide each Run on its own.
-		Err(Error::Forbidden) => {
+		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {
 			for run in runs {
 				let id = run.id;
 				match scope.prepare_visible(std::slice::from_ref(&run)).await {
 					Ok(()) => {}
-					Err(Error::Forbidden) => continue,
+					Err(Error::Forbidden | Error::ForbiddenBecause(_)) => continue,
 					Err(error) => return Err(error),
 				}
 				if decide(scope, &run, silent).await? {
@@ -129,7 +165,7 @@ async fn decide(
 	scope.begin_run_check();
 	let visible = match scope.run_visible(run).await {
 		Ok(visible) => visible,
-		Err(Error::Forbidden) => false,
+		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => false,
 		Err(error) => return Err(error),
 	};
 	if let (false, Some(node)) = (visible, scope.take_run_silence()) {

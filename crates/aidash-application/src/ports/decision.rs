@@ -87,6 +87,7 @@ pub trait DecisionProvider: Send + Sync {
 	/// Decision Attempt the physical call will be reserved as, and is its call identity.
 	async fn prepare(
 		&self,
+		outside: &mut crate::OutsideTx,
 		route: usize,
 		request: &PreparedRequest,
 		attempt: Uuid,
@@ -105,15 +106,19 @@ pub struct ReportedDispatch {
 pub trait PreparedDispatch: Send {
 	/// The portable engine uses this method. Legacy/custom transports explicitly report
 	/// Unknown; concrete production providers override it to retain actual provider facts.
-	async fn dispatch_reported(self: Box<Self>) -> ReportedDispatch {
+	async fn dispatch_reported(
+		self: Box<Self>,
+		outside: &mut crate::OutsideTx,
+	) -> ReportedDispatch {
 		ReportedDispatch {
-			result: self.dispatch().await,
+			result: self.dispatch(outside).await,
 			provider_report: AttemptProviderReport::Unknown,
 		}
 	}
 	/// One physical HTTP attempt, with strict model/type/coverage/finite-probability checks.
 	async fn dispatch(
 		self: Box<Self>,
+		outside: &mut crate::OutsideTx,
 	) -> std::result::Result<BTreeMap<String, Probability>, DispatchError>;
 }
 
@@ -169,7 +174,12 @@ pub trait DecisionJournal: Send + Sync {
 	/// evidence persistence, without authorizing state disclosure or context application.
 	/// Never infer that a pending attempt was not dispatched. Only durably Answered
 	/// records may supply reusable answers.
-	async fn recover(&self, decision: Uuid, boundary: &Boundary) -> Result<Vec<RecoveredAttempt>>;
+	async fn recover(
+		&self,
+		outside: &mut crate::OutsideTx,
+		decision: Uuid,
+		boundary: &Boundary,
+	) -> Result<Vec<RecoveredAttempt>>;
 	/// Every owner atomically checks pinned/current allowances and durably charges all
 	/// local generated ancestors. Waits for all remote owner receipts and commits the
 	/// dispatch record before returning. Concurrent reservations must not overspend.
@@ -178,13 +188,18 @@ pub trait DecisionJournal: Send + Sync {
 	/// charged attempt returns Recovered, never a fresh dispatch permission or charge.
 	/// Reject changed immutable inputs/pins/Binding restrictions and overlapping
 	/// question coverage from another plan. Current lease checks still apply.
-	async fn reserve(&self, record: &DispatchRecord) -> Result<Reservation>;
+	async fn reserve(
+		&self,
+		outside: &mut crate::OutsideTx,
+		record: &DispatchRecord,
+	) -> Result<Reservation>;
 	/// Stores validated answers or safe failure/uncertainty without raw provider bodies.
 	/// Persisted answered attempts are the only possible recovery source. NotDispatched
 	/// records a charged reservation stopped by the post-reservation authority check;
 	/// it must never become a fresh dispatch permission automatically.
 	async fn finish_attempt(
 		&self,
+		outside: &mut crate::OutsideTx,
 		permit: &DispatchPermit,
 		answers: Option<&BTreeMap<String, Probability>>,
 		status: AttemptStatus,
@@ -194,6 +209,7 @@ pub trait DecisionJournal: Send + Sync {
 	/// a known report. Physical charges remain spent on any persistence failure.
 	async fn finish_reported_attempt(
 		&self,
+		outside: &mut crate::OutsideTx,
 		permit: &DispatchPermit,
 		answers: Option<&BTreeMap<String, Probability>>,
 		status: AttemptStatus,
@@ -205,7 +221,7 @@ pub trait DecisionJournal: Send + Sync {
 				"decision journal cannot retain provider reports".into(),
 			));
 		}
-		self.finish_attempt(permit, answers, status).await
+		self.finish_attempt(outside, permit, answers, status).await
 	}
 	/// Records one approval decision (ADR 0077) after it replays: the evidence is
 	/// valid, its Boundary names the current lease and the verdict follows from
@@ -216,7 +232,11 @@ pub trait DecisionJournal: Send + Sync {
 	/// succeeds. Revocation of the Decider must still allow recording a decision
 	/// without a verdict. Recovery of a committed approval decision must keep
 	/// returning its charged attempts, so judging again reuses their answers.
-	async fn commit_approval(&self, evidence: &ApprovalEvidence) -> Result<()>;
+	async fn commit_approval(
+		&self,
+		outside: &mut crate::OutsideTx,
+		evidence: &ApprovalEvidence,
+	) -> Result<()>;
 }
 
 /// The Decider of one hook bound to one Run and the Node adapters that serve its
@@ -225,6 +245,7 @@ pub trait DecisionJournal: Send + Sync {
 pub trait ApprovalRecovery: Send + Sync {
 	async fn judge(
 		&self,
+		outside: &mut crate::OutsideTx,
 		gate: &crate::decision::DecisionGate<'_>,
 		judgement: &crate::decision::Judgement<'_>,
 	) -> Result<crate::decision::Ruling>;

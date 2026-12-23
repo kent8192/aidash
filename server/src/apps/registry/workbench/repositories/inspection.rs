@@ -9,7 +9,8 @@ use crate::{
 	federation::Federation,
 };
 use aidash_application::{
-	Result,
+	OutsideTx, Result,
+	outside_tx::Within,
 	ports::registry::workbench::inspection::{InspectionRepository, InspectionScope},
 };
 use aidash_domain::{
@@ -18,52 +19,73 @@ use aidash_domain::{
 	policy::Resource,
 	registry::{
 		EntityRef, Entry,
-		workbench::{
-			Draft,
-			audit::Registration,
-			inspection::{Inspection, TestObservation},
-		},
+		workbench::{Draft, audit::Registration, inspection::TestObservation},
 	},
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use futures_util::future::BoxFuture;
 use reinhardt::db::backends::TransactionExecutor;
+use std::marker::PhantomData;
 use uuid::Uuid;
 pub(crate) struct Repository<'a> {
 	pub(crate) runtime: &'a Federation,
 	pub(crate) actor: Actor,
 }
-struct Scope {
+struct Scope<'a> {
 	policy: Option<aidash_application::ports::authorization::dashboard::AccountPolicy>,
 	// Opening another audited transaction while this lease is live would wait on its own advisory lock.
-	lease: Box<NativeAccess>,
+	lease: &'a mut NativeAccess,
 	actor: Actor,
 }
-impl Scope {
+impl Scope<'_> {
 	fn tx(&mut self) -> &mut dyn TransactionExecutor {
-		self.lease.tx.as_mut()
+		self.lease.tx.native_mut()
 	}
 }
-#[async_trait]
 impl InspectionRepository for Repository<'_> {
 	fn node_id(&self) -> &str {
 		self.runtime.config.deployment.as_str()
 	}
-	async fn begin(&self) -> Result<Box<dyn InspectionScope + '_>> {
-		// Agent versions are Tenant content: only a Subject inspects them (#484).
-		let Actor::Subject(identity) = &self.actor else {
-			return Err(aidash_application::Error::Forbidden);
-		};
-		let lease = Box::new(NativeAccess::begin(&self.runtime.store, identity).await?);
-		Ok(Box::new(Scope {
-			policy: self.runtime.config.dashboard_policy(),
-			lease,
-			actor: self.actor.clone(),
-		}))
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn InspectionScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		let store = &self.runtime.store;
+		let policy = self.runtime.config.dashboard_policy();
+		let actor = self.actor.clone();
+		Box::pin(async move {
+			// Agent versions are Tenant content: only a Subject inspects them (#484).
+			let Actor::Subject(identity) = actor.clone() else {
+				return Err(aidash_application::Error::Forbidden);
+			};
+			NativeAccess::scoped_boxed_ordinary(outside, store, &identity, move |lease, _within| {
+				Box::pin(async move {
+					let mut scope = Scope {
+						policy,
+						lease,
+						actor,
+					};
+					work(&mut scope, PhantomData)
+						.await
+						.map_err(crate::Error::from)
+				})
+			})
+			.await
+			.map_err(Into::into)
+		})
 	}
 }
 #[async_trait]
-impl InspectionScope for Scope {
+impl InspectionScope for Scope<'_> {
 	fn principal(&self) -> Principal {
 		super::authority::principal(&self.actor)
 	}
@@ -85,12 +107,8 @@ impl InspectionScope for Scope {
 		.await
 		.map_err(aidash_application::Error::from)?;
 		if entry.installation.is_some() {
-			crate::apps::identity::services::catalog::entry(
-				&mut self.lease,
-				reference,
-				"registry.read",
-			)
-			.await?;
+			crate::apps::identity::services::catalog::entry(self.lease, reference, "registry.read")
+				.await?;
 		}
 		Ok(entry)
 	}
@@ -113,7 +131,10 @@ impl InspectionScope for Scope {
 			.map_err(Into::into)
 	}
 	async fn run_visible(&mut self, run: &RunMetadata) -> Result<bool> {
-		self.lease.run_visible(run).await.map_err(Into::into)
+		self.lease
+			.run_visible(run.clone())
+			.await
+			.map_err(Into::into)
 	}
 	async fn thread_title(&mut self, id: Uuid) -> Result<Option<String>> {
 		Thread::title_in(self.tx(), id).await.map_err(Into::into)
@@ -166,11 +187,5 @@ impl InspectionScope for Scope {
 				})
 				.collect(),
 		)
-	}
-	async fn finish(self: Box<Self>, inspection: Inspection) -> Result<Inspection> {
-		(*self.lease)
-			.finish(Ok(inspection))
-			.await
-			.map_err(Into::into)
 	}
 }

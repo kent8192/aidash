@@ -11,6 +11,7 @@ use aidash_domain::{
 			DEFAULT_TOOLS, EXPLICIT_MEMORY_TOOLS, EXPOSURE_TOOLS, REQUIRED_TOOLS, SKILL_ASSET_READ,
 			pre_scratch_tool_version,
 		},
+		fields::{AGENT_SYSTEM, OnSystem},
 	},
 	tool::providers::core_descriptor,
 };
@@ -21,6 +22,29 @@ pub mod configurator;
 pub(crate) mod internal_memory;
 mod preinstalled;
 pub(crate) mod skills;
+
+/// Decode an Agent definition that a builder of this release wrote. The JSON
+/// stays as written, because published versions keep their bytes, but it may set
+/// only what [`AGENT_SYSTEM`] lets a builder choose (ADR 0249).
+fn agent_definition(definition: serde_json::Value) -> Result<Entry> {
+	let entry: Entry = serde_json::from_value(definition)?;
+	let chosen = |field: &str| {
+		AGENT_SYSTEM
+			.iter()
+			.any(|(name, class)| *name == field && *class == OnSystem::Chosen)
+	};
+	let refused = entry
+		.config
+		.as_object()
+		.and_then(|config| config.keys().find(|field| !chosen(field.as_str())).cloned());
+	if let Some(field) = refused {
+		return Err(crate::Error::Invalid(format!(
+			"the system Agent {} sets {field}, which AGENT_SYSTEM does not let it choose",
+			entry.id
+		)));
+	}
+	Ok(entry)
+}
 
 /// Run-only subjects installed alongside the Configurator for each live Node.
 pub fn agent_subjects() -> impl Iterator<Item = (&'static str, &'static str)> {
@@ -94,7 +118,9 @@ pub fn operations() -> impl Iterator<Item = &'static str> {
 				.filter(|name| !aidash_domain::tool::conductor::TOOLS.contains(name)),
 		)
 		.chain(aidash_domain::tool::conductor::TASK_PLAN_TOOLS.iter().copied())
+		.chain(aidash_domain::tool::conductor::REQUEST_TOOLS.iter().copied())
 		.chain(["queue_wave_read", aidash_domain::tool::conductor::BREAKER_RESUME])
+		.chain(aidash_domain::tool::conductor::DECISION_TOOLS.iter().copied())
 		// The Workspace tools the Thread tools replace (#1008): saved Agent
 		// versions pin them, so they stay declared with their original bytes.
 		.chain(aidash_domain::tool::thread_tools::WORKSPACE_TOOLS)
@@ -555,20 +581,26 @@ fn legacy_memory_and_skill_entries(
 	Ok(legacy)
 }
 
-/// The human request before a Topology could address a person Participant
-/// (stage 3 of #1271). Its schema had no `participant` field.
-pub fn legacy_human_entries(validation: &DefinitionValidation, node: &str) -> Result<Vec<Entry>> {
-	let mut old = entries(validation, node)?
-		.into_iter()
-		.filter(|entry| entry.id == "aidash.human_request")
-		.collect::<Vec<_>>();
-	for entry in &mut old {
+/// The `human_request` versions beside 1.1.0, which every Agent requires.
+/// 1.0.0 predates a person Participant in a Topology (stage 3 of #1271), so its
+/// schema has no `participant`. 1.2.0 asks about a lost tool call (ADR 0240);
+/// only the current Conductor binds it.
+pub fn pinned_human_entries(validation: &DefinitionValidation, node: &str) -> Result<Vec<Entry>> {
+	let mut pinned = Vec::new();
+	for mut entry in entries(validation, node)? {
+		if entry.id != "aidash.human_request" {
+			continue;
+		}
+		let mut lost_call = entry.clone();
+		lost_call.version = aidash_domain::tool::conductor::LOST_CALL_HUMAN_REQUEST.into();
+		crate::tools::conductor::add_uncertain_call(&mut lost_call.schema);
 		entry.version = "1.0.0".into();
 		if let Some(properties) = entry.schema["properties"].as_object_mut() {
 			properties.remove("participant");
 		}
+		pinned.extend([entry, lost_call]);
 	}
-	Ok(old)
+	Ok(pinned)
 }
 
 fn legacy_conducted_tool_entries(
@@ -605,6 +637,16 @@ fn legacy_conducted_tool_entries(
 	let mut legacy = Vec::new();
 	for mut entry in entries(validation, node)? {
 		let operation = entry.id.trim_start_matches("aidash.");
+		// Conductor Requests (ADR 0240) added `resolves` (and `dispositions`)
+		// to the change tools and a required reason to task_plan_reject. The
+		// declaration before them is frozen here, and every earlier version
+		// below is derived from it, so their bytes stay as published.
+		if let Some(version) = crate::tools::conductor::version_before_requests(operation) {
+			crate::tools::conductor::strip_request_fields(operation, &mut entry.schema);
+			let mut frozen = entry.clone();
+			frozen.version = version.into();
+			legacy.push(frozen);
+		}
 		use crate::tools::conductor::{prior_media_schema, restore_evidence};
 		let prior_version = match operation {
 			"queue_enqueue" => {
@@ -795,7 +837,7 @@ fn legacy_tool_entries(
 		.chain(legacy_memory_and_skill_entries(validation, node)?)
 		.chain(legacy_conducted_tool_entries(validation, node)?)
 		.chain(legacy_agent_discovery_entries(validation, node)?)
-		.chain(legacy_human_entries(validation, node)?)
+		.chain(pinned_human_entries(validation, node)?)
 		.chain(legacy_file_entries(validation, node)?))
 }
 
@@ -936,13 +978,21 @@ fn offered_entries(validation: &DefinitionValidation, node: &str) -> Result<Vec<
 }
 
 /// Seeds the Tenant's built-in definitions and the groups the Deployment offers
-/// for Tenant approval. The caller owns one transaction. A stored system
+/// for Tenant approval. `app_tools` are the bundled Script tools of the release's
+/// built-in apps. The caller owns one transaction. A stored system
 /// declaration whose bytes differ from this build's is overwritten (ADR 0202).
 pub async fn seed(
 	scope: &mut dyn DefinitionWriter,
 	validation: &DefinitionValidation,
 	node: &str,
+	app_tools: &[Entry],
 ) -> Result<()> {
+	if let Some(other) = app_tools.iter().find(|entry| !is_builtin_app_tool(entry)) {
+		return Err(crate::Error::Invalid(format!(
+			"{}@{} is not a tool of a built-in app",
+			other.id, other.version
+		)));
+	}
 	let entries: Vec<_> = entries(validation, node)?
 		.into_iter()
 		.chain(legacy_tool_entries(validation, node)?)
@@ -956,34 +1006,61 @@ pub async fn seed(
 		.chain(skills::definitions()?)
 		.chain([aidash_domain::registry::bindings::source_defaults::workspace_observation()?])
 		.chain(preinstalled_entries(validation, node)?)
+		.chain(app_tools.iter().cloned())
 		.collect();
-	for entry in dependencies_first(entries, node) {
-		// Keep the historical declaration resolvable, and wait for official
-		// documentation before installing this experimental provider tool.
-		if matches!(
-			entry.id.as_str(),
-			"provider.openrouter.experimental__search_models"
-				| "aidash.bundle.provider_search_models"
-		) {
-			continue;
-		}
-		aidash_domain::registry::rules::validate_metadata(&entry, false)?;
+	let entries: Vec<_> = entries
+		.into_iter()
+		.filter(|entry| {
+			!matches!(
+				entry.id.as_str(),
+				"provider.openrouter.experimental__search_models"
+					| "aidash.bundle.provider_search_models"
+			)
+		})
+		.collect();
+	for entry in &entries {
+		aidash_domain::registry::rules::validate_metadata(entry, false)?;
+	}
+	// Pre-acquire Registry (1300) Share locks in deterministic ascending
+	// "{id}@{version}" order before dependency-ordered writes (ADR 0256).
+	let mut lock_keys: Vec<(String, String)> = scope.prepare_seed(&entries).await?;
+	lock_keys.extend(
+		entries
+			.iter()
+			.map(|entry| (entry.id.clone(), entry.version.clone())),
+	);
+	lock_keys.sort_by(|a, b| format!("{}@{}", a.0, a.1).cmp(&format!("{}@{}", b.0, b.1)));
+	lock_keys.dedup();
+	let mut existing = std::collections::BTreeMap::new();
+	for (id, version) in lock_keys {
 		// Restart may precede recovery of a prepared transaction. Even an
 		// INSERT that does nothing takes Registry's statement-level write guard.
-		match scope.definition(&entry.id, &entry.version).await {
-			Ok(saved) if saved == entry => {}
-			Ok(_) => {
+		let saved = match scope.definition(&id, &version).await {
+			Ok(saved) => Some(saved),
+			Err(crate::Error::NotFound(_)) => None,
+			Err(error) => return Err(error),
+		};
+		existing.insert((id, version), saved);
+	}
+	for entry in dependencies_first(entries, node) {
+		match existing
+			.get(&(entry.id.clone(), entry.version.clone()))
+			.and_then(Option::as_ref)
+		{
+			Some(saved) if saved == &entry => {}
+			Some(_) => {
 				tracing::warn!(
 					id = %entry.id,
 					version = %entry.version,
 					"system declaration differs from this build; overwriting it with the build's bytes"
 				);
 				scope.replace_system_definition(&entry).await?;
+				existing.insert((entry.id.clone(), entry.version.clone()), Some(entry));
 			}
-			Err(crate::Error::NotFound(_)) => {
+			None => {
 				scope.insert_definition(&entry).await?;
+				existing.insert((entry.id.clone(), entry.version.clone()), Some(entry));
 			}
-			Err(error) => return Err(error),
 		}
 	}
 	Ok(())
@@ -1017,7 +1094,40 @@ fn dependencies_first(entries: Vec<Entry>, node: &str) -> Vec<Entry> {
 	ordered
 }
 
+/// A Script tool that a built-in app bundles. It needs no approval (#1657 d30).
+/// Only a release writes an `aidash.` identifier ([`reject_owner_definition`],
+/// the app manifest's rules), so a stored version of an earlier release stays
+/// usable by the Duties that pin it.
+pub fn is_builtin_app_tool(entry: &Entry) -> bool {
+	entry.installation.is_none()
+		&& app_tool_reference(&entry.id)
+		&& entry.kind == "tool"
+		&& aidash_domain::tool::script::ScriptToolConfig::from_tool(&entry.config)
+			.ok()
+			.flatten()
+			.and_then(|config| config.bundled_app)
+			.is_some_and(|app| {
+				app.version == entry.version
+					&& entry
+						.id
+						.strip_prefix(&app.id)
+						.and_then(|rest| rest.strip_prefix('.'))
+						.is_some_and(|tool| !tool.is_empty())
+			})
+}
+
+/// Whether `id` has the shape `aidash.<app>.<tool>`. The stored definition
+/// decides whether it is a built-in app's tool.
+pub fn app_tool_reference(id: &str) -> bool {
+	id.strip_prefix(aidash_domain::apps::BUILTIN_APP_PREFIX)
+		.and_then(|rest| rest.split_once('.'))
+		.is_some_and(|(app, tool)| !app.is_empty() && !tool.is_empty())
+}
+
 pub fn is_builtin(entry: &Entry) -> bool {
+	if is_builtin_app_tool(entry) {
+		return true;
+	}
 	if aidash_domain::registry::bindings::builtin_skills::contains(&entry.id, &entry.version) {
 		return skills::definitions().is_ok_and(|canonical| canonical.contains(entry));
 	}
@@ -1094,6 +1204,11 @@ pub fn builtin_reference(reference: &aidash_domain::registry::EntityRef) -> bool
 		|| reference.version == "1.0.0"
 		|| (reference.version == "1.1.0" && matches!(operation, "queue_enqueue" | "work_return"))
 		|| (reference.version == "1.2.0" && operation == "task_plan_apply")
+		// The declarations before Conductor Requests (ADR 0240).
+		|| (reference.version == "1.4.0" && operation == "topology_apply")
+		|| (reference.version == "1.3.0" && operation == "task_plan_apply")
+		|| (reference.version == aidash_domain::tool::conductor::LOST_CALL_HUMAN_REQUEST
+			&& operation == "human_request")
 		|| (reference.version == "1.2.0"
 			&& matches!(
 				reference.id.as_str(),
@@ -1204,6 +1319,7 @@ pub(crate) fn may_have_implicit_approval(reference: &EntityRef) -> bool {
 	};
 	let id = reference.id.as_str();
 	builtin_reference(reference)
+		|| app_tool_reference(id)
 		|| (reference.version == PAGE_READING_VERSION
 			&& (id == "aidash.bundle.research_page" || *reference == page_reading_target()))
 		|| (reference.version == "1.0.0"
@@ -1252,6 +1368,12 @@ pub fn reject_owner_definition(entry: &Entry) -> Result<()> {
 	if entry.id.starts_with("provider.openrouter.")
 		|| entry.id.starts_with("aidash.")
 		|| entry.id.starts_with("core.")
+		// An app version's import registers its bundled tools; nobody claims one.
+		|| entry.kind == "tool"
+			&& entry
+				.config
+				.pointer("/transport/bundled_app")
+				.is_some_and(|app| !app.is_null())
 		|| entry.kind == "tool"
 			&& serde_json::from_value::<aidash_domain::tool::providers::ToolDescriptor>(
 				entry.config.clone(),

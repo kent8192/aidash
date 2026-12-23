@@ -124,6 +124,7 @@ pub async fn serve(settings: ProjectSettings, workers: bool) -> Result<()> {
 			.map_err(|error| Error::Unavailable(format!("HTTP listener: {error}")))
 	};
 	tokio::pin!(serving);
+	// allow-same-task-mux: top-level HTTP listener racing OS shutdown signal; no DB tx, provider, or Runner work
 	let finished = tokio::select! {
 		result = &mut serving => Some(result),
 		_ = shutdown_signal() => None,
@@ -144,6 +145,7 @@ pub async fn serve(settings: ProjectSettings, workers: bool) -> Result<()> {
 			None => Ok(()),
 		}
 	};
+	// allow-same-task-mux: top-level shutdown drain joining runtime supervisor, HTTP listener, and probe listener; no DB tx, provider, or Runner work
 	let (runtime, http, probes) = tokio::join!(tasks.shutdown(), close_http, close_probes);
 	runtime?;
 	http?;
@@ -160,6 +162,7 @@ pub async fn preview_gateway(settings: ProjectSettings) -> Result<()> {
 		Error::Invalid("preview.domain is required for the preview-gateway role".into())
 	})?;
 	crate::telemetry::initialize();
+	crate::apps::collections::scope_token::warn_without_dedicated_key();
 	let coordinator = ShutdownCoordinator::new(Duration::from_secs(20));
 	let mut stopped = coordinator.subscribe();
 	let pool = crate::database::runtime::connect_preview(&config.database_url).await?;
@@ -191,6 +194,7 @@ pub async fn preview_gateway(settings: ProjectSettings) -> Result<()> {
 	let (stopping, stop) = tokio::sync::watch::channel(false);
 	let serving = aidash_integrations::preview::serve(listener, authority, stop);
 	tokio::pin!(serving);
+	// allow-same-task-mux: top-level preview gateway listener racing OS shutdown signal; no DB tx, provider, or Runner work
 	let finished = tokio::select! {
 		result = &mut serving => Some(result),
 		_ = shutdown_signal() => None,
@@ -239,6 +243,8 @@ fn configure_egress_broker(
 		settings.tenant_secret_broker.as_ref(),
 		false,
 	)?;
+	// Egress only resolves pins. It neither deletes secrets nor may it read the
+	// names of deleted ones, so this adapter keeps none.
 	let adapter = extension.provider_credential_store(fields, None)?.store;
 	if calls.is_some() {
 		super::install_tenant_secrets(store, adapter.clone(), None, calls, None);
@@ -264,6 +270,7 @@ pub async fn egress_gateway(settings: ProjectSettings) -> Result<()> {
 	let group = std::env::var("AIDASH_EGRESS_IP_GROUP").ok();
 	let gateway = super::EgressGateway::bind(&store, &config, group).await?;
 	crate::telemetry::initialize();
+	crate::apps::collections::scope_token::warn_without_dedicated_key();
 	let coordinator = ShutdownCoordinator::new(Duration::from_secs(20));
 	let mut stopped = coordinator.subscribe();
 	let mut tasks = aidash_runtime::Supervisor::new(Duration::from_secs(20));
@@ -281,6 +288,7 @@ pub async fn egress_gateway(settings: ProjectSettings) -> Result<()> {
 	tasks
 		.run_with_shutdown(
 			async {
+				// allow-same-task-mux: top-level egress gateway shutdown signal handler; no DB tx, provider, or Runner work
 				tokio::select! {
 					_ = shutdown_signal() => {},
 					_ = stopped.recv() => {},

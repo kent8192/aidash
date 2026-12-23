@@ -147,6 +147,16 @@ impl DutyScope for Fake {
 		self.threads.insert(own);
 		Ok(own)
 	}
+	async fn open_thread_in(&mut self, node: &NodeName, _: &Definition) -> Result<Uuid> {
+		if node.as_str() == "warm-stone-ijkl9012" {
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			));
+		}
+		let own = Uuid::new_v4();
+		self.threads.insert(own);
+		Ok(own)
+	}
 	async fn require_scratch_space(&mut self, duty: &Duty) -> Result<()> {
 		match duty
 			.definition
@@ -270,6 +280,9 @@ fn definition() -> Definition {
 		pause_after_failures: 3,
 		router: None,
 		watcher: None,
+		router_tool: None,
+		watcher_tool: None,
+		allowed_script_tools: vec![],
 	}
 }
 
@@ -658,6 +671,19 @@ async fn a_watcher_runs_at_the_next_pass_once_set_and_never_once_removed() {
 	assert_eq!(watched.watcher_next_at, Some(fake.now));
 	assert_eq!(watched.next_scheduled_at, duty.next_scheduled_at);
 	assert_eq!(unwatched.watcher_next_at, None);
+	// Act: a Watcher that names a Script tool version has the same clock.
+	fake.now += chrono::Duration::seconds(30);
+	let named: aidash_domain::duties::Patch = serde_json::from_value(serde_json::json!({
+		"watcher": {"every_seconds": 300}, "watcher_tool": "find-invoices@1.0.0",
+	}))
+	.unwrap();
+	let named = update(&mut fake, duty.id, named).await.unwrap();
+	assert_eq!(named.watcher_next_at, Some(fake.now));
+	fake.now += chrono::Duration::seconds(30);
+	let switched: aidash_domain::duties::Patch =
+		serde_json::from_value(serde_json::json!({"watcher_tool": "find-invoices@1.1.0"})).unwrap();
+	let switched = update(&mut fake, duty.id, switched).await.unwrap();
+	assert_eq!(switched.watcher_next_at, Some(fake.now));
 }
 
 mod templates {
@@ -859,6 +885,22 @@ async fn a_successor_takes_over_the_dutys_own_thread() {
 		1,
 		"the Requester's own resume hands nothing over"
 	);
+}
+
+/// So does a Duty an app's template registered from no Thread (#1658).
+#[tokio::test]
+async fn a_successor_takes_over_the_thread_of_a_duty_registered_in_a_node() {
+	let mut alice = alice_in(Uuid::new_v4());
+	let node = NodeName::parse("calm-river-abcd1234").unwrap();
+	let mut duty = register_in(&mut alice, &node, definition()).await.unwrap();
+	duty.stop(Halt::RequesterLeft, alice.now);
+	duty.successor = Some("carol".into());
+	let mut carol = alice_in(Uuid::new_v4()).acting_as("carol");
+	carol.duties.insert(duty.id, duty.clone());
+	// Act
+	take_over(&mut carol, duty.id).await.unwrap();
+	// Assert
+	assert!(carol.threads.contains(&duty.thread_id));
 }
 
 /// A Duty whose own Thread was deleted gets a new one when its Requester
@@ -1134,4 +1176,23 @@ async fn duties_of_a_scratch_space_are_only_those_the_person_sees() {
 	// Assert
 	let ids: Vec<Uuid> = listed.iter().map(|duty| duty.id).collect();
 	assert_eq!(ids, vec![own.id]);
+}
+
+#[tokio::test]
+async fn a_duty_registered_in_a_node_owns_its_thread_and_keeps_the_rules() {
+	let mut alice = alice_in(Uuid::new_v4());
+	let node = |name: &str| NodeName::parse(name).unwrap();
+	// Act
+	let duty = register_in(&mut alice, &node("calm-river-abcd1234"), definition())
+		.await
+		.unwrap();
+	let closed = register_in(&mut alice, &node("warm-stone-ijkl9012"), definition()).await;
+	alice.tier = Some(1);
+	let over = register_in(&mut alice, &node("calm-river-abcd1234"), definition()).await;
+	// Assert
+	assert_eq!(duty.origin_thread_id, Some(duty.thread_id));
+	assert!(alice.threads.contains(&duty.thread_id));
+	assert!(matches!(closed, Err(Error::ForbiddenBecause(_))));
+	assert!(over.is_err());
+	assert_eq!(alice.duties.len(), 1);
 }

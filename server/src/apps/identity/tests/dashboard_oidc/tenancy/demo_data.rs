@@ -1162,16 +1162,31 @@ async fn bootstrap_fallback_waits_for_a_concurrent_host_access_reservation_spend
 		.execute(fixture)
 		.await
 		.unwrap();
-	let mut spending = fixture.begin().await.unwrap();
-	let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-		.fetch_one(&mut *spending)
+	let mut spending = d
+		.federation
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
-	sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 892895))")
-		.bind(EMAIL)
-		.execute(&mut *spending)
+	let pid: i32 = aidash_server::database::native::query_scalar("SELECT pg_backend_pid()")
+		.scalar_one(spending.as_mut())
 		.await
 		.unwrap();
+	aidash_server::database::lock_order::advisory_xact(
+		spending.as_mut(),
+		aidash_server::database::lock_order::LockResource::AdvisoryBootstrapEmail,
+		aidash_server::database::lock_order::LockKey::Text(EMAIL.to_owned()),
+		vec![reinhardt::query::SimpleExpr::FunctionCall(
+			reinhardt::query::IntoIden::into_iden("hashtextextended"),
+			vec![
+				reinhardt::query::Expr::value(EMAIL).into(),
+				reinhardt::query::Expr::value(892_895_i64).into(),
+			],
+		)],
+	)
+	.await
+	.unwrap();
 	// Commit the competing spend while fallback is waiting to grant, after
 	// an unlocked read would already have picked the first identity.
 	sqlx::query(

@@ -17,11 +17,13 @@ import {
   isSafeAppOrigin,
   isValidExpectedOrigin,
   normalizeAppSubPath,
+  opensPage,
   parseAppPath,
   parseSettingsValidationErrors,
   sortRecentPlacements,
   validateBridgeMessage,
 } from "../src/tenant-apps/model.ts";
+import { draftRequest, whenLines } from "../src/tenant-apps/duty-draft.ts";
 
 const APP_ORIGIN = "https://plc-abc123.aidashusercontent.app";
 const DASHBOARD_ORIGIN = "https://dashboard.aidash.example";
@@ -553,6 +555,43 @@ test("validateBridgeMessage accepts valid aidash:cookie-dropped payloads and rej
   }
 });
 
+test("an app's Duty draft keeps its blanks and names when it runs", () => {
+  assert.deepEqual(
+    draftRequest(
+      {
+        type: "aidash:open",
+        target: "duty_template",
+        id: "follow",
+        params: { node: "sales", topic: "a" },
+      },
+      "main",
+    ),
+    { template_id: "follow", node: "sales", params: { topic: "a" } },
+  );
+  const draft = {
+    definition: {
+      watcher: {
+        every_seconds: 900,
+        cron: { expression: "0 9 * * 1", time_zone: "Asia/Tokyo" },
+      },
+    },
+    triggers: [
+      { kind: "duty_completed", source_duty_id: "1" },
+      { kind: "duty_completed", source_duty_id: "2" },
+      { kind: "topic", node: "sales", topic: "a" },
+    ],
+  };
+  assert.deepEqual(whenLines(draft, true), [
+    "毎週月曜 09:00 (Asia/Tokyo)に確認",
+    "ほかの職務（2件）のタスクが終わったとき",
+    "このアプリやスクリプトから知らせが届いたとき",
+  ]);
+  assert.equal(
+    whenLines(draft, false)[0],
+    "checks every Monday at 09:00 (Asia/Tokyo)",
+  );
+});
+
 test("buildOpenTargetRoute returns same-origin relative routes for every target", () => {
   assert.equal(
     buildOpenTargetRoute(
@@ -576,11 +615,8 @@ test("buildOpenTargetRoute returns same-origin relative routes for every target"
     "/collaboration?node=main&view=files&focus=dv-3",
   );
   assert.equal(
-    buildOpenTargetRoute(
-      { type: "aidash:open", target: "duty_template", id: "tpl-2" },
-      "main",
-    ),
-    "/settings?node=main&view=schedules&focus=tpl-2",
+    opensPage({ type: "aidash:open", target: "duty_template", id: "tpl-2" }),
+    false,
   );
   assert.equal(
     buildOpenTargetRoute(
@@ -601,7 +637,9 @@ test("buildOpenTargetRoute returns same-origin relative routes for every target"
 });
 
 test("an opened item keeps its own Node when the app names it", () => {
-  for (const target of BRIDGE_OPEN_TARGETS) {
+  for (const target of BRIDGE_OPEN_TARGETS.filter(
+    (target) => target !== "duty_template",
+  )) {
     const route = buildOpenTargetRoute(
       { type: "aidash:open", target, id: "x-1", params: { node: "eng" } },
       "main",

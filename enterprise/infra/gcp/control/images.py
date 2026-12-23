@@ -19,6 +19,10 @@ ROOT = Path(__file__).resolve().parents[4]
 KINDS = IMAGE_KINDS
 # Rust Runner admission check of this trusted checkout.
 SANDBOX_PROBE_PROTOCOL = "aidash-admission-probe/2"
+# The trusted runner/Dockerfile copies this crate from the selected source. An
+# older source has another workspace layout, and the image build must not
+# generate a manifest for it (ADR 0236).
+SANDBOX_SHARED_CRATE = "crates/aidash-runner-proof/Cargo.toml"
 # Reviewed linux/amd64 manifests; auxiliary services follow the same archive
 # publication path as source builds and never pull mutable tags on a host.
 AUXILIARY_IMAGES = {
@@ -88,6 +92,10 @@ def main():
         ):
             raise SystemExit(
                 f"Selected source's sandbox admission probe does not speak {SANDBOX_PROBE_PROTOCOL}"
+            )
+        if args.kind == "sandbox" and not (args.source / SANDBOX_SHARED_CRATE).is_file():
+            raise SystemExit(
+                f"Selected source predates the Runner workspace layout: no {SANDBOX_SHARED_CRATE}"
             )
         tag = f"aidash-{args.kind}:{args.sha}"
         if args.kind in AUXILIARY_IMAGES:

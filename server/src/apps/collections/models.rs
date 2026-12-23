@@ -162,6 +162,10 @@ pub struct RecordVersionRow {
 	pub cause_event_id: Option<Uuid>,
 	#[field]
 	pub evidence: Json<Value>,
+	/// The digest of the whole request that wrote this version under an
+	/// idempotency key.
+	#[field(field_type = "text", null = true)]
+	pub write_digest: Option<String>,
 }
 
 /// Canonicalized values enforcing `unique` rules across live records.

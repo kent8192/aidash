@@ -144,13 +144,13 @@ pub fn definitions(node: &str) -> crate::Result<Vec<Entry>> {
 				bindings.push(json!({"kind":"tool","target":page}));
 			}
 
-			Ok(serde_json::from_value(json!({
+			super::agent_definition(json!({
 				"id":id,"kind":"agent","version":VERSION,
 				"name":{"en":profile.name},"description":{"en":profile.instructions},
 				"tags":["system"],"languages":[],"capabilities":[],"schema":{},
 				"config":{"instructions":profile.instructions,"bindings":bindings,
 					"remove_default":removed,"exposure":{"version":"deferred@1"}}
-			}))?)
+			}))
 		})
 		.collect::<crate::Result<Vec<Entry>>>()?;
 	entries.push(script_runner_definition(node)?);

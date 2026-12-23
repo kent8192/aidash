@@ -1,6 +1,28 @@
 use super::*;
 use crate::topology::{Participant, team};
 
+/// Check a document that a new command applies. Replay skips this: it accepts
+/// what was valid when the document was recorded (ADR 0252).
+pub(super) fn admit(doc: &crate::topology::Topology) -> Result<(), Refusal> {
+	check(doc, crate::topology::ValidationMode::Admission)
+}
+
+fn check(
+	doc: &crate::topology::Topology,
+	mode: crate::topology::ValidationMode,
+) -> Result<(), Refusal> {
+	// The Tenant ceiling is checked at admission and pinned on each pass.
+	// A valid historical Topology may exceed today's default.
+	let support = crate::topology::Support {
+		max_rounds: crate::topology::MAX_ROUNDS_LIMIT,
+		..crate::topology::ALL_PARTICIPANTS
+	};
+	match crate::topology::validate_with_mode(doc, &support, mode).first() {
+		Some(v) => Err(Refusal::Invalid(v.message.clone())),
+		None => Ok(()),
+	}
+}
+
 impl State {
 	/// A replacement may reuse a Participant name. Only its current Task
 	/// (or a running item Task at this queue entry) may write under that name.
@@ -13,6 +35,25 @@ impl State {
 					return Err(Refusal::StaleHolder);
 				}
 				&self.queue_item(queue, item)?.entry
+			}
+			// An item-internal Participant writes only under its item attempt
+			// (ADR 0240 §1), never under the Subnode's own members.
+			Change::Routed(
+				Route::TopologyRequested {
+					from,
+					item: Some(scope),
+					..
+				}
+				| Route::ConductorAsked {
+					from,
+					item: Some(scope),
+					..
+				},
+			) => {
+				if self.stopped.is_some() {
+					return Err(Refusal::Stopped);
+				}
+				return self.authorize_item_sender(scope, from, event.sender_task);
 			}
 			Change::Routed(Route::PersonNote { from: Some(id), .. }) => {
 				return if event.sender_task.is_none()
@@ -31,6 +72,7 @@ impl State {
 				| Route::Progress { from, .. }
 				| Route::PlanProposed { from, .. }
 				| Route::TopologyRequested { from, .. }
+				| Route::ConductorAsked { from, .. }
 				| Route::Answered {
 					from,
 					node_task: None,
@@ -53,8 +95,31 @@ impl State {
 			.iter()
 			.find(|p| p.id() == id)
 			.ok_or(Refusal::Unlinked)?;
+		// A route carrying a Conductor Request is scoped to its origin seat: a
+		// member writes it as itself, an item Participant under its item
+		// attempt (handled above). A person asks only through Topology
+		// Requests, since a Conductor Question comes from a Participant Run.
+		let carries_request = matches!(
+			&event.change,
+			Change::Routed(
+				Route::ConductorAsked { .. }
+					| Route::TopologyRequested {
+						request_id: Some(_),
+						..
+					} | Route::PlanProposed {
+					request_id: Some(_),
+					..
+				}
+			)
+		);
 		if matches!(participant, Participant::Person { .. }) {
-			return Ok(());
+			return if matches!(event.change, Change::Routed(Route::ConductorAsked { .. })) {
+				Err(Refusal::Invalid(
+					"Only a Participant asks a Conductor Question".into(),
+				))
+			} else {
+				Ok(())
+			};
 		}
 		let task = event.sender_task.ok_or(Refusal::StaleHolder)?;
 		if self
@@ -63,6 +128,9 @@ impl State {
 			.is_some_and(|m| !m.stopped && m.task == task)
 		{
 			return Ok(());
+		}
+		if carries_request {
+			return Err(Refusal::StaleHolder);
 		}
 		let current = self.queues.values().any(|queue| {
 			queue.state.items.values().any(|item| {
@@ -74,21 +142,59 @@ impl State {
 		current.then_some(()).ok_or(Refusal::StaleHolder)
 	}
 
+	/// The sender is the running item attempt's entry Task, or the live Task
+	/// bound to that seat inside the attempt.
+	fn authorize_item_sender(
+		&self,
+		scope: &ItemScope,
+		from: &str,
+		sender: Option<Uuid>,
+	) -> Result<(), Refusal> {
+		let task = sender.ok_or(Refusal::StaleHolder)?;
+		let queue = self.queues.get(&scope.queue).ok_or(Refusal::UnknownQueue)?;
+		if queue.state.stopped {
+			return Err(Refusal::Stopped);
+		}
+		let row = queue
+			.state
+			.items
+			.get(&scope.item)
+			.ok_or(Refusal::UnknownItem)?;
+		if row.status != QueueItemStatus::Running || row.attempts != scope.attempt {
+			return Err(Refusal::StaleHolder);
+		}
+		if row.entry == from && row.child_task_id == Some(task) {
+			// The entry writes as the Item Task until that Task ended, even while
+			// the item still waits to settle.
+			return queue
+				.item_task_live(&scope.item, scope.attempt, task)
+				.then_some(())
+				.ok_or(Refusal::StaleHolder);
+		}
+		let seat = queue
+			.attempts
+			.get(&scope.item)
+			.and_then(|attempts| attempts.get(&scope.attempt))
+			.and_then(|attempt| attempt.participants.get(from));
+		let live = match seat {
+			Some(seat) => seat.task == task && !seat.ended && !seat.status.is_terminal(),
+			// A legacy snapshot binds seats only in the execution.
+			None => queue
+				.executions
+				.get(&scope.item)
+				.and_then(|exec| exec.participants.get(from))
+				.is_some_and(|seat| seat.task == task && !seat.status.is_terminal()),
+		};
+		live.then_some(()).ok_or(Refusal::StaleHolder)
+	}
+
 	pub(super) fn replace(
 		&mut self,
 		applied: &AppliedTopology,
 		now: DateTime<Utc>,
 	) -> Result<(), Refusal> {
 		let doc = &applied.document;
-		// The Tenant ceiling is checked at admission and pinned on each pass.
-		// A valid historical Topology may exceed today's default.
-		let support = crate::topology::Support {
-			max_rounds: crate::topology::MAX_ROUNDS_LIMIT,
-			..crate::topology::ALL_PARTICIPANTS
-		};
-		if let Some(v) = crate::topology::validate(doc, &support).first() {
-			return Err(Refusal::Invalid(v.message.clone()));
-		}
+		check(doc, crate::topology::ValidationMode::Replay)?;
 		for p in &doc.participants {
 			let reference = match p {
 				Participant::Agent { agent, .. } => Some(agent.as_str()),
@@ -190,10 +296,15 @@ impl State {
 	) -> Result<Vec<Notice>, Refusal> {
 		let doc = &self.topology.as_ref().ok_or(Refusal::Unlinked)?.document;
 		let from = match route {
-			Route::HandedOff { .. } | Route::PersonNote { .. } => None,
+			Route::HandedOff { .. }
+			| Route::PersonNote { .. }
+			// Sender authorization already checked the item seat.
+			| Route::TopologyRequested { item: Some(_), .. }
+			| Route::ConductorAsked { item: Some(_), .. } => None,
 			Route::Progress { from, .. }
 			| Route::PlanProposed { from, .. }
 			| Route::TopologyRequested { from, .. }
+			| Route::ConductorAsked { from, .. }
 			| Route::Asked { from, .. }
 			| Route::Passed { from, .. }
 			| Route::Answered { from, .. }
@@ -210,6 +321,10 @@ impl State {
 		if from.is_some_and(|id| !active(id)) {
 			return Err(Refusal::Unlinked);
 		}
+		// `authorize_sender` checked that the member's Task sent this.
+		let author = from
+			.and_then(|id| self.members.get(id))
+			.and_then(|member| member.run);
 		if let Route::Asked { from, .. } | Route::Passed { from, .. } | Route::Answered { from, .. } =
 			route && !self.work.held_by(from)
 		{
@@ -246,6 +361,7 @@ impl State {
 					.map(|id| Notice {
 						recipient: Some(id.clone()),
 						messages: vec![text.clone()],
+						pieces: Vec::new(),
 					})
 					.collect())
 			}
@@ -253,20 +369,52 @@ impl State {
 				from,
 				proposal,
 				reason,
+				..
 			} => Ok(vec![Notice {
 				recipient: None,
 				messages: vec![format!(
 					"Task Plan proposal {proposal} from {from}.\n\n{reason}"
 				)],
+				pieces: Vec::new(),
 			}]),
 			Route::TopologyRequested {
 				from,
 				message,
 				reason,
+				item,
+				..
 			} => Ok(vec![Notice {
 				recipient: None,
-				messages: vec![format!("Topology Request {message} from {from}: {reason}")],
+				messages: vec![match item {
+					None => format!("Topology Request {message} from {from}: {reason}"),
+					Some(scope) => format!(
+						"Topology Request {message} from {from} in {}/{} attempt {}: {reason}",
+						scope.queue, scope.item, scope.attempt
+					),
+				}],
+				pieces: Vec::new(),
 			}]),
+			Route::ConductorAsked {
+				from,
+				request_id,
+				text,
+				item,
+			} => {
+				if text.trim().is_empty() {
+					return Err(invalid("Write the question for the Conductor"));
+				}
+				Ok(vec![Notice {
+					recipient: None,
+					messages: vec![match item {
+						None => format!("Conductor Question {request_id} from {from}: {text}"),
+						Some(scope) => format!(
+							"Conductor Question {request_id} from {from} in {}/{} attempt {}: {text}",
+							scope.queue, scope.item, scope.attempt
+						),
+					}],
+					pieces: Vec::new(),
+				}])
+			}
 			Route::NoteRead { participant, .. } => {
 				if self.work.unfinished(participant) {
 					return Err(invalid("Participant still has work to return"));
@@ -297,10 +445,14 @@ impl State {
 				if !active(to) || !team::Work::declared_ask(doc, from, thread, to) {
 					return Err(Refusal::Unlinked);
 				}
-				match request_id {
+				let asked = match request_id {
 					Some(id) => self.work.ask_request(doc, from, thread, to, text, id),
 					None => self.work.ask(doc, from, thread, to, text),
+				};
+				if let (Ok(_), Some(run)) = (&asked, author) {
+					self.work.record_author(1, run);
 				}
+				asked
 			}
 			Route::Passed {
 				from,
@@ -312,6 +464,9 @@ impl State {
 					.work
 					.pass(doc, from, text, *choice, *max_rounds)
 					.map_err(invalid)?;
+				if let Some(run) = author {
+					self.work.record_author(pass.added, run);
+				}
 				if !pass.destinations.values().flatten().all(|id| active(id)) {
 					return Err(Refusal::Stopped);
 				}
@@ -353,8 +508,12 @@ impl State {
 					if let Some(m) = self.members.get_mut(from) {
 						m.returned = true;
 					}
+					let awaiting = self.members_awaiting_conductor();
 					for (id, m) in &mut self.members {
-						if m.waiting_for_reply && self.work.waiting_for(id).is_empty() {
+						if m.waiting_for_reply
+							&& self.work.waiting_for(id).is_empty()
+							&& !awaiting.contains(&(id.clone(), m.task))
+						{
 							m.waiting_for_reply = false;
 						}
 					}
@@ -410,6 +569,7 @@ impl State {
 					.map(|id| Notice {
 						recipient: Some(id),
 						messages: vec![text.clone()],
+						pieces: Vec::new(),
 					})
 					.collect())
 			}

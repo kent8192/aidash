@@ -92,7 +92,7 @@ pub fn definitions() -> Result<Vec<Entry>> {
 pub const CONFIGURING_APPS_AND_SCRIPTS_DIGEST_VERSION: &str = "1.1.0";
 #[cfg(test)]
 pub const CONFIGURING_APPS_AND_SCRIPTS_DIGEST: &str =
-	"b105b89bbd660b8d2841281f89df4873b70aeef45f7e246436134e1205fc699d";
+	"bb2895242bb44c5d52ecea66b5818c6d355d996ac9a2dbbd44f1adb9680e12eb";
 
 pub fn configuring_apps_and_scripts() -> Result<Entry> {
 	let mut files = Vec::new();
@@ -185,30 +185,6 @@ mod tests {
 	use super::*;
 	use sha2::{Digest, Sha256};
 
-	const MENTIONED_TOOLS: &[&str] = &[
-		"tenant_overview",
-		"catalog_review_approve",
-		"scratch_space_configure",
-		"tool_add",
-		"skill_read",
-		"shell",
-		"code_interpreter",
-		"apply_patch",
-		"duty_create",
-		"duty_update",
-		"duty_notify",
-		"event_emit",
-		"event_cancel",
-		"record_query",
-		"record_write",
-		"app_find",
-		"app_request",
-		"app_place",
-		"app_scaffold",
-		"app_validate",
-		"app_register",
-	];
-
 	#[test]
 	fn configuring_apps_and_scripts_body_fits_within_2048_bytes() {
 		let entry = configuring_apps_and_scripts().unwrap();
@@ -221,24 +197,54 @@ mod tests {
 		);
 	}
 
+	/// The Skill and the guide speak to the Configurator, so every tool they
+	/// name must be one it is really given.
 	#[test]
-	fn configuring_apps_and_scripts_mentioned_tools_exist() {
+	fn the_configurator_has_every_tool_its_skill_and_guide_name() {
+		use aidash_domain::registry::bindings::{DEFAULT_TOOLS, REQUIRED_TOOLS};
+		use aidash_domain::tool::configurator::SANDBOX;
+		use std::collections::BTreeSet;
+
+		let [guide, configurator] =
+			super::super::configurator::definitions("aidash://node").unwrap();
+		let bound = configurator.config["bindings"].as_array().unwrap();
+		let given: BTreeSet<&str> = REQUIRED_TOOLS
+			.iter()
+			.chain(DEFAULT_TOOLS)
+			.copied()
+			.chain(
+				bound
+					.iter()
+					.filter(|binding| binding["kind"] == "tool")
+					.filter_map(|binding| binding["alias"].as_str()),
+			)
+			.collect();
+		let known: BTreeSet<&str> = super::super::operations()
+			.chain(SANDBOX.iter().copied())
+			.collect();
+
 		let entry = configuring_apps_and_scripts().unwrap();
-		let mut all_text = entry.config["instructions"].as_str().unwrap().to_owned();
-		for file in aidash_domain::registry::rules::skill_files(&entry).unwrap() {
-			all_text.push('\n');
-			all_text.push_str(&file.content);
-		}
-		for tool in MENTIONED_TOOLS {
-			assert!(
-				all_text.contains(tool),
-				"expected tool {tool} to be mentioned in skill docs"
-			);
-			assert!(
-				aidash_domain::tool::providers::core_provider(tool).is_some(),
-				"tool {tool} referenced by configuring-apps-and-scripts has no core provider"
-			);
-		}
+		let mut texts = vec![
+			guide.config["instructions"].as_str().unwrap().to_owned(),
+			entry.config["instructions"].as_str().unwrap().to_owned(),
+		];
+		texts.extend(
+			aidash_domain::registry::rules::skill_files(&entry)
+				.unwrap()
+				.into_iter()
+				.map(|file| file.content),
+		);
+		let named: BTreeSet<&str> = texts
+			.iter()
+			.flat_map(|text| text.split(|c: char| !c.is_ascii_lowercase() && c != '_'))
+			.filter(|word| known.contains(word))
+			.collect();
+		assert!(named.contains("tool_add") && named.contains("catalog_review_approve"));
+		assert_eq!(
+			named.difference(&given).collect::<Vec<_>>(),
+			Vec::<&&str>::new(),
+			"named to the Configurator, which is not given them"
+		);
 	}
 
 	#[test]

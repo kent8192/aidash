@@ -283,3 +283,20 @@ pub fn run(args: &[&str]) -> Result<()> {
 	println!("{v}");
 	Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use aidash_runner_proof::{sign_receipt, verify_receipt};
+
+	/// `running` parses the signed marker and prints it again. The parser's default
+	/// float mode moved the last digit of this timestamp, which broke the proof.
+	#[test]
+	fn a_signed_timestamp_survives_reading_it_back() {
+		let mut marker = json!({"running_at":1797929580.3049757_f64});
+		marker["auth"] = json!(sign_receipt(&marker, b"key"));
+		let read: Value = serde_json::from_str(&marker.to_string()).unwrap();
+		assert_eq!(read, marker);
+		assert!(verify_receipt(&read, b"key"));
+	}
+}

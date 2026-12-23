@@ -33,6 +33,9 @@ fn definition(trigger: Trigger) -> Definition {
 		pause_after_failures: DEFAULT_PAUSE_AFTER_FAILURES,
 		router: None,
 		watcher: None,
+		router_tool: None,
+		watcher_tool: None,
+		allowed_script_tools: vec![],
 	}
 }
 
@@ -590,11 +593,12 @@ fn a_definition_checks_its_router_and_watcher() {
 	assert!(definition.validate(at("2026-11-19T00:00:00Z")).is_err());
 	definition.router = None;
 	definition.watcher = Some(scripts::Watcher {
-		script: scripts::Script {
+		script: Some(scripts::Script {
 			language: scripts::Language::Shell,
 			source: "echo '[]'".into(),
-		},
+		}),
 		every_seconds: 30,
+		cron: None,
 		while_busy: events::WhileBusy::Skip,
 	});
 	assert!(definition.validate(at("2026-11-19T00:00:00Z")).is_err());
@@ -628,6 +632,95 @@ fn a_patch_sets_and_removes_scripts() {
 	.unwrap();
 	let (cleared, _) = removal.apply(&after);
 	assert_eq!((cleared.router, cleared.watcher), (None, None));
+}
+
+fn patch(value: serde_json::Value) -> Patch {
+	serde_json::from_value(value).unwrap()
+}
+
+/// A Router or Watcher is inline code or one exact Script tool version (#1657
+/// d3, d4), whatever order a person sets them in.
+#[rstest]
+#[case::router_tool(serde_json::json!({"router_tool": "route@1.0.0"}), true)]
+#[case::router_twice(
+	serde_json::json!({
+		"router": {"language": "shell", "source": "echo"},
+		"router_tool": "route@1.0.0",
+	}),
+	false
+)]
+#[case::router_latest(serde_json::json!({"router_tool": "route@latest"}), false)]
+#[case::watcher_tool(
+	serde_json::json!({"watcher": {"every_seconds": 300}, "watcher_tool": "poll@1.0.0"}),
+	true
+)]
+#[case::watcher_twice(
+	serde_json::json!({
+		"watcher": {"script": {"language": "shell", "source": "echo"}, "every_seconds": 300},
+		"watcher_tool": "poll@1.0.0",
+	}),
+	false
+)]
+#[case::watcher_of_nothing(serde_json::json!({"watcher": {"every_seconds": 300}}), false)]
+#[case::watcher_tool_without_interval(serde_json::json!({"watcher_tool": "poll@1.0.0"}), false)]
+#[case::listed_twice(
+	serde_json::json!({"allowed_script_tools": ["sum@1.0.0", "sum@1.0.0"]}),
+	false
+)]
+fn a_duty_names_code_or_one_exact_script_tool(
+	#[case] change: serde_json::Value,
+	#[case] valid: bool,
+) {
+	let before = definition(Trigger::Interval {
+		every_seconds: 3600,
+	});
+	let (after, _) = patch(change).apply(&before);
+	assert_eq!(after.validate(at("2026-11-19T00:00:00Z")).is_ok(), valid);
+}
+
+#[rstest]
+fn naming_a_script_tool_replaces_inline_code_and_back() {
+	let now = at("2026-11-19T00:00:00Z");
+	let (inline, _) = patch(serde_json::json!({
+		"router": {"language": "shell", "source": "echo"},
+		"watcher": {"script": {"language": "shell", "source": "echo"}, "every_seconds": 300},
+	}))
+	.apply(&definition(Trigger::Interval {
+		every_seconds: 3600,
+	}));
+	inline.validate(now).unwrap();
+	let (named, _) = patch(serde_json::json!({
+		"router_tool": "route@1.0.0", "watcher_tool": "poll@1.0.0",
+	}))
+	.apply(&inline);
+	named.validate(now).unwrap();
+	assert_eq!(
+		named.router_program(),
+		Some(scripts::Program::Tool("route@1.0.0"))
+	);
+	assert_eq!(
+		named
+			.watcher_program()
+			.map(|(program, watcher)| (program, watcher.every_seconds)),
+		Some((scripts::Program::Tool("poll@1.0.0"), 300))
+	);
+	assert_eq!(
+		named.script_tools().collect::<Vec<_>>(),
+		["route@1.0.0", "poll@1.0.0"]
+	);
+	let (back, _) = patch(serde_json::json!({
+		"router": {"language": "shell", "source": "echo"},
+		"watcher": {"script": {"language": "shell", "source": "echo"}, "every_seconds": 300},
+	}))
+	.apply(&named);
+	assert_eq!(back, inline);
+	let (removed, _) = patch(serde_json::json!({
+		"router_tool": {"kind": "none"}, "watcher": {"kind": "none"},
+	}))
+	.apply(&named);
+	removed.validate(now).unwrap();
+	assert_eq!(removed.router_program(), None);
+	assert_eq!(removed.watcher_program(), None);
 }
 
 /// Deleting a Duty removes its Budgets (#1012 decision 25): an Agent never
