@@ -1,6 +1,6 @@
 //! Native memory unit projections borrow the caller's authority transaction.
 use super::access::Lease;
-use crate::apps::execution::models::invocation_records::outcome_unknown;
+use crate::apps::execution::models::invocation_records::result_uncertain;
 use crate::database::lock_order::{self, GatewayLock, LockKey, LockMode, LockResource};
 use crate::{Error, Result, authorization::access::Access, database::native};
 use aidash_domain::memory::{Bank, Content, Policy, TimeRange, Unit};
@@ -1468,7 +1468,7 @@ pub(crate) fn sources_in_reader<'a>(
 								.column(Alias::new("status"))
 								.from(Alias::new("invocations"))
 								.and_where(Expr::col("run_id").eq(Expr::value(id)))
-								.and_where(outcome_unknown())
+								.and_where(result_uncertain())
 								.limit(1)
 								.to_string(PostgresQueryBuilder),
 						)

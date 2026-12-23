@@ -15,6 +15,8 @@ pub struct Recorded<'a> {
 	data: Option<&'a Value>,
 	/// The `error.code` of the other three.
 	code: Option<&'a str>,
+	/// The `error.may_have_run` of the other three.
+	may_have_run: Option<bool>,
 }
 
 impl<'a> Recorded<'a> {
@@ -22,13 +24,23 @@ impl<'a> Recorded<'a> {
 	/// status's `data` or `error.code` is missing.
 	pub fn read(value: &'a Value) -> Option<Self> {
 		let status = AgentStatus::deserialize(value.get("status")?).ok()?;
-		let (data, code) = match status {
-			AgentStatus::Done | AgentStatus::Waiting => (Some(value.get("data")?), None),
+		let (data, code, may_have_run) = match status {
+			AgentStatus::Done | AgentStatus::Waiting => (Some(value.get("data")?), None, None),
 			AgentStatus::Rejected | AgentStatus::Failed | AgentStatus::Uncertain => {
-				(None, Some(value.get("error")?.get("code")?.as_str()?))
+				let error = value.get("error")?;
+				(
+					None,
+					Some(error.get("code")?.as_str()?),
+					error.get("may_have_run").and_then(Value::as_bool),
+				)
 			}
 		};
-		Some(Self { status, data, code })
+		Some(Self {
+			status,
+			data,
+			code,
+			may_have_run,
+		})
 	}
 
 	pub fn status(self) -> AgentStatus {
@@ -41,6 +53,11 @@ impl<'a> Recorded<'a> {
 
 	pub fn code(self) -> Option<&'a str> {
 		self.code
+	}
+
+	/// Whether the result itself says that nothing ran.
+	pub fn nothing_ran(self) -> bool {
+		self.may_have_run == Some(false)
 	}
 
 	/// The code the repeat guard compares, as [`AgentResult::repeat_code`] gives it before

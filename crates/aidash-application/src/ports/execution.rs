@@ -86,7 +86,8 @@ pub struct InvocationOutcome {
 	pub result: Option<Value>,
 	pub uncertain_reason: Option<String>,
 	pub retrying: bool,
-	/// A new or previously refused invocation with no earlier delivery.
+	/// Nothing was sent for this call before: it is new, was refused, or its only
+	/// attempt was not delivered.
 	pub unexecuted: bool,
 }
 /// One call journaled by Tool Batch admission.

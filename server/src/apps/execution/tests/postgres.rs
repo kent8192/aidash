@@ -963,10 +963,14 @@ async fn the_journal_keeps_that_an_earlier_attempt_was_dispatched(
 		.unwrap();
 	assert_eq!(invocation_status(&store, "sent").await.0, "STARTED");
 
-	// An MCP round that asked for input reached the server; a refused one did not.
+	// An MCP round that asked for input reached the server. A round whose result says
+	// that nothing ran did not.
 	for (call, round) in [
 		("asked", json!({"outcome":"input_required","data":{}})),
-		("refused", json!({"status":"rejected"})),
+		(
+			"refused",
+			json!({"status":"rejected","error":{"code":"refused","may_have_run":false}}),
+		),
 	] {
 		let key = format!("{call}:mcp:round:0");
 		open(&key).await;

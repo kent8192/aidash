@@ -29,9 +29,18 @@ pub(crate) enum LostOutcome {
 	Unrecorded,
 }
 
-/// A finished row whose result says that the outcome is still unknown (ADR 0258).
+/// A finished row whose outcome Aidash lost and left to the Agent to check (ADR 0258).
 pub(crate) fn outcome_unknown() -> SimpleExpr {
-	// The status, not the code: a refusal on a retry keeps the refusal's code.
+	Expr::cust_with_values(
+		"result->'error'->>'code' = ?",
+		[aidash_domain::lost_call::OUTCOME_UNKNOWN],
+	)
+	.into()
+}
+
+/// A finished row that may or may not have had its effect, whatever the reason: a
+/// refusal on a retry keeps the refusal's code.
+pub(crate) fn result_uncertain() -> SimpleExpr {
 	Expr::cust("result->>'status' = 'uncertain'").into()
 }
 
@@ -87,7 +96,9 @@ impl Invocation {
 		// for input.
 		let finished = Cond::all()
 			.add(Expr::col("status").eq(Expr::value("COMPLETED")))
-			.add(Expr::cust("result->>'status' IS DISTINCT FROM 'rejected'"));
+			.add(Expr::cust(
+				"result->'error'->>'may_have_run' IS DISTINCT FROM 'false'",
+			));
 		let sql = Query::select()
 			.column(Alias::new("idempotency_key"))
 			.from(Alias::new(Self::table_name()))

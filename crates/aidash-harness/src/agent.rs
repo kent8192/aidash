@@ -640,24 +640,23 @@ impl<'a> Executor<'a> {
 			return Err(Error::Conflict("Tool Batch admission lost a call".into()));
 		}
 		// Which calls an earlier attempt already dispatched and may have changed
-		// something with. A stored rejection says that it changed nothing.
+		// something with. A stored result may say that it changed nothing.
 		let dispatched: Vec<bool> = outcomes
 			.iter()
 			.zip(&calls[cursor..end])
 			.map(|(outcome, call)| -> Result<bool> {
-				let rejected = outcome.status == "COMPLETED"
+				let nothing_ran = outcome.status == "COMPLETED"
 					&& outcome
 						.result
 						.as_ref()
 						.and_then(Recorded::read)
-						.and_then(Recorded::repeat_code)
-						.is_some();
+						.is_some_and(Recorded::nothing_ran);
 				let effect = tool(call)?
 					.contract()
 					.for_call(&call.arguments)
 					.behavior
 					.effect;
-				Ok(!outcome.unexecuted && !rejected && effect != ToolEffect::ReadOnly)
+				Ok(!outcome.unexecuted && !nothing_ran && effect != ToolEffect::ReadOnly)
 			})
 			.collect::<Result<_>>()?;
 		let mut outputs: Vec<Option<Outcome>> = (cursor..end).map(|_| None).collect();

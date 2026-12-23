@@ -725,7 +725,7 @@ impl ExecutionStore for Bench {
 				&& row
 					.result
 					.as_ref()
-					.is_none_or(|result| result["status"] != "rejected");
+					.is_none_or(|result| result["error"]["may_have_run"] != false);
 			(saved == key || saved.starts_with(&rounds)) && (open || finished)
 		}))
 	}
