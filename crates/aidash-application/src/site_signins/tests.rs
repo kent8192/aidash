@@ -218,6 +218,71 @@ async fn a_failed_save_leaves_only_the_values_that_are_pinned(
 	assert!(names(&loaded).contains(&format!("a={kept}")));
 }
 
+/// A save that removes one site and changes another is refused as a whole: the
+/// removed site keeps its value, because its row still names it.
+#[tokio::test]
+async fn a_failed_save_keeps_the_site_it_was_going_to_remove() {
+	// Arrange
+	let (service, memory) = service();
+	let old = state(vec![
+		cookie("a", "example.com", "old"),
+		cookie("b", "other.org", "old"),
+	]);
+	service.save("t", "alice", None, &old).await.unwrap();
+	let loaded = service.load("t", "alice").await.unwrap().unwrap();
+	let new = state(vec![cookie("b", "other.org", "new")]);
+	*memory.failing.lock().unwrap() = Some(Failing::RolledBack);
+	// Act
+	let failed = service.save("t", "alice", Some(&loaded), &new).await;
+	// Assert
+	assert!(failed.is_err());
+	let kept = service.load("t", "alice").await.unwrap().unwrap();
+	assert_eq!(names(&kept), ["a=old", "b=old"]);
+	// Act
+	service
+		.save("t", "alice", Some(&loaded), &new)
+		.await
+		.unwrap();
+	// Assert
+	let kept = service.load("t", "alice").await.unwrap().unwrap();
+	assert_eq!(names(&kept), ["b=new"]);
+	assert_eq!(memory.rows.lock().unwrap().len(), 1);
+	assert_eq!(memory.values.lock().unwrap().len(), 1);
+}
+
+/// A deletion that did not commit destroys nothing. One whose answer was lost
+/// hides the sign-in at once and is finished by the next save.
+#[rstest::rstest]
+#[case::rolled_back(Failing::RolledBack, 1)]
+#[case::unanswered(Failing::Unanswered, 0)]
+#[tokio::test]
+async fn a_failed_deletion_destroys_only_what_it_recorded(
+	#[case] failing: Failing,
+	#[case] listed: usize,
+) {
+	// Arrange
+	let (service, memory) = service();
+	let example = state(vec![cookie("a", "example.com", "1")]);
+	service.save("t", "alice", None, &example).await.unwrap();
+	*memory.failing.lock().unwrap() = Some(failing);
+	// Act
+	let failed = service.delete_person("t", "alice").await;
+	// Assert
+	assert!(failed.is_err());
+	assert_eq!(service.list("t", "alice").await.unwrap().len(), listed);
+	assert_eq!(
+		service.load("t", "alice").await.unwrap().is_some(),
+		listed == 1
+	);
+	assert_eq!(memory.values.lock().unwrap().len(), 1);
+	// Act
+	let other = state(vec![cookie("b", "other.org", "2")]);
+	service.save("t", "alice", None, &other).await.unwrap();
+	// Assert
+	assert_eq!(memory.rows.lock().unwrap().len(), listed + 1);
+	assert_eq!(memory.values.lock().unwrap().len(), listed + 1);
+}
+
 #[tokio::test]
 async fn a_saved_state_loads_for_that_person_only() {
 	// Arrange
