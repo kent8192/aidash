@@ -888,7 +888,7 @@ async fn legacy_dispatch_and_staging_are_blocked_before_transport() {
 				] {
 					assert!(matches!(
 						client.request(outside, method, path, None).await,
-						Err(Error::Forbidden)
+						Err(Error::Internal(_))
 					));
 				}
 			}

@@ -839,7 +839,15 @@ mod destinations {
 			.await;
 		server.abort();
 		assert_eq!(refused, [true, true]);
-		assert!(matches!(listed, Err(Error::Forbidden)), "{listed:?}");
+		assert!(
+			matches!(
+				listed,
+				Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied
+				))
+			),
+			"{listed:?}"
+		);
 	}
 
 	#[tokio::test]
@@ -1309,7 +1317,9 @@ async fn an_mcp_endpoint_outside_the_permitted_origins_is_never_contacted() {
 		assert!(
 			matches!(
 				mcp_read_only_hint(&clients, &origins, &endpoint, "lookup").await,
-				Err(Error::Forbidden)
+				Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied
+				))
 			),
 			"{endpoint}: a non-public address literal is forbidden"
 		);
@@ -1319,7 +1329,9 @@ async fn an_mcp_endpoint_outside_the_permitted_origins_is_never_contacted() {
 	assert!(
 		matches!(
 			mcp_read_only_hint(&clients, &permitting([]), &name, "lookup").await,
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied
+			))
 		),
 		"a name resolving to loopback is refused"
 	);
@@ -1382,7 +1394,15 @@ async fn an_unpermitted_plaintext_mcp_hint_is_refused_before_discovery() {
 	clients.public = public;
 	let result = mcp_read_only_hint(&clients, &KeylessAccess::default(), &endpoint, "lookup").await;
 	server.abort();
-	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+	assert!(
+		matches!(
+			result,
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied
+			))
+		),
+		"{result:?}"
+	);
 }
 
 /// Brokered Tenant Secret transports never read a value: they send the call to

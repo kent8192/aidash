@@ -806,10 +806,11 @@ impl Batch {
 			metrics::histogram!("aidash_egress_debit_seconds"),
 			tokio::time::Instant::now(),
 		);
-		let target = self
-			.cumulative
-			.checked_add(amount)
-			.ok_or(aidash_application::Error::Forbidden)?;
+		let target = self.cumulative.checked_add(amount).ok_or(
+			aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			),
+		)?;
 		let mut pause = DEBIT_RETRY;
 		let result = loop {
 			match self
