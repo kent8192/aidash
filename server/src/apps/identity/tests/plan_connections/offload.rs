@@ -368,7 +368,7 @@ async fn offload_extraction_waits_on_the_plan_without_holding_the_run(
 			aidash_domain::context::ContextEvent::Tool { call, result, .. }
 				if call.id == "offload-read" =>
 			{
-				Some(result)
+				Some(aidash_domain::agent_result::payload(result))
 			}
 			_ => None,
 		})

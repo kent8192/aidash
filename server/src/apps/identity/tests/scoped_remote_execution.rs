@@ -4517,7 +4517,7 @@ async fn a_remote_grant_runs_task_delegate_call_hands_its_child_to_its_home(
 	let run = p.run().await;
 	assert_eq!(run.control.as_str(), "ACTIVE", "{:?}", run.causes);
 	let history = json!(run.context);
-	let result = &first_result(&history)["event"]["result"];
+	let result = aidash_domain::agent_result::payload(&first_result(&history)["event"]["result"]);
 	assert!(result.get("error").is_none(), "{history}");
 	assert_eq!(result["task_id"], json!(child.id), "{history}");
 	assert_eq!(
