@@ -588,7 +588,7 @@ impl Error {
 			Self::McpListing(failure) => json!({"error": message, "code": failure.code()}),
 			Self::ToolRefused(refusal) => {
 				use aidash_domain::agent_result::Explain as _;
-				json!({"error": message, "code": refusal.explain().code().as_str()})
+				json!({"error": message, "code": refusal.explain().code().as_str(), "tool_refusal": true})
 			}
 			Self::McpSessionMemoryShort(_) => {
 				json!({"error": message, "code": aidash_application::ports::tools::McpSessionMemoryShort::CODE})
