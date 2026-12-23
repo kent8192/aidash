@@ -337,7 +337,7 @@ async fn recovery_successor_persists_for_a_closed_disabled_participant(
 		let mut held = initial.keys.clone();
 		held.quarantine();
 		sqlx::query("UPDATE node_registrations SET source_keys=$1,keys_revision=keys_revision+1 WHERE tenant='acme' AND node=$2 AND source_node=$3")
-            .bind(serde_json::to_string(&held).unwrap()).bind(name.as_str()).bind(&a.address).execute(pool).await.unwrap();
+            .bind(serde_json::to_string(&held).unwrap()).bind(name.as_str()).bind(&a.address).execute(b.f.store.pool.fixture_driver()).await.unwrap();
 	}
 	barrier.commit().await.unwrap();
 	assert_eq!(

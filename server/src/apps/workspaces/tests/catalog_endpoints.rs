@@ -38,6 +38,7 @@ async fn task_pages_preserve_timestamp_ties_and_public_fields(#[future] endpoint
 		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
+	let status = json!(original.status);
 	for chunk in copies.chunks(100) {
 		aidash_server::database::lock_order::execute_insert_for_mode(
 			tx.as_mut(),
@@ -54,7 +55,6 @@ async fn task_pages_preserve_timestamp_ties_and_public_fields(#[future] endpoint
 						"id",
 						"tenant",
 						"thread_id",
-						"node",
 						"title",
 						"description",
 						"status",
@@ -70,10 +70,9 @@ async fn task_pages_preserve_timestamp_ties_and_public_fields(#[future] endpoint
 						reinhardt::query::Expr::value(task.id),
 						reinhardt::query::Expr::value(task.tenant.as_str()),
 						reinhardt::query::Expr::value(task.thread_id),
-						reinhardt::query::Expr::value(task.node.as_str()),
 						reinhardt::query::Expr::value(task.title.as_str()),
 						reinhardt::query::Expr::value(task.description.as_str()),
-						reinhardt::query::Expr::value(task.status.as_str()),
+						reinhardt::query::Expr::value(status.as_str().unwrap()),
 						reinhardt::query::Expr::value(task.requirements.0.clone()),
 						reinhardt::query::Expr::value(task.revision),
 						reinhardt::query::Expr::value(task.created_by.as_str()),

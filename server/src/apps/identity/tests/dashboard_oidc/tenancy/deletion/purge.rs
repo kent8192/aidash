@@ -539,7 +539,7 @@ async fn a_purge_step_that_meets_a_restore_deletes_nothing(
 	assert!(!purge.is_finished(), "the step must wait for the row lock");
 
 	// Act
-	sqlx::query(
+	aidash_server::database::native::query(
 		"UPDATE tenant_deletions SET restored_at = now(), restored_by_kind = 'deployment_administrator', \
 		 purge_lease = NULL, purge_leased_until = NULL WHERE tenant = $1 AND restored_at IS NULL",
 	)
