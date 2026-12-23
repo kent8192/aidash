@@ -460,6 +460,16 @@ pub trait ToolOperations: Send + Sync {
 			"this host does not implement the operation".into(),
 		))
 	}
+	/// Whether Aidash committed what the call `key` of a
+	/// [`RECORDED_CALLS`](aidash_domain::tool::conductor::RECORDED_CALLS) operation changes.
+	async fn conducted(
+		&self,
+		_operation: &str,
+		_input: Value,
+		_key: &str,
+	) -> Result<super::execution::CallRecord> {
+		Ok(super::execution::CallRecord::Unknown)
+	}
 	async fn configure(&self, _operation: &str, _input: Value) -> Result<Value> {
 		Err(crate::Error::Internal(
 			"this host does not implement the operation".into(),

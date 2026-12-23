@@ -1,5 +1,6 @@
 //! Native memory unit projections borrow the caller's authority transaction.
 use super::access::Lease;
+use crate::apps::execution::models::invocation_records::outcome_unknown;
 use crate::database::lock_order::{self, GatewayLock, LockKey, LockMode, LockResource};
 use crate::{Error, Result, authorization::access::Access, database::native};
 use aidash_domain::memory::{Bank, Content, Policy, TimeRange, Unit};
@@ -1460,16 +1461,29 @@ pub(crate) fn sources_in_reader<'a>(
 							Some("status"),
 						)
 						.await?;
+						// A finished call whose outcome is unknown is still an uncertain
+						// effect. The lock above holds these rows.
+						let unknown: Option<String> = native::query_scalar(
+							&Query::select()
+								.column(Alias::new("status"))
+								.from(Alias::new("invocations"))
+								.and_where(Expr::col("run_id").eq(Expr::value(id)))
+								.and_where(outcome_unknown())
+								.limit(1)
+								.to_string(PostgresQueryBuilder),
+						)
+						.scalar_optional(&mut *lease.tx())
+						.await?;
 						let over_limit = effects.len() > max_visits;
 						if over_limit && changes == UnitChanges::SourcesOnly {
 							return Err(Error::Invalid(TRAVERSAL_BOUND.into()));
 						}
 						if over_limit
-							|| effects.iter().any(|effect| {
-								effect
-									.try_get::<String>("status")
-									.map_or(true, |state| state != "COMPLETED")
-							}) {
+							|| unknown.is_some() || effects.iter().any(|effect| {
+							effect
+								.try_get::<String>("status")
+								.map_or(true, |state| state != "COMPLETED")
+						}) {
 							return Err(Error::Conflict(
 								"memory Run evidence contains incomplete or uncertain effects"
 									.into(),

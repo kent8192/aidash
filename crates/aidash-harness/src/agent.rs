@@ -19,6 +19,7 @@ use aidash_domain::{
 	context::{self, Context, ContextEvent, ContextUsage},
 	duties::scripts::TaskScript,
 	exposure,
+	lost_call::{NothingCommitted, UnknownOutcome},
 	media::ModelMedia,
 	model::ModelConfig,
 	projection::PromptCache,
@@ -28,7 +29,7 @@ use aidash_domain::{
 	semantic::{Failure, InputRead},
 	tool::{
 		AuthorityRefusal, BuiltinTool, Continuation, RefusalCheck, RefusedCall, RefusedToolCall,
-		ResultFitting, ToolIdentity, ToolUseMode,
+		ResultFitting, Settles, ToolIdentity, ToolUseMode,
 	},
 	unassigned, *,
 };
@@ -4970,7 +4971,57 @@ impl<'a> Executor<'a> {
 						)
 						.await?
 				};
-				if invocation.status == "UNCERTAIN" {
+				// Aidash's record settles an unknown outcome first, then the Agent with the
+				// tool that reads what is in question, then a person (ADR 0258).
+				let mut ask_person = invocation.status == "UNCERTAIN";
+				if ask_person {
+					match contract.behavior.effect.settles() {
+						Some(Settles::Reading(reading)) => {
+							if let Some(means) = boundary::means(run, &tools, reading) {
+								let lost = UnknownOutcome {
+									answer_lost: invocation.uncertain_reason.as_deref() == Some("answer_lost"),
+								};
+								let result = AgentResult::uncertain(&lost).offering([means]);
+								return self
+									.tool_invocation_error(run, token, &call, cursor, Some(key.as_str()), result)
+									.await;
+							}
+						}
+						Some(Settles::Record) => {
+							// A narrowed input that differs after a restart, like a check
+							// that refuses now, leaves the record unable to tell.
+							let record = match tool.recorded(outside, run, call.arguments.clone(), &key).await {
+								Err(Error::Conflict(_)) => CallRecord::Unknown,
+								record => Self::tool_step_result(
+									run,
+									&key,
+									DeliveredTool {
+										name: &call.name,
+										arguments: &call.arguments,
+										index: cursor,
+										replay_safe: contract.replay_safe(),
+									},
+									Phase::BeforeDispatch,
+									(record, None),
+								)?
+								.unwrap_or(CallRecord::Unknown),
+							};
+							match record {
+								CallRecord::NothingCommitted => {
+									let result = AgentResult::failed(&NothingCommitted, false);
+									return self
+										.tool_invocation_error(run, token, &call, cursor, Some(key.as_str()), result)
+										.await;
+								}
+								// Invoking it again answers from the record.
+								CallRecord::Committed => ask_person = false,
+								CallRecord::Unknown => {}
+							}
+						}
+						Some(Settles::Person) | None => {}
+					}
+				}
+				if ask_person {
 					// A reconciliation refusal must leave the effect unresolved.
 					if let Some(guard) = guard {
 						guard.action("human.request", "run", run.id).await?;

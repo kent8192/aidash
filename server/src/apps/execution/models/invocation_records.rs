@@ -4,7 +4,8 @@ use crate::Result;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::{Model, QueryRow, execution::convert_values};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Cond, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	SimpleExpr,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -26,6 +27,15 @@ pub(crate) enum LostOutcome {
 	Uncertain,
 	/// Closed to replay and reconciliation: a warning goes with the work.
 	Unrecorded,
+}
+
+/// A finished row whose result says that the outcome is still unknown (ADR 0258).
+pub(crate) fn outcome_unknown() -> SimpleExpr {
+	Expr::cust_with_values(
+		"result->'error'->>'code' = ?",
+		[aidash_domain::lost_call::OUTCOME_UNKNOWN],
+	)
+	.into()
 }
 
 const INVOCATION_ID_NAMESPACE: Uuid = Uuid::from_u128(0x2075_0003_0000_7000_8000_0000_0000_0003);
@@ -111,7 +121,12 @@ impl Invocation {
 			.columns(["run_id", "idempotency_key", "tool", "status"].map(Alias::new))
 			.from(Alias::new(Self::table_name()))
 			.and_where(Expr::col("run_id").is_in(runs.iter().copied().map(Expr::value)))
-			.and_where(Expr::col("status").is_in(["UNCERTAIN", "UNRECORDED"]))
+			.cond_where(
+				Cond::any()
+					.add(Expr::col("status").is_in(["UNCERTAIN", "UNRECORDED"]))
+					// The Agent was left to check these; a successor is still warned.
+					.add(outcome_unknown()),
+			)
 			.and_where(Expr::col("replay_safe").eq(Expr::value(false)))
 			.order_by(Alias::new("created_at"), Order::Asc)
 			.order_by(Alias::new("idempotency_key"), Order::Asc)

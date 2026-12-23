@@ -295,6 +295,28 @@ impl ExecutionTool for ProviderTool {
 			.await
 			.map_err(Into::into)
 	}
+	async fn recorded(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		input: Value,
+		key: &str,
+	) -> aidash_application::Result<CallRecord> {
+		self.validate_input(&input)?;
+		self.tool
+			.recorded(
+				&ToolContext {
+					home: self.home.clone(),
+					store: self.store.clone(),
+					run: run.clone(),
+					scope: self.scope.clone(),
+				},
+				input,
+				key,
+			)
+			.await
+			.map_err(Into::into)
+	}
 	fn concurrent_call(&self, input: &Value) -> Option<ConcurrentCall> {
 		if !batchable(&self.contract.behavior) {
 			return None;

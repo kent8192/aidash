@@ -39,10 +39,14 @@ use crate::{
 	database::native,
 	federation::Federation,
 };
-use aidash_application::{ports::subnodes::ManageScope, subnodes::Create};
+use aidash_application::{
+	ports::{execution::CallRecord, subnodes::ManageScope},
+	subnodes::Create,
+};
 use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::coordination::team::TeamToolRefusal;
 use aidash_domain::tool::KnowledgeRefusal;
+use aidash_domain::tool::conductor::RECORDED_CALLS;
 use aidash_domain::{
 	Run, TaskModel,
 	external_agent::{ExternalAgentAuthMode, Harness, SeatSpec},
@@ -1155,6 +1159,28 @@ impl WorkerAuthority {
 			.await
 	}
 
+	/// What the record of the call `key` says after its outcome was lost (ADR 0258).
+	pub(crate) async fn call_record(
+		&self,
+		run: &Run,
+		op: &str,
+		input: &Value,
+		key: &str,
+	) -> Result<CallRecord> {
+		let mut slot = self.access.write().await;
+		let lease = slot.active_mut()?;
+		lease.set_node(run.node.clone());
+		let mut access = Access::under_lease(slot.active_ref()?).await?;
+		let found = call_receipt(&mut access, run, op, input, key).await;
+		Ok(match access.finish(found).await? {
+			Some(_) => CallRecord::Committed,
+			// A migration stops and prepares its Nodes before the transaction that
+			// records the call, so an absent record says nothing about them.
+			None if op == "topology_apply" && !input["migration"].is_null() => CallRecord::Unknown,
+			None => CallRecord::NothingCommitted,
+		})
+	}
+
 	pub(crate) async fn conduct_from_tool(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
@@ -1265,16 +1291,37 @@ impl WorkerAuthority {
 				};
 				&received
 			};
-			let result = if participant {
-				teams::participate(&mut access, f, local, op, input.clone(), key).await
+			let recorded = !participant && RECORDED_CALLS.contains(&op);
+			// A call whose record is committed answers from it: its own change may
+			// have ended the state that admitted it (ADR 0258).
+			let replayed = if recorded {
+				call_receipt(&mut access, local, op, &input, key).await
 			} else {
-				invoke(&mut access, f, local, op, input.clone(), key).await
+				Ok(None)
 			};
-			// A read binds nobody and holds no Card head.
-			let binds = !matches!(
+			// A read binds nobody and holds no Card head, and a replay bound at its
+			// first commit.
+			let mut binds = !matches!(
 				op,
 				"queue_delivery_read" | "queue_wave_read" | "topology_check" | "task_plan_read"
 			);
+			let result = match replayed {
+				Ok(Some(output)) => {
+					binds = false;
+					Ok(output)
+				}
+				Err(error) => Err(error),
+				Ok(None) if participant => {
+					teams::participate(&mut access, f, local, op, input.clone(), key).await
+				}
+				Ok(None) => match invoke(&mut access, f, local, op, input.clone(), key).await {
+					Ok(output) if recorded => {
+						let key = call_receipt_key(key);
+						record_receipt(&mut access, local, op, &input, &key, output).await
+					}
+					result => result,
+				},
+			};
 			let result = match result {
 				Ok(output) if binds => {
 					Box::pin(requests::settle_call(&f.store, &mut **access.tx, local))
@@ -1314,7 +1361,11 @@ impl WorkerAuthority {
 					)
 				} else {
 					(
-						key.to_owned(),
+						if RECORDED_CALLS.contains(&op) {
+							call_receipt_key(key)
+						} else {
+							key.to_owned()
+						},
 						crate::registry::digest(&json!([run.id, op, input])),
 					)
 				};
@@ -2313,6 +2364,29 @@ async fn team_operation(
 		}
 		_ => Ok(output),
 	}
+}
+
+/// The receipt that says a [`RECORDED_CALLS`] call committed, saved in the transaction
+/// of its change.
+fn call_receipt_key(key: &str) -> String {
+	format!("{key}:call")
+}
+
+async fn call_receipt(
+	access: &mut Access,
+	run: &Run,
+	operation: &str,
+	input: &Value,
+	key: &str,
+) -> Result<Option<Value>> {
+	crate::apps::execution::models::subnodes::SubnodeOperationReceipt::replay(
+		&mut **access.tx,
+		&access.identity.tenant,
+		run.id,
+		&call_receipt_key(key),
+		&crate::registry::digest(&json!([run.id, operation, input])),
+	)
+	.await
 }
 
 async fn record_receipt(

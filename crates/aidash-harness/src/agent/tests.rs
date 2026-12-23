@@ -2,7 +2,8 @@
 use super::*;
 use aidash_application::capabilities::approvals::JudgeRequest;
 use aidash_application::ports::{
-	InferenceProgressSink, ModelProvider, execution::ExternalAgentSeatHoldState,
+	InferenceProgressSink, ModelProvider,
+	execution::{CallRecord, ExternalAgentSeatHoldState},
 };
 use aidash_application::recovery::ExecutionFailure;
 use aidash_domain::agent_result::GoalNotice;
@@ -6173,6 +6174,8 @@ struct Scripted {
 	invocations: Mutex<usize>,
 	/// The invocation key of each call.
 	keys: Mutex<Vec<String>>,
+	/// What `recorded` answers for a call whose outcome was lost.
+	record: Mutex<CallRecord>,
 }
 impl Scripted {
 	fn new(specification: ToolSpec, contract: &str) -> Arc<Self> {
@@ -6186,6 +6189,7 @@ impl Scripted {
 			invalid_errors: Mutex::new(Default::default()),
 			invocations: Mutex::new(0),
 			keys: Mutex::new(vec![]),
+			record: Mutex::new(CallRecord::Unknown),
 		})
 	}
 	/// A core capability bound through its descriptor, with the given schema.
@@ -6212,6 +6216,7 @@ impl Scripted {
 			invalid_errors: Mutex::new(Default::default()),
 			invocations: Mutex::new(0),
 			keys: Mutex::new(vec![]),
+			record: Mutex::new(CallRecord::Unknown),
 		})
 	}
 	fn core_descriptor(operation: &str) -> Arc<Self> {
@@ -6239,6 +6244,7 @@ impl Scripted {
 			invalid_errors: Mutex::new(Default::default()),
 			invocations: Mutex::new(0),
 			keys: Mutex::new(vec![]),
+			record: Mutex::new(CallRecord::Unknown),
 		})
 	}
 	/// A Tenant's HTTP tool, whose calls wait for a Tool call approval.
@@ -6269,6 +6275,7 @@ impl Scripted {
 			invalid_errors: Mutex::new(Default::default()),
 			invocations: Mutex::new(0),
 			keys: Mutex::new(vec![]),
+			record: Mutex::new(CallRecord::Unknown),
 		})
 	}
 	/// A Tenant's HTTP tool whose version declares its operation read-only.
@@ -6296,6 +6303,7 @@ impl Scripted {
 			invalid_errors: Mutex::new(Default::default()),
 			invocations: Mutex::new(0),
 			keys: Mutex::new(vec![]),
+			record: Mutex::new(CallRecord::Unknown),
 		})
 	}
 	fn keys(&self) -> Vec<String> {
@@ -6313,6 +6321,15 @@ impl ExecutionTool for Scripted {
 		replay_safe: bool,
 	) -> aidash_domain::agent_result::AgentResult {
 		crate::agent::test_receipts::read(receipt, replay_safe)
+	}
+	async fn recorded(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+		_: Value,
+		_: &str,
+	) -> Result<CallRecord> {
+		Ok(*self.record.lock().unwrap())
 	}
 	fn mcp_rounds(&self) -> bool {
 		self.mcp
@@ -8771,6 +8788,7 @@ mod mcp;
 mod media;
 mod native;
 mod plugins;
+mod unknown_outcome;
 /// Fixed identities so request bytes can be compared with checked-in fixtures.
 #[fixture]
 fn canonical(mut fixture: Fixture) -> Fixture {

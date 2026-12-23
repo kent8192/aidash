@@ -2,6 +2,7 @@
 use crate::{
 	Result, domain::Run, federation::Home, provider::ToolSpec, registry::Entry, store::Store,
 };
+use aidash_application::ports::execution::CallRecord;
 use async_trait::async_trait;
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
@@ -25,6 +26,15 @@ pub trait Tool: Send + Sync {
 		input: Value,
 		key: &str,
 	) -> Result<Value>;
+	/// See `ExecutionTool::recorded`.
+	async fn recorded(
+		&self,
+		_context: &ToolContext,
+		_input: Value,
+		_key: &str,
+	) -> Result<CallRecord> {
+		Ok(CallRecord::Unknown)
+	}
 	/// See `ExecutionTool::agent_result`.
 	fn agent_result(
 		&self,
@@ -107,6 +117,20 @@ impl Tool for Builtin {
 	}
 	fn replay_safe(&self) -> bool {
 		self.0.replay_safe()
+	}
+	async fn recorded(&self, ctx: &ToolContext, input: Value, key: &str) -> Result<CallRecord> {
+		let operations = crate::apps::execution::repositories::tools::Operations(ctx.clone());
+		self.0
+			.recorded(
+				&aidash_application::tools::ToolContext {
+					operations: &operations,
+					run: &ctx.run,
+				},
+				input,
+				key,
+			)
+			.await
+			.map_err(Into::into)
 	}
 	async fn invoke(
 		&self,

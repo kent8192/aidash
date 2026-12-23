@@ -1,5 +1,8 @@
 //! Native, identity-bound ports for portable tool execution.
-use aidash_application::{Result, ports::tools::ToolOperations};
+use aidash_application::{
+	Result,
+	ports::{execution::CallRecord, tools::ToolOperations},
+};
 use aidash_domain::{
 	HumanRequest, NewTask, Task,
 	exposure::DirectSkill,
@@ -273,6 +276,16 @@ impl ToolOperations for Operations {
 				aidash_domain::ForbiddenReason::NotGranted,
 			))?
 			.conduct_from_tool(outside, &home.federation, &self.0.run, op, input, key)
+			.await
+			.map_err(operation_error)
+	}
+	async fn conducted(&self, op: &str, input: Value, key: &str) -> Result<CallRecord> {
+		let home = &self.0.home;
+		let Some(authority) = home.authority.as_ref().or(home.receiver.as_ref()) else {
+			return Ok(CallRecord::Unknown);
+		};
+		authority
+			.call_record(&self.0.run, op, &input, key)
 			.await
 			.map_err(operation_error)
 	}

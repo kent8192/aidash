@@ -78,15 +78,19 @@ pub enum Settles {
 }
 
 impl ToolEffect {
+	/// Who settles an unknown outcome. A read has none to settle.
+	pub fn settles(self) -> Option<Settles> {
+		match self {
+			Self::ReadOnly => None,
+			Self::Idempotent(settles) | Self::Unsafe(settles) => Some(settles),
+		}
+	}
+
 	/// The tool that reads what is in question after an unknown outcome.
 	pub fn reading(self) -> Option<BuiltinTool> {
-		match self {
-			Self::Idempotent(Settles::Reading(tool)) | Self::Unsafe(Settles::Reading(tool)) => {
-				Some(tool)
-			}
-			Self::ReadOnly
-			| Self::Idempotent(Settles::Record | Settles::Person)
-			| Self::Unsafe(Settles::Record | Settles::Person) => None,
+		match self.settles() {
+			Some(Settles::Reading(tool)) => Some(tool),
+			Some(Settles::Record | Settles::Person) | None => None,
 		}
 	}
 }

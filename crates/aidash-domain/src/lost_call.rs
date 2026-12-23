@@ -1,8 +1,52 @@
-//! What a person says became of a tool call whose answer was lost (ADR 0106,
-//! ADR 0213). The question and its answer belong to one call, by its key: no
-//! text of a question or an answer is read to find out which call it means.
+//! A tool call whose outcome Aidash does not know (ADR 0106, ADR 0213, ADR 0258):
+//! what its Agent is told, and what a person says became of it. A person's question and
+//! its answer belong to one call, by its key: no text of a question or an answer is read
+//! to find out which call it means.
+use crate::agent_result::{Explain, Explanation, SameCall};
+use crate::{agent_code, statement};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// The code of an outcome left unknown because the worker stopped or the answer was lost.
+/// A journal row with this code still has no known outcome.
+pub const OUTCOME_UNKNOWN: &str = "outcome_unknown";
+
+/// A call that may have taken effect and that the Agent checks with its reading tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnknownOutcome {
+	pub answer_lost: bool,
+}
+
+impl Explain for UnknownOutcome {
+	fn explain(&self) -> Explanation {
+		let message = if self.answer_lost {
+			statement!(
+				"The answer to this call was lost after the request was sent, so whether it took effect is unknown. It was not run again."
+			)
+		} else {
+			statement!(
+				"The worker stopped while this call was in progress, so whether it took effect is unknown. It was not run again."
+			)
+		};
+		Explanation::new(agent_code!("outcome_unknown"), message, SameCall::Unknown)
+	}
+}
+
+/// A call whose outcome was lost and that Aidash's record shows committed nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NothingCommitted;
+
+impl Explain for NothingCommitted {
+	fn explain(&self) -> Explanation {
+		Explanation::new(
+			agent_code!("not_committed"),
+			statement!(
+				"This call was interrupted. Aidash's record shows that it committed nothing, and it was not run again."
+			),
+			SameCall::MaySucceed,
+		)
+	}
+}
 
 /// How a person answers. The question ends with it.
 pub const ANSWER_FORMAT: &str = "Answer with {\"outcome\":\"happened\"}, {\"outcome\":\"did_not_happen\"} or {\"outcome\":\"unknown\"}. You can add a \"note\".";

@@ -680,6 +680,21 @@ impl Builtin {
 		self.contract().replay_safe()
 	}
 
+	/// See `ExecutionTool::recorded`. The input is prepared as `invoke` prepares it.
+	pub async fn recorded(
+		&self,
+		ctx: &ToolContext<'_>,
+		mut input: Value,
+		key: &str,
+	) -> Result<CallRecord> {
+		if !aidash_domain::tool::conductor::RECORDED_CALLS.contains(&self.name) {
+			return Ok(CallRecord::Unknown);
+		}
+		let schema = conductor::invocation_schema(self, ctx.run);
+		arguments::omit_optional_placeholders(schema, &mut input);
+		ctx.operations.conducted(self.name, input, key).await
+	}
+
 	pub async fn invoke(
 		&self,
 		outside: &mut crate::OutsideTx,

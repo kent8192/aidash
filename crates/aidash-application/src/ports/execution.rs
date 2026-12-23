@@ -900,6 +900,17 @@ pub trait ExecutionHome: Send + Sync {
 		text: &str,
 	) -> Result<()>;
 }
+/// What Aidash's own record of a call says after its outcome was lost (ADR 0258).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallRecord {
+	/// The record cannot tell, so a person decides.
+	Unknown,
+	/// The record shows that the call committed nothing.
+	NothingCommitted,
+	/// The record holds the outcome: invoking the call again under the same key answers
+	/// from it and changes nothing again.
+	Committed,
+}
 #[async_trait]
 pub trait ExecutionTool: Send + Sync {
 	fn specification(&self) -> ToolSpec;
@@ -937,6 +948,17 @@ pub trait ExecutionTool: Send + Sync {
 		receipt: Value,
 		replay_safe: bool,
 	) -> aidash_domain::agent_result::AgentResult;
+	/// Look a call whose outcome was lost up in Aidash's record, by its invocation key.
+	/// A tool without such a record cannot tell.
+	async fn recorded(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_run: &Run,
+		_input: Value,
+		_key: &str,
+	) -> Result<CallRecord> {
+		Ok(CallRecord::Unknown)
+	}
 	fn mcp_rounds(&self) -> bool {
 		false
 	}

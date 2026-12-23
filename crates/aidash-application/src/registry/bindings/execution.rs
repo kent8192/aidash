@@ -198,6 +198,16 @@ impl ExecutionTool for BoundTool {
 		self.binding.narrow.apply(&mut narrowed).ok()?;
 		self.inner.concurrent_call(&narrowed)
 	}
+	async fn recorded(
+		&self,
+		outside: &mut crate::OutsideTx,
+		run: &Run,
+		input: Value,
+		key: &str,
+	) -> Result<CallRecord> {
+		let admitted = self.admit(outside, run, input).await?;
+		self.inner.recorded(outside, run, admitted, key).await
+	}
 	async fn admit(
 		&self,
 		_outside: &mut crate::OutsideTx,
