@@ -761,142 +761,154 @@ async fn one(
 }
 
 /// Runs one person's operation in one transaction.
-pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Result<Value> {
-	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden);
-	};
-	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-		async |outside| {
-			if let Operation::RunNow(id) = op {
-				return run_now(outside, f, &identity, id).await;
-			}
-			Access::scoped(outside, &f.store, &identity, async |access| {
-				let now = Utc::now();
-				let mut scope = Adapter {
-					access,
-					store: &f.store,
-					scratch_policy: &f.config.scratch_policy,
-					now,
-				};
-				let mine = scope.subject().to_owned();
-				let administers = scope.administers().await?;
-				let edited = match &op {
-					Operation::Update(id, _)
-					| Operation::Successor(id, _)
-					| Operation::TakeOver(id) => Some(*id),
-					_ => None,
-				};
-				if let Some(id) = edited {
-					let tenant = tenant(scope.access);
-					if crate::apps::knowledge::repositories::memory_enrollment::managed_duty(
-						&mut *scope.access.tx,
-						&tenant,
-						id,
-					)
-					.await?
-					{
-						app::detail(&mut scope, id).await?;
-						return Err(Error::Conflict("Built-in Memory manages this Duty".into()));
-					}
+pub(crate) fn execute<'e>(
+	f: &'e Federation,
+	actor: Actor,
+	op: Operation,
+) -> futures_util::future::BoxFuture<'e, Result<Value>> {
+	Box::pin(async move {
+		let Actor::Subject(identity) = actor else {
+			return Err(Error::Forbidden);
+		};
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				if let Operation::RunNow(id) = op {
+					return run_now(outside, f, &identity, id).await;
 				}
-				Ok(match op {
-					Operation::Create(thread, definition) => {
-						let duty =
-							app::register(&mut scope, thread, definition, Origin::Person).await?;
-						one(&mut scope, duty, &mine, administers).await?
-					}
-					Operation::List(listing) => {
-						let duties = app::list(&mut scope, listing).await?;
-						serde_json::to_value(views(&mut scope, duties, &mine, administers).await?)?
-					}
-					Operation::Read(id) => {
-						let detail = app::detail(&mut scope, id).await?;
+				Access::scoped(outside, &f.store, &identity, async |access| {
+					let now = Utc::now();
+					let mut scope = Adapter {
+						access,
+						store: &f.store,
+						scratch_policy: &f.config.scratch_policy,
+						now,
+					};
+					let mine = scope.subject().to_owned();
+					let administers = scope.administers().await?;
+					let edited = match &op {
+						Operation::Update(id, _)
+						| Operation::Successor(id, _)
+						| Operation::TakeOver(id) => Some(*id),
+						_ => None,
+					};
+					if let Some(id) = edited {
 						let tenant = tenant(scope.access);
-						let deleted = repository::deleted_threads(
+						if crate::apps::knowledge::repositories::memory_enrollment::managed_duty(
 							&mut *scope.access.tx,
 							&tenant,
-							&[detail.duty.thread_id],
+							id,
 						)
-						.await?;
-						let versions =
-							crate::apps::workspaces::repositories::duty_scripts::versions(
+						.await?
+						{
+							app::detail(&mut scope, id).await?;
+							return Err(Error::Conflict(
+								"Built-in Memory manages this Duty".into(),
+							));
+						}
+					}
+					Ok(match op {
+						Operation::Create(thread, definition) => {
+							let duty =
+								app::register(&mut scope, thread, definition, Origin::Person)
+									.await?;
+							one(&mut scope, duty, &mine, administers).await?
+						}
+						Operation::List(listing) => {
+							let duties = app::list(&mut scope, listing).await?;
+							serde_json::to_value(
+								views(&mut scope, duties, &mine, administers).await?,
+							)?
+						}
+						Operation::Read(id) => {
+							let detail = app::detail(&mut scope, id).await?;
+							let tenant = tenant(scope.access);
+							let deleted = repository::deleted_threads(
 								&mut *scope.access.tx,
 								&tenant,
-								detail.duty.id,
-								SCRIPT_VERSIONS,
+								&[detail.duty.thread_id],
 							)
 							.await?;
-						// A later version of its template is offered, never applied
-						// (#1011 D4).
-						let template_update = match &detail.duty.template {
-							Some(source) => {
-								crate::apps::marketplace::services::duty_templates::newer(
+							let versions =
+								crate::apps::workspaces::repositories::duty_scripts::versions(
+									&mut *scope.access.tx,
+									&tenant,
+									detail.duty.id,
+									SCRIPT_VERSIONS,
+								)
+								.await?;
+							// A later version of its template is offered, never applied
+							// (#1011 D4).
+							let template_update = match &detail.duty.template {
+								Some(source) => {
+									crate::apps::marketplace::services::duty_templates::newer(
+										scope.access,
+										f.store.deployment.as_str(),
+										source,
+									)
+									.await?
+								}
+								None => None,
+							};
+							let waiting =
+								crate::apps::workspaces::repositories::duty_events::waiting_stats(
+									&mut *scope.access.tx,
+									&tenant,
+									detail.duty.id,
+								)
+								.await?;
+							let mut shown =
+								DetailView::new(detail, &mine, versions, template_update)
+									.with_waiting(waiting);
+							shown.duty = shown.duty.with_deleted(&deleted);
+							serde_json::to_value(shown)?
+						}
+						Operation::Update(id, patch) => {
+							let setup = if patch.watcher.is_some() {
+								crate::authorization::execution::conductor::plan::DutySetup::lock(
 									scope.access,
-									f.store.deployment.as_str(),
-									source,
+									id,
 								)
 								.await?
+							} else {
+								None
+							};
+							let duty = app::update(&mut scope, id, patch).await?;
+							if let Some(setup) = setup
+								&& duty.definition.watcher.is_some()
+							{
+								setup.register(scope.access, duty.id, duty.id).await?;
 							}
-							None => None,
-						};
-						let waiting =
-							crate::apps::workspaces::repositories::duty_events::waiting_stats(
-								&mut *scope.access.tx,
-								&tenant,
-								detail.duty.id,
-							)
-							.await?;
-						let mut shown = DetailView::new(detail, &mine, versions, template_update)
-							.with_waiting(waiting);
-						shown.duty = shown.duty.with_deleted(&deleted);
-						serde_json::to_value(shown)?
-					}
-					Operation::Update(id, patch) => {
-						let setup = if patch.watcher.is_some() {
-							crate::authorization::execution::conductor::plan::DutySetup::lock(
-								scope.access,
-								id,
-							)
-							.await?
-						} else {
-							None
-						};
-						let duty = app::update(&mut scope, id, patch).await?;
-						if let Some(setup) = setup
-							&& duty.definition.watcher.is_some()
-						{
-							setup.register(scope.access, duty.id, duty.id).await?;
+							one(&mut scope, duty, &mine, administers).await?
 						}
-						one(&mut scope, duty, &mine, administers).await?
-					}
-					Operation::Pause(id) => {
-						let duty = app::pause(&mut scope, id).await?;
-						one(&mut scope, duty, &mine, administers).await?
-					}
-					Operation::Resume(id) => {
-						let duty = app::resume(&mut scope, id).await?;
-						one(&mut scope, duty, &mine, administers).await?
-					}
-					Operation::Delete(id) => {
-						app::delete(&mut scope, id).await?;
-						json!({"deleted": id})
-					}
-					Operation::Successor(id, successor) => {
-						let duty = app::name_successor(&mut scope, id, &successor).await?;
-						one(&mut scope, duty, &mine, administers).await?
-					}
-					Operation::TakeOver(id) => {
-						let duty = app::take_over(&mut scope, id).await?;
-						one(&mut scope, duty, &mine, administers).await?
-					}
-					Operation::Notices => serde_json::to_value(notices(&mut scope).await?)?,
-					Operation::RunNow(_) => unreachable!("handled above"),
+						Operation::Pause(id) => {
+							let duty = app::pause(&mut scope, id).await?;
+							one(&mut scope, duty, &mine, administers).await?
+						}
+						Operation::Resume(id) => {
+							let duty = app::resume(&mut scope, id).await?;
+							one(&mut scope, duty, &mine, administers).await?
+						}
+						Operation::Delete(id) => {
+							app::delete(&mut scope, id).await?;
+							json!({"deleted": id})
+						}
+						Operation::Successor(id, successor) => {
+							let duty = app::name_successor(&mut scope, id, &successor).await?;
+							one(&mut scope, duty, &mine, administers).await?
+						}
+						Operation::TakeOver(id) => {
+							let duty = app::take_over(&mut scope, id).await?;
+							one(&mut scope, duty, &mine, administers).await?
+						}
+						Operation::Notices => serde_json::to_value(notices(&mut scope).await?)?,
+						Operation::RunNow(_) => unreachable!("handled above"),
+					})
 				})
-			})
-			.await
-		},
-	))
-	.await
+				.await
+			},
+		))
+		.await
+	})
 }
 
 /// The Duties the bell tells this person about (#557 decision 25): their

@@ -194,79 +194,81 @@ pub(crate) async fn file_search(
 /// then drawing a page or reading a saved tree.
 const OUTSIDE_ROUNDS: usize = 3;
 
-async fn dispatch(
-	outside: &mut OutsideTx,
+fn dispatch<'e>(
+	outside: &'e mut OutsideTx,
 	f: Federation,
 	actor: Actor,
 	id: Uuid,
-	name: &str,
+	name: &'e str,
 	input: Value,
-) -> Result<Envelope> {
-	use super::service::Invocation;
-	use crate::apps::execution::repositories::subnodes;
+) -> futures_util::future::BoxFuture<'e, Result<Envelope>> {
+	Box::pin(async move {
+		use super::service::Invocation;
+		use crate::apps::execution::repositories::subnodes;
 
-	let key = Uuid::new_v4().to_string();
-	let writes = !matches!(
-		name,
-		"file_read" | "file_search" | "skill_list" | "skill_load" | "skill_read"
-	);
-	// Work the call runs outside its transaction (a page to draw, a Task Pod
-	// to place, a saved tree to read) is run here with the authority
-	// committed, then the call is made again under a fresh one, which must
-	// have the policy the first one had.
-	let mut admitted = None;
-	let mut drawn = None;
-	let mut rounds = 0;
-	let (policy_revision, metadata, request) = loop {
-		let (revision, metadata, invocation) =
-			with_run_access(outside, &f, actor.clone(), id, async |access, run| {
-				let revision = access.snapshot.revision;
-				if admitted.is_some_and(|admitted| admitted != revision) {
-					return Err(Error::Forbidden);
-				}
-				if writes {
-					subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
-				}
-				let invocation = service::invoke(
-					&f.store,
-					access,
-					&run,
-					name,
-					input.clone(),
-					&key,
-					drawn.take(),
-				)
+		let key = Uuid::new_v4().to_string();
+		let writes = !matches!(
+			name,
+			"file_read" | "file_search" | "skill_list" | "skill_load" | "skill_read"
+		);
+		// Work the call runs outside its transaction (a page to draw, a Task Pod
+		// to place, a saved tree to read) is run here with the authority
+		// committed, then the call is made again under a fresh one, which must
+		// have the policy the first one had.
+		let mut admitted = None;
+		let mut drawn = None;
+		let mut rounds = 0;
+		let (policy_revision, metadata, request) = loop {
+			let (revision, metadata, invocation) =
+				with_run_access(outside, &f, actor.clone(), id, async |access, run| {
+					let revision = access.snapshot.revision;
+					if admitted.is_some_and(|admitted| admitted != revision) {
+						return Err(Error::Forbidden);
+					}
+					if writes {
+						subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
+					}
+					let invocation = service::invoke(
+						&f.store,
+						access,
+						&run,
+						name,
+						input.clone(),
+						&key,
+						drawn.take(),
+					)
+					.await?;
+					Ok((revision, run.metadata(), invocation))
+				})
 				.await?;
-				Ok((revision, run.metadata(), invocation))
-			})
-			.await?;
-		admitted = Some(revision);
-		match invocation {
-			Invocation::Complete(output) => return Ok(*output),
-			Invocation::Pod(request) => break (revision, metadata, request),
-			Invocation::Outside(work) if rounds < OUTSIDE_ROUNDS => {
-				rounds += 1;
-				drawn = Some(work.execute(&f.store, outside).await?);
+			admitted = Some(revision);
+			match invocation {
+				Invocation::Complete(output) => return Ok(*output),
+				Invocation::Pod(request) => break (revision, metadata, request),
+				Invocation::Outside(work) if rounds < OUTSIDE_ROUNDS => {
+					rounds += 1;
+					drawn = Some(work.execute(&f.store, outside).await?);
+				}
+				Invocation::Outside(_) => return Err(Error::Conflict("FILE_CHANGED".into())),
 			}
-			Invocation::Outside(_) => return Err(Error::Conflict("FILE_CHANGED".into())),
-		}
-	};
-	let ran = request.execute(outside, &metadata).await;
-	with_run_access(outside, &f, actor, id, async |access, run| {
-		if access.snapshot.revision != policy_revision {
-			return Err(
-				aidash_application::capabilities::files::scratch_policy_changed(run.id, name)
-					.into(),
-			);
-		}
-		if writes {
-			subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
-		}
-		let mut scope = crate::bootstrap::file_scope(Some(&f.store), access, Some(&run));
-		let output = ran?.settle(&mut scope, &run.metadata(), name, &key).await?;
-		service::envelope(output)
+		};
+		let ran = request.execute(outside, &metadata).await;
+		with_run_access(outside, &f, actor, id, async |access, run| {
+			if access.snapshot.revision != policy_revision {
+				return Err(
+					aidash_application::capabilities::files::scratch_policy_changed(run.id, name)
+						.into(),
+				);
+			}
+			if writes {
+				subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
+			}
+			let mut scope = crate::bootstrap::file_scope(Some(&f.store), access, Some(&run));
+			let output = ran?.settle(&mut scope, &run.metadata(), name, &key).await?;
+			service::envelope(output)
+		})
+		.await
 	})
-	.await
 }
 
 pub(crate) async fn shell(

@@ -60,349 +60,361 @@ async fn administers(scope: &mut dyn ScratchScope, space: &ScratchSpace) -> bool
 	}
 }
 
-pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Result<Value> {
-	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden);
-	};
-	use crate::apps::execution::repositories::task_pods::inspection;
-	enum Response {
-		Ready(Value),
-		Limits(ScratchLimits),
-		Layers(Uuid, Vec<inspection::PreparedLayer>),
-		SystemChanges(inspection::SystemChangesPlan),
-	}
-	let mutation = !matches!(
-		&op,
-		Operation::Layers(_)
-			| Operation::SystemChanges(_, _)
-			| Operation::List(_)
-			| Operation::Read(_)
-			| Operation::Threads(_, _)
-			| Operation::Duties(_, _)
-			| Operation::Limits(_)
-	);
-	let response = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-		async |outside| {
-			Access::scoped(outside, &f.store, &identity, async |access| {
-				let mut services = NativeScratchServices {
-					policy: &f.config.scratch_policy,
-				};
-				let mut scope = ScratchAdapter {
-					access,
-					services: &mut services,
-					person_override: None,
-				};
-				let now = Utc::now();
-				let value = match op {
-					Operation::Create(input) => {
-						let settings = if let Some(settings) = input.settings {
-							settings
-						} else {
-							let (ceilings, tenant_hosts) = scope.limits(&input.node).await?;
-							ScratchSettings::for_policy(&ceilings, &tenant_hosts)
-						};
-						let space = ScratchSpace {
-							is_default: false,
-							id: Uuid::new_v4(),
-							node: input.node,
-							name: input.name,
-							creator: identity.subject.clone(),
-							members: Default::default(),
-							state: ScratchState::Active,
-							revision: 0,
-							wipe_generation: 0,
-							wipe_completed_generation: 0,
-							settings,
-							created_at: now,
-							last_used_at: now,
-						};
-						app::create(&mut scope, &space).await?;
-						let states = service_states(&f.store, scope.access, &space).await?;
-						serde_json::to_value(ScratchView::new(space, states))?
-					}
-					Operation::List(node) => {
-						let mut views = Vec::new();
-						for space in app::list(&mut scope, &node, now).await? {
+pub(crate) fn execute<'e>(
+	f: &'e Federation,
+	actor: Actor,
+	op: Operation,
+) -> futures_util::future::BoxFuture<'e, Result<Value>> {
+	Box::pin(async move {
+		let Actor::Subject(identity) = actor else {
+			return Err(Error::Forbidden);
+		};
+		use crate::apps::execution::repositories::task_pods::inspection;
+		enum Response {
+			Ready(Value),
+			Limits(ScratchLimits),
+			Layers(Uuid, Vec<inspection::PreparedLayer>),
+			SystemChanges(inspection::SystemChangesPlan),
+		}
+		let mutation = !matches!(
+			&op,
+			Operation::Layers(_)
+				| Operation::SystemChanges(_, _)
+				| Operation::List(_)
+				| Operation::Read(_)
+				| Operation::Threads(_, _)
+				| Operation::Duties(_, _)
+				| Operation::Limits(_)
+		);
+		let response = crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async |outside| {
+				Access::scoped(outside, &f.store, &identity, async |access| {
+					let mut services = NativeScratchServices {
+						policy: &f.config.scratch_policy,
+					};
+					let mut scope = ScratchAdapter {
+						access,
+						services: &mut services,
+						person_override: None,
+					};
+					let now = Utc::now();
+					let value = match op {
+						Operation::Create(input) => {
+							let settings = if let Some(settings) = input.settings {
+								settings
+							} else {
+								let (ceilings, tenant_hosts) = scope.limits(&input.node).await?;
+								ScratchSettings::for_policy(&ceilings, &tenant_hosts)
+							};
+							let space = ScratchSpace {
+								is_default: false,
+								id: Uuid::new_v4(),
+								node: input.node,
+								name: input.name,
+								creator: identity.subject.clone(),
+								members: Default::default(),
+								state: ScratchState::Active,
+								revision: 0,
+								wipe_generation: 0,
+								wipe_completed_generation: 0,
+								settings,
+								created_at: now,
+								last_used_at: now,
+							};
+							app::create(&mut scope, &space).await?;
 							let states = service_states(&f.store, scope.access, &space).await?;
-							views.push(ScratchView::new(space, states));
+							serde_json::to_value(ScratchView::new(space, states))?
 						}
-						serde_json::to_value(views)?
-					}
-					Operation::Limits(node) => {
-						let person = scope.person().to_owned();
-						scope.require_node_use(&node, &person).await?;
-						let (mut ceilings, tenant_hosts) = scope.limits(&node).await?;
-						ceilings.all_hosts_allowed = ceilings.allows_all_hosts(&tenant_hosts);
-						return Ok(Response::Limits(ScratchLimits {
-							ceilings,
-							tenant_hosts,
-							cluster_free_bytes: None,
-						}));
-					}
-					Operation::Read(id) => {
-						let space = app::read(&mut scope, id, now).await?;
-						let states = service_states(&f.store, scope.access, &space).await?;
-						serde_json::to_value(ScratchView::new(space, states))?
-					}
-					Operation::Threads(id, query) => {
-						let space = app::read(&mut scope, id, now).await?;
-						let threads = if space.is_default {
-							ScratchThreads {
-								node_default: true,
-								cards: Vec::new(),
-								next_cursor: None,
-								total: 0,
-								running_tasks: Vec::new(),
+						Operation::List(node) => {
+							let mut views = Vec::new();
+							for space in app::list(&mut scope, &node, now).await? {
+								let states = service_states(&f.store, scope.access, &space).await?;
+								views.push(ScratchView::new(space, states));
 							}
-						} else {
-							let (cards, next_cursor) =
-								super::super::repositories::kanban::space_cards(
-									scope.access,
-									&space.node,
-									space.id,
-									query.before,
-								)
-								.await?;
-							// The total and the running Tasks serve the confirmations,
-							// which read them from the first page only; later pages skip
-							// the whole-space scans.
-							let first_page = query.before.is_none();
-							let total = if first_page {
-								super::super::repositories::kanban::space_card_total(
-									scope.access,
-									&space.node,
-									space.id,
-								)
-								.await?
+							serde_json::to_value(views)?
+						}
+						Operation::Limits(node) => {
+							let person = scope.person().to_owned();
+							scope.require_node_use(&node, &person).await?;
+							let (mut ceilings, tenant_hosts) = scope.limits(&node).await?;
+							ceilings.all_hosts_allowed = ceilings.allows_all_hosts(&tenant_hosts);
+							return Ok(Response::Limits(ScratchLimits {
+								ceilings,
+								tenant_hosts,
+								cluster_free_bytes: None,
+							}));
+						}
+						Operation::Read(id) => {
+							let space = app::read(&mut scope, id, now).await?;
+							let states = service_states(&f.store, scope.access, &space).await?;
+							serde_json::to_value(ScratchView::new(space, states))?
+						}
+						Operation::Threads(id, query) => {
+							let space = app::read(&mut scope, id, now).await?;
+							let threads = if space.is_default {
+								ScratchThreads {
+									node_default: true,
+									cards: Vec::new(),
+									next_cursor: None,
+									total: 0,
+									running_tasks: Vec::new(),
+								}
 							} else {
-								0
+								let (cards, next_cursor) =
+									super::super::repositories::kanban::space_cards(
+										scope.access,
+										&space.node,
+										space.id,
+										query.before,
+									)
+									.await?;
+								// The total and the running Tasks serve the confirmations,
+								// which read them from the first page only; later pages skip
+								// the whole-space scans.
+								let first_page = query.before.is_none();
+								let total = if first_page {
+									super::super::repositories::kanban::space_card_total(
+										scope.access,
+										&space.node,
+										space.id,
+									)
+									.await?
+								} else {
+									0
+								};
+								let running_tasks = if first_page {
+									running_tasks_in_named(scope.access, &space).await?
+								} else {
+									Vec::new()
+								};
+								let duties: Vec<Uuid> =
+									cards.iter().filter_map(|(_, duty)| *duty).collect();
+								// Several Cards of one Duty share its title.
+								let titles = duty_titles(scope.access, &duties).await?;
+								ScratchThreads {
+									node_default: false,
+									cards: cards
+										.into_iter()
+										.map(|(card, duty)| ScratchThreadCard {
+											card,
+											duty: duty.and_then(|id| {
+												titles.get(&id).map(|title| ScratchCardDuty {
+													id,
+													title: title.clone(),
+												})
+											}),
+										})
+										.collect(),
+									next_cursor,
+									total,
+									running_tasks,
+								}
 							};
-							let running_tasks = if first_page {
-								running_tasks_in_named(scope.access, &space).await?
-							} else {
+							serde_json::to_value(threads)?
+						}
+						Operation::Duties(id, query) => {
+							let space = app::read(&mut scope, id, now).await?;
+							let duties = if space.is_default {
 								Vec::new()
+							} else {
+								super::duties::of_scratch_space(scope.access, f, id, now).await?
 							};
-							let duties: Vec<Uuid> =
-								cards.iter().filter_map(|(_, duty)| *duty).collect();
-							// Several Cards of one Duty share its title.
-							let titles = duty_titles(scope.access, &duties).await?;
-							ScratchThreads {
-								node_default: false,
-								cards: cards
-									.into_iter()
-									.map(|(card, duty)| ScratchThreadCard {
-										card,
-										duty: duty.and_then(|id| {
-											titles.get(&id).map(|title| ScratchCardDuty {
-												id,
-												title: title.clone(),
-											})
-										}),
-									})
-									.collect(),
+							let total = i64::try_from(duties.len()).unwrap_or(i64::MAX);
+							let start = match query.after {
+								Some(after) => duties
+									.iter()
+									.position(|duty| duty.id == after)
+									.map_or(duties.len(), |index| index + 1),
+								None => 0,
+							};
+							let page: Vec<ScratchCardDuty> = duties
+								.into_iter()
+								.skip(start)
+								.take(DUTY_PAGE + 1)
+								.map(|duty| ScratchCardDuty {
+									id: duty.id,
+									title: duty.definition.title,
+								})
+								.collect();
+							let (page, next_cursor) = if page.len() > DUTY_PAGE {
+								let page: Vec<_> = page.into_iter().take(DUTY_PAGE).collect();
+								let last = page.last().map(|duty| duty.id);
+								(page, last)
+							} else {
+								(page, None)
+							};
+							serde_json::to_value(ScratchDuties {
+								duties: page,
 								next_cursor,
 								total,
-								running_tasks,
-							}
-						};
-						serde_json::to_value(threads)?
-					}
-					Operation::Duties(id, query) => {
-						let space = app::read(&mut scope, id, now).await?;
-						let duties = if space.is_default {
-							Vec::new()
-						} else {
-							super::duties::of_scratch_space(scope.access, f, id, now).await?
-						};
-						let total = i64::try_from(duties.len()).unwrap_or(i64::MAX);
-						let start = match query.after {
-							Some(after) => duties
-								.iter()
-								.position(|duty| duty.id == after)
-								.map_or(duties.len(), |index| index + 1),
-							None => 0,
-						};
-						let page: Vec<ScratchCardDuty> = duties
-							.into_iter()
-							.skip(start)
-							.take(DUTY_PAGE + 1)
-							.map(|duty| ScratchCardDuty {
-								id: duty.id,
-								title: duty.definition.title,
-							})
-							.collect();
-						let (page, next_cursor) = if page.len() > DUTY_PAGE {
-							let page: Vec<_> = page.into_iter().take(DUTY_PAGE).collect();
-							let last = page.last().map(|duty| duty.id);
-							(page, last)
-						} else {
-							(page, None)
-						};
-						serde_json::to_value(ScratchDuties {
-							duties: page,
-							next_cursor,
-							total,
-						})?
-					}
-					Operation::Settings(id, value) => {
-						app::update_settings(&mut scope, id, now, value.revision, value.settings)
+							})?
+						}
+						Operation::Settings(id, value) => {
+							app::update_settings(
+								&mut scope,
+								id,
+								now,
+								value.revision,
+								value.settings,
+							)
 							.await?;
-						json!({"sent":true})
-					}
-					Operation::AddMember(id, subject) => {
-						app::add_member(&mut scope, id, now, &subject).await?;
-						json!({"sent":true})
-					}
-					Operation::RemoveMember(id, subject) => {
-						app::remove_member(&mut scope, id, now, &subject).await?;
-						json!({"sent":true})
-					}
-					Operation::Clear(id, input) => {
-						let space = app::require_clear(&mut scope, id).await?;
-						let running_tasks = if space.is_default {
-							running_tasks_in_default(scope.access, &space).await?
-						} else {
-							running_tasks_in_named(scope.access, &space).await?
-						};
-						let sent = if let Some(confirmed) = input.confirmed_tasks {
-							if confirmed != running_tasks {
+							json!({"sent":true})
+						}
+						Operation::AddMember(id, subject) => {
+							app::add_member(&mut scope, id, now, &subject).await?;
+							json!({"sent":true})
+						}
+						Operation::RemoveMember(id, subject) => {
+							app::remove_member(&mut scope, id, now, &subject).await?;
+							json!({"sent":true})
+						}
+						Operation::Clear(id, input) => {
+							let space = app::require_clear(&mut scope, id).await?;
+							let running_tasks = if space.is_default {
+								running_tasks_in_default(scope.access, &space).await?
+							} else {
+								running_tasks_in_named(scope.access, &space).await?
+							};
+							let sent = if let Some(confirmed) = input.confirmed_tasks {
+								if confirmed != running_tasks {
+									return Err(Error::Conflict(
+										"The running Tasks changed; confirm again".into(),
+									));
+								}
+								app::clear(&mut scope, id, now).await?;
+								true
+							} else {
+								false
+							};
+							serde_json::to_value(ScratchClearResult {
+								sent,
+								running_tasks,
+							})?
+						}
+						Operation::Layers(id) => {
+							let space = app::read(&mut scope, id, now).await?;
+							let administrator = administers(&mut scope, &space).await;
+							let layers =
+								inspection::prepare_list(scope.access, id, administrator).await?;
+							return Ok(Response::Layers(id, layers));
+						}
+						Operation::SystemChanges(id, task) => {
+							app::read(&mut scope, id, now).await?;
+							let plan = inspection::prepare_system_changes(
+								scope.access.tx.native_mut(),
+								id,
+								task,
+							)
+							.await?;
+							return Ok(Response::SystemChanges(plan));
+						}
+						Operation::ClearLayer(id, task) => {
+							app::read(&mut scope, id, now).await?;
+							crate::apps::execution::repositories::task_pods::inspection::clear(
+								scope.access,
+								id,
+								task,
+							)
+							.await?;
+							json!({"sent":true})
+						}
+						Operation::DiscardLayer(id, layer) => {
+							let space = app::read(&mut scope, id, now).await?;
+							let administrator = administers(&mut scope, &space).await;
+							crate::apps::execution::repositories::task_pods::unsaved::discard(
+								scope.access,
+								id,
+								layer,
+								administrator,
+							)
+							.await?;
+							json!({"sent":true})
+						}
+						Operation::SaveLayerAgain(id, layer) => {
+							let space = app::read(&mut scope, id, now).await?;
+							let administrator = administers(&mut scope, &space).await;
+							crate::apps::execution::repositories::task_pods::unsaved::save_again(
+								scope.access,
+								id,
+								layer,
+								administrator,
+							)
+							.await?;
+							json!({"sent":true})
+						}
+						Operation::ClearThread(thread) => {
+							super::super::repositories::scratch::request_thread_wipe(
+								scope.access,
+								thread,
+							)
+							.await?;
+							json!({"sent":true})
+						}
+						Operation::Delete(id, input) => {
+							// Deleting stops every Thread in the space, so the person names
+							// the running Tasks they can see, as clearing it does (#724).
+							let space = app::read(&mut scope, id, now).await?;
+							// Only the creator may delete; tell anyone else so before
+							// asking them to confirm Tasks. `app::delete` checks again
+							// under the row lock.
+							if space.is_default || space.creator != scope.person() {
+								return Err(Error::Forbidden);
+							}
+							let running = running_tasks_in_named(scope.access, &space).await?;
+							let confirmed = input
+								.confirmed_tasks
+								.as_deref()
+								.unwrap_or_default()
+								.split(',')
+								.map(str::trim)
+								.filter(|task| !task.is_empty())
+								.map(|task| {
+									Uuid::parse_str(task).map_err(|_| {
+										Error::Invalid("confirmed_tasks: not a Task id".into())
+									})
+								})
+								.collect::<Result<Vec<_>>>()?;
+							if confirmed != running {
 								return Err(Error::Conflict(
-									"The running Tasks changed; confirm again".into(),
+									"Tasks are running in this Scratch Space; confirm them again"
+										.into(),
 								));
 							}
-							app::clear(&mut scope, id, now).await?;
-							true
-						} else {
-							false
-						};
-						serde_json::to_value(ScratchClearResult {
-							sent,
-							running_tasks,
-						})?
-					}
-					Operation::Layers(id) => {
-						let space = app::read(&mut scope, id, now).await?;
-						let administrator = administers(&mut scope, &space).await;
-						let layers =
-							inspection::prepare_list(scope.access, id, administrator).await?;
-						return Ok(Response::Layers(id, layers));
-					}
-					Operation::SystemChanges(id, task) => {
-						app::read(&mut scope, id, now).await?;
-						let plan = inspection::prepare_system_changes(
-							scope.access.tx.native_mut(),
-							id,
-							task,
-						)
-						.await?;
-						return Ok(Response::SystemChanges(plan));
-					}
-					Operation::ClearLayer(id, task) => {
-						app::read(&mut scope, id, now).await?;
-						crate::apps::execution::repositories::task_pods::inspection::clear(
-							scope.access,
-							id,
-							task,
-						)
-						.await?;
-						json!({"sent":true})
-					}
-					Operation::DiscardLayer(id, layer) => {
-						let space = app::read(&mut scope, id, now).await?;
-						let administrator = administers(&mut scope, &space).await;
-						crate::apps::execution::repositories::task_pods::unsaved::discard(
-							scope.access,
-							id,
-							layer,
-							administrator,
-						)
-						.await?;
-						json!({"sent":true})
-					}
-					Operation::SaveLayerAgain(id, layer) => {
-						let space = app::read(&mut scope, id, now).await?;
-						let administrator = administers(&mut scope, &space).await;
-						crate::apps::execution::repositories::task_pods::unsaved::save_again(
-							scope.access,
-							id,
-							layer,
-							administrator,
-						)
-						.await?;
-						json!({"sent":true})
-					}
-					Operation::ClearThread(thread) => {
-						super::super::repositories::scratch::request_thread_wipe(
-							scope.access,
-							thread,
-						)
-						.await?;
-						json!({"sent":true})
-					}
-					Operation::Delete(id, input) => {
-						// Deleting stops every Thread in the space, so the person names
-						// the running Tasks they can see, as clearing it does (#724).
-						let space = app::read(&mut scope, id, now).await?;
-						// Only the creator may delete; tell anyone else so before
-						// asking them to confirm Tasks. `app::delete` checks again
-						// under the row lock.
-						if space.is_default || space.creator != scope.person() {
-							return Err(Error::Forbidden);
+							app::delete(&mut scope, id, now).await?;
+							json!({"sent":true})
 						}
-						let running = running_tasks_in_named(scope.access, &space).await?;
-						let confirmed = input
-							.confirmed_tasks
-							.as_deref()
-							.unwrap_or_default()
-							.split(',')
-							.map(str::trim)
-							.filter(|task| !task.is_empty())
-							.map(|task| {
-								Uuid::parse_str(task).map_err(|_| {
-									Error::Invalid("confirmed_tasks: not a Task id".into())
-								})
-							})
-							.collect::<Result<Vec<_>>>()?;
-						if confirmed != running {
-							return Err(Error::Conflict(
-								"Tasks are running in this Scratch Space; confirm them again"
-									.into(),
-							));
-						}
-						app::delete(&mut scope, id, now).await?;
-						json!({"sent":true})
-					}
-				};
-				Ok(Response::Ready(value))
-			})
-			.await
-		},
-	))
-	.await?;
-	if mutation {
-		f.notify.notify_waiters();
-	}
-	match response {
-		Response::Ready(value) => Ok(value),
-		Response::Limits(mut limits) => {
-			limits.cluster_free_bytes = crate::database::provider_io::run_owner(
-				crate::database::provider_io::run_root(async |outside| {
-					crate::apps::execution::repositories::task_pods::cluster::largest_free_bytes(
+					};
+					Ok(Response::Ready(value))
+				})
+				.await
+			}),
+		)
+		.await?;
+		if mutation {
+			f.notify.notify_waiters();
+		}
+		match response {
+			Response::Ready(value) => Ok(value),
+			Response::Limits(mut limits) => {
+				limits.cluster_free_bytes = crate::database::provider_io::run_owner(
+					crate::database::provider_io::run_root(async |outside| {
+						crate::apps::execution::repositories::task_pods::cluster::largest_free_bytes(
 						outside, &f.store,
 					)
 					.await
-				}),
-			)
-			.await;
-			Ok(serde_json::to_value(limits)?)
+					}),
+				)
+				.await;
+				Ok(serde_json::to_value(limits)?)
+			}
+			Response::Layers(id, layers) => Ok(serde_json::to_value(
+				inspection::finish_list(&f.store, id, layers).await?,
+			)?),
+			Response::SystemChanges(plan) => Ok(serde_json::to_value(
+				inspection::finish_system_changes(&f.store, plan).await?,
+			)?),
 		}
-		Response::Layers(id, layers) => Ok(serde_json::to_value(
-			inspection::finish_list(&f.store, id, layers).await?,
-		)?),
-		Response::SystemChanges(plan) => Ok(serde_json::to_value(
-			inspection::finish_system_changes(&f.store, plan).await?,
-		)?),
-	}
+	})
 }
 
 /// Check membership on both sides of the Runner read, closing each transaction before network I/O.

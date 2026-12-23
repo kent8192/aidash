@@ -197,50 +197,56 @@ pub(crate) async fn add_trigger(
 
 /// Runs one person's trigger operation. Only the Requester adds or removes a
 /// Duty's triggers; whoever sees the Duty sees them and its events.
-pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Result<Value> {
-	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden);
-	};
-	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-		async |outside| {
-			let mut staged = None;
-			let mut redeliver: Option<(Uuid, DutyEvent)> = None;
-			let tenant = identity.tenant.clone();
-			let committed = Access::scoped(outside, &f.store, &identity, async |access| {
-				let now = Utc::now();
-				let subject = access.identity.subject.clone();
-				let mut scope = Adapter {
-					access,
-					store: &f.store,
-					scratch_policy: &f.config.scratch_policy,
-					now,
-				};
-				match op {
-					Operation::Create(id, mut input) => {
-						input.normalize();
-						input.validate()?;
-						let setup = if matches!(input.kind, TriggerKind::Webhook) {
-							crate::authorization::execution::conductor::plan::DutySetup::lock(
-								scope.access,
-								id,
-							)
-							.await?
-						} else {
-							None
-						};
-						let duty = app::editable(&mut scope, id).await?;
-						let trigger = add_trigger(&mut scope, &duty, input).await?;
-						if let Some(setup) = setup {
-							setup.register(scope.access, duty.id, trigger.id).await?;
-						}
-						let node = duty_node(f, &mut *scope.access.tx, &tenant, &duty).await?;
-						// The secret would stay in the Run's history, so the
-						// person issues it on the Duty's screen instead (#1675).
-						let by_configurator =
-							crate::apps::identity::services::configurator::current(&identity)
-								.is_some();
-						let secret =
-							if matches!(trigger.kind, TriggerKind::Webhook) && !by_configurator {
+pub(crate) fn execute<'e>(
+	f: &'e Federation,
+	actor: Actor,
+	op: Operation,
+) -> futures_util::future::BoxFuture<'e, Result<Value>> {
+	Box::pin(async move {
+		let Actor::Subject(identity) = actor else {
+			return Err(Error::Forbidden);
+		};
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				let mut staged = None;
+				let mut redeliver: Option<(Uuid, DutyEvent)> = None;
+				let tenant = identity.tenant.clone();
+				let committed = Access::scoped(outside, &f.store, &identity, async |access| {
+					let now = Utc::now();
+					let subject = access.identity.subject.clone();
+					let mut scope = Adapter {
+						access,
+						store: &f.store,
+						scratch_policy: &f.config.scratch_policy,
+						now,
+					};
+					match op {
+						Operation::Create(id, mut input) => {
+							input.normalize();
+							input.validate()?;
+							let setup = if matches!(input.kind, TriggerKind::Webhook) {
+								crate::authorization::execution::conductor::plan::DutySetup::lock(
+									scope.access,
+									id,
+								)
+								.await?
+							} else {
+								None
+							};
+							let duty = app::editable(&mut scope, id).await?;
+							let trigger = add_trigger(&mut scope, &duty, input).await?;
+							if let Some(setup) = setup {
+								setup.register(scope.access, duty.id, trigger.id).await?;
+							}
+							let node = duty_node(f, &mut *scope.access.tx, &tenant, &duty).await?;
+							// The secret would stay in the Run's history, so the
+							// person issues it on the Duty's screen instead (#1675).
+							let by_configurator =
+								crate::apps::identity::services::configurator::current(&identity)
+									.is_some();
+							let secret = if matches!(trigger.kind, TriggerKind::Webhook)
+								&& !by_configurator
+							{
 								Some(
 									replace_secret(
 										f,
@@ -255,249 +261,258 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 							} else {
 								None
 							};
-						let issued = secret.is_some();
-						Ok(serde_json::to_value(view(
-							f, trigger, secret, issued, &node,
-						))?)
-					}
-					Operation::List(id) => {
-						let detail = app::detail(&mut scope, id).await?;
-						let triggers =
-							repository::triggers(&mut *scope.access.tx, &tenant, detail.duty.id)
-								.await?;
-						let issued =
-							repository::issued_webhooks(&mut *scope.access.tx, &tenant, &triggers)
-								.await?;
-						let node =
-							duty_node(f, &mut *scope.access.tx, &tenant, &detail.duty).await?;
-						Ok(serde_json::to_value(
-							triggers
-								.into_iter()
-								.map(|trigger| {
-									let issued = issued.contains(&trigger.id);
-									view(f, trigger, None, issued, &node)
-								})
-								.collect::<Vec<_>>(),
-						)?)
-					}
-					Operation::ReplaceSecret(id, trigger) => {
-						let duty = app::editable(&mut scope, id).await?;
-						let (trigger, previous) = repository::lock_webhook(
-							&mut *scope.access.tx,
-							&tenant,
-							duty.id,
-							trigger,
-						)
-						.await?
-						.ok_or_else(|| Error::NotFound("webhook not found".into()))?;
-						let node = duty_node(f, &mut *scope.access.tx, &tenant, &duty).await?;
-						let secret = replace_secret(
-							f,
-							&mut *scope.access.tx,
-							&tenant,
-							trigger.id,
-							previous,
-							&mut staged,
-						)
-						.await?;
-						Ok(serde_json::to_value(view(
-							f,
-							trigger,
-							Some(secret),
-							true,
-							&node,
-						))?)
-					}
-					Operation::Delete(id, trigger) => {
-						let duty = app::editable(&mut scope, id).await?;
-						repository::delete_trigger(
-							&mut *scope.access.tx,
-							&tenant,
-							duty.id,
-							trigger,
-						)
-						.await?;
-						Ok(json!({"deleted": trigger}))
-					}
-					Operation::Events(id, before_seq) => {
-						let detail = app::detail(&mut scope, id).await?;
-						let mut events = repository::events(
-							&mut *scope.access.tx,
-							&tenant,
-							detail.duty.id,
-							before_seq,
-							EVENT_HISTORY,
-						)
-						.await?;
-						for event in &mut events {
-							if !event.payload_visible {
-								event.payload = Value::Null;
+							let issued = secret.is_some();
+							Ok(serde_json::to_value(view(
+								f, trigger, secret, issued, &node,
+							))?)
+						}
+						Operation::List(id) => {
+							let detail = app::detail(&mut scope, id).await?;
+							let triggers = repository::triggers(
+								&mut *scope.access.tx,
+								&tenant,
+								detail.duty.id,
+							)
+							.await?;
+							let issued = repository::issued_webhooks(
+								&mut *scope.access.tx,
+								&tenant,
+								&triggers,
+							)
+							.await?;
+							let node =
+								duty_node(f, &mut *scope.access.tx, &tenant, &detail.duty).await?;
+							Ok(serde_json::to_value(
+								triggers
+									.into_iter()
+									.map(|trigger| {
+										let issued = issued.contains(&trigger.id);
+										view(f, trigger, None, issued, &node)
+									})
+									.collect::<Vec<_>>(),
+							)?)
+						}
+						Operation::ReplaceSecret(id, trigger) => {
+							let duty = app::editable(&mut scope, id).await?;
+							let (trigger, previous) = repository::lock_webhook(
+								&mut *scope.access.tx,
+								&tenant,
+								duty.id,
+								trigger,
+							)
+							.await?
+							.ok_or_else(|| Error::NotFound("webhook not found".into()))?;
+							let node = duty_node(f, &mut *scope.access.tx, &tenant, &duty).await?;
+							let secret = replace_secret(
+								f,
+								&mut *scope.access.tx,
+								&tenant,
+								trigger.id,
+								previous,
+								&mut staged,
+							)
+							.await?;
+							Ok(serde_json::to_value(view(
+								f,
+								trigger,
+								Some(secret),
+								true,
+								&node,
+							))?)
+						}
+						Operation::Delete(id, trigger) => {
+							let duty = app::editable(&mut scope, id).await?;
+							repository::delete_trigger(
+								&mut *scope.access.tx,
+								&tenant,
+								duty.id,
+								trigger,
+							)
+							.await?;
+							Ok(json!({"deleted": trigger}))
+						}
+						Operation::Events(id, before_seq) => {
+							let detail = app::detail(&mut scope, id).await?;
+							let mut events = repository::events(
+								&mut *scope.access.tx,
+								&tenant,
+								detail.duty.id,
+								before_seq,
+								EVENT_HISTORY,
+							)
+							.await?;
+							for event in &mut events {
+								if !event.payload_visible {
+									event.payload = Value::Null;
+								}
 							}
+							Ok(serde_json::to_value(events)?)
 						}
-						Ok(serde_json::to_value(events)?)
-					}
-					Operation::Redeliver(id, event_row_id) => {
-						let detail = app::detail(&mut scope, id).await?;
-						if detail.duty.requester != subject && !detail.may_administer {
-							return Err(Error::Forbidden);
-						}
-						let Some(_) = duty_repository::load(
-							&mut *scope.access.tx,
-							&tenant,
-							detail.duty.id,
-							true,
-						)
-						.await?
-						else {
-							return Err(Error::NotFound("duty not found".into()));
-						};
-						let Some(source_event) = repository::lock_duty_event(
-							&mut *scope.access.tx,
-							&tenant,
-							detail.duty.id,
-							event_row_id,
-						)
-						.await?
-						else {
-							return Err(Error::NotFound("event not found".into()));
-						};
-						if matches!(
-							source_event.outcome,
-							EventOutcome::Pending | EventOutcome::Routing
-						) {
-							return Err(Error::Invalid(
-								"a pending or routing event cannot be redelivered".into(),
-							));
-						}
-						if source_event.chain_depth > events::MAX_CHAIN_DEPTH {
-							return Err(Error::Invalid(
-								"an event exceeding maximum chain depth cannot be redelivered"
-									.into(),
-							));
-						}
-						if source_event.outcome == EventOutcome::Skipped
-							&& source_event.payload.is_null()
-							&& source_event
-								.reason
-								.as_deref()
-								.is_some_and(|reason| reason.starts_with("STORAGE_QUOTA"))
-						{
-							return Err(Error::Invalid(
+						Operation::Redeliver(id, event_row_id) => {
+							let detail = app::detail(&mut scope, id).await?;
+							if detail.duty.requester != subject && !detail.may_administer {
+								return Err(Error::Forbidden);
+							}
+							let Some(_) = duty_repository::load(
+								&mut *scope.access.tx,
+								&tenant,
+								detail.duty.id,
+								true,
+							)
+							.await?
+							else {
+								return Err(Error::NotFound("duty not found".into()));
+							};
+							let Some(source_event) = repository::lock_duty_event(
+								&mut *scope.access.tx,
+								&tenant,
+								detail.duty.id,
+								event_row_id,
+							)
+							.await?
+							else {
+								return Err(Error::NotFound("event not found".into()));
+							};
+							if matches!(
+								source_event.outcome,
+								EventOutcome::Pending | EventOutcome::Routing
+							) {
+								return Err(Error::Invalid(
+									"a pending or routing event cannot be redelivered".into(),
+								));
+							}
+							if source_event.chain_depth > events::MAX_CHAIN_DEPTH {
+								return Err(Error::Invalid(
+									"an event exceeding maximum chain depth cannot be redelivered"
+										.into(),
+								));
+							}
+							if source_event.outcome == EventOutcome::Skipped
+								&& source_event.payload.is_null()
+								&& source_event
+									.reason
+									.as_deref()
+									.is_some_and(|reason| reason.starts_with("STORAGE_QUOTA"))
+							{
+								return Err(Error::Invalid(
 						"a quota-skipped event whose payload was discarded cannot be redelivered"
 							.into(),
 					));
+							}
+							let new_id = Uuid::now_v7();
+							let mut replay = DutyEvent {
+								id: new_id,
+								duty_id: detail.duty.id,
+								trigger_id: source_event.trigger_id,
+								seq: 0,
+								source: source_event.source,
+								topic: source_event.topic,
+								event_key: source_event.event_key,
+								event_id: source_event.event_id,
+								cause_task_id: source_event.cause_task_id,
+								cause_duty_id: source_event.cause_duty_id,
+								chain_depth: source_event.chain_depth,
+								redelivered_from: Some(source_event.id),
+								attempts: 0,
+								next_retry_at: None,
+								received_at: now,
+								payload: source_event.payload,
+								payload_visible: !matches!(
+									source_event.source,
+									EventSource::Topic
+										| EventSource::Delayed | EventSource::DataChange
+								),
+								outcome: EventOutcome::Pending,
+								reason: None,
+								task_id: None,
+								router: None,
+							};
+							let seq = repository::insert_event(
+								&mut *scope.access.tx,
+								&tenant,
+								detail.duty.thread_id,
+								&replay,
+								None,
+								repository::StorageCheck::Refuse,
+							)
+							.await?;
+							replay.seq = seq;
+							redeliver = Some((detail.duty.id, replay));
+							Ok(Value::Null)
 						}
-						let new_id = Uuid::now_v7();
-						let mut replay = DutyEvent {
-							id: new_id,
-							duty_id: detail.duty.id,
-							trigger_id: source_event.trigger_id,
-							seq: 0,
-							source: source_event.source,
-							topic: source_event.topic,
-							event_key: source_event.event_key,
-							event_id: source_event.event_id,
-							cause_task_id: source_event.cause_task_id,
-							cause_duty_id: source_event.cause_duty_id,
-							chain_depth: source_event.chain_depth,
-							redelivered_from: Some(source_event.id),
-							attempts: 0,
-							next_retry_at: None,
-							received_at: now,
-							payload: source_event.payload,
-							payload_visible: !matches!(
-								source_event.source,
-								EventSource::Topic | EventSource::Delayed | EventSource::DataChange
-							),
-							outcome: EventOutcome::Pending,
-							reason: None,
-							task_id: None,
-							router: None,
-						};
-						let seq = repository::insert_event(
-							&mut *scope.access.tx,
-							&tenant,
-							detail.duty.thread_id,
-							&replay,
-							None,
-							repository::StorageCheck::Refuse,
-						)
-						.await?;
-						replay.seq = seq;
-						redeliver = Some((detail.duty.id, replay));
-						Ok(Value::Null)
 					}
-				}
-			})
-			.await;
-			if let (
-				Some(StagedSecret {
-					trigger,
-					version,
-					previous,
-				}),
-				Some(store),
-			) = (staged, &f.store.managed_webhook_secrets)
-			{
-				let cleanup = if committed.is_ok() {
-					store
-						.retire_older(&tenant, trigger, &version, previous.as_deref())
-						.await
-				} else if outside.is_usable() {
-					let scope = aidash_application::tenancy::TenancyScope::tenant(&tenant)?;
-					let published = f
-						.store
-						.pool
-						.scoped_with(outside, &scope, async |tx| {
-							repository::webhook_version(tx.as_mut(), &tenant, trigger).await
-						})
-						.await;
-					match published {
-						// Refused with its trigger: nothing will name this secret.
-						Ok(None) => store.delete(&tenant, trigger).await,
-						Ok(Some(published)) if published.as_ref() != Some(&version) => {
-							store.destroy(&tenant, trigger, &version).await
-						}
-						Ok(Some(_)) => Ok(()),
-						Err(error) => Err(error.into()),
-					}
-				} else {
-					// The change may have committed, so the version may be in use.
-					// The next replacement disables it if it is not.
-					Ok(())
-				};
-				if cleanup.is_err() {
-					tracing::warn!(%tenant, %trigger, "an unused Duty webhook signing version remains");
-				}
-			}
-			let value = committed?;
-			if let Some((duty_id, mut replay)) = redeliver {
-				if let Err(error) = process_duty(outside, f, &tenant, duty_id, Utc::now()).await {
-					tracing::warn!(
-						%error,
-						duty = %duty_id,
-						event = %replay.id,
-						"redelivered Duty event processing deferred; staying pending",
-					);
-					if !outside.is_usable() {
-						return Err(error);
-					}
-				}
-				f.notify.notify_waiters();
-				if let Some(updated) =
-					repository::event_by_id(outside, &f.store.pool, &tenant, replay.id).await?
+				})
+				.await;
+				if let (
+					Some(StagedSecret {
+						trigger,
+						version,
+						previous,
+					}),
+					Some(store),
+				) = (staged, &f.store.managed_webhook_secrets)
 				{
-					replay = updated;
+					let cleanup = if committed.is_ok() {
+						store
+							.retire_older(&tenant, trigger, &version, previous.as_deref())
+							.await
+					} else if outside.is_usable() {
+						let scope = aidash_application::tenancy::TenancyScope::tenant(&tenant)?;
+						let published = f
+							.store
+							.pool
+							.scoped_with(outside, &scope, async |tx| {
+								repository::webhook_version(tx.as_mut(), &tenant, trigger).await
+							})
+							.await;
+						match published {
+							// Refused with its trigger: nothing will name this secret.
+							Ok(None) => store.delete(&tenant, trigger).await,
+							Ok(Some(published)) if published.as_ref() != Some(&version) => {
+								store.destroy(&tenant, trigger, &version).await
+							}
+							Ok(Some(_)) => Ok(()),
+							Err(error) => Err(error.into()),
+						}
+					} else {
+						// The change may have committed, so the version may be in use.
+						// The next replacement disables it if it is not.
+						Ok(())
+					};
+					if cleanup.is_err() {
+						tracing::warn!(%tenant, %trigger, "an unused Duty webhook signing version remains");
+					}
 				}
-				if !replay.payload_visible {
-					replay.payload = Value::Null;
+				let value = committed?;
+				if let Some((duty_id, mut replay)) = redeliver {
+					if let Err(error) = process_duty(outside, f, &tenant, duty_id, Utc::now()).await
+					{
+						tracing::warn!(
+							%error,
+							duty = %duty_id,
+							event = %replay.id,
+							"redelivered Duty event processing deferred; staying pending",
+						);
+						if !outside.is_usable() {
+							return Err(error);
+						}
+					}
+					f.notify.notify_waiters();
+					if let Some(updated) =
+						repository::event_by_id(outside, &f.store.pool, &tenant, replay.id).await?
+					{
+						replay = updated;
+					}
+					if !replay.payload_visible {
+						replay.payload = Value::Null;
+					}
+					return Ok(serde_json::to_value(replay)?);
 				}
-				return Ok(serde_json::to_value(replay)?);
-			}
-			Ok(value)
-		},
-	))
-	.await
+				Ok(value)
+			},
+		))
+		.await
+	})
 }
 
 /// The longest delivery id a sender may name; a longer one is not kept.
