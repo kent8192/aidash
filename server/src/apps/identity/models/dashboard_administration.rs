@@ -160,7 +160,9 @@ impl DashboardRegistrationRequest {
 			.await?
 			.ok_or(Error::Unauthorized)?;
 		if account.disabled_at.is_some() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		let now = database_time(tx).await?;
 		if Self::objects()
@@ -466,7 +468,7 @@ impl DashboardRegistrationRequest {
 					.to_owned(),
 			)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or_else(|| Error::Internal("the registration's identity row is missing".into()))?;
 		let mut registration = crate::database::lock_order::queries::query_optional_model::<Self>(
 			tx,
 			crate::database::lock_order::LockResource::DashboardRegistrationRequests,
@@ -484,7 +486,9 @@ impl DashboardRegistrationRequest {
 		let now = database_time(tx).await?;
 		dashboard_rules::require_pending(&registration.status, registration.expires_at, now)?;
 		if identity.disabled_at.is_some() {
-			return Err(Error::Forbidden);
+			return Err(Error::Conflict(
+				"the identity of this registration is disabled".into(),
+			));
 		}
 		if registration
 			.tenant
@@ -1364,7 +1368,9 @@ impl DashboardMapping {
 					.filter(|mapping| mapping.tenant == administrator.tenant())
 					.ok_or_else(|| Error::NotFound("mapping".into()))?;
 				if target.identity_id() == administrator.identity_id {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::ActorNotAllowed,
+					));
 				}
 				administrator
 					.require(
@@ -1573,7 +1579,9 @@ impl DashboardDeploymentAdministratorGrant {
 			.await?
 			.ok_or_else(|| Error::NotFound("identity".into()))?;
 		if enabled && identity.disabled_at.is_some() {
-			return Err(Error::Forbidden);
+			return Err(Error::Conflict(
+				"the identity of this mapping is disabled".into(),
+			));
 		}
 		let existing = Self::objects()
 			.filter(Self::field_identity_id().eq(identity.id))

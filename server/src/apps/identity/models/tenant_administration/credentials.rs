@@ -168,7 +168,9 @@ impl TenantAdministrator {
 			json!({"kind": kind}),
 		)?;
 		if aidash_domain::identity::tenant_administration::is_builtin_agent_subject(subject) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		if !matches!(kind, Some(SubjectKind::Service | SubjectKind::Agent)) {
 			return Err(Error::Invalid(
@@ -344,7 +346,9 @@ impl TenantAdministrator {
 					json!({}),
 				)
 				.await?;
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				));
 			}
 			let waiting = crate::database::authority_change::raise(tx, self.tenant()).await?;
 			let held = async {
@@ -385,7 +389,9 @@ impl TenantAdministrator {
 					.await;
 					let row = waiting.settle(&mut *local, held).await?;
 					if row.mapping_id.is_some() || !routes.on_node(&snapshot, &row.subject, node)? {
-						return Err(Error::Forbidden);
+						return Err(Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::NotVisible,
+						));
 					}
 					super::super::AuthorizationDecision::append(
 						tx,

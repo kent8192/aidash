@@ -266,7 +266,9 @@ impl AuthorizationCredential {
 			|| parent_row.issued_by == "dashboard-oidc"
 			|| parent_row.subject != subject
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		let now = super::dashboard_administration::database_time(tx).await?;
 		if parent_row.revoked_at.is_some() || parent_row.expires_at <= now {
@@ -358,7 +360,9 @@ impl AuthorizationCredential {
 		mapping: Option<Uuid>,
 	) -> Result<Credential> {
 		if aidash_domain::identity::tenant_administration::is_builtin_agent_subject(subject) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		authority_control(tx).await?;
 		let (sql, values) = Query::select()
@@ -610,7 +614,9 @@ impl AuthorizationCredential {
 		};
 		if !crate::database::lock_order::gateway_found_late(tx, mapping_lock).await? {
 			return if issued_through.is_some() {
-				Err(Error::Forbidden)
+				Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::AuthorityChanged,
+				))
 			} else {
 				Ok(())
 			};
@@ -634,13 +640,19 @@ impl AuthorizationCredential {
 			}
 			let mapping_tenant: String = mapping.get("tenant").map_err(FrameworkError::from)?;
 			if mapping_tenant != tenant {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				));
 			}
 			let identity: Uuid = mapping.get("identity_id").map_err(FrameworkError::from)?;
 			let identity = if preview_identity == Some(identity) {
-				locked_identity.ok_or(Error::Forbidden)?
+				locked_identity.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::AuthorityChanged,
+				))?
 			} else {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::AuthorityChanged,
+				));
 			};
 			let identity = QueryRow::from_backend_row(identity).data;
 			let disabled: Option<DateTime<Utc>> =
