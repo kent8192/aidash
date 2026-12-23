@@ -120,30 +120,44 @@ async fn prepare_media(
 	selections: &[ModelMedia],
 	backend: Backend,
 ) -> Result<(ModelRequest, media_history::Replay)> {
-	let mut batch = resolve_model_input_media(
-		&backend,
-		Some(&backend),
-		selections,
-		&[],
-		model.context_window,
-		model,
-	)
-	.await?;
-	let mut request = ModelRequest {
-		context: ModelContext::Native(native_context(context, &Value::Null)),
-		..Default::default()
-	};
-	let pending = media_history::bind_new(context, selections, &mut batch, &mut request);
-	let replay = media_history::replay(
-		context,
-		Some(&backend),
-		model,
-		&pending,
-		model.context_window,
-		&mut request,
-	)
-	.await?;
-	Ok((request, replay))
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			let mut batch = resolve_model_input_media(
+				outside,
+				&backend,
+				Some(&backend),
+				selections,
+				&[],
+				model,
+			)
+			.await?;
+			let mut request = ModelRequest {
+				context: ModelContext::Native(native_context(context, &Value::Null)),
+				input_format: aidash_domain::provider::InputFormat::for_model(model),
+				..Default::default()
+			};
+			let pending = media_history::bind_new(
+				context,
+				selections,
+				&mut batch,
+				&mut request,
+				usize::MAX,
+				model,
+			);
+			let replay = media_history::replay(
+				outside,
+				context,
+				Some(&backend),
+				model,
+				&pending,
+				&mut request,
+			)
+			.await?;
+			Ok((request, replay))
+		},
+	))
+	.await
 }
 
 fn after_read<'a>(body: &'a Value, id: &str) -> &'a [Value] {
@@ -227,6 +241,55 @@ async fn the_shared_wav_route_survives_the_next_inference(
 	assert_eq!(replay, first);
 }
 
+/// Audio read by an earlier step stays in the history over either API, in the
+/// user message right after its result. OpenRouter Responses takes it since
+/// ADR 0251.
+#[rstest]
+#[case::chat(None, "messages", "tool_call_id")]
+#[case::responses(Some(aidash_domain::model::WireApi::Responses), "input", "call_id")]
+#[tokio::test]
+async fn retained_audio_is_replayed_over_either_api(
+	#[case] wire_api: Option<aidash_domain::model::WireApi>,
+	#[case] items: &str,
+	#[case] result_id: &str,
+) {
+	let mut model = model();
+	model.wire_api = wire_api;
+	let mut context = Context::default();
+	read(&mut context, attachment(1));
+	let backend = fixture_with(|state| state.media_resolver = Some(resolve)).backend;
+	let (request, _) = prepare_media(&mut context, &model, &[], backend)
+		.await
+		.unwrap();
+	// `model_input_body` encodes Responses for a Plan Connection, which puts
+	// media inside the result; an OpenRouter route does not.
+	let body = match wire_api {
+		Some(_) => {
+			aidash_domain::provider::responses::encoded_openrouter_input_body(&request).unwrap()
+		}
+		None => request.input_body(),
+	};
+	let sent = body[items].as_array().unwrap();
+	let result = sent
+		.iter()
+		.rposition(|item| item[result_id] == "read-1")
+		.unwrap();
+	assert_eq!(sent[result + 1]["role"], "user", "{body}");
+	let audio = |item: &Value| {
+		item["content"]
+			.as_array()
+			.into_iter()
+			.flatten()
+			.filter(|part| part["type"] == "input_audio")
+			.count()
+	};
+	assert_eq!(audio(&sent[result + 1]), 1, "{body}");
+	assert_eq!(
+		body.to_string().matches(r#""type":"input_audio""#).count(),
+		1
+	);
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Scratch {
 	Version(&'static str),
@@ -235,7 +298,12 @@ pub(super) enum Scratch {
 
 #[async_trait]
 impl aidash_application::ports::execution::media::SelectedMediaScope for Scratch {
-	async fn scratch_snapshot(&mut self, path: &str, _: u64) -> Result<(String, Vec<u8>)> {
+	async fn scratch_snapshot(
+		&mut self,
+		_outside: &mut aidash_application::OutsideTx,
+		path: &str,
+		_: u64,
+	) -> Result<(String, Vec<u8>)> {
 		assert_eq!(path, "plot.png");
 		let Scratch::Version(version) = self else {
 			return Err(Error::Conflict("FILE_CHANGED".into()));
@@ -359,6 +427,8 @@ async fn same_named_human_attachments_keep_their_run_message_labels() {
 				selection: attachment(id),
 				name: "sample.png".into(),
 				audio: false,
+				unavailable: false,
+				format: None,
 			},
 		)
 	});
@@ -379,7 +449,14 @@ async fn same_named_human_attachments_keep_their_run_message_labels() {
 		context: ModelContext::Native(native_context(&context, &Value::Null)),
 		..Default::default()
 	};
-	media_history::bind_new(&mut context, &[], &mut batch, &mut first);
+	media_history::bind_new(
+		&mut context,
+		&[],
+		&mut batch,
+		&mut first,
+		usize::MAX,
+		&model(),
+	);
 	let replay = inference(&mut context, &model(), &[], resolve)
 		.await
 		.unwrap();
@@ -433,8 +510,8 @@ async fn same_named_human_attachments_keep_their_run_message_labels() {
 #[case::two(aidash_domain::projection::rollout::ImageCap::Two, 512_000, 2)]
 #[case::four(aidash_domain::projection::rollout::ImageCap::Four, 512_000, 4)]
 #[case::eight(aidash_domain::projection::rollout::ImageCap::Eight, 512_000, 8)]
-#[case::token_bound_four(aidash_domain::projection::rollout::ImageCap::Four, 128_000, 2)]
-#[case::token_bound_eight(aidash_domain::projection::rollout::ImageCap::Eight, 128_000, 2)]
+#[case::four_in_a_small_window(aidash_domain::projection::rollout::ImageCap::Four, 128_000, 4)]
+#[case::eight_in_a_small_window(aidash_domain::projection::rollout::ImageCap::Eight, 128_000, 8)]
 #[tokio::test]
 async fn recent_image_limit_only_charges_older_selections(
 	#[case] cap: aidash_domain::projection::rollout::ImageCap,
@@ -449,12 +526,13 @@ async fn recent_image_limit_only_charges_older_selections(
 				images: Some(cap),
 				..Default::default()
 			},
+			task_state: false,
 			salt_version: 1,
 		}),
 		..Default::default()
 	};
-	// Each image reserves 4096+ tokens plus its label and framing. In
-	// the smaller window the ten-percent limit binds before the count.
+	// Only the count bounds the history. No token estimate of an image can
+	// lower it, whatever the window (ADR 0245).
 	let mut route = model();
 	route.context_window = window;
 	for n in 0..retained + 2 {
@@ -488,13 +566,15 @@ fn page_input(page: u32) -> (ModelMedia, ContentPart) {
 	};
 	let selection = ModelMedia::PageImage(PageImageSelection {
 		visual: None,
-		thread_attachment: None,
+
 		page_image: sha256.clone(),
 		page,
-		source_path: "input/book.pdf".into(),
+		origin: aidash_domain::media::PageImageOrigin::Drive {
+			node: "able-oak-abcd1234".into(),
+			path: "input/book.pdf".into(),
+			entry_id: Uuid::from_u128(7),
+		},
 		source_digest: "a".repeat(64),
-		drive_entry: Some(Uuid::from_u128(7)),
-		reference_document: None,
 	});
 	(selection, part)
 }
@@ -508,7 +588,11 @@ fn resolve_page(selections: &[ModelMedia]) -> Result<Vec<ContentPart>> {
 		return Err(Error::Forbidden);
 	}
 	Ok(vec![
-		ContentPart::Text(format!("Page {} of {}", page.page, page.source_path)),
+		ContentPart::Text(format!(
+			"Page {} of {}",
+			page.page,
+			page.origin.source_ref()
+		)),
 		part,
 	])
 }
@@ -520,8 +604,8 @@ fn resolve_page(selections: &[ModelMedia]) -> Result<Vec<ContentPart>> {
 #[case::two("2", 512_000, 2, 22)]
 #[case::four("4", 512_000, 4, 10)]
 #[case::eight("8", 512_000, 8, 6)]
-#[case::three_fit_under_the_token_budget("4", 160_000, 3, 11)]
-#[case::token_limited("8", 128_000, 2, 22)]
+#[case::four_in_a_small_window("4", 160_000, 4, 10)]
+#[case::eight_in_a_small_window("8", 128_000, 8, 6)]
 #[tokio::test]
 async fn sequential_pages_limit_prefix_rewrites_without_exceeding_the_image_budget(
 	#[case] cap: &str,
@@ -605,6 +689,7 @@ async fn a_batch_at_the_image_cap_leaves_intervening_audio_in_place() {
 				batch_image_eviction: true,
 				..Default::default()
 			},
+			task_state: false,
 			salt_version: 1,
 		}),
 		..Default::default()
@@ -626,9 +711,42 @@ async fn a_batch_at_the_image_cap_leaves_intervening_audio_in_place() {
 	);
 }
 
+/// The route limit and the image cap run out at the same image. The route limit
+/// evicts a quarter of the history, so it wins over a cap that evicts one image.
+#[tokio::test]
+async fn an_image_over_both_limits_is_evicted_by_the_route_limit() {
+	use aidash_domain::projection::rollout::{Features, ImageCap, Pin};
+	let mut context = Context {
+		native_revision: ProjectionVersion::NativeV4,
+		cache_pin: Some(Pin {
+			features: Features {
+				images: Some(ImageCap::Four),
+				..Default::default()
+			},
+			task_state: false,
+			salt_version: 1,
+		}),
+		..Default::default()
+	};
+	for id in 10..15 {
+		read(&mut context, attachment(id));
+	}
+	let images = async |context: &mut Context, limit| {
+		let mut route = model();
+		route.max_images_per_request = limit;
+		let body = inference(context, &route, &[], resolve).await.unwrap();
+		body.to_string().matches("\"type\":\"image_url\"").count()
+	};
+	assert_eq!(images(&mut context.clone(), None).await, 4);
+	assert_eq!(images(&mut context, Some(4)).await, 3);
+}
+
 #[tokio::test]
 async fn cache_image_pilot_compacts_pages_keeps_notes_and_rechecks_the_original_version() {
-	use aidash_domain::projection::rollout::{Features, ImageCap, Pin};
+	use aidash_domain::{
+		context::recovery::{InputRejection, RejectedInput},
+		projection::rollout::{Features, ImageCap, Pin},
+	};
 	let mut context = Context {
 		native_revision: ProjectionVersion::NativeV5,
 		cache_pin: Some(Pin {
@@ -637,6 +755,7 @@ async fn cache_image_pilot_compacts_pages_keeps_notes_and_rechecks_the_original_
 				images: Some(ImageCap::Four),
 				..Default::default()
 			},
+			task_state: false,
 			salt_version: 1,
 		}),
 		..Default::default()
@@ -667,28 +786,40 @@ async fn cache_image_pilot_compacts_pages_keeps_notes_and_rechecks_the_original_
 		text: "Note for page 2: the table continues from page 1.".into(),
 	});
 
-	let mut small = model();
-	small.context_window = 1_000;
+	// The provider rejected this projection. Recovery removes every older
+	// image before it reduces anything else (ADR 0245).
+	context.recovery.rejected.push(RejectedInput {
+		cause: InputRejection::ContextOverflow,
+		shape: Default::default(),
+	});
 	let backend = fixture_with(|s| s.media_resolver = Some(resolve_page)).backend;
 	let mut request = ModelRequest {
 		context: ModelContext::Native(native_context(&context, &Value::Null)),
 		..Default::default()
 	};
-	let replay = media_history::replay(
-		&context,
-		Some(&backend),
-		&small,
-		&Default::default(),
-		small.context_window,
-		&mut request,
-	)
-	.await
-	.unwrap();
+	let replay =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				media_history::replay(
+					outside,
+					&context,
+					Some(&backend),
+					&model(),
+					&Default::default(),
+					&mut request,
+				)
+				.await
+			},
+		))
+		.await
+		.unwrap();
 	assert!(media_history::accepted_page_images(&request).is_empty());
 	assert!(replay.state.left_out_through.is_some());
 	context.media_replay = replay.state;
+	context.recovery.inference_accepted();
 	let mut context: Context = serde_json::from_value(json!(context)).unwrap();
-	// A larger window alone must never put old pixels back on the wire.
+	// The end of recovery alone must never put old pixels back on the wire.
 	let compacted = inference(&mut context, &model(), &[], |_| {
 		panic!("a compacted source must not be reread")
 	})
@@ -698,7 +829,9 @@ async fn cache_image_pilot_compacts_pages_keeps_notes_and_rechecks_the_original_
 		let omission = after_read(&compacted, id);
 		assert_eq!(omission.len(), 1);
 		let label = omission[0]["text"].as_str().unwrap();
-		assert!(label.contains(&format!("Page {page} of input/book.pdf")));
+		assert!(label.contains(&format!(
+			"Page {page} of Drive able-oak-abcd1234:input/book.pdf"
+		)));
 		assert!(label.contains("read the page again"));
 	}
 	assert!(compacted.to_string().contains("Note for page 2"));
@@ -739,16 +872,23 @@ async fn a_missing_image_source_changes_the_authorization_boundary() {
 		..Default::default()
 	};
 	let route = model();
-	let report = media_history::replay(
-		&context,
-		Some(&backend),
-		&route,
-		&Default::default(),
-		route.context_window,
-		&mut request,
-	)
-	.await
-	.unwrap();
+	let report =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				media_history::replay(
+					outside,
+					&context,
+					Some(&backend),
+					&route,
+					&Default::default(),
+					&mut request,
+				)
+				.await
+			},
+		))
+		.await
+		.unwrap();
 	assert!(!request.input_body().to_string().contains("base64,"));
 	assert_eq!(report.omissions.unavailable.len(), 1);
 	assert!(report.omissions.unsupported.is_empty());

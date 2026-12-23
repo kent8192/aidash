@@ -45,7 +45,44 @@ async fn node_purge_pruned_source_keeps_descendant_admission_federated(
 		driver, "acme", &node, "reader",
 	)
 	.await;
-	sqlx::query("INSERT INTO threads (id,tenant,node,title,revision,scratch_space_id,created_by) VALUES ($1,'acme',$2,'Origin',1,$3,'reader')").bind(thread).bind(&node).bind(scratch).execute(driver).await.unwrap();
+	let mut tx = pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	crate::database::lock_order::execute_insert_for_mode(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::Threads,
+		vec![crate::database::lock_order::LockKey::Uuid(thread)],
+		crate::database::lock_order::LockMode::Update,
+		true,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"node",
+						"title",
+						"revision",
+						"scratch_space_id",
+						"created_by",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					Expr::value(thread),
+					Expr::value("acme"),
+					Expr::value(node.as_str()),
+					Expr::value("Origin"),
+					Expr::value(1_i64),
+					Expr::value(scratch),
+					Expr::value("reader"),
+				]);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	sqlx::query(
 		"INSERT INTO authorization_threads (thread_id,tenant,owner_subject) VALUES ($1,'acme','reader')",
 	)
@@ -67,7 +104,44 @@ async fn node_purge_pruned_source_keeps_descendant_admission_federated(
 		driver, "acme", &sibling, "reader",
 	)
 	.await;
-	sqlx::query("INSERT INTO threads (id,tenant,node,title,revision,scratch_space_id,created_by) VALUES ($1,'acme',$2,'Sibling',1,$3,'reader')").bind(sibling_thread).bind(&sibling).bind(sibling_scratch).execute(driver).await.unwrap();
+	let mut tx = pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	crate::database::lock_order::execute_insert_for_mode(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::Threads,
+		vec![crate::database::lock_order::LockKey::Uuid(sibling_thread)],
+		crate::database::lock_order::LockMode::Update,
+		true,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"node",
+						"title",
+						"revision",
+						"scratch_space_id",
+						"created_by",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					Expr::value(sibling_thread),
+					Expr::value("acme"),
+					Expr::value(sibling.as_str()),
+					Expr::value("Sibling"),
+					Expr::value(1_i64),
+					Expr::value(sibling_scratch),
+					Expr::value("reader"),
+				]);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	sqlx::query(
 		"INSERT INTO authorization_threads(thread_id,tenant,owner_subject) VALUES ($1,'acme','reader')",
 	)
@@ -93,7 +167,44 @@ async fn node_purge_pruned_source_keeps_descendant_admission_federated(
 		"reader",
 	)
 	.await;
-	sqlx::query("INSERT INTO threads (id,tenant,node,title,revision,scratch_space_id,created_by) VALUES ($1,'other',$2,'Other',1,$3,'reader')").bind(foreign_thread).bind(&foreign_node).bind(foreign_scratch).execute(driver).await.unwrap();
+	let mut tx = pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	crate::database::lock_order::execute_insert_for_mode(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::Threads,
+		vec![crate::database::lock_order::LockKey::Uuid(foreign_thread)],
+		crate::database::lock_order::LockMode::Update,
+		true,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"node",
+						"title",
+						"revision",
+						"scratch_space_id",
+						"created_by",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					Expr::value(foreign_thread),
+					Expr::value("other"),
+					Expr::value(foreign_node.as_str()),
+					Expr::value("Other"),
+					Expr::value(1_i64),
+					Expr::value(foreign_scratch),
+					Expr::value("reader"),
+				]);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	sqlx::query("INSERT INTO authorization_bundles(tenant,revision,document) VALUES ('other',1,'{\"tenant\":\"other\"}')").execute(driver).await.unwrap();
 	sqlx::query(
 		"INSERT INTO authorization_threads(thread_id,tenant,owner_subject) VALUES ($1,'other','reader')",
@@ -107,15 +218,106 @@ async fn node_purge_pruned_source_keeps_descendant_admission_federated(
 	let parent = Uuid::new_v4();
 	let child = Uuid::new_v4();
 	let source = Uuid::new_v4();
-	for task in [parent, child] {
-		sqlx::query("INSERT INTO tasks (id,tenant,thread_id,title,description,status,revision,created_by) VALUES ($1,'acme',$2,'Origin','Origin','COMPLETED',1,'reader')").bind(task).bind(if task==child { sibling_thread } else { thread }).execute(driver).await.unwrap();
+	for task in crate::database::lock_order::SortedIds::new([parent, child])
+		.iter()
+		.copied()
+	{
+		let mut tx = pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		crate::database::lock_order::execute_insert_for_mode(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::Tasks,
+			vec![crate::database::lock_order::LockKey::Uuid(task)],
+			crate::database::lock_order::LockMode::Update,
+			true,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"thread_id",
+							"title",
+							"description",
+							"status",
+							"revision",
+							"created_by",
+						]
+						.map(Alias::new),
+					)
+					.values_panic([
+						Expr::value(task),
+						Expr::value("acme"),
+						Expr::value(if task == child {
+							sibling_thread
+						} else {
+							thread
+						}),
+						Expr::value("Origin"),
+						Expr::value("Origin"),
+						Expr::value("COMPLETED"),
+						Expr::value(1_i64),
+						Expr::value("reader"),
+					]);
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
 	}
 	let pending = aidash_domain::run_state::encode(
 		&aidash_domain::run_state::RunState::Completed(aidash_domain::run_state::TerminalState {}),
 		&aidash_domain::run_state::RecoveryState::default(),
 	)
 	.unwrap();
-	sqlx::query("INSERT INTO task_executions (id,tenant,task_id,thread_id,node,home_node,agent_id,agent_version,phase,pending,revision) VALUES ($1,'acme',$2,$3,$4,'aidash://origin-fixture','fixture','1.0.0','COMPLETED',$5,1)").bind(source).bind(parent).bind(thread).bind(&sibling).bind(pending).execute(driver).await.unwrap();
+	let mut tx = pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	crate::database::lock_order::execute_insert_for_mode(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(source)],
+		crate::database::lock_order::LockMode::Update,
+		true,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"task_id",
+						"thread_id",
+						"node",
+						"home_node",
+						"agent_id",
+						"agent_version",
+						"phase",
+						"pending",
+						"revision",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					Expr::value(source),
+					Expr::value("acme"),
+					Expr::value(parent),
+					Expr::value(thread),
+					Expr::value(sibling.as_str()),
+					Expr::value("aidash://origin-fixture"),
+					Expr::value("fixture"),
+					Expr::value("1.0.0"),
+					Expr::value("COMPLETED"),
+					Expr::value(pending),
+					Expr::value(1_i64),
+				]);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	let grant_record = ExecutionGrant {
 		run_id: source,
 		task_id: parent,
@@ -139,11 +341,19 @@ async fn node_purge_pruned_source_keeps_descendant_admission_federated(
 			..grant_record.clone()
 		},
 	] {
+		let mut rejected = pool
+			.begin(&TenancyScope::tenant("acme").unwrap())
+			.await
+			.unwrap();
 		assert!(matches!(
-			crate::apps::identity::repositories::admission::persist_grant_in(&mut *tx, &invalid)
-				.await,
+			crate::apps::identity::repositories::admission::persist_grant_in(
+				&mut *rejected,
+				&invalid
+			)
+			.await,
 			Err(crate::Error::Forbidden)
 		));
+		rejected.rollback().await.unwrap();
 	}
 	// Broad fixture scope proves explicit source Tenant filtering, not just RLS.
 	let mut broad = pool
@@ -175,7 +385,14 @@ async fn node_purge_pruned_source_keeps_descendant_admission_federated(
 	.await
 	.unwrap();
 	store
-		.record_output_in(&mut tx, Some(source), thread, "task", parent)
+		.record_output_in_to(
+			&mut tx,
+			Some(source),
+			thread,
+			"task",
+			parent,
+			aidash_domain::provenance::Audience::Thread(thread),
+		)
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();
@@ -225,11 +442,22 @@ async fn node_purge_pruned_source_keeps_descendant_admission_federated(
 					.execute(driver)
 					.await
 					.unwrap();
-				sqlx::query("DELETE FROM task_executions WHERE id=$1")
-					.bind(source)
-					.execute(driver)
+				let mut tx = pool
+					.begin(&aidash_application::tenancy::TEST_FIXTURE)
 					.await
 					.unwrap();
+				crate::database::lock_order::execute_delete_for(
+					tx.as_mut(),
+					crate::database::lock_order::LockResource::TaskExecutions,
+					vec![crate::database::lock_order::LockKey::Uuid(source)],
+					true,
+					|delete| {
+						delete.and_where(Expr::col("id").eq(Expr::value(source)));
+					},
+				)
+				.await
+				.unwrap();
+				tx.commit().await.unwrap();
 			} else {
 				sqlx::query("DELETE FROM authorization_remote_outputs WHERE grant_id=$1")
 					.bind(grant)
@@ -241,21 +469,43 @@ async fn node_purge_pruned_source_keeps_descendant_admission_federated(
 					.execute(driver)
 					.await
 					.unwrap();
-				sqlx::query("DELETE FROM tasks WHERE id=$1")
-					.bind(parent)
-					.execute(driver)
+				let mut tx = pool
+					.begin(&aidash_application::tenancy::TEST_FIXTURE)
 					.await
 					.unwrap();
+				crate::database::lock_order::execute_delete_for(
+					tx.as_mut(),
+					crate::database::lock_order::LockResource::Tasks,
+					vec![crate::database::lock_order::LockKey::Uuid(parent)],
+					true,
+					|delete| {
+						delete.and_where(Expr::col("id").eq(Expr::value(parent)));
+					},
+				)
+				.await
+				.unwrap();
+				tx.commit().await.unwrap();
 				sqlx::query("DELETE FROM authorization_threads WHERE thread_id=$1")
 					.bind(thread)
 					.execute(driver)
 					.await
 					.unwrap();
-				sqlx::query("DELETE FROM threads WHERE id=$1")
-					.bind(thread)
-					.execute(driver)
+				let mut tx = pool
+					.begin(&aidash_application::tenancy::TEST_FIXTURE)
 					.await
 					.unwrap();
+				crate::database::lock_order::execute_delete_for(
+					tx.as_mut(),
+					crate::database::lock_order::LockResource::Threads,
+					vec![crate::database::lock_order::LockKey::Uuid(thread)],
+					true,
+					|delete| {
+						delete.and_where(Expr::col("id").eq(Expr::value(thread)));
+					},
+				)
+				.await
+				.unwrap();
+				tx.commit().await.unwrap();
 				let retained:i64=sqlx::query_scalar("SELECT count(*) FROM authorization_execution e JOIN authorization_run_reads r USING (run_id) WHERE run_id=$1 AND e.task_id=$2 AND r.resource_id=$2").bind(source).bind(parent).fetch_one(driver).await.unwrap();
 				assert_eq!(
 					retained, 1,
@@ -281,7 +531,14 @@ async fn node_purge_pruned_source_keeps_descendant_admission_federated(
 		if pruned && scenario == "home" {
 			assert!(
 				store
-					.record_output_in(&mut access.tx, Some(source), thread, "task", parent)
+					.record_output_in_to(
+						&mut access.tx,
+						Some(source),
+						thread,
+						"task",
+						parent,
+						aidash_domain::provenance::Audience::Thread(thread),
+					)
 					.await
 					.is_err(),
 				"store output writer also rejects missing live source"

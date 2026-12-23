@@ -66,6 +66,7 @@ impl SubnodeRecord {
 		tenant: &str,
 		run: Uuid,
 	) -> crate::Result<Vec<(Uuid, bool)>> {
+		use reinhardt::query::{Condition, JoinType, TableRef};
 		let own = Query::select()
 			.column(Alias::new("thread_id"))
 			.from(Alias::new("authorization_execution"))
@@ -80,12 +81,36 @@ impl SubnodeRecord {
 				.and_where(
 					Expr::col("creator_run_id")
 						.eq(Expr::value(run))
-						.or(Expr::col("thread_id").in_subquery(own)),
+						.or(Expr::col("thread_id").in_subquery(own.clone())),
 				)
 				.union_all(
 					super::RunInput::delivered_inputs(run)
 						.column(("messages", "thread_id"))
 						.expr(Expr::val(true))
+						.distinct()
+						.to_owned(),
+				)
+				// A private link can be outside the inherited lease. Open it for
+				// proof only when this Run actually read a delivered message.
+				.union_all(
+					Query::select()
+						.column(("r", "thread_id"))
+						.expr(Expr::val(true))
+						.from_as("authorization_run_reads", "r")
+						.join(
+							JoinType::InnerJoin,
+							TableRef::table_alias(Alias::new("authorization_run_inputs"), Alias::new("i")),
+							Condition::all()
+								.add(Expr::col(("i", "tenant")).equals(("r", "tenant")))
+								.add(Expr::col(("i", "run_id")).equals(("r", "run_id")))
+								.add(Expr::col(("i", "thread_id")).equals(("r", "thread_id")))
+								.add(Expr::col(("i", "resource_kind")).equals(("r", "resource_kind")))
+								.add(Expr::col(("i", "resource_id")).equals(("r", "resource_id"))),
+						)
+						.and_where(Expr::col(("r", "tenant")).eq(tenant))
+						.and_where(Expr::col(("r", "run_id")).eq(Expr::value(run)))
+						.and_where(Expr::col(("r", "resource_kind")).eq("message"))
+						.and_where(Expr::col(("r", "thread_id")).not_in_subquery(own))
 						.distinct()
 						.to_owned(),
 				)
@@ -150,6 +175,7 @@ pub struct SubnodeLimitRecord {
 	pub updated_by: String,
 }
 
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use crate::{Error, Result};
 use aidash_domain::{
 	registry::EntityRef,
@@ -160,7 +186,7 @@ use reinhardt::db::{
 	orm::{Model, execution::convert_values},
 };
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, IntoValue, LockType, OnConflict, PostgresQueryBuilder, Query,
+	Alias, Expr, ExprTrait, IntoValue, OnConflict, PostgresQueryBuilder, Query,
 	QueryStatementBuilder,
 };
 
@@ -294,19 +320,25 @@ impl SubnodeLimitRecord {
 		tenant: &str,
 		exclusive: bool,
 	) -> Result<()> {
-		let (sql, values) = Query::select()
+		let mut query = Query::select();
+		query
 			.column(Alias::new("name"))
 			.from(Alias::new("tenants"))
-			.and_where(Expr::col("name").eq(tenant.to_owned()))
-			.lock(if exclusive {
-				LockType::Update
+			.and_where(Expr::col("name").eq(tenant.to_owned()));
+		lock_order::scalar_optional::<String>(
+			tx,
+			LockResource::Tenants,
+			vec![LockKey::Text(tenant.to_owned())],
+			if exclusive {
+				LockMode::Update
 			} else {
-				LockType::Share
-			})
-			.build(PostgresQueryBuilder);
-		tx.fetch_optional(&sql, convert_values(values))
-			.await?
-			.ok_or(Error::Forbidden)?;
+				LockMode::Share
+			},
+			None,
+			query,
+		)
+		.await?
+		.ok_or(Error::Forbidden)?;
 		Ok(())
 	}
 	pub(crate) async fn get(
@@ -424,6 +456,39 @@ impl SubnodeOperationReceipt {
 			.await
 			.map_err(framework)
 			.map_err(super::subnode_journal::batch::receipt_error)?;
+		Ok(())
+	}
+	/// Replace the result of a receipt saved earlier in this transaction, when
+	/// a later step of the same call adds to what it reports (the Conductor
+	/// Requests a change resolved, ADR 0240 §3).
+	pub(crate) async fn amend(
+		tx: &mut dyn TransactionExecutor,
+		tenant: &str,
+		run: Uuid,
+		key: &str,
+		result: Value,
+	) -> Result<()> {
+		use reinhardt::db::orm::execution::convert_values;
+		use reinhardt::query::{
+			Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+		};
+		let (sql, values) = Query::update()
+			.table(Alias::new(<Self as reinhardt::db::orm::Model>::table_name()))
+			.value_expr(Alias::new("result"), Expr::value(result))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.and_where(Expr::col("call_key").eq(Expr::value(key)))
+			.build(PostgresQueryBuilder);
+		if tx
+			.execute(&sql, convert_values(values))
+			.await?
+			.rows_affected
+			!= 1
+		{
+			return Err(Error::Internal(
+				"the receipt to amend is missing in this transaction".into(),
+			));
+		}
 		Ok(())
 	}
 }

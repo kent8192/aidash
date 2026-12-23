@@ -92,48 +92,6 @@ pub fn overlay_config(target: &mut Value, overrides: &Value) -> Result<()> {
 	Ok(())
 }
 
-pub fn validate_override_keys(kind: &str, overrides: &Value) -> Result<()> {
-	let object = overrides
-		.as_object()
-		.ok_or_else(|| Error::Invalid("installation config must be an object".into()))?;
-	let allowed: &[&str] = match kind {
-		"agent" => &[
-			"model",
-			"instructions",
-			"bindings",
-			"remove_default",
-			"exposure",
-		],
-		"external_agent" => &["harness", "model", "guidance"],
-		"model" => &[
-			"provider",
-			"model_id",
-			"endpoint",
-			"provider_credential",
-			"reasoning_effort",
-			"context_window",
-			"compaction_threshold",
-			"modalities",
-			"cost",
-			"request_timeout_secs",
-			"streaming",
-			"stream_stall_timeout_secs",
-		],
-		"bundle" | "source" | "external_service" | "playbook" => &[],
-		"skill" => &["instructions"],
-		// ToolConfig uses a tagged, deny_unknown_fields contract. The merged
-		// effective configuration is validated by Registry before any write.
-		"tool" => &["transport", "narrow"],
-		_ => return Err(Error::Invalid("unsupported installation kind".into())),
-	};
-	if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
-		return Err(Error::Invalid(format!(
-			"{kind} installation cannot override {key}"
-		)));
-	}
-	Ok(())
-}
-
 /// Public Registry kinds that may be registered and listed.
 pub const REGISTRY_KINDS: &[&str] = &[
 	"agent",

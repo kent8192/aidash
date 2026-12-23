@@ -26,6 +26,7 @@ async fn shutdown_signal() {
 	};
 	#[cfg(not(unix))]
 	let terminate = std::future::pending::<()>();
+	// allow-same-task-mux: top-level OS SIGINT/SIGTERM shutdown handler in stateless broker; no DB tx, provider, or Runner work
 	tokio::select! {
 		_ = tokio::signal::ctrl_c() => {},
 		_ = terminate => {},

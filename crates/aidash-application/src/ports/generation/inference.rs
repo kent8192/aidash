@@ -14,6 +14,7 @@ pub trait GenerationInferenceRepository: Send + Sync {
 	fn node_id(&self) -> &str;
 	async fn record(
 		&self,
+		outside: &mut crate::OutsideTx,
 		requests: &[Uuid],
 		run: Uuid,
 		attempt: Uuid,

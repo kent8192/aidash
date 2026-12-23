@@ -124,35 +124,43 @@ async fn sibling_discovery_uses_the_receiving_nodes_catalog_and_policy_resource(
 	};
 	// Model approval was copied when the sibling Node was created.
 	for id in ["http", "research"] {
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			authorization
+				.set_catalog(
+					outside,
+					"acme",
+					&name,
+					&aidash_server::registry::EntityRef {
+						id: id.into(),
+						version: "1.0.0".into(),
+					},
+					0,
+					true,
+					"deployment_administrator",
+				)
+				.await
+		}))
+		.await
+		.unwrap();
+	}
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 		authorization
 			.set_catalog(
+				outside,
 				"acme",
-				&name,
+				&aidash_domain::nodes::NodeName::derived("acme"),
 				&aidash_server::registry::EntityRef {
-					id: id.into(),
+					id: "research".into(),
 					version: "1.0.0".into(),
 				},
-				0,
-				true,
+				1,
+				false,
 				"deployment_administrator",
 			)
 			.await
-			.unwrap();
-	}
-	authorization
-		.set_catalog(
-			"acme",
-			&aidash_domain::nodes::NodeName::derived("acme"),
-			&aidash_server::registry::EntityRef {
-				id: "research".into(),
-				version: "1.0.0".into(),
-			},
-			1,
-			false,
-			"deployment_administrator",
-		)
-		.await
-		.unwrap();
+	}))
+	.await
+	.unwrap();
 	// Act: only the sibling has the approved research Agent.
 	let discovered = discover(&fixture.subject, json!({})).await;
 	// Assert
@@ -230,10 +238,13 @@ async fn task_model_picker_and_grant_acceptance_recheck_receiver_authority(
 		json!({"expected_revision":1,"bundle":policy}),
 	)
 	.await;
-	aidash_server::authorization::Authorization {
-		pool: app.runtime.store.pool.clone(),
-	}
-	.set_catalog("acme", &node, &target, 0, true, "fixture")
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: app.runtime.store.pool.clone(),
+		}
+		.set_catalog(outside, "acme", &node, &target, 0, true, "fixture")
+		.await
+	}))
 	.await
 	.unwrap();
 	let path = format!("/api/tasks/{}/remote-grants/models", fixture.task);
@@ -273,10 +284,13 @@ async fn task_model_picker_and_grant_acceptance_recheck_receiver_authority(
 	assert_eq!(prepared["id"], json!(grant));
 	let model: aidash_domain::registry::EntityRef =
 		serde_json::from_value(option["model"].clone()).unwrap();
-	aidash_server::authorization::Authorization {
-		pool: app.runtime.store.pool.clone(),
-	}
-	.set_catalog("acme", &node, &model, 1, false, "fixture")
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: app.runtime.store.pool.clone(),
+		}
+		.set_catalog(outside, "acme", &node, &model, 1, false, "fixture")
+		.await
+	}))
 	.await
 	.unwrap();
 	let refused = assert_json(
@@ -354,10 +368,13 @@ async fn task_model_options_obey_the_sending_deployments_remote_agent_visibility
 		json!({"expected_revision":1,"bundle":receiver_policy}),
 	)
 	.await;
-	aidash_server::authorization::Authorization {
-		pool: pair.destination_runtime.store.pool.clone(),
-	}
-	.set_catalog("acme", &receiver.node, &target, 0, true, "fixture")
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: pair.destination_runtime.store.pool.clone(),
+		}
+		.set_catalog(outside, "acme", &receiver.node, &target, 0, true, "fixture")
+		.await
+	}))
 	.await
 	.unwrap();
 	let path = format!("/api/tasks/{}/remote-grants/models", pair.source.task);
@@ -388,10 +405,13 @@ async fn task_model_options_obey_the_sending_deployments_remote_agent_visibility
 		id: "model".into(),
 		version: "1.0.0".into(),
 	};
-	receiver_authorization
-		.set_catalog("acme", &receiver.node, &model, 1, false, "fixture")
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		receiver_authorization
+			.set_catalog(outside, "acme", &receiver.node, &model, 1, false, "fixture")
+			.await
+	}))
+	.await
+	.unwrap();
 	let withdrawn = assert_json(
 		pair.source
 			.subject
@@ -411,10 +431,13 @@ async fn task_model_options_obey_the_sending_deployments_remote_agent_visibility
 	let mut still_approved = references(&options);
 	still_approved.retain(|reference| *reference != json!(model));
 	assert_eq!(references(&withdrawn), still_approved);
-	receiver_authorization
-		.set_catalog("acme", &receiver.node, &model, 2, true, "fixture")
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		receiver_authorization
+			.set_catalog(outside, "acme", &receiver.node, &model, 2, true, "fixture")
+			.await
+	}))
+	.await
+	.unwrap();
 	assert_eq!(
 		references(&assert_json(
 			pair.source
@@ -500,20 +523,24 @@ async fn delegating_to_a_sibling_executes_on_that_receiving_node(
 	};
 	// Model approval was copied when the sibling Node was created.
 	for id in ["http", "research"] {
-		authorization
-			.set_catalog(
-				"acme",
-				&name,
-				&aidash_server::registry::EntityRef {
-					id: id.into(),
-					version: "1.0.0".into(),
-				},
-				0,
-				true,
-				"fixture",
-			)
-			.await
-			.unwrap();
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			authorization
+				.set_catalog(
+					outside,
+					"acme",
+					&name,
+					&aidash_server::registry::EntityRef {
+						id: id.into(),
+						version: "1.0.0".into(),
+					},
+					0,
+					true,
+					"fixture",
+				)
+				.await
+		}))
+		.await
+		.unwrap();
 	}
 	let mut policy = fixture.policy.clone();
 	policy["subjects"][aidash_domain::agent_subject(address, "research", "1.0.0")] =
@@ -747,20 +774,24 @@ async fn discovery_intersects_both_nodes_without_forwarding_subject_tokens(
 		json!({"expected_revision":3,"bundle":policy}),
 	)
 	.await;
-	aidash_server::authorization::Authorization {
-		pool: b.runtime.store.pool.clone(),
-	}
-	.set_catalog(
-		"acme",
-		&aidash_domain::nodes::NodeName::derived("acme"),
-		&aidash_server::registry::EntityRef {
-			id: "research".into(),
-			version: "1.0.0".into(),
-		},
-		1,
-		false,
-		"deployment_administrator",
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: b.runtime.store.pool.clone(),
+		}
+		.set_catalog(
+			outside,
+			"acme",
+			&aidash_domain::nodes::NodeName::derived("acme"),
+			&aidash_server::registry::EntityRef {
+				id: "research".into(),
+				version: "1.0.0".into(),
+			},
+			1,
+			false,
+			"deployment_administrator",
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	let result = discover(subject, json!({})).await;

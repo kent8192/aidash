@@ -3,7 +3,7 @@ use super::{definitions, distribution};
 use crate::{
 	Error, Result,
 	ports::marketplace::{DefinitionScope, InstallationRead, InstallationScope, StagingScope},
-	registry::DefinitionValidation,
+	registry::{DefinitionValidation, keep_stored_defaults},
 };
 use aidash_domain::{
 	marketplace::definitions::{
@@ -11,7 +11,7 @@ use aidash_domain::{
 	},
 	marketplace::installations::{same, stage_revision},
 	marketplace::*,
-	registry::{EntityRef, Entry},
+	registry::{EntityRef, Entry, rules::overlay_config},
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -275,7 +275,7 @@ pub async fn install(
 		let current = scope
 			.revision(&install.id, existing.latest_revision)
 			.await?;
-		if !same(&current, &resolved.0, &input.config, &resolved.2) {
+		if !unchanged(&current, &source, &input.config, &resolved)? {
 			return Err(conflict());
 		}
 		remember(
@@ -356,7 +356,7 @@ pub async fn configure(
 	require_secret_use(scope, &resolved.0).await?;
 	// Unchanged retries do not manufacture a new pending revision, including
 	// retries with an old optimistic revision after the identical change won.
-	let next = if same(&current, &resolved.0, &input.config, &resolved.2) {
+	let next = if unchanged(&current, &current.source, &input.config, &resolved)? {
 		current.revision
 	} else {
 		if input.expected_revision != install.latest_revision {
@@ -381,6 +381,25 @@ pub async fn configure(
 	)
 	.await?;
 	view(scope, id, Some(next), node).await
+}
+
+/// Whether `resolved` is what `current` already holds. A field that neither the
+/// package nor the configuration names was filled by the defaults of the release
+/// that staged it, so a revision staged by another release stays the same one
+/// and keeps its bytes. The next real change pins the current defaults.
+fn unchanged(
+	current: &Revision,
+	source: &Version,
+	config: &Value,
+	resolved: &(Entry, Vec<EntityRef>, Vec<DependencyBinding>),
+) -> Result<bool> {
+	let mut candidate = resolved.0.clone();
+	if current.source.digest == source.digest {
+		let mut declared = manifest(source)?.entity.config;
+		overlay_config(&mut declared, config)?;
+		keep_stored_defaults(&mut candidate, &declared, &current.entry);
+	}
+	Ok(same(current, &candidate, config, &resolved.2))
 }
 
 /// Naming a Tenant Secret needs `secret.use` on it, which is separate from

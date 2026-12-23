@@ -20,7 +20,7 @@ use aidash_server::{
 	transactions::{Mutation, Status, coordinator, participant},
 };
 use chrono::{Duration, Utc};
-use reinhardt::db::orm::{Model, execution::convert_values};
+use reinhardt::db::orm::Model;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder,
 	SimpleExpr,
@@ -72,9 +72,23 @@ async fn pending_run(node: &Node, id: Uuid, tool_calls: Value) {
 			"input_tokens":0,"output_tokens":0},"cursor":0
 	}))
 	.into();
+	let phase = json!(run.phase);
 	node.database
 		.fixture(async |tx| {
-			Run::objects().update_with_conn(tx, &run).await?;
+			aidash_server::database::lock_order::execute_update_for_mode(
+				tx,
+				aidash_server::database::lock_order::LockResource::TaskExecutions,
+				vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+				aidash_server::database::lock_order::LockMode::Update,
+				true,
+				|update| {
+					update
+						.value("phase", phase.as_str().unwrap())
+						.value("pending", run.pending.0.clone())
+						.and_where(Expr::col("id").eq(Expr::value(run.id)));
+				},
+			)
+			.await?;
 			Ok(())
 		})
 		.await;
@@ -148,24 +162,26 @@ async fn abort_records_a_durable_decision_while_recovery_owns_the_transition_lea
 	};
 	a.submit(&manifest).await;
 	steps(&a, manifest.id, 4).await; // Both votes are prepared, still undecided.
-	let mut transition = a.database.connection.begin().await.unwrap();
-	let key = SimpleExpr::FunctionCall(
-		Alias::new("hashtextextended").into_iden(),
-		vec![
-			Expr::value(format!("atomic:{}", manifest.id)).into(),
-			Expr::value(0_i64).into(),
-		],
-	);
-	let (sql, values) = Query::select()
-		.expr(SimpleExpr::FunctionCall(
-			Alias::new("pg_advisory_xact_lock").into_iden(),
-			vec![key],
-		))
-		.build(PostgresQueryBuilder);
-	transition
-		.execute(&sql, convert_values(values))
-		.await
-		.unwrap();
+	let mut transition =
+		a.f.store
+			.control_pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+	aidash_server::database::lock_order::advisory_xact(
+		transition.as_mut(),
+		aidash_server::database::lock_order::LockResource::AdvisoryAtomic,
+		aidash_server::database::lock_order::LockKey::Uuid(manifest.id),
+		vec![SimpleExpr::FunctionCall(
+			Alias::new("hashtextextended").into_iden(),
+			vec![
+				Expr::value(format!("atomic:{}", manifest.id)).into(),
+				Expr::value(0_i64).into(),
+			],
+		)],
+	)
+	.await
+	.unwrap();
 	// A recovery step can hold this lease during slow peer I/O. A durable abort
 	// must not be lost merely because that step is in flight.
 	let aborted = coordinator::abort(&a.f, manifest.id).await.unwrap();

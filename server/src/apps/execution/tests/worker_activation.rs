@@ -865,6 +865,8 @@ async fn atomic_deadlines_duplicates_quarantine_and_input_during_active_owner(
 	cleanup(f, &url, &schema).await;
 }
 
+// rstest injects each fixture as an argument.
+#[allow(clippy::too_many_arguments)]
 #[rstest::rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn broker_absence_reconnect_and_empty_storage_preserve_accepted_work(
@@ -1206,7 +1208,12 @@ async fn killed_after_ack_recovers_only_after_real_lease_expiry(
 	wait_count(&f, "state = 'claimed'", 1).await;
 	let leased = f.store.run(&TEST_FIXTURE, id).await.unwrap();
 	let owner = leased.lease_owner.unwrap();
-	let lease_until = leased.lease_until.unwrap();
+	let lease_until: chrono::DateTime<chrono::Utc> =
+		sqlx::query_scalar("SELECT until FROM run_leases WHERE run_id = $1")
+			.bind(id)
+			.fetch_one(f.store.pool.fixture_driver())
+			.await
+			.unwrap();
 	let stream = broker
 		.context
 		.get_stream(&broker.stream_name)
@@ -1560,7 +1567,16 @@ async fn startup_reconciliation_drains_all_batches(
 		.unwrap();
 	let runtime = aidash_server::activation::Runtime::new(f.clone(), settings, false);
 	let (stop, stopping) = tokio::sync::watch::channel(false);
-	let task = tokio::spawn(runtime.run(stopping));
+	let slot = f.store.run_drains.service_slot("activation");
+	let task = tokio::spawn(aidash_server::database::run_owner(
+		aidash_server::database::run_root(async move |outside| {
+			aidash_application::task_group::run_under_drain_slot(outside, &slot, move |child| {
+				Box::pin(runtime.run(child, stopping))
+			})
+			.await
+			.unwrap_or(Ok(()))
+		}),
+	));
 	let outcome = tokio::time::timeout(Duration::from_secs(5), async {
 		while count(&f, "reason = 'reconcile'").await < 257 {
 			tokio::time::sleep(Duration::from_millis(20)).await;

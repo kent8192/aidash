@@ -50,15 +50,19 @@ fn shared_settings() -> Result<Arc<settings::Settings>> {
 	Ok(SETTINGS.get_or_init(|| loaded).clone())
 }
 
+/// The one payment processor of this process. Every use of a Subscription, its
+/// changes and their reconciliation go through the same port.
+fn payment_state(pool: &aidash_server::database::native::Pool) -> Arc<dyn payments::PaymentState> {
+	Arc::new(payments::Mirror { pool: pool.clone() })
+}
+
 /// The use cases over this process's database, with the processor port its
 /// Subscriptions are read through.
 pub fn billing(f: &Federation) -> Result<service::Billing> {
 	Ok(service::Billing {
 		pool: f.store.control_pool.clone(),
 		settings: shared_settings()?,
-		payments: Arc::new(payments::Mirror {
-			pool: f.store.control_pool.clone(),
-		}),
+		payments: payment_state(&f.store.control_pool),
 		nodes: Arc::new(nodes::StoredNodes(f.store.control_pool.clone())),
 	})
 }
@@ -79,7 +83,7 @@ pub fn tier_limits(
 	Ok(Arc::new(gate::Gate {
 		pool: pool.clone(),
 		settings: shared_settings()?,
-		payments: Arc::new(payments::Mirror { pool }),
+		payments: payment_state(&pool),
 		offering,
 	}))
 }
@@ -93,7 +97,7 @@ pub fn install_with(store: &mut Store, settings: Arc<settings::Settings>, offeri
 	store.admission = Arc::new(gate::Gate {
 		pool: pool.clone(),
 		settings,
-		payments: Arc::new(payments::Mirror { pool }),
+		payments: payment_state(&pool),
 		offering,
 	});
 }
