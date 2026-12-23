@@ -20,11 +20,12 @@ use aidash_domain::{
 	TaskModel,
 	apps::{AppDutyTemplate, AppManifest, DutyDraft},
 	nodes::NodeName,
-	registry::EntityRef,
+	registry::{EntityRef, rules::digest},
 };
 use chrono::Utc;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
@@ -44,12 +45,28 @@ pub struct DutyDraftRequest {
 #[serde(deny_unknown_fields)]
 pub struct CreateAppDutyRequest {
 	pub draft: DutyDraftRequest,
-	/// The template version the person was shown. Another one is refused, so
-	/// they never create a Duty they did not read.
-	pub template_version: String,
+	/// The `digest` of the draft the person was shown. Another draft is
+	/// refused, so they never create a Duty they did not read.
+	pub digest: String,
 	pub agent: EntityRef,
 	#[serde(default)]
 	pub task_model: Option<TaskModel>,
+}
+
+/// A draft as a person is shown it.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ShownDutyDraft {
+	#[serde(flatten)]
+	pub draft: DutyDraft,
+	/// Names everything the draft says, and the app version that says it.
+	pub digest: String,
+}
+
+impl ShownDutyDraft {
+	fn new(manifest: &AppManifest, draft: DutyDraft) -> Self {
+		let digest = digest(&json!([manifest.id, manifest.version, draft]));
+		Self { draft, digest }
+	}
 }
 
 /// The Duty a person created from a template.
@@ -118,7 +135,7 @@ async fn draft_in(
 	builtins: &[BuiltinAppPackage],
 	placement: Uuid,
 	request: DutyDraftRequest,
-) -> TenantAppsResult<(NodeName, DutyDraft)> {
+) -> TenantAppsResult<(NodeName, ShownDutyDraft)> {
 	let tenant = access.identity.tenant.clone();
 	let viewer = access.identity.subject.clone();
 	let node = NodeName::parse(&request.node).map_err(Error::from)?;
@@ -143,7 +160,7 @@ async fn draft_in(
 	let draft = template
 		.render(&manifest, &node, request.params)
 		.map_err(invalid)?;
-	Ok((node, draft))
+	Ok((node, ShownDutyDraft::new(&manifest, draft)))
 }
 
 /// The Duty a template makes with these blanks. Nothing is stored.
@@ -154,7 +171,7 @@ pub async fn draft(
 	builtins: &[BuiltinAppPackage],
 	placement: Uuid,
 	request: DutyDraftRequest,
-) -> TenantAppsResult<DutyDraft> {
+) -> TenantAppsResult<ShownDutyDraft> {
 	scoped(outside, f, identity, async |access| {
 		Ok(draft_in(access, builtins, placement, request).await?.1)
 	})
@@ -171,13 +188,14 @@ pub async fn create(
 	request: CreateAppDutyRequest,
 ) -> TenantAppsResult<CreatedAppDuty> {
 	let created = scoped(outside, f, identity, async |access| {
-		let (node, draft) = draft_in(access, builtins, placement, request.draft).await?;
-		if draft.template_version != request.template_version {
+		let (node, shown) = draft_in(access, builtins, placement, request.draft).await?;
+		if shown.digest != request.digest {
 			return Err(TenantAppsError::conflict(
 				"DUTY_TEMPLATE_CHANGED",
 				"the app was updated; read the Duty again before creating it",
 			));
 		}
+		let draft = shown.draft;
 		let mut definition = draft.definition;
 		definition.agent = Some(request.agent);
 		definition.task_model = request.task_model;

@@ -328,7 +328,9 @@ async fn register_with(
 	let mut duty = Duty {
 		id: Uuid::new_v4(),
 		thread_id: own,
-		origin_thread_id: opened.is_none().then_some(thread),
+		// `thread` is the Duty's own when it was registered from none: an origin
+		// marks a Thread the Duty opened, which goes to its successor with it.
+		origin_thread_id: Some(thread),
 		requester,
 		credential_id: scope.requester_credential().await?,
 		definition,

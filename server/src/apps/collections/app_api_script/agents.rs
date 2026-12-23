@@ -274,7 +274,18 @@ async fn create(
 		Target::Registry(_) => None,
 	};
 	if let Some(known) = script_tools::agent_call(&mut **access.tx, &tenant, task.id).await? {
-		if known.output_schema != output_schema
+		let other_agent = match (&target, known.run_id) {
+			(Target::Registry(named), Some(_)) => {
+				let run = run_of_task(access, task.id).await?;
+				run.agent_id != named.id
+					|| (!named.is_latest() && run.agent_version != named.version)
+			}
+			_ => false,
+		};
+		if other_agent
+			|| task.title != input.title
+			|| task.description != input.prompt
+			|| known.output_schema != output_schema
 			|| known.event_key != event_key
 			|| known.draft_digest != draft_digest
 		{

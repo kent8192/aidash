@@ -1,6 +1,6 @@
 //! OpenAPI contract registration for Tenant Apps REST endpoints (#1658).
 use super::{
-	duty_drafts::{CreateAppDutyRequest, CreatedAppDuty, DutyDraftRequest},
+	duty_drafts::{CreateAppDutyRequest, CreatedAppDuty, DutyDraftRequest, ShownDutyDraft},
 	service::{
 		AppPlacementDto, AppTicketResponseDto, CreatePlacementRequest, IssueTicketRequest,
 		PlacementAuditEntryDto, SelectServingVersionRequest, ServingVersionDto, SetAlwaysOnRequest,
@@ -9,7 +9,6 @@ use super::{
 	views::{self, NodeQuery},
 };
 use crate::{Result, config::openapi::Contracts};
-use aidash_domain::apps::DutyDraft;
 use reinhardt::rest::openapi::OpenApiSchema;
 
 pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) -> Result<()> {
@@ -94,7 +93,7 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 
 	contracts.path(document, views::draft_duty, &["Uuid"])?;
 	contracts.request::<_, DutyDraftRequest>(document, views::draft_duty)?;
-	contracts.response::<_, DutyDraft>(document, views::draft_duty, 200, json)?;
+	contracts.response::<_, ShownDutyDraft>(document, views::draft_duty, 200, json)?;
 
 	contracts.path(document, views::create_duty, &["Uuid"])?;
 	contracts.request::<_, CreateAppDutyRequest>(document, views::create_duty)?;

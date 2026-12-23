@@ -16,7 +16,7 @@ import { ApiError } from "../transport";
 import { useI18n } from "../ui";
 import { createAppDuty, draftAppDuty } from "./api";
 import { tenantAppsCopy } from "./copy";
-import { whenLines, type DutyDraftRequest } from "./duty-draft";
+import { programs, whenLines, type DutyDraftRequest } from "./duty-draft";
 
 function reasonOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -67,7 +67,7 @@ export function AppDutyDialog({
       const created = await staffing.run((fields) =>
         createAppDuty(placementId, {
           draft: request,
-          template_version: shown.template_version,
+          digest: shown.digest,
           agent,
           ...fields,
         }),
@@ -90,6 +90,9 @@ export function AppDutyDialog({
   }
 
   const when = draft.data ? whenLines(draft.data, locale === "ja-JP") : [];
+  const { code, tools } = draft.data
+    ? programs(draft.data)
+    : { code: [], tools: [] };
   return (
     <Dialog
       open
@@ -125,11 +128,24 @@ export function AppDutyDialog({
                   ))}
                 </ul>
               </dd>
+              {tools.length > 0 && (
+                <>
+                  <dt className="text-muted-foreground">{copy.dutyTools}</dt>
+                  <dd>
+                    <ul className="grid gap-0.5 break-all font-mono text-xs">
+                      {tools.map((tool) => (
+                        <li key={tool}>{tool}</li>
+                      ))}
+                    </ul>
+                  </dd>
+                </>
+              )}
             </dl>
-            <details className="rounded-md border border-border px-3 py-2 text-xs">
-              <summary className="cursor-pointer font-medium">
-                {copy.dutyInstructions}
-              </summary>
+            <section
+              aria-label={copy.dutyInstructions}
+              className="rounded-md border border-border px-3 py-2 text-xs"
+            >
+              <p className="font-medium">{copy.dutyInstructions}</p>
               <p className="mt-2 whitespace-pre-wrap">
                 {draft.data.definition.mission}
               </p>
@@ -138,7 +154,21 @@ export function AppDutyDialog({
                   {draft.data.definition.procedure}
                 </p>
               )}
-            </details>
+            </section>
+            {code.map(({ role, script }) => (
+              <details
+                key={role}
+                className="rounded-md border border-border px-3 py-2 text-xs"
+              >
+                <summary className="cursor-pointer font-medium">
+                  {role === "router" ? copy.dutyRouter : copy.dutyWatcher} (
+                  {script.language})
+                </summary>
+                <pre className="mt-2 max-h-60 overflow-auto font-mono">
+                  {script.source}
+                </pre>
+              </details>
+            ))}
             {staffing.loading && <Loading />}
             {staffing.fields}
             <Hint>{copy.dutyAsYou}</Hint>

@@ -125,7 +125,7 @@ async function mockTenantAppsDashboard(
     cookieDropped?: boolean;
     iframeCookieDropHtml?: boolean;
     /** The template version each draft answers with, in turn. */
-    templateVersions?: string[];
+    draftDigests?: string[];
   } = {},
 ) {
   const apps = structuredClone(sampleApps);
@@ -262,7 +262,8 @@ async function mockTenantAppsDashboard(
       return route.fulfill({
         json: {
           template_id: "follow",
-          template_version: options.templateVersions?.shift() ?? "1.0.0",
+          template_version: "1.0.0",
+          digest: options.draftDigests?.shift() ?? "sha256:shown",
           name: "Follow late invoices",
           description: "Tells you when an invoice is late.",
           node: defaultNode.name,
@@ -270,8 +271,10 @@ async function mockTenantAppsDashboard(
             title: "Late invoices",
             mission: "Watch the invoices board.",
             procedure: "Compare every due date with today.",
+            router_tool: "acme/invoice-board.sort@1.0.0",
             watcher: {
               every_seconds: 900,
+              script: { language: "python", source: "print([])" },
               cron: { expression: "0 9 * * 1", time_zone: "Asia/Tokyo" },
             },
           },
@@ -282,7 +285,7 @@ async function mockTenantAppsDashboard(
     if (path === "/api/app-placements/plc-invoice/duties") {
       const body = request.postDataJSON();
       mutations.push({ method, path, body });
-      if (body.template_version === "0.9.0")
+      if (body.digest === "sha256:stale")
         return route.fulfill({
           status: 409,
           json: { code: "DUTY_TEMPLATE_CHANGED", error: "read it again" },
@@ -513,7 +516,7 @@ test("an app sets up a Duty only after the person read it and chose an Agent", a
   page,
 }) => {
   const { mutations } = await mockTenantAppsDashboard(page, {
-    templateVersions: ["0.9.0", "1.0.0"],
+    draftDigests: ["sha256:stale", "sha256:shown"],
   });
   await page.goto(`/nodes/${defaultNode.name}/apps/plc-invoice`);
   const app = page.frameLocator('iframe[title="Invoices Queue"]');
@@ -541,6 +544,11 @@ test("an app sets up a Duty only after the person read it and chose an Agent", a
   await expect(
     dialog.getByText("when a Task of another Duty ends"),
   ).toBeVisible();
+  // Everything the Duty will do is on the screen before it can be created.
+  await expect(dialog.getByText("Watch the invoices board.")).toBeVisible();
+  await expect(dialog.getByText("acme/invoice-board.sort@1.0.0")).toBeVisible();
+  await dialog.getByText("Code that checks on a schedule").click();
+  await expect(dialog.getByText("print([])")).toBeVisible();
   const create = dialog.getByRole("button", { name: "Create" });
   await expect(create).toBeDisabled();
   await dialog.getByLabel("Agent ID").fill("clerk");
@@ -562,9 +570,9 @@ test("an app sets up a Duty only after the person read it and chose an Agent", a
   const agent = { id: "clerk", version: "1.0.0" };
   expect(mutations.map((entry) => entry.body)).toEqual([
     draft,
-    { draft, template_version: "0.9.0", agent },
+    { draft, digest: "sha256:stale", agent },
     draft,
-    { draft, template_version: "1.0.0", agent },
+    { draft, digest: "sha256:shown", agent },
   ]);
 });
 
