@@ -318,7 +318,8 @@ pub fn copy_would_disclose() -> serde_json::Value {
 		"error": {
 			"code": "copy_would_disclose",
 			"message": "Read the file without copying it, or use a named Scratch Space whose members can all read it."
-		}
+		},
+		"refusal": aidash_domain::capabilities::faults::PodFault::CopyWouldDisclose.refusal(),
 	})
 }
 
