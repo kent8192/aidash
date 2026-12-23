@@ -23,7 +23,7 @@ use aidash_domain::{
 		edit::{Amend, Operation, Proposal, Target},
 	},
 	registry::rules::digest,
-	tool::preinstalled::MemoryGroup,
+	tool::{KnowledgeRefusal, Settlement, preinstalled::MemoryGroup},
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -222,9 +222,10 @@ async fn apply(
 		);
 	}
 	if revision != edit.expected_revision {
-		return Ok(
-			json!({"error":{"kind":"revision_conflict","current_revision":revision,"message":"Re-read the document and re-evaluate the change before retrying."}}),
-		);
+		return Ok(KnowledgeRefusal::MemoryRevisionConflict {
+			current_revision: revision,
+		}
+		.receipt(Settlement::Rejected));
 	}
 	let active = repo::active(tx, &doc, true).await?;
 	if !unchanged || !inputs.covers(tx, &doc, &active).await? {

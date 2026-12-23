@@ -257,6 +257,14 @@ impl<'a> Executor<'a> {
 				if message == aidash_domain::federation::tool_lists::UNAVAILABLE_TOOL {
 					return refused(CallError::RemoteToolUnavailable, false);
 				}
+				// The Binding refuses this before the tool that would type it is reached.
+				if message == "INVALID_SKILL_DIGEST" {
+					return Ok(Err(boundary::classified(
+						&aidash_domain::tool::KnowledgeRefusal::of_invalid(&message),
+						phase,
+						false,
+					)));
+				}
 				let message =
 					match aidash_application::capabilities::input_correction::guidance(&message) {
 						Some(guidance) => format!("{message}. {guidance}"),

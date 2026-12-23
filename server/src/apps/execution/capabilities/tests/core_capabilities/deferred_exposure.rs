@@ -703,9 +703,13 @@ async fn deferred_invocation_rejections_keep_unloaded_capabilities_unavailable(
 		})
 		.collect::<Vec<_>>();
 	assert_eq!(outcomes.len(), 6, "{outcomes:?}");
-	let error = |index: usize| outcomes[index].1["error"].as_str().unwrap_or_default();
-	assert_eq!(error(0), "UNKNOWN_CAPABILITY", "{outcomes:?}");
-	assert_eq!(error(1), "UNKNOWN_CAPABILITY", "{outcomes:?}");
+	let error = |index: usize| {
+		outcomes[index].1["error"]["code"]
+			.as_str()
+			.unwrap_or_default()
+	};
+	assert_eq!(error(0), "capability_unknown", "{outcomes:?}");
+	assert_eq!(error(1), "capability_unknown", "{outcomes:?}");
 	assert_eq!(
 		outcomes[2].1["error"]["code"], "capability_not_loaded",
 		"{outcomes:?}"
@@ -714,8 +718,8 @@ async fn deferred_invocation_rejections_keep_unloaded_capabilities_unavailable(
 		outcomes[3].1["error"]["message"], "This Run has no tool named skill_load.",
 		"{outcomes:?}"
 	);
-	assert_eq!(error(4), "MANDATORY_EXPOSURE");
-	assert!(error(5).contains("CAPABILITY_CHANGED"), "{outcomes:?}");
+	assert_eq!(error(4), "capability_mandatory");
+	assert_eq!(error(5), "capability_changed", "{outcomes:?}");
 	assert!(finished.context.exposure.is_empty());
 	for body in d.requests() {
 		let names = tool_names(&body);
@@ -935,7 +939,7 @@ async fn deferred_discovery_never_reveals_foreign_unbound_or_unapproved_entries(
 			"capability_describe"
 				if FORGED.contains(&call["arguments"]["alias"].as_str().unwrap()) =>
 			{
-				assert_eq!(result["error"], "UNKNOWN_CAPABILITY", "{result}");
+				assert_eq!(result["error"]["code"], "capability_unknown", "{result}");
 			}
 			"capability_describe" => assert!(!leaked(result), "{result}"),
 			name => panic!("unexpected call {name}"),
@@ -1492,14 +1496,9 @@ async fn legacy_skill_load_selects_by_skill_id_and_resumes_after_a_repeat_pause(
 	let refused = results(&context, "skill_load");
 	assert_eq!(refused.len(), 3, "{context}");
 	for result in &refused {
-		let error = result["error"].as_str().unwrap_or_default();
-		assert!(
-			error.starts_with("INVALID_SKILL_DIGEST")
-				&& error.contains("leave out expected_digest"),
-			"{result}"
-		);
+		assert_eq!(result["error"]["code"], "skill_digest_invalid", "{result}");
 	}
-	assert!(refused[1]["warning"].is_string(), "{}", refused[1]);
+	assert!(refused[1]["notice"].is_string(), "{}", refused[1]);
 
 	let (status, resumed) = request(
 		&d.c.app,
@@ -2377,7 +2376,7 @@ async fn conducted_participant_refuses_unbound_or_unapproved_skills(
 	let loaded = results(&context, "capability_load");
 	assert_eq!(loaded.len(), 1);
 	assert!(
-		loaded[0]["error"].is_string(),
+		loaded[0]["status"] == "rejected",
 		"unbound capability_load must be refused: {loaded:?}"
 	);
 	d.close().await;

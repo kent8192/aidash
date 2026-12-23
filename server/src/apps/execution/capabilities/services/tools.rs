@@ -43,6 +43,23 @@ impl Tool for CoreTool {
 		input: Value,
 		key: &str,
 	) -> Result<Value> {
+		let result = self.call(outside, ctx, input, key).await;
+		// Only this family's errors make the round trip; the others stay as they are.
+		if !aidash_domain::tool::is_knowledge_tool(self.name) {
+			return result;
+		}
+		aidash_application::tools::knowledge::settle(self.name, result.map_err(Into::into))
+			.map_err(Into::into)
+	}
+}
+impl CoreTool {
+	async fn call(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		ctx: &ToolContext,
+		input: Value,
+		key: &str,
+	) -> Result<Value> {
 		if self.name == "skill_read" && input.get("skill").is_some() {
 			return crate::tool::builtins()
 				.get("skill_read")

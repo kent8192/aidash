@@ -119,7 +119,9 @@ impl Tool for Builtin {
 	) -> Result<Value> {
 		outside.assert_current_task("Builtin::invoke");
 		let operations = crate::apps::execution::repositories::tools::Operations(ctx.clone());
-		self.0
+		let name = self.0.name;
+		let result = self
+			.0
 			.invoke(
 				outside,
 				&aidash_application::tools::ToolContext {
@@ -129,8 +131,8 @@ impl Tool for Builtin {
 				input,
 				key,
 			)
-			.await
-			.map_err(Into::into)
+			.await;
+		aidash_application::tools::knowledge::settle(name, result).map_err(Into::into)
 	}
 }
 pub fn builtins() -> BTreeMap<String, Arc<dyn Tool>> {

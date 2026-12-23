@@ -9,6 +9,7 @@ use aidash_application::{
 	},
 	tenancy::{DeploymentScopeReason, TenancyScope},
 };
+use aidash_domain::tool::{KnowledgeRefusal, Settlement};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -257,13 +258,8 @@ fn text_limit(output_bytes: u64) -> Result<usize> {
 		.ok_or_else(|| Error::Invalid("JOURNAL_OUTPUT_LIMIT".into()))
 }
 
-fn call_error(code: &str, message: &str) -> Value {
-	json!({"error":aidash_domain::capabilities::errors::CapabilityError {
-		code: code.into(),
-		message: message.into(),
-		retryable: false,
-		details: None,
-	}})
+fn call_error(refusal: KnowledgeRefusal) -> Value {
+	refusal.receipt(Settlement::Failed)
 }
 
 pub(crate) async fn execute(
@@ -344,10 +340,7 @@ pub(crate) async fn execute(
 			return Ok(scope.record.data["discarded_call_result"].clone());
 		}
 		if scope.record.state == DISCARD_PENDING {
-			return Ok(call_error(
-				"JOURNAL_TERMINATION_UNCONFIRMED",
-				"The previous Journal Query kernel is still being stopped. Use another approach for now.",
-			));
+			return Ok(KnowledgeRefusal::JournalKernelStopping.receipt(Settlement::Rejected));
 		}
 	}
 	if scope.record.data["profile"] != "journal_eval" {
@@ -414,9 +407,8 @@ pub(crate) async fn execute(
 	if matches!(opened, OpenSession::Reset { .. }) {
 		core_records::update(&mut access, &mut scope.record).await?;
 		access.finish(Ok(())).await?;
-		return Ok(
-			json!({"session_reset":true,"session_id":session,"error":{"code":"SESSION_RESET"}}),
-		);
+		// The new kernel is kept; the cell of this call was never sent.
+		return Ok(KnowledgeRefusal::JournalSessionReset.receipt(Settlement::Rejected));
 	}
 	if !same {
 		let epoch = scope.record.data["epoch"]
@@ -459,10 +451,7 @@ pub(crate) async fn execute(
 		Some("accepted" | "starting" | "running" | "finishing" | "cancelling")
 	) {
 		if tokio::time::Instant::now() >= deadline {
-			let output = call_error(
-				"JOURNAL_OPERATION_PENDING",
-				"The Runner did not settle the Journal Query before the wait expired. No cell output is available. The kernel is being stopped.",
-			);
+			let output = call_error(KnowledgeRefusal::JournalCellPending);
 			discard_operation(outside, store, run.id, &admitted, Some(&output)).await?;
 			return Ok(output);
 		}
@@ -479,10 +468,7 @@ pub(crate) async fn execute(
 			{
 				// The kernel may still run. Fence the operation for
 				// reclamation and let the Run continue with a call error.
-				let output = call_error(
-					"JOURNAL_TERMINATION_UNCONFIRMED",
-					"The Journal Query cell did not finish and its kernel is still being stopped. No cell output is available. Use another approach for now.",
-				);
+				let output = call_error(KnowledgeRefusal::JournalKernelNotStopped);
 				discard_operation(outside, store, run.id, &admitted, Some(&output)).await?;
 				return Ok(output);
 			}

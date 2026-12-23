@@ -269,7 +269,10 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		}))
 		.await
 		.unwrap();
-	assert_eq!(reset["error"]["code"], "SESSION_RESET");
+	assert_eq!(
+		reset["refusal"]["knowledge"]["reason"],
+		"journal_session_reset"
+	);
 	c.f.store
 		.invocation_finish(&TEST_FIXTURE, &run, worker, "journal-reset", &reset)
 		.await
@@ -398,8 +401,10 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		}))
 		.await
 		.unwrap();
-	assert_eq!(recovered["error"]["code"], "SESSION_RESET");
-	assert_ne!(recovered["session_id"], sessions[2]);
+	assert_eq!(
+		recovered["refusal"]["knowledge"]["reason"],
+		"journal_session_reset"
+	);
 	let fresh =
 		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 			tool.invoke(outside, &context, input, key).await
@@ -467,8 +472,10 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		}))
 		.await
 		.unwrap();
-	assert_eq!(output["error"]["code"], "JOURNAL_OPERATION_PENDING");
-	assert_eq!(output["error"]["retryable"], false);
+	assert_eq!(
+		output["refusal"]["knowledge"]["reason"],
+		"journal_cell_pending"
+	);
 	// A worker can lose its lease before committing the tool result.
 	let replay =
 		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
@@ -511,7 +518,10 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		}))
 		.await
 		.unwrap();
-	assert_eq!(busy["error"]["code"], "JOURNAL_TERMINATION_UNCONFIRMED");
+	assert_eq!(
+		busy["refusal"]["knowledge"]["reason"],
+		"journal_kernel_stopping"
+	);
 	let session_id = {
 		let calls = calls.lock().unwrap();
 		let submissions: Vec<_> = calls
@@ -582,8 +592,10 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		}))
 		.await
 		.unwrap();
-	assert_eq!(reset["error"]["code"], "SESSION_RESET");
-	assert_ne!(reset["session_id"], session_id);
+	assert_eq!(
+		reset["refusal"]["knowledge"]["reason"],
+		"journal_session_reset"
+	);
 	// A completed cell leaves its receipt pending until the worker commits the
 	// invocation; commit it as the worker does, so the next call may proceed.
 	let key = "journal-after-reset";
@@ -638,8 +650,10 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		}))
 		.await
 		.unwrap();
-	assert_eq!(output["error"]["code"], "JOURNAL_TERMINATION_UNCONFIRMED");
-	assert_eq!(output["error"]["retryable"], false);
+	assert_eq!(
+		output["refusal"]["knowledge"]["reason"],
+		"journal_kernel_not_stopped"
+	);
 	let replay =
 		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 			tool.invoke(outside, &context, input.clone(), key).await
@@ -694,7 +708,10 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		}))
 		.await
 		.unwrap();
-	assert_eq!(reset["error"]["code"], "SESSION_RESET");
+	assert_eq!(
+		reset["refusal"]["knowledge"]["reason"],
+		"journal_session_reset"
+	);
 
 	use reinhardt::query::{
 		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
@@ -858,9 +875,9 @@ async fn journal_pages_and_cells_export_only_the_selected_public_event(
 				.await
 		}))
 		.await
-		.unwrap_err();
-	assert!(
-		refused.to_string().contains("JOURNAL_EXPORT_LIMIT"),
+		.unwrap();
+	assert_eq!(
+		refused["refusal"]["knowledge"]["reason"], "journal_export_limit",
 		"{refused}"
 	);
 	assert_eq!(runner.calls_to("/v1/operations").count(), 0);
@@ -982,10 +999,9 @@ async fn journal_lifecycle_expiration_is_not_an_empty_tool_result(
 			.await
 			.unwrap();
 			assert_eq!(
-				response["error"]["code"], "journal_expired",
+				response["refusal"]["knowledge"]["reason"], "journal_expired",
 				"{name}: {response}"
 			);
-			assert_eq!(response["error"]["retryable"], false);
 			assert!(response.get("results").is_none() && response.get("text").is_none());
 		}
 	}

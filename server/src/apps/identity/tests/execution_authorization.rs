@@ -436,8 +436,8 @@ async fn scoped_worker_recovers_from_a_missing_skill_path_and_reads_an_approved_
 	);
 	let run = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
 	assert_eq!(
-		first_result(&json!(run.context))["event"]["result"]["error"]["quotes"][0]["text"],
-		"Skill file not found: references/missing.md"
+		first_result(&json!(run.context))["event"]["result"]["error"]["code"],
+		"skill_file_unavailable"
 	);
 	assert!(
 		Harness {

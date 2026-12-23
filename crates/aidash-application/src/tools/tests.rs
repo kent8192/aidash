@@ -455,7 +455,10 @@ async fn builtin_memory_failures_are_tool_data(mut fixture: Fixture) {
 	)
 	.await
 	.unwrap();
-	assert_eq!(result["error"]["kind"], "memory_unavailable");
+	assert_eq!(
+		result["refusal"]["knowledge"]["reason"],
+		"memory_unavailable"
+	);
 }
 
 #[rstest]
@@ -3100,7 +3103,7 @@ async fn memory_lookup_redacts_failures_and_rechecks_a_loaded_agents_exclusion(
 	.unwrap();
 	assert_eq!(
 		result,
-		json!({"error":{"kind":"memory_unavailable","message":"The memory operation failed."}})
+		json!({"status":"failed","refusal":{"knowledge":{"reason":"memory_unavailable"}}})
 	);
 	let agent = snapshot
 		.definitions

@@ -1,5 +1,6 @@
 //! Isolated transport for a previously admitted Journal cell.
 use crate::{Error, Result, ports::capabilities::runner::RunnerTransport};
+use aidash_domain::tool::{KnowledgeRefusal, Settlement};
 use aidash_runner_protocol::isolated::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -184,7 +185,16 @@ pub fn output(observed: &Value, maximum: usize) -> Result<Value> {
 	};
 	let mut result = json!({"contract":"aidash.journal.query/1", "stdout": &text[..end], "truncated": observed["truncated"] == true || end < text.len()});
 	if observed["status"] == "failed" {
-		result["error"] = json!({"message":observed["error"]["message"].as_str().unwrap_or("Cell failed").chars().take(256).collect::<String>()});
+		return Ok(KnowledgeRefusal::JournalCellFailed {
+			error: observed["error"]["message"]
+				.as_str()
+				.unwrap_or_default()
+				.chars()
+				.take(256)
+				.collect(),
+			stdout: text[..end].to_owned(),
+		}
+		.receipt(Settlement::Failed));
 	}
 	Ok(result)
 }
