@@ -509,8 +509,15 @@ mod destinations {
 		});
 		let endpoint = format!("http://127.0.0.1:{port}");
 
-		let receipt = tools(&[&endpoint])
-			.invoke(&http(endpoint.clone()), json!({}), "key", None)
+		let receipt =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					tools(&[&endpoint])
+						.invoke(outside, &http(endpoint.clone()), json!({}), "key", None)
+						.await
+				},
+			))
 			.await
 			.unwrap();
 

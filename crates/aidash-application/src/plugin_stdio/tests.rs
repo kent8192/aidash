@@ -849,18 +849,18 @@ async fn a_server_result_that_reports_a_failure_of_aidash_is_done() {
 	pod.answer(Ok(claimed.clone()));
 
 	// Act
-	let receipt = sessions
-		.call(
-			run(),
-			&server(),
-			&node(),
-			"search",
-			&digest(),
-			json!({}),
-			"k1",
-		)
-		.await
-		.unwrap();
+	let receipt = call_of(
+		sessions.as_ref(),
+		run(),
+		&server(),
+		&node(),
+		"search",
+		&digest(),
+		json!({}),
+		"k1",
+	)
+	.await
+	.unwrap();
 
 	// Assert
 	assert_eq!(
