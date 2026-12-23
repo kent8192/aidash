@@ -1352,10 +1352,20 @@ impl Service {
 				cleaned = true;
 			}
 			State::Active => {
+				let versions = self
+					.store
+					.versions(&row.tenant, &row.secret_resource)
+					.await?;
+				// Listed first, then confirmed: see `settle_versions`.
+				self.repository
+					.by_id_fenced(&row.tenant, claim, row.id)
+					.await?
+					.ok_or_else(|| Error::NotFound("Tenant Secret".into()))?
+					.check_revision(row.revision)?;
 				settle_versions(
 					self.store.as_ref(),
 					&row.tenant,
-					&row.secret_resource,
+					versions,
 					row.require_active()?,
 					candidate.pinned_version.as_deref().filter(|_| abandoned),
 				)

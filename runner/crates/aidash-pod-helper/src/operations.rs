@@ -192,14 +192,15 @@ fn python(mode: &str, uid: &str) -> Result<Value> {
 	child.wait()?;
 	Ok(json!({"available":false}))
 }
-fn touch(id: &str) -> Result<()> {
+/// Leave a stop request that the supervisor finds, also one that starts later.
+fn touch(id: &str, request: &str) -> Result<()> {
 	File::options()
 		.write(true)
 		.create(true)
 		.truncate(false)
 		.mode(0o600)
 		.custom_flags(libc::O_NOFOLLOW)
-		.open(path(id, "stop"))?;
+		.open(path(id, request))?;
 	Ok(())
 }
 pub fn run(args: &[&str]) -> Result<()> {
@@ -244,17 +245,22 @@ pub fn run(args: &[&str]) -> Result<()> {
 					pod(rest.first().copied().unwrap_or(&uid))?;
 					let created = claim(id, Some(&uid))?;
 					if created || rest.len() == 1 {
-						touch(id)?
+						touch(id, "stop")?
 					}
 					json!({"created":created})
 				}
-				("stop" | "forget", [] | [_]) => {
+				("stop" | "stop-command" | "forget", [] | [_]) => {
 					if let Some(uid) = rest.first() {
 						pod(uid)?
 					}
 					if *op == "stop" {
-						touch(id)?;
+						touch(id, op)?;
 						state(id, true)?;
+					} else if *op == "stop-command" {
+						// The supervisor also watches what the command left running, so
+						// only it can tell whether there is still a command to stop.
+						touch(id, op)?;
+						ensure!(state(id, false)?["running"] == true, "no supervisor");
 					} else {
 						for suffix in [
 							"started",

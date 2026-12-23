@@ -301,11 +301,20 @@ impl Service {
 		moved: Vec<String>,
 	) {
 		let result = async {
+			// The Store is listed before the pins are read. While the claim is still
+			// ours, only an earlier holder or this save wrote a listed version, and
+			// neither can pin it any more: what is destroyed below stays unpinned
+			// even if the claim expires and another save commits meanwhile.
+			let mut listed = Vec::with_capacity(moved.len());
+			for resource in moved {
+				let versions = self.store.versions(tenant, &resource).await?;
+				listed.push((resource, versions));
+			}
 			let rows = self.repository.list_fenced(tenant, person, claim).await?;
-			for resource in &moved {
+			for (resource, versions) in &listed {
 				match rows.iter().find(|row| &row.secret_resource == resource) {
 					Some(row) if !deleted(row) => {
-						self.drop_old_versions(tenant, resource, &row.pinned_version)
+						self.drop_old_versions(tenant, versions, &row.pinned_version)
 							.await;
 					}
 					// The save that made the resource was refused, or the row was
@@ -320,14 +329,14 @@ impl Service {
 			tracing::warn!("old Saved Site Sign-in versions were not checked");
 		}
 	}
-	/// Destroys every version of a resource but the pinned one. Called while
-	/// holding the person's durable claim. A failure leaves a stale version for
-	/// the next save.
-	async fn drop_old_versions(&self, tenant: &str, resource: &str, keep: &str) {
+	/// Destroys every listed version but the pinned one. `listed` was read before
+	/// the pin (see [`Self::drop_unpinned_versions`]); a version written later is
+	/// not touched. A failure leaves a stale version for the next save.
+	async fn drop_old_versions(&self, tenant: &str, listed: &[String], keep: &str) {
 		let result = async {
-			for version in self.store.versions(tenant, resource).await? {
+			for version in listed {
 				if version != keep {
-					self.store.destroy(tenant, &version).await?;
+					self.store.destroy(tenant, version).await?;
 				}
 			}
 			Result::Ok(())

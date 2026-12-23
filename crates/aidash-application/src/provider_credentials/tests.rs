@@ -7,6 +7,8 @@ struct Data {
 	commit_failure: bool,
 	/// The next commit takes effect and then loses its answer.
 	lost_answer: bool,
+	/// Another worker took the claim over: the current holder's reads fail.
+	claim_lost: bool,
 	events: Vec<(Uuid, String, i64)>,
 	rows: BTreeMap<Uuid, ProviderCredential>,
 	bindings: BTreeMap<String, Binding>,
@@ -79,6 +81,9 @@ impl Repository for Repo {
 		_claim: Claim,
 		id: Uuid,
 	) -> Result<ProviderCredential> {
+		if self.0.lock().await.claim_lost {
+			return Err(Error::Conflict("claim lost".into()));
+		}
 		self.get(tenant, id).await
 	}
 	async fn bindings_fenced(&self, tenant: &str, _claim: Claim) -> Result<Vec<Binding>> {
@@ -179,6 +184,9 @@ impl Repository for Repo {
 
 #[derive(Clone, Default)]
 struct FakeStore {
+	/// While the Store is listed next, the claim is taken over and a newer
+	/// version is stored and pinned in this repository.
+	overtaking: Arc<Mutex<Option<Repo>>>,
 	state: Arc<Mutex<StoredSecrets>>,
 	disable_failure: Arc<Mutex<Option<String>>>,
 	version_lists: Arc<Mutex<Vec<String>>>,
@@ -213,6 +221,18 @@ impl Store for FakeStore {
 	}
 	async fn versions(&self, _tenant: &str, resource: &str) -> Result<Vec<String>> {
 		self.version_lists.lock().await.push(resource.into());
+		if let Some(repo) = self.overtaking.lock().await.take() {
+			let value = SecretString::from("newest-secret-value".to_owned());
+			let version = self.add_version("alpha", resource, &value).await?;
+			let mut data = repo.0.lock().await;
+			data.claim_lost = true;
+			for row in data.rows.values_mut() {
+				if row.secret_resource == resource {
+					row.pinned_version = Some(version.clone());
+					row.revision += 1;
+				}
+			}
+		}
 		Ok(self
 			.state
 			.lock()
@@ -1461,4 +1481,22 @@ async fn supplied_keys_record_their_origin_and_keep_no_digest() {
 	let json = serde_json::to_string(&replaced).unwrap();
 	assert!(json.contains("\"key_origin\":\"host_access\""));
 	assert!(!json.contains("host-provider-key"));
+}
+
+/// Listing the Store outlasted the claim and a rotation committed meanwhile.
+#[tokio::test]
+async fn a_cleanup_whose_claim_expired_keeps_the_rotated_key() {
+	// Arrange
+	let (service, repo, store) = service();
+	let id = create(&service, "alpha").await.provider_credential.id;
+	*store.overtaking.lock().await = Some(repo.clone());
+	// Act
+	let result = service.reconcile_page(None).await.unwrap();
+	// Assert
+	assert_eq!(result.failed, 1);
+	let pinned = repo.0.lock().await.rows[&id].pinned_version.clone();
+	let state = store.state.lock().await;
+	let versions = &state[&store.resource(id)];
+	assert_eq!(versions.len(), 2);
+	assert_eq!(versions[&pinned.unwrap()].1, "enabled");
 }

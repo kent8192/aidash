@@ -544,6 +544,10 @@ async fn an_active_task_plan_refuses_team_work_and_a_local_stop_ends_its_member(
 		read["plan"]["entries"]["source"]["execution"], "stopped",
 		"{read}"
 	);
+	assert_eq!(
+		read["plan"]["entries"]["source"]["execution_reason"], "The report was withdrawn.",
+		"{read}"
+	);
 	let tasks: Vec<String> = sqlx::query_scalar(
 		"SELECT tk.status::text FROM tasks tk JOIN threads t ON t.id = tk.thread_id \
 		 WHERE t.card_thread_id = $1 AND t.id <> $1",
@@ -1198,6 +1202,75 @@ async fn a_conductor_waits_out_a_provider_outage_without_losing_its_team(
 	scenario.until(RunPhase::Completed).await;
 }
 
+pub(super) fn script_restarting_worker(s: &Scenario) {
+	let mut read = std::collections::BTreeSet::new();
+	let mut returned = false;
+	s.respond_with(move |body| {
+		// A return and the user's restart message can cross a page
+		// boundary. The catch-up turn has its own reads and summary and
+		// must not consume the next handoff or the Goal verdict.
+		let context = common::captured_context(body);
+		let snapshot = &context["snapshot"];
+		if snapshot["turn_instructions"]
+			.to_string()
+			.contains("Run-message catch-up")
+		{
+			let page = snapshot["run_messages"].as_array().into_iter().flatten();
+			let references = page
+				.filter(|m| m["requires_thread_read"] == true)
+				.map(|m| &m["record"]["id"])
+				.chain(
+					snapshot["deferred_run_message_reads"]
+						.as_array()
+						.into_iter()
+						.flatten(),
+				);
+			for id in references {
+				if read.insert(id.as_str().expect("message id").to_owned()) {
+					return Some(call("thread_read", json!({"kind":"message","id":id})));
+				}
+			}
+			return Some(say(
+				"Check the report again after restarting the stopped worker.",
+			));
+		}
+		let tools = body["tools"].as_array()?;
+		if tools.iter().any(|t| t["function"]["name"] == "work_return") {
+			let content = if std::mem::replace(&mut returned, true) {
+				"Report checked."
+			} else {
+				"First pass complete."
+			};
+			return Some(call("work_return", json!({"content":content})));
+		}
+		None
+	});
+}
+
+// An assignment still held at cancellation would stop the whole team (ADR 0216).
+pub(super) async fn wait_for_return(s: &Scenario, task: Uuid) {
+	ticks_until(s, "the worker returned its assignment", || async {
+		let member = run_of(s, task).await;
+		// A successful return parks at the Tool Call. Its context result is
+		// appended only when the next assignment wakes the member.
+		if member.recovery.team_wait
+			&& let RunState::Waiting(wait) = &member.state
+			&& let WaitingState::TaskWait {
+				resume: aidash_domain::run_state::ResumeState::ToolCall(call),
+				..
+			} = wait.as_ref()
+		{
+			call.response
+				.tool_calls
+				.get(call.cursor)
+				.is_some_and(|tool| tool.name == "work_return")
+		} else {
+			false
+		}
+	})
+	.await;
+}
+
 async fn cancel_member(scenario: &Scenario, task: Uuid) {
 	let old_run = run_of(scenario, task).await;
 	let (status, stopped) = common::post(
@@ -1339,14 +1412,15 @@ async fn a_fresh_restart_replaces_the_stopped_worker_with_a_new_task(
 				"work_handoff",
 				json!({"instruction":"Check the report again."}),
 			),
-			call("work_return", json!({"content":"Report checked."})),
 			say("The worker checked the report."),
 			say(r#"{"verdict":"met","reason":"The worker checked the report."}"#),
 		],
 	)
 	.await;
+	script_restarting_worker(&scenario);
 	let first = scenario.advance_until(|r| r.recovery.team_wait).await;
 	let old_task = first.recovery.team_tasks[0];
+	wait_for_return(&scenario, old_task).await;
 	cancel_member(&scenario, old_task).await;
 	scenario
 		.followup("The worker stopped. Start it again from scratch.")

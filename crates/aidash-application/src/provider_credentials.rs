@@ -218,16 +218,18 @@ pub fn retired() -> Error {
 pub fn not_empty() -> Error {
 	Error::Conflict("the stored secret was replaced while it was being deleted".into())
 }
-/// Settles every version `resource` holds beside `pinned`, the one its record
-/// names. The caller holds the record's claim, so no write of the resource is
-/// under way. A version numbered after the pin was written for a change that
+/// Settles every listed version beside `pinned`, the one its record names. The
+/// caller listed the Store first and then confirmed the pin under the record's
+/// claim: only an earlier holder or the caller wrote a listed version, and
+/// neither can pin it any more, so this stays right when the claim expires and
+/// a newer owner commits meanwhile. A version numbered after the pin was written for a change that
 /// never committed: its value was refused and is destroyed. An earlier one was
 /// replaced and is disabled. `refused` names the version of a write that has
 /// just failed; it goes first and is destroyed whatever is pinned by now.
 pub(crate) async fn settle_versions(
 	store: &dyn Store,
 	tenant: &str,
-	resource: &str,
+	mut versions: Vec<String>,
 	pinned: &str,
 	refused: Option<&str>,
 ) -> Result<()> {
@@ -236,7 +238,6 @@ pub(crate) async fn settle_versions(
 			.rsplit_once("/versions/")
 			.and_then(|(_, number)| number.parse::<u64>().ok())
 	};
-	let mut versions = store.versions(tenant, resource).await?;
 	versions.sort_by_key(|version| refused != Some(version.as_str()));
 	for version in versions {
 		if version == pinned {
@@ -1008,6 +1009,15 @@ impl Service {
 			.await;
 		result
 	}
+	/// Reads `row` again under `claim`, after the Store was listed for it.
+	async fn confirm_unchanged(&self, claim: Claim, row: &ProviderCredential) -> Result<()> {
+		let current = self
+			.repository
+			.get_fenced(&row.tenant, claim, row.id)
+			.await?;
+		current.check_revision(row.revision)?;
+		Ok(())
+	}
 	/// `abandoned` says that the write behind `candidate` has failed. The
 	/// version it pins there is then the one the write stored.
 	async fn settle_candidate_fenced(
@@ -1045,10 +1055,15 @@ impl Service {
 				cleaned = true;
 			}
 			State::Active => {
+				let versions = self
+					.store
+					.versions(&row.tenant, &row.secret_resource)
+					.await?;
+				self.confirm_unchanged(claim, &row).await?;
 				settle_versions(
 					self.store.as_ref(),
 					&row.tenant,
-					&row.secret_resource,
+					versions,
 					row.require_active()?,
 					refused,
 				)

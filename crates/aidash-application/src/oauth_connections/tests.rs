@@ -117,21 +117,63 @@ impl Repository for Repo {
 		}
 		Ok(())
 	}
+	async fn expire_access(&self, owner: &Owner, id: Uuid, expected_revision: i64) -> Result<()> {
+		let mut data = self.rows.lock().await;
+		let refreshing = data
+			.claims
+			.get(&id)
+			.is_some_and(|claim| ["dispatched", "uncertain"].contains(&claim.state));
+		let row = data
+			.rows
+			.get_mut(&id)
+			.filter(|r| {
+				r.tenant == owner.tenant
+					&& r.subject == owner.subject
+					&& r.revision == expected_revision
+			})
+			.ok_or_else(|| Error::Conflict("connection changed while updating".into()))?;
+		if !refreshing && fresh(row) {
+			row.access_expires_at = Some(Utc::now());
+			row.revision += 1;
+		}
+		Ok(())
+	}
+	async fn is_disconnecting(&self, _owner: &Owner, id: Uuid) -> Result<bool> {
+		let data = self.rows.lock().await;
+		Ok(data
+			.claims
+			.get(&id)
+			.is_some_and(|claim| claim.state == "disconnecting"))
+	}
 	async fn mark_disconnected_and_cancel(
 		&self,
 		owner: &Owner,
 		id: Uuid,
 	) -> Result<OAuthConnection> {
 		let mut data = self.rows.lock().await;
+		let disconnecting = data
+			.claims
+			.get(&id)
+			.is_some_and(|claim| claim.state == "disconnecting");
 		let existing = data
 			.rows
 			.get_mut(&id)
 			.filter(|r| r.tenant == owner.tenant && r.subject == owner.subject)
 			.ok_or_else(|| Error::NotFound("OAuth Connection".into()))?;
+		if disconnecting {
+			return Ok(existing.clone());
+		}
 		existing.state = ConnectionState::NeedsReconnection;
 		existing.updated_at = Utc::now();
 		existing.revision += 1;
-		Ok(existing.clone())
+		let row = existing.clone();
+		let claim = data.claims.entry(id).or_default();
+		*claim = ClaimRow {
+			state: "disconnecting",
+			generation: claim.generation + 1,
+			..ClaimRow::default()
+		};
+		Ok(row)
 	}
 	async fn delete_if_revision(
 		&self,
@@ -202,6 +244,7 @@ impl Repository for Repo {
 				}))
 			}
 			"claimed" | "dispatched" => Ok(ClaimOutcome::Busy),
+			"disconnecting" => Err(Error::Conflict("connection is being disconnected".into())),
 			_ => Ok(ClaimOutcome::Uncertain {
 				connection: connection_id,
 				generation: claim.generation,
@@ -217,6 +260,15 @@ impl Repository for Repo {
 		intent_version: &str,
 	) -> Result<()> {
 		let mut data = self.rows.lock().await;
+		if data
+			.rows
+			.get(&claim.connection)
+			.is_none_or(|row| row.revision != claim.base_revision)
+		{
+			return Err(Error::Conflict(
+				"connection changed before its refresh".into(),
+			));
+		}
 		let row = data
 			.claims
 			.get_mut(&claim.connection)
@@ -1334,6 +1386,90 @@ async fn oauth_connections_delayed_cleanup_preserves_a_later_refresh_intent() {
 		matches!(f.service.bearer(&f.owner,"https://mcp.example/mcp").await,Err(Error::Invalid(code)) if code==domain::CONNECTION_REQUIRED)
 	);
 	assert_eq!(f.oauth.refreshed.load(Ordering::SeqCst), 0);
+}
+
+/// A late rejection of the old token must not fence out the refresh that is
+/// replacing it: its refresh token is already spent.
+#[rstest::rstest]
+#[case::in_flight(false)]
+#[case::uncertain(true)]
+#[tokio::test]
+async fn oauth_connections_invalidation_leaves_a_sent_refresh_alone(#[case] uncertain: bool) {
+	// Arrange
+	let f = Fixture::new();
+	let id = f.connect().await;
+	let resource = "https://mcp.example/mcp";
+	f.service.invalidate(&f.owner, resource).await.unwrap();
+	let mut row = f.repo.rows.lock().await.rows[&id].clone();
+	let ClaimOutcome::Acquired(claim) = f
+		.repo
+		.acquire_refresh_claim(&f.owner, id, row.revision, REFRESH_LEASE_SECONDS)
+		.await
+		.unwrap()
+	else {
+		panic!("no refresh is in flight yet");
+	};
+	f.repo
+		.mark_refresh_dispatched(&f.owner, claim, "intent")
+		.await
+		.unwrap();
+	if uncertain {
+		f.repo
+			.mark_refresh_uncertain(&f.owner, claim, "intent")
+			.await
+			.unwrap();
+	}
+	// Act
+	f.service.invalidate(&f.owner, resource).await.unwrap();
+	// Assert
+	assert_eq!(f.repo.rows.lock().await.rows[&id].revision, row.revision);
+	if !uncertain {
+		row.revision += 1;
+		f.repo
+			.commit_refresh_fenced(&f.owner, claim, "intent", &row)
+			.await
+			.unwrap();
+	}
+}
+
+/// A disconnection stopped after it closed the connection. The next grant
+/// finishes it and never shares the resource that is being destroyed.
+#[tokio::test]
+async fn oauth_connections_a_new_grant_never_joins_a_connection_being_disconnected() {
+	// Arrange
+	let f = Fixture::new();
+	let old = f.connect().await;
+	let started = f.begin().await;
+	let closed = f
+		.repo
+		.mark_disconnected_and_cancel(&f.owner, old)
+		.await
+		.unwrap();
+	// Act
+	let stale = f
+		.service
+		.complete(started.pending, Some("code"), None)
+		.await;
+	let new = f.connect().await;
+	// Assert
+	assert!(matches!(stale, Err(Error::Conflict(_))));
+	assert_ne!(new, old);
+	assert!(
+		f.secrets
+			.versions(TENANT, &closed.secret_resource)
+			.await
+			.unwrap()
+			.is_empty()
+	);
+	// The first disconnection resumes and finds its work done.
+	f.service
+		.finish_disconnection(&f.owner, &closed)
+		.await
+		.unwrap();
+	let listed = f.service.list(&f.owner).await.unwrap();
+	assert_eq!(listed.len(), 1);
+	assert_eq!(listed[0].id, new);
+	assert_eq!(listed[0].state, ConnectionState::Active);
 }
 
 #[derive(Default)]

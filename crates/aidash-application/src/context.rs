@@ -113,6 +113,18 @@ pub fn compact(
 	// Compaction rewrites history the provider already cached, so this is the
 	// one step that also drops the reasoning of older Model Turns (#942).
 	let reasoning_dropped = drop_old_reasoning(&mut candidate, fitting);
+	// Pinned Runs append model observations without evicting old ones, so this
+	// step bounds them. The Context Journal keeps the originals.
+	let observed_through = candidate.journal.inferred_through;
+	let observations_trimmed = candidate.cache_features().rendering
+		&& crate::execution::trim_media_observations(
+			&mut candidate,
+			crate::execution::observation_budget(intake_window),
+			observed_through,
+		);
+	if observations_trimmed {
+		candidate.offloaded.get_or_insert_default();
+	}
 	let (older, older_changed) = offload::batch_with_changes(
 		&mut candidate,
 		fitting.budget.window,
@@ -122,6 +134,7 @@ pub fn compact(
 		step,
 		|value| fitting.size(value),
 	);
+	let older_changed = older_changed || observations_trimmed;
 	batch.ranges.extend(older.ranges);
 	// Offloading older material can still leave the newest turn's results
 	// over the fitting window even when intake and fitting windows are equal (#1661).
