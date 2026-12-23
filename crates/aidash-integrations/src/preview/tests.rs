@@ -800,8 +800,13 @@ async fn app_write_guard_requires_single_same_origin_sec_fetch_site() {
 		hyper::Method::PATCH,
 		hyper::Method::DELETE,
 	] {
-		let authority =
-			AppAuthority::new(Some(sample_app_target("127.0.0.1:1".into(), None)), None);
+		let authority = AppAuthority::new(
+			Some(sample_app_target(AppUpstream::Pod {
+				address: "127.0.0.1:1".into(),
+				viewer_token: "viewer".into(),
+			})),
+			None,
+		);
 		for bad_headers in [
 			header_map(&[("cookie", "__Host-aidash-preview=session")]),
 			header_map(&[
