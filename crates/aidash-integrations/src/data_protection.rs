@@ -11,9 +11,13 @@ use std::{
 	time::{Duration, Instant},
 };
 
-pub async fn context(access: &dyn ProviderAccess, context: &Context) -> Result<Context> {
+pub async fn context(
+	outside: &mut aidash_application::OutsideTx,
+	access: &dyn ProviderAccess,
+	context: &Context,
+) -> Result<Context> {
 	let mut current = context.clone();
-	current.data_protection = access.data_protection(context).await?;
+	current.data_protection = access.data_protection(outside, context).await?;
 	Ok(current)
 }
 
@@ -21,6 +25,7 @@ type Catalogs = BTreeMap<(String, String), (Instant, Arc<Value>)>;
 /// A call is checked against the current catalog, cached for at most 30 seconds.
 /// No bearer, client, request content or runtime handle enters this cache.
 pub async fn zdr_routes(
+	outside: &mut aidash_application::OutsideTx,
 	access: &dyn ProviderAccess,
 	context: &Context,
 	clients: &crate::keyless::Clients,
@@ -63,7 +68,9 @@ pub async fn zdr_routes(
 				hosts: vec![],
 			}
 		});
-		let access = access.resolve(&discovery, endpoint, source).await?;
+		let access = access
+			.resolve(outside, &discovery, endpoint, source)
+			.await?;
 		let mut request = clients.select(&access)?.get(format!(
 			"{}/endpoints/zdr",
 			access.endpoint.trim_end_matches('/')
@@ -71,13 +78,17 @@ pub async fn zdr_routes(
 		if !access.bearer.expose_secret().is_empty() {
 			request = request.bearer_auth(access.bearer.expose_secret());
 		}
-		let response = request.send().await.map_err(crate::keyless::send_error)?;
-		if !response.status().is_success() {
-			return Err(Error::Invalid(
-				"Zero Data Retention catalog is unavailable".into(),
-			));
-		}
-		let body = crate::response::json::<Value>(response, 8 * 1024 * 1024).await?;
+		let body = outside
+			.exclusive(async || {
+				let response = request.send().await.map_err(crate::keyless::send_error)?;
+				if !response.status().is_success() {
+					return Err(Error::Invalid(
+						"Zero Data Retention catalog is unavailable".into(),
+					));
+				}
+				crate::response::json::<Value>(response, 8 * 1024 * 1024).await
+			})
+			.await?;
 		if !body["data"].is_array() {
 			return Err(Error::Invalid(
 				"Zero Data Retention catalog is invalid".into(),

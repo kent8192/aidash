@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-from .client import AidashError, AppClient, SchemaValidationError, get_client
+from .client import WAIT_TIMEOUT_SECONDS, AidashError, AppClient, SchemaValidationError, get_client
 
 try:
     import fcntl
@@ -433,7 +433,7 @@ def generate(
     result = c.graphql(
         _MUTATION_GENERATE_WITH_MODEL,
         {"input": gql_input},
-        idempotency_key=idempotency_key or retry_key,
+        timeout=WAIT_TIMEOUT_SECONDS,
     )["generateWithModel"]
     if schema is not None:
         output = result.get("structuredOutput") if isinstance(result, dict) else None

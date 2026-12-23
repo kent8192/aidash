@@ -20,6 +20,8 @@ use uuid::Uuid;
 /// the Tenant Secret broker. The application never reads the payload back.
 #[async_trait]
 pub trait ManagedWebhookSecrets: Send + Sync {
+	/// The Secret Store resource that holds one trigger's signing secret.
+	fn resource(&self, trigger: Uuid) -> String;
 	async fn add_version(
 		&self,
 		tenant: &str,
@@ -27,6 +29,8 @@ pub trait ManagedWebhookSecrets: Send + Sync {
 		secret: &secrecy::SecretString,
 	) -> Result<String>;
 	async fn disable(&self, tenant: &str, trigger: Uuid, version: &str) -> Result<()>;
+	/// Destroys one version for good, whose publication was refused.
+	async fn destroy(&self, tenant: &str, trigger: Uuid, version: &str) -> Result<()>;
 	async fn retire_older(
 		&self,
 		tenant: &str,
@@ -431,7 +435,8 @@ async fn change(scope: &mut dyn DutyScope, duty: &mut Duty, patch: &Patch) -> Re
 	replace_deleted_thread(scope, duty, &definition).await?;
 	scope.require_thread(duty.thread_id, duties::CREATE).await?;
 	check_definition(scope, duty.thread_id, &definition).await?;
-	let rewatched = definition.watcher != duty.definition.watcher;
+	let rewatched = definition.watcher != duty.definition.watcher
+		|| definition.watcher_tool != duty.definition.watcher_tool;
 	duty.definition = definition;
 	let now = scope.now();
 	if retimed && duty.halt.is_none() {

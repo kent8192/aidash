@@ -565,7 +565,9 @@ impl AppAuthority {
 #[async_trait]
 impl Authority for AppAuthority {
 	async fn exchange(&self, _: &str, _: &str) -> aidash_application::Result<Exchange> {
-		Err(aidash_application::Error::Forbidden)
+		Err(aidash_application::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 	async fn view(&self, _: &str, _: &str, _: &str) -> aidash_application::Result<Page> {
 		Err(aidash_application::Error::NotFound("file".into()))
@@ -583,7 +585,9 @@ impl Authority for AppAuthority {
 	) -> aidash_application::Result<Option<aidash_application::preview::AppProxyTarget>> {
 		self.app_calls.fetch_add(1, Ordering::Relaxed);
 		if self.revoked {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			));
 		}
 		Ok(self.target.clone())
 	}
@@ -594,7 +598,9 @@ impl Authority for AppAuthority {
 	) -> aidash_application::Result<Option<aidash_application::preview::AppEventStream>> {
 		self.event_calls.fetch_add(1, Ordering::Relaxed);
 		if self.revoked {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			));
 		}
 		Ok(self.events.clone())
 	}

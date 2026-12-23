@@ -11,9 +11,12 @@ use super::aidash_data::{
 	AppNotificationView, TypedPage,
 };
 use super::app_api_script::{
-	self, CancelEventResultObject, EmitEventResultObject, GenerateWithModelInput,
-	GenerateWithModelResultObject, ScriptAgentCallInput, ScriptAgentResultObject,
-	ScriptCallResultObject, ScriptToolInfoObject, WriteLogInput, WriteLogResultObject,
+	self,
+	agents::{ScriptAgentCallInput, ScriptAgentResultObject},
+	events::{CancelEventResultObject, EmitEventResultObject},
+	logs::{WriteLogInput, WriteLogResultObject},
+	model::{GenerateWithModelInput, GenerateWithModelResultObject},
+	tools::{ScriptCallResultObject, ScriptToolInfoObject},
 };
 use super::query_builder::AggregateRowResult;
 use super::repository::{
@@ -34,6 +37,7 @@ use aidash_domain::collections::{
 	AggregateOp, AggregateSpec, ChangeKind, CollectionRuleKind, EvidenceRef, FieldPath,
 	FieldValueType, FilterExpr, GroupBySpec, MAX_VALUE_BYTES, SortDirection, SortSpec,
 };
+use aidash_domain::settlement::ReportSnapshot;
 use async_graphql::{
 	ComplexObject, Context, EmptySubscription, Enum, ErrorExtensions, ID, InputObject, Json,
 	Object, Schema, SimpleObject,
@@ -57,7 +61,7 @@ pub struct GraphqlContext {
 
 fn map_app_error(err: Error) -> async_graphql::Error {
 	let code = match err {
-		Error::Forbidden => "FORBIDDEN",
+		Error::Forbidden | Error::ForbiddenBecause(_) => "FORBIDDEN",
 		Error::Unauthorized => "UNAUTHORIZED",
 		Error::NotFound(_) => "NOT_FOUND",
 		Error::Conflict(_) => "CONFLICT",
@@ -142,6 +146,34 @@ async fn enforce_records_write<'a>(
 	} else {
 		Ok(RecordsCaller::app(&gql.identity, &gql.call_context, false))
 	}
+}
+
+fn write_context(
+	gql: &GraphqlContext,
+	operation: &str,
+	node: &str,
+	collection_id: Uuid,
+	idempotency_key: Option<&str>,
+	request: &Value,
+) -> async_graphql::Result<CallContext> {
+	let write_key = idempotency_key
+		.map(|key| {
+			app_api_script::record_write_key(
+				&gql.scope,
+				&gql.identity.subject,
+				operation,
+				node,
+				collection_id,
+				key,
+				request,
+			)
+		})
+		.transpose()
+		.map_err(map_app_error)?;
+	Ok(CallContext {
+		write_key,
+		..gql.call_context.clone()
+	})
 }
 
 fn parse_accept_language(header: Option<&http::HeaderValue>) -> Option<String> {
@@ -1463,6 +1495,21 @@ impl QueryRoot {
 		Ok(AidashRunPageObject::from(page))
 	}
 
+	/// How the work on a Node stands for the viewer: current states, how attempts
+	/// ended, stopped Cards and tainted Deliverables, as the Node's own report
+	/// gives them. The JSON is a `ReportSnapshot`.
+	async fn work_report(
+		&self,
+		ctx: &Context<'_>,
+		node: String,
+	) -> async_graphql::Result<Json<ReportSnapshot>> {
+		let gql = ctx.data::<GraphqlContext>()?;
+		let report = aidash_data::work_report(&gql.federation, &gql.identity, &gql.scope, &node)
+			.await
+			.map_err(map_app_error)?;
+		Ok(Json(report))
+	}
+
 	#[allow(clippy::too_many_arguments)]
 	async fn drive(
 		&self,
@@ -1858,7 +1905,7 @@ impl QueryRoot {
 		version: String,
 	) -> async_graphql::Result<ScriptToolInfoObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
-		app_api_script::script_tool(
+		app_api_script::tools::script_tool(
 			&gql.federation,
 			&gql.identity,
 			&gql.scope,
@@ -2065,12 +2112,21 @@ impl MutationRoot {
 		collection_name: Option<String>,
 		data: Json<Value>,
 		evidence: Option<Json<Value>>,
+		idempotency_key: Option<String>,
 	) -> async_graphql::Result<RecordWriteResultObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
 		let caller = enforce_records_write(ctx, gql, &node).await?;
 		let col_id =
 			resolve_collection_ref_to_id(gql, caller, &node, collection_id, collection_name)
 				.await?;
+		let call_context = write_context(
+			gql,
+			"insert",
+			&node,
+			col_id,
+			idempotency_key.as_deref(),
+			&json!({ "data": data.0, "evidence": evidence.as_ref().map(|given| &given.0) }),
+		)?;
 		let parsed_evidence = parse_evidence(evidence)?;
 		let changed_fields = sorted_top_level_keys(&data.0);
 		let record = service::insert_record(
@@ -2081,7 +2137,7 @@ impl MutationRoot {
 			None,
 			&data.0,
 			parsed_evidence,
-			&gql.call_context,
+			&call_context,
 		)
 		.await
 		.map_err(map_error)?;
@@ -2104,12 +2160,21 @@ impl MutationRoot {
 		expected_version: i64,
 		patch: Json<Value>,
 		evidence: Option<Json<Value>>,
+		idempotency_key: Option<String>,
 	) -> async_graphql::Result<RecordWriteResultObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
 		let caller = enforce_records_write(ctx, gql, &node).await?;
 		let col_id =
 			resolve_collection_ref_to_id(gql, caller, &node, collection_id, collection_name)
 				.await?;
+		let call_context = write_context(
+			gql,
+			"update",
+			&node,
+			col_id,
+			idempotency_key.as_deref(),
+			&json!({ "id": id.as_str(), "expected_version": expected_version, "patch": patch.0, "evidence": evidence.as_ref().map(|given| &given.0) }),
+		)?;
 		let record_id = parse_uuid(&id, "id")?;
 		let parsed_evidence = parse_evidence(evidence)?;
 
@@ -2122,7 +2187,7 @@ impl MutationRoot {
 			expected_version,
 			&patch.0,
 			parsed_evidence,
-			&gql.call_context,
+			&call_context,
 		)
 		.await
 		.map_err(map_error)?;
@@ -2157,12 +2222,21 @@ impl MutationRoot {
 		id: ID,
 		expected_version: i64,
 		evidence: Option<Json<Value>>,
+		idempotency_key: Option<String>,
 	) -> async_graphql::Result<RecordWriteResultObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
 		let caller = enforce_records_write(ctx, gql, &node).await?;
 		let col_id =
 			resolve_collection_ref_to_id(gql, caller, &node, collection_id, collection_name)
 				.await?;
+		let call_context = write_context(
+			gql,
+			"delete",
+			&node,
+			col_id,
+			idempotency_key.as_deref(),
+			&json!({ "id": id.as_str(), "expected_version": expected_version, "evidence": evidence.as_ref().map(|given| &given.0) }),
+		)?;
 		let record_id = parse_uuid(&id, "id")?;
 		let parsed_evidence = parse_evidence(evidence)?;
 		let record = service::delete_record(
@@ -2173,7 +2247,7 @@ impl MutationRoot {
 			record_id,
 			expected_version,
 			parsed_evidence,
-			&gql.call_context,
+			&call_context,
 		)
 		.await
 		.map_err(map_error)?;
@@ -2194,12 +2268,21 @@ impl MutationRoot {
 		collection_name: Option<String>,
 		id: ID,
 		evidence: Option<Json<Value>>,
+		idempotency_key: Option<String>,
 	) -> async_graphql::Result<RecordWriteResultObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
 		let caller = enforce_records_write(ctx, gql, &node).await?;
 		let col_id =
 			resolve_collection_ref_to_id(gql, caller, &node, collection_id, collection_name)
 				.await?;
+		let call_context = write_context(
+			gql,
+			"restore",
+			&node,
+			col_id,
+			idempotency_key.as_deref(),
+			&json!({ "id": id.as_str(), "evidence": evidence.as_ref().map(|given| &given.0) }),
+		)?;
 		let record_id = parse_uuid(&id, "id")?;
 		let parsed_evidence = parse_evidence(evidence)?;
 		let record = service::restore_record(
@@ -2209,7 +2292,7 @@ impl MutationRoot {
 			col_id,
 			record_id,
 			parsed_evidence,
-			&gql.call_context,
+			&call_context,
 		)
 		.await
 		.map_err(map_error)?;
@@ -2228,12 +2311,21 @@ impl MutationRoot {
 		collection_id: Option<ID>,
 		collection_name: Option<String>,
 		operations: Json<Value>,
+		idempotency_key: Option<String>,
 	) -> async_graphql::Result<Vec<BatchOpOutcomeObject>> {
 		let gql = ctx.data::<GraphqlContext>()?;
 		let caller = enforce_records_write(ctx, gql, &node).await?;
 		let col_id =
 			resolve_collection_ref_to_id(gql, caller, &node, collection_id, collection_name)
 				.await?;
+		let call_context = write_context(
+			gql,
+			"batch",
+			&node,
+			col_id,
+			idempotency_key.as_deref(),
+			&operations.0,
+		)?;
 		let ops = parse_batch_ops(operations)?;
 		let outcomes = service::batch_write(
 			&gql.federation,
@@ -2242,7 +2334,7 @@ impl MutationRoot {
 			col_id,
 			&ops,
 			Vec::new(),
-			&gql.call_context,
+			&call_context,
 		)
 		.await
 		.map_err(map_error)?;
@@ -2259,10 +2351,9 @@ impl MutationRoot {
 		tool_ref: String,
 		input: Json<Value>,
 		idempotency_key: Option<String>,
-		#[graphql(default)] call_chain: Vec<String>,
 	) -> async_graphql::Result<ScriptCallResultObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
-		app_api_script::call_script_tool(
+		app_api_script::tools::call_script_tool(
 			&gql.federation,
 			&gql.identity,
 			&gql.scope,
@@ -2270,7 +2361,6 @@ impl MutationRoot {
 			&tool_ref,
 			input.0,
 			idempotency_key.as_deref(),
-			&call_chain,
 		)
 		.await
 		.map_err(app_api_script::gql_error)
@@ -2283,6 +2373,7 @@ impl MutationRoot {
 		topic: String,
 		payload: Json<Value>,
 		key: Option<String>,
+		idempotency_key: Option<String>,
 		deliver_at: Option<String>,
 	) -> async_graphql::Result<EmitEventResultObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
@@ -2298,15 +2389,18 @@ impl MutationRoot {
 			),
 			None => None,
 		};
-		app_api_script::emit_event(
+		app_api_script::events::emit_event(
 			&gql.federation,
 			&gql.identity,
 			&gql.scope,
 			&node,
-			&topic,
-			payload.0,
-			key.as_deref(),
-			deliver_at,
+			app_api_script::events::Emission {
+				topic,
+				payload: payload.0,
+				key,
+				idempotency_key,
+				deliver_at,
+			},
 		)
 		.await
 		.map_err(app_api_script::gql_error)
@@ -2320,7 +2414,7 @@ impl MutationRoot {
 		key: String,
 	) -> async_graphql::Result<CancelEventResultObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
-		app_api_script::cancel_event(
+		app_api_script::events::cancel_event(
 			&gql.federation,
 			&gql.identity,
 			&gql.scope,
@@ -2338,9 +2432,14 @@ impl MutationRoot {
 		input: GenerateWithModelInput,
 	) -> async_graphql::Result<GenerateWithModelResultObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
-		app_api_script::generate_with_model(&gql.federation, &gql.identity, &gql.scope, input)
-			.await
-			.map_err(app_api_script::gql_error)
+		app_api_script::model::generate_with_model(
+			&gql.federation,
+			&gql.identity,
+			&gql.scope,
+			input,
+		)
+		.await
+		.map_err(app_api_script::gql_error)
 	}
 
 	async fn start_agent(
@@ -2349,7 +2448,7 @@ impl MutationRoot {
 		input: ScriptAgentCallInput,
 	) -> async_graphql::Result<ScriptAgentResultObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
-		app_api_script::start_agent(&gql.federation, &gql.identity, &gql.scope, input)
+		app_api_script::agents::start_agent(&gql.federation, &gql.identity, &gql.scope, input)
 			.await
 			.map_err(app_api_script::gql_error)
 	}
@@ -2362,7 +2461,7 @@ impl MutationRoot {
 	) -> async_graphql::Result<ScriptAgentResultObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
 		let secs = timeout_secs.unwrap_or(600).clamp(1, 600) as u64;
-		app_api_script::run_agent(
+		app_api_script::agents::run_agent(
 			&gql.federation,
 			&gql.identity,
 			&gql.scope,
@@ -2379,7 +2478,7 @@ impl MutationRoot {
 		input: WriteLogInput,
 	) -> async_graphql::Result<WriteLogResultObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
-		app_api_script::write_log(&gql.federation, &gql.identity, &gql.scope, input)
+		app_api_script::logs::write_log(&gql.federation, &gql.identity, &gql.scope, input)
 			.await
 			.map_err(app_api_script::gql_error)
 	}
@@ -2461,6 +2560,7 @@ pub async fn graphql(
 		app_version_id: scope.app_version_id,
 		script_tool_version: scope.script_tool_version.clone(),
 		cause_event_id: None,
+		write_key: None,
 	};
 	let gql_ctx = GraphqlContext {
 		store: f.store.clone(),

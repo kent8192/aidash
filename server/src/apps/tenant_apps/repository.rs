@@ -3,6 +3,7 @@
 use super::models::{
 	AppPinRow, AppPlacementChangeRow, AppPlacementRow, AppRecentOpenRow, AppServingVersionRow,
 };
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use crate::database::native;
 use crate::{Error, Result};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
@@ -509,16 +510,23 @@ pub async fn get_placement_for_update(
 	tenant: &str,
 	placement_id: Uuid,
 ) -> Result<Option<StoredPlacement>> {
-	AppPlacementRow::objects()
-		.filter(AppPlacementRow::field_tenant().eq(tenant.to_owned()))
-		.filter(AppPlacementRow::field_id().eq(placement_id))
-		.select_for_update()
-		.all_with_executor(tx)
-		.await
-		.map_err(framework)?
-		.pop()
-		.map(placement_from_row)
-		.transpose()
+	let held = lock_order::late::query_optional(
+		&mut *tx,
+		LockResource::AppPlacements,
+		vec![LockKey::Uuid(placement_id)],
+		LockMode::Update,
+		Query::select()
+			.column("id")
+			.from("app_placements")
+			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+			.and_where(Expr::col("id").eq(Expr::value(placement_id)))
+			.to_owned(),
+	)
+	.await?;
+	if held.is_none() {
+		return Ok(None);
+	}
+	get_placement(tx, tenant, placement_id).await
 }
 
 pub async fn list_placements_for_tenant(

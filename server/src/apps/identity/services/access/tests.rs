@@ -45,10 +45,15 @@ async fn a_catalog_admission_does_not_cross_nodes_in_one_transaction(
 		version: entry.version.clone(),
 	};
 	let default = aidash_domain::nodes::NodeName::derived("acme");
-	authorization
-		.set_catalog("acme", &default, &reference, 0, true, "fixture")
-		.await
-		.unwrap();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			authorization
+				.set_catalog(outside, "acme", &default, &reference, 0, true, "fixture")
+				.await
+		},
+	))
+	.await
+	.unwrap();
 	let second = pool
 		.atomic(&tenancy, async |tx| {
 			crate::apps::identity::repositories::nodes::create(
@@ -183,6 +188,10 @@ fn access() -> Access {
 		})).unwrap(),
 	};
 	let environment = json!({"node_id":"aidash://home", "transport":"federation", "source_node":"aidash://reader-peer", "request_id":"reader-request"});
+	let pool: Pool = sqlx::postgres::PgPoolOptions::new()
+		.connect_lazy("postgres://unused@127.0.0.1:1/unused")
+		.unwrap()
+		.into();
 	Access {
 		home_tool_request: None,
 		node: None,
@@ -203,21 +212,26 @@ fn access() -> Access {
 		read_block: None,
 		memory_cause: None,
 		memory_source_budget: None,
+		conductor_requests: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
 		walking_run: None,
 		wire: None,
 		node_id: "aidash://home".into(),
 		dependency_frontier: None,
 		recheck_threads: Default::default(),
+		plain_threads: Default::default(),
 		// Same-credential publisher checks perform no database I/O.
-		tx: AccessTransaction::default(),
+		tx: AccessTransaction::new(crate::database::native::Transaction::detached(pool.clone())),
 		identity,
 		snapshot,
 		subjects: vec!["alice".into()],
 		delegated_subject: None,
 		durable_audit: false,
+		audit_at_end: false,
+		pending_reads: vec![],
 		audit: false,
 		context: json!({}),
 		inherited_lease: false,
+		lease_ended: false,
 		approved_catalog: Default::default(),
 		cached_runs: Default::default(),
 		cached_humans: Default::default(),
@@ -228,10 +242,7 @@ fn access() -> Access {
 		read_lookups: Default::default(),
 		last_policy_explicit_deny: false,
 		decision_serial: 0,
-		pool: sqlx::postgres::PgPoolOptions::new()
-			.connect_lazy("postgres://unused@127.0.0.1:1/unused")
-			.unwrap()
-			.into(),
+		pool,
 		journal_cache: Default::default(),
 		read_run: None,
 		read_grant: None,
@@ -280,6 +291,32 @@ async fn publisher_checks_use_local_worker_facts_and_restore_the_reader_environm
 			.evaluate(&access.evaluation("alice", &resource, "memory.read"))
 			.allowed
 	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_reopened_authority_decides_in_the_posture_it_was_saved_in(mut access: Access) {
+	let grant = Uuid::new_v4();
+	access.read_grant = Some(grant);
+	access.durable_audit = true;
+	let posture = access.posture();
+	// A saved authority reopens as a worker's.
+	access.environment = json!({"node_id":"aidash://home","transport":"worker"});
+	access.read_grant = None;
+	access.durable_audit = false;
+	let resource = access.resource("memory", "bank", json!({}));
+	let allowed = |access: &Access, action| {
+		let evaluation = access.evaluation("alice", &resource, action);
+		access.snapshot.bundle.evaluate(&evaluation).allowed
+	};
+	assert!(allowed(&access, "memory.write") && !allowed(&access, "memory.read"));
+
+	access.resume_posture(&posture).await.unwrap();
+
+	assert!(!allowed(&access, "memory.write"), "no worker authority");
+	assert!(allowed(&access, "memory.read"));
+	assert_eq!(access.read_grant, Some(grant), "reads stay recorded");
+	assert!(access.durable_audit);
 }
 
 /// A refusal that follows a Node that did not answer is that Node's silence;
@@ -831,7 +868,7 @@ async fn finishing_a_compound_check_bounds_audit_round_trips(
 	// Act
 	access
 		.tx
-		.install(crate::database::native::probe::transaction(
+		.replace(crate::database::native::probe::transaction(
 			access.pool.clone(),
 			transport.clone(),
 		));
@@ -847,6 +884,31 @@ async fn finishing_a_compound_check_bounds_audit_round_trips(
 		round_trips <= budget,
 		"{decisions} decisions took {round_trips} database round trips (budget {budget})"
 	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_reopened_authority_names_its_node_by_the_full_address(access: Access) {
+	use crate::apps::identity::services::execution::AuthorityMeta;
+	// Arrange
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let mut before = access;
+	let mut reopened = Access::fork(
+		&before,
+		&before.pool,
+		AccessTransaction::new(crate::database::native::Transaction::detached(
+			before.pool.clone(),
+		)),
+		false,
+	);
+	before.set_node(node.clone());
+
+	// Act
+	AuthorityMeta::from_access(&before).restore_node(&mut reopened);
+
+	// Assert: a reference to this Node stays local after the reopening.
+	assert_eq!(reopened.node_reference(), format!("aidash://home/{node}"));
+	assert_eq!(reopened.node_reference(), before.node_reference());
 }
 
 #[tokio::test]
@@ -886,10 +948,7 @@ async fn catalog_admissions_end_with_their_transaction_or_a_savepoint_rollback()
 	);
 	tx.admit(admission.clone(), entry.clone());
 	assert_eq!(tx.admitted(&admission), Some(entry.clone()));
-	drop(tx.take());
-	assert_eq!(tx.admitted(&admission), None);
-	tx.admit(admission.clone(), entry.clone());
-	tx.install(crate::database::native::Transaction::detached(pool));
+	tx.replace(crate::database::native::Transaction::detached(pool));
 	assert_eq!(
 		tx.admitted(&admission),
 		None,
@@ -947,11 +1006,13 @@ async fn node_liveness_is_rechecked_after_a_savepoint_rollback(
 		tx.require_live_node("acme", node.as_str()).await,
 		Err(Error::Forbidden)
 	));
-	tx.take().unwrap().rollback().await.unwrap();
+	let (old, _) = tx.into_transaction();
+	old.rollback().await.unwrap();
 	// A new transaction must not inherit either the prior result or deletion.
-	tx.install(pool.begin(&tenancy).await.unwrap());
+	let mut tx = AccessTransaction::new(pool.begin(&tenancy).await.unwrap());
 	tx.require_live_node("acme", node.as_str()).await.unwrap();
-	tx.take().unwrap().rollback().await.unwrap();
+	let (old, _) = tx.into_transaction();
+	old.rollback().await.unwrap();
 }
 
 #[tokio::test]

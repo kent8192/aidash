@@ -131,7 +131,9 @@ def build_python_args(
         extra_paths.append(deps_dir)
     if sdk_python_dir:
         extra_paths.append(sdk_python_dir)
-    return [executable, "-I", "-c", _PYTHON_BOOTSTRAP, script_path, *extra_paths]
+    # `-I` ignores PYTHONDONTWRITEBYTECODE, and compiled files beside the SDK
+    # would become changes of the Task's own files.
+    return [executable, "-I", "-B", "-c", _PYTHON_BOOTSTRAP, script_path, *extra_paths]
 
 
 def frame_output(

@@ -145,6 +145,7 @@ impl Task {
 				.from(Alias::new(Self::table_name()))
 				.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 				.and_where(Expr::col("parent_id").eq(Expr::value(parent)))
+				.and_where(child_flags::script_made().not())
 				.order_by(Alias::new("id"), Order::Asc)
 				.limit(100);
 			if let Some(id) = after {

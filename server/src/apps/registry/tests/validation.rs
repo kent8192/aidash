@@ -297,10 +297,6 @@ async fn model_registration_reports_the_incompatible_setting_and_allows_a_correc
 			"must be at most 3600",
 		),
 		(
-			json!({"provider":"openrouter","provider_credential":"openrouter","wire_api":"responses","modalities":["text","audio"]}),
-			"does not accept audio input",
-		),
-		(
 			json!({"provider":"openrouter","provider_credential":"openrouter","model_id":"vendor/reasoner:nitro","endpoint":"https://openrouter.ai/api/v1"}),
 			"only :free is accepted",
 		),

@@ -34,7 +34,9 @@ impl PlacementRepository for FakePlacementRepo {
 		if self.allow_manage {
 			Ok(())
 		} else {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			))
 		}
 	}
 
@@ -42,7 +44,9 @@ impl PlacementRepository for FakePlacementRepo {
 		if self.allow_always_on {
 			Ok(())
 		} else {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			))
 		}
 	}
 
@@ -92,7 +96,9 @@ impl ServingVersionRepository for FakeServingRepo {
 		if self.allow_approver {
 			Ok(())
 		} else {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			))
 		}
 	}
 
@@ -282,7 +288,7 @@ async fn placement_lifecycle_validates_schema_narrowing_and_records_audit_delta(
 		now,
 	)
 	.await;
-	assert!(matches!(denied_always_on, Err(Error::Forbidden)));
+	assert!(matches!(denied_always_on, Err(Error::ForbiddenBecause(_))));
 
 	let removed = remove_placement(
 		&mut repo,

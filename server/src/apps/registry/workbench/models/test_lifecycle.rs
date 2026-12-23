@@ -72,18 +72,31 @@ impl AgentTestSession {
 		id: Uuid,
 		lock: bool,
 	) -> Result<TestSession> {
-		let records = Self::objects().filter(Self::field_id().eq(id));
-		let records = if lock {
-			records.select_for_update().all_with_executor(tx).await
+		if lock {
+			crate::database::lock_order::queries::query_optional_model::<Self>(
+				tx,
+				crate::database::lock_order::LockResource::AgentTestSessions,
+				vec![crate::database::lock_order::LockKey::Uuid(id)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				Query::select()
+					.column(reinhardt::query::ColumnRef::Asterisk)
+					.from(Alias::new(Self::table_name()))
+					.and_where(Expr::col("id").eq(Expr::value(id)))
+					.to_owned(),
+			)
+			.await?
 		} else {
-			records.all_with_executor(tx).await
+			Self::objects()
+				.filter(Self::field_id().eq(id))
+				.all_with_executor(tx)
+				.await
+				.map_err(FrameworkError::from)?
+				.into_iter()
+				.next()
 		}
-		.map_err(FrameworkError::from)?;
-		records
-			.into_iter()
-			.next()
-			.map(Into::into)
-			.ok_or_else(|| Error::NotFound("test session".into()))
+		.map(Into::into)
+		.ok_or_else(|| Error::NotFound("test session".into()))
 	}
 
 	pub(crate) async fn page(

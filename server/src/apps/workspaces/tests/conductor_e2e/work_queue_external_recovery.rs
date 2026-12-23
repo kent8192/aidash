@@ -942,21 +942,37 @@ async fn exhausted_collector_holds_outstanding_delivery_across_restart_while_sib
 
 	// Act 1: Make the collector's scheduled team wait due without giving
 	// it another assignment. Crash its worker before it can take a step.
-	let due = Query::update()
-		.table(Alias::new("task_executions"))
-		.value_expr(
-			Alias::new("pending"),
-			Expr::cust("JSONB_SET(pending, '{data,wake_at}', TO_JSONB(CLOCK_TIMESTAMP()))"),
-		)
-		.and_where(reinhardt::query::SimpleExpr::CustomWithExpr(
-			"(id=? AND SET_CONFIG('aidash.input_ledger_worker','true',true)='true')".to_owned(),
-			vec![Expr::value(dead_collector_run_id).into()],
-		))
-		.to_string(PostgresQueryBuilder);
-	query(&due)
-		.execute(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+	let mut tx = scenario
+		.runtime
+		.store
+		.pool
+		.begin(&TEST_FIXTURE)
 		.await
 		.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			dead_collector_run_id,
+		)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value_expr(
+					Alias::new("pending"),
+					Expr::cust("JSONB_SET(pending, '{data,wake_at}', TO_JSONB(CLOCK_TIMESTAMP()))"),
+				)
+				.and_where(reinhardt::query::SimpleExpr::CustomWithExpr(
+					"(id=? AND SET_CONFIG('aidash.input_ledger_worker','true',true)='true')"
+						.to_owned(),
+					vec![Expr::value(dead_collector_run_id).into()],
+				));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	exhaust_run_lease_recovery(&scenario, dead_collector_run_id).await;
 	let dead_collector = scenario
 		.runtime

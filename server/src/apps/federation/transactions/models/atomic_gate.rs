@@ -1,7 +1,6 @@
 //! Persistent atomic_gate records.
 
 use crate::{Error, Result};
-use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::associations::ForeignKeyField;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::Model as ModelTrait;
@@ -42,21 +41,29 @@ impl AtomicGate {
 			.await
 			.map_err(Error::from)?;
 		crate::database::limits::restore(&mut *tx, previous).await?;
-		let mut rows = Self::objects()
-			.filter(Self::field_singleton().eq(true))
-			.select_for_update()
-			.all_with_executor(&mut *tx)
-			.await
-			.map_err(|error| {
-				if error.code() == Some("55P03") {
-					Error::TransactionPending
-				} else {
-					Error::from(FrameworkError::from(error))
-				}
-			})?;
-		let row = rows
-			.pop()
-			.ok_or_else(|| Error::NotFound("atomic visibility gate".into()))?;
+		let row = crate::database::lock_order::queries::query_optional_model::<Self>(
+			&mut *tx,
+			crate::database::lock_order::LockResource::AtomicGate,
+			vec![crate::database::lock_order::LockKey::Text(
+				"singleton".into(),
+			)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			Query::select()
+				.expr(Expr::asterisk())
+				.from(Alias::new(Self::table_name()))
+				.and_where(Expr::col("singleton").eq(Expr::value(true)))
+				.to_owned(),
+		)
+		.await
+		.map_err(|error| {
+			if error.has_database_code("55P03") {
+				Error::TransactionPending
+			} else {
+				error
+			}
+		})?
+		.ok_or_else(|| Error::NotFound("atomic visibility gate".into()))?;
 		Ok(row.transaction_id)
 	}
 

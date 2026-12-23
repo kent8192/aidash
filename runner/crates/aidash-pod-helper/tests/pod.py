@@ -1,7 +1,12 @@
-"""Disposable Linux container test. Mount the static helper at /helper and
-runner at /runner, set PYTHONPATH=/runner, AIDASH_POD_UID=pod,
-AIDASH_PROCESS_LIMIT=128 and no-new-privileges. Use a separate 8 MiB tmpfs
-at /scratch-system/scratch and python:3.13-slim with networking disabled.
+r"""Disposable Linux container test. $HELPER and $TOOLS are Linux builds of
+aidash-pod-helper and aidash-sandbox-tools. Docker mounts a tmpfs noexec by
+default, and the guest root on it holds the commands the test runs.
+
+    docker run --rm --network none --security-opt no-new-privileges \
+        --tmpfs /scratch-system:exec --tmpfs /scratch-system/scratch:exec,size=8m \
+        -e AIDASH_POD_UID=pod -e AIDASH_PROCESS_LIMIT=128 \
+        -v $HELPER:/helper:ro -v $TOOLS:/sandbox-tools:ro -v $PWD/pod.py:/pod.py:ro \
+        python:3.13-slim python3 -B /pod.py
 """
 import base64
 import hashlib
@@ -15,15 +20,13 @@ import subprocess
 import time
 import uuid
 
-from helper_protocol import validate_manifest
-
 
 def verify_adopted_result(result, key):
     auth = result.get('auth')
     if not isinstance(auth, str):
         return False
     payload = {k: v for k, v in result.items() if k != 'auth'}
-    canonical = json.dumps(payload, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()
+    canonical = json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()
     expected = hmac.new(key, canonical, hashlib.sha256).hexdigest()
     return hmac.compare_digest(auth, expected)
 
@@ -85,7 +88,7 @@ def test_files():
     (scratch / 'kept.log').write_text('abc')
     read_res = files('read', path='sample', offset=2, limit=3)['result']
     assert base64.b64decode(read_res['data']) == b'c\na'
-    assert files('usage')['result']['files'] >= 1
+    assert files('usage')['result']['bytes'] >= len(b'c\na')
     manifest_res = files('manifest', ignore_files=['.gitignore'], include=['kept.log'], exclude=[])['result']
     manifest_paths = {entry['path'] for entry in manifest_res['files']}
     assert 'kept.log' in manifest_paths and 'ignored.log' not in manifest_paths
@@ -174,7 +177,7 @@ def test_supervise():
 
 
 def test_probe():
-    invoke('probe', 'image-volume', '/runner')
+    invoke('probe', 'image-volume', '/helper')
     with socket.socket() as server, socket.socket() as closed:
         server.bind(('127.0.0.1', 0))
         server.listen()
@@ -194,9 +197,7 @@ def test_browser():
     (helpers / 'aidash-pod-helper').symlink_to('/helper')
     (helpers / 'manifest.json').write_bytes(invoke('manifest').stdout)
     Path('/run/aidash').mkdir()
-    sys.path.insert(0, '/runner/browser')
-    import session
-    path = session.mcp_socket('test')
+    path = '/run/aidash/mcp-browser-test.sock'
     script = """
 import json, sys
 for line in sys.stdin:
@@ -206,15 +207,14 @@ for line in sys.stdin:
             {'type':'text','text':m.get('params', {}).get('name','init')}]})), flush=True)
 """
     config = dict(command=[sys.executable, '-c', script], install='', env={}, plugin_data='.')
-    with subprocess.Popen([*session.mcp_bridge.command(), 'serve', path, json.dumps(config)],
+    with subprocess.Popen([helpers / 'aidash-pod-helper', 'mcp', 'serve', path, json.dumps(config)],
                           cwd=scratch) as bridge:
         try:
             for _ in range(200):
                 if Path(path).exists():
                     break
                 time.sleep(.02)
-            session.Browser.initialize_mcp(path)
-            answer = subprocess.run([sys.executable, '/runner/browser/ctl.py', 'call', 'test', '3'],
+            answer = subprocess.run(['/sandbox-tools', 'browser', 'ctl', 'call', 'test', '3'],
                                     input=b'{"tool":"browser_snapshot"}', check=True,
                                     capture_output=True, timeout=8)
             assert json.loads(answer.stdout) == dict(is_error=False, content=[
@@ -223,11 +223,11 @@ for line in sys.stdin:
             bridge.terminate()
             assert bridge.wait(timeout=7) == 0
     assert not Path(path).exists()
-    print('browser: session initialization and ctl.py CLI with mounted Rust bridge passed')
+    print('browser: sandbox tool call through the mounted bridge passed')
 
 
 if __name__ == '__main__':
-    validate_manifest(call('manifest'))
+    assert call('manifest')['protocol_version'].startswith('2.')
     test_files()
     test_supervise()
     test_probe()

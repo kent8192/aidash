@@ -94,6 +94,8 @@ sse-stream = "0.2.6"
 base64 = "0.22"
 
 sha2 = "0.10"
+# Reads package archives of Script tool dependencies (#1657 d5).
+flate2 = "1"
 hmac = "0.12"
 
 # The Deployment Key file: PKCS#8 PEM, Ed25519 (ADR 0064).
@@ -129,10 +131,16 @@ cloud-adapters = [
 authentication = ["dep:reinhardt", "dep:prost", "dep:tonic-prost"]
 # Fake-provider constructors for tests (ADR 0006). Production dependencies never
 # enable it.
-test-support = ["dep:rcgen", "dep:tokio-rustls", "dep:tempfile"]
+test-support = [
+  "aidash-application/test-support",
+  "dep:rcgen",
+  "dep:tokio-rustls",
+  "dep:tempfile",
+]
 
 [dev-dependencies]
 aidash-application = { workspace = true, features = ["test-support"] }
+aidash-runner-proof.workspace = true
 metrics-exporter-prometheus = { version = "0.19", default-features = false }
 socket2 = "0.6"
 tracing-subscriber = { version = "0.3", default-features = false, features = [
@@ -149,7 +157,6 @@ rstest.workspace = true
 axum = "0.8"
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
-flate2 = "1"
 # HTTP fakes for adapter tests come from reinhardt-test's msw (Issue #1127).
 reinhardt-test = { git = "https://github.com/kent8192/reinhardt-web", rev = "4660a68ed59bd790103feca71786b834fe0a762e", default-features = false, features = [
   "msw",

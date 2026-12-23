@@ -226,6 +226,7 @@ pub(super) struct Replay {
 }
 
 pub(super) async fn replay(
+	outside: &mut aidash_application::OutsideTx,
 	context: &Context,
 	guard: Option<&dyn ExecutionAuthority>,
 	model: &ModelConfig,
@@ -286,11 +287,10 @@ pub(super) async fn replay(
 	let mut resolved: Vec<(MediaKey, Vec<ContentPart>)> = Vec::new();
 	for (index, (anchor, sequence)) in residents.iter().enumerate() {
 		let reference = &anchor.reference;
-		let unsupported = reference.audio && !request.input_format.is_chat()
-			|| !model
-				.modalities
-				.iter()
-				.any(|kind| kind == reference.modality());
+		let unsupported = !model
+			.modalities
+			.iter()
+			.any(|kind| kind == reference.modality());
 		let parts = if unsupported {
 			omissions.unsupported.push(anchor.key);
 			vec![reference.omission(MediaOmission::Unsupported)]
@@ -304,12 +304,12 @@ pub(super) async fn replay(
 			let resolution = async {
 				let guard = guard.ok_or(Error::Forbidden)?;
 				let parts = guard
-					.model_media(MediaRequest::Replay(&reference.selection))
+					.model_media(outside, MediaRequest::Replay(&reference.selection))
 					.await?;
 				if let Some(wav) = media::replay_wav(model, &reference.selection, &parts, &admitted)
 				{
 					drop(parts);
-					return guard.model_media(MediaRequest::Replay(&wav)).await;
+					return guard.model_media(outside, MediaRequest::Replay(&wav)).await;
 				}
 				Ok(parts)
 			}
@@ -338,6 +338,7 @@ pub(super) async fn replay(
 				| Err(
 					Error::NotFound(_)
 					| Error::Forbidden
+					| Error::ForbiddenBecause(_)
 					| Error::Unauthorized
 					| Error::AuthorityRefused(_),
 				) => {

@@ -1,21 +1,26 @@
 //! Lease supervision and terminal-outbox polling share the listener-free worker driver.
-use aidash_application::repeats::{Repeats, Report};
 use aidash_application::{
-	Error, Result,
+	Error, OutsideTx, Result, TaskGroup,
 	authorization::refusal_note,
 	ports::{
 		activation::ActivationRepository,
 		execution::{
 			terminal::TerminalRepository,
-			worker::{WorkerLeases, WorkerStep},
+			worker::{TaskScope, WorkerLeases, WorkerStep},
 		},
 	},
+	recovery::{ExecutionFailure, StepFailure},
+	repeats::{Repeats, Report},
+	task_group::{AdmittedRun, ChildContext, RunDrains},
 };
-use std::{future::Future, sync::Arc, time::Duration};
-use tokio::{
-	sync::{RwLock, watch},
-	task::JoinSet,
+use futures_util::FutureExt as _;
+use std::{
+	future::Future,
+	panic::{AssertUnwindSafe, resume_unwind},
+	sync::{Arc, Mutex},
+	time::Duration,
 };
+use tokio::sync::{RwLock, watch};
 use tracing::Instrument as _;
 use uuid::Uuid;
 
@@ -52,33 +57,135 @@ async fn renew(leases: &dyn WorkerLeases, run: Uuid, token: Uuid, seconds: i32) 
 	}
 }
 
-/// Losing the lease cancels the in-flight operation before any recovery or finish write.
-async fn keepalive<T>(
-	work: impl Future<Output = Result<T>>,
-	leases: &dyn WorkerLeases,
+/// Renew the lease every third of its duration until a renewal reports it lost
+/// (`Ok`) or fails permanently (`Err`).
+async fn heartbeat(
+	leases: Arc<dyn WorkerLeases>,
 	run: Uuid,
 	token: Uuid,
 	seconds: i32,
-) -> Result<Completion<T>> {
-	let renewal = async {
-		let mut heartbeat = tokio::time::interval(Duration::from_secs((seconds / 3).max(1) as u64));
+) -> Result<()> {
+	let mut heartbeat = tokio::time::interval(Duration::from_secs((seconds / 3).max(1) as u64));
+	heartbeat.tick().await;
+	loop {
 		heartbeat.tick().await;
-		loop {
-			heartbeat.tick().await;
-			if !renew(leases, run, token, seconds).await? {
-				return Ok::<_, aidash_application::Error>(());
-			}
+		if !renew(leases.as_ref(), run, token, seconds).await? {
+			return Ok(());
 		}
+	}
+}
+
+/// Losing the lease cancels the in-flight operation before any recovery or finish write.
+///
+/// `work` and the heartbeat run in separate isolated tasks (ADR 0234, ADR 0255
+/// section 4), so a step that blocks or stalls its own task cannot stop
+/// renewals, and a renewal waiting on a row lock the step holds cannot stop the
+/// step from committing and releasing it.
+///
+/// - Lease loss, a permanent renewal error or a panic ends the heartbeat and
+///   aborts the step. An ended heartbeat decides the outcome even when the step
+///   finished at the same moment.
+/// - The loser is joined, and the Run's drain supervisor, which owns every
+///   isolated task the step and the renewals started, is drained before this
+///   returns or a panic goes on. Recovery and settlement therefore never
+///   overlap a renewal, a progress write or the physical rollback of one.
+async fn keepalive<T>(
+	outside: &mut OutsideTx,
+	admitted: AdmittedRun,
+	task_scope: Box<dyn TaskScope>,
+	work: impl for<'a> FnOnce(
+		&'a mut OutsideTx,
+	) -> std::pin::Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>
+	+ Send
+	+ 'static,
+	leases: Arc<dyn WorkerLeases>,
+	run: Uuid,
+	token: Uuid,
+	seconds: i32,
+) -> Result<Completion<T>>
+where
+	T: Send + 'static,
+{
+	enum Race<T> {
+		Completed(Result<T>),
+		HeartbeatEnded,
+	}
+	let supervisor = admitted.supervisor().clone();
+	let step_times = timings::share();
+	let (started, running) = tokio::sync::oneshot::channel();
+	let ended = Arc::new(Mutex::new(None));
+	let mut group = TaskGroup::new();
+	if group
+		.try_spawn_root_with_context(
+			outside,
+			ChildContext::new().abort_under(supervisor.clone()),
+			move |child| {
+				Box::pin(async move {
+					// Start the step only once the heartbeat runs: a step that
+					// blocks its worker thread could otherwise keep the freshly
+					// spawned heartbeat from its first poll.
+					let _ = running.await;
+					let slot = Arc::new(Mutex::new(None));
+					let out = slot.clone();
+					task_scope
+						.run(Box::pin(async {
+							let result = step_times.during(work(child)).await;
+							*out.lock()
+								.unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
+						}))
+						.await;
+					let result = slot
+						.lock()
+						.unwrap_or_else(std::sync::PoisonError::into_inner)
+						.take()
+						.expect("keepalive work task completed without storing outcome");
+					Race::Completed(result)
+				})
+			},
+		)
+		.is_err()
+	{
+		return Ok(Completion::Lost);
+	}
+	let heartbeat_ended = ended.clone();
+	if group
+		.try_spawn_with_context(
+			outside,
+			ChildContext::new().abort_under(supervisor),
+			async move {
+				let _ = started.send(());
+				let result = heartbeat(leases, run, token, seconds).await;
+				*heartbeat_ended
+					.lock()
+					.unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
+				Race::HeartbeatEnded
+			},
+		)
+		.is_err()
+	{
+		group.abort_and_join().await;
+		admitted.drain_if_current().await;
+		return Ok(Completion::Lost);
+	}
+	let winner = AssertUnwindSafe(group.join_first_unless_draining())
+		.catch_unwind()
+		.await;
+	admitted.drain_if_current().await;
+	let winner = winner.unwrap_or_else(|panic| resume_unwind(panic));
+	let ended = ended
+		.lock()
+		.unwrap_or_else(std::sync::PoisonError::into_inner)
+		.take();
+	if let Some(ended) = ended {
+		return ended.map(|()| Completion::Lost);
+	}
+	let Some(winner) = winner else {
+		return Ok(Completion::Lost);
 	};
-	// A renewal can wait on a row lock held by the step's own transaction.
-	// Keep polling the step so it can commit and release that lock; completion
-	// drops the pending renewal, while a lost lease still cancels the step.
-	tokio::select! {
-		result = work => Ok(Completion::Completed(result)),
-		lost = renewal => {
-			lost?;
-			Ok(Completion::Lost)
-		}
+	winner.apply_refusal_note();
+	match winner.value {
+		Race::Completed(result) => Ok(Completion::Completed(result)),
+		Race::HeartbeatEnded => unreachable!("an ended heartbeat stores its result first"),
 	}
 }
 
@@ -88,8 +195,30 @@ static STEP_FAILURES: std::sync::LazyLock<std::sync::Mutex<Repeats>> =
 	std::sync::LazyLock::new(|| std::sync::Mutex::new(Repeats::new()));
 
 pub async fn advance(
+	outside: &mut OutsideTx,
+	scope: Box<dyn WorkerStep>,
+	leases: Arc<dyn WorkerLeases>,
+	token: Uuid,
+	seconds: i32,
+) -> Result<()> {
+	let metadata = scope.metadata();
+	let Some(admitted) = leases
+		.try_claim_run(metadata.id, metadata.revision, token)
+		.await
+	else {
+		return Ok(());
+	};
+	advance_admitted(outside, admitted, scope, leases, token, seconds).await
+}
+
+/// Advance a Run whose committed claim revision already won monotonic
+/// admission on `RunDrains`, passing the single [`AdmittedRun`] handle straight
+/// into `keepalive` without re-acquiring or draining a successor generation.
+pub async fn advance_admitted(
+	outside: &mut OutsideTx,
+	admitted: AdmittedRun,
 	mut scope: Box<dyn WorkerStep>,
-	leases: &dyn WorkerLeases,
+	leases: Arc<dyn WorkerLeases>,
 	token: Uuid,
 	seconds: i32,
 ) -> Result<()> {
@@ -112,7 +241,7 @@ pub async fn advance(
 		timings::record(
 			phase,
 			step,
-			advance_step(&STEP_GATE, scope, leases, token, seconds),
+			advance_step(outside, admitted, &STEP_GATE, scope, leases, token, seconds),
 		)
 		.instrument(span),
 	)
@@ -120,9 +249,11 @@ pub async fn advance(
 }
 
 async fn advance_step(
-	gate: &RwLock<()>,
+	outside: &mut OutsideTx,
+	admitted: AdmittedRun,
+	gate: &'static RwLock<()>,
 	mut scope: Box<dyn WorkerStep>,
-	leases: &dyn WorkerLeases,
+	leases: Arc<dyn WorkerLeases>,
 	token: Uuid,
 	seconds: i32,
 ) -> Result<()> {
@@ -131,18 +262,38 @@ async fn advance_step(
 	// the existing false-renewal cancellation path, rather than a failed lookup.
 	let run = scope.metadata().id;
 	let isolated = scope.lease_recoveries() > 0;
-	let work = step_with_gate(gate, isolated, async {
-		if isolated {
-			// Charged only after the gate is held: a claim that merely waited
-			// behind another Isolated Step does not count toward the bound.
-			scope.charge_isolated_step(token).await?;
-		}
-		worker::advance(scope.as_mut(), token).await
-	});
-	let Completion::Completed(result) = keepalive(work, leases, run, token, seconds).await? else {
+	let task_scope = scope.capture_task_scope();
+	let Completion::Completed(outcome) = keepalive(
+		outside,
+		admitted,
+		task_scope,
+		move |child| {
+			Box::pin(async move {
+				scope.rebind_visibility();
+				let result = step_with_gate(gate, isolated, async {
+					if isolated {
+						// Charged only after the gate is held: a claim that merely waited
+						// behind another Isolated Step does not count toward the bound.
+						scope.charge_isolated_step(token).await?;
+					}
+					worker::advance(child, scope.as_mut(), token).await
+				})
+				.await;
+				Ok((scope, result))
+			})
+		},
+		leases.clone(),
+		run,
+		token,
+		seconds,
+	)
+	.await?
+	else {
 		timings::outcome("lease_lost");
 		return Ok(());
 	};
+	let (mut scope, result) = outcome?;
+	scope.rebind_visibility();
 	// A step that failed on a database outage or an expired lease fence stopped renewing when it
 	// returned, and the lease may have expired meanwhile. Renew it first, waiting
 	// for the database, so the worker keeps its Run and records the failure itself
@@ -152,7 +303,7 @@ async fn advance_step(
 	let placement = result.as_ref().err().and_then(Error::placement_contention);
 	if placement.is_none()
 		&& (result.as_ref().is_err_and(|error| leases.transient(error)) || lease_lost)
-		&& !renew(leases, run, token, seconds).await?
+		&& !renew(leases.as_ref(), run, token, seconds).await?
 	{
 		timings::outcome("lease_lost");
 		tracing::info!(run_id = %run, "worker step failed after another worker took its Run");
@@ -193,9 +344,12 @@ async fn advance_step(
 			}
 		}
 		let failure = if lease_lost {
-			aidash_application::recovery::ExecutionFailure::DatabaseUnavailable
+			ExecutionFailure::DatabaseUnavailable.into()
 		} else {
-			scope.classify_failure(error)
+			StepFailure {
+				boundary: aidash_application::settlement_mappers::map_application_error(&error),
+				failure: scope.classify_failure(error),
+			}
 		};
 		if crate::recovery::recover(scope.recovery_store(), token, failure, chrono::Utc::now())
 			.await?
@@ -207,8 +361,9 @@ async fn advance_step(
 }
 
 pub async fn failure_once(
+	outside: &mut OutsideTx,
 	repository: &dyn TerminalRepository,
-	leases: &dyn WorkerLeases,
+	leases: Arc<dyn WorkerLeases>,
 	seconds: i32,
 ) -> Result<bool> {
 	let token = Uuid::new_v4();
@@ -218,10 +373,24 @@ pub async fn failure_once(
 	if terminal::finish_cancelled(scope.as_mut()).await? {
 		return Ok(true);
 	}
-	let run = scope.metadata().id;
+	let metadata = scope.metadata();
+	let run = metadata.id;
+	let Some(admitted) = leases.try_claim_run(run, metadata.revision, token).await else {
+		return Ok(true);
+	};
+	let task_scope = scope.capture_task_scope();
 	refusal_note::within(async {
-		if let Completion::Completed(result) = keepalive(
-			terminal::deliver(scope.as_mut()),
+		if let Completion::Completed(outcome) = keepalive(
+			outside,
+			admitted,
+			task_scope,
+			move |_child| {
+				Box::pin(async move {
+					scope.rebind_visibility();
+					let result = terminal::deliver(scope.as_mut()).await;
+					Ok((scope, result))
+				})
+			},
 			leases,
 			run,
 			token,
@@ -229,6 +398,8 @@ pub async fn failure_once(
 		)
 		.await?
 		{
+			let (mut scope, result) = outcome?;
+			scope.rebind_visibility();
 			terminal::settle(scope.as_mut(), result).await?;
 		}
 		Ok(true)
@@ -237,24 +408,30 @@ pub async fn failure_once(
 }
 
 async fn terminal_once(
+	outside: &mut OutsideTx,
 	repository: &dyn TerminalRepository,
-	leases: &dyn WorkerLeases,
+	leases: Arc<dyn WorkerLeases>,
 	seconds: i32,
 ) -> Result<bool> {
-	if failure_once(repository, leases, seconds).await? {
+	if failure_once(outside, repository, leases.clone(), seconds).await? {
 		return Ok(true);
 	}
 	terminal::pending(repository).await
 }
 
 pub async fn deliver_terminal_until(
+	outside: &mut OutsideTx,
 	repository: Arc<dyn TerminalRepository>,
 	leases: Arc<dyn WorkerLeases>,
 	seconds: i32,
 	mut stopping: watch::Receiver<bool>,
 ) -> Result<()> {
 	while !*stopping.borrow() && stopping.has_changed().is_ok() {
-		match terminal_once(repository.as_ref(), leases.as_ref(), seconds).await {
+		let delivered = terminal_once(outside, repository.as_ref(), leases.clone(), seconds).await;
+		if !outside.is_usable() {
+			return delivered.map(drop);
+		}
+		match delivered {
 			Ok(true) => continue,
 			Ok(false) => {}
 			// An Atomic Transaction committed mid-delivery (ADR 0153); the claim's
@@ -266,9 +443,8 @@ pub async fn deliver_terminal_until(
 			}
 			Err(error) => tracing::warn!(%error, "terminal remote input delivery deferred"),
 		}
-		tokio::select! {
-			_ = tokio::time::sleep(TERMINAL_IDLE) => {},
-			_ = stopped(&mut stopping) => break,
+		if wait_stopped(&mut stopping, TERMINAL_IDLE).await {
+			break;
 		}
 	}
 	Ok(())
@@ -290,8 +466,10 @@ pub async fn wait_for_cancellation(leases: &dyn WorkerLeases, run: Uuid) -> Resu
 	}
 }
 
-/// Own all background tasks while the current committed step drains on shutdown.
+/// Own all background tasks and the worker slot under distinct surviving
+/// `DrainSupervisor` slots while physical database cleanup drains on shutdown.
 pub async fn run_worker(
+	outside: &mut OutsideTx,
 	activation: Arc<crate::activation::Runtime>,
 	repository: Arc<dyn ActivationRepository>,
 	terminal: Arc<dyn TerminalRepository>,
@@ -299,17 +477,58 @@ pub async fn run_worker(
 	seconds: i32,
 	stopping: watch::Receiver<bool>,
 ) -> Result<()> {
-	let mut background = JoinSet::new();
-	background.spawn(activation.clone().run(stopping.clone()));
-	background.spawn(deliver_terminal_until(
-		terminal,
-		leases,
-		seconds,
-		stopping.clone(),
-	));
-	let result = activation.worker(repository, stopping).await;
-	background.abort_all();
-	while background.join_next().await.is_some() {}
+	let activation_drain = leases.service_drain("activation");
+	let terminal_drain = leases.service_drain("terminal_delivery");
+	let slot_drain = leases.worker_slot_drain(0);
+	let activation_sup = RunDrains::drain_and_advance(&activation_drain).await;
+	let terminal_sup = RunDrains::drain_and_advance(&terminal_drain).await;
+	let mut background = TaskGroup::new();
+	let run_activation = activation.clone();
+	let run_stopping = stopping.clone();
+	if let Err(error) = background.try_spawn_root_with_context(
+		outside,
+		ChildContext::new().abort_under(activation_sup.clone()),
+		move |child| Box::pin(run_activation.run(child, run_stopping)),
+	) {
+		RunDrains::drain_if_current(&activation_drain, &activation_sup).await;
+		RunDrains::drain_if_current(&terminal_drain, &terminal_sup).await;
+		return Err(Error::Conflict(error.to_string()));
+	}
+	let term_stopping = stopping.clone();
+	if let Err(error) = background.try_spawn_root_with_context(
+		outside,
+		ChildContext::new().abort_under(terminal_sup.clone()),
+		move |child| {
+			Box::pin(deliver_terminal_until(
+				child,
+				terminal,
+				leases,
+				seconds,
+				term_stopping,
+			))
+		},
+	) {
+		background.abort_and_join().await;
+		RunDrains::drain_if_current(&activation_drain, &activation_sup).await;
+		RunDrains::drain_if_current(&terminal_drain, &terminal_sup).await;
+		return Err(Error::Conflict(error.to_string()));
+	}
+	let result = aidash_application::task_group::run_loop_under_drain_slot(
+		outside,
+		&slot_drain,
+		move |child| {
+			Box::pin(
+				activation
+					.clone()
+					.worker(child, repository.clone(), stopping.clone()),
+			)
+		},
+	)
+	.await
+	.unwrap_or(Ok(()));
+	background.abort_and_join().await;
+	RunDrains::drain_if_current(&activation_drain, &activation_sup).await;
+	RunDrains::drain_if_current(&terminal_drain, &terminal_sup).await;
 	result
 }
 
@@ -319,6 +538,15 @@ async fn stopped(receiver: &mut watch::Receiver<bool>) {
 			return;
 		}
 	}
+}
+
+async fn wait_stopped(receiver: &mut watch::Receiver<bool>, duration: Duration) -> bool {
+	if *receiver.borrow_and_update() {
+		return true;
+	}
+	tokio::time::timeout(duration, stopped(receiver))
+		.await
+		.is_ok()
 }
 
 #[cfg(test)]

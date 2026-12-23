@@ -15,8 +15,8 @@ export type ContextSourceDeclaration = {
   };
   pin: { policy: "always" | "on_demand" };
   volatility: "run" | "step";
-  query: "task-inputs@1" | "accepted-inputs-first@1";
-  refresh: "revision-bound@1";
+  /** Omitted unless chosen, so the server decides. */
+  query?: string;
   disclosure: { previews: boolean; query: boolean };
   required_home: boolean;
 };
@@ -44,6 +44,7 @@ export function contextSourceConfiguration(
   if (!form.has("source_declaration")) return undefined;
   const text = (name: string) => String(form.get(name) ?? "");
   const policy = text("source_pin");
+  const query = text("source_query");
   const required_home = form.has("source_required_home");
   if (policy !== "always" && policy !== "on_demand")
     throw new Error("Choose a source pin policy");
@@ -63,11 +64,7 @@ export function contextSourceConfiguration(
     },
     pin: { policy },
     volatility: text("source_volatility") === "run" ? "run" : "step",
-    query:
-      text("source_query") === "accepted-inputs-first@1"
-        ? "accepted-inputs-first@1"
-        : "task-inputs@1",
-    refresh: "revision-bound@1",
+    ...(query ? { query } : {}),
     disclosure: {
       previews: form.has("source_disclose_previews"),
       query: form.has("source_disclose_query"),

@@ -178,7 +178,7 @@ export interface ScriptCallResult {
   status: string;
   deduplicated: boolean;
   replay: string;
-  imageDigest: string;
+  imageDigest: string | null;
   output: JsonValue | null;
   error: string | null;
   logs: JsonValue;
@@ -313,7 +313,6 @@ export interface EventSendLaterOptions {
 /** Options for `events.cancel`. */
 export interface EventCancelOptions {
   node?: string;
-  idempotencyKey?: string;
 }
 
 /** Options for `tools.get`. */
@@ -324,7 +323,6 @@ export interface ToolGetOptions {
 /** Options for `tools.call`. */
 export interface ToolCallOptions {
   node?: string;
-  callChain?: string[];
 }
 
 /** Options for `model.generate` (`GenerateWithModelInput`). */
@@ -348,7 +346,6 @@ export interface AgentCallOptions {
   title: string;
   prompt: string;
   outputSchema?: JsonSchema;
-  eventKey?: string;
   threadId?: string;
   node?: string;
   idempotencyKey?: string;
@@ -358,12 +355,13 @@ export interface AgentCallOptions {
 /** Options for `agent.start` (requires `eventKey` for `agent.completed`). */
 export interface AgentStartOptions
   extends Omit<AgentCallOptions, "timeoutSecs"> {
+  /** Key of the `agent.completed` event that carries the answer. */
   eventKey: string;
 }
 
 /** Options for `log.write` (`WriteLogInput`). */
 export interface WriteLogOptions {
-  invocationId?: string;
+  /** At most 8 KiB of JSON. */
   fields?: JsonObject;
 }
 

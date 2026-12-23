@@ -14,11 +14,16 @@ pub fn clients() -> Result<aidash_integrations::keyless::Clients> {
 }
 pub async fn embed(
 	store: &crate::store::Store,
+	outside: &mut aidash_application::OutsideTx,
 	config: &EmbeddingConfig,
 	text: &str,
 ) -> Result<Embedding> {
 	crate::bootstrap::semantic_transport(store)
-		.embed(config, aidash_domain::semantic::EmbeddingInput::Text(text))
+		.embed(
+			outside,
+			config,
+			aidash_domain::semantic::EmbeddingInput::Text(text),
+		)
 		.await
 		.map_err(Into::into)
 }

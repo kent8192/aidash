@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-	generation::test_support, ports::generation::assignment::GenerationAssignmentSession,
+	generation::test_support, ports::generation::assignment::GenerationAssignmentScope,
 	ports::registry::CoreToolCatalog,
 };
 use aidash_domain::{
@@ -188,40 +188,50 @@ impl Repository {
 }
 #[async_trait]
 impl GenerationAssignments for Repository {
-	async fn begin(&self) -> Result<Box<dyn GenerationAssignmentSession>> {
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn GenerationAssignmentScope,
+					crate::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
 		let mut scope = self.scope.clone();
-		scope.owned = true;
-		let mut state = scope.state.lock().unwrap();
-		state.active += 1;
-		state.calls.push("begin".into());
-		drop(state);
-		Ok(Box::new(scope))
+		Box::pin(async move {
+			outside.assert_current_task("GenerationAssignments::with_scope");
+			scope.owned = true;
+			{
+				let mut state = scope.state.lock().unwrap();
+				state.active += 1;
+				state.calls.push("begin".into());
+			}
+			let result = work(&mut scope, std::marker::PhantomData).await;
+			scope.point("finish").await?;
+			let mut state = scope.state.lock().unwrap();
+			state.active -= 1;
+			scope.finished = true;
+			if result.is_ok() && state.failure.as_deref() == Some("commit") {
+				state.rollbacks += 1;
+				return Err(Error::Internal("commit failed".into()));
+			}
+			if result.is_ok() {
+				state.commits += 1;
+				state.effects.append(&mut scope.effects);
+			} else {
+				state.rollbacks += 1;
+			}
+			result
+		})
 	}
 	fn notify(&self) {
 		let mut state = self.scope.state.lock().unwrap();
 		assert_eq!(state.active, 0);
 		state.notifications += 1;
 		state.calls.push("notify".into());
-	}
-}
-#[async_trait]
-impl GenerationAssignmentSession for Scope {
-	async fn finish(mut self: Box<Self>, result: Result<Assignment>) -> Result<Assignment> {
-		self.point("finish").await?;
-		let mut state = self.state.lock().unwrap();
-		state.active -= 1;
-		self.finished = true;
-		if result.is_ok() && state.failure.as_deref() == Some("commit") {
-			state.rollbacks += 1;
-			return Err(Error::Internal("commit failed".into()));
-		}
-		if result.is_ok() {
-			state.commits += 1;
-			state.effects.append(&mut self.effects);
-		} else {
-			state.rollbacks += 1;
-		}
-		result
 	}
 }
 #[async_trait]
@@ -474,9 +484,22 @@ async fn local_creation_locks_before_reservation_and_notifies_after_commit(
 ) {
 	let repo = Repository::new();
 	let job = generated(
-		assign(&repo, Uuid::from_u128(2), "policy", "work", &validation)
-			.await
-			.unwrap(),
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				assign(
+					outside,
+					&repo,
+					Uuid::from_u128(2),
+					"policy",
+					"work",
+					&validation,
+				)
+				.await
+			},
+		))
+		.await
+		.unwrap(),
 	);
 	assert_eq!(job.status, "PENDING_APPROVAL");
 	assert_eq!(job.depth, 1);
@@ -618,7 +641,21 @@ async fn current_admission_denials_prevent_policy_and_quota_access(
 		.denied
 		.insert(format!("decide:{action}:alice"));
 	assert!(matches!(
-		assign(&repo, Uuid::from_u128(2), "policy", "work", &validation).await,
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				assign(
+					outside,
+					&repo,
+					Uuid::from_u128(2),
+					"policy",
+					"work",
+					&validation,
+				)
+				.await
+			}
+		))
+		.await,
 		Err(Error::Forbidden)
 	));
 	let state = repo.scope.state.lock().unwrap();
@@ -902,9 +939,22 @@ async fn reservation_failures_never_commit_or_notify(
 	let repo = Repository::new();
 	repo.scope.state.lock().unwrap().failure = Some(operation.into());
 	assert!(
-		assign(&repo, Uuid::from_u128(2), "policy", "work", &validation)
-			.await
-			.is_err()
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				assign(
+					outside,
+					&repo,
+					Uuid::from_u128(2),
+					"policy",
+					"work",
+					&validation,
+				)
+				.await
+			}
+		))
+		.await
+		.is_err()
 	);
 	let state = repo.scope.state.lock().unwrap();
 	assert_eq!(
@@ -931,7 +981,20 @@ async fn cancellation_rolls_back_the_entire_owned_reservation(
 	assert!(
 		tokio::time::timeout(
 			Duration::from_millis(20),
-			assign(&repo, Uuid::from_u128(2), "policy", "work", &validation)
+			crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					assign(
+						outside,
+						&repo,
+						Uuid::from_u128(2),
+						"policy",
+						"work",
+						&validation,
+					)
+					.await
+				}
+			)),
 		)
 		.await
 		.is_err()
@@ -1487,7 +1550,7 @@ async fn script_caller_refuses_policy_requiring_human_approval(validation: Defin
 		"script call",
 		&validation,
 		AssignmentOptions {
-			require_no_approval: true,
+			script: Some(ScriptCaller::default()),
 			..Default::default()
 		},
 	)
@@ -1509,7 +1572,7 @@ async fn script_caller_allows_policy_without_human_approval(validation: Definiti
 			"script call",
 			&validation,
 			AssignmentOptions {
-				require_no_approval: true,
+				script: Some(ScriptCaller::default()),
 				..Default::default()
 			},
 		)
@@ -1517,4 +1580,63 @@ async fn script_caller_allows_policy_without_human_approval(validation: Definiti
 		.unwrap(),
 	);
 	assert_eq!(job.agent_id, "generated-00000000000000000000000000000001");
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_script_never_gets_another_agent_of_the_catalog(validation: DefinitionValidation) {
+	let mut scope = Scope::new();
+	scope.policy.spec.approval_required = false;
+	scope.ordinary("ordinary", true, SubjectKind::Agent);
+	let job = generated(
+		assign_in_drafted_with_options(
+			&mut scope,
+			Uuid::from_u128(2),
+			"policy",
+			"script call",
+			&validation,
+			AssignmentOptions {
+				script: Some(ScriptCaller {
+					reuse: None,
+					depth_above: 1,
+				}),
+				..Default::default()
+			},
+		)
+		.await
+		.unwrap(),
+	);
+	assert_eq!(job.depth, 2);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_script_gets_the_agent_made_for_its_draft_again(validation: DefinitionValidation) {
+	let mut scope = Scope::new();
+	scope.policy.spec.approval_required = false;
+	scope.ordinary("other", true, SubjectKind::Agent);
+	scope.ordinary("drafted", true, SubjectKind::Agent);
+	let drafted = EntityRef {
+		id: "drafted".into(),
+		version: "1.0.0".into(),
+	};
+	let Assignment::Existing { delegation } = assign_in_drafted_with_options(
+		&mut scope,
+		Uuid::from_u128(2),
+		"policy",
+		"script call",
+		&validation,
+		AssignmentOptions {
+			script: Some(ScriptCaller {
+				reuse: Some(&drafted),
+				depth_above: 0,
+			}),
+			..Default::default()
+		},
+	)
+	.await
+	.unwrap() else {
+		panic!("the drafted Agent is used again")
+	};
+	assert_eq!(delegation.agent_id, "drafted");
 }

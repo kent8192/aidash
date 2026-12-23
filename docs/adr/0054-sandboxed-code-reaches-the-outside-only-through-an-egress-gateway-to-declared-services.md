@@ -45,4 +45,4 @@ ADR 0137: code in an Execution Pod reaches an External service as `http://servic
 
 ## Amendment (2026-12-19, #1657)
 
-ADR 0228: registered Script tools, inline Routers and Watchers, App Servers and drafts under test may call Aidash's static App API through the Egress gateway at `http://api.aidash.internal/` using the Script SDK (`aidash`). The gateway attaches the Run and command identity (or the App Pod uses its Viewer Token), so the script holds no secret. Ad-hoc code an Agent writes on the spot remains unable to call Aidash; opening it waits for #1668.
+[ADR 0249](0249-script-tools-and-the-script-sdk.md): registered Script tools, inline Routers and Watchers, App Servers and drafts under test may call Aidash's static App API through the Egress gateway at `http://api.aidash.internal/` using the Script SDK (`aidash`). The gateway attaches the Run and command identity (or the App Pod uses its Viewer Token), so the script holds no secret. Ad-hoc code an Agent writes on the spot remains unable to call Aidash; opening it waits for #1668.

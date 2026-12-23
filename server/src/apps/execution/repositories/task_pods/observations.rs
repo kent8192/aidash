@@ -205,21 +205,28 @@ fn evidence_window(
 	Ok(Some((observed_at, settled_at.min(observed_at))))
 }
 
-/// Poll the Runner once and apply what it saw.
+/// [`poll_with`] on a task that holds no root yet.
 pub(crate) async fn poll(store: &Store) -> Result<()> {
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| poll_with(outside, store).await,
+	))
+	.await
+}
+
+/// Poll the Runner once and apply what it saw.
+pub(crate) async fn poll_with(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+) -> Result<()> {
 	let _pass = sweep::Pass::start("pod_observations");
 	let (boot, after) = (*CURSOR.lock().expect("cursor")).unwrap_or((Uuid::nil(), 0));
 	// Capture candidates before asking the Runner. An overlapping poll can
 	// establish a claim while this request is in flight. Never infer absence
 	// for that new claim from this request's older inventory.
 	let (pods, layers) = candidates(store).await?;
-	let reply = crate::bootstrap::operation_runner(store)?
-		.request(
-			"GET",
-			&format!("/v3/task-pods/observations?boot={boot}&after={after}"),
-			None,
-		)
-		.await?;
+	let runner = crate::bootstrap::operation_runner(store)?;
+	let path = format!("/v3/task-pods/observations?boot={boot}&after={after}");
+	let reply = runner.request(outside, "GET", &path, None).await?;
 	let poll: Poll = serde_json::from_value(reply)?;
 	let Some((observed_at, settled_at)) = evidence_window(&poll, Utc::now())? else {
 		return Ok(());
@@ -881,16 +888,21 @@ mod tests {
 			"/../runner/fixtures/runner-responses.json"
 		)))
 		.unwrap();
-		let polls: Vec<Poll> = cases
-			.as_array()
-			.unwrap()
-			.iter()
-			.filter(|case| case["path"] == "/v3/task-pods/observations")
-			.map(|case| serde_json::from_str(case["wire"].as_str().unwrap()).unwrap())
-			.collect();
-		let [first, second, third] = polls.as_slice() else {
-			panic!("expected three observation polls, got {}", polls.len())
-		};
+		let polls = [
+			"observations_initial",
+			"observations_resized",
+			"observations_idle",
+		]
+		.map(|scenario| -> Poll {
+			let case = cases
+				.as_array()
+				.unwrap()
+				.iter()
+				.find(|case| case["scenario"] == scenario)
+				.unwrap();
+			serde_json::from_str(case["wire"].as_str().unwrap()).unwrap()
+		});
+		let [first, second, third] = &polls;
 		assert!(first.boot == second.boot && second.boot == third.boot);
 		assert!(first.next < second.next && second.next == third.next);
 		assert!(third.observations.is_empty());

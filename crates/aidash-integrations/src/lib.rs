@@ -87,6 +87,9 @@ pub mod plugin_sessions;
 pub mod skill_import;
 
 #[cfg(feature = "cloud-adapters")]
+pub mod script_packages;
+
+#[cfg(feature = "cloud-adapters")]
 pub mod agent_plugin_import;
 
 #[cfg(feature = "cloud-adapters")]

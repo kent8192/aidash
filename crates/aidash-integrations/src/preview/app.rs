@@ -523,24 +523,17 @@ pub(super) fn app_events_stream(
 	let stream = async_stream::stream! {
 		yield Ok::<_, BoxError>(Frame::data(ready_frame));
 		loop {
-			match events.as_mut() {
-				Some(rx) => {
-					tokio::select! {
-						maybe_event = rx.recv() => {
-							match maybe_event {
-								Some(frame) => yield Ok(Frame::data(frame)),
-								None => break,
-							}
-						}
-						_ = tokio::time::sleep(keepalive_interval) => {
-							yield Ok(Frame::data(Bytes::from_static(EVENTS_KEEPALIVE_FRAME)));
-						}
-					}
-				}
+			let next = match events.as_mut() {
+				Some(events) => tokio::time::timeout(keepalive_interval, events.recv()).await.ok(),
 				None => {
 					tokio::time::sleep(keepalive_interval).await;
-					yield Ok(Frame::data(Bytes::from_static(EVENTS_KEEPALIVE_FRAME)));
+					None
 				}
+			};
+			match next {
+				Some(Some(frame)) => yield Ok(Frame::data(frame)),
+				Some(None) => break,
+				None => yield Ok(Frame::data(Bytes::from_static(EVENTS_KEEPALIVE_FRAME))),
 			}
 		}
 	};

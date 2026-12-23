@@ -537,14 +537,8 @@ fn remote_waits_and_cancellation_delivery_follow_run_precedence() {
 fn home_dependent_on(remote: ProgressOwner) -> crate::topology::team::deadlock::WaitGraph {
 	use crate::topology::team::deadlock::{WaitGraph, WaitNode};
 	let mut graph = WaitGraph::default();
-	let home = WaitNode::ItemParticipant {
-		queue: "pages".into(),
-		item_id: "p1".into(),
-		participant: "reader".into(),
-	};
-	let node = WaitNode::TeamParticipant {
-		participant: "remote".into(),
-	};
+	let home = WaitNode::item_participant("pages", "p1", "reader");
+	let node = WaitNode::team("remote");
 	graph.register_node(home.clone(), ProgressOwner::Runnable);
 	graph.add_request_wait(home, "ask-remote", node.clone(), "reader waiting on remote");
 	graph.register_node(node, remote);
@@ -595,4 +589,12 @@ fn a_retained_protected_stop_never_overrides_a_stronger_resolver() {
 	});
 	run.intervention = Some(Kind::SafetyStop.summary(Uuid::from_u128(3), true));
 	assert_eq!(run.progress_owner(), ProgressOwner::HumanProtectedStop);
+}
+
+/// A failed Run goes on only through its settlement, which carries the checks
+/// (ADR 0253 Section 5.3). A completion message cannot name one.
+#[test]
+fn no_control_resumes_a_run_by_its_completion_message() {
+	let old = serde_json::json!({"resume_goal":{"message_id":Uuid::from_u128(1)}});
+	assert!(serde_json::from_value::<RemoteExecutionControl>(old).is_err());
 }

@@ -4,7 +4,7 @@ Tenant Apps come from **built-in apps** (shipped with Aidash, such as Collection
 
 **Approval & Serving boundary:** The Tenant Configurator can find, scaffold, customize, validate, register, request approval for, and place apps, **but it never approves its own app version and never chooses, switches, or rolls back an app's `serving_version`**. A human approver reviews the unified Declared Effects in Approval Review, approves the version, and selects the Serving Version.
 
-## Tools
+## What you can do
 
 ### `app_find` (read-only)
 

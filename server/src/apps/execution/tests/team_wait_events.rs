@@ -1,5 +1,5 @@
-//! Regression tests for #2008: `scheduling::team_event_after` and
-//! `ExecutionStore::workspace_events` must agree on which `run_activations` rows
+//! Regression tests for #2008: `SchedulingScope::next_wait_event` and
+//! `ExecutionStore::wait_events` must agree on which `run_activations` rows
 //! are visible during `WaitingState::TaskWait` with `team_wait = true` (and on
 //! deliverable `duty_event:*` rows in both `team_wait` and non-`team_wait` waits).
 use super::Store;
@@ -8,10 +8,13 @@ use crate::apps::execution::activation::repositories::scheduling;
 use crate::apps::execution::models::{Run as Record, states::RunPhase};
 use crate::apps::execution::tests::native_database::{DatabaseFixture, database};
 use aidash_application::ports::activation::SchedulingScope;
-use aidash_application::ports::execution::{ExecutionStore, ThreadEvents};
+use aidash_application::ports::execution::{ExecutionStore, ThreadEvent, WaitEvents};
 use aidash_application::tenancy::{DeploymentScopeReason, TEST_FIXTURE, TenancyScope};
 use aidash_domain::run_state::PersistedCapability;
-use aidash_domain::{RecoveryState, ResumeState, Run, RunState, ThinkingState, WaitingState};
+use aidash_domain::{
+	RecoveryState, ResumeState, Run, RunState, ThinkingState, WaitContinuation, WaitFilter,
+	WaitingState,
+};
 use chrono::{Duration, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::{Model, execution::convert_values};
@@ -141,47 +144,43 @@ impl Harness {
 		generation
 	}
 
-	async fn workspace_events(&self) -> ThreadEvents {
-		ExecutionStore::workspace_events(
+	async fn wait_events(&self) -> WaitEvents {
+		self.page(&self.decoded, self.cursor).await
+	}
+
+	async fn page(&self, run: &Run, after: i64) -> WaitEvents {
+		ExecutionStore::wait_events(
 			&self.store.for_run(TEST_FIXTURE),
-			&self.decoded,
-			self.cursor,
+			run,
+			after,
+			&WaitFilter::from_recovery(&run.recovery),
 		)
 		.await
 		.unwrap()
 	}
 
-	async fn team_event_after(&self) -> Option<chrono::DateTime<Utc>> {
-		let tx = self
-			.store
-			.pool
-			.begin(&TenancyScope::Deployment(
-				DeploymentScopeReason::ActivationClaim,
-			))
-			.await
-			.unwrap()
-			.into_executor()
-			.await
-			.unwrap();
-		let mut scope = scheduling::Scope {
-			capabilities: PersistedCapability::supported(),
-			holds_recoveries: false,
-			candidate_savepoint: false,
-			tx,
-		};
-		let result = scope
-			.team_event_after(
-				self.record.id,
-				self.cursor,
-				&self.decoded.recovery.watched_tasks().unwrap(),
-			)
-			.await
-			.unwrap();
-		scope.tx.commit().await.unwrap();
-		result
+	/// Every page the Run reads for one wake, each continuing the last.
+	async fn pages(&self) -> Vec<Vec<ThreadEvent>> {
+		let mut run = self.decoded.clone();
+		let mut after = self.cursor;
+		let mut pages = Vec::new();
+		loop {
+			let page = self.page(&run, after).await;
+			pages.push(page.events);
+			if !page.has_more {
+				return pages;
+			}
+			assert!(page.next_cursor > after);
+			after = page.next_cursor;
+			run.recovery.wait_continuation = Some(WaitContinuation {
+				filter: WaitFilter::from_recovery(&run.recovery),
+				next_cursor: after,
+				upper_bound_gen: page.upper_bound_gen,
+			});
+		}
 	}
 
-	async fn thread_event_after(&self) -> Option<chrono::DateTime<Utc>> {
+	async fn next_wait_event(&self) -> Option<chrono::DateTime<Utc>> {
 		let tx = self
 			.store
 			.pool
@@ -200,7 +199,11 @@ impl Harness {
 			tx,
 		};
 		let result = scope
-			.thread_event_after(self.record.id, self.cursor)
+			.next_wait_event(
+				self.record.id,
+				self.cursor,
+				&WaitFilter::from_recovery(&self.decoded.recovery),
+			)
 			.await
 			.unwrap();
 		scope.tx.commit().await.unwrap();
@@ -247,33 +250,40 @@ impl Harness {
 			])
 			.build(PostgresQueryBuilder);
 		tx.execute(&sql, convert_values(values)).await.unwrap();
-		let (sql, values) = Query::insert()
-			.into_table(Alias::new("threads"))
-			.columns(
-				[
-					"id",
-					"tenant",
-					"node",
-					"scratch_space_id",
-					"title",
-					"created_by",
-					"created_at",
-					"revision",
-				]
-				.map(Alias::new),
-			)
-			.values_panic([
-				IntoValue::into_value(thread_id),
-				IntoValue::into_value(tenant),
-				IntoValue::into_value(node.as_str()),
-				IntoValue::into_value(scratch_id),
-				IntoValue::into_value("Duty thread"),
-				IntoValue::into_value("alice"),
-				IntoValue::into_value(now),
-				IntoValue::into_value(0_i64),
-			])
-			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(values)).await.unwrap();
+		crate::database::lock_order::execute_fresh_row(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::Threads,
+			crate::database::lock_order::LockKey::Uuid(thread_id),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"node",
+							"scratch_space_id",
+							"title",
+							"created_by",
+							"created_at",
+							"revision",
+						]
+						.map(reinhardt::query::Alias::new),
+					)
+					.values_panic([
+						reinhardt::query::Expr::value(thread_id),
+						reinhardt::query::Expr::value(tenant),
+						reinhardt::query::Expr::value(node.as_str()),
+						reinhardt::query::Expr::value(scratch_id),
+						reinhardt::query::Expr::value("Duty thread"),
+						reinhardt::query::Expr::value("alice"),
+						reinhardt::query::Expr::value(now),
+						reinhardt::query::Expr::value(0_i64),
+					]);
+			},
+		)
+		.await
+		.unwrap();
 		let (sql, values) = Query::insert()
 			.into_table(Alias::new("duties"))
 			.columns(
@@ -432,7 +442,7 @@ impl Harness {
 
 #[rstest]
 #[tokio::test]
-async fn team_wait_workspace_events_keeps_member_terminal_events_past_window(
+async fn team_wait_events_keeps_member_terminal_events_past_window(
 	#[future] database: DatabaseFixture,
 	run: Record,
 ) {
@@ -455,13 +465,13 @@ async fn team_wait_workspace_events_keeps_member_terminal_events_past_window(
 	h.push_activation(&format!("thread_task:{member_a}:RUNNING"))
 		.await;
 
-	let wake = h.team_event_after().await;
-	let events = h.workspace_events().await;
+	let wake = h.next_wait_event().await;
+	let events = h.wait_events().await;
 
-	assert!(wake.is_some(), "team_event_after must wake the waiting Run");
-	assert_eq!(
-		events.dropped, 0,
-		"unrelated sibling events must not be counted as dropped"
+	assert!(wake.is_some(), "next_wait_event must wake the waiting Run");
+	assert!(
+		!events.has_more,
+		"unrelated sibling events must not open another page"
 	);
 	assert_eq!(
 		events
@@ -478,7 +488,7 @@ async fn team_wait_workspace_events_keeps_member_terminal_events_past_window(
 
 #[rstest]
 #[tokio::test]
-async fn team_wait_dropped_count_uses_the_same_filtered_reasons(
+async fn a_team_wait_pages_only_the_filtered_reasons(
 	#[future] database: DatabaseFixture,
 	run: Record,
 ) {
@@ -500,20 +510,20 @@ async fn team_wait_dropped_count_uses_the_same_filtered_reasons(
 		}
 	}
 
-	let events = h.workspace_events().await;
+	let pages = h.pages().await;
 
-	assert_eq!(events.events.len(), 32);
 	assert_eq!(
-		events.dropped, 3,
-		"dropped must count only older matching team_wait events, not unrelated siblings"
+		pages.iter().map(Vec::len).collect::<Vec<_>>(),
+		[32, 3],
+		"pages must count only matching team_wait events, not unrelated siblings"
 	);
 	assert_eq!(
-		events
-			.events
+		pages
 			.iter()
+			.flatten()
 			.map(|event| (event.generation, event.task_id))
 			.collect::<Vec<_>>(),
-		expected[3..].to_vec()
+		expected
 	);
 }
 
@@ -534,11 +544,11 @@ async fn team_wait_with_empty_team_tasks_ignores_thread_task_events(
 			.await;
 	}
 
-	let wake = h.team_event_after().await;
-	let events = h.workspace_events().await;
+	let wake = h.next_wait_event().await;
+	let events = h.wait_events().await;
 
 	assert!(wake.is_some());
-	assert_eq!(events.dropped, 0);
+	assert!(!events.has_more);
 	assert_eq!(events.events.len(), 1);
 	assert_eq!(events.events[0].generation, duty_gen);
 	assert!(events.events[0].duty_event.is_some());
@@ -565,11 +575,11 @@ async fn team_wait_delivers_a_member_and_a_later_handoff_together(
 			.await;
 	}
 
-	let wake = h.team_event_after().await;
-	let events = h.workspace_events().await;
+	let wake = h.next_wait_event().await;
+	let events = h.wait_events().await;
 
 	assert!(wake.is_some());
-	assert_eq!(events.dropped, 0);
+	assert!(!events.has_more);
 	assert_eq!(
 		events
 			.events
@@ -598,14 +608,14 @@ async fn a_pending_handoff_wakes_only_for_its_terminal_event(
 		.await;
 	h.push_activation(&format!("thread_task:{}:COMPLETED", Uuid::new_v4()))
 		.await;
-	assert!(h.team_event_after().await.is_none());
-	assert!(h.workspace_events().await.events.is_empty());
+	assert!(h.next_wait_event().await.is_none());
+	assert!(h.wait_events().await.events.is_empty());
 
 	let generation = h
 		.push_activation(&format!("thread_task:{child}:COMPLETED"))
 		.await;
-	assert!(h.team_event_after().await.is_some());
-	let events = h.workspace_events().await;
+	assert!(h.next_wait_event().await.is_some());
+	let events = h.wait_events().await;
 	assert_eq!(events.events.len(), 1);
 	assert_eq!(events.events[0].generation, generation);
 	assert_eq!(events.events[0].task_id, child);
@@ -613,7 +623,7 @@ async fn a_pending_handoff_wakes_only_for_its_terminal_event(
 
 #[rstest]
 #[tokio::test]
-async fn a_full_team_window_keeps_the_pending_handoff_and_counts_the_displaced_member(
+async fn a_full_team_page_keeps_the_pending_handoff_and_pages_the_displaced_member(
 	#[future] database: DatabaseFixture,
 	run: Record,
 ) {
@@ -628,17 +638,16 @@ async fn a_full_team_window_keeps_the_pending_handoff_and_counts_the_displaced_m
 			.await;
 	}
 
-	let events = h.workspace_events().await;
-	assert_eq!(events.dropped, 1);
-	assert_eq!(events.events.len(), 32);
-	assert_eq!(events.events[0].generation, first);
-	assert_eq!(events.events[0].task_id, child);
+	let pages = h.pages().await;
+	assert_eq!(pages.iter().map(Vec::len).collect::<Vec<_>>(), [32, 1]);
+	assert_eq!(pages[0][0].generation, first);
 	assert_eq!(
-		events.events[1..]
+		pages
 			.iter()
+			.flatten()
 			.map(|event| event.task_id)
 			.collect::<Vec<_>>(),
-		members[1..]
+		std::iter::once(child).chain(members).collect::<Vec<_>>()
 	);
 }
 
@@ -662,8 +671,8 @@ async fn a_handoff_burst_does_not_crowd_out_an_older_watched_member(
 		.push_activation(&format!("thread_task:{handoff}:COMPLETED"))
 		.await;
 
-	let events = h.workspace_events().await;
-	assert_eq!(events.dropped, 0);
+	let events = h.wait_events().await;
+	assert!(!events.has_more);
 	assert_eq!(
 		events
 			.events
@@ -703,18 +712,14 @@ async fn undeliverable_duty_events_do_not_wake_or_error(
 	h.push_activation(&format!("duty_event:{other_tenant_event}"))
 		.await;
 
-	let wake = if team_wait {
-		h.team_event_after().await
-	} else {
-		h.thread_event_after().await
-	};
-	let events = h.workspace_events().await;
+	let wake = h.next_wait_event().await;
+	let events = h.wait_events().await;
 
 	assert_eq!(
 		wake, None,
 		"undeliverable duty events must not wake the Run"
 	);
-	assert_eq!(events.dropped, 0);
+	assert!(!events.has_more);
 	assert!(events.events.is_empty());
 
 	let own_event = h
@@ -729,15 +734,11 @@ async fn undeliverable_duty_events_do_not_wake_or_error(
 		.push_activation(&format!("duty_event:{observed_event}"))
 		.await;
 
-	let wake = if team_wait {
-		h.team_event_after().await
-	} else {
-		h.thread_event_after().await
-	};
-	let events = h.workspace_events().await;
+	let wake = h.next_wait_event().await;
+	let events = h.wait_events().await;
 
 	assert!(wake.is_some());
-	assert_eq!(events.dropped, 0);
+	assert!(!events.has_more);
 	assert_eq!(
 		events
 			.events

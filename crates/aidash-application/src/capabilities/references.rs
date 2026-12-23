@@ -2,7 +2,10 @@
 use crate::{
 	Error, Result,
 	capabilities::extraction,
-	ports::capabilities::references::{ReferenceRepository, ReferenceScope, StagedText},
+	ports::capabilities::{
+		execution_pod::ExecutionPodErrorCode,
+		references::{ReferenceRepository, ReferenceScope, StagedText},
+	},
 };
 use aidash_domain::{
 	capabilities::{
@@ -151,7 +154,7 @@ pub async fn from_upload(scope: &mut dyn ReferenceScope, input: FromUpload) -> R
 	};
 	let readability = classify(scope, &original, &file.prefix).await?;
 	settle(&mut record, &original, readability);
-	scope.update(&mut record).await?;
+	scope.update(outside, &mut record).await?;
 	Ok(added(lifecycle::view(&record)?, false))
 }
 /// How the original is read, decided from its parts: a book is never held
@@ -207,7 +210,7 @@ pub async fn revoke(scope: &mut dyn ReferenceScope, id: Uuid, revision: i64) -> 
 	}
 	record.state = "revoked".into();
 	record.expires_at = Some(Utc::now());
-	scope.update(&mut record).await
+	scope.update(outside, &mut record).await
 }
 /// Revoking one file refuses new Runs of every Agent version that binds it,
 /// and the error names the file's path, so a Run never starts with part of
@@ -305,104 +308,118 @@ struct Extraction<'a> {
 	digest: Option<String>,
 }
 
-impl Extraction<'_> {
-	async fn checked(&self) -> Result<Box<dyn ReferenceScope + '_>> {
-		let mut scope = self.repository.begin(&self.expected).await?;
-		let current = get(scope.as_mut(), self.expected.id, "reference.upload").await?;
-		if current.revision != self.expected.revision
-			|| current.state != "extracting"
-			|| current.data != self.expected.data
-			|| current.owner != self.expected.owner
-		{
-			return Err(Error::Conflict("REFERENCE_CHANGED".into()));
+pub async fn check_current(scope: &mut dyn ReferenceScope, expected: &Record) -> Result<()> {
+	let current = get(scope, expected.id, "reference.upload").await?;
+	if current.revision != expected.revision
+		|| current.state != "extracting"
+		|| current.data != expected.data
+		|| current.owner != expected.owner
+	{
+		return Err(Error::Conflict("REFERENCE_CHANGED".into()));
+	}
+	Ok(())
+}
+
+pub async fn write_extraction(
+	scope: &mut dyn ReferenceScope,
+	record: &mut Record,
+	output: Option<(Box<dyn StagedText>, u64, String)>,
+) -> Result<()> {
+	if let Some((mut text, size, digest)) = output {
+		scope.begin_object("reference_extraction", size).await?;
+		let mut offset = 0;
+		while offset < size {
+			let part = text.read_part(offset).await?;
+			if part.is_empty() {
+				return Err(Error::Conflict("EXTRACTION_OUTPUT_CHANGED".into()));
+			}
+			scope.write_original(&part).await?;
+			offset += part.len() as u64;
 		}
-		Ok(scope)
+		let (file_id, stored) = scope.finish_original(&digest).await?;
+		record.data["extraction"] = json!(FileEntry {
+			file_id,
+			path: "extracted.txt".into(),
+			size,
+			digest: stored,
+			media_type: "text/plain; charset=utf-8".into(),
+			scope: FileScope::References,
+			provenance: json!({"kind":"reference","id":record.id,"locations":"page, slide or sheet/cell labels; pages are separated by form feeds"}),
+		});
+	}
+	scope.update(record).await
+}
+
+impl Extraction<'_> {
+	async fn read_chunk(
+		&self,
+		outside: &mut crate::OutsideTx,
+		file: &FileEntry,
+		offset: u64,
+	) -> Result<Vec<u8>> {
+		self.repository
+			.read_checked_chunk(outside, &self.expected, file, offset)
+			.await
 	}
 
-	async fn read_chunk(&self, file: &FileEntry, offset: u64) -> Result<Vec<u8>> {
-		let mut scope = self.checked().await?;
-		let bytes = scope.read_chunk(file, offset).await?;
-		scope.finish(Ok(())).await?;
-		Ok(bytes)
-	}
-
-	async fn request(&self, method: &str, path: &str, mut body: Option<Value>) -> Result<Value> {
+	async fn request(
+		&self,
+		outside: &mut crate::OutsideTx,
+		method: &str,
+		path: &str,
+		mut body: Option<Value>,
+	) -> Result<Value> {
 		if method == "POST"
 			&& path == extraction::JOBS
 			&& let Some(input) = &mut body
 		{
 			input["usage_tenant"] = json!(self.expected.tenant);
 		}
-		self.repository.request(method, path, body).await
+		self.repository.request(outside, method, path, body).await
 	}
 
-	async fn update(&mut self, record: &mut Record) -> Result<()> {
-		let mut output = self.output.take();
-		let mut scope = self.checked().await?;
-		let result = async {
-            if let Some(text) = output.as_mut() {
-                let digest = self.digest.as_deref().ok_or(Error::Forbidden)?;
-                scope.begin_object("reference_extraction", self.size).await?;
-                let mut offset = 0;
-                while offset < self.size {
-                    let part = text.read_part(offset).await?;
-                    if part.is_empty() { return Err(Error::Conflict("EXTRACTION_OUTPUT_CHANGED".into())); }
-                    scope.write_original(&part).await?;
-                    offset += part.len() as u64;
-                }
-                let (file_id, stored) = scope.finish_original(digest).await?;
-                record.data["extraction"] = json!(FileEntry {
-                    file_id, path: "extracted.txt".into(), size: self.size, digest: stored,
-                    media_type: "text/plain; charset=utf-8".into(), scope: FileScope::References,
-                    provenance: json!({"kind":"reference","id":record.id,"locations":"page, slide or sheet/cell labels; pages are separated by form feeds"}),
-                });
-            }
-            scope.update(record).await
-        }.await;
-		scope.finish(result).await
+	async fn update(&mut self, outside: &mut crate::OutsideTx, record: &mut Record) -> Result<()> {
+		let output = match self.output.take() {
+			Some(text) => {
+				let digest = self.digest.take().ok_or(Error::Forbidden)?;
+				Some((text, self.size, digest))
+			}
+			None => None,
+		};
+		self.repository
+			.update_checked(outside, &self.expected, record, output)
+			.await
 	}
 }
 
-struct ExtractionTarget<'a, 'r> {
+struct ExtractionTarget<'a, 'o, 'r> {
+	outside: &'o mut crate::OutsideTx,
 	scope: &'a mut Extraction<'r>,
 	original: &'a FileEntry,
 }
 
 #[async_trait::async_trait]
-impl extraction::OriginalSource for ExtractionTarget<'_, '_> {
+impl extraction::OriginalSource for ExtractionTarget<'_, '_, '_> {
 	async fn read_part(&mut self, offset: u64) -> Result<Vec<u8>> {
 		if offset >= self.original.size {
 			return Ok(Vec::new());
 		}
-		self.scope.read_chunk(self.original, offset).await
+		self.scope
+			.read_chunk(self.outside, self.original, offset)
+			.await
 	}
 }
 
 /// Whether a Runner refusal says its state volume has no room for the
 /// document; the extraction waits and retries, naming the volume.
 fn disk_full(error: &Error) -> Option<String> {
-	match error {
-		error
-			if error
-				.flattened_text()
-				.is_some_and(|text| text.contains("runner_disk_full")) =>
-		{
-			error.flattened_text()
-		}
-		Error::Runner(refusal)
-			if refusal.code
-				== crate::ports::capabilities::execution_pod::ExecutionPodErrorCode::RunnerDiskFull =>
-		{
-			Some(refusal.to_string())
-		}
-		_ => None,
-	}
+	(error.runner_code() == Some(&ExecutionPodErrorCode::RunnerDiskFull)).then(|| error.to_string())
 }
 
 #[async_trait::async_trait]
-impl extraction::OutputTransfer for ExtractionTarget<'_, '_> {
+impl extraction::OutputTransfer for ExtractionTarget<'_, '_, '_> {
 	async fn request(&mut self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
-		self.scope.request(method, path, body).await
+		self.scope.request(self.outside, method, path, body).await
 	}
 	async fn begin(&mut self, size: u64) -> Result<()> {
 		let mut output = self.scope.repository.stage_text()?;
@@ -435,12 +452,13 @@ impl extraction::OutputTransfer for ExtractionTarget<'_, '_> {
 /// committed before the Runner is asked, so a lost reply only observes or
 /// resumes the same parser. The extractor writes its text to a file that is
 /// fetched in parts (#1168 decision 6); nothing here holds the whole text.
-pub async fn drive(repository: &dyn ReferenceRepository, id: Uuid) -> Result<()> {
+pub async fn drive(
+	outside: &mut crate::OutsideTx,
+	repository: &dyn ReferenceRepository,
+	id: Uuid,
+) -> Result<()> {
 	let snapshot = repository.snapshot(id).await?;
-	let mut scope = repository.begin(&snapshot).await?;
-	let limits = scope.limits()?;
-	let mut record = get(&mut *scope, id, "reference.upload").await?;
-	scope.finish(Ok(())).await?;
+	let (limits, mut record) = repository.read_for_drive(outside, &snapshot, id).await?;
 	let mut scope = Extraction {
 		repository,
 		expected: record.clone(),
@@ -460,20 +478,20 @@ pub async fn drive(repository: &dyn ReferenceRepository, id: Uuid) -> Result<()>
 		record.state = "ready".into();
 		record.expires_at = None;
 		record.data["extraction_state"] = json!("admission_disabled");
-		return scope.update(&mut record).await;
+		return scope.update(outside, &mut record).await;
 	}
 	let health = if limits.admission {
-		match repository.verified_health().await {
+		match repository.verified_health(outside).await {
 			Ok(health) => health,
 			Err(_) => {
 				// Keep the original and retry after whoever runs the Deployment repairs the
 				// deployment; never start a parser under different limits.
 				record.data["extraction_state"] = json!("runtime_unavailable");
-				return scope.update(&mut record).await;
+				return scope.update(outside, &mut record).await;
 			}
 		}
 	} else {
-		scope.request("GET", "/v1/health", None).await?
+		scope.request(outside, "GET", "/v1/health", None).await?
 	};
 	let image = limits.runner_image.as_deref().ok_or(Error::Forbidden)?;
 	if health["verified"] != true || health["image"] != image {
@@ -484,6 +502,7 @@ pub async fn drive(repository: &dyn ReferenceRepository, id: Uuid) -> Result<()>
 		// (#1168 decision 6). A document the count cannot open settles now.
 		let counted = {
 			let mut target = ExtractionTarget {
+				outside,
 				scope: &mut scope,
 				original: &original,
 			};
@@ -501,7 +520,7 @@ pub async fn drive(repository: &dyn ReferenceRepository, id: Uuid) -> Result<()>
 			Ok(extraction::Counted::Settled(state)) => {
 				finish_extraction(&mut record, &state, &digest);
 				record.data["receipt_pending"] = json!(false);
-				return scope.update(&mut record).await;
+				return scope.update(outside, &mut record).await;
 			}
 			Err(error) => {
 				let Some(reason) = disk_full(&error) else {
@@ -509,7 +528,7 @@ pub async fn drive(repository: &dyn ReferenceRepository, id: Uuid) -> Result<()>
 				};
 				record.data["extraction_state"] = json!("runner_disk_full");
 				record.data["extraction_reason"] = json!(reason);
-				return scope.update(&mut record).await;
+				return scope.update(outside, &mut record).await;
 			}
 		};
 		// The admission intent survives a lost HTTP reply. Retrying this
@@ -517,6 +536,7 @@ pub async fn drive(repository: &dyn ReferenceRepository, id: Uuid) -> Result<()>
 		// The command and its time, from the counted pages, are pinned with it.
 		let seconds = extraction::rules::document_seconds(units);
 		let mut target = ExtractionTarget {
+			outside,
 			scope: &mut scope,
 			original: &original,
 		};
@@ -535,35 +555,51 @@ pub async fn drive(repository: &dyn ReferenceRepository, id: Uuid) -> Result<()>
 		record.data["dispatch_pending"] = json!(true);
 		record.data["document_job"] = json!(job);
 		record.data["extraction_reason"] = Value::Null;
-		return scope.update(&mut record).await;
-	}
-	if record.data["instance"] != health["instance"] {
-		record.state = "failed".into();
-		record.data["extraction_state"] = json!("runtime_lost");
-		return scope.update(&mut record).await;
+		return scope.update(outside, &mut record).await;
 	}
 	let path = extraction::path(operation);
+	if record.data["instance"] != health["instance"] {
+		// Only an extraction that was sent can be lost. This Runner may also be
+		// the one that accepted it, when the reply did not arrive.
+		let unsent =
+			record.data["dispatch_pending"] == true && record.data["extraction_sent"] != true;
+		let kept = unsent
+			|| record.data["document_job"].is_object()
+				&& scope.request(outside, "GET", &path, None).await?["status"] != "absent";
+		if !kept {
+			lifecycle::lose_extraction(&mut record, limits.admission);
+			return scope.update(outside, &mut record).await;
+		}
+		record.data["instance"] = health["instance"].clone();
+	}
 	if !record.data["document_job"].is_object() {
-		// A row from before the isolated-profile cutover (ADR 0237). No Runner
-		// route can start it any more, so an absence this Runner verifies means
-		// the extraction is lost; work the Runner still holds waits for the drain.
-		if scope.request("GET", &path, None).await?["status"] != "absent" {
+		// This row names no Document job, so no Runner route can start it (ADR
+		// 0237). An absence the Runner verifies means the extraction is lost and
+		// starts anew as an isolated job; any other answer keeps the row.
+		if scope.request(outside, "GET", &path, None).await?["status"] != "absent" {
 			return Err(Error::Conflict("Missing document job identity".into()));
 		}
-		record.state = "failed".into();
-		record.data["extraction_state"] = json!("runtime_lost");
-		return scope.update(&mut record).await;
+		lifecycle::lose_extraction(&mut record, limits.admission);
+		return scope.update(outside, &mut record).await;
 	}
 	let observed = if !limits.admission {
 		scope
 			.request(
+				outside,
 				"POST",
 				&format!("{path}/cancel"),
 				Some(extraction::cancel_body(&record.data)?),
 			)
 			.await?
 	} else if record.data["dispatch_pending"] == true {
+		if record.data["extraction_sent"] != true {
+			// Saved first, so that a lost reply still counts as a request.
+			record.data["extraction_sent"] = json!(true);
+			scope.update(outside, &mut record).await?;
+			scope.expected = record.clone();
+		}
 		let mut target = ExtractionTarget {
+			outside,
 			scope: &mut scope,
 			original: &original,
 		};
@@ -573,7 +609,14 @@ pub async fn drive(repository: &dyn ReferenceRepository, id: Uuid) -> Result<()>
 		)
 		.await
 		{
-			Ok(observed) => observed,
+			Ok(observed) => {
+				// There is room again, so an earlier wait no longer applies.
+				if record.data["extraction_state"] == "runner_disk_full" {
+					record.data["extraction_state"] = Value::Null;
+					record.data["extraction_reason"] = Value::Null;
+				}
+				observed
+			}
 			Err(error) => {
 				// No room on the Runner's state volume: keep the intent and
 				// retry, showing the person which volume is full.
@@ -582,11 +625,11 @@ pub async fn drive(repository: &dyn ReferenceRepository, id: Uuid) -> Result<()>
 				};
 				record.data["extraction_state"] = json!("runner_disk_full");
 				record.data["extraction_reason"] = json!(reason);
-				return scope.update(&mut record).await;
+				return scope.update(outside, &mut record).await;
 			}
 		}
 	} else {
-		scope.request("GET", &path, None).await?
+		scope.request(outside, "GET", &path, None).await?
 	};
 	let observed = if observed["status"] != "absent" {
 		extraction::verify(operation, observed)?
@@ -600,9 +643,10 @@ pub async fn drive(repository: &dyn ReferenceRepository, id: Uuid) -> Result<()>
 		Some("completed") if observed["termination_confirmed"] == true => {
 			if !limits.admission {
 				finish_extraction(&mut record, "admission_disabled", &digest);
-				return scope.update(&mut record).await;
+				return scope.update(outside, &mut record).await;
 			}
 			let mut target = ExtractionTarget {
+				outside,
 				scope: &mut scope,
 				original: &original,
 			};
@@ -610,7 +654,7 @@ pub async fn drive(repository: &dyn ReferenceRepository, id: Uuid) -> Result<()>
 				extraction::settle_extraction(&mut target, operation, &observed).await?
 			else {
 				finish_extraction(&mut record, "extraction_failed", &digest);
-				return scope.update(&mut record).await;
+				return scope.update(outside, &mut record).await;
 			};
 			record.data["pages_without_text"] = json!(extracted.summary.pages_without_text);
 			record.data["skipped_pages"] = json!(extracted.summary.skipped_pages);
@@ -635,36 +679,39 @@ pub async fn drive(repository: &dyn ReferenceRepository, id: Uuid) -> Result<()>
 			return Err(Error::Conflict("EXTRACTOR_STOP_PENDING".into()));
 		}
 		Some("uncertain") => finish_extraction(&mut record, "extraction_failed", &digest),
+		// The Runner lost its record. That says nothing about the document.
+		Some("absent") if limits.admission => lifecycle::lose_extraction(&mut record, true),
 		Some("absent") => {
 			record.state = "ready".into();
 			record.expires_at = None;
-			record.data["extraction_state"] = json!(if limits.admission {
-				"extraction_failed"
-			} else {
-				"admission_disabled"
-			});
+			record.data["extraction_state"] = json!("admission_disabled");
 		}
 		Some("accepted" | "starting" | "running" | "finishing" | "cancelling") => {
 			record.data["dispatch_pending"] = json!(false);
 		}
 		_ => return Err(Error::Conflict("EXTRACTION_STATE_UNAVAILABLE".into())),
 	}
-	scope.update(&mut record).await
+	scope.update(outside, &mut record).await
 }
 #[derive(Default)]
 pub struct Cursor {
 	active: Uuid,
 	receipt: Uuid,
 }
-pub async fn sweep(repository: &dyn ReferenceRepository, cursor: &mut Cursor) -> Result<()> {
+pub async fn sweep(
+	outside: &mut crate::OutsideTx,
+	repository: &dyn ReferenceRepository,
+	cursor: &mut Cursor,
+) -> Result<()> {
 	let ids = repository.active(cursor.active).await?;
 	if ids.is_empty() {
 		cursor.active = Uuid::nil();
 	}
 	for id in ids {
 		cursor.active = id;
-		if let Err(error) = Box::pin(drive(repository, id)).await {
+		if let Err(error) = Box::pin(drive(outside, repository, id)).await {
 			tracing::warn!(%id,%error,"reference extraction pending");
+			outside.continue_after(error)?;
 		}
 	}
 	let receipts = repository.receipts(cursor.receipt).await?;
@@ -687,12 +734,24 @@ pub async fn sweep(repository: &dyn ReferenceRepository, cursor: &mut Cursor) ->
 		let Some(digest) = data["result_digest"].as_str() else {
 			continue;
 		};
-		let acknowledged = matches!(
-			repository
-				.request("POST", &format!("{path}/ack"), Some(extraction::proof(digest)))
-				.await,
-			Ok(reply) if reply["acknowledged"] == true
-		) || reacknowledge(repository, operation, &path, Some(digest)).await;
+		let answer = repository
+			.request(
+				outside,
+				"POST",
+				&format!("{path}/ack"),
+				Some(extraction::proof(digest)),
+			)
+			.await;
+		let acknowledged = match answer {
+			Ok(reply) if reply["acknowledged"] == true => true,
+			// The result is saved here, and the Runner keeps nothing to release.
+			Err(error)
+				if error.runner_code() == Some(&ExecutionPodErrorCode::OperationNotFound) =>
+			{
+				true
+			}
+			_ => reacknowledge(outside, repository, operation, &path, Some(digest)).await,
+		};
 		if acknowledged {
 			repository.acknowledge(id).await?;
 		}
@@ -709,13 +768,14 @@ pub async fn sweep(repository: &dyn ReferenceRepository, cursor: &mut Cursor) ->
 /// confirmed, means an earlier pass acknowledged the refreshed receipt and
 /// lost the reply, so it is done.
 async fn reacknowledge(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn ReferenceRepository,
 	operation: Uuid,
 	path: &str,
 	persisted: Option<&str>,
 ) -> bool {
 	use aidash_runner_protocol::isolated::{IsolatedProfile, IsolatedReceipt};
-	let Ok(observed) = repository.request("GET", path, None).await else {
+	let Ok(observed) = repository.request(outside, "GET", path, None).await else {
 		return false;
 	};
 	let Ok(receipt) = serde_json::from_value::<IsolatedReceipt>(observed) else {
@@ -738,7 +798,7 @@ async fn reacknowledge(
 	};
 	matches!(
 		repository
-			.request("POST", &format!("{path}/ack"), Some(extraction::proof(&digest)))
+			.request(outside, "POST", &format!("{path}/ack"), Some(extraction::proof(&digest)))
 			.await,
 		Ok(reply) if reply["acknowledged"] == true
 	)

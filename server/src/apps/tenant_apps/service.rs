@@ -11,6 +11,7 @@ use crate::{
 	federation::Federation,
 };
 use aidash_application::{
+	OutsideTx,
 	apps::{PlacementAuditAction, format_settings_errors, validate_package_bundle},
 	preview::ticket_url,
 };
@@ -734,18 +735,30 @@ pub(crate) async fn resolve_app_envelope(
 	})
 }
 
-async fn finish_result<T>(access: Access, result: TenantAppsResult<T>) -> TenantAppsResult<T> {
-	match result {
-		Ok(value) => access
-			.finish(Ok(value))
-			.await
-			.map_err(TenantAppsError::Server),
-		Err(err) => {
-			let _ = access
-				.finish::<()>(Err(Error::Invalid("aborted".into())))
-				.await;
-			Err(err)
+/// Runs `work` in one authority transaction and keeps the answer the screen
+/// understands: a refusal rolls back and still reaches the caller unchanged.
+async fn scoped<T>(
+	outside: &mut OutsideTx,
+	f: &Federation,
+	identity: &SubjectIdentity,
+	work: impl for<'a> AsyncFnOnce(&'a mut Access) -> TenantAppsResult<T>,
+) -> TenantAppsResult<T> {
+	let mut refusal = None;
+	let done = Access::scoped(outside, &f.store, identity, async |access| {
+		match work(access).await {
+			Ok(value) => Ok(value),
+			Err(TenantAppsError::Server(error)) => Err(error),
+			Err(other) => {
+				let rolled_back = Error::Invalid(other.to_string());
+				refusal = Some(other);
+				Err(rolled_back)
+			}
 		}
+	})
+	.await;
+	match refusal {
+		Some(refusal) => Err(refusal),
+		None => done.map_err(TenantAppsError::Server),
 	}
 }
 
@@ -790,21 +803,19 @@ fn summarize_change(
 }
 
 pub async fn list_tenant_apps(
+	outside: &mut OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	builtins: &[BuiltinAppPackage],
 	node: Option<&str>,
 ) -> TenantAppsResult<Vec<TenantAppSummaryDto>> {
 	let filter_node = node.map(NodeName::parse).transpose().map_err(Error::from)?;
-	let mut access = Access::begin(&f.store, identity).await?;
-	let tenant = access.identity.tenant.clone();
-	let viewer = access.identity.subject.clone();
-	let result: TenantAppsResult<Vec<TenantAppSummaryDto>> = async {
-		let viewer_groups = subject_groups_of(&access, &viewer);
-		let readable: BTreeSet<NodeName> = readable_local_nodes(&mut access)
-			.await?
-			.into_iter()
-			.collect();
+	scoped(outside, f, identity, async |access| {
+		let tenant = access.identity.tenant.clone();
+		let viewer = access.identity.subject.clone();
+		let viewer_groups = subject_groups_of(access, &viewer);
+		let readable: BTreeSet<NodeName> =
+			readable_local_nodes(access).await?.into_iter().collect();
 		let serving_rows = repository::list_serving_versions(&mut **access.tx, &tenant).await?;
 		let serving_map: BTreeMap<String, ServingVersionRecord> = serving_rows
 			.into_iter()
@@ -893,18 +904,18 @@ pub async fn list_tenant_apps(
 			});
 		}
 		Ok(summaries)
-	}
-	.await;
-	finish_result(access, result).await
+	})
+	.await
 }
 
 pub async fn get_tenant_app(
+	outside: &mut OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	builtins: &[BuiltinAppPackage],
 	app_id: &str,
 ) -> TenantAppsResult<TenantAppSummaryDto> {
-	let apps = list_tenant_apps(f, identity, builtins, None).await?;
+	let apps = list_tenant_apps(outside, f, identity, builtins, None).await?;
 	apps.into_iter()
 		.find(|app| app.id == app_id)
 		.ok_or_else(|| {
@@ -913,6 +924,7 @@ pub async fn get_tenant_app(
 }
 
 pub async fn select_serving_version(
+	outside: &mut OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	builtins: &[BuiltinAppPackage],
@@ -926,18 +938,17 @@ pub async fn select_serving_version(
 			"built-in app serving version follows the Deployment release",
 		));
 	}
-	let mut access = Access::begin(&f.store, identity).await?;
-	let tenant = access.identity.tenant.clone();
-	let actor = access.identity.subject.clone();
-	let now = Utc::now();
-	let outcome: TenantAppsResult<(ServingVersionDto, Uuid, String)> = async {
+	let (dto, version_id, version) = scoped(outside, f, identity, async |access| {
+		let tenant = identity.tenant.clone();
+		let actor = access.identity.subject.clone();
+		let now = Utc::now();
 		let target =
 			repository::get_app_version(access.tx.native_mut(), &tenant, app_id, version_str)
 				.await?
 				.ok_or_else(|| {
 					Error::NotFound(format!("app version '{app_id}@{version_str}' not found"))
 				})?;
-		require_catalog_approver(&mut access, app_id, version_str, target.source).await?;
+		require_catalog_approver(access, app_id, version_str, target.source).await?;
 		let decision = decide_serving_switch(
 			target.version_id,
 			&target.manifest.version,
@@ -987,9 +998,8 @@ pub async fn select_serving_version(
 			version_id,
 			version,
 		))
-	}
-	.await;
-	let (dto, version_id, version) = finish_result(access, outcome).await?;
+	})
+	.await?;
 	if let Some(hook) = hook {
 		hook.pre_warm(&tenant, app_id, version_id, &version).await;
 	}
@@ -997,6 +1007,7 @@ pub async fn select_serving_version(
 }
 
 pub async fn withdraw_app_version(
+	outside: &mut OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	builtins: &[BuiltinAppPackage],
@@ -1016,17 +1027,16 @@ pub async fn withdraw_app_version(
 		.filter(|s| !s.is_empty())
 		.unwrap_or("Withdrawn by administrator")
 		.to_owned();
-	let mut access = Access::begin(&f.store, identity).await?;
-	let tenant = access.identity.tenant.clone();
-	let now = Utc::now();
-	let outcome: TenantAppsResult<Option<(Uuid, i64)>> = async {
+	let stop_target = scoped(outside, f, identity, async |access| {
+		let tenant = identity.tenant.clone();
+		let now = Utc::now();
 		let mut target =
 			repository::get_app_version(access.tx.native_mut(), &tenant, app_id, version_str)
 				.await?
 				.ok_or_else(|| {
 					Error::NotFound(format!("app version '{app_id}@{version_str}' not found"))
 				})?;
-		require_catalog_approver(&mut access, app_id, version_str, target.source).await?;
+		require_catalog_approver(access, app_id, version_str, target.source).await?;
 		target.withdrawn = true;
 		target.withdrawn_at = Some(now);
 		target.withdrawn_reason = Some(reason.clone());
@@ -1072,9 +1082,8 @@ pub async fn withdraw_app_version(
 		} else {
 			Ok(None)
 		}
-	}
-	.await;
-	let stop_target = finish_result(access, outcome).await?;
+	})
+	.await?;
 	if let (Some(hook), Some((version_id, drain_seconds))) = (hook, stop_target) {
 		hook.drain_and_stop(
 			&tenant,
@@ -1088,17 +1097,17 @@ pub async fn withdraw_app_version(
 }
 
 pub async fn set_app_always_on(
+	outside: &mut OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	builtins: &[BuiltinAppPackage],
 	app_id: &str,
 	always_on: bool,
 ) -> TenantAppsResult<ServingVersionDto> {
-	let mut access = Access::begin(&f.store, identity).await?;
-	let tenant = access.identity.tenant.clone();
-	let now = Utc::now();
-	let outcome: TenantAppsResult<ServingVersionDto> = async {
-		require_tenant_admin(&mut access).await?;
+	scoped(outside, f, identity, async |access| {
+		let tenant = access.identity.tenant.clone();
+		let now = Utc::now();
+		require_tenant_admin(access).await?;
 		let builtin = builtins::find_builtin(builtins, app_id);
 		let existing = repository::get_serving_version(&mut **access.tx, &tenant, app_id).await?;
 		let next = match (builtin, existing) {
@@ -1140,12 +1149,12 @@ pub async fn set_app_always_on(
 			pod_status: next.pod_status,
 			always_on: next.always_on,
 		})
-	}
-	.await;
-	finish_result(access, outcome).await
+	})
+	.await
 }
 
 pub async fn install_marketplace_package(
+	outside: &mut OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	builtins: &[BuiltinAppPackage],
@@ -1212,10 +1221,9 @@ pub async fn install_marketplace_package(
 
 	let app_id = validated.manifest.id.clone();
 	let now = Utc::now();
-	let mut access = Access::begin(&f.store, identity).await?;
-	let tenant = access.identity.tenant.clone();
-	let outcome: TenantAppsResult<()> = async {
-		require_marketplace_install(&mut access).await?;
+	scoped(outside, f, identity, async |access| {
+		let tenant = access.identity.tenant.clone();
+		require_marketplace_install(access).await?;
 		let existing = repository::get_app_version(
 			access.tx.native_mut(),
 			&tenant,
@@ -1261,28 +1269,25 @@ pub async fn install_marketplace_package(
 		};
 		repository::upsert_app_version(&mut **access.tx, &tenant, &stored).await?;
 		Ok(())
-	}
-	.await;
-	finish_result(access, outcome).await?;
-	get_tenant_app(f, identity, builtins, &app_id).await
+	})
+	.await?;
+	get_tenant_app(outside, f, identity, builtins, &app_id).await
 }
 
 pub async fn list_placements(
+	outside: &mut OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	builtins: &[BuiltinAppPackage],
 	node: Option<&str>,
 ) -> TenantAppsResult<Vec<AppPlacementDto>> {
 	let filter_node = node.map(NodeName::parse).transpose().map_err(Error::from)?;
-	let mut access = Access::begin(&f.store, identity).await?;
-	let tenant = access.identity.tenant.clone();
-	let viewer = access.identity.subject.clone();
-	let outcome: TenantAppsResult<Vec<AppPlacementDto>> = async {
-		let viewer_groups = subject_groups_of(&access, &viewer);
-		let readable: BTreeSet<NodeName> = readable_local_nodes(&mut access)
-			.await?
-			.into_iter()
-			.collect();
+	scoped(outside, f, identity, async |access| {
+		let tenant = access.identity.tenant.clone();
+		let viewer = access.identity.subject.clone();
+		let viewer_groups = subject_groups_of(access, &viewer);
+		let readable: BTreeSet<NodeName> =
+			readable_local_nodes(access).await?.into_iter().collect();
 		let placements = repository::list_placements_for_tenant(&mut **access.tx, &tenant).await?;
 		let labels = repository::list_app_preview_labels(access.tx.native_mut(), &tenant).await?;
 		let pinned = repository::list_pinned_ids(&mut **access.tx, &tenant, &viewer).await?;
@@ -1331,31 +1336,30 @@ pub async fn list_placements(
 			));
 		}
 		Ok(out)
-	}
-	.await;
-	finish_result(access, outcome).await
+	})
+	.await
 }
 
 pub async fn get_placement(
+	outside: &mut OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	builtins: &[BuiltinAppPackage],
 	placement_id: Uuid,
 ) -> TenantAppsResult<AppPlacementDto> {
-	let mut access = Access::begin(&f.store, identity).await?;
-	let tenant = access.identity.tenant.clone();
-	let viewer = access.identity.subject.clone();
-	let outcome: TenantAppsResult<AppPlacementDto> = async {
+	scoped(outside, f, identity, async |access| {
+		let tenant = access.identity.tenant.clone();
+		let viewer = access.identity.subject.clone();
 		let placement = repository::get_placement(&mut **access.tx, &tenant, placement_id)
 			.await?
 			.ok_or_else(|| Error::NotFound("app placement not found".into()))?;
-		let viewer_groups = subject_groups_of(&access, &viewer);
-		let readable: BTreeSet<NodeName> = readable_local_nodes(&mut access)
-			.await?
-			.into_iter()
-			.collect();
+		let viewer_groups = subject_groups_of(access, &viewer);
+		let readable: BTreeSet<NodeName> =
+			readable_local_nodes(access).await?.into_iter().collect();
 		if !can_view_placement_in_node(&placement, &viewer, &viewer_groups, &readable, None) {
-			return Err(TenantAppsError::Server(Error::Forbidden));
+			return Err(TenantAppsError::Server(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			)));
 		}
 		let envelope = resolve_app_envelope(
 			access.tx.native_mut(),
@@ -1390,12 +1394,12 @@ pub async fn get_placement(
 			serving.as_ref(),
 			serving_row.as_ref().map(|r| r.pod_status.as_str()),
 		))
-	}
-	.await;
-	finish_result(access, outcome).await
+	})
+	.await
 }
 
 pub async fn create_placement(
+	outside: &mut OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	builtins: &[BuiltinAppPackage],
@@ -1436,12 +1440,11 @@ pub async fn create_placement(
 		.map(ViewerRestrictionDto::into_viewer_access)
 		.unwrap_or(ViewerAccess::AllMembers);
 
-	let mut access = Access::begin(&f.store, identity).await?;
-	let tenant = access.identity.tenant.clone();
-	let actor = access.identity.subject.clone();
-	let now = Utc::now();
-	let outcome: TenantAppsResult<AppPlacementDto> = async {
-		require_manage_placement(&mut access, input.scope, node.as_ref()).await?;
+	scoped(outside, f, identity, async |access| {
+		let tenant = access.identity.tenant.clone();
+		let actor = access.identity.subject.clone();
+		let now = Utc::now();
+		require_manage_placement(access, input.scope, node.as_ref()).await?;
 		let envelope =
 			resolve_app_envelope(access.tx.native_mut(), &tenant, builtins, &input.app_id).await?;
 		if envelope.withdrawn {
@@ -1526,33 +1529,27 @@ pub async fn create_placement(
 			serving.as_ref(),
 			serving_row.as_ref().map(|r| r.pod_status.as_str()),
 		))
-	}
-	.await;
-	finish_result(access, outcome).await
+	})
+	.await
 }
 
 pub async fn update_placement(
+	outside: &mut OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	builtins: &[BuiltinAppPackage],
 	placement_id: Uuid,
 	input: UpdatePlacementRequest,
 ) -> TenantAppsResult<AppPlacementDto> {
-	let mut access = Access::begin(&f.store, identity).await?;
-	let tenant = access.identity.tenant.clone();
-	let actor = access.identity.subject.clone();
-	let now = Utc::now();
-	let outcome: TenantAppsResult<AppPlacementDto> = async {
+	scoped(outside, f, identity, async |access| {
+		let tenant = access.identity.tenant.clone();
+		let actor = access.identity.subject.clone();
+		let now = Utc::now();
 		let existing =
 			repository::get_placement_for_update(&mut **access.tx, &tenant, placement_id)
 				.await?
 				.ok_or_else(|| Error::NotFound("app placement not found".into()))?;
-		require_manage_placement(
-			&mut access,
-			existing.spec.scope,
-			existing.spec.node.as_ref(),
-		)
-		.await?;
+		require_manage_placement(access, existing.spec.scope, existing.spec.node.as_ref()).await?;
 		if let Some(expected) = input.expected_revision
 			&& expected != existing.revision
 		{
@@ -1682,31 +1679,25 @@ pub async fn update_placement(
 			serving.as_ref(),
 			serving_row.as_ref().map(|r| r.pod_status.as_str()),
 		))
-	}
-	.await;
-	finish_result(access, outcome).await
+	})
+	.await
 }
 
 pub async fn delete_placement(
+	outside: &mut OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	placement_id: Uuid,
 ) -> TenantAppsResult<()> {
-	let mut access = Access::begin(&f.store, identity).await?;
-	let tenant = access.identity.tenant.clone();
-	let actor = access.identity.subject.clone();
-	let now = Utc::now();
-	let outcome: TenantAppsResult<()> = async {
+	scoped(outside, f, identity, async |access| {
+		let tenant = access.identity.tenant.clone();
+		let actor = access.identity.subject.clone();
+		let now = Utc::now();
 		let existing =
 			repository::get_placement_for_update(&mut **access.tx, &tenant, placement_id)
 				.await?
 				.ok_or_else(|| Error::NotFound("app placement not found".into()))?;
-		require_manage_placement(
-			&mut access,
-			existing.spec.scope,
-			existing.spec.node.as_ref(),
-		)
-		.await?;
+		require_manage_placement(access, existing.spec.scope, existing.spec.node.as_ref()).await?;
 		let change = StoredPlacementChange {
 			id: Uuid::now_v7(),
 			placement_id: existing.spec.id,
@@ -1723,33 +1714,32 @@ pub async fn delete_placement(
 		repository::insert_placement_change(&mut **access.tx, &tenant, &change).await?;
 		repository::delete_placement(&mut **access.tx, &tenant, placement_id).await?;
 		Ok(())
-	}
-	.await;
-	finish_result(access, outcome).await
+	})
+	.await
 }
 
 pub async fn list_placement_audit(
+	outside: &mut OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	placement_id: Uuid,
 ) -> TenantAppsResult<Vec<PlacementAuditEntryDto>> {
-	let mut access = Access::begin(&f.store, identity).await?;
-	let tenant = access.identity.tenant.clone();
-	let viewer = access.identity.subject.clone();
-	let outcome: TenantAppsResult<Vec<PlacementAuditEntryDto>> = async {
+	scoped(outside, f, identity, async |access| {
+		let tenant = access.identity.tenant.clone();
+		let viewer = access.identity.subject.clone();
 		if let Some(placement) =
 			repository::get_placement(&mut **access.tx, &tenant, placement_id).await?
 		{
-			let groups = subject_groups_of(&access, &viewer);
-			let readable: BTreeSet<NodeName> = readable_local_nodes(&mut access)
-				.await?
-				.into_iter()
-				.collect();
+			let groups = subject_groups_of(access, &viewer);
+			let readable: BTreeSet<NodeName> =
+				readable_local_nodes(access).await?.into_iter().collect();
 			if !can_view_placement_in_node(&placement, &viewer, &groups, &readable, None) {
-				return Err(TenantAppsError::Server(Error::Forbidden));
+				return Err(TenantAppsError::Server(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				)));
 			}
 		} else {
-			require_tenant_admin(&mut access).await?;
+			require_tenant_admin(access).await?;
 		}
 		let rows =
 			repository::list_placement_changes(&mut **access.tx, &tenant, placement_id).await?;
@@ -1765,12 +1755,12 @@ pub async fn list_placement_audit(
 				restriction_changed: row.restriction_changed,
 			})
 			.collect())
-	}
-	.await;
-	finish_result(access, outcome).await
+	})
+	.await
 }
 
 pub async fn issue_placement_ticket(
+	outside: &mut OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	builtins: &[BuiltinAppPackage],
@@ -1795,22 +1785,21 @@ pub async fn issue_placement_ticket(
 			TenantAppsError::preview_unavailable("preview domain is not configured")
 		})?;
 
-	let mut access = Access::begin(&f.store, identity).await?;
-	let tenant = access.identity.tenant.clone();
-	let viewer = access.identity.subject.clone();
-	let credential_id = access.identity.credential_id;
-	let now = Utc::now();
-	let outcome: TenantAppsResult<AppTicketResponseDto> = async {
+	scoped(outside, f, identity, async |access| {
+		let tenant = access.identity.tenant.clone();
+		let viewer = access.identity.subject.clone();
+		let credential_id = access.identity.credential_id;
+		let now = Utc::now();
 		let placement = repository::get_placement(&mut **access.tx, &tenant, placement_id)
 			.await?
 			.ok_or_else(|| Error::NotFound("app placement not found".into()))?;
-		let viewer_groups = subject_groups_of(&access, &viewer);
-		let readable: BTreeSet<NodeName> = readable_local_nodes(&mut access)
-			.await?
-			.into_iter()
-			.collect();
+		let viewer_groups = subject_groups_of(access, &viewer);
+		let readable: BTreeSet<NodeName> =
+			readable_local_nodes(access).await?.into_iter().collect();
 		if !can_view_placement_in_node(&placement, &viewer, &viewer_groups, &readable, None) {
-			return Err(TenantAppsError::Server(Error::Forbidden));
+			return Err(TenantAppsError::Server(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			)));
 		}
 		let builtin = builtins::find_builtin(builtins, &placement.spec.app_id);
 		let serving_row =
@@ -1874,33 +1863,32 @@ pub async fn issue_placement_ticket(
 			expires_at,
 			pod_status,
 		})
-	}
-	.await;
-	finish_result(access, outcome).await
+	})
+	.await
 }
 
 pub async fn set_placement_pin(
+	outside: &mut OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	builtins: &[BuiltinAppPackage],
 	placement_id: Uuid,
 	pinned: bool,
 ) -> TenantAppsResult<AppPlacementDto> {
-	let mut access = Access::begin(&f.store, identity).await?;
-	let tenant = access.identity.tenant.clone();
-	let viewer = access.identity.subject.clone();
-	let now = Utc::now();
-	let outcome: TenantAppsResult<()> = async {
+	scoped(outside, f, identity, async |access| {
+		let tenant = access.identity.tenant.clone();
+		let viewer = access.identity.subject.clone();
+		let now = Utc::now();
 		let placement = repository::get_placement(&mut **access.tx, &tenant, placement_id)
 			.await?
 			.ok_or_else(|| Error::NotFound("app placement not found".into()))?;
-		let viewer_groups = subject_groups_of(&access, &viewer);
-		let readable: BTreeSet<NodeName> = readable_local_nodes(&mut access)
-			.await?
-			.into_iter()
-			.collect();
+		let viewer_groups = subject_groups_of(access, &viewer);
+		let readable: BTreeSet<NodeName> =
+			readable_local_nodes(access).await?.into_iter().collect();
 		if !can_view_placement_in_node(&placement, &viewer, &viewer_groups, &readable, None) {
-			return Err(TenantAppsError::Server(Error::Forbidden));
+			return Err(TenantAppsError::Server(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			)));
 		}
 		if pinned {
 			repository::set_pin(&mut **access.tx, &tenant, &viewer, placement_id, now).await?;
@@ -1908,14 +1896,14 @@ pub async fn set_placement_pin(
 			repository::clear_pin(&mut **access.tx, &tenant, &viewer, placement_id).await?;
 		}
 		Ok(())
-	}
-	.await;
-	finish_result(access, outcome).await?;
-	get_placement(f, identity, builtins, placement_id).await
+	})
+	.await?;
+	get_placement(outside, f, identity, builtins, placement_id).await
 }
 
 /// Pre-warms App Pods for apps opened by `identity.subject` within the last 7 days (#1658 d17).
 pub async fn warm_recent_placements(
+	outside: &mut OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	builtins: &[BuiltinAppPackage],
@@ -1923,16 +1911,13 @@ pub async fn warm_recent_placements(
 	node: Option<&str>,
 ) -> TenantAppsResult<Vec<(String, Uuid, String)>> {
 	let filter_node = node.map(NodeName::parse).transpose().map_err(Error::from)?;
-	let mut access = Access::begin(&f.store, identity).await?;
-	let tenant = access.identity.tenant.clone();
-	let viewer = access.identity.subject.clone();
-	let since = Utc::now() - Duration::days(RECENT_WARM_DAYS);
-	let outcome: TenantAppsResult<Vec<(String, Uuid, String)>> = async {
-		let viewer_groups = subject_groups_of(&access, &viewer);
-		let readable: BTreeSet<NodeName> = readable_local_nodes(&mut access)
-			.await?
-			.into_iter()
-			.collect();
+	let targets = scoped(outside, f, identity, async |access| {
+		let tenant = identity.tenant.clone();
+		let viewer = access.identity.subject.clone();
+		let since = Utc::now() - Duration::days(RECENT_WARM_DAYS);
+		let viewer_groups = subject_groups_of(access, &viewer);
+		let readable: BTreeSet<NodeName> =
+			readable_local_nodes(access).await?.into_iter().collect();
 		let recents =
 			repository::list_recent_opens_since(&mut **access.tx, &tenant, &viewer, since).await?;
 		let mut seen_apps = BTreeSet::new();
@@ -1972,9 +1957,8 @@ pub async fn warm_recent_placements(
 			}
 		}
 		Ok(targets)
-	}
-	.await;
-	let targets = finish_result(access, outcome).await?;
+	})
+	.await?;
 	if let Some(hook) = hook {
 		for (app_id, version_id, version) in &targets {
 			hook.pre_warm(&tenant, app_id, *version_id, version).await;
@@ -2007,16 +1991,19 @@ mod tests {
 			subject: "alice".into(),
 			caller_kind: AppCallerKind::ViewerToken,
 			app_version_id: Some(Uuid::nil()),
+			app: None,
 			placement: Some(PlacementScope::Node {
 				placement_id: Some(Uuid::nil()),
 				node: NodeName::parse("alpha").unwrap(),
 			}),
 			placement_settings: Value::Object(Default::default()),
+			node: None,
 			declared_effects: narrowed,
 			run_id: None,
 			run_task_id: None,
 			duty_id: None,
 			script_tool_version: None,
+			invocation_id: None,
 			exp: now + VIEWER_TOKEN_SECONDS,
 		};
 		let token = mint_viewer_token(&key, &claims).unwrap();

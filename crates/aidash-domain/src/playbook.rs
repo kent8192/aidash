@@ -410,6 +410,7 @@ fn wait(dependency: &Dependency) -> TaskDependency {
 		result: dependency.result.clone(),
 		confirmed_by: dependency.confirmed_by.clone(),
 		version: None,
+		consumed_deliverables: vec![],
 	}
 }
 

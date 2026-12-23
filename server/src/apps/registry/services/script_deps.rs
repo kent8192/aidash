@@ -1,13 +1,14 @@
-//! Registration-time dependency lock validation and digest computation for
-//! Script tools (#1657 d5, d31).
+//! Registration-time dependency locks and bundles for Script tools (#1657 d5, d31).
 //!
-//! Dependencies are fetched and pinned once at registration time. Any native
-//! binary or compiled extension absent from the Execution Pod / App Pod base
-//! image is refused deterministically before the version can register.
+//! Dependencies are fetched once, at registration, and stored as one immutable
+//! bundle per ecosystem. Native code absent from the base image is refused
+//! before the version can register.
 
 use crate::{Error, Result};
+use aidash_application::ports::registry::{ScriptPackage, ScriptPackages};
+use aidash_application::script_tools::protocol::ScriptArtifact;
 use aidash_domain::tool::script::{ScriptDependency, ScriptLanguage};
-use serde::{Deserialize, Serialize};
+use base64::Engine as _;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -34,34 +35,33 @@ pub const BASE_IMAGE_PYTHON_PACKAGES: &[&str] = &[
 /// native addons beyond what the runtime embeds).
 pub const BASE_IMAGE_DENO_PACKAGES: &[&str] = &[];
 
-const PYTHON_ECOSYSTEMS: &[&str] = &["pypi", "python"];
-const DENO_ECOSYSTEMS: &[&str] = &["jsr", "npm", "deno"];
+const PYTHON_ECOSYSTEMS: &[&str] = &["pypi"];
+const DENO_ECOSYSTEMS: &[&str] = &["jsr", "npm"];
+
+/// The dependency files one version may bring. Every command carries them to
+/// the Runner, so they stay small.
+const MAX_DEPENDENCY_BYTES: usize = 16 * 1024 * 1024;
 
 const NATIVE_EXTENSIONS: &[&str] = &[".so", ".pyd", ".dylib", ".dll", ".node", ".exe", ".a"];
 
-/// Metadata describing one fetched dependency artifact inspected during
-/// registration-time lock verification.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DependencyArtifact {
-	pub ecosystem: String,
-	pub name: String,
-	pub version: String,
-	/// Archive or wheel filename (for example `foo-1.0.0-py3-none-any.whl`).
-	pub filename: String,
-	/// File entries contained inside the fetched archive, if inspected.
-	#[serde(default)]
-	pub archive_entries: Vec<String>,
-	/// Explicit native-binary flag set by the fetcher when ELF/Mach-O/PE headers are seen.
-	#[serde(default)]
-	pub has_native_binary: bool,
-}
-
 /// Canonical validated lock summary for one package ecosystem.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedDependencyLock {
 	pub ecosystem: String,
 	pub lock_digest: String,
 	pub packages: Vec<ScriptDependency>,
+}
+
+/// The dependency files of one ecosystem, as they are stored and later sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Bundle {
+	pub ecosystem: String,
+	pub lock_digest: String,
+	/// Lowercase hexadecimal SHA-256 of `bytes`.
+	pub digest: String,
+	/// JSON of the bundle's [`ScriptArtifact`]s, ordered by package.
+	pub bytes: Vec<u8>,
+	pub artifacts: Vec<ScriptArtifact>,
 }
 
 /// Normalizes a Python package identifier according to PEP 503.
@@ -132,55 +132,52 @@ fn is_non_pure_python_wheel(filename: &str) -> bool {
 			let platform = parts[parts.len() - 1];
 			return abi != "none" || platform != "any";
 		}
-		return true;
 	}
-	// Source distributions (.tar.gz/.zip) require inspection of `archive_entries`
-	// and may carry C/Rust build scripts; only reject known native extensions here.
-	false
+	// A source distribution runs its own build, which nothing here does.
+	true
 }
 
-/// Validates a single fetched artifact, rejecting native binaries or compiled
-/// extensions for any package absent from the base image allowlist.
-pub fn validate_artifact(language: ScriptLanguage, artifact: &DependencyArtifact) -> Result<()> {
-	let ecosystem = artifact.ecosystem.to_ascii_lowercase();
-	validate_ecosystem_for_language(language, &ecosystem)?;
-	if artifact.filename.trim().is_empty() || artifact.filename.contains('\0') {
+/// Refuses native code in a package the base image does not have.
+fn validate_artifact(artifact: &ScriptDependency, package: &ScriptPackage) -> Result<()> {
+	let ecosystem = artifact.ecosystem.as_str();
+	if package.filename.trim().is_empty() || package.filename.contains(['\0', '/', '\\']) {
 		return Err(Error::Invalid(format!(
 			"script dependency '{}' has an empty or invalid artifact filename",
 			artifact.name
 		)));
 	}
-	if is_in_base_image(&ecosystem, &artifact.name) {
-		return Ok(());
+	if package.entries.is_empty() {
+		return Err(Error::Unprocessable(format!(
+			"script dependency '{}@{}' holds no files",
+			artifact.name, artifact.version
+		)));
 	}
-	if artifact.has_native_binary {
+	if package.native {
 		return Err(Error::Unprocessable(format!(
 			"script dependency '{}@{}' ({}) contains native binary code absent from the base image",
-			artifact.name, artifact.version, artifact.filename
+			artifact.name, artifact.version, package.filename
 		)));
 	}
-	if PYTHON_ECOSYSTEMS.contains(&ecosystem.as_str())
-		&& is_non_pure_python_wheel(&artifact.filename)
-	{
+	if PYTHON_ECOSYSTEMS.contains(&ecosystem) && is_non_pure_python_wheel(&package.filename) {
 		return Err(Error::Unprocessable(format!(
 			"Python dependency '{}@{}' wheel '{}' contains platform-specific native code absent from the base image",
-			artifact.name, artifact.version, artifact.filename
+			artifact.name, artifact.version, package.filename
 		)));
 	}
-	if has_native_extension(&artifact.filename) {
+	if has_native_extension(&package.filename) {
 		return Err(Error::Unprocessable(format!(
 			"script dependency '{}@{}' artifact '{}' is a native library absent from the base image",
-			artifact.name, artifact.version, artifact.filename
+			artifact.name, artifact.version, package.filename
 		)));
 	}
-	for entry in &artifact.archive_entries {
+	for entry in &package.entries {
 		if has_native_extension(entry) {
 			return Err(Error::Unprocessable(format!(
 				"script dependency '{}@{}' contains native file '{entry}' absent from the base image",
 				artifact.name, artifact.version
 			)));
 		}
-		if DENO_ECOSYSTEMS.contains(&ecosystem.as_str()) {
+		if DENO_ECOSYSTEMS.contains(&ecosystem) {
 			let lower = entry.to_ascii_lowercase();
 			if lower.ends_with("binding.gyp") || lower.ends_with(".gypi") {
 				return Err(Error::Unprocessable(format!(
@@ -189,7 +186,7 @@ pub fn validate_artifact(language: ScriptLanguage, artifact: &DependencyArtifact
 				)));
 			}
 		}
-		if PYTHON_ECOSYSTEMS.contains(&ecosystem.as_str()) {
+		if PYTHON_ECOSYSTEMS.contains(&ecosystem) {
 			let lower = entry.to_ascii_lowercase();
 			if lower.ends_with(".c")
 				|| lower.ends_with(".cc")
@@ -247,99 +244,134 @@ pub fn compute_lock_digest(ecosystem: &str, packages: &[ScriptDependency]) -> St
 	hex
 }
 
-/// Validates a Script tool's declared dependencies and optional fetched
-/// artifacts, returning one deterministic lock entry per ecosystem.
+/// Checks a Script tool's declared dependencies and returns one lock per
+/// ecosystem, with its packages in a fixed order.
 pub fn validate_dependencies(
 	language: ScriptLanguage,
 	dependencies: &[ScriptDependency],
-	artifacts: &[DependencyArtifact],
 ) -> Result<Vec<ValidatedDependencyLock>> {
-	if language == ScriptLanguage::Shell && !dependencies.is_empty() {
-		return Err(Error::Invalid(
-			"shell Script tools cannot declare package dependencies".into(),
-		));
-	}
-	if language == ScriptLanguage::Shell && !artifacts.is_empty() {
-		return Err(Error::Invalid(
-			"shell Script tools cannot attach dependency artifacts".into(),
-		));
-	}
 	let mut seen = BTreeSet::new();
 	let mut by_ecosystem: BTreeMap<String, Vec<ScriptDependency>> = BTreeMap::new();
 	for dep in dependencies {
 		dep.validate()?;
-		let ecosystem = dep.ecosystem.to_ascii_lowercase();
-		validate_ecosystem_for_language(language, &ecosystem)?;
-		let normalized = normalize_package_name(&ecosystem, &dep.name);
-		if !seen.insert((ecosystem.clone(), normalized)) {
+		let ecosystem = dep.ecosystem.as_str();
+		validate_ecosystem_for_language(language, ecosystem)?;
+		if !seen.insert((
+			ecosystem.to_owned(),
+			normalize_package_name(ecosystem, &dep.name),
+		)) {
 			return Err(Error::Invalid(format!(
 				"duplicate script dependency '{}' in ecosystem '{ecosystem}'",
 				dep.name
 			)));
 		}
-		if PYTHON_ECOSYSTEMS.contains(&ecosystem.as_str())
-			&& dep.sha256.is_none()
-			&& !is_in_base_image(&ecosystem, &dep.name)
-		{
-			return Err(Error::Invalid(format!(
-				"Python dependency '{}@{}' must pin a sha256 digest",
-				dep.name, dep.version
-			)));
+		if !is_in_base_image(ecosystem, &dep.name) {
+			if PYTHON_ECOSYSTEMS.contains(&ecosystem) && dep.sha256.is_none() {
+				return Err(Error::Invalid(format!(
+					"Python dependency '{}@{}' must pin a sha256 digest",
+					dep.name, dep.version
+				)));
+			}
+			if dep.integrity.is_none() && dep.sha256.is_none() {
+				return Err(Error::Invalid(format!(
+					"Deno/npm dependency '{}@{}' must pin an integrity or sha256 digest",
+					dep.name, dep.version
+				)));
+			}
 		}
-		if DENO_ECOSYSTEMS.contains(&ecosystem.as_str())
-			&& dep.integrity.is_none()
-			&& dep.sha256.is_none()
-			&& !is_in_base_image(&ecosystem, &dep.name)
-		{
-			return Err(Error::Invalid(format!(
-				"Deno/npm dependency '{}@{}' must pin an integrity or sha256 digest",
-				dep.name, dep.version
-			)));
-		}
-		by_ecosystem.entry(ecosystem).or_default().push(dep.clone());
+		by_ecosystem
+			.entry(ecosystem.to_owned())
+			.or_default()
+			.push(dep.clone());
 	}
-
-	let declared_keys: BTreeSet<(String, String, String)> = dependencies
-		.iter()
-		.map(|dep| {
-			let eco = dep.ecosystem.to_ascii_lowercase();
-			(
-				eco.clone(),
-				normalize_package_name(&eco, &dep.name),
-				dep.version.clone(),
-			)
+	Ok(by_ecosystem
+		.into_iter()
+		.map(|(ecosystem, mut packages)| {
+			packages.sort_by_cached_key(|dep| normalize_package_name(&ecosystem, &dep.name));
+			ValidatedDependencyLock {
+				lock_digest: compute_lock_digest(&ecosystem, &packages),
+				ecosystem,
+				packages,
+			}
 		})
-		.collect();
-
-	for artifact in artifacts {
-		let eco = artifact.ecosystem.to_ascii_lowercase();
-		let key = (
-			eco.clone(),
-			normalize_package_name(&eco, &artifact.name),
-			artifact.version.clone(),
-		);
-		if !declared_keys.contains(&key) {
-			return Err(Error::Invalid(format!(
-				"fetched artifact '{}@{}' ({eco}) is not declared in dependencies",
-				artifact.name, artifact.version
-			)));
-		}
-		validate_artifact(language, artifact)?;
-	}
-
-	let mut locks = Vec::with_capacity(by_ecosystem.len());
-	for (ecosystem, mut packages) in by_ecosystem {
-		packages.sort_by(|left, right| {
-			normalize_package_name(&ecosystem, &left.name)
-				.cmp(&normalize_package_name(&ecosystem, &right.name))
-				.then_with(|| left.version.cmp(&right.version))
-		});
-		let lock_digest = compute_lock_digest(&ecosystem, &packages);
-		locks.push(ValidatedDependencyLock {
-			ecosystem,
-			lock_digest,
-			packages,
-		});
-	}
-	Ok(locks)
+		.collect())
 }
+
+/// Fetches every package the base image does not have and builds one bundle
+/// per lock. A package that cannot be fetched and verified refuses the version.
+pub(crate) async fn fetch_bundles(
+	outside: &mut aidash_application::OutsideTx,
+	source: &dyn ScriptPackages,
+	locks: Vec<ValidatedDependencyLock>,
+) -> Result<Vec<Bundle>> {
+	let mut left = MAX_DEPENDENCY_BYTES;
+	let mut bundles = Vec::with_capacity(locks.len());
+	for lock in locks {
+		let mut artifacts = Vec::with_capacity(lock.packages.len());
+		for dep in &lock.packages {
+			if is_in_base_image(&lock.ecosystem, &dep.name) {
+				continue;
+			}
+			let package = crate::database::provider_io::dispatch(outside, async || {
+				source.fetch(dep, left).await
+			})
+			.await?;
+			left = left.checked_sub(package.bytes.len()).ok_or_else(|| {
+				Error::Unprocessable(format!(
+					"script dependencies exceed {MAX_DEPENDENCY_BYTES} bytes"
+				))
+			})?;
+			validate_artifact(dep, &package)?;
+			artifacts.push(ScriptArtifact {
+				ecosystem: lock.ecosystem.clone(),
+				name: dep.name.clone(),
+				version: dep.version.clone(),
+				filename: package.filename,
+				size: package.bytes.len() as u64,
+				digest: aidash_domain::digest::raw_hex_sha256(&package.bytes),
+				data: base64::engine::general_purpose::STANDARD.encode(&package.bytes),
+			});
+		}
+		let bytes = serde_json::to_vec(&artifacts)?;
+		bundles.push(Bundle {
+			ecosystem: lock.ecosystem,
+			lock_digest: lock.lock_digest,
+			digest: aidash_domain::digest::raw_hex_sha256(&bytes),
+			bytes,
+			artifacts,
+		});
+	}
+	Ok(bundles)
+}
+
+/// Reads a stored bundle back and checks that it still holds exactly the
+/// packages the version declares.
+pub(crate) fn open_bundle(
+	lock: &ValidatedDependencyLock,
+	digest: &str,
+	bytes: &[u8],
+) -> Result<Vec<ScriptArtifact>> {
+	let damaged =
+		|| Error::Conflict("script tool dependency bundle does not match its lock".into());
+	if aidash_domain::digest::raw_hex_sha256(bytes) != digest {
+		return Err(damaged());
+	}
+	let artifacts: Vec<ScriptArtifact> = serde_json::from_slice(bytes)?;
+	let expected = lock
+		.packages
+		.iter()
+		.filter(|dep| !is_in_base_image(&lock.ecosystem, &dep.name))
+		.map(|dep| (dep.name.as_str(), dep.version.as_str()));
+	if artifacts
+		.iter()
+		.map(|artifact| (artifact.name.as_str(), artifact.version.as_str()))
+		.eq(expected)
+	{
+		Ok(artifacts)
+	} else {
+		Err(damaged())
+	}
+}
+
+#[cfg(test)]
+mod tests;

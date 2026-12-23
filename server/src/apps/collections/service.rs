@@ -13,7 +13,7 @@ use super::query_builder::AggregateRowResult;
 use super::repository::{
 	self, AggregateParams, BatchOp, BatchOpOutcome, CollectionRef, CollectionRuleSpec,
 	CollectionRuleView, CollectionView, CollectionsError, CollectionsResult, RecordPage,
-	RecordQueryParams, RecordRuleViolationView, RecordVersionView, RecordView, WriteMeta,
+	RecordQueryParams, RecordRuleViolationView, RecordVersionView, RecordView, WriteKey, WriteMeta,
 	WriteOutcome,
 };
 use crate::apps::workspaces::repositories::duty_events as duty_event_repo;
@@ -36,6 +36,8 @@ pub struct CallContext {
 	pub app_version_id: Option<Uuid>,
 	pub script_tool_version: Option<String>,
 	pub cause_event_id: Option<Uuid>,
+	/// A repeated write under this key returns the first result (ADR 0106).
+	pub write_key: Option<WriteKey>,
 }
 
 /// GraphQL can request existing Record data in the result of a mutation.
@@ -129,7 +131,7 @@ impl<'a> RecordsCaller<'a> {
 		}
 		.await;
 		if let Err(error) = result {
-			let denied = matches!(error, crate::Error::Forbidden);
+			let denied = error.is_forbidden();
 			let failure = access.finish(Err(error)).await;
 			if denied && let Some(ctx) = self.app {
 				super::aidash_data::audit_denial(
@@ -196,15 +198,29 @@ async fn wake_duties(f: &Federation, tenant: &str, duties: Vec<Uuid>) {
 		return;
 	}
 	let now = Utc::now();
-	for duty_id in duties {
-		if let Err(error) = duty_event_service::process_duty(f, tenant, duty_id, now).await {
-			tracing::warn!(
-				%error,
-				%tenant,
-				%duty_id,
-				"data_change Duty event processing deferred; staying pending",
-			);
-		}
+	let federation = f.clone();
+	let owner = tenant.to_owned();
+	// The write is committed. A Duty that cannot run now stays pending for the sweep.
+	let processed = crate::database::provider_io::try_isolated_root(move |outside| {
+		Box::pin(async move {
+			for duty_id in duties {
+				if let Err(error) =
+					duty_event_service::process_duty(outside, &federation, &owner, duty_id, now)
+						.await
+				{
+					tracing::warn!(
+						%error,
+						tenant = %owner,
+						%duty_id,
+						"data_change Duty event processing deferred; staying pending",
+					);
+				}
+			}
+		})
+	})
+	.await;
+	if let Err(error) = processed {
+		tracing::warn!(%error, %tenant, "data_change Duty events left pending");
 	}
 	f.notify.notify_waiters();
 }
@@ -234,6 +250,7 @@ fn build_write_meta(subject: &str, ctx: &CallContext, evidence: Vec<EvidenceRef>
 			cause_event_id: ctx.cause_event_id,
 		},
 		evidence,
+		keyed: ctx.write_key.as_ref().map(|key| key.operation(0)),
 	}
 }
 

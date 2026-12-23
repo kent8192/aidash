@@ -11,7 +11,11 @@ maximum gateway replica across all groups before sizing the server and worker po
 Standalone installations run `aidash egress-gateway` with the capability profile,
 the Cell’s Egress Workload Certificate and its `aidash_egress` database login.
 A server with a configured Secret Store requires `egress.in_process=false`.
-The gateway reaches the self-hosted server on port 8444 for secret attachment. Set
+The gateway reaches the self-hosted server on port 8444 for secret attachment.
+It forwards Script tools' App API calls to `AIDASH_APP_API_URL`, the server's
+HTTP origin. Helm sets it to the release's backend Service. When it is unset,
+those calls answer `app_api_unavailable`; a value that is not a plain HTTP or
+HTTPS URL stops the gateway at startup. Set
 `AIDASH_EGRESS_IP_GROUP=shared` for the gateway. Assignments live in
 `egress.tenant_groups`, a map from Tenant ID to group. Set
 `egress.memory_limit_bytes` to the process's memory budget. When omitted,

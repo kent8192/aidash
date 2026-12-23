@@ -217,12 +217,16 @@ pub trait Authority: Send + Sync {
 		_method: &str,
 		_path: &str,
 	) -> Result<Option<AppProxyTarget>> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 	/// Authorize a `/_aidash/events` SSE subscription for a Tenant App Placement
 	/// without waking its App Pod (#1658).
 	async fn app_events(&self, _host: &str, _cookie: &str) -> Result<Option<AppEventStream>> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 	/// Adds the bytes actually sent to the viewing session's record.
 	async fn served(&self, tenant: &str, session: Uuid, bytes: u64) -> Result<()>;

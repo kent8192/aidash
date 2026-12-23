@@ -99,7 +99,7 @@ if __name__ == "__main__":
 
 Example test (zero network access, zero cost):
 
-- Env: `AIDASH_SDK_MOCK_MODELS='{"classifier-model":[{"output":{"category":"billing","urgent":true}}]}'`
+- `mock_models`: `{"classifier-model": [{"output": {"category": "billing", "urgent": true}}]}` (in the Scratch Space, set the same JSON as `AIDASH_SDK_MOCK_MODELS`)
 - Input: `{"model": "classifier-model", "text": "Duplicate charge on invoice 42"}`
 - Expected output: `{"category": "billing", "urgent": true}`
 
@@ -138,7 +138,7 @@ console.log(JSON.stringify(result));
 
 Example test (zero network access, zero cost):
 
-- Env: `AIDASH_SDK_MOCK_MODELS='{"classifier-model":[{"output":{"category":"billing","urgent":true}}]}'`
+- `mock_models`: `{"classifier-model": [{"output": {"category": "billing", "urgent": true}}]}` (in the Scratch Space, set the same JSON as `AIDASH_SDK_MOCK_MODELS`)
 - Input: `{"model": "classifier-model", "text": "Duplicate charge on invoice 42"}`
 - Expected output: `{"category": "billing", "urgent": true}`
 
@@ -162,7 +162,6 @@ def main() -> None:
         {"raw": payload["raw"]},
         idempotency_key="idem-tool-1",
         node=node,
-        call_chain=[],
     )
     classification = aidash.model.generate(
         payload["model"],
@@ -202,7 +201,6 @@ def main() -> None:
     logged = aidash.log.write(
         "info",
         "completed workflow",
-        invocation_id="01950000-0000-7000-8000-000000000001",
         fields={"ok": True},
     )
     print(
@@ -246,7 +244,7 @@ const toolOutput = await tools.call(
   "normalize-invoice@1.2.0",
   { raw: payload.raw },
   "idem-tool-1",
-  { node: payload.node, callChain: [] },
+  { node: payload.node },
 );
 const classification = await model.generate(
   payload.model,
@@ -295,7 +293,6 @@ const cancelled = await events.cancel("invoice.followup", "ev-later-1", {
   node: payload.node,
 });
 const logged = await log.write("info", "completed workflow", {
-  invocationId: "01950000-0000-7000-8000-000000000001",
   fields: { ok: true },
 });
 

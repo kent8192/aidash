@@ -1,5 +1,5 @@
 //! Incident commands retain current identity and row locks until the record and history commit together.
-use crate::Result;
+use crate::{OutsideTx, Result, outside_tx::Within};
 use aidash_domain::{
 	identity::Principal,
 	policy::{Decision, Evaluation},
@@ -10,7 +10,9 @@ use aidash_domain::{
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use futures_util::future::BoxFuture;
 use serde_json::Value;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 #[async_trait]
 pub trait IncidentScope: Send {
@@ -36,21 +38,96 @@ pub trait IncidentScope: Send {
 	async fn record_event(&mut self, id: Uuid, actor: &str, change: Value) -> Result<()>;
 	async fn events(&mut self, id: Uuid, limit: usize) -> Result<Vec<IncidentEvent>>;
 	async fn evidence_days(&mut self, tenant: &str) -> Result<i32>;
-	async fn commit(self: Box<Self>) -> Result<()>;
 }
-#[async_trait]
 pub trait IncidentRepository: Send + Sync {
 	fn principal(&self) -> Principal;
-	async fn begin(&self) -> Result<Box<dyn IncidentScope + '_>>;
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn IncidentScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>>;
 }
 #[async_trait]
 pub trait IncidentRetentionScope: Send {
 	/// Retain the 100-row FOR UPDATE SKIP LOCKED batch and current expiry predicates.
 	async fn expired(&mut self) -> Result<Vec<Incident>>;
 	async fn discard(&mut self, id: Uuid, evidence: Value) -> Result<()>;
-	async fn commit(self: Box<Self>) -> Result<()>;
 }
-#[async_trait]
 pub trait IncidentRetentionRepository: Send + Sync {
-	async fn begin(&self) -> Result<Box<dyn IncidentRetentionScope + '_>>;
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn IncidentRetentionScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>>;
+}
+
+pub async fn with_incident<'o, T: Send + 'static>(
+	repository: &'o dyn IncidentRepository,
+	outside: &'o mut OutsideTx,
+	work: impl for<'s> FnOnce(&'s mut dyn IncidentScope, Within<'s, 'o>) -> BoxFuture<'s, Result<T>>
+	+ Send
+	+ 'o,
+) -> Result<T> {
+	let slot = Arc::new(Mutex::new(None::<T>));
+	let slot_for_work = Arc::clone(&slot);
+	repository
+		.with_scope(
+			outside,
+			Box::new(move |scope, within| {
+				Box::pin(async move {
+					let value = work(scope, within).await?;
+					*slot_for_work.lock().expect("incident scope slot") = Some(value);
+					Ok(())
+				})
+			}),
+		)
+		.await?;
+	slot.lock()
+		.expect("incident scope slot")
+		.take()
+		.ok_or_else(|| crate::Error::Internal("incident scope lost its value".into()))
+}
+
+pub async fn with_retention<'o, T: Send + 'static>(
+	repository: &'o dyn IncidentRetentionRepository,
+	outside: &'o mut OutsideTx,
+	work: impl for<'s> FnOnce(
+		&'s mut dyn IncidentRetentionScope,
+		Within<'s, 'o>,
+	) -> BoxFuture<'s, Result<T>>
+	+ Send
+	+ 'o,
+) -> Result<T> {
+	let slot = Arc::new(Mutex::new(None::<T>));
+	let slot_for_work = Arc::clone(&slot);
+	repository
+		.with_scope(
+			outside,
+			Box::new(move |scope, within| {
+				Box::pin(async move {
+					let value = work(scope, within).await?;
+					*slot_for_work.lock().expect("incident retention slot") = Some(value);
+					Ok(())
+				})
+			}),
+		)
+		.await?;
+	slot.lock()
+		.expect("incident retention slot")
+		.take()
+		.ok_or_else(|| crate::Error::Internal("incident retention scope lost its value".into()))
 }

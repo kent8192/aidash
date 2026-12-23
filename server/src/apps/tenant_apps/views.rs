@@ -10,7 +10,11 @@ use super::{
 		UpdatePlacementRequest, WithdrawVersionRequest,
 	},
 };
-use crate::{Error, authorization::identity::Actor, federation::Federation, http::json::Json};
+use crate::{
+	Error, authorization::identity::Actor, database::provider_io, federation::Federation,
+	http::json::Json,
+};
+use aidash_application::OutsideTx;
 use reinhardt::{
 	Path, Query, Request, Response, StatusCode, delete, get, http::ViewResult, patch, post,
 };
@@ -31,8 +35,17 @@ fn require_subject(
 ) -> TenantAppsResult<crate::authorization::identity::SubjectIdentity> {
 	match actor {
 		Actor::Subject(identity) => Ok(identity),
-		Actor::DeploymentAdministrator => Err(TenantAppsError::Server(Error::Forbidden)),
+		Actor::DeploymentAdministrator => Err(TenantAppsError::Server(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))),
 	}
+}
+
+/// Gives a request the one capability its transactions and App Pod calls share.
+async fn rooted<T>(
+	work: impl for<'a> AsyncFnOnce(&'a mut OutsideTx) -> TenantAppsResult<T>,
+) -> TenantAppsResult<T> {
+	provider_io::run_owner(provider_io::run_root(work)).await
 }
 
 fn json_ok<T: serde::Serialize>(status: StatusCode, value: T) -> Response {
@@ -139,11 +152,12 @@ pub async fn list_tenant_apps(
 	#[inject] actor: Actor,
 	Query(query): Query<NodeQuery>,
 ) -> ViewResult<Response> {
-	let result = async {
+	let result = rooted(async |outside| {
 		let identity = require_subject(actor)?;
 		let loaded = builtins::load_default_builtins()?;
-		service::list_tenant_apps(&runtime, &identity, &loaded, query.node.as_deref()).await
-	}
+		service::list_tenant_apps(outside, &runtime, &identity, &loaded, query.node.as_deref())
+			.await
+	})
 	.await;
 	respond(StatusCode::OK, result)
 }
@@ -158,7 +172,7 @@ pub async fn install_marketplace(
 	#[inject] actor: Actor,
 	request: Request,
 ) -> ViewResult<Response> {
-	let result = async {
+	let result = rooted(async |outside| {
 		let identity = require_subject(actor)?;
 		let body = request.body();
 		if body.len() > MAX_INSTALL_BODY_BYTES {
@@ -189,8 +203,11 @@ pub async fn install_marketplace(
 			})?;
 		let loaded = builtins::load_default_builtins()?;
 		let allowlist = builtins::default_cdn_allowlist();
-		service::install_marketplace_package(&runtime, &identity, &loaded, &allowlist, bundle).await
-	}
+		service::install_marketplace_package(
+			outside, &runtime, &identity, &loaded, &allowlist, bundle,
+		)
+		.await
+	})
 	.await;
 	respond(StatusCode::CREATED, result)
 }
@@ -205,11 +222,11 @@ pub async fn get_tenant_app(
 	#[inject] actor: Actor,
 	Path(app_id): Path<String>,
 ) -> ViewResult<Response> {
-	let result = async {
+	let result = rooted(async |outside| {
 		let identity = require_subject(actor)?;
 		let loaded = builtins::load_default_builtins()?;
-		service::get_tenant_app(&runtime, &identity, &loaded, &app_id).await
-	}
+		service::get_tenant_app(outside, &runtime, &identity, &loaded, &app_id).await
+	})
 	.await;
 	respond(StatusCode::OK, result)
 }
@@ -225,16 +242,24 @@ pub async fn select_serving_version(
 	Path(app_id): Path<String>,
 	Json(input): Json<SelectServingVersionRequest>,
 ) -> ViewResult<Response> {
-	let result = async {
+	let result = rooted(async |outside| {
 		let identity = require_subject(actor)?;
 		let loaded = builtins::load_default_builtins()?;
 		let runtime_adapter = super::pod_runtime::default_runtime();
 		let hook = runtime_adapter
 			.as_deref()
 			.map(|adapter| adapter as &dyn service::AppPodLifecycleHook);
-		service::select_serving_version(&runtime, &identity, &loaded, hook, &app_id, &input.version)
-			.await
-	}
+		service::select_serving_version(
+			outside,
+			&runtime,
+			&identity,
+			&loaded,
+			hook,
+			&app_id,
+			&input.version,
+		)
+		.await
+	})
 	.await;
 	respond(StatusCode::OK, result)
 }
@@ -250,7 +275,7 @@ pub async fn withdraw_version(
 	Path((app_id, version)): Path<(String, String)>,
 	Json(input): Json<WithdrawVersionRequest>,
 ) -> ViewResult<Response> {
-	let result = async {
+	let result = rooted(async |outside| {
 		let identity = require_subject(actor)?;
 		let loaded = builtins::load_default_builtins()?;
 		let runtime_adapter = super::pod_runtime::default_runtime();
@@ -258,6 +283,7 @@ pub async fn withdraw_version(
 			.as_deref()
 			.map(|adapter| adapter as &dyn service::AppPodLifecycleHook);
 		service::withdraw_app_version(
+			outside,
 			&runtime,
 			&identity,
 			&loaded,
@@ -267,7 +293,7 @@ pub async fn withdraw_version(
 			input.reason.as_deref(),
 		)
 		.await
-	}
+	})
 	.await;
 	respond_empty(result)
 }
@@ -283,11 +309,19 @@ pub async fn set_always_on(
 	Path(app_id): Path<String>,
 	Json(input): Json<SetAlwaysOnRequest>,
 ) -> ViewResult<Response> {
-	let result = async {
+	let result = rooted(async |outside| {
 		let identity = require_subject(actor)?;
 		let loaded = builtins::load_default_builtins()?;
-		service::set_app_always_on(&runtime, &identity, &loaded, &app_id, input.always_on).await
-	}
+		service::set_app_always_on(
+			outside,
+			&runtime,
+			&identity,
+			&loaded,
+			&app_id,
+			input.always_on,
+		)
+		.await
+	})
 	.await;
 	respond(StatusCode::OK, result)
 }
@@ -298,11 +332,11 @@ pub async fn list_placements(
 	#[inject] actor: Actor,
 	Query(query): Query<NodeQuery>,
 ) -> ViewResult<Response> {
-	let result = async {
+	let result = rooted(async |outside| {
 		let identity = require_subject(actor)?;
 		let loaded = builtins::load_default_builtins()?;
-		service::list_placements(&runtime, &identity, &loaded, query.node.as_deref()).await
-	}
+		service::list_placements(outside, &runtime, &identity, &loaded, query.node.as_deref()).await
+	})
 	.await;
 	respond(StatusCode::OK, result)
 }
@@ -317,11 +351,11 @@ pub async fn create_placement(
 	#[inject] actor: Actor,
 	Json(input): Json<CreatePlacementRequest>,
 ) -> ViewResult<Response> {
-	let result = async {
+	let result = rooted(async |outside| {
 		let identity = require_subject(actor)?;
 		let loaded = builtins::load_default_builtins()?;
-		service::create_placement(&runtime, &identity, &loaded, input).await
-	}
+		service::create_placement(outside, &runtime, &identity, &loaded, input).await
+	})
 	.await;
 	respond(StatusCode::CREATED, result)
 }
@@ -336,17 +370,24 @@ pub async fn warm_placements(
 	#[inject] actor: Actor,
 	Query(query): Query<NodeQuery>,
 ) -> ViewResult<Response> {
-	let result = async {
+	let result = rooted(async |outside| {
 		let identity = require_subject(actor)?;
 		let loaded = builtins::load_default_builtins()?;
 		let runtime_adapter = super::pod_runtime::default_runtime();
 		let hook = runtime_adapter
 			.as_deref()
 			.map(|adapter| adapter as &dyn service::AppPodLifecycleHook);
-		service::warm_recent_placements(&runtime, &identity, &loaded, hook, query.node.as_deref())
-			.await
-			.map(|_| ())
-	}
+		service::warm_recent_placements(
+			outside,
+			&runtime,
+			&identity,
+			&loaded,
+			hook,
+			query.node.as_deref(),
+		)
+		.await
+		.map(|_| ())
+	})
 	.await;
 	respond_empty(result)
 }
@@ -361,11 +402,11 @@ pub async fn get_placement(
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	let result = async {
+	let result = rooted(async |outside| {
 		let identity = require_subject(actor)?;
 		let loaded = builtins::load_default_builtins()?;
-		service::get_placement(&runtime, &identity, &loaded, id).await
-	}
+		service::get_placement(outside, &runtime, &identity, &loaded, id).await
+	})
 	.await;
 	respond(StatusCode::OK, result)
 }
@@ -381,11 +422,11 @@ pub async fn update_placement(
 	Path(id): Path<Uuid>,
 	Json(input): Json<UpdatePlacementRequest>,
 ) -> ViewResult<Response> {
-	let result = async {
+	let result = rooted(async |outside| {
 		let identity = require_subject(actor)?;
 		let loaded = builtins::load_default_builtins()?;
-		service::update_placement(&runtime, &identity, &loaded, id, input).await
-	}
+		service::update_placement(outside, &runtime, &identity, &loaded, id, input).await
+	})
 	.await;
 	respond(StatusCode::OK, result)
 }
@@ -400,10 +441,10 @@ pub async fn delete_placement(
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	let result = async {
+	let result = rooted(async |outside| {
 		let identity = require_subject(actor)?;
-		service::delete_placement(&runtime, &identity, id).await
-	}
+		service::delete_placement(outside, &runtime, &identity, id).await
+	})
 	.await;
 	respond_empty(result)
 }
@@ -418,10 +459,10 @@ pub async fn list_placement_audit(
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	let result = async {
+	let result = rooted(async |outside| {
 		let identity = require_subject(actor)?;
-		service::list_placement_audit(&runtime, &identity, id).await
-	}
+		service::list_placement_audit(outside, &runtime, &identity, id).await
+	})
 	.await;
 	respond(StatusCode::OK, result)
 }
@@ -444,12 +485,20 @@ pub async fn issue_ticket(
 		.and_then(|value| value.to_str().ok())
 		.map(str::to_owned)
 		.unwrap_or_else(|| runtime.config.dashboard_origin.clone());
-	let result = async {
+	let result = rooted(async |outside| {
 		let identity = require_subject(actor)?;
 		let loaded = builtins::load_default_builtins()?;
-		service::issue_placement_ticket(&runtime, &identity, &loaded, id, &input.path, &origin)
-			.await
-	}
+		service::issue_placement_ticket(
+			outside,
+			&runtime,
+			&identity,
+			&loaded,
+			id,
+			&input.path,
+			&origin,
+		)
+		.await
+	})
 	.await;
 	respond(StatusCode::OK, result)
 }
@@ -464,11 +513,11 @@ pub async fn pin_placement(
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	let result = async {
+	let result = rooted(async |outside| {
 		let identity = require_subject(actor)?;
 		let loaded = builtins::load_default_builtins()?;
-		service::set_placement_pin(&runtime, &identity, &loaded, id, true).await
-	}
+		service::set_placement_pin(outside, &runtime, &identity, &loaded, id, true).await
+	})
 	.await;
 	respond(StatusCode::OK, result)
 }
@@ -483,11 +532,11 @@ pub async fn unpin_placement(
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	let result = async {
+	let result = rooted(async |outside| {
 		let identity = require_subject(actor)?;
 		let loaded = builtins::load_default_builtins()?;
-		service::set_placement_pin(&runtime, &identity, &loaded, id, false).await
-	}
+		service::set_placement_pin(outside, &runtime, &identity, &loaded, id, false).await
+	})
 	.await;
 	respond(StatusCode::OK, result)
 }

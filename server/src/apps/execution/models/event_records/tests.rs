@@ -9,8 +9,8 @@ use crate::apps::execution::test_database::{DatabaseFixture, database};
 use crate::database::native;
 use aidash_application::tenancy::TenancyScope;
 use reinhardt::db::backends::TransactionExecutor;
+use reinhardt::query::Order;
 use reinhardt::query::{Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder};
-use reinhardt::query::{LockType, Order};
 use rstest::rstest;
 use serde_json::json;
 use std::time::Duration;
@@ -221,19 +221,21 @@ async fn publication_prelocks_the_tenant_fk_without_excluding_non_key_updates(
 	let db = database.await;
 	let scope = db.tenant("acme").await;
 	let pool = db.pool().await;
-	let sql = |strength| {
+	let mut blocker = pool.begin(&scope).await.unwrap();
+	let _: String = crate::database::lock_order::scalar_one(
+		&mut *blocker,
+		crate::database::lock_order::LockResource::Tenants,
+		vec![crate::database::lock_order::LockKey::Text("acme".into())],
+		crate::database::lock_order::LockMode::Update,
+		None,
 		Query::select()
 			.column("name")
 			.from("tenants")
 			.and_where(Expr::col("name").eq("acme"))
-			.lock(strength)
-			.to_string(PostgresQueryBuilder)
-	};
-	let mut blocker = pool.begin(&scope).await.unwrap();
-	native::query_scalar::<String>(&sql(LockType::Update))
-		.scalar_one(&mut *blocker)
-		.await
-		.unwrap();
+			.to_owned(),
+	)
+	.await
+	.unwrap();
 	let mut tx = pool.begin(&scope).await.unwrap();
 	tx.savepoint("fk").await.unwrap();
 	let error = timeout(Duration::from_secs(3), write(&mut *tx, "blocked"))
@@ -254,10 +256,20 @@ async fn publication_prelocks_the_tenant_fk_without_excluding_non_key_updates(
 	blocker.rollback().await.unwrap();
 
 	let mut compatible = pool.begin(&scope).await.unwrap();
-	native::query_scalar::<String>(&sql(LockType::NoKeyUpdate))
-		.scalar_one(&mut *compatible)
-		.await
-		.unwrap();
+	let _: String = crate::database::lock_order::scalar_one(
+		&mut *compatible,
+		crate::database::lock_order::LockResource::Tenants,
+		vec![crate::database::lock_order::LockKey::Text("acme".into())],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		None,
+		Query::select()
+			.column("name")
+			.from("tenants")
+			.and_where(Expr::col("name").eq("acme"))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
 	let id = write(&mut *tx, "compatible").await.unwrap();
 	assert!(
 		try_sequence(&mut *compatible).await.unwrap(),
@@ -362,16 +374,31 @@ async fn publication_checks_thread_and_node_keys_before_acquisition_and_preserve
 		("node_names", Expr::col("name").eq(thread.node.as_str())),
 	] {
 		let mut blocker = db.begin_fixture().await;
-		let lock = Query::select()
-			.column("tenant")
-			.from(table)
-			.and_where(key)
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder);
-		let tenant = native::query_scalar::<String>(&lock)
-			.scalar_one(&mut *blocker)
-			.await
-			.unwrap();
+		let (resource, lock_key) = if table == "threads" {
+			(
+				crate::database::lock_order::LockResource::Threads,
+				crate::database::lock_order::LockKey::Uuid(thread.id),
+			)
+		} else {
+			(
+				crate::database::lock_order::LockResource::NodeNames,
+				crate::database::lock_order::LockKey::Text(thread.node.to_string()),
+			)
+		};
+		let tenant: String = crate::database::lock_order::scalar_one(
+			&mut *blocker,
+			resource,
+			vec![lock_key],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			Query::select()
+				.column("tenant")
+				.from(table)
+				.and_where(key)
+				.to_owned(),
+		)
+		.await
+		.unwrap();
 		assert_eq!(tenant, "acme");
 		tx.savepoint("key").await.unwrap();
 		let error = timeout(
@@ -539,13 +566,13 @@ pub(super) async fn immediate(
 	completion_task: Option<Uuid>,
 ) -> Result<()> {
 	use reinhardt::db::orm::execution::convert_values;
-	let lock = Query::select()
-		.expr(Expr::cust_with_values(
-			"pg_advisory_xact_lock(?)",
-			[super::publication::SEQUENCE_LOCK],
-		))
-		.to_string(PostgresQueryBuilder);
-	native::query(&lock).execute(&mut *tx).await?;
+	crate::database::lock_order::advisory_xact(
+		&mut *tx,
+		crate::database::lock_order::LockResource::AdvisoryEventPublicationSequence,
+		crate::database::lock_order::LockKey::All,
+		vec![Expr::value(super::publication::SEQUENCE_LOCK).into()],
+	)
+	.await?;
 	let mut insert = Query::insert();
 	insert
 		.into_table("events")
@@ -665,21 +692,28 @@ async fn publication_holds_the_key_through_deferred_commit_and_never_leaks_a_cur
 	// Fixture DDL delays only the first writer, after its real INSERT has
 	// allocated a public identity. No manual publication hook or fake clock.
 	for ddl in [
-		r#"CREATE FUNCTION block_event_commit() RETURNS trigger LANGUAGE plpgsql AS $$
-			BEGIN
-				IF NEW.sequence IS NULL THEN RAISE EXCEPTION 'missing cursor'; END IF;
-				PERFORM pg_advisory_xact_lock(4142001);
-				RETURN NEW;
-			END; $$"#,
+		concat!(
+			"CREATE FUNCTION block_event_commit() RETURNS trigger LANGUAGE plpgsql AS $$\n\
+			\tBEGIN\n\
+			\t\tIF NEW.sequence IS NULL THEN RAISE EXCEPTION 'missing cursor'; END IF;\n\
+			\t\tPERFORM pg_advisory",
+			"_xact_lock(4142001);\n\
+			\t\tRETURN NEW;\n\
+			\tEND; $$"
+		),
 		"CREATE CONSTRAINT TRIGGER block_event_commit AFTER INSERT ON public.events DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.kind = 'test.delayed') EXECUTE FUNCTION block_event_commit()",
 	] {
 		db.owner_connection.execute(ddl, vec![]).await.unwrap();
 	}
 	let mut gate = db.begin_fixture().await;
-	let lock = Query::select()
-		.expr(Expr::cust("pg_advisory_xact_lock(4142001)"))
-		.to_string(PostgresQueryBuilder);
-	native::query(&lock).execute(&mut *gate).await.unwrap();
+	crate::database::lock_order::advisory_xact(
+		&mut *gate,
+		crate::database::lock_order::LockResource::AdvisoryEventPublicationSequence,
+		crate::database::lock_order::LockKey::Int(4_142_001),
+		vec![Expr::value(4_142_001_i64).into()],
+	)
+	.await
+	.unwrap();
 	let mut first = store.pool.begin(&scope).await.unwrap();
 	let pid = native::query_scalar::<i32>(
 		&Query::select()

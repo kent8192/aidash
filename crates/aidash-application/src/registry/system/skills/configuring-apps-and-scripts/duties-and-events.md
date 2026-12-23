@@ -2,10 +2,13 @@
 
 A **Duty** always acts for its Requester (ADR 0142). An event is input, never a Requester, and never grants authority.
 
-## Inline Routers and Watchers
+## Routers and Watchers
 
-- A Router or Watcher script can stay inline on the Duty (no version approval of its own) or reference a registered Script tool version (e.g. `normalize-invoice@1.2.0`).
-- **Inline scripts may read Records only** via `aidash.data.records` (plus pure computation). They may **not** call Aidash data kinds, `aidash.model.generate`, or `aidash.agent.*` directly.
+- A Router or a Watcher is either inline code on the Duty (`router`, `watcher.script`; no version approval of its own) or a registered Script tool version (`router_tool`, `watcher_tool`, e.g. `"normalize-invoice@1.2.0"`). Give one or the other. A Watcher always needs `watcher.every_seconds` (60 or more), also beside `watcher_tool`.
+- Both forms read the same input: a Router `{"event", "trigger": {"id", "kind"}, "open_tasks"}`, a Watcher `{}`. As an inline script they read it on stdin; a Script tool's input schema must accept it, and its output schema must describe the Router's or Watcher's answer.
+- A named Script tool must be approved for the Duty's Node and need no person's approval per call; otherwise the event stops with the reason.
+- `duty_create` and `duty_update` carry no scripts. Set `router`, `router_tool`, `watcher`, `watcher_tool`, and `allowed_script_tools` with `aidash_api` on `PATCH /api/duties/{id}`.
+- **Inline scripts may read Records only** via `aidash.data.records` (plus pure computation). They may **not** read Aidash data kinds, send or cancel events, or call `aidash.model.generate` or `aidash.agent.*`.
 - To let a Router or Watcher invoke a model, an Agent, or an External service, register that logic as a Script tool, approve it for the Duty's Node, and list its exact version in the Duty's `allowed_script_tools`.
 - An inline Router or Watcher may call only the Script tool versions listed in `allowed_script_tools`, each approved for the Duty's Node.
 
@@ -23,8 +26,8 @@ Every event is recorded in the unified intake before delivery (ADR 0214). Attach
 
 ## Sending, scheduling, and cancelling events
 
-- From Agents/Configurator: call `event_emit` (requires `node.use`; pass optional `key`, and optional RFC 3339 `deliver_at` + `key` for a Delayed Event) and `event_cancel`. For cross-Node or cross-Tenant trigger notifications, use `duty_notify`.
-- From Script tools or inline scripts: call `aidash.events.send`, `aidash.events.send_later` (with required `key` and either `delay_seconds` or RFC 3339 `deliver_at`), and `aidash.events.cancel` (by `topic` and `key`).
+- You yourself: call `event_emit` (requires `node.use`; pass optional `key`, and optional RFC 3339 `deliver_at` + `key` for a Delayed Event) and `event_cancel`. Both act on a topic of the Node you name.
+- From Script tools with at least one Declared Effect: call `aidash.events.send`, `aidash.events.send_later` (with required `key` and either `delay_seconds` or RFC 3339 `deliver_at`), and `aidash.events.cancel` (by `topic` and `key`).
 - Delayed Events have 15-second delivery granularity and join the Duty's event order at their delivery time.
 - Remember: an Agent or Script tool running in a Duty cannot write raw Collection SQL; use `record_query` / `record_write` or `aidash.data.records.*`.
 

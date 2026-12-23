@@ -37,8 +37,32 @@ impl CredentialReason {
 	}
 }
 
+/// Scratch Space work handed back in [`Error::OutsideTransaction`] for the
+/// owner of the transaction it could not run under (ADR 0255 §4). Opaque
+/// outside the crate, which alone runs the work.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct HandedBack(Box<crate::apps::execution::repositories::operations::pods::OutsideWork>);
+
+impl HandedBack {
+	pub(crate) fn new(
+		work: crate::apps::execution::repositories::operations::pods::OutsideWork,
+	) -> Self {
+		Self(Box::new(work))
+	}
+
+	/// The work, for the transaction's owner to run.
+	pub(crate) fn into_work(
+		self,
+	) -> Box<crate::apps::execution::repositories::operations::pods::OutsideWork> {
+		self.0
+	}
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+	#[error("database lock order violation")]
+	LockOrderViolation,
 	#[error(transparent)]
 	TaskModel(#[from] aidash_domain::TaskModelRefusal),
 	#[error("{}", .0.code())]
@@ -57,6 +81,12 @@ pub enum Error {
 	ProjectionRetired(String),
 	#[error("{0}")]
 	Conflict(String),
+	#[error(
+		"STALE_TASK_POD_READ: Task Pod placement changed. Submit a new file read or search to resolve the current placement, or verify the published attachment in its Thread."
+	)]
+	StaleTaskPodRead,
+	#[error("{0}")]
+	RecipientInputLimit(String),
 	#[error("QUEUE_LIMIT")]
 	QueueLimit,
 	#[error("Waiting for Task Pod capacity")]
@@ -86,6 +116,10 @@ pub enum Error {
 	CredentialUnauthorized(CredentialReason),
 	#[error("forbidden")]
 	Forbidden,
+	/// See [`aidash_application::Error::ForbiddenBecause`]. The API answers it exactly like
+	/// [`Error::Forbidden`]: the reason is never in the response.
+	#[error("forbidden")]
+	ForbiddenBecause(aidash_domain::ForbiddenReason),
 	#[error("SCRATCH_ACCESS_DENIED: {0}")]
 	ScratchAccessDenied(&'static str),
 	#[error("forbidden")]
@@ -99,6 +133,9 @@ pub enum Error {
 	RunHidden(aidash_domain::run_state::RunReadsBlock),
 	#[error("{0}")]
 	RemoteExecutionRefused(aidash_domain::federation::execution::Refusal),
+	/// The Card Writer refused a Conductor's wait or completion (ADR 0240 §6).
+	#[error(transparent)]
+	ConductorWaitDenied(Box<aidash_domain::conductor_wait::ConductorWaitDenial>),
 	/// The build's admission gate refused new work (402); the code is stable.
 	#[error("{0}")]
 	Refused(String),
@@ -132,6 +169,12 @@ pub enum Error {
 	ProviderThrottle(aidash_application::recovery::ProviderThrottle),
 	#[error(transparent)]
 	PodOutage(aidash_application::ports::capabilities::execution_pod::PodOutage),
+	/// Scratch Space work the caller must run with its transaction released,
+	/// then call again with the result (ADR 0255 §4). Every owner of an
+	/// authority transaction that reaches a Task Pod or a saved tree handles
+	/// it; one that reaches a response is a bug.
+	#[error(transparent)]
+	OutsideTransaction(HandedBack),
 	#[error(transparent)]
 	RunnerTimeout(aidash_application::ports::capabilities::execution_pod::RunnerTimeout),
 	#[error(transparent)]
@@ -247,6 +290,12 @@ impl From<FrameworkError> for Error {
 		}) {
 			return Self::StaleInference;
 		}
+		if error
+			.database_error()
+			.is_some_and(|error| error.code() == Some(crate::database::lock_order::VIOLATION_CODE))
+		{
+			return Self::LockOrderViolation;
+		}
 		Self::Framework(error)
 	}
 }
@@ -281,6 +330,7 @@ impl Error {
 				(StatusCode::FORBIDDEN, s.clone())
 			}
 			Self::Invalid(s) => (StatusCode::BAD_REQUEST, s.clone()),
+			Self::RecipientInputLimit(s) => (StatusCode::BAD_REQUEST, s.clone()),
 			Self::ToolRetry { message, .. }
 				if message == aidash_application::subnode_journal::SEQUENCE_CONFLICT =>
 			{
@@ -301,6 +351,7 @@ impl Error {
 				tracing::debug!(reason = s, "request conflicts with current state");
 				(StatusCode::CONFLICT, s.clone())
 			}
+			Self::StaleTaskPodRead => (StatusCode::CONFLICT, self.to_string()),
 			Self::TaskPodCapacityPending(pending) => (
 				StatusCode::SERVICE_UNAVAILABLE,
 				format!("TASK_POD_CAPACITY_PENDING: {}", pending.reason),
@@ -318,6 +369,7 @@ impl Error {
 			Self::Connection(cause) => (StatusCode::CONFLICT, cause.code().into()),
 			Self::ScratchAccessDenied(_) => (StatusCode::FORBIDDEN, self.to_string()),
 			Self::Forbidden
+			| Self::ForbiddenBecause(_)
 			| Self::CredentialForbidden(_)
 			| Self::AuthorityRefused(_)
 			| Self::RunHidden(_)
@@ -325,6 +377,7 @@ impl Error {
 			Self::ResumeBlocked(block) => (StatusCode::CONFLICT, block.to_string()),
 			Self::RemoteExecutionRefused(reason) => (StatusCode::FORBIDDEN, reason.to_string()),
 			Self::Refused(code) => (StatusCode::PAYMENT_REQUIRED, code.clone()),
+			Self::ConductorWaitDenied(denial) => (StatusCode::CONFLICT, denial.message()),
 			Self::RateLimited => (StatusCode::TOO_MANY_REQUESTS, self.to_string()),
 			Self::TenantDeleted => (StatusCode::GONE, self.to_string()),
 			Self::NodeLimitReached => (StatusCode::FORBIDDEN, self.to_string()),
@@ -342,6 +395,16 @@ impl Error {
 				StatusCode::from_u16(throttle.status).unwrap_or(StatusCode::TOO_MANY_REQUESTS),
 				self.to_string(),
 			),
+			Self::OutsideTransaction(work) => {
+				tracing::error!(
+					?work,
+					"Scratch Space work that must run outside its transaction reached a response"
+				);
+				(
+					StatusCode::INTERNAL_SERVER_ERROR,
+					"operation failed; see server logs".into(),
+				)
+			}
 			Self::DependencyWait(_)
 			| Self::MediaDecoderBusy
 			| Self::PodOutage(_)
@@ -732,6 +795,23 @@ impl Error {
 					error.kind(),
 					DatabaseErrorKind::Connection | DatabaseErrorKind::Timeout
 				) || error.code().is_some_and(retryable_code)
+					|| (error.code() == Some(crate::database::limits::UNCONFIRMED_ROLLBACK_CODE)
+						&& std::error::Error::source(error).is_some_and(|source| {
+							if let Some(crate_error) = source.downcast_ref::<Self>() {
+								crate_error.is_transient_database()
+							} else if let Some(framework) =
+								source.downcast_ref::<reinhardt::core::exception::Error>()
+							{
+								framework.database_error().is_some_and(|db| {
+									matches!(
+										db.kind(),
+										DatabaseErrorKind::Connection | DatabaseErrorKind::Timeout
+									) || db.code().is_some_and(retryable_code)
+								})
+							} else {
+								false
+							}
+						}))
 			}),
 			_ => false,
 		}
@@ -792,6 +872,7 @@ impl From<aidash_domain::Error> for Error {
 			aidash_domain::Error::ScratchSettings(refusal) => Self::ScratchSettings(refusal),
 			aidash_domain::Error::Conflict(message) => Self::Conflict(message),
 			error @ aidash_domain::Error::UnsupportedState(_) => Self::Conflict(error.to_string()),
+			aidash_domain::Error::ForbiddenBecause(reason) => Self::ForbiddenBecause(reason),
 		}
 	}
 }
@@ -806,6 +887,8 @@ impl From<aidash_application::Error> for Error {
 			ApplicationError::Invalid(message) => Self::Invalid(message),
 			ApplicationError::InvalidDocument(violations) => Self::InvalidDocument(violations),
 			ApplicationError::Conflict(message) => Self::Conflict(message),
+			ApplicationError::StaleTaskPodRead => Self::StaleTaskPodRead,
+			ApplicationError::RecipientInputLimit(message) => Self::RecipientInputLimit(message),
 			ApplicationError::TaskPodCapacityPending(pending) => {
 				Self::TaskPodCapacityPending(pending)
 			}
@@ -823,8 +906,10 @@ impl From<aidash_application::Error> for Error {
 			ApplicationError::Unprocessable(message) => Self::Unprocessable(message),
 			ApplicationError::FederationDisabled => Self::FederationDisabled,
 			ApplicationError::Refused(code) => Self::Refused(code),
+			ApplicationError::ConductorWaitDenied(denial) => Self::ConductorWaitDenied(denial),
 			ApplicationError::Unauthorized => Self::Unauthorized,
 			ApplicationError::Forbidden => Self::Forbidden,
+			ApplicationError::ForbiddenBecause(reason) => Self::ForbiddenBecause(reason),
 			ApplicationError::ScratchAccessDenied(check) => Self::ScratchAccessDenied(check),
 			ApplicationError::IdentityDisabled => {
 				Self::CredentialForbidden(CredentialReason::IdentityDisabled)
@@ -948,6 +1033,9 @@ impl From<aidash_application::Error> for Error {
 			{
 				Self::PodOutage(*error.downcast().expect("checked PodOutage type"))
 			}
+			ApplicationError::Port(error) if error.is::<HandedBack>() => {
+				Self::OutsideTransaction(*error.downcast().expect("checked HandedBack type"))
+			}
 			ApplicationError::Port(error)
 				if error
 					.is::<aidash_application::ports::capabilities::execution_pod::RunnerTimeout>(
@@ -1000,6 +1088,19 @@ impl From<aidash_application::ports::capabilities::execution_pod::ExecutionPodEr
 }
 
 impl Error {
+	/// [`Error::Forbidden`], with or without a reason. Refusals that callers see differently,
+	/// such as [`Error::CredentialForbidden`], are not included.
+	pub fn is_forbidden(&self) -> bool {
+		matches!(self, Self::Forbidden | Self::ForbiddenBecause(_))
+	}
+
+	pub fn forbidden_reason(&self) -> Option<aidash_domain::ForbiddenReason> {
+		match self {
+			Self::ForbiddenBecause(reason) => Some(*reason),
+			_ => None,
+		}
+	}
+
 	/// An outside call failed, a Runner refused, or a local failure occurred
 	/// that callers retrying outside failures treat the same way (ADR 0196).
 	pub(crate) fn is_external(&self) -> bool {
@@ -1055,6 +1156,8 @@ impl From<Error> for aidash_application::Error {
 				aidash_domain::Error::ScratchSettings(refusal).into()
 			}
 			Error::Conflict(message) => Self::Conflict(message),
+			Error::StaleTaskPodRead => Self::StaleTaskPodRead,
+			Error::RecipientInputLimit(message) => Self::RecipientInputLimit(message),
 			Error::QueueLimit => Self::QueueLimit,
 			Error::Settling => Self::Settling,
 			Error::TaskPodCapacityPending(pending) => Self::TaskPodCapacityPending(pending),
@@ -1071,6 +1174,7 @@ impl From<Error> for aidash_application::Error {
 			Error::Unprocessable(message) => Self::Unprocessable(message),
 			Error::FederationDisabled => Self::FederationDisabled,
 			Error::Forbidden => Self::Forbidden,
+			Error::ForbiddenBecause(reason) => Self::ForbiddenBecause(reason),
 			Error::ScratchAccessDenied(check) => Self::ScratchAccessDenied(check),
 			// The reason is for the HTTP caller; work refused by a credential pauses
 			// like any other refused authority (ADR 0131).
@@ -1093,6 +1197,7 @@ impl From<Error> for aidash_application::Error {
 			Error::RunHidden(block) => Self::RunHidden(block),
 			Error::RemoteExecutionRefused(reason) => Self::RemoteExecutionRefused(reason),
 			Error::Refused(code) => Self::Refused(code),
+			Error::ConductorWaitDenied(denial) => Self::ConductorWaitDenied(denial),
 			Error::Unauthorized => Self::Unauthorized,
 			Error::Upstream(failure) => Self::Upstream(failure),
 			Error::Internal(message) => Self::Internal(message),
@@ -1102,6 +1207,7 @@ impl From<Error> for aidash_application::Error {
 			Error::ProviderThrottle(error) => Self::Port(Box::new(error)),
 			Error::DependencyWait(error) => Self::Port(Box::new(error)),
 			Error::PodOutage(error) => Self::Port(Box::new(error)),
+			Error::OutsideTransaction(work) => Self::Port(Box::new(work)),
 			Error::RunnerTimeout(error) => Self::Port(Box::new(error)),
 			Error::ReadTimeout(message) => Self::Unavailable(message),
 			Error::McpListing(error) => error.into(),

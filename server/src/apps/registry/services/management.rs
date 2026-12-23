@@ -9,15 +9,104 @@ use crate::apps::registry::serializers::contracts::{
 use crate::apps::registry::services::agent_plugin_import;
 use crate::{
 	Error, Result,
-	apps::registry::repositories::requests::TenantRegistration,
-	authorization::{access::Access, catalog, identity::Actor},
+	apps::execution::repositories::capability_objects::SealedObject,
+	apps::registry::repositories::{
+		requests::TenantRegistration,
+		script_tools::{ScriptToolDependency, record_dependency},
+		sql::SqlScope,
+	},
+	authorization::{
+		access::Access,
+		catalog,
+		identity::{Actor, SubjectIdentity},
+	},
 	federation::Federation,
 	registry::{EntityRef, Entry, Search},
+	store::Store,
 };
+use aidash_application::ports::registry::DefinitionLookup as _;
 use aidash_application::tenant_secrets::readiness::{Fact, Kind, Target};
 use http::HeaderMap;
 use reinhardt::injectable;
 use uuid::Uuid;
+
+/// Whether this person may register `entry`, decided before any slow or outside
+/// work for it. Registration decides again in its own transaction.
+async fn authorize_create(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	identity: &SubjectIdentity,
+	entry: &Entry,
+) -> Result<()> {
+	let id = if entry.id.is_empty() {
+		aidash_domain::identity::tenant_administration::COLLECTION
+	} else {
+		&entry.id
+	};
+	let target = format!("{}/{id}", entry.kind);
+	let attributes =
+		serde_json::json!({"kind": entry.kind, "id": entry.id, "version": entry.version});
+	Access::scoped(outside, store, identity, async |access| {
+		let resource = access.resource("registry", target, attributes);
+		access.require(&resource, "registry.create").await
+	})
+	.await
+}
+
+/// What a Script tool version brings to its registration: the packages fetched
+/// for it and what its examples answered.
+type ScriptGate = (
+	Vec<super::script_deps::Bundle>,
+	super::script_tests::ExampleTestReport,
+);
+
+/// Stores the dependency bundles and test receipts of a version registered in
+/// this transaction.
+async fn record_script_version(
+	store: &Store,
+	access: &mut Access,
+	version: &EntityRef,
+	bundles: &[super::script_deps::Bundle],
+	mut report: super::script_tests::ExampleTestReport,
+) -> Result<Vec<SealedObject>> {
+	let tenant = access.identity.tenant.clone();
+	// Registration may have given the entry its ID after the examples ran.
+	for receipt in &mut report.receipts {
+		receipt.tool_id.clone_from(&version.id);
+		receipt.tool_version.clone_from(&version.version);
+	}
+	super::script_tests::enforce_registration_gate(&mut **access.tx, &report).await?;
+	let mut uploads = Vec::with_capacity(bundles.len());
+	for bundle in bundles {
+		let mut upload = store
+			.capabilities
+			.begin_object_for(
+				access.tx.native_mut(),
+				&tenant,
+				None,
+				"script_dependencies",
+				bundle.bytes.len() as u64,
+				false,
+			)
+			.await?;
+		upload.write_block(&bundle.bytes).await?;
+		uploads.push(upload.seal(Some(&bundle.digest)).await?);
+		record_dependency(
+			&mut **access.tx,
+			&ScriptToolDependency {
+				tenant: tenant.clone(),
+				tool_id: version.id.clone(),
+				tool_version: version.version.clone(),
+				ecosystem: bundle.ecosystem.clone(),
+				lock_digest: bundle.lock_digest.clone(),
+				digest: bundle.digest.clone(),
+				created_at: chrono::Utc::now(),
+			},
+		)
+		.await?;
+	}
+	Ok(uploads)
+}
 
 #[derive(Clone)]
 pub struct RegistryManagement {
@@ -34,7 +123,11 @@ impl RegistryManagement {
 		let Actor::Subject(identity) = actor else {
 			return Err(Error::Forbidden);
 		};
-		let entries = catalog::list(&f.store, &identity, &search).await?;
+		let entries =
+			crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+				async |outside| catalog::list(outside, &f.store, &identity, &search).await,
+			))
+			.await?;
 		crate::marketplace::registry_response(&f.store, &identity, entries, false).await
 	}
 	pub(crate) async fn registry_get(
@@ -46,7 +139,12 @@ impl RegistryManagement {
 		let Actor::Subject(identity) = actor else {
 			return Err(Error::Forbidden);
 		};
-		let entry = catalog::get(&f.store, &identity, &EntityRef { id, version }).await?;
+		let entry = crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async |outside| {
+				catalog::get(outside, &f.store, &identity, &EntityRef { id, version }).await
+			}),
+		)
+		.await?;
 		crate::marketplace::registry_response(&f.store, &identity, vec![entry], true).await
 	}
 	/// The versions in the subject's Tenant it may read, each with its approval
@@ -60,15 +158,21 @@ impl RegistryManagement {
 		let Actor::Subject(identity) = actor else {
 			return Err(Error::Forbidden);
 		};
-		let mut access = Access::begin(&f.store, &identity).await?;
-		let result = crate::apps::registry::repositories::versions::page(
-			&mut access,
-			f.config.deployment.as_str(),
-			page.node,
-			page.offset,
-		)
-		.await;
-		access.finish(result).await
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				Access::scoped(outside, &f.store, &identity, async |access| {
+					crate::apps::registry::repositories::versions::page(
+						access,
+						f.config.deployment.as_str(),
+						page.node,
+						page.offset,
+					)
+					.await
+				})
+				.await
+			},
+		))
+		.await
 	}
 
 	/// Revocation hints for a single Source visible on the selected Node.
@@ -81,12 +185,19 @@ impl RegistryManagement {
 		let Actor::Subject(identity) = actor else {
 			return Err(Error::Forbidden);
 		};
-		let mut access = Access::begin(&self.runtime.store, &identity).await?;
-		access.set_node(node);
-		let result =
-			crate::apps::registry::repositories::versions::source_revocations(&mut access, &source)
-				.await;
-		access.finish(result).await
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				Access::scoped(outside, &self.runtime.store, &identity, async |access| {
+					access.set_node(node);
+					crate::apps::registry::repositories::versions::source_revocations(
+						access, &source,
+					)
+					.await
+				})
+				.await
+			},
+		))
+		.await
 	}
 	/// A new definition or version in the subject's Tenant, under `registry.create`.
 	pub(crate) async fn registry_create(
@@ -95,6 +206,44 @@ impl RegistryManagement {
 		headers: HeaderMap,
 		entry: Entry,
 	) -> Result<crate::apps::registry::serializers::contracts::RegistryCreateResult> {
+		async fn register_in(
+			access: &mut Access,
+			f: &Federation,
+			entry: Entry,
+			key: Option<Uuid>,
+			script_gate: &mut Option<ScriptGate>,
+			uploads: &mut Vec<SealedObject>,
+		) -> Result<crate::apps::registry::serializers::contracts::RegistryCreateResult> {
+			let mut scope = TenantRegistration {
+				access,
+				store: &f.store,
+				carry_results: Vec::new(),
+			};
+			let entry = aidash_application::registry::register(
+				&mut scope,
+				&f.registry.validation(),
+				entry,
+				key,
+				true,
+				f.config.deployment.as_str(),
+			)
+			.await?;
+			let carry_results = scope.carry_results;
+			if let Some((bundles, report)) = script_gate.take() {
+				let version = EntityRef {
+					id: entry.id.clone(),
+					version: entry.version.clone(),
+				};
+				*uploads =
+					record_script_version(&f.store, access, &version, &bundles, report).await?;
+			}
+			Ok(
+				crate::apps::registry::serializers::contracts::RegistryCreateResult::new(
+					entry,
+					carry_results,
+				),
+			)
+		}
 		let f = self.runtime.clone();
 		let Actor::Subject(identity) = actor else {
 			return Err(Error::Forbidden);
@@ -109,159 +258,135 @@ impl RegistryManagement {
 					.ok_or_else(|| Error::Invalid("Idempotency-Key must be a UUID".into()))
 			})
 			.transpose()?;
-		if entry.kind == "model"
-			&& let Some(plan_service) = &f.store.plan_connections
-			&& let Ok(model) =
-				serde_json::from_value::<aidash_domain::model::ModelConfig>(entry.config.clone())
-			&& model.uses_plan_connection()
-		{
-			f.registry.validation().validate_in(&entry, true)?;
-			let mut access = Access::begin(&f.store, &identity).await?;
-			let target = if entry.id.is_empty() {
-				format!(
-					"model/{}",
-					aidash_domain::identity::tenant_administration::COLLECTION
-				)
-			} else {
-				format!("model/{}", entry.id)
-			};
-			let resource = access.resource(
-				"registry",
-				target,
-				serde_json::json!({"kind": "model", "id": entry.id, "version": entry.version}),
-			);
-			let authorized = access.require(&resource, "registry.create").await;
-			access.finish(authorized).await?;
-			let owner = aidash_application::plan_connections::Owner {
-				tenant: identity.tenant.clone(),
-				subject: identity.subject.clone(),
-			};
-			match plan_service.models(&owner).await {
-				Ok(models) => {
-					if let Some(reported) =
-						models.iter().find(|listed| listed.slug == model.model_id)
-						&& let Some(max_context_window) = reported.max_context_window
-						&& model.context_window > max_context_window
-					{
-						return Err(Error::Invalid(format!(
-							"model {} context_window ({}) exceeds the provider's reported maximum of {max_context_window}",
-							model.model_id, model.context_window
-						)));
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				if entry.kind == "model"
+					&& let Some(plan_service) = &f.store.plan_connections
+					&& let Ok(model) = serde_json::from_value::<aidash_domain::model::ModelConfig>(
+						entry.config.clone(),
+					)
+					&& model.uses_plan_connection()
+				{
+					f.registry.validation().validate_in(&entry, true)?;
+					authorize_create(outside, &f.store, &identity, &entry).await?;
+					let owner = aidash_application::plan_connections::Owner {
+						tenant: identity.tenant.clone(),
+						subject: identity.subject.clone(),
+					};
+					match plan_service.models(&owner).await {
+						Ok(models) => {
+							if let Some(reported) =
+								models.iter().find(|listed| listed.slug == model.model_id)
+								&& let Some(max_context_window) = reported.max_context_window
+								&& model.context_window > max_context_window
+							{
+								return Err(Error::Invalid(format!(
+									"model {} context_window ({}) exceeds the provider's reported maximum of {max_context_window}",
+									model.model_id, model.context_window
+								)));
+							}
+						}
+						Err(error) => {
+							tracing::debug!(
+								%error,
+								model_id = %model.model_id,
+								"ChatGPT plan catalog unavailable during model registration; preserving manual context_window fallback"
+							);
+						}
 					}
 				}
-				Err(error) => {
-					tracing::debug!(
-						%error,
-						model_id = %model.model_id,
-						"ChatGPT plan catalog unavailable during model registration; preserving manual context_window fallback"
-					);
-				}
-			}
-		}
-		let script_gate = if entry.kind == "tool"
-			&& let Ok(descriptor) = serde_json::from_value::<
-				aidash_domain::tool::providers::ToolDescriptor,
-			>(entry.config.clone())
-			&& let Some(aidash_domain::tool::ToolConfig::Script {
-				language,
-				source,
-				dependencies,
-				declared_effects,
-				replay,
-				input_schema,
-				output_schema,
-				examples,
-				bundled_app,
-				image,
-			}) = descriptor.transport
-		{
-			let locks = super::script_deps::validate_dependencies(language, &dependencies, &[])?;
-			let script_cfg = aidash_domain::tool::script::ScriptToolConfig {
-				language,
-				source,
-				dependencies,
-				declared_effects,
-				replay,
-				input_schema,
-				output_schema,
-				examples,
-				bundled_app,
-				image,
-			};
-			let report = super::script_tests::run_example_tests(
-				&script_cfg,
-				&identity.tenant,
-				&entry.id,
-				&entry.version,
-			)
-			.await?;
-			Some((locks, report))
-		} else {
-			None
-		};
-		let mut access = Access::begin(&f.store, &identity).await?;
-		let has_source = crate::apps::identity::repositories::catalog_carry::has_source(
-			&mut access.tx,
-			&identity.tenant,
-			&entry,
-		)
-		.await?;
-		if has_source {
-			access.finish(Ok(())).await?;
-			// Carry rechecks the source while holding the exclusive lease.
-			access = Access::begin_change(&f.store, &identity, &["registry.create"]).await?;
-		}
-		let mut scope = TenantRegistration {
-			access: &mut access,
-			store: &f.store,
-			carry_results: Vec::new(),
-		};
-		let mut result = aidash_application::registry::register(
-			&mut scope,
-			&f.registry.validation(),
-			entry,
-			key,
-			true,
-			f.config.deployment.as_str(),
-		)
-		.await
-		.map(|entry| {
-			crate::apps::registry::serializers::contracts::RegistryCreateResult::new(
-				entry,
-				scope.carry_results,
-			)
-		})
-		.map_err(Into::into);
-		if let (Ok(created), Some((locks, report))) = (&result, script_gate) {
-			let gate_res: Result<()> = async {
-				super::script_tests::enforce_registration_gate(&mut **access.tx, &report).await?;
-				let now = chrono::Utc::now();
-				for lock in locks {
-					super::super::repositories::script_tools::record_dependency(
-						&mut **access.tx,
-						&super::super::repositories::script_tools::ScriptToolDependency {
-							tenant: identity.tenant.clone(),
-							tool_id: created.entry.id.clone(),
-							tool_version: created.entry.version.clone(),
-							ecosystem: lock.ecosystem,
-							lock_digest: lock.lock_digest,
-							bundle_blob_ref: format!(
-								"inline://{}@{}",
-								created.entry.id, created.entry.version
-							),
-							created_at: now,
+				// Fetching and testing take minutes and reach other services, so
+				// only a person who may register the version starts them.
+				let mut script_gate = if entry.kind == "tool"
+					&& let Ok(Some(config)) =
+						aidash_domain::tool::script::ScriptToolConfig::from_tool(&entry.config)
+				{
+					f.registry.validation().validate_in(&entry, true)?;
+					authorize_create(outside, &f.store, &identity, &entry).await?;
+					crate::http::waiting::admit(&identity.tenant)?;
+					let locks = super::script_deps::validate_dependencies(
+						config.language,
+						&config.dependencies,
+					)?;
+					let bundles = super::script_deps::fetch_bundles(
+						outside,
+						&*crate::bootstrap::script_packages(),
+						locks,
+					)
+					.await?;
+					let artifacts: Vec<_> = bundles
+						.iter()
+						.flat_map(|bundle| bundle.artifacts.iter().cloned())
+						.collect();
+					let report = super::script_tests::run_example_tests(
+						outside,
+						&crate::bootstrap::runner_transport(&f.store),
+						&config,
+						&artifacts,
+						super::script_tests::Subject {
+							tenant: &identity.tenant,
+							tool_id: &entry.id,
+							tool_version: &entry.version,
 						},
 					)
 					.await?;
+					Some((bundles, report))
+				} else {
+					None
+				};
+				// The uploads keep the bundles from collection until the version
+				// that names them is committed.
+				let mut uploads = Vec::new();
+				let mut entry = Some(entry);
+				let registered = Access::scoped(outside, &f.store, &identity, async |access| {
+					let has_source = crate::apps::identity::repositories::catalog_carry::has_source(
+						&mut access.tx,
+						&identity.tenant,
+						entry.as_ref().expect("entry present"),
+					)
+					.await?;
+					if has_source {
+						return Ok(None);
+					}
+					register_in(
+						access,
+						&f,
+						entry.take().expect("entry present"),
+						key,
+						&mut script_gate,
+						&mut uploads,
+					)
+					.await
+					.map(Some)
+				})
+				.await?;
+				match registered {
+					Some(result) => Ok(result),
+					None => {
+						// Carry rechecks the source while holding the exclusive lease.
+						Access::scoped_change(
+							outside,
+							&f.store,
+							&identity,
+							&["registry.create"],
+							async |access| {
+								register_in(
+									access,
+									&f,
+									entry.take().expect("entry present"),
+									key,
+									&mut script_gate,
+									&mut uploads,
+								)
+								.await
+							},
+						)
+						.await
+					}
 				}
-				Ok(())
-			}
-			.await;
-			if let Err(err) = gate_res {
-				result = Err(err);
-			}
-		}
-		access.finish(result).await
+			},
+		))
+		.await
 	}
 
 	pub(crate) async fn import_playbook(
@@ -278,80 +403,86 @@ impl RegistryManagement {
 			return Err(Error::Forbidden);
 		};
 		let f = &self.runtime;
-		let mut access = Access::begin(&f.store, &identity).await?;
-		let result = async {
-			let playbook =
-				Playbook::decode(&file.config.to_string()).map_err(Error::InvalidDocument)?;
-			let violations = playbook.violations();
-			if !violations.is_empty() {
-				return Err(Error::InvalidDocument(violations));
-			}
-			let approved = catalog::list_in(&mut access, &Search::default()).await?;
-			let mut missing = Vec::new();
-			for task in &playbook.tasks {
-				for seat in task.seats() {
-					let kind = match seat.kind {
-						SeatKind::Agent => "agent",
-						SeatKind::ExternalAgent => "external_agent",
-						_ => continue,
-					};
-					let Some(reference) = seat.r#ref.as_deref() else {
-						continue;
-					};
-					let (id, version) = reference
-						.split_once('@')
-						.map_or((reference, None), |(id, version)| (id, Some(version)));
-					let builtin = seat.kind == SeatKind::Agent
-						&& agents::IDS.contains(&id)
-						&& version.is_none_or(|version| version == agents::VERSION);
-					if !builtin
-						&& !approved.iter().any(|entry| {
-							entry.kind == kind
-								&& entry.id == id && version
-								.is_none_or(|version| entry.version == version)
-						}) {
-						missing.push(Violation::new(
-							Rule::NamedEntities,
-							"agent_missing",
-							format!("/tasks/{}/topology/participants/{}/ref", task.id, seat.id),
-							format!(
-								"Approve {reference} on this Node before importing the Playbook."
-							),
-						));
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				Access::scoped(outside, &f.store, &identity, async |access| {
+					let playbook = Playbook::decode(&file.config.to_string())
+						.map_err(Error::InvalidDocument)?;
+					let violations = playbook.violations();
+					if !violations.is_empty() {
+						return Err(Error::InvalidDocument(violations));
 					}
-				}
-			}
-			if !missing.is_empty() {
-				return Err(Error::InvalidDocument(missing));
-			}
-			aidash_domain::nonempty(&file.id, "Playbook id")?;
-			let entry = serde_json::from_value(serde_json::json!({
-				"id":file.id, "version":file.version, "kind":aidash_domain::playbook::KIND,
-				"name":file.name, "description":file.description, "config":file.config,
-			}))?;
-			let mut scope = TenantRegistration {
-				access: &mut access,
-				store: &f.store,
-				carry_results: Vec::new(),
-			};
-			let saved = aidash_application::registry::register(
-				&mut scope,
-				&f.registry.validation(),
-				entry,
-				None,
-				true,
-				f.config.deployment.as_str(),
-			)
-			.await?;
-			Ok(
-				crate::apps::registry::serializers::contracts::RegistryCreateResult::new(
-					saved,
-					scope.carry_results,
-				),
-			)
-		}
-		.await;
-		access.finish(result).await
+					let approved = catalog::list_in(access, &Search::default()).await?;
+					let mut missing = Vec::new();
+					for task in &playbook.tasks {
+						for seat in task.seats() {
+							let kind = match seat.kind {
+								SeatKind::Agent => "agent",
+								SeatKind::ExternalAgent => "external_agent",
+								_ => continue,
+							};
+							let Some(reference) = seat.r#ref.as_deref() else {
+								continue;
+							};
+							let (id, version) = reference
+								.split_once('@')
+								.map_or((reference, None), |(id, version)| (id, Some(version)));
+							let builtin = seat.kind == SeatKind::Agent
+								&& agents::IDS.contains(&id)
+								&& version.is_none_or(|version| version == agents::VERSION);
+							if !builtin
+								&& !approved.iter().any(|entry| {
+									entry.kind == kind
+										&& entry.id == id && version
+										.is_none_or(|version| entry.version == version)
+								}) {
+								missing.push(Violation::new(
+									Rule::NamedEntities,
+									"agent_missing",
+									format!(
+										"/tasks/{}/topology/participants/{}/ref",
+										task.id, seat.id
+									),
+									format!(
+										"Approve {reference} on this Node before importing the Playbook."
+									),
+								));
+							}
+						}
+					}
+					if !missing.is_empty() {
+						return Err(Error::InvalidDocument(missing));
+					}
+					aidash_domain::nonempty(&file.id, "Playbook id")?;
+					let entry = serde_json::from_value(serde_json::json!({
+						"id":file.id, "version":file.version, "kind":aidash_domain::playbook::KIND,
+						"name":file.name, "description":file.description, "config":file.config,
+					}))?;
+					let mut scope = TenantRegistration {
+						access,
+						store: &f.store,
+						carry_results: Vec::new(),
+					};
+					let saved = aidash_application::registry::register(
+						&mut scope,
+						&f.registry.validation(),
+						entry,
+						None,
+						true,
+						f.config.deployment.as_str(),
+					)
+					.await?;
+					Ok(
+						crate::apps::registry::serializers::contracts::RegistryCreateResult::new(
+							saved,
+							scope.carry_results,
+						),
+					)
+				})
+				.await
+			},
+		))
+		.await
 	}
 
 	/// What the MCP server at `request.endpoint` says about one tool, read for
@@ -369,17 +500,23 @@ impl RegistryManagement {
 		let Actor::Subject(identity) = actor else {
 			return Err(Error::Forbidden);
 		};
-		let mut access = Access::begin(&f.store, &identity).await?;
-		let resource = access.resource(
-			"registry",
-			format!(
-				"tool/{}",
-				aidash_domain::identity::tenant_administration::COLLECTION
-			),
-			serde_json::json!({"kind": "tool"}),
-		);
-		let result = access.require(&resource, "registry.create").await;
-		access.finish(result).await?;
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				Access::scoped(outside, &f.store, &identity, async |access| {
+					let resource = access.resource(
+						"registry",
+						format!(
+							"tool/{}",
+							aidash_domain::identity::tenant_administration::COLLECTION
+						),
+						serde_json::json!({"kind": "tool"}),
+					);
+					access.require(&resource, "registry.create").await
+				})
+				.await
+			},
+		))
+		.await?;
 		let read_only_hint = aidash_integrations::tools::mcp_read_only_hint(
 			&f.store.provider_clients,
 			&f.store.keyless,
@@ -393,7 +530,8 @@ impl RegistryManagement {
 			error @ (aidash_application::Error::Upstream(_)
 			| aidash_application::Error::Internal(_)
 			| aidash_application::Error::Unavailable(_)
-			| aidash_application::Error::Forbidden) => {
+			| aidash_application::Error::Forbidden
+			| aidash_application::Error::ForbiddenBecause(_)) => {
 				tracing::debug!(%error, "MCP tool hint unavailable");
 				Error::Invalid("the MCP server could not be read".into())
 			}
@@ -413,17 +551,23 @@ impl RegistryManagement {
 		let Actor::Subject(identity) = actor else {
 			return Err(Error::Forbidden);
 		};
-		let mut access = Access::begin(&f.store, &identity).await?;
-		let resource = access.resource(
-			"registry",
-			format!(
-				"skill/{}",
-				aidash_domain::identity::tenant_administration::COLLECTION
-			),
-			serde_json::json!({"kind": "skill"}),
-		);
-		let result = access.require(&resource, "registry.create").await;
-		access.finish(result).await?;
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				Access::scoped(outside, &f.store, &identity, async |access| {
+					let resource = access.resource(
+						"registry",
+						format!(
+							"skill/{}",
+							aidash_domain::identity::tenant_administration::COLLECTION
+						),
+						serde_json::json!({"kind": "skill"}),
+					);
+					access.require(&resource, "registry.create").await
+				})
+				.await
+			},
+		))
+		.await?;
 		crate::skill_import::import(request).await
 	}
 
@@ -462,101 +606,109 @@ impl RegistryManagement {
 		let Actor::Subject(identity) = actor else {
 			return Err(Error::Forbidden);
 		};
-		let tenant = aidash_domain::tenancy::TenantName::new(&identity.tenant)?;
-		let mut access = Access::begin(&f.store, &identity).await?;
-		let result = async {
-			// Readiness is a management view of an Agent version, so it needs
-			// `registry.read` but not a Catalog Approval, which admits Runs. The
-			// collection decision runs before lookup, so a missing Agent is 404
-			// only for a caller that may read the Registry at all.
-			let collection = access.resource(
-				"registry",
-				format!(
-					"agent/{}",
-					aidash_domain::identity::tenant_administration::COLLECTION
-				),
-				serde_json::json!({"kind": "agent"}),
-			);
-			if !access.decide(&collection, "registry.read").await? {
-				return Err(Error::Forbidden);
-			}
-			let agent = f.registry.get(&tenant, &id, &version).await?;
-			if agent.kind != "agent" {
-				return Err(Error::NotFound("Agent".into()));
-			}
-			let resource = catalog::resource(&access, &agent);
-			if !access.decide(&resource, "registry.read").await? {
-				return Err(Error::Forbidden);
-			}
-			let node = access.node_id.clone();
-			let snapshot = crate::apps::registry::repositories::bindings::snapshot(
-				&mut access.tx,
-				&node,
-				&agent,
-				false,
-				f.store.provider_credentials.is_some(),
-			)
-			.await?;
-			let mut targets = Vec::new();
-			for resolved in snapshot.definitions {
-				let kind = match resolved.definition.kind.as_str() {
-					"tool" => Kind::Tool,
-					_ => continue,
-				};
-				let resource = catalog::resource(&access, &resolved.definition);
-				if !access.decide(&resource, "registry.read").await? {
-					return Err(Error::Forbidden);
-				}
-				// A bound tool that names no shared Tenant Secret
-				// (none, or a personal-only one) has no readiness fact.
-				let Some((tenant_secret_name, endpoint)) =
-					aidash_domain::tenant_secrets::definition_shared_target(&resolved.definition)
-				else {
-					continue;
-				};
-				targets.push(Target {
-					item: format!("{}@{}", resolved.definition.id, resolved.definition.version),
-					kind,
-					tenant_secret_name: Some(tenant_secret_name),
-					endpoint: Some(endpoint),
-				});
-			}
-			// The remote servers of the Agent's own Agent Plugins whose secret may be the shared
-			// Tenant Secret; a personal-only one is checked against each person's row at dispatch.
-			if let Ok(bindings) = serde_json::from_value::<
-				aidash_domain::registry::bindings::AgentBindings,
-			>(agent.config.clone())
-			{
-				for plugin in &bindings.agent_plugins {
-					let Some(servers) = bindings.agent_plugin_settings.get(&plugin.name) else {
-						continue;
-					};
-					for (server, settings) in servers {
-						let (
-							Some(secret),
-							Some(aidash_domain::agent_plugin::McpServer::Remote(remote)),
-						) = (&settings.secret, plugin.servers.get(server))
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				Access::scoped(outside, &f.store, &identity, async |access| {
+					// Readiness is a management view of an Agent version, so it needs
+					// `registry.read` but not a Catalog Approval, which admits Runs. The
+					// collection decision runs before lookup, so a missing Agent is 404
+					// only for a caller that may read the Registry at all.
+					let collection = access.resource(
+						"registry",
+						format!(
+							"agent/{}",
+							aidash_domain::identity::tenant_administration::COLLECTION
+						),
+						serde_json::json!({"kind": "agent"}),
+					);
+					if !access.decide(&collection, "registry.read").await? {
+						return Err(Error::Forbidden);
+					}
+					let agent = SqlScope(&mut access.tx).definition(&id, &version).await?;
+					if agent.kind != "agent" {
+						return Err(Error::NotFound("Agent".into()));
+					}
+					let resource = catalog::resource(access, &agent);
+					if !access.decide(&resource, "registry.read").await? {
+						return Err(Error::Forbidden);
+					}
+					let node = access.node_id.clone();
+					let snapshot = crate::apps::registry::repositories::bindings::snapshot(
+						&mut access.tx,
+						&node,
+						&agent,
+						false,
+						f.store.provider_credentials.is_some(),
+					)
+					.await?;
+					let mut targets = Vec::new();
+					for resolved in snapshot.definitions {
+						let kind = match resolved.definition.kind.as_str() {
+							"tool" => Kind::Tool,
+							_ => continue,
+						};
+						let resource = catalog::resource(access, &resolved.definition);
+						if !access.decide(&resource, "registry.read").await? {
+							return Err(Error::Forbidden);
+						}
+						// A bound tool that names no shared Tenant Secret
+						// (none, or a personal-only one) has no readiness fact.
+						let Some((tenant_secret_name, endpoint)) =
+							aidash_domain::tenant_secrets::definition_shared_target(
+								&resolved.definition,
+							)
 						else {
 							continue;
 						};
-						if secret.owner != aidash_domain::tool::SecretOwner::Any {
-							continue;
-						}
 						targets.push(Target {
-							item: format!("{}/{server}", plugin.name.as_str()),
-							kind: Kind::AgentPluginServer,
-							tenant_secret_name: Some(secret.name.clone()),
-							endpoint: Some(remote.url.as_str().to_owned()),
+							item: format!(
+								"{}@{}",
+								resolved.definition.id, resolved.definition.version
+							),
+							kind,
+							tenant_secret_name: Some(tenant_secret_name),
+							endpoint: Some(endpoint),
 						});
 					}
-				}
-			}
-			targets.sort_by(|left, right| left.item.cmp(&right.item));
-			let can_manage = tenant_secret_readiness::can_manage(&mut access).await?;
-			tenant_secret_readiness::facts(&f.store, &identity.tenant, can_manage, targets).await
-		}
-		.await;
-		access.finish(result).await
+					// The remote servers of the Agent's own Agent Plugins whose secret may be the shared
+					// Tenant Secret; a personal-only one is checked against each person's row at dispatch.
+					if let Ok(bindings) = serde_json::from_value::<
+						aidash_domain::registry::bindings::AgentBindings,
+					>(agent.config.clone())
+					{
+						for plugin in &bindings.agent_plugins {
+							let Some(servers) = bindings.agent_plugin_settings.get(&plugin.name)
+							else {
+								continue;
+							};
+							for (server, settings) in servers {
+								let (
+									Some(secret),
+									Some(aidash_domain::agent_plugin::McpServer::Remote(remote)),
+								) = (&settings.secret, plugin.servers.get(server))
+								else {
+									continue;
+								};
+								if secret.owner != aidash_domain::tool::SecretOwner::Any {
+									continue;
+								}
+								targets.push(Target {
+									item: format!("{}/{server}", plugin.name.as_str()),
+									kind: Kind::AgentPluginServer,
+									tenant_secret_name: Some(secret.name.clone()),
+									endpoint: Some(remote.url.as_str().to_owned()),
+								});
+							}
+						}
+					}
+					targets.sort_by(|left, right| left.item.cmp(&right.item));
+					let can_manage = tenant_secret_readiness::can_manage(access).await?;
+					tenant_secret_readiness::facts(&f.store, access, can_manage, targets).await
+				})
+				.await
+			},
+		))
+		.await
 	}
 }
 

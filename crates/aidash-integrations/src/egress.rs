@@ -1058,6 +1058,18 @@ fn upstream_clients(
 	Ok((client, public))
 }
 
+/// The client for the App API. It has no read timeout: the App API answers a
+/// call to a Script tool or an Agent when that work ends, up to ten minutes
+/// later. The command's own deadline bounds each request instead.
+fn app_api_client() -> crate::Result<reqwest::Client> {
+	reqwest::Client::builder()
+		.redirect(reqwest::redirect::Policy::none())
+		.no_proxy()
+		.connect_timeout(IDLE)
+		.build()
+		.map_err(crate::http_error)
+}
+
 /// Loopback stand-ins for the hosts a test gateway reaches.
 #[cfg(feature = "test-support")]
 #[derive(Clone, Debug, Default)]
@@ -1142,6 +1154,7 @@ async fn serve_with_manager(
 	public: reqwest::Client,
 	tunnels: proxy::TunnelManager,
 ) -> crate::Result<()> {
+	let app_api = app_api_client()?;
 	let mut connections = tokio::task::JoinSet::new();
 	let tunnels = Arc::new(tunnels);
 	let memory_limit = resources::memory_limit(settings.memory_limit_bytes);
@@ -1177,6 +1190,7 @@ async fn serve_with_manager(
 			tunnels.flush_tallies(&*scopes).await;
 			return Ok(());
 		}
+		// allow-same-task-mux: pure egress HTTP gateway accept loop racing shutdown watch, sampling/tally intervals, and JoinSet connection completions; no DB tx, provider, or Runner work
 		tokio::select! {
 			_ = stopping.changed() => {},
 			_ = sampling.tick() => resources::sample(&tunnels, memory_limit),
@@ -1189,7 +1203,7 @@ async fn serve_with_manager(
 			Some(_) = connections.join_next(), if !connections.is_empty() => {},
 			accepted = listener.accept() => {
 				let Some((socket, _)) = failures.settle(accepted, &mut stopping).await else { continue; };
-				let client = client.clone(); let public = public.clone(); let scopes = scopes.clone(); let tunnels = tunnels.clone(); let settings = settings.clone();
+				let client = client.clone(); let public = public.clone(); let app_api = app_api.clone(); let scopes = scopes.clone(); let tunnels = tunnels.clone(); let settings = settings.clone();
 				connections.spawn(async move {
 					let connection_lease = Arc::new(std::sync::Mutex::new(None));
 					let unread = UnreadBody::default();
@@ -1197,7 +1211,7 @@ async fn serve_with_manager(
 					let lingering_tunnel = connection_lease.clone();
 					let service = service_fn(move |request| {
 						noting.note(&request);
-						let client=client.clone(); let public=public.clone(); let scopes=scopes.clone(); let settings=settings.clone(); let tunnels=tunnels.clone(); let connection_lease=connection_lease.clone();
+						let client=client.clone(); let public=public.clone(); let app_api=app_api.clone(); let scopes=scopes.clone(); let settings=settings.clone(); let tunnels=tunnels.clone(); let connection_lease=connection_lease.clone();
 						async move {
 							let response = if request.method() == hyper::Method::CONNECT || request.uri().scheme().is_some() {
 								let connect = request.method() == hyper::Method::CONNECT;
@@ -1206,7 +1220,7 @@ async fn serve_with_manager(
 								let mut response = if is_services_host(&request) {
 									if connect { refuse(StatusCode::BAD_REQUEST, "external_service_requires_http") } else { forward_service(request, client, public, scopes, tunnels, settings, connection_lease).await }
 								} else if is_api_host(&request) {
-									if connect { refuse(StatusCode::BAD_REQUEST, "app_api_requires_http") } else { forward_app_api(request, client, scopes, settings).await }
+									if connect { refuse(StatusCode::BAD_REQUEST, "app_api_requires_http") } else { forward_app_api(request, app_api, scopes, settings).await }
 								} else { proxy::forward(request, scopes, tunnels, &settings, connection_lease, proxy::public_addresses).await };
 								if !connect || response.status() != StatusCode::OK { response.headers_mut().insert(hyper::header::CONNECTION, hyper::header::HeaderValue::from_static("close")); }
 								response
@@ -1271,6 +1285,27 @@ fn forwarded_header(name: &str, connection: &[String]) -> bool {
 			| "referer"
 	) && !name.starts_with("x-forwarded-")
 		&& !connection.iter().any(|v| v == name)
+}
+
+/// What a script may say in the header of an App API request. The App API is
+/// Aidash's own server, which may trust the gateway's address as a proxy: a
+/// header that names a client address, a host or a person must not reach it.
+fn app_api_header(name: &str, connection: &[String]) -> bool {
+	matches!(
+		name,
+		"accept"
+			| "accept-encoding"
+			| "accept-language"
+			| "content-encoding"
+			| "content-length"
+			| "content-type"
+			| "idempotency-key"
+			| "if-match"
+			| "if-modified-since"
+			| "if-none-match"
+			| "if-range"
+			| "range" | "user-agent"
+	) && !connection.iter().any(|v| v == name)
 }
 
 /// A proxied request whose target is the reserved External service host.
@@ -1368,6 +1403,7 @@ async fn forward_app_api(
 			Err(aidash_application::Error::Unauthorized) => return proxy::auth_required(),
 			Err(
 				aidash_application::Error::Forbidden
+				| aidash_application::Error::ForbiddenBecause(_)
 				| aidash_application::Error::AuthorityRefused(_),
 			) => {
 				return refuse(StatusCode::FORBIDDEN, "app_api_script_only");
@@ -1420,8 +1456,7 @@ async fn forward_app_api(
 		.collect::<Vec<_>>();
 	let mut upstream = client.request(method.clone(), upstream_url);
 	for (name, value) in request.headers() {
-		let lower = name.as_str();
-		if forwarded_header(lower, &connection) && lower != "proxy-connection" {
+		if app_api_header(name.as_str(), &connection) {
 			upstream = upstream.header(name, value);
 		}
 	}
@@ -1431,6 +1466,13 @@ async fn forward_app_api(
 		method: method.to_string(),
 	};
 	let deadline = tokio::time::Instant::now() + remaining;
+	// A command that ended, or a Run that lost its authority, stops its open
+	// requests as well as its next ones.
+	let (monitor, mut active_rx) = spawn_monitor(move || {
+		let (scopes, token) = (scopes.clone(), token.clone());
+		async move { scopes.app_api_active(&token).await }
+	});
+	let monitor_guard = AbortOnDrop(monitor);
 	let mut incoming = request.into_body().into_data_stream();
 	let upload = async_stream::try_stream! {
 		loop {
@@ -1443,12 +1485,13 @@ async fn forward_app_api(
 		}
 	}
 	.map_err(|error: BoxError| error);
-	let response = match tokio::time::timeout_at(
-		deadline,
-		upstream.body(reqwest::Body::wrap_stream(upload)).send(),
-	)
-	.await
-	{
+	let response = match tokio::select! {
+		refusal = stopped(&mut active_rx) => return refusal.response(),
+		response = tokio::time::timeout_at(
+			deadline,
+			upstream.body(reqwest::Body::wrap_stream(upload)).send(),
+		) => response,
+	} {
 		Ok(Ok(response)) => response,
 		Ok(Err(error)) => {
 			upstream_failed(&label, &upstream_cause(error));
@@ -1484,8 +1527,19 @@ async fn forward_app_api(
 	}
 	let mut downstream = response.bytes_stream();
 	let output = async_stream::try_stream! {
+		let _monitor = monitor_guard;
 		loop {
-			let next = tokio::time::timeout_at(deadline, tokio::time::timeout(IDLE, downstream.next())).await;
+			let checked = tokio::select! {
+				refusal = stopped(&mut active_rx) => Err(refusal),
+				next = tokio::time::timeout_at(deadline, tokio::time::timeout(IDLE, downstream.next())) => Ok(next),
+			};
+			let next = match checked {
+				Ok(next) => next,
+				Err(refusal) => {
+					Err(io_error(refusal.code))?;
+					unreachable!()
+				}
+			};
 			let next = match next {
 				Ok(Ok(next)) => next,
 				_ => {
@@ -1592,7 +1646,9 @@ async fn forward_service(
 	let scope = match manager.resolve(&*scopes, token).await {
 		Ok(scope) => scope,
 		Err(aidash_application::Error::Unauthorized) => return proxy::auth_required(),
-		Err(aidash_application::Error::Forbidden) => {
+		Err(
+			aidash_application::Error::Forbidden | aidash_application::Error::ForbiddenBecause(_),
+		) => {
 			return refuse(StatusCode::FORBIDDEN, "egress_forbidden");
 		}
 		Err(_) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "egress_unavailable"),
@@ -1632,7 +1688,9 @@ async fn forward_service(
 		}
 		Ok(ExternalAdmission::Refused(refusal)) => return service_refused(&refusal),
 		Err(aidash_application::Error::Unauthorized) => return proxy::auth_required(),
-		Err(aidash_application::Error::Forbidden) => {
+		Err(
+			aidash_application::Error::Forbidden | aidash_application::Error::ForbiddenBecause(_),
+		) => {
 			return refuse(StatusCode::FORBIDDEN, "egress_forbidden");
 		}
 		Err(aidash_application::Error::Refused(message))
@@ -1849,6 +1907,7 @@ async fn forward_service(
 		}
 	};
 	let body = body.map_err(|error: BoxError| error);
+	// allow-same-task-mux: pure egress proxy upload send racing cancellation watch; no DB tx, provider, or Runner work
 	let response = match tokio::select! {
 		refusal = stopped(&mut active_rx) => {
 			completion.status = refusal.status.as_u16();
@@ -2013,6 +2072,7 @@ async fn forward_service(
 	let mut bridge_active = active_rx.clone();
 	let output = async_stream::try_stream! {
 		loop {
+			// allow-same-task-mux: pure egress proxy downstream read racing cancellation watch; no DB tx, provider, or Runner work
 			let checked = tokio::select! {
 				refusal = stopped(&mut active_rx) => Err(refusal),
 				next = tokio::time::timeout_at(deadline,tokio::time::timeout(IDLE,downstream.next())) => Ok(next),
@@ -2043,6 +2103,7 @@ async fn forward_service(
 			};
 			debits.count(Direction::Received, bytes.len());
 			yield Frame::data(bytes);
+			// allow-same-task-mux: pure egress proxy byte-debit flush racing cancellation watch; no DB tx, provider, or Runner work
 			let debit = tokio::select! {
 				refusal = stopped(&mut active_rx) => Err((refusal, true)),
 				result = debits.flush_due(Direction::Received, deadline) => result.map_err(|refusal| (refusal, false)),
@@ -2061,11 +2122,13 @@ async fn forward_service(
 		let interrupted = {
 			let mut output = Box::pin(output);
 			let stop = loop {
+				// allow-same-task-mux: pure egress proxy frame forward racing cancellation watch; no DB tx, provider, or Runner work
 				let frame = tokio::select! {
 					refusal = stopped(&mut bridge_active) => break Some(refusal),
 					frame = output.next() => frame,
 				};
 				let Some(frame) = frame else { break None };
+				// allow-same-task-mux: pure egress proxy frame send racing cancellation watch; no DB tx, provider, or Runner work
 				tokio::select! {
 					refusal = stopped(&mut bridge_active) => break Some(refusal),
 					result = sender.send(frame) => if result.is_err() { break None },
@@ -2110,14 +2173,17 @@ pub fn external_agent_target(rest: &str, query: Option<&str>) -> Result<Url, Box
 	Ok(url)
 }
 
-fn spawn_gateway_monitor(
-	scopes: Arc<dyn EgressScopes>,
-	operation_id: uuid::Uuid,
-	tenant: String,
+/// Asks `check` every few seconds while a stream is open and reports the first
+/// refusal, or an authority that stays unreachable.
+fn spawn_monitor<F>(
+	check: impl Fn() -> F + Send + Sync + 'static,
 ) -> (
 	tokio::task::JoinHandle<()>,
 	watch::Receiver<Option<Refusal>>,
-) {
+)
+where
+	F: Future<Output = aidash_application::Result<()>> + Send + 'static,
+{
 	let (active_tx, active_rx) = watch::channel(None);
 	let monitor = tokio::spawn(async move {
 		let mut interval = tokio::time::interval(Duration::from_secs(4));
@@ -2126,12 +2192,7 @@ fn spawn_gateway_monitor(
 		let mut failures = 0;
 		loop {
 			interval.tick().await;
-			match tokio::time::timeout(
-				Duration::from_secs(1),
-				scopes.external_agent_gateway_active(operation_id, &tenant),
-			)
-			.await
-			{
+			match tokio::time::timeout(Duration::from_secs(1), check()).await {
 				Ok(Ok(())) => failures = 0,
 				Ok(Err(error)) if Refusal::of(&error) != Refusal::UNAVAILABLE => {
 					let _ = active_tx.send(Some(Refusal::of(&error)));
@@ -2202,7 +2263,9 @@ async fn forward_external_agent_gateway(
 		Err(aidash_application::Error::Unauthorized) => {
 			return refuse(StatusCode::UNAUTHORIZED, "gateway_token_invalid");
 		}
-		Err(aidash_application::Error::Forbidden) => {
+		Err(
+			aidash_application::Error::Forbidden | aidash_application::Error::ForbiddenBecause(_),
+		) => {
 			return refuse(StatusCode::FORBIDDEN, "gateway_forbidden");
 		}
 		Err(aidash_application::Error::Invalid(message)) if message == "secret_unavailable" => {
@@ -2320,7 +2383,15 @@ async fn forward_external_agent_gateway(
 		service: "external_agent_gateway".to_owned(),
 		method: request.method().to_string(),
 	};
-	let (monitor, mut active_rx) = spawn_gateway_monitor(scopes, operation_id, admission.tenant);
+	let tenant = admission.tenant;
+	let (monitor, mut active_rx) = spawn_monitor(move || {
+		let (scopes, tenant) = (scopes.clone(), tenant.clone());
+		async move {
+			scopes
+				.external_agent_gateway_active(operation_id, &tenant)
+				.await
+		}
+	});
 	let monitor_guard = AbortOnDrop(monitor);
 	let head = request.method() == hyper::Method::HEAD;
 	let mut incoming = request.into_body().into_data_stream();
@@ -2335,6 +2406,7 @@ async fn forward_external_agent_gateway(
 		}
 	}
 	.map_err(|error: BoxError| error);
+	// allow-same-task-mux: pure egress external-agent gateway upload send racing cancellation watch; no DB tx, provider, or Runner work
 	let response = match tokio::select! {
 		refusal = stopped(&mut active_rx) => return refusal.response(),
 		response = tokio::time::timeout_at(
@@ -2398,6 +2470,7 @@ async fn forward_external_agent_gateway(
 	let output = async_stream::try_stream! {
 		let _monitor = monitor_guard;
 		loop {
+			// allow-same-task-mux: pure egress external-agent gateway downstream read racing cancellation watch; no DB tx, provider, or Runner work
 			let checked = tokio::select! {
 				refusal = stopped(&mut active_rx) => Err(refusal),
 				next = tokio::time::timeout_at(deadline, tokio::time::timeout(IDLE, downstream.next())) => Ok(next),
@@ -2467,16 +2540,17 @@ pub async fn web_request_slot(
 		});
 	let (_, manager) = &*MANAGER;
 	let memory_limit = resources::memory_limit(memory_limit);
-	let mut samples = tokio::time::interval(resources::SAMPLE_INTERVAL);
 	let acquire = manager.acquire_watched_for(scope, || None);
 	tokio::pin!(acquire);
 	resources::sample(manager, memory_limit);
 	loop {
-		tokio::select! {
-			result = &mut acquire => return result
-				.map(|(permit, _)| permit)
-				.map_err(|(_, reason)| aidash_application::Error::Refused(reason.into())),
-			_ = samples.tick() => resources::sample(manager, memory_limit),
+		match tokio::time::timeout(resources::SAMPLE_INTERVAL, &mut acquire).await {
+			Ok(result) => {
+				return result
+					.map(|(permit, _)| permit)
+					.map_err(|(_, reason)| aidash_application::Error::Refused(reason.into()));
+			}
+			Err(_) => resources::sample(manager, memory_limit),
 		}
 	}
 }

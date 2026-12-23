@@ -18,7 +18,7 @@ import { useI18n } from "./ui";
 export interface ScriptToolDependencyItem {
   ecosystem: string;
   lock_digest: string;
-  bundle_blob_ref: string;
+  digest: string;
   created_at: string;
 }
 
@@ -41,6 +41,7 @@ export interface ScriptToolTestReceiptItem {
   passed: boolean;
   output_digest: string | null;
   error: string | null;
+  image_digest: string;
   ran_at: string;
 }
 
@@ -55,7 +56,8 @@ export interface ScriptToolInvocationItem {
   id: string;
   node: string;
   caller_kind: string;
-  image_digest: string;
+  image_digest: string | null;
+  output: unknown;
   idempotency_key: string | null;
   replay: "read_only" | "idempotent" | "unsafe";
   status: "running" | "succeeded" | "failed" | "cancelled" | "uncertain";
@@ -85,7 +87,8 @@ export interface TryScriptToolResponse {
   task_id: string | null;
   thread_id: string | null;
   replay: "read_only" | "idempotent" | "unsafe";
-  image_digest: string;
+  image_digest: string | null;
+  output: unknown;
   error: string | null;
   logs: unknown[];
 }
@@ -476,9 +479,16 @@ export function ScriptToolPanel({
                 invocation: {runResult.invocation_id}
               </span>
             </div>
-            <div className="font-mono text-muted-foreground">
-              image: {runResult.image_digest}
-            </div>
+            {runResult.image_digest && (
+              <div className="font-mono text-muted-foreground">
+                image: {runResult.image_digest}
+              </div>
+            )}
+            {runResult.output !== null && runResult.output !== undefined && (
+              <pre className="max-h-40 overflow-auto rounded bg-surface p-2 font-mono text-[11px]">
+                {JSON.stringify(runResult.output, null, 2)}
+              </pre>
+            )}
             {runResult.task_id && (
               <div className="font-mono text-muted-foreground">
                 task: {runResult.task_id}
@@ -528,7 +538,7 @@ export function ScriptToolPanel({
                     <TableCell className="text-xs">{inv.caller_kind}</TableCell>
                     <TableCell className="text-xs">{inv.node}</TableCell>
                     <TableCell className="font-mono text-xs text-muted-foreground">
-                      {inv.image_digest}
+                      {inv.image_digest ?? "—"}
                     </TableCell>
                     <TableCell className="font-mono text-xs text-muted-foreground">
                       {inv.idempotency_key ?? "—"}

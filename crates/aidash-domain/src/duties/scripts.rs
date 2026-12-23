@@ -8,6 +8,9 @@
 //! for any Run, but the harness makes the Run's tool calls itself (see
 //! [`plan`]) through the bound `shell` or `code_interpreter` tool, which the
 //! Catalog must approve for the Duty's Node.
+//!
+//! A Duty may instead name an exact Script tool version for either part
+//! (#1657 d3), which the Catalog must approve for the Duty's Node.
 use super::{MAX_INTERVAL_SECONDS, NoTrigger, TITLE_MAX};
 pub use crate::tool::script::ScriptLanguage;
 use crate::{Error, Result};
@@ -47,6 +50,10 @@ const CHUNK: usize = 32 * 1024;
 /// Commands are merged into one call while they fit this, below the Runner's
 /// 64 KiB command limit.
 const MERGE_LIMIT: usize = 60 * 1024;
+/// The variables the TypeScript SDK reads (`runner/sdk/ts/aidash/client.ts`)
+/// and the proxy settings Deno reads. `runner/script_exec.py` allows the same.
+const DENO_ENV: &str =
+	"HTTP_PROXY,NO_PROXY,AIDASH_API_URL,AIDASH_APP_TOKEN,AIDASH_NODE,AIDASH_SDK_MOCK_MODELS";
 /// The stderr a failed script shows, in bytes.
 const STDERR_TAIL: usize = 2_000;
 
@@ -125,47 +132,6 @@ impl Language {
 	}
 }
 
-/// Optional exact-version Script tool pins for a Duty's Router, Watcher, and
-/// inline Script tool allowlist (#1657 d3, d4, d10).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ScriptToolBindings {
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub router_tool: Option<String>,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub watcher_tool: Option<String>,
-	#[serde(default, skip_serializing_if = "Vec::is_empty")]
-	pub allowed_script_tools: Vec<String>,
-}
-
-impl ScriptToolBindings {
-	pub fn is_empty(&self) -> bool {
-		self.router_tool.is_none()
-			&& self.watcher_tool.is_none()
-			&& self.allowed_script_tools.is_empty()
-	}
-
-	pub fn validate(&self) -> Result<()> {
-		if let Some(router_tool) = &self.router_tool {
-			validate_script_tool_ref(router_tool)?;
-		}
-		if let Some(watcher_tool) = &self.watcher_tool {
-			validate_script_tool_ref(watcher_tool)?;
-		}
-		validate_allowed_script_tools(&self.allowed_script_tools)?;
-		Ok(())
-	}
-
-	/// Whether an inline Router or Watcher may call `reference`.
-	pub fn permits_inline_call(&self, reference: &str) -> bool {
-		validate_script_tool_ref(reference).is_ok()
-			&& self
-				.allowed_script_tools
-				.iter()
-				.any(|allowed| allowed == reference)
-	}
-}
-
 /// Validate an exact-version Script tool pin such as `normalize-invoice@1.2.0`
 /// or `reports.summary@1.0.0` (#1657 d4, d10).
 pub fn validate_script_tool_ref(raw: &str) -> Result<(&str, &str)> {
@@ -193,6 +159,15 @@ pub fn validate_script_tool_ref(raw: &str) -> Result<(&str, &str)> {
 	Ok((id, version))
 }
 
+/// The Registry version an exact pin names.
+pub fn script_tool(raw: &str) -> Result<crate::registry::EntityRef> {
+	let (id, version) = validate_script_tool_ref(raw)?;
+	Ok(crate::registry::EntityRef {
+		id: id.to_owned(),
+		version: version.to_owned(),
+	})
+}
+
 /// Validate a Duty's `allowed_script_tools` list: exact version pins, no duplicates.
 pub fn validate_allowed_script_tools(refs: &[String]) -> Result<()> {
 	let mut seen = BTreeSet::new();
@@ -205,6 +180,15 @@ pub fn validate_allowed_script_tools(refs: &[String]) -> Result<()> {
 		}
 	}
 	Ok(())
+}
+
+/// What a Duty runs as its Router or its Watcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Program<'a> {
+	/// Code kept in the Duty itself.
+	Inline(&'a Script),
+	/// An exact Script tool version, `<id>@<semver>`.
+	Tool(&'a str),
 }
 
 /// A Router's or Watcher's code.
@@ -231,11 +215,13 @@ impl Script {
 }
 
 /// A script that polls an outside service on its own interval, independent of
-/// the Duty's time trigger. Its stdout is a JSON array of events.
+/// the Duty's time trigger. Its output is a JSON array of events.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Watcher {
-	pub script: Script,
+	/// Its code. None when the Duty's `watcher_tool` names a Script tool.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub script: Option<Script>,
 	/// Seconds between two runs: one minute to one year.
 	pub every_seconds: i64,
 	/// What the Duty does with Watcher events that arrive while a Run of the
@@ -246,7 +232,9 @@ pub struct Watcher {
 
 impl Watcher {
 	pub fn validate(&self) -> Result<()> {
-		self.script.validate()?;
+		if let Some(script) = &self.script {
+			script.validate()?;
+		}
 		if !(MIN_WATCHER_SECONDS..=MAX_INTERVAL_SECONDS).contains(&self.every_seconds) {
 			return Err(Error::Invalid(format!(
 				"a Watcher runs every {MIN_WATCHER_SECONDS} seconds to one year"
@@ -277,6 +265,15 @@ pub enum WatcherChoice {
 	Remove(NoTrigger),
 }
 
+/// The exact Script tool version to run as a Router or Watcher, such as
+/// `normalize-invoice@1.2.0`, or `{"kind": "none"}` to remove it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ToolChoice {
+	Set(String),
+	Remove(NoTrigger),
+}
+
 /// Which script of a Duty.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -303,15 +300,18 @@ impl Role {
 }
 
 /// One saved version of a Duty's script: who saved it and when (#1011).
-/// Only shown, never read back: its flattened [`Script`] refuses unknown
-/// fields, which `flatten` cannot deserialize.
+/// Holds the code, or the Script tool version it named. Only shown, never read
+/// back: its flattened [`Script`] refuses unknown fields, which `flatten`
+/// cannot deserialize.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct Version {
 	pub id: Uuid,
 	pub duty_id: Uuid,
 	pub role: Role,
 	#[serde(flatten)]
-	pub script: Script,
+	pub script: Option<Script>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub tool: Option<String>,
 	/// The Watcher's interval when this version was saved.
 	pub every_seconds: Option<i64>,
 	pub author: String,
@@ -334,6 +334,8 @@ pub enum TaskScript {
 	Model,
 	/// A Task a Duty started to run this script.
 	Script(Invocation),
+	/// A Task made to run one Script tool call: the ID of its invocation (#1657).
+	Tool(Uuid),
 	/// A Task a Duty started to run a script that went with its Duty. Its
 	/// Run fails rather than fall through to a model turn.
 	Gone,
@@ -352,17 +354,13 @@ pub struct OpenTask {
 	pub title: String,
 }
 
-/// What a Router reads on stdin.
-pub fn router_stdin(
-	event: &Value,
-	trigger: (Uuid, &str),
-	open_tasks: &[OpenTask],
-) -> Result<String> {
-	Ok(serde_json::to_string(&serde_json::json!({
+/// What a Router reads: on stdin when inline, as its input when a Script tool.
+pub fn router_input(event: &Value, trigger: (Uuid, &str), open_tasks: &[OpenTask]) -> Value {
+	serde_json::json!({
 		"event": event,
 		"trigger": {"id": trigger.0, "kind": trigger.1},
 		"open_tasks": open_tasks,
-	}))?)
+	})
 }
 
 /// What a Router decided about one event.
@@ -602,15 +600,16 @@ fn run(language: Language, directory: &str) -> String {
 			 rm -rf \"$_aidash_dir\"\n\
 			 exit \"$_aidash_code\""
 		),
-		// Offline Deno execution aligned with runner/script_exec.py (#1657 d5, d6).
+		// Nothing is downloaded, as in runner/script_exec.py (#1657 d5). Like
+		// the other languages, an inline script reaches what the Egress gateway
+		// lets the Run reach: a Watcher polls outside services.
 		Language::TypeScript => format!(
 			"set +e\n\
 			 _aidash_dir='{directory}'\n\
 			 printf '\\036aidash-duty-script-output\\n'\n\
 			 _aidash_map=\"${{AIDASH_DENO_IMPORT_MAP:-/opt/aidash/sdk/ts/import_map.json}}\"\n\
-			 _aidash_flags=\"--no-remote --no-prompt --cached-only --ext=ts\"\n\
+			 _aidash_flags=\"--no-remote --no-prompt --cached-only --ext=ts --allow-net --allow-env={DENO_ENV}\"\n\
 			 if [ -f \"$_aidash_map\" ]; then _aidash_flags=\"$_aidash_flags --import-map=$_aidash_map\"; fi\n\
-			 if [ -n \"${{AIDASH_APP_API_TOKEN:-}}\" ]; then _aidash_flags=\"$_aidash_flags --allow-net=api.aidash.internal --allow-env=AIDASH_APP_API_TOKEN,AIDASH_APP_API_URL,HTTP_PROXY,HTTPS_PROXY,http_proxy,https_proxy\"; fi\n\
 			 deno run $_aidash_flags \"$_aidash_dir/script\" < \"$_aidash_dir/stdin\" 2> \"$_aidash_dir/stderr\"\n\
 			 _aidash_code=$?\n\
 			 if [ \"$_aidash_code\" -ne 0 ]; then printf '\\n\\036aidash-duty-script-error %s\\n' \"$_aidash_code\"; \

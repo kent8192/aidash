@@ -204,7 +204,16 @@ async fn slow_publication_ack_does_not_hold_the_visibility_gate(
 	);
 	let runtime = aidash_server::activation::Runtime::new(f.clone(), settings, false);
 	let (stop, stopping) = tokio::sync::watch::channel(false);
-	let task = tokio::spawn(runtime.run(stopping));
+	let slot = f.store.run_drains.service_slot("activation");
+	let task = tokio::spawn(aidash_server::database::run_owner(
+		aidash_server::database::run_root(async move |outside| {
+			aidash_application::task_group::run_under_drain_slot(outside, &slot, move |child| {
+				Box::pin(runtime.run(child, stopping))
+			})
+			.await
+			.unwrap_or(Ok(()))
+		}),
+	));
 	let reached = tokio::time::timeout(Duration::from_secs(5), held).await;
 	if reached.is_err() {
 		let obligations: Vec<Value> = sqlx::query_scalar(
@@ -220,9 +229,15 @@ async fn slow_publication_ack_does_not_hold_the_visibility_gate(
 	}
 	reached.unwrap().unwrap();
 	// A participant could take the gate's exclusive lock now (ADR 0153).
-	let lock: Result<bool, _> = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(71153001)")
-		.fetch_one(f.store.control_pool.fixture_driver())
-		.await;
+	let mut probe = f.store.control_pool.begin(&TEST_FIXTURE).await.unwrap();
+	let lock: Result<bool, _> = aidash_server::database::lock_order::try_advisory_xact(
+		&mut *probe,
+		aidash_server::database::lock_order::LockResource::AdvisoryVisibility,
+		aidash_server::database::lock_order::LockKey::Int(71_153_001),
+		vec![reinhardt::query::Expr::value(71_153_001_i64).into()],
+	)
+	.await;
+	probe.rollback().await.unwrap();
 	release.notify_one();
 	stop.send_replace(true);
 	task.await.unwrap().unwrap();
@@ -773,20 +788,24 @@ async fn failure_delivery_resumes_after_authority_is_restored_without_replaying_
 			.unwrap()
 			.failure_delivery()
 	);
-	aidash_server::authorization::Authorization {
-		pool: f.store.pool.clone(),
-	}
-	.set_catalog(
-		"acme",
-		&aidash_domain::nodes::NodeName::derived("acme"),
-		&aidash_server::registry::EntityRef {
-			id: "research".into(),
-			version: "1.0.0".into(),
-		},
-		1,
-		false,
-		"deployment_administrator",
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: f.store.pool.clone(),
+		}
+		.set_catalog(
+			outside,
+			"acme",
+			&aidash_domain::nodes::NodeName::derived("acme"),
+			&aidash_server::registry::EntityRef {
+				id: "research".into(),
+				version: "1.0.0".into(),
+			},
+			1,
+			false,
+			"deployment_administrator",
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	let harness = aidash_server::harness::Harness {
@@ -832,20 +851,24 @@ async fn failure_delivery_resumes_after_authority_is_restored_without_replaying_
 			.control,
 		aidash_server::domain::RunControl::Paused
 	);
-	aidash_server::authorization::Authorization {
-		pool: f.store.pool.clone(),
-	}
-	.set_catalog(
-		"acme",
-		&aidash_domain::nodes::NodeName::derived("acme"),
-		&aidash_server::registry::EntityRef {
-			id: "research".into(),
-			version: "1.0.0".into(),
-		},
-		2,
-		true,
-		"deployment_administrator",
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: f.store.pool.clone(),
+		}
+		.set_catalog(
+			outside,
+			"acme",
+			&aidash_domain::nodes::NodeName::derived("acme"),
+			&aidash_server::registry::EntityRef {
+				id: "research".into(),
+				version: "1.0.0".into(),
+			},
+			2,
+			true,
+			"deployment_administrator",
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	let (status, resumed) = common::request(
