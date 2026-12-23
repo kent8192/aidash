@@ -732,10 +732,16 @@ impl Controller {
 			if let Some(held) = &held
 				&& held.metadata.deletion_timestamp.is_none()
 			{
-				if tokio::time::Instant::now() >= deadline {
-					asked?;
-					anyhow::bail!("Kubernetes did not accept the Pod deletion");
+				// Only a request without an answer is worth another try here.
+				if let Err(error) = &asked
+					&& !error.is::<tokio::time::error::Elapsed>()
+				{
+					return asked;
 				}
+				anyhow::ensure!(
+					tokio::time::Instant::now() < deadline,
+					"Kubernetes did not accept the Pod deletion"
+				);
 				asked = self.kube.delete(name, uid, Duration::from_secs(5)).await;
 				tokio::time::sleep(Duration::from_millis(250)).await;
 				continue;

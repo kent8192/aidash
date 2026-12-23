@@ -370,6 +370,7 @@ async fn without_deleted_facts(
 	let mut masked: BTreeSet<Uuid> = suspects.keys().copied().collect();
 	if !masked.is_empty() {
 		use crate::apps::knowledge::models::memory_units::MemoryUnit;
+		use reinhardt::db::orm::Model;
 		let current = MemoryUnit::objects()
 			.filter(MemoryUnit::field_id().is_in(masked.iter().copied().collect::<Vec<_>>()))
 			.all_with_executor(&mut **lease.tx())
