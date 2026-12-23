@@ -1,23 +1,26 @@
 //! Why a file, Scratch Space, command, Python, process, browser or sandbox call was
 //! refused, failed or has an unknown outcome (#2199, ADR 0258).
 //!
-//! A [`PodFault`] says what happened. A [`PodFailure`] adds what became of the call,
-//! which only the place that raised it knows.
+//! A [`PodFault`] ran nothing, so it may be raised as an error. A [`PodEnd`] may have
+//! changed something, so it exists only as a `failed` or `uncertain` receipt.
 //!
-//! [`Display`](std::fmt::Display) is what people and logs read; HTTP clients read its
-//! leading code. An Agent reads [`Explain`] instead.
+//! [`Explain`] is what an Agent reads, and what HTTP answers for a raised fault. The
+//! receipt's `error` keeps the sentence and code that people read before.
 #![deny(clippy::wildcard_enum_match_arm)]
 
 use crate::agent_result::{
-	AgentCode, AgentResult, Explain, Explanation, PART_COMMITTED, Quote, QuoteAuthor, SameCall,
-	Statement, ToolName,
+	AgentCode, AgentResult, AgentStatus, Explain, Explanation, PART_COMMITTED, Quote, QuoteAuthor,
+	Recorded, SameCall, Statement, ToolName,
 };
 use crate::capabilities::errors::{BACKGROUND_LIMIT_PREFIX, COMMAND_TIMED_OUT, CapabilityError};
+use crate::capabilities::operations::AUTHORITY_WITHDRAWN;
 use crate::tool::ReceiptRefusal;
 use crate::{agent_code, statement};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fmt;
+
+const VOLUME_CHANGED: AgentCode = agent_code!("scratch_volume_changed");
 
 /// The kind of failure, as HTTP answers it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,21 +42,7 @@ impl FaultKind {
 	}
 }
 
-/// What became of the call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Effect {
-	/// Nothing ran: `rejected`.
-	NotRun,
-	/// It was attempted and changed nothing: `failed`.
-	Unchanged,
-	/// It did not succeed, and part of it may be kept: `failed`.
-	Partial,
-	/// Whether it took effect is unknown: `uncertain`.
-	Unknown,
-}
-
-/// Why this Deployment or process cannot reach an Execution Pod.
+/// What this Deployment or Run lacks to run a command or a call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeGap {
@@ -229,12 +218,14 @@ impl RunnerAnswer {
 		}
 	}
 
-	fn effect(self) -> Effect {
+	/// Whether the Runner may have changed something before it answered this.
+	pub fn left_effects(self) -> bool {
 		match self {
 			Self::FileHelperFailed
 			| Self::PatchReceiptUnavailable
-			| Self::PatchReceiptIncomplete => Effect::Unknown,
-			Self::ScratchDiskFull | Self::PythonResultInvalid => Effect::Partial,
+			| Self::PatchReceiptIncomplete
+			| Self::ScratchDiskFull
+			| Self::PythonResultInvalid => true,
 			Self::InvalidPath
 			| Self::FileNotFound
 			| Self::InvalidRequest
@@ -244,7 +235,7 @@ impl RunnerAnswer {
 			| Self::CommandRefused
 			| Self::PodProcessLimit
 			| Self::PythonUnavailable
-			| Self::BrowserNotStarted => Effect::NotRun,
+			| Self::BrowserNotStarted => false,
 		}
 	}
 
@@ -324,7 +315,6 @@ pub enum PodFault {
 	SearchedFileNotUtf8,
 	SearchLineLimit,
 	MessageFileIndex,
-	PatchClaimChanged,
 	RunNotActive,
 	ScratchContextChanged {
 		moved: Moved,
@@ -348,11 +338,7 @@ pub enum PodFault {
 	// The Task Pod and the Scratch Space volume.
 	TaskPodPlacementChanged,
 	TaskPodStopped,
-	VolumeChanged {
-		sent_before: bool,
-	},
-	PatchPartlyApplied,
-	PatchReceiptMissing,
+	VolumeChangedBeforePatch,
 	// Commands, Python and processes.
 	Runner {
 		answer: RunnerAnswer,
@@ -374,19 +360,10 @@ pub enum PodFault {
 	InvalidLogLimit {
 		maximum: u64,
 	},
-	CommandTimedOut {
-		limit_seconds: u64,
-	},
-	ExecutionUnverified,
-	PythonRaised,
-	PythonSessionEnded,
-	PodInterrupted,
-	CommandCancelled,
 	TaskCapacityExhausted,
 	ScratchSpaceUnavailable,
 	SpaceBaseStagingStalled,
 	ExecutionPathRemoved,
-	AuthorityWithdrawn,
 	// The Agent Browser.
 	NotABrowserTool {
 		name: String,
@@ -395,11 +372,6 @@ pub enum PodFault {
 	BrowserRequestInvalid {
 		words: String,
 	},
-	BrowserError {
-		code: String,
-		words: String,
-	},
-	BrowserReportedError,
 	// The Workbench sandbox's own answers about capabilities.
 	CapabilityLoadedThisResponse {
 		alias: String,
@@ -435,7 +407,6 @@ struct Row {
 	code: AgentCode,
 	message: Statement,
 	same_call: SameCall,
-	effect: Effect,
 	quote: Option<Quote>,
 }
 
@@ -453,14 +424,8 @@ impl Row {
 			code,
 			message,
 			same_call,
-			effect: Effect::NotRun,
 			quote: None,
 		}
-	}
-
-	fn effect(mut self, effect: Effect) -> Self {
-		self.effect = effect;
-		self
 	}
 
 	fn quoting(mut self, author: QuoteAuthor, words: &str) -> Self {
@@ -601,7 +566,6 @@ impl PodFault {
 					),
 					MaySucceed,
 				)
-				.effect(Effect::Unchanged)
 			}
 			Self::UnsupportedSearchScope => Row::new(
 				Invalid,
@@ -677,8 +641,7 @@ impl PodFault {
 					"The file did not open within the read time limit. A smaller range takes less time."
 				),
 				MaySucceed,
-			)
-			.effect(Effect::Unchanged),
+			),
 			Self::NotUtf8AtOffset => Row::new(
 				Invalid,
 				"REPRESENTATION_UNAVAILABLE_OR_INVALID_UTF8_OFFSET",
@@ -751,7 +714,9 @@ impl PodFault {
 					OversizedResult::Match => {
 						"SEARCH_RESULT_LIMIT: one match exceeds the page budget"
 					}
-					OversizedResult::Path => "SEARCH_RESULT_LIMIT: one path exceeds the page budget",
+					OversizedResult::Path => {
+						"SEARCH_RESULT_LIMIT: one path exceeds the page budget"
+					}
 				};
 				Row::new(
 					Invalid,
@@ -784,16 +749,6 @@ impl PodFault {
 				statement!("The message names no attached file at that position."),
 				FailsAgain,
 			),
-			Self::PatchClaimChanged => Row::new(
-				Conflict,
-				"PATCH_CLAIM_CHANGED",
-				agent_code!("patch_claim_changed"),
-				statement!(
-					"The pending claim of this idempotency_key changed while the patch ran, so its result was not recorded."
-				),
-				Unknown,
-			)
-			.effect(Effect::Unknown),
 			Self::RunNotActive => Row::new(
 				Conflict,
 				"RUN_NOT_ACTIVE",
@@ -905,8 +860,7 @@ impl PodFault {
 					"The bytes to write did not match the declared size, so the file was not created."
 				),
 				Unknown,
-			)
-			.effect(Effect::Unchanged),
+			),
 			Self::CopyWouldDisclose => Row::new(
 				Conflict,
 				"copy_would_disclose",
@@ -932,45 +886,15 @@ impl PodFault {
 				statement!("The Task Pod stopped before the read, so nothing was read."),
 				MaySucceed,
 			),
-			Self::VolumeChanged { sent_before: true } => Row::new(
-				Conflict,
-				"SCRATCH_VOLUME_CHANGED: The Scratch Space volume changed after the patch was sent. The current file content is what the volume holds now.",
-				agent_code!("scratch_volume_changed"),
-				statement!(
-					"The Scratch Space volume changed after the patch was sent. The current file content is what the volume holds now."
-				),
-				Unknown,
-			)
-			.effect(Effect::Unknown),
-			Self::VolumeChanged { sent_before: false } => Row::new(
+			Self::VolumeChangedBeforePatch => Row::new(
 				Conflict,
 				"SCRATCH_VOLUME_CHANGED: The Scratch Space volume changed before the patch reached it, and the patch was not applied. The current file content is what the volume holds now.",
-				agent_code!("scratch_volume_changed"),
+				VOLUME_CHANGED,
 				statement!(
 					"The Scratch Space volume changed before the patch reached it, and the patch was not applied. The current file content is what the volume holds now."
 				),
 				FailsAgain,
 			),
-			Self::PatchPartlyApplied => Row::new(
-				Conflict,
-				"PATCH_OUTCOME_UNCERTAIN: The helper stopped while applying this patch. The files it names may be partly changed.",
-				agent_code!("patch_outcome_uncertain"),
-				statement!(
-					"The helper stopped while applying this patch. The files it names may be partly changed."
-				),
-				FailsAgain,
-			)
-			.effect(Effect::Unknown),
-			Self::PatchReceiptMissing => Row::new(
-				Conflict,
-				"PATCH_OUTCOME_UNCERTAIN: The volume holds no receipt of this patch. Whether it was applied is not known.",
-				agent_code!("patch_outcome_uncertain"),
-				statement!(
-					"The volume holds no receipt of this patch. Whether it was applied is not known."
-				),
-				FailsAgain,
-			)
-			.effect(Effect::Unknown),
 			Self::Runner {
 				answer,
 				code,
@@ -982,7 +906,6 @@ impl PodFault {
 				answer.statement(),
 				answer.same_call(),
 			)
-			.effect(answer.effect())
 			.quoting(QuoteAuthor::Service, words),
 			Self::InvalidBackgroundOptions => Row::new(
 				Invalid,
@@ -1050,62 +973,6 @@ impl PodFault {
 				statement!("limit is between 1 and {maximum}.", maximum = *maximum),
 				FailsAgain,
 			),
-			Self::CommandTimedOut { limit_seconds } => Row::new(
-				Invalid,
-				COMMAND_TIMED_OUT,
-				agent_code!("command_timed_out"),
-				statement!(
-					"The command was stopped at its {seconds} s time limit. What it wrote to the Scratch Space is kept.",
-					seconds = *limit_seconds
-				),
-				FailsAgain,
-			)
-			.effect(Effect::Partial),
-			Self::ExecutionUnverified => Row::new(
-				Conflict,
-				"EXECUTION_UNVERIFIED",
-				agent_code!("execution_unverified"),
-				statement!(
-					"The command's result was not saved, so its effects are unknown. The Scratch Space shows what it changed there."
-				),
-				Unknown,
-			)
-			.effect(Effect::Unknown),
-			Self::PythonRaised => Row::new(
-				Invalid,
-				"PYTHON_ERROR",
-				agent_code!("python_error"),
-				statement!("The cell raised an exception. The traceback is in the quoted output."),
-				Unknown,
-			)
-			.effect(Effect::Partial),
-			Self::PythonSessionEnded => Row::new(
-				Conflict,
-				"PYTHON_SESSION_ENDED",
-				agent_code!("python_session_ended"),
-				statement!(
-					"The Python interpreter ended before the cell finished, and its variables are gone."
-				),
-				Unknown,
-			)
-			.effect(Effect::Partial),
-			Self::PodInterrupted => Row::new(
-				Conflict,
-				"POD_INTERRUPTED",
-				agent_code!("pod_interrupted"),
-				statement!(
-					"The Task Pod was replaced while the command was in flight, so its effects are unknown."
-				),
-				Unknown,
-			)
-			.effect(Effect::Unknown),
-			Self::CommandCancelled => Row::new(
-				Conflict,
-				"CANCELLED",
-				agent_code!("command_cancelled"),
-				statement!("The command was cancelled."),
-				MaySucceed,
-			),
 			Self::TaskCapacityExhausted => Row::new(
 				Conflict,
 				"TASK_CAPACITY_EXHAUSTED",
@@ -1138,14 +1005,6 @@ impl PodFault {
 				statement!("The way this command was run no longer exists in this Deployment."),
 				FailsAgain,
 			),
-			Self::AuthorityWithdrawn => Row::new(
-				Forbidden,
-				crate::capabilities::operations::AUTHORITY_WITHDRAWN,
-				agent_code!("authority_withdrawn"),
-				statement!("The Run's authority for this command was withdrawn."),
-				FailsAgain,
-			)
-			.effect(Effect::Unknown),
 			Self::NotABrowserTool { name } => Row::new(
 				Invalid,
 				format!("{name} is not a browser tool"),
@@ -1170,23 +1029,6 @@ impl PodFault {
 				FailsAgain,
 			)
 			.quoting(QuoteAuthor::Service, words),
-			Self::BrowserError { code, words } => Row::new(
-				Invalid,
-				format!("BROWSER_ERROR: {code}: {words}"),
-				agent_code!("browser_error"),
-				statement!("The browser call did not succeed. The Runner's words are quoted."),
-				Unknown,
-			)
-			.effect(Effect::Partial)
-			.quoting(QuoteAuthor::Service, words),
-			Self::BrowserReportedError => Row::new(
-				Invalid,
-				"browser_tool_error",
-				agent_code!("browser_tool_error"),
-				statement!("The browser reported an error, which is quoted with the page's text."),
-				Unknown,
-			)
-			.effect(Effect::Partial),
 			Self::CapabilityLoadedThisResponse { alias } => Row::new(
 				Invalid,
 				format!(
@@ -1276,47 +1118,308 @@ impl PodFault {
 		self.row().kind
 	}
 
-	/// The fault of an error code that a stored operation or a blocked receipt carries.
+	/// The refusal a receipt or an error names.
+	pub fn refusal(self) -> ReceiptRefusal {
+		ReceiptRefusal::Pod(PodCause::Refused(self))
+	}
+}
+
+/// How a call ended after it may have changed something. No error carries one: a tool
+/// returns [`PodEnd::receipt`], which says `failed` or `uncertain`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PodEnd {
+	VolumeChangedAfterPatch,
+	PatchClaimChanged,
+	PatchPartlyApplied,
+	PatchReceiptMissing,
+	CommandTimedOut {
+		limit_seconds: u64,
+	},
+	ExecutionUnverified,
+	PythonRaised,
+	PythonSessionEnded,
+	PodInterrupted,
+	CommandCancelled,
+	AuthorityWithdrawn,
+	BrowserError {
+		code: String,
+		words: String,
+	},
+	BrowserReportedError,
+	/// The file helper stopped during a patch.
+	PatchHelperFailed {
+		words: String,
+	},
+	/// The Scratch Space filled during a patch.
+	PatchDiskFull {
+		words: String,
+	},
+	/// The call ran, and then its result could not be recorded or disclosed.
+	ResultWithheld {
+		words: String,
+	},
+}
+
+/// What became of a call that may have changed something.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndStatus {
+	Failed,
+	Uncertain,
+}
+
+impl PodEnd {
+	fn row(&self) -> Row {
+		use FaultKind::{Conflict, Forbidden, Invalid};
+		use SameCall::{FailsAgain, MaySucceed, Unknown};
+		match self {
+			Self::VolumeChangedAfterPatch => Row::new(
+				Conflict,
+				"SCRATCH_VOLUME_CHANGED: The Scratch Space volume changed after the patch was sent. The current file content is what the volume holds now.",
+				VOLUME_CHANGED,
+				statement!(
+					"The Scratch Space volume changed after the patch was sent. The current file content is what the volume holds now."
+				),
+				Unknown,
+			),
+			Self::PatchClaimChanged => Row::new(
+				Conflict,
+				"PATCH_CLAIM_CHANGED",
+				agent_code!("patch_claim_changed"),
+				statement!(
+					"The pending claim of this idempotency_key changed while the patch ran, so its result was not recorded."
+				),
+				Unknown,
+			),
+			Self::PatchPartlyApplied => Row::new(
+				Conflict,
+				"PATCH_OUTCOME_UNCERTAIN: The helper stopped while applying this patch. The files it names may be partly changed.",
+				agent_code!("patch_outcome_uncertain"),
+				statement!(
+					"The helper stopped while applying this patch. The files it names may be partly changed."
+				),
+				FailsAgain,
+			),
+			Self::PatchReceiptMissing => Row::new(
+				Conflict,
+				"PATCH_OUTCOME_UNCERTAIN: The volume holds no receipt of this patch. Whether it was applied is not known.",
+				agent_code!("patch_outcome_uncertain"),
+				statement!(
+					"The volume holds no receipt of this patch. Whether it was applied is not known."
+				),
+				FailsAgain,
+			),
+			Self::CommandTimedOut { limit_seconds } => Row::new(
+				Invalid,
+				COMMAND_TIMED_OUT,
+				agent_code!("command_timed_out"),
+				statement!(
+					"The command was stopped at its {seconds} s time limit. What it wrote to the Scratch Space is kept.",
+					seconds = *limit_seconds
+				),
+				FailsAgain,
+			),
+			Self::ExecutionUnverified => Row::new(
+				Conflict,
+				"EXECUTION_UNVERIFIED",
+				agent_code!("execution_unverified"),
+				statement!(
+					"The command's result was not saved, so its effects are unknown. The Scratch Space shows what it changed there."
+				),
+				Unknown,
+			),
+			Self::PythonRaised => Row::new(
+				Invalid,
+				"PYTHON_ERROR",
+				agent_code!("python_error"),
+				statement!("The cell raised an exception. The traceback is in the quoted output."),
+				Unknown,
+			),
+			Self::PythonSessionEnded => Row::new(
+				Conflict,
+				"PYTHON_SESSION_ENDED",
+				agent_code!("python_session_ended"),
+				statement!(
+					"The Python interpreter ended before the cell finished, and its variables are gone."
+				),
+				Unknown,
+			),
+			Self::PodInterrupted => Row::new(
+				Conflict,
+				"POD_INTERRUPTED",
+				agent_code!("pod_interrupted"),
+				statement!(
+					"The Task Pod was replaced while the command was in flight, so its effects are unknown."
+				),
+				Unknown,
+			),
+			Self::CommandCancelled => Row::new(
+				Conflict,
+				"CANCELLED",
+				agent_code!("command_cancelled"),
+				statement!("The command was cancelled."),
+				MaySucceed,
+			),
+			Self::AuthorityWithdrawn => Row::new(
+				Forbidden,
+				AUTHORITY_WITHDRAWN,
+				agent_code!("authority_withdrawn"),
+				statement!("The Run's authority for this command was withdrawn."),
+				FailsAgain,
+			),
+			Self::BrowserError { code, words } => Row::new(
+				Invalid,
+				format!("BROWSER_ERROR: {code}: {words}"),
+				agent_code!("browser_error"),
+				statement!("The browser call did not succeed. The Runner's words are quoted."),
+				Unknown,
+			)
+			.quoting(QuoteAuthor::Service, words),
+			Self::BrowserReportedError => Row::new(
+				Invalid,
+				"browser_tool_error",
+				agent_code!("browser_tool_error"),
+				statement!("The browser reported an error, which is quoted with the page's text."),
+				Unknown,
+			),
+			Self::PatchHelperFailed { words } => Row::new(
+				Conflict,
+				format!("FILE_HELPER_FAILED: {words}"),
+				agent_code!("patch_helper_failed"),
+				statement!(
+					"The file helper stopped while applying this patch. The files it names may be partly changed."
+				),
+				MaySucceed,
+			)
+			.quoting(QuoteAuthor::Service, words),
+			Self::PatchDiskFull { words } => Row::new(
+				Invalid,
+				format!("SCRATCH_DISK_FULL: {words}"),
+				agent_code!("scratch_disk_full"),
+				statement!(
+					"The Scratch Space is full, so the patch did not finish. The files it names may be partly changed."
+				),
+				MaySucceed,
+			)
+			.quoting(QuoteAuthor::Service, words),
+			Self::ResultWithheld { words } => Row::new(
+				Conflict,
+				words.clone(),
+				agent_code!("result_withheld"),
+				statement!(
+					"The call ran, but its result could not be recorded or shown. The reason is quoted."
+				),
+				Unknown,
+			)
+			.quoting(QuoteAuthor::Node, words),
+		}
+	}
+
+	pub fn status(&self) -> EndStatus {
+		match self {
+			Self::CommandTimedOut { .. }
+			| Self::PythonRaised
+			| Self::PythonSessionEnded
+			| Self::CommandCancelled
+			| Self::BrowserError { .. }
+			| Self::BrowserReportedError
+			| Self::PatchDiskFull { .. } => EndStatus::Failed,
+			Self::VolumeChangedAfterPatch
+			| Self::PatchClaimChanged
+			| Self::PatchPartlyApplied
+			| Self::PatchReceiptMissing
+			| Self::ExecutionUnverified
+			| Self::PodInterrupted
+			| Self::AuthorityWithdrawn
+			| Self::PatchHelperFailed { .. }
+			| Self::ResultWithheld { .. } => EndStatus::Uncertain,
+		}
+	}
+
+	/// The receipt a tool call that ended this way returns. Its `error` is what people and
+	/// the HTTP API read.
+	pub fn receipt(&self, operation_id: &str) -> Value {
+		let status = match self.status() {
+			EndStatus::Failed => "failed",
+			EndStatus::Uncertain => "uncertain",
+		};
+		let row = self.row();
+		json!({
+			"operation_id": operation_id,
+			"status": status,
+			"error": CapabilityError::message(row.kind.status(), &row.text),
+			"refusal": ReceiptRefusal::Pod(PodCause::Ended(self.clone())),
+		})
+	}
+}
+
+/// Why a call of this family did not succeed, as a receipt names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PodCause {
+	/// Nothing ran.
+	Refused(PodFault),
+	/// The call may have changed something.
+	Ended(PodEnd),
+}
+
+impl PodCause {
+	/// The cause of an error code that a stored operation or a blocked receipt carries.
 	/// `words` is the message beside the code.
 	fn of_code(code: &str, words: &str, details: Option<&Value>) -> Self {
 		let words = words.to_owned();
 		if let Some(answer) = RunnerAnswer::of_code(code) {
-			return Self::Runner {
+			return Self::Refused(PodFault::Runner {
 				answer,
 				code: code.to_owned(),
 				words,
-			};
+			});
 		}
-		match code {
-			COMMAND_TIMED_OUT => Self::CommandTimedOut {
+		let ended = match code {
+			COMMAND_TIMED_OUT => PodEnd::CommandTimedOut {
 				limit_seconds: details
 					.and_then(|details| details["limit_seconds"].as_u64())
 					.unwrap_or_default(),
 			},
-			"EXECUTION_UNVERIFIED" => Self::ExecutionUnverified,
-			"PYTHON_ERROR" => Self::PythonRaised,
-			"PYTHON_SESSION_ENDED" => Self::PythonSessionEnded,
-			"POD_INTERRUPTED" => Self::PodInterrupted,
-			"CANCELLED" => Self::CommandCancelled,
-			"RUN_NOT_ACTIVE" => Self::RunNotActive,
-			"CAPABILITIES_DISABLED" => Self::CapabilitiesDisabled,
-			"TASK_CAPACITY_EXHAUSTED" => Self::TaskCapacityExhausted,
-			"SCRATCH_SPACE_UNAVAILABLE" => Self::ScratchSpaceUnavailable,
-			"SPACE_BASE_STAGING_STALLED" => Self::SpaceBaseStagingStalled,
-			"EXECUTION_PATH_REMOVED" => Self::ExecutionPathRemoved,
-			crate::capabilities::operations::AUTHORITY_WITHDRAWN => Self::AuthorityWithdrawn,
-			"SCRATCH_ACCESS_DENIED" => Self::ScratchAccessDenied {
-				check: words
-					.strip_prefix("SCRATCH_ACCESS_DENIED: ")
-					.unwrap_or(&words)
-					.to_owned(),
-			},
-			"FORBIDDEN" => Self::AccessRefused { words },
-			"NOT_FOUND" => Self::NotFoundElsewhere { words },
-			"CONFLICT" => Self::ConflictElsewhere { words },
-			"INVALID_INPUT" => Self::InvalidElsewhere { words },
-			_ => Self::Unclassified { words },
+			"EXECUTION_UNVERIFIED" => PodEnd::ExecutionUnverified,
+			"PYTHON_ERROR" => PodEnd::PythonRaised,
+			"PYTHON_SESSION_ENDED" => PodEnd::PythonSessionEnded,
+			"POD_INTERRUPTED" => PodEnd::PodInterrupted,
+			"CANCELLED" => PodEnd::CommandCancelled,
+			AUTHORITY_WITHDRAWN => PodEnd::AuthorityWithdrawn,
+			other => {
+				return Self::Refused(match other {
+					"RUN_NOT_ACTIVE" => PodFault::RunNotActive,
+					"CAPABILITIES_DISABLED" => PodFault::CapabilitiesDisabled,
+					"TASK_CAPACITY_EXHAUSTED" => PodFault::TaskCapacityExhausted,
+					"SCRATCH_SPACE_UNAVAILABLE" => PodFault::ScratchSpaceUnavailable,
+					"SPACE_BASE_STAGING_STALLED" => PodFault::SpaceBaseStagingStalled,
+					"EXECUTION_PATH_REMOVED" => PodFault::ExecutionPathRemoved,
+					"SCRATCH_ACCESS_DENIED" => PodFault::ScratchAccessDenied { check: words },
+					"FORBIDDEN" => PodFault::AccessRefused { words },
+					"NOT_FOUND" => PodFault::NotFoundElsewhere { words },
+					"CONFLICT" => PodFault::ConflictElsewhere { words },
+					"INVALID_INPUT" => PodFault::InvalidElsewhere { words },
+					_ => PodFault::Unclassified { words },
+				});
+			}
+		};
+		Self::Ended(ended)
+	}
+
+	fn row(&self) -> Row {
+		match self {
+			Self::Refused(fault) => fault.row(),
+			Self::Ended(end) => end.row(),
 		}
+	}
+}
+
+fn explanation(row: Row) -> Explanation {
+	let explanation = Explanation::new(row.code, row.message, row.same_call);
+	match row.quote {
+		Some(quote) => explanation.quoting(quote),
+		None => explanation,
 	}
 }
 
@@ -1328,64 +1431,42 @@ impl fmt::Display for PodFault {
 
 impl Explain for PodFault {
 	fn explain(&self) -> Explanation {
-		let row = self.row();
-		let explanation = Explanation::new(row.code, row.message, row.same_call);
-		match row.quote {
-			Some(quote) => explanation.quoting(quote),
-			None => explanation,
-		}
+		explanation(self.row())
 	}
 }
 
-/// A fault and what became of its call.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PodFailure {
-	pub fault: PodFault,
-	pub effect: Effect,
-}
-
-impl From<PodFault> for PodFailure {
-	fn from(fault: PodFault) -> Self {
-		let effect = fault.row().effect;
-		Self { fault, effect }
-	}
-}
-
-impl fmt::Display for PodFailure {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		self.fault.fmt(f)
-	}
-}
-
-impl Explain for PodFailure {
+impl Explain for PodEnd {
 	fn explain(&self) -> Explanation {
-		self.fault.explain()
+		explanation(self.row())
 	}
 }
 
-impl PodFailure {
-	pub fn result(&self) -> AgentResult {
-		match self.effect {
-			Effect::NotRun => AgentResult::rejected(self),
-			Effect::Unchanged => AgentResult::failed(self, false),
-			Effect::Partial => AgentResult::failed(self, true),
-			Effect::Unknown => AgentResult::uncertain(self),
-		}
+impl Explain for PodCause {
+	fn explain(&self) -> Explanation {
+		explanation(self.row())
 	}
+}
 
-	/// The receipt a tool call that ended with this failure returns.
-	pub fn receipt(&self, operation_id: &str) -> Value {
-		let status = match self.effect {
-			Effect::NotRun => "blocked",
-			Effect::Unchanged | Effect::Partial => "failed",
-			Effect::Unknown => "uncertain",
-		};
-		json!({
-			"operation_id": operation_id,
-			"status": status,
-			"error": CapabilityError::message(self.fault.kind().status(), &self.to_string()),
-			"refusal": ReceiptRefusal::Pod(self.clone()),
-		})
+/// Nothing ran, so the harness answers the call as `rejected`.
+impl From<PodFault> for crate::Error {
+	fn from(fault: PodFault) -> Self {
+		Self::ToolRefused(Box::new(fault.refusal()))
+	}
+}
+
+/// Whether a stored `apply_patch` result says the files may differ from what was read before
+/// it (#2188): the patch did not succeed after it was sent, its outcome is unknown, or the
+/// volume that held the files was replaced.
+pub fn files_may_differ(result: &Value) -> bool {
+	let Some(recorded) = Recorded::read(result) else {
+		return false;
+	};
+	if recorded.code() == Some(VOLUME_CHANGED.as_str()) {
+		return true;
+	}
+	match recorded.status() {
+		AgentStatus::Failed | AgentStatus::Uncertain => true,
+		AgentStatus::Done | AgentStatus::Waiting | AgentStatus::Rejected => false,
 	}
 }
 
@@ -1410,9 +1491,17 @@ pub fn covers(name: &str) -> bool {
 	) || crate::browser::is_browser_tool(name)
 }
 
+/// Whether a stored operation or a blocked receipt says that something ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ran {
+	No,
+	Yes,
+	Unknown,
+}
+
 /// The result an Agent reads for a receipt of the tool `name`.
 ///
-/// An operation's stored error names a closed code, which gives its fault. The rest of
+/// An operation's stored error names a closed code, which gives its cause. The rest of
 /// the receipt, such as a command's output, is quoted so that it is not lost.
 pub fn result_of(name: &str, receipt: Value, replay_safe: bool) -> AgentResult {
 	if let Some(result) = ReceiptRefusal::result(&receipt) {
@@ -1429,60 +1518,52 @@ pub fn result_of(name: &str, receipt: Value, replay_safe: bool) -> AgentResult {
 	{
 		return AgentResult::Done { data: receipt };
 	}
-	let fault = if browser_error {
-		PodFault::BrowserReportedError
+	let cause = if browser_error {
+		PodCause::Ended(PodEnd::BrowserReportedError)
 	} else {
 		match error {
-			Some(Value::String(words)) => PodFault::Unclassified {
+			Some(Value::String(words)) => PodCause::Refused(PodFault::Unclassified {
 				words: words.clone(),
-			},
-			Some(error) => PodFault::of_code(
+			}),
+			Some(error) => PodCause::of_code(
 				error["code"].as_str().unwrap_or_default(),
 				error["message"].as_str().unwrap_or_default(),
 				error.get("details"),
 			),
-			None if status == Some("uncertain") => PodFault::ExecutionUnverified,
-			None => PodFault::Unclassified {
+			None if status == Some("uncertain") => PodCause::Ended(PodEnd::ExecutionUnverified),
+			None => PodCause::Refused(PodFault::Unclassified {
 				words: receipt["reason"].as_str().unwrap_or_default().to_owned(),
-			},
+			}),
 		}
 	};
 	// A receipt that does not say whether anything ran leaves a call that is not
 	// replay-safe unknown.
-	let unsaid = if replay_safe {
-		Effect::Partial
-	} else {
-		Effect::Unknown
-	};
-	let effect = match status {
-		Some("uncertain") => Effect::Unknown,
-		Some("refused") if receipt.get(PART_COMMITTED) == Some(&Value::Bool(true)) => {
-			Effect::Partial
-		}
-		Some("refused") => Effect::NotRun,
+	let unsaid = if replay_safe { Ran::Yes } else { Ran::Unknown };
+	let ran = match status {
+		Some("uncertain") => Ran::Unknown,
+		Some("refused") if receipt.get(PART_COMMITTED) == Some(&Value::Bool(true)) => Ran::Yes,
+		Some("refused") => Ran::No,
 		Some("blocked") => unsaid,
 		_ => match receipt
 			.get("effects_may_have_occurred")
 			.and_then(Value::as_bool)
 		{
-			Some(false) => Effect::NotRun,
-			Some(true) => Effect::Partial,
+			Some(false) => Ran::No,
+			Some(true) => Ran::Yes,
 			None => unsaid,
 		},
 	};
-	let failure = PodFailure { fault, effect };
 	let mut data = receipt;
 	if let Some(fields) = data.as_object_mut() {
 		fields.remove("error");
 	}
 	let author = ToolName::parse(name).map_or(QuoteAuthor::Node, |name| QuoteAuthor::Tool { name });
-	let explanation = failure
+	let explanation = cause
 		.explain()
 		.quoting(Quote::new(author, data.to_string()));
-	match failure.effect {
-		Effect::NotRun => AgentResult::rejected(&explanation),
-		Effect::Unchanged => AgentResult::failed(&explanation, false),
-		Effect::Partial => AgentResult::failed(&explanation, true),
-		Effect::Unknown => AgentResult::uncertain(&explanation),
+	match ran {
+		Ran::No => AgentResult::rejected(&explanation),
+		Ran::Yes => AgentResult::failed(&explanation, true),
+		Ran::Unknown => AgentResult::uncertain(&explanation),
 	}
 }

@@ -141,6 +141,8 @@ pub enum ReceiptRefusal {
 	Team(Refusal),
 	/// A Drive read this Node's authority refused.
 	DriveAccess,
+	/// A file, Scratch Space, command, Python, process, browser or sandbox call.
+	Pod(crate::capabilities::faults::PodCause),
 }
 
 impl Explain for ReceiptRefusal {
@@ -148,6 +150,7 @@ impl Explain for ReceiptRefusal {
 		match self {
 			Self::Team(refusal) => refusal.explain(),
 			Self::DriveAccess => ForbiddenReason::DriveAccessDenied.explain(),
+			Self::Pod(cause) => cause.explain(),
 		}
 	}
 }
