@@ -648,6 +648,12 @@ fn a_file_with_a_credential_is_not_listed() {
 	)]);
 
 	assert!(refuse_secrets(&leaked).is_err());
+	// The same text, written as bytes, is the same leak.
+	use base64::{Engine, engine::general_purpose::STANDARD};
+	let encoded = format!("base64:{}", STANDARD.encode(&leaked["server.ts"]));
+	assert!(refuse_secrets(&files(&[("static/a.bin", &encoded)])).is_err());
+	assert!(refuse_secrets(&files(&[("static/a.bin", "base64:%")])).is_err());
+	assert!(refuse_secrets(&files(&[("static/a.bin", "base64:AJ8=")])).is_ok());
 	assert!(refuse_secrets(&files(&[("server.ts", "// set a ghp_ token")])).is_ok());
 }
 

@@ -150,6 +150,14 @@ pub(crate) async fn publish(
 			AppSource::Marketplace,
 		)?;
 		refuse_secrets(&stored.package_files)?;
+		// The Listing shows the manifest as the Registry keeps it.
+		refuse_secrets(
+			&[(
+				MANIFEST_FILE.to_owned(),
+				serde_json::to_string(&stored.manifest)?,
+			)]
+			.into(),
+		)?;
 		let listing = AppListing {
 			files_digest: files_digest(&stored.package_files)?,
 			customizable: input.customizable,
@@ -343,6 +351,21 @@ pub(super) fn require_customizable(stored: &StoredAppVersion) -> TenantAppsResul
 	}
 }
 
+/// Refuses to start another app from a withdrawn version, a recalled one
+/// included, or from one whose Listing does not allow it.
+pub(super) fn require_original(stored: &StoredAppVersion) -> TenantAppsResult<()> {
+	if stored.withdrawn {
+		return Err(TenantAppsError::conflict(
+			"ORIGINAL_WITHDRAWN",
+			format!(
+				"'{}@{}' is withdrawn; start from another version",
+				stored.manifest.id, stored.manifest.version
+			),
+		));
+	}
+	require_customizable(stored)
+}
+
 /// The app a new version of `app_id` came from: the one it names, or the one
 /// its earlier versions came from. `versions` are the earlier ones.
 pub(super) async fn lineage(
@@ -389,7 +412,7 @@ pub(super) async fn lineage(
 		.iter()
 		.find(|version| version.manifest.version == from_version)
 	{
-		require_customizable(original)?;
+		require_original(original)?;
 		return Ok(Some(Lineage {
 			from: named.to_owned(),
 			base_files: BTreeMap::new(),

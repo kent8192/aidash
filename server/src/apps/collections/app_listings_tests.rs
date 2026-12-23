@@ -240,6 +240,12 @@ async fn a_published_app_is_taken_in_customized_merged_and_recalled(
 		let version = version_of(&env, person, APP, "1.0.1").await;
 		assert_eq!(version["withdrawn"], true, "{version}");
 	}
+	// Nothing new starts from a recalled version.
+	let mut late = app("globex.late", "1.0.0", "one");
+	late["customized_from"] = json!(format!("{APP}@1.0.1"));
+	let (status, body) = post(&env, &gina, "/api/tenant-apps/install", late).await;
+	assert_eq!(status, 409, "{body}");
+	assert_eq!(body["code"], "ORIGINAL_WITHDRAWN", "{body}");
 	let kept = version_of(&env, &gina, CUSTOM, "1.0.1").await;
 	assert_eq!(kept["withdrawn"], false);
 	let (status, body) = take_in(&env, &gina, &shared).await;

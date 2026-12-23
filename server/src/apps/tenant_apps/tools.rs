@@ -807,7 +807,10 @@ async fn handle_app_scaffold(
 					"app '{from_app_id}' was not found in built-in apps or the Tenant Registry"
 				))
 			})?;
-			listings::require_customizable(&stored).map_err(map_error)?;
+			// A new version of the same app may start from a withdrawn one.
+			if target_id != from_app_id {
+				listings::require_original(&stored).map_err(map_error)?;
+			}
 			if stored.listing.is_some() && target_id == from_app_id {
 				return Err(aidash_application::Error::Invalid(format!(
 					"'{from_app_id}' came from the Marketplace; choose a derived app_id such as 'custom.{slug}'"

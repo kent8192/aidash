@@ -10,6 +10,7 @@ use crate::{
 	marketplace::Version,
 	registry::{Entry, Package},
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -36,15 +37,23 @@ pub fn files_digest(files: &BTreeMap<String, String>) -> Result<String> {
 	))
 }
 
-/// Refuses files that look like they hold a credential, since every Tenant the
-/// Listing is shared with receives them.
+/// Refuses files, UTF-8 text or `base64:` bytes, that look like they hold a
+/// credential: every Tenant the Listing is shared with receives them.
 pub fn refuse_secrets(files: &BTreeMap<String, String>) -> Result<()> {
-	match files.iter().find(|(_, text)| secret_like(text)) {
-		Some((path, _)) => Err(Error::Invalid(format!(
-			"package file '{path}' looks like it holds a credential; a Listing carries no secrets"
-		))),
-		None => Ok(()),
+	for (path, text) in files {
+		let refuse = |why: &str| Err(Error::Invalid(format!("package file '{path}' {why}")));
+		let found = match text.strip_prefix("base64:") {
+			None => secret_like(text),
+			Some(encoded) => match STANDARD.decode(encoded.trim()) {
+				Ok(bytes) => secret_like(&String::from_utf8_lossy(&bytes)),
+				Err(_) => return refuse("has an invalid base64 payload"),
+			},
+		};
+		if found {
+			return refuse("looks like it holds a credential; a Listing carries no secrets");
+		}
 	}
+	Ok(())
 }
 
 impl AppListing {
