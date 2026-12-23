@@ -5479,7 +5479,7 @@ async fn assert_entry_refused(scenario: &Scenario, applied: &str, message: Uuid)
 		"expected explicit refusal {expected:?} naming scribe, got: {applied}"
 	);
 	assert!(
-		!applied.contains(r#"{"error":"forbidden"}"#),
+		!applied.contains(r#""forbidden""#),
 		"must not return bare forbidden: {applied}"
 	);
 	let card = scenario.card().await;
@@ -5897,7 +5897,7 @@ async fn external_agent_queued_entry_point_enforces_confirmed_input_authorizatio
 			applied.contains("executor must be an agent"),
 			"unexpected outcome for an External Agent item: {applied}"
 		);
-		assert!(!applied.contains(r#"{"error":"forbidden"}"#), "{applied}");
+		assert!(!applied.contains(r#""forbidden""#), "{applied}");
 	} else {
 		assert_entry_refused(&scenario, &applied, msg_id).await;
 	}
