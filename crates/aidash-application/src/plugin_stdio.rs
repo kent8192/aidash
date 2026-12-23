@@ -17,6 +17,7 @@ use crate::{
 	},
 	upstream::Service,
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::agent_plugin::{
 	ListedTool, PluginFile, PluginName, STDIO_UNAVAILABLE, ServerName, StdioServer,
 	stdio_session::{self, Launch},
@@ -426,7 +427,7 @@ impl RunStdio {
 		if run == self.run {
 			Ok(())
 		} else {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 		}
 	}
 

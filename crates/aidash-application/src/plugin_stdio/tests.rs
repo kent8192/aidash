@@ -6,6 +6,7 @@ use crate::ports::capabilities::execution_pod::{
 	ManifestFile, McpCallResult, McpSession, PodReceipt, PreviewStartRequest, PreviewTarget,
 	PythonSession, PythonStartRequest, Result as PodResult,
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::agent_plugin::{Command, Cwd, Executable};
 use aidash_domain::agent_result::{AgentResult, outside_body};
 use std::collections::VecDeque;
@@ -443,7 +444,7 @@ impl StdioPluginHost for Host {
 	}
 	async fn admit_call(&self) -> Result<()> {
 		if *self.forbidden.lock().unwrap() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		match self.refusal.lock().unwrap().clone() {
 			Some(code) => Err(Error::Refused(code)),
@@ -478,7 +479,7 @@ impl StdioPluginHost for Host {
 		files: Vec<PluginFile>,
 	) -> Result<()> {
 		if *self.forbidden.lock().unwrap() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		*self.saves.lock().unwrap() += 1;
 		*self.saved.lock().unwrap() = Some(files);
@@ -1207,7 +1208,13 @@ async fn a_principal_refused_tool_invoke_cannot_make_a_stdio_call() {
 	.await;
 
 	// Assert
-	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+	assert!(
+		matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+		),
+		"{result:?}"
+	);
 	assert!(!pod.methods().contains(&"tools/call".to_owned()));
 }
 
