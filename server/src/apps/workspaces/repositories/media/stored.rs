@@ -3,12 +3,14 @@
 //! of the bytes is read here, and the batch is then resolved again.
 use crate::{
 	Error, Result,
-	apps::execution::repositories::{
-		capability_objects::{NewObject, SealedObject},
-		stored_files::StoredBlob,
+	apps::{
+		execution::repositories::{
+			capability_objects::{NewObject, SealedObject},
+			stored_files::StoredBlob,
+		},
+		workspaces::models::ChannelAttachment,
 	},
 	authorization::access::Access,
-	database::native,
 	store::Store,
 };
 use aidash_application::{OutsideTx, ports::execution::HumanMediaBatch};
@@ -16,8 +18,9 @@ use aidash_domain::{
 	media::{MediaHandle, MediaSource, ModelMedia},
 	provider::{ContentPart, MEDIA_HEADER_BYTES, validate_media_header},
 };
-use reinhardt::query::{
-	Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+use reinhardt::{
+	db::orm::{FieldAssignment, Model as _},
+	query::{Alias, Expr, ExprTrait as _, Query},
 };
 use sha2::{Digest as _, Sha256};
 use std::collections::HashSet;
@@ -290,6 +293,7 @@ impl Rendered {
 			keys,
 			lock_order::LockMode::Update,
 			behavior,
+			// orm-query-exception: locks the row.
 			Query::select()
 				.columns(COLUMNS.map(Alias::new))
 				.from(Alias::new("channel_attachments"))
@@ -308,18 +312,20 @@ impl Rendered {
 			return Ok(());
 		}
 		let (id, digest) = self.object.publish(access).await?;
-		native::query(
-			&Query::update()
-				.table(Alias::new("channel_attachments"))
-				.value(Alias::new("wav_object_id"), id)
-				.value(Alias::new("wav_sha256"), digest)
-				.value(Alias::new("wav_size_bytes"), self.wav_size)
-				.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(self.thread)))
-				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(self.attachment)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut **access.tx)
-		.await?;
+		let fields: [FieldAssignment; 3] = [
+			(ChannelAttachment::field_wav_object_id(), Some(id)).into(),
+			(ChannelAttachment::field_wav_sha256(), Some(digest)).into(),
+			(
+				ChannelAttachment::field_wav_size_bytes(),
+				Some(self.wav_size),
+			)
+				.into(),
+		];
+		ChannelAttachment::objects()
+			.filter(ChannelAttachment::field_thread_id().eq(self.thread))
+			.filter(ChannelAttachment::field_id().eq(self.attachment))
+			.update_fields_with_conn(&mut **access.tx, fields)
+			.await?;
 		Ok(())
 	}
 }

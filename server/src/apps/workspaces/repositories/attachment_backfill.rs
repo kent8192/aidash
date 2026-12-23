@@ -32,6 +32,7 @@ pub(crate) async fn run(outside: &mut aidash_application::OutsideTx, store: &Sto
 	let mut count = 0_u64;
 	loop {
 		let legacy = || {
+			// orm-query-exception: the same statement also locks the row.
 			Query::select()
 				.columns(COLUMNS.map(Alias::new))
 				.from(Alias::new("channel_attachments"))
