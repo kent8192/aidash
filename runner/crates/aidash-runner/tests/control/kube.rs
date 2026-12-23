@@ -86,6 +86,8 @@ pub struct Cluster {
 	pub received_permission_answers: Arc<Mutex<Vec<String>>>,
 	pub incompatible_peer: Option<&'static str>,
 	pub commands: Arc<Mutex<Vec<Vec<String>>>>,
+	/// How long each command run by `exec` may take, in the order they ran.
+	pub deadlines: Arc<Mutex<Vec<Duration>>>,
 	pub guard_requests: Arc<Mutex<Vec<Value>>>,
 	port_busy: Arc<AtomicBool>,
 	task_pods: Arc<AtomicUsize>,
@@ -561,6 +563,7 @@ impl KubeTransport for Cluster {
 	}
 	async fn exec(&self, mut r: Exec) -> Execution {
 		self.commands.lock().unwrap().push(r.command.clone());
+		self.deadlines.lock().unwrap().push(r.deadline);
 		unfence(&mut r.command);
 		let cmd = r.command.join(" ");
 		let mut payload = serde_json::from_slice::<Value>(&r.input).unwrap_or(Value::Null);

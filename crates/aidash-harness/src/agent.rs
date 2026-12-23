@@ -11,6 +11,7 @@ use aidash_application::{
 	ports::execution::*,
 	tools::check_call_arguments,
 };
+use aidash_domain::capabilities::operations::projection::OperationHeader;
 use aidash_domain::run_state::{TaskWaitCause, TaskWaitEntry};
 use aidash_domain::{
 	approval_rules::ApprovalMode,
@@ -30,11 +31,32 @@ use aidash_domain::{
 	},
 	unassigned, *,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 /// Added when the tool is `Unsafe`: its effect may have committed in several steps.
 const PARTLY_HAPPENED: &str = " The call may have partly happened.";
+
+/// Resolve a receipt's authority from the admitted binding, never the call alias.
+fn core_operation<'a>(context: &'a Context, identity: &'a ToolIdentity) -> Option<&'a str> {
+	match identity {
+		ToolIdentity::Builtin(name) => name.strip_prefix("builtin:"),
+		ToolIdentity::Descriptor(identity) => {
+			let binding = context
+				.binding_snapshot
+				.as_ref()?
+				.bindings
+				.iter()
+				.find(|binding| binding.identity == *identity)?;
+			let config = &binding.definition.config;
+			let operation = config["operation"].as_str()?;
+			let provider = aidash_domain::tool::providers::core_provider(operation)?;
+			(config["provider"] == provider).then_some(operation)
+		}
+		_ => None,
+	}
+}
 
 fn agent_fixable<T>(outcome: &Result<T>) -> bool {
 	matches!(
@@ -109,9 +131,10 @@ fn team_action_status(
 	}
 }
 
-/// The host operation a tool runs. A Binding may give the model any alias for
-/// it, `ask` for `task_wait` included, so the call's name never says which.
-fn core_operation<'a>(run: &'a Run, identity: &'a ToolIdentity) -> Option<&'a str> {
+/// The host operation a tool runs, for choosing its wait contract. A Binding may
+/// give the model any alias for it, `ask` for `task_wait` included, so the call's
+/// name never says which. It grants no authority; `core_operation` checks that.
+fn wait_operation<'a>(run: &'a Run, identity: &'a ToolIdentity) -> Option<&'a str> {
 	match identity {
 		ToolIdentity::Builtin(name) => name.strip_prefix("builtin:"),
 		ToolIdentity::Descriptor(identity) => run
@@ -135,7 +158,7 @@ fn core_operation<'a>(run: &'a Run, identity: &'a ToolIdentity) -> Option<&'a st
 fn wait_receipt(run: &Run, contract: &aidash_domain::tool::ToolContract) -> WaitReceipt {
 	WaitReceipt::for_call(
 		run.agent_id == aidash_domain::tool::conductor::ID,
-		core_operation(run, &contract.identity).unwrap_or_default(),
+		wait_operation(run, &contract.identity).unwrap_or_default(),
 	)
 }
 
@@ -3983,11 +4006,7 @@ connection: None,
 					// already ran under the Run's authority. Keep that outcome at
 					// the original call without admitting the rest of the response.
 					} else if let Some(result) = &pending.wait_result
-						&& result["kind"] == "shell"
-						&& matches!(
-							result["status"].as_str(),
-							Some("completed" | "failed" | "cancelled" | "withdrawn" | "uncertain")
-						)
+						&& OperationHeader::deserialize(result).is_ok_and(|header| header.settled_shell())
 						&& let Some(call) = pending.response.tool_calls.get(pending.cursor)
 					{
 						context.push(ContextEvent::tool(call.clone(), result.clone()));
@@ -5386,7 +5405,8 @@ connection: None,
 						}
 					}
 				}
-				if external_job && resumed_operation && output["status"] == "allowance_exhausted"
+				if external_job && resumed_operation
+					&& OperationHeader::deserialize(&output).is_ok_and(|header| header.status.as_deref() == Some("allowance_exhausted"))
 					&& output.get(aidash_application::external_agent::ALLOWANCE_RESUME_REASON).is_none()
 				{
 					let resets_at = serde_json::from_value::<Option<chrono::DateTime<chrono::Utc>>>(
@@ -5886,22 +5906,18 @@ connection: None,
 							.ok_or_else(|| Error::Invalid("operation wait has no call".into()))?;
 						let tools = self.environment.binding_resolver().tools(run).await?;
 						let original = tools.get(&call.name).ok_or_else(|| Error::Invalid("operation tool unavailable".into()))?;
-						let operation = match &original.contract().identity {
-							ToolIdentity::Builtin(name) => name.strip_prefix("builtin:").map(str::to_owned),
-							ToolIdentity::Descriptor(identity) => run.context.binding_snapshot.as_ref().and_then(|snapshot| snapshot.bindings.iter().find(|binding| binding.identity == *identity)).and_then(|binding| binding.definition.config["operation"].as_str()).map(str::to_owned),
-							_ => None,
-						}.ok_or_else(|| Error::Invalid("operation wait has no core operation".into()))?;
-						let poll_name = match operation.as_str() {
+						let original_contract = original.contract();
+						let operation = core_operation(&run.context, &original_contract.identity)
+							.ok_or_else(|| Error::Invalid("operation wait has no core operation".into()))?;
+						let poll_name = match operation {
 							"shell" | "shell_poll" => "shell_poll",
 							"code_interpreter" | "python_poll" => "python_poll",
 							"document_read" | "document_create" | "document_poll" => "document_poll",
 							aidash_domain::external_agent::TOOL => aidash_domain::external_agent::POLL,
 							_ => return Err(Error::Invalid("unsupported operation wait".into())),
 						};
-						let poll = tools.iter().find(|(_, tool)| match &tool.contract().identity {
-							ToolIdentity::Builtin(name) => name == &format!("builtin:{poll_name}"),
-							ToolIdentity::Descriptor(identity) => run.context.binding_snapshot.as_ref().is_some_and(|snapshot| snapshot.bindings.iter().any(|binding| binding.identity == *identity && binding.definition.config["operation"] == poll_name && binding.definition.config["provider"].as_str().is_some_and(|provider| provider.starts_with("core.")))),
-							_ => false,
+						let poll = tools.iter().find(|(_, tool)| {
+							core_operation(&run.context, &tool.contract().identity) == Some(poll_name)
 						});
 						let arguments = json!({"operation_id": operation_id, "offset": call.arguments.get("offset"), "wait_seconds": 0});
 						let _permit = match self.environment.tool_slots() {
@@ -5917,7 +5933,7 @@ connection: None,
 							self.environment.poll_operation(outside, run, poll_name, arguments).await?
 						});
 						if operation == aidash_domain::external_agent::TOOL
-							&& resume.wait_result.as_ref().is_some_and(|value| matches!(value["status"].as_str(), Some("prepared" | "submitted" | "running" | "cancelling"))) {
+							&& resume.wait_result.as_ref().is_some_and(|value| OperationHeader::deserialize(value).is_ok_and(|header| header.active())) {
 							resume.wait_result = None;
 							RunState::Waiting(Box::new(WaitingState::Operation {
 								operation_id,

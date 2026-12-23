@@ -112,7 +112,7 @@ pub async fn accept<O: Send>(
 }
 
 fn active(state: &str) -> bool {
-	matches!(state, "prepared" | "submitted" | "running" | "cancelling")
+	aidash_domain::capabilities::operations::projection::ACTIVE_OPERATION_STATES.contains(&state)
 }
 
 /// The request a Pod operation sends. Built the same way on every retry

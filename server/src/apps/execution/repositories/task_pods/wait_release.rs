@@ -20,6 +20,7 @@ use crate::database::native::{Transaction, query, query_scalar};
 use crate::database::sweep;
 use aidash_application::ports::capabilities::execution_pod::ExecutionPodSettings;
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
+use aidash_domain::capabilities::operations::projection::ACTIVE_OPERATION_STATES;
 use aidash_domain::run_input::TEAM_NOTICE_PREFIX;
 use chrono::{DateTime, Utc};
 use reinhardt::core::exception::Error as DbError;
@@ -98,9 +99,6 @@ enum ReleaseStep {
 	Skipped,
 }
 
-/// Background processes that still run.
-const ACTIVE_OPERATIONS: [&str; 4] = ["prepared", "submitted", "running", "cancelling"];
-
 /// Whether `task` runs a Live preview or a Background process in its Pod.
 /// Stowing would stop it.
 async fn live_process(tx: &mut Transaction, task: Uuid) -> Result<bool> {
@@ -133,7 +131,7 @@ async fn live_process(tx: &mut Transaction, task: Uuid) -> Result<bool> {
 				Expr::col(("r", "id")).equals(("o", "run_id")),
 			)
 			.and_where(Expr::col(("r", "task_id")).eq(Expr::value(task)))
-			.and_where(Expr::col(("o", "state")).is_in(ACTIVE_OPERATIONS))
+			.and_where(Expr::col(("o", "state")).is_in(ACTIVE_OPERATION_STATES))
 			.and_where(Expr::cust("(o.input->>'background')::boolean IS TRUE"))
 			.limit(1)
 			.to_string(PostgresQueryBuilder),

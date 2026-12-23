@@ -6,6 +6,7 @@
 //! stdout completes the Task. A script Run never records a Model Turn,
 //! publishes text, recalls memory or reaches Thinking.
 use super::*;
+use aidash_domain::capabilities::operations::projection::CommandPage;
 use aidash_domain::duties::scripts::{self, Invocation, Language, TaskScript};
 use std::sync::Arc;
 
@@ -34,67 +35,29 @@ fn unavailable(language: Language) -> String {
 	)
 }
 
+fn runs_operation(run: &Run, tool: &dyn ExecutionTool, operation: &str) -> bool {
+	let contract = tool.contract();
+	!contract.behavior.tenant_tool_call()
+		&& core_operation(&run.context, &contract.identity) == Some(operation)
+}
+
 /// The bound tool that runs `operation`, found by its operation identity
 /// rather than its alias, as an Operation wait finds its poll tool.
 fn bound(run: &Run, tools: &Tools, operation: &str) -> Option<(String, Arc<dyn ExecutionTool>)> {
 	tools
 		.iter()
-		.find(|(_, tool)| match &tool.contract().identity {
-			ToolIdentity::Builtin(name) => name == &format!("builtin:{operation}"),
-			ToolIdentity::Descriptor(identity) => run
-				.context
-				.binding_snapshot
-				.as_ref()
-				.is_some_and(|snapshot| {
-					snapshot.bindings.iter().any(|binding| {
-						binding.identity == *identity
-							&& binding.definition.config["operation"] == operation
-							&& binding.definition.config["provider"]
-								.as_str()
-								.is_some_and(|provider| provider.starts_with("core."))
-					})
-				}),
-			_ => false,
-		})
+		.find(|(_, tool)| runs_operation(run, tool.as_ref(), operation))
 		.map(|(name, tool)| (name.clone(), tool.clone()))
-}
-
-/// The fields of an operation result, inside its tool Envelope when it has one.
-fn body(output: &Value) -> &Value {
-	output
-		.get("result")
-		.filter(|result| result.is_object())
-		.unwrap_or(output)
-}
-
-/// Whether the operation behind a call result is still under way.
-fn active(output: &Value) -> bool {
-	matches!(
-		output["status"].as_str(),
-		Some("prepared" | "submitted" | "running" | "cancelling")
-	)
 }
 
 /// What went wrong with a settled call, if anything: a refused, failed,
 /// cancelled, timed-out or uncertain operation, or (for a write) a nonzero exit.
-fn problem(output: &Value, last: bool) -> Option<String> {
-	let fields = body(output);
-	let error = match fields.get("error").or_else(|| output.get("error")) {
-		Some(Value::String(message)) => Some(message.clone()),
-		Some(Value::Object(error)) => Some(format!(
-			"{}: {}",
-			error.get("code").and_then(Value::as_str).unwrap_or("ERROR"),
-			error
-				.get("message")
-				.and_then(Value::as_str)
-				.unwrap_or_default()
-		)),
-		_ => None,
-	};
-	let status = output["status"].as_str().unwrap_or("completed");
+fn problem(header: &OperationHeader, fields: &CommandPage, last: bool) -> Option<String> {
+	let error = fields.error.as_ref().map(|error| error.command_message());
+	let status = header.status.as_deref().unwrap_or("completed");
 	if status != "completed" || error.is_some() {
 		let tail: String = {
-			let text = fields["output"].as_str().unwrap_or_default();
+			let text = fields.output.as_str();
 			let start = text
 				.char_indices()
 				.rev()
@@ -112,10 +75,10 @@ fn problem(output: &Value, last: bool) -> Option<String> {
 		return Some(message);
 	}
 	// The last call's exit code is the script's, which its output explains.
-	match fields["exit_code"].as_i64() {
+	match fields.exit_code {
 		Some(code) if code != 0 && !last => Some(format!(
 			"the script could not be written into the Scratch Space (exit code {code}): {}",
-			fields["output"].as_str().unwrap_or_default().trim()
+			fields.output.as_str().trim()
 		)),
 		_ => None,
 	}
@@ -202,7 +165,11 @@ impl Executor<'_> {
 		};
 		let last = cursor + 1 == state.response.tool_calls.len();
 		let tools = self.environment.binding_resolver().tools(run).await?;
-		let Some(tool) = tools.get(&call.name).cloned() else {
+		let Some(tool) = tools
+			.get(&call.name)
+			.filter(|tool| runs_operation(run, tool.as_ref(), invocation.language.operation()))
+			.cloned()
+		else {
 			return Err(Error::Invalid(unavailable(invocation.language)));
 		};
 		let contract = tool.contract();
@@ -287,9 +254,11 @@ impl Executor<'_> {
 			ToolContinuation::Continue => {}
 		}
 		// Woken at its ceiling while the command still runs: wait again.
-		if resumed && active(&output) {
-			let id = serde_json::from_value(output["operation_id"].clone())
-				.map_err(|_| Error::Invalid("operation result is missing a valid ID".into()))?;
+		let header = OperationHeader::deserialize(&output)?;
+		if resumed && header.active() {
+			let id = header
+				.id()
+				.ok_or_else(|| Error::Invalid("operation result is missing a valid ID".into()))?;
 			return self
 				.wait_for_operation(run, token, id, BoundedWaitSeconds::clamped(300))
 				.await;
@@ -299,7 +268,9 @@ impl Executor<'_> {
 		} else {
 			store.invocation_finish(run, token, &key, &output).await?
 		};
-		if let Some(problem) = problem(&output, last) {
+		let header = OperationHeader::deserialize(&output)?;
+		let page = CommandPage::decode(&output)?;
+		if let Some(problem) = problem(&header, &page, last) {
 			return Err(Error::Invalid(problem));
 		}
 		if !last {
@@ -313,7 +284,14 @@ impl Executor<'_> {
 				.await;
 		}
 		let text = self
-			.full_output(outside, run, guard, &tools, invocation.language, &output)
+			.full_output(
+				outside,
+				run,
+				guard,
+				&tools,
+				invocation.language,
+				(header, page),
+			)
 			.await?;
 		let stdout = scripts::script_output(&text).map_err(Error::Invalid)?;
 		let key = run.completion_key();
@@ -373,13 +351,12 @@ impl Executor<'_> {
 		guard: Option<&dyn ExecutionAuthority>,
 		tools: &Tools,
 		language: Language,
-		output: &Value,
+		(header, page): (OperationHeader, CommandPage),
 	) -> Result<String> {
-		let fields = body(output);
-		let mut text = fields["output"].as_str().unwrap_or_default().to_owned();
-		let mut truncated = fields["truncated"] == true;
-		let mut next = fields["next_offset"].as_u64();
-		let operation = output["operation_id"].clone();
+		let mut text = page.output;
+		let mut truncated = page.truncated;
+		let mut next = page.next_offset;
+		let operation = header.operation_id;
 		let poll = bound(run, tools, language.poll_operation());
 		while let Some(offset) = next {
 			if text.len() > scripts::MAX_OUTPUT_BYTES {
@@ -407,11 +384,14 @@ impl Executor<'_> {
 						.await?
 				}
 			};
-			let fields = body(&page);
-			let chunk = fields["output"].as_str().unwrap_or_default();
-			truncated |= fields["truncated"] == true;
+			let fields = CommandPage::decode(&page)?;
+			if let Some(message) = problem(&OperationHeader::deserialize(&page)?, &fields, true) {
+				return Err(Error::Invalid(message));
+			}
+			let chunk = &fields.output;
+			truncated |= fields.truncated;
 			text.push_str(chunk);
-			next = fields["next_offset"].as_u64();
+			next = fields.next_offset;
 			// A page that moves nothing would read forever.
 			if chunk.is_empty() && next == Some(offset) {
 				break;

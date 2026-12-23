@@ -1391,6 +1391,49 @@ async fn document_cancel_intent_before_submit_and_restart() {
 	);
 }
 
+/// A 630-page book gets 120 s and 30 s for each page, and its extraction may use
+/// all of it.
+#[tokio::test]
+async fn a_long_document_extraction_keeps_its_own_time() {
+	use base64::{Engine as _, engine::general_purpose::STANDARD};
+	use sha2::{Digest as _, Sha256};
+
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	let server = Server::start(&cluster, root.path()).await;
+	let original = b"a long book";
+	let receipt = server
+		.call(
+			"/v2/document-jobs",
+			Some(&json!({
+				"profile": "document",
+				"operation_id": Uuid::new_v4(),
+				"usage_tenant": "tenant-a",
+				"operation": {"kind": "extract", "mode": 18_990},
+				"input": {
+					"path": "original",
+					"size": original.len(),
+					"digest": hex::encode(Sha256::digest(original)),
+				},
+				"chunk": {"offset": 0, "data": STANDARD.encode(original)},
+				"seconds": 19_020,
+				"output_bytes": 1024,
+				"disk_bytes": 2048,
+			})),
+		)
+		.await;
+	assert_eq!(receipt["status"], "completed");
+	let commands = cluster.commands.lock().unwrap();
+	let extraction = commands
+		.iter()
+		.position(|command| command.iter().any(|part| part.contains("extract.py")))
+		.unwrap();
+	assert_eq!(
+		cluster.deadlines.lock().unwrap()[extraction],
+		std::time::Duration::from_secs(19_020)
+	);
+}
+
 #[tokio::test]
 async fn document_release_on_ack_one_shot_vs_reference() {
 	use aidash_runner_protocol::isolated::{
