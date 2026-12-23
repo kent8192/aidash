@@ -9,6 +9,7 @@ pub mod knowledge_refusal;
 pub use concurrency::Concurrency;
 pub mod contract;
 pub use contract::*;
+pub mod outside;
 pub mod preinstalled;
 pub mod provider_tools;
 pub mod providers;

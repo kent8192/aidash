@@ -4,13 +4,15 @@
 //! service writes can be read as Aidash's report of a failure.
 
 use super::{AgentCode, AgentResult, Explanation, Quote, QuoteAuthor, SameCall, Statement};
+use crate::tool::ReceiptRefusal;
 use crate::{agent_code, statement};
 use serde_json::{Value, json};
 
 /// The key a transport puts an outside body under.
 pub const OUTSIDE_BODY: &str = "aidash_outside_body";
 
-/// The text a transport adds when a change may already have started.
+/// The text a transport's receipt holds, for the people who read it, when a change may
+/// already have started. The refusal the receipt names is what types it.
 pub const CHANGE_MAY_HAVE_STARTED: &str = "The change may have started.";
 
 /// A transport's receipt for a successful call, holding the service's own `body`.
@@ -19,15 +21,21 @@ pub fn outside_body(body: Value) -> Value {
 }
 
 impl AgentResult {
-	/// Read a transport's receipt. A body from outside is `done` whatever it says. Only the
-	/// `is_error` of an MCP result and the `error` the transport itself writes are failures.
-	pub fn from_transport(mut receipt: Value, replay_safe: bool) -> Self {
+	/// Read a transport's receipt. A body from outside is `done` whatever it says. Otherwise a
+	/// receipt that names its refusal is read by it, and only the `is_error` of an MCP result
+	/// and an `error` no refusal names are failures.
+	pub fn from_transport(mut receipt: Value) -> Self {
 		if let Some(body) = receipt
 			.as_object_mut()
 			.filter(|fields| fields.len() == 1)
 			.and_then(|fields| fields.remove(OUTSIDE_BODY))
 		{
 			return Self::Done { data: body };
+		}
+		// A server's words never sit beside these keys: HTTP and stdio bodies are wrapped
+		// above, and an MCP result is written from a struct of fixed fields.
+		if let Some(result) = ReceiptRefusal::result(&receipt) {
+			return result;
 		}
 		if ["is_error", "isError"]
 			.iter()
@@ -41,24 +49,8 @@ impl AgentResult {
 			);
 			return Self::failed(&error, true);
 		}
-		let Some(reported) = receipt.get("error").filter(|error| !error.is_null()) else {
+		if receipt.get("error").is_none_or(Value::is_null) {
 			return Self::Done { data: receipt };
-		};
-		if reported.get("kind").and_then(Value::as_str) == Some("outbound_policy") {
-			return Self::rejected(&explanation(
-				agent_code!("outbound_policy"),
-				statement!("The deployment's outbound policy refused this destination."),
-				SameCall::FailsAgain,
-				&receipt,
-			));
-		}
-		if reported.as_str() == Some(crate::oauth_connections::CONNECTION_REQUIRED) {
-			return Self::rejected(&explanation(
-				agent_code!("connection_required"),
-				statement!("The call needs a connection that is not in place."),
-				SameCall::MaySucceed,
-				&receipt,
-			));
 		}
 		let error = explanation(
 			agent_code!("tool_service_error"),
@@ -66,13 +58,7 @@ impl AgentResult {
 			SameCall::Unknown,
 			&receipt,
 		);
-		let started =
-			reported.get("message").and_then(Value::as_str) == Some(CHANGE_MAY_HAVE_STARTED);
-		if started && !replay_safe {
-			Self::uncertain(&error)
-		} else {
-			Self::failed(&error, true)
-		}
+		Self::failed(&error, true)
 	}
 }
 

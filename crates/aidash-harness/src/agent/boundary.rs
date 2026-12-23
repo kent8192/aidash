@@ -38,6 +38,15 @@ pub(super) fn classified(
 	}
 }
 
+/// A typed refusal as the result of a call checked in `phase`. Only a call that ran nothing
+/// raises one from dispatch.
+pub(super) fn refused(refusal: &aidash_domain::tool::ReceiptRefusal, phase: Phase) -> AgentResult {
+	match phase {
+		Phase::BeforeDispatch | Phase::Dispatch => refusal.nothing_ran(),
+		Phase::AfterEffect => AgentResult::failed(refusal, true),
+	}
+}
+
 /// What a call ended with, before the Run records it.
 #[derive(Debug)]
 pub(super) enum Outcome {
@@ -284,8 +293,6 @@ pub(super) enum CallError {
 	NotFound(String),
 	/// A check refused without saying which authority did.
 	InternalCheck,
-	/// A request for input that an MCP server made during the call could not be completed.
-	McpInputFailed(String),
 }
 
 /// A statement naming the tool, when its name is one a binding can have.
@@ -486,15 +493,6 @@ impl Explain for CallError {
 					"An internal check refused this call. Changing authority will not help."
 				),
 				FailsAgain,
-			),
-			Self::McpInputFailed(words) => quoting(
-				Explanation::new(
-					agent_code!("mcp_input_failed"),
-					statement!("A request for input made during the call could not be completed."),
-					Unknown,
-				),
-				QuoteAuthor::Untyped,
-				words,
 			),
 		}
 	}

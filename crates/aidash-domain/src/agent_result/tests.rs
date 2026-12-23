@@ -1,4 +1,5 @@
 use super::*;
+use crate::tool::outside::{Ended, OutsideRefusal};
 use crate::{agent_code, field_name, statement};
 use rstest::rstest;
 use serde_json::json;
@@ -284,47 +285,76 @@ fn a_typed_rejection_counts_by_its_code_and_nothing_else_does() {
 #[case::wrapper_look_alike(json!({"aidash_outside_body": 1}))]
 fn an_outside_body_is_done_whatever_it_says(#[case] body: Value) {
 	assert_eq!(
-		AgentResult::from_transport(outside_body(body.clone()), false),
+		AgentResult::from_transport(outside_body(body.clone())),
 		AgentResult::Done { data: body }
 	);
 }
 
 #[rstest]
-#[case::mcp_tool_error(json!({"is_error": true, "content": []}), false, AgentStatus::Failed, "tool_reported_error")]
+#[case::mcp_tool_error(json!({"is_error": true, "content": []}), AgentStatus::Failed, "tool_reported_error")]
 #[case::policy(
-	json!({"error": {"kind": "outbound_policy"}}),
-	false,
+	OutsideRefusal::OutboundPolicy.receipt(Ended::Refused),
 	AgentStatus::Rejected,
 	"outbound_policy"
 )]
 #[case::no_connection(
-	json!({"error": "connection_required"}),
-	false,
+	OutsideRefusal::ConnectionRequired { resource: None }
+		.mark(Ended::Refused, json!({"error": "connection_required"})),
 	AgentStatus::Rejected,
 	"connection_required"
 )]
 #[case::client_error(
-	json!({"error": {"kind": "http_status", "status": 400}}),
-	false,
+	status_refusal(400, false).mark(Ended::Failed, json!({"error": {"kind": "http_status"}})),
 	AgentStatus::Failed,
-	"tool_service_error"
+	"tool_http_status"
 )]
 #[case::change_may_have_started(
-	json!({"error": {"kind": "http_status", "message": CHANGE_MAY_HAVE_STARTED}}),
-	false,
+	status_refusal(500, true).receipt(Ended::sent(false)),
 	AgentStatus::Uncertain,
+	"tool_http_status"
+)]
+#[case::an_error_no_refusal_names(json!({"error": "no"}), AgentStatus::Failed, "tool_service_error")]
+#[case::the_words_alone_type_nothing(
+	json!({"error": {"kind": "outbound_policy", "message": CHANGE_MAY_HAVE_STARTED}}),
+	AgentStatus::Failed,
 	"tool_service_error"
 )]
 fn a_transport_types_its_own_failures(
 	#[case] receipt: Value,
-	#[case] replay_safe: bool,
 	#[case] status: AgentStatus,
 	#[case] code: &str,
 ) {
-	let result = AgentResult::from_transport(receipt, replay_safe);
+	let result = AgentResult::from_transport(receipt);
 
 	assert_eq!(result.status(), status);
 	assert_eq!(result.explanation().unwrap().code().as_str(), code);
+}
+
+#[rstest]
+#[case::mcp_tool_error(
+	json!({"is_error": true, "content": []}),
+	"The tool reported an error, which is quoted here."
+)]
+#[case::unnamed_error(
+	json!({"error": "no"}),
+	"The tool's service did not complete the call; its report is quoted here."
+)]
+fn a_transports_own_text_quotes_the_receipt(#[case] receipt: Value, #[case] message: &str) {
+	let result = AgentResult::from_transport(receipt.clone());
+
+	let explanation = result.explanation().unwrap();
+	assert_eq!(explanation.message().as_str(), message);
+	assert_eq!(explanation.quotes().len(), 1);
+	assert_eq!(explanation.quotes()[0].author(), &QuoteAuthor::Service);
+	assert_eq!(explanation.quotes()[0].text(), receipt.to_string());
+}
+
+fn status_refusal(status: u16, change_may_have_started: bool) -> OutsideRefusal {
+	OutsideRefusal::ServiceStatus {
+		status,
+		body: None,
+		change_may_have_started,
+	}
 }
 
 #[rstest]

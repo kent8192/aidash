@@ -17,9 +17,12 @@ use crate::{
 	},
 	upstream::Service,
 };
-use aidash_domain::agent_plugin::{
-	ListedTool, PluginFile, PluginName, STDIO_UNAVAILABLE, ServerName, StdioServer,
-	stdio_session::{self, Launch},
+use aidash_domain::{
+	agent_plugin::{
+		ListedTool, PluginFile, PluginName, STDIO_UNAVAILABLE, ServerName, StdioServer,
+		stdio_session::{self, Launch},
+	},
+	tool::outside::{Ended, OutsideRefusal},
 };
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -614,14 +617,12 @@ impl StdioPluginSessions for RunStdio {
 	) -> Result<Value> {
 		self.check(run)?;
 		if !arguments.is_object() {
-			return Err(Error::Invalid("tool arguments must be an object".into()));
+			return Err(OutsideRefusal::ArgumentsNotObject.error().into());
 		}
 		// Approval is read again at every call, so a withdrawn approval stops a running session's
 		// use at once.
 		if !self.host.approved().await? {
-			return Err(Error::Invalid(format!(
-				"MCP_STDIO_NOT_APPROVED: the Tenant does not approve the mcp_stdio group ({NOT_APPROVED})"
-			)));
+			return Err(OutsideRefusal::StdioNotApproved.error().into());
 		}
 		self.host.admit_call().await?;
 		let mut opened = self
@@ -636,9 +637,11 @@ impl StdioPluginSessions for RunStdio {
 		// Every call checks the tool the Run pinned (ADR 0073), not only the call that started
 		// the session: a kept session must not run a tool whose schema changed.
 		if session.digests.get(tool).map(String::as_str) != Some(schema_digest) {
-			return Err(Error::Invalid(format!(
-				"CAPABILITY_CHANGED: the server no longer offers {tool} as pinned"
-			)));
+			return Err(OutsideRefusal::CapabilityChanged {
+				tool: tool.to_owned(),
+			}
+			.error()
+			.into());
 		}
 		let message = session.request("tools/call", json!({"name": tool, "arguments": arguments}));
 		let reply = opened
@@ -668,7 +671,9 @@ impl StdioPluginSessions for RunStdio {
 				code: ExecutionPodErrorCode::InvalidRequest,
 				message,
 				..
-			}) => Err(Error::Invalid(format!("MCP_REQUEST_INVALID: {message}"))),
+			}) => Err(OutsideRefusal::StdioRequestInvalid { words: message }
+				.error()
+				.into()),
 			Err(error) => {
 				// The helper ends a session whose call failed; the request may have reached the
 				// server, so it is reconciled and never sent again. The stop makes sure it ended.
@@ -756,7 +761,10 @@ fn call_result(message: Value) -> Result<Value> {
 			.take_while(|end| *end <= MAX_ERROR_MESSAGE)
 			.last()
 			.unwrap_or(0);
-		return Ok(json!({"error": {"kind": "mcp_error", "message": &text[..end]}}));
+		let words = text[..end].to_owned();
+		let receipt = json!({"error": {"kind": "mcp_error", "message": words}});
+		// The server answered, so the failure is known.
+		return Ok(OutsideRefusal::ProtocolError { words }.mark(Ended::Failed, receipt));
 	}
 	// The server answered something that is not a response; whether the call ran is unknown.
 	Err(Error::upstream(

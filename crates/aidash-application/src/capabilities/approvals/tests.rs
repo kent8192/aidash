@@ -2670,7 +2670,9 @@ mod home {
 		};
 		assert!(matches!(
 			home_begin(&mut scope, &run, Uuid::nil(), other).await,
-			Err(Error::Domain(aidash_domain::Error::Conflict(code))) if code == "OUTBOUND_ORIGIN_DENIED"
+			Err(Error::ToolRefused(refusal))
+				if aidash_domain::tool::outside::OutsideRefusal::named(&refusal)
+					== Some(&aidash_domain::tool::outside::OutsideRefusal::OutboundOriginDenied)
 		));
 		assert!(scope.records.is_empty());
 		// No policy of this Node lets the Run request it.

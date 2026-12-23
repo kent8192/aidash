@@ -1,6 +1,7 @@
 //! Durable operations required by the agent use case. Implementations retain
 //! lease/revision fences, transaction-scoped authority, audit, and outbox writes.
 use crate::{Result, ports::ModelProvider};
+use aidash_domain::tool::outside::mcp::McpFailure;
 use aidash_domain::{
 	model::ModelConfig,
 	provider::{
@@ -554,9 +555,7 @@ pub trait ExecutionStore: Send + Sync {
 		_name: &str,
 		_input: &Value,
 	) -> Result<Option<Value>> {
-		Err(crate::Error::Invalid(
-			"MCP_INFERENCE_JOURNAL_UNAVAILABLE".into(),
-		))
+		Err(McpFailure::InferenceJournalUnavailable.error().into())
 	}
 	async fn invocation_start(
 		&self,

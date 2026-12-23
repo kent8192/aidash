@@ -183,9 +183,12 @@ async fn preinstalled_reads_require_a_positive_hint_before_dispatch(
 	if dispatched {
 		assert_eq!(result.unwrap()["content"][0]["text"], "remote result");
 	} else {
-		assert!(
-			matches!(result, Err(Error::Invalid(message)) if message.contains("no longer declares"))
-		);
+		assert!(matches!(
+			result,
+			Err(Error::ToolRefused(refusal))
+				if aidash_domain::tool::outside::OutsideRefusal::named(&refusal)
+					== Some(&aidash_domain::tool::outside::OutsideRefusal::NoLongerReadOnly)
+		));
 	}
 }
 

@@ -473,6 +473,104 @@ impl Row {
 }
 
 impl PodFault {
+	/// Whether the Deployment did not serve the call, rather than the call being refused. The
+	/// repeat guard does not count these against the Agent.
+	fn outage(&self) -> bool {
+		match self {
+			Self::SearchStalled { .. }
+			| Self::TaskPodPlacementChanged
+			| Self::TaskPodStopped
+			| Self::CapabilitiesDisabled
+			| Self::TaskCapacityExhausted
+			| Self::SpaceBaseStagingStalled
+			| Self::PodAdmissionFailed { .. } => true,
+			Self::ReferenceUnavailable { .. }
+			| Self::FileUnavailable
+			| Self::RetiredFileTool { .. }
+			| Self::BindingChanged
+			| Self::RuntimeUnavailable { .. }
+			| Self::InputUnreadable { .. }
+			| Self::IdempotencyKeyNotUuid
+			| Self::PatchNotText
+			| Self::NoScratchTree { .. }
+			| Self::AttachmentSelectorNotAlone
+			| Self::AttachmentNeedsPageImage
+			| Self::ReferenceDocumentAsModelInput
+			| Self::UnsupportedSearchScope
+			| Self::NoRunModel
+			| Self::PageImageWithByteRange
+			| Self::FileChanged
+			| Self::ModelInputNeedsDigest
+			| Self::PageImageFromOtherSource
+			| Self::ScratchPageImage
+			| Self::InvalidReadRange
+			| Self::ReadTimeLimit
+			| Self::NotUtf8AtOffset
+			| Self::ReadBudget
+			| Self::InvalidSearchBudget
+			| Self::InvalidScratchSearchBudget
+			| Self::InvalidRegex
+			| Self::InvalidGlob
+			| Self::InvalidCursor
+			| Self::StaleCursor
+			| Self::SearchResultTooLarge { .. }
+			| Self::SearchedFileNotUtf8
+			| Self::SearchLineLimit
+			| Self::MessageFileIndex
+			| Self::RunNotActive
+			| Self::ScratchContextChanged { .. }
+			| Self::PlacementContextChanged { .. }
+			| Self::SpaceChangedBeforePlacement
+			| Self::ScratchAccessDenied { .. }
+			| Self::ScratchImageWithRange
+			| Self::UnsupportedScratchImage
+			| Self::ScratchFileTooLarge
+			| Self::NotARegularFile { .. }
+			| Self::ObjectIntegrity
+			| Self::CopyWouldDisclose
+			| Self::AttachmentIdInvalid
+			| Self::AttachmentCopyKeyNotUuid
+			| Self::AttachmentFilenameMissing
+			| Self::CopyOutsideTaskLayer { .. }
+			| Self::ExpectedDigestInvalid
+			| Self::AttachmentDigestMismatch { .. }
+			| Self::PreviewUnavailable
+			| Self::PreviewCommandEmpty
+			| Self::PreviewPortPrivileged
+			| Self::PreviewPortNotAllowed { .. }
+			| Self::VolumeChangedBeforePatch
+			| Self::Runner { .. }
+			| Self::InvalidShellLimit { .. }
+			| Self::ShellCommandTooLong { .. }
+			| Self::InvalidBackgroundOptions
+			| Self::IdempotencyConflict
+			| Self::BackgroundTimeLimitRequired
+			| Self::BackgroundTimeLimitExceeded { .. }
+			| Self::OperationUnavailable
+			| Self::ProcessUnavailable { .. }
+			| Self::InvalidLogStream
+			| Self::InvalidLogLimit { .. }
+			| Self::ScratchSpaceUnavailable
+			| Self::ExecutionPathRemoved
+			| Self::SessionReset { .. }
+			| Self::PatchGrammar
+			| Self::DuplicatePatchPath { .. }
+			| Self::PatchDeleteOnlyRequired { .. }
+			| Self::BrowserUnavailable
+			| Self::NotABrowserTool { .. }
+			| Self::BrowserArgumentsNotObject
+			| Self::BrowserRequestInvalid { .. }
+			| Self::CapabilityLoadedThisResponse { .. }
+			| Self::CapabilityNotLoaded { .. }
+			| Self::CapabilityRequestRefused { .. }
+			| Self::AccessRefused { .. }
+			| Self::NotFoundElsewhere { .. }
+			| Self::ConflictElsewhere { .. }
+			| Self::InvalidElsewhere { .. }
+			| Self::Unclassified { .. } => false,
+		}
+	}
+
 	fn row(&self) -> Row {
 		use FaultKind::{Conflict, Forbidden, Invalid, NotFound};
 		use SameCall::{FailsAgain, MaySucceed, Unknown};
@@ -1719,6 +1817,16 @@ impl Explain for PodFault {
 	}
 }
 
+impl PodCause {
+	/// Whether the Deployment did not serve a call that ran nothing.
+	pub(crate) fn outage(&self) -> bool {
+		match self {
+			Self::Refused(fault) => fault.outage(),
+			Self::Ended(_) => false,
+		}
+	}
+}
+
 impl ReceiptRefusal {
 	/// The typed fault a refusal of this family carries.
 	pub fn pod_fault(&self) -> Option<&PodFault> {
@@ -1728,7 +1836,8 @@ impl ReceiptRefusal {
 			| Self::Team(_)
 			| Self::Data(_)
 			| Self::Coordination(_)
-			| Self::Knowledge(_) => None,
+			| Self::Knowledge(_)
+			| Self::Outside(_) => None,
 		}
 	}
 }

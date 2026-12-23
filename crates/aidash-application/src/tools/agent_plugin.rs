@@ -206,9 +206,9 @@ impl ExecutionTool for McpPluginTool {
 	fn agent_result(
 		&self,
 		receipt: Value,
-		replay_safe: bool,
+		_replay_safe: bool,
 	) -> aidash_domain::agent_result::AgentResult {
-		aidash_domain::agent_result::AgentResult::from_transport(receipt, replay_safe)
+		aidash_domain::agent_result::AgentResult::from_transport(receipt)
 	}
 	fn mcp_rounds(&self) -> bool {
 		true
@@ -347,9 +347,9 @@ impl ExecutionTool for StdioPluginTool {
 	fn agent_result(
 		&self,
 		receipt: Value,
-		replay_safe: bool,
+		_replay_safe: bool,
 	) -> aidash_domain::agent_result::AgentResult {
-		aidash_domain::agent_result::AgentResult::from_transport(receipt, replay_safe)
+		aidash_domain::agent_result::AgentResult::from_transport(receipt)
 	}
 	fn specification(&self) -> ToolSpec {
 		pinned_specification(&self.tool)

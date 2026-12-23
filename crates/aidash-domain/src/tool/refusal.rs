@@ -148,6 +148,8 @@ pub enum ReceiptRefusal {
 	Pod(crate::capabilities::faults::PodCause),
 	/// A memory, journal, Playbook, Skill, capability or `workspace_search` call.
 	Knowledge(KnowledgeRefusal),
+	/// A call that leaves Aidash (#2199).
+	Outside(super::outside::OutsideRefusal),
 }
 
 impl Explain for ReceiptRefusal {
@@ -158,6 +160,7 @@ impl Explain for ReceiptRefusal {
 			Self::Coordination(refusal) => refusal.explain(),
 			Self::Pod(cause) => cause.explain(),
 			Self::Knowledge(refusal) => refusal.explain(),
+			Self::Outside(refusal) => refusal.explain(),
 		}
 	}
 }
@@ -166,6 +169,25 @@ impl ReceiptRefusal {
 	/// The refusal's own sentence, for people and the HTTP API.
 	pub fn message(&self) -> String {
 		self.explain().message().to_string()
+	}
+
+	/// Whether something the call depends on did not answer, rather than the call being refused.
+	fn outage(&self) -> bool {
+		match self {
+			Self::Team(_) | Self::Data(_) | Self::Coordination(_) | Self::Knowledge(_) => false,
+			Self::Pod(cause) => cause.outage(),
+			Self::Outside(refusal) => refusal.outage(),
+		}
+	}
+
+	/// The result of a call that ended with this refusal before anything ran. An outage is a
+	/// failure, because the repeat guard counts every rejection as the Agent's own repetition.
+	pub fn nothing_ran(&self) -> AgentResult {
+		if self.outage() {
+			AgentResult::failed(self, false)
+		} else {
+			AgentResult::rejected(self)
+		}
 	}
 
 	/// The result of a receipt that names its refusal. A `refused` or `blocked` receipt ran
@@ -177,7 +199,7 @@ impl ReceiptRefusal {
 		let part_committed = receipt.get(PART_COMMITTED) == Some(&Value::Bool(true));
 		match status {
 			"refused" | "blocked" if part_committed => Some(AgentResult::failed(&refusal, true)),
-			"refused" | "blocked" => Some(AgentResult::rejected(&refusal)),
+			"refused" | "blocked" => Some(refusal.nothing_ran()),
 			"failed" | "conflict" => Some(AgentResult::failed(&refusal, true)),
 			"uncertain" => Some(AgentResult::uncertain(&refusal)),
 			_ => None,

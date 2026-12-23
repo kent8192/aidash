@@ -211,19 +211,19 @@ async fn external_agent_alias_checks_its_admitted_source_before_dispatch(
 	repository.direction = Some((Some(message), "Create an editable deck.".into()));
 	assert!(matches!(
 		super::authorize(&repository, &run, &agent, &call, &contract).await,
-		Err(Error::Invalid(_))
+		Err(Error::ToolRefused(_))
 	));
 	call.arguments["direction"] = json!("Use Claude Code for the slides.");
 	repository.direction = None;
 	// An alias and a believable model-supplied quote grant nothing by themselves.
 	assert!(matches!(
 		super::authorize(&repository, &run, &agent, &call, &contract).await,
-		Err(Error::Invalid(_))
+		Err(Error::ToolRefused(_))
 	));
 	repository.direction = Some((Some(message), "> Use Claude Code for the slides.".into()));
 	assert!(matches!(
 		super::authorize(&repository, &run, &agent, &call, &contract).await,
-		Err(Error::Invalid(_))
+		Err(Error::ToolRefused(_))
 	));
 	repository.direction = Some((Some(message), "Use Claude Code for the slides.".into()));
 	super::authorize(&repository, &run, &agent, &call, &contract)
@@ -246,7 +246,7 @@ async fn external_agent_alias_checks_its_admitted_source_before_dispatch(
 	call.arguments["harness"] = json!("codex");
 	assert!(matches!(
 		super::authorize(&repository, &run, &agent, &call, &contract).await,
-		Err(Error::Invalid(_))
+		Err(Error::ToolRefused(_))
 	));
 }
 

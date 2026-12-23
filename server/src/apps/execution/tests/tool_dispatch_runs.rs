@@ -66,13 +66,21 @@ async fn run_to_end(fixture: &ApplicationFixture, endpoint: &str, limit: Duratio
 	}
 }
 
-fn tool_results(run: &Value) -> Vec<Value> {
+/// The results as the Run keeps them and the model reads them.
+fn stored_results(run: &Value) -> Vec<Value> {
 	run["context"]["history"]
 		.as_array()
 		.unwrap()
 		.iter()
 		.filter(|entry| entry["event"]["kind"] == "tool")
-		.map(|entry| common::tool_receipt(&entry["event"]["result"]))
+		.map(|entry| entry["event"]["result"].clone())
+		.collect()
+}
+
+fn tool_results(run: &Value) -> Vec<Value> {
+	stored_results(run)
+		.iter()
+		.map(common::tool_receipt)
 		.collect()
 }
 
@@ -94,9 +102,22 @@ async fn a_failed_call_goes_back_to_the_model_and_the_run_goes_on(
 	let run = run_to_end(&fixture, &server.url(), Duration::from_secs(60)).await;
 	// Assert
 	assert_eq!(run["phase"], "COMPLETED", "{}", run["error"]);
-	let results = tool_results(&run);
+	let results = stored_results(&run);
 	assert_eq!(results.len(), 1, "{results:?}");
-	assert_eq!(results[0]["error"]["status"], 422, "{}", results[0]);
+	let result = &results[0];
+	assert_eq!(result["status"], "failed", "{result}");
+	assert_eq!(result["error"]["code"], "tool_http_status", "{result}");
+	assert_eq!(
+		result["error"]["message"], "The tool's service answered with HTTP status 422.",
+		"{result}"
+	);
+	assert!(
+		result["error"]["quotes"][0]["text"]
+			.as_str()
+			.unwrap()
+			.contains("order o-1 does not exist"),
+		"the service's words are a quote: {result}"
+	);
 	assert_eq!(
 		server.calls_to("/effect").count(),
 		1,

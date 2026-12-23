@@ -19,11 +19,14 @@ impl Tool for CoreTool {
 		receipt: Value,
 		replay_safe: bool,
 	) -> aidash_domain::agent_result::AgentResult {
+		use aidash_domain::tool::outside::{external_agent, outbound};
 		if aidash_domain::capabilities::faults::covers(self.name) {
 			return aidash_domain::capabilities::faults::result_of(self.name, receipt, replay_safe);
 		}
-		aidash_domain::tool::ReceiptRefusal::result(&receipt).unwrap_or_else(|| {
-			aidash_domain::agent_result::AgentResult::from_untyped(receipt, replay_safe)
+		aidash_domain::tool::ReceiptRefusal::result(&receipt).unwrap_or_else(|| match self.name {
+			"outbound_get" => outbound::result(receipt),
+			aidash_domain::external_agent::TOOL => external_agent::result(receipt),
+			_ => aidash_domain::agent_result::AgentResult::from_untyped(receipt, replay_safe),
 		})
 	}
 	fn contract(&self) -> aidash_domain::tool::ToolContract {
@@ -72,10 +75,11 @@ impl CoreTool {
 		}
 		if self.name == "mcp_stdio" {
 			// The group only carries the Tenant's approval (ADR 0073).
-			return Err(Error::Invalid(
-				"mcp_stdio has no call of its own: call the stdio servers' tools by their names"
+			return Err(
+				aidash_domain::tool::outside::OutsideRefusal::StdioGroupNotCallable
+					.error()
 					.into(),
-			));
+			);
 		}
 		let Some(authority) = ctx.home.tool_authority() else {
 			return Err(Error::Forbidden);

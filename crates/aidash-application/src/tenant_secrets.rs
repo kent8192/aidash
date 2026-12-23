@@ -323,7 +323,14 @@ pub fn personal_error_value(error: &Error) -> Option<serde_json::Value> {
 		return None;
 	};
 	let value: serde_json::Value = serde_json::from_str(message).ok()?;
-	(value["error"] == UNAVAILABLE && value["hint"].is_string()).then_some(value)
+	if value["error"] != UNAVAILABLE {
+		return None;
+	}
+	let hint = value["hint"].as_str()?.to_owned();
+	Some(
+		aidash_domain::tool::outside::OutsideRefusal::SecretUnavailable { hint: Some(hint) }
+			.mark(aidash_domain::tool::outside::Ended::Refused, value),
+	)
 }
 
 pub struct Service {

@@ -4,6 +4,7 @@ use aidash_application::{
 	tenant_secrets::{CallSecret, SecretRecord},
 };
 use aidash_domain::agent_result::OUTSIDE_BODY;
+use aidash_domain::tool::outside::{Ended, OutsideRefusal};
 use secrecy::SecretString;
 use std::sync::Arc;
 #[rstest::rstest]
@@ -32,7 +33,15 @@ async fn web_fetch_retries_transient_statuses_and_reports_terminal_source_reject
 		let response = client.get(url.clone()).send().await.unwrap();
 		assert_eq!(
 			web_fetch_response(response, &url).await.unwrap(),
-			json!({"ok":false,"error":{"kind":"http_status","url":url.as_str(),"status":status}})
+			OutsideRefusal::ServiceStatus {
+				status,
+				body: None,
+				change_may_have_started: false,
+			}
+			.mark(
+				Ended::Failed,
+				json!({"ok":false,"error":{"kind":"http_status","url":url.as_str(),"status":status}}),
+			)
 		);
 	}
 	for status in [408, 429, 500] {
@@ -319,7 +328,13 @@ mod destinations {
 			.unwrap();
 		assert_eq!(
 			rejected,
-			json!({"error":{"kind":"mcp_error","message":"call rejected"}})
+			OutsideRefusal::ProtocolError {
+				words: "call rejected".into(),
+			}
+			.mark(
+				Ended::Failed,
+				json!({"error":{"kind":"mcp_error","message":"call rejected"}}),
+			)
 		);
 		server.abort();
 	}
@@ -522,7 +537,7 @@ mod destinations {
 			.unwrap();
 
 		assert_eq!(
-			AgentResult::from_transport(receipt, false),
+			AgentResult::from_transport(receipt),
 			AgentResult::Done {
 				data: json!({"status":"blocked"})
 			}
@@ -621,7 +636,15 @@ mod destinations {
 			.unwrap();
 		assert_eq!(
 			result,
-			json!({"error":{"kind":"http_status","status":422,"body":"invalid input"}})
+			OutsideRefusal::ServiceStatus {
+				status: 422,
+				body: Some("invalid input".into()),
+				change_may_have_started: false,
+			}
+			.mark(
+				Ended::Failed,
+				json!({"error":{"kind":"http_status","status":422,"body":"invalid input"}}),
+			)
 		);
 		let truncated =
 			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(

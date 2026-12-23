@@ -7,6 +7,7 @@ use aidash_application::{
 	tenant_secrets::CallSecret, tools::required,
 };
 use aidash_domain::agent_result::{CHANGE_MAY_HAVE_STARTED, outside_body};
+use aidash_domain::tool::outside::{Ended, OutsideRefusal};
 use aidash_domain::{keyless::Destination, tool::ToolConfig};
 use async_trait::async_trait;
 use rmcp::{
@@ -167,8 +168,8 @@ impl ToolClients {
 fn tool_destination(origins: &KeylessAccess, endpoint: &str) -> Result<Destination> {
 	let destination = origins.destination(endpoint)?;
 	if destination == Destination::PublicOnly {
-		let url = reqwest::Url::parse(endpoint)
-			.map_err(|_| Error::Invalid("invalid tool endpoint URL".into()))?;
+		let url =
+			reqwest::Url::parse(endpoint).map_err(|_| refused(OutsideRefusal::EndpointInvalid))?;
 		if url.scheme() != "https" {
 			return Err(Error::Forbidden);
 		}
@@ -276,17 +277,11 @@ impl ToolTransport for HttpTools {
 							| CallSecret::BrokeredConnection { record, .. },
 						) if record.resource
 							== aidash_domain::oauth_connections::canonical_resource(resource)? => {}
-						_ => {
-							return Err(Error::Invalid(
-								aidash_domain::oauth_connections::reconnect(resource),
-							));
-						}
+						_ => return Err(unusable(resource)),
 					}
 				}
 				let failed = |error| match oauth_connection {
-					Some(resource) => {
-						Error::Invalid(aidash_domain::oauth_connections::reconnect(resource))
-					}
+					Some(resource) => unusable(resource),
 					None => auth::source_error(error, endpoint),
 				};
 				let request = if let Some(
@@ -307,7 +302,7 @@ impl ToolTransport for HttpTools {
 					let mut url = broker::forward_url(&route.base, &rest)?;
 					if oauth_connection.is_some() {
 						let endpoint = reqwest::Url::parse(endpoint)
-							.map_err(|_| Error::Invalid("Invalid HTTP tool endpoint.".into()))?;
+							.map_err(|_| refused(OutsideRefusal::EndpointInvalid))?;
 						url.set_query(endpoint.query());
 					}
 					self.clients
@@ -389,11 +384,11 @@ impl ToolTransport for HttpTools {
 								let remaining = 4096 - body.len();
 								body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
 							}
-							let mut error = json!({"kind":"http_status","status":status.as_u16(),"body":bounded_tool_body(&body)});
-							if unsafe_failure {
-								error["message"] = json!(CHANGE_MAY_HAVE_STARTED);
-							}
-							return Ok(json!({"error":error}));
+							return Ok(status_receipt(
+								status.as_u16(),
+								bounded_tool_body(&body),
+								unsafe_failure,
+							));
 						}
 						if !response.status().is_success() {
 							return Err(Error::upstream(
@@ -435,7 +430,7 @@ impl ToolTransport for HttpTools {
 				let mut args = input
 					.as_object()
 					.cloned()
-					.ok_or_else(|| Error::Invalid("tool arguments must be an object".into()))?;
+					.ok_or_else(|| refused(OutsideRefusal::ArgumentsNotObject))?;
 				if let Some(argument) = idempotency_argument {
 					args.insert(argument.clone(), json!(key));
 				}
@@ -487,9 +482,7 @@ impl ToolTransport for HttpTools {
 					value => value,
 				}
 			}
-			_ => Err(Error::Invalid(
-				"tool configuration has no external transport".into(),
-			)),
+			_ => Err(refused(OutsideRefusal::TransportUnconfigured)),
 		}
 	}
 }
@@ -533,9 +526,7 @@ async fn mcp_call(call: McpCall<'_>) -> Result<Value> {
 		if !matches!(hint, Ok(Some(true))) {
 			let _ = service.cancel().await;
 			return match hint {
-				Ok(_) => Err(Error::Invalid(
-					"The preinstalled MCP tool no longer declares a read-only operation.".into(),
-				)),
+				Ok(_) => Err(refused(OutsideRefusal::NoLongerReadOnly)),
 				Err(error) => tool_setup_failure(error, replay_safe),
 			};
 		}
@@ -551,11 +542,46 @@ async fn mcp_call(call: McpCall<'_>) -> Result<Value> {
 	}
 }
 
-pub(crate) fn tool_policy_refusal() -> Value {
-	json!({"error":{"kind":"outbound_policy","message":"The deployment's outbound policy refused this destination."}})
+/// The error of a call refused before anything was sent.
+fn refused(refusal: OutsideRefusal) -> Error {
+	refusal.error().into()
 }
+
+/// The call of a tool bound to an OAuth Connection that cannot be used.
+fn unusable(resource: &str) -> Error {
+	refused(OutsideRefusal::OauthConnectionUnusable {
+		resource: resource.to_owned(),
+	})
+}
+
+/// The receipt of an HTTP error status the tool's service answered with.
+fn status_receipt(status: u16, body: String, change_may_have_started: bool) -> Value {
+	let mut error = json!({"kind":"http_status","status":status,"body":body});
+	let ended = if change_may_have_started {
+		error["message"] = json!(CHANGE_MAY_HAVE_STARTED);
+		Ended::Uncertain
+	} else {
+		Ended::Failed
+	};
+	OutsideRefusal::ServiceStatus {
+		status,
+		body: Some(body),
+		change_may_have_started,
+	}
+	.mark(ended, json!({"error":error}))
+}
+
+pub(crate) fn tool_policy_refusal() -> Value {
+	OutsideRefusal::OutboundPolicy.mark(
+		Ended::Refused,
+		json!({"error":{"kind":"outbound_policy","message":"The deployment's outbound policy refused this destination."}}),
+	)
+}
+
 pub(crate) fn mcp_protocol_failure(message: &str) -> Value {
-	json!({"error":{"kind":"mcp_error","message":bounded_tool_body(message.as_bytes())}})
+	let words = bounded_tool_body(message.as_bytes());
+	let receipt = json!({"error":{"kind":"mcp_error","message":words}});
+	OutsideRefusal::ProtocolError { words }.mark(Ended::Failed, receipt)
 }
 pub(crate) fn mcp_protocol_result(message: &str) -> Result<Value> {
 	match mcp_sse_outcome(message) {
@@ -615,11 +641,7 @@ pub(crate) fn tool_service_failure(error: Error, replay_safe: bool) -> Result<Va
 					retry_after,
 				})
 			} else {
-				let mut detail = json!({"kind":"http_status","status":status,"body":body});
-				if status >= 500 {
-					detail["message"] = json!(CHANGE_MAY_HAVE_STARTED);
-				}
-				Ok(json!({"error":detail}))
+				Ok(status_receipt(status, body, status >= 500))
 			}
 		}
 		Error::Forbidden | Error::ForbiddenBecause(_) => Ok(tool_policy_refusal()),
@@ -1075,15 +1097,23 @@ async fn web_fetch_response(mut response: reqwest::Response, url: &reqwest::Url)
 		// These terminal source rejections are evidence the agent can work around.
 		// Other errors, including transient 408/429 responses, retain worker retries.
 		let url = &url.as_str()[..bounded_utf8_end(url.as_str(), 0, 2048)];
-		return Ok(
-			json!({"ok":false,"error":{"kind":"http_status","url":url,"status":status.as_u16()}}),
-		);
+		let status = status.as_u16();
+		return Ok(OutsideRefusal::ServiceStatus {
+			status,
+			body: None,
+			change_may_have_started: false,
+		}
+		.mark(
+			Ended::Failed,
+			json!({"ok":false,"error":{"kind":"http_status","url":url,"status":status}}),
+		));
 	}
 	response.error_for_status_ref().map_err(crate::http_error)?;
 	let mut bytes = Vec::new();
 	while let Some(chunk) = response.chunk().await.map_err(crate::http_error)? {
 		if bytes.len() + chunk.len() > 256_000 {
-			return Err(Error::Invalid("tool response exceeds 256 KB".into()));
+			// The request was sent and answered; only its content is not read.
+			return Ok(OutsideRefusal::ResponseTooLarge.receipt(Ended::Failed));
 		}
 		bytes.extend_from_slice(&chunk);
 	}

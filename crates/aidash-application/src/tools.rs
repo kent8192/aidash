@@ -10,7 +10,7 @@ use aidash_domain::{
 	NewTask, Run, coordination,
 	provider::ToolSpec,
 	registry::{EntityRef, Entry, Search},
-	tool::{KnowledgeRefusal, Settlement, ToolConfig},
+	tool::{KnowledgeRefusal, Settlement, ToolConfig, outside::OutsideRefusal},
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -301,11 +301,7 @@ fn tenant_secret_call(config: &ToolConfig, run: &Run, endpoint: &str) -> Result<
 		ToolConfig::Mcp { .. } => {
 			vec!["POST".to_owned(), "GET".to_owned(), "DELETE".to_owned()]
 		}
-		_ => {
-			return Err(Error::Invalid(
-				"tool configuration has no external transport".into(),
-			));
-		}
+		_ => return Err(OutsideRefusal::TransportUnconfigured.error().into()),
 	};
 	Ok(SecretCall {
 		destination: endpoint_destination(endpoint)?,
@@ -340,10 +336,9 @@ async fn connection_for(
 }
 
 pub fn validate_native_http_url(raw: &str, allowed_hosts: &[String]) -> Result<url::Url> {
-	let url = url::Url::parse(raw).map_err(|_| Error::Invalid("invalid URL".into()))?;
-	let host = url
-		.host_str()
-		.ok_or_else(|| Error::Invalid("invalid URL host".into()))?;
+	let invalid = || Error::from(OutsideRefusal::UrlInvalid.error());
+	let url = url::Url::parse(raw).map_err(|_| invalid())?;
+	let host = url.host_str().ok_or_else(invalid)?;
 	if url.scheme() != "https"
 		|| url.port_or_known_default() != Some(443)
 		|| !matches!(url.host(), Some(url::Host::Domain(_)))
@@ -351,9 +346,7 @@ pub fn validate_native_http_url(raw: &str, allowed_hosts: &[String]) -> Result<u
 		|| !url.username().is_empty()
 		|| url.password().is_some()
 	{
-		return Err(Error::Invalid(
-			"URL is outside the tool's configured public HTTPS hosts".into(),
-		));
+		return Err(OutsideRefusal::UrlNotAllowed.error().into());
 	}
 	Ok(url)
 }
@@ -376,17 +369,13 @@ impl Plugin {
 
 	/// A tool that leaves Aidash is read by what its transport knows; `echo` and a
 	/// delegation answer in Aidash's own fixed shape.
-	pub fn agent_result(
-		&self,
-		receipt: Value,
-		replay_safe: bool,
-	) -> aidash_domain::agent_result::AgentResult {
+	pub fn agent_result(&self, receipt: Value) -> aidash_domain::agent_result::AgentResult {
 		match &self.config {
 			ToolConfig::Http { .. } | ToolConfig::Mcp { .. } => {
-				aidash_domain::agent_result::AgentResult::from_transport(receipt, replay_safe)
+				aidash_domain::agent_result::AgentResult::from_transport(receipt)
 			}
 			ToolConfig::Native { operation, .. } if operation == "http_get" => {
-				aidash_domain::agent_result::AgentResult::from_transport(receipt, replay_safe)
+				aidash_domain::agent_result::AgentResult::from_transport(receipt)
 			}
 			ToolConfig::Native { .. } => {
 				aidash_domain::agent_result::AgentResult::Done { data: receipt }
@@ -416,7 +405,7 @@ impl Plugin {
 					.invoke(outside, &self.config, input, key, None)
 					.await
 			}
-			ToolConfig::Native { .. } => Err(Error::Invalid("unknown native tool".into())),
+			ToolConfig::Native { .. } => Err(OutsideRefusal::NativeToolUnknown.error().into()),
 			ToolConfig::Http { secret_owner, .. } | ToolConfig::Mcp { secret_owner, .. } => {
 				let preinstalled = crate::registry::system::is_external_preinstalled(&self.entry);
 				let (endpoint, tool_name, kind, secret) = match &self.config {
@@ -527,9 +516,12 @@ impl Plugin {
 							)
 							.await
 							.map_err(|_| {
-								Error::Invalid(aidash_domain::oauth_connections::reconnect(
-									resource,
-								))
+								Error::from(
+									OutsideRefusal::OauthConnectionUnusable {
+										resource: resource.clone(),
+									}
+									.error(),
+								)
 							})?,
 					)
 				} else if matches!(self.config, ToolConfig::Mcp { .. }) || preinstalled {
@@ -582,8 +574,14 @@ impl Plugin {
 					.await
 			}
 			ToolConfig::Agent { node_id, agent } => {
-				let mut input: NewTask =
-					serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
+				let mut input: NewTask = serde_json::from_value(input).map_err(|error| {
+					Error::from(
+						OutsideRefusal::Arguments {
+							words: error.to_string(),
+						}
+						.error(),
+					)
+				})?;
 				if input.task_model.is_none() {
 					input.task_model = child_task_model(ctx.run, &Value::Null)?;
 				}
