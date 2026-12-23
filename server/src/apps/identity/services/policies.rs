@@ -2488,13 +2488,16 @@ impl PolicyAdministration {
 				.store
 				.control_pool
 				.scoped_with(outside, &scope, async |tx| {
-					crate::apps::identity::repositories::lock_replaced_policy(
+					let refusal = crate::apps::identity::repositories::lock_replaced_policy(
 						tx.as_mut(),
 						&tenant,
 						expected_revision,
 					)
 					.await?;
 					origin.require_deployment_administrator(tx, true).await?;
+					if let Some(refusal) = refusal {
+						return Err(refusal);
+					}
 					crate::apps::identity::repositories::replace_policy_in(
 						tx.as_mut(),
 						&tenant,
