@@ -1415,6 +1415,55 @@ async fn summary_respects_the_thread_of_a_message_read(
 }
 
 #[rstest]
+#[tokio::test]
+async fn large_run_messages_preserve_pinned_native_attachments(mut canonical: Fixture) {
+	use aidash_domain::projection::rollout::{Features, Pin};
+	let state = Arc::get_mut(&mut canonical.backend.0).unwrap();
+	state.instructions = "x".repeat(87_000);
+	canonical.backend.0.task.lock().unwrap().description = "d".repeat(20_000);
+	canonical.run.context.native_revision = ProjectionVersion::NativeV5;
+	canonical.run.context.cache_pin = Some(Pin {
+		features: Features {
+			rendering: true,
+			..Default::default()
+		},
+		salt_version: 1,
+		task_state: true,
+	});
+	// Step 1: empty run_messages.
+	assert!(advance_sources(&mut canonical).await.is_err());
+	keep_step_state(
+		&mut canonical.run,
+		&canonical.backend.0.requests.lock().unwrap()[0],
+	);
+	canonical.run.step += 1;
+	// Step 2: large inlined run_messages batch (within run_message_limit 16_000)
+	// that pushes headroom below step 1's quota if message_size is subtracted.
+	let large_message = "m".repeat(15_000);
+	canonical.backend.add_input(&large_message);
+	assert!(advance_sources(&mut canonical).await.is_err());
+
+	let requests = canonical.backend.0.requests.lock().unwrap();
+	assert_eq!(requests.len(), 2);
+	assert!(
+		requests[1]
+			.input_body()
+			.to_string()
+			.contains(&"m".repeat(200))
+	);
+	let first = serde_json::to_vec(&native_context(&requests[0]).attachments).unwrap();
+	let second = serde_json::to_vec(&native_context(&requests[1]).attachments).unwrap();
+	assert!(
+		first.len() < 20_000,
+		"expected step 1 snapshot to be bounded by headroom"
+	);
+	assert_eq!(
+		second, first,
+		"large run_messages must not shrink Run-stable NativeContext.attachments"
+	);
+}
+
+#[rstest]
 #[case::pinned_rendering(ProjectionVersion::NativeV5, Some(aidash_domain::projection::rollout::Features {
 	rendering: true,
 	..Default::default()
