@@ -127,7 +127,7 @@ pub async fn spec_of_place(
 
 /// Trial `id` as this person may use it now. A trial ends when its version goes
 /// into service or is withdrawn, or when the person may no longer approve it.
-pub async fn load(access: &mut Access, id: Uuid) -> Result<Option<OpenTrial>> {
+pub(crate) async fn load(access: &mut Access, id: Uuid) -> Result<Option<OpenTrial>> {
 	let (tenant, subject) = (
 		access.identity.tenant.clone(),
 		access.identity.subject.clone(),
