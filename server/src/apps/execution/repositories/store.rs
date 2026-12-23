@@ -5446,7 +5446,9 @@ impl Store {
 		let values = reinhardt::db::orm::execution::convert_values(values);
 		let row = self
 			.pool
-			.atomic(scope, async |tx| Ok(tx.as_mut().fetch_optional(&sql, values).await?))
+			.atomic(scope, async |tx| {
+				Ok(tx.as_mut().fetch_optional(&sql, values).await?)
+			})
 			.await?;
 		super::outages::turn(row, run, now)
 	}
