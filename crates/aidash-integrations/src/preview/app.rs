@@ -6,7 +6,8 @@ use super::{
 	forwarded_request_header, forwarded_response_header, plain,
 };
 use aidash_application::preview::{
-	AppEventStream, AppProxyTarget, AppStaticAsset, Authority, MAX_PAGE_BYTES,
+	AppChangeFeed, AppEventStream, AppNotice, AppProxyTarget, AppStaticAsset, Authority,
+	MAX_PAGE_BYTES,
 };
 use aidash_domain::{
 	app_api::AidashDataKind,
@@ -20,7 +21,6 @@ use http_body_util::{BodyExt, StreamBody};
 use hyper::{HeaderMap, Method, Request, Response, StatusCode, body::Frame, header};
 use sha2::{Digest as _, Sha256};
 use std::time::Duration;
-use tokio::sync::mpsc;
 
 const APP_THEME_PATH: &str = "/_aidash/theme.css";
 const APP_BRIDGE_PATH: &str = "/_aidash/bridge.js";
@@ -29,6 +29,8 @@ const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 const STATIC_CACHE_CONTROL: &str = "private, max-age=60";
 const EVENTS_RETRY_MS: u32 = 15_000;
 const EVENTS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
+/// How often an open page's stream looks for changes.
+const EVENTS_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const EVENTS_KEEPALIVE_FRAME: &[u8] = b": keepalive\n\n";
 const MAX_LAST_EVENT_ID_BYTES: usize = 128;
 
@@ -421,9 +423,11 @@ fn bridge_script(frame_ancestor: &str) -> Option<String> {
 		window.parent.postMessage({{ type: "aidash:navigate", path }}, ALLOWED_ORIGIN);
 	}}
 
-	function open(target) {{
-		if (!target || typeof target !== "object") return;
-		window.parent.postMessage({{ type: "aidash:open", target }}, ALLOWED_ORIGIN);
+	function open(target, id, params) {{
+		if (typeof target !== "string" || typeof id !== "string" || !id) return;
+		const message = {{ type: "aidash:open", target, id }};
+		if (params && typeof params === "object") message.params = {{ ...params }};
+		window.parent.postMessage(message, ALLOWED_ORIGIN);
 	}}
 
 	window.addEventListener("popstate", () => {{
@@ -512,35 +516,53 @@ fn static_asset_body(
 	)
 }
 
+/// The frames of one notice. Every change is a `data_change`; one of an Aidash
+/// data kind also has a frame under that kind's name, so a page can refetch
+/// only the part that shows it.
+fn notice_frames(notice: &AppNotice) -> String {
+	let kind = notice.kind.map(|kind| kind.as_str());
+	let mut pointer = notice.pointer.clone();
+	if let Some(fields) = pointer.as_object_mut() {
+		fields.insert("kind".into(), kind.unwrap_or("records").into());
+	}
+	std::iter::once(DATA_CHANGE_EVENT)
+		.chain(kind)
+		.map(|event| format!("event: {event}\ndata: {pointer}\n\n"))
+		.collect()
+}
+
 /// Builds a long-lived SSE response body emitting `ready_frame` immediately,
-/// forwarding frames from `events` when a live source is attached, and sending
-/// `: keepalive\n\n` comments between events.
+/// then the notices of `changes`, with `: keepalive\n\n` comments while nothing
+/// changes. It ends when the viewer may no longer look.
 pub(super) fn app_events_stream(
 	ready_frame: Bytes,
-	keepalive_interval: Duration,
-	mut events: Option<mpsc::Receiver<Bytes>>,
+	(poll, keepalive): (Duration, Duration),
+	mut changes: Box<dyn AppChangeFeed>,
 ) -> Body {
 	let stream = async_stream::stream! {
 		yield Ok::<_, BoxError>(Frame::data(ready_frame));
+		let mut quiet_since = tokio::time::Instant::now();
 		loop {
-			let next = match events.as_mut() {
-				Some(events) => tokio::time::timeout(keepalive_interval, events.recv()).await.ok(),
-				None => {
-					tokio::time::sleep(keepalive_interval).await;
-					None
-				}
-			};
-			match next {
-				Some(Some(frame)) => yield Ok(Frame::data(frame)),
-				Some(None) => break,
-				None => yield Ok(Frame::data(Bytes::from_static(EVENTS_KEEPALIVE_FRAME))),
+			tokio::time::sleep(poll).await;
+			let Ok(notices) = changes.next().await else { break };
+			let frames: String = notices.iter().map(notice_frames).collect();
+			if !frames.is_empty() {
+				quiet_since = tokio::time::Instant::now();
+				yield Ok(Frame::data(Bytes::from(frames)));
+			} else if quiet_since.elapsed() >= keepalive {
+				quiet_since = tokio::time::Instant::now();
+				yield Ok(Frame::data(Bytes::from_static(EVENTS_KEEPALIVE_FRAME)));
 			}
 		}
 	};
 	StreamBody::new(stream).boxed_unsync()
 }
 
-fn app_events_response(stream: &AppEventStream, request_headers: &HeaderMap) -> Response<Body> {
+fn app_events_response(
+	stream: &AppEventStream,
+	request_headers: &HeaderMap,
+	changes: Box<dyn AppChangeFeed>,
+) -> Response<Body> {
 	let Some(policy) = app_csp_header(&stream.frame_ancestor, &stream.cdn_allowlist) else {
 		return plain(StatusCode::INTERNAL_SERVER_ERROR, "preview unavailable");
 	};
@@ -574,8 +596,6 @@ fn app_events_response(stream: &AppEventStream, request_headers: &HeaderMap) -> 
 	frame.push_str("event: ready\ndata: ");
 	frame.push_str(&payload.to_string());
 	frame.push_str("\n\n");
-	// Authority::app_events does not expose a live receiver yet without changing
-	// the trait signature; keep the stream open with keepalives until wired in.
 	confine(
 		Response::builder()
 			.status(StatusCode::OK)
@@ -587,8 +607,8 @@ fn app_events_response(stream: &AppEventStream, request_headers: &HeaderMap) -> 
 			.header("referrer-policy", "no-referrer")
 			.body(app_events_stream(
 				Bytes::from(frame),
-				EVENTS_KEEPALIVE_INTERVAL,
-				None,
+				(EVENTS_POLL_INTERVAL, EVENTS_KEEPALIVE_INTERVAL),
+				changes,
 			))
 			.unwrap(),
 	)
@@ -644,7 +664,10 @@ pub(super) async fn reserved_route(
 				Bytes::from(script),
 			)
 		}
-		APP_EVENTS_PATH => app_events_response(&stream, request_headers),
+		APP_EVENTS_PATH => match authority.app_changes(host, cookie, &stream).await {
+			Ok(changes) => app_events_response(&stream, request_headers, changes),
+			Err(error) => error_response(error),
+		},
 		_ => plain(StatusCode::NOT_FOUND, "preview unavailable"),
 	}
 }

@@ -373,7 +373,11 @@ pub async fn handle_app_events(
 		return Ok(None);
 	};
 	let ctx = authorize_session_and_placement(outside, store, builtins, preview, cookie).await?;
-	let declared_kinds = declared_kinds_of(&ctx.resolved_version.effective_effects);
+	let effects = &ctx.resolved_version.effective_effects;
+	let records = effects
+		.iter()
+		.any(|effect| matches!(effect, DeclaredEffect::RecordsRead));
+	let declared_kinds = declared_kinds_of(effects);
 	Ok(Some(AppEventStream {
 		preview_id: ctx.preview_id,
 		placement_id: ctx.placement_id,
@@ -383,6 +387,7 @@ pub async fn handle_app_events(
 		frame_ancestor: ctx.frame_ancestor,
 		cdn_allowlist: cdn_allowlist.to_vec(),
 		subject: ctx.subject,
+		records,
 		declared_kinds,
 		allowed_nodes: ctx.readable_allowed_nodes,
 	}))

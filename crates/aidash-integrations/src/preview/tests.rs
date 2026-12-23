@@ -604,6 +604,14 @@ impl Authority for AppAuthority {
 		}
 		Ok(self.events.clone())
 	}
+	async fn app_changes(
+		&self,
+		_: &str,
+		_: &str,
+		_: &aidash_application::preview::AppEventStream,
+	) -> aidash_application::Result<Box<dyn aidash_application::preview::AppChangeFeed>> {
+		Ok(Box::new(Changes(Default::default())))
+	}
 	async fn served(
 		&self,
 		tenant: &str,
@@ -612,6 +620,23 @@ impl Authority for AppAuthority {
 	) -> aidash_application::Result<()> {
 		self.served.lock().unwrap().push((tenant.into(), bytes));
 		Ok(())
+	}
+}
+
+/// The looks a feed answers in turn; afterwards nothing changes, unless the
+/// last answer is `None`, when the viewer lost authority.
+struct Changes(std::collections::VecDeque<Option<Vec<aidash_application::preview::AppNotice>>>);
+
+#[async_trait]
+impl aidash_application::preview::AppChangeFeed for Changes {
+	async fn next(
+		&mut self,
+	) -> aidash_application::Result<Vec<aidash_application::preview::AppNotice>> {
+		match self.0.pop_front() {
+			None => Ok(Vec::new()),
+			Some(Some(notices)) => Ok(notices),
+			Some(None) => Err(aidash_application::Error::NotFound("gone".into())),
+		}
 	}
 }
 
@@ -625,6 +650,7 @@ fn sample_app_events(frame_ancestor: &str) -> aidash_application::preview::AppEv
 		frame_ancestor: frame_ancestor.into(),
 		cdn_allowlist: vec!["cdn.jsdelivr.net".into()],
 		subject: "alice".into(),
+		records: true,
 		declared_kinds: vec![aidash_domain::app_api::AidashDataKind::Tasks],
 		allowed_nodes: vec![aidash_domain::nodes::NodeName::parse("brave-otter-k3m9q2xa").unwrap()],
 	}
@@ -906,7 +932,7 @@ async fn reserved_theme_and_bridge_routes_bypass_live_and_app_pods() {
 	);
 	assert!(js.contains("aidash:context"), "{js}");
 	assert!(js.contains("aidash:navigate"), "{js}");
-	assert!(js.contains("aidash:open"), "{js}");
+	assert!(js.contains("{ type: \"aidash:open\", target, id }"), "{js}");
 	assert!(js.contains("HIDDEN_CLOSE_MS = 5 * 60 * 1000;"), "{js}");
 	assert!(js.contains("placementId"), "{js}");
 	assert!(js.contains("NAMED_EVENTS"), "{js}");
@@ -1058,35 +1084,42 @@ async fn reserved_events_route_streams_pointer_only_sse_and_sanitizes_last_event
 }
 
 #[tokio::test]
-async fn app_events_stream_emits_keepalives_and_forwards_events_until_source_closes() {
-	let mut keepalive_body = app::app_events_stream(
+async fn an_app_event_stream_tells_changes_until_the_viewer_may_no_longer_look() {
+	use aidash_application::preview::AppNotice;
+	let pointer = serde_json::json!({"node": "alpha"});
+	let changes = Changes(
+		[
+			Some(Vec::new()),
+			Some(vec![
+				AppNotice {
+					kind: Some(aidash_domain::app_api::AidashDataKind::Tasks),
+					pointer: pointer.clone(),
+				},
+				AppNotice {
+					kind: None,
+					pointer,
+				},
+			]),
+			None,
+		]
+		.into(),
+	);
+	let mut body = app::app_events_stream(
 		Bytes::from_static(b"event: ready\n\n"),
-		Duration::from_millis(15),
-		None,
+		(Duration::from_millis(5), Duration::ZERO),
+		Box::new(changes),
 	);
+	assert_eq!(next_data_frame(&mut body).await, b"event: ready\n\n");
+	assert_eq!(next_data_frame(&mut body).await, b": keepalive\n\n");
+	let told = String::from_utf8(next_data_frame(&mut body).await).unwrap();
 	assert_eq!(
-		next_data_frame(&mut keepalive_body).await,
-		b"event: ready\n\n"
+		told,
+		"event: data_change\ndata: {\"kind\":\"tasks\",\"node\":\"alpha\"}\n\n\
+		 event: tasks\ndata: {\"kind\":\"tasks\",\"node\":\"alpha\"}\n\n\
+		 event: data_change\ndata: {\"kind\":\"records\",\"node\":\"alpha\"}\n\n"
 	);
-	assert_eq!(
-		next_data_frame(&mut keepalive_body).await,
-		b": keepalive\n\n"
-	);
-	drop(keepalive_body);
-
-	let (tx, rx) = tokio::sync::mpsc::channel(4);
-	let mut stream_body = app::app_events_stream(
-		Bytes::from_static(b"event: ready\n\n"),
-		Duration::from_secs(5),
-		Some(rx),
-	);
-	assert_eq!(next_data_frame(&mut stream_body).await, b"event: ready\n\n");
-	let event = b"id: evt-9\nevent: tasks\ndata: {\"kind\":\"tasks\"}\n\n";
-	tx.send(Bytes::from_static(event)).await.unwrap();
-	assert_eq!(next_data_frame(&mut stream_body).await, event);
-	drop(tx);
 	assert!(
-		tokio::time::timeout(Duration::from_secs(2), stream_body.frame())
+		tokio::time::timeout(Duration::from_secs(2), body.frame())
 			.await
 			.expect("timed out waiting for SSE close")
 			.is_none()

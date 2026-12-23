@@ -555,6 +555,7 @@ enum Gate {
 }
 
 /// The gateway: a separate listener holding only the pool and the domain.
+#[derive(Clone)]
 pub(crate) struct Gateway {
 	pub store: Store,
 	pub domain: String,
@@ -1307,6 +1308,67 @@ impl application::Authority for Gateway {
 			},
 		))
 		.await
+	}
+	async fn app_changes(
+		&self,
+		host: &str,
+		cookie: &str,
+		stream: &aidash_application::preview::AppEventStream,
+	) -> aidash_application::Result<Box<dyn aidash_application::preview::AppChangeFeed>> {
+		use aidash_application::preview::AppChangeFeed as _;
+		let mut changes = AppChanges {
+			gateway: self.clone(),
+			host: host.to_owned(),
+			cookie: cookie.to_owned(),
+			stream: stream.clone(),
+			position: Default::default(),
+			looks: 0,
+		};
+		// Whatever happens after the page is told it is connected reaches it.
+		changes.next().await?;
+		Ok(Box::new(changes))
+	}
+}
+
+/// Looks between two checks of the viewer's session, Placement and version.
+const LOOKS_PER_CHECK: u32 = 6;
+
+/// One open app page's changes, checked against the viewer's current authority.
+struct AppChanges {
+	gateway: Gateway,
+	host: String,
+	cookie: String,
+	stream: aidash_application::preview::AppEventStream,
+	position: crate::apps::tenant_apps::events_sse::Position,
+	looks: u32,
+}
+
+#[async_trait::async_trait]
+impl aidash_application::preview::AppChangeFeed for AppChanges {
+	async fn next(
+		&mut self,
+	) -> aidash_application::Result<Vec<aidash_application::preview::AppNotice>> {
+		self.looks += 1;
+		if self.looks >= LOOKS_PER_CHECK {
+			self.looks = 0;
+			self.stream = aidash_application::preview::Authority::app_events(
+				&self.gateway,
+				&self.host,
+				&self.cookie,
+			)
+			.await?
+			.ok_or_else(|| aidash_application::Error::NotFound("app placement not found".into()))?;
+		}
+		let tenant = aidash_application::tenancy::TenancyScope::tenant(&self.stream.tenant)?;
+		let (stream, position) = (&self.stream, &mut self.position);
+		Ok(self
+			.gateway
+			.store
+			.pool
+			.scoped(&tenant, async |tx| {
+				position.look(tx, stream, chrono::Utc::now()).await
+			})
+			.await?)
 	}
 }
 

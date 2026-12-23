@@ -191,10 +191,29 @@ pub struct AppEventStream {
 	pub frame_ancestor: String,
 	pub cdn_allowlist: Vec<String>,
 	pub subject: String,
+	/// Whether the version may read Records, and so hears of their changes.
+	pub records: bool,
 	/// Declared Aidash data kinds (#1866 d12) the viewer may receive pointer-only notices for.
 	pub declared_kinds: Vec<aidash_domain::app_api::AidashDataKind>,
 	/// Readable local Nodes after applying Placement scope narrowing.
 	pub allowed_nodes: Vec<aidash_domain::nodes::NodeName>,
+}
+
+/// A pointer to something that changed (#1656 decision 6). It carries no values:
+/// the page refetches with the viewer's own authority.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppNotice {
+	/// The Aidash data kind that changed; `None` for a Record.
+	pub kind: Option<aidash_domain::app_api::AidashDataKind>,
+	pub pointer: serde_json::Value,
+}
+
+/// What an open app page is told about while its viewer may still look.
+#[async_trait]
+pub trait AppChangeFeed: Send {
+	/// The changes since the last call. It fails once the viewer may no longer
+	/// look, which ends the stream.
+	async fn next(&mut self) -> Result<Vec<AppNotice>>;
 }
 
 /// The gateway's authority: exchange a ticket once, then recheck every request.
@@ -224,6 +243,17 @@ pub trait Authority: Send + Sync {
 	/// Authorize a `/_aidash/events` SSE subscription for a Tenant App Placement
 	/// without waking its App Pod (#1658).
 	async fn app_events(&self, _host: &str, _cookie: &str) -> Result<Option<AppEventStream>> {
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
+	}
+	/// The changes to forward on an authorized event stream, from now on.
+	async fn app_changes(
+		&self,
+		_host: &str,
+		_cookie: &str,
+		_stream: &AppEventStream,
+	) -> Result<Box<dyn AppChangeFeed>> {
 		Err(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::PolicyDenied,
 		))
