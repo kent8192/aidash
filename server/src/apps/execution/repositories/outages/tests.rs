@@ -321,3 +321,131 @@ async fn an_idle_confirmation_slot_and_a_prevented_retry_do_not_stall_the_next_g
 	))
 	.await;
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn admit_returns_due_for_representative_and_caps_non_representative_at_30s(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	database.tenant("acme").await;
+	let pool = database.pool().await;
+	let gate = || {
+		Gate::new(
+			&pool,
+			"acme",
+			"Provider",
+			&["connection-due"],
+			Uuid::new_v4(),
+		)
+	};
+	let (representative, member) = (gate(), gate());
+	let timeout = Duration::seconds(10);
+	let next_try = |refused: aidash_application::Result<Ticket>| {
+		let Err(aidash_application::Error::Port(source)) = refused else {
+			panic!("expected a DependencyWait");
+		};
+		source.downcast_ref::<DependencyWait>().unwrap().next_try
+	};
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			let ticket = representative.admit(outside, timeout).await.unwrap();
+			let failed = representative
+				.failed(outside, ticket, "plan_allowance", Duration::hours(1))
+				.await
+				.unwrap()
+				.unwrap();
+			let due = representative
+				.change(outside, |state| state.open.as_ref().unwrap().due)
+				.await
+				.unwrap();
+			assert_eq!(failed.next_try, due);
+			assert!(due > Utc::now() + Duration::minutes(30));
+			// The representative keeps the retry it already scheduled.
+			assert_eq!(next_try(representative.admit(outside, timeout).await), due);
+			// Another member looks again after 30 seconds at the latest.
+			let before = Utc::now();
+			let polled = next_try(member.admit(outside, timeout).await);
+			assert!(polled >= before + Duration::seconds(29));
+			assert!(polled <= Utc::now() + Duration::seconds(30));
+		},
+	))
+	.await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_dropped_ticket_frees_its_probe_while_the_outage_row_is_locked(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	database.tenant("acme").await;
+	let pool = database.pool().await;
+	let gate = || {
+		Gate::new(
+			&pool,
+			"acme",
+			"Provider",
+			&["connection-drop"],
+			Uuid::new_v4(),
+		)
+	};
+	let (representative, next) = (gate(), gate());
+	let timeout = Duration::seconds(10);
+	let drains = aidash_application::task_group::RunDrains::new();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			let opened = representative.admit(outside, timeout).await.unwrap();
+			representative
+				.failed(outside, opened, "rate_limit", Duration::zero())
+				.await
+				.unwrap()
+				.unwrap();
+			representative
+				.change(outside, |state| {
+					state.open.as_mut().unwrap().due = Utc::now()
+				})
+				.await
+				.unwrap();
+			let held = HeldTicket {
+				ticket: Some(representative.admit(outside, timeout).await.unwrap()),
+				gate: representative.clone(),
+				releases: drains.service_slot("outage_gate_release"),
+			};
+			// The caller is cancelled while its release cannot take the row yet.
+			let mut blocker = pool
+				.begin(&TenancyScope::tenant("acme").unwrap())
+				.await
+				.unwrap();
+			lock_order::query_one(
+				&mut *blocker,
+				LockResource::DependencyOutages,
+				vec![LockKey::Text(representative.id.clone())],
+				LockMode::Update,
+				None,
+				Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new("dependency_outages"))
+					.and_where(reinhardt::query::ExprTrait::eq(
+						reinhardt::query::Expr::col("id"),
+						representative.id.as_str(),
+					))
+					.to_owned(),
+			)
+			.await
+			.unwrap();
+			drop(held);
+			tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+			blocker.rollback().await.unwrap();
+			// The probe is free again long before its fifteen-minute lease ends.
+			tokio::time::timeout(std::time::Duration::from_secs(20), async {
+				while next.admit(outside, timeout).await.is_err() {
+					tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+				}
+			})
+			.await
+			.expect("the dropped ticket gave its lease back");
+		},
+	))
+	.await;
+}

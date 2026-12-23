@@ -214,6 +214,31 @@ mod context_sources;
 mod handover;
 use context_sources::{collect_data_phase, read_planned_source};
 
+/// Release the authority transaction and pause visibility checks for provider
+/// I/O, then pass the provider's shared gate. Nothing about the call is recorded
+/// yet, so an open Outage leaves no trace of a call it stopped (#1707). A
+/// refusal takes both back up, so the caller goes on as before the call.
+async fn enter_provider_gate(
+	outside: &mut aidash_application::OutsideTx,
+	guard: Option<&dyn ExecutionAuthority>,
+	visibility: &mut dyn ExecutionVisibility,
+	provider: &dyn aidash_application::ports::ModelProvider,
+	retry: &mut aidash_application::model_calls::PlanRetry,
+) -> Result<()> {
+	if let Some(guard) = guard {
+		guard.release().await?;
+	}
+	visibility.suspend().await?;
+	if let Err(error) = provider.admit(outside, retry).await {
+		visibility.resume().await?;
+		if let Some(guard) = guard {
+			guard.resume().await?;
+		}
+		return Err(error);
+	}
+	Ok(())
+}
+
 pub struct Executor<'a> {
 	environment: &'a dyn ExecutionEnvironment,
 }
@@ -1473,6 +1498,17 @@ impl<'a> Executor<'a> {
 			.before_bytes
 			.saturating_sub(fitting.budget.window)
 			.div_ceil(4) as u64;
+		let mut plan_retry = aidash_application::model_calls::PlanRetry::default();
+		// Pass the shared gate before the attempt exists, so an open Outage
+		// neither spends the summary allowance nor leaves an attempt (#1707).
+		if let Some(guard) = guard {
+			guard.release().await?;
+		}
+		let admitted = provider.admit(outside, &mut plan_retry).await;
+		if let Some(guard) = guard {
+			guard.resume().await?;
+		}
+		admitted?;
 		match store
 			.begin_compaction(run, token, &attempt, allowance)
 			.await
@@ -1523,7 +1559,6 @@ impl<'a> Executor<'a> {
 			}
 			Err(error) => return unauthorized(run, error).await,
 		}
-		let mut plan_retry = aidash_application::model_calls::PlanRetry::default();
 		let mut request = request;
 		let mut dispatch_id = attempt.id;
 		let result = loop {
@@ -1748,12 +1783,20 @@ impl<'a> Executor<'a> {
 			}
 			resumed?;
 			recorded?;
+			let again = plan_retry.take();
+			let admitted = match again {
+				Some(_) => provider.admit(outside, &mut plan_retry).await,
+				None => Ok(()),
+			};
 			if let Some(guard) = guard {
 				guard.resume().await?;
 			}
-			let Some(again) = plan_retry.take() else {
+			let Some(again) = again else {
 				break result.map_err(Error::settled);
 			};
+			if let Err(error) = admitted {
+				break Err(error);
+			}
 			// Only the Usage Record and reservation change. The logical
 			// Summary Stage, Stint and source range still belong to attempt.id.
 			dispatch_id = Uuid::new_v4();
@@ -3379,6 +3422,15 @@ impl<'a> Executor<'a> {
 					} else {
 						None
 					};
+					// Race only inference, not replay-unsafe tools or durable transitions.
+					// Release the authority transaction and pause visibility checks during inference.
+					// Recheck the Visibility Epoch and authority before accepting output.
+					if let Err(error) = enter_provider_gate(outside, guard, visibility, model.as_ref(), &mut plan_retry).await {
+						if let Some(reservation) = reservation {
+							reservation.abort().await?;
+						}
+						return Err(error);
+					}
 					let dispatched = store
 						.record_usage_dispatch(
 							run,
@@ -3399,22 +3451,16 @@ impl<'a> Executor<'a> {
 							},
 						)
 						.await;
-					if let Err(error) = dispatched {
+					// Recording the attempt locks the Run row, which the authority scope
+					// can hold until it is released.
+					let started = match dispatched {
+						Ok(()) => store.start_inference(run, token, attempt).await,
+						Err(error) => Err(error),
+					};
+					if let Err(error) = started {
 						if let Some(reservation) = reservation {
 							reservation.abort().await?;
 						}
-						return Err(error);
-					}
-					// Race only inference, not replay-unsafe tools or durable transitions.
-					// Release the authority transaction and pause visibility checks during inference.
-					// Recheck the Visibility Epoch and authority before accepting output.
-					if let Some(guard) = guard {
-						guard.release().await?;
-					}
-					visibility.suspend().await?;
-					// Recording the attempt locks the Run row, which the authority scope
-					// can hold until it is released.
-					if let Err(error) = store.start_inference(run, token, attempt).await {
 						visibility.resume().await?;
 						return Err(error);
 					}
