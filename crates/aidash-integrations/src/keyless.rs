@@ -54,9 +54,9 @@ impl Clients {
 		match destination {
 			Destination::Permitted => Ok(&self.permitted),
 			Destination::PublicOnly => Ok(&self.public),
-			Destination::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied) => Err(
-				Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied),
-			),
+			Destination::Forbidden => Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			)),
 		}
 	}
 }

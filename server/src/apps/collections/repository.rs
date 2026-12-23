@@ -165,9 +165,9 @@ impl CollectionsError {
 		match self {
 			Self::Server(err) => err,
 			Self::Domain { code, message, .. } => match code {
-				CollectionsErrorCode::ForbiddenBecause(
-					aidash_domain::ForbiddenReason::NotVisible,
-				) => Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible),
+				CollectionsErrorCode::Forbidden => {
+					Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible)
+				}
 				CollectionsErrorCode::NotFound => Error::NotFound(message),
 				CollectionsErrorCode::VersionConflict
 				| CollectionsErrorCode::DuplicateKey

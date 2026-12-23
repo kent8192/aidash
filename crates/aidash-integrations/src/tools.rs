@@ -130,7 +130,7 @@ impl ToolClients {
 		let client = match tool_destination(origins, endpoint)? {
 			Destination::Permitted => &self.mcp_permitted,
 			Destination::PublicOnly => &self.mcp_public,
-			Destination::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied) => {
+			Destination::Forbidden => {
 				return Err(Error::ForbiddenBecause(
 					aidash_domain::ForbiddenReason::PolicyDenied,
 				));

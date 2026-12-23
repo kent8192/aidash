@@ -55,7 +55,7 @@ impl RealToolTransport for RealTools {
 		let client = match self.origins.destination(&rule.endpoint)? {
 			Destination::Permitted => &self.permitted,
 			Destination::PublicOnly => &self.public,
-			Destination::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied) => {
+			Destination::Forbidden => {
 				return Err(aidash_application::Error::ForbiddenBecause(
 					aidash_domain::ForbiddenReason::PolicyDenied,
 				));
