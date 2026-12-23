@@ -1859,7 +1859,13 @@ async fn a_repeated_record_write_under_one_key_happens_once(
 	assert_eq!(moved_on["data"]["updateRecord"]["version"], 3, "{moved_on}");
 	assert_eq!(env.graphql(&alice, &update, change).await, changed);
 	assert_eq!(env.graphql(&alice, &insert, first.clone()).await, one);
-	for patch in [json!({ "amount": 9 }), json!({ "code": "A-1" })] {
+	// The last patch has the same effect. To accept it would confirm a guess
+	// about data the caller may not read.
+	for patch in [
+		json!({ "amount": 9 }),
+		json!({ "code": "A-1" }),
+		json!({ "amount": 2, "code": "A-1" }),
+	] {
 		conflicts(
 			&env.graphql(
 				&alice,

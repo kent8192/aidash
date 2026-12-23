@@ -12,8 +12,10 @@ pub mod tools;
 use super::repository::WriteKey;
 use crate::{Error, Result};
 use aidash_domain::app_api::{AppCallerKind, AppCallerScope};
+use aidash_domain::digest::{Sha256Writer, write_canonical_value};
 use aidash_domain::nodes::NodeName;
 use async_graphql::ErrorExtensions;
+use serde_json::Value;
 use uuid::Uuid;
 
 /// A GraphQL error whose `extensions.code` names the kind of failure.
@@ -71,7 +73,8 @@ fn keyed_id(kind: &str, scope: &AppCallerScope, subject: &str, parts: &[&str]) -
 }
 
 /// The key of a Record write. It belongs to one caller, operation, Node and
-/// Collection, like the keys of events and Agent requests.
+/// Collection, like the keys of events and Agent requests. `request` is all that
+/// the caller asked for: the same key with another request is refused.
 pub(super) fn record_write_key(
 	scope: &AppCallerScope,
 	subject: &str,
@@ -79,6 +82,7 @@ pub(super) fn record_write_key(
 	node: &str,
 	collection: Uuid,
 	key: &str,
+	request: &Value,
 ) -> Result<WriteKey> {
 	if key.trim().is_empty() || key.contains('\0') || key.len() > 256 {
 		return Err(Error::Invalid(
@@ -86,12 +90,17 @@ pub(super) fn record_write_key(
 		));
 	}
 	let node = node_of(scope, node)?;
-	Ok(WriteKey::new(keyed_id(
-		"record",
-		scope,
-		subject,
-		&[operation, node.as_str(), &collection.to_string(), key],
-	)))
+	let mut digest = Sha256Writer::new();
+	write_canonical_value(&mut digest, request)?;
+	Ok(WriteKey::new(
+		keyed_id(
+			"record",
+			scope,
+			subject,
+			&[operation, node.as_str(), &collection.to_string(), key],
+		),
+		digest.finish_prefixed(),
+	))
 }
 
 #[cfg(test)]

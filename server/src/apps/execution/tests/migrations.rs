@@ -245,6 +245,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0155_deliverable_lineage_taint"),
 	("workspaces", "0156_duty_script_tools"),
 	("workspaces", "0157_duty_script_tools_state"),
+	("workspaces", "0158_record_write_digest"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
 	("execution", "0150_task_executions"),
@@ -547,6 +548,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0155_deliverable_lineage_taint"),
 	("workspaces", "0156_duty_script_tools"),
 	("workspaces", "0157_duty_script_tools_state"),
+	("workspaces", "0158_record_write_digest"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
 	("execution", "0150_task_executions"),
@@ -824,6 +826,7 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0155_deliverable_lineage_taint"),
 	("workspaces", "0156_duty_script_tools"),
 	("workspaces", "0157_duty_script_tools_state"),
+	("workspaces", "0158_record_write_digest"),
 	("workspaces", "0069_task_goals"),
 	("workspaces", "0070_completion_messages"),
 ];
@@ -915,6 +918,7 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0155_deliverable_lineage_taint"),
 	("workspaces", "0156_duty_script_tools"),
 	("workspaces", "0157_duty_script_tools_state"),
+	("workspaces", "0158_record_write_digest"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),
@@ -1240,7 +1244,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	assert_eq!(head("identity"), ["0191_identity_restorations"]);
 	assert_eq!(head("execution"), ["0335_script_tool_model_calls"]);
 	assert_eq!(head("knowledge"), ["0085_memory_hint_sources"]);
-	assert_eq!(head("workspaces"), ["0157_duty_script_tools_state"]);
+	assert_eq!(head("workspaces"), ["0158_record_write_digest"]);
 	assert_eq!(
 		head("marketplace"),
 		["0013_merge_topology_and_model_relations"]
@@ -2878,6 +2882,7 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("workspaces", "0155_deliverable_lineage_taint"),
 			("workspaces", "0156_duty_script_tools"),
 			("workspaces", "0157_duty_script_tools_state"),
+			("workspaces", "0158_record_write_digest"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
 			("execution", "0150_task_executions"),
@@ -3255,7 +3260,7 @@ async fn nonempty_generation_reads_sql_assets_and_replays_only_logical_state(
 		generated.dependencies,
 		vec![(
 			"workspaces".to_owned(),
-			"0157_duty_script_tools_state".to_owned()
+			"0158_record_write_digest".to_owned()
 		)]
 	);
 	assert_eq!(generated.operations.len(), 1);
@@ -5752,6 +5757,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("workspaces", "0155_deliverable_lineage_taint"),
 			("workspaces", "0156_duty_script_tools"),
 			("workspaces", "0157_duty_script_tools_state"),
+			("workspaces", "0158_record_write_digest"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
 			("execution", "0150_task_executions"),
@@ -9842,6 +9848,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("workspaces", "0155_deliverable_lineage_taint"),
 			("workspaces", "0156_duty_script_tools"),
 			("workspaces", "0157_duty_script_tools_state"),
+			("workspaces", "0158_record_write_digest"),
 		])
 		.await;
 	fixture.tenant_root("scratch-upgrade").await;
@@ -10143,6 +10150,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("workspaces", "0155_deliverable_lineage_taint"),
 			("workspaces", "0156_duty_script_tools"),
 			("workspaces", "0157_duty_script_tools_state"),
+			("workspaces", "0158_record_write_digest"),
 		])
 		.await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
@@ -10452,6 +10460,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("workspaces", "0155_deliverable_lineage_taint"),
 			("workspaces", "0156_duty_script_tools"),
 			("workspaces", "0157_duty_script_tools_state"),
+			("workspaces", "0158_record_write_digest"),
 		])
 		.await;
 	fixture.tenant_root("scratch-workspace-upgrade").await;
@@ -10667,6 +10676,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("workspaces", "0155_deliverable_lineage_taint"),
 			("workspaces", "0156_duty_script_tools"),
 			("workspaces", "0157_duty_script_tools_state"),
+			("workspaces", "0158_record_write_digest"),
 		])
 		.await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();

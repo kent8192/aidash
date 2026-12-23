@@ -250,7 +250,7 @@ fn build_write_meta(subject: &str, ctx: &CallContext, evidence: Vec<EvidenceRef>
 			cause_event_id: ctx.cause_event_id,
 		},
 		evidence,
-		keyed: ctx.write_key.map(|key| key.operation(0)),
+		keyed: ctx.write_key.as_ref().map(|key| key.operation(0)),
 	}
 }
 

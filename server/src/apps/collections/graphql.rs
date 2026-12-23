@@ -154,6 +154,7 @@ fn write_context(
 	node: &str,
 	collection_id: Uuid,
 	idempotency_key: Option<&str>,
+	request: &Value,
 ) -> async_graphql::Result<CallContext> {
 	let write_key = idempotency_key
 		.map(|key| {
@@ -164,6 +165,7 @@ fn write_context(
 				node,
 				collection_id,
 				key,
+				request,
 			)
 		})
 		.transpose()
@@ -2076,7 +2078,14 @@ impl MutationRoot {
 		let col_id =
 			resolve_collection_ref_to_id(gql, caller, &node, collection_id, collection_name)
 				.await?;
-		let call_context = write_context(gql, "insert", &node, col_id, idempotency_key.as_deref())?;
+		let call_context = write_context(
+			gql,
+			"insert",
+			&node,
+			col_id,
+			idempotency_key.as_deref(),
+			&json!({ "data": data.0, "evidence": evidence.as_ref().map(|given| &given.0) }),
+		)?;
 		let parsed_evidence = parse_evidence(evidence)?;
 		let changed_fields = sorted_top_level_keys(&data.0);
 		let record = service::insert_record(
@@ -2117,7 +2126,14 @@ impl MutationRoot {
 		let col_id =
 			resolve_collection_ref_to_id(gql, caller, &node, collection_id, collection_name)
 				.await?;
-		let call_context = write_context(gql, "update", &node, col_id, idempotency_key.as_deref())?;
+		let call_context = write_context(
+			gql,
+			"update",
+			&node,
+			col_id,
+			idempotency_key.as_deref(),
+			&json!({ "id": id.as_str(), "expected_version": expected_version, "patch": patch.0, "evidence": evidence.as_ref().map(|given| &given.0) }),
+		)?;
 		let record_id = parse_uuid(&id, "id")?;
 		let parsed_evidence = parse_evidence(evidence)?;
 
@@ -2172,7 +2188,14 @@ impl MutationRoot {
 		let col_id =
 			resolve_collection_ref_to_id(gql, caller, &node, collection_id, collection_name)
 				.await?;
-		let call_context = write_context(gql, "delete", &node, col_id, idempotency_key.as_deref())?;
+		let call_context = write_context(
+			gql,
+			"delete",
+			&node,
+			col_id,
+			idempotency_key.as_deref(),
+			&json!({ "id": id.as_str(), "expected_version": expected_version, "evidence": evidence.as_ref().map(|given| &given.0) }),
+		)?;
 		let record_id = parse_uuid(&id, "id")?;
 		let parsed_evidence = parse_evidence(evidence)?;
 		let record = service::delete_record(
@@ -2211,8 +2234,14 @@ impl MutationRoot {
 		let col_id =
 			resolve_collection_ref_to_id(gql, caller, &node, collection_id, collection_name)
 				.await?;
-		let call_context =
-			write_context(gql, "restore", &node, col_id, idempotency_key.as_deref())?;
+		let call_context = write_context(
+			gql,
+			"restore",
+			&node,
+			col_id,
+			idempotency_key.as_deref(),
+			&json!({ "id": id.as_str(), "evidence": evidence.as_ref().map(|given| &given.0) }),
+		)?;
 		let record_id = parse_uuid(&id, "id")?;
 		let parsed_evidence = parse_evidence(evidence)?;
 		let record = service::restore_record(
@@ -2248,7 +2277,14 @@ impl MutationRoot {
 		let col_id =
 			resolve_collection_ref_to_id(gql, caller, &node, collection_id, collection_name)
 				.await?;
-		let call_context = write_context(gql, "batch", &node, col_id, idempotency_key.as_deref())?;
+		let call_context = write_context(
+			gql,
+			"batch",
+			&node,
+			col_id,
+			idempotency_key.as_deref(),
+			&operations.0,
+		)?;
 		let ops = parse_batch_ops(operations)?;
 		let outcomes = service::batch_write(
 			&gql.federation,

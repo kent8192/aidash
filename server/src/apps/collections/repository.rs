@@ -1442,6 +1442,7 @@ async fn insert_version_row(
 	let row = RecordVersionRow::build()
 		.id(meta
 			.keyed
+			.as_ref()
 			.map_or_else(Uuid::now_v7, KeyedOperation::version_id))
 		.tenant(tenant.to_owned())
 		.node(node.to_owned())
@@ -1459,6 +1460,7 @@ async fn insert_version_row(
 		.script_tool_version(meta.provenance.script_tool_version.clone())
 		.cause_event_id(meta.provenance.cause_event_id)
 		.evidence(Json(evidence_json))
+		.write_digest(meta.keyed.as_ref().map(|keyed| keyed.digest().to_owned()))
 		.finish();
 	RecordVersionRow::objects()
 		.insert_with_executor(tx, &row)
@@ -1530,6 +1532,7 @@ async fn apply_insert_in_tx(
 		.map_err(CollectionsError::from)?;
 	let record_id = id.unwrap_or_else(|| {
 		meta.keyed
+			.as_ref()
 			.map_or_else(Uuid::now_v7, KeyedOperation::record_id)
 	});
 	let row = RecordRow::build()
@@ -1817,14 +1820,7 @@ pub(crate) async fn insert_record(
 	meta: &WriteMeta,
 	cause: Option<&EventCause>,
 ) -> CollectionsResult<WriteOutcome<RecordView>> {
-	let asked = || {
-		vec![BatchOp::Insert {
-			id,
-			data: data.clone(),
-			evidence: vec![],
-		}]
-	};
-	if let Some(done) = keyed::earlier(&mut *tx, tenant, node, collection_id, asked, meta).await?
+	if let Some(done) = keyed::earlier(&mut *tx, tenant, node, collection_id, 1, meta).await?
 		&& let Some(outcome) = done.into_iter().next()
 	{
 		return Ok(WriteOutcome {
@@ -1874,15 +1870,7 @@ pub(crate) async fn update_record(
 	meta: &WriteMeta,
 	cause: Option<&EventCause>,
 ) -> CollectionsResult<WriteOutcome<RecordView>> {
-	let asked = || {
-		vec![BatchOp::Update {
-			id: record_id,
-			expected_version,
-			patch: patch.clone(),
-			evidence: vec![],
-		}]
-	};
-	if let Some(done) = keyed::earlier(&mut *tx, tenant, node, collection_id, asked, meta).await?
+	if let Some(done) = keyed::earlier(&mut *tx, tenant, node, collection_id, 1, meta).await?
 		&& let Some(outcome) = done.into_iter().next()
 	{
 		return Ok(WriteOutcome {
@@ -1939,14 +1927,7 @@ pub(crate) async fn delete_record(
 	meta: &WriteMeta,
 	cause: Option<&EventCause>,
 ) -> CollectionsResult<WriteOutcome<RecordView>> {
-	let asked = || {
-		vec![BatchOp::Delete {
-			id: record_id,
-			expected_version,
-			evidence: vec![],
-		}]
-	};
-	if let Some(done) = keyed::earlier(&mut *tx, tenant, node, collection_id, asked, meta).await?
+	if let Some(done) = keyed::earlier(&mut *tx, tenant, node, collection_id, 1, meta).await?
 		&& let Some(outcome) = done.into_iter().next()
 	{
 		return Ok(WriteOutcome {
@@ -1999,13 +1980,7 @@ pub(crate) async fn restore_record(
 	meta: &WriteMeta,
 	cause: Option<&EventCause>,
 ) -> CollectionsResult<WriteOutcome<RecordView>> {
-	let asked = || {
-		vec![BatchOp::Restore {
-			id: record_id,
-			evidence: vec![],
-		}]
-	};
-	if let Some(done) = keyed::earlier(&mut *tx, tenant, node, collection_id, asked, meta).await?
+	if let Some(done) = keyed::earlier(&mut *tx, tenant, node, collection_id, 1, meta).await?
 		&& let Some(outcome) = done.into_iter().next()
 	{
 		return Ok(WriteOutcome {
@@ -2067,9 +2042,15 @@ pub(crate) async fn batch_write(
 			"batch write requires at least one operation",
 		));
 	}
-	let asked = || operations.to_vec();
-	if let Some(done) =
-		keyed::earlier(&mut *tx, tenant, node, collection_id, asked, base_meta).await?
+	if let Some(done) = keyed::earlier(
+		&mut *tx,
+		tenant,
+		node,
+		collection_id,
+		operations.len(),
+		base_meta,
+	)
+	.await?
 	{
 		return Ok(WriteOutcome {
 			value: done,
@@ -2106,7 +2087,7 @@ pub(crate) async fn batch_write(
 		let meta = WriteMeta {
 			provenance: base_meta.provenance.clone(),
 			evidence,
-			keyed: base_meta.keyed.map(|keyed| keyed.at(index)),
+			keyed: base_meta.keyed.as_ref().map(|keyed| keyed.at(index)),
 		};
 		match op {
 			BatchOp::Insert { id, data, .. } => {

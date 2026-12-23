@@ -3,61 +3,73 @@
 //! The IDs of the Record and of its versions follow from the key, so the
 //! version history itself remembers the write and no second store is needed.
 use super::{
-	BatchOp, BatchOpOutcome, CollectionsError, CollectionsResult, RecordView, WriteMeta, framework,
+	BatchOpOutcome, CollectionsError, CollectionsResult, RecordView, WriteMeta, framework,
 	get_collection_by_id,
 };
 use crate::Error;
 use crate::apps::collections::models::{RecordRow, RecordVersionRow};
 use crate::database::lock_order::{self, LockKey, LockResource};
-use aidash_domain::collections::{ChangeKind, EvidenceRef, RECORD_RESTORE_DAYS, apply_merge_patch};
+use aidash_domain::collections::{ChangeKind, RECORD_RESTORE_DAYS};
 use chrono::Duration;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::Model;
 use reinhardt::query::{Expr, IntoIden as _, SimpleExpr};
-use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-/// One caller's key for one kind of write to one Collection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WriteKey(Uuid);
+/// One caller's key for one kind of write to one Collection, with the digest of
+/// the whole request made under it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteKey {
+	id: Uuid,
+	request: String,
+}
 
 impl WriteKey {
-	/// `id` must follow from the caller, the operation, the Collection and the key.
-	pub(in crate::apps::collections) const fn new(id: Uuid) -> Self {
-		Self(id)
+	/// `id` must follow from the caller, the operation, the Collection and the
+	/// key, and `request` from everything the caller sent.
+	pub(in crate::apps::collections) const fn new(id: Uuid, request: String) -> Self {
+		Self { id, request }
 	}
 
-	pub(in crate::apps::collections) const fn operation(self, index: usize) -> KeyedOperation {
-		KeyedOperation { key: self, index }
+	pub(in crate::apps::collections) fn operation(&self, index: usize) -> KeyedOperation {
+		KeyedOperation {
+			key: self.clone(),
+			index,
+		}
 	}
 }
 
 /// The place of one operation in a keyed write; a single write has index 0.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyedOperation {
 	key: WriteKey,
 	index: usize,
 }
 
 impl KeyedOperation {
-	pub(super) fn version_id(self) -> Uuid {
+	pub(super) fn version_id(&self) -> Uuid {
 		self.derive("version")
 	}
 
 	/// Without an ID of the caller's own, a repeated insert names the same
 	/// Record. It is refused as a duplicate even after its version was pruned.
-	pub(super) fn record_id(self) -> Uuid {
+	pub(super) fn record_id(&self) -> Uuid {
 		self.derive("record")
 	}
 
 	/// The same key at another place of the batch.
-	pub(super) const fn at(self, index: usize) -> Self {
+	pub(super) fn at(&self, index: usize) -> Self {
 		self.key.operation(index)
 	}
 
-	fn derive(self, part: &str) -> Uuid {
-		Uuid::new_v5(&self.key.0, format!("{part}:{}", self.index).as_bytes())
+	/// Kept with the version, so that a repeat is known by the request alone.
+	pub(super) fn digest(&self) -> &str {
+		&self.key.request
+	}
+
+	fn derive(&self, part: &str) -> Uuid {
+		Uuid::new_v5(&self.key.id, format!("{part}:{}", self.index).as_bytes())
 	}
 }
 
@@ -74,20 +86,21 @@ fn reused() -> CollectionsError {
 /// at once the second one sees the result of the first.
 ///
 /// The answer shows each Record as that write left it. Another request under the
-/// same key is refused.
+/// same key is refused by its digest alone: a comparison with stored data would
+/// tell a caller who may not read it whether a guess was right.
 pub(super) async fn earlier(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	node: &str,
 	collection_id: Uuid,
-	operations: impl FnOnce() -> Vec<BatchOp>,
+	operations: usize,
 	meta: &WriteMeta,
 ) -> CollectionsResult<Option<Vec<BatchOpOutcome>>> {
-	let Some(KeyedOperation { key, .. }) = meta.keyed else {
+	let Some(KeyedOperation { key, .. }) = &meta.keyed else {
 		return Ok(None);
 	};
 	// An equal request waits for the outcome of the first one.
-	let lock_key = format!("record-write:{tenant}:{}", key.0);
+	let lock_key = format!("record-write:{tenant}:{}", key.id);
 	lock_order::advisory_xact(
 		tx,
 		LockResource::AdvisoryRecordWrite,
@@ -99,9 +112,7 @@ pub(super) async fn earlier(
 	)
 	.await?;
 
-	let operations = operations();
-	// One ID more than asked for shows that the earlier batch was longer.
-	let ids: Vec<Uuid> = (0..=operations.len())
+	let ids: Vec<Uuid> = (0..operations)
 		.map(|index| key.operation(index).version_id())
 		.collect();
 	let mut versions: BTreeMap<Uuid, RecordVersionRow> = RecordVersionRow::objects()
@@ -119,7 +130,11 @@ pub(super) async fn earlier(
 		return Ok(None);
 	}
 	get_collection_by_id(&mut *tx, tenant, node, collection_id, false).await?;
-	if versions.len() != operations.len() {
+	if versions.len() != operations
+		|| versions
+			.values()
+			.any(|row| row.write_digest.as_ref() != Some(&key.request))
+	{
 		return Err(reused());
 	}
 	let record_ids: BTreeSet<Uuid> = versions.values().map(|row| row.record_id).collect();
@@ -135,112 +150,13 @@ pub(super) async fn earlier(
 		.map(|row| (row.id, row))
 		.collect();
 
-	let mut outcomes = Vec::with_capacity(operations.len());
-	for (index, operation) in operations.iter().enumerate() {
-		let version = versions.remove(&ids[index]).ok_or_else(reused)?;
-		let before = match operation {
-			BatchOp::Update { .. } => {
-				data_before(&mut *tx, tenant, node, collection_id, &version).await?
-			}
-			_ => None,
-		};
-		if !did(
-			operation,
-			&meta.evidence,
-			key.operation(index),
-			&version,
-			before.as_ref(),
-		)? {
-			return Err(reused());
-		}
+	let mut outcomes = Vec::with_capacity(operations);
+	for id in ids {
+		let version = versions.remove(&id).ok_or_else(reused)?;
 		let record = records.get(&version.record_id).ok_or_else(reused)?;
 		outcomes.push(as_written(record, version)?);
 	}
 	Ok(Some(outcomes))
-}
-
-async fn data_before(
-	tx: &mut dyn TransactionExecutor,
-	tenant: &str,
-	node: &str,
-	collection_id: Uuid,
-	version: &RecordVersionRow,
-) -> CollectionsResult<Option<Value>> {
-	Ok(RecordVersionRow::objects()
-		.filter(RecordVersionRow::field_tenant().eq(tenant.to_owned()))
-		.filter(RecordVersionRow::field_node().eq(node.to_owned()))
-		.filter(RecordVersionRow::field_collection_id().eq(collection_id))
-		.filter(RecordVersionRow::field_record_id().eq(version.record_id))
-		.filter(RecordVersionRow::field_version().eq(version.version - 1))
-		.all_with_executor(tx)
-		.await
-		.map_err(framework)?
-		.pop()
-		.map(|row| row.data.0))
-}
-
-/// Whether `operation` asks for exactly what `version` recorded.
-fn did(
-	operation: &BatchOp,
-	shared_evidence: &[EvidenceRef],
-	keyed: KeyedOperation,
-	version: &RecordVersionRow,
-	before: Option<&Value>,
-) -> CollectionsResult<bool> {
-	let kind = ChangeKind::parse(&version.change_kind)?;
-	let mut asked_evidence = shared_evidence.to_vec();
-	let same = match operation {
-		BatchOp::Insert { id, data, evidence } => {
-			asked_evidence.extend(evidence.iter().cloned());
-			kind == ChangeKind::Inserted
-				&& version.record_id == id.unwrap_or_else(|| keyed.record_id())
-				&& version.data.0 == *data
-		}
-		BatchOp::Update {
-			id,
-			expected_version,
-			patch,
-			evidence,
-		} => {
-			asked_evidence.extend(evidence.iter().cloned());
-			kind == ChangeKind::Updated
-				&& version.record_id == *id
-				&& version.version == expected_version.saturating_add(1)
-				&& patched_to(patch, version, before)?
-		}
-		BatchOp::Delete {
-			id,
-			expected_version,
-			evidence,
-		} => {
-			asked_evidence.extend(evidence.iter().cloned());
-			kind == ChangeKind::Deleted
-				&& version.record_id == *id
-				&& version.version == expected_version.saturating_add(1)
-		}
-		BatchOp::Restore { id, evidence } => {
-			asked_evidence.extend(evidence.iter().cloned());
-			kind == ChangeKind::Restored && version.record_id == *id
-		}
-	};
-	Ok(same && serde_json::to_value(asked_evidence).map_err(Error::from)? == version.evidence.0)
-}
-
-/// The history keeps results, not patches: a patch is the same one if it leads
-/// from the version before to the recorded one. When retention has pruned the
-/// version before, it must explain every recorded change and change nothing more.
-fn patched_to(
-	patch: &Value,
-	version: &RecordVersionRow,
-	before: Option<&Value>,
-) -> CollectionsResult<bool> {
-	if let Some(before) = before {
-		return Ok(apply_merge_patch(before, patch)?.0 == version.data.0);
-	}
-	let changed: Vec<String> =
-		serde_json::from_value(version.changed_fields.0.clone()).map_err(Error::from)?;
-	Ok(changed.iter().all(|field| patch.get(field).is_some())
-		&& apply_merge_patch(&version.data.0, patch)?.0 == version.data.0)
 }
 
 fn as_written(record: &RecordRow, version: RecordVersionRow) -> CollectionsResult<BatchOpOutcome> {
