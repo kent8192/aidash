@@ -42,5 +42,9 @@ pub fn url_patterns() -> UnifiedRouter {
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(views::unpin_placement)
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
+			.endpoint(views::draft_duty)
+			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
+			.endpoint(views::create_duty)
+			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 	})
 }

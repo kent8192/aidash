@@ -170,6 +170,17 @@ export type BridgeOpenMessage = {
   id: string;
   params?: Record<string, string>;
 };
+/** A message that opens a page of the dashboard. A Duty template opens a
+ *  dialog over the app instead. */
+export type BridgeRouteMessage = BridgeOpenMessage & {
+  target: Exclude<BridgeOpenTarget, "duty_template">;
+};
+
+export function opensPage(
+  message: BridgeOpenMessage,
+): message is BridgeRouteMessage {
+  return message.target !== "duty_template";
+}
 
 export type BridgeCookieDroppedMessage = {
   type: "aidash:cookie-dropped";
@@ -516,7 +527,7 @@ export function validateBridgeMessage(
  * `params.node`; without it, the Node the app is open in is used.
  */
 export function buildOpenTargetRoute(
-  message: BridgeOpenMessage,
+  message: BridgeRouteMessage,
   node: string,
   tenant = "",
 ): string {
@@ -534,10 +545,6 @@ export function buildOpenTargetRoute(
       params.set("view", "files");
       params.set("focus", message.id);
       return `/collaboration?${params.toString()}`;
-    case "duty_template":
-      params.set("view", "schedules");
-      params.set("focus", message.id);
-      return `/settings?${params.toString()}`;
     case "duty":
       params.set("view", "schedules");
       params.set("duty", message.id);

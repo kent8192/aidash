@@ -4,6 +4,7 @@
 //! `web/src/tenant-apps/api.ts` and `web/src/tenant-apps/model.ts`.
 use super::{
 	builtins,
+	duty_drafts::{self, CreateAppDutyRequest, DutyDraftRequest},
 	service::{
 		self, CreatePlacementRequest, IssueTicketRequest, MarketplacePackageBundle,
 		SelectServingVersionRequest, SetAlwaysOnRequest, TenantAppsError, TenantAppsResult,
@@ -538,4 +539,44 @@ pub async fn unpin_placement(
 	})
 	.await;
 	respond(StatusCode::OK, result)
+}
+
+#[post(
+	"/api/app-placements/{id}/duty-drafts",
+	name = "app-placement-duty-draft",
+	auth = "protected"
+)]
+pub async fn draft_duty(
+	#[inject] runtime: Federation,
+	#[inject] actor: Actor,
+	Path(id): Path<Uuid>,
+	Json(input): Json<DutyDraftRequest>,
+) -> ViewResult<Response> {
+	let result = rooted(async |outside| {
+		let identity = require_subject(actor)?;
+		let loaded = builtins::shipped()?;
+		duty_drafts::draft(outside, &runtime, &identity, loaded, id, input).await
+	})
+	.await;
+	respond(StatusCode::OK, result)
+}
+
+#[post(
+	"/api/app-placements/{id}/duties",
+	name = "app-placement-duty-create",
+	auth = "protected"
+)]
+pub async fn create_duty(
+	#[inject] runtime: Federation,
+	#[inject] actor: Actor,
+	Path(id): Path<Uuid>,
+	Json(input): Json<CreateAppDutyRequest>,
+) -> ViewResult<Response> {
+	let result = rooted(async |outside| {
+		let identity = require_subject(actor)?;
+		let loaded = builtins::shipped()?;
+		duty_drafts::create(outside, &runtime, &identity, loaded, id, input).await
+	})
+	.await;
+	respond(StatusCode::CREATED, result)
 }

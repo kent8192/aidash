@@ -147,6 +147,16 @@ impl DutyScope for Fake {
 		self.threads.insert(own);
 		Ok(own)
 	}
+	async fn open_thread_in(&mut self, node: &NodeName, _: &Definition) -> Result<Uuid> {
+		if node.as_str() == "closed" {
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			));
+		}
+		let own = Uuid::new_v4();
+		self.threads.insert(own);
+		Ok(own)
+	}
 	async fn require_scratch_space(&mut self, duty: &Duty) -> Result<()> {
 		match duty
 			.definition
@@ -1150,4 +1160,23 @@ async fn duties_of_a_scratch_space_are_only_those_the_person_sees() {
 	// Assert
 	let ids: Vec<Uuid> = listed.iter().map(|duty| duty.id).collect();
 	assert_eq!(ids, vec![own.id]);
+}
+
+#[tokio::test]
+async fn a_duty_registered_in_a_node_has_no_origin_and_keeps_the_rules() {
+	let mut alice = alice_in(Uuid::new_v4());
+	let node = |name: &str| NodeName::parse(name).unwrap();
+	// Act
+	let duty = register_in(&mut alice, &node("research"), definition())
+		.await
+		.unwrap();
+	let closed = register_in(&mut alice, &node("closed"), definition()).await;
+	alice.tier = Some(1);
+	let over = register_in(&mut alice, &node("research"), definition()).await;
+	// Assert
+	assert_eq!(duty.origin_thread_id, None);
+	assert!(alice.threads.contains(&duty.thread_id));
+	assert!(matches!(closed, Err(Error::ForbiddenBecause(_))));
+	assert!(over.is_err());
+	assert_eq!(alice.duties.len(), 1);
 }

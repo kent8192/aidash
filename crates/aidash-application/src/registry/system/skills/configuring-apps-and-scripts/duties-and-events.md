@@ -4,7 +4,7 @@ A **Duty** always acts for its Requester (ADR 0142). An event is input, never a 
 
 ## Routers and Watchers
 
-- A Router or a Watcher is either inline code on the Duty (`router`, `watcher.script`; no version approval of its own) or a registered Script tool version (`router_tool`, `watcher_tool`, e.g. `"normalize-invoice@1.2.0"`). Give one or the other. A Watcher always needs `watcher.every_seconds` (60 or more), also beside `watcher_tool`.
+- A Router or a Watcher is either inline code on the Duty (`router`, `watcher.script`; no version approval of its own) or a registered Script tool version (`router_tool`, `watcher_tool`, e.g. `"normalize-invoice@1.2.0"`). Give one or the other. A Watcher always needs `watcher.every_seconds` (60 or more), also beside `watcher_tool`. With `watcher.cron` (`{ "expression", "time_zone" }`) it runs at those clock times instead, never sooner than `every_seconds` after its last run.
 - Both forms read the same input: a Router `{"event", "trigger": {"id", "kind"}, "open_tasks"}`, a Watcher `{}`. As an inline script they read it on stdin; a Script tool's input schema must accept it, and its output schema must describe the Router's or Watcher's answer.
 - A named Script tool must be approved for the Duty's Node and need no person's approval per call; otherwise the event stops with the reason.
 - `duty_create` and `duty_update` carry no scripts. Set `router`, `router_tool`, `watcher`, `watcher_tool`, and `allowed_script_tools` with `aidash_api` on `PATCH /api/duties/{id}`.

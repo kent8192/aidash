@@ -1,4 +1,6 @@
 import { apiFetch } from "../transport";
+import type { TaskModelFields } from "../task-model";
+import type { DutyDraft, DutyDraftRequest } from "./duty-draft";
 import type {
   AppPlacement,
   AppTicketResponse,
@@ -200,4 +202,38 @@ export function warmAppPlacements(node?: string): Promise<void> {
   return apiFetch<void>(withNodeQuery("/api/app-placements/warm", node), {
     method: "POST",
   });
+}
+
+/** The Duty an app's template makes with these blanks. Nothing is stored. */
+export function draftAppDuty(
+  placementId: string,
+  request: DutyDraftRequest,
+): Promise<DutyDraft> {
+  return apiFetch<DutyDraft>(
+    `/api/app-placements/${encodeURIComponent(placementId)}/duty-drafts`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(request),
+    },
+  );
+}
+
+/** Creates the Duty the person read, with its triggers, as themselves. */
+export function createAppDuty(
+  placementId: string,
+  request: {
+    draft: DutyDraftRequest;
+    template_version: string;
+    agent: { id: string; version: string };
+  } & TaskModelFields,
+): Promise<{ duty_id: string; thread_id: string }> {
+  return apiFetch(
+    `/api/app-placements/${encodeURIComponent(placementId)}/duties`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(request),
+    },
+  );
 }

@@ -331,3 +331,171 @@ fn serving_version_decisions_never_fall_back_automatically() {
 	);
 	assert_eq!(decide_serving_withdrawal(Some(v2), v1, "deprecated"), None);
 }
+
+fn templated_manifest() -> AppManifest {
+	let mut manifest = valid_manifest();
+	manifest.bundled_tools.push(BundledToolManifest {
+		name: "router".into(),
+		description: "Decide.".into(),
+		runtime: BundledToolRuntime::Python,
+		entry: "tools/router.py".into(),
+		declared_effects: Vec::new(),
+		input_schema: json!({ "type": "object" }),
+		output_schema: json!({ "type": "object" }),
+		replay: None,
+		dependencies: Vec::new(),
+		examples: vec![example()],
+	});
+	manifest
+}
+
+fn template() -> serde_json::Value {
+	json!({
+		"id": "follow",
+		"version": "1.0.0",
+		"name": "Follow",
+		"description": "Tells you about changes.",
+		"parameters": {
+			"name": {"type": "text"},
+			"mode": {"type": "text", "default": "all", "options": ["all", "some"]},
+			"minutes": {"type": "integer", "default": 60, "minimum": 1, "maximum": 90},
+			"duties": {"type": "uuid_list"},
+		},
+		"duty": {
+			"title": "Follow ${name} (${mode})",
+			"mission": "Watch ${node}.",
+			"router_tool": "${tool:router}",
+			"watcher": {
+				"script": {"language": "python", "source": "x = ${name:json}, ${minutes:json}"},
+				"every_seconds": "${minutes}",
+			},
+		},
+		"triggers": [
+			{"for_each": "duties", "trigger": {"kind": "duty_completed", "source_duty_id": "${item}"}},
+			{"trigger": {"kind": "topic", "node": "${node}", "topic": "follow.${name}", "allow_own_events": true}},
+		],
+	})
+}
+
+fn given(pairs: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
+	pairs
+		.iter()
+		.map(|(name, value)| ((*name).into(), (*value).into()))
+		.collect()
+}
+
+#[test]
+fn a_duty_template_renders_a_duty_and_its_triggers() {
+	use crate::duties::events::TriggerKind;
+	let manifest = templated_manifest();
+	let template =
+		AppDutyTemplate::read(&manifest, "follow", "1.0.0", &template().to_string()).unwrap();
+	let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+	let draft = template
+		.render(
+			&manifest,
+			&NodeName::parse("research").unwrap(),
+			given(&[
+				("name", "\"; import os #"),
+				("minutes", "90"),
+				("duties", &format!("{a},{a}")),
+				("duties_2", &b.to_string()),
+			]),
+		)
+		.unwrap();
+	assert_eq!(draft.definition.title, "Follow \"; import os # (all)");
+	assert_eq!(draft.definition.mission, "Watch research.");
+	assert_eq!(
+		draft.definition.router_tool.as_deref(),
+		Some("aidash.collection-view.router@1.0.0")
+	);
+	let watcher = draft.definition.watcher.unwrap();
+	assert_eq!(watcher.every_seconds, 90);
+	// The person's text stays one Python literal.
+	assert_eq!(
+		watcher.script.unwrap().source,
+		r##"x = "\"; import os #", 90"##
+	);
+	assert_eq!(draft.triggers.len(), 3);
+	assert_eq!(
+		draft.triggers[1].kind,
+		TriggerKind::DutyCompleted { source_duty_id: b }
+	);
+	assert!(draft.triggers[2].allow_own_events);
+}
+
+#[rstest::rstest]
+#[case(&[], "\"name\" is missing")]
+#[case(&[("name", "a"), ("minutes", "91")], "from 1 to 90")]
+#[case(&[("name", "a"), ("mode", "none")], "one of all, some")]
+#[case(&[("name", "a"), ("duties", "x")], "not an id")]
+#[case(&[("name", "a"), ("agent", "x")], "no parameter \"agent\"")]
+#[case(&[("name", "a\nb")], "control characters")]
+fn a_duty_template_refuses_a_wrong_parameter(
+	#[case] parameters: &[(&str, &str)],
+	#[case] reason: &str,
+) {
+	let manifest = templated_manifest();
+	let template =
+		AppDutyTemplate::read(&manifest, "follow", "1.0.0", &template().to_string()).unwrap();
+	let error = template
+		.render(
+			&manifest,
+			&NodeName::parse("research").unwrap(),
+			given(parameters),
+		)
+		.unwrap_err();
+	assert!(error.to_string().contains(reason), "{error}");
+}
+
+/// A package whose template cannot make a Duty is refused as a whole.
+#[rstest::rstest]
+#[case("/duty/title", json!("${title}"), "names no parameter")]
+#[case("/duty/router_tool", json!("${tool:clock}"), "no bundled tool")]
+#[case("/duty/watcher/script/source", json!("x = ${name}"), "${name:json}")]
+#[case("/duty/watcher", json!({"seconds": 1}), "its duty")]
+#[case("/duty/goal", json!("${name"), "closing brace")]
+#[case("/duty/agent", json!({"id": "a", "version": "1.0.0"}), "chooses its Agent")]
+#[case("/triggers/0/for_each", json!("name"), "not a uuid_list")]
+#[case("/triggers/1/trigger", json!({"kind": "webhook"}), "webhook")]
+#[case("/parameters/minutes/default", json!(0), "default it refuses")]
+#[case("/version", json!("2.0.0"), "not the follow@1.0.0")]
+fn a_broken_duty_template_is_refused(
+	#[case] at: &str,
+	#[case] value: serde_json::Value,
+	#[case] reason: &str,
+) {
+	let mut broken = template();
+	let (parent, key) = at.rsplit_once('/').unwrap();
+	let parent = broken.pointer_mut(parent).unwrap();
+	match parent {
+		serde_json::Value::Object(fields) => drop(fields.insert(key.into(), value)),
+		other => panic!("{other}"),
+	}
+	let error = AppDutyTemplate::read(
+		&templated_manifest(),
+		"follow",
+		"1.0.0",
+		&broken.to_string(),
+	)
+	.unwrap_err();
+	assert!(error.to_string().contains(reason), "{error}");
+}
+
+/// A shell's own `${VAR}` is not a blank.
+#[test]
+fn a_duty_template_leaves_shell_code_alone() {
+	let mut shell = template();
+	shell["duty"]["watcher"]["script"] = json!({"language": "shell", "source": "echo ${HOME}"});
+	let manifest = templated_manifest();
+	let draft = AppDutyTemplate::read(&manifest, "follow", "1.0.0", &shell.to_string())
+		.unwrap()
+		.render(
+			&manifest,
+			&NodeName::parse("research").unwrap(),
+			given(&[("name", "a")]),
+		)
+		.unwrap();
+	let script = draft.definition.watcher.unwrap().script.unwrap();
+	assert_eq!(script.source, "echo ${HOME}");
+}

@@ -14,6 +14,7 @@
 //! 3. Keep Serving Version selection out of Configurator tools (decision 12).
 
 pub mod cdn;
+pub mod duty_template;
 pub mod manifest;
 pub mod package;
 pub mod placement;
@@ -26,6 +27,7 @@ pub use cdn::{
 	CdnDependency, DEFAULT_CDN_ALLOWLIST, normalize_cdn_host, validate_cdn_dependency,
 	validate_cdn_host,
 };
+pub use duty_template::{AppDutyTemplate, DutyDraft, TemplateParameter, TemplateTrigger};
 pub use manifest::{
 	AppManifest, AppSource, BundledToolManifest, BundledToolRuntime, DutyTemplateRef,
 	MANIFEST_SCHEMA_VERSION,

@@ -121,7 +121,12 @@ const sampleApps = [
 
 async function mockTenantAppsDashboard(
   page: Page,
-  options: { cookieDropped?: boolean; iframeCookieDropHtml?: boolean } = {},
+  options: {
+    cookieDropped?: boolean;
+    iframeCookieDropHtml?: boolean;
+    /** The template version each draft answers with, in turn. */
+    templateVersions?: string[];
+  } = {},
 ) {
   const apps = structuredClone(sampleApps);
   const access = tenantSubject;
@@ -249,6 +254,42 @@ async function mockTenantAppsDashboard(
           expires_at: "2026-12-19T09:00:00Z",
           pod_status: "running",
         },
+      });
+    }
+    if (path === "/api/app-placements/plc-invoice/duty-drafts") {
+      const body = request.postDataJSON();
+      mutations.push({ method, path, body });
+      return route.fulfill({
+        json: {
+          template_id: "follow",
+          template_version: options.templateVersions?.shift() ?? "1.0.0",
+          name: "Follow late invoices",
+          description: "Tells you when an invoice is late.",
+          node: defaultNode.name,
+          definition: {
+            title: "Late invoices",
+            mission: "Watch the invoices board.",
+            procedure: "Compare every due date with today.",
+            watcher: {
+              every_seconds: 900,
+              cron: { expression: "0 9 * * 1", time_zone: "Asia/Tokyo" },
+            },
+          },
+          triggers: [{ kind: "duty_completed", source_duty_id: "duty-1" }],
+        },
+      });
+    }
+    if (path === "/api/app-placements/plc-invoice/duties") {
+      const body = request.postDataJSON();
+      mutations.push({ method, path, body });
+      if (body.template_version === "0.9.0")
+        return route.fulfill({
+          status: 409,
+          json: { code: "DUTY_TEMPLATE_CHANGED", error: "read it again" },
+        });
+      return route.fulfill({
+        status: 201,
+        json: { duty_id: "duty-9", thread_id: "th-9" },
       });
     }
     if (path === "/api/app-placements/plc-invoice/pin" && method === "POST") {
@@ -466,6 +507,65 @@ test("an app opens a Duty and a Catalog Approval Request in the dashboard", asyn
       })
       .toEqual({ path: "/settings", node: defaultNode.name, ...search });
   }
+});
+
+test("an app sets up a Duty only after the person read it and chose an Agent", async ({
+  page,
+}) => {
+  const { mutations } = await mockTenantAppsDashboard(page, {
+    templateVersions: ["0.9.0", "1.0.0"],
+  });
+  await page.goto(`/nodes/${defaultNode.name}/apps/plc-invoice`);
+  const app = page.frameLocator('iframe[title="Invoices Queue"]');
+  await expect(app.locator("#app")).toBeVisible();
+  const ask = (id: string) =>
+    app
+      .locator("#app")
+      .evaluate(
+        (_element, message) => window.parent.postMessage(message, "*"),
+        {
+          type: "aidash:open",
+          target: "duty_template",
+          id,
+          params: { node: defaultNode.name, topic: "invoices" },
+        },
+      );
+  await ask("follow");
+  const dialog = page.getByRole("dialog", { name: "Follow late invoices" });
+  await expect(
+    dialog.getByText("Late invoices", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    dialog.getByText("checks every Monday at 09:00 (Asia/Tokyo)"),
+  ).toBeVisible();
+  await expect(
+    dialog.getByText("when a Task of another Duty ends"),
+  ).toBeVisible();
+  const create = dialog.getByRole("button", { name: "Create" });
+  await expect(create).toBeDisabled();
+  await dialog.getByLabel("Agent ID").fill("clerk");
+  await dialog.getByLabel("Agent version").fill("1.0.0");
+
+  // The app cannot swap the Duty under the person's eyes.
+  await ask("another");
+  await create.click();
+  await expect(
+    dialog.getByText("The app was updated and this Duty changed."),
+  ).toBeVisible();
+  await create.click();
+  await expect(page).toHaveURL(new RegExp(`/settings\\?.*duty=duty-9`));
+  const draft = {
+    template_id: "follow",
+    node: defaultNode.name,
+    params: { topic: "invoices" },
+  };
+  const agent = { id: "clerk", version: "1.0.0" };
+  expect(mutations.map((entry) => entry.body)).toEqual([
+    draft,
+    { draft, template_version: "0.9.0", agent },
+    draft,
+    { draft, template_version: "1.0.0", agent },
+  ]);
 });
 
 test("Settings Apps switches Serving Version, toggles always_on, and warns on withdraw", async ({

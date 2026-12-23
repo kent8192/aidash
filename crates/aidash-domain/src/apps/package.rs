@@ -257,19 +257,6 @@ pub fn validate_app_manifest(
 				template.id, template.path
 			));
 		}
-		if let Some(router_script) = &template.router_script {
-			if !is_safe_relative_path(router_script) {
-				errors.push(format!(
-					"duty template '{}' router_script '{router_script}' must be a safe relative path",
-					template.id
-				));
-			} else if !file_set.contains(router_script.as_str()) {
-				errors.push(format!(
-					"duty template '{}' router_script '{router_script}' is missing from package files",
-					template.id
-				));
-			}
-		}
 	}
 
 	if let Err(error) = validate_settings_schema(&manifest.settings_schema) {

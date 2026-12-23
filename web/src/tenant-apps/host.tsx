@@ -7,13 +7,17 @@ import { useI18n, type Locale } from "../ui";
 import { issueAppPlacementTicket } from "./api";
 import { createAppBridge, type AppBridgeController } from "./bridge";
 import { tenantAppsCopy } from "./copy";
+import { AppDutyDialog } from "./duty-dialog";
+import { draftRequest, type DutyDraftRequest } from "./duty-draft";
 import {
   APP_IFRAME_SANDBOX,
   appTicketErrorKey,
   isSafeAppOrigin,
+  opensPage,
   type AppPlacement,
   type BridgeCookieDroppedMessage,
   type BridgeOpenMessage,
+  type BridgeRouteMessage,
 } from "./model";
 
 export type TenantAppHostProps = {
@@ -25,7 +29,7 @@ export type TenantAppHostProps = {
   dashboardOrigin?: string;
   cookieDropped?: boolean;
   onNavigate: (subPath: string) => void;
-  onOpenTarget: (message: BridgeOpenMessage) => void;
+  onOpenTarget: (message: BridgeRouteMessage) => void;
   onBack?: () => void;
   onRejectedBridgeMessage?: (reason: string, origin: string) => void;
 };
@@ -81,7 +85,7 @@ function TenantAppFrame({
   locale: Locale;
   cookieDropped?: boolean;
   onNavigate: (subPath: string) => void;
-  onOpenTarget: (message: BridgeOpenMessage) => void;
+  onOpenTarget: (message: BridgeRouteMessage) => void;
   onBack?: () => void;
   onRejectedBridgeMessage?: (reason: string, origin: string) => void;
 }) {
@@ -92,12 +96,12 @@ function TenantAppFrame({
   const openingNewTabRef = useRef(false);
   const callbacksRef = useRef<{
     onNavigate: (subPath: string) => void;
-    onOpenTarget: (message: BridgeOpenMessage) => void;
+    onOpen: (message: BridgeOpenMessage) => void;
     onCookieDropped: (message: BridgeCookieDroppedMessage) => void;
     onRejectedBridgeMessage?: (reason: string, origin: string) => void;
   }>({
     onNavigate,
-    onOpenTarget,
+    onOpen: () => {},
     onCookieDropped: () => {},
     onRejectedBridgeMessage,
   });
@@ -118,6 +122,14 @@ function TenantAppFrame({
   const [cookieDropPath, setCookieDropPath] = useState<string | null>(null);
   const [openingNewTab, setOpeningNewTab] = useState(false);
   const [newTabError, setNewTabError] = useState("");
+
+  const [dutyRequest, setDutyRequest] = useState<DutyDraftRequest | null>(null);
+
+  const handleOpen = (message: BridgeOpenMessage) => {
+    if (opensPage(message)) onOpenTarget(message);
+    // A dialog the person is reading is theirs: the app cannot swap it.
+    else setDutyRequest((shown) => shown ?? draftRequest(message, node));
+  };
 
   const openInNewTab = async (overrideSubPath?: string) => {
     if (
@@ -167,7 +179,7 @@ function TenantAppFrame({
   useEffect(() => {
     callbacksRef.current = {
       onNavigate,
-      onOpenTarget,
+      onOpen: handleOpen,
       onCookieDropped: handleCookieDropped,
       onRejectedBridgeMessage,
     };
@@ -211,7 +223,7 @@ function TenantAppFrame({
       getFrame: () => iframeRef.current,
       expectedOrigin: placement.origin,
       onNavigate: (path) => callbacksRef.current.onNavigate(path),
-      onOpen: (message) => callbacksRef.current.onOpenTarget(message),
+      onOpen: (message) => callbacksRef.current.onOpen(message),
       onCookieDropped: (message) =>
         callbacksRef.current.onCookieDropped(message),
       onRejected: (reason, origin) =>
@@ -446,6 +458,22 @@ function TenantAppFrame({
           </>
         ) : null}
       </div>
+      {dutyRequest && (
+        <AppDutyDialog
+          placementId={placement.id}
+          request={dutyRequest}
+          onClose={() => setDutyRequest(null)}
+          onCreated={(id) => {
+            setDutyRequest(null);
+            onOpenTarget({
+              type: "aidash:open",
+              target: "duty",
+              id,
+              params: { node: dutyRequest.node },
+            });
+          }}
+        />
+      )}
     </section>
   );
 }

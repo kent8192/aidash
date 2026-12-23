@@ -117,15 +117,13 @@ impl BundledToolManifest {
 	}
 }
 
-/// Reference to a Duty template (and optional Router script) packaged with an app version.
+/// A Duty template file packaged with an app version ([`super::AppDutyTemplate`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DutyTemplateRef {
 	pub id: String,
 	pub version: String,
 	pub path: String,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub router_script: Option<String>,
 }
 
 /// Package manifest (`app.json`) for one version of a built-in or Marketplace Tenant App.

@@ -5,7 +5,9 @@
 //! without code changes).
 use crate::{Error, Result};
 use aidash_application::apps::{ValidatedPackage, validate_package_bundle};
-use aidash_domain::apps::{AppManifest, AppSource, DEFAULT_CDN_ALLOWLIST, is_safe_relative_path};
+use aidash_domain::apps::{
+	AppDutyTemplate, AppManifest, AppSource, DEFAULT_CDN_ALLOWLIST, is_safe_relative_path,
+};
 use aidash_domain::registry::Entry;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
@@ -59,17 +61,15 @@ impl BuiltinAppPackage {
 		Some((media_type, bytes))
 	}
 
-	/// Reads a bundled Script tool entry source from disk inside `self.root_dir`.
-	pub fn read_tool_source(&self, entry: &str) -> Result<String> {
-		if !is_safe_relative_path(entry) {
-			return Err(Error::Invalid(format!(
-				"unsafe bundled tool entry path '{entry}'"
-			)));
+	/// Reads a text file of this package from disk inside `self.root_dir`.
+	pub fn read_text(&self, path: &str) -> Result<String> {
+		if !is_safe_relative_path(path) {
+			return Err(Error::Invalid(format!("unsafe package file path '{path}'")));
 		}
-		let joined = safe_join(&self.root_dir, entry)?;
+		let joined = safe_join(&self.root_dir, path)?;
 		fs::read_to_string(&joined).map_err(|error| {
 			Error::Invalid(format!(
-				"failed to read bundled tool entry '{entry}' for '{}': {error}",
+				"failed to read '{path}' of '{}': {error}",
 				self.manifest.id
 			))
 		})
@@ -252,7 +252,7 @@ pub fn load_package_from_dir(
 	}
 
 	let version_id = builtin_version_id(&manifest.id, &manifest.version);
-	Ok(BuiltinAppPackage {
+	let package = BuiltinAppPackage {
 		version_id,
 		manifest,
 		files,
@@ -260,7 +260,13 @@ pub fn load_package_from_dir(
 		manifest_digest,
 		root_dir: dir.to_path_buf(),
 		static_files,
-	})
+	};
+	AppDutyTemplate::read_all(&package.manifest, |path| {
+		package
+			.read_text(path)
+			.map_err(|error| aidash_domain::Error::Invalid(error.to_string()))
+	})?;
+	Ok(package)
 }
 
 /// Loads and validates one built-in app package directory.
@@ -365,7 +371,7 @@ pub fn bundled_tool_entries(
 	for package in packages {
 		let mut sources = BTreeMap::new();
 		for tool in &package.manifest.bundled_tools {
-			sources.insert(tool.entry.as_str(), package.read_tool_source(&tool.entry)?);
+			sources.insert(tool.entry.as_str(), package.read_text(&tool.entry)?);
 		}
 		entries.extend(aidash_application::apps::bundled_tool_entries(
 			&package.manifest,

@@ -16,7 +16,6 @@ use crate::{
 	federation::Federation,
 };
 use aidash_application::OutsideTx;
-use aidash_application::apps::validate_package_bundle;
 use aidash_domain::{
 	apps::{AppManifest, AppSource, PlacementScopeKind},
 	identity::tenant_administration::{COLLECTION, MARKETPLACE_INSTALL, NODE_READ},
@@ -774,11 +773,10 @@ async fn handle_app_scaffold(
 fn handle_app_validate(input: Value) -> aidash_application::Result<Value> {
 	let parsed: AppValidateInput = serde_json::from_value(input)?;
 	let allowlist = builtins::default_cdn_allowlist();
-	let file_paths: Vec<String> = parsed.files.keys().cloned().collect();
 	let warnings = collect_template_warnings(&parsed.manifest, &parsed.files);
-	match validate_package_bundle(
+	match service::check_package(
 		&parsed.manifest,
-		&file_paths,
+		&parsed.files,
 		&allowlist,
 		parsed.manifest.source,
 	) {

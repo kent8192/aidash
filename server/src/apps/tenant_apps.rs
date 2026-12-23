@@ -13,6 +13,7 @@
 //! - Wire `tools::execute` for `app_find`, `app_request`, and `app_place`.
 
 pub mod builtins;
+pub mod duty_drafts;
 pub mod events_sse;
 pub mod models;
 pub mod openapi;

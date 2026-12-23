@@ -14,16 +14,17 @@ use crate::{
 use aidash_application::{
 	OutsideTx,
 	apps::{
-		PlacementAuditAction, bundled_tool_entries, format_settings_errors, validate_package_bundle,
+		PlacementAuditAction, ValidatedPackage, bundled_tool_entries, format_settings_errors,
+		validate_package_bundle,
 	},
 	preview::ticket_url,
 };
 use aidash_domain::{
 	app_api::{AppCallerKind, AppTokenClaims, DeclaredEffect, DeclaredEffects},
 	apps::{
-		AppManifest, AppSource, BundledToolRuntime, DRAIN_TIMEOUT_SECONDS, PlacementScopeKind,
-		PlacementSpec, ServingVersionDecision, SettingsValidationError, ViewerAccess,
-		decide_serving_switch, decide_serving_withdrawal, is_safe_relative_path,
+		AppDutyTemplate, AppManifest, AppSource, BundledToolRuntime, DRAIN_TIMEOUT_SECONDS,
+		PlacementScopeKind, PlacementSpec, ServingVersionDecision, SettingsValidationError,
+		ViewerAccess, decide_serving_switch, decide_serving_withdrawal, is_safe_relative_path,
 		narrow_allowed_nodes, narrow_viewer_access, validate_placement_settings,
 	},
 	identity::tenant_administration::{
@@ -356,13 +357,7 @@ pub struct MarketplacePackageBundle {
 #[async_trait::async_trait]
 pub trait AppPodLifecycleHook: Send + Sync {
 	async fn pre_warm(&self, tenant: &str, app_id: &str, version_id: Uuid, version: &str);
-	async fn drain_and_stop(
-		&self,
-		tenant: &str,
-		app_id: &str,
-		version_id: Uuid,
-		drain_seconds: i64,
-	);
+	async fn drain_and_stop(&self, tenant: &str, app_id: &str, version: &str, drain_seconds: i64);
 }
 
 /// Derives the HMAC-SHA256 Viewer Token signing key via `collections::scope_token`
@@ -742,7 +737,7 @@ pub(crate) async fn resolve_app_envelope(
 
 /// Runs `work` in one authority transaction and keeps the answer the screen
 /// understands: a refusal rolls back and still reaches the caller unchanged.
-async fn scoped<T>(
+pub(super) async fn scoped<T>(
 	outside: &mut OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
@@ -1059,12 +1054,7 @@ pub async fn withdraw_app_version(
 			target.version_id,
 			&reason,
 		);
-		if let Some(ServingVersionDecision::Unavailable {
-			withdrawn_version_id,
-			drain_seconds,
-			..
-		}) = decision
-		{
+		if let Some(ServingVersionDecision::Unavailable { drain_seconds, .. }) = decision {
 			let always_on = existing.as_ref().is_some_and(|e| e.always_on);
 			let previous_version = existing.as_ref().and_then(|e| e.version.clone());
 			let next = ServingVersionRecord {
@@ -1083,17 +1073,17 @@ pub async fn withdraw_app_version(
 				updated_at: now,
 			};
 			repository::upsert_serving_version(&mut **access.tx, &next).await?;
-			Ok(Some((withdrawn_version_id, drain_seconds as i64)))
+			Ok(Some(drain_seconds as i64))
 		} else {
 			Ok(None)
 		}
 	})
 	.await?;
-	if let (Some(hook), Some((version_id, drain_seconds))) = (hook, stop_target) {
+	if let (Some(hook), Some(drain_seconds)) = (hook, stop_target) {
 		hook.drain_and_stop(
 			&tenant,
 			app_id,
-			version_id,
+			version_str,
 			drain_seconds.min(DRAIN_TIMEOUT_SECONDS),
 		)
 		.await;
@@ -1182,6 +1172,37 @@ async fn require_new_version(access: &mut Access, manifest: &AppManifest) -> Ten
 	Ok(())
 }
 
+/// A text file of a package whose files are UTF-8 text or `base64:` bytes.
+pub(crate) fn package_text(
+	files: &BTreeMap<String, String>,
+	path: &str,
+) -> aidash_domain::Result<String> {
+	let refuse = |why: &str| aidash_domain::Error::Invalid(format!("package file '{path}' {why}"));
+	let raw = files.get(path).ok_or_else(|| refuse("is missing"))?;
+	match raw.strip_prefix("base64:") {
+		None => Ok(raw.clone()),
+		Some(encoded) => {
+			let bytes = STANDARD
+				.decode(encoded.trim())
+				.map_err(|_| refuse("has an invalid base64 payload"))?;
+			String::from_utf8(bytes).map_err(|_| refuse("must be UTF-8 text"))
+		}
+	}
+}
+
+/// Checks a package's manifest, its file list and its Duty templates.
+pub(crate) fn check_package(
+	manifest: &AppManifest,
+	files: &BTreeMap<String, String>,
+	cdn_allowlist: &[String],
+	source: AppSource,
+) -> aidash_application::Result<ValidatedPackage> {
+	let paths: Vec<String> = files.keys().cloned().collect();
+	let validated = validate_package_bundle(manifest, &paths, cdn_allowlist, source)?;
+	AppDutyTemplate::read_all(&validated.manifest, |path| package_text(files, path))?;
+	Ok(validated)
+}
+
 pub async fn install_marketplace_package(
 	outside: &mut OutsideTx,
 	f: &Federation,
@@ -1190,10 +1211,9 @@ pub async fn install_marketplace_package(
 	cdn_allowlist: &[String],
 	bundle: MarketplacePackageBundle,
 ) -> TenantAppsResult<TenantAppSummaryDto> {
-	let files: Vec<String> = bundle.files.keys().cloned().collect();
-	let validated = validate_package_bundle(
+	let validated = check_package(
 		&bundle.manifest,
-		&files,
+		&bundle.files,
 		cdn_allowlist,
 		AppSource::Marketplace,
 	)
@@ -1228,22 +1248,8 @@ pub async fn install_marketplace_package(
 			.iter()
 			.any(|tool| tool.entry == *path)
 		{
-			let text = if let Some(b64) = raw_content.strip_prefix("base64:") {
-				let bytes = STANDARD.decode(b64.trim()).map_err(|_| {
-					TenantAppsError::invalid(
-						"INVALID_PACKAGE",
-						format!("invalid base64 payload for tool entry '{path}'"),
-					)
-				})?;
-				String::from_utf8(bytes).map_err(|_| {
-					TenantAppsError::invalid(
-						"INVALID_PACKAGE",
-						format!("bundled tool entry '{path}' must be valid UTF-8"),
-					)
-				})?
-			} else {
-				raw_content.clone()
-			};
+			let text = package_text(&bundle.files, path)
+				.map_err(|error| TenantAppsError::invalid("INVALID_PACKAGE", error.to_string()))?;
 			tool_sources.insert(path.clone(), text);
 		}
 	}

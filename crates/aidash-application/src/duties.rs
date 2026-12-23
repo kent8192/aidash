@@ -10,6 +10,7 @@ use aidash_domain::{
 		self, Actor, BudgetRemoval, Change, Definition, Deleter, Duty, Halt, Patch, Tick,
 		templates::{Source, Template},
 	},
+	nodes::NodeName,
 	registry::EntityRef,
 };
 use async_trait::async_trait;
@@ -109,6 +110,9 @@ pub trait DutyScope: Send {
 	/// `from`, created by the Requester, with the Duty's title and its
 	/// mission as the first message (#1008, ADR 0140).
 	async fn open_thread(&mut self, from: Uuid, definition: &Definition) -> Result<Uuid>;
+	/// Opens it in `node`, for a Duty registered from no Thread, when the
+	/// Requester may start a Thread there.
+	async fn open_thread_in(&mut self, node: &NodeName, definition: &Definition) -> Result<Uuid>;
 	/// Refuses, naming the space and saying why, a Duty whose named Scratch
 	/// Space its Requester can no longer use for new Tasks (#1377).
 	async fn require_scratch_space(&mut self, duty: &Duty) -> Result<()>;
@@ -229,7 +233,17 @@ pub async fn register(
 	definition: Definition,
 	origin: Origin,
 ) -> Result<Duty> {
-	register_with(scope, thread, definition, origin, None).await
+	register_with(scope, Place::Beside(thread), definition, origin, None).await
+}
+
+/// Registers a Duty in `node` from no Thread, as an app's Duty template does
+/// (#1658 decision 31). The same rules hold, checked on the Thread it opens.
+pub async fn register_in(
+	scope: &mut dyn DutyScope,
+	node: &NodeName,
+	definition: Definition,
+) -> Result<Duty> {
+	register_with(scope, Place::In(node), definition, Origin::Person, None).await
 }
 
 /// Sets up a Duty from a Marketplace template the person may install
@@ -255,7 +269,7 @@ pub async fn install_template(
 		.ok_or_else(|| Error::Invalid("choose the Agent that carries the Duty out".into()))?;
 	register_with(
 		scope,
-		thread,
+		Place::Beside(thread),
 		template.definition(agent, task_model),
 		Origin::Person,
 		Some(source),
@@ -263,19 +277,37 @@ pub async fn install_template(
 	.await
 }
 
+/// Where a new Duty's own Thread opens.
+enum Place<'a> {
+	/// Beside the Thread it is registered from.
+	Beside(Uuid),
+	In(&'a NodeName),
+}
+
 async fn register_with(
 	scope: &mut dyn DutyScope,
-	thread: Uuid,
+	place: Place<'_>,
 	definition: Definition,
 	origin: Origin,
 	template: Option<Source>,
 ) -> Result<Duty> {
-	scope.require_thread(thread, "thread.read").await?;
+	if let Place::Beside(thread) = place {
+		scope.require_thread(thread, "thread.read").await?;
+	}
 	if let Origin::Agent { run_id, key } = &origin
 		&& let Some(existing) = scope.created_by(*run_id, key).await?
 	{
 		return Ok(existing);
 	}
+	// Without an origin, its own Thread is what the rules are checked on; a
+	// refusal below undoes it with everything else.
+	let (thread, opened) = match place {
+		Place::Beside(thread) => (thread, None),
+		Place::In(node) => {
+			let own = scope.open_thread_in(node, &definition).await?;
+			(own, Some(own))
+		}
+	};
 	scope.require_thread(thread, duties::CREATE).await?;
 	let requester = scope.subject().to_owned();
 	// A Duty always acts as one person (ADR 0134): a service or Agent
@@ -289,11 +321,14 @@ async fn register_with(
 	let total = scope.count().await?;
 	duties::admit_within_tier(total, scope.tier_cap().await?)?;
 	let now = scope.now();
-	let own = scope.open_thread(thread, &definition).await?;
+	let own = match opened {
+		Some(own) => own,
+		None => scope.open_thread(thread, &definition).await?,
+	};
 	let mut duty = Duty {
 		id: Uuid::new_v4(),
 		thread_id: own,
-		origin_thread_id: Some(thread),
+		origin_thread_id: opened.is_none().then_some(thread),
 		requester,
 		credential_id: scope.requester_credential().await?,
 		definition,

@@ -62,20 +62,13 @@ impl<B: AppPodBackend + 'static> AppPodLifecycleHook for ManagedAppPodAdapter<B>
 		}
 	}
 
-	async fn drain_and_stop(
-		&self,
-		tenant: &str,
-		app_id: &str,
-		version_id: Uuid,
-		_drain_seconds: i64,
-	) {
-		let version = version_id.to_string();
+	async fn drain_and_stop(&self, tenant: &str, app_id: &str, version: &str, _drain_seconds: i64) {
 		if let Err(error) = self
 			.manager
-			.withdraw_version(tenant, app_id, &version, Instant::now())
+			.withdraw_version(tenant, app_id, version, Instant::now())
 			.await
 		{
-			tracing::warn!(%tenant, %app_id, %version_id, %error, "App Pod withdraw drain failed");
+			tracing::warn!(%tenant, %app_id, %version, %error, "App Pod withdraw drain failed");
 		}
 	}
 }

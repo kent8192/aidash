@@ -150,6 +150,40 @@ async fn duty_node(
 		.to_string())
 }
 
+/// Adds a checked trigger to a Duty the scope's person may edit. A webhook
+/// still needs its secret.
+pub(crate) async fn add_trigger(
+	scope: &mut Adapter<'_>,
+	duty: &Duty,
+	input: CreateTrigger,
+) -> Result<DutyTrigger> {
+	match &input.kind {
+		TriggerKind::DutyCompleted { source_duty_id } => {
+			if *source_duty_id == duty.id {
+				return Err(Error::Invalid("a Duty cannot wake on its own Tasks".into()));
+			}
+			// The Requester must see the Duty whose Tasks wake this one.
+			app::detail(scope, *source_duty_id).await?;
+		}
+		TriggerKind::Topic { node, .. } | TriggerKind::DataChange { node, .. } => {
+			check_node_permission(scope.access, node, "node.read").await?;
+		}
+		_ => {}
+	}
+	let trigger = DutyTrigger {
+		id: Uuid::now_v7(),
+		duty_id: duty.id,
+		kind: input.kind,
+		while_busy: input.while_busy,
+		allow_own_events: input.allow_own_events,
+		created_at: scope.now,
+		created_by: scope.access.identity.subject.clone(),
+	};
+	let tenant = scope.access.identity.tenant.clone();
+	repository::insert_trigger(&mut *scope.access.tx, &tenant, duty.thread_id, &trigger).await?;
+	Ok(trigger)
+}
+
 /// Runs one person's trigger operation. Only the Requester adds or removes a
 /// Duty's triggers; whoever sees the Duty sees them and its events.
 pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Result<Value> {
@@ -174,8 +208,7 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 					Operation::Create(id, mut input) => {
 						input.normalize();
 						input.validate()?;
-						let kind = input.kind;
-						let setup = if matches!(kind, TriggerKind::Webhook) {
+						let setup = if matches!(input.kind, TriggerKind::Webhook) {
 							crate::authorization::execution::conductor::plan::DutySetup::lock(
 								scope.access,
 								id,
@@ -185,35 +218,7 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 							None
 						};
 						let duty = app::editable(&mut scope, id).await?;
-						if let TriggerKind::DutyCompleted { source_duty_id } = &kind {
-							if *source_duty_id == duty.id {
-								return Err(Error::Invalid(
-									"a Duty cannot wake on its own Tasks".into(),
-								));
-							}
-							// The Requester must see the Duty whose Tasks wake this one.
-							app::detail(&mut scope, *source_duty_id).await?;
-						} else if let TriggerKind::Topic { node, .. } = &kind {
-							check_node_permission(scope.access, node, "node.read").await?;
-						} else if let TriggerKind::DataChange { node, .. } = &kind {
-							check_node_permission(scope.access, node, "node.read").await?;
-						}
-						let trigger = DutyTrigger {
-							id: Uuid::now_v7(),
-							duty_id: duty.id,
-							kind,
-							while_busy: input.while_busy,
-							allow_own_events: input.allow_own_events,
-							created_at: now,
-							created_by: subject,
-						};
-						repository::insert_trigger(
-							&mut *scope.access.tx,
-							&tenant,
-							duty.thread_id,
-							&trigger,
-						)
-						.await?;
+						let trigger = add_trigger(&mut scope, &duty, input).await?;
 						if let Some(setup) = setup {
 							setup.register(scope.access, duty.id, trigger.id).await?;
 						}
