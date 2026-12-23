@@ -892,7 +892,7 @@ pub trait ExecutionHome: Send + Sync {
 	async fn report(&self, key: &str, kind: &str, data: Value) -> Result<()>;
 	async fn response_message(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
+		outside: &mut crate::OutsideTx,
 		token: Uuid,
 		input_sequence: i64,
 		key: &str,

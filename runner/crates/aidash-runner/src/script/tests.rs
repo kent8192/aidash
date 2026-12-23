@@ -167,13 +167,13 @@ async fn the_same_work_is_joined_and_other_work_is_refused() {
 	let Err(other) = works.join(key, "b", soon(), never()).await else {
 		panic!("another request joined")
 	};
-	assert_eq!(other.0, StatusCode::CONFLICT);
+	assert_eq!(*other.code(), ExecutionPodErrorCode::CommandConflict);
 	finish.send(()).unwrap();
 	let later = tokio::time::Instant::now() + Duration::from_secs(5);
 	let Err(refusal) = works.join(key, "a", later, never()).await else {
 		panic!("the refusal was lost")
 	};
-	assert_eq!(refusal.0, StatusCode::BAD_REQUEST);
+	assert_eq!(*refusal.code(), ExecutionPodErrorCode::InvalidRequest);
 	// A delivered answer does not keep the ID from beginning again.
 	let again = works
 		.join(key, "a", later, async { Ok(running(Uuid::nil())) })
