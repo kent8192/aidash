@@ -131,6 +131,10 @@ impl PostCommitWakes {
 		}
 	}
 
+	pub(crate) fn cards(&self) -> Vec<Uuid> {
+		self.0.iter().map(|(_, card)| *card).collect()
+	}
+
 	/// Rely on the 5-second Card Writer sweep when the caller lacks a Store
 	/// or its database role cannot run the Card Writer.
 	pub(crate) fn defer_to_sweep(self) {}
@@ -158,6 +162,18 @@ pub(crate) async fn transition(
 	decision: Recovery,
 	detail: &str,
 ) -> Result<PostCommitWakes> {
+	transition_with_id(tx, run, decision, detail, None)
+		.await
+		.map(|(_, wake)| wake)
+}
+
+pub(crate) async fn transition_with_id(
+	tx: &mut dyn TransactionExecutor,
+	run: Uuid,
+	decision: Recovery,
+	detail: &str,
+	preferred_id: Option<Uuid>,
+) -> Result<(Option<Uuid>, PostCommitWakes)> {
 	let previous = native::query(
 		&Query::select()
 			.columns(["intervention_id", "generation", "state", "kind"].map(Alias::new))
@@ -174,16 +190,17 @@ pub(crate) async fn transition(
 	if let Some(row) = previous {
 		generation = row.try_get::<i64>("generation")?;
 		if row.try_get::<String>("state")? == "open" {
+			let existing_id = row.try_get::<Uuid>("intervention_id")?;
 			if let Recovery::NeedsDecision(kind) = decision
 				&& row.try_get::<String>("kind")? == label(kind)?
 			{
-				return Ok(PostCommitWakes::empty());
+				return Ok((Some(existing_id), PostCommitWakes::empty()));
 			}
-			open = Some(row.try_get::<Uuid>("intervention_id")?);
+			open = Some(existing_id);
 		}
 	}
 	if open.is_none() && decision == Recovery::Automatic {
-		return Ok(PostCommitWakes::empty());
+		return Ok((None, PostCommitWakes::empty()));
 	}
 	let (tenant, card, child) = route(tx, run).await?;
 	// A root or direct Run is visible through the Run projection alone.
@@ -206,16 +223,19 @@ pub(crate) async fn transition(
 		.await?;
 		enqueue(tx, &tenant, card, run, id, generation, state).await?;
 	}
+	let mut opened_id = None;
 	if let Recovery::NeedsDecision(kind) = decision {
+		let id = preferred_id.unwrap_or_else(Uuid::new_v4);
 		let record = Intervention {
 			run_id: run,
 			generation: generation
 				.checked_add(1)
 				.ok_or_else(|| Error::Conflict("Intervention generation exhausted".into()))?,
 			state: State::Open,
-			summary: kind.summary(Uuid::new_v4(), child),
+			summary: kind.summary(id, child),
 			detail: detail.into(),
 		};
+		opened_id = Some(record.summary.intervention_id);
 		let s = &record.summary;
 		let mut insert = Query::insert();
 		insert
@@ -262,7 +282,10 @@ pub(crate) async fn transition(
 		)
 		.await?;
 	}
-	Ok(PostCommitWakes::single(card.map(|card| (tenant, card))))
+	Ok((
+		opened_id,
+		PostCommitWakes::single(card.map(|card| (tenant, card))),
+	))
 }
 
 /// Non-locking MVCC check for an open Intervention of a specific kind (ADR 0231 §2).
@@ -671,7 +694,17 @@ pub(crate) async fn protected(
 		ControlSource::System => summaries(tx, &[run.id])
 			.await?
 			.get(&run.id)
-			.map_or(Protection::None, |s| s.protection),
+			.map(|s| s.protection)
+			.unwrap_or_else(|| {
+				// Preserve pre-0317 typed Budget Hard Limit stops that have no
+				// run_interventions row yet (ADR 0227 §4). Never inspect display
+				// prose (ADR 0226).
+				if run.recovery.egress_budget_paused {
+					Protection::Budget
+				} else {
+					Protection::None
+				}
+			}),
 	};
 	Ok(policy.protects(parent))
 }

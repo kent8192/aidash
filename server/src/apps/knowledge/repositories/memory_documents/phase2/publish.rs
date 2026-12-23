@@ -198,6 +198,10 @@ pub(super) async fn commit(
 					save_locked(tx, &d).await?;
 				}
 			} else if d.doc_kind == "topic" {
+				// This run is the rebuild that a live topic was marked for.
+				if let Some(meta) = d.metadata.0.as_object_mut() {
+					meta.remove("rebuild");
+				}
 				current.insert(d.virtual_path.clone(), d);
 			}
 		}
@@ -220,9 +224,37 @@ pub(super) async fn commit(
 		let mut pages = pages;
 		let paths = synthesis::attach_part_links(&job.path, &mut pages)?;
 		let split = pages.len() > 1;
-		let nodes_vec: Vec<String> = input.contributing_nodes.iter().cloned().collect();
+		struct QualifyingPage {
+			doc: Document,
+			sources: Sources,
+			evidence: usize,
+			nodes: BTreeSet<String>,
+			procedure_like: bool,
+			multi_task_like: bool,
+		}
+		let mut qualifying_pages: Vec<QualifyingPage> = Vec::new();
 		for (i, mut page) in pages.into_iter().enumerate() {
 			let path = &paths[i];
+			// What this part itself rests on, before it takes the sources of the
+			// title and the summary.
+			let mut page_nodes: BTreeSet<String> = page
+				.sources
+				.iter()
+				.filter_map(|r| input.source_nodes.get(&r.source_id))
+				.flatten()
+				.cloned()
+				.collect();
+			if !split && page_nodes.is_empty() {
+				page_nodes = input.contributing_nodes.clone();
+			}
+			let page_procedure_like = aidash_domain::memory::tacit::is_procedure_text(&page.body)
+				|| page
+					.sources
+					.iter()
+					.any(|r| input.source_procedure.contains(&r.source_id))
+				|| (!split && input.procedure_like);
+			let page_multi_task_like = aidash_domain::memory::tacit::is_multi_task_text(&page.body)
+				|| (!split && input.multi_task_like);
 			// This part repeats the topic's title and summary, so it also
 			// inherits their sources. Withdrawing one of them must reach it.
 			page.sources.extend(&input.title_sources);
@@ -258,13 +290,14 @@ pub(super) async fn commit(
 				doc.metadata.0["summary"] = json!(summary);
 			}
 			let tenant_assessment = if input.tenant_dreaming_active {
+				let nodes_vec: Vec<String> = page_nodes.iter().cloned().collect();
 				doc.metadata.0["contributing_nodes"] = json!(nodes_vec);
 				let assessment = aidash_domain::memory::tacit::evaluate_tenant_maturity(
 					page.evidence,
-					&input.contributing_nodes,
+					&page_nodes,
 					page.contradiction,
-					input.procedure_like,
-					input.multi_task_like,
+					page_procedure_like,
+					page_multi_task_like,
 				);
 				let initial_maturity = if assessment.maturity
 					== aidash_domain::memory::documents::KnowledgeMaturity::Candidate
@@ -290,24 +323,64 @@ pub(super) async fn commit(
 			};
 			write(tx, &mut doc).await?;
 			record(tx, &doc, None, &page.sources).await?;
-			if let Some(assessment) = tenant_assessment {
-				let status =
-					candidates::maybe_draft(tx, &job.tenant, &doc, &page.sources, &assessment)
-						.await?;
-				if matches!(
-					status,
-					candidates::DraftStatus::Drafted | candidates::DraftStatus::Reused
-				) {
-					doc.maturity = "candidate".into();
-					save_locked(tx, &doc).await?;
-				}
-				if matches!(status, candidates::DraftStatus::Drafted)
-					|| (matches!(status, candidates::DraftStatus::Reused)
-						&& matches!(draft_status, candidates::DraftStatus::Skipped))
-				{
-					draft_status = status;
+			if let Some(assessment) = tenant_assessment
+				&& assessment.maturity
+					== aidash_domain::memory::documents::KnowledgeMaturity::Candidate
+				&& !assessment.contradicted
+				&& !assessment.verification.is_host_only()
+			{
+				qualifying_pages.push(QualifyingPage {
+					doc,
+					sources: page.sources,
+					evidence: page.evidence,
+					nodes: page_nodes,
+					procedure_like: page_procedure_like,
+					multi_task_like: page_multi_task_like,
+				});
+			}
+		}
+		if !qualifying_pages.is_empty() {
+			// Distill qualifying split pages as one unified candidate per topic (#2020).
+			let mut agg_sources = Sources::new();
+			let mut agg_nodes = BTreeSet::new();
+			let mut agg_bodies = Vec::new();
+			let mut agg_evidence = 0usize;
+			let mut agg_procedure = false;
+			let mut agg_multi_task = false;
+			for qp in &qualifying_pages {
+				agg_sources.extend(&qp.sources);
+				agg_nodes.extend(qp.nodes.iter().cloned());
+				// The links between the parts mean nothing in one body.
+				agg_bodies
+					.extend((qp.doc.body.lines()).filter(|line| !line.starts_with("[Next part](")));
+				agg_evidence = agg_evidence.max(qp.evidence);
+				agg_procedure |= qp.procedure_like;
+				agg_multi_task |= qp.multi_task_like;
+			}
+			let assessment = aidash_domain::memory::tacit::evaluate_tenant_maturity(
+				agg_evidence,
+				&agg_nodes,
+				false,
+				agg_procedure,
+				agg_multi_task,
+			);
+			let mut combined_doc = qualifying_pages[0].doc.clone();
+			if qualifying_pages.len() > 1 {
+				combined_doc.body = agg_bodies.join("\n");
+			}
+			let status =
+				candidates::maybe_draft(tx, &job.tenant, &combined_doc, &agg_sources, &assessment)
+					.await?;
+			if matches!(
+				status,
+				candidates::DraftStatus::Drafted | candidates::DraftStatus::Reused
+			) {
+				for qp in &mut qualifying_pages {
+					qp.doc.maturity = "candidate".into();
+					save_locked(tx, &qp.doc).await?;
 				}
 			}
+			draft_status = status;
 		}
 		for mut old in current.into_values() {
 			old.revoked = true;
