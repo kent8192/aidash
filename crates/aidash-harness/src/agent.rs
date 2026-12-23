@@ -6249,7 +6249,9 @@ impl InferenceRecheck {
 
 /// The refusal that ended the race. The watch signals only when it has one.
 fn refused(checked: Result<()>) -> Error {
-	checked.err().unwrap_or(Error::Forbidden)
+	checked.err().unwrap_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::AuthorityChanged,
+	))
 }
 
 enum Inference {
@@ -6441,7 +6443,9 @@ async fn resolve_model_input_media(
 		Vec::new()
 	} else {
 		guard
-			.ok_or(Error::Forbidden)?
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			))?
 			.model_media(outside, MediaRequest::Selected(selections))
 			.await?
 	};
@@ -6458,7 +6462,9 @@ async fn resolve_model_input_media(
 		}
 	} else {
 		guard
-			.ok_or(Error::Forbidden)?
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			))?
 			.human_message_media(messages, model)
 			.await?
 	};

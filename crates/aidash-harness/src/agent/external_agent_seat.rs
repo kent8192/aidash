@@ -481,7 +481,9 @@ impl Executor<'_> {
 			|| entry.id != seat.entry.id
 			|| entry.version != seat.entry.version
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			));
 		}
 		let step = SeatStep {
 			token,

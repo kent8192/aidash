@@ -2602,7 +2602,9 @@ async fn a_refusal_in_compaction_is_named_after_its_stage_and_the_check_it_noted
 			aidash_domain::tool::RefusalCheck::Catalog,
 			Some("model.infer"),
 		));
-		at_stage("compaction")(Error::Forbidden)
+		at_stage("compaction")(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	})
 	.await;
 	let Error::AuthorityRefused(refusal) = error else {

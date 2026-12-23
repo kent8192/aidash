@@ -316,7 +316,12 @@ async fn sampling_resume_failures_close_the_attempt_and_invocation(
 			matches!(result, Err(Error::Unavailable(message)) if message == "visibility resume failed")
 		);
 	} else {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(
+			result,
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged
+			))
+		));
 	}
 
 	assert_eq!(

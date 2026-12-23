@@ -302,7 +302,9 @@ pub(super) async fn replay(
 				.filter_map(ContentPart::route_format)
 				.collect::<Vec<_>>();
 			let resolution = async {
-				let guard = guard.ok_or(Error::Forbidden)?;
+				let guard = guard.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				))?;
 				let parts = guard
 					.model_media(outside, MediaRequest::Replay(&reference.selection))
 					.await?;

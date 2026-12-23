@@ -469,7 +469,12 @@ async fn abandoning_needs_task_abandon_for_each_task_and_a_refusal_changes_nothi
 	state.denied_action = Some("task.abandon");
 	answer(&mut fixture.run, "All done, twice.");
 	let refused = advance_sources(&mut fixture).await;
-	assert!(matches!(refused, Err(Error::Forbidden)));
+	assert!(matches!(
+		refused,
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied
+		))
+	));
 	assert!(
 		fixture
 			.backend

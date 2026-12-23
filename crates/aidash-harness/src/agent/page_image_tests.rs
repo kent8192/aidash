@@ -625,7 +625,9 @@ impl ExecutionAuthority for HarnessBackend {
 	}
 	async fn resume(&self) -> Result<()> {
 		if *self.0.deny_resume.lock().unwrap() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			));
 		}
 		Ok(())
 	}
@@ -719,7 +721,9 @@ impl ExecutionEnvironment for HarnessBackend {
 	}
 	async fn recheck_source_observation(&self, _: &Run, _: &Value) -> Result<()> {
 		if *self.0.deny_source_after_dispatch.lock().unwrap() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ReadRecheckFailed,
+			));
 		}
 		Ok(())
 	}
