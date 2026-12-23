@@ -428,6 +428,17 @@ impl ExecutionStore for RunStore {
 		.await?;
 		Ok(())
 	}
+	async fn checkpoint_memory_recall(&self, run: &mut Run, token: Uuid) -> Result<()> {
+		*run = Store::save_run(
+			&self.store,
+			&self.scope,
+			run,
+			token,
+			aidash_domain::run_state::RunEventKind::MemoryRecallPinned,
+		)
+		.await?;
+		Ok(())
+	}
 	async fn checkpoint_mcp(&self, run: &mut Run, token: Uuid) -> Result<()> {
 		*run = Store::save_run(
 			&self.store,

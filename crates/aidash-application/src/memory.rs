@@ -81,6 +81,51 @@ pub fn start_recall_content(units: &[Unit]) -> serde_json::Value {
 	serde_json::json!({"status": "ready", "facts": facts})
 }
 
+/// Canonicalize a hydrated `MemoryRecall` payload so unchanged authorized
+/// memories render identical bytes across steps regardless of object key
+/// order, `facts` ordering, or `expired_sources` ordering (#2024).
+pub fn canonical_start_recall(content: serde_json::Value) -> serde_json::Value {
+	fn sort_keys(value: serde_json::Value) -> serde_json::Value {
+		match value {
+			serde_json::Value::Object(map) => {
+				let sorted: BTreeMap<String, serde_json::Value> =
+					map.into_iter().map(|(k, v)| (k, sort_keys(v))).collect();
+				let mut out = serde_json::Map::with_capacity(sorted.len());
+				for (k, v) in sorted {
+					out.insert(k, v);
+				}
+				serde_json::Value::Object(out)
+			}
+			serde_json::Value::Array(items) => {
+				serde_json::Value::Array(items.into_iter().map(sort_keys).collect())
+			}
+			other => other,
+		}
+	}
+	let mut canonical = sort_keys(content);
+	if let Some(map) = canonical.as_object_mut() {
+		if let Some(serde_json::Value::Array(facts)) = map.get_mut("facts") {
+			facts.sort_by_key(|fact| {
+				let id = fact
+					.get("id")
+					.and_then(serde_json::Value::as_str)
+					.unwrap_or_default()
+					.to_owned();
+				let revision = fact
+					.get("revision")
+					.and_then(serde_json::Value::as_i64)
+					.unwrap_or_default();
+				let encoded = serde_json::to_string(fact).unwrap_or_default();
+				(id, revision, encoded)
+			});
+		}
+		if let Some(serde_json::Value::Array(expired)) = map.get_mut("expired_sources") {
+			expired.sort_by_key(|item| serde_json::to_string(item).unwrap_or_default());
+		}
+	}
+	canonical
+}
+
 #[derive(Clone, Copy)]
 enum RecallMode<'a> {
 	Active,
