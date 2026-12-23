@@ -4432,7 +4432,9 @@ async fn a_revoked_summary_dependency_pauses_before_inference(mut fixture: Fixtu
 	let requests = fixture.backend.0.requests.lock().unwrap().len();
 	assert!(matches!(
 		advance_sources(&mut fixture).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ReadRecheckFailed
+		))
 	));
 	// The restoration is saved under the step's lease; the step then pauses
 	// for authority before the model can read the restored originals.
@@ -4467,7 +4469,9 @@ async fn restored_originals_stay_paused_until_their_sources_are_readable(mut fix
 		.stale_summary_dependencies = true;
 	assert!(matches!(
 		advance_sources(&mut fixture).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ReadRecheckFailed
+		))
 	));
 	assert_eq!(
 		fixture.run.context.revoked_summary_dependencies,
@@ -4481,7 +4485,9 @@ async fn restored_originals_stay_paused_until_their_sources_are_readable(mut fix
 	let requests = fixture.backend.0.requests.lock().unwrap().len();
 	assert!(matches!(
 		advance_sources(&mut fixture).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ReadRecheckFailed
+		))
 	));
 	let step = &calls(&fixture)[earlier..];
 	assert!(step.contains(&"summary.dependencies"), "{step:?}");
@@ -4559,7 +4565,9 @@ async fn a_summary_dependency_revoked_during_inference_discards_the_response(
 	fixture.backend.script(vec![text("Completed task")]);
 	assert!(matches!(
 		advance_sources(&mut fixture).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ReadRecheckFailed
+		))
 	));
 	assert!(fixture.backend.progress_text().is_empty());
 	assert!(!calls(&fixture).contains(&"inference.append"));
