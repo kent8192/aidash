@@ -835,7 +835,9 @@ pub(crate) async fn recovery_pass(
 			cursor: resume_after(
 				&batch.candidates,
 				used,
-				start.cursor,
+				// A new round began at the front, so the old position does
+				// not belong to it.
+				start.cursor.filter(|_| start.round == next.round),
 				next.cursor,
 				|candidate| (candidate.updated_at, candidate.id),
 			),
