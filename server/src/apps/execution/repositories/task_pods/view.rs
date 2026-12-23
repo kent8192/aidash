@@ -552,6 +552,20 @@ async fn task_thread(tx: &mut dyn TransactionExecutor, task: Uuid) -> Result<Opt
 	.await
 }
 
+// A Card owns its direct team, planned Threads and their workers.
+fn card_tree(root: Uuid) -> reinhardt::query::SimpleExpr {
+	Expr::col(("threads", "card_thread_id"))
+		.eq(Expr::value(root))
+		.or(Expr::col(("threads", "id")).eq(Expr::value(root)))
+		.or(Expr::col(("threads", "card_thread_id")).in_subquery(
+			Query::select()
+				.column("id")
+				.from("threads")
+				.and_where(Expr::col("card_thread_id").eq(Expr::value(root)))
+				.to_owned(),
+		))
+}
+
 /// A Task id, or a Card number of the Run's Card tree: the Task of that Card
 /// with the most recent Task Layer in this Scratch Space.
 async fn resolve(
@@ -569,9 +583,10 @@ async fn resolve(
 		.parse()
 		.map_err(|_| Error::Invalid("task must be a Card number or a Task id".into()))?;
 	let root = root_thread(access, run.thread_id).await?;
-	let found = crate::database::native::query_scalar::<Uuid>(
+	let rows = crate::database::native::query(
 		&Query::select()
 			.column(("execution_task_layers", "task_id"))
+			.column(("tasks", "thread_id"))
 			.from("execution_task_layers")
 			.join(
 				JoinType::InnerJoin,
@@ -586,19 +601,28 @@ async fn resolve(
 			.and_where(
 				Expr::col(("execution_task_layers", "scratch_space_id")).eq(Expr::value(space)),
 			)
-			.and_where(Expr::col(("threads", "card_number")).eq(Expr::value(number)))
-			.and_where(
-				Expr::col(("threads", "card_thread_id"))
-					.eq(Expr::value(root))
-					.or(Expr::col(("threads", "id")).eq(Expr::value(root))),
-			)
+			.and_where(card_tree(root))
+			.and_where(Expr::exists(
+				Query::select()
+					.column("id")
+					.from("threads")
+					.and_where(Expr::col("id").eq(Expr::value(root)))
+					.and_where(Expr::col("card_number").eq(Expr::value(number)))
+					.to_owned(),
+			))
 			.order_by(("execution_task_layers", "last_active_at"), Order::Desc)
-			.limit(1)
+			.order_by(("execution_task_layers", "task_id"), Order::Desc)
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_optional(&mut **access.tx)
+	.fetch_all(&mut **access.tx)
 	.await?;
-	found.ok_or_else(|| missing(named))
+	for row in rows {
+		let thread: Uuid = row.try_get("thread_id")?;
+		if access.allowed(thread, "thread.read").await? {
+			return Ok(row.try_get("task_id")?);
+		}
+	}
+	Err(missing(named))
 }
 
 /// The top of the Run's Card tree: a nested Thread's Card, then that Card's.
@@ -651,18 +675,7 @@ async fn unfolded(
 				"ABANDONED",
 				"FAILED",
 			]))
-			.and_where(
-				Expr::col(("threads", "card_thread_id"))
-					.eq(Expr::value(root))
-					.or(Expr::col(("threads", "id")).eq(Expr::value(root)))
-					.or(Expr::col(("threads", "card_thread_id")).in_subquery(
-						Query::select()
-							.column("id")
-							.from("threads")
-							.and_where(Expr::col("card_thread_id").eq(Expr::value(root)))
-							.to_owned(),
-					)),
-			)
+			.and_where(card_tree(root))
 			.order_by(("execution_task_layers", "last_active_at"), Order::Desc)
 			.limit((UNFOLDED * 2) as u64)
 			.to_string(PostgresQueryBuilder),

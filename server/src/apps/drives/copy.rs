@@ -298,9 +298,16 @@ async fn admit(
 	subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
 	let node = store.deployment.parse_tool_node(&input.drive.node)?;
 	let (drive, grant) = db::drive(access, &node, false).await?;
-	let (version, pinned) =
-		super::dependencies::version(access, run, &drive, &grant, input.drive.version, false)
-			.await?;
+	let (version, pinned) = super::dependencies::version(
+		access,
+		run,
+		&drive,
+		&grant,
+		input.drive.version,
+		false,
+		None,
+	)
+	.await?;
 	let managed = pinned || input.drive.version.is_some();
 	let path = aidash_domain::drive::path(&input.drive.path)?;
 	let Some(entry) = db::find_file(access, &drive, &grant, path, Some(version)).await? else {

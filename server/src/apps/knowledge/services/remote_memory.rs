@@ -139,6 +139,21 @@ pub(crate) async fn bind_mode(
 		None
 	};
 	let mut declared = vec![(bank.clone(), selection.provider.clone(), usize::MAX)];
+	// The built-in published bank has no authored Registry Source. Both
+	// banks go through the same sharing, read and disclosure checks below.
+	if selection.provider.id == aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
+		&& selection.provider.version == aidash_domain::registry::bindings::memory_defaults::VERSION
+	{
+		super::memory_context::declare_bank(
+			&mut declared,
+			Bank {
+				participant: None,
+				..bank.clone()
+			},
+			selection.provider.clone(),
+			usize::MAX,
+		);
+	}
 	for source in &config.sources {
 		let entry = memory::definition(lease, &bank.tenant, source, "source").await?;
 		let source: SourceConfig = serde_json::from_value(entry.config)?;
