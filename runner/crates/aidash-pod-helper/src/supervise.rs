@@ -293,20 +293,33 @@ impl Request<'_> {
 		let mut looked = started;
 		let mut v = loop {
 			let busy = output.drain();
-			// The time limit and a stop of the command both end with the command.
-			// What it leaves running has no limit of its own.
-			let command_runs = !(self.adopt() && exited.is_some());
-			let mut stopped = STOP.load(Ordering::Relaxed);
-			if command_runs && termination.is_none() && looked.elapsed() >= REQUEST_POLL {
-				stopped |= request.exists();
+			let stopped = STOP.load(Ordering::Relaxed);
+			let mut command_only = self.timeout.is_some_and(|t| started.elapsed() >= t);
+			let mut reason = "timed_out";
+			if termination.is_none() && looked.elapsed() >= REQUEST_POLL {
+				if request.exists() {
+					command_only = true;
+					reason = "stopped";
+				}
 				looked = Instant::now();
 			}
-			let expired = command_runs && self.timeout.is_some_and(|t| started.elapsed() >= t);
-			if termination.is_none() && (stopped || expired) {
-				termination = Some((
-					Instant::now(),
-					if stopped { "stopped" } else { "timed_out" },
-				));
+			// Look for the end of the command after its limit and stop, and before
+			// acting on them. Otherwise they could end what it has just left.
+			if exited.is_none() && (diagnostic.is_none() || exited_without_reaping(child.id())) {
+				// Collect before try_wait releases the failed shell's slot.
+				let sample = diagnostic.map(|n| cgroup(Path::new("/sys/fs/cgroup"), n));
+				if let Some(status) = child.try_wait()? {
+					exited = Some(Instant::now());
+					code = status.code().or_else(|| status.signal().map(|n| -n));
+					if let Some(s) = sample {
+						evidence = s
+					}
+				}
+			}
+			// Both end with the command: what it leaves running has no limit.
+			command_only &= !(self.adopt() && exited.is_some());
+			if termination.is_none() && (stopped || command_only) {
+				termination = Some((Instant::now(), if stopped { "stopped" } else { reason }));
 				if exited.is_none() {
 					unsafe {
 						libc::kill(-(child.id() as i32), libc::SIGKILL);
@@ -320,17 +333,6 @@ impl Request<'_> {
 				#[cfg(target_os = "linux")]
 				if kill_children().is_err() {
 					break json!({"status":"termination_unconfirmed"});
-				}
-			}
-			if exited.is_none() && (diagnostic.is_none() || exited_without_reaping(child.id())) {
-				// Collect before try_wait releases the failed shell's slot.
-				let sample = diagnostic.map(|n| cgroup(Path::new("/sys/fs/cgroup"), n));
-				if let Some(status) = child.try_wait()? {
-					exited = Some(Instant::now());
-					code = status.code().or_else(|| status.signal().map(|n| -n));
-					if let Some(s) = sample {
-						evidence = s
-					}
 				}
 			}
 			if let Some(at) = exited {

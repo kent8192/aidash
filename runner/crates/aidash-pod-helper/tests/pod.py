@@ -12,6 +12,8 @@ import base64
 import hashlib
 import hmac
 import json
+import os
+import signal
 import sys
 from pathlib import Path
 import shutil
@@ -56,15 +58,34 @@ def operation(code, seconds='4', kind='command', mode='normal'):
     return op, result
 
 
-def foreground(code):
-    """Start a command and return about a second later, without its result."""
+def until(condition):
+    for _ in range(500):
+        if condition():
+            return
+        time.sleep(.01)
+    raise AssertionError(condition)
+
+
+def foreground(code, seconds='10'):
+    """Start a command, and return its shell once `code` runs, without its result."""
     op = str(uuid.uuid4())
-    child = subprocess.Popen(['/helper', 'supervise', 'normal', 'command', op, 'run', '.', '10', 'pod',
-                              code, '3', 'proof-stdin'], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+    pid = root / 'work/shell'
+    pid.unlink(missing_ok=True)
+    child = subprocess.Popen(['/helper', 'supervise', 'normal', 'command', op, 'run', '.', seconds, 'pod',
+                              'echo $$ > shell; ' + code, '3', 'proof-stdin'],
+                             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
     child.stdin.write(proof + b'\n')
     child.stdin.close()
-    time.sleep(1)
-    return op, child
+    until(lambda: pid.exists() and pid.read_text().endswith('\n'))
+    return op, child, int(pid.read_text())
+
+
+def ended(pid):
+    """Whether a process has ended, also when nobody has collected it yet."""
+    try:
+        return Path('/proc', str(pid), 'stat').read_text().rsplit(')', 1)[1].split()[0] == 'Z'
+    except (FileNotFoundError, ProcessLookupError):
+        return True
 
 
 def receipt(op):
@@ -180,28 +201,43 @@ def test_supervise():
         op = str(uuid.uuid4())
         early = subprocess.run(['/helper', 'stop-command', op, 'pod'], capture_output=True, timeout=12)
         assert early.returncode, early
-        invoke('supervise', 'normal', kind, op, 'run', '.', '10', 'pod', 'touch started',
+        invoke('supervise', 'normal', kind, op, 'run', '.', '10', 'pod', ': > started',
                '3', 'proof-stdin', data=proof + b'\n')
         assert receipt(op)['status'] == 'stopped' and not (root / 'work/started').exists()
     op, _ = operation('sleep 30', '10', 'background')
     invoke('stop-command', op, 'pod')
     assert receipt(op)['status'] == 'stopped'
-    op, child = foreground('sleep 30 & sleep 30')
+    op, child, _ = foreground('sleep 30 & sleep 30')
     with child:
         invoke('stop-command', op, 'pod')
         assert receipt(op)['status'] == 'stopped' and child.wait(timeout=5) == 0
-    # It spares what the command left running, before and after the hand-over.
-    op, child = foreground('sleep 30 & exit 4')
-    with child:
-        assert not (state / 'operations' / (op + '.json')).exists()
+    # It spares what the command left running, and so does the time limit. Both
+    # are due here before the supervisor has seen that the command ended.
+    for seconds in ('10', '4'):
+        (root / 'work/go').unlink(missing_ok=True)
+        op, child, shell = foreground('sleep 30 & while [ ! -e go ]; do sleep .05; done; exit 4', seconds)
+        with child:
+            supervisor = call('running', op)['supervisor']['pid']
+            os.kill(supervisor, signal.SIGSTOP)
+            try:
+                (root / 'work/go').touch()
+                until(lambda: ended(shell))
+                if seconds == '4':
+                    time.sleep(4)
+                else:
+                    invoke('stop-command', op, 'pod')
+            finally:
+                os.kill(supervisor, signal.SIGCONT)
+            result = receipt(op)
+            assert (result['status'], result['exit_code']) == ('completed', 4), result
+            assert child.wait(timeout=5) == 0
+        # The supervisor looks for the marker every 100 ms.
         invoke('stop-command', op, 'pod')
-        assert receipt(op)['status'] == 'completed' and child.wait(timeout=5) == 0
-    invoke('stop-command', op, 'pod')
-    time.sleep(1)
-    left = receipt(op)['left_running']
-    assert call('running', left)['running']
-    invoke('stop', left, 'pod')
-    assert receipt(left)['status'] == 'stopped'
+        time.sleep(1)
+        left = result['left_running']
+        assert call('running', left)['running']
+        invoke('stop', left, 'pod')
+        assert receipt(left)['status'] == 'stopped'
     op, _ = operation('sleep 3 & exit 4')
     assert receipt(op)['left_running'] == op + '.left'
     assert receipt(op + '.left')['status'] == 'completed'
