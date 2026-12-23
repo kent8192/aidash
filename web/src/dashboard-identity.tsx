@@ -8,6 +8,7 @@ import { Panel, useI18n } from "./ui";
 import { MemberApprovalSettings } from "./approval-settings";
 import { Alert, GroupChoice, Hint, Pager } from "./components/patterns";
 import { TenantInvitations, TenantLabelForm } from "./tenancy";
+import { TenantTimeZoneForm } from "./time-zones";
 import { DeleteTenantForm, LeaveTenantButton } from "./tenant-deletion";
 import {
   MEMBER_LEVEL_ACTIONS,
@@ -562,11 +563,14 @@ export function TenantIdentityAdministration({
       {error && <Alert>{error}</Alert>}
       <p className="font-mono text-[11px] text-faint">{tenant}</p>
       {can("tenant.update") && (
-        <TenantLabelForm
-          key={overview.data.label ?? ""}
-          tenant={tenant}
-          label={overview.data.label}
-        />
+        <>
+          <TenantLabelForm
+            key={overview.data.label ?? ""}
+            tenant={tenant}
+            label={overview.data.label}
+          />
+          <TenantTimeZoneForm tenant={tenant} />
+        </>
       )}
       {(can("invitation.create") || can("invitation.read")) && (
         <TenantInvitations

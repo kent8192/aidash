@@ -1,8 +1,5 @@
 use super::*;
-use crate::{
-	generation::test_support,
-	ports::generation::settlement::{GenerationSettlementScope, GenerationSettlementSession},
-};
+use crate::{generation::test_support, ports::generation::settlement::GenerationSettlementScope};
 use aidash_domain::semantic::Failure;
 use aidash_domain::{
 	generation::{
@@ -120,30 +117,34 @@ impl Drop for Session {
 }
 #[async_trait]
 impl GenerationSettlementRepository for Repository {
-	async fn begin(&self) -> Result<Box<dyn GenerationSettlementSession>> {
+	async fn finalize_all(
+		&self,
+		usage: &Usage,
+		result: &Finalization,
+		digest: &str,
+		decision: &Settlement,
+	) -> Result<()> {
 		point(&self.0, "begin").await?;
-		let mut state = self.0.lock().unwrap();
-		state.active += 1;
-		Ok(Box::new(Session {
-			state: self.0.clone(),
-			effects: vec![],
-			rows: state.rows.clone(),
-			result: None,
-			committed: false,
-		}))
-	}
-}
-#[async_trait]
-impl GenerationSettlementSession for Session {
-	async fn commit(mut self: Box<Self>) -> Result<()> {
-		point(&self.state, "commit").await?;
+		let mut session = {
+			let mut state = self.0.lock().unwrap();
+			state.active += 1;
+			Session {
+				state: self.0.clone(),
+				effects: vec![],
+				rows: state.rows.clone(),
+				result: None,
+				committed: false,
+			}
+		};
+		finalize_in(&mut session, usage, result, digest, decision).await?;
+		point(&session.state, "commit").await?;
 		{
-			let mut state = self.state.lock().unwrap();
-			state.committed.append(&mut self.effects);
-			state.rows = self.rows.clone();
-			state.attempt.result = self.result.take();
+			let mut state = session.state.lock().unwrap();
+			state.committed.append(&mut session.effects);
+			state.rows = session.rows.clone();
+			state.attempt.result = session.result.take();
 		}
-		self.committed = true;
+		session.committed = true;
 		Ok(())
 	}
 }

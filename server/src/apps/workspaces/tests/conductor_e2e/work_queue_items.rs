@@ -19,7 +19,8 @@ use reinhardt::query::{
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const PAGES_QUEUE: &str = "pages";
-const MET_JSON: &str = r#"{"verdict":"met","reason":"The work satisfied its criteria."}"#;
+pub(super) const MET_JSON: &str =
+	r#"{"verdict":"met","reason":"The work satisfied its criteria."}"#;
 
 // ---------------------------------------------------------------------------
 // Topologies and deterministic provider routing
@@ -124,7 +125,7 @@ fn message_text_content(content: &Value) -> String {
 		.join("\n")
 }
 
-fn extract_messages(body: &Value) -> (String, String) {
+pub(super) fn extract_messages(body: &Value) -> (String, String) {
 	let mut all = Vec::new();
 	let mut last_user = String::new();
 	for msg in body["messages"].as_array().into_iter().flatten() {
@@ -154,7 +155,7 @@ fn prompt_id<'a>(text: &'a str, marker: &str) -> Option<&'a str> {
 	(!id.is_empty()).then_some(id)
 }
 
-fn item_id_from_text(text: &str) -> Option<String> {
+pub(super) fn item_id_from_text(text: &str) -> Option<String> {
 	prompt_id(text, "Item ID: ").map(str::to_owned)
 }
 
@@ -165,7 +166,7 @@ fn judge_item_id(last_user_text: &str) -> Option<String> {
 	(!queue.is_empty() && !item_id.is_empty()).then(|| item_id.to_owned())
 }
 
-fn participant_from_text(text: &str, participants: &[String]) -> Option<String> {
+pub(super) fn participant_from_text(text: &str, participants: &[String]) -> Option<String> {
 	let own = prompt_id(text, "Participant ID: ");
 	participants
 		.iter()
@@ -197,7 +198,7 @@ fn router_recognizes_embedded_task_descriptions_without_matching_prefixes() {
 	assert_eq!(item_id_from_text(&item).as_deref(), Some("page-2"));
 }
 
-fn tool_names(body: &Value) -> Vec<String> {
+pub(super) fn tool_names(body: &Value) -> Vec<String> {
 	body["tools"]
 		.as_array()
 		.into_iter()
@@ -208,34 +209,18 @@ fn tool_names(body: &Value) -> Vec<String> {
 
 pub(super) fn install_router(scenario: &Scenario, plan: SharedPlan) {
 	scenario.respond_with(move |body| {
-		if run_message_catch_up(body) {
-			// Large notices can be references. The harness requires their
-			// message records before it accepts a page summary.
-			let context = common::captured_context(body);
-			let snapshot = &context["snapshot"];
-			let required = snapshot["run_messages"]
-				.as_array()
-				.into_iter()
-				.flatten()
-				.filter(|entry| entry["requires_thread_read"] == true)
-				.map(|entry| &entry["record"]["id"])
-				.chain(
-					snapshot["deferred_run_message_reads"]
-						.as_array()
-						.into_iter()
-						.flatten(),
-				);
-			for id in required {
-				if !context["history"].as_array().unwrap().iter().any(|event| {
-					event["call"]["name"] == "thread_read"
-						&& &event["call"]["arguments"]["id"] == id
-				}) {
-					return Some(call("thread_read", json!({"kind":"message","id":id})));
-				}
-			}
-			return Some(say(
+		if let Some(reply) = catch_up_reply(
+			body,
+			"Collect the reviewed pages and check outstanding judgments.",
+		) {
+			return Some(reply);
+		}
+		// A long Run is summarized; that must not use up a scripted reply.
+		if body["response_format"]["json_schema"]["name"] == "execution_summary" {
+			return execution_summary_reply(
+				body,
 				"Collect the reviewed pages and check outstanding judgments.",
-			));
+			);
 		}
 		let tools = tool_names(body);
 		let (messages_text, last_user_text) = extract_messages(body);
@@ -505,15 +490,22 @@ async fn register_and_approve_agent(s: &Scenario, agent_id: &str) -> u64 {
 }
 
 async fn set_card_node_readable(s: &Scenario, readable: bool) {
-	let sql = Query::update()
-		.table(Alias::new("threads"))
-		.value(Alias::new("node_readable"), readable)
-		.and_where(Expr::col("id").eq(Expr::value(s.thread)))
-		.to_string(PostgresQueryBuilder);
-	query(&sql)
-		.execute(s.runtime.store.pool.in_scope(&TEST_FIXTURE))
-		.await
-		.unwrap();
+	let mut tx = s.runtime.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Threads,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(s.thread)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(Alias::new("node_readable"), readable)
+				.and_where(Expr::col("id").eq(Expr::value(s.thread)));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 }
 
 async fn record_capacity_wait(s: &Scenario, task_id: Uuid, reason: &str) {
@@ -840,7 +832,11 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 			.expect("Conductor hold request");
 	answer_human(&scenario, hold_id, "Both pages are now ready.").await;
 	let finished = scenario.until(RunPhase::Completed).await;
-	assert!(finished.error.is_none(), "{:?}", finished.error);
+	assert!(
+		finished.causes.current_wait.is_none(),
+		"{:?}",
+		finished.causes
+	);
 
 	// Verify isolation, wave IDs, participants/history projection, and no cross-delivery.
 	let final_card = scenario.card().await;
@@ -1210,7 +1206,11 @@ async fn inbound_ask_into_queue_and_invalid_queue_operations_are_rejected(
 	.await;
 	wait_and_answer_human(&scenario, "Has the downstream queue returned?", "Finish").await;
 	let completed = scenario.until(RunPhase::Completed).await;
-	assert!(completed.error.is_none(), "{:?}", completed.error);
+	assert!(
+		completed.causes.current_wait.is_none(),
+		"{:?}",
+		completed.causes
+	);
 
 	let checks = conductor_tool_results(&completed, "topology_check");
 	let applies = conductor_tool_results(&completed, "topology_apply");
@@ -1294,9 +1294,14 @@ async fn inbound_ask_into_queue_and_invalid_queue_operations_are_rejected(
 // 3. Outside expert holding multiple concurrent item asks + explicit request_id
 // ---------------------------------------------------------------------------
 
+// With Conductor Requests on (ADR 0240) a `work_return` that leaves another
+// held ask (`more == true`) still continues the expert instead of waiting.
 #[rstest::rstest]
+#[case::before_conductor_requests(false)]
+#[case::with_conductor_requests(true)]
 #[tokio::test]
 async fn outside_expert_holding_multiple_item_asks_rejects_ambiguous_return_and_routes_by_request_id(
+	#[case] conductor_requests: bool,
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
@@ -1366,6 +1371,10 @@ async fn outside_expert_holding_multiple_item_asks_rejects_ambiguous_return_and_
 
 	let shared = Arc::new(Mutex::new(plan));
 	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	scenario
+		.runtime
+		.store
+		.set_conductor_requests(conductor_requests);
 	install_router(&scenario, shared.clone());
 
 	let parked_card = tick_until_card(&scenario, "both items asked expert", 300, |c| {
@@ -1430,7 +1439,11 @@ async fn outside_expert_holding_multiple_item_asks_rejects_ambiguous_return_and_
 		.unwrap();
 	answer_human(&scenario, hold_id, "Done").await;
 	let completed = scenario.until(RunPhase::Completed).await;
-	assert!(completed.error.is_none(), "{:?}", completed.error);
+	assert!(
+		completed.causes.current_wait.is_none(),
+		"{:?}",
+		completed.causes
+	);
 
 	let guard = shared.lock().unwrap();
 	let p1_prompts = &guard.seen_prompts[&("reader".into(), Some("p1".into()))];
@@ -1619,7 +1632,11 @@ async fn current_auth_checks_gate_card_and_replay_after_revision(
 	}
 
 	let completed_a = scenario.until(RunPhase::Completed).await;
-	assert!(completed_a.error.is_none(), "{:?}", completed_a.error);
+	assert!(
+		completed_a.causes.current_wait.is_none(),
+		"{:?}",
+		completed_a.causes
+	);
 }
 
 #[rstest::rstest]
@@ -1751,7 +1768,11 @@ async fn mid_item_revocation_prevents_review_and_delivery(
 		);
 	}
 	let completed_b = scenario_b.until(RunPhase::Completed).await;
-	assert!(completed_b.error.is_none(), "{:?}", completed_b.error);
+	assert!(
+		completed_b.causes.current_wait.is_none(),
+		"{:?}",
+		completed_b.causes
+	);
 }
 
 // ---------------------------------------------------------------------------
@@ -1875,7 +1896,11 @@ async fn recoverable_run_retry_retains_reader_work_after_reviewer_503(
 	)
 	.await;
 	let completed = scenario.until(RunPhase::Completed).await;
-	assert!(completed.error.is_none(), "{:?}", completed.error);
+	assert!(
+		completed.causes.current_wait.is_none(),
+		"{:?}",
+		completed.causes
+	);
 
 	let retry_ok_rec = item_record(&done, PAGES_QUEUE, "retry-ok");
 	assert_eq!(retry_ok_rec["attempts"], 1, "{retry_ok_rec}");
@@ -1971,7 +1996,11 @@ async fn participant_retry_retains_reader_work_after_reviewer_failure(
 	)
 	.await;
 	let completed = scenario.until(RunPhase::Completed).await;
-	assert!(completed.error.is_none(), "{:?}", completed.error);
+	assert!(
+		completed.causes.current_wait.is_none(),
+		"{:?}",
+		completed.causes
+	);
 
 	let retry_part_rec = item_record(&done, PAGES_QUEUE, "retry-part");
 	assert_eq!(retry_part_rec["attempts"], 2, "{retry_part_rec}");
@@ -2108,7 +2137,11 @@ async fn repeated_participant_failures_stop_at_three_attempts_without_blocking_s
 	)
 	.await;
 	let completed = scenario.until(RunPhase::Completed).await;
-	assert!(completed.error.is_none(), "{:?}", completed.error);
+	assert!(
+		completed.causes.current_wait.is_none(),
+		"{:?}",
+		completed.causes
+	);
 }
 
 // ---------------------------------------------------------------------------
@@ -2225,7 +2258,11 @@ async fn unrecoverable_participant_failure_isolates_item_cancels_siblings_inside
 	)
 	.await;
 	let completed = scenario.until(RunPhase::Completed).await;
-	assert!(completed.error.is_none(), "{:?}", completed.error);
+	assert!(
+		completed.causes.current_wait.is_none(),
+		"{:?}",
+		completed.causes
+	);
 
 	let guard = shared.lock().unwrap();
 	let collector_text = guard.seen_prompts[&("collector".into(), None)].join("\n");
@@ -2304,15 +2341,22 @@ async fn recover_after_missed_wake(
 	// Only admission requires the writable Subnode. NO KEY UPDATE permits
 	// concurrent FK checks by the committing completion transaction.
 	let mut holder = s.runtime.store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	let sql = Query::select()
-		.column(Alias::new("id"))
-		.from("subnodes")
-		.and_where(Expr::col("creator_run_id").eq(Expr::value(s.run)))
-		.and_where(Expr::col("state").eq("active"))
-		.lock(reinhardt::query::LockType::NoKeyUpdate)
-		.lock_behavior(reinhardt::query::LockBehavior::Nowait)
-		.to_string(PostgresQueryBuilder);
-	let nodes: Vec<Uuid> = query_scalar(&sql).scalar_all(&mut *holder).await.unwrap();
+	let nodes: Vec<Uuid> = aidash_server::database::lock_order::scalar_all(
+		&mut *holder,
+		aidash_server::database::lock_order::LockResource::Subnodes,
+		vec![aidash_server::database::lock_order::LockKey::All],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		Some(aidash_server::database::lock_order::NonBlocking::Nowait),
+		Query::select()
+			.column(Alias::new("id"))
+			.from("subnodes")
+			.and_where(Expr::col("creator_run_id").eq(Expr::value(s.run)))
+			.and_where(Expr::col("state").eq("active"))
+			.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
+			.to_owned(),
+	)
+	.await
+	.unwrap();
 	assert_eq!(nodes.len(), 1);
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
 	let error = timeout(
@@ -2467,14 +2511,20 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 			let runtime = runtime.clone();
 			return Some(Box::pin(async move {
 				let mut holder = runtime.store.pool.begin(&TEST_FIXTURE).await.unwrap();
-				let sql = Query::select()
-					.column(Alias::new("id"))
-					.from("threads")
-					.and_where(Expr::col("id").eq(Expr::value(card)))
-					.lock(reinhardt::query::LockType::NoKeyUpdate)
-					.lock_behavior(reinhardt::query::LockBehavior::Nowait)
-					.to_string(PostgresQueryBuilder);
-				let rows: Vec<Uuid> = query_scalar(&sql).scalar_all(&mut *holder).await.unwrap();
+				let rows: Vec<Uuid> = aidash_server::database::lock_order::scalar_all(
+					&mut *holder,
+					aidash_server::database::lock_order::LockResource::Threads,
+					vec![aidash_server::database::lock_order::LockKey::Uuid(card)],
+					aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+					Some(aidash_server::database::lock_order::NonBlocking::Nowait),
+					Query::select()
+						.column(Alias::new("id"))
+						.from("threads")
+						.and_where(Expr::col("id").eq(Expr::value(card)))
+						.to_owned(),
+				)
+				.await
+				.unwrap();
 				assert_eq!(rows, [card]);
 				assert!(sender.send(holder).is_ok());
 			}));
@@ -2671,7 +2721,11 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 	.await;
 	wait_and_answer_human(&scenario_a, "Keep the Card open for c2.", "Finish").await;
 	let completed_a = scenario_a.until(RunPhase::Completed).await;
-	assert!(completed_a.error.is_none(), "{:?}", completed_a.error);
+	assert!(
+		completed_a.causes.current_wait.is_none(),
+		"{:?}",
+		completed_a.causes
+	);
 	{
 		let guard_a = shared_a.lock().unwrap();
 		if revoke {
@@ -2964,7 +3018,11 @@ async fn delayed_reply_with_single_pod_allows_unaffected_progress(
 		.unwrap();
 	answer_human(&scenario_b, c_req, "Finish").await;
 	let completed_b = scenario_b.until(RunPhase::Completed).await;
-	assert!(completed_b.error.is_none(), "{:?}", completed_b.error);
+	assert!(
+		completed_b.causes.current_wait.is_none(),
+		"{:?}",
+		completed_b.causes
+	);
 }
 
 // ---------------------------------------------------------------------------
@@ -3189,7 +3247,11 @@ async fn cancelling_item_or_participant_cancels_item_discards_late_reply_and_pre
 	.await;
 	assert_eq!(queue_summary(&settled, PAGES_QUEUE)["total"], 2);
 	let completed = scenario.until(RunPhase::Completed).await;
-	assert!(completed.error.is_none(), "{:?}", completed.error);
+	assert!(
+		completed.causes.current_wait.is_none(),
+		"{:?}",
+		completed.causes
+	);
 
 	let guard = shared.lock().unwrap();
 	let expert_prompts = &guard.seen_prompts[&("expert".into(), None)];
@@ -3325,7 +3387,11 @@ async fn same_name_waves_keep_distinct_wave_ids(
 	.await;
 	wait_and_answer_human(&scenario_a, "Wait for wave 2 before closing.", "Finish").await;
 	let completed_a = scenario_a.until(RunPhase::Completed).await;
-	assert!(completed_a.error.is_none(), "{:?}", completed_a.error);
+	assert!(
+		completed_a.causes.current_wait.is_none(),
+		"{:?}",
+		completed_a.causes
+	);
 	{
 		let guard_a = shared_a.lock().unwrap();
 		let feeder_text = guard_a.seen_prompts[&("feeder".into(), None)].join("\n");
@@ -3411,7 +3477,11 @@ async fn direct_upstream_pass_enters_queue_and_reaches_collector(
 	);
 	assert_eq!(pass_item["attempts"], 1, "{pass_item}");
 	let completed_b = scenario_b.until(RunPhase::Completed).await;
-	assert!(completed_b.error.is_none(), "{:?}", completed_b.error);
+	assert!(
+		completed_b.causes.current_wait.is_none(),
+		"{:?}",
+		completed_b.causes
+	);
 	let guard_b = shared_b.lock().unwrap();
 	assert!(
 		guard_b
@@ -3514,7 +3584,11 @@ async fn host_return_resumes_a_saved_ask_once_after_worker_replacement(
 	}
 	wait_and_answer_human(&scenario, "Wait for the reviewed transcription.", "Finish").await;
 	let completed = scenario.until(RunPhase::Completed).await;
-	assert!(completed.error.is_none(), "{:?}", completed.error);
+	assert!(
+		completed.causes.current_wait.is_none(),
+		"{:?}",
+		completed.causes
+	);
 }
 
 // ---------------------------------------------------------------------------
@@ -3716,7 +3790,11 @@ async fn queue_file_evidence_survives_item_prose_override_and_fails_without_mode
 	)
 	.await;
 	let completed = scenario.until(RunPhase::Completed).await;
-	assert!(completed.error.is_none(), "{:?}", completed.error);
+	assert!(
+		completed.causes.current_wait.is_none(),
+		"{:?}",
+		completed.causes
+	);
 
 	let guard = shared.lock().unwrap();
 	assert_eq!(
@@ -3914,7 +3992,11 @@ async fn handoff_evidence_requirements_succeed_on_reverse_return_and_reach_judge
 			.expect("Conductor hold request");
 	answer_human(&scenario, hold_id, "Both handoff items are ready.").await;
 	let completed = scenario.until(RunPhase::Completed).await;
-	assert!(completed.error.is_none(), "{:?}", completed.error);
+	assert!(
+		completed.causes.current_wait.is_none(),
+		"{:?}",
+		completed.causes
+	);
 
 	let final_card = scenario.card().await;
 	for id in ["handoff-1", "handoff-2"] {

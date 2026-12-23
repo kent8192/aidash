@@ -397,6 +397,35 @@ test("a temporary poll failure keeps the form usable for paste", async ({
   expect(requests.filter((r) => r.path.endsWith("/complete"))).toHaveLength(1);
 });
 
+test("a blocked popup exposes the manual callback without losing the attempt", async ({
+  page,
+}) => {
+  const requests = await setup(page, { listening: true });
+  await page
+    .getByRole("button", { name: "Connect ChatGPT", exact: true })
+    .click();
+  await page.evaluate(() => {
+    window.open = () => null;
+  });
+  await page
+    .context()
+    .route("https://auth.openai.com/**", (route) =>
+      route.fulfill({ body: "Consent" }),
+    );
+  await page.getByRole("link", { name: "Continue in browser" }).click();
+  const input = page.getByLabel("Callback URL", { exact: true });
+  await expect(input).toBeVisible();
+  await input.fill(callback.replace(":1457", ":52011"));
+  await page
+    .getByRole("button", { name: "Complete connection", exact: true })
+    .click();
+  await expect(page.getByText("Connected", { exact: true })).toBeVisible();
+  await expect(input).toBeHidden();
+  expect(
+    requests.filter((r) => r.path.endsWith("/authorizations/complete")),
+  ).toHaveLength(1);
+});
+
 test("a listening authorization still accepts a pasted callback from another machine", async ({
   page,
 }) => {

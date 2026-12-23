@@ -1,6 +1,5 @@
 - Complete authorized work through implementation and verification; decide reversible details independently and ask only when missing information or authorization blocks progress.
 - Keep verification proportional to the change; expand it only for new changes, failures, or unresolved concerns.
-- Run an end-to-end (E2E) test for every implementation PR by default. Exercise the changed behavior through its normal entry point and verify the user-visible result. Use the smallest scenario that proves the full path. If E2E testing is inapplicable or blocked, record the reason and the verification you ran in the PR before handing it off.
 - When you correct an agent's mistake, make it impossible or caught automatically, cheapest first: a type or API shape; a static check that needs no build or database (clippy disallowed lists, `scripts/static_checks.py`); one more case in an existing test. Write prose only when none fits, and say in a trap note why it could not become a check. Add quick checks as steps of the CI `scope` job, which must stay within 3 minutes, never as a new job; stop git-operation mistakes with local hooks.
 - Report the outcome, verification evidence, and remaining blockers concisely.
 - `main` tracks the stable release; `develop/x.y.z` tracks version `x.y.z` under development.

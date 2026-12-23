@@ -176,20 +176,24 @@ async fn world(fixture: ApplicationFixture, approval: bool) -> World {
 		pool: f.store.pool.clone(),
 	};
 	let approve = async |id: &str, version: &str| {
-		authorization
-			.set_catalog(
-				"acme",
-				&aidash_domain::nodes::NodeName::derived("acme"),
-				&EntityRef {
-					id: id.into(),
-					version: version.into(),
-				},
-				0,
-				true,
-				"deployment_administrator",
-			)
-			.await
-			.unwrap();
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			authorization
+				.set_catalog(
+					outside,
+					"acme",
+					&aidash_domain::nodes::NodeName::derived("acme"),
+					&EntityRef {
+						id: id.into(),
+						version: version.into(),
+					},
+					0,
+					true,
+					"deployment_administrator",
+				)
+				.await
+		}))
+		.await
+		.unwrap();
 	};
 	let version = aidash_domain::tool::providers::PAGE_READING_VERSION;
 	let page_reading = json!({"kind":"tool","target":{"registry_deployment":f.config.deployment,"id":PAGE_READING,"version":version},"narrow":{}});
@@ -285,14 +289,14 @@ async fn step_until(world: &World, run: Uuid, mut done: impl FnMut(&Run) -> bool
 			!current.phase().is_terminal(),
 			"Run stopped at {}: {:?}",
 			current.phase().as_str(),
-			current.error
+			current.causes
 		);
 	}
 	let current = world.f.store.run(&TEST_FIXTURE, run).await.unwrap();
 	panic!(
 		"the Run did not reach the expected state: phase={} error={:?} state={:?}",
 		current.phase().as_str(),
-		current.error,
+		current.causes,
 		current.state
 	);
 }
@@ -472,20 +476,24 @@ async fn web_request_uses_method_approval_and_stores_the_response(
 	let url = world.page("/web");
 	*world.model.plan.lock().unwrap() = vec![json!({"method":method,"url":url})];
 	if effect {
-		Authorization {
-			pool: world.f.store.pool.clone(),
-		}
-		.set_catalog(
-			"acme",
-			&aidash_domain::nodes::NodeName::derived("acme"),
-			&EntityRef {
-				id: "aidash.web_request".into(),
-				version: "1.0.0".into(),
-			},
-			0,
-			true,
-			"deployment_administrator",
-		)
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			Authorization {
+				pool: world.f.store.pool.clone(),
+			}
+			.set_catalog(
+				outside,
+				"acme",
+				&aidash_domain::nodes::NodeName::derived("acme"),
+				&EntityRef {
+					id: "aidash.web_request".into(),
+					version: "1.0.0".into(),
+				},
+				0,
+				true,
+				"deployment_administrator",
+			)
+			.await
+		}))
 		.await
 		.unwrap();
 	}
@@ -550,7 +558,17 @@ async fn web_request_rechecks_the_destination_before_a_redirect_connection() {
 	let url = format!("{}/redirect", first.url());
 	let _public_fixture = test_support::permit_origin_of(&first.url());
 	let result =
-		aidash_integrations::web_request::send("GET", &url, None, |_, _| async { Ok(()) }).await;
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				aidash_integrations::web_request::send(outside, "GET", &url, None, |_, _| async {
+					Ok(())
+				})
+				.await
+				.map(|_| ())
+			},
+		))
+		.await;
 	assert!(
 		matches!(result, Err(aidash_application::Error::Forbidden)),
 		"{result:?}"
@@ -577,7 +595,17 @@ async fn web_request_stops_after_ten_redirects() {
 	let _public_fixture = test_support::permit_origin_of(&server.url());
 	let url = format!("{}/hop/0", server.url());
 	let result =
-		aidash_integrations::web_request::send("GET", &url, None, |_, _| async { Ok(()) }).await;
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				aidash_integrations::web_request::send(outside, "GET", &url, None, |_, _| async {
+					Ok(())
+				})
+				.await
+				.map(|_| ())
+			},
+		))
+		.await;
 	assert!(
 		matches!(result, Err(aidash_application::Error::Invalid(_))),
 		"{result:?}"

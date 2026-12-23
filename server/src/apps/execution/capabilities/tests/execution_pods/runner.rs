@@ -82,12 +82,11 @@ pub struct State {
 	pub page_instance: Option<uuid::Uuid>,
 	/// Deployment probe fields `/v1/health` reports beside the identity.
 	pub probe: Value,
-	/// What `GET /v1/operations/{id}` answers for a Check the Runner holds.
-	pub check: Option<Value>,
 	/// Pod-time allocation receipts the Runner has not had acknowledged.
 	pub allocations: Vec<Value>,
 	/// Model replies, oldest first. An empty script answers "Done.".
 	pub script: VecDeque<Value>,
+	participant_scripts: BTreeMap<String, VecDeque<Value>>,
 	/// Model requests, in order.
 	pub model_requests: Vec<Value>,
 	/// The Scratch Space of each `/v2/pods/delete` the Runner accepted.
@@ -234,6 +233,22 @@ impl FakeRunner {
 		self.state.lock().unwrap()
 	}
 
+	pub fn remaining_replies(&self, seat: &str) -> usize {
+		self.lock()
+			.participant_scripts
+			.get(seat)
+			.map_or(0, VecDeque::len)
+	}
+
+	/// A busy spoke must not consume the hub's next tool call.
+	pub fn script_for(&self, seat: &str, replies: impl IntoIterator<Item = Value>) {
+		self.lock()
+			.participant_scripts
+			.entry(seat.to_owned())
+			.or_default()
+			.extend(replies);
+	}
+
 	/// Queue model replies: each element is an assistant message.
 	pub fn script(&self, replies: impl IntoIterator<Item = Value>) {
 		self.lock().script.extend(replies);
@@ -332,37 +347,6 @@ impl FakeRunner {
 			}
 			None => error(refusal(503, "runner_unavailable")),
 		});
-		// The per-command `/v1` path, which only Completion Checks still use.
-		self.route("/v1/operations", |state, _| {
-			state
-				.check
-				.get_or_insert_with(|| json!({"status":"running","stdout":""}));
-			reply(json!({"status":"accepted","stdout":""}))
-		});
-		for (pattern, answer) in [
-			(r"^/v1/operations/[0-9a-f-]+$", "observe"),
-			(r"^/v1/operations/[0-9a-f-]+/ack$", "ack"),
-			(r"^/v1/operations/[0-9a-f-]+/cancel$", "cancel"),
-		] {
-			let state = self.state.clone();
-			let matcher = reinhardt_test::msw::UrlMatcher::regex(pattern);
-			let handler = if answer == "observe" {
-				rest::get(matcher)
-			} else {
-				rest::post(matcher)
-			};
-			self.worker
-				.handle(handler.respond_with(move |_: &InterceptedRequest| {
-					let state = state.lock().unwrap();
-					match (answer, &state.check) {
-						(_, None) => error(refusal(404, "absent")),
-						("observe", Some(check)) => reply(check.clone()),
-						("ack", Some(_)) => reply(json!({"acknowledged": true})),
-						(_, Some(_)) => reply(json!({"status":"cancelled",
-							"termination_confirmed":true,"executed":false})),
-					}
-				}));
-		}
 		self.get_route("/v1/allocations/receipts", |state| {
 			let Some(instance) = state.page_instance.or(state.instance) else {
 				return error(refusal(503, "runner_unavailable"));
@@ -393,10 +377,34 @@ impl FakeRunner {
 		);
 		self.route("/v1/chat/completions", |state, body| {
 			state.model_requests.push(body.clone());
-			let message = state
-				.script
-				.pop_front()
-				.unwrap_or_else(|| json!({"role":"assistant","content":"Done."}));
+			let message = if state.participant_scripts.is_empty()
+				|| body["tools"].as_array().is_none_or(Vec::is_empty)
+				|| body["tools"].to_string().contains("goal_propose")
+			{
+				state.script.pop_front()
+			} else {
+				// As in conductor_e2e, the participant's own id precedes any quoted ones.
+				let messages = body["messages"].to_string();
+				let seat = ["Your Participant id is ", "Participant ID: "]
+					.into_iter()
+					.filter_map(|marker| messages.split_once(marker))
+					.min_by_key(|(prefix, _)| prefix.len())
+					.and_then(|(_, tail)| {
+						tail.split(|ch: char| {
+							!ch.is_ascii_alphanumeric() && !matches!(ch, '_' | '-')
+						})
+						.next()
+					});
+				match seat.and_then(|id| state.participant_scripts.get_mut(id)) {
+					Some(queue) => queue.pop_front().or_else(|| {
+						// Let the spoke run. Delivery wakes the hub to import the file.
+						(seat == Some("hub"))
+							.then(|| super::call("task_wait", json!({"seconds":30})))
+					}),
+					None => state.script.pop_front(),
+				}
+			}
+			.unwrap_or_else(|| json!({"role":"assistant","content":"Done."}));
 			let reason = if message["tool_calls"].is_array() {
 				"tool_calls"
 			} else {

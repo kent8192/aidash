@@ -11,7 +11,7 @@ use aidash_application::{
 };
 use aidash_domain::{
 	generation::{
-		intent::{Intent, Prepared, guards::Authority},
+		intent::{Intent, guards::Authority},
 		policy::{Policy, Spec},
 		requests::{Assignment, Request},
 	},
@@ -20,8 +20,8 @@ use aidash_domain::{
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use reinhardt::query::{
-	Alias, ColumnRef::Asterisk, Expr, LockType, PostgresQueryBuilder, Query,
-	QueryStatementBuilder as _, SimpleExpr,
+	Alias, ColumnRef::Asterisk, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	SimpleExpr,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -32,9 +32,9 @@ pub(crate) struct NativeReceiver {
 	/// The receiver as a Node address.
 	pub address: String,
 }
-struct Scope {
+struct Scope<'a> {
 	federation: Federation,
-	access: Access,
+	access: &'a mut Access,
 }
 #[async_trait]
 impl ForeignGenerationReceiver for NativeReceiver {
@@ -60,22 +60,48 @@ impl ForeignGenerationReceiver for NativeReceiver {
 		.await
 		.map_err(Into::into)
 	}
-	async fn begin(
-		&self,
-		source: &str,
-		subject: &str,
-	) -> Result<Box<dyn ForeignGenerationReceiverScope>> {
-		let access =
-			peer::mapped_access_mode(&self.federation, &self.receiver, source, subject, true)
-				.await?;
-		Ok(Box::new(Scope {
-			federation: self.federation.clone(),
-			access,
-		}))
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut aidash_application::OutsideTx,
+		source: String,
+		subject: String,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn ForeignGenerationReceiverScope,
+					aidash_application::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		let federation = self.federation.clone();
+		let receiver = self.receiver.clone();
+		Box::pin(async move {
+			let runtime = federation.clone();
+			peer::with_mapped_access(
+				outside,
+				&federation,
+				&receiver,
+				&source,
+				&subject,
+				true,
+				move |access, within| {
+					Box::pin(async move {
+						let mut scope = Scope {
+							federation: runtime,
+							access,
+						};
+						work(&mut scope, within).await.map_err(crate::Error::from)
+					})
+				},
+			)
+			.await
+			.map_err(Into::into)
+		})
 	}
 }
 #[async_trait]
-impl ForeignGenerationReceiverScope for Scope {
+impl ForeignGenerationReceiverScope for Scope<'_> {
 	async fn node_resource(&mut self) -> Result<Resource> {
 		let node = self.access.catalog_node().await?;
 		self.access.node_resource(&node).await.map_err(Into::into)
@@ -107,37 +133,45 @@ impl ForeignGenerationReceiverScope for Scope {
 		.map_err(Into::into)
 	}
 	async fn existing(&mut self, source: &str, task: Uuid) -> Result<Option<Request>> {
-		let access = &mut self.access;
 		let existing: Option<Request> = {
-			let query_bind_1 = source;
-			let query_bind_2 = task;
-			crate::database::query_as(&Query::select()
+			let mut query = Query::select();
+			query
 				.column(Asterisk)
 				.from(Alias::new("generation_requests"))
-				.and_where(SimpleExpr::CustomWithExpr("(home_node=? AND task_id=? AND status IN ('PENDING_APPROVAL','QUEUED','ACTIVE'))".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into(), Expr::value(query_bind_2.to_owned()).into()]))
-				.lock(LockType::Update)
-				.to_string(PostgresQueryBuilder))
-		.fetch_optional(&mut **access.tx)
-		.await?
+				.and_where(SimpleExpr::CustomWithExpr(
+					"(home_node=? AND task_id=? AND status IN ('PENDING_APPROVAL','QUEUED','ACTIVE'))".to_owned(),
+					vec![Expr::value(source.to_owned()).into(), Expr::value(task).into()],
+				));
+			crate::database::lock_order::query_optional(
+				self.access.tx.as_mut(),
+				crate::database::lock_order::LockResource::GenerationRequests,
+				vec![crate::database::lock_order::LockKey::Uuid(task)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				query,
+				None,
+			)
+			.await?
+			.map(|row| crate::database::Record::decode(&row))
+			.transpose()?
 		};
 		Ok(existing)
 	}
 	async fn replayed(&mut self, source: &str, id: Uuid) -> Result<bool> {
-		let access = &mut self.access;
 		let replayed: bool = {
 			let query_bind_1 = source;
 			let query_bind_2 = id.to_string();
 			crate::database::native::query_scalar(&Query::select()
 					.expr(SimpleExpr::CustomWithExpr("(EXISTS(SELECT 1 FROM generation_requests WHERE home_node=? AND foreign_intent->>'id'=?))".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into(), Expr::value(query_bind_2.to_owned()).into()]))
 					.to_string(PostgresQueryBuilder))
-			.scalar_one(&mut **access.tx)
+			.scalar_one(&mut **self.access.tx)
 			.await?
 		};
 		Ok(replayed)
 	}
 	async fn create(&mut self, intent: &Intent, policy: Policy) -> Result<Assignment> {
 		aidash_application::generation::assignment::create_in(
-			&mut crate::bootstrap::generation_assignment_scope(&self.federation, &mut self.access),
+			&mut crate::bootstrap::generation_assignment_scope(&self.federation, self.access),
 			&intent.task,
 			policy,
 			&intent.reason,
@@ -148,14 +182,13 @@ impl ForeignGenerationReceiverScope for Scope {
 	}
 	async fn publish(&mut self, job: &Request, spec: &Spec) -> Result<()> {
 		aidash_application::generation::publication::publish(
-			&mut crate::bootstrap::generation_publication_scope(&self.federation, &mut self.access),
+			&mut crate::bootstrap::generation_publication_scope(&self.federation, self.access),
 			job,
 			spec,
 		)
 		.await
 	}
 	async fn mark_prepared(&mut self, id: Uuid) -> Result<()> {
-		let access = &mut self.access;
 		{
 			let query_bind_1 = id;
 			crate::database::native::query(
@@ -168,15 +201,9 @@ impl ForeignGenerationReceiverScope for Scope {
 					))
 					.to_string(PostgresQueryBuilder),
 			)
-			.execute(&mut **access.tx)
+			.execute(&mut **self.access.tx)
 			.await?
 		};
 		Ok(())
-	}
-	async fn finish(self: Box<Self>, result: Result<Prepared>) -> Result<Prepared> {
-		self.access
-			.finish(result.map_err(Into::into))
-			.await
-			.map_err(Into::into)
 	}
 }

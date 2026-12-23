@@ -1,7 +1,7 @@
-//! Context fitting on long Runs against an msw model provider: arrival
+//! Provider-driven compaction on long Runs against an msw model provider: arrival
 //! offload, the ~70% batch, the Summary Stage on the Agent's own model, repeated
-//! Journal reads, provider overflow recovery and request estimates
-//! (ADR 0010-staged, 0017, 0125).
+//! Journal reads, provider overflow recovery and reported usage
+//! (ADR 0010-staged, 0125, 0245).
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 #[path = "support/fixtures.rs"]
 mod common;
@@ -46,6 +46,8 @@ enum Reply {
 	Message { message: Value, prompt_tokens: u64 },
 	/// A non-2xx answer, such as a context-length rejection.
 	Status { status: u16, body: Value },
+	/// A 429 rate-limit response with a long `Retry-After` header.
+	Limited,
 	/// A complete 200 body, such as a truncated completion.
 	Raw(Value),
 }
@@ -64,6 +66,8 @@ struct LongRun {
 	replies: Arc<Mutex<VecDeque<Reply>>>,
 	tool_results: Arc<Mutex<VecDeque<Value>>>,
 	summaries: Arc<Mutex<VecDeque<Value>>>,
+	/// Refusals the next Summary Stage requests get before any summary.
+	summary_refusals: Arc<Mutex<VecDeque<(u16, Value)>>>,
 }
 
 impl LongRun {
@@ -79,18 +83,32 @@ impl LongRun {
 	}
 
 	async fn with_provider(runtime: RuntimeFixture, model: Value, openrouter: bool) -> Self {
+		Self::with_agent(runtime, model, openrouter, |_| {}).await
+	}
+
+	async fn with_agent(
+		runtime: RuntimeFixture,
+		model: Value,
+		openrouter: bool,
+		configure: impl FnOnce(&mut Value),
+	) -> Self {
 		let (mut f, url, schema) = runtime.parts();
 		let credentials = openrouter.then(|| tenant_openrouter::install(&mut f));
 		let provider = MockServiceWorker::new();
 		let replies = Arc::new(Mutex::new(VecDeque::<Reply>::new()));
 		let tool_results = Arc::new(Mutex::new(VecDeque::<Value>::new()));
 		let summaries = Arc::new(Mutex::new(VecDeque::<Value>::new()));
+		let summary_refusals = Arc::new(Mutex::new(VecDeque::<(u16, Value)>::new()));
 		let script = replies.clone();
 		let summary_script = summaries.clone();
+		let refusal_script = summary_refusals.clone();
 		provider.handle(
 			rest::post("/v1/chat/completions").respond_with(move |request| {
 				let body: Value = request.body_json().unwrap();
 				if is_summary(&body) {
+					if let Some((status, body)) = refusal_script.lock().unwrap().pop_front() {
+						return MockResponse::json(body).with_status(status);
+					}
 					let summary = summary_script.lock().unwrap().pop_front().unwrap_or_else(
 						|| json!({"retained":previous_item_ids(&body),"labels":[],"prose":"Continue the task."}),
 					);
@@ -106,6 +124,11 @@ impl LongRun {
 					}) => completion(message, prompt_tokens),
 					Some(Reply::Status { status, body }) => {
 						MockResponse::json(body).with_status(status)
+					}
+					Some(Reply::Limited) => {
+						MockResponse::json(json!({"error":{"message":"rate limited"}}))
+							.with_status(429)
+							.with_header("retry-after", "600")
 					}
 					Some(Reply::Raw(body)) => MockResponse::json(body),
 					None => completion(json!({"role":"assistant","content":"Done"}), 1),
@@ -155,6 +178,7 @@ impl LongRun {
 		agent.binding_normalization = None;
 		agent.config["model"] = json!({"id":"small","version":"1.0.0"});
 		agent.config["remove_default"] = json!(aidash_domain::registry::bindings::DEFAULT_TOOLS);
+		configure(&mut agent.config);
 		let (status, body) = common::post(&app, &token, "/api/registry", json!(agent)).await;
 		assert_eq!(status, 200, "{body}");
 		let (status, body) = common::post(&app, &token, "/api/authorization/acme/catalog",
@@ -178,6 +202,7 @@ impl LongRun {
 			replies,
 			tool_results,
 			summaries,
+			summary_refusals,
 		}
 	}
 
@@ -288,7 +313,7 @@ impl LongRun {
 				run.phase(),
 				run.control,
 				run.state,
-				run.error
+				run.causes
 			);
 			worker.worker_once().await.unwrap();
 		}
@@ -316,7 +341,7 @@ impl LongRun {
 			run.recovery.context_reason,
 			Some(expected),
 			"{:?}",
-			run.error
+			run.causes
 		);
 		run
 	}
@@ -361,11 +386,11 @@ impl LongRun {
 #[derive(Debug, sqlx::FromRow)]
 struct Usage {
 	purpose: String,
-	estimated_tokens: i64,
+	estimated_tokens: Option<i64>,
 	outcome: String,
 	rejection_class: Option<String>,
 	model_id: String,
-	calibration_sample: bool,
+	calibration_sample: Option<bool>,
 }
 
 /// Summary Stage requests, whether standalone or a Native continuation, are
@@ -459,4 +484,173 @@ fn wire_tool_results(body: &Value) -> Vec<(String, String)> {
 			)
 		})
 		.collect()
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn zero_retries_pauses_the_child_and_wakes_its_waiting_parent_once_across_restart(
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+) {
+	use aidash_domain::run_state::ContextRetryResolver;
+	use tokio::time::{Duration, sleep, timeout};
+
+	let mut l = LongRun::with_agent(runtime, json!({}), false, |config| {
+		config["remove_default"]
+			.as_array_mut()
+			.unwrap()
+			.retain(|tool| tool != "task_create" && tool != "task_wait");
+	})
+	.await;
+	let parent = l.delegate().await;
+	l.call(
+		"create",
+		"task_create",
+		json!({"title":"Read evidence","description":"Read the supplied evidence","requirements":{}}),
+		None,
+	);
+	l.call("watch", "task_wait", json!({"seconds":300}), None);
+	let waiting = l
+		.step_until(parent.id, 16, |run| run.phase() == RunPhase::Waiting)
+		.await;
+	let (_, created) = tool_results(&waiting)
+		.into_iter()
+		.find(|(id, _)| id == "create")
+		.unwrap();
+	l.task = serde_json::from_value(created["id"].clone()).unwrap();
+	let child = l.delegate().await;
+
+	// This rejection still has reducible history. A legacy zero limit
+	// forbids even the first retry, including any Summary call.
+	l.call("reducible", "plugin_0", json!({}), None);
+	l.tool_result(large("evidence", 9000));
+	l.reject(400, overflow_body());
+	// The public registry no longer accepts legacy Agent policies. Restore
+	// the persisted zero-retry episode at the worker replacement boundary.
+	let rejected = l
+		.step_until(child.id, 16, |run| !run.context.recovery.is_initial())
+		.await;
+	assert_eq!(rejected.context.recovery.rejected.len(), 1);
+	{
+		use aidash_server::database::lock_order::{self, LockKey, LockMode, LockResource};
+		use reinhardt::query::{Alias, Expr, ExprTrait as _};
+		let mut tx = l.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		let changed = lock_order::execute_update_for_mode(
+			&mut *tx,
+			LockResource::TaskExecutions,
+			vec![LockKey::Uuid(child.id)],
+			LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value_expr(
+						Alias::new("context"),
+						common::fixture_json_set(
+							Expr::col("context").into(),
+							&["recovery", "retry_limit"],
+							json!(0),
+						),
+					)
+					.and_where(Expr::col("id").eq(Expr::value(child.id)))
+					.and_where(Expr::col("revision").eq(Expr::value(rejected.revision)));
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		assert_eq!(changed, 1);
+	}
+	let calls_before_resume = l.model_calls().len();
+	let paused = l
+		.context_paused(child.id, Failure::ContextRetryExhausted)
+		.await;
+	assert_eq!(l.model_calls().len(), calls_before_resume);
+	assert_eq!(calls_before_resume, 4);
+	assert!(l.summary_calls().is_empty());
+	assert_eq!(l.effects(), 1);
+	let detail = paused.recovery.context_retry_intervention.as_ref().unwrap();
+	assert_eq!(detail.resolver, ContextRetryResolver::AuthorizedResume);
+	assert_eq!(detail.rejection_class, "context_overflow");
+	assert_eq!(detail.attempts_used, 1);
+	assert_eq!(detail.retry_limit, 0);
+	assert_eq!(paused.context.recovery.rejected.len(), 1);
+
+	// A replacement worker has only the committed activation and wait
+	// cursor to go on. Let the coalesced wake become due.
+	l.call("watch_again", "task_wait", json!({"seconds":300}), None);
+	let worker = Harness {
+		federation: l.f.clone(),
+	};
+	timeout(Duration::from_secs(10), async {
+		while !worker.worker_once().await.unwrap() {
+			sleep(Duration::from_millis(50)).await;
+		}
+	})
+	.await
+	.expect("the child pause must wake the waiting parent");
+	let again = l
+		.step_until(parent.id, 16, |run| {
+			run.phase() == RunPhase::Waiting
+				&& run.recovery.thread_event_cursor != waiting.recovery.thread_event_cursor
+		})
+		.await;
+	let (_, notice) = tool_results(&again)
+		.into_iter()
+		.find(|(id, _)| id == "watch")
+		.unwrap();
+	assert_eq!(notice["changes"].as_array().unwrap().len(), 1);
+	assert_eq!(notice["changes"][0]["task_id"], json!(child.task_id));
+	assert_eq!(notice["changes"][0]["status"], "context_retry_exhausted");
+	assert!(notice["changes"][0]["completion_message_id"].is_null());
+	assert_eq!(l.model_calls().len(), 5);
+	assert!(
+		l.inferences()
+			.last()
+			.unwrap()
+			.to_string()
+			.contains("context_retry_exhausted")
+	);
+
+	// Another restart must leave both the ordinary wait and the pause intact.
+	let restarted = Harness {
+		federation: l.f.clone(),
+	};
+	assert!(!restarted.worker_once().await.unwrap());
+	assert_eq!(l.model_calls().len(), 5);
+	assert_eq!(l.run(child.id).await.control, RunControl::Paused);
+	let notices: Vec<_> =
+		l.f.store
+			.events(&TEST_FIXTURE, 0, None, 10_000)
+			.await
+			.unwrap()
+			.into_iter()
+			.filter(|event| {
+				event.kind == "execution.context_blocked" && event.data["run_id"] == json!(child.id)
+			})
+			.collect();
+	assert_eq!(notices.len(), 1);
+	assert_eq!(
+		notices[0].data["intervention"],
+		json!({
+			"id":detail.id,
+			"kind":"context_retry_exhausted",
+			"origin":"system",
+			"eligible_resolvers":["authorized_resume"]
+		})
+	);
+
+	let (status, result) = common::post(
+		&l.app,
+		&l.token,
+		&format!("/api/executions/{}/control", child.id),
+		json!({"action":"resume"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{result}");
+	let resumed = l.run(child.id).await;
+	assert_eq!(resumed.control, RunControl::Active);
+	assert!(resumed.recovery.context_retry_intervention.is_none());
+	assert_eq!(resumed.context.recovery, paused.context.recovery);
+	l.close().await;
 }

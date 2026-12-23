@@ -4,12 +4,18 @@ use aidash_domain::{
 	media::MediaKey,
 	projection::CacheScope,
 	provider::{
-		cache::{Diagnostic, HistoryWindow, Previous},
+		cache::{CacheDecision, Diagnostic, HistoryWindow, Previous, Section},
 		progress::InferenceProgress,
 	},
 };
 use std::sync::{Mutex, PoisonError};
 use uuid::Uuid;
+
+/// ADR 0203 development check failed during encoding, before provider I/O.
+/// Only the section may enter the failure report, never request content.
+#[derive(Debug, thiserror::Error)]
+#[error("pinned Native prefix contract violated in {0:?}")]
+pub struct PrefixViolation(pub Option<Section>);
 
 #[derive(Debug, Eq, PartialEq)]
 enum IoFailure {
@@ -45,15 +51,20 @@ pub async fn write_diagnostic<E>(attempt: Uuid, write: impl Future<Output = Resu
 	}
 }
 
-/// Settle a dispatched attempt with an independent, bounded witness write.
+/// Settle a dispatched attempt with an independent, bounded witness write
+/// running in an isolated child task (ADR 0234).
 pub async fn settle_with_diagnostic<T, E>(
+	outside: &mut crate::OutsideTx,
 	attempt: Uuid,
 	settlement: impl Future<Output = T>,
-	write: impl Future<Output = Result<(), E>>,
-) -> T {
-	// Give the ledger first access to a scarce pool slot. Only the witness
-	// has a deadline. Await both before admitting a retry or the next turn.
-	let (result, ()) = tokio::join!(biased; settlement, write_diagnostic(attempt, write));
+	write: impl Future<Output = Result<(), E>> + Send + 'static,
+) -> T
+where
+	E: Send + 'static,
+{
+	let mut witness = crate::task_group::spawn_isolated(outside, write_diagnostic(attempt, write));
+	let result = settlement.await;
+	let _ = witness.wait().await;
 	result
 }
 
@@ -70,8 +81,12 @@ pub struct MediaOmissions {
 pub struct CacheProbe {
 	pub previous: Previous,
 	pub scope: CacheScope,
+	/// Set for requests an Agent makes.
+	pub prompt_cache: Option<CacheDecision>,
 	pub window: Option<HistoryWindow>,
+	pub isolated_reading: bool,
 	pub compactions: u64,
+	pub authorization_rewrites: u64,
 	pub generation: u64,
 	pub fallback: bool,
 	pub media_epoch: u64,
@@ -93,8 +108,11 @@ impl CacheProbe {
 		Self {
 			previous,
 			scope,
+			prompt_cache: None,
 			window: None,
+			isolated_reading: false,
 			compactions: 0,
+			authorization_rewrites: 0,
 			generation: 0,
 			fallback: false,
 			media_epoch: 0,
@@ -135,38 +153,61 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn the_witness_overlaps_settlement_and_only_the_witness_times_out() {
+		use std::sync::{
+			Arc,
+			atomic::{AtomicBool, Ordering},
+		};
 		use tokio::time::{Duration, Instant, sleep};
-		let start = Instant::now();
-		let receipt = settle_with_diagnostic(
-			Uuid::nil(),
-			async {
-				sleep(Duration::from_millis(300)).await;
-				Ok::<_, ()>(7)
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				let start = Instant::now();
+				let receipt = settle_with_diagnostic(
+					outside,
+					Uuid::nil(),
+					async {
+						sleep(Duration::from_millis(300)).await;
+						Ok::<_, ()>(7)
+					},
+					pending::<Result<(), ()>>(),
+				)
+				.await;
+				assert_eq!(receipt, Ok(7));
+				assert_eq!(start.elapsed(), Duration::from_millis(300));
+
+				let events = Arc::new(Mutex::new(Vec::new()));
+				let recorded_events = Arc::clone(&events);
+				let result = settle_with_diagnostic(
+					outside,
+					Uuid::nil(),
+					ready(Ok::<_, ()>(8)),
+					async move {
+						sleep(Duration::from_millis(40)).await;
+						recorded_events.lock().unwrap().push("attempted");
+						Err::<(), _>("diagnostic")
+					},
+				)
+				.await;
+				assert_eq!(result, Ok(8));
+				assert_eq!(*events.lock().unwrap(), ["attempted"]);
+
+				let wrote = Arc::new(AtomicBool::new(false));
+				let wrote_flag = Arc::clone(&wrote);
+				let failure = settle_with_diagnostic(
+					outside,
+					Uuid::nil(),
+					ready(Err::<(), _>("ledger")),
+					async move {
+						wrote_flag.store(true, Ordering::SeqCst);
+						Err::<(), _>("diagnostic")
+					},
+				)
+				.await;
+				assert!(wrote.load(Ordering::SeqCst));
+				assert_eq!(failure, Err("ledger"));
 			},
-			pending::<Result<(), ()>>(),
-		)
+		))
 		.await;
-		assert_eq!(receipt, Ok(7));
-		assert_eq!(start.elapsed(), Duration::from_millis(300));
-
-		let mut events = Vec::new();
-		let result = settle_with_diagnostic(Uuid::nil(), ready(Ok::<_, ()>(8)), async {
-			sleep(Duration::from_millis(40)).await;
-			events.push("attempted");
-			Err::<(), _>("diagnostic")
-		})
-		.await;
-		assert_eq!(result, Ok(8));
-		assert_eq!(events, ["attempted"]);
-
-		let mut wrote = false;
-		let failure = settle_with_diagnostic(Uuid::nil(), ready(Err::<(), _>("ledger")), async {
-			wrote = true;
-			Err::<(), _>("diagnostic")
-		})
-		.await;
-		assert!(wrote);
-		assert_eq!(failure, Err("ledger"));
 	}
 
 	#[tokio::test(start_paused = true)]

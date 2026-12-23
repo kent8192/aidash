@@ -4,6 +4,7 @@ import {
   canManuallyRecompact,
   contextFailureMessage,
   contextPauseReason,
+  contextRetryFacts,
   exhaustedSummary,
   formatSummaryExhaustionFacts,
 } from "../src/collaboration/context-recovery-model.ts";
@@ -110,4 +111,34 @@ test("summary exhaustion facts report scope, usage, limit, last savings, and nee
     ["前回要約の削減量", "記録なし", false],
     ["追加で必要な削減量", "4,500 トークン", true],
   ]);
+});
+
+test("zero retries reports the original attempt only while the Intervention is open", () => {
+  const paused = {
+    context_reason: "context_retry_exhausted",
+    context_retry_intervention: {
+      resolver: "authorized_resume",
+      rejection_class: "broker_request_body_too_large",
+      attempts_used: 1,
+      retry_limit: 0,
+    },
+  };
+  assert.deepEqual(contextRetryFacts(paused, "PAUSED", "en-US"), [
+    ["Rejection", "broker_request_body_too_large", true],
+    ["Attempts including first request", "1", true],
+    ["Retry limit", "0", true],
+  ]);
+  assert.deepEqual(contextRetryFacts(paused, "ACTIVE", "en-US"), []);
+  assert.match(
+    contextFailureMessage(paused.context_reason, undefined, "ja-JP"),
+    /再試行/,
+  );
+  assert.match(
+    contextFailureMessage("model_context_window_exceeded", undefined, "en-US"),
+    /while generating/,
+  );
+  assert.match(
+    contextFailureMessage("context_unreducible", undefined, "en-US"),
+    /rejected the minimum/,
+  );
 });

@@ -13,30 +13,32 @@ use crate::{
 	database::native::{self, Pool},
 	store::Store,
 };
-use aidash_application::{ports::semantic::embedding::EmbeddingDispatch, tenancy::TenancyScope};
+use aidash_application::{
+	OutsideTx, ports::semantic::embedding::EmbeddingDispatch, tenancy::TenancyScope,
+};
 use aidash_domain::semantic::indexing::content_digest;
 use chrono::Utc;
 use reinhardt::{
 	core::exception::Error as FrameworkError,
 	db::{
 		backends::TransactionExecutor,
-		orm::{Model, execution::convert_values},
+		orm::{AtomicTransaction, Model, execution::convert_values},
 	},
 	query::{
-		Alias, Expr, ExprTrait, IntoIden, LockBehavior, LockType, PostgresQueryBuilder, Query,
-		QueryStatementBuilder, SelectStatement, SimpleExpr,
+		Alias, Expr, ExprTrait, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder,
+		SelectStatement, SimpleExpr,
 	},
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::sync::{
-	Arc,
+	Arc, Mutex, PoisonError,
 	atomic::{AtomicBool, Ordering},
 };
 use uuid::Uuid;
 
 mod admission;
-use admission::admit;
+use admission::{Admitted, admit};
 
 const TABLE: &str = "embedding_attempts";
 pub(crate) type Dispatch = Arc<dyn EmbeddingDispatch>;
@@ -48,7 +50,7 @@ pub(crate) enum Build {
 }
 
 impl Build {
-	fn key(self) -> String {
+	pub(crate) fn key(self) -> String {
 		match self {
 			Self::Drive(id) => format!("drive/{id}"),
 			Self::Switch(revision) => format!("switch/{revision}"),
@@ -302,86 +304,122 @@ struct DispatchAttempt {
 	build: Build,
 	portion: Portion,
 	id: Uuid,
-	dispatched: AtomicBool,
+	/// Set while this attempt may have reached the provider.
+	admitted: Mutex<Option<Admitted>>,
+	/// A record of this attempt ended without confirmation. Its owner starts no
+	/// other write, and the row becomes a question for a person by itself.
+	unconfirmed: AtomicBool,
 }
 
 impl DispatchAttempt {
-	async fn finish(&self, vector: Option<&[f32]>) -> Result<()> {
-		self.pool
-			.atomic(&TenancyScope::tenant(&self.tenant)?, async |tx| {
-				let tenant = &self.tenant;
-				let key = &self.portion.key;
-				admission::lock_portion(tx, tenant, key, true).await?;
-				let mut update = Query::update();
+	fn admitted(&self) -> std::sync::MutexGuard<'_, Option<Admitted>> {
+		self.admitted.lock().unwrap_or_else(PoisonError::into_inner)
+	}
+	/// Run one record of this attempt in its own transaction.
+	async fn record<T>(
+		&self,
+		outside: Option<&mut OutsideTx>,
+		work: impl for<'t> AsyncFnOnce(&'t mut AtomicTransaction) -> Result<T>,
+	) -> Result<T> {
+		let scope = TenancyScope::tenant(&self.tenant)?;
+		let result = match outside {
+			Some(outside) => self.pool.atomic_with(outside, &scope, work).await,
+			None => self.pool.atomic(&scope, work).await,
+		};
+		if result.as_ref().is_err_and(native::is_unconfirmed_disposal) {
+			self.unconfirmed.store(true, Ordering::SeqCst);
+		}
+		result
+	}
+	async fn finish(&self, outside: Option<&mut OutsideTx>, vector: Option<&[f32]>) -> Result<()> {
+		self.record(outside, async |tx| {
+			let tenant = &self.tenant;
+			let key = &self.portion.key;
+			admission::lock_portion(tx, tenant, key, true).await?;
+			let mut update = Query::update();
+			update
+				.table(Alias::new(TABLE))
+				.and_where(Expr::col("tenant").eq(tenant.as_str()))
+				.and_where(Expr::col("id").eq(Expr::value(self.id)))
+				.and_where(Expr::col("origin").eq(Expr::value(self.id)))
+				.and_where(Expr::col("portion").eq(key.as_str()))
+				.and_where(Expr::col("vector").is_null());
+			if let Some(vector) = vector {
 				update
-					.table(Alias::new(TABLE))
-					.and_where(Expr::col("tenant").eq(tenant.as_str()))
-					.and_where(Expr::col("id").eq(Expr::value(self.id)))
-					.and_where(Expr::col("origin").eq(Expr::value(self.id)))
-					.and_where(Expr::col("portion").eq(key.as_str()))
-					.and_where(Expr::col("vector").is_null());
-				if let Some(vector) = vector {
-					update
-						.value_expr(Alias::new("state"), Expr::value("saved"))
-						.value_expr(
-							Alias::new("vector"),
-							Expr::value(serde_json::to_value(vector)?),
-						);
+					.value_expr(Alias::new("state"), Expr::value("saved"))
+					.value_expr(
+						Alias::new("vector"),
+						Expr::value(serde_json::to_value(vector)?),
+					);
+			} else {
+				let state = if saved(tx, tenant, key).await?.is_some() {
+					"reconciled"
 				} else {
-					let state = if saved(tx, tenant, key).await?.is_some() {
-						"reconciled"
-					} else {
-						"uncertain"
-					};
-					update
-						.value_expr(Alias::new("state"), Expr::value(state))
-						.and_where(Expr::col("state").eq("sending"));
-				}
-				let (sql, values) = update.build(PostgresQueryBuilder);
-				tx.execute(&sql, convert_values(values)).await?;
-				if vector.is_some() {
-					// Resolve prompts and unused approvals in other builds, too.
-					// A newer dispatch can still save its own receipt. Its loss no
-					// longer calls for a retry once any exact result has arrived.
-					let sql = Query::update()
-						.table(Alias::new(TABLE))
-						.value_expr(Alias::new("state"), Expr::value("reconciled"))
-						.and_where(Expr::col("tenant").eq(tenant.as_str()))
-						.and_where(Expr::col("portion").eq(key.as_str()))
-						.and_where(Expr::col("state").is_in(["uncertain", "approved", "sending"]))
-						.to_string(PostgresQueryBuilder);
-					native::query(&sql).execute(tx).await?;
-				}
-				Ok(())
-			})
-			.await
+					"uncertain"
+				};
+				update
+					.value_expr(Alias::new("state"), Expr::value(state))
+					.and_where(Expr::col("state").eq("sending"));
+			}
+			let (sql, values) = update.build(PostgresQueryBuilder);
+			tx.execute(&sql, convert_values(values)).await?;
+			if vector.is_some() {
+				// Resolve prompts and unused approvals in other builds, too.
+				// A newer dispatch can still save its own receipt. Its loss no
+				// longer calls for a retry once any exact result has arrived.
+				let sql = Query::update()
+					.table(Alias::new(TABLE))
+					.value_expr(Alias::new("state"), Expr::value("reconciled"))
+					.and_where(Expr::col("tenant").eq(tenant.as_str()))
+					.and_where(Expr::col("portion").eq(key.as_str()))
+					.and_where(Expr::col("state").is_in(["uncertain", "approved", "sending"]))
+					.to_string(PostgresQueryBuilder);
+				native::query(&sql).execute(tx).await?;
+			}
+			Ok(())
+		})
+		.await
 	}
 }
 
 #[async_trait::async_trait]
 impl EmbeddingDispatch for DispatchAttempt {
-	async fn begin(&self) -> aidash_application::Result<()> {
+	async fn begin(&self, outside: Option<&mut OutsideTx>) -> aidash_application::Result<()> {
 		let start = std::time::Instant::now();
 		let admitted = self
-			.pool
-			.atomic(&TenancyScope::tenant(&self.tenant)?, async |tx| {
+			.record(outside, async |tx| {
 				let admitted = admit(tx, self).await?;
 				// A slow budget write must roll back the charge, approval and
 				// sending row together. A refusal can persist a consent prompt.
-				if admitted && start.elapsed() >= std::time::Duration::from_secs(30) {
+				if admitted.is_some() && start.elapsed() >= std::time::Duration::from_secs(30) {
 					return Err(changed());
 				}
 				Ok(admitted)
 			})
 			.await?;
-		if !admitted {
+		if admitted.is_none() {
 			return Err(changed().into());
 		}
-		self.dispatched.store(true, Ordering::Release);
+		*self.admitted() = admitted;
 		Ok(())
 	}
-	async fn received(&self, vector: &[f32]) -> aidash_application::Result<()> {
-		self.finish(Some(vector)).await.map_err(Into::into)
+	async fn withdraw(&self, outside: Option<&mut OutsideTx>) -> aidash_application::Result<()> {
+		let Some(admitted) = self.admitted().clone() else {
+			return Ok(());
+		};
+		self.record(outside, async |tx| {
+			admission::withdraw(tx, self, &admitted).await
+		})
+		.await?;
+		*self.admitted() = None;
+		Ok(())
+	}
+	async fn received(
+		&self,
+		outside: Option<&mut OutsideTx>,
+		vector: &[f32],
+	) -> aidash_application::Result<()> {
+		self.finish(outside, Some(vector)).await.map_err(Into::into)
 	}
 }
 
@@ -410,6 +448,43 @@ impl Replacement {
 			portion,
 		}
 	}
+}
+
+type Allowance =
+	Option<Box<dyn aidash_application::ports::semantic::embedding::EmbeddingAllowance>>;
+
+/// What a reserved index call sends with. One value, because a closure that
+/// takes the trait objects themselves cannot be shown `Send`.
+pub(crate) struct Reserved {
+	pub(crate) dispatch: Option<Dispatch>,
+	pub(crate) allowance: Allowance,
+}
+
+pub(crate) async fn run_reserved_index(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	replacement: Option<Replacement>,
+	reserve: impl AsyncFnOnce(
+		&mut aidash_application::OutsideTx,
+	) -> aidash_application::Result<Allowance>,
+	invoke: impl AsyncFnOnce(
+		&mut aidash_application::OutsideTx,
+		Reserved,
+	) -> aidash_application::Result<Vec<f32>>,
+) -> aidash_application::Result<Vec<f32>> {
+	// A saved vector or blocked switch bypasses the reservation entirely.
+	run_index(store, replacement, |dispatch| async move {
+		let allowance = reserve(outside).await?;
+		invoke(
+			outside,
+			Reserved {
+				dispatch,
+				allowance,
+			},
+		)
+		.await
+	})
+	.await
 }
 
 pub(crate) async fn run_index<F>(
@@ -468,11 +543,13 @@ where
 		build,
 		portion,
 		id: Uuid::new_v4(),
-		dispatched: AtomicBool::new(false),
+		admitted: Mutex::new(None),
+		unconfirmed: AtomicBool::new(false),
 	});
 	let result = invoke(send.clone()).await;
-	if result.is_err() && send.dispatched.load(Ordering::Acquire) {
-		send.finish(None).await?;
+	let dispatched = send.admitted().is_some();
+	if result.is_err() && dispatched && !send.unconfirmed.load(Ordering::SeqCst) {
+		send.finish(None, None).await?;
 	}
 	result
 }

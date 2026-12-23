@@ -8,15 +8,6 @@ use async_trait::async_trait;
 use serde_json::Value;
 use uuid::Uuid;
 
-/// This owned transaction rolls back on error, cancellation or panic.
-#[async_trait]
-pub trait DispatchPreparation: Send {
-	async fn insert(&mut self, input: &Input, peer: &str, digest: &str) -> Result<()>;
-	/// Acquire a shared row lock before returning the existing admission binding.
-	async fn record(&mut self, attempt: Uuid) -> Result<Record>;
-	async fn commit(self: Box<Self>) -> Result<()>;
-}
-
 /// Dispatch operations under one Visibility Epoch.
 #[async_trait]
 pub trait DispatchVisibility: Send {
@@ -31,7 +22,8 @@ pub trait DispatchVisibility: Send {
 #[async_trait]
 pub trait GenerationDispatchRepository: Send + Sync {
 	fn node_id(&self) -> &str;
-	async fn begin_preparation(&self) -> Result<Box<dyn DispatchPreparation>>;
+	/// Atomically insert the admission binding, re-read it locked, and verify it.
+	async fn prepare(&self, input: &Input, peer: &str, digest: &str) -> Result<()>;
 	async fn record(&self, attempt: Uuid) -> Result<Option<Record>>;
 	/// Change exactly the matching digest's PREPARING row to DISPATCHED.
 	async fn admit(&self, input: &Input, receipts: &[Reserved]) -> Result<u64>;

@@ -33,15 +33,15 @@ impl MutationScope for Scope<'_> {
 		revision: i64,
 		title: String,
 	) -> Result<ThreadContract> {
-		require_subnode_writable(self.0, "thread", id).await?;
 		require_target_node(self.0, &self.2, "thread", id).await?;
+		require_subnode_writable(self.0, "thread", id).await?;
 		Thread::replace_title(self.0, id, revision, title)
 			.await
 			.map_err(Into::into)
 	}
 	async fn lock_task(&mut self, id: Uuid) -> Result<Task> {
-		require_subnode_writable(self.0, "task", id).await?;
 		require_target_node(self.0, &self.2, "task", id).await?;
+		require_subnode_writable(self.0, "task", id).await?;
 		TaskRecord::lock(self.0, id)
 			.await
 			.map(Into::into)
@@ -81,8 +81,8 @@ impl MutationScope for Scope<'_> {
 		Ok(())
 	}
 	async fn lock_run(&mut self, id: Uuid) -> Result<(RawRun, bool)> {
-		require_subnode_writable(self.0, "run", id).await?;
 		require_target_node(self.0, &self.2, "run", id).await?;
+		require_subnode_writable(self.0, "run", id).await?;
 		let (record, leased) = Run::lock_with_lease(self.0, id).await?;
 		// RawRun preserves JSON context and pending without decoding execution state.
 		Ok((
@@ -97,8 +97,8 @@ impl MutationScope for Scope<'_> {
 	}
 	async fn complete_run(&mut self, id: Uuid) -> Result<()> {
 		// The creator's completion leaves its Subnodes in place (#1012).
+		// Run::complete recovers unrecorded calls and emits Task Settlement atomically.
 		Run::complete(self.0, id).await?;
-		crate::apps::execution::models::Invocation::close_unrecorded(self.0, id, false).await?;
 		// Completion is validated as Home-local, so the Home node records markers.
 		let run = inference::target(&mut *self.0, id).await?;
 		let closed = inference::close_pending(
@@ -132,10 +132,9 @@ async fn require_subnode_writable(
 	kind: &str,
 	id: Uuid,
 ) -> Result<()> {
-	use reinhardt::db::orm::{QueryRow, execution::convert_values};
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	};
+	use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+	use reinhardt::db::orm::QueryRow;
+	use reinhardt::query::{Alias, Expr, ExprTrait, Query};
 	let mut query = Query::select();
 	query
 		.column(Alias::new("state"))
@@ -155,13 +154,18 @@ async fn require_subnode_writable(
 			.to_owned();
 		query.and_where(Expr::col(Alias::new("thread_id")).in_subquery(target));
 	}
-	let (sql, values) = query.lock(LockType::Share).build(PostgresQueryBuilder);
-	if let Some(row) = tx
-		.fetch_optional(&sql, convert_values(values))
-		.await
-		.map_err(crate::Error::from)?
+	if let Some(row) = lock_order::query_optional(
+		tx,
+		LockResource::Subnodes,
+		vec![LockKey::Uuid(id)],
+		LockMode::Share,
+		None,
+		query,
+		None,
+	)
+	.await?
 	{
-		let row = QueryRow::from_backend_row(row);
+		let row = QueryRow::from_backend_row(row.into_inner());
 		let state: String = row.get("state").ok_or(crate::Error::Forbidden)?;
 		if state != "active" {
 			return Err(aidash_application::Error::Conflict(
@@ -180,16 +184,13 @@ pub(super) async fn require_target_node(
 	kind: &str,
 	id: Uuid,
 ) -> Result<()> {
-	use reinhardt::db::orm::execution::convert_values;
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait, JoinType, LockType, PostgresQueryBuilder, Query,
-		QueryStatementBuilder, TableRef,
-	};
+	use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+	use reinhardt::query::{Alias, Expr, ExprTrait, JoinType, Query, TableRef};
 	let node = aidash_domain::nodes::NodeAddress::parse(node)?;
-	let table = match kind {
-		"thread" => "threads",
-		"task" => "tasks",
-		"run" => "task_executions",
+	let (table, resource) = match kind {
+		"thread" => ("threads", LockResource::Threads),
+		"task" => ("tasks", LockResource::Tasks),
+		"run" => ("task_executions", LockResource::TaskExecutions),
 		_ => {
 			return Err(aidash_application::Error::Invalid(
 				"unsupported transaction target".into(),
@@ -201,6 +202,7 @@ pub(super) async fn require_target_node(
 		.expr(Expr::value(true))
 		.from_as(Alias::new(table), Alias::new("target"))
 		.and_where(Expr::col((Alias::new("target"), Alias::new("id"))).eq(Expr::value(id)));
+	let mut entries = Vec::new();
 	let owner = if kind == "task" {
 		query.join(
 			JoinType::InnerJoin,
@@ -208,22 +210,17 @@ pub(super) async fn require_target_node(
 			Expr::col((Alias::new("owner"), Alias::new("id")))
 				.eq(Expr::col((Alias::new("target"), Alias::new("thread_id")))),
 		);
+		entries.push((LockResource::Threads, LockKey::All, LockMode::Share));
 		"owner"
 	} else {
 		"target"
 	};
-	query
-		.and_where(
-			Expr::col((Alias::new(owner), Alias::new("node"))).eq(Expr::value(node.node.as_str())),
-		)
-		.lock(LockType::Share);
-	let (sql, values) = query.build(PostgresQueryBuilder);
-	if tx
-		.fetch_optional(&sql, convert_values(values))
-		.await
-		.map_err(crate::Error::from)?
-		.is_none()
-	{
+	entries.push((resource, LockKey::Uuid(id), LockMode::Share));
+	query.and_where(
+		Expr::col((Alias::new(owner), Alias::new("node"))).eq(Expr::value(node.node.as_str())),
+	);
+	let rows = lock_order::queries::query_all_multi(tx, entries, None, query, None).await?;
+	if rows.is_empty() {
 		return Err(aidash_application::Error::Forbidden);
 	}
 	Ok(())

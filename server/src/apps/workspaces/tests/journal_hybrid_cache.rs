@@ -268,7 +268,7 @@ async fn run_api_and_worker_hybrid_e2e(fixture: common::ApplicationFixture) {
 		assert!(
 			!run.phase().is_terminal(),
 			"conductor run ended unexpectedly: {:?}",
-			run.error
+			run.causes
 		);
 	}
 	let root_after = worker_federation

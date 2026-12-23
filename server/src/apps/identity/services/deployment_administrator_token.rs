@@ -10,7 +10,7 @@ use aidash_application::tenancy::TenancyScope;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, TimeDelta, Utc};
 use reinhardt::db::{backends::TransactionExecutor, orm::Model};
-use reinhardt::query::{Alias, Expr, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder};
+use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -94,27 +94,37 @@ pub(crate) async fn origin(f: &Federation, token: &str) -> Result<BrowserOrigin>
 	Ok(BrowserOrigin::host_token(identity_id, hash))
 }
 
-pub(crate) async fn current<E: TransactionExecutor + ?Sized>(
-	tx: &mut E,
+pub(crate) async fn current(
+	tx: &mut dyn TransactionExecutor,
 	hash: &[u8],
 	identity_id: Uuid,
 	revision: i64,
 	lock: bool,
 ) -> Result<()> {
-	let mut query = Query::select();
-	query.column(Alias::new("identity_id"))
+	use reinhardt::query::ExprTrait;
+	let query = Query::select()
+		.column(Alias::new("identity_id"))
 		.from(Alias::new("deployment_administrator_tokens"))
-		.and_where(Expr::cust("token_hash = $1 AND identity_id = $2 AND grant_revision = $3 AND expires_at > clock_timestamp()"));
-	if lock {
-		query.lock(LockType::Share);
-	}
-	let person: Option<Uuid> =
+		.and_where(Expr::col("token_hash").eq(Expr::value(hash.to_vec())))
+		.and_where(Expr::col("identity_id").eq(Expr::value(identity_id)))
+		.and_where(Expr::col("grant_revision").eq(Expr::value(revision)))
+		.and_where(Expr::cust("expires_at > clock_timestamp()"))
+		.to_owned();
+	let person: Option<Uuid> = if lock {
+		crate::database::lock_order::scalar_optional(
+			tx,
+			crate::database::lock_order::LockResource::DeploymentAdministratorTokens,
+			vec![crate::database::lock_order::LockKey::Uuid(identity_id)],
+			crate::database::lock_order::LockMode::Share,
+			None,
+			query,
+		)
+		.await?
+	} else {
 		crate::database::native::query_scalar(&query.to_string(PostgresQueryBuilder))
-			.bind(hash.to_vec())
-			.bind(identity_id)
-			.bind(revision)
 			.scalar_optional(tx)
-			.await?;
+			.await?
+	};
 	person.map(|_| ()).ok_or(Error::Unauthorized)
 }
 

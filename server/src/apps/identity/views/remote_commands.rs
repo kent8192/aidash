@@ -51,7 +51,14 @@ pub async fn delivery_prepare(
 	if let Err(error) = crate::http::validate(&input) {
 		return Ok(error.http_response());
 	}
-	crate::http::json(api::delivery_prepare(service.runtime.clone(), peer.0, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				api::delivery_prepare(outside, service.runtime.clone(), peer.0, input).await
+			},
+		))
+		.await,
+	)
 }
 
 // The path names its chunks so the chunk body limit applies (`request_body_limit`).
