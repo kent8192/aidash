@@ -2962,6 +2962,10 @@ async fn conductor_snapshot_has_only_its_operations_and_no_memory_provider() {
 	for &operation in aidash_domain::tool::conductor::TOOLS {
 		catalog.core(operation);
 	}
+	let asking = catalog.core("human_request");
+	let mut lost_call = catalog.entries[&asking].clone();
+	lost_call.version = aidash_domain::tool::conductor::LOST_CALL_HUMAN_REQUEST.into();
+	catalog.insert(lost_call);
 	let root = QualifiedRef {
 		registry_deployment: NODE.into(),
 		id: agent.id.clone(),

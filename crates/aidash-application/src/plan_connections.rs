@@ -1573,14 +1573,34 @@ impl Service {
 			let versions = boundary
 				.versions(self.store.as_ref(), &row.tenant, &row.secret_resource)
 				.await?;
-			let unresolved_claim = matches!(
-				snapshot.claim,
+			let unresolved_claim = match &snapshot.claim {
+				// The rotated pair is stored, so its grant is known and a later
+				// disconnect revokes it.
 				Some(
-					RefreshClaimState::Dispatched { .. }
-						| RefreshClaimState::Uncertain { .. }
-						| RefreshClaimState::Ending { .. }
-				)
-			);
+					RefreshClaimState::Dispatched {
+						intent_version: intent,
+						..
+					}
+					| RefreshClaimState::Uncertain {
+						intent_version: Some(intent),
+						..
+					},
+				) => {
+					!self
+						.replacement_stored(&mut boundary, &row, &versions, intent)
+						.await
+				}
+				Some(
+					RefreshClaimState::Uncertain {
+						intent_version: None,
+						..
+					}
+					| RefreshClaimState::Ending { .. },
+				) => true,
+				Some(RefreshClaimState::Idle { .. } | RefreshClaimState::Claimed { .. }) | None => {
+					false
+				}
+			};
 			if unresolved_claim
 				|| !row
 					.pinned_version
@@ -1941,6 +1961,35 @@ impl Service {
 			}
 		}
 		self.mark_uncertain(boundary, row).await
+	}
+
+	/// Whether the refresh that wrote `intent` also stored the pair it was
+	/// issued, along with the intent that proves it. An unreadable version
+	/// proves nothing.
+	async fn replacement_stored(
+		&self,
+		boundary: &mut TxBoundary<'_>,
+		row: &PlanConnection,
+		versions: &[String],
+		intent: &str,
+	) -> bool {
+		if !versions.iter().any(|version| version == intent) {
+			return false;
+		}
+		for version in versions {
+			if let Ok(value) = boundary
+				.read_secret(
+					self.reader.as_ref(),
+					&row.tenant,
+					&row.secret_resource,
+					version,
+				)
+				.await && matches!(StoredVersion::open(&value), Ok(StoredVersion::Tokens(Stored { rotation: Some(rotation), .. })) if rotation.intent_version == intent)
+			{
+				return true;
+			}
+		}
+		false
 	}
 
 	/// Stores the marker of a grant whose revocation is unconfirmed.

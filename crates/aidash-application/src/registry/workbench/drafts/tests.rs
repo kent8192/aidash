@@ -684,7 +684,7 @@ async fn incomplete_cursor_does_not_query_a_page(draft: Draft) {
 		.to_string(),
 		"draft cursor requires both timestamp and ID"
 	);
-	assert_eq!(repository.logs(), ["begin"]);
+	assert!(repository.logs().is_empty());
 }
 #[rstest]
 #[tokio::test]
