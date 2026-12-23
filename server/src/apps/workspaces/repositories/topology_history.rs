@@ -66,7 +66,7 @@ struct Mark {
 async fn readable(access: &mut Access, thread: Uuid) -> Result<bool> {
 	match access.allowed(thread, "thread.read").await {
 		Ok(allowed) => Ok(allowed),
-		Err(Error::Forbidden | Error::NotFound(_)) => Ok(false),
+		Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => Ok(false),
 		Err(error) => Err(error),
 	}
 }
@@ -81,6 +81,7 @@ fn initial(conducted: bool) -> CardTopology {
 				goal: None,
 				edits: vec![],
 				verdicts: vec![],
+				stopped: None,
 			},
 			cost_nanocredits: None,
 		}),
@@ -759,6 +760,7 @@ pub(crate) async fn history(
 			.as_str()
 			.or_else(|| event.data["prompt"].as_str())
 			.or_else(|| event.data["error"].as_str())
+			.or_else(|| event.data["causes"]["current_wait"]["detail"].as_str())
 			.or_else(|| event.data["delivery_error"].as_str())
 			.or_else(|| event.data["phase"].as_str())
 			.unwrap_or(&event.kind)
@@ -934,12 +936,13 @@ mod migration_tests {
 		let database = database.await;
 		let env = FixtureEnv::new(&database, "replay-mig-hist").await;
 
-		let mut tx = env.begin().await;
-		let (card_id, run) = env
-			.seed_conducted_card(&mut tx, "Migration Replay Card")
+		let (card_id, _run) = env
+			.with_tx(async |tx| {
+				let (card_id, run) = env.seed_conducted_card(tx, "Migration Replay Card").await;
+				seed_replay_history(&env, tx, card_id, run.id).await;
+				Ok((card_id, run))
+			})
 			.await;
-		seed_replay_history(&env, &mut tx, card_id, run.id).await;
-		tx.commit().await.unwrap();
 
 		let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
 		let res = history(
@@ -1000,10 +1003,13 @@ mod migration_tests {
 		let database = database.await;
 		let env = FixtureEnv::new(&database, "replay-mig-hide").await;
 
-		let mut tx = env.begin().await;
-		let (card_id, run) = env.seed_conducted_card(&mut tx, "Hidden Replay Card").await;
-		seed_replay_history(&env, &mut tx, card_id, run.id).await;
-		tx.commit().await.unwrap();
+		let (card_id, run) = env
+			.with_tx(async |tx| {
+				let (card_id, run) = env.seed_conducted_card(tx, "Hidden Replay Card").await;
+				seed_replay_history(&env, tx, card_id, run.id).await;
+				Ok((card_id, run))
+			})
+			.await;
 
 		env.hide_run_from(1, "bob", run.id).await;
 		let mut access = Access::begin(&env.store, &env.bob).await.unwrap();

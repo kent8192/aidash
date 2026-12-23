@@ -7,7 +7,12 @@
 //! owner and `uploaded` reservation state, inserts `drive_job_blobs`, and
 //! consumes both reservation rows atomically.
 use super::*;
+use crate::apps::execution::repositories::capability_objects::drive_staging::{
+	StagedBlob, StagingTarget,
+};
 use crate::authorization::identity::SubjectIdentity;
+use crate::database::leased_settlement::{self, DEFAULT_POLICY, SettlementError};
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking, queries};
 use aidash_application::ports::authorization::ExecutionGrantSession;
 use aidash_domain::identity::execution::ExecutionGrant;
 use chrono::{DateTime, Utc};
@@ -90,19 +95,23 @@ impl<'a> Staging<'a> {
 				.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
 			let signed_size =
 				i64::try_from(size).map_err(|_| Error::Invalid("OBJECT_LIMIT".into()))?;
-			self.store
-				.capabilities
-				.check_part_volume(signed_size)
-				.await?;
+			// Files that already exist in a Scratch Space may always move.
+			if !grandfather_existing {
+				self.store
+					.capabilities
+					.check_part_volume(signed_size)
+					.await?;
+			}
 			checked.push((digest.to_owned(), signed_size));
 		}
 		let job = owner.job;
 		let owner_token = owner.owner_token();
 		let store = self.store;
 		let scope = self.identity.tenancy()?;
-		store
-			.pool
-			.scoped_with(outside, &scope, async |tx| {
+		// The Tenant's quota row ranks below the job rows held here, so a refusal
+		// of it is tried again (ADR 0256).
+		leased_settlement::settle!("drive_staging_reserve", DEFAULT_POLICY, |_deadline| {
+			store.pool.scoped_with(outside, &scope, async |tx| {
 				check_run_fence(tx.as_mut(), job).await?;
 				lock_source(tx.as_mut(), job).await?;
 				let drive = Query::select()
@@ -111,47 +120,73 @@ impl<'a> Staging<'a> {
 					.and_where(db::col("tenant").eq(job.tenant.as_str()))
 					.and_where(db::col("id").eq(Expr::value(job.drive_id)))
 					.and_where(db::col("node").eq(job.plan.node.as_str()))
-					.lock(LockType::Share)
-					.lock_behavior(LockBehavior::Nowait)
 					.to_owned();
-				if db::rows::<Value>(tx.as_mut(), &drive).await?.is_empty() {
+				if lock_order::query_optional(
+					tx.as_mut(),
+					LockResource::Drives,
+					vec![LockKey::Uuid(job.drive_id)],
+					LockMode::Share,
+					Some(NonBlocking::Nowait),
+					drive,
+					None,
+				)
+				.await?
+				.is_none()
+				{
 					return Err(Error::Forbidden);
 				}
 				owner.require(tx.as_mut()).await?;
 				let now = ownership::now(tx.as_mut()).await?;
 				let lease_until = now + ownership::LEASE;
 				let mut reservations = Vec::with_capacity(checked.len());
-				for (digest, size) in checked {
+				for (digest, size) in checked.iter().cloned() {
 					let existing_row_query = db::select("drive_job_staging", &job.tenant)
 						.and_where(db::col("job_id").eq(Expr::value(job.id)))
 						.and_where(db::col("digest").eq(digest.as_str()))
-						.lock(LockType::Update)
-						.lock_behavior(LockBehavior::Nowait)
 						.to_owned();
-					if let Some(row) = db::rows::<StagingRow>(tx.as_mut(), &existing_row_query)
-						.await?
-						.pop()
-					{
-						if row.owner_token != owner_token || row.lease_until <= now {
-							return Err(Error::SweepBusy("Drive staging"));
+					let existing = queries::query_all_models::<StagingRow>(
+						tx.as_mut(),
+						LockResource::DriveJobStaging,
+						Vec::new(),
+						LockMode::Update,
+						Some(NonBlocking::Nowait),
+						existing_row_query,
+						Some("id"),
+					)
+					.await?
+					.pop();
+					if let Some(row) = existing {
+						if row.lease_until > now {
+							if row.owner_token != owner_token {
+								return Err(Error::SweepBusy("Drive staging"));
+							}
+							if row.size != size {
+								return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+							}
+							store
+								.capabilities
+								.verify_drive_staging_upload(tx, &job.tenant, row.id, &digest, size)
+								.await?;
+							reservations.push(Reservation {
+								id: row.id,
+								tenant: job.tenant.clone(),
+								job_id: job.id,
+								owner_token,
+								digest,
+								size,
+								grandfather_existing,
+							});
+							continue;
 						}
-						if row.size != size {
-							return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
-						}
-						store
-							.capabilities
-							.verify_drive_staging_upload(tx, &job.tenant, row.id, &digest, size)
-							.await?;
-						reservations.push(Reservation {
-							id: row.id,
-							tenant: job.tenant.clone(),
-							job_id: job.id,
-							owner_token,
-							digest,
-							size,
-							grandfather_existing,
-						});
-						continue;
+						// Replace an expired reservation under a new id. A late put or
+						// release of the old one then cannot touch this one.
+						db::delete(
+							tx.as_mut(),
+							"drive_job_staging",
+							&job.tenant,
+							db::col("id").eq(Expr::value(row.id)),
+						)
+						.await?;
 					}
 					let id = Uuid::new_v4();
 					store
@@ -160,6 +195,7 @@ impl<'a> Staging<'a> {
 							tx,
 							&job.tenant,
 							id,
+							job.id,
 							&digest,
 							size,
 							grandfather_existing,
@@ -205,7 +241,8 @@ impl<'a> Staging<'a> {
 				}
 				Ok(reservations)
 			})
-			.await
+		})
+		.map_err(SettlementError::into_error)
 	}
 
 	/// Re-check reservation and claim liveness in a short transaction before
@@ -215,7 +252,8 @@ impl<'a> Staging<'a> {
 		store: &Store,
 		job_key: &ownership::LeaseKey,
 		reservation: &Reservation,
-	) -> Result<Option<i64>> {
+	) -> Result<StagingTarget> {
+		let _turn = job_key.turn().await;
 		let scope = TenancyScope::tenant(&reservation.tenant)?;
 		store
 			.pool
@@ -237,10 +275,19 @@ impl<'a> Staging<'a> {
 					.and_where(db::col("size").eq(reservation.size))
 					.and_where(db::col("state").is_in(["reserved", "uploaded"]))
 					.and_where(db::col("lease_until").gt(ownership::clock()))
-					.lock(LockType::Share)
-					.lock_behavior(LockBehavior::Nowait)
 					.to_owned();
-				if db::rows::<Value>(tx.as_mut(), &row_query).await?.is_empty() {
+				if lock_order::query_optional(
+					tx.as_mut(),
+					LockResource::DriveJobStaging,
+					vec![LockKey::Uuid(reservation.id)],
+					LockMode::Share,
+					Some(NonBlocking::Nowait),
+					row_query,
+					None,
+				)
+				.await?
+				.is_none()
+				{
 					return Err(Error::Unavailable("Drive staging reservation lost".into()));
 				}
 				store
@@ -264,11 +311,13 @@ impl<'a> Staging<'a> {
 		store: &Store,
 		job_key: &ownership::LeaseKey,
 		reservation: &Reservation,
+		staged: StagedBlob,
 	) -> Result<()> {
+		let _turn = job_key.turn().await;
 		let scope = TenancyScope::tenant(&reservation.tenant)?;
-		store
-			.pool
-			.scoped_with(outside, &scope, async |tx| {
+		// See `reserve`: a refused quota row must not cost the stored bytes.
+		leased_settlement::settle!("drive_staging_catalogue", DEFAULT_POLICY, |_deadline| {
+			store.pool.scoped_with(outside, &scope, async |tx| {
 				check_run_fence_fields(
 					tx.as_mut(),
 					&job_key.tenant,
@@ -288,10 +337,17 @@ impl<'a> Staging<'a> {
 					.and_where(db::col("size").eq(reservation.size))
 					.and_where(db::col("state").is_in(["reserved", "uploaded"]))
 					.and_where(db::col("lease_until").gt(ownership::clock()))
-					.lock(LockType::Update)
-					.lock_behavior(LockBehavior::Nowait)
 					.to_owned();
-				let Some(row) = db::rows::<StagingRow>(tx.as_mut(), &row_query).await?.pop() else {
+				let Some(row) = queries::query_optional_model::<StagingRow>(
+					tx.as_mut(),
+					LockResource::DriveJobStaging,
+					vec![LockKey::Uuid(reservation.id)],
+					LockMode::Update,
+					Some(NonBlocking::Nowait),
+					row_query,
+				)
+				.await?
+				else {
 					return Err(Error::Unavailable("Drive staging reservation lost".into()));
 				};
 				store
@@ -303,6 +359,7 @@ impl<'a> Staging<'a> {
 						&reservation.digest,
 						reservation.size,
 						reservation.grandfather_existing,
+						staged,
 					)
 					.await?;
 				if row.state == "reserved" {
@@ -326,7 +383,8 @@ impl<'a> Staging<'a> {
 				}
 				Ok(())
 			})
-			.await
+		})
+		.map_err(SettlementError::into_error)
 	}
 
 	/// Rebind worker authority in a short transaction, verify the live claim
@@ -342,12 +400,6 @@ impl<'a> Staging<'a> {
 		if digests.is_empty() && reservations.is_empty() {
 			return Ok(());
 		}
-		let _slot = self
-			.store
-			.scratch_upload_slots
-			.acquire()
-			.await
-			.map_err(|error| Error::Internal(error.to_string()))?;
 		let metadata = self.run.metadata();
 		crate::apps::identity::services::execution::with_run_access(
 			outside,

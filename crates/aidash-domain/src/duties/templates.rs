@@ -117,7 +117,9 @@ impl Slot {
 			TriggerKind::Webhook => Some(Self::Webhook),
 			TriggerKind::DutyCompleted { .. } => Some(Self::DutyCompleted),
 			TriggerKind::NodeEvent { .. } => Some(Self::NodeEvent),
-			TriggerKind::Watcher | TriggerKind::Topic { .. } => None,
+			TriggerKind::Watcher | TriggerKind::Topic { .. } | TriggerKind::DataChange { .. } => {
+				None
+			}
 		}
 	}
 }

@@ -8,6 +8,7 @@ pub(crate) use crate::apps::knowledge::repositories::access::Lease;
 pub(crate) use crate::apps::knowledge::repositories::storage::{history, index, schedule_point};
 
 pub async fn configure(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	actor: &Actor,
 	thread: Uuid,
@@ -15,6 +16,7 @@ pub async fn configure(
 ) -> Result<Index> {
 	aidash_application::semantic::mutations::configure(
 		&crate::bootstrap::semantic_configuration_repository(store, actor, thread),
+		outside,
 		thread,
 		input.expected_revision,
 		input.spec.into(),
@@ -24,64 +26,82 @@ pub async fn configure(
 	.map(Into::into)
 	.map_err(Into::into)
 }
-pub async fn get_index(store: &Store, actor: &Actor, thread: Uuid) -> Result<Index> {
-	let mut lease = Lease::begin(store, actor, thread).await?;
-	let result = aidash_application::semantic::mutations::get_index(
-		&mut crate::bootstrap::semantic_entries_scope(&mut lease),
-		thread,
-	)
+pub async fn get_index(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	actor: &Actor,
+	thread: Uuid,
+) -> Result<Index> {
+	Lease::scoped(outside, store, actor, thread, async |lease| {
+		aidash_application::semantic::mutations::get_index(
+			&mut crate::bootstrap::semantic_entries_scope(lease),
+			thread,
+		)
+		.await
+		.map(Into::into)
+		.map_err(crate::Error::from)
+	})
 	.await
-	.map(Into::into)
-	.map_err(Into::into);
-	lease.finish(result).await
 }
-pub async fn put(store: &Store, actor: &Actor, thread: Uuid, input: PutEntry) -> Result<Entry> {
+pub async fn put(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	actor: &Actor,
+	thread: Uuid,
+	input: PutEntry,
+) -> Result<Entry> {
 	input.validate()?;
-	let mut lease = Lease::begin(store, actor, thread).await?;
-	let result = async {
+	Lease::scoped(outside, store, actor, thread, async |lease| {
 		let input = input.into();
 		aidash_application::semantic::mutations::validate_public_put(&input)?;
 		aidash_application::semantic::mutations::put(
-			&mut crate::bootstrap::semantic_entries_scope(&mut lease),
+			&mut crate::bootstrap::semantic_entries_scope(lease),
 			thread,
 			input,
 		)
 		.await
 		.map(Into::into)
-		.map_err(Into::into)
-	}
-	.await;
-	lease.finish(result).await
+		.map_err(crate::Error::from)
+	})
+	.await
 }
 
-pub async fn entries(store: &Store, actor: &Actor, thread: Uuid) -> Result<Vec<Entry>> {
-	entries_counted(store, actor, thread)
+pub async fn entries(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	actor: &Actor,
+	thread: Uuid,
+) -> Result<Vec<Entry>> {
+	entries_counted(outside, store, actor, thread)
 		.await
 		.map(|list| list.entries)
 }
 /// The entries a reader may see, and those a silent Node left out (#770).
 pub async fn entries_counted(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	actor: &Actor,
 	thread: Uuid,
 ) -> Result<crate::apps::knowledge::serializers::contracts::EntryList> {
-	let mut lease = Lease::begin(store, actor, thread).await?;
-	lease.lists();
-	let result = aidash_application::semantic::mutations::entries(
-		&mut crate::bootstrap::semantic_entries_scope(&mut lease),
-		thread,
-	)
+	Lease::scoped(outside, store, actor, thread, async |lease| {
+		lease.lists();
+		aidash_application::semantic::mutations::entries(
+			&mut crate::bootstrap::semantic_entries_scope(lease),
+			thread,
+		)
+		.await
+		.map(
+			|(rows, unconfirmed)| crate::apps::knowledge::serializers::contracts::EntryList {
+				entries: rows.into_iter().map(Into::into).collect(),
+				unconfirmed,
+			},
+		)
+		.map_err(crate::Error::from)
+	})
 	.await
-	.map(
-		|(rows, unconfirmed)| crate::apps::knowledge::serializers::contracts::EntryList {
-			entries: rows.into_iter().map(Into::into).collect(),
-			unconfirmed,
-		},
-	)
-	.map_err(Into::into);
-	lease.finish(result).await
 }
 pub async fn change(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	actor: &Actor,
 	thread: Uuid,
@@ -90,18 +110,19 @@ pub async fn change(
 	delete: bool,
 ) -> Result<Entry> {
 	aidash_domain::semantic::mutations::validate_revision(revision, "invalid source revision")?;
-	let mut lease = Lease::begin(store, actor, thread).await?;
-	let result = aidash_application::semantic::mutations::change(
-		&mut crate::bootstrap::semantic_entries_scope(&mut lease),
-		thread,
-		id,
-		revision,
-		delete,
-	)
+	Lease::scoped(outside, store, actor, thread, async |lease| {
+		aidash_application::semantic::mutations::change(
+			&mut crate::bootstrap::semantic_entries_scope(lease),
+			thread,
+			id,
+			revision,
+			delete,
+		)
+		.await
+		.map(Into::into)
+		.map_err(crate::Error::from)
+	})
 	.await
-	.map(Into::into)
-	.map_err(Into::into);
-	lease.finish(result).await
 }
 struct NativeRetrievalPhases<'a> {
 	store: &'a Store,
@@ -109,13 +130,14 @@ struct NativeRetrievalPhases<'a> {
 	saved: &'a crate::apps::knowledge::services::native_memory::SavedLease,
 }
 
-struct NativeRetrievalPhase<'a> {
-	store: &'a Store,
-	saved: &'a crate::apps::knowledge::services::native_memory::SavedLease,
-	lease: Lease<'static>,
+struct NativeRetrievalPhase<'l, 's, 'a> {
+	store: &'s Store,
+	lease: &'l mut Lease<'a>,
 }
 
-impl aidash_application::ports::authorization::visibility::RowOutcome for NativeRetrievalPhase<'_> {
+impl aidash_application::ports::authorization::visibility::RowOutcome
+	for NativeRetrievalPhase<'_, '_, '_>
+{
 	fn begin_row(&mut self) {
 		self.lease.begin_row();
 	}
@@ -129,10 +151,10 @@ impl aidash_application::ports::authorization::visibility::RowOutcome for Native
 
 #[async_trait::async_trait]
 impl aidash_application::ports::semantic::retrieval::SemanticRetrievalSession
-	for NativeRetrievalPhase<'_>
+	for NativeRetrievalPhase<'_, '_, '_>
 {
 	async fn thread(&mut self, thread: Uuid, action: &str) -> aidash_application::Result<()> {
-		crate::bootstrap::semantic_retrieval_scope(self.store, &mut self.lease)
+		crate::bootstrap::semantic_retrieval_scope(self.store, self.lease)
 			.thread(thread, action)
 			.await
 	}
@@ -140,7 +162,7 @@ impl aidash_application::ports::semantic::retrieval::SemanticRetrievalSession
 		&mut self,
 		thread: Uuid,
 	) -> aidash_application::Result<aidash_domain::semantic::mutations::Index> {
-		crate::bootstrap::semantic_retrieval_scope(self.store, &mut self.lease)
+		crate::bootstrap::semantic_retrieval_scope(self.store, self.lease)
 			.index(thread)
 			.await
 	}
@@ -148,7 +170,7 @@ impl aidash_application::ports::semantic::retrieval::SemanticRetrievalSession
 		&mut self,
 		thread: Uuid,
 	) -> aidash_application::Result<Option<aidash_domain::semantic::mutations::Index>> {
-		crate::bootstrap::semantic_retrieval_scope(self.store, &mut self.lease)
+		crate::bootstrap::semantic_retrieval_scope(self.store, self.lease)
 			.configured(thread)
 			.await
 	}
@@ -156,7 +178,7 @@ impl aidash_application::ports::semantic::retrieval::SemanticRetrievalSession
 		&mut self,
 		thread: Uuid,
 	) -> aidash_application::Result<Vec<aidash_domain::semantic::mutations::Entry>> {
-		crate::bootstrap::semantic_retrieval_scope(self.store, &mut self.lease)
+		crate::bootstrap::semantic_retrieval_scope(self.store, self.lease)
 			.candidates(thread)
 			.await
 	}
@@ -165,7 +187,7 @@ impl aidash_application::ports::semantic::retrieval::SemanticRetrievalSession
 		entry: &aidash_domain::semantic::mutations::Entry,
 		action: &str,
 	) -> aidash_application::Result<bool> {
-		crate::bootstrap::semantic_retrieval_scope(self.store, &mut self.lease)
+		crate::bootstrap::semantic_retrieval_scope(self.store, self.lease)
 			.permits(entry, action)
 			.await
 	}
@@ -174,7 +196,7 @@ impl aidash_application::ports::semantic::retrieval::SemanticRetrievalSession
 		thread: Uuid,
 		source: &aidash_domain::semantic::Source,
 	) -> aidash_application::Result<Option<String>> {
-		crate::bootstrap::semantic_retrieval_scope(self.store, &mut self.lease)
+		crate::bootstrap::semantic_retrieval_scope(self.store, self.lease)
 			.source(thread, source)
 			.await
 	}
@@ -183,7 +205,7 @@ impl aidash_application::ports::semantic::retrieval::SemanticRetrievalSession
 		thread: Uuid,
 		source: &aidash_domain::semantic::Source,
 	) -> aidash_application::Result<Option<serde_json::Value>> {
-		crate::bootstrap::semantic_retrieval_scope(self.store, &mut self.lease)
+		crate::bootstrap::semantic_retrieval_scope(self.store, self.lease)
 			.image_pointer(thread, source)
 			.await
 	}
@@ -191,7 +213,7 @@ impl aidash_application::ports::semantic::retrieval::SemanticRetrievalSession
 		&mut self,
 		query: &aidash_domain::semantic::retrieval::AttachmentImageQuery,
 	) -> aidash_application::Result<bool> {
-		crate::bootstrap::semantic_retrieval_scope(self.store, &mut self.lease)
+		crate::bootstrap::semantic_retrieval_scope(self.store, self.lease)
 			.attachment_seen(query)
 			.await
 	}
@@ -201,7 +223,7 @@ impl aidash_application::ports::semantic::retrieval::SemanticRetrievalSession
 		query: &aidash_domain::semantic::retrieval::AttachmentImageQuery,
 		max_bytes: usize,
 	) -> aidash_application::Result<aidash_application::ports::semantic::IndexImage> {
-		crate::bootstrap::semantic_retrieval_scope(self.store, &mut self.lease)
+		crate::bootstrap::semantic_retrieval_scope(self.store, self.lease)
 			.query_attachment(thread, query, max_bytes)
 			.await
 	}
@@ -214,12 +236,12 @@ impl aidash_application::ports::semantic::retrieval::SemanticRetrievalSession
 	) -> aidash_application::Result<
 		Box<dyn aidash_application::ports::semantic::embedding::PendingEmbedding>,
 	> {
-		crate::bootstrap::semantic_retrieval_scope(self.store, &mut self.lease)
+		crate::bootstrap::semantic_retrieval_scope(self.store, self.lease)
 			.prepare_embed_image(thread, config, image, run)
 			.await
 	}
 	async fn digest(&mut self, point: Uuid) -> aidash_application::Result<String> {
-		crate::bootstrap::semantic_retrieval_scope(self.store, &mut self.lease)
+		crate::bootstrap::semantic_retrieval_scope(self.store, self.lease)
 			.digest(point)
 			.await
 	}
@@ -232,53 +254,42 @@ impl aidash_application::ports::semantic::retrieval::SemanticRetrievalSession
 	) -> aidash_application::Result<
 		Box<dyn aidash_application::ports::semantic::embedding::PendingEmbedding>,
 	> {
-		crate::bootstrap::semantic_retrieval_scope(self.store, &mut self.lease)
+		crate::bootstrap::semantic_retrieval_scope(self.store, self.lease)
 			.prepare_embed(thread, config, text, run)
 			.await
 	}
 }
 
-#[async_trait::async_trait]
-impl aidash_application::ports::semantic::retrieval::SemanticRetrievalPhase
-	for NativeRetrievalPhase<'_>
-{
-	async fn commit(mut self: Box<Self>) -> aidash_application::Result<()> {
-		self.saved.drain(&mut self.lease);
-		self.lease.finish(Ok(())).await.map_err(Into::into)
-	}
-	async fn rollback(
-		mut self: Box<Self>,
-		error: aidash_application::Error,
-	) -> aidash_application::Error {
-		self.saved.drain(&mut self.lease);
-		match self
-			.lease
-			.finish::<()>(Err(crate::Error::from(error)))
-			.await
-		{
-			Ok(()) => unreachable!("rollback passed Err"),
-			Err(error) => error.into(),
-		}
-	}
-}
-
-#[async_trait::async_trait]
 impl aidash_application::ports::semantic::retrieval::SemanticRetrievalPhases
 	for NativeRetrievalPhases<'_>
 {
-	async fn open(
-		&mut self,
-		outside: &mut aidash_application::OutsideTx,
-	) -> aidash_application::Result<
-		Box<dyn aidash_application::ports::semantic::retrieval::SemanticRetrievalPhase + '_>,
-	> {
-		outside.assert_current_task("NativeRetrievalPhases::open");
-		let lease = self.saved.open(self.store, self.thread).await?;
-		Ok(Box::new(NativeRetrievalPhase {
-			store: self.store,
-			saved: self.saved,
-			lease,
-		}))
+	fn with_phase<'o>(
+		&'o mut self,
+		outside: &'o mut aidash_application::OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn aidash_application::ports::semantic::retrieval::SemanticRetrievalSession,
+					aidash_application::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, aidash_application::Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, aidash_application::Result<()>> {
+		let store = self.store;
+		let thread = self.thread;
+		let saved = self.saved;
+		Box::pin(async move {
+			outside.assert_current_task("NativeRetrievalPhases::with_phase");
+			saved
+				.scoped_boxed(outside, store, thread, move |lease, within| {
+					Box::pin(async move {
+						let mut phase = NativeRetrievalPhase { store, lease };
+						work(&mut phase, within).await.map_err(crate::Error::from)
+					})
+				})
+				.await
+				.map_err(Into::into)
+		})
 	}
 }
 
@@ -293,14 +304,14 @@ pub async fn search(
 		.operation(&actor.tenancy()?, || async {
 			crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 				async |outside| {
-					let mut lease = Lease::begin(store, actor, thread).await?;
-					lease.durable();
-					lease.lists();
-					let saved =
-						crate::apps::knowledge::services::native_memory::SavedLease::from_lease(
+					let saved = Lease::scoped(outside, store, actor, thread, async |lease| {
+						lease.durable();
+						lease.lists();
+						crate::apps::knowledge::services::native_memory::SavedLease::from_scoped(
 							lease,
 						)
-						.await?;
+					})
+					.await?;
 					search_in(store, outside, &saved, thread, input, None, None).await
 				},
 			))
@@ -337,16 +348,22 @@ pub(crate) async fn search_in(
 
 pub(crate) use aidash_domain::semantic::indexing::content_digest;
 
-pub async fn history_list(store: &Store, actor: &Actor, thread: Uuid) -> Result<Vec<History>> {
-	let mut lease = Lease::begin(store, actor, thread).await?;
-	let result = aidash_application::semantic::mutations::history(
-		&mut crate::bootstrap::semantic_entries_scope(&mut lease),
-		thread,
-	)
+pub async fn history_list(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	actor: &Actor,
+	thread: Uuid,
+) -> Result<Vec<History>> {
+	Lease::scoped(outside, store, actor, thread, async |lease| {
+		aidash_application::semantic::mutations::history(
+			&mut crate::bootstrap::semantic_entries_scope(lease),
+			thread,
+		)
+		.await
+		.map(|rows| rows.into_iter().map(Into::into).collect())
+		.map_err(crate::Error::from)
+	})
 	.await
-	.map(|rows| rows.into_iter().map(Into::into).collect())
-	.map_err(Into::into);
-	lease.finish(result).await
 }
 
 pub(crate) async fn context_in(
@@ -455,19 +472,17 @@ impl OwnedInput {
 	}
 }
 
+use crate::authorization::access::PinnedAuthority;
 use aidash_application::{
-	generation::embedding::{self as generation, Approved, Origin},
-	ports::{
-		generation::embedding::GenerationEmbeddingRepository,
-		semantic::embedding::EmbeddingAllowance,
-	},
+	generation::embedding::{self as generation, Origin},
+	ports::semantic::embedding::EmbeddingAllowance,
 };
 
-/// The generated ancestors that pay for a call, approved under the caller's
-/// lease. Reserving opens a transaction, so it waits until that lease closes.
+/// The authority whose generated ancestors pay for a call. The caller's lease
+/// closes before the reservation opens, and a request may stop or expire in
+/// between, so the reservation decides again instead of keeping an approval.
 struct Allowance {
-	approved: Approved,
-	repository: std::sync::Arc<dyn GenerationEmbeddingRepository>,
+	authority: PinnedAuthority,
 	thread: Uuid,
 	origin: Origin,
 }
@@ -475,19 +490,24 @@ struct Allowance {
 impl Allowance {
 	async fn reserve(
 		self,
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+		config: &EmbeddingConfig,
 		input: aidash_domain::semantic::EmbeddingInput<'_>,
 	) -> aidash_application::Result<Option<Box<dyn EmbeddingAllowance>>> {
-		let Self {
-			approved,
-			repository,
-			thread,
-			origin,
-		} = self;
-		Ok(
-			generation::reserve_approved(vec![approved], repository, thread, input, origin)
-				.await?
-				.map(|receipt| Box::new(receipt) as Box<dyn EmbeddingAllowance>),
+		Ok(crate::generation::embedding::reserve_many(
+			outside,
+			&[&self.authority],
+			store,
+			self.authority.tenancy()?,
+			self.thread,
+			config,
+			input,
+			self.origin,
+			false,
 		)
+		.await?
+		.map(|receipt| Box::new(receipt) as Box<dyn EmbeddingAllowance>))
 	}
 }
 
@@ -509,6 +529,7 @@ impl aidash_application::ports::semantic::embedding::PendingEmbedding for Embedd
 		self: Box<Self>,
 		outside: &mut aidash_application::OutsideTx,
 	) -> aidash_application::Result<Vec<f32>> {
+		crate::database::held::check_released("embedding");
 		let Self {
 			store,
 			mut transport,
@@ -519,15 +540,14 @@ impl aidash_application::ports::semantic::embedding::PendingEmbedding for Embedd
 		} = *self;
 		let input = input.input();
 		crate::apps::knowledge::repositories::paid::run_reserved_index(
+			outside,
 			&store,
 			replacement,
-			async {
-				match allowance {
-					Some(allowance) => allowance.reserve(input).await,
-					None => Ok(None),
-				}
+			async |outside| match allowance {
+				Some(allowance) => allowance.reserve(outside, &store, &config, input).await,
+				None => Ok(None),
 			},
-			|dispatch, reservation| async move {
+			async |outside, dispatch, reservation| {
 				transport.embedding.dispatch = dispatch;
 				aidash_application::semantic::embedding::call_input(
 					outside,
@@ -615,21 +635,21 @@ pub(crate) async fn prepare_embedding_input(
 	};
 	input.validate(config)?;
 	let allowance = if let Some(access) = lease.access() {
-		let tenancy = access.tenancy()?;
-		generation::authorize(
+		let approved = generation::authorize(
 			&mut crate::bootstrap::generation_embedding_authority_scope(access),
 			store.deployment.as_str(),
 			config,
 		)
-		.await?
-		.map(|approved| Allowance {
-			approved,
-			repository: std::sync::Arc::new(crate::bootstrap::generation_embedding_repository(
-				store, tenancy,
-			)),
-			thread,
-			origin,
-		})
+		.await?;
+		// Pinned after the check, so the provider is one of its approved entries.
+		match approved {
+			Some(_) => Some(Allowance {
+				authority: access.pinned(&store.pool)?,
+				thread,
+				origin,
+			}),
+			None => None,
+		}
 	} else {
 		None
 	};

@@ -3,6 +3,7 @@
 //! I/O. Final publication checks both the observed write revisions and all
 //! Run reads under the exact job claim owner.
 use super::*;
+use crate::database::lock_order::{LockMode, LockResource, NonBlocking, queries};
 use aidash_domain::{
 	drive::{BaseVersion, NewFile},
 	merge::{self, ContentLoader, Resolution},
@@ -129,33 +130,12 @@ pub(super) async fn save_keys(
 	Ok(())
 }
 
-async fn release_staging_row_in(
-	store: &Store,
-	tx: &mut crate::database::native::Transaction,
-	row: &StagingRow,
-) -> Result<bool> {
-	if !store
-		.capabilities
-		.release_drive_staging_upload(tx, &row.tenant, row.id, &row.digest)
-		.await?
-	{
-		return Ok(false);
-	}
-	db::delete(
-		tx.as_mut(),
-		"drive_job_staging",
-		&row.tenant,
-		db::col("id").eq(Expr::value(row.id)),
-	)
-	.await?;
-	Ok(true)
-}
-
 /// Recover staging reservations left by an earlier crashed or interrupted
 /// claim owner. Live foreign reservations block takeover without burning
 /// backoff; expired `'uploaded'` reservations with a matching catalogue blob
-/// transfer cleanly to the new owner; expired `'reserved'` or unneeded rows
-/// are reclaimed together with any unreferenced blob bytes.
+/// transfer cleanly to the new owner. Every other expired row stays for
+/// `Staging::reserve` to replace or for the reaper: nothing here waits for the
+/// blob store while the job is locked.
 pub(super) async fn recover_staging(
 	outside: &mut OutsideTx,
 	staging: &Staging<'_>,
@@ -182,10 +162,17 @@ pub(super) async fn recover_staging(
 			let query = db::select("drive_job_staging", &job.tenant)
 				.and_where(db::col("job_id").eq(Expr::value(job.id)))
 				.order_by("id", Order::Asc)
-				.lock(LockType::Update)
-				.lock_behavior(LockBehavior::Nowait)
 				.to_owned();
-			let rows = db::rows::<StagingRow>(tx.as_mut(), &query).await?;
+			let rows = queries::query_all_models::<StagingRow>(
+				tx.as_mut(),
+				LockResource::DriveJobStaging,
+				Vec::new(),
+				LockMode::Update,
+				Some(NonBlocking::Nowait),
+				query,
+				Some("id"),
+			)
+			.await?;
 			if rows.is_empty() {
 				return Ok(());
 			}
@@ -211,6 +198,7 @@ pub(super) async fn recover_staging(
 							tx,
 							&row.tenant,
 							row.id,
+							job.id,
 							&row.digest,
 							row.size,
 							next_lease,
@@ -224,8 +212,6 @@ pub(super) async fn recover_staging(
 						.and_where(db::col("id").eq(Expr::value(row.id)))
 						.build(PostgresQueryBuilder);
 					tx.execute(&sql, convert_values(values)).await?;
-				} else if !release_staging_row_in(store, tx, &row).await? {
-					return Err(Error::SweepBusy("Drive blob"));
 				}
 			}
 			Ok(())
@@ -233,108 +219,108 @@ pub(super) async fn recover_staging(
 		.await
 }
 
-/// Release staging rows owned by `current_owner` (and, when `only_owner` is
-/// `false`, any already-expired rows for the same job) inside the caller's
-/// claim-locked settlement or finalization transaction. Rows whose digest lock
-/// is temporarily contended are expired immediately for the reaper.
-pub(super) async fn release_job_staging_in(
+/// Expire the staging rows of `current_owner` inside the caller's claim-locked
+/// settlement or finalization transaction. An immediate retry then never waits
+/// on its own lease, and the result commits whatever the blob store does: the
+/// sweeps release the rows and delete unreferenced bytes afterwards.
+pub(super) async fn expire_job_staging_in(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
 	tenant: &str,
 	job_id: Uuid,
 	current_owner: Uuid,
-	only_owner: bool,
 ) -> Result<()> {
-	let query = db::select("drive_job_staging", tenant)
+	let query = Query::select()
+		.column("id")
+		.from("drive_job_staging")
+		.and_where(db::col("tenant").eq(tenant))
 		.and_where(db::col("job_id").eq(Expr::value(job_id)))
+		.and_where(db::col("owner_token").eq(Expr::value(current_owner)))
 		.order_by("id", Order::Asc)
-		.lock(LockType::Update)
-		.lock_behavior(LockBehavior::SkipLocked)
 		.to_owned();
-	let rows = db::rows::<StagingRow>(tx.as_mut(), &query).await?;
-	if rows.is_empty() {
+	let ids = queries::locked_ids(
+		tx.as_mut(),
+		LockResource::DriveJobStaging,
+		Vec::new(),
+		LockMode::Update,
+		Some(NonBlocking::SkipLocked),
+		query,
+		"id",
+	)
+	.await?;
+	if ids.is_empty() {
 		return Ok(());
 	}
-	let now = ownership::now(tx.as_mut()).await?;
-	for row in rows {
-		let mine = row.owner_token == current_owner;
-		let eligible = if only_owner {
-			mine
-		} else {
-			mine || row.lease_until <= now
-		};
-		if !eligible {
-			continue;
-		}
-		if !release_staging_row_in(store, tx, &row).await? {
-			db::update(
-				tx.as_mut(),
-				"drive_job_staging",
-				tenant,
-				row.id,
-				[("lease_until", ownership::clock())],
-			)
-			.await?;
-			store
-				.capabilities
-				.expire_drive_staging_upload(tx, tenant, row.id)
-				.await?;
-		}
-	}
-	Ok(())
+	let (sql, values) = Query::update()
+		.table("drive_job_staging")
+		.value_expr("lease_until", ownership::clock())
+		.and_where(db::col("tenant").eq(tenant))
+		.and_where(db::col("id").is_in(ids.iter().copied().map(Expr::value)))
+		.build(PostgresQueryBuilder);
+	tx.execute(&sql, convert_values(values)).await?;
+	store
+		.capabilities
+		.expire_drive_staging_uploads(tx, tenant, &ids)
+		.await
 }
 
-/// Sweep expired `drive_job_staging` rows across Tenants so crashed workers
-/// never pin unreferenced blobs or quota indefinitely. Active leases are never
-/// selected or disturbed.
+/// Remove expired `drive_job_staging` rows across Tenants so crashed workers
+/// never pin unreferenced blobs or quota indefinitely. The paired upload row
+/// has expired as well, and the transfer sweep releases it with any bytes that
+/// were never catalogued.
+///
+/// An uploaded row of a pending job is left alone: the next claim reuses it,
+/// even when its source file has changed or gone since. Locked rows are passed
+/// over, so nothing at the head of the queue can hold up the rows behind it.
 pub(super) async fn reap_expired_staging(outside: &mut OutsideTx, store: &Store) -> Result<usize> {
-	#[derive(Deserialize)]
-	struct Candidate {
-		tenant: String,
-		id: Uuid,
-	}
 	const BATCH: u64 = 32;
+	let staging = |column: &str| Expr::col((Alias::new("drive_job_staging"), Alias::new(column)));
+	let job = |column: &str| Expr::col((Alias::new("drive_jobs"), Alias::new(column)));
+	let resumable = Query::select()
+		.expr(Expr::value(1_i32))
+		.from(Alias::new("drive_jobs"))
+		.and_where(job("tenant").equals((Alias::new("drive_job_staging"), Alias::new("tenant"))))
+		.and_where(job("id").equals((Alias::new("drive_job_staging"), Alias::new("job_id"))))
+		.and_where(job("state").eq("pending"))
+		.to_owned();
 	let query = Query::select()
-		.columns(["tenant", "id"].map(Alias::new))
+		.column(Alias::new("id"))
 		.from(Alias::new("drive_job_staging"))
 		.and_where(db::col("lease_until").lte(ownership::clock()))
+		.and_where(
+			staging("state")
+				.ne("uploaded")
+				.or(Expr::not_exists(resumable)),
+		)
 		.order_by(Alias::new("lease_until"), Order::Asc)
 		.order_by(Alias::new("id"), Order::Asc)
 		.limit(BATCH)
 		.to_owned();
-	let candidates = store
+	store
 		.pool
 		.atomic_with(outside, &MAINTENANCE, async |tx| {
-			db::rows::<Candidate>(tx, &query).await
-		})
-		.await?;
-	let mut reclaimed = 0;
-	for candidate in candidates {
-		let scope = TenancyScope::tenant(&candidate.tenant)?;
-		let removed = store
-			.pool
-			.scoped_with(outside, &scope, async |tx| {
-				let locked = db::select("drive_job_staging", &candidate.tenant)
-					.and_where(db::col("id").eq(Expr::value(candidate.id)))
-					.and_where(db::col("lease_until").lte(ownership::clock()))
-					.lock(LockType::Update)
-					.lock_behavior(LockBehavior::SkipLocked)
-					.to_owned();
-				let Some(row) = db::rows::<StagingRow>(tx.as_mut(), &locked).await?.pop() else {
-					return Ok(false);
-				};
-				release_staging_row_in(store, tx, &row).await
-			})
-			.await;
-		match removed {
-			Ok(true) => reclaimed += 1,
-			Ok(false) => {}
-			Err(error) => {
-				tracing::warn!(staging = %candidate.id, %error, "expired Drive staging cleanup pending");
+			let tx: &mut dyn TransactionExecutor = tx;
+			let ids = queries::locked_ids(
+				tx,
+				LockResource::DriveJobStaging,
+				Vec::new(),
+				LockMode::Update,
+				Some(NonBlocking::SkipLocked),
+				query,
+				"id",
+			)
+			.await?;
+			if ids.is_empty() {
+				return Ok(0);
 			}
-		}
-	}
-	Ok(reclaimed)
+			let (sql, values) = Query::delete()
+				.from_table(Alias::new("drive_job_staging"))
+				.and_where(db::col("id").is_in(ids.iter().copied().map(Expr::value)))
+				.build(PostgresQueryBuilder);
+			tx.execute(&sql, convert_values(values)).await?;
+			Ok(ids.len())
+		})
+		.await
 }
 
 struct Candidate {
@@ -386,7 +372,9 @@ pub(super) async fn prepare(
 			let (drive, grant) =
 				db::drive(access, &NodeName::parse(&job.plan.node)?, false).await?;
 			if drive.id != job.drive_id || grant.person != job.author || !grant.may_request_work {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::DriveAccessDenied,
+				));
 			}
 			let states =
 				db::path_states(access.tx.as_mut(), &drive, &grant.tenant, &changes_for_scan)
@@ -410,7 +398,9 @@ pub(super) async fn prepare(
 			let mut observed_keys = Vec::new();
 			for path in conflicts {
 				if !grant.authority().writes(&path) {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::DriveAccessDenied,
+					));
 				}
 				let ancestor = match base_for_scan.for_path(&path) {
 					Some(BaseVersion::Version(v)) if v > 0 && v <= drive.head => {
@@ -567,6 +557,7 @@ pub(super) async fn prepare(
 				continue;
 			}
 			Resolution::Merged(bytes) => {
+				let _slot = owner.transfer_slot(outside, store).await?;
 				let size = bytes.len() as u64;
 				let merged_digest =
 					crate::apps::execution::repositories::capability_objects::digest(&bytes);

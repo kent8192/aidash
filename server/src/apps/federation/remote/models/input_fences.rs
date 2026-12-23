@@ -9,7 +9,9 @@ use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::db::orm::query::FieldAssignment;
 use reinhardt::db::orm::{AtomicTransaction, Model};
-use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
+use reinhardt::query::{
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+};
 use uuid::Uuid;
 
 pub(crate) enum TerminalInputs<'a> {
@@ -18,14 +20,21 @@ pub(crate) enum TerminalInputs<'a> {
 }
 
 async fn locked_task(tx: &mut AtomicTransaction, id: Uuid) -> Result<Task> {
-	Task::objects()
-		.filter(Task::field_id().eq(id))
-		.select_for_update()
-		.all_with_executor(tx)
-		.await
-		.map_err(FrameworkError::from)?
-		.pop()
-		.ok_or_else(|| Error::NotFound("task".into()))
+	let query = Query::select()
+		.expr(Expr::asterisk())
+		.from(Alias::new(Task::table_name()))
+		.and_where(Expr::col("id").eq(Expr::value(id)))
+		.to_owned();
+	crate::database::lock_order::queries::query_optional_model(
+		tx,
+		crate::database::lock_order::LockResource::Tasks,
+		vec![crate::database::lock_order::LockKey::Uuid(id)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		query,
+	)
+	.await?
+	.ok_or_else(|| Error::NotFound("task".into()))
 }
 
 async fn database_time(tx: &mut AtomicTransaction) -> Result<DateTime<Utc>> {

@@ -182,31 +182,51 @@ impl SemanticIndexingRepository for Fixture {
 		let s = self.0.lock().unwrap();
 		Ok(s.exists.then(|| (s.entry.thread_id, s.authority.clone())))
 	}
-	async fn restore<'a>(
-		&self,
-		_outside: &'a mut crate::OutsideTx,
+	fn with_restore<'o>(
+		&'o self,
+		_outside: &'o mut crate::OutsideTx,
 		_: Uuid,
 		_: &Value,
-	) -> Result<Box<dyn SemanticIndexingSession + 'a>> {
-		self.record("restore")?;
-		{
-			let mut s = self.0.lock().unwrap();
-			if s.revoke_during_call && s.trace.iter().any(|item| item == "embed") {
-				s.write = false;
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn SemanticIndexingSession,
+					crate::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			self.record("restore")?;
+			{
+				let mut s = self.0.lock().unwrap();
+				if s.revoke_during_call && s.trace.iter().any(|item| item == "embed") {
+					s.write = false;
+				}
+				match s.restore_denial {
+					Some("forbidden") => return Err(Error::Forbidden),
+					Some("unauthorized") => return Err(Error::Unauthorized),
+					Some("missing") => return Err(Error::NotFound("identity".into())),
+					_ => {}
+				}
 			}
-			match s.restore_denial {
-				Some("forbidden") => return Err(Error::Forbidden),
-				Some("unauthorized") => return Err(Error::Unauthorized),
-				Some("missing") => return Err(Error::NotFound("identity".into())),
-				_ => {}
-			}
-		}
-		Ok(Box::new(Session {
-			fixture: self.clone(),
-			closed: false,
-		}))
+			let mut session = Session {
+				fixture: self.clone(),
+				closed: false,
+			};
+			let result = work(&mut session, std::marker::PhantomData).await;
+			session.closed = true;
+			self.record(if result.is_ok() { "commit" } else { "rollback" })?;
+			result
+		})
 	}
-	async fn revoke(&self, _: Uuid, _: Uuid, authority: &Value) -> Result<()> {
+	async fn revoke(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: Uuid,
+		_: Uuid,
+		authority: &Value,
+	) -> Result<()> {
 		assert_eq!(*authority, self.0.lock().unwrap().authority);
 		self.record("revoke_authority")
 	}
@@ -218,12 +238,31 @@ impl SemanticIndexingRepository for Fixture {
 			collections: s.collections.clone(),
 		})
 	}
-	async fn begin_cleanup(&self) -> Result<Box<dyn SemanticCleanupSession>> {
-		self.record("cleanup_begin")?;
-		Ok(Box::new(Cleanup {
-			fixture: self.clone(),
-			closed: false,
-		}))
+	fn with_cleanup<'o>(
+		&'o self,
+		_outside: &'o mut crate::OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn SemanticCleanupSession,
+					crate::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			self.record("cleanup_begin")?;
+			let mut cleanup = Cleanup {
+				fixture: self.clone(),
+				closed: false,
+			};
+			let result = work(&mut cleanup, std::marker::PhantomData).await;
+			if result.is_ok() {
+				self.record("cleanup_commit")?;
+				cleanup.closed = true;
+			}
+			result
+		})
 	}
 }
 #[async_trait]
@@ -380,12 +419,6 @@ impl SemanticIndexingSession for Session {
 		self.fixture.0.lock().unwrap().retry = Some((attempts, delay));
 		Ok(())
 	}
-	async fn finish(mut self: Box<Self>, result: Result<bool>) -> Result<bool> {
-		self.closed = true;
-		self.fixture
-			.record(if result.is_ok() { "commit" } else { "rollback" })?;
-		result
-	}
 }
 #[async_trait]
 impl SemanticCleanupSession for Cleanup {
@@ -427,11 +460,6 @@ impl SemanticCleanupSession for Cleanup {
 			.unwrap()
 			.cleanup_failure
 			.push(failure.map(str::to_owned));
-		Ok(())
-	}
-	async fn commit(mut self: Box<Self>) -> Result<()> {
-		self.fixture.record("cleanup_commit")?;
-		self.closed = true;
 		Ok(())
 	}
 }
@@ -810,7 +838,12 @@ async fn cleanup_acknowledgements_are_recorded_under_the_same_individual_lock(
 		f.fault("delete_point");
 		f.fault("delete_collection");
 	}
-	cleanup(&f, &f).await.unwrap();
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| cleanup(outside, &f, &f).await,
+	))
+	.await
+	.unwrap();
 	assert_eq!(
 		f.trace(),
 		[
@@ -855,7 +888,12 @@ async fn skip_locked_cleanup_does_not_delete_or_acknowledge_another_workers_iden
 		s.collections = vec!["retired".into()];
 		s.cleanup_locked = false;
 	}
-	cleanup(&f, &f).await.unwrap();
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| cleanup(outside, &f, &f).await,
+	))
+	.await
+	.unwrap();
 	assert!(!f.has("delete_point"));
 	assert!(!f.has("delete_collection"));
 	assert_eq!(
@@ -884,7 +922,14 @@ async fn cleanup_database_failures_roll_back_the_unacknowledged_tombstone(#[case
 		}
 	}
 	f.fault(action);
-	assert!(cleanup(&f, &f).await.is_err());
+	assert!(
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| cleanup(outside, &f, &f).await,
+		))
+		.await
+		.is_err()
+	);
 	assert!(f.has("cleanup_rollback"));
 }
 #[rstest]

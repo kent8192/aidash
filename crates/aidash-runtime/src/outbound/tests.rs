@@ -1,8 +1,5 @@
 use super::*;
-use aidash_application::{
-	Error,
-	ports::capabilities::outbound::{FetchPolicy, OutboundScope},
-};
+use aidash_application::{Error, OutsideTx, ports::capabilities::outbound::FetchPolicy};
 use aidash_domain::capabilities::records::Record;
 use async_trait::async_trait;
 use rstest::rstest;
@@ -75,7 +72,26 @@ impl OutboundRepository for Repository {
 			expires_at: None,
 		})
 	}
-	async fn begin(&self, _: &Record) -> Result<Box<dyn OutboundScope + '_>> {
+	async fn check_withdrawn(&self, _outside: &mut OutsideTx, _: &Record) -> Result<()> {
+		Err(Error::Forbidden)
+	}
+	async fn admit_attempt(
+		&self,
+		_outside: &mut OutsideTx,
+		_: &Record,
+		_: chrono::DateTime<chrono::Utc>,
+		_: chrono::DateTime<chrono::Utc>,
+	) -> Result<Option<Record>> {
+		Err(Error::Forbidden)
+	}
+	async fn complete_attempt(
+		&self,
+		_outside: &mut OutsideTx,
+		_: &Record,
+		_: u16,
+		_: &[u8],
+		_: &str,
+	) -> Result<()> {
 		Err(Error::Forbidden)
 	}
 	async fn fail(&self, _: Uuid, message: &str) -> Result<()> {

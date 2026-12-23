@@ -85,6 +85,193 @@ fn only_pool_acquire_timeout_returns_the_named_busy_refusal(
 	}
 }
 
+/// A transaction whose COMMIT takes effect at once and is answered late.
+struct SlowCommit {
+	reply: Duration,
+	sent: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl TransactionExecutor for SlowCommit {
+	async fn execute(&mut self, _: &str, _: Vec<QueryValue>) -> DriverResult<QueryResult> {
+		unreachable!("no statement is sent")
+	}
+	async fn fetch_one(&mut self, _: &str, _: Vec<QueryValue>) -> DriverResult<Row> {
+		unreachable!("no statement is sent")
+	}
+	async fn fetch_all(&mut self, _: &str, _: Vec<QueryValue>) -> DriverResult<Vec<Row>> {
+		unreachable!("no statement is sent")
+	}
+	async fn fetch_optional(&mut self, _: &str, _: Vec<QueryValue>) -> DriverResult<Option<Row>> {
+		unreachable!("no statement is sent")
+	}
+	async fn commit(self: Box<Self>) -> DriverResult<()> {
+		self.sent.fetch_add(1, Ordering::Relaxed);
+		tokio::time::sleep(self.reply).await;
+		Ok(())
+	}
+	async fn rollback(self: Box<Self>) -> DriverResult<()> {
+		Ok(())
+	}
+	async fn savepoint(&mut self, _: &str) -> DriverResult<()> {
+		Ok(())
+	}
+	async fn release_savepoint(&mut self, _: &str) -> DriverResult<()> {
+		Ok(())
+	}
+	async fn rollback_to_savepoint(&mut self, _: &str) -> DriverResult<()> {
+		Ok(())
+	}
+}
+
+fn slow_commit(reply: Duration, sent: &Arc<AtomicUsize>) -> Box<BoundedTransaction> {
+	Box::new(BoundedTransaction {
+		inner: Box::new(SlowCommit {
+			reply,
+			sent: sent.clone(),
+		}),
+		deadline: Some(Duration::from_secs(330)),
+		unanswered: false,
+		_permit: Admission {
+			active: Arc::new(AtomicUsize::new(1)),
+			_permit: None,
+		},
+		_held: crate::database::provider_io::Held::enter(),
+	})
+}
+
+/// A settlement waits longer for its COMMIT than for anything it can repeat.
+#[rstest]
+#[case::slow(Duration::from_secs(4), true)]
+#[case::lost(Duration::from_secs(60), false)]
+#[tokio::test(start_paused = true)]
+async fn a_commit_is_unknown_only_after_its_own_limit(
+	#[case] reply: Duration,
+	#[case] answered: bool,
+) {
+	use crate::apps::execution::models::event_records::publication::Publication;
+	use crate::database::leased_settlement::{DEFAULT_POLICY, SettlementError, retry_settlement};
+	// Arrange
+	let sent = Arc::new(AtomicUsize::new(0));
+	let started = tokio::time::Instant::now();
+	// Act
+	let result = retry_settlement("late_commit", DEFAULT_POLICY, |_| {
+		let tx = slow_commit(reply, &sent);
+		async move { crate::Result::Ok(Publication::default().committed(tx.commit().await)?) }
+	})
+	.await;
+	// Assert: the COMMIT was sent once, whatever its answer.
+	assert_eq!(started.elapsed(), reply.min(END_ANSWER));
+	if answered {
+		assert!(result.is_ok(), "{result:?}");
+	} else {
+		assert!(
+			matches!(result, Err(SettlementError::AmbiguousCommit { .. })),
+			"{result:?}"
+		);
+	}
+	assert_eq!(sent.load(Ordering::Relaxed), 1);
+}
+
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn a_settlement_without_time_left_does_not_send_its_commit() {
+	use crate::database::leased_settlement::{DEFAULT_POLICY, SettlementError, retry_settlement};
+	// Arrange
+	let sent = Arc::new(AtomicUsize::new(0));
+	// Act
+	let result = retry_settlement("no_time_to_commit", DEFAULT_POLICY, |deadline| {
+		let tx: Box<dyn TransactionExecutor> =
+			Box::new(Remembering::new(slow_commit(Duration::ZERO, &sent)));
+		async move {
+			tokio::time::sleep(deadline.remaining()).await;
+			crate::Result::Ok(tx.commit().await?)
+		}
+	})
+	.await;
+	// Assert: nothing was committed, so the work may be tried again later.
+	assert!(
+		matches!(result, Err(SettlementError::RetryExhausted { .. })),
+		"{result:?}"
+	);
+	assert_eq!(sent.load(Ordering::Relaxed), 0);
+}
+
+/// A supervised transaction acquires its connection itself. A failure there
+/// keeps SQLx's cause, so that a full pool is named, and never counts as an
+/// unconfirmed disposal: no transaction was opened.
+#[rstest]
+#[case(sqlx::Error::PoolTimedOut, crate::database::fair_share::POOL_BUSY_CODE)]
+#[case(
+	sqlx::Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionRefused)),
+	NOT_OPENED_CODE
+)]
+fn a_failed_acquisition_opened_nothing(#[case] cause: sqlx::Error, #[case] code: &str) {
+	let error = not_opened(Some("work"), 1, map_sqlx_error(cause));
+	assert_eq!(error.database_error().unwrap().code(), Some(code));
+	assert!(!crate::database::native::is_unconfirmed_disposal_framework(
+		&error
+	));
+	assert!(crate::Error::from(error).is_transient_database());
+}
+
+/// A server that refuses the connection with a SQLSTATE, as while it starts,
+/// opened nothing either. The SQLSTATE stays readable.
+#[rstest]
+#[case::starting("57P03")]
+#[case::shutting_down("57P01")]
+#[case::connection_exception("08006")]
+fn a_refused_connection_keeps_its_sqlstate_and_opened_nothing(#[case] code: &str) {
+	let refused: reinhardt::core::exception::Error = DatabaseError::new(
+		DatabaseErrorKind::Connection,
+		"the database is not available",
+	)
+	.with_code(code)
+	.into();
+	assert!(
+		crate::database::native::is_unconfirmed_disposal_framework(&refused),
+		"the same answer to a statement proves nothing about its transaction"
+	);
+
+	let error = not_opened(Some("work"), 1, refused);
+
+	assert_eq!(error.database_error().unwrap().code(), Some(code));
+	assert!(!crate::database::native::is_unconfirmed_disposal_framework(
+		&error
+	));
+	let error = crate::Error::from(error);
+	assert!(error.is_transient_database());
+	assert!(error.is_database_unreachable());
+}
+
+/// A child that inherited an expected Visibility Epoch cannot read rows that
+/// were never compared with it, in any build. Nothing is sent to the database.
+#[tokio::test]
+async fn a_checked_child_cannot_open_an_autocommit_stream() {
+	use aidash_application::task_group::visibility::{
+		ExpectedVisibilityEpoch, scope_expected_epoch,
+	};
+	let backend = pool_backend_with_deadline(
+		sqlx::postgres::PgPoolOptions::new()
+			.connect_lazy("postgres://unused@127.0.0.1:1/unused")
+			.unwrap(),
+		None,
+		None,
+		crate::apps::execution::models::event_records::publication::Mode::Commit,
+		None,
+	);
+	let open = || {
+		DatabaseBackend::fetch_stream(backend.as_ref(), "SELECT 1".into(), vec![], 1).map(|_| ())
+	};
+	let (outcome, _) = scope_expected_epoch(ExpectedVisibilityEpoch(7), async { open() }).await;
+	let refused = outcome.expect_err("a checked child opens a transaction instead");
+	assert_eq!(
+		refused.database_error().unwrap().kind(),
+		DatabaseErrorKind::Unsupported
+	);
+	open().expect("an unchecked caller may stream");
+}
+
 struct HangingTx;
 
 #[async_trait]

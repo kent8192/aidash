@@ -16,7 +16,7 @@ use crate::{
 	authorization::{Authorization, identity::Actor},
 	database::{
 		native::Pool,
-		provider_io::{open, run_owner, run_root},
+		provider_io::{nested, open, run_owner, run_root},
 	},
 	error::CredentialReason,
 	semantic::{
@@ -129,9 +129,14 @@ impl Origin {
 			thread,
 			participant: None,
 		};
-		let mut lease = Lease::begin(&store, &actor, thread).await.unwrap();
-		let admitted = bank_id(&mut lease, &bank, true).await;
-		assert!(lease.finish(admitted).await.unwrap().is_some());
+		let admitted = crate::database::run_owner(crate::database::run_root(async |outside| {
+			Lease::scoped(outside, &store, &actor, thread, async |lease| {
+				bank_id(lease, &bank, true).await
+			})
+			.await
+		}))
+		.await;
+		assert!(admitted.unwrap().is_some());
 		let run = completed_run(&store, &bank).await;
 		let origin = Self {
 			store,
@@ -177,88 +182,106 @@ impl Origin {
 	}
 
 	/// Prepare under a lease of `store` and close it again.
-	async fn prepare(&self, store: &Store, preparation: Preparation) -> PreparedModels {
-		let mut lease = Lease::begin(store, &self.actor, self.bank.thread)
-			.await
-			.unwrap();
+	async fn prepare(
+		&self,
+		outside: &mut OutsideTx,
+		store: &Store,
+		preparation: Preparation,
+	) -> PreparedModels {
 		let provider = builtin_memory();
 		let bank = self.bank.clone();
 		let operation = Uuid::now_v7();
 		let digest = operation.to_string();
-		let prepared = match preparation {
-			Preparation::Managed => {
-				let model = definition(&mut lease, TENANT, &reference("m"), "model")
-					.await
-					.unwrap();
-				let duty = Uuid::now_v7();
-				let authorized = AuthorizedDuty {
-					external_scopes: vec![],
-					pin: DutyPin {
-						duty,
-						revision: 1,
-						stage: LearningStage::Consolidation,
-					},
-					payer: Payer::DeploymentHosted,
-					model,
-					charge: Charge {
-						tenant: TENANT.into(),
-						node: TENANT.into(),
-						root_subject: self.identity.subject.clone(),
-						duty,
-					},
+		let prepared = Lease::scoped(
+			outside,
+			store,
+			&self.actor,
+			self.bank.thread,
+			async |lease| {
+				let prepared = match preparation {
+					Preparation::Managed => {
+						let model = definition(lease, TENANT, &reference("m"), "model")
+							.await
+							.unwrap();
+						let duty = Uuid::now_v7();
+						let authorized = AuthorizedDuty {
+							allowance: None,
+							external_scopes: vec![],
+							pin: DutyPin {
+								duty,
+								revision: 1,
+								stage: LearningStage::Consolidation,
+							},
+							payer: Payer::DeploymentHosted,
+							model,
+							charge: Charge {
+								tenant: TENANT.into(),
+								node: TENANT.into(),
+								root_subject: self.identity.subject.clone(),
+								duty,
+							},
+						};
+						Models::resolve_managed(
+							store,
+							lease,
+							provider,
+							bank,
+							policy(),
+							operation,
+							digest,
+							authorized,
+						)
+						.await
+					}
+					Preparation::Run => {
+						Models::resolve(
+							store,
+							lease,
+							provider,
+							bank,
+							policy(),
+							operation,
+							digest,
+							Some(self.run),
+						)
+						.await
+					}
+					Preparation::Index => {
+						Models::resolve_index_origin(
+							store,
+							lease,
+							provider,
+							bank,
+							policy(),
+							operation,
+							digest,
+							&[self.run],
+						)
+						.await
+					}
 				};
-				Models::resolve_managed(
-					store,
-					&mut lease,
-					provider,
-					bank,
-					policy(),
-					operation,
-					digest,
-					authorized,
-				)
-				.await
-			}
-			Preparation::Run => {
-				Models::resolve(
-					store,
-					&mut lease,
-					provider,
-					bank,
-					policy(),
-					operation,
-					digest,
-					Some(self.run),
-				)
-				.await
-			}
-			Preparation::Index => {
-				Models::resolve_index_origin(
-					store,
-					&mut lease,
-					provider,
-					bank,
-					policy(),
-					operation,
-					digest,
-					&[self.run],
-				)
-				.await
-			}
-		};
-		assert_eq!(open(), 1, "only the caller's lease stays open");
-		let prepared = lease.finish(prepared).await.unwrap();
+				assert_eq!(open(), 1, "only the caller's lease stays open");
+				prepared
+			},
+		)
+		.await
+		.unwrap();
 		assert_eq!(open(), 0);
 		prepared
 	}
 
 	async fn deny_model_inference(&self) {
+		self.deny("model.infer").await;
+	}
+
+	/// Deny `action` on every model.
+	async fn deny(&self, action: &str) {
 		let bundle = json!({
 			"tenant": TENANT,
 			"subjects": {"alice": {"kind": "user"}},
 			"policies": [
 				{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}},
-				{"id":"no-inference","effect":"deny","subjects":{"any":true},"actions":["model.infer"],"resources":{"kinds":["model"]}}
+				{"id":"denied","effect":"deny","subjects":{"any":true},"actions":[action],"resources":{"kinds":["model"]}}
 			],
 		});
 		Authorization {
@@ -284,7 +307,12 @@ impl Origin {
 
 	/// Record that the Run's Agent was generated and has been stopped since.
 	async fn stop_generated_agent(&self) -> Uuid {
-		let spec = json!({"enabled": true});
+		self.generated_agent("STOPPED", json!({"enabled": true}))
+			.await
+	}
+
+	/// Record that the Run's Agent was generated under the policy `spec`.
+	async fn generated_agent(&self, status: &str, spec: Value) -> Uuid {
 		for (table, id, extra) in [
 			("generation_policies", "id", None),
 			("generation_policy_history", "policy_id", Some("actor")),
@@ -357,7 +385,7 @@ impl Origin {
 					.expr(Expr::value(&self.identity.subject))
 					.expr(crate::database::text_array(self.subject_chain()))
 					.expr(Expr::value(json!({})))
-					.expr(Expr::value("STOPPED"))
+					.expr(Expr::value(status))
 					.expr(Expr::value("fixture"))
 					.expr(Expr::value(1_i32))
 					.expr(Expr::value(chrono::Utc::now() + chrono::Duration::hours(1)))
@@ -371,47 +399,101 @@ impl Origin {
 	}
 
 	async fn attempts(&self) -> i64 {
-		let mut tx = self.store.pool.begin(&TEST_FIXTURE).await.unwrap();
-		let count = native::query_scalar(
-			&Query::select()
+		self.count(
+			Query::select()
 				.expr(reinhardt::query::Func::count(Expr::col("id").into()))
 				.from(Alias::new("embedding_attempts"))
-				.to_string(PostgresQueryBuilder),
+				.to_owned(),
 		)
-		.scalar_one(&mut *tx)
 		.await
-		.unwrap();
+	}
+
+	/// The Registry entries recorded as read by the Run.
+	async fn registry_reads(&self) -> i64 {
+		self.count(
+			Query::select()
+				.expr(reinhardt::query::Func::count(Expr::col("entry_id").into()))
+				.from(Alias::new("authorization_run_registry_reads"))
+				.and_where(Expr::col("run_id").eq(Expr::value(self.run)))
+				.to_owned(),
+		)
+		.await
+	}
+
+	async fn count(&self, query: reinhardt::query::SelectStatement) -> i64 {
+		let mut tx = self.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		let count = native::query_scalar(&query.to_string(PostgresQueryBuilder))
+			.scalar_one(&mut *tx)
+			.await
+			.unwrap();
 		tx.commit().await.unwrap();
 		count
 	}
 }
 
-/// A Run's registry reads are recorded in a transaction of their own (ADR
-/// 0220), so its origin needs a second connection. Work outside a Run records
-/// none and must finish on one.
+/// The pool has one connection, so any second transaction fails here, an
+/// Independent Audit (ADR 0220) included. The evidence is still written.
 #[rstest]
-#[case::managed(Preparation::Managed, 1)]
-#[case::run(Preparation::Run, 2)]
-#[case::index(Preparation::Index, 2)]
+#[case::managed(Preparation::Managed, false)]
+#[case::run(Preparation::Run, true)]
+#[case::index(Preparation::Index, true)]
 #[tokio::test]
 async fn origins_never_open_a_transaction_beside_the_callers_lease(
 	#[future] database: DatabaseFixture,
 	bounds: Bounds,
 	#[case] preparation: Preparation,
-	#[case] connections: u32,
+	#[case] reads: bool,
 ) {
 	let database = database.await;
 	let (store, _, thread) = setup(&database, bounds).await;
 	let origin = Origin::new(store, thread).await;
-	let store = limited(&origin.store, connections).await;
+	let store = limited(&origin.store, 1).await;
 	run_owner(run_root(async |outside: &mut OutsideTx| {
-		let prepared = origin.prepare(&store, preparation).await;
+		let prepared = origin.prepare(outside, &store, preparation).await;
 		let models = prepared.resolve_origins(outside).await.unwrap();
 		assert_eq!(open(), 0);
 		models.require_origins(outside, None).await.unwrap();
 		assert_eq!(open(), 0);
+		assert_eq!(nested(), 0);
 	}))
 	.await;
+	assert_eq!(origin.registry_reads().await > 0, reads);
+}
+
+/// A refusal is recorded after the refused transaction ended, also on one
+/// connection.
+#[rstest]
+#[tokio::test]
+async fn a_refused_origin_records_its_refusal_after_its_transaction_ended(
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+) {
+	let database = database.await;
+	let (store, _, thread) = setup(&database, bounds).await;
+	let origin = Origin::new(store, thread).await;
+	let store = limited(&origin.store, 1).await;
+	run_owner(run_root(async |outside: &mut OutsideTx| {
+		let prepared = origin.prepare(outside, &store, Preparation::Run).await;
+		origin.deny("registry.read").await;
+		assert!(matches!(
+			prepared.resolve_origins(outside).await.map(|_| ()),
+			Err(Error::Forbidden)
+		));
+		assert_eq!(open(), 0);
+	}))
+	.await;
+	let refusals = origin
+		.count(
+			Query::select()
+				.expr(reinhardt::query::Func::count(Expr::col("sequence").into()))
+				.from(Alias::new("authorization_decisions"))
+				.and_where(Expr::col("run_id").eq(Expr::value(origin.run)))
+				.and_where(Expr::col("action").eq("registry.read"))
+				.and_where(Expr::cust("decision->>'allowed' = 'false'"))
+				.to_owned(),
+		)
+		.await;
+	assert!(refusals > 0);
 }
 
 #[rstest]
@@ -425,7 +507,7 @@ async fn every_origin_check_refuses_a_credential_revoked_after_the_callers_lease
 	let origin = Origin::new(store, thread).await;
 	run_owner(run_root(async |outside: &mut OutsideTx| {
 		let models = origin
-			.prepare(&origin.store, Preparation::Run)
+			.prepare(outside, &origin.store, Preparation::Run)
 			.await
 			.resolve_origins(outside)
 			.await
@@ -491,7 +573,7 @@ async fn an_origin_check_follows_what_was_withdrawn_after_the_callers_lease(
 	let origin = Origin::new(store, thread).await;
 	run_owner(run_root(async |outside: &mut OutsideTx| {
 		let models = origin
-			.prepare(&origin.store, Preparation::Run)
+			.prepare(outside, &origin.store, Preparation::Run)
 			.await
 			.resolve_origins(outside)
 			.await
@@ -544,27 +626,33 @@ async fn a_switch_refuses_a_stopped_origin_before_an_attempt_or_a_saved_vector(
 	let server = test_server_guard(router).await;
 	let (store, _, thread) = setup_endpoint(&database, bounds, &format!("{}/v1", server.url)).await;
 	let origin = Origin::new(store, thread).await;
-	service::put(
-		&origin.store,
-		&origin.actor,
-		thread,
-		semantic::PutEntry {
-			key: "handbook".into(),
-			expected_revision: 0,
-			source: Source::Memory {
-				text: "Annual leave".into(),
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		service::put(
+			outside,
+			&origin.store,
+			&origin.actor,
+			thread,
+			semantic::PutEntry {
+				key: "handbook".into(),
+				expected_revision: 0,
+				source: Source::Memory {
+					text: "Annual leave".into(),
+				},
+				agent: None,
+				metadata: json!({}),
 			},
-			agent: None,
-			metadata: json!({}),
-		},
-	)
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	semantic::worker::sweep(&origin.store).await.unwrap();
-	let entry = service::entries(&origin.store, &origin.actor, thread)
-		.await
-		.unwrap()
-		.remove(0);
+	let entry = crate::database::run_owner(crate::database::run_root(async |outside| {
+		service::entries(outside, &origin.store, &origin.actor, thread).await
+	}))
+	.await
+	.unwrap()
+	.remove(0);
 	assert_eq!(entry.state, "READY");
 	assert_eq!(calls.swap(0, Ordering::SeqCst), 1);
 
@@ -598,7 +686,9 @@ async fn a_switch_refuses_a_stopped_origin_before_an_attempt_or_a_saved_vector(
 
 	run_owner(run_root(async |outside: &mut OutsideTx| {
 		let embed = async |outside: &mut OutsideTx| {
-			let models = origin.prepare(&origin.store, Preparation::Index).await;
+			let models = origin
+				.prepare(outside, &origin.store, Preparation::Index)
+				.await;
 			embedding::PendingEmbedding::embed(
 				Box::new(UnitEmbedding {
 					store: origin.store.clone(),
@@ -618,7 +708,7 @@ async fn a_switch_refuses_a_stopped_origin_before_an_attempt_or_a_saved_vector(
 		let request = origin.stop_generated_agent().await;
 		// The Run itself still resolves: only the check before the attempt refuses.
 		origin
-			.prepare(&origin.store, Preparation::Index)
+			.prepare(outside, &origin.store, Preparation::Index)
 			.await
 			.resolve_origins(outside)
 			.await
@@ -648,4 +738,237 @@ async fn a_switch_refuses_a_stopped_origin_before_an_attempt_or_a_saved_vector(
 		assert_eq!(calls.load(Ordering::SeqCst), 1);
 	}))
 	.await;
+}
+
+/// The approval was made under a lease that has closed, and the Agent stopped
+/// since, so nothing may be charged or sent.
+#[rstest]
+#[tokio::test]
+async fn a_prepared_embedding_is_refused_when_its_generated_agent_stops_before_the_reservation(
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+) {
+	let database = database.await;
+	let (store, _, thread) = setup(&database, bounds).await;
+	let origin = Origin::new(store, thread).await;
+	let spec = json!({
+		"enabled": true,
+		"template": {
+			"id": "generated", "version": "1.0.0", "kind": "agent",
+			"name": {"en": "Generated"}, "description": {"en": "Fixture"}, "config": {}
+		},
+		"permissions": {},
+		"limits": {},
+		"approval_required": false,
+		"embedding": {"provider": reference("e"), "calls_per_agent": 1, "call_budget": 1},
+	});
+	let request = origin.generated_agent("ACTIVE", spec).await;
+	run_owner(run_root(async |outside: &mut OutsideTx| {
+		let scope = TenancyScope::tenant(TENANT).unwrap();
+		let run: aidash_domain::Run = crate::database::query_as(
+			&Query::select()
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("id").eq(Expr::value(origin.run)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_one(origin.store.pool.in_scope_with(outside, &scope))
+		.await
+		.unwrap();
+		let call = crate::authorization::execution::with_run_access(
+			outside,
+			&origin.store,
+			&run.metadata(),
+			true,
+			async |access| {
+				let mut lease = Lease::Inherited(access);
+				let role = definition(&mut lease, TENANT, &reference("e"), "embedding").await?;
+				service::prepare_embedding(
+					&origin.store,
+					&mut lease,
+					thread,
+					&serde_json::from_value(role.config)?,
+					"Annual leave",
+					crate::generation::embedding::Origin::Query(Some(origin.run)),
+				)
+				.await
+			},
+		)
+		.await
+		.unwrap()
+		.unwrap();
+
+		let sql = Query::update()
+			.table(Alias::new("generation_requests"))
+			.value_expr(Alias::new("status"), Expr::value("STOPPED"))
+			.and_where(Expr::col("id").eq(Expr::value(request)))
+			.to_string(PostgresQueryBuilder);
+		execute(&origin.store, &sql).await;
+
+		let result = embedding::PendingEmbedding::embed(Box::new(call), outside).await;
+		assert!(matches!(result, Err(aidash_application::Error::Forbidden)));
+		assert_eq!(origin.attempts().await, 0);
+	}))
+	.await;
+}
+
+/// The Agent stops after the approval and before the transaction that charges.
+#[rstest]
+#[tokio::test]
+async fn a_reservation_decides_again_in_the_transaction_that_charges(
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+) {
+	use crate::apps::execution::generation::repositories::embedding::Approval;
+	use aidash_application::ports::generation::embedding::GenerationEmbeddingRepository as _;
+
+	// Arrange
+	let database = database.await;
+	let (store, _, thread) = setup(&database, bounds).await;
+	let origin = Origin::new(store, thread).await;
+	let spec = json!({
+		"enabled": true,
+		"template": {
+			"id": "generated", "version": "1.0.0", "kind": "agent",
+			"name": {"en": "Generated"}, "description": {"en": "Fixture"}, "config": {}
+		},
+		"permissions": {},
+		"limits": {},
+		"approval_required": false,
+		"embedding": {"provider": reference("e"), "calls_per_agent": 1, "call_budget": 1},
+	});
+	let request = origin.generated_agent("ACTIVE", spec).await;
+	run_owner(run_root(async |outside: &mut OutsideTx| {
+		let scope = TenancyScope::tenant(TENANT).unwrap();
+		let run: aidash_domain::Run = crate::database::query_as(
+			&Query::select()
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("id").eq(Expr::value(origin.run)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_one(origin.store.pool.in_scope_with(outside, &scope))
+		.await
+		.unwrap();
+		let (authority, config) = crate::authorization::execution::with_run_access(
+			outside,
+			&origin.store,
+			&run.metadata(),
+			true,
+			async |access| {
+				let role = definition(
+					&mut Lease::Inherited(access),
+					TENANT,
+					&reference("e"),
+					"embedding",
+				)
+				.await?;
+				let config: EmbeddingConfig = serde_json::from_value(role.config)?;
+				Ok((access.pinned(&origin.store.pool)?, config))
+			},
+		)
+		.await
+		.unwrap()
+		.unwrap();
+		let repository = crate::bootstrap::generation_embedding_repository(
+			&origin.store,
+			scope.clone(),
+			Approval {
+				authorities: vec![authority],
+				config,
+				optional: false,
+			},
+		);
+		let attempt = aidash_domain::generation::embedding::Attempt {
+			id: Uuid::now_v7(),
+			thread,
+			origin: crate::generation::embedding::Origin::Query(Some(origin.run)),
+			provider: reference("e"),
+			request_bytes: 5,
+		};
+		// The approval holds: only the missing budget of this fixture refuses.
+		let current = repository.reserve_all(outside, &[request], &attempt).await;
+		assert!(matches!(
+			current,
+			Err(aidash_application::Error::Invalid(_))
+		));
+
+		// Act
+		let sql = Query::update()
+			.table(Alias::new("generation_requests"))
+			.value_expr(Alias::new("status"), Expr::value("STOPPED"))
+			.and_where(Expr::col("id").eq(Expr::value(request)))
+			.to_string(PostgresQueryBuilder);
+		execute(&origin.store, &sql).await;
+		let stopped = repository.reserve_all(outside, &[request], &attempt).await;
+
+		// Assert
+		assert!(matches!(stopped, Err(aidash_application::Error::Forbidden)));
+		assert_eq!(open(), 0);
+	}))
+	.await;
+}
+
+/// The generation policy refuses the embedding only after the memory call was
+/// admitted. Nothing was sent, so the operation keeps its call allowance.
+#[rstest]
+#[tokio::test]
+async fn a_refusal_before_dispatch_returns_the_memory_call_to_its_operation(
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+) {
+	let database = database.await;
+	let (store, _, thread) = setup(&database, bounds).await;
+	let origin = Origin::new(store, thread).await;
+	let spec = json!({
+		"enabled": true,
+		"template": {
+			"id": "generated", "version": "1.0.0", "kind": "agent",
+			"name": {"en": "Generated"}, "description": {"en": "Fixture"}, "config": {}
+		},
+		"permissions": {},
+		"limits": {},
+		"approval_required": false,
+	});
+	origin.generated_agent("ACTIVE", spec).await;
+	run_owner(run_root(async |outside: &mut OutsideTx| {
+		let models = origin
+			.prepare(outside, &origin.store, Preparation::Run)
+			.await
+			.resolve_origins(outside)
+			.await
+			.unwrap();
+		let result = models
+			.embed(
+				outside,
+				&reference("e"),
+				"Annual leave",
+				Allowance { calls: 1 },
+			)
+			.await;
+		assert!(matches!(result, Err(crate::Error::Forbidden)));
+	}))
+	.await;
+	assert_eq!(origin.attempts().await, 0);
+	let mut tx = origin.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let calls: i64 = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("calls"))
+			.from(Alias::new("memory_model_operations"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *tx)
+	.await
+	.unwrap();
+	let pending: i64 = native::query_scalar(
+		&Query::select()
+			.expr(reinhardt::query::Func::count(Expr::col("id").into()))
+			.from(Alias::new("memory_model_attempts"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!((calls, pending), (0, 0));
 }

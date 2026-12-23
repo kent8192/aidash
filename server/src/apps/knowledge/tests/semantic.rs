@@ -385,7 +385,7 @@ async fn local_auto_context_semantic_outage_is_a_typed_transient_failure_for_eve
 		reason,
 		"{unavailable:?}"
 	);
-	assert_eq!(run.error.as_deref(), Some(message), "{unavailable:?}");
+	assert_eq!(run.causes.wait_detail(), Some(message), "{unavailable:?}");
 	assert!(
 		!matches!(
 			&run.state,
@@ -885,7 +885,12 @@ async fn a_skipped_thread_read_keeps_the_durable_outage(
 	fixture
 		.f
 		.store
-		.save_run(&TEST_FIXTURE, &run, worker, "execution.semantic_degraded")
+		.save_run(
+			&TEST_FIXTURE,
+			&run,
+			worker,
+			aidash_domain::run_state::RunEventKind::SemanticDegraded,
+		)
 		.await
 		.unwrap();
 	fixture
@@ -1053,16 +1058,20 @@ async fn configure(
 	.await
 	.unwrap();
 	serde_json::to_value(
-		semantic::service::configure(
-			&f.store,
-			&actor,
-			thread,
-			ConfigureIndex {
-				expected_revision: revision,
-				acknowledge_memory_embeddings: false,
-				spec: spec.clone(),
-			},
-		)
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			semantic::service::configure(
+				outside,
+				&f.store,
+				&actor,
+				thread,
+				ConfigureIndex {
+					expected_revision: revision,
+					acknowledge_memory_embeddings: false,
+					spec: spec.clone(),
+				},
+			)
+			.await
+		}))
 		.await
 		.unwrap(),
 	)
@@ -1466,8 +1475,11 @@ async fn tenant_embedding_switch_preserves_search_until_the_replacement_is_ready
 				Alias, Expr, ExprTrait, IntoIden, PostgresQueryBuilder, Query,
 				QueryStatementBuilder, SimpleExpr,
 			};
-			let lock = SimpleExpr::FunctionCall(
-				"pg_try_advisory_xact_lock".into_iden(),
+			let mut probe = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+			let lock_free = aidash_server::database::lock_order::try_advisory_xact(
+				probe.as_mut(),
+				aidash_server::database::lock_order::LockResource::AdvisoryLegacyReembedding,
+				aidash_server::database::lock_order::LockKey::Text("acme".into()),
 				vec![SimpleExpr::FunctionCall(
 					"hashtextextended".into_iden(),
 					vec![
@@ -1475,18 +1487,24 @@ async fn tenant_embedding_switch_preserves_search_until_the_replacement_is_ready
 						Expr::value(1_019_022_i64).into(),
 					],
 				)],
-			);
-			let sql = Query::select()
-				.expr(lock)
+			)
+			.await
+			.unwrap();
+			let retry_sql = Query::select()
 				.expr(Expr::col("next_attempt").gt(Expr::cust("clock_timestamp()")))
 				.from(Alias::new("tenant_embedding_settings"))
 				.and_where(Expr::col("tenant").eq("acme"))
 				.to_string(PostgresQueryBuilder);
-			let state: (bool, bool) = sqlx::query_as(&sql)
-				.fetch_one(f.store.pool.fixture_driver())
+			let retry_scheduled: bool = aidash_server::database::native::query_scalar(&retry_sql)
+				.scalar_one(&mut *probe)
 				.await
 				.unwrap();
-			assert_eq!(state, (true, true), "job lock free and retry scheduled");
+			probe.rollback().await.unwrap();
+			assert_eq!(
+				(lock_free, retry_scheduled),
+				(true, true),
+				"job lock free and retry scheduled"
+			);
 			let spare = worker_store.pool.begin(&TEST_FIXTURE).await.unwrap();
 			spare.commit().await.unwrap();
 			let (status, current) = admin.send("GET", path, Value::Null).await;
@@ -1934,7 +1952,7 @@ async fn semantic_context_is_provenanced_and_revocation_hides_run_journals(
 	worker.worker_once().await.unwrap();
 	worker.worker_once().await.unwrap();
 	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
-	assert_eq!(run.phase().as_str(), "TOOL_CALL", "{:?}", run.error);
+	assert_eq!(run.phase().as_str(), "TOOL_CALL", "{:?}", run.causes);
 	let context = captured.lock().unwrap()[0].clone();
 	assert_eq!(
 		context["snapshot"]["semantic_memory"]["thread"]["matches"][0]["entry_id"],

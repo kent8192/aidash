@@ -4,10 +4,13 @@ use crate::Result;
 use crate::apps::execution::services::states::ControlSource;
 use crate::apps::execution::services::states::RunControl;
 use crate::apps::execution::services::states::RunPhase;
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use chrono::{DateTime, Utc};
-use reinhardt::core::exception::Error as FrameworkError;
-use reinhardt::db::orm::{Json, Model as ModelTrait, OrmExecutor};
+use reinhardt::db::backends::TransactionExecutor;
+use reinhardt::db::backends::TransactionExecutor;
+use reinhardt::db::orm::{Json, Model as ModelTrait, OrmExecutor, QueryRow};
 use reinhardt::macros::Model;
+use reinhardt::query::{Alias, ColumnRef, Expr, ExprTrait, Order, Query};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -48,12 +51,14 @@ pub struct Run {
 	pub step: i32,
 	#[field(default = 0)]
 	pub revision: i64,
-	#[field(field_type = "text", null = true)]
-	pub error: Option<String>,
+	/// Why the Run waits, last tried again and ended (#1848): a
+	/// `aidash_domain::run_state::RunCauses`.
+	#[field(default = "{}")]
+	pub causes: Json<Value>,
+	/// The worker that holds the Run; its lease clock is in `run_leases`
+	/// (#1847).
 	#[field(null = true)]
 	pub lease_owner: Option<uuid::Uuid>,
-	#[field(null = true)]
-	pub lease_until: Option<DateTime<Utc>>,
 	/// Creation time; Runs predating this field use their last update at migration.
 	#[field(auto_now_add = true)]
 	pub created_at: DateTime<Utc>,
@@ -96,56 +101,191 @@ END",
 	/// Outside Versions recorded by this Run for its Task's Completion Message.
 	#[field(null = true)]
 	pub outside_versions: Option<Json<Value>>,
+	/// Explicit wake classification maintained from the Run envelope (ADR 0257).
+	#[field(field_type = "text", default = "immediate")]
+	pub wake_kind: String,
+	/// Earliest effective timer wake instant across `due()` deadlines (ADR 0257).
+	#[field(null = true)]
+	pub next_wake_at: Option<DateTime<Utc>>,
 }
 
 impl Run {
-	pub(crate) async fn mark_identity_disabled<E: OrmExecutor>(
+	pub fn run_causes(&self) -> aidash_domain::run_state::RunCauses {
+		serde_json::from_value(self.causes.0.clone()).unwrap_or_default()
+	}
+
+	/// Whether the Run is paused with a Current Wait of `kind` (#1848).
+	pub(crate) fn paused_for(&self, kind: aidash_domain::run_state::WaitKind) -> bool {
+		self.control == RunControl::Paused
+			&& self
+				.run_causes()
+				.current_wait
+				.is_some_and(|wait| wait.kind == kind)
+	}
+
+	fn waits_for_identity(&self) -> bool {
+		self.paused_for(aidash_domain::run_state::WaitKind::IdentityStatus)
+	}
+
+	/// Which of `ids` are paused with a Current Wait of one of `kinds`. The
+	/// ORM cannot filter inside `causes`, so the paused Runs are read and
+	/// told apart here.
+	pub(crate) async fn paused_waiting<E: OrmExecutor>(
 		db: &mut E,
 		ids: Vec<Uuid>,
+		kinds: &[aidash_domain::run_state::WaitKind],
+	) -> Result<std::collections::HashSet<Uuid>> {
+		if ids.is_empty() {
+			return Ok(Default::default());
+		}
+		Ok(Self::objects()
+			.filter(Self::field_id().is_in(ids))
+			.filter(Self::field_control().eq(RunControl::Paused))
+			.all_with_db(db)
+			.await?
+			.into_iter()
+			.filter(|run| kinds.iter().any(|kind| run.paused_for(*kind)))
+			.map(|run| run.id)
+			.collect())
+	}
+
+	pub(crate) async fn mark_identity_disabled(
+		tx: &mut dyn TransactionExecutor,
+		ids: Vec<Uuid>,
 	) -> Result<()> {
-		if !ids.is_empty() {
-			Self::objects()
-				.filter(Self::field_id().is_in(ids))
-				.filter(Self::field_control().eq(RunControl::Paused))
-				.filter(Self::field_error().eq(Some("identity status unavailable".to_owned())))
-				.update_fields_with_conn(
-					db,
-					[(
-						Self::field_error(),
-						Some("external identity disabled".to_owned()),
-					)],
-				)
-				.await?;
+		if ids.is_empty() {
+			return Ok(());
+		}
+		let mut query = Query::select();
+		query
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new(Self::table_name()))
+			.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
+			.and_where(Expr::col("control").eq("PAUSED"))
+			.order_by(Alias::new("id"), Order::Asc);
+		let rows: Vec<Self> = lock_order::query_all_models(
+			tx,
+			LockResource::TaskExecutions,
+			ids.into_iter().map(LockKey::Uuid).collect(),
+			LockMode::NoKeyUpdate,
+			None,
+			query,
+			Some("id"),
+		)
+		.await?;
+		for row in rows.into_iter().filter(Self::waits_for_identity) {
+			// A disabled identity does not come back by itself: a person decides.
+			let mut causes = row.run_causes();
+			causes.wait(
+				aidash_domain::run_state::WaitKind::Person,
+				"external identity disabled",
+				None,
+			);
+			let causes = serde_json::to_value(causes)?;
+			lock_order::execute_update_for_mode(
+				tx,
+				LockResource::TaskExecutions,
+				vec![LockKey::Uuid(row.id)],
+				LockMode::NoKeyUpdate,
+				false,
+				|update| {
+					update
+						.value_expr(Alias::new("causes"), Expr::value(causes))
+						.and_where(Expr::col("id").eq(Expr::value(row.id)));
+				},
+			)
+			.await?;
+			crate::apps::execution::repositories::interventions::transition(
+				tx,
+				row.id,
+				aidash_domain::intervention::Recovery::NeedsDecision(
+					aidash_domain::intervention::Kind::IdentityDisabled,
+				),
+				"external identity disabled",
+			)
+			.await?
+			.defer_to_sweep();
 		}
 		Ok(())
 	}
 
-	/// The caller retains its credential and policy lease through this commit.
+	pub(crate) async fn resume_recovery(
+		&self,
+		tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+		deployment: &str,
+	) -> Result<aidash_domain::intervention::Recovery> {
+		if self.phase != RunPhase::Waiting {
+			return Ok(aidash_domain::intervention::Recovery::Automatic);
+		}
+		let (state, _) = aidash_domain::run_state::decode(
+			aidash_domain::RunPhase::Waiting,
+			self.pending.0.clone(),
+		)?;
+		crate::apps::execution::repositories::interventions::verify_wait_backing(
+			tx,
+			self.id,
+			&state,
+			aidash_domain::nodes::is_home(&self.home_node, deployment, &self.node),
+		)
+		.await?;
+		Ok(aidash_domain::intervention::Recovery::waiting(&state))
+	}
+
+	/// Works in the transaction that checked the credential and the policy, so
+	/// neither can end before the Run resumes.
 	pub(crate) async fn resume_identity_pause(
-		db: &crate::database::native::Pool,
-		scope: &aidash_application::tenancy::TenancyScope,
+		tx: &mut dyn TransactionExecutor,
 		id: Uuid,
+		deployment: &str,
 	) -> Result<bool> {
-		db.atomic(scope, async |tx| {
-			let row = Self::objects()
-				.filter(Self::field_id().eq(id))
-				.filter(Self::field_control().eq(RunControl::Paused))
-				.filter(Self::field_error().eq(Some("identity status unavailable".to_owned())))
-				.select_for_update()
-				.all_with_executor(tx)
-				.await
-				.map_err(FrameworkError::from)?
-				.pop();
-			let Some(mut row) = row else {
-				return Ok(false);
-			};
-			row.control = RunControl::Active;
-			row.error = None;
-			row.revision += 1;
-			row.updated_at = Utc::now();
-			Self::objects().update_with_conn(tx, &row).await?;
-			Ok(true)
+		let mut query = Query::select();
+		query
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new(Self::table_name()))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.and_where(Expr::col("control").eq("PAUSED"));
+		let row = lock_order::query_optional(
+			&mut *tx,
+			LockResource::TaskExecutions,
+			vec![LockKey::Uuid(id)],
+			LockMode::Update,
+			None,
+			query,
+			None,
+		)
+		.await?
+		.map(|row| {
+			serde_json::from_value::<Self>(QueryRow::from_backend_row(row.into_inner()).data)
 		})
-		.await
+		.transpose()?;
+		let Some(row) = row.filter(Self::waits_for_identity) else {
+			return Ok(false);
+		};
+		let mut causes = row.run_causes();
+		causes.current_wait = None;
+		let causes = serde_json::to_value(causes)?;
+		let next_revision = row.revision + 1;
+		let now = Utc::now();
+		lock_order::execute_update_for_mode(
+			&mut *tx,
+			LockResource::TaskExecutions,
+			vec![LockKey::Uuid(row.id)],
+			LockMode::NoKeyUpdate,
+			false,
+			|update| {
+				update
+					.value(Alias::new("control"), "ACTIVE")
+					.value_expr(Alias::new("causes"), Expr::value(causes))
+					.value_expr(Alias::new("revision"), Expr::value(next_revision))
+					.value_expr(Alias::new("updated_at"), Expr::value(now))
+					.and_where(Expr::col("id").eq(Expr::value(row.id)));
+			},
+		)
+		.await?;
+		let recovery = row.resume_recovery(tx, deployment).await?;
+		crate::apps::execution::repositories::interventions::transition(tx, id, recovery, "")
+			.await?
+			.defer_to_sweep();
+		Ok(true)
 	}
 }

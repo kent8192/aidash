@@ -332,7 +332,7 @@ impl Deferred {
 				tokio::time::Instant::now() < deadline,
 				"run stalled: phase={} error={:?} state={:?}",
 				run.phase(),
-				run.error,
+				run.causes,
 				run.state
 			);
 			tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -355,7 +355,7 @@ fn completed(run: &Run) {
 		run.phase(),
 		RunPhase::Completed,
 		"error={:?} state={:?}",
-		run.error,
+		run.causes,
 		run.state
 	);
 }
@@ -790,7 +790,7 @@ async fn deferred_revoked_binding_pauses_the_step_like_legacy(
 		outcomes.push((
 			failed.phase().to_string(),
 			failed.control,
-			failed.error.clone(),
+			failed.causes.wait_detail().map(str::to_owned),
 		));
 		let (status, result) = request(
 			&d.c.app,
@@ -850,20 +850,24 @@ async fn deferred_discovery_never_reveals_foreign_unbound_or_unapproved_entries(
 		)
 		.await
 		.unwrap();
-	aidash_server::authorization::Authorization {
-		pool: d.c.f.store.pool.clone(),
-	}
-	.set_catalog(
-		"globex",
-		&aidash_domain::nodes::NodeName::derived("globex"),
-		&aidash_server::registry::EntityRef {
-			id: "zebra-foreign".into(),
-			version: "1.0.0".into(),
-		},
-		0,
-		true,
-		"deployment_administrator",
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: d.c.f.store.pool.clone(),
+		}
+		.set_catalog(
+			outside,
+			"globex",
+			&aidash_domain::nodes::NodeName::derived("globex"),
+			&aidash_server::registry::EntityRef {
+				id: "zebra-foreign".into(),
+				version: "1.0.0".into(),
+			},
+			0,
+			true,
+			"deployment_administrator",
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	const FORGED: [&str; 5] = [
@@ -1243,7 +1247,12 @@ async fn deferred_run_message_catch_up_advertises_only_thread_read(
 	leased.observed_input_seq = summarized;
 	d.c.f
 		.store
-		.save_run(&TEST_FIXTURE, &leased, worker, "execution.message_received")
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			aidash_domain::run_state::RunEventKind::MessageReceived,
+		)
 		.await
 		.unwrap();
 	d.c.f
@@ -1372,7 +1381,7 @@ async fn legacy_agent_beside_deferred_keeps_legacy_tools_and_skill_record(
 			0 => Reply::Call("skill_list", json!({})),
 			1 => Reply::Call(
 				"skill_load",
-				json!({"skill_id":list[0]["skills"][0]["skill_id"],"expected_digest":list[0]["skills"][0]["digest"]}),
+				json!({"skill_id":list[0]["skills"][0]["skill_id"]}),
 			),
 			_ => Reply::Text("Loaded the legacy Skill."),
 		}
@@ -1456,11 +1465,11 @@ async fn legacy_skill_load_selects_by_skill_id_and_resumes_after_a_repeat_pause(
 	assert_eq!(paused.control, RunControl::Paused, "{paused:?}");
 	assert!(
 		paused
-			.error
-			.as_deref()
+			.causes
+			.wait_detail()
 			.is_some_and(|error| error.starts_with("Repeat Pause: skill_load")),
 		"{:?}",
-		paused.error
+		paused.causes
 	);
 	let context = durable(&paused);
 	let listed = &results(&context, "skill_list")[0]["skills"];
@@ -1586,43 +1595,25 @@ async fn deferred_skill_source_reenters_thinking_after_a_retryable_provider_erro
 	d.close().await;
 }
 
-/// A provider-proven overflow reduces the Run's window. A successful retry
+/// The mandatory request cannot be resent unchanged. A successful retry
 /// clears the episode. Repeated rejection pauses the Run with a context reason.
 #[rstest::rstest]
-#[case::accepted(true)]
-#[case::repeated(false)]
 #[tokio::test]
-async fn provider_context_overflow_recovers_or_pauses_the_run(
-	#[case] accepts_retry: bool,
+async fn provider_context_overflow_pauses_on_the_minimum_request(
 	#[future] scripted_core: Deferred,
 ) {
 	let d = Box::pin(scripted_core).await;
-	let mut attempted = false;
-	d.script(move |_, _| {
-		if attempted && accepts_retry {
-			return Reply::Text("Completed after the context overflow.");
-		}
-		attempted = true;
-		Reply::ContextOverflow
-	});
+	d.script(|_, _| Reply::ContextOverflow);
 	let run = d.delegate(d.c.task, "1.1.0").await;
 	let end = d.drive(run.id).await;
-	assert!(end.context.recovery.window_permille < 1000, "{end:?}");
-	let calls = d.requests().len();
-	if accepts_retry {
-		completed(&end);
-		assert_eq!(calls, 2);
-		assert_eq!(end.context.recovery.overflow_attempts, 0);
-	} else {
-		assert_eq!(end.control, RunControl::Paused, "{end:?}");
-		assert_eq!(
-			end.recovery.context_reason,
-			Some(aidash_domain::context::recovery::Failure::OverflowRetriesExhausted)
-		);
-		assert!((2..=3).contains(&calls), "{calls} provider requests");
-		d.step().await;
-		assert_eq!(d.requests().len(), calls, "a paused Run cannot retry");
-	}
+	assert_eq!(end.control, RunControl::Paused);
+	assert_eq!(end.context.recovery.rejected.len(), 1);
+	assert_eq!(
+		end.recovery.context_reason,
+		Some(aidash_domain::context::recovery::Failure::ContextUnreducible)
+	);
+	d.step().await;
+	assert_eq!(d.requests().len(), 1);
 	d.close().await;
 }
 
@@ -1748,8 +1739,8 @@ async fn a_hard_budget_limit_fences_the_next_model_request(
 		.await;
 	assert!(
 		stopped
-			.error
-			.as_deref()
+			.causes
+			.wait_detail()
 			.is_some_and(|message| message.contains(&budget.to_string())),
 		"{stopped:?}"
 	);
@@ -2065,21 +2056,48 @@ async fn a_run_whose_pinned_bindings_changed_fails_before_any_model_request(
 	let d = Box::pin(deferred_fixture).await;
 	let run = d.delegate(d.c.task, LEGACY).await;
 	assert!(run.context.binding_snapshot.is_some());
-	let changed = sqlx::query(
-		"UPDATE task_executions SET context = jsonb_set(context, $1::text[], $2::jsonb) WHERE id = $3",
+	let mut tx =
+		d.c.f
+			.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+	let changed = aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value_expr(
+					reinhardt::query::Alias::new("context"),
+					reinhardt::query::SimpleExpr::CustomWithExpr(
+						"jsonb_set(context, ?::text[], ?::jsonb)".into(),
+						vec![
+							reinhardt::query::Expr::value(
+								path.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+							)
+							.into(),
+							reinhardt::query::Expr::value(value.clone()).into(),
+						],
+					),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(run.id)),
+				);
+		},
 	)
-	.bind(path)
-	.bind(&value)
-	.bind(run.id)
-	.execute(d.c.f.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	assert_eq!(changed.rows_affected(), 1);
+	tx.commit().await.unwrap();
+	assert_eq!(changed, 1);
 
 	let failed = d.drive(run.id).await;
 
 	assert_eq!(failed.phase(), RunPhase::Failed, "{failed:?}");
-	let error = failed.error.as_deref().unwrap_or_default();
+	let error = failed.causes.end_detail().unwrap_or_default();
 	assert!(error.contains(reason), "{error}");
 	assert!(d.requests().is_empty(), "no model request was sent");
 	d.close().await;
@@ -2199,7 +2217,20 @@ async fn legacy_skill_read_supports_skill_id_and_digest_for_release_skills(
 	policy["subjects"][aidash_server::domain::qualified_agent(&node, "research", LEGACY)] =
 		json!({"kind":"agent","node":node.node});
 	common::replace_policy(&d.c.f.store, "acme", policy).await;
-	d.script(|_, context| {
+	use aidash_domain::capabilities::skills::SkillLoadOutcome;
+	let run = d.delegate(d.c.task, LEGACY).await;
+	let expected = run
+		.context
+		.binding_snapshot
+		.as_ref()
+		.unwrap()
+		.bindings
+		.iter()
+		.find(|binding| binding.identity.id == "aidash.skill-creator")
+		.unwrap()
+		.digest
+		.clone();
+	d.script(move |_, context| {
 		let list = results(context, "skill_list");
 		let skill = list.first().and_then(|value| {
 			value["skills"]
@@ -2213,7 +2244,7 @@ async fn legacy_skill_read_supports_skill_id_and_digest_for_release_skills(
 				let skill = skill.expect("release skill in skill_list");
 				Reply::Call(
 					"skill_load",
-					json!({"skill_id": skill["skill_id"], "expected_digest": skill["digest"]}),
+					json!({"skill_id": skill["skill_id"], "expected_digest": expected}),
 				)
 			}
 			2 => {
@@ -2222,7 +2253,7 @@ async fn legacy_skill_read_supports_skill_id_and_digest_for_release_skills(
 					"skill_read",
 					json!({
 						"skill_id": skill["skill_id"],
-						"digest": skill["digest"],
+						"digest": expected,
 						"path": "scripts/quick_validate.py",
 						"offset": 0,
 						"max_chars": 250
@@ -2232,10 +2263,16 @@ async fn legacy_skill_read_supports_skill_id_and_digest_for_release_skills(
 			_ => Reply::Text("Read release skill asset."),
 		}
 	});
-	let run = d.delegate(d.c.task, LEGACY).await;
 	let finished = d.drive(run.id).await;
 	completed(&finished);
 	let context = durable(&finished);
+	for tool in ["skill_list", "skill_load", "skill_read"] {
+		let output = results(&context, tool)[0];
+		assert!(!output.to_string().contains(r#""digest":"#), "{tool}");
+	}
+	let load: SkillLoadOutcome =
+		serde_json::from_value(results(&context, "skill_load")[0].clone()).unwrap();
+	assert!(matches!(load, SkillLoadOutcome::Release(receipt) if receipt.loaded));
 	let read = results(&context, "skill_read")[0].clone();
 	assert_eq!(read["status"], "completed", "{read}");
 	assert_eq!(read["path"], "scripts/quick_validate.py", "{read}");
@@ -2455,5 +2492,38 @@ async fn conducted_deferred_participant_uses_capability_search_load_and_skill_as
 			.is_some_and(|text| text.contains("def validate_skill") || !text.is_empty()),
 		"{asset}"
 	);
+	d.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn skill_http_endpoints_keep_pinned_digests_private(#[future] deferred_fixture: Deferred) {
+	let d = Box::pin(deferred_fixture).await;
+	let run = d.delegate(d.c.task, LEGACY).await;
+	let mut id = Value::Null;
+	for operation in ["list", "load", "read"] {
+		let input = match operation {
+			"list" => json!({}),
+			"load" => json!({"skill_id":id}),
+			_ => json!({"skill_id":id,"path":"SKILL.md"}),
+		};
+		let (status, output) = request(
+			&d.c.app,
+			&d.c.token,
+			"POST",
+			&format!("/api/executions/{}/skills/{operation}", run.id),
+			input,
+		)
+		.await;
+		assert_eq!(status, 200, "{operation}: {output}");
+		assert!(!output.to_string().contains(r#""digest":"#), "{operation}");
+		if operation == "list" {
+			id = output["skills"][0]["skill_id"].clone();
+			assert!(id.is_string());
+		} else {
+			assert_eq!(output["skill"]["skill_id"], id);
+			assert!(output["content"].as_str().unwrap().contains(DIRECT_BODY));
+		}
+	}
 	d.close().await;
 }

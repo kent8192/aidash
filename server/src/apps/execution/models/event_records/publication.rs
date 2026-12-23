@@ -6,8 +6,8 @@ use reinhardt::core::exception::{DatabaseError, DatabaseErrorKind};
 use reinhardt::db::backends::{TransactionExecutor, error::Result};
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait as _, IntoIden, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder, SimpleExpr,
+	Alias, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	SimpleExpr,
 };
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -34,25 +34,23 @@ impl Mode {
 }
 
 pub(super) const SEQUENCE_LOCK: i64 = 71003201;
-fn sequence_request() -> (String, Vec<reinhardt::db::backends::QueryValue>) {
-	let (sql, values) = Query::select()
-		.expr_as(
-			SimpleExpr::FunctionCall(
-				"pg_try_advisory_xact_lock".into_iden(),
-				vec![Expr::value(SEQUENCE_LOCK).into()],
-			),
-			Alias::new("locked"),
-		)
-		.build(PostgresQueryBuilder);
-	(sql, convert_values(values))
+
+fn lock_error(error: crate::Error) -> reinhardt::core::exception::Error {
+	match error {
+		crate::Error::Framework(inner) => inner,
+		other => DatabaseError::new(DatabaseErrorKind::Transaction, other.to_string()).into(),
+	}
 }
 
-#[cfg(test)]
-pub(super) async fn try_sequence(
-	tx: &mut dyn TransactionExecutor,
-) -> reinhardt::db::backends::error::Result<bool> {
-	let (sql, values) = sequence_request();
-	Ok(tx.fetch_one(&sql, values).await?.get("locked")?)
+pub(super) async fn try_sequence(tx: &mut dyn TransactionExecutor) -> Result<bool> {
+	crate::database::lock_order::try_advisory_xact(
+		tx,
+		crate::database::lock_order::LockResource::AdvisoryEventPublicationSequence,
+		crate::database::lock_order::LockKey::All,
+		vec![Expr::value(SEQUENCE_LOCK).into()],
+	)
+	.await
+	.map_err(lock_error)
 }
 
 pub(crate) const SETTING: &str = "aidash.event_publication";
@@ -177,13 +175,14 @@ impl Drop for Publication {
 impl Publication {
 	/// A SQL rejection at COMMIT (for example a deferred constraint) differs
 	/// from a lost reply. Preserve the original driver cause in both cases.
+	/// A transaction without events needs the same distinction: its changes
+	/// may be durable, so a caller must not repeat them as if they were lost.
 	pub(crate) fn committed(self, reply: Result<()>) -> Result<()> {
 		match reply {
 			Ok(()) => {
 				self.finished(true, true);
 				Ok(())
 			}
-			Err(cause) if self.0.is_none() => Err(cause),
 			Err(cause) => {
 				let rejected =
 					cause
@@ -201,7 +200,7 @@ impl Publication {
 				} else {
 					Err(DatabaseError::new(
 						DatabaseErrorKind::Transaction,
-						"event commit unconfirmed; reconcile the original operation",
+						"commit unconfirmed; reconcile the original operation",
 					)
 					.with_code("08007")
 					.with_source(cause)
@@ -316,7 +315,6 @@ impl Publication {
 			insert.returning(["id", "sequence"]);
 		}
 		let (sql, values) = insert.build(PostgresQueryBuilder);
-		let (lock, args) = sequence_request();
 		let attempt = self.0.insert(Attempt {
 			started,
 			stream: stats.get("stream")?,
@@ -328,7 +326,7 @@ impl Publication {
 			reply: None,
 			acquired: None,
 		});
-		let locked = tx.fetch_one(&lock, args).await?.get::<bool>("locked")?;
+		let locked = try_sequence(tx).await?;
 		attempt.reply = Some(Instant::now());
 		attempt.acquired = Some(locked);
 		if !locked {

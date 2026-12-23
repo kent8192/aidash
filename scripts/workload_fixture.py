@@ -24,6 +24,7 @@ def certificates(directory, *, infrastructure=False, workers=False):
 
         key("root")
         openssl("req", "-new", "-x509", "-key", "root.key", "-days", "1", "-subj", "/CN=fixture",
+                "-addext", "subjectKeyIdentifier=hash",
                 "-addext", "basicConstraints=critical,CA:TRUE,pathlen:1", "-addext", "keyUsage=critical,keyCertSign", "-out", "root.crt")
         profiles = [
             ("issuer", "/CN=fixture-issuer", "root", "basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign"),
@@ -42,7 +43,7 @@ def certificates(directory, *, infrastructure=False, workers=False):
         for name, subject, signer, extensions in profiles:
             key(name)
             openssl("req", "-new", "-key", name + ".key", "-subj", subject, "-out", "request")
-            (ca / "extensions").write_text(extensions)
+            (ca / "extensions").write_text(extensions + "\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\n")
             openssl("x509", "-req", "-in", "request", "-CA", signer + ".crt", "-CAkey", signer + ".key",
                     "-days", "1", "-extfile", "extensions", "-out", name + ".crt")
             if name != "issuer":

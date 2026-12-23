@@ -152,10 +152,19 @@ impl DecisionAuthority for FixtureDecision {
 
 #[async_trait]
 impl DecisionJournal for FixtureDecision {
-	async fn recover(&self, _: Uuid, _: &Boundary) -> Result<Vec<RecoveredAttempt>> {
+	async fn recover(
+		&self,
+		_: &mut crate::OutsideTx,
+		_: Uuid,
+		_: &Boundary,
+	) -> Result<Vec<RecoveredAttempt>> {
 		Ok(vec![])
 	}
-	async fn reserve(&self, record: &DispatchRecord) -> Result<Reservation> {
+	async fn reserve(
+		&self,
+		_: &mut crate::OutsideTx,
+		record: &DispatchRecord,
+	) -> Result<Reservation> {
 		if self
 			.backend
 			.0
@@ -173,13 +182,18 @@ impl DecisionJournal for FixtureDecision {
 	}
 	async fn finish_attempt(
 		&self,
+		_: &mut crate::OutsideTx,
 		_: &DispatchPermit,
 		_: Option<&BTreeMap<String, Probability>>,
 		_: AttemptStatus,
 	) -> Result<()> {
 		Ok(())
 	}
-	async fn commit_approval(&self, evidence: &ApprovalEvidence) -> Result<()> {
+	async fn commit_approval(
+		&self,
+		_: &mut crate::OutsideTx,
+		evidence: &ApprovalEvidence,
+	) -> Result<()> {
 		self.backend.record("decision.approval");
 		self.backend
 			.0

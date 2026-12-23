@@ -231,7 +231,8 @@ impl AgentConfig {
 	}
 	/// The resolved Exposure policy; omitted uses immediate exposure.
 	pub fn exposure_policy(&self) -> crate::exposure::ExposurePolicy {
-		self.exposure.unwrap_or_default()
+		self.exposure
+			.unwrap_or_else(crate::exposure::ExposurePolicy::from_omitted)
 	}
 	pub fn permits_builtin(&self, name: &str) -> bool {
 		let policy = self.exposure_policy();

@@ -1208,7 +1208,12 @@ async fn killed_after_ack_recovers_only_after_real_lease_expiry(
 	wait_count(&f, "state = 'claimed'", 1).await;
 	let leased = f.store.run(&TEST_FIXTURE, id).await.unwrap();
 	let owner = leased.lease_owner.unwrap();
-	let lease_until = leased.lease_until.unwrap();
+	let lease_until: chrono::DateTime<chrono::Utc> =
+		sqlx::query_scalar("SELECT until FROM run_leases WHERE run_id = $1")
+			.bind(id)
+			.fetch_one(f.store.pool.fixture_driver())
+			.await
+			.unwrap();
 	let stream = broker
 		.context
 		.get_stream(&broker.stream_name)

@@ -1,12 +1,22 @@
 use super::*;
+use crate::outside_tx::Within;
 use crate::ports::registry::workbench::profile::ProfileDraftScope;
 use aidash_domain::registry::{EntityRef, workbench::Draft};
 use async_trait::async_trait;
 use chrono::{TimeZone, Utc};
+use futures_util::future::BoxFuture;
 use rstest::rstest;
 use serde_json::{Value, json};
-use std::sync::Mutex;
+use std::{marker::PhantomData, sync::Mutex};
 use uuid::Uuid;
+
+async fn list(repository: &Repository, query: ProfileQuery) -> Result<Vec<ProfileSummary>> {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| super::list(repository, outside, query).await,
+	))
+	.await
+}
 #[derive(Default)]
 struct State {
 	active: bool,
@@ -117,11 +127,34 @@ impl ProfileRepository for Repository {
 	fn principal(&self) -> Principal {
 		self.principal.clone()
 	}
-	async fn begin_draft(&self) -> Result<Box<dyn ProfileDraftScope + '_>> {
-		let mut s = self.state.lock().unwrap();
-		s.active = true;
-		s.calls.push("begin");
-		Ok(Box::new(Scope(self)))
+	fn with_draft<'o>(
+		&'o self,
+		_outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn ProfileDraftScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			{
+				let mut s = self.state.lock().unwrap();
+				s.active = true;
+				s.calls.push("begin");
+			}
+			let mut scope = Scope(self);
+			let result = work(&mut scope, PhantomData).await;
+			if result.is_ok() {
+				let mut s = self.state.lock().unwrap();
+				s.committed = true;
+				s.calls.push("commit");
+			}
+			drop(scope);
+			result
+		})
 	}
 	async fn page(&self, tenant: &str) -> Result<Vec<TestProfile>> {
 		assert_eq!(tenant, "tenant");
@@ -229,12 +262,6 @@ impl ProfileDraftScope for Scope<'_> {
 		} else {
 			Err(Error::Forbidden)
 		}
-	}
-	async fn commit(self: Box<Self>) -> Result<()> {
-		let mut s = self.0.state.lock().unwrap();
-		s.committed = true;
-		s.calls.push("commit");
-		Ok(())
 	}
 }
 #[rstest]

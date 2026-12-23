@@ -3,6 +3,7 @@ use crate::apps::identity::models::{
 	AuthorizationBundle, AuthorizationCredential, DashboardSession,
 };
 use crate::apps::identity::services::{credential_cells, subject_credential_command::Host};
+use crate::database::cells::{CellRole, CrossCellPlan, CrossCellPrepared};
 use crate::{Error, Result};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::identity::credentials;
@@ -13,7 +14,7 @@ use reinhardt::DiResult;
 use reinhardt::Injectable;
 use reinhardt::InjectionContext;
 use reinhardt::db::backends::TransactionExecutor;
-use reinhardt::query::{Alias, Condition, Expr, LockType, PostgresQueryBuilder, Query};
+use reinhardt::query::{Alias, Condition, Expr, PostgresQueryBuilder, Query};
 use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
 use sha2::{Digest, Sha256};
 
@@ -117,9 +118,14 @@ impl Authorization {
 		// The token names its Tenant, so presenting it never reads across
 		// Tenants (ADR 0047).
 		let token = credentials::subject_token(&name);
+		let scope = TenancyScope::Tenant(name);
+		let mut cells = match host {
+			Some(host) => self.open_owner(host, &scope, tenant, subject).await?,
+			None => CrossCellPrepared::empty(),
+		};
 		let credential = self
 			.pool
-			.atomic(&TenancyScope::Tenant(name), async |tx| {
+			.atomic(&scope, async |tx| {
 				let snapshot = AuthorizationBundle::lock_snapshot(tx, tenant, false).await?;
 				if !enabled(&snapshot, subject) {
 					return Err(Error::Invalid(
@@ -152,16 +158,30 @@ impl Authorization {
 					credentials::validate_tenant_lifetime(lifetime, maximum)?;
 				}
 				issuance
-					.on_owner(
-						&host.layout,
-						tx,
-						&snapshot,
-						credential_cells::Connection::Host(host),
-					)
+					.on_owner(&host.layout, tx, &snapshot, &mut cells)
 					.await
 			})
 			.await?;
 		Ok(IssuedCredential { credential, token })
+	}
+
+	/// Open the Cell that owns `subject` before the home policy is locked.
+	async fn open_owner(
+		&self,
+		host: &Host<'_>,
+		scope: &TenancyScope,
+		tenant: &str,
+		subject: &str,
+	) -> Result<CrossCellPrepared> {
+		if host.layout.nodes.is_empty() {
+			return Ok(CrossCellPrepared::empty());
+		}
+		let policy = self.snapshot(tenant).await?;
+		let mut plan = CrossCellPlan::at_home(&host.layout.home, &self.pool);
+		if let Some(cell) = credential_cells::owner_away(&host.layout, &policy, subject) {
+			plan = plan.with(cell, CellRole::NodeOwner, &host.connect(cell).await?);
+		}
+		plan.open(scope).await
 	}
 
 	pub async fn credentials(&self, tenant: &str) -> Result<Vec<Credential>> {
@@ -226,6 +246,15 @@ impl Actor {
 			Self::DeploymentAdministrator => Ok(TenancyScope::Deployment(
 				aidash_application::tenancy::DeploymentScopeReason::DeploymentAdministration,
 			)),
+		}
+	}
+
+	/// The Subject behind the actor, who must belong to `tenant`. A Deployment
+	/// Administrator is in no Tenant.
+	pub(crate) fn in_tenant(&self, tenant: &str) -> Result<&SubjectIdentity> {
+		match self {
+			Self::Subject(identity) if identity.tenant == tenant => Ok(identity),
+			_ => Err(Error::Forbidden),
 		}
 	}
 }
@@ -403,16 +432,20 @@ impl SubjectIdentity {
 		crate::database::native::in_other_cell(self.check_binding(&pool)).await?;
 		let mut authority = pool.begin_in_cell(&self.tenancy()?).await?;
 		let snapshot = if local_bearer {
-			let current =
-				AuthorizationBundle::lock_snapshot(&mut *authority, &self.tenant, false).await?;
-			if current.revision != local.revision {
-				return Err(Error::Unavailable("Node policy is catching up".into()));
+			match AuthorizationBundle::lock_snapshot(&mut *authority, &self.tenant, false).await {
+				Ok(current) if current.revision != local.revision => {
+					Err(Error::Unavailable("Node policy is catching up".into()))
+				}
+				Ok(current) => self.lock_holder(tx, current, policy.as_ref()).await,
+				Err(error) => Err(error),
 			}
-			self.lock_holder(tx, current, policy.as_ref()).await?
 		} else {
-			self.lock_with_mode(&mut authority, false).await?
+			self.lock_with_mode(&mut authority, false).await
 		};
-		Ok((snapshot, Some(authority)))
+		match snapshot {
+			Ok(snapshot) => Ok((snapshot, Some(authority))),
+			Err(error) => Err(authority.abandon(error).await),
+		}
 	}
 
 	/// Locks this subject's credential and session under an already-held policy.
@@ -457,12 +490,41 @@ impl SubjectIdentity {
 		Ok(snapshot)
 	}
 
+	/// [`Self::lock_with_mode`] for a saved authority that may hold no
+	/// credential: a Node of the same Tenant acting for one of its subjects
+	/// (ADR 0064). Its policy and its subject are what keeps it valid.
+	pub(crate) async fn lock_saved(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+	) -> Result<Snapshot> {
+		if !self.credential_id.is_nil() {
+			return self.lock_with_mode(tx, false).await;
+		}
+		let snapshot = Authorization::load_with_mode(tx, &self.tenant, false).await?;
+		require_live_subject(&mut **tx, &snapshot, &self.subject).await?;
+		Ok(snapshot)
+	}
+
 	pub(super) async fn lock_under_policy(
 		&self,
 		tx: &mut crate::database::native::Transaction,
 		snapshot: &Snapshot,
 	) -> Result<()> {
 		self.lock_credential(tx).await?;
+		require_live_subject(&mut **tx, snapshot, &self.subject).await?;
+		self.session_current(tx, true).await
+	}
+
+	/// Re-validates the policy/session checks for a borrowed recipient that uses
+	/// the owner's already-locked Credential in the same transaction, avoiding
+	/// a redundant late `DashboardMappings` (530) probe when no mapping row existed.
+	pub(super) async fn recheck_same_credential(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		snapshot: &Snapshot,
+	) -> Result<()> {
+		let common_policy = tx.pool().dashboard_policy();
+		self.validate_common(tx, common_policy.as_ref()).await?;
 		require_live_subject(&mut **tx, snapshot, &self.subject).await?;
 		self.session_current(tx, true).await
 	}
@@ -544,11 +606,7 @@ impl SubjectIdentity {
 }
 
 impl HttpSession {
-	pub(crate) async fn current<E: TransactionExecutor + ?Sized>(
-		&self,
-		tx: &mut E,
-		lock: bool,
-	) -> Result<()> {
+	pub(crate) async fn current(&self, tx: &mut dyn TransactionExecutor, lock: bool) -> Result<()> {
 		if let Some(authority) = &self.common_authority {
 			authority
 				.check_interactive(
@@ -559,21 +617,35 @@ impl HttpSession {
 				.await?;
 		}
 		let mut query = Query::select();
-		query.column(Alias::new("id")).from(Alias::new("dashboard_sessions"))
-			.and_where(Expr::cust("id=$1 AND identity_id=$2 AND revoked_at IS NULL AND expires_at>clock_timestamp() AND last_activity_at>clock_timestamp()-$3::bigint*interval '1 second'"));
+		query
+			.column(Alias::new("id"))
+			.from(Alias::new("dashboard_sessions"))
+			.and_where(Expr::col("id").eq(Expr::value(self.id)))
+			.and_where(Expr::col("identity_id").eq(Expr::value(self.identity_id)))
+			.and_where(Expr::col("revoked_at").is_null())
+			.and_where(Expr::cust("expires_at > clock_timestamp()"))
+			.and_where(Expr::cust_with_values(
+				"last_activity_at > clock_timestamp() - ?::bigint * interval '1 second'",
+				[Expr::value(self.idle_seconds)],
+			));
 		if let Some(expires) = self.access_expires_at {
 			query.and_where(Expr::value(expires).gt(Expr::cust("clock_timestamp()")));
 		}
-		if lock {
-			query.lock(LockType::Share);
-		}
-		let valid: Option<Uuid> =
+		let valid: Option<Uuid> = if lock {
+			crate::database::lock_order::scalar_optional(
+				&mut *tx,
+				crate::database::lock_order::LockResource::DashboardSessions,
+				vec![crate::database::lock_order::LockKey::Uuid(self.id)],
+				crate::database::lock_order::LockMode::Share,
+				None,
+				query,
+			)
+			.await?
+		} else {
 			crate::database::native::query_scalar(&query.to_string(PostgresQueryBuilder))
-				.bind(self.id)
-				.bind(self.identity_id)
-				.bind(self.idle_seconds)
 				.scalar_optional(&mut *tx)
-				.await?;
+				.await?
+		};
 		if valid.is_none() {
 			return Err(Error::Unauthorized);
 		}

@@ -124,10 +124,9 @@ impl SemanticSearchRepository for Repository {
 		access.worker();
 		access.durable_audit = true;
 		access.read_grant = Some(grant);
-		let saved = crate::apps::knowledge::services::native_memory::SavedLease::from_lease(
-			Lease::Scoped(Box::new(access)),
-		)
-		.await?;
+		let saved =
+			crate::apps::knowledge::services::native_memory::SavedLease::from_access(access)
+				.await?;
 		Ok(Some(
 			crate::apps::knowledge::services::remote_memory::retrieve(
 				&self.runtime,

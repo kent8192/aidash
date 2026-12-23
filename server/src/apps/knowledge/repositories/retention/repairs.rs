@@ -109,7 +109,7 @@ pub(super) async fn viable(
 		.await
 		{
 			Ok(()) => return Ok(true),
-			Err(Error::Forbidden | Error::Conflict(_)) => {}
+			Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_)) => {}
 			Err(error) => return Err(error),
 		}
 	}

@@ -1,8 +1,5 @@
 use super::*;
-use crate::{
-	Error,
-	ports::semantic::run_context::{RunSemanticJournal, RunSemanticScope},
-};
+use crate::{Error, ports::semantic::run_context::RunSemanticScope};
 use aidash_domain::{
 	TaskStatus,
 	semantic::results::{Match, SearchResult},
@@ -30,10 +27,6 @@ struct State {
 }
 struct Repository(Arc<Mutex<State>>);
 struct Scope(Arc<Mutex<State>>);
-struct Journal {
-	state: Arc<Mutex<State>>,
-	committed: bool,
-}
 impl State {
 	fn record(&mut self, name: &str) -> Result<()> {
 		self.calls.push(name.into());
@@ -48,17 +41,6 @@ impl State {
 impl Drop for Scope {
 	fn drop(&mut self) {
 		self.0.lock().unwrap().calls.push("source_release".into());
-	}
-}
-impl Drop for Journal {
-	fn drop(&mut self) {
-		if !self.committed {
-			self.state
-				.lock()
-				.unwrap()
-				.calls
-				.push("journal_rollback".into());
-		}
 	}
 }
 #[fixture]
@@ -154,6 +136,7 @@ impl RunSemanticRepository for Repository {
 	}
 	async fn remote_context(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		task: &Task,
 		inputs: &[(InputRead, String)],
 		query: &str,
@@ -217,31 +200,24 @@ impl RunSemanticScope for Scope {
 			None => ThreadContext::Retrieved(state.local.clone()),
 		})
 	}
-	async fn begin_dependencies(&mut self) -> Result<Box<dyn RunSemanticJournal + '_>> {
+	async fn record_dependencies(
+		&mut self,
+		_outside: &mut crate::OutsideTx,
+		entries: &[(Uuid, i64)],
+	) -> Result<()> {
 		self.0.lock().unwrap().record("journal_begin")?;
-		Ok(Box::new(Journal {
-			state: self.0.clone(),
-			committed: false,
-		}))
-	}
-}
-#[async_trait]
-impl RunSemanticJournal for Journal {
-	async fn record(&mut self, entry: Uuid, revision: i64) -> Result<()> {
-		let pending = {
-			let mut state = self.state.lock().unwrap();
-			state.record("entry")?;
-			state.records.push((entry, revision));
-			state.pending == Some("entry")
-		};
-		if pending {
-			std::future::pending::<()>().await;
+		for &(entry, revision) in entries {
+			let pending = {
+				let mut state = self.0.lock().unwrap();
+				state.record("entry")?;
+				state.records.push((entry, revision));
+				state.pending == Some("entry")
+			};
+			if pending {
+				std::future::pending::<()>().await;
+			}
 		}
-		Ok(())
-	}
-	async fn commit(mut self: Box<Self>) -> Result<()> {
-		self.state.lock().unwrap().record("journal_commit")?;
-		self.committed = true;
+		self.0.lock().unwrap().record("journal_commit")?;
 		Ok(())
 	}
 }
@@ -265,7 +241,7 @@ async fn local_context_commits_every_dependency_before_releasing_source_authorit
 	assert_eq!(state.records, vec![(id(6), 2), (id(7), 3), (id(6), 2)]);
 	assert_eq!(
 		state.query.as_deref(),
-		Some("title 東京\ndescription\nline one\nline two\n\nlast")
+		Some("last\n\nline one\nline two\ntitle 東京\ndescription")
 	);
 	assert_eq!(state.budget, Some(123));
 	assert_eq!(
@@ -376,7 +352,7 @@ async fn a_remote_context_refreshes_admission_even_for_an_empty_home_response(
 	assert_eq!(state.calls, vec!["remote", "refresh"]);
 	assert_eq!(
 		state.query.as_deref(),
-		Some("title 東京\ndescription\nline one\nline two\n\nlast")
+		Some("last\n\nline one\nline two\ntitle 東京\ndescription")
 	);
 	assert_eq!(state.budget, Some(17));
 	assert!(state.records.is_empty());
