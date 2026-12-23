@@ -606,6 +606,7 @@ impl ExecutionAuthority for HarnessBackend {
 		}
 		Ok(HumanMediaBatch {
 			parts,
+			withheld: Vec::new(),
 			references,
 			through_seq: messages.last().map(|(seq, _)| *seq),
 			has_more: false,

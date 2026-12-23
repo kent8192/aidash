@@ -6071,7 +6071,7 @@ impl Guard {
 			}
 			drop(slot);
 			let batch = batch?;
-			let unchecked = checked.unchecked(&batch.parts);
+			let unchecked = checked.unchecked_batch(&batch);
 			if unchecked.is_empty() {
 				return Ok(batch);
 			}

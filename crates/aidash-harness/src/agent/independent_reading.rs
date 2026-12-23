@@ -1006,6 +1006,7 @@ mod tests {
 			Ok(HumanMediaBatch {
 				references: vec![],
 				parts: vec![],
+				withheld: vec![],
 				through_seq: None,
 				has_more: false,
 			})

@@ -108,7 +108,8 @@ async fn save_outage_wait(
 	assert_eq!(updated, 1);
 }
 
-/// Let a Run that waits for another Run's retry look at the Outage again now.
+/// Send a Run that waits for another Run's retry to the Outage's gate now. The
+/// wait forgets its Outage, so the scheduler does not hold it until its turn.
 #[allow(dead_code)] // Shared by the Provider and Context Compaction journeys.
 pub async fn wake_outage_member(store: &Store, run: &mut aidash_domain::Run) {
 	use aidash_domain::{RunState, WaitingState};
@@ -116,10 +117,14 @@ pub async fn wake_outage_member(store: &Store, run: &mut aidash_domain::Run) {
 	let RunState::Waiting(wait) = &mut run.state else {
 		panic!("expected a Provider wait: {run:?}");
 	};
-	let WaitingState::Outage { wake_at, .. } = wait.as_mut() else {
+	let WaitingState::Outage {
+		wake_at, outage_id, ..
+	} = wait.as_mut()
+	else {
 		panic!("expected a Provider Outage Wait: {wait:?}");
 	};
 	*wake_at = chrono::Utc::now();
+	*outage_id = None;
 	let mut tx = store
 		.pool
 		.begin(&aidash_application::tenancy::TEST_FIXTURE)

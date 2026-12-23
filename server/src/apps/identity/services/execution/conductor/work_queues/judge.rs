@@ -89,7 +89,7 @@ enum Decision {
 const READ_HOLD: &str = "A source or its read authority could not be verified.";
 fn unavailable(err: Error) -> Result<Decision> {
 	match err {
-		Error::Conflict(message) if message == evidence::STALE_MANIFEST => Ok(Decision::Changed),
+		ref stale if evidence::is_stale(stale) => Ok(Decision::Changed),
 		Error::Forbidden
 		| Error::ForbiddenBecause(_)
 		| Error::NotFound(_)
@@ -397,6 +397,8 @@ pub(crate) enum JudgeStepOutcome {
 enum ApplyOutcome {
 	Applied,
 	DeferredSlotFull,
+	/// The files a paid verdict rests on cannot be read again yet.
+	DeferredUnread,
 }
 
 #[derive(Clone)]
@@ -1405,7 +1407,15 @@ pub(crate) async fn settle_ready_items(
 	root_thread_id: Uuid,
 	nonblocking_lock: bool,
 ) -> Result<()> {
-	drive_settlement(outside, f, scope, root_thread_id, nonblocking_lock, None).await
+	Box::pin(drive_settlement(
+		outside,
+		f,
+		scope,
+		root_thread_id,
+		nonblocking_lock,
+		None,
+	))
+	.await
 }
 
 pub(super) async fn drive_settlement(
@@ -1416,7 +1426,7 @@ pub(super) async fn drive_settlement(
 	nonblocking_lock: bool,
 	deferred: Option<Error>,
 ) -> Result<()> {
-	drive_settlement_with_provider(
+	Box::pin(drive_settlement_with_provider(
 		outside,
 		f,
 		scope,
@@ -1432,7 +1442,7 @@ pub(super) async fn drive_settlement(
 				None,
 			)
 		},
-	)
+	))
 	.await
 }
 
@@ -1445,6 +1455,8 @@ enum LocalHandoff {
 		receipt: JudgeReceipt,
 		snapshot: evidence::Snapshot,
 	},
+	/// The evidence could not be read. No judgment was paid for.
+	Failure { error: String },
 }
 
 async fn drive_settlement_with_provider(
@@ -1470,7 +1482,7 @@ async fn drive_settlement_with_provider(
 	for _ in 0..MAX_SETTLE_PASSES {
 		let advanced = super::during_pass(
 			nonblocking_lock,
-			advance_under_lock_inner(
+			Box::pin(advance_under_lock_inner(
 				outside,
 				f,
 				scope,
@@ -1480,7 +1492,7 @@ async fn drive_settlement_with_provider(
 				&mut pass,
 				false,
 				Utc::now(),
-			),
+			)),
 		)
 		.await;
 		// Keep a busy recipient out of the rest of this activation without
@@ -1499,9 +1511,31 @@ async fn drive_settlement_with_provider(
 			Ok(None) => {}
 			Ok(Some(candidate)) => {
 				pass.judged.insert(candidate.item_task_id);
-				let plan = match evidence::collect(outside, f, scope, &candidate, nonblocking_lock)
-					.await
-				{
+				let collected = Box::pin(evidence::collect(
+					outside,
+					f,
+					scope,
+					&candidate,
+					nonblocking_lock,
+				))
+				.await;
+				let plan = match collected {
+					// Nothing is decided and nothing is written. The item stays
+					// ready, with its lease and paid receipt if it has them, and
+					// a later evaluation reads the settled files.
+					Err(err) if evidence::is_stale(&err) => continue,
+					Err(err) if evidence::is_runner_outage(&err) => {
+						if candidate.receipt.is_some() {
+							continue;
+						}
+						// The item's own bounded backoff spaces the next tries.
+						ExecutionPlan::LocalFastPath((
+							candidate,
+							LocalHandoff::Failure {
+								error: err.to_string(),
+							},
+						))
+					}
 					Err(err) => match unavailable(err) {
 						Ok(decision) => ExecutionPlan::LocalFastPath((
 							candidate,
@@ -1548,7 +1582,7 @@ async fn drive_settlement_with_provider(
 				};
 				// Only one of the two paths runs, and it borrows the root alone.
 				let root = &tokio::sync::Mutex::new(&mut *outside);
-				let step_result = leased_settlement::run_local_or_leased(
+				let step_result = Box::pin(leased_settlement::run_local_or_leased(
 					"wq_judge",
 					plan,
 					|(candidate, local)| async move {
@@ -1576,6 +1610,22 @@ async fn drive_settlement_with_provider(
 								)
 								.await?;
 							}
+							LocalHandoff::Failure { error } => {
+								let payload = JudgeRequestPayload {
+									outcome: JudgeRequestOutcome::Failure { error },
+									evidence: None,
+								};
+								enqueue_judge_handoff(
+									outside,
+									f,
+									scope,
+									&candidate,
+									&payload,
+									false,
+									RetryIntent::CrashOrContentionRecovery,
+								)
+								.await?;
+							}
 							LocalHandoff::Decision { decision, snapshot } => {
 								let payload =
 									JudgeRequestPayload::for_decision(&decision, snapshot.as_ref());
@@ -1598,13 +1648,13 @@ async fn drive_settlement_with_provider(
 						let outside: &mut aidash_application::OutsideTx = &mut held;
 						let reserved = match super::during_pass(
 							nonblocking_lock,
-							reserve_for_paid_judge(
+							Box::pin(reserve_for_paid_judge(
 								outside,
 								f,
 								scope,
 								&mut candidate,
 								nonblocking_lock,
-							),
+							)),
 						)
 						.await
 						{
@@ -1616,13 +1666,13 @@ async fn drive_settlement_with_provider(
 						}
 						// The evidence names its generation, and the reservation
 						// has just opened a new one.
-						let (outcome, snapshot) = match evidence::collect(
+						let (outcome, snapshot) = match Box::pin(evidence::collect(
 							outside,
 							f,
 							scope,
 							&candidate,
 							nonblocking_lock,
-						)
+						))
 						.await
 						{
 							Err(error) => (unavailable(error), None),
@@ -1630,7 +1680,7 @@ async fn drive_settlement_with_provider(
 								let outcome = match snapshot.refusal() {
 									Some(judgment) => Ok(Decision::Verdict(judgment)),
 									None => {
-										run_item_goal_judge(
+										Box::pin(run_item_goal_judge(
 											outside,
 											f,
 											scope,
@@ -1638,7 +1688,7 @@ async fn drive_settlement_with_provider(
 											&snapshot,
 											nonblocking_lock,
 											provider,
-										)
+										))
 										.await
 									}
 								};
@@ -1696,19 +1746,19 @@ async fn drive_settlement_with_provider(
 							}
 						}
 					},
-				)
+				))
 				.await;
 				match step_result {
 					Ok(path) => {
 						if path.into_inner() {
 							pass.wake = true;
 							if !nonblocking_lock {
-								crate::apps::execution::repositories::settle::drain_all(
+								Box::pin(crate::apps::execution::repositories::settle::drain_all(
 									outside,
 									f,
 									scope,
 									root_thread_id,
-								)
+								))
 								.await;
 							} else {
 								crate::apps::execution::repositories::settle::start(
@@ -1732,7 +1782,13 @@ async fn drive_settlement_with_provider(
 			&& !wake_failed
 			&& let Err(error) = super::during_pass(
 				nonblocking_lock,
-				super::continue_pending(outside, f, scope, root_thread_id, creator_run_id),
+				Box::pin(super::continue_pending(
+					outside,
+					f,
+					scope,
+					root_thread_id,
+					creator_run_id,
+				)),
 			)
 			.await
 		{
@@ -2468,15 +2524,15 @@ async fn advance_under_lock_inner(
 					{
 						pass.selected.insert(target.clone());
 						changed =
-							process_item_transition(access, f, &mut state, &creator_run, &target)
+							Box::pin(process_item_transition(access, f, &mut state, &creator_run, &target))
 								.await?;
-						pass.wake = process_cross_queue_handoff(
+						pass.wake = Box::pin(process_cross_queue_handoff(
 							access,
 							f,
 							&mut state,
 							&creator_run,
 							target,
-						)
+						))
 						.await?;
 					}
 					if !pass.selected.is_empty() {
@@ -2512,7 +2568,7 @@ async fn advance_under_lock_inner(
 					// receipt into a durable unknown-outcome JudgmentHold before
 					// choosing the next candidate, freeing its slot for siblings while
 					// preserving the no-redispatch fence on that exact generation.
-					if reconcile_expired_started_judge(
+					if Box::pin(reconcile_expired_started_judge(
 						access,
 						f,
 						&mut state,
@@ -2520,7 +2576,7 @@ async fn advance_under_lock_inner(
 						root_thread_id,
 						now,
 						pass,
-					)
+					))
 					.await?
 					{
 						persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await?;
@@ -2528,14 +2584,14 @@ async fn advance_under_lock_inner(
 					}
 					// Reserve a generation under the card lock. A crashed caller cannot keep the
 					// item forever, and a late reply cannot settle a subsequent generation.
-					chosen = next_judge_candidate_at(
+					chosen = Box::pin(next_judge_candidate_at(
 						access.tx.native_mut(),
 						&mut state,
 						creator_run.id,
 						root_thread_id,
 						&pass.judged,
 						now,
-					)
+					))
 					.await?;
 					if reserve_immediately
 						&& let Some(candidate) = &mut chosen
@@ -4532,6 +4588,14 @@ async fn apply_judgment_in_tx(
 		match current {
 			Ok(now) if now.fingerprint == before.fingerprint => decision,
 			Ok(_) => AppliedDecision::Changed,
+			// Keep the lease and the paid receipt: the evidence may prove
+			// unchanged once the checkpoint, the new Pod or the Runner has
+			// settled.
+			Err(err)
+				if is_paid && (evidence::is_stale(&err) || evidence::is_runner_outage(&err)) =>
+			{
+				return Ok(ApplyOutcome::DeferredUnread);
+			}
 			Err(err) => {
 				checked = unavailable(err)?;
 				AppliedDecision::from_decision(&checked)
@@ -5136,7 +5200,10 @@ pub(crate) async fn apply_next_card_judge_request(
 							.await?
 						}
 					};
-					if matches!(applied, ApplyOutcome::DeferredSlotFull) {
+					if matches!(
+						applied,
+						ApplyOutcome::DeferredSlotFull | ApplyOutcome::DeferredUnread
+					) {
 						access
 							.tx
 							.native_mut()
@@ -5627,6 +5694,8 @@ mod tests {
 				"dependency_wait",
 				Box::new(|| {
 					AppError::Port(Box::new(DependencyWait {
+						outage_id: None,
+						probes: true,
 						service: "Provider".into(),
 						reason: "plan_allowance".into(),
 						asked: None,

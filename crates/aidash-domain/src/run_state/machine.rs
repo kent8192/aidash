@@ -535,6 +535,8 @@ pub struct OutageWaitRequest {
 	pub short_retries_exhausted: bool,
 	pub cause: Option<String>,
 	pub asked: Option<String>,
+	/// The shared Outage the Run joined, when one coordinates its retries.
+	pub outage_id: Option<String>,
 	pub wait_kind: Option<WaitKind>,
 	pub wait_detail: Option<String>,
 	pub transient: Option<TransientError>,
@@ -1086,6 +1088,7 @@ fn apply_observation(
 						cadence,
 						cause,
 						asked,
+						outage_id,
 						..
 					} = wait.as_mut()
 					{
@@ -1095,6 +1098,7 @@ fn apply_observation(
 						*cadence = req.cadence;
 						*cause = req.cause;
 						*asked = req.asked;
+						*outage_id = req.outage_id;
 					} else {
 						// Activation wakes a non-outage wait no earlier than its retry.
 						slot.recovery.retry = Some(RetryState {
@@ -1113,6 +1117,7 @@ fn apply_observation(
 						cadence: req.cadence,
 						cause: req.cause,
 						asked: req.asked,
+						outage_id: req.outage_id,
 						resume,
 					}));
 				}

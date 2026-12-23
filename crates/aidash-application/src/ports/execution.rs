@@ -12,6 +12,7 @@ use aidash_domain::{
 	*,
 };
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
 use uuid::Uuid;
@@ -124,6 +125,10 @@ impl ToolSlots {
 pub struct HumanMediaBatch {
 	pub references: Vec<(i64, aidash_domain::media::MediaReference)>,
 	pub parts: Vec<ContentPart>,
+	/// Stored images and audio that `parts` only refers to. Their first bytes
+	/// are still to be checked: content that does not match its declared type
+	/// stops the step, also for a model that is not shown it.
+	pub withheld: Vec<aidash_domain::media::MediaHandle>,
 	pub through_seq: Option<i64>,
 	pub has_more: bool,
 }
@@ -340,6 +345,19 @@ pub trait ExecutionStore: Send + Sync {
 	async fn wait_events(&self, run: &Run, after: i64, filter: &WaitFilter) -> Result<WaitEvents>;
 	/// Number of locally created or delegated Tasks that remain unfinished.
 	async fn unfinished_owned_tasks(&self, run: &Run) -> Result<u64>;
+	/// Whether a Run waiting on a shared Outage may take its turn now.
+	async fn outage_turn(
+		&self,
+		_run: Uuid,
+		_outage_id: &str,
+		_now: DateTime<Utc>,
+	) -> Result<crate::ports::activation::OutageTurn> {
+		Ok(crate::ports::activation::OutageTurn::Now)
+	}
+	/// Release the worker lease without changing the Run or emitting an event.
+	async fn release_lease(&self, _run: Uuid, _token: Uuid) -> Result<()> {
+		Ok(())
+	}
 	/// Save a wait the Card Writer verifies first, in the same transaction
 	/// (ADR 0240 §6). A store without Conductor Requests saves it unchecked.
 	/// The store may adjust the Participant gate it saves (`pending_delivery`).

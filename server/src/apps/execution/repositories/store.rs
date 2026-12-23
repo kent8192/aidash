@@ -5414,6 +5414,24 @@ impl Store {
 		.map_err(|_| Error::Conflict("node is draining".into()))?
 		.value
 	}
+	pub(crate) async fn outage_turn(
+		&self,
+		scope: &TenancyScope,
+		run: Uuid,
+		outage_id: &str,
+		now: chrono::DateTime<chrono::Utc>,
+	) -> Result<aidash_application::ports::activation::OutageTurn> {
+		use reinhardt::query::{PostgresQueryBuilder, QueryStatementBuilder};
+		let (sql, values) = super::outages::turn_query(outage_id).build(PostgresQueryBuilder);
+		let values = reinhardt::db::orm::execution::convert_values(values);
+		let row = self
+			.pool
+			.atomic(scope, async |tx| {
+				Ok(tx.fetch_optional(&sql, values).await?)
+			})
+			.await?;
+		super::outages::turn(row, run, now)
+	}
 	pub(crate) async fn pause_for_execution(
 		&self,
 		run: impl Into<RunMetadata>,

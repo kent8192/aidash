@@ -1948,6 +1948,7 @@ async fn a_sleeping_run_waits_on_the_system(#[future] database: DatabaseFixture)
 		cadence: OutageCadence::Service,
 		cause: None,
 		asked: None,
+		outage_id: None,
 		resume: resume.clone(),
 	}));
 	let timer = RunState::Waiting(Box::new(WaitingState::Timer { wake_at, resume }));

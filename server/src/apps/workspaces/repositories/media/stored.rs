@@ -11,7 +11,7 @@ use crate::{
 	database::native,
 	store::Store,
 };
-use aidash_application::OutsideTx;
+use aidash_application::{OutsideTx, ports::execution::HumanMediaBatch};
 use aidash_domain::{
 	media::{MediaHandle, MediaSource, ModelMedia},
 	provider::{ContentPart, MEDIA_HEADER_BYTES, validate_media_header},
@@ -67,12 +67,23 @@ impl CheckedMedia {
 	/// The stored originals among `parts` that are not checked yet. A WAV this
 	/// Node rendered needs no check: its source had one.
 	pub(crate) fn unchecked(&self, parts: &[ContentPart]) -> Vec<MediaHandle> {
+		self.unchecked_among(parts, &[])
+	}
+
+	/// The same for the media of Run messages, with those the model is not
+	/// shown.
+	pub(crate) fn unchecked_batch(&self, batch: &HumanMediaBatch) -> Vec<MediaHandle> {
+		self.unchecked_among(&batch.parts, &batch.withheld)
+	}
+
+	fn unchecked_among(&self, parts: &[ContentPart], withheld: &[MediaHandle]) -> Vec<MediaHandle> {
 		parts
 			.iter()
 			.filter_map(|part| match part {
 				ContentPart::Handle(handle) => Some(handle.as_ref()),
 				_ => None,
 			})
+			.chain(withheld)
 			.filter(|handle| matches!(handle.source, MediaSource::BlobStore { .. }))
 			.filter(|handle| {
 				!self

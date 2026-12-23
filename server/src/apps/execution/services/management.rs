@@ -774,7 +774,7 @@ impl HarnessManagement {
 									)),
 									other => other.into(),
 								})?;
-								let unchecked = checked_ref.unchecked(&batch.parts);
+								let unchecked = checked_ref.unchecked_batch(&batch);
 								if !unchecked.is_empty() {
 									*needs_ref.lock().expect("media needs") =
 										Some(Needs::Check(unchecked));

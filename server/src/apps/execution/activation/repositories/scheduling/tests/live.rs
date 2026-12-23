@@ -365,6 +365,7 @@ async fn trigger_matches_domain_wake_schedule_and_marks_repair(
 				cadence: OutageCadence::Service,
 				cause: None,
 				asked: None,
+				outage_id: None,
 				resume: ResumeState::Ready(ReadyState {}),
 			})),
 			Default::default(),
@@ -1316,6 +1317,7 @@ async fn phase1_readonly_never_blocks_on_locked_rows_and_ranks_after_prefilter(
 			},
 			store.deployment.as_str(),
 			None,
+			None,
 		),
 	)
 	.await
@@ -1802,7 +1804,7 @@ async fn wake_deadlines_and_independent_waiting_audit_recover_omitted_page_two_r
 		capabilities: PersistedCapability::supported(),
 		holds_recoveries: false,
 	};
-	let batch = discover(&mut discovery, store.deployment.as_str(), None)
+	let batch = discover(&mut discovery, store.deployment.as_str(), None, None)
 		.await
 		.unwrap();
 	ro.rollback().await.unwrap();
