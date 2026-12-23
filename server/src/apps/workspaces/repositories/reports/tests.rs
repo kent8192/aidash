@@ -40,6 +40,8 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+// The egress tests load the same counter privately.
+#[allow(clippy::duplicate_mod)]
 #[path = "../../../execution/tests/support/statements.rs"]
 mod statements;
 

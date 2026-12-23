@@ -16,7 +16,7 @@ use reinhardt::query::{
 	Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 };
 use std::{ops::Range, sync::Arc, time::Duration};
-use tokio::{io::AsyncReadExt, sync::Notify};
+use tokio::sync::Notify;
 
 #[derive(Default)]
 struct DelayedReceipt {
@@ -197,7 +197,7 @@ async fn another_writer_can_publish_while_the_first_put_awaits_its_receipt(
 		Collection::Retained,
 	);
 	sweep.commit().await.unwrap();
-	let (id, published) = sealed.publish_in(&mut *second, "acme").await.unwrap();
+	let (_, published) = sealed.publish_in(&mut *second, "acme").await.unwrap();
 	second.commit().await.unwrap();
 	assert_eq!(published, hash);
 	blobs.resume.notify_one();
@@ -206,16 +206,10 @@ async fn another_writer_can_publish_while_the_first_put_awaits_its_receipt(
 		.expect("the first receipt must settle")
 		.unwrap()
 		.unwrap();
-	assert_eq!(abandoned.digest(), hash);
+	assert_eq!(abandoned.hash, hash);
 	drop(abandoned);
 	first.rollback().await.unwrap();
 
-	let pending = Query::select()
-		.column("id")
-		.from("core_blob_uploads")
-		.and_where(Expr::col("tenant").eq("acme"))
-		.limit(1)
-		.to_string(PostgresQueryBuilder);
 	// The reservation goes first, whatever the store does, and the marker last.
 	for table in ["core_blob_uploads", "core_blob_deletions"] {
 		tokio::time::timeout(Duration::from_secs(10), async {
@@ -239,12 +233,7 @@ async fn another_writer_can_publish_while_the_first_put_awaits_its_receipt(
 		.unwrap_or_else(|_| panic!("a row stayed in {table}"));
 	}
 	assert_eq!(blobs.deletes.load(std::sync::atomic::Ordering::SeqCst), 1);
-	assert!(
-		!blobs
-			.exists("acme", abandoned.parse().unwrap())
-			.await
-			.unwrap()
-	);
+	assert!(!blobs.exists("acme", hash.parse().unwrap()).await.unwrap());
 }
 
 fn db_error(

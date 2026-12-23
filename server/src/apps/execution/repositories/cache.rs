@@ -199,10 +199,7 @@ impl Store {
 					.pool
 					.scoped_with(outside, &scope, async |tx| {
 						let executor = tx.as_mut();
-						native::query(&sql)
-							.fetch_one(&mut *executor)
-							.await
-							.map_err(Error::from)
+						native::query(&sql).fetch_one(&mut *executor).await
 					})
 					.await
 			})

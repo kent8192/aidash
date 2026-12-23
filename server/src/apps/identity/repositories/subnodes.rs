@@ -236,8 +236,7 @@ impl CreateScope for Creation<'_> {
 			query,
 			None,
 		)
-		.await
-		.map_err(crate::Error::from)?
+		.await?
 		.ok_or(aidash_application::Error::Forbidden)?;
 		let row = reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner());
 		let phase: String = row.get("phase").ok_or(crate::Error::Forbidden)?;
@@ -1303,8 +1302,7 @@ impl Management<'_> {
 						.and_where(Expr::col("id").eq(Expr::value(task.id)));
 				},
 			)
-			.await
-			.map_err(crate::Error::from)?;
+			.await?;
 			crate::apps::identity::services::run_inputs::record_run_read(
 				self.access.tx.as_mut(),
 				run.id,
@@ -1331,8 +1329,7 @@ impl Management<'_> {
 						.and_where(Expr::col("tenant").eq(Expr::value(tenant)));
 				},
 			)
-			.await
-			.map_err(crate::Error::from)?;
+			.await?;
 		}
 		if let Some(predecessor) = predecessor_layer_task {
 			crate::apps::execution::repositories::task_pods::hand_over(

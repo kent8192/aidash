@@ -103,6 +103,7 @@ impl Management {
 		}
 		Ok(())
 	}
+	#[allow(clippy::too_many_arguments)]
 	async fn authorize(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
@@ -135,6 +136,7 @@ impl Management {
 	/// An authorized mutation attempt may commit preliminary metadata even
 	/// when its final result is an error. Keep the decision-audit failure
 	/// separate once `access.require` has allowed the mutation.
+	#[allow(clippy::too_many_arguments)]
 	async fn authorize_operation(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
@@ -224,6 +226,7 @@ impl Management {
 	/// The Provider Authorization write path: exchanges the code under a live
 	/// `provider_credential.create` or `.rotate` decision. This service never
 	/// sees Key Material; it flows from the exchange port into the Store.
+	#[allow(clippy::too_many_arguments)]
 	pub async fn complete_authorization(
 		&self,
 		outside: &mut aidash_application::OutsideTx,

@@ -848,10 +848,10 @@ pub(crate) async fn page(
 			continue;
 		}
 		let exempt = decay::exempt(
-			&unit,
+			unit,
 			decay,
 			usage.try_get("pinned")?,
-			live_support(lease, &unit).await?,
+			live_support(lease, unit).await?,
 		);
 		let eligible = last
 			.unwrap_or(unit.learned_at)

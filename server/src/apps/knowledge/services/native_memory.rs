@@ -632,6 +632,7 @@ async fn operate_staged_held(
 	reopened: &mut bool,
 ) -> Result<Outcome> {
 	use super::super::repositories::{candidates, memory_scope::NativePhases, publications};
+	#[allow(clippy::large_enum_variant)]
 	enum Prepared {
 		Done(Outcome),
 		Run {
@@ -1374,15 +1375,13 @@ async fn run_shared_recall_once(
 				&bank,
 				&run.home_node,
 				&binding.bank.tenant,
-			) {
-			if !saved
-				.scoped(outside, store, run.thread_id, async |lease| {
-					super::super::repositories::sharing::may_read(lease, run.thread_id, &bank).await
-				})
-				.await?
-			{
-				continue;
-			}
+			) && !saved
+			.scoped(outside, store, run.thread_id, async |lease| {
+				super::super::repositories::sharing::may_read(lease, run.thread_id, &bank).await
+			})
+			.await?
+		{
+			continue;
 		}
 		let mut delivered = Vec::new();
 		let mut scores = HashMap::new();

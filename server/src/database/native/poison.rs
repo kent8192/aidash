@@ -182,6 +182,7 @@ fn framework(error: crate::Error) -> FrameworkError {
 }
 
 impl Remembering {
+	#[cfg(test)]
 	pub(in crate::database) fn new(inner: Box<dyn TransactionExecutor>) -> Self {
 		Self::new_with_disposal(inner, None)
 	}
@@ -241,8 +242,7 @@ impl Remembering {
 			crate::database::disposal::select_backend_identity(&mut select);
 			let (sql, values) = select.build(PostgresQueryBuilder);
 			let row = self.inner.fetch_one(&sql, convert_values(values)).await?;
-			let identity = crate::database::disposal::BackendIdentity::from_row(&row)
-				.map_err(FrameworkError::from)?;
+			let identity = crate::database::disposal::BackendIdentity::from_row(&row)?;
 			self.disposal = crate::database::disposal::take_slot_with_probe(
 				identity,
 				Some(Arc::clone(probe_options)),

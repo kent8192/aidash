@@ -609,7 +609,7 @@ impl Locked {
 		self.row.due_at = self.state.due_at();
 		self.row.updated_at = now;
 		ExternalAgentProfile::objects()
-			.save_with_executor(tx, &mut self.row)
+			.save_with_executor(tx, &self.row)
 			.await
 			.map_err(db_err)?;
 		Ok(())
@@ -840,7 +840,7 @@ async fn subscribe(
 		wait.delivered_at = None;
 		wait.created_at = created_at;
 		ExternalAgentProfileWait::objects()
-			.save_with_executor(tx, &mut wait)
+			.save_with_executor(tx, &wait)
 			.await
 			.map_err(db_err)?;
 		return Ok(subscription);
@@ -1547,7 +1547,7 @@ pub(crate) async fn run_hold(
 		wait.status = WAIT_DELIVERED.into();
 		wait.delivered_at = Some(now);
 		ExternalAgentProfileWait::objects()
-			.save_with_executor(tx, &mut wait)
+			.save_with_executor(tx, &wait)
 			.await
 			.map_err(db_err)?;
 	}

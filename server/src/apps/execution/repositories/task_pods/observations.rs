@@ -792,7 +792,7 @@ fn apply_base_update_decision(
 	base: &BaseObservation,
 	now: DateTime<Utc>,
 ) -> Result<Option<DateTime<Utc>>> {
-	if !(base.update_pending || !base.compatible) {
+	if !base.update_pending && base.compatible {
 		return Ok(None);
 	}
 	let uid = base.pod_uid.to_string();

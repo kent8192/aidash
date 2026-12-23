@@ -46,12 +46,6 @@ impl Reader<'_> {
 			Self::ReadOnly(tx) => tx.fetch_optional(sql, params).await,
 		}
 	}
-	async fn fetch_all(&mut self, sql: &str, params: Vec<QueryValue>) -> Result<Vec<Row>> {
-		match self {
-			Self::Write(tx) => Ok(tx.fetch_all(sql, params).await?),
-			Self::ReadOnly(tx) => tx.fetch_all(sql, params).await,
-		}
-	}
 }
 
 pub(crate) trait Executor: Send {
@@ -193,8 +187,8 @@ const CANDIDATE_LIMIT: u64 = 128;
 /// Index-backed sound-superset union of candidate Run IDs (ADR 0257):
 /// 1. `immediate` / `repair` rows (`task_executions_wake_immediate_idx`)
 /// 2. due `timed` rows (`task_executions_wake_timed_idx`)
-/// 3a. due `run_activations` with explicit `due_at` (`run_activations_due_eligible_idx`)
-/// 3b. immediate pending `run_activations` with `due_at IS NULL` (`run_activations_immediate_pending_idx`)
+///    3a. due `run_activations` with explicit `due_at` (`run_activations_due_eligible_idx`)
+///    3b. immediate pending `run_activations` with `due_at IS NULL` (`run_activations_immediate_pending_idx`)
 /// 4. input-waitable `WAITING` rows with unread `run_inputs` (`task_executions_input_wait_idx` + `run_inputs_run_seq_idx`)
 ///
 /// `UNION` deduplicates per Run before joining `task_executions` and computing per-Card `row_number()`.
@@ -685,9 +679,7 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 		&mut self,
 		candidate: &RawRun,
 	) -> aidash_application::Result<Option<RawRun>> {
-		self.rollback_candidate_savepoint()
-			.await
-			.map_err(Error::from)?;
+		self.rollback_candidate_savepoint().await?;
 		self.tx
 			.executor()
 			.savepoint(CANDIDATE_SAVEPOINT)
@@ -715,13 +707,11 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 		let Some(row) = row else {
 			// A row that moved or changed eligibility concurrently can
 			// also disappear. Count the skip, never infer a lock owner.
-			self.rollback_candidate_savepoint()
-				.await
-				.map_err(Error::from)?;
+			self.rollback_candidate_savepoint().await?;
 			crate::database::sweep::observe("activation_candidates", candidate.metadata.id, true);
 			return Ok(None);
 		};
-		let run = raw(row.into_inner()).map_err(Error::from)?;
+		let run = raw(row.into_inner())?;
 		crate::database::sweep::observe("activation_candidates", run.metadata.id, false);
 		Ok(Some(run))
 	}
@@ -836,14 +826,10 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 		// The lease row first: a renewal that won since the scan keeps the Run,
 		// and nothing is written (#1847).
 		if !RunLease::take(self.tx.executor(), run.id, token, seconds).await? {
-			self.rollback_candidate_savepoint()
-				.await
-				.map_err(Error::from)?;
+			self.rollback_candidate_savepoint().await?;
 			return Ok(None);
 		}
-		self.release_candidate_savepoint()
-			.await
-			.map_err(Error::from)?;
+		self.release_candidate_savepoint().await?;
 		let stored_pending = run.stored_pending()?;
 		let Some(row) = crate::database::lock_order::execute_update_returning_optional(
 			self.tx.executor(),
@@ -913,14 +899,10 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 		seconds: i32,
 	) -> aidash_application::Result<Option<RunMetadata>> {
 		if !RunLease::take(self.tx.executor(), run.id, token, seconds).await? {
-			self.rollback_candidate_savepoint()
-				.await
-				.map_err(Error::from)?;
+			self.rollback_candidate_savepoint().await?;
 			return Ok(None);
 		}
-		self.release_candidate_savepoint()
-			.await
-			.map_err(Error::from)?;
+		self.release_candidate_savepoint().await?;
 		let Some(row) = crate::database::lock_order::execute_update_returning_optional(
 			self.tx.executor(),
 			crate::database::lock_order::LockResource::TaskExecutions,

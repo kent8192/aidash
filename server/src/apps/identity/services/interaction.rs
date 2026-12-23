@@ -541,6 +541,7 @@ enum AnswerInput {
 	Setting(aidash_domain::setting_requests::Answer),
 }
 
+#[allow(clippy::large_enum_variant)]
 enum AnswerPlan {
 	Done(HumanRequest),
 	CheckHandover {

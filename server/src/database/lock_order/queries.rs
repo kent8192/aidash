@@ -934,6 +934,7 @@ pub async fn try_advisory_xact_shared(
 }
 
 /// Execute a locked `SELECT ... FOR <mode> [NOWAIT|SKIP LOCKED]` returning all rows.
+#[allow(clippy::too_many_arguments)]
 pub async fn query_all(
 	tx: &mut dyn TransactionExecutor,
 	resource: LockResource,

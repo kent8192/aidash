@@ -1389,6 +1389,7 @@ async fn coordinate_for_topology_inner(
 
 /// Execute the idempotent two-phase coordinator state machine for a prepared
 /// `CoordinationStart`. Holds no database transaction across Federation calls.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn coordinate_migration(
 	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,

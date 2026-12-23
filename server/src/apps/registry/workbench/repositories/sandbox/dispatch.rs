@@ -34,7 +34,7 @@ impl RealDispatchRepository for Repository {
 		let tenant_secrets = self.store.tenant_secrets.clone();
 		let capabilities = self.store.capabilities.clone();
 		Box::pin(async move {
-			let tenancy = actor.tenancy().map_err(crate::Error::from)?;
+			let tenancy = actor.tenancy()?;
 			pool.scoped_boxed(outside, &tenancy, move |tx, _within| {
 				Box::pin(async move {
 					let mut scope = Scope {
