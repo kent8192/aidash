@@ -149,6 +149,22 @@ impl AgentResult {
 		}
 	}
 
+	/// Add ways forward this Run has to an error. A success takes none.
+	pub fn offering(self, means: impl IntoIterator<Item = Means>) -> Self {
+		match self {
+			Self::Rejected { error } => Self::Rejected {
+				error: error.offering(means),
+			},
+			Self::Failed { error } => Self::Failed {
+				error: error.offering(means),
+			},
+			Self::Uncertain { error } => Self::Uncertain {
+				error: error.offering(means),
+			},
+			result @ (Self::Done { .. } | Self::Waiting { .. }) => result,
+		}
+	}
+
 	pub fn explanation(&self) -> Option<&Explanation> {
 		match self {
 			Self::Done { .. } | Self::Waiting { .. } => None,

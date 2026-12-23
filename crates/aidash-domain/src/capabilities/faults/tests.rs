@@ -37,7 +37,7 @@ fn words() -> String {
 #[case(
 	PodFault::RetiredFileTool { name: "file_write".into() },
 	FaultKind::NotFound, "retired_tool", "retired file tool: file_write",
-	"This file tool is retired. shell and apply_patch change Scratch Space files.", FAILS
+	"This file tool is retired.", FAILS
 )]
 #[case(
 	PodFault::BindingChanged,
@@ -584,13 +584,13 @@ fn words() -> String {
 	PodFault::CapabilityNotLoaded { alias: "shell".into() },
 	FaultKind::Invalid, "capability_not_loaded",
 	"capability shell is not loaded; use capability_load",
-	"The capability shell is not loaded. capability_load loads a capability.", FAILS
+	"The capability shell is not loaded.", MAY
 )]
 #[case(
 	PodFault::CapabilityNotLoaded { alias: "not a name".into() },
 	FaultKind::Invalid, "capability_not_loaded",
 	"capability not a name is not loaded; use capability_load",
-	"The capability is not loaded. capability_load loads a capability.", FAILS
+	"The capability is not loaded.", MAY
 )]
 #[case(
 	PodFault::CapabilityRequestRefused { words: words() },
@@ -753,7 +753,7 @@ fn run_time_words_of_a_fault_are_quoted(
 	FaultKind::Invalid,
 	MAY,
 	true,
-	"The Scratch Space has too little room left for this write. du -sh in a shell shows what uses it."
+	"The Scratch Space has too little room left for this write. du -sh shows what uses the space."
 )]
 #[case(
 	RunnerAnswer::CommandConflict,
@@ -761,7 +761,7 @@ fn run_time_words_of_a_fault_are_quoted(
 	FaultKind::Invalid,
 	FAILS,
 	false,
-	"That operation ID already holds a command with other arguments. One ID names one command, whose state shell_poll reads."
+	"That operation ID already holds a command with other arguments. One ID names one command."
 )]
 #[case(
 	RunnerAnswer::CommandNotFound,
@@ -769,7 +769,7 @@ fn run_time_words_of_a_fault_are_quoted(
 	FaultKind::NotFound,
 	FAILS,
 	false,
-	"No operation of this Run has that operation ID. process_list lists this Run's processes."
+	"No operation of this Run has that operation ID."
 )]
 #[case(
 	RunnerAnswer::NotBackground,
@@ -777,7 +777,7 @@ fn run_time_words_of_a_fault_are_quoted(
 	FaultKind::NotFound,
 	FAILS,
 	false,
-	"That operation ID is not a Background process. process_list lists this Run's processes."
+	"That operation ID is not a Background process."
 )]
 #[case(
 	RunnerAnswer::CommandRefused,
@@ -801,7 +801,7 @@ fn run_time_words_of_a_fault_are_quoted(
 	FaultKind::Invalid,
 	FAILS,
 	false,
-	"This Scratch Space has no interpreter for code_interpreter. A shell command can show which interpreters are installed."
+	"This Scratch Space has no interpreter for code_interpreter."
 )]
 #[case(
 	RunnerAnswer::BrowserNotStarted,
@@ -1277,4 +1277,18 @@ fn every_tool_of_this_family_has_its_receipts_read_here() {
 			assert!(covers(name), "{name}");
 		}
 	}
+}
+
+#[rstest]
+#[case(agent_code!("command_not_found"), &["process_list"])]
+#[case(agent_code!("not_background"), &["process_list"])]
+#[case(agent_code!("process_unavailable"), &["process_list"])]
+#[case(agent_code!("command_conflict"), &["shell_poll"])]
+#[case(agent_code!("retired_tool"), &["shell", "apply_patch"])]
+#[case(agent_code!("scratch_disk_full"), &["shell"])]
+#[case(agent_code!("python_unavailable"), &["shell"])]
+#[case(agent_code!("copy_would_disclose"), &["file_read"])]
+#[case(agent_code!("invalid_path"), &[])]
+fn a_way_forward_is_offered_by_operation(#[case] code: AgentCode, #[case] operations: &[&str]) {
+	assert_eq!(ways(code), operations);
 }

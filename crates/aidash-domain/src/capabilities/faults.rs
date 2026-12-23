@@ -162,26 +162,22 @@ impl RunnerAnswer {
 				"The request does not fit the fields and limits of the tool's schema. A file read from offset 0 with max_bytes 65536 fits them."
 			),
 			Self::ScratchDiskFull => statement!(
-				"The Scratch Space has too little room left for this write. du -sh in a shell shows what uses it."
+				"The Scratch Space has too little room left for this write. du -sh shows what uses the space."
 			),
 			Self::CommandConflict => statement!(
-				"That operation ID already holds a command with other arguments. One ID names one command, whose state shell_poll reads."
+				"That operation ID already holds a command with other arguments. One ID names one command."
 			),
-			Self::CommandNotFound => statement!(
-				"No operation of this Run has that operation ID. process_list lists this Run's processes."
-			),
-			Self::NotBackground => statement!(
-				"That operation ID is not a Background process. process_list lists this Run's processes."
-			),
+			Self::CommandNotFound => statement!("No operation of this Run has that operation ID."),
+			Self::NotBackground => statement!("That operation ID is not a Background process."),
 			Self::CommandRefused => statement!(
 				"The Runner did not accept the command. A command runs only while the Run is active."
 			),
 			Self::PodProcessLimit => statement!(
 				"The Task Pod is at its process limit. A command that starts fewer processes at once fits it."
 			),
-			Self::PythonUnavailable => statement!(
-				"This Scratch Space has no interpreter for code_interpreter. A shell command can show which interpreters are installed."
-			),
+			Self::PythonUnavailable => {
+				statement!("This Scratch Space has no interpreter for code_interpreter.")
+			}
 			Self::BrowserNotStarted => statement!(
 				"The browser was not started. Browser calls are answered after it has started."
 			),
@@ -473,7 +469,7 @@ impl PodFault {
 				format!("retired file tool: {name}"),
 				agent_code!("retired_tool"),
 				statement!(
-					"This file tool is retired. shell and apply_patch change Scratch Space files."
+					"This file tool is retired."
 				),
 				FailsAgain,
 			),
@@ -1127,14 +1123,14 @@ impl PodFault {
 				agent_code!("capability_not_loaded"),
 				match ToolName::parse(alias) {
 					Some(tool) => statement!(
-						"The capability {tool} is not loaded. capability_load loads a capability.",
+						"The capability {tool} is not loaded.",
 						tool = tool
 					),
 					None => statement!(
-						"The capability is not loaded. capability_load loads a capability."
+						"The capability is not loaded."
 					),
 				},
-				FailsAgain,
+				MaySucceed,
 			),
 			Self::CapabilityRequestRefused { words } => Row::new(
 				Invalid,
@@ -1599,6 +1595,19 @@ pub fn covers(name: &str) -> bool {
 			| "live_preview_start"
 			| "live_preview_stop"
 	) || crate::browser::is_browser_tool(name)
+}
+
+/// The host operations that are a way forward from the result code `code`. A result offers
+/// the ones the Run has in `available`, so no statement names a tool the Run may not have.
+pub fn ways(code: AgentCode) -> &'static [&'static str] {
+	match code.as_str() {
+		"command_not_found" | "not_background" | "process_unavailable" => &["process_list"],
+		"command_conflict" => &["shell_poll"],
+		"retired_tool" => &["shell", "apply_patch"],
+		"scratch_disk_full" | "python_unavailable" => &["shell"],
+		"copy_would_disclose" => &["file_read"],
+		_ => &[],
+	}
 }
 
 /// Whether a stored operation or a blocked receipt says that something ran.
