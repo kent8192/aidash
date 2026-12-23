@@ -3,6 +3,7 @@ use crate::{
 	Error, OutsideTx, Result,
 	ports::registry::workbench::inspection::{InspectionRepository, with_inspection},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	RunMetadata,
 	identity::Principal,
@@ -88,7 +89,7 @@ pub async fn inspect(
 		Box::pin(async move {
 			// Agent versions are Tenant content (ADR 0029).
 			if !matches!(scope.principal(), Principal::Subject { .. }) {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed));
 			}
 			scope.require_inspection(&reference).await?;
 			let entry = scope.effective(&reference).await?;

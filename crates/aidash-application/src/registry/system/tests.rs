@@ -4,6 +4,7 @@ use crate::ports::{
 	Credentials,
 	registry::{CoreToolCatalog, DefinitionLookup, DefinitionWriter},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::decision::{Hook, Mode};
 use aidash_domain::{
 	capabilities::CoreCapabilities,
@@ -579,7 +580,9 @@ fn the_builtin_approval_judge_is_refused_as_a_registry_definition() {
 	// No Tenant publishes or replaces an `aidash.` definition.
 	assert!(matches!(
 		reject_owner_definition(&entry),
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::ForbiddenBecause(
+			ForbiddenReason::ActorNotAllowed
+		))
 	));
 	assert!(!is_builtin(&entry));
 
@@ -1466,7 +1469,9 @@ impl CoreToolCatalog for PackageContracts {
 		if descriptor.provider.starts_with(self.0) {
 			Ok(())
 		} else {
-			Err(crate::Error::Forbidden)
+			Err(crate::Error::ForbiddenBecause(
+				ForbiddenReason::PolicyDenied,
+			))
 		}
 	}
 }

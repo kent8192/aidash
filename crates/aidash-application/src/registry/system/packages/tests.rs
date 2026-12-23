@@ -1,5 +1,6 @@
 use super::*;
 use crate::ports::registry::CoreToolCatalog;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	capabilities::CoreCapabilities, provider::ToolSpec, tool::providers::requires_runner,
 };
@@ -150,7 +151,7 @@ fn owners_cannot_declare_research_node_providers() {
 	};
 	assert!(matches!(
 		crate::registry::system::reject_owner_definition(&entry),
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
 	));
 }
 

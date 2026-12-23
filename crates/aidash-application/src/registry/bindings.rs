@@ -3,6 +3,7 @@ use crate::{
 	Error, Result,
 	ports::bindings::{BindingCatalog, ProviderCatalog},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	agent_plugin::{AgentPluginRef, PinnedAgentPlugin},
 	registry::{Entry, bindings::*},
@@ -493,7 +494,7 @@ pub async fn resolve_with_model(
 				&descriptor,
 				&contract,
 			) {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 			}
 			if aidash_domain::tool::configurator::TOOLS.contains(&descriptor.operation.as_str())
 				&& (remote
@@ -501,7 +502,7 @@ pub async fn resolve_with_model(
 					|| agent.version != super::system::configurator::VERSION
 					|| agent.registry_deployment != descriptor.registry_deployment)
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed));
 			}
 			excluded_reason = memory_exclusion(origin, &descriptor.operation, memory_provider)?;
 			if remote

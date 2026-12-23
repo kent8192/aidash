@@ -6,6 +6,7 @@ use crate::{
 		with_retention,
 	},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	identity::Principal,
 	policy::{Evaluation, Resource},
@@ -38,10 +39,10 @@ pub async fn require(
 	action: &str,
 ) -> Result<()> {
 	let Principal::Subject { tenant, subject } = scope.principal() else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed));
 	};
 	if tenant != incident.tenant {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	scope.lock_identity().await?;
 	let decision=scope.evaluate(&incident.tenant,&Evaluation {
@@ -50,7 +51,7 @@ pub async fn require(
 	if decision.allowed {
 		Ok(())
 	} else {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	}
 }
 pub async fn create(
@@ -105,7 +106,9 @@ pub async fn list(
 	reference: EntityRef,
 ) -> Result<Vec<Incident>> {
 	let tenant = match repository.principal() {
-		Principal::DeploymentAdministrator => return Err(Error::Forbidden),
+		Principal::DeploymentAdministrator => {
+			return Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed));
+		}
 		Principal::Subject { tenant, .. } => Some(tenant),
 	};
 	with_incident(repository, outside, |scope, _within| {

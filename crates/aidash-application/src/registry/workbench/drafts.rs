@@ -4,6 +4,7 @@ use crate::{
 	Error, OutsideTx, Result,
 	ports::registry::workbench::{DraftRepository, with_draft},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::registry::workbench::{
 	CreateDraft, Draft, SaveDraft, check_content, new_draft_defaults,
 };
@@ -104,7 +105,7 @@ pub async fn list<R: DraftRepository>(
 	};
 	// Drafts are Tenant content: a Deployment Administrator lists none (#484).
 	let Principal::Subject { tenant, .. } = actor else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed));
 	};
 	with_draft(repository, outside, |scope, _within| {
 		Box::pin(async move {
@@ -180,7 +181,7 @@ pub async fn duplicate<R: DraftRepository>(
 				id,
 				tenant: original.tenant.clone(),
 				owner: match &actor {
-					Principal::DeploymentAdministrator => return Err(Error::Forbidden),
+					Principal::DeploymentAdministrator => return Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed)),
 					Principal::Subject { subject, .. } => subject.clone(),
 				},
 				revision: 1,
