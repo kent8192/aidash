@@ -92,20 +92,26 @@ pub fn execution(
 				.register(&tenant, serde_json::from_value(entry).unwrap())
 				.await
 				.unwrap();
-			authorization
-				.set_catalog(
-					"acme",
-					&aidash_domain::nodes::NodeName::derived("acme"),
-					&EntityRef {
-						id: id.into(),
-						version: "1.0.0".into(),
-					},
-					0,
-					true,
-					"deployment_administrator",
-				)
-				.await
-				.unwrap();
+			aidash_server::database::run_owner(aidash_server::database::run_root(
+				async |outside| {
+					authorization
+						.set_catalog(
+							outside,
+							"acme",
+							&aidash_domain::nodes::NodeName::derived("acme"),
+							&EntityRef {
+								id: id.into(),
+								version: "1.0.0".into(),
+							},
+							0,
+							true,
+							"deployment_administrator",
+						)
+						.await
+				},
+			))
+			.await
+			.unwrap();
 		}
 		// The first Subject Credential of a Tenant comes from the host (#484).
 		let subject = subject_client.await;

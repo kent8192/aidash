@@ -1,8 +1,9 @@
 //! Agent Drive operations derive their scope from admitted executions.
-use super::{index, jobs, repository as db, transfer};
+use super::{jobs, repository as db, transfer};
 use crate::apps::execution::capabilities::serializers::contracts::{
 	ReadRepresentation as Representation, SearchMode, ToolFileRead,
 };
+use crate::apps::execution::capabilities::services::extraction;
 use crate::{Error, Result, authorization::access::Access, store::Store};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::{Run, nodes::NodeName};
@@ -33,7 +34,27 @@ pub struct Status {
 	pub job_id: Uuid,
 }
 
+/// `drive_copy`, which streams with no transaction open, so it takes the
+/// access. A copy places the Task Pod outside every transaction (ADR 0255
+/// §4): without `placed`, what its lease's owner places, it hands the
+/// placement back as [`crate::Error::OutsideTransaction`].
+pub(crate) async fn copy(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	access: Access,
+	run: &Run,
+	input: Value,
+	placed: Option<crate::apps::execution::repositories::operations::pods::OutsideDone>,
+) -> Result<Value> {
+	let input = match serde_json::from_value(input) {
+		Ok(input) => input,
+		Err(error) => return access.finish(Err(error.into())).await,
+	};
+	super::copy::copy(outside, store, access, run, input, placed).await
+}
+
 pub(crate) async fn invoke(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	mut access: Access,
 	run: &Run,
@@ -46,21 +67,18 @@ pub(crate) async fn invoke(
 	}
 	if name == "drive_publish" {
 		let input = serde_json::from_value(input)?;
-		return jobs::publish(store, access, run, input, key).await;
+		return jobs::publish(outside, store, access, run, input, key).await;
 	}
 	if name == "drive_copy" {
-		// The copy streams with no transaction open, so it takes the access.
-		let input = match serde_json::from_value(input) {
-			Ok(input) => input,
-			Err(error) => return access.finish(Err(error.into())).await,
-		};
-		return super::copy::copy(store, access, run, input).await;
+		return copy(outside, store, access, run, input, None).await;
 	}
 	let result = match name {
-		"drive_search" => {
-			index::search(store, &mut access, run, serde_json::from_value(input)?).await
-		}
-		"file_read" => read(store, &mut access, run, input).await,
+		"drive_search" => Err(Error::Invalid(
+			"drive_search must run through its phased executor".into(),
+		)),
+		"file_read" => read(store, &mut access, run, input, None)
+			.await
+			.and_then(Read::ready),
 		"file_search" => files(store, &mut access, run, input).await,
 		"drive_publish_status" => {
 			let input: Status = serde_json::from_value(input)?;
@@ -71,7 +89,32 @@ pub(crate) async fn invoke(
 	access.finish(result).await
 }
 
-async fn read(store: &Store, access: &mut Access, run: &Run, input: Value) -> Result<Value> {
+pub(crate) enum Read {
+	Ready(Value),
+	Draw {
+		entry: Uuid,
+		plan: Box<extraction::DrawPage>,
+	},
+}
+
+impl Read {
+	/// Only the worker owning the outer lease can dispatch a draw. A
+	/// settlement must finish with a value, never a second Runner request.
+	pub(crate) fn ready(self) -> Result<Value> {
+		match self {
+			Self::Ready(value) => Ok(value),
+			Self::Draw { .. } => Err(Error::Conflict("FILE_CHANGED".into())),
+		}
+	}
+}
+
+pub(crate) async fn read(
+	store: &Store,
+	access: &mut Access,
+	run: &Run,
+	input: Value,
+	drawn: Option<(Uuid, Box<extraction::DrawnPage>)>,
+) -> Result<Read> {
 	let input: ToolFileRead = serde_json::from_value(input)?;
 	let Some(location) = input.drive.filter(|_| {
 		input.file_id.is_none()
@@ -87,6 +130,7 @@ async fn read(store: &Store, access: &mut Access, run: &Run, input: Value) -> Re
 	let pin = prefix || input.pin_snapshot.unwrap_or(false);
 	let node = store.deployment.parse_tool_node(&location.node)?;
 	let (mut drive, grant) = db::drive(access, &node, false).await?;
+	let file = (!prefix).then_some(location.path.as_str());
 	let version = if pin {
 		// Pinning contends with retention. Release that lock before loading a
 		// manifest, streaming file bytes or drawing a PDF page.
@@ -96,23 +140,45 @@ async fn read(store: &Store, access: &mut Access, run: &Run, input: Value) -> Re
 		if !grant.authority().reads(drive.closed, path) {
 			return lease.finish(Err(Error::Forbidden)).await;
 		}
-		let result =
-			super::dependencies::version(&mut lease, run, &drive, &grant, location.version, true)
-				.await;
+		let result = super::dependencies::version(
+			&mut lease,
+			run,
+			&drive,
+			&grant,
+			location.version,
+			true,
+			file,
+		)
+		.await;
 		lease.finish(result).await?.0
 	} else {
-		super::dependencies::version(access, run, &drive, &grant, location.version, false)
+		super::dependencies::version(access, run, &drive, &grant, location.version, false, file)
 			.await?
 			.0
 	};
 	if prefix {
 		return super::dependencies::prefix(access, run, &drive, &grant, &location.path, version)
-			.await;
+			.await
+			.map(Read::Ready);
 	}
 	let path = aidash_domain::drive::path(&location.path)?;
 	let Some(entry) = db::find_file(access, &drive, &grant, path, Some(version)).await? else {
 		super::dependencies::record(access, run, &drive, path, version, false, &[]).await?;
-		return Ok(json!({"status":"absent","path":path,"version":version}));
+		if drawn.is_some() {
+			return Err(Error::Conflict("FILE_CHANGED".into()));
+		}
+		return Ok(Read::Ready(
+			json!({"status":"absent","path":path,"version":version}),
+		));
+	};
+	// A replacement can have the same bytes but a new publication and
+	// source grant. Keep the original entry as well as the page digest.
+	let drawn = match drawn {
+		Some((expected, _)) if expected != entry.id => {
+			return Err(Error::Conflict("FILE_CHANGED".into()));
+		}
+		Some((_, page)) => Some(page),
+		None => None,
 	};
 	super::dependencies::record(
 		access,
@@ -155,9 +221,9 @@ async fn read(store: &Store, access: &mut Access, run: &Run, input: Value) -> Re
 				input.visual.unwrap_or_default(),
 				model.require_media_types(["image/png"]).is_err(),
 			)?;
-			page_image(store, access, &grant, &entry, &node, &target).await
+			page_image(store, access, &grant, &entry, &node, &target, drawn).await
 		}
-		Representation::Metadata => Ok(serde_json::to_value(entry.file)?),
+		Representation::Metadata => Ok(Read::Ready(serde_json::to_value(entry.file)?)),
 		Representation::Text => {
 			let offset = input.offset.unwrap_or(0) as u64;
 			let size = entry.file.size as u64;
@@ -183,8 +249,10 @@ async fn read(store: &Store, access: &mut Access, run: &Run, input: Value) -> Re
 				(start + adjustment as u64, text.to_owned())
 			};
 			let next = start + text.len() as u64;
-			Ok(json!({"file":entry.file, "content":text, "encoding":"utf8",
-					"offset":start, "next_offset": (next < size).then_some(next)}))
+			Ok(Read::Ready(
+				json!({"file":entry.file, "content":text, "encoding":"utf8",
+					"offset":start, "next_offset": (next < size).then_some(next)}),
+			))
 		}
 		Representation::ModelInput => {
 			// No size of its own: a provider that refuses the image says so as
@@ -196,13 +264,45 @@ async fn read(store: &Store, access: &mut Access, run: &Run, input: Value) -> Re
 					"model_input requires an image and its exact digest".into(),
 				));
 			}
-			Ok(
+			Ok(Read::Ready(
 				json!({"status": "completed", "metadata": entry.file, "selection": {
 					"drive_entry": entry.id, "expected_digest": entry.file.digest
 				}}),
-			)
+			))
 		}
 	}
+}
+
+/// The Drive file an External Agent seat's item declares as input, read as the
+/// seat's own Run. Like `file_read`, it records what the Run depends on.
+pub(crate) async fn seat_file(
+	store: &Store,
+	access: &mut Access,
+	run: &Run,
+	node: &str,
+	path: &str,
+) -> Result<(db::Grant, db::Entry)> {
+	if !run.is_local(store.deployment.as_str()) {
+		return Err(Error::Forbidden);
+	}
+	let node = store.deployment.parse_tool_node(node)?;
+	let (drive, grant) = db::drive(access, &node, false).await?;
+	let (version, _) =
+		super::dependencies::version(access, run, &drive, &grant, None, false, None).await?;
+	let path = aidash_domain::drive::path(path)?;
+	let entry = db::file(access, &drive, &grant, path, Some(version)).await?;
+	super::dependencies::record(
+		access,
+		run,
+		&drive,
+		path,
+		version,
+		false,
+		std::slice::from_ref(&entry),
+	)
+	.await?;
+	db::record_reads(access, run, [entry.id]).await?;
+	Ok((grant, entry))
 }
 
 /// Return the effective start relative to the fetched window and a complete UTF-8 slice.
@@ -267,32 +367,97 @@ async fn page_image(
 	entry: &db::Entry,
 	node: &NodeName,
 	target: &aidash_domain::capabilities::extraction::PageTarget,
-) -> Result<Value> {
-	use crate::apps::execution::capabilities::services::extraction;
-	let mut source = extraction::BlobSource::new(
+	drawn: Option<Box<extraction::DrawnPage>>,
+) -> Result<Read> {
+	let source = extraction::BlobSource::new(
 		store,
 		&grant.tenant,
 		&entry.file.digest,
 		entry.file.size as u64,
 	)
 	.await?;
-	let view = extraction::render_page(store, access, &mut source, target).await?;
+	let view = match extraction::render_page(store, access, source, drawn, target).await? {
+		extraction::Page::Ready(view) => view,
+		extraction::Page::Draw(plan) => {
+			return Ok(Read::Draw {
+				entry: entry.id,
+				plan,
+			});
+		}
+	};
+
+	Ok(Read::Ready(drive_page_result(entry, node, target, view)))
+}
+fn drive_page_result(
+	entry: &db::Entry,
+	node: &NodeName,
+	target: &aidash_domain::capabilities::extraction::PageTarget,
+	view: aidash_domain::capabilities::extraction::PageView,
+) -> Value {
 	let mut result =
 		aidash_application::capabilities::files::document_view(target, view, |page_image| {
 			aidash_domain::media::PageImageSelection {
 				page_image,
 				page: target.page,
-				source_path: format!("Drive {node}:{}", entry.file.path),
+				origin: aidash_domain::media::PageImageOrigin::Drive {
+					node: node.to_string(),
+					path: entry.file.path.trim_matches('/').into(),
+					entry_id: entry.id,
+				},
 				visual: (target.visual != Default::default()).then(|| target.visual.clone()),
 				source_digest: entry.file.digest.clone(),
-				drive_entry: Some(entry.id),
-				reference_document: None,
-				thread_attachment: None,
 			}
 		});
 	result["status"] = json!("completed");
 	result["file"] = json!(entry.file);
-	Ok(result)
+	result
+}
+#[test]
+fn rendered_drive_page_binds_only_the_requested_node_and_version() {
+	use aidash_domain::{
+		capabilities::extraction::{PageTarget, PageView, RenderedPage},
+		media::ModelMedia,
+		tool::builtin_contract,
+		topology::{EvidenceRequirement, EvidenceSource},
+	};
+	let node = NodeName::parse("able-oak-abcd1234").unwrap();
+	let entry = db::Entry {
+		id: Uuid::new_v4(),
+		file: aidash_domain::drive::File {
+			path: "books/a.pdf".into(),
+			digest: "doc".into(),
+			size: 512,
+			media_type: "application/pdf".into(),
+			added_in_version: 1,
+		},
+		removed_in_version: None,
+		indexed: true,
+	};
+	let target = PageTarget::new(Some(2), Default::default(), false).unwrap();
+	let view = PageView::Image(RenderedPage {
+		digest: "image".into(),
+		size: 64,
+		page_count: Some(3),
+	});
+	let mut result = drive_page_result(&entry, &node, &target, view);
+	let mut call = json!({"drive":{"node":node,"path":"/books/a.pdf/"},"page":2,"representation":"page_image","expected_digest":"doc"});
+	let behavior = builtin_contract("file_read").unwrap().behavior;
+	let Some(ModelMedia::PageImage(selection)) =
+		behavior.model_media_selection(&call, &result).unwrap()
+	else {
+		panic!("missing rendered page")
+	};
+	let req:EvidenceRequirement=serde_json::from_value(json!({"kind":"independent_reading","source":{"kind":"drive","node":node,"path":"books/a.pdf"},"page":2,"participants":["a","b"]})).unwrap();
+	assert!(
+		matches!(req,EvidenceRequirement::IndependentReading{source:EvidenceSource::Bound(source),page,..} if source==selection.origin.source_ref()&&page==selection.page)
+	);
+	call["drive"]["node"] = json!("able-oak-abcd1235");
+	assert!(behavior.model_media_selection(&call, &result).is_err());
+	call["drive"]["node"] = json!(node);
+	result["selection"]["source_digest"] = json!("new");
+	assert!(behavior.model_media_selection(&call, &result).is_err());
+	result["selection"] = json!({});
+	assert!(behavior.model_media_selection(&call, &result).is_err());
 }
 /// Drive content one `file_search` call reads. Above it the call returns what
 /// it found with a cursor, so a search of a large Drive answers in parts
@@ -380,7 +545,9 @@ async fn files(store: &Store, access: &mut Access, run: &Run, input: Value) -> R
 		}
 		let grant = match db::grant(access, &NodeName::parse(&drive.node)?).await {
 			Ok(grant) if grant.authority().reads(drive.closed, "") => grant,
-			Ok(_) | Err(Error::NotFound(_) | Error::Forbidden) => continue,
+			Ok(_) | Err(Error::NotFound(_) | Error::Forbidden | Error::ForbiddenBecause(_)) => {
+				continue;
+			}
 			Err(error) => return Err(error),
 		};
 		let mut entries_query = db::snapshot(&drive, &grant.tenant, drive.head)?;
@@ -587,6 +754,29 @@ fn binary_media(media_type: &str) -> bool {
 /// beside it (#1168). The request body still carries the whole image: no size
 /// of Aidash's own bounds it, and a provider that refuses it says so as
 /// `provider_input_too_large` (#1168 decision 12, ADR 0146).
+/// Metadata-only lookup for a selected Drive image (no full bytes loaded, ADR 0246).
+pub(crate) async fn model_file_metadata(
+	access: &mut Access,
+	selection: &aidash_domain::media::DriveFileSelection,
+) -> Result<aidash_domain::drive::File> {
+	if !db::source_visible(access, selection.drive_entry).await? {
+		return Err(Error::Forbidden);
+	}
+	let tenant = access.identity.tenant.clone();
+	let query = db::select("drive_entries", &tenant)
+		.and_where(db::col("id").eq(Expr::value(selection.drive_entry)))
+		.to_owned();
+	let file = db::rows::<db::Entry>(access.tx.as_mut(), &query)
+		.await?
+		.pop()
+		.ok_or_else(|| Error::NotFound("Drive file not found".into()))?
+		.file;
+	if file.digest != selection.expected_digest || !file.media_type.starts_with("image/") {
+		return Err(Error::Conflict("Drive model image changed".into()));
+	}
+	Ok(file)
+}
+
 pub(crate) async fn model_file(
 	store: &Store,
 	access: &mut Access,

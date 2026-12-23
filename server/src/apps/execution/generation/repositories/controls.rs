@@ -26,14 +26,14 @@ pub(crate) struct NativeControls {
 	pub actor: Actor,
 	pub principal: Principal,
 }
-struct Scope {
-	runtime: Federation,
-	access: Box<Access>,
+struct Scope<'a> {
+	runtime: &'a Federation,
+	access: &'a mut Access,
 }
-impl Scope {
+impl Scope<'_> {
 	fn lifecycle(&mut self) -> NativeLifecycle<'_> {
 		NativeLifecycle {
-			runtime: &self.runtime,
+			runtime: self.runtime,
 			transaction: &mut self.access.tx,
 		}
 	}
@@ -43,104 +43,110 @@ impl GenerationControls for NativeControls {
 	fn principal(&self) -> &Principal {
 		&self.principal
 	}
-	async fn visible_shared(&self, tenant: &str, id: Uuid) -> aidash_application::Result<bool> {
+	async fn visible_shared(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		id: Uuid,
+	) -> aidash_application::Result<bool> {
 		let Actor::Subject(identity) = &self.actor else {
 			return Err(aidash_application::Error::Forbidden);
 		};
 		if identity.tenant != tenant {
 			return Err(aidash_application::Error::Forbidden);
 		}
-		let mut access = Access::begin(&self.runtime.store, identity).await?;
-		let result = async {
+		Access::scoped_deciding(outside, &self.runtime.store, identity, async |access| {
 			let job = crate::generation::lifecycle::load(&mut access.tx, tenant, id).await?;
 			aidash_application::generation::visibility::visible(
-				&mut crate::bootstrap::generation_visibility_scope(&mut access),
+				&mut crate::bootstrap::generation_visibility_scope(access),
 				&job,
 			)
 			.await
 			.map_err(Error::from)
-		}
-		.await;
-		access
-			.finish_deciding(result)
-			.await
-			.map_err(aidash_application::Error::from)
+		})
+		.await
+		.map_err(aidash_application::Error::from)
 	}
-	async fn begin(
-		&self,
-		scope: &TenancyScope,
-	) -> aidash_application::Result<Box<dyn GenerationControlScope>> {
-		// Generation requests are Tenant content: only a Subject controls them (#484).
-		let Actor::Subject(identity) = &self.actor else {
-			return Err(aidash_application::Error::Forbidden);
-		};
-		if identity.tenancy()? != *scope {
-			return Err(aidash_application::Error::Forbidden);
-		}
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut aidash_application::OutsideTx,
+		scope: &'o TenancyScope,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn GenerationControlScope,
+					aidash_application::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<
+					's,
+					aidash_application::Result<()>,
+				> + Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, aidash_application::Result<()>> {
 		use aidash_domain::generation::requests::Action;
-		let access = Box::new(
-			Access::begin_change(
-				&self.runtime.store,
-				identity,
-				&[Action::Approve, Action::Stop, Action::Delete]
-					.map(|action| action.authorization()),
-			)
-			.await?,
+		let Actor::Subject(identity) = &self.actor else {
+			return Box::pin(async { Err(aidash_application::Error::Forbidden) });
+		};
+		match identity.tenancy() {
+			Ok(actual) if actual == *scope => {}
+			Ok(_) => return Box::pin(async { Err(aidash_application::Error::Forbidden) }),
+			Err(error) => return Box::pin(async move { Err(error.into()) }),
+		}
+		let runtime = &self.runtime;
+		let actions =
+			[Action::Approve, Action::Stop, Action::Delete].map(|action| action.authorization());
+		let fut = Access::scoped_boxed_change(
+			outside,
+			&runtime.store,
+			identity,
+			Some(&actions),
+			move |access, _within| {
+				Box::pin(async move {
+					let mut scope = Scope { runtime, access };
+					work(&mut scope, std::marker::PhantomData)
+						.await
+						.map_err(Error::from)
+				})
+			},
 		);
-		Ok(Box::new(Scope {
-			runtime: self.runtime.clone(),
-			access,
-		}))
+		Box::pin(async move { fut.await.map_err(Into::into) })
 	}
 	fn notify(&self) {
 		self.runtime.notify.notify_waiters();
 	}
 }
 #[async_trait]
-impl GenerationControlScope for Scope {
+impl GenerationControlScope for Scope<'_> {
 	async fn visible_row(&mut self, job: &Request) -> aidash_application::Result<bool> {
-		let access = &mut self.access;
 		aidash_application::generation::visibility::visible_row(
-			&mut crate::bootstrap::generation_visibility_scope(access),
+			&mut crate::bootstrap::generation_visibility_scope(self.access),
 			job,
 		)
 		.await
 	}
 	async fn decide(&mut self, job: &Request, action: &str) -> aidash_application::Result<bool> {
-		let access = &mut self.access;
-		access
-			.decide(
-				&access.resource("generation", job.id, job.resource_attributes()),
-				action,
-			)
+		let resource = self
+			.access
+			.resource("generation", job.id, job.resource_attributes());
+		self.access
+			.decide(&resource, action)
 			.await
 			.map_err(Into::into)
 	}
 	async fn decide_catalog(&mut self, job: &Request) -> aidash_application::Result<bool> {
-		let access = &mut self.access;
 		let entry: crate::registry::Entry = serde_json::from_value(job.definition.clone())?;
-		let resource = access.resource(
+		let resource = self.access.resource(
 			"registry",
 			format!("{}/{}@{}", entry.kind, entry.id, entry.version),
 			aidash_application::authorization::catalog::attributes(&entry),
 		);
-		access
-			.decide(&resource, "catalog.approve")
-			.await
-			.map_err(Into::into)
-	}
-	async fn finish(
-		self: Box<Self>,
-		result: aidash_application::Result<Request>,
-	) -> aidash_application::Result<Request> {
 		self.access
-			.finish(result.map_err(Error::from))
+			.decide(&resource, "catalog.approve")
 			.await
 			.map_err(Into::into)
 	}
 }
 #[async_trait]
-impl GenerationLifecycleScope for Scope {
+impl GenerationLifecycleScope for Scope<'_> {
 	fn node_id(&self) -> &str {
 		self.runtime.config.deployment.as_str()
 	}

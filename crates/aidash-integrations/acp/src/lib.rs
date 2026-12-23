@@ -353,6 +353,16 @@ pub enum TurnError {
 	AuthenticationRequired,
 	#[error("the ACP agent reported an exhausted subscription allowance")]
 	AllowanceExhausted { resets_at_unix: Option<i64> },
+	#[error("the ACP agent reported a temporary rate limit")]
+	RateLimited { retry_after_secs: Option<u64> },
+	#[error("the ACP agent rejected the configured API key")]
+	ApiKeyRejected,
+	#[error("the ACP agent failed with adapter reason {reason}")]
+	AdapterReason {
+		reason: String,
+		resets_at_unix: Option<i64>,
+		retry_after_secs: Option<u64>,
+	},
 	#[error("the ACP agent does not advertise the requested sign-in method")]
 	AuthenticationUnavailable,
 	#[error("the requested sign-in requires an interactive terminal")]
@@ -367,31 +377,144 @@ pub enum TurnError {
 	Protocol(ErrorCode),
 }
 
+/// Reasons that state a fact only this process or its host can observe. An
+/// adapter that sends one of them proves nothing, so it stays a protocol error.
+const HOST_REASONS: &[&str] = &[
+	"unsupported_protocol",
+	"restoration_unsupported",
+	"history_unsupported",
+	"model_unavailable",
+	"model_unconfirmed",
+	"authentication_unavailable",
+	"interactive_authentication_required",
+	"cancelled",
+	"cancelled_before_prompt",
+	"disconnected",
+	"timed_out",
+	"protocol_error",
+	"api_key_required",
+];
+
+impl TurnError {
+	/// The stable reason recorded in the job reply.
+	pub fn reason(&self) -> &str {
+		match self {
+			Self::UnsupportedVersion(_) => "unsupported_protocol",
+			Self::RestorationUnsupported => "restoration_unsupported",
+			Self::HistoryUnsupported => "history_unsupported",
+			Self::ModelUnavailable => "model_unavailable",
+			Self::ModelUnconfirmed => "model_unconfirmed",
+			Self::AuthenticationRequired => "authentication_required",
+			Self::AllowanceExhausted { .. } => "allowance_exhausted",
+			Self::RateLimited { .. } => "rate_limited",
+			Self::ApiKeyRejected => "api_key_rejected",
+			Self::AdapterReason { reason, .. } => reason,
+			Self::AuthenticationUnavailable => "authentication_unavailable",
+			Self::InteractiveAuthenticationRequired => "interactive_authentication_required",
+			Self::CancelledBeforePrompt => "cancelled_before_prompt",
+			Self::Disconnected => "disconnected",
+			Self::TimedOut => "timed_out",
+			Self::Protocol(_) => "protocol_error",
+		}
+	}
+}
+
+fn extract_resets_at_unix(data: &serde_json::Value) -> Option<i64> {
+	data["rateLimit"]["resetsAt"]
+		.as_i64()
+		.or_else(|| data["resetsAtUnix"].as_i64())
+		.or_else(|| data["resets_at_unix"].as_i64())
+		.filter(|&time| time > 0)
+}
+
+fn extract_retry_after_secs(data: &serde_json::Value) -> Option<u64> {
+	data["retryAfterSecs"]
+		.as_u64()
+		.or_else(|| data["retry_after_secs"].as_u64())
+		.or_else(|| data["rateLimit"]["retryAfterSecs"].as_u64())
+		.filter(|&secs| secs > 0)
+}
+
+fn is_valid_adapter_reason(reason: &str) -> bool {
+	!reason.is_empty()
+		&& !HOST_REASONS.contains(&reason)
+		&& reason.len() <= 64
+		&& reason
+			.bytes()
+			.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+fn classify_error_data(data: &serde_json::Value) -> Option<TurnError> {
+	let resets_at_unix = extract_resets_at_unix(data);
+	let retry_after_secs = extract_retry_after_secs(data);
+	let reason = data["reason"]
+		.as_str()
+		.filter(|r| is_valid_adapter_reason(r));
+	let error_kind = data["errorKind"].as_str();
+	let http_status = data["httpStatus"]
+		.as_u64()
+		.or_else(|| data["status"].as_u64());
+
+	if reason == Some("api_key_rejected") || error_kind == Some("api_key_rejected") {
+		return Some(TurnError::ApiKeyRejected);
+	}
+	if reason == Some("authentication_required") {
+		return Some(TurnError::AuthenticationRequired);
+	}
+	// Codex ACP v1 returns this stable discriminator for the account limit.
+	if data["codexErrorInfo"] == "usageLimitExceeded" {
+		return Some(TurnError::AllowanceExhausted { resets_at_unix });
+	}
+	// Claude's ordinary rate-limit errors do not establish subscription exhaustion.
+	if data["errorKind"] == "rate_limit" && data["rateLimit"]["status"] == "rejected" {
+		return Some(TurnError::AllowanceExhausted { resets_at_unix });
+	}
+	if reason == Some("allowance_exhausted") {
+		return Some(TurnError::AllowanceExhausted { resets_at_unix });
+	}
+	if reason == Some("rate_limited")
+		|| error_kind == Some("rate_limited")
+		|| error_kind == Some("rate_limit")
+		|| http_status == Some(429)
+		// A provider that says when to come back asks for back-off (ADR 0193).
+		|| http_status == Some(503) && retry_after_secs.is_some()
+	{
+		return Some(TurnError::RateLimited { retry_after_secs });
+	}
+	if let Some(reason) = reason {
+		return Some(TurnError::AdapterReason {
+			reason: reason.to_owned(),
+			resets_at_unix,
+			retry_after_secs,
+		});
+	}
+	(http_status == Some(503)).then(|| TurnError::AdapterReason {
+		reason: "service_unavailable".into(),
+		resets_at_unix,
+		retry_after_secs: None,
+	})
+}
+
 impl From<agent_client_protocol::Error> for TurnError {
 	fn from(error: agent_client_protocol::Error) -> Self {
 		if is_connection_terminated(&error) || is_incoming_transport_closed(&error) {
 			Self::Disconnected
 		} else if error.code == ErrorCode::AUTH_REQUIRED {
-			Self::AuthenticationRequired
-		} else if error.code == ErrorCode::INTERNAL_ERROR
-			&& let Some(data) = &error.data
-		{
-			// Codex ACP v1 returns this stable discriminator for the account limit.
-			if data["codexErrorInfo"] == "usageLimitExceeded" {
-				Self::AllowanceExhausted {
-					resets_at_unix: None,
-				}
-			// Claude's ordinary rate-limit errors do not establish subscription exhaustion.
-			} else if data["errorKind"] == "rate_limit" && data["rateLimit"]["status"] == "rejected"
-			{
-				Self::AllowanceExhausted {
-					resets_at_unix: data["rateLimit"]["resetsAt"]
-						.as_i64()
-						.filter(|&time| time > 0),
-				}
+			if let Some(data) = &error.data
+				&& matches!(
+					data["reason"]
+						.as_str()
+						.or_else(|| data["errorKind"].as_str()),
+					Some("api_key_rejected")
+				) {
+				Self::ApiKeyRejected
 			} else {
-				Self::Protocol(error.code)
+				Self::AuthenticationRequired
 			}
+		} else if let Some(data) = &error.data
+			&& let Some(classified) = classify_error_data(data)
+		{
+			classified
 		} else {
 			Self::Protocol(error.code)
 		}
@@ -667,14 +790,55 @@ pub async fn exchange_with_permissions(
 			Ok(response) => response,
 			Err(error) => {
 				let error = TurnError::from(error);
-				if let TurnError::AllowanceExhausted { resets_at_unix } = error {
-					observations.sequence.emit(
-						&observations.observe,
-						&id,
-						RecordSource::Live,
-						"session/prompt",
-						json!({"phase": "response", "error": "allowance_exhausted", "resetsAtUnix": resets_at_unix}),
-					);
+				match &error {
+					TurnError::AllowanceExhausted { resets_at_unix } => {
+						observations.sequence.emit(
+							&observations.observe,
+							&id,
+							RecordSource::Live,
+							"session/prompt",
+							json!({"phase": "response", "error": "allowance_exhausted", "resetsAtUnix": resets_at_unix}),
+						);
+					}
+					TurnError::RateLimited { retry_after_secs } => {
+						observations.sequence.emit(
+							&observations.observe,
+							&id,
+							RecordSource::Live,
+							"session/prompt",
+							json!({"phase": "response", "error": "rate_limited", "retryAfterSecs": retry_after_secs}),
+						);
+					}
+					TurnError::ApiKeyRejected => {
+						observations.sequence.emit(
+							&observations.observe,
+							&id,
+							RecordSource::Live,
+							"session/prompt",
+							json!({"phase": "response", "error": "api_key_rejected"}),
+						);
+					}
+					TurnError::AdapterReason {
+						reason,
+						resets_at_unix,
+						retry_after_secs,
+					} => {
+						let mut payload = json!({"phase": "response", "error": reason});
+						if let Some(resets) = resets_at_unix {
+							payload["resetsAtUnix"] = json!(resets);
+						}
+						if let Some(retry) = retry_after_secs {
+							payload["retryAfterSecs"] = json!(retry);
+						}
+						observations.sequence.emit(
+							&observations.observe,
+							&id,
+							RecordSource::Live,
+							"session/prompt",
+							payload,
+						);
+					}
+					_ => {}
 				}
 				return Ok(Err(error));
 			}

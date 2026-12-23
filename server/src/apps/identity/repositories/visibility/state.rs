@@ -300,7 +300,10 @@ impl ThreadStateScope for StateReads<'_> {
 			.map_err(Into::into)
 	}
 	async fn run_visible(&mut self, row: &RunMetadata) -> Result<bool> {
-		self.access.run_visible(row).await.map_err(Into::into)
+		self.access
+			.run_visible(row.clone())
+			.await
+			.map_err(Into::into)
 	}
 	async fn visible_run(&mut self, id: Uuid) -> Result<Option<RunInspection>> {
 		match crate::apps::identity::repositories::execution::details::visible_within_state(
@@ -311,7 +314,7 @@ impl ThreadStateScope for StateReads<'_> {
 		.await
 		{
 			Ok(run) => Ok(Some(run)),
-			Err(Error::Forbidden) => Ok(None),
+			Err(Error::Forbidden | Error::ForbiddenBecause(_)) => Ok(None),
 			Err(error) => Err(error),
 		}
 	}

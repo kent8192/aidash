@@ -52,6 +52,7 @@ pub mod nodes;
 pub mod tool_asks;
 
 pub mod tenants;
+pub mod time_zones;
 
 pub mod invitations;
 

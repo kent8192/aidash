@@ -1,7 +1,8 @@
 //! Authority Changes and the new work that waits for them (ADR 0121).
 //!
-//! An Authority Change returns only once nothing admitted under the old rules
-//! is still running, so it waits on row locks that running work holds. A
+//! An Authority Change waits on the row locks of work using the old authority.
+//! A private PNG decode can finish after a change. The attachment service
+//! ends its read lease first and reauthorizes before using any result. A
 //! waiting `FOR UPDATE` does not stop new `FOR SHARE` requests, so while work
 //! overlaps it would never get its turn. So it raises a flag for its Tenant,
 //! an exclusive advisory lock its transaction holds, and new work tests that
@@ -120,7 +121,11 @@ fn flag(tenant: &str) -> SimpleExpr {
 	)
 }
 
-async fn set_local(tx: &mut dyn TransactionExecutor, name: &str, value: String) -> Result<()> {
+pub(crate) async fn set_local(
+	tx: &mut dyn TransactionExecutor,
+	name: &str,
+	value: String,
+) -> Result<()> {
 	let (sql, values) = Query::select()
 		.expr(SimpleExpr::FunctionCall(
 			"set_config".into_iden(),
@@ -133,6 +138,26 @@ async fn set_local(tx: &mut dyn TransactionExecutor, name: &str, value: String) 
 		.build(PostgresQueryBuilder);
 	tx.execute(&sql, convert_values(values)).await?;
 	Ok(())
+}
+
+/// The current value of a run-time setting in this transaction.
+pub(crate) async fn current_setting(
+	tx: &mut dyn TransactionExecutor,
+	name: &str,
+) -> Result<String> {
+	let sql = Query::select()
+		.expr_as(
+			SimpleExpr::FunctionCall(
+				"current_setting".into_iden(),
+				vec![Expr::value(name.to_owned()).into()],
+			),
+			Alias::new("value"),
+		)
+		.to_string(PostgresQueryBuilder);
+	let value: String = crate::database::native::query_scalar(&sql)
+		.scalar_one(tx)
+		.await?;
+	Ok(value)
 }
 
 /// Whether this transaction has raised the flag, and which database it is in.
@@ -198,14 +223,14 @@ pub async fn raise(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<Wai
 	let limit = limit();
 	let started = Instant::now();
 	limit_locks(&mut *tx, limit).await?;
-	let (sql, values) = Query::select()
-		.expr(SimpleExpr::FunctionCall(
-			"pg_advisory_xact_lock".into_iden(),
-			vec![flag(tenant)],
-		))
-		.build(PostgresQueryBuilder);
-	if let Err(error) = tx.execute(&sql, convert_values(values)).await {
-		let error = Error::from(error);
+	if let Err(error) = crate::database::lock_order::advisory_xact(
+		&mut *tx,
+		crate::database::lock_order::LockResource::AdvisoryAuthorityChange,
+		crate::database::lock_order::LockKey::Text(tenant.to_owned()),
+		vec![flag(tenant)],
+	)
+	.await
+	{
 		return Err(if error.has_database_code("55P03") {
 			refuse(&database, tenant, started.elapsed(), None)
 		} else {

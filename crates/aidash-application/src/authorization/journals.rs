@@ -3,7 +3,12 @@ use crate::{
 	Error, Result,
 	ports::authorization::journals::{GrantJournalScope, ReadJournalScope, ReadMembership},
 };
-use aidash_domain::{ThreadSnapshot, registry::Entry, semantic::Failure};
+use aidash_domain::{
+	ThreadSnapshot,
+	provenance::{Content, ContentKind, Ledger, shows},
+	registry::Entry,
+	semantic::Failure,
+};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use uuid::Uuid;
@@ -65,6 +70,14 @@ pub async fn track_snapshot(
 		{
 			sources.insert((kind.into(), id));
 		}
+		if read_run.is_some() && event.kind.starts_with("task.") {
+			if let Some(task) = super::projection::event_task_id(event) {
+				sources.insert(("task".into(), task));
+			}
+			if let Some(message) = id(&event.data["message_id"]) {
+				sources.insert(("message".into(), message));
+			}
+		}
 		// Reply threads are gone (#1008), but events recorded before then may
 		// still say a thread was opened on a root message: that reads the root.
 		if event.kind == "message.created" || event.kind == "message.thread_opened" {
@@ -82,6 +95,10 @@ pub async fn track_snapshot(
 			}
 		}
 	}
+	if let ReadMembership::Run(run) = membership {
+		let ledger = scope.ledger(run).await?;
+		filter_sources_by_ledger(&ledger, &mut sources);
+	}
 	scope
 		.record_sources(
 			membership,
@@ -89,6 +106,12 @@ pub async fn track_snapshot(
 			&sources.into_iter().collect::<Vec<_>>(),
 		)
 		.await
+}
+
+fn filter_sources_by_ledger(ledger: &Ledger, sources: &mut BTreeSet<(String, Uuid)>) {
+	sources.retain(|(kind, id)| {
+		ContentKind::parse(kind).is_some_and(|kind| shows(ledger, &Content::new(kind, *id)))
+	});
 }
 pub async fn track_registry(scope: &mut dyn ReadJournalScope, entries: &[Entry]) -> Result<()> {
 	let (read_run, _) = scope.membership();
@@ -106,7 +129,11 @@ pub async fn track_registry(scope: &mut dyn ReadJournalScope, entries: &[Entry])
 pub async fn grant_reads_visible(scope: &mut dyn GrantJournalScope, grant: Uuid) -> Result<bool> {
 	match scope.remote_semantic_sources(grant).await {
 		Ok(()) => {}
-		Err(Error::Forbidden | Error::RemoteSemantic(Failure::Invalidated)) => return Ok(false),
+		Err(
+			Error::Forbidden
+			| Error::ForbiddenBecause(_)
+			| Error::RemoteSemantic(Failure::Invalidated),
+		) => return Ok(false),
 		Err(error) => return Err(error),
 	}
 	let mut pending = vec![];
@@ -143,14 +170,13 @@ pub async fn track_tasks(
 		(None, None) => return Ok(()),
 		(Some(_), Some(_)) => return Err(Error::Forbidden),
 	};
-	scope
-		.record_sources(
-			membership,
-			thread,
-			&tasks
-				.iter()
-				.map(|id| ("task".into(), *id))
-				.collect::<Vec<_>>(),
-		)
-		.await
+	let mut sources: Vec<(String, Uuid)> = tasks.iter().map(|id| ("task".into(), *id)).collect();
+	if let ReadMembership::Run(run) = membership {
+		let ledger = scope.ledger(run).await?;
+		sources.retain(|(_, id)| shows(&ledger, &Content::new(ContentKind::Task, *id)));
+		if sources.is_empty() {
+			return Ok(());
+		}
+	}
+	scope.record_sources(membership, thread, &sources).await
 }

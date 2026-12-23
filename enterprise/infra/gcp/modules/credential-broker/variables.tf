@@ -35,6 +35,19 @@ variable "role" {
     error_message = "A broker role is key-material or tenant-secrets."
   }
 }
+variable "h2c_inference_spool_gib" {
+  description = "Opt the Key Material broker into end-to-end HTTP/2 and this many GiB of per-instance ephemeral disk. Leave null (HTTP/1) until the reviewed image passes the dual-protocol and spool checks in ADR 0229."
+  type        = number
+  default     = null
+  validation {
+    condition = var.h2c_inference_spool_gib == null ? true : (
+      var.role == "key-material" &&
+      var.h2c_inference_spool_gib >= 1 && var.h2c_inference_spool_gib <= 100 &&
+      floor(var.h2c_inference_spool_gib) == var.h2c_inference_spool_gib
+    )
+    error_message = "Only the Key Material broker can enable h2c inference. Specify a whole number of GiB from 1 to 100 within the Cloud Run disk quota."
+  }
+}
 variable "enabled" {
   type    = bool
   default = false

@@ -51,9 +51,7 @@ async fn host_key_rotation_preserves_the_active_binding(#[future(awt)] endpoint:
 			write(target, "fixture-stale-change").await,
 			Err(aidash_server::Error::Conflict(_))
 		));
-		let mut scope = service.repository.begin("alpha").await.unwrap();
-		let row = scope.get(id).await.unwrap();
-		scope.commit().await.unwrap();
+		let row = service.repository.get("alpha", id).await.unwrap();
 		assert!(row.key_digest.is_none());
 		let pinned = store
 			.read(
@@ -65,11 +63,9 @@ async fn host_key_rotation_preserves_the_active_binding(#[future(awt)] endpoint:
 			.unwrap();
 		assert_eq!(pinned.expose_secret(), format!("{key}-rotated"));
 	}
-	let mut scope = service.repository.begin("alpha").await.unwrap();
-	let bindings = scope.bindings().await.unwrap();
+	let bindings = service.repository.bindings("alpha").await.unwrap();
 	assert_eq!(bindings.len(), 1);
 	assert_eq!(bindings[0].provider_credential_id, Some(first));
-	scope.commit().await.unwrap();
 }
 
 #[rstest]

@@ -61,9 +61,12 @@ pub struct TaskDependency {
 	/// Persistent evidence accepted for this particular handoff.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub version: Option<Uuid>,
+	/// Generation-time Deliverable IDs bound to this dependency (ADR 0253, #1510).
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub consumed_deliverables: Vec<crate::settlement::DeliverableId>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Confirmation {
 	Conductor,
@@ -131,6 +134,10 @@ pub enum Operation {
 		reason: String,
 		#[serde(default)]
 		successor: Option<PlannedTask>,
+		/// Explicit Deliverable IDs invalidated by this replacement. Leaving
+		/// this empty keeps ordinary plan-improvement replacements taint-free.
+		#[serde(default, skip_serializing_if = "Vec::is_empty")]
+		invalidate_deliverables: Vec<crate::settlement::DeliverableId>,
 	},
 	Stop {
 		id: String,
@@ -177,6 +184,14 @@ pub struct ActivePlan {
 	pub entries: BTreeMap<String, PlanEntry>,
 }
 
+/// Explicit invalidation requested by a validated `Operation::Replace`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplaceInvalidation {
+	pub replaced_task_id: String,
+	pub reason: String,
+	pub deliverable_ids: Vec<crate::settlement::DeliverableId>,
+}
+
 pub struct Transition {
 	pub plan: ActivePlan,
 	/// Tasks that must pass current host admission before persistence.
@@ -185,6 +200,9 @@ pub struct Transition {
 	pub reconfigure: BTreeSet<String>,
 	/// Tasks that must have new work fenced and current work asked to stop.
 	pub stop: BTreeSet<String>,
+	/// Explicit Deliverable invalidations declared on `Operation::Replace`.
+	/// Empty for ordinary plan-improvement replacements.
+	pub invalidate_deliverables: Vec<ReplaceInvalidation>,
 }
 
 impl ActivePlan {
@@ -225,6 +243,7 @@ impl ActivePlan {
 		let mut admit = BTreeSet::new();
 		let mut reconfigure = BTreeSet::new();
 		let mut stop = BTreeSet::new();
+		let mut invalidate_deliverables = Vec::new();
 		let mut touched = BTreeSet::new();
 		for operation in change.operations {
 			let id = match &operation {
@@ -283,6 +302,7 @@ impl ActivePlan {
 					id,
 					reason,
 					successor,
+					invalidate_deliverables: invalidations,
 				} => {
 					if reason.trim().is_empty() {
 						return Err(invalid(
@@ -305,8 +325,15 @@ impl ActivePlan {
 							"Wait for the Task to stop before replacing it.",
 						));
 					}
-					entry.retired = Some(reason);
+					entry.retired = Some(reason.clone());
 					entry.replaced_by = successor.as_ref().map(|task| task.id.clone());
+					if !invalidations.is_empty() {
+						invalidate_deliverables.push(ReplaceInvalidation {
+							replaced_task_id: id,
+							reason,
+							deliverable_ids: invalidations,
+						});
+					}
 					if let Some(task) = successor {
 						plan.append(task, &mut admit)?;
 					}
@@ -462,7 +489,55 @@ impl ActivePlan {
 			admit,
 			reconfigure,
 			stop,
+			invalidate_deliverables,
 		})
+	}
+
+	/// Deliverable IDs carrying a confirmed taint in `graph`.
+	pub fn tainted_deliverables(
+		&self,
+		graph: &crate::settlement::LineageGraph,
+	) -> BTreeSet<crate::settlement::DeliverableId> {
+		graph.tainted_deliverables()
+	}
+
+	/// All Task IDs in this plan (including already-finished Tasks) affected
+	/// by an unwaived confirmed upstream taint in `graph`.
+	pub fn taint_affected_tasks(
+		&self,
+		graph: &crate::settlement::LineageGraph,
+	) -> BTreeSet<String> {
+		let mut affected = graph.affected_consumers();
+		for (task_id, entry) in &self.entries {
+			let pinned: BTreeSet<crate::settlement::DeliverableId> = entry
+				.task
+				.dependencies
+				.iter()
+				.flat_map(|dep| dep.consumed_deliverables.iter().copied())
+				.collect();
+			if pinned.is_empty() {
+				continue;
+			}
+			let eval = graph.evaluate_taint(
+				&crate::settlement::TaintTarget::Task {
+					task_id: task_id.clone(),
+				},
+				crate::settlement::WaiverOperation::Dispatch,
+				&pinned,
+			);
+			if !eval.is_clear() {
+				affected.insert(task_id.clone());
+			}
+		}
+		affected
+	}
+
+	/// Unconfirmed downstream disputes recorded in `graph`.
+	pub fn open_disputes<'a>(
+		&self,
+		graph: &'a crate::settlement::LineageGraph,
+	) -> Vec<&'a crate::settlement::TaintDispute> {
+		graph.open_disputes()
 	}
 
 	fn append(
@@ -954,6 +1029,7 @@ mod migration_tests {
 			result: "draft".into(),
 			confirmed_by: Confirmation::Conductor,
 			version: Some(version),
+			consumed_deliverables: vec![],
 		});
 		let mut plan = ActivePlan::default()
 			.transition(Change {
@@ -983,6 +1059,7 @@ mod migration_tests {
 			result: "draft".into(),
 			confirmed_by: Confirmation::Conductor,
 			version: Some(version),
+			consumed_deliverables: vec![],
 		});
 		let a2 = planned("a2", "writer@1");
 		let retired = plan
@@ -993,6 +1070,7 @@ mod migration_tests {
 						id: "a".into(),
 						reason: "Split into a1 and a2".into(),
 						successor: Some(a1),
+						invalidate_deliverables: vec![],
 					},
 					Operation::Append { task: a2 },
 				],
@@ -1000,6 +1078,7 @@ mod migration_tests {
 			.ok()
 			.unwrap();
 		assert!(retired.plan.entries["a"].retired.is_some());
+		assert!(retired.invalidate_deliverables.is_empty());
 		assert_eq!(
 			retired.plan.entries["b"].task.dependencies[0].version,
 			Some(version)
@@ -1012,6 +1091,7 @@ mod migration_tests {
 			result: "draft".into(),
 			confirmed_by: Confirmation::Conductor,
 			version: None,
+			consumed_deliverables: vec![],
 		});
 		let mut ready_plan = retired.plan.clone();
 		ready_plan.entries.insert(
@@ -1057,6 +1137,7 @@ mod migration_tests {
 					id: "draft".into(),
 					reason: "Replace stalled task".into(),
 					successor: Some(planned("draft2", "writer@1")),
+					invalidate_deliverables: vec![],
 				}],
 			})
 			.err()
@@ -1134,12 +1215,14 @@ mod migration_tests {
 				result: "part-a".into(),
 				confirmed_by: Confirmation::Conductor,
 				version: Some(Uuid::from_u128(10)),
+				consumed_deliverables: vec![],
 			},
 			TaskDependency {
 				producer: "right".into(),
 				result: "part-b".into(),
 				confirmed_by: Confirmation::Conductor,
 				version: Some(Uuid::from_u128(11)),
+				consumed_deliverables: vec![],
 			},
 		];
 		let merged = pair_plan
@@ -1150,11 +1233,13 @@ mod migration_tests {
 						id: "left".into(),
 						reason: "Combine left and right".into(),
 						successor: Some(combined),
+						invalidate_deliverables: vec![],
 					},
 					Operation::Replace {
 						id: "right".into(),
 						reason: "Combine into combined".into(),
 						successor: None,
+						invalidate_deliverables: vec![],
 					},
 				],
 			})

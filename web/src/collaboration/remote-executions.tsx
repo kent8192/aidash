@@ -273,11 +273,11 @@ export function RemoteExecutions({ task }: { task: string }) {
                   control={execution.control}
                 />
               )}
-              {execution?.error && !remoteContextReason && (
+              {execution?.causes?.current_wait && !remoteContextReason && (
                 <Alert>
                   {ja
                     ? "実行の確認が必要です。現在の権限と接続を確認してから再開してください。"
-                    : execution.error}
+                    : execution.causes.current_wait.detail}
                 </Alert>
               )}
               {execution && execution.phase !== "ADMITTED" && (

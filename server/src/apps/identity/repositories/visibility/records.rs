@@ -111,6 +111,15 @@ impl ThreadRecordScope for Reads<'_> {
 			.await
 			.map_err(Into::into)
 	}
+	async fn ledger(&mut self) -> Result<Option<aidash_domain::provenance::Ledger>> {
+		let Some(run) = self.access.read_run else {
+			return Ok(None);
+		};
+		crate::apps::identity::services::run_inputs::ledger(&mut **self.access.tx, run)
+			.await
+			.map(Some)
+			.map_err(Into::into)
+	}
 	async fn task_visible(&mut self, row: &Task) -> Result<bool> {
 		Box::pin(self.access.task_visible(row))
 			.await
@@ -373,6 +382,15 @@ crate::native_record!(ChildTaskSummaryRow {
 
 #[async_trait]
 impl ChildSummaryScope for Reads<'_> {
+	async fn ledger(&mut self) -> Result<Option<aidash_domain::provenance::Ledger>> {
+		let Some(run) = self.access.read_run else {
+			return Ok(None);
+		};
+		crate::apps::identity::services::run_inputs::ledger(&mut **self.access.tx, run)
+			.await
+			.map(Some)
+			.map_err(Into::into)
+	}
 	async fn thread(&mut self, id: Uuid) -> Result<Resource> {
 		self.access.thread(id).await.map_err(Into::into)
 	}

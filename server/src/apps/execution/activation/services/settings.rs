@@ -22,7 +22,7 @@ impl Default for Settings {
 			bootstrap: false,
 			replicas: 1,
 			slots: 4,
-			recovery: Duration::from_secs(5),
+			recovery: Duration::from_secs(60),
 			fallback: Duration::from_secs(1),
 			status: Duration::from_secs(30),
 			test_pause_file: None,

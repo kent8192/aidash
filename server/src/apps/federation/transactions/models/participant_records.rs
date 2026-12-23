@@ -30,13 +30,19 @@ impl AtomicParticipant {
 	}
 
 	pub(crate) async fn lock(tx: &mut dyn TransactionExecutor, id: Uuid) -> Result<Option<Self>> {
-		Ok(Self::objects()
-			.filter(Self::field_id().eq(id))
-			.select_for_update()
-			.all_with_executor(tx)
-			.await
-			.map_err(FrameworkError::from)?
-			.pop())
+		crate::database::lock_order::queries::query_optional_model(
+			tx,
+			crate::database::lock_order::LockResource::AtomicParticipants,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			Query::select()
+				.expr(Expr::asterisk())
+				.from(Alias::new(Self::table_name()))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.to_owned(),
+		)
+		.await
 	}
 
 	pub(crate) async fn insert(

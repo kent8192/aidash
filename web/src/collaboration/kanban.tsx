@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import {
   useQuery,
   useInfiniteQuery,
@@ -22,6 +23,21 @@ type Props = { node: string; open: (card: KanbanCard) => void };
 
 export function Kanban({ node, open }: Props) {
   const { t } = useI18n();
+  const client = useQueryClient();
+  const generation = transportGeneration();
+  useEffect(() => {
+    if (!node) return;
+    // All columns fetch the same first page, including the Duty stacks.
+    // Let a pending page finish instead of cancelling pagination.
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      void client.refetchQueries(
+        { queryKey: ["kanban", generation, node], type: "active" },
+        { cancelRefetch: false },
+      );
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [client, generation, node]);
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-auto px-4 py-5 md:px-6">
       <h1 className="mb-4 text-xl font-semibold">{t("kanban")}</h1>
@@ -138,12 +154,25 @@ function CardColumn({ node, column, open }: Props & { column: Column }) {
                   </time>
                 </p>
               )}
+              {!!card.interventions?.length && (
+                <span
+                  className="text-sm font-medium"
+                  title={card.interventions.map((item) => item.kind).join(", ")}
+                >
+                  {t("kanbanInterventions")} · {card.interventions.length}
+                </span>
+              )}
               {card.capacity_wait && (
                 <p
                   role="status"
                   className="w-fit rounded border border-border px-2 py-0.5 text-xs"
                 >
                   {t("kanbanCapacityWait")} · {card.capacity_wait}
+                </p>
+              )}
+              {card.has_tainted_deliverables && (
+                <p className="w-fit rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-xs">
+                  {t("kanbanTainted")}
                 </p>
               )}
               {column === "ended" && card.ending && (
