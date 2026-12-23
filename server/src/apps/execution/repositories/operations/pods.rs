@@ -1042,7 +1042,9 @@ pub(crate) async fn recheck_attachment_space(
 				"the Task Pod was replaced while a file was read".into(),
 			))
 		}
-		_ => Err(Error::Forbidden),
+		_ => Err(Error::ForbiddenBecause(
+			aidash_domain::forbidden::ForbiddenReason::ReadRecheckFailed,
+		)),
 	}
 }
 
