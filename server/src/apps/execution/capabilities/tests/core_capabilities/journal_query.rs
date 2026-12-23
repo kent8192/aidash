@@ -692,12 +692,58 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 	);
 	let reset =
 		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
-			tool.invoke(outside, &context, input, "journal-after-uncertain")
+			tool.invoke(outside, &context, input.clone(), "journal-after-uncertain")
 				.await
 		}))
 		.await
 		.unwrap();
 	assert_eq!(reset["error"]["code"], "SESSION_RESET");
+
+	// Another range needs another session. The Runner closes the old one even
+	// when its reply to the stop is lost, so the first range must not find it
+	// again (#2196).
+	let closed = reset["session_id"].clone();
+	let head = run.context.journal.head;
+	let other_range = json!({
+		"code":"journal()",
+		"journal_range":{"from_seq":head,"through_seq":head},
+	});
+	interrupt_stop.store(true, Ordering::SeqCst);
+	let error =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &context, other_range, "journal-other-range")
+				.await
+		}))
+		.await
+		.unwrap_err();
+	assert!(
+		error
+			.to_string()
+			.contains("JOURNAL_TERMINATION_UNCONFIRMED"),
+		"{error}"
+	);
+	let reset =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &context, input, "journal-first-range")
+				.await
+		}))
+		.await
+		.unwrap();
+	assert_eq!(reset["error"]["code"], "SESSION_RESET");
+	assert_ne!(reset["session_id"], closed);
+	let closed_stop = format!(
+		"/v2/journal-eval/sessions/{}/stop",
+		closed.as_str().unwrap()
+	);
+	assert_eq!(
+		calls
+			.lock()
+			.unwrap()
+			.iter()
+			.filter(|call| call["path"] == closed_stop)
+			.count(),
+		2
+	);
 
 	use reinhardt::query::{
 		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,

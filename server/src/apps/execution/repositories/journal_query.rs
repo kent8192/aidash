@@ -20,6 +20,8 @@ const MAINTENANCE: TenancyScope =
 	TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
 const DISCARD_PENDING: &str = "discard_pending";
 const DISCARDED: &str = "discarded";
+/// Matches no authority, so the session it marks is never used again.
+const SESSION_REPLACED: &str = "session_replaced";
 
 fn record_id(run: Uuid) -> Uuid {
 	let digest = Sha256::digest([b"aidash.journal.session/1:".as_slice(), run.as_bytes()].concat());
@@ -330,8 +332,18 @@ pub(crate) async fn execute(
 		range,
 	};
 	let tenant = access.identity.tenant.clone();
-	let expected = open_record(&mut access, run.id).await?;
+	let mut expected = open_record(&mut access, run.id).await?;
 	let ready = receipt_ready(access.tx.native_mut(), &expected).await?;
+	if expected.state == "ready"
+		&& expected.data["fingerprint"] != journal_query::fingerprint(&authority)
+		&& expected.data["fingerprint"] != SESSION_REPLACED
+	{
+		// The stop below closes this session on the Runner even when its reply
+		// is lost. Commit that first, so a later call under the old authority
+		// stops it again instead of using a closed session.
+		expected.data["fingerprint"] = json!(SESSION_REPLACED);
+		core_records::update(&mut access, &mut expected).await?;
+	}
 	access.finish(Ok(())).await?;
 	let mut scope = Admission {
 		transport: &transport,
