@@ -6557,6 +6557,6 @@ mod preview_tests {
 		)
 		.unwrap();
 		assert_eq!(receipt["status"], "uncertain");
-		assert!(web_request_receipt(Error::Forbidden, Ended::Uncertain).is_err());
+		assert!(web_request_receipt(Error::Internal("lost".into()), Ended::Uncertain).is_err());
 	}
 }
