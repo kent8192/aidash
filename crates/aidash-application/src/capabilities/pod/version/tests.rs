@@ -203,6 +203,67 @@ async fn manifest_resumes_after_root_files_with_nested_ignore_rules() {
 	);
 }
 
+fn every_file() -> FileManifestRequest {
+	FileManifestRequest {
+		scratch_space_id: "space".into(),
+		root: ".".into(),
+		ignore_files: vec![".gitignore".into()],
+		include: vec![],
+		exclude: vec![],
+		max_files: None,
+		after: None,
+		missing_ok: false,
+	}
+}
+
+#[tokio::test]
+async fn a_listing_takes_a_bounded_number_of_ignore_rules() {
+	let allowed = "x\n".repeat(IGNORE_RULES / 2);
+	let two = [
+		("a/.gitignore", allowed.as_str()),
+		("a/x", ""),
+		("b/.gitignore", allowed.as_str()),
+		("b/y", ""),
+	];
+	let page = tree(&two).await.file_manifest(&every_file()).await.unwrap();
+	assert_eq!(
+		page.files
+			.iter()
+			.map(|f| f.path.as_str())
+			.collect::<Vec<_>>(),
+		["a/.gitignore", "b/.gitignore", "b/y"]
+	);
+
+	let mut three = two.to_vec();
+	three.push(("c/.gitignore", "x\n"));
+	let error = tree(&three)
+		.await
+		.file_manifest(&every_file())
+		.await
+		.unwrap_err();
+	assert!(error.to_string().contains("10000 rules"), "{error}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_listing_ends_at_the_time_of_a_file_operation() {
+	let paths: Vec<_> = (0..40).map(|n| format!("d{n}/.gitignore")).collect();
+	let files: Vec<_> = paths
+		.iter()
+		.map(|path| (path.as_str(), b"x".as_slice()))
+		.collect();
+	let (blobs, stored) = store(&files).await;
+	let slow = Slow(blobs, Duration::from_secs(1));
+	let tree = StoredTree::new(Arc::new(slow), "tenant", stored);
+	let error = tree.file_manifest(&every_file()).await.unwrap_err();
+	assert!(matches!(
+		error,
+		ExecutionPodError::Remote {
+			code: ExecutionPodErrorCode::FileTimeLimit,
+			..
+		}
+	));
+}
+
 fn lines(pattern: &str, seconds: u64) -> FileSearchRequest {
 	FileSearchRequest {
 		scratch_space_id: "space".into(),

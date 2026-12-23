@@ -1,11 +1,15 @@
 //! The Runner's path patterns (`runner/crates/aidash-pod-helper/src/files/walk.rs`),
 //! so a saved tree selects the files a live Pod selects. Keep both in step.
-use regex::Regex;
+use regex::{Regex, RegexSet, RegexSetBuilder};
 
 /// Compile a shell-style pattern. In a `search` it covers the whole path and
 /// `*` also takes `/`. Otherwise it follows `.gitignore`: one without a `/`
 /// matches at any depth, `*` stays inside one component and `**` does not.
 pub(super) fn glob(source: &str, search: bool) -> Result<Regex, regex::Error> {
+	Regex::new(&translate(source, search))
+}
+
+fn translate(source: &str, search: bool) -> String {
 	let mut pattern = String::from("(?s)^");
 	if !search && !source.trim_end_matches('/').contains('/') {
 		pattern.push_str("(?:.*/)?");
@@ -51,27 +55,51 @@ pub(super) fn glob(source: &str, search: bool) -> Result<Regex, regex::Error> {
 		}
 	}
 	pattern.push_str("\\z");
-	Regex::new(&pattern)
+	pattern
 }
 
-/// One include, exclude or ignore rule.
+/// One include or exclude rule.
 pub(super) struct Rule {
 	matcher: Regex,
 	directory: bool,
-	pub(super) negated: bool,
 }
 
 impl Rule {
-	pub(super) fn new(source: &str, negated: bool) -> Result<Self, regex::Error> {
+	pub(super) fn new(source: &str) -> Result<Self, regex::Error> {
 		Ok(Self {
 			matcher: glob(source, false)?,
 			directory: source.ends_with('/'),
-			negated,
 		})
 	}
 
-	/// The rules of an ignore file.
-	pub(super) fn of_file(text: &str) -> Result<Vec<Self>, regex::Error> {
+	/// Whether the rule takes in the file `path`.
+	pub(super) fn matches(&self, path: &str) -> bool {
+		if !self.directory {
+			return self.matcher.is_match(path);
+		}
+		parents(path).any(|parent| self.matcher.is_match(parent))
+	}
+}
+
+fn parents(path: &str) -> impl Iterator<Item = &str> {
+	path.match_indices('/').map(|(end, _)| &path[..end])
+}
+
+/// The largest compiled form of one directory's ignore rules.
+const COMPILED_RULES: usize = 64 << 20;
+
+/// The rules of one directory's ignore files, compiled together: a server
+/// holds them for every directory of a tree a Task wrote.
+#[derive(Default)]
+pub(super) struct IgnoreRules {
+	set: RegexSet,
+	/// Whether each rule is for directories only, and whether it is negated.
+	kinds: Vec<(bool, bool)>,
+}
+
+impl IgnoreRules {
+	/// The rule lines of an ignore file.
+	pub(super) fn lines(text: &str) -> impl Iterator<Item = &str> {
 		text.lines()
 			.map(|mut line| {
 				while line.ends_with(' ') && !line.ends_with("\\ ") {
@@ -80,23 +108,42 @@ impl Rule {
 				line
 			})
 			.filter(|line| !line.is_empty() && !line.starts_with('#'))
-			.map(|line| {
-				Self::new(
-					line.strip_prefix('!').unwrap_or(line),
-					line.starts_with('!'),
-				)
-			})
-			.collect()
 	}
 
-	pub(super) fn matches(&self, path: &str, is_directory: bool) -> bool {
-		if !self.directory {
-			return self.matcher.is_match(path);
+	/// Compile rule `lines`, the later ones outranking the earlier.
+	pub(super) fn new(lines: &[String]) -> Result<Self, regex::Error> {
+		let rules = || {
+			lines.iter().map(|line| {
+				let source = line.strip_prefix('!').unwrap_or(line);
+				(source, line.starts_with('!'))
+			})
+		};
+		Ok(Self {
+			set: RegexSetBuilder::new(rules().map(|(source, _)| translate(source, false)))
+				.size_limit(COMPILED_RULES)
+				.build()?,
+			kinds: rules()
+				.map(|(source, negated)| (source.ends_with('/'), negated))
+				.collect(),
+		})
+	}
+
+	/// Whether the last rule for `path` ignores it; `None` when no rule is.
+	pub(super) fn verdict(&self, path: &str, is_directory: bool) -> Option<bool> {
+		let last = |path: &str, wanted: &dyn Fn(bool) -> bool| {
+			self.set
+				.matches(path)
+				.into_iter()
+				.filter(|&rule| wanted(self.kinds[rule].0))
+				.next_back()
+		};
+		let mut found = last(path, &|directory| !directory || is_directory);
+		if self.kinds.iter().any(|(directory, _)| *directory) {
+			for parent in parents(path) {
+				found = found.max(last(parent, &|directory| directory));
+			}
 		}
-		(is_directory && self.matcher.is_match(path))
-			|| path
-				.match_indices('/')
-				.any(|(end, _)| self.matcher.is_match(&path[..end]))
+		found.map(|rule| !self.kinds[rule].1)
 	}
 }
 
@@ -134,9 +181,6 @@ mod tests {
 		#[case] path: &str,
 		#[case] matches: bool,
 	) {
-		assert_eq!(
-			Rule::new(pattern, false).unwrap().matches(path, false),
-			matches
-		);
+		assert_eq!(Rule::new(pattern).unwrap().matches(path), matches);
 	}
 }

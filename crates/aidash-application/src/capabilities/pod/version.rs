@@ -3,7 +3,7 @@
 //! It answers the Runner's three read routes from the manifest and the Tenant's
 //! blobs, so `file_read` and `file_search` keep their results and limits. Every
 //! other route is refused: nothing runs and nothing is written here.
-use super::patterns::Rule;
+use super::patterns::{IgnoreRules, Rule};
 use crate::ports::{
 	blob_store::BlobStore,
 	capabilities::execution_pod::{
@@ -13,12 +13,28 @@ use crate::ports::{
 };
 use aidash_domain::capabilities::Digest;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::io::AsyncReadExt as _;
 
 mod search;
 
 type Result<T> = std::result::Result<T, ExecutionPodError>;
+
+/// How many ignore rules, and how many bytes of them, one listing takes from a
+/// tree. A Task wrote them, and every Tenant shares the server that compiles
+/// them.
+const IGNORE_RULES: usize = 10_000;
+const IGNORE_RULE_BYTES: usize = 256 << 10;
+/// The Runner's limit for one file operation.
+const LISTING_TIME: Duration = Duration::from_secs(30);
+
+/// The ignore rules one listing has read, by directory.
+#[derive(Default)]
+struct IgnoreCache {
+	directories: BTreeMap<String, IgnoreRules>,
+	rules: usize,
+	bytes: usize,
+}
 
 /// A file's place in a manifest: its directory's components, then its name,
 /// so a directory's files come before those below it.
@@ -73,7 +89,7 @@ fn under(path: &str, root: &str) -> bool {
 fn rules(patterns: &[String]) -> Result<Vec<Rule>> {
 	patterns
 		.iter()
-		.map(|pattern| Rule::new(pattern, false).map_err(|_| refused("invalid glob")))
+		.map(|pattern| Rule::new(pattern).map_err(|_| refused("invalid glob")))
 		.collect()
 }
 
@@ -131,12 +147,7 @@ impl StoredTree {
 	/// Whether the ignore files `names`, read from each of the path's
 	/// directories, leave `path` out. A rule below an ignored directory cannot
 	/// bring it back.
-	async fn ignored(
-		&self,
-		path: &str,
-		names: &[String],
-		cache: &mut BTreeMap<String, Vec<Rule>>,
-	) -> Result<bool> {
+	async fn ignored(&self, path: &str, names: &[String], cache: &mut IgnoreCache) -> Result<bool> {
 		if names.is_empty() {
 			return Ok(false);
 		}
@@ -145,15 +156,15 @@ impl StoredTree {
 			let mut ignored = false;
 			for depth in 0..end {
 				let directory = parts[..depth].join("/");
-				if !cache.contains_key(&directory) {
-					let rules = self.ignore_rules(&directory, names).await?;
-					cache.insert(directory.clone(), rules);
+				if !cache.directories.contains_key(&directory) {
+					let rules = self.ignore_rules(&directory, names, cache).await?;
+					cache.directories.insert(directory.clone(), rules);
 				}
 				let relative = parts[depth..end].join("/");
-				for rule in &cache[&directory] {
-					if rule.matches(&relative, end < parts.len()) {
-						ignored = !rule.negated;
-					}
+				if let Some(verdict) =
+					cache.directories[&directory].verdict(&relative, end < parts.len())
+				{
+					ignored = verdict;
 				}
 			}
 			if ignored {
@@ -163,7 +174,12 @@ impl StoredTree {
 		Ok(false)
 	}
 
-	async fn ignore_rules(&self, directory: &str, names: &[String]) -> Result<Vec<Rule>> {
+	async fn ignore_rules(
+		&self,
+		directory: &str,
+		names: &[String],
+		cache: &mut IgnoreCache,
+	) -> Result<IgnoreRules> {
 		let mut rules = Vec::new();
 		for name in names {
 			let path = if directory.is_empty() {
@@ -179,23 +195,51 @@ impl StoredTree {
 			}
 			let bytes = self.bytes(file, 0, file.size).await?;
 			if let Ok(text) = std::str::from_utf8(&bytes) {
-				rules.extend(Rule::of_file(text).map_err(|_| refused("invalid ignore rule"))?);
+				for line in IgnoreRules::lines(text) {
+					cache.rules += 1;
+					cache.bytes += line.len();
+					if cache.rules > IGNORE_RULES || cache.bytes > IGNORE_RULE_BYTES {
+						return Err(refused(
+							"the ignore files hold more than 10000 rules or 256 KiB of them; list a smaller root",
+						));
+					}
+					rules.push(line.to_owned());
+				}
 			}
 		}
-		Ok(rules)
+		if rules.is_empty() {
+			return Ok(IgnoreRules::default());
+		}
+		IgnoreRules::new(&rules).map_err(|_| refused("invalid ignore rule"))
 	}
 
 	pub async fn file_manifest(&self, request: &FileManifestRequest) -> Result<FileManifestResult> {
+		tokio::time::timeout(LISTING_TIME, self.manifest(request))
+			.await
+			.unwrap_or_else(|_| {
+				Err(ExecutionPodError::Remote {
+					code: ExecutionPodErrorCode::FileTimeLimit,
+					message: "file operation exceeded its 30 s time budget".into(),
+					call: None,
+				})
+			})
+	}
+
+	async fn manifest(&self, request: &FileManifestRequest) -> Result<FileManifestResult> {
 		let include = rules(&request.include)?;
 		let exclude = rules(&request.exclude)?;
 		let limit = request.max_files.map_or(usize::MAX, |n| n as usize);
 		let mut files = Vec::new();
 		let mut truncated = false;
-		let mut cache = BTreeMap::new();
+		let mut cache = IgnoreCache::default();
 		let mut entries: Vec<_> = self.files.iter().collect();
 		entries.sort_by_cached_key(|(path, _)| manifest_order(path));
 		let after = request.after.as_deref().map(manifest_order);
-		for (path, file) in entries {
+		for (seen, (path, file)) in entries.into_iter().enumerate() {
+			if seen % 64 == 0 {
+				// Matching alone never waits. Let others run, and the time limit act.
+				tokio::task::yield_now().await;
+			}
 			if !under(path, &request.root)
 				|| after
 					.as_ref()
@@ -203,10 +247,10 @@ impl StoredTree {
 			{
 				continue;
 			}
-			let included = include.iter().any(|rule| rule.matches(path, false));
+			let included = include.iter().any(|rule| rule.matches(path));
 			if !included
 				&& (path.split('/').any(|part| part == ".git")
-					|| exclude.iter().any(|rule| rule.matches(path, false))
+					|| exclude.iter().any(|rule| rule.matches(path))
 					|| self
 						.ignored(path, &request.ignore_files, &mut cache)
 						.await?)
