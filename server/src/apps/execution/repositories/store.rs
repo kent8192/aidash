@@ -5442,7 +5442,7 @@ impl Store {
 		let row = self
 			.pool
 			.atomic(scope, async |tx| {
-				Ok(tx.as_mut().fetch_optional(&sql, values).await?)
+				Ok(tx.fetch_optional(&sql, values).await?)
 			})
 			.await?;
 		super::outages::turn(row, run, now)

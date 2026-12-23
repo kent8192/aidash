@@ -1535,7 +1535,7 @@ pub(super) async fn detach(
 			} else if open.representative == run {
 				wakes.push(
 					"representative",
-					open.hand_over(open.due).into_iter().collect(),
+					open.hand_over(open.due.max(now)).into_iter().collect(),
 				);
 			}
 		}
