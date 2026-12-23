@@ -10,6 +10,7 @@
 use crate::database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking};
 use crate::database::native;
 use crate::{Error, Result};
+use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::registry::EntityRef;
 use aidash_domain::tool::script::ScriptReplay;
 use chrono::{DateTime, Utc};
@@ -1273,6 +1274,46 @@ pub(crate) async fn finish_invocation(
 		return Ok(None);
 	}
 	get_invocation(tx, tenant, id).await
+}
+
+/// Ends the calls of screens that began before `before` and never ended, because
+/// their process did. They have no Run whose end would settle them.
+pub(crate) async fn end_lost_screen_calls(
+	pool: &native::Pool,
+	before: DateTime<Utc>,
+) -> Result<()> {
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::Retention);
+	let lost = |status: InvocationStatus, may_have_changed: bool| {
+		let unknown = Expr::col("replay")
+			.eq(Expr::value(ScriptReplay::Unsafe.as_str()))
+			.and(Expr::col("dispatched_at").is_not_null());
+		Query::update()
+			.table(Alias::new("script_tool_invocations"))
+			.value_expr(Alias::new("status"), Expr::value(status.as_str()))
+			.value_expr(
+				Alias::new("error"),
+				Expr::value("Aidash stopped while the tool ran"),
+			)
+			.value_expr(Alias::new("ended_at"), Expr::value(Utc::now()))
+			.and_where(Expr::col("status").eq(Expr::value(InvocationStatus::Running.as_str())))
+			.and_where(Expr::col("run_id").is_null())
+			.and_where(Expr::col("started_at").lt(Expr::value(before)))
+			.and_where(if may_have_changed {
+				unknown
+			} else {
+				unknown.not()
+			})
+			.to_string(PostgresQueryBuilder)
+	};
+	for statement in [
+		lost(InvocationStatus::Uncertain, true),
+		lost(InvocationStatus::Failed, false),
+	] {
+		native::query(&statement)
+			.execute(pool.in_scope(&scope))
+			.await?;
+	}
+	Ok(())
 }
 
 /// The most log lines and bytes one call keeps.

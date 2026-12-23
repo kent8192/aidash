@@ -1262,10 +1262,6 @@ impl application::Authority for Gateway {
 			.ok()
 		});
 		let cdn_allowlist = crate::apps::tenant_apps::builtins::default_cdn_allowlist();
-		let runtime_adapter = crate::apps::tenant_apps::pod_runtime::default_runtime();
-		let pod_resolver = runtime_adapter.as_deref().map(|adapter| {
-			adapter as &dyn crate::apps::tenant_apps::preview_authority::AppPodResolver
-		});
 		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 			async |outside| {
 				crate::apps::tenant_apps::preview_authority::handle_app(
@@ -1274,7 +1270,6 @@ impl application::Authority for Gateway {
 					&self.domain,
 					signing_key.as_ref(),
 					builtins,
-					pod_resolver,
 					&cdn_allowlist,
 					host,
 					cookie,

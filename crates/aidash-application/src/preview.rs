@@ -170,14 +170,27 @@ pub struct AppProxyTarget {
 	pub session: Uuid,
 	pub frame_ancestor: String,
 	pub cdn_allowlist: Vec<String>,
-	/// `<pod address>:<port>`; only the Preview gateway reaches it.
-	pub upstream: String,
-	/// Short-lived (60 s) Viewer Token minted for this request; read-only for GET/HEAD.
-	/// Never forwarded to the browser.
-	pub viewer_token: String,
+	pub upstream: AppUpstream,
 	pub read_only: bool,
-	/// Resolved `static/` asset when the request can be answered without waking the Pod.
-	pub static_asset: Option<AppStaticAsset>,
+}
+
+/// What answers a request to an app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppUpstream {
+	/// A file under `static/`, which needs no Pod (#1658 d16).
+	Static(AppStaticAsset),
+	Pod {
+		/// `<pod address>:<port>`; only the Preview gateway reaches it.
+		address: String,
+		/// Lasts 60 s and is read-only for GET and HEAD. The browser never gets it.
+		viewer_token: String,
+	},
+	/// The Pod is on its way (#1658 d19).
+	Starting,
+	/// No node has room for it now.
+	NoRoom,
+	/// The app does not start.
+	Failed,
 }
 
 /// Authorized subscription target for the gateway-hosted `/_aidash/events` SSE stream (#1658).

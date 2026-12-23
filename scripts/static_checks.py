@@ -2497,6 +2497,7 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/execution/services/runtime.rs", "deliver_terminal_messages_until"): 1,
     ("server/src/apps/execution/services/runtime.rs", "run_worker_until"): 1,
     ("server/src/apps/identity/services/execution.rs", "live_preview_start"): 1,
+    ("server/src/apps/tenant_apps/pod_runtime.rs", "run"): 1,
     ("server/src/apps/identity/services/remote/execution/commands.rs", "handle_once"): 1,
     ("server/src/apps/identity/services/remote/semantic.rs", "search"): 1,
     ("server/src/apps/knowledge/services/native_memory.rs", "operate"): 1,
