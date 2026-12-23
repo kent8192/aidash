@@ -1992,7 +1992,7 @@ async fn snapshot_of(
 		}
 	}
 	Ok(Ok((
-		SpaceAncestor::current(tx, &base).await?,
+		SpaceAncestor::current(locked.tx(), &base).await?,
 		base,
 		None,
 		announce.then(|| {

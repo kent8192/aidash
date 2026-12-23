@@ -495,10 +495,7 @@ impl PendingObject {
 					&Query::update()
 						.table("core_blob_uploads")
 						.value("digest", hash.to_owned())
-						.value_expr(
-							"storage_generation",
-							Expr::value(target.generation.get()).into(),
-						)
+						.value_expr("storage_generation", Expr::value(target.generation.get()))
 						.and_where(Expr::col("id").eq(Expr::value(self.id)))
 						.and_where(Expr::col("tenant").eq(tenant))
 						.and_where(Expr::col("digest").is_null())

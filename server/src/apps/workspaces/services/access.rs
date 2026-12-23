@@ -47,7 +47,7 @@ impl Lease {
 		action: &str,
 		require_thread_read: bool,
 	) -> Result<Self> {
-		let result = async {
+		let result: Result<()> = async {
 			let resource = access.thread(thread).await?;
 			if require_thread_read || action == "thread.read" {
 				access.require(&resource, "thread.read").await?;
