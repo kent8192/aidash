@@ -78,6 +78,7 @@ import {
   createAppPlacement,
   deleteAppPlacement,
   installMarketplaceAppFile,
+  publishAppVersion,
   listPlacementAudit,
   listTenantApps,
   openAppTrial,
@@ -677,6 +678,10 @@ function TenantAppsSection({
       onTryVersion={async (app, version, input) => {
         const placement = await openAppTrial(app.id, version.version, input);
         setTrial({ placement, approved: version.approved });
+      }}
+      onPublishVersion={async (appId, version, input) => {
+        await publishAppVersion(appId, version, input);
+        await client.invalidateQueries({ queryKey: ["marketplace"] });
       }}
       onCreatePlacement={async (values) => {
         await createAppPlacement({

@@ -56,6 +56,27 @@ export type BundledScriptTool = {
   declared_effects: string[];
 };
 
+/** The Marketplace Listing an app version was taken from. */
+export type AppListingOrigin = {
+  key: string;
+  repository: string;
+  owner_tenant: string;
+  package_id: string;
+  version: string;
+  customizable: boolean;
+};
+
+/** A newer version of the app a customized app came from (#1658 d42). */
+export type UpstreamUpdate = {
+  app_id: string;
+  from: string;
+  latest: string;
+  /** The Listing that offers it, when it is not in the Registry yet. */
+  listing?: string | null;
+  /** False when its Listing does not allow customization. */
+  mergeable: boolean;
+};
+
 export type AppVersion = {
   id: string;
   version: string;
@@ -71,6 +92,9 @@ export type AppVersion = {
   withdrawn_at?: string | null;
   created_at: string;
   cdn_urls?: string[];
+  listing?: AppListingOrigin | null;
+  /** `<app id>@<version>` of the app it was customized from. */
+  customized_from?: string | null;
 };
 
 export type ServingVersion = {
@@ -132,6 +156,8 @@ export type TenantAppSummary = {
   versions: AppVersion[];
   serving: ServingVersion | null;
   placements: AppPlacement[];
+  /** Told to a Tenant Administrator only. */
+  upstream_update?: UpstreamUpdate | null;
 };
 
 export type AppTicketResponse = {
@@ -729,4 +755,14 @@ export function appTicketErrorKey(error: unknown): AppTicketErrorKind {
   if (status === 404) return "not_found";
   if (status === 503) return "unavailable";
   return "generic";
+}
+
+/** Only the Tenant's own, uncustomized app is published (#1658 d34). */
+export function isPublishable(app: TenantAppSummary, version: AppVersion) {
+  return (
+    app.source === "marketplace" &&
+    !version.withdrawn &&
+    !version.listing &&
+    !version.customized_from
+  );
 }

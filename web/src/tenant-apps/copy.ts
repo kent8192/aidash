@@ -21,6 +21,22 @@ export const tenantAppsCopy = {
     dutyClose: "閉じる",
     dutyCreate: "作成",
     dutyCreating: "作成しています…",
+    publish: "公開",
+    publishTitle: "Marketplace に公開",
+    publishHelp:
+      "このバージョンのファイルをそのまま公開します。最初はこのテナントだけに見えます。共有先は Marketplace の画面で広げます。",
+    publishAuthor: "表示用の作者名",
+    publishCustomizable: "導入先でのカスタマイズを許可する",
+    publishing: "公開しています…",
+    published: "Marketplace に公開しました。",
+    fromListing: "Marketplace から導入",
+    customizedFrom: "カスタマイズ元",
+    updateAvailable: (app: string, from: string, latest: string) =>
+      `カスタマイズ元の ${app} に新しいバージョン ${latest} があります（今の元は ${from}）。`,
+    updateMerge:
+      "テナント設定担当のエージェントに頼むと、変更を取り込んだ新しいバージョンを作ります。",
+    updateNotMergeable:
+      "このバージョンはカスタマイズを許可していないため、取り込めません。",
     trial: "試す",
     trialTitle: "バージョンを試す",
     trialHelp:
@@ -182,6 +198,22 @@ export const tenantAppsCopy = {
     dutyClose: "Close",
     dutyCreate: "Create",
     dutyCreating: "Creating…",
+    publish: "Publish",
+    publishTitle: "Publish to the Marketplace",
+    publishHelp:
+      "Publishes this version's files as they are. Only this Tenant sees it at first; widen the audience on the Marketplace screen.",
+    publishAuthor: "Display author",
+    publishCustomizable: "Let Tenants that install it customize it",
+    publishing: "Publishing…",
+    published: "Published to the Marketplace.",
+    fromListing: "From the Marketplace",
+    customizedFrom: "Customized from",
+    updateAvailable: (app: string, from: string, latest: string) =>
+      `${app}, the app this one was customized from, has a new version ${latest} (this one started from ${from}).`,
+    updateMerge:
+      "Ask the Tenant Configurator to make a new version with those changes merged in.",
+    updateNotMergeable:
+      "That version does not allow customization, so it cannot be merged.",
     trial: "Try",
     trialTitle: "Try this version",
     trialHelp:

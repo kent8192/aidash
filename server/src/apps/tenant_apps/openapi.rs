@@ -1,6 +1,7 @@
 //! OpenAPI contract registration for Tenant Apps REST endpoints (#1658).
 use super::{
 	duty_drafts::{CreateAppDutyRequest, CreatedAppDuty, DutyDraftRequest, ShownDutyDraft},
+	listings::{PublishAppRequest, PublishedAppDto, TakeInAppRequest},
 	service::{
 		AppPlacementDto, AppTicketResponseDto, CreatePlacementRequest, IssueTicketRequest,
 		PlacementAuditEntryDto, SelectServingVersionRequest, ServingVersionDto, SetAlwaysOnRequest,
@@ -54,6 +55,14 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 	contracts.path(document, views::withdraw_version, &["String", "String"])?;
 	contracts.request::<_, WithdrawVersionRequest>(document, views::withdraw_version)?;
 	contracts.empty(document, views::withdraw_version, 204)?;
+
+	contracts.path(document, views::publish_version, &["String", "String"])?;
+	contracts.request::<_, PublishAppRequest>(document, views::publish_version)?;
+	contracts.response::<_, PublishedAppDto>(document, views::publish_version, 200, json)?;
+
+	contracts.path(document, views::take_in_listing, &["String"])?;
+	contracts.request::<_, TakeInAppRequest>(document, views::take_in_listing)?;
+	contracts.response::<_, TenantAppSummaryDto>(document, views::take_in_listing, 201, json)?;
 
 	contracts.path(document, views::set_always_on, &["String"])?;
 	contracts.request::<_, SetAlwaysOnRequest>(document, views::set_always_on)?;

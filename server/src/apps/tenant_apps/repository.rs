@@ -9,8 +9,8 @@ use crate::{Error, Result};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::{
 	apps::{
-		AppManifest, AppSource, ChosenAgents, PlacementScopeKind, PlacementSpec, REGISTRY_KIND,
-		ViewerAccess,
+		AppManifest, AppSource, ChosenAgents, ListingOrigin, PlacementScopeKind, PlacementSpec,
+		REGISTRY_KIND, ViewerAccess,
 	},
 	nodes::NodeName,
 	preview::{APP_KIND, PreviewLabel},
@@ -102,6 +102,14 @@ pub struct StoredAppVersion {
 	/// Optional `<app_id>@<version>` lineage recorded when forked/customized from an existing app.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub customized_from: Option<String>,
+	/// The original's files when the Registry does not keep them: a release
+	/// replaces a built-in app, and merging a newer original needs both
+	/// (#1658 d42).
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub base_files: BTreeMap<String, String>,
+	/// The Marketplace Listing this version was taken from.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub listing: Option<ListingOrigin>,
 	pub created_at: DateTime<Utc>,
 }
 
@@ -1095,6 +1103,28 @@ pub async fn list_app_versions(
 		.await?;
 	rows.into_iter()
 		.map(|row| StoredAppVersion::from_metadata(row.metadata))
+		.collect()
+}
+
+/// Every Tenant's app versions taken from the Listing `key`. Only a Deployment
+/// transaction sees more than one Tenant.
+pub async fn list_versions_of_listing(
+	tx: &mut crate::database::native::Transaction,
+	key: &str,
+) -> Result<Vec<(String, StoredAppVersion)>> {
+	let query = Query::select()
+		.columns([Alias::new("tenant"), Alias::new("metadata")])
+		.from(Alias::new("registry"))
+		.and_where(Expr::col(Alias::new("kind")).eq(Expr::value("app")))
+		.and_where(Expr::cust("metadata #>> '{config,listing,key}'").eq(Expr::value(key)))
+		.order_by(Alias::new("tenant"), Order::Asc)
+		.to_string(PostgresQueryBuilder);
+	let rows: Vec<(String, Value)> = crate::database::native::query_as(&query)
+		.columns(&["tenant", "metadata"])
+		.fetch_all(&mut *tx)
+		.await?;
+	rows.into_iter()
+		.map(|(tenant, metadata)| Ok((tenant, StoredAppVersion::from_metadata(metadata)?)))
 		.collect()
 }
 

@@ -787,3 +787,17 @@ test("placement filtering, recent sorting, validation error parsing, and ticket 
   assert.equal(appTicketErrorKey({ status: 503 }), "unavailable");
   assert.equal(appTicketErrorKey(new Error("network")), "generic");
 });
+
+test("only the Tenant's own uncustomized version is publishable", async () => {
+  const { isPublishable } = await import("../src/tenant-apps/model.ts");
+  const app = { source: "marketplace" };
+  const own = { withdrawn: false, listing: null, customized_from: null };
+  assert.equal(isPublishable(app, own), true);
+  assert.equal(isPublishable({ source: "builtin" }, own), false);
+  assert.equal(isPublishable(app, { ...own, withdrawn: true }), false);
+  assert.equal(isPublishable(app, { ...own, listing: { key: "k" } }), false);
+  assert.equal(
+    isPublishable(app, { ...own, customized_from: "acme/a@1.0.0" }),
+    false,
+  );
+});

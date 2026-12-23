@@ -6,7 +6,8 @@ export type NoticeKind =
   | "failed"
   | "joined"
   | "duty_stopped"
-  | "app";
+  | "app"
+  | "app_update";
 export type NoticeTarget = {
   kind: "human" | "task" | "approval" | "administration" | "duty" | "app";
   node: string;

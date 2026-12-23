@@ -64,7 +64,7 @@ Always build new Tenant Apps from the standard modular template (`apps/template/
 3. **Edit and test in the Scratch Space:** Save the scaffolded files into a working directory (using `file_save` / `apply_patch`), implement your `api/`, `domain/`, `views/`, `routes/`, `static/`, and `tests/`, and run `deno test <dir>/tests/` via `shell`.
 4. **Validate before registering:** Call `app_validate` with the final `{ manifest, files }`. Fix all reported `errors` and review any `warnings` (such as `server.ts` line limit or missing `lib/html.ts`).
 5. **Register and request approval:** Call `app_register` with `{ manifest, files, request_approval_node: "<node>", reason: "..." }` (or call `app_register` followed by `app_request`).
-6. **Human approval & placement:** Report the registered `<app_id>@<version>`, its Declared Effects, and the open Approval Request to the administrator. Once approved and a Serving Version is selected in the UI, call `app_place` to place it on the target Node or Tenant.
+6. **Approve, hand over & place:** Approve the version you wrote with `catalog_review_approve`, or leave the request open when the administrator wants to review it. Report `<app_id>@<version>` and its Declared Effects, and ask a person to try the version and put it into service. After that, call `app_place` to place it on the target Node or Tenant.
 
 ## 4. Workflow: Customizing an Existing App
 
@@ -95,4 +95,14 @@ Use this workflow when a team wants to adapt a built-in app (such as `aidash.rep
 4. **Validate and register the customized version:**
    - Call `app_validate` with `{ manifest, files }`.
    - Call `app_register` with `{ manifest, files, customized_from: "<from_app_id>@<from_version>", request_approval_node: "<node>", reason: "..." }`.
-5. **Rollout safely:** After a human approver approves the customized version and selects its Serving Version, create a new Placement with `app_place` (or point an existing custom app's Serving Version to the new version). Because the original app stays untouched, teams can verify side by side and switch back cleanly.
+5. **Rollout safely:** Approve the version you wrote with `catalog_review_approve` (or leave that to the administrator). After a person puts it into service, create a new Placement with `app_place` (or point an existing custom app's Serving Version to the new version). Because the original app stays untouched, teams can verify side by side and switch back cleanly.
+
+## 5. Workflow: Merging a Newer Original
+
+When the app a customized app came from gets a new version, Tenant Administrators are told, and `app_find` shows it as `upstream_update`. Merge it only when an administrator asks:
+
+1. Call `app_scaffold` with `{ "source": "upstream", "app_id": "custom.exec-reports" }`. `mergeable: false` in `upstream_update` means the Listing no longer allows customization: say so and stop.
+2. Save the returned `files`. They already hold everything only the original changed (`taken`).
+3. Settle each entry of `conflicts`: `files` has the customized side, `base` the original before and `upstream` the original now; `null` means the file is not there. Keep what the customization was for and carry the original's fix over. `app.json` is always listed: carry over new settings, Declared Effects and bundled tools the merged code needs.
+4. Run `deno test`, then `app_validate`, then `app_register` with the returned `customized_from`.
+5. Approve and hand over as for any version. Report new Declared Effects explicitly.

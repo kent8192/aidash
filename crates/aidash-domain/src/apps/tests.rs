@@ -591,3 +591,156 @@ fn a_manifest_lists_its_agent_places_clearly() {
 	};
 	assert!(check(&builtin).is_err());
 }
+
+fn files(entries: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
+	entries
+		.iter()
+		.map(|(path, text)| ((*path).to_owned(), (*text).to_owned()))
+		.collect()
+}
+
+fn app_listing() -> AppListing {
+	AppListing {
+		manifest: AppManifest {
+			id: "acme.board".into(),
+			source: AppSource::Marketplace,
+			..valid_manifest()
+		},
+		files_digest: files_digest(&files(&[("server.ts", "serve()")])).unwrap(),
+		customizable: false,
+	}
+}
+
+#[test]
+fn an_app_listing_survives_its_marketplace_package() {
+	let listing = app_listing();
+
+	let package = listing.package("ACME").unwrap();
+
+	assert_eq!(package.entity.kind, REGISTRY_KIND);
+	assert_eq!(package.entity.id, "acme.board");
+	assert_eq!(package.permissions, ["records:read", "records:write"]);
+	assert_eq!(AppListing::from_package(&package).unwrap(), listing);
+}
+
+#[test]
+fn an_app_package_that_disagrees_with_its_manifest_is_refused() {
+	let package = app_listing().package("ACME").unwrap();
+	let mut quieter = package.clone();
+	quieter.permissions.pop();
+	let mut renamed = package.clone();
+	renamed.entity.id = "acme.other".into();
+	let mut other_kind = package.clone();
+	other_kind.entity.kind = "duty_template".into();
+	let mut unknown = package.clone();
+	unknown.entity.config["files"] = json!({});
+
+	for refused in [quieter, renamed, other_kind, unknown] {
+		assert!(AppListing::from_package(&refused).is_err());
+	}
+}
+
+#[test]
+fn a_file_with_a_credential_is_not_listed() {
+	let leaked = files(&[(
+		"server.ts",
+		"const t = 'ghp_0123456789abcdefghijABCDEFGHIJ';",
+	)]);
+
+	assert!(refuse_secrets(&leaked).is_err());
+	assert!(refuse_secrets(&files(&[("server.ts", "// set a ghp_ token")])).is_ok());
+}
+
+fn origin(owner: &str, version: &str) -> ListingOrigin {
+	ListingOrigin {
+		key: format!("{owner}-{version}"),
+		repository: "node".into(),
+		owner_tenant: owner.into(),
+		package_id: "acme.board".into(),
+		version: version.into(),
+		customizable: false,
+	}
+}
+
+#[test]
+fn an_app_id_belongs_to_one_place() {
+	let (first, later, other) = (
+		origin("acme", "1.0.0"),
+		origin("acme", "1.1.0"),
+		origin("globex", "1.1.0"),
+	);
+
+	assert!(same_place(None, None));
+	assert!(same_place(Some(&first), Some(&later)));
+	assert!(!same_place(Some(&first), Some(&other)));
+	assert!(!same_place(Some(&first), None));
+	assert!(!same_place(None, Some(&first)));
+}
+
+#[test]
+fn versions_compare_by_number() {
+	assert!(is_later("0.9.0", "0.10.0"));
+	assert!(!is_later("1.0.0", "1.0.0"));
+	assert_eq!(
+		parse_lineage("acme.board@1.0.0").unwrap(),
+		("acme.board", "1.0.0")
+	);
+	assert!(parse_lineage("acme.board").is_err());
+	assert!(parse_lineage("@1.0.0").is_err());
+}
+
+#[test]
+fn a_merge_takes_what_only_the_upstream_app_changed() {
+	let base = files(&[
+		("app.json", "1"),
+		("README.md", "r1"),
+		("gone.ts", "g"),
+		("kept.ts", "k"),
+		("both.ts", "b"),
+		("same.ts", "s"),
+		("theirs.ts", "t"),
+	]);
+	let customized = files(&[
+		("app.json", "mine"),
+		("gone.ts", "g"),
+		("kept.ts", "k-mine"),
+		("both.ts", "b-mine"),
+		("same.ts", "s-new"),
+		("theirs.ts", "t"),
+		("own.ts", "o"),
+	]);
+	let upstream = files(&[
+		("app.json", "2"),
+		("README.md", "r2"),
+		("kept.ts", "k"),
+		("both.ts", "b-new"),
+		("same.ts", "s-new"),
+		("theirs.ts", "t-new"),
+		("added.ts", "a"),
+	]);
+
+	let merged = merge_upstream(&base, &customized, &upstream);
+
+	assert_eq!(
+		merged.files,
+		files(&[
+			("app.json", "mine"),
+			("kept.ts", "k-mine"),
+			("both.ts", "b-mine"),
+			("same.ts", "s-new"),
+			("theirs.ts", "t-new"),
+			("own.ts", "o"),
+			("added.ts", "a"),
+		])
+	);
+	assert_eq!(merged.taken, ["added.ts", "gone.ts", "theirs.ts"]);
+	assert_eq!(
+		merged
+			.conflicts
+			.iter()
+			.map(|conflict| conflict.path.as_str())
+			.collect::<Vec<_>>(),
+		["app.json", "both.ts"]
+	);
+	assert_eq!(merged.conflicts[1].upstream.as_deref(), Some("b-new"));
+}

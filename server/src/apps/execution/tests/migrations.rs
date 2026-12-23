@@ -178,6 +178,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("marketplace", "0012_model_relations"),
 	("marketplace", "0012_playbook_recalls"),
 	("marketplace", "0013_merge_topology_and_model_relations"),
+	("marketplace", "0014_app_packages"),
 	("workspaces", "0049_threads"),
 	("workspaces", "0050_threads_state"),
 	("workspaces", "0060_duty_template"),
@@ -1267,10 +1268,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	assert_eq!(head("execution"), ["0337_app_previews_state"]);
 	assert_eq!(head("knowledge"), ["0085_memory_hint_sources"]);
 	assert_eq!(head("workspaces"), ["0162_app_trials"]);
-	assert_eq!(
-		head("marketplace"),
-		["0013_merge_topology_and_model_relations"]
-	);
+	assert_eq!(head("marketplace"), ["0014_app_packages"]);
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
 	assert!(
 		migrations
@@ -5458,14 +5456,14 @@ async fn subsequent_native_migrations_can_rollback_to_the_complete_baseline(
 		fixture
 			.directory
 			.path()
-			.join("migrations/marketplace/0014_reversible_probe.rs"),
+			.join("migrations/marketplace/0015_reversible_probe.rs"),
 		r#"
 // reinhardt-migration-source: 1
 use reinhardt::db::migrations::prelude::*;
 use reinhardt::db::migrations::FieldType;
 pub(super) fn migration() -> Migration {
-    Migration::new("0014_reversible_probe", "marketplace")
-        .add_dependency("marketplace", "0013_merge_topology_and_model_relations")
+    Migration::new("0015_reversible_probe", "marketplace")
+        .add_dependency("marketplace", "0014_app_packages")
         .add_operation(Operation::CreateTable {
             name: "rollback_probe".to_string(),
             columns: vec![ColumnDefinition::new("id", FieldType::Integer).with_primary_key(true)],
@@ -5478,13 +5476,9 @@ pub(super) fn migration() -> Migration {
 	fixture.migrate().await;
 	let extended = recorded_keys(&fixture.connection).await;
 	assert_eq!(extended.len(), before.len() + 1);
-	assert!(extended.contains(&("marketplace".into(), "0014_reversible_probe".into())));
+	assert!(extended.contains(&("marketplace".into(), "0015_reversible_probe".into())));
 	let mut command = deployment_command(&fixture.url, fixture.directory.path());
-	command.args([
-		"migrate",
-		"marketplace",
-		"0013_merge_topology_and_model_relations",
-	]);
+	command.args(["migrate", "marketplace", "0014_app_packages"]);
 	// Act
 	let output = tokio::time::timeout(Duration::from_secs(35), command.output())
 		.await

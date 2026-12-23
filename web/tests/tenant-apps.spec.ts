@@ -1,6 +1,11 @@
 import { expect, test, type Page } from "@playwright/test";
 import { installBearerDashboard } from "./auth-fixture";
-import { defaultNode, emptyOrgChart, tenantSubject } from "./registry-fixture";
+import {
+  defaultNode,
+  emptyOrgChart,
+  tenantSubject,
+  routeTenantActions,
+} from "./registry-fixture";
 
 /**
  * Mocked Playwright UI tests for Tenant Apps (#1658).
@@ -127,9 +132,25 @@ async function mockTenantAppsDashboard(
     iframeCookieDropHtml?: boolean;
     /** The template version each draft answers with, in turn. */
     draftDigests?: string[];
+    publishRefused?: boolean;
+    /** The first app was customized from one that has a newer version. */
+    customized?: boolean;
   } = {},
 ) {
   const apps = structuredClone(sampleApps);
+  if (options.customized) {
+    Object.assign(apps[0], {
+      upstream_update: {
+        app_id: "acme/original",
+        from: "1.0.0",
+        latest: "1.1.0",
+        listing: "k",
+        mergeable: true,
+      },
+    });
+    for (const version of apps[0].versions)
+      Object.assign(version, { customized_from: "acme/original@1.0.0" });
+  }
   const access = tenantSubject;
   await installBearerDashboard(page, "fixture", {
     tenant: "acme",
@@ -321,6 +342,16 @@ async function mockTenantAppsDashboard(
       apps[0].serving.always_on = body.always_on;
       mutations.push({ method, path, body });
       return route.fulfill({ json: apps[0].serving });
+    }
+    if (path.endsWith("/publish") && method === "POST") {
+      const body = request.postDataJSON();
+      mutations.push({ method, path, body });
+      return options.publishRefused
+        ? route.fulfill({
+            status: 403,
+            json: { error: "marketplace.publish is not allowed" },
+          })
+        : route.fulfill({ json: { key: "k", digest: "sha256:k" } });
     }
     if (path.endsWith("/trial") && method === "POST") {
       const body = request.postDataJSON() as {
@@ -703,4 +734,73 @@ test("a version that is not in service is tried read-only and put into service f
     path: "/api/tenant-apps/acme%2Finvoice-board/serving-version",
     body: { version: "2.0.0" },
   });
+});
+
+test("the Tenant's own version is published with what a person chose", async ({
+  page,
+}) => {
+  const { mutations } = await mockTenantAppsDashboard(page);
+  await page.goto("/settings?view=apps");
+
+  await page.getByRole("button", { name: "Publish: v2.0.0" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(
+    dialog.getByRole("button", { name: "Publish", exact: true }),
+  ).toBeDisabled();
+  await dialog.getByLabel("Display author").fill("Acme");
+  await dialog.getByLabel("Let Tenants that install it customize it").check();
+  await dialog.getByRole("button", { name: "Publish", exact: true }).click();
+  await expect(page.getByText("Published to the Marketplace.")).toBeVisible();
+  expect(mutations.at(-1)).toMatchObject({
+    path: "/api/tenant-apps/acme%2Finvoice-board/versions/2.0.0/publish",
+    body: { author: "Acme", customizable: true },
+  });
+});
+
+test("a refused publication stays in its dialog", async ({ page }) => {
+  await mockTenantAppsDashboard(page, { publishRefused: true });
+  await page.goto("/settings?view=apps");
+  await page.getByRole("button", { name: "Publish: v2.0.0" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Display author").fill("Acme");
+  await dialog.getByRole("button", { name: "Publish", exact: true }).click();
+  await expect(dialog.getByRole("alert")).toContainText(
+    "Your current permissions do not allow this operation.",
+  );
+});
+
+test("a customized app shows its original's new version and is not published", async ({
+  page,
+}) => {
+  await mockTenantAppsDashboard(page, { customized: true });
+  await page.goto("/settings?view=apps");
+
+  await expect(
+    page.getByText(/acme\/original.* has a new version 1\.1\.0/).first(),
+  ).toBeVisible();
+  await expect(
+    page.getByText("Ask the Tenant Configurator to make a new version"),
+  ).toBeVisible();
+  await expect(page.getByText("acme/original@1.0.0").first()).toBeVisible();
+  await expect(page.getByRole("button", { name: /^Publish/ })).toHaveCount(0);
+});
+
+test("a Tenant Administrator is told once that an original has a new version", async ({
+  page,
+}) => {
+  await mockTenantAppsDashboard(page, { customized: true });
+  await routeTenantActions(page, ["policy.update"], { tenant: "acme" });
+  await page.goto("/settings?view=marketplace");
+
+  const bell = page.getByRole("button", { name: "Notifications" }).first();
+  await bell.click();
+  await page
+    .getByRole("button", { name: /New version of an app's original/ })
+    .click();
+  await expect(page).toHaveURL(/\/settings\?view=apps/);
+  await expect(
+    page.getByText("Ask the Tenant Configurator to make a new version"),
+  ).toBeVisible();
+  // What was read stays read after the page loads again.
+  await expect(bell.locator("span")).toHaveCount(0);
 });

@@ -138,6 +138,7 @@ async fn browse_searches_only_public_summaries_after_current_authority_checks(
 		&mut scope,
 		&BrowseQuery {
 			q: q.into(),
+			kind: None,
 			offset,
 			limit,
 		},

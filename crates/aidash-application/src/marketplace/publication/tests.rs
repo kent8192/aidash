@@ -50,6 +50,7 @@ struct Fixture {
 	calls: Vec<String>,
 	authority: Vec<(String, i64)>,
 	denied: Option<String>,
+	recall: Option<crate::ports::marketplace::PlaybookRecall>,
 }
 impl Fixture {
 	fn new() -> Self {
@@ -123,6 +124,13 @@ impl DefinitionScope for Fixture {
 	}
 	async fn require_reference_read(&mut self, _: Uuid) -> Result<()> {
 		self.record("reference.read")
+	}
+	async fn playbook_recall(
+		&mut self,
+		_: &str,
+		_: &str,
+	) -> Result<Option<crate::ports::marketplace::PlaybookRecall>> {
+		Ok(self.recall.clone())
 	}
 }
 #[async_trait]
@@ -890,6 +898,115 @@ mod duty_templates {
 				.as_ref()
 				.is_err_and(|error| error.to_string().contains("not a valid Duty template")),
 			"{result:?}"
+		);
+	}
+}
+
+mod apps {
+	//! Tenant Apps share the publication tail and the read checks of every
+	//! package (#1658 d35).
+	use super::*;
+	use crate::{
+		marketplace::{
+			apps::{installable, publish},
+			distribution::summary,
+		},
+		ports::marketplace::PlaybookRecall,
+	};
+	use aidash_domain::apps::{AppListing, REGISTRY_KIND};
+
+	fn listing() -> AppListing {
+		AppListing {
+			manifest: serde_json::from_value(json!({
+				"schema_version": 1,
+				"id": "acme.board",
+				"version": "1.0.0",
+				"name": "Board",
+				"source": "marketplace",
+				"entry": "server.ts",
+				"declared_effects": ["records:read"],
+				"settings_schema": {"type": "object"},
+			}))
+			.unwrap(),
+			files_digest: "sha256:files".into(),
+			customizable: true,
+		}
+	}
+
+	async fn published(scope: &mut Fixture) -> (String, String) {
+		let result = publish(scope, &listing(), "Acme", Uuid::nil(), "node")
+			.await
+			.unwrap();
+		(
+			result["key"].as_str().unwrap().to_owned(),
+			result["digest"].as_str().unwrap().to_owned(),
+		)
+	}
+
+	#[tokio::test]
+	async fn a_published_app_reads_back_for_its_own_tenant_only() {
+		let mut scope = Fixture::new();
+
+		let (key, digest) = published(&mut scope).await;
+		let (version, read) = installable(&mut scope, &key, Some(&digest), "node")
+			.await
+			.unwrap();
+
+		assert_eq!(version.kind, REGISTRY_KIND);
+		assert_eq!(version.package_id, "acme.board");
+		assert_eq!(read, listing());
+		assert_eq!(
+			scope.audiences[&key].tenants,
+			BTreeSet::from(["owner".into()])
+		);
+	}
+
+	#[tokio::test]
+	async fn publishing_an_app_needs_marketplace_publish() {
+		let mut scope = Fixture::new();
+		scope.denied = Some("marketplace.publish".into());
+
+		let result = publish(&mut scope, &listing(), "Acme", Uuid::nil(), "node").await;
+
+		assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+		assert!(scope.writes().is_empty());
+	}
+
+	#[tokio::test]
+	async fn only_the_reviewed_app_is_taken_in() {
+		let mut scope = Fixture::new();
+		let (key, _) = published(&mut scope).await;
+
+		let changed = installable(&mut scope, &key, Some("sha256:other"), "node").await;
+		assert!(matches!(changed, Err(Error::Conflict(_))));
+
+		scope.denied = Some("marketplace.install".into());
+		let denied = installable(&mut scope, &key, None, "node").await;
+		assert!(matches!(denied, Err(Error::Forbidden)));
+	}
+
+	#[tokio::test]
+	async fn a_recalled_app_is_neither_offered_nor_taken_in() {
+		let mut scope = Fixture::new();
+		let (key, digest) = published(&mut scope).await;
+		let version = scope.versions[&key].clone();
+		let offered = summary(&mut scope, &version, "node").await.unwrap();
+		assert!(offered.actions.contains(&"install".to_owned()));
+
+		scope.recall = Some(PlaybookRecall {
+			package_id: key.clone(),
+			version: "1.0.0".into(),
+			reason: "leaks data".into(),
+			recalled_at: chrono::Utc::now(),
+		});
+
+		let offered = summary(&mut scope, &version, "node").await.unwrap();
+		assert!(!offered.actions.contains(&"install".to_owned()));
+		let refused = installable(&mut scope, &key, Some(&digest), "node").await;
+		assert!(
+			refused
+				.as_ref()
+				.is_err_and(|error| error.to_string().contains("leaks data"))
 		);
 	}
 }

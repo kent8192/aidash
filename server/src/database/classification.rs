@@ -512,6 +512,7 @@ pub const TABLES: &[Table] = &[
 	table("knowledge", "semantic_vectors", TenantOwned),
 	// marketplace
 	// what the Marketplace offers
+	table("marketplace", "marketplace_app_packages", DeploymentWide),
 	table("marketplace", "marketplace_audiences", DeploymentWide),
 	table("marketplace", "marketplace_consents", DeploymentWide),
 	table("marketplace", "marketplace_installations", TenantOwned),

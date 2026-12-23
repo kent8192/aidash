@@ -16,6 +16,7 @@ pub mod agents;
 pub mod builtins;
 pub mod duty_drafts;
 pub mod events_sse;
+pub mod listings;
 pub mod models;
 pub mod openapi;
 pub mod pod_runtime;

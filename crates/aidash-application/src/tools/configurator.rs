@@ -122,12 +122,12 @@ pub fn route(name: &str) -> Option<Route> {
 		"app_find" => (
 			"GET",
 			"/api/tenant-apps",
-			"Find built-in and Marketplace Tenant Apps available in this Tenant.",
+			"Find Tenant Apps: `apps` are built in or in this Tenant's Registry, `listings` are Marketplace Listings it can take in.",
 		),
 		"app_request" => (
 			"POST",
 			"/api/tenant-apps/install",
-			"Request Marketplace installation/approval for a Tenant App version.",
+			"Request approval of a Tenant App version. Pass `listing` from `app_find` to take a Marketplace app into the Registry first.",
 		),
 		"app_place" => (
 			"POST",
@@ -137,7 +137,7 @@ pub fn route(name: &str) -> Option<Route> {
 		"app_scaffold" => (
 			"GET",
 			"/api/tenant-apps",
-			"Generate a starter Tenant App package from apps/template or fork an existing built-in or installed app for customization.",
+			"Generate a starter Tenant App package: `template` starts from apps/template (needs `slug`), `existing` forks a built-in or installed app (needs `slug` and `from_app_id`), `upstream` merges the newer original into the customized app `app_id`.",
 		),
 		"app_validate" => (
 			"POST",
@@ -300,7 +300,7 @@ fn inputs(name: &str) -> Value {
 			vec![],
 		),
 		"app_request" => (
-			json!({"app_id":string,"version":string,"node":string,"reason":string}),
+			json!({"app_id":string,"version":string,"node":string,"reason":string,"listing":string}),
 			vec!["app_id", "version", "node"],
 		),
 		"app_place" => (
@@ -320,7 +320,7 @@ fn inputs(name: &str) -> Value {
 		),
 		"app_scaffold" => (
 			json!({
-				"source":{"type":"string","enum":["template","existing"]},
+				"source":{"type":"string","enum":["template","existing","upstream"]},
 				"slug":string,
 				"app_id":string,
 				"name":string,
@@ -329,7 +329,7 @@ fn inputs(name: &str) -> Value {
 				"from_app_id":string,
 				"from_version":string
 			}),
-			vec!["slug"],
+			vec![],
 		),
 		"app_validate" => (
 			json!({
