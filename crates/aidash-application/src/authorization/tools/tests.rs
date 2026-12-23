@@ -1,5 +1,6 @@
 use super::*;
 use crate::ports::authorization::tools::{AgentToolRepository, AgentToolScope};
+use aidash_domain::coordination::{call::CallRefusal, task::TaskRefusal};
 use aidash_domain::{
 	HumanRequest, RunControl, RunPhase, Task, TaskStatus,
 	policy::Resource,
@@ -1168,8 +1169,27 @@ async fn task_delegation_checks_target_catalog_before_saved_task_visibility(
 	);
 }
 #[rstest]
+#[tokio::test]
+async fn a_task_id_that_is_no_uuid_is_a_typed_refusal(
+	repository: Repository,
+	run: RunMetadata,
+	agent: AgentConfig,
+) {
+	let result = authorize(
+		&repository,
+		&run,
+		&agent,
+		&call("task_delegate", json!({"task_id":"invalid"})),
+	)
+	.await;
+
+	assert!(
+		matches!(result, Err(Error::ToolRefused(ref refusal)) if *refusal == CallRefusal::TaskIdInvalid.refused()),
+		"{result:?}"
+	);
+}
+#[rstest]
 #[case::missing_policy("task_assign",json!({}),"missing generation policy")]
-#[case::invalid_task("task_delegate",json!({"task_id":"invalid"}),"invalid task id")]
 #[tokio::test]
 async fn invalid_builtin_arguments_keep_the_existing_error_after_invoke(
 	repository: Repository,
@@ -1450,7 +1470,7 @@ async fn a_remote_grant_run_hands_on_only_a_task_its_grant_created(
 	)
 	.await;
 	assert!(
-		matches!(result, Err(Error::Invalid(ref message)) if message.contains("was not found")),
+		matches!(result, Err(Error::ToolRefused(ref refusal)) if *refusal == TaskRefusal::NotVisible.refused()),
 		"{result:?}"
 	);
 	assert!(repository.decisions().is_empty());
@@ -1526,7 +1546,7 @@ async fn a_remote_grant_run_names_a_home_task_only_by_its_id(
 		),
 	)
 	.await;
-	assert!(matches!(result, Err(Error::Invalid(_))), "{result:?}");
+	assert!(matches!(result, Err(Error::ToolRefused(_))), "{result:?}");
 	assert!(
 		!repository
 			.decisions()

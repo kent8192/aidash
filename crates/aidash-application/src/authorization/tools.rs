@@ -4,6 +4,7 @@ use crate::{
 	capabilities::approvals::{CALL_UNAPPROVED, INVOKE},
 	ports::authorization::tools::AgentToolRepository,
 };
+use aidash_domain::coordination::{call::CallRefusal, task::TaskRefusal};
 use aidash_domain::{
 	RunMetadata,
 	exposure::{self, CapabilityIdentity},
@@ -37,11 +38,9 @@ pub async fn refresh(repository: &dyn AgentToolRepository) -> Result<()> {
 	Ok(())
 }
 
-/// The model named a task the Run cannot address; it can clear this by naming another.
-fn task_not_found(id: &str) -> Error {
-	Error::Invalid(format!(
-		"task {id} was not found in this Thread; use a task_id that task_create returned"
-	))
+/// The model named a task the Run cannot address. Absent and hidden read the same.
+fn task_not_found() -> Error {
+	Error::ToolRefused(TaskRefusal::NotVisible.refused())
 }
 
 /// Foreign execution can address only its admitted Task and Thread.
@@ -536,7 +535,7 @@ pub async fn authorize(
 				call.arguments["task_id"]
 					.as_str()
 					.and_then(|s| s.parse::<Uuid>().ok())
-					.ok_or_else(|| Error::Invalid("invalid task id".into()))?;
+					.ok_or_else(|| Error::ToolRefused(CallRefusal::TaskIdInvalid.refused()))?;
 				// A Goal-only update still requires task.delegate on the child,
 				// but has no destination Agent or Node to authorize.
 				if call.arguments["goal"].is_string()
@@ -605,7 +604,9 @@ pub async fn authorize(
 						call.arguments[field]
 							.as_str()
 							.and_then(|s| s.parse::<Uuid>().ok())
-							.ok_or_else(|| Error::Invalid("invalid task id".into()))?
+							.ok_or_else(|| {
+								Error::ToolRefused(CallRefusal::TaskIdInvalid.refused())
+							})?
 							.to_string()
 					}
 					ResourceTarget::Argument(field) => call.arguments[field]
@@ -868,12 +869,12 @@ async fn delegated_output(
 	let Some(named) = call.arguments["task_id"].as_str() else {
 		return Ok(None);
 	};
-	let task: Uuid = named.parse().map_err(|_| task_not_found(named))?;
+	let task: Uuid = named.parse().map_err(|_| task_not_found())?;
 	if task == run.task_id {
 		return Ok(None);
 	}
 	if !repository.grant_output(task).await? {
-		return Err(task_not_found(named));
+		return Err(task_not_found());
 	}
 	Ok(Some(task))
 }
@@ -893,7 +894,7 @@ async fn protected_resource(
 			// recorded as this grant's output (#654). It is judged as that Task,
 			// never with the admitted Task's attributes.
 			let Some(task) = delegated.filter(|task| task.to_string() == id) else {
-				return Err(task_not_found(id));
+				return Err(task_not_found());
 			};
 			return Ok(scope.resource(
 				kind,
@@ -924,7 +925,7 @@ async fn protected_resource(
 				let task = if named_task {
 					task.map_err(|error| match error {
 						Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_) => {
-							task_not_found(id)
+							task_not_found()
 						}
 						// Named Task refusals are recoverable errors at the tool gate.
 						Error::Refused(message) => Error::Invalid(message),
