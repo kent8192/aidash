@@ -5,13 +5,14 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-order|lock-waits|runtime-table-dml|transaction-ownership|outside-tx-roots|no-access-suspend|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|blocking-io|flattened-errors|forbidden-reasons|terminal-writes|migrations|boundaries|da-revocation|lent-lease|model-fields|mod-rs|route-middleware|clippy-alignment|markers|registry-policies|runner-refusals|runner-image-sources|runner-python-imports|runner-fixtures|runner-routes] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-order|lock-waits|runtime-table-dml|transaction-ownership|outside-tx-roots|no-access-suspend|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|conductor-entry-points|run-input-admission|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|blocking-io|flattened-errors|forbidden-reasons|terminal-writes|migrations|boundaries|da-revocation|lent-lease|model-fields|orm-queries|mod-rs|route-middleware|clippy-alignment|markers|registry-policies|runner-refusals|runner-image-sources|runner-python-imports|runner-fixtures|runner-routes|held-blob-io] [--root DIR]
 """
 
 import argparse
 import ast
 import collections
 import fnmatch
+import hashlib
 import json
 import pathlib
 import re
@@ -1241,6 +1242,8 @@ PROTOCOLS = {
     "identity/services/access/auxiliary.rs": {"commit_batch": {"begin_audit"}},
     "identity/services/access.rs": {
         "under_lease_on": {"begin_under_lease"},
+        "scoped_on_under_lease": {"begin_under_lease"},
+        "scoped_subject_under_lease": {"begin_under_lease"},
         "commit_read_membership": {"begin_audit"},
         "record_registry_reads": {"commit_read_membership"},
         "write_alone": {"begin_audit"},
@@ -1249,7 +1252,7 @@ PROTOCOLS = {
         "record_sources": {"commit_read_membership"},
         "record_registry_reads": {"commit_read_membership"},
     },
-    "execution/repositories/context_journal.rs": {"export": {"commit_read_membership"}},
+    "execution/repositories/context_journal.rs": {"read_journal": {"commit_read_membership"}},
     "identity/services/peer/reads.rs": {"track_discovery": {"commit_read_membership"}},
     "identity/models/tenant_administration.rs": {"record_denial": {"begin_audit"}},
     "identity/services/identity.rs": {"lock_on_copy": {"begin_in_cell", "in_other_cell"}},
@@ -1583,6 +1586,51 @@ def check_conductor_effect_applier(root):
                 errors.append(
                     f"{CONDUCTOR_DIR}/{rel}:{line}: call control_in for Journal effects only in "
                     f"{CONDUCTOR_DIR}/{EFFECT_APPLIER} (#1732)"
+                )
+    return errors
+
+
+ENTRY_POINT_IDS = re.compile(r"\.\s*entry_points\b")
+RUNTIME_MEMBERS = re.compile(r"\bruntime\s*\.\s*members\b")
+RUN_INPUT_ADMISSION = re.compile(
+    r"\bRunInput\s*::\s*(?:team_message|admit\w*)\s*\(|\badmit_(?:notice|to_run)\s*\("
+)
+BESIDE_CALL = re.compile(r"\bbeside\s*\(")
+
+
+def check_conductor_entry_points(root):
+    """An Entry Point ID is not always a persistent member (#2116, ADR 0260)."""
+    errors = []
+    base = root / CONDUCTOR_DIR
+    for path in sorted(base.rglob("*.rs")) if base.exists() else []:
+        with_strings, code = _strip_test_items(*_scan_rust_lex(path.read_text()))
+        for name, line, _, _, body in _iter_rust_functions(with_strings, code):
+            if ENTRY_POINT_IDS.search(body) and RUNTIME_MEMBERS.search(body):
+                errors.append(
+                    f"{path.relative_to(root).as_posix()}:{line}: {name} must not look up "
+                    "document.entry_points in runtime.members. A Work Queue member or a Node has "
+                    "no member Task. Match every EntryPoint of classified_entry_points() (#2116)"
+                )
+    return errors
+
+
+def check_run_input_admission(root):
+    """RunInput admission reads through the transaction that writes the input (ADR 0260)."""
+    errors = []
+    base = root / "server/src"
+    for path in sorted(base.rglob("*.rs")) if base.exists() else []:
+        raw = path.read_text()
+        if not BESIDE_CALL.search(raw):
+            continue
+        with_strings, code = _strip_test_items(*_scan_rust_lex(raw))
+        for name, line, _, _, body in _iter_rust_functions(with_strings, code):
+            if BESIDE_CALL.search(body) and (
+                name == "admit_notice" or RUN_INPUT_ADMISSION.search(body)
+            ):
+                errors.append(
+                    f"{path.relative_to(root).as_posix()}:{line}: {name} admits a RunInput, so it "
+                    "must not open native::beside. A second connection cannot read the Run this "
+                    "transaction created. Read through the borrowed executor (ADR 0260)"
                 )
     return errors
 
@@ -2495,7 +2543,7 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/execution/services/worker.rs", "run"): 1,
     ("server/src/apps/execution/services/runtime.rs", "step_once"): 1,
     ("server/src/apps/execution/services/runtime.rs", "deliver_terminal_messages_until"): 1,
-    ("server/src/apps/execution/services/runtime.rs", "run_worker_until"): 1,
+    ("server/src/apps/execution/services/runtime.rs", "run_worker_with_settings"): 1,
     ("server/src/apps/identity/services/execution.rs", "live_preview_start"): 1,
     ("server/src/apps/tenant_apps/pod_runtime.rs", "run"): 1,
     ("server/src/apps/identity/services/remote/execution/commands.rs", "handle_once"): 1,
@@ -2505,7 +2553,7 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/knowledge/services/worker.rs", "run"): 1,
     ("server/src/apps/knowledge/services/worker.rs", "sweep"): 1,
     ("server/src/apps/registry/services/knowledge.rs", "create"): 1,
-    ("server/src/apps/registry/services/reference_documents.rs", "extract"): 1,
+    ("server/src/apps/registry/services/reference_documents.rs", "extract"): 2,
     ("server/src/apps/registry/workbench/services/test.rs", "start"): 2,
     ("server/src/apps/workspaces/services/management.rs", "task_call_acknowledge"): 1,
     ("server/src/apps/workspaces/services/reopening.rs", "judge"): 2,
@@ -2521,7 +2569,7 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/registry/views/script_tools.rs", "tests"): 1,
     ("server/src/apps/registry/views/script_tools.rs", "invocations"): 1,
     ("server/src/apps/registry/views/script_tools.rs", "try_script"): 1,
-    ("server/src/bootstrap.rs", "start"): 6,
+    ("server/src/bootstrap.rs", "start"): 7,
     ("server/src/bootstrap.rs", "spawn_activation_service"): 1,
     ("server/src/bootstrap.rs", "spawn_activation_workers"): 1,
     ("server/src/apps/identity/services/execution.rs", "operation_may_act"): 1,
@@ -2554,6 +2602,7 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("enterprise/server/src/billing/service.rs", "consent"): 1,
     ("enterprise/server/src/billing/service.rs", "reconcile_tier_changes"): 1,
     ("server/src/apps/drives/index.rs", "rebuild_pending"): 1,
+    ("server/src/apps/collections/drive_content.rs", "drive_content"): 1,
     ("server/src/apps/drives/views.rs", "browse_inner"): 1,
     ("server/src/apps/drives/views.rs", "download"): 1,
     ("server/src/apps/drives/views.rs", "mutation"): 1,
@@ -2589,7 +2638,16 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/registry/services/management.rs", "secret_readiness"): 1,
     ("server/src/apps/registry/services/management.rs", "skill_import"): 1,
     ("server/src/apps/registry/services/management.rs", "source_revocations"): 1,
+    ("server/src/apps/execution/capabilities/services/federation_previews.rs", "inspect"): 1,
+    ("server/src/apps/execution/capabilities/services/federation_previews.rs", "issue"): 1,
     ("server/src/apps/execution/capabilities/services/operations.rs", "read_recheck_maintenance"): 1,
+    ("server/src/apps/execution/generation/services/foreign.rs", "prepare_at"): 1,
+    ("server/src/apps/identity/services/peer.rs", "discover_for"): 1,
+    ("server/src/apps/identity/services/peer.rs", "task_models_for"): 1,
+    ("server/src/apps/identity/services/peer.rs", "tools_discover_for"): 1,
+    ("server/src/apps/identity/services/peer/dependencies.rs", "verify"): 1,
+    ("server/src/apps/identity/services/peer/execution.rs", "inspect"): 1,
+    ("server/src/apps/identity/services/peer/reads.rs", "verify"): 1,
     ("server/src/apps/execution/services/management.rs", "run_media_message"): 1,
     ("server/src/apps/knowledge/services/memory_recovery.rs", "execute"): 1,
     ("server/src/apps/knowledge/views/entries.rs", "cleanup"): 1,
@@ -2607,6 +2665,11 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/knowledge/views/memory.rs", "mutate"): 1,
     ("server/src/apps/knowledge/views/memory.rs", "participant"): 1,
     ("server/src/apps/knowledge/views/memory.rs", "participants"): 1,
+    ("server/src/apps/knowledge/views/memory.rs", "reconciliation_counter_evidence_acknowledge"): 1,
+    ("server/src/apps/knowledge/views/memory.rs", "reconciliation_counter_evidence_list"): 1,
+    ("server/src/apps/knowledge/views/memory.rs", "reconciliation_pin_clear"): 1,
+    ("server/src/apps/knowledge/views/memory.rs", "reconciliation_supersession_undo"): 1,
+    ("server/src/apps/knowledge/views/memory.rs", "reconciliation_supersessions_list"): 1,
     ("server/src/apps/knowledge/views/memory.rs", "units"): 1,
     ("server/src/apps/knowledge/views/memory.rs", "update_learning"): 1,
     ("server/src/apps/knowledge/views/memory.rs", "upgrade"): 1,
@@ -2650,7 +2713,7 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/workspaces/services/duty_events.rs", "deliver"): 1,
     ("server/src/apps/workspaces/services/duty_events.rs", "execute"): 1,
     ("server/src/apps/workspaces/services/duty_events.rs", "receive"): 1,
-    ("server/src/apps/workspaces/services/duty_events.rs", "receive_from_node"): 1,
+    ("server/src/apps/workspaces/services/duty_events.rs", "receive_from_node"): 2,
     ("server/src/apps/workspaces/services/management.rs", "kanban"): 1,
     ("server/src/apps/workspaces/services/management.rs", "lift_send_hold"): 1,
     ("server/src/apps/workspaces/services/management.rs", "queue_breaker"): 1,
@@ -2677,6 +2740,7 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/execution/views/management.rs", "subnode_dissolve"): 1,
     ("server/src/apps/federation/peer/views/management.rs", "discover"): 1,
     ("server/src/apps/identity/services/execution/conductor/journal/reconcile.rs", "reconcile_subnode"): 3,
+    ("server/src/apps/identity/services/execution/testing.rs", "message_limit_in_transaction"): 1,
     ("server/src/apps/identity/services/execution/testing.rs", "recheck_admitting_run"): 1,
     ("server/src/apps/identity/services/execution/testing.rs", "replace_projected_topology"): 1,
     ("server/src/apps/identity/services/execution/testing.rs", "stage_queue_correction"): 1,
@@ -2752,6 +2816,9 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/identity/views/tenant_secrets.rs", "list"): 1,
     ("server/src/apps/identity/views/tenant_secrets.rs", "put_record"): 1,
     ("server/src/apps/identity/views/tenants.rs", "relabel"): 1,
+    ("server/src/apps/identity/views/time_zones.rs", "mine"): 1,
+    ("server/src/apps/identity/views/time_zones.rs", "set_mine"): 1,
+    ("server/src/apps/identity/views/time_zones.rs", "set_tenant_default"): 1,
     ("server/src/apps/registry/services/management.rs", "registry_get"): 1,
     ("server/src/apps/registry/services/management.rs", "registry_list"): 1,
     ("server/src/apps/workspaces/services/management.rs", "task_abandon"): 1,
@@ -3083,6 +3150,138 @@ def check_outside_tx_roots(
                         f"scripts/static_checks.py: stale {table_name} entry {key!r}: "
                         f"expected {count}, observed {actual} (ADR 0234)"
                     )
+    return errors
+
+
+# Object content I/O of the server that does not go through a read or write proving that no
+# transaction is open (`StoredBlob`, `AttachmentBytes`, `FencedBlobs` with an
+# `OutsideTx`). The lists only shrink: a new site belongs outside its
+# transaction, and a site that is gone must leave its list.
+HELD_BLOB_IO_ROOTS = ("server/src", "enterprise")
+HELD_BLOB_IO_CALL = re.compile(
+    r"\bblob_io_beside_siblings\s*(?:::\s*<[^;{}()]*>\s*)?\("
+    r"|\.\s*(?:put_held|store_verified_held|begin_object|begin_object_converting)\s*\("
+    r"|\b(?:blobs|blob_store)\s*\(\s*\)(?:\s*\.\s*await)?\s*\??\s*\.\s*"
+    r"(?:get|exists|put_if_absent|put_stream|delete|delete_tenant)\s*\("
+    r"|\bcapabilities\s*\.\s*(?:read|read_range|read_chunk)\s*\("
+    r"|\bspace_base\s*::\s*read_manifest\s*\("
+)
+# A name bound to the store, whatever it is called: `let x = ….blob_store()…`
+# or a parameter or field `x: &dyn BlobStore`.
+HELD_BLOB_IO_BINDING = re.compile(
+    r"\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=;]+)?=\s*[^;{}]*?\bblob_store\s*\(\s*\)"
+    r"|\b(\w+)\s*:\s*(?:&\s*(?:'\w+\s+)?)?(?:(?:std::sync::)?Arc\s*<\s*)?dyn\s+(?:\w+\s*::\s*)*BlobStore\b"
+)
+HELD_BLOB_IO_SITES = {
+    "asserts that no transaction is open; typed with the BlobStore seal (#2101, #1903)": {
+        ("server/src/apps/drives/jobs/reconcile.rs", "resolve", "get"): 1,
+        ("server/src/apps/federation/remote/services/home_files.rs", "deliver_completion_attachments", "get"): 1,
+        ("server/src/apps/identity/services/execution/conductor/work_queues/pilot/reader.rs", "hash", "get"): 1,
+        ("server/src/apps/identity/services/execution/conductor/work_queues/pilot/reader.rs", "manifest", "read_manifest"): 1,
+        ("server/src/apps/execution/repositories/task_pods/fold.rs", "load_base_with", "read_manifest"): 1,
+        ("server/src/apps/execution/repositories/task_pods/fold.rs", "blob_with", "get"): 1,
+        ("server/src/apps/execution/repositories/task_pods/snapshot.rs", "stream_verified_blob", "get"): 1,
+        ("server/src/apps/execution/repositories/task_pods/snapshot.rs", "spool_reserved_blob", "get"): 1,
+    },
+    "after its last transaction, on the owner's OutsideTx; typed with the BlobStore seal (#2101, #1903)": {
+        ("server/src/apps/identity/services/tenant_purge.rs", "release_objects", "delete_tenant"): 1,
+    },
+    "on a task of its own beside a transaction (ADR 0255)": {
+        ("server/src/apps/execution/repositories/task_pods/outbox.rs", "abandon_isolated", "blob_io_beside_siblings"): 1,
+        ("server/src/apps/execution/repositories/task_pods/outbox.rs", "inspect_copy", "blob_io_beside_siblings"): 1,
+        ("server/src/apps/execution/repositories/task_pods/outbox.rs", "stage_snapshot", "blob_io_beside_siblings"): 1,
+        ("server/src/apps/identity/services/node_purge/objects.rs", "erase", "blob_io_beside_siblings"): 1,
+    },
+    "under the step lease until AuthoritySlot::active is gone (#2015 8f-2)": {
+        ("server/src/apps/identity/services/execution/conductor/work_queues.rs", "resolve_manifest_path", "get"): 1,
+        ("server/src/apps/identity/services/execution/conductor/work_queues.rs", "load_space_manifest", "read_manifest"): 1,
+        ("server/src/apps/execution/capabilities/services/skills.rs", "under_step_lease", "read"): 1,
+        ("server/src/apps/execution/repositories/approvals.rs", "read", "read"): 1,
+        ("server/src/apps/execution/repositories/capability_projection.rs", "read", "read"): 1,
+        ("server/src/apps/execution/repositories/operations/reconciliation.rs", "read_chunk", "read_chunk"): 1,
+        ("server/src/apps/execution/repositories/goal_evidence.rs", "shell_observation", "read_range"): 2,
+    },
+    "between the writes of one transaction (#2015 8f-3)": {
+        ("server/src/apps/execution/repositories/capability_objects.rs", "begin_object", "begin_object_converting"): 1,
+        ("server/src/apps/execution/repositories/capability_objects.rs", "put", "begin_object"): 1,
+        ("server/src/apps/execution/repositories/capability_objects.rs", "seal_in", "store_verified_held"): 1,
+        ("server/src/apps/execution/repositories/capability_objects.rs", "store_verified_held", "blob_io_beside_siblings"): 1,
+        ("server/src/apps/execution/repositories/capability_objects/transfer.rs", "put_held", "store_verified_held"): 1,
+        ("server/src/apps/execution/repositories/transfer.rs", "put_staging", "begin_object_converting"): 1,
+        ("server/src/apps/execution/repositories/transfer.rs", "read_file", "read"): 1,
+        ("server/src/apps/execution/repositories/skills.rs", "read_skill_file", "read"): 1,
+        ("server/src/apps/identity/services/remote/execution/deliveries.rs", "post_message", "begin_object_converting"): 1,
+        ("server/src/apps/identity/services/remote/execution/deliveries.rs", "post_message", "read"): 1,
+        ("server/src/apps/identity/services/remote/execution/deliveries.rs", "stage_completion", "begin_object_converting"): 1,
+        ("server/src/apps/identity/services/remote/execution/deliveries.rs", "stage_completion", "read"): 1,
+        ("server/src/apps/uploads/service.rs", "transfer", "put_held"): 1,
+        ("server/src/apps/uploads/service.rs", "receive_attachment", "blob_io_beside_siblings"): 1,
+        ("server/src/apps/workspaces/services/attachments.rs", "read_upload", "get"): 1,
+    },
+    "the untyped reads the entries above go through (#2015 8f-2)": {
+        ("server/src/apps/execution/repositories/capability_objects.rs", "open_object", "get"): 1,
+        ("server/src/apps/execution/repositories/capability_objects.rs", "read_range", "get"): 1,
+    },
+}
+
+
+def _held_blob_io_calls(clean):
+    """Every HELD_BLOB_IO_CALL and every untyped call on a name bound to the store."""
+    found = {match.start(): match.group(0) for match in HELD_BLOB_IO_CALL.finditer(clean)}
+    names = {a or b for a, b in HELD_BLOB_IO_BINDING.findall(clean)}
+    if names:
+        bound = re.compile(
+            rf"\b(?:{'|'.join(sorted(names))})\s*(?:\.\s*as_ref\s*\(\s*\)\s*)?\.\s*"
+            r"(?:get|exists|put_if_absent|put_stream|delete|delete_tenant)\s*\("
+        )
+        found.update((match.start(), match.group(0)) for match in bound.finditer(clean))
+    return sorted(found.items())
+
+
+def _held_blob_io_name(call):
+    """The method or function a HELD_BLOB_IO_CALL match calls."""
+    return re.search(r"(\w+)\s*(?:::\s*<.*>\s*)?\($", call, re.S).group(1)
+
+
+def check_held_blob_io(root, *, sites=None, check_stale=None):
+    """Keep object content I/O outside database transactions (ADR 0234, ADR 0255)."""
+    if sites is None:
+        sites = HELD_BLOB_IO_SITES
+    if check_stale is None:
+        check_stale = (root / OUTSIDE_TX_ROOT_DEF).is_file()
+    expected = {
+        key: (count, reason) for reason, group in sites.items() for key, count in group.items()
+    }
+    seen = {}
+    for rel, path in rust_files_under(root, *HELD_BLOB_IO_ROOTS):
+        if is_test_rs(rel):
+            continue
+        raw = path.read_text()
+        if HELD_BLOB_IO_CALL.search(raw) is None and HELD_BLOB_IO_BINDING.search(raw) is None:
+            continue
+        _, clean = _strip_test_items(*_scan_rust_lex(raw))
+        calls = _held_blob_io_calls(clean)
+        spans = _function_spans(clean) if calls else []
+        for start, call in calls:
+            key = (rel, _enclosing_fn(spans, start), _held_blob_io_name(call))
+            seen.setdefault(key, []).append(clean.count("\n", 0, start) + 1)
+    errors = []
+    for key, lines in sorted(seen.items(), key=str):
+        count = expected.get(key, (0, None))[0]
+        for line in lines[count:]:
+            errors.append(
+                f"{key[0]}:{line}: `{key[2]}` moves object bytes without proving that no "
+                "transaction is open; end the transaction first and use StoredBlob, "
+                "AttachmentBytes or FencedBlobs with an OutsideTx (ADR 0234)"
+            )
+    if check_stale:
+        for key, (count, reason) in sorted(expected.items(), key=str):
+            actual = len(seen.get(key, ()))
+            if actual < count:
+                errors.append(
+                    f"scripts/static_checks.py: stale HELD_BLOB_IO_SITES[{reason!r}] entry {key!r}: "
+                    f"expected {count}, observed {actual}; lower it"
+                )
     return errors
 
 
@@ -3988,6 +4187,11 @@ DA_MUTATING_ROUTE_CHECKS = {
         "rejects-da",
         "server/src/apps/identity/services/tenants.rs",
         "impl Tenants::relabel",
+    ),
+    ("server/src/apps/identity/urls.rs", "super::views::time_zones::set_tenant_default"): (
+        "rejects-da",
+        "server/src/apps/identity/services/time_zones.rs",
+        "impl TimeZoneSettings::set_tenant_default",
     ),
     ("server/src/apps/identity/urls.rs", "super::views::tenants::delete"): (
         "checks-da",
@@ -5209,6 +5413,7 @@ RUN_LIFECYCLE_EVENTS = (
     "execution.semantic_degraded",
     "execution.plugin_tools_pinned",
     "execution.sources_observed",
+    "execution.memory_recall_pinned",
     "execution.semantic_recovered",
     "execution.skill_rendering_pinned",
     "execution.mcp_checkpoint",
@@ -5389,7 +5594,7 @@ def check_task_wait_entry(root):
 # Constructions of the reasonless `Error::Forbidden` left in the workspace, tests included
 # (#2075). New refusals return `Error::ForbiddenBecause(reason)`. This number only goes down:
 # a change that removes constructions lowers it by as many, and the check holds it to that.
-FORBIDDEN_BASELINE = 2909
+FORBIDDEN_BASELINE = 2893
 # These crates declare an `Error` of their own whose `Forbidden` has no reason to carry.
 OWN_ERROR_CRATES = ("enterprise/auth/", "enterprise/marketplace/")
 ERROR_ALIAS = re.compile(r"\bError\s+as\s+(\w+)")
@@ -5940,7 +6145,6 @@ AGENT_BINDINGS_RUST = "crates/aidash-domain/src/registry/bindings.rs"
 # Findings an open Issue removes, as {(file, finding): Issue}. An entry without
 # its finding fails, so the change that resolves the Issue deletes the entry.
 POLICY_EXCEPTIONS = {
-    ("crates/aidash-domain/src/projection.rs", "PromptCache implements Default"): 2133,
     (AGENT_BINDINGS_UI, "default tool skill_list"): 2137,
     (AGENT_BINDINGS_UI, "default tool skill_load"): 2137,
     (AGENT_BINDINGS_UI, "default tool skill_read"): 2137,
@@ -6090,6 +6294,472 @@ def check_tenant_apps(root):
     return errors
 
 
+ORM_QUERY_BASELINE = "scripts/orm_query_baseline.json"
+ORM_QUERY_START = re.compile(r"\bQuery::(select|insert|update|delete)\s*\(\s*\)")
+ORM_MODEL_ATTRIBUTE = re.compile(r"#\[\s*(?:reinhardt::)?model\s*\(")
+ORM_FIELD_ATTRIBUTE = re.compile(r"#\[\s*(?:reinhardt::)?(?:field|rel)\b")
+ORM_CHAINED_CALL = re.compile(r"\s*\??\s*\.\s*(\w+)\s*(?:::\s*<[^;(){}]*>\s*)?\(")
+ORM_TABLE_METHODS = {"from", "from_as", "from_table", "into_table", "table"}
+ORM_JOIN_METHODS = {
+    "join", "join_as", "left_join", "right_join", "inner_join", "cross_join", "full_outer_join",
+}
+# What `Model::objects()` cannot express.
+ORM_COMPLEX_METHODS = ORM_JOIN_METHODS | {
+    "from_subquery", "on_conflict", "returning", "returning_all", "returning_col", "returning_columns",
+    "lock", "lock_exclusive", "lock_shared", "lock_with_behavior", "lock_with_tables", "group_by",
+    "group_by_col", "group_by_columns", "add_group_by", "having", "and_having", "distinct",
+    "distinct_on", "union", "unions", "with_cte", "with", "value_expr", "expr", "expr_as", "exprs",
+    "cond_where", "or_where", "and_where_option",
+}
+ORM_COMPLEX_ARGUMENT = re.compile(
+    r"\bQuery::|\bExpr::(?:cust|exists|case|tuple)|\bFunc::|\bCaseStatement\b|\bSimpleExpr::Custom|"
+    r"\bSelectStatement\b|\bin_subquery\b|\bCondition::(?:any|not)\b"
+)
+# The arguments of these name columns: every string, or the first argument's.
+ORM_COLUMN_LIST_METHODS = {
+    "column", "columns", "group_by_col", "group_by_columns", "distinct_on", "returning",
+    "returning_col", "returning_columns",
+}
+ORM_FIRST_ARGUMENT_COLUMN_METHODS = {"order_by", "value", "value_expr"}
+ORM_COLUMN_CALL = re.compile(r"\b(?:Expr::col|OnConflict::columns?)\s*\(|\.\s*update_columns?\s*\(")
+ORM_STRING = re.compile(r'"([a-z0-9_]+)"')
+ORM_EXCEPTION_COMMENT = re.compile(r"//\s*orm-query-exception\s*:\s*\S")
+ORM_TRY_GET = re.compile(r'\b(\w+)\s*\.\s*try_get\s*(?:::\s*<[^()]*>\s*)?\(\s*"([a-z0-9_]+)"')
+ORM_LET = re.compile(r"\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=;{}]+)?=\s*&?\s*(?:mut\s+)?$")
+ORM_FN_BODY = re.compile(r"\bfn\s+\w+")
+
+OrmQuery = collections.namedtuple("OrmQuery", "kind start end calls variable scope_end")
+OrmCall = collections.namedtuple("OrmCall", "name start end")
+
+
+def _arguments(text, code, opening):
+    """The (start, end) of each argument of the bracket that opens at `opening`."""
+    end, commas = _bracketed(code, opening)
+    edges = [opening, *commas, end]
+    return [(a + 1, b) for a, b in zip(edges, edges[1:]) if text[a + 1:b].strip()]
+
+
+def _orm_models(sources):
+    """{struct: (table, {rust field: column})} of the models in production code."""
+    models = {}
+    for _, _, text, code in sources:
+        for attribute in ORM_MODEL_ATTRIBUTE.finditer(code):
+            end = _bracketed(code, attribute.start() + 1)[0]
+            table = re.search(r'\btable_name\s*=\s*"([a-z0-9_]+)"', text[attribute.start():end])
+            struct = re.compile(r"\bstruct\s+(\w+)[^{;]*\{").search(code, end)
+            if not table or not struct:
+                continue
+            columns, column = {}, None
+            at, stop = struct.end(), _bracketed(code, struct.end() - 1)[0]
+            while at < stop:
+                if code[at] == "#":
+                    close = _bracketed(code, code.index("[", at))[0]
+                    if ORM_FIELD_ATTRIBUTE.match(code, at):
+                        named = re.search(r'\bdb_column\s*=\s*"([a-z0-9_]+)"', text[at:close])
+                        column = named[1] if named else column
+                    at = close + 1
+                    continue
+                field = MODEL_FIELD.match(code[at:stop]) if not code[at].isspace() else None
+                if not field:
+                    at += 1
+                    continue
+                name = field[1].removeprefix("r#")
+                columns[name] = column or name
+                column = None
+                # Past this field's type, whose commas are inside brackets.
+                depth = 0
+                while at < stop and (code[at] != "," or depth):
+                    depth += (code[at] in "([{<") - (code[at] in ")]}") - (code[at] == ">" and code[at - 1] != "-")
+                    at += 1
+                at += 1
+            models[struct[1]] = (table[1], columns)
+    return models
+
+
+def _orm_scopes(code):
+    """The (start, end) of every function body, outer ones first."""
+    scopes = []
+    for header in ORM_FN_BODY.finditer(code):
+        depth, at = 0, header.end()
+        while at < len(code) and (depth or code[at] not in "{;"):
+            depth += (code[at] in "([") - (code[at] in ")]")
+            at += 1
+        if at < len(code) and code[at] == "{":
+            scopes.append((at, _bracketed(code, at)[0]))
+    return scopes
+
+
+def _orm_chain(code, at):
+    """The method calls chained from `at`, and where the chain ends."""
+    calls = []
+    while call := ORM_CHAINED_CALL.match(code, at):
+        opening = call.end() - 1
+        at = _bracketed(code, opening)[0] + 1
+        calls.append(OrmCall(call[1], opening, at - 1))
+    return calls, at
+
+
+def _block_end(code, at, limit):
+    """Where the innermost block around `at` closes."""
+    depth = 0
+    for index in range(at, limit):
+        depth += (code[index] in "([{") - (code[index] in ")]}")
+        if depth < 0:
+            return index
+    return limit
+
+
+def _orm_queries(code):
+    """Every builder with the calls made on it, also those of later statements."""
+    scopes = _orm_scopes(code)
+    for start in ORM_QUERY_START.finditer(code):
+        calls, end = _orm_chain(code, start.end())
+        inner = [scope for scope in scopes if scope[0] < start.start() < scope[1]]
+        scope_end = max(inner)[1] if inner else end
+        prefix = code[max(0, start.start() - 200):start.start()]
+        variable = ORM_LET.search(prefix)
+        if variable and code[end:end + 1] == ";":
+            name = variable[1]
+            stop = _block_end(code, end, scope_end)
+            shadowed = re.compile(rf"\blet\s+(?:mut\s+)?{name}\b").search(code, end, stop)
+            stop = shadowed.start() if shadowed else stop
+            for use in re.compile(rf"(?<![\w.]){name}(?=\s*\.)").finditer(code, end, stop):
+                calls.extend(_orm_chain(code, use.end())[0])
+        yield OrmQuery(start[1], start.start(), end, calls, variable and variable[1], scope_end)
+
+
+def _orm_tables(query, text, code, models):
+    """The tables `query` reads or writes by the name it gives them, and the one it is about."""
+    structs = {name: table for name, (table, _) in models.items()}
+    tables, primary = {}, None
+    for call in query.calls:
+        if call.name not in ORM_TABLE_METHODS | ORM_JOIN_METHODS:
+            continue
+        arguments = _arguments(text, code, call.start)
+        if call.name in {"join", "join_as"}:
+            arguments = arguments[1:]
+        if not arguments:
+            continue
+        spelled = text[slice(*arguments[0])]
+        names = ORM_STRING.findall(spelled)
+        table = names[-1] if names else None
+        if named := re.search(r"\b(\w+)::table_name\s*\(", spelled):
+            struct = named[1]
+            if struct == "Self":
+                owner = re.findall(r"\bimpl\b[^{;]*?\b(\w+)\s*\{", code[:query.start])
+                struct = owner[-1] if owner else struct
+            table = structs.get(struct)
+        elif not names and (constant := re.fullmatch(r"\s*(?:\w+(?:::\w+)*\s*\(\s*)?([A-Z][A-Z0-9_]*)\s*\)?\s*", spelled)):
+            value = re.search(rf'\bconst\s+{constant[1]}\s*:[^=;]+=\s*"([a-z0-9_]+)"', text)
+            table = value[1] if value else None
+        if not table:
+            continue
+        alias = table
+        if call.name in {"from_as", "join_as"} and len(arguments) > 1:
+            alias = (ORM_STRING.findall(text[slice(*arguments[1])]) or [table])[-1]
+        tables[alias] = table
+        if call.name in ORM_TABLE_METHODS and primary is None:
+            primary = table
+    return tables, primary
+
+
+def _orm_column_references(query, text, code):
+    """(offset, qualifier, column) of each string `query` uses as a source column."""
+    nested = [
+        (start.start(), _orm_chain(code, start.end())[1])
+        for call in query.calls
+        for start in ORM_QUERY_START.finditer(code, call.start, call.end)
+    ]
+    aliases, spans = set(), []
+    for call in query.calls:
+        arguments = _arguments(text, code, call.start)
+        if call.name == "expr_as" and len(arguments) > 1:
+            aliases.update(ORM_STRING.findall(text[slice(*arguments[1])]))
+        if call.name in ORM_COLUMN_LIST_METHODS:
+            spans.append((call.start + 1, call.end, False))
+        elif call.name in ORM_FIRST_ARGUMENT_COLUMN_METHODS and arguments:
+            # An alias of the select list can be ordered by.
+            spans.append((*arguments[0], call.name == "order_by"))
+        for reference in ORM_COLUMN_CALL.finditer(code, call.start, call.end):
+            opening = reference.end() - 1
+            spans.append((opening + 1, _bracketed(code, opening)[0], False))
+    for start, end, may_be_alias in spans:
+        strings = [
+            found for found in ORM_STRING.finditer(text, start, end)
+            if not any(a <= found.start() < b for a, b in nested)
+        ]
+        at = 0
+        while at < len(strings):
+            found, qualifier = strings[at], None
+            if at + 1 < len(strings) and _is_pair(code, start, found, strings[at + 1]):
+                qualifier, found = found[1], strings[at + 1]
+                at += 1
+            at += 1
+            if may_be_alias and qualifier is None and found[1] in aliases:
+                continue
+            yield found.start(), qualifier, found[1]
+
+
+def _is_pair(code, start, first, second):
+    """Whether two strings are the `(table, column)` of one tuple."""
+    if not re.fullmatch(r"[\s)]*,\s*(?:[\w:]+\s*\(\s*)?", code[first.end():second.start()]):
+        return False
+    before = code[start - 1:first.start()]
+    return re.search(r"(?<![\w>])\(\s*(?:[\w:]+\s*\(\s*)?$", before) is not None
+
+
+def _orm_result_reads(query, text, code):
+    """(offset, column) of each `try_get` on a row this query returned.
+
+    Follows only what is certain: a name bound to the result, and a loop or
+    closure over that name. Anything else may be the row of another query.
+    """
+    line = max(code.rfind(edge, 0, query.start) for edge in ";{}") + 1
+    scopes = []  # (name, start, end, kind); the last start decides.
+
+    def names(pattern):
+        return {name for name in re.findall(r"\b[a-z_]\w*\b", pattern) if name not in {"mut", "ref", "_"}}
+
+    def kind(name, at):
+        around = [scope for scope in scopes if scope[0] == name and scope[1] <= at < scope[2]]
+        return max(around, key=lambda scope: scope[1])[3] if around else None
+
+    def source_end(at, conditional):
+        """Where the expression of a `let` or `for` at `at` ends."""
+        depth = 0
+        for index in range(at, query.scope_end):
+            if depth == 0 and (
+                code[index] == ";" or conditional and (code[index] == "{" or code.startswith("&&", index))
+            ):
+                return index
+            depth += (code[index] in "([{") - (code[index] in ")]}")
+            if depth < 0:
+                return index
+        return query.scope_end
+
+    def result(start, end):
+        """What the expression gives: rows of this query, the query itself, or neither."""
+        source = code[start:end]
+        if "try_get" in source:
+            return None
+        if start <= query.start < end:
+            return "row" if re.search(r"\bfetch\w*", source) else "query"
+        if ORM_QUERY_START.search(source):
+            return None
+        used = re.match(r"\s*(?:&\s*)?(?:mut\s+)?(\w+)\b", source)
+        if used and kind(used[1], start) == "row":
+            return "row"
+        if re.search(r"\bfetch\w*", source) and any(
+            kind(use[0], start + use.start()) == "query" for use in re.finditer(r"(?<![\w.])[a-z_]\w*", source)
+        ):
+            return "row"
+        return None
+
+    def iterates(at):
+        """Whether the closure at `at` gets the rows of the chain it is an argument of."""
+        opened, depth = [], 0
+        for index in range(at - 1, line - 1, -1):
+            if depth == 0 and code[index] in "([{;":
+                if code[index] != "(":
+                    break
+                opened.append(index)
+                continue
+            depth += (code[index] in ")]}") - (code[index] in "([{")
+        if not opened:
+            return False
+        method = re.search(r"\.\s*\w+\s*$", code[:opened[0]])
+        start = method.start() if method else None
+        while start is not None:
+            before = code[:start].rstrip()
+            if before.endswith("?"):
+                start = len(before) - 1
+            elif step := re.search(r"\.\s*await$", before):
+                start = step.start()
+            elif before.endswith(")"):
+                depth, index = 0, len(before) - 1
+                while index >= line:
+                    depth += (code[index] in ")]}") - (code[index] in "([{")
+                    if not depth:
+                        break
+                    index -= 1
+                call = re.search(r"(?:\.\s*)?\b[\w:]+\s*(?:::\s*<[^()]*>\s*)?$", code[:index])
+                if not call or "try_get" in code[index:len(before)]:
+                    return False
+                if index <= query.start < len(before):
+                    return call[0].lstrip(". ").startswith("fetch")
+                if not call[0].startswith("."):
+                    return False
+                start = call.start()
+            else:
+                base = re.search(r"(?<![\w.])[a-z_]\w*$", before)
+                return bool(base) and kind(base[0], base.start()) == "row"
+        return False
+
+    events = re.compile(
+        r"(?P<cond>(?:\b(?:if|while)|&&)\s+)?\blet\s+(?P<let>[^=;]*?)(?::(?!:)[^=;]+)?=(?!=)"
+        r"|\bfor\s+(?P<for>[^;{}]*?)\s+in\b"
+        r"|(?<![|\w)])\s*\|(?P<closure>[^|(){};]*(?:\([^|(){};]*\)[^|(){};]*)?)\|(?!\|)"
+        r"|(?P<arm>[^,;{}=>|]*)=>"
+    )
+    for event in events.finditer(code, line, query.scope_end):
+        after = event.end()
+        if event["let"] is not None or event["for"] is not None:
+            loop = event["for"] is not None
+            conditional = loop or event["cond"] is not None
+            end = source_end(after, conditional)
+            opening = code.find("{", end, query.scope_end) if conditional else -1
+            stop = _bracketed(code, opening)[0] if opening >= 0 else _block_end(code, end, query.scope_end)
+            pattern, given = event["for"] if loop else event["let"], result(after, end)
+        elif event["closure"] is not None:
+            pattern = re.sub(r":[^,|]*", "", event["closure"])
+            end, stop, depth = after, query.scope_end, 0
+            for index in range(after, query.scope_end):
+                depth += (code[index] in "([{") - (code[index] in ")]}")
+                if depth < 0 or depth == 0 and code[index] in ",;":
+                    stop = index
+                    break
+            given = "row" if iterates(event.start("closure") - 1) else None
+        else:
+            pattern, given, end = event["arm"], None, after
+            stop = _block_end(code, after, query.scope_end)
+        scopes.extend((name, end, stop, given) for name in names(pattern))
+    for read in ORM_TRY_GET.finditer(text, query.end, query.scope_end):
+        if kind(read[1], read.start()) == "row":
+            yield read.start(2), read[2]
+
+
+def _orm_identity(query, text, code):
+    """The query without its formatting, so that only its meaning pins it."""
+    pieces = [query.kind]
+    for call in query.calls:
+        written = text[call.start:call.end + 1]
+        strings = re.split(r'("(?:\\.|[^"\\])*")', written)
+        strings[::2] = [re.sub(r",(?=[)\]}])", "", re.sub(r"\s+", "", part)) for part in strings[::2]]
+        joined = re.sub(r',([)\]}])', r"\1", "".join(strings))
+        pieces.append(call.name + joined)
+    return hashlib.sha256(".".join(pieces).encode()).hexdigest()[:16]
+
+
+def _orm_sources(root):
+    sources = []
+    for name in tracked(root, "server/src/*.rs", "enterprise/*/src/*.rs"):
+        if _is_test_path(name) or name.endswith("_tests.rs"):
+            continue
+        raw = (root / name).read_text()
+        if "model" in raw or "Query::" in raw:
+            text, code = _strip_test_items(*_scan_rust_lex(raw))
+            sources.append((name, raw, text, code))
+    return sources
+
+
+def _scan_orm_queries(root):
+    """The misnamed columns, and the simple queries as {file: [(line, kind, table, identity)]}."""
+    sources = _orm_sources(root)
+    models = _orm_models(sources)
+    columns = {}
+    for table, fields in models.values():
+        columns.setdefault(table, {}).update(fields)
+    misnamed = {
+        table: {field: column for field, column in fields.items() if field != column and field not in fields.values()}
+        for table, fields in columns.items()
+    }
+    errors, simple = [], {}
+    for name, raw, text, code in sources:
+        lines, covered = raw.splitlines(), -1
+        for query in _orm_queries(code):
+            tables, primary = _orm_tables(query, text, code, models)
+
+            def wrong(qualifier, column, tables=tables):
+                """The (table, real column) `column` misnames, if it does."""
+                candidates = [tables[qualifier]] if qualifier in tables else list(tables.values())
+                if qualifier and qualifier not in tables or any(
+                    # An unknown table may well have this column.
+                    table not in columns or column in columns[table].values() for table in candidates
+                ):
+                    return None
+                return next(((t, misnamed[t][column]) for t in candidates if column in misnamed[t]), None)
+
+            produced = {
+                alias
+                for call in query.calls if call.name == "expr_as"
+                for argument in _arguments(text, code, call.start)[1:]
+                for alias in ORM_STRING.findall(text[slice(*argument)])
+            }
+            for call in query.calls:
+                produced.update(re.findall(r"\bAS\s+(\w+)", text[call.start:call.end], re.IGNORECASE))
+            # A subquery returns no row to the program.
+            named = query.start >= covered and any(misnamed.get(table) for table in tables.values())
+            returned = _orm_result_reads(query, text, code) if named else []
+            reads = [(at, None, column) for at, column in returned if column not in produced]
+            for at, qualifier, column in [*_orm_column_references(query, text, code), *reads]:
+                if found := wrong(qualifier, column):
+                    line = text.count("\n", 0, at) + 1
+                    errors.append(
+                        f'{name}:{line}: "{column}" is the Rust field; the column of "{found[0]}" is "{found[1]}". '
+                        "Use Model::objects() with typed field accessors, or the column name."
+                    )
+
+            if query.start < covered:
+                continue
+            covered = query.end
+            if primary not in columns or any(call.name in ORM_COMPLEX_METHODS for call in query.calls):
+                continue
+            if any(ORM_COMPLEX_ARGUMENT.search(code, call.start, call.end) for call in query.calls):
+                continue
+            line = code.count("\n", 0, query.start) + 1
+            statement = code.count("\n", 0, max(code.rfind(edge, 0, query.start) for edge in ";{}") + 1)
+            if any(ORM_EXCEPTION_COMMENT.search(above) for above in lines[statement:line]):
+                continue
+            simple.setdefault(name, []).append((line, query.kind, primary, _orm_identity(query, text, code)))
+    return errors, simple
+
+
+def orm_query_baseline(root):
+    """The simple queries of `root` as the baseline records them."""
+    return {
+        name: dict(sorted(collections.Counter(identity for *_, identity in hits).items()))
+        for name, hits in sorted(_scan_orm_queries(root)[1].items())
+    }
+
+
+def write_orm_query_baseline(root):
+    """Record the simple queries of `root`. Queries may go or move to another file, not appear."""
+    path, found = root / ORM_QUERY_BASELINE, orm_query_baseline(root)
+    if path.is_file():
+        totals = [collections.Counter(), collections.Counter()]
+        for total, files in zip(totals, (json.loads(path.read_text()), found)):
+            for identities in files.values():
+                total.update(identities)
+        if totals[1] - totals[0]:
+            return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(found, indent=2) + "\n")
+    return True
+
+
+def check_orm_queries(root):
+    """New single-table statements use `Model::objects()`, and a builder names real columns (#2066).
+
+    The baseline pins each older query by what it says. Replacing one, or
+    adding another, needs `Model::objects()` or a stated exception.
+    """
+    path = root / ORM_QUERY_BASELINE
+    baseline = json.loads(path.read_text()) if path.is_file() else {}
+    errors, simple = _scan_orm_queries(root)
+    for name, hits in simple.items():
+        allowed = collections.Counter(baseline.get(name, {}))
+        for line, kind, table, identity in hits:
+            if allowed[identity]:
+                allowed[identity] -= 1
+                continue
+            errors.append(
+                f'{name}:{line}: use Model::objects() instead of Query::{kind}() on the modeled table "{table}"; '
+                "if it cannot express this query, say why in `// orm-query-exception: <reason>` (AGENTS.md); "
+                "after moving an older query to another file, run `static_checks.py orm-queries --write-baseline`"
+            )
+    return errors
+
+
 CHECKS = {
     "da-revocation": check_da_revocation,
     "lent-lease": check_lent_lease,
@@ -6109,12 +6779,15 @@ CHECKS = {
     "transient-retries": check_transient_retries,
     "transaction-ownership": check_transaction_ownership,
     "outside-tx-roots": check_outside_tx_roots,
+    "held-blob-io": check_held_blob_io,
     "outside-deadlines": check_outside_deadlines,
     "no-access-suspend": check_no_access_suspend,
     "drive-index-single-send": check_drive_index_single_send_sole_callers,
     "conductor-queue-writes": check_conductor_queue_writes,
     "conductor-task-sql": check_conductor_task_sql,
     "conductor-effect-applier": check_conductor_effect_applier,
+    "conductor-entry-points": check_conductor_entry_points,
+    "run-input-admission": check_run_input_admission,
     "host-receipt-continuations": check_host_receipt_continuations,
     "work-queue-request-intake": check_work_queue_request_intake,
     "journal-replay": check_journal_replay,
@@ -6146,6 +6819,7 @@ CHECKS = {
     "migrations": check_migrations,
     "boundaries": check_boundaries,
     "model-fields": check_model_fields,
+    "orm-queries": check_orm_queries,
     "mod-rs": check_mod_rs,
     "route-middleware": check_route_middleware,
     "clippy-alignment": check_clippy_alignment,
@@ -6159,7 +6833,12 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("check", nargs="?", default="all", choices=["all", *CHECKS])
     parser.add_argument("--root", type=pathlib.Path, default=ROOT)
+    parser.add_argument(
+        "--write-baseline", action="store_true", help="record removed and moved queries before `orm-queries` runs"
+    )
     args = parser.parse_args(argv)
+    if args.write_baseline and not write_orm_query_baseline(args.root.resolve()):
+        print("the baseline does not take new queries")
     names = list(CHECKS) if args.check == "all" else [args.check]
     failed = False
     for name in names:

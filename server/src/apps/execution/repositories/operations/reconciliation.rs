@@ -212,6 +212,10 @@ impl OperationReconciliationRepository for Repository<'_> {
 		material: &aidash_application::external_agent::ResolvedMaterial,
 		offset: u64,
 	) -> Result<Vec<u8>> {
+		use crate::apps::execution::repositories::stored_files::{StoredBlob, StoredReader};
+		use aidash_application::{
+			external_agent::MaterialPartPlan, ports::capabilities::files::StoredFiles as _,
+		};
 		let identity = SubjectIdentity {
 			http_session: None,
 			credential_id: snapshot.credential_id,
@@ -239,7 +243,57 @@ impl OperationReconciliationRepository for Repository<'_> {
 			.map_err(crate::Error::from)
 		})
 		.await?;
-		aidash_application::external_agent::finish_material_part(outside, plan).await
+		match plan {
+			MaterialPartPlan::Ready(bytes) => Ok(bytes),
+			MaterialPartPlan::Stored {
+				file,
+				offset,
+				limit,
+			} => {
+				StoredReader::new(self.store, outside, &snapshot.tenant)
+					.read_range(&file, offset, limit)
+					.await
+			}
+			MaterialPartPlan::Seat {
+				tenant,
+				digest,
+				size,
+				offset,
+				limit,
+			} => StoredBlob::new(&tenant, &digest, size)
+				.read_from(self.store, outside, offset, limit)
+				.await?
+				.ok_or_else(|| aidash_application::Error::NotFound("file unavailable".into())),
+			MaterialPartPlan::Scratch(part) => part.read(outside).await,
+		}
+	}
+	async fn check_external_agent_claude_gateway(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		operation: Uuid,
+		tenant: &str,
+		subject: &str,
+		owner: aidash_domain::external_agent::SecretOwnerScope,
+	) -> Result<()> {
+		use aidash_domain::external_agent::{CLAUDE_API_KEY_SECRET, CLAUDE_API_ORIGIN};
+		let tenant_secrets = self.store.tenant_secrets.as_ref().ok_or_else(|| {
+			aidash_application::Error::Invalid(aidash_domain::tenant_secrets::UNAVAILABLE.into())
+		})?;
+		let (person, secret_owner) =
+			crate::apps::execution::repositories::egress::key_of(owner, subject);
+		let call =
+			crate::apps::execution::repositories::egress::claude_secret_call(operation, tenant);
+		tenant_secrets
+			.call_secret_for(
+				tenant,
+				person,
+				CLAUDE_API_KEY_SECRET,
+				secret_owner,
+				CLAUDE_API_ORIGIN,
+				call,
+			)
+			.await?;
+		Ok(())
 	}
 	async fn retain_external_artifacts(
 		&self,
@@ -260,7 +314,19 @@ impl OperationReconciliationRepository for Repository<'_> {
 		// The Run, its Subnode and the file write are checked in the transaction
 		// that asks for the Pod and again in the one that takes it.
 		let mut rounds = super::pods::Rounds::default();
-		let mut asked = None;
+		let context = Access::scoped(outside, self.store, &identity, async |access| {
+			access.subjects.clone_from(&subjects);
+			let run = access
+				.rechecking(run_id)
+				.run_for_continued_use(run_id)
+				.await?;
+			Ok((run.task_id, run.thread_id, run.node.clone()))
+		})
+		.await?;
+		// While storage is held, neither a Pod is asked for nor, if the hold
+		// began during the wait for one, anything written to it.
+		let (tenant, task_id) = (snapshot.tenant.as_str(), context.0);
+		super::pods::require_app_writable_storage(self.store, tenant, task_id).await?;
 		let pod = loop {
 			let attempt = Access::scoped(outside, self.store, &identity, async |access| {
 				access.subjects.clone_from(&subjects);
@@ -274,14 +340,11 @@ impl OperationReconciliationRepository for Repository<'_> {
 				let area = sessions::for_run(&mut check, &run).await?;
 				drop(check);
 				sessions::authorize(access, &area, "file.write").await?;
-				let context = (run.task_id, run.thread_id, run.node.clone());
-				if asked.get_or_insert_with(|| context.clone()) != &context {
+				if (run.task_id, run.thread_id, run.node.clone()) != context {
 					return Err(crate::Error::Conflict(
 						"SCRATCH_CONTEXT_CHANGED: the Run changed while the Task Pod was placed. Retain the artifacts again.".into(),
 					));
 				}
-				let tenant = access.identity.tenant.clone();
-				super::pods::require_app_writable_storage(self.store, &tenant, run.task_id).await?;
 				super::pods::tool_context(self.store, access, &run.metadata(), rounds.placed())
 					.await
 					.map_err(crate::Error::from)
@@ -294,6 +357,7 @@ impl OperationReconciliationRepository for Repository<'_> {
 			}
 		}?
 		.ok_or_else(|| aidash_application::Error::Conflict("Scratch Space is unavailable".into()))?;
+		super::pods::require_app_writable_storage(self.store, tenant, task_id).await?;
 		// Fixed when the job was admitted, so an edit goes back where the file came from.
 		let materials: Option<Vec<aidash_application::external_agent::ResolvedMaterial>> =
 			serde_json::from_value(snapshot.input["materials"].clone())?;
@@ -723,25 +787,18 @@ impl OperationReconciliationScope for Scope<'_> {
 	fn external_agent_claude_auth_mode(&self) -> aidash_domain::external_agent::ClaudeAuthMode {
 		aidash_domain::external_agent::ClaudeAuthMode::for_offering(self.store.offering)
 	}
-	async fn external_agent_claude_gateway(
+	async fn external_agent_claude_gateway_target(
 		&mut self,
-		operation: Uuid,
 		pinned: Option<aidash_domain::external_agent::SecretOwnerScope>,
 	) -> Result<
-		Option<(
-			aidash_application::external_agent::ExternalAgentGateway,
-			aidash_domain::external_agent::SecretOwnerScope,
-		)>,
+		Option<aidash_application::ports::capabilities::reconciliation::ExternalAgentGatewayTarget>,
 	> {
-		use aidash_domain::external_agent::{
-			CLAUDE_API_KEY_SECRET, CLAUDE_API_ORIGIN, GATEWAY_HEADER, TOOL,
-		};
+		use aidash_domain::external_agent::TOOL;
 		let tenant = self.access.identity.tenant.clone();
 		let subject = self.access.identity.subject.clone();
 		let unavailable = || {
 			aidash_application::Error::Invalid(aidash_domain::tenant_secrets::UNAVAILABLE.into())
 		};
-		let tenant_secrets = self.store.tenant_secrets.as_ref().ok_or_else(unavailable)?;
 		let owner = match pinned {
 			Some(owner) => owner,
 			None => {
@@ -755,30 +812,32 @@ impl OperationReconciliationScope for Scope<'_> {
 				.owner
 			}
 		};
-		let (person, secret_owner) =
-			crate::apps::execution::repositories::egress::key_of(owner, &subject);
-		// Pre-validate that an active `anthropic_api_key` Tenant Secret permitting
-		// `https://api.anthropic.com` exists before spawning any Pod.
-		let call =
-			crate::apps::execution::repositories::egress::claude_secret_call(operation, &tenant);
-		let _ = tenant_secrets
-			.call_secret_for(
-				&tenant,
-				person,
-				CLAUDE_API_KEY_SECRET,
-				secret_owner,
-				CLAUDE_API_ORIGIN,
-				call,
-			)
-			.await?;
-		let origin = crate::apps::execution::repositories::egress::external_agent_gateway_origin(
-			self.store, &tenant,
-		)?;
-		let timeout = self
+		let timeout_seconds = self
 			.timeout_ceiling(TOOL)
 			.unwrap_or(self.store.capabilities.0.maximum_seconds)
 			.clamp(1, 3600);
-		let exp = chrono::Utc::now().timestamp() + i64::try_from(timeout).unwrap_or(3600) + 120;
+		Ok(Some(
+			aidash_application::ports::capabilities::reconciliation::ExternalAgentGatewayTarget {
+				tenant,
+				subject,
+				owner,
+				timeout_seconds,
+			},
+		))
+	}
+	async fn external_agent_claude_gateway_token(
+		&mut self,
+		operation: Uuid,
+		target: &aidash_application::ports::capabilities::reconciliation::ExternalAgentGatewayTarget,
+	) -> Result<Option<aidash_application::external_agent::ExternalAgentGateway>> {
+		use aidash_domain::external_agent::GATEWAY_HEADER;
+		let origin = crate::apps::execution::repositories::egress::external_agent_gateway_origin(
+			self.store,
+			&target.tenant,
+		)?;
+		let exp = chrono::Utc::now().timestamp()
+			+ i64::try_from(target.timeout_seconds).unwrap_or(3600)
+			+ 120;
 		let token = crate::apps::execution::repositories::egress::mint_gateway_token(
 			&mut self.access.tx,
 			operation,
@@ -786,19 +845,18 @@ impl OperationReconciliationScope for Scope<'_> {
 				.as_ref()
 				.ok_or(aidash_application::Error::Forbidden)?
 				.id,
-			&tenant,
-			&subject,
-			owner,
+			&target.tenant,
+			&target.subject,
+			target.owner,
 			exp,
 		)
 		.await?;
-		Ok(Some((
+		Ok(Some(
 			aidash_application::external_agent::ExternalAgentGateway {
 				base_url: format!("{origin}/v3/external-agent-gateway/{operation}"),
 				headers: [(GATEWAY_HEADER.to_owned(), token)].into(),
 			},
-			owner,
-		)))
+		))
 	}
 	async fn event(&mut self, data: Value) -> Result<()> {
 		self.store

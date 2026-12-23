@@ -70,7 +70,7 @@ pub struct FileRead {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub page: Option<u32>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Cursor {
 	pub area: uuid::Uuid,

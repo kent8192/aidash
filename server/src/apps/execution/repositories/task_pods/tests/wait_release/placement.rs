@@ -538,6 +538,42 @@ async fn command_generation_and_observed_result_fence_duplicate_and_late_complet
 	let cancelled = repository.load(id).await.unwrap();
 	assert_eq!(cancelled.state, "cancelled");
 	assert!(cancelled.result.get("placement_wait").is_none());
+
+	// An erasure redacts the ended result while the Runner still stops what the
+	// command left running. Only the confirmation is added to it.
+	let ended = async |result: serde_json::Value| {
+		let mut tx = rig.store.pool.begin(&rig.scope).await.unwrap();
+		native::query(
+			&Query::update()
+				.table("core_operations")
+				.value("result", result)
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	};
+	ended(json!({"left_running":"job","stdout":"private"})).await;
+	let loaded = repository.load(id).await.unwrap();
+	ended(json!({"left_running":"[erased]","stdout":"[erased]","erased":true})).await;
+	let mut confirmed = loaded.result.clone();
+	confirmed["run_stop_confirmed"] = json!(true);
+	assert!(
+		save_attempt(&repository, &loaded, "cancelled", &confirmed)
+			.await
+			.unwrap()
+	);
+	assert_eq!(
+		repository.load(id).await.unwrap().result,
+		json!({
+			"left_running": "[erased]",
+			"stdout": "[erased]",
+			"erased": true,
+			"run_stop_confirmed": true,
+		})
+	);
 }
 
 /// #1821: a receipt saved without an attested observation rendered invalid SQL,

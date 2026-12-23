@@ -120,9 +120,7 @@ pub struct Store {
 	/// Restoration claims survive external retirement without consuming the
 	/// control connections retirement itself needs. Shared across Store clones.
 	pub restoration_pool: Pool,
-	/// Scratch saves keep upload ownership until publication returns the worker's
-	/// data connections. Blob accounting can borrow the extra staging connection.
-	pub(crate) scratch_upload_pool: Pool,
+	/// Scratch saves keep upload ownership until publication.
 	pub(crate) scratch_upload_slots: std::sync::Arc<tokio::sync::Semaphore>,
 	pub deployment: aidash_domain::nodes::DeploymentId,
 	pub offering: aidash_domain::offering::Offering,
@@ -209,7 +207,7 @@ pub struct Store {
 	pub(crate) journal_cache: std::sync::Arc<crate::cache::JournalCache>,
 }
 
-/// Scratch Space uploads running at once, each on its own connection.
+/// Scratch Space uploads running at once.
 const SCRATCH_UPLOADS: usize = 4;
 /// Data connections of the Work pool a derived runtime opens for its worker,
 /// before the extra connections of a Tool Batch. Step Admission decides how
@@ -346,23 +344,18 @@ pub(crate) struct FencedRunMessageOutput<'a> {
 }
 
 impl Store {
-	pub(crate) async fn with_run_response_fence<T, F>(
+	pub(crate) async fn ensure_run_response_current(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		run_id: Uuid,
 		worker: Uuid,
 		included_input_seq: i64,
-		effect: F,
-	) -> Result<T>
-	where
-		F: Future<Output = Result<T>>,
-	{
+	) -> Result<()> {
 		self.pool
 			.scoped_with(outside, scope, async |tx| {
 				RunRecord::ensure_response_current(tx.as_mut(), run_id, worker, included_input_seq)
-					.await?;
-				effect.await
+					.await
 			})
 			.await
 	}
@@ -620,7 +613,7 @@ impl Store {
 		pool: sqlx::PgPool,
 		deployment: aidash_domain::nodes::DeploymentId,
 	) -> Result<Self> {
-		let (control_pool, restoration_pool, scratch_upload_pool) = {
+		let (control_pool, restoration_pool) = {
 			let control = pool
 				.options()
 				.clone()
@@ -635,13 +628,12 @@ impl Store {
 					.idle_timeout(std::time::Duration::from_secs(10))
 					.connect_lazy_with(pool.connect_options().as_ref().clone())
 			};
-			(control, lazy(4), lazy(SCRATCH_UPLOADS as u32 + 1))
+			(control, lazy(4))
 		};
 		Self::from_pools(
 			pool.into(),
 			control_pool.into(),
 			restoration_pool.into(),
-			scratch_upload_pool.into(),
 			None,
 			deployment,
 		)
@@ -655,7 +647,6 @@ impl Store {
 		Self::from_pools(
 			pools.work.clone(),
 			pools.control,
-			pools.work.clone(),
 			pools.work,
 			Some(pools.recovery),
 			deployment,
@@ -667,15 +658,8 @@ impl Store {
 		pool: Pool,
 		deployment: aidash_domain::nodes::DeploymentId,
 	) -> Result<Self> {
-		let mut store = Self::from_pools(
-			pool.clone(),
-			pool.clone(),
-			pool.clone(),
-			pool,
-			None,
-			deployment,
-		)
-		.await?;
+		let mut store =
+			Self::from_pools(pool.clone(), pool.clone(), pool, None, deployment).await?;
 		// Standalone gateways share one pool across all handles, including
 		// derived runtimes. They do not run the execution worker.
 		store.process_recovery_pool = Some(store.pool.clone());
@@ -687,7 +671,6 @@ impl Store {
 		pool: Pool,
 		control_pool: Pool,
 		restoration_pool: Pool,
-		scratch_upload_pool: Pool,
 		process_recovery_pool: Option<Pool>,
 		deployment: aidash_domain::nodes::DeploymentId,
 	) -> Result<Self> {
@@ -732,7 +715,6 @@ impl Store {
 			control_pool,
 			process_recovery_pool,
 			restoration_pool,
-			scratch_upload_pool,
 			scratch_upload_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(SCRATCH_UPLOADS)),
 			deployment,
 			offering: aidash_domain::offering::Offering::SelfHosted,
@@ -985,7 +967,6 @@ impl Store {
 			control_pool: self.control_pool.clone(),
 			process_recovery_pool: None,
 			restoration_pool: self.restoration_pool.clone(),
-			scratch_upload_pool: self.scratch_upload_pool.clone(),
 			scratch_upload_slots: self.scratch_upload_slots.clone(),
 			deployment: self.deployment.clone(),
 			offering: self.offering,
@@ -1077,7 +1058,6 @@ impl Store {
 				.with_journal_cache(self.journal_cache.clone()),
 			process_recovery_pool: None,
 			restoration_pool: self.restoration_pool.clone(),
-			scratch_upload_pool: self.scratch_upload_pool.clone(),
 			scratch_upload_slots: self.scratch_upload_slots.clone(),
 			control_pool: control_pool
 				.with_memory_recovery(self.control_pool.memory_recovery())
@@ -5349,7 +5329,8 @@ impl Store {
 		{
 			super::source_delivery::accept(self, tx, &saved, worker).await?;
 		}
-		super::context_journal::append(tx, run.id, &safe_context).await?;
+		super::context_journal::append(tx, run.id, &safe_context, saved.phase().is_terminal())
+			.await?;
 		let closed = match effects.inference_close {
 			InferenceCloseEffect::Accepted => {
 				crate::apps::execution::repositories::inference::close_pending(
@@ -5432,6 +5413,24 @@ impl Store {
 		.await
 		.map_err(|_| Error::Conflict("node is draining".into()))?
 		.value
+	}
+	pub(crate) async fn outage_turn(
+		&self,
+		scope: &TenancyScope,
+		run: Uuid,
+		outage_id: &str,
+		now: chrono::DateTime<chrono::Utc>,
+	) -> Result<aidash_application::ports::activation::OutageTurn> {
+		use reinhardt::query::{PostgresQueryBuilder, QueryStatementBuilder};
+		let (sql, values) = super::outages::turn_query(outage_id).build(PostgresQueryBuilder);
+		let values = reinhardt::db::orm::execution::convert_values(values);
+		let row = self
+			.pool
+			.atomic(scope, async |tx| {
+				Ok(tx.fetch_optional(&sql, values).await?)
+			})
+			.await?;
+		super::outages::turn(row, run, now)
 	}
 	pub(crate) async fn pause_for_execution(
 		&self,
@@ -8233,6 +8232,7 @@ async fn wake_for_context_retry(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	run: &RunMetadata,
+	already_woken_cards: &[Uuid],
 ) -> Result<()> {
 	let creators = Query::select()
 		.column("source_run_id")
@@ -8247,24 +8247,29 @@ async fn wake_for_context_retry(
 		.and_where(Expr::col("resource_kind").eq("delegated_task"))
 		.and_where(Expr::col("resource_id").eq(Expr::value(run.task_id)))
 		.to_owned();
-	let recipients: Vec<Uuid> = crate::database::native::query_scalar(
-		&Query::select()
-			.column("id")
-			.from("task_executions")
-			.and_where(Expr::col("tenant").eq(tenant))
-			.and_where(Expr::col("id").ne(Expr::value(run.id)))
-			.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
-			.and_where(Expr::col("control").ne("CANCELLED"))
-			.and_where(
-				Expr::col("id")
-					.in_subquery(creators)
-					.or(Expr::col("id").in_subquery(delegators)),
-			)
-			.order_by("id", reinhardt::query::Order::Asc)
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_all(&mut *tx)
-	.await?;
+	let mut query = Query::select();
+	query
+		.column("id")
+		.from("task_executions")
+		.and_where(Expr::col("tenant").eq(tenant))
+		.and_where(Expr::col("id").ne(Expr::value(run.id)))
+		.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
+		.and_where(Expr::col("control").ne("CANCELLED"))
+		.and_where(
+			Expr::col("id")
+				.in_subquery(creators)
+				.or(Expr::col("id").in_subquery(delegators)),
+		)
+		.order_by("id", reinhardt::query::Order::Asc);
+	if !already_woken_cards.is_empty() {
+		query.and_where(
+			Expr::col("thread_id").is_not_in(already_woken_cards.iter().copied().map(Expr::value)),
+		);
+	}
+	let recipients: Vec<Uuid> =
+		crate::database::native::query_scalar(&query.to_string(PostgresQueryBuilder))
+			.scalar_all(&mut *tx)
+			.await?;
 	// Append only. The recipient consumes this generation with its persisted
 	// Thread event cursor. Never change Task status or lock a recipient inbox.
 	let reason = format!(
@@ -8293,7 +8298,9 @@ impl Store {
 				aidash_domain::intervention::Kind::SemanticRecovery,
 				aidash_domain::run_state::RunEventKind::SemanticBlocked,
 			),
-			Some(json!({"semantic_reason":reason})),
+			// A terminal semantic pause supersedes the pending automatic
+			// retry, including a retry after a lost Home reply.
+			Some(json!({"semantic_reason":reason,"retry":null})),
 			None,
 		)
 		.await
@@ -8561,7 +8568,8 @@ await? == "ACTIVE";
 		if changed == 0 {
 			return Err(Error::Conflict("worker lease lost".into()));
 		}
-		let wake = if active {
+		let mut intervention = intervention;
+		let (canonical_intervention_id, wake) = if active {
 			use aidash_domain::intervention::{Kind, Recovery};
 			// The status refresher only enumerates live dashboard origins. A
 			// suspension instead needs explicit administrator opt-in (ADR 0132).
@@ -8574,14 +8582,48 @@ await? == "ACTIVE";
 				Kind::AccountSuspended => Recovery::identity(kind, false),
 				_ => Recovery::NeedsDecision(kind),
 			};
-			super::interventions::transition(&mut **tx, run.id, recovery, &reason).await?
+			let preferred_id = intervention.as_ref().map(|(_, details)| details.id);
+			super::interventions::transition_with_id(
+				&mut **tx,
+				run.id,
+				recovery,
+				&reason,
+				preferred_id,
+			)
+			.await?
 		} else {
-			super::interventions::PostCommitWakes::empty()
+			(None, super::interventions::PostCommitWakes::empty())
 		};
+		if let (Some(canonical_id), Some((_, details))) =
+			(canonical_intervention_id, intervention.as_mut())
+			&& details.id != canonical_id
+		{
+			details.id = canonical_id;
+			crate::database::lock_order::execute_update_for_mode(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::TaskExecutions,
+				vec![crate::database::lock_order::LockKey::Uuid(run.id)],
+				crate::database::lock_order::LockMode::NoKeyUpdate,
+				true,
+				|update| {
+					update
+						.value_expr(
+							Alias::new("pending"),
+							SimpleExpr::CustomWithExpr(
+								"jsonb_set(pending, '{recovery,context_retry_intervention,id}', ?::jsonb, true)".to_owned(),
+								vec![Expr::value(json!(canonical_id)).into()],
+							),
+						)
+						.and_where(Expr::col("id").eq(Expr::value(run.id)));
+				},
+			)
+			.await?;
+		}
 		crate::apps::execution::models::RunLease::release(tx.as_mut(), run.id, worker).await?;
 		super::outages::detach(tx.as_mut(), run.id).await?;
 		if let Some((tenant, _)) = &intervention {
-			wake_for_context_retry(tx.as_mut(), tenant, &run).await?;
+			let cards = wake.cards();
+			wake_for_context_retry(tx.as_mut(), tenant, &run, &cards).await?;
 		}
 		store.run_event(
 			tx,

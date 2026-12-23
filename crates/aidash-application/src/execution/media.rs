@@ -67,6 +67,68 @@ pub fn run_message_label(sequence: i64, filename: &str) -> ContentPart {
 	ContentPart::Text(format!("Run message {sequence} attachment: {filename}"))
 }
 
+/// Whether the model may be shown an attachment of `media_type`: it reads that
+/// modality, and a route is declared for the format, or for WAV where audio
+/// converts. A route whose evidence expired still counts, so the batch waits
+/// for new evidence instead of losing the media.
+fn shows(model: &ModelConfig, media_type: &str) -> bool {
+	let (Ok(modality), Ok(format)) = (
+		ContentPart::modality_for_media_type(media_type),
+		ContentPart::format_for_media_type(media_type),
+	) else {
+		return false;
+	};
+	let declared = |format: &str| {
+		model
+			.media_routes
+			.iter()
+			.any(|route| route.formats.iter().any(|accepted| accepted == format))
+	};
+	model.modalities.iter().any(|item| item == modality)
+		&& (model.uses_plan_connection()
+			|| model.media_routes.is_empty()
+			|| declared(format)
+			|| (modality == "audio" && declared("wav")))
+}
+
+/// What stands in for an attachment the model is not shown (#1443): what it
+/// is, and the tools that open it.
+fn attachment_reference(
+	model: &ModelConfig,
+	sequence: i64,
+	id: Uuid,
+	filename: &str,
+	media_type: &str,
+	size_bytes: i64,
+) -> ContentPart {
+	let description = if describes_instead(model, media_type) {
+		" thread_read with kind=attachment and representation=model_input gives its Image Description."
+	} else {
+		""
+	};
+	ContentPart::Text(format!(
+		"Run message {sequence} attachment: {filename:?} ({media_type}, {size_bytes} bytes) is not shown here.{description} To open the file, copy it into the Scratch Space with attachment_copy id={id} and read the copy there."
+	))
+}
+
+/// Split the first message's media when no single route takes all of it: in
+/// order, what one route takes together, and the rest. `None` when one of them
+/// has no current route at all, which waits for new route evidence.
+fn split_by_route<T>(
+	media: Vec<T>,
+	select: impl Fn(&[T]) -> Option<Vec<bool>>,
+) -> Option<(Vec<T>, Vec<T>)> {
+	let (mut kept, mut left) = (Vec::new(), Vec::new());
+	for item in media {
+		select(std::slice::from_ref(&item))?;
+		kept.push(item);
+		if select(&kept).is_none() {
+			left.extend(kept.pop());
+		}
+	}
+	Some((kept, left))
+}
+
 /// Find a shared current route for explicitly selected media, converting only
 /// Thread audio when needed. A deleted selection contributes a text notice.
 pub fn route_selected_renditions(
@@ -276,6 +338,18 @@ pub async fn authorized<S: AuthorizedMediaScope + ?Sized>(
 	}
 	load(scope, thread, messages, model).await
 }
+fn original_handle(
+	meta: &crate::ports::execution::media::MediaAttachmentMeta,
+) -> aidash_domain::media::MediaHandle {
+	aidash_domain::media::MediaHandle {
+		media_type: meta.media_type.clone(),
+		size_bytes: meta.size_bytes as u64,
+		sha256: meta.sha256.clone(),
+		source: meta.source.clone(),
+		rendition: aidash_domain::media::MediaRendition::Original,
+		anchor: None,
+	}
+}
 pub async fn load<S: MediaAttachments + ?Sized>(
 	scope: &mut S,
 	thread: Uuid,
@@ -291,11 +365,28 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 	let mut accepted: Vec<(i64, Uuid, crate::ports::execution::media::MediaAttachment)> =
 		Vec::new();
 	let mut references = Vec::new();
+	// References to the attachments the model is not shown. They follow the
+	// media, whose labels and contents pair up with `references` by position.
+	let mut notices = Vec::new();
+	let mut not_shown = Vec::new();
+	let mut withheld = Vec::new();
+	let unavailable = || Error::MediaRouteUnavailable {
+		model: model.model_id.clone(),
+		candidates: Vec::new(),
+	};
 	let mut through_seq = None;
 	let mut has_more = false;
 	let mut use_handles: Option<bool> = None;
 
 	for (seq, id) in messages {
+		let refer_meta = |meta: &crate::ports::execution::media::MediaAttachmentMeta| {
+			let (name, media_type) = (&meta.filename, &meta.media_type);
+			attachment_reference(model, *seq, meta.id, name, media_type, meta.size_bytes)
+		};
+		let refer = |file: &crate::ports::execution::media::MediaAttachment| {
+			let (name, media_type) = (&file.filename, &file.media_type);
+			attachment_reference(model, *seq, file.id, name, media_type, file.size_bytes)
+		};
 		let metas = if use_handles == Some(false) {
 			None
 		} else {
@@ -310,20 +401,41 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 				}
 				// Validate only the 12-byte magic header signature and metadata
 				// without loading full attachment bytes into worker memory (ADR 0246).
-				aidash_domain::provider::validate_media_header(&meta.media_type, &meta.header)?;
+				let is_media = ContentPart::modality_for_media_type(&meta.media_type).is_ok();
+				if let Some(header) = &meta.header
+					&& is_media
+				{
+					aidash_domain::provider::validate_media_header(&meta.media_type, header)?;
+				}
 				if !aidash_domain::media::valid_sha256_hex(&meta.sha256) {
 					return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 				}
+				if !shows(model, &meta.media_type) {
+					notices.push(refer_meta(&meta));
+					if is_media && meta.header.is_none() {
+						not_shown.push(original_handle(&meta));
+					}
+					continue;
+				}
 				accepted_handles.push((*seq, *id, meta));
 			}
-			let Some(choice) = select_renditions_meta(model, &accepted_handles) else {
+			let mut choice = select_renditions_meta(model, &accepted_handles);
+			if choice.is_none() && through_seq.is_none() {
+				let (kept, left) = split_by_route(accepted_handles, |media| {
+					select_renditions_meta(model, media)
+				})
+				.ok_or_else(unavailable)?;
+				notices.extend(left.iter().map(|(_, _, meta)| refer_meta(meta)));
+				not_shown.extend(
+					left.iter()
+						.filter(|(_, _, meta)| meta.header.is_none())
+						.map(|(_, _, meta)| original_handle(meta)),
+				);
+				accepted_handles = kept;
+				choice = select_renditions_meta(model, &accepted_handles);
+			}
+			let Some(choice) = choice else {
 				accepted_handles.truncate(old_len);
-				if through_seq.is_none() {
-					return Err(Error::MediaRouteUnavailable {
-						model: model.model_id.clone(),
-						candidates: Vec::new(),
-					});
-				}
 				has_more = true;
 				break;
 			};
@@ -352,14 +464,7 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 						.await?
 						.ok_or_else(|| Error::NotFound("WAV rendition unavailable".into()))?
 				} else {
-					aidash_domain::media::MediaHandle {
-						media_type: meta.media_type.clone(),
-						size_bytes: meta.size_bytes as u64,
-						sha256: meta.sha256.clone(),
-						source: meta.source.clone(),
-						rendition: aidash_domain::media::MediaRendition::Original,
-						anchor: None,
-					}
+					original_handle(meta)
 				};
 				proposed.push(run_message_label(*sequence, &meta.filename));
 				proposed.push(ContentPart::Handle(Box::new(handle)));
@@ -373,6 +478,8 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 				break;
 			}
 			parts = proposed;
+			parts.extend(notices.iter().cloned());
+			withheld.clone_from(&not_shown);
 			references = proposed_references;
 			through_seq = Some(*seq);
 			continue;
@@ -390,20 +497,27 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 			if format!("{:x}", Sha256::digest(&attachment.content)) != attachment.sha256 {
 				return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 			}
-			// Preserve the domain's MIME and signature error even if no route
-			// accepts this attachment.
-			ContentPart::from_media(&attachment.media_type, attachment.content.clone())?;
+			// Preserve the domain's signature error even if no route accepts
+			// this attachment.
+			if ContentPart::modality_for_media_type(&attachment.media_type).is_ok() {
+				ContentPart::from_media(&attachment.media_type, attachment.content.clone())?;
+			}
+			if !shows(model, &attachment.media_type) {
+				notices.push(refer(&attachment));
+				continue;
+			}
 			accepted.push((*seq, *id, attachment));
 		}
-		let choice = select_renditions(model, &accepted);
+		let mut choice = select_renditions(model, &accepted);
+		if choice.is_none() && through_seq.is_none() {
+			let (kept, left) = split_by_route(accepted, |media| select_renditions(model, media))
+				.ok_or_else(unavailable)?;
+			notices.extend(left.iter().map(|(_, _, file)| refer(file)));
+			accepted = kept;
+			choice = select_renditions(model, &accepted);
+		}
 		let Some(choice) = choice else {
 			accepted.truncate(old_len);
-			if through_seq.is_none() {
-				return Err(Error::MediaRouteUnavailable {
-					model: model.model_id.clone(),
-					candidates: Vec::new(),
-				});
-			}
 			has_more = true;
 			break;
 		};
@@ -450,12 +564,14 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 			break;
 		}
 		parts = proposed;
+		parts.extend(notices.iter().cloned());
 		references = proposed_references;
 		through_seq = Some(*seq);
 	}
 	Ok(HumanMediaBatch {
 		references,
 		parts,
+		withheld,
 		through_seq,
 		has_more,
 	})
@@ -567,6 +683,7 @@ pub async fn selected(
 		Vec::new()
 	};
 	let mut parts = Vec::with_capacity(selections.len() * 2);
+	let mut raw_bytes: usize = 0;
 	for selection in selections {
 		match scope.resolve_handle(outside, selection, &files).await? {
 			crate::ports::execution::media::HandleResolution::Handle(label, handle) => {
@@ -604,8 +721,9 @@ pub async fn selected(
 				)
 			}
 			ModelMedia::ScratchImage(selection) => {
+				let remaining = RAW_MEDIA_MEMORY_BYTES.saturating_sub(raw_bytes) as u64;
 				let (digest, bytes) = scope
-					.scratch_snapshot(outside, &selection.scratch_path, u64::MAX)
+					.scratch_snapshot(outside, &selection.scratch_path, remaining)
 					.await?;
 				// A complete new version is distinct from a change during the read.
 				if digest != selection.expected_digest {
@@ -626,6 +744,12 @@ pub async fn selected(
 			}
 			ModelMedia::DriveFile(selection) => {
 				let (path, part) = scope.drive_file(selection).await?;
+				raw_bytes = raw_bytes.saturating_add(part.memory_bytes());
+				if raw_bytes > RAW_MEDIA_MEMORY_BYTES {
+					return Err(Error::Invalid(
+						"selected raw-byte media exceeds the worker fallback memory limit".into(),
+					));
+				}
 				parts.push(ContentPart::Text(format!("Selected Drive file: {path}")));
 				parts.push(part);
 				continue;
@@ -685,20 +809,32 @@ pub async fn selected(
 				)
 			}
 		};
+		raw_bytes = raw_bytes.saturating_add(bytes.len());
+		if raw_bytes > RAW_MEDIA_MEMORY_BYTES {
+			return Err(Error::Invalid(
+				"selected raw-byte media exceeds the worker fallback memory limit".into(),
+			));
+		}
 		parts.push(ContentPart::Text(label));
 		parts.push(ContentPart::from_media(&media_type, bytes)?);
 	}
 	Ok(parts)
 }
 
+/// Fallback per-step RAM cap for media paths that still materialize raw bytes
+/// instead of streaming [`aidash_domain::media::MediaHandle`]s (e.g. remote
+/// Thread Attachment WAV conversion). Streaming handles report 0 `memory_bytes`
+/// and remain bounded process-wide by `WorkingMemoryBudget` (ADR 0246).
+pub const RAW_MEDIA_MEMORY_BYTES: usize = 256 * 1024 * 1024;
+
 pub fn limits(model: &ModelConfig) -> MediaLimits {
 	MediaLimits {
 		images: model
 			.max_images_per_request
 			.map_or(usize::MAX, |cap| cap as usize),
-		// Per-step MEDIA_MEMORY_BYTES (256 MiB) is retired by ADR 0246;
-		// streaming memory is bounded process-wide by WorkingMemoryBudget.
-		bytes: usize::MAX,
+		// Streaming handles report 0 `memory_bytes`; this cap only bounds
+		// raw-byte fallback paths until all paths stream from spool/handles.
+		bytes: RAW_MEDIA_MEMORY_BYTES,
 	}
 }
 
@@ -713,10 +849,16 @@ pub fn cost(parts: &[ContentPart]) -> MediaLimits {
 }
 
 pub fn check_limits(model: &ModelConfig, parts: &[ContentPart]) -> Result<()> {
-	let mut limits = limits(model);
-	if !limits.admit(cost(parts)) {
+	let limits = limits(model);
+	let batch = cost(parts);
+	if batch.images > limits.images {
 		return Err(Error::Invalid(
 			"run media batch exceeds the model's image count limit".into(),
+		));
+	}
+	if batch.bytes > limits.bytes {
+		return Err(Error::Invalid(
+			"run media batch exceeds the worker raw-byte fallback memory limit".into(),
 		));
 	}
 	Ok(())

@@ -40,17 +40,6 @@ pub trait ReferenceScope: Send {
 		expires: Option<DateTime<Utc>>,
 	) -> Result<Record>;
 	async fn update(&mut self, record: &mut Record) -> Result<()>;
-	async fn put(&mut self, kind: &str, bytes: &[u8]) -> Result<(Uuid, String)>;
-	async fn read(&mut self, file: &MountedFile) -> Result<Vec<u8>>;
-	async fn read_chunk(&mut self, file: &MountedFile, offset: u64) -> Result<Vec<u8>>;
-	/// Start writing one stored object of `kind` and exactly `size` bytes, in
-	/// parts; `write_original` and `finish_original` then write and seal it.
-	async fn begin_object(&mut self, kind: &str, size: u64) -> Result<()>;
-	async fn begin_original(&mut self, size: u64) -> Result<()> {
-		self.begin_object("reference_original", size).await
-	}
-	async fn write_original(&mut self, bytes: &[u8]) -> Result<()>;
-	async fn finish_original(&mut self, digest: &str) -> Result<(Uuid, String)>;
 	async fn finish(self: Box<Self>, result: Result<()>) -> Result<()>;
 }
 /// Private, bounded-memory staging between Runner download and publication.

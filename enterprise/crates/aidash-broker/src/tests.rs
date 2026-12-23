@@ -1625,7 +1625,8 @@ async fn streamed_failures_are_classified_without_exposing_provider_errors() {
 				assert_eq!(failed["status"], "failed");
 				assert_eq!(failed["error_type"], kind);
 				assert_eq!(failed["usage"]["input_tokens"], 7);
-				assert!(text.contains("event: response.failed\r\n"), "{text}");
+				// Every line ending is relayed as one line feed.
+				assert!(text.contains("event: response.failed\n"), "{text}");
 				failed["error"].clone()
 			}
 		};

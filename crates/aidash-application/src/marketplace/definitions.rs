@@ -2,7 +2,7 @@
 use crate::{
 	Error, Result,
 	ports::marketplace::DefinitionScope,
-	registry::{DefinitionValidation, agent_model, apply_new_definition_defaults},
+	registry::{DefinitionValidation, apply_new_definition_defaults},
 };
 use aidash_domain::{
 	marketplace::definitions::{content, installation_id, manifest, reference, rewrite},
@@ -475,18 +475,7 @@ pub(super) async fn resolve_with(
 	// The copy is a new definition of this Tenant, so it pins its policies like
 	// any registration. This comes before the typed rewrite, which writes the
 	// meaning of an omitted policy instead.
-	let model = match agent_model(&entry) {
-		Some(reference) => {
-			let target = bindings
-				.iter()
-				.find(|binding| binding.source == reference)
-				.map(|binding| binding.target.clone())
-				.unwrap_or(reference);
-			Some(local(scope, &target).await?)
-		}
-		None => None,
-	};
-	apply_new_definition_defaults(&mut entry, model.as_ref());
+	apply_new_definition_defaults(&mut entry);
 	rewrite(&mut entry, &bindings, node)?;
 	let mut roots = refs(&entry, node).map_err(|_| Error::Forbidden)?;
 	roots.extend(bindings.iter().map(|b| (b.target.clone(), String::new())));

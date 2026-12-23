@@ -80,7 +80,6 @@ pub(crate) async fn credential_subject_in(
 
 #[async_trait]
 impl MappingRepository for Repository<'_> {
-	type Access = AccessScope;
 	fn deployment(&self) -> &DeploymentId {
 		&self.runtime.config.deployment
 	}
@@ -165,44 +164,80 @@ impl MappingRepository for Repository<'_> {
 		.await
 		.map_err(Into::into)
 	}
-	async fn begin_access(
-		&self,
-		mapping: &Mapping,
-		subject: &str,
+	fn with_access<'o>(
+		&'o self,
+		outside: &'o mut aidash_application::OutsideTx,
+		mapping: Mapping,
+		subject: String,
 		exclusive: bool,
-	) -> Result<AccessScope> {
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn MappingAccess,
+					aidash_application::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
 		let identity = SubjectIdentity {
 			http_session: None,
 			credential_id: mapping.credential_id,
 			tenant: mapping.tenant.clone(),
-			subject: subject.into(),
+			subject,
 		};
-		let access = if exclusive {
-			Access::begin_exclusive(&self.runtime.store, &identity).await
-		} else {
-			Access::begin(&self.runtime.store, &identity).await
-		};
-		access
-			.map(|mut access| {
-				access.set_node(mapping.node.clone());
-				AccessScope {
-					access: Box::new(access),
-				}
-			})
-			.map_err(Into::into)
-	}
-	async fn begin_subject(
-		&self,
-		tenant: &TenantName,
-		subject: &str,
-		exclusive: bool,
-	) -> Result<AccessScope> {
-		Access::begin_subject(&self.runtime.store, tenant.as_str(), subject, exclusive)
+		let node = mapping.node.clone();
+		let store = &self.runtime.store;
+		Box::pin(async move {
+			Access::scoped_boxed_exclusive(
+				outside,
+				store,
+				&identity,
+				exclusive,
+				move |access, within| {
+					access.set_node(node);
+					Box::pin(async move {
+						let mut scope = AccessScope { access };
+						work(&mut scope, within).await.map_err(crate::Error::from)
+					})
+				},
+			)
 			.await
-			.map(|access| AccessScope {
-				access: Box::new(access),
-			})
 			.map_err(Into::into)
+		})
+	}
+	fn with_subject<'o>(
+		&'o self,
+		outside: &'o mut aidash_application::OutsideTx,
+		tenant: TenantName,
+		subject: String,
+		exclusive: bool,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn MappingAccess,
+					aidash_application::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		let store = &self.runtime.store;
+		Box::pin(async move {
+			Access::scoped_boxed_subject(
+				outside,
+				store,
+				tenant.as_str(),
+				&subject,
+				exclusive,
+				move |access, within| {
+					Box::pin(async move {
+						let mut scope = AccessScope { access };
+						work(&mut scope, within).await.map_err(crate::Error::from)
+					})
+				},
+			)
+			.await
+			.map_err(Into::into)
+		})
 	}
 }
 #[async_trait]

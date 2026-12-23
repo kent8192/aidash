@@ -54,6 +54,8 @@ pub struct Obligation {
 	pub run_revision: i64,
 	pub state: String,
 	pub publication_epoch: i64,
+	#[serde(default)]
+	pub reason: String,
 }
 
 impl Obligation {

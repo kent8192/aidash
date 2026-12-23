@@ -27,4 +27,8 @@ pub struct TenantExecutionSettings {
 	pub updated_at: DateTime<Utc>,
 	#[field(field_type = "text")]
 	pub updated_by: String,
+	#[field(field_type = "text", null = true)]
+	pub journal_archive: Option<String>,
+	#[field(null = true)]
+	pub journal_archive_days: Option<i32>,
 }

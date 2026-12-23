@@ -4,15 +4,15 @@
 //! delegates every state, retry, wait, and diagnostic transition to
 //! `aidash_domain::run_state::machine` (ADR 0226 §3).
 use aidash_application::{
-	Result,
+	Error, Result,
 	authorization::refusal_note,
-	ports::ExecutionRecoveryStore,
-	recovery::{ExecutionFailure, StepFailure},
+	ports::{ExecutionRecoveryStore, activation::OutageTurn, execution::ExecutionStore},
+	recovery::{DependencyWait, ExecutionFailure, StepFailure},
 };
 use aidash_domain::run_state::{
-	OutageCadence, OutageTracking, OutageWaitRequest, RetryKind, RunEvent, RunSlot,
-	SEMANTIC_CONTEXT_OUTAGE, StepObservation, TerminalCause, TerminalKind, TransientError,
-	WaitKind, machine,
+	OUTAGE_BOUND, OutageCadence, OutageTracking, OutageWaitRequest, RetryKind, RunEvent,
+	RunEventKind, RunSlot, SEMANTIC_CONTEXT_OUTAGE, StepObservation, TerminalCause, TerminalKind,
+	TransientError, WaitKind, machine,
 };
 use aidash_domain::semantic::{Failure as SemanticFailure, OUTAGE_RETRIES, PENDING_REPLAY_SECONDS};
 use aidash_domain::settlement::BoundaryFailure;
@@ -27,6 +27,8 @@ const PLAN_ALLOWANCE: &str = "ChatGPT plan usage limit";
 const BUDGET: &str = "Budget";
 /// How long a queue item's Run waits after a Throttle that names no `Retry-After`.
 const THROTTLE_WAIT_SECONDS: i64 = 30;
+/// How often a Run that waits for something else looks again at a shared Outage.
+const UNNAMED_OUTAGE_POLL_SECONDS: i64 = 30;
 
 /// Legacy service and semantic waits predate the exhaustion flag.
 pub(crate) fn restore_outage_wait(run: &mut Run, service: &str) {
@@ -241,6 +243,7 @@ pub async fn recover(
 					short_retries_exhausted: true,
 					cause: Some("the semantic context service is unavailable".to_owned()),
 					asked: None,
+					outage_id: None,
 					wait_kind: None,
 					wait_detail: None,
 					transient: None,
@@ -302,6 +305,7 @@ pub async fn recover(
 					short_retries_exhausted: false,
 					cause: Some("every Decider Route is unavailable".to_owned()),
 					asked: None,
+					outage_id: None,
 					wait_kind: None,
 					wait_detail: None,
 					transient: None,
@@ -349,6 +353,7 @@ pub async fn recover(
 				short_retries_exhausted: false,
 				cause: Some(failure.message()),
 				asked: None,
+				outage_id: None,
 				wait_kind: None,
 				wait_detail: None,
 				transient: None,
@@ -413,7 +418,7 @@ pub async fn recover(
 			(WaitKind::Service, Some(TransientError::Service))
 		};
 		// Shared dependency wait uses the authoritative wait.next_try bounded by 24h.
-		let deadline = wait.started_at + aidash_domain::run_state::OUTAGE_BOUND;
+		let deadline = wait.started_at + OUTAGE_BOUND;
 		if now >= deadline {
 			store
 				.pause(&current, token, &message, pause_event, None)
@@ -421,6 +426,22 @@ pub async fn recover(
 			return Ok(false);
 		}
 		let at = wait.next_try.min(deadline);
+		if let RunState::Waiting(existing) = &current.state
+			&& let WaitingState::Outage {
+				outage_id: Some(id),
+				wake_at,
+				..
+			} = existing.as_ref()
+			&& wait.outage_id.as_ref() == Some(id)
+			&& if wait.probes {
+				*wake_at == at
+			} else {
+				*wake_at > now
+			} {
+			// Still the same wait with a wake already saved, so the Run does not change.
+			store.release_lease(&current, token).await?;
+			return Ok(false);
+		}
 		let mut slot = RunSlot::from_run(&current);
 		if wait.service == DECIDER {
 			slot.recovery.decider_retry = slot.recovery.decider_retry.saturating_add(1);
@@ -432,6 +453,7 @@ pub async fn recover(
 			short_retries_exhausted: false,
 			cause: Some(wait.reason.clone()),
 			asked: wait.asked.clone(),
+			outage_id: wait.outage_id.clone(),
 			wait_kind: Some(kind),
 			wait_detail: Some(message),
 			transient: error,
@@ -446,6 +468,9 @@ pub async fn recover(
 			if let WaitingState::Outage { wake_at, .. } = existing.as_mut() {
 				*wake_at = at;
 			} else {
+				// This wait does not name the Outage, so no change of it can wake the
+				// Run: look again soon instead of after the safety net.
+				let at = at.min(now + chrono::Duration::seconds(UNNAMED_OUTAGE_POLL_SECONDS));
 				transition.slot.recovery.retry = Some(aidash_domain::RetryState {
 					count: 0,
 					at,
@@ -493,6 +518,7 @@ pub async fn recover(
 				short_retries_exhausted: true,
 				cause: Some(failure.message()),
 				asked: None,
+				outage_id: None,
 				wait_kind: Some(WaitKind::Service),
 				wait_detail: Some(failure.message()),
 				transient: Some(TransientError::Service),
@@ -526,6 +552,7 @@ pub async fn recover(
 					short_retries_exhausted: false,
 					cause: Some(message.clone()),
 					asked: None,
+					outage_id: None,
 					wait_kind: Some(WaitKind::Budget),
 					wait_detail: Some(message.clone()),
 					transient: None,
@@ -557,6 +584,7 @@ pub async fn recover(
 				short_retries_exhausted: false,
 				cause: Some(message.clone()),
 				asked: None,
+				outage_id: None,
 				wait_kind: Some(WaitKind::PlanAllowance),
 				wait_detail: Some(message.clone()),
 				transient: None,
@@ -874,6 +902,80 @@ fn database_wait_delay(waits: u32, entropy: u128) -> chrono::Duration {
 	let step = (waits.max(1) - 1).min(SECONDS.len() as u32 - 1) as usize;
 	let permille = 500 + (entropy % 501) as i64;
 	chrono::Duration::milliseconds(SECONDS[step] * permille)
+}
+
+/// Outcome of waking a Run parked on `WaitingState::Outage`.
+pub(crate) enum OutageResume {
+	Resume(RunState),
+	StayParked,
+}
+
+/// Resume a Run whose turn has come. A Run woken before its turn stays parked, and
+/// its row changes only when the saved wake no longer holds.
+pub(crate) async fn resume_outage_wait(
+	store: &dyn ExecutionStore,
+	run: &mut Run,
+	token: Uuid,
+	mut waiting: WaitingState,
+) -> Result<OutageResume> {
+	let now = Utc::now();
+	let WaitingState::Outage {
+		service,
+		started_at,
+		wake_at,
+		cadence,
+		cause,
+		asked,
+		outage_id,
+		..
+	} = &mut waiting
+	else {
+		return Err(Error::Invalid("expected Outage wait state".into()));
+	};
+	let turn = match outage_id.as_deref() {
+		Some(id) => store.outage_turn(run.id, id, now).await?,
+		None => OutageTurn::Now,
+	};
+	let deadline = *started_at + OUTAGE_BOUND;
+	let next_wake = match turn {
+		OutageTurn::Now => {
+			let mut slot = RunSlot::from_run(run);
+			slot.state = RunState::Waiting(Box::new(waiting));
+			let transition = machine::next(slot, RunEvent::OutageWake, now)?;
+			transition.slot.apply_to_run(run);
+			return Ok(OutageResume::Resume(run.state.clone()));
+		}
+		_ if now >= deadline => {
+			return Err(Error::Port(Box::new(DependencyWait {
+				service: service.clone(),
+				reason: cause.clone().unwrap_or_else(|| "unavailable".to_owned()),
+				asked: asked.clone(),
+				outage_id: outage_id.clone(),
+				probes: false,
+				started_at: *started_at,
+				next_try: now,
+			})));
+		}
+		OutageTurn::At { due, .. } => Some(due.min(deadline)).filter(|due| due != wake_at),
+		OutageTurn::Wait { kind } => {
+			metrics::counter!("aidash_outage_futile_wakes_total", "kind" => kind).increment(1);
+			(*wake_at <= now).then(|| {
+				cadence
+					.safety_net_wake(service, *started_at, now)
+					.unwrap_or(deadline)
+			})
+		}
+	};
+	if let Some(at) = next_wake {
+		*wake_at = at;
+		run.state = RunState::Waiting(Box::new(waiting));
+		store
+			.save_run(run, token, RunEventKind::OutageWaiting)
+			.await?;
+	} else {
+		store.release_lease(run.id, token).await?;
+	}
+	Ok(OutageResume::StayParked)
 }
 
 #[cfg(test)]

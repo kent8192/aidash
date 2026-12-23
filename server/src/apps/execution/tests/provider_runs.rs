@@ -15,6 +15,7 @@ use reinhardt::query::{
 use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
+use uuid::Uuid;
 
 /// How the fake provider answers the next completion.
 #[derive(Clone, Copy, Debug)]
@@ -397,7 +398,7 @@ async fn a_shared_provider_outage_retries_until_the_bound(
 }
 
 /// The first Run reaches the provider. The second waits behind the same
-/// Retry-After and must not contribute a fictitious cache miss or unknown.
+/// Retry-After before a dispatch is recorded, so it leaves no Usage Record.
 #[rstest::rstest]
 #[tokio::test]
 async fn a_local_provider_wait_does_not_count_as_a_dispatch(
@@ -451,19 +452,12 @@ async fn a_local_provider_wait_does_not_count_as_a_dispatch(
 		.fetch_all(s.f.store.pool.fixture_driver())
 		.await
 		.unwrap();
-	assert_eq!(attempts.len(), 2);
-	let sent = attempts.iter().find(|a| a.0 == first.id).unwrap();
+	assert!(attempts.iter().all(|a| a.0 != second), "{attempts:?}");
+	let [sent] = attempts.as_slice() else {
+		panic!("only the first Run reached the provider: {attempts:?}");
+	};
+	assert_eq!(sent.0, first.id);
 	assert_ne!(sent.2.as_deref(), Some("not_dispatched"));
-	assert!(
-		attempts.contains(&(
-			second,
-			"rejected".into(),
-			Some("not_dispatched".into()),
-			None,
-			None
-		)),
-		"{attempts:?}"
-	);
 	s.cleanup().await;
 }
 
@@ -782,6 +776,189 @@ async fn responses_runs_pass_reasoning_back_under_one_opaque_session_id(
 	common::cleanup(f, &url, &schema).await;
 }
 
+/// A person chooses the model of a Task whose Agent names none. The Run sends
+/// cache breakpoints when that model takes them, runs plainly when it does not,
+/// and records which it was (ADR 0115). Nothing is written into the definition.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_task_model_run_records_how_its_prompt_cache_was_resolved(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let server = MockServiceWorker::new();
+	server.start().await;
+	server.handle(rest::post("/v1/chat/completions").respond(completion()));
+	let (mut f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application.clone();
+	f.store.cache_salt = Some(
+		aidash_integrations::inference::CacheSaltKeys::new(
+			&[aidash_integrations::inference::CacheSaltKey {
+				version: 1,
+				secret: "provider-runs-cache-salt".into(),
+			}],
+			1,
+		)
+		.unwrap(),
+	);
+	let openrouter = crate::tenant_openrouter::install(&mut f);
+	app.context.set_singleton(f.clone());
+	let (_, token, _) = common::bootstrap(&f, &app, &server.url()).await;
+	openrouter.connect("acme").await;
+	*openrouter.endpoint.lock().unwrap() = format!("{}/v1", server.url());
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let entry = |id: &str, kind: &str, config: Value| -> aidash_server::registry::Entry {
+		serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,
+			"name":{"en":id},"description":{"en":"prompt cache fixture"},"config":config}))
+		.unwrap()
+	};
+	let authorization = aidash_server::authorization::Authorization {
+		pool: f.store.pool.clone(),
+	};
+	let node = common::default_node(&f.store, "acme").await;
+	let keyless = json!({"provider":"openai_compatible","model_id":"local/model",
+		"endpoint":format!("{}/v1", server.url())});
+	// One API for every model, so that only the resolution differs.
+	let granted = |model_id: &str| {
+		json!({"provider":"openrouter","model_id":model_id,"wire_api":"chat",
+			"endpoint":"https://openrouter.ai/api/v1","provider_credential":"openrouter"})
+	};
+	for (id, mut config) in [
+		("claude-model", granted("anthropic/claude-haiku-5.5")),
+		("gemini-model", granted("google/gemini-3.8-flash")),
+		("keyless-model", keyless),
+	] {
+		config["context_window"] = json!(128000);
+		config["provider_max_output_tokens"] = json!(4096);
+		config["modalities"] = json!(["text"]);
+		config["cost"] = json!({});
+		let model = f
+			.registry
+			.register(&tenant, entry(id, "model", config))
+			.await
+			.unwrap();
+		// An Agent without a model does not carry its approval to one.
+		let reference = aidash_domain::registry::EntityRef {
+			id: model.id,
+			version: model.version,
+		};
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			authorization
+				.set_catalog(
+					outside,
+					"acme",
+					&node.node,
+					&reference,
+					0,
+					true,
+					"deployment_administrator",
+				)
+				.await
+		}))
+		.await
+		.unwrap();
+	}
+	let agent = |id: &str, prompt_cache: Option<&str>| {
+		let mut config =
+			json!({"model":null,"instructions":"Answer","bindings":[],"remove_default":[]});
+		if let Some(value) = prompt_cache {
+			config["prompt_cache"] = json!(value);
+		}
+		entry(id, "agent", config)
+	};
+	for (id, prompt_cache) in [("cached", None), ("opted-out", Some("off"))] {
+		let stored = f
+			.registry
+			.register(&tenant, agent(id, prompt_cache))
+			.await
+			.unwrap();
+		assert_eq!(
+			stored.config.get("prompt_cache"),
+			prompt_cache.map(|value| json!(value)).as_ref()
+		);
+		common::approve_agent(&f, "acme", &stored).await;
+	}
+	let refused = f
+		.registry
+		.register(&tenant, agent("explicit", Some("explicit")))
+		.await
+		.unwrap_err();
+	assert!(
+		refused.to_string().contains("omit prompt_cache"),
+		"{refused}"
+	);
+
+	let worker = Harness {
+		federation: f.for_workers().await.unwrap(),
+	};
+	for (agent, model, resolution, markers) in [
+		("cached", "claude-model", "markers", true),
+		("cached", "gemini-model", "provider_automatic", false),
+		("cached", "keyless-model", "unsupported", false),
+		("opted-out", "claude-model", "off", false),
+	] {
+		let context = format!("{agent} on {model}");
+		let sent = server.calls_to("/v1/chat/completions").count();
+		let (status, opened) = common::post(
+			&app,
+			&token,
+			"/api/threads",
+			json!({"title":context,"request":"Reply","target_kind":"node",
+				"target":{"id":node.node,"version":"1"},
+				"task_model":{"model":{"id":model,"version":"1.0.0"}}}),
+		)
+		.await;
+		assert_eq!(status, 200, "{context}: {opened}");
+		let task = &opened["task"];
+		let (status, claimed) = common::post(
+			&app,
+			&token,
+			&format!("/api/tasks/{}/claim", task["id"].as_str().unwrap()),
+			json!({"revision":task["revision"],"agent":{"id":agent,"version":"1.0.0"}}),
+		)
+		.await;
+		assert_eq!(status, 200, "{context}: {claimed}");
+		let runs = finish(&f, &worker).await;
+		let run = runs
+			.iter()
+			.find(|run| json!(run.task_id) == task["id"])
+			.unwrap();
+		assert_eq!(run.phase(), RunPhase::Completed, "{context}: {run:?}");
+
+		let calls = server.calls_to("/v1/chat/completions").all();
+		assert_eq!(calls.len(), sent + 1, "{context}");
+		let body: Value = calls[sent].body_json().unwrap();
+		assert_eq!(
+			body.to_string().contains("cache_control"),
+			markers,
+			"{context}: {body}"
+		);
+		// The opt-out keeps the salt and the Sticky-routing id.
+		assert!(body.to_string().contains("aidash-cache-scope:v1:"));
+		assert_eq!(
+			body.get("session_id").is_some(),
+			model != "keyless-model",
+			"{context}"
+		);
+		let sql = Query::select()
+			.column(Alias::new("body"))
+			.from(Alias::new("cache_diagnostics"))
+			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+			.to_string(PostgresQueryBuilder);
+		let diagnostics: Vec<Value> = sqlx::query_scalar(&sql)
+			.fetch_all(f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+		assert_eq!(diagnostics.len(), 1, "{context}");
+		assert_eq!(
+			diagnostics[0]["evidence"]["prompt_cache"],
+			json!({"resolution":resolution,"breakpoints":markers}),
+			"{context}"
+		);
+	}
+	common::cleanup(f, &url, &schema).await;
+}
+
 /// A Run calls the API its model's registration pinned (ADR 0251): a family at
 /// parity goes to `/responses`, with its cache breakpoints, and any other to
 /// `/chat/completions`. Naming the API of a probed family changes neither.
@@ -1026,5 +1203,185 @@ async fn provider_credential_calls_follow_the_tenants_data_protection_level(
 		assert!(unrestricted.get(field).is_none(), "{unrestricted}");
 	}
 	assert_eq!(server.calls_to("/v1/endpoints/zdr").count(), discoveries);
+	common::cleanup(f, &url, &schema).await;
+}
+
+/// When a shared Provider Outage is already open, another Run hitting that
+/// outage during Main inference must enter Outage Wait locally without writing
+/// `inference_usage`, `inference_attempts`, or `inference.started` /
+/// `inference.interrupted` events. Once the outage recovers, both Runs complete
+/// normally (#1707).
+#[rstest::rstest]
+#[tokio::test]
+async fn open_provider_outage_skips_usage_and_attempts_during_main_inference(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let answer = Arc::new(Mutex::new(Answer::Limited));
+	let provider = provider(answer.clone()).await;
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application.clone();
+	let (_, token, _) = common::bootstrap(&f, &app, &provider.url()).await;
+	let worker = Harness {
+		federation: f.for_workers().await.unwrap(),
+	};
+
+	// Start Run A and let it open the shared Provider outage via a real probe.
+	let (status, created_a) = common::post(
+		&app,
+		&token,
+		"/api/threads",
+		json!({
+			"title":"Outage opener","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{created_a}");
+	let thread_a = Uuid::parse_str(created_a["id"].as_str().unwrap()).unwrap();
+	let run_a_id = f
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|r| r.thread_id == thread_a)
+		.unwrap()
+		.id;
+	for _ in 0..5 {
+		if provider.calls_to("/v1/chat/completions").count() >= 1 {
+			break;
+		}
+		Box::pin(worker.worker_once()).await.unwrap();
+	}
+	assert_eq!(provider.calls_to("/v1/chat/completions").count(), 1);
+	let mut run_a = f.store.run(&TEST_FIXTURE, run_a_id).await.unwrap();
+	assert!(
+		matches!(&run_a.state, RunState::Waiting(w) if matches!(w.as_ref(), WaitingState::Outage { service, .. } if service == "Provider")),
+		"{run_a:?}"
+	);
+
+	// Start Run B while the shared Provider outage is already open.
+	let (status, created_b) = common::post(
+		&app,
+		&token,
+		"/api/threads",
+		json!({
+			"title":"Outage waiter","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{created_b}");
+	let thread_b = Uuid::parse_str(created_b["id"].as_str().unwrap()).unwrap();
+	let run_b_id = f
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|r| r.thread_id == thread_b)
+		.unwrap()
+		.id;
+
+	for _ in 0..5 {
+		let current = f.store.run(&TEST_FIXTURE, run_b_id).await.unwrap();
+		if matches!(&current.state, RunState::Waiting(_)) {
+			break;
+		}
+		Box::pin(worker.worker_once()).await.unwrap();
+	}
+	let run_b = f.store.run(&TEST_FIXTURE, run_b_id).await.unwrap();
+	assert!(
+		matches!(&run_b.state, RunState::Waiting(w) if matches!(w.as_ref(), WaitingState::Outage { service, .. } if service == "Provider")),
+		"{run_b:?}"
+	);
+	assert_eq!(
+		provider.calls_to("/v1/chat/completions").count(),
+		1,
+		"blocked Run B must not send any provider HTTP request"
+	);
+
+	// Assert: 0 inference_usage rows, 0 inference_attempts rows, 0 inference.* events for Run B.
+	let usage_count: i64 =
+		sqlx::query_scalar("SELECT COUNT(*) FROM inference_usage WHERE run_id = $1")
+			.bind(run_b_id)
+			.fetch_one(f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(
+		usage_count, 0,
+		"blocked Run B must record 0 inference_usage rows"
+	);
+
+	let attempt_count: i64 =
+		sqlx::query_scalar("SELECT COUNT(*) FROM inference_attempts WHERE run_id = $1")
+			.bind(run_b_id)
+			.fetch_one(f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(
+		attempt_count, 0,
+		"blocked Run B must record 0 inference_attempts rows"
+	);
+
+	let events = f
+		.store
+		.events(&TEST_FIXTURE, 0, None, 10_000)
+		.await
+		.unwrap();
+	let inference_events: Vec<_> = events
+		.iter()
+		.filter(|e| {
+			e.data["run_id"] == json!(run_b_id.to_string())
+				&& matches!(
+					e.kind.as_str(),
+					"inference.started" | "inference.interrupted"
+				)
+		})
+		.map(|e| e.kind.clone())
+		.collect();
+	assert!(
+		inference_events.is_empty(),
+		"blocked Run B must record 0 inference.* events, got {inference_events:?}"
+	);
+
+	// Now recover the outage: provider answers 200, advance representative Run A.
+	*answer.lock().unwrap() = Answer::Complete;
+	common::advance_provider_retry(&f.store, &mut run_a, false).await;
+	// Drive workers until both Runs complete (Run A confirms recovery, releasing Run B).
+	for _ in 0..15 {
+		let a = f.store.run(&TEST_FIXTURE, run_a_id).await.unwrap();
+		let mut b = f.store.run(&TEST_FIXTURE, run_b_id).await.unwrap();
+		if a.phase() == RunPhase::Completed && b.phase() == RunPhase::Completed {
+			break;
+		}
+		if matches!(&b.state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::Outage { .. }))
+		{
+			common::wake_outage_member(&f.store, &mut b).await;
+		}
+		Box::pin(worker.worker_once()).await.unwrap();
+	}
+	let run_a_done = f.store.run(&TEST_FIXTURE, run_a_id).await.unwrap();
+	let run_b_done = f.store.run(&TEST_FIXTURE, run_b_id).await.unwrap();
+	assert_eq!(run_a_done.phase(), RunPhase::Completed, "{run_a_done:?}");
+	assert_eq!(run_b_done.phase(), RunPhase::Completed, "{run_b_done:?}");
+
+	let usage_b_after: i64 = sqlx::query_scalar(
+		"SELECT COUNT(*) FROM inference_usage WHERE run_id = $1 AND outcome = 'completed'",
+	)
+	.bind(run_b_id)
+	.fetch_one(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(usage_b_after, 1);
+
+	let attempt_b_after: i64 =
+		sqlx::query_scalar("SELECT COUNT(*) FROM inference_attempts WHERE run_id = $1")
+			.bind(run_b_id)
+			.fetch_one(f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(attempt_b_after, 1);
+
 	common::cleanup(f, &url, &schema).await;
 }

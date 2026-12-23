@@ -69,9 +69,8 @@ fn rewrite(holder: &Holder, kind: &str, from: &[&str], config: String) -> String
 }
 
 /// Drops `prompt_cache: explicit` from Agents whose model is now Keyless: a
-/// Keyless model cannot declare `cache_mode` explicit, so such an Agent would
-/// be refused at admission and at every step (`require_prompt_cache`). The
-/// model rewrite runs first, and before 0083 no model said
+/// Keyless model cannot declare `cache_mode` explicit, and until #2133 such an
+/// Agent was refused at admission and at every step. The model rewrite runs first, and before 0083 no model said
 /// `openai_compatible`, so the models matched here are exactly the migrated
 /// Keyless ones. A model still waiting in a registration request is not
 /// looked up; that Agent is checked again when it is approved.

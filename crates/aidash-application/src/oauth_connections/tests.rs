@@ -6,11 +6,20 @@ use std::{
 		atomic::{AtomicBool, AtomicUsize, Ordering},
 	},
 };
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::sync::Mutex;
 const TENANT: &str = "brave-otter-k3m9q2xa";
+#[derive(Clone, Default)]
+struct ClaimRow {
+	state: &'static str,
+	generation: i64,
+	owner_token: Option<Uuid>,
+	base_revision: Option<i64>,
+	intent_version: Option<String>,
+}
 #[derive(Clone, Default)]
 struct Data {
 	rows: BTreeMap<Uuid, OAuthConnection>,
+	claims: BTreeMap<Uuid, ClaimRow>,
 }
 #[derive(Default)]
 struct Repo {
@@ -25,12 +34,14 @@ struct Repo {
 	/// The next commit applies and then fails, as a connection lost before the
 	/// answer would.
 	lose_answer: Arc<AtomicBool>,
-	/// Scopes to open before one cannot be opened.
+	/// Reads of the connections to answer before one fails.
 	opens_before_failure: StdMutex<Option<usize>>,
 	/// A registration whose transaction ends only while the next caller waits
 	/// for the registration lock.
 	ending_registration: StdMutex<Option<DynamicClient>>,
 	unsettled_registrations: AtomicBool,
+	/// Another call commits a refresh just before the next claim.
+	overtake_claim: AtomicBool,
 }
 #[derive(Clone, Copy)]
 enum Registration {
@@ -39,37 +50,263 @@ enum Registration {
 	/// Its commit is still under way when the caller gives up.
 	Ending,
 }
-struct Lease {
-	guard: OwnedMutexGuard<Data>,
-	data: Data,
-	owner: Owner,
-	fail: Arc<AtomicBool>,
-	refuse: Arc<AtomicBool>,
-	lose: Arc<AtomicBool>,
-}
+
 #[async_trait]
-impl Scope for Lease {
-	async fn list(&mut self) -> Result<Vec<OAuthConnection>> {
+impl Repository for Repo {
+	async fn list(&self, owner: &Owner) -> Result<Vec<OAuthConnection>> {
+		if let Some(left) = self.opens_before_failure.lock().unwrap().as_mut() {
+			*left = left.checked_sub(1).ok_or_else(unavailable)?;
+		}
 		Ok(self
-			.data
+			.rows
+			.lock()
+			.await
 			.rows
 			.values()
-			.filter(|r| r.tenant == self.owner.tenant && r.subject == self.owner.subject)
+			.filter(|r| r.tenant == owner.tenant && r.subject == owner.subject)
 			.cloned()
 			.collect())
 	}
-	async fn save(&mut self, r: &OAuthConnection) -> Result<()> {
-		self.data.rows.insert(r.id, r.clone());
+	async fn find_or_insert_pending(
+		&self,
+		owner: &Owner,
+		resource: &str,
+		candidate: &OAuthConnection,
+	) -> Result<(OAuthConnection, bool)> {
+		let mut data = self.rows.lock().await;
+		if let Some(existing) = data.rows.values().find(|r| {
+			r.tenant == owner.tenant && r.subject == owner.subject && r.resource == resource
+		}) {
+			return Ok((existing.clone(), false));
+		}
+		if self.refuse_commit.swap(false, Ordering::SeqCst) {
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::forbidden::ForbiddenReason::PolicyDenied,
+			));
+		}
+		data.rows.insert(candidate.id, candidate.clone());
+		Ok((candidate.clone(), true))
+	}
+	async fn save_if_revision(
+		&self,
+		owner: &Owner,
+		expected_revision: i64,
+		row: &OAuthConnection,
+	) -> Result<()> {
+		if self.fail_commit.swap(false, Ordering::SeqCst) {
+			return Err(unavailable());
+		}
+		let mut data = self.rows.lock().await;
+		let Some(existing) = data.rows.get(&row.id) else {
+			return Err(Error::Conflict("connection changed while updating".into()));
+		};
+		if existing.tenant != owner.tenant
+			|| existing.subject != owner.subject
+			|| existing.revision != expected_revision
+		{
+			return Err(Error::Conflict("connection changed while updating".into()));
+		}
+		if self.refuse_commit.swap(false, Ordering::SeqCst) {
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::forbidden::ForbiddenReason::PolicyDenied,
+			));
+		}
+		data.rows.insert(row.id, row.clone());
+		if self.lose_answer.swap(false, Ordering::SeqCst) {
+			return Err(unavailable());
+		}
 		Ok(())
 	}
-	async fn save_refresh(&mut self, row: &OAuthConnection) -> Result<()> {
-		let existing = self
-			.data
+	async fn expire_access(&self, owner: &Owner, id: Uuid, expected_revision: i64) -> Result<()> {
+		let mut data = self.rows.lock().await;
+		let refreshing = data
+			.claims
+			.get(&id)
+			.is_some_and(|claim| ["dispatched", "uncertain"].contains(&claim.state));
+		let row = data
+			.rows
+			.get_mut(&id)
+			.filter(|r| {
+				r.tenant == owner.tenant
+					&& r.subject == owner.subject
+					&& r.revision == expected_revision
+			})
+			.ok_or_else(|| Error::Conflict("connection changed while updating".into()))?;
+		if !refreshing && fresh(row) {
+			row.access_expires_at = Some(Utc::now());
+			row.revision += 1;
+		}
+		Ok(())
+	}
+	async fn is_disconnecting(&self, _owner: &Owner, id: Uuid) -> Result<bool> {
+		let data = self.rows.lock().await;
+		Ok(data
+			.claims
+			.get(&id)
+			.is_some_and(|claim| claim.state == "disconnecting"))
+	}
+	async fn mark_disconnected_and_cancel(
+		&self,
+		owner: &Owner,
+		id: Uuid,
+	) -> Result<OAuthConnection> {
+		let mut data = self.rows.lock().await;
+		let disconnecting = data
+			.claims
+			.get(&id)
+			.is_some_and(|claim| claim.state == "disconnecting");
+		let existing = data
+			.rows
+			.get_mut(&id)
+			.filter(|r| r.tenant == owner.tenant && r.subject == owner.subject)
+			.ok_or_else(|| Error::NotFound("OAuth Connection".into()))?;
+		if disconnecting {
+			return Ok(existing.clone());
+		}
+		existing.state = ConnectionState::NeedsReconnection;
+		existing.updated_at = Utc::now();
+		existing.revision += 1;
+		let row = existing.clone();
+		let claim = data.claims.entry(id).or_default();
+		*claim = ClaimRow {
+			state: "disconnecting",
+			generation: claim.generation + 1,
+			..ClaimRow::default()
+		};
+		Ok(row)
+	}
+	async fn delete_if_revision(
+		&self,
+		owner: &Owner,
+		id: Uuid,
+		expected_revision: i64,
+	) -> Result<()> {
+		let mut data = self.rows.lock().await;
+		let matches = data.rows.get(&id).is_some_and(|r| {
+			r.tenant == owner.tenant
+				&& r.subject == owner.subject
+				&& r.revision == expected_revision
+		});
+		if !matches {
+			return Err(Error::Conflict(
+				"connection changed while disconnecting".into(),
+			));
+		}
+		data.rows.remove(&id);
+		data.claims.remove(&id);
+		Ok(())
+	}
+	async fn cancel_attempts_and_list(&self, owner: &Owner) -> Result<Vec<OAuthConnection>> {
+		self.list(owner).await
+	}
+	async fn acquire_refresh_claim(
+		&self,
+		owner: &Owner,
+		connection_id: Uuid,
+		expected_revision: i64,
+		_lease_seconds: i64,
+	) -> Result<ClaimOutcome> {
+		let mut data = self.rows.lock().await;
+		if self.overtake_claim.swap(false, Ordering::SeqCst) {
+			let row = data.rows.get_mut(&connection_id).unwrap();
+			row.revision += 1;
+			row.access_expires_at = Some(Utc::now() + Duration::hours(1));
+		}
+		let row = data
+			.rows
+			.get(&connection_id)
+			.filter(|r| r.tenant == owner.tenant && r.subject == owner.subject)
+			.ok_or_else(|| Error::Conflict("OAuth Connection not found".into()))?;
+		if row.revision != expected_revision {
+			return Err(Error::Conflict("stale OAuth Connection revision".into()));
+		}
+		let revision = row.revision;
+		let claim = data.claims.entry(connection_id).or_insert(ClaimRow {
+			state: "idle",
+			generation: 1,
+			owner_token: None,
+			base_revision: None,
+			intent_version: None,
+		});
+		match claim.state {
+			"idle" => {
+				claim.generation += 1;
+				let token = Uuid::new_v4();
+				claim.state = "claimed";
+				claim.owner_token = Some(token);
+				claim.base_revision = Some(revision);
+				claim.intent_version = None;
+				Ok(ClaimOutcome::Acquired(RefreshClaim {
+					connection: connection_id,
+					owner_token: token,
+					generation: claim.generation,
+					base_revision: revision,
+				}))
+			}
+			"claimed" | "dispatched" => Ok(ClaimOutcome::Busy),
+			"disconnecting" => Err(Error::Conflict("connection is being disconnected".into())),
+			_ => Ok(ClaimOutcome::Uncertain {
+				connection: connection_id,
+				generation: claim.generation,
+				base_revision: claim.base_revision.unwrap_or(revision),
+				intent_version: claim.intent_version.clone(),
+			}),
+		}
+	}
+	async fn mark_refresh_dispatched(
+		&self,
+		_owner: &Owner,
+		claim: RefreshClaim,
+		intent_version: &str,
+	) -> Result<()> {
+		let mut data = self.rows.lock().await;
+		if data
+			.rows
+			.get(&claim.connection)
+			.is_none_or(|row| row.revision != claim.base_revision)
+		{
+			return Err(Error::Conflict(
+				"connection changed before its refresh".into(),
+			));
+		}
+		let row = data
+			.claims
+			.get_mut(&claim.connection)
+			.ok_or_else(|| Error::Conflict("OAuth refresh claim lost".into()))?;
+		if row.state != "claimed"
+			|| row.generation != claim.generation
+			|| row.owner_token != Some(claim.owner_token)
+		{
+			return Err(Error::Conflict("OAuth refresh claim lost".into()));
+		}
+		row.state = "dispatched";
+		row.intent_version = Some(intent_version.to_owned());
+		Ok(())
+	}
+	async fn commit_refresh_fenced(
+		&self,
+		owner: &Owner,
+		claim: RefreshClaim,
+		intent_version: &str,
+		row: &OAuthConnection,
+	) -> Result<()> {
+		if self.fail_commit.swap(false, Ordering::SeqCst) {
+			return Err(unavailable());
+		}
+		let mut data = self.rows.lock().await;
+		let valid = data.claims.get(&claim.connection).is_some_and(|c| {
+			c.state == "dispatched"
+				&& c.generation == claim.generation
+				&& c.owner_token == Some(claim.owner_token)
+				&& c.intent_version.as_deref() == Some(intent_version)
+		});
+		if !valid {
+			return Err(Error::Conflict("OAuth refresh claim fenced out".into()));
+		}
+		let existing = data
 			.rows
 			.get_mut(&row.id)
-			.filter(|existing| {
-				existing.tenant == self.owner.tenant && existing.subject == self.owner.subject
-			})
+			.filter(|existing| existing.tenant == owner.tenant && existing.subject == owner.subject)
 			.ok_or(Error::Forbidden)?;
 		existing.state = row.state;
 		existing.pinned_version.clone_from(&row.pinned_version);
@@ -77,45 +314,101 @@ impl Scope for Lease {
 		existing.access_expires_at = row.access_expires_at;
 		existing.updated_at = row.updated_at;
 		existing.revision = row.revision;
-		Ok(())
-	}
-	async fn delete(&mut self, id: Uuid) -> Result<()> {
-		self.data.rows.remove(&id);
-		Ok(())
-	}
-	async fn cancel_attempts(&mut self, _: Option<&str>) -> Result<()> {
-		Ok(())
-	}
-	async fn commit(mut self: Box<Self>) -> Result<()> {
-		if self.fail.swap(false, Ordering::SeqCst) {
-			return Err(unavailable());
+		if self.refuse_commit.swap(false, Ordering::SeqCst) {
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::forbidden::ForbiddenReason::PolicyDenied,
+			));
 		}
-		if self.refuse.swap(false, Ordering::SeqCst) {
-			return Err(Error::Forbidden);
+		if let Some(c) = data.claims.get_mut(&claim.connection) {
+			c.state = "idle";
+			c.owner_token = None;
+			c.base_revision = None;
+			c.intent_version = None;
 		}
-		*self.guard = self.data.clone();
-		if self.lose.swap(false, Ordering::SeqCst) {
+		if self.lose_answer.swap(false, Ordering::SeqCst) {
 			return Err(unavailable());
 		}
 		Ok(())
 	}
-}
-#[async_trait]
-impl Repository for Repo {
-	async fn begin(&self, owner: &Owner) -> Result<Box<dyn Scope>> {
-		if let Some(left) = self.opens_before_failure.lock().unwrap().as_mut() {
-			*left = left.checked_sub(1).ok_or_else(unavailable)?;
+	async fn release_refresh_claim(
+		&self,
+		_owner: &Owner,
+		claim: RefreshClaim,
+		intent_version: Option<&str>,
+	) -> Result<()> {
+		let mut data = self.rows.lock().await;
+		if let Some(c) = data.claims.get_mut(&claim.connection)
+			&& c.generation == claim.generation
+			&& c.owner_token == Some(claim.owner_token)
+			&& c.intent_version.as_deref() == intent_version
+		{
+			c.state = "idle";
+			c.owner_token = None;
+			c.base_revision = None;
+			c.intent_version = None;
 		}
-		let guard = self.rows.clone().lock_owned().await;
-		let data = guard.clone();
-		Ok(Box::new(Lease {
-			guard,
-			data,
-			owner: owner.clone(),
-			fail: self.fail_commit.clone(),
-			refuse: self.refuse_commit.clone(),
-			lose: self.lose_answer.clone(),
-		}))
+		Ok(())
+	}
+	async fn mark_refresh_uncertain(
+		&self,
+		_owner: &Owner,
+		claim: RefreshClaim,
+		intent_version: &str,
+	) -> Result<()> {
+		let mut data = self.rows.lock().await;
+		if let Some(c) = data.claims.get_mut(&claim.connection)
+			&& c.state == "dispatched"
+			&& c.generation == claim.generation
+			&& c.owner_token == Some(claim.owner_token)
+			&& c.intent_version.as_deref() == Some(intent_version)
+		{
+			c.state = "uncertain";
+			c.owner_token = None;
+		}
+		Ok(())
+	}
+	async fn resolve_uncertain_refresh(
+		&self,
+		owner: &Owner,
+		connection_id: Uuid,
+		expected_generation: i64,
+		updated: Option<&OAuthConnection>,
+	) -> Result<()> {
+		if updated.is_some() && self.fail_commit.swap(false, Ordering::SeqCst) {
+			return Err(unavailable());
+		}
+		let mut data = self.rows.lock().await;
+		let valid = data
+			.claims
+			.get(&connection_id)
+			.is_some_and(|c| c.state == "uncertain" && c.generation == expected_generation);
+		if !valid {
+			return Err(Error::Conflict(
+				"OAuth refresh claim changed while recovering".into(),
+			));
+		}
+		if let Some(row) = updated {
+			let existing = data
+				.rows
+				.get_mut(&row.id)
+				.filter(|existing| {
+					existing.tenant == owner.tenant && existing.subject == owner.subject
+				})
+				.ok_or(Error::Forbidden)?;
+			existing.state = row.state;
+			existing.pinned_version.clone_from(&row.pinned_version);
+			existing.scopes.clone_from(&row.scopes);
+			existing.access_expires_at = row.access_expires_at;
+			existing.updated_at = row.updated_at;
+			existing.revision = row.revision;
+		}
+		if let Some(c) = data.claims.get_mut(&connection_id) {
+			c.state = "idle";
+			c.owner_token = None;
+			c.base_revision = None;
+			c.intent_version = None;
+		}
+		Ok(())
 	}
 	async fn prune_candidates(
 		&self,
@@ -560,6 +853,18 @@ async fn oauth_connections_discover_the_configured_url_and_store_the_canonical_r
 	);
 }
 #[tokio::test]
+async fn oauth_connections_use_a_refresh_that_overtook_the_claim() {
+	let f = Fixture::new();
+	f.connect().await;
+	let resource = "https://mcp.example/mcp";
+	f.service.invalidate(&f.owner, resource).await.unwrap();
+	f.repo.overtake_claim.store(true, Ordering::SeqCst);
+	let bearer = f.service.bearer(&f.owner, resource).await.unwrap();
+	assert_eq!(bearer.access_token.expose_secret(), "access-1");
+	assert!(!f.repo.overtake_claim.load(Ordering::SeqCst));
+	assert_eq!(f.oauth.refreshed.load(Ordering::SeqCst), 0);
+}
+#[tokio::test]
 async fn oauth_connections_owner_refresh_and_disconnect_lifecycle() {
 	let f = Fixture::new();
 	let id = f.connect().await;
@@ -650,7 +955,7 @@ async fn oauth_connections_leave_no_secret_when_the_authority_ended_before_the_c
 			"/settings",
 		)
 		.await;
-	assert!(matches!(refused, Err(Error::Forbidden)));
+	assert!(refused.is_err_and(|error| error.is_forbidden()));
 	assert!(f.repo.rows.lock().await.rows.is_empty());
 	let client = f.repo.clients.lock().unwrap()[0].secret_resource.clone();
 	assert_eq!(
@@ -666,7 +971,7 @@ async fn oauth_connections_leave_no_secret_when_the_authority_ended_before_the_c
 		*f.repo.opens_before_failure.lock().unwrap() = Some(1);
 	}
 	let refused = f.service.complete(begin.pending, Some("code"), None).await;
-	assert!(matches!(refused, Err(Error::Forbidden)));
+	assert!(refused.is_err_and(|error| error.is_forbidden()));
 	let row = f.repo.rows.lock().await.rows[&id].clone();
 	assert_eq!(row.state, ConnectionState::Pending);
 	assert!(
@@ -1046,7 +1351,16 @@ async fn oauth_connections_delayed_cleanup_preserves_a_later_refresh_intent() {
 		revision: row.revision,
 		pin: row.pinned_version.clone(),
 	};
-	f.secrets
+	let ClaimOutcome::Acquired(claim) = f
+		.repo
+		.acquire_refresh_claim(&f.owner, id, row.revision, REFRESH_LEASE_SECONDS)
+		.await
+		.unwrap()
+	else {
+		panic!("a new connection has no refresh in flight");
+	};
+	let intent_version = f
+		.secrets
 		.add_version(
 			TENANT,
 			&row.secret_resource,
@@ -1057,11 +1371,105 @@ async fn oauth_connections_delayed_cleanup_preserves_a_later_refresh_intent() {
 		)
 		.await
 		.unwrap();
-	f.service.prune(&row).await.unwrap();
+	f.repo
+		.mark_refresh_dispatched(&f.owner, claim, &intent_version)
+		.await
+		.unwrap();
+	assert!(!f.service.prune(&row).await.unwrap());
+	// The refresh was sent and its worker is gone.
+	f.repo
+		.mark_refresh_uncertain(&f.owner, claim, &intent_version)
+		.await
+		.unwrap();
+	assert!(!f.service.prune(&row).await.unwrap());
 	assert!(
 		matches!(f.service.bearer(&f.owner,"https://mcp.example/mcp").await,Err(Error::Invalid(code)) if code==domain::CONNECTION_REQUIRED)
 	);
 	assert_eq!(f.oauth.refreshed.load(Ordering::SeqCst), 0);
+}
+
+/// A late rejection of the old token must not fence out the refresh that is
+/// replacing it: its refresh token is already spent.
+#[rstest::rstest]
+#[case::in_flight(false)]
+#[case::uncertain(true)]
+#[tokio::test]
+async fn oauth_connections_invalidation_leaves_a_sent_refresh_alone(#[case] uncertain: bool) {
+	// Arrange
+	let f = Fixture::new();
+	let id = f.connect().await;
+	let resource = "https://mcp.example/mcp";
+	f.service.invalidate(&f.owner, resource).await.unwrap();
+	let mut row = f.repo.rows.lock().await.rows[&id].clone();
+	let ClaimOutcome::Acquired(claim) = f
+		.repo
+		.acquire_refresh_claim(&f.owner, id, row.revision, REFRESH_LEASE_SECONDS)
+		.await
+		.unwrap()
+	else {
+		panic!("no refresh is in flight yet");
+	};
+	f.repo
+		.mark_refresh_dispatched(&f.owner, claim, "intent")
+		.await
+		.unwrap();
+	if uncertain {
+		f.repo
+			.mark_refresh_uncertain(&f.owner, claim, "intent")
+			.await
+			.unwrap();
+	}
+	// Act
+	f.service.invalidate(&f.owner, resource).await.unwrap();
+	// Assert
+	assert_eq!(f.repo.rows.lock().await.rows[&id].revision, row.revision);
+	if !uncertain {
+		row.revision += 1;
+		f.repo
+			.commit_refresh_fenced(&f.owner, claim, "intent", &row)
+			.await
+			.unwrap();
+	}
+}
+
+/// A disconnection stopped after it closed the connection. The next grant
+/// finishes it and never shares the resource that is being destroyed.
+#[tokio::test]
+async fn oauth_connections_a_new_grant_never_joins_a_connection_being_disconnected() {
+	// Arrange
+	let f = Fixture::new();
+	let old = f.connect().await;
+	let started = f.begin().await;
+	let closed = f
+		.repo
+		.mark_disconnected_and_cancel(&f.owner, old)
+		.await
+		.unwrap();
+	// Act
+	let stale = f
+		.service
+		.complete(started.pending, Some("code"), None)
+		.await;
+	let new = f.connect().await;
+	// Assert
+	assert!(matches!(stale, Err(Error::Conflict(_))));
+	assert_ne!(new, old);
+	assert!(
+		f.secrets
+			.versions(TENANT, &closed.secret_resource)
+			.await
+			.unwrap()
+			.is_empty()
+	);
+	// The first disconnection resumes and finds its work done.
+	f.service
+		.finish_disconnection(&f.owner, &closed)
+		.await
+		.unwrap();
+	let listed = f.service.list(&f.owner).await.unwrap();
+	assert_eq!(listed.len(), 1);
+	assert_eq!(listed[0].id, new);
+	assert_eq!(listed[0].state, ConnectionState::Active);
 }
 
 #[derive(Default)]
@@ -1337,8 +1745,8 @@ async fn delayed_broker_cleanup_keeps_newer_rotation_receipts_until_a_pin_commit
 			.len(),
 		3
 	);
-	// An expired pin brings the route through refresh while the pass also
-	// considers this connection. Both use the same owner lock.
+	// An expired pin brings the route through refresh. Once the new pin is
+	// committed, a pass may delete the older versions while the route is minted.
 	f.repo
 		.rows
 		.lock()
@@ -1354,16 +1762,12 @@ async fn delayed_broker_cleanup_keeps_newer_rotation_receipts_until_a_pin_commit
 	tokio::pin!(route);
 	tokio::select! {
 		_ = calls.entered.notified() => {},
-		result = &mut route => panic!("route returned before releasing the owner lock: {}", result.is_ok()),
+		result = &mut route => panic!("the route was not held: {}", result.is_ok()),
 	}
-	let pass = f.service.prune_page(None);
-	tokio::pin!(pass);
-	assert!(futures_util::poll!(&mut pass).is_pending());
+	let pass = f.service.prune_page(None).await.unwrap();
+	assert_eq!((pass.cleaned, pass.failed), (1, 0));
 	calls.release.notify_one();
 	route.await.unwrap();
-	assert_eq!(pass.await.unwrap().failed, 0);
-	let pass = f.service.prune_page(None).await.unwrap();
-	assert_eq!(pass.failed, 0);
 	assert_eq!(f.service.prune_page(None).await.unwrap().cleaned, 0);
 	let pin = format!("{}/versions/101", row.secret_resource);
 	assert_eq!(f.repo.rows.lock().await.rows[&row.id].pinned_version, pin);

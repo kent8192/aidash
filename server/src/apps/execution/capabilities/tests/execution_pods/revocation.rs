@@ -231,6 +231,24 @@ async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 			.await
 			.unwrap();
 		assert_eq!(updated.rows_affected(), 1);
+		// Ending a Pod advances the Task fence of its Layer with it.
+		let fence = Query::update()
+			.table(Alias::new("execution_task_layers"))
+			.value_expr(
+				Alias::new("task_generation"),
+				Expr::cust("task_generation + 1"),
+			)
+			.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
+			.to_string(PostgresQueryBuilder);
+		let updated = sqlx::query(&fence)
+			.execute(p.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+		assert_eq!(updated.rows_affected(), 1);
+		p.runner
+			.lock()
+			.files
+			.insert("report.txt".into(), b"replacement".to_vec());
 		advance.await
 	})
 	.await
@@ -242,13 +260,22 @@ async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 	});
 	if during_read {
 		assert!(!judged);
-		assert_eq!(p.runner.calls("/v2/files/read"), 1);
-		// An upload staged for a later completion is still absent from history.
+		assert_eq!(
+			p.runner.calls("/v2/files/read"),
+			if change == DuringAttachmentRead::ReplacePod {
+				2
+			} else {
+				1
+			}
+		);
+		// The bytes of the replaced Pod were never staged. A published attachment
+		// keeps its planned completion, so only one without a message is pending.
 		let staged = Query::select()
 			.column(Alias::new("id"))
 			.from(Alias::new("channel_attachments"))
 			.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
 			.and_where(Expr::col("planned_completion").is_not_null())
+			.and_where(Expr::col("message_id").is_null())
 			.to_string(PostgresQueryBuilder);
 		let pending: Option<Uuid> = sqlx::query_scalar(&staged)
 			.fetch_optional(p.f.store.pool.fixture_driver())
@@ -264,13 +291,33 @@ async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 			.await,
 			200,
 		);
-		for message in history["messages"].as_array().unwrap() {
-			assert!(
-				message["attachments"].as_array().unwrap().is_empty(),
-				"{message}"
-			);
+		let attachments: Vec<_> = history["messages"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.flat_map(|message| message["attachments"].as_array().unwrap())
+			.collect();
+		if change == DuringAttachmentRead::ReplacePod {
+			assert_eq!(current.phase(), RunPhase::Completed, "{:?}", current.causes);
+			assert_eq!(attachments.len(), 1, "{history}");
+			let id = attachments[0]["id"].as_str().unwrap();
+			let download = p
+				.app
+				.api_http
+				.request(
+					http::Method::GET,
+					&format!("/api/threads/{}/attachments/{id}", run.thread_id),
+				)
+				.header("Authorization", format!("Bearer {}", p.token))
+				.send()
+				.await
+				.unwrap();
+			assert_eq!(download.status_code(), 200);
+			assert_eq!(download.body().as_ref(), b"replacement");
+		} else {
+			assert!(attachments.is_empty(), "{history}");
+			assert_eq!(current.control, RunControl::Paused, "{:?}", current.causes);
 		}
-		assert_eq!(current.control, RunControl::Paused, "{:?}", current.causes);
 	} else if change == DuringAttachmentRead::RevokeMembership {
 		assert_eq!(current.control, RunControl::Paused, "{:?}", current.causes);
 		assert_eq!(p.runner.calls("/v2/files/manifest"), 2);

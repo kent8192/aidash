@@ -8,7 +8,7 @@ use crate::apps::execution::{
 	},
 	repositories::task_pods::{
 		self,
-		view::{SavedTree, SavedTreeKey, TaskLayerFileLookup, saved_tree},
+		view::{SavedTree, SavedTreeKey, TaskLayerFileLookup, TreeRequest, Unserved, saved_tree},
 	},
 };
 use crate::apps::identity::services::execution::conductor::Federation;
@@ -26,6 +26,7 @@ use aidash_domain::{
 		bindings::BindingSnapshot,
 		rules::{digest as canonical_digest, validate_path},
 	},
+	scratch::lifecycle::{LayerState, PodState},
 };
 use chrono::{DateTime, Utc};
 use reinhardt::db::orm::Model;
@@ -48,7 +49,8 @@ pub(super) enum Check {
 	Unread,
 	/// Host could not verify rights, locality, Task Layer, or Runner state right now.
 	Unavailable,
-	/// The placement or saved tree changed since its files were read outside locks.
+	/// The placement or saved tree changed since its files were read outside locks, or a
+	/// checkpoint is still settling. A later evaluation can read the files.
 	Stale,
 }
 
@@ -66,6 +68,8 @@ enum StorageProbe {
 	Missing,
 	Unavailable,
 	Stale,
+	/// The Runner could not answer now. It says nothing about the file.
+	Retryable(String),
 }
 
 pub(super) struct LivePodTarget {
@@ -84,6 +88,8 @@ pub(super) enum FileTarget {
 		tree: Box<SavedTree>,
 		paths: BTreeSet<String>,
 	},
+	/// The tree of a saved copy that has to be built before it can be read.
+	Request(TreeRequest),
 }
 
 // This is read-only evidence, never a Task Layer transition. A new placement
@@ -200,6 +206,13 @@ pub(super) async fn check(
 		StorageProbe::Missing => return Ok(Check::Missing),
 		StorageProbe::Unavailable => return Ok(Check::Unavailable),
 		StorageProbe::Stale => return Ok(Check::Stale),
+		StorageProbe::Retryable(message) => {
+			return Err(Error::upstream(
+				aidash_application::upstream::Service::Runner,
+				"file_manifest",
+				message,
+			));
+		}
 	};
 	if !participant_read {
 		return Ok(Check::Verified(verified_metadata(
@@ -349,6 +362,22 @@ async fn load_pod_and_layer(
 	Ok((pod, layer))
 }
 
+/// Whether nothing may read `layer`'s files any more.
+fn withdrawn(layer: &TaskLayer) -> bool {
+	layer.discarded || layer.discarded_at.is_some() || layer.thread_deleted
+}
+
+/// Whether `pod` is stopping on a volume whose final copy is still to come.
+/// Until then its processes may write, and no saved copy is the newest one.
+fn draining(pod: Option<&TaskPod>, layer: &TaskLayer) -> bool {
+	pod.is_some_and(|pod| pod.state == PodState::Draining.as_str())
+		&& layer.has_volume
+		&& !layer.lost
+		&& layer.state != LayerState::Unsaved.as_str()
+		&& layer.result_version_id.is_none()
+		&& layer.retained_version_id.is_none()
+}
+
 /// Name the files a judgment reads, using the database alone.
 pub(super) async fn plan_files(
 	f: &Federation,
@@ -368,19 +397,26 @@ pub(super) async fn plan_files(
 	};
 	let tenant = access.identity.tenant.clone();
 	let (pod, layer) = load_pod_and_layer(access, &tenant, space_id, run.task_id).await?;
-	if layer.as_ref().is_some_and(|l| l.discarded_at.is_some()) {
+	if layer.as_ref().is_some_and(withdrawn) {
 		return Ok(Vec::new());
 	}
-	if !pod.is_some_and(|p| matches!(p.state.as_str(), "running" | "provisioning")) {
+	if !pod
+		.as_ref()
+		.is_some_and(|p| matches!(p.state.as_str(), "running" | "provisioning"))
+	{
 		let Some(layer) = layer else {
 			return Ok(Vec::new());
 		};
+		if draining(pod.as_ref(), &layer) {
+			return Ok(Vec::new());
+		}
 		return Ok(match saved_tree(access.tx.native_mut(), &layer).await? {
 			Ok(tree) => vec![FileTarget::Saved {
 				tree: Box::new(tree),
 				paths,
 			}],
-			Err(_) => Vec::new(),
+			Err(Unserved::Pending(Some(request))) => vec![FileTarget::Request(request)],
+			Err(Unserved::Pending(None) | Unserved::Answer(_)) => Vec::new(),
 		});
 	}
 	if f.store.capabilities.0.runner.is_none() {
@@ -446,6 +482,7 @@ pub(super) async fn fetch_files(
 				}
 			}
 			FileTarget::Saved { tree, paths } => saved.push((tree.key(), tree, paths)),
+			FileTarget::Request(request) => request.ask(&f.store).await?,
 		}
 	}
 	for (key, (tree, paths)) in by_tree(saved) {
@@ -480,7 +517,7 @@ async fn inspect_work_file(
 	if pod.is_none() && layer.is_none() {
 		return Ok(StorageProbe::Missing);
 	}
-	if layer.as_ref().is_some_and(|l| l.discarded_at.is_some()) {
+	if layer.as_ref().is_some_and(withdrawn) {
 		return Ok(StorageProbe::Unavailable);
 	}
 	if let Some(pod) = pod.as_ref()
@@ -491,9 +528,10 @@ async fn inspect_work_file(
 		}
 		let binding = match task_pods::existing(&mut **access.tx, space_id, run.task_id).await {
 			Ok(binding) => binding,
+			// The Pod or its Layer has just been replaced or is being saved.
+			Err(Error::NotFound(_)) => return Ok(StorageProbe::Stale),
 			Err(
-				Error::NotFound(_)
-				| Error::Conflict(_)
+				Error::Conflict(_)
 				| Error::Forbidden
 				| Error::ForbiddenBecause(_)
 				| Error::Unavailable(_),
@@ -505,8 +543,12 @@ async fn inspect_work_file(
 	let Some(layer) = layer.as_ref() else {
 		return Ok(StorageProbe::Unavailable);
 	};
+	if draining(pod.as_ref(), layer) {
+		return Ok(StorageProbe::Stale);
+	}
 	let lookup = match saved_tree(access.tx.native_mut(), layer).await? {
-		Err(answer) => answer,
+		Err(Unserved::Answer(answer)) => answer,
+		Err(Unserved::Pending(_)) => return Ok(StorageProbe::Stale),
 		Ok(tree) => match files.saved(&tree.key(), rel) {
 			SavedFile::Found(digest) => tree.stat(&mut **access.tx, digest).await?,
 			SavedFile::Missing => TaskLayerFileLookup::Missing,
@@ -590,14 +632,44 @@ async fn inspect_live_pod(
 }
 
 fn classify_manifest_error(error: &ExecutionPodError) -> StorageProbe {
-	match error {
+	use ExecutionPodErrorCode as Code;
+	let (code, message, call) = match error {
+		ExecutionPodError::Transport(error) => return StorageProbe::Retryable(error.to_string()),
 		ExecutionPodError::Remote {
-			code: ExecutionPodErrorCode::FileNotFound | ExecutionPodErrorCode::InvalidPath,
-			..
-		} => StorageProbe::Missing,
-		ExecutionPodError::Remote { .. } | ExecutionPodError::Transport(_) => {
-			StorageProbe::Unavailable
+			code,
+			message,
+			call,
+		} => (code, message, call),
+	};
+	match code {
+		Code::FileNotFound | Code::InvalidPath => StorageProbe::Missing,
+		// This Pod no longer serves the Layer. Its successor or copy will.
+		Code::StaleGeneration
+		| Code::PodUnavailable
+		| Code::PodUpdating
+		| Code::PodInterrupted
+		| Code::TerminationUnconfirmed => StorageProbe::Stale,
+		Code::QueueFull | Code::Timeout | Code::Interrupted | Code::RunnerUnavailable => {
+			StorageProbe::Retryable(format!("{code}: {message}"))
 		}
+		// These also answer 503, but do not pass by themselves.
+		Code::ImageMissing
+		| Code::ImageUnauthorized
+		| Code::ImagePull
+		| Code::CrashLoop
+		| Code::Unschedulable
+		| Code::NodeLost
+		| Code::NodeCacheFull
+		| Code::ChangeLogUnavailable
+		| Code::StartupTimeout
+		| Code::StartupFailed
+		| Code::VolumeAttachFailed
+		| Code::VolumeMountFailed
+		| Code::AdmissionUnverified => StorageProbe::Unavailable,
+		_ if call.as_ref().is_some_and(|call| call.status == 503) => {
+			StorageProbe::Retryable(format!("{code}: {message}"))
+		}
+		_ => StorageProbe::Unavailable,
 	}
 }
 
@@ -1051,8 +1123,8 @@ mod tests {
 
 	#[test]
 	fn participants_that_share_a_saved_tree_each_get_their_files() {
-		let shared = (Uuid::new_v4(), None, None);
-		let other = (shared.0, Some(Uuid::new_v4()), None);
+		let shared = (Uuid::new_v4(), [None; 5]);
+		let other = (shared.0, [Some(Uuid::new_v4()), None, None, None, None]);
 		let paths = |paths: &[&str]| paths.iter().map(|path| (*path).to_owned()).collect();
 		let trees = by_tree([
 			(shared, "shared", paths(&["a.txt"])),
@@ -1113,8 +1185,11 @@ mod tests {
 	#[test]
 	fn judgment_uses_only_the_saved_tree_it_prefetched() {
 		let digest = Digest::from_bytes(Sha256::digest(b"kept").into());
-		let tree = (Uuid::new_v4(), Some(Uuid::new_v4()), None);
-		let gone = (Uuid::new_v4(), None, None);
+		let tree = (
+			Uuid::new_v4(),
+			[Some(Uuid::new_v4()), None, None, None, None],
+		);
+		let gone = (Uuid::new_v4(), [None; 5]);
 		let mut files = FetchedFiles::default();
 		files.saved.insert(
 			tree,
@@ -1130,7 +1205,7 @@ mod tests {
 		assert_eq!(files.saved(&tree, "unread.txt"), SavedFile::Stale);
 		assert_eq!(files.saved(&gone, "kept.txt"), SavedFile::Unavailable);
 		assert_eq!(
-			files.saved(&(tree.0, None, None), "kept.txt"),
+			files.saved(&(tree.0, [None; 5]), "kept.txt"),
 			SavedFile::Stale
 		);
 	}
@@ -1565,5 +1640,108 @@ mod tests {
 		assert!(meta.get("content").is_none());
 		assert!(meta.get("preview").is_none());
 		assert!(meta.get("bytes").is_none());
+	}
+
+	#[test]
+	fn classify_manifest_error_defers_pod_teardown_and_holds_permanent_errors() {
+		use aidash_application::ports::capabilities::execution_pod::RunnerCall;
+
+		let remote = |code: ExecutionPodErrorCode, status: u16, detail: Option<Value>| {
+			ExecutionPodError::Remote {
+				code,
+				message: "test runner error".into(),
+				call: Some(Box::new(RunnerCall {
+					route: "/v3/tasks/t/files/manifest".into(),
+					status,
+					task_id: None,
+					pod_id: None,
+					pod_generation: None,
+					task_generation: None,
+					trace_id: None,
+					detail,
+				})),
+			}
+		};
+
+		for code in [
+			ExecutionPodErrorCode::FileNotFound,
+			ExecutionPodErrorCode::InvalidPath,
+		] {
+			assert_eq!(
+				classify_manifest_error(&remote(code, 404, None)),
+				StorageProbe::Missing
+			);
+		}
+
+		for (code, status, detail) in [
+			(
+				ExecutionPodErrorCode::StaleGeneration,
+				409,
+				Some(json!({"reason": "pod_ended"})),
+			),
+			(ExecutionPodErrorCode::PodUnavailable, 503, None),
+			(ExecutionPodErrorCode::PodUpdating, 503, None),
+			(ExecutionPodErrorCode::PodInterrupted, 409, None),
+			(ExecutionPodErrorCode::TerminationUnconfirmed, 409, None),
+		] {
+			assert_eq!(
+				classify_manifest_error(&remote(code.clone(), status, detail)),
+				StorageProbe::Stale,
+				"expected Stale for {code} ({status})"
+			);
+		}
+
+		for (code, status) in [
+			(ExecutionPodErrorCode::Timeout, 409),
+			(ExecutionPodErrorCode::Interrupted, 409),
+			(ExecutionPodErrorCode::QueueFull, 503),
+			(ExecutionPodErrorCode::RunnerUnavailable, 503),
+			(ExecutionPodErrorCode::Unknown("transient_503".into()), 503),
+		] {
+			assert!(
+				matches!(
+					classify_manifest_error(&remote(code.clone(), status, None)),
+					StorageProbe::Retryable(_)
+				),
+				"expected Retryable for {code} ({status})"
+			);
+		}
+		assert!(matches!(
+			classify_manifest_error(&ExecutionPodError::Transport(
+				aidash_application::Error::upstream(
+					aidash_application::upstream::Service::Runner,
+					"file_manifest",
+					"connection reset",
+				)
+			)),
+			StorageProbe::Retryable(_)
+		));
+
+		for (code, status) in [
+			(ExecutionPodErrorCode::ImageMissing, 503),
+			(ExecutionPodErrorCode::ImageUnauthorized, 503),
+			(ExecutionPodErrorCode::ImagePull, 503),
+			(ExecutionPodErrorCode::CrashLoop, 503),
+			(ExecutionPodErrorCode::Unschedulable, 503),
+			(ExecutionPodErrorCode::NodeLost, 503),
+			(ExecutionPodErrorCode::NodeCacheFull, 503),
+			(ExecutionPodErrorCode::ChangeLogUnavailable, 503),
+			(ExecutionPodErrorCode::StartupTimeout, 503),
+			(ExecutionPodErrorCode::VolumeAttachFailed, 503),
+			(ExecutionPodErrorCode::VolumeMountFailed, 503),
+			(ExecutionPodErrorCode::AdmissionUnverified, 503),
+			(ExecutionPodErrorCode::StartupFailed, 503),
+			(ExecutionPodErrorCode::InvalidRequest, 400),
+			(ExecutionPodErrorCode::FileProtocolMismatch, 409),
+			(ExecutionPodErrorCode::RunnerProtocolMismatch, 409),
+			(ExecutionPodErrorCode::RunnerInternalError, 500),
+			(ExecutionPodErrorCode::Unknown("permanent".into()), 409),
+		] {
+			assert_eq!(
+				classify_manifest_error(&remote(code.clone(), status, None)),
+				StorageProbe::Unavailable,
+				"expected Unavailable for {code} ({status})"
+			);
+		}
 	}
 }

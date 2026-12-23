@@ -17,13 +17,6 @@
       "reason": "Management CLI command resolves the operator-supplied successor Deployment Key file path once; not on a serving runtime worker."
     },
     {
-      "path": "server/src/apps/identity/services/execution/message_files.rs",
-      "site": "impl StagedFile::stream",
-      "count": 1,
-      "category": "legacy-followup",
-      "reason": "Pre-existing NamedTempFile::new_in staging for message files; move into spawn_blocking in a follow-up outside the task_pods archive engine (ADR 0255 PR 1B scope)."
-    },
-    {
       "path": "server/src/apps/knowledge/repositories/recovery/history.rs",
       "site": "impl FileRecovery::reconstruct",
       "count": 2,

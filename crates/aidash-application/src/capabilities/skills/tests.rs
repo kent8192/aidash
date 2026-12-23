@@ -138,9 +138,8 @@ fn metadata() -> SkillMetadata {
 
 mod exposure {
 	use super::*;
-	use crate::ports::capabilities::files::{
-		Action, FileScopePort, Limits as FileLimits, VerifiedFile,
-	};
+	use crate::capabilities::files::stored::{Attempt, StoredAnswer, StoredQuery};
+	use crate::ports::capabilities::files::{Action, FileScopePort, Limits as FileLimits};
 	use aidash_domain::{
 		RunControl, RunPhase,
 		capabilities::records::Record,
@@ -161,6 +160,68 @@ mod exposure {
 		required: Vec<String>,
 		reads: Vec<Uuid>,
 		denied: BTreeSet<Uuid>,
+		/// Whether the owner has read what a call asks for.
+		draws: bool,
+	}
+	impl Scope {
+		fn bytes_of(&mut self, file: &FileEntry) -> Result<Vec<u8>> {
+			self.reads.push(file.file_id);
+			if self.denied.contains(&file.file_id) {
+				return Err(Error::Forbidden);
+			}
+			Ok(self
+				.stored
+				.get(&file.file_id)
+				.unwrap_or_else(|| &self.files[&file.path])
+				.clone())
+		}
+	}
+	/// A call whose bytes the owner has read.
+	async fn invoke(
+		scope: &mut dyn SkillScope,
+		run: &RunMetadata,
+		name: &str,
+		input: Value,
+	) -> Result<Value> {
+		super::super::invoke(scope, run, name, input)
+			.await
+			.map(done)
+	}
+	fn done<T>(attempt: Attempt<T>) -> T {
+		match attempt {
+			Attempt::Done(value) => value,
+			Attempt::Read(_) => panic!("the bytes were read"),
+		}
+	}
+	async fn context(scope: &mut Scope, run: &RunMetadata) -> Result<String> {
+		super::super::context(scope, run).await.map(done)
+	}
+	async fn context_items(scope: &mut Scope, run: &RunMetadata) -> Result<Vec<ContextItem>> {
+		super::super::context_items(scope, run).await.map(done)
+	}
+	async fn direct(scope: &mut Scope, run: &RunMetadata) -> Result<Vec<DirectSkill>> {
+		super::super::direct(scope, run).await.map(done)
+	}
+	async fn direct_body(
+		scope: &mut Scope,
+		run: &RunMetadata,
+		skill_id: Uuid,
+		digest: &str,
+	) -> Result<Option<String>> {
+		super::super::direct_body(scope, run, skill_id, digest)
+			.await
+			.map(done)
+	}
+	async fn direct_file(
+		scope: &mut Scope,
+		run: &RunMetadata,
+		skill_id: Uuid,
+		digest: &str,
+		path: &str,
+	) -> Result<Option<Vec<u8>>> {
+		super::super::direct_file(scope, run, skill_id, digest, path)
+			.await
+			.map(done)
 	}
 	#[async_trait::async_trait]
 	impl FileScopePort for Scope {
@@ -213,14 +274,22 @@ mod exposure {
 			_: &mut Area,
 			_: Value,
 			_: &str,
-		) -> Result<Value> {
+		) -> Result<Attempt<Value>> {
 			panic!("unexpected execute effect")
 		}
 		async fn output(&mut self, _: &Area, _: Uuid) -> Result<Option<(String, i64, String)>> {
 			panic!("unexpected output effect")
 		}
-		async fn open(&mut self, _: &FileEntry) -> Result<Box<dyn VerifiedFile>> {
-			panic!("unexpected open effect")
+		/// The owner reads what a call asks for before the call is made again.
+		fn stored(&mut self, query: &StoredQuery) -> Result<Option<StoredAnswer>> {
+			if !self.draws {
+				return Ok(None);
+			}
+			let mut files = BTreeMap::new();
+			for file in query.files() {
+				files.insert(file.file_id, self.bytes_of(file)?);
+			}
+			Ok(Some(StoredAnswer::Files(files)))
 		}
 		async fn unusable_references(&mut self, _: &[Uuid]) -> Result<BTreeSet<Uuid>> {
 			panic!("unexpected unusable_references effect")
@@ -235,15 +304,7 @@ mod exposure {
 	#[async_trait::async_trait]
 	impl SkillScope for Scope {
 		async fn read_skill_file(&mut self, file: &FileEntry) -> Result<Vec<u8>> {
-			self.reads.push(file.file_id);
-			if self.denied.contains(&file.file_id) {
-				return Err(Error::Forbidden);
-			}
-			Ok(self
-				.stored
-				.get(&file.file_id)
-				.unwrap_or_else(|| &self.files[&file.path])
-				.clone())
+			self.bytes_of(file)
 		}
 		async fn put_skill(&mut self, _: Uuid, bytes: &[u8]) -> Result<(Uuid, String)> {
 			let id = Uuid::new_v4();
@@ -330,6 +391,7 @@ mod exposure {
 			required: vec![],
 			reads: vec![],
 			denied: BTreeSet::new(),
+			draws: true,
 		}
 	}
 	/// The values two OCR Readers sent on 2026-12-17 (#1844): the first 29 and
@@ -798,6 +860,14 @@ mod exposure {
 			assert_eq!(&item.text, expected);
 		}
 		assert_eq!(text, expected_context);
+		// Nothing is read under the Run's authority, and one request names every
+		// loaded body.
+		scope.draws = false;
+		let Attempt::Read(query) = super::super::context(&mut scope, &run).await.unwrap() else {
+			panic!("the bodies were not read yet")
+		};
+		assert_eq!(query.files().len(), 2);
+		scope.required.pop();
 		assert_eq!(scope.updates, 0);
 		assert_eq!(scope.required.len(), 2);
 		for required in &scope.required {

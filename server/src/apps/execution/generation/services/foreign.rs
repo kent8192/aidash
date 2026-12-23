@@ -60,13 +60,19 @@ async fn prepare_at(
 	source: &str,
 	id: Uuid,
 ) -> Result<Prepared> {
-	aidash_application::generation::foreign::receiver::prepare(
-		&crate::bootstrap::generation_receiver_repository(f, receiver),
-		source,
-		id,
-	)
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async move |outside| {
+			aidash_application::generation::foreign::receiver::prepare(
+				outside,
+				&crate::bootstrap::generation_receiver_repository(f, receiver),
+				source,
+				id,
+			)
+			.await
+			.map_err(Into::into)
+		},
+	))
 	.await
-	.map_err(Into::into)
 }
 
 /// Called by the receiver's inspection leaf under current mapped authority.

@@ -57,7 +57,7 @@ use aidash_domain::{
 };
 use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
-use reinhardt::db::orm::execution::convert_values;
+use reinhardt::db::orm::{Model, execution::convert_values};
 use reinhardt::query::{
 	Alias, ColumnRef, Expr, ExprTrait, IntoValue, JoinType, OnConflict, Order,
 	PostgresQueryBuilder, Query, QueryStatementBuilder, TableRef,
@@ -2885,45 +2885,8 @@ pub(crate) async fn insert_notification(
 	tx: &mut dyn TransactionExecutor,
 	row: &AppNotificationRow,
 ) -> Result<()> {
-	let (sql, values) = Query::insert()
-		.into_table(Alias::new("app_notifications"))
-		.columns(
-			[
-				"id",
-				"tenant",
-				"recipient",
-				"node",
-				"title",
-				"body",
-				"link",
-				"source_kind",
-				"app_version_id",
-				"placement_id",
-				"run_id",
-				"duty_id",
-				"created_at",
-				"read_at",
-			]
-			.map(Alias::new),
-		)
-		.values_panic([
-			IntoValue::into_value(row.id),
-			IntoValue::into_value(row.tenant.as_str()),
-			IntoValue::into_value(row.recipient.as_str()),
-			IntoValue::into_value(row.node.clone()),
-			IntoValue::into_value(row.title.as_str()),
-			IntoValue::into_value(row.body.as_str()),
-			IntoValue::into_value(row.link.clone()),
-			IntoValue::into_value(row.source_kind.as_str()),
-			IntoValue::into_value(row.app_version_id),
-			IntoValue::into_value(row.placement_id),
-			IntoValue::into_value(row.run_id),
-			IntoValue::into_value(row.duty_id),
-			IntoValue::into_value(row.created_at),
-			IntoValue::into_value(row.read_at),
-		])
-		.build(PostgresQueryBuilder);
-	tx.execute(&sql, convert_values(values))
+	AppNotificationRow::objects()
+		.insert_with_executor(tx, row)
 		.await
 		.map_err(framework)?;
 	Ok(())

@@ -168,16 +168,25 @@ impl PeerReads {
 	pub(crate) async fn verify(&self, admitted: Admitted, input: VerifyInput) -> Result<bool> {
 		let f = self.runtime.clone();
 		aidash_domain::federation::registry_reads::validate(&input.references)?;
-		let mut access = super::access(&f, &admitted).await?;
-		let result = aidash_application::federation::registry_reads::verify(
-			&mut crate::bootstrap::registry_verification_scope(
-				&mut access,
-				&admitted.receiver.node,
-			),
-			&input.references,
-		)
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async move |outside| {
+				let admitted_for_work = admitted.clone();
+				super::with_access(outside, &f, &admitted, false, move |access, _within| {
+					Box::pin(async move {
+						aidash_application::federation::registry_reads::verify(
+							&mut crate::bootstrap::registry_verification_scope(
+								access,
+								&admitted_for_work.receiver.node,
+							),
+							&input.references,
+						)
+						.await
+						.map_err(Into::into)
+					})
+				})
+				.await
+			},
+		))
 		.await
-		.map_err(Into::into);
-		access.finish(result).await
 	}
 }

@@ -3,6 +3,7 @@ use super::*;
 use aidash_domain::{
 	harness_contract::HarnessContract,
 	model_call::{Dispatch, Outcome, Purpose},
+	projection::PromptCache,
 	provider::ModelRequest,
 	registry::EntityRef,
 };
@@ -14,6 +15,8 @@ pub(super) struct Call<'a> {
 	pub window: Option<aidash_domain::provider::cache::HistoryWindow>,
 	pub purpose: Purpose,
 	pub harness_contract: HarnessContract,
+	/// The Agent's choice; it is resolved against this call's own model.
+	pub prompt_cache: Option<PromptCache>,
 	pub retry_key: Option<String>,
 }
 
@@ -38,6 +41,7 @@ impl Executor<'_> {
 			window,
 			purpose,
 			harness_contract,
+			prompt_cache,
 			retry_key,
 		} = call;
 		let provider = self.environment.provider(config.clone())?;
@@ -64,6 +68,20 @@ impl Executor<'_> {
 				Some(guard) => guard.admit_inference(attempt, &request).await?,
 				None => None,
 			};
+			if let Err(error) = enter_provider_gate(
+				outside,
+				guard,
+				visibility,
+				provider.as_ref(),
+				&mut plan_retry,
+			)
+			.await
+			{
+				if let Some(reservation) = reservation {
+					reservation.abort().await?;
+				}
+				return Err(error);
+			}
 			let dispatched = store
 				.record_usage_dispatch(
 					run,
@@ -94,12 +112,9 @@ impl Executor<'_> {
 				if let Some(reservation) = reservation {
 					reservation.abort().await?;
 				}
+				visibility.resume().await?;
 				return Err(error);
 			}
-			if let Some(guard) = guard {
-				guard.release().await?;
-			}
-			visibility.suspend().await?;
 			// Lives only from the race to its match, so its size costs nothing.
 			#[allow(clippy::large_enum_variant)]
 			enum AuxiliaryRace {
@@ -122,6 +137,10 @@ impl Executor<'_> {
 				scope.clone(),
 				UsagePurpose::Auxiliary,
 				Some(purpose),
+				CacheDecision {
+					resolution: config.resolve_prompt_cache(prompt_cache),
+					breakpoints: request.cache_breakpoints,
+				},
 			)
 			.await;
 			if let Some(probe) = &mut probe
@@ -129,6 +148,7 @@ impl Executor<'_> {
 			{
 				probe.window = window;
 				probe.compactions = run.context.prefix_rewrites();
+				probe.authorization_rewrites = run.context.authorization_rewrites;
 				// A windowed call continues the main request's Run attachments.
 				probe.rebuild = cache::skill_rendering_changed(&probe.previous, &run.context);
 			}

@@ -40,4 +40,8 @@ pub struct DashboardIdentity {
 	pub display_erased_at: Option<DateTime<Utc>>,
 	#[field(field_type = "text", null = true)]
 	pub display_erased_by: Option<String>,
+	/// The person's IANA time zone (#1867); absent until their first sign-in
+	/// in a browser records one.
+	#[field(field_type = "text", null = true)]
+	pub time_zone: Option<String>,
 }

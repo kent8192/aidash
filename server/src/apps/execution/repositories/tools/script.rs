@@ -14,6 +14,7 @@ use super::super::egress_credentials::{self, Owner};
 use crate::apps::collections::scope_token;
 use crate::apps::execution::capabilities::models::egress::{EgressCredential, RunRevocation};
 use crate::apps::identity::models::AuthorizationCatalog;
+use crate::apps::registry::models::Definition;
 use crate::database::native;
 use crate::store::Store;
 use crate::{Error, Result};
@@ -111,6 +112,7 @@ pub(crate) async fn revoke_invocation_credentials_in(
 	invocation: Uuid,
 ) -> Result<u64> {
 	Ok(native::query(
+		// orm-query-exception: the ORM deletes by filter only on an `OrmExecutor`
 		&Query::delete()
 			.from_table(Alias::new("workload_egress_credentials"))
 			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
@@ -212,21 +214,18 @@ pub(crate) async fn active_command(
 			aidash_domain::ForbiddenReason::CapabilityUnapproved,
 		));
 	}
-	let metadata: Value = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("metadata"))
-			.from(Alias::new("registry"))
-			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
-			.and_where(Expr::col("id").eq(Expr::value(record.tool_id.as_str())))
-			.and_where(Expr::col("version").eq(Expr::value(record.tool_version.as_str())))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut *tx)
-	.await?
-	.ok_or(Error::ForbiddenBecause(
-		aidash_domain::ForbiddenReason::PolicyDenied,
-	))?;
-	let entry: crate::registry::Entry = serde_json::from_value(metadata)?;
+	let definition = Definition::objects()
+		.filter(Definition::field_tenant().eq(tenant.to_owned()))
+		.filter(Definition::field_id().eq(record.tool_id.clone()))
+		.filter(Definition::field_version().eq(record.tool_version.clone()))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(reinhardt::core::exception::Error::from)?
+		.pop()
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))?;
+	let entry: crate::registry::Entry = serde_json::from_value(definition.metadata.0)?;
 	let descriptor: ToolDescriptor = serde_json::from_value(entry.config)?;
 	let Some(ToolConfig::Script {
 		declared_effects, ..

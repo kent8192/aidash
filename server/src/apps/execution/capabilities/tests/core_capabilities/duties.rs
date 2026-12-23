@@ -2627,7 +2627,7 @@ async fn approved_script_tool(c: &CoreFixture, id: &str) {
 	}))
 	.unwrap();
 	c.f.registry
-		.register(&TenantName::parse("acme").unwrap(), entry)
+		.register(&TenantName::new("acme").unwrap(), entry)
 		.await
 		.unwrap();
 	c.f.store
@@ -6865,6 +6865,7 @@ async fn loop_guard_survives_delegation_and_stops_chain_at_depth_8(
 								links: Default::default(),
 								limits: Default::default(),
 								bindings: Default::default(),
+								confirmed_inputs: Default::default(),
 							}),
 						),
 						send_hold: None,

@@ -316,6 +316,103 @@ impl super::StepAuthority {
 		Ok(receipt)
 	}
 
+	/// Apply the current Topology of `subnode` again through the tool's own
+	/// path, with the Conductor of that Subnode as the caller. The caller has no
+	/// Task Plan there, so it cannot name the confirmed inputs (ADR 0260).
+	#[doc(hidden)]
+	pub async fn reapply_subnode(
+		&self,
+		f: &Federation,
+		run: &Run,
+		subnode: Uuid,
+		key: &str,
+	) -> Result<serde_json::Value> {
+		use crate::apps::execution::models::subnode_journal::batch;
+		let mut slot = self.0.access.write().await;
+		super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
+		let result = batch::scope(async {
+			let lease = slot.active_mut()?;
+			crate::authorization::catalog::list_in(lease, &Default::default()).await?;
+			let mut access = Access::under_lease(lease).await?;
+			batch::begin(&mut **access.tx).await?;
+			let result = async {
+				let saved = conductor::journal::read(&mut **access.tx, subnode)
+					.await?
+					.ok_or_else(|| Error::NotFound("subnode Journal".into()))?;
+				let task = crate::apps::workspaces::repositories::conducted::latest_root(
+					&mut access,
+					subnode,
+				)
+				.await?
+				.ok_or_else(|| Error::NotFound("subnode root Task".into()))?;
+				let mut caller = run.clone();
+				caller.thread_id = subnode;
+				let input = serde_json::json!({
+					"revision": saved.revision,
+					"document": serde_json::to_string(&saved.document)?,
+				});
+				conductor::team_operation(
+					&mut access,
+					f,
+					&caller,
+					&task,
+					conductor::TeamCall::Tool("topology_apply"),
+					input,
+					key,
+				)
+				.await
+			}
+			.await;
+			let result = batch::finish(&mut **access.tx, result).await;
+			access.finish(result).await
+		})
+		.await;
+		slot.release().await?;
+		result
+	}
+
+	/// Hand the root Task of `subnode` to its team as a Duty script, with the
+	/// Conductor of that Subnode as the caller.
+	#[doc(hidden)]
+	pub async fn start_subnode_script(
+		&self,
+		f: &Federation,
+		run: &Run,
+		subnode: Uuid,
+		key: &str,
+	) -> Result<serde_json::Value> {
+		use crate::apps::execution::models::subnode_journal::batch;
+		let mut slot = self.0.access.write().await;
+		super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
+		let result = batch::scope(async {
+			let lease = slot.active_mut()?;
+			crate::authorization::catalog::list_in(lease, &Default::default()).await?;
+			let mut access = Access::under_lease(lease).await?;
+			batch::begin(&mut **access.tx).await?;
+			let result = async {
+				let mut saved = conductor::journal::read(&mut **access.tx, subnode)
+					.await?
+					.ok_or_else(|| Error::NotFound("subnode Journal".into()))?;
+				let task = crate::apps::workspaces::repositories::conducted::latest_root(
+					&mut access,
+					subnode,
+				)
+				.await?
+				.ok_or_else(|| Error::NotFound("subnode root Task".into()))?;
+				let mut caller = run.clone();
+				caller.thread_id = subnode;
+				conductor::teams::start_script(&mut access, f, &mut saved, &caller, &task, key)
+					.await
+			}
+			.await;
+			let result = batch::finish(&mut **access.tx, result).await;
+			access.finish(result).await
+		})
+		.await;
+		slot.release().await?;
+		result
+	}
+
 	/// `task_plan_read` preparation (`plan::view`) under the Run's lease,
 	/// excluding tool dispatch and receipt persistence.
 	#[doc(hidden)]
@@ -672,6 +769,24 @@ pub async fn work_queue_settle_ready_items(
 		)
 		.await
 	}))
+	.await
+}
+
+/// `Federation::run_message_limit`, read as a Work Queue delivery reads it: on
+/// one open transaction, where a second connection is refused (ADR 0260).
+#[doc(hidden)]
+pub async fn message_limit_in_transaction(f: &Federation, run: &Run) -> Result<usize> {
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme")?;
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			f.store
+				.pool
+				.scoped_with(outside, &scope, async |tx| {
+					crate::database::native::borrowed(f.message_limit_in(&mut **tx, run)).await
+				})
+				.await
+		},
+	))
 	.await
 }
 

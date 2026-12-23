@@ -1,6 +1,7 @@
 //! The end of an Agent Task a Script tool or an app started (#1657 d18, d21):
 //! its answer must match the caller's schema, and a detached one tells its
 //! caller through `agent.completed`.
+use crate::apps::registry::models::ScriptToolAgentCallRow;
 use crate::apps::registry::repositories::script_tools::{AgentCall, agent_call};
 use crate::apps::workspaces::repositories::duty_events::{
 	EventCause, StorageCheck, TopicEvent, deliver_topic, resolve_cause,
@@ -15,9 +16,7 @@ use aidash_domain::{Task, nodes::NodeName};
 use chrono::Utc;
 use futures_util::future::BoxFuture;
 use reinhardt::db::backends::TransactionExecutor;
-use reinhardt::query::{
-	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-};
+use reinhardt::db::orm::Model as _;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -57,16 +56,13 @@ pub(crate) async fn accept(
 	task: &Task,
 	text: &str,
 ) -> Result<()> {
-	let tenant: Option<String> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("tenant"))
-			.from(Alias::new("script_tool_agent_calls"))
-			.and_where(Expr::col("task_id").eq(Expr::value(task.id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut *tx)
-	.await?;
-	let Some(tenant) = tenant else {
+	let link = ScriptToolAgentCallRow::objects()
+		.filter(ScriptToolAgentCallRow::field_task_id().eq(task.id))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(reinhardt::core::exception::Error::from)?
+		.pop();
+	let Some(ScriptToolAgentCallRow { tenant, .. }) = link else {
 		return Ok(());
 	};
 	let Some(call) = agent_call(tx, &tenant, task.id).await? else {

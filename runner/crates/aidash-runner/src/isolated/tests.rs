@@ -122,7 +122,8 @@ impl KubeTransport for RaceKube {
 	}
 	async fn create(&self, pod: &Pod) -> anyhow::Result<Pod> {
 		let mut p = pod.clone();
-		p.metadata.uid = Some("00000000-0000-0000-0000-000000000099".into());
+		p.metadata.uid = Some(Uuid::new_v4().to_string());
+		p.metadata.resource_version = Some("1".into());
 		p.spec.get_or_insert_default().node_name = Some("test".into());
 		p.status = Some(serde_json::from_value(json!({
 			"phase": "Running",
@@ -158,16 +159,54 @@ impl KubeTransport for RaceKube {
 		Ok(self.pods.lock().unwrap().values().cloned().collect())
 	}
 	async fn delete(&self, name: &str, _: &str, _: Duration) -> anyhow::Result<()> {
-		self.pods.lock().unwrap().remove(name);
-		Ok(())
+		let mut pods = self.pods.lock().unwrap();
+		let Some(pod) = pods.get_mut(name) else {
+			return Ok(());
+		};
+		if pod.metadata.finalizers.iter().flatten().next().is_none() {
+			pods.remove(name);
+			return Ok(());
+		}
+		// A finalizer keeps the Pod readable after its container has ended.
+		pod.metadata.deletion_timestamp =
+			Some(serde_json::from_value(json!("2026-12-01T00:00:05Z"))?);
+		let ended: Vec<V> = pod
+			.spec
+			.iter()
+			.flat_map(|spec| &spec.containers)
+			.map(|container| {
+				json!({
+					"name": container.name,
+					"ready": false,
+					"restartCount": 0,
+					"image": "runner",
+					"imageID": "runner",
+					"containerID": format!("containerd://{}", "a".repeat(64)),
+					"state": {"terminated": {"exitCode": 137, "finishedAt": "2026-12-01T00:00:07Z"}}
+				})
+			})
+			.collect();
+		pod.status = Some(serde_json::from_value(json!({
+			"phase": "Failed",
+			"startTime": "2026-12-01T00:00:00Z",
+			"containerStatuses": ended
+		}))?);
+		anyhow::bail!("the Pod still exists")
 	}
-	async fn patch(&self, name: &str, _: V) -> anyhow::Result<Pod> {
-		self.pods
-			.lock()
-			.unwrap()
-			.get(name)
-			.cloned()
-			.ok_or_else(|| anyhow::anyhow!("missing pod"))
+	async fn patch(&self, name: &str, patch: V) -> anyhow::Result<Pod> {
+		let mut pods = self.pods.lock().unwrap();
+		let pod = pods
+			.get_mut(name)
+			.ok_or_else(|| anyhow::anyhow!("missing pod"))?;
+		if let Some(finalizers) = patch["metadata"].get("finalizers") {
+			pod.metadata.finalizers = serde_json::from_value(finalizers.clone())?;
+			if pod.metadata.finalizers.iter().flatten().next().is_none()
+				&& pod.metadata.deletion_timestamp.is_some()
+			{
+				return Ok(pods.remove(name).unwrap());
+			}
+		}
+		Ok(pod.clone())
 	}
 	async fn resize(&self, name: &str, patch: V) -> anyhow::Result<Pod> {
 		self.patch(name, patch).await

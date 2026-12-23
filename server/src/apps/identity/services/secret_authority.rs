@@ -107,13 +107,3 @@ impl Authority {
 		result
 	}
 }
-
-/// Commits a change of a secret's record if `authority` still allows it.
-pub(crate) async fn commit(mut tx: Transaction, authority: Option<&Authority>) -> Result<()> {
-	if let Some(authority) = authority
-		&& let Err(error) = authority.require(&mut tx).await
-	{
-		return Err(tx.abandon(error).await);
-	}
-	tx.commit().await
-}
