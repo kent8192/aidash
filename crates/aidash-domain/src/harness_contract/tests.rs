@@ -106,7 +106,10 @@ fn versions_serialize_as_plain_strings_and_reject_unknown() {
 	assert!(serde_json::from_str::<HarnessContract>("\"structured@1\"").is_err());
 	assert!(serde_json::from_str::<HarnessContract>("\"structured@2\"").is_err());
 	assert!(serde_json::from_str::<HarnessContract>("\"2\"").is_err());
-	assert_eq!(HarnessContract::default(), HarnessContract::Structured4);
+	assert_eq!(
+		HarnessContract::from_omitted(),
+		HarnessContract::Structured4
+	);
 }
 
 #[test]

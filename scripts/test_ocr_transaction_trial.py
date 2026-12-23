@@ -1,0 +1,153 @@
+"""Acceptance cases for the single-book throughput decision."""
+
+import unittest
+
+from ocr_transaction_trial import END, HOUR, database_delta, provider_stats, summarize
+
+
+def fixture():
+    return {
+        "sha": "a" * 40,
+        "model": "fixture@1",
+        "authentication": "test",
+        "book_sha256": "1" * 64,
+        "page_count": 360,
+        "concurrency": 8,
+        "exhausted": False,
+        "covered_seconds": END,
+        "interruptions": [],
+        "violations": [],
+        "submitted": [
+            dict(page=i, item=f"p{i}", source_digest="1" * 64)
+            for i in range(1, 361)
+        ],
+        "completions": [
+            dict(
+                seconds=i if i < 10 else 2 * HOUR + i - 10,
+                page=i + 1,
+                item=f"p{i + 1}",
+                task=f"t{i}",
+            )
+            for i in range(17)
+        ],
+        "usage": [],
+        "database": [],
+    }
+
+
+class OcrTrial(unittest.TestCase):
+    def test_inclusive_threshold_and_half_open_hours_count_each_receipt_once(self):
+        trial = fixture()
+        trial["completions"][:0] = [
+            dict(trial["completions"][0], seconds=2 * HOUR + 20),
+            dict(seconds=HOUR, page=100, item="p100", task="t100"),
+            dict(seconds=END, page=101, item="p101", task="t101"),
+        ]
+        report = summarize(trial)
+        self.assertEqual(report["status"], "pass")
+        self.assertEqual([row["completed"] for row in report["hours"]], [10, 1, 7])
+        self.assertIsNone(report["hours"][0]["database"])
+        trial["completions"].pop()
+        self.assertEqual(summarize(trial)["status"], "fail")
+
+    def test_an_interrupted_or_exhausted_trial_cannot_pass(self):
+        for change in [
+            {"interruptions": ["provider unavailable"]},
+            {"exhausted": True},
+            {"concurrency": 4},
+            {"covered_seconds": END - 1},
+            {"completions": []},
+            {"page_count": 17, "submitted": fixture()["submitted"][:17]},
+        ]:
+            with self.subTest(change=change):
+                self.assertEqual(
+                    summarize(fixture() | change)["status"], "inconclusive"
+                )
+
+    def test_partial_or_unverifiable_enrollment_cannot_pass(self):
+        trial = fixture()
+        rows = trial.pop("submitted")
+        for change in [
+            {},
+            {"submitted": rows[:17]},
+            {"submitted": rows[:-1] + [dict(rows[-1], source_digest=None)]},
+            {"submitted": rows[:-1] + [dict(rows[-1], page=None)]},
+        ]:
+            self.assertEqual(summarize(trial | change)["status"], "inconclusive")
+
+    def test_duplicate_or_incorrect_requests_are_safety_violations(self):
+        for change in [
+            {"item": "p2"},
+            {"page": 2},
+            {"page": 361},
+            {"source_digest": "2" * 64},
+            {"item": "not-the-completed-item"},
+        ]:
+            with self.subTest(change=change):
+                trial = fixture()
+                trial["submitted"][0].update(change)
+                self.assertEqual(summarize(trial)["status"], "fail")
+        trial = fixture()
+        trial["submitted"].append(trial["submitted"][0])
+        self.assertEqual(summarize(trial)["status"], "fail")
+
+    def test_settlement_identity_distinguishes_a_reread_from_a_second_commit(self):
+        trial = fixture()
+        first = trial["completions"][0]
+        first["receipt"] = "team:17"
+        trial["completions"].append(dict(first, seconds=2 * HOUR))
+        report = summarize(trial)
+        self.assertEqual(report["status"], "pass")
+        self.assertEqual(report["hours"][2]["completed"], 7)
+
+        trial["completions"][-1]["receipt"] = "team:19"
+        self.assertEqual(summarize(trial)["status"], "fail")
+        trial["completions"].pop()
+        trial["completions"][1]["receipt"] = "team:17"
+        self.assertEqual(summarize(trial)["status"], "fail")
+
+    def test_a_correctness_violation_always_fails_even_if_never_completed(self):
+        trial = fixture() | {"covered_seconds": HOUR}
+        trial["completions"].append(
+            dict(seconds=20, page=1, item="again", task="other")
+        )
+        self.assertEqual(summarize(trial)["status"], "fail")
+        trial.update(completions=[], violations=["duplicate publication"])
+        self.assertEqual(summarize(trial)["status"], "fail")
+
+    def test_cache_hit_rates_use_interval_deltas_and_measured_input_only(self):
+        start = dict(
+            database="trial",
+            postmaster_start=1,
+            stats_reset=None,
+            blks_hit=200,
+            blks_read=200,
+            deadlocks=3,
+        )
+        end = dict(start, blks_hit=290, blks_read=210, deadlocks=4)
+        delta = database_delta(start, end)
+        self.assertEqual(delta["buffer_hit_ratio"], 0.9)
+        self.assertEqual(delta["deadlocks"], 1)
+        for key in ("postmaster_start", "database", "stats_reset", "blks_read"):
+            with self.subTest(key=key):
+                self.assertIsNone(database_delta(start, end | {key: 2}))
+        self.assertIsNone(database_delta(start, start)["buffer_hit_ratio"])
+        measured = dict(outcome="completed", input_tokens=10, cache_read_tokens=10)
+        usage = provider_stats(
+            [
+                measured,
+                dict(measured, input_tokens=90, cache_read_tokens=0),
+                dict(measured, input_tokens=100, cache_read_tokens=None),
+                dict(measured, cache_read_tokens=11),
+                dict(measured, outcome="unknown"),
+            ]
+        )
+        self.assertEqual(usage["input_cache_ratio"], 0.1)
+        self.assertEqual((usage["measured"], usage["invalid"]), (2, 1))
+        self.assertIsNone(
+            provider_stats([{"outcome": "rejected"}])["input_cache_ratio"]
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

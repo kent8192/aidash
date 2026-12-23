@@ -35,8 +35,10 @@ pub trait ThreadScope: DeletionAuthority {
 	async fn stop_schedules(&mut self, _thread: Uuid) -> Result<()> {
 		Ok(())
 	}
-	/// Stop all work in the deleted Thread, whoever it belongs to (#1008):
-	/// cancel every execution that has not ended and end every open Task.
+	/// Stop all work in the Thread being deleted, whoever it belongs to
+	/// (#1008): cancel every execution that has not ended and end every open
+	/// Task. It runs before [`Self::mark_deleted`], because a Conductor's stop
+	/// is written to its live Card.
 	async fn stop_work(&mut self, thread: Uuid) -> Result<()>;
 	async fn event(&mut self, thread: Uuid, kind: &str, data: Value) -> Result<()>;
 }

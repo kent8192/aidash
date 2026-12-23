@@ -73,10 +73,14 @@ async fn builtin_only_banks_do_not_prevent_initializing_a_recovery_ledger(
 	.await
 	.unwrap();
 	let directory = tempfile::tempdir().unwrap();
-	aidash_server::semantic::services::memory_recovery::initialize(
-		&without_ledger,
-		directory.path().to_owned(),
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::semantic::services::memory_recovery::initialize(
+			outside,
+			&without_ledger,
+			directory.path().to_owned(),
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 }
@@ -601,43 +605,51 @@ async fn purge_pages_reader_and_publication_journals_beyond_graph_capacity(
 		last_publication = Uuid::now_v7();
 		last_run = Uuid::now_v7();
 		let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_fresh_row(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			aidash_server::database::lock_order::LockKey::Uuid(last_run),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"task_id",
+							"thread_id",
+							"home_node",
+							"node",
+							"agent_id",
+							"agent_version",
+							"tenant",
+						]
+						.map(Alias::new),
+					)
+					.from_subquery(
+						Query::select()
+							.expr(Expr::value(last_run))
+							.expr(Expr::value(task.id))
+							.expr(Expr::value(thread))
+							.expr(Expr::value(
+								aidash_domain::nodes::NodeAddress::derived(
+									store.deployment.as_str(),
+									"acme",
+								)
+								.to_string(),
+							))
+							.expr(Expr::value(
+								aidash_domain::nodes::NodeName::derived("acme").to_string(),
+							))
+							.expr(Expr::value("a"))
+							.expr(Expr::value("1.0.0"))
+							.expr(Expr::value("acme"))
+							.to_owned(),
+					);
+			},
+		)
+		.await
+		.unwrap();
 		for query in [
-			Query::insert()
-				.into_table(Alias::new("task_executions"))
-				.columns(
-					[
-						"id",
-						"task_id",
-						"thread_id",
-						"home_node",
-						"node",
-						"agent_id",
-						"agent_version",
-						"tenant",
-					]
-					.map(Alias::new),
-				)
-				.from_subquery(
-					Query::select()
-						.expr(Expr::value(last_run))
-						.expr(Expr::value(task.id))
-						.expr(Expr::value(thread))
-						.expr(Expr::value(
-							aidash_domain::nodes::NodeAddress::derived(
-								store.deployment.as_str(),
-								"acme",
-							)
-							.to_string(),
-						))
-						.expr(Expr::value(
-							aidash_domain::nodes::NodeName::derived("acme").to_string(),
-						))
-						.expr(Expr::value("a"))
-						.expr(Expr::value("1.0.0"))
-						.expr(Expr::value("acme"))
-						.to_owned(),
-				)
-				.to_string(PostgresQueryBuilder),
 			Query::insert()
 				.into_table(Alias::new("memory_run_reads"))
 				.columns(["run_id", "unit_id", "revision", "tenant"].map(Alias::new))

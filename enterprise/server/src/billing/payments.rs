@@ -71,14 +71,31 @@ impl Subscription {
 
 #[async_trait]
 pub trait PaymentState: Send + Sync {
+	/// A lasting name of this processor. A Tier change that went out carries it,
+	/// because no other processor knows what became of that change.
+	fn name(&self) -> &'static str;
+
 	/// The Subscription of `account`, from state Aidash already holds.
 	async fn subscription(&self, account: Uuid) -> Result<Option<Subscription>>;
 
-	/// Moves the Subscription to `tier`. The caller has already checked the
-	/// limits while holding the covered Tenants' capacity locks. Success must
-	/// publish the new locally readable Subscription before returning, so a
-	/// waiting Node creation observes its new limit.
+	/// Moves the Subscription to `tier`. The caller has recorded the change as
+	/// pending under the covered Tenants' capacity locks and checked the limits
+	/// after that; it holds no transaction. Success must publish the new locally
+	/// readable Subscription before returning, because the caller then ends the
+	/// pending change. A `Conflict` or `Invalid` error says that the processor
+	/// refused and nothing changed; any other error leaves the outcome unknown.
 	async fn change_tier(&self, account: Uuid, tier: &str) -> Result<()>;
+
+	/// Finds out what became of an earlier [`Self::change_tier`] without a known
+	/// outcome. Success says that the processor's current Tier is the locally
+	/// readable one and that the earlier change can no longer take effect. Until
+	/// then the account keeps to the smaller limits, so an adapter that cannot
+	/// tell returns an error.
+	async fn reconcile_tier(&self, _account: Uuid) -> Result<()> {
+		Err(Error::Unavailable(
+			"the payment processor has not settled the Tier change".into(),
+		))
+	}
 }
 
 /// Reads the Subscriptions that the processor's reports left in
@@ -89,6 +106,10 @@ pub struct Mirror {
 
 #[async_trait]
 impl PaymentState for Mirror {
+	fn name(&self) -> &'static str {
+		"mirror"
+	}
+
 	async fn subscription(&self, account: Uuid) -> Result<Option<Subscription>> {
 		super::store::subscription(&self.pool, account).await
 	}
@@ -121,6 +142,10 @@ impl FakePayments {
 
 #[async_trait]
 impl PaymentState for FakePayments {
+	fn name(&self) -> &'static str {
+		"fake"
+	}
+
 	async fn subscription(&self, account: Uuid) -> Result<Option<Subscription>> {
 		Ok(self.subscriptions.lock().unwrap().get(&account).cloned())
 	}

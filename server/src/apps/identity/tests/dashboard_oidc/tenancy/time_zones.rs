@@ -218,3 +218,66 @@ async fn a_personal_tenant_takes_its_owner_first_zone(
 	);
 	d.finish().await;
 }
+
+/// Two sessions record the first zone of one person at the same time, each in
+/// another Tenant they made. Only the write that was first gives its Tenant a
+/// default, and a choice always beats a browser's capture.
+#[rstest::rstest]
+#[tokio::test]
+async fn concurrent_first_zones_give_one_tenant_a_default(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let d = Deployment::new(runtime, open_rules()).await;
+	for captured in [false, true] {
+		let person = d.person(&format!("zone-race-{captured}")).await;
+		let mut callers = Vec::new();
+		for (label, zone) in [("Left", "Asia/Tokyo"), ("Right", "Europe/Paris")] {
+			let (status, created) = d
+				.as_person(
+					&person,
+					"POST",
+					"/api/tenants",
+					None,
+					json!({"label":label}),
+				)
+				.await;
+			assert_eq!(status, 201, "{created}");
+			let tenant = created["name"].as_str().unwrap().to_owned();
+			let context = d.context(&person, &tenant).await;
+			callers.push((tenant, context, zone));
+		}
+		let record = async |at: usize, if_unset: bool| {
+			let (tenant, context, zone) = &callers[at];
+			let (status, zones) = d
+				.as_person(
+					&person,
+					"POST",
+					&mine(tenant),
+					Some(context),
+					json!({"time_zone":zone,"if_unset":if_unset}),
+				)
+				.await;
+			assert_eq!(status, 200, "{zones}");
+		};
+		tokio::join!(record(0, captured), record(1, false));
+		let mut own = Vec::new();
+		let mut defaults = Vec::new();
+		for (tenant, context, zone) in &callers {
+			let (status, zones) = d
+				.as_person(&person, "GET", &mine(tenant), Some(context), Value::Null)
+				.await;
+			assert_eq!(status, 200, "{zones}");
+			own.push(zones["own"].clone());
+			if zones["tenant_default"] != "UTC" {
+				assert_eq!(zones["tenant_default"], *zone);
+				defaults.push(tenant);
+			}
+		}
+		assert_eq!(defaults.len(), 1, "{own:?}");
+		assert_eq!(own[0], own[1]);
+		if captured {
+			assert_eq!(own[0], "Europe/Paris");
+		}
+	}
+	d.finish().await;
+}

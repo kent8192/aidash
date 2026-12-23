@@ -75,8 +75,7 @@ impl TimeZoneSettings {
 		let result = async {
 			let (tx, _) = access.tenant_transaction();
 			if let (Some(change), Some(zone)) = (&change, &zone) {
-				let first = stored::person(tx, person).await?.is_none();
-				if stored::set_person(tx, person, zone, change.if_unset).await? && first {
+				if stored::set_person(tx, person, zone, change.if_unset).await? {
 					stored::adopt_creator_zone(tx, &tenant, person, zone).await?;
 				}
 			}

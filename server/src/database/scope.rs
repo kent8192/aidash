@@ -181,9 +181,26 @@ pub async fn begin_fixture_deployment(
 	Ok(transaction)
 }
 
+/// The lock wait of an ordinary transaction: none for a sweep, which leaves a busy
+/// item for its next pass, and the session's unlimited wait otherwise.
+pub(super) fn lock_timeout() -> String {
+	// 1 ms is the shortest positive PostgreSQL lock timeout. Zero disables it.
+	let limit = if super::sweep::active() { "1ms" } else { "0" };
+	limit.to_owned()
+}
+
 /// Write `scope` into the transaction's settings. Call it once, before any
 /// other statement of the transaction.
-pub(crate) async fn enter(tx: &mut dyn TransactionExecutor, scope: &TenancyScope) -> Result<()> {
+///
+/// `application_name` labels the transaction in `pg_stat_activity` outside a
+/// Deployment Scope, after the connection's own name and a `|`. A Deployment
+/// Scope keeps `deployment:<reason>`, which the tenancy policy functions
+/// compare against.
+pub(crate) async fn enter(
+	tx: &mut dyn TransactionExecutor,
+	scope: &TenancyScope,
+	application_name: Option<&str>,
+) -> Result<()> {
 	let tenant = scope
 		.tenant_name()
 		.map(|name| name.as_str().to_owned())
@@ -196,6 +213,36 @@ pub(crate) async fn enter(tx: &mut dyn TransactionExecutor, scope: &TenancyScope
 		select.expr(set_config(
 			"application_name",
 			format!("deployment:{}", reason.label()),
+		));
+	} else if let Some(name) = application_name {
+		// The connection's own name (a worker's `worker`, a test's schema)
+		// stays in front, so whatever tells backends apart by it still can.
+		select.expr(SimpleExpr::FunctionCall(
+			"set_config".into_iden(),
+			vec![
+				Expr::value("application_name".to_owned()).into(),
+				Expr::cust_with_values(
+					"left(concat_ws('|', nullif(split_part(current_setting('application_name'), '|', 1), ''), ?), 63)",
+					[name.to_owned()],
+				)
+				.into(),
+				Expr::value(true).into(),
+			],
+		));
+	} else if let Some(name) = super::labels::transaction_name() {
+		select.expr(name);
+	}
+	if super::sweep::active() {
+		select.expr(set_config("lock_timeout", lock_timeout()));
+	} else if let Some(deadline) = super::leased_settlement::active() {
+		// A lock wait must end inside the settlement's budget, on the server too:
+		// a client that gives up does not stop a backend that waits for a lock.
+		let limit = deadline
+			.remaining_lock_timeout()
+			.unwrap_or(std::time::Duration::from_millis(1));
+		select.expr(set_config(
+			"lock_timeout",
+			format!("{}ms", limit.as_millis()),
 		));
 	}
 	if scope.read_only() {

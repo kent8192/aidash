@@ -20,7 +20,7 @@ use aidash_domain::{
 };
 use async_trait::async_trait;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -57,32 +57,42 @@ async fn target(f: &Federation, tenant: &str, run: Uuid) -> Result<TenancyScope>
 	}
 }
 
-fn facts_query(run: Uuid, lock: bool) -> String {
-	let mut query = Query::select();
-	query
+async fn read_row(
+	tx: &mut Transaction,
+	run: Uuid,
+	lock: bool,
+) -> Result<Option<(String, String, i64, String)>> {
+	let query = Query::select()
 		.columns(["phase", "control", "control_revision", "control_source"].map(Alias::new))
 		.from(Alias::new("task_executions"))
-		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run)));
+		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run)))
+		.to_owned();
 	if lock {
 		// `NoKeyUpdate`, like `Run::hold_worker_lease`: a worker's retained
 		// authority transaction holds a key-share lock through its foreign keys,
 		// and `FOR UPDATE` would wait behind it. The stop never changes the key.
-		query.lock(LockType::NoKeyUpdate);
+		return crate::database::lock_order::queries::query_optional_columns(
+			&mut **tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(run)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			None,
+			query,
+			&["phase", "control", "control_revision", "control_source"],
+		)
+		.await;
 	}
-	query.to_string(PostgresQueryBuilder)
-}
-
-type Row = (String, String, i64, String);
-
-async fn read_row(tx: &mut Transaction, run: Uuid, lock: bool) -> Result<Option<Row>> {
-	crate::database::native::query_as::<Row>(&facts_query(run, lock))
-		.columns(&["phase", "control", "control_revision", "control_source"])
-		.fetch_optional(&mut **tx)
-		.await
+	crate::database::native::query_as::<(String, String, i64, String)>(
+		&query.to_string(PostgresQueryBuilder),
+	)
+	.columns(&["phase", "control", "control_revision", "control_source"])
+	.fetch_optional(&mut **tx)
+	.await
 }
 
 /// The Run's allowlisted metadata; a deleted Tenant is refused.
 pub(crate) async fn facts(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	id: Uuid,
 	tenant: Option<String>,
@@ -91,23 +101,22 @@ pub(crate) async fn facts(
 		Error::Invalid("a Deployment Administrator names the Tenant with ?tenant=".into())
 	})?;
 	let scope = target(f, &tenant, id).await?;
-	let mut tx = f.store.pool.begin(&scope).await?;
-	let result = async {
-		deployment_administrator::tenant(&mut *tx, &tenant).await?;
-		let (phase, control, control_revision, control_source) = read_row(&mut tx, id, false)
-			.await?
-			.ok_or_else(|| Error::NotFound("run".into()))?;
-		Ok(RunControlFacts {
-			id,
-			phase: phase.try_into()?,
-			control: control.try_into()?,
-			control_revision,
-			control_source: control_source.try_into()?,
+	f.store
+		.pool
+		.scoped_with(outside, &scope, async |tx| {
+			deployment_administrator::tenant(&mut **tx, &tenant).await?;
+			let (phase, control, control_revision, control_source) = read_row(tx, id, false)
+				.await?
+				.ok_or_else(|| Error::NotFound("run".into()))?;
+			Ok(RunControlFacts {
+				id,
+				phase: phase.try_into()?,
+				control: control.try_into()?,
+				control_revision,
+				control_source: control_source.try_into()?,
+			})
 		})
-	}
-	.await;
-	tx.rollback().await?;
-	result
+		.await
 }
 
 struct Stop<'a> {
@@ -178,12 +187,15 @@ impl Ledger for Stop<'_> {
 /// Pauses or cancels the Run. The control change, audit entry and receipt
 /// commit together, and workers are told only after the commit.
 pub(crate) async fn stop(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
+	browser: Option<&crate::dashboard_auth::BrowserOrigin>,
 	actor: Actor,
 	id: Uuid,
 	input: SafetyStopInput,
 	operation: Uuid,
 ) -> Result<Receipt> {
+	let browser = crate::dashboard_auth::required_origin(browser)?;
 	let command = Command::new(
 		&input.tenant,
 		id,
@@ -193,24 +205,21 @@ pub(crate) async fn stop(
 		&input.reason,
 	)?;
 	let scope = target(f, &command.tenant, id).await?;
-	let mut tx = f.store.pool.begin(&scope).await?;
-	let done = {
-		let mut ledger = Stop {
-			store: &f.store,
-			tx: &mut tx,
-			tenant: &command.tenant,
-		};
-		execute(&mut ledger, actor, &command).await
-	};
-	let done = match done {
-		Ok(done) => done,
-		Err(error) => {
-			// Nothing written so far may survive a refused or failed command.
-			tx.rollback().await?;
-			return Err(error.into());
-		}
-	};
-	tx.commit().await?;
+	let done = f
+		.store
+		.pool
+		.scoped_with(outside, &scope, async |tx| {
+			browser.require_deployment_administrator(tx, true).await?;
+			let mut ledger = Stop {
+				store: &f.store,
+				tx,
+				tenant: &command.tenant,
+			};
+			execute(&mut ledger, actor, &command)
+				.await
+				.map_err(Into::into)
+		})
+		.await?;
 	if let Some(action) = done.changed {
 		f.store.run_control_committed(id, action.control());
 		f.notify.notify_waiters();

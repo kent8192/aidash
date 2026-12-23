@@ -15,3 +15,11 @@ Decided on 2026-10-09 (#119). Every call of a Tool Batch runs under the Run's si
 - Each concurrent call holds one data connection for its inner transaction. Step Admission counts them for each step before it starts (ADR 0153), and startup rejects a ceiling at which one step does not fit the pool.
 - Batched calls must not need the outer scope exclusively while they execute. Only operations whose execution uses an inner transaction can declare Concurrency safety. `memory_recall` borrows the outer scope mutably, so it stays Sequential until that changes.
 - Since 2026-11-07, a revocation that cannot finish within a limit is refused instead of waiting on, and new work waits behind one that is waiting ([ADR 0121](0121-an-authority-change-raises-a-flag-and-new-work-checks-it-at-its-entrance.md)). Nothing admitted under the old rules runs on after a change has returned.
+
+## Amendment on 2026-12-16 for withdrawal
+
+The [Authority Change amendment](0121-an-authority-change-raises-a-flag-and-new-work-checks-it-at-its-entrance.md) defines the narrow exception
+for private calculations and the conditions for replacing a long lease.
+They qualify the original lifetime guarantee above. Keep the shared
+lease wherever withdrawal cannot be enforced and confirmed. Admission,
+connection accounting and ordered adoption still cover the entire batch.

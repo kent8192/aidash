@@ -41,7 +41,8 @@ pub(crate) async fn tenant(
 }
 
 /// Records a person's zone. With `if_unset`, an existing zone stays and
-/// nothing changes. Returns whether the zone was written.
+/// nothing changes. Returns whether this write recorded their first zone: the
+/// row lock of the update decides it, so of two sessions only one can (#1867).
 pub(crate) async fn set_person(
 	tx: &mut dyn TransactionExecutor,
 	identity: Uuid,
@@ -53,15 +54,22 @@ pub(crate) async fn set_person(
 		.table(Alias::new(DashboardIdentity::table_name()))
 		.value_expr(Alias::new("time_zone"), Expr::value(zone.as_str()))
 		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(identity)));
-	if if_unset {
-		update.and_where(Expr::col(Alias::new("time_zone")).is_null());
-	}
-	let (sql, values) = update.build(PostgresQueryBuilder);
-	Ok(tx
+	let mut first = update.clone();
+	first.and_where(Expr::col(Alias::new("time_zone")).is_null());
+	let (sql, values) = first.build(PostgresQueryBuilder);
+	if tx
 		.execute(&sql, convert_values(values))
 		.await?
 		.rows_affected
-		== 1)
+		== 1
+	{
+		return Ok(true);
+	}
+	if !if_unset {
+		let (sql, values) = update.build(PostgresQueryBuilder);
+		tx.execute(&sql, convert_values(values)).await?;
+	}
+	Ok(false)
 }
 
 /// Gives a Tenant the zone of its creator when nobody has set its default:

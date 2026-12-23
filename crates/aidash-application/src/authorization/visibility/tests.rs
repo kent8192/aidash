@@ -22,9 +22,8 @@ fn run() -> RunMetadata {
 		ledger_worker_ready: false,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: None,
-		lease_until: None,
 		updated_at: chrono::Utc::now(),
 	}
 }
@@ -158,6 +157,14 @@ impl LocalRunVisibilityScope for Scope {
 	}
 	async fn task_visible(&mut self, _: &Task) -> Result<bool> {
 		self.touch("task_visible")?;
+		if self.silent_task {
+			self.silence = Some("aidash://other/silent".into());
+			return Ok(false);
+		}
+		Ok(self.task_visible)
+	}
+	async fn person_visible_task(&mut self, _: &Task) -> Result<bool> {
+		self.touch("person_visible_task")?;
 		if self.silent_task {
 			self.silence = Some("aidash://other/silent".into());
 			return Ok(false);
