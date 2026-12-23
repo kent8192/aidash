@@ -1019,13 +1019,9 @@ fn every_runner_answer_is_found_by_its_own_code() {
 	"The call ran, but its result could not be recorded or shown. The reason is quoted."
 )]
 #[case(
-	PodEnd::PublicationBlocked,
-	FaultKind::Conflict,
-	"storage_quota_blocked",
-	EndStatus::Uncertain,
-	MAY,
-	"STORAGE_QUOTA: Storage quota prevents saving this result. Restore capacity to reconcile the same operation; prior files remain intact.",
-	"A storage quota prevents saving the result of this operation. The same operation is reconciled again once there is space, and earlier files are intact."
+	PodEnd::PythonSessionError { words: words() },
+	FaultKind::Invalid, "python_session_error", EndStatus::Failed, UNKNOWN, "words",
+	"The Python session did not complete the cell. Its words are quoted."
 )]
 fn an_end_keeps_its_code_words_and_status(
 	#[case] end: PodEnd,
@@ -1079,7 +1075,8 @@ fn a_raised_fault_is_a_typed_refusal_that_survives_storage() {
 	assert_eq!(read.pod_fault(), Some(&fault));
 }
 
-/// Every code that the server and the application store in an operation's `error`.
+/// The codes an operation of this family stores in its `error`. A Runner error code with no
+/// statement of its own is read under the general code, with its words quoted.
 #[rstest]
 #[case("COMMAND_TIMED_OUT", "command_timed_out")]
 #[case("EXECUTION_UNVERIFIED", "execution_unverified")]
@@ -1088,7 +1085,8 @@ fn a_raised_fault_is_a_typed_refusal_that_survives_storage() {
 #[case("POD_INTERRUPTED", "pod_interrupted")]
 #[case("CANCELLED", "command_cancelled")]
 #[case("AUTHORITY_WITHDRAWN", "authority_withdrawn")]
-#[case("STORAGE_QUOTA", "storage_quota_blocked")]
+#[case("PYTHON_SESSION_ERROR", "python_session_error")]
+#[case("PYTHON_RESULT_INVALID", "python_result_invalid")]
 #[case("RUN_NOT_ACTIVE", "run_not_active")]
 #[case("CAPABILITIES_DISABLED", "capabilities_disabled")]
 #[case("TASK_CAPACITY_EXHAUSTED", "task_capacity_exhausted")]
@@ -1103,6 +1101,8 @@ fn a_raised_fault_is_a_typed_refusal_that_survives_storage() {
 #[case("INVALID_INPUT", "invalid_input")]
 #[case("POD_PROCESS_LIMIT", "pod_process_limit")]
 #[case("PYTHON_UNAVAILABLE", "python_unavailable")]
+#[case("STARTUP_FAILED", "pod_reported_error")]
+#[case("COMMAND_FAILED", "pod_reported_error")]
 #[case("SOMETHING_NEW", "pod_reported_error")]
 fn a_stored_code_reads_as_its_cause(#[case] stored: &str, #[case] code: &str) {
 	let cause = PodCause::of_code(stored, "words", None);
@@ -1134,10 +1134,6 @@ fn a_receipt_without_an_error_is_done(#[case] receipt: Value, #[case] replay_saf
 )]
 #[case::outcome_unknown(
 	json!({"status": "uncertain"}), true, AgentStatus::Uncertain, "execution_unverified"
-)]
-#[case::blocked_publication(
-	json!({"status": "running", "error": {"code": "STORAGE_QUOTA", "message": "full"}}),
-	true, AgentStatus::Uncertain, "storage_quota_blocked"
 )]
 #[case::unsaid_and_replay_safe(
 	json!({"status": "running", "error": {"code": "PYTHON_UNAVAILABLE", "message": "none"}}),

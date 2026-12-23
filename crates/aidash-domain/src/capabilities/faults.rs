@@ -1234,9 +1234,10 @@ pub enum PodEnd {
 	ResultWithheld {
 		words: String,
 	},
-	/// A storage quota keeps the operation's result from being saved. The operation is
-	/// still open and is reconciled again.
-	PublicationBlocked,
+	/// The Python session answered a cell with an error of its own, not the cell's.
+	PythonSessionError {
+		words: String,
+	},
 }
 
 /// What became of a call that may have changed something.
@@ -1390,15 +1391,14 @@ impl PodEnd {
 				Unknown,
 			)
 			.quoting(QuoteAuthor::Node, words),
-			Self::PublicationBlocked => Row::new(
-				Conflict,
-				"STORAGE_QUOTA: Storage quota prevents saving this result. Restore capacity to reconcile the same operation; prior files remain intact.",
-				agent_code!("storage_quota_blocked"),
-				statement!(
-					"A storage quota prevents saving the result of this operation. The same operation is reconciled again once there is space, and earlier files are intact."
-				),
-				MaySucceed,
-			),
+			Self::PythonSessionError { words } => Row::new(
+				Invalid,
+				words.clone(),
+				agent_code!("python_session_error"),
+				statement!("The Python session did not complete the cell. Its words are quoted."),
+				Unknown,
+			)
+			.quoting(QuoteAuthor::Service, words),
 		}
 	}
 
@@ -1407,6 +1407,7 @@ impl PodEnd {
 			Self::CommandTimedOut { .. }
 			| Self::PythonRaised
 			| Self::PythonSessionEnded
+			| Self::PythonSessionError { .. }
 			| Self::CommandCancelled
 			| Self::BrowserError { .. }
 			| Self::BrowserReportedError
@@ -1419,8 +1420,7 @@ impl PodEnd {
 			| Self::PodInterrupted
 			| Self::AuthorityWithdrawn
 			| Self::PatchHelperFailed { .. }
-			| Self::ResultWithheld { .. }
-			| Self::PublicationBlocked => EndStatus::Uncertain,
+			| Self::ResultWithheld { .. } => EndStatus::Uncertain,
 		}
 	}
 
@@ -1485,7 +1485,7 @@ impl PodCause {
 			"POD_INTERRUPTED" => PodEnd::PodInterrupted,
 			"CANCELLED" => PodEnd::CommandCancelled,
 			AUTHORITY_WITHDRAWN => PodEnd::AuthorityWithdrawn,
-			"STORAGE_QUOTA" => PodEnd::PublicationBlocked,
+			"PYTHON_SESSION_ERROR" => PodEnd::PythonSessionError { words },
 			other => {
 				return Self::Refused(match other {
 					"RUN_NOT_ACTIVE" => PodFault::RunNotActive,
@@ -1650,8 +1650,6 @@ pub fn result_of(name: &str, receipt: Value, replay_safe: bool) -> AgentResult {
 	// replay-safe unknown.
 	let unsaid = if replay_safe { Ran::Yes } else { Ran::Unknown };
 	let ran = match status {
-		// A blocked publication leaves the operation open whatever its state says.
-		_ if matches!(cause, PodCause::Ended(PodEnd::PublicationBlocked)) => Ran::Unknown,
 		Some("uncertain") => Ran::Unknown,
 		Some("refused") if receipt.get(PART_COMMITTED) == Some(&Value::Bool(true)) => Ran::Yes,
 		Some("refused") => Ran::No,
