@@ -11,7 +11,7 @@ use aidash_domain::{
 		ServerName,
 	},
 	registry::bindings::{AgentBindings, BindingSnapshot},
-	tool::providers::reserved_aliases,
+	tool::{outside::OutsideRefusal, providers::reserved_aliases},
 };
 use std::{
 	collections::{BTreeMap, BTreeSet},
@@ -344,11 +344,19 @@ fn cause(error: &Error) -> String {
 			aidash_domain::tenant_secrets::UNAVAILABLE.into()
 		}
 		// The server refused the pasted secret: no connection would change that.
-		Error::Invalid(message)
-			if serde_json::from_str::<serde_json::Value>(message)
-				.is_ok_and(|value| value["error"] == aidash_domain::tenant_secrets::REJECTED) =>
+		Error::ToolRefused(refusal)
+			if OutsideRefusal::named(refusal) == Some(&OutsideRefusal::SecretRejected) =>
 		{
 			aidash_domain::tenant_secrets::REJECTED.into()
+		}
+		// The connection store did not answer.
+		Error::ToolRefused(refusal)
+			if matches!(
+				OutsideRefusal::named(refusal),
+				Some(OutsideRefusal::ConnectionUnavailable { .. })
+			) =>
+		{
+			aidash_domain::oauth_connections::CONNECTION_UNAVAILABLE.into()
 		}
 		Error::Invalid(_) => "invalid_response".into(),
 		Error::Port(source) if source.is::<crate::ports::tools::McpSessionMemoryShort>() => {

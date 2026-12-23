@@ -517,10 +517,11 @@ impl crate::ports::tools::PluginSessions for FakeSessions {
 					Listed::SecretUnavailable(None) => Err(Error::Invalid(
 						aidash_domain::tenant_secrets::UNAVAILABLE.into(),
 					)),
-					Listed::SecretRejected => Err(Error::Invalid(
-						serde_json::json!({"error": aidash_domain::tenant_secrets::REJECTED})
-							.to_string(),
-					)),
+					Listed::SecretRejected => {
+						Err(aidash_domain::tool::outside::OutsideRefusal::SecretRejected
+							.error()
+							.into())
+					}
 					Listed::SecretUnavailable(Some(name)) => {
 						Err(crate::tenant_secrets::personal_required(name))
 					}
