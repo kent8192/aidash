@@ -111,6 +111,11 @@ impl ExecutionPodErrorRecovery for ExecutionPodErrorCode {
 			| PurgeInProgress
 			| SessionInterrupted
 			| RunnerInternalError
+			| OperationNotFound
+			| OperationConflict
+			| InputChanged
+			| RequestTooLarge
+			| RouteNotFound
 			| LayerGone
 			| LayerPresent
 			| UnconfirmedLayerVolume
@@ -588,6 +593,17 @@ mod tests {
 				ExecutionPodErrorCode::WatcherStartFailed,
 			),
 			("command_refused", ExecutionPodErrorCode::CommandRefused),
+			(
+				"operation_not_found",
+				ExecutionPodErrorCode::OperationNotFound,
+			),
+			(
+				"operation_conflict",
+				ExecutionPodErrorCode::OperationConflict,
+			),
+			("input_changed", ExecutionPodErrorCode::InputChanged),
+			("request_too_large", ExecutionPodErrorCode::RequestTooLarge),
+			("route_not_found", ExecutionPodErrorCode::RouteNotFound),
 			("layer_gone", ExecutionPodErrorCode::LayerGone),
 			("layer_present", ExecutionPodErrorCode::LayerPresent),
 			(

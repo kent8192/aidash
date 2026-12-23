@@ -157,3 +157,45 @@ fn output_is_bounded_at_a_utf8_boundary_and_requires_a_frozen_kernel() {
 	assert_eq!(result["stdout"], "partial");
 	assert_eq!(result["error"]["message"], "bad expression");
 }
+
+struct Refuses(ExecutionPodErrorCode);
+
+#[async_trait]
+impl RunnerTransport for Refuses {
+	async fn request(
+		&self,
+		_: &mut crate::OutsideTx,
+		_: &str,
+		_: &str,
+		_: Option<&Value>,
+	) -> Result<Value> {
+		Err(Error::Runner(Box::new(
+			crate::ports::capabilities::execution_pod::RunnerRefusal {
+				code: self.0.clone(),
+				message: "refused".into(),
+				call: None,
+			},
+		)))
+	}
+}
+
+/// Only a missing session counts as stopped. A missing route means another
+/// Runner version, which may still run the kernel.
+#[tokio::test]
+async fn only_a_session_the_runner_does_not_know_counts_as_stopped() {
+	let record = json!({"run":Uuid::from_u128(1),"runner_instance":Uuid::from_u128(2)});
+	let refused = async |code| {
+		let runner = Refuses(code);
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| stop(outside, &runner, Uuid::from_u128(3), &record).await,
+		))
+		.await
+	};
+	let unknown = refused(ExecutionPodErrorCode::OperationNotFound).await;
+	assert!(unknown.unwrap());
+	let error = refused(ExecutionPodErrorCode::RouteNotFound)
+		.await
+		.unwrap_err();
+	assert!(!lost(&error), "{error:?}");
+}

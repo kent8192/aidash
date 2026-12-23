@@ -4,6 +4,7 @@ use crate::{
 	Error, Result,
 	ports::capabilities::{
 		AcceptedOperation, OperationAdmissionScope,
+		execution_pod::ExecutionPodErrorCode as Code,
 		reconciliation::{
 			ExternalAgentPermission, Loaded, OperationReconciliationRepository,
 			OperationReconciliationScope, PermissionVerdict, SignInStart, in_scope,
@@ -425,6 +426,9 @@ struct Observation {
 	effective_profile_mode: Option<AcpProfileMode>,
 	#[serde(default)]
 	credential_generation: Option<u64>,
+	/// The Runner had no record of the job it was asked to cancel.
+	#[serde(default)]
+	unknown: bool,
 }
 
 #[derive(Deserialize)]
@@ -965,6 +969,8 @@ pub(crate) async fn reconcile(
 				};
 				let mut body =
 					crate::ports::capabilities::runner::external_job(id, &expected.input);
+				// Only the Runner that was asked first may run the job (#2197).
+				body["instance"] = json!(expected.runner_instance);
 				let has_gateway = gateway.is_some();
 				let op_name = expected.input["job"]["request"]["operation"]
 					.as_str()
@@ -1027,7 +1033,7 @@ pub(crate) async fn reconcile(
 								.await?;
 							staging_outcome = Some(StagingOutcome::Started);
 						}
-						Err(Error::Conflict(message)) if message == "FILE_CHANGED" => {
+						Err(error) if file_changed(&error) => {
 							runner
 								.request(outside, "POST", &format!("{path}/cancel"), None)
 								.await?;
@@ -1305,6 +1311,14 @@ pub(crate) async fn reconcile(
 							api_key_required(&mut operation);
 							operation.result["runner_acknowledged"] = json!(false);
 						}
+						// The Runner accepted this job before and lost its record, so
+						// nobody can tell what the job did or that it stopped (#2197).
+						State::Cancelled
+							if observation.unknown
+								&& expected.result["dispatch_pending"] != true =>
+						{
+							settled(&mut operation, "uncertain", false);
+						}
 						State::Cancelled => settled(&mut operation, "cancelled", true),
 						State::Failed => settled(&mut operation, "failed", true),
 						State::Uncertain => {
@@ -1472,7 +1486,7 @@ async fn answer_permissions(
 		{
 			Ok(_) => {}
 			// Answered or closed meanwhile: the harness already has its answer.
-			Err(Error::Conflict(_)) => {}
+			Err(error) if error.runner_code() == Some(&Code::OperationConflict) => {}
 			Err(error) => return Err(error),
 		}
 	}
@@ -1553,6 +1567,13 @@ pub(super) fn api_key_gateway_active(
 		&& scope.external_agent_claude_auth_mode() == ClaudeAuthMode::ApiKeyGateway
 }
 
+/// The source differs from the bytes the job was given: found while reading it,
+/// or by the Runner on a repeated chunk.
+fn file_changed(error: &Error) -> bool {
+	matches!(error, Error::Conflict(message) if message == "FILE_CHANGED")
+		|| error.runner_code() == Some(&Code::InputChanged)
+}
+
 pub(super) fn is_secret_unavailable(error: &Error) -> bool {
 	matches!(error, Error::Invalid(message) if message == UNAVAILABLE)
 		|| crate::tenant_secrets::personal_error_value(error).is_some()
@@ -1571,12 +1592,15 @@ fn api_key_required(operation: &mut Snapshot) {
 	});
 }
 
+/// Cancel a job whose authority was withdrawn. `accepted` says that the Runner
+/// took the job before, so an answer without its record proves no stop.
 pub async fn cancel(
 	outside: &mut crate::OutsideTx,
 	transport: &dyn RunnerTransport,
 	id: Uuid,
 	digest: &str,
 	runner_instance: &str,
+	accepted: bool,
 ) -> Result<(Value, Vec<Value>)> {
 	let before = transport
 		.request(outside, "GET", "/v1/health", None)
@@ -1594,15 +1618,17 @@ pub async fn cancel(
 		return Err(Error::Conflict("External Agent runner changed".into()));
 	}
 	let observed = verify_observation(id, reply)?;
+	let lost = accepted && observed.unknown;
 	let status = match observed.state {
+		_ if lost => "uncertain",
 		State::Cancelled => "cancelled",
 		State::Failed => "failed",
 		_ => "uncertain",
 	};
 	Ok((
 		json!({"operation_id":id,"digest":digest,"status":status,
-			"termination_confirmed":observed.state.settled(),
-			"executed":!matches!(observed.state, State::Cancelled | State::Failed),
+			"termination_confirmed":!lost && observed.state.settled(),
+			"executed":lost || !matches!(observed.state, State::Cancelled | State::Failed),
 			"history_truncated":observed.reply.as_ref().is_some_and(|reply| reply.history_truncated)}),
 		observed.reply.map_or_else(Vec::new, |reply| reply.records),
 	))
@@ -1641,7 +1667,7 @@ fn runner_accepts_external_job() {
 		.as_array()
 		.unwrap()
 		.iter()
-		.find(|v| v["path"] == JOBS_PATH)
+		.find(|v| v["scenario"] == "external_agent_job")
 		.unwrap();
 	let observation: Observation = serde_json::from_str(case["wire"].as_str().unwrap()).unwrap();
 	assert!(matches!(observation.state, State::Accepted));

@@ -480,6 +480,40 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn a_volume_without_upper_is_empty_only_before_its_first_start() {
+		let temp = tempfile::tempdir().unwrap();
+		let volume = temp.path().canonicalize().unwrap();
+		fs::write(volume.join(".space-reserve"), "").unwrap();
+		for name in [
+			"lost+found",
+			"operations",
+			"operation-output",
+			"image-root",
+			"scratch",
+		] {
+			fs::create_dir(volume.join(name)).unwrap();
+		}
+		let mut snapshot = Vec::new();
+		archive(&volume, &mut snapshot, true).unwrap();
+		assert!(
+			tar::Archive::new(&snapshot[..])
+				.entries()
+				.unwrap()
+				.next()
+				.is_none()
+		);
+		prune(&volume, json!({})).unwrap();
+		// A live layer, a completion with files or data on the volume needs `upper`.
+		assert!(archive(&volume, io::sink(), false).is_err());
+		assert!(prune(&volume, json!({"shared/file":"digest"})).is_err());
+		let data = volume.join("scratch/data");
+		fs::write(&data, "keep").unwrap();
+		assert!(archive(&volume, io::sink(), true).is_err());
+		assert!(prune(&volume, json!({})).is_err());
+		assert_eq!(fs::read_to_string(data).unwrap(), "keep");
+	}
+
+	#[test]
 	fn pax_mtime_preserves_signed_pre_epoch_fractions() {
 		assert_eq!(format_pax_mtime(-1, 500_000_000), "-0.500000000");
 		assert_eq!(format_pax_mtime(-2, 750_000_000), "-1.250000000");

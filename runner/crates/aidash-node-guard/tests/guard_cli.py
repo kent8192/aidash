@@ -51,7 +51,6 @@ esac
         for name in ('ctr', 'runsc'):
             (root / name).chmod(0o755)
         os.environ.update(AIDASH_GUARD_STATE=str(self.state.parent), CID=self.cid,
-                          AIDASH_GUARD_LEGACY_STATE=str(root / 'old'),
                           AIDASH_KUBELET_PODS=str(root), AIDASH_RUNSC_ROOT=str(root),
                           AIDASH_CTR_BINARY=str(root / 'ctr'), AIDASH_RUNSC_BINARY=str(root / 'runsc'))
 
@@ -165,9 +164,8 @@ esac
             os.environ.pop('TEST_PID')
 
     def test_watch(self):
-        old = self.root / 'old' / self.state.name
-        old.parent.mkdir()
-        old.write_text(json.dumps(dict(self.record, terminated=True, frozen=True)))
+        self.state.parent.mkdir()
+        self.state.write_text(json.dumps(dict(self.record, terminated=True)))
         self.status.write_text('stopped')
         with subprocess.Popen([BINARY, 'watch']) as watcher:
             try:
@@ -176,8 +174,6 @@ esac
                         break
                     time.sleep(.05)
                 self.assertTrue((self.root / 'deleted').exists())
-                self.assertTrue(old.exists())
-                self.assertFalse(json.loads(self.state.read_bytes())['frozen'])
                 self.assertTrue(self.call('status')['termination_confirmed'])
                 subprocess.run([BINARY, 'ready'], check=True)
             finally:

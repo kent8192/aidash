@@ -459,14 +459,14 @@ mod tests {
 		let counter = calls.clone();
 		let server = MockServiceWorker::new();
 		server.handle(
-			rest::post("/v2/pods/ensure")
+			rest::post("/v3/tasks/00000000-0000-0000-0000-000000000004/pods/ensure")
 				.expect(3)
 				.respond_with(move |request| {
 					let body: Value = request.body_json().unwrap();
 					assert!(body.get("egress_credential").is_none());
 					match counter.fetch_add(1, Ordering::SeqCst) {
 						0 => MockResponse::json(
-							json!({"protocol":"aidash-runner/2", "pod":"secret-canary", "claim":"secret-canary"}),
+							json!({"protocol":"aidash-runner/3", "pod":"secret-canary", "claim":"secret-canary"}),
 						),
 						1 => MockResponse::json(
 							json!({"code":"invalid_request", "message":"secret-canary"}),
@@ -483,7 +483,7 @@ mod tests {
 		let secure = aidash_integrations::runner::fixture::Fixture::new(&server.url()).await;
 		let runner = RunnerHttp {
 			directory: None,
-			placement: None,
+			placement: Some(aidash_integrations::runner::fixture::task_pod(*id)),
 			endpoint: secure.endpoint.clone(),
 			tls: secure.tls(),
 		};

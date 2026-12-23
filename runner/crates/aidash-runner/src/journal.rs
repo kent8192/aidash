@@ -1,4 +1,4 @@
-//! The on-disk representation remains readable by the Python rollback image.
+//! Durable JSON records that a restarted Runner reads back.
 use aidash_runner_protocol::canonical::canonical_json;
 use serde_json::Value;
 use std::{
@@ -61,45 +61,34 @@ pub(crate) fn save(path: &Path, value: &Value) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use std::{os::unix::fs::PermissionsExt, process::Command};
+	use serde_json::json;
+	use std::os::unix::fs::PermissionsExt;
 
 	#[test]
-	fn python_recovery_and_rollback() -> io::Result<()> {
-		let dir = tempfile::tempdir()?;
-		let path = dir.path().join("operation.json");
-		let python = |script: &str| -> io::Result<()> {
-			let source = format!(
-				"import sys,json,pathlib\n\
-                 p=pathlib.Path(sys.argv[1])\n\
-                 g=json.load(open('fixtures/wire-parity-golden.json'))['journal']\n\
-                 {script}"
-			);
-			let status = Command::new("python3")
-				.current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
-				.args(["-B", "-c", &source])
-				.arg(&path)
-				.status()?;
-			assert!(status.success());
-			Ok(())
-		};
-		python("p.write_text(g['wire'])")?;
-		let record = read(&path)?;
+	fn restart_recovers_the_committed_record() -> io::Result<()> {
 		let fixture: Value =
 			serde_json::from_str(include_str!("../../../fixtures/wire-parity-golden.json"))?;
-		assert_eq!(record, fixture["journal"]["record"]);
-		let original = fs::read(&path)?;
+		let golden = &fixture["journal"];
+		let wire = golden["wire"].as_str().unwrap();
+		let dir = tempfile::tempdir()?;
+		let path = dir.path().join("state/operation.json");
+		save(&path, &golden["record"])?;
+		// A restarted Runner reads the same record and writes the same bytes.
+		assert_eq!(fs::read_to_string(&path)?, wire);
+		let record = read(&path)?;
+		assert_eq!(record, golden["record"]);
 		save(&path, &record)?;
-		assert_eq!(fs::read(&path)?, original);
+		assert_eq!(fs::read_to_string(&path)?, wire);
 		assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
-		python("assert p.read_text()==g['wire'] and json.loads(p.read_bytes())==g['record']")?;
-		assert!(
-			save(
-				&path,
-				&serde_json::json!({"request":{"proxy_credential":"secret"}})
-			)
-			.is_err()
-		);
-		assert_eq!(fs::read(&path)?, original);
+		// A refused write leaves the committed record and no other file.
+		for refused in [
+			json!({"proxy_credential":"secret"}),
+			json!({"request":{"proxy_credential":"secret"}}),
+		] {
+			assert!(save(&path, &refused).is_err());
+		}
+		assert_eq!(read(&path)?, record);
+		assert_eq!(fs::read_dir(path.parent().unwrap())?.count(), 1);
 		Ok(())
 	}
 }
