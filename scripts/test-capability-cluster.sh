@@ -105,6 +105,7 @@ for _ in range(600):
 else: raise SystemExit('runner admission did not become ready')
 PY
 if [[ "$mode" == --core-capabilities ]]; then
+  python3 scripts/test_app_pods_cluster.py "$state/private" 2>&1 | tee "$evidence/app-pods.log"
   RUST_TEST_THREADS=1 scripts/test-capability-runtime.sh --core-capabilities
   exit
 fi

@@ -53,6 +53,9 @@ pub const MAX_APP_API_TOKEN_BYTES: usize = 512;
 /// Longest lifetime of a signed App API bearer token. A request that started
 /// with one may run on until its command ends.
 pub const MAX_BEARER_TTL: TimeDelta = TimeDelta::seconds(300);
+/// How long a request of an app may outlast its Viewer Token: a Script tool it
+/// waits for has 60 seconds after the Pod is ready.
+const VIEWER_REQUEST_GRACE: TimeDelta = TimeDelta::seconds(120);
 
 /// The command a Script tool credential is issued for.
 #[derive(Debug, Clone, Copy)]
@@ -370,9 +373,9 @@ pub(crate) async fn app_api_active(
 	signing_key: &[u8],
 	credential: &str,
 ) -> Result<()> {
-	// A request that began with a valid token may outlast it, up to the end its
-	// admission set.
-	if viewer_claims(signing_key, credential, i64::MIN)?.is_some() {
+	// A request that began with a valid token may outlast it a little.
+	let since = (Utc::now() - VIEWER_REQUEST_GRACE).timestamp();
+	if viewer_claims(signing_key, credential, since)?.is_some() {
 		return Ok(());
 	}
 	let (row, run) = script_credential(outside, store, credential).await?;
@@ -417,7 +420,8 @@ pub async fn admit_app_api(
 			tool: None,
 			declared_effects: claims.declared_effects,
 			bearer_token: credential.to_owned(),
-			expires_at: now + MAX_BEARER_TTL,
+			expires_at: DateTime::from_timestamp(claims.exp, 0).unwrap_or(now)
+				+ VIEWER_REQUEST_GRACE,
 		});
 	}
 	let (row, run) = script_credential(outside, store, credential).await?;
