@@ -576,6 +576,12 @@ pub(crate) use arguments::validate_arguments;
 pub use arguments::{check_call_arguments, with_selector_rule};
 use arguments::{parse, parse_memory_arguments};
 
+/// An Agent named as `id`, `id@latest` or `id@version`.
+fn agent_reference(value: &str) -> Result<EntityRef> {
+	EntityRef::parse_short(value)
+		.ok_or_else(|| Error::Invalid("agent must be id, id@latest or id@version".into()))
+}
+
 fn child_task_model(run: &Run, input: &Value) -> Result<Option<aidash_domain::TaskModel>> {
 	let effort = input
 		.get("reasoning_effort")
@@ -736,16 +742,7 @@ impl Builtin {
 							.map_err(|_| Error::Invalid("invalid Subnode id".into()))?,
 					))
 				};
-				let parse_agent = || -> Result<EntityRef> {
-					let (id, version) = required(&input, "agent")?
-						.rsplit_once('@')
-						.filter(|(id, version)| !id.is_empty() && !version.is_empty())
-						.ok_or_else(|| Error::Invalid("agent must be id@version".into()))?;
-					Ok(EntityRef {
-						id: id.into(),
-						version: version.into(),
-					})
-				};
+				let parse_agent = || agent_reference(required(&input, "agent")?);
 				let command = match self.name {
 					"subnode_task" => Command::Task {
 						task_model: child_task_model(ctx.run, &input)?,
@@ -786,28 +783,19 @@ impl Builtin {
 				ctx.operations.subnode_command(key, &command).await
 			}
 			"subnode_create" => {
-				let parse = |value: &str| -> Result<EntityRef> {
-					let (id, version) = value
-						.rsplit_once('@')
-						.filter(|(id, version)| !id.is_empty() && !version.is_empty())
-						.ok_or_else(|| Error::Invalid("agent must be id@version".into()))?;
-					Ok(EntityRef {
-						id: id.into(),
-						version: version.into(),
+				let leader = agent_reference(required(&input, "leader")?)?;
+				let members = input["members"]
+					.as_array()
+					.ok_or_else(|| Error::Invalid("members must be an array".into()))?
+					.iter()
+					.map(|value| {
+						agent_reference(
+							value
+								.as_str()
+								.ok_or_else(|| Error::Invalid("member must be a string".into()))?,
+						)
 					})
-				};
-				let leader = parse(required(&input, "leader")?)?;
-				let members =
-					input["members"]
-						.as_array()
-						.ok_or_else(|| Error::Invalid("members must be an array".into()))?
-						.iter()
-						.map(|value| {
-							parse(value.as_str().ok_or_else(|| {
-								Error::Invalid("member must be id@version".into())
-							})?)
-						})
-						.collect::<Result<Vec<_>>>()?;
+					.collect::<Result<Vec<_>>>()?;
 				let allowance = serde_json::from_value(input["allowance"].clone())
 					.map_err(|error| Error::Invalid(error.to_string()))?;
 				let create = crate::subnodes::Create {
