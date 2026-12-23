@@ -118,7 +118,7 @@ pub trait PluginSessions: Send + Sync {
 		auth: Option<&CallSecret>,
 	) -> Result<Vec<ListedTool>>;
 	/// `tools/call` over the Run's session. When the session had to be (re)opened, the
-	/// implementation lists tools first and refuses with `Error::Invalid("CAPABILITY_CHANGED: …")`
+	/// implementation lists tools first and refuses with `OutsideRefusal::CapabilityChanged`
 	/// if the tool's schema digest differs from `schema_digest`. The result mirrors
 	/// [`ToolTransport`]: `{"is_error":true,"content":…}` for an MCP error result, otherwise the
 	/// serialized result.
@@ -193,7 +193,7 @@ pub trait StdioPluginSessions: Send + Sync {
 		config: &StdioServer,
 	) -> Result<Vec<ListedTool>>;
 	/// `tools/call` over the server's session, with [`PluginSessions::call`]'s result shape. A
-	/// session started for this call first refuses with `Error::Invalid("CAPABILITY_CHANGED: …")`
+	/// session started for this call first refuses with `OutsideRefusal::CapabilityChanged`
 	/// when the tool's schema digest moved. A failure before the request reached the server is
 	/// [`Error::ToolNotDelivered`](crate::Error::ToolNotDelivered); a lost answer is
 	/// [`Error::Upstream`](crate::Error::Upstream) and is never sent again.

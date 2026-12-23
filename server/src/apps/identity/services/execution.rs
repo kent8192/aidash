@@ -22,6 +22,7 @@ use crate::{
 	store::Store,
 };
 use aidash_application::capabilities::files::{scratch_access_denied, scratch_policy_changed};
+use aidash_domain::tool::outside::{OutsideRefusal, external_agent::Admission};
 use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -2405,9 +2406,11 @@ impl WorkerAuthority {
 							.as_ref()
 							.is_some_and(|runner| runner.external_agent_jobs)
 						{
-							return Err(Error::Conflict(
-								"External Agent Runner jobs are unavailable".into(),
-							));
+							return Err(OutsideRefusal::ExternalAgent(
+								Admission::RunnerUnavailable,
+							)
+							.error()
+							.into());
 						}
 						let mut plans = Vec::new();
 						if let Ok(delegation) = serde_json::from_value::<
@@ -2507,9 +2510,9 @@ impl WorkerAuthority {
 						.as_ref()
 						.is_some_and(|runner| runner.external_agent_jobs)
 					{
-						return Err(Error::Conflict(
-							"External Agent Runner jobs are unavailable".into(),
-						));
+						return Err(OutsideRefusal::ExternalAgent(Admission::RunnerUnavailable)
+							.error()
+							.into());
 					}
 					let profile = aidash_domain::registry::rules::digest(&json!([
 						"external-agent-profile",

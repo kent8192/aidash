@@ -8,6 +8,7 @@ use crate::ports::capabilities::execution_pod::{
 };
 use aidash_domain::agent_plugin::{Command, Cwd, Executable};
 use aidash_domain::agent_result::{AgentResult, outside_body};
+use aidash_domain::tool::outside::OutsideRefusal;
 use std::collections::VecDeque;
 use tokio::time::Instant;
 
@@ -963,9 +964,7 @@ async fn a_new_session_refuses_a_tool_whose_schema_moved() {
 	.await;
 
 	// Assert
-	assert!(
-		matches!(result, Err(Error::Invalid(message)) if message.starts_with("CAPABILITY_CHANGED"))
-	);
+	assert_refused(&result, &changed("search"));
 	assert!(!pod.methods().contains(&"tools/call".to_owned()));
 }
 
@@ -994,9 +993,7 @@ async fn a_retried_call_of_a_tool_whose_schema_moved_is_refused_again() {
 	let retried = call().await;
 
 	// Assert
-	assert!(
-		matches!(retried, Err(Error::Invalid(message)) if message.starts_with("CAPABILITY_CHANGED"))
-	);
+	assert_refused(&retried, &changed("search"));
 	assert!(!pod.methods().contains(&"tools/call".to_owned()));
 }
 
@@ -1052,9 +1049,7 @@ async fn without_the_tenants_approval_nothing_starts() {
 
 	// Assert
 	assert!(matches!(listed, Err(Error::Invalid(cause)) if cause == NOT_APPROVED));
-	assert!(
-		matches!(called, Err(Error::Invalid(message)) if message.starts_with("MCP_STDIO_NOT_APPROVED"))
-	);
+	assert_refused(&called, &OutsideRefusal::StdioNotApproved);
 	assert!(pod.calls().is_empty());
 }
 
@@ -1572,4 +1567,35 @@ async fn a_lost_live_plugin_area_cannot_replace_the_saved_version() {
 	}
 	assert_eq!(runtime.calls(), ["file_manifest", "file_manifest"]);
 	assert_eq!(*host.saves.lock().unwrap(), 0);
+}
+
+fn changed(tool: &str) -> OutsideRefusal {
+	OutsideRefusal::CapabilityChanged {
+		tool: tool.to_owned(),
+	}
+}
+
+fn assert_refused(result: &Result<Value>, expected: &OutsideRefusal) {
+	assert!(
+		matches!(result, Err(Error::ToolRefused(refusal)) if OutsideRefusal::named(refusal) == Some(expected)),
+		"{result:?}"
+	);
+}
+
+#[rstest::rstest]
+#[case::error_member(json!({"error": {"code": -1, "message": "boom"}}), "boom")]
+#[case::no_message(json!({"error": {"code": -1}}), "MCP error")]
+fn a_server_error_answer_is_a_failed_call_that_quotes_the_server(
+	#[case] message: Value,
+	#[case] words: &str,
+) {
+	// Act
+	let receipt = call_result(message).unwrap();
+
+	// Assert
+	let AgentResult::Failed { error } = AgentResult::from_transport(receipt) else {
+		panic!("expected a failed call");
+	};
+	assert_eq!(error.code().as_str(), "tool_protocol_error");
+	assert_eq!(error.quotes()[0].text(), words);
 }
