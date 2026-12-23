@@ -1096,6 +1096,11 @@ async fn drive_job_control_change_fences_a_plan_without_dependencies(database: D
 	assert_eq!(result["error_code"], "conflict");
 	assert_eq!(f.inspect().await, (0, vec![]));
 	assert_eq!(saved(&database, f.id).await.state, "failed");
+	// The durable job already records this failure, so the Run must not count it again.
+	assert_eq!(result["job_id"], json!(f.id));
+	let receipt: aidash_domain::tool::receipts::PublishReceipt =
+		serde_json::from_value(result).unwrap();
+	assert!(receipt.immediate_failure().is_none());
 }
 
 #[rstest::rstest]

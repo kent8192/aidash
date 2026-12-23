@@ -424,7 +424,12 @@ pub(super) async fn publish(
 		}
 		return Ok(value);
 	}
-	Ok(json!({"status":"pending","job_id":operation,"estimated_seconds":estimated_seconds}))
+	Ok(serde_json::to_value(
+		aidash_domain::tool::receipts::PublishJobReceipt::Pending {
+			job_id: operation,
+			estimated_seconds,
+		},
+	)?)
 }
 
 async fn estimate_transfer(
@@ -1635,7 +1640,11 @@ fn failed_publication(id: Uuid, error: &Error) -> Value {
 		Error::Invalid(_) => "invalid",
 		_ => "drive_publish_failed",
 	};
-	json!({"status":"failed", "job_id":id, "error":error.to_string(), "error_code":code})
+	json!(aidash_domain::tool::receipts::PublishJobReceipt::Failed {
+		job_id: id,
+		error: error.to_string(),
+		error_code: code.into()
+	})
 }
 
 pub(crate) async fn publication_attempts(

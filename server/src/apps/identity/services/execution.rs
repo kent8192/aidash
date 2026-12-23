@@ -88,9 +88,15 @@ fn blocked(key: &str, error: Error) -> Result<Value> {
 				Error::NotFound(_) => 404,
 				_ => 403,
 			};
-			Ok(
-				json!({"operation_id":key,"status":"blocked","error":crate::capabilities::errors::CapabilityError::message(status,&error.to_string())}),
-			)
+			Ok(serde_json::to_value(
+				aidash_domain::tool::receipts::RefusalReceipt::Blocked {
+					operation_id: key.into(),
+					error: aidash_domain::capabilities::errors::CapabilityError::message(
+						status,
+						&error.to_string(),
+					),
+				},
+			)?)
 		}
 		error => Err(error),
 	}
