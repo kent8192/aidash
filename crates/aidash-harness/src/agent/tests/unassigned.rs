@@ -2,7 +2,7 @@
 //! (#772): the model is told once, then those its Run created are abandoned as
 //! the parent completes, and a person is asked about the rest.
 use super::*;
-use aidash_domain::unassigned::{self, UnassignedTask};
+use aidash_domain::unassigned::UnassignedTask;
 
 fn task(n: u128, abandonable: bool, handed_over: bool) -> UnassignedTask {
 	UnassignedTask {
@@ -83,10 +83,9 @@ async fn a_final_answer_beside_an_unassigned_task_is_held_and_the_model_is_told(
 	assert!(fixture.backend.0.published.lock().unwrap().is_empty());
 	assert!(matches!(
 		saved.context.events().last(),
-		Some(ContextEvent::UnassignedTasksTold { tasks, instruction })
+		Some(ContextEvent::UnassignedTasksTold { tasks })
 			if tasks.len() == 1
 				&& tasks[0].id == Uuid::from_u128(1)
-				&& instruction == unassigned::TOLD_INSTRUCTION
 	));
 }
 

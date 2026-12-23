@@ -14,7 +14,7 @@ use aidash_application::{
 use aidash_domain::capabilities::operations::projection::OperationHeader;
 use aidash_domain::run_state::{TaskWaitCause, TaskWaitEntry};
 use aidash_domain::{
-	agent_result::{AgentResult, Explain, Recorded},
+	agent_result::{AgentResult, Explain, GoalNotice, Recorded},
 	approval_rules::ApprovalMode,
 	context::{self, Context, ContextEvent, ContextUsage},
 	duties::scripts::TaskScript,
@@ -1129,7 +1129,6 @@ impl<'a> Executor<'a> {
 						title: task.title.clone(),
 					})
 					.collect(),
-				instruction: unassigned::TOLD_INSTRUCTION.into(),
 			});
 			run.context = context;
 			run.step += 1;
@@ -4309,10 +4308,10 @@ impl<'a> Executor<'a> {
 						let answer = match aidash_domain::deliverable::Answer::parse(&result.text) {
 							Ok(answer) => answer,
 							Err(error) => {
-								let instruction = format!(
-									"The final answer was not published: {error}. Answer again with a valid attachment list."
-								);
-								// StepState and Evidence wrap the instruction for the
+								let notice = GoalNotice::AnswerInvalid {
+									error: error.to_string(),
+								};
+								// StepState and Evidence wrap the notice for the
 								// next request; only the last answer or Goal feedback
 								// says whether the model was already told this.
 								let repeated = run
@@ -4329,14 +4328,14 @@ impl<'a> Executor<'a> {
 									.is_some_and(|event| {
 										matches!(
 											event,
-											ContextEvent::GoalFeedback { instruction: last } if *last == instruction
+											ContextEvent::GoalFeedback { notice: last } if *last == notice
 										)
 									});
 								if repeated {
 									return Err(error.into());
 								}
 								record_model_turn(run, &result.text, &[])?;
-								run.context.push(ContextEvent::GoalFeedback { instruction });
+								run.context.push(ContextEvent::GoalFeedback { notice });
 								run.step += 1;
 								run.state = RunState::Thinking(ThinkingState::default());
 								store.save_run(run, token, RunEventKind::AnswerInvalid).await?;
@@ -4352,8 +4351,11 @@ impl<'a> Executor<'a> {
 						if holding && run.recovery.held_work_notices < 2 {
 							record_model_turn(run, &result.text, &[])?;
 							run.recovery.held_work_notices += 1;
+							let tools = self.environment.binding_resolver().tools(run).await?;
 							run.context.push(ContextEvent::GoalFeedback {
-								instruction: "You still hold work. Hand it on with `pass`, the Work Queue, or (Exit Point only) `work_return`. If there is nowhere to hand it, or you cannot, end with the reason.".into(),
+								notice: GoalNotice::HoldingWork {
+									tools: offered(run, &tools, &["pass", "work_return"]),
+								},
 							});
 							run.step += 1;
 							run.state = RunState::Thinking(ThinkingState::default());
@@ -4390,11 +4392,12 @@ impl<'a> Executor<'a> {
 							if !activity.not_started.is_empty() && !run.recovery.plan_not_started_told {
 								record_model_turn(run, &result.text, &[])?;
 								run.recovery.plan_not_started_told = true;
+								let tools = self.environment.binding_resolver().tools(run).await?;
 								run.context.push(ContextEvent::GoalFeedback {
-									instruction: format!(
-										"Tasks not started: {}. Start them or retire them before ending the turn.",
-										activity.not_started.join(", ")
-									),
+									notice: GoalNotice::TasksNotStarted {
+										tasks: activity.not_started.clone(),
+										tools: offered(run, &tools, &["task_plan_apply"]),
+									},
 								});
 								run.step += 1;
 								run.state = RunState::Thinking(ThinkingState::default());
@@ -4423,11 +4426,12 @@ impl<'a> Executor<'a> {
 							let keys = home.pending_playbook_omissions().await?;
 							if !keys.is_empty() {
 								record_model_turn(run, &result.text, &[])?;
+								let tools = self.environment.binding_resolver().tools(run).await?;
 								run.context.push(ContextEvent::GoalFeedback {
-									instruction: format!(
-										"Before finishing, start the pending Playbook Tasks or call task_plan_apply with the current revision, empty operations and a departure_reasons object giving 1 to 500 characters for each omitted Task: {}.",
-										keys.join(", ")
-									),
+									notice: GoalNotice::PlaybookReasonsOwed {
+										keys,
+										tools: offered(run, &tools, &["task_plan_apply"]),
+									},
 								});
 								run.step += 1;
 								run.state = RunState::Thinking(ThinkingState::default());
@@ -6111,6 +6115,15 @@ struct Answer<'a> {
 	calls: &'a [aidash_domain::provider::ToolCall],
 	/// Already in the Model Turn and published: the completion conflicted.
 	delivered: bool,
+}
+
+/// The names under which the Run holds `operations`, for a notice to offer.
+fn offered(run: &Run, tools: &Tools, operations: &[&str]) -> Vec<String> {
+	operations
+		.iter()
+		.filter_map(|operation| boundary::means(run, tools, operation))
+		.map(|means| means.as_str().to_owned())
+		.collect()
 }
 
 /// The Tasks the model has been told about, from the Context.

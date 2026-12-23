@@ -170,12 +170,14 @@ impl Executor<'_> {
 			};
 			progress.last = Some(Box::new(record));
 			record_model_turn(run, answer, &[])?;
-			// The directive keeps the Agent working instead of re-wording a report
+			// The notice keeps the Agent working instead of re-wording a report
 			// of unfinished work (#1496).
-			let instruction = format!(
-				"The Goal is not yet met. {source}: {reason}\nContinue the remaining work with your tools now. Do not answer with a progress or status report until the Goal is met or a blocker outside your control stops you; then name that blocker."
-			);
-			run.context.push(ContextEvent::GoalFeedback { instruction });
+			run.context.push(ContextEvent::GoalFeedback {
+				notice: GoalNotice::NotYetMet {
+					source: source.into(),
+					reason,
+				},
+			});
 			if run.context.goal_judging.consecutive_not_yet < 3 {
 				run.step += 1;
 				run.state = RunState::Thinking(ThinkingState::default());

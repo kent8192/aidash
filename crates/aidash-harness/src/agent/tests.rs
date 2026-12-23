@@ -5,6 +5,7 @@ use aidash_application::ports::{
 	InferenceProgressSink, ModelProvider, execution::ExternalAgentSeatHoldState,
 };
 use aidash_application::recovery::ExecutionFailure;
+use aidash_domain::agent_result::GoalNotice;
 use aidash_domain::capabilities::skills::SkillMetadata;
 use aidash_domain::context::recovery::{Attempt, Outcome, Settlement};
 use aidash_domain::context::sources::{RetrievalKey, RetrievalScope};
@@ -11048,7 +11049,7 @@ async fn not_started_plan_tasks_are_told_once_before_the_goal_judge(mut fixture:
 	assert_eq!(event, "execution.plan_not_started_told");
 	assert!(fixture.run.context.events().any(|event| matches!(
 		event,
-		ContextEvent::GoalFeedback { instruction } if instruction.contains("Tasks not started: T1, T2")
+		ContextEvent::GoalFeedback { notice: GoalNotice::TasksNotStarted { tasks, .. } } if tasks == &["T1", "T2"]
 	)));
 
 	// A second tool-less end with the same state is not told again.

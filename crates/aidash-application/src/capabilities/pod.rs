@@ -15,6 +15,7 @@ use crate::{
 		pod_operations::{PodContext, PodOperation, PodOperationRepository},
 	},
 };
+use aidash_domain::agent_result::{Notify, PodNotice};
 use aidash_domain::{
 	RunMetadata,
 	capabilities::{
@@ -34,7 +35,6 @@ pub mod version;
 pub const SHELL: &str = "shell";
 pub const PYTHON: &str = "code_interpreter";
 /// Leads a cell's output when its interpreter was started afresh.
-const SESSION_RESET_NOTICE: &str = "[The Python session restarted because the Execution Pod was replaced; earlier variables and imports are gone.]\n";
 
 /// Admit a command or Python cell in the Run’s Scratch Space directory.
 /// Timed Background processes use the Deployment’s separate time ceiling.
@@ -287,7 +287,7 @@ pub fn observe(operation: &PodOperation, reply: &CommandResult, now: f64) -> (St
 	if python && reply.session_replaced == Some(true) {
 		// The cell ran in a new interpreter: say so before its output (#745).
 		object.insert("session_reset".into(), json!(true));
-		let mut notice = SESSION_RESET_NOTICE.as_bytes().to_vec();
+		let mut notice = format!("{}\n", PodNotice::SessionReset.notice().render()).into_bytes();
 		notice.extend_from_slice(&output);
 		output = notice;
 	}

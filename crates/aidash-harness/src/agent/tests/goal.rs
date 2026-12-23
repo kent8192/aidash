@@ -56,13 +56,10 @@ async fn goal_must_be_judged_before_a_task_completes() {
 		.iter()
 		.find(|marker| marker["kind"] == "goal_feedback")
 		.expect("the next Agent request must carry the judge's feedback");
-	let instruction = feedback["instruction"].as_str().unwrap();
-	assert!(instruction.contains("The Goal judge: Read the report"));
-	assert!(instruction.contains("Continue the remaining work with your tools now."));
-	assert!(instruction.contains(concat!(
-		"Do not answer with a progress or status report until the Goal is met ",
-		"or a blocker outside your control stops you; then name that blocker."
-	)));
+	let notice = feedback["notice"].as_str().unwrap();
+	assert!(notice.contains("Aidash notice [goal_not_yet_met]"));
+	assert!(notice.contains("The Goal judge") && notice.contains("Read the report"));
+	assert!(notice.contains("A progress report alone does not release it."));
 	assert_eq!(fixture.backend.0.published.lock().unwrap().len(), 1);
 }
 

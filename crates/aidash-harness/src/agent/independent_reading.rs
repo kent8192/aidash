@@ -10,7 +10,6 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 pub(super) const ISOLATION_TURN_INSTRUCTION: &str = "Independent first reading is active: inspect only the assigned page image(s) with file_read(representation=\"page_image\") and submit your reading privately with work_return including independent_reading: {source, page}. Other tools, inherited memory, other participants' messages, and normal completion are unavailable until all required readers have committed every page.";
-pub(super) const COMPLETION_HOLD_INSTRUCTION: &str = "Independent first reading is active: inspect the required page image with file_read (representation=\"page_image\") and commit your reading with work_return including independent_reading: {source, page}. Normal completion is disabled until all required readers have committed every page.";
 const MAX_COMPLETION_NUDGES: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -382,7 +381,9 @@ impl Executor<'_> {
 			.filter(|event| {
 				matches!(
 					event,
-					ContextEvent::GoalFeedback { instruction } if instruction == COMPLETION_HOLD_INSTRUCTION
+					ContextEvent::GoalFeedback {
+						notice: GoalNotice::IndependentReadingHeld
+					}
 				)
 			})
 			.count();
@@ -394,7 +395,7 @@ impl Executor<'_> {
 		}
 		record_model_turn(run, answer_text, &[])?;
 		run.context.push(ContextEvent::GoalFeedback {
-			instruction: COMPLETION_HOLD_INSTRUCTION.into(),
+			notice: GoalNotice::IndependentReadingHeld,
 		});
 		run.step += 1;
 		run.state = RunState::Thinking(ThinkingState::default());
@@ -1499,7 +1500,9 @@ mod tests {
 		assert!(!run.context.independent_pages.is_empty());
 		assert!(run.context.events().any(|event| matches!(
 			event,
-			ContextEvent::GoalFeedback { instruction } if instruction == COMPLETION_HOLD_INSTRUCTION
+			ContextEvent::GoalFeedback {
+				notice: GoalNotice::IndependentReadingHeld
+			}
 		)));
 	}
 

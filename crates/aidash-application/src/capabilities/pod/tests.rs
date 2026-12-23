@@ -682,7 +682,7 @@ fn a_cell_in_a_restarted_interpreter_says_so_first() {
 	let output = STANDARD
 		.decode(result["preview_bytes"].as_str().unwrap())
 		.unwrap();
-	assert!(output.starts_with(b"[The Python session restarted"));
+	assert!(output.starts_with(b"Aidash notice [python_session_restarted]"));
 	assert!(output.ends_with(b"1\n"));
 }
 
