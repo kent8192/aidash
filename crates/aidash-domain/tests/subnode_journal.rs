@@ -289,6 +289,15 @@ fn a_breaker_hold_is_resumed_through_the_journal_and_replays() {
 	);
 	assert_eq!(queue.runnable_count(), 0);
 	let held = queue.breaker_hold().unwrap().failed_items;
+	// A Feeder cannot add items that nothing would start (#1767).
+	let before = value(&state)["queues"].clone();
+	let (refused, reason) = step(&mut state, enqueue(6, 1));
+	let Some(Refusal::Invalid(reason)) = reason else {
+		panic!("{reason:?}")
+	};
+	assert!(reason.contains("Breaker Hold"), "{reason}");
+	assert_eq!(value(&state)["queues"], before);
+	events.push(refused);
 	let resume = |by| Change::BreakerResumed {
 		queue: "q".into(),
 		by,
@@ -306,6 +315,7 @@ fn a_breaker_hold_is_resumed_through_the_journal_and_replays() {
 		assert!(queue.items[id].retry_of.is_some(), "{id}");
 	}
 	assert_eq!(queue.circuit_breaker.conductor_resumes_left(), 1);
+	events.push(accept(&mut state, enqueue(6, 1)));
 	let (refused, reason) = step(&mut state, resume(LiftBy::Agent));
 	assert!(matches!(reason, Some(Refusal::Invalid(_))));
 	events.push(refused);

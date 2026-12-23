@@ -24,6 +24,8 @@ pub(crate) mod pilot;
 mod readings;
 #[path = "work_queues/recipient.rs"]
 mod recipient;
+#[path = "work_queues/source.rs"]
+pub(super) mod source;
 #[path = "work_queues/taint.rs"]
 mod taint;
 
@@ -1565,6 +1567,7 @@ pub(crate) async fn enqueue(
 	card_thread_id: Uuid,
 	caller: &str,
 	input: &Value,
+	submitted: Option<Vec<QueueItemSpec>>,
 	key: &str,
 ) -> Result<Value> {
 	if participant_for_task(&state.runtime, run.task_id).is_some() {
@@ -1591,7 +1594,7 @@ pub(crate) async fn enqueue(
 		));
 	}
 	let wave = input.get("wave").and_then(Value::as_str).map(str::to_owned);
-	let specs = parse_enqueue_specs(access, f, card_thread_id, input).await?;
+	let specs = parse_enqueue_specs(input, submitted)?;
 	let queue = state
 		.document
 		.load_balancing
@@ -5709,34 +5712,42 @@ fn item_task_instruction(
 	text
 }
 
-async fn parse_enqueue_specs(
-	access: &mut Access,
-	f: &Federation,
-	thread_id: Uuid,
+/// The items of a `queue_enqueue` call. `submitted` holds what [`source`] read
+/// from the caller's Task Layer when the call names files.
+fn parse_enqueue_specs(
 	input: &Value,
+	submitted: Option<Vec<QueueItemSpec>>,
 ) -> Result<Vec<QueueItemSpec>> {
 	if let Some(items_val) = input.get("items").filter(|v| !v.is_null()) {
 		let items: Vec<QueueItemInput> = serde_json::from_value(items_val.clone())?;
-		if items.is_empty() {
-			return Err(Error::Invalid(
-				"Provide at least one item to enqueue.".into(),
-			));
-		}
-		return Ok(items
-			.iter()
-			.enumerate()
-			.map(|(i, item)| normalize_item(item, i))
-			.collect());
+		return listed_items(&items);
 	}
 	if let Some(source_val) = input.get("source").filter(|v| !v.is_null()) {
-		let source: QueueSource = serde_json::from_value(source_val.clone())?;
-		return resolve_source(access, f, thread_id, &source).await;
+		return match serde_json::from_value(source_val.clone())? {
+			QueueSource::Items { items } => listed_items(&items),
+			QueueSource::Glob { .. } | QueueSource::ManifestPath { .. } => submitted
+				.ok_or_else(|| Error::Internal("The Work Queue source was not read".into())),
+		};
 	}
 	Err(Error::Invalid(
 		"Provide either items or source when calling queue_enqueue.".into(),
 	))
 }
 
+fn listed_items(items: &[QueueItemInput]) -> Result<Vec<QueueItemSpec>> {
+	if items.is_empty() {
+		return Err(Error::Invalid(
+			"Provide at least one item to enqueue.".into(),
+		));
+	}
+	Ok(items
+		.iter()
+		.enumerate()
+		.map(|(i, item)| normalize_item(item, i))
+		.collect())
+}
+
+/// Resolve a source the Topology declares, from the Space Base.
 async fn resolve_source(
 	access: &mut Access,
 	f: &Federation,
@@ -5744,19 +5755,11 @@ async fn resolve_source(
 	source: &QueueSource,
 ) -> Result<Vec<QueueItemSpec>> {
 	match source {
-		QueueSource::Items { items } => {
-			if items.is_empty() {
-				return Err(Error::Invalid(
-					"Provide at least one item in source.items.".into(),
-				));
-			}
-			Ok(items
-				.iter()
-				.enumerate()
-				.map(|(i, item)| normalize_item(item, i))
-				.collect())
+		QueueSource::Items { items } => listed_items(items),
+		QueueSource::Glob { glob } => {
+			let manifest = load_space_manifest(access, f, thread_id).await?;
+			glob_items(glob, || manifest.files().map(|(path, _)| path))
 		}
-		QueueSource::Glob { glob } => resolve_glob(access, f, thread_id, glob).await,
 		QueueSource::ManifestPath { manifest_path } => {
 			resolve_manifest_path(access, f, thread_id, manifest_path).await
 		}
@@ -5856,17 +5859,20 @@ fn did_you_mean<'a>(paths: impl Iterator<Item = &'a str>, wanted: impl Fn(&str) 
 	format!(" Did you mean {}?", quoted.join(", "))
 }
 
-async fn resolve_glob(
-	access: &mut Access,
-	f: &Federation,
-	thread_id: Uuid,
+/// The `/work` path a source names, without that prefix.
+fn work_relative(path: &str) -> &str {
+	let trimmed = path.trim().trim_start_matches('/');
+	trimmed.strip_prefix("work/").unwrap_or(trimmed)
+}
+
+/// One item for each of `paths` that `pattern` matches, in path order.
+fn glob_items<'a, I: Iterator<Item = &'a str>>(
 	pattern: &str,
+	paths: impl Fn() -> I,
 ) -> Result<Vec<QueueItemSpec>> {
 	let regex = compile_glob(pattern)?;
-	let manifest = load_space_manifest(access, f, thread_id).await?;
-	let mut matches: Vec<String> = manifest
-		.files()
-		.filter_map(|(path, _)| {
+	let mut matches: Vec<String> = paths()
+		.filter_map(|path| {
 			let rel = path.strip_prefix("work/").unwrap_or(path);
 			(regex.is_match(rel) || regex.is_match(path)).then(|| rel.to_owned())
 		})
@@ -5876,7 +5882,7 @@ async fn resolve_glob(
 	if matches.is_empty() {
 		let last = pattern.rsplit('/').next().unwrap_or(pattern);
 		let hint = match compile_glob(last) {
-			Ok(name) => did_you_mean(manifest.files().map(|(path, _)| path), |n| name.is_match(n)),
+			Ok(name) => did_you_mean(paths(), |n| name.is_match(n)),
 			Err(_) => String::new(),
 		};
 		return Err(Error::Invalid(format!(
@@ -5890,43 +5896,22 @@ async fn resolve_glob(
 		.collect())
 }
 
-async fn resolve_manifest_path(
-	access: &mut Access,
-	f: &Federation,
-	thread_id: Uuid,
-	manifest_path: &str,
-) -> Result<Vec<QueueItemSpec>> {
-	let trimmed = manifest_path.trim().trim_start_matches('/');
-	let work_prefixed = format!("work/{}", trimmed.strip_prefix("work/").unwrap_or(trimmed));
-	let manifest = load_space_manifest(access, f, thread_id).await?;
-	let digest = manifest
-		.files()
-		.find(|(path, _)| *path == trimmed || *path == work_prefixed)
-		.map(|(_, d)| d)
-		.ok_or_else(|| {
-			let name = trimmed.rsplit('/').next().unwrap_or(trimmed);
-			let hint = did_you_mean(manifest.files().map(|(path, _)| path), |n| n == name);
-			Error::Invalid(format!(
-				"Work Queue manifest {manifest_path:?} was not found in the Scratch Space.{hint}"
-			))
-		})?;
-	let blobs = f.store.capabilities.blob_store().await?;
-	let tenant = access.identity.tenant.clone();
-	let reader = blobs
-		.get(&tenant, digest, None)
-		.await?
-		.ok_or_else(|| Error::NotFound("Work Queue manifest blob".into()))?;
-	let mut bytes = Vec::new();
-	reader
-		.take(MAX_MANIFEST_BYTES + 1)
-		.read_to_end(&mut bytes)
-		.await?;
-	if bytes.len() as u64 > MAX_MANIFEST_BYTES {
-		return Err(Error::Invalid(
-			"Work Queue manifest exceeds 1 MiB limit.".into(),
-		));
-	}
-	let raw: Value = serde_json::from_slice(&bytes)?;
+fn manifest_missing<'a>(manifest_path: &str, paths: impl Iterator<Item = &'a str>) -> Error {
+	let wanted = work_relative(manifest_path);
+	let name = wanted.rsplit('/').next().unwrap_or(wanted);
+	let hint = did_you_mean(paths, |n| n == name);
+	Error::Invalid(format!(
+		"Work Queue manifest {manifest_path:?} was not found in the Scratch Space.{hint}"
+	))
+}
+
+fn manifest_too_large() -> Error {
+	Error::Invalid("Work Queue manifest exceeds 1 MiB limit.".into())
+}
+
+/// The items a manifest file lists.
+fn manifest_items(bytes: &[u8]) -> Result<Vec<QueueItemSpec>> {
+	let raw: Value = serde_json::from_slice(bytes)?;
 	let inputs: Vec<QueueItemInput> = if raw.is_array() {
 		serde_json::from_value(raw)?
 	} else if let Some(items) = raw.get("items") {
@@ -5941,11 +5926,42 @@ async fn resolve_manifest_path(
 			"Work Queue manifest contains no items.".into(),
 		));
 	}
-	Ok(inputs
-		.iter()
-		.enumerate()
-		.map(|(i, item)| normalize_item(item, i))
-		.collect())
+	listed_items(&inputs)
+}
+
+async fn resolve_manifest_path(
+	access: &mut Access,
+	f: &Federation,
+	thread_id: Uuid,
+	manifest_path: &str,
+) -> Result<Vec<QueueItemSpec>> {
+	let relative = work_relative(manifest_path);
+	let manifest = load_space_manifest(access, f, thread_id).await?;
+	let digest = manifest
+		.files()
+		.find(|(path, _)| *path == relative)
+		.or_else(|| {
+			manifest
+				.files()
+				.find(|(path, _)| path.strip_prefix("work/") == Some(relative))
+		})
+		.map(|(_, d)| d)
+		.ok_or_else(|| manifest_missing(manifest_path, manifest.files().map(|(path, _)| path)))?;
+	let blobs = f.store.capabilities.blob_store().await?;
+	let tenant = access.identity.tenant.clone();
+	let reader = blobs
+		.get(&tenant, digest, None)
+		.await?
+		.ok_or_else(|| Error::NotFound("Work Queue manifest blob".into()))?;
+	let mut bytes = Vec::new();
+	reader
+		.take(MAX_MANIFEST_BYTES + 1)
+		.read_to_end(&mut bytes)
+		.await?;
+	if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+		return Err(manifest_too_large());
+	}
+	manifest_items(&bytes)
 }
 
 fn reconciliation_outcome(signal: &ExternalAgentSignal) -> ItemOutcome {
@@ -9990,6 +10006,35 @@ mod tests {
 		let found = candidate_paths(many.iter().map(String::as_str), |n| n == "m.json");
 		assert_eq!(found.len(), CANDIDATE_LIMIT);
 		assert_eq!(found[0], "t0/m.json");
+	}
+
+	/// A Feeder's own Layer lists `threads/…`; a Space Base may hold `work/…`.
+	#[test]
+	fn a_glob_makes_one_item_per_file_from_either_listing() {
+		let ids = |paths: &[&str], pattern: &str| {
+			glob_items(pattern, || paths.iter().copied())
+				.map(|items| items.into_iter().map(|i| i.instruction).collect::<Vec<_>>())
+				.map_err(|error| error.to_string())
+		};
+		let layer = ids(
+			&["shared/b.md", "shared/a.md", "notes.txt"],
+			"/work/shared/*.md",
+		);
+		assert_eq!(
+			layer,
+			ids(&["work/shared/a.md", "work/shared/b.md"], "shared/*.md")
+		);
+		assert_eq!(layer.unwrap().len(), 2);
+		let missing = ids(&["shared/a.md"], "threads/x/*.md").unwrap_err();
+		assert!(missing.contains("shared/a.md"), "{missing}");
+	}
+
+	#[test]
+	fn a_named_source_is_refused_unless_it_was_read_beforehand() {
+		let input = json!({"source": {"manifest_path": "shared/items.json"}});
+		assert!(parse_enqueue_specs(&input, None).is_err());
+		let read = manifest_items(br#"{"items":["Read page one."]}"#).unwrap();
+		assert_eq!(parse_enqueue_specs(&input, Some(read)).unwrap().len(), 1);
 	}
 
 	fn queued_doc() -> Topology {

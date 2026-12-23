@@ -74,6 +74,10 @@ pub(crate) struct Saved {
 }
 
 impl Saved {
+	pub(crate) fn conducting_run(&self) -> Option<Uuid> {
+		self.runtime.conductor
+	}
+
 	pub(crate) fn is_stop_settled(&self) -> bool {
 		self.state.is_stop_settled() && !self.pending_stop_effects
 	}
@@ -1140,6 +1144,14 @@ impl WorkerAuthority {
 			)
 			.await?;
 		}
+		let submitted = if participant && op == "queue_enqueue" {
+			Box::pin(work_queues::source::submitted(
+				self, outside, &f.store, run, &input, key,
+			))
+			.await?
+		} else {
+			None
+		};
 		let coordination = Box::pin(migration::nodes::coordinate_for_topology(
 			outside, f, run, op, &input,
 		))
@@ -1176,7 +1188,16 @@ impl WorkerAuthority {
 				&received
 			};
 			let result = if participant {
-				teams::participate(&mut access, f, local, op, input.clone(), key).await
+				teams::participate(
+					&mut access,
+					f,
+					local,
+					op,
+					input.clone(),
+					submitted.clone(),
+					key,
+				)
+				.await
 			} else {
 				invoke(&mut access, f, local, op, input.clone(), key).await
 			};

@@ -5110,6 +5110,20 @@ struct SavedTeam {
 }
 
 async fn saved_team(fixture: &common::ApplicationFixture) -> SavedTeam {
+	let mut document = document();
+	let mut second = document["participants"][0].clone();
+	second["id"] = json!("reviewer");
+	document["participants"]
+		.as_array_mut()
+		.unwrap()
+		.push(second);
+	document["entry_points"] = json!(["worker", "reviewer"]);
+	document["exit_points"] = document["entry_points"].clone();
+	saved_team_of(&fixture.application, document).await
+}
+
+/// As [`saved_team`], with another saved team on `app`.
+async fn saved_team_of(app: &common::TestApplication, duty_document: Value) -> SavedTeam {
 	let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
 	let capture = requests.clone();
 	let router = StubRouter::new()
@@ -5123,10 +5137,8 @@ async fn saved_team(fixture: &common::ApplicationFixture) -> SavedTeam {
 		)
 		.into_server_router();
 	let provider = upstream_fixtures::upstream(Arc::new(router)).await;
-	let runtime = Federation::inject(&fixture.application.context)
-		.await
-		.unwrap();
-	let app = fixture.application.clone();
+	let runtime = Federation::inject(&app.context).await.unwrap();
+	let app = app.clone();
 	let (_, token, origin_task) = common::bootstrap(&runtime, &app, &provider.url).await;
 	let origin = runtime
 		.store
@@ -5134,15 +5146,6 @@ async fn saved_team(fixture: &common::ApplicationFixture) -> SavedTeam {
 		.await
 		.unwrap()
 		.thread_id;
-	let mut duty_document = document();
-	let mut second = duty_document["participants"][0].clone();
-	second["id"] = json!("reviewer");
-	duty_document["participants"]
-		.as_array_mut()
-		.unwrap()
-		.push(second);
-	duty_document["entry_points"] = json!(["worker", "reviewer"]);
-	duty_document["exit_points"] = duty_document["entry_points"].clone();
 	let reference = json!({"id":"duty-team","version":"1.0.0"});
 	let node = NodeAddress::derived(runtime.config.deployment.as_str(), "acme");
 	let team: aidash_domain::topology::Topology =
@@ -5390,7 +5393,7 @@ async fn send_event(
 }
 
 /// #1298: a Router or Watcher on a saved team starts exactly one script
-/// invocation and one notice to the first Entry Point, with no model call.
+/// invocation and one notice to its dedicated local Task, with no model call.
 #[rstest::rstest]
 #[case::watcher("watcher")]
 #[case::router("router")]
@@ -5449,8 +5452,10 @@ async fn a_watcher_or_router_on_a_saved_team_dispatches_exactly_once(
 	let tasks = scripts_of(&team, id, role).await;
 	assert_eq!(tasks.len(), 1, "one {role} invocation");
 	let member = tasks[0];
-	// The notice reaches the first Entry Point only, and once: across every
-	// Run there is exactly one team notice, and it is the script Task's.
+	// Both saved seats are research Agents. Neither should execute a script.
+	let script_run = team.run_of(member).await;
+	assert_eq!(script_run.agent_id, "aidash.data-analyst");
+	// Only the dedicated Task receives the notice.
 	assert_eq!(team.notices(member).await, 1);
 	let mut total = 0;
 	for run in team.runtime.store.runs(&TEST_FIXTURE).await.unwrap() {
