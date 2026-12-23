@@ -68,6 +68,16 @@ export const tenantAppsCopy = {
       "アプリは同梱されたスクリプトツールのみを呼び出せます（Tenant 独自ツールは呼び出せません）。",
     effectsBudgetHint: "画面からの呼び出しは閲覧者の予算に計上されます。",
     effectsNone: "宣言された影響はありません。",
+    permissionNodes: "使えるNode",
+    permissionEveryNode: "アプリの配置先と閲覧者が使えるすべてのNode",
+    permissionAgents: "アプリが依頼するAgent",
+    permissionAgentKept: "以前の承認で選ばれたAgentをそのまま使います。",
+    permissionAgentOpen: "承認する人がAgentを選びます。",
+    permissionChooseAgent: "Agentを選択",
+    permissionChooseFor: "「{purpose}」を担当するAgent",
+    permissionNoAgents:
+      "このNodeで承認済みのAgentがありません。先にAgentを承認してください。",
+    permissionAgentsUnreadable: "Agentの一覧を読み込めませんでした。",
     adminTitle: "アプリ管理",
     adminDescription:
       "インストール済みバージョン、配信バージョン、配置（Placement）、常時起動を管理します。",
@@ -209,6 +219,16 @@ export const tenantAppsCopy = {
     effectsBudgetHint:
       "Calls made from a screen are charged to the viewer's Budget.",
     effectsNone: "No declared effects.",
+    permissionNodes: "Nodes it can use",
+    permissionEveryNode: "Every Node its Placement and the viewer allow",
+    permissionAgents: "Agents the app asks",
+    permissionAgentKept: "Chosen at an earlier approval and kept.",
+    permissionAgentOpen: "The approver chooses this Agent.",
+    permissionChooseAgent: "Choose an Agent",
+    permissionChooseFor: "Agent for “{purpose}”",
+    permissionNoAgents:
+      "This Node has no approved Agent. Approve an Agent first.",
+    permissionAgentsUnreadable: "The Agents could not be loaded.",
     adminTitle: "Apps",
     adminDescription:
       "Manage installed versions, the Serving Version, Placements, and always-on priority.",

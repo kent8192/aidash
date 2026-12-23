@@ -516,10 +516,7 @@ fn asking_manifest(places: serde_json::Value) -> AppManifest {
 fn chosen(entries: &[(&str, &str)]) -> ChosenAgents {
 	entries
 		.iter()
-		.map(|(place, agent)| {
-			let agent = crate::registry::EntityRef::parse_short(agent).unwrap();
-			((*place).to_owned(), agent)
-		})
+		.map(|(place, agent)| ((*place).to_owned(), (*agent).to_owned()))
 		.collect()
 }
 
@@ -532,22 +529,32 @@ fn an_approver_fills_in_only_what_the_app_leaves_open() {
 	let none = ChosenAgents::new();
 	let reviewer = chosen(&[("check", "reviewer@1.0.0")]);
 
-	assert!(choose_agents(&manifest, &none, &none).is_err());
+	assert!(choose_agents(&manifest.agents, &none, &none).is_err());
 	assert_eq!(
-		choose_agents(&manifest, &none, &reviewer).unwrap(),
+		choose_agents(&manifest.agents, &none, &reviewer).unwrap(),
 		reviewer
 	);
 	let named = chosen(&[("check", "reviewer@1.0.0"), ("pay", "other@1.0.0")]);
-	assert!(choose_agents(&manifest, &none, &named).is_err());
+	assert!(choose_agents(&manifest.agents, &none, &named).is_err());
 	let unknown = chosen(&[("check", "reviewer@1.0.0"), ("ship", "other@1.0.0")]);
-	assert!(choose_agents(&manifest, &none, &unknown).is_err());
+	assert!(choose_agents(&manifest.agents, &none, &unknown).is_err());
+
+	let nameless = chosen(&[("check", "reviewer@")]);
+	assert!(choose_agents(&manifest.agents, &none, &nameless).is_err());
 
 	// The choice of an earlier version counts as filled in.
 	assert_eq!(
-		choose_agents(&manifest, &reviewer, &none).unwrap(),
+		choose_agents(&manifest.agents, &reviewer, &none).unwrap(),
 		reviewer
 	);
-	assert!(choose_agents(&manifest, &reviewer, &chosen(&[("check", "other@1.0.0")])).is_err());
+	assert!(
+		choose_agents(
+			&manifest.agents,
+			&reviewer,
+			&chosen(&[("check", "other@1.0.0")])
+		)
+		.is_err()
+	);
 
 	let effects = manifest.approved_effects(&reviewer).unwrap();
 	assert!(effects.allows_agent("reviewer@1.0.0"));

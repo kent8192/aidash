@@ -46,6 +46,19 @@ pub use settings::{
 	SettingsValidationError, validate_placement_settings, validate_settings_schema,
 };
 
+/// The Registry kind of an app version.
+pub const REGISTRY_KIND: &str = "app";
+/// What a stored app version records about its own approval and withdrawal. All
+/// else in it is the version an approver decides on.
+pub const LIFECYCLE_FIELDS: &[&str] = &[
+	"approved",
+	"approved_at",
+	"chosen_agents",
+	"withdrawn",
+	"withdrawn_at",
+	"withdrawn_reason",
+];
+
 /// Reserved path prefix served by the Preview gateway for every Tenant App.
 pub const APP_RESERVED_PREFIX: &str = "/_aidash/";
 /// Gateway-hosted SSE endpoint carrying pointer-only notices without waking the App Pod.

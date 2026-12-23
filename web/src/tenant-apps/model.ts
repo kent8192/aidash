@@ -51,7 +51,7 @@ export type AppPodStatus =
 
 export type BundledScriptTool = {
   name: string;
-  runtime: "python" | "typescript";
+  runtime?: "python" | "typescript";
   description?: Record<string, string>;
   declared_effects: string[];
 };
@@ -209,7 +209,7 @@ export type GroupedDeclaredEffects = {
   bundledTools: Array<{
     name: string;
     qualifiedName: string;
-    runtime: "python" | "typescript";
+    runtime?: "python" | "typescript";
     effects: GroupedDeclaredEffects;
   }>;
 };
@@ -616,6 +616,16 @@ export function groupDeclaredEffects(
       effects: groupDeclaredEffects(tool.declared_effects),
     })),
   };
+}
+
+/** The Agents an approver chose, by the place in the app that asks them. */
+export type ChosenAgents = Readonly<Record<string, string>>;
+
+/** The places whose Agent the app leaves to its approver and nobody chose yet. */
+export function placesToChoose<
+  Place extends { id: string; agent?: string | null; kept?: string | null },
+>(app: { agents: readonly Place[] }): Place[] {
+  return app.agents.filter((place) => !place.agent && !place.kept);
 }
 
 /** Returns the deduplicated union of app and bundled Script tool Declared Effects. */

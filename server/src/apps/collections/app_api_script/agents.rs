@@ -9,6 +9,7 @@ use crate::apps::execution::repositories::tools::script::{
 };
 use crate::apps::registry::repositories::script_tools::{self, AgentCall, hold_running};
 use crate::apps::registry::services::script_calls::run_metadata;
+use crate::apps::tenant_apps::agents::agent_of_place;
 use crate::authorization::{
 	access::Access, catalog, execution::delegate_in, identity::SubjectIdentity,
 };
@@ -37,6 +38,7 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use uuid::Uuid;
 
+const ONE_TARGET: &str = "specify exactly one of 'agent', 'place' or 'policy_id'";
 const POLL: Duration = Duration::from_millis(250);
 /// How often stopping is tried again while a worker holds the Agent's Run.
 const STOP_ATTEMPTS: u32 = 20;
@@ -48,6 +50,9 @@ pub struct ScriptAgentCallInput {
 	/// Registry Agent `<id>` or `<id>@<version>`. An ID alone means the newest
 	/// version the Node approves.
 	pub agent: Option<String>,
+	/// The place in the calling app that asks, as its manifest names it. Its
+	/// Agent is the one the app names or its approver chose (#1658 d46).
+	pub place: Option<String>,
 	/// Generation Policy id when requesting a Generated Agent (#1657 d19).
 	pub policy_id: Option<String>,
 	/// Why a Generated Agent is needed.
@@ -136,9 +141,7 @@ fn target(scope: &AppCallerScope, input: &ScriptAgentCallInput) -> Result<Target
 				draft,
 			})
 		}
-		_ => Err(Error::Invalid(
-			"specify exactly one of 'agent' or 'policy_id'".into(),
-		)),
+		_ => Err(Error::Invalid(ONE_TARGET.into())),
 	}
 }
 
@@ -201,9 +204,16 @@ async fn dispatch(
 	f: &Federation,
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
-	input: &ScriptAgentCallInput,
+	mut input: ScriptAgentCallInput,
 	event_key: Option<String>,
 ) -> Result<AgentCall> {
+	if let Some(place) = input.place.take() {
+		if input.agent.is_some() || input.policy_id.is_some() {
+			return Err(Error::Invalid(ONE_TARGET.into()));
+		}
+		input.agent = Some(agent_of_place(&f.store, identity, scope, &place).await?);
+	}
+	let input = &input;
 	if let Some(asked) = input.agent.as_ref().or(input.policy_id.as_ref()) {
 		let declared = require_declared(scope, asked);
 		audited(f, identity, scope, ("agent", &input.node), declared).await?;
@@ -377,7 +387,7 @@ pub async fn start_agent(
 	let event_key = normalize_event_key(input.event_key.as_deref())?.ok_or_else(|| {
 		Error::Invalid("startAgent requires a non-empty event_key for agent.completed".into())
 	})?;
-	let call = dispatch(f, identity, scope, &input, Some(event_key)).await?;
+	let call = dispatch(f, identity, scope, input, Some(event_key)).await?;
 	Ok(ScriptAgentResultObject {
 		task_id: call.task_id.into(),
 		run_id: call.run_id.map(Into::into),
@@ -406,7 +416,7 @@ pub async fn run_agent(
 	}
 	crate::http::waiting::admit(&identity.tenant)?;
 	let deadline = tokio::time::Instant::now() + timeout;
-	let call = dispatch(f, identity, scope, &input, None).await?;
+	let call = dispatch(f, identity, scope, input, None).await?;
 	loop {
 		match progress(f, &call).await? {
 			Progress::Answered => return answered(f, identity, &call).await,
@@ -621,6 +631,7 @@ mod tests {
 		ScriptAgentCallInput {
 			node: "default".into(),
 			agent: agent.map(str::to_owned),
+			place: None,
 			policy_id: policy.map(str::to_owned),
 			reason: None,
 			draft: draft.map(Json),

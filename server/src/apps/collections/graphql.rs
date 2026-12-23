@@ -27,6 +27,7 @@ use super::repository::{
 use super::service::{self, CallContext, RecordsCaller, open_app_access};
 use crate::{
 	Error,
+	apps::tenant_apps::agents::{AppAgentObject, app_agents},
 	authorization::identity::{Actor, SubjectIdentity},
 	federation::Federation,
 	store::Store,
@@ -1439,6 +1440,22 @@ impl QueryRoot {
 			name: String::new(),
 			settings: Json(gql.scope.placement_settings.clone()),
 		}))
+	}
+
+	/// The Agents the calling app asks, and whether this person can use each on
+	/// `node`. A button of an unavailable one is disabled (#1658 d46).
+	async fn app_agents(
+		&self,
+		ctx: &Context<'_>,
+		node: String,
+	) -> async_graphql::Result<Vec<AppAgentObject>> {
+		let gql = ctx.data::<GraphqlContext>()?;
+		let listed = async {
+			let node = app_api_script::node_of(&gql.scope, &node)?;
+			app_agents(&gql.store, &gql.identity, &gql.scope, &node).await
+		}
+		.await;
+		listed.map_err(app_api_script::gql_error)
 	}
 
 	async fn tasks(

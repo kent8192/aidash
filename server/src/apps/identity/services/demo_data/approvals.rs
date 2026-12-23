@@ -81,6 +81,7 @@ pub(super) async fn approve(
 					expected_revision: 0,
 					groups,
 					restriction: None,
+					agents: Default::default(),
 				});
 			}
 			if pending.is_empty() {

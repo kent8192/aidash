@@ -135,7 +135,7 @@ async fn resolve_serving_version(
 	if stored.withdrawn || !stored.approved {
 		return Err(Error::Conflict("APP_WITHDRAWN".into()));
 	}
-	let effective_effects = stored.manifest.effective_declared_effects()?;
+	let effective_effects = stored.manifest.approved_effects(&stored.chosen_agents)?;
 	Ok(ResolvedAppVersion {
 		version_id: stored.version_id,
 		version: stored.manifest.version.clone(),

@@ -56,6 +56,10 @@ pub struct Approval {
 	/// restriction clears it.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub restriction: Option<CatalogRestriction>,
+	/// The Agents for the places an app version leaves open. An approval that
+	/// omits one the app still needs is refused.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub agents: aidash_domain::apps::ChosenAgents,
 }
 
 /// The exact versions a definition names directly, which must be approved (or

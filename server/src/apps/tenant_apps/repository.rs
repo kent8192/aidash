@@ -8,7 +8,10 @@ use crate::database::native;
 use crate::{Error, Result};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::{
-	apps::{AppManifest, AppSource, PlacementScopeKind, PlacementSpec, ViewerAccess},
+	apps::{
+		AppManifest, AppSource, ChosenAgents, PlacementScopeKind, PlacementSpec, REGISTRY_KIND,
+		ViewerAccess,
+	},
 	nodes::NodeName,
 	preview::{APP_KIND, PreviewLabel},
 	registry::Entry,
@@ -70,6 +73,9 @@ pub struct StoredAppVersion {
 	pub approved: bool,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub approved_at: Option<DateTime<Utc>>,
+	/// The Agents the approver chose for the places the manifest leaves open.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub chosen_agents: ChosenAgents,
 	#[serde(default)]
 	pub withdrawn: bool,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -109,7 +115,7 @@ impl StoredAppVersion {
 			installation: None,
 			id: manifest.id.clone(),
 			version: manifest.version.clone(),
-			kind: "app".into(),
+			kind: REGISTRY_KIND.into(),
 			name: [("en".into(), manifest.name.clone())].into(),
 			description: [("en".into(), manifest.description.clone())].into(),
 			capabilities: vec![],
@@ -1128,52 +1134,6 @@ pub async fn get_app_version_by_id(
 ///
 /// Uses raw `Query` on `registry` directly until Stage 3 adds `DefinitionKind::App`
 /// to `server/src/apps/registry/models/states.rs`.
-/// Marks a Marketplace App version approved/unapproved upon Catalog Approval and
-/// registers its bundled Script tools strictly after approval (#1658 d25, d36).
-/// Returns `Ok(false)` when `(tenant, app_id, version)` is not a `kind = 'app'` entry.
-pub async fn mark_app_version_approved(
-	tx: &mut dyn TransactionExecutor,
-	tenant: &str,
-	deployment: &str,
-	app_id: &str,
-	version: &str,
-	approved: bool,
-	now: DateTime<Utc>,
-) -> Result<bool> {
-	let row: Option<Value> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("metadata"))
-			.from(Alias::new("registry"))
-			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-			.and_where(Expr::col("kind").eq("app"))
-			.and_where(Expr::col("id").eq(app_id.to_owned()))
-			.and_where(Expr::col("version").eq(version.to_owned()))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut *tx)
-	.await?;
-	let Some(metadata) = row else {
-		return Ok(false);
-	};
-	let mut stored = StoredAppVersion::from_metadata(metadata)?;
-	stored.approved = approved;
-	if approved {
-		stored.approved_at = Some(now);
-	}
-	upsert_app_version(&mut *tx, tenant, &stored).await?;
-	if approved && !stored.manifest.bundled_tools.is_empty() {
-		register_bundled_script_tools(
-			&mut *tx,
-			tenant,
-			&stored.manifest,
-			deployment,
-			&stored.bundled_tool_sources,
-		)
-		.await?;
-	}
-	Ok(true)
-}
-
 pub async fn upsert_app_version(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,

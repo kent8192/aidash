@@ -23,35 +23,37 @@ pub struct AppAgent {
 	pub agent: Option<String>,
 }
 
-/// The Agents an approver chose, by the place that asks them.
-pub type ChosenAgents = BTreeMap<String, EntityRef>;
+/// The Agents an approver chose, by the place that asks them. Each is written as
+/// [`AppAgent::agent`] is.
+pub type ChosenAgents = BTreeMap<String, String>;
 
-/// The name a choice has in an effect and an Agent call.
-pub fn short_name(agent: &EntityRef) -> String {
-	format!("{}@{}", agent.id, agent.version)
+fn names_an_agent(agent: &str) -> bool {
+	EntityRef::parse_short(agent).is_some()
+		&& DeclaredEffect::parse(&format!("agent:{agent}")).is_ok()
+}
+
+/// Places whose Agent the app leaves to its approver.
+fn open(places: &[AppAgent]) -> impl Iterator<Item = &AppAgent> {
+	places.iter().filter(|place| place.agent.is_none())
 }
 
 impl AppManifest {
-	/// Places whose Agent the app leaves to its approver.
-	pub fn open_agents(&self) -> impl Iterator<Item = &AppAgent> {
-		self.agents.iter().filter(|place| place.agent.is_none())
-	}
-
-	/// The Agent `place` asks, once every open place has its choice.
+	/// The Agent `place` asks: the one the app names, or the approver's choice.
 	pub fn agent_at(&self, place: &str, chosen: &ChosenAgents) -> Option<String> {
 		let place = self.agents.iter().find(|known| known.id == place)?;
 		place
 			.agent
 			.clone()
-			.or_else(|| chosen.get(&place.id).map(short_name))
+			.or_else(|| chosen.get(&place.id).cloned())
 	}
 
-	/// What the version may do once approved with `chosen`.
+	/// What the version may do once approved with `chosen`. An open place without
+	/// a choice adds nothing, so its Agent call is refused.
 	pub fn approved_effects(&self, chosen: &ChosenAgents) -> Result<DeclaredEffects> {
-		let agents = self
-			.open_agents()
+		let agents = open(&self.agents)
 			.filter_map(|place| chosen.get(&place.id))
-			.map(|agent| DeclaredEffect::Agent(short_name(agent)));
+			.map(|agent| DeclaredEffect::parse(&format!("agent:{agent}")))
+			.collect::<Result<Vec<_>>>()?;
 		Ok(self
 			.effective_declared_effects()?
 			.union(&DeclaredEffects::new(agents)))
@@ -59,20 +61,27 @@ impl AppManifest {
 }
 
 /// Settles the open places of a version under approval. `kept` holds the choices
-/// of the version before it whose Agents can still be used: they count as filled
-/// in, so the approver neither has to nor may choose again there.
+/// already made for this version or an earlier one. They count as filled in, so
+/// the approver neither has to nor may choose again there, even when the Agent
+/// can no longer be used (#1658 d46).
 pub fn choose_agents(
-	manifest: &AppManifest,
+	places: &[AppAgent],
 	kept: &ChosenAgents,
 	given: &ChosenAgents,
 ) -> Result<ChosenAgents> {
 	let mut settled = ChosenAgents::new();
 	let mut missing = Vec::new();
-	for place in manifest.open_agents() {
+	for place in open(places) {
 		match (kept.get(&place.id), given.get(&place.id)) {
 			(Some(kept), None) => settled.insert(place.id.clone(), kept.clone()),
 			(Some(kept), Some(given)) if kept == given => {
 				settled.insert(place.id.clone(), kept.clone())
+			}
+			(None, Some(given)) if !names_an_agent(given) => {
+				return Err(Error::Invalid(format!(
+					"the Agent of '{}' must be '<id>' or '<id>@<version>'",
+					place.id
+				)));
 			}
 			(None, Some(given)) => settled.insert(place.id.clone(), given.clone()),
 			(Some(_), Some(_)) => {
@@ -119,10 +128,7 @@ pub(super) fn problems(manifest: &AppManifest, valid_id: impl Fn(&str) -> bool) 
 			problems.push(format!("Agent place '{}' must say its purpose", place.id));
 		}
 		match &place.agent {
-			Some(agent)
-				if EntityRef::parse_short(agent).is_none()
-					|| DeclaredEffect::parse(&format!("agent:{agent}")).is_err() =>
-			{
+			Some(agent) if !names_an_agent(agent) => {
 				problems.push(format!(
 					"Agent place '{}' must name '<id>' or '<id>@<version>'",
 					place.id

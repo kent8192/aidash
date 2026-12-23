@@ -1,0 +1,328 @@
+//! The Agents of an app from its import to the loss of one: the Approval Review
+//! lists the open place, its approver fills it in, the app asks that Agent, a
+//! later version keeps the choice, and administrators learn of its loss (#1658
+//! decisions 43 and 46).
+#![allow(clippy::disallowed_methods)] // Fixtures seed rows outside a tenancy scope.
+
+use super::scope_token;
+use super::tests::{BrowserPerson, TestEnv, full_policy};
+use crate::apps::execution::test_database::{DatabaseFuture, database};
+use aidash_domain::app_api::{AppCallerKind, AppTokenClaims, DeclaredEffects, PlacementScope};
+use aidash_domain::registry::EntityRef;
+use rstest::rstest;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+const TENANT: &str = "acme";
+const APP: &str = "acme.invoices";
+
+async fn call(
+	env: &TestEnv,
+	person: &BrowserPerson,
+	method: reqwest::Method,
+	path: &str,
+	body: Value,
+) -> (u16, Value) {
+	let mut request = env
+		.http
+		.request(method.clone(), format!("{}{path}", env.server.url))
+		.header("cookie", format!("__Host-aidash-session={}", person.secret))
+		.header("origin", "https://127.0.0.1:8080")
+		.header("x-aidash-csrf", person.secret.as_str())
+		.header("x-aidash-context", person.context.as_str());
+	if method != reqwest::Method::GET {
+		request = request.json(&body);
+	}
+	let response = request.send().await.unwrap();
+	let status = response.status().as_u16();
+	(status, response.json().await.unwrap_or(Value::Null))
+}
+
+fn package(version: &str) -> Value {
+	json!({
+		"manifest": {
+			"schema_version": 1, "id": APP, "version": version, "name": "Invoices",
+			"source": "marketplace", "entry": "server.ts",
+			"declared_effects": ["records:read", "notify"],
+			"agents": [{ "id": "check", "purpose": "Checks an invoice" }],
+			"settings_schema": {
+				"$schema": "https://json-schema.org/draft/2020-12/schema",
+				"type": "object", "additionalProperties": false, "properties": {}
+			}
+		},
+		"files": { "app.json": "{}", "server.ts": "export default {};" }
+	})
+}
+
+fn item(review: &Value) -> &Value {
+	review["items"]
+		.as_array()
+		.and_then(|items| items.iter().find(|item| item["reference"]["id"] == APP))
+		.unwrap_or_else(|| panic!("the app is not reviewed: {review}"))
+}
+
+async fn review(env: &TestEnv, person: &BrowserPerson, node: &str, version: &str) -> Value {
+	let path =
+		format!("/api/authorization/{TENANT}/catalog/review?node={node}&entry={APP}@{version}");
+	let (status, review) = call(env, person, reqwest::Method::GET, &path, Value::Null).await;
+	assert_eq!(status, 200, "{review}");
+	review
+}
+
+async fn approve(
+	env: &TestEnv,
+	person: &BrowserPerson,
+	node: &str,
+	review: &Value,
+	agents: Value,
+) -> (u16, Value) {
+	let item = item(review);
+	call(
+		env,
+		person,
+		reqwest::Method::POST,
+		&format!("/api/authorization/{TENANT}/catalog/review"),
+		json!({
+			"node": node,
+			"root": review["root"],
+			"closure_digest": review["closure_digest"],
+			"items": [{
+				"reference": item["reference"],
+				"digest": item["digest"],
+				"expected_revision": item["expected_revision"],
+				"agents": agents,
+			}],
+		}),
+	)
+	.await
+}
+
+async fn app_agents(env: &TestEnv, node: &str, version: &str) -> Value {
+	let token = scope_token::mint(
+		&env.federation,
+		&AppTokenClaims {
+			tenant: TENANT.into(),
+			subject: "alice".into(),
+			caller_kind: AppCallerKind::ViewerToken,
+			app_version_id: Some(Uuid::now_v7()),
+			app: Some(EntityRef {
+				id: APP.into(),
+				version: version.into(),
+			}),
+			placement: Some(PlacementScope::Tenant {
+				placement_id: Some(Uuid::now_v7()),
+				allowed_nodes: None,
+			}),
+			placement_settings: json!({}),
+			node: None,
+			// A token for a GET names no Agent; the query answers all the same.
+			declared_effects: DeclaredEffects::default(),
+			run_id: None,
+			run_task_id: None,
+			duty_id: None,
+			script_tool_version: None,
+			invocation_id: None,
+			exp: (chrono::Utc::now() + chrono::Duration::minutes(10)).timestamp(),
+		},
+	)
+	.unwrap();
+	let answer: Value = env
+		.http
+		.post(format!("{}/api/app", env.server.url))
+		.bearer_auth(token)
+		.json(&json!({
+			"query": "query($node: String!) { appAgents(node: $node) { id agent available reason } }",
+			"variables": { "node": node },
+		}))
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	assert!(answer["errors"].is_null(), "{answer}");
+	answer["data"]["appAgents"].clone()
+}
+
+async fn set_agent_approval(env: &TestEnv, person: &BrowserPerson, node: &str, enabled: bool) {
+	let revision: i64 = sqlx::query_scalar(
+		"SELECT COALESCE(MAX(revision), 0) FROM authorization_catalog \
+		 WHERE tenant = $1 AND node = $2 AND entry_id = 'checker'",
+	)
+	.bind(TENANT)
+	.bind(node)
+	.fetch_one(env.driver())
+	.await
+	.unwrap();
+	let (status, body) = call(
+		env,
+		person,
+		reqwest::Method::POST,
+		&format!("/api/authorization/{TENANT}/catalog"),
+		json!({
+			"node": node, "entry": { "id": "checker", "version": "1.0.0" },
+			"expected_revision": revision, "enabled": enabled, "scope": "node",
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_approver_fills_in_the_agent_and_administrators_learn_of_its_loss(
+	#[from(database)] database: DatabaseFuture,
+) {
+	let env = TestEnv::new(database.await).await;
+	let (node, auth) = env
+		.seed_tenant_with_policy(TENANT, full_policy(TENANT, &["alice"]))
+		.await;
+	let alice = env.browser_person(&auth, TENANT, "alice").await;
+	for (kind, entry) in [
+		(
+			"model",
+			json!({"id":"checker-model","version":"1.0.0","kind":"model",
+				"name":{"en":"Model"},"description":{"en":"Fixture"},
+				"config":{"provider":"openai_compatible","model_id":"fixture",
+					"endpoint":"http://127.0.0.1:9/v1","context_window":128000,
+					"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}}),
+		),
+		(
+			"agent",
+			json!({"id":"checker","version":"1.0.0","kind":"agent",
+				"name":{"en":"Checker"},"description":{"en":"Checks invoices"},
+				"config":{"model":{"id":"checker-model","version":"1.0.0"},
+					"instructions":"Check","bindings":[],
+					"remove_default":["file_search","file_read"]}}),
+		),
+	] {
+		sqlx::query(
+			"INSERT INTO registry (tenant, id, version, kind, metadata) \
+			 VALUES ($1, $2, '1.0.0', $3, $4)",
+		)
+		.bind(TENANT)
+		.bind(entry["id"].as_str().unwrap())
+		.bind(kind)
+		.bind(&entry)
+		.execute(env.driver())
+		.await
+		.unwrap();
+	}
+	let (status, body) = call(
+		&env,
+		&alice,
+		reqwest::Method::POST,
+		&format!("/api/authorization/{TENANT}/catalog"),
+		json!({
+			"node": node, "entry": { "id": "checker-model", "version": "1.0.0" },
+			"expected_revision": 0, "enabled": true,
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+
+	let install = |version: &'static str| {
+		let (env, alice) = (&env, &alice);
+		async move {
+			let (status, body) = call(
+				env,
+				alice,
+				reqwest::Method::POST,
+				"/api/tenant-apps/install",
+				package(version),
+			)
+			.await;
+			assert_eq!(status, 201, "{body}");
+		}
+	};
+	install("1.0.0").await;
+	let (status, asked) = call(
+		&env,
+		&alice,
+		reqwest::Method::POST,
+		&format!("/api/authorization/{TENANT}/catalog/requests"),
+		json!({ "node": node, "root": { "id": APP, "version": "1.0.0" }, "reason": "Need it" }),
+	)
+	.await;
+	assert_eq!(status, 200, "{asked}");
+
+	// The review says all the version may do and leaves the Agent open.
+	let first = review(&env, &alice, &node, "1.0.0").await;
+	assert_eq!(
+		item(&first)["app"],
+		json!({
+			"effects": ["records:read", "notify"],
+			"agents": [{ "id": "check", "purpose": "Checks an invoice" }],
+			"tools": [],
+		})
+	);
+
+	// Neither an unfilled place nor an Agent this Node does not approve will do.
+	for agents in [json!({}), json!({ "check": "checker" })] {
+		let (status, body) = approve(&env, &alice, &node, &first, agents).await;
+		assert_eq!(status, 400, "{body}");
+	}
+	assert_eq!(
+		item(&review(&env, &alice, &node, "1.0.0").await)["approved"],
+		false
+	);
+
+	set_agent_approval(&env, &alice, &node, true).await;
+	let (status, body) = approve(&env, &alice, &node, &first, json!({ "check": "checker" })).await;
+	assert_eq!(status, 200, "{body}");
+
+	// Approving the app answers the request that asked for it.
+	let (_, mine) = call(
+		&env,
+		&alice,
+		reqwest::Method::GET,
+		&format!("/api/authorization/{TENANT}/catalog/requests/mine?node={node}"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(mine["requests"][0]["state"], "fulfilled", "{mine}");
+
+	let (status, body) = call(
+		&env,
+		&alice,
+		reqwest::Method::POST,
+		&format!("/api/tenant-apps/{APP}/serving-version"),
+		json!({ "version": "1.0.0" }),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	assert_eq!(
+		app_agents(&env, &node, "1.0.0").await,
+		json!([{ "id": "check", "agent": "checker", "available": true, "reason": null }])
+	);
+
+	// A later version keeps the choice, and nobody can choose again.
+	install("1.1.0").await;
+	let second = review(&env, &alice, &node, "1.1.0").await;
+	assert_eq!(item(&second)["app"]["agents"][0]["kept"], "checker");
+	let (status, body) = approve(&env, &alice, &node, &second, json!({ "check": "other" })).await;
+	assert_eq!(status, 400, "{body}");
+	let (status, body) = approve(&env, &alice, &node, &second, json!({})).await;
+	assert_eq!(status, 200, "{body}");
+	assert_eq!(
+		app_agents(&env, &node, "1.1.0").await[0]["agent"],
+		"checker"
+	);
+
+	set_agent_approval(&env, &alice, &node, false).await;
+	assert_eq!(
+		app_agents(&env, &node, "1.0.0").await,
+		json!([{ "id": "check", "agent": "checker", "available": false, "reason": "NOT_APPROVED" }])
+	);
+	let bell = env
+		.graphql(
+			&alice,
+			"{ myNotifications { title body link sourceKind } }",
+			json!({}),
+		)
+		.await;
+	let notices = bell["data"]["myNotifications"].as_array().unwrap();
+	assert_eq!(notices.len(), 1, "{bell}");
+	assert_eq!(notices[0]["title"], "Invoices can no longer ask an Agent");
+	assert_eq!(notices[0]["link"], "/settings?view=apps");
+}

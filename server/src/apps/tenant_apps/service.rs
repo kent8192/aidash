@@ -1291,6 +1291,7 @@ pub async fn install_marketplace_package(
 			manifest: validated.manifest.clone(),
 			approved: false,
 			approved_at: None,
+			chosen_agents: Default::default(),
 			withdrawn: false,
 			withdrawn_at: None,
 			withdrawn_reason: None,

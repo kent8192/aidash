@@ -19,4 +19,6 @@ pub mod urls;
 #[cfg(test)]
 mod aidash_data_tests;
 #[cfg(test)]
+mod app_agents_tests;
+#[cfg(test)]
 mod tests;

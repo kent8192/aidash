@@ -1096,6 +1096,66 @@ test("the Review shows the whole closure and approves local items and activation
   await expect(review).toContainText("Ready to use on this Node.");
 });
 
+test("an app is approved only after its empty Agent place is filled in", async ({
+  page,
+}) => {
+  const { decisions } = await reviewDashboard(page, {
+    actions: ["catalog.approve"],
+    review: () =>
+      reviewBody([
+        reviewItem("writer", "app", "approvable", {
+          app: {
+            effects: ["records:read", "events:emit"],
+            nodes: ["sales"],
+            agents: [
+              { id: "pay", purpose: "Pays the invoice", kept: "payer" },
+              { id: "check", purpose: "Checks the invoice" },
+            ],
+            tools: [
+              {
+                name: "send",
+                description: "Sends the invoice",
+                effects: ["notify"],
+              },
+            ],
+          },
+        }),
+      ]),
+    answer: () => ({ json: { bindings: [], installations: [] } }),
+  });
+  await page.route(
+    (url) => url.pathname === "/api/authorization/acme/catalog",
+    (route) =>
+      route.request().method() === "GET"
+        ? route.fulfill({
+            json: [{ entry: ref("checker"), enabled: true, revision: 1 }],
+          })
+        : route.fallback(),
+  );
+  await page.route(
+    (url) =>
+      url.pathname === "/api/registry" &&
+      url.searchParams.get("kind") === "agent",
+    (route) => route.fulfill({ json: [entry("checker", "agent")] }),
+  );
+  const review = await openReview(page);
+  await expect(review).toContainText("sales");
+  await expect(review).toContainText("send");
+  await expect(
+    review.getByRole("region", { name: "Agents it asks" }),
+  ).toContainText("payer");
+  const submit = review.getByRole("button", { name: /Approve selected/ });
+  await expect(submit).toBeDisabled();
+  await review
+    .getByLabel("Agent for: Checks the invoice")
+    .selectOption("checker");
+  await submit.click();
+  await expect.poll(() => decisions.length).toBe(1);
+  expect(decisions[0].body.items).toMatchObject([
+    { reference: ref("writer"), agents: { check: "checker" } },
+  ]);
+});
+
 test("a dependency review retains the chosen groups for a new root agent", async ({
   page,
 }) => {
