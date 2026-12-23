@@ -864,7 +864,7 @@ async fn a_server_result_that_reports_a_failure_of_aidash_is_done() {
 
 	// Assert
 	assert_eq!(
-		AgentResult::from_transport(receipt, false),
+		AgentResult::from_transport(receipt),
 		AgentResult::Done { data: claimed }
 	);
 }

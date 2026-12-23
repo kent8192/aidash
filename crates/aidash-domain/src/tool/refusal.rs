@@ -141,6 +141,8 @@ pub enum ReceiptRefusal {
 	Team(Refusal),
 	/// A Drive read this Node's authority refused.
 	DriveAccess,
+	/// A call that leaves Aidash (#2199).
+	Outside(super::outside::OutsideRefusal),
 }
 
 impl Explain for ReceiptRefusal {
@@ -148,6 +150,7 @@ impl Explain for ReceiptRefusal {
 		match self {
 			Self::Team(refusal) => refusal.explain(),
 			Self::DriveAccess => ForbiddenReason::DriveAccessDenied.explain(),
+			Self::Outside(refusal) => refusal.explain(),
 		}
 	}
 }

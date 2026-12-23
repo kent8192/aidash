@@ -522,7 +522,7 @@ mod destinations {
 			.unwrap();
 
 		assert_eq!(
-			AgentResult::from_transport(receipt, false),
+			AgentResult::from_transport(receipt),
 			AgentResult::Done {
 				data: json!({"status":"blocked"})
 			}

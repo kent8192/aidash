@@ -58,9 +58,9 @@ impl Tool for PluginTool {
 	fn agent_result(
 		&self,
 		receipt: Value,
-		replay_safe: bool,
+		_replay_safe: bool,
 	) -> aidash_domain::agent_result::AgentResult {
-		self.application().agent_result(receipt, replay_safe)
+		self.application().agent_result(receipt)
 	}
 	fn contract(&self) -> aidash_domain::tool::ToolContract {
 		self.application().contract()
