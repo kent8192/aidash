@@ -4,7 +4,6 @@ use super::models::{
 	AppPinRow, AppPlacementChangeRow, AppPlacementRow, AppRecentOpenRow, AppServingVersionRow,
 };
 use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
-use crate::database::native;
 use crate::{Error, Result};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::{
