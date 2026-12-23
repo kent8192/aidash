@@ -336,7 +336,13 @@ pub(super) async fn child_inputs(
 			layer: child.id,
 			task: child.task_id,
 			before: version(tx, child.base_version_id).await?,
-			after: version(tx, child.result_version_id.ok_or(Error::Forbidden)?).await?,
+			after: version(
+				tx,
+				child.result_version_id.ok_or(Error::Internal(
+					"a child Task Layer has no result version".into(),
+				))?,
+			)
+			.await?,
 		});
 	}
 	Ok(inputs)
@@ -1239,7 +1245,7 @@ pub(crate) async fn mounted(
 		.await
 		.map_err(DbError::from)?
 		.pop()
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Internal("a mounted Task Pod is missing".into()))?;
 	if !matches!(
 		PodState::parse(&pod.state),
 		Some(PodState::Provisioning | PodState::Running)
@@ -1247,13 +1253,17 @@ pub(crate) async fn mounted(
 		return Err(Error::Conflict("stale Task Pod generation".into()));
 	}
 	let mut layer = TaskLayer::objects()
-		.filter(TaskLayer::field_id().eq(pod.layer_id.ok_or(Error::Forbidden)?))
+		.filter(
+			TaskLayer::field_id().eq(pod
+				.layer_id
+				.ok_or(Error::Internal("a Task Pod has no Task Layer".into()))?),
+		)
 		.filter(TaskLayer::field_task_id().eq(fence.task_id))
 		.all_with_executor(&mut *tx)
 		.await
 		.map_err(DbError::from)?
 		.pop()
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Internal("a Task Layer is missing".into()))?;
 	if let Some(p) = &mut layer.boot_patch {
 		let current: LayerPatch = serde_json::from_value(p.0.clone())?;
 		if layer.id != placement.layer_id || placement.patch.as_ref() != Some(&current) {

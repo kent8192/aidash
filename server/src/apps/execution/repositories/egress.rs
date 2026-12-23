@@ -165,7 +165,9 @@ async fn require_active_external_agent_operation(
 		.pool
 		.scoped_with(outside, &scope, async |tx| {
 			if tenant_deletions::is_deleted(&mut **tx, tenant).await? {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::AuthorityChanged,
+				));
 			}
 			let row = CoreOperations::objects()
 				.filter(CoreOperations::field_id().eq(operation_id))
@@ -176,9 +178,13 @@ async fn require_active_external_agent_operation(
 				.await
 				.map_err(reinhardt::core::exception::Error::from)?
 				.pop()
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				))?;
 			if subject.is_some_and(|expected| row.principal != expected) {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				));
 			}
 			// External Agent credentials identify the operation, not a Scratch Space.
 			use reinhardt::query::{
@@ -193,11 +199,15 @@ async fn require_active_external_agent_operation(
 			let node: String = crate::database::native::query(&query)
 				.fetch_optional(&mut **tx)
 				.await?
-				.ok_or(Error::Forbidden)?
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				))?
 				.try_get("node")?;
 			require_writable(tx, tenant, &node).await?;
 			if revoked(tx, tenant, row.run_id).await? {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::AuthorityChanged,
+				));
 			}
 			Ok(node)
 		})
@@ -246,7 +256,9 @@ async fn admit_agent_call<'a>(
 				.and_then(|owner| serde_json::from_value(owner.into()).ok())
 				.ok_or(aidash_application::Error::Unauthorized)?;
 			if !matches!(method, "GET" | "POST" | "PUT" | "DELETE") {
-				return Err(aidash_application::Error::Forbidden);
+				return Err(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				));
 			}
 			let node = require_active_external_agent_operation(
 				outside,
@@ -271,7 +283,9 @@ async fn admit_agent_call<'a>(
 		return Ok(ExternalAgentGatewayAdmission {
 			operation_id,
 			tenant,
-			expires_at: chrono::DateTime::from_timestamp(exp, 0).ok_or(Error::Forbidden)?,
+			expires_at: chrono::DateTime::from_timestamp(exp, 0).ok_or(Error::Internal(
+				"the External Agent token expiry is out of range".into(),
+			))?,
 			destination: store.keyless.destination(CLAUDE_API_ORIGIN)?,
 			credential: None,
 			attach: Attach::Header {
@@ -310,7 +324,11 @@ async fn admit_agent_call<'a>(
 			)
 		}
 		CallSecret::Value { value, attach, .. } => (Some(value), attach, None),
-		_ => return Err(aidash_application::Error::Forbidden),
+		_ => {
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			));
+		}
 	};
 	let destination = store.keyless.destination(CLAUDE_API_ORIGIN)?;
 	let expires_at = chrono::DateTime::from_timestamp(exp, 0).unwrap_or_else(Utc::now);
@@ -426,7 +444,9 @@ async fn space_services(
 ) -> Result<std::collections::BTreeSet<String>> {
 	let space = scratch::read(&mut **tx, &scope.tenant, scope.scratch_space)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
 	if space.state != ScratchState::Active
 		|| space.node.as_str() != scope.node
 		|| tenant_deletions::is_deleted(&mut **tx, &scope.tenant).await?
@@ -434,7 +454,9 @@ async fn space_services(
 			.await?
 			.is_empty()
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		));
 	}
 	require_writable(tx, &scope.tenant, &scope.node).await?;
 	Ok(space.settings.external_services)
@@ -521,7 +543,9 @@ impl ServiceSecrets {
 				cached.secret,
 			));
 		}
-		let base = reqwest::Url::parse(&definition.base_url).map_err(|_| Error::Forbidden)?;
+		let base = reqwest::Url::parse(&definition.base_url).map_err(|_| {
+			Error::Internal("a registered service has an unreadable base URL".into())
+		})?;
 		let destination = Destination {
 			origin: base.origin().ascii_serialization(),
 			path_prefix: aidash_application::tenant_secrets::path_directory(base.path()).to_owned(),
@@ -596,7 +620,9 @@ impl ServiceSecrets {
 		let run = crate::apps::execution::models::Run::read_in(&mut **tx, run, None)
 			.await?
 			.filter(|r| r.is_local(self.store.deployment.as_str()) && r.node.as_str() == scope.node)
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::LocalRunOnly,
+			))?;
 		let grant = AuthorizationExecution::objects()
 			.filter(AuthorizationExecution::field_run_id().eq(run.id))
 			.filter(AuthorizationExecution::field_tenant().eq(scope.tenant.clone()))
@@ -604,13 +630,17 @@ impl ServiceSecrets {
 			.await
 			.map_err(reinhardt::core::exception::Error::from)?
 			.pop()
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			))?;
 		let policy = AuthorizationBundle::lock_snapshot(&mut **tx, &scope.tenant, false).await?;
 		if !crate::apps::identity::repositories::approval_preferences::is_person(
 			&policy.bundle,
 			&grant.root_subject,
 		) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		let owner = aidash_application::oauth_connections::Owner {
 			tenant: scope.tenant.clone(),
@@ -620,7 +650,9 @@ impl ServiceSecrets {
 			.store
 			.oauth_connections
 			.as_ref()
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			))?;
 		if oauth.calls.is_some() {
 			let call = SecretCall {
 				destination: aidash_application::tenant_secrets::endpoint_destination(
@@ -699,10 +731,14 @@ impl ServiceSecrets {
 		query_digest: &str,
 	) -> Result<ExternalAdmission> {
 		if path.len() > 4096 || query_digest.len() != 64 {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			));
 		}
 		// Preparation commands have no Run and get no External service.
-		let run = scope.run_id.ok_or(Error::Forbidden)?;
+		let run = scope.run_id.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 		let store = &self.store;
 		let tenant = TenancyScope::tenant(&scope.id.tenant)?;
 		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
@@ -711,7 +747,9 @@ impl ServiceSecrets {
 					.pool
 					.scoped_with(outside, &tenant, async |tx| {
 						if revoked(tx, &scope.id.tenant, run).await? {
-							return Err(Error::Forbidden);
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::AuthorityChanged,
+							));
 						}
 						let services = space_services(tx, &scope.id).await?;
 						let refusal = |code, available| {
@@ -745,7 +783,9 @@ impl ServiceSecrets {
 						}
 						let destination = store.keyless.destination(&definition.base_url)?;
 						if destination == aidash_domain::keyless::Destination::Forbidden {
-							return Err(Error::Forbidden);
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::PolicyDenied,
+							));
 						}
 						check_service_limits(store, &definition)?;
 						// The Space's daily allowance and the service's own daily share are
@@ -896,13 +936,17 @@ pub(crate) struct ServiceMeter {
 impl ServiceMeter {
 	async fn still_usable(&self, tx: &mut Transaction) -> Result<()> {
 		if revoked(tx, &self.scope.tenant, self.run).await? {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			));
 		}
 		if !space_services(tx, &self.scope)
 			.await?
 			.contains(&self.service.id)
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			));
 		}
 		let approvals = AuthorizationCatalog::objects()
 			.filter(AuthorizationCatalog::field_tenant().eq(self.scope.tenant.clone()))
@@ -920,7 +964,9 @@ impl ServiceMeter {
 				.is_none_or(|value| value.0.is_null())
 		});
 		if !open {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			));
 		}
 		Ok(())
 	}
@@ -966,7 +1012,9 @@ impl ServiceMeter {
 							)
 						})
 						.transpose()?
-						.ok_or(Error::Forbidden)?;
+						.ok_or(Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::NotVisible,
+						))?;
 						let counter = match direction {
 							Direction::Sent => &mut record.sent_bytes,
 							Direction::Received => &mut record.received_bytes,
@@ -1019,7 +1067,9 @@ impl Meter for ServiceMeter {
 		.map_err(Into::into)
 	}
 	async fn charge(&self, direction: Direction, bytes: usize) -> aidash_application::Result<()> {
-		let bytes = i64::try_from(bytes).map_err(|_| aidash_application::Error::Forbidden)?;
+		let bytes = i64::try_from(bytes).map_err(|_| {
+			aidash_application::Error::Internal("the metered byte count is out of range".into())
+		})?;
 		// The bytes already crossed the gateway, so they are recorded whatever
 		// the recheck decides.
 		self.record_and_recheck(direction, bytes, false)
@@ -1033,8 +1083,9 @@ impl Meter for ServiceMeter {
 		_: usize,
 		cumulative: u64,
 	) -> aidash_application::Result<()> {
-		let cumulative =
-			i64::try_from(cumulative).map_err(|_| aidash_application::Error::Forbidden)?;
+		let cumulative = i64::try_from(cumulative).map_err(|_| {
+			aidash_application::Error::Internal("the metered byte count is out of range".into())
+		})?;
 		self.record_and_recheck(direction, cumulative, true)
 			.await
 			.map_err(aidash_application::Error::from)?

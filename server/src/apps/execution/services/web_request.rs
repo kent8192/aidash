@@ -40,7 +40,9 @@ impl Tool for WebRequest {
 		input: Value,
 		_key: &str,
 	) -> Result<Value> {
-		let authority = ctx.home.tool_authority().ok_or(Error::Forbidden)?;
+		let authority = ctx.home.tool_authority().ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 		authority
 			.web_request(outside, &ctx.store, &ctx.run, input)
 			.await

@@ -128,10 +128,11 @@ async fn a_preview_ticket_is_single_use_and_expires(#[future] capability_fixture
 	let host = format!("{}.localhost", label.as_str());
 	gateway(&c).exchange(&host, &ticket).await.unwrap();
 	assert!(
-		matches!(
-			gateway(&c).exchange(&host, &ticket).await.unwrap_err(),
-			aidash_application::Error::Forbidden
-		),
+		gateway(&c)
+			.exchange(&host, &ticket)
+			.await
+			.unwrap_err()
+			.is_forbidden(),
 		"a consumed ticket cannot be exchanged twice"
 	);
 	let expired = "x".repeat(43);
@@ -146,10 +147,11 @@ async fn a_preview_ticket_is_single_use_and_expires(#[future] capability_fixture
 	)
 	.await;
 	assert!(
-		matches!(
-			gateway(&c).exchange(&host, &expired).await.unwrap_err(),
-			aidash_application::Error::Forbidden
-		),
+		gateway(&c)
+			.exchange(&host, &expired)
+			.await
+			.unwrap_err()
+			.is_forbidden(),
 		"an expired ticket cannot be exchanged"
 	);
 	c.close().await;

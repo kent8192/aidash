@@ -63,12 +63,16 @@ async fn with_run_access<T>(
 		// Authority is checked before existence is disclosed: a missing run and a run
 		// outside the caller's immutable grant both answer with the same 403.
 		let unavailable = |error| match error {
-			Error::NotFound(_) => Error::Forbidden,
+			Error::NotFound(_) => {
+				Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible)
+			}
 			error => error,
 		};
 		let run = crate::apps::execution::models::Run::read_in(&mut **access.tx, id, None)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 		execution::inherit_run_authority(access, &run)
 			.await
 			.map_err(unavailable)?;
@@ -222,7 +226,9 @@ async fn dispatch(
 			with_run_access(outside, &f, actor.clone(), id, async |access, run| {
 				let revision = access.snapshot.revision;
 				if admitted.is_some_and(|admitted| admitted != revision) {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::AuthorityChanged,
+					));
 				}
 				if writes {
 					subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;

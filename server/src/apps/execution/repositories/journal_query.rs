@@ -99,7 +99,9 @@ async fn open_record(access: &mut Access, run: Uuid) -> Result<Record> {
 		Err(error) => return Err(error.into()),
 	};
 	if record.data["run"] != json!(run) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	Ok(record)
 }
@@ -124,7 +126,9 @@ async fn receipt_ready(tx: &mut Transaction, record: &Record) -> Result<bool> {
 	use reinhardt::query::{
 		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	};
-	let key = record.data["key"].as_str().ok_or(Error::Forbidden)?;
+	let key = record.data["key"]
+		.as_str()
+		.ok_or(Error::Internal("a journal record has no key".into()))?;
 	let status: Option<String> = crate::database::native::query_scalar(
 		&Query::select()
 			.column(Alias::new("status"))
@@ -143,11 +147,13 @@ async fn send_receipt(
 	transport: &dyn RunnerTransport,
 	record: &Record,
 ) -> Result<()> {
-	let operation = record.data["operation_id"]
-		.as_str()
-		.ok_or(Error::Forbidden)?;
+	let operation = record.data["operation_id"].as_str().ok_or(Error::Internal(
+		"a journal record has no operation id".into(),
+	))?;
 	if record.data["profile"] != "journal_eval" {
-		return Err(Error::Forbidden);
+		return Err(Error::Internal(
+			"a journal record has another runner profile".into(),
+		));
 	}
 	let sid: Uuid = serde_json::from_value(record.data["session_id"].clone())?;
 	acknowledge_runner(
@@ -181,16 +187,22 @@ impl JournalSessions for Admission<'_> {
 	}
 	async fn load(&mut self, run: Uuid) -> Result<Option<Session>> {
 		if run != self.run {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let Some(id) = self.record.data["session_id"].as_str() else {
 			return Ok(None);
 		};
 		Ok(Some(Session {
-			id: Uuid::parse_str(id).map_err(|_| Error::Forbidden)?,
+			id: Uuid::parse_str(id).map_err(|_| {
+				Error::Internal("a journal record has an unreadable session id".into())
+			})?,
 			fingerprint: self.record.data["fingerprint"]
 				.as_str()
-				.ok_or(Error::Forbidden)?
+				.ok_or(Error::Internal(
+					"a journal record has no fingerprint".into(),
+				))?
 				.into(),
 		}))
 	}
@@ -211,7 +223,9 @@ impl JournalSessions for Admission<'_> {
 	}
 	async fn save(&mut self, run: Uuid, session: &Session) -> Result<()> {
 		if run != self.run {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		self.record.data["session_id"] = json!(session.id);
 		self.record.data["fingerprint"] = json!(session.fingerprint);
@@ -294,7 +308,9 @@ pub(crate) async fn execute(
 		return Err(Error::Invalid("JOURNAL_QUERY_UNAVAILABLE".into()));
 	}
 	let text_limit = text_limit(profile.output_bytes)?;
-	let runner_profile = profile.runner.as_ref().ok_or(Error::Forbidden)?;
+	let runner_profile = profile.runner.as_ref().ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotGranted,
+	))?;
 	let snapshot =
 		JournalSource::snapshot(store, tenancy, run.id, target_run.unwrap_or(run.id), range)
 			.await?;
@@ -318,7 +334,12 @@ pub(crate) async fn execute(
 		subjects: access.subjects.clone(),
 		policy_revision: access.snapshot.revision,
 		image: runner_profile.image.clone(),
-		runner_instance: health["instance"].as_str().ok_or(Error::Forbidden)?.into(),
+		runner_instance: health["instance"]
+			.as_str()
+			.ok_or(Error::Internal(
+				"the Runner health answer names no instance".into(),
+			))?
+			.into(),
 		configuration: aidash_domain::registry::rules::digest(&json!([
 			target_run.unwrap_or(run.id),
 			health["probe"]["resources"],
@@ -423,7 +444,7 @@ pub(crate) async fn execute(
 			.as_i64()
 			.unwrap_or(0)
 			.checked_add(1)
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Internal("the journal epoch overflowed".into()))?;
 		scope.record.data["key"] = json!(key);
 		scope.record.data["digest"] = json!(digest);
 		scope.record.data["operation_id"] = json!(Uuid::new_v4());
@@ -435,14 +456,16 @@ pub(crate) async fn execute(
 	let operation: Uuid = serde_json::from_value(scope.record.data["operation_id"].clone())?;
 	let epoch = scope.record.data["epoch"]
 		.as_i64()
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Internal("a journal record has no epoch".into()))?;
 	let admitted = scope.record;
 	access.finish(Ok(())).await?;
 	let cell = Cell {
 		operation,
 		area: run.id,
 		session,
-		runner_instance: health["instance"].as_str().ok_or(Error::Forbidden)?,
+		runner_instance: health["instance"].as_str().ok_or(Error::Internal(
+			"the Runner health answer names no instance".into(),
+		))?,
 		epoch,
 		tenant: &tenant,
 		code,
@@ -594,10 +617,12 @@ async fn finish_discard(
 	let session = record.data["session_id"]
 		.as_str()
 		.and_then(|id| Uuid::parse_str(id).ok())
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Internal("a journal record has no session id".into()))?;
 	record.data["runner_instance"]
 		.as_str()
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Internal(
+			"a journal record has no runner instance".into(),
+		))?;
 	if !stop_session(outside, transport, record, session).await? {
 		return Err(Error::Conflict("JOURNAL_TERMINATION_UNCONFIRMED".into()));
 	}
@@ -647,7 +672,9 @@ pub(crate) async fn acknowledge(
 	let mut access = authorized(store, run).await?;
 	let expected = core_records::get(&mut access, record_id(run.id), "journal_session").await?;
 	if expected.data["run"] != json!(run.id) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	let ready = receipt_ready(access.tx.native_mut(), &expected).await?;
 	access.finish(Ok(())).await?;
@@ -796,12 +823,14 @@ async fn recover(
 		result.data["receipt_pending"] = json!(false);
 	} else if expected.state != DISCARDED {
 		if let Some(session) = expected.data["session_id"].as_str() {
-			let session = Uuid::parse_str(session).map_err(|_| Error::Forbidden)?;
+			let session = Uuid::parse_str(session).map_err(|_| {
+				Error::Internal("a journal record has an unreadable session id".into())
+			})?;
 			if !stop_session(outside, transport, &expected, session).await? {
 				return Err(Error::Conflict("JOURNAL_TERMINATION_UNCONFIRMED".into()));
 			}
 		} else if expected.data["operation_id"].is_string() || expected.data["pending"] == true {
-			return Err(Error::Forbidden);
+			return Err(Error::Internal("a journal operation has no session".into()));
 		}
 	}
 

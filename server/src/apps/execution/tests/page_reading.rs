@@ -570,7 +570,7 @@ async fn web_request_rechecks_the_destination_before_a_redirect_connection() {
 		))
 		.await;
 	assert!(
-		matches!(result, Err(aidash_application::Error::Forbidden)),
+		matches!(&result, Err(error) if error.is_forbidden()),
 		"{result:?}"
 	);
 	first.calls_to("/redirect").assert_count(1);

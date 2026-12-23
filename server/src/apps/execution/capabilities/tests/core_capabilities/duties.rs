@@ -6314,7 +6314,7 @@ async fn topic_trigger_fans_out_with_shared_event_id_and_idempotent_replay(
 	)
 	.await
 	.unwrap_err();
-	assert!(matches!(err, aidash_server::Error::Forbidden), "{err:?}");
+	assert!(err.is_forbidden(), "{err:?}");
 
 	common::replace_policy(&c.f.store, "acme", c.policy.clone()).await;
 

@@ -169,7 +169,9 @@ impl GenerationCreationScope for NativeAssignment<'_> {
 						access
 							.node
 							.as_ref()
-							.ok_or(Error::Forbidden)?
+							.ok_or(Error::Internal(
+								"a generation Request is inserted without a Node".into(),
+							))?
 							.as_str()
 							.to_owned(),
 					)
@@ -519,7 +521,9 @@ impl GenerationAssignmentScope for NativeAssignment<'_> {
 				None,
 			)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 			crate::database::Record::decode(&row)?
 		};
 		Ok(task)

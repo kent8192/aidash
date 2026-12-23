@@ -31,7 +31,9 @@ pub(super) fn recipient_run(
 pub(super) async fn turn(store: &Store, scope: &TenancyScope, card: Uuid) -> Result<()> {
 	let mut tx = store.pool.begin(scope).await?;
 	let Some(tenant) = scope.tenant_name() else {
-		return Err(Error::Forbidden);
+		return Err(Error::Internal(
+			"a settling Card has no Tenant scope".into(),
+		));
 	};
 	crate::authorization::Authorization::load(&mut tx, tenant.as_str()).await?;
 	crate::transactions::gate::read_in(&mut tx).await?;

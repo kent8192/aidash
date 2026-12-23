@@ -37,13 +37,17 @@ pub(super) async fn transfer_questions(
 		.ok_or_else(|| Error::NotFound("run".into()))?;
 
 	if from.tenant != to.tenant {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	if is_remote_run(from)
 		|| is_remote_run(to)
 		|| has_remote_admission(tx, &[from_run, to_run]).await?
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::LocalRunOnly,
+		));
 	}
 	if to.control == RunControl::Cancelled || is_terminal(&to.phase) {
 		return Err(Error::Conflict("run has ended".into()));

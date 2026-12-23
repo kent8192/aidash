@@ -66,7 +66,9 @@ impl Scope<'_> {
 		)
 		.await?
 		.filter(|row| row.message_id == Some(message))
-		.ok_or(Error::Forbidden)
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))
 	}
 	async fn page(
 		&mut self,
@@ -362,7 +364,9 @@ impl FileScopePort for Scope<'_> {
 				let mut source =
 					extraction::BlobSource::new(store, &tenant, &row.sha256, size).await?;
 				if row.object_id.is_none() {
-					source.legacy_content(row.content.ok_or(Error::Forbidden)?)?;
+					source.legacy_content(row.content.ok_or(Error::Internal(
+						"a legacy attachment has no stored content".into(),
+					))?)?;
 				}
 				let mut bytes = source.read_part(offset).await?;
 				bytes.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
@@ -412,7 +416,9 @@ impl FileScopePort for Scope<'_> {
 					// `outbound_to_home`, before any record is made here (ADR 0139, decision 22).
 					// This scope never approves for them, so a call that reached it is refused.
 					if !run.is_local(store.deployment.as_str()) {
-						return Err(NativeError::Forbidden);
+						return Err(NativeError::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::LocalRunOnly,
+						));
 					}
 					// A Subnode member of such a Run is a Run of this Node, but asking this
 					// Tenant's approvers would bypass the Home's person, and the member cannot
@@ -612,9 +618,13 @@ impl FileScopePort for Scope<'_> {
 		use crate::apps::workspaces::models::channel_attachments::ChannelAttachment;
 		use aidash_domain::media::{PageImageSelection, ThreadAttachmentSelection};
 		let store = self.store.ok_or_else(missing)?;
-		let run = self.run.ok_or(Error::Forbidden)?;
+		let run = self.run.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 		if !run.is_local(store.deployment.as_str()) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::LocalRunOnly,
+			));
 		}
 		let record = self
 			.access
@@ -622,8 +632,12 @@ impl FileScopePort for Scope<'_> {
 			.await?;
 		let row = ChannelAttachment::state_in(&mut **self.access.tx, run.thread_id, id)
 			.await?
-			.ok_or(Error::Forbidden)?;
-		let message_id = row.message_id.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
+		let message_id = row.message_id.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
 		if record["message_id"] != serde_json::json!(message_id)
 			|| record["sha256"] != row.sha256
 			|| expected.is_some_and(|d| d != row.sha256)
@@ -635,7 +649,9 @@ impl FileScopePort for Scope<'_> {
 		let tenant = self.access.identity.tenant.clone();
 		let mut source = extraction::BlobSource::new(store, &tenant, &row.sha256, size).await?;
 		if row.object_id.is_none() {
-			source.legacy_content(row.content.ok_or(Error::Forbidden)?)?;
+			source.legacy_content(row.content.ok_or(Error::Internal(
+				"a legacy attachment has no stored content".into(),
+			))?)?;
 		}
 		let Some(view) = self.page(source, target).await? else {
 			return Ok(None);
