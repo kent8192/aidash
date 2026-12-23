@@ -195,7 +195,6 @@ async fn prompt_records_structured_allowance_evidence_without_provider_error_tex
 			json!({"errorKind": "rate_limit", "rateLimit": {"status": "rejected", "resetsAt": 1_800_000_000}}),
 			Some(Some(1_800_000_000)),
 		),
-		(json!({"errorKind": "rate_limit"}), None),
 		(json!({"codexErrorInfo": "rateLimitExceeded"}), None),
 	] {
 		let (client, agent) = tokio::io::duplex(8192);
@@ -946,4 +945,140 @@ async fn a_broker_that_times_out_rejects() {
 	)
 	.await;
 	assert_eq!(outcome, json!({"outcome": "selected", "optionId": "no"}));
+}
+
+#[tokio::test]
+async fn prompt_records_structured_rate_limit_api_key_rejected_and_unknown_reason() {
+	for (code, data, expected_error, expected_payload) in [
+		(
+			super::ErrorCode::INTERNAL_ERROR,
+			json!({"reason": "rate_limited", "retryAfterSecs": 45}),
+			TurnError::RateLimited {
+				retry_after_secs: Some(45),
+			},
+			json!({"phase": "response", "error": "rate_limited", "retryAfterSecs": 45}),
+		),
+		(
+			super::ErrorCode::INTERNAL_ERROR,
+			json!({"errorKind": "rate_limit", "rateLimit": {"retryAfterSecs": 12}}),
+			TurnError::RateLimited {
+				retry_after_secs: Some(12),
+			},
+			json!({"phase": "response", "error": "rate_limited", "retryAfterSecs": 12}),
+		),
+		// Claude reports an ordinary limit with the kind alone.
+		(
+			super::ErrorCode::INTERNAL_ERROR,
+			json!({"errorKind": "rate_limit"}),
+			TurnError::RateLimited {
+				retry_after_secs: None,
+			},
+			json!({"phase": "response", "error": "rate_limited", "retryAfterSecs": null}),
+		),
+		(
+			super::ErrorCode::INTERNAL_ERROR,
+			json!({"httpStatus": 429}),
+			TurnError::RateLimited {
+				retry_after_secs: None,
+			},
+			json!({"phase": "response", "error": "rate_limited", "retryAfterSecs": null}),
+		),
+		(
+			super::ErrorCode::INTERNAL_ERROR,
+			json!({"httpStatus": 503, "retryAfterSecs": 30}),
+			TurnError::RateLimited {
+				retry_after_secs: Some(30),
+			},
+			json!({"phase": "response", "error": "rate_limited", "retryAfterSecs": 30}),
+		),
+		// Without a time to come back, the outage is not a throttle.
+		(
+			super::ErrorCode::INTERNAL_ERROR,
+			json!({"httpStatus": 503}),
+			TurnError::AdapterReason {
+				reason: "service_unavailable".into(),
+				resets_at_unix: None,
+				retry_after_secs: None,
+			},
+			json!({"phase": "response", "error": "service_unavailable"}),
+		),
+		(
+			super::ErrorCode::AUTH_REQUIRED,
+			json!({"reason": "api_key_rejected"}),
+			TurnError::ApiKeyRejected,
+			json!({"phase": "response", "error": "api_key_rejected"}),
+		),
+		(
+			super::ErrorCode::INTERNAL_ERROR,
+			json!({"reason": "vendor_maintenance", "retryAfterSecs": 90}),
+			TurnError::AdapterReason {
+				reason: "vendor_maintenance".into(),
+				resets_at_unix: None,
+				retry_after_secs: Some(90),
+			},
+			json!({"phase": "response", "error": "vendor_maintenance", "retryAfterSecs": 90}),
+		),
+	] {
+		let (client, agent) = tokio::io::duplex(8192);
+		let (stdout, stdin) = split(client);
+		let (events, mut observed) = tokio::sync::mpsc::unbounded_channel();
+		let (result, ()) = tokio::join!(
+			exchange(
+				stdin,
+				stdout,
+				PathBuf::from("/work"),
+				new_prompt(),
+				Duration::from_secs(5),
+				CancellationToken::new(),
+				move |event| {
+					if let TurnEvent::ExternalAgent(record) = event {
+						events.send(record).unwrap();
+					}
+				},
+			),
+			async {
+				let mut agent = Agent::new(agent);
+				let prompt = agent.receive_prompt().await;
+				agent
+					.send(json!({"jsonrpc": "2.0", "id": prompt["id"], "error": {
+						"code": code, "message": "raw provider message", "data": data
+					}}))
+					.await;
+				agent.requests.next_line().await.unwrap();
+			}
+		);
+		assert_eq!(result, Err(expected_error));
+		let queued = observed.try_recv().unwrap();
+		assert_eq!(queued.payload["phase"], "queued");
+		let evidence = observed.try_recv().unwrap();
+		assert_eq!(evidence.method, "session/prompt");
+		assert_eq!(evidence.payload, expected_payload);
+		assert!(observed.try_recv().is_err());
+	}
+}
+
+#[test]
+fn an_adapter_cannot_state_a_host_fact() {
+	for error in [
+		TurnError::UnsupportedVersion(super::ProtocolVersion::V1),
+		TurnError::RestorationUnsupported,
+		TurnError::HistoryUnsupported,
+		TurnError::ModelUnavailable,
+		TurnError::ModelUnconfirmed,
+		TurnError::AuthenticationUnavailable,
+		TurnError::InteractiveAuthenticationRequired,
+		TurnError::CancelledBeforePrompt,
+		TurnError::Disconnected,
+		TurnError::TimedOut,
+		TurnError::Protocol(super::ErrorCode::INTERNAL_ERROR),
+	] {
+		let data = json!({"reason": error.reason(), "retryAfterSecs": 5});
+		assert_eq!(super::classify_error_data(&data), None, "{data}");
+	}
+	assert_eq!(
+		super::classify_error_data(&json!({"reason": "disconnected", "httpStatus": 429})),
+		Some(TurnError::RateLimited {
+			retry_after_secs: None
+		})
+	);
 }

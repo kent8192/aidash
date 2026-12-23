@@ -335,25 +335,21 @@ async fn immutable_attachment_integrity_is_required_even_after_a_complete_messag
 	assert_eq!(scope.calls.last(), Some(&("attachments", id(2))));
 }
 #[rstest]
-#[case::unsupported_type(true)]
-#[case::bad_signature(false)]
+#[case::shown(true)]
+#[case::not_shown(false)]
 #[tokio::test]
-async fn media_type_and_signature_rejection_keep_the_domain_error(
+async fn a_bad_signature_keeps_the_domain_error(
 	mut scope: Scope,
-	model: ModelConfig,
-	#[case] unsupported: bool,
+	mut model: ModelConfig,
+	#[case] shown: bool,
 ) {
-	let bytes = if unsupported {
-		image().content
-	} else {
-		b"not an image".to_vec()
-	};
-	scope
-		.rows
-		.insert(id(1), vec![attachment("saved", "image/unsupported", bytes)]);
-	if !unsupported {
-		scope.rows.get_mut(&id(1)).unwrap()[0].media_type = "image/png".into();
+	if !shown {
+		model.modalities = vec!["text".into()];
 	}
+	scope.rows.insert(
+		id(1),
+		vec![attachment("saved", "image/png", b"not an image".to_vec())],
+	);
 	let error = load(&mut scope, id(10), &[(1, id(1))], &model)
 		.await
 		.err()
@@ -524,7 +520,11 @@ fn file_scope() -> FileScope {
 	}
 }
 async fn selected(scope: &mut FileScope, selections: &[ModelMedia]) -> Result<Vec<ContentPart>> {
-	super::selected(scope, MediaRequest::Selected(selections)).await
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::selected(outside, scope, MediaRequest::Selected(selections)).await,
+	))
+	.await
 }
 
 fn selection(scope: &FileScope, file_id: Uuid) -> ModelMedia {
@@ -1081,4 +1081,144 @@ async fn registered_image_cap_defers_whole_run_messages(mut scope: Scope, mut mo
 		));
 	}
 	assert_eq!(batch.parts.iter().filter(|part| part.is_image()).count(), 1);
+}
+
+/// The same attachments through the metadata path, which reads no content.
+struct Metas(Scope);
+#[async_trait]
+impl MediaAttachments for Metas {
+	async fn attachments(&mut self, _: Uuid, _: Uuid) -> Result<Vec<MediaAttachment>> {
+		panic!("the metadata path reads no attachment content")
+	}
+	async fn attachment_metas(
+		&mut self,
+		thread: Uuid,
+		message: Uuid,
+	) -> Result<Option<Vec<crate::ports::execution::media::MediaAttachmentMeta>>> {
+		let rows = self.0.attachments(thread, message).await?;
+		Ok(Some(
+			rows.into_iter()
+				.map(|file| crate::ports::execution::media::MediaAttachmentMeta {
+					id: file.id,
+					filename: file.filename,
+					media_type: file.media_type,
+					sha256: file.sha256,
+					size_bytes: file.size_bytes,
+					header: file.content.into_iter().take(12).collect(),
+					source: aidash_domain::media::MediaSource::LegacyInlineAttachment {
+						attachment_id: file.id,
+						message_id: message,
+					},
+				})
+				.collect(),
+		))
+	}
+	async fn wav_rendition(&mut self, _: Uuid, _: &MediaAttachment) -> Result<Vec<u8>> {
+		panic!("nothing here converts")
+	}
+}
+
+#[derive(Clone, Copy)]
+enum Reads {
+	/// The model reads text alone.
+	Text,
+	/// Its one route takes audio alone.
+	AudioRoute,
+	/// Each route takes one of the two formats.
+	SeparateRoutes,
+	/// One route takes both.
+	Both,
+}
+
+/// Every attachment the model is not shown becomes a reference after the
+/// media, the message is delivered, and what a route takes is still shown.
+/// Each media reference keeps its own label and content (#1443).
+#[rstest]
+#[case::text(Reads::Text, &[])]
+#[case::audio_route(Reads::AudioRoute, &["saved.mp3"])]
+#[case::separate_routes(Reads::SeparateRoutes, &["saved.png"])]
+#[case::both(Reads::Both, &["saved.png", "saved.mp3"])]
+#[tokio::test]
+async fn what_the_model_is_not_shown_is_referenced_after_the_media(
+	mut scope: Scope,
+	mut model: ModelConfig,
+	#[case] reads: Reads,
+	#[case] shown: &[&str],
+	#[values(false, true)] handles: bool,
+) {
+	match reads {
+		Reads::Text => {
+			model.modalities = vec!["text".into()];
+			model.media_routes.clear();
+		}
+		Reads::AudioRoute => model.media_routes = vec![routes(vec!["mp3".into()])],
+		Reads::SeparateRoutes => {
+			model.media_routes = vec![routes(vec!["image/png".into()]), routes(vec!["mp3".into()])];
+		}
+		Reads::Both => {}
+	}
+	let document = |name: &str, media_type: &str| attachment(name, media_type, b"{}".to_vec());
+	scope.rows.insert(
+		id(1),
+		vec![
+			document("manifest.json", "application/json"),
+			document("drawing.svg", "image/svg+xml"),
+			image(),
+			audio(),
+		],
+	);
+	scope.rows.insert(
+		id(2),
+		vec![document("late.bin", "application/octet-stream")],
+	);
+	let messages = [(7, id(1)), (9, id(2))];
+	let output = if handles {
+		load(&mut Metas(scope), id(10), &messages, &model).await
+	} else {
+		load(&mut scope, id(10), &messages, &model).await
+	}
+	.unwrap();
+	assert_eq!(output.through_seq, Some(9));
+	assert!(!output.has_more);
+	assert_eq!(output.references.len(), shown.len());
+	let (media, notices) = output.parts.split_at(shown.len() * 2);
+	for ((pair, (_, reference)), name) in media.chunks(2).zip(&output.references).zip(shown) {
+		assert_eq!(reference.name, *name);
+		assert!(
+			matches!(&pair[0], ContentPart::Text(label) if *label == format!("Run message 7 attachment: {name}"))
+		);
+		assert!(!matches!(pair[1], ContentPart::Text(_)));
+	}
+	let notices: Vec<_> = notices
+		.iter()
+		.map(|part| match part {
+			ContentPart::Text(text) => text.as_str(),
+			_ => panic!("only references follow the media"),
+		})
+		.collect();
+	let mut expected = vec![(7, "manifest.json"), (7, "drawing.svg")];
+	expected.extend(
+		["saved.png", "saved.mp3"]
+			.into_iter()
+			.filter(|name| !shown.contains(name))
+			.map(|name| (7, name)),
+	);
+	expected.push((9, "late.bin"));
+	assert_eq!(notices.len(), expected.len());
+	for (notice, (seq, name)) in notices.iter().zip(expected) {
+		assert!(
+			notice.starts_with(&format!("Run message {seq} attachment: {name:?} (")),
+			"{notice}"
+		);
+		assert!(
+			notice.contains(&format!("attachment_copy id={}", id(99))),
+			"{notice}"
+		);
+		let described = name.ends_with(".png") || name.ends_with(".svg");
+		assert_eq!(
+			notice.contains("Image Description"),
+			described && matches!(reads, Reads::Text),
+			"{notice}"
+		);
+	}
 }

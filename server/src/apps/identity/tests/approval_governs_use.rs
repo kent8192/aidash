@@ -199,17 +199,21 @@ impl World {
 			.into_iter()
 			.find(|binding| binding.entry_id == id && binding.entry_version == version)
 			.unwrap();
-		authorization
-			.set_catalog(
-				"acme",
-				&node.node,
-				&entity(id, version),
-				current.revision,
-				enabled,
-				"deployment_administrator",
-			)
-			.await
-			.unwrap();
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			authorization
+				.set_catalog(
+					outside,
+					"acme",
+					&node.node,
+					&entity(id, version),
+					current.revision,
+					enabled,
+					"deployment_administrator",
+				)
+				.await
+		}))
+		.await
+		.unwrap();
 	}
 
 	async fn add_policies(&self, subject: Option<&str>, policies: Vec<Value>) {

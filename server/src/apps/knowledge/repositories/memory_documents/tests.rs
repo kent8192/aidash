@@ -238,6 +238,8 @@ async fn index_provenance_distinguishes_grants_and_survives_snapshot_purge(
 					confirmed_by: "alice".into(),
 					confirmed_at: Utc::now(),
 					superseded_by: None,
+					cleared_at: None,
+					cleared_by: None,
 					inherited_provenance: vec![provenance].into(),
 					erased_at: None,
 				},

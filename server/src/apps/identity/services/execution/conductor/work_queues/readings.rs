@@ -2,7 +2,7 @@
 use super::*;
 use aidash_domain::topology::{EvidenceRequirement, work_queue::execution::FirstReading};
 use aidash_domain::{
-	media::{IndependentReadingReceipt, MediaSourceRef},
+	media::{IndependentReadingReceipt, MediaSourceRef, PageImageOrigin, PageImageSelection},
 	topology::EvidenceSource,
 };
 
@@ -22,16 +22,25 @@ pub(super) fn pages(exec: &ItemExecution, who: &str) -> Vec<(EvidenceSource, u32
 		.collect()
 }
 
-fn committed(
+fn canonical_source(source: &EvidenceSource) -> Option<MediaSourceRef> {
+	match source {
+		EvidenceSource::Bound(target) => Some(target.clone()),
+		EvidenceSource::LegacyUnqualified(raw) => MediaSourceRef::legacy_drive(raw),
+		EvidenceSource::Input => None,
+	}
+}
+
+fn committed_reading<'a>(
 	exec: &ItemExecution,
-	readings: &[FirstReading],
+	readings: &'a [FirstReading],
 	id: &str,
 	source: &EvidenceSource,
 	page: u32,
-) -> bool {
-	readings.iter().any(|r| {
+) -> Option<&'a FirstReading> {
+	let target = canonical_source(source)?;
+	readings.iter().rev().find(|r| {
 		r.participant == id
-			&& source.bound() == Some(&r.image.origin.source_ref())
+			&& r.image.origin.source_ref() == target
 			&& r.image.page == page
 			&& exec
 				.participants
@@ -39,6 +48,16 @@ fn committed(
 				.and_then(ItemParticipant::source)
 				.as_ref() == Some(&r.origin)
 	})
+}
+
+fn committed(
+	exec: &ItemExecution,
+	readings: &[FirstReading],
+	id: &str,
+	source: &EvidenceSource,
+	page: u32,
+) -> bool {
+	committed_reading(exec, readings, id, source, page).is_some()
 }
 
 pub(super) fn waiting(exec: &ItemExecution, who: &str) -> bool {
@@ -51,9 +70,23 @@ fn still_waiting(exec: &ItemExecution, readings: &[FirstReading], who: &str) -> 
 				source,
 				page,
 				participants,
-			} => participants
-				.iter()
-				.any(|id| !committed(exec, readings, id, source, *page)),
+			} => {
+				let mut runs = BTreeSet::new();
+				let mut shared = None;
+				for id in participants {
+					let Some(r) = committed_reading(exec, readings, id, source, *page) else {
+						return true;
+					};
+					if !runs.insert(r.origin.run) {
+						return true;
+					}
+					let read = version(&r.image);
+					if *shared.get_or_insert(read) != read {
+						return true;
+					}
+				}
+				false
+			}
 			_ => false,
 		})
 }
@@ -76,6 +109,7 @@ pub(super) fn stage(prog: &mut aidash_domain::topology::journal::ItemExecutionPr
 			prog.pending_notices.push(PendingItemNotice {
 				recipient: Some(id),
 				messages: vec![],
+				pieces: Vec::new(),
 			});
 		}
 	}
@@ -92,6 +126,49 @@ pub(super) fn instruction(pages: &[(EvidenceSource, u32)]) -> String {
 	)
 }
 
+/// The message to a reader whose committed page was read in an older version.
+pub(super) const READ_AGAIN: &str = "An assigned page has changed since you transcribed it, so your first reading of it was withdrawn. View its page image again with file_read, then submit your transcription of that version with work_return and independent_reading.";
+
+pub(super) struct Submitted {
+	pub receipt: IndependentReadingReceipt,
+	/// The readers, with their Runs, that must read the page again.
+	pub outdated: Vec<(String, Uuid)>,
+}
+
+/// What tells two versions of a page image apart.
+fn version(image: &PageImageSelection) -> (&PageImageOrigin, &str, &str) {
+	(&image.origin, &image.source_digest, &image.page_image)
+}
+
+/// The page image the Run saw last.
+fn viewed<'a>(run: &'a Run, source: &MediaSourceRef, page: u32) -> Option<&'a PageImageSelection> {
+	run.context
+		.accepted_page_images
+		.iter()
+		.rev()
+		.find(|image| image.origin.source_ref() == *source && image.page == page)
+}
+
+/// Whether the page image a submission transcribes still shows the file as it
+/// is now. Only a Drive file changes under its name.
+pub(super) async fn is_current(access: &mut Access, run: &Run, input: &Value) -> Result<bool> {
+	let selector = &input["independent_reading"];
+	let (Ok(source), Some(page)) = (
+		serde_json::from_value::<MediaSourceRef>(selector["source"].clone()),
+		selector["page"]
+			.as_u64()
+			.and_then(|n| u32::try_from(n).ok()),
+	) else {
+		return Ok(true); // `submit` refuses it.
+	};
+	let Some(PageImageOrigin::Drive { entry_id, .. }) =
+		viewed(run, &source, page).map(|image| &image.origin)
+	else {
+		return Ok(true);
+	};
+	crate::apps::drives::repository::is_live_entry(access, *entry_id).await
+}
+
 pub(super) fn submit(
 	exec: &ItemExecution,
 	prog: &mut aidash_domain::topology::journal::ItemExecutionProgress,
@@ -99,7 +176,8 @@ pub(super) fn submit(
 	who: &str,
 	op: &str,
 	input: &Value,
-) -> Result<IndependentReadingReceipt> {
+	current: bool,
+) -> Result<Submitted> {
 	let origin = exec
 		.participants
 		.get(who)
@@ -129,26 +207,61 @@ pub(super) fn submit(
 		.as_str()
 		.filter(|t| !t.trim().is_empty())
 		.ok_or(Error::Forbidden)?;
-	let key = (source.to_owned(), page);
-	if !pages(exec, who).contains(&key)
-		|| !run.context.independent_pages.contains(&(target, page))
+	let assigned = pages(exec, who)
+		.iter()
+		.any(|(s, p)| *p == page && canonical_source(s).as_ref() == Some(&target));
+	if !assigned
+		|| !run
+			.context
+			.independent_pages
+			.contains(&(target.clone(), page))
 		|| committed(exec, &exec.readings, who, &source, page)
 	{
 		return Err(Error::Refused(
 			"A first reading must be assigned and submitted exactly once.".into(),
 		));
 	}
-	let image = run
-		.context
-		.accepted_page_images
+	let image = viewed(run, &target, page).ok_or_else(|| {
+		Error::Refused("View the assigned page image before submitting its transcription.".into())
+	})?;
+	// Readers compare one version of a page. When the file changed between two
+	// readings, the reader of the older version starts over; otherwise both would
+	// wait for a version that the other can never commit.
+	let other_version = |r: &FirstReading| {
+		r.participant != who
+			&& r.image.origin.source_ref() == target
+			&& r.image.page == page
+			&& version(&r.image) != version(image)
+			&& exec
+				.participants
+				.get(r.participant.as_str())
+				.and_then(ItemParticipant::source)
+				.as_ref() == Some(&r.origin)
+	};
+	let outdated: Vec<_> = prog
+		.readings
 		.iter()
-		.rev()
-		.find(|image| source.bound() == Some(&image.origin.source_ref()) && image.page == page)
-		.ok_or_else(|| {
-			Error::Refused(
-				"View the assigned page image before submitting its transcription.".into(),
-			)
-		})?;
+		.filter(|r| other_version(r))
+		.map(|r| (r.participant.clone(), r.origin.run))
+		.collect();
+	if !outdated.is_empty() && !current {
+		return Err(Error::Refused(
+			"The assigned page has changed since you viewed it. View its page image again with file_read, then submit the transcription of that version.".into(),
+		));
+	}
+	prog.readings.retain(|r| !other_version(r));
+	for (reader, _) in &outdated {
+		super::push_progress_event(
+			prog,
+			"reading_withdrawn",
+			Some(reader.clone()),
+			None,
+			None,
+			None,
+			None,
+			Some("The page changed before every reader had committed it.".into()),
+		);
+	}
 	prog.readings.push(FirstReading {
 		origin,
 		participant: who.into(),
@@ -165,7 +278,10 @@ pub(super) fn submit(
 		None,
 		None,
 	);
-	Ok(receipt(exec, prog, who))
+	Ok(Submitted {
+		receipt: receipt(exec, prog, who),
+		outdated,
+	})
 }
 fn receipt(
 	exec: &ItemExecution,
@@ -179,7 +295,9 @@ fn receipt(
 		return IndependentReadingReceipt::MorePages;
 	}
 	if still_waiting(exec, &prog.readings, who) {
-		return IndependentReadingReceipt::WaitingForPeers { wait_seconds: 3600 };
+		return IndependentReadingReceipt::WaitingForPeers {
+			wait_seconds: aidash_domain::BoundedWaitSeconds::TEAM_CEILING,
+		};
 	}
 	prog.pending_notices.append(&mut prog.deferred_notices);
 	IndependentReadingReceipt::AllReleased
@@ -192,15 +310,22 @@ pub(super) async fn release(access: &mut Access, run_id: Uuid) -> Result<()> {
 	}
 	run.context.independent_pages.clear();
 	run.context.unresolved_independent_pages.clear();
-	native::query(
-		&Query::update()
-			.table(Alias::new("task_executions"))
-			.value(Alias::new("context"), serde_json::to_value(&run.context)?)
-			.and_where(Expr::col("id").eq(Expr::value(run_id)))
-			.to_string(PostgresQueryBuilder),
+	let context = serde_json::to_value(&run.context)?;
+	crate::database::lock_order::execute_update_for_mode(
+		&mut **access.tx,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(run_id)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(Alias::new("context"), context)
+				.and_where(Expr::col("id").eq(Expr::value(run_id)));
+		},
 	)
-	.execute(&mut **access.tx)
 	.await?;
+	// Wake a peer parked in WaitingForPeers even when it has no deferred notice.
+	RunInput::request_wake(&mut **access.tx, run_id, "independent_reading_released").await?;
 	Ok(())
 }
 
@@ -208,7 +333,12 @@ pub(super) async fn release(access: &mut Access, run_id: Uuid) -> Result<()> {
 mod tests {
 	use super::*;
 	use IndependentReadingReceipt::*;
-	use aidash_domain::media::{PageImageOrigin, PageImageSelection};
+
+	fn result_waiting() -> IndependentReadingReceipt {
+		WaitingForPeers {
+			wait_seconds: aidash_domain::BoundedWaitSeconds::TEAM_CEILING,
+		}
+	}
 	#[test]
 	fn both_readers_must_commit_both_pages_before_release() {
 		let mut exec = ItemExecution::new("item", 1, BTreeSet::new());
@@ -234,17 +364,25 @@ mod tests {
 					attempts: 1,
 					wait_reason: None,
 					role_prompt: None,
+					external_agent: None,
 				},
 			);
 		}
 		exec.deferred_notices.push(PendingItemNotice {
 			recipient: Some("a".into()),
 			messages: vec!["compare".into()],
+			pieces: Vec::new(),
 		});
 		for (who, page, expected) in [
 			("a", 2, MorePages),
 			("b", 1, MorePages),
-			("a", 1, WaitingForPeers { wait_seconds: 3600 }),
+			(
+				"a",
+				1,
+				WaitingForPeers {
+					wait_seconds: aidash_domain::BoundedWaitSeconds::TEAM_CEILING,
+				},
+			),
 			("b", 2, AllReleased),
 		] {
 			let image = PageImageSelection {
@@ -271,11 +409,121 @@ mod tests {
 				serde_json::from_value::<IndependentReadingReceipt>(json!(result)).unwrap(),
 				expected
 			);
+			// An incomplete reading goes on at once: no wait length, no wait
+			// (ADR 0240 defect #8).
+			let outcome = aidash_domain::ToolOutcome::IndependentReading(result);
+			assert_eq!(
+				outcome.continuation() == aidash_domain::ToolContinuation::Continue,
+				expected != result_waiting()
+			);
+			if expected == MorePages {
+				assert!(outcome.receipt().get("wait_seconds").is_none());
+			}
 			assert_eq!(waiting(&exec, "a"), expected != AllReleased);
 			assert_eq!(
 				exec.pending_notices.len(),
 				usize::from(expected == AllReleased)
 			);
 		}
+	}
+
+	#[test]
+	fn a_reader_of_an_older_version_reads_the_page_again() {
+		let source = MediaSourceRef::drive("able-oak-abcd1234", "book.pdf").unwrap();
+		let mut exec = ItemExecution::new("item", 1, BTreeSet::new());
+		exec.evidence_requirements
+			.push(EvidenceRequirement::IndependentReading {
+				source: EvidenceSource::Bound(source.clone()),
+				participants: vec!["a".into(), "b".into()],
+				page: 1,
+			});
+		let mut runs = BTreeMap::new();
+		for who in ["a", "b"] {
+			let task = Uuid::new_v4();
+			let mut run = Run {
+				id: Uuid::new_v4(),
+				task_id: task,
+				thread_id: Uuid::new_v4(),
+				node: "brave-otter-k3m9q2xa".parse().unwrap(),
+				home_node: "aidash://journal".into(),
+				agent_id: "reader".into(),
+				agent_version: "1.0.0".into(),
+				state_version: Default::default(),
+				state: aidash_domain::run_state::RunState::Thinking(Default::default()),
+				recovery: Default::default(),
+				control: aidash_domain::RunControl::Active,
+				context: Default::default(),
+				step: 0,
+				revision: 1,
+				observed_input_seq: 0,
+				ledger_worker_ready: true,
+				control_revision: 0,
+				control_source: Default::default(),
+				causes: Default::default(),
+				lease_owner: None,
+				updated_at: chrono::Utc::now(),
+			};
+			run.context.independent_pages = vec![(source.clone(), 1)];
+			exec.participants.insert(
+				who.into(),
+				ItemParticipant {
+					name: who.into(),
+					kind: ItemParticipantKind::Agent,
+					task,
+					run: Some(run.id),
+					status: ItemParticipantStatus::Working,
+					attempts: 1,
+					wait_reason: None,
+					role_prompt: None,
+					external_agent: None,
+				},
+			);
+			runs.insert(who, run);
+		}
+		let (old, new) = (Uuid::new_v4(), Uuid::new_v4());
+		// The file changes from `old` to `new` after both readers viewed `old`, or one did.
+		let mut read = |who: &str, viewed: Uuid| {
+			let run = runs.get_mut(who).unwrap();
+			run.context.accepted_page_images.push(PageImageSelection {
+				origin: PageImageOrigin::Drive {
+					node: "able-oak-abcd1234".into(),
+					path: "book.pdf".into(),
+					entry_id: viewed,
+				},
+				source_digest: viewed.to_string(),
+				page_image: format!("png-{viewed}"),
+				visual: None,
+				page: 1,
+			});
+			let input =
+				json!({"content": "text", "independent_reading": {"source": source, "page": 1}});
+			let mut prog = ItemExecutionProgress::from_execution(&exec);
+			let result = submit(
+				&exec,
+				&mut prog,
+				run,
+				who,
+				"work_return",
+				&input,
+				viewed == new,
+			);
+			if result.is_ok() {
+				prog.apply_to(&mut exec);
+			}
+			let readings = exec.readings.len();
+			result.map(|done| {
+				let outdated: Vec<_> = done.outdated.into_iter().map(|(who, _)| who).collect();
+				(done.receipt, outdated, readings)
+			})
+		};
+		assert_eq!(read("a", old).unwrap(), (result_waiting(), vec![], 1));
+		// The newer version wins, and only the other reader starts over.
+		assert_eq!(
+			read("b", new).unwrap(),
+			(result_waiting(), vec!["a".to_owned()], 1)
+		);
+		// The same old image is refused instead of withdrawing the current reading.
+		assert!(matches!(read("a", old), Err(Error::Refused(_))));
+		assert_eq!(read("a", new).unwrap(), (AllReleased, vec![], 2));
 	}
 }

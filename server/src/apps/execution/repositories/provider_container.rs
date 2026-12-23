@@ -3,11 +3,15 @@ use super::super::models::{
 	Run,
 	states::{RunControl, RunPhase},
 };
-use crate::{Error, Result, store::Store};
+use crate::{
+	Error, Result,
+	database::lock_order::{self, LockKey, LockMode, LockResource},
+	store::Store,
+};
 use aidash_application::tenancy::TenancyScope;
 use reinhardt::{
-	core::exception::Error as FrameworkError,
 	db::orm::{Json, Model},
+	query::{Alias, ColumnRef, Expr, ExprTrait, Query},
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -15,25 +19,29 @@ use uuid::Uuid;
 impl Store {
 	pub(crate) async fn provider_container(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		run: Uuid,
 		network_policy: &Value,
 	) -> Result<String> {
 		aidash_domain::tool::provider_tools::validate_network_policy(network_policy)?;
 		self.control_pool
-			.atomic(&TenancyScope::tenant(tenant)?, async |tx| {
-				let row = Run::objects()
-					.filter(Run::field_tenant().eq(tenant))
-					.filter(Run::field_id().eq(run))
-					// Only the pin changes, never the key: NO KEY UPDATE leaves the
-					// Run's foreign-key checks free (#1823).
-					.select_for_update()
-					.no_key()
-					.all_with_executor(tx)
-					.await
-					.map_err(FrameworkError::from)?
-					.pop()
-					.ok_or_else(|| Error::NotFound("Run".into()))?;
+			.atomic_with(outside, &TenancyScope::tenant(tenant)?, async |tx| {
+				let row: Run = lock_order::queries::query_optional_model(
+					tx,
+					LockResource::TaskExecutions,
+					vec![LockKey::Uuid(run)],
+					LockMode::NoKeyUpdate,
+					None,
+					Query::select()
+						.column(ColumnRef::Asterisk)
+						.from(Alias::new(Run::table_name()))
+						.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+						.and_where(Expr::col("id").eq(Expr::value(run)))
+						.to_owned(),
+				)
+				.await?
+				.ok_or_else(|| Error::NotFound("Run".into()))?;
 				if row.control != RunControl::Active
 					|| matches!(
 						row.phase,
@@ -54,11 +62,24 @@ impl Store {
 				let id = format!("aidash_{}", run.simple());
 				let pin = Some(Json(json!({"id":id,"network_policy":network_policy})));
 				// Update only the pin, preserving the worker's revision/lease and concurrent inputs.
-				Run::objects()
-					.filter(Run::field_tenant().eq(tenant))
-					.filter(Run::field_id().eq(run))
-					.update_fields_with_conn(tx, [(Run::field_provider_container(), pin)])
-					.await?;
+				lock_order::execute_update_for_mode(
+					tx,
+					LockResource::TaskExecutions,
+					vec![LockKey::Uuid(run)],
+					LockMode::NoKeyUpdate,
+					true,
+					|update| {
+						update
+							.value(
+								Alias::new("provider_container"),
+								serde_json::to_value(pin.as_ref().map(|p| &p.0))
+									.expect("provider container serializes"),
+							)
+							.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+							.and_where(Expr::col("id").eq(Expr::value(run)));
+					},
+				)
+				.await?;
 				Ok(id)
 			})
 			.await

@@ -9,8 +9,7 @@ use crate::{
 use aidash_application::ports::blob_store::{BlobReader, BlobStore, PutResult};
 use aidash_domain::capabilities::Digest;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockBehavior, LockType, PostgresQueryBuilder, Query,
-	QueryStatementBuilder,
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use std::{
 	sync::{
@@ -370,14 +369,20 @@ async fn a_busy_upload_cannot_supply_a_version_check(#[future] database: Databas
 	let upload = Box::pin(Upload::new(&db, PNG)).await;
 	let paused = upload.pause().await;
 	let mut tx = db.begin_fixture().await;
-	let hold = Query::select()
-		.column(Alias::new("id"))
-		.from(Alias::new("core_tus_uploads"))
-		.and_where(Expr::col("id").eq(Expr::value(upload.id)))
-		.lock(LockType::Update)
-		.lock_behavior(LockBehavior::Nowait)
-		.to_string(PostgresQueryBuilder);
-	native::query(&hold).fetch_one(&mut *tx).await.unwrap();
+	crate::database::lock_order::query_one(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::CoreTusUploads,
+		vec![crate::database::lock_order::LockKey::Uuid(upload.id)],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("core_tus_uploads"))
+			.and_where(Expr::col("id").eq(Expr::value(upload.id)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
 	let result = tokio::time::timeout(WAIT, paused.resume()).await.unwrap();
 	tx.rollback().await.unwrap();
 	assert!(
@@ -448,7 +453,13 @@ async fn concurrent_claim_replays_the_committed_attachment_once(
 	// request unpolled until the second has committed the claim.
 	resume.send(()).unwrap();
 	done.await.unwrap();
-	let winner = upload.attach().await.unwrap();
+	// The first request still holds this task's OutsideTx root, so the second
+	// request runs on a task of its own, as another HTTP request does.
+	let second = {
+		let (channels, thread, input) = (upload.channels.clone(), upload.thread, upload.input());
+		tokio::spawn(async move { channels.attach_upload(thread, input).await })
+	};
+	let winner = second.await.unwrap().unwrap();
 	assert_eq!(request.await.unwrap().id, winner.id);
 	upload.assert_published(&db, winner.id).await;
 }
@@ -503,18 +514,89 @@ impl BlobStore for ObservedBlobs {
 		self.calls.fetch_add(1, Ordering::SeqCst);
 		self.inner.delete_tenant(tenant).await
 	}
+	async fn put_if_absent_at(
+		&self,
+		io: aidash_application::ports::blob_store::OutsideIo<'_>,
+		tenant: &str,
+		digest: aidash_domain::capabilities::Digest,
+		size: u64,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
+		input: aidash_application::ports::blob_store::BlobReader,
+	) -> aidash_application::Result<aidash_application::ports::blob_store::PutResult> {
+		self.inner
+			.put_if_absent_at(io, tenant, digest, size, generation, input)
+			.await
+	}
+	async fn get_at(
+		&self,
+		io: aidash_application::ports::blob_store::OutsideIo<'_>,
+		tenant: &str,
+		digest: aidash_domain::capabilities::Digest,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
+		range: Option<std::ops::Range<u64>>,
+	) -> aidash_application::Result<Option<aidash_application::ports::blob_store::BlobReader>> {
+		self.inner
+			.get_at(io, tenant, digest, generation, range)
+			.await
+	}
+	async fn exists_at(
+		&self,
+		io: aidash_application::ports::blob_store::OutsideIo<'_>,
+		tenant: &str,
+		digest: aidash_domain::capabilities::Digest,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
+	) -> aidash_application::Result<bool> {
+		self.inner.exists_at(io, tenant, digest, generation).await
+	}
+	async fn delete_at(
+		&self,
+		io: aidash_application::ports::blob_store::OutsideIo<'_>,
+		tenant: &str,
+		digest: aidash_domain::capabilities::Digest,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
+	) -> aidash_application::Result<()> {
+		self.inner.delete_at(io, tenant, digest, generation).await
+	}
+	async fn stage_stream_at(
+		&self,
+		io: aidash_application::ports::blob_store::OutsideIo<'_>,
+		tenant: &str,
+		input: aidash_application::ports::blob_store::BlobReader,
+	) -> aidash_application::Result<aidash_application::ports::blob_store::StagedBlob> {
+		self.inner.stage_stream_at(io, tenant, input).await
+	}
+	async fn publish_staged_at(
+		&self,
+		io: aidash_application::ports::blob_store::OutsideIo<'_>,
+		staged: aidash_application::ports::blob_store::StagedBlob,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
+	) -> aidash_application::Result<aidash_application::ports::blob_store::PutResult> {
+		self.inner.publish_staged_at(io, staged, generation).await
+	}
+	async fn abort_staged_at(
+		&self,
+		io: aidash_application::ports::blob_store::OutsideIo<'_>,
+		staged: aidash_application::ports::blob_store::StagedBlob,
+	) -> aidash_application::Result<()> {
+		self.inner.abort_staged_at(io, staged).await
+	}
 }
 
 async fn try_policy_lock(db: &DatabaseFixture) -> Result<i64> {
 	let mut tx = db.begin_fixture().await;
-	let policy = Query::select()
-		.column(Alias::new("revision"))
-		.from(Alias::new("authorization_bundles"))
-		.and_where(Expr::col("tenant").eq("acme"))
-		.lock(LockType::Update)
-		.lock_behavior(LockBehavior::Nowait)
-		.to_string(PostgresQueryBuilder);
-	let result = native::query_scalar(&policy).scalar_one(&mut *tx).await;
+	let result = crate::database::lock_order::scalar_one(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::AuthorizationBundles,
+		vec![crate::database::lock_order::LockKey::Text("acme".into())],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		Query::select()
+			.column(Alias::new("revision"))
+			.from(Alias::new("authorization_bundles"))
+			.and_where(Expr::col("tenant").eq("acme"))
+			.to_owned(),
+	)
+	.await;
 	tx.rollback().await.unwrap();
 	result
 }
@@ -565,34 +647,60 @@ async fn recheck_and_adoption_rollback_together_under_the_policy_lock(
 	let db = database.await;
 	let upload = Box::pin(Upload::new(&db, PNG)).await;
 	let input = upload.input();
-	let open = || upload.channels.open(upload.thread, "message.create", true);
-	let (runtime, mut read, guard) = open().await.unwrap();
-	let step = attachments::from_upload(
-		&runtime.store,
-		&mut read,
-		None,
-		upload.thread,
-		&input,
-		guard.original_home,
-	)
-	.await
-	.unwrap();
-	let attachments::UploadStep::Decoding(job) = step else {
-		panic!("eligible PNG was adopted inside the read");
-	};
-	let decoded = job.measure(read).await.unwrap();
-	assert_eq!(try_policy_lock(&db).await.unwrap(), 1);
-	let (runtime, mut adoption, _guard) = open().await.unwrap();
-	let attachment = decoded
-		.attach(&runtime.store, &mut adoption, upload.thread, &input)
-		.await
-		.unwrap();
-	assert_eq!(attachment.filename, "private.png");
-	let error = try_policy_lock(&db).await.unwrap_err();
-	assert!(error.has_database_code("55P03"), "{error:?}");
-	upload.assert_unpublished(&db).await;
-	// Simulate a later failure in the protected action after object adoption.
-	let aborted = adoption.finish::<()>(Err(Error::Forbidden)).await;
+	let (upload_ref, db_ref, input_ref) = (&upload, &db, &input);
+	let aborted = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			let job = upload_ref
+				.channels
+				.with_open(
+					outside,
+					upload_ref.thread,
+					"message.create",
+					true,
+					async |runtime, lease, guard| {
+						let step = attachments::from_upload(
+							&runtime.store,
+							lease,
+							None,
+							upload_ref.thread,
+							input_ref,
+							guard.original_home,
+						)
+						.await?;
+						let attachments::UploadStep::Decoding(job) = step else {
+							panic!("eligible PNG was adopted inside the read");
+						};
+						Ok(job)
+					},
+				)
+				.await
+				.unwrap();
+			let decoded = job.measure().await.unwrap();
+			assert_eq!(try_policy_lock(db_ref).await.unwrap(), 1);
+			upload_ref
+				.channels
+				.with_open(
+					outside,
+					upload_ref.thread,
+					"message.create",
+					true,
+					async |runtime, lease, _guard| {
+						let attachment = decoded
+							.attach(&runtime.store, lease, upload_ref.thread, input_ref)
+							.await?;
+						assert_eq!(attachment.filename, "private.png");
+						let error = try_policy_lock(db_ref).await.unwrap_err();
+						assert!(error.has_database_code("55P03"), "{error:?}");
+						upload_ref.assert_unpublished(db_ref).await;
+						// Simulate a later failure in the protected action after
+						// object adoption.
+						Err::<(), _>(Error::Forbidden)
+					},
+				)
+				.await
+		},
+	))
+	.await;
 	assert!(matches!(aborted, Err(Error::Forbidden)));
 	upload.assert_unpublished(&db).await;
 	let fresh = upload.attach().await.unwrap();

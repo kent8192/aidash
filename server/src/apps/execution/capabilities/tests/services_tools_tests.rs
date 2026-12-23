@@ -34,7 +34,7 @@ fn output_envelope_schema_accepts_the_serialized_wire_contract() {
 fn a_timed_out_command_keeps_its_deadline_flag_on_the_way_to_the_model() {
 	use crate::capabilities::contracts::*;
 	let wire = serde_json::json!({
-		"operation_id": "operation", "status": "failed", "policy_revision": 1,
+		"operation_id": uuid::Uuid::nil(), "status": "failed", "policy_revision": 1,
 		"area_id": uuid::Uuid::nil(), "generation": 1, "revision": 2,
 		"kind": "shell", "epoch": 1, "termination_confirmed": true, "writer_frozen": false,
 		"session_id": null, "displays": [], "exit_code": 143, "output": "", "next_offset": null,
@@ -43,10 +43,15 @@ fn a_timed_out_command_keeps_its_deadline_flag_on_the_way_to_the_model() {
 	});
 	let envelope: Envelope = serde_json::from_value(wire).unwrap();
 	assert!(matches!(envelope.result, CapabilityResult::Runtime(_)));
-	assert_eq!(
-		serde_json::to_value(&envelope).unwrap()["deadline_expired"],
-		true
-	);
+	let wire = serde_json::to_value(&envelope).unwrap();
+	assert_eq!(wire["deadline_expired"], true);
+	let result: aidash_domain::capabilities::operations::projection::OperationResult =
+		serde_json::from_value(wire.clone()).unwrap();
+	assert_eq!(result.exit_code, Some(143));
+	let header: aidash_domain::capabilities::operations::projection::OperationHeader =
+		serde_json::from_value(wire).unwrap();
+	assert!(header.settled_command());
+	assert!(!header.active());
 }
 /// A poll tells the Agent how old the output it sees is, so that it can tell
 /// a stalled view from a stalled command (#709). The result passes through the
@@ -55,7 +60,7 @@ fn a_timed_out_command_keeps_its_deadline_flag_on_the_way_to_the_model() {
 fn a_running_command_keeps_the_age_of_its_output_on_the_way_to_the_model() {
 	use crate::capabilities::contracts::*;
 	let mut wire = serde_json::json!({
-		"operation_id": "operation", "status": "running", "policy_revision": 1,
+		"operation_id": uuid::Uuid::nil(), "status": "running", "policy_revision": 1,
 		"area_id": uuid::Uuid::nil(), "generation": 1, "revision": 2,
 		"kind": "shell", "epoch": 1, "termination_confirmed": false, "writer_frozen": false,
 		"session_id": null, "displays": [], "exit_code": null, "output": "", "next_offset": null,
@@ -68,6 +73,14 @@ fn a_running_command_keeps_the_age_of_its_output_on_the_way_to_the_model() {
 		serde_json::to_value(&envelope).unwrap()["output_stale_seconds"],
 		42
 	);
+	for status in ["prepared", "submitted", "running", "cancelling"] {
+		let mut envelope = envelope.clone();
+		envelope.status = status.into();
+		let header: aidash_domain::capabilities::operations::projection::OperationHeader =
+			serde_json::from_value(serde_json::json!(envelope)).unwrap();
+		assert!(header.active());
+		assert_eq!(header.id(), Some(uuid::Uuid::nil()));
+	}
 	// A result without an age stays without one rather than reading as zero.
 	wire.as_object_mut().unwrap().remove("output_stale_seconds");
 	let envelope: Envelope = serde_json::from_value(wire).unwrap();

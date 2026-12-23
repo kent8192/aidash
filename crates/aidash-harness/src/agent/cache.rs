@@ -48,6 +48,7 @@ pub(super) async fn prepare(
 	scope: Option<CacheScope>,
 	purpose: UsagePurpose,
 	role: Option<Purpose>,
+	prompt_cache: CacheDecision,
 ) -> Option<CacheProbe> {
 	let scope = scope?;
 	let previous = previous_or_gap(
@@ -56,10 +57,13 @@ pub(super) async fn prepare(
 	)
 	.await;
 	let mut probe = CacheProbe::new(scope, previous);
+	probe.prompt_cache = Some(prompt_cache);
 	if purpose == UsagePurpose::Main {
 		probe.compactions = run.context.prefix_rewrites();
+		probe.authorization_rewrites = run.context.authorization_rewrites;
 		probe.generation = u64::from(run.context.exposure.head_generation);
 		probe.fallback = run.context.exposure.fallback;
+		probe.isolated_reading = run.context.is_independent_reading();
 	}
 	Some(probe)
 }
@@ -118,6 +122,7 @@ pub(super) async fn pin_public_skill_rendering(
 }
 
 pub(super) async fn settle(
+	outside: &mut aidash_application::OutsideTx,
 	store: &dyn ExecutionStore,
 	run: &Run,
 	attempt: Uuid,
@@ -125,21 +130,26 @@ pub(super) async fn settle(
 	usage: &UsageOutcome,
 	settlement: impl Future<Output = Result<()>>,
 ) -> Result<()> {
-	let Some(mut diagnostic) = probe.and_then(CacheProbe::take) else {
+	let Some((probe, mut diagnostic)) = probe.and_then(|probe| Some((probe, probe.take()?))) else {
 		return settlement.await;
 	};
+	diagnostic.evidence.prompt_cache = probe.prompt_cache;
 	diagnostic.evidence.features = run.context.cache_pin.map(|pin| pin.features);
 	if let UsageOutcome::Completed(report) = usage {
 		diagnostic
 			.evidence
 			.with_usage(report.input_tokens, report.cache_read_tokens);
 	}
-	settle_with_diagnostic(
+	if let Some(write) = store.cache_diagnostic_task(run, attempt, &diagnostic) {
+		return settle_with_diagnostic(outside, attempt, settlement, write).await;
+	}
+	let result = settlement.await;
+	aidash_application::ports::cache::write_diagnostic(
 		attempt,
-		settlement,
 		store.record_cache_diagnostic(run, attempt, &diagnostic),
 	)
-	.await
+	.await;
+	result
 }
 
 /// Read pre-#1859 receipts only. A malformed current ID must never downgrade

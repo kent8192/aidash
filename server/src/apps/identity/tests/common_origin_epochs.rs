@@ -99,6 +99,7 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 				.display_observed_at(None)
 				.display_erased_at(None)
 				.display_erased_by(None)
+				.time_zone(None)
 				.finish();
 			DashboardIdentity::objects()
 				.create_with_conn(tx, &identity)
@@ -119,44 +120,49 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 		})
 		.await;
 	let mut tx = database.begin_in(&scope).await;
-	let insert = Query::insert()
-		.into_table(Alias::new("task_executions"))
-		.columns(
-			[
-				"id",
-				"tenant",
-				"task_id",
-				"thread_id",
-				"node",
-				"home_node",
-				"agent_id",
-				"agent_version",
-				"control",
-				"causes",
-			]
-			.map(Alias::new),
-		)
-		.values_panic([
-			reinhardt::query::IntoValue::into_value(run),
-			"acme".into(),
-			Uuid::new_v4().into(),
-			Uuid::new_v4().into(),
-			aidash_domain::nodes::NodeName::derived("acme")
-				.to_string()
-				.into(),
-			"aidash://fixture/acme".into(),
-			"agent".into(),
-			"1.0.0".into(),
-			"PAUSED".into(),
-			reinhardt::query::IntoValue::into_value(serde_json::json!({
-				"current_wait": {"kind": "identity_status", "detail": "identity status unavailable"}
-			})),
-		])
-		.to_string(PostgresQueryBuilder);
-	crate::database::native::query(&insert)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
+	crate::database::lock_order::execute_insert_for_mode(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(run)],
+		crate::database::lock_order::LockMode::Update,
+		true,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"task_id",
+						"thread_id",
+						"node",
+						"home_node",
+						"agent_id",
+						"agent_version",
+						"control",
+						"causes",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					reinhardt::query::IntoValue::into_value(run),
+					"acme".into(),
+					Uuid::new_v4().into(),
+					Uuid::new_v4().into(),
+					aidash_domain::nodes::NodeName::derived("acme")
+						.to_string()
+						.into(),
+					"aidash://fixture/acme".into(),
+					"agent".into(),
+					"1.0.0".into(),
+					"PAUSED".into(),
+					reinhardt::query::IntoValue::into_value(serde_json::json!({
+						"current_wait": {"kind": "identity_status", "detail": "identity status unavailable"}
+					})),
+				]);
+		},
+	)
+	.await
+	.unwrap();
 	let insert = Query::insert()
 		.into_table(Alias::new("dashboard_execution_origins"))
 		.columns(
@@ -303,17 +309,22 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 	let cancelled = Uuid::new_v4();
 	let worker = Uuid::new_v4();
 	let mut tx = database.begin_in(&scope).await;
-	let update = Query::update()
-		.table(Alias::new("task_executions"))
-		.value(Alias::new("control"), "ACTIVE")
-		.value(Alias::new("causes"), serde_json::json!({}))
-		.value(Alias::new("lease_owner"), worker)
-		.and_where(Expr::col("id").eq(Expr::value(run)))
-		.to_string(PostgresQueryBuilder);
-	crate::database::native::query(&update)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
+	crate::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(run)],
+		crate::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(Alias::new("control"), "ACTIVE")
+				.value(Alias::new("causes"), serde_json::json!({}))
+				.value(Alias::new("lease_owner"), worker)
+				.and_where(Expr::col("id").eq(Expr::value(run)));
+		},
+	)
+	.await
+	.unwrap();
 	let lease = Query::insert()
 		.into_table(Alias::new("run_leases"))
 		.columns(["run_id", "tenant", "owner", "until"].map(Alias::new))
@@ -340,50 +351,56 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 		(terminal, "COMPLETED", "ACTIVE", None),
 		(cancelled, "READY", "CANCELLED", Some("cancelled")),
 	] {
-		let insert = Query::insert()
-			.into_table(Alias::new("task_executions"))
-			.columns(
-				[
-					"id",
-					"tenant",
-					"task_id",
-					"thread_id",
-					"node",
-					"home_node",
-					"agent_id",
-					"agent_version",
-					"phase",
-					"control",
-					"causes",
-				]
-				.map(Alias::new),
-			)
-			.values_panic([
-				reinhardt::query::IntoValue::into_value(id),
-				"acme".into(),
-				Uuid::new_v4().into(),
-				Uuid::new_v4().into(),
-				aidash_domain::nodes::NodeName::derived("acme")
-					.to_string()
-					.into(),
-				"aidash://fixture/acme".into(),
-				"agent".into(),
-				"1.0.0".into(),
-				phase.into(),
-				control.into(),
-				reinhardt::query::IntoValue::into_value(
-					serde_json::to_value(aidash_domain::run_state::RunCauses {
-						current_wait: error.map(aidash_domain::run_state::CurrentWait::paused),
-						..Default::default()
-					})
-					.unwrap(),
-				),
-			])
-			.to_string(PostgresQueryBuilder);
-		crate::database::native::query(&insert)
-			.execute(&mut *tx)
-			.await
-			.unwrap();
+		crate::database::lock_order::execute_insert_for_mode(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::Update,
+			true,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"task_id",
+							"thread_id",
+							"node",
+							"home_node",
+							"agent_id",
+							"agent_version",
+							"phase",
+							"control",
+							"causes",
+						]
+						.map(Alias::new),
+					)
+					.values_panic([
+						reinhardt::query::IntoValue::into_value(id),
+						"acme".into(),
+						Uuid::new_v4().into(),
+						Uuid::new_v4().into(),
+						aidash_domain::nodes::NodeName::derived("acme")
+							.to_string()
+							.into(),
+						"aidash://fixture/acme".into(),
+						"agent".into(),
+						"1.0.0".into(),
+						phase.into(),
+						control.into(),
+						reinhardt::query::IntoValue::into_value(
+							serde_json::to_value(aidash_domain::run_state::RunCauses {
+								current_wait: error
+									.map(aidash_domain::run_state::CurrentWait::paused),
+								..Default::default()
+							})
+							.unwrap(),
+						),
+					]);
+			},
+		)
+		.await
+		.unwrap();
 		let columns = [
 			"tenant",
 			"identity_id",
@@ -428,11 +445,13 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 	.await
 	.unwrap();
 	for id in [run, outage] {
-		assert!(
-			!Run::resume_identity_pause(&pool, &scope, id, "aidash://fixture")
-				.await
-				.unwrap()
-		);
+		let resumed = pool
+			.scoped(&scope, async |tx| {
+				Run::resume_identity_pause(tx.as_mut(), id, "aidash://fixture").await
+			})
+			.await
+			.unwrap();
+		assert!(!resumed);
 	}
 	let rows = pool
 		.atomic(&all_tenants, async |tx| {

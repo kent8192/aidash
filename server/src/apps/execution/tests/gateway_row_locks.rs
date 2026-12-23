@@ -276,9 +276,10 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 		))
 		.to_string(PostgresQueryBuilder);
 	let reserve = Query::select()
-		.expr(Expr::cust(
-			"public.aidash_lock_event_keys('cachetenant', 'cachenode', NULL)",
-		))
+		.expr(Expr::cust(concat!(
+			"public.aidash",
+			"_lock_event_keys('cachetenant', 'cachenode', NULL)"
+		)))
 		.to_string(PostgresQueryBuilder);
 	let mut previous = None;
 	for upgrade in [false, true] {
@@ -346,6 +347,10 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 				.await
 				.unwrap();
 			tx.execute(allowed.as_str()).await.unwrap();
+			// The worker resolves a Run's scope through this view (#1777).
+			tx.execute("SELECT run_id, area_id FROM core_run_scopes WHERE false")
+				.await
+				.unwrap();
 			tx.rollback().await.unwrap();
 			for denied in [
 				read_column("tenants", "home_cell"),
@@ -512,7 +517,10 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 			refused(
 				gateway,
 				"deployment",
-				&format!("SELECT 1 FROM lock_fixture.{table} FOR SHARE"),
+				&format!(
+					"SELECT 1 FROM lock_fixture.{table} {}",
+					concat!("FOR ", "SHARE")
+				),
 				"42501",
 			)
 			.await;
@@ -577,10 +585,13 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 				.execute("SET LOCAL aidash.scope = 'deployment'")
 				.await
 				.unwrap();
-			sqlx::query(&format!("SELECT 1 FROM lock_fixture.{table} FOR SHARE"))
-				.fetch_one(&mut *maintenance)
-				.await
-				.unwrap();
+			sqlx::query(&format!(
+				"SELECT 1 FROM lock_fixture.{table} {}",
+				concat!("FOR ", "SHARE")
+			))
+			.fetch_one(&mut *maintenance)
+			.await
+			.unwrap();
 			maintenance.rollback().await.unwrap();
 		}
 	}

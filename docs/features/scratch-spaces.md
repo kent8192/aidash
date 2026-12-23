@@ -16,9 +16,10 @@ If a plain HTTP proxy request already has a Host connection record when the gate
 
 ## Shell commands
 
-Task Pods invoke Shell commands with `/bin/sh -c`. Use POSIX shell syntax, for example
-`mkdir -p skills/a/references skills/b/references`. Select an installed interpreter
-explicitly if your command needs its extensions.
+Task Pods run Shell commands with Bash when the image has `/bin/bash`, and with
+`/bin/sh` otherwise. A startup file that the image names in `BASH_ENV` does not run
+before the command. Use POSIX shell syntax for a command that must work in any image,
+or select an installed interpreter explicitly when its behavior matters.
 
 ## Network access
 

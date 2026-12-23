@@ -6,9 +6,7 @@ use aidash_domain::{
 	context::lifecycle::{ExtractionOutcome, JournalState},
 	topology::work_queue::QueueItemStatus,
 };
-use reinhardt::query::{
-	Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
-};
+use reinhardt::query::{Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder};
 use uuid::Uuid;
 
 impl Store {
@@ -47,30 +45,34 @@ impl Store {
 		tx: &mut native::Transaction,
 		run: Uuid,
 	) -> Result<bool> {
-		let execution = native::query(
-			&Query::select()
+		let execution = crate::database::lock_order::late::query_one(
+			&mut **tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(run)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			Query::select()
 				.columns(["phase", "control", "task_id"])
 				.from("task_executions")
 				.and_where(Expr::col("id").eq(Expr::value(run)))
-				.lock(LockType::NoKeyUpdate)
-				.to_string(PostgresQueryBuilder),
+				.to_owned(),
 		)
-		.fetch_one(&mut **tx)
 		.await?;
 		if !execution.try_get::<RunPhase>("phase")?.is_terminal()
 			|| execution.try_get::<RunControl>("control")? == RunControl::Paused
 		{
 			return Ok(false);
 		}
-		let journal = native::query(
-			&Query::select()
+		let journal = crate::database::lock_order::late::query_one(
+			&mut **tx,
+			crate::database::lock_order::LockResource::RunContextJournals,
+			vec![crate::database::lock_order::LockKey::Uuid(run)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			Query::select()
 				.column("journal_state")
 				.from("run_context_journals")
 				.and_where(Expr::col("run_id").eq(Expr::value(run)))
-				.lock(LockType::NoKeyUpdate)
-				.to_string(PostgresQueryBuilder),
+				.to_owned(),
 		)
-		.fetch_one(&mut **tx)
 		.await?;
 		if journal.try_get::<JournalState>("journal_state")? != JournalState::Closed {
 			return Ok(false);
@@ -101,15 +103,18 @@ impl Store {
 		// A Participant can finish before the judge. Only the independently
 		// persisted item settlement releases its full-byte readback evidence.
 		// Missing projections and outstanding delivery checks fail closed.
-		let items = native::query(
-			&Query::select()
+		let items = crate::database::lock_order::late::query_all(
+			&mut **tx,
+			crate::database::lock_order::LockResource::SubnodeJournalItems,
+			vec![crate::database::lock_order::LockKey::All],
+			crate::database::lock_order::LockMode::Share,
+			Query::select()
 				.column("status")
 				.from("subnode_journal_items")
 				.and_where(Expr::col("child_task").eq(Expr::value(root)))
-				.lock(LockType::Share)
-				.to_string(PostgresQueryBuilder),
+				.to_owned(),
+			None,
 		)
-		.fetch_all(&mut **tx)
 		.await?;
 		for item in &items {
 			if item.try_get::<String>("status")? == "delivery_check"

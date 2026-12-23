@@ -1,11 +1,12 @@
 //! Worker-fenced progress writes on caller-owned native transactions.
 use super::{Run, RunInput, RunLease};
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use crate::{Error, Result};
 use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::{Model, OrmExecutor, execution::convert_values};
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait, IntoIden, LockType, PostgresQueryBuilder, Query,
+	Alias, Condition, Expr, ExprTrait, IntoIden, PostgresQueryBuilder, Query,
 	QueryStatementBuilder, SimpleExpr,
 };
 use uuid::Uuid;
@@ -105,16 +106,25 @@ impl Run {
 		id: Uuid,
 		worker: Uuid,
 	) -> Result<bool> {
-		let (sql, values) = Query::select()
+		let mut query = Query::select();
+		query
 			.column(Alias::new("id"))
 			.from(Alias::new(Self::table_name()))
-			.and_where(worker_lease(id, worker))
-			.lock(LockType::NoKeyUpdate)
-			.build(PostgresQueryBuilder);
-		Ok(tx
-			.fetch_optional(&sql, convert_values(values))
-			.await?
-			.is_some())
+			.and_where(worker_lease(id, worker));
+		// An operation that checked its Subnode first reaches the Run late.
+		let keys = vec![LockKey::Uuid(id)];
+		let behavior = lock_order::late_in(tx, LockResource::TaskExecutions, &keys).await?;
+		Ok(lock_order::query_optional(
+			tx,
+			LockResource::TaskExecutions,
+			keys,
+			LockMode::NoKeyUpdate,
+			behavior,
+			query,
+			None,
+		)
+		.await?
+		.is_some())
 	}
 
 	pub(crate) async fn ensure_response_current(
@@ -130,7 +140,7 @@ impl Run {
 		}
 		// Admission locks the inbox head, not the Run row (#1847): wait for a
 		// sender that is admitting, so the check below sees its input.
-		super::RunInbox::lock(tx, id).await?;
+		super::RunInbox::lock_ordered(tx, id).await?;
 		if RunInput::newer_than(tx, id, sequence).await? {
 			return Err(Error::StaleInference);
 		}
@@ -183,23 +193,27 @@ impl Run {
 		lease_recoveries: u32,
 	) -> Result<bool> {
 		Self::worker_context(tx).await?;
-		let (sql, values) = Query::update()
-			.table(Alias::new(Self::table_name()))
-			.value_expr(
-				Alias::new("pending"),
-				SimpleExpr::CustomWithExpr(
-					"jsonb_set(pending, '{recovery,lease_recoveries}', to_jsonb(?::integer))"
-						.to_owned(),
-					vec![Expr::value(i64::from(lease_recoveries)).into()],
-				),
-			)
-			.and_where(worker_lease(id, worker))
-			.build(PostgresQueryBuilder);
-		Ok(tx
-			.execute(&sql, convert_values(values))
-			.await?
-			.rows_affected
-			== 1)
+		let affected = lock_order::execute_update_for_mode(
+			tx,
+			LockResource::TaskExecutions,
+			vec![LockKey::Uuid(id)],
+			LockMode::NoKeyUpdate,
+			false,
+			|update| {
+				update
+					.value_expr(
+						Alias::new("pending"),
+						SimpleExpr::CustomWithExpr(
+							"jsonb_set(pending, '{recovery,lease_recoveries}', to_jsonb(?::integer))"
+								.to_owned(),
+							vec![Expr::value(i64::from(lease_recoveries)).into()],
+						),
+					)
+					.and_where(worker_lease(id, worker));
+			},
+		)
+		.await?;
+		Ok(affected == 1)
 	}
 
 	pub(crate) async fn release_worker(
@@ -207,14 +221,21 @@ impl Run {
 		id: Uuid,
 		worker: Uuid,
 	) -> Result<()> {
-		let (sql, values) = Query::update()
-			.table(Alias::new(Self::table_name()))
-			.value_expr(Alias::new("lease_owner"), Expr::null())
-			.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.and_where(Expr::col("lease_owner").eq(Expr::value(worker)))
-			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(values)).await?;
+		lock_order::execute_update_for_mode(
+			tx,
+			LockResource::TaskExecutions,
+			vec![LockKey::Uuid(id)],
+			LockMode::NoKeyUpdate,
+			false,
+			|update| {
+				update
+					.value_expr(Alias::new("lease_owner"), Expr::null())
+					.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
+					.and_where(Expr::col("id").eq(Expr::value(id)))
+					.and_where(Expr::col("lease_owner").eq(Expr::value(worker)));
+			},
+		)
+		.await?;
 		RunLease::release(tx, id, worker).await
 	}
 }

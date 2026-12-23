@@ -1,5 +1,5 @@
 //! Desktop broker use cases keep atomic persistence behind a port.
-use crate::{Error, Result};
+use crate::{Error, OutsideTx, Result};
 use aidash_domain::identity::desktop::{REFRESH_PREFIX, valid_secret};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use schemars::JsonSchema;
@@ -43,6 +43,7 @@ pub struct Revocation {
 }
 
 pub async fn start(
+	outside: &mut OutsideTx,
 	port: &dyn crate::ports::authorization::desktop::DesktopProtocol,
 	input: Start,
 ) -> Result<Started> {
@@ -71,20 +72,22 @@ pub async fn start(
 			"invalid desktop state or S256 challenge".into(),
 		));
 	}
-	port.start(input).await
+	port.start(outside, input).await
 }
 
 pub async fn exchange(
+	outside: &mut OutsideTx,
 	port: &dyn crate::ports::authorization::desktop::DesktopProtocol,
 	input: Exchange,
 ) -> Result<Tokens> {
 	if !valid_secret(&input.code) || !valid_secret(&input.verifier) {
 		return Err(Error::Unauthorized);
 	}
-	port.exchange(input).await
+	port.exchange(outside, input).await
 }
 
 pub async fn refresh(
+	outside: &mut OutsideTx,
 	port: &dyn crate::ports::authorization::desktop::DesktopProtocol,
 	input: Renewal,
 ) -> Result<Tokens> {
@@ -96,12 +99,13 @@ pub async fn refresh(
 	{
 		return Err(Error::Unauthorized);
 	}
-	port.refresh(input).await
+	port.refresh(outside, input).await
 }
 
 pub async fn revoke(
+	outside: &mut OutsideTx,
 	port: &dyn crate::ports::authorization::desktop::DesktopProtocol,
 	input: Revocation,
 ) -> Result<()> {
-	port.revoke(input).await
+	port.revoke(outside, input).await
 }

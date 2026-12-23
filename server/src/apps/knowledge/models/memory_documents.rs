@@ -118,6 +118,10 @@ pub struct MemoryAmendment {
 	pub confirmed_at: DateTime<Utc>,
 	#[field(null = true)]
 	pub superseded_by: Option<Uuid>,
+	#[field(null = true)]
+	pub cleared_at: Option<DateTime<Utc>>,
+	#[field(field_type = "text", null = true)]
+	pub cleared_by: Option<String>,
 	#[field]
 	pub inherited_provenance: Json<Vec<ProvenanceRef>>,
 	#[field(null = true)]
@@ -308,8 +312,15 @@ pub struct MemoryDreamingRoutes {
 	pub deferral: Option<String>,
 	#[field(field_type = "text", null = true)]
 	pub configured_by: Option<String>,
+	/// The Node on which the person configured a route that has no Node of its
+	/// own. Requests of a Personal or Tenant scope run there.
+	#[field(field_type = "text", null = true)]
+	pub configured_node: Option<String>,
 	#[field(field_type = "text")]
 	pub reconciliation_mode: String,
+	/// When the scope of this route is compared again.
+	#[field(null = true)]
+	pub next_reconciliation: Option<DateTime<Utc>>,
 }
 
 #[model(app_label = "knowledge", table_name = "memory_dreaming_usage")]
@@ -558,6 +569,10 @@ pub struct MemoryReconciliationState {
 	#[field(field_type = "text")]
 	pub second_topic: String,
 	#[field]
+	pub first_document_id: Uuid,
+	#[field]
+	pub second_document_id: Uuid,
+	#[field]
 	pub updated_at: DateTime<Utc>,
 }
 
@@ -585,6 +600,8 @@ pub struct MemoryVerifiedCounterEvidence {
 	pub stage: i32,
 	#[field]
 	pub confidence_millionths: i32,
+	#[field]
+	pub shadow: bool,
 	#[field(null = true)]
 	pub acknowledged_at: Option<DateTime<Utc>>,
 	#[field(field_type = "text", null = true)]

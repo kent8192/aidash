@@ -185,31 +185,40 @@ async fn ended_layer_with_saved_stint_recovers_missing_volume_and_keeps_blob_unt
 
 	// Orphan reclamation keeps the saved Stint blob until the Layer is purged.
 	let reclamation = reclamation::Repository::new(&rig.store);
-	reclamation.orphans().await.unwrap();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| reclamation.orphans(outside).await.unwrap(),
+	))
+	.await;
 	let blobs = rig.store.capabilities.blob_store().await.unwrap();
-	assert!(blobs.exists("acme", saved_digest).await.unwrap());
+	let mut archive = Vec::new();
+	blobs
+		.get("acme", saved_digest, None)
+		.await
+		.unwrap()
+		.expect("the saved Stint archive stays stored")
+		.read_to_end(&mut archive)
+		.await
+		.unwrap();
+	assert_eq!(archive, tar(&[("work/saved.txt", b"preserved")]));
 	{
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-		// A raw Stint tar archive is not a folded SpaceBaseVersion (`readable`
-		// checks result/retained_version_id), while Snapshot::of_copy still reads it.
-		let notice = inspection::restart_notice(&rig.store, &mut tx, task)
+		// A raw Stint archive is not a folded version, so `readable` does not
+		// count it, although the archive itself is kept.
+		let notice = inspection::restart_notice(&mut *tx, task)
 			.await
 			.unwrap()
 			.unwrap();
 		assert!(notice.contains("The Task Layer volume is missing."));
 		assert!(notice.contains("No saved tree is readable."));
-		let rows = rig.rows(layer).await;
-		let copy = snapshot::Snapshot::of_copy(&rig.store, &mut *tx, rows.pod.as_ref().unwrap())
-			.await
-			.unwrap()
-			.expect("saved Stint archive stays readable via Snapshot::of_copy");
-		assert!(copy.entries().await.unwrap().contains_key("work/saved.txt"));
 		inspection::purge(&mut tx, rig.space, task, false)
 			.await
 			.unwrap();
 		tx.commit().await.unwrap();
 	}
-	reclamation.orphans().await.unwrap();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| reclamation.orphans(outside).await.unwrap(),
+	))
+	.await;
 	assert!(!blobs.exists("acme", saved_digest).await.unwrap());
 }
 
@@ -344,7 +353,7 @@ async fn missing_saved_blob_resolves_missing_and_blocks_hand_over(
 	.await;
 	assert_eq!(rig.slot(layer).await.layer.state, LayerState::Recovering);
 
-	outbox::run(&rig.store).await.unwrap();
+	rig.settle_outbox(layer).await;
 	rig.end_task(task).await;
 	rig.step(layer, Event::TaskEnded { stop_at: now }, now)
 		.await;
@@ -377,7 +386,7 @@ async fn missing_saved_blob_resolves_missing_and_blocks_hand_over(
 
 	let successor = rig.task().await;
 	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-	let notice = inspection::restart_notice(&rig.store, &mut tx, task)
+	let notice = inspection::restart_notice(&mut *tx, task)
 		.await
 		.unwrap()
 		.unwrap();
@@ -386,6 +395,74 @@ async fn missing_saved_blob_resolves_missing_and_blocks_hand_over(
 		hand_over(&mut tx, task, successor).await,
 		Err(Error::Conflict(msg)) if msg.contains("\"fresh\"")
 	));
+}
+
+/// A Layer whose volume vanished gets a new one with its next Pod, and from
+/// then on no longer reports a missing volume.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_layer_that_started_afresh_reports_no_missing_volume(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	let task = rig.task().await;
+	let (layer, placed) = rig.place(task).await;
+	let now = lifecycle::clock(Utc::now());
+	let notice = async || {
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		let notice = inspection::restart_notice(&mut *tx, task).await.unwrap();
+		tx.commit().await.unwrap();
+		notice
+	};
+	rig.step(
+		layer,
+		observed(&placed, machine_started("claim-gone"), now),
+		now,
+	)
+	.await;
+	rig.step(
+		layer,
+		observed(
+			&placed,
+			ObservationKind::VolumeGone {
+				claim_uid: Some("claim-gone".into()),
+			},
+			now,
+		),
+		now,
+	)
+	.await;
+	rig.step(
+		layer,
+		observed(
+			&placed,
+			ObservationKind::PodGone {
+				uid: "uid-1".into(),
+				reason: PodEndReason::Stopped,
+			},
+			now,
+		),
+		now,
+	)
+	.await;
+	assert_eq!(rig.slot(layer).await.layer.state, LayerState::Stowed);
+	assert!(
+		notice()
+			.await
+			.unwrap()
+			.contains("The Task Layer volume is missing.")
+	);
+	let row = rig.rows(layer).await.layer;
+	assert_eq!(inspection::volume_status(&row).as_deref(), Some("missing"));
+
+	let pod_id = rig.pods().await[0].id;
+	rig.step(layer, Event::Place { pod_id }, now).await;
+	let row = rig.rows(layer).await.layer;
+	assert!(row.lost && row.has_volume);
+	assert_eq!(notice().await, None);
+	assert_eq!(inspection::volume_status(&row), None);
+	inspection::require_complete(&row).unwrap();
 }
 
 #[rstest::rstest]

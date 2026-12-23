@@ -231,20 +231,19 @@ fn source_plan() -> Value {
 
 /// A Conductor with an agreed Goal, parked on a question to the requester, so
 /// a test can drive its tools through `StepAuthority`.
+fn parked_script() -> Vec<Value> {
+	vec![
+		call("goal_propose", json!({"goal":"Check the report."})),
+		call("task_plan_read", json!({})),
+		call(
+			"human_request",
+			json!({"kind":"QUESTION","prompt":"Anything else to add?"}),
+		),
+	]
+}
+
 async fn parked_conductor(fixture: &common::ApplicationFixture) -> (Scenario, Run) {
-	let scenario = Scenario::open(
-		fixture,
-		false,
-		vec![
-			call("goal_propose", json!({"goal":"Check the report."})),
-			call("task_plan_read", json!({})),
-			call(
-				"human_request",
-				json!({"kind":"QUESTION","prompt":"Anything else to add?"}),
-			),
-		],
-	)
-	.await;
+	let scenario = Scenario::open(fixture, false, parked_script()).await;
 	let root = scenario.until(RunPhase::Waiting).await;
 	(scenario, root)
 }
@@ -407,7 +406,9 @@ async fn a_task_plan_card_inherits_the_parent_cards_approval_mode(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let (scenario, root) = parked_conductor(&fixture).await;
+	enable_duty_webhooks(&fixture.application).await;
+	let scenario = Scenario::open_in_named_space(&fixture, parked_script()).await;
+	let root = scenario.until(RunPhase::Waiting).await;
 	let admin = common::BrowserMapping::new(&scenario.runtime, "acme", "alice").await;
 	let (status, mode) = admin
 		.send(
@@ -434,6 +435,17 @@ async fn a_task_plan_card_inherits_the_parent_cards_approval_mode(
 	let card: Uuid =
 		serde_json::from_value(scenario.card().await["task_plan"]["cards"]["source"].clone())
 			.unwrap();
+	let (status, detail) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{card}"),
+	)
+	.await;
+	assert_eq!(status, 200, "{detail}");
+	assert_eq!(
+		detail["thread"]["scratch_space_id"],
+		json!(scenario.space.unwrap())
+	);
 	assert_eq!(mode_of(&scenario, card).await.as_deref(), Some("dont_ask"));
 	let members: Vec<Uuid> =
 		sqlx::query_scalar("SELECT id FROM threads WHERE card_thread_id = $1 AND id <> $1")
@@ -442,6 +454,80 @@ async fn a_task_plan_card_inherits_the_parent_cards_approval_mode(
 			.await
 			.unwrap();
 	assert!(!members.is_empty(), "the Task's team has a member Thread");
+	// A planned worker has an intermediate Card without its own Conductor.
+	// Its booking must address the root Run, not the worker that books it.
+	let (status,duty)=common::post(&scenario.app,&scenario.token,&format!("/api/threads/{}/duties",scenario.thread),
+        json!({"title":"Plan updates","mission":"Check the report.","procedure":"Read the report.","goal":"Check the report.","agent":{"id":"research","version":"1.0.0"},"trigger":{"kind":"interval","every_seconds":3600}})).await;
+	assert_eq!(status, 200, "{duty}");
+	let (status, trigger) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/duties/{}/triggers", duty["id"].as_str().unwrap()),
+		json!({"kind":"webhook"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{trigger}");
+	let hook = trigger;
+	let trigger: Uuid = serde_json::from_value(hook["id"].clone()).unwrap();
+	let worker = scenario
+		.runtime
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|r| members.contains(&r.thread_id))
+		.unwrap();
+	common::duty_tools::book(&scenario.runtime.store, &worker, trigger)
+		.await
+		.unwrap();
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
+	let target: (Uuid, Uuid) = sqlx::query_as(
+		&Query::select()
+			.columns(["task_id", "run_id"].map(Alias::new))
+			.from(Alias::new("duty_bookings"))
+			.and_where(Expr::col("trigger_id").eq(Expr::value(trigger)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(scenario.runtime.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(target, (root.task_id, root.id));
+	// The event wakes that Conductor, once, although the worker booked it.
+	let deliver = || {
+		send_event(
+			&scenario.app,
+			hook["url"].as_str().unwrap(),
+			hook["secret"].as_str().unwrap(),
+			br#"{"conclusion":"success"}"#,
+		)
+	};
+	let (status, delivered) = deliver().await;
+	assert_eq!(status, 200, "{delivered}");
+	assert_eq!(delivered["outcome"], "delivered", "{delivered}");
+	let wakes = |run: Uuid| {
+		let driver = scenario.runtime.store.pool.fixture_driver();
+		async move {
+			sqlx::query_scalar::<_, String>("SELECT reason FROM run_activations WHERE run_id = $1")
+				.bind(run)
+				.fetch_all(driver)
+				.await
+				.unwrap()
+				.into_iter()
+				.filter(|reason| reason.starts_with("duty_event:"))
+				.collect::<Vec<_>>()
+		}
+	};
+	let wake = format!("duty_event:{}", delivered["event_id"].as_str().unwrap());
+	assert_eq!(wakes(root.id).await, [wake.clone()]);
+	assert!(wakes(worker.id).await.is_empty());
+	// The booking is spent: the same event sent again reaches neither.
+	let (status, again) = deliver().await;
+	assert_eq!(status, 200, "{again}");
+	assert_eq!(wakes(root.id).await, [wake]);
+	assert!(wakes(worker.id).await.is_empty());
 	for member in members {
 		assert_eq!(
 			mode_of(&scenario, member).await.as_deref(),
@@ -542,6 +628,10 @@ async fn an_active_task_plan_refuses_team_work_and_a_local_stop_ends_its_member(
 		.unwrap();
 	assert_eq!(
 		read["plan"]["entries"]["source"]["execution"], "stopped",
+		"{read}"
+	);
+	assert_eq!(
+		read["plan"]["entries"]["source"]["execution_reason"], "The report was withdrawn.",
 		"{read}"
 	);
 	let tasks: Vec<String> = sqlx::query_scalar(
@@ -669,7 +759,12 @@ async fn team_wait_events_wake_the_conductor_once_past_the_window(
 	};
 	*cursor = next.recovery.thread_event_cursor.unwrap();
 	let saved = store
-		.save_run(&TEST_FIXTURE, &next, token, "execution.waiting_for_team")
+		.save_run(
+			&TEST_FIXTURE,
+			&next,
+			token,
+			aidash_domain::run_state::RunEventKind::WaitingForTeam,
+		)
 		.await
 		.unwrap();
 	let restarted = worker(&scenario);
@@ -775,7 +870,12 @@ async fn older_member_survives_a_handoff_burst_and_both_deliver_once(
 	};
 	*cursor = next.recovery.thread_event_cursor.unwrap();
 	let saved = store
-		.save_run(&TEST_FIXTURE, &next, token, "execution.waiting_for_team")
+		.save_run(
+			&TEST_FIXTURE,
+			&next,
+			token,
+			aidash_domain::run_state::RunEventKind::WaitingForTeam,
+		)
 		.await
 		.unwrap();
 	let restarted = worker(&scenario);
@@ -1188,6 +1288,75 @@ async fn a_conductor_waits_out_a_provider_outage_without_losing_its_team(
 	scenario.until(RunPhase::Completed).await;
 }
 
+pub(super) fn script_restarting_worker(s: &Scenario) {
+	let mut read = std::collections::BTreeSet::new();
+	let mut returned = false;
+	s.respond_with(move |body| {
+		// A return and the user's restart message can cross a page
+		// boundary. The catch-up turn has its own reads and summary and
+		// must not consume the next handoff or the Goal verdict.
+		let context = common::captured_context(body);
+		let snapshot = &context["snapshot"];
+		if snapshot["turn_instructions"]
+			.to_string()
+			.contains("Run-message catch-up")
+		{
+			let page = snapshot["run_messages"].as_array().into_iter().flatten();
+			let references = page
+				.filter(|m| m["requires_thread_read"] == true)
+				.map(|m| &m["record"]["id"])
+				.chain(
+					snapshot["deferred_run_message_reads"]
+						.as_array()
+						.into_iter()
+						.flatten(),
+				);
+			for id in references {
+				if read.insert(id.as_str().expect("message id").to_owned()) {
+					return Some(call("thread_read", json!({"kind":"message","id":id})));
+				}
+			}
+			return Some(say(
+				"Check the report again after restarting the stopped worker.",
+			));
+		}
+		let tools = body["tools"].as_array()?;
+		if tools.iter().any(|t| t["function"]["name"] == "work_return") {
+			let content = if std::mem::replace(&mut returned, true) {
+				"Report checked."
+			} else {
+				"First pass complete."
+			};
+			return Some(call("work_return", json!({"content":content})));
+		}
+		None
+	});
+}
+
+// An assignment still held at cancellation would stop the whole team (ADR 0216).
+pub(super) async fn wait_for_return(s: &Scenario, task: Uuid) {
+	ticks_until(s, "the worker returned its assignment", || async {
+		let member = run_of(s, task).await;
+		// A successful return parks at the Tool Call. Its context result is
+		// appended only when the next assignment wakes the member.
+		if member.recovery.team_wait
+			&& let RunState::Waiting(wait) = &member.state
+			&& let WaitingState::TaskWait {
+				resume: aidash_domain::run_state::ResumeState::ToolCall(call),
+				..
+			} = wait.as_ref()
+		{
+			call.response
+				.tool_calls
+				.get(call.cursor)
+				.is_some_and(|tool| tool.name == "work_return")
+		} else {
+			false
+		}
+	})
+	.await;
+}
+
 async fn cancel_member(scenario: &Scenario, task: Uuid) {
 	let old_run = run_of(scenario, task).await;
 	let (status, stopped) = common::post(
@@ -1329,14 +1498,15 @@ async fn a_fresh_restart_replaces_the_stopped_worker_with_a_new_task(
 				"work_handoff",
 				json!({"instruction":"Check the report again."}),
 			),
-			call("work_return", json!({"content":"Report checked."})),
 			say("The worker checked the report."),
 			say(r#"{"verdict":"met","reason":"The worker checked the report."}"#),
 		],
 	)
 	.await;
+	script_restarting_worker(&scenario);
 	let first = scenario.advance_until(|r| r.recovery.team_wait).await;
 	let old_task = first.recovery.team_tasks[0];
+	wait_for_return(&scenario, old_task).await;
 	cancel_member(&scenario, old_task).await;
 	scenario
 		.followup("The worker stopped. Start it again from scratch.")

@@ -11,6 +11,7 @@ use super::models::{
 use super::query_builder::{self, AggregateRowResult};
 use crate::Error;
 use crate::apps::workspaces::repositories::duty_events::{self, DataChangeNotice, EventCause};
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use aidash_domain::collections::{
 	AggregateSpec, COLLECTION_RESTORE_DAYS, ChangeKind, CollectionName, CollectionRule,
 	CollectionRuleKind, DEFAULT_PAGE_LIMIT, EvidenceRef, FieldPath, FieldValueType, FilterExpr,
@@ -21,7 +22,7 @@ use chrono::{DateTime, Duration, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::{Json, Model, QueryRow, execution::convert_values};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -138,7 +139,7 @@ impl CollectionsError {
 	pub fn code(&self) -> Option<CollectionsErrorCode> {
 		match self {
 			Self::Domain { code, .. } => Some(*code),
-			Self::Server(Error::Forbidden | Error::Unauthorized)
+			Self::Server(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized)
 			| Self::Server(Error::AccountSuspended { .. })
 			| Self::Server(Error::CredentialForbidden(_))
 			| Self::Server(Error::CredentialUnauthorized(_)) => Some(CollectionsErrorCode::Forbidden),
@@ -484,13 +485,14 @@ fn all_top_level_fields(data: &Value) -> Vec<String> {
 	keys
 }
 
-async fn lock_collection_for_share(
+async fn lock_collection(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	node: &str,
 	id: Uuid,
+	mode: LockMode,
 ) -> CollectionsResult<Option<CollectionRow>> {
-	let (sql, values) = Query::select()
+	let query = Query::select()
 		.columns(
 			[
 				"id",
@@ -510,18 +512,28 @@ async fn lock_collection_for_share(
 		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
 		.and_where(Expr::col("node").eq(node.to_owned()))
 		.and_where(Expr::col("id").eq(Expr::value(id)))
-		.lock(LockType::Share)
-		.build(PostgresQueryBuilder);
-	let Some(row) = tx
-		.fetch_optional(&sql, convert_values(values))
-		.await
-		.map_err(framework)?
-	else {
-		return Ok(None);
-	};
-	let parsed: CollectionRow =
-		serde_json::from_value(QueryRow::from_backend_row(row).data).map_err(Error::from)?;
-	Ok(Some(parsed))
+		.to_owned();
+	let row = lock_order::late::query_optional(
+		tx,
+		LockResource::Collections,
+		vec![LockKey::Uuid(id)],
+		mode,
+		query,
+	)
+	.await?;
+	Ok(row
+		.map(|row| serde_json::from_value(QueryRow::from_backend_row(row.into_inner()).data))
+		.transpose()
+		.map_err(Error::from)?)
+}
+
+async fn lock_collection_for_share(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	node: &str,
+	id: Uuid,
+) -> CollectionsResult<Option<CollectionRow>> {
+	lock_collection(tx, tenant, node, id, LockMode::Share).await
 }
 
 async fn lock_collections_for_share(
@@ -545,15 +557,7 @@ async fn lock_collection_for_update(
 	node: &str,
 	id: Uuid,
 ) -> CollectionsResult<Option<CollectionRow>> {
-	Ok(CollectionRow::objects()
-		.filter(CollectionRow::field_tenant().eq(tenant.to_owned()))
-		.filter(CollectionRow::field_node().eq(node.to_owned()))
-		.filter(CollectionRow::field_id().eq(id))
-		.select_for_update()
-		.all_with_executor(tx)
-		.await
-		.map_err(framework)?
-		.pop())
+	lock_collection(tx, tenant, node, id, LockMode::Update).await
 }
 
 async fn lock_records_for_update(
@@ -563,6 +567,26 @@ async fn lock_records_for_update(
 	collection_id: Uuid,
 	ids: &BTreeSet<Uuid>,
 ) -> CollectionsResult<BTreeMap<Uuid, RecordRow>> {
+	if ids.is_empty() {
+		return Ok(BTreeMap::new());
+	}
+	lock_order::late::query_all(
+		&mut *tx,
+		LockResource::CollectionRecords,
+		ids.iter().copied().map(LockKey::Uuid).collect(),
+		LockMode::Update,
+		Query::select()
+			.column("id")
+			.from("collection_records")
+			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+			.and_where(Expr::col("node").eq(node.to_owned()))
+			.and_where(Expr::col("collection_id").eq(Expr::value(collection_id)))
+			.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
+			.order_by("id", Order::Asc)
+			.to_owned(),
+		Some("id"),
+	)
+	.await?;
 	let mut map = BTreeMap::new();
 	for &id in ids {
 		let row = RecordRow::objects()
@@ -570,7 +594,6 @@ async fn lock_records_for_update(
 			.filter(RecordRow::field_node().eq(node.to_owned()))
 			.filter(RecordRow::field_collection_id().eq(collection_id))
 			.filter(RecordRow::field_id().eq(id))
-			.select_for_update()
 			.all_with_executor(&mut *tx)
 			.await
 			.map_err(framework)?
@@ -1479,6 +1502,11 @@ async fn load_collection_and_rules_locked(
 	Ok((collection, rules, locked))
 }
 
+fn evidence_bytes(meta: &WriteMeta) -> CollectionsResult<i64> {
+	let value = serde_json::to_value(&meta.evidence).map_err(Error::from)?;
+	json_bytes(&value)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn apply_insert_in_tx(
 	tx: &mut dyn TransactionExecutor,
@@ -1495,7 +1523,8 @@ async fn apply_insert_in_tx(
 	validate_record_size(data).map_err(CollectionsError::from)?;
 	validate_record_rules_and_refs(&mut *tx, tenant, node, data, rules, locked_collections).await?;
 	let bytes = json_bytes(data)?;
-	duty_events::enforce_retained_quota(&mut *tx, tenant, bytes.saturating_mul(2))
+	let version_bytes = bytes.saturating_add(evidence_bytes(meta)?);
+	duty_events::enforce_retained_quota(&mut *tx, tenant, bytes.saturating_add(version_bytes))
 		.await
 		.map_err(CollectionsError::from)?;
 	let record_id = id.unwrap_or_else(Uuid::now_v7);
@@ -1548,7 +1577,7 @@ async fn apply_insert_in_tx(
 		1,
 		ChangeKind::Inserted,
 		data,
-		bytes,
+		version_bytes,
 		&changed_fields,
 		meta,
 	)
@@ -1593,7 +1622,8 @@ async fn apply_update_in_tx(
 	validate_record_rules_and_refs(&mut *tx, tenant, node, &patched, rules, locked_collections)
 		.await?;
 	let new_bytes = json_bytes(&patched)?;
-	let delta = (new_bytes - row.payload_bytes).saturating_add(new_bytes);
+	let version_bytes = new_bytes.saturating_add(evidence_bytes(meta)?);
+	let delta = (new_bytes - row.payload_bytes).saturating_add(version_bytes);
 	duty_events::enforce_retained_quota(&mut *tx, tenant, delta)
 		.await
 		.map_err(CollectionsError::from)?;
@@ -1627,7 +1657,7 @@ async fn apply_update_in_tx(
 		new_version,
 		ChangeKind::Updated,
 		&patched,
-		new_bytes,
+		version_bytes,
 		&changed_fields,
 		meta,
 	)
@@ -1663,7 +1693,7 @@ async fn apply_delete_in_tx(
 			row.version,
 		));
 	}
-	let version_bytes = row.payload_bytes;
+	let version_bytes = row.payload_bytes.saturating_add(evidence_bytes(meta)?);
 	duty_events::enforce_retained_quota(&mut *tx, tenant, version_bytes)
 		.await
 		.map_err(CollectionsError::from)?;
@@ -1723,7 +1753,7 @@ async fn apply_restore_in_tx(
 	validate_record_size(&snapshot).map_err(CollectionsError::from)?;
 	validate_record_rules_and_refs(&mut *tx, tenant, node, &snapshot, rules, locked_collections)
 		.await?;
-	let version_bytes = row.payload_bytes;
+	let version_bytes = row.payload_bytes.saturating_add(evidence_bytes(meta)?);
 	duty_events::enforce_retained_quota(&mut *tx, tenant, version_bytes)
 		.await
 		.map_err(CollectionsError::from)?;
@@ -2187,6 +2217,29 @@ pub(crate) async fn list_record_versions(
 		.await
 		.map_err(framework)?;
 	rows.into_iter().map(version_view).collect()
+}
+
+pub(crate) async fn get_record_version(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	node: &str,
+	collection_id: Uuid,
+	record_id: Uuid,
+	version: i64,
+) -> CollectionsResult<Option<RecordVersionView>> {
+	get_collection_by_id(&mut *tx, tenant, node, collection_id, false).await?;
+	let row = RecordVersionRow::objects()
+		.filter(RecordVersionRow::field_tenant().eq(tenant.to_owned()))
+		.filter(RecordVersionRow::field_node().eq(node.to_owned()))
+		.filter(RecordVersionRow::field_collection_id().eq(collection_id))
+		.filter(RecordVersionRow::field_record_id().eq(record_id))
+		.filter(RecordVersionRow::field_version().eq(version))
+		.limit(1)
+		.all_with_executor(tx)
+		.await
+		.map_err(framework)?
+		.pop();
+	row.map(version_view).transpose()
 }
 
 pub(crate) async fn query_records(

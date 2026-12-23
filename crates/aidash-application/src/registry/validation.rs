@@ -11,6 +11,7 @@ use aidash_domain::registry::rules::skill_instructions;
 use aidash_domain::{
 	agent_plugin::McpServer,
 	configuration::validate_endpoint,
+	context::source::QueryPolicy,
 	keyless::Destination,
 	model::ModelConfig,
 	nodes::DeploymentId,
@@ -20,7 +21,7 @@ use aidash_domain::{
 	},
 	tool::ToolConfig,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::sync::Arc;
 
 /// A tool never names a Deployment secret: the value would go to an endpoint
@@ -73,6 +74,26 @@ pub(crate) fn check_registration_pins(entry: &Entry) -> Result<()> {
 						allowed.join(", ")
 					)));
 				}
+			}
+			Ok(())
+		}
+		"memory" | "source" => {
+			// Serde also reads a struct from an array of its fields, but the
+			// policies are pinned and later queried by name.
+			if entry
+				.config
+				.get("context_source")
+				.is_some_and(|declaration| !declaration.is_object() && !declaration.is_null())
+			{
+				return Err(Error::Invalid("context_source must be an object".into()));
+			}
+			if let Some(value) = entry.config.pointer("/context_source/query")
+				&& serde_json::from_value::<QueryPolicy>(value.clone()).is_err()
+			{
+				return Err(Error::Invalid(format!(
+					"query value {value} is invalid or retired. Allowed values: {}.",
+					json!(QueryPolicy::latest())
+				)));
 			}
 			Ok(())
 		}
@@ -637,7 +658,6 @@ impl DefinitionValidation {
 			config.harness_contract,
 		)
 		.map_err(Error::ProjectionRetired)?;
-		model.require_prompt_cache(config.prompt_cache.unwrap_or_default())?;
 		if let Some(budgets) = config.exposure_policy().budgets() {
 			return self.deferred_headroom(
 				snapshot,

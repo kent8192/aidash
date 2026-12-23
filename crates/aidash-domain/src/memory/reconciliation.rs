@@ -1,5 +1,5 @@
 //! Pure domain contracts, total ordering, and host validation gate for
-//! Dreaming Memory Reconciliation (ADR 0252).
+//! Dreaming Memory Reconciliation (ADR 0262).
 use super::{
 	Learning, TimeRange,
 	documents::{MemoryScope, ProvenanceRef},
@@ -255,6 +255,7 @@ pub struct EpisodeFactRecord {
 pub struct VerifiedAmendmentRef {
 	pub amendment_id: Uuid,
 	pub document_id: Uuid,
+	pub topic: String,
 	pub wording: String,
 	pub applicability: String,
 }
@@ -526,7 +527,7 @@ fn duplicate_rank_key(f: &EpisodeFactRecord) -> (u8, DateTime<Utc>, Uuid) {
 	)
 }
 
-/// Validate a judge batch against all ADR 0252 deterministic invariants.
+/// Validate a judge batch against all ADR 0262 deterministic invariants.
 ///
 /// Invalid references or unknown IDs fail the entire batch. Valid references
 /// that violate threshold, ordering, authority, cross-Node, pin, or exception
@@ -1173,6 +1174,7 @@ mod tests {
 		let amendment = VerifiedAmendmentRef {
 			amendment_id: Uuid::from_u128(99),
 			document_id: Uuid::from_u128(999),
+			topic: "topics/style.md".into(),
 			wording: "Always use tabs".into(),
 			applicability: "Rust files".into(),
 		};

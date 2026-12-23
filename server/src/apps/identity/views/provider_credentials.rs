@@ -18,7 +18,12 @@ pub async fn list(
 	Path(tenant): Path<String>,
 	Query(page): Query<Page>,
 ) -> ViewResult<Response> {
-	response(service.list(actor, tenant, page).await)
+	response(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.list(outside, actor, tenant, page).await,
+		))
+		.await,
+	)
 }
 /// Pasted Key Material, accepted only on a Self-hosted Deployment (#892).
 #[post(
@@ -32,7 +37,12 @@ pub async fn supply(
 	Path(tenant): Path<String>,
 	Json(input): Json<Supply>,
 ) -> ViewResult<Response> {
-	response(service.supply(actor, tenant, input).await)
+	response(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.supply(outside, actor, tenant, input).await,
+		))
+		.await,
+	)
 }
 #[get(
 	"/api/tenants/{tenant}/provider-credentials/{id}",
@@ -44,7 +54,12 @@ pub async fn get_record(
 	#[inject] actor: Actor,
 	Path((tenant, id)): Path<(String, uuid::Uuid)>,
 ) -> ViewResult<Response> {
-	response(service.get(actor, tenant, id).await)
+	response(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.get(outside, actor, tenant, id).await,
+		))
+		.await,
+	)
 }
 #[post(
 	"/api/tenants/{tenant}/provider-credentials/{id}/revoke",
@@ -57,7 +72,16 @@ pub async fn revoke(
 	Path((tenant, id)): Path<(String, uuid::Uuid)>,
 	Json(input): Json<Revision>,
 ) -> ViewResult<Response> {
-	response(service.control(actor, tenant, id, input, false).await)
+	response(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				service
+					.control(outside, actor, tenant, id, input, false)
+					.await
+			},
+		))
+		.await,
+	)
 }
 #[delete(
 	"/api/tenants/{tenant}/provider-credentials/{id}",
@@ -70,7 +94,16 @@ pub async fn delete_record(
 	Path((tenant, id)): Path<(String, uuid::Uuid)>,
 	Json(input): Json<Revision>,
 ) -> ViewResult<Response> {
-	response(service.control(actor, tenant, id, input, true).await)
+	response(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				service
+					.control(outside, actor, tenant, id, input, true)
+					.await
+			},
+		))
+		.await,
+	)
 }
 #[get(
 	"/api/tenants/{tenant}/provider-credential-bindings",
@@ -82,7 +115,12 @@ pub async fn list_bindings(
 	#[inject] actor: Actor,
 	Path(tenant): Path<String>,
 ) -> ViewResult<Response> {
-	response(service.bindings(actor, tenant, None).await)
+	response(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.bindings(outside, actor, tenant, None).await,
+		))
+		.await,
+	)
 }
 #[get(
 	"/api/tenants/{tenant}/provider-credential-bindings/{provider}",
@@ -94,7 +132,12 @@ pub async fn get_binding(
 	#[inject] actor: Actor,
 	Path((tenant, provider)): Path<(String, String)>,
 ) -> ViewResult<Response> {
-	response(service.get_binding(actor, tenant, provider).await)
+	response(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.get_binding(outside, actor, tenant, provider).await,
+		))
+		.await,
+	)
 }
 #[put(
 	"/api/tenants/{tenant}/provider-credential-bindings/{provider}",
@@ -107,5 +150,10 @@ pub async fn update_binding(
 	Path((tenant, provider)): Path<(String, String)>,
 	Json(input): Json<BindingUpdate>,
 ) -> ViewResult<Response> {
-	response(service.bind(actor, tenant, provider, input).await)
+	response(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.bind(outside, actor, tenant, provider, input).await,
+		))
+		.await,
+	)
 }

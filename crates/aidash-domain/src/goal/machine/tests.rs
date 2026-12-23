@@ -241,6 +241,7 @@ fn ambiguous_hold_reconciles_only_confirmed_outcomes_for_the_held_attempt() {
 		SettlementObservation::InFlightUnknown { attempt_index: 0 },
 		SettlementObservation::MalformedResponse {
 			attempt_index: 1,
+			parse_attempts: 2,
 			detail: "unrelated".into(),
 		},
 	] {
@@ -250,6 +251,7 @@ fn ambiguous_hold_reconciles_only_confirmed_outcomes_for_the_held_attempt() {
 	}
 	let malformed = SettlementObservation::MalformedResponse {
 		attempt_index: 0,
+		parse_attempts: 1,
 		detail: "missing JSON".into(),
 	};
 	let retry = observe(&held, malformed.clone());
@@ -324,11 +326,12 @@ fn evidence_wait_and_hold_preserve_the_physical_retry_index() {
 		state = transition.state;
 		transition.decision
 	};
-	let malformed = |attempt_index| {
+	let malformed = |attempt_index: u8| {
 		JudgmentEvent::SettlementObserved(
 			key.clone(),
 			SettlementObservation::MalformedResponse {
 				attempt_index,
+				parse_attempts: attempt_index.saturating_add(1),
 				detail: "bad".into(),
 			},
 		)
@@ -435,6 +438,7 @@ fn delayed_settlement_results_cannot_dispatch_or_retry_another_epoch() {
 		SettlementObservation::InFlightUnknown { attempt_index: 0 },
 		SettlementObservation::MalformedResponse {
 			attempt_index: 0,
+			parse_attempts: 1,
 			detail: "stale".into(),
 		},
 		SettlementObservation::ProviderFailure {
@@ -491,6 +495,7 @@ fn inv02_crash_after_first_malformed_json_retries_parse_once_then_fails_judgment
 			key.clone(),
 			SettlementObservation::MalformedResponse {
 				attempt_index: 0,
+				parse_attempts: 1,
 				detail: "truncated json".into(),
 			},
 		),
@@ -516,6 +521,7 @@ fn inv02_crash_after_first_malformed_json_retries_parse_once_then_fails_judgment
 			key.clone(),
 			SettlementObservation::MalformedResponse {
 				attempt_index: 1,
+				parse_attempts: 2,
 				detail: "still not json".into(),
 			},
 		),
@@ -1559,6 +1565,8 @@ fn inv12_historical_journal_replay_and_mixed_version_reads_preserve_outcomes_and
 		model: None,
 		cost_nanocredits: Some(500),
 		judged_at: Utc::now(),
+		input_digest: None,
+		identity: None,
 	};
 	let legacy_progress = JudgingProgress {
 		consecutive_not_yet: 4,
@@ -1758,10 +1766,14 @@ proptest! {
 					})
 				}
 				Step::SettleMalformed { attempt_index } => {
-					JudgmentEvent::SettlementObserved(state.key().clone(), SettlementObservation::MalformedResponse {
-						attempt_index,
-						detail: "bad".into(),
-					})
+					JudgmentEvent::SettlementObserved(
+						state.key().clone(),
+						SettlementObservation::MalformedResponse {
+							attempt_index,
+							parse_attempts: attempt_index.saturating_add(1),
+							detail: "bad".into(),
+						},
+					)
 				}
 				Step::SettleVerdict { verdict, validity_tag } => {
 					let v = match verdict {
@@ -2071,4 +2083,266 @@ fn hold_recovery_and_finalized_post_verdict_evidence() {
 		}
 	));
 	assert_eq!(budget.total(), 1);
+}
+
+#[test]
+fn authority_revocation_while_in_recoverable_hold_discards_preserved_verdict_for_run_and_item() {
+	for (policy, key) in [
+		(
+			JudgmentPolicy::standalone(),
+			standalone_key(Uuid::from_u128(901), 1, 1, "v1"),
+		),
+		(
+			JudgmentPolicy::work_queue_item(),
+			queue_key(Uuid::from_u128(902), 1, 1, 1, 1, "v1"),
+		),
+	] {
+		let mut budget = match policy.mode {
+			JudgmentMode::Standalone => NotYetBudget::standalone(GoalRevision(1)),
+			JudgmentMode::WorkQueueItem => NotYetBudget::work_queue_item(GoalRevision(1)),
+		};
+		let start = GoalJudgmentMachine::start(key.clone());
+		let checking = GoalJudgmentMachine::transition(
+			policy,
+			&start,
+			&mut budget,
+			ready_evidence("v1", "p1"),
+		);
+		let met = recorded(Verdict::Met, "passed", &key, 0);
+		let rechecking = GoalJudgmentMachine::transition(
+			policy,
+			&checking.state,
+			&mut budget,
+			JudgmentEvent::SettlementObserved(
+				key.clone(),
+				SettlementObservation::VerdictRecorded(met),
+			),
+		);
+		assert!(matches!(
+			rechecking.state,
+			JudgmentState::VerdictReady { .. }
+		));
+		// Enter a recoverable Hold while preserving the Met verdict.
+		let held = GoalJudgmentMachine::transition(
+			policy,
+			&rechecking.state,
+			&mut budget,
+			JudgmentEvent::EvidenceObserved(EvidenceObservation::Unverifiable(
+				UnverifiableCause::LayerUnsaved,
+			)),
+		);
+		assert!(matches!(
+			held.state,
+			JudgmentState::Hold {
+				cause: HoldCause::LayerUnsaved,
+				preserved_verdict: Some(_),
+				..
+			}
+		));
+		// Revoke authority while already in Hold: must discard the preserved verdict.
+		let revoked = GoalJudgmentMachine::transition(
+			policy,
+			&held.state,
+			&mut budget,
+			JudgmentEvent::EvidenceObserved(EvidenceObservation::Unverifiable(
+				UnverifiableCause::AuthorityRevoked,
+			)),
+		);
+		assert!(matches!(
+			revoked.state,
+			JudgmentState::Hold {
+				cause: HoldCause::AuthorityRevoked,
+				preserved_verdict: None,
+				..
+			}
+		));
+		// Even if identical evidence returns and the same key is reevaluated,
+		// the pre-revocation receipt must be invalidated, never rechecked or adopted.
+		let reevaluated = GoalJudgmentMachine::transition(
+			policy,
+			&revoked.state,
+			&mut budget,
+			JudgmentEvent::Reevaluate {
+				new_key: key.clone(),
+			},
+		);
+		assert!(matches!(
+			reevaluated.state,
+			JudgmentState::Invalidated {
+				retain_cost: true,
+				..
+			}
+		));
+		assert_eq!(
+			reevaluated.decision,
+			JudgmentDecision::InvalidateVerdict {
+				retain_cost: true,
+				consume_round: false,
+				new_validity: None,
+			}
+		);
+		// A fresh response epoch may start a new judgment.
+		let fresh_key = LogicalJudgmentKey {
+			response_epoch: key.response_epoch + 1,
+			..key.clone()
+		};
+		let fresh = GoalJudgmentMachine::transition(
+			policy,
+			&revoked.state,
+			&mut budget,
+			JudgmentEvent::Reevaluate {
+				new_key: fresh_key.clone(),
+			},
+		);
+		assert!(matches!(
+			fresh.state,
+			JudgmentState::PendingEvidence { ref key, .. } if *key == fresh_key
+		));
+
+		// Ambiguous settlement keeps auto-resend forbidden when authority is
+		// revoked, and invalidates any late verdict for that attempt instead of
+		// adopting it.
+		let mut amb_budget = match policy.mode {
+			JudgmentMode::Standalone => NotYetBudget::standalone(GoalRevision(1)),
+			JudgmentMode::WorkQueueItem => NotYetBudget::work_queue_item(GoalRevision(1)),
+		};
+		let amb_checking = GoalJudgmentMachine::transition(
+			policy,
+			&GoalJudgmentMachine::start(key.clone()),
+			&mut amb_budget,
+			ready_evidence("v1", "p1"),
+		);
+		let ambiguous = GoalJudgmentMachine::transition(
+			policy,
+			&amb_checking.state,
+			&mut amb_budget,
+			JudgmentEvent::SettlementObserved(
+				key.clone(),
+				SettlementObservation::InFlightUnknown { attempt_index: 0 },
+			),
+		);
+		let after_revoke = GoalJudgmentMachine::transition(
+			policy,
+			&ambiguous.state,
+			&mut amb_budget,
+			JudgmentEvent::EvidenceObserved(EvidenceObservation::Unverifiable(
+				UnverifiableCause::AuthorityRevoked,
+			)),
+		);
+		assert!(matches!(
+			after_revoke.state,
+			JudgmentState::Hold {
+				cause: HoldCause::SettlementAmbiguousRevoked { attempt_index: 0 },
+				preserved_verdict: None,
+				..
+			}
+		));
+		let recheck_same = GoalJudgmentMachine::transition(
+			policy,
+			&after_revoke.state,
+			&mut amb_budget,
+			JudgmentEvent::Reevaluate {
+				new_key: key.clone(),
+			},
+		);
+		assert_eq!(recheck_same.decision, JudgmentDecision::CheckSettlement);
+		let late_met = recorded(Verdict::Met, "passed", &key, 0);
+		let settled_late = GoalJudgmentMachine::transition(
+			policy,
+			&after_revoke.state,
+			&mut amb_budget,
+			JudgmentEvent::SettlementObserved(
+				key.clone(),
+				SettlementObservation::VerdictRecorded(late_met),
+			),
+		);
+		assert!(matches!(
+			settled_late.state,
+			JudgmentState::Invalidated {
+				retain_cost: true,
+				..
+			}
+		));
+		assert_eq!(
+			settled_late.decision,
+			JudgmentDecision::InvalidateVerdict {
+				retain_cost: true,
+				consume_round: false,
+				new_validity: None,
+			}
+		);
+	}
+}
+
+#[test]
+fn provider_outage_does_not_exhaust_malformed_response_parse_retry_budget() {
+	let policy = JudgmentPolicy::standalone();
+	let key = standalone_key(Uuid::from_u128(904), 1, 1, "v1");
+	let mut budget = NotYetBudget::standalone(GoalRevision(1));
+	let checking = GoalJudgmentMachine::transition(
+		policy,
+		&GoalJudgmentMachine::start(key.clone()),
+		&mut budget,
+		ready_evidence("v1", "p1"),
+	);
+	let after_outage = GoalJudgmentMachine::transition(
+		policy,
+		&checking.state,
+		&mut budget,
+		JudgmentEvent::SettlementObserved(
+			key.clone(),
+			SettlementObservation::ProviderFailure {
+				attempt_index: 0,
+				kind: ProviderFailureKind::Outage,
+				retryable: true,
+			},
+		),
+	);
+	assert_eq!(
+		after_outage.decision,
+		JudgmentDecision::RetryProviderFailure {
+			next_attempt_index: 1,
+			kind: ProviderFailureKind::Outage,
+		}
+	);
+	let first_malformed = GoalJudgmentMachine::transition(
+		policy,
+		&after_outage.state,
+		&mut budget,
+		JudgmentEvent::SettlementObserved(
+			key.clone(),
+			SettlementObservation::MalformedResponse {
+				attempt_index: 1,
+				parse_attempts: 1,
+				detail: "truncated json".into(),
+			},
+		),
+	);
+	assert_eq!(
+		first_malformed.decision,
+		JudgmentDecision::RetryParse {
+			next_attempt_index: 2,
+			detail: "truncated json".into(),
+		}
+	);
+	let second_malformed = GoalJudgmentMachine::transition(
+		policy,
+		&first_malformed.state,
+		&mut budget,
+		JudgmentEvent::SettlementObserved(
+			key.clone(),
+			SettlementObservation::MalformedResponse {
+				attempt_index: 2,
+				parse_attempts: 2,
+				detail: "still invalid".into(),
+			},
+		),
+	);
+	assert!(matches!(
+		second_malformed.decision,
+		JudgmentDecision::Settle {
+			outcome: TerminalJudgment::Failed { .. },
+			..
+		}
+	));
 }

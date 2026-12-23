@@ -129,7 +129,7 @@ impl<'a> RecordsCaller<'a> {
 		}
 		.await;
 		if let Err(error) = result {
-			let denied = matches!(error, crate::Error::Forbidden);
+			let denied = error.is_forbidden();
 			let failure = access.finish(Err(error)).await;
 			if denied && let Some(ctx) = self.app {
 				super::aidash_data::audit_denial(
@@ -196,15 +196,29 @@ async fn wake_duties(f: &Federation, tenant: &str, duties: Vec<Uuid>) {
 		return;
 	}
 	let now = Utc::now();
-	for duty_id in duties {
-		if let Err(error) = duty_event_service::process_duty(f, tenant, duty_id, now).await {
-			tracing::warn!(
-				%error,
-				%tenant,
-				%duty_id,
-				"data_change Duty event processing deferred; staying pending",
-			);
-		}
+	let federation = f.clone();
+	let owner = tenant.to_owned();
+	// The write is committed. A Duty that cannot run now stays pending for the sweep.
+	let processed = crate::database::provider_io::try_isolated_root(move |outside| {
+		Box::pin(async move {
+			for duty_id in duties {
+				if let Err(error) =
+					duty_event_service::process_duty(outside, &federation, &owner, duty_id, now)
+						.await
+				{
+					tracing::warn!(
+						%error,
+						tenant = %owner,
+						%duty_id,
+						"data_change Duty event processing deferred; staying pending",
+					);
+				}
+			}
+		})
+	})
+	.await;
+	if let Err(error) = processed {
+		tracing::warn!(%error, %tenant, "data_change Duty events left pending");
 	}
 	f.notify.notify_waiters();
 }
@@ -309,7 +323,35 @@ pub async fn get_collection<'a>(
 	node: &str,
 	collection_ref: &CollectionRef,
 ) -> CollectionsResult<CollectionView> {
-	let (mut access, node_name) = caller.into().open(f, node, NODE_READ).await?;
+	get_collection_with_action(f, caller, node, collection_ref, NODE_READ).await
+}
+
+pub async fn get_collection_for_write<'a>(
+	f: &Federation,
+	caller: impl Into<RecordsCaller<'a>>,
+	node: &str,
+	collection_ref: &CollectionRef,
+) -> CollectionsResult<CollectionView> {
+	get_collection_with_action(f, caller, node, collection_ref, NODE_USE).await
+}
+
+pub async fn get_collection_for_admin<'a>(
+	f: &Federation,
+	caller: impl Into<RecordsCaller<'a>>,
+	node: &str,
+	collection_ref: &CollectionRef,
+) -> CollectionsResult<CollectionView> {
+	get_collection_with_action(f, caller, node, collection_ref, NODE_ADMINISTER).await
+}
+
+async fn get_collection_with_action<'a>(
+	f: &Federation,
+	caller: impl Into<RecordsCaller<'a>>,
+	node: &str,
+	collection_ref: &CollectionRef,
+	action: &str,
+) -> CollectionsResult<CollectionView> {
+	let (mut access, node_name) = caller.into().open(f, node, action).await?;
 	let tenant = access.identity.tenant.clone();
 	let result = repository::get_collection(
 		&mut **access.tx,
@@ -708,6 +750,28 @@ pub async fn list_record_versions<'a>(
 		record_id,
 		limit,
 		offset,
+	)
+	.await;
+	finish_access(access, result).await
+}
+
+pub async fn get_record_version<'a>(
+	f: &Federation,
+	caller: impl Into<RecordsCaller<'a>>,
+	node: &str,
+	collection_id: Uuid,
+	record_id: Uuid,
+	version: i64,
+) -> CollectionsResult<Option<RecordVersionView>> {
+	let (mut access, node_name) = caller.into().open(f, node, NODE_READ).await?;
+	let tenant = access.identity.tenant.clone();
+	let result = repository::get_record_version(
+		&mut **access.tx,
+		&tenant,
+		node_name.as_str(),
+		collection_id,
+		record_id,
+		version,
 	)
 	.await;
 	finish_access(access, result).await

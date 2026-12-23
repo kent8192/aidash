@@ -46,6 +46,8 @@ enum Reply {
 	Message { message: Value, prompt_tokens: u64 },
 	/// A non-2xx answer, such as a context-length rejection.
 	Status { status: u16, body: Value },
+	/// A 429 rate-limit response with a long `Retry-After` header.
+	Limited,
 	/// A complete 200 body, such as a truncated completion.
 	Raw(Value),
 }
@@ -64,6 +66,8 @@ struct LongRun {
 	replies: Arc<Mutex<VecDeque<Reply>>>,
 	tool_results: Arc<Mutex<VecDeque<Value>>>,
 	summaries: Arc<Mutex<VecDeque<Value>>>,
+	/// Refusals the next Summary Stage requests get before any summary.
+	summary_refusals: Arc<Mutex<VecDeque<(u16, Value)>>>,
 }
 
 impl LongRun {
@@ -94,12 +98,17 @@ impl LongRun {
 		let replies = Arc::new(Mutex::new(VecDeque::<Reply>::new()));
 		let tool_results = Arc::new(Mutex::new(VecDeque::<Value>::new()));
 		let summaries = Arc::new(Mutex::new(VecDeque::<Value>::new()));
+		let summary_refusals = Arc::new(Mutex::new(VecDeque::<(u16, Value)>::new()));
 		let script = replies.clone();
 		let summary_script = summaries.clone();
+		let refusal_script = summary_refusals.clone();
 		provider.handle(
 			rest::post("/v1/chat/completions").respond_with(move |request| {
 				let body: Value = request.body_json().unwrap();
 				if is_summary(&body) {
+					if let Some((status, body)) = refusal_script.lock().unwrap().pop_front() {
+						return MockResponse::json(body).with_status(status);
+					}
 					let summary = summary_script.lock().unwrap().pop_front().unwrap_or_else(
 						|| json!({"retained":previous_item_ids(&body),"labels":[],"prose":"Continue the task."}),
 					);
@@ -115,6 +124,11 @@ impl LongRun {
 					}) => completion(message, prompt_tokens),
 					Some(Reply::Status { status, body }) => {
 						MockResponse::json(body).with_status(status)
+					}
+					Some(Reply::Limited) => {
+						MockResponse::json(json!({"error":{"message":"rate limited"}}))
+							.with_status(429)
+							.with_header("retry-after", "600")
 					}
 					Some(Reply::Raw(body)) => MockResponse::json(body),
 					None => completion(json!({"role":"assistant","content":"Done"}), 1),
@@ -188,6 +202,7 @@ impl LongRun {
 			replies,
 			tool_results,
 			summaries,
+			summary_refusals,
 		}
 	}
 
@@ -518,30 +533,33 @@ async fn zero_retries_pauses_the_child_and_wakes_its_waiting_parent_once_across_
 		.await;
 	assert_eq!(rejected.context.recovery.rejected.len(), 1);
 	{
-		use reinhardt::query::{
-			Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-		};
-		let update = Query::update()
-			.table(Alias::new("task_executions"))
-			.value_expr(
-				Alias::new("context"),
-				common::fixture_json_set(
-					Expr::col("context").into(),
-					&["recovery", "retry_limit"],
-					json!(0),
-				),
-			)
-			.and_where(Expr::col("id").eq(Expr::value(child.id)))
-			.and_where(Expr::col("revision").eq(Expr::value(rejected.revision)))
-			.to_string(PostgresQueryBuilder);
-		assert_eq!(
-			sqlx::query(&update)
-				.execute(l.f.store.pool.fixture_driver())
-				.await
-				.unwrap()
-				.rows_affected(),
-			1
-		);
+		use aidash_server::database::lock_order::{self, LockKey, LockMode, LockResource};
+		use reinhardt::query::{Alias, Expr, ExprTrait as _};
+		let mut tx = l.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		let changed = lock_order::execute_update_for_mode(
+			&mut *tx,
+			LockResource::TaskExecutions,
+			vec![LockKey::Uuid(child.id)],
+			LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value_expr(
+						Alias::new("context"),
+						common::fixture_json_set(
+							Expr::col("context").into(),
+							&["recovery", "retry_limit"],
+							json!(0),
+						),
+					)
+					.and_where(Expr::col("id").eq(Expr::value(child.id)))
+					.and_where(Expr::col("revision").eq(Expr::value(rejected.revision)));
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		assert_eq!(changed, 1);
 	}
 	let calls_before_resume = l.model_calls().len();
 	let paused = l

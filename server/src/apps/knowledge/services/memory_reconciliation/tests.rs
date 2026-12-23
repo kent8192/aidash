@@ -1,19 +1,20 @@
-//! End-to-end integration tests for Dreaming Memory Reconciliation (ADR 0252):
+//! End-to-end integration tests for Dreaming Memory Reconciliation (ADR 0262):
 //! - Cross-topic Fact Supersession and winner-revocation resurrection of an emptied topic
 //! - Human-only Fact-level Undo + pin blocking paraphrased re-supersession + pin clearing
 //! - Erasure purging supersessions, provenance links, pins, states, and counter-evidence
 //! - Host-confirmed Verified amendment protection + counter-evidence acknowledgement
 //! - Shadow calibration mode & Stage 2 canonical source freshness holding stale verdicts
-//! - Duplicate lineage merge without inflating exact_evidence + Tenant cross-Node guard
+//! - Tenant cross-Node guard, and only shareable Node facts for the Tenant's model
+//! - One turn per route and interval
 use super::*;
 use crate::{
 	apps::{
 		execution::test_database::{DatabaseFixture, database},
 		knowledge::{
 			models::memory_documents::{
-				MemoryAmendment, MemoryDocument, MemoryDocumentVersion, MemoryFactSupersession,
-				MemoryFactSupersessionSource, MemoryFactUndoPin, MemoryReconciliationState,
-				MemorySource, MemoryVerifiedCounterEvidence,
+				MemoryAmendment, MemoryDocument, MemoryDocumentVersion, MemoryDreamingRoutes,
+				MemoryFactSupersession, MemoryFactSupersessionSource, MemoryFactUndoPin,
+				MemoryReconciliationState, MemorySource, MemoryVerifiedCounterEvidence,
 			},
 			repositories::{
 				memory_documents::{
@@ -28,13 +29,15 @@ use crate::{
 	authorization::{Authorization, identity::SubjectIdentity},
 };
 use aidash_domain::memory::{
-	documents::{DocumentKind, DocumentPath, SourceRevocationKind},
+	documents::{DocumentKind, DocumentPath, PersonalOwner, ProvenanceRef, SourceRevocationKind},
 	reconciliation::{ConditionCheck, ModelDecision, ReasonCode, episode_fact_id},
 };
-use chrono::Duration;
 use reinhardt::{db::associations::ForeignKeyField, db::orm::Model};
 use rstest::rstest;
-use std::sync::Arc;
+use std::{
+	collections::BTreeSet,
+	sync::{Arc, Mutex},
+};
 
 const TENANT: &str = "acme";
 const DEPLOYMENT: &str = "aidash://reconciliation-fixture";
@@ -45,7 +48,6 @@ struct Fixture {
 	node_a: NodeName,
 	node_b: NodeName,
 	alice: Actor,
-	admin: Actor,
 	other: Actor,
 }
 
@@ -149,32 +151,48 @@ async fn setup(db: DatabaseFixture) -> Fixture {
 		}
 	};
 	let alice = mk_actor("alice", 1).await;
-	let admin = mk_actor("admin", 2).await;
-	let other = mk_actor("other", 3).await;
+	let other = mk_actor("other", 2).await;
 	Fixture {
 		_db: db,
 		store,
 		node_a,
 		node_b,
 		alice,
-		admin,
 		other,
 	}
 }
 
+/// Answers with the same decisions each time, and keeps what it was shown.
 struct StubJudge {
 	output: JudgeBatchOutput,
+	shown: Mutex<Vec<Vec<String>>>,
+}
+
+impl StubJudge {
+	fn new(decisions: Vec<ModelDecision>) -> Self {
+		Self {
+			output: JudgeBatchOutput { decisions },
+			shown: Mutex::default(),
+		}
+	}
+	fn calls(&self) -> usize {
+		self.shown.lock().unwrap().len()
+	}
 }
 
 #[async_trait]
 impl ReconciliationJudge for StubJudge {
 	async fn judge_stage1(
 		&self,
+		_outside: &mut OutsideTx,
 		_scope: &MemoryScope,
-		_facts: &[EpisodeFactRecord],
+		facts: &[EpisodeFactRecord],
 		_amendments: &[VerifiedAmendmentRef],
 	) -> aidash_application::Result<JudgeBatchOutput> {
-		crate::database::provider_io::require_no_transaction("test judge");
+		self.shown
+			.lock()
+			.unwrap()
+			.push(facts.iter().map(|fact| fact.text.clone()).collect());
 		Ok(self.output.clone())
 	}
 }
@@ -187,14 +205,14 @@ struct StubFreshness {
 impl CanonicalFreshnessPort for StubFreshness {
 	async fn ensure_latest(
 		&self,
+		_outside: &mut OutsideTx,
 		_scope: &MemoryScope,
 		canonical_source_key: &str,
-		max_extracted_revision: i64,
 	) -> aidash_application::Result<FreshnessStatus> {
 		if self.stale_key.as_deref() == Some(canonical_source_key) {
 			Ok(FreshnessStatus::NewerVersionQueued {
 				canonical_source_key: canonical_source_key.into(),
-				latest_revision: max_extracted_revision + 1,
+				latest_revision: 2,
 			})
 		} else {
 			Ok(FreshnessStatus::UpToDate)
@@ -202,6 +220,132 @@ impl CanonicalFreshnessPort for StubFreshness {
 	}
 }
 
+async fn rooted<T>(work: impl for<'a> AsyncFnOnce(&'a mut OutsideTx) -> T) -> T {
+	crate::database::run_owner(crate::database::run_root(work)).await
+}
+
+async fn cycle(
+	store: &Store,
+	scope: &MemoryScope,
+	shadow: bool,
+	judge: &StubJudge,
+	stale_key: Option<&str>,
+) -> reconciliation_store::PersistedCounts {
+	let freshness = StubFreshness {
+		stale_key: stale_key.map(str::to_owned),
+	};
+	rooted(async |outside| {
+		run_reconciliation_cycle(outside, store, TENANT, scope, shadow, judge, &freshness).await
+	})
+	.await
+	.unwrap()
+	.1
+}
+
+fn supersede(winner: Uuid, loser: Uuid) -> ModelDecision {
+	ModelDecision::Supersede {
+		winner_fact_id: winner,
+		loser_fact_id: loser,
+		reason_code: ReasonCode::ExplicitReversal,
+		confidence_millionths: 950_000,
+		loser_conditions: vec![],
+	}
+}
+
+fn alice() -> MemoryScope {
+	MemoryScope::Personal(PersonalOwner::Subject("alice".into()))
+}
+
+fn at(minutes: i64) -> DateTime<Utc> {
+	DateTime::from_timestamp(1_766_000_000, 0).unwrap() + chrono::Duration::minutes(minutes)
+}
+
+/// One fact that a Run of Alice learned.
+async fn learned(store: &Store, topic: &str, text: &str, minutes: i64) -> (Uuid, Uuid, Uuid) {
+	seed_structured_episode(
+		store,
+		&alice(),
+		topic,
+		text,
+		"run",
+		at(minutes),
+		None,
+		None,
+		false,
+	)
+	.await
+}
+
+async fn withdraw(store: &Store, source: Uuid, kind: SourceRevocationKind) {
+	let tenancy = TenancyScope::tenant(TENANT).unwrap();
+	let mut tx = store.pool.begin(&tenancy).await.unwrap();
+	fences::withdraw(&mut tx, TENANT, source, kind)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+}
+
+async fn supersessions(store: &Store, actor: &Actor) -> Vec<SupersessionView> {
+	rooted(async |outside| {
+		list_supersessions(
+			outside,
+			store,
+			actor.clone(),
+			ListSupersessionsQuery {
+				include_undone: false,
+				include_shadow: false,
+			},
+		)
+		.await
+	})
+	.await
+	.unwrap()
+	.supersessions
+}
+
+/// How many rows of a table are left.
+macro_rules! left {
+	($store:expr, $row:ty) => {{
+		let tenancy = TenancyScope::tenant(TENANT).unwrap();
+		let mut tx = $store.pool.begin(&tenancy).await.unwrap();
+		let rows = <$row>::objects()
+			.filter(<$row>::field_tenant().eq(TENANT))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		rows.len()
+	}};
+}
+
+async fn route(store: &Store, owner: &str, by: &str, node: &NodeName) {
+	let maintenance = TenancyScope::tenant(TENANT).unwrap();
+	let mut tx = store.pool.begin(&maintenance).await.unwrap();
+	MemoryDreamingRoutes::objects()
+		.insert_with_executor(
+			&mut *tx,
+			&MemoryDreamingRoutes {
+				id: Uuid::new_v4(),
+				tenant: TENANT.into(),
+				owner: owner.into(),
+				revision: 1,
+				enabled: true,
+				selection: Some(json!({}).into()),
+				payer: Some(json!({}).into()),
+				daily_calls: 8,
+				deferral: None,
+				configured_by: Some(by.into()),
+				configured_node: Some(node.as_str().into()),
+				reconciliation_mode: "shadow".into(),
+				next_reconciliation: None,
+			},
+		)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn seed_structured_episode(
 	store: &Store,
 	scope: &MemoryScope,
@@ -211,6 +355,7 @@ async fn seed_structured_episode(
 	effective_at: DateTime<Utc>,
 	canonical_source_key: Option<&str>,
 	origin_node: Option<&str>,
+	restricted: bool,
 ) -> (Uuid, Uuid, Uuid) {
 	let tenancy = TenancyScope::tenant(TENANT).unwrap();
 	let mut tx = store.pool.begin(&tenancy).await.unwrap();
@@ -237,7 +382,7 @@ async fn seed_structured_episode(
 				fence_epoch: 0,
 				canonical_source_key: canonical_source_key.map(str::to_owned),
 				effective_at: Some(effective_at),
-				metadata: json!({"third_party_restricted": false}).into(),
+				metadata: json!({"third_party_restricted": restricted}).into(),
 			},
 		)
 		.await
@@ -253,7 +398,7 @@ async fn seed_structured_episode(
 		"topic": topic_path,
 		"origin_case_id": Uuid::new_v4(),
 		"origin_run_id": Uuid::new_v4(),
-		"third_party_restricted": false,
+		"third_party_restricted": restricted,
 		"action": source_kind,
 		"effective_at": effective_at,
 		"fact_ids": [fact_id],
@@ -333,33 +478,15 @@ async fn cross_topic_supersession_and_winner_revocation_resurrects_emptied_topic
 	#[future] database: DatabaseFixture,
 ) {
 	let fx = setup(database.await).await;
-	let scope = MemoryScope::Personal(PersonalOwner::Subject("alice".into()));
-	let t0 = DateTime::from_timestamp(1_766_000_000, 0).unwrap();
-
-	let (_old_src, _old_doc, old_fact) = seed_structured_episode(
+	let scope = alice();
+	let (_, _, old) = learned(&fx.store, "topics/auth.md", "API timeout is 30 seconds", 0).await;
+	let (new_src, _, new) = learned(
 		&fx.store,
-		&scope,
-		"topics/auth.md",
-		"API timeout is 30 seconds",
-		"run",
-		t0,
-		None,
-		None,
-	)
-	.await;
-	let (new_src, _new_doc, new_fact) = seed_structured_episode(
-		&fx.store,
-		&scope,
 		"topics/timeouts.md",
 		"API timeout is 60 seconds",
-		"run",
-		t0 + Duration::minutes(10),
-		None,
-		None,
+		10,
 	)
 	.await;
-
-	// Initial deterministic synthesis publishes both topics.
 	phase2::sweep_tenant(&fx.store.pool, TENANT).await.unwrap();
 	assert!(
 		load_live_topic_body(&fx.store, &scope, "topics/auth.md")
@@ -368,27 +495,10 @@ async fn cross_topic_supersession_and_winner_revocation_resurrects_emptied_topic
 			.contains("30 seconds")
 	);
 
-	// Reconcile across topics: new_fact supersedes old_fact.
-	let judge = StubJudge {
-		output: JudgeBatchOutput {
-			decisions: vec![ModelDecision::Supersede {
-				winner_fact_id: new_fact,
-				loser_fact_id: old_fact,
-				reason_code: ReasonCode::ExplicitReversal,
-				confidence_millionths: 950_000,
-				loser_conditions: vec![],
-			}],
-		},
-	};
-	let freshness = StubFreshness { stale_key: None };
-	let (_, counts) = run_reconciliation_cycle(
-		&fx.store, TENANT, &scope, None, false, false, &judge, &freshness,
-	)
-	.await
-	.unwrap();
+	let judge = StubJudge::new(vec![supersede(new, old)]);
+	let counts = cycle(&fx.store, &scope, false, &judge, None).await;
 	assert_eq!(counts.supersessions, 1);
-
-	// Topic A had only old_fact so it is now empty/revoked; Topic B keeps new_fact.
+	// The old topic has no other fact.
 	assert!(
 		load_live_topic_body(&fx.store, &scope, "topics/auth.md")
 			.await
@@ -401,15 +511,12 @@ async fn cross_topic_supersession_and_winner_revocation_resurrects_emptied_topic
 			.contains("60 seconds")
 	);
 
-	// Withdraw the winner's source -> loser topic resurrects deterministically with ZERO LLM calls!
-	let tenancy = TenancyScope::tenant(TENANT).unwrap();
-	let mut tx = fx.store.pool.begin(&tenancy).await.unwrap();
-	fences::withdraw(&mut tx, TENANT, new_src, SourceRevocationKind::Deletion)
-		.await
-		.unwrap();
-	tx.commit().await.unwrap();
-	phase2::sweep_tenant(&fx.store.pool, TENANT).await.unwrap();
+	// A verdict in force needs no second call.
+	cycle(&fx.store, &scope, false, &judge, None).await;
+	assert_eq!(judge.calls(), 1);
 
+	withdraw(&fx.store, new_src, SourceRevocationKind::Deletion).await;
+	phase2::sweep_tenant(&fx.store.pool, TENANT).await.unwrap();
 	let restored = load_live_topic_body(&fx.store, &scope, "topics/auth.md")
 		.await
 		.expect("emptied topic must resurrect when winner source is revoked");
@@ -422,149 +529,58 @@ async fn human_undo_restores_fact_and_fact_pin_blocks_paraphrased_resupersession
 	#[future] database: DatabaseFixture,
 ) {
 	let fx = setup(database.await).await;
-	let scope = MemoryScope::Personal(PersonalOwner::Subject("alice".into()));
-	let t0 = DateTime::from_timestamp(1_766_000_000, 0).unwrap();
-
-	let (_, _, f_old) = seed_structured_episode(
-		&fx.store,
-		&scope,
-		"topics/style.md",
-		"Use tabs for indentation",
-		"run",
-		t0,
-		None,
-		None,
-	)
-	.await;
-	let (_, _, f_new) = seed_structured_episode(
-		&fx.store,
-		&scope,
-		"topics/style.md",
-		"Use spaces for indentation",
-		"run",
-		t0 + Duration::minutes(5),
-		None,
-		None,
-	)
-	.await;
+	let scope = alice();
+	let topic = "topics/style.md";
+	let (_, _, old) = learned(&fx.store, topic, "Use tabs for indentation", 0).await;
+	let (_, _, new) = learned(&fx.store, topic, "Use spaces for indentation", 5).await;
 	phase2::sweep_tenant(&fx.store.pool, TENANT).await.unwrap();
+	let judge = StubJudge::new(vec![supersede(new, old)]);
+	cycle(&fx.store, &scope, false, &judge, None).await;
 
-	let judge = StubJudge {
-		output: JudgeBatchOutput {
-			decisions: vec![ModelDecision::Supersede {
-				winner_fact_id: f_new,
-				loser_fact_id: f_old,
-				reason_code: ReasonCode::ExplicitReversal,
-				confidence_millionths: 940_000,
-				loser_conditions: vec![],
-			}],
-		},
-	};
-	run_reconciliation_cycle(
-		&fx.store,
-		TENANT,
-		&scope,
-		Some("topics/style.md"),
-		false,
-		false,
-		&judge,
-		&StubFreshness { stale_key: None },
-	)
-	.await
-	.unwrap();
-
-	// Alice sees the supersession; `other` cannot see Alice's Personal supersessions.
-	let alice_list = list_supersessions(
-		&fx.store,
-		fx.alice.clone(),
-		ListSupersessionsQuery {
-			include_undone: false,
-			include_shadow: false,
-		},
-	)
-	.await
-	.unwrap();
-	assert_eq!(alice_list.supersessions.len(), 1);
-	let sup_id = alice_list.supersessions[0].id;
-
-	let other_list = list_supersessions(
-		&fx.store,
-		fx.other.clone(),
-		ListSupersessionsQuery {
-			include_undone: false,
-			include_shadow: false,
-		},
-	)
-	.await
-	.unwrap();
-	assert!(other_list.supersessions.is_empty());
-
-	// Other user cannot Undo Alice's personal supersession.
+	// Only Alice sees and undoes what concerns her Personal memory.
+	let listed = supersessions(&fx.store, &fx.alice).await;
+	assert_eq!(listed.len(), 1);
+	let id = listed[0].id;
+	assert!(supersessions(&fx.store, &fx.other).await.is_empty());
 	assert!(
-		undo_supersession(&fx.store, fx.other.clone(), sup_id)
-			.await
-			.is_err()
-	);
-
-	// Alice undoes -> Fact immediately returns to Topic + Fact-level Undo pin is created.
-	let undone = undo_supersession(&fx.store, fx.alice.clone(), sup_id)
+		rooted(async |outside| {
+			undo_supersession(outside, &fx.store, fx.other.clone(), id).await
+		})
 		.await
-		.unwrap();
-	assert_eq!(undone.pinned_fact_id, f_old);
-	let body = load_live_topic_body(&fx.store, &scope, "topics/style.md")
+		.is_err()
+	);
+	let undone =
+		rooted(async |outside| undo_supersession(outside, &fx.store, fx.alice.clone(), id).await)
+			.await
+			.unwrap();
+	assert_eq!(undone.pinned_fact_id, old);
+	let body = load_live_topic_body(&fx.store, &scope, topic)
 		.await
 		.unwrap();
 	assert!(body.contains("Use tabs for indentation"));
 	assert!(body.contains("Use spaces for indentation"));
 
-	// A brand-new paraphrased rival cannot re-supersede the pinned Fact!
-	let (_, _, f_third) = seed_structured_episode(
-		&fx.store,
-		&scope,
-		"topics/style.md",
-		"Always indent with 4 spaces",
-		"run",
-		t0 + Duration::minutes(10),
-		None,
-		None,
-	)
-	.await;
-	let judge2 = StubJudge {
-		output: JudgeBatchOutput {
-			decisions: vec![ModelDecision::Supersede {
-				winner_fact_id: f_third,
-				loser_fact_id: f_old,
-				reason_code: ReasonCode::ExplicitReversal,
-				confidence_millionths: 990_000,
-				loser_conditions: vec![],
-			}],
-		},
-	};
-	let (_, counts2) = run_reconciliation_cycle(
-		&fx.store,
-		TENANT,
-		&scope,
-		Some("topics/style.md"),
-		false,
-		false,
-		&judge2,
-		&StubFreshness { stale_key: None },
-	)
-	.await
-	.unwrap();
-	assert_eq!(counts2.supersessions, 0);
+	// A paraphrased rival cannot replace the pinned fact.
+	let (_, _, third) = learned(&fx.store, topic, "Always indent with 4 spaces", 10).await;
+	let rival = StubJudge::new(vec![supersede(third, old)]);
+	let counts = cycle(&fx.store, &scope, false, &rival, None).await;
+	assert_eq!((rival.calls(), counts.supersessions), (1, 0));
 	assert!(
-		load_live_topic_body(&fx.store, &scope, "topics/style.md")
+		load_live_topic_body(&fx.store, &scope, topic)
 			.await
 			.unwrap()
 			.contains("Use tabs for indentation")
 	);
 
-	// Clearing the Undo pin unlocks future reconciliation cleanly.
-	let cleared = clear_undo_pin(&fx.store, fx.alice.clone(), undone.pin_id)
-		.await
-		.unwrap();
-	assert_eq!(cleared.fact_id, f_old);
+	// Without the pin the same pair is compared again.
+	let cleared = rooted(async |outside| {
+		clear_undo_pin(outside, &fx.store, fx.alice.clone(), undone.pin_id).await
+	})
+	.await
+	.unwrap();
+	assert_eq!(cleared.fact_id, old);
+	let counts = cycle(&fx.store, &scope, false, &rival, None).await;
+	assert_eq!((rival.calls(), counts.supersessions), (2, 1));
 }
 
 #[rstest]
@@ -573,41 +589,20 @@ async fn erasure_purges_supersessions_pins_states_and_verified_counter_evidence(
 	#[future] database: DatabaseFixture,
 ) {
 	let fx = setup(database.await).await;
-	let scope = MemoryScope::Personal(PersonalOwner::Subject("alice".into()));
-	let t0 = DateTime::from_timestamp(1_766_000_000, 0).unwrap();
-
-	let (old_src, _, f_old) = seed_structured_episode(
-		&fx.store,
-		&scope,
-		"topics/ops.md",
-		"Manual deploy only, except hotfixes",
-		"run",
-		t0,
-		None,
-		None,
-	)
-	.await;
-	let (_, _, f_new) = seed_structured_episode(
-		&fx.store,
-		&scope,
-		"topics/ops.md",
-		"Automated deploy enabled",
-		"run",
-		t0 + Duration::minutes(5),
-		None,
-		None,
-	)
-	.await;
+	let scope = alice();
+	let topic = "topics/ops.md";
+	let (old_src, old_doc, old) =
+		learned(&fx.store, topic, "Manual deploy only, except hotfixes", 0).await;
+	let (new_src, _, new) = learned(&fx.store, topic, "Automated deploy enabled", 5).await;
 	phase2::sweep_tenant(&fx.store.pool, TENANT).await.unwrap();
 
-	// Add a Verified amendment on topics/ops.md.
 	let tenancy = TenancyScope::tenant(TENANT).unwrap();
 	let amendment_id = Uuid::new_v4();
 	{
 		let mut tx = fx.store.pool.begin(&tenancy).await.unwrap();
 		let topic_doc = MemoryDocument::objects()
 			.filter(MemoryDocument::field_tenant().eq(TENANT))
-			.filter(MemoryDocument::field_virtual_path().eq("topics/ops.md"))
+			.filter(MemoryDocument::field_virtual_path().eq(topic))
 			.filter(MemoryDocument::field_revoked().eq(false))
 			.all_with_executor(&mut *tx)
 			.await
@@ -629,6 +624,8 @@ async fn erasure_purges_supersessions_pins_states_and_verified_counter_evidence(
 					confirmed_by: "alice".into(),
 					confirmed_at: Utc::now(),
 					superseded_by: None,
+					cleared_at: None,
+					cleared_by: None,
 					inherited_provenance: Vec::new().into(),
 					erased_at: None,
 				},
@@ -638,231 +635,182 @@ async fn erasure_purges_supersessions_pins_states_and_verified_counter_evidence(
 		tx.commit().await.unwrap();
 	}
 
-	let judge = StubJudge {
-		output: JudgeBatchOutput {
-			decisions: vec![
-				ModelDecision::Supersede {
-					winner_fact_id: f_new,
-					loser_fact_id: f_old,
-					reason_code: ReasonCode::ExplicitReversal,
-					confidence_millionths: 950_000,
-					loser_conditions: vec![ConditionCheck {
-						quoted_span: "except hotfixes".into(),
-						covered_or_overridden: true,
-					}],
-				},
-				ModelDecision::VerifiedConflict {
-					amendment_id,
-					fact_id: f_old,
-					reason_code: ReasonCode::VerifiedConflict,
-					confidence_millionths: 920_000,
-				},
-			],
+	// The judge says nothing about the old fact and the confirmation, so that
+	// pair stays open.
+	let judge = StubJudge::new(vec![
+		ModelDecision::Supersede {
+			winner_fact_id: new,
+			loser_fact_id: old,
+			reason_code: ReasonCode::ExplicitReversal,
+			confidence_millionths: 950_000,
+			loser_conditions: vec![ConditionCheck {
+				quoted_span: "except hotfixes".into(),
+				covered_or_overridden: true,
+			}],
 		},
-	};
-	let (_, counts) = run_reconciliation_cycle(
-		&fx.store,
-		TENANT,
-		&scope,
-		Some("topics/ops.md"),
-		false,
-		false,
-		&judge,
-		&StubFreshness { stale_key: None },
-	)
-	.await
-	.unwrap();
-	assert_eq!(counts.supersessions, 1);
-	assert_eq!(counts.counter_evidence, 1);
-
-	// Verified amendment stays verbatim alongside counter-evidence.
-	let topic_body = load_live_topic_body(&fx.store, &scope, "topics/ops.md")
+		ModelDecision::VerifiedConflict {
+			amendment_id,
+			fact_id: new,
+			reason_code: ReasonCode::VerifiedConflict,
+			confidence_millionths: 920_000,
+		},
+	]);
+	let counts = cycle(&fx.store, &scope, false, &judge, None).await;
+	assert_eq!(
+		(
+			counts.supersessions,
+			counts.counter_evidence,
+			counts.unresolved
+		),
+		(1, 1, 1)
+	);
+	let body = load_live_topic_body(&fx.store, &scope, topic)
 		.await
 		.unwrap();
-	assert!(topic_body.contains("[Verified] Always require manual approval"));
-	assert!(topic_body.contains("verified_conflict"));
+	assert!(body.contains("Always require manual approval"), "{body}");
+	assert!(body.contains("reason verified_conflict"), "{body}");
 
-	// Erase the loser source -> supersession, sources, counter-evidence, and states are purged.
-	let mut tx = fx.store.pool.begin(&tenancy).await.unwrap();
-	fences::withdraw(&mut tx, TENANT, old_src, SourceRevocationKind::Erasure)
+	let id = supersessions(&fx.store, &fx.alice).await[0].id;
+	rooted(async |outside| undo_supersession(outside, &fx.store, fx.alice.clone(), id).await)
 		.await
 		.unwrap();
-	tx.commit().await.unwrap();
+	assert_eq!(left!(fx.store, MemoryFactUndoPin), 1);
 
-	let mut tx = fx.store.pool.begin(&tenancy).await.unwrap();
-	assert!(
-		MemoryFactSupersession::objects()
-			.filter(MemoryFactSupersession::field_tenant().eq(TENANT))
-			.all_with_executor(&mut *tx)
-			.await
-			.unwrap()
-			.is_empty()
-	);
-	assert!(
-		MemoryFactSupersessionSource::objects()
-			.filter(MemoryFactSupersessionSource::field_tenant().eq(TENANT))
-			.all_with_executor(&mut *tx)
-			.await
-			.unwrap()
-			.is_empty()
-	);
-	assert!(
-		MemoryVerifiedCounterEvidence::objects()
-			.filter(MemoryVerifiedCounterEvidence::field_tenant().eq(TENANT))
-			.all_with_executor(&mut *tx)
-			.await
-			.unwrap()
-			.is_empty()
-	);
-	assert!(
-		MemoryFactUndoPin::objects()
-			.filter(MemoryFactUndoPin::field_tenant().eq(TENANT))
-			.all_with_executor(&mut *tx)
-			.await
-			.unwrap()
-			.is_empty()
-	);
-	assert!(
-		MemoryReconciliationState::objects()
-			.filter(MemoryReconciliationState::field_tenant().eq(TENANT))
-			.all_with_executor(&mut *tx)
-			.await
-			.unwrap()
-			.is_empty()
-	);
-	tx.commit().await.unwrap();
+	withdraw(&fx.store, old_src, SourceRevocationKind::Erasure).await;
+	assert_eq!(left!(fx.store, MemoryFactSupersession), 0);
+	assert_eq!(left!(fx.store, MemoryFactSupersessionSource), 0);
+	assert_eq!(left!(fx.store, MemoryFactUndoPin), 0, "pin of {old_doc}");
+	assert_eq!(left!(fx.store, MemoryReconciliationState), 0);
+	// This one names only the other fact.
+	assert_eq!(left!(fx.store, MemoryVerifiedCounterEvidence), 1);
+
+	withdraw(&fx.store, new_src, SourceRevocationKind::Erasure).await;
+	assert_eq!(left!(fx.store, MemoryVerifiedCounterEvidence), 0);
 }
 
 #[rstest]
 #[tokio::test]
-async fn shadow_mode_stage2_freshness_and_tenant_cross_node_guard(
+async fn a_newer_version_holds_the_pair_and_enforcement_replaces_a_shadow_verdict(
 	#[future] database: DatabaseFixture,
 ) {
 	let fx = setup(database.await).await;
-	let personal = MemoryScope::Personal(PersonalOwner::Subject("alice".into()));
-	let t0 = DateTime::from_timestamp(1_766_000_000, 0).unwrap();
-
-	let (_, _, f1) = seed_structured_episode(
-		&fx.store,
-		&personal,
-		"topics/drive.md",
-		"Retry count is 3",
-		"drive",
-		t0,
-		Some("drive:spec"),
-		None,
-	)
-	.await;
-	let (_, _, f2) = seed_structured_episode(
-		&fx.store,
-		&personal,
-		"topics/drive.md",
-		"Retry count is 5",
-		"drive",
-		t0 + Duration::minutes(5),
-		Some("drive:spec"),
-		None,
-	)
-	.await;
+	let scope = alice();
+	let topic = "topics/drive.md";
+	let mut facts = vec![];
+	for (text, minutes) in [("Retry count is 3", 0), ("Retry count is 5", 5)] {
+		facts.push(
+			seed_structured_episode(
+				&fx.store,
+				&scope,
+				topic,
+				text,
+				"drive",
+				at(minutes),
+				Some("drive:spec"),
+				None,
+				false,
+			)
+			.await
+			.2,
+		);
+	}
 	phase2::sweep_tenant(&fx.store.pool, TENANT).await.unwrap();
+	let judge = StubJudge::new(vec![supersede(facts[1], facts[0])]);
 
-	// Stage 2 detects newer unextracted Drive revision -> holds stale verdict as `deferred`.
-	let judge = StubJudge {
-		output: JudgeBatchOutput {
-			decisions: vec![ModelDecision::Supersede {
-				winner_fact_id: f2,
-				loser_fact_id: f1,
-				reason_code: ReasonCode::NewerSourceRevision,
-				confidence_millionths: 960_000,
-				loser_conditions: vec![],
-			}],
-		},
-	};
-	let (_, deferred_counts) = run_reconciliation_cycle(
-		&fx.store,
-		TENANT,
-		&personal,
-		Some("topics/drive.md"),
-		false,
-		false,
-		&judge,
-		&StubFreshness {
-			stale_key: Some("drive:spec".into()),
-		},
-	)
-	.await
-	.unwrap();
-	assert_eq!(deferred_counts.supersessions, 0);
-	assert_eq!(deferred_counts.deferred, 1);
+	// Nobody pays for a verdict on a replaced text.
+	let held = cycle(&fx.store, &scope, false, &judge, Some("drive:spec")).await;
+	assert_eq!((held.supersessions, held.deferred), (0, 1));
+	assert_eq!(judge.calls(), 0);
 
-	// Shadow mode persists verdict for calibration without hiding f1 in the Topic.
-	let (_, shadow_counts) = run_reconciliation_cycle(
-		&fx.store,
-		TENANT,
-		&personal,
-		Some("topics/drive.md"),
-		false,
-		true,
-		&judge,
-		&StubFreshness { stale_key: None },
-	)
-	.await
-	.unwrap();
-	assert_eq!(shadow_counts.supersessions, 1);
-	let shadow_body = load_live_topic_body(&fx.store, &personal, "topics/drive.md")
+	let shadow = cycle(&fx.store, &scope, true, &judge, None).await;
+	assert_eq!(shadow.supersessions, 1);
+	assert!(supersessions(&fx.store, &fx.alice).await.is_empty());
+	let body = load_live_topic_body(&fx.store, &scope, topic)
 		.await
 		.unwrap();
-	assert!(shadow_body.contains("Retry count is 3"));
-	assert!(shadow_body.contains("Retry count is 5"));
+	assert!(body.contains("Retry count is 3") && body.contains("Retry count is 5"));
 
-	// Tenant cross-Node guard blocks different Nodes from auto-superseding each other.
-	let node_sales = MemoryScope::Node(fx.node_a.clone());
-	let node_eng = MemoryScope::Node(fx.node_b.clone());
-	let (_, _, f_sales) = seed_structured_episode(
-		&fx.store,
-		&node_sales,
-		"topics/approval.md",
-		"Quote approval above 1M",
-		"drive",
-		t0,
-		Some("drive:sales-rules"),
-		Some(fx.node_a.as_str()),
-	)
-	.await;
-	let (_, _, f_eng) = seed_structured_episode(
-		&fx.store,
-		&node_eng,
-		"topics/approval.md",
-		"Quote approval above 500K",
-		"drive",
-		t0 + Duration::minutes(10),
-		Some("drive:eng-rules"),
-		Some(fx.node_b.as_str()),
-	)
-	.await;
-	let cross_judge = StubJudge {
-		output: JudgeBatchOutput {
-			decisions: vec![ModelDecision::Supersede {
-				winner_fact_id: f_eng,
-				loser_fact_id: f_sales,
-				reason_code: ReasonCode::ExplicitReversal,
-				confidence_millionths: 970_000,
-				loser_conditions: vec![],
-			}],
-		},
+	let enforced = cycle(&fx.store, &scope, false, &judge, None).await;
+	assert_eq!(enforced.supersessions, 1);
+	assert_eq!(left!(fx.store, MemoryFactSupersession), 1);
+	let body = load_live_topic_body(&fx.store, &scope, topic)
+		.await
+		.unwrap();
+	assert!(!body.contains("Retry count is 3") && body.contains("Retry count is 5"));
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_tenant_compares_only_shareable_facts_and_keeps_differences_between_nodes(
+	#[future] database: DatabaseFixture,
+) {
+	let fx = setup(database.await).await;
+	let mut facts = vec![];
+	for (node, text, minutes, restricted) in [
+		(&fx.node_a, "Quote approval above 1M", 0, false),
+		(&fx.node_b, "Quote approval above 500K", 10, false),
+		(&fx.node_b, "Partner quotes go to Carol", 20, true),
+	] {
+		facts.push(
+			seed_structured_episode(
+				&fx.store,
+				&MemoryScope::Node(node.clone()),
+				"topics/approval.md",
+				text,
+				"drive",
+				at(minutes),
+				Some(&format!("drive:{text}")),
+				Some(node.as_str()),
+				restricted,
+			)
+			.await
+			.2,
+		);
+	}
+	let judge = StubJudge::new(vec![supersede(facts[1], facts[0])]);
+
+	// A Tenant that does not learn from its Nodes compares nothing of theirs.
+	cycle(&fx.store, &MemoryScope::Tenant, false, &judge, None).await;
+	assert_eq!(judge.calls(), 0);
+
+	route(&fx.store, "tenant", "admin", &fx.node_a).await;
+	let counts = cycle(&fx.store, &MemoryScope::Tenant, false, &judge, None).await;
+	assert_eq!((counts.supersessions, counts.unresolved), (0, 1));
+	let mut shown = judge.shown.lock().unwrap().pop().unwrap();
+	shown.sort();
+	assert_eq!(
+		shown,
+		["Quote approval above 1M", "Quote approval above 500K"]
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn every_route_gets_one_turn_in_an_interval_and_keeps_its_node(
+	#[future] database: DatabaseFixture,
+) {
+	let fx = setup(database.await).await;
+	route(&fx.store, "subject:alice", "alice", &fx.node_b).await;
+	route(&fx.store, "tenant", "admin", &fx.node_b).await;
+	route(&fx.store, "default", "admin", &fx.node_b).await;
+	let claim = async || {
+		rooted(async |outside| dreaming::claim_reconciliations(outside, &fx.store, 1).await)
+			.await
+			.unwrap()
 	};
-	let (_, tenant_counts) = run_reconciliation_cycle(
-		&fx.store,
-		TENANT,
-		&MemoryScope::Tenant,
-		Some("topics/approval.md"),
-		false,
-		false,
-		&cross_judge,
-		&StubFreshness { stale_key: None },
-	)
-	.await
-	.unwrap();
-	assert_eq!(tenant_counts.supersessions, 0);
-	assert_eq!(tenant_counts.unresolved, 1);
+	let mut claimed = vec![];
+	for _ in 0..2 {
+		let turn = claim().await;
+		assert_eq!(turn.len(), 1);
+		claimed.extend(turn);
+	}
+	assert!(claim().await.is_empty());
+	claimed.sort_by(|a, b| b.principal.cmp(&a.principal));
+	assert_eq!(claimed[0].scope, alice());
+	assert_eq!(
+		(claimed[1].scope.clone(), claimed[1].principal.as_str()),
+		(MemoryScope::Tenant, "admin")
+	);
+	// Its Agents were approved there, not on the default Node.
+	assert!((claimed.iter()).all(|route| route.node.as_ref() == Some(&fx.node_b)));
 }

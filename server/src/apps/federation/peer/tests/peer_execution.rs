@@ -52,17 +52,23 @@ async fn deployment_administrator(app: &EndpointFixture, path: &str, input: Valu
 		.strip_prefix("/api/authorization/")
 		.and_then(|rest| rest.strip_suffix("/catalog"))
 	{
-		let binding = aidash_server::authorization::Authorization {
-			pool: app.runtime.store.pool.clone(),
-		}
-		.set_catalog(
-			tenant,
-			&aidash_domain::nodes::NodeName::derived(tenant),
-			&serde_json::from_value(input["entry"].clone()).unwrap(),
-			input["expected_revision"].as_i64().unwrap(),
-			input["enabled"].as_bool().unwrap(),
-			"deployment_administrator",
-		)
+		let binding = aidash_server::database::run_owner(aidash_server::database::run_root(
+			async |outside| {
+				aidash_server::authorization::Authorization {
+					pool: app.runtime.store.pool.clone(),
+				}
+				.set_catalog(
+					outside,
+					tenant,
+					&aidash_domain::nodes::NodeName::derived(tenant),
+					&serde_json::from_value(input["entry"].clone()).unwrap(),
+					input["expected_revision"].as_i64().unwrap(),
+					input["enabled"].as_bool().unwrap(),
+					"deployment_administrator",
+				)
+				.await
+			},
+		))
 		.await
 		.unwrap();
 		return (200, serde_json::to_value(binding).unwrap());
