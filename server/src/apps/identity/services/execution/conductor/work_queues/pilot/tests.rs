@@ -850,14 +850,18 @@ impl ConsumerReader for Scripted<'_> {
 }
 
 async fn waive(card: &PilotCard, epoch: u64) -> Result<WorkQueueSummary> {
-	decide_as_person(
-		&card.federation,
-		Actor::Subject(card.env.alice.clone()),
-		card.thread,
-		QUEUE,
-		epoch,
-		&Decision::parse("waive", "The person read the page").unwrap(),
-	)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		decide_as_person(
+			outside,
+			&card.federation,
+			Actor::Subject(card.env.alice.clone()),
+			card.thread,
+			QUEUE,
+			epoch,
+			&Decision::parse("waive", "The person read the page").unwrap(),
+		)
+		.await
+	}))
 	.await
 }
 
@@ -2029,12 +2033,19 @@ fn a_queue_name_of_two_teams_is_not_guessed(#[from(database)] database: Database
 			"cards": {"other": other},
 			"results": [],
 		});
-		let (sql, values) = Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("task_plan"), plan)
-			.and_where(Expr::col("id").eq(Expr::value(card.thread)))
-			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(values)).await.unwrap();
+		crate::database::lock_order::execute_row_update::<crate::domain::Thread>(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::Threads,
+			card.thread,
+			|update| {
+				update
+					.value(Alias::new("task_plan"), plan)
+					.and_where(Expr::col("id").eq(Expr::value(card.thread)));
+			},
+		)
+		.await
+		.unwrap()
+		.unwrap();
 		tx.commit().await.unwrap();
 		let shared = resume().await;
 		assert_eq!(shared["status"], "refused");
@@ -2141,14 +2152,18 @@ fn the_third_failed_sample_opens_an_intervention_that_a_retry_ends(
 				.await,
 			1
 		);
-		decide_as_person(
-			&card.federation,
-			Actor::Subject(card.env.alice.clone()),
-			card.thread,
-			QUEUE,
-			epoch,
-			&Decision::parse("retry", "The scanner is repaired").unwrap(),
-		)
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			decide_as_person(
+				outside,
+				&card.federation,
+				Actor::Subject(card.env.alice.clone()),
+				card.thread,
+				QUEUE,
+				epoch,
+				&Decision::parse("retry", "The scanner is repaired").unwrap(),
+			)
+			.await
+		}))
 		.await
 		.unwrap();
 		let gate = card.gate().await;

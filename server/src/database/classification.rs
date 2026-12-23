@@ -133,6 +133,7 @@ pub const TABLES: &[Table] = &[
 	table("execution", "subnode_journal_events", TenantOwned),
 	table("execution", "subnode_journal_items", TenantOwned),
 	table("execution", "subnode_journal_participants", TenantOwned),
+	table("execution", "drive_job_staging", TenantOwned),
 	table("execution", "drive_job_blobs", TenantOwned),
 	table("execution", "drive_read_dependencies", TenantOwned),
 	table("execution", "drive_snapshot_pins", TenantOwned),
@@ -250,6 +251,8 @@ pub const TABLES: &[Table] = &[
 	table("execution", "conductor_request_ledgers", TenantOwned),
 	// a team-wide stop's effect left for the Card Writer (#1847)
 	table("execution", "card_effects", TenantOwned),
+	// a Work Queue judgment handoff applied by the Card Writer (#2016, ADR 0233)
+	table("execution", "card_judge_requests", TenantOwned),
 	// a finishing Run's request to have its Card's held work settled (#1847)
 	table("execution", "run_interventions", TenantOwned),
 	table("execution", "card_intervention_requests", TenantOwned),
@@ -323,11 +326,14 @@ pub const TABLES: &[Table] = &[
 	// the Master Key check
 	table("identity", "credential_store_keys", DeploymentWide),
 	table("identity", "credential_store_resources", TenantOwned),
+	table("identity", "retired_secret_names", DeploymentWide),
 	table("identity", "credential_store_versions", TenantOwned),
 	audit("identity", "dashboard_administration_history"),
 	table("identity", "dashboard_execution_origins", TenantOwned),
 	// External Identities
 	table("identity", "dashboard_identities", DeploymentWide),
+	// restorations asked of the common authentication service
+	table("identity", "identity_restorations", DeploymentWide),
 	// sign-in state
 	table("identity", "dashboard_login_transactions", DeploymentWide),
 	// back-channel logout
@@ -398,6 +404,7 @@ pub const TABLES: &[Table] = &[
 	// this Deployment's Plan Connection host ID
 	table("identity", "plan_connection_hosts", DeploymentWide),
 	table("identity", "plan_connections", TenantOwned),
+	table("identity", "plan_connection_refresh_claims", TenantOwned),
 	table("identity", "oauth_connections", TenantOwned),
 	table("identity", "remote_connection_calls", TenantOwned),
 	table("identity", "oauth_authorizations", TenantOwned),

@@ -26,7 +26,7 @@ pub struct TransferFile {
 	pub size: u64,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolvedMaterial {
 	pub source: Material,
 	pub file: TransferFile,
@@ -70,11 +70,20 @@ fn at(
 	})
 }
 
-pub async fn resolve(
+pub enum MaterialPlan {
+	Ready(ResolvedMaterial),
+	Scratch {
+		pod: Box<PodContext>,
+		path: String,
+		expected_digest: String,
+	},
+}
+
+pub async fn prepare_material(
 	scope: &mut dyn FileScopePort,
 	run: &RunMetadata,
 	source: Material,
-) -> Result<ResolvedMaterial> {
+) -> Result<MaterialPlan> {
 	let area = scope.for_run(run).await?;
 	scope.authorize(&area, "file.read").await?;
 	match &source {
@@ -86,18 +95,13 @@ pub async fn resolve(
 			if &file.digest != expected_digest {
 				return Err(Error::Conflict("FILE_CHANGED".into()));
 			}
-			at(source, file.file_id, &file.path, file.digest, file.size)
-		}
-		Material::Scratch {
-			path,
-			expected_digest,
-		} => {
-			let pod = scope.pod(run).await?.ok_or_else(unavailable)?;
-			let file = scratch::snapshot_file(&pod, path).await?;
-			if &file.sha256 != expected_digest {
-				return Err(Error::Conflict("FILE_CHANGED".into()));
-			}
-			scratch_material(file)
+			Ok(MaterialPlan::Ready(at(
+				source,
+				file.file_id,
+				&file.path,
+				file.digest,
+				file.size,
+			)?))
 		}
 		Material::Attachment {
 			expected_digest, ..
@@ -109,7 +113,44 @@ pub async fn resolve(
 			if &file.digest != expected_digest {
 				return Err(Error::Conflict("FILE_CHANGED".into()));
 			}
-			at(source, file.id, &file.path, file.digest, file.size)
+			Ok(MaterialPlan::Ready(at(
+				source,
+				file.id,
+				&file.path,
+				file.digest,
+				file.size,
+			)?))
+		}
+		Material::Scratch {
+			path,
+			expected_digest,
+		} => {
+			let pod = scope.pod(run).await?.ok_or_else(unavailable)?;
+			Ok(MaterialPlan::Scratch {
+				pod: Box::new(pod),
+				path: path.clone(),
+				expected_digest: expected_digest.clone(),
+			})
+		}
+	}
+}
+
+pub async fn finish_material(
+	outside: &mut crate::OutsideTx,
+	plan: MaterialPlan,
+) -> Result<ResolvedMaterial> {
+	match plan {
+		MaterialPlan::Ready(material) => Ok(material),
+		MaterialPlan::Scratch {
+			pod,
+			path,
+			expected_digest,
+		} => {
+			let file = scratch::snapshot_file(outside, &pod, &path).await?;
+			if file.sha256 != expected_digest {
+				return Err(Error::Conflict("FILE_CHANGED".into()));
+			}
+			scratch_material(file)
 		}
 	}
 }
@@ -226,7 +267,10 @@ pub async fn prepare_part(
 	}
 }
 
-pub async fn finish_part(plan: MaterialPartPlan) -> Result<Vec<u8>> {
+pub async fn finish_part(
+	outside: &mut crate::OutsideTx,
+	plan: MaterialPartPlan,
+) -> Result<Vec<u8>> {
 	match plan {
 		MaterialPartPlan::Ready(bytes) => Ok(bytes),
 		MaterialPartPlan::Scratch {
@@ -238,13 +282,14 @@ pub async fn finish_part(plan: MaterialPartPlan) -> Result<Vec<u8>> {
 		} => {
 			let remaining = size.saturating_sub(offset);
 			if remaining == 0 {
-				let file = scratch::snapshot_file(&pod, &path).await?;
+				let file = scratch::snapshot_file(outside, &pod, &path).await?;
 				if file.sha256 != expected_digest || file.size != size {
 					return Err(Error::Conflict("FILE_CHANGED".into()));
 				}
 				return Ok(Vec::new());
 			}
 			scratch::read_part(
+				outside,
 				&pod,
 				&ManifestFile {
 					path,
@@ -259,6 +304,7 @@ pub async fn finish_part(plan: MaterialPartPlan) -> Result<Vec<u8>> {
 }
 
 pub(super) async fn upload(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn OperationReconciliationRepository,
 	runner: &dyn RunnerTransport,
 	snapshot: &Snapshot,
@@ -271,7 +317,7 @@ pub(super) async fn upload(
 		let mut offset = 0;
 		loop {
 			let bytes = repository
-				.read_external_material(snapshot, material, offset)
+				.read_external_material(outside, snapshot, material, offset)
 				.await?;
 			let length = bytes.len() as u64;
 			if (length == 0 && offset < file.size)
@@ -284,6 +330,7 @@ pub(super) async fn upload(
 			let path = format!("{job_path}/inputs/{}?offset={offset}", file.id);
 			runner
 				.request(
+					outside,
 					"POST",
 					&path,
 					Some(&json!({"data": STANDARD.encode(bytes)})),

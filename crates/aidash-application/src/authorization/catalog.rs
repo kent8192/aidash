@@ -34,7 +34,7 @@ pub async fn resolve(
 			Err(Error::Forbidden)
 		};
 	}
-	if !scope.inherited_lease() {
+	if !scope.lease_holds_locks() {
 		scope.distribution_lock().await?;
 	}
 	let mut candidates = std::collections::BTreeMap::new();
@@ -156,7 +156,7 @@ async fn admit(
 	// A cache hit already holds the distribution lock taken by its first
 	// admission in this transaction; a new admission takes it before reading
 	// the restriction so a concurrent change cannot slip in between.
-	if !scope.inherited_lease() && scope.admitted(reference, action).is_none() {
+	if !scope.lease_holds_locks() && scope.admitted(reference, action).is_none() {
 		scope.distribution_lock().await?;
 	}
 	// The restriction is checked on every use, including a cached or inherited
@@ -242,7 +242,7 @@ async fn current_definition(
 	Ok(entry)
 }
 pub async fn list(scope: &mut dyn CatalogScope, search: &Search) -> Result<Vec<Entry>> {
-	if !scope.inherited_lease() {
+	if !scope.lease_holds_locks() {
 		scope.distribution_lock().await?;
 	}
 	let documents = scope.documents().await?;

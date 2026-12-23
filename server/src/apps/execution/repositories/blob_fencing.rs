@@ -22,7 +22,10 @@ mod tests;
 
 use crate::{
 	Error, Result,
-	database::native::{self, Transaction},
+	database::{
+		lock_order::{self, LockKey, LockResource},
+		native::{self, Transaction},
+	},
 };
 use aidash_application::ports::blob_store::StorageGeneration;
 use reinhardt::query::{
@@ -56,38 +59,37 @@ fn digest_lock(tenant: &str, digest: &str) -> SimpleExpr {
 	)
 }
 
+fn digest_key(tenant: &str, digest: &str) -> LockKey {
+	LockKey::Text(format!("core-blob:{tenant}:{digest}"))
+}
+
 /// Take the digest's publication lock without waiting.
 pub(crate) async fn try_lock_digest(
 	tx: &mut Transaction,
 	tenant: &str,
 	digest: &str,
 ) -> Result<bool> {
-	native::query_scalar(
-		&Query::select()
-			.expr(SimpleExpr::FunctionCall(
-				"pg_try_advisory_xact_lock".into_iden(),
-				vec![digest_lock(tenant, digest)],
-			))
-			.to_string(PostgresQueryBuilder),
+	lock_order::try_advisory_xact(
+		tx.as_mut(),
+		LockResource::AdvisoryBlob,
+		digest_key(tenant, digest),
+		vec![digest_lock(tenant, digest)],
 	)
-	.scalar_one(&mut **tx)
 	.await
 }
 
-/// Take the digest's publication lock, waiting behind a short holder.
+/// Take the digest's publication lock, waiting behind a short holder. Every
+/// holder keeps it for one short transaction. A transaction that already holds
+/// a lock of a later rank, such as a Space, must not wait here: it is refused
+/// with `55P03` while the digest is busy (ADR 0256 §1.8).
 pub(crate) async fn lock_digest(tx: &mut Transaction, tenant: &str, digest: &str) -> Result<()> {
-	native::query(
-		&Query::select()
-			.expr(SimpleExpr::FunctionCall(
-				// lock-wait: every holder of core-blob keeps it for one short transaction.
-				"pg_advisory_xact_lock".into_iden(),
-				vec![digest_lock(tenant, digest)],
-			))
-			.to_string(PostgresQueryBuilder),
+	lock_order::queries::advisory_xact_late(
+		tx.as_mut(),
+		LockResource::AdvisoryBlob,
+		digest_key(tenant, digest),
+		vec![digest_lock(tenant, digest)],
 	)
-	.execute(&mut **tx)
-	.await?;
-	Ok(())
+	.await
 }
 
 /// Whether a deleting marker fences the digest. The caller holds its lock.

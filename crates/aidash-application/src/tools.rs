@@ -370,6 +370,7 @@ impl Plugin {
 
 	pub async fn invoke(
 		&self,
+		outside: &mut crate::OutsideTx,
 		ctx: &ToolContext<'_>,
 		transport: &dyn ToolTransport,
 		input: Value,
@@ -383,7 +384,9 @@ impl Plugin {
 				allowed_hosts,
 			} if operation == "http_get" => {
 				validate_native_http_url(required(&input, "url")?, allowed_hosts)?;
-				transport.invoke(&self.config, input, key, None).await
+				transport
+					.invoke(outside, &self.config, input, key, None)
+					.await
 			}
 			ToolConfig::Native { .. } => Err(Error::Invalid("unknown native tool".into())),
 			ToolConfig::Http { secret_owner, .. } | ToolConfig::Mcp { secret_owner, .. } => {
@@ -429,7 +432,11 @@ impl Plugin {
 						aidash_domain::identity::commands::connections::Kind::Connection,
 						None,
 					),
-					_ => return transport.invoke(&self.config, input, key, None).await,
+					_ => {
+						return transport
+							.invoke(outside, &self.config, input, key, None)
+							.await;
+					}
 				};
 				use aidash_domain::identity::commands::connections::Kind;
 				let (kind, resource) = match (
@@ -543,7 +550,7 @@ impl Plugin {
 					));
 				}
 				transport
-					.invoke(&self.config, input, key, secret.as_ref())
+					.invoke(outside, &self.config, input, key, secret.as_ref())
 					.await
 			}
 			ToolConfig::Agent { node_id, agent } => {
@@ -633,6 +640,7 @@ impl Builtin {
 
 	pub async fn invoke(
 		&self,
+		outside: &mut crate::OutsideTx,
 		ctx: &ToolContext<'_>,
 		mut input: Value,
 		key: &str,
@@ -700,6 +708,7 @@ impl Builtin {
 			"journal_query" => journal_result(
 				ctx.operations
 					.journal_query(
+						outside,
 						required(&input, "code")?,
 						journal_target(&input)?,
 						input
@@ -1004,7 +1013,7 @@ impl Builtin {
 			"deliverable_note" => {
 				let note: aidash_domain::deliverable::OutsideVersion = parse(input)?;
 				note.validate()?;
-				ctx.operations.deliverable_note(key, &note).await?;
+				ctx.operations.deliverable_note(outside, key, &note).await?;
 				Ok(json!({"recorded": true}))
 			}
 			"thread_message" => {
@@ -1028,7 +1037,13 @@ impl Builtin {
 				}
 				let free = ctx
 					.operations
-					.message_with_files(key, required(&input, "content")?, &files, &descriptions)
+					.message_with_files(
+						outside,
+						key,
+						required(&input, "content")?,
+						&files,
+						&descriptions,
+					)
 					.await?;
 				// The receiving Home's remaining storage, so the Agent sees how much more fits.
 				Ok(match free {
@@ -1095,9 +1110,9 @@ impl Builtin {
 						"image must name a selected Thread Attachment".into(),
 					));
 				}
-				ctx.operations.thread_search(input).await
+				ctx.operations.thread_search(outside, input).await
 			}
-			"attachment_copy" => ctx.operations.attachment_copy(input).await,
+			"attachment_copy" => ctx.operations.attachment_copy(outside, input).await,
 			"task_outcome" => {
 				let declaration: aidash_domain::goal::OutcomeDeclaration =
 					serde_json::from_value(input)?;
@@ -1108,7 +1123,7 @@ impl Builtin {
 				if let Some(trigger) = input.get("on_trigger") {
 					let trigger: uuid::Uuid = serde_json::from_value(trigger.clone())
 						.map_err(|error| Error::Invalid(error.to_string()))?;
-					ctx.operations.book_trigger(trigger).await?;
+					ctx.operations.book_trigger(outside, trigger).await?;
 				}
 				// The model's wish is clamped into a valid wait; no wait is zero.
 				let duration = input["seconds"].as_u64().map_or(
@@ -1172,7 +1187,7 @@ impl Builtin {
 				let query = parse_memory_arguments(&self.schema, &input)?;
 				let result = ctx
 					.operations
-					.memory_recall(key, &query, self.name == "memory_reflect")
+					.memory_recall(outside, key, &query, self.name == "memory_reflect")
 					.await;
 				memory_tool_result(ctx.run, result)
 			}
@@ -1191,7 +1206,10 @@ impl Builtin {
 						SourceQueryMode::Semantic,
 					)
 				};
-				let result = ctx.operations.memory_query(key, &query, mode).await;
+				let result = ctx
+					.operations
+					.memory_query(outside, key, &query, mode)
+					.await;
 				memory_tool_result(ctx.run, result)
 			}
 			"connection_request" => {
@@ -1272,7 +1290,7 @@ impl Builtin {
 			| "capability_unload"
 			| "skill_asset_read" => exposure::invoke(self.name, ctx, input).await,
 			"duty_create" | "duty_list" | "duty_update" | "duty_delete" | "duty_notify"
-			| "event_emit" | "event_cancel" => ctx.operations.duty(key, self.name, input).await,
+			| "event_emit" | "event_cancel" => ctx.operations.duty(outside, key, self.name, input).await,
 			"collection_create" | "collection_rule_set" | "record_query" | "record_write" => {
 				ctx.operations.collection(key, self.name, input).await
 			}
@@ -1284,7 +1302,7 @@ impl Builtin {
 				|| aidash_domain::tool::conductor::DECISION_TOOLS.contains(&op)
 				|| aidash_domain::topology::team::TOOLS.contains(&op) =>
 			{
-				ctx.operations.conduct(op, input, key).await
+				ctx.operations.conduct(outside, op, input, key).await
 			}
 			op if aidash_domain::tool::configurator::TOOLS.contains(&op) => {
 				ctx.operations.configure(op, input).await

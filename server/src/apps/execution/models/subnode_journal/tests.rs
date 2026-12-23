@@ -736,16 +736,22 @@ async fn stopping_a_queue_increments_revisions_of_active_item_tasks(
 		);
 		let mut tx = pool.begin(&scope).await.unwrap();
 		// Seed each active state without starting an unrelated worker Run.
+		// Take Update upfront because change_in runs finalization::task (FOR UPDATE)
+		// in this same transaction, avoiding a NoKeyUpdate -> Update upgrade.
 		if status != TaskStatus::Open {
-			crate::database::native::query(
-				&Query::update()
-					.table("tasks")
-					.value("status", status.as_str())
-					.value("owner", "alice")
-					.and_where(Expr::col("id").eq(Expr::value(item.id)))
-					.to_string(PostgresQueryBuilder),
+			crate::database::lock_order::execute_update_for_mode(
+				&mut *tx,
+				crate::database::lock_order::LockResource::Tasks,
+				vec![crate::database::lock_order::LockKey::Uuid(item.id)],
+				crate::database::lock_order::LockMode::Update,
+				true,
+				|update| {
+					update
+						.value("status", status.as_str())
+						.value("owner", "alice")
+						.and_where(Expr::col("id").eq(Expr::value(item.id)));
+				},
 			)
-			.execute(&mut *tx)
 			.await
 			.unwrap();
 		}

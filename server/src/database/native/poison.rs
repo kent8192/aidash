@@ -8,6 +8,7 @@
 //! A dropped statement future or unfinished stream leaves the outcome of
 //! the statement unknown. Only a rollback may follow.
 use crate::apps::execution::models::event_records::publication::{Mode, Publication, SETTING};
+use crate::database::lock_order::{self, History, Tracker};
 use futures_util::StreamExt;
 use reinhardt::core::exception::{DatabaseErrorKind, Error as FrameworkError};
 use reinhardt::db::backends::error::{DatabaseError, PgvectorOperationKind, Result};
@@ -41,6 +42,7 @@ struct Checkpoint {
 	name: String,
 	memory: Arc<Fences>,
 	first_mark: usize,
+	order: History,
 }
 
 #[derive(Default)]
@@ -62,6 +64,7 @@ pub(in crate::database) struct Remembering {
 	inner: Box<dyn TransactionExecutor>,
 	publication_started: Option<std::time::Instant>,
 	status: Status,
+	pub(super) order: Tracker,
 	pub(super) locks: Locks,
 	pub(super) epoch: u64,
 	pub(super) recovery: Option<Arc<dyn aidash_application::ports::memory::MemoryRecovery>>,
@@ -166,6 +169,14 @@ impl Status {
 fn framework(error: crate::Error) -> FrameworkError {
 	match error {
 		crate::Error::Framework(error) => error,
+		// Keep the type across an ORM or erased commit; `Error::from` maps
+		// the code back.
+		crate::Error::LockOrderViolation => DatabaseError::new(
+			DatabaseErrorKind::Transaction,
+			"database lock order violation",
+		)
+		.with_code(lock_order::VIOLATION_CODE)
+		.into(),
 		other => DatabaseError::new(DatabaseErrorKind::Transaction, other.to_string()).into(),
 	}
 }
@@ -184,6 +195,7 @@ impl Remembering {
 			inner,
 			publication_started: None,
 			status: Default::default(),
+			order: Default::default(),
 			locks: Default::default(),
 			epoch: 0,
 			memory: Default::default(),
@@ -251,12 +263,13 @@ impl Remembering {
 	/// The only remaining owner action after successful preparation. Keep the
 	/// same borrowed connection through publication and the terminal reply.
 	async fn publish_and_commit(mut self: Box<Self>) -> Result<()> {
-		// Connectionless savepoint probes have no PostgreSQL session.
-		let Some(started) = self.publication_started else {
-			return self.inner.commit().await;
-		};
 		let mut publication = Publication::default();
-		if let Err(cause) = publication.flush(self.inner.as_mut(), started).await {
+		let staged = match self.publication_started {
+			Some(started) => publication.flush(self.as_mut(), started).await,
+			// Connectionless savepoint probes have no PostgreSQL session.
+			None => Ok(()),
+		};
+		if let Err(cause) = staged.and_then(|()| crate::database::limits::time_to_commit()) {
 			let mut disposal = self.disposal.take();
 			if let Some(d) = disposal.as_mut() {
 				d.register_before_terminal();
@@ -350,6 +363,7 @@ impl Remembering {
 	}
 
 	pub(super) fn ensure_usable(&self) -> crate::Result<()> {
+		self.order.usable()?;
 		if let Some(first) = &self.status.aborted_by {
 			return Err(crate::Error::from(FrameworkError::from(first.clone())));
 		}
@@ -426,9 +440,19 @@ impl TransactionExecutor for Remembering {
 		built: (String, reinhardt::query::Values),
 		context: Option<PgvectorOperationKind>,
 	) -> Result<Vec<Row>> {
+		let request = lock_order::pending();
+		if let Some(request) = &request {
+			self.ensure_usable().map_err(framework)?;
+			self.order.check(request).map_err(framework)?;
+		}
 		self.status.start()?;
 		let result = self.inner.fetch_all_generated(built, context).await;
-		self.status.observe(result)
+		let rows = self.status.observe(result)?;
+		if let Some(request) = request {
+			let mark = self.mark();
+			self.order.record(request, &rows, mark).map_err(framework)?;
+		}
+		Ok(rows)
 	}
 	async fn fetch_optional_generated(
 		&mut self,
@@ -533,9 +557,21 @@ impl TransactionExecutor for Remembering {
 		self.status.observe(result)
 	}
 	async fn execute(&mut self, sql: &str, params: Vec<QueryValue>) -> Result<QueryResult> {
+		let request = lock_order::pending();
+		if let Some(request) = &request {
+			self.ensure_usable().map_err(framework)?;
+			self.order.check(request).map_err(framework)?;
+		}
 		self.status.start()?;
 		let result = self.inner.execute(sql, params).await;
-		self.status.observe(result)
+		let executed = self.status.observe(result)?;
+		if let Some(request) = request {
+			let mark = self.mark();
+			self.order
+				.record_affected(request, executed.rows_affected, mark)
+				.map_err(framework)?;
+		}
+		Ok(executed)
 	}
 	async fn execute_with_context(
 		&mut self,
@@ -548,9 +584,21 @@ impl TransactionExecutor for Remembering {
 		self.status.observe(result)
 	}
 	async fn fetch_one(&mut self, sql: &str, params: Vec<QueryValue>) -> Result<Row> {
+		let request = lock_order::pending();
+		if let Some(request) = &request {
+			self.ensure_usable().map_err(framework)?;
+			self.order.check(request).map_err(framework)?;
+		}
 		self.status.start()?;
 		let result = self.inner.fetch_one(sql, params).await;
-		self.status.observe(result)
+		let row = self.status.observe(result)?;
+		if let Some(request) = request {
+			let mark = self.mark();
+			self.order
+				.record(request, std::slice::from_ref(&row), mark)
+				.map_err(framework)?;
+		}
+		Ok(row)
 	}
 	async fn fetch_one_with_context(
 		&mut self,
@@ -566,9 +614,19 @@ impl TransactionExecutor for Remembering {
 		self.status.observe(result)
 	}
 	async fn fetch_all(&mut self, sql: &str, params: Vec<QueryValue>) -> Result<Vec<Row>> {
+		let request = lock_order::pending();
+		if let Some(request) = &request {
+			self.ensure_usable().map_err(framework)?;
+			self.order.check(request).map_err(framework)?;
+		}
 		self.status.start()?;
 		let result = self.inner.fetch_all(sql, params).await;
-		self.status.observe(result)
+		let rows = self.status.observe(result)?;
+		if let Some(request) = request {
+			let mark = self.mark();
+			self.order.record(request, &rows, mark).map_err(framework)?;
+		}
+		Ok(rows)
 	}
 	async fn fetch_all_with_context(
 		&mut self,
@@ -607,9 +665,30 @@ impl TransactionExecutor for Remembering {
 		)
 	}
 	async fn fetch_optional(&mut self, sql: &str, params: Vec<QueryValue>) -> Result<Option<Row>> {
+		if let Some(question) = lock_order::question() {
+			self.ensure_usable().map_err(framework)?;
+			question.answer(&self.order.history);
+			return Ok(None);
+		}
+		let request = lock_order::pending();
+		if let Some(request) = &request {
+			self.ensure_usable().map_err(framework)?;
+			self.order.check(request).map_err(framework)?;
+		}
 		self.status.start()?;
 		let result = self.inner.fetch_optional(sql, params).await;
-		self.status.observe(result)
+		let row = self.status.observe(result)?;
+		if let Some(request) = request {
+			let mark = self.mark();
+			match &row {
+				Some(found) => self
+					.order
+					.record(request, std::slice::from_ref(found), mark)
+					.map_err(framework)?,
+				None => self.order.record_none(request, mark),
+			}
+		}
+		Ok(row)
 	}
 	async fn fetch_optional_with_context(
 		&mut self,
@@ -651,6 +730,7 @@ impl TransactionExecutor for Remembering {
 			name: name.into(),
 			memory: self.memory.clone(),
 			first_mark: self.marks.len(),
+			order: self.order.history.clone(),
 		});
 		Ok(())
 	}
@@ -686,6 +766,7 @@ impl TransactionExecutor for Remembering {
 		{
 			let checkpoint = &self.checkpoints[index];
 			self.memory = checkpoint.memory.clone();
+			self.order.history = checkpoint.order.clone();
 			for flag in self.marks.drain(checkpoint.first_mark..) {
 				flag.store(false, Ordering::Release);
 			}

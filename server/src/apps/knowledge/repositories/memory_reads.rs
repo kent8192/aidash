@@ -11,8 +11,8 @@ use aidash_domain::{
 	semantic::Failure,
 };
 use reinhardt::query::{
-	Alias, ColumnRef, Condition, Expr, ExprTrait, LockType, OnConflict, Order,
-	PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, ColumnRef, Condition, Expr, ExprTrait, OnConflict, Order, PostgresQueryBuilder, Query,
+	QueryStatementBuilder,
 };
 use uuid::Uuid;
 
@@ -24,6 +24,42 @@ pub struct ReadSources {
 	/// Old flattened snapshots did not record unsourced supporting Units.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	unsourced_support: Option<bool>,
+}
+
+fn source_references_from_loaded(
+	unit: &Unit,
+	cap: usize,
+	loaded_units: &std::collections::BTreeMap<Uuid, Unit>,
+) -> Result<ReadSources> {
+	let mut pending = unit.content.evidence.clone();
+	let mut seen = std::collections::BTreeSet::new();
+	let mut evidence = Vec::new();
+	let mut unsourced_support = false;
+	while let Some(source) = pending.pop() {
+		if !seen.insert(source.clone()) {
+			continue;
+		}
+		if seen.len() > cap {
+			return Err(Error::Conflict(
+				"Run memory read journal exceeds its provenance bound".into(),
+			));
+		}
+		if let Evidence::Unit { id, revision, .. } = source {
+			let source = loaded_units.get(&id).ok_or(Error::Forbidden)?;
+			if source.revision != revision {
+				return Err(Error::Conflict("memory support revision changed".into()));
+			}
+			unsourced_support |= source.content.evidence.is_empty();
+			pending.extend(source.content.evidence.clone());
+		} else {
+			evidence.push(source);
+		}
+	}
+	Ok(ReadSources {
+		bank: unit.bank.clone(),
+		evidence,
+		unsourced_support: Some(unsourced_support),
+	})
 }
 
 async fn source_references(lease: &mut Lease<'_>, unit: &Unit, cap: usize) -> Result<ReadSources> {
@@ -132,7 +168,7 @@ async fn has_associated_run(
 			"memory Run associations exceed their bound".into(),
 		));
 	}
-	let access = lease.access().ok_or(Error::Forbidden)?;
+	let access = lease.require_access()?;
 	for metadata in runs {
 		if Box::pin(access.run_visible(metadata)).await? {
 			return Ok(true);
@@ -232,7 +268,7 @@ pub(super) async fn matches_filter(
 		return Ok(true);
 	}
 	if let Some(user) = &filter.user {
-		let access = lease.access().ok_or(Error::Forbidden)?;
+		let access = lease.require_access()?;
 		if !crate::apps::identity::repositories::approval_preferences::is_person(
 			&access.snapshot.bundle,
 			user,
@@ -307,7 +343,7 @@ pub(super) async fn matches_filter(
 					)
 					.fetch_optional(&mut **lease.tx())
 					.await?;
-					let access = lease.access().ok_or(Error::Forbidden)?;
+					let access = lease.require_access()?;
 					if let Some(metadata) = metadata
 						&& Box::pin(access.run_visible(metadata)).await?
 					{
@@ -453,7 +489,285 @@ pub(crate) async fn record(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) 
 	result
 }
 
+/// Pre-lock every resource required to verify `selected` and `existing_reads`
+/// (plus any `extra_banks`) in strict canonical rank order:
+/// `Tenants (160) -> Threads (1560) -> AuthorizationThreads (1570) ->`
+/// `evidence (1720..2010) -> MemoryTenantScope (2640) ->`
+/// `MemoryBankSettings (2650) -> MemoryBanks (2660) ->`
+/// `MemoryRunBindings (2720) -> MemoryParticipants (2730) ->`
+/// `MemoryUnits (2800, ascending UUID)`.
+async fn prelock_reads_context(
+	lease: &mut Lease<'_>,
+	metadata: &RunMetadata,
+	selected: &[&Unit],
+	existing_reads: &[native::Row],
+	extra_banks: &[Bank],
+) -> Result<(
+	std::collections::BTreeMap<Uuid, Unit>,
+	std::collections::BTreeMap<String, (aidash_domain::memory::SharingScope, i64)>,
+)> {
+	use crate::database::lock_order::{self, GatewayLock, LockKey, LockMode, LockResource};
+	// A page of the discovery, never a limit on it: a Unit left out here would
+	// be taken for a withdrawn source. Tests page after two Units.
+	const UNITS_PER_QUERY: usize = if cfg!(test) { 2 } else { 1024 };
+	let run = metadata.id;
+	let mut unit_banks = std::collections::BTreeMap::<Uuid, Uuid>::new();
+	let mut bank_ids = std::collections::BTreeSet::<Uuid>::new();
+	let mut discovered = std::collections::BTreeSet::<Uuid>::new();
+	let mut frontier: std::collections::BTreeSet<Uuid> =
+		selected.iter().map(|unit| unit.id).collect();
+	let mut evidence_by_thread = std::collections::BTreeMap::<Uuid, Vec<Evidence>>::new();
+	let mut threads = std::collections::BTreeSet::<Uuid>::new();
+	let mut tenants = std::collections::BTreeSet::<String>::new();
+	let mut extra_participants = std::collections::BTreeSet::<Uuid>::new();
+	threads.insert(metadata.thread_id);
+	for bank in extra_banks {
+		threads.insert(bank.thread);
+		tenants.insert(bank.tenant.clone());
+		if let Some(p) = bank.participant {
+			extra_participants.insert(p);
+		}
+		if let Some(bank_id) = super::native_memory::bank_id(lease, bank, false).await? {
+			bank_ids.insert(bank_id);
+		}
+	}
+	for unit in selected {
+		threads.insert(unit.bank.thread);
+		tenants.insert(unit.bank.tenant.clone());
+		if let Some(p) = unit.bank.participant {
+			extra_participants.insert(p);
+		}
+		evidence_by_thread
+			.entry(unit.bank.thread)
+			.or_default()
+			.extend(unit.content.evidence.iter().cloned());
+	}
+	for row in existing_reads {
+		let id: Uuid = row.try_get("unit_id")?;
+		frontier.insert(id);
+		if let Some(references) = row.try_get::<Option<ReadSources>>("source_references")? {
+			threads.insert(references.bank.thread);
+			tenants.insert(references.bank.tenant.clone());
+			if let Some(p) = references.bank.participant {
+				extra_participants.insert(p);
+			}
+			if let Some(bank_id) =
+				super::native_memory::bank_id(lease, &references.bank, false).await?
+			{
+				bank_ids.insert(bank_id);
+			}
+			evidence_by_thread
+				.entry(references.bank.thread)
+				.or_default()
+				.extend(references.evidence);
+		}
+	}
+	loop {
+		let mut batch = Vec::new();
+		while batch.len() < UNITS_PER_QUERY
+			&& let Some(id) = frontier.pop_first()
+		{
+			if discovered.insert(id) {
+				batch.push(id);
+			}
+		}
+		if batch.is_empty() {
+			break;
+		}
+		let rows = native::query(
+			&Query::select()
+				.column(("memory_units", "id"))
+				.column(("memory_units", "bank_id"))
+				.column(("memory_banks", "thread_id"))
+				.column(("memory_units", "evidence"))
+				.from(Alias::new("memory_units"))
+				.inner_join(
+					Alias::new("memory_banks"),
+					Expr::col(("memory_units", "bank_id")).equals(("memory_banks", "id")),
+				)
+				.and_where(
+					Expr::col(("memory_units", "id")).is_in(batch.into_iter().map(Expr::value)),
+				)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(&mut **lease.tx())
+		.await?;
+		for row in rows {
+			let unit_id: Uuid = row.try_get("id")?;
+			let bank_id: Uuid = row.try_get("bank_id")?;
+			let thread_id: Uuid = row.try_get("thread_id")?;
+			unit_banks.insert(unit_id, bank_id);
+			bank_ids.insert(bank_id);
+			threads.insert(thread_id);
+			for evidence in row.try_get::<Vec<Evidence>>("evidence")? {
+				if let Evidence::Unit { id, .. } = &evidence
+					&& !discovered.contains(id)
+				{
+					frontier.insert(*id);
+				}
+				evidence_by_thread
+					.entry(thread_id)
+					.or_default()
+					.push(evidence);
+			}
+		}
+	}
+	if !bank_ids.is_empty() {
+		let rows = native::query(
+			&Query::select()
+				.columns(["tenant", "thread_id", "participant_id"].map(Alias::new))
+				.from(Alias::new("memory_banks"))
+				.and_where(Expr::col("id").is_in(bank_ids.iter().copied().map(Expr::value)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(&mut **lease.tx())
+		.await?;
+		for row in rows {
+			tenants.insert(row.try_get("tenant")?);
+			threads.insert(row.try_get("thread_id")?);
+			if let Some(p) = row.try_get::<Option<Uuid>>("participant_id")? {
+				extra_participants.insert(p);
+			}
+		}
+	}
+
+	let direct_tenant = crate::database::gateway_locks::deployment(lease.tx());
+	for tenant in &tenants {
+		let mut query = Query::select();
+		query
+			.column(Alias::new("name"))
+			.from(Alias::new("tenants"))
+			.and_where(Expr::col("name").eq(tenant.as_str()));
+		if direct_tenant {
+			let keys = vec![LockKey::Text(tenant.clone())];
+			let behavior = lock_order::late(lease.tx(), LockResource::Tenants, &keys);
+			let _ = lock_order::query_optional(
+				lease.tx().as_mut(),
+				LockResource::Tenants,
+				keys,
+				LockMode::KeyShare,
+				behavior,
+				query,
+				None,
+			)
+			.await?;
+		} else {
+			let _ = lock_order::gateway_found_late(
+				lease.tx().as_mut(),
+				GatewayLock::Tenant(tenant.clone()),
+			)
+			.await?;
+		}
+	}
+	for tid in &threads {
+		if lock_order::is_held(
+			lease.tx(),
+			LockResource::Threads,
+			&LockKey::Uuid(*tid),
+			LockMode::NoKeyUpdate,
+		) {
+			continue;
+		}
+		let mut query = Query::select();
+		query
+			.column(Alias::new("id"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(*tid)))
+			.and_where(Expr::col("deleted_at").is_null());
+		let _ = lock_order::queries::gateway_select_optional(
+			lease.tx(),
+			query,
+			GatewayLock::SourceThread(*tid).late(),
+		)
+		.await?;
+	}
+	if !lock_order::is_held(
+		lease.tx(),
+		LockResource::AuthorizationThreads,
+		&LockKey::Uuid(metadata.thread_id),
+		LockMode::Share,
+	) {
+		let mut auth_only = Query::select();
+		auth_only
+			.column(Alias::new("owner_subject"))
+			.from(Alias::new("authorization_threads"))
+			.and_where(Expr::col("thread_id").eq(Expr::value(metadata.thread_id)));
+		let keys = vec![LockKey::Uuid(metadata.thread_id)];
+		let behavior = lock_order::late(lease.tx(), LockResource::AuthorizationThreads, &keys);
+		let _ = lock_order::query_optional(
+			lease.tx().as_mut(),
+			LockResource::AuthorizationThreads,
+			keys,
+			LockMode::Share,
+			behavior,
+			auth_only,
+			None,
+		)
+		.await?;
+	}
+	let mut binding_runs =
+		units::prelock_evidence_sources_batch(lease, &evidence_by_thread, Some(run), None).await?;
+	binding_runs.insert(run);
+	let mut tenant_scopes = std::collections::BTreeMap::new();
+	for tenant in &tenants {
+		let pair = super::sharing::lock_scope(lease.tx(), tenant, direct_tenant).await?;
+		tenant_scopes.insert(tenant.clone(), pair);
+	}
+	let mut settings_by_bank =
+		std::collections::BTreeMap::<Uuid, Option<super::bank_settings::Settings>>::new();
+	for &bank_id in &bank_ids {
+		let settings = super::bank_settings::get_by_id(lease, bank_id).await?;
+		settings_by_bank.insert(bank_id, settings);
+	}
+	let mut banks_by_id = std::collections::BTreeMap::<Uuid, Bank>::new();
+	for &bank_id in &bank_ids {
+		let mut bank_query = Query::select();
+		bank_query
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new("memory_banks"))
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(bank_id)));
+		if let Some(row) = lock_order::queries::gateway_select_optional(
+			lease.tx(),
+			bank_query,
+			GatewayLock::Bank(bank_id).late(),
+		)
+		.await?
+		{
+			banks_by_id.insert(
+				bank_id,
+				Bank {
+					home: row.try_get("home")?,
+					tenant: row.try_get("tenant")?,
+					thread: row.try_get("thread_id")?,
+					participant: row.try_get("participant_id")?,
+				},
+			);
+		}
+	}
+	units::prelock_run_bindings(lease, &binding_runs, &extra_participants).await?;
+	// Lock every discovered Unit strictly in ascending UUID order so no later
+	// lookup in `source_references` or `reads` verification orders backwards.
+	let mut loaded_units = std::collections::BTreeMap::<Uuid, Unit>::new();
+	for &unit_id in &discovered {
+		let Some(&bank_id) = unit_banks.get(&unit_id) else {
+			continue;
+		};
+		let settings = settings_by_bank.get(&bank_id).and_then(Option::as_ref);
+		let Some(bank) = banks_by_id.get(&bank_id) else {
+			continue;
+		};
+		if let Some(current) =
+			units::load_with_bank(lease, unit_id, bank_id, settings, bank, false).await?
+		{
+			loaded_units.insert(unit_id, current);
+		}
+	}
+	Ok((loaded_units, tenant_scopes))
+}
+
 async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Result<()> {
+	let mut ordered: Vec<_> = selected.iter().collect();
+	ordered.sort_by_key(|unit| unit.id);
 	let metadata = crate::database::query_as::<RunMetadata>(
 		&Query::select()
 			.column(ColumnRef::Asterisk)
@@ -463,12 +777,64 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 	)
 	.fetch_one(&mut **lease.tx())
 	.await?;
+	let existing_reads = native::query(
+		&Query::select()
+			.columns(["unit_id", "revision", "source_references"].map(Alias::new))
+			.from(Alias::new("memory_run_reads"))
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.order_by(Alias::new("unit_id"), Order::Asc)
+			.order_by(Alias::new("revision"), Order::Asc)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut **lease.tx())
+	.await?;
+	let (loaded_units, tenant_scopes) =
+		prelock_reads_context(lease, &metadata, &ordered, &existing_reads, &[]).await?;
 	let binding = bindings::load(lease.tx(), &metadata)
 		.await?
 		.ok_or(Error::Forbidden)?;
 	let policy =
 		crate::semantic::native_memory::policy(lease, &binding.bank.tenant, &binding.provider)
 			.await?;
+	// Phase A (2800): verify selected Units and resolve transitive
+	// `source_references` from the ascending-locked `loaded_units` map.
+	let mut verified = Vec::with_capacity(ordered.len());
+	for unit in ordered {
+		let current = loaded_units
+			.get(&unit.id)
+			.cloned()
+			.ok_or(Error::Forbidden)?;
+		// A deletion mark does not bump the revision. Compare marks too, so a
+		// delivery that raced a person's deletion retries and carries the mark.
+		if current.bank != unit.bank
+			|| current.revision != unit.revision
+			|| current.deletion_marks != unit.deletion_marks
+			|| !current.visible()
+		{
+			return Err(Error::Conflict(
+				"memory source changed before delivery".into(),
+			));
+		}
+		verified.push(current);
+	}
+	let mut resolved = Vec::with_capacity(verified.len());
+	for current in verified {
+		let references =
+			source_references_from_loaded(&current, policy.bounds.max_graph_visits, &loaded_units)?;
+		let producer = fact_producer(lease, current.bank.thread, &references.evidence).await?;
+		resolved.push((current, references, producer));
+	}
+	// Phase B (2810): ensure and exclusively lock retention rows in ascending
+	// unit ID order BEFORE locking `memory_run_read_gates` (2860).
+	let mut prepared_reads = Vec::with_capacity(resolved.len());
+	for (current, references, producer) in resolved {
+		let delivery = if metadata.home_node == current.bank.home {
+			Some(super::memory_decay::prepare_delivery(lease, &current).await?)
+		} else {
+			None
+		};
+		prepared_reads.push((current, references, producer, delivery));
+	}
 	// Separate gate avoids upgrading the binding lock held by the calling scope.
 	native::query(
 		&Query::insert()
@@ -493,39 +859,22 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 	)
 	.execute(&mut **lease.tx())
 	.await?;
-	// Lock order: this gate, then each selected Unit. A person's deletion
-	// (`deletion_marks::apply`) and the purge redaction lock Units before they
-	// append to or rewrite this gate's notices, the inverse order. PostgreSQL
-	// then aborts one side with 40P01, a transient error
-	// (`Error::is_transient_database`): nothing stale is delivered and the
-	// aborted transaction may be retried as a whole.
-	native::query(
-		&Query::select()
-			.column(Alias::new("run_id"))
-			.from(Alias::new("memory_run_read_gates"))
-			.and_where(Expr::col("run_id").eq(Expr::value(run)))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
+	let mut gate_query = Query::select();
+	gate_query
+		.column(Alias::new("run_id"))
+		.from(Alias::new("memory_run_read_gates"))
+		.and_where(Expr::col("run_id").eq(Expr::value(run)));
+	crate::database::lock_order::query_one(
+		lease.tx().as_mut(),
+		crate::database::lock_order::LockResource::MemoryRunReadGates,
+		vec![crate::database::lock_order::LockKey::Uuid(run)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		gate_query,
 	)
-	.fetch_one(&mut **lease.tx())
 	.await?;
-	let mut ordered: Vec<_> = selected.iter().collect();
-	ordered.sort_by_key(|unit| unit.id);
-	for unit in ordered {
-		let current = units::load(lease, unit.id, false)
-			.await?
-			.ok_or(Error::Forbidden)?;
-		// A deletion mark does not bump the revision. Compare marks too, so a
-		// delivery that raced a person's deletion retries and carries the mark.
-		if current.bank != unit.bank
-			|| current.revision != unit.revision
-			|| current.deletion_marks != unit.deletion_marks
-			|| !current.visible()
-		{
-			return Err(Error::Conflict(
-				"memory source changed before delivery".into(),
-			));
-		}
+	for (current, references, producer, delivery) in prepared_reads {
+		let unit = &current;
 		let prior: Option<Uuid> = native::query_scalar(
 			&Query::select()
 				.column(Alias::new("unit_id"))
@@ -537,8 +886,6 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 		)
 		.scalar_optional(&mut **lease.tx())
 		.await?;
-		let references = source_references(lease, &current, policy.bounds.max_graph_visits).await?;
-		let producer = fact_producer(lease, current.bank.thread, &references.evidence).await?;
 		let inserted = native::query(
 			&Query::insert()
 				.into_table(Alias::new("memory_run_reads"))
@@ -594,10 +941,10 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 			},
 		)
 		.await?;
-		if metadata.home_node == unit.bank.home {
-			super::memory_decay::delivery(
+		if let Some(delivery) = delivery {
+			super::memory_decay::finish_delivery(
 				lease,
-				unit,
+				delivery,
 				inserted.rows_affected() > 0 && prior.is_none(),
 			)
 			.await?;
@@ -646,7 +993,7 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 		let revision: i64 = read.try_get("revision")?;
 		let references: Option<ReadSources> = read.try_get("source_references")?;
 		let id = read.try_get("unit_id")?;
-		let Some(unit) = units::load(lease, id, false).await? else {
+		let Some(unit) = loaded_units.get(&id).cloned() else {
 			if builtin {
 				if let Some(references) = references {
 					check_retained_bank(
@@ -654,6 +1001,7 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 						&binding.bank,
 						&references.bank,
 						&references.evidence,
+						Some(&tenant_scopes),
 					)
 					.await?;
 					evidence
@@ -661,7 +1009,8 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 						.or_default()
 						.extend(references.evidence);
 				} else {
-					check_historical_bank(lease, &binding.bank, id, revision).await?;
+					check_historical_bank(lease, &binding.bank, id, revision, Some(&tenant_scopes))
+						.await?;
 				}
 				continue;
 			}
@@ -676,6 +1025,7 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 				&metadata,
 				&binding.bank.tenant,
 				policy.bounds.max_graph_visits,
+				Some(&tenant_scopes),
 			)
 			.await?
 			{
@@ -740,11 +1090,14 @@ async fn check_historical_bank(
 	bound: &Bank,
 	id: Uuid,
 	revision: i64,
+	preloaded_scopes: Option<
+		&std::collections::BTreeMap<String, (aidash_domain::memory::SharingScope, i64)>,
+	>,
 ) -> Result<()> {
 	let bank = historical_sources(lease, &bound.tenant, id, revision)
 		.await?
 		.bank;
-	check_retained_bank(lease, bound, &bank, &[]).await
+	check_retained_bank(lease, bound, &bank, &[], preloaded_scopes).await
 }
 
 /// Source evidence retained with the selected revision, for older read journals.
@@ -793,6 +1146,9 @@ async fn check_retained_bank(
 	bound: &Bank,
 	source: &Bank,
 	evidence: &[Evidence],
+	preloaded_scopes: Option<
+		&std::collections::BTreeMap<String, (aidash_domain::memory::SharingScope, i64)>,
+	>,
 ) -> Result<()> {
 	if bound.tenant != source.tenant {
 		return Err(Error::Forbidden);
@@ -810,11 +1166,15 @@ async fn check_retained_bank(
 	}
 	// Another Thread's bank is a Node's shared bank (ADR 0196), or any bank
 	// while the Tenant shares memory per Agent.
+	let scope = if let Some(pair) = preloaded_scopes.and_then(|m| m.get(&source.tenant)) {
+		pair.0
+	} else {
+		super::sharing::for_lease(lease, &source.tenant).await?.0
+	};
 	let shared = source.thread == bound.thread
 		|| super::sharing::can_read_published_node(lease, source, &bound.home, &bound.tenant)
 			.await?
-		|| super::sharing::for_lease(lease, &source.tenant).await?.0
-			== aidash_domain::memory::SharingScope::TenantAgent;
+		|| scope == aidash_domain::memory::SharingScope::TenantAgent;
 	if !shared {
 		return Err(Error::Forbidden);
 	}
@@ -832,11 +1192,23 @@ async fn read_allowed(
 	run: &RunMetadata,
 	tenant: &str,
 	max_visits: usize,
+	preloaded_scopes: Option<
+		&std::collections::BTreeMap<String, (aidash_domain::memory::SharingScope, i64)>,
+	>,
 ) -> Result<bool> {
 	if unit.bank.tenant != tenant {
 		return Ok(false);
 	}
-	match super::sharing::require_unit_in(lease, unit, run, max_visits, true).await {
+	match super::sharing::require_unit_in_with_scopes(
+		lease,
+		unit,
+		run,
+		max_visits,
+		true,
+		preloaded_scopes,
+	)
+	.await
+	{
 		Ok(()) => Ok(true),
 		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => Ok(false),
 		Err(error) => Err(error),
@@ -958,18 +1330,6 @@ async fn own_invalidity(lease: &mut Lease<'_>, run_id: Uuid) -> Result<Option<Fa
 	let Some(run) = run else {
 		return Ok(Some(Failure::Authority));
 	};
-	let binding = match if lease
-		.access()
-		.and_then(|access| access.state_binding_exists(run_id))
-		== Some(false)
-	{
-		Ok(None)
-	} else {
-		bindings::load(lease.tx(), &run).await
-	} {
-		Ok(binding) => binding,
-		Err(error) => return binding_change(error),
-	};
 	let cached_reads = lease
 		.access()
 		.and_then(|access| access.state_memory_reads(run_id));
@@ -977,6 +1337,79 @@ async fn own_invalidity(lease: &mut Lease<'_>, run_id: Uuid) -> Result<Option<Fa
 		reads
 	} else {
 		has_reads(&mut **lease.tx(), run_id).await?
+	};
+	// Pre-lock the bound bank, every read unit's bank/thread/tenant/evidence,
+	// and Run bindings in strict rank order BEFORE `bindings::load` (2720/2730)
+	// so `units::authorize`, `read_allowed`, `units::load`, and
+	// `units::sources_in_reader` never invert.
+	let (loaded_units, tenant_scopes) = if reads {
+		let mut extra_banks = Vec::new();
+		if let Some(row) = native::query(
+			&Query::select()
+				.columns(
+					["home", "tenant", "thread_id", "participant_id"]
+						.map(|col| (Alias::new("memory_banks"), Alias::new(col))),
+				)
+				.from(Alias::new("memory_run_bindings"))
+				.inner_join(
+					Alias::new("memory_participants"),
+					Expr::col(("memory_run_bindings", "participant_id"))
+						.equals(("memory_participants", "id")),
+				)
+				.inner_join(
+					Alias::new("memory_banks"),
+					Expr::col(("memory_banks", "thread_id"))
+						.equals(("memory_participants", "thread_id"))
+						.and(
+							Expr::col(("memory_banks", "participant_id"))
+								.equals(("memory_participants", "id")),
+						),
+				)
+				.and_where(Expr::col(("memory_run_bindings", "run_id")).eq(Expr::value(run_id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_optional(&mut **lease.tx())
+		.await?
+		{
+			extra_banks.push(Bank {
+				home: row.try_get("home")?,
+				tenant: row.try_get("tenant")?,
+				thread: row.try_get("thread_id")?,
+				participant: row.try_get("participant_id")?,
+			});
+		}
+		let all_reads = native::query(
+			&Query::select()
+				.columns(["unit_id", "revision", "source_references"].map(Alias::new))
+				.from(Alias::new("memory_run_reads"))
+				.and_where(Expr::col("run_id").eq(Expr::value(run_id)))
+				.order_by(Alias::new("unit_id"), Order::Asc)
+				.order_by(Alias::new("revision"), Order::Asc)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(&mut **lease.tx())
+		.await?;
+		prelock_reads_context(lease, &run, &[], &all_reads, &extra_banks).await?
+	} else {
+		(
+			std::collections::BTreeMap::new(),
+			std::collections::BTreeMap::new(),
+		)
+	};
+	let binding = match if lease
+		.access()
+		.is_some_and(|access| access.binding_absent(run_id))
+		|| lease
+			.access()
+			.and_then(|access| access.state_binding_exists(run_id))
+			== Some(false)
+	{
+		Ok(None)
+	} else {
+		bindings::load(lease.tx(), &run).await
+	} {
+		Ok(binding) => binding,
+		Err(error) => return binding_change(error),
 	};
 	let Some(binding) = binding else {
 		return Ok(reads.then_some(Failure::Authority));
@@ -1014,7 +1447,7 @@ async fn own_invalidity(lease: &mut Lease<'_>, run_id: Uuid) -> Result<Option<Fa
 			let revision: i64 = read.try_get("revision")?;
 			cursor = Some((id, revision));
 			let references: Option<ReadSources> = read.try_get("source_references")?;
-			let Some(unit) = units::load(lease, id, false).await? else {
+			let Some(unit) = loaded_units.get(&id).cloned() else {
 				if builtin {
 					if let Some(references) = references {
 						if let Err(error) = check_retained_bank(
@@ -1022,6 +1455,7 @@ async fn own_invalidity(lease: &mut Lease<'_>, run_id: Uuid) -> Result<Option<Fa
 							&binding.bank,
 							&references.bank,
 							&references.evidence,
+							Some(&tenant_scopes),
 						)
 						.await
 						{
@@ -1040,8 +1474,14 @@ async fn own_invalidity(lease: &mut Lease<'_>, run_id: Uuid) -> Result<Option<Fa
 						{
 							return source(error);
 						}
-					} else if let Err(error) =
-						check_historical_bank(lease, &binding.bank, id, revision).await
+					} else if let Err(error) = check_historical_bank(
+						lease,
+						&binding.bank,
+						id,
+						revision,
+						Some(&tenant_scopes),
+					)
+					.await
 					{
 						return source(error);
 					}
@@ -1058,6 +1498,7 @@ async fn own_invalidity(lease: &mut Lease<'_>, run_id: Uuid) -> Result<Option<Fa
 					&run,
 					&binding.bank.tenant,
 					policy.bounds.max_graph_visits,
+					Some(&tenant_scopes),
 				)
 				.await?
 			{
@@ -1217,7 +1658,7 @@ fn consumer_invalidity<'a>(
 ) -> futures_util::future::BoxFuture<'a, Result<Option<Option<Failure>>>> {
 	// Journal, message and file evidence can enter the read walk again.
 	Box::pin(async move {
-		let access = lease.access().ok_or(Error::Forbidden)?;
+		let access = lease.require_access()?;
 		if access.state_memory_reads(run) == Some(false) {
 			return Ok(Some(None));
 		}
@@ -1241,7 +1682,7 @@ fn consumer_invalidity<'a>(
 			},
 		)
 		.await?;
-		let access = lease.access().ok_or(Error::Forbidden)?;
+		let access = lease.require_access()?;
 		let owns_budget = access.memory_source_budget.is_none();
 		if owns_budget {
 			access.memory_source_budget = Some(policy.bounds.max_graph_visits);
@@ -1250,6 +1691,10 @@ fn consumer_invalidity<'a>(
 		let result: Result<_> = async {
 			let mut silent = None;
 			while !reads.is_empty() {
+				// Pre-lock any TaskExecutions (1720, KeyShare) referenced by
+				// this page's evidence before `source_read` locks MemoryUnits (2800).
+				prelock_run_evidence(lease, &reads, &tenant, policy.bounds.max_graph_visits)
+					.await?;
 				let mut cursor = None;
 				for read in reads {
 					let id = read.try_get("unit_id")?;
@@ -1282,7 +1727,7 @@ fn consumer_invalidity<'a>(
 			}))
 		}
 		.await;
-		let access = lease.access().ok_or(Error::Forbidden)?;
+		let access = lease.require_access()?;
 		access.read_block = outer_block;
 		if owns_budget {
 			access.memory_source_budget = None;
@@ -1311,6 +1756,113 @@ fn spend_source_visit(lease: &mut Lease<'_>) -> bool {
 
 /// Retained snapshots keep the selected revision's evidence. Older rows can
 /// still point to Units, which lead to their own evidence and bank.
+/// Pre-lock low-rank evidence sources (`< 2650`), `memory_bank_settings`
+/// (2650) -> `memory_banks` (2660), and `memory_run_bindings` (2720) ->
+/// `memory_participants` (2730) referenced by a read page before `source_read`
+/// locks `memory_units` (2800).
+async fn prelock_run_evidence(
+	lease: &mut Lease<'_>,
+	reads: &[native::Row],
+	tenant: &str,
+	bound: usize,
+) -> Result<()> {
+	let mut by_thread = std::collections::BTreeMap::<Uuid, Vec<Evidence>>::new();
+	let mut bank_ids = std::collections::BTreeSet::<Uuid>::new();
+	let mut frontier = std::collections::BTreeSet::<Uuid>::new();
+	for read in reads {
+		let id: Uuid = read.try_get("unit_id")?;
+		frontier.insert(id);
+		let references: Option<ReadSources> = read.try_get("source_references")?;
+		if let Some(references) = references {
+			if let Some(bank_id) =
+				super::native_memory::bank_id(lease, &references.bank, false).await?
+			{
+				bank_ids.insert(bank_id);
+			}
+			for ev in &references.evidence {
+				if let Evidence::Unit { id, .. } = ev {
+					frontier.insert(*id);
+				}
+			}
+			by_thread
+				.entry(references.bank.thread)
+				.or_default()
+				.extend(references.evidence);
+		}
+	}
+	let mut discovered = std::collections::BTreeSet::<Uuid>::new();
+	while !frontier.is_empty() && discovered.len() < bound {
+		let remaining = bound.saturating_sub(discovered.len());
+		let mut batch = Vec::new();
+		for id in frontier {
+			if batch.len() >= remaining {
+				break;
+			}
+			if discovered.insert(id) {
+				batch.push(id);
+			}
+		}
+		frontier = std::collections::BTreeSet::new();
+		if batch.is_empty() {
+			break;
+		}
+		let rows = native::query(
+			&Query::select()
+				.column(("memory_units", "bank_id"))
+				.column(("memory_banks", "thread_id"))
+				.column(("memory_units", "evidence"))
+				.from(Alias::new("memory_units"))
+				.inner_join(
+					Alias::new("memory_banks"),
+					Expr::col(("memory_units", "bank_id")).equals(("memory_banks", "id")),
+				)
+				.and_where(
+					Expr::col(("memory_units", "id")).is_in(batch.into_iter().map(Expr::value)),
+				)
+				.and_where(Expr::col(("memory_units", "tenant")).eq(tenant))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(&mut **lease.tx())
+		.await?;
+		for row in rows {
+			let bank_id: Uuid = row.try_get("bank_id")?;
+			let thread: Uuid = row.try_get("thread_id")?;
+			let evidence: Vec<Evidence> = row.try_get("evidence")?;
+			bank_ids.insert(bank_id);
+			for ev in &evidence {
+				if let Evidence::Unit { id, .. } = ev
+					&& !discovered.contains(id)
+				{
+					frontier.insert(*id);
+				}
+			}
+			by_thread.entry(thread).or_default().extend(evidence);
+		}
+	}
+	let binding_runs = units::prelock_evidence_sources_batch(lease, &by_thread, None, None).await?;
+	for &bank_id in &bank_ids {
+		let _ = super::bank_settings::get_by_id(lease, bank_id).await?;
+	}
+	for &bank_id in &bank_ids {
+		let mut bank_query = Query::select();
+		bank_query
+			.column(Alias::new("id"))
+			.from(Alias::new("memory_banks"))
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(bank_id)));
+		let _ = crate::database::lock_order::queries::gateway_select_optional(
+			lease.tx(),
+			bank_query,
+			crate::database::lock_order::GatewayLock::Bank(bank_id).late(),
+		)
+		.await?;
+	}
+	if !binding_runs.is_empty() {
+		units::prelock_run_bindings(lease, &binding_runs, &std::collections::BTreeSet::new())
+			.await?;
+	}
+	Ok(())
+}
+
 async fn source_read(
 	lease: &mut Lease<'_>,
 	tenant: &str,
@@ -1411,7 +1963,7 @@ async fn source_read(
 				continue;
 			}
 			Evidence::DriveFile { file } => {
-				let access = lease.access().ok_or(Error::Forbidden)?;
+				let access = lease.require_access()?;
 				let result = Box::pin(crate::apps::drives::repository::memory_file_by_id(
 					access, &file,
 				))
@@ -1422,7 +1974,7 @@ async fn source_read(
 				if let Some(failure) = bank_source(lease, thread).await? {
 					return Ok(Some(failure));
 				}
-				let access = lease.access().ok_or(Error::Forbidden)?;
+				let access = lease.require_access()?;
 				access.open_recheck_thread(thread);
 				let result = check_thread_source(lease, thread, evidence).await;
 				lease
@@ -1435,7 +1987,7 @@ async fn source_read(
 		};
 		// A nested Run walk may report a message or another resource. The
 		// owning dependency at this level is the recalled fact.
-		let access = lease.access().ok_or(Error::Forbidden)?;
+		let access = lease.require_access()?;
 		let nested = access.read_block.take();
 		match result {
 			Ok(()) => continue,
@@ -1478,7 +2030,7 @@ async fn check_thread_source(
 	if let Evidence::JournalRange { run_id, .. } = evidence {
 		return Box::pin(units::run_source(lease, thread, run_id)).await;
 	}
-	let access = lease.access().ok_or(Error::Forbidden)?;
+	let access = lease.require_access()?;
 	let remaining = access.memory_source_budget.unwrap_or_default();
 	let mut visits = 0;
 	let result = units::sources_in_reader(
@@ -1491,7 +2043,7 @@ async fn check_thread_source(
 		units::UnitChanges::SourcesOnly,
 	)
 	.await;
-	let access = lease.access().ok_or(Error::Forbidden)?;
+	let access = lease.require_access()?;
 	let budget = access.memory_source_budget.unwrap_or_default();
 	let extra = visits.saturating_sub(1);
 	access.memory_source_budget = Some(budget.saturating_sub(extra));
@@ -1508,7 +2060,7 @@ async fn bank_source(
 	if thread.is_nil() {
 		return Ok(Some((Failure::Authority, MemoryCause::Unsourced)));
 	}
-	let access = lease.access().ok_or(Error::Forbidden)?;
+	let access = lease.require_access()?;
 	access.open_recheck_thread(thread);
 	let resource = access.thread(thread).await;
 	access.recheck_threads.pop();

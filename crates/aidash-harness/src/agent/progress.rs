@@ -20,10 +20,7 @@ use aidash_domain::{
 	},
 };
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use tokio::{
-	sync::Notify,
-	time::{Instant, MissedTickBehavior},
-};
+use tokio::{sync::Notify, time::Instant};
 use uuid::Uuid;
 
 /// Bounds one display-only append, so a blocked progress write cannot hold an
@@ -184,12 +181,43 @@ impl ProgressBuffer {
 		token: Uuid,
 		attempt: InferenceAttemptId,
 	) {
-		let mut interval = tokio::time::interval(FLUSH_INTERVAL);
-		interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+		struct StoreWriter<'a> {
+			store: &'a dyn ExecutionStore,
+			run: &'a Run,
+			token: Uuid,
+			attempt: InferenceAttemptId,
+		}
+		#[async_trait::async_trait]
+		impl aidash_application::ports::execution::InferenceProgressWriter for StoreWriter<'_> {
+			async fn append(&self, batch: &[InferenceProgress]) -> aidash_application::Result<()> {
+				self.store
+					.append_inference_progress(self.run, self.token, self.attempt, batch)
+					.await
+			}
+		}
+		let writer = StoreWriter {
+			store,
+			run,
+			token,
+			attempt,
+		};
+		self.flush_with(run.id, attempt, &writer).await;
+	}
+
+	/// Owned-writer variant of [`Self::flush`] used by the isolated progress
+	/// flusher task in `advance_step` (ADR 0234).
+	pub(super) async fn flush_with(
+		&self,
+		run_id: Uuid,
+		attempt: InferenceAttemptId,
+		writer: &dyn aidash_application::ports::execution::InferenceProgressWriter,
+	) {
+		let mut first = true;
 		loop {
-			tokio::select! {
-				_ = interval.tick() => {}
-				() = self.wake.notified() => {}
+			if first {
+				first = false;
+			} else {
+				let _ = tokio::time::timeout(FLUSH_INTERVAL, self.wake.notified()).await;
 			}
 			let (items, finished) = {
 				let mut pending = self.pending();
@@ -200,19 +228,16 @@ impl ProgressBuffer {
 			let appended = if batch.is_empty() {
 				Ok(())
 			} else {
-				tokio::time::timeout(
-					APPEND_TIMEOUT,
-					store.append_inference_progress(run, token, attempt, &batch),
-				)
-				.await
-				.unwrap_or_else(|_| {
-					Err(aidash_application::Error::Unavailable(
-						"progress append timed out".into(),
-					))
-				})
+				tokio::time::timeout(APPEND_TIMEOUT, writer.append(&batch))
+					.await
+					.unwrap_or_else(|_| {
+						Err(aidash_application::Error::Unavailable(
+							"progress append timed out".into(),
+						))
+					})
 			};
 			if let Err(error) = appended {
-				tracing::warn!(run_id = %run.id, %attempt, %error, "inference progress append failed; progress display stops for this attempt");
+				tracing::warn!(run_id = %run_id, %attempt, %error, "inference progress append failed; progress display stops for this attempt");
 				let mut pending = self.pending();
 				pending.closed = true;
 				pending.items = Vec::new();

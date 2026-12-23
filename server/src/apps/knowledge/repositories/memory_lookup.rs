@@ -1,7 +1,13 @@
 //! Scope and generation are applied before search, including to metadata.
 //! The immutable journal deliberately has no FK to a purgeable snapshot.
 use super::memory_documents::phase2::fences;
-use crate::{Error, Result, database::native};
+use crate::{
+	Error, Result,
+	database::{
+		lock_order::{self, LockKey, LockMode, LockResource, NonBlocking},
+		native,
+	},
+};
 use aidash_domain::memory::{
 	documents::{INDEX_PATH, MemoryScope, PersonalOwner, ProvenanceRef, SourceRevocationKind},
 	l0::DeliveredDocument,
@@ -10,8 +16,8 @@ use aidash_domain::memory::{
 use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait, IntoValue, LockBehavior, LockType, OnConflict, Order,
-	PostgresQueryBuilder, Query, QueryStatementBuilder, SelectStatement,
+	Alias, Condition, Expr, ExprTrait, IntoValue, OnConflict, Order, PostgresQueryBuilder, Query,
+	QueryStatementBuilder, SelectStatement,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -107,8 +113,12 @@ pub(crate) async fn glossary(
 	term: &str,
 ) -> Result<(Vec<String>, Option<String>)> {
 	let key = aidash_domain::registry::rules::digest(&json!([tenant, term]))[7..].to_owned();
-	let row = native::query(
-		&Query::select()
+	let row = lock_order::late::query_optional(
+		tx,
+		lock_order::LockResource::MemorySynonyms,
+		vec![lock_order::LockKey::All],
+		lock_order::LockMode::Share,
+		Query::select()
 			.column(Alias::new("synonyms"))
 			.expr_as(
 				Expr::cust_with_values(
@@ -120,10 +130,8 @@ pub(crate) async fn glossary(
 			.from(Alias::new("memory_synonyms"))
 			.and_where(Expr::col("tenant").eq(tenant))
 			.and_where(Expr::col("term").eq(key))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_optional(tx)
 	.await?;
 	match row {
 		Some(r) => Ok((r.try_get("synonyms")?, Some(r.try_get("expanded")?))),
@@ -207,15 +215,18 @@ pub(crate) async fn candidates(
 	if !matches!(request, Lookup::Read(_)) {
 		q.and_where(Expr::col("updated_at").lte(Expr::value(generation)));
 	}
-	let rows = native::query(
-		// Only the source locks decide about a withdrawal. A stronger lock here
-		// would make two Runs that read one document deadlock when both edit it.
-		&q.order_by(Alias::new("id"), Order::Asc)
+	// Only the source locks decide about a withdrawal. A stronger lock here
+	// would make two Runs that read one document deadlock when both edit it.
+	let rows = lock_order::late::query_all(
+		tx,
+		lock_order::LockResource::MemoryDocumentReaders,
+		vec![lock_order::LockKey::All],
+		lock_order::LockMode::KeyShare,
+		q.order_by(Alias::new("id"), Order::Asc)
 			.limit((SCAN.max_documents + 1) as u64)
-			.lock(LockType::KeyShare)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
+		None,
 	)
-	.fetch_all(tx)
 	.await?;
 	rows.into_iter()
 		.map(|row| {
@@ -237,21 +248,32 @@ pub(crate) async fn body(
 	revision: i64,
 ) -> Result<String> {
 	// A newer revision can replace this one at any time and leaves it as a snapshot.
-	for (table, id) in [
-		("memory_documents", "id"),
-		("memory_document_versions", "document_id"),
+	for (resource, table, id) in [
+		(
+			LockResource::MemoryDocumentReaders,
+			"memory_documents",
+			"id",
+		),
+		(
+			LockResource::MemoryDocumentVersions,
+			"memory_document_versions",
+			"document_id",
+		),
 	] {
-		let body = native::query_scalar(
-			&Query::select()
-				.column(Alias::new("body"))
-				.from(Alias::new(table))
-				.and_where(Expr::col("tenant").eq(tenant))
-				.and_where(Expr::col(id).eq(Expr::value(doc.id)))
-				.and_where(Expr::col("revision").eq(revision))
-				.lock(LockType::KeyShare)
-				.to_string(PostgresQueryBuilder),
+		let query = Query::select()
+			.column(Alias::new("body"))
+			.from(Alias::new(table))
+			.and_where(Expr::col("tenant").eq(tenant))
+			.and_where(Expr::col(id).eq(Expr::value(doc.id)))
+			.and_where(Expr::col("revision").eq(revision))
+			.to_owned();
+		let body = lock_order::late::scalar_optional(
+			&mut *tx,
+			resource,
+			vec![LockKey::All],
+			LockMode::KeyShare,
+			query,
 		)
-		.scalar_optional(&mut *tx)
 		.await?;
 		if let Some(body) = body {
 			return Ok(body);
@@ -266,18 +288,21 @@ pub(crate) async fn provenance(
 	id: Uuid,
 	revision: i64,
 ) -> Result<Vec<ProvenanceRef>> {
-	native::query(
-		&Query::select()
+	lock_order::late::query_all(
+		tx,
+		lock_order::LockResource::MemoryDocumentSources,
+		vec![lock_order::LockKey::All],
+		lock_order::LockMode::Share,
+		Query::select()
 			.columns(["source_id", "source_revision", "grant_id"].map(Alias::new))
 			.from(Alias::new("memory_document_sources"))
 			.and_where(Expr::col("tenant").eq(tenant))
 			.and_where(Expr::col("document_id").eq(Expr::value(id)))
 			.and_where(Expr::col("document_revision").eq(revision))
 			.order_by(Alias::new("id"), Order::Asc)
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
+		None,
 	)
-	.fetch_all(tx)
 	.await?
 	.into_iter()
 	.map(|row| {
@@ -304,6 +329,47 @@ struct GrantState {
 	node: Option<String>,
 }
 
+/// How [`Authority::read`] takes the rows it decides on.
+#[derive(Clone, Copy)]
+enum Hold {
+	No,
+	Share,
+	/// Leave out what somebody else holds.
+	TryShare,
+}
+impl Hold {
+	/// `table` has an `id` column, and the query selects it.
+	async fn rows(
+		self,
+		tx: &mut native::Transaction,
+		resource: LockResource,
+		ids: &BTreeSet<Uuid>,
+		query: SelectStatement,
+	) -> Result<Vec<native::Row>> {
+		let keys = || ids.iter().copied().map(LockKey::Uuid).collect::<Vec<_>>();
+		let behavior = match self {
+			Self::No => {
+				return native::query(&query.to_string(PostgresQueryBuilder))
+					.fetch_all(&mut **tx)
+					.await;
+			}
+			Self::Share => lock_order::late(tx, resource, &keys()),
+			Self::TryShare => Some(NonBlocking::SkipLocked),
+		};
+		lock_order::query_all(
+			&mut **tx,
+			resource,
+			keys(),
+			LockMode::Share,
+			behavior,
+			query,
+			None,
+			Some("id"),
+		)
+		.await
+	}
+}
+
 /// Current authority over a set of sources, read with a fixed number of queries
 /// so that the cost does not grow with the number of index rows.
 #[derive(Default)]
@@ -321,12 +387,8 @@ impl Authority {
 		refs: &[ProvenanceRef],
 		lock: bool,
 	) -> Result<Self> {
-		Self::read(tx, tenant, refs, |q| {
-			if lock {
-				q.lock(LockType::Share);
-			}
-		})
-		.await
+		let hold = if lock { Hold::Share } else { Hold::No };
+		Self::read(tx, tenant, refs, hold).await
 	}
 
 	/// The same locks without waiting. Whatever a withdrawal holds right now is
@@ -336,18 +398,14 @@ impl Authority {
 		tenant: &str,
 		refs: &[ProvenanceRef],
 	) -> Result<Self> {
-		Self::read(tx, tenant, refs, |q| {
-			q.lock(LockType::Share)
-				.lock_behavior(LockBehavior::SkipLocked);
-		})
-		.await
+		Self::read(tx, tenant, refs, Hold::TryShare).await
 	}
 
 	async fn read(
 		tx: &mut native::Transaction,
 		tenant: &str,
 		refs: &[ProvenanceRef],
-		lock: impl Fn(&mut SelectStatement),
+		hold: Hold,
 	) -> Result<Self> {
 		let mut authority = Self::default();
 		let ids: BTreeSet<Uuid> = refs.iter().map(|r| r.source_id).collect();
@@ -372,12 +430,8 @@ impl Authority {
 		.and_where(Expr::col("tenant").eq(tenant))
 		.and_where(Expr::col("id").is_in(ids.iter().map(|id| Expr::value(*id))))
 		.order_by(Alias::new("id"), Order::Asc);
-		lock(&mut q);
 		let mut epochs = BTreeMap::new();
-		for row in native::query(&q.to_string(PostgresQueryBuilder))
-			.fetch_all(&mut **tx)
-			.await?
-		{
+		for row in hold.rows(tx, LockResource::MemorySources, &ids, q).await? {
 			let id: Uuid = row.try_get("id")?;
 			epochs.insert(id, row.try_get::<i64>("fence_epoch")?);
 			authority.sources.insert(
@@ -399,9 +453,8 @@ impl Authority {
 				.and_where(Expr::col("id").is_in(grants.iter().map(|id| Expr::value(*id))))
 				.and_where(Expr::col("revoked_at").is_null())
 				.order_by(Alias::new("id"), Order::Asc);
-			lock(&mut q);
-			for row in native::query(&q.to_string(PostgresQueryBuilder))
-				.fetch_all(&mut **tx)
+			for row in hold
+				.rows(tx, LockResource::MemorySharingGrants, &grants, q)
 				.await?
 			{
 				authority.grants.insert(
@@ -491,16 +544,18 @@ pub(crate) async fn duty_thread_id(
 	tenant: &str,
 	duty_id: Uuid,
 ) -> Result<Option<Uuid>> {
-	native::query_scalar(
-		&Query::select()
+	lock_order::late::scalar_optional(
+		tx,
+		lock_order::LockResource::Duties,
+		vec![lock_order::LockKey::Uuid(duty_id)],
+		lock_order::LockMode::Share,
+		Query::select()
 			.column(Alias::new("thread_id"))
 			.from(Alias::new("duties"))
 			.and_where(Expr::col("tenant").eq(tenant))
 			.and_where(Expr::col("id").eq(Expr::value(duty_id)))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.scalar_optional(tx)
 	.await
 }
 
@@ -509,8 +564,12 @@ pub(crate) async fn thread_l0_meta(
 	tenant: &str,
 	thread_id: Uuid,
 ) -> Result<Option<ThreadL0Meta>> {
-	let row = native::query(
-		&Query::select()
+	let row = lock_order::late::query_optional(
+		tx,
+		lock_order::LockResource::Threads,
+		vec![lock_order::LockKey::Uuid(thread_id)],
+		lock_order::LockMode::Share,
+		Query::select()
 			.columns([
 				"created_by",
 				"node_readable",
@@ -522,10 +581,8 @@ pub(crate) async fn thread_l0_meta(
 			.and_where(Expr::col("tenant").eq(tenant))
 			.and_where(Expr::col("id").eq(Expr::value(thread_id)))
 			.and_where(Expr::col("deleted_at").is_null())
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_optional(tx)
 	.await?;
 	row.map(|r| {
 		Ok(ThreadL0Meta {
@@ -552,8 +609,12 @@ pub(crate) async fn index_documents(
 	let any = scopes
 		.iter()
 		.fold(Condition::any(), |any, scope| any.add(within(scope)));
-	let rows = native::query(
-		&stored(tenant)
+	let rows = lock_order::late::query_all(
+		tx,
+		lock_order::LockResource::MemoryDocumentReaders,
+		vec![lock_order::LockKey::All],
+		lock_order::LockMode::KeyShare,
+		stored(tenant)
 			.columns(
 				[
 					"scope_kind",
@@ -570,10 +631,9 @@ pub(crate) async fn index_documents(
 			.and_where(Expr::col("virtual_path").eq(INDEX_PATH))
 			.cond_where(any)
 			.order_by(Alias::new("id"), Order::Asc)
-			.lock(LockType::KeyShare)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
+		None,
 	)
-	.fetch_all(tx)
 	.await?;
 	// A Run has at most one scope of each kind.
 	let mut found = HashMap::new();
@@ -612,17 +672,19 @@ pub(crate) async fn index_at_revision(
 	id: Uuid,
 	revision: i64,
 ) -> Result<Option<DeliveredIndex>> {
-	let row = native::query(
-		&delivered(tenant, scope, true)
+	let row = lock_order::late::query_optional(
+		&mut *tx,
+		lock_order::LockResource::MemoryDocumentReaders,
+		vec![lock_order::LockKey::All],
+		lock_order::LockMode::KeyShare,
+		delivered(tenant, scope, true)
 			.columns(["revision", "body", "revoked"].map(Alias::new))
 			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.and_where(Expr::col("doc_kind").eq("index"))
 			.and_where(Expr::col("virtual_path").eq(INDEX_PATH))
 			.and_where(Expr::col("revision").gte(revision))
-			.lock(LockType::KeyShare)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_optional(&mut *tx)
 	.await?;
 	let Some(row) = row else {
 		return Ok(None);
@@ -634,17 +696,19 @@ pub(crate) async fn index_at_revision(
 			retired,
 		}));
 	}
-	let body = native::query_scalar(
-		&Query::select()
+	let body = lock_order::late::scalar_optional(
+		tx,
+		lock_order::LockResource::MemoryDocumentVersions,
+		vec![lock_order::LockKey::All],
+		lock_order::LockMode::KeyShare,
+		Query::select()
 			.column(Alias::new("body"))
 			.from(Alias::new("memory_document_versions"))
 			.and_where(Expr::col("tenant").eq(tenant))
 			.and_where(Expr::col("document_id").eq(Expr::value(id)))
 			.and_where(Expr::col("revision").eq(revision))
-			.lock(LockType::KeyShare)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.scalar_optional(tx)
 	.await?;
 	Ok(body.map(|body| DeliveredIndex { body, retired }))
 }
@@ -671,8 +735,12 @@ pub(crate) async fn provenance_entries(
 					.add(Expr::col("document_revision").eq(*revision)),
 			)
 		});
-	for row in native::query(
-		&Query::select()
+	for row in lock_order::late::query_all(
+		tx,
+		lock_order::LockResource::MemoryDocumentSources,
+		vec![lock_order::LockKey::All],
+		lock_order::LockMode::Share,
+		Query::select()
 			.columns(
 				[
 					"document_id",
@@ -688,10 +756,9 @@ pub(crate) async fn provenance_entries(
 			.and_where(Expr::col("tenant").eq(tenant))
 			.cond_where(any)
 			.order_by(Alias::new("id"), Order::Asc)
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
+		None,
 	)
-	.fetch_all(tx)
 	.await?
 	{
 		proofs
@@ -721,6 +788,10 @@ pub(crate) async fn record(
 	scope: &MemoryScope,
 	sources: &[ProvenanceRef],
 ) -> Result<()> {
+	let resource = match reader {
+		Reader::Run(_) => LockResource::MemoryDocumentReads,
+		Reader::Grant(_) => LockResource::MemoryRemoteDocumentReads,
+	};
 	let (table, key, reader) = reader.key();
 	let inserted = native::query(
 		&Query::insert()
@@ -759,18 +830,20 @@ pub(crate) async fn record(
 	// Union newly delivered entries' provenance with any earlier read of this
 	// exact `(document_id, revision)` (e.g. L0 delivered Entry A, then
 	// `memory_read` delivered Entry B).
-	let existing: Value = native::query_scalar(
-		&Query::select()
+	let existing: Value = lock_order::late::scalar_one(
+		&mut *tx,
+		resource,
+		vec![LockKey::Text(format!("{reader}\0{id}\0{revision}"))],
+		LockMode::Update,
+		Query::select()
 			.column(Alias::new("provenance"))
 			.from(Alias::new(table))
 			.and_where(Expr::col("tenant").eq(tenant))
 			.and_where(Expr::col(key).eq(Expr::value(reader)))
 			.and_where(Expr::col("document_id").eq(Expr::value(id)))
 			.and_where(Expr::col("revision").eq(revision))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.scalar_one(&mut *tx)
 	.await?;
 	let mut merged: Vec<ProvenanceRef> = serde_json::from_value(existing)?;
 	let before = merged.len();
@@ -828,7 +901,7 @@ pub(crate) async fn fix_start(
 	grant: Uuid,
 	documents: &[DeliveredDocument],
 ) -> Result<()> {
-	super::remote_memory_reads::open_gate(tx, grant).await?;
+	super::remote_memory_reads::open_gate(tx, grant, None).await?;
 	let fixed = native::query(
 		&Query::update()
 			.table(Alias::new("memory_remote_read_gates"))
@@ -885,15 +958,17 @@ pub(crate) async fn active(
 	revision: i64,
 	recorded: bool,
 ) -> Result<bool> {
-	Ok(native::query(
-		&delivered(tenant, scope, recorded)
+	Ok(lock_order::late::query_optional(
+		tx,
+		lock_order::LockResource::MemoryDocumentReaders,
+		vec![lock_order::LockKey::All],
+		lock_order::LockMode::KeyShare,
+		delivered(tenant, scope, recorded)
 			.column(Alias::new("id"))
 			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.and_where(Expr::col("revision").gte(revision))
-			.lock(LockType::KeyShare)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_optional(tx)
 	.await?
 	.is_some())
 }

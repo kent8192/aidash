@@ -79,6 +79,7 @@ impl Service {
 				client.flush().await.map_err(|_| ())?;
 				Ok::<_, ()>((client, messages))
 			};
+			// allow-same-task-mux: pure NATS subscriber connect racing shutdown watches; no DB tx, provider, or Runner work
 			let connected = tokio::select! {
 				biased;
 				_ = crate::lifecycle::stopped(&mut stopping) => break,
@@ -122,6 +123,7 @@ impl Service {
 			);
 			let jitter = u64::from(Uuid::new_v4().as_bytes()[0]);
 			let millis = 250 + jitter * (delay.as_millis() as u64 - 250) / 255;
+			// allow-same-task-mux: pure NATS reconnect backoff sleep racing shutdown watches; no DB tx, provider, or Runner work
 			tokio::select! {
 				_ = crate::lifecycle::stopped(&mut stopping) => break,
 				_ = crate::lifecycle::stopped(&mut local_stopping) => break,

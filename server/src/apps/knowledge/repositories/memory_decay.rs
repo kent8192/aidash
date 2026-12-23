@@ -1,11 +1,12 @@
 //! Ranking-only state: no Unit revision, digest, bank revision, or dependent Run changes.
 use super::{access::Lease, bank_settings, native_memory as repository, units};
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use crate::{Error, Result, database::native, store::Store};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::{memory::*, registry::EntityRef};
 use chrono::{DateTime, Duration, SubsecRound, Utc};
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait, LockType, OnConflict, Order, PostgresQueryBuilder, Query,
+	Alias, ColumnRef, Expr, ExprTrait, OnConflict, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,6 +14,73 @@ use uuid::Uuid;
 
 const MAINTENANCE: TenancyScope =
 	TenancyScope::Deployment(DeploymentScopeReason::SemanticMaintenance);
+
+pub(crate) async fn lock_for_update(lease: &mut Lease<'_>, bank: Uuid) -> Result<()> {
+	let mut query = Query::select();
+	query
+		.column(Alias::new("bank_id"))
+		.from(Alias::new("memory_bank_decay"))
+		.and_where(Expr::col("bank_id").eq(Expr::value(bank)));
+	let exists = lock_order::query_optional(
+		lease.tx().as_mut(),
+		LockResource::MemoryBankDecay,
+		vec![LockKey::Uuid(bank)],
+		LockMode::Update,
+		None,
+		query,
+		None,
+	)
+	.await?
+	.is_some();
+	if !exists
+		&& !lock_order::is_created(lease.tx(), LockResource::MemoryBanks, &LockKey::Uuid(bank))
+	{
+		let next_job = Utc::now() + Duration::hours(8760);
+		lock_order::execute_insert_for(
+			lease.tx().as_mut(),
+			LockResource::MemoryBankDecay,
+			vec![LockKey::Uuid(bank)],
+			false,
+			|insert| {
+				insert
+					.columns(
+						[
+							"bank_id",
+							"policy",
+							"activated_at",
+							"as_of",
+							"cursor",
+							"next_job",
+							"tenant",
+						]
+						.map(Alias::new),
+					)
+					.from_subquery(
+						Query::select()
+							.expr(Expr::value(bank))
+							.expr(Expr::value(serde_json::json!({})))
+							.expr(Expr::value(None::<DateTime<Utc>>))
+							.expr(Expr::value(None::<DateTime<Utc>>))
+							.expr(Expr::value(None::<Uuid>))
+							.expr(Expr::value(next_job))
+							.expr(crate::database::scope::tenant_of(
+								"memory_banks",
+								"id",
+								bank,
+							))
+							.to_owned(),
+					)
+					.on_conflict(
+						OnConflict::column(Alias::new("bank_id"))
+							.do_nothing()
+							.to_owned(),
+					);
+			},
+		)
+		.await?;
+	}
+	Ok(())
+}
 
 pub(crate) async fn configure(
 	lease: &mut Lease<'_>,
@@ -44,9 +112,9 @@ pub(crate) async fn configure(
 	} else {
 		None
 	};
-	native::query(
-		&Query::insert()
-			.into_table(Alias::new("memory_bank_decay"))
+	let encoded = serde_json::to_value(provider)?;
+	let build = |insert: &mut reinhardt::query::InsertStatement| {
+		insert
 			.columns(
 				[
 					"bank_id",
@@ -62,7 +130,7 @@ pub(crate) async fn configure(
 			.from_subquery(
 				Query::select()
 					.expr(Expr::value(bank))
-					.expr(Expr::value(serde_json::to_value(provider)?))
+					.expr(Expr::value(encoded.clone()))
 					.expr(Expr::value(activated))
 					.expr(Expr::value(None::<DateTime<Utc>>))
 					.expr(Expr::value(None::<Uuid>))
@@ -80,11 +148,27 @@ pub(crate) async fn configure(
 						["policy", "activated_at", "as_of", "cursor", "next_job"].map(Alias::new),
 					)
 					.to_owned(),
-			)
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut **lease.tx())
-	.await?;
+			);
+	};
+	if lock_order::is_created(lease.tx(), LockResource::MemoryBanks, &LockKey::Uuid(bank)) {
+		lock_order::execute_fresh_row(
+			lease.tx().as_mut(),
+			LockResource::MemoryBankDecay,
+			LockKey::Uuid(bank),
+			Some((LockResource::MemoryBanks, LockKey::Uuid(bank))),
+			build,
+		)
+		.await?;
+	} else {
+		lock_order::execute_insert_for(
+			lease.tx().as_mut(),
+			LockResource::MemoryBankDecay,
+			vec![LockKey::Uuid(bank)],
+			false,
+			build,
+		)
+		.await?;
+	}
 	Ok(())
 }
 
@@ -135,34 +219,61 @@ async fn ensure(lease: &mut Lease<'_>, bank: Uuid, id: Uuid) -> Result<()> {
 	Ok(())
 }
 
-/// A completed local Delivery reactivates; only its first Run journal insertion adds Usage.
-pub(crate) async fn delivery(lease: &mut Lease<'_>, unit: &Unit, count: bool) -> Result<()> {
+/// Locked `memory_unit_retention` row ready to be updated after higher-rank
+/// locks (such as `memory_run_read_gates` at 2860) are acquired.
+pub(crate) struct PreparedDelivery {
+	unit_id: Uuid,
+	row: native::Row,
+}
+
+/// Ensure and exclusively lock a unit's retention row (rank 2810).
+pub(crate) async fn prepare_delivery(
+	lease: &mut Lease<'_>,
+	unit: &Unit,
+) -> Result<PreparedDelivery> {
 	let bank = repository::bank_id(lease, &unit.bank, false)
 		.await?
 		.ok_or(Error::Forbidden)?;
 	ensure(lease, bank, unit.id).await?;
-	let row = native::query(
-		&Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new("memory_unit_retention"))
-			.and_where(Expr::col("unit_id").eq(Expr::value(unit.id)))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
+	let mut retention_query = Query::select();
+	retention_query
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("memory_unit_retention"))
+		.and_where(Expr::col("unit_id").eq(Expr::value(unit.id)));
+	let row = crate::database::lock_order::query_one(
+		lease.tx().as_mut(),
+		crate::database::lock_order::LockResource::MemoryUnitRetention,
+		vec![crate::database::lock_order::LockKey::Uuid(unit.id)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		retention_query,
 	)
-	.fetch_one(&mut **lease.tx())
 	.await?;
 	if row.try_get::<Uuid>("bank_id")? != bank {
 		return Err(Error::Forbidden);
 	}
+	Ok(PreparedDelivery {
+		unit_id: unit.id,
+		row,
+	})
+}
+
+/// Update a retention row already locked via [`prepare_delivery`].
+pub(crate) async fn finish_delivery(
+	lease: &mut Lease<'_>,
+	prepared: PreparedDelivery,
+	count: bool,
+) -> Result<()> {
 	let mut query = Query::update();
 	query
 		.table(Alias::new("memory_unit_retention"))
 		.value(Alias::new("dormant_policy"), None::<serde_json::Value>)
 		.value(Alias::new("reactivated_at"), Utc::now())
 		.value(Alias::new("changed_at"), Utc::now())
-		.and_where(Expr::col("unit_id").eq(Expr::value(unit.id)));
+		.and_where(Expr::col("unit_id").eq(Expr::value(prepared.unit_id)));
 	if count {
-		let deliveries = row
+		let deliveries = prepared
+			.row
 			.try_get::<i64>("deliveries")?
 			.checked_add(1)
 			.filter(|n| *n < i64::MAX)
@@ -568,7 +679,10 @@ pub(crate) async fn scores(
 }
 
 /// One persisted job per Bank; each invocation commits one ID-ordered page.
-pub(crate) async fn sweep(store: &Store) -> Result<usize> {
+pub(crate) async fn sweep(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+) -> Result<usize> {
 	let rows = native::query(
 		&Query::select()
 			.column(("memory_banks", "id"))
@@ -593,10 +707,15 @@ pub(crate) async fn sweep(store: &Store) -> Result<usize> {
 	.await?;
 	let mut processed = 0;
 	for row in rows {
-		let mut lease =
-			Lease::deployment(store, DeploymentScopeReason::SemanticMaintenance).await?;
-		let result = page(&mut lease, row.try_get("id")?, Utc::now()).await;
-		match lease.finish(result).await {
+		let bank_id: Uuid = row.try_get("id")?;
+		let result = Lease::scoped_deployment(
+			outside,
+			store,
+			DeploymentScopeReason::SemanticMaintenance,
+			async |lease| page(lease, bank_id, Utc::now()).await,
+		)
+		.await;
+		match result {
 			Ok(n) => processed += n,
 			Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_)) => {}
 			Err(e) => return Err(e),
@@ -647,16 +766,20 @@ pub(crate) async fn page(
 		.await?;
 		return Ok(0);
 	};
-	let job = native::query(
-		&Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new("memory_bank_decay"))
-			.and_where(Expr::col("bank_id").eq(Expr::value(bank_id)))
-			.lock(LockType::Update)
-			.lock_behavior(reinhardt::query::LockBehavior::SkipLocked)
-			.to_string(PostgresQueryBuilder),
+	let mut decay_query = Query::select();
+	decay_query
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("memory_bank_decay"))
+		.and_where(Expr::col("bank_id").eq(Expr::value(bank_id)));
+	let job = crate::database::lock_order::query_optional(
+		lease.tx().as_mut(),
+		crate::database::lock_order::LockResource::MemoryBankDecay,
+		vec![crate::database::lock_order::LockKey::Uuid(bank_id)],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::SkipLocked),
+		decay_query,
+		None,
 	)
-	.fetch_optional(&mut **lease.tx())
 	.await?;
 	let Some(job) = job else {
 		return Ok(0);
@@ -690,23 +813,32 @@ pub(crate) async fn page(
 		.scalar_all(&mut **lease.tx())
 		.await?;
 	let cutoff = as_of - Duration::hours(i64::from(dormancy.interval_hours));
+	// Lock all units (2800) before any memory_unit_retention row (2810) so the
+	// loop never interleaves 2810 -> 2800 across IDs.
+	let mut loaded_units = Vec::with_capacity(ids.len());
 	for id in &ids {
 		let unit = units::load(lease, *id, false)
 			.await?
 			.ok_or(Error::Forbidden)?;
-		if !unit.visible() || unit.updated_at > as_of {
-			continue;
+		if unit.visible() && unit.updated_at <= as_of {
+			ensure(lease, bank_id, *id).await?;
+			loaded_units.push(unit);
 		}
-		ensure(lease, bank_id, *id).await?;
-		let usage = native::query(
-			&Query::select()
-				.column(ColumnRef::Asterisk)
-				.from(Alias::new("memory_unit_retention"))
-				.and_where(Expr::col("unit_id").eq(Expr::value(*id)))
-				.lock(LockType::Update)
-				.to_string(PostgresQueryBuilder),
+	}
+	for unit in &loaded_units {
+		let mut usage_query = Query::select();
+		usage_query
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new("memory_unit_retention"))
+			.and_where(Expr::col("unit_id").eq(Expr::value(unit.id)));
+		let usage = crate::database::lock_order::query_one(
+			lease.tx().as_mut(),
+			crate::database::lock_order::LockResource::MemoryUnitRetention,
+			vec![crate::database::lock_order::LockKey::Uuid(unit.id)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			usage_query,
 		)
-		.fetch_one(&mut **lease.tx())
 		.await?;
 		let last: Option<DateTime<Utc>> = usage.try_get("last_delivered_at")?;
 		let reactivated: Option<DateTime<Utc>> = usage.try_get("reactivated_at")?;
@@ -745,7 +877,7 @@ pub(crate) async fn page(
 						None
 					},
 				)
-				.and_where(Expr::col("unit_id").eq(Expr::value(*id)))
+				.and_where(Expr::col("unit_id").eq(Expr::value(unit.id)))
 				.to_string(PostgresQueryBuilder),
 		)
 		.execute(&mut **lease.tx())

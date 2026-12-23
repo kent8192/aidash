@@ -223,40 +223,51 @@ pub(crate) async fn stop_thread_and_planned_subnodes(
 	dedup_key: &str,
 ) -> Result<()> {
 	let threads = std::iter::once(thread).chain(plan::subnode_threads(&mut *tx, thread).await?);
-	let mut threads = threads.collect::<Vec<_>>();
-	threads.sort_unstable();
-	threads.dedup();
+	let threads = threads.collect::<Vec<_>>();
+	let threads = crate::database::lock_order::SortedIds::new(threads);
 	// Card heads come before Thread rows on every path (ADR 0222), so take
-	// them first, in id order, before the Thread rows below. A stop waits
+	// them first, the Card's own head leading, before the Thread rows below. A stop waits
 	// its turn for each Card: the Card Writer takes no Conductor Run row
 	// (only inbox heads), so holding the Conductor's Run here cannot close
 	// a cycle, and the stop's effects no longer need every member at once.
-	for thread in &threads {
-		crate::apps::execution::models::CardHead::lock(&mut *tx, *thread).await?;
-	}
+	crate::apps::execution::models::CardHead::lock_all_ordered(&mut *tx, threads.iter().copied())
+		.await?;
 	// Do not close one queue and then wait for a sibling's Card while
 	// holding the Conductor's Run or a pending Journal change.
-	native::query_scalar::<Uuid>(
-		&Query::select()
+	crate::database::lock_order::scalar_all::<Uuid>(
+		&mut *tx,
+		crate::database::lock_order::LockResource::Threads,
+		threads
+			.iter()
+			.copied()
+			.map(crate::database::lock_order::LockKey::Uuid)
+			.collect(),
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		Query::select()
 			.column("id")
 			.from("threads")
 			.and_where(Expr::col("id").is_in(threads.iter().copied().map(Expr::value)))
 			.order_by("id", reinhardt::query::Order::Asc)
-			.lock(reinhardt::query::LockType::NoKeyUpdate)
-			.lock_behavior(reinhardt::query::LockBehavior::Nowait)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.scalar_all(&mut *tx)
 	.await?;
-	for thread in threads {
+	for thread in threads.iter().copied() {
 		if let Some(mut subnode) = super::journal::read(tx, thread).await?
 			&& (subnode.state.stopped.is_none() || !subnode.state.deferred_stops.is_empty())
 		{
-			// A parent cancellation can arrive after its own Run was locked.
-			// Do not wait for a simultaneous Participant completion.
-			settlement::lock_card_thread(tx, thread)
-				.await?
-				.ok_or_else(|| Error::NotFound("Card".into()))?;
+			// Card head and Thread row are already locked NO KEY UPDATE above.
+			let live: Option<String> = native::query_scalar(
+				&Query::select()
+					.column(Alias::new("tenant"))
+					.from("threads")
+					.and_where(Expr::col("id").eq(Expr::value(thread)))
+					.and_where(Expr::col("deleted_at").is_null())
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut *tx)
+			.await?;
+			live.ok_or_else(|| Error::NotFound("Card".into()))?;
 			subnode
 				.change_in(
 					store,

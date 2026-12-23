@@ -128,27 +128,78 @@ pub(super) async fn lock_open_root_until(
 	root_available(access, root, false, true, Some(deadline)).await
 }
 
+/// Take the heads of the Card and of its team `root`, and the team's Thread,
+/// before the worker's own Thread authority. Nothing is decided here: the pass
+/// asks again, under them, whether the Card is open. The Card's own head leads
+/// because a pass that binds a Run reads its Conductor Requests (ADR 0240 §6).
+pub(crate) async fn prelock_root(
+	access: &mut Access,
+	root: Uuid,
+	deadline: Option<tokio::time::Instant>,
+) -> Result<()> {
+	use crate::database::authority_change::{current_setting, set_local};
+	let card = super::requests::card_of_team(&mut **access.tx, root).await?;
+	if deadline.is_none() {
+		crate::apps::execution::models::CardHead::lock_ordered(&mut **access.tx, card).await?;
+		root_available(access, root, true, true, None).await?;
+		return Ok(());
+	}
+	// The deadline limits only the wait for the Card.
+	let previous = current_setting(&mut **access.tx, "lock_timeout").await?;
+	limit_root_lock(access, deadline).await?;
+	crate::apps::execution::models::CardHead::lock_ordered(&mut **access.tx, card).await?;
+	root_available(access, root, true, true, deadline).await?;
+	set_local(&mut **access.tx, "lock_timeout", previous).await
+}
+
+/// Take the head of a Card, then those of its open Subnodes, and then their
+/// Thread rows (ADR 0256). The plan stops and restarts Subnodes after it
+/// locked the Conductor's Task, and Thread rows come before Tasks. A Subnode
+/// found later is refused rather than waited for when the plan reaches it.
+pub(super) async fn prelock_plan(access: &mut Access, card: Uuid) -> Result<()> {
+	let mut cards: Vec<Uuid> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("card_thread_id").eq(Expr::value(card)))
+			.and_where(Expr::col("closed_at").is_null())
+			.and_where(Expr::col("deleted_at").is_null())
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(&mut **access.tx)
+	.await?;
+	cards.push(card);
+	let cards = crate::database::lock_order::SortedIds::new(cards);
+	crate::apps::execution::models::CardHead::lock_all_ordered(
+		&mut **access.tx,
+		cards.iter().copied(),
+	)
+	.await?;
+	access
+		.tx
+		.lock_scope()
+		.lock::<crate::database::lock_order::Threads, crate::database::lock_order::NoKeyUpdate>(
+			cards,
+		)
+		.await?;
+	Ok(())
+}
+
 /// Wait for the next Card lock at most until `deadline`, also inside a sweep.
-pub(super) async fn limit_root_lock(
+async fn limit_root_lock(
 	access: &mut Access,
 	deadline: Option<tokio::time::Instant>,
 ) -> Result<()> {
 	if let Some(deadline) = deadline {
-		let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-		if left.as_millis() == 0 {
-			return Err(Error::SweepBusy("judge settlement deadline"));
-		}
-		crate::database::authority_change::limit_locks(
-			&mut **access.tx,
-			// Keep time for rollback and durable revocation. Use the sweep
-			// minimum when setup already consumed the waiting allowance.
-			left.saturating_sub(std::time::Duration::from_millis(40))
-				.clamp(
-					std::time::Duration::from_millis(1),
-					std::time::Duration::from_millis(150),
-				),
-		)
-		.await?;
+		let settlement_deadline =
+			crate::database::leased_settlement::SettlementDeadline::from_instant(
+				deadline,
+				crate::database::leased_settlement::DEFAULT_POLICY.lock_reserve,
+				crate::database::leased_settlement::DEFAULT_POLICY.max_lock_timeout,
+			);
+		settlement_deadline
+			.apply_remaining_lock_timeout("judge settlement deadline", &mut **access.tx)
+			.await?;
 	}
 	Ok(())
 }
@@ -174,13 +225,31 @@ async fn root_available(
 		// Card writers wait their turn on the Card's head (ADR 0222), then on
 		// the Thread row that Task triggers still lock until #1847's PR 4.
 		limit_root_lock(access, deadline).await?;
-		if !crate::apps::execution::models::CardHead::lock(&mut **access.tx, root).await? {
+		if !crate::apps::execution::models::CardHead::lock_ordered(&mut **access.tx, root).await? {
 			return Ok(false);
 		}
 		limit_root_lock(access, deadline).await?;
 		// The Card head above already serializes this Card's writers.
-		// lock-wait: the Thread row is held only by short Task writes.
-		query.lock(reinhardt::query::LockType::NoKeyUpdate);
+		// lock-wait: the Thread row is held only by short Task writes. A Card
+		// this transaction reaches after its Tasks is refused, not waited for.
+		let keys = vec![crate::database::lock_order::LockKey::Uuid(root)];
+		let behavior = crate::database::lock_order::late_in(
+			&mut **access.tx,
+			crate::database::lock_order::LockResource::Threads,
+			&keys,
+		)
+		.await?;
+		return Ok(crate::database::lock_order::query_optional(
+			&mut **access.tx,
+			crate::database::lock_order::LockResource::Threads,
+			keys,
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			behavior,
+			query,
+			None,
+		)
+		.await?
+		.is_some());
 	}
 	Ok(native::query(&query.to_string(PostgresQueryBuilder))
 		.fetch_optional(&mut **access.tx)
@@ -1129,16 +1198,20 @@ async fn conduct_inner(
 		// A link the new document drops becomes read-only from now on:
 		// `conducted::read_only` refuses every write to a closed nested Thread,
 		// and its Card's archive and deletion carry it. Keep the first drop time.
-		native::query(
-			&Query::update()
-				.table(Alias::new("threads"))
-				.value(Alias::new("closed_at"), chrono::Utc::now())
-				.and_where(Expr::col("id").eq(Expr::value(id)))
-				.and_where(Expr::col("closed_at").is_null())
-				.and_where(Expr::col("deleted_at").is_null())
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::execute_update_for_mode(
+			&mut **management.access.tx,
+			crate::database::lock_order::LockResource::Threads,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new("closed_at"), chrono::Utc::now())
+					.and_where(Expr::col("id").eq(Expr::value(id)))
+					.and_where(Expr::col("closed_at").is_null())
+					.and_where(Expr::col("deleted_at").is_null());
+			},
 		)
-		.execute(&mut **management.access.tx)
 		.await?;
 	}
 	runtime.links = links;
@@ -1372,17 +1445,23 @@ async fn park(
 		.await?
 		.last()
 		.map_or(run.observed_input_seq, |i| i.seq);
-	native::query(
-		&Query::update()
-			.table(Alias::new("task_executions"))
-			.value(Alias::new("phase"), "WAITING")
-			.value(Alias::new("observed_input_seq"), observed)
-			.value(Alias::new("pending"), run.stored_pending()?)
-			.value(Alias::new("context"), serde_json::to_value(&run.context)?)
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.to_string(PostgresQueryBuilder),
+	let pending = run.stored_pending()?;
+	let context = serde_json::to_value(&run.context)?;
+	crate::database::lock_order::execute_update_for_mode(
+		&mut **access.tx,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(id)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(Alias::new("phase"), "WAITING")
+				.value(Alias::new("observed_input_seq"), observed)
+				.value(Alias::new("pending"), pending)
+				.value(Alias::new("context"), context)
+				.and_where(Expr::col("id").eq(Expr::value(id)));
+		},
 	)
-	.execute(&mut **access.tx)
 	.await?;
 	f.store
 		.run_event(
@@ -2108,16 +2187,27 @@ pub(super) async fn wake(
 }
 
 fn append_exchange_summary(content: &mut String, files: &[ChannelAttachment], key: &str) {
+	content.push_str(&exchange_summary(files, |file| {
+		ChannelAttachment::exchanged_id(file.id, key)
+	}));
+}
+
+/// The host's list of the files of an exchange, which ends the text of its message.
+pub(super) fn exchange_summary(
+	files: &[ChannelAttachment],
+	id: impl Fn(&ChannelAttachment) -> Uuid,
+) -> String {
 	use std::fmt::Write as _;
-	content.push_str("\n\nThread Attachments:");
+	let mut content = String::from("\n\nThread Attachments:");
 	for file in files {
-		let attachment = ChannelAttachment::exchanged_id(file.id, key);
+		let attachment = id(file);
 		let _ = write!(
 			content,
 			"\n- {:?} · attachment {attachment} · SHA-256 {} ({} bytes)",
 			file.filename, file.sha256, file.size_bytes
 		);
 	}
+	content
 }
 
 #[expect(
@@ -4512,7 +4602,15 @@ async fn admit_notice(
 	message: &aidash_domain::Message,
 	key: &str,
 ) -> Result<()> {
-	let receiver = RunInput::inbox_receiver(&mut **access.tx, run).await?;
+	let receiver = RunInput::read_run(&mut **access.tx, run).await?;
+	// Lock AuthorizationThreads (1570) before publishing (AdvisoryRunInput 2035)
+	// and before `RunInput::team_message` locks RunInboxHeads (3500) (ADR 0256).
+	crate::apps::identity::models::AuthorizationRunRead::lock_source_in(
+		&mut **access.tx,
+		run,
+		message.thread_id,
+	)
+	.await?;
 	let limit = match f.run_message_limit(&receiver).await {
 		// Applying a saved team and handing it work can admit the receiver
 		// in this transaction, before other connections can read its Run.
@@ -4522,15 +4620,6 @@ async fn admit_notice(
 		}
 		result => result?,
 	};
-	RunInput::team_message(
-		&mut **access.tx,
-		f.config.deployment.as_str(),
-		run,
-		message,
-		key,
-		limit,
-	)
-	.await?;
 	crate::apps::identity::services::run_inputs::publish(
 		&mut **access.tx,
 		message.thread_id,
@@ -4543,6 +4632,15 @@ async fn admit_notice(
 			audience: aidash_domain::provenance::Audience::Run(run),
 			subnode_handoff: false,
 		},
+	)
+	.await?;
+	RunInput::team_message(
+		&mut **access.tx,
+		f.config.deployment.as_str(),
+		run,
+		message,
+		key,
+		limit,
 	)
 	.await?;
 	crate::apps::identity::models::AuthorizationRunRead::record_sources(

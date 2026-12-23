@@ -5,11 +5,17 @@ use crate::apps::knowledge::{
 };
 use crate::authorization::{
 	access::Access,
-	identity::{Actor, SubjectIdentity},
+	identity::{Actor, HttpSession, SubjectIdentity},
 };
 use crate::{Error, Result, store::Store};
-use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
+use aidash_application::{
+	OutsideTx,
+	outside_tx::Within,
+	tenancy::{DeploymentScopeReason, TenancyScope},
+};
+use futures_util::future::BoxFuture;
 use serde_json::Value;
+use std::marker::PhantomData;
 
 use uuid::Uuid;
 
@@ -25,94 +31,276 @@ pub(crate) enum Lease<'a> {
 	BorrowedProofWithoutSubject(&'a mut crate::database::native::Transaction),
 	Scoped(Box<Access>),
 	Inherited(&'a mut Access),
-	/// The work committed and left the database for a provider call
-	/// (ADR 0224). Its owner replaces it before the next statement.
-	Released,
-	/// A transaction without a Subject committed for a provider call (ADR
-	/// 0224). [`Lease::rejoin`] opens the next one in the same Tenancy Scope.
-	Away {
-		pool: crate::database::native::Pool,
-		scope: Box<TenancyScope>,
-		proof: bool,
-	},
 }
 impl Lease<'_> {
-	/// Begin as `actor`. A Subject works in its own Tenant; a Deployment
+	/// Run `work` as `actor`. A Subject works in its own Tenant; a Deployment
 	/// Administrator has no knowledge authority.
-	pub(crate) async fn begin(store: &Store, actor: &Actor, _thread: Uuid) -> Result<Self> {
+	pub(crate) async fn scoped<T>(
+		outside: &mut OutsideTx,
+		store: &Store,
+		actor: &Actor,
+		_thread: Uuid,
+		work: impl for<'l, 'a> AsyncFnOnce(&'l mut Lease<'a>) -> Result<T>,
+	) -> Result<T> {
 		match actor {
 			// Knowledge is Tenant content: a Deployment Administrator has none (#484).
 			Actor::DeploymentAdministrator => Err(Error::Forbidden),
-			Actor::Subject(identity) => Ok(Self::Scoped(Box::new(
-				Access::begin(store, identity).await?,
-			))),
+			Actor::Subject(identity) => {
+				Access::scoped(outside, store, identity, async |access| {
+					let mut lease = Lease::Inherited(access);
+					work(&mut lease).await
+				})
+				.await
+			}
 		}
 	}
-	/// Begin work in `scope` without a Subject's authority, such as a worker's
+	/// [`Self::scoped`] with a boxed `Send` future for higher-ranked trait callers.
+	pub(crate) fn scoped_boxed<'o, T: Send + 'o>(
+		outside: &'o mut OutsideTx,
+		store: &'o Store,
+		actor: &'o Actor,
+		_thread: Uuid,
+		work: impl for<'l, 'a> FnOnce(&'l mut Lease<'a>, Within<'a, 'o>) -> BoxFuture<'l, Result<T>>
+		+ Send
+		+ 'o,
+	) -> BoxFuture<'o, Result<T>> {
+		Box::pin(async move {
+			match actor {
+				Actor::DeploymentAdministrator => Err(Error::Forbidden),
+				Actor::Subject(identity) => {
+					Access::scoped_boxed_mode(
+						outside,
+						store,
+						identity,
+						false,
+						move |access, _within| {
+							Box::pin(async move {
+								let mut lease = Lease::Inherited(access);
+								work(&mut lease, PhantomData).await
+							})
+						},
+					)
+					.await
+				}
+			}
+		})
+	}
+	/// Run work in `scope` without a Subject's authority, such as a worker's
 	/// work for its Run.
-	pub(crate) async fn within(store: &Store, scope: &TenancyScope) -> Result<Self> {
-		Ok(Self::WithoutSubject(store.pool.begin(scope).await?))
+	pub(crate) async fn scoped_within<T>(
+		outside: &mut OutsideTx,
+		store: &Store,
+		scope: &TenancyScope,
+		work: impl for<'l, 'a> AsyncFnOnce(&'l mut Lease<'a>) -> Result<T>,
+	) -> Result<T> {
+		store
+			.pool
+			.scoped_with(outside, scope, async |tx| {
+				let mut lease = Lease::BorrowedWithoutSubject(tx);
+				work(&mut lease).await
+			})
+			.await
 	}
-	/// Begin system work that reaches every Tenant's knowledge for `reason`.
-	pub(crate) async fn deployment(store: &Store, reason: DeploymentScopeReason) -> Result<Self> {
-		Self::within(store, &TenancyScope::Deployment(reason)).await
+	/// [`Self::scoped_within`] with a boxed `Send` future.
+	pub(crate) fn scoped_boxed_within<'o, T: Send + 'o>(
+		outside: &'o mut OutsideTx,
+		store: &'o Store,
+		scope: &TenancyScope,
+		work: impl for<'l, 'a> FnOnce(&'l mut Lease<'a>, Within<'a, 'o>) -> BoxFuture<'l, Result<T>>
+		+ Send
+		+ 'o,
+	) -> BoxFuture<'o, Result<T>> {
+		store.pool.scoped_boxed(outside, scope, move |tx, _within| {
+			Box::pin(async move {
+				let mut lease = Lease::BorrowedWithoutSubject(tx);
+				work(&mut lease, PhantomData).await
+			})
+		})
 	}
-	/// Restore the authority saved with work on `thread`.
-	pub(crate) async fn restore(store: &Store, authority: Value, thread: Uuid) -> Result<Self> {
-		Self::restore_with_mode(store, authority, thread, false).await
+	/// Run system work that reaches every Tenant's knowledge for `reason`.
+	pub(crate) async fn scoped_deployment<T>(
+		outside: &mut OutsideTx,
+		store: &Store,
+		reason: DeploymentScopeReason,
+		work: impl for<'l, 'a> AsyncFnOnce(&'l mut Lease<'a>) -> Result<T>,
+	) -> Result<T> {
+		Self::scoped_within(outside, store, &TenancyScope::Deployment(reason), work).await
 	}
-	pub(crate) async fn restore_proof(
+	/// [`Self::scoped_deployment`] with a boxed `Send` future.
+	pub(crate) fn scoped_boxed_deployment<'o, T: Send + 'o>(
+		outside: &'o mut OutsideTx,
+		store: &'o Store,
+		reason: DeploymentScopeReason,
+		work: impl for<'l, 'a> FnOnce(&'l mut Lease<'a>, Within<'a, 'o>) -> BoxFuture<'l, Result<T>>
+		+ Send
+		+ 'o,
+	) -> BoxFuture<'o, Result<T>> {
+		Self::scoped_boxed_within(outside, store, &TenancyScope::Deployment(reason), work)
+	}
+	/// Run `work` under the authority saved with work on `thread`.
+	pub(crate) async fn scoped_restore<T>(
+		outside: &mut OutsideTx,
 		store: &Store,
 		authority: Value,
 		thread: Uuid,
-	) -> Result<Self> {
-		Self::restore_with_mode(store, authority, thread, true).await
+		work: impl for<'l, 'a> AsyncFnOnce(&'l mut Lease<'a>) -> Result<T>,
+	) -> Result<T> {
+		Self::scoped_resume(outside, store, authority, None, thread, false, work).await
 	}
-	async fn restore_with_mode(
+	pub(crate) async fn scoped_restore_proof<T>(
+		outside: &mut OutsideTx,
 		store: &Store,
 		authority: Value,
+		thread: Uuid,
+		work: impl for<'l, 'a> AsyncFnOnce(&'l mut Lease<'a>) -> Result<T>,
+	) -> Result<T> {
+		Self::scoped_resume(outside, store, authority, None, thread, true, work).await
+	}
+	/// Run `work` under `authority` as the caller that signed in with `session`.
+	/// A sign-in that ended since then refuses to open. Durable work has no
+	/// session: it outlives the sign-in that started it.
+	pub(crate) async fn scoped_resume<T>(
+		outside: &mut OutsideTx,
+		store: &Store,
+		authority: Value,
+		session: Option<HttpSession>,
 		thread: Uuid,
 		proof: bool,
-	) -> Result<Self> {
+		work: impl for<'l, 'a> AsyncFnOnce(&'l mut Lease<'a>) -> Result<T>,
+	) -> Result<T> {
 		let authority: SavedAuthority = serde_json::from_value(authority)?;
 		match authority.credential {
 			None if authority.subject == WITHOUT_SUBJECT
 				&& authority.tenant.is_empty()
 				&& authority.subjects.is_empty() =>
 			{
-				let tx = store
+				let scope = store.thread_tenancy(thread).await?;
+				store
 					.pool
-					.begin(&store.thread_tenancy(thread).await?)
-					.await?;
-				Ok(if proof {
-					Self::ProofWithoutSubject(tx)
-				} else {
-					Self::WithoutSubject(tx)
-				})
+					.scoped_with(outside, &scope, async |tx| {
+						let mut lease = if proof {
+							Lease::BorrowedProofWithoutSubject(tx)
+						} else {
+							Lease::BorrowedWithoutSubject(tx)
+						};
+						work(&mut lease).await
+					})
+					.await
 			}
 			Some(credential_id) => {
 				let identity = SubjectIdentity {
-					http_session: None,
+					http_session: session,
 					credential_id,
 					tenant: authority.tenant,
 					subject: authority.subject,
 				};
-				let mut access = if proof {
-					Access::begin_proof(store, &identity).await?
+				let subjects = authority.subjects;
+				if proof {
+					Access::scoped_proof(outside, store, &identity, async |access| {
+						if subjects.is_empty() || !subjects.contains(&access.identity.subject) {
+							return Err(Error::Forbidden);
+						}
+						access.subjects = subjects;
+						access.worker();
+						let mut lease = Lease::Inherited(access);
+						work(&mut lease).await
+					})
+					.await
 				} else {
-					Access::begin(store, &identity).await?
-				};
-				if authority.subjects.is_empty()
-					|| !authority.subjects.contains(&access.identity.subject)
-				{
-					return Err(Error::Forbidden);
+					Access::scoped(outside, store, &identity, async |access| {
+						if subjects.is_empty() || !subjects.contains(&access.identity.subject) {
+							return Err(Error::Forbidden);
+						}
+						access.subjects = subjects;
+						access.worker();
+						let mut lease = Lease::Inherited(access);
+						work(&mut lease).await
+					})
+					.await
 				}
-				access.subjects = authority.subjects;
-				access.worker();
-				Ok(Self::Scoped(Box::new(access)))
 			}
 			_ => Err(Error::Forbidden),
 		}
+	}
+	/// Boxed `Send` counterpart of [`Self::scoped_restore`].
+	pub(crate) fn scoped_restore_boxed<'o, T: Send + 'o>(
+		outside: &'o mut OutsideTx,
+		store: &'o Store,
+		authority: Value,
+		thread: Uuid,
+		proof: bool,
+		work: impl for<'l, 'a> FnOnce(&'l mut Lease<'a>, Within<'a, 'o>) -> BoxFuture<'l, Result<T>>
+		+ Send
+		+ 'o,
+	) -> BoxFuture<'o, Result<T>> {
+		Self::scoped_resume_boxed(outside, store, authority, None, thread, proof, work)
+	}
+	/// Boxed `Send` counterpart of [`Self::scoped_resume`].
+	pub(crate) fn scoped_resume_boxed<'o, T: Send + 'o>(
+		outside: &'o mut OutsideTx,
+		store: &'o Store,
+		authority: Value,
+		session: Option<HttpSession>,
+		thread: Uuid,
+		proof: bool,
+		work: impl for<'l, 'a> FnOnce(&'l mut Lease<'a>, Within<'a, 'o>) -> BoxFuture<'l, Result<T>>
+		+ Send
+		+ 'o,
+	) -> BoxFuture<'o, Result<T>> {
+		Box::pin(async move {
+			let authority: SavedAuthority = serde_json::from_value(authority)?;
+			match authority.credential {
+				None if authority.subject == WITHOUT_SUBJECT
+					&& authority.tenant.is_empty()
+					&& authority.subjects.is_empty() =>
+				{
+					let scope = store.thread_tenancy(thread).await?;
+					store
+						.pool
+						.scoped_boxed(outside, &scope, move |tx, _within| {
+							Box::pin(async move {
+								let mut lease = if proof {
+									Lease::BorrowedProofWithoutSubject(tx)
+								} else {
+									Lease::BorrowedWithoutSubject(tx)
+								};
+								work(&mut lease, PhantomData).await
+							})
+						})
+						.await
+				}
+				Some(credential_id) => {
+					let identity = SubjectIdentity {
+						http_session: session,
+						credential_id,
+						tenant: authority.tenant,
+						subject: authority.subject,
+					};
+					let subjects = authority.subjects;
+					Access::scoped_boxed_mode(
+						outside,
+						store,
+						&identity,
+						proof,
+						move |access, _within| {
+							Box::pin(async move {
+								if subjects.is_empty()
+									|| !subjects.contains(&access.identity.subject)
+								{
+									return Err(Error::Forbidden);
+								}
+								access.subjects = subjects;
+								access.worker();
+								let mut lease = Lease::Inherited(access);
+								work(&mut lease, PhantomData).await
+							})
+						},
+					)
+					.await
+				}
+				_ => Err(Error::Forbidden),
+			}
+		})
 	}
 	pub(crate) fn tx(&mut self) -> &mut crate::database::native::Transaction {
 		match self {
@@ -120,80 +308,6 @@ impl Lease<'_> {
 			Self::BorrowedWithoutSubject(tx) | Self::BorrowedProofWithoutSubject(tx) => tx,
 			Self::Scoped(a) => &mut a.tx,
 			Self::Inherited(a) => &mut a.tx,
-			Self::Released | Self::Away { .. } => {
-				panic!(
-					"a lease that left the database for a provider call was used before reopening"
-				)
-			}
-		}
-	}
-	/// Commit and hold no transaction during a provider call (ADR 0224). An
-	/// authority keeps its state, suspended, so [`Self::rejoin`] checks it
-	/// again in place: what it read and left out stays with it. A borrowed
-	/// transaction belongs to its lender and cannot leave.
-	pub(crate) async fn leave(&mut self) -> Result<()> {
-		match self {
-			Self::Scoped(access) => access.suspend().await,
-			Self::Inherited(access) => access.suspend().await,
-			Self::WithoutSubject(_) | Self::ProofWithoutSubject(_) => {
-				let proof = self.proof();
-				let (Self::WithoutSubject(tx) | Self::ProofWithoutSubject(tx)) =
-					std::mem::replace(self, Self::Released)
-				else {
-					unreachable!("matched a transaction without a Subject");
-				};
-				let pool = tx.pool().clone();
-				let scope = Box::new(tx.scope().cloned().ok_or_else(|| {
-					Error::Conflict("a transaction without a Tenancy Scope cannot leave".into())
-				})?);
-				tx.commit().await?;
-				*self = Self::Away { pool, scope, proof };
-				Ok(())
-			}
-			Self::BorrowedWithoutSubject(_) | Self::BorrowedProofWithoutSubject(_) => Err(
-				Error::Conflict("a borrowed transaction cannot leave the database".into()),
-			),
-			Self::Released | Self::Away { .. } => Ok(()),
-		}
-	}
-	/// Whether the lease holds no transaction: it left for a provider call
-	/// and did not come back, or its owner released it.
-	pub(crate) fn is_away(&self) -> bool {
-		match self {
-			Self::Released | Self::Away { .. } => true,
-			Self::Scoped(access) => !access.tx.is_active(),
-			Self::Inherited(access) => !access.tx.is_active(),
-			Self::WithoutSubject(_)
-			| Self::ProofWithoutSubject(_)
-			| Self::BorrowedWithoutSubject(_)
-			| Self::BorrowedProofWithoutSubject(_) => false,
-		}
-	}
-	/// Come back after [`Self::leave`] in a new transaction. A Run's worker
-	/// authority is refreshed as a tool's return refreshes it; a Subject's
-	/// binding and policy snapshot are checked again; a transaction without
-	/// a Subject reopens in its Tenancy Scope. The caller then rechecks the
-	/// rows it read before, which nothing held in between.
-	pub(crate) async fn rejoin(&mut self, store: &Store) -> Result<()> {
-		match self {
-			Self::Scoped(access) => access.rejoin(store).await,
-			Self::Inherited(access) => access.rejoin(store).await,
-			Self::Away { pool, scope, proof } => {
-				let tx = pool.begin(scope).await?;
-				*self = if *proof {
-					Self::ProofWithoutSubject(tx)
-				} else {
-					Self::WithoutSubject(tx)
-				};
-				Ok(())
-			}
-			Self::Released => Err(Error::Conflict(
-				"a lease its owner released cannot come back".into(),
-			)),
-			Self::WithoutSubject(_)
-			| Self::ProofWithoutSubject(_)
-			| Self::BorrowedWithoutSubject(_)
-			| Self::BorrowedProofWithoutSubject(_) => Ok(()),
 		}
 	}
 	pub(crate) fn access(&mut self) -> Option<&mut Access> {
@@ -201,12 +315,16 @@ impl Lease<'_> {
 			Self::WithoutSubject(_)
 			| Self::BorrowedWithoutSubject(_)
 			| Self::ProofWithoutSubject(_)
-			| Self::BorrowedProofWithoutSubject(_)
-			| Self::Released
-			| Self::Away { .. } => None,
+			| Self::BorrowedProofWithoutSubject(_) => None,
 			Self::Scoped(a) => Some(a),
 			Self::Inherited(a) => Some(a),
 		}
+	}
+
+	/// The Access of a person's or a peer's request. Work of the server itself has none, and
+	/// what needs one is refused to it.
+	pub(crate) fn require_access(&mut self) -> Result<&mut Access> {
+		self.access().ok_or(Error::Forbidden)
 	}
 	/// This lease serves a list or a search, which leaves a silent Node alone for
 	/// a while (#770).
@@ -255,8 +373,7 @@ impl Lease<'_> {
 	pub(crate) fn proof(&self) -> bool {
 		match self {
 			Self::ProofWithoutSubject(_) | Self::BorrowedProofWithoutSubject(_) => true,
-			Self::Away { proof, .. } => *proof,
-			Self::WithoutSubject(_) | Self::BorrowedWithoutSubject(_) | Self::Released => false,
+			Self::WithoutSubject(_) | Self::BorrowedWithoutSubject(_) => false,
 			Self::Scoped(access) => !access.audit,
 			Self::Inherited(access) => !access.audit,
 		}
@@ -267,11 +384,6 @@ impl Lease<'_> {
 		}
 	}
 	pub(crate) fn saved(&mut self) -> Result<Value> {
-		if matches!(self, Self::Released | Self::Away { .. }) {
-			return Err(Error::Conflict(
-				"a lease that left the database has no authority to save".into(),
-			));
-		}
 		let saved = match self.access() {
 			None => SavedAuthority {
 				credential: None,
@@ -301,10 +413,7 @@ impl Lease<'_> {
 			Self::Scoped(a) => a.finish(result).await,
 			Self::Inherited(_)
 			| Self::BorrowedWithoutSubject(_)
-			| Self::BorrowedProofWithoutSubject(_)
-			| Self::Released => result,
-			// Nothing open to commit; the work ended away from the database.
-			Self::Away { .. } => result,
+			| Self::BorrowedProofWithoutSubject(_) => result,
 		}
 	}
 	pub(crate) async fn thread(&mut self, thread: Uuid, action: &str) -> Result<()> {
@@ -321,6 +430,15 @@ impl Lease<'_> {
 			}
 		}
 		if let Some(a) = self.access() {
+			if crate::apps::identity::services::access::subnode_thread_write(action)
+				&& a.read_run.is_none()
+			{
+				crate::apps::workspaces::models::Thread::lock_for_authorization(
+					&mut **a.tx,
+					thread,
+				)
+				.await?;
+			}
 			let resource = a.thread(thread).await?;
 			a.require(&resource, "thread.read").await?;
 			a.require(&resource, action).await?;

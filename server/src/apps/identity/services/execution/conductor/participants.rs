@@ -247,7 +247,7 @@ impl super::WorkerAuthority {
 			return Err(Error::Forbidden);
 		}
 		let lease = self.access.read().await;
-		let mut access = Access::under_lease(&lease).await?;
+		let mut access = Access::under_lease(lease.active_ref()?).await?;
 		let result = ask(&mut access, run, participant, kind, prompt, key).await;
 		access.finish(result).await
 	}
@@ -267,7 +267,7 @@ async fn ask(
 		services::human_interaction,
 	};
 	use reinhardt::query::{
-		Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 	};
 
 	let bound = remote_tools::bounding_run(access.tx.as_mut(), run.id).await?;
@@ -291,16 +291,19 @@ async fn ask(
 		)
 	})?;
 	if bound != run.id {
-		let active: Option<Uuid> = crate::database::native::query_scalar(
-			&Query::select()
+		let active: Option<Uuid> = crate::database::lock_order::scalar_optional(
+			&mut **access.tx,
+			crate::database::lock_order::LockResource::Subnodes,
+			vec![crate::database::lock_order::LockKey::All],
+			crate::database::lock_order::LockMode::Share,
+			None,
+			Query::select()
 				.column(Alias::new("id"))
 				.from(Alias::new("subnodes"))
 				.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
 				.and_where(Expr::col("state").eq("active"))
-				.lock(LockType::Share)
-				.to_string(PostgresQueryBuilder),
+				.to_owned(),
 		)
-		.scalar_optional(&mut **access.tx)
 		.await?;
 		let caller = format!("{}@{}", run.agent_id, run.agent_version);
 		let doc = super::work_queues::pinned_document_for_task(&saved, run.task_id);

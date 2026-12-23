@@ -16,6 +16,68 @@ fn scratch_read(path: &str, offset: Option<u64>, max_bytes: Option<usize>) -> Sc
 	}
 }
 
+async fn snapshot_file(context: &PodContext, path: &str) -> Result<ManifestFile> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::snapshot_file(outside, context, path).await,
+	))
+	.await
+}
+async fn read(context: &PodContext, input: ScratchRead, read_bytes: usize) -> Result<Value> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::read(outside, context, input, read_bytes).await,
+	))
+	.await
+}
+async fn search(
+	context: &PodContext,
+	input: ScratchSearch,
+	limits: crate::ports::capabilities::files::Limits,
+) -> Result<Value> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::search(outside, context, input, limits).await,
+	))
+	.await
+}
+async fn write(
+	context: &PodContext,
+	run_id: &str,
+	path: &str,
+	bytes: &[u8],
+	mode: Option<u32>,
+) -> Result<u64> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::write(outside, context, run_id, path, bytes, mode).await,
+	))
+	.await
+}
+async fn patch(
+	context: &PodContext,
+	run_id: &str,
+	patch: String,
+	dispatch: PatchDispatch,
+) -> Result<Value> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::patch(outside, context, run_id, patch, dispatch).await,
+	))
+	.await
+}
+
+async fn manifest_page(
+	context: &PodContext,
+	request: &FileManifestRequest,
+) -> Result<FileManifestResult> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::manifest_page(outside, context, request).await,
+	))
+	.await
+}
+
 #[tokio::test]
 async fn a_snapshot_rejects_empty_and_nonempty_directories_as_invalid() {
 	let runtime = Arc::new(Runtime {

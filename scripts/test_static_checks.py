@@ -1911,6 +1911,139 @@ class WorkQueueAudiencesTests(unittest.TestCase):
         self.assertIn("teams.rs:1:", errors[0])
 
 
+class LockOrderTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.file = self.root / "server/src/repository.rs"
+        self.file.parent.mkdir(parents=True)
+
+    def test_every_lock_family_requires_registration(self):
+        for expression in [
+            "query.lock(LockType::Share)",
+            "query.select_for_update()",
+            '"SELECT id FROM t FOR UPDATE"',
+            '"SELECT id FROM t for no key\\n update"',
+            '"SELECT id FROM t FOR SHARE"',
+            '"SELECT id FROM t FOR KEY SHARE NOWAIT"',
+            '"public.aidash_lock_bank($1)"',
+            '"pg_advisory_xact_lock_shared"',
+            '"pg_try_advisory_xact_lock"',
+            '"UPDATE public.memory_banks SET revision = 1"',
+            '"DELETE FROM subnodes"',
+            '"INSERT INTO card_heads VALUES (...) ON CONFLICT DO UPDATE SET ..."',
+            'Query::update().table(Alias::new("tasks"))',
+            'Query::delete().from_table(Alias::new("threads"))',
+            'Query::update().table(reinhardt::query::Alias::new("tasks"))',
+            'Query::insert().into_table(\n reinhardt::query::Alias::new("threads"),\n)',
+            'Query::insert().into_table(Alias::new("run_inbox_heads"))',
+            'MemoryUnit::objects().filter(predicate).update(values)',
+            'RunRecord::objects().update_fields_with_conn(tx, fields)',
+            'Thread::objects().delete_with_conn(tx, id)',
+            '#[model(table_name = "tasks")] impl Task { fn save() { Self::objects().update_with_conn(tx, row); } }',
+            'CardHead::lock(tx, id)',
+            'RunInbox::lock(tx, id)',
+            'bump_bank(tx, id)',
+        ]:
+            with self.subTest(expression=expression):
+                self.file.write_text(expression.replace("\\n", "\n"))
+                self.assertTrue(static_checks.check_lock_order(self.root))
+
+    def test_strict_mode_ignores_baseline_file_and_checks_allowlist(self):
+        site = 'query.lock(LockType::Update);'
+        self.file.write_text(f'fn old() {{ {site} }}')
+        entry = next(static_checks.lock_sites(self.root))[0]
+        # A legacy baseline file must no longer exempt any site in strict mode.
+        baseline = self.root / 'scripts/lock_order_baseline.txt'
+        baseline.parent.mkdir()
+        baseline.write_text(entry + "\n")
+        self.assertEqual(len(static_checks.check_lock_order(self.root, allowlist={})), 1)
+        # An explicit exact allowlist entry allows only the counted occurrences.
+        self.assertFalse(static_checks.check_lock_order(self.root, allowlist={entry: 1}))
+        self.file.write_text(f'fn old() {{ {site} {site} }} fn new() {{ {site} }}')
+        self.assertEqual(len(static_checks.check_lock_order(self.root, allowlist={entry: 1})), 2)
+        # Removing an allowlisted acquisition flags the stale entry.
+        self.file.write_text("fn old() {}")
+        self.assertIn("stale", static_checks.check_lock_order(self.root, allowlist={entry: 1})[0])
+
+    def test_rust_impl_for_update_or_share_is_not_treated_as_sql_lock(self):
+        self.file.write_text(
+            "impl<'de> Deserialize<'de> for Update {}\n"
+            "impl Display for Share {}\n"
+        )
+        self.assertFalse(static_checks.check_lock_order(self.root, allowlist={}))
+        self.file.write_text('let _ = "SELECT id FROM t FOR UPDATE";\n')
+        self.assertEqual(len(static_checks.check_lock_order(self.root, allowlist={})), 1)
+
+    def test_a_table_named_at_run_time_requires_review(self):
+        for expression in [
+            "Query::delete().from_table(Alias::new(table))",
+            "Query::update().table(reinhardt::query::Alias::new(*table))",
+            "Query::insert().into_table(target.table())",
+            "Query::delete().from_table(TABLE)",
+            "Query::update().table(Alias::new(TABLE))",
+            "Query::insert().into_table(reinhardt::query::Alias::new(super::TABLE))",
+        ]:
+            with self.subTest(expression=expression):
+                self.file.write_text(f"fn purge(table: &str) {{ {expression}; }}")
+                path = self.file.relative_to(self.root).as_posix()
+                self.assertEqual(len(static_checks.runtime_table_errors(self.root, {})), 1)
+                self.assertFalse(static_checks.runtime_table_errors(self.root, {path: 1}))
+        self.file.write_text('fn plain() { Query::delete().from_table(Alias::new("budgets")); }')
+        self.assertFalse(static_checks.runtime_table_errors(self.root, {}))
+        self.assertIn("stale", static_checks.runtime_table_errors(self.root, {"server/src/gone.rs": 1})[0])
+
+    def test_a_constant_of_the_same_file_names_its_table(self):
+        # Arrange, act and assert: only a table outside the core ones needs no review.
+        for table, errors in [("core_blob_uploads", 0), ("tasks", 1)]:
+            with self.subTest(table=table):
+                self.file.write_text(
+                    f'const TABLE: &str = "{table}";\nfn write() {{ Query::update().table(Alias::new(TABLE)); }}'
+                )
+                self.assertEqual(len(static_checks.runtime_table_errors(self.root, {})), errors)
+
+    def test_repository_has_no_baseline_file(self):
+        self.assertFalse((ROOT / "scripts/lock_order_baseline.txt").exists())
+
+    def test_read_only_and_guard_module_are_allowed(self):
+        self.file.write_text('// FOR UPDATE\nQuery::select().from(Alias::new("tasks"));')
+        module = self.file.parent / "database/lock_order.rs"
+        module.parent.mkdir()
+        module.write_text("LockType::Share")
+        self.assertFalse(static_checks.check_lock_order(self.root, allowlist={}))
+
+
+class PurgeSettlementExclusionTests(unittest.TestCase):
+    def test_comments_are_allowed_and_references_are_rejected(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/apps/identity/services/node_purge.rs",
+            "// Intentionally excluded from leased_settlement (ADR 0233 §4).\npub fn run() {}\n",
+        )
+        tree.write(
+            "server/src/apps/identity/services/tenant_purge.rs",
+            "//! Do not migrate onto leased_settlement.\npub fn run() {}\n",
+        )
+        tree.commit()
+        self.assertEqual(static_checks.check_purge_settlement_exclusion(tree.root), [])
+
+        tree.write(
+            "server/src/apps/identity/services/node_purge/rows.rs",
+            "use crate::database::leased_settlement::DEFAULT_POLICY;\n",
+        )
+        tree.write(
+            "server/src/apps/identity/services/tenant_purge.rs",
+            "let _ = leased_settlement::DEFAULT_POLICY;\n",
+        )
+        tree.commit()
+        errors = static_checks.check_purge_settlement_exclusion(tree.root)
+        self.assertEqual(len(errors), 2, errors)
+        self.assertTrue(any("node_purge/rows.rs:1:" in err for err in errors), errors)
+        self.assertTrue(any("tenant_purge.rs:1:" in err for err in errors), errors)
+
+
 class OutsideTxRootsTests(unittest.TestCase):
     def base_tree(self):
         tree = Tree()
@@ -1941,6 +2074,12 @@ class OutsideTxRootsTests(unittest.TestCase):
             "    OutsideTx::with_root(require_closed, work).await\n"
             "}\n",
         )
+        tree.write(
+            "enterprise/crates/aidash-broker/src/lib.rs",
+            "pub(crate) async fn broker_root<T>(work: T) {\n"
+            "    aidash_application::OutsideTx::with_root(no_database, work).await\n"
+            "}\n",
+        )
         tree.write("server/src/database.rs", "pub use provider_io::{dispatch as dispatch_provider, run_root};\n")
         return tree
 
@@ -1958,7 +2097,10 @@ class OutsideTxRootsTests(unittest.TestCase):
             "use crate::database::run_root;\n"
             "async fn check() { run_root(async |_| {}).await; }\n",
         )
-        self.assertEqual(static_checks.check_outside_tx_roots(tree.root), [])
+        self.assertEqual(
+            static_checks.check_outside_tx_roots(tree.root, run_root_sites={}),
+            [],
+        )
 
     def test_second_loan_inside_transaction_closure_is_rejected(self):
         tree = self.base_tree()
@@ -2075,6 +2217,8 @@ class TaskIsolationTests(unittest.TestCase):
             "  let _o = FuturesOrdered::new();\n"
             "  s.buffered(2).for_each_concurrent(2, f);\n"
             "  s.buffer_unordered(2).try_for_each_concurrent(2, f);\n"
+            "  let _ = runs.collect::<futures_util::stream::FuturesUnordered<_>>();\n"
+            "  let _ = runs.collect::<futures_util::stream::FuturesOrdered<_>>();\n"
             "}\n",
         )
         tree.write(
@@ -2098,6 +2242,9 @@ class TaskIsolationTests(unittest.TestCase):
             "  let _ = pool.begin_serializable(&scope).await;\n"
             "  let _ = pool.connection().begin().await;\n"
             "  let _ = Access::begin().await;\n"
+            "  task_group::try_spawn_detached_root(check, &supervisor, work);\n"
+            "  try_spawn_independent(CleanupOwner::None, None, work);\n"
+            "  try_spawn_detached(&supervisor, work);\n"
             "}\n",
         )
         errors = static_checks.check_task_isolation(tree.root, allowlist={})
@@ -2115,6 +2262,8 @@ class TaskIsolationTests(unittest.TestCase):
             "forbidden mux (future::select)",
             "forbidden mux (FuturesUnordered)",
             "forbidden mux (FuturesOrdered)",
+            "bad_mux.rs:16: forbidden mux (FuturesUnordered)",
+            "bad_mux.rs:17: forbidden mux (FuturesOrdered)",
             "forbidden mux (.buffered()",
             "forbidden mux (.for_each_concurrent()",
             "forbidden mux (.buffer_unordered()",
@@ -2125,6 +2274,9 @@ class TaskIsolationTests(unittest.TestCase):
             "forbidden raw-spawn (jobs.spawn()",
             "enterprise/server/src/bad_root_and_tx.rs:3: forbidden outside-tx-root",
             "enterprise/server/src/bad_root_and_tx.rs:4: forbidden independent-root",
+            "enterprise/server/src/bad_root_and_tx.rs:9: forbidden independent-root",
+            "enterprise/server/src/bad_root_and_tx.rs:10: forbidden independent-root",
+            "enterprise/server/src/bad_root_and_tx.rs:11: forbidden independent-root",
             "forbidden tx-owner (pool.begin()",
             "forbidden tx-owner (pool.begin_serializable()",
             "forbidden tx-owner (.connection().begin()",
@@ -2344,6 +2496,7 @@ class TaskIsolationTests(unittest.TestCase):
             "  typed.begin(&scope).await?;\n"
             "  open(&url(&host(&name(&id())))).await?.begin(&scope).await?;\n"
             "  let label = connected::<Postgres>().await?.label();\n"
+            f"  connected::<Postgres> /* {'long ' * 100}*/ ().await?.begin(&scope).await?;\n"
             "}\n"
             "async fn connected<T>() -> Result<Pool> { todo!() }\n"
             "impl Routes {\n"
@@ -2358,9 +2511,9 @@ class TaskIsolationTests(unittest.TestCase):
             "}\n",
         )
         joined = "\n".join(static_checks.check_task_isolation(tree.root, allowlist={}))
-        for line in (5, 6, 7, 9, 11, 13, 14, 15, 17, 19, 20, 21, 22, 23, 25, 26):
+        for line in (5, 6, 7, 9, 11, 13, 14, 15, 17, 19, 20, 21, 22, 23, 25, 26, 28):
             self.assertIn(f"copy.rs:{line}: forbidden tx-owner", joined)
-        self.assertEqual(joined.count("forbidden tx-owner"), 16)
+        self.assertEqual(joined.count("forbidden tx-owner"), 17)
         self.assertNotIn("ports.rs", joined)
 
     def test_rejects_spawns_through_type_aliases_and_type_arguments(self):
@@ -2396,12 +2549,13 @@ class TaskIsolationTests(unittest.TestCase):
             "  >::spawn(&mut own, async {});\n"
             "  Jobs::<[[[u8; 2]; 2]; 2]>::len(&own);\n"
             "  futures.for_each(tokio::spawn::<Boxed<()>>);\n"
+            f"  Jobs::<u8> /* {'long ' * 100}*/ ::spawn(&mut own, async {{ 1u8 }});\n"
             "}\n",
         )
         joined = "\n".join(static_checks.check_task_isolation(tree.root, allowlist={}))
-        for line in (6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 19, 20, 21, 22, 23, 24, 28):
+        for line in (6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 19, 20, 21, 22, 23, 24, 28, 29):
             self.assertIn(f"aliased.rs:{line}: forbidden raw-spawn", joined)
-        self.assertEqual(joined.count("forbidden raw-spawn"), 18)
+        self.assertEqual(joined.count("forbidden raw-spawn"), 19)
 
     def test_rejects_locked_and_borrowed_joinset_field_spawns(self):
         tree = Tree()
@@ -2457,6 +2611,219 @@ class TaskIsolationTests(unittest.TestCase):
         self.assertIn("duplicate entry for server/src/d.rs (f, mux)", joined)
         self.assertIn("server/src/e.rs: missing site", joined)
 
+
+class DriveIndexSingleSendTests(unittest.TestCase):
+    def test_accepts_sole_approved_callers_and_ignores_comments(self):
+        tree = Tree()
+        tree.write(
+            "server/src/database/provider_io.rs",
+            "pub async fn with_drive_personal_index_send() { drive_index::with_single_send(work).await }\n",
+        )
+        tree.write(
+            "server/src/apps/drives/index.rs",
+            "// with_single_send should not count in comments\n"
+            "pub async fn send() { with_drive_personal_index_send(&access, work).await }\n",
+        )
+        self.assertEqual(static_checks.check_drive_index_single_send_sole_callers(tree.root), [])
+
+    def test_rejects_extra_or_foreign_callers(self):
+        tree = Tree()
+        tree.write(
+            "server/src/database/provider_io.rs",
+            "pub async fn a() { with_single_send(w).await }\n"
+            "pub async fn b() { with_single_send(w).await }\n",
+        )
+        tree.write(
+            "server/src/apps/drives/index.rs",
+            "pub async fn send() { with_drive_personal_index_send(&a, w).await }\n",
+        )
+        tree.write(
+            "server/src/apps/other.rs",
+            "pub async fn leak() { with_single_send(w).await; with_drive_personal_index_send(&a, w).await }\n",
+        )
+        errors = static_checks.check_drive_index_single_send_sole_callers(tree.root)
+        joined = "\n".join(errors)
+        self.assertIn("server/src/apps/other.rs: with_single_send is restricted", joined)
+        self.assertIn("server/src/apps/other.rs: with_drive_personal_index_send is restricted", joined)
+        self.assertIn("expected 1 non-test with_single_send call(s), found 2", joined)
+
+
+class OutsideDeadlineTests(unittest.TestCase):
+    def test_rejects_an_outer_timeout_around_the_callers_transaction_token(self):
+        tree = Tree()
+        tree.write(
+            "server/src/apps/knowledge/services/models.rs",
+            "async fn a() { timeout(limit, provider.embed(outside, text)).await; }\n"
+            "async fn b() { tokio::time::timeout(limit, call(&mut child_outside)).await; }\n"
+            "async fn c() { outside.deadline(limit).run(provider.embed(outside, text)).await; }\n"
+            "async fn d() { timeout(limit, run_owner(run_root(async |outside| work(outside).await))).await; }\n"
+            "async fn e() { timeout(limit, client.send()).await; let outside = 1; }\n"
+            "#[cfg(test)]\nmod tests { async fn f() { timeout(limit, work(outside)).await; } }\n",
+        )
+        errors = static_checks.check_outside_deadlines(tree.root)
+        self.assertEqual([error.split(": ")[0] for error in errors], [
+            "server/src/apps/knowledge/services/models.rs:1",
+            "server/src/apps/knowledge/services/models.rs:2",
+        ])
+
+
+class NoAccessSuspendTests(unittest.TestCase):
+    def test_allows_non_access_suspend_comments_and_tests(self):
+        tree = Tree()
+        tree.write(
+            "server/src/apps/identity/services/access.rs",
+            "pub struct AccessTransaction { transaction: Transaction }\n"
+            "// fn suspend(&mut self) is removed\n"
+            "#[cfg(test)]\nmod tests { fn suspend() {} }\n",
+        )
+        tree.write(
+            "crates/aidash-application/src/ports/execution.rs",
+            "pub trait ExecutionAuthority { async fn release(&self); }\n"
+            "pub trait ExecutionVisibility { async fn suspend(&mut self); }\n",
+        )
+        tree.write(
+            "crates/aidash-application/src/ports/authorization/tools.rs",
+            "pub trait AgentToolScope { async fn replace_remote_authority(&mut self); }\n",
+        )
+        tree.write(
+            "crates/aidash-harness/src/agent.rs",
+            "async fn run() { visibility.suspend().await; run.suspend(x); accounts.suspend(a).await; }\n",
+        )
+        self.assertEqual(static_checks.check_no_access_suspend(tree.root), [])
+
+    def test_rejects_reintroduced_access_suspend_and_optional_tx(self):
+        tree = Tree()
+        tree.write(
+            "server/src/apps/identity/services/access.rs",
+            "pub struct AccessTransaction { transaction: Option<Transaction> }\n"
+            "impl Access { pub async fn suspend(&mut self) {} }\n"
+            "fn err() { let _ = \"authorization transaction is suspended\"; }\n",
+        )
+        tree.write(
+            "crates/aidash-application/src/ports/authorization/tools.rs",
+            "pub trait AgentToolScope { async fn suspend(&mut self); }\n",
+        )
+        tree.write(
+            "crates/aidash-application/src/ports/semantic/run_context.rs",
+            "pub trait RunSemanticRepository { async fn suspend(&self); }\n",
+        )
+        tree.write(
+            "crates/aidash-application/src/ports/execution/admission.rs",
+            "pub trait InferenceAdmissionRepository { async fn suspend(&self); }\n",
+        )
+        tree.write(
+            "crates/aidash-application/src/ports/execution.rs",
+            "pub trait ExecutionAuthority { async fn suspend(&self); }\n"
+            "pub trait ExecutionVisibility { async fn suspend(&mut self); }\n",
+        )
+        tree.write(
+            "server/src/apps/identity/services/other.rs",
+            "async fn f() { Access::suspend(x); NativeAccess::suspend(x); guard.suspend().await; outer.suspend().await; let _ = \"authorization transaction is suspended\"; }\n",
+        )
+        errors = static_checks.check_no_access_suspend(tree.root)
+        joined = "\n".join(errors)
+        self.assertIn("fn suspend must not return to access.rs", joined)
+        self.assertIn("AccessTransaction.transaction must be non-optional", joined)
+        self.assertIn("access.rs:3: suspended Access error must not return", joined)
+        self.assertIn("tools.rs:1: port trait must not declare fn suspend", joined)
+        self.assertIn("run_context.rs:1: port trait must not declare fn suspend", joined)
+        self.assertIn("admission.rs:1: port trait must not declare fn suspend", joined)
+        self.assertIn("execution.rs:1: ExecutionAuthority must use release, not suspend", joined)
+        self.assertNotIn("execution.rs:2:", joined)
+        self.assertIn("Access::suspend", joined)
+        self.assertIn("NativeAccess::suspend", joined)
+        self.assertIn("guard.suspend(", joined)
+        self.assertIn("outer.suspend(", joined)
+        self.assertIn("other.rs:1: suspended Access error must not return", joined)
+
+    def test_rejects_qualified_option_and_generic_suspend(self):
+        for option in ("std::option::Option", "::core::option::Option"):
+            tree = Tree()
+            tree.write(
+                "server/src/apps/identity/services/access.rs",
+                f"pub struct AccessTransaction {{ transaction: {option}<Transaction> }}\n"
+                "impl Access { fn suspend<'a>(&'a mut self) {} }\n",
+            )
+            joined = "\n".join(static_checks.check_no_access_suspend(tree.root))
+            self.assertIn("AccessTransaction.transaction must be non-optional", joined)
+            self.assertIn("access.rs:2: fn suspend must not return to access.rs", joined)
+
+
+class DeploymentAdministratorRevocationTests(unittest.TestCase):
+    def test_only_the_worker_authority_lends_its_lease(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        lend = "fn share() { LentLease::new(lease, provider_io::lend_lease()) }\n"
+        tree.write("server/src/apps/identity/services/execution.rs", lend)
+        self.assertEqual(static_checks.check_lent_lease(tree.root), [])
+        tree.write("server/src/apps/demo/service.rs", lend)
+        errors = static_checks.check_lent_lease(tree.root)
+        self.assertEqual(len(errors), 2)
+        self.assertTrue(errors[0].startswith("server/src/apps/demo/service.rs:1:"))
+
+    def test_da_revocation_check_flags_missing_and_unchecked_mutating_routes(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/apps/demo/urls.rs",
+            "pub fn url_patterns() -> UnifiedRouter {\n"
+            "  UnifiedRouter::new().server(|server| {\n"
+            "    server\n"
+            "      .endpoint(super::views::demo::read)\n"
+            "      .with_route_middleware(AccessBoundary::deployment_administrator())\n"
+            "      .endpoint(super::views::demo::write)\n"
+            "      .with_route_middleware(AccessBoundary::deployment_administrator())\n"
+            "      .endpoint(super::views::demo::missing)\n"
+            "      .with_route_middleware(AccessBoundary::administered())\n"
+            "  })\n"
+            "}\n",
+        )
+        tree.write(
+            "server/src/apps/demo/views/demo.rs",
+            '#[get("/api/demo")]\npub async fn read() {}\n'
+            '#[put("/api/demo")]\npub async fn write() {}\n'
+            '#[post("/api/demo")]\npub async fn missing() {}\n',
+        )
+        tree.write(
+            "server/src/apps/demo/service.rs",
+            "pub async fn checked(origin: &Origin, tx: &mut Tx) {\n"
+            "  origin.prove_deployment_administrator(tx, true).await?;\n"
+            "}\n"
+            "pub async fn unchecked() {}\n",
+        )
+        route_checks = {
+            ("server/src/apps/demo/urls.rs", "super::views::demo::write"): (
+                "checks-da",
+                "server/src/apps/demo/service.rs",
+                "checked",
+            ),
+        }
+        errors = static_checks.check_da_revocation(
+            tree.root, route_checks=route_checks, public_checks={}
+        )
+        joined = "\n".join(errors)
+        self.assertIn("mutating administered route POST super::views::demo::missing", joined)
+        self.assertNotIn("demo::read", joined)
+        self.assertNotIn("demo::write", joined)
+
+        broken_checks = {
+            ("server/src/apps/demo/urls.rs", "super::views::demo::write"): (
+                "checks-da",
+                "server/src/apps/demo/service.rs",
+                "unchecked",
+            ),
+            ("server/src/apps/demo/urls.rs", "super::views::demo::missing"): (
+                "rejects-da",
+                "server/src/apps/demo/service.rs",
+                "unchecked",
+            ),
+        }
+        errors = static_checks.check_da_revocation(
+            tree.root, route_checks=broken_checks, public_checks={}
+        )
+        joined = "\n".join(errors)
+        self.assertIn("no longer calls require_deployment_administrator/prove_deployment_administrator", joined)
+        self.assertIn("no longer rejects DeploymentAdministrator with Forbidden", joined)
 
 
 SNAPSHOT_DIR = "server/src/apps/execution/repositories/task_pods/snapshot"
@@ -2972,9 +3339,15 @@ class WaitResolverTests(unittest.TestCase):
             "server/src/apps/execution/repositories/reader.rs",
             'Query::select().from("task_executions").and_where(Expr::col("control").eq(Expr::value("PAUSED")));\n',
         )
+        tree.write(
+            "server/src/apps/execution/repositories/locked.rs",
+            "lock_order::execute_update_for_mode(tx, LockResource::TaskExecutions, keys, mode, false, "
+            '|update| { update.value("control", "PAUSED"); });\n',
+        )
         tree.commit()
         errors = static_checks.check_wait_resolvers(tree.root)
-        self.assertEqual(len(errors), 3, errors)
+        self.assertEqual(len(errors), 4, errors)
+        self.assertTrue(any("unauthorized direct PAUSED write" in e and "locked.rs" in e for e in errors), errors)
         self.assertTrue(any("current_wait.detail" in e and "accounting.rs" in e for e in errors), errors)
         self.assertTrue(any("unauthorized direct PAUSED write" in e and "rogue.rs" in e for e in errors), errors)
 
@@ -3142,6 +3515,8 @@ class TerminalWriteTests(unittest.TestCase):
             "qualified": 'reinhardt::query::Query::update().table(reinhardt::query::Alias::new("tasks")).value(reinhardt::query::Alias::new("status"), "FAILED");',
             "sql": """sqlx::query("UPDATE tasks SET revision = revision + 1, status = 'FAILED' WHERE id = $1");""",
             "bound sql": 'sqlx::query(r#"update "task_executions" set phase=$1 where id=$2"#);',
+            "locked": 'lock_order::execute_update_for_mode(tx, LockResource::Tasks, keys, mode, false, |update| { update.value(Alias::new("status"), "FAILED"); });',
+            "locked expression": 'lock_order::execute_row_update::<RunRecord>(tx, LockResource::TaskExecutions, id, |update| { update.value_expr("phase", Expr::value(RunPhase::Failed.as_str())); });',
             "whole row": "TaskRecord::objects().update_with_conn(tx, &task);",
         }.items():
             with self.subTest(name):
@@ -3156,6 +3531,8 @@ class TerminalWriteTests(unittest.TestCase):
             'Query::update().table(Alias::new("invocations")).value(Alias::new("status"), "COMPLETED"); read("tasks");',
             'Query::insert().into_table(Alias::new("tasks")).value(Alias::new("status"), "COMPLETED");',
             """sqlx::query("UPDATE tasks SET status = 'RUNNING' WHERE status = 'FAILED'");""",
+            'lock_order::execute_update_for_mode(tx, LockResource::Tasks, keys, mode, false, |update| { update.value(Alias::new("status"), "RUNNING"); });',
+            'lock_order::execute_update_for_mode(tx, LockResource::CardEffects, keys, mode, false, |update| { update.value(Alias::new("status"), "FAILED"); }); read("tasks");',
             """// UPDATE tasks SET status = 'FAILED'""",
         ):
             with self.subTest(source):
@@ -3314,8 +3691,6 @@ const first = query === "accepted-inputs-first@1";
             with self.subTest(message):
                 errors = self.check(path, old, new)
                 self.assertTrue(any(message in error for error in errors), errors)
-
-
 class CommandTests(unittest.TestCase):
     def test_the_repository_passes_every_check(self):
         self.assertEqual(static_checks.main(["all", "--root", str(ROOT)]), 0)

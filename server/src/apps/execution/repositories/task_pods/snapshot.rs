@@ -115,18 +115,24 @@ impl Snapshot {
 	async fn archive(&self) -> Result<&VerifiedSpool> {
 		self.archive
 			.get_or_try_init(|| async {
-				let reader = self
-					.runner
-					.snapshot_stream(
-						&aidash_application::ports::capabilities::runner::stint_snapshot(
-							self.id,
-							self.claim_uid.as_deref(),
-						),
-						&self.binding,
-					)
-					.await
-					.map_err(external)?;
-				VerifiedSpool::fill(self.budget.clone(), reader, None).await
+				crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+					async |outside| {
+						let reader = self
+							.runner
+							.snapshot_stream(
+								outside,
+								&aidash_application::ports::capabilities::runner::stint_snapshot(
+									self.id,
+									self.claim_uid.as_deref(),
+								),
+								&self.binding,
+							)
+							.await
+							.map_err(external)?;
+						VerifiedSpool::fill(self.budget.clone(), reader, None).await
+					},
+				))
+				.await
 			})
 			.await
 	}

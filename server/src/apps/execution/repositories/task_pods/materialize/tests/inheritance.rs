@@ -31,7 +31,7 @@ use aidash_application::{
 	},
 };
 use aidash_domain::scratch::lifecycle::CheckpointState;
-use reinhardt::query::{Expr, PostgresQueryBuilder, Query};
+use reinhardt::query::Expr;
 use serde_json::json;
 use std::collections::HashSet;
 
@@ -429,21 +429,27 @@ pub(super) async fn retried(rig: &Rig) -> (Uuid, Uuid) {
 		"goal": "ship",
 	});
 	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-	for (task, failed) in [(failed, true), (retry, false)] {
-		let mut update = Query::update();
-		update
-			.table("tasks")
-			.value("node_handoff", handoff.clone())
-			.and_where(Expr::col("id").eq(Expr::value(task)));
-		if failed {
-			update
-				.value("status", "FAILED")
-				.value("owner", Option::<String>::None);
-		}
-		crate::database::native::query(&update.to_string(PostgresQueryBuilder))
-			.execute(&mut *tx)
-			.await
-			.unwrap();
+	let mut tasks = [(failed, true), (retry, false)];
+	tasks.sort_unstable_by_key(|&(task, _)| task);
+	for (task, failed) in tasks {
+		crate::database::lock_order::execute_update_for(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Tasks,
+			vec![crate::database::lock_order::LockKey::Uuid(task)],
+			true,
+			|update| {
+				update
+					.value("node_handoff", handoff.clone())
+					.and_where(Expr::col("id").eq(Expr::value(task)));
+				if failed {
+					update
+						.value("status", "FAILED")
+						.value("owner", Option::<String>::None);
+				}
+			},
+		)
+		.await
+		.unwrap();
 	}
 	tx.commit().await.unwrap();
 	(layer, retry)
@@ -732,11 +738,22 @@ pub(super) async fn read_saved(
 	query: &ScratchQuery,
 ) -> (serde_json::Value, serde_json::Value) {
 	let work = handed_back(read_pass(store, layer, query, None).await);
-	let drawn = work.run(store).await.unwrap();
+	let drawn = run_outside(store, work).await.unwrap();
 	match read_pass(store, layer, query, Some(&drawn)).await.unwrap() {
 		ScratchSource::Elsewhere { value, read, .. } => (value, read),
 		ScratchSource::Own => panic!("a Stowed Layer is read elsewhere"),
 	}
+}
+
+/// Do the work a pass handed back, as the owner of its transaction does.
+pub(super) async fn run_outside(
+	store: &Store,
+	work: Box<OutsideWork>,
+) -> crate::Result<OutsideDone> {
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		work.run(outside, store).await
+	}))
+	.await
 }
 
 /// The work a first pass handed to the transaction's owner.
@@ -767,7 +784,7 @@ async fn a_stowed_read_waits_for_its_tree_then_reads_it(#[future] database: Data
 
 	for _ in 0..2 {
 		let work = handed_back(read_pass(&store, &row, &listing(), None).await);
-		let drawn = work.run(&store).await.unwrap();
+		let drawn = run_outside(&store, work).await.unwrap();
 		match read_pass(&store, &row, &listing(), Some(&drawn)).await {
 			Err(crate::Error::TaskPodCapacityPending(pending)) => {
 				assert!(
@@ -822,7 +839,7 @@ async fn a_stowed_read_of_an_unbuildable_tree_fails(#[future] database: Database
 	let id = stow(&rig, layer, &placed, &archive(b"legacy"), false).await;
 	let row = layer_row(&rig, task).await.unwrap();
 	let work = handed_back(read_pass(&rig.store, &row, &listing(), None).await);
-	work.run(&rig.store).await.unwrap();
+	run_outside(&rig.store, work).await.unwrap();
 	drain(&rig).await;
 	assert!(matches!(tree(&rig, id).await, read::TreeStatus::Failed(_)));
 

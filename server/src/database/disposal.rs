@@ -1,6 +1,9 @@
 //! Tracks unconfirmed `OutsideTx` database disposals until PostgreSQL's
 //! `after_release` confirms rollback and session reset (ADR 0234).
-use aidash_application::{outside_tx::DisposalFence, task_group::DisposalHold};
+use aidash_application::{
+	outside_tx::DisposalFence,
+	task_group::{DisposalHold, LeaseEnding, SharedLease},
+};
 use sqlx::Connection as _;
 use std::{
 	collections::{HashMap, HashSet, VecDeque},
@@ -416,7 +419,7 @@ static RETIRE_BARRIERS: LazyLock<Mutex<HashMap<EndpointKey, RetirementBarrier>>>
 struct Entry {
 	owner_id: Option<u64>,
 	fence: Option<DisposalFence>,
-	hold: Option<DisposalHold>,
+	hold: Option<Keep>,
 	endpoint: Option<EndpointKey>,
 	probe_options: Option<Arc<sqlx::postgres::PgConnectOptions>>,
 	next_poll_at: Option<Instant>,
@@ -1089,7 +1092,7 @@ fn update_flag(map: &HashMap<StorageKey, Entry>) {
 	HAS_IN_FLIGHT.store(!map.is_empty(), Ordering::Release);
 }
 
-pub(super) async fn run_owner<T>(work: impl Future<Output = T>) -> T {
+pub(crate) async fn run_owner<T>(work: impl Future<Output = T>) -> T {
 	if ACTIVE_OWNER.try_with(|_| ()).is_ok() {
 		return work.await;
 	}
@@ -1154,7 +1157,7 @@ pub(super) fn has_slot() -> bool {
 }
 
 pub(super) fn should_track() -> bool {
-	has_slot() || aidash_application::task_group::has_disposal_hold()
+	has_slot() || Keep::current().is_some()
 }
 
 #[cfg(test)]
@@ -1175,13 +1178,19 @@ fn take_slot_inner(
 ) -> Option<PendingDisposal> {
 	let fence = ACTIVE_SLOT
 		.try_with(|slot| {
-			slot.lock()
+			let fence = slot
+				.lock()
 				.unwrap_or_else(std::sync::PoisonError::into_inner)
-				.take()
+				.take()?;
+			Some((slot.clone(), fence))
 		})
 		.ok()
 		.flatten();
-	let hold = aidash_application::task_group::current_disposal_hold();
+	let (next, fence) = match fence {
+		Some((slot, fence)) => (Some((slot, fence.sibling())), Some(fence)),
+		None => (None, None),
+	};
+	let hold = Keep::current();
 	if fence.is_none() && hold.is_none() {
 		return None;
 	}
@@ -1199,6 +1208,7 @@ fn take_slot_inner(
 		endpoint,
 		probe_options,
 		begin_pending: false,
+		next,
 		state: PendingState::Local { fence, hold },
 	})
 }
@@ -1349,10 +1359,53 @@ fn has_identity_entry(identity: &BackendIdentity) -> bool {
 		.any(|storage_key| storage_key.disposal == target)
 }
 
+/// What the end of a transaction keeps held until the backend confirms it.
+pub(super) struct Keep {
+	/// The authority lease the transaction worked under (ADR 0234).
+	lease: Option<SharedLease>,
+	ending: Option<LeaseEnding>,
+	/// The drain barrier. It goes last, so the end of the lease is registered
+	/// before the barrier opens.
+	drain: Option<DisposalHold>,
+}
+
+impl Keep {
+	fn current() -> Option<Self> {
+		Self::new(
+			aidash_application::task_group::current_shared_lease(),
+			aidash_application::task_group::current_disposal_hold(),
+		)
+	}
+
+	fn new(lease: Option<SharedLease>, drain: Option<DisposalHold>) -> Option<Self> {
+		(lease.is_some() || drain.is_some()).then_some(Self {
+			lease,
+			ending: None,
+			drain,
+		})
+	}
+
+	/// From here on the owner of the lease waits for this transaction.
+	fn end(&mut self) {
+		if let Some(lease) = self.lease.take() {
+			self.ending = Some(lease.ending());
+		}
+	}
+}
+
+impl Drop for Keep {
+	fn drop(&mut self) {
+		// Drop them in this order whatever the field order is.
+		drop(self.ending.take());
+		drop(self.lease.take());
+		drop(self.drain.take());
+	}
+}
+
 enum PendingState {
 	Local {
 		fence: Option<DisposalFence>,
-		hold: Option<DisposalHold>,
+		hold: Option<Keep>,
 	},
 	Registered,
 	Confirmed,
@@ -1368,6 +1421,9 @@ pub(in crate::database) struct PendingDisposal {
 	endpoint: Option<EndpointKey>,
 	probe_options: Option<Arc<sqlx::postgres::PgConnectOptions>>,
 	begin_pending: bool,
+	/// One loan can open several transactions in turn, such as a preflight before
+	/// the main one. Confirming this one leaves a fence for the next.
+	next: Option<(Slot, DisposalFence)>,
 	state: PendingState,
 }
 
@@ -1381,7 +1437,14 @@ impl PendingDisposal {
 	}
 
 	fn register(&mut self, next: PendingState) {
-		if let PendingState::Local { mut fence, hold } = std::mem::replace(&mut self.state, next) {
+		if let PendingState::Local {
+			mut fence,
+			mut hold,
+		} = std::mem::replace(&mut self.state, next)
+		{
+			if let Some(hold) = hold.as_mut() {
+				hold.end();
+			}
 			if let Some(fence) = fence.as_mut() {
 				fence.activate();
 			}
@@ -1421,6 +1484,11 @@ impl PendingDisposal {
 			}
 			PendingState::Registered => confirm_storage_key(&self.storage_key),
 			PendingState::Confirmed => {}
+		}
+		if let Some((slot, fence)) = self.next.take() {
+			slot.lock()
+				.unwrap_or_else(std::sync::PoisonError::into_inner)
+				.get_or_insert(fence);
 		}
 	}
 }
@@ -1550,6 +1618,44 @@ mod tests {
 		a_confirmed_tx.send(()).unwrap();
 		b_task.await.unwrap();
 		assert!(!has_entry(backend));
+	}
+
+	#[tokio::test]
+	async fn a_later_transaction_of_the_same_loan_is_fenced_too() {
+		let _serial = test_lock().await;
+		let first = BackendKey {
+			system_id: 900_002,
+			backend_pid: 43,
+		};
+		let second = BackendKey {
+			system_id: 900_002,
+			backend_pid: 44,
+		};
+		run_owner(async {
+			run_root(async |outside| {
+				let slot = Arc::new(Mutex::new(Some(
+					outside.disposal_fence("preflight and main"),
+				)));
+				scope(slot, async || {
+					let mut preflight = take_slot(first).expect("the first takes the fence");
+					preflight.register_before_terminal();
+					preflight.confirm();
+					// Cancelled before its rollback is confirmed.
+					drop(take_slot(second).expect("the second has a fence of its own"));
+				})
+				.await;
+			})
+			.await;
+			assert!(!has_entry(first));
+			assert!(has_entry(second));
+			AssertUnwindSafe(run_root(async |_| {}))
+				.catch_unwind()
+				.await
+				.expect_err("no root is issued while the second is unconfirmed");
+			confirm(second);
+			run_root(async |_| {}).await;
+		})
+		.await;
 	}
 
 	#[test]
@@ -2033,7 +2139,7 @@ mod tests {
 		let baseline = in_flight_count();
 		let nowait_sql = nowait_label_sql();
 
-		let mut parent = Box::pin(crate::database::provider_io::join_isolated_under(
+		let mut parent = Box::pin(crate::capabilities::reclamation::join_isolated_under(
 			&supervisor,
 			[lock_row_and_report_identity(
 				pool,
@@ -2112,7 +2218,7 @@ mod tests {
 		let baseline = in_flight_count();
 		let nowait_sql = nowait_label_sql();
 
-		let mut parent = Box::pin(crate::database::provider_io::join_isolated_under(
+		let mut parent = Box::pin(crate::capabilities::reclamation::join_isolated_under(
 			&supervisor,
 			[lock_row_and_report_identity(
 				pool,
@@ -2211,7 +2317,7 @@ mod tests {
 		let nowait_sql = nowait_label_sql();
 
 		let advisory_lock_key = after_identity.then_some(2015_0234_i64);
-		let mut parent = Box::pin(crate::database::provider_io::join_isolated_under(
+		let mut parent = Box::pin(crate::capabilities::reclamation::join_isolated_under(
 			&supervisor,
 			[lock_row_and_report_identity(
 				pool,
@@ -2356,7 +2462,7 @@ mod tests {
 				drop(tx);
 				Ok(())
 			});
-		let mut parent = Box::pin(crate::database::provider_io::join_isolated_under(
+		let mut parent = Box::pin(crate::capabilities::reclamation::join_isolated_under(
 			&supervisor,
 			[child],
 		));
@@ -2625,7 +2731,7 @@ mod tests {
 				drop(tx);
 				Ok(())
 			});
-		let mut parent = Box::pin(crate::database::provider_io::join_isolated_under(
+		let mut parent = Box::pin(crate::capabilities::reclamation::join_isolated_under(
 			&supervisor,
 			[child],
 		));
@@ -2775,7 +2881,7 @@ mod tests {
 			loops.push(child);
 		}
 
-		let mut parent = Box::pin(crate::database::provider_io::join_isolated_under(
+		let mut parent = Box::pin(crate::capabilities::reclamation::join_isolated_under(
 			&supervisor,
 			loops,
 		));
@@ -3042,7 +3148,7 @@ mod tests {
 		let sup1 = aidash_application::task_group::DrainSupervisor::new(1);
 		let s1 = Arc::new(tokio::sync::Notify::new());
 		let (id1_tx, id1_rx) = tokio::sync::oneshot::channel();
-		let mut p1 = Box::pin(crate::database::provider_io::join_isolated_under(
+		let mut p1 = Box::pin(crate::capabilities::reclamation::join_isolated_under(
 			&sup1,
 			[lock_row_and_report_identity(
 				pool.clone(),
@@ -3071,7 +3177,7 @@ mod tests {
 		let sup2 = aidash_application::task_group::DrainSupervisor::new(1);
 		let s2 = Arc::new(tokio::sync::Notify::new());
 		let (id2_tx, id2_rx) = tokio::sync::oneshot::channel();
-		let mut p2 = Box::pin(crate::database::provider_io::join_isolated_under(
+		let mut p2 = Box::pin(crate::capabilities::reclamation::join_isolated_under(
 			&sup2,
 			[lock_row_and_report_identity(
 				pool.clone(),
@@ -3150,7 +3256,7 @@ mod tests {
 			let sup = aidash_application::task_group::DrainSupervisor::new(1);
 			let started = Arc::new(tokio::sync::Notify::new());
 			let (id_tx, id_rx) = tokio::sync::oneshot::channel();
-			let mut parent = Box::pin(crate::database::provider_io::join_isolated_under(
+			let mut parent = Box::pin(crate::capabilities::reclamation::join_isolated_under(
 				&sup,
 				[advisory_lock_and_report_identity(
 					pools[index].clone(),
@@ -3196,7 +3302,7 @@ mod tests {
 		let sup5 = aidash_application::task_group::DrainSupervisor::new(1);
 		let s5 = Arc::new(tokio::sync::Notify::new());
 		let (id5_tx, id5_rx) = tokio::sync::oneshot::channel();
-		let mut p5 = Box::pin(crate::database::provider_io::join_isolated_under(
+		let mut p5 = Box::pin(crate::capabilities::reclamation::join_isolated_under(
 			&sup5,
 			[advisory_lock_and_report_identity(
 				pools[LONG_LIVED].clone(),
@@ -3308,7 +3414,7 @@ mod tests {
 					Entry {
 						owner_id: None,
 						fence: None,
-						hold: task_hold,
+						hold: Keep::new(None, task_hold),
 						endpoint: Some(endpoint.clone()),
 						probe_options: Some(Arc::clone(&options)),
 						next_poll_at: Some(base_time),
@@ -3405,7 +3511,7 @@ mod tests {
 				Ok(())
 			});
 
-		let mut parent = Box::pin(crate::database::provider_io::join_isolated_under(
+		let mut parent = Box::pin(crate::capabilities::reclamation::join_isolated_under(
 			&supervisor,
 			[child],
 		));
@@ -3556,7 +3662,7 @@ mod tests {
 				Ok(())
 			});
 
-		let mut parent = Box::pin(crate::database::provider_io::join_isolated_under(
+		let mut parent = Box::pin(crate::capabilities::reclamation::join_isolated_under(
 			&supervisor,
 			[child],
 		));

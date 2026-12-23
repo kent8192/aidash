@@ -43,33 +43,52 @@ pub struct Prepared<'a> {
 
 pub const SESSIONS: &str = "/v2/journal-eval/sessions";
 
-pub async fn create(transport: &dyn RunnerTransport, run_id: Uuid, instance: &str) -> Result<Uuid> {
+pub async fn create(
+	outside: &mut crate::OutsideTx,
+	transport: &dyn RunnerTransport,
+	run_id: Uuid,
+	instance: &str,
+) -> Result<Uuid> {
 	let body = json!(CreateJournalSession {
 		profile: JournalProfile::JournalEval,
 		run_id
 	});
-	let session: JournalSession =
-		serde_json::from_value(transport.request("POST", SESSIONS, Some(&body)).await?)?;
+	let session: JournalSession = serde_json::from_value(
+		transport
+			.request(outside, "POST", SESSIONS, Some(&body))
+			.await?,
+	)?;
 	if session.run_id != run_id || session.instance.to_string() != instance {
 		return Err(Error::Forbidden);
 	}
 	Ok(session.session_id)
 }
 
-pub async fn stop(transport: &dyn RunnerTransport, id: Uuid, data: &Value) -> Result<bool> {
+pub async fn stop(
+	outside: &mut crate::OutsideTx,
+	transport: &dyn RunnerTransport,
+	id: Uuid,
+	data: &Value,
+) -> Result<bool> {
 	let body = json!(StopJournalSession {
 		run_id: serde_json::from_value(data["run"].clone())?,
 		instance: serde_json::from_value(data["runner_instance"].clone())?
 	});
 	let reply: JournalStopped = serde_json::from_value(
 		transport
-			.request("POST", &format!("{SESSIONS}/{id}/stop"), Some(&body))
+			.request(
+				outside,
+				"POST",
+				&format!("{SESSIONS}/{id}/stop"),
+				Some(&body),
+			)
 			.await?,
 	)?;
 	Ok(reply.termination_confirmed)
 }
 
 pub async fn query(
+	outside: &mut crate::OutsideTx,
 	transport: &dyn RunnerTransport,
 	prepared: &Prepared<'_>,
 	chunk: Option<InputChunk>,
@@ -95,6 +114,7 @@ pub async fn query(
 	});
 	let reply = transport
 		.request(
+			outside,
 			"POST",
 			&format!("{SESSIONS}/{}/query", cell.session),
 			Some(&body),
@@ -111,12 +131,17 @@ pub async fn query(
 	Ok(reply)
 }
 
-pub async fn submit(transport: &dyn RunnerTransport, prepared: &Prepared<'_>) -> Result<Value> {
+pub async fn submit(
+	outside: &mut crate::OutsideTx,
+	transport: &dyn RunnerTransport,
+	prepared: &Prepared<'_>,
+) -> Result<Value> {
 	let cell = prepared.cell;
 	let mut offset = 0;
 	loop {
 		let end = (offset + 4194304).min(cell.export.len());
 		let reply = query(
+			outside,
 			transport,
 			prepared,
 			Some(InputChunk {

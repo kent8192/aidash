@@ -10,7 +10,10 @@
 //! 3. Superseded record versions older than `collection.retention_days`,
 //!    always preserving the current/latest version of every live record.
 use super::models::{CollectionRow, RecordRow};
-use crate::database::native;
+use crate::database::{
+	lock_order::{self, LockKey, LockMode, LockResource},
+	native,
+};
 use crate::store::Store;
 use crate::{Error, Result};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
@@ -18,7 +21,7 @@ use chrono::{DateTime, Duration, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::{Model, execution::convert_values};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use std::collections::BTreeSet;
 use uuid::Uuid;
@@ -98,17 +101,55 @@ async fn delete_where_collection(
 	Ok(())
 }
 
+/// The next batch of expired rows, locked until they are gone.
+async fn lock_expired(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	table: &str,
+	tenant: &str,
+	now: DateTime<Utc>,
+) -> Result<Vec<Uuid>> {
+	let query = Query::select()
+		.column("id")
+		.from(Alias::new(table))
+		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+		.and_where(Expr::col("purge_after").lte(Expr::value(now)))
+		.order_by("purge_after", Order::Asc)
+		.order_by("id", Order::Asc)
+		.limit(BATCH_LIMIT)
+		.to_owned();
+	lock_order::locked_ids(
+		tx,
+		resource,
+		vec![LockKey::All],
+		LockMode::Update,
+		None,
+		query,
+		"id",
+	)
+	.await
+}
+
 async fn purge_expired_collections(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	now: DateTime<Utc>,
 ) -> Result<()> {
+	let ids = lock_expired(
+		&mut *tx,
+		LockResource::Collections,
+		"collections",
+		tenant,
+		now,
+	)
+	.await?;
+	if ids.is_empty() {
+		return Ok(());
+	}
 	let expired = CollectionRow::objects()
 		.filter(CollectionRow::field_tenant().eq(tenant.to_owned()))
-		.filter(CollectionRow::field_purge_after().lte(Some(now)))
+		.filter(CollectionRow::field_id().is_in(ids))
 		.order_by(&["purge_after", "id"])
-		.limit(BATCH_LIMIT as usize)
-		.select_for_update()
 		.all_with_executor(&mut *tx)
 		.await
 		.map_err(framework)?;
@@ -175,12 +216,21 @@ async fn purge_expired_records(
 	tenant: &str,
 	now: DateTime<Utc>,
 ) -> Result<()> {
+	let ids = lock_expired(
+		&mut *tx,
+		LockResource::CollectionRecords,
+		"collection_records",
+		tenant,
+		now,
+	)
+	.await?;
+	if ids.is_empty() {
+		return Ok(());
+	}
 	let expired = RecordRow::objects()
 		.filter(RecordRow::field_tenant().eq(tenant.to_owned()))
-		.filter(RecordRow::field_purge_after().lte(Some(now)))
+		.filter(RecordRow::field_id().is_in(ids))
 		.order_by(&["purge_after", "id"])
-		.limit(BATCH_LIMIT as usize)
-		.select_for_update()
 		.all_with_executor(&mut *tx)
 		.await
 		.map_err(framework)?;

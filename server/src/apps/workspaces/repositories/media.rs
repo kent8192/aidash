@@ -6,8 +6,7 @@ use aidash_application::{
 };
 use async_trait::async_trait;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait as _, LockType, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder as _,
+	Alias, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 };
 use uuid::Uuid;
 
@@ -556,17 +555,27 @@ impl MediaAttachments for ScopedMedia<'_> {
 					.from(Alias::new("channel_attachments"))
 					.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(thread)))
 					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(meta.id)))
-					.lock(LockType::Update)
-					.to_string(PostgresQueryBuilder);
-				let row: Option<Rendition> = crate::database::native::query_as(&locked)
-					.columns(&[
-						"sha256",
-						"size_bytes",
-						"wav_object_id",
-						"wav_sha256",
-						"wav_size_bytes",
-					])
-					.fetch_optional(&mut **cache_access.tx)
+					.to_owned();
+				let resource = crate::database::lock_order::LockResource::ChannelAttachments;
+				let keys = vec![crate::database::lock_order::LockKey::Uuid(meta.id)];
+				let behavior =
+					crate::database::lock_order::late(&mut cache_access.tx, resource, &keys);
+				let row: Option<Rendition> =
+					crate::database::lock_order::queries::query_optional_columns(
+						&mut **cache_access.tx,
+						resource,
+						keys,
+						crate::database::lock_order::LockMode::Update,
+						behavior,
+						locked,
+						&[
+							"sha256",
+							"size_bytes",
+							"wav_object_id",
+							"wav_sha256",
+							"wav_size_bytes",
+						],
+					)
 					.await?;
 				let row =
 					row.ok_or_else(|| crate::Error::NotFound("attachment unavailable".into()))?;
@@ -713,17 +722,23 @@ impl MediaAttachments for ScopedMedia<'_> {
 					.from(Alias::new("channel_attachments"))
 					.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(thread)))
 					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(attachment.id)))
-					.lock(LockType::Update)
-					.to_string(PostgresQueryBuilder);
-				let row: Option<Rendition> = crate::database::native::query_as(&locked)
-					.columns(&[
-						"sha256",
-						"size_bytes",
-						"wav_object_id",
-						"wav_sha256",
-						"wav_size_bytes",
-					])
-					.fetch_optional(&mut **cache_access.tx)
+					.to_owned();
+				let row: Option<Rendition> =
+					crate::database::lock_order::queries::query_optional_columns(
+						&mut **cache_access.tx,
+						crate::database::lock_order::LockResource::ChannelAttachments,
+						vec![crate::database::lock_order::LockKey::Uuid(attachment.id)],
+						crate::database::lock_order::LockMode::Update,
+						None,
+						locked,
+						&[
+							"sha256",
+							"size_bytes",
+							"wav_object_id",
+							"wav_sha256",
+							"wav_size_bytes",
+						],
+					)
 					.await?;
 				let row =
 					row.ok_or_else(|| crate::Error::NotFound("attachment unavailable".into()))?;
@@ -895,10 +910,10 @@ use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
 pub(crate) struct SelectedMedia<'a> {
 	pub(crate) store: &'a Store,
 	pub(crate) run: &'a Run,
-	pub(crate) access: Arc<RwLock<Access>>,
+	pub(crate) access: Arc<RwLock<crate::apps::identity::services::execution::AuthoritySlot>>,
 	/// The same lease, which places the Task Pod with its transaction released.
 	authority: crate::apps::identity::services::execution::WorkerAuthority,
-	lease: Option<OwnedRwLockWriteGuard<Access>>,
+	lease: Option<OwnedRwLockWriteGuard<crate::apps::identity::services::execution::AuthoritySlot>>,
 	files: Vec<FileEntry>,
 	home: Option<crate::federation::Home>,
 }
@@ -919,11 +934,65 @@ impl<'a> SelectedMedia<'a> {
 			home,
 		}
 	}
+
+	async fn slot(
+		&mut self,
+	) -> Result<&mut crate::apps::identity::services::execution::AuthoritySlot> {
+		if self.lease.is_none() {
+			self.lease = Some(self.access.clone().write_owned().await);
+		}
+		self.lease
+			.as_deref_mut()
+			.ok_or(aidash_application::Error::Forbidden)
+	}
+
+	/// The Task Pod, placed under this lease if it has none.
+	async fn scratch_pod(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<aidash_application::ports::capabilities::pod_operations::PodContext> {
+		let (authority, store, run) = (self.authority.clone(), self.store, self.run);
+		authority
+			.task_pod(outside, store, self.slot().await?, run)
+			.await?
+			.ok_or_else(|| aidash_application::Error::NotFound("Execution Pod".into()))
+	}
+
+	/// Read the Scratch Space with the Run's lease released, as a Pod file
+	/// call reads it (ADR 0255 §4).
+	async fn read_scratch<T>(
+		&mut self,
+		pod: &aidash_application::ports::capabilities::pod_operations::PodContext,
+		read: impl std::future::Future<Output = Result<T>>,
+	) -> Result<T> {
+		let (authority, store, run) = (self.authority.clone(), self.store, self.run);
+		let slot = self.slot().await?;
+		let (found, _visibility) = authority
+			.without_pod_file_authority(
+				slot,
+				store,
+				run,
+				|| crate::Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied),
+				read,
+			)
+			.await?;
+		// The refreshed lease does not say whether the Run's starter may still
+		// use the Scratch Space, nor whether it was wiped meanwhile.
+		crate::apps::execution::repositories::operations::pods::recheck_attachment_space(
+			store,
+			slot.active_mut()?,
+			&run.metadata(),
+			pod,
+		)
+		.await?;
+		Ok(found)
+	}
 }
 #[async_trait]
 impl aidash_application::ports::execution::media::SelectedMediaScope for SelectedMedia<'_> {
 	async fn resolve_handle(
 		&mut self,
+		outside: &mut aidash_application::OutsideTx,
 		selection: &aidash_domain::media::ModelMedia,
 		files: &[SelectedFile],
 	) -> Result<aidash_application::ports::execution::media::HandleResolution> {
@@ -946,7 +1015,8 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 				let access = self
 					.lease
 					.as_mut()
-					.ok_or(aidash_application::Error::Forbidden)?;
+					.ok_or(aidash_application::Error::Forbidden)?
+					.active_mut()?;
 				let tenant = access.identity.tenant.clone();
 				let (head, immutable_verified) =
 					read_blob_header(self.store, &tenant, &file.digest, file.size).await?;
@@ -994,7 +1064,8 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 				let access = self
 					.lease
 					.as_mut()
-					.ok_or(aidash_application::Error::Forbidden)?;
+					.ok_or(aidash_application::Error::Forbidden)?
+					.active_mut()?;
 				if let PageImageOrigin::ThreadAttachment { attachment, .. } = &page_sel.origin {
 					if !self
 						.run
@@ -1069,7 +1140,8 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 				let access = self
 					.lease
 					.as_mut()
-					.ok_or(aidash_application::Error::Forbidden)?;
+					.ok_or(aidash_application::Error::Forbidden)?
+					.active_mut()?;
 				if !crate::apps::drives::repository::source_visible(access, drive_sel.drive_entry)
 					.await?
 				{
@@ -1099,28 +1171,20 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 				))
 			}
 			ModelMedia::ScratchImage(scratch_sel) => {
-				if self.lease.is_none() {
-					self.lease = Some(self.access.clone().write_owned().await);
-				}
-				let access = self
-					.lease
-					.as_mut()
-					.ok_or(aidash_application::Error::Forbidden)?;
-				let pod = crate::apps::execution::repositories::operations::pods::tool_context(
-					self.store,
-					access,
-					&self.run.metadata(),
-				)
-				.await?
-				.ok_or_else(|| aidash_application::Error::NotFound("Execution Pod".into()))?;
+				let pod = self.scratch_pod(outside).await?;
 				// Inspect only metadata + first 12 bytes during selection; full
 				// bytes spool & verify SHA-256 before egress (ADR 0246).
-				let (file, head) = aidash_application::capabilities::pod::files::read_header(
-					&pod,
-					&scratch_sel.scratch_path,
-					aidash_domain::provider::MEDIA_HEADER_BYTES as u32,
-				)
-				.await?;
+				let (file, head) = self
+					.read_scratch(
+						&pod,
+						aidash_application::capabilities::pod::files::read_header(
+							outside,
+							&pod,
+							&scratch_sel.scratch_path,
+							aidash_domain::provider::MEDIA_HEADER_BYTES as u32,
+						),
+					)
+					.await?;
 				if file.sha256 != scratch_sel.expected_digest {
 					return Err(aidash_application::Error::Conflict("FILE_CHANGED".into()));
 				}
@@ -1202,7 +1266,8 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 				let access = self
 					.lease
 					.as_mut()
-					.ok_or(aidash_application::Error::Forbidden)?;
+					.ok_or(aidash_application::Error::Forbidden)?
+					.active_mut()?;
 				let thread = self.run.thread_id;
 				let row: Option<(Uuid, String, String, String, i64, Option<Uuid>)> =
 					crate::database::native::query_as(
@@ -1359,7 +1424,8 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 		let access = self
 			.lease
 			.as_mut()
-			.ok_or(aidash_application::Error::Forbidden)?;
+			.ok_or(aidash_application::Error::Forbidden)?
+			.active_mut()?;
 		crate::apps::drives::tools::model_file(self.store, access, selection)
 			.await
 			.map_err(Into::into)
@@ -1371,7 +1437,8 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 		let access = self
 			.lease
 			.as_mut()
-			.ok_or(aidash_application::Error::Forbidden)?;
+			.ok_or(aidash_application::Error::Forbidden)?
+			.active_mut()?;
 		use aidash_application::{
 			capabilities::files, ports::capabilities::files::FileScopePort as _,
 		};
@@ -1396,41 +1463,20 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 		self.files = files;
 		Ok(selected)
 	}
-	async fn scratch_snapshot(&mut self, path: &str, max_bytes: u64) -> Result<(String, Vec<u8>)> {
-		if self.lease.is_none() {
-			self.lease = Some(self.access.clone().write_owned().await);
-		}
-		let access = self
-			.lease
-			.as_mut()
-			.ok_or(aidash_application::Error::Forbidden)?;
-		let pod = self
-			.authority
-			.task_pod(self.store, access, self.run)
-			.await?
-			.ok_or_else(|| aidash_application::Error::NotFound("Execution Pod".into()))?;
-		// The Runner is read with the Run's lease released, as a Pod file
-		// call reads it (ADR 0255 §4).
-		let (snapshot, _visibility) = self
-			.authority
-			.without_pod_file_authority(
-				access,
-				self.store,
-				self.run,
-				|| crate::Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied),
-				aidash_application::capabilities::pod::files::read_snapshot(&pod, path, max_bytes),
-			)
-			.await?;
-		// The refreshed lease does not say whether the Run's starter may still
-		// use the Scratch Space, nor whether it was wiped meanwhile.
-		crate::apps::execution::repositories::operations::pods::recheck_attachment_space(
-			self.store,
-			access,
-			&self.run.metadata(),
+	async fn scratch_snapshot(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		path: &str,
+		max_bytes: u64,
+	) -> Result<(String, Vec<u8>)> {
+		let pod = self.scratch_pod(outside).await?;
+		self.read_scratch(
 			&pod,
+			aidash_application::capabilities::pod::files::read_snapshot(
+				outside, &pod, path, max_bytes,
+			),
 		)
-		.await?;
-		Ok(snapshot)
+		.await
 	}
 	async fn reference_document_readable(
 		&mut self,
@@ -1452,7 +1498,8 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 		let access = self
 			.lease
 			.as_mut()
-			.ok_or(aidash_application::Error::Forbidden)?;
+			.ok_or(aidash_application::Error::Forbidden)?
+			.active_mut()?;
 		crate::apps::execution::repositories::files::reference_documents::holds_original(
 			access, snapshot, digest,
 		)
@@ -1474,7 +1521,8 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 		let access = self
 			.lease
 			.as_mut()
-			.ok_or(aidash_application::Error::Forbidden)?;
+			.ok_or(aidash_application::Error::Forbidden)?
+			.active_mut()?;
 		if let aidash_domain::media::PageImageOrigin::ThreadAttachment { attachment, .. } =
 			&selection.origin
 		{
@@ -1523,7 +1571,8 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 		let access = self
 			.lease
 			.as_mut()
-			.ok_or(aidash_application::Error::Forbidden)?;
+			.ok_or(aidash_application::Error::Forbidden)?
+			.active_mut()?;
 		let file = self
 			.files
 			.iter()
@@ -1608,7 +1657,8 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 		let access = self
 			.lease
 			.as_mut()
-			.ok_or(aidash_application::Error::Forbidden)?;
+			.ok_or(aidash_application::Error::Forbidden)?
+			.active_mut()?;
 		let thread = self.run.thread_id;
 		let query = Query::select()
 			.columns(

@@ -168,23 +168,28 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 		id: node.node.to_string(),
 		version: "1".into(),
 	};
-	let conversation = aidash_server::authorization::interaction::conversation(
-		&f,
-		identity,
-		aidash_application::threads::ConversationRequest {
-			task_model: None,
-			title: "Conversation",
-			request: "Delegate research",
-			goal: None,
-			target: &target,
-			target_kind: "node",
-			node: None,
-			scratch_space_id: None,
-			share_intended: false,
-		},
-	)
-	.await
-	.unwrap();
+	let conversation =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::authorization::interaction::conversation(
+				outside,
+				&f,
+				identity,
+				aidash_application::threads::ConversationRequest {
+					task_model: None,
+					title: "Conversation",
+					request: "Delegate research",
+					goal: None,
+					target: &target,
+					target_kind: "node",
+					node: None,
+					scratch_space_id: None,
+					share_intended: false,
+				},
+			)
+			.await
+		}))
+		.await
+		.unwrap();
 	aidash_server::authorization::execution::delegate(
 		&f,
 		identity,
@@ -196,7 +201,7 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 	.unwrap();
 	// The Node conversation leaves the index unconfigured. Give Built-in Memory
 	// the fixture's embedding endpoint before the Agent recalls from the Thread.
-	aidash_server::semantic::service::configure(&f.store, &actor, conversation.thread.id, aidash_server::semantic::ConfigureIndex {
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| aidash_server::semantic::service::configure(outside, &f.store, &actor, conversation.thread.id, aidash_server::semantic::ConfigureIndex {
         expected_revision: 0,
         acknowledge_memory_embeddings: false,
         spec: aidash_server::semantic::IndexSpec {
@@ -204,7 +209,7 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
             vector: aidash_domain::semantic::VectorConfig { provider:"postgres".into(), endpoint:"local".into(), credential_env:None },
             enabled:true, auto_context:false, max_sources:64, max_results:4, max_result_tokens:8192, max_input_bytes:16384, max_image_bytes: 8 * 1024 * 1024, max_images: 256,
         },
-    }).await.unwrap();
+    }).await)).await.unwrap();
 	let coordinator_run = f
 		.store
 		.runs(&TEST_FIXTURE)
@@ -441,17 +446,48 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 		// While the provider answers, the Run's and the Thread's writers take
 		// their rows at once, and no transaction waits on the provider.
 		let pool = f.store.pool.fixture_driver().clone();
-		let mut writer = pool.begin().await.unwrap();
-		sqlx::query("SELECT 1 FROM task_executions WHERE id = $1 FOR UPDATE NOWAIT")
-			.bind(member.id)
-			.execute(&mut *writer)
-			.await
-			.expect("the Run row is free during the recall embedding");
-		sqlx::query("SELECT 1 FROM threads WHERE id = $1 FOR NO KEY UPDATE NOWAIT")
-			.bind(conversation.thread.id)
-			.execute(&mut *writer)
-			.await
-			.expect("the Thread row is free during the recall embedding");
+		let mut writer = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		let mut thread_query = reinhardt::query::Query::select();
+		thread_query
+			.expr(reinhardt::query::Expr::value(1_i32))
+			.from(reinhardt::query::Alias::new("threads"))
+			.and_where(
+				reinhardt::query::Expr::col("id")
+					.eq(reinhardt::query::Expr::value(conversation.thread.id)),
+			);
+		aidash_server::database::lock_order::query_optional(
+			writer.as_mut(),
+			aidash_server::database::lock_order::LockResource::Threads,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(
+				conversation.thread.id,
+			)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			Some(aidash_server::database::lock_order::NonBlocking::Nowait),
+			thread_query,
+			None,
+		)
+		.await
+		.expect("the Thread row is free during the recall embedding");
+		let mut run_query = reinhardt::query::Query::select();
+		run_query
+			.expr(reinhardt::query::Expr::value(1_i32))
+			.from(reinhardt::query::Alias::new("task_executions"))
+			.and_where(
+				reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(member.id)),
+			);
+		aidash_server::database::lock_order::query_optional(
+			writer.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(
+				member.id,
+			)],
+			aidash_server::database::lock_order::LockMode::Update,
+			Some(aidash_server::database::lock_order::NonBlocking::Nowait),
+			run_query,
+			None,
+		)
+		.await
+		.expect("the Run row is free during the recall embedding");
 		writer.rollback().await.unwrap();
 		// A transaction held across the call would be idle for longer than
 		// 500 ms by now.

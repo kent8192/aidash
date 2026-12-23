@@ -22,7 +22,7 @@ use aidash_domain::{
 	memory::documents::{DocumentKind, DocumentPath, PersonalOwner, ProvenanceRef},
 	run_state::{RecoveryState, RunState, TerminalState},
 };
-use reinhardt::{core::exception::Error as FrameworkError, db::orm::Model};
+use reinhardt::{core::exception::Error as FrameworkError, db::orm::Model, query::ExprTrait as _};
 use rstest::rstest;
 use serde_json::json;
 use std::sync::Arc;
@@ -189,15 +189,47 @@ impl Fixture {
 			owner,
 		)
 		.await;
-		sqlx::query("INSERT INTO threads (id,tenant,node,title,revision,scratch_space_id,created_by) VALUES ($1,$2,$3,'Personal Discovery',1,$4,$5)")
-			.bind(thread)
-			.bind(TENANT)
-			.bind(self.node_a.as_str())
-			.bind(scratch)
-			.bind(owner)
-			.execute(driver)
+		{
+			let mut tx = self
+				.store
+				.pool
+				.begin(&aidash_application::tenancy::TEST_FIXTURE)
+				.await
+				.unwrap();
+			crate::database::lock_order::execute_fresh_row(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::Threads,
+				crate::database::lock_order::LockKey::Uuid(thread),
+				None,
+				|insert| {
+					insert
+						.columns(
+							[
+								"id",
+								"tenant",
+								"node",
+								"title",
+								"revision",
+								"scratch_space_id",
+								"created_by",
+							]
+							.map(reinhardt::query::Alias::new),
+						)
+						.values_panic([
+							reinhardt::query::Expr::value(thread),
+							reinhardt::query::Expr::value(TENANT),
+							reinhardt::query::Expr::value(self.node_a.as_str()),
+							reinhardt::query::Expr::value("Personal Discovery"),
+							reinhardt::query::Expr::value(1_i64),
+							reinhardt::query::Expr::value(scratch),
+							reinhardt::query::Expr::value(owner),
+						]);
+				},
+			)
 			.await
 			.unwrap();
+			tx.commit().await.unwrap();
+		}
 		sqlx::query(
 			"INSERT INTO authorization_threads (thread_id,tenant,owner_subject) VALUES ($1,$2,$3)",
 		)
@@ -208,14 +240,49 @@ impl Fixture {
 		.await
 		.unwrap();
 		let task = Uuid::new_v4();
-		sqlx::query("INSERT INTO tasks (id,tenant,thread_id,title,description,status,revision,created_by) VALUES ($1,$2,$3,'Investigate','Investigate','COMPLETED',1,$4)")
-			.bind(task)
-			.bind(TENANT)
-			.bind(thread)
-			.bind(owner)
-			.execute(driver)
+		{
+			let mut tx = self
+				.store
+				.pool
+				.begin(&aidash_application::tenancy::TEST_FIXTURE)
+				.await
+				.unwrap();
+			crate::database::lock_order::execute_fresh_row(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::Tasks,
+				crate::database::lock_order::LockKey::Uuid(task),
+				None,
+				|insert| {
+					insert
+						.columns(
+							[
+								"id",
+								"tenant",
+								"thread_id",
+								"title",
+								"description",
+								"status",
+								"revision",
+								"created_by",
+							]
+							.map(reinhardt::query::Alias::new),
+						)
+						.values_panic([
+							reinhardt::query::Expr::value(task),
+							reinhardt::query::Expr::value(TENANT),
+							reinhardt::query::Expr::value(thread),
+							reinhardt::query::Expr::value("Investigate"),
+							reinhardt::query::Expr::value("Investigate"),
+							reinhardt::query::Expr::value("COMPLETED"),
+							reinhardt::query::Expr::value(1_i64),
+							reinhardt::query::Expr::value(owner),
+						]);
+				},
+			)
 			.await
 			.unwrap();
+			tx.commit().await.unwrap();
+		}
 		let run = Uuid::new_v4();
 		let (phase, state) = if completed {
 			("COMPLETED", RunState::Completed(TerminalState {}))
@@ -223,18 +290,55 @@ impl Fixture {
 			("FAILED", RunState::Failed(TerminalState {}))
 		};
 		let pending = aidash_domain::run_state::encode(&state, &RecoveryState::default()).unwrap();
-		sqlx::query("INSERT INTO task_executions (id,tenant,task_id,thread_id,node,home_node,agent_id,agent_version,phase,pending,revision) VALUES ($1,$2,$3,$4,$5,$6,'fixture','1.0.0',$7,$8,1)")
-			.bind(run)
-			.bind(TENANT)
-			.bind(task)
-			.bind(thread)
-			.bind(self.node_a.as_str())
-			.bind(DEPLOYMENT)
-			.bind(phase)
-			.bind(pending)
-			.execute(driver)
+		{
+			let mut tx = self
+				.store
+				.pool
+				.begin(&aidash_application::tenancy::TEST_FIXTURE)
+				.await
+				.unwrap();
+			crate::database::lock_order::execute_fresh_row(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::TaskExecutions,
+				crate::database::lock_order::LockKey::Uuid(run),
+				None,
+				|insert| {
+					insert
+						.columns(
+							[
+								"id",
+								"tenant",
+								"task_id",
+								"thread_id",
+								"node",
+								"home_node",
+								"agent_id",
+								"agent_version",
+								"phase",
+								"pending",
+								"revision",
+							]
+							.map(reinhardt::query::Alias::new),
+						)
+						.values_panic([
+							reinhardt::query::Expr::value(run),
+							reinhardt::query::Expr::value(TENANT),
+							reinhardt::query::Expr::value(task),
+							reinhardt::query::Expr::value(thread),
+							reinhardt::query::Expr::value(self.node_a.as_str()),
+							reinhardt::query::Expr::value(DEPLOYMENT),
+							reinhardt::query::Expr::value("fixture"),
+							reinhardt::query::Expr::value("1.0.0"),
+							reinhardt::query::Expr::value(phase),
+							reinhardt::query::Expr::value(pending),
+							reinhardt::query::Expr::value(1_i64),
+						]);
+				},
+			)
 			.await
 			.unwrap();
+			tx.commit().await.unwrap();
+		}
 		let mut tx = self
 			.store
 			.pool
@@ -489,13 +593,31 @@ async fn promotion_preview_edit_independent_grants_and_deterministic_unshare(
 	// while keeping Personal original and Node B completely intact!
 	// A reader locks the source before the grant. While the Unshare waits for
 	// the source it must not hold the grant, or the two would block each other.
-	let mut reader = f.driver().begin().await.unwrap();
-	let pid: i32 =
-		sqlx::query_scalar("SELECT pg_backend_pid() FROM memory_sources WHERE id=$1 FOR SHARE")
-			.bind(promoted_a.source_id)
-			.fetch_one(&mut *reader)
-			.await
-			.unwrap();
+	let mut reader = f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	let pid: i32 = crate::database::lock_order::scalar_one(
+		reader.as_mut(),
+		crate::database::lock_order::LockResource::MemorySources,
+		vec![crate::database::lock_order::LockKey::Uuid(
+			promoted_a.source_id,
+		)],
+		crate::database::lock_order::LockMode::Share,
+		None,
+		reinhardt::query::Query::select()
+			.expr(reinhardt::query::Expr::cust("pg_backend_pid()"))
+			.from(reinhardt::query::Alias::new("memory_sources"))
+			.and_where(
+				reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
+					.eq(reinhardt::query::Expr::value(promoted_a.source_id)),
+			)
+			.to_owned(),
+	)
+	.await
+	.unwrap();
 	let unsharing = {
 		let (store, alice, grant) = (f.store.clone(), f.alice.clone(), promoted_a.grant_id);
 		tokio::spawn(async move { unshare(&store, alice, grant).await })
@@ -513,11 +635,26 @@ async fn promotion_preview_edit_independent_grants_and_deterministic_unshare(
 	})
 	.await
 	.expect("the Unshare waits for the source");
-	sqlx::query("SELECT 1 FROM memory_sharing_grants WHERE id=$1 FOR SHARE NOWAIT")
-		.bind(promoted_a.grant_id)
-		.execute(&mut *reader)
-		.await
-		.expect("the grant is free until the source is locked");
+	crate::database::lock_order::query_optional(
+		reader.as_mut(),
+		crate::database::lock_order::LockResource::MemorySharingGrants,
+		vec![crate::database::lock_order::LockKey::Uuid(
+			promoted_a.grant_id,
+		)],
+		crate::database::lock_order::LockMode::Share,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::Alias::new("id"))
+			.from(reinhardt::query::Alias::new("memory_sharing_grants"))
+			.and_where(
+				reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
+					.eq(reinhardt::query::Expr::value(promoted_a.grant_id)),
+			)
+			.to_owned(),
+		None,
+	)
+	.await
+	.expect("the grant is free until the source is locked");
 	reader.rollback().await.unwrap();
 	let unshared = unsharing.await.unwrap().unwrap();
 	assert_eq!(unshared.grant_id, promoted_a.grant_id);

@@ -129,15 +129,25 @@ pub(super) async fn decide(
 		.and_where(Expr::col("do_not_relearn").eq(false))
 		.and_where(Expr::col("status").ne("revoked"))
 		.order_by("id", Order::Asc);
-	if lock {
-		q.lock(LockType::Share);
-	}
+	let rows = if lock {
+		let ids: BTreeSet<Uuid> = refs.iter().map(|r| r.source_id).collect();
+		lock_order::late::query_all(
+			&mut **tx,
+			LockResource::MemorySources,
+			ids.into_iter().map(LockKey::Uuid).collect(),
+			LockMode::Share,
+			q,
+			Some("id"),
+		)
+		.await?
+	} else {
+		native::query(&q.to_string(PostgresQueryBuilder))
+			.fetch_all(&mut **tx)
+			.await?
+	};
 	let mut revisions = BTreeMap::<Uuid, i64>::new();
 	let mut epochs = BTreeMap::new();
-	for row in native::query(&q.to_string(PostgresQueryBuilder))
-		.fetch_all(&mut **tx)
-		.await?
-	{
+	for row in rows {
 		let id = row.try_get("id")?;
 		revisions.insert(id, row.try_get("source_revision")?);
 		epochs.insert(id, row.try_get("fence_epoch")?);
@@ -293,16 +303,19 @@ pub(crate) async fn hold_exclusively(
 	table: &'static str,
 	id: Uuid,
 ) -> Result<()> {
-	native::query(
-		&Query::select()
+	let resource = LockResource::from_table(table).ok_or(Error::Forbidden)?;
+	lock_order::late::query_optional(
+		&mut **tx,
+		resource,
+		vec![LockKey::Uuid(id)],
+		LockMode::NoKeyUpdate,
+		Query::select()
 			.column("id")
 			.from(table)
 			.and_where(Expr::col("tenant").eq(tenant))
 			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.lock(LockType::NoKeyUpdate)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_optional(&mut **tx)
 	.await?;
 	Ok(())
 }
@@ -466,7 +479,10 @@ pub(crate) async fn withdraw(tx: &mut Tx, tenant: &str, id: Uuid, action: Kind) 
 		}
 	}
 	let mut indexes = BTreeMap::new();
-	for mut doc in documents(tx, tenant, affected.keys().copied().collect()).await? {
+	let mut docs = documents(tx, tenant, affected.keys().copied().collect()).await?;
+	// The order in which several document rows are locked.
+	docs.sort_unstable_by_key(|doc| doc.id);
+	for mut doc in docs {
 		let owner = scope(&doc)?;
 		if fence.subject.is_some() && subject(&owner) != fence.subject.as_deref() {
 			continue;
@@ -591,14 +607,22 @@ pub(crate) async fn delete_inputs(
 		.and_where(Expr::col("tenant").eq(tenant))
 		.and_where(Expr::col("do_not_relearn").eq(false))
 		.cond_where(affected)
-		.order_by("id", Order::Asc)
-		// Each withdrawal also locks indexes. Hold every source before the first
-		// index, and every index before the first withdrawal, because that is the
-		// order of an edit and of another deletion.
-		.lock(LockType::NoKeyUpdate);
-	let withdrawn = native::query_scalar::<Uuid>(&q.to_string(PostgresQueryBuilder))
-		.scalar_all(&mut **tx)
-		.await?;
+		.order_by("id", Order::Asc);
+	// Each withdrawal also locks indexes. Hold every source before the first
+	// index, and every index before the first withdrawal, because that is the
+	// order of an edit and of another deletion.
+	let withdrawn = lock_order::late::query_all(
+		&mut **tx,
+		LockResource::MemorySources,
+		vec![LockKey::All],
+		LockMode::NoKeyUpdate,
+		q,
+		Some("id"),
+	)
+	.await?
+	.iter()
+	.map(|row| row.try_get("id"))
+	.collect::<Result<Vec<Uuid>>>()?;
 	lock_indexes(tx, tenant, &withdrawn, &Kind::Deletion).await?;
 	for id in withdrawn {
 		withdraw(tx, tenant, id, Kind::Deletion).await?;

@@ -34,6 +34,7 @@ fn request_timeout(path: &str) -> Duration {
 impl RunnerHttp {
 	async fn raw_request(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		method: &str,
 		path: &str,
 		body: Option<&Value>,
@@ -51,10 +52,15 @@ impl RunnerHttp {
 		if let Some(body) = body {
 			request = request.json(body);
 		}
-		let response = request.send().await.map_err(crate::http_error)?;
-		let status = response.status();
-		let value: Value = crate::response::json(response, MAX_RUNNER_RESPONSE_BYTES).await?;
-		Ok((status, value))
+		outside
+			.exclusive(async || {
+				let response = request.send().await.map_err(crate::http_error)?;
+				let status = response.status();
+				let value: Value =
+					crate::response::json(response, MAX_RUNNER_RESPONSE_BYTES).await?;
+				Ok((status, value))
+			})
+			.await
 	}
 }
 /// The text of a Runner rejection. `/v1` routes answer `{"error"}`; `/v2`
@@ -67,7 +73,13 @@ fn rejection(value: &Value) -> Option<&str> {
 
 #[async_trait]
 impl RunnerTransport for RunnerHttp {
-	async fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+	async fn request(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		method: &str,
+		path: &str,
+		body: Option<&Value>,
+	) -> Result<Value> {
 		// Reject retired paths even when the peer still serves the old API.
 		if path.starts_with("/v1/")
 			&& matches!(
@@ -76,7 +88,7 @@ impl RunnerTransport for RunnerHttp {
 			) {
 			return Err(Error::Forbidden);
 		}
-		let (status, value) = self.raw_request(method, path, body).await?;
+		let (status, value) = self.raw_request(outside, method, path, body).await?;
 		if status == reqwest::StatusCode::NOT_FOUND
 			&& ((path.starts_with("/v2/document-jobs/")
 				&& rejection(&value) == Some("operation unavailable")
@@ -105,7 +117,7 @@ impl RunnerTransport for RunnerHttp {
 }
 mod execution_pod;
 pub use execution_pod::{
-	ThreadWipePrecondition, ThreadWipeProbe, ThreadWipeStatus, VolumePresence,
+	SnapshotStream, ThreadWipePrecondition, ThreadWipeProbe, ThreadWipeStatus, VolumePresence,
 };
 
 mod space_base_staging;

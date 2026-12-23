@@ -604,6 +604,23 @@ async fn defer_inputs(s: &Scenario, run: Uuid, deferred: bool) {
 	tx.commit().await.unwrap();
 }
 
+/// Say whether a worker has fenced the input ledger of the unleased `run`.
+async fn fence_inputs(s: &Scenario, run: Uuid, ready: bool) {
+	let mut tx = s.runtime.store.pool.fixture_driver().begin().await.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let changed = sqlx::query("UPDATE task_executions SET ledger_worker_ready = $2 WHERE id = $1")
+		.bind(run)
+		.bind(ready)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	assert_eq!(changed.rows_affected(), 1);
+	tx.commit().await.unwrap();
+}
+
 /// Whether `run` is parked on its own Conductor Request.
 fn parked_on_request(run: &Run) -> bool {
 	run.phase() == RunPhase::Waiting && run.recovery.conductor_request.is_some()
@@ -1171,9 +1188,33 @@ async fn a_pending_delivery_never_resumes_the_participant_on_an_unrelated_input(
 	);
 	assert!(replies_to(&s, asker.id).await.is_empty());
 	assert_eq!(prompts(&shared, "a").len(), calls);
-	// Input admission returns; the Card sweep delivers the owed reply, and
-	// it arrives before the next turn.
+	// Input admission returns, and a wait is checked before the next sweep. The
+	// check itself delivers the owed reply and then relies on the Run it went
+	// to, in one transaction that takes that Run's row once (ADR 0256). Both
+	// waits roll back.
 	defer_inputs(&s, asker.id, false).await;
+	for ready in [true, false] {
+		fence_inputs(&s, asker.id, ready).await;
+		assert_eq!(
+			testing::conductor_wait(
+				&s.runtime,
+				s.run,
+				Some(AbandoningWait::TeamWait),
+				&[asker.task_id],
+			)
+			.await
+			.unwrap(),
+			None,
+			"the asker is about to read its reply (ready: {ready})"
+		);
+		let note = testing::participant_wait(&s.runtime, asker.id, request)
+			.await
+			.unwrap()
+			.expect_err("the check has just delivered the reply");
+		assert!(note.contains("Start with page 2."), "{note}");
+		assert!(replies_to(&s, asker.id).await.is_empty());
+	}
+	// The Card sweep delivers it for good, and it arrives before the next turn.
 	testing::reconcile_pass(&s.runtime).await.unwrap();
 	drive(&s, "the Participant resumes with its reply", || async {
 		prompts(&shared, "a").len() > calls

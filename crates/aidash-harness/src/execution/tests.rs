@@ -3,7 +3,10 @@ use aidash_application::{
 	Error,
 	ports::ExecutionRecoveryStore,
 	recovery::{AuthorityFailure, ExecutionFailure},
-	task_group::{DisposalHold, current_disposal_hold, current_drain_supervisor},
+	task_group::{
+		CleanupOwner, DisposalHold, current_disposal_hold, current_drain_supervisor,
+		try_spawn_independent_root,
+	},
 };
 use aidash_domain::{
 	RecoveryState, Run, RunControl, RunMetadata, RunState, StateVersion, ThinkingState,
@@ -34,8 +37,10 @@ struct Leases {
 	/// and hands out that task's hold, which stands for its rollback.
 	rollback: Mutex<Option<tokio::sync::oneshot::Sender<DisposalHold>>>,
 	panics: bool,
+	run_drains: Arc<aidash_application::task_group::RunDrains>,
 }
-fn base_leases() -> Leases {
+#[fixture]
+fn leases() -> Leases {
 	Leases {
 		trace: Arc::new(Mutex::new(vec![])),
 		run: Uuid::new_v4(),
@@ -46,11 +51,8 @@ fn base_leases() -> Leases {
 		renewed: None,
 		rollback: Mutex::new(None),
 		panics: false,
+		run_drains: Arc::new(aidash_application::task_group::RunDrains::new()),
 	}
-}
-#[fixture]
-fn leases() -> Arc<Leases> {
-	Arc::new(base_leases())
 }
 #[async_trait]
 impl WorkerLeases for Leases {
@@ -111,6 +113,33 @@ impl WorkerLeases for Leases {
 			.unwrap()
 			.pop_front()
 			.unwrap_or(Ok(RunControl::Active))
+	}
+	async fn try_claim_run(
+		&self,
+		run: Uuid,
+		claim_revision: i64,
+		claim_token: Uuid,
+	) -> Option<aidash_application::task_group::AdmittedRun> {
+		self.run_drains
+			.try_claim_run(run, claim_revision, claim_token)
+			.await
+	}
+	fn service_drain(
+		&self,
+		name: &'static str,
+	) -> Arc<tokio::sync::Mutex<aidash_application::task_group::DrainSupervisor>> {
+		self.run_drains.service_slot(name)
+	}
+	fn worker_slot_drain(
+		&self,
+		slot: usize,
+	) -> Arc<tokio::sync::Mutex<aidash_application::task_group::DrainSupervisor>> {
+		self.run_drains.worker_slot_for(slot)
+	}
+	fn worker_drain(
+		&self,
+	) -> Arc<tokio::sync::Mutex<aidash_application::task_group::DrainSupervisor>> {
+		self.run_drains.worker_slot()
 	}
 }
 
@@ -269,7 +298,7 @@ impl WorkerStep for Scope {
 		self.trace.lock().unwrap().push("admit");
 		Ok(())
 	}
-	async fn invoke(&mut self, _: Uuid) -> Result<()> {
+	async fn invoke(&mut self, _outside: &mut OutsideTx, _: Uuid) -> Result<()> {
 		self.trace.lock().unwrap().push("invoke");
 		if self.blocked {
 			std::future::pending().await
@@ -309,18 +338,14 @@ impl WorkerStep for Scope {
 
 #[rstest]
 #[tokio::test(start_paused = true)]
-async fn transient_renewal_retries_use_capped_exponential_delay(leases: Arc<Leases>) {
+async fn transient_renewal_retries_use_capped_exponential_delay(leases: Leases) {
 	// Arrange: transient visibility failures retain the original committed token.
 	*leases.renewals.lock().unwrap() = (0..5)
 		.map(|_| Err(Error::TransactionPending))
 		.chain([Ok(true)])
 		.collect();
 	// Act
-	assert!(
-		renew(leases.as_ref(), leases.run, Uuid::nil(), 60)
-			.await
-			.unwrap()
-	);
+	assert!(renew(&leases, leases.run, Uuid::nil(), 60).await.unwrap());
 	// Assert
 	let times = leases.times.lock().unwrap();
 	let delays: Vec<_> = times
@@ -341,14 +366,14 @@ async fn transient_renewal_retries_use_capped_exponential_delay(leases: Arc<Leas
 
 #[rstest]
 #[tokio::test(start_paused = true)]
-async fn permanent_renewal_failure_is_not_retried(leases: Arc<Leases>) {
+async fn permanent_renewal_failure_is_not_retried(leases: Leases) {
 	leases
 		.renewals
 		.lock()
 		.unwrap()
 		.push_back(Err(Error::Forbidden));
 	assert!(matches!(
-		renew(leases.as_ref(), leases.run, Uuid::nil(), 60).await,
+		renew(&leases, leases.run, Uuid::nil(), 60).await,
 		Err(Error::Forbidden)
 	));
 	assert_eq!(*leases.trace.lock().unwrap(), ["renew"]);
@@ -356,22 +381,39 @@ async fn permanent_renewal_failure_is_not_retried(leases: Arc<Leases>) {
 
 #[rstest]
 #[tokio::test(start_paused = true)]
-async fn pending_renewal_does_not_stop_the_step_from_committing() {
+async fn pending_renewal_does_not_stop_the_step_from_committing(mut leases: Leases) {
 	// Arrange: the renewal cannot finish until the step releases its row lock.
 	let entered = Arc::new(tokio::sync::Notify::new());
-	let leases = Arc::new(Leases {
-		blocked_renewal: Some(entered.clone()),
-		..base_leases()
-	});
-	let work = async {
-		entered.notified().await;
-		leases.trace.lock().unwrap().push("commit");
-		Ok(77)
-	};
+	leases.blocked_renewal = Some(entered.clone());
+	let trace = leases.trace.clone();
+	let trace_check = leases.trace.clone();
+	let run = leases.run;
 	// Act: the committed result must finish without waiting for the renewal.
 	let result = tokio::time::timeout(
 		Duration::from_secs(2),
-		keepalive(work, leases.clone(), leases.run, Uuid::nil(), 3),
+		OutsideTx::with_owner(OutsideTx::with_root(
+			|_| {},
+			async move |outside| {
+				let admitted = leases.try_claim_run(run, 1, Uuid::nil()).await.unwrap();
+				keepalive(
+					outside,
+					admitted,
+					aidash_application::ports::execution::worker::noop_task_scope(),
+					move |_child| {
+						Box::pin(async move {
+							entered.notified().await;
+							trace.lock().unwrap().push("commit");
+							Ok(77)
+						})
+					},
+					Arc::new(leases),
+					run,
+					Uuid::nil(),
+					3,
+				)
+				.await
+			},
+		)),
 	)
 	.await
 	.expect("the step must progress while its renewal is pending")
@@ -379,39 +421,53 @@ async fn pending_renewal_does_not_stop_the_step_from_committing() {
 	// Assert: completion also cancels the pending database operation.
 	assert!(matches!(result, Completion::Completed(Ok(77))));
 	assert_eq!(
-		*leases.trace.lock().unwrap(),
+		*trace_check.lock().unwrap(),
 		["renew", "commit", "renew-cancelled"]
 	);
 }
 
 #[rstest]
 #[tokio::test(start_paused = true)]
-async fn released_step_owner_cancels_without_lookup_resume_or_recovery(leases: Arc<Leases>) {
+async fn released_step_owner_cancels_without_lookup_resume_or_recovery(leases: Leases) {
 	let mut scope = Scope::new(&leases);
 	scope.blocked = true;
 	leases.renewals.lock().unwrap().push_back(Ok(false));
-	advance(Box::new(scope), leases.clone(), Uuid::nil(), 3)
-		.await
-		.unwrap();
+	let trace = leases.trace.clone();
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async move |outside| {
+			advance(outside, Box::new(scope), Arc::new(leases), Uuid::nil(), 3).await
+		},
+	))
+	.await
+	.unwrap();
 	assert_eq!(
-		*leases.trace.lock().unwrap(),
+		*trace.lock().unwrap(),
 		["cancel", "admit", "invoke", "renew", "drop"]
 	);
 }
 
 #[rstest]
 #[tokio::test]
-async fn recovery_reads_committed_state_after_visibility_resumes(leases: Arc<Leases>) {
-	advance(
-		Box::new(Scope::new(&leases)),
-		leases.clone(),
-		Uuid::nil(),
-		60,
-	)
+async fn recovery_reads_committed_state_after_visibility_resumes(leases: Leases) {
+	let trace = leases.trace.clone();
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async move |outside| {
+			advance(
+				outside,
+				Box::new(Scope::new(&leases)),
+				Arc::new(leases),
+				Uuid::nil(),
+				60,
+			)
+			.await
+		},
+	))
 	.await
 	.unwrap();
 	assert_eq!(
-		*leases.trace.lock().unwrap(),
+		*trace.lock().unwrap(),
 		[
 			"cancel", "admit", "invoke", "finish", "resume", "recover", "pause", "drop"
 		]
@@ -420,16 +476,20 @@ async fn recovery_reads_committed_state_after_visibility_resumes(leases: Arc<Lea
 
 #[rstest]
 #[tokio::test(start_paused = true)]
-async fn placement_yields_only_after_rollback_without_database_renewal_or_failure(
-	leases: Arc<Leases>,
-) {
+async fn placement_yields_only_after_rollback_without_database_renewal_or_failure(leases: Leases) {
 	let mut scope = Scope::new(&leases);
 	scope.placement = Some(Uuid::new_v4());
-	advance(Box::new(scope), leases.clone(), Uuid::nil(), 60)
-		.await
-		.unwrap();
+	let trace = leases.trace.clone();
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async move |outside| {
+			advance(outside, Box::new(scope), Arc::new(leases), Uuid::nil(), 60).await
+		},
+	))
+	.await
+	.unwrap();
 	assert_eq!(
-		*leases.trace.lock().unwrap(),
+		*trace.lock().unwrap(),
 		[
 			"cancel", "admit", "invoke", "finish", "resume", "defer", "drop"
 		]
@@ -440,7 +500,7 @@ async fn placement_yields_only_after_rollback_without_database_renewal_or_failur
 /// database, before it records the failure, so the worker keeps its Run (#786).
 #[rstest]
 #[tokio::test(start_paused = true)]
-async fn a_step_failed_by_an_outage_renews_before_it_records_the_failure(leases: Arc<Leases>) {
+async fn a_step_failed_by_an_outage_renews_before_it_records_the_failure(leases: Leases) {
 	// Arrange
 	leases
 		.renewals
@@ -450,12 +510,18 @@ async fn a_step_failed_by_an_outage_renews_before_it_records_the_failure(leases:
 	let mut scope = Scope::new(&leases);
 	scope.outage = true;
 	// Act
-	advance(Box::new(scope), leases.clone(), Uuid::nil(), 60)
-		.await
-		.unwrap();
+	let trace = leases.trace.clone();
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async move |outside| {
+			advance(outside, Box::new(scope), Arc::new(leases), Uuid::nil(), 60).await
+		},
+	))
+	.await
+	.unwrap();
 	// Assert
 	assert_eq!(
-		*leases.trace.lock().unwrap(),
+		*trace.lock().unwrap(),
 		[
 			"cancel", "admit", "invoke", "finish", "renew", "renew", "resume", "recover", "save",
 			"drop"
@@ -465,14 +531,20 @@ async fn a_step_failed_by_an_outage_renews_before_it_records_the_failure(leases:
 
 #[rstest]
 #[tokio::test]
-async fn expired_lease_conflict_reclaims_and_retries_without_recovery(leases: Arc<Leases>) {
+async fn expired_lease_conflict_reclaims_and_retries_without_recovery(leases: Leases) {
 	let mut scope = Scope::new(&leases);
 	scope.lease_lost = true;
-	advance(Box::new(scope), leases.clone(), Uuid::nil(), 60)
-		.await
-		.unwrap();
+	let trace = leases.trace.clone();
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async move |outside| {
+			advance(outside, Box::new(scope), Arc::new(leases), Uuid::nil(), 60).await
+		},
+	))
+	.await
+	.unwrap();
 	assert_eq!(
-		*leases.trace.lock().unwrap(),
+		*trace.lock().unwrap(),
 		[
 			"cancel", "admit", "invoke", "finish", "renew", "resume", "recover", "save", "drop"
 		]
@@ -482,40 +554,53 @@ async fn expired_lease_conflict_reclaims_and_retries_without_recovery(leases: Ar
 /// If another worker took the Run while the step failed, the failure is theirs.
 #[rstest]
 #[tokio::test(start_paused = true)]
-async fn a_step_failed_by_an_outage_leaves_a_run_taken_over(leases: Arc<Leases>) {
+async fn a_step_failed_by_an_outage_leaves_a_run_taken_over(leases: Leases) {
 	// Arrange
 	leases.renewals.lock().unwrap().push_back(Ok(false));
 	let mut scope = Scope::new(&leases);
 	scope.outage = true;
 	// Act
-	advance(Box::new(scope), leases.clone(), Uuid::nil(), 60)
-		.await
-		.unwrap();
+	let trace = leases.trace.clone();
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async move |outside| {
+			advance(outside, Box::new(scope), Arc::new(leases), Uuid::nil(), 60).await
+		},
+	))
+	.await
+	.unwrap();
 	// Assert
 	assert_eq!(
-		*leases.trace.lock().unwrap(),
+		*trace.lock().unwrap(),
 		["cancel", "admit", "invoke", "finish", "renew", "drop"]
 	);
 }
 
 #[rstest]
 #[tokio::test]
-async fn failed_visibility_resume_prevents_recovery(leases: Arc<Leases>) {
+async fn failed_visibility_resume_prevents_recovery(leases: Leases) {
 	let mut scope = Scope::new(&leases);
 	scope.resume_failed = true;
+	let trace = leases.trace.clone();
 	assert!(matches!(
-		advance(Box::new(scope), leases.clone(), Uuid::nil(), 60).await,
+		OutsideTx::with_owner(OutsideTx::with_root(
+			|_| {},
+			async move |outside| {
+				advance(outside, Box::new(scope), Arc::new(leases), Uuid::nil(), 60).await
+			}
+		))
+		.await,
 		Err(Error::TransactionPending)
 	));
 	assert_eq!(
-		*leases.trace.lock().unwrap(),
+		*trace.lock().unwrap(),
 		["cancel", "admit", "invoke", "finish", "resume", "drop"]
 	);
 }
 
 #[rstest]
 #[tokio::test(start_paused = true)]
-async fn committed_control_read_errors_do_not_cancel_inference(leases: Arc<Leases>) {
+async fn committed_control_read_errors_do_not_cancel_inference(leases: Leases) {
 	*leases.controls.lock().unwrap() = VecDeque::from([
 		Err(Error::Unavailable("database offline".into())),
 		Ok(RunControl::Active),
@@ -523,9 +608,7 @@ async fn committed_control_read_errors_do_not_cancel_inference(leases: Arc<Lease
 		Ok(RunControl::Cancelled),
 	]);
 	let started = Instant::now();
-	wait_for_cancellation(leases.as_ref(), leases.run)
-		.await
-		.unwrap();
+	wait_for_cancellation(&leases, leases.run).await.unwrap();
 	assert_eq!(started.elapsed(), Duration::from_millis(750));
 	assert_eq!(
 		*leases.trace.lock().unwrap(),
@@ -541,22 +624,41 @@ impl Drop for Probe {
 }
 #[rstest]
 #[tokio::test(start_paused = true)]
-async fn terminal_heartbeat_uses_claimed_run_and_cancels_lost_work(leases: Arc<Leases>) {
+async fn terminal_heartbeat_uses_claimed_run_and_cancels_lost_work(leases: Leases) {
 	let dropped = Arc::new(AtomicBool::new(false));
 	let probe = Probe(dropped.clone());
-	let work = async move {
-		let _probe = probe;
-		std::future::pending::<Result<()>>().await
-	};
 	leases.renewals.lock().unwrap().push_back(Ok(false));
+	let trace = leases.trace.clone();
+	let run = leases.run;
 	assert!(matches!(
-		keepalive(work, leases.clone(), leases.run, Uuid::nil(), 3)
-			.await
-			.unwrap(),
+		OutsideTx::with_owner(OutsideTx::with_root(
+			|_| {},
+			async move |outside| {
+				let admitted = leases.try_claim_run(run, 1, Uuid::nil()).await.unwrap();
+				keepalive(
+					outside,
+					admitted,
+					aidash_application::ports::execution::worker::noop_task_scope(),
+					move |_child| {
+						Box::pin(async move {
+							let _probe = probe;
+							std::future::pending::<Result<()>>().await
+						})
+					},
+					Arc::new(leases),
+					run,
+					Uuid::nil(),
+					3,
+				)
+				.await
+			}
+		))
+		.await
+		.unwrap(),
 		Completion::Lost
 	));
 	assert!(dropped.load(Ordering::Acquire));
-	assert_eq!(*leases.trace.lock().unwrap(), ["renew"]);
+	assert_eq!(*trace.lock().unwrap(), ["renew"]);
 }
 
 struct Burst(Mutex<VecDeque<RunMetadata>>);
@@ -583,7 +685,7 @@ impl TerminalRepository for Burst {
 }
 #[rstest]
 #[tokio::test(start_paused = true)]
-async fn terminal_delivery_drains_a_burst_without_per_run_sleep(leases: Arc<Leases>) {
+async fn terminal_delivery_drains_a_burst_without_per_run_sleep(leases: Leases) {
 	let burst = (0..24)
 		.map(|_| RunMetadata {
 			node: "brave-otter-k3m9q2xa".parse().unwrap(),
@@ -608,12 +710,19 @@ async fn terminal_delivery_drains_a_burst_without_per_run_sleep(leases: Arc<Leas
 		.collect();
 	let repository = Arc::new(Burst(Mutex::new(burst)));
 	let (stop, stopping) = watch::channel(false);
-	let delivery = tokio::spawn(deliver_terminal_until(
-		repository.clone(),
-		leases,
-		30,
-		stopping,
-	));
+	let delivery = tokio::spawn({
+		let repository = repository.clone();
+		async move {
+			let leases = Arc::new(leases);
+			OutsideTx::with_owner(OutsideTx::with_root(
+				|_| {},
+				async move |outside| {
+					deliver_terminal_until(outside, repository, leases, 30, stopping).await
+				},
+			))
+			.await
+		}
+	});
 	let drained = tokio::time::timeout(TERMINAL_IDLE, async {
 		while !repository.0.lock().unwrap().is_empty() {
 			tokio::time::sleep(Duration::from_millis(1)).await;
@@ -681,14 +790,36 @@ async fn isolated_step_waits_for_active_steps_and_blocks_new_steps() {
 
 #[rstest]
 #[tokio::test(start_paused = true)]
-async fn lease_is_renewed_while_waiting_for_isolation(leases: Arc<Leases>) {
-	let gate = RwLock::new(());
+async fn lease_is_renewed_while_waiting_for_isolation(leases: Leases) {
+	let gate = Arc::new(RwLock::new(()));
 	let normal = gate.read().await;
-	let work = step_with_gate(&gate, true, async { Ok(()) });
-	let supervised = keepalive(work, leases.clone(), leases.run, Uuid::nil(), 3);
+	let work_gate = gate.clone();
+	let trace = leases.trace.clone();
+	let run = leases.run;
+	let supervised = OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async move |outside| {
+			let admitted = leases.try_claim_run(run, 1, Uuid::nil()).await.unwrap();
+			keepalive(
+				outside,
+				admitted,
+				aidash_application::ports::execution::worker::noop_task_scope(),
+				move |_child| {
+					Box::pin(
+						async move { step_with_gate(&work_gate, true, async { Ok(()) }).await },
+					)
+				},
+				Arc::new(leases),
+				run,
+				Uuid::nil(),
+				3,
+			)
+			.await
+		},
+	));
 	tokio::pin!(supervised);
 	tokio::select! { _ = &mut supervised => panic!("isolated step ran early"), _ = tokio::time::sleep(Duration::from_secs(2)) => {} }
-	assert!(leases.trace.lock().unwrap().contains(&"renew"));
+	assert!(trace.lock().unwrap().contains(&"renew"));
 	drop(normal);
 	assert!(matches!(
 		supervised.await.unwrap(),
@@ -698,19 +829,42 @@ async fn lease_is_renewed_while_waiting_for_isolation(leases: Arc<Leases>) {
 
 #[rstest]
 #[tokio::test(start_paused = true)]
-async fn lost_lease_cancels_a_step_waiting_for_isolation(leases: Arc<Leases>) {
-	let gate = RwLock::new(());
+async fn lost_lease_cancels_a_step_waiting_for_isolation(leases: Leases) {
+	let gate = Arc::new(RwLock::new(()));
 	let normal = gate.read().await;
 	*leases.renewals.lock().unwrap() = [Ok(false)].into_iter().collect();
-	let started = AtomicBool::new(false);
-	let work = step_with_gate(&gate, true, async {
-		started.store(true, Ordering::Release);
-		Ok(())
-	});
+	let started = Arc::new(AtomicBool::new(false));
+	let started_flag = started.clone();
+	let work_gate = gate.clone();
+	let run = leases.run;
 	assert!(matches!(
-		keepalive(work, leases.clone(), leases.run, Uuid::nil(), 3)
-			.await
-			.unwrap(),
+		OutsideTx::with_owner(OutsideTx::with_root(
+			|_| {},
+			async move |outside| {
+				let admitted = leases.try_claim_run(run, 1, Uuid::nil()).await.unwrap();
+				keepalive(
+					outside,
+					admitted,
+					aidash_application::ports::execution::worker::noop_task_scope(),
+					move |_child| {
+						Box::pin(async move {
+							step_with_gate(&work_gate, true, async move {
+								started_flag.store(true, Ordering::Release);
+								Ok(())
+							})
+							.await
+						})
+					},
+					Arc::new(leases),
+					run,
+					Uuid::nil(),
+					3,
+				)
+				.await
+			}
+		))
+		.await
+		.unwrap(),
 		Completion::Lost
 	));
 	assert!(!started.load(Ordering::Acquire));
@@ -720,20 +874,40 @@ async fn lost_lease_cancels_a_step_waiting_for_isolation(leases: Arc<Leases>) {
 
 #[rstest]
 #[tokio::test(start_paused = true)]
-async fn isolated_step_is_charged_only_after_it_holds_the_gate(leases: Arc<Leases>) {
-	let gate = RwLock::new(());
+async fn isolated_step_is_charged_only_after_it_holds_the_gate(leases: Leases) {
+	let gate: &'static RwLock<()> = Box::leak(Box::new(RwLock::new(())));
 	let normal = gate.read().await;
 	let mut scope = Scope::new(&leases);
 	scope.lease_recoveries = 1;
-	let step = advance_step(&gate, Box::new(scope), leases.clone(), Uuid::nil(), 3);
+	let trace = leases.trace.clone();
+	let step = OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async move |outside| {
+			let meta = scope.metadata();
+			let admitted = leases
+				.try_claim_run(meta.id, meta.revision, Uuid::nil())
+				.await
+				.unwrap();
+			advance_step(
+				outside,
+				admitted,
+				gate,
+				Box::new(scope),
+				Arc::new(leases),
+				Uuid::nil(),
+				3,
+			)
+			.await
+		},
+	));
 	tokio::pin!(step);
 	// A claim waiting behind another step must not be charged: if the process
 	// dies now, its next claim leaves the count unchanged.
 	tokio::select! { _ = &mut step => panic!("isolated step ran early"), _ = tokio::time::sleep(Duration::from_secs(2)) => {} }
-	assert!(!leases.trace.lock().unwrap().contains(&"charge"));
+	assert!(!trace.lock().unwrap().contains(&"charge"));
 	drop(normal);
 	step.await.unwrap();
-	let trace = leases.trace.lock().unwrap();
+	let trace = trace.lock().unwrap();
 	let steps: Vec<_> = trace
 		.iter()
 		.filter(|event| **event != "renew")
@@ -744,22 +918,38 @@ async fn isolated_step_is_charged_only_after_it_holds_the_gate(leases: Arc<Lease
 
 #[rstest]
 #[tokio::test]
-async fn ordinary_step_is_never_charged(leases: Arc<Leases>) {
-	advance_step(
-		&RwLock::new(()),
-		Box::new(Scope::new(&leases)),
-		leases.clone(),
-		Uuid::nil(),
-		60,
-	)
+async fn ordinary_step_is_never_charged(leases: Leases) {
+	let gate: &'static RwLock<()> = Box::leak(Box::new(RwLock::new(())));
+	let trace = leases.trace.clone();
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async move |outside| {
+			let scope = Scope::new(&leases);
+			let meta = scope.metadata();
+			let admitted = leases
+				.try_claim_run(meta.id, meta.revision, Uuid::nil())
+				.await
+				.unwrap();
+			advance_step(
+				outside,
+				admitted,
+				gate,
+				Box::new(scope),
+				Arc::new(leases),
+				Uuid::nil(),
+				60,
+			)
+			.await
+		},
+	))
 	.await
 	.unwrap();
-	assert!(!leases.trace.lock().unwrap().contains(&"charge"));
+	assert!(!trace.lock().unwrap().contains(&"charge"));
 }
 
 #[rstest]
 #[tokio::test(start_paused = true)]
-async fn step_log_distinguishes_a_lost_lease_from_concurrent_tool_time(leases: Arc<Leases>) {
+async fn step_log_distinguishes_a_lost_lease_from_concurrent_tool_time(leases: Leases) {
 	use aidash_domain::RunPhase;
 	use tokio::time::{advance as tick, sleep};
 
@@ -782,12 +972,16 @@ async fn step_log_distinguishes_a_lost_lease_from_concurrent_tool_time(leases: A
 		.with_writer(move || writer.clone())
 		.finish();
 	let _capture = tracing::subscriber::set_default(subscriber);
+	let leases = Arc::new(leases);
 	let mut step = Scope::new(&leases);
 	step.blocked = true;
 	leases.renewals.lock().unwrap().push_back(Ok(false));
 	timings::with_lease(
 		Duration::from_millis(23),
-		advance(Box::new(step), leases.clone(), Uuid::nil(), 3),
+		OutsideTx::with_owner(OutsideTx::with_root(|_| {}, {
+			let leases = leases.clone();
+			async move |outside| advance(outside, Box::new(step), leases, Uuid::nil(), 3).await
+		})),
 	)
 	.await
 	.unwrap();
@@ -823,20 +1017,40 @@ async fn step_log_distinguishes_a_lost_lease_from_concurrent_tool_time(leases: A
 	.await
 	.unwrap();
 
+	// Calls on tasks of their own time into the parent's step: an overlap
+	// counts once, and an aborted call keeps the time it took.
+	timings::record(RunPhase::ToolCall, 4, async {
+		let finished =
+			tokio::spawn(timings::share().during(timings::tool(sleep(Duration::from_millis(7)))));
+		let aborted =
+			tokio::spawn(timings::share().during(timings::tool(std::future::pending::<()>())));
+		finished.await.unwrap();
+		tick(Duration::from_millis(4)).await;
+		aborted.abort();
+		assert!(aborted.await.unwrap_err().is_cancelled());
+		Ok(())
+	})
+	.await
+	.unwrap();
+
 	// A durable placement wait returns Ok to release the worker. It must
 	// still be distinguishable from an ordinary step without inference.
 	let mut deferred = Scope::new(&leases);
+	deferred.run.revision = 2;
 	deferred.placement = Some(Uuid::new_v4());
-	advance(Box::new(deferred), leases.clone(), Uuid::nil(), 60)
-		.await
-		.unwrap();
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async move |outside| advance(outside, Box::new(deferred), leases, Uuid::nil(), 60).await,
+	))
+	.await
+	.unwrap();
 
 	let output = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
 	let lines: Vec<_> = output
 		.lines()
 		.filter(|line| line.contains("worker step timings"))
 		.collect();
-	assert_eq!(lines.len(), 4, "{output}");
+	assert_eq!(lines.len(), 5, "{output}");
 	assert!(
 		lines[0].contains("lease_ms=23") && lines[0].contains("no_model_reason=\"lease_lost\""),
 		"{output}"
@@ -859,78 +1073,264 @@ async fn step_log_distinguishes_a_lost_lease_from_concurrent_tool_time(leases: A
 	);
 	assert!(lines[2].contains("tool_calls=0"), "{output}");
 	assert!(
-		lines[3].contains("outcome=\"placement_wait\"")
-			&& lines[3].contains("no_model_reason=\"placement_wait\""),
+		lines[3].contains("tool_calls=2") && lines[3].contains("tool_call_ms=11"),
 		"{output}"
+	);
+	assert!(
+		lines[4].contains("outcome=\"placement_wait\"")
+			&& lines[4].contains("no_model_reason=\"placement_wait\""),
+		"{output}"
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn keepalive_drop_holds_run_drain_until_blocked_child_cleans_up_and_guards_successor(
+	leases: Leases,
+) {
+	let leases = Arc::new(leases);
+	let run = leases.run;
+	let run_drains = leases.run_drains.clone();
+	let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+	let (cleanup_done_tx, cleanup_done_rx) = tokio::sync::oneshot::channel();
+	let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+
+	let admitted = run_drains.try_claim_run(run, 1, Uuid::nil()).await.unwrap();
+	let active_sup = admitted.supervisor().clone();
+	let work_leases = leases.clone();
+	let mut parent = Box::pin(OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async move |outside| {
+			keepalive(
+				outside,
+				admitted,
+				aidash_application::ports::execution::worker::noop_task_scope(),
+				move |_child| {
+					Box::pin(async move {
+						let hold = aidash_application::task_group::current_disposal_hold()
+							.expect("keepalive work must hold a DrainSupervisor DisposalHold");
+						let _ = entered_tx.send(());
+						tokio::spawn(async move {
+							let _ = release_rx.await;
+							drop(hold);
+							let _ = cleanup_done_tx.send(());
+						});
+						std::future::pending::<Result<()>>().await
+					})
+				},
+				work_leases,
+				run,
+				Uuid::nil(),
+				60,
+			)
+			.await
+		},
+	)));
+
+	tokio::select! {
+		outcome = &mut parent => panic!("keepalive finished unexpectedly: ok={}", outcome.is_ok()),
+		res = entered_rx => res.unwrap(),
+	}
+	drop(parent);
+
+	assert!(active_sup.active_count() >= 1);
+
+	let mut next_gen = Box::pin(run_drains.try_claim_run(run, 2, Uuid::new_v4()));
+	assert!(
+		tokio::time::timeout(Duration::from_millis(100), &mut next_gen)
+			.await
+			.is_err(),
+		"next generation must stay fenced while DisposalHold is still active"
+	);
+
+	release_tx.send(()).unwrap();
+	let next_admitted = tokio::time::timeout(Duration::from_secs(2), next_gen)
+		.await
+		.expect("next generation advances once DisposalHold drops")
+		.expect("strictly newer revision must be admitted");
+	cleanup_done_rx.await.unwrap();
+	assert_eq!(active_sup.active_count(), 0);
+	assert!(!next_admitted.supervisor().same_instance(&active_sup));
+
+	assert!(active_sup.is_draining());
+	assert!(!next_admitted.supervisor().is_draining());
+}
+
+#[rstest]
+#[tokio::test]
+async fn keepalive_returns_lost_when_drain_and_advance_cancels_active_generation(leases: Leases) {
+	let leases = Arc::new(leases);
+	let run = leases.run;
+	let run_drains = leases.run_drains.clone();
+	let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+	let work_leases = leases.clone();
+	let admitted = run_drains.try_claim_run(run, 1, Uuid::nil()).await.unwrap();
+	let previous = admitted.supervisor().clone();
+
+	let old_keepalive = tokio::spawn(async move {
+		OutsideTx::with_owner(OutsideTx::with_root(
+			|_| {},
+			async move |outside| {
+				keepalive(
+					outside,
+					admitted,
+					aidash_application::ports::execution::worker::noop_task_scope(),
+					move |_child| {
+						Box::pin(async move {
+							let _ = entered_tx.send(());
+							std::future::pending::<Result<()>>().await
+						})
+					},
+					work_leases,
+					run,
+					Uuid::nil(),
+					60,
+				)
+				.await
+			},
+		))
+		.await
+	});
+
+	entered_rx.await.unwrap();
+	let next = run_drains
+		.try_claim_run(run, 2, Uuid::new_v4())
+		.await
+		.expect("strictly newer revision must overtake prior generation");
+	assert!(!next.supervisor().same_instance(&previous));
+	assert_eq!(previous.active_count(), 0);
+
+	let outcome = tokio::time::timeout(Duration::from_secs(2), old_keepalive)
+		.await
+		.expect("old keepalive must exit cleanly after generation takeover")
+		.expect("old keepalive must not panic on supervisor-driven cancellation")
+		.unwrap();
+	assert!(matches!(outcome, Completion::Lost));
+}
+
+#[rstest]
+#[tokio::test]
+async fn keepalive_propagates_genuine_child_panic_even_under_supervisor(leases: Leases) {
+	let leases = Arc::new(leases);
+	let run = leases.run;
+	let admitted = leases.try_claim_run(run, 1, Uuid::nil()).await.unwrap();
+
+	let handle = tokio::spawn(async move {
+		OutsideTx::with_owner(OutsideTx::with_root(
+			|_| {},
+			async move |outside| {
+				keepalive(
+					outside,
+					admitted,
+					aidash_application::ports::execution::worker::noop_task_scope(),
+					move |_child| {
+						Box::pin(async move {
+							panic!("keepalive child exploded");
+							#[allow(unreachable_code)]
+							Ok::<(), Error>(())
+						})
+					},
+					leases,
+					run,
+					Uuid::nil(),
+					60,
+				)
+				.await
+			},
+		))
+		.await
+	});
+
+	let join_error = match tokio::time::timeout(Duration::from_secs(2), handle)
+		.await
+		.expect("keepalive must join and propagate genuine child panic")
+	{
+		Err(error) => error,
+		Ok(_) => panic!("genuine child panic must propagate instead of becoming Completion::Lost"),
+	};
+	assert!(join_error.is_panic());
+	let payload = join_error.into_panic();
+	let message = payload
+		.downcast_ref::<&str>()
+		.copied()
+		.or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+		.unwrap_or("");
+	assert!(
+		message.contains("keepalive child exploded"),
+		"unexpected panic payload: {message}"
 	);
 }
 
 // ADR 0255 section 4: the lease heartbeat runs on its own isolated task.
 
+/// Runs `work` under `leases`, as a claimed Run's step.
+async fn supervised<T: Send + 'static>(
+	leases: Arc<Leases>,
+	work: impl Future<Output = Result<T>> + Send + 'static,
+) -> Result<Completion<T>> {
+	let run = leases.run;
+	let admitted = leases.try_claim_run(run, 1, Uuid::nil()).await.unwrap();
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async move |outside| {
+			keepalive(
+				outside,
+				admitted,
+				aidash_application::ports::execution::worker::noop_task_scope(),
+				move |_child| Box::pin(work),
+				leases,
+				run,
+				Uuid::nil(),
+				3,
+			)
+			.await
+		},
+	))
+	.await
+}
+
+fn refused() -> Error {
+	Error::ForbiddenBecause(aidash_domain::ForbiddenReason::ReadRecheckFailed)
+}
+
 /// A permanent renewal failure cancels the step and reaches the caller.
 #[rstest]
 #[tokio::test(start_paused = true)]
-async fn fatal_renewal_error_cancels_the_step_and_propagates(leases: Arc<Leases>) {
+async fn fatal_renewal_error_cancels_the_step_and_propagates(leases: Leases) {
+	let leases = Arc::new(leases);
 	let dropped = Arc::new(AtomicBool::new(false));
 	let probe = Probe(dropped.clone());
-	let work = async move {
+	leases.renewals.lock().unwrap().push_back(Err(refused()));
+	let outcome = supervised(leases.clone(), async move {
 		let _probe = probe;
 		std::future::pending::<Result<()>>().await
-	};
-	leases
-		.renewals
-		.lock()
-		.unwrap()
-		.push_back(Err(Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::ReadRecheckFailed,
-		)));
-	let supervisor = DrainSupervisor::new(1);
-	let outcome = keepalive_under(
-		&supervisor,
-		work,
-		leases.clone(),
-		leases.run,
-		Uuid::nil(),
-		3,
-	)
+	})
 	.await;
 	assert!(matches!(outcome, Err(Error::ForbiddenBecause(_))));
 	assert!(dropped.load(Ordering::Acquire), "the step was cancelled");
-	assert_eq!(supervisor.active_count(), 0);
 	assert_eq!(*leases.trace.lock().unwrap(), ["renew"]);
 }
 
 /// A step that ends, with a result or an error, cancels the heartbeat and
-/// joins it before returning: the in-flight renewal is gone and nothing is
-/// left registered with the cleanup owner.
+/// joins it before returning: the in-flight renewal is gone.
 #[rstest]
 #[case::committed(Ok(7))]
-#[case::failed(Err(Error::ForbiddenBecause(aidash_domain::ForbiddenReason::ReadRecheckFailed)))]
+#[case::failed(Err(refused()))]
 #[tokio::test(start_paused = true)]
 async fn finished_step_cancels_and_joins_its_heartbeat_before_returning(
+	mut leases: Leases,
 	#[case] outcome: Result<i32>,
 ) {
 	let entered = Arc::new(tokio::sync::Notify::new());
-	let leases = Arc::new(Leases {
-		blocked_renewal: Some(entered.clone()),
-		..base_leases()
-	});
-	let supervisor = DrainSupervisor::new(1);
+	leases.blocked_renewal = Some(entered.clone());
+	let leases = Arc::new(leases);
 	let committed = outcome.is_ok();
 	let trace = leases.trace.clone();
-	let work = async move {
+	let completion = supervised(leases.clone(), async move {
 		entered.notified().await;
 		trace.lock().unwrap().push("step-done");
 		outcome
-	};
-	let completion = keepalive_under(
-		&supervisor,
-		work,
-		leases.clone(),
-		leases.run,
-		Uuid::nil(),
-		3,
-	)
+	})
 	.await
 	.unwrap();
 	assert!(matches!(completion, Completion::Completed(result) if result.is_ok() == committed));
@@ -938,28 +1338,21 @@ async fn finished_step_cancels_and_joins_its_heartbeat_before_returning(
 		*leases.trace.lock().unwrap(),
 		["renew", "step-done", "renew-cancelled"]
 	);
-	assert_eq!(supervisor.active_count(), 0);
 }
 
 /// The step's end does not reach recovery while a renewal's own database task
 /// still rolls back: the heartbeat is gone, but the write it started is not.
+#[rstest]
 #[tokio::test(start_paused = true)]
-async fn finished_step_waits_for_the_rollback_of_a_cancelled_renewal() {
+async fn finished_step_waits_for_the_rollback_of_a_cancelled_renewal(mut leases: Leases) {
 	let entered = Arc::new(tokio::sync::Notify::new());
 	let (rollback, rolling_back) = tokio::sync::oneshot::channel();
-	let leases = Arc::new(Leases {
-		blocked_renewal: Some(entered.clone()),
-		rollback: Mutex::new(Some(rollback)),
-		..base_leases()
-	});
-	let work = async move {
+	leases.blocked_renewal = Some(entered.clone());
+	leases.rollback = Mutex::new(Some(rollback));
+	let mut parent = Box::pin(supervised(Arc::new(leases), async move {
 		entered.notified().await;
-		Err::<(), _>(Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::ReadRecheckFailed,
-		))
-	};
-	let run = leases.run;
-	let mut parent = Box::pin(keepalive(work, leases, run, Uuid::nil(), 3));
+		Err::<(), _>(refused())
+	}));
 	assert!(
 		tokio::time::timeout(Duration::from_secs(5), &mut parent)
 			.await
@@ -967,36 +1360,35 @@ async fn finished_step_waits_for_the_rollback_of_a_cancelled_renewal() {
 		"recovery must wait for the renewal's rollback"
 	);
 	drop(rolling_back.await.unwrap());
-	let completion = parent.await.unwrap();
 	assert!(matches!(
-		completion,
+		parent.await.unwrap(),
 		Completion::Completed(Err(Error::ForbiddenBecause(_)))
 	));
 }
 
-/// An ended heartbeat decides the outcome even when the step finishes in the
-/// same poll that it was cancelled in.
+/// An ended heartbeat decides the outcome even when the step finishes at the
+/// moment it is cancelled.
 #[rstest]
 #[case::lost(Ok(false))]
-#[case::fatal(Err(Error::ForbiddenBecause(aidash_domain::ForbiddenReason::ReadRecheckFailed)))]
+#[case::fatal(Err(refused()))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_step_finishing_beside_a_failed_renewal_is_not_completed(#[case] renewal: Result<bool>) {
+async fn a_step_finishing_beside_a_failed_renewal_is_not_completed(
+	leases: Leases,
+	#[case] renewal: Result<bool>,
+) {
 	let lost = renewal.is_ok();
-	let leases = Arc::new(base_leases());
 	leases.renewals.lock().unwrap().push_back(renewal);
-	let supervisor = DrainSupervisor::new(1);
-	let heartbeat = supervisor.clone();
-	let work = async move {
-		// Keep this one poll running until the heartbeat task has ended.
+	let outcome = supervised(Arc::new(leases), async move {
+		// Keep this one poll running until only the step itself is registered.
+		let owner = current_drain_supervisor().expect("the step has an owner");
 		let deadline = std::time::Instant::now() + Duration::from_secs(10);
-		while heartbeat.active_count() > 0 {
+		while owner.active_count() > 1 {
 			assert!(std::time::Instant::now() < deadline, "the heartbeat ended");
 			std::thread::sleep(Duration::from_millis(5));
 		}
 		Ok(())
-	};
-	let run = leases.run;
-	let outcome = keepalive_under(&supervisor, work, leases, run, Uuid::nil(), 3).await;
+	})
+	.await;
 	if lost {
 		assert!(matches!(outcome, Ok(Completion::Lost)));
 	} else {
@@ -1006,22 +1398,19 @@ async fn a_step_finishing_beside_a_failed_renewal_is_not_completed(#[case] renew
 
 /// A panicking renewal cancels a step that would otherwise wait for ever, and
 /// the panic reaches the caller.
+#[rstest]
 #[tokio::test(start_paused = true)]
-async fn a_panicking_renewal_cancels_the_step() {
+async fn a_panicking_renewal_cancels_the_step(mut leases: Leases) {
 	let dropped = Arc::new(AtomicBool::new(false));
 	let probe = Probe(dropped.clone());
-	let leases = Arc::new(Leases {
-		panics: true,
-		..base_leases()
-	});
-	let work = async move {
-		let _probe = probe;
-		std::future::pending::<Result<()>>().await
-	};
-	let run = leases.run;
+	leases.panics = true;
 	let outcome = tokio::time::timeout(
 		Duration::from_secs(30),
-		AssertUnwindSafe(keepalive(work, leases, run, Uuid::nil(), 3)).catch_unwind(),
+		AssertUnwindSafe(supervised(Arc::new(leases), async move {
+			let _probe = probe;
+			std::future::pending::<Result<()>>().await
+		}))
+		.catch_unwind(),
 	)
 	.await
 	.expect("the step must not outlive its heartbeat");
@@ -1029,70 +1418,24 @@ async fn a_panicking_renewal_cancels_the_step() {
 	assert!(dropped.load(Ordering::Acquire));
 }
 
-/// Cancelling the parent aborts the heartbeat child; the surviving cleanup
-/// owner proves it finished.
-#[tokio::test(start_paused = true)]
-async fn cancelled_parent_leaves_no_heartbeat_behind() {
-	let entered = Arc::new(tokio::sync::Notify::new());
-	let leases = Arc::new(Leases {
-		blocked_renewal: Some(entered.clone()),
-		..base_leases()
-	});
-	let supervisor = DrainSupervisor::new(1);
-	let dropped = Arc::new(AtomicBool::new(false));
-	let probe = Probe(dropped.clone());
-	let work = async move {
-		let _probe = probe;
-		std::future::pending::<Result<()>>().await
-	};
-	let mut parent = Box::pin(keepalive_under(
-		&supervisor,
-		work,
-		leases.clone(),
-		leases.run,
-		Uuid::nil(),
-		3,
-	));
-	assert!(
-		tokio::time::timeout(Duration::from_secs(5), &mut parent)
-			.await
-			.is_err(),
-		"neither the step nor the blocked renewal can finish"
-	);
-	assert_eq!(*leases.trace.lock().unwrap(), ["renew"]);
-	assert_eq!(supervisor.active_count(), 1);
-	drop(parent);
-	assert!(
-		dropped.load(Ordering::Acquire),
-		"the step went with its parent"
-	);
-	tokio::time::timeout(Duration::from_secs(1), supervisor.drain())
-		.await
-		.expect("the heartbeat child must finish once its parent is cancelled");
-	assert_eq!(*leases.trace.lock().unwrap(), ["renew", "renew-cancelled"]);
-	assert_eq!(supervisor.active_count(), 0);
-}
-
 /// A step that blocks its thread synchronously cannot hold up renewal: the
 /// step only finishes because a renewal ran meanwhile on the heartbeat task.
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_step_blocking_its_thread_cannot_starve_lease_renewal() {
+async fn a_step_blocking_its_thread_cannot_starve_lease_renewal(mut leases: Leases) {
 	let (renewed, renewals) = std::sync::mpsc::channel();
-	let leases = Arc::new(Leases {
-		renewed: Some(renewed),
-		..base_leases()
-	});
+	leases.renewed = Some(renewed);
+	let leases = Arc::new(leases);
 	let trace = leases.trace.clone();
-	let work = async move {
+	let completion = supervised(leases.clone(), async move {
 		renewals
 			.recv_timeout(Duration::from_secs(10))
 			.expect("the lease was renewed while the step blocked its thread");
 		trace.lock().unwrap().push("step-done");
 		Ok(())
-	};
-	let completion = keepalive(work, leases.clone(), leases.run, Uuid::nil(), 3)
-		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	assert!(matches!(completion, Completion::Completed(Ok(()))));
 	assert_eq!(leases.trace.lock().unwrap()[..2], ["renew", "step-done"]);
 }
@@ -1200,18 +1543,27 @@ impl TerminalRepository for Claims {
 	}
 }
 
+async fn deliver_failure(claims: &Claims, leases: Arc<Leases>) -> Result<bool> {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| failure_once(outside, claims, leases, 3).await,
+	))
+	.await
+}
+
 /// Terminal failure delivery has the same isolated heartbeat: a lost lease
 /// cancels delivery without settling it.
 #[rstest]
 #[tokio::test(start_paused = true)]
-async fn lost_lease_cancels_terminal_delivery_without_settling(leases: Arc<Leases>) {
+async fn lost_lease_cancels_terminal_delivery_without_settling(leases: Leases) {
+	let leases = Arc::new(leases);
 	leases.renewals.lock().unwrap().push_back(Ok(false));
 	let claims = Claims(Mutex::new(Some(Box::new(Failure {
 		trace: leases.trace.clone(),
 		metadata: claimed_run(leases.run),
 		delivered: None,
 	}))));
-	assert!(failure_once(&claims, leases.clone(), 3).await.unwrap());
+	assert!(deliver_failure(&claims, leases.clone()).await.unwrap());
 	assert_eq!(
 		*leases.trace.lock().unwrap(),
 		["admit", "deliver", "renew", "drop"]
@@ -1219,19 +1571,18 @@ async fn lost_lease_cancels_terminal_delivery_without_settling(leases: Arc<Lease
 }
 
 /// Terminal failure delivery joins its heartbeat before settling.
+#[rstest]
 #[tokio::test(start_paused = true)]
-async fn terminal_delivery_joins_its_heartbeat_before_settling() {
+async fn terminal_delivery_joins_its_heartbeat_before_settling(mut leases: Leases) {
 	let entered = Arc::new(tokio::sync::Notify::new());
-	let leases = Arc::new(Leases {
-		blocked_renewal: Some(entered.clone()),
-		..base_leases()
-	});
+	leases.blocked_renewal = Some(entered.clone());
+	let leases = Arc::new(leases);
 	let claims = Claims(Mutex::new(Some(Box::new(Failure {
 		trace: leases.trace.clone(),
 		metadata: claimed_run(leases.run),
 		delivered: Some(entered),
 	}))));
-	assert!(failure_once(&claims, leases.clone(), 3).await.unwrap());
+	assert!(deliver_failure(&claims, leases.clone()).await.unwrap());
 	assert_eq!(
 		*leases.trace.lock().unwrap(),
 		[

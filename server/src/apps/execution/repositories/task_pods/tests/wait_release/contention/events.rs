@@ -114,19 +114,21 @@ impl Queue {
 		});
 		// First establish the exact contested row, before starting the
 		// opposing event write. A corrected owner must yield at this point.
+		let mut recipient = Some(recipient);
 		let outcome = tokio::select! {
 			result = &mut acquire => {
 				self.renew_reader().await;
-				recipient.rollback_attempt().await.unwrap();
+				recipient.take().unwrap().rollback_attempt().await.unwrap();
 				(early, result, None)
 			}
 			() = row_wait(&self.observer, writer, holder, table) => {
 				self.renew_reader().await;
+				let mut rec = recipient.take().unwrap();
 				let competing_write = async {
 					let result = self.rig.store.accept_run_message_in(
-						&mut **recipient.tx, self.creator, "alice", CONTENT, KEY, 4096,
+						&mut **rec.tx, self.creator, "alice", CONTENT, KEY, 4096,
 					).await;
-					recipient.rollback_attempt().await.unwrap();
+					rec.rollback_attempt().await.unwrap();
 					result
 				};
 				// Either backend can be the deadlock victim. Drain both

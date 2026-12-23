@@ -8,7 +8,10 @@ use crate::{
 		MemorySharingGrant as Grant, MemorySource as Source,
 	},
 	apps::knowledge::repositories::memory_lookup::{self, Authority},
-	database::native::{self, Pool, Transaction as Tx},
+	database::{
+		lock_order::{self, LockKey, LockMode, LockResource},
+		native::{self, Pool, Transaction as Tx},
+	},
 };
 use aidash_application::{
 	memory::synthesis::{Attempt, parallel},
@@ -35,8 +38,8 @@ use reinhardt::{
 	core::exception::Error as FrameworkError,
 	db::{associations::ForeignKeyField, orm::Model},
 	query::{
-		Alias, BinOper, Expr, ExprTrait, LockType, Order, PostgresQueryBuilder, Query,
-		QueryStatementBuilder, types::PgBinOper,
+		Alias, BinOper, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+		types::PgBinOper,
 	},
 };
 use serde_json::{Value, json};

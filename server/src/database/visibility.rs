@@ -98,12 +98,48 @@ pub(crate) fn current() -> Option<(tokio::task::Id, &'static str)> {
 		.map(|holder| (task, holder.label))
 }
 
-/// Whether a transaction opened now is checked: by a unit of this task, or by
-/// the epoch a correlated child task inherited from its parent.
-pub(crate) fn checks() -> bool {
+/// Whether a transaction this task opens now is checked: a unit of its own is
+/// looking, or its parent's expected epoch was installed on it (ADR 0234).
+pub(crate) fn required() -> bool {
 	current().is_some()
 		|| (EXEMPT.try_with(|_| ()).is_err()
-			&& aidash_application::task_group::visibility::current_expected_epoch().is_some())
+			&& aidash_application::task_group::current_expected_epoch().is_some())
+}
+
+/// The Visibility Epoch a child doing part of this task's work must still
+/// find. It is the oldest epoch this task is held to, because a child that
+/// passes that one passes them all. `None` when nothing is looking.
+pub(crate) fn inherited() -> Option<aidash_application::task_group::ExpectedVisibilityEpoch> {
+	if EXEMPT.try_with(|_| ()).is_ok() {
+		return None;
+	}
+	let held = tokio::task::try_id().and_then(|task| {
+		units()
+			.get(&task)?
+			.iter()
+			.filter(|holder| !holder.suspended)
+			.map(|holder| holder.epoch)
+			.min()
+	});
+	let expected = aidash_application::task_group::current_expected_epoch().map(|epoch| epoch.0);
+	held.into_iter()
+		.chain(expected)
+		.min()
+		.map(aidash_application::task_group::ExpectedVisibilityEpoch)
+}
+
+/// Record that a child holding [`inherited`]'s epoch was refused as Stale. As
+/// after a refusal of its own, this task's later transactions are refused until
+/// the unit resumes, even if the child or its caller swallowed the error.
+pub(crate) fn adopt_stale_child() {
+	aidash_application::task_group::mark_current_epoch_stale();
+	if let Some(task) = tokio::task::try_id()
+		&& let Some(holders) = units().get_mut(&task)
+	{
+		for holder in holders.iter_mut().filter(|holder| !holder.suspended) {
+			holder.stale = true;
+		}
+	}
 }
 
 /// Mark every looking holder of `task` whose epoch is not `epoch` as stale,
@@ -178,6 +214,11 @@ pub(crate) async fn share_in(tx: &mut dyn TransactionExecutor) -> DriverResult<O
 	}
 	// A second statement: a READ COMMITTED snapshot taken before the lock
 	// could miss a commit that finished while the lock was being taken.
+	read_gate(tx).await
+}
+
+/// The gate's epoch as `tx` sees it; `None` while a commit is pending.
+async fn read_gate(tx: &mut dyn TransactionExecutor) -> DriverResult<Option<i64>> {
 	let (sql, values) = gate_row();
 	let row = tx.fetch_optional(&sql, convert_values(values)).await?;
 	let Some(row) = row else {
@@ -207,21 +248,28 @@ const WRITER_RETRY: Duration = Duration::from_millis(200);
 pub(crate) async fn exclude_in(tx: &mut dyn TransactionExecutor) -> DriverResult<()> {
 	let started = std::time::Instant::now();
 	while started.elapsed() < WRITER_TRIES {
-		let (sql, values) = gate_lock("pg_try_advisory_xact_lock");
-		if tx
-			.fetch_one(&sql, convert_values(values))
-			.await?
-			.get::<bool>("locked")
-			.map_err(FrameworkError::from)?
+		if super::lock_order::try_advisory_xact(
+			tx,
+			super::lock_order::LockResource::AdvisoryVisibility,
+			super::lock_order::LockKey::Int(GATE_KEY),
+			vec![Expr::value(GATE_KEY).into()],
+		)
+		.await
+		.map_err(|error| DatabaseError::new(DatabaseErrorKind::Transaction, error.to_string()))?
 		{
 			return Ok(());
 		}
 		tokio::time::sleep(WRITER_RETRY).await;
 	}
 	metrics::counter!("aidash_visibility_writer_queued_total").increment(1);
-	let (sql, values) = gate_lock("pg_advisory_xact_lock");
-	tx.execute(&sql, convert_values(values)).await?;
-	Ok(())
+	super::lock_order::advisory_xact(
+		tx,
+		super::lock_order::LockResource::AdvisoryVisibility,
+		super::lock_order::LockKey::Int(GATE_KEY),
+		vec![Expr::value(GATE_KEY).into()],
+	)
+	.await
+	.map_err(|error| DatabaseError::new(DatabaseErrorKind::Transaction, error.to_string()).into())
 }
 
 /// The check a transaction opened under a unit runs first (ADR 0153).
@@ -237,12 +285,43 @@ pub(crate) async fn check_in(
 	if aidash_application::task_group::visibility::current_epoch_is_stale() {
 		return Err(changed());
 	}
-	match share_in(tx).await? {
+	let epoch = share_in(tx).await?;
+	compare(Some(task), label, epoch)
+}
+
+/// The check a repeatable READ ONLY snapshot runs first (ADR 0257). It may take
+/// no lock. Reading the gate first fixes the snapshot, so no commit can become
+/// visible in it later.
+pub(crate) async fn check_snapshot(tx: &mut dyn TransactionExecutor) -> DriverResult<()> {
+	if !required() {
+		return Ok(());
+	}
+	let unit = current();
+	let label = unit.map_or("child", |(_, label)| label);
+	metrics::counter!("aidash_visibility_checks_total", "unit" => label).increment(1);
+	let task = unit.map(|(task, _)| task);
+	if task.is_some_and(|task| mark_stale(task, None))
+		|| aidash_application::task_group::visibility::current_epoch_is_stale()
+	{
+		return Err(changed());
+	}
+	let epoch = read_gate(tx).await?;
+	compare(task, label, epoch)
+}
+
+/// Compare the epoch a transaction sees with the one its unit began at and with
+/// the one a child task inherited. `None` means a commit is pending.
+fn compare(
+	task: Option<tokio::task::Id>,
+	label: &'static str,
+	epoch: Option<i64>,
+) -> DriverResult<()> {
+	match epoch {
 		None => Err(pending()),
 		Some(current) => {
 			let child_stale =
 				aidash_application::task_group::visibility::check_expected_epoch(current).is_err();
-			if mark_stale(task, Some(current)) || child_stale {
+			if task.is_some_and(|task| mark_stale(task, Some(current))) || child_stale {
 				metrics::counter!("aidash_visibility_changes_total", "unit" => label).increment(1);
 				return Err(changed());
 			}
@@ -264,18 +343,8 @@ pub(crate) async fn check_expected_in(tx: &mut dyn TransactionExecutor) -> Drive
 	if aidash_application::task_group::visibility::current_epoch_is_stale() {
 		return Err(changed());
 	}
-	match share_in(tx).await? {
-		None => Err(pending()),
-		Some(current) => {
-			if aidash_application::task_group::visibility::check_expected_epoch(current).is_err() {
-				metrics::counter!("aidash_visibility_changes_total", "unit" => "child")
-					.increment(1);
-				Err(changed())
-			} else {
-				Ok(())
-			}
-		}
-	}
+	let epoch = share_in(tx).await?;
+	compare(None, "child", epoch)
 }
 
 /// The unit of work's view of Atomic Transactions: the epoch it began at.
@@ -329,6 +398,29 @@ impl VisibilityEpoch {
 			self.task.is_none() || self.task == tokio::task::try_id(),
 			"a Visibility Epoch was used outside the task that began it, so its checks would be skipped"
 		);
+	}
+
+	/// Move this holder to the current Tokio task across an isolated keepalive
+	/// handoff, preserving its epoch, suspension, and staleness state (ADR 0234).
+	pub(crate) fn rebind_current_task(&mut self) {
+		let next = tokio::task::try_id();
+		if self.task == next {
+			return;
+		}
+		let mut units = units();
+		let holder = self.task.and_then(|old| {
+			let list = units.get_mut(&old)?;
+			let index = list.iter().position(|h| h.id == self.id)?;
+			let holder = list.remove(index);
+			if list.is_empty() {
+				units.remove(&old);
+			}
+			Some(holder)
+		});
+		if let (Some(task), Some(holder)) = (next, holder) {
+			units.entry(task).or_default().push(holder);
+		}
+		self.task = next;
 	}
 
 	fn update(&self, change: impl FnOnce(&mut Holder)) -> Option<bool> {

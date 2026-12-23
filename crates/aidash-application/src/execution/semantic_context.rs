@@ -15,6 +15,7 @@ use serde_json::Value;
 /// `degrade`: a local thread outage yields the Degraded context marker
 /// instead of an error (ADR 0059). A remote Run never degrades.
 pub async fn retrieve(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn RunSemanticRepository,
 	task: &Task,
 	inputs: &[(InputRead, String)],
@@ -22,10 +23,9 @@ pub async fn retrieve(
 	degrade: bool,
 ) -> Result<Option<Value>> {
 	if repository.remote() {
-		repository.suspend().await?;
 		let query = QueryMaterial::for_task(task, inputs, MAX_QUERY_BYTES);
 		let result = repository
-			.remote_context(task, inputs, &query.text, budget)
+			.remote_context(outside, task, inputs, &query.text, budget)
 			.await?;
 		repository.refresh_remote().await?;
 		// The receipt keeps its field; the model sees it only when something was
@@ -39,7 +39,10 @@ pub async fn retrieve(
 	}
 	let query = QueryMaterial::for_task(task, inputs, MAX_SOURCE_BYTES);
 	let mut scope = repository.local_scope().await?;
-	let (result, incomplete) = match scope.retrieve(&query.text, budget, degrade).await? {
+	let (result, incomplete) = match scope
+		.retrieve(outside, &query.text, budget, degrade)
+		.await?
+	{
 		// A degraded slot read no entry, so it begins no dependency journal.
 		ThreadContext::Unavailable(cause) if degrade => return Ok(Some(marker(cause))),
 		// The READY part of an incomplete index still depends on what it read.
@@ -47,11 +50,12 @@ pub async fn retrieve(
 		thread => (thread.required()?, false),
 	};
 	if let Some(result) = &result {
-		let mut journal = scope.begin_dependencies().await?;
-		for matched in &result.matches {
-			journal.record(matched.entry_id, matched.revision).await?;
-		}
-		journal.commit().await?;
+		let entries: Vec<(Uuid, i64)> = result
+			.matches
+			.iter()
+			.map(|matched| (matched.entry_id, matched.revision))
+			.collect();
+		scope.record_dependencies(outside, &entries).await?;
 	}
 	let value = result
 		.map(|result| -> serde_json::Result<Value> {

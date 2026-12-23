@@ -208,6 +208,7 @@ fn finished(observed: &Value) -> Option<(Summary, Option<OutputFile>)> {
 /// A one-shot operation's Runner requests, charged to its Tenant, its original
 /// and the sink its output goes to.
 struct Transport<'a> {
+	outside: &'a mut crate::OutsideTx,
 	transport: &'a dyn RunnerTransport,
 	tenant: &'a str,
 	source: &'a mut dyn OriginalSource,
@@ -216,6 +217,7 @@ struct Transport<'a> {
 
 /// A Runner request charged to `tenant`.
 async fn send(
+	outside: &mut crate::OutsideTx,
 	transport: &dyn RunnerTransport,
 	tenant: &str,
 	method: &str,
@@ -229,7 +231,9 @@ async fn send(
 	{
 		input["usage_tenant"] = json!(tenant);
 	}
-	transport.request(method, path, body.as_ref()).await
+	transport
+		.request(outside, method, path, body.as_ref())
+		.await
 }
 
 fn no_sink() -> Error {
@@ -239,7 +243,15 @@ fn no_sink() -> Error {
 #[async_trait]
 impl OutputTransfer for Transport<'_> {
 	async fn request(&mut self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
-		send(self.transport, self.tenant, method, path, body).await
+		send(
+			self.outside,
+			self.transport,
+			self.tenant,
+			method,
+			path,
+			body,
+		)
+		.await
 	}
 	async fn begin(&mut self, size: u64) -> Result<()> {
 		self.sink.as_mut().ok_or_else(no_sink)?.begin(size).await
@@ -551,11 +563,13 @@ impl Held {
 /// document could not be read settles with `extraction_failed`; an operation
 /// the Runner ended without completing is an error, tried again later.
 pub async fn extract_held(
+	outside: &mut crate::OutsideTx,
 	shot: &OneShot<'_>,
 	source: &mut dyn OriginalSource,
 	original: &Original,
 ) -> Result<Held> {
 	let mut port = Transport {
+		outside,
 		transport: shot.transport,
 		tenant: shot.tenant,
 		source,
@@ -603,12 +617,18 @@ pub async fn extract_held(
 }
 
 /// Stream a held extraction's text into `sink`, part by part.
-pub async fn stream_text(shot: &OneShot<'_>, held: &Held, sink: &mut dyn OutputSink) -> Result<()> {
+pub async fn stream_text(
+	outside: &mut crate::OutsideTx,
+	shot: &OneShot<'_>,
+	held: &Held,
+	sink: &mut dyn OutputSink,
+) -> Result<()> {
 	let Some(file) = &held.text else {
 		return Ok(());
 	};
 	let mut empty = Empty;
 	let mut port = Transport {
+		outside,
 		transport: shot.transport,
 		tenant: shot.tenant,
 		source: &mut empty,
@@ -618,12 +638,13 @@ pub async fn stream_text(shot: &OneShot<'_>, held: &Held, sink: &mut dyn OutputS
 }
 
 /// Remove a held extraction from the Runner.
-pub async fn release(shot: &OneShot<'_>, held: &Held) {
+pub async fn release(outside: &mut crate::OutsideTx, shot: &OneShot<'_>, held: &Held) {
 	if held.operation.is_nil() {
 		return;
 	}
 	let mut empty = Empty;
 	let mut port = Transport {
+		outside,
 		transport: shot.transport,
 		tenant: shot.tenant,
 		source: &mut empty,
@@ -645,14 +666,15 @@ impl OriginalSource for Empty {
 /// Reference Documents use this (#1168 decision 7); an extraction that fails
 /// is refused with `EXTRACTION_FAILED`.
 pub async fn extract_once(
+	outside: &mut crate::OutsideTx,
 	shot: &OneShot<'_>,
 	source: &mut dyn OriginalSource,
 	original: &Original,
 	sink: &mut dyn OutputSink,
 ) -> Result<Extracted> {
-	let held = extract_held(shot, source, original).await?;
-	let streamed = stream_text(shot, &held, sink).await;
-	release(shot, &held).await;
+	let held = extract_held(outside, shot, source, original).await?;
+	let streamed = stream_text(outside, shot, &held, sink).await;
+	release(outside, shot, &held).await;
 	streamed?;
 	if held.extracted.summary.state == "extraction_failed" {
 		return Err(Error::Conflict("EXTRACTION_FAILED".into()));
@@ -663,6 +685,7 @@ pub async fn extract_once(
 /// Read one document location on the Runner. Image requests stream the PNG
 /// into `sink`. Text-only requests return a bounded excerpt in the summary.
 pub async fn render_once(
+	outside: &mut crate::OutsideTx,
 	shot: &OneShot<'_>,
 	source: &mut dyn OriginalSource,
 	original: &Original,
@@ -682,6 +705,7 @@ pub async fn render_once(
 		)?,
 	};
 	let mut port = Transport {
+		outside,
 		transport: shot.transport,
 		tenant: shot.tenant,
 		source,

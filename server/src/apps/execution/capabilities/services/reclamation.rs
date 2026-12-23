@@ -2,7 +2,7 @@
 use crate::{Result, store::Store};
 use std::{future::Future, pin::Pin};
 
-pub(super) type IsolatedLoop = Pin<Box<dyn Future<Output = Result<()>> + Send + 'static>>;
+pub(crate) type IsolatedLoop = Pin<Box<dyn Future<Output = Result<()>> + Send + 'static>>;
 
 /// Run independent background loops on distinct Tokio tasks through the shared
 /// `aidash_application::TaskGroup` fail-fast boundary (ADR 0220, ADR 0224,
@@ -17,13 +17,36 @@ pub(super) async fn join_isolated(loops: impl IntoIterator<Item = IsolatedLoop>)
 
 /// Like [`join_isolated`], registering the coordinator and every loop with a
 /// caller-owned surviving [`aidash_application::task_group::DrainSupervisor`].
-pub(super) async fn join_isolated_under(
+pub(crate) async fn join_isolated_under(
 	supervisor: &aidash_application::task_group::DrainSupervisor,
 	loops: impl IntoIterator<Item = IsolatedLoop>,
 ) -> Result<()> {
-	use aidash_application::task_group::TaskGroupError;
+	use aidash_application::{
+		TaskGroup,
+		task_group::{ChildContext, TaskGroupError},
+	};
 
-	match crate::database::provider_io::join_isolated_under(supervisor, loops).await {
+	let loops: Vec<_> = loops.into_iter().collect();
+	let loop_supervisor = supervisor.clone();
+	let result = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async move |outside| {
+			let mut group = TaskGroup::new();
+			for work in loops {
+				if let Err(error) = group.try_spawn_with_context(
+					outside,
+					ChildContext::new().abort_under(loop_supervisor.clone()),
+					crate::database::disposal::run_owner(work),
+				) {
+					return Err(TaskGroupError::Cancelled {
+						detail: error.to_string(),
+					});
+				}
+			}
+			group.join_fail_fast().await
+		},
+	))
+	.await;
+	match result {
 		Ok(_) => Ok(()),
 		Err(TaskGroupError::Failed(failure)) => {
 			failure.apply_refusal_note();
@@ -59,13 +82,19 @@ pub(super) async fn run_under(
 		&supervisor,
 		[
 			Box::pin(async move {
-				aidash_runtime::reclamation::run(
-					&crate::bootstrap::reclamation_repository(&reclamation_store),
-					&crate::bootstrap::runner_transport(&reclamation_store),
-					reclamation_stopping,
-				)
+				crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+					async move |outside| {
+						aidash_runtime::reclamation::run(
+							outside,
+							&crate::bootstrap::reclamation_repository(&reclamation_store),
+							&crate::bootstrap::runner_transport(&reclamation_store),
+							reclamation_stopping,
+						)
+						.await
+						.map_err(crate::Error::from)
+					},
+				))
 				.await
-				.map_err(crate::Error::from)
 			}) as IsolatedLoop,
 			Box::pin(crate::apps::drives::maintenance::run(
 				drives_store,

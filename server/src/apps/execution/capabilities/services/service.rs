@@ -8,7 +8,7 @@ use crate::{
 	registry::AgentConfig,
 	store::Store,
 };
-use aidash_application::capabilities::files as application;
+use aidash_application::{OutsideTx, capabilities::files as application};
 use serde_json::Value;
 pub(crate) async fn settings(access: &mut Access, run: &Run) -> Result<AgentConfig> {
 	application::settings(
@@ -42,10 +42,10 @@ pub(crate) enum Drawn {
 
 impl Outside {
 	/// Run the work. The caller holds no transaction.
-	pub(crate) async fn execute(self, store: &Store) -> Result<Drawn> {
+	pub(crate) async fn execute(self, store: &Store, outside: &mut OutsideTx) -> Result<Drawn> {
 		match self {
-			Self::Page(plan) => Ok(Drawn::Page(plan.execute(store).await?)),
-			Self::Scratch(work) => Ok(Drawn::Scratch(work.run(store).await?)),
+			Self::Page(plan) => Ok(Drawn::Page(plan.execute(store, outside).await?)),
+			Self::Scratch(work) => Ok(Drawn::Scratch(work.run(outside, store).await?)),
 		}
 	}
 }

@@ -544,22 +544,23 @@ fn select_renditions(
 /// stream from reopenable [`aidash_domain::media::MediaHandle`]s under the
 /// process-wide working-memory and disk-spool budgets.
 pub async fn selected(
+	outside: &mut crate::OutsideTx,
 	scope: &mut dyn crate::ports::execution::media::SelectedMediaScope,
 	request: MediaRequest<'_>,
 ) -> Result<Vec<ContentPart>> {
 	let selections = request.selections();
 	if selections.iter().any(|selection| {
-		matches!(selection, ModelMedia::File(file) if file.thread_id.is_some() || file.area_id.is_some())
-	}) {
-		return Err(Error::NotFound("file unavailable".into()));
-	}
+        matches!(selection, ModelMedia::File(file) if file.thread_id.is_some() || file.area_id.is_some())
+    }) {
+        return Err(Error::NotFound("file unavailable".into()));
+    }
 	// Only page images, the Run's own evidence, skip the file authority; an
 	// empty request still requires it.
 	let files = if selections.is_empty()
 		|| selections.iter().any(|selection| {
 			matches!(selection, ModelMedia::File(_))
 				|| matches!(selection, ModelMedia::PageImage(page)
-					if matches!(page.origin,aidash_domain::media::PageImageOrigin::Reference{..}))
+					if matches!( page.origin,aidash_domain::media::PageImageOrigin::Reference{..}))
 		}) {
 		scope.current_files().await?
 	} else {
@@ -567,7 +568,7 @@ pub async fn selected(
 	};
 	let mut parts = Vec::with_capacity(selections.len() * 2);
 	for selection in selections {
-		match scope.resolve_handle(selection, &files).await? {
+		match scope.resolve_handle(outside, selection, &files).await? {
 			crate::ports::execution::media::HandleResolution::Handle(label, handle) => {
 				handle.validate_metadata()?;
 				parts.push(ContentPart::Text(label));
@@ -604,7 +605,7 @@ pub async fn selected(
 			}
 			ModelMedia::ScratchImage(selection) => {
 				let (digest, bytes) = scope
-					.scratch_snapshot(&selection.scratch_path, u64::MAX)
+					.scratch_snapshot(outside, &selection.scratch_path, u64::MAX)
 					.await?;
 				// A complete new version is distinct from a change during the read.
 				if digest != selection.expected_digest {

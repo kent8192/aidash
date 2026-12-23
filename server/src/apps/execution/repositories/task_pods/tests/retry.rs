@@ -71,25 +71,24 @@ impl RetryFixture {
 		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
 		// A CLAIMED or RUNNING Task needs an owner; an OPEN one must not have one.
 		let owner = matches!(status, "RUNNING" | "CLAIMED").then(|| "alice".to_owned());
-		let sql = match handoff {
-			Some(handoff) => Query::update()
-				.table("tasks")
-				.value("status", status.to_owned())
-				.value("owner", owner)
-				.value("node_handoff", handoff)
-				.and_where(Expr::col("id").eq(Expr::value(task.id)))
-				.to_string(PostgresQueryBuilder),
-			None => Query::update()
-				.table("tasks")
-				.value("status", status.to_owned())
-				.value("owner", owner)
-				.and_where(Expr::col("id").eq(Expr::value(task.id)))
-				.to_string(PostgresQueryBuilder),
-		};
-		crate::database::native::query(&sql)
-			.execute(&mut *tx)
-			.await
-			.unwrap();
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Tasks,
+			vec![crate::database::lock_order::LockKey::Uuid(task.id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value("status", status.to_owned())
+					.value("owner", owner)
+					.and_where(Expr::col("id").eq(Expr::value(task.id)));
+				if let Some(handoff) = handoff {
+					update.value("node_handoff", handoff);
+				}
+			},
+		)
+		.await
+		.unwrap();
 		tx.commit().await.unwrap();
 		self.store.task(&self.scope, task.id).await.unwrap()
 	}

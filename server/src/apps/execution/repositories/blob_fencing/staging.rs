@@ -18,18 +18,21 @@
 //!    the new `core_blobs` rows with their generation and charges the quota,
 //!    then consumes the reservations with the caller's durable references.
 //!
-//! Lock order follows the standard publication order (#2016): every digest
-//! lock in digest order, then the Tenant's upload-quota lock, then its quota
-//! row. The tus path tries its blob lock while holding the quota, so it never
-//! waits on this order.
+//! Lock order follows the hierarchy of ADR 0256: every digest lock in digest
+//! order, then the Tenant's upload-quota lock, then the reservation rows, then
+//! the quota row. The tus path tries its blob lock while holding the quota, so
+//! it never waits on this order.
 use super::{
 	catalogued, deleting_conflict, fresh_generation, lock_digest, publication_generation,
 	rebind_lost, refuse_deleting, replace_lost,
 };
 use crate::{
 	Error, Result,
-	apps::execution::capabilities::services::core::Runtime,
+	apps::execution::{
+		capabilities::services::core::Runtime, repositories::capability_objects::lock_upload_quota,
+	},
 	database::{
+		lock_order::{self, LockKey, LockMode, LockResource},
 		native::{self, Pool, Transaction},
 		provider_io,
 	},
@@ -44,7 +47,7 @@ use aidash_application::{
 };
 use aidash_domain::capabilities::Digest;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait as _, IntoIden as _, LockType, PostgresQueryBuilder, Query,
+	Alias, Expr, ExprTrait as _, IntoIden as _, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _, SimpleExpr,
 };
 use std::{collections::HashMap, num::NonZeroUsize, sync::Arc, time::Duration};
@@ -64,6 +67,9 @@ pub(crate) enum Purpose {
 	Fold,
 	StintRebase,
 	SpaceBase,
+	/// A file that a Drive publication stages (`capability_objects::drive_staging`).
+	/// Its lease is the one of the Drive job.
+	DriveJob,
 }
 
 impl Purpose {
@@ -74,6 +80,7 @@ impl Purpose {
 			Self::Fold => "fold",
 			Self::StintRebase => "stint_rebase",
 			Self::SpaceBase => "space_base",
+			Self::DriveJob => "drive_job",
 		}
 	}
 
@@ -188,6 +195,15 @@ impl OwnerTable {
 			Self::SpaceBaseVersion => "execution_space_base_versions",
 			Self::SpaceBaseBlob => "execution_space_base_blobs",
 			Self::LayerCheckpoint => "execution_layer_checkpoints",
+		}
+	}
+
+	fn resource(self) -> LockResource {
+		match self {
+			Self::Object => LockResource::CoreObjects,
+			Self::SpaceBaseVersion => LockResource::ExecutionSpaceBaseVersions,
+			Self::SpaceBaseBlob => LockResource::ExecutionSpaceBaseBlobs,
+			Self::LayerCheckpoint => LockResource::ExecutionLayerCheckpoints,
 		}
 	}
 }
@@ -331,12 +347,20 @@ async fn owner_names(
 		.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
 		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(owner.id)))
 		.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(digest)));
-	if lock {
-		query.lock(LockType::Share);
-	}
-	let found: Option<Uuid> = native::query_scalar(&query.to_string(PostgresQueryBuilder))
-		.scalar_optional(&mut **tx)
-		.await?;
+	let found: Option<Uuid> = if lock {
+		lock_order::late::scalar_optional(
+			tx.as_mut(),
+			owner.table.resource(),
+			vec![LockKey::Uuid(owner.id)],
+			LockMode::Share,
+			query,
+		)
+		.await?
+	} else {
+		native::query_scalar(&query.to_string(PostgresQueryBuilder))
+			.scalar_optional(&mut **tx)
+			.await?
+	};
 	Ok(found.is_some())
 }
 
@@ -489,16 +513,7 @@ async fn reserve_in(
 	}
 	// Admit the new rows against retained capacity. The check counts every
 	// live reservation of an uncatalogued digest once, ours included.
-	native::query(
-		&Query::select()
-			.expr(SimpleExpr::CustomWithExpr(
-				"(pg_advisory_xact_lock(hashtextextended(?, 0)))".into(),
-				vec![Expr::value(format!("core-upload-quota:{tenant}")).into()],
-			))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut **tx)
-	.await?;
+	lock_upload_quota(tx, tenant).await?;
 	runtime.check_upload_quota(tx, tenant, 0, true, 0).await?;
 	Ok(reserved)
 }
@@ -748,6 +763,18 @@ pub(crate) struct Promoted {
 	pub(crate) superseded: Vec<Digest>,
 }
 
+/// Take the digest locks of [`promote`]. A transaction that locks a Space, a
+/// Layer or a Pod before it promotes calls this first, because digests come
+/// before all of them (ADR 0256). Otherwise a busy digest refuses it.
+pub(crate) async fn lock(tx: &mut Transaction, reservations: &Reservations) -> Result<()> {
+	let mut digests: Vec<Digest> = reservations.items.iter().map(|item| item.digest).collect();
+	digests.sort_by_key(|digest| *digest.as_bytes());
+	for digest in digests {
+		lock_digest(tx, &reservations.tenant, &digest.to_string()).await?;
+	}
+	Ok(())
+}
+
 /// Step 3, in the caller's transaction, before it records the durable
 /// references that take over from the reservations.
 pub(crate) async fn promote(
@@ -757,10 +784,9 @@ pub(crate) async fn promote(
 	let tenant = reservations.tenant.as_str();
 	let mut items: Vec<&Reserved> = reservations.items.iter().collect();
 	items.sort_by_key(|item| *item.digest.as_bytes());
+	lock(tx, reservations).await?;
 	for item in &items {
-		let hash = item.digest.to_string();
-		lock_digest(tx, tenant, &hash).await?;
-		refuse_deleting(tx, tenant, &hash).await?;
+		refuse_deleting(tx, tenant, &item.digest.to_string()).await?;
 	}
 	let mut promoted = Promoted::default();
 	let mut consumed = Vec::new();
@@ -771,31 +797,36 @@ pub(crate) async fn promote(
 		let size = size_column(item.size)?;
 		match item.id {
 			Some(id) => {
-				let row: Option<(Option<String>, i64, Option<i64>, String, Option<Uuid>)> =
-					native::query_as(
-						&Query::select()
-							.columns(
-								["digest", "size", "storage_generation", "purpose", "owner_id"]
-									.map(Alias::new),
-							)
-							.from(Alias::new("core_blob_uploads"))
-							.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
-							.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
-							// A lapsed reservation already belongs to the reaper.
-							.and_where(Expr::col(Alias::new("lease_until")).gt(now()))
-							// Fence the expiry reaper, which skips locked rows.
-							.lock(LockType::Update)
-							.to_string(PostgresQueryBuilder),
+				let mut reservation = Query::select();
+				reservation
+					.columns(
+						["digest", "size", "storage_generation", "purpose", "owner_id"]
+							.map(Alias::new),
 					)
-					.columns(&[
-						"digest",
-						"size",
-						"storage_generation",
-						"purpose",
-						"owner_id",
-					])
-					.fetch_optional(&mut **tx)
-					.await?;
+					.from(Alias::new("core_blob_uploads"))
+					.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
+					// A lapsed reservation already belongs to the reaper.
+					.and_where(Expr::col(Alias::new("lease_until")).gt(now()));
+				// Fence the expiry reaper, which skips locked rows.
+				let row = lock_order::late::query_optional(
+					tx.as_mut(),
+					LockResource::CoreBlobUploads,
+					vec![LockKey::Uuid(id)],
+					LockMode::Update,
+					reservation,
+				)
+				.await?
+				.map(|row| {
+					Ok::<(Option<String>, i64, Option<i64>, String, Option<Uuid>), Error>((
+						row.try_get("digest")?,
+						row.try_get("size")?,
+						row.try_get("storage_generation")?,
+						row.try_get("purpose")?,
+						row.try_get("owner_id")?,
+					))
+				})
+				.transpose()?;
 				let expected = (
 					Some(hash.clone()),
 					size,

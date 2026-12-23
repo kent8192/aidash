@@ -185,7 +185,10 @@ async fn ended_layer_with_saved_stint_recovers_missing_volume_and_keeps_blob_unt
 
 	// Orphan reclamation keeps the saved Stint blob until the Layer is purged.
 	let reclamation = reclamation::Repository::new(&rig.store);
-	reclamation.orphans().await.unwrap();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| reclamation.orphans(outside).await.unwrap(),
+	))
+	.await;
 	let blobs = rig.store.capabilities.blob_store().await.unwrap();
 	let mut archive = Vec::new();
 	blobs
@@ -212,7 +215,10 @@ async fn ended_layer_with_saved_stint_recovers_missing_volume_and_keeps_blob_unt
 			.unwrap();
 		tx.commit().await.unwrap();
 	}
-	reclamation.orphans().await.unwrap();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| reclamation.orphans(outside).await.unwrap(),
+	))
+	.await;
 	assert!(!blobs.exists("acme", saved_digest).await.unwrap());
 }
 

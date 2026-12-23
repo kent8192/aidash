@@ -232,11 +232,27 @@ async fn a_duty_task_asleep_on_task_wait_does_not_hold_back_the_next(
 		.await;
 		assert_eq!(status, 200, "{started}");
 		let task: Uuid = serde_json::from_value(started["task_id"].clone()).unwrap();
-		sqlx::query("UPDATE tasks SET status = 'COMPLETED' WHERE id = $1")
-			.bind(task)
-			.execute(c.f.store.pool.fixture_driver())
-			.await
-			.unwrap();
+		let mut tx =
+			c.f.store
+				.pool
+				.begin(&aidash_application::tenancy::TEST_FIXTURE)
+				.await
+				.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Tasks,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(task)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update.value("status", "COMPLETED").and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(task)),
+				);
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
 		closed.push(started["thread_id"].clone());
 	}
 	let (status, board) = request(

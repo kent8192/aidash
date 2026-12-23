@@ -121,7 +121,7 @@ async fn mapped_in<'a>(
 	retire: &mut Option<Uuid>,
 ) -> aidash_application::Result<BorrowedAccess<'a>> {
 	let tenant = owner.identity.tenant.clone();
-	let tx = owner.tx.try_native_mut()?;
+	let tx = owner.tx.native_mut();
 	let source = Source::resolve(
 		tx,
 		&f.config.deployment,
@@ -243,28 +243,84 @@ async fn worker_lease_in(
 
 /// Keep cleanup outside the borrowed future. Even a rejected resume must
 /// release the worker locks before erasing quotations or retiring an Identity.
-pub(crate) async fn require(
+pub(crate) struct RecheckFailure {
+	pub(crate) error: Error,
+	pub(crate) erase_run: Option<crate::domain::RunMetadata>,
+	pub(crate) retire_binding: Option<Uuid>,
+}
+
+/// Borrowed counterpart of [`require`] for `Access::scoped` callers.
+pub(crate) async fn check_in(
 	f: &Federation,
 	owner: &mut Access,
 	id: Uuid,
 	prepared: Option<Box<Prepared>>,
-) -> Result<()> {
+) -> std::result::Result<(), RecheckFailure> {
+	let parent = RunInput::read_run(&mut **owner.tx, id)
+		.await
+		.map_err(|error| RecheckFailure {
+			error,
+			erase_run: None,
+			retire_binding: None,
+		})?;
+	let run = parent.metadata();
+	let mut retire = None;
+	let result = native::borrowed(Box::pin(worker_lease_in(
+		f,
+		owner,
+		&run,
+		prepared,
+		&mut retire,
+	)))
+	.await;
+	match result {
+		Ok(()) => Ok(()),
+		Err(error) => {
+			let erase = matches!(
+				error,
+				Error::RemoteSemantic(
+					aidash_domain::semantic::Failure::Invalidated
+						| aidash_domain::semantic::Failure::Authority
+						| aidash_domain::semantic::Failure::Configuration
+				)
+			);
+			Err(RecheckFailure {
+				error,
+				erase_run: erase.then_some(run),
+				retire_binding: retire,
+			})
+		}
+	}
+}
+
+pub(crate) async fn require(
+	f: &Federation,
+	mut owner: Access,
+	id: Uuid,
+	prepared: Option<Box<Prepared>>,
+) -> Result<Access> {
 	let parent = match RunInput::read_run(&mut **owner.tx, id).await {
 		Ok(parent) => parent,
-		Err(error) => return owner.reject_worker(error).await,
+		Err(error) => {
+			return Err(owner
+				.reject_worker(error)
+				.await
+				.err()
+				.unwrap_or(Error::Forbidden));
+		}
 	};
 	let run = &parent.metadata();
 	let mut retire = None;
 	let result = native::borrowed(Box::pin(worker_lease_in(
 		f,
-		owner,
+		&mut owner,
 		run,
 		prepared,
 		&mut retire,
 	)))
 	.await;
 	let Err(error) = result else {
-		return Ok(());
+		return Ok(owner);
 	};
 	let erase = matches!(
 		error,
@@ -285,5 +341,5 @@ pub(crate) async fn require(
 	if let Some(id) = retire {
 		SubjectIdentity::retire_binding(&f.store.pool, id).await?;
 	}
-	rejected
+	Err(rejected.err().unwrap_or(Error::Forbidden))
 }

@@ -340,16 +340,22 @@ async fn end_task(store: &Store, item: Candidate) -> Result<()> {
 async fn end_stint(store: &Store, item: Candidate) -> Result<()> {
 	let mut tx = store.control_pool.begin(&scope()).await?;
 	let rows = lifecycle::load(&mut tx, item.owner).await?;
-	let Some(head) = LayerStintEnd::objects()
-		.filter(LayerStintEnd::field_layer_id().eq(item.owner))
-		.order_by(&["ended_at", "id"])
-		.limit(1)
-		.select_for_update()
-		.nowait()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(DbError::from)?
-		.pop()
+	let Some(head) = crate::database::lock_order::queries::query_optional_model::<LayerStintEnd>(
+		&mut *tx,
+		crate::database::lock_order::LockResource::ExecutionLayerStintEnds,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(reinhardt::query::Alias::new(LayerStintEnd::table_name()))
+			.and_where(reinhardt::query::Expr::col("layer_id").eq(Expr::value(item.owner)))
+			.order_by("ended_at", reinhardt::query::Order::Asc)
+			.order_by("id", reinhardt::query::Order::Asc)
+			.limit(1)
+			.to_owned(),
+	)
+	.await?
 	else {
 		return Ok(());
 	};

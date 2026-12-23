@@ -1,14 +1,14 @@
 //! Scoped conversation admission and human interaction at the local home node.
-use super::{
-	access::{Access, NativeAccess},
-	identity::SubjectIdentity,
-	policy::Resource,
-};
+use super::{access::Access, identity::SubjectIdentity, policy::Resource};
 use crate::apps::execution::models::HumanRequest as HumanRequestRecord;
+use crate::apps::identity::services::secret_authority::Authority;
 use crate::{
 	Error, Result, apps::workspaces::serializers::tasks::ConversationResponse, domain::*,
 	federation::Federation,
 };
+use aidash_application::OutsideTx;
+use aidash_domain::identity::tenant_administration::SECRET_MANAGE;
+use futures_util::future::BoxFuture;
 use reinhardt::query::{Alias, Condition, Expr, PostgresQueryBuilder, Query};
 use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
 use serde_json::{Value, json};
@@ -183,6 +183,7 @@ pub(crate) struct ConductedStart<'a> {
 /// Start the Conductor and persist the requester, snapshots and Task Model in
 /// the same transaction. A refused model cannot leave an empty Card.
 pub(crate) async fn conducted(
+	outside: &mut OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	start: ConductedStart<'_>,
@@ -226,8 +227,7 @@ pub(crate) async fn conducted(
 			_ => {}
 		}
 	}
-	let mut access = Access::begin(&f.store, identity).await?;
-	let result = async {
+	let response = Access::scoped(outside, &f.store, identity, async |access| {
 		if matches!(playbooks, StartPlaybooks::Configurator)
 			&& !aidash_domain::identity::tenant_administration::configurator_administrator(
 				&access.snapshot.bundle,
@@ -252,7 +252,7 @@ pub(crate) async fn conducted(
 				reasons: vec![error.to_string()],
 			}
 		})?;
-		let mut mutations = crate::bootstrap::thread_mutations(&mut access, &f.store);
+		let mut mutations = crate::bootstrap::thread_mutations(access, &f.store);
 		mutations.scratch_policy = Some(&f.config.scratch_policy);
 		// A named space passes the same use and same-Node checks as for a
 		// direct Thread; without one the Card works in the Node's space.
@@ -266,36 +266,36 @@ pub(crate) async fn conducted(
 		)
 		.await?;
 		access.set_node(thread.node.clone());
-		super::catalog::pin_task_model(&mut access, &mut selection).await?;
+		super::catalog::pin_task_model(access, &mut selection).await?;
 		match &playbooks {
 			StartPlaybooks::Design | StartPlaybooks::Configurator => {}
 			StartPlaybooks::Chosen {
 				items,
 				use_: PlaybookUse::AsWritten,
 			} => {
-				super::execution::conductor::pin(&mut access, f, thread.id, &items[0]).await?;
+				super::execution::conductor::pin(access, f, thread.id, &items[0]).await?;
 			}
 			StartPlaybooks::Chosen {
 				items,
 				use_: PlaybookUse::Adapted,
 			} => {
 				super::execution::conductor::choose_playbooks(
-					&mut access,
+					access,
 					thread.id,
 					&ThreadPlaybooks::adapted(items.to_vec()),
 				)
 				.await?;
 			}
 		}
-		super::execution::set_task_model(&mut access, task.id, Some(&selection)).await?;
+		super::execution::set_task_model(access, task.id, Some(&selection)).await?;
 		let agent = aidash_domain::registry::EntityRef {
 			id: conductor::ID.into(),
 			version: conductor::VERSION.into(),
 		};
-		let delegation = super::execution::delegate_in(f, &mut access, task.id, &agent).await?;
+		let delegation = super::execution::delegate_in(f, access, task.id, &agent).await?;
 		let task = access.task_read(task.id).await?;
 		if matches!(playbooks, StartPlaybooks::Configurator) {
-			super::execution::conductor::install_configurator(&mut access, f, &task).await?;
+			super::execution::conductor::install_configurator(access, f, &task).await?;
 		}
 		Ok(aidash_domain::threads::ThreadOpened {
 			thread,
@@ -303,39 +303,42 @@ pub(crate) async fn conducted(
 			conversation: None,
 			delegation: Some(delegation),
 		})
-	}
-	.await;
-	let response = access.finish(result).await?;
+	})
+	.await?;
 	f.notify.notify_waiters();
 	Ok(response)
 }
 
 pub async fn conversation(
+	outside: &mut OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	input: aidash_application::threads::ConversationRequest<'_>,
 ) -> Result<ConversationResponse> {
-	let mut access = Access::begin(&f.store, identity).await?;
-	let result = aidash_application::threads::conversation(
-		&mut crate::bootstrap::conversation_scope(f, &mut access),
-		input,
-	)
-	.await
-	.map_err(Into::into);
-	let response = access.finish(result).await?;
+	let response = Access::scoped(outside, &f.store, identity, async |access| {
+		aidash_application::threads::conversation(
+			&mut crate::bootstrap::conversation_scope(f, access),
+			input,
+		)
+		.await
+		.map_err(Into::into)
+	})
+	.await?;
 	f.notify.notify_waiters();
 	Ok(response)
 }
 
 pub async fn message(
+	outside: &mut OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	id: Uuid,
 	content: &str,
 ) -> Result<()> {
-	message_keyed(f, identity, id, content, None).await
+	message_keyed(outside, f, identity, id, content, None).await
 }
 pub async fn message_keyed(
+	outside: &mut OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	id: Uuid,
@@ -345,87 +348,81 @@ pub async fn message_keyed(
 	let key = run_message_key(identity, id, key.unwrap_or_else(Uuid::new_v4));
 	// Authorize and inspect the idempotency key before peer calls or registry
 	// reads. Both operations use the same access transaction and hide foreign IDs.
-	let preflight = {
-		let mut access = Access::begin(&f.store, identity).await?;
-		let result = async {
-			let run = access.run_for_interaction(id).await?;
-			access
-				.require(&access.resource("run", id, json!({})), "run.message")
-				.await?;
-			access
-				.require(
-					&access.resource("thread", run.thread_id, json!({})),
-					"message.create",
-				)
-				.await?;
-			let previous: Option<(String, Option<Uuid>)> = {
-				let query_bind_1 = id;
-				let query_bind_2 = &key;
-				crate::database::native::query_as(
-					&Query::select()
-						.columns([Alias::new("content"), Alias::new("message_id")])
-						.from(Alias::new("run_inputs"))
-						.and_where(
-							Condition::all()
-								.add(
-									reinhardt::query::SimpleExpr::from(Expr::col(Alias::new(
-										"run_id",
-									)))
+	let preflight = Access::scoped(outside, &f.store, identity, async |access| {
+		let run = access.run_for_interaction(id).await?;
+		access
+			.require(&access.resource("run", id, json!({})), "run.message")
+			.await?;
+		access
+			.require(
+				&access.resource("thread", run.thread_id, json!({})),
+				"message.create",
+			)
+			.await?;
+		let previous: Option<(String, Option<Uuid>)> = {
+			let query_bind_1 = id;
+			let query_bind_2 = &key;
+			crate::database::native::query_as(
+				&Query::select()
+					.columns([Alias::new("content"), Alias::new("message_id")])
+					.from(Alias::new("run_inputs"))
+					.and_where(
+						Condition::all()
+							.add(
+								reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("run_id")))
 									.eq(SimpleExpr::CustomWithExpr(
 										"(?)".to_owned(),
 										vec![Expr::value(query_bind_1.to_owned()).into()],
 									)),
-								)
-								.add(
-									reinhardt::query::SimpleExpr::from(Expr::col(Alias::new(
-										"idempotency_key",
-									)))
-									.eq(SimpleExpr::CustomWithExpr(
-										"(?)".to_owned(),
-										vec![Expr::value(query_bind_2.to_owned()).into()],
-									)),
-								),
+							)
+							.add(
+								reinhardt::query::SimpleExpr::from(Expr::col(Alias::new(
+									"idempotency_key",
+								)))
+								.eq(SimpleExpr::CustomWithExpr(
+									"(?)".to_owned(),
+									vec![Expr::value(query_bind_2.to_owned()).into()],
+								)),
+							),
+					)
+					.to_string(PostgresQueryBuilder),
+			)
+			.columns(&["content", "message_id"])
+			.fetch_optional(&mut **access.tx)
+			.await?
+		};
+		if previous
+			.as_ref()
+			.is_some_and(|(previous_content, _)| previous_content != content)
+		{
+			return Err(Error::Conflict("run message idempotency key reused".into()));
+		}
+		if let Some(Some(message_id)) = previous.as_ref().map(|(_, id)| id) {
+			let attached: Option<Uuid> = {
+				let query_bind_1 = message_id;
+				crate::database::native::query_scalar(
+					&Query::select()
+						.column(Alias::new("id"))
+						.from(Alias::new("channel_attachments"))
+						.and_where(
+							Expr::col(Alias::new("message_id"))
+								.eq(Expr::value(query_bind_1.to_owned())),
 						)
+						.limit(1)
 						.to_string(PostgresQueryBuilder),
 				)
-				.columns(&["content", "message_id"])
-				.fetch_optional(&mut **access.tx)
+				.scalar_optional(&mut **access.tx)
 				.await?
 			};
-			if previous
-				.as_ref()
-				.is_some_and(|(previous_content, _)| previous_content != content)
-			{
-				return Err(Error::Conflict("run message idempotency key reused".into()));
+			if attached.is_some() {
+				return Err(Error::Conflict(
+					"run message idempotency key reused with media".into(),
+				));
 			}
-			if let Some(Some(message_id)) = previous.as_ref().map(|(_, id)| id) {
-				let attached: Option<Uuid> = {
-					let query_bind_1 = message_id;
-					crate::database::native::query_scalar(
-						&Query::select()
-							.column(Alias::new("id"))
-							.from(Alias::new("channel_attachments"))
-							.and_where(
-								Expr::col(Alias::new("message_id"))
-									.eq(Expr::value(query_bind_1.to_owned())),
-							)
-							.limit(1)
-							.to_string(PostgresQueryBuilder),
-					)
-					.scalar_optional(&mut **access.tx)
-					.await?
-				};
-				if attached.is_some() {
-					return Err(Error::Conflict(
-						"run message idempotency key reused with media".into(),
-					));
-				}
-			}
-			Ok((run, previous.map(|(_, message_id)| message_id)))
 		}
-		.await;
-		access.finish(result).await?
-	};
+		Ok((run, previous.map(|(_, message_id)| message_id)))
+	})
+	.await?;
 	let (run, existing_message) = preflight;
 	let home = crate::federation::Home::new(f.clone(), run.clone());
 	if existing_message.is_some() {
@@ -454,44 +451,31 @@ pub async fn message_keyed(
 	}
 	// Keep the reservation leased while the scoped executor transaction runs.
 	// The durable input below is required before promoting the home fence.
-	let outcome = async {
-		let mut access = Access::begin(&f.store, identity).await?;
-		let result = async {
-			let current = access.run_for_interaction(id).await?;
-			access
-				.require(&access.resource("run", id, json!({})), "run.message")
-				.await?;
-			access
-				.require(
-					&access.resource("thread", current.thread_id, json!({})),
-					"message.create",
-				)
-				.await?;
-			Ok(())
-		}
-		.await;
-		if result.is_err() {
-			return access.finish(result).await;
-		}
-		let mut access = access.into_native()?;
-		let result = async {
-			f.store
-				.import_remote_run_messages_in(access.tx.as_mut(), id, &history, limit)
-				.await?;
-			f.store
-				.accept_run_message_in(
-					access.tx.as_mut(),
-					id,
-					&identity.subject,
-					content,
-					&key,
-					limit,
-				)
-				.await
-		}
-		.await;
-		access.finish(result).await
-	}
+	let outcome = Access::scoped(outside, &f.store, identity, async |access| {
+		let current = access.run_for_interaction(id).await?;
+		access
+			.require(&access.resource("run", id, json!({})), "run.message")
+			.await?;
+		access
+			.require(
+				&access.resource("thread", current.thread_id, json!({})),
+				"message.create",
+			)
+			.await?;
+		f.store
+			.import_remote_run_messages_in(access.tx.as_mut(), id, &history, limit)
+			.await?;
+		f.store
+			.accept_run_message_in(
+				access.tx.as_mut(),
+				id,
+				&identity.subject,
+				content,
+				&key,
+				limit,
+			)
+			.await
+	})
 	.await;
 	if let Err(error) = outcome {
 		if matches!(error, Error::Conflict(_))
@@ -543,12 +527,13 @@ pub(crate) fn run_message_key(identity: &SubjectIdentity, id: Uuid, key: Uuid) -
 }
 
 pub async fn answer(
+	outside: &mut OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	id: Uuid,
 	response: Value,
 ) -> Result<HumanRequest> {
-	answer_request(f, identity, id, AnswerInput::Human(response)).await
+	answer_request(outside, f, identity, id, AnswerInput::Human(response)).await
 }
 
 enum AnswerInput {
@@ -556,25 +541,44 @@ enum AnswerInput {
 	Setting(aidash_domain::setting_requests::Answer),
 }
 
+enum AnswerPlan {
+	Done(HumanRequest),
+	CheckHandover {
+		run: Run,
+		response: Value,
+	},
+	CheckOAuthClientSecret {
+		client: Uuid,
+		hosts: Vec<String>,
+		value: Option<Value>,
+	},
+	PutTenantSecret {
+		name: String,
+		hosts: Vec<String>,
+		value: String,
+	},
+}
+
 pub(crate) async fn setting_answer(
+	outside: &mut OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	id: Uuid,
 	input: aidash_domain::setting_requests::Answer,
 ) -> Result<HumanRequest> {
-	answer_request(f, identity, id, AnswerInput::Setting(input)).await
+	answer_request(outside, f, identity, id, AnswerInput::Setting(input)).await
 }
 
 async fn answer_request(
+	outside: &mut OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	id: Uuid,
 	input: AnswerInput,
 ) -> Result<HumanRequest> {
-	let mut access = NativeAccess::begin(&f.store, identity).await?;
 	let mut wakes =
 		crate::apps::execution::repositories::external_agent_profiles::CardWakes::default();
-	let result = async {
+	let plan = Access::scoped(outside, &f.store, identity, async |access| {
 		let request = HumanRequestRecord::read_in(access.tx.as_mut(), id, false)
 			.await?
 			.ok_or(Error::Forbidden)?;
@@ -602,7 +606,7 @@ async fn answer_request(
 				.answer_in(access.tx.as_mut(), id, response, &identity.subject)
 				.await?;
 			wakes = woken;
-			return Ok(answered);
+			return Ok(AnswerPlan::Done(answered));
 		}
 		let run = access.run_for_interaction(request.run_id).await?;
 		if request.thread_id != run.thread_id {
@@ -621,16 +625,7 @@ async fn answer_request(
 				// A Browser Handover hands the screen to the person at the root of
 				// the Run's chain and to nobody else (ADR 0163).
 				if request.kind == aidash_domain::browser::HANDOVER_REQUEST_KIND {
-					let root =
-						crate::apps::identity::repositories::oauth_connections::owner_of_run(
-							&f.store, &run,
-						)
-						.await?;
-					if root.is_none_or(|owner| {
-						owner.tenant != identity.tenant || owner.subject != identity.subject
-					}) {
-						return Err(Error::Forbidden);
-					}
+					return Ok(AnswerPlan::CheckHandover { run, response });
 				}
 				let (answered, woken) = f
 					.store
@@ -639,22 +634,183 @@ async fn answer_request(
 				wakes = woken;
 				if request.response.is_none() {
 					crate::apps::knowledge::services::memory_edit::confirmed(
-						&f.store,
-						&mut access,
-						&answered,
-						None,
+						&f.store, access, &answered, None,
+					)
+					.await?;
+				}
+				Ok(AnswerPlan::Done(answered))
+			}
+			AnswerInput::Setting(answer) => {
+				answer_setting_plan(f, identity, access, &run, request, answer).await
+			}
+		}
+	})
+	.await?;
+	let response = match plan {
+		AnswerPlan::Done(request) => request,
+		AnswerPlan::CheckHandover { run, response } => {
+			let root = crate::apps::identity::repositories::oauth_connections::owner_of_run(
+				&f.store, &run,
+			)
+			.await?;
+			if root.is_none_or(|owner| {
+				owner.tenant != identity.tenant || owner.subject != identity.subject
+			}) {
+				return Err(Error::Forbidden);
+			}
+			Access::scoped(outside, &f.store, identity, async |access| {
+				let request = HumanRequestRecord::read_in(access.tx.as_mut(), id, false)
+					.await?
+					.ok_or(Error::Forbidden)?;
+				if HumanRequestRecord::recipient(access.tx.as_mut(), id)
+					.await?
+					.is_some() || request.kind != aidash_domain::browser::HANDOVER_REQUEST_KIND
+				{
+					return Err(Error::Forbidden);
+				}
+				let current = access.run_for_interaction(request.run_id).await?;
+				if request.thread_id != current.thread_id {
+					return Err(Error::Forbidden);
+				}
+				let resource = access.human_resource(&request).await?;
+				access.require(&resource, "human.read").await?;
+				access.require(&resource, "human.answer").await?;
+				let (answered, woken) = f
+					.store
+					.answer_in(access.tx.as_mut(), id, response, &identity.subject)
+					.await?;
+				wakes = woken;
+				if request.response.is_none() {
+					crate::apps::knowledge::services::memory_edit::confirmed(
+						&f.store, access, &answered, None,
 					)
 					.await?;
 				}
 				Ok(answered)
-			}
-			AnswerInput::Setting(answer) => {
-				answer_setting_locked(f, identity, &mut access, &run, request, answer).await
-			}
+			})
+			.await?
 		}
-	}
-	.await;
-	let response = access.finish(result).await?;
+		AnswerPlan::CheckOAuthClientSecret {
+			client,
+			hosts,
+			value,
+		} => {
+			use aidash_application::tenant_secrets::Ownership;
+			use aidash_domain::identity::tenant_administration::SECRET_USE;
+			let service = crate::apps::identity::services::oauth_clients::service(&f.store);
+			let row = service
+				.get(outside, &identity.tenant, &identity.subject, client)
+				.await?;
+			let provider = row.provider.as_ref().ok_or_else(|| {
+				Error::Invalid("The client needs a registered token endpoint.".into())
+			})?;
+			let host = reqwest::Url::parse(&provider.token_endpoint)
+				.ok()
+				.and_then(|u| u.host_str().map(str::to_owned))
+				.ok_or(Error::Forbidden)?;
+			if hosts.as_slice() != [host] {
+				return Err(Error::Invalid(
+					"The form must show the OAuth Client token endpoint host.".into(),
+				));
+			}
+			let (action, owner) = if row.owner.is_some() {
+				(SECRET_USE, Ownership::Me)
+			} else {
+				(SECRET_MANAGE, Ownership::Tenant)
+			};
+			let secret = Access::scoped(outside, &f.store, identity, async |access| {
+				let request = secret_setting_request(
+					access,
+					f.store.deployment.as_str(),
+					id,
+					&row.issuer,
+					action,
+					false,
+				)
+				.await?;
+				if request.response.is_some() {
+					return Err(Error::Conflict("Setting Request already answered.".into()));
+				}
+				let Some(Value::String(secret)) = value else {
+					return Err(Error::Invalid("Enter the client secret.".into()));
+				};
+				Ok(secret)
+			})
+			.await?;
+			let deployment = f.store.deployment.to_string();
+			let issuer = row.issuer.clone();
+			let check: crate::apps::identity::services::secret_authority::Check =
+				std::sync::Arc::new(move |access: &mut Access| -> BoxFuture<'_, Result<()>> {
+					let (deployment, issuer) = (deployment.clone(), issuer.clone());
+					Box::pin(async move {
+						secret_setting_request(access, &deployment, id, &issuer, action, true)
+							.await
+							.map(drop)
+					})
+				});
+			crate::apps::identity::services::oauth_clients::authorized_service(
+				&f.store, identity, check,
+			)
+			.put_with_setting(
+				outside,
+				&identity.tenant,
+				&identity.subject,
+				Some(row.id),
+				aidash_application::oauth_clients::Put {
+					provider: row.provider,
+					owner,
+					issuer: row.issuer,
+					client_id: row.client_id,
+					client_secret: Some(secret.into()),
+					expected_revision: row.revision,
+				},
+				Some(id),
+			)
+			.await?;
+			answered_setting(outside, f, identity, id).await?
+		}
+		AnswerPlan::PutTenantSecret { name, hosts, value } => {
+			let service = f.store.tenant_secrets.as_ref().ok_or_else(|| {
+				Error::NotFound("Tenant Secrets are not available on this Deployment".into())
+			})?;
+			let (deployment, target) = (f.store.deployment.to_string(), name.clone());
+			let authority = Authority::new(
+				&f.store,
+				identity,
+				std::sync::Arc::new(move |access: &mut Access| -> BoxFuture<'_, Result<()>> {
+					let (deployment, target) = (deployment.clone(), target.clone());
+					Box::pin(async move {
+						secret_setting_request(
+							access,
+							&deployment,
+							id,
+							&target,
+							SECRET_MANAGE,
+							true,
+						)
+						.await
+						.map(drop)
+					})
+				}),
+			);
+			let saved = crate::apps::identity::services::tenant_secrets::authorized_service(
+				&f.store, service, &authority,
+			)
+			.put_setting(
+				id,
+				&identity.tenant,
+				&name,
+				hosts,
+				value.into(),
+				&identity.subject,
+			)
+			.await
+			.map_err(crate::Error::from);
+			authority.record_refusal(outside, saved).await?;
+			// The Secret metadata, answer and wake event committed together.
+			answered_setting(outside, f, identity, id).await?
+		}
+	};
 	wakes.deliver();
 	if response.kind == aidash_domain::setting_requests::KIND
 		&& let Ok(aidash_domain::setting_requests::Form::Secret { name, .. }) =
@@ -678,22 +834,81 @@ async fn answer_request(
 	Ok(response)
 }
 
-async fn answer_setting_locked(
+/// The Setting Request `id`, if the caller may still answer it with the secret
+/// `name`: a Tenant Secret, or the issuer of a registered OAuth Client. `again` repeats a check that an
+/// earlier transaction already recorded.
+async fn secret_setting_request(
+	access: &mut Access,
+	deployment: &str,
+	id: Uuid,
+	name: &str,
+	action: &str,
+	again: bool,
+) -> Result<HumanRequest> {
+	access.require_user()?;
+	let request = HumanRequestRecord::read_in(access.tx.as_mut(), id, false)
+		.await?
+		.ok_or(Error::Forbidden)?;
+	if HumanRequestRecord::recipient(access.tx.as_mut(), id)
+		.await?
+		.is_some()
+		|| request.kind != aidash_domain::setting_requests::KIND
+	{
+		return Err(Error::Forbidden);
+	}
+	let run = access.run_for_interaction(request.run_id).await?;
+	if request.thread_id != run.thread_id
+		|| !aidash_domain::setting_requests::is_tenant_configurator(&run.agent_id)
+		|| !run.is_local(deployment)
+	{
+		return Err(Error::Forbidden);
+	}
+	let human = access.human_resource(&request).await?;
+	let secret = access.resource("secret", name, json!({"name":name}));
+	for (resource, action) in [
+		(&human, "human.read"),
+		(&human, "human.answer"),
+		(&secret, action),
+	] {
+		if again {
+			access.recheck(resource, action).await?;
+		} else {
+			access.require(resource, action).await?;
+		}
+	}
+	Ok(request)
+}
+
+/// The Setting Request that the caller just answered, as far as the caller may
+/// still read it.
+async fn answered_setting(
+	outside: &mut OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
-	access: &mut NativeAccess,
+	id: Uuid,
+) -> Result<HumanRequest> {
+	Access::scoped(outside, &f.store, identity, async |access| {
+		let request = HumanRequestRecord::read_in(access.tx.as_mut(), id, false)
+			.await?
+			.ok_or(Error::Forbidden)?;
+		let resource = access.human_resource(&request).await?;
+		access.recheck(&resource, "human.read").await?;
+		Ok(request)
+	})
+	.await
+}
+
+async fn answer_setting_plan(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	access: &mut Access,
 	run: &Run,
 	request: HumanRequest,
 	answer: aidash_domain::setting_requests::Answer,
-) -> Result<HumanRequest> {
+) -> Result<AnswerPlan> {
 	use aidash_domain::setting_requests::{self, Action, Form};
-	if access
-		.snapshot
-		.bundle
-		.subjects
-		.get(&identity.subject)
-		.is_none_or(|subject| subject.kind != aidash_domain::policy::SubjectKind::User)
-		|| request.kind != setting_requests::KIND
+	access.require_user()?;
+	if request.kind != setting_requests::KIND
 		|| !setting_requests::is_tenant_configurator(&run.agent_id)
 		|| !run.is_local(f.store.deployment.as_str())
 	{
@@ -706,7 +921,7 @@ async fn answer_setting_locked(
 		if existing == &response
 			&& request.answered_by.as_deref() == Some(identity.subject.as_str())
 		{
-			return Ok(request);
+			return Ok(AnswerPlan::Done(request));
 		}
 		return Err(Error::Conflict("Setting Request already answered.".into()));
 	}
@@ -719,82 +934,24 @@ async fn answer_setting_locked(
 		Action::Accept,
 	) = (&form, answer.action)
 	{
-		let service = crate::apps::identity::services::oauth_clients::service(&f.store);
-		let row = service
-			.get(&identity.tenant, &identity.subject, *client)
-			.await?;
-		let provider = row.provider.as_ref().ok_or_else(|| {
-			Error::Invalid("The client needs a registered token endpoint.".into())
-		})?;
-		let host = reqwest::Url::parse(&provider.token_endpoint)
-			.ok()
-			.and_then(|u| u.host_str().map(str::to_owned))
-			.ok_or(Error::Forbidden)?;
-		if hosts.as_slice() != [host] {
-			return Err(Error::Invalid(
-				"The form must show the OAuth Client token endpoint host.".into(),
-			));
-		}
-		let resource = access.resource("secret", &row.issuer, json!({"name":row.issuer}));
-		use aidash_application::tenant_secrets::Ownership;
-		use aidash_domain::identity::tenant_administration::{SECRET_MANAGE, SECRET_USE};
-		let (action, owner) = if row.owner.is_some() {
-			(SECRET_USE, Ownership::Me)
-		} else {
-			(SECRET_MANAGE, Ownership::Tenant)
-		};
-		access.require(&resource, action).await?;
-		let Some(Value::String(value)) = answer.value else {
-			return Err(Error::Invalid("Enter the client secret.".into()));
-		};
-		service
-			.put_with_setting(
-				&identity.tenant,
-				&identity.subject,
-				Some(row.id),
-				aidash_application::oauth_clients::Put {
-					provider: row.provider,
-					owner,
-					issuer: row.issuer,
-					client_id: row.client_id,
-					client_secret: Some(value.into()),
-					expected_revision: row.revision,
-				},
-				Some(id),
-			)
-			.await?;
-		return HumanRequestRecord::read_in(access.tx.as_mut(), id, false)
-			.await?
-			.ok_or(Error::Forbidden);
+		return Ok(AnswerPlan::CheckOAuthClientSecret {
+			client: *client,
+			hosts: hosts.clone(),
+			value: answer.value,
+		});
 	}
 	if let (Form::Secret { name, hosts, .. }, Action::Accept) = (form, answer.action) {
 		let secret = access.resource("secret", &name, json!({"name":name}));
-		access
-			.require(
-				&secret,
-				aidash_domain::identity::tenant_administration::SECRET_MANAGE,
-			)
-			.await?;
-		let service = f.store.tenant_secrets.as_ref().ok_or_else(|| {
-			Error::NotFound("Tenant Secrets are not available on this Deployment".into())
-		})?;
+		access.require(&secret, SECRET_MANAGE).await?;
+		if f.store.tenant_secrets.is_none() {
+			return Err(Error::NotFound(
+				"Tenant Secrets are not available on this Deployment".into(),
+			));
+		}
 		let Some(Value::String(value)) = answer.value else {
 			return Err(Error::Invalid("Enter a secret value.".into()));
 		};
-		service
-			.put_setting(
-				id,
-				&identity.tenant,
-				&name,
-				hosts,
-				value.into(),
-				&identity.subject,
-			)
-			.await?;
-		// The Secret metadata, answer and wake event committed together.
-		return HumanRequestRecord::read_in(access.tx.as_mut(), id, false)
-			.await?
-			.ok_or(Error::Forbidden);
+		return Ok(AnswerPlan::PutTenantSecret { name, hosts, value });
 	}
 	HumanRequestRecord::lock_setting(access.tx.as_mut(), id, run.id).await?;
 	HumanRequestRecord::record_answer(
@@ -805,17 +962,18 @@ async fn answer_setting_locked(
 		Some(run.thread_id),
 	)
 	.await
+	.map(AnswerPlan::Done)
 }
 
 pub async fn abandon(
+	outside: &mut OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	id: Uuid,
 	revision: i64,
 	reason: &str,
 ) -> Result<Task> {
-	let mut access = Access::begin(&f.store, identity).await?;
-	let result = async {
+	let task = Access::scoped(outside, &f.store, identity, async |access| {
 		let task: Task = {
 			let query_bind_1 = id;
 			aidash_server::database::query_as(
@@ -845,9 +1003,8 @@ pub async fn abandon(
 		f.store
 			.abandon_task_in(&mut access.tx, id, revision, reason, &identity.subject)
 			.await
-	}
-	.await;
-	let task = access.finish(result).await?;
+	})
+	.await?;
 	f.notify.notify_waiters();
 	Ok(task)
 }
@@ -862,29 +1019,38 @@ use reinhardt::query::SimpleExpr;
 /// its own. It says nothing to the caller: whoever may not control the Run is
 /// refused later whatever this found.
 async fn resumable_run(
+	outside: &mut OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	task: Uuid,
 ) -> Result<Option<(Uuid, Option<i64>)>> {
 	use crate::apps::execution::repositories::settlement as settlements;
-	let mut tx = f.store.pool.begin(&identity.tenancy()?).await?;
-	let settled = settlements::latest_for_task_in(tx.as_mut(), task).await?;
-	let Some(aidash_domain::settlement::SettlementOutcome::RunAttempt { run_id, .. }) =
-		settled.as_ref().map(|settled| settled.outcome())
-	else {
+	let found = f
+		.store
+		.pool
+		.scoped_with(outside, &identity.tenancy()?, async |tx| {
+			let settled = settlements::latest_for_task_in(tx.as_mut(), task).await?;
+			let Some(aidash_domain::settlement::SettlementOutcome::RunAttempt { run_id, .. }) =
+				settled.as_ref().map(|settled| settled.outcome())
+			else {
+				return Ok(None);
+			};
+			let run_id = *run_id;
+			let local: Option<RunMetadata> = crate::database::query_as(
+				&Query::select()
+					.column(ColumnRef::Asterisk)
+					.from(Alias::new("task_executions"))
+					.and_where(Expr::col("id").eq(Expr::value(run_id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_optional(tx.as_mut())
+			.await?;
+			Ok(Some((run_id, local)))
+		})
+		.await?;
+	let Some((run_id, local)) = found else {
 		return Ok(None);
 	};
-	let run_id = *run_id;
-	let local: Option<RunMetadata> = crate::database::query_as(
-		&Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("id").eq(Expr::value(run_id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(tx.as_mut())
-	.await?;
-	tx.commit().await?;
 	let Some(run) = local else {
 		return Ok(Some((run_id, None)));
 	};
@@ -904,6 +1070,7 @@ async fn resumable_run(
 }
 
 pub(crate) async fn task_goal(
+	outside: &mut OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	id: Uuid,
@@ -911,12 +1078,11 @@ pub(crate) async fn task_goal(
 ) -> Result<crate::apps::workspaces::repositories::goals::Detail> {
 	use crate::apps::workspaces::repositories::goals;
 	let resumable = match &change {
-		Some(change) if change.resume => resumable_run(f, identity, id).await?,
+		Some(change) if change.resume => resumable_run(outside, f, identity, id).await?,
 		_ => None,
 	};
-	let mut access = Access::begin(&f.store, identity).await?;
 	let changed = change.is_some();
-	let result = async {
+	let (detail, resend) = Access::scoped(outside, &f.store, identity, async |access| {
 		// A read takes no row lock: a reader the checks below refuse must not
 		// hold up the Task's writers.
 		let task = goals::task(&mut **access.tx, id, changed).await?;
@@ -928,7 +1094,7 @@ pub(crate) async fn task_goal(
 		let Some(update) = change else {
 			let mut detail = goals::detail(&mut **access.tx, &task).await?;
 			if task.status == aidash_domain::TaskStatus::Failed
-				&& let Some(run) = settled_run(&mut access, id).await?
+				&& let Some(run) = settled_run(access, id).await?
 			{
 				let run = access.resource("run", run, resource.attributes);
 				if access.decide_hint(&run, "run.control").await? {
@@ -961,9 +1127,8 @@ pub(crate) async fn task_goal(
 			authority,
 		)
 		.await
-	}
-	.await;
-	let (detail, resend) = access.finish(result).await?;
+	})
+	.await?;
 	if let Some(resend) = resend {
 		send_resume(f, identity, id, resend).await?;
 	}
@@ -977,6 +1142,7 @@ pub(crate) async fn task_goal(
 /// failed Task may go on (#1195, #1621). It takes the same authority as the
 /// resume it makes possible.
 pub(crate) async fn acknowledge_call(
+	outside: &mut OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	id: Uuid,
@@ -984,15 +1150,14 @@ pub(crate) async fn acknowledge_call(
 	input: crate::apps::workspaces::repositories::goals::Acknowledge,
 ) -> Result<crate::apps::workspaces::repositories::goals::Detail> {
 	use crate::apps::workspaces::repositories::goals;
-	let mut access = Access::begin(&f.store, identity).await?;
-	let result = async {
+	Access::scoped(outside, &f.store, identity, async |access| {
 		let task = goals::task(&mut **access.tx, id, true).await?;
 		let thread = access.thread(task.thread_id).await?;
 		access.context = thread.attributes.clone();
 		access.require(&thread, "thread.read").await?;
 		let resource = access.task_resource(&task).await?;
 		access.require(&resource, "task.read").await?;
-		let run = settled_run(&mut access, id)
+		let run = settled_run(access, id)
 			.await?
 			.ok_or_else(|| Error::Conflict("Task has no settled attempt".into()))?;
 		let run = access.resource("run", run, resource.attributes);
@@ -1009,9 +1174,8 @@ pub(crate) async fn acknowledge_call(
 		let mut detail = goals::detail(&mut **access.tx, &task).await?;
 		detail.stopped = goals::resume::stopped_in(&mut **access.tx, id).await?;
 		Ok(detail)
-	}
-	.await;
-	access.finish(result).await
+	})
+	.await
 }
 
 /// The Run whose attempt `task` last ended on.

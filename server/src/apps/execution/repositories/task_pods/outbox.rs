@@ -142,7 +142,6 @@ struct Claim {
 }
 
 async fn run_due(store: &Store, layer: Option<Uuid>) -> Result<()> {
-	use futures_util::{StreamExt as _, stream};
 	let _pass = sweep::Pass::start("layer_outbox");
 	let mut due = Query::select();
 	// Materialize commands run only on the dedicated Materializer (ADR 0255
@@ -189,23 +188,29 @@ async fn run_due(store: &Store, layer: Option<Uuid>) -> Result<()> {
 			break;
 		}
 	}
-	let results: Vec<_> = stream::iter(claims)
-		.map(|claim| async move {
-			let id = claim.row.id;
-			sweep::attempt("layer_command", id, async {
-				let result = execute(store, &claim.row).await;
-				if result.as_ref().is_err_and(sweep::busy) {
-					// The call is over. A live worker can release its own
-					// lease early; crash recovery still has the full lease.
-					restore_due(store, &claim).await?;
-				}
-				result
+	let outcomes = crate::database::provider_io::map_isolated_roots(claims, PARALLEL, |claim| {
+		let store = store.clone();
+		move |outside| {
+			Box::pin(async move {
+				let id = claim.row.id;
+				sweep::attempt("layer_command", id, async {
+					let result = execute(&store, outside, &claim.row).await;
+					if result.as_ref().is_err_and(sweep::busy) {
+						// The call is over. A live worker can release its own
+						// lease early; crash recovery still has the full lease.
+						restore_due(&store, &claim).await?;
+					}
+					result
+				})
+				.await
 			})
-			.await
-		})
-		.buffer_unordered(PARALLEL)
-		.collect()
-		.await;
+		}
+	})
+	.await;
+	let results: Vec<_> = outcomes
+		.into_iter()
+		.map(|outcome| outcome.map_err(|error| Error::Conflict(error.to_string()))?)
+		.collect();
 	for error in results.into_iter().filter_map(Result::err) {
 		if !sweep::busy(&error) || (layer.is_some() && result.is_ok()) {
 			result = Err(error);
@@ -218,14 +223,19 @@ async fn lock_command(
 	tx: &mut dyn TransactionExecutor,
 	id: Uuid,
 ) -> Result<Option<TaskLayerCommand>> {
-	Ok(TaskLayerCommand::objects()
-		.filter(TaskLayerCommand::field_id().eq(id))
-		.select_for_update()
-		.nowait()
-		.all_with_executor(tx)
-		.await
-		.map_err(DbError::from)?
-		.pop())
+	crate::database::lock_order::queries::query_optional_model(
+		tx,
+		crate::database::lock_order::LockResource::ExecutionTaskLayerCommands,
+		vec![crate::database::lock_order::LockKey::Uuid(id)],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(reinhardt::query::Alias::new(TaskLayerCommand::table_name()))
+			.and_where(reinhardt::query::Expr::col("id").eq(Expr::value(id)))
+			.to_owned(),
+	)
+	.await
 }
 
 /// A Pod stop advances the Task fence. A Stint can still be marked
@@ -339,11 +349,15 @@ async fn restore_due(store: &Store, claim: &Claim) -> Result<()> {
 	Ok(())
 }
 
-async fn execute(store: &Store, row: &TaskLayerCommand) -> Result<()> {
+async fn execute(
+	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
+	row: &TaskLayerCommand,
+) -> Result<()> {
 	let command: Command = serde_json::from_value(row.command.0.clone())?;
 	let outcome = match row.layer_id {
-		Some(layer) => run_layer(store, row, layer, &command).await,
-		None => run_warm(store, row, &command).await,
+		Some(layer) => run_layer_with_outside(store, outside, row, layer, &command).await,
+		None => run_warm(store, outside, row, &command).await,
 	};
 	let outcome = match outcome {
 		Ok(outcome) => outcome,
@@ -433,6 +447,10 @@ async fn settle(store: &Store, row: &TaskLayerCommand, outcome: Outcome) -> Resu
 		materialize: false,
 	};
 	let mut tx = store.control_pool.begin(&scope()).await?;
+	if let Outcome::Answered(Some(Answer::Snapshot { reservations, .. })) = &outcome {
+		// Digests come before the command, the Space and the Layer (ADR 0256).
+		staging::lock(&mut tx, reservations).await?;
+	}
 	let Some(mut current) = owned(&mut *tx, row).await? else {
 		// A late answer must not complete another worker's delivery.
 		return Ok(settled);
@@ -668,8 +686,9 @@ fn refused(error: &ExecutionPodError, code: ExecutionPodErrorCode) -> bool {
 	matches!(error, ExecutionPodError::Remote { code: c, .. } if *c == code)
 }
 
-async fn run_layer(
+async fn run_layer_with_outside(
 	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
 	row: &TaskLayerCommand,
 	layer_id: Uuid,
 	command: &Command,
@@ -727,7 +746,7 @@ async fn run_layer(
 				*fresh,
 			)?;
 			let runner = bound_runner(store, &current.layer.tenant, placement).await?;
-			match runner.ensure_at_placement(&body).await {
+			match runner.ensure_at_placement(outside, &body).await {
 				Ok(_) => Ok(Outcome::Answered(Some(Answer::Ensured(
 					layer_id,
 					*pod_generation,
@@ -777,7 +796,10 @@ async fn run_layer(
 				*pod_generation,
 			);
 			let runner = crate::bootstrap::operation_runner(store)?;
-			match runner.lifecycle_call(path, &body, &placement).await {
+			match runner
+				.lifecycle_call(outside, path, &body, &placement)
+				.await
+			{
 				// No Pod of that generation exists: it is gone (contract).
 				Ok(reply) if reply["gone"] == true => {
 					let uid = pod
@@ -822,7 +844,7 @@ async fn run_layer(
 				return Ok(Outcome::Obsolete);
 			};
 			let runner = crate::bootstrap::operation_runner(store)?;
-			match runner.quiesce_layer(&placement).await {
+			match runner.quiesce_layer(outside, &placement).await {
 				Ok(true) => Ok(Outcome::Answered(Some(Answer::Layer(
 					layer_id,
 					Event::Observed(Observation {
@@ -885,7 +907,7 @@ async fn run_layer(
 					},
 				)))
 			};
-			let stream = match runner.snapshot_stream(&body, &placement).await {
+			let stream = match runner.snapshot_stream(outside, &body, &placement).await {
 				Ok(stream) => stream,
 				Err(error) if refused(&error, ExecutionPodErrorCode::LayerGone) => {
 					return Ok(Outcome::Answered(Some(volume_gone(
@@ -909,8 +931,13 @@ async fn run_layer(
 			// its digest and publish it to the reserved generation on one
 			// isolated task root that lends the token; the answer's
 			// transaction promotes it.
-			let staged =
-				stage_snapshot(store, current.layer.tenant.clone(), layer_id, stream).await?;
+			let staged = stage_snapshot(
+				store,
+				current.layer.tenant.clone(),
+				layer_id,
+				Box::pin(stream),
+			)
+			.await?;
 			let (digest, bytes, reservations) = match staged {
 				SnapshotStaging::Ready {
 					digest,
@@ -949,7 +976,7 @@ async fn run_layer(
 			);
 			let runner = crate::bootstrap::operation_runner(store)?;
 			match runner
-				.lifecycle_call("/v2/layer/release", &body, &placement)
+				.lifecycle_call(outside, "/v2/layer/release", &body, &placement)
 				.await
 			{
 				// Deleted or absent: the volume is gone, as the server named it.
@@ -994,8 +1021,9 @@ async fn run_layer(
 				*target,
 			);
 			use aidash_application::ports::capabilities::runner::RunnerTransport as _;
-			let answer = crate::bootstrap::operation_runner(store)?
-				.request("POST", "/v3/task-pods/expand", Some(&body))
+			let runner = crate::bootstrap::operation_runner(store)?;
+			let answer = runner
+				.request(outside, "POST", "/v3/task-pods/expand", Some(&body))
 				.await;
 			match answer {
 				// Only a definitive refusal of this exact request releases
@@ -1332,7 +1360,12 @@ async fn ensure_settings(
 
 /// A Warm Pod's commands go through the pool route: it has no Task, so the
 /// `/v3/tasks/{task}/` routes cannot address it.
-async fn run_warm(store: &Store, row: &TaskLayerCommand, command: &Command) -> Result<Outcome> {
+async fn run_warm(
+	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
+	row: &TaskLayerCommand,
+	command: &Command,
+) -> Result<Outcome> {
 	use aidash_application::ports::capabilities::runner::RunnerTransport as _;
 	let Some(pod_id) = row.pod_id else {
 		return Ok(Outcome::Obsolete);
@@ -1372,7 +1405,7 @@ async fn run_warm(store: &Store, row: &TaskLayerCommand, command: &Command) -> R
 				&settings,
 			);
 			match runner
-				.request("POST", "/v3/task-pool/reconcile", Some(&body))
+				.request(outside, "POST", "/v3/task-pool/reconcile", Some(&body))
 				.await
 			{
 				Ok(_) => Ok(Outcome::Answered(Some(Answer::WarmEnsured(
@@ -1397,7 +1430,7 @@ async fn run_warm(store: &Store, row: &TaskLayerCommand, command: &Command) -> R
 				found.scratch_space_id,
 			);
 			match runner
-				.request("POST", "/v3/task-pool/reconcile", Some(&body))
+				.request(outside, "POST", "/v3/task-pool/reconcile", Some(&body))
 				.await
 			{
 				Ok(reply) if reply["retired"] == true => {

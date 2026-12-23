@@ -333,10 +333,22 @@ pub(super) async fn revoke_for_source(
 		Kind::AccessLoss { .. } => unreachable!(),
 	};
 	for candidate_id in candidate_ids {
+		lock_order::late::query_optional(
+			&mut **tx,
+			LockResource::MemoryDistilledCandidates,
+			vec![LockKey::Uuid(candidate_id)],
+			LockMode::Update,
+			Query::select()
+				.column("id")
+				.from("memory_distilled_candidates")
+				.and_where(Expr::col("tenant").eq(tenant))
+				.and_where(Expr::col("id").eq(Expr::value(candidate_id)))
+				.to_owned(),
+		)
+		.await?;
 		let Some(mut candidate) = CandidateRow::objects()
 			.filter(CandidateRow::field_tenant().eq(tenant))
 			.filter(CandidateRow::field_id().eq(candidate_id))
-			.select_for_update()
 			.all_with_executor(&mut **tx)
 			.await
 			.map_err(FrameworkError::from)?
@@ -344,8 +356,12 @@ pub(super) async fn revoke_for_source(
 		else {
 			continue;
 		};
-		let approved_rows = native::query(
-			&Query::select()
+		let approved_rows = lock_order::late::query_all(
+			&mut **tx,
+			lock_order::LockResource::AuthorizationCatalog,
+			vec![lock_order::LockKey::All],
+			lock_order::LockMode::Update,
+			Query::select()
 				.columns(["node", "revision"])
 				.from("authorization_catalog")
 				.and_where(Expr::col("tenant").eq(tenant))
@@ -353,10 +369,9 @@ pub(super) async fn revoke_for_source(
 				.and_where(Expr::col("entry_version").eq(candidate.entry_version.as_str()))
 				.and_where(Expr::col("enabled").eq(true))
 				.order_by("node", Order::Asc)
-				.lock(LockType::Update)
-				.to_string(PostgresQueryBuilder),
+				.to_owned(),
+			None,
 		)
-		.fetch_all(&mut **tx)
 		.await?;
 		let mut approved_nodes = BTreeSet::new();
 		let mut approved_bindings = Vec::with_capacity(approved_rows.len());
@@ -510,8 +525,12 @@ async fn withdraw_open_requests(
 	actor: &str,
 	now: DateTime<Utc>,
 ) -> Result<()> {
-	let rows = native::query(
-		&Query::select()
+	let rows = lock_order::late::query_all(
+		&mut **tx,
+		lock_order::LockResource::CatalogApprovalRequests,
+		vec![lock_order::LockKey::All],
+		lock_order::LockMode::Update,
+		Query::select()
 			.columns([
 				"id",
 				"tenant",
@@ -533,10 +552,9 @@ async fn withdraw_open_requests(
 			.and_where(Expr::col("root_id").eq(entry_id))
 			.and_where(Expr::col("root_version").eq(entry_version))
 			.and_where(Expr::col("state").eq("open"))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
+		None,
 	)
-	.fetch_all(&mut **tx)
 	.await?;
 	for row in rows {
 		let node_name: String = row.try_get("node")?;

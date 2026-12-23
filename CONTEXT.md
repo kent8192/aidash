@@ -1588,8 +1588,8 @@ _Avoid_: finished, settling (as a Run status), pending
 What a finishing Run leaves for the Card Writer, asking it to Settle the Run's held work. It names who asked and with what authority. If that authority has been withdrawn by the time the Card Writer handles it, the work becomes Orphaned Work. Stops and cancellations inside a Card are requested the same way.
 _Avoid_: settlement job, settle event
 
-**Card Writer** (#1847, #1934; ADR 0222):
-Whoever currently holds the right to change one Card's team state. It handles Settle Requests, stops and Interventions one at a time. Other changes to the team state wait their turn.
+**Card Writer** (#1847, #1934, #2016; ADRs 0222, 0227 and 0233):
+Whoever currently holds the right to change one Card's team state. It handles Settle Requests, stops, Interventions and the application of Work Queue judgment outcomes one at a time (never dispatching external judge models itself). Other changes to the team state wait their turn.
 _Avoid_: Conductor (the Agent that plans the Card), leader, owner (unqualified)
 
 **Finished** (ADRs 0197, 0218 and 0240):

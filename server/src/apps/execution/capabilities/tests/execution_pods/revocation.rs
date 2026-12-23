@@ -69,12 +69,18 @@ async fn a_removed_member_reads_no_image_and_no_saved_tree(#[future] pod: Pod) {
 		runner.files.insert("chart.png".into(), b"image".to_vec());
 		runner.read_started = Some(read_started);
 	}
-	let step = aidash_server::authorization::services::execution::Step::begin(&p.f, &run)
-		.await
-		.unwrap();
 	let refused = {
-		let image = step.scratch_image(&p.f.store, "chart.png");
-		tokio::pin!(image);
+		// The step owns a transaction capability, so it runs as the worker's
+		// step does: on a task of its own, beside the removal.
+		let (f, run) = (p.f.clone(), run.clone());
+		let mut image = tokio::spawn(aidash_server::database::run_owner(
+			aidash_server::database::run_root(async move |outside| {
+				let step = aidash_server::authorization::services::execution::Step::begin(&f, &run)
+					.await
+					.unwrap();
+				step.scratch_image(outside, &f.store, "chart.png").await
+			}),
+		));
 		// The read stays suspended after the Runner got it until the removal
 		// commits.
 		tokio::select! {
@@ -92,7 +98,7 @@ async fn a_removed_member_reads_no_image_and_no_saved_tree(#[future] pod: Pod) {
 			.await,
 			200,
 		);
-		image.await.expect_err("the image is withheld")
+		image.await.unwrap().expect_err("the image is withheld")
 	};
 	assert!(
 		matches!(refused, aidash_server::Error::Forbidden),

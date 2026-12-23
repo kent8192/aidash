@@ -299,14 +299,18 @@ impl Rig {
 
 	pub(in super::super) async fn end_task(&self, task: Uuid) {
 		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
-		crate::database::native::query(
-			&Query::update()
-				.table("tasks")
-				.value("status", "COMPLETED")
-				.and_where(Expr::col("id").eq(Expr::value(task)))
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Tasks,
+			vec![crate::database::lock_order::LockKey::Uuid(task)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value("status", "COMPLETED")
+					.and_where(Expr::col("id").eq(Expr::value(task)));
+			},
 		)
-		.execute(&mut *tx)
 		.await
 		.unwrap();
 		tx.commit().await.unwrap();
@@ -466,20 +470,52 @@ impl Rig {
 			.await
 			.unwrap();
 		let home = format!("aidash://machines/{node}");
-		sqlx::query(
-			"INSERT INTO task_executions (id, tenant, task_id, thread_id, node, home_node, agent_id, agent_version, phase, control, pending)
-			 VALUES ($1, 'acme', $2, $3, $4, $5, 'agent', '1', 'FAILED', 'ACTIVE', $6)
-			 ON CONFLICT (home_node, task_id) DO NOTHING",
+		let run_id = Uuid::new_v4();
+		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
+		crate::database::lock_order::execute_insert_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(run_id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|insert| {
+				insert
+					.columns([
+						"id",
+						"tenant",
+						"task_id",
+						"thread_id",
+						"node",
+						"home_node",
+						"agent_id",
+						"agent_version",
+						"phase",
+						"control",
+						"pending",
+					])
+					.values_panic([
+						Expr::value(run_id),
+						Expr::value("acme"),
+						Expr::value(task),
+						Expr::value(self.thread),
+						Expr::value(&node),
+						Expr::value(&home),
+						Expr::value("agent"),
+						Expr::value("1"),
+						Expr::value("FAILED"),
+						Expr::value("ACTIVE"),
+						Expr::value(json!({"data": {}, "state_version": 1})),
+					])
+					.on_conflict(
+						reinhardt::query::OnConflict::columns(["home_node", "task_id"])
+							.do_nothing()
+							.to_owned(),
+					);
+			},
 		)
-		.bind(Uuid::new_v4())
-		.bind(task)
-		.bind(self.thread)
-		.bind(&node)
-		.bind(&home)
-		.bind(json!({"data": {}, "state_version": 1}))
-		.execute(pool)
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
 		let run: Uuid = sqlx::query_scalar(
 			"SELECT id FROM task_executions WHERE home_node = $1 AND task_id = $2",
 		)
@@ -1238,14 +1274,18 @@ async fn a_thread_wipe_waits_for_a_saving_volume_and_a_stowed_copy(
 		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	};
 	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-	crate::database::native::query(
-		&Query::update()
-			.table("threads")
-			.value("scratch_wipe_requested", true)
-			.and_where(Expr::col("id").eq(Expr::value(rig.thread)))
-			.to_string(PostgresQueryBuilder),
+	crate::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		crate::database::lock_order::LockResource::Threads,
+		vec![crate::database::lock_order::LockKey::Uuid(rig.thread)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value("scratch_wipe_requested", true)
+				.and_where(Expr::col("id").eq(Expr::value(rig.thread)));
+		},
 	)
-	.execute(&mut *tx)
 	.await
 	.unwrap();
 	let ticket = crate::database::native::query_scalar::<String>(
@@ -1519,7 +1559,9 @@ async fn a_revocation_waits_for_work_the_run_is_committing(#[future] database: D
 	authority.hold(&mut committing).await.unwrap();
 
 	let (store, run) = (rig.store.clone(), leased.run);
-	let mut revoking = tokio::spawn(async move { mark_revoked(&store, "acme", run).await });
+	let mut revoking = tokio::spawn(crate::database::run_owner(crate::database::run_root(
+		async move |outside| mark_revoked(outside, &store, "acme", run).await,
+	)));
 	assert!(
 		tokio::time::timeout(std::time::Duration::from_millis(500), &mut revoking)
 			.await

@@ -50,111 +50,123 @@ pub async fn start_conducted_handoff(
 	task_model: Option<TaskModel>,
 	node: Option<&NodeName>,
 ) -> Result<ConductedHandoff> {
-	let opened = interaction::conducted(
-		f,
-		identity,
-		interaction::ConductedStart {
-			title,
-			request,
-			node,
-			task_model,
-			playbooks: interaction::StartPlaybooks::Chosen {
-				items: std::slice::from_ref(reference),
-				use_: aidash_domain::threads::playbooks::PlaybookUse::AsWritten,
-			},
-			scratch_space_id: None,
-			correction: None,
-			share_intended: false,
-		},
-	)
-	.await
-	.map_err(|error| Error::Invalid(format!("conducted start: {error:?}")))?;
-	let thread = opened.thread;
-	let delegation = opened.delegation;
-	let root = opened
-		.task
-		.ok_or_else(|| Error::NotFound("Conducted Root Task".into()))?;
-	let mut access = Access::begin(&f.store, identity).await?;
-	let result = async {
-		let task = access.task_read(root.id).await?;
-		let scope = aidash_application::tenancy::TenancyScope::tenant(&identity.tenant)?;
-		let mut run = f
-			.store
-			.runs(&scope)
-			.await?
-			.into_iter()
-			.find(|run| run.task_id == task.id && run.thread_id == thread.id)
-			.ok_or_else(|| Error::NotFound("Conductor Run".into()))?;
-		goals::change(
-			&mut **access.tx,
-			&task,
-			&identity.subject,
-			goals::Change {
-				goal: Some(goal.into()),
-				expected_revision: task.revision,
-				resume: false,
-				operation_id: None,
-			},
-		)
-		.await
-		.map_err(|error| Error::Invalid(format!("goal: {error:?}")))?;
-		let book = conductor::validated_playbook(&mut access, &f.store, reference).await?;
-		let key = format!("test-handoff:{}", thread.id);
-		let handoff = if let Some(document) = book.single_topology() {
-			conductor::handoff_document(
-				&mut access,
+	let (thread, task, run, agent_task, delegation) = crate::database::provider_io::run_owner(
+		crate::database::provider_io::run_root(async |outside| {
+			let opened = interaction::conducted(
+				outside,
 				f,
-				&run,
-				&task,
-				&document,
-				conductor::Handoff::Work {
-					goal,
-					seat_instructions: book.seat_instructions(&book.tasks[0].id),
+				identity,
+				interaction::ConductedStart {
+					title,
+					request,
+					node,
+					task_model,
+					playbooks: interaction::StartPlaybooks::Chosen {
+						items: std::slice::from_ref(reference),
+						use_: aidash_domain::threads::playbooks::PlaybookUse::AsWritten,
+					},
+					scratch_space_id: None,
+					correction: None,
+					share_intended: false,
 				},
-				&key,
 			)
 			.await
-		} else {
-			conductor::plan::commit_playbook_tasks(&mut access, f, &run, &key).await
-		}
-		.map_err(|error| Error::Invalid(format!("handoff: {error:?}")))?;
-		// Every Topology runs as a team (#1384), so the hand-over names the
-		// member Tasks the Conductor waits on.
-		let team_tasks: Vec<Uuid> = serde_json::from_value(
-			handoff
-				.get("team_wait_tasks")
-				.unwrap_or(&handoff["team_tasks"])
-				.clone(),
-		)
-		.map_err(|error| Error::Invalid(format!("handoff: {error}")))?;
-		let agent_task = *team_tasks
-			.first()
-			.ok_or_else(|| Error::Refused("The hand-over created no Agent Task.".into()))?;
-		// The worker would park the Conductor after a hand-over; do it here so
-		// the test's `worker_once` leases the Agent, never the Conductor.
-		run.recovery.team_wait = true;
-		run.recovery.team_tasks = team_tasks;
-		run.suspend(|resume| WaitingState::TaskWait {
-			wake_at: chrono::Utc::now() + chrono::Duration::hours(1),
-			cursor: 0,
-			resume,
-		})?;
-		crate::database::native::query(
-			&Query::update()
-				.table(Alias::new("task_executions"))
-				.value(Alias::new("phase"), "WAITING")
-				.value(Alias::new("pending"), run.stored_pending()?)
-				.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
-				.and_where(Expr::col("id").eq(Expr::value(run.id)))
-				.and_where(Expr::col("revision").eq(Expr::value(run.revision)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut **access.tx)
-		.await?;
-		Ok((thread, task, run, agent_task))
-	}
-	.await;
-	let (thread, task, run, agent_task) = access.finish(result).await?;
+			.map_err(|error| Error::Invalid(format!("conducted start: {error:?}")))?;
+			let thread = opened.thread;
+			let delegation = opened.delegation;
+			let root = opened
+				.task
+				.ok_or_else(|| Error::NotFound("Conducted Root Task".into()))?;
+			let (thread, task, run, agent_task) =
+				Access::scoped(outside, &f.store, identity, async |access| {
+					let task = access.task_read(root.id).await?;
+					let scope =
+						aidash_application::tenancy::TenancyScope::tenant(&identity.tenant)?;
+					let mut run = f
+						.store
+						.runs(&scope)
+						.await?
+						.into_iter()
+						.find(|run| run.task_id == task.id && run.thread_id == thread.id)
+						.ok_or_else(|| Error::NotFound("Conductor Run".into()))?;
+					goals::change(
+						&mut **access.tx,
+						&task,
+						&identity.subject,
+						goals::Change {
+							goal: Some(goal.into()),
+							expected_revision: task.revision,
+							resume: false,
+							operation_id: None,
+						},
+					)
+					.await
+					.map_err(|error| Error::Invalid(format!("goal: {error:?}")))?;
+					let book = conductor::validated_playbook(access, &f.store, reference).await?;
+					let key = format!("test-handoff:{}", thread.id);
+					let handoff = if let Some(document) = book.single_topology() {
+						conductor::handoff_document(
+							access,
+							f,
+							&run,
+							&task,
+							&document,
+							conductor::Handoff::Work {
+								goal,
+								seat_instructions: book.seat_instructions(&book.tasks[0].id),
+							},
+							&key,
+						)
+						.await
+					} else {
+						conductor::plan::commit_playbook_tasks(access, f, &run, &key).await
+					}
+					.map_err(|error| Error::Invalid(format!("handoff: {error:?}")))?;
+					// Every Topology runs as a team (#1384), so the hand-over names the
+					// member Tasks the Conductor waits on.
+					let team_tasks: Vec<Uuid> = serde_json::from_value(
+						handoff
+							.get("team_wait_tasks")
+							.unwrap_or(&handoff["team_tasks"])
+							.clone(),
+					)
+					.map_err(|error| Error::Invalid(format!("handoff: {error}")))?;
+					let agent_task = *team_tasks.first().ok_or_else(|| {
+						Error::Refused("The hand-over created no Agent Task.".into())
+					})?;
+					// The worker would park the Conductor after a hand-over; do it here so
+					// the test's `worker_once` leases the Agent, never the Conductor.
+					run.recovery.team_wait = true;
+					run.recovery.team_tasks = team_tasks;
+					run.suspend(|resume| WaitingState::TaskWait {
+						wake_at: chrono::Utc::now() + chrono::Duration::hours(1),
+						cursor: 0,
+						resume,
+					})?;
+					let pending = run.stored_pending()?;
+					crate::database::lock_order::execute_update_for_mode(
+						&mut **access.tx,
+						crate::database::lock_order::LockResource::TaskExecutions,
+						vec![crate::database::lock_order::LockKey::Uuid(run.id)],
+						crate::database::lock_order::LockMode::Update,
+						true,
+						|update| {
+							update
+								.value(Alias::new("phase"), "WAITING")
+								.value(Alias::new("pending"), pending)
+								.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
+								.and_where(Expr::col("id").eq(Expr::value(run.id)))
+								.and_where(Expr::col("revision").eq(Expr::value(run.revision)));
+						},
+					)
+					.await?;
+					Ok((thread, task, run, agent_task))
+				})
+				.await?;
+			Ok((thread, task, run, agent_task, delegation))
+		}),
+	)
+	.await?;
 	// The delegation ran inside the transaction just committed, so read the
 	// Agent's Run in a fresh transaction.
 	let scope = aidash_application::tenancy::TenancyScope::tenant(&identity.tenant)?;
@@ -191,14 +203,18 @@ impl super::StepAuthority {
 		}
 		// The harness opens the execution lease again before dispatching a tool.
 		{
-			let mut access = self.0.access.write().await;
-			super::refresh_access_for_run(&mut access, &f.store, run).await?;
+			let mut slot = self.0.access.write().await;
+			super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
 		}
-		let result = self.0.conduct(f, run, operation, input, key).await;
-		let mut access = self.0.access.write().await;
-		if access.tx.is_active() {
-			access.suspend().await?;
-		}
+		let result = crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async |outside| {
+				self.0
+					.conduct_from_tool(outside, f, run, operation, input, key)
+					.await
+			}),
+		)
+		.await;
+		self.0.access.write().await.release().await?;
 		result
 	}
 
@@ -213,14 +229,11 @@ impl super::StepAuthority {
 		key: &str,
 	) -> Result<aidash_domain::HumanRequest> {
 		{
-			let mut access = self.0.access.write().await;
-			super::refresh_access_for_run(&mut access, &f.store, run).await?;
+			let mut slot = self.0.access.write().await;
+			super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
 		}
 		let result = self.0.ask_lost_call(f, run, call, prompt, key).await;
-		let mut access = self.0.access.write().await;
-		if access.tx.is_active() {
-			access.suspend().await?;
-		}
+		self.0.access.write().await.release().await?;
 		result
 	}
 
@@ -255,14 +268,18 @@ impl super::StepAuthority {
 			return Err(Error::Forbidden);
 		}
 		{
-			let mut access = self.0.access.write().await;
-			super::refresh_access_for_run(&mut access, &f.store, run).await?;
+			let mut slot = self.0.access.write().await;
+			super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
 		}
-		let result = self.0.conduct(f, run, operation, input, key).await;
-		let mut access = self.0.access.write().await;
-		if access.tx.is_active() {
-			access.suspend().await?;
-		}
+		let result = crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async |outside| {
+				self.0
+					.conduct_from_tool(outside, f, run, operation, input, key)
+					.await
+			}),
+		)
+		.await;
+		self.0.access.write().await.release().await?;
 		result
 	}
 
@@ -277,11 +294,12 @@ impl super::StepAuthority {
 		key: &str,
 	) -> Result<serde_json::Value> {
 		use crate::apps::execution::models::subnode_journal::batch;
-		let mut lease = self.0.access.write().await;
-		super::refresh_access_for_run(&mut lease, &f.store, run).await?;
+		let mut slot = self.0.access.write().await;
+		super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
 		let result = batch::scope(async {
-			crate::authorization::catalog::list_in(&mut lease, &Default::default()).await?;
-			let mut access = Access::under_lease(&lease).await?;
+			let lease = slot.active_mut()?;
+			crate::authorization::catalog::list_in(lease, &Default::default()).await?;
+			let mut access = Access::under_lease(lease).await?;
 			batch::begin(&mut **access.tx).await?;
 			let result = conductor::invoke(&mut access, f, run, "work_handoff", input, key).await;
 			let result = batch::finish(&mut **access.tx, result).await;
@@ -289,7 +307,7 @@ impl super::StepAuthority {
 			access.finish(result).await
 		})
 		.await;
-		lease.suspend().await?;
+		slot.release().await?;
 		let mut receipt = result?;
 		// conduct consumes this internal list before returning the receipt.
 		if let Some(map) = receipt.as_object_mut() {
@@ -302,12 +320,10 @@ impl super::StepAuthority {
 	/// excluding tool dispatch and receipt persistence.
 	#[doc(hidden)]
 	pub async fn plan_view(&self, f: &Federation, run: &Run) -> Result<serde_json::Value> {
-		let mut access = self.0.access.write().await;
-		super::refresh_access_for_run(&mut access, &f.store, run).await?;
-		let result = Box::pin(conductor::plan::view(&mut access, run.thread_id)).await;
-		if access.tx.is_active() {
-			access.suspend().await?;
-		}
+		let mut slot = self.0.access.write().await;
+		super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
+		let result = Box::pin(conductor::plan::view(slot.active_mut()?, run.thread_id)).await;
+		slot.release().await?;
 		Ok(serde_json::to_value(result?)?)
 	}
 
@@ -320,23 +336,25 @@ impl super::StepAuthority {
 		key: &str,
 	) -> Result<serde_json::Value> {
 		{
-			let mut access = self.0.access.write().await;
-			super::refresh_access_for_run(&mut access, &f.store, run).await?;
+			let mut slot = self.0.access.write().await;
+			super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
 		}
-		let result = self
-			.0
-			.conduct(
-				f,
-				run,
-				"team_stop",
-				serde_json::json!({"reason":reason}),
-				key,
-			)
-			.await;
-		let mut access = self.0.access.write().await;
-		if access.tx.is_active() {
-			access.suspend().await?;
-		}
+		let result = crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async |outside| {
+				self.0
+					.conduct_from_tool(
+						outside,
+						f,
+						run,
+						"team_stop",
+						serde_json::json!({"reason":reason}),
+						key,
+					)
+					.await
+			}),
+		)
+		.await;
+		self.0.access.write().await.release().await?;
 		result
 	}
 }
@@ -644,8 +662,17 @@ pub async fn work_queue_settle_ready_items(
 	root_thread_id: Uuid,
 	nonblocking_lock: bool,
 ) -> Result<()> {
-	conductor::work_queues::judge::settle_ready_items(f, scope, root_thread_id, nonblocking_lock)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		conductor::work_queues::judge::settle_ready_items(
+			outside,
+			f,
+			scope,
+			root_thread_id,
+			nonblocking_lock,
+		)
 		.await
+	}))
+	.await
 }
 
 /// Exercise Graph View reads with a resolved remote Participant and physical links.
@@ -656,23 +683,31 @@ pub async fn replace_projected_topology(
 	links: std::collections::BTreeMap<String, Uuid>,
 ) -> Result<()> {
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme")?;
-	let mut tx = f.store.pool.begin(&scope).await?;
-	let mut saved = conductor::journal::read(&mut *tx, thread)
-		.await?
-		.ok_or(Error::Forbidden)?;
-	let mut applied = saved.state.topology.clone().ok_or(Error::Forbidden)?;
-	applied.document = document;
-	applied.links = links;
-	let key = format!("graph-revision-{}", saved.revision + 1);
-	saved
-		.change(
-			&mut *tx,
-			aidash_domain::topology::journal::Change::TopologyApplied(applied),
-			key,
-		)
-		.await?;
-	tx.commit().await?;
-	Ok(())
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			f.store
+				.pool
+				.scoped_with(outside, &scope, async |tx| {
+					let mut saved = conductor::journal::read(&mut **tx, thread)
+						.await?
+						.ok_or(Error::Forbidden)?;
+					let mut applied = saved.state.topology.clone().ok_or(Error::Forbidden)?;
+					applied.document = document;
+					applied.links = links;
+					let key = format!("graph-revision-{}", saved.revision + 1);
+					saved
+						.change(
+							&mut **tx,
+							aidash_domain::topology::journal::Change::TopologyApplied(applied),
+							key,
+						)
+						.await?;
+					Ok(())
+				})
+				.await
+		},
+	))
+	.await
 }
 
 /// Leave an existing Item at the crash boundary after its Back Pass reply
@@ -686,37 +721,45 @@ pub async fn stage_queue_correction(
 ) -> Result<()> {
 	use conductor::work_queues::{ItemPhase, PendingItemNotice, journal_item_phase};
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme")?;
-	let mut tx = f.store.pool.begin(&scope).await?;
-	let mut saved = conductor::journal::read(&mut *tx, thread)
-		.await?
-		.ok_or(Error::Forbidden)?;
-	journal_item_phase(
-		&f.store,
-		&mut *tx,
-		&mut saved,
-		queue,
-		item,
-		ItemPhase::WaitingForCorrection,
-		"back-pass",
-	)
-	.await?;
-	saved
-		.runtime
-		.queues
-		.get_mut(queue)
-		.ok_or(Error::Forbidden)?
-		.update_progress(item, |progress| {
-			for name in &progress.entries {
-				progress.pending_notices.push(PendingItemNotice {
-					recipient: Some(name.clone()),
-					messages: vec![format!("Correct {item} for {name}")],
-					pieces: Vec::new(),
-				});
-			}
-		})
-		.ok_or(Error::Forbidden)?;
-	saved.persist_in(&mut *tx, thread).await?;
-	tx.commit().await
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			f.store
+				.pool
+				.scoped_with(outside, &scope, async |tx| {
+					let mut saved = conductor::journal::read(&mut **tx, thread)
+						.await?
+						.ok_or(Error::Forbidden)?;
+					journal_item_phase(
+						&f.store,
+						&mut **tx,
+						&mut saved,
+						queue,
+						item,
+						ItemPhase::WaitingForCorrection,
+						"back-pass",
+					)
+					.await?;
+					saved
+						.runtime
+						.queues
+						.get_mut(queue)
+						.ok_or(Error::Forbidden)?
+						.update_progress(item, |progress| {
+							for name in &progress.entries {
+								progress.pending_notices.push(PendingItemNotice {
+									recipient: Some(name.clone()),
+									messages: vec![format!("Correct {item} for {name}")],
+									pieces: Vec::new(),
+								});
+							}
+						})
+						.ok_or(Error::Forbidden)?;
+					saved.persist_in(&mut **tx, thread).await
+				})
+				.await
+		},
+	))
+	.await
 }
 
 /// Exercise the parent lease with a real remote admission, without asking a
@@ -738,21 +781,47 @@ pub async fn recheck_admitting_run(
 	.ok_or(Error::Forbidden)?;
 	let prepared = parent::describe(f, record).await;
 	after_describe().await;
-	let mut owner = Access::begin(&f.store, child).await?;
-	let subjects = owner.subjects.clone();
-	let context = owner.context.clone();
-	parent::require(f, &mut owner, parent_run.id, Some(prepared)).await?;
-	if owner.subjects != subjects
-		|| owner.context != context
-		|| owner.identity.credential_id != child.credential_id
-	{
-		return owner
-			.finish(Err(Error::Internal(
-				"parent authority escaped its loan".into(),
-			)))
-			.await;
+	// The scope ends with an error, so a refusal rolls back as it does in `require`.
+	let mut failure = None;
+	let ended = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			Access::scoped(outside, &f.store, child, async |owner| {
+				let subjects = owner.subjects.clone();
+				let context = owner.context.clone();
+				if let Err(refused) =
+					parent::check_in(f, owner, parent_run.id, Some(prepared)).await
+				{
+					failure = Some(refused);
+					return Err(Error::Forbidden);
+				}
+				if owner.subjects != subjects
+					|| owner.context != context
+					|| owner.identity.credential_id != child.credential_id
+				{
+					return Err(Error::Internal("parent authority escaped its loan".into()));
+				}
+				Ok(())
+			})
+			.await
+		},
+	))
+	.await;
+	if let Some(failure) = failure {
+		if let Some(run) = &failure.erase_run
+			&& let Err(error) =
+				crate::apps::knowledge::repositories::remote_memory_reads::erase_receiver(
+					&f.store, run,
+				)
+				.await
+		{
+			tracing::warn!(run=%run.id, %error, "invalidated receiver quotation cleanup remains pending or failed");
+		}
+		if let Some(id) = failure.retire_binding {
+			SubjectIdentity::retire_binding(&f.store.pool, id).await?;
+		}
+		return Err(failure.error);
 	}
-	owner.finish(Ok(())).await
+	ended
 }
 
 #[doc(hidden)]
@@ -824,7 +893,12 @@ pub async fn reconcile_pass(f: &Federation) -> Result<()> {
 pub async fn deliver_notice(f: &Federation, run: Uuid, content: &str, key: &str) -> Result<()> {
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme")?;
 	let mut tx = f.store.pool.begin(&scope).await?;
-	crate::apps::execution::models::RunInput::reserve_recipient(&mut *tx, run).await?;
+	crate::apps::execution::models::RunInput::reserve_recipient(
+		&mut *tx,
+		run,
+		crate::database::lock_order::LockMode::KeyShare,
+	)
+	.await?;
 	conductor::work_queues::deliver_notice_in(
 		&f.store,
 		&mut *tx,
@@ -849,15 +923,19 @@ pub async fn end_run_before_the_sweep(f: &Federation, run: Uuid) -> Result<()> {
 	let mut tx = f.store.pool.begin(&scope).await?;
 	let mut ended = crate::apps::execution::models::RunInput::read_run(&mut *tx, run).await?;
 	ended.state = aidash_domain::RunState::Completed(aidash_domain::run_state::TerminalState {});
-	crate::database::native::query(
-		&Query::update()
-			.table(Alias::new("task_executions"))
-			.value(Alias::new("phase"), "COMPLETED")
-			.value(Alias::new("pending"), ended.stored_pending()?)
-			.and_where(Expr::col("id").eq(Expr::value(run)))
-			.to_string(PostgresQueryBuilder),
+	let pending = ended.stored_pending()?;
+	crate::database::lock_order::execute_update_for(
+		&mut *tx,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(run)],
+		false,
+		|update| {
+			update
+				.value(Alias::new("phase"), "COMPLETED")
+				.value(Alias::new("pending"), pending)
+				.and_where(Expr::col("id").eq(Expr::value(run)));
+		},
 	)
-	.execute(&mut *tx)
 	.await?;
 	conductor::journal::record_run_ended_in(
 		&mut *tx,
@@ -885,6 +963,8 @@ pub async fn participant_wait(
 	let participant = crate::apps::execution::models::RunInput::read_run(&mut *tx, run).await?;
 	let decision =
 		conductor::requests::participant_wait(&f.store, &mut *tx, &participant, request).await?;
+	// A save of this Run can follow in the same transaction.
+	crate::apps::execution::models::RunInput::queue_receiver(&mut *tx, run).await?;
 	tx.rollback().await?;
 	Ok(decision)
 }
@@ -918,7 +998,7 @@ pub async fn conductor_wait_around(
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme")?;
 	let mut tx = f.store.pool.begin(&scope).await?;
 	let conductor = crate::apps::execution::models::RunInput::read_run(&mut *tx, run).await?;
-	let ledger = requests::wait_ledger(&f.store, &mut *tx, &conductor).await?;
+	let ledger = requests::wait_ledger(&f.store, &mut *tx, &conductor, true).await?;
 	reconciled.await;
 	let denial = match &ledger {
 		Some(ledger) => {
@@ -926,6 +1006,10 @@ pub async fn conductor_wait_around(
 		}
 		None => None,
 	};
+	if denial.is_none() {
+		// The save of the wait, or the completion, writes the Conductor's Run.
+		crate::apps::execution::models::RunInput::queue_receiver(&mut *tx, run).await?;
+	}
 	decided.await;
 	tx.rollback().await?;
 	Ok(denial.map(|(denial, _)| denial))
@@ -946,15 +1030,22 @@ pub async fn binding_waits_for_the_card(f: &Federation, member: Uuid) -> Result<
 			aidash_domain::ForbiddenReason::HandoffProvenanceDenied,
 		))?;
 	let card = requests::card_of_team(&mut *holder, team).await?;
-	CardHead::lock(&mut *holder, card).await?;
+	CardHead::lock_ordered(&mut *holder, card).await?;
+	let waits = binding_waits(f, team).await;
+	holder.rollback().await?;
+	waits
+}
+
+/// Whether an operation of its own that binds a successor on `team` finds a lock held.
+async fn binding_waits(f: &Federation, team: Uuid) -> Result<bool> {
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme")?;
 	let mut binding = f.store.pool.begin(&scope).await?;
 	crate::database::authority_change::set_local(&mut *binding, "lock_timeout", "50ms".into())
 		.await?;
-	let held = requests::hold_for_bind(&mut *binding, team)
+	let held = conductor::requests::hold_for_bind(&mut *binding, team)
 		.await
 		.map(|_| ());
 	binding.rollback().await?;
-	holder.rollback().await?;
 	match held {
 		Ok(()) => Ok(false),
 		Err(error) if error.has_database_code("55P03") => Ok(true),

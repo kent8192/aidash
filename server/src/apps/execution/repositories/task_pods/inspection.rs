@@ -2,7 +2,6 @@
 use super::*;
 use crate::authorization::access::Access;
 use aidash_domain::{TaskStatus, scratch::lifecycle::MaterializationState};
-use futures_util::{StreamExt as _, stream};
 use materialize::read::ReadyTree;
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
@@ -256,61 +255,69 @@ pub(crate) async fn finish_list(
 	space: Uuid,
 	layers: Vec<PreparedLayer>,
 ) -> Result<Vec<LayerUsage>> {
-	let mut results: Vec<_> = stream::iter(layers)
-		.map(
-			|PreparedLayer {
-			     binding,
-			     layer,
-			     may_clear,
-			     may_discard,
-			     may_save_again,
-			     readable_version,
-			     storage_notice,
-			 }| async move {
-				let task_id = layer.task_id;
-				let retained = layer.retained_bytes.unwrap_or_default() as u64;
-				let allocated_bytes = binding.as_ref().map_or(0, |b| b.capacity.storage_bytes);
-				let used_bytes = match binding {
-					Some(binding) => bound_runner(store, &layer.tenant, binding)
-						.await?
-						.scratch_bytes(space)
-						.await
-						.ok()
-						.map(|bytes| bytes.saturating_add(retained)),
-					None if volume_missing(&layer)
-						&& layer.state != LayerState::Released.as_str() =>
-					{
-						None
-					}
-					None => Some(retained),
-				};
-				Ok::<_, Error>(LayerUsage {
-					layer_id: layer.id,
-					volume_reason: reason(&layer).map(str::to_owned),
-					readable_version,
-					task_id,
-					used_bytes,
-					allocated_bytes,
-					storage_ceiling_bytes: layer.storage_ceiling_bytes.map(|n| n as u64),
-					storage_notice,
-					offloaded: layer.state == LayerState::Stowed.as_str()
-						&& layer.restore.is_some(),
-					may_clear,
-					unsaved: layer.state == LayerState::Unsaved.as_str(),
-					may_discard,
-					may_save_again,
-					volume_status: volume_status(&layer),
-					discarded_at: layer.discarded_at,
-					discarded_by: layer.discarded_by,
-					preservation_blocked: None,
+	let outcomes = crate::database::provider_io::map_isolated_roots(
+		layers,
+		4,
+		|PreparedLayer {
+		     binding,
+		     layer,
+		     may_clear,
+		     may_discard,
+		     may_save_again,
+		     readable_version,
+		     storage_notice,
+		 }| {
+			let store = store.clone();
+			move |outside| {
+				Box::pin(async move {
+					let task_id = layer.task_id;
+					let retained = layer.retained_bytes.unwrap_or_default() as u64;
+					let allocated_bytes = binding.as_ref().map_or(0, |b| b.capacity.storage_bytes);
+					let used_bytes = match binding {
+						Some(binding) => {
+							let runner = bound_runner(&store, &layer.tenant, binding).await?;
+							runner
+								.scratch_bytes(outside, space)
+								.await
+								.ok()
+								.map(|bytes| bytes.saturating_add(retained))
+						}
+						None if volume_missing(&layer)
+							&& layer.state != LayerState::Released.as_str() =>
+						{
+							None
+						}
+						None => Some(retained),
+					};
+					Ok::<_, Error>(LayerUsage {
+						layer_id: layer.id,
+						volume_reason: reason(&layer).map(str::to_owned),
+						readable_version,
+						task_id,
+						used_bytes,
+						allocated_bytes,
+						storage_ceiling_bytes: layer.storage_ceiling_bytes.map(|n| n as u64),
+						storage_notice,
+						offloaded: layer.state == LayerState::Stowed.as_str()
+							&& layer.restore.is_some(),
+						may_clear,
+						unsaved: layer.state == LayerState::Unsaved.as_str(),
+						may_discard,
+						may_save_again,
+						volume_status: volume_status(&layer),
+						discarded_at: layer.discarded_at,
+						discarded_by: layer.discarded_by,
+						preservation_blocked: None,
+					})
 				})
-			},
-		)
-		.buffer_unordered(4)
-		.collect::<Vec<_>>()
-		.await
+			}
+		},
+	)
+	.await;
+	let mut results = outcomes
 		.into_iter()
-		.collect::<Result<_>>()?;
+		.map(|outcome| outcome.map_err(|error| Error::Conflict(error.to_string()))?)
+		.collect::<Result<Vec<_>>>()?;
 	results.sort_by_key(|layer| layer.task_id);
 	Ok(results)
 }
@@ -321,21 +328,29 @@ pub(super) async fn task_info(
 	lock: bool,
 ) -> Result<Option<(Uuid, TaskStatus)>> {
 	use reinhardt::query::{
-		Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	};
 	let mut query = Query::select();
 	query
 		.columns(["thread_id", "status"])
 		.from("tasks")
 		.and_where(Expr::col("id").eq(Expr::value(task)));
-	if lock {
-		query
-			.lock(LockType::Update)
-			.lock_behavior(reinhardt::query::LockBehavior::Nowait);
-	}
-	let row = crate::database::native::query(&query.to_string(PostgresQueryBuilder))
-		.fetch_optional(tx)
-		.await?;
+	let row = if lock {
+		crate::database::lock_order::query_optional(
+			tx,
+			crate::database::lock_order::LockResource::Tasks,
+			vec![crate::database::lock_order::LockKey::Uuid(task)],
+			crate::database::lock_order::LockMode::Update,
+			Some(crate::database::lock_order::NonBlocking::Nowait),
+			query,
+			None,
+		)
+		.await?
+	} else {
+		crate::database::native::query(&query.to_string(PostgresQueryBuilder))
+			.fetch_optional(tx)
+			.await?
+	};
 	row.map(|row| {
 		Ok((
 			row.try_get("thread_id")?,
