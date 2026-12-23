@@ -11,6 +11,7 @@ use super::{
 		VIEWER_TOKEN_SECONDS, can_view_placement_in_node, mint_viewer_token,
 		narrow_effects_for_method, readable_local_nodes, subject_groups_of,
 	},
+	trials,
 };
 use crate::{
 	Error, Result,
@@ -55,6 +56,8 @@ struct ResolvedAppVersion {
 	effective_effects: DeclaredEffects,
 	builtin_index: Option<usize>,
 	stored_marketplace: Option<StoredAppVersion>,
+	/// An App Trial reads only, whatever the method (#1658 d44).
+	trial: bool,
 }
 
 impl ResolvedAppVersion {
@@ -121,6 +124,7 @@ async fn resolve_serving_version(
 			effective_effects: pkg.effective_effects.clone(),
 			builtin_index: Some(idx),
 			stored_marketplace: None,
+			trial: false,
 		});
 	}
 	let serving = repository::get_serving_version(&mut *tx, tenant, app_id)
@@ -135,14 +139,18 @@ async fn resolve_serving_version(
 	if stored.withdrawn || !stored.approved {
 		return Err(Error::Conflict("APP_WITHDRAWN".into()));
 	}
-	let effective_effects = stored.manifest.approved_effects(&stored.chosen_agents)?;
+	resolve_stored_version(stored, false)
+}
+
+fn resolve_stored_version(stored: StoredAppVersion, trial: bool) -> Result<ResolvedAppVersion> {
 	Ok(ResolvedAppVersion {
 		version_id: stored.version_id,
 		version: stored.manifest.version.clone(),
 		static_dir: stored.manifest.static_dir.clone(),
-		effective_effects,
+		effective_effects: stored.manifest.approved_effects(&stored.chosen_agents)?,
 		builtin_index: None,
 		stored_marketplace: Some(stored),
+		trial,
 	})
 }
 
@@ -204,10 +212,18 @@ async fn authorize_session_and_placement(
 		subject: session.subject.clone(),
 	};
 	Access::scoped(outside, store, &identity, async |access| {
-		let placement =
+		let placed =
 			repository::get_placement(&mut **access.tx, &preview.tenant, preview.placement_id)
-				.await?
-				.ok_or_else(|| Error::NotFound("app placement not found".into()))?;
+				.await?;
+		let (placement, trial) = match placed {
+			Some(placement) => (placement, None),
+			None => {
+				let trial = trials::load(access, preview.placement_id)
+					.await?
+					.ok_or_else(|| Error::NotFound("app placement not found".into()))?;
+				(trial.placement, Some(trial.version))
+			}
+		};
 		let viewer_groups = subject_groups_of(access, &session.subject);
 		let readable_list = readable_local_nodes(access).await?;
 		let readable_set: BTreeSet<NodeName> = readable_list.iter().cloned().collect();
@@ -220,13 +236,18 @@ async fn authorize_session_and_placement(
 		) {
 			return Err(NOT_THE_VIEWER);
 		}
-		let resolved_version = resolve_serving_version(
-			access.tx.native_mut(),
-			&preview.tenant,
-			builtins,
-			&placement.spec.app_id,
-		)
-		.await?;
+		let resolved_version = match trial {
+			Some(version) => resolve_stored_version(version, true)?,
+			None => {
+				resolve_serving_version(
+					access.tx.native_mut(),
+					&preview.tenant,
+					builtins,
+					&placement.spec.app_id,
+				)
+				.await?
+			}
+		};
 		let scope = placement.spec.to_placement_scope()?;
 		let readable_allowed_nodes = scope.narrow_nodes(&readable_list);
 		Ok(VerifiedViewerContext {
@@ -250,7 +271,7 @@ async fn authorize_session_and_placement(
 /// `core_previews` row. Rechecks live viewer authority on every request, short-circuits
 /// `static/` assets without waking the App Pod, and mints a 60 s Placement-scoped
 /// Viewer Token (with `read_only = true` and `records:write` / `notify` stripped for
-/// `GET` and `HEAD`).
+/// `GET` and `HEAD`, and for every method of an App Trial).
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_app(
 	outside: &mut OutsideTx,
@@ -319,8 +340,10 @@ pub async fn handle_app(
 		)
 		.await?;
 	let placement_scope = ctx.placement_spec.to_placement_scope()?;
-	let declared_effects =
-		narrow_effects_for_method(&ctx.resolved_version.effective_effects, read_only);
+	let declared_effects = narrow_effects_for_method(
+		&ctx.resolved_version.effective_effects,
+		read_only || ctx.resolved_version.trial,
+	);
 	let claims = AppTokenClaims {
 		tenant: ctx.tenant.clone(),
 		subject: ctx.subject,

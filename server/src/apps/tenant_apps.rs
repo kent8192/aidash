@@ -23,5 +23,6 @@ pub mod preview_authority;
 pub mod repository;
 pub mod service;
 pub mod tools;
+pub mod trials;
 pub mod urls;
 pub mod views;

@@ -14,6 +14,8 @@ pub fn url_patterns() -> UnifiedRouter {
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(views::select_serving_version)
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
+			.endpoint(views::open_trial)
+			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(views::withdraw_version)
 			.with_route_middleware(
 				AccessBoundary::authenticated()

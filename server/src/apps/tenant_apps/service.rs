@@ -4,6 +4,7 @@ use super::{
 	repository::{
 		self, ServingVersionRecord, StoredAppVersion, StoredPlacement, StoredPlacementChange,
 	},
+	trials,
 };
 use crate::{
 	Error, Result,
@@ -530,7 +531,7 @@ pub(crate) async fn require_manage_placement(
 	}
 }
 
-async fn require_catalog_approver(
+pub(super) async fn require_catalog_approver(
 	access: &mut Access,
 	app_id: &str,
 	version: &str,
@@ -644,7 +645,7 @@ fn serving_dto_for_app(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn placement_dto(
+pub(super) fn placement_dto(
 	f: &Federation,
 	placement: &StoredPlacement,
 	app_name: &str,
@@ -985,6 +986,7 @@ pub async fn select_serving_version(
 			updated_at: now,
 		};
 		repository::upsert_serving_version(&mut **access.tx, &next).await?;
+		trials::end(&mut **access.tx, &tenant, app_id, &version).await?;
 		Ok((
 			ServingVersionDto {
 				app_id: app_id.to_owned(),
@@ -1837,9 +1839,16 @@ pub async fn issue_placement_ticket(
 		let viewer = access.identity.subject.clone();
 		let credential_id = access.identity.credential_id;
 		let now = Utc::now();
-		let placement = repository::get_placement(&mut **access.tx, &tenant, placement_id)
-			.await?
-			.ok_or_else(|| Error::NotFound("app placement not found".into()))?;
+		let placed = repository::get_placement(&mut **access.tx, &tenant, placement_id).await?;
+		let (placement, trial) = match placed {
+			Some(placement) => (placement, false),
+			None => {
+				let trial = trials::load(access, placement_id)
+					.await?
+					.ok_or_else(|| Error::NotFound("app placement not found".into()))?;
+				(trial.placement, true)
+			}
+		};
 		let viewer_groups = subject_groups_of(access, &viewer);
 		let readable: BTreeSet<NodeName> =
 			readable_local_nodes(access).await?.into_iter().collect();
@@ -1852,7 +1861,9 @@ pub async fn issue_placement_ticket(
 		let serving_row =
 			repository::get_serving_version(&mut **access.tx, &tenant, &placement.spec.app_id)
 				.await?;
-		let pod_status = if builtin.is_some() {
+		let pod_status = if trial {
+			"starting".to_owned()
+		} else if builtin.is_some() {
 			serving_row
 				.as_ref()
 				.map(|r| r.pod_status.clone())
@@ -1892,15 +1903,18 @@ pub async fn issue_placement_ticket(
 			expires_at,
 		)
 		.await?;
-		repository::record_recent_open(
-			&mut **access.tx,
-			&tenant,
-			&viewer,
-			placement_id,
-			&placement.spec.app_id,
-			now,
-		)
-		.await?;
+		// The Pod of a trial is not started ahead.
+		if !trial {
+			repository::record_recent_open(
+				&mut **access.tx,
+				&tenant,
+				&viewer,
+				placement_id,
+				&placement.spec.app_id,
+				now,
+			)
+			.await?;
+		}
 		let host = label.host(&preview_cfg.domain);
 		let app_origin = preview_origin_for(f, Some(&label));
 		let landing = (sub_path != "/").then_some(sub_path);

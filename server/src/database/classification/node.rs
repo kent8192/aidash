@@ -405,12 +405,14 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "script_tool_dependencies"
 		| "script_tool_tests"
 		// Tenant App serving versions, placements (node is nullable for Tenant
-		// Placements), audit rows, pins, and recent-open markers (#1658).
+		// Placements), audit rows, pins, recent-open markers, and one person's
+		// trials (#1658).
 		| "app_serving_versions"
 		| "app_placements"
 		| "app_placement_changes"
 		| "app_pins"
-		| "app_recent_opens" => Shared,
+		| "app_recent_opens"
+		| "app_trials" => Shared,
 		_ => {
 			// A reviewed build's canonical DeploymentWide classification itself
 			// proves that this table has no Node owner. New Tenant-owned tables
