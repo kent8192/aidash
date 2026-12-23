@@ -1,5 +1,6 @@
 //! Single-use dispatch and recovery preserve charges, authority and original port errors.
 use super::*;
+use aidash_domain::ForbiddenReason;
 
 #[derive(Default)]
 pub(super) struct BatchResult {
@@ -233,7 +234,7 @@ impl BatchResult {
 		let forbidden = restrictions.forbid_apply && config.mode == Mode::Enforce;
 		self.restrictions = Some(restrictions);
 		if forbidden {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		let expiry = current
 			.state_retention
@@ -318,7 +319,7 @@ impl DecisionGate<'_> {
 					.source_expiry
 					.is_some_and(|deadline| deadline <= self.journal.now())
 				{
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 				}
 				if let Some(prior) = recovered
 					.iter()
@@ -369,7 +370,7 @@ impl DecisionGate<'_> {
 							.source_expiry
 							.is_some_and(|deadline| deadline <= self.journal.now())
 						{
-							Err(Error::Forbidden)
+							Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged))
 						} else {
 							Ok(())
 						}
