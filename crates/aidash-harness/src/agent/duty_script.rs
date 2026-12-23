@@ -279,6 +279,7 @@ impl Executor<'_> {
 				std::time::Duration::ZERO,
 				run,
 				&tools,
+				!resumed && !journaled.unexecuted,
 			)?;
 			store.invocation_finish(run, token, &key, &envelope).await?;
 		}

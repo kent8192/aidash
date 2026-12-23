@@ -125,6 +125,20 @@ impl AgentResult {
 		}
 	}
 
+	/// This result for a call whose earlier attempt was dispatched: what refuses the call
+	/// now cannot say that nothing ran (ADR 0258).
+	pub fn after_earlier_attempt(self) -> Self {
+		match self {
+			Self::Rejected { error } => Self::Uncertain {
+				error: error.having_run(true),
+			},
+			result @ (Self::Done { .. }
+			| Self::Waiting { .. }
+			| Self::Failed { .. }
+			| Self::Uncertain { .. }) => result,
+		}
+	}
+
 	/// A success whose call is still waiting. An error stays what it is.
 	pub fn waiting(self) -> Self {
 		match self {

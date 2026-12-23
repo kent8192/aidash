@@ -649,7 +649,7 @@ impl ExecutionStore for RunStore {
 		input: &Value,
 		replay_safe: bool,
 	) -> Result<InvocationOutcome> {
-		let result = Store::invocation_start(
+		let (result, unexecuted) = Store::invocation_open(
 			&self.store,
 			&self.scope,
 			run,
@@ -666,8 +666,13 @@ impl ExecutionStore for RunStore {
 			agent_refusal: result.agent_refusal,
 			uncertain_reason: result.uncertain_reason,
 			retrying: result.delivery_pending,
-			unexecuted: false,
+			unexecuted,
 		})
+	}
+	async fn invocation_dispatched(&self, run: &Run, _token: Uuid, key: &str) -> Result<bool> {
+		Store::invocation_dispatched(&self.store, &self.scope, run, key)
+			.await
+			.map_err(Into::into)
 	}
 	async fn invocation_unplaced(&self, run: &Run, token: Uuid, key: &str) -> Result<()> {
 		super::placement::unsent(&self.store, &self.scope, run.id, token, key).await?;

@@ -50,6 +50,26 @@ fn each_status_has_one_wire_shape(#[case] result: AgentResult, #[case] wire: Val
 }
 
 #[rstest]
+#[case::a_refusal(AgentResult::rejected(&explanation()), error_wire("uncertain", true))]
+#[case::a_failure(
+	AgentResult::failed(&explanation(), false),
+	error_wire("failed", false)
+)]
+#[case::a_success(
+	AgentResult::Done { data: json!({}) },
+	json!({"status": "done", "data": {}})
+)]
+fn an_earlier_attempt_turns_only_a_refusal_into_an_unknown_outcome(
+	#[case] result: AgentResult,
+	#[case] wire: Value,
+) {
+	assert_eq!(
+		serde_json::to_value(result.after_earlier_attempt()).unwrap(),
+		wire
+	);
+}
+
+#[rstest]
 #[case::nothing_ran(AgentResult::rejected(&explanation()), false)]
 #[case::unknown_effect(AgentResult::uncertain(&explanation()), true)]
 // An explanation taken from one result says nothing into the next.

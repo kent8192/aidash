@@ -722,6 +722,16 @@ impl ExecutionStore for Backend {
 		assert_eq!(token, self.0.token);
 		self.record("invocation.start");
 		let mut invocations = self.0.invocations.lock().unwrap();
+		let unexecuted = invocations.get(key).is_none_or(|(status, _)| {
+			status == "REFUSED"
+				|| (status == "STARTED"
+					&& self
+						.0
+						.invocation_delivery_pending
+						.lock()
+						.unwrap()
+						.contains(key) && !self.0.invocation_reasons.lock().unwrap().contains_key(key))
+		});
 		let (status, result) = invocations
 			.entry(key.to_owned())
 			.or_insert_with(|| ("STARTED".into(), None))
@@ -731,7 +741,7 @@ impl ExecutionStore for Backend {
 			status,
 			result,
 			uncertain_reason: self.0.invocation_reasons.lock().unwrap().get(key).cloned(),
-			unexecuted: false,
+			unexecuted,
 			retrying: self
 				.0
 				.invocation_delivery_pending
@@ -739,6 +749,22 @@ impl ExecutionStore for Backend {
 				.unwrap()
 				.remove(key),
 		})
+	}
+	async fn invocation_dispatched(&self, _run: &Run, token: Uuid, key: &str) -> Result<bool> {
+		assert_eq!(token, self.0.token);
+		let invocations = self.0.invocations.lock().unwrap();
+		let pending = self.0.invocation_delivery_pending.lock().unwrap();
+		let reasons = self.0.invocation_reasons.lock().unwrap();
+		let rounds = format!("{key}:mcp:");
+		Ok(invocations.iter().any(|(saved, (status, result))| {
+			let open = matches!(status.as_str(), "STARTED" | "UNCERTAIN")
+				&& (!pending.contains(saved) || reasons.contains_key(saved));
+			let finished = status == "COMPLETED"
+				&& result
+					.as_ref()
+					.is_none_or(|result| result["status"] != "rejected");
+			(saved == key && (open || finished)) || (saved.starts_with(&rounds) && open)
+		}))
 	}
 	async fn invocation_not_delivered(&self, _run: &Run, token: Uuid, key: &str) -> Result<u32> {
 		assert_eq!(token, self.0.token);
@@ -11406,6 +11432,7 @@ fn a_result_offers_a_way_forward_only_when_the_run_has_the_tool(
 			Duration::ZERO,
 			&fixture.run,
 			&tools,
+			false,
 		)
 		.unwrap();
 

@@ -56,14 +56,19 @@ fn words_before_an_appended_notice_are_quoted() {
 }
 
 #[rstest]
-fn a_stored_notice_renders_as_it_did_before_storage() {
-	let text: NoticeText = PodNotice::Discarded {
-		task: Uuid::from_u128(1),
-		by: "human:alice".into(),
-		at: chrono::DateTime::UNIX_EPOCH,
-	}
-	.into();
-
+#[case::pod(PodNotice::Discarded {
+	task: Uuid::from_u128(1),
+	by: "human:alice".into(),
+	at: chrono::DateTime::UNIX_EPOCH,
+}.into())]
+// A Fold's words about files nest a second tagged notice inside the report's own.
+#[case::report(NoticeText::Aidash(Box::new(HostNotice::Completion(
+	CompletionNotice::Files(PodNotice::NotFolded {
+		paths: vec!["a.txt".into()],
+		more: 0,
+	})
+))))]
+fn a_stored_notice_renders_as_it_did_before_storage(#[case] text: NoticeText) {
 	let stored: NoticeText = serde_json::from_value(serde_json::to_value(&text).unwrap()).unwrap();
 
 	assert_eq!(stored.render(), text.render());

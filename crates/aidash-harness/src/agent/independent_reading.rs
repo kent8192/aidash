@@ -710,8 +710,11 @@ mod tests {
 				result: None,
 				uncertain_reason: None,
 				retrying: false,
-				unexecuted: false,
+				unexecuted: true,
 			})
+		}
+		async fn invocation_dispatched(&self, _: &Run, _: Uuid, _: &str) -> Result<bool> {
+			Ok(false)
 		}
 		async fn invocation_start_batch(
 			&self,

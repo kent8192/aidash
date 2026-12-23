@@ -666,6 +666,14 @@ impl ExecutionStore for Bench {
 		let mut journal = self.0.journal.lock().unwrap();
 		if let Some(existing) = journal.get_mut(key) {
 			assert_eq!(existing.name, name);
+			let unexecuted = existing.status == "REFUSED"
+				|| (existing.status == "STARTED"
+					&& existing.delivery_pending
+					&& existing.uncertain_reason.is_none());
+			let uncertain_reason = existing.uncertain_reason.clone();
+			if existing.status == "STARTED" && (existing.delivery_pending || existing.replay_safe) {
+				existing.uncertain_reason = (!unexecuted).then(|| "dispatched".to_owned());
+			}
 			if existing.status == "REFUSED" {
 				existing.status = "STARTED";
 				existing.result = None;
@@ -680,9 +688,9 @@ impl ExecutionStore for Bench {
 				status: status.into(),
 				result: existing.result.clone(),
 				agent_refusal: existing.agent_refusal,
-				uncertain_reason: existing.uncertain_reason.clone(),
+				uncertain_reason,
 				retrying,
-				unexecuted: false,
+				unexecuted,
 			});
 		}
 		journal.insert(
@@ -706,6 +714,20 @@ impl ExecutionStore for Bench {
 			retrying: false,
 			unexecuted: true,
 		})
+	}
+	async fn invocation_dispatched(&self, _: &Run, token: Uuid, key: &str) -> Result<bool> {
+		assert_eq!(token, self.0.token);
+		let rounds = format!("{key}:mcp:");
+		Ok(self.0.journal.lock().unwrap().iter().any(|(saved, row)| {
+			let open = matches!(row.status, "STARTED" | "UNCERTAIN")
+				&& (!row.delivery_pending || row.uncertain_reason.is_some());
+			let finished = row.status == "COMPLETED"
+				&& row
+					.result
+					.as_ref()
+					.is_none_or(|result| result["status"] != "rejected");
+			(saved == key && (open || finished)) || (saved.starts_with(&rounds) && open)
+		}))
 	}
 	async fn invocation_unplaced(&self, _: &Run, token: Uuid, key: &str) -> Result<()> {
 		assert_eq!(token, self.0.token);
@@ -795,9 +817,12 @@ impl ExecutionStore for Bench {
 		Ok(calls
 			.iter()
 			.map(|call| {
-				let unexecuted = journal
-					.get(call.key)
-					.is_none_or(|row| row.status == "REFUSED");
+				let unexecuted = journal.get(call.key).is_none_or(|row| {
+					row.status == "REFUSED"
+						|| (row.status == "STARTED"
+							&& row.delivery_pending
+							&& row.uncertain_reason.is_none())
+				});
 				let invocation = journal.entry(call.key.into()).or_insert(Invocation {
 					name: call.name.into(),
 					status: "STARTED",

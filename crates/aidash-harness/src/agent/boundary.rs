@@ -89,6 +89,8 @@ impl Outcome {
 	}
 
 	/// The envelope this outcome is recorded as, typed by the tool that returned it.
+	/// `after_dispatch` says that an earlier attempt reached the tool, so that a refusal
+	/// of this one cannot say that nothing ran.
 	pub(super) fn envelope(
 		&self,
 		tool: &dyn ExecutionTool,
@@ -97,6 +99,7 @@ impl Outcome {
 		waited: Duration,
 		run: &Run,
 		tools: &Tools,
+		after_dispatch: bool,
 	) -> Result<Value> {
 		let result = match self {
 			Self::Stored(envelope) => {
@@ -106,6 +109,11 @@ impl Outcome {
 			}
 			Self::Refused(result) => result.clone(),
 			Self::Receipt(receipt) => tool.agent_result(receipt.clone(), replay_safe),
+		};
+		let result = if after_dispatch {
+			result.after_earlier_attempt()
+		} else {
+			result
 		};
 		// An explanation that already offers something was made where the tools were known.
 		let unoffered = result

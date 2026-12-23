@@ -31,11 +31,8 @@ pub(crate) enum LostOutcome {
 
 /// A finished row whose result says that the outcome is still unknown (ADR 0258).
 pub(crate) fn outcome_unknown() -> SimpleExpr {
-	Expr::cust_with_values(
-		"result->'error'->>'code' = ?",
-		[aidash_domain::lost_call::OUTCOME_UNKNOWN],
-	)
-	.into()
+	// The status, not the code: a refusal on a retry keeps the refusal's code.
+	Expr::cust("result->>'status' = 'uncertain'").into()
 }
 
 const INVOCATION_ID_NAMESPACE: Uuid = Uuid::from_u128(0x2075_0003_0000_7000_8000_0000_0000_0003);
@@ -69,8 +66,55 @@ impl Invocation {
 			.rows_affected
 			== 1)
 	}
+	/// Whether an earlier attempt of call `key`, or of one of its MCP rounds, may have
+	/// reached its effect. A later refusal then cannot say that nothing ran (ADR 0258).
+	/// Read before the attempt journals anything.
+	pub(crate) async fn dispatched(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+		key: &str,
+	) -> Result<bool> {
+		// An open row proves that nothing was sent only while its delivery is pending and
+		// no attempt before that one was dispatched.
+		let open = || {
+			Cond::all()
+				.add(Expr::col("status").is_in(["STARTED", "UNCERTAIN"]))
+				.add(
+					Cond::any()
+						.add(Expr::col("delivery_pending").eq(Expr::value(false)))
+						.add(Expr::col("uncertain_reason").is_not_null()),
+				)
+		};
+		let finished = Cond::all()
+			.add(Expr::col("status").eq(Expr::value("COMPLETED")))
+			.add(Expr::cust("result->>'status' IS DISTINCT FROM 'rejected'"));
+		let sql = Query::select()
+			.column(Alias::new("idempotency_key"))
+			.from(Alias::new(Self::table_name()))
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.cond_where(
+				Cond::any()
+					.add(
+						Cond::all()
+							.add(Expr::col("idempotency_key").eq(Expr::value(key)))
+							.add(Cond::any().add(open()).add(finished)),
+					)
+					.add(
+						Cond::all()
+							.add(Expr::col("idempotency_key").like(format!("{key}:mcp:%")))
+							.add(open()),
+					),
+			)
+			.limit(1)
+			.to_string(PostgresQueryBuilder);
+		Ok(crate::database::native::query_scalar::<String>(&sql)
+			.scalar_optional(tx)
+			.await?
+			.is_some())
+	}
 	/// A `STARTED` call refused by an authority check that paused the Run. Resuming starts it
-	/// again, so only a call that proved nothing ran may end this way.
+	/// again, so only a call that proved nothing ran may end this way: a call with an earlier
+	/// attempt that was dispatched stays `STARTED`.
 	pub(crate) async fn refuse(
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
@@ -85,6 +129,7 @@ impl Invocation {
 			.and_where(Expr::col("idempotency_key").eq(Expr::value(key)))
 			.and_where(Expr::col("run_id").eq(Expr::value(run)))
 			.and_where(Expr::col("status").eq(Expr::value("STARTED")))
+			.and_where(Expr::col("uncertain_reason").is_null())
 			.build(PostgresQueryBuilder);
 		Ok(tx
 			.execute(&sql, convert_values(values))

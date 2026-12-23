@@ -149,3 +149,44 @@ async fn a_restart_keeps_the_recorded_unknown_outcome(mut fixture: Fixture) {
 		.expect("the call is answered");
 	assert_eq!(code_of(&answered).as_deref(), Some("outcome_unknown"));
 }
+
+/// What refuses a call on a retry cannot say that nothing ran, unless nothing was sent.
+#[rstest]
+#[case::first_attempt("process_stop", false, "rejected")]
+#[case::after_a_dispatched_attempt("process_stop", true, "uncertain")]
+#[case::a_read_changes_nothing("record_query", true, "rejected")]
+#[tokio::test]
+async fn a_refusal_after_a_dispatched_attempt_is_uncertain(
+	mut fixture: Fixture,
+	#[case] name: &str,
+	#[case] dispatched: bool,
+	#[case] status: &str,
+) {
+	// Arrange
+	let tool = scripted(&mut fixture, name);
+	tool.outputs.lock().unwrap().push_back(json!({}));
+	tool.invalid_errors
+		.lock()
+		.unwrap()
+		.push_back("The process is gone.".into());
+	respond(&mut fixture.run, vec![call("call-0", name, json!({}))]);
+	let key = format!("{}:0:0", fixture.run.id);
+	if dispatched {
+		// The worker stopped after it journaled the call.
+		fixture
+			.backend
+			.0
+			.invocations
+			.lock()
+			.unwrap()
+			.insert(key.clone(), ("STARTED".into(), None));
+	}
+
+	// Act
+	advance_sources(&mut fixture).await.unwrap();
+
+	// Assert
+	assert_eq!(tool.invocations(), 1);
+	let result = journalled(&fixture, &key).1.unwrap();
+	assert_eq!(result["status"], status, "{result}");
+}

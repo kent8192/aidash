@@ -29,7 +29,7 @@ use aidash_domain::{
 	semantic::{Failure, InputRead},
 	tool::{
 		AuthorityRefusal, BuiltinTool, Continuation, RefusalCheck, RefusedCall, RefusedToolCall,
-		ResultFitting, Settles, ToolIdentity, ToolUseMode,
+		ResultFitting, Settles, ToolEffect, ToolIdentity, ToolUseMode,
 	},
 	unassigned, *,
 };
@@ -123,6 +123,26 @@ struct DeliveredTool<'a> {
 	/// The call's position in its model response, which a person declining it names.
 	index: usize,
 	replay_safe: bool,
+}
+
+/// Where the call being answered stands.
+#[derive(Clone, Copy)]
+struct At {
+	/// The call's position in its model response.
+	cursor: usize,
+	/// An earlier attempt reached its tool, which may have changed something. Never set
+	/// for a read, which changes nothing.
+	dispatched: bool,
+}
+
+impl At {
+	fn answer(self, result: AgentResult) -> AgentResult {
+		if self.dispatched {
+			result.after_earlier_attempt()
+		} else {
+			result
+		}
+	}
 }
 
 /// Build a [`ChildContext`] carrying the parent's expected Visibility Epoch
@@ -427,10 +447,10 @@ impl<'a> Executor<'a> {
 		run: &mut Run,
 		token: Uuid,
 		call: &aidash_domain::provider::ToolCall,
-		cursor: usize,
+		at: At,
 		result: AgentResult,
 	) -> Result<()> {
-		let mut output = boundary::sealed(result, false, boundary::waited(run))?;
+		let mut output = boundary::sealed(at.answer(result), false, boundary::waited(run))?;
 		let observed = boundary::observe(run, call, &output);
 		observed.note(&mut output);
 		let window = run.state.tool()?.request_window;
@@ -442,7 +462,7 @@ impl<'a> Executor<'a> {
 		run.state.tool_mut()?.request_tokens =
 			run.state.tool()?.request_tokens.saturating_add(growth);
 		run.context = context.clone();
-		run.state.tool_mut()?.advance(cursor + 1);
+		run.state.tool_mut()?.advance(at.cursor + 1);
 		self.save_tool_result(run, token, window, first, observed.observation)
 			.await?;
 		Ok(())
@@ -453,21 +473,22 @@ impl<'a> Executor<'a> {
 		run: &mut Run,
 		token: Uuid,
 		call: &aidash_domain::provider::ToolCall,
-		cursor: usize,
+		at: At,
 		error: CallError,
 	) -> Result<()> {
 		let result = boundary::classified(&error, Phase::BeforeDispatch, false);
-		self.record_refusal(run, token, call, cursor, result).await
+		self.record_refusal(run, token, call, at, result).await
 	}
 	async fn tool_invocation_error(
 		&self,
 		run: &mut Run,
 		token: Uuid,
 		call: &aidash_domain::provider::ToolCall,
-		cursor: usize,
+		at: At,
 		unfinished_key: Option<&str>,
 		result: AgentResult,
 	) -> Result<()> {
+		let result = at.answer(result);
 		if let Some(key) = unfinished_key {
 			let counted = result.repeat_code().is_some();
 			let output = boundary::sealed(result.clone(), false, boundary::waited(run))?;
@@ -476,7 +497,7 @@ impl<'a> Executor<'a> {
 				.finish_tool_result(run, token, key, &output, counted)
 				.await?;
 		}
-		self.record_refusal(run, token, call, cursor, result).await
+		self.record_refusal(run, token, call, at, result).await
 	}
 	/// Execute the Tool Batch `[cursor, end)` and adopt its results in call
 	/// order. Returns `false`, having persisted nothing, when authority checks
@@ -618,6 +639,27 @@ impl<'a> Executor<'a> {
 		if outcomes.len() != end - cursor {
 			return Err(Error::Conflict("Tool Batch admission lost a call".into()));
 		}
+		// Which calls an earlier attempt already dispatched and may have changed
+		// something with. A stored rejection says that it changed nothing.
+		let dispatched: Vec<bool> = outcomes
+			.iter()
+			.zip(&calls[cursor..end])
+			.map(|(outcome, call)| {
+				let rejected = outcome.status == "COMPLETED"
+					&& outcome
+						.result
+						.as_ref()
+						.and_then(Recorded::read)
+						.and_then(Recorded::repeat_code)
+						.is_some();
+				let effect = tool(call)?
+					.contract()
+					.for_call(&call.arguments)
+					.behavior
+					.effect;
+				Ok(!outcome.unexecuted && !rejected && effect != ToolEffect::ReadOnly)
+			})
+			.collect::<Result<_>>()?;
 		let mut outputs: Vec<Option<Outcome>> = (cursor..end).map(|_| None).collect();
 		let mut dispatch = Vec::new();
 		// Admit every call before dispatching any, so checks that need the Run's
@@ -925,6 +967,7 @@ impl<'a> Executor<'a> {
 					std::time::Duration::ZERO,
 					run,
 					tools,
+					dispatched[offset],
 				)
 			});
 			let result = match sealed {
@@ -1021,6 +1064,7 @@ impl<'a> Executor<'a> {
 				std::time::Duration::ZERO,
 				run,
 				tools,
+				dispatched[offset],
 			)?;
 			let observed = boundary::observe(run, call, &output);
 			observed.note(&mut output);
@@ -4661,18 +4705,23 @@ impl<'a> Executor<'a> {
 					0 => key,
 					attempt => format!("{key}:connection:{attempt}"),
 				};
+				// Read before this attempt journals anything.
+				let at = At {
+					cursor,
+					dispatched: store.invocation_dispatched(run, token, &key).await?,
+				};
 				// Argument text that was not a JSON object is rejected before every other check:
 				// nothing could authorize, approve or run a call whose arguments are unknown (#1193).
 				if let Some(message) = call.unparsed_arguments() {
 					let error = CallError::Unreadable(message.to_owned());
-					return self.refuse(run, token, &call, cursor, error).await;
+					return self.refuse(run, token, &call, at, error).await;
 				}
 				// A person's decision comes before every check, because the gate refuses the call
 				// again and would never reach a stored result. Removing it and advancing the cursor
 				// commit together in `record_refusal`, so the result is delivered exactly once.
 				if let Some(declined) = run.recovery.declined_calls.iter().position(|declined| declined.key == key) {
 					let declined = run.recovery.declined_calls.remove(declined);
-					return self.record_refusal(run, token, &call, cursor, AgentResult::rejected(&declined.kind)).await;
+					return self.record_refusal(run, token, &call, at, AgentResult::rejected(&declined.kind)).await;
 				}
 				let Some(tool) = tools.get(&call.name) else {
 					// A Run executing for another Home reports its calls there, so a tool it lacks
@@ -4683,14 +4732,14 @@ impl<'a> Executor<'a> {
 					} else {
 						CallError::RemoteToolUnavailable
 					};
-					return self.refuse(run, token, &call, cursor, error).await;
+					return self.refuse(run, token, &call, at, error).await;
 				};
 				if run.context.is_independent_reading()
 					&& let Err(message) =
 						independent_reading::validate_tool_call(run, &call, tool.as_ref())
 				{
 					let error = CallError::IndependentReading(message);
-					return self.refuse(run, token, &call, cursor, error).await;
+					return self.refuse(run, token, &call, at, error).await;
 				}
 				if !run.context.is_independent_reading()
 					&& let Some((snapshot, budgets)) = deferred_exposure(run)?
@@ -4706,7 +4755,7 @@ impl<'a> Executor<'a> {
 							(CallError::NotLoaded(call.name.clone()), boundary::means(run, &tools, BuiltinTool::CapabilityLoad))
 						};
 						let refused = AgentResult::rejected(&error.explain().offering(way));
-						return self.record_refusal(run, token, &call, cursor, refused).await;
+						return self.record_refusal(run, token, &call, at, refused).await;
 					}
 				}
 				// An in-history Run sends its tools during catch-up too, so the calls the
@@ -4716,17 +4765,21 @@ impl<'a> Executor<'a> {
 					&& !tool.contract().behavior.permits(ToolUseMode::MessageCatchUp)
 				{
 					let error = CallError::CatchUp(call.name.clone());
-					return self.refuse(run, token, &call, cursor, error).await;
+					return self.refuse(run, token, &call, at, error).await;
 				}
 				// Arguments that do not match the schema the model was shown make a Rejected Call
 				// before any check reads them (#1165, #1312).
 				if let Err(Error::Invalid(message)) = validate_call_arguments(run, &call, tool.as_ref()) {
 					let error = CallError::InvalidArguments(message);
-					return self.refuse(run, token, &call, cursor, error).await;
+					return self.refuse(run, token, &call, at, error).await;
 				}
 				let contract = tool.contract().for_call(&call.arguments);
+				let at = At {
+					dispatched: at.dispatched && contract.behavior.effect != ToolEffect::ReadOnly,
+					..at
+				};
 				if !pending_selected_media(run.state.tool()?).is_empty() && !contract.behavior.permits(ToolUseMode::MediaPending) {
-					return self.refuse(run, token, &call, cursor, CallError::MediaPending).await;
+					return self.refuse(run, token, &call, at, CallError::MediaPending).await;
 				}
 				// Use a fresh refusal note for each check so an earlier success or
 				// an unrelated worker check cannot classify this call's failure.
@@ -4746,7 +4799,7 @@ impl<'a> Executor<'a> {
 						match Self::tool_step_result(run, &key, delivered, $phase, outcome)? {
 							Ok(value) => value,
 							Err(refused) => return self
-								.tool_invocation_error(run, token, &$call, cursor, $unfinished, refused)
+								.tool_invocation_error(run, token, &$call, at, $unfinished, refused)
 								.await,
 						}
 					}};
@@ -4762,7 +4815,7 @@ impl<'a> Executor<'a> {
 					&& let Some(guard) = guard
 					&& tool_step!(Phase::BeforeDispatch, call, guard.approval_mode(run)) == Some(ApprovalMode::DontAsk)
 				{
-					return self.refuse(run, token, &call, cursor, CallError::PersonNotAsked).await;
+					return self.refuse(run, token, &call, at, CallError::PersonNotAsked).await;
 				}
 				let mut prepared_result = None;
 				if let Some(fitting) = contract.behavior.fitting_for(&call.arguments) {
@@ -4842,7 +4895,7 @@ impl<'a> Executor<'a> {
 					if home.local() {
 						let Some(guard) = guard else {
 							return self
-								.refuse(run, token, call, cursor, CallError::ApprovalUnavailable)
+								.refuse(run, token, call, at, CallError::ApprovalUnavailable)
 								.await;
 						};
 						let request = ToolCallRequest {
@@ -4884,7 +4937,7 @@ impl<'a> Executor<'a> {
 							}
 							ToolCallApproval::Refused(refusal) => {
 								return self
-									.record_refusal(run, token, call, cursor, AgentResult::rejected(&refusal))
+									.record_refusal(run, token, call, at, AgentResult::rejected(&refusal))
 									.await;
 							}
 						}
@@ -4897,7 +4950,7 @@ impl<'a> Executor<'a> {
 					{
 						if !decision.approved {
 							return self
-								.refuse(run, token, call, cursor, CallError::HomeApprovalDenied)
+								.refuse(run, token, call, at, CallError::HomeApprovalDenied)
 								.await;
 						}
 					} else {
@@ -4944,7 +4997,7 @@ impl<'a> Executor<'a> {
 					adopted = Some(refused_connection(run)?);
 					completed(None)
 				} else if tool.mcp_rounds() {
-					let Some(guard) = guard else { return self.refuse(run, token, call, cursor, CallError::AuthorityUnavailable).await; };
+					let Some(guard) = guard else { return self.refuse(run, token, call, at, CallError::AuthorityUnavailable).await; };
 					adopted = Some(match self.mcp_call(outside, run, token, mcp::Call { tool: std::sync::Arc::clone(tool), call, key: &key, agent: &agent, guard, visibility }).await {
 						Ok(Some(outcome)) => outcome,
 						Ok(None) => return Ok(()),
@@ -4976,7 +5029,7 @@ impl<'a> Executor<'a> {
 								};
 								let result = AgentResult::uncertain(&lost).offering([means]);
 								return self
-									.tool_invocation_error(run, token, &call, cursor, Some(key.as_str()), result)
+									.tool_invocation_error(run, token, &call, at, Some(key.as_str()), result)
 									.await;
 							}
 						}
@@ -5003,7 +5056,7 @@ impl<'a> Executor<'a> {
 								CallRecord::NothingCommitted => {
 									let result = AgentResult::failed(&NothingCommitted, false);
 									return self
-										.tool_invocation_error(run, token, &call, cursor, Some(key.as_str()), result)
+										.tool_invocation_error(run, token, &call, at, Some(key.as_str()), result)
 										.await;
 								}
 								// Invoking it again answers from the record.
@@ -5033,6 +5086,9 @@ impl<'a> Executor<'a> {
 				let unfinished_key = (invocation.status != "COMPLETED").then_some(key.as_str());
 				let waited_output = run.state.tool_mut()?.wait_result.take();
 				let resumed_operation = waited_output.is_some();
+				// Whether this attempt got its receipt from the tool itself, not from a
+				// record of an earlier one.
+				let mut invoked_again = adopted.is_some();
 				let mut outcome = if let Some(mut output) = waited_output {
 					if let Some(status) = team_action_status(&contract.identity, &invocation)
 						&& let Some(wake) = output.as_object_mut()
@@ -5050,6 +5106,8 @@ impl<'a> Executor<'a> {
 					let (invoked, note) = invoke_sequential(
 						outside, tool.as_ref(), run, call, &key, &contract, guard, visibility,
 					).await?;
+					// An unknown outcome gets this far only when the record settles it.
+					invoked_again = invocation.status != "UNCERTAIN";
 					match invoked {
 						Ok(output) => {
 							if contract.behavior.tenant_tool_call()
@@ -5058,6 +5116,11 @@ impl<'a> Executor<'a> {
 								self.checkpoint_connection_success(run, token, &call.name).await?;
 							}
 							Outcome::Receipt(output)
+						},
+						// After an earlier attempt there is no unexecuted call to wait
+						// with: the refusal is the result, and it offers the request.
+						Err(Error::Connection(cause)) if at.dispatched => {
+							Outcome::Refused(boundary::connection_refused(&cause, boundary::means(run, &tools, BuiltinTool::ConnectionRequest)))
 						},
 						Err(Error::Connection(cause)) => {
 							self.checkpoint_connection_refusal(run,token,connections::RefusedCall {call,tool:tool.as_ref(),guard,key:&key},cause).await?;
@@ -5074,7 +5137,10 @@ impl<'a> Executor<'a> {
 				// The envelope as the journal keeps it. An operation that ends in a wait says so.
 				let waiting = boundary::continuation(run, &contract, call, outcome.data(), resumed_operation)
 					.is_ok_and(|continuation| !matches!(continuation, ToolContinuation::Continue));
-				let mut output = outcome.envelope(tool.as_ref(), contract.replay_safe(), waiting, boundary::waited(run), run, &tools)?;
+				// What the record holds is what happened; only this attempt's refusal
+				// can be about an earlier one.
+				let after_dispatch = at.dispatched && (invoked_again || matches!(outcome, Outcome::Refused(_)));
+				let mut output = outcome.envelope(tool.as_ref(), contract.replay_safe(), waiting, boundary::waited(run), run, &tools, after_dispatch)?;
 				let observed = boundary::observe(run, call, &output);
 				observed.note(&mut output);
 				let mut anchor = None;
@@ -5099,7 +5165,7 @@ impl<'a> Executor<'a> {
 								run,
 								token,
 								call,
-								cursor,
+								at,
 								unfinished_key,
 								AgentResult::failed(&CallError::MediaOutsidePages, true),
 							)
@@ -5111,7 +5177,7 @@ impl<'a> Executor<'a> {
 								run,
 								token,
 								call,
-								cursor,
+								at,
 								unfinished_key,
 								AgentResult::failed(&CallError::MediaWithoutFileAccess, true),
 							)
@@ -5240,7 +5306,7 @@ impl<'a> Executor<'a> {
 					{
 						let notice = reference.omission_text(aidash_domain::media::MediaOmission::TooLarge);
 						return self
-							.tool_invocation_error(run, token, call, cursor, unfinished_key, AgentResult::failed(&CallError::MediaOmitted(notice), true))
+							.tool_invocation_error(run, token, call, at, unfinished_key, AgentResult::failed(&CallError::MediaOmitted(notice), true))
 							.await;
 					}
 					let progress = run.state.tool_mut()?;
@@ -5408,7 +5474,7 @@ impl<'a> Executor<'a> {
 								return Ok(());
 							}
 							approval::Judged::Blocked(reason) => {
-								return self.record_refusal(run, token, call, cursor, AgentResult::rejected(&reason)).await;
+								return self.record_refusal(run, token, call, at, AgentResult::rejected(&reason)).await;
 							}
 							approval::Judged::Undecided => {}
 						}
@@ -5468,7 +5534,7 @@ impl<'a> Executor<'a> {
 					return Ok(());
 				}
 				// The event holds what was added after storage, and says how the call stands now.
-				let mut output = outcome.envelope(tool.as_ref(), contract.replay_safe(), !matches!(framework, ToolContinuation::Continue), boundary::waited(run), run, &tools)?;
+				let mut output = outcome.envelope(tool.as_ref(), contract.replay_safe(), !matches!(framework, ToolContinuation::Continue), boundary::waited(run), run, &tools, after_dispatch)?;
 				observed.note(&mut output);
 				let repeat_observation = observed.observation;
 				let receipt = outcome.data().unwrap_or(&output).clone();

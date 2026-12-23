@@ -6661,6 +6661,23 @@ tx.as_mut(),
 		input: &Value,
 		replay_safe: bool,
 	) -> Result<Invocation> {
+		let (invocation, _) = self
+			.invocation_open(scope, run, worker, key, tool, input, replay_safe)
+			.await?;
+		Ok(invocation)
+	}
+	/// As `invocation_start`, also telling whether nothing was sent for this call yet.
+	#[allow(clippy::too_many_arguments)] // The tenancy scope joins existing parameters.
+	pub(crate) async fn invocation_open(
+		&self,
+		scope: &TenancyScope,
+		run: &Run,
+		worker: Uuid,
+		key: &str,
+		tool: &str,
+		input: &Value,
+		replay_safe: bool,
+	) -> Result<(Invocation, bool)> {
 		let store = self.clone();
 		let scope = scope.clone();
 		let run = run.clone();
@@ -6733,10 +6750,34 @@ tx.as_mut(),
 							.await?;
 						}
 						store.persist_tool_input_in(tx, &run, worker).await?;
-						let (invocation, _) = store
+						store
 							.start_invocation_in(tx, &run, &key, &tool, &input, replay_safe)
-							.await?;
-						Ok(invocation)
+							.await
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value
+	}
+	/// Whether an earlier attempt of call `key` may have reached its effect.
+	pub(crate) async fn invocation_dispatched(
+		&self,
+		scope: &TenancyScope,
+		run: &Run,
+		key: &str,
+	) -> Result<bool> {
+		let store = self.clone();
+		let scope = scope.clone();
+		let run = run.id;
+		let key = key.to_owned();
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						InvocationRecord::dispatched(tx.as_mut(), run, &key).await
 					})
 					.await
 			})
@@ -7080,16 +7121,26 @@ tx.as_mut(),
 				"tool idempotency key reused with different input".into(),
 			));
 		}
-		let unexecuted = created || invocation.status == "REFUSED";
+		// Nothing was sent for a new or refused call, nor for one whose only attempt
+		// was not delivered.
+		let unexecuted = created
+			|| invocation.status == "REFUSED"
+			|| (invocation.status == "STARTED"
+				&& invocation.delivery_pending
+				&& invocation.uncertain_reason.is_none());
 		if !created
 			&& invocation.status == "STARTED"
 			&& (invocation.delivery_pending || invocation.replay_safe)
 		{
+			// The row outlives this attempt: keep that an earlier one may have been sent.
 			crate::database::native::query(
 				&Query::update()
 					.table(Alias::new("invocations"))
 					.value(Alias::new("delivery_pending"), false)
-					.value(Alias::new("uncertain_reason"), Option::<String>::None)
+					.value(
+						Alias::new("uncertain_reason"),
+						(!unexecuted).then(|| "dispatched".to_owned()),
+					)
 					.and_where(Expr::col(Alias::new("idempotency_key")).eq(Expr::value(key)))
 					.to_string(PostgresQueryBuilder),
 			)

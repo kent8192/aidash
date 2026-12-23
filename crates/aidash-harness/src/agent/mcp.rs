@@ -436,6 +436,14 @@ impl Executor<'_> {
 						}
 						StoredRound::Transport(result)
 					}
+					// A round sent before has no unexecuted call to wait with.
+					Err(Error::Connection(cause)) if !invocation.unexecuted => {
+						StoredRound::Typed(boundary::sealed(
+							boundary::connection_refused(&cause, None).after_earlier_attempt(),
+							false,
+							std::time::Duration::ZERO,
+						)?)
+					}
 					Err(Error::Connection(cause)) => {
 						self.checkpoint_connection_refusal(
 							run,
@@ -452,7 +460,12 @@ impl Executor<'_> {
 						return Err(Error::Connection(cause));
 					}
 					Ok(Err(refused)) => StoredRound::Typed(boundary::sealed(
-						refused,
+						// A continuation round follows rounds the server already received.
+						if invocation.unexecuted && checkpoint.continuation_sends == 0 {
+							refused
+						} else {
+							refused.after_earlier_attempt()
+						},
 						false,
 						std::time::Duration::ZERO,
 					)?),

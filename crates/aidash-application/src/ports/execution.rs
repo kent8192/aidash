@@ -566,6 +566,10 @@ pub trait ExecutionStore: Send + Sync {
 		input: &Value,
 		replay_safe: bool,
 	) -> Result<InvocationOutcome>;
+	/// Whether an earlier attempt of call `key` may have reached its effect, so that a
+	/// refusal of this one cannot say that nothing ran (ADR 0258). Read before the
+	/// attempt journals anything.
+	async fn invocation_dispatched(&self, run: &Run, token: Uuid, key: &str) -> Result<bool>;
 	/// A placement attempt stopped before dispatch. Preserve that proof for
 	/// crash recovery without spending a Tool delivery retry.
 	async fn invocation_unplaced(&self, _run: &Run, _token: Uuid, _key: &str) -> Result<()> {

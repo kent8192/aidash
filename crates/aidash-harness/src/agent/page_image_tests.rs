@@ -310,6 +310,9 @@ impl ExecutionStore for HarnessBackend {
 			unexecuted: true,
 		})
 	}
+	async fn invocation_dispatched(&self, _: &Run, _: Uuid, _: &str) -> Result<bool> {
+		Ok(false)
+	}
 	async fn invocation_start_batch(
 		&self,
 		_: &Run,
