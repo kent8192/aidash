@@ -633,6 +633,34 @@ async fn a_stop_reaches_a_left_process_that_was_recorded_before_it() {
 	assert_eq!(ended["stop_reason"], "stopped");
 }
 
+/// One stop ends the command and what it left. The record of the left process can
+/// be the first to show it, before the command hands over the stop.
+#[tokio::test]
+async fn a_left_process_that_ended_first_still_names_the_stop() {
+	let (mut rig, id) = commanded().await;
+	let left = format!("{id}.left");
+	*rig.cluster.leaves_processes.lock().unwrap() = Some(id.clone());
+	rig.cluster.finish(&id);
+	ends_as(&rig, &id, "completed").await;
+	end_runner(&mut rig).await;
+	rewrite(rig.root.path(), &id, |r| {
+		r["status"] = json!("running");
+		r["stop_pending"] = json!(true);
+		r["stop_left"] = json!(true);
+		r["requested_stop_reason"] = json!("run_cancelled");
+		r.as_object_mut().unwrap().remove("terminal_at");
+	});
+	rewrite(rig.root.path(), &left, |r| {
+		r["status"] = json!("stopped");
+		r["stop_reason"] = json!(null);
+		r["terminal_at"] = json!(1);
+	});
+	rig.server = Server::start(&rig.cluster, rig.root.path()).await;
+	ends_as(&rig, &id, "completed").await;
+	let ended = command_record(rig.root.path(), &left);
+	assert_eq!(ended["stop_reason"], "run_cancelled");
+}
+
 /// The process can end while the Runner reads its result, and a stop can arrive
 /// in between. The record then names the reason of that stop.
 #[tokio::test]

@@ -729,12 +729,15 @@ impl Controller {
 		let path = self.command_file(left)?;
 		let stop = Stop::recorded(r).filter(|stop| stop.left);
 		if path.try_exists().map_err(|_| unavailable())? {
+			let Some(stop) = stop else { return Ok(()) };
 			let mut adopted = self.record(left)?;
-			if let Some(stop) = stop.filter(|_| active(&adopted)) {
+			if active(&adopted) {
 				stop.record(&mut adopted);
-				self.persist(&adopted)?;
+			} else if adopted["status"] == "stopped" && adopted["stop_reason"].is_null() {
+				// The stop of the command ended both, and this record was first.
+				adopted["stop_reason"] = json!(stop.reason);
 			}
-			return Ok(());
+			return self.persist(&adopted);
 		}
 		let mut adopted = json!({"operation_id":left,"status":"running","kind":"left","background":true,"accepted_at":now(),"running_at":now()});
 		for key in [

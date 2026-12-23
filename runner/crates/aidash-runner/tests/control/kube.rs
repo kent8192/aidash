@@ -53,6 +53,7 @@ async fn pass(gate: &Gate) {
 	}
 }
 
+type HeldResult = Arc<Mutex<Option<(String, Arc<Hold>)>>>;
 type Proofs = Arc<Mutex<HashMap<String, (String, String, bool)>>>;
 #[derive(Clone, Default)]
 pub struct Cluster {
@@ -99,7 +100,7 @@ pub struct Cluster {
 	/// The helper cannot read the result of this command.
 	pub fail_result_for: Arc<Mutex<Option<String>>>,
 	/// Hold the next read of the result of this command.
-	pub hold_result_of: Arc<Mutex<Option<(String, Arc<Hold>)>>>,
+	hold_result_of: HeldResult,
 	/// The helper answers `ready` with a failure.
 	pub not_ready: Arc<AtomicBool>,
 	/// An ensure that checks the image of its running Pod.

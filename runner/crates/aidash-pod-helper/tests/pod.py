@@ -80,12 +80,12 @@ def foreground(code, seconds='10'):
     return op, child, int(pid.read_text())
 
 
-def ended(pid):
-    """Whether a process has ended, also when nobody has collected it yet."""
+def status(pid):
+    """The state letter of a process. One that is gone counts as a zombie."""
     try:
-        return Path('/proc', str(pid), 'stat').read_text().rsplit(')', 1)[1].split()[0] == 'Z'
+        return Path('/proc', str(pid), 'stat').read_text().rsplit(')', 1)[1].split()[0]
     except (FileNotFoundError, ProcessLookupError):
-        return True
+        return 'Z'
 
 
 def receipt(op):
@@ -220,12 +220,15 @@ def test_supervise():
             supervisor = call('running', op)['supervisor']['pid']
             os.kill(supervisor, signal.SIGSTOP)
             try:
+                until(lambda pid=supervisor: status(pid) == 'T')
                 (root / 'work/go').touch()
-                until(lambda pid=shell: ended(pid))
+                until(lambda pid=shell: status(pid) == 'Z')
                 if seconds == '4':
                     time.sleep(4)
                 else:
                     invoke('stop-command', op, 'pod')
+                    # Longer than the 100 ms between two looks for the marker.
+                    time.sleep(.3)
             finally:
                 os.kill(supervisor, signal.SIGCONT)
             result = receipt(op)
