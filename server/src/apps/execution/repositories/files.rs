@@ -14,7 +14,11 @@ use crate::{
 use aidash_application::{
 	Error, Result,
 	capabilities::{extraction::OriginalSource as _, files::scratch_access_denied},
-	ports::capabilities::files::{Action, FileScopePort, Limits, SeatFile, VerifiedFile},
+	ports::capabilities::files::{
+		Action, FileScopePort, Limits, PatchClaims, PendingPatch, SeatFile, VerifiedFile,
+		VolumeIdentity,
+	},
+	tenancy::TenancyScope,
 };
 use aidash_domain::{
 	RunMetadata,
@@ -714,7 +718,7 @@ impl FileScopePort for Scope<'_> {
 		&mut self,
 		key: Uuid,
 		digest: &str,
-		claim: Uuid,
+		claim: &PendingPatch,
 		result: &Value,
 	) -> Result<()> {
 		let access = &mut *self.access;
@@ -726,7 +730,7 @@ impl FileScopePort for Scope<'_> {
 				.and_where(Expr::col("principal").eq(Expr::value(&access.identity.subject)))
 				.and_where(Expr::col("key").eq(Expr::value(key)))
 				.and_where(Expr::col("digest").eq(Expr::value(digest)))
-				.and_where(Expr::col("result").eq(serde_json::json!(claim).into_value()))
+				.and_where(Expr::col("result").eq(claim.row().into_value()))
 				.to_string(PostgresQueryBuilder),
 		)
 		.execute(&mut **access.tx)
@@ -736,5 +740,85 @@ impl FileScopePort for Scope<'_> {
 			return Err(Error::Conflict("PATCH_CLAIM_CHANGED".into()));
 		}
 		Ok(())
+	}
+}
+
+/// Writes to a pending Scratch patch claim in their own short transaction: the
+/// Runner calls around them run with the Run's authority released.
+pub(crate) struct RequestPatchClaims<'a> {
+	pub(crate) store: &'a Store,
+	pub(crate) tenant: &'a str,
+	pub(crate) principal: &'a str,
+}
+
+#[async_trait]
+impl PatchClaims for RequestPatchClaims<'_> {
+	async fn record_volume(
+		&self,
+		key: Uuid,
+		digest: &str,
+		claim: Uuid,
+		volume: VolumeIdentity,
+	) -> Result<VolumeIdentity> {
+		let unrecorded = PendingPatch {
+			claim,
+			volume: None,
+		};
+		let recorded = PendingPatch {
+			claim,
+			volume: Some(volume.clone()),
+		};
+		let request = [
+			Expr::col("tenant").eq(Expr::value(self.tenant)),
+			Expr::col("principal").eq(Expr::value(self.principal)),
+			Expr::col("key").eq(Expr::value(key)),
+			Expr::col("digest").eq(Expr::value(digest)),
+		];
+		let mut update = Query::update();
+		update
+			.table(Alias::new("core_requests"))
+			.value(Alias::new("result"), recorded.row().into_value())
+			.and_where(Expr::col("result").eq(unrecorded.row().into_value()));
+		let mut select = Query::select();
+		select
+			.column(Alias::new("result"))
+			.from(Alias::new("core_requests"));
+		for condition in request {
+			update.and_where(condition.clone());
+			select.and_where(condition);
+		}
+		let update = update.to_string(PostgresQueryBuilder);
+		let select = select.to_string(PostgresQueryBuilder);
+		let scope = TenancyScope::tenant(self.tenant)?;
+		let held = self
+			.store
+			.control_pool
+			.atomic(&scope, async |tx| {
+				let updated = crate::database::native::query(&update)
+					.execute(&mut *tx)
+					.await?
+					.rows_affected();
+				if updated == 1 {
+					return Ok(volume.clone());
+				}
+				// Another dispatch of this claim recorded its volume first.
+				let row = crate::database::native::query_scalar::<Value>(&select)
+					.scalar_optional(&mut *tx)
+					.await?;
+				match row
+					.as_ref()
+					.map(PendingPatch::from_row)
+					.transpose()?
+					.flatten()
+				{
+					Some(PendingPatch {
+						claim: held,
+						volume: Some(volume),
+					}) if held == claim => Ok(volume),
+					_ => Err(NativeError::Conflict("PATCH_CLAIM_CHANGED".into())),
+				}
+			})
+			.await?;
+		Ok(held)
 	}
 }

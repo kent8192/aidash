@@ -7,7 +7,9 @@ use crate::{
 	federation::{Federation, Home},
 	store::Store,
 };
-use aidash_application::ports::capabilities::execution_pod::ExecutionPodErrorCode as PodCode;
+use aidash_application::ports::capabilities::execution_pod::{
+	ExecutionPodErrorCode as PodCode, ExecutionPodErrorRecovery as _,
+};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_application::{
 	Error, Result,
@@ -708,6 +710,13 @@ impl FailureScope for Failure {
 /// The service a Run waits for while native memory is closed (ADR 0129).
 const MEMORY: &str = "Native memory";
 
+/// The failure of a refusal that waiting cannot end (#2188).
+fn operator_needed(code: &PodCode, message: &str) -> ExecutionFailure {
+	ExecutionFailure::OperatorNeeded(format!(
+		"The Execution Pod refused the request ({code}: {message})."
+	))
+}
+
 /// Keep backend codes and native failure identity out of the application use case.
 pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 	match error {
@@ -730,6 +739,12 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 		}
 		NativeError::DeciderOutage => ExecutionFailure::DeciderOutage,
 		NativeError::DependencyWait(wait) => ExecutionFailure::DependencyWait(wait.clone()),
+		NativeError::PodOutage(outage) if outage.code.wait_class().needs_person() => {
+			operator_needed(&outage.code, &outage.message)
+		}
+		NativeError::Runner(refusal) if refusal.code.wait_class().needs_person() => {
+			operator_needed(&refusal.code, &refusal.message)
+		}
 		NativeError::PodOutage(outage) => {
 			let now = chrono::Utc::now();
 			match outage.code {

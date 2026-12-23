@@ -521,6 +521,12 @@ fn drive_usage_runner() -> Shared<BoxFuture<'static, Arc<reinhardt_test::msw::Mo
 	async {
 		let runner = MockServiceWorker::new();
 		runner.handle(
+			rest::post("/v3/tasks/:task/pods/ensure").respond(MockResponse::json(json!({
+				"protocol":"aidash-runner/3", "pod":"pod", "claim":"claim",
+				"claim_uid":"volume-1",
+			}))),
+		);
+		runner.handle(
 			rest::post("/v3/tasks/:task/files/patch")
 				.respond(MockResponse::json(json!({"changed":["scratch.md"]}))),
 		);

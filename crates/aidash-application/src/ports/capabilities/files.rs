@@ -66,6 +66,60 @@ pub struct SeatFile {
 	pub digest: String,
 	pub size: u64,
 }
+/// The identity of the volume behind a Scratch Space. A recreated or restored
+/// volume has another claim UID; a Thread wipe keeps the claim and counts in
+/// `clears`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VolumeIdentity {
+	pub claim_uid: String,
+	pub clears: u64,
+}
+
+/// A Scratch patch that is claimed and not settled. It is never sent before
+/// `volume` is recorded, so a claim without one was never sent.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingPatch {
+	pub claim: Uuid,
+	pub volume: Option<VolumeIdentity>,
+}
+
+const PENDING_PATCH: &str = "pending_patch";
+
+impl PendingPatch {
+	/// The request row of a patch that is not settled.
+	pub fn row(&self) -> Value {
+		serde_json::json!({ PENDING_PATCH: self })
+	}
+
+	/// `None` when the row holds the result of a settled patch.
+	pub fn from_row(row: &Value) -> crate::Result<Option<Self>> {
+		if let Some(pending) = row.get(PENDING_PATCH) {
+			return Ok(Some(serde_json::from_value(pending.clone())?));
+		}
+		if row.is_object() {
+			return Ok(None);
+		}
+		Err(crate::Error::Conflict("PATCH_CLAIM_CHANGED".into()))
+	}
+}
+
+/// What is written to a pending Scratch patch claim while the patch runs,
+/// outside any authority transaction.
+#[async_trait::async_trait]
+pub trait PatchClaims: Send + Sync {
+	/// Record `volume` in the claim if it has none. Returns the volume the
+	/// claim holds afterwards: an earlier dispatch may have recorded another.
+	async fn record_volume(
+		&self,
+		key: Uuid,
+		digest: &str,
+		claim: Uuid,
+		volume: VolumeIdentity,
+	) -> crate::Result<VolumeIdentity>;
+}
+
 #[async_trait]
 pub trait FileScopePort: Send {
 	fn local_node(&self) -> &str;
@@ -219,7 +273,7 @@ pub trait FileScopePort: Send {
 		&mut self,
 		_key: Uuid,
 		_digest: &str,
-		_claim: Uuid,
+		_claim: &PendingPatch,
 		_result: &Value,
 	) -> Result<()> {
 		Err(crate::Error::Unavailable(

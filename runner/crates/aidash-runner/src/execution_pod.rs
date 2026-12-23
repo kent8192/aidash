@@ -348,6 +348,38 @@ impl Controller {
 			.join("execution-v2-spaces")
 			.join(format!("{pod}.json"))
 	}
+	/// A Thread wipe removes files and keeps the volume and its patch receipts,
+	/// so the number of wipes is the rest of the volume's identity (#2188). It
+	/// is kept per claim UID under the Runner's root, not with a Pod generation.
+	fn clears_file(&self, claim_uid: &str) -> PathBuf {
+		self.global_root
+			.join("volume-clears")
+			.join(format!("{claim_uid}.json"))
+	}
+	pub(crate) fn volume_clears(&self, claim_uid: &Value) -> Reply<u64> {
+		let Some(uid) = claim_uid.as_str() else {
+			return Ok(0);
+		};
+		match read(&self.clears_file(uid)) {
+			Ok(v) => v.as_u64().ok_or_else(unavailable),
+			Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+			Err(_) => Err(unavailable()),
+		}
+	}
+	/// Record a wipe before it runs: a wipe that stops midway still counts.
+	pub(crate) fn record_clear(&self, claim_uid: &str) -> Reply<()> {
+		let count = self.volume_clears(&json!(claim_uid))? + 1;
+		save(&self.clears_file(claim_uid), &json!(count)).map_err(|_| unavailable())
+	}
+	/// Name the volume in a Pod receipt: its claim UID and its wipes.
+	fn name_volume(&self, receipt: &mut Value, claim_uid: &Value) -> Reply<()> {
+		receipt["claim_uid"] = claim_uid.clone();
+		let clears = self.volume_clears(claim_uid)?;
+		if clears > 0 {
+			receipt["clears"] = json!(clears);
+		}
+		Ok(())
+	}
 	fn records(&self) -> Reply<Vec<Value>> {
 		let dir = self.root.join("execution-v2");
 		if !dir.try_exists().map_err(|_| unavailable())? {
@@ -1364,6 +1396,7 @@ impl Controller {
 				"claim": claim,
 				"image_changed": image_changed
 			});
+			self.name_volume(&mut receipt, &current_state["claim_uid"])?;
 			receipt
 				.as_object_mut()
 				.unwrap()
@@ -1583,6 +1616,7 @@ impl Controller {
 		map.extend(observation.as_object().unwrap().clone());
 		save(&path, &state).map_err(|_| unavailable())?;
 		let mut receipt = json!({"protocol":if placement.is_null(){"aidash-runner/2"}else{"aidash-runner/3"},"pod":name,"claim":claim,"image_changed":changed});
+		self.name_volume(&mut receipt, &metadata["claim_uid"])?;
 		receipt
 			.as_object_mut()
 			.unwrap()
@@ -1707,7 +1741,7 @@ impl Controller {
 		owner: Option<(&Value, Owner)>,
 	) -> Reply<()> {
 		let limit = Duration::from_secs(self.config["claim_purge_seconds"].as_u64().unwrap_or(30));
-		tokio::time::timeout(limit, async {
+		let purged = tokio::time::timeout(limit, async {
 			let delete = async {
 				self.kube
 					.delete_claim(claim, uid)
@@ -1733,7 +1767,13 @@ impl Controller {
 			}
 		})
 		.await
-		.unwrap_or_else(|_| Err(fail("purge_unconfirmed")))
+		.unwrap_or_else(|_| Err(fail("purge_unconfirmed")));
+		if purged.is_ok() {
+			// The volume is gone and its UID never returns; its wipe count may stay
+			// behind without effect.
+			let _ = std::fs::remove_file(self.clears_file(uid));
+		}
+		purged
 	}
 	pub(crate) async fn stop_pod(&self, b: &Value) -> Reply<Value> {
 		self.remove_pod(b, false).await

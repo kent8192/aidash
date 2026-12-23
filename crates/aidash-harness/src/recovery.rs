@@ -512,6 +512,40 @@ pub async fn recover(
 				)
 				.await?;
 		}
+	} else if let ExecutionFailure::OperatorNeeded(ref refusal) = failure {
+		// Only a person can end this: the bounded retries, then a pause.
+		if attempts <= OUTAGE_RETRIES {
+			apply_and_save(
+				store,
+				&mut current,
+				token,
+				StepObservation::RetryScheduled {
+					retry_kind: RetryKind::Generic,
+					count: attempts,
+					at: now + chrono::Duration::seconds(2_i64.pow(attempts)),
+					waits: 0,
+					wait_kind: WaitKind::Service,
+					detail: failure.message(),
+					transient: Some(TransientError::Service),
+					semantic_reason: None,
+					decider_retry: None,
+					node_retry: None,
+					track_outage_service: None,
+				},
+				now,
+			)
+			.await?;
+			return Ok(true);
+		}
+		store
+			.pause(
+				&current,
+				token,
+				&format!("{refusal} An operator is needed."),
+				aidash_application::recovery::Pause::OperatorNeeded,
+				None,
+			)
+			.await?;
 	} else if let ExecutionFailure::Budget { stop, ref message } = failure {
 		current.recovery.retry = None;
 		if stop

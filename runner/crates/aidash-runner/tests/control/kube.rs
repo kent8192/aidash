@@ -556,6 +556,7 @@ impl KubeTransport for Cluster {
 				"write" => json!({"size":2}),
 				"read" => json!({"data":"AP8=","size":2,"next_offset":2,"eof":true}),
 				"patch" => json!({"changed":["a"]}),
+				"clear_thread" => json!({"cleared":true}),
 				"manifest" => {
 					json!({"files":[{"path":"a","size":7,"sha256":"d29210777777dac0b3d12f6a656a073c9ba717cf6932dbc01b0cc6dc1e7779b8"},{"path":"bin","size":2,"sha256":"06eb7d6a69ee19e5fbdf749018d3d2abfa04bcbd1365db312eb86dc7169389b8"}],"skipped_symlinks":[],"truncated":false})
 				}

@@ -235,7 +235,7 @@ pub(super) fn apply(root: &File, state: &Path, q: &Value) -> Result<Value> {
 	if receipt.try_exists()? {
 		let previous: Value = serde_json::from_reader(regular(&receipt)?)?;
 		ensure!(previous["digest"] == digest, "patch claim conflict");
-		ensure!(!previous["result"].is_null(), UNCERTAIN);
+		ensure!(!previous["result"].is_null(), INCOMPLETE);
 		return Ok(previous["result"].clone());
 	}
 	ensure!(apply, UNCERTAIN);

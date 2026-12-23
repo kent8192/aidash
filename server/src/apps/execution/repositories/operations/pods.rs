@@ -1,6 +1,7 @@
 //! Agent tools in the Execution Pod of a Run's Scratch Space (#745): the Pod a
 //! tool call reaches, and the capability worker's view of Pod operations.
 use super::{Operation, reconciliation::Repository};
+use crate::apps::execution::repositories::outages::Waiter;
 use crate::{
 	Error as NativeError, Result as NativeResult,
 	apps::{
@@ -522,6 +523,7 @@ async fn context(
 	run: Uuid,
 	task: Uuid,
 	allocate: Option<&RunAuthority>,
+	waiter: Waiter,
 ) -> NativeResult<(PodContext, TaskPlacement)> {
 	let image = &store
 		.capabilities
@@ -595,7 +597,11 @@ async fn context(
 	let runner = Gate::new(&store.pool, tenant, "Runner", &[&endpoint], run);
 	Ok((
 		PodContext {
-			admission: Some(Arc::new(PodGates { pod, runner })),
+			admission: Some(Arc::new(PodGates {
+				pod,
+				runner,
+				waiter,
+			})),
 			runtime,
 			settings,
 			credential: Some(EgressCredential(credential)),
@@ -660,6 +666,7 @@ impl Admitted {
 			self.run,
 			self.task,
 			Some(&self.authority),
+			Waiter::Step,
 		)
 		.await?;
 		Ok(Placed {
@@ -974,6 +981,7 @@ pub(crate) async fn settle_file_context(
 			admitted.run,
 			admitted.task,
 			None,
+			Waiter::Step,
 		),
 	)
 	.await?;
@@ -1055,7 +1063,16 @@ pub(crate) async fn inspection_context(
 	// The lookup must not wait on what this authority holds (ADR 0220, #1847).
 	let (context, _) = crate::database::native::beside(
 		"inspection_pod_context",
-		context(store, &policy, &space, &tenant, run.id, target, None),
+		context(
+			store,
+			&policy,
+			&space,
+			&tenant,
+			run.id,
+			target,
+			None,
+			Waiter::Step,
+		),
 	)
 	.await?;
 	Ok(context)
@@ -1345,6 +1362,7 @@ impl PodOperationRepository for Repository<'_> {
 			operation.run_id,
 			task,
 			authority.as_ref(),
+			Waiter::Sweep,
 		)
 		.await?;
 		Ok(result)

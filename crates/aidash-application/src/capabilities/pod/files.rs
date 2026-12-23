@@ -2,13 +2,15 @@
 //! routes, never through shell commands or the server's disk (#745).
 use super::{ensure, tool_error};
 use crate::{
-	Error, Result,
+	CapacityPending, Error, Result,
 	ports::capabilities::{
 		execution_pod::{
-			ExecutionPodError, ExecutionPodErrorCode, FileManifestRequest, FileManifestResult,
-			FilePatchRequest, FileReadRequest, FileSearchRequest, FileWriteRequest, ManifestFile,
-			SearchPosition,
+			ExecutionPodError, ExecutionPodErrorCode, ExecutionPodErrorRecovery,
+			FileManifestRequest, FileManifestResult, FilePatchRequest, FileReadRequest,
+			FileSearchRequest, FileWriteRequest, ManifestFile, PodOutage, SearchPosition,
+			WaitClass,
 		},
+		files::VolumeIdentity,
 		pod_operations::PodContext,
 	},
 };
@@ -587,14 +589,86 @@ fn glob_matcher(glob: &str) -> Result<regex::Regex> {
 		.map_err(|_| Error::Invalid("INVALID_GLOB".into()))
 }
 
-/// Apply a claimed Scratch patch or look up the receipt of an earlier dispatch.
+/// The volume behind the Run's Scratch Space now, named by the Pod that
+/// serves it. Nothing has been sent when this fails.
+pub async fn volume(
+	outside: &mut crate::OutsideTx,
+	context: &PodContext,
+) -> Result<VolumeIdentity> {
+	let outage = |code, message| {
+		Error::Port(Box::new(PodOutage {
+			code,
+			message,
+			may_have_run: false,
+		}))
+	};
+	let receipt = context.ensure(outside).await.map_err(|error| match error {
+		ExecutionPodError::Remote { code, message, .. }
+			if !matches!(code.wait_class(), WaitClass::Agent(_)) =>
+		{
+			outage(code, message)
+		}
+		other => retried_error(other),
+	})?;
+	let clears = receipt.clears;
+	receipt
+		.claim_uid
+		.map(|claim_uid| VolumeIdentity { claim_uid, clears })
+		.ok_or_else(|| {
+			outage(
+				ExecutionPodErrorCode::PodUnavailable,
+				"the Runner did not name the Scratch Space volume".into(),
+			)
+		})
+}
+
+/// One dispatch of a claimed Scratch patch.
+pub struct PatchDispatch {
+	pub claim: uuid::Uuid,
+	/// The volume the claim records; the Runner refuses any other.
+	pub volume: VolumeIdentity,
+	/// An earlier dispatch of this claim may have reached the volume.
+	pub sent_before: bool,
+	/// Storage writes are held: look the receipt up and apply nothing.
+	pub held: Option<CapacityPending>,
+}
+
+/// The refusals that say what became of a claimed patch. The claim stays
+/// pending, so the same idempotency key gets the same answer.
+fn patch_answer(error: &ExecutionPodError, dispatch: &PatchDispatch) -> Option<Error> {
+	let ExecutionPodError::Remote { code, .. } = error else {
+		return None;
+	};
+	let text = match code {
+		ExecutionPodErrorCode::LayerGone if dispatch.sent_before => {
+			"SCRATCH_VOLUME_CHANGED: The Scratch Space volume changed after the patch was sent. The current file content is what the volume holds now."
+		}
+		ExecutionPodErrorCode::LayerGone => {
+			"SCRATCH_VOLUME_CHANGED: The Scratch Space volume changed before the patch reached it, and the patch was not applied. The current file content is what the volume holds now."
+		}
+		ExecutionPodErrorCode::PatchReceiptIncomplete => {
+			"PATCH_OUTCOME_UNCERTAIN: The helper stopped while applying this patch. The files it names may be partly changed."
+		}
+		ExecutionPodErrorCode::PatchReceiptUnavailable => match &dispatch.held {
+			// The lookup found nothing; applying waits for the storage hold.
+			Some(hold) => return Some(Error::TaskPodCapacityPending(hold.clone())),
+			None => {
+				"PATCH_OUTCOME_UNCERTAIN: The volume holds no receipt of this patch. Whether it was applied is not known."
+			}
+		},
+		_ => return None,
+	};
+	Some(Error::Conflict(text.into()))
+}
+
+/// Apply a claimed Scratch patch. The helper keeps a receipt per claim, so a
+/// repeated dispatch answers with the first result instead of applying again.
 pub async fn patch(
 	outside: &mut crate::OutsideTx,
 	context: &PodContext,
 	run_id: &str,
 	patch: String,
-	claim_id: uuid::Uuid,
-	apply: bool,
+	dispatch: PatchDispatch,
 ) -> Result<Value> {
 	// Every path the patch names is checked here as well as by the Runner: a
 	// patch that names one outside the Scratch Space is refused whole.
@@ -610,16 +684,28 @@ pub async fn patch(
 		delete_only,
 		scratch_space_id: context.scratch_space_id().to_owned(),
 		run_id: run_id.to_owned(),
-		claim_id,
-		apply,
+		claim_id: dispatch.claim,
+		apply: dispatch.held.is_none(),
+		claim_uid: dispatch.volume.claim_uid.clone(),
+		clears: dispatch.volume.clears,
 		patch,
 	};
-	let result = in_pod!(
-		outside,
-		context,
-		context.runtime.file_patch(outside, &request)
-	)?;
-	Ok(json!({"changed": result.changed}))
+	let (result, otherwise): (_, fn(ExecutionPodError) -> Error) =
+		match context.runtime.file_patch(outside, &request).await {
+			// Neither refusal ran anything, so the call is sent once more.
+			Err(error) if unavailable(&error) || stale(&error) => {
+				ensure(outside, context).await.map_err(retried_error)?;
+				(
+					context.runtime.file_patch(outside, &request).await,
+					retried_error,
+				)
+			}
+			result => (result, tool_error),
+		};
+	match result {
+		Ok(result) => Ok(json!({"changed": result.changed})),
+		Err(error) => Err(patch_answer(&error, &dispatch).unwrap_or_else(|| otherwise(error))),
+	}
 }
 
 /// Write bytes to a Scratch Space path in bounded chunks. The file appears

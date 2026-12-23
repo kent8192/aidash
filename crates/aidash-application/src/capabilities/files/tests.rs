@@ -1,6 +1,6 @@
 use super::*;
 use crate::capabilities::pod::tests::{Runtime, context};
-use crate::ports::capabilities::files::Limits;
+use crate::ports::capabilities::files::{Limits, VolumeIdentity};
 use aidash_domain::{policy::Resource, registry::Entry};
 use std::sync::Arc;
 #[test]
@@ -36,6 +36,47 @@ async fn invoke(
 	}
 }
 
+/// The one request row the fake keeps.
+type RequestRow = std::sync::Arc<std::sync::Mutex<Option<(Uuid, String, Value)>>>;
+
+/// Records a claim's volume in that row, as the store does: the first stays.
+struct Claims(RequestRow);
+
+#[async_trait::async_trait]
+impl PatchClaims for Claims {
+	async fn record_volume(
+		&self,
+		key: Uuid,
+		digest: &str,
+		claim: Uuid,
+		volume: VolumeIdentity,
+	) -> Result<VolumeIdentity> {
+		let mut row = self.0.lock().unwrap();
+		let (_, _, value) = row
+			.as_mut()
+			.filter(|(k, d, _)| *k == key && d == digest)
+			.expect("the claim is cached before it is dispatched");
+		let mut pending = PendingPatch::from_row(value)?.expect("a pending claim");
+		assert_eq!(pending.claim, claim);
+		let recorded = pending.volume.get_or_insert(volume).clone();
+		*value = pending.row();
+		Ok(recorded)
+	}
+}
+
+/// Runs a deferred call with no transaction held, as the server does.
+async fn run_outside(
+	call: Box<DeferredPodFile>,
+	run: &RunMetadata,
+	rows: &RequestRow,
+) -> Result<CompletedPodFile> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| call.execute(outside, run, &Claims(rows.clone())).await,
+	))
+	.await
+}
+
 struct Scope {
 	bytes: Vec<u8>,
 	/// What a file holds when it is not the default `bytes`, by path.
@@ -57,7 +98,7 @@ struct Scope {
 	polled: Vec<(String, bool, Value)>,
 	control_result: Option<Value>,
 
-	cache_entry: Option<(Uuid, String, Value)>,
+	cache_entry: RequestRow,
 	references: Vec<FileEntry>,
 	/// The Run's Reference Documents, and the range reads made of them.
 	documents: Vec<FileEntry>,
@@ -299,22 +340,24 @@ impl FileScopePort for Scope {
 	async fn cached(&mut self, key: Uuid, digest: &str) -> Result<Option<Value>> {
 		Ok(self
 			.cache_entry
+			.lock()
+			.unwrap()
 			.as_ref()
 			.filter(|(k, d, _)| *k == key && d == digest)
 			.map(|(_, _, v)| v.clone()))
 	}
 	async fn cache(&mut self, key: Uuid, digest: &str, result: &Value) -> Result<()> {
-		self.cache_entry = Some((key, digest.to_owned(), result.clone()));
+		*self.cache_entry.lock().unwrap() = Some((key, digest.to_owned(), result.clone()));
 		Ok(())
 	}
 	async fn complete_patch(
 		&mut self,
 		key: Uuid,
 		digest: &str,
-		claim: Uuid,
+		claim: &PendingPatch,
 		result: &Value,
 	) -> Result<()> {
-		assert_eq!(self.cached(key, digest).await?, Some(json!(claim)));
+		assert_eq!(self.cached(key, digest).await?, Some(claim.row()));
 		self.cache(key, digest, result).await
 	}
 }
@@ -360,7 +403,7 @@ fn fixture(bytes: &[u8]) -> (Scope, Area, FileEntry) {
 			polled: vec![],
 			control_result: None,
 
-			cache_entry: None,
+			cache_entry: RequestRow::default(),
 			references: Vec::new(),
 			documents: Vec::new(),
 			document_ranges: Vec::new(),
@@ -897,7 +940,11 @@ async fn inspecting_another_task_cannot_restart_its_pod() {
 		{
 			Ok(Invocation::Pod(call)) => crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
 				|_| {},
-				async |outside| call.execute(outside, &run).await.and_then(|done| Ok(done)),
+				async |outside| {
+					call.execute(outside, &run, &Claims(scope.cache_entry.clone()))
+						.await
+						.and_then(|done| Ok(done))
+				},
 			))
 			.await
 			.map(|_| ()),
@@ -1073,7 +1120,7 @@ async fn committed_message_replay_never_reopens_a_changed_or_deleted_file() {
 			.unwrap()
 			.is_none()
 	);
-	scope.cache_entry = None;
+	scope.cache_entry = RequestRow::default();
 	assert!(
 		prepare_message_files_once(&mut scope, &run, key, digest, true)
 			.await
@@ -1100,7 +1147,7 @@ async fn direct_invocations_reject_inputs_outside_admitted_binding_before_effect
 		Err(Error::Domain(aidash_domain::Error::Invalid(_)))
 	));
 	assert_eq!(scope.opens, 0);
-	assert!(scope.cache_entry.is_none());
+	assert!(scope.cache_entry.lock().unwrap().is_none());
 }
 #[tokio::test]
 async fn direct_file_read_applies_the_admitted_limit_when_input_omits_it() {
@@ -1189,7 +1236,7 @@ async fn direct_invocations_recheck_the_bound_definition_before_any_effect(
 		assert!(matches!(result, Err(Error::Forbidden)));
 	}
 	assert_eq!(scope.opens, 0);
-	assert!(scope.cache_entry.is_none());
+	assert!(scope.cache_entry.lock().unwrap().is_none());
 }
 
 #[tokio::test]
@@ -1497,7 +1544,10 @@ async fn rejected_file_arguments_get_a_page_or_an_actionable_scope_refusal() {
 		};
 		let page = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
 			|_| {},
-			async |outside| call.execute(outside, run).await,
+			async |outside| {
+				call.execute(outside, run, &Claims(scope.cache_entry.clone()))
+					.await
+			},
 		))
 		.await
 		.unwrap()
@@ -1615,7 +1665,10 @@ async fn a_scratch_read_settles_when_only_the_placement_input_differs() {
 	};
 	let completed = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
 		|_| {},
-		async |outside| call.execute(outside, &run).await,
+		async |outside| {
+			call.execute(outside, &run, &Claims(scope.cache_entry.clone()))
+				.await
+		},
 	))
 	.await
 	.unwrap();
@@ -1644,7 +1697,10 @@ async fn completed_scratch_call(
 	};
 	let completed = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
 		|_| {},
-		async |outside| call.execute(outside, &run).await,
+		async |outside| {
+			call.execute(outside, &run, &Claims(scope.cache_entry.clone()))
+				.await
+		},
 	))
 	.await
 	.unwrap();
@@ -1711,6 +1767,115 @@ async fn a_scratch_patch_warns_that_the_write_may_have_happened() {
 	);
 }
 
+/// The reply of a sent patch was lost and the Runner holds no receipt (#2188).
+/// The same claim is sent again as an application: the helper's lock and receipt
+/// make a late first request harmless.
+#[tokio::test]
+async fn a_retried_patch_applies_again_under_the_same_claim() {
+	let runtime = Arc::new(Runtime::default());
+	let (mut scope, run, _) = invoke_fixture("apply_patch", json!({}));
+	scope.pod = Some(context(runtime.clone()));
+	let input = json!({
+		"idempotency_key": Uuid::new_v4(),
+		"patch": "*** Begin Patch\n*** Add File: a.txt\n+changed\n*** End Patch",
+	});
+	for _ in 0..2 {
+		let Invocation::Pod(call) =
+			super::invoke(&mut scope, &run, "apply_patch", input.clone(), "test")
+				.await
+				.unwrap()
+		else {
+			panic!("expected Pod file operation");
+		};
+		// Neither call is settled, so the claim stays pending.
+		run_outside(call, &run, &scope.cache_entry).await.unwrap();
+	}
+	let requests = runtime.patches.lock().unwrap();
+	assert_eq!(requests[1].claim_id, requests[0].claim_id);
+	assert!(requests[0].apply && requests[1].apply);
+	assert_eq!(requests[0].claim_uid, "volume-1");
+	assert_eq!(requests[1].claim_uid, "volume-1");
+}
+
+/// The retry names the volume the patch was first sent to, not the one the
+/// Scratch Space holds now, so the Runner can refuse it (#2188).
+#[tokio::test]
+async fn a_retried_patch_names_the_volume_it_was_sent_to() {
+	let runtime = Arc::new(Runtime::default());
+	*runtime.patch_refusal.lock().unwrap() = Some("layer_gone");
+	let (mut scope, run, _) = invoke_fixture("apply_patch", json!({}));
+	scope.pod = Some(context(runtime.clone()));
+	let key = Uuid::new_v4();
+	let patch = "*** Begin Patch\n*** Add File: a.txt\n+changed\n*** End Patch";
+	let digest = aidash_domain::registry::rules::digest(&json!(["scratch_patch", run.id, patch]));
+	let pending = PendingPatch {
+		claim: Uuid::new_v4(),
+		volume: Some(VolumeIdentity {
+			claim_uid: "volume-0".into(),
+			clears: 0,
+		}),
+	};
+	*scope.cache_entry.lock().unwrap() = Some((key, digest, pending.row()));
+	let Invocation::Pod(call) = super::invoke(
+		&mut scope,
+		&run,
+		"apply_patch",
+		json!({"idempotency_key": key, "patch": patch}),
+		"test",
+	)
+	.await
+	.unwrap() else {
+		panic!("expected Pod file operation");
+	};
+	let Err(refused) = run_outside(call, &run, &scope.cache_entry).await else {
+		panic!("the volume changed");
+	};
+	assert!(
+		matches!(&refused, Error::Conflict(message)
+			if message == "SCRATCH_VOLUME_CHANGED: The Scratch Space volume changed after the patch was sent. The current file content is what the volume holds now."),
+		"{refused:?}"
+	);
+	assert_eq!(runtime.patches.lock().unwrap()[0].claim_uid, "volume-0");
+}
+
+/// What the Runner can no longer tell goes to the Agent, never into an Outage
+/// Wait (#2188).
+#[rstest::rstest]
+#[case::no_receipt("patch_receipt_unavailable", "PATCH_OUTCOME_UNCERTAIN: ")]
+#[case::helper_stopped_midway("patch_receipt_incomplete", "PATCH_OUTCOME_UNCERTAIN: ")]
+#[case::volume_changed("layer_gone", "SCRATCH_VOLUME_CHANGED: ")]
+#[tokio::test]
+async fn an_unanswerable_patch_is_returned_to_the_agent(
+	#[case] code: &'static str,
+	#[case] expected: &str,
+) {
+	let runtime = Arc::new(Runtime::default());
+	*runtime.patch_refusal.lock().unwrap() = Some(code);
+	let (mut scope, run, _) = invoke_fixture("apply_patch", json!({}));
+	scope.pod = Some(context(runtime.clone()));
+	let Invocation::Pod(call) = super::invoke(
+		&mut scope,
+		&run,
+		"apply_patch",
+		json!({
+			"idempotency_key": Uuid::new_v4(),
+			"patch": "*** Begin Patch\n*** Add File: a.txt\n+changed\n*** End Patch",
+		}),
+		"test",
+	)
+	.await
+	.unwrap() else {
+		panic!("expected Pod file operation");
+	};
+	let Err(refused) = run_outside(call, &run, &scope.cache_entry).await else {
+		panic!("the patch has no answer");
+	};
+	assert!(
+		matches!(&refused, Error::Conflict(message) if message.starts_with(expected)),
+		"{refused:?}"
+	);
+}
+
 #[tokio::test]
 async fn a_scratch_read_names_a_nonlocal_binding() {
 	let (mut scope, run, _) = invoke_fixture("file_read", json!({}));
@@ -1761,7 +1926,7 @@ async fn apply_patch_defers_writes_during_storage_hold_but_allows_deletes_and_re
 			if pending.reason == "node storage pressure" && pending.waited_seconds == 120
 	));
 	assert!(
-		scope.cache_entry.is_none(),
+		scope.cache_entry.lock().unwrap().is_none(),
 		"held write must not reserve an idempotency claim"
 	);
 
@@ -1795,7 +1960,10 @@ async fn apply_patch_defers_writes_during_storage_hold_but_allows_deletes_and_re
 	};
 	let completed = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
 		|_| {},
-		async |outside| call.execute(outside, &run).await,
+		async |outside| {
+			call.execute(outside, &run, &Claims(scope.cache_entry.clone()))
+				.await
+		},
 	))
 	.await
 	.unwrap();
@@ -1804,7 +1972,10 @@ async fn apply_patch_defers_writes_during_storage_hold_but_allows_deletes_and_re
 		.await
 		.unwrap();
 	assert!(settled.result["changed"].as_array().is_some());
-	assert_eq!(scope.cache_entry.as_ref().unwrap().2, settled.result);
+	assert_eq!(
+		scope.cache_entry.lock().unwrap().as_ref().unwrap().2,
+		settled.result
+	);
 	{
 		let requests = runtime.patches.lock().unwrap();
 		assert_eq!(requests.len(), 1);
@@ -1817,7 +1988,14 @@ async fn apply_patch_defers_writes_during_storage_hold_but_allows_deletes_and_re
 	let pending_digest =
 		aidash_domain::registry::rules::digest(&json!(["scratch_patch", run.id, pending_patch]));
 	let pending_claim = Uuid::new_v4();
-	scope.cache_entry = Some((pending_key, pending_digest, json!(pending_claim)));
+	let pending = PendingPatch {
+		claim: pending_claim,
+		volume: Some(VolumeIdentity {
+			claim_uid: "volume-1".into(),
+			clears: 0,
+		}),
+	};
+	*scope.cache_entry.lock().unwrap() = Some((pending_key, pending_digest, pending.row()));
 	let recovered = super::invoke(
 		&mut scope,
 		&run,
@@ -1835,7 +2013,11 @@ async fn apply_patch_defers_writes_during_storage_hold_but_allows_deletes_and_re
 	};
 	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
 		|_| {},
-		async |outside| recovery.execute(outside, &run).await,
+		async |outside| {
+			recovery
+				.execute(outside, &run, &Claims(scope.cache_entry.clone()))
+				.await
+		},
 	))
 	.await
 	.unwrap();
@@ -1845,6 +2027,22 @@ async fn apply_patch_defers_writes_during_storage_hold_but_allows_deletes_and_re
 		assert_eq!(requests[1].claim_id, pending_claim);
 		assert!(!requests[1].apply);
 	}
+	*runtime.patch_refusal.lock().unwrap() = Some("patch_receipt_unavailable");
+	let Invocation::Pod(unapplied) = super::invoke(
+		&mut scope,
+		&run,
+		"apply_patch",
+		json!({"idempotency_key": pending_key, "patch": pending_patch}),
+		"test",
+	)
+	.await
+	.unwrap() else {
+		panic!("expected receipt recovery from the Runner");
+	};
+	let Err(waiting) = run_outside(unapplied, &run, &scope.cache_entry).await else {
+		panic!("an unapplied patch waits for the storage hold");
+	};
+	assert!(matches!(waiting, Error::TaskPodCapacityPending(_)));
 
 	let runtime2 = Arc::new(Runtime::default());
 	runtime2.file("notes.md", b"notes");
