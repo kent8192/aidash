@@ -119,9 +119,10 @@ async fn a_script_starts_once_and_its_credential_is_never_kept() {
 	// The launcher gets the payload it is tested with, and its digest.
 	let folder = format!("/tmp/aidash-script-{operation}");
 	let staged = rig.cluster.staged.lock().unwrap()[&folder].clone();
+	let payload = |bytes: &[u8]| serde_json::from_slice::<Value>(bytes).unwrap();
 	assert_eq!(
-		std::str::from_utf8(&staged).unwrap(),
-		golden()["run_payload"].as_str().unwrap()
+		payload(&staged),
+		payload(golden()["run_payload"].as_str().unwrap().as_bytes())
 	);
 	let commands = supervised(&rig.cluster, &operation);
 	assert_eq!(commands.len(), 1);
@@ -296,6 +297,7 @@ async fn stopping_the_run_stops_its_scripts() {
 	);
 	let (stop_path, mut stop) = sent("script_stop");
 	stop.as_object_mut().unwrap().remove("operation_id");
+	stop["reason"] = json!("run_cancelled");
 	let stop_path = stop_path.replace("scripts/stop", "runs/stop");
 
 	// An end nobody confirmed is not reported as one.
