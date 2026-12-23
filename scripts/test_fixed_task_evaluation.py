@@ -909,6 +909,10 @@ class AgentConfigTest(unittest.TestCase):
         config = self.config({"projection_version": "native", "harness_contract": "structured@3"})
         self.assertEqual(config["harness_contract"], "structured@3")
 
+    def test_explicit_cache_arm_registers_by_omission(self):
+        self.assertNotIn("prompt_cache", self.config({"prompt_cache": "explicit"}))
+        self.assertEqual(self.config({"prompt_cache": "off"})["prompt_cache"], "off")
+
     def test_only_local_fixture_uses_the_current_unbounded_agent_contract(self):
         value = corpus()
         task = dict(value["tasks"][0], max_steps=9, context_policy={"preserve_recent": 6})

@@ -9,6 +9,8 @@ struct Data {
 	lost_answer: bool,
 	/// Another worker took the claim over: the current holder's reads fail.
 	claim_lost: bool,
+	/// Another worker holds the claim.
+	claim_busy: bool,
 	events: Vec<(Uuid, String, i64)>,
 	rows: BTreeMap<Uuid, ProviderCredential>,
 	bindings: BTreeMap<String, Binding>,
@@ -67,6 +69,9 @@ impl Repository for Repo {
 			.collect())
 	}
 	async fn acquire_claim(&self, _tenant: &str, _lease_seconds: i64) -> Result<ClaimOutcome> {
+		if self.0.lock().await.claim_busy {
+			return Ok(ClaimOutcome::Busy);
+		}
 		Ok(ClaimOutcome::Acquired(Claim {
 			owner_token: Uuid::new_v4(),
 			generation: 1,
@@ -1397,6 +1402,31 @@ async fn purge_ends_every_credential_of_one_tenant_bound_or_not_and_resumes_afte
 	}
 	assert_eq!(data.rows[&beta].state, State::Active);
 	assert!(store.state.lock().await.contains_key(&store.resource(beta)));
+}
+#[tokio::test(start_paused = true)]
+async fn a_purge_fails_while_another_worker_holds_the_claim_of_a_deleted_credential() {
+	// Arrange: the credential is marked Deleted, its Key Material is still stored.
+	let (s, repo, store) = service();
+	let id = create(&s, "alpha").await.provider_credential.id;
+	{
+		let mut data = repo.0.lock().await;
+		let row = data.rows.get_mut(&id).unwrap();
+		row.state = State::Deleted;
+		row.revision += 1;
+		assert!(row.pinned_version.is_some());
+		data.claim_busy = true;
+	}
+	// Act and assert: the purge does not report success over the stored key.
+	assert!(matches!(
+		s.purge_tenant("alpha", "purge").await,
+		Err(Error::Conflict(_))
+	));
+	assert!(store.state.lock().await.contains_key(&store.resource(id)));
+	// The next purge finishes the work.
+	repo.0.lock().await.claim_busy = false;
+	s.purge_tenant("alpha", "purge").await.unwrap();
+	assert!(repo.0.lock().await.rows[&id].pinned_version.is_none());
+	assert!(!store.state.lock().await.contains_key(&store.resource(id)));
 }
 #[tokio::test]
 async fn supplied_keys_are_refused_unless_the_deployment_accepts_them() {

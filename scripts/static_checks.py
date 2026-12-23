@@ -2752,6 +2752,9 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/identity/views/tenant_secrets.rs", "list"): 1,
     ("server/src/apps/identity/views/tenant_secrets.rs", "put_record"): 1,
     ("server/src/apps/identity/views/tenants.rs", "relabel"): 1,
+    ("server/src/apps/identity/views/time_zones.rs", "mine"): 1,
+    ("server/src/apps/identity/views/time_zones.rs", "set_mine"): 1,
+    ("server/src/apps/identity/views/time_zones.rs", "set_tenant_default"): 1,
     ("server/src/apps/registry/services/management.rs", "registry_get"): 1,
     ("server/src/apps/registry/services/management.rs", "registry_list"): 1,
     ("server/src/apps/workspaces/services/management.rs", "task_abandon"): 1,
@@ -4121,6 +4124,11 @@ DA_MUTATING_ROUTE_CHECKS = {
         "server/src/apps/identity/services/tenants.rs",
         "impl Tenants::relabel",
     ),
+    ("server/src/apps/identity/urls.rs", "super::views::time_zones::set_tenant_default"): (
+        "rejects-da",
+        "server/src/apps/identity/services/time_zones.rs",
+        "impl TimeZoneSettings::set_tenant_default",
+    ),
     ("server/src/apps/identity/urls.rs", "super::views::tenants::delete"): (
         "checks-da",
         "server/src/apps/identity/services/tenant_deletions.rs",
@@ -5341,6 +5349,7 @@ RUN_LIFECYCLE_EVENTS = (
     "execution.semantic_degraded",
     "execution.plugin_tools_pinned",
     "execution.sources_observed",
+    "execution.memory_recall_pinned",
     "execution.semantic_recovered",
     "execution.skill_rendering_pinned",
     "execution.mcp_checkpoint",
@@ -6072,7 +6081,6 @@ AGENT_BINDINGS_RUST = "crates/aidash-domain/src/registry/bindings.rs"
 # Findings an open Issue removes, as {(file, finding): Issue}. An entry without
 # its finding fails, so the change that resolves the Issue deletes the entry.
 POLICY_EXCEPTIONS = {
-    ("crates/aidash-domain/src/projection.rs", "PromptCache implements Default"): 2133,
     (AGENT_BINDINGS_UI, "default tool skill_list"): 2137,
     (AGENT_BINDINGS_UI, "default tool skill_load"): 2137,
     (AGENT_BINDINGS_UI, "default tool skill_read"): 2137,

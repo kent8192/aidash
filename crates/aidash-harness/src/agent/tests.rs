@@ -11,7 +11,7 @@ use aidash_domain::context::sources::{RetrievalKey, RetrievalScope};
 use aidash_domain::exposure::{
 	CapabilityKind, DirectSkill, ExposureState, ExposureUpdate, Loaded, SkillOriginKind,
 };
-use aidash_domain::projection::ProjectionVersion;
+use aidash_domain::projection::{ProjectionVersion, PromptCache};
 use aidash_domain::provider::ModelContext;
 use aidash_domain::provider::progress::{
 	FLUSH_INTERVAL, InferenceProgress, MAX_PENDING_BYTES, MAX_PROGRESS_ITEM_BYTES,
@@ -123,6 +123,7 @@ struct State {
 	memory_value: Mutex<Value>,
 	semantic_failure: Mutex<Option<(bool, aidash_domain::semantic::Failure)>>,
 	requests: Mutex<Vec<ModelRequest>>,
+	main_probes: Mutex<Vec<(u64, u64, bool)>>,
 	summary_folds: Mutex<Vec<u64>>,
 	workspace_events: Mutex<Vec<ThreadEvent>>,
 	/// The Task Plan activity the store reports for a Conductor Run.
@@ -259,7 +260,9 @@ struct State {
 	human_media_pending: bool,
 	media_resolver: Option<media::Resolver>,
 	scratch: Option<media::Scratch>,
-	prompt_cache: aidash_domain::projection::PromptCache,
+	prompt_cache: Option<PromptCache>,
+	/// The caching decision each provider request was witnessed with.
+	cache_decisions: Mutex<Vec<CacheDecision>>,
 	/// Serve an `anthropic/` model that declares explicit prompt caching.
 	explicit_cache_model: bool,
 	plan_connection: bool,
@@ -1951,6 +1954,13 @@ impl ModelProvider for Backend {
 		request: ModelRequest,
 		progress: &dyn InferenceProgressSink,
 	) -> Result<ModelResponse> {
+		if let Some(probe) = progress.cache_probe() {
+			let decision = probe
+				.prompt_cache
+				.expect("an Agent's request has a decision");
+			assert_eq!(decision.breakpoints, request.cache_breakpoints);
+			self.0.cache_decisions.lock().unwrap().push(decision);
+		}
 		if request.instructions
 			== aidash_application::ports::execution::completion::GOAL_JUDGE_PROMPT
 		{
@@ -2022,6 +2032,13 @@ impl ModelProvider for Backend {
 			});
 		}
 		request.validate().unwrap();
+		if let Some(probe) = progress.cache_probe() {
+			self.0.main_probes.lock().unwrap().push((
+				probe.compactions,
+				probe.authorization_rewrites,
+				probe.strict,
+			));
+		}
 		self.record("provider.infer");
 		if progress.cache_probe().is_some_and(|probe| probe.rebuild) {
 			self.record("provider.compatibility_rebuild");
@@ -2153,6 +2170,7 @@ fn fixture() -> Fixture {
 		memory_value: Mutex::new(json!({"fact":"observed"})),
 		semantic_failure: Mutex::new(None),
 		requests: Mutex::new(vec![]),
+		main_probes: Mutex::new(vec![]),
 		summary_folds: Mutex::new(vec![]),
 		workspace_events: Mutex::new(vec![]),
 		held_work_revision: Mutex::new(None),
@@ -2278,7 +2296,8 @@ fn fixture() -> Fixture {
 		human_media_pending: false,
 		media_resolver: None,
 		scratch: None,
-		prompt_cache: Default::default(),
+		prompt_cache: None,
+		cache_decisions: Mutex::new(vec![]),
 		explicit_cache_model: false,
 		plan_connection: false,
 		goal_replies: Mutex::new(VecDeque::new()),
@@ -9051,22 +9070,20 @@ async fn catch_up_keeps_turn_instructions_in_the_harness_envelope() {
 	);
 }
 
-/// An Agent opted in to explicit prompt caching on an `anthropic/` model that
-/// declares `explicit`.
+/// The Run's effective model is an `anthropic/` route that declares `explicit`.
 fn explicit_cache(fixture: &mut Fixture) {
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
-
-	state.prompt_cache = aidash_domain::projection::PromptCache::Explicit;
 	state.explicit_cache_model = true;
 }
 
 #[rstest]
-#[case::opted_in(aidash_domain::projection::PromptCache::Explicit, true)]
-#[case::not_opted_in(aidash_domain::projection::PromptCache::Off, false)]
+#[case::omitted(None, true)]
+#[case::stored_explicit(Some(PromptCache::Explicit), true)]
+#[case::opted_out(Some(PromptCache::Off), false)]
 #[tokio::test]
-async fn requests_carry_breakpoints_only_for_an_opted_in_agent(
+async fn requests_carry_breakpoints_unless_the_agent_opts_out(
 	mut canonical: Fixture,
-	#[case] prompt_cache: aidash_domain::projection::PromptCache,
+	#[case] prompt_cache: Option<PromptCache>,
 	#[case] expected: bool,
 ) {
 	// Arrange
@@ -9080,6 +9097,20 @@ async fn requests_carry_breakpoints_only_for_an_opted_in_agent(
 	let requests = canonical.backend.0.requests.lock().unwrap();
 	assert_eq!(requests.len(), 1);
 	assert_eq!(requests[0].cache_breakpoints, expected);
+	assert_eq!(
+		*canonical.backend.0.cache_decisions.lock().unwrap(),
+		[CacheDecision {
+			resolution: if expected {
+				CacheResolution::Markers
+			} else {
+				CacheResolution::Off
+			},
+			breakpoints: expected,
+		}]
+	);
+	// The opt-out keeps the Tenant Cache Salt and the Sticky-routing id.
+	assert!(requests[0].cache_scope.is_some());
+	assert_eq!(requests[0].routing_run, Some(canonical.run.id));
 	let body = requests[0].input_body();
 	assert_eq!(
 		body.to_string().matches("cache_control").count(),
@@ -9102,24 +9133,37 @@ async fn requests_carry_breakpoints_only_for_an_opted_in_agent(
 	);
 }
 
+/// A person may choose any model for the Task, so a route without breakpoints
+/// runs plainly and says why, also for an Agent stored with `explicit`.
 #[rstest]
+#[case::keyless(false, CacheResolution::Unsupported)]
+#[case::plan(true, CacheResolution::ProviderAutomatic)]
 #[tokio::test]
-async fn an_explicit_opt_in_never_reaches_an_unsupported_request(mut canonical: Fixture) {
+async fn other_routes_run_without_breakpoints_and_record_why(
+	mut canonical: Fixture,
+	#[case] plan: bool,
+	#[case] resolution: CacheResolution,
+	#[values(None, Some(PromptCache::Explicit))] prompt_cache: Option<PromptCache>,
+) {
 	// Arrange
-	explicit_cache(&mut canonical);
-	Arc::get_mut(&mut canonical.backend.0)
-		.unwrap()
-		.explicit_cache_model = false;
+	let state = Arc::get_mut(&mut canonical.backend.0).unwrap();
+	state.prompt_cache = prompt_cache;
+	state.plan_connection = plan;
 
 	// Act
-	let error = advance_sources(&mut canonical).await.unwrap_err();
+	let _ = advance_sources(&mut canonical).await;
 
 	// Assert
-	assert!(
-		matches!(&error, Error::Domain(aidash_domain::Error::Invalid(message)) if message.starts_with("Agent prompt_cache explicit requires")),
-		"{error:?}"
+	let requests = canonical.backend.0.requests.lock().unwrap();
+	assert_eq!(requests.len(), 1);
+	assert!(!requests[0].cache_breakpoints);
+	assert_eq!(
+		*canonical.backend.0.cache_decisions.lock().unwrap(),
+		[CacheDecision {
+			resolution,
+			breakpoints: false,
+		}]
 	);
-	assert!(canonical.backend.0.requests.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -9127,6 +9171,7 @@ async fn catch_up_steps_carry_no_breakpoints() {
 	// Arrange
 	let mut fixture = canonical(fixture());
 	explicit_cache(&mut fixture);
+	let backend = fixture.backend.clone();
 
 	// Act
 	let (plain, catch_up) = catch_up_requests(fixture).await;
@@ -9134,6 +9179,14 @@ async fn catch_up_steps_carry_no_breakpoints() {
 	// Assert
 	assert!(plain.cache_breakpoints);
 	assert!(!catch_up.cache_breakpoints);
+	let marked = |breakpoints| CacheDecision {
+		resolution: CacheResolution::Markers,
+		breakpoints,
+	};
+	assert_eq!(
+		*backend.0.cache_decisions.lock().unwrap(),
+		[marked(true), marked(false)]
+	);
 	assert!(!catch_up.input_body().to_string().contains("cache_control"));
 	assert_eq!(
 		catch_up.projection_bytes(),
@@ -9879,6 +9932,7 @@ async fn recovered_step_emits_count_and_resets_it_only_when_the_step_ends(mut fi
 			PluginToolsPinned,
 			McpCheckpoint,
 			MemoryNotice,
+			MemoryRecallPinned,
 			Waiting,
 			WaitingForHandoff,
 			WaitingForTeam,

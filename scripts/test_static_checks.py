@@ -4188,9 +4188,8 @@ pub enum ProjectionFamily {
 pub enum ExposurePolicy {
 \tLegacy,
 }
-#[derive(Default)]
+#[derive(Debug, Copy)]
 pub enum PromptCache {
-\t#[default]
 \tOff,
 }
 /// Not a versioned policy.
@@ -4247,7 +4246,8 @@ const first = query === "accepted-inputs-first@1";
             (picker, 'defaultValue=""', 'defaultValue="chat"', 'wire_api defaults to "chat"'),
             (picker, '  <option value="">{t("modelWireApiDefault")}</option>\n', "", "wire_api has no empty option"),
             (fields, '<option value="">', '<option value="" disabled>', "source_query has no empty option"),
-            (rust, "#[derive(Default)]\npub enum PromptCache {\n\t#[default]", "pub enum PromptCache {", "entry (#2133)"),
+            (rust, "#[derive(Debug, Copy)]", "#[derive(Default)]", "PromptCache implements Default"),
+            (ui, '"skill_load",', "", "entry (#2137)"),
         ):
             with self.subTest(message):
                 errors = self.check(path, old, new)
