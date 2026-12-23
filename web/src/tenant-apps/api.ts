@@ -224,7 +224,7 @@ export function createAppDuty(
   placementId: string,
   request: {
     draft: DutyDraftRequest;
-    template_version: string;
+    digest: string;
     agent: { id: string; version: string };
   } & TaskModelFields,
 ): Promise<{ duty_id: string; thread_id: string }> {

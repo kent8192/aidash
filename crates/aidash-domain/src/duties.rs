@@ -397,8 +397,9 @@ pub struct Duty {
 	/// Each invocation opens a separate conducted Thread (ADR 0176).
 	pub thread_id: Uuid,
 	/// The Thread it was registered from: its Agents list and change the
-	/// Duty there too. None for a Duty from before #1008, whose own Thread
-	/// is the one it was registered in.
+	/// Duty there too. Its own Thread for one registered from none, as from an
+	/// app. None for a Duty from before #1008, whose own Thread is the one it
+	/// was registered in and stays with its owner.
 	pub origin_thread_id: Option<Uuid>,
 	/// The person every Run of the Duty acts as.
 	pub requester: String,

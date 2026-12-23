@@ -283,6 +283,17 @@ impl AppDutyTemplate {
 				"whoever creates the Duty chooses its Agent, so the template names none".into(),
 			));
 		}
+		// They change what the Duty may do or whose work it reaches, so the
+		// person sets them, never the app.
+		if definition.approval_mode.is_some()
+			|| definition.scratch_space_id.is_some()
+			|| definition.goal.is_some()
+			|| definition.task_model.is_some()
+		{
+			return Err(Error::Invalid(
+				"a template cannot set approval_mode, scratch_space_id, goal or task_model".into(),
+			));
+		}
 		let mut triggers = Vec::new();
 		for trigger in &self.triggers {
 			let items = match &trigger.for_each {

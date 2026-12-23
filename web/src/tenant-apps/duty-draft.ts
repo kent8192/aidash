@@ -3,6 +3,7 @@
 import {
   clockSummary,
   triggerSummary,
+  type Script,
   type Trigger,
   type Watcher,
 } from "../duties-model.ts";
@@ -25,6 +26,8 @@ export type DraftTrigger = { while_busy?: string } & (
 export type DutyDraft = {
   template_id: string;
   template_version: string;
+  /** Names everything the draft says; the server refuses any other draft. */
+  digest: string;
   name: string;
   description: string;
   node: string;
@@ -34,6 +37,10 @@ export type DutyDraft = {
     procedure?: string;
     trigger?: Trigger | null;
     watcher?: Watcher | null;
+    router?: Script | null;
+    router_tool?: string | null;
+    watcher_tool?: string | null;
+    allowed_script_tools?: string[];
   };
   triggers: DraftTrigger[];
 };
@@ -46,6 +53,31 @@ export function draftRequest(
 ): DutyDraftRequest {
   const { node: itemNode, ...params } = message.params ?? {};
   return { template_id: message.id, node: itemNode || node, params };
+}
+
+/** The code the Duty runs without a model, and the Script tools it may call. */
+export function programs({ definition }: DutyDraft): {
+  code: { role: "router" | "watcher"; script: Script }[];
+  tools: string[];
+} {
+  const { router, watcher } = definition;
+  return {
+    code: [
+      ...(router ? [{ role: "router" as const, script: router }] : []),
+      ...(watcher?.script
+        ? [{ role: "watcher" as const, script: watcher.script }]
+        : []),
+    ],
+    tools: [
+      ...new Set(
+        [
+          definition.router_tool,
+          definition.watcher_tool,
+          ...(definition.allowed_script_tools ?? []),
+        ].filter((tool): tool is string => Boolean(tool)),
+      ),
+    ],
+  };
 }
 
 /** When the Duty runs, one line each. Triggers of one kind that differ only

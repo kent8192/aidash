@@ -72,3 +72,24 @@ fn a_key_belongs_to_its_caller_and_its_target() {
 	assert_ne!(id(&first, "sales"), id(&second, "sales"));
 	assert_ne!(id(&first, "sales"), id(&first, "stock"));
 }
+
+#[rstest]
+fn a_viewers_key_belongs_to_one_app_and_one_placement() {
+	let screen = |app: &str, version: &str, placement| AppCallerScope {
+		app: Some(aidash_domain::registry::EntityRef {
+			id: app.into(),
+			version: version.into(),
+		}),
+		placement: Some(aidash_domain::app_api::PlacementScope::Node {
+			placement_id: Some(Uuid::from_u128(placement)),
+			node: NodeName::parse("default").unwrap(),
+		}),
+		..script(&["agent:*"])
+	};
+	let id = |scope: &AppCallerScope| keyed_id("agent-thread", scope, "alice", &["default", "k"]);
+	let first = id(&screen("acme.board", "1.0.0", 1));
+
+	assert_eq!(first, id(&screen("acme.board", "1.1.0", 1)));
+	assert_ne!(first, id(&screen("acme.queue", "1.0.0", 1)));
+	assert_ne!(first, id(&screen("acme.board", "1.0.0", 2)));
+}

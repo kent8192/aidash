@@ -123,4 +123,5 @@ An app cannot create a Duty. It opens a template with the blanks filled in, `aid
 - `${name}` is the value; a string that is only `${name}` keeps its type. `${tool:<name>}` is this version's bundled tool. In Python `source` only `${name:json}`, a literal, is filled in; shell and TypeScript `source` stay as written.
 - `duty` is a Duty definition without an Agent or Playbook. A Watcher with `cron` runs at those clock times, at least `every_seconds` apart.
 - `triggers` are Duty Triggers as `duty_create` takes them, except `webhook` and `watcher`. `for_each` makes one per id, `${item}`.
+- A template sets no `agent`, `task_model`, `approval_mode`, `scratch_space_id` or `goal`; the person's own choices and defaults apply. The dialog shows the instructions, the scripts' code and every Script tool named.
 - `app_validate` fills in every template with sample values and refuses one that makes no valid Duty.

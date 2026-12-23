@@ -8,7 +8,10 @@ export const tenantAppsCopy = {
     dutyName: "名前",
     dutyWhen: "動くとき",
     dutyManual: "手動で実行したときだけ",
-    dutyInstructions: "Agent への指示を見る",
+    dutyInstructions: "Agent への指示",
+    dutyTools: "使うツール",
+    dutyRouter: "知らせを振り分けるコード",
+    dutyWatcher: "定期的に確認するコード",
     dutyAsYou:
       "この職務はあなたの権限で動きます。いつでも一時停止や削除ができます。",
     dutyChanged:
@@ -143,7 +146,10 @@ export const tenantAppsCopy = {
     dutyName: "Name",
     dutyWhen: "Runs",
     dutyManual: "only when you run it",
-    dutyInstructions: "Show the Agent's instructions",
+    dutyInstructions: "The Agent's instructions",
+    dutyTools: "Uses the tools",
+    dutyRouter: "Code that sorts its events",
+    dutyWatcher: "Code that checks on a schedule",
     dutyAsYou:
       "This Duty runs with your permissions. You can pause or delete it at any time.",
     dutyChanged:

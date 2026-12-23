@@ -93,8 +93,20 @@ fn keyed_id(kind: &str, scope: &AppCallerScope, subject: &str, parts: &[&str]) -
 		(None, Some(run)) => format!("run:{run}"),
 		(None, None) => format!("subject:{subject}"),
 	};
+	// A person uses many apps, and each may pick the same key. One Placement
+	// keeps its keys when its app is updated.
+	let app = scope.app.as_ref().map_or("", |app| app.id.as_str());
+	let placement = scope
+		.placement
+		.as_ref()
+		.and_then(|placement| placement.placement_id())
+		.map(|id| id.to_string())
+		.unwrap_or_default();
 	let mut name = vec![];
-	for part in ["aidash-app-api", kind, &caller].iter().chain(parts) {
+	for part in ["aidash-app-api", kind, &caller, app, &placement]
+		.iter()
+		.chain(parts)
+	{
 		name.extend((part.len() as u64).to_be_bytes());
 		name.extend(part.as_bytes());
 	}
