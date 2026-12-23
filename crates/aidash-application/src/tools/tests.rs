@@ -936,6 +936,26 @@ fn conducted_goal_can_omit_playbooks_but_cannot_name_an_empty_one() {
 	}
 }
 
+#[rstest::rstest]
+#[case::omitted("writer", Some("latest"))]
+#[case::latest("writer@latest", Some("latest"))]
+#[case::exact("writer@2.0.0-rc.1", Some("2.0.0-rc.1"))]
+#[case::empty_version("writer@", None)]
+#[case::no_id("@1.0.0", None)]
+fn subnode_tools_read_an_agent_reference(#[case] text: &str, #[case] version: Option<&str>) {
+	let reference = super::agent_reference(text);
+	match version {
+		Some(version) => {
+			let reference = reference.unwrap();
+			assert_eq!(
+				(reference.id.as_str(), reference.version.as_str()),
+				("writer", version)
+			);
+		}
+		None => assert!(matches!(reference, Err(Error::ToolRefused(_)))),
+	}
+}
+
 #[test]
 fn playbook_read_and_goal_propose_accept_implicit_latest_and_exact_versions() {
 	let tools = builtins();

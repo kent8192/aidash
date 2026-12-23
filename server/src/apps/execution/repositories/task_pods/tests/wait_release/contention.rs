@@ -182,6 +182,7 @@ impl Queue {
 			card_thread_id: Some(rig.thread_id),
 			creator_authority: allowance.clone(),
 			members: Default::default(),
+			requested: None,
 		}
 		.insert(
 			&creator,

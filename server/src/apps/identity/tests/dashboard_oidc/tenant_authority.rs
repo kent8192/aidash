@@ -3789,7 +3789,7 @@ async fn tenant_configurator_thread_pins_role_prompt_when_enabled(
 	}))
 	.unwrap();
 	let model = json!({"id":entry.id,"version":entry.version});
-	f.registry.register(&tenant, entry).await.unwrap();
+	f.registry.register(&tenant, entry.clone()).await.unwrap();
 	let (status, approval) = t
 		.alice(
 			"POST",
@@ -3811,6 +3811,55 @@ async fn tenant_configurator_thread_pins_role_prompt_when_enabled(
 		)
 		.await;
 	assert_eq!(status, 200, "{opened}");
+	let (status, second) =
+		t.d.as_person(
+			&t.alice,
+			"POST",
+			&path,
+			Some(&t.alice_context),
+			json!({"request": "List the enabled providers", "task_model": {"model": model}}),
+		)
+		.await;
+	assert_eq!(status, 200, "{second}");
+	assert_ne!(opened["id"], second["id"]);
+	assert_ne!(opened["task"]["id"], second["task"]["id"]);
+	let (status, created) =
+		t.d.as_person(
+			&t.bob,
+			"POST",
+			"/api/tenants",
+			None,
+			json!({"label":"Other team"}),
+		)
+		.await;
+	assert_eq!(status, 201, "{created}");
+	let other = created["name"].as_str().unwrap();
+	let context = t.d.context(&t.bob, other).await;
+	let node = t.d.nodes_of(&t.bob, &context, other).await[0]["name"].clone();
+	let other_tenant = aidash_domain::tenancy::TenantName::new(other).unwrap();
+	f.registry.register(&other_tenant, entry).await.unwrap();
+	let (status, approval) =
+		t.d.as_person(
+			&t.bob,
+			"POST",
+			&format!("/api/authorization/{other}/catalog"),
+			Some(&context),
+			json!({"node":node,"entry":model,"scope":"deployment","enabled":true,"expected_revision":0}),
+		)
+		.await;
+	assert_eq!(status, 200, "{approval}");
+	let (status, independent) =
+		t.d.as_person(
+			&t.bob,
+			"POST",
+			&format!("/api/tenants/{other}/configurator/threads"),
+			Some(&context),
+			json!({"request":"Check tenant settings","task_model":{"model":model}}),
+		)
+		.await;
+	assert_eq!(status, 200, "{independent}");
+	assert_ne!(opened["id"], independent["id"]);
+	assert_ne!(opened["task"]["id"], independent["task"]["id"]);
 	// `ThreadOpened` flattens the Thread, so its id is at the top level.
 	let thread_id: Uuid = serde_json::from_value(opened["id"].clone()).unwrap();
 	let scope = aidash_application::tenancy::TenancyScope::tenant(&t.tenant).unwrap();

@@ -110,6 +110,21 @@ impl Subnode {
 		self.state == State::Active && self.members.iter().any(|member| member.is_agent(target))
 	}
 
+	/// The exact member `agent` names. An Agent belongs at one version, so a
+	/// reference without a version names that member, not the newest version.
+	pub fn member_reference(&self, agent: &EntityRef) -> EntityRef {
+		self.members
+			.iter()
+			.find(|member| agent.is_latest() && member.agent_id == agent.id)
+			.map_or_else(
+				|| agent.clone(),
+				|member| EntityRef {
+					id: member.agent_id.clone(),
+					version: member.agent_version.clone(),
+				},
+			)
+	}
+
 	pub fn check_removal(&self, agent: &EntityRef, has_active_run: bool) -> Result<(), Refusal> {
 		if !self.members.iter().any(|member| member.is_agent(agent)) {
 			return Err(Refusal::NotMember);
@@ -460,6 +475,17 @@ mod tests {
 		assert_eq!(
 			subnode.check_removal(&outsider, false),
 			Err(Refusal::NotMember)
+		);
+		// A reference without a version names the member at its own version.
+		let latest = |id: &str| EntityRef {
+			id: id.into(),
+			version: crate::registry::LATEST.into(),
+		};
+		assert_eq!(subnode.member_reference(&latest("worker")), worker);
+		assert_eq!(subnode.member_reference(&outsider), outsider);
+		assert_eq!(
+			subnode.member_reference(&latest("absent")),
+			latest("absent")
 		);
 		subnode.state = State::Dissolved;
 		assert!(!subnode.allows_delegation(&worker));

@@ -298,17 +298,22 @@ impl RegistryManagement {
 							let Some(reference) = seat.r#ref.as_deref() else {
 								continue;
 							};
-							let (id, version) = reference
-								.split_once('@')
-								.map_or((reference, None), |(id, version)| (id, Some(version)));
+							let (id, version) =
+								aidash_domain::marketplace::definitions::reference_parts(reference);
 							let builtin = seat.kind == SeatKind::Agent
 								&& agents::IDS.contains(&id)
 								&& version.is_none_or(|version| version == agents::VERSION);
 							if !builtin
 								&& !approved.iter().any(|entry| {
 									entry.kind == kind
-										&& entry.id == id && version
-										.is_none_or(|version| entry.version == version)
+										&& entry.id == id && match version {
+										Some(version) => entry.version == version,
+										// `latest` never selects a pre-release (ADR 0199).
+										None => !aidash_domain::registry::newest_stable([entry
+											.version
+											.as_str()])
+										.is_empty(),
+									}
 								}) {
 								missing.push(Violation::new(
 									Rule::NamedEntities,

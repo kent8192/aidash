@@ -160,7 +160,7 @@ impl Explain for CallRefusal {
 			),
 			Self::AgentReferenceInvalid => plain(
 				agent_code!("agent_reference_invalid"),
-				statement!("agent does not have the form id@version."),
+				statement!("agent does not have the form id, id@latest or id@version."),
 				FailsAgain,
 			),
 			Self::MembersNotArray => plain(
@@ -170,7 +170,7 @@ impl Explain for CallRefusal {
 			),
 			Self::MemberReferenceInvalid => plain(
 				agent_code!("member_reference_invalid"),
-				statement!("A member does not have the form id@version."),
+				statement!("A member does not have the form id, id@latest or id@version."),
 				FailsAgain,
 			),
 			Self::NodeAddressInvalid => plain(
@@ -666,7 +666,7 @@ mod tests {
 	#[case::agent_reference_invalid(
 		CallRefusal::AgentReferenceInvalid,
 		"agent_reference_invalid",
-		"agent does not have the form id@version."
+		"agent does not have the form id, id@latest or id@version."
 	)]
 	#[case::members_not_array(
 		CallRefusal::MembersNotArray,
@@ -676,7 +676,7 @@ mod tests {
 	#[case::member_reference_invalid(
 		CallRefusal::MemberReferenceInvalid,
 		"member_reference_invalid",
-		"A member does not have the form id@version."
+		"A member does not have the form id, id@latest or id@version."
 	)]
 	#[case::node_address_invalid(
 		CallRefusal::NodeAddressInvalid,
