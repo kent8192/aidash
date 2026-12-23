@@ -315,13 +315,13 @@ impl FileScopePort for Scope {
 	fn stored(&mut self, query: &StoredQuery) -> Result<Option<StoredAnswer>> {
 		Ok(self
 			.drawn
-			.as_ref()
+			.take()
 			.filter(|(key, _)| *key == query.key())
-			.map(|(_, answer)| answer.clone()))
+			.map(|(_, answer)| answer))
 	}
 	async fn reference_document_text(&mut self, file: &FileEntry) -> Result<Vec<u8>> {
 		self.opens += 1;
-		Ok(self.contents[&file.path].clone())
+		Ok(self.contents.get(&file.path).unwrap_or(&self.bytes).clone())
 	}
 	async fn unusable_references(&mut self, ids: &[Uuid]) -> Result<BTreeSet<Uuid>> {
 		self.reference_queries += 1;
