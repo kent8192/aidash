@@ -659,7 +659,7 @@ impl Executor<'_> {
 		}
 		step.home.claim(&task, step.entry).await?;
 		step.home.transition(TaskStatus::Running).await?;
-		self.advance(outside, run, step, None).await
+		self.advance_seat(outside, run, step, None).await
 	}
 
 	async fn survey(&self, run: &Run, last: Option<&SeatTurn>) -> Result<Survey> {
@@ -677,7 +677,7 @@ impl Executor<'_> {
 	}
 
 	/// Start the next turn, or deliver the Task's answer and end or wait.
-	async fn advance(
+	async fn advance_seat(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
 		run: &mut Run,
@@ -842,7 +842,9 @@ impl Executor<'_> {
 	) -> Result<()> {
 		let survey = self.survey(run, Some(turn)).await?;
 		if matches!(&turn.origin, SeatOrigin::Ask(id) if !survey.is_open(id)) {
-			return self.advance(outside, run, step, Some(turn.clone())).await;
+			return self
+				.advance_seat(outside, run, step, Some(turn.clone()))
+				.await;
 		}
 		self.start_turn(run, step, Some(turn), turn.origin.clone(), &survey, true)
 			.await
@@ -991,7 +993,7 @@ impl Executor<'_> {
 			}
 			_ => {}
 		}
-		self.advance(outside, run, step, Some(turn)).await
+		self.advance_seat(outside, run, step, Some(turn)).await
 	}
 
 	async fn send_answer(

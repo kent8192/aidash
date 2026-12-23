@@ -2057,9 +2057,8 @@ mod requests {
 							else {
 								return false;
 							};
-							matches!(ledger_holder(w, req), Some((held, _)) if held == task)
-								&& request.participant_wait_commit(&reader(&req.seat(), task, run))
-									== WaitCommit::NotRecipient
+							request.participant_wait_commit(&reader(&req.seat(), task, run))
+								== WaitCommit::NotRecipient
 						})
 					},
 				),

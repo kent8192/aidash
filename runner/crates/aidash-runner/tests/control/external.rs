@@ -236,7 +236,7 @@ fn snapshots(strategy: &str, harnesses: &[&str]) -> Value {
 /// A new job on the same profile and harness. Returns its body and ID.
 fn job(request: Value, mode: &str) -> (Value, String) {
 	let id = Uuid::new_v4().to_string();
-	let mut body = request(JOBS)["body"].clone();
+	let mut body = super::request(JOBS)["body"].clone();
 	body["operation_id"] = json!(id);
 	body["job"]["request"] = request;
 	body["profile_mode"] = json!(mode);
