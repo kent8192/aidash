@@ -357,9 +357,32 @@ async fn v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing(
 		.unwrap()
 		.to_owned();
 
+	// Only a judgment of the Goal the Task has now is served.
+	let verdict = |goal: &str, verdict: &str| {
+		json!({
+			"run_id": run_alpha,
+			"response_epoch": 0,
+			"goal": goal,
+			"judgment": { "verdict": verdict, "reason": "checked" },
+			"model": null,
+			"cost_nanocredits": null,
+			"judged_at": Utc::now(),
+		})
+	};
+	sqlx::query("UPDATE tasks SET goal = 'Now', goal_verdicts = $1 WHERE thread_id = $2")
+		.bind(json!([
+			verdict("Now", "not_yet"),
+			verdict("Now", "impossible"),
+			verdict("Before", "met"),
+		]))
+		.bind(thread_alpha)
+		.execute(env.driver())
+		.await
+		.unwrap();
+
 	// Browser session queries all 8 typed kinds + RecordVersion.evidenceDriveVersions.
 	let query_all = r#"query($recId: ID!, $node: String!) {
-		tasks { items { id node kanbanColumn } total }
+		tasks { items { id node threadId kanbanColumn goalJudgment } total }
 		runs { items { id node costNanocredits outputsHidden } total }
 		drive { files { id node path contentUrl } versions { id version node } total }
 		people { members { subject displayName isTenantAdministrator nodeRoles } agents { node id version } }
@@ -377,6 +400,18 @@ async fn v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing(
 		.await;
 	assert!(alice_all["errors"].is_null(), "{alice_all}");
 	assert_eq!(alice_all["data"]["tasks"]["total"], 2);
+	for task in alice_all["data"]["tasks"]["items"].as_array().unwrap() {
+		let judged = task["threadId"] == thread_alpha.to_string();
+		assert_eq!(
+			task["goalJudgment"],
+			if judged {
+				json!("impossible")
+			} else {
+				Value::Null
+			},
+			"{task}"
+		);
+	}
 	assert_eq!(alice_all["data"]["runs"]["total"], 2);
 	assert_eq!(alice_all["data"]["drive"]["total"], 2);
 	assert_eq!(alice_all["data"]["duties"]["total"], 1);

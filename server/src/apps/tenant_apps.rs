@@ -12,6 +12,7 @@
 //! - Resolve GraphQL `placementSettings` via `repository::load_live_placement_settings`.
 //! - Wire `tools::execute` for `app_find`, `app_request`, and `app_place`.
 
+pub(crate) mod builtin_placements;
 pub mod builtins;
 pub mod duty_drafts;
 pub mod events_sse;

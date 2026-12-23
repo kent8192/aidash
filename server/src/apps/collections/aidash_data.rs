@@ -42,6 +42,7 @@ use aidash_domain::{
 		extract_path, matches_filter,
 	},
 	duties::{Halt, Trigger as DutyTrigger},
+	goal::{Verdict, VerdictRecord},
 	identity::{
 		tenancy::TENANT_UPDATE,
 		tenant_administration::{
@@ -187,6 +188,8 @@ pub struct AidashTaskItem {
 	pub assigned_agent: Option<String>,
 	pub created_by: String,
 	pub started_by_duty: Option<Uuid>,
+	/// The latest judgment of the Goal it has now; None while nothing judged it.
+	pub goal_judgment: Option<Verdict>,
 	pub deadline: Option<String>,
 	pub created_at: String,
 	pub updated_at: String,
@@ -855,6 +858,28 @@ pub async fn list_tasks(
 					.fetch_all(&mut **access.tx)
 					.await?;
 
+				let mut verdicts: BTreeMap<Uuid, Vec<VerdictRecord>> = BTreeMap::new();
+				for row in native::query(
+					&Query::select()
+						.columns(["id", "goal_verdicts"].map(Alias::new))
+						.from(Alias::new("tasks"))
+						.and_where(Expr::col("tenant").eq(tenant.clone()))
+						.and_where(
+							Expr::col("thread_id")
+								.is_in(thread_ids.iter().copied().map(Expr::value)),
+						)
+						.and_where(Expr::col("goal_verdicts").is_not_null())
+						.to_string(PostgresQueryBuilder),
+				)
+				.fetch_all(&mut **access.tx)
+				.await?
+				{
+					verdicts.insert(
+						row.try_get("id")?,
+						serde_json::from_value(row.try_get("goal_verdicts")?)?,
+					);
+				}
+
 				// Identify the latest root task per Card Thread so only that row gets `kanbanColumn`.
 				let mut latest_root_by_thread: BTreeMap<Uuid, Uuid> = BTreeMap::new();
 				for task in &tasks {
@@ -883,6 +908,14 @@ pub async fn list_tasks(
 						None
 					};
 					let updated_at = task.created_at;
+					// A verdict on an earlier Goal says nothing about this one.
+					let goal_judgment = verdicts.get(&task.id).and_then(|records| {
+						records
+							.iter()
+							.rev()
+							.find(|record| task.goal.as_deref() == Some(record.goal.as_str()))
+							.map(|record| record.judgment.verdict)
+					});
 					items.push(AidashTaskItem {
 						id: task.id,
 						thread_id: task.thread_id,
@@ -896,6 +929,7 @@ pub async fn list_tasks(
 						assigned_agent: task.owner,
 						created_by: task.created_by,
 						started_by_duty: task.started_by_duty,
+						goal_judgment,
 						deadline: None,
 						created_at: task.created_at.to_rfc3339(),
 						updated_at: updated_at.to_rfc3339(),

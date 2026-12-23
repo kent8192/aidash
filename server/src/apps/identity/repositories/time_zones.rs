@@ -21,7 +21,9 @@ pub(crate) async fn person(
 		.await
 		.map_err(reinhardt::core::exception::Error::from)?
 		.pop()
-		.ok_or(Error::Forbidden)?
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))?
 		.time_zone)
 }
 
@@ -70,7 +72,9 @@ pub(crate) async fn set_person(
 	if update_person(tx, identity, zone, false).await? {
 		Ok(ZoneWrite::Replaced)
 	} else {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 }
 

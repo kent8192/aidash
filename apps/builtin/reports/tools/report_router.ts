@@ -317,8 +317,8 @@ export interface TaskItem {
   status: string;
   /** The Kanban column of the Task's Card; empty when the Task has no Card. */
   column: string;
-  /** Undefined when the server does not report Goal judgments. */
-  goalJudgment?: GoalJudgment | null;
+  /** The latest judgment of its Goal; null while nothing judged it. */
+  goalJudgment: GoalJudgment | null;
   /** When a completed Task's last Run ended; null when that is not known. */
   completedAt: string | null;
 }
@@ -582,7 +582,6 @@ export interface FullReport {
   stoppedWork: StoppedWorkItem[];
   dutyFinishedTasks: DutyFinishedRow[];
   goalJudgments: GoalJudgmentRow[];
-  goalJudgmentsReported: boolean;
   spend: {
     periodStart: string;
     periodTotal: number;
@@ -2297,7 +2296,6 @@ export function buildReport(input: ReportInputs): FullReport {
           ]
         : [],
     ),
-    goalJudgmentsReported: tasks.some((t) => t.goalJudgment !== undefined),
     spend: {
       periodStart: monthStart(now, viewer.timeZone).toISOString(),
       periodTotal: round2(spendNow.total),
@@ -2515,8 +2513,6 @@ const en = {
   finishedTotal: (n: string) => `${n} finished`,
   // Goals
   goalsEmpty: "No Goal judgments recorded in view.",
-  goalsUnavailable:
-    "Aidash does not report Goal judgments to apps yet, so none are shown.",
   goalMet: "met",
   goalNotYet: "not yet met",
   goalImpossible: "impossible",
@@ -3058,8 +3054,6 @@ const ja: Messages = {
   colChange: "前回から",
   finishedTotal: (n) => `完了 ${n} 件`,
   goalsEmpty: "表示できるゴール判定はありません。",
-  goalsUnavailable:
-    "Aidash がまだアプリにゴール判定を渡していないため、表示できません。",
   goalMet: "達成",
   goalNotYet: "未達成",
   goalImpossible: "達成不可能",
@@ -3447,8 +3441,6 @@ export const FOLLOW_RECORD_KIND = "aidash.reports.follow";
 export const FOLLOW_TOPIC_PREFIX = "reports.follow.";
 export const MIN_BATCH_MINUTES = 1;
 export const MAX_BATCH_MINUTES = 10_080;
-/** A Watcher, not a time Trigger: a clock tick would start an Agent Task. */
-export const DAILY_CHECK_SECONDS = 86_400;
 
 export interface FollowData {
   recordKind: typeof FOLLOW_RECORD_KIND;
@@ -3900,14 +3892,24 @@ function statusForErrorCode(code: string): number {
       return 401;
     case "FORBIDDEN":
       return 403;
+    case "REFUSED":
+    case "BUDGET_EXHAUSTED":
+      return 402;
     case "NOT_FOUND":
       return 404;
-    case "VERSION_CONFLICT":
     case "CONFLICT":
+    case "VERSION_CONFLICT":
       return 409;
     case "INVALID":
-    case "LIMIT_EXCEEDED":
+    case "UNPROCESSABLE":
+    case "RULE_VIOLATION":
+    case "DUPLICATE_KEY":
+    case "BROKEN_REFERENCE":
+    case "QUOTA_EXCEEDED":
       return 422;
+    case "UNAVAILABLE":
+      return 503;
+    case "INTERNAL":
     default:
       return 502;
   }
@@ -4027,7 +4029,7 @@ const KIND_FIELDS = {
   decisions:
     "id kind node cardThreadId cardNumber waitingSince waitingSeconds link",
   tasks:
-    "id threadId node threadTitle cardNumber parentId title status kanbanColumn startedByDuty",
+    "id threadId node threadTitle cardNumber parentId title status kanbanColumn startedByDuty goalJudgment",
   duties:
     "id node name enabled halt requester triggers { id kind topic everySeconds }",
   runs: "id taskId endedAt costNanocredits unpricedCalls",
@@ -4492,11 +4494,7 @@ interface RawTask {
   status: string;
   kanbanColumn: string | null;
   startedByDuty: string | null;
-  /**
-   * The seam for the Goal judgment reader (#2075): add `goalJudgment` to
-   * `KIND_FIELDS.tasks` once the App API serves it, and the section fills.
-   */
-  goalJudgment?: string | null;
+  goalJudgment: string | null;
 }
 
 export interface RawDuty {
@@ -4547,15 +4545,11 @@ export function followIdOf(duty: Pick<RawDuty, "triggers">): string | null {
   return topic?.slice(FOLLOW_TOPIC_PREFIX.length) || null;
 }
 
-function toGoalJudgment(
-  raw: string | null | undefined,
-): GoalJudgment | null | undefined {
-  if (raw === undefined) return undefined;
-  const value = raw?.toLowerCase();
-  return value === "met" || value === "not_yet_met" || value === "impossible"
-    ? value
-    : null;
-}
+const GOAL_JUDGMENTS: Record<string, GoalJudgment> = {
+  met: "met",
+  not_yet: "not_yet_met",
+  impossible: "impossible",
+};
 
 function credits(nanocredits: number | null): number | null {
   return nanocredits === null ? null : nanocredits / NANOCREDITS_PER_CREDIT;
@@ -4745,9 +4739,8 @@ export async function loadReport(
       lastRunEnd.set(run.taskId, run.endedAt);
     }
   }
-  const taskItems = tasks.map((t): TaskItem => {
-    const goalJudgment = toGoalJudgment(t.goalJudgment);
-    return {
+  const taskItems = tasks.map(
+    (t): TaskItem => ({
       id: t.id,
       title: t.title,
       node: t.node,
@@ -4760,9 +4753,9 @@ export async function loadReport(
       status: t.status,
       column: t.kanbanColumn ?? "",
       completedAt: lastRunEnd.get(t.id) ?? null,
-      ...(goalJudgment === undefined ? {} : { goalJudgment }),
-    };
-  });
+      goalJudgment: GOAL_JUDGMENTS[t.goalJudgment ?? ""] ?? null,
+    }),
+  );
   const dutyItems = duties.map(
     (d): DutyItem => ({
       id: d.id,

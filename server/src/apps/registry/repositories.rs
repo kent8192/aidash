@@ -405,7 +405,7 @@ pub(crate) async fn seed_with_carry(
 	tenant: &str,
 	deployment: &aidash_domain::nodes::DeploymentId,
 ) -> Result<()> {
-	Ok(aidash_application::registry::system::seed(
+	aidash_application::registry::system::seed(
 		&mut CarryingSeed {
 			tx,
 			snapshot,
@@ -416,7 +416,8 @@ pub(crate) async fn seed_with_carry(
 		deployment.as_str(),
 		&crate::bootstrap::builtin_app_tools(deployment.as_str())?,
 	)
-	.await?)
+	.await?;
+	crate::apps::tenant_apps::builtin_placements::ensure(&mut **tx, tenant).await
 }
 
 #[async_trait]

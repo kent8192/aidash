@@ -167,6 +167,7 @@ export interface FakeTask {
   status: string;
   kanbanColumn: string | null;
   startedByDuty: string | null;
+  goalJudgment: string | null;
 }
 
 export interface FakeRun {

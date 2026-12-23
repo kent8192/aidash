@@ -2752,6 +2752,9 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/identity/views/tenant_secrets.rs", "list"): 1,
     ("server/src/apps/identity/views/tenant_secrets.rs", "put_record"): 1,
     ("server/src/apps/identity/views/tenants.rs", "relabel"): 1,
+    ("server/src/apps/identity/views/time_zones.rs", "mine"): 1,
+    ("server/src/apps/identity/views/time_zones.rs", "set_mine"): 1,
+    ("server/src/apps/identity/views/time_zones.rs", "set_tenant_default"): 1,
     ("server/src/apps/registry/services/management.rs", "registry_get"): 1,
     ("server/src/apps/registry/services/management.rs", "registry_list"): 1,
     ("server/src/apps/workspaces/services/management.rs", "task_abandon"): 1,
@@ -3984,6 +3987,11 @@ DA_MUTATING_ROUTE_CHECKS = {
         "server/src/apps/identity/services/tenant_administration.rs",
         "impl TenantAdministrations::administrator",
     ),
+    ("server/src/apps/identity/urls.rs", "super::views::time_zones::set_tenant_default"): (
+        "rejects-da",
+        "server/src/apps/identity/services/time_zones.rs",
+        "impl TimeZoneSettings::set_tenant_default",
+    ),
     ("server/src/apps/identity/urls.rs", "super::views::tenants::relabel"): (
         "rejects-da",
         "server/src/apps/identity/services/tenants.rs",
@@ -4857,6 +4865,8 @@ LOCK_ORDER_ALLOWLIST = {
     "server/src/database/authority_change.rs is_clear pg_try_advisory_xact_lock_shared": 1,
     "server/src/database/visibility.rs share_in pg_try_advisory_xact_lock_shared": 1,
     # Test-only ad-hoc DDL tables / ledger marker locks inside database tests.
+    "server/src/apps/identity/tests/dashboard_oidc/tenancy/time_zones.rs concurrent_first_zones_seed_one_tenant FORSHARE": 1,
+    "server/src/apps/collections/aidash_data_tests.rs v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing UPDATEtasks": 1,
     "server/src/database/contention/tests.rs reads_the_relation_of_a_refusal FORUPDATE": 1,
     "server/src/database/contention/tests.rs reads_the_relation_of_a_refusal FORSHARE": 1,
     "server/src/database/contention/tests.rs row_lock FORUPDATE": 1,

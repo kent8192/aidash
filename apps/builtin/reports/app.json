@@ -67,7 +67,29 @@
             }
           }
         }
-      }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["action"],
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": ["act", "drop"]
+          }
+        }
+      },
+      "examples": [
+        {
+          "name": "An event of no trigger is refused",
+          "input": {
+            "event": null,
+            "trigger": {},
+            "open_tasks": []
+          },
+          "expected_error": "names no trigger"
+        }
+      ]
     },
     {
       "name": "report-clock",
@@ -79,7 +101,24 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {}
-      }
+      },
+      "output_schema": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        }
+      },
+      "examples": [
+        {
+          "name": "One check is due",
+          "input": {},
+          "expected_output": [
+            {
+              "kind": "daily_pace_check"
+            }
+          ]
+        }
+      ]
     },
     {
       "name": "measure-throughput",
@@ -112,7 +151,28 @@
             "enum": ["kgi", "kpi"]
           }
         }
-      }
+      },
+      "output_schema": {
+        "type": "object",
+        "required": ["status"],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": ["ok", "failed", "skipped"]
+          }
+        }
+      },
+      "examples": [
+        {
+          "name": "Only a KGI or a KPI is measured",
+          "input": {
+            "node": "able-oak-abcd1234",
+            "indicator_id": "00000000-0000-4000-8000-000000000001",
+            "indicator_kind": "budget"
+          },
+          "expected_error": "indicator_kind must be kgi or kpi."
+        }
+      ]
     }
   ],
   "duty_templates": [
@@ -124,8 +184,7 @@
     {
       "id": "reports.follow",
       "version": "1.0.0",
-      "path": "duty_templates/follow.json",
-      "router_script": "tools/report_router.ts"
+      "path": "duty_templates/follow.json"
     }
   ],
   "cdn_dependencies": [

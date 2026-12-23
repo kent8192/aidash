@@ -23,8 +23,6 @@ export const FOLLOW_RECORD_KIND = "aidash.reports.follow";
 export const FOLLOW_TOPIC_PREFIX = "reports.follow.";
 export const MIN_BATCH_MINUTES = 1;
 export const MAX_BATCH_MINUTES = 10_080;
-/** A Watcher, not a time Trigger: a clock tick would start an Agent Task. */
-export const DAILY_CHECK_SECONDS = 86_400;
 
 export interface FollowData {
   recordKind: typeof FOLLOW_RECORD_KIND;

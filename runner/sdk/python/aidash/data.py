@@ -10,7 +10,7 @@ from .client import AidashError, AppClient, get_client
 
 _DEFAULT_TASKS_SELECTION = (
     "items { id threadId node threadTitle cardNumber parentId title status "
-    "kanbanColumn assignedAgent createdBy startedByDuty deadline createdAt updatedAt } "
+    "kanbanColumn assignedAgent createdBy startedByDuty goalJudgment deadline createdAt updatedAt } "
     "total limit offset"
 )
 _DEFAULT_RUNS_SELECTION = (

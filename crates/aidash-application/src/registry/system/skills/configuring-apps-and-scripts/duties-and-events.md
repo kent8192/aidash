@@ -24,6 +24,34 @@ Every event is recorded in the unified intake before delivery (ADR 0214). Attach
   - `"latest_per_key"` — A newer event with the same `key` supersedes an unstarted waiting event (the superseded record stays visible).
 - **`allow_own_events`:** Off by default so a Duty does not wake from its own Tasks. Chains of causes across Duties (including Delayed Events) stop at depth 8; the ninth event is skipped with reason `"chain too deep"`.
 
+## Declaring a KPI for a Duty you create
+
+The built-in Reports app shows how each Duty serves the team's KGIs. After `duty_create`, declare what the Duty is measured by:
+
+1. Read the KGIs your requester may see with `record_query` on the `kgi` Collection of the Duty's Node and of the Tenant's default Node (`status` is `active`). If no KGI fits, or the Duty's Node has no `kpi` Collection, declare nothing: a Duty without a KGI is allowed, and Reports lists it.
+2. Write one Record per KPI, at most 3 for a Duty, to the `kpi` Collection of the Duty's Node with `record_write`:
+
+```json
+{
+  "name": "Invoices filed on time",
+  "unit": "invoices",
+  "direction": "higher_is_better",
+  "target": 40,
+  "period": "month",
+  "aggregation": "sum",
+  "timeZone": "Asia/Tokyo",
+  "measurementMethod": "aidash_records",
+  "scriptToolVersion": "aidash.reports.measure-throughput@1.0.0",
+  "kgiId": "<id of the KGI Record>",
+  "dutyId": "<id of the Duty>",
+  "status": "active"
+}
+```
+
+- `direction` is `higher_is_better` or `lower_is_better`; `period` is `week`, `month`, `quarter`, or `cumulative`; `aggregation` is `sum`, `count`, `latest`, or `average`.
+- `aidash_records` with the tool above counts the Duty's completed Tasks. Use `self_reported`, without `scriptToolVersion`, only when nothing else can measure it: a number a model wrote is shown as self-reported and never counts for a KGI.
+- Reports shows the KPI at once as uncertified and proposed by an Agent. Tell your requester that a person can certify it there. Never write a KGI or a Certification: from an Agent they count for nothing.
+
 ## Sending, scheduling, and cancelling events
 
 - You yourself: call `event_emit` (requires `node.use`; pass optional `key`, and optional RFC 3339 `deliver_at` + `key` for a Delayed Event) and `event_cancel`. Both act on a topic of the Node you name.

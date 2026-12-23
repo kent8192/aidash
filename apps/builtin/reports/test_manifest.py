@@ -45,10 +45,19 @@ APP_MANIFEST_REQUIRED = frozenset(
     {"schema_version", "id", "version", "name", "source", "entry", "settings_schema"}
 )
 BUNDLED_TOOL_FIELDS = frozenset(
-    {"name", "description", "runtime", "entry", "declared_effects", "input_schema"}
+    {
+        "name",
+        "description",
+        "runtime",
+        "entry",
+        "declared_effects",
+        "input_schema",
+        "output_schema",
+        "examples",
+    }
 )
-BUNDLED_TOOL_REQUIRED = frozenset({"name", "runtime", "entry"})
-DUTY_TEMPLATE_REF_FIELDS = frozenset({"id", "version", "path", "router_script"})
+BUNDLED_TOOL_REQUIRED = frozenset({"name", "runtime", "entry", "output_schema", "examples"})
+DUTY_TEMPLATE_REF_FIELDS = frozenset({"id", "version", "path"})
 DUTY_TEMPLATE_REF_REQUIRED = frozenset({"id", "version", "path"})
 CDN_DEP_FIELDS = frozenset({"name", "version", "url", "integrity", "crossorigin"})
 CDN_DEP_REQUIRED = frozenset({"name", "version", "url", "integrity"})
@@ -238,12 +247,6 @@ def validate_app_manifest(manifest: dict, app_dir: pathlib.Path) -> list[str]:
             errors.append(f"{prefix}: invalid path {tpath!r}")
         elif not (app_dir / tpath).is_file():
             errors.append(f"{prefix}: path file missing: {tpath}")
-        router_script = tmpl.get("router_script")
-        if router_script is not None:
-            if not isinstance(router_script, str) or not is_safe_relative_path(router_script):
-                errors.append(f"{prefix}: invalid router_script {router_script!r}")
-            elif not (app_dir / router_script).is_file():
-                errors.append(f"{prefix}: router_script file missing: {router_script}")
 
     settings_schema = manifest.get("settings_schema")
     if not isinstance(settings_schema, dict) or settings_schema.get("type") != "object":
@@ -406,40 +409,33 @@ class ReportsManifestTest(unittest.TestCase):
 
         self.assertEqual(refs["reports.measurement"]["version"], "1.0.0")
         self.assertEqual(refs["reports.follow"]["version"], "1.0.0")
-        self.assertEqual(refs["reports.follow"]["router_script"], "tools/report_router.ts")
 
         meas_path = APP_DIR / refs["reports.measurement"]["path"]
         follow_path = APP_DIR / refs["reports.follow"]["path"]
         self.assertTrue(meas_path.is_file())
         self.assertTrue(follow_path.is_file())
 
+        # Whether they make a Duty is `the_reports_templates_make_their_duties` in
+        # aidash-domain; here is what the Issue decided about them.
         meas = json.loads(meas_path.read_text(encoding="utf-8"))
-        self.assertEqual(meas["id"], "reports.measurement")
-        self.assertEqual(meas["default_script_tool"], "aidash.reports.measure-throughput@1.0.0")
-        self.assertIn(meas["script_tool_param"], meas["parameters"]["required"])
+        self.assertEqual(
+            meas["duty"]["watcher"]["cron"],
+            {"expression": "0 3 * * *", "time_zone": "${time_zone}"},
+        )
+        self.assertEqual(meas["duty"]["watcher"]["every_seconds"], 15 * 60)
         tool = next(t for t in self.manifest["bundled_tools"] if t["name"] == "measure-throughput")
-        self.assertEqual(meas["parameters"]["tool_input"], tool["input_schema"]["required"])
-        self.assertEqual(meas["trigger"]["default_schedule"]["cron"], "0 3 * * *")
-        self.assertEqual(meas["trigger"]["min_interval_minutes"], 15)
-        self.assertIs(meas["uses_model"], False)
+        for name in tool["input_schema"]["required"]:
+            self.assertIn(f'"{name}":', meas["duty"]["watcher"]["script"]["source"])
 
         follow = json.loads(follow_path.read_text(encoding="utf-8"))
-        self.assertEqual(follow["id"], "reports.follow")
-        self.assertEqual(follow["node_policy"], "tenant_default")
-        self.assertEqual(follow["script_tool"], "aidash.reports.report-router@1.0.0")
-        self.assertEqual(follow["watcher_tool"], "aidash.reports.report-clock@1.0.0")
-        self.assertEqual(follow["delivery"], {"channel": "bell", "mail": False})
-        self.assertIs(follow["uses_model"], False)
-        duty_trigger = next(t for t in follow["triggers"] if t["kind"] == "duty_completed")
-        self.assertEqual(duty_trigger["batching"]["min_minutes"], 1)
-        self.assertEqual(duty_trigger["batching"]["max_minutes"], 10080)
-        self.assertEqual(duty_trigger["batching"]["default_minutes"], 60)
-        delivery = next(t for t in follow["triggers"] if t["kind"] == "topic")
-        self.assertIs(delivery["allow_own_events"], True)
+        self.assertEqual(follow["duty"]["router_tool"], "${tool:report-router}")
+        self.assertEqual(follow["duty"]["watcher_tool"], "${tool:report-clock}")
+        self.assertEqual(follow["duty"]["watcher"], {"every_seconds": 24 * 60 * 60})
         # A time Trigger would start an Agent Task instead of the Router.
-        self.assertNotIn("schedule", {t["kind"] for t in follow["triggers"]})
-        pace_trigger = next(t for t in follow["triggers"] if t["kind"] == "watcher")
-        self.assertEqual(pace_trigger["default_pace_threshold_ratio"], 0.2)
+        self.assertNotIn("trigger", follow["duty"])
+        self.assertNotIn("trigger", meas["duty"])
+        delivery = next(t["trigger"] for t in follow["triggers"] if t["trigger"]["kind"] == "topic")
+        self.assertIs(delivery["allow_own_events"], True)
 
     def test_cdn_dependencies_and_static_shell(self) -> None:
         deps = self.manifest["cdn_dependencies"]

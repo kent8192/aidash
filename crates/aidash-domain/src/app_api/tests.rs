@@ -252,6 +252,10 @@ fn the_shipped_apps_know_every_error_code() {
 			"collection-view",
 			include_str!("../../../../apps/builtin/collection-view/server.ts"),
 		),
+		(
+			"reports",
+			include_str!("../../../../apps/builtin/reports/app_data.ts"),
+		),
 	] {
 		let mapping = source
 			.split("function statusForErrorCode(")

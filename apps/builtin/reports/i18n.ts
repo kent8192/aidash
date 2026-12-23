@@ -206,8 +206,6 @@ const en = {
   finishedTotal: (n: string) => `${n} finished`,
   // Goals
   goalsEmpty: "No Goal judgments recorded in view.",
-  goalsUnavailable:
-    "Aidash does not report Goal judgments to apps yet, so none are shown.",
   goalMet: "met",
   goalNotYet: "not yet met",
   goalImpossible: "impossible",
@@ -749,8 +747,6 @@ const ja: Messages = {
   colChange: "前回から",
   finishedTotal: (n) => `完了 ${n} 件`,
   goalsEmpty: "表示できるゴール判定はありません。",
-  goalsUnavailable:
-    "Aidash がまだアプリにゴール判定を渡していないため、表示できません。",
   goalMet: "達成",
   goalNotYet: "未達成",
   goalImpossible: "達成不可能",

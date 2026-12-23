@@ -369,9 +369,7 @@ Deno.test("input without a trigger is refused", () => {
 Deno.test(
   "the Watcher prints one event object a day's check can start from",
   () => {
-    assertEquals(dueChecks(new Date("2026-12-16T00:00:00Z")), [
-      { kind: "daily_pace_check", at: "2026-12-16T00:00:00.000Z" },
-    ]);
+    assertEquals(dueChecks(), [{ kind: "daily_pace_check" }]);
   },
 );
 

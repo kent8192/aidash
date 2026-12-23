@@ -16,7 +16,12 @@ pub async fn mine(
 	#[inject] actor: Actor,
 	Path(tenant): Path<String>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.mine(actor, tenant, None).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.mine(outside, actor, tenant, None).await,
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -30,7 +35,12 @@ pub async fn set_mine(
 	Path(tenant): Path<String>,
 	Json(input): Json<TimeZoneChange>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.mine(actor, tenant, Some(input)).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.mine(outside, actor, tenant, Some(input)).await,
+		))
+		.await,
+	)
 }
 
 #[put(
@@ -46,8 +56,13 @@ pub async fn set_tenant_default(
 	Json(input): Json<TenantTimeZoneUpdate>,
 ) -> ViewResult<Response> {
 	crate::http::json(
-		service
-			.set_tenant_default(actor, origin, tenant, input)
-			.await,
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				service
+					.set_tenant_default(outside, actor, origin, tenant, input)
+					.await
+			},
+		))
+		.await,
 	)
 }

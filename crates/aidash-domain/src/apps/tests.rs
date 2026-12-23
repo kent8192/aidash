@@ -448,6 +448,95 @@ fn a_duty_template_refuses_a_wrong_parameter(
 	assert!(error.to_string().contains(reason), "{error}");
 }
 
+/// The parameters are those `measurementDutyParams` and `followDutyParams` of
+/// the Reports app send (#1868 decisions 13, 15-17).
+#[test]
+fn the_reports_templates_make_their_duties() {
+	let manifest = serde_json::from_str::<AppManifest>(include_str!(
+		"../../../../apps/builtin/reports/app.json"
+	))
+	.unwrap();
+	let templates = AppDutyTemplate::read_all(&manifest, |path| {
+		Ok(match path {
+			"duty_templates/measurement.json" => {
+				include_str!("../../../../apps/builtin/reports/duty_templates/measurement.json")
+			}
+			"duty_templates/follow.json" => {
+				include_str!("../../../../apps/builtin/reports/duty_templates/follow.json")
+			}
+			other => panic!("{other}"),
+		}
+		.into())
+	})
+	.unwrap();
+	let render = |id: &str, parameters: &[(&str, &str)]| {
+		let mut draft = templates
+			.iter()
+			.find(|template| template.id == id)
+			.unwrap()
+			.render(
+				&manifest,
+				&NodeName::parse("calm-river-abcd1234").unwrap(),
+				given(parameters),
+			)
+			.unwrap();
+		// Whoever creates the Duty chooses its Agent.
+		draft.definition.agent = Some(crate::registry::EntityRef {
+			id: "agent".into(),
+			version: "1.0.0".into(),
+		});
+		draft.definition.validate(chrono::Utc::now()).unwrap();
+		draft
+	};
+
+	let tool = "aidash.reports.measure-throughput@1.0.0";
+	let measurement = render(
+		"reports.measurement",
+		&[
+			("indicator_id", "k-1"),
+			("indicator_kind", "kgi"),
+			("name", "Tasks \"done\""),
+			("script_tool", tool),
+			("time_zone", "Asia/Tokyo"),
+		],
+	);
+	let definition = measurement.definition;
+	assert_eq!(definition.allowed_script_tools, [tool]);
+	let watcher = definition.watcher.unwrap();
+	assert_eq!(watcher.cron.unwrap().time_zone, "Asia/Tokyo");
+	let source = watcher.script.unwrap().source;
+	assert!(
+		source.contains("NODE = \"calm-river-abcd1234\""),
+		"{source}"
+	);
+	assert!(source.contains("\"indicator_id\": \"k-1\""), "{source}");
+
+	let (follow, a, b) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+	let duty = render(
+		"reports.follow",
+		&[
+			("follow_id", &follow.to_string()),
+			("name", "Everything"),
+			("trigger_duty_ids", &a.to_string()),
+			("trigger_duty_ids_2", &b.to_string()),
+		],
+	);
+	assert_eq!(
+		duty.definition.router_tool.as_deref(),
+		Some("aidash.reports.report-router@1.0.0")
+	);
+	let topics: Vec<_> = duty
+		.triggers
+		.iter()
+		.filter_map(|trigger| match &trigger.kind {
+			crate::duties::events::TriggerKind::Topic { topic, .. } => Some(topic.clone()),
+			_ => None,
+		})
+		.collect();
+	assert_eq!(topics, [format!("reports.follow.{follow}")]);
+	assert_eq!(duty.triggers.len(), 3);
+}
+
 /// A package whose template cannot make a Duty is refused as a whole.
 #[rstest::rstest]
 #[case("/duty/title", json!("${title}"), "names no parameter")]

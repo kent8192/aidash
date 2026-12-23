@@ -6,10 +6,10 @@
  * never reaches the Router (#1868 d17). Reads nothing and calls nothing.
  */
 
-export function dueChecks(now: Date): Array<Record<string, string>> {
-  return [{ kind: "daily_pace_check", at: now.toISOString() }];
+export function dueChecks(): Array<Record<string, string>> {
+  return [{ kind: "daily_pace_check" }];
 }
 
 if (import.meta.main) {
-  console.log(JSON.stringify(dueChecks(new Date())));
+  console.log(JSON.stringify(dueChecks()));
 }

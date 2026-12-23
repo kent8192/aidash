@@ -202,8 +202,8 @@ export interface TaskItem {
   status: string;
   /** The Kanban column of the Task's Card; empty when the Task has no Card. */
   column: string;
-  /** Undefined when the server does not report Goal judgments. */
-  goalJudgment?: GoalJudgment | null;
+  /** The latest judgment of its Goal; null while nothing judged it. */
+  goalJudgment: GoalJudgment | null;
   /** When a completed Task's last Run ended; null when that is not known. */
   completedAt: string | null;
 }
@@ -467,7 +467,6 @@ export interface FullReport {
   stoppedWork: StoppedWorkItem[];
   dutyFinishedTasks: DutyFinishedRow[];
   goalJudgments: GoalJudgmentRow[];
-  goalJudgmentsReported: boolean;
   spend: {
     periodStart: string;
     periodTotal: number;
@@ -2182,7 +2181,6 @@ export function buildReport(input: ReportInputs): FullReport {
           ]
         : [],
     ),
-    goalJudgmentsReported: tasks.some((t) => t.goalJudgment !== undefined),
     spend: {
       periodStart: monthStart(now, viewer.timeZone).toISOString(),
       periodTotal: round2(spendNow.total),

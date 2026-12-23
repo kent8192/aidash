@@ -8,8 +8,6 @@
 
 import type { CollectionStatus, LoadedReport } from "./app_data.ts";
 import {
-  DAILY_CHECK_SECONDS,
-  FOLLOW_TOPIC_PREFIX,
   type FollowData,
   followedDuties,
   type FollowSource,
@@ -40,8 +38,6 @@ import {
 /** The bundled tool that measures from Aidash's own Tasks. */
 export const BUNDLED_MEASUREMENT_TOOL =
   "aidash.reports.measure-throughput@1.0.0";
-const MEASUREMENT_CRON = "0 3 * * *";
-const MIN_MEASUREMENT_MINUTES = 15;
 const DUTY_IDS_PER_PARAM = 25;
 /** The dashboard takes 32 parameters; the fixed ones leave room for these. */
 const MAX_DUTY_ID_PARAMS = 16;
@@ -275,12 +271,11 @@ function foldRows(
 
 /**
  * The template parameters of an indicator's measurement Duty (d12, d13), or
- * null when no script measures it. The Duty acts for `requester`.
+ * null when no script measures it. The Duty acts for the person who creates it.
  */
 export function measurementDutyParams(
   kind: "kgi" | "kpi",
   indicator: EvaluatedKgi | EvaluatedKpi,
-  requester: string,
 ): Record<string, string> | null {
   const tool =
     indicator.measurementMethod === "marketplace_measurement"
@@ -294,11 +289,9 @@ export function measurementDutyParams(
     node: indicator.node,
     indicator_id: indicator.id,
     indicator_kind: kind,
+    name: indicator.name,
     script_tool: tool,
-    cron: MEASUREMENT_CRON,
     time_zone: indicator.timeZone,
-    min_interval_minutes: String(MIN_MEASUREMENT_MINUTES),
-    requester,
   };
 }
 
@@ -471,7 +464,7 @@ function renderKgiCard(
   const items: string[] = [];
   let takeOver = "";
   if (kgi.lifecycle !== "ended") {
-    const duty = measurementDutyParams("kgi", kgi, viewer.subject);
+    const duty = measurementDutyParams("kgi", kgi);
     if (canDecide) {
       items.push(
         drawerButton(
@@ -596,7 +589,7 @@ function renderKpiCard(
   // A KPI's measurement Duty acts for the requester of the measured Duty (d12).
   const duty =
     !kpi.kgiEnded && requesterOf(kpi.dutyId) === viewer.subject
-      ? measurementDutyParams("kpi", kpi, viewer.subject)
+      ? measurementDutyParams("kpi", kpi)
       : null;
   const items = [
     drawerButton(
@@ -905,7 +898,6 @@ export function renderReportHtml(
           dutyTable,
         );
 
-  const hasTasks = report.dutyFinishedTasks.some((d) => d.finishedCount > 0);
   // 6. Goal judgments. What is not met comes first; what is met folds.
   const goalCount = (j: string) =>
     report.goalJudgments.filter((g) => g.judgment === j).length;
@@ -932,7 +924,7 @@ export function renderReportHtml(
   const goalsMet = report.goalJudgments.filter((g) => g.judgment === "met");
   const goalsHtml =
     report.goalJudgments.length === 0
-      ? `<p class="rp-empty">${escapeHtml(report.goalJudgmentsReported || !hasTasks ? m.goalsEmpty : m.goalsUnavailable)}</p>`
+      ? `<p class="rp-empty">${escapeHtml(m.goalsEmpty)}</p>`
       : `<p class="rp-goal-summary tabular">${status("ok", `${m.goalMet} ${goalCount("met")}`)}${status("warn", `${m.goalNotYet} ${goalCount("not_yet_met")}`)}${status("bad", `${m.goalImpossible} ${goalCount("impossible")}`)}</p>
         ${goalsOpen.length > 0 ? foldRows(goalsOpen.map(goalRow), LIST_LIMIT, m) : ""}
         ${goalsMet.length > 0 ? `<details class="rp-more"><summary>${escapeHtml(m.goalMetList(goalsMet.length))}</summary><div class="rp-list">${goalsMet.map(goalRow).join("")}</div></details>` : ""}`;
@@ -1591,7 +1583,7 @@ export interface OwnFollow {
 
 /**
  * The template parameters of a follow's Report Duty (d15-d18), or why it cannot
- * have one. Triggers and interval travel with it, so the person confirms them.
+ * have one. Its interval stays with the follow, where the Router reads it.
  */
 export function followDutyParams(
   follow: OwnFollow,
@@ -1617,14 +1609,6 @@ export function followDutyParams(
       node: record.node,
       follow_id: record.id,
       name: data.name,
-      scope: data.mode,
-      topic: `${FOLLOW_TOPIC_PREFIX}${record.id}`,
-      trigger: "duty_completed",
-      batching: data.batchMinutes === null ? "every_time" : "delayed_event",
-      ...(data.batchMinutes === null
-        ? {}
-        : { batch_minutes: String(data.batchMinutes) }),
-      daily_check_seconds: String(DAILY_CHECK_SECONDS),
       ...Object.fromEntries(
         chunks.map((chunk, i) => [
           i === 0 ? "trigger_duty_ids" : `trigger_duty_ids_${i + 1}`,

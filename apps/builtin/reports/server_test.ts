@@ -717,22 +717,26 @@ Deno.test(
   },
 );
 
-Deno.test("Goal judgments appear as soon as Tasks carry them", async () => {
+Deno.test("each Goal judgment is counted, and what is met folds", async () => {
   const api = createFakeTenant();
   addDuty(api, "d1", "eng", "dave");
-  for (const id of ["t1", "t2", "t3", "t4"]) {
+  assertIncludes(
+    section((await visit(api, "dave").get("/view")).html, "goal_judgments"),
+    "No Goal judgments",
+  );
+  for (const [id, goalJudgment] of [
+    ["t1", "met"],
+    ["t2", "not_yet"],
+    ["t3", "impossible"],
+    ["t4", null],
+  ] as const) {
     addTask(api, id, "eng", {
       startedByDuty: "d1",
       endedAt: "2026-12-15T00:00:00.000Z",
+      goalJudgment,
     });
   }
-  const { html } = await visit(api, "dave").get("/view");
-  assertIncludes(
-    section(html, "goal_judgments"),
-    "does not report Goal judgments",
-  );
-
-  const loaded = await loadReport(
+  const report = await loadReport(
     createAppApiClient({
       apiUrl: "http://api.test/",
       token: "viewer-dave",
@@ -740,35 +744,20 @@ Deno.test("Goal judgments appear as soon as Tasks carry them", async () => {
     }),
     { now: api.now, settings: DEFAULT_PLACEMENT_SETTINGS },
   );
-  const judged = [...loaded.tasks]
-    .sort((a, b) => a.id.localeCompare(b.id))
-    .map((task, i) => ({
-      ...task,
-      goalJudgment: (["met", "not_yet_met", "impossible", null] as const)[i],
-    }));
-  const report = buildReport({
-    viewer: loaded.viewer,
-    now: api.now,
-    previousReportAt: null,
-    people: loaded.people,
-    kgis: [],
-    kpis: [],
-    measurements: [],
-    certifications: [],
-    decisions: [],
-    tasks: judged,
-    duties: loaded.duties,
-    spend: { currency: "USD", entries: [], budgets: [] },
-  });
-  assertEquals(report.goalJudgmentsReported, true);
   assertEquals(
-    report.goalJudgments.map((g) => [g.taskId, g.judgment]),
-    [
-      ["t1", "met"],
-      ["t2", "not_yet_met"],
-      ["t3", "impossible"],
-    ],
+    [...report.tasks]
+      .sort((a, b) => a.id.localeCompare(b.id))
+      .map((t) => t.goalJudgment),
+    ["met", "not_yet_met", "impossible", null],
   );
+  const html = section(
+    (await visit(api, "dave").get("/view")).html,
+    "goal_judgments",
+  );
+  for (const words of ["met 1", "not yet met 1", "impossible 1", "Task t2"]) {
+    assertIncludes(html, words);
+  }
+  assertEquals(html.includes("Task t4"), false);
 });
 
 // --- F8: measurements ---
@@ -794,11 +783,9 @@ Deno.test(
           node: "eng",
           indicator_id: kgi,
           indicator_kind: "kgi",
+          name: "Throughput",
           script_tool: MEASURE_TOOL,
-          cron: "0 3 * * *",
           time_zone: "Asia/Tokyo",
-          min_interval_minutes: "15",
-          requester: "bob",
         },
       },
     ]);
@@ -1197,23 +1184,12 @@ Deno.test(
           node: "default",
           follow_id: stored[0].id,
           name: "Everything",
-          scope: "all_followed",
-          topic: `reports.follow.${stored[0].id}`,
-          trigger: "duty_completed",
-          batching: "delayed_event",
-          batch_minutes: "30",
-          daily_check_seconds: "86400",
           trigger_duty_ids: "d-mine",
         },
         {
           node: "default",
           follow_id: stored[1].id,
           name: "Just these",
-          scope: "selected",
-          topic: `reports.follow.${stored[1].id}`,
-          trigger: "duty_completed",
-          batching: "every_time",
-          daily_check_seconds: "86400",
           trigger_duty_ids: "d-other",
         },
       ],

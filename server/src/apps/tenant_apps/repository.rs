@@ -580,6 +580,56 @@ pub async fn insert_placement(
 	Ok(())
 }
 
+/// Inserts a Tenant-wide Placement unless one with its id exists. Returns
+/// whether it was inserted.
+pub(super) async fn insert_placement_if_absent(
+	tx: &mut dyn TransactionExecutor,
+	placement: &StoredPlacement,
+) -> Result<bool> {
+	let row = placement_to_row(placement);
+	let (sql, values) = Query::insert()
+		.into_table(Alias::new(AppPlacementRow::table_name()))
+		.columns(
+			[
+				"id",
+				"tenant",
+				"app_id",
+				"source",
+				"scope",
+				"name",
+				"settings",
+				"revision",
+				"created_by",
+				"created_at",
+				"updated_by",
+				"updated_at",
+			]
+			.map(Alias::new),
+		)
+		.values_panic([
+			IntoValue::into_value(row.id),
+			IntoValue::into_value(row.tenant),
+			IntoValue::into_value(row.app_id),
+			IntoValue::into_value(row.source),
+			IntoValue::into_value(row.scope),
+			IntoValue::into_value(row.name),
+			IntoValue::into_value(row.settings.0),
+			IntoValue::into_value(row.revision),
+			IntoValue::into_value(row.created_by),
+			IntoValue::into_value(row.created_at),
+			IntoValue::into_value(row.updated_by),
+			IntoValue::into_value(row.updated_at),
+		])
+		.on_conflict(OnConflict::column(Alias::new("id")).do_nothing().to_owned())
+		.build(PostgresQueryBuilder);
+	Ok(tx
+		.execute(&sql, convert_values(values))
+		.await
+		.map_err(framework)?
+		.rows_affected
+		== 1)
+}
+
 pub async fn update_placement(
 	tx: &mut dyn TransactionExecutor,
 	placement: &StoredPlacement,
@@ -809,7 +859,7 @@ pub async fn list_recent_opens_since(
 
 /// Fetches the existing stable Preview label for a Tenant App Placement, if any.
 pub async fn get_app_preview_label(
-	tx: &mut crate::database::native::Transaction,
+	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	placement_id: Uuid,
 ) -> Result<Option<(Uuid, PreviewLabel)>> {
@@ -838,12 +888,12 @@ pub async fn get_app_preview_label(
 
 /// Allocates or returns the stable `core_previews` origin row for `(tenant, placement_id)`.
 pub async fn ensure_app_preview_origin(
-	tx: &mut crate::database::native::Transaction,
+	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	placement_id: Uuid,
 	created_by: &str,
 ) -> Result<(Uuid, PreviewLabel)> {
-	if let Some(existing) = get_app_preview_label(tx, tenant, placement_id).await? {
+	if let Some(existing) = get_app_preview_label(&mut *tx, tenant, placement_id).await? {
 		return Ok(existing);
 	}
 	for _ in 0..4 {
@@ -885,7 +935,7 @@ pub async fn ensure_app_preview_origin(
 		{
 			return Ok((preview_id, label));
 		}
-		if let Some(existing) = get_app_preview_label(tx, tenant, placement_id).await? {
+		if let Some(existing) = get_app_preview_label(&mut *tx, tenant, placement_id).await? {
 			return Ok(existing);
 		}
 	}

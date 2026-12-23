@@ -66,14 +66,24 @@ function statusForErrorCode(code: string): number {
       return 401;
     case "FORBIDDEN":
       return 403;
+    case "REFUSED":
+    case "BUDGET_EXHAUSTED":
+      return 402;
     case "NOT_FOUND":
       return 404;
-    case "VERSION_CONFLICT":
     case "CONFLICT":
+    case "VERSION_CONFLICT":
       return 409;
     case "INVALID":
-    case "LIMIT_EXCEEDED":
+    case "UNPROCESSABLE":
+    case "RULE_VIOLATION":
+    case "DUPLICATE_KEY":
+    case "BROKEN_REFERENCE":
+    case "QUOTA_EXCEEDED":
       return 422;
+    case "UNAVAILABLE":
+      return 503;
+    case "INTERNAL":
     default:
       return 502;
   }
@@ -193,7 +203,7 @@ const KIND_FIELDS = {
   decisions:
     "id kind node cardThreadId cardNumber waitingSince waitingSeconds link",
   tasks:
-    "id threadId node threadTitle cardNumber parentId title status kanbanColumn startedByDuty",
+    "id threadId node threadTitle cardNumber parentId title status kanbanColumn startedByDuty goalJudgment",
   duties:
     "id node name enabled halt requester triggers { id kind topic everySeconds }",
   runs: "id taskId endedAt costNanocredits unpricedCalls",
@@ -658,11 +668,7 @@ interface RawTask {
   status: string;
   kanbanColumn: string | null;
   startedByDuty: string | null;
-  /**
-   * The seam for the Goal judgment reader (#2075): add `goalJudgment` to
-   * `KIND_FIELDS.tasks` once the App API serves it, and the section fills.
-   */
-  goalJudgment?: string | null;
+  goalJudgment: string | null;
 }
 
 export interface RawDuty {
@@ -713,15 +719,11 @@ export function followIdOf(duty: Pick<RawDuty, "triggers">): string | null {
   return topic?.slice(FOLLOW_TOPIC_PREFIX.length) || null;
 }
 
-function toGoalJudgment(
-  raw: string | null | undefined,
-): GoalJudgment | null | undefined {
-  if (raw === undefined) return undefined;
-  const value = raw?.toLowerCase();
-  return value === "met" || value === "not_yet_met" || value === "impossible"
-    ? value
-    : null;
-}
+const GOAL_JUDGMENTS: Record<string, GoalJudgment> = {
+  met: "met",
+  not_yet: "not_yet_met",
+  impossible: "impossible",
+};
 
 function credits(nanocredits: number | null): number | null {
   return nanocredits === null ? null : nanocredits / NANOCREDITS_PER_CREDIT;
@@ -911,9 +913,8 @@ export async function loadReport(
       lastRunEnd.set(run.taskId, run.endedAt);
     }
   }
-  const taskItems = tasks.map((t): TaskItem => {
-    const goalJudgment = toGoalJudgment(t.goalJudgment);
-    return {
+  const taskItems = tasks.map(
+    (t): TaskItem => ({
       id: t.id,
       title: t.title,
       node: t.node,
@@ -926,9 +927,9 @@ export async function loadReport(
       status: t.status,
       column: t.kanbanColumn ?? "",
       completedAt: lastRunEnd.get(t.id) ?? null,
-      ...(goalJudgment === undefined ? {} : { goalJudgment }),
-    };
-  });
+      goalJudgment: GOAL_JUDGMENTS[t.goalJudgment ?? ""] ?? null,
+    }),
+  );
   const dutyItems = duties.map(
     (d): DutyItem => ({
       id: d.id,

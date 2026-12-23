@@ -2,58 +2,44 @@
   "id": "reports.follow",
   "version": "1.0.0",
   "name": "Report Follow Duty",
-  "description": "Created in the Tenant's default Node for one follow. Its Router rings the follower's bell when something they follow changed; no model and no Agent Task.",
-  "node_policy": "tenant_default",
-  "requester": "viewer",
-  "script_tool": "aidash.reports.report-router@1.0.0",
-  "watcher_tool": "aidash.reports.report-clock@1.0.0",
-  "uses_model": false,
+  "description": "Rings your bell when something you follow in Reports changed, and once a day when a KGI fell behind its pace. It uses no model and starts no Agent Task.",
   "parameters": {
-    "required": [
-      "node",
-      "follow_id",
-      "name",
-      "scope",
-      "topic",
-      "trigger",
-      "batching",
-      "daily_check_seconds"
-    ],
-    "optional": ["batch_minutes", "trigger_duty_ids"],
-    "repeated": {
-      "trigger_duty_ids": "trigger_duty_ids, trigger_duty_ids_2, trigger_duty_ids_3, … each a comma-separated list"
+    "follow_id": {
+      "type": "text"
+    },
+    "name": {
+      "type": "text"
+    },
+    "trigger_duty_ids": {
+      "type": "uuid_list"
+    }
+  },
+  "duty": {
+    "title": "Report: ${name}",
+    "mission": "Tell its requester, through the bell, what changed in the Report they follow as \"${name}\". What it follows and how long it gathers Duty completions before it tells are kept with the follow in the Reports app.",
+    "router_tool": "${tool:report-router}",
+    "watcher_tool": "${tool:report-clock}",
+    "watcher": {
+      "every_seconds": 86400
     }
   },
   "triggers": [
     {
-      "kind": "duty_completed",
-      "duty_ids_param": "trigger_duty_ids",
-      "batching": {
-        "mode_param": "batching",
-        "modes": ["delayed_event", "every_time"],
-        "minutes_param": "batch_minutes",
-        "min_minutes": 1,
-        "max_minutes": 10080,
-        "default_minutes": 60
+      "for_each": "trigger_duty_ids",
+      "trigger": {
+        "kind": "duty_completed",
+        "source_duty_id": "${item}",
+        "while_busy": "all"
       }
     },
     {
-      "kind": "topic",
-      "topic_param": "topic",
-      "allow_own_events": true,
-      "purpose": "batch_delivery"
-    },
-    {
-      "kind": "watcher",
-      "every_seconds_param": "daily_check_seconds",
-      "purpose": "daily_pace_check",
-      "default_pace_threshold_ratio": 0.2
+      "trigger": {
+        "kind": "topic",
+        "node": "${node}",
+        "topic": "reports.follow.${follow_id}",
+        "while_busy": "all",
+        "allow_own_events": true
+      }
     }
-  ],
-  "delivery": {
-    "channel": "bell",
-    "mail": false
-  },
-  "default_scope": "all_followed",
-  "supported_scopes": ["all_followed", "selected"]
+  ]
 }

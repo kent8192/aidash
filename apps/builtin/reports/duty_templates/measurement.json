@@ -2,34 +2,41 @@
   "id": "reports.measurement",
   "version": "1.0.0",
   "name": "KGI / KPI Measurement",
-  "description": "Runs the indicator's own pinned measurement Script tool on a schedule. The tool writes the measurement Record, so the server records its version as the writer.",
-  "node_policy": "indicator_node",
-  "requester": "kgi_setter_or_duty_requester",
-  "script_tool_param": "script_tool",
-  "default_script_tool": "aidash.reports.measure-throughput@1.0.0",
-  "uses_model": false,
+  "description": "Runs the measurement tool the KGI or KPI names, every day at 03:00 in its time zone. The tool writes the value itself, so Aidash records which version measured it. It uses no model and starts no Agent Task.",
   "parameters": {
-    "required": [
-      "node",
-      "indicator_id",
-      "indicator_kind",
-      "script_tool",
-      "cron",
-      "time_zone",
-      "min_interval_minutes",
-      "requester"
-    ],
-    "tool_input": ["node", "indicator_id", "indicator_kind"]
-  },
-  "trigger": {
-    "kind": "schedule",
-    "supported_forms": ["preset", "cron", "interval"],
-    "default_schedule": {
-      "kind": "cron",
-      "cron": "0 3 * * *",
-      "time_zone_source": "kgi.time_zone"
+    "indicator_id": {
+      "type": "text"
     },
-    "min_interval_minutes": 15
+    "indicator_kind": {
+      "type": "text",
+      "options": ["kgi", "kpi"]
+    },
+    "name": {
+      "type": "text"
+    },
+    "script_tool": {
+      "type": "text",
+      "default": "aidash.reports.measure-throughput@1.0.0"
+    },
+    "time_zone": {
+      "type": "text",
+      "default": "UTC"
+    }
   },
-  "retention_collection": "measurement"
+  "duty": {
+    "title": "Measure: ${name}",
+    "mission": "Measure the ${indicator_kind} \"${name}\" with ${script_tool}.",
+    "watcher": {
+      "script": {
+        "language": "python",
+        "source": "\"\"\"Runs one indicator's own pinned measurement tool, which writes the value.\"\"\"\n\nimport json\n\nfrom aidash import tools\n\nNODE = ${node:json}\ntools.call(\n    ${script_tool:json},\n    {\n        \"node\": NODE,\n        \"indicator_id\": ${indicator_id:json},\n        \"indicator_kind\": ${indicator_kind:json},\n    },\n    node=NODE,\n)\nprint(json.dumps([]))\n"
+      },
+      "every_seconds": 900,
+      "cron": {
+        "expression": "0 3 * * *",
+        "time_zone": "${time_zone}"
+      }
+    },
+    "allowed_script_tools": ["${script_tool}"]
+  }
 }

@@ -229,6 +229,7 @@ pub(crate) async fn create(
 	let tenant_name = aidash_domain::tenancy::TenantName::new(name.clone())?;
 	crate::apps::registry::repositories::seed_tenant(tx, node, &tenant_name).await?;
 	crate::apps::registry::repositories::preinstall_office_skills(tx, &tenant_name).await?;
+	crate::apps::tenant_apps::builtin_placements::ensure(&mut *tx, &name).await?;
 	let mapping = match creator {
 		Creator::Identity(identity) => Some(map_owner(tx, &name, identity).await?),
 		Creator::DeploymentAdministrator(_) | Creator::HostAccess => None,
