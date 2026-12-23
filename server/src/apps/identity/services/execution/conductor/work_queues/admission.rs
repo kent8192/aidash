@@ -133,24 +133,29 @@ impl PendingStarts {
 
 	/// Never change the outcome of an already committed request. A busy
 	/// stream leaves this activation and remains visible to the regular scan.
-	pub(crate) async fn after_commit(self: Box<Self>, outside: &mut aidash_application::OutsideTx) {
-		let mut turns: VecDeque<_> = self
-			.creators
-			.iter()
-			.map(|(&root, &creator)| Turn::new(root, creator))
-			.collect();
-		while let Some(mut turn) = turns.pop_front() {
-			match turn.advance(outside, &self.f, &self.scope, None).await {
-				Ok(true) => turns.push_back(turn),
-				Ok(false) => {}
-				Err(error) => {
-					tracing::warn!(card = %turn.root, %error, "Work Queue start deferred until the next evaluation")
+	pub(crate) fn after_commit(
+		self: Box<Self>,
+		outside: &mut aidash_application::OutsideTx,
+	) -> futures_util::future::BoxFuture<'_, ()> {
+		Box::pin(async move {
+			let mut turns: VecDeque<_> = self
+				.creators
+				.iter()
+				.map(|(&root, &creator)| Turn::new(root, creator))
+				.collect();
+			while let Some(mut turn) = turns.pop_front() {
+				match turn.advance(outside, &self.f, &self.scope, None).await {
+					Ok(true) => turns.push_back(turn),
+					Ok(false) => {}
+					Err(error) => {
+						tracing::warn!(card = %turn.root, %error, "Work Queue start deferred until the next evaluation")
+					}
+				}
+				if !outside.is_usable() {
+					return;
 				}
 			}
-			if !outside.is_usable() {
-				return;
-			}
-		}
+		})
 	}
 }
 
