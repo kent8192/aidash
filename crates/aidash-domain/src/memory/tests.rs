@@ -665,13 +665,16 @@ fn roundtrip<T: Serialize + serde::de::DeserializeOwned>(
 #[case::extraction(
 	extraction::Extraction::response_format(),
 	serde_json::json!([0]),
-	serde_json::json!({"causal":[{"cause":0,"effect":1,"weight":0.5}]}),
+	serde_json::json!({
+		"causal":[{"cause":0,"effect":1,"weight":0.5}],
+		"topic_slug":null,"title":null,"summary":null
+	}),
 	roundtrip::<extraction::Extraction>
 )]
 #[case::closing(
 	closing::Answer::response_format(),
 	serde_json::json!([{"from_seq":1,"through_seq":2}]),
-	serde_json::json!({"more":false}),
+	serde_json::json!({"more":false,"topic_slug":null,"title":null,"summary":null}),
 	roundtrip::<closing::Answer>
 )]
 fn response_schemas_match_the_typed_answers(
@@ -1267,6 +1270,9 @@ fn an_extracted_fact_survives_repairable_entities() {
 	let admitted = extraction::Extraction {
 		facts: vec![fact, second],
 		causal: vec![],
+		topic_slug: None,
+		title: None,
+		summary: None,
 	}
 	.admit(&[journal_proof()], &bounds())
 	.unwrap();

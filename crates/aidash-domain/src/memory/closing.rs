@@ -455,7 +455,14 @@ mod tests {
 	}
 
 	fn admit(facts: Vec<Fact>) -> Admitted {
-		Answer { facts, more: false }.admit(Uuid::from_u128(7), &[1..=9], &bounds())
+		Answer {
+			facts,
+			more: false,
+			topic_slug: None,
+			title: None,
+			summary: None,
+		}
+		.admit(Uuid::from_u128(7), &[1..=9], &bounds())
 	}
 
 	#[test]

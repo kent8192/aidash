@@ -1,7 +1,7 @@
 //! Startup proof and lifecycle shared by the three ephemeral sandbox profiles.
 use crate::{
 	Controller,
-	kube_transport::{Exec, KubeTransport, Outcome},
+	kube_transport::{DEADLINE, Exec, KubeTransport, Outcome},
 };
 use aidash_runner_protocol::control::{Probe, Resources};
 use aidash_runner_protocol::version::{NodeGuardManifest, SandboxManifest};
@@ -158,6 +158,51 @@ async fn execute(
 		"sandbox execution unconfirmed"
 	);
 	Ok(result.stdout.data)
+}
+
+/// Why a document program left no result. The caller reads `code`, and the
+/// message is a bounded tail of the program's own diagnostic (#1529).
+#[derive(Debug)]
+pub(crate) struct DocumentFailure {
+	pub code: &'static str,
+	pub message: String,
+}
+impl std::fmt::Display for DocumentFailure {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		write!(f, "{}: {}", self.code, self.message)
+	}
+}
+impl std::error::Error for DocumentFailure {}
+impl DocumentFailure {
+	/// The most diagnostic bytes one receipt carries.
+	const TAIL: usize = 2048;
+
+	fn of(outcome: &Outcome, stderr: &[u8]) -> Self {
+		match outcome {
+			Outcome::Unknown(reason) if reason == DEADLINE => Self {
+				code: "DEADLINE_EXPIRED",
+				message: "The document program reached its time limit".into(),
+			},
+			Outcome::Unknown(_) => Self {
+				code: "SESSION_LOST",
+				message: "The connection to the document sandbox was lost".into(),
+			},
+			Outcome::Remote(status) => {
+				let tail = &stderr[stderr.len().saturating_sub(Self::TAIL)..];
+				let mut message = String::from_utf8_lossy(tail).trim().to_owned();
+				if message.is_empty() {
+					message = status
+						.message
+						.clone()
+						.unwrap_or_else(|| "The document program failed".into());
+				}
+				Self {
+					code: "COMMAND_FAILED",
+					message,
+				}
+			}
+		}
+	}
 }
 
 struct Guard<'a> {
@@ -511,17 +556,23 @@ impl Controller {
 					processes.to_string(),
 				];
 				doc_cmd.extend(args);
-				let stdout = execute(
-					kube,
-					name,
-					"execution",
-					doc_cmd,
-					vec![],
-					usize::try_from(output_bytes)?.min(8 << 20),
-					// The job names its own time, which grows with the document.
-					seconds,
-				)
-				.await?;
+				let ran = kube
+					.exec(Exec {
+						pod: name.into(),
+						container: "execution".into(),
+						command: doc_cmd,
+						input: vec![],
+						cap: usize::try_from(output_bytes)?.min(8 << 20),
+						// The job names its own time, which grows with the document.
+						deadline: Duration::from_secs(seconds),
+					})
+					.await;
+				if !matches!(&ran.outcome, Outcome::Remote(s) if s.status.as_deref() == Some("Success"))
+				{
+					return Err(DocumentFailure::of(&ran.outcome, &ran.stderr.data).into());
+				}
+				ensure!(!ran.stdout.truncated, "sandbox execution unconfirmed");
+				let stdout = ran.stdout.data;
 				guard.freeze().await?;
 				let mut budget =
 					usize::try_from(output_bytes)?.min(usize::try_from(resources.working_bytes)?);
