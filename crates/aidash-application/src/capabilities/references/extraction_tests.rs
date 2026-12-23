@@ -100,7 +100,9 @@ impl ReferenceRepository for Shared {
 	) -> Result<Vec<u8>> {
 		let mut scope = self.clone();
 		check_current(&mut scope, expected).await?;
-		scope.read_chunk(file, offset).await
+		assert_eq!(file.size, ORIGINAL.len() as u64);
+		let offset = offset as usize;
+		Ok(ORIGINAL[offset..(offset + 8).min(ORIGINAL.len())].to_vec())
 	}
 	async fn update_checked(
 		&self,
@@ -325,13 +327,6 @@ impl ReferenceScope for Shared {
 		record.revision += 1;
 		self.0.lock().unwrap().record = record.clone();
 		Ok(())
-	}
-	async fn read(&mut self, _: &FileEntry) -> Result<Vec<u8>> {
-		unreachable!("the original is read in parts")
-	}
-	async fn read_chunk(&mut self, _: &FileEntry, offset: u64) -> Result<Vec<u8>> {
-		let offset = offset as usize;
-		Ok(ORIGINAL[offset..(offset + 8).min(ORIGINAL.len())].to_vec())
 	}
 	async fn finish(self: Box<Self>, result: Result<()>) -> Result<()> {
 		result

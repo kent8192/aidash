@@ -1,10 +1,13 @@
 //! Upload, immutable mounts, parser dispatch and receipt recovery share current authority.
 use crate::{
 	Error, Result,
-	capabilities::extraction,
-	ports::capabilities::{
-		execution_pod::ExecutionPodErrorCode,
-		references::{ReferenceRepository, ReferenceScope, StagedText},
+	capabilities::{extraction, multipart::SNIFF_BYTES},
+	ports::{
+		capabilities::{
+			execution_pod::ExecutionPodErrorCode,
+			references::{ReferenceRepository, ReferenceScope, StagedText},
+		},
+		uploads::{UploadBytes, UploadedFile},
 	},
 };
 use aidash_domain::{
@@ -78,16 +81,82 @@ pub async fn revocation(scope: &mut dyn ReferenceScope, id: Uuid) -> Result<Reco
 pub async fn inspect(scope: &mut dyn ReferenceScope, id: Uuid) -> Result<Reference> {
 	Ok(lifecycle::view(&get(scope, id, "reference.read").await?)?)
 }
-/// Make a finished upload (tus 1.0, ADR 0168) a Reference file. The upload's
-/// bytes become the original as they are, without a second copy; a subject's
-/// file with the same content is returned instead of a duplicate. Taking the
-/// same upload again answers with the Reference it became.
-pub async fn from_upload(scope: &mut dyn ReferenceScope, input: FromUpload) -> Result<Added> {
+/// The bytes one read of an upload asks for after its first.
+const EXAMINED_PART: u64 = 4 << 20;
+
+/// What a finished upload's bytes say about it.
+pub struct Examined {
+	digest: String,
+	media_type: &'static str,
+	readability: Readability,
+}
+
+/// How the file with these bytes is read, decided from its parts: a book is
+/// never held whole to look at its first bytes (#1168). A PDF or Office file is
+/// decided by its first bytes; only text is read on, part by part, to check it
+/// is UTF-8 throughout.
+pub async fn examine(bytes: &mut dyn UploadBytes, file: &UploadedFile) -> Result<Examined> {
+	let mut check = lifecycle::ReadabilityCheck::default();
+	let mut media_type = lifecycle::sniffed_media_type(&[]);
+	let mut offset = 0;
+	while offset < file.size {
+		let limit = if offset == 0 {
+			SNIFF_BYTES as u64
+		} else {
+			EXAMINED_PART
+		};
+		let part = bytes.read(offset, limit).await?;
+		if part.is_empty() {
+			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+		}
+		if offset == 0 {
+			media_type = lifecycle::sniffed_media_type(&part);
+		}
+		offset += part.len() as u64;
+		if check.feed(&part).is_some() {
+			break;
+		}
+	}
+	Ok(Examined {
+		digest: file.digest.clone(),
+		media_type,
+		readability: check.finish(),
+	})
+}
+
+/// This subject's finished upload, once it may become a Reference file.
+async fn admitted(scope: &mut dyn ReferenceScope, upload: Uuid) -> Result<UploadedFile> {
 	if !scope.limits()?.admission {
 		return Err(Error::Conflict("CAPABILITIES_DISABLED".into()));
 	}
 	scope.require_upload().await?;
-	let file = scope.uploaded(input.upload_id).await?;
+	scope.uploaded(upload).await
+}
+
+/// The upload whose bytes [`examine`] must read before [`from_upload`], or
+/// `None` when they are not needed: the upload was taken before, or the subject
+/// already has a Reference with this content.
+pub async fn to_examine(
+	scope: &mut dyn ReferenceScope,
+	upload: Uuid,
+) -> Result<Option<UploadedFile>> {
+	let file = admitted(scope, upload).await?;
+	if file.claim.is_some() || scope.find_existing(&file.digest).await?.is_some() {
+		return Ok(None);
+	}
+	Ok(Some(file))
+}
+
+/// Make a finished upload (tus 1.0, ADR 0168) a Reference file. The upload's
+/// bytes become the original as they are, without a second copy; a subject's
+/// file with the same content is returned instead of a duplicate. Taking the
+/// same upload again answers with the Reference it became.
+pub async fn from_upload(
+	scope: &mut dyn ReferenceScope,
+	input: FromUpload,
+	examined: Option<Examined>,
+) -> Result<Added> {
+	let file = admitted(scope, input.upload_id).await?;
 	let path = input.path.unwrap_or_else(|| file.filename.clone());
 	// The Source refuses a path its extraction could collide with, so refuse it
 	// here rather than add a file that no Source can bind.
@@ -118,10 +187,14 @@ pub async fn from_upload(scope: &mut dyn ReferenceScope, input: FromUpload) -> R
 			.await?;
 		return Ok(added(lifecycle::view(&existing)?, true));
 	}
+	// The Reference that made the bytes unnecessary may be gone since then.
+	let Some(examined) = examined.filter(|examined| examined.digest == file.digest) else {
+		return Err(Error::Conflict("UPLOAD_CHANGED".into()));
+	};
 	let media_type = if lifecycle::is_reference_media_type(&file.media_type) {
 		file.media_type.clone()
 	} else {
-		lifecycle::sniffed_media_type(&file.prefix).to_owned()
+		examined.media_type.to_owned()
 	};
 	let upload = Upload {
 		idempotency_key: file.id,
@@ -152,36 +225,9 @@ pub async fn from_upload(scope: &mut dyn ReferenceScope, input: FromUpload) -> R
 		scope: FileScope::References,
 		provenance: json!({"kind":"reference","id":id}),
 	};
-	let readability = classify(scope, &original, &file.prefix).await?;
-	settle(&mut record, &original, readability);
+	settle(&mut record, &original, examined.readability);
 	scope.update(&mut record).await?;
 	Ok(added(lifecycle::view(&record)?, false))
-}
-/// How the original is read, decided from its parts: a book is never held
-/// whole to look at its first bytes (#1168). `known` is the start of the file
-/// the upload already holds, so a PDF or Office file is decided without a
-/// read; only text is read on, part by part, to check it is UTF-8 throughout.
-async fn classify(
-	scope: &mut dyn ReferenceScope,
-	original: &FileEntry,
-	known: &[u8],
-) -> Result<Readability> {
-	let mut check = lifecycle::ReadabilityCheck::default();
-	if !known.is_empty() && check.feed(known).is_some() {
-		return Ok(check.finish());
-	}
-	let mut offset = known.len() as u64;
-	while offset < original.size {
-		let part = scope.read_chunk(original, offset).await?;
-		if part.is_empty() {
-			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
-		}
-		offset += part.len() as u64;
-		if check.feed(&part).is_some() {
-			break;
-		}
-	}
-	Ok(check.finish())
 }
 /// Text is ready at once. Only a file the parser must open waits for a Pod.
 fn settle(record: &mut Record, original: &FileEntry, readability: Readability) {

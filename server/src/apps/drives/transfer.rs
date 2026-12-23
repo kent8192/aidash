@@ -39,7 +39,7 @@ pub(super) async fn publish(
 	if !grant.authority().writes(&spec.path) {
 		return Err(Error::Forbidden);
 	}
-	let file = crate::apps::uploads::service::uploaded_row(access, spec.upload_id).await?;
+	let file = crate::apps::uploads::service::uploaded(access, spec.upload_id).await?;
 	let path = spec.path;
 	let claim = json!({
 		"drive_id": drive.id, "path": path, "base_version": spec.base_version, "index": spec.index

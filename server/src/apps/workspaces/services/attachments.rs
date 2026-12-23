@@ -602,7 +602,6 @@ mod tests {
 				media_type: "image/png".into(),
 				size: bytes.len() as u64,
 				digest: crate::capabilities::objects::digest(bytes),
-				prefix: bytes.to_vec(),
 				claim: None,
 			},
 		};

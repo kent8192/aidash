@@ -270,8 +270,12 @@ struct One {
 	granted: &'static [&'static str],
 	record: Record,
 	updated: Option<Record>,
-	/// The finished upload `uploaded` answers with.
+	/// The finished upload `uploaded` answers with, and its first bytes. The
+	/// rest of it is spaces.
 	upload: Option<crate::ports::uploads::UploadedFile>,
+	start: Vec<u8>,
+	/// The size of every read of the upload's bytes.
+	reads: Vec<u64>,
 	/// The subject's Reference with the same content, if any.
 	existing: Option<Record>,
 	/// Claims recorded on the upload, and whether its bytes were adopted.
@@ -295,11 +299,13 @@ impl One {
 			},
 			updated: None,
 			upload: None,
+			start: Vec::new(),
+			reads: Vec::new(),
 			existing: None,
 			claims: Vec::new(),
 		}
 	}
-	fn uploading(prefix: &[u8], media_type: &str) -> Self {
+	fn uploading(start: &[u8], media_type: &str) -> Self {
 		let mut scope = Self::new("alice", &["reference.read"]);
 		scope.upload = Some(crate::ports::uploads::UploadedFile {
 			id: Uuid::from_u128(9),
@@ -307,10 +313,19 @@ impl One {
 			media_type: media_type.into(),
 			size: 182 * 1024 * 1024,
 			digest: "d".repeat(64),
-			prefix: prefix.to_vec(),
 			claim: None,
 		});
+		scope.start = start.to_vec();
 		scope
+	}
+	/// Take the upload as the endpoint does: look at its bytes between two
+	/// transactions, if they are needed.
+	async fn take(&mut self, input: FromUpload) -> Result<Added> {
+		let examined = match to_examine(self, input.upload_id).await? {
+			Some(file) => Some(examine(self, &file).await?),
+			None => None,
+		};
+		from_upload(self, input, examined).await
 	}
 }
 #[async_trait]
@@ -385,18 +400,21 @@ impl ReferenceScope for One {
 		self.updated = Some(record.clone());
 		Ok(())
 	}
-	async fn read(&mut self, _: &FileEntry) -> Result<Vec<u8>> {
-		unreachable!()
-	}
-	async fn read_chunk(&mut self, file: &FileEntry, offset: u64) -> Result<Vec<u8>> {
-		// The rest of an uploaded text file: ASCII, in parts of at most 4 MiB.
-		Ok(vec![
-			b' ';
-			file.size.saturating_sub(offset).min(4 << 20) as usize
-		])
-	}
 	async fn finish(self: Box<Self>, _: Result<()>) -> Result<()> {
 		unreachable!()
+	}
+}
+
+#[async_trait]
+impl UploadBytes for One {
+	async fn read(&mut self, offset: u64, limit: u64) -> Result<Vec<u8>> {
+		let size = self.upload.as_ref().unwrap().size;
+		let mut part = vec![b' '; size.saturating_sub(offset).min(limit) as usize];
+		if offset == 0 {
+			part[..self.start.len()].copy_from_slice(&self.start);
+		}
+		self.reads.push(part.len() as u64);
+		Ok(part)
 	}
 }
 
@@ -473,9 +491,7 @@ async fn a_finished_upload_becomes_a_reference_whose_bytes_are_adopted_once() {
 	// Arrange
 	let mut scope = One::uploading(b"%PDF-1.7 ...", "application/octet-stream");
 	// Act
-	let added = from_upload(&mut scope, from(Some("books/plan.pdf")))
-		.await
-		.unwrap();
+	let added = scope.take(from(Some("books/plan.pdf"))).await.unwrap();
 	// Assert
 	assert!(!added.reused);
 	assert_eq!(added.reference.state, "extracting");
@@ -490,17 +506,37 @@ async fn a_finished_upload_becomes_a_reference_whose_bytes_are_adopted_once() {
 			true
 		)]
 	);
-	let original = &scope.updated.unwrap().data["original"];
+	let original = &scope.updated.as_ref().unwrap().data["original"];
 	assert_eq!(original["file_id"], json!(Uuid::from_u128(11)));
+	assert_eq!(scope.reads, [SNIFF_BYTES as u64]);
 }
 
 #[tokio::test]
 async fn a_text_upload_is_ready_at_once_and_defaults_its_path_to_the_file_name() {
 	let mut scope = One::uploading("# 計画\n".as_bytes(), "text/plain");
-	let added = from_upload(&mut scope, from(None)).await.unwrap();
+	let added = scope.take(from(None)).await.unwrap();
 	assert_eq!(added.reference.state, "ready");
 	assert_eq!(added.reference.extraction_state.as_deref(), Some("ready"));
 	assert_eq!(added.attachment.path, "plan.pdf");
+	assert_eq!(scope.reads.iter().sum::<u64>(), 182 * 1024 * 1024);
+	assert!(scope.reads.iter().all(|read| *read <= EXAMINED_PART));
+}
+
+#[tokio::test]
+async fn an_upload_is_not_taken_for_bytes_that_were_not_examined() {
+	let mut scope = One::uploading(b"%PDF-1.7", "application/pdf");
+	let refused = from_upload(&mut scope, from(None), None).await;
+	assert!(matches!(refused, Err(Error::Conflict(code)) if code == "UPLOAD_CHANGED"));
+
+	let file = to_examine(&mut scope, Uuid::from_u128(9))
+		.await
+		.unwrap()
+		.unwrap();
+	let examined = examine(&mut scope, &file).await.unwrap();
+	scope.upload.as_mut().unwrap().digest = "e".repeat(64);
+	let refused = from_upload(&mut scope, from(None), Some(examined)).await;
+	assert!(matches!(refused, Err(Error::Conflict(code)) if code == "UPLOAD_CHANGED"));
+	assert!(scope.claims.is_empty());
 }
 
 #[tokio::test]
@@ -512,9 +548,7 @@ async fn the_same_content_returns_the_existing_reference_without_storing_it_agai
 		"media_type": "application/pdf", "size": 1, "digest": "d".repeat(64)},
 		"uploaded_bytes": 1});
 	scope.existing = Some(existing);
-	let added = from_upload(&mut scope, from(Some("plan.pdf")))
-		.await
-		.unwrap();
+	let added = scope.take(from(Some("plan.pdf"))).await.unwrap();
 	assert!(added.reused);
 	assert_eq!(added.reference.reference_id, Uuid::from_u128(21));
 	assert_eq!(
@@ -524,6 +558,7 @@ async fn the_same_content_returns_the_existing_reference_without_storing_it_agai
 			false
 		)]
 	);
+	assert!(scope.reads.is_empty(), "known content is not read again");
 }
 
 #[tokio::test]
@@ -534,19 +569,19 @@ async fn taking_a_claimed_upload_again_answers_with_its_reference() {
 		"uploaded_bytes": 1});
 	scope.upload.as_mut().unwrap().claim =
 		Some(json!({"reference_id": scope.record.id, "reused": false}));
-	let added = from_upload(&mut scope, from(None)).await.unwrap();
+	let added = scope.take(from(None)).await.unwrap();
 	assert_eq!(added.reference.reference_id, scope.record.id);
 	assert!(scope.claims.is_empty(), "a replay records nothing new");
 
 	scope.upload.as_mut().unwrap().claim = Some(json!({"attachment_id": Uuid::nil()}));
-	let other = from_upload(&mut scope, from(None)).await;
+	let other = scope.take(from(None)).await;
 	assert!(matches!(other, Err(Error::Conflict(code)) if code == "UPLOAD_CLAIMED"));
 }
 
 #[tokio::test]
 async fn a_path_a_source_would_refuse_is_refused_before_the_upload_is_taken() {
 	let mut scope = One::uploading(b"notes", "text/plain");
-	let refused = from_upload(&mut scope, from(Some("plan/api.md.extracted.txt"))).await;
+	let refused = scope.take(from(Some("plan/api.md.extracted.txt"))).await;
 	assert!(matches!(refused, Err(Error::Invalid(code)) if code == "INVALID_PATH"));
 	assert!(scope.claims.is_empty());
 }

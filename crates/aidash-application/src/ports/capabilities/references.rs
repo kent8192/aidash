@@ -40,8 +40,6 @@ pub trait ReferenceScope: Send {
 		expires: Option<DateTime<Utc>>,
 	) -> Result<Record>;
 	async fn update(&mut self, record: &mut Record) -> Result<()>;
-	async fn read(&mut self, file: &MountedFile) -> Result<Vec<u8>>;
-	async fn read_chunk(&mut self, file: &MountedFile, offset: u64) -> Result<Vec<u8>>;
 	async fn finish(self: Box<Self>, result: Result<()>) -> Result<()>;
 }
 /// Private, bounded-memory staging between Runner download and publication.

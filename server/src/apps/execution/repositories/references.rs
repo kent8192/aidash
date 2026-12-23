@@ -3,7 +3,7 @@ use super::capability_objects::NewObject;
 use super::capability_records::{domain, native};
 use super::stored_files::StoredReader;
 use crate::apps::execution::capabilities::{
-	serializers::{contracts::FileEntry, references::Reference as NativeReference},
+	serializers::references::Reference as NativeReference,
 	services::{
 		operations,
 		records::{self, Record as NativeRecord},
@@ -452,13 +452,9 @@ impl ReferenceScope for Scope<'_> {
 		&mut self,
 		upload: Uuid,
 	) -> Result<aidash_application::ports::uploads::UploadedFile> {
-		crate::apps::uploads::service::uploaded(
-			self.store.ok_or_else(missing)?,
-			self.authority.get_mut(),
-			upload,
-		)
-		.await
-		.map_err(Into::into)
+		crate::apps::uploads::service::uploaded(self.authority.get_mut(), upload)
+			.await
+			.map_err(Into::into)
 	}
 	async fn claim_upload(&mut self, upload: Uuid, claim: &Value) -> Result<()> {
 		crate::apps::uploads::service::claim(self.authority.get_mut(), upload, claim)
@@ -501,26 +497,6 @@ impl ReferenceScope for Scope<'_> {
 		records::update(self.authority.get_mut(), &mut current).await?;
 		record.revision = current.revision;
 		Ok(())
-	}
-	async fn read(&mut self, file: &MountedFile) -> Result<Vec<u8>> {
-		self.store
-			.ok_or_else(missing)?
-			.capabilities
-			.read(self.authority.get_mut(), &FileEntry::from(file.clone()))
-			.await
-			.map_err(Into::into)
-	}
-	async fn read_chunk(&mut self, file: &MountedFile, offset: u64) -> Result<Vec<u8>> {
-		self.store
-			.ok_or_else(missing)?
-			.capabilities
-			.read_chunk(
-				self.authority.get_mut(),
-				&FileEntry::from(file.clone()),
-				offset,
-			)
-			.await
-			.map_err(Into::into)
 	}
 	async fn finish(self: Box<Self>, _result: Result<()>) -> Result<()> {
 		Err(missing())

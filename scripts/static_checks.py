@@ -3101,6 +3101,9 @@ HELD_BLOB_IO_CALL = re.compile(
 )
 HELD_BLOB_IO_SITES = {
     "asserts that no transaction is open; typed with the BlobStore seal (#2101, #1903)": {
+        ("server/src/apps/federation/remote/services/home_files.rs", "deliver_completion_attachments", "get"): 1,
+        ("server/src/apps/identity/services/execution/conductor/work_queues/pilot/reader.rs", "hash", "get"): 1,
+        ("server/src/apps/identity/services/execution/conductor/work_queues/pilot/reader.rs", "manifest", "read_manifest"): 1,
         ("server/src/apps/execution/repositories/task_pods/fold.rs", "load_base_with", "read_manifest"): 1,
         ("server/src/apps/execution/repositories/task_pods/fold.rs", "blob_with", "get"): 1,
         ("server/src/apps/execution/repositories/task_pods/snapshot.rs", "stream_verified_blob", "get"): 1,
@@ -3118,8 +3121,6 @@ HELD_BLOB_IO_SITES = {
         ("server/src/apps/execution/capabilities/services/skills.rs", "under_step_lease", "read"): 1,
         ("server/src/apps/execution/repositories/approvals.rs", "read", "read"): 1,
         ("server/src/apps/execution/repositories/capability_projection.rs", "read", "read"): 1,
-        ("server/src/apps/execution/repositories/references.rs", "read", "read"): 1,
-        ("server/src/apps/execution/repositories/references.rs", "read_chunk", "read_chunk"): 1,
         ("server/src/apps/execution/repositories/operations/reconciliation.rs", "read_chunk", "read_chunk"): 1,
         ("server/src/apps/execution/repositories/goal_evidence.rs", "shell_observation", "read_range"): 2,
     },
@@ -3143,16 +3144,6 @@ HELD_BLOB_IO_SITES = {
     "the untyped reads the entries above go through (#2015 8f-2)": {
         ("server/src/apps/execution/repositories/capability_objects.rs", "open_object", "get"): 1,
         ("server/src/apps/execution/repositories/capability_objects.rs", "read_range", "get"): 1,
-    },
-    "no transaction is open, which nothing proves yet (#2015)": {
-        ("server/src/apps/uploads/service.rs", "copy", "get"): 1,
-        ("server/src/apps/federation/remote/services/home_files.rs", "deliver_completion_attachments", "get"): 1,
-        ("server/src/apps/identity/services/execution/conductor/work_queues/pilot/reader.rs", "hash", "get"): 1,
-        ("server/src/apps/identity/services/execution/conductor/work_queues/pilot/reader.rs", "manifest", "read_manifest"): 1,
-    },
-    "in a transaction that only reads (#2015)": {
-        ("server/src/apps/execution/capabilities/services/endpoints.rs", "download", "read_chunk"): 1,
-        ("server/src/apps/uploads/service.rs", "uploaded", "get"): 1,
     },
 }
 
