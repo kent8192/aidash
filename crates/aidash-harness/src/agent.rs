@@ -272,6 +272,13 @@ impl<'a> Executor<'a> {
 					};
 				return refused(CallError::Refused(message), false);
 			}
+			Err(
+				Error::ToolRefused(refusal)
+				| Error::Domain(aidash_domain::Error::ToolRefused(refusal)),
+			) => {
+				tracing::info!(run_id = %run.id, agent = %run.agent_id, tool = tool.name, ?refusal, "tool call refused");
+				return Ok(Err(boundary::classified(&*refusal, phase, false)));
+			}
 			// Both refuse the call before it takes effect and name what the model
 			// can do instead, so the invocation ends and the Run goes on (#1342, #1344).
 			Err(error @ Error::StaleTaskPodRead) => {

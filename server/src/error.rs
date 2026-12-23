@@ -136,6 +136,10 @@ pub enum Error {
 	/// The Card Writer refused a Conductor's wait or completion (ADR 0240 §6).
 	#[error(transparent)]
 	ConductorWaitDenied(Box<aidash_domain::conductor_wait::ConductorWaitDenial>),
+	/// See [`aidash_domain::Error::ToolRefused`]. The API answers it with the refusal's
+	/// message and code (400).
+	#[error("{}", .0.message())]
+	ToolRefused(Box<aidash_domain::tool::ReceiptRefusal>),
 	/// The build's admission gate refused new work (402); the code is stable.
 	#[error("{0}")]
 	Refused(String),
@@ -377,6 +381,7 @@ impl Error {
 			Self::ResumeBlocked(block) => (StatusCode::CONFLICT, block.to_string()),
 			Self::RemoteExecutionRefused(reason) => (StatusCode::FORBIDDEN, reason.to_string()),
 			Self::Refused(code) => (StatusCode::PAYMENT_REQUIRED, code.clone()),
+			Self::ToolRefused(_) => (StatusCode::BAD_REQUEST, self.to_string()),
 			Self::ConductorWaitDenied(denial) => (StatusCode::CONFLICT, denial.message()),
 			Self::RateLimited => (StatusCode::TOO_MANY_REQUESTS, self.to_string()),
 			Self::TenantDeleted => (StatusCode::GONE, self.to_string()),
@@ -581,6 +586,10 @@ impl Error {
 				json!({"error": message, "code": aidash_application::ports::capabilities::execution_pod::RunnerTimeout::CODE})
 			}
 			Self::McpListing(failure) => json!({"error": message, "code": failure.code()}),
+			Self::ToolRefused(refusal) => {
+				use aidash_domain::agent_result::Explain as _;
+				json!({"error": message, "code": refusal.explain().code().as_str()})
+			}
 			Self::McpSessionMemoryShort(_) => {
 				json!({"error": message, "code": aidash_application::ports::tools::McpSessionMemoryShort::CODE})
 			}
@@ -873,6 +882,7 @@ impl From<aidash_domain::Error> for Error {
 			aidash_domain::Error::Conflict(message) => Self::Conflict(message),
 			error @ aidash_domain::Error::UnsupportedState(_) => Self::Conflict(error.to_string()),
 			aidash_domain::Error::ForbiddenBecause(reason) => Self::ForbiddenBecause(reason),
+			aidash_domain::Error::ToolRefused(refusal) => Self::ToolRefused(refusal),
 		}
 	}
 }
@@ -906,6 +916,7 @@ impl From<aidash_application::Error> for Error {
 			ApplicationError::Unprocessable(message) => Self::Unprocessable(message),
 			ApplicationError::FederationDisabled => Self::FederationDisabled,
 			ApplicationError::Refused(code) => Self::Refused(code),
+			ApplicationError::ToolRefused(refusal) => Self::ToolRefused(refusal),
 			ApplicationError::ConductorWaitDenied(denial) => Self::ConductorWaitDenied(denial),
 			ApplicationError::Unauthorized => Self::Unauthorized,
 			ApplicationError::Forbidden => Self::Forbidden,
@@ -1197,6 +1208,7 @@ impl From<Error> for aidash_application::Error {
 			Error::RunHidden(block) => Self::RunHidden(block),
 			Error::RemoteExecutionRefused(reason) => Self::RemoteExecutionRefused(reason),
 			Error::Refused(code) => Self::Refused(code),
+			Error::ToolRefused(refusal) => Self::ToolRefused(refusal),
 			Error::ConductorWaitDenied(denial) => Self::ConductorWaitDenied(denial),
 			Error::Unauthorized => Self::Unauthorized,
 			Error::Upstream(failure) => Self::Upstream(failure),

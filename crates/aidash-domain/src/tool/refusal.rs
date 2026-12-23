@@ -157,21 +157,25 @@ impl Explain for ReceiptRefusal {
 }
 
 impl ReceiptRefusal {
-	/// The result of a `refused`, `blocked`, `failed` or `uncertain` receipt that names its
-	/// refusal.
+	/// The refusal's own sentence, for people and the HTTP API.
+	pub fn message(&self) -> String {
+		self.explain().message().to_string()
+	}
+
+	/// The result of a receipt that names its refusal. A `refused` or `blocked` receipt ran
+	/// nothing unless a part of it is already kept. A `failed` or `conflict` one is known not to
+	/// have succeeded. An `uncertain` one is not known.
 	pub fn result(receipt: &Value) -> Option<AgentResult> {
-		let status = receipt.get("status").and_then(Value::as_str);
-		if !matches!(status, Some("refused" | "blocked" | "failed" | "uncertain")) {
-			return None;
-		}
+		let status = receipt.get("status").and_then(Value::as_str)?;
 		let refusal = Self::deserialize(receipt.get("refusal")?).ok()?;
 		let part_committed = receipt.get(PART_COMMITTED) == Some(&Value::Bool(true));
-		Some(match status {
-			Some("uncertain") => AgentResult::uncertain(&refusal),
-			Some("failed") => AgentResult::failed(&refusal, true),
-			_ if part_committed => AgentResult::failed(&refusal, true),
-			_ => AgentResult::rejected(&refusal),
-		})
+		match status {
+			"refused" | "blocked" if part_committed => Some(AgentResult::failed(&refusal, true)),
+			"refused" | "blocked" => Some(AgentResult::rejected(&refusal)),
+			"failed" | "conflict" => Some(AgentResult::failed(&refusal, true)),
+			"uncertain" => Some(AgentResult::uncertain(&refusal)),
+			_ => None,
+		}
 	}
 }
 
@@ -368,6 +372,34 @@ mod tests {
 		assert_eq!(
 			refusal.to_string(),
 			"task_delegate: reference.read was denied for agent:architect"
+		);
+	}
+
+	#[rstest]
+	#[case::refused(serde_json::json!({"status":"refused"}), "rejected", false)]
+	#[case::blocked(serde_json::json!({"status":"blocked"}), "rejected", false)]
+	#[case::part_kept(serde_json::json!({"status":"refused",PART_COMMITTED:true}), "failed", true)]
+	#[case::failed(serde_json::json!({"status":"failed"}), "failed", true)]
+	#[case::conflict(serde_json::json!({"status":"conflict"}), "failed", true)]
+	#[case::uncertain(serde_json::json!({"status":"uncertain"}), "uncertain", true)]
+	fn a_receipt_status_decides_what_its_refusal_says_about_the_effect(
+		#[case] mut receipt: Value,
+		#[case] status: &str,
+		#[case] may_have_run: bool,
+	) {
+		receipt["refusal"] = serde_json::to_value(ReceiptRefusal::DriveAccess).unwrap();
+		let result = serde_json::to_value(ReceiptRefusal::result(&receipt).unwrap()).unwrap();
+		assert_eq!(result["status"], status);
+		assert_eq!(result["error"]["may_have_run"], may_have_run);
+	}
+
+	#[rstest]
+	fn a_typed_refusal_shows_its_own_sentence_as_an_error() {
+		let refusal = ReceiptRefusal::DriveAccess;
+		let message = refusal.message();
+		assert_eq!(
+			crate::Error::ToolRefused(Box::new(refusal)).to_string(),
+			message
 		);
 	}
 
