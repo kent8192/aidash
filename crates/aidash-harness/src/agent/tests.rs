@@ -6703,44 +6703,56 @@ async fn an_active_shell_waits_whatever_its_deadline_says(
 }
 
 #[rstest]
-#[case::ordinary(None, 0)]
-#[case::input_during_wait(Some(1), 0)]
-#[case::input_after_wake(Some(2), 1)]
+#[case::python_during_wait(Some(1), 0, "code_interpreter", "python_poll")]
+#[case::python_after_wake(Some(2), 1, "code_interpreter", "python_poll")]
+#[case::ordinary(None, 0, "shell", "shell_poll")]
+#[case::input_during_wait(Some(1), 0, "shell", "shell_poll")]
+#[case::input_after_wake(Some(2), 1, "shell", "shell_poll")]
 #[tokio::test]
-async fn a_woken_shell_returns_its_completed_result_without_an_intervening_model_call(
+async fn a_woken_operation_returns_its_completed_result_without_an_intervening_model_call(
 	mut fixture: Fixture,
 	#[case] input_after_step: Option<usize>,
 	#[case] exit_code: i32,
+	#[case] kind: &'static str,
+	#[case] poll_name: &'static str,
 ) {
 	let operation = Uuid::new_v4();
 	let shell = Scripted::new(
 		ToolSpec {
-			name: "shell".into(),
+			name: kind.into(),
 			description: "Shell".into(),
 			parameters: json!({"type":"object"}),
 		},
-		"shell",
+		kind,
 	);
 	*shell.outputs.lock().unwrap() = [json!({"status":"running", "operation_id":operation})].into();
 	let poll = Scripted::new(
 		ToolSpec {
-			name: "shell_poll".into(),
+			name: poll_name.into(),
 			description: "Poll".into(),
 			parameters: json!({"type":"object"}),
 		},
-		"shell_poll",
+		poll_name,
 	);
 	let completed = json!({
-		"kind":"shell", "status":"completed", "operation_id":operation,
+		"kind":kind, "status":"completed", "operation_id":operation,
 		"output":"done", "exit_code":exit_code
 	});
 	*poll.outputs.lock().unwrap() = [completed.clone()].into();
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
-	state.custom.insert("shell".into(), shell.clone());
-	state.custom.insert("shell_poll".into(), poll.clone());
-	let mut calls = vec![call("call-1", "shell", json!({"command":"sleep 1"}))];
+	state.custom.insert(kind.into(), shell.clone());
+	state.custom.insert(poll_name.into(), poll.clone());
+	let mut calls = vec![call(
+		"call-1",
+		kind,
+		if kind == "shell" {
+			json!({"command":"sleep 1"})
+		} else {
+			json!({"code":"print(1)"})
+		},
+	)];
 	if input_after_step.is_some() {
-		calls.push(call("stale", "shell", json!({"command":"echo stale"})));
+		calls.push(call("stale", kind, json!({"command":"echo stale"})));
 	}
 	respond(&mut fixture.run, calls);
 	let observed = fixture.run.observed_input_seq;
