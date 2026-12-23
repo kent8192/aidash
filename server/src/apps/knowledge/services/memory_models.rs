@@ -514,7 +514,9 @@ impl Models {
 				.get(&access.identity.subject)
 				.is_none_or(|subject| subject.kind != aidash_domain::policy::SubjectKind::User)
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		if run.is_some()
 			&& let Some(access) = lease.access()
@@ -561,17 +563,22 @@ impl Models {
 							|| duty_owns_thread(lease, &record.metadata(), &bank).await?)
 				};
 				if !authorized {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::WrongScope,
+					));
 				}
 			}
 			if [&policy.extraction, &policy.derivation, &policy.reflection]
 				.contains(&&RoleModel::AgentModel)
 			{
-				let snapshot = record
-					.context
-					.binding_snapshot
-					.as_ref()
-					.ok_or(Error::Forbidden)?;
+				let snapshot =
+					record
+						.context
+						.binding_snapshot
+						.as_ref()
+						.ok_or(Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::NotGranted,
+						))?;
 				let config = aidash_domain::registry::AgentConfig::from_snapshot(snapshot)?;
 				let entry = snapshot
 					.definitions
@@ -580,7 +587,9 @@ impl Models {
 						Some(d.identity.local()) == config.model
 							&& d.identity.registry_deployment == snapshot.agent.registry_deployment
 					})
-					.ok_or(Error::Forbidden)?;
+					.ok_or(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotGranted,
+					))?;
 				let mut model = entry.definition.clone();
 				if let Some(effort) = snapshot
 					.task_model
@@ -702,7 +711,11 @@ impl Models {
 				let charge = if let Some(duty) = &self.managed_duty {
 					duty.charge.clone()
 				} else if let Some(run) = self.work_run {
-					budgets::charge_of(tx, run).await?.ok_or(Error::Forbidden)?
+					budgets::charge_of(tx, run)
+						.await?
+						.ok_or(Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::NotGranted,
+						))?
 				} else {
 					budgets::thread_charge(tx, tenant, self.bank.thread).await?
 				};
@@ -720,7 +733,9 @@ impl Models {
 						aidash_domain::budgets::Scope::Duty { duty_id } if duty_id == charge.duty
 					)
 				}) {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotGranted,
+					));
 				}
 				if let Some(allowance) = self
 					.managed_duty
@@ -819,7 +834,9 @@ impl Models {
 			.iter()
 			.chain(self.roles.iter())
 			.find(|e| e.id == reference.id && e.version == reference.version && e.kind == kind)
-			.ok_or(Error::Forbidden)
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			))
 	}
 	pub(crate) fn allow_refreshed_observation_sources(&mut self) {
 		self.refreshed_observation_sources = true;
@@ -1341,7 +1358,9 @@ impl Models {
 			self.policy.clone(),
 			operation,
 			self.digest.clone(),
-			self.managed_duty.clone().ok_or(Error::Forbidden)?,
+			self.managed_duty
+				.clone()
+				.ok_or_else(|| Error::Internal("memory models have no managed Duty".into()))?,
 		)
 		.await?;
 		slice.models.hints = self.hints.clone();
@@ -1364,7 +1383,7 @@ impl Models {
 	) -> Result<Produced<aidash_domain::memory::closing::Answer>> {
 		use aidash_domain::memory::closing::Answer;
 		if self.managed_pin().is_none() {
-			return Err(Error::Forbidden);
+			return Err(Error::Internal("memory models have no managed Duty".into()));
 		}
 		let role = self.resolve_model(&self.policy.extraction)?;
 		let rebuilt = rebuild.and_then(|run| {
@@ -1824,10 +1843,13 @@ impl MemoryModels for Models {
 	fn resolve_model(&self, role: &RoleModel) -> aidash_application::Result<EntityRef> {
 		match role {
 			RoleModel::Entry(reference) => Ok(reference.clone()),
-			RoleModel::AgentModel => self
-				.agent_model
-				.clone()
-				.ok_or(aidash_application::Error::Forbidden),
+			RoleModel::AgentModel => {
+				self.agent_model
+					.clone()
+					.ok_or(aidash_application::Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotGranted,
+					))
+			}
 		}
 	}
 	fn reranker_uses_model(&self, reference: &EntityRef) -> aidash_application::Result<bool> {

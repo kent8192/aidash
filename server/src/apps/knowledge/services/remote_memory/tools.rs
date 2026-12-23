@@ -87,7 +87,9 @@ pub(crate) async fn binding(
 		query,
 	)
 	.await?;
-	let semantic: Semantic = serde_json::from_value(saved.ok_or(Error::Forbidden)?)?;
+	let semantic: Semantic = serde_json::from_value(saved.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?)?;
 	let binding = semantic
 		.native()
 		.ok_or_else(|| Error::Invalid("this Remote Grant carries no Home memory".into()))?
@@ -140,7 +142,9 @@ pub(crate) async fn recall(
 			.read_banks()
 			.iter()
 			.find(|declared| declared.bank == *binding.write_bank())
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			))?;
 		saved
 			.scoped(outside, store, declared.bank.thread, async |lease| {
 				units::authorize(lease, &declared.bank, "memory.disclose").await
@@ -248,7 +252,9 @@ pub(crate) async fn mutate(
 ) -> Result<Vec<Unit>> {
 	let binding = binding(store, lease, grant, true).await?;
 	if !binding.writes_private_bank() {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		));
 	}
 	let mutation = aidash_domain::memory::Mutation {
 		operation_id: memory::request_id(admission, key)?,
@@ -273,7 +279,9 @@ pub(crate) async fn mutate(
 	for change in &mutation.changes {
 		if let Change::Add { content, .. } | Change::Correct { content, .. } = change {
 			if content.verification != model_status {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ActorNotAllowed,
+				));
 			}
 			if builtin
 				|| content.evidence.iter().any(
@@ -285,11 +293,16 @@ pub(crate) async fn mutate(
 			}
 		}
 		if let Change::Correct { id, .. } | Change::Delete { id, .. } = change {
-			let existing = units::load(lease, *id, true)
-				.await?
-				.ok_or(Error::Forbidden)?;
-			if existing.bank != mutation.bank || existing.content.verification != model_status {
-				return Err(Error::Forbidden);
+			let existing = units::require(lease, *id, true).await?;
+			if existing.bank != mutation.bank {
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				));
+			}
+			if existing.content.verification != model_status {
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ActorNotAllowed,
+				));
 			}
 		}
 	}

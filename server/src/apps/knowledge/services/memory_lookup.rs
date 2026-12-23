@@ -90,7 +90,9 @@ pub(crate) async fn local(
 		)
 		.await?
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			));
 		}
 		let personal = if request.target().0 == Scope::Personal {
 			Some(owner(&mut access, run.thread_id).await?)
@@ -121,7 +123,9 @@ async fn owner(access: &mut Access, thread: Uuid) -> Result<PersonalOwner> {
 		Some(&account.subject),
 	)
 	.await?
-	.ok_or(Error::Forbidden)?;
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?;
 	Ok(match current.duty_id {
 		// A Duty keeps its own Thread across handover (ADR 0142) and gets a
 		// fresh Thread UUID on replacement (ADR 0145), even when individual
@@ -129,7 +133,9 @@ async fn owner(access: &mut Access, thread: Uuid) -> Result<PersonalOwner> {
 		Some(duty_id) => {
 			let duty_thread = db::duty_thread_id(&mut **access.tx, &account.tenant, duty_id)
 				.await?
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				))?;
 			PersonalOwner::Duty {
 				duty_id,
 				thread_generation: PersonalOwner::duty_thread_generation(duty_thread),
@@ -142,7 +148,12 @@ async fn owner(access: &mut Access, thread: Uuid) -> Result<PersonalOwner> {
 fn participant(bank: &aidash_domain::memory::Bank) -> Result<PersonalOwner> {
 	Ok(PersonalOwner::RemoteParticipant {
 		home_node: bank.home.clone(),
-		participant: bank.participant.ok_or(Error::Forbidden)?.to_string(),
+		participant: bank
+			.participant
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			))?
+			.to_string(),
 	})
 }
 pub(crate) async fn remote(
@@ -160,7 +171,9 @@ pub(crate) async fn remote(
 		.iter()
 		.any(|source| source.bank == *bank)
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		));
 	}
 	for action in ["memory.read", "memory.disclose"] {
 		crate::apps::knowledge::repositories::units::authorize(&mut lease, bank, action).await?;
@@ -290,7 +303,9 @@ pub(crate) async fn execute(
 		.await?
 		.disabled_preinstalled_tools;
 	if MemoryGroup::Lookup.disabled(&disabled, &[]) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		));
 	}
 	let scope = match request.target() {
 		(Scope::Tenant, _) => MemoryScope::Tenant,
@@ -301,11 +316,15 @@ pub(crate) async fn execute(
 				None => node.clone(),
 			};
 			if !node_allowed(access, &target).await? {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				));
 			}
 			MemoryScope::Node(target)
 		}
-		(Scope::Personal, _) => MemoryScope::Personal(personal.ok_or(Error::Forbidden)?),
+		(Scope::Personal, _) => MemoryScope::Personal(personal.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		))?),
 	};
 	let mut terms = Vec::new();
 	let mut expanded = None;
@@ -314,7 +333,9 @@ pub(crate) async fn execute(
 		Lookup::List(p) => (p.cursor.take(), PAGE),
 		Lookup::Grep(p) => {
 			if p.regex != ere.is_some() {
-				return Err(Error::Forbidden);
+				return Err(Error::Internal(
+					"memory grep pattern was not compiled".into(),
+				));
 			}
 			if !p.regex {
 				let term = normalize(&p.query, p.case_sensitive);
@@ -348,7 +369,7 @@ pub(crate) async fn execute(
 	let (generation, after) = if let Some(encoded) = cursor {
 		let (time, id, tag): (DateTime<Utc>, Uuid, String) = serde_json::from_str(&encoded)?;
 		if fingerprint(time, id) != tag || time > Utc::now() {
-			return Err(Error::Forbidden);
+			return Err(Error::Invalid("invalid memory cursor".into()));
 		}
 		(time, Some(id))
 	} else {
@@ -398,7 +419,9 @@ pub(crate) async fn execute(
 		match &request {
 			Lookup::Read(p) => {
 				let body = db::body(tx, &tenant, doc, revision).await?;
-				let range = p.range(&body, revision).ok_or(Error::Forbidden)?;
+				let range = p.range(&body, revision).ok_or_else(|| {
+					Error::Invalid("memory read range is outside the document".into())
+				})?;
 				db::record(tx, &tenant, reader, doc.id, revision, &scope, &sources).await?;
 				return Ok(Data::Read(range));
 			}
@@ -471,6 +494,8 @@ pub(crate) async fn execute(
 			cursor,
 			truncated,
 		})),
-		Lookup::Read(_) => Err(Error::Forbidden),
+		Lookup::Read(_) => Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		)),
 	}
 }

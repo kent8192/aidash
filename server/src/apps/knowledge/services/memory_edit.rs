@@ -51,7 +51,9 @@ async fn authority(access: &mut Access, scope: &MemoryScope) -> Result<()> {
 	let tenant = access.identity.tenant.clone();
 	let settings = execution_settings::get(&mut **access.tx, &tenant).await?;
 	if MemoryGroup::Edit.disabled(&settings.disabled_preinstalled_tools, &[]) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		));
 	}
 	let (kind, id, node) = match scope {
 		MemoryScope::Personal(PersonalOwner::Subject(owner))
@@ -62,7 +64,11 @@ async fn authority(access: &mut Access, scope: &MemoryScope) -> Result<()> {
 		MemoryScope::Personal(PersonalOwner::RemoteParticipant { participant, .. }) => {
 			("personal", participant.as_str(), None)
 		}
-		MemoryScope::Personal(_) => return Err(Error::Forbidden),
+		MemoryScope::Personal(_) => {
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
+		}
 		MemoryScope::Node(node) => {
 			access.use_node(node.clone()).await?;
 			("node", node.as_str(), Some(node.as_str()))
@@ -91,7 +97,9 @@ pub(crate) async fn local(
 			.as_ref()
 			.is_some_and(|s| !s.duty.trim().is_empty())
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	}
 	let scope = match edit.scope {
 		Target::Personal => {
@@ -113,7 +121,9 @@ async fn participant(
 	let mut lease = Lease::Inherited(access);
 	let binding = super::remote_memory::tools::binding(store, &mut lease, grant, false).await?;
 	if !binding.writes_private_bank() {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		));
 	}
 	let bank = binding.write_bank();
 	crate::apps::knowledge::repositories::units::authorize(&mut lease, bank, "memory.write")
@@ -121,7 +131,12 @@ async fn participant(
 	Ok((
 		MemoryScope::Personal(PersonalOwner::RemoteParticipant {
 			home_node: bank.home.clone(),
-			participant: bank.participant.ok_or(Error::Forbidden)?.to_string(),
+			participant: bank
+				.participant
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				))?
+				.to_string(),
 		}),
 		bank.thread,
 	))
@@ -135,7 +150,9 @@ pub(crate) async fn remote(
 	edit: &Amend,
 ) -> Result<Value> {
 	if edit.scope != Target::Personal {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	let (scope, thread) = participant(store, access, grant).await?;
 	repo::ensure_interactive(&mut **access.tx, thread, None).await?;
@@ -320,19 +337,25 @@ pub(crate) async fn confirmed(
 			.get(&actor)
 			.is_some_and(|s| s.kind == aidash_domain::policy::SubjectKind::User)
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	}
 	let scope = &preview.target_scope;
 	if let Some(id) = grant {
 		let (home, thread) = participant(store, access, id).await?;
 		if home != *scope || thread != request.thread_id {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 	} else if matches!(
 		scope,
 		MemoryScope::Personal(PersonalOwner::RemoteParticipant { .. })
 	) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	authority(access, scope).await?;
 	let reader = Reader {
@@ -357,14 +380,19 @@ pub(crate) async fn confirmed(
 	let known = address
 		.find(&mut **tx, false)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
 	if !current(&known) {
 		return Err(changed());
 	}
 	let inputs = repo::inputs(tx, &reader, scope, Some(&known)).await?;
-	let mut doc = repo::lock(tx, &address, Some(&known), true)
-		.await?
-		.ok_or(Error::Forbidden)?;
+	let mut doc =
+		repo::lock(tx, &address, Some(&known), true)
+			.await?
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 	if !current(&doc) {
 		return Err(changed());
 	}
@@ -372,7 +400,9 @@ pub(crate) async fn confirmed(
 	if doc.metadata.0["pending_verification"][request.id.to_string()] != bound
 		|| edit.operation != Operation::ProposeVerification
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		));
 	}
 	let active = repo::active(tx, &doc, true).await?;
 	if !inputs.covers(tx, &doc, &active).await? {
@@ -381,7 +411,9 @@ pub(crate) async fn confirmed(
 	let protected = active.iter().any(|a| a.section == edit.section());
 	let body = edit.preview(&doc.body, protected, Utc::now().date_naive())?;
 	if edit.wording(&doc.body)? != preview.before || edit.wording(&body)? != preview.exact_wording {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		));
 	}
 	let confirmation = Some((actor.as_str(), active));
 	repo::persist(tx, &mut doc, body, &reader, inputs, edit, confirmation).await?;

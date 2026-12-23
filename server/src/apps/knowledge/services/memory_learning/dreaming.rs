@@ -199,7 +199,12 @@ async fn save(
 	let mut update = Query::update();
 	update
 		.table(ROUTES)
-		.value("revision", expected.checked_add(1).ok_or(Error::Forbidden)?)
+		.value(
+			"revision",
+			expected
+				.checked_add(1)
+				.ok_or_else(|| Error::Conflict("Dreaming route revision exhausted".into()))?,
+		)
 		.value("enabled", enabled)
 		.value("daily_calls", limit)
 		.value("deferral", None::<String>)
@@ -243,7 +248,9 @@ pub(super) async fn configure(
 				&access.identity.subject,
 				store.deployment.as_str(),
 			) {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ActorNotAllowed,
+				));
 			}
 			if matches!(target, Target::Tenant) {
 				"tenant".into()
@@ -266,14 +273,20 @@ pub(super) async fn configure(
 	}
 	let choice = if let Some(selection) = &update.selection {
 		if !subject && selection.route == Route::ChatGptPlan {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		let model = approved_model(access, node, &selection.extraction_agent)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			))?;
 		let payer = probed_payer(access, store, selection, &[model], probed, needed)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			))?;
 		Some((selection, payer))
 	} else {
 		None
@@ -455,18 +468,22 @@ pub(crate) async fn authorize(
 	scope: &str,
 ) -> Result<AuthorizedDuty> {
 	if !is_person(&access.snapshot.bundle, &access.identity.subject) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	}
 	access.use_node(node.clone()).await?;
 	let current = memory_enrollment::read_for_dispatch(access, node).await?;
 	if current.revision != pin.revision || current.duty.unwrap_or_default() != pin.duty {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		));
 	}
 	let owner = match scope {
 		"personal" => personal(access),
 		"node" => format!("node:{node}"),
 		"tenant" => "tenant".into(),
-		_ => return Err(Error::Forbidden),
+		_ => return Err(Error::Internal("unknown Dreaming scope".into())),
 	};
 	let unavailable = || Error::Conflict("dreaming_route_unavailable".into());
 	let row = load(access, &owner, LockMode::Share)
@@ -506,12 +523,16 @@ pub(crate) async fn authorize(
 	if !pin.duty.is_nil() {
 		let duty = duties_repo::load(&mut *access.tx, &tenant, pin.duty, false)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 		if duty.halt.is_some()
 			|| duty.requester != root_subject
 			|| duty.credential_id != access.identity.credential_id
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			));
 		}
 	}
 	Ok(AuthorizedDuty {

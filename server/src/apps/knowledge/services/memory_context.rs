@@ -60,7 +60,9 @@ pub(crate) async fn retrieve(
 	key: Option<&RetrievalKey>,
 ) -> Result<Context> {
 	if !run.is_local(store.deployment.as_str()) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::LocalRunOnly,
+		));
 	}
 	// Built-in Memory recalls once at Run start, never per step (#852).
 	if agent.memory.as_ref().is_none_or(|memory| {
@@ -488,7 +490,11 @@ pub(crate) async fn recheck(
 		// cause pauses with its exact semantic reason, never a re-retrieval.
 		match super::super::repositories::memory_reads::invalidity(lease, run.id).await? {
 			None => {}
-			Some(crate::semantic::remote::Failure::Authority) => return Err(Error::Forbidden),
+			Some(crate::semantic::remote::Failure::Authority) => {
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::AuthorityChanged,
+				));
+			}
 			Some(failure) => return Err(Error::RemoteSemantic(failure)),
 		}
 	}
@@ -569,7 +575,9 @@ pub(crate) async fn current_unit(
 				.permits(lease, unit, policy.bounds.max_graph_visits)
 				.await?
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ReadRecheckFailed,
+				));
 			}
 		} else {
 			return Err(Error::Conflict("memory bank policy changed".into()));

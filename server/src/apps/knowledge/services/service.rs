@@ -622,7 +622,9 @@ pub(crate) async fn prepare_embedding_input(
 			.access()
 			.is_some_and(|access| access.identity.tenant != tenant)
 		{
-			return Err(crate::Error::Forbidden);
+			return Err(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let (run, maintenance) = match origin {
 			Origin::Query(Some(run)) => (Some(run), None),

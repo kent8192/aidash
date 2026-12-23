@@ -47,9 +47,7 @@ pub(crate) async fn reindex(
 			"configure the approved embedding generation before rebuilding".into(),
 		));
 	}
-	let bank_id = repository::bank_id(lease, &input.bank, false)
-		.await?
-		.ok_or(Error::Forbidden)?;
+	let bank_id = repository::require_bank_id(lease, &input.bank).await?;
 	let digest = aidash_domain::semantic::indexing::content_digest(&serde_json::to_string(input)?);
 	if let Some(receipt) = native::query(
 		&Query::select()
@@ -77,11 +75,7 @@ pub(crate) async fn reindex(
 		let mut result = vec![];
 		for source in evidence {
 			if let Evidence::Unit { id, .. } = source {
-				result.push(
-					units::load(lease, id, false)
-						.await?
-						.ok_or(Error::Forbidden)?,
-				);
+				result.push(units::require(lease, id, false).await?);
 			}
 		}
 		return Ok(result);
@@ -100,10 +94,7 @@ pub(crate) async fn reindex(
 		policy.bounds.max_graph_visits,
 	)
 	.await?;
-	let actor = lease.saved()?["subject"]
-		.as_str()
-		.ok_or(Error::Forbidden)?
-		.to_owned();
+	let actor = lease.principal();
 	for unit in &selected {
 		repository::project(lease, unit, &actor, Some(&input.provider)).await?;
 	}
@@ -205,9 +196,7 @@ pub(crate) async fn inspect(
 	rows.truncate(128);
 	let mut items = vec![];
 	for row in rows {
-		let unit = units::load(lease, row.try_get("id")?, false)
-			.await?
-			.ok_or(Error::Forbidden)?;
+		let unit = units::require(lease, row.try_get("id")?, false).await?;
 		let current = async {
 			units::unexpired(lease, &unit).await?;
 			units::current(
@@ -307,11 +296,11 @@ pub(crate) async fn history(
 	policy: &Policy,
 ) -> Result<Vec<History>> {
 	units::authorize(lease, bank, "memory.history.read").await?;
-	let unit = units::load(lease, id, false)
-		.await?
-		.ok_or(Error::Forbidden)?;
+	let unit = units::require(lease, id, false).await?;
 	if unit.bank != *bank {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	if unit.revision != revision {
 		return Err(Error::Conflict(

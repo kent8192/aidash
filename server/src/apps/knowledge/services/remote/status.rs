@@ -28,7 +28,9 @@ pub(crate) async fn run_receipt(
 	id: Uuid,
 ) -> Result<Option<Provenance>> {
 	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	};
 	let result = Access::scoped(outside, &f.store, &identity, async |access| {
 		aidash_application::semantic::remote_status::run_receipt(
