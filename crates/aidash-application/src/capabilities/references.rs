@@ -2,7 +2,10 @@
 use crate::{
 	Error, Result,
 	capabilities::extraction,
-	ports::capabilities::references::{ReferenceRepository, ReferenceScope, StagedText},
+	ports::capabilities::{
+		execution_pod::ExecutionPodErrorCode,
+		references::{ReferenceRepository, ReferenceScope, StagedText},
+	},
 };
 use aidash_domain::{
 	capabilities::{
@@ -410,22 +413,7 @@ impl extraction::OriginalSource for ExtractionTarget<'_, '_, '_> {
 /// Whether a Runner refusal says its state volume has no room for the
 /// document; the extraction waits and retries, naming the volume.
 fn disk_full(error: &Error) -> Option<String> {
-	match error {
-		error
-			if error
-				.flattened_text()
-				.is_some_and(|text| text.contains("runner_disk_full")) =>
-		{
-			error.flattened_text()
-		}
-		Error::Runner(refusal)
-			if refusal.code
-				== crate::ports::capabilities::execution_pod::ExecutionPodErrorCode::RunnerDiskFull =>
-		{
-			Some(refusal.to_string())
-		}
-		_ => None,
-	}
+	(error.runner_code() == Some(&ExecutionPodErrorCode::RunnerDiskFull)).then(|| error.to_string())
 }
 
 #[async_trait::async_trait]
@@ -569,21 +557,29 @@ pub async fn drive(
 		record.data["extraction_reason"] = Value::Null;
 		return scope.update(outside, &mut record).await;
 	}
-	if record.data["instance"] != health["instance"] {
-		record.state = "failed".into();
-		record.data["extraction_state"] = json!("runtime_lost");
-		return scope.update(outside, &mut record).await;
-	}
 	let path = extraction::path(operation);
+	if record.data["instance"] != health["instance"] {
+		// Only an extraction that was sent can be lost. This Runner may also be
+		// the one that accepted it, when the reply did not arrive.
+		let unsent =
+			record.data["dispatch_pending"] == true && record.data["extraction_sent"] != true;
+		let kept = unsent
+			|| record.data["document_job"].is_object()
+				&& scope.request(outside, "GET", &path, None).await?["status"] != "absent";
+		if !kept {
+			lifecycle::lose_extraction(&mut record, limits.admission);
+			return scope.update(outside, &mut record).await;
+		}
+		record.data["instance"] = health["instance"].clone();
+	}
 	if !record.data["document_job"].is_object() {
-		// A row from before the isolated-profile cutover (ADR 0237). No Runner
-		// route can start it any more, so an absence this Runner verifies means
-		// the extraction is lost; work the Runner still holds waits for the drain.
+		// This row names no Document job, so no Runner route can start it (ADR
+		// 0237). An absence the Runner verifies means the extraction is lost and
+		// starts anew as an isolated job; any other answer keeps the row.
 		if scope.request(outside, "GET", &path, None).await?["status"] != "absent" {
 			return Err(Error::Conflict("Missing document job identity".into()));
 		}
-		record.state = "failed".into();
-		record.data["extraction_state"] = json!("runtime_lost");
+		lifecycle::lose_extraction(&mut record, limits.admission);
 		return scope.update(outside, &mut record).await;
 	}
 	let observed = if !limits.admission {
@@ -596,6 +592,12 @@ pub async fn drive(
 			)
 			.await?
 	} else if record.data["dispatch_pending"] == true {
+		if record.data["extraction_sent"] != true {
+			// Saved first, so that a lost reply still counts as a request.
+			record.data["extraction_sent"] = json!(true);
+			scope.update(outside, &mut record).await?;
+			scope.expected = record.clone();
+		}
 		let mut target = ExtractionTarget {
 			outside,
 			scope: &mut scope,
@@ -607,7 +609,14 @@ pub async fn drive(
 		)
 		.await
 		{
-			Ok(observed) => observed,
+			Ok(observed) => {
+				// There is room again, so an earlier wait no longer applies.
+				if record.data["extraction_state"] == "runner_disk_full" {
+					record.data["extraction_state"] = Value::Null;
+					record.data["extraction_reason"] = Value::Null;
+				}
+				observed
+			}
 			Err(error) => {
 				// No room on the Runner's state volume: keep the intent and
 				// retry, showing the person which volume is full.
@@ -670,14 +679,12 @@ pub async fn drive(
 			return Err(Error::Conflict("EXTRACTOR_STOP_PENDING".into()));
 		}
 		Some("uncertain") => finish_extraction(&mut record, "extraction_failed", &digest),
+		// The Runner lost its record. That says nothing about the document.
+		Some("absent") if limits.admission => lifecycle::lose_extraction(&mut record, true),
 		Some("absent") => {
 			record.state = "ready".into();
 			record.expires_at = None;
-			record.data["extraction_state"] = json!(if limits.admission {
-				"extraction_failed"
-			} else {
-				"admission_disabled"
-			});
+			record.data["extraction_state"] = json!("admission_disabled");
 		}
 		Some("accepted" | "starting" | "running" | "finishing" | "cancelling") => {
 			record.data["dispatch_pending"] = json!(false);
@@ -727,16 +734,24 @@ pub async fn sweep(
 		let Some(digest) = data["result_digest"].as_str() else {
 			continue;
 		};
-		let acknowledged = matches!( repository
+		let answer = repository
 			.request(
 				outside,
 				"POST",
 				&format!("{path}/ack"),
-				Some(extraction::proof(digest)))
-				.await,
-			Ok(reply) if reply["acknowledged"] == true
-		) || reacknowledge(outside, repository, operation, &path, Some(digest))
+				Some(extraction::proof(digest)),
+			)
 			.await;
+		let acknowledged = match answer {
+			Ok(reply) if reply["acknowledged"] == true => true,
+			// The result is saved here, and the Runner keeps nothing to release.
+			Err(error)
+				if error.runner_code() == Some(&ExecutionPodErrorCode::OperationNotFound) =>
+			{
+				true
+			}
+			_ => reacknowledge(outside, repository, operation, &path, Some(digest)).await,
+		};
 		if acknowledged {
 			repository.acknowledge(id).await?;
 		}

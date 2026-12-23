@@ -61,16 +61,6 @@
       "result": {
         "status": "completed",
         "exit_code": 7,
-        "message": "終了🚀"
-      },
-      "wire": "{\"exit_code\":7,\"message\":\"\\u7d42\\u4e86\\ud83d\\ude80\",\"status\":\"completed\"}",
-      "key": "public-fixture-key",
-      "auth": "794f5b3e48af7826b1d69c646752e2e564bcde4300d64888f34d6de72147bc2e"
-    },
-    {
-      "result": {
-        "status": "completed",
-        "exit_code": 7,
         "protocol_version": "2.0.0",
         "added_minor_field": {
           "ignored": true

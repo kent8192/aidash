@@ -28,6 +28,7 @@ use crate::{
 };
 use aidash_application::{
 	capabilities::{extraction::OriginalSource, multipart::PATCH_BYTES},
+	ports::capabilities::execution_pod::ExecutionPodErrorCode,
 	tenancy::TenancyScope,
 };
 use aidash_domain::{
@@ -306,10 +307,14 @@ pub async fn extract(store: &Store, claimed: &Claimed) -> Attempt {
 fn unavailable(error: &Error) -> Attempt {
 	tracing::warn!(%error, "Reference Document extraction waits");
 	let text = error.to_string();
-	let code = if text.contains("runner_disk_full") || text.contains("disk full") {
+	let code = if matches!(error, Error::Runner(refusal) if refusal.code == ExecutionPodErrorCode::RunnerDiskFull)
+	{
 		"runner_disk_full"
 	} else if text.contains("CAPABILITIES_DISABLED") {
 		"capabilities_disabled"
+	} else if matches!(error, Error::Runner(_)) {
+		// Only its code says what a refusal means; its message is for people.
+		"runner_unavailable"
 	} else if text.contains("STORAGE_QUOTA") || text.contains("object_storage_full") {
 		"storage_full"
 	} else {

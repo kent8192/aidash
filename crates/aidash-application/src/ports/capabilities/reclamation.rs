@@ -27,7 +27,6 @@ pub trait ReclamationRepository: Send + Sync {
 		outside: &mut OutsideTx,
 		id: Uuid,
 		pending: &PendingReferenceRelease,
-		undispatched_absent: bool,
 	) -> Result<()>;
 	async fn reclaim_working(&self, outside: &mut OutsideTx, id: Uuid) -> Result<()>;
 	async fn retained(&self, after: Uuid) -> Result<Vec<Uuid>>;

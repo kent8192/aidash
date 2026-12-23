@@ -294,6 +294,8 @@ impl OperationWithdrawalRepository for Repository<'_> {
 						job,
 						&row.digest,
 						instance,
+						// A login or a replay writes no files of the Task.
+						false,
 					)
 					.await?;
 					if follow_up["termination_confirmed"] != true {
@@ -339,6 +341,7 @@ impl OperationWithdrawalRepository for Repository<'_> {
 					operation,
 					&row.digest,
 					instance,
+					row.result["dispatch_pending"] != true,
 				)
 				.await?;
 				if !records.is_empty() {

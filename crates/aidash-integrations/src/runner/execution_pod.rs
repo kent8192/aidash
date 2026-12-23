@@ -1,7 +1,10 @@
 use super::{MAX_RUNNER_RESPONSE_BYTES, RunnerHttp};
 use aidash_application::ports::capabilities::execution_pod::*;
 use aidash_application::upstream::Service;
-use aidash_runner_protocol::task::{BackgroundEnded, OperationRequest, Stopped, Usage};
+use aidash_runner_protocol::task::{
+	BackgroundEnded, OperationRequest, Stopped, ThreadWipe, ThreadWipePrecondition,
+	ThreadWipeProbe, Usage,
+};
 use async_trait::async_trait;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -45,7 +48,7 @@ fn refusal(
 	path: &str,
 	status: u16,
 	value: &Value,
-	fence: Option<&aidash_domain::scratch::execution_pod::ExecutionFence>,
+	fence: &aidash_domain::scratch::execution_pod::ExecutionFence,
 	trace: Option<crate::telemetry::TraceParent>,
 ) -> ExecutionPodError {
 	let code = value
@@ -60,10 +63,10 @@ fn refusal(
 	let call = RunnerCall {
 		route: path.to_owned(),
 		status,
-		task_id: fence.map(|f| f.task_id.to_string()),
-		pod_id: fence.map(|f| f.pod_id.to_string()),
-		pod_generation: fence.map(|f| f.pod_generation.get()),
-		task_generation: fence.map(|f| f.task_generation.get()),
+		task_id: Some(fence.task_id.to_string()),
+		pod_id: Some(fence.pod_id.to_string()),
+		pod_generation: Some(fence.pod_generation.get()),
+		task_generation: Some(fence.task_generation.get()),
 		trace_id: trace.map(|trace| trace.trace_id),
 		detail: value
 			.get("detail")
@@ -256,7 +259,10 @@ impl RunnerHttp {
 		let reply = if let Some(bound) = &self.placement {
 			self.at_placement(outside, path, &body, &bound.placement)
 				.await?
-		} else if let Some(directory) = &self.directory {
+		} else {
+			let directory = self.directory.as_ref().ok_or_else(|| {
+				aidash_application::Error::Invalid("a Runner call needs a Task Pod".into())
+			})?;
 			let parse = |value: Option<&Value>| -> Result<Option<uuid::Uuid>> {
 				value
 					.filter(|v| !v.is_null())
@@ -280,10 +286,6 @@ impl RunnerHttp {
 				replies.push(self.at_placement(outside, path, &body, &placement).await?);
 			}
 			aggregate(path, replies)?
-		} else {
-			// Allows standalone protocol fixtures to choose their wire version.
-			self.pod_http(outside, path, &body, pod_timeout(path, &body), None)
-				.await?
 		};
 		serde_json::from_value(reply).map_err(|_| ExecutionPodError::Remote {
 			code: ExecutionPodErrorCode::RunnerProtocolMismatch,
@@ -300,7 +302,7 @@ impl RunnerHttp {
 		binding: &aidash_application::scratch::space_base::TaskPlacement,
 	) -> Result<Value> {
 		let (route, body, deadline, fence) = self.placement_request(path, body, binding).await?;
-		self.pod_http(outside, &route, &body, deadline, Some(&fence))
+		self.pod_http(outside, &route, &body, deadline, &fence)
 			.await
 	}
 
@@ -392,15 +394,15 @@ impl RunnerHttp {
 		path: &str,
 		body: &Value,
 		deadline: Duration,
-		fence: Option<&aidash_domain::scratch::execution_pod::ExecutionFence>,
+		fence: &aidash_domain::scratch::execution_pod::ExecutionFence,
 	) -> Result<Value> {
 		let span = tracing::info_span!(
 			"runner.call",
 			route = path,
-			task_id = fence.map(|f| tracing::field::display(f.task_id)),
-			pod_id = fence.map(|f| tracing::field::display(f.pod_id)),
-			pod_generation = fence.map(|f| f.pod_generation.get()),
-			task_generation = fence.map(|f| f.task_generation.get()),
+			task_id = %fence.task_id,
+			pod_id = %fence.pod_id,
+			pod_generation = fence.pod_generation.get(),
+			task_generation = fence.task_generation.get(),
 			status = tracing::field::Empty,
 		);
 		tracing::Instrument::instrument(
@@ -415,7 +417,7 @@ impl RunnerHttp {
 		path: &str,
 		body: &Value,
 		deadline: Duration,
-		fence: Option<&aidash_domain::scratch::execution_pod::ExecutionFence>,
+		fence: &aidash_domain::scratch::execution_pod::ExecutionFence,
 	) -> Result<Value> {
 		let client = self.tls.client(&self.endpoint).await?;
 
@@ -481,7 +483,7 @@ impl RunnerHttp {
 				let status = response.status();
 				if !status.is_success() {
 					let value = crate::response::json(response, MAX_RUNNER_RESPONSE_BYTES).await?;
-					return Err(refusal(path, status.as_u16(), &value, Some(fence), trace));
+					return Err(refusal(path, status.as_u16(), &value, fence, trace));
 				}
 				Ok(response)
 			})
@@ -582,11 +584,7 @@ impl ExecutionPodRuntime for RunnerHttp {
 	) -> Result<PodReceipt> {
 		self.stage_base().await?;
 		let receipt: PodReceipt = self.pod_call(outside, "/v2/pods/ensure", settings).await?;
-		let protocol = if self.placement.is_some() {
-			"aidash-runner/3"
-		} else {
-			"aidash-runner/2"
-		};
+		let protocol = "aidash-runner/3";
 		if receipt.protocol != protocol {
 			return Err(ExecutionPodError::Remote {
 				code: ExecutionPodErrorCode::RunnerProtocolMismatch,
@@ -1014,38 +1012,6 @@ impl RunnerHttp {
 	}
 }
 
-/// The Runner's answer about a Thread wipe on one Task Layer volume.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
-pub struct ThreadWipeStatus {
-	/// The volume exists and carries this ticket's wipe receipt.
-	pub wiped: bool,
-	pub volume: VolumePresence,
-}
-
-/// Whether the Task Layer's volume exists. An absent volume proves nothing
-/// about a wipe: a stored copy of the Layer may still hold the files.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VolumePresence {
-	Present,
-	Absent,
-}
-
-/// A conditional clear is valid only for this exact volume and prior
-/// receipt. A missing precondition on a present volume is a legacy reply.
-#[derive(serde::Deserialize)]
-pub struct ThreadWipeProbe {
-	#[serde(flatten)]
-	pub status: ThreadWipeStatus,
-	pub precondition: Option<ThreadWipePrecondition>,
-}
-
-#[derive(serde::Deserialize)]
-pub struct ThreadWipePrecondition {
-	pub claim_uid: String,
-	pub receipt: Option<String>,
-}
-
 impl RunnerHttp {
 	pub async fn thread_wipe_probe(
 		&self,
@@ -1085,9 +1051,7 @@ impl RunnerHttp {
 			"/v2/files/clear-thread",
 			&json!({
 				"settings": settings, "thread_id": thread,
-				"wipe_ticket": {
-					"ticket": ticket, "claim_uid": expected.claim_uid, "receipt": expected.receipt,
-				},
+				"wipe_ticket": ThreadWipe { ticket: ticket.to_owned(), expected: expected.clone() },
 			}),
 			"cleared",
 		)

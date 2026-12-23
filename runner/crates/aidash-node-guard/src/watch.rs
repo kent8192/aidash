@@ -1,6 +1,6 @@
 use super::*;
 use host::{Execution, Runsc};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 fn records(dir: &Path) -> Result<Vec<PathBuf>> {
 	let Some(entries) = optional(fs::read_dir(dir).map_err(Into::into))? else {
@@ -119,55 +119,6 @@ fn retry(path: &Path) -> Result<()> {
 	File::open(queue())?.sync_all()?;
 	Ok(())
 }
-type Adopted = HashMap<PathBuf, (u64, i64, i64, u64)>;
-fn adopt(path: &Path, adopted: &mut Adopted) -> Result<()> {
-	let m = path.symlink_metadata()?;
-	let id = (m.ino(), m.mtime(), m.mtime_nsec(), m.len());
-	if adopted.get(path) == Some(&id) {
-		return Ok(());
-	}
-	let area = uuid(
-		path.file_stem()
-			.and_then(|s| s.to_str())
-			.context("legacy area")?,
-	)?;
-	let _area = lock(&root().join(format!("{area}.lock")), true)?;
-	let mut b = load(path)?;
-	ensure!(b["area_id"] == area, "area mismatch");
-	let target = root().join(format!("{area}.json"));
-	if b["terminated"] == true || host::gone(&b)? {
-		if !target.try_exists()? {
-			b["terminated"] = json!(true);
-			b["deadline"] = V::Null;
-			b["frozen"] = json!(false);
-			save(&target, &b)?
-		}
-		adopted.insert(path.into(), id);
-	} else if let Some(current) = optional(load(&target))? {
-		if current == b {
-			fs::remove_file(path)?
-		} else {
-			fs::rename(path, path.with_extension("superseded"))?
-		}
-	} else {
-		Execution::new(&b)?.validate()?;
-		save(&target, &b)?;
-		fs::remove_file(path)?
-	}
-	Ok(())
-}
-fn migrate(dir: &Path, adopted: &mut Adopted) -> Result<()> {
-	if dir == root() || !dir.is_dir() {
-		return Ok(());
-	}
-	let _lock = lock(&dir.join("migration.lock"), true)?;
-	for p in records(dir)? {
-		if adopt(&p, adopted).is_err() {
-			eprintln!("legacy guard state not yet migrated")
-		}
-	}
-	Ok(())
-}
 fn inspect(path: &Path) -> Result<()> {
 	let b = load(path)?;
 	ensure!(
@@ -209,19 +160,6 @@ pub fn watch() -> Result<()> {
 			thread::sleep(TICK)
 		}
 	});
-	if let Ok(dir) = env::var("AIDASH_GUARD_LEGACY_STATE")
-		&& !dir.is_empty()
-	{
-		thread::spawn(move || {
-			let mut adopted = Adopted::new();
-			loop {
-				if migrate(Path::new(&dir), &mut adopted).is_err() {
-					eprintln!("migration pending")
-				}
-				thread::sleep(TICK)
-			}
-		});
-	}
 	if env::var_os("AIDASH_NODE_CACHE").is_some() {
 		let exe = env::current_exe()?;
 		thread::spawn(move || {

@@ -138,7 +138,6 @@ impl ReclamationRepository for Repository<'_> {
 		outside: &mut OutsideTx,
 		id: Uuid,
 		pending: &PendingReferenceRelease,
-		undispatched_absent: bool,
 	) -> Result<()> {
 		self.store
 			.pool
@@ -147,7 +146,7 @@ impl ReclamationRepository for Repository<'_> {
 					store: self.store,
 					tx,
 				};
-				finish_reference_release_in(&mut scope, id, pending, undispatched_absent)
+				finish_reference_release_in(&mut scope, id, pending)
 					.await
 					.map_err(crate::Error::from)?;
 				Ok(())

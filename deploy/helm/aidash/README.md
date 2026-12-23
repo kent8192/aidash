@@ -472,14 +472,9 @@ docker buildx build -f runner/control.Dockerfile --target pod-base -t your-regis
 ```
 
 Pin `execution.pods.helperImage` to the platform manifest digest of the
-static Rust base and set `execution.pods.helperBaseAbi: rust` together.
-Leaving `execution.pods.helperBaseAbi` empty preserves an unchanged A1
-Python image pin on upgrade. Deploy the dual-compatible Python Runner first.
-Keep the Stack A1 Runner and Python image digests for rollback. To roll back,
-set `execution.pods.helperBaseAbi: python` (or clear it) together with the old
-helper digest and clear `execution.pods.helperManifest`. For another Rust
-release, supply its `manifest` JSON as `execution.pods.helperManifest`.
-Existing Pods keep their original helper. Only timed Background processes can
+static Rust base. Its helper must speak the Runner's Pod helper protocol
+major, so roll the Runner and base digests back together. Existing Pods keep
+their original helper. Only timed Background processes can
 defer an update, for at most 24 hours per Pod UID. Use
 `execution.pods.baseApplyImmediately` for urgent replacement.
 
@@ -708,9 +703,6 @@ The Runner requires the guard (`execution.guard.enabled`).
 `execution.paths` configures the runtime root, executable paths and cgroup root.
 The guard state defaults to `/var/lib/aidash-node-guard/<release>`: each guard holds
 an exclusive `watch.lock`, so releases sharing a Cluster Node must not share it.
-Each guard migrates the shared legacy `/var/lib/aidash-node-guard` records: a live
-record moves only after its container validates against this release's namespace,
-while a terminal tombstone is copied without one, preserving termination proof.
 
 The Runner selects the guard on the Execution Pod's recorded Cluster Node and
 uses `kubectl exec -i` with the existing stdin/stdout JSON protocol. Old journals

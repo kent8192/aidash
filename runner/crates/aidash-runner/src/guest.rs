@@ -1,35 +1,57 @@
-//! Session ownership stays in the command journal. Only the guest runs Python.
+//! Files, sessions, browsers and previews inside a Task Pod. Session ownership
+//! stays in the command journal. Only the guest runs Python.
 use crate::{
-	Controller, Reply, bad,
-	execution_pod::{allocation, pod_name},
+	Controller, GuestControl, Reply, bad,
+	execution_pod::Start,
 	journal::{read, save},
 	kube_transport::{Exec, Outcome},
-	refusal, unavailable,
+	refusal,
+	refusal::unwritten,
+	task_pods::{Bound, Gate},
+	unavailable,
 };
 use aidash_runner_proof::request_identity;
-use aidash_runner_protocol::ExecutionPodErrorCode as Code;
-use axum::{body::Bytes, http::StatusCode};
+use aidash_runner_protocol::{
+	BrowserCallRequest, BrowserCallResult, BrowserStartRequest, BrowserStarted, BrowserState,
+	BrowserStopped, CommandRequest, CommandResult, EgressCredential, ExecutionPodErrorCode as Code,
+	FileChunk, FileManifestRequest, FileManifestResult, FilePatchRequest, FilePatchResult,
+	FileReadRequest, FileSearchRequest, FileSearchResult, FileWriteRequest, FileWriteResult,
+	McpCallRequest, McpCallResult, McpSession, McpStartRequest, PreviewStartRequest, PreviewTarget,
+	PythonSession, PythonStartRequest,
+	task::{
+		Address, BrowserRequest, ClearStatus, ClearThread, Cleared, McpReply, OperationRequest,
+		RunRequest, SpaceRequest, Stopped, TaskRequest, ThreadWipeProbe, Usage,
+	},
+};
+use axum::http::StatusCode;
 use base64::{Engine, engine::general_purpose::STANDARD};
+use futures::{FutureExt, future::BoxFuture};
+use serde::de::DeserializeOwned;
 use serde_json::{Value as V, json};
-use sha2::{Digest, Sha256};
 use std::{path::Path, time::Duration};
 use tokio::time::{Instant, sleep};
 use uuid::Uuid;
 
 const PYTHON: &str = include_str!("../../../python_session.py");
+/// How long a request waits until its browser is proven to have ended.
+const BROWSER_STOP: Duration = Duration::from_secs(5);
 const HELPER: &str = "/.aidash-helpers/aidash-pod-helper";
-fn string<'a>(b: &'a V, k: &str) -> Reply<&'a str> {
-	b[k].as_str().filter(|s| !s.contains('\0')).ok_or_else(bad)
+/// A forwarded browser call may wait for its page this long.
+const BROWSER_CALL_SECONDS: u64 = 120;
+
+fn text(s: &str) -> Reply<&str> {
+	if s.contains('\0') {
+		return Err(bad());
+	}
+	Ok(s)
 }
-fn id(b: &V, k: &str) -> Reply<String> {
-	let s = string(b, k)?;
+fn operation(s: &str) -> Reply<&str> {
 	if !Uuid::parse_str(s).is_ok_and(|u| u.to_string() == s) {
 		return Err(bad());
 	}
-	Ok(s.into())
+	Ok(s)
 }
-fn browser_run(b: &V) -> Reply<&str> {
-	let run = string(b, "run_id")?;
+fn browser_run(run: &str) -> Reply<&str> {
 	if !(1..=64).contains(&run.len())
 		|| !run
 			.bytes()
@@ -57,15 +79,19 @@ fn load(path: &Path) -> Reply<Option<V>> {
 	}
 }
 fn store(path: &Path, v: &V) -> Reply<()> {
-	save(path, v).map_err(|_| unavailable())
+	save(path, v).map_err(unwritten)
 }
-fn seconds(b: &V, default: u64, max: u64) -> Reply<u64> {
-	b.get("timeout_seconds")
-		.map_or(Some(default), V::as_u64)
-		.filter(|s| (1..=max).contains(s))
-		.ok_or_else(bad)
+fn seconds(named: u32, max: u32) -> Reply<u64> {
+	if !(1..=max).contains(&named) {
+		return Err(bad());
+	}
+	Ok(named.into())
 }
-struct Target<'a> {
+/// The answer of a guest program, in the shape the server expects.
+fn typed<T: DeserializeOwned>(answer: V, otherwise: Code) -> Reply<T> {
+	serde_json::from_value(answer).map_err(|_| failure(otherwise))
+}
+pub(crate) struct Target<'a> {
 	controller: &'a Controller,
 	pod: String,
 	uid: String,
@@ -146,12 +172,23 @@ impl Target<'_> {
 	}
 }
 
-impl Controller {
-	async fn target(&self, b: &V) -> Reply<Target<'_>> {
-		let name = pod_name(b)?;
+/// A session, browser or preview that has a process of its own.
+struct Session<'a> {
+	kind: &'static str,
+	operation: &'a str,
+	run: &'a str,
+	code: String,
+	cwd: Option<String>,
+	credential: Option<EgressCredential>,
+}
+
+impl Bound {
+	/// The running Pod, once `pods/ensure` proved its sandbox.
+	async fn target(&self) -> Reply<Target<'_>> {
 		let p = self
+			.scope
 			.kube
-			.get(&name)
+			.get(&self.pod)
 			.await
 			.map_err(|_| unavailable())?
 			.ok_or_else(unavailable)?;
@@ -160,13 +197,7 @@ impl Controller {
 		if status.phase.as_deref() != Some("Running") {
 			return Err(unavailable());
 		}
-		let record = read(
-			&self
-				.root
-				.join("execution-v2-spaces")
-				.join(format!("{name}.json")),
-		)
-		.map_err(|_| unavailable())?;
+		let record = read(&self.scope.space_file(&self.pod)).map_err(|_| unavailable())?;
 		if record["pod_uid"] != uid
 			|| record["admitted"] != true
 			|| record["unconfirmed_stop"] == true
@@ -174,76 +205,55 @@ impl Controller {
 			return Err(failure(Code::AdmissionUnverified));
 		}
 		Ok(Target {
-			controller: self,
-			pod: name,
+			controller: &self.scope,
+			pod: self.pod.clone(),
 			uid,
 			ip: status.pod_ip.unwrap_or_default(),
 			docker: record["docker_enabled"] == true,
 		})
 	}
-	async fn session_command(&self, b: &V, kind: &str, code: String, operation: &str) -> Reply<V> {
-		let mut body = json!({"operation_id":operation,"run_id":b["run_id"],"scratch_space_id":b["scratch_space_id"],"background":true,"code":code,"cwd":b.get("cwd").cloned().unwrap_or(json!("."))});
-		for k in ["proxy_credential", "placement", "lease_expires_at"] {
-			if let Some(v) = b.get(k) {
-				body[k] = v.clone()
-			}
-		}
-		let _guard = self.execution_lock.lock().await;
-		self.submit_internal(body, kind, None).await
+	/// One call at a time starts, uses or stops what a Run holds in its Pod.
+	fn run_lock(&self, run: &str) -> Reply<std::sync::Arc<tokio::sync::Mutex<()>>> {
+		self.scope
+			.session_lock(format!("{}:{}", self.allocation, text(run)?))
 	}
-	async fn end_session(&self, op: &str, kind: &str) -> Reply<V> {
-		let _guard = self.execution_lock.lock().await;
-		self.stop_internal(op, kind).await
+	/// The state file of a Run's Python session, and the fence beside it that
+	/// refuses a new one.
+	fn python_files(&self, run: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+		let fence = self.scope.run_fence(&self.allocation, run);
+		(fence.with_extension("json"), fence)
 	}
-	async fn stop_preview(&self, op: &str, expected_space: Option<&str>) -> Reply<V> {
-		let _guard = self.execution_lock.lock().await;
-		let path = self.root.join("execution-v2").join(format!("{op}.json"));
-		let record = match read(&path) {
-			Ok(r) => r,
-			Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-				let now = std::time::SystemTime::now()
-					.duration_since(std::time::UNIX_EPOCH)
-					.map_err(|_| unavailable())?
-					.as_secs_f64();
-				let mut refused = json!({
-					"operation_id": op,
-					"kind": "preview",
-					"status": "refused",
-					"terminal_at": now,
-				});
-				if let Some(space) = expected_space {
-					refused["scratch_space_id"] = json!(space);
-				}
-				store(&path, &refused)?;
-				return Ok(json!({
-					"operation_id": op,
-					"status": "cancelled",
-					"outcome": "not_started",
-				}));
-			}
-			Err(_) => return Err(unavailable()),
+	async fn start(&self, session: Session<'_>) -> Reply<CommandResult> {
+		let Session {
+			kind,
+			operation,
+			run,
+			code,
+			cwd,
+			credential,
+		} = session;
+		let request = CommandRequest {
+			operation_id: operation.into(),
+			scratch_space_id: self.allocation.clone(),
+			run_id: run.into(),
+			code,
+			expected_session_id: None,
+			cwd: Some(cwd.unwrap_or_else(|| ".".into())),
+			timeout_seconds: None,
+			background: true,
+			notify_on_exit: false,
+			proxy_credential: credential,
 		};
-		if record["kind"] != "preview" {
-			return Err(failure(Code::CommandConflict));
-		}
-		if let Some(space) = expected_space
-			&& !record["scratch_space_id"].is_null()
-			&& record["scratch_space_id"] != space
-		{
-			return Err(failure(Code::CommandConflict));
-		}
-		if record["status"] == "refused" {
-			return Ok(json!({
-				"operation_id": op,
-				"status": "cancelled",
-				"outcome": "not_started",
-			}));
-		}
-		self.stop_internal(op, "preview").await
+		let start = Start {
+			kind,
+			client_digest: None,
+			session: None,
+		};
+		self.submit(request, start).await
 	}
-	fn session_record(&self, op: &str, kind: &str, target: &Target<'_>) -> Reply<V> {
-		let r = read(&self.root.join("execution-v2").join(format!("{op}.json")))
-			.map_err(|_| unavailable())?;
+	/// The journal record of a session that still serves calls.
+	fn session(&self, operation: &str, kind: &str, target: &Target<'_>) -> Reply<V> {
+		let r = self.scope.record(operation).map_err(|_| unavailable())?;
 		if r["pod_uid"] != target.uid
 			|| r["kind"] != kind
 			|| r["interpreter_stopping"] == true
@@ -253,219 +263,19 @@ impl Controller {
 		}
 		Ok(r)
 	}
-	pub(crate) async fn guest(&self, task: Option<&str>, route: &str, body: Bytes) -> Reply<V> {
-		let mut b: V = serde_json::from_slice(&body).map_err(|_| bad())?;
-		if !b.is_object() {
-			return Err(bad());
-		}
-		if let Some(t) = task {
-			self.bind_task(&b, t, route).await?;
-		} else {
-			if !b["placement"].is_null() {
-				return Err(bad());
-			}
-			if b["scratch_space_id"].is_null() {
-				match route {
-					"mcp/call" | "mcp/stop" => {
-						let op = id(&b, "operation_id")?;
-						let r = read(&self.root.join("execution-v2").join(format!("{op}.json")))
-							.map_err(|_| failure(Code::CommandNotFound))?;
-						b["scratch_space_id"] = r["scratch_space_id"].clone();
-					}
-					"previews/stop" => {
-						let op = id(&b, "operation_id")?;
-						let path = self.root.join("execution-v2").join(format!("{op}.json"));
-						match read(&path) {
-							Ok(r) if !r["scratch_space_id"].is_null() => {
-								b["scratch_space_id"] = r["scratch_space_id"].clone();
-							}
-							Ok(_) => return self.stop_preview(&op, None).await,
-							Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-								return self.stop_preview(&op, None).await;
-							}
-							Err(_) => return Err(unavailable()),
-						}
-					}
-					"files/clear-thread" => {
-						b["scratch_space_id"] = b["settings"]["scratch_space_id"].clone()
-					}
-					_ if route.starts_with("browser/") => {
-						let run = browser_run(&b)?;
-						let link =
-							load(&self.root.join("browser-runs").join(format!("{run}.json")))?;
-						if link.is_none() && route == "browser/stop" {
-							return Ok(json!({"storage_state":null}));
-						}
-						b["scratch_space_id"] = link
-							.ok_or_else(|| failure(Code::BrowserUnavailable))?["scratch_space_id"]
-							.clone();
-					}
-					_ => return Err(bad()),
-				}
-			}
-		}
-		self.execution_scope(&b)?.guest_request(route, b).await
-	}
-	async fn guest_request(&self, route: &str, b: V) -> Reply<V> {
-		let space = allocation(&b)?;
-		let logical = b["placement"]
-			.get("scratch_space_id")
-			.unwrap_or(&b["scratch_space_id"]);
-		if route == "mcp/stop" {
-			let op = id(&b, "operation_id")?;
-			let r = read(&self.root.join("execution-v2").join(format!("{op}.json")))
-				.map_err(|_| failure(Code::CommandNotFound))?;
-			if r["scratch_space_id"] != space {
-				return Err(failure(Code::CommandConflict));
-			}
-		}
-		let stopping = route.ends_with("/stop") || route.ends_with("/stop_run");
-		if !self.admitted()
-			&& !stopping
-			&& !matches!(
-				route,
-				"files/clear-status" | "browser/state" | "browser/address"
-			) {
-			return Err(failure(Code::AdmissionUnverified));
-		}
-		let key = match route.split('/').next() {
-			Some("files") => return self.guest_files(route, &b).await,
-			Some("mcp") if route != "mcp/stop_run" => id(&b, "operation_id")?,
-			Some("previews") => space.clone(),
-			Some("mcp" | "browser" | "python") => format!("{space}:{}", string(&b, "run_id")?),
-			_ => return Err(bad()),
-		};
-		let lock = self.session_lock(key)?;
-		let _serial = if route.ends_with("/call") {
-			lock.try_lock().map_err(|_| {
-				failure(if route.starts_with("mcp") {
-					Code::McpBusy
-				} else {
-					Code::BrowserBusy
-				})
-			})?
-		} else {
-			lock.lock().await
-		};
-		let mut answer = match route {
-			"python/stop" | "mcp/stop_run" => {
-				let _guard = self.execution_lock.lock().await;
-				self.stop_kind(
-					&space,
-					string(&b, "run_id")?,
-					if route == "python/stop" {
-						"python_session"
-					} else {
-						"mcp_session"
-					},
-				)
-				.await?
-			}
-			"mcp/stop" => {
-				self.end_session(&id(&b, "operation_id")?, "mcp_session")
-					.await?
-			}
-			"previews/stop" => {
-				self.stop_preview(&id(&b, "operation_id")?, Some(&space))
-					.await?
-			}
-			"python/start" | "python/cell" => self.python(route, &b, &space).await?,
-			"browser/start" | "browser/call" | "browser/state" | "browser/stop"
-			| "browser/address" => self.browser_session(route, &b, &space).await?,
-			"previews/start" | "mcp/start" | "mcp/call" => self.service(route, &b).await?,
-			_ => return Err(bad()),
-		};
-		if answer["scratch_space_id"] == space {
-			answer["scratch_space_id"] = logical.clone()
-		}
-		Ok(answer)
-	}
-	async fn guest_files(&self, route: &str, b: &V) -> Reply<V> {
-		let op = match route.strip_prefix("files/") {
-			Some("clear-thread") => "clear_thread",
-			Some(
-				op
-				@ ("write" | "read" | "patch" | "manifest" | "usage" | "search" | "clear-status"),
-			) => op,
-			_ => return Err(bad()),
-		};
-		let mut marker = None;
-		if matches!(op, "clear_thread" | "clear-status") && b.get("wipe_ticket").is_some() {
-			let ticket = string(b, "wipe_ticket")?;
-			if ticket.is_empty() || !ticket.bytes().all(|z| z.is_ascii_digit()) {
-				return Err(bad());
-			}
-			let dir = if !b["placement"].is_null() {
-				self.global_root
-					.join("task-pods")
-					.join(id(&b["placement"], "pod_id")?)
-			} else {
-				self.root.join(pod_name(b)?)
-			};
-			let path = dir.join("thread-clears").join(id(b, "thread_id")?);
-			if op == "clear-status" {
-				return Ok(json!(load(&path)?.is_some_and(|v| v == ticket)));
-			}
-			marker = Some(path)
-		} else if op == "clear-status" {
-			return Err(bad());
-		}
-		let guard = self.execution_lock.lock().await;
-		let mut req = b.clone();
-		if op == "clear_thread" {
-			let settings = &b["settings"];
-			let logical = b["placement"]
-				.get("scratch_space_id")
-				.unwrap_or(&b["scratch_space_id"]);
-			if &settings["scratch_space_id"] != logical {
-				return Err(bad());
-			}
-			let claim = if b["placement"].is_null() {
-				pod_name(b)?
-			} else {
-				format!("task-layer-{}", id(&b["placement"], "layer_id")?)
-			};
-			if self
-				.kube
-				.get_claim(&claim)
-				.await
-				.map_err(|_| unavailable())?
-				.is_none()
-			{
-				if let Some(path) = marker {
-					store(&path, &b["wipe_ticket"])?
-				}
-				return Ok(json!({"cleared":true}));
-			}
-			if b["placement"].is_null() {
-				self.ensure_pod(settings).await?;
-			}
-			req = json!({"thread_id":id(b,"thread_id")?});
-		}
-		let target = self.target(b).await?;
-		if matches!(op, "read" | "write" | "patch" | "search") {
-			let path = self
-				.root
-				.join("execution-v2-spaces")
-				.join(format!("{}.json", target.pod));
-			let mut state = read(&path).map_err(|_| unavailable())?;
-			state["last_command_at"] = json!(
-				std::time::SystemTime::now()
-					.duration_since(std::time::UNIX_EPOCH)
-					.map_err(|_| unavailable())?
-					.as_secs_f64()
-			);
-			store(&path, &state)?;
-		}
-		drop(guard);
-		for k in ["placement", "lease_expires_at", "proxy_credential"] {
-			req.as_object_mut().ok_or_else(bad)?.remove(k);
-		}
-		req["scratch_space_id"] = json!(allocation(b)?);
+	/// Run a file operation of the helper on the Task Layer of the running Pod.
+	pub(crate) async fn files<T: DeserializeOwned>(
+		&self,
+		operation: &str,
+		request: &impl serde::Serialize,
+	) -> Reply<T> {
+		let target = self.target().await?;
+		let mut request = json!(request);
+		request["scratch_space_id"] = json!(self.allocation);
 		let response = target
 			.exec(
-				&["files", op, &target.uid],
-				req.to_string().into_bytes(),
+				&["files", operation, &target.uid],
+				request.to_string().into_bytes(),
 				45,
 			)
 			.await
@@ -473,319 +283,650 @@ impl Controller {
 		if let Some(code) = response["error"]["code"].as_str() {
 			return Err(failure(code.into()));
 		}
-		let result = response
-			.get("result")
-			.ok_or_else(|| failure(Code::FileHelperFailed))?
-			.clone();
-		if result["cleared"] == true
-			&& let Some(path) = marker
-		{
-			store(&path, &b["wipe_ticket"])?
-		}
-		Ok(result)
+		typed(response["result"].clone(), Code::FileHelperFailed)
 	}
-	async fn python(&self, route: &str, b: &V, space: &str) -> Reply<V> {
-		let run = string(b, "run_id")?;
-		if run.is_empty() || run.len() > 256 {
-			return Err(bad());
-		}
-		let target = self.target(b).await?;
-		let key = hex::encode(Sha256::digest(format!(
-			"[{}, {}]",
-			json!(space),
-			json!(run)
-		)));
-		let path = self
-			.root
-			.join("execution-v2-python")
-			.join(format!("{key}.json"));
-		if path
-			.with_extension("stopped")
-			.try_exists()
-			.map_err(|_| unavailable())?
+	/// A file operation of an Agent, which keeps the Pod active.
+	async fn agent_files<T: DeserializeOwned>(
+		&self,
+		operation: &str,
+		request: &impl serde::Serialize,
+	) -> Reply<T> {
+		let target = self.target().await?;
 		{
-			return Err(failure(Code::CommandRefused));
+			let _lock = self.scope.execution_lock.lock().await;
+			self.scope.touch(&target.pod, &target.uid)?;
 		}
-		let cell = route == "python/cell";
-		let mut req = b.clone();
-		req["scratch_space_id"] = json!(space);
-		for k in ["placement", "lease_expires_at"] {
-			req.as_object_mut().ok_or_else(bad)?.remove(k);
-		}
-		let digest = request_identity(&req);
-		if cell {
-			let op = id(b, "operation_id")?;
-			if let Some(old) = load(&self.root.join("execution-v2").join(format!("{op}.json")))? {
-				if old["client_digest"] != digest || old["kind"] != "python_cell" {
-					return Err(failure(Code::CommandConflict));
-				}
-				return Ok(crate::execution_pod::public(&old));
-			}
-			if string(b, "code")?.len() > 65536 || b.get("env").is_some_and(|v| v != &json!({})) {
-				return Err(bad());
-			}
-			seconds(b, 600, 86400)?;
-		}
-		let mut prior = load(&path)?;
-		if let Some(record) = &prior {
-			let op = id(record, "operation_id")?;
-			if self.session_record(&op, "python_session", &target).is_err() {
-				let command = read(&self.root.join("execution-v2").join(format!("{op}.json")))
-					.map_err(|_| unavailable())?;
-				if command["pod_uid"] == target.uid && command["status"] == "interrupted" {
-					return Err(failure(Code::SessionInterrupted));
-				}
-				prior = None;
-			}
-		}
-		if let Some(expected) = b.get("expected_session_id").filter(|v| !v.is_null())
-			&& prior
-				.as_ref()
-				.is_none_or(|v| v["operation_id"] != *expected)
+		self.files(operation, request).await
+	}
+	/// The Python session of a Run, started when it has none.
+	async fn python_session(
+		&self,
+		run: &str,
+		expected: Option<Uuid>,
+		credential: Option<EgressCredential>,
+	) -> Reply<PythonSession> {
+		let target = self.target().await?;
+		let (path, _) = self.python_files(run);
+		let mut prior = match load(&path)? {
+			Some(record) => Some(typed::<PythonSession>(record, Code::PodUnavailable)?),
+			None => None,
+		};
+		if let Some(session) = &prior
+			&& self
+				.session(&session.operation_id, "python_session", &target)
+				.is_err()
 		{
+			let r = self
+				.scope
+				.record(&session.operation_id)
+				.map_err(|_| unavailable())?;
+			let stopping = r["interpreter_stopping"] == true && r["terminal_at"].is_null();
+			if r["pod_uid"] == target.uid && (r["status"] == "interrupted" || stopping) {
+				return Err(failure(Code::SessionInterrupted));
+			}
+			prior = None;
+		}
+		let expected = expected.map(|id| id.to_string());
+		if expected.is_some() && prior.as_ref().map(|s| &s.operation_id) != expected.as_ref() {
 			return Err(failure(Code::SessionReset));
 		}
-		let script = format!("python3 -I -c {}", quote(PYTHON));
-		let session = if let Some(v) = prior {
-			v
-		} else {
-			let op = Uuid::new_v4().to_string();
-			let socket = format!("/run/aidash/{op}.sock");
-			self.session_command(
-				b,
-				"python_session",
-				format!("exec {script} serve {socket}"),
-				&op,
-			)
-			.await?;
-			let v = json!({"operation_id":op,"scratch_space_id":space,"run_id":run,"socket_path":socket});
-			store(&path, &v)?;
-			v
-		};
-		if !cell {
+		if let Some(session) = prior {
 			return Ok(session);
 		}
-		let timeout = seconds(b, 600, 86400)?;
-		let cap = self.config["output_bytes"].as_u64().unwrap_or(8388608);
-		let limit = (cap.saturating_sub(4096) / 6).clamp(1, 8388608);
-		let cwd = b["cwd"].as_str().unwrap_or(".");
-		req["code"] = json!(format!(
-			"{script} cell {} {timeout} {limit} {} {}",
-			quote(string(&session, "socket_path")?),
-			quote(&STANDARD.encode(string(b, "code")?)),
-			quote(&STANDARD.encode(cwd))
-		));
-		req["session_operation_id"] = session["operation_id"].clone();
-		req["background"] = json!(false);
-		req.as_object_mut()
-			.ok_or_else(bad)?
-			.remove("proxy_credential");
-		let _guard = self.execution_lock.lock().await;
-		self.submit_internal(req, "python_cell", Some(digest)).await
-	}
-	async fn service(&self, route: &str, b: &V) -> Reply<V> {
-		let op = id(b, "operation_id")?;
-		let target = self.target(b).await?;
-		let socket = format!("/run/aidash/mcp-{op}.sock");
-		if route == "mcp/call" {
-			self.session_record(&op, "mcp_session", &target)?;
-			let t = seconds(b, 60, 3600)?;
-			if !b["message"].is_object() {
-				return Err(bad());
-			}
-			let r = target
-				.client(
-					&[HELPER, "mcp", "call", &socket, &t.to_string()],
-					b["message"].clone(),
-					t + 10,
-				)
-				.await
-				.map_err(|_| failure(Code::McpCallFailed))?;
-			if !r["message"].is_object() {
-				return Err(failure(Code::McpCallFailed));
-			}
-			return Ok(r);
-		}
-		let preview = route == "previews/start";
-		let port = b["port"].to_string();
-		let (kind, code, limit) = if preview {
-			if b["port"] != self.config["preview_port"]
-				|| !b["port"].as_u64().is_some_and(|v| (1..=65535).contains(&v))
-				|| target.ip.parse::<std::net::IpAddr>().is_err()
-			{
-				return Err(bad());
-			}
-			if target.port(&port, "127.0.0.1").await? || target.port(&port, &target.ip).await? {
-				return Err(failure(Code::PreviewStartFailed));
-			}
-			("preview", string(b, "code")?.to_owned(), 60)
-		} else {
-			let dir = string(b, "plugin_data")?;
-			if dir.split('/').any(|p| p == "..")
-				|| (dir.starts_with('/') && dir != "/scratch" && !dir.starts_with("/scratch/"))
-				|| !b["command"].as_array().is_some_and(|a| {
-					!a.is_empty()
-						&& a.iter().all(|v| {
-							v.as_str()
-								.is_some_and(|s| !s.is_empty() && !s.contains('\0'))
-						})
-				}) || !b["env"].as_object().is_some_and(|e| {
-				e.iter().all(|(k, v)| {
-					!k.is_empty()
-						&& !k.contains(['=', '\0'])
-						&& v.as_str().is_some_and(|s| !s.contains('\0'))
-				})
-			}) {
-				return Err(bad());
-			}
-			let cfg = json!({"install":string(b,"install")?,"command":b["command"],"env":b["env"],"plugin_data":dir});
-			(
-				"mcp_session",
-				format!(
-					"exec {HELPER} mcp serve {socket} {}",
-					quote(&cfg.to_string())
-				),
-				300,
-			)
+		let operation = Uuid::new_v4().to_string();
+		let socket = format!("/run/aidash/{operation}.sock");
+		self.start(Session {
+			kind: "python_session",
+			operation: &operation,
+			run,
+			code: format!("exec python3 -I -c {} serve {socket}", quote(PYTHON)),
+			// The interpreter resolves the directory of each cell from `/work`.
+			cwd: None,
+			credential,
+		})
+		.await?;
+		let session = PythonSession {
+			operation_id: operation,
+			scratch_space_id: self.allocation.clone(),
+			run_id: run.into(),
+			socket_path: socket,
 		};
-		self.session_command(b, kind, code, &op).await?;
-		let deadline = Instant::now() + Duration::from_secs(limit);
-		while Instant::now() < deadline && self.session_record(&op, kind, &target).is_ok() {
-			if preview {
-				if target.port(&port, &target.ip).await.unwrap_or(false) {
-					let address = std::net::SocketAddr::new(
-						target.ip.parse().map_err(|_| bad())?,
-						port.parse().map_err(|_| bad())?,
-					);
-					return Ok(json!({"operation_id":op,"address":address}));
-				}
-			} else if target
-				.client(&[HELPER, "mcp", "ping", &socket], V::Null, 5)
-				.await
-				.is_ok_and(|v| v["ready"] == true)
-			{
-				return Ok(json!({"operation_id":op}));
+		store(&path, &json!(session))?;
+		Ok(session)
+	}
+	/// A Run may start Python until its sessions are stopped for good.
+	fn python_open(&self, run: &str) -> Reply<()> {
+		if text(run)?.is_empty() || run.len() > 256 {
+			return Err(bad());
+		}
+		let (_, fence) = self.python_files(run);
+		if fence.try_exists().map_err(|_| unavailable())? {
+			return Err(failure(Code::CommandRefused));
+		}
+		Ok(())
+	}
+	async fn python_cell(&self, mut request: CommandRequest) -> Reply<CommandResult> {
+		self.python_open(&request.run_id)?;
+		let id = operation(&request.operation_id)?.to_owned();
+		request.scratch_space_id.clone_from(&self.allocation);
+		let digest = request_identity(&json!(request));
+		if let Some(old) = load(&self.scope.command_file(&id)?)? {
+			if old["client_digest"] != digest || old["kind"] != "python_cell" {
+				return Err(failure(Code::CommandConflict));
+			}
+			return self.reply(&old);
+		}
+		if text(&request.code)?.len() > 65536 {
+			return Err(bad());
+		}
+		let timeout = seconds(request.timeout_seconds.unwrap_or(600), 86400)?;
+		let credential = request.proxy_credential.take();
+		let session = self
+			.python_session(&request.run_id, request.expected_session_id, credential)
+			.await?;
+		let cap = self.scope.config["output_bytes"]
+			.as_u64()
+			.unwrap_or(8388608);
+		let limit = (cap.saturating_sub(4096) / 6).clamp(1, 8388608);
+		request.code = format!(
+			"python3 -I -c {} cell {} {timeout} {limit} {} {}",
+			quote(PYTHON),
+			quote(&session.socket_path),
+			quote(&STANDARD.encode(&request.code)),
+			quote(&STANDARD.encode(request.cwd.as_deref().unwrap_or(".")))
+		);
+		request.background = false;
+		let start = Start {
+			kind: "python_cell",
+			client_digest: Some(digest),
+			session: Some(session.operation_id),
+		};
+		self.submit(request, start).await
+	}
+	/// Wait until `ready` answers, and stop a session that did not get there.
+	async fn await_session<'a, T>(
+		&self,
+		session: (&str, &'static str),
+		target: &Target<'_>,
+		limit: Duration,
+		otherwise: Code,
+		ready: impl Fn() -> BoxFuture<'a, Option<T>>,
+	) -> Reply<T> {
+		let (operation, kind) = session;
+		let deadline = Instant::now() + limit;
+		while Instant::now() < deadline && self.session(operation, kind, target).is_ok() {
+			if let Some(answer) = ready().await {
+				return Ok(answer);
 			}
 			sleep(Duration::from_millis(500)).await;
 		}
-		self.end_session(&op, kind).await?;
-		Err(failure(if preview {
-			Code::PreviewStartFailed
-		} else {
-			Code::McpStartFailed
-		}))
+		self.scope.stop_operation(operation, kind).await?;
+		Err(failure(otherwise))
 	}
-	async fn browser_session(&self, route: &str, b: &V, space: &str) -> Reply<V> {
-		let run = browser_run(b)?;
-		let path = self.root.join("browser-runs").join(format!("{run}.json"));
-		let old = load(&path)?;
-		if let Some(link) = old {
-			if link["scratch_space_id"] != space {
-				return Err(failure(Code::BrowserUnavailable));
-			}
-			let op = id(&link, "operation_id")?;
-			if route == "browser/stop" {
-				let state = match self.target(b).await {
-					Ok(t) if self.session_record(&op, "mcp_session", &t).is_ok() => t
-						.browser(run, "state", None, V::Null)
-						.await
-						.unwrap_or_default(),
-					_ => V::Null,
-				};
-				self.end_session(&op, "mcp_session").await?;
-				std::fs::remove_file(path).map_err(|_| unavailable())?;
-				return Ok(json!({"storage_state":state["storage_state"]}));
-			}
-			let target = self.target(b).await?;
-			self.session_record(&op, "mcp_session", &target)?;
-			return match route {
-				"browser/start" if !link["handover_token"].is_null() => Ok(
-					json!({"handover_port":link["handover_port"],"handover_token":link["handover_token"],"display":link["display"]}),
-				),
-				"browser/address" if !target.ip.is_empty() => Ok(json!({"address":target.ip})),
-				"browser/state" => {
-					let r = target.browser(run, "state", None, V::Null).await?;
-					if !r["storage_state"].is_object() {
-						return Err(failure(Code::BrowserStateFailed));
-					}
-					Ok(json!({"storage_state":r["storage_state"]}))
-				}
-				"browser/call" => {
-					let tool = string(b, "tool")?;
-					if !tool.strip_prefix("browser_").is_some_and(|s| {
-						(1..=64).contains(&s.len())
-							&& s.bytes().all(|x| x.is_ascii_lowercase() || x == b'_')
-					}) || !b["arguments"].is_object()
-					{
-						return Err(bad());
-					}
-					let r = target
-						.browser(
-							run,
-							"call",
-							Some(seconds(b, 120, 600)?),
-							json!({"tool":tool,"arguments":b["arguments"]}),
-						)
-						.await?;
-					if !r["content"].is_array() || !r["is_error"].is_boolean() {
-						return Err(failure(Code::BrowserCallFailed));
-					}
-					Ok(json!({"content":r["content"],"is_error":r["is_error"]}))
-				}
-				_ => Err(failure(Code::BrowserUnavailable)),
-			};
+	async fn start_mcp(&self, request: McpStartRequest) -> Reply<McpSession> {
+		let id = operation(&request.operation_id)?;
+		let target = self.target().await?;
+		let dir = text(&request.plugin_data)?;
+		let argument = |s: &String| !s.is_empty() && !s.contains('\0');
+		if dir.split('/').any(|p| p == "..")
+			|| (dir.starts_with('/') && dir != "/scratch" && !dir.starts_with("/scratch/"))
+			|| request.command.is_empty()
+			|| !request.command.iter().all(argument)
+			|| request
+				.env
+				.iter()
+				.any(|(k, v)| k.is_empty() || k.contains(['=', '\0']) || v.contains('\0'))
+		{
+			return Err(bad());
 		}
-		if route == "browser/stop" {
-			return Ok(json!({"storage_state":null}));
+		let socket = format!("/run/aidash/mcp-{id}.sock");
+		let config = json!({
+			"install": text(&request.install)?,
+			"command": request.command,
+			"env": request.env,
+			"plugin_data": dir,
+		});
+		self.start(Session {
+			kind: "mcp_session",
+			operation: id,
+			run: &request.run_id,
+			code: format!(
+				"exec {HELPER} mcp serve {socket} {}",
+				quote(&config.to_string())
+			),
+			cwd: None,
+			credential: request.proxy_credential.clone(),
+		})
+		.await?;
+		self.await_session(
+			(id, "mcp_session"),
+			&target,
+			Duration::from_secs(300),
+			Code::McpStartFailed,
+			|| {
+				async {
+					let ping = [HELPER, "mcp", "ping", &socket];
+					let pong = target.client(&ping, V::Null, 5).await.ok()?;
+					(pong["ready"] == true).then(|| McpSession {
+						operation_id: id.into(),
+					})
+				}
+				.boxed()
+			},
+		)
+		.await
+	}
+	async fn start_preview(&self, request: PreviewStartRequest) -> Reply<PreviewTarget> {
+		let id = operation(&request.operation_id)?;
+		let target = self.target().await?;
+		let ip = target
+			.ip
+			.parse::<std::net::IpAddr>()
+			.map_err(|_| unavailable())?;
+		if request.port == 0 || self.scope.config["preview_port"] != request.port {
+			return Err(bad());
 		}
-		if route != "browser/start" {
+		let port = request.port.to_string();
+		if target.port(&port, "127.0.0.1").await? || target.port(&port, &target.ip).await? {
+			return Err(failure(Code::PreviewStartFailed));
+		}
+		self.start(Session {
+			kind: "preview",
+			operation: id,
+			run: &request.run_id,
+			code: text(&request.code)?.to_owned(),
+			cwd: request.cwd.clone(),
+			credential: request.proxy_credential.clone(),
+		})
+		.await?;
+		self.await_session(
+			(id, "preview"),
+			&target,
+			Duration::from_secs(60),
+			Code::PreviewStartFailed,
+			|| {
+				async {
+					let ready = target.port(&port, &target.ip).await.unwrap_or(false);
+					ready.then(|| PreviewTarget {
+						operation_id: id.into(),
+						address: std::net::SocketAddr::new(ip, request.port).to_string(),
+					})
+				}
+				.boxed()
+			},
+		)
+		.await
+	}
+	/// Stop a preview, or refuse one that has not started: its start may still
+	/// be on the way.
+	async fn stop_preview(&self, id: &str) -> Reply<CommandResult> {
+		let path = self.scope.command_file(operation(id)?)?;
+		let record = {
+			let _lock = self.scope.execution_lock.lock().await;
+			match load(&path)? {
+				Some(record) => record,
+				None => {
+					let refused = json!({
+						"operation_id": id,
+						"kind": "preview",
+						"status": "refused",
+						"scratch_space_id": self.allocation,
+						"terminal_at": chrono::Utc::now().timestamp(),
+					});
+					store(&path, &refused)?;
+					refused
+				}
+			}
+		};
+		if record["kind"] == "preview" && record["status"] == "refused" {
+			return self.reply(&json!({
+				"operation_id": id,
+				"status": "cancelled",
+				"outcome": "not_started",
+			}));
+		}
+		self.reply(&self.scope.stop_operation(id, "preview").await?)
+	}
+}
+
+/// The Agent Browser of one Run: the session it runs in, and where its screen
+/// is served once it is ready.
+struct Browser<'a> {
+	at: &'a Bound,
+	run: &'a str,
+	link: std::path::PathBuf,
+}
+impl Bound {
+	fn browser<'a>(&'a self, run: &'a str) -> Reply<Browser<'a>> {
+		let run = browser_run(run)?;
+		Ok(Browser {
+			at: self,
+			run,
+			link: self
+				.scope
+				.root
+				.join("browser-runs")
+				.join(format!("{run}.json")),
+		})
+	}
+}
+impl Browser<'_> {
+	/// The browser's Pod and what is known about its screen.
+	async fn live(&self) -> Reply<(Target<'_>, V)> {
+		let link = load(&self.link)?.ok_or_else(|| failure(Code::BrowserUnavailable))?;
+		let target = self.at.target().await?;
+		let id = link["operation_id"].as_str().ok_or_else(unavailable)?;
+		self.at.session(id, "mcp_session", &target)?;
+		Ok((target, link))
+	}
+	async fn start(&self, request: &BrowserStartRequest) -> Reply<BrowserStarted> {
+		if load(&self.link)?.is_some() {
+			let (_, link) = self.live().await?;
+			return typed(link, Code::BrowserUnavailable);
+		}
+		let target = self.at.target().await?;
+		let id = operation(&request.operation_id)?;
+		let port = self.at.scope.config["handover_port"]
+			.as_u64()
+			.and_then(|port| u16::try_from(port).ok())
+			.unwrap_or(6080);
+		let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+		self.at
+			.start(Session {
+				kind: "mcp_session",
+				operation: id,
+				run: self.run,
+				code: format!("exec {} browser session {}", crate::SANDBOX_TOOLS, self.run),
+				cwd: None,
+				credential: Some(EgressCredential(request.proxy_credential.clone())),
+			})
+			.await?;
+		store(&self.link, &json!({"operation_id":id}))?;
+		let settings =
+			json!({"token":token,"handover_port":port,"storage_state":request.storage_state});
+		let prepared = target.browser(self.run, "prepare", None, settings).await;
+		let limit = Duration::from_secs(if prepared.is_ok() { 180 } else { 0 });
+		let started = self
+			.at
+			.await_session(
+				(id, "mcp_session"),
+				&target,
+				limit,
+				Code::BrowserStartFailed,
+				|| {
+					async {
+						let status = target.browser(self.run, "status", None, V::Null).await;
+						let status = status.ok()?;
+						match status["state"].as_str() {
+							Some("ready") => Some(Ok(BrowserStarted {
+								handover_port: port,
+								handover_token: token.clone(),
+								display: status["display"].as_str().unwrap_or_default().into(),
+							})),
+							Some("failed") => Some(Err(failure(Code::BrowserStartFailed))),
+							_ => None,
+						}
+					}
+					.boxed()
+				},
+			)
+			.await;
+		match started {
+			Ok(Ok(started)) => {
+				let mut link = json!(started);
+				link["operation_id"] = json!(id);
+				store(&self.link, &link)?;
+				Ok(started)
+			}
+			Ok(Err(failed)) => {
+				self.end(id).await?;
+				Err(failed)
+			}
+			Err(failed) => {
+				// `await_session` stopped it, unless its stop is unconfirmed.
+				if *failed.code() == Code::BrowserStartFailed {
+					self.forget()?;
+				}
+				Err(failed)
+			}
+		}
+	}
+	async fn call(&self, request: &BrowserCallRequest) -> Reply<BrowserCallResult> {
+		let (target, _) = self.live().await?;
+		if !request.tool.strip_prefix("browser_").is_some_and(|s| {
+			(1..=64).contains(&s.len()) && s.bytes().all(|x| x.is_ascii_lowercase() || x == b'_')
+		}) || !request.arguments.is_object()
+		{
+			return Err(bad());
+		}
+		let r = target
+			.browser(
+				self.run,
+				"call",
+				Some(BROWSER_CALL_SECONDS),
+				json!({"tool":request.tool,"arguments":request.arguments}),
+			)
+			.await?;
+		if !r["content"].is_array() || !r["is_error"].is_boolean() {
+			return Err(failure(Code::BrowserCallFailed));
+		}
+		typed(r, Code::BrowserCallFailed)
+	}
+	async fn state(&self) -> Reply<BrowserState> {
+		let (target, _) = self.live().await?;
+		let r = target.browser(self.run, "state", None, V::Null).await?;
+		if !r["storage_state"].is_object() {
+			return Err(failure(Code::BrowserStateFailed));
+		}
+		typed(r, Code::BrowserStateFailed)
+	}
+	async fn address(&self) -> Reply<Address> {
+		let (target, _) = self.live().await?;
+		if target.ip.is_empty() {
 			return Err(failure(Code::BrowserUnavailable));
 		}
-		let target = self.target(b).await?;
-		let op = id(b, "operation_id")?;
-		let port = self.config["handover_port"].as_u64().unwrap_or(6080);
-		let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-		self.session_command(
-			b,
-			"mcp_session",
-			format!("exec {} browser session {run}", crate::SANDBOX_TOOLS),
-			&op,
-		)
-		.await?;
-		let mut link = json!({"operation_id":op,"scratch_space_id":space});
-		store(&path, &link)?;
-		if target
-			.browser(
-				run,
-				"prepare",
-				None,
-				json!({"token":token,"handover_port":port,"storage_state":b["storage_state"]}),
-			)
-			.await
-			.is_ok()
-		{
-			let deadline = Instant::now() + Duration::from_secs(180);
-			while Instant::now() < deadline
-				&& self.session_record(&op, "mcp_session", &target).is_ok()
-			{
-				if let Ok(status) = target.browser(run, "status", None, V::Null).await {
-					if status["state"] == "failed" {
-						break;
-					}
-					if status["state"] == "ready" {
-						let answer = json!({"handover_port":port,"handover_token":token,"display":status["display"]});
-						link.as_object_mut()
-							.ok_or_else(bad)?
-							.extend(answer.as_object().ok_or_else(bad)?.clone());
-						store(&path, &link)?;
-						return Ok(answer);
-					}
-				}
-				sleep(Duration::from_millis(500)).await;
+		Ok(Address { address: target.ip })
+	}
+	/// Stop the browser and hand over what it held, if it still answers.
+	async fn stop(&self) -> Reply<BrowserStopped> {
+		let Some(link) = load(&self.link)? else {
+			return Ok(BrowserStopped {
+				storage_state: None,
+			});
+		};
+		let id = link["operation_id"].as_str().ok_or_else(unavailable)?;
+		let held = self.state().await.ok().map(|state| state.storage_state);
+		self.end(id).await?;
+		Ok(BrowserStopped {
+			storage_state: held,
+		})
+	}
+	/// The link is what finds the browser again, so it stays until the stop is
+	/// proven.
+	async fn end(&self, id: &str) -> Reply<()> {
+		let deadline = Instant::now() + BROWSER_STOP;
+		loop {
+			let record = self.at.scope.stop_operation(id, "mcp_session").await?;
+			if !crate::execution_pod::active(&record) {
+				return self.forget();
 			}
+			if Instant::now() >= deadline {
+				return Err(failure(Code::StopFailed));
+			}
+			sleep(Duration::from_millis(200)).await;
 		}
-		self.end_session(&op, "mcp_session").await?;
-		std::fs::remove_file(path).map_err(|_| unavailable())?;
-		Err(failure(Code::BrowserStartFailed))
+	}
+	fn forget(&self) -> Reply<()> {
+		std::fs::remove_file(&self.link).map_err(|_| unavailable())
+	}
+}
+
+#[async_trait::async_trait]
+impl GuestControl for Controller {
+	async fn write_file(
+		&self,
+		task: Uuid,
+		call: TaskRequest<FileWriteRequest>,
+	) -> Reply<FileWriteResult> {
+		let (at, request) = self.bind(task, call, Gate::Admission).await?;
+		at.agent_files("write", &request).await
+	}
+	async fn read_file(&self, task: Uuid, call: TaskRequest<FileReadRequest>) -> Reply<FileChunk> {
+		let (at, request) = self.bind(task, call, Gate::Admission).await?;
+		at.agent_files("read", &request).await
+	}
+	async fn patch_files(
+		&self,
+		task: Uuid,
+		call: TaskRequest<FilePatchRequest>,
+	) -> Reply<FilePatchResult> {
+		let (at, request) = self.bind(task, call, Gate::Admission).await?;
+		at.agent_files("patch", &request).await
+	}
+	async fn search_files(
+		&self,
+		task: Uuid,
+		call: TaskRequest<FileSearchRequest>,
+	) -> Reply<FileSearchResult> {
+		let (at, request) = self.bind(task, call, Gate::Admission).await?;
+		at.agent_files("search", &request).await
+	}
+	async fn list_files(
+		&self,
+		task: Uuid,
+		call: TaskRequest<FileManifestRequest>,
+	) -> Reply<FileManifestResult> {
+		let (at, request) = self.bind(task, call, Gate::Admission).await?;
+		at.files("manifest", &request).await
+	}
+	async fn layer_usage(&self, task: Uuid, call: TaskRequest<SpaceRequest>) -> Reply<Usage> {
+		self.used_storage(task, call).await
+	}
+	async fn thread_status(
+		&self,
+		task: Uuid,
+		call: TaskRequest<ClearStatus>,
+	) -> Reply<ThreadWipeProbe> {
+		self.probe_thread(task, call).await
+	}
+	async fn clear_thread(&self, task: Uuid, call: TaskRequest<ClearThread>) -> Reply<Cleared> {
+		self.wipe_thread(task, call).await
+	}
+	async fn start_python(
+		&self,
+		task: Uuid,
+		call: TaskRequest<PythonStartRequest>,
+	) -> Reply<PythonSession> {
+		let (at, request) = self.bind(task, call, Gate::Admission).await?;
+		let lock = at.run_lock(&request.run_id)?;
+		let _serial = lock.lock().await;
+		at.python_open(&request.run_id)?;
+		let mut session = at
+			.python_session(&request.run_id, None, request.proxy_credential)
+			.await?;
+		session.scratch_space_id = at.space;
+		Ok(session)
+	}
+	async fn run_cell(
+		&self,
+		task: Uuid,
+		call: TaskRequest<CommandRequest>,
+	) -> Reply<CommandResult> {
+		let (at, request) = self.bind(task, call, Gate::Admission).await?;
+		let lock = at.run_lock(&request.run_id)?;
+		let _serial = lock.lock().await;
+		at.python_cell(request).await
+	}
+	async fn stop_python(&self, task: Uuid, call: TaskRequest<RunRequest>) -> Reply<Stopped> {
+		self.stop_sessions(task, call, "python_session").await
+	}
+	async fn start_mcp(&self, task: Uuid, call: TaskRequest<McpStartRequest>) -> Reply<McpSession> {
+		let (at, request) = self.bind(task, call, Gate::Admission).await?;
+		let lock = self.session_lock(operation(&request.operation_id)?.into())?;
+		let _serial = lock.lock().await;
+		at.start_mcp(request).await
+	}
+	async fn call_mcp(&self, task: Uuid, call: TaskRequest<McpCallRequest>) -> Reply<McpReply> {
+		let (at, request) = self.bind(task, call, Gate::Admission).await?;
+		let id = operation(&request.operation_id)?;
+		let lock = self.session_lock(id.into())?;
+		let _serial = lock.try_lock().map_err(|_| failure(Code::McpBusy))?;
+		let target = at.target().await?;
+		at.session(id, "mcp_session", &target)?;
+		let limit = seconds(request.timeout_seconds, 3600)?;
+		if !request.message.is_object() {
+			return Err(bad());
+		}
+		let socket = format!("/run/aidash/mcp-{id}.sock");
+		let args = [HELPER, "mcp", "call", &socket, &limit.to_string()];
+		let r = target
+			.client(&args, request.message.clone(), limit + 10)
+			.await
+			.map_err(|_| failure(Code::McpCallFailed))?;
+		if !r["message"].is_object() {
+			return Err(failure(Code::McpCallFailed));
+		}
+		Ok(McpReply {
+			ready: r["ready"] == true,
+			result: McpCallResult {
+				message: r["message"].clone(),
+			},
+		})
+	}
+	async fn stop_mcp(
+		&self,
+		task: Uuid,
+		call: TaskRequest<OperationRequest>,
+	) -> Reply<CommandResult> {
+		let (at, request) = self.bind(task, call, Gate::Placement).await?;
+		let id = operation(&request.operation_id)?;
+		let lock = self.session_lock(id.into())?;
+		let _serial = lock.lock().await;
+		at.reply(&at.scope.stop_operation(id, "mcp_session").await?)
+	}
+	async fn stop_run_mcp(&self, task: Uuid, call: TaskRequest<RunRequest>) -> Reply<Stopped> {
+		self.stop_sessions(task, call, "mcp_session").await
+	}
+	async fn start_browser(
+		&self,
+		task: Uuid,
+		call: TaskRequest<BrowserStartRequest>,
+	) -> Reply<BrowserStarted> {
+		let (at, request) = self.bind(task, call, Gate::Admission).await?;
+		let lock = at.run_lock(&request.run_id)?;
+		let _serial = lock.lock().await;
+		at.browser(&request.run_id)?.start(&request).await
+	}
+	async fn call_browser(
+		&self,
+		task: Uuid,
+		call: TaskRequest<BrowserCallRequest>,
+	) -> Reply<BrowserCallResult> {
+		let (at, request) = self.bind(task, call, Gate::Admission).await?;
+		let lock = at.run_lock(&request.run_id)?;
+		let _serial = lock.try_lock().map_err(|_| failure(Code::BrowserBusy))?;
+		at.browser(&request.run_id)?.call(&request).await
+	}
+	async fn browser_state(
+		&self,
+		task: Uuid,
+		call: TaskRequest<BrowserRequest>,
+	) -> Reply<BrowserState> {
+		let (at, request) = self.bind(task, call, Gate::Placement).await?;
+		let lock = at.run_lock(&request.run_id)?;
+		let _serial = lock.lock().await;
+		at.browser(&request.run_id)?.state().await
+	}
+	async fn browser_address(&self, task: Uuid, call: TaskRequest<RunRequest>) -> Reply<Address> {
+		let (at, request) = self.bind(task, call, Gate::Placement).await?;
+		let lock = at.run_lock(&request.run_id)?;
+		let _serial = lock.lock().await;
+		at.browser(&request.run_id)?.address().await
+	}
+	async fn stop_browser(
+		&self,
+		task: Uuid,
+		call: TaskRequest<BrowserRequest>,
+	) -> Reply<BrowserStopped> {
+		let (at, request) = self.bind(task, call, Gate::Placement).await?;
+		let lock = at.run_lock(&request.run_id)?;
+		let _serial = lock.lock().await;
+		at.browser(&request.run_id)?.stop().await
+	}
+	async fn start_preview(
+		&self,
+		task: Uuid,
+		call: TaskRequest<PreviewStartRequest>,
+	) -> Reply<PreviewTarget> {
+		let (at, request) = self.bind(task, call, Gate::Admission).await?;
+		let lock = self.session_lock(at.allocation.clone())?;
+		let _serial = lock.lock().await;
+		at.start_preview(request).await
+	}
+	async fn stop_preview(
+		&self,
+		task: Uuid,
+		call: TaskRequest<OperationRequest>,
+	) -> Reply<CommandResult> {
+		let (at, request) = self.bind(task, call, Gate::Placement).await?;
+		let lock = self.session_lock(at.allocation.clone())?;
+		let _serial = lock.lock().await;
+		at.stop_preview(&request.operation_id).await
+	}
+}
+impl Controller {
+	/// Stop the sessions of one kind that a Run holds.
+	async fn stop_sessions(
+		&self,
+		task: Uuid,
+		call: TaskRequest<RunRequest>,
+		kind: &str,
+	) -> Reply<Stopped> {
+		let (at, request) = self.bind(task, call, Gate::Placement).await?;
+		let lock = at.run_lock(&request.run_id)?;
+		let _serial = lock.lock().await;
+		at.scope
+			.stop_matching(&request.run_id, "stopped", |r| r["kind"] == kind)
+			.await
 	}
 }
