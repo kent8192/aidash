@@ -3427,6 +3427,7 @@ impl<'a> Executor<'a> {
 						probe.journal_tools = journal_tools;
 						probe.rebuild = compatibility_rebuild
 							|| cache::skill_rendering_changed(&probe.previous, &run.context);
+						probe.isolated_reading = isolated;
 						probe.strict = cache_features.rendering;
 					}
 					let progress = std::sync::Arc::new(progress);
