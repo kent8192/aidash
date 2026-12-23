@@ -221,7 +221,7 @@ def test_supervise():
             os.kill(supervisor, signal.SIGSTOP)
             try:
                 (root / 'work/go').touch()
-                until(lambda: ended(shell))
+                until(lambda pid=shell: ended(pid))
                 if seconds == '4':
                     time.sleep(4)
                 else:
