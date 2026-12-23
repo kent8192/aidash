@@ -279,7 +279,10 @@ async function mockTenantAppsDashboard(
               cron: { expression: "0 9 * * 1", time_zone: "Asia/Tokyo" },
             },
           },
-          triggers: [{ kind: "duty_completed", source_duty_id: "duty-1" }],
+          triggers: [
+            { kind: "duty_completed", source_duty_id: "duty-1" },
+            { kind: "node_event", allow_own_events: true },
+          ],
         },
       });
     }
@@ -546,10 +549,19 @@ test("an app sets up a Duty only after the person read it and chose an Agent", a
     dialog.getByText("when a Task of another Duty ends"),
   ).toBeVisible();
   // Everything the Duty will do is on the screen before it can be created.
-  await expect(dialog.getByText("Watch the invoices board.")).toBeVisible();
-  await expect(dialog.getByText("acme/invoice-board.sort@1.0.0")).toBeVisible();
+  await expect(
+    dialog.getByText("Watch the invoices board.", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    dialog.getByText("acme/invoice-board.sort@1.0.0", { exact: true }),
+  ).toBeVisible();
   await dialog.getByText("Code that checks on a schedule").click();
-  await expect(dialog.getByText("print([])")).toBeVisible();
+  await expect(dialog.getByText("print([])").first()).toBeVisible();
+  await expect(
+    dialog.getByText("when any Node sends it an event"),
+  ).toBeVisible();
+  await dialog.getByText("Every setting").click();
+  await expect(dialog.getByText('"allow_own_events": true')).toBeVisible();
   const create = dialog.getByRole("button", { name: "Create" });
   await expect(create).toBeDisabled();
   await dialog.getByLabel("Agent ID").fill("clerk");

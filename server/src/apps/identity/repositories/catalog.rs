@@ -70,11 +70,59 @@ async fn document(access: &mut Access, reference: &EntityRef) -> Result<Option<V
 		return Ok(None);
 	};
 	if aidash_application::registry::system::is_builtin_app_tool(&entry)
-		|| own_document(access, &app).await?.is_some()
+		|| (!decided_alone(access, reference).await? && own_document(access, &app).await?.is_some())
 	{
 		return Ok(Some(serde_json::to_value(entry)?));
 	}
 	Ok(None)
+}
+
+/// Whether someone decided this version's approval on the Node by itself. A
+/// withdrawal of one bundled tool then stands beside its app's approval.
+async fn decided_alone(access: &mut Access, reference: &EntityRef) -> Result<bool> {
+	let node = access.catalog_node().await?;
+	let row: Option<bool> = crate::database::native::query_scalar(
+		&Query::select()
+			.column(Alias::new("enabled"))
+			.from(Alias::new("authorization_catalog"))
+			.and_where(
+				Expr::col(Alias::new("tenant")).eq(Expr::value(access.identity.tenant.as_str())),
+			)
+			.and_where(Expr::col(Alias::new("entry_id")).eq(Expr::value(reference.id.as_str())))
+			.and_where(
+				Expr::col(Alias::new("entry_version")).eq(Expr::value(reference.version.as_str())),
+			)
+			.and_where(Expr::col(Alias::new("node")).eq(Expr::value(node.as_str())))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **access.tx)
+	.await?;
+	Ok(row.is_some())
+}
+
+/// The Marketplace app whose version bundles `reference`, if one does.
+async fn marketplace_app_of(
+	access: &mut Access,
+	reference: &EntityRef,
+) -> Result<Option<EntityRef>> {
+	let reserved = ["aidash.", "core.", "provider."];
+	if !reference.id.contains('.') || reserved.iter().any(|p| reference.id.starts_with(p)) {
+		return Ok(None);
+	}
+	let entry = crate::apps::registry::models::Definition::read_in_unlocked(
+		&mut **access.tx,
+		&reference.id,
+		&reference.version,
+	)
+	.await?;
+	Ok(entry
+		.filter(|entry| entry.kind == "tool")
+		.and_then(|entry| {
+			aidash_domain::tool::script::ScriptToolConfig::from_tool(&entry.config)
+				.ok()
+				.flatten()
+		})
+		.and_then(|config| config.bundled_app))
 }
 
 async fn own_document(access: &mut Access, reference: &EntityRef) -> Result<Option<Value>> {
@@ -378,6 +426,62 @@ async fn system_document(
 	}
 	Ok(serde_json::to_value(entry)?)
 }
+impl NativeCatalog<'_> {
+	/// Whether the restriction on this version's own approval lets the user in.
+	async fn permits_own_restriction(
+		&mut self,
+		reference: &EntityRef,
+		direct_user: &str,
+	) -> aidash_application::Result<bool> {
+		let node = self.0.catalog_node().await?;
+		// Each user is still judged below. What one walk remembers is the restriction.
+		let restriction = match self
+			.0
+			.state_restriction(node.as_str(), reference)
+			.or_else(|| self.0.read_lookups.restriction(node.as_str(), reference))
+		{
+			Some(restriction) => restriction,
+			None => {
+				let restriction: Option<Value> = crate::database::native::query_scalar(
+					&Query::select()
+						.column(Alias::new("restriction"))
+						.from(Alias::new("authorization_catalog"))
+						.and_where(Expr::col(Alias::new("tenant")).eq(Expr::cust("$1")))
+						.and_where(Expr::col(Alias::new("entry_id")).eq(Expr::cust("$2")))
+						.and_where(Expr::col(Alias::new("entry_version")).eq(Expr::cust("$3")))
+						.and_where(Expr::col(Alias::new("node")).eq(Expr::cust("$4")))
+						.and_where(Expr::col(Alias::new("enabled")))
+						.to_string(PostgresQueryBuilder),
+				)
+				.bind(&self.0.identity.tenant)
+				.bind(&reference.id)
+				.bind(&reference.version)
+				.bind(node.as_str())
+				.scalar_optional(&mut **self.0.tx)
+				.await?;
+				self.0
+					.read_lookups
+					.remember_restriction(node.as_str(), reference, &restriction);
+				restriction
+			}
+		};
+		let Some(restriction) = restriction.filter(|value| !value.is_null()) else {
+			return Ok(true);
+		};
+		let restriction: CatalogRestriction =
+			serde_json::from_value(restriction).map_err(aidash_application::Error::from)?;
+		let groups = self
+			.0
+			.snapshot
+			.bundle
+			.subjects
+			.get(direct_user)
+			.map(|subject| subject.groups.clone())
+			.unwrap_or_default();
+		Ok(restriction.allows(direct_user, &groups))
+	}
+}
+
 #[async_trait]
 impl CatalogScope for NativeCatalog<'_> {
 	fn tenant(&self) -> &str {
@@ -436,52 +540,15 @@ impl CatalogScope for NativeCatalog<'_> {
 		reference: &EntityRef,
 		direct_user: &str,
 	) -> aidash_application::Result<bool> {
-		let node = self.0.catalog_node().await?;
-		// Each user is still judged below. What one walk remembers is the restriction.
-		let restriction = match self
-			.0
-			.state_restriction(node.as_str(), reference)
-			.or_else(|| self.0.read_lookups.restriction(node.as_str(), reference))
-		{
-			Some(restriction) => restriction,
-			None => {
-				let restriction: Option<Value> = crate::database::native::query_scalar(
-					&Query::select()
-						.column(Alias::new("restriction"))
-						.from(Alias::new("authorization_catalog"))
-						.and_where(Expr::col(Alias::new("tenant")).eq(Expr::cust("$1")))
-						.and_where(Expr::col(Alias::new("entry_id")).eq(Expr::cust("$2")))
-						.and_where(Expr::col(Alias::new("entry_version")).eq(Expr::cust("$3")))
-						.and_where(Expr::col(Alias::new("node")).eq(Expr::cust("$4")))
-						.and_where(Expr::col(Alias::new("enabled")))
-						.to_string(PostgresQueryBuilder),
-				)
-				.bind(&self.0.identity.tenant)
-				.bind(&reference.id)
-				.bind(&reference.version)
-				.bind(node.as_str())
-				.scalar_optional(&mut **self.0.tx)
-				.await?;
-				self.0
-					.read_lookups
-					.remember_restriction(node.as_str(), reference, &restriction);
-				restriction
-			}
-		};
-		let Some(restriction) = restriction.filter(|value| !value.is_null()) else {
-			return Ok(true);
-		};
-		let restriction: CatalogRestriction =
-			serde_json::from_value(restriction).map_err(aidash_application::Error::from)?;
-		let groups = self
-			.0
-			.snapshot
-			.bundle
-			.subjects
-			.get(direct_user)
-			.map(|subject| subject.groups.clone())
-			.unwrap_or_default();
-		Ok(restriction.allows(direct_user, &groups))
+		if !self.permits_own_restriction(reference, direct_user).await? {
+			return Ok(false);
+		}
+		// A bundled tool is approved with its app version, so whoever that
+		// approval leaves out may not use the tool either.
+		match marketplace_app_of(self.0, reference).await? {
+			Some(app) => self.permits_own_restriction(&app, direct_user).await,
+			None => Ok(true),
+		}
 	}
 	fn admitted(&self, reference: &EntityRef, action: &str) -> Option<Entry> {
 		// Approval caching does not pin a Tenant's execution settings.

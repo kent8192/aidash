@@ -21,6 +21,8 @@ use uuid::Uuid;
 
 /// The blank every template has: the Node its Duty works in.
 const NODE: &str = "node";
+/// Stands for the Node while a template is only tried out.
+const SAMPLE_NODE: &str = "able-oak-abcd1234";
 /// The blank a trigger with `for_each` has: the item it is made for.
 const ITEM: &str = "item";
 /// The longest text one parameter takes, in characters.
@@ -236,7 +238,7 @@ impl AppDutyTemplate {
 				template.id, template.version
 			)));
 		}
-		let mut blanks = Blanks::from([(NODE.into(), "sample".into())]);
+		let mut blanks = Blanks::from([(NODE.into(), SAMPLE_NODE.into())]);
 		for (name, parameter) in &template.parameters {
 			parameter
 				.check(name)
@@ -244,7 +246,7 @@ impl AppDutyTemplate {
 			blanks.insert(name.clone(), parameter.sample());
 		}
 		template
-			.fill(manifest, "sample", blanks)
+			.fill(manifest, SAMPLE_NODE, blanks)
 			.map_err(|error| named(error.to_string()))?;
 		Ok(template)
 	}

@@ -169,6 +169,23 @@ export function AppDutyDialog({
                 </pre>
               </details>
             ))}
+            {/* Whatever the digest covers can be read, also what no line above
+                puts in words. */}
+            <details className="rounded-md border border-border px-3 py-2 text-xs">
+              <summary className="cursor-pointer font-medium">
+                {copy.dutySettings}
+              </summary>
+              <pre className="mt-2 max-h-60 overflow-auto font-mono">
+                {JSON.stringify(
+                  {
+                    duty: draft.data.definition,
+                    triggers: draft.data.triggers,
+                  },
+                  null,
+                  2,
+                )}
+              </pre>
+            </details>
             {staffing.loading && <Loading />}
             {staffing.fields}
             <Hint>{copy.dutyAsYou}</Hint>
