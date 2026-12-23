@@ -106,7 +106,9 @@ pub(super) fn submit(
 		.get(who)
 		.and_then(ItemParticipant::source)
 		.filter(|s| s.run == run.id && s.task == run.task_id)
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		))?;
 	if op != "work_return"
 		|| input.get("files").is_some()
 		|| !input["result"].is_null()
@@ -125,11 +127,11 @@ pub(super) fn submit(
 	let page = selector["page"]
 		.as_u64()
 		.and_then(|n| u32::try_from(n).ok())
-		.ok_or(Error::Forbidden)?;
+		.ok_or_else(|| Error::Invalid("the page selector needs a page number".into()))?;
 	let text = input["content"]
 		.as_str()
 		.filter(|t| !t.trim().is_empty())
-		.ok_or(Error::Forbidden)?;
+		.ok_or_else(|| Error::Invalid("the reading needs content".into()))?;
 	let key = (source.to_owned(), page);
 	if !pages(exec, who).contains(&key)
 		|| !run.context.independent_pages.contains(&(target, page))

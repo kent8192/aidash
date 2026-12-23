@@ -71,7 +71,9 @@ pub(crate) async fn request(
 	let owner = access.thread(thread).await?.attributes["owner"] == access.identity.subject;
 	if !owner && visible_cards(access, thread, &state.subnodes).await?.len() != state.subnodes.len()
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		));
 	}
 	let (run, task) = channels::root_execution_in(access, thread)
 		.await?
@@ -188,7 +190,9 @@ pub(crate) async fn complete(
 	if !aidash_domain::tool::conductor::uses_playbooks(&run.agent_version)
 		|| !run.is_local(f.config.deployment.as_str())
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::LocalRunOnly,
+		));
 	}
 	let mut state = read(&mut **access.tx, run.thread_id).await?;
 	let pending = state
@@ -245,7 +249,9 @@ pub(crate) async fn complete(
 				.await?
 				.len() != state.subnodes.len()
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			));
 		}
 		let mut scope = TenantRegistration {
 			access: &mut requester,

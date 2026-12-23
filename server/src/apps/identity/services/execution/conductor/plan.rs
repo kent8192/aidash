@@ -735,7 +735,10 @@ pub(crate) async fn require_finished(
 		.fetch_one(&mut *tx)
 		.await?;
 		for (id, entry) in required {
-			let subnode = state.subnodes.get(id).copied().ok_or(Error::Forbidden)?;
+			let subnode =
+				state.subnodes.get(id).copied().ok_or_else(|| {
+					Error::Internal("a required plan entry has no Subnode".into())
+				})?;
 			let team = &teams[&subnode];
 			let producers = team
 				.runtime
@@ -862,7 +865,9 @@ async fn member_details(
 		.filter(|(_, _, run)| run.is_some_and(|id| interventions.contains_key(&id)));
 	let mut details = Vec::new();
 	for (index, (id, agent, member_run_id)) in local.chain(nodes).chain(internal).enumerate() {
-		let (task, completion) = attempts.get(&id).ok_or(Error::Forbidden)?;
+		let (task, completion) = attempts
+			.get(&id)
+			.ok_or_else(|| Error::Internal("a plan participant has no recorded attempt".into()))?;
 		let member_run = member_run_id.and_then(|rid| runs.get(&rid));
 		let read_threads: Vec<Uuid> = member_run
 			.map(|run| run.thread_id)
@@ -3108,7 +3113,11 @@ async fn apply_next_group(
 	for (id, (mut document, team, messages, node_inputs, previous)) in checked {
 		access.context.clone_from(&root_context);
 		access.subjects.clone_from(&root_subjects);
-		let entry = state.plan.entries.get_mut(id).ok_or(Error::Forbidden)?;
+		let entry = state
+			.plan
+			.entries
+			.get_mut(id)
+			.ok_or_else(|| Error::Internal("an applied plan entry is missing".into()))?;
 		entry.task.topology = Some(document.clone());
 		let subnode = if let Some(subnode) = state.subnodes.get(id) {
 			teams::require_open_root(access, *subnode).await?;
@@ -3798,7 +3807,9 @@ pub(super) async fn observe(
 			&access.journal_cache,
 		)
 		.await?;
-		let creator = duty.created_by_run_id.ok_or(Error::Forbidden)?;
+		let creator = duty.created_by_run_id.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 		let owned = teams.values().any(|team| {
 			team.runtime
 				.members

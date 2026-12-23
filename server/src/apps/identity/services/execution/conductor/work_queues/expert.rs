@@ -1022,7 +1022,9 @@ impl AskDelivery {
 		{
 			let delivery: Self = serde_json::from_str(payload)?;
 			if delivery.task != task || delivery.delivery_kind != DeliveryKind::Initial {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				));
 			}
 			delivery.record(tx, run, key).await?;
 		}
@@ -1285,15 +1287,19 @@ async fn verify_redelivery_reads(
 	match check {
 		Ok(RedeliveryReadCheck::Allowed) => Ok(RedeliveryReadCheck::Allowed),
 		Ok(refused @ RedeliveryReadCheck::Refused(_)) => {
-			if let unavailable @ Error::NodeUnreachable { .. } =
-				view.named_since(mark, Error::Forbidden)
-			{
+			if let unavailable @ Error::NodeUnreachable { .. } = view.named_since(
+				mark,
+				Error::ForbiddenBecause(aidash_domain::ForbiddenReason::ReadRecheckFailed),
+			) {
 				return Err(unavailable);
 			}
 			Ok(refused)
 		}
 		Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
-			let err = view.named_since(mark, Error::Forbidden);
+			let err = view.named_since(
+				mark,
+				Error::ForbiddenBecause(aidash_domain::ForbiddenReason::ReadRecheckFailed),
+			);
 			if let Error::NodeUnreachable { .. } = err {
 				return Err(err);
 			}
