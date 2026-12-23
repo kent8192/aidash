@@ -1128,7 +1128,14 @@ test("an app is approved only after its empty Agent place is filled in", async (
     (route) =>
       route.request().method() === "GET"
         ? route.fulfill({
-            json: [{ entry: ref("checker"), enabled: true, revision: 1 }],
+            json: [
+              {
+                entry_id: "checker",
+                entry_version: "1.0.0",
+                enabled: true,
+                revision: 1,
+              },
+            ],
           })
         : route.fallback(),
   );
@@ -1142,12 +1149,12 @@ test("an app is approved only after its empty Agent place is filled in", async (
   await expect(review).toContainText("sales");
   await expect(review).toContainText("send");
   await expect(
-    review.getByRole("region", { name: "Agents it asks" }),
+    review.getByRole("region", { name: "Agents the app asks" }),
   ).toContainText("payer");
   const submit = review.getByRole("button", { name: /Approve selected/ });
   await expect(submit).toBeDisabled();
   await review
-    .getByLabel("Agent for: Checks the invoice")
+    .getByLabel("Agent for “Checks the invoice”")
     .selectOption("checker");
   await submit.click();
   await expect.poll(() => decisions.length).toBe(1);

@@ -151,6 +151,12 @@ pub(crate) async fn settle_approvals(
 			continue;
 		};
 		if approval.enabled {
+			if stored.withdrawn {
+				return Err(Error::Conflict(format!(
+					"app '{}@{}' has been withdrawn",
+					approval.entry.id, approval.entry.version
+				)));
+			}
 			let kept = kept_agents(&versions, &approval.entry.version);
 			let chosen = choose_agents(&stored.manifest.agents, &kept, &approval.agents)?;
 			for (place, agent) in chosen

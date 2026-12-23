@@ -325,4 +325,22 @@ async fn an_approver_fills_in_the_agent_and_administrators_learn_of_its_loss(
 	assert_eq!(notices.len(), 1, "{bell}");
 	assert_eq!(notices[0]["title"], "Invoices can no longer ask an Agent");
 	assert_eq!(notices[0]["link"], "/settings?view=apps");
+
+	// A withdrawn version is not approved again, by a review read before or after.
+	let before = review(&env, &alice, &node, "1.0.0").await;
+	let (status, body) = call(
+		&env,
+		&alice,
+		reqwest::Method::POST,
+		&format!("/api/tenant-apps/{APP}/versions/1.0.0/withdraw"),
+		json!({ "reason": "Broken" }),
+	)
+	.await;
+	assert!(status < 300, "{status} {body}");
+	let after = review(&env, &alice, &node, "1.0.0").await;
+	assert_ne!(before["closure_digest"], after["closure_digest"]);
+	for stale in [&before, &after] {
+		let (status, body) = approve(&env, &alice, &node, stale, json!({})).await;
+		assert_eq!(status, 409, "{body}");
+	}
 }

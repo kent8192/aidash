@@ -48,16 +48,9 @@ pub use settings::{
 
 /// The Registry kind of an app version.
 pub const REGISTRY_KIND: &str = "app";
-/// What a stored app version records about its own approval and withdrawal. All
-/// else in it is the version an approver decides on.
-pub const LIFECYCLE_FIELDS: &[&str] = &[
-	"approved",
-	"approved_at",
-	"chosen_agents",
-	"withdrawn",
-	"withdrawn_at",
-	"withdrawn_reason",
-];
+/// What a stored app version records about its own approval. All else in it is
+/// what an approver decides on, a withdrawal included.
+pub const LIFECYCLE_FIELDS: &[&str] = &["approved", "approved_at", "chosen_agents"];
 
 /// Reserved path prefix served by the Preview gateway for every Tenant App.
 pub const APP_RESERVED_PREFIX: &str = "/_aidash/";
