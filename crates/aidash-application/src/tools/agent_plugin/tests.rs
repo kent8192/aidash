@@ -3,6 +3,7 @@ use crate::{
 	plugin_tools::pin_for_run,
 	test_support::{FakeSessions, Listed, listed_tool, plugin_snapshot, run_of, stored_plugin},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{agent_plugin::schema_digest, tool::ToolIdentity};
 use serde_json::json;
 
@@ -188,7 +189,9 @@ async fn a_changed_schema_comes_back_as_a_recoverable_invalid_error() {
 #[tokio::test]
 async fn a_refused_destination_stays_an_authority_failure() {
 	let pinned = pinned(Value::Null).await;
-	pinned.sessions.reply(Err(Error::Forbidden));
+	pinned
+		.sessions
+		.reply(Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied)));
 
 	let error = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
 		|_| {},
@@ -201,7 +204,10 @@ async fn a_refused_destination_stays_an_authority_failure() {
 	.await
 	.unwrap_err();
 
-	assert!(matches!(error, Error::Forbidden));
+	assert!(matches!(
+		error,
+		Error::ForbiddenBecause(ForbiddenReason::PolicyDenied)
+	));
 }
 
 #[tokio::test]

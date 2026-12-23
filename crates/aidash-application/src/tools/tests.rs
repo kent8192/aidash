@@ -1171,7 +1171,7 @@ async fn each_conductor_invokes_only_its_published_selection_tools(mut fixture: 
 			);
 		} else {
 			assert!(
-				matches!(result, Err(Error::Invalid(_) | Error::Forbidden)),
+				matches!(result, Err(Error::Invalid(_) | Error::ForbiddenBecause(_))),
 				"{version}: {operation}"
 			);
 		}
@@ -1640,7 +1640,7 @@ async fn unregistered_skill_is_rejected_before_its_contents_are_read(fixture: Fi
 	)
 	.await;
 	// Assert
-	assert!(matches!(result, Err(Error::Forbidden)));
+	assert!(matches!(result, Err(Error::ForbiddenBecause(_))));
 	assert_eq!(
 		*fixture.operations.calls.lock().unwrap(),
 		["skills.authorize"]
@@ -2264,7 +2264,7 @@ async fn setting_request_only_admits_valid_forms_from_the_configurator(mut fixtu
 	};
 	assert!(matches!(
 		invoke_builtin(&builtin, &ctx, form.clone(), "form").await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	fixture.run.agent_id = "aidash.tenant-configurator".into();
 	let ctx = ToolContext {
@@ -2725,7 +2725,7 @@ async fn queue_delivery_read_validates_uuid_and_forbids_conductor(mut fixture: F
 	};
 	assert!(matches!(
 		invoke_builtin(&tool, &conductor_ctx, valid, "delivery-read-cond").await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 }
 
@@ -2797,7 +2797,7 @@ async fn queue_delivery_decide_validates_wire_contract_and_uses_call_key(
 	};
 	assert!(matches!(
 		invoke_builtin(&tool, &conductor_ctx, input, "decide-cond-key").await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 }
 
@@ -2882,7 +2882,7 @@ async fn queue_wave_read_allows_feeder_and_current_conductor_only(mut fixture: F
 	};
 	assert!(matches!(
 		invoke_builtin(&tool, &prior_ctx, with_recipients, "wave-prior").await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 }
 
@@ -3127,7 +3127,7 @@ async fn memory_lookup_redacts_failures_and_rechecks_a_loaded_agents_exclusion(
 				async |outside| { tools[name].invoke(outside, &ctx, input, "disabled").await }
 			))
 			.await,
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(_))
 		));
 	}
 	assert_eq!(*fixture.operations.calls.lock().unwrap(), ["lookup"]);
@@ -3192,7 +3192,7 @@ async fn memory_amend_refuses_model_verification_conductor_and_background_duty(
 				}
 			))
 			.await,
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(_))
 		));
 	}
 	assert!(fixture.operations.calls.lock().unwrap().is_empty());
