@@ -95,6 +95,7 @@ fn worker_save_keeps_only_the_event_specific_retry_and_wait(
 #[case::degraded(RunEventKind::SemanticDegraded)]
 #[case::skill_rendering(RunEventKind::SkillRenderingPinned)]
 #[case::mcp(RunEventKind::McpCheckpoint)]
+#[case::memory_recall(RunEventKind::MemoryRecallPinned)]
 #[case::summary_revoked(RunEventKind::ContextSummaryRevoked)]
 #[case::early_abandonment(RunEventKind::UnassignedTasksAbandoned)]
 fn lease_retaining_checkpoints_keep_the_lease_recovery_count(

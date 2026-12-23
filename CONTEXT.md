@@ -803,7 +803,7 @@ The span of one semantic operation between authorized manual retries of its Run.
 _Avoid_: resume count, retry round, cycle (unqualified)
 
 **Cache Mode**:
-A model definition's declared prompt-caching behavior: none, automatic or explicit. Only an Agent definition that opts in, on a model declaring explicit, sends cache breakpoints. Once #2133 lands, a Run sends them whenever its effective model declares explicit, unless the Agent definition turns them off (ADR 0115).
+A model definition's declared prompt-caching behavior: none, automatic or explicit. A Run sends cache breakpoints whenever its effective model declares explicit, unless the Agent definition turns them off (ADR 0115).
 _Avoid_: cache profile, caching support
 
 **Usage Record**:

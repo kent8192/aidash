@@ -163,15 +163,18 @@ async fn initialize_as(
 			let scope = aidash_application::tenancy::TenancyScope::Deployment(
 				aidash_application::tenancy::DeploymentScopeReason::DeploymentAdministratorList,
 			);
-			let mut tx = store.pool.begin(&scope).await?;
-			crate::apps::identity::repositories::execution_settings::validate_task_pods(
-				&mut *tx,
-				&config.scratch_policy.task_pods,
-			)
-			.await?;
-			tx.commit().await?;
 			crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 				async |outside| {
+					store
+						.pool
+						.scoped_with(outside, &scope, async |tx| {
+							crate::apps::identity::repositories::execution_settings::validate_task_pods(
+								tx.as_mut(),
+								&config.scratch_policy.task_pods,
+							)
+							.await
+						})
+						.await?;
 					crate::apps::execution::repositories::task_pods::storage::pin_existing(
 						outside,
 						&store,

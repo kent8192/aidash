@@ -75,6 +75,7 @@ pub enum RunEventKind {
 	PluginToolsPinned,
 	McpCheckpoint,
 	MemoryNotice,
+	MemoryRecallPinned,
 	Waiting,
 	WaitingForHandoff,
 	WaitingForTeam,
@@ -176,6 +177,7 @@ impl RunEventKind {
 			Self::PluginToolsPinned => "execution.plugin_tools_pinned",
 			Self::McpCheckpoint => "execution.mcp_checkpoint",
 			Self::MemoryNotice => "execution.memory_notice",
+			Self::MemoryRecallPinned => "execution.memory_recall_pinned",
 			Self::Waiting => "execution.waiting",
 			Self::WaitingForHandoff => "execution.waiting_for_handoff",
 			Self::WaitingForTeam => "execution.waiting_for_team",
@@ -241,6 +243,7 @@ impl RunEventKind {
 				| Self::PluginToolsPinned
 				| Self::McpCheckpoint
 				| Self::MemoryNotice
+				| Self::MemoryRecallPinned
 				| Self::UnassignedTasksAbandoned
 				| Self::ContextSummaryRevoked
 		)

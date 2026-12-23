@@ -65,9 +65,9 @@ pub struct ExecutionAgent {
 	/// Pinned through the Run's Binding snapshot; `structured@4` when the
 	/// definition names none.
 	pub harness_contract: aidash_domain::harness_contract::HarnessContract,
-	/// Pinned through the Run's Binding snapshot; `off` when the definition
-	/// names none (ADR 0019).
-	pub prompt_cache: aidash_domain::projection::PromptCache,
+	/// As pinned through the Run's Binding snapshot; `None` means enabled
+	/// (ADR 0115).
+	pub prompt_cache: Option<aidash_domain::projection::PromptCache>,
 }
 /// One External service a Run's Scratch Space can use now (#738), as its
 /// starting instructions describe it.
@@ -482,6 +482,16 @@ pub trait ExecutionStore: Send + Sync {
 			run,
 			token,
 			aidash_domain::run_state::RunEventKind::MemoryNotice,
+		)
+		.await
+	}
+	/// Persist updated `MemoryRecall` hydration digests and authorization
+	/// rewrite counter without ending the lease.
+	async fn checkpoint_memory_recall(&self, run: &mut Run, token: Uuid) -> Result<()> {
+		self.save_run(
+			run,
+			token,
+			aidash_domain::run_state::RunEventKind::MemoryRecallPinned,
 		)
 		.await
 	}

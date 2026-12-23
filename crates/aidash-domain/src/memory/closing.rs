@@ -3,8 +3,9 @@ use crate::context::{ContextEvent, HistoryEntry};
 use std::ops::RangeInclusive;
 
 use super::{
-	Bounds, Content, Entity, Evidence, Learning, TimeRange, Verification,
-	extraction::{Dropped, ExtractedKind},
+	Bounds, Content, EntityCanonicalizationCounts, Evidence, Learning, RawEntity, TimeRange,
+	Verification,
+	extraction::{Claim, DropReason, Dropped, ExtractedKind, admit_content},
 	journal_coverage::Coverage,
 };
 use serde::{Deserialize, Serialize};
@@ -227,7 +228,7 @@ pub struct Fact {
 	pub kind: ExtractedKind,
 	pub learning: Learning,
 	pub occurred: Option<TimeRange>,
-	pub entities: Vec<Entity>,
+	pub entities: Vec<RawEntity>,
 	pub evidence: Vec<Citation>,
 }
 
@@ -246,11 +247,60 @@ pub struct Answer {
 
 pub struct Admitted {
 	pub facts: Vec<Content>,
-	pub dropped: Vec<Dropped>,
+	dropped: Vec<Dropped>,
+	/// Entity repairs across the admitted facts.
+	pub canonicalization: EntityCanonicalizationCounts,
 	pub more: bool,
 	pub topic_slug: Option<String>,
 	pub title: Option<String>,
 	pub summary: Option<String>,
+}
+
+impl Admitted {
+	pub fn dropped(&self) -> &[Dropped] {
+		&self.dropped
+	}
+}
+
+impl Fact {
+	fn content(
+		self,
+		run: Uuid,
+		ranges: &[RangeInclusive<u64>],
+		bounds: &Bounds,
+	) -> std::result::Result<(Content, EntityCanonicalizationCounts), DropReason> {
+		if self.evidence.is_empty() {
+			return Err(DropReason::MissingEvidence);
+		}
+		// Cite each exact range once. Overlapping and adjacent ranges stay as
+		// the model cited them.
+		let mut evidence = Vec::with_capacity(self.evidence.len());
+		for citation in self.evidence {
+			if !contains(ranges, citation.from_seq, citation.through_seq) {
+				return Err(DropReason::CitationOutOfRange);
+			}
+			let proof = Evidence::JournalRange {
+				run_id: run,
+				from_seq: citation.from_seq,
+				through_seq: citation.through_seq,
+			};
+			if !evidence.contains(&proof) {
+				evidence.push(proof);
+			}
+		}
+		admit_content(
+			Claim {
+				text: self.text,
+				kind: self.kind,
+				learning: self.learning,
+				occurred: self.occurred,
+				entities: self.entities,
+			},
+			Verification::Recorded,
+			evidence,
+			bounds,
+		)
+	}
 }
 
 impl Answer {
@@ -286,50 +336,25 @@ impl Answer {
 	pub fn admit(self, run: Uuid, ranges: &[RangeInclusive<u64>], bounds: &Bounds) -> Admitted {
 		let mut facts = Vec::new();
 		let mut dropped = Vec::new();
+		let mut canonicalization = EntityCanonicalizationCounts::default();
 		for (index, fact) in self.facts.into_iter().enumerate() {
-			let reason = if index >= Self::MAX_FACTS.min(bounds.max_units) {
-				"closing extraction fact bound"
-			} else if fact.evidence.is_empty()
-				|| fact
-					.evidence
-					.iter()
-					.any(|citation| !contains(ranges, citation.from_seq, citation.through_seq))
-			{
-				"closing extraction citation is outside retained eligible evidence"
+			let admitted = if index >= Self::MAX_FACTS.min(bounds.max_units) {
+				Err(DropReason::FactBoundExceeded)
 			} else {
-				let content = Content {
-					mental_model: None,
-					text: fact.text,
-					kind: fact.kind.into(),
-					learning: fact.learning,
-					verification: Verification::Recorded,
-					occurred: fact.occurred,
-					entities: fact.entities,
-					evidence: fact
-						.evidence
-						.into_iter()
-						.map(|citation| Evidence::JournalRange {
-							run_id: run,
-							from_seq: citation.from_seq,
-							through_seq: citation.through_seq,
-						})
-						.collect(),
-					links: vec![],
-				};
-				if content.validate(bounds).is_ok() {
-					facts.push(content);
-					continue;
-				}
-				"invalid closing extraction fact"
+				fact.content(run, ranges, bounds)
 			};
-			dropped.push(Dropped {
-				index,
-				reason: reason.to_owned(),
-			});
+			match admitted {
+				Ok((content, counts)) => {
+					canonicalization.merge(counts);
+					facts.push(content);
+				}
+				Err(reason) => dropped.push(Dropped { index, reason }),
+			}
 		}
 		Admitted {
 			facts,
 			dropped,
+			canonicalization,
 			more: self.more,
 			topic_slug: self
 				.topic_slug
@@ -405,6 +430,168 @@ mod tests {
 		assert!(contains(&ranges, 7, 7));
 		assert!(!contains(&ranges, 1, 6));
 		assert!(!contains(&ranges, 3, 3));
+	}
+
+	fn bounds() -> Bounds {
+		serde_json::from_value(json!({
+			"max_unit_bytes":1024, "max_input_bytes":4096, "max_units":32, "max_candidates":8,
+			"max_entities":4, "max_evidence":2, "max_links":4, "max_graph_hops":2,
+			"max_graph_visits":8, "max_results":4, "max_context_tokens":4096,
+			"max_model_calls":4, "max_retries":2, "max_call_seconds":30
+		}))
+		.unwrap()
+	}
+
+	fn fact(text: &str, entities: serde_json::Value, ranges: &[(u64, u64)]) -> Fact {
+		let evidence: Vec<_> = ranges
+			.iter()
+			.map(|(from, through)| json!({"from_seq":from,"through_seq":through}))
+			.collect();
+		serde_json::from_value(json!({
+			"text":text,"kind":"world","learning":"fact","occurred":null,
+			"entities":entities,"evidence":evidence
+		}))
+		.unwrap()
+	}
+
+	fn admit(facts: Vec<Fact>) -> Admitted {
+		Answer {
+			facts,
+			more: false,
+			topic_slug: None,
+			title: None,
+			summary: None,
+		}
+		.admit(Uuid::from_u128(7), &[1..=9], &bounds())
+	}
+
+	#[test]
+	fn a_closing_fact_survives_repairable_entities() {
+		let admitted = admit(vec![fact(
+			"Kestrel is a device",
+			json!([
+				{"name":"Kestrel","category":"device","aliases":["KESTREL"," ","K-1"]},
+				{"name":"","category":"device"}
+			]),
+			&[(1, 2)],
+		)]);
+
+		assert!(admitted.dropped().is_empty());
+		assert_eq!(
+			json!(admitted.facts[0].entities),
+			json!([{"name":"Kestrel","category":"device","aliases":["K-1"]}])
+		);
+		assert_eq!(
+			admitted.canonicalization,
+			EntityCanonicalizationCounts {
+				dropped_empty_entities: 1,
+				dropped_empty_aliases: 1,
+				deduped_aliases: 1,
+				..Default::default()
+			}
+		);
+	}
+
+	/// Each unusable fact is dropped with its own reason, the rest are kept,
+	/// and the drops leave the Episode incomplete.
+	#[test]
+	fn closing_drops_name_their_reason_and_keep_the_other_facts() {
+		use crate::memory::{ContentValidationError as Invalid, dreaming::Episode};
+		let none = || json!([]);
+		let mut inverted = fact("inverted", none(), &[(1, 1)]);
+		inverted.occurred = serde_json::from_value(
+			json!({"start":"2026-01-02T00:00:00Z","end":"2026-01-01T00:00:00Z"}),
+		)
+		.unwrap();
+		let admitted = admit(vec![
+			fact(
+				"kept",
+				json!([{"name":"K","category":"c","aliases":["k"]}]),
+				&[(1, 1)],
+			),
+			fact("no citation", none(), &[]),
+			fact("outside", none(), &[(1, 1), (9, 10)]),
+			fact(" ", none(), &[(1, 1)]),
+			fact(&"x".repeat(1024), none(), &[(1, 1)]),
+			fact("many citations", none(), &[(1, 1), (2, 2), (3, 3)]),
+			inverted,
+			fact("also kept", none(), &[(9, 9)]),
+		]);
+
+		assert_eq!(
+			admitted.dropped(),
+			[
+				(1, DropReason::MissingEvidence),
+				(2, DropReason::CitationOutOfRange),
+				(3, DropReason::Content(Invalid::EmptyText)),
+				(4, DropReason::Content(Invalid::UnitBytesExceeded)),
+				(5, DropReason::Content(Invalid::TooManyEvidence)),
+				(6, DropReason::Content(Invalid::InvertedTimeRange)),
+			]
+			.map(|(index, reason)| Dropped { index, reason })
+		);
+		assert!(
+			admitted
+				.facts
+				.iter()
+				.all(|fact| fact.verification == Verification::Recorded)
+		);
+		let incomplete = !admitted.dropped().is_empty();
+		let mut episode = Episode::default();
+		episode.merge(admitted.facts, incomplete);
+		assert_eq!(episode.status(), "partial");
+		let texts: Vec<_> = episode.facts.iter().map(|fact| &fact.text).collect();
+		assert_eq!(texts, ["kept", "also kept"]);
+
+		let repaired = admit(vec![fact(
+			"kept",
+			json!([{"name":"K","category":"c","aliases":["k"]}]),
+			&[(1, 1)],
+		)]);
+		let incomplete = !repaired.dropped().is_empty();
+		let mut episode = Episode::default();
+		episode.merge(repaired.facts, incomplete);
+		assert_eq!(episode.status(), "complete");
+	}
+
+	#[test]
+	fn facts_beyond_the_closing_bound_are_dropped() {
+		let facts = (0..Answer::MAX_FACTS + 1)
+			.map(|index| fact(&format!("fact {index}"), json!([]), &[(1, 1)]))
+			.collect();
+		let admitted = admit(facts);
+		assert_eq!(admitted.facts.len(), Answer::MAX_FACTS);
+		assert_eq!(
+			admitted.dropped(),
+			[Dropped {
+				index: Answer::MAX_FACTS,
+				reason: DropReason::FactBoundExceeded
+			}]
+		);
+	}
+
+	/// `max_evidence` is 2, so repeated citations must not count against it.
+	#[test]
+	fn only_exactly_repeated_citations_are_removed() {
+		let ranges = |ranges: &[(u64, u64)]| {
+			admit(vec![fact("a fact", json!([]), ranges)])
+				.facts
+				.remove(0)
+				.evidence
+				.into_iter()
+				.map(|evidence| match evidence {
+					Evidence::JournalRange {
+						from_seq,
+						through_seq,
+						..
+					} => (from_seq, through_seq),
+					other => panic!("unexpected evidence {other:?}"),
+				})
+				.collect::<Vec<_>>()
+		};
+		assert_eq!(ranges(&[(3, 4), (1, 2), (3, 4), (1, 2)]), [(3, 4), (1, 2)]);
+		assert_eq!(ranges(&[(1, 3), (2, 4)]), [(1, 3), (2, 4)]);
+		assert_eq!(ranges(&[(1, 2), (3, 4)]), [(1, 2), (3, 4)]);
 	}
 
 	#[test]

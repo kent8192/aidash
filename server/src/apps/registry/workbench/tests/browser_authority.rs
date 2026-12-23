@@ -499,6 +499,7 @@ async fn other_person_same_subject(
 		.display_observed_at(None)
 		.display_erased_at(None)
 		.display_erased_by(None)
+		.time_zone(None)
 		.finish();
 	DashboardIdentity::objects()
 		.create_with_conn(&mut db, &identity)
@@ -600,6 +601,7 @@ async fn browser_workbench(
 		.display_observed_at(None)
 		.display_erased_at(None)
 		.display_erased_by(None)
+		.time_zone(None)
 		.finish();
 	DashboardIdentity::objects()
 		.create_with_conn(&mut db, &identity)
