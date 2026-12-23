@@ -168,8 +168,8 @@ impl ToolClients {
 fn tool_destination(origins: &KeylessAccess, endpoint: &str) -> Result<Destination> {
 	let destination = origins.destination(endpoint)?;
 	if destination == Destination::PublicOnly {
-		let url = reqwest::Url::parse(endpoint)
-			.map_err(|_| Error::Invalid("invalid tool endpoint URL".into()))?;
+		let url =
+			reqwest::Url::parse(endpoint).map_err(|_| refused(OutsideRefusal::EndpointInvalid))?;
 		if url.scheme() != "https" {
 			return Err(Error::Forbidden);
 		}

@@ -31,6 +31,8 @@ pub enum OutsideRefusal {
 	UrlNotAllowed,
 	EndpointInvalid,
 	TransportUnconfigured,
+	/// A header configured for a tool's server cannot be sent.
+	HeaderInvalid,
 	NativeToolUnknown,
 	NativeProviderUnavailable,
 	NoLongerReadOnly,
@@ -216,6 +218,13 @@ impl Explain for OutsideRefusal {
 			Self::TransportUnconfigured => Explanation::new(
 				agent_code!("tool_transport_unconfigured"),
 				statement!("The tool's configuration has no external transport."),
+				FailsAgain,
+			),
+			Self::HeaderInvalid => Explanation::new(
+				agent_code!("tool_header_invalid"),
+				statement!(
+					"A header configured for the tool's server is not a valid HTTP header. Nothing was sent."
+				),
 				FailsAgain,
 			),
 			Self::NativeToolUnknown => Explanation::new(

@@ -41,6 +41,11 @@ fn words() -> String {
 	"The tool's configuration has no external transport."
 )]
 #[case(
+	OutsideRefusal::HeaderInvalid,
+	"tool_header_invalid",
+	"A header configured for the tool's server is not a valid HTTP header. Nothing was sent."
+)]
+#[case(
 	OutsideRefusal::NativeToolUnknown,
 	"native_tool_unknown",
 	"The tool's configuration names a native operation that Aidash does not have."

@@ -636,7 +636,7 @@ async fn open(
 	auth: Option<&CallSecret>,
 	previously_accepted: bool,
 ) -> Attempt<Service> {
-	let invalid = || Fault::Early(Error::Invalid("plugin server header is invalid".into()));
+	let invalid = || Fault::Early(OutsideRefusal::HeaderInvalid.error().into());
 	let mut headers = HashMap::new();
 	for header in &config.headers {
 		headers.insert(

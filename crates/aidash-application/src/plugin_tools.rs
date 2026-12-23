@@ -358,7 +358,7 @@ fn cause(error: &Error) -> String {
 		{
 			aidash_domain::oauth_connections::CONNECTION_UNAVAILABLE.into()
 		}
-		Error::Invalid(_) => "invalid_response".into(),
+		Error::Invalid(_) | Error::ToolRefused(_) => "invalid_response".into(),
 		Error::Port(source) if source.is::<crate::ports::tools::McpSessionMemoryShort>() => {
 			format!(
 				"{}: {source}",
