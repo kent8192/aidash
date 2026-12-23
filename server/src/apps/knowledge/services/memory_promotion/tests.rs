@@ -25,7 +25,7 @@ use aidash_domain::{
 use reinhardt::{core::exception::Error as FrameworkError, db::orm::Model, query::ExprTrait as _};
 use rstest::rstest;
 use serde_json::json;
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 const TENANT: &str = "acme";
 const DEPLOYMENT: &str = "aidash://promotion-fixture";
@@ -402,6 +402,28 @@ impl Fixture {
 			.await
 			.unwrap();
 		(thread, run, msg)
+	}
+
+	/// What the dependency walk alone finds. A preview first refuses a Run
+	/// whose reads have no delivery record, and these fixtures have none.
+	async fn blocks(&self, thread: Uuid, run: Uuid) -> BTreeSet<PromotionBlockReason> {
+		let mut tx = self
+			.store
+			.pool
+			.begin(&TenancyScope::tenant(TENANT).unwrap())
+			.await
+			.unwrap();
+		repo::inspect_run_dependencies(
+			&mut tx,
+			TENANT,
+			"alice",
+			thread,
+			run,
+			&MemoryScope::Node(self.node_a.clone()),
+		)
+		.await
+		.unwrap()
+		.blocked_reasons
 	}
 
 	async fn active_topic_bodies(&self, scope: &MemoryScope) -> Vec<String> {
@@ -966,20 +988,9 @@ async fn promotion_blocks_third_party_restricted_l0_and_all_read_deps_without_by
 		.execute(f.driver())
 		.await
 		.unwrap();
-	let ct_preview = preview(
-		&f.store,
-		f.alice.clone(),
-		thread_ct,
-		PromotionPreviewRequest {
-			source: PromotionSource::Run { run_id: run_ct },
-			target: PromotionTarget::default(),
-		},
-	)
-	.await
-	.unwrap();
 	assert!(
-		ct_preview
-			.blocked_reasons
+		f.blocks(thread_ct, run_ct)
+			.await
 			.contains(&PromotionBlockReason::CrossThreadRead)
 	);
 
@@ -1030,20 +1041,9 @@ async fn promotion_blocks_third_party_restricted_l0_and_all_read_deps_without_by
 	.execute(f.driver())
 	.await
 	.unwrap();
-	let drv_preview = preview(
-		&f.store,
-		f.alice.clone(),
-		thread_drv,
-		PromotionPreviewRequest {
-			source: PromotionSource::Run { run_id: run_drv },
-			target: PromotionTarget::default(),
-		},
-	)
-	.await
-	.unwrap();
 	assert!(
-		drv_preview
-			.blocked_reasons
+		f.blocks(thread_drv, run_drv)
+			.await
 			.contains(&PromotionBlockReason::DriveReadDependency)
 	);
 
@@ -1217,26 +1217,7 @@ async fn promotion_follows_the_producer_of_a_message_and_a_task(
 		.execute(f.driver())
 		.await
 		.unwrap();
-	let blocks = async || {
-		let mut tx = f
-			.store
-			.pool
-			.begin(&TenancyScope::tenant(TENANT).unwrap())
-			.await
-			.unwrap();
-		repo::inspect_run_dependencies(
-			&mut tx,
-			TENANT,
-			"alice",
-			thread,
-			reader,
-			&MemoryScope::Node(f.node_a.clone()),
-		)
-		.await
-		.unwrap()
-		.blocked_reasons
-	};
-	assert_eq!(blocks().await, std::collections::BTreeSet::new());
+	assert_eq!(f.blocks(thread, reader).await, BTreeSet::new());
 	sqlx::query("INSERT INTO invocations(idempotency_key,tenant,run_id,tool,input,status,replay_safe,created_at,connection_id) VALUES ($1,$2,$3,'external_fetch','{}','COMPLETED',true,now(),$4)")
 		.bind(format!("ext-{}", Uuid::new_v4()))
 		.bind(TENANT)
@@ -1246,7 +1227,7 @@ async fn promotion_follows_the_producer_of_a_message_and_a_task(
 		.await
 		.unwrap();
 	assert!(
-		blocks()
+		f.blocks(thread, reader)
 			.await
 			.contains(&PromotionBlockReason::ExternalCallDependency)
 	);
