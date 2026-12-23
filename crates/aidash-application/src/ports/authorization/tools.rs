@@ -48,8 +48,6 @@ pub trait AgentToolRepository: Send + Sync {
 pub trait AgentToolScope: Send {
 	/// None outside a Subnode; a dissolved Subnode or removed member is refused.
 	async fn subnode_allowance(&mut self) -> Result<Option<MemberAuthority>>;
-	fn transaction_active(&self) -> bool;
-	async fn suspend(&mut self) -> Result<()>;
 	/// Replace the retained authority without releasing this scope's lease.
 	async fn replace_remote_authority(&mut self) -> Result<bool>;
 	/// The Federation tool lists of a remote Run, from the Home's Request that the last

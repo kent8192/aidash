@@ -4,6 +4,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub mod native;
+pub mod rollout;
+pub mod tool_results;
 
 #[derive(
 	Debug,
@@ -29,6 +31,8 @@ pub enum ProjectionVersion {
 	/// Native revision 4 is assigned at Run admission. Agent definitions
 	/// continue to select the Native family with the same "native" spelling.
 	NativeV4,
+	/// ADR 0203. Rollout choices are recorded with the Run at admission.
+	NativeV5,
 }
 
 impl ProjectionVersion {
@@ -37,6 +41,7 @@ impl ProjectionVersion {
 		match self {
 			Self::Native => 3,
 			Self::NativeV4 => 4,
+			Self::NativeV5 => 5,
 		}
 	}
 
@@ -50,6 +55,7 @@ impl std::fmt::Display for ProjectionVersion {
 		f.write_str(match self {
 			Self::Native => "native",
 			Self::NativeV4 => "native_v4",
+			Self::NativeV5 => "native_v5",
 		})
 	}
 }
@@ -59,6 +65,16 @@ impl std::fmt::Display for ProjectionVersion {
 #[serde(rename_all = "snake_case")]
 pub enum ProjectionFamily {
 	Native,
+}
+
+impl ProjectionFamily {
+	/// What a definition that names no Projection family means.
+	pub const fn from_omitted() -> Self {
+		Self::Native
+	}
+	pub const fn latest() -> Self {
+		Self::Native
+	}
 }
 
 /// A definition can still carry a retired pin in its immutable JSON.
@@ -85,15 +101,18 @@ impl std::fmt::Display for RetiredProjection {
 	}
 }
 
-/// An Agent definition's prompt-caching opt-in, pinned with the Run's Binding
-/// snapshot (ADR 0019). Omitted means `off`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// What an Agent definition says about prompt caching. Omitted means enabled:
+/// the Run follows its effective model (ADR 0115). There is no `Default`, so an
+/// omission is always read through
+/// [`crate::model::ModelConfig::resolve_prompt_cache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PromptCache {
-	#[default]
+	/// Aidash places no cache breakpoints. The Tenant Cache Salt, the
+	/// Sticky-routing id and the provider's own automatic caching stay.
 	Off,
-	/// Send `cache_control` breakpoints at the end of `system` and of the
-	/// Stable Prefix part, on a model that declares `explicit` caching.
+	/// Reads the same as omitting the field. Only stored definitions carry it;
+	/// new registrations are refused.
 	Explicit,
 }
 

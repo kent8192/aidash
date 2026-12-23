@@ -34,7 +34,6 @@ fn block_kind(block: &ReadBlock) -> String {
 		ReadBlock::Definition(_) => "definition".into(),
 		ReadBlock::RemoteRead => "read from another Node".into(),
 		ReadBlock::SemanticRead => "semantic".into(),
-		ReadBlock::Memory { .. } => "Built-in Memory fact".into(),
 	}
 }
 /// The real reason for a refusal of the Run's own Task. A Run may hear it: the
@@ -171,12 +170,14 @@ pub async fn delegate(
 		match scope.own_task_read(task).await {
 			Ok(Ok(record)) => record,
 			Ok(Err(refusal)) => return Err(own_task_refused(task, &refusal)),
-			Err(Error::Forbidden) => return Err(task_not_visible(task)),
+			Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {
+				return Err(task_not_visible(task));
+			}
 			Err(error) => return Err(error),
 		}
 	} else {
 		scope.task_read(task).await.map_err(|error| match error {
-			Error::Forbidden => task_not_visible(task),
+			Error::Forbidden | Error::ForbiddenBecause(_) => task_not_visible(task),
 			error => error,
 		})?
 	};

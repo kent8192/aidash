@@ -6,6 +6,7 @@ use aidash_domain::{
 	deliverable::Completion,
 	policy::Resource,
 	registry::{EntityRef, Entry},
+	settlement::SettlementRecord,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -35,6 +36,8 @@ pub enum Effect<'a> {
 		next: TaskStatus,
 		through: Option<i64>,
 		reason: Option<&'static str>,
+		/// What the executing Node froze about the end (ADR 0253 Section 1).
+		settlement: Option<&'a SettlementRecord>,
 	},
 	ChildGoal {
 		child: Uuid,
@@ -49,6 +52,8 @@ pub enum Effect<'a> {
 		/// Unassigned children abandoned in the transaction that completes
 		/// the Task (#772).
 		abandon: &'a [Uuid],
+		/// What the executing Node froze about the end (ADR 0253 Section 1).
+		settlement: Option<&'a SettlementRecord>,
 	},
 	/// Abandon Unassigned children now, without completing the Task.
 	AbandonUnassigned {
@@ -184,7 +189,7 @@ pub trait RemoteCommandEffects: RemoteCommandScope {
 		Err(crate::Error::Forbidden)
 	}
 	/// Run-start L0 index fetch for a Remote Grant Run, limited to what the
-	/// grant authorizes on the Home (ADR 0126, 0217, 0218).
+	/// grant authorizes on the Home (ADR 0126, 0241, 0242).
 	async fn memory_start_l0(&mut self, _grant: Uuid, _share_intended: bool) -> Result<Value> {
 		Ok(serde_json::Value::Null)
 	}
@@ -209,7 +214,7 @@ pub trait RemoteCommandEffects: RemoteCommandScope {
 		Err(crate::Error::Forbidden)
 	}
 	/// A memory write via Internal Preinstalled `Memory Edit`. It goes to the
-	/// Agent's participant scope only. (ADR 0126, 0139, 0217, 0218)
+	/// Agent's participant scope only. (ADR 0126, 0139, 0241, 0242)
 	async fn memory_amend(
 		&mut self,
 		_grant: Uuid,

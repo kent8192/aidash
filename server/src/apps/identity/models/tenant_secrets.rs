@@ -38,3 +38,20 @@ pub struct TenantSecret {
 	#[field]
 	pub revision: i64,
 }
+
+/// Durable per-Tenant claim serializing Tenant Secret mutations and
+/// reconciliation without holding a DB transaction across Secret Store I/O (ADR 0234).
+#[model(app_label = "identity", table_name = "tenant_secret_claims")]
+#[derive(Serialize, Deserialize)]
+pub struct TenantSecretClaim {
+	#[field(primary_key = true, field_type = "text")]
+	pub tenant: String,
+	#[field]
+	pub generation: i64,
+	#[field(null = true)]
+	pub owner_token: Option<Uuid>,
+	#[field(null = true)]
+	pub lease_until: Option<DateTime<Utc>>,
+	#[field]
+	pub updated_at: DateTime<Utc>,
+}

@@ -306,7 +306,7 @@ async fn shell_output_saturation_is_bounded_and_control_stays_usable(
 	assert_eq!(result["truncated"], true);
 	assert!(result["output"].as_str().unwrap().len() <= 16384);
 	// The in-Pod supervisor bounds the capture to the profile's output_bytes
-	// (runner/test_execution_pod.py covers the byte limit), and the Runner's
+	// and the Runner's
 	// terminal output is persisted in the operation result as `preview_bytes`.
 	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 	let operation_id: Uuid = serde_json::from_value(operation["operation_id"].clone()).unwrap();
@@ -369,10 +369,13 @@ async fn disabled_admission_refuses_new_work_and_draining_preserves_saved_files(
 	assert_eq!(denied["error"]["retryable"], false, "{denied}");
 	// The operational rollback drains existing work through the Runner.
 	use aidash_application::ports::capabilities::execution_pod::ExecutionPodRuntime;
-	c.task_pod_runner()
-		.stop(&c.runtime_space.expect("runtime space").to_string())
-		.await
-		.unwrap();
+	let runner = c.task_pod_runner();
+	let space = c.runtime_space.expect("runtime space").to_string();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		runner.stop(outside, &space).await
+	}))
+	.await
+	.unwrap();
 	stop.send(true).unwrap();
 	worker.await.unwrap().unwrap();
 	c.f.store.capabilities = Runtime::new(enabled).unwrap();

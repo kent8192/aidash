@@ -1,13 +1,24 @@
 //! Native Skill contracts adapt to shared application workflows.
 use super::contracts::{Area, FileEntry};
+#[cfg(test)]
 use crate::apps::execution::capabilities::serializers::skills::SkillMetadata;
 pub use crate::apps::execution::capabilities::serializers::skills::{
 	SkillAttachment, SkillList, SkillLoad, SkillRead,
 };
+use crate::apps::execution::repositories::files::Scope;
 use crate::{
 	Result, authorization::access::Access, domain::Run, registry::AgentConfig, store::Store,
 };
+use aidash_application::capabilities::{
+	files::stored::{Attempt, StoredAnswer},
+	skills as application,
+};
+use aidash_domain::capabilities::skills::{
+	PublicSkillMetadata, ReleaseSkillLoad, ReleaseText, SkillCorrection, SkillLoadCall,
+	SkillLoadOutcome, SkillReadOutcome, release_skill_id,
+};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use uuid::Uuid;
 pub(crate) fn imported(value: crate::skill_import::ImportedSkill) -> Result<SkillAttachment> {
 	aidash_domain::capabilities::skills::imported(value.source, value.instructions, value.files)
@@ -29,41 +40,69 @@ pub(crate) async fn pin(
 	.await
 	.map_err(Into::into)
 }
-pub(crate) async fn invoke(
+/// A Skill call on one scope. It is boxed because the compiler cannot prove an
+/// async closure that borrows its arguments and its captures `Send`.
+type Answer<'s, T> = futures_util::future::BoxFuture<'s, aidash_application::Result<Attempt<T>>>;
+
+/// Answer a Skill call that runs while a step's authority lease is open. What
+/// it asks to read is read under that lease, because the step's later calls
+/// rely on what the lease has checked. It ends when no step keeps a
+/// transaction open between its calls (ADR 0234, #2015).
+async fn under_step_lease<T>(
 	store: &Store,
 	access: &mut Access,
 	run: &Run,
-	name: &str,
-	input: Value,
-) -> Result<Value> {
-	aidash_application::capabilities::skills::invoke(
-		&mut crate::bootstrap::file_scope(Some(store), access, Some(run)),
-		&run.metadata(),
-		name,
-		input,
-	)
-	.await
-	.map_err(Into::into)
+	call: impl for<'s, 'a> Fn(&'s mut Scope<'a>, &'s aidash_domain::RunMetadata) -> Answer<'s, T>
+	+ Send
+	+ Sync,
+) -> Result<T> {
+	let metadata = run.metadata();
+	let mut stored = None;
+	for _ in 0..2 {
+		let mut scope = crate::bootstrap::file_scope(Some(store), access, Some(run));
+		scope.stored = stored.take();
+		let query = match call(&mut scope, &metadata).await? {
+			Attempt::Done(value) => return Ok(value),
+			Attempt::Read(query) => query,
+		};
+		let mut files = BTreeMap::new();
+		for file in query.files() {
+			let bytes = store
+				.capabilities
+				.read(access, &FileEntry::from(file.clone()))
+				.await?;
+			files.insert(file.file_id, bytes);
+		}
+		stored = Some((query.key(), StoredAnswer::Files(files)));
+	}
+	Err(crate::Error::Conflict("FILE_CHANGED".into()))
 }
+
 pub(crate) async fn context(store: &Store, access: &mut Access, run: &Run) -> Result<String> {
-	aidash_application::capabilities::skills::context(
-		&mut crate::bootstrap::file_scope(Some(store), access, Some(run)),
-		&run.metadata(),
-	)
+	under_step_lease(store, access, run, |scope, run| {
+		Box::pin(application::context(scope, run))
+	})
 	.await
-	.map_err(Into::into)
+}
+pub(crate) async fn context_items(
+	store: &Store,
+	access: &mut Access,
+	run: &Run,
+) -> Result<Vec<application::ContextItem>> {
+	under_step_lease(store, access, run, |scope, run| {
+		Box::pin(application::context_items(scope, run))
+	})
+	.await
 }
 pub(crate) async fn direct(
 	store: &Store,
 	access: &mut Access,
 	run: &Run,
 ) -> Result<Vec<aidash_domain::exposure::DirectSkill>> {
-	aidash_application::capabilities::skills::direct(
-		&mut crate::bootstrap::file_scope(Some(store), access, Some(run)),
-		&run.metadata(),
-	)
+	under_step_lease(store, access, run, |scope, run| {
+		Box::pin(application::direct(scope, run))
+	})
 	.await
-	.map_err(Into::into)
 }
 pub(crate) async fn direct_body(
 	store: &Store,
@@ -72,14 +111,12 @@ pub(crate) async fn direct_body(
 	skill_id: Uuid,
 	digest: &str,
 ) -> Result<Option<String>> {
-	aidash_application::capabilities::skills::direct_body(
-		&mut crate::bootstrap::file_scope(Some(store), access, Some(run)),
-		&run.metadata(),
-		skill_id,
-		digest,
-	)
+	let digest = digest.to_owned();
+	under_step_lease(store, access, run, move |scope, run| {
+		let digest = digest.clone();
+		Box::pin(async move { application::direct_body(scope, run, skill_id, &digest).await })
+	})
 	.await
-	.map_err(Into::into)
 }
 pub(crate) async fn direct_file(
 	store: &Store,
@@ -89,15 +126,14 @@ pub(crate) async fn direct_file(
 	digest: &str,
 	path: &str,
 ) -> Result<Option<Vec<u8>>> {
-	aidash_application::capabilities::skills::direct_file(
-		&mut crate::bootstrap::file_scope(Some(store), access, Some(run)),
-		&run.metadata(),
-		skill_id,
-		digest,
-		path,
-	)
+	let (digest, path) = (digest.to_owned(), path.to_owned());
+	under_step_lease(store, access, run, move |scope, run| {
+		let (digest, path) = (digest.clone(), path.clone());
+		Box::pin(
+			async move { application::direct_file(scope, run, skill_id, &digest, &path).await },
+		)
+	})
 	.await
-	.map_err(Into::into)
 }
 pub(crate) async fn mounted(access: &mut Access, run: Uuid) -> Result<Vec<FileEntry>> {
 	aidash_application::capabilities::skills::mounted(
@@ -131,15 +167,8 @@ mod review_tests;
 
 const RELEASE_SKILL_LOAD: &str = "release_skill_load";
 
-fn release_id(binding: &aidash_domain::registry::bindings::ResolvedBinding) -> Uuid {
-	Uuid::new_v5(
-		&Uuid::NAMESPACE_URL,
-		binding.identity.resource_id().as_bytes(),
-	)
-}
-
 fn receipt_id(run: &Run, binding: &aidash_domain::registry::bindings::ResolvedBinding) -> Uuid {
-	Uuid::new_v5(&run.id, release_id(binding).as_bytes())
+	Uuid::new_v5(&run.id, release_skill_id(&binding.identity).as_bytes())
 }
 
 /// Read the load receipt under the Run's current catalog authority.
@@ -197,8 +226,8 @@ pub(crate) async fn release_tool(
 	}
 	let metadata = |binding: &aidash_domain::registry::bindings::ResolvedBinding| {
 		let entry = &binding.definition;
-		SkillMetadata {
-			skill_id: release_id(binding),
+		PublicSkillMetadata {
+			skill_id: release_skill_id(&binding.identity),
 			name: entry
 				.name
 				.get("en")
@@ -206,7 +235,7 @@ pub(crate) async fn release_tool(
 				.unwrap_or_else(|| entry.id.clone()),
 			description: entry.description.get("en").cloned().unwrap_or_default(),
 			origin: binding.identity.resource_id(),
-			digest: binding.digest.clone(),
+
 			license: entry.config["license"].as_str().map(str::to_owned),
 		}
 	};
@@ -214,11 +243,11 @@ pub(crate) async fn release_tool(
 		release
 			.iter()
 			.copied()
-			.find(|binding| release_id(binding) == id)
+			.find(|binding| release_skill_id(&binding.identity) == id)
 	};
 	let selected = match name {
 		"skill_load" => {
-			let request: SkillLoad = serde_json::from_value(input.clone())?;
+			let request: SkillLoadCall = serde_json::from_value(input.clone())?;
 			let Some(binding) = find_release(request.skill_id) else {
 				return Ok(None);
 			};
@@ -244,8 +273,12 @@ pub(crate) async fn release_tool(
 	if let Some(binding) = selected {
 		if name == "skill_read" {
 			let request: SkillRead = serde_json::from_value(input)?;
-			if release_id(binding) != request.skill_id || binding.digest != request.digest {
-				return Err(crate::Error::Conflict("SKILL_CONTENT_CHANGED".into()));
+			if release_skill_id(&binding.identity) != request.skill_id
+				|| request
+					.digest
+					.is_some_and(|digest| digest != binding.digest)
+			{
+				return Err(crate::Error::Invalid("SKILL_CONTENT_CHANGED".into()));
 			}
 			crate::authorization::catalog::entry(access, &binding.identity.local(), "skill.use")
 				.await?;
@@ -261,11 +294,11 @@ pub(crate) async fn release_tool(
 				None => return Err(crate::Error::NotFound("skill file unavailable".into())),
 			};
 			if encoding.as_deref() == Some("base64") {
-				return Ok(Some(json!({
-					"skill": metadata(binding),
-					"path": request.path,
-					"encoding": "binary",
-					"truncated": false,
+				return Ok(Some(json!(SkillReadOutcome::ReleaseBinary {
+					skill: metadata(binding),
+					path: request.path,
+					encoding: "binary".into(),
+					truncated: false
 				})));
 			}
 			let maximum = crate::apps::execution::repositories::files::run_read_bytes(Some(run));
@@ -274,27 +307,29 @@ pub(crate) async fn release_tool(
 			let total = text.chars().count();
 			let offset = requested.min(total);
 			let (content, next) = text_chunk(&text, offset, limit, maximum)?;
-			let mut result = json!({
-				"skill": metadata(binding),
-				"path": request.path,
-				"content": content,
-				"text": content,
-				"encoding": encoding.as_deref().unwrap_or("utf8"),
-				"offset": offset,
-				"total_chars": total,
-				"next_offset": next,
-				"truncated": next.is_some(),
-				"files": Value::Null,
-			});
-			if offset != requested {
-				result["input_correction"] =
-					json!({"field":"offset","requested":requested,"used":offset});
-			}
-			return Ok(Some(result));
+			return Ok(Some(json!(SkillReadOutcome::Text {
+				skill: metadata(binding),
+				path: request.path,
+				content: content.into(),
+				next_offset: next,
+				truncated: next.is_some(),
+				files: (),
+				release: Some(ReleaseText {
+					text: content.into(),
+					encoding: encoding.unwrap_or_else(|| "utf8".into()),
+					offset,
+					total_chars: total
+				}),
+				input_correction: SkillCorrection::clamped("offset", requested, offset)
+			})));
 		}
-		let request: SkillLoad = serde_json::from_value(input)?;
-		if release_id(binding) != request.skill_id || binding.digest != request.expected_digest {
-			return Err(crate::Error::Conflict("SKILL_CONTENT_CHANGED".into()));
+		let request: SkillLoadCall = serde_json::from_value(input)?;
+		if release_skill_id(&binding.identity) != request.skill_id
+			|| request
+				.expected_digest
+				.is_some_and(|digest| digest != binding.digest)
+		{
+			return Err(crate::Error::Invalid("SKILL_CONTENT_CHANGED".into()));
 		}
 		crate::authorization::catalog::entry(access, &binding.identity.local(), "skill.use")
 			.await?;
@@ -317,9 +352,11 @@ pub(crate) async fn release_tool(
 			.into_iter()
 			.map(|file| file.path)
 			.collect::<Vec<_>>();
-		return Ok(Some(
-			json!({"skill":metadata(binding),"files":files,"loaded":true}),
-		));
+		return Ok(Some(json!(SkillLoadOutcome::Release(ReleaseSkillLoad {
+			skill: metadata(binding),
+			files,
+			loaded: true
+		}))));
 	}
 	let mut listed = Vec::new();
 	let settings = AgentConfig::from_snapshot(snapshot)?;
@@ -329,8 +366,12 @@ pub(crate) async fn release_tool(
 		let record = scope.skill_record(run.id).await?;
 		let mounted: Vec<aidash_domain::capabilities::skills::Pinned> =
 			serde_json::from_value(record.data)?;
-		listed.extend(mounted.into_iter().map(|skill| skill.metadata));
+		listed.extend(
+			mounted
+				.iter()
+				.map(|skill| PublicSkillMetadata::from(&skill.metadata)),
+		);
 	}
 	listed.extend(release.into_iter().map(metadata));
-	Ok(Some(list_page(&listed, input)?))
+	Ok(Some(json!(list_page(&listed, input)?)))
 }

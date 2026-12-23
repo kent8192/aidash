@@ -4,6 +4,10 @@ status: accepted
 
 # Each Work Queue Item runs its own internal Topology
 
+[ADR 0260](0260-applied-topology-carries-confirmed-plan-inputs-and-queued-revocations-hold.md) pins each attempt's `PinnedRevision` at `ItemDispatched`, reads immutable confirmed plan inputs from `AppliedTopology`, defers their Run Input admission past Independent Reading isolation, and places queues in Authority Hold on deferred revocation.
+
+Amended by [ADR 0240](0240-conductor-requests-typed-continuations-and-wait-permits.md): a Work Queue Item Participant may submit a Conductor Request (`topology_request` or `conductor_ask`) linked through the Subnode Journal to the Card-scoped ledger; preserving the item's `pinned_document` (`continue_item`) is the default, while re-running an in-flight item under an updated Topology revision requires an explicit [ADR 0213](0213-the-conductor-plans-how-work-moves-between-topologies.md) Migration (`migrate_item`).
+
 In the [OCR pilot](https://github.com/kent8192/aidash/issues/1536), two Readers read their pages. Neither could ask its Reviewer. Validation accepted the link, but the team had no delivered work for either Reader. A single shared inbox would let the first Reader consume the second page's review.
 
 ## Decisions agreed on 2026-12-12
@@ -120,3 +124,24 @@ These checks describe the implementation required by this decision.
 | Live OCR      | Recreate the pilot with a Feeder, Reader, Reviewer and Collector. Submit two distinct pages with `final: true` and run them concurrently. Verify that each Reader actually asks its own Reviewer, receives the correct response and delivers the reviewed result to the Collector once. The Feeder finishes with exactly two items. |
 | Failure paths | Exercise a concurrency limit of one, a single available Pod, a delayed reply, a failed Participant and cancellation end to end. Verify that unaffected items progress, no result crosses items and no recipient waits for a result that cannot arrive.                                                                              |
 | Regression    | Run a single-Participant queue and a Topology without queues through their normal entry points. Verify the results and completion behavior in both cases.                                                                                                                                                                           |
+
+## Amendment on 2026-12-16 for placement contention
+
+A busy Scratch Space can delay assignment of a Pod even when it has room.
+Treat this as placement contention until a capacity check establishes a
+shortage. Release the placement and its parent transaction before each
+retry. Retry twice, about one second apart. If both attempts encounter
+contention, persist the wait without needing the busy Space and return the
+worker and database connections. Keep the slot of an already running item.
+A pending item still reserves none. No failure attempt is spent.
+
+Wake on release and check every five seconds for missed signals,
+including after a restart.
+In that Space choose the oldest eligible request. Retain the age of a
+skipped request. Recheck eligibility and cancellation before placing it.
+This order only governs placement. Work Queue selection and Tenant
+fairness retain their own rules.
+
+Show the reason in Graph View. Warn the operator about sustained waits,
+group repeats and report recovery. Wake the Conductor when a decision is
+needed. The deadlock rules above still require evidence of a cycle.

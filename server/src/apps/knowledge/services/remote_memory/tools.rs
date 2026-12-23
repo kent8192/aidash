@@ -1,13 +1,15 @@
-//! Remote grant memory binding resolution for Built-in Memory tools served by Home (ADR 0217).
+//! The Home's saved memory binding of a Remote Grant, for the memory tools it serves (ADR 0241).
+//!
+//! The banks come from that binding, revalidated against the Home's current state, and never
+//! from the request.
 use crate::apps::knowledge::repositories::access::Lease;
-use crate::{Error, Result, database::native, store::Store};
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+use crate::{Error, Result, store::Store};
 use aidash_domain::semantic::{
 	Failure,
 	remote::{Binding as Semantic, NativeBinding},
 };
-use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
-};
+use reinhardt::query::{Alias, Expr, ExprTrait, Query};
 use uuid::Uuid;
 
 /// The grant's native binding, still current on the Home.
@@ -16,15 +18,19 @@ pub(crate) async fn binding(
 	lease: &mut Lease<'_>,
 	grant: Uuid,
 ) -> Result<NativeBinding> {
-	let saved: Option<serde_json::Value> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("semantic"))
-			.from(Alias::new("authorization_remote_grants"))
-			.and_where(Expr::col("id").eq(Expr::value(grant)))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+	let mut query = Query::select();
+	query
+		.column(Alias::new("semantic"))
+		.from(Alias::new("authorization_remote_grants"))
+		.and_where(Expr::col("id").eq(Expr::value(grant)));
+	let saved: Option<serde_json::Value> = lock_order::scalar_optional(
+		lease.tx().as_mut(),
+		LockResource::AuthorizationRemoteGrants,
+		vec![LockKey::Uuid(grant)],
+		LockMode::Share,
+		None,
+		query,
 	)
-	.scalar_optional(&mut **lease.tx())
 	.await?;
 	let semantic: Semantic = serde_json::from_value(saved.ok_or(Error::Forbidden)?)?;
 	let binding = semantic
@@ -38,7 +44,8 @@ pub(crate) async fn binding(
 		&binding.selection,
 		binding.generation.as_ref(),
 	)
-	.await?;
+	.await?
+	.pinned_by(&binding);
 	if current != binding {
 		return Err(Error::RemoteSemantic(Failure::Invalidated));
 	}

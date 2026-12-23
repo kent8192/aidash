@@ -63,7 +63,12 @@ impl Home {
 		for (index, (file, _)) in files.files.iter().enumerate() {
 			let mut offset = 0_u64;
 			while offset < file.size {
-				let bytes = files.part(index, offset).await?;
+				let bytes = crate::database::provider_io::run_owner(
+					crate::database::provider_io::run_root(async |outside| {
+						files.part(outside, index, offset).await
+					}),
+				)
+				.await?;
 				if bytes.len() as u64 > CHUNK_BYTES {
 					return Err(Error::Conflict("DELIVERY_PART_TOO_LARGE".into()));
 				}
@@ -173,6 +178,7 @@ impl Home {
 			if staged["state"] != "staging" || staged["transfer_id"] != json!(id) {
 				return Err(Error::Conflict("DELIVERY_NOT_STAGING".into()));
 			}
+			crate::database::provider_io::require_no_transaction("completion attachment read");
 			let blobs = self.federation.store.capabilities.blob_store().await?;
 			let mut bytes = vec![0; CHUNK_BYTES as usize];
 			for (index, file) in manifest.iter().enumerate() {

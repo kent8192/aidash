@@ -7,8 +7,6 @@ use crate::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-mod query;
-pub use query::semantic_query_policy;
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -223,8 +221,8 @@ impl NativeContext {
 			} else {
 				Volatility::Step
 			},
-			query: QueryPolicy::default(),
-			refresh: RefreshPolicy::default(),
+			query: QueryPolicy::latest().into(),
+			refresh: RefreshPolicy::from_omitted(),
 			disclosure: SourceDisclosure::default(),
 			required_home: false,
 		}
@@ -302,7 +300,9 @@ pub fn validate_definition(entry: &crate::registry::Entry) -> Result<Option<Nati
 			let provider: crate::memory::ProviderConfig =
 				serde_json::from_value(entry.config.clone())?;
 			provider.policy.validate()?;
-			if let Some(declaration) = provider.context_source {
+			if let Some(declaration) = provider.context_source
+				&& !super::memory_defaults::is_builtin_memory(entry)
+			{
 				declaration.validate()?;
 			}
 		}
@@ -368,12 +368,14 @@ pub(super) fn validate_dependencies(snapshot: &super::BindingSnapshot) -> Result
 		} else {
 			continue;
 		};
-		declaration.validate()?;
 		// Built-in Memory is optional recall at Run start, not a required-Home
-		// semantic contribution. Exact definition equality prevents a tenant's
-		// explicitly bound provider from inheriting this exception.
-		let builtin_memory = super::memory_defaults::definitions()
-			.is_ok_and(|entries| entries.contains(&source.definition));
+		// semantic contribution, and a Run pins the bytes of its own release.
+		// Exact definition equality prevents a tenant's explicitly bound
+		// provider from inheriting these exceptions.
+		let builtin_memory = super::memory_defaults::is_builtin_memory(&source.definition);
+		if !builtin_memory {
+			declaration.validate_admitted()?;
+		}
 		if snapshot.remote
 			&& !builtin_memory
 			&& matches!(

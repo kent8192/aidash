@@ -1,9 +1,10 @@
-//! Native memory bank locks, identity resolution, and bounded audit record capacity.
-use super::access::Lease;
+//! Memory bank locks, identity resolution, and bounded audit record capacity.
+use super::{access::Lease, units};
+use crate::database::lock_order::{self, GatewayLock, LockKey, LockMode, LockResource};
 use crate::{Error, Result, database::native};
-use aidash_domain::memory::Bank;
+use aidash_domain::memory::{Bank, Evidence};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, Func, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, Func, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use uuid::Uuid;
 
@@ -12,23 +13,35 @@ pub(crate) async fn lock_thread(
 	thread: Uuid,
 	exclusive: bool,
 ) -> Result<()> {
-	let found = native::query(
-		&Query::select()
-			.column(Alias::new("id"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(thread)))
-			// Memory locks the Thread before reading Runs; a Run step may
-			// lock its Run before inserting an event referencing the Thread.
-			// NO KEY UPDATE still serializes memory writers but permits the
-			// foreign key's KEY SHARE, avoiding the inverse-order deadlock.
-			.lock(if exclusive {
-				LockType::NoKeyUpdate
-			} else {
-				LockType::Share
-			})
-			.to_string(PostgresQueryBuilder),
+	let mut query = Query::select();
+	query
+		.column(Alias::new("id"))
+		.from(Alias::new("threads"))
+		.and_where(Expr::col("id").eq(Expr::value(thread)));
+	// Memory locks the Thread before reading Runs; a Run step may
+	// lock its Run before inserting an event referencing the Thread.
+	// NO KEY UPDATE still serializes memory writers but permits the
+	// foreign key's KEY SHARE, avoiding the inverse-order deadlock.
+	let mode = if exclusive {
+		LockMode::NoKeyUpdate
+	} else {
+		LockMode::Share
+	};
+	let key = LockKey::Uuid(thread);
+	let behavior = lock_order::late(
+		lease.tx(),
+		LockResource::Threads,
+		std::slice::from_ref(&key),
+	);
+	let found = lock_order::query_optional(
+		lease.tx().as_mut(),
+		LockResource::Threads,
+		vec![key],
+		mode,
+		behavior,
+		query,
+		None,
 	)
-	.fetch_optional(&mut **lease.tx())
 	.await?;
 	if found.is_none() {
 		return Err(Error::Forbidden);
@@ -64,35 +77,81 @@ pub(crate) async fn bank_id(
 		return Ok(found);
 	}
 	let id = Uuid::now_v7();
-	native::query(
-		&Query::insert()
-			.into_table(Alias::new("memory_banks"))
-			.columns(
-				[
-					"id",
-					"home",
-					"tenant",
-					"thread_id",
-					"participant_id",
-					"revision",
-				]
-				.map(Alias::new),
-			)
-			.from_subquery(
-				Query::select()
-					.expr(Expr::value(id))
-					.expr(Expr::value(&bank.home))
-					.expr(Expr::value(&bank.tenant))
-					.expr(Expr::value(bank.thread))
-					.expr(Expr::value(bank.participant))
-					.expr(Expr::value(1_i64))
-					.to_owned(),
-			)
-			.to_string(PostgresQueryBuilder),
+	let parent = bank
+		.participant
+		.map(|participant| (LockResource::MemoryParticipants, LockKey::Uuid(participant)));
+	lock_order::execute_fresh_row(
+		lease.tx().as_mut(),
+		LockResource::MemoryBanks,
+		LockKey::Uuid(id),
+		parent,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"home",
+						"tenant",
+						"thread_id",
+						"participant_id",
+						"revision",
+					]
+					.map(Alias::new),
+				)
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(id))
+						.expr(Expr::value(&bank.home))
+						.expr(Expr::value(&bank.tenant))
+						.expr(Expr::value(bank.thread))
+						.expr(Expr::value(bank.participant))
+						.expr(Expr::value(1_i64))
+						.to_owned(),
+				);
+		},
 	)
-	.execute(&mut **lease.tx())
 	.await?;
 	Ok(Some(id))
+}
+
+/// Take a bank for a change before anything reads it. A held lock is never
+/// strengthened, so this comes before the authorization that would share the bank.
+pub(crate) async fn claim_bank_by_id(lease: &mut Lease<'_>, id: Uuid) -> Result<()> {
+	lock_order::lock_one_held::<lock_order::MemoryBanks, lock_order::Update>(lease.tx(), id)
+		.await?
+		.ok_or(Error::Forbidden)?;
+	Ok(())
+}
+
+/// What work on `bank` meets later, in order: its `sources`, and the bank
+/// itself, for update when the work `writes`. The caller holds the Thread, and
+/// calls this before it authorizes.
+pub(crate) async fn hold_bank(
+	lease: &mut Lease<'_>,
+	bank: &Bank,
+	sources: &[Evidence],
+	writes: bool,
+) -> Result<()> {
+	let binding_runs = units::prelock_evidence_sources(lease, bank.thread, sources).await?;
+	let Some(id) = bank_id(lease, bank, false).await? else {
+		return Ok(());
+	};
+	if writes {
+		claim_bank_by_id(lease, id).await?;
+	}
+	let mut bank_query = Query::select();
+	bank_query
+		.column(Alias::new("id"))
+		.from(Alias::new("memory_banks"))
+		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)));
+	let _ = lock_order::queries::gateway_select_optional(
+		lease.tx(),
+		bank_query,
+		GatewayLock::Bank(id).late(),
+	)
+	.await?;
+	let participants = bank.participant.into_iter().collect();
+	units::prelock_run_bindings(lease, &binding_runs, &participants).await
 }
 
 /// Audit receipts and engine jobs have an explicit finite bank capacity.

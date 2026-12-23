@@ -9,6 +9,8 @@ import { ConnectionRequestActions } from "../connections/connection-actions";
 import { connectionAction } from "../notifications/connection";
 import { useTenantAdministration } from "../tenant-administration";
 import { ExternalAgentSignIn } from "./external-agent-sign-in";
+import { ExternalAgentChoice } from "./external-agent-choice";
+import { parseExternalAgentChoice } from "./external-agent-choice-model";
 import { RunPlanUsage } from "../model-source";
 import { X } from "lucide-react";
 import { Button } from "../components/ui/button";
@@ -189,6 +191,7 @@ export function OperationsDialog({
     Boolean(subjectTenant) &&
     administration.data?.actions.includes("tenant.update") === true &&
     administration.data.actions.includes("secret.manage");
+  const externalAgentChoice = request && parseExternalAgentChoice(request);
   const pendingConnection =
     request?.kind === "MCP_CONNECTION"
       ? connectionAction(request, subjectTenant)
@@ -366,6 +369,13 @@ export function OperationsDialog({
                   <ExternalAgentSignIn
                     key={request.id}
                     request={request}
+                    submit={submit}
+                  />
+                ) : externalAgentChoice ? (
+                  <ExternalAgentChoice
+                    key={request.id}
+                    request={request}
+                    prompt={externalAgentChoice}
                     submit={submit}
                   />
                 ) : request.kind === "MCP_ELICITATION" ? (
@@ -749,6 +759,10 @@ function RunPanel({
           <ReferenceName id={node} />
         </p>
       </header>
+      {run.control === "ACTIVE" &&
+        (run.recovery?.placement?.collisions ?? 0) >= 3 && (
+          <Hint role="status">{t("wqPlacementWait")}</Hint>
+        )}
       {controllable &&
         run.control === "PAUSED" &&
         run.recovery?.semantic_reason && (
@@ -855,11 +869,7 @@ function RunPanel({
         )}
       <RunPlanUsage run={run} data={data} />
       {run.state_error && <Alert>{run.state_error}</Alert>}
-      {run.error && (
-        <p className="text-xs leading-relaxed text-destructive [overflow-wrap:anywhere]">
-          {run.error}
-        </p>
-      )}
+      <RunCauses causes={run.causes} copy={copy.causes} />
       {query.data?.pages[0].memory_notice_received && (
         <Hint role="status">
           {locale === "ja-JP"
@@ -867,6 +877,7 @@ function RunPanel({
             : "Received a memory deletion notice"}
         </Hint>
       )}
+      <JournalRemoved state={query.data?.pages[0].journal_state} />
       <OutageWait run={run} />
       <DegradedContext run={run} />
       {/* The server denies subjects the stream of a foreign-home run. */}
@@ -1148,5 +1159,79 @@ function RunPanel({
         <JsonView value={query.data?.pages[0].memory ?? {}} />
       </Disclosure>
     </>
+  );
+}
+
+/** Why the history of the Run is no longer shown. */
+function JournalRemoved({ state }: { state?: string | null }) {
+  const { locale } = useI18n();
+  const text: Record<string, [string, string]> = {
+    Archived: [
+      "コンテキスト履歴はアーカイブ済みです",
+      "The context history has been archived",
+    ],
+    Expired: [
+      "コンテキスト履歴は保存期間を過ぎたため削除されました",
+      "The context history was deleted after its retention period",
+    ],
+    Erased: [
+      "コンテキスト履歴は消去されました",
+      "The context history has been erased",
+    ],
+  };
+  const shown = state && text[state];
+  if (!shown) return null;
+  return <Hint role="status">{shown[locale === "ja-JP" ? 0 : 1]}</Hint>;
+}
+
+/** Why the Run waits, what it last retried after and why it ended (#1848). */
+function RunCauses({
+  causes,
+  copy,
+}: {
+  causes: Run["causes"] | undefined;
+  copy: (typeof collaborationCopy)[keyof typeof collaborationCopy]["causes"];
+}) {
+  const wait = causes?.current_wait;
+  const transient = causes?.last_transient_error;
+  const terminal = causes?.terminal_cause;
+  const unrecorded = causes?.unrecorded_calls ?? [];
+  if (!wait && !transient && !terminal && unrecorded.length === 0) return null;
+  return (
+    <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs leading-relaxed">
+      {wait && (
+        <>
+          <dt className="text-muted-foreground">{copy.currentWait}</dt>
+          <dd className="[overflow-wrap:anywhere]">
+            {copy.wait[wait.kind]}: {wait.detail}
+          </dd>
+        </>
+      )}
+      {terminal && (
+        <>
+          <dt className="text-muted-foreground">{copy.terminalCause}</dt>
+          <dd className="text-destructive [overflow-wrap:anywhere]">
+            {copy.terminal[terminal.kind]}
+            {terminal.detail && `: ${terminal.detail}`}
+          </dd>
+        </>
+      )}
+      {transient && (
+        <>
+          <dt className="text-muted-foreground">{copy.lastTransientError}</dt>
+          <dd>{copy.transient[transient]}</dd>
+        </>
+      )}
+      {unrecorded.length > 0 && (
+        <>
+          <dt className="text-muted-foreground">{copy.unrecordedCalls}</dt>
+          <dd className="[overflow-wrap:anywhere]">
+            {unrecorded
+              .map((call) => copy.unrecordedCall(call.tool, call.moved_on))
+              .join(" ")}
+          </dd>
+        </>
+      )}
+    </dl>
   );
 }

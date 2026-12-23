@@ -2,10 +2,10 @@
 
 use crate::{
 	Error, Result,
-	apps::{drives, identity::models::AuthorizationRunRead},
+	apps::drives,
 	authorization::{
 		access::Access,
-		execution::{WorkerAuthority, access_for_run},
+		execution::{WorkerAuthority, required_access_for_run},
 	},
 	database::native::Decode,
 	store::Store,
@@ -33,6 +33,7 @@ use uuid::Uuid;
 use super::operations::Operation;
 
 pub(super) async fn collect(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	scope: &TenancyScope,
 	authority: Option<WorkerAuthority>,
@@ -46,15 +47,25 @@ pub(super) async fn collect(
 	};
 	if run.is_local(store.deployment.as_str()) {
 		let tenant = scope.tenant_name().ok_or(Error::Forbidden)?;
-		let mut tx = store.pool.begin(scope).await?;
-		evidence.publishes.extend(
-			drives::jobs::publication_attempts(&mut *tx, tenant.as_str(), run.task_id).await?,
-		);
+		let (publishes, files) = store
+			.pool
+			.scoped_with(outside, scope, async |tx| {
+				let publishes =
+					drives::jobs::publication_attempts(&mut **tx, tenant.as_str(), run.task_id)
+						.await?;
+				let files = if goal.is_some() {
+					drives::repository::published_files(&mut **tx, tenant.as_str(), run.task_id)
+						.await?
+				} else {
+					Vec::new()
+				};
+				Ok((publishes, files))
+			})
+			.await?;
+		evidence.publishes.extend(publishes);
 		if goal.is_some() {
-			evidence.files =
-				drives::repository::published_files(&mut *tx, tenant.as_str(), run.task_id).await?;
+			evidence.files = files;
 		}
-		tx.commit().await?;
 	}
 	evidence
 		.publishes
@@ -66,9 +77,7 @@ pub(super) async fn collect(
 	evidence.outside_versions.reverse();
 	let named = evidence::named_commands(goal);
 	if !named.is_empty() {
-		let mut access = access_for_run(store, &run.metadata(), false)
-			.await?
-			.ok_or(Error::Forbidden)?;
+		let mut access = required_access_for_run(store, &run.metadata(), false).await?;
 		let result = async {
 			let evidence_runs = command_runs(store, &mut access, run).await?;
 			for (index, span) in named.into_iter().enumerate() {
@@ -84,7 +93,7 @@ pub(super) async fn collect(
 	if !attachments.is_empty() && evidence.veto().is_none() {
 		evidence.attachments = authority
 			.ok_or(Error::Forbidden)?
-			.goal_attachments(store, run, attachments)
+			.goal_attachments(outside, store, run, attachments)
 			.await?;
 	}
 	Ok(evidence)
@@ -105,7 +114,6 @@ pub(crate) async fn item_record(
 	if tenant.as_str() != access.identity.tenant {
 		return Err(Error::Forbidden);
 	}
-	access.tx.try_native_mut()?;
 
 	let mut evidence = Evidence {
 		publishes: run.context.publish_failures.clone(),
@@ -201,7 +209,7 @@ async fn drive_destination_readable(
 		let node = NodeName::parse(&node)?;
 		let resource = match access.node_resource(&node).await {
 			Ok(resource) => resource,
-			Err(Error::NotFound(_) | Error::Forbidden) => return Err(Error::Forbidden),
+			Err(Error::NotFound(_)) => return Err(Error::Forbidden),
 			Err(error) => return Err(error),
 		};
 		let administrator = access.decide(&resource, NODE_ADMINISTER).await?;
@@ -670,11 +678,11 @@ async fn shell_result(
 		return Ok(None);
 	};
 	if operation.run_id != run.id {
-		AuthorizationRunRead::record_sources(
+		crate::apps::identity::services::run_inputs::record_run_read(
 			&mut **access.tx,
 			run.id,
 			evidence_runs[&operation.run_id],
-			&[("run".into(), operation.run_id)],
+			operation.run_id,
 		)
 		.await?;
 	}
@@ -769,6 +777,10 @@ async fn shell_observation(
 		}
 	}
 	let mut scope = super::files::Scope {
+		draw: None,
+		drawn: None,
+		outside: None,
+		stored: None,
 		store: Some(store),
 		access,
 		run: Some(run),

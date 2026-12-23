@@ -32,6 +32,7 @@ pub async fn provide(#[inject] runtime: Federation) -> TenantAdministrations {
 impl TenantAdministrations {
 	pub(crate) async fn configurator_thread(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -44,6 +45,7 @@ impl TenantAdministrations {
 			return Err(Error::Forbidden);
 		}
 		super::interaction::conducted(
+			outside,
 			&self.runtime,
 			&identity,
 			super::interaction::ConductedStart {
@@ -53,6 +55,7 @@ impl TenantAdministrations {
 				task_model: input.task_model,
 				playbooks: super::interaction::StartPlaybooks::Configurator,
 				scratch_space_id: None,
+				correction: None,
 				share_intended: false,
 			},
 		)
@@ -140,7 +143,7 @@ impl TenantAdministrations {
 		administrator: &TenantAdministrator,
 		result: Result<T>,
 	) -> Result<T> {
-		if matches!(result, Err(Error::Forbidden)) {
+		if matches!(result, Err(Error::Forbidden | Error::ForbiddenBecause(_))) {
 			administrator
 				.record_denial(&self.runtime.store.pool)
 				.await?;
@@ -159,6 +162,20 @@ impl TenantAdministrations {
 	) -> Result<T> {
 		let administrator = self.administrator(actor, origin, tenant).await?;
 		let result = operation(&administrator).await;
+		self.finish(&administrator, result).await
+	}
+
+	pub(crate) async fn cache_diagnostics(
+		&self,
+		actor: Actor,
+		origin: Option<BrowserOrigin>,
+		tenant: String,
+		filters: crate::apps::execution::repositories::cache_report::Filters,
+	) -> Result<aidash_domain::provider::cache::report::Report> {
+		let administrator = self.administrator(actor, origin, &tenant).await?;
+		let result = administrator
+			.cache_diagnostics(&self.runtime.store.pool, &filters)
+			.await;
 		self.finish(&administrator, result).await
 	}
 
@@ -291,6 +308,7 @@ impl TenantAdministrations {
 				},
 				input.groups.clone(),
 				&actor,
+				None,
 				digest(&random_secret()),
 				policy.clone(),
 			)
@@ -332,6 +350,7 @@ impl TenantAdministrations {
 			&self.runtime.store.pool,
 			id,
 			&AdministrationActor::TenantAdministrator(administrator.clone()),
+			None,
 			idle_seconds,
 		)
 		.await;
@@ -368,6 +387,7 @@ impl TenantAdministrations {
 			id,
 			input.expected_revision,
 			&actor,
+			None,
 		)
 		.await;
 		self.finish(&administrator, result).await?;

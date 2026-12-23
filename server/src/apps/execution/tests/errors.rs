@@ -47,6 +47,37 @@ fn credential_refusals_keep_status_and_report_the_reason() {
 }
 
 #[test]
+fn a_refusal_with_a_reason_reads_exactly_like_one_without() {
+	use aidash_application::Error as ApplicationError;
+	use aidash_domain::{Error as DomainError, ForbiddenReason};
+	let reason = ForbiddenReason::PolicyDenied;
+	let lifted = ApplicationError::from(DomainError::ForbiddenBecause(reason));
+	assert!(matches!(lifted, ApplicationError::ForbiddenBecause(_)));
+	let plain = Error::Forbidden;
+	assert!(plain.is_forbidden());
+	assert_eq!(plain.forbidden_reason(), None);
+	let message = plain.to_string();
+	let plain = plain.http_response();
+	assert_eq!(plain.status.as_u16(), 403);
+	for error in [
+		Error::from(lifted),
+		Error::from(DomainError::ForbiddenBecause(reason)),
+		Error::from(ApplicationError::from(Error::ForbiddenBecause(reason))),
+	] {
+		assert!(error.is_forbidden());
+		assert_eq!(error.forbidden_reason(), Some(reason));
+		assert_eq!(error.to_string(), message);
+		let response = error.http_response();
+		assert_eq!(response.status, plain.status);
+		assert_eq!(response.headers, plain.headers);
+		assert_eq!(response.body, plain.body);
+	}
+	// A credential refusal tells its caller why, so it is a different answer.
+	let credential = Error::from(ApplicationError::IdentityDisabled);
+	assert!(!credential.is_forbidden());
+}
+
+#[test]
 fn an_unbound_provider_is_provider_unavailable_and_not_an_access_error() {
 	let error = Error::from(aidash_application::Error::ProviderUnbound {
 		provider: "openrouter".into(),
@@ -362,7 +393,10 @@ fn a_temporary_database_error_defers_the_run(database_error: DatabaseError, #[ca
 	// Arrange
 	let error = Error::Framework(database_error.with_code(code).into());
 	// Act
-	let failure = crate::apps::execution::repositories::worker::classify_failure(&error);
+	let application = aidash_application::Error::from(error);
+	assert!(!application.is_placement_contention());
+	let failure =
+		crate::apps::execution::repositories::worker::classify_failure(&Error::from(application));
 	// Assert
 	assert!(matches!(
 		failure,
@@ -379,7 +413,7 @@ fn a_permanent_database_error_still_fails_the_run(database_error: DatabaseError)
 	// Assert
 	assert!(matches!(
 		failure,
-		aidash_application::recovery::ExecutionFailure::Other(_)
+		aidash_application::recovery::ExecutionFailure::Database(_)
 	));
 }
 
@@ -550,4 +584,28 @@ fn step_admission_refusals_pause_or_fail_by_whether_a_person_can_lift_them() {
 			"{check}: {failure:?}"
 		);
 	}
+}
+
+#[rstest]
+fn placement_contention_preserves_the_lock_source_without_signaling_an_atomic_gate(
+	database_error: DatabaseError,
+) {
+	let space = uuid::Uuid::new_v4();
+	let lock = Error::Framework(database_error.with_code("55P03").into());
+	let busy = aidash_application::PlacementContention::new(space, lock);
+	let error = aidash_application::Error::from(busy);
+	assert!(error.is_placement_contention());
+	let native = Error::from(error);
+	assert!(native.is_database() && native.has_database_code("55P03"));
+	let response = native.http_response();
+	assert_eq!(response.status.as_u16(), 503);
+	assert_eq!(response.headers["retry-after"], "1");
+	assert!(
+		!response
+			.headers
+			.contains_key("x-aidash-transaction-pending")
+	);
+	let body: Value = serde_json::from_slice(&response.body).unwrap();
+	assert!(!body.to_string().contains("private database diagnostic"));
+	assert!(!body.to_string().contains(&space.to_string()));
 }

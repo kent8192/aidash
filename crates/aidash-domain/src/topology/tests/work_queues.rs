@@ -79,7 +79,47 @@ fn queue_members_determine_entries_exits_and_upstream() {
 	}
 	for id in ["lead", "a", "b"] {
 		assert!(team::tools(&doc, id).contains(&"task_outcome"));
+		assert!(team::tools(&doc, id).contains(&"report_invalid_input"));
 	}
+}
+
+#[test]
+fn every_entry_point_has_exactly_one_kind() {
+	let mut raw = queue_document();
+	raw["participants"].as_array_mut().unwrap().push(
+		json!({"id":"remote","node":"aidash://peer/brave-otter-k3m9q2xa","why":"Check remotely."}),
+	);
+	raw["threads"].as_array_mut().unwrap().push(json!({
+		"id":"lead-remote","participants":["lead","remote"],"writers":["lead","remote"],
+		"ask":[],"pass":[["lead","remote"]],"why":"Hand the check over."
+	}));
+	raw["exit_points"] = json!(["finish", "remote"]);
+	raw["entry_points"] = json!(["a", "remote", "lead"]);
+	let doc = parse(&raw.to_string(), &ALL_PARTICIPANTS).unwrap();
+	assert_eq!(
+		doc.classified_entry_points(),
+		[
+			EntryPoint::Queued {
+				id: "a",
+				queue: "docs"
+			},
+			EntryPoint::Node { id: "remote" },
+			EntryPoint::Persistent { id: "lead" },
+		]
+	);
+}
+
+#[test]
+fn a_node_cannot_work_inside_a_work_queue() {
+	let mut raw = queue_document();
+	raw["participants"][1] =
+		json!({"id":"a","node":"aidash://peer/brave-otter-k3m9q2xa","why":"Read remotely."});
+	has(
+		&errors(&raw),
+		Rule::WorkQueues,
+		"node_queue_member",
+		"/load_balancing/0/members/0",
+	);
 }
 
 #[test]
@@ -284,7 +324,8 @@ fn queue_settlement_forwards_only_its_own_piece_through_the_written_members() {
 				replies,
 				[team::Notice {
 					recipient: None,
-					messages: vec!["second".into(), "first".into()]
+					messages: vec!["second".into(), "first".into()],
+					pieces: Vec::new(),
 				}]
 			);
 		}
@@ -346,7 +387,7 @@ fn failed_review_releases_its_slot_and_reports_once_without_a_pass() {
 		now: chrono::Utc::now(),
 	};
 	assert_eq!(queue.next_dispatch_batch(admit()), ["first"]);
-	queue.bind_child_task("first", uuid::Uuid::from_u128(1));
+	queue.bind_child_task("first", uuid::Uuid::from_u128(1), None);
 	assert!(queue.next_dispatch_batch(admit()).is_empty());
 	queue.record_logical_failure("first", "No source.".into());
 	let manifest = serde_json::to_string(&queue.manifest(&queue.items["first"].wave)).unwrap();
@@ -356,7 +397,8 @@ fn failed_review_releases_its_slot_and_reports_once_without_a_pass() {
 		result.notices,
 		[team::Notice {
 			recipient: None,
-			messages: vec![manifest.clone()]
+			messages: vec![manifest.clone()],
+			pieces: Vec::new(),
 		}]
 	);
 	assert!(result.destinations.is_empty() && result.ceilings_reached.is_empty());
@@ -380,7 +422,8 @@ fn failed_review_releases_its_slot_and_reports_once_without_a_pass() {
 		second.notices,
 		[team::Notice {
 			recipient: None,
-			messages: vec!["Review failed.".into()]
+			messages: vec!["Review failed.".into()],
+			pieces: Vec::new(),
 		}]
 	);
 	assert!(second.destinations.is_empty());
@@ -473,7 +516,8 @@ fn concurrent_manifests_bind_only_the_work_for_their_node_task() {
 			result.notices,
 			[team::Notice {
 				recipient: Some("finish".into()),
-				messages: vec![item.into()]
+				messages: vec![item.into()],
+				pieces: Vec::new(),
 			}]
 		);
 		work.bind_queue("finish", item).unwrap();
@@ -498,7 +542,8 @@ fn concurrent_manifests_bind_only_the_work_for_their_node_task() {
 		work.answer_node(&doc, "finish", second, "ok 2").unwrap(),
 		[team::Notice {
 			recipient: None,
-			messages: vec!["ok 1".into(), "ok 2".into()]
+			messages: vec!["ok 1".into(), "ok 2".into()],
+			pieces: Vec::new(),
 		}]
 	);
 	assert!(!work.unfinished("finish"));

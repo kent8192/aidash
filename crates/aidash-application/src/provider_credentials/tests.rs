@@ -1,33 +1,170 @@
 use super::testing::{KeyMaterialWritePort as _, NoExchange};
 use super::*;
 use std::collections::BTreeMap;
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::sync::Mutex;
 #[derive(Clone, Default)]
 struct Data {
 	commit_failure: bool,
+	/// The next commit takes effect and then loses its answer.
+	lost_answer: bool,
+	/// Another worker took the claim over: the current holder's reads fail.
+	claim_lost: bool,
+	/// Another worker holds the claim.
+	claim_busy: bool,
 	events: Vec<(Uuid, String, i64)>,
 	rows: BTreeMap<Uuid, ProviderCredential>,
 	bindings: BTreeMap<String, Binding>,
 }
 #[derive(Clone, Default)]
 struct Repo(Arc<Mutex<Data>>, Arc<std::sync::atomic::AtomicBool>);
-struct Lease {
-	guard: OwnedMutexGuard<Data>,
-	data: Data,
-	tenant: String,
-	commit_failure: Arc<std::sync::atomic::AtomicBool>,
-}
 #[async_trait]
 impl Repository for Repo {
-	async fn begin(&self, tenant: &str) -> Result<Box<dyn Scope>> {
-		let guard = self.0.clone().lock_owned().await;
-		let data = guard.clone();
-		Ok(Box::new(Lease {
-			guard,
-			data,
-			tenant: tenant.into(),
-			commit_failure: self.1.clone(),
+	async fn get(&self, tenant: &str, id: Uuid) -> Result<ProviderCredential> {
+		self.0
+			.lock()
+			.await
+			.rows
+			.get(&id)
+			.filter(|r| r.tenant == tenant)
+			.cloned()
+			.ok_or_else(|| Error::NotFound("Provider Credential".into()))
+	}
+	async fn list(
+		&self,
+		tenant: &str,
+		offset: usize,
+		limit: usize,
+	) -> Result<Vec<ProviderCredential>> {
+		Ok(self
+			.0
+			.lock()
+			.await
+			.rows
+			.values()
+			.filter(|r| r.tenant == tenant)
+			.skip(offset)
+			.take(limit)
+			.cloned()
+			.collect())
+	}
+	async fn count(&self, tenant: &str) -> Result<usize> {
+		Ok(self
+			.0
+			.lock()
+			.await
+			.rows
+			.values()
+			.filter(|r| r.tenant == tenant && r.state != State::Deleted)
+			.count())
+	}
+	async fn bindings(&self, tenant: &str) -> Result<Vec<Binding>> {
+		Ok(self
+			.0
+			.lock()
+			.await
+			.bindings
+			.values()
+			.filter(|b| b.tenant == tenant)
+			.cloned()
+			.collect())
+	}
+	async fn acquire_claim(&self, _tenant: &str, _lease_seconds: i64) -> Result<ClaimOutcome> {
+		if self.0.lock().await.claim_busy {
+			return Ok(ClaimOutcome::Busy);
+		}
+		Ok(ClaimOutcome::Acquired(Claim {
+			owner_token: Uuid::new_v4(),
+			generation: 1,
 		}))
+	}
+	async fn release_claim(&self, _tenant: &str, _claim: Claim) -> Result<()> {
+		Ok(())
+	}
+	async fn get_fenced(
+		&self,
+		tenant: &str,
+		_claim: Claim,
+		id: Uuid,
+	) -> Result<ProviderCredential> {
+		if self.0.lock().await.claim_lost {
+			return Err(Error::Conflict("claim lost".into()));
+		}
+		self.get(tenant, id).await
+	}
+	async fn bindings_fenced(&self, tenant: &str, _claim: Claim) -> Result<Vec<Binding>> {
+		self.bindings(tenant).await
+	}
+	async fn insert_fenced(
+		&self,
+		tenant: &str,
+		_claim: Claim,
+		max_per_tenant: usize,
+		row: &ProviderCredential,
+	) -> Result<()> {
+		let mut data = self.0.lock().await;
+		let count = data
+			.rows
+			.values()
+			.filter(|r| r.tenant == tenant && r.state != State::Deleted)
+			.count();
+		if count >= max_per_tenant {
+			return Err(Error::Conflict("Provider Credential quota reached".into()));
+		}
+		assert!(!data.rows.contains_key(&row.id));
+		data.rows.insert(row.id, row.clone());
+		Ok(())
+	}
+	async fn save_fenced(
+		&self,
+		tenant: &str,
+		_claim: Claim,
+		expected_revision: i64,
+		row: &ProviderCredential,
+		event: &str,
+		_actor: &str,
+	) -> Result<()> {
+		assert_eq!(row.tenant, tenant);
+		let mut data = self.0.lock().await;
+		if data.commit_failure || self.1.load(std::sync::atomic::Ordering::SeqCst) {
+			return Err(Error::Internal("database commit failed".into()));
+		}
+		let existing = data
+			.rows
+			.get(&row.id)
+			.filter(|r| r.tenant == tenant)
+			.ok_or_else(|| Error::NotFound("Provider Credential".into()))?;
+		if existing.revision != expected_revision {
+			return Err(Error::Conflict("stale Provider Credential revision".into()));
+		}
+		data.rows.insert(row.id, row.clone());
+		data.events.push((row.id, event.into(), row.revision));
+		if std::mem::take(&mut data.lost_answer) {
+			return Err(Error::TemporaryDatabase("the commit had no answer".into()));
+		}
+		Ok(())
+	}
+	async fn bind_fenced(
+		&self,
+		tenant: &str,
+		_claim: Claim,
+		expected_revision: i64,
+		b: &Binding,
+		_actor: &str,
+	) -> Result<()> {
+		assert_eq!(b.tenant, tenant);
+		let mut data = self.0.lock().await;
+		let current = data
+			.bindings
+			.values()
+			.find(|existing| existing.tenant == tenant && existing.provider == b.provider);
+		if current.map_or(0, |existing| existing.revision) != expected_revision {
+			return Err(Error::Conflict(
+				"stale Provider Credential Binding revision".into(),
+			));
+		}
+		data.bindings
+			.insert(format!("{}:{}", b.tenant, b.provider.id()), b.clone());
+		Ok(())
 	}
 	async fn reconciliation_candidates(
 		&self,
@@ -49,75 +186,12 @@ impl Repository for Repo {
 			.collect())
 	}
 }
-#[async_trait]
-impl Scope for Lease {
-	async fn get(&mut self, id: Uuid) -> Result<ProviderCredential> {
-		self.data
-			.rows
-			.get(&id)
-			.filter(|r| r.tenant == self.tenant)
-			.cloned()
-			.ok_or_else(|| Error::NotFound("Provider Credential".into()))
-	}
-	async fn list(&mut self, offset: usize, limit: usize) -> Result<Vec<ProviderCredential>> {
-		Ok(self
-			.data
-			.rows
-			.values()
-			.filter(|r| r.tenant == self.tenant)
-			.skip(offset)
-			.take(limit)
-			.cloned()
-			.collect())
-	}
-	async fn count(&mut self) -> Result<usize> {
-		Ok(self
-			.data
-			.rows
-			.values()
-			.filter(|r| r.tenant == self.tenant && r.state != State::Deleted)
-			.count())
-	}
-	async fn insert(&mut self, row: &ProviderCredential) -> Result<()> {
-		assert!(!self.data.rows.contains_key(&row.id));
-		self.data.rows.insert(row.id, row.clone());
-		Ok(())
-	}
-	async fn save(&mut self, row: &ProviderCredential, event: &str, _: &str) -> Result<()> {
-		assert_eq!(row.tenant, self.tenant);
-		self.data.rows.insert(row.id, row.clone());
-		self.data.events.push((row.id, event.into(), row.revision));
-		Ok(())
-	}
-	async fn bindings(&mut self) -> Result<Vec<Binding>> {
-		Ok(self
-			.data
-			.bindings
-			.values()
-			.filter(|b| b.tenant == self.tenant)
-			.cloned()
-			.collect())
-	}
-	async fn bind(&mut self, b: &Binding, _: &str) -> Result<()> {
-		self.data
-			.bindings
-			.insert(format!("{}:{}", b.tenant, b.provider.id()), b.clone());
-		Ok(())
-	}
-	async fn commit(mut self: Box<Self>) -> Result<()> {
-		if self.guard.commit_failure
-			|| self
-				.commit_failure
-				.load(std::sync::atomic::Ordering::SeqCst)
-		{
-			return Err(Error::Internal("database commit failed".into()));
-		}
-		*self.guard = self.data.clone();
-		Ok(())
-	}
-}
+
 #[derive(Clone, Default)]
 struct FakeStore {
+	/// While the Store is listed next, the claim is taken over and a newer
+	/// version is stored and pinned in this repository.
+	overtaking: Arc<Mutex<Option<Repo>>>,
 	state: Arc<Mutex<StoredSecrets>>,
 	disable_failure: Arc<Mutex<Option<String>>>,
 	version_lists: Arc<Mutex<Vec<String>>>,
@@ -152,6 +226,18 @@ impl Store for FakeStore {
 	}
 	async fn versions(&self, _tenant: &str, resource: &str) -> Result<Vec<String>> {
 		self.version_lists.lock().await.push(resource.into());
+		if let Some(repo) = self.overtaking.lock().await.take() {
+			let value = SecretString::from("newest-secret-value".to_owned());
+			let version = self.add_version("alpha", resource, &value).await?;
+			let mut data = repo.0.lock().await;
+			data.claim_lost = true;
+			for row in data.rows.values_mut() {
+				if row.secret_resource == resource {
+					row.pinned_version = Some(version.clone());
+					row.revision += 1;
+				}
+			}
+		}
 		Ok(self
 			.state
 			.lock()
@@ -409,7 +495,7 @@ async fn pending_reconciliation_uses_rows_and_cleans_only_expired_pending_resour
 
 #[tokio::test]
 async fn access_uses_the_admitted_tenant_id_and_never_falls_back_to_environment() {
-	use crate::provider_access::{Context, KeylessAccess, ProviderAccess, Source, TenantAccess};
+	use crate::provider_access::{Context, KeylessAccess, Source, TenantAccess};
 	let (s, repo, _) = service();
 	let a = create(&s, "alpha").await;
 	let b = create(&s, "beta").await;
@@ -432,14 +518,11 @@ async fn access_uses_the_admitted_tenant_id_and_never_falls_back_to_environment(
 		inference: None,
 	};
 	assert!(matches!(
-		access
-			.resolve(&context, Provider::Openrouter.base_url(), &source)
-			.await,
+		run_resolve(&access, &context, Provider::Openrouter.base_url(), &source).await,
 		Err(Error::NotFound(_))
 	));
 	context.tenant = "alpha".into();
-	let error = access
-		.resolve(&context, Provider::Openrouter.base_url(), &source)
+	let error = run_resolve(&access, &context, Provider::Openrouter.base_url(), &source)
 		.await
 		.unwrap_err();
 	assert_eq!(error.to_string(), "credential broker not configured");
@@ -466,8 +549,7 @@ async fn access_uses_the_admitted_tenant_id_and_never_falls_back_to_environment(
 		.await
 		.unwrap();
 	assert!(
-		access
-			.resolve(&context, Provider::Openrouter.base_url(), &source)
+		run_resolve(&access, &context, Provider::Openrouter.base_url(), &source)
 			.await
 			.unwrap_err()
 			.to_string()
@@ -485,13 +567,25 @@ async fn access_uses_the_admitted_tenant_id_and_never_falls_back_to_environment(
 	.await
 	.unwrap();
 	assert_eq!(
-		access
-			.resolve(&context, Provider::Openrouter.base_url(), &source)
+		run_resolve(&access, &context, Provider::Openrouter.base_url(), &source)
 			.await
 			.unwrap_err()
 			.to_string(),
 		"credential broker not configured"
 	);
+}
+
+async fn run_resolve(
+	access: &impl crate::provider_access::ProviderAccess,
+	context: &crate::provider_access::Context,
+	endpoint: &str,
+	source: &crate::provider_access::Source,
+) -> Result<crate::provider_access::Access> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| access.resolve(outside, context, endpoint, source).await,
+	))
+	.await
 }
 
 #[tokio::test]
@@ -532,7 +626,7 @@ async fn bindings_refuse_plan_only_providers() {
 	assert!(repo.0.lock().await.bindings.is_empty());
 }
 #[tokio::test]
-async fn reconciler_disables_unpinned_versions_left_by_a_rotation_crash() {
+async fn reconciler_destroys_the_version_a_rotation_crash_left_unpinned() {
 	let (s, repo, store) = service();
 	let row = create(&s, "alpha").await.provider_credential;
 	let metadata = repo.0.lock().await.rows[&row.id].clone();
@@ -546,7 +640,7 @@ async fn reconciler_disables_unpinned_versions_left_by_a_rotation_crash() {
 		.unwrap();
 	s.reconcile().await.unwrap();
 	let states = store.state.lock().await;
-	assert_eq!(states[&metadata.secret_resource][&abandoned].1, "disabled");
+	assert_eq!(states[&metadata.secret_resource][&abandoned].1, "destroyed");
 	assert_eq!(
 		states[&metadata.secret_resource][metadata.pinned_version.as_ref().unwrap()].1,
 		"enabled"
@@ -566,7 +660,7 @@ impl crate::provider_access::KeyMaterialReader for FakeStore {
 }
 #[tokio::test]
 async fn reader_resolves_current_pin_after_metadata_checks() {
-	use crate::provider_access::{Context, KeylessAccess, ProviderAccess, Source, TenantAccess};
+	use crate::provider_access::{Context, KeylessAccess, Source, TenantAccess};
 	let (s, repo, store) = service();
 	let row = create(&s, "alpha").await.provider_credential;
 	let access = TenantAccess {
@@ -587,8 +681,7 @@ async fn reader_resolves_current_pin_after_metadata_checks() {
 	};
 	let endpoint = Provider::Openrouter.base_url();
 	assert_eq!(
-		access
-			.resolve(&context, endpoint, &source)
+		run_resolve(&access, &context, endpoint, &source)
 			.await
 			.unwrap()
 			.bearer
@@ -605,8 +698,7 @@ async fn reader_resolves_current_pin_after_metadata_checks() {
 	.await
 	.unwrap();
 	assert_eq!(
-		access
-			.resolve(&context, endpoint, &source)
+		run_resolve(&access, &context, endpoint, &source)
 			.await
 			.unwrap()
 			.bearer
@@ -614,16 +706,119 @@ async fn reader_resolves_current_pin_after_metadata_checks() {
 		"replacement-provider-key-5678"
 	);
 	assert!(
-		access
-			.resolve(&context, "https://example.com", &source)
+		run_resolve(&access, &context, "https://example.com", &source)
 			.await
 			.is_err()
 	);
 	context.tenant = "beta".into();
-	assert!(access.resolve(&context, endpoint, &source).await.is_err());
+	assert!(
+		run_resolve(&access, &context, endpoint, &source)
+			.await
+			.is_err()
+	);
 	context.tenant = "alpha".into();
 	s.revoke("alpha", row.id, 3, "actor").await.unwrap();
-	assert!(access.resolve(&context, endpoint, &source).await.is_err());
+	assert!(
+		run_resolve(&access, &context, endpoint, &source)
+			.await
+			.is_err()
+	);
+}
+
+/// The value of a refused rotation is destroyed, at once or by the reconciler.
+/// A rotation whose commit only lost its answer keeps the value it pinned.
+#[rstest::rstest]
+#[case::refused(false, false)]
+#[case::refused_and_not_destroyed(false, true)]
+#[case::unanswered(true, false)]
+#[tokio::test]
+async fn a_failed_rotation_destroys_only_what_it_did_not_pin(
+	#[case] committed: bool,
+	#[case] destroy_fails: bool,
+) {
+	let (s, repo, store) = service();
+	let first = create(&s, "alpha").await.provider_credential;
+	let resource = store.resource(first.id);
+	let old = format!("{resource}/versions/1");
+	let new = format!("{resource}/versions/2");
+	if committed {
+		repo.0.lock().await.lost_answer = true;
+	} else {
+		repo.1.store(true, std::sync::atomic::Ordering::SeqCst);
+	}
+	if destroy_fails {
+		*store.destroy_failure.lock().await = Some(new.clone());
+	}
+	assert!(
+		s.rotate(
+			"alpha",
+			first.id,
+			first.revision,
+			"replacement-key-5678".into(),
+			"actor",
+		)
+		.await
+		.is_err()
+	);
+	repo.1.store(false, std::sync::atomic::Ordering::SeqCst);
+	if destroy_fails {
+		assert_eq!(store.state.lock().await[&resource][&new].1, "enabled");
+		*store.destroy_failure.lock().await = None;
+	}
+	s.reconcile().await.unwrap();
+	let pinned = repo.0.lock().await.rows[&first.id]
+		.pinned_version
+		.clone()
+		.unwrap();
+	let state = store.state.lock().await;
+	if committed {
+		assert_eq!(pinned, new);
+		assert_eq!(state[&resource][&new].1, "enabled");
+		assert_eq!(state[&resource][&old].1, "disabled");
+	} else {
+		assert_eq!(pinned, old);
+		assert_eq!(state[&resource][&new].1, "destroyed");
+		assert_eq!(state[&resource][&old].1, "enabled");
+	}
+}
+
+/// A later rotation can commit before a refused one is settled. The refused
+/// version then has a lower number than the pin, and is still destroyed.
+#[tokio::test]
+async fn a_refused_version_is_destroyed_after_a_later_rotation() {
+	let (s, repo, store) = service();
+	let first = create(&s, "alpha").await.provider_credential;
+	let resource = store.resource(first.id);
+	let mut refused = repo.0.lock().await.rows[&first.id].clone();
+	refused.pinned_version = Some(
+		store
+			.add_version("alpha", &resource, &"refused-key-5678".into())
+			.await
+			.unwrap(),
+	);
+	s.rotate(
+		"alpha",
+		first.id,
+		first.revision,
+		"replacement-key-5678".into(),
+		"actor",
+	)
+	.await
+	.unwrap();
+	let ClaimOutcome::Acquired(claim) = s
+		.repository
+		.acquire_claim("alpha", CLAIM_LEASE_SECONDS)
+		.await
+		.unwrap()
+	else {
+		panic!("the rotation released its claim");
+	};
+	s.settle_failed_write(claim, &refused).await;
+	let state = store.state.lock().await;
+	let states: Vec<_> = (1..=3)
+		.map(|n| state[&resource][&format!("{resource}/versions/{n}")].1)
+		.collect();
+	assert_eq!(states, ["disabled", "destroyed", "enabled"]);
 }
 
 #[tokio::test]
@@ -695,7 +890,7 @@ async fn reconciliation_pages_bound_work_and_reach_later_tenants_after_failures(
 	rows.sort();
 	// Leave an unpinned version on the first candidate, and simulate an outage.
 	let first = repo.0.lock().await.rows[&rows[0]].clone();
-	store
+	let uncommitted = store
 		.add_version(
 			&first.tenant,
 			&first.secret_resource,
@@ -703,7 +898,8 @@ async fn reconciliation_pages_bound_work_and_reach_later_tenants_after_failures(
 		)
 		.await
 		.unwrap();
-	*store.disable_failure.lock().await = Some("external outage".into());
+	// It follows the pinned version, so it is destroyed rather than disabled.
+	*store.destroy_failure.lock().await = Some(uncommitted);
 	let first_page = s.reconcile_page(None).await.unwrap();
 	assert_eq!(first_page.cleaned, 0);
 	assert_eq!(first_page.failed, 1);
@@ -721,13 +917,13 @@ async fn reconciliation_pages_bound_work_and_reach_later_tenants_after_failures(
 			.len(),
 		32
 	);
-	*store.disable_failure.lock().await = None;
+	*store.destroy_failure.lock().await = None;
 	assert_eq!(s.reconcile_page(None).await.unwrap().failed, 0);
 }
 
 #[tokio::test]
 async fn revocation_commit_failure_has_no_external_effect_and_committed_cleanup_is_recoverable() {
-	use crate::provider_access::{Context, KeylessAccess, ProviderAccess, Source, TenantAccess};
+	use crate::provider_access::{Context, KeylessAccess, Source, TenantAccess};
 	let (s, repo, store) = service();
 	let first = create(&s, "alpha").await.provider_credential;
 	let original = repo.0.lock().await.rows[&first.id].clone();
@@ -777,24 +973,24 @@ async fn revocation_commit_failure_has_no_external_effect_and_committed_cleanup_
 		reader: Some(Arc::new(store.clone())),
 		issuer: None,
 	};
-	let error = access
-		.resolve(
-			&Context {
-				data_protection: Default::default(),
-				tenant: "alpha".into(),
-				run: Some(Uuid::now_v7()),
-				provider_credential_id: Some(first.id),
-				maintenance: None,
-				observation: None,
-				inference: None,
-			},
-			Provider::Openrouter.base_url(),
-			&Source::Tenant {
-				provider: "openrouter".into(),
-			},
-		)
-		.await
-		.unwrap_err();
+	let error = run_resolve(
+		&access,
+		&Context {
+			data_protection: Default::default(),
+			tenant: "alpha".into(),
+			run: Some(Uuid::now_v7()),
+			provider_credential_id: Some(first.id),
+			maintenance: None,
+			observation: None,
+			inference: None,
+		},
+		Provider::Openrouter.base_url(),
+		&Source::Tenant {
+			provider: "openrouter".into(),
+		},
+	)
+	.await
+	.unwrap_err();
 	assert!(error.to_string().contains("not active"));
 	assert_eq!(s.reconcile_page(None).await.unwrap().failed, 1);
 	*store.disable_failure.lock().await = None;
@@ -1207,6 +1403,31 @@ async fn purge_ends_every_credential_of_one_tenant_bound_or_not_and_resumes_afte
 	assert_eq!(data.rows[&beta].state, State::Active);
 	assert!(store.state.lock().await.contains_key(&store.resource(beta)));
 }
+#[tokio::test(start_paused = true)]
+async fn a_purge_fails_while_another_worker_holds_the_claim_of_a_deleted_credential() {
+	// Arrange: the credential is marked Deleted, its Key Material is still stored.
+	let (s, repo, store) = service();
+	let id = create(&s, "alpha").await.provider_credential.id;
+	{
+		let mut data = repo.0.lock().await;
+		let row = data.rows.get_mut(&id).unwrap();
+		row.state = State::Deleted;
+		row.revision += 1;
+		assert!(row.pinned_version.is_some());
+		data.claim_busy = true;
+	}
+	// Act and assert: the purge does not report success over the stored key.
+	assert!(matches!(
+		s.purge_tenant("alpha", "purge").await,
+		Err(Error::Conflict(_))
+	));
+	assert!(store.state.lock().await.contains_key(&store.resource(id)));
+	// The next purge finishes the work.
+	repo.0.lock().await.claim_busy = false;
+	s.purge_tenant("alpha", "purge").await.unwrap();
+	assert!(repo.0.lock().await.rows[&id].pinned_version.is_none());
+	assert!(!store.state.lock().await.contains_key(&store.resource(id)));
+}
 #[tokio::test]
 async fn supplied_keys_are_refused_unless_the_deployment_accepts_them() {
 	let (s, repo, store) = service();
@@ -1290,4 +1511,22 @@ async fn supplied_keys_record_their_origin_and_keep_no_digest() {
 	let json = serde_json::to_string(&replaced).unwrap();
 	assert!(json.contains("\"key_origin\":\"host_access\""));
 	assert!(!json.contains("host-provider-key"));
+}
+
+/// Listing the Store outlasted the claim and a rotation committed meanwhile.
+#[tokio::test]
+async fn a_cleanup_whose_claim_expired_keeps_the_rotated_key() {
+	// Arrange
+	let (service, repo, store) = service();
+	let id = create(&service, "alpha").await.provider_credential.id;
+	*store.overtaking.lock().await = Some(repo.clone());
+	// Act
+	let result = service.reconcile_page(None).await.unwrap();
+	// Assert
+	assert_eq!(result.failed, 1);
+	let pinned = repo.0.lock().await.rows[&id].pinned_version.clone();
+	let state = store.state.lock().await;
+	let versions = &state[&store.resource(id)];
+	assert_eq!(versions.len(), 2);
+	assert_eq!(versions[&pinned.unwrap()].1, "enabled");
 }

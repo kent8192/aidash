@@ -33,7 +33,7 @@ pub(crate) async fn source_invalidated(
 				.await?
 				.is_none()
 		}
-		// Legacy Hindsight `memory_units` were retired in ADR 0217/0218 Stage 4.
+		// Legacy Hindsight `memory_units` were retired in ADR 0241/0242 Stage 4.
 		Source::Unit { .. } => true,
 	})
 }
@@ -58,14 +58,12 @@ impl SemanticMemoryReadSession for Memory<'_, '_> {
 		&mut self,
 		run: Uuid,
 	) -> Result<Option<aidash_domain::semantic::Failure>> {
-		super::memory_reads::walk_invalidity(self.entries.lease, run)
+		super::memory_reads::invalidity(self.entries.lease, run)
 			.await
 			.map_err(Into::into)
 	}
 	async fn native_reads_visible(&mut self, run: Uuid) -> Result<bool> {
-		super::memory_reads::walk_visible(self.entries.lease, run)
-			.await
-			.map_err(Into::into)
+		Ok(self.native_invalidity(run).await?.is_none())
 	}
 	async fn permits(&mut self, entry: &Entry, action: &str) -> Result<bool> {
 		self.entries.permits(entry, action).await

@@ -19,6 +19,12 @@ pub trait CoreToolCatalog: Send + Sync {
 	fn pre_scratch_specifications(&self) -> BTreeMap<String, ToolSpec> {
 		BTreeMap::new()
 	}
+	/// The Skill tool declarations that needed a Skill digest from the model:
+	/// `skill_list` 1.0.0, `skill_load` 1.0.0 and `skill_read` 1.1.0 (#1844).
+	/// A tool missing here keeps its current declaration for that version.
+	fn digest_skill_specifications(&self) -> BTreeMap<String, ToolSpec> {
+		BTreeMap::new()
+	}
 	fn provider_available(
 		&self,
 		descriptor: &aidash_domain::tool::providers::ToolDescriptor,
@@ -113,6 +119,12 @@ pub trait DefinitionWriter: DefinitionLookup {
 	/// build's (ADR 0202). Only startup seeding calls this. A writer that
 	/// serves Tenant registration keeps the default, which refuses: Tenant
 	/// entries stay immutable per version.
+	/// Called before `seed` locks `Registry` rows in ascending key order so a
+	/// carrying writer can take earlier locks (such as Node inventory) and
+	/// return any carry-source `(id, version)` keys to include in that sort.
+	async fn prepare_seed(&mut self, _entries: &[Entry]) -> Result<Vec<(String, String)>> {
+		Ok(Vec::new())
+	}
 	async fn replace_system_definition(&mut self, _entry: &Entry) -> Result<()> {
 		Err(crate::Error::Conflict(
 			"published versions are immutable; choose a new version".into(),

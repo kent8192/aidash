@@ -159,7 +159,9 @@ pub fn definition_references(
 			let provider: crate::memory::ProviderConfig =
 				serde_json::from_value(entry.config.clone())?;
 			if let Some(declaration) = provider.context_source {
-				declaration.validate()?;
+				if !memory_defaults::is_builtin_memory(entry) {
+					declaration.validate()?;
+				}
 				result.extend(declaration.references());
 			}
 			for role in [
@@ -233,8 +235,9 @@ pub struct AgentBindings {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	#[schemars(with = "Option<crate::harness_contract::HarnessContract>")]
 	pub harness_contract: Option<crate::harness_contract::HarnessContractPin>,
-	/// Prompt-caching opt-in pinned by every Run of this Agent (ADR 0019).
-	/// Omitted means `off` and is not serialized, like `projection_version`.
+	/// Prompt-caching choice pinned by every Run of this Agent. Omitted means
+	/// enabled wherever the Run's model supports it, and is not serialized, like
+	/// `projection_version`. New definitions may only write `off` (ADR 0115).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub prompt_cache: Option<crate::projection::PromptCache>,
 	/// The Agent Plugin copies this Agent version takes in (ADR 0072). Omitted when empty, so
@@ -247,7 +250,9 @@ pub struct AgentBindings {
 	pub agent_plugin_settings: crate::agent_plugin::PluginSettings,
 }
 impl AgentBindings {
-	/// Lookup is the common prerequisite for L0, navigation and semantic search.
+	/// Lookup is the common prerequisite for navigation and semantic search. The
+	/// legacy recall tools follow it for every Agent; document reads and L0 use
+	/// [`Self::excludes_document_lookup`].
 	pub fn memory_lookup_disabled(&self, tenant: &[String]) -> bool {
 		crate::tool::preinstalled::MemoryGroup::Lookup.disabled(tenant, &self.remove_default)
 	}
@@ -267,14 +272,24 @@ impl AgentBindings {
 			return false;
 		};
 		if agent.id == conductor::ID && MemoryGroup::operation(operation).is_some() {
-			return group != MemoryGroup::Lookup
-				|| !conductor::is_intake_version(&agent.version)
-				|| self
-					.remove_default
-					.iter()
-					.any(|name| MemoryGroup::switch(name) == Some(group));
+			return group != MemoryGroup::Lookup || self.excludes_document_lookup(agent);
 		}
 		group.disabled(&[], &self.remove_default)
+	}
+
+	/// Whether this Agent gives up document lookup, and the L0 index with it.
+	/// The Conductor removed the old recall tools to forbid Personal access, and
+	/// still reads the shared scopes. Only the current names switch it off there.
+	pub fn excludes_document_lookup(&self, agent: &QualifiedRef) -> bool {
+		use crate::tool::{conductor, preinstalled::MemoryGroup};
+		if agent.id != conductor::ID {
+			return self.memory_lookup_disabled(&[]);
+		}
+		!conductor::is_intake_version(&agent.version)
+			|| self
+				.remove_default
+				.iter()
+				.any(|name| MemoryGroup::switch(name) == Some(MemoryGroup::Lookup))
 	}
 
 	/// Additional defaults are resolved against installed providers, outside
@@ -309,7 +324,7 @@ impl AgentBindings {
 	}
 	/// The resolved Exposure policy; omitted uses immediate exposure.
 	pub fn exposure_policy(&self) -> ExposurePolicy {
-		self.exposure.unwrap_or_default()
+		self.exposure.unwrap_or_else(ExposurePolicy::from_omitted)
 	}
 	pub fn validate(&self) -> Result<()> {
 		let policy = self.exposure_policy();
@@ -399,7 +414,9 @@ impl AgentBindings {
 		)
 	}
 	pub fn normalize(&self, node: &str) -> Result<Vec<NormalizedBinding>> {
-		self.normalize_mode(node, 0, false)
+		let bindings = self.normalize_mode(node, 0, false)?;
+		one_skill_tool_set(node, &bindings)?;
+		Ok(bindings)
 	}
 	/// `mode % HISTORICAL_DEFAULT_SETS` picks the default Tool set an Agent
 	/// version was normalized with (0 today, 1–7 historical, where 5 is
@@ -494,8 +511,10 @@ impl AgentBindings {
 				"file_read" => &["1.0.0", "1.0.1", "1.1.0", "1.2.0"],
 				"file_search" | "attachment_copy" => &["1.0.0", "1.0.1"],
 				"agent_discover" => &["1.0.0", "1.1.0", "1.2.0"],
-				"skill_read" => &["1.0.0"],
+				"skill_list" | "skill_load" => &["1.0.0"],
+				"skill_read" => &["1.0.0", "1.1.0"],
 				"thread_read" | "thread_search" | "thread_message" => &["1.0.0"],
+				"human_request" => &[crate::tool::conductor::LOST_CALL_HUMAN_REQUEST],
 				_ => &[],
 			};
 			if let Some(binding) = self.bindings.iter().find(|b| {
@@ -579,6 +598,10 @@ impl Entry {
 				&& !matches!(
 					self.version.as_str(),
 					conductor::VERSION
+						| conductor::DECISIONS_VERSION
+						| conductor::BREAKER_HOLD_VERSION
+						| conductor::MEDIA_EVIDENCE_VERSION
+						| conductor::SETTLEMENT_VERSION
 						| conductor::MIGRATION_VERSION
 						| conductor::ASK_VERIFICATION_VERSION
 						| conductor::WORK_QUEUE_ITEMS_VERSION
@@ -678,10 +701,13 @@ impl Entry {
 /// `human_request` 1.0.0 binds as 1.1.0 for the same reason: 1.1.0 only adds
 /// the optional person Participant, so an earlier call behaves the same.
 /// `workspace_read` keeps its pins: its versions decide whether an Agent can
-/// select a Thread Attachment at all.
+/// select a Thread Attachment at all. The Skill tools move to the set that
+/// selects a pinned Skill by `skill_id` alone (#1844): every earlier call is
+/// still accepted, and only the digests leave the model's results.
 fn upgraded(node: &str, mut bindings: Vec<NormalizedBinding>) -> Vec<NormalizedBinding> {
 	for item in &mut bindings {
 		let target = &mut item.binding.target;
+		*target = current_skill_tool(node, target.clone());
 		if target.registry_deployment == node
 			&& matches!(
 				(target.id.as_str(), target.version.as_str()),
@@ -721,6 +747,52 @@ fn upgraded(node: &str, mut bindings: Vec<NormalizedBinding>) -> Vec<NormalizedB
 		);
 	}
 	bindings
+}
+
+/// The Skill tool that `target` names, at the version that selects a pinned
+/// Skill by `skill_id` (#1844). Bundle members resolve through this too: a
+/// Bundle published earlier must not bring back a loader that needs a digest
+/// the listing no longer shows.
+pub fn current_skill_tool(node: &str, mut target: QualifiedRef) -> QualifiedRef {
+	if target.registry_deployment == node && takes_skill_digest(&target) {
+		target.version =
+			QualifiedRef::builtin(node, target.id.trim_start_matches("aidash.")).version;
+	}
+	target
+}
+
+/// The Skill tool versions that made the model copy a Skill digest (#1844).
+fn takes_skill_digest(target: &QualifiedRef) -> bool {
+	matches!(
+		(target.id.as_str(), target.version.as_str()),
+		("aidash.skill_list" | "aidash.skill_load", "1.0.0")
+			| ("aidash.skill_read", "1.0.0" | "1.1.0")
+	)
+}
+
+/// `skill_list`, `skill_load` and `skill_read` change versions as one set: a
+/// listing without digests beside a load that needs one could never succeed.
+fn one_skill_tool_set(node: &str, bindings: &[NormalizedBinding]) -> Result<()> {
+	let mut sets = bindings
+		.iter()
+		.map(|item| &item.binding.target)
+		.filter(|target| {
+			target.registry_deployment == node
+				&& target
+					.id
+					.strip_prefix("aidash.")
+					.is_some_and(|tool| SKILL_TOOLS.contains(&tool))
+		})
+		.map(takes_skill_digest);
+	if let Some(first) = sets.next()
+		&& sets.any(|set| set != first)
+	{
+		return Err(Error::Invalid(
+			"SKILL_TOOLS_MIXED: bind skill_list 1.1.0, skill_load 1.1.0 and skill_read 1.2.0 together"
+				.into(),
+		));
+	}
+	Ok(())
 }
 
 fn attachment_selection_tool(identity: &QualifiedRef, narrow: &Narrowing, node: &str) -> bool {
@@ -790,17 +862,19 @@ impl QualifiedRef {
 			id: format!("aidash.{operation}"),
 			// Task Goals (#1020) and Task Models (#1155) each changed the task
 			// tools; the versions before both are kept as legacy entries.
+			// Conductor Requests (ADR 0240) added `resolves` to topology_apply
+			// and task_plan_apply and a required reason to task_plan_reject.
 			version: match operation {
-				"subnode_task" => "1.4.0",
+				"topology_apply" => "1.5.0",
+				"subnode_task" | "topology_check" | "task_plan_apply" => "1.4.0",
 				"workspace_read" | "task_create" | "task_delegate" | "file_read"
-				| "duty_create" | "duty_update" | "agent_discover" | "goal_propose"
-				| "topology_check" | "topology_apply" => "1.3.0",
+				| "duty_create" | "duty_update" | "agent_discover" | "goal_propose" => "1.3.0",
 				"workspace_search" | "workspace_message" | "thread_read" | "file_search"
-				| "task_plan_apply" => "1.2.0",
+				| "skill_read" | "work_return" | "queue_enqueue" => "1.2.0",
 				"workspace_observe" | "thread_observe" | "thread_search" | "thread_message"
 				| "attachment_copy" | "task_assign" | "workspace_wait" | "human_request"
-				| "skill_read" | "work_handoff" | "pass" | "playbook_read" | "work_return"
-				| "queue_enqueue" => "1.1.0",
+				| "skill_list" | "skill_load" | "work_handoff" | "pass" | "playbook_read"
+				| "task_plan_reject" => "1.1.0",
 				_ => "1.0.0",
 			}
 			.into(),
@@ -1553,7 +1627,12 @@ impl BindingSnapshot {
 							&& matches!(
 								binding.identity.version.as_str(),
 								"1.0.0" | "1.0.1" | "1.1.0"
-							))) && binding.alias.as_deref() == Some(*name)
+							)) || (*name == "human_request"
+						&& binding.identity
+							== QualifiedRef {
+								version: crate::tool::conductor::LOST_CALL_HUMAN_REQUEST.into(),
+								..identity
+							})) && binding.alias.as_deref() == Some(*name)
 				}) && binding.origin == BindingOrigin::Required
 					&& binding.excluded_reason.is_none()
 			}) {

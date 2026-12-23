@@ -176,7 +176,10 @@ async fn journal_search(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
 				.skip(prefix.saturating_sub(40))
 				.take(120)
 				.collect();
-			results.push(json!({"seq":line.seq,"snippet":snippet}));
+			// journal_read on this sequence alone serializes the same
+			// JSONL line. Use its character index, not the byte index in
+			// the case-folded string or the pagination cursor.
+			results.push(json!({"seq":line.seq,"offset":prefix,"snippet":snippet}));
 		}
 	}
 	let next = offset.saturating_add(results.len());
@@ -287,6 +290,7 @@ impl Plugin {
 
 	pub async fn invoke(
 		&self,
+		outside: &mut crate::OutsideTx,
 		ctx: &ToolContext<'_>,
 		transport: &dyn ToolTransport,
 		input: Value,
@@ -300,7 +304,9 @@ impl Plugin {
 				allowed_hosts,
 			} if operation == "http_get" => {
 				validate_native_http_url(required(&input, "url")?, allowed_hosts)?;
-				transport.invoke(&self.config, input, key, None).await
+				transport
+					.invoke(outside, &self.config, input, key, None)
+					.await
 			}
 			ToolConfig::Native { .. } => Err(Error::Invalid("unknown native tool".into())),
 			ToolConfig::Http { secret_owner, .. } | ToolConfig::Mcp { secret_owner, .. } => {
@@ -346,7 +352,11 @@ impl Plugin {
 						aidash_domain::identity::commands::connections::Kind::Connection,
 						None,
 					),
-					_ => return transport.invoke(&self.config, input, key, None).await,
+					_ => {
+						return transport
+							.invoke(outside, &self.config, input, key, None)
+							.await;
+					}
 				};
 				use aidash_domain::identity::commands::connections::Kind;
 				let (kind, resource) = match (
@@ -460,7 +470,7 @@ impl Plugin {
 					));
 				}
 				transport
-					.invoke(&self.config, input, key, secret.as_ref())
+					.invoke(outside, &self.config, input, key, secret.as_ref())
 					.await
 			}
 			ToolConfig::Agent { node_id, agent } => {
@@ -485,6 +495,12 @@ impl Plugin {
 pub(crate) use arguments::validate_arguments;
 pub use arguments::{check_call_arguments, with_selector_rule};
 use arguments::{parse, parse_memory_arguments};
+
+/// An Agent named as `id`, `id@latest` or `id@version`.
+fn agent_reference(value: &str) -> Result<EntityRef> {
+	EntityRef::parse_short(value)
+		.ok_or_else(|| Error::Invalid("agent must be id, id@latest or id@version".into()))
+}
 
 fn child_task_model(run: &Run, input: &Value) -> Result<Option<aidash_domain::TaskModel>> {
 	let effort = input
@@ -550,6 +566,7 @@ impl Builtin {
 
 	pub async fn invoke(
 		&self,
+		outside: &mut crate::OutsideTx,
 		ctx: &ToolContext<'_>,
 		mut input: Value,
 		key: &str,
@@ -600,6 +617,13 @@ impl Builtin {
 			));
 		}
 		let schema = conductor::invocation_schema(self, ctx.run);
+		if self.name == "goal_propose" {
+			aidash_domain::tool::conductor::validate_goal_propose_arguments(ctx.run, &input)
+				.map_err(|error| match error {
+					aidash_domain::Error::Invalid(message) => Error::Invalid(message),
+					other => other.into(),
+				})?;
+		}
 		arguments::omit_optional_placeholders(schema, &mut input);
 		validate_arguments(schema, &input)?;
 		// A Workspace tool a saved Agent pins runs as the Thread tool that
@@ -608,6 +632,7 @@ impl Builtin {
 			"journal_query" => journal_result(
 				ctx.operations
 					.journal_query(
+						outside,
 						required(&input, "code")?,
 						journal_target(&input)?,
 						input
@@ -635,16 +660,7 @@ impl Builtin {
 							.map_err(|_| Error::Invalid("invalid Subnode id".into()))?,
 					))
 				};
-				let parse_agent = || -> Result<EntityRef> {
-					let (id, version) = required(&input, "agent")?
-						.rsplit_once('@')
-						.filter(|(id, version)| !id.is_empty() && !version.is_empty())
-						.ok_or_else(|| Error::Invalid("agent must be id@version".into()))?;
-					Ok(EntityRef {
-						id: id.into(),
-						version: version.into(),
-					})
-				};
+				let parse_agent = || agent_reference(required(&input, "agent")?);
 				let command = match self.name {
 					"subnode_task" => Command::Task {
 						task_model: child_task_model(ctx.run, &input)?,
@@ -685,28 +701,19 @@ impl Builtin {
 				ctx.operations.subnode_command(key, &command).await
 			}
 			"subnode_create" => {
-				let parse = |value: &str| -> Result<EntityRef> {
-					let (id, version) = value
-						.rsplit_once('@')
-						.filter(|(id, version)| !id.is_empty() && !version.is_empty())
-						.ok_or_else(|| Error::Invalid("agent must be id@version".into()))?;
-					Ok(EntityRef {
-						id: id.into(),
-						version: version.into(),
+				let leader = agent_reference(required(&input, "leader")?)?;
+				let members = input["members"]
+					.as_array()
+					.ok_or_else(|| Error::Invalid("members must be an array".into()))?
+					.iter()
+					.map(|value| {
+						agent_reference(
+							value
+								.as_str()
+								.ok_or_else(|| Error::Invalid("member must be a string".into()))?,
+						)
 					})
-				};
-				let leader = parse(required(&input, "leader")?)?;
-				let members =
-					input["members"]
-						.as_array()
-						.ok_or_else(|| Error::Invalid("members must be an array".into()))?
-						.iter()
-						.map(|value| {
-							parse(value.as_str().ok_or_else(|| {
-								Error::Invalid("member must be id@version".into())
-							})?)
-						})
-						.collect::<Result<Vec<_>>>()?;
+					.collect::<Result<Vec<_>>>()?;
 				let allowance = serde_json::from_value(input["allowance"].clone())
 					.map_err(|error| Error::Invalid(error.to_string()))?;
 				let create = crate::subnodes::Create {
@@ -912,7 +919,7 @@ impl Builtin {
 			"deliverable_note" => {
 				let note: aidash_domain::deliverable::OutsideVersion = parse(input)?;
 				note.validate()?;
-				ctx.operations.deliverable_note(key, &note).await?;
+				ctx.operations.deliverable_note(outside, key, &note).await?;
 				Ok(json!({"recorded": true}))
 			}
 			"thread_message" => {
@@ -936,7 +943,13 @@ impl Builtin {
 				}
 				let free = ctx
 					.operations
-					.message_with_files(key, required(&input, "content")?, &files, &descriptions)
+					.message_with_files(
+						outside,
+						key,
+						required(&input, "content")?,
+						&files,
+						&descriptions,
+					)
 					.await?;
 				// The receiving Home's remaining storage, so the Agent sees how much more fits.
 				Ok(match free {
@@ -1003,9 +1016,9 @@ impl Builtin {
 						"image must name a selected Thread Attachment".into(),
 					));
 				}
-				ctx.operations.thread_search(input).await
+				ctx.operations.thread_search(outside, input).await
 			}
-			"attachment_copy" => ctx.operations.attachment_copy(input).await,
+			"attachment_copy" => ctx.operations.attachment_copy(outside, input).await,
 			"task_outcome" => {
 				let declaration: aidash_domain::goal::OutcomeDeclaration =
 					serde_json::from_value(input)?;
@@ -1016,11 +1029,14 @@ impl Builtin {
 				if let Some(trigger) = input.get("on_trigger") {
 					let trigger: uuid::Uuid = serde_json::from_value(trigger.clone())
 						.map_err(|error| Error::Invalid(error.to_string()))?;
-					ctx.operations.book_trigger(trigger).await?;
+					ctx.operations.book_trigger(outside, trigger).await?;
 				}
-				Ok(
-					json!({"wait_seconds":input["seconds"].as_u64().unwrap_or(300).clamp(1,aidash_domain::run_state::MAX_WAIT_SECONDS)}),
-				)
+				// The model's wish is clamped into a valid wait; no wait is zero.
+				let duration = input["seconds"].as_u64().map_or(
+					aidash_domain::BoundedWaitSeconds::TASK_WAIT_DEFAULT,
+					aidash_domain::BoundedWaitSeconds::clamped,
+				);
+				Ok(aidash_domain::ToolOutcome::TaskWait { duration }.receipt())
 			}
 			op if lookup => {
 				use aidash_domain::memory::lookup::{Lookup, Output};
@@ -1106,7 +1122,15 @@ impl Builtin {
 					));
 				}
 				let prompt = required(&input, "prompt")?;
-				let request = if let Some(participant) = named_participant(&input)? {
+				let participant = named_participant(&input)?;
+				let request = if let Some(call) = uncertain_call(&input)? {
+					if participant.is_some() {
+						return Err(Error::Invalid(
+							"Name either a participant or an uncertain_call.".into(),
+						));
+					}
+					ctx.operations.ask_lost_call(call, prompt, key).await?
+				} else if let Some(participant) = participant {
 					ctx.operations
 						.ask_participant(participant, kind, prompt, key)
 						.await?
@@ -1121,13 +1145,19 @@ impl Builtin {
 			| "capability_unload"
 			| "skill_asset_read" => exposure::invoke(self.name, ctx, input).await,
 			"duty_create" | "duty_list" | "duty_update" | "duty_delete" | "duty_notify"
-			| "event_emit" | "event_cancel" => ctx.operations.duty(key, self.name, input).await,
+			| "event_emit" | "event_cancel" => ctx.operations.duty(outside, key, self.name, input).await,
+			"collection_create" | "collection_rule_set" | "record_query" | "record_write" => {
+				ctx.operations.collection(key, self.name, input).await
+			}
 			op if aidash_domain::tool::conductor::tools_for(&ctx.run.agent_version)
 				.contains(&op)
 				|| aidash_domain::tool::conductor::TASK_PLAN_TOOLS.contains(&op)
+				|| aidash_domain::tool::conductor::REQUEST_TOOLS.contains(&op)
+				|| op == aidash_domain::tool::conductor::BREAKER_RESUME
+				|| aidash_domain::tool::conductor::DECISION_TOOLS.contains(&op)
 				|| aidash_domain::topology::team::TOOLS.contains(&op) =>
 			{
-				ctx.operations.conduct(op, input, key).await
+				ctx.operations.conduct(outside, op, input, key).await
 			}
 			op if aidash_domain::tool::configurator::TOOLS.contains(&op) => {
 				ctx.operations.configure(op, input).await
@@ -1153,7 +1183,7 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			name: "journal_query",
 			contract: aidash_domain::tool::builtin_contract("journal_query")
 				.expect("declared builtin"),
-			description: "Run Python against this Run's Context Journal. journal() reads the latest export; variables persist until the session resets.",
+			description: "Run Python against this Run's Context Journal. journal() reads the latest export. Every call starts with no variables, so do the whole computation in one call.",
 			schema: json!({"type":"object","required":["code"],"properties":{"run_id":string,"code":{"type":"string","minLength":1},"journal_range":{"type":"object","required":["from_seq","through_seq"],"properties":{"from_seq":{"type":"integer","minimum":0},"through_seq":{"type":"integer","minimum":0}},"additionalProperties":false}},"additionalProperties":false}),
 		},
 		Builtin {
@@ -1418,6 +1448,42 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			schema: json!(schemars::schema_for!(crate::duties::tool::EventCancel)),
 		},
 		Builtin {
+			name: "collection_create",
+			contract: aidash_domain::tool::builtin_contract("collection_create")
+				.expect("declared builtin"),
+			description: "Create a versioned collection of structured JSON records on a Node in this Tenant. Optionally set retention_days for version history.",
+			schema: json!(schemars::schema_for!(
+				crate::collections::CollectionCreateInput
+			)),
+		},
+		Builtin {
+			name: "collection_rule_set",
+			contract: aidash_domain::tool::builtin_contract("collection_rule_set")
+				.expect("declared builtin"),
+			description: "Add or remove a schema/integrity rule (unique, required, type, or reference) on a collection, or list existing records that violate a rule.",
+			schema: json!(schemars::schema_for!(
+				crate::collections::CollectionRuleSetInput
+			)),
+		},
+		Builtin {
+			name: "record_query",
+			contract: aidash_domain::tool::builtin_contract("record_query")
+				.expect("declared builtin"),
+			description: "Query records, version history, or aggregations in a versioned collection on a Node. Non-null filter, sort, group_by, and aggregate clauses require an explicit value_type.",
+			schema: json!(schemars::schema_for!(crate::collections::RecordQueryInput)),
+		},
+		Builtin {
+			name: "record_write",
+			contract: aidash_domain::tool::builtin_contract("record_write")
+				.expect("declared builtin"),
+			description: "Insert, merge-patch update, soft-delete, restore, or atomically batch records in a versioned collection. Updates and deletes require expected_version; optional evidence references may be attached.",
+			schema: {
+				let mut schema = json!(schemars::schema_for!(crate::collections::RecordWriteInput));
+				schema["type"] = json!("object");
+				schema
+			},
+		},
+		Builtin {
 			name: "connection_request",
 			contract: aidash_domain::tool::builtin_contract("connection_request")
 				.expect("declared builtin"),
@@ -1513,11 +1579,20 @@ pub mod exposure;
 /// count as omitted: strict structured outputs fill every optional property,
 /// so some models cannot leave `participant` out (#1482).
 fn named_participant(input: &Value) -> Result<Option<&str>> {
-	match input.get("participant") {
+	optional_name(input, "participant", "Name a person Participant.")
+}
+
+/// The tool call with a lost answer a `human_request` asks about.
+fn uncertain_call(input: &Value) -> Result<Option<&str>> {
+	optional_name(input, "uncertain_call", "Name one uncertain call.")
+}
+
+fn optional_name<'a>(input: &'a Value, field: &str, wrong: &str) -> Result<Option<&'a str>> {
+	match input.get(field) {
 		None | Some(Value::Null) => Ok(None),
-		Some(Value::String(participant)) if participant.trim().is_empty() => Ok(None),
-		Some(Value::String(participant)) => Ok(Some(participant)),
-		Some(_) => Err(Error::Invalid("Name a person Participant.".into())),
+		Some(Value::String(name)) if name.trim().is_empty() => Ok(None),
+		Some(Value::String(name)) => Ok(Some(name)),
+		Some(_) => Err(Error::Invalid(wrong.into())),
 	}
 }
 

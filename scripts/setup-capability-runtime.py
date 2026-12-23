@@ -93,6 +93,13 @@ def main():
         parser.error("cluster already exists; refusing to alter it")
     directory = args.directory.expanduser().resolve()
     directory.mkdir(parents=True, mode=0o700, exist_ok=False)
+    # Pin the local executable to this installation for restart and PID checks.
+    manifest = ROOT / "runner/Cargo.toml"
+    run(["cargo", "build", "--locked", "--manifest-path", manifest, "-p", "aidash-runner"])
+    metadata = run(["cargo", "metadata", "--no-deps", "--format-version", "1",
+                    "--manifest-path", manifest], capture=True)
+    target = Path(json.loads(metadata)["target_directory"])
+    shutil.copy2(target / "debug/aidash-runner", directory / "aidash-runner")
     kubectl = executables["kubectl"]
     if args.observe_allocations:
         evidence = directory / "allocation-evidence"
@@ -171,39 +178,26 @@ Path('/opt/aidash').mkdir(exist_ok=True)
     run(docker + ["python3", "-"], data=configuration)
     run(docker + ["systemctl", "restart", "containerd"])
     run(docker + ["test", "-x", ctr])
-    run(docker + ["python3", "-c", "from pathlib import Path; import sys; Path('/opt/aidash/node_guard.py').write_bytes(sys.stdin.buffer.read())"],
-        data=(ROOT / "runner" / "node_guard.py").read_bytes())
-
-    prepare_cache = args.execution_pods or args.prepare_execution_pod_cache
-    cache_path = '/var/lib/aidash-node-cache'
-    cache_bytes = str(200 << 30)
-    if prepare_cache:
-        for module in ('node_cache', 'base_transfer', 'runner_journal'):
-            run(docker + ['python3', '-c',
-                          "from pathlib import Path; import sys; Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())",
-                          '/opt/aidash/' + module + '.py'],
-                data=(ROOT / 'runner' / (module + '.py')).read_bytes())
-
-    cache_environment = (
-        f'Environment=AIDASH_NODE_CACHE={cache_path} AIDASH_NODE_CACHE_BYTES={cache_bytes}'
-        if prepare_cache else ''
-    )
-    service = f"""[Unit]
-Description=Aidash isolated runtime writer guardian
-After=containerd.service
-[Service]
-Environment=AIDASH_CTR_BINARY={ctr}
-{cache_environment}
-
-ExecStart=/usr/bin/python3 /opt/aidash/node_guard.py watch
-Restart=always
-RestartSec=1
-[Install]
-WantedBy=multi-user.target
-"""
-    run(docker + ["python3", "-c", "from pathlib import Path; import sys; Path('/etc/systemd/system/aidash-node-guard.service').write_text(sys.stdin.read())"], data=service.encode())
-    run(docker + ["systemctl", "daemon-reload"])
-    run(docker + ["systemctl", "enable", "--now", "aidash-node-guard"])
+    # kube-rs locates the guard by Pod selector and uses pods/exec. Install the
+    # chart's actual privileged DaemonSet in its own namespace on this kind node.
+    guard_tag = "docker.io/library/aidash-guard:" + args.name
+    guard_meta = directory / "guard-metadata.json"
+    run([executables["docker"], "buildx", "build", "--load", "--provenance=false",
+         "--metadata-file", guard_meta, "--target", "control", "--tag", guard_tag,
+         "--file", ROOT / "runner/control.Dockerfile", ROOT])
+    guard_image = "docker.io/library/aidash-guard@" + json.loads(guard_meta.read_text())["containerimage.digest"]
+    run([executables["kind"], "load", "docker-image", "--name", args.name, guard_tag])
+    run(docker + [ctr, "-n", "k8s.io", "images", "tag", guard_tag, guard_image])
+    run(kube + ["create", "namespace", "aidash-guard"])
+    run(kube + ["label", "node", node, "aidash.run/gvisor-installed=true"])
+    values = {"deployment": {"id": "aidash://local"}, "existingSecret": "runtime",
+              "execution": {"sandboxNamespace": "aidash-sandbox", "paths": {"ctr": ctr},
+                            "guard": {"enabled": True, "image": guard_image}}}
+    guard = run([executables["helm"], "template", "aidash", ROOT / "deploy/helm/aidash",
+                 "--show-only", "templates/execution.yaml", "--kube-version", "1.37.0", "-f", "-"],
+                data=json.dumps(values).encode(), capture=True)
+    run(kube + ["apply", "-f", "-"], data=guard)
+    run(kube + ["-n", "aidash-guard", "rollout", "status", "daemonset/aidash-execution-guard", "--timeout=240s"])
     resources = {"apiVersion": "v1", "kind": "List", "items": [
         {"apiVersion": "node.k8s.io/v1", "kind": "RuntimeClass", "metadata": {"name": "aidash-gvisor"}, "handler": "runsc"},
         {"apiVersion": "node.k8s.io/v1", "kind": "RuntimeClass", "metadata": {"name": "aidash-gvisor-docker"}, "handler": "runsc-docker"},
@@ -215,7 +209,7 @@ WantedBy=multi-user.target
     tag = "docker.io/library/aidash-sandbox:" + args.name
     metadata = directory / "image-metadata.json"
     run([executables["docker"], "buildx", "build", "--load", "--provenance=false", "--metadata-file", metadata,
-         "--tag", tag, ROOT / "runner"])
+         "--tag", tag, "--file", ROOT / "runner/Dockerfile", ROOT])
     digest = json.loads(metadata.read_text())["containerimage.digest"]
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
         raise SystemExit("invalid built image digest")
@@ -238,23 +232,23 @@ WantedBy=multi-user.target
             "endpoint": f"https://runner.default.workload.aidash.internal:{args.port}", "image": image,
             "runtime_class": "aidash-gvisor", "namespace": "aidash-sandbox", "journal": str(directory / "journal"),
             "kubectl": kubectl, "kubeconfig": str(kubeconfig), "listen_host": "127.0.0.1", "listen_port": args.port,
-            "node_guard": docker + ["env", "AIDASH_CTR_BINARY=" + ctr, "python3", "/opt/aidash/node_guard.py"],
+            "node_guard": {"namespace": "aidash-guard", "selector": "aidash.run/guard=aidash",
+                           "container": "guard", "command": ["/opt/aidash/aidash-node-guard"]},
 
         },
     }
+    # The server accepts command arrays only. Keep Kubernetes discovery in
+    # the Runner-only profile, as the chart does for its ConfigMap.
+    write_private(directory / "runner-profile.json", json.dumps(profile, indent=2) + "\n")
+    del profile["runner"]["node_guard"]
     write_private(directory / "profile.json", json.dumps(profile, indent=2) + "\n")
-    cache = {
-        'cache_node': node,
-        'cache_command': docker + ['env', 'AIDASH_CTR_BINARY=' + ctr,
-                                   'AIDASH_NODE_CACHE=' + cache_path,
-                                   'AIDASH_NODE_CACHE_BYTES=' + cache_bytes,
-                                   'python3', '-I', '/opt/aidash/node_cache.py'],
-    }
+    cache = {"cache_node": node, "node_cache": "/var/lib/aidash-node-cache/default/aidash"}
     if args.prepare_execution_pod_cache:
         write_private(directory / 'execution-pod-cache.json', json.dumps(cache, indent=2) + '\n')
     if args.execution_pods:
         execution_pods = {'enabled': True, **cache,
-                          'helper_image': args.helper_image, 'storage_class': args.storage_class,
+                          'helper_image': args.helper_image,
+                          'storage_class': args.storage_class,
                           'base_apply_immediately': args.base_apply_immediately,
                           'proxy_endpoint': args.proxy_endpoint, 'proxy_namespace': args.proxy_namespace,
                           'proxy_selector': selector, 'docker_runtime_class': 'aidash-gvisor-docker',

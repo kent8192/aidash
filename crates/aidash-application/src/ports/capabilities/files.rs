@@ -1,5 +1,8 @@
 //! Verified readers and publication guards keep concrete files and transactions outside use cases.
-use crate::Result;
+use crate::{
+	Result,
+	capabilities::files::stored::{Attempt, StoredAnswer, StoredQuery},
+};
 use aidash_domain::{
 	RunMetadata,
 	capabilities::{operations::MountedFile, sessions::Area},
@@ -42,21 +45,40 @@ pub enum ScratchSource {
 	/// The Run's own Task Layer, through its Pod; a Pod is placed if needed.
 	Own,
 	/// Somewhere the Run reads without a Layer of its own: the Space Base, or
-	/// the Task Layer of the Task it named. `read` says which and goes into the
-	/// result; `unfolded` lists the Thread's other Tasks whose work is not in
-	/// the Space Base yet.
+	/// the Task Layer of the Task it named. `value` is what the asked read or
+	/// search answered, drawn with no transaction open; `read` says where it
+	/// came from and goes into the result; `unfolded` lists the Thread's other
+	/// Tasks whose work is not in the Space Base yet.
 	Elsewhere {
-		// Boxed: a Pod context is much larger than `Own`.
-		context: Box<super::pod_operations::PodContext>,
+		value: Value,
 		read: Value,
 		unfolded: Vec<Value>,
 	},
 }
+/// The bytes of stored files, for whoever answers a [`StoredQuery`].
 #[async_trait]
-pub trait VerifiedFile: Send {
-	async fn read_range(&mut self, offset: u64, limit: u64) -> Result<Vec<u8>>;
-	async fn fill_buf(&mut self) -> Result<&[u8]>;
-	fn consume(&mut self, count: usize);
+pub trait StoredFiles: Send {
+	/// Up to `limit` bytes of `file` from `offset`; fewer only at its end.
+	async fn read_range(&mut self, file: &MountedFile, offset: u64, limit: u64) -> Result<Vec<u8>>;
+}
+/// An exact version of a file selected by the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeatFile {
+	pub id: uuid::Uuid,
+	pub path: String,
+	pub digest: String,
+	pub size: u64,
+}
+/// Where the bytes of a [`SeatFile`] are.
+pub enum SeatPart {
+	/// The asked part itself.
+	Ready(Vec<u8>),
+	/// An object of `tenant`, to be read with no transaction open.
+	Stored {
+		tenant: String,
+		digest: String,
+		size: u64,
+	},
 }
 #[async_trait]
 pub trait FileScopePort: Send {
@@ -83,12 +105,14 @@ pub trait FileScopePort: Send {
 	) -> Result<Option<super::pod_operations::PodContext>> {
 		Ok(None)
 	}
-	/// Where a Scratch Space read of the Run goes. `task` is the Card number or
-	/// Task id the call named. Without Execution Pods every read is the Run's own.
+	/// Where a Scratch Space read of the Run goes, and its answer when that is
+	/// not the Run's own Layer. `task` is the Card number or Task id the call
+	/// named. Without Execution Pods every read is the Run's own.
 	async fn scratch_source(
 		&mut self,
 		_run: &RunMetadata,
 		_task: Option<&str>,
+		_query: &crate::capabilities::files::ScratchQuery,
 	) -> Result<ScratchSource> {
 		Ok(ScratchSource::Own)
 	}
@@ -106,6 +130,29 @@ pub trait FileScopePort: Send {
 	) -> Result<Option<crate::CapacityPending>> {
 		Ok(None)
 	}
+	/// Recheck and locate a file the host selected for a direct External Agent seat.
+	async fn seat_file(
+		&mut self,
+		_run: &RunMetadata,
+		_source: &aidash_domain::external_agent::Material,
+	) -> Result<SeatFile> {
+		Err(crate::Error::NotFound(
+			"External Agent material unavailable".into(),
+		))
+	}
+	/// Recheck a [`Self::seat_file`] and say where at most `limit` of its bytes
+	/// from `offset` are.
+	async fn seat_file_part(
+		&mut self,
+		_run: &RunMetadata,
+		_source: &aidash_domain::external_agent::Material,
+		_offset: u64,
+		_limit: u64,
+	) -> Result<SeatPart> {
+		Err(crate::Error::NotFound(
+			"External Agent material unavailable".into(),
+		))
+	}
 	async fn authorize(&mut self, area: &Area, action: &str) -> Result<()>;
 	async fn execute(
 		&mut self,
@@ -113,12 +160,17 @@ pub trait FileScopePort: Send {
 		area: &mut Area,
 		input: Value,
 		key: &str,
-	) -> Result<Value>;
+	) -> Result<Attempt<Value>>;
 	async fn output(&mut self, area: &Area, id: Uuid) -> Result<Option<(String, i64, String)>>;
-	async fn open(&mut self, file: &MountedFile) -> Result<Box<dyn VerifiedFile>>;
-	/// Authorize an immutable object before a detached range transfer.
-	async fn open_ranges(&mut self, file: &MountedFile) -> Result<Box<dyn VerifiedFile>> {
-		self.open(file).await
+	/// What the owner of this authority's transaction drew for `query` after
+	/// this call asked for it before. None when it drew nothing, or drew it for
+	/// another query.
+	fn stored(&mut self, _query: &StoredQuery) -> Result<Option<StoredAnswer>> {
+		Ok(None)
+	}
+	/// A Reference Document's whole text, for a search of every line of it.
+	async fn reference_document_text(&mut self, _file: &MountedFile) -> Result<Vec<u8>> {
+		Err(crate::Error::NotFound("file unavailable".into()))
 	}
 	/// Of these Reference records, the ids that can no longer be used because the
 	/// file was revoked, expired or removed (ADR 0114). One query however many ids.
@@ -129,13 +181,15 @@ pub trait FileScopePort: Send {
 		Ok(Vec::new())
 	}
 	async fn unusable_references(&mut self, ids: &[Uuid]) -> Result<BTreeSet<Uuid>>;
+	/// A missing page result asks the caller to draw the staged document
+	/// after commit and repeat admission with the answer.
 	/// Read a location in an attachment under the Run's Thread authority.
 	async fn attachment_page(
 		&mut self,
 		_id: Uuid,
 		_expected: Option<&str>,
 		_target: &aidash_domain::capabilities::extraction::PageTarget,
-	) -> Result<Value> {
+	) -> Result<Option<Value>> {
 		Err(crate::Error::Forbidden)
 	}
 	/// Read a location in a Reference file.
@@ -143,7 +197,7 @@ pub trait FileScopePort: Send {
 		&mut self,
 		_file: &MountedFile,
 		_page: &aidash_domain::capabilities::extraction::PageTarget,
-	) -> Result<aidash_domain::capabilities::extraction::PageView> {
+	) -> Result<Option<aidash_domain::capabilities::extraction::PageView>> {
 		Err(crate::Error::Conflict(
 			"RUNTIME_UNAVAILABLE: page images need the Runner".into(),
 		))
@@ -153,10 +207,12 @@ pub trait FileScopePort: Send {
 		&mut self,
 		_file: &MountedFile,
 		_page: &aidash_domain::capabilities::extraction::PageTarget,
-	) -> Result<(
-		aidash_domain::registry::DocumentOriginal,
-		aidash_domain::capabilities::extraction::PageView,
-	)> {
+	) -> Result<
+		Option<(
+			aidash_domain::registry::DocumentOriginal,
+			aidash_domain::capabilities::extraction::PageView,
+		)>,
+	> {
 		Err(crate::Error::Conflict(
 			"RUNTIME_UNAVAILABLE: page images need the Runner".into(),
 		))

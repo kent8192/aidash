@@ -15,17 +15,6 @@ pub(super) async fn provider(script: &ModelScript) -> MockServiceWorker {
 	let round = AtomicUsize::new(0);
 	worker.handle(rest::post("/v1/chat/completions").respond_with(move |request| {
 		let body: Value = request.body_json().unwrap();
-		if let Some(input) = reflection_input(&body) {
-			let unit = &input["context"][0];
-			let answer = json!({"step":"answer","reflection":{
-				"text":"The report cites an admitted participant fact.",
-				"evidence":[{"kind":"unit","bank":unit["bank"],"id":unit["id"],"revision":unit["revision"]}]
-			}});
-			return MockResponse::json(json!({
-				"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":answer.to_string()}}],
-				"usage":{"prompt_tokens":5,"completion_tokens":3}
-			}));
-		}
 		let round = round.fetch_add(1, Ordering::Relaxed) + 1;
 		let (reason, message) = match calls.try_lock().unwrap().pop_front() {
 			Some((name, arguments)) => (
@@ -49,7 +38,7 @@ pub(super) async fn provider(script: &ModelScript) -> MockServiceWorker {
 #[tokio::test]
 async fn e2e_knowledge_remote_run_cannot_copy_a_home_attachment_to_receiver_scratch(
 	#[future(awt)]
-	#[with(false, false, false, false, (false, false, 32), false, false, false, true, true, true)]
+	#[with(false, false, false, false, false, false, false, true, true, true)]
 	scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
@@ -111,15 +100,13 @@ async fn e2e_knowledge_remote_run_cannot_copy_a_home_attachment_to_receiver_scra
 }
 
 #[rstest::rstest]
-#[ignore = "fixture registers retired native memory roles; see #1277"]
 #[tokio::test]
 async fn e2e_knowledge_task_participant_changes_require_the_observed_assignment(
 	#[future(awt)]
-	#[with(true, false, false, true, (false, false, 32), false, false, false, false, false, true)]
+	#[with(false, false, false, true)]
 	scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
-	let native = p.native.as_ref().unwrap();
 	let thread =
 		p.a.store
 			.task(&TEST_FIXTURE, p.task)
@@ -127,7 +114,17 @@ async fn e2e_knowledge_task_participant_changes_require_the_observed_assignment(
 			.unwrap()
 			.thread_id;
 	// A Task uses a logical participant only through an observed, open Task revision.
-	let selected = &native["selection"];
+	let (status, participant) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&format!("/api/threads/{thread}/memory/participants"),
+		json!({"agent":{"id":"research","version":"1.0.0"}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{participant}");
+	let selected =
+		json!({"participant":participant["id"],"expected_revision":participant["revision"]});
 	let (status, page) = common::get(
 		&p.aa,
 		&p.token,
@@ -149,7 +146,7 @@ async fn e2e_knowledge_task_participant_changes_require_the_observed_assignment(
 		&p.token,
 		"POST",
 		&format!("/api/threads/{thread}/tasks"),
-		json!({"title":"Assigned research","description":"Use the participant memory"}),
+		json!({"parent_id":p.task,"title":"Assigned research","description":"Use the participant memory"}),
 	)
 	.await;
 	assert_eq!(status, 200, "{open}");

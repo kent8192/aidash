@@ -12,12 +12,18 @@ pub async fn start(
 	Json(input): Json<Start>,
 ) -> ViewResult<Response> {
 	crate::http::json(
-		aidash_application::authorization::desktop::start(
-			&crate::bootstrap::desktop_protocol(&service.runtime),
-			input,
-		)
-		.await
-		.map_err(crate::Error::from),
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				aidash_application::authorization::desktop::start(
+					outside,
+					&crate::bootstrap::desktop_protocol(&service.runtime),
+					input,
+				)
+				.await
+				.map_err(crate::Error::from)
+			},
+		))
+		.await,
 	)
 }
 #[get("/auth/desktop/authorize", name = "desktop-authorize", auth = "public")]
@@ -34,7 +40,14 @@ pub async fn consent(
 	request: Request,
 	Form(input): Form<Consent>,
 ) -> ViewResult<Response> {
-	crate::http::response(desktop::consent(&service.runtime, request.headers, input).await)
+	crate::http::response(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				desktop::consent(outside, &service.runtime, request.headers, input).await
+			},
+		))
+		.await,
+	)
 }
 #[post("/auth/desktop/exchange", name = "desktop-exchange", auth = "public")]
 pub async fn exchange(
@@ -42,12 +55,18 @@ pub async fn exchange(
 	Json(input): Json<Exchange>,
 ) -> ViewResult<Response> {
 	crate::http::json(
-		aidash_application::authorization::desktop::exchange(
-			&crate::bootstrap::desktop_protocol(&service.runtime),
-			input,
-		)
-		.await
-		.map_err(crate::Error::from),
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				aidash_application::authorization::desktop::exchange(
+					outside,
+					&crate::bootstrap::desktop_protocol(&service.runtime),
+					input,
+				)
+				.await
+				.map_err(crate::Error::from)
+			},
+		))
+		.await,
 	)
 }
 #[post("/auth/desktop/refresh", name = "desktop-refresh", auth = "public")]
@@ -56,12 +75,18 @@ pub async fn refresh(
 	Json(input): Json<Renewal>,
 ) -> ViewResult<Response> {
 	crate::http::json(
-		aidash_application::authorization::desktop::refresh(
-			&crate::bootstrap::desktop_protocol(&service.runtime),
-			input,
-		)
-		.await
-		.map_err(crate::Error::from),
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				aidash_application::authorization::desktop::refresh(
+					outside,
+					&crate::bootstrap::desktop_protocol(&service.runtime),
+					input,
+				)
+				.await
+				.map_err(crate::Error::from)
+			},
+		))
+		.await,
 	)
 }
 #[post("/auth/desktop/revoke", name = "desktop-revoke", auth = "public")]
@@ -70,12 +95,18 @@ pub async fn revoke(
 	Json(input): Json<Revocation>,
 ) -> ViewResult<Response> {
 	crate::http::status(
-		aidash_application::authorization::desktop::revoke(
-			&crate::bootstrap::desktop_protocol(&service.runtime),
-			input,
-		)
-		.await
-		.map(|()| reinhardt::StatusCode::NO_CONTENT)
-		.map_err(crate::Error::from),
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				aidash_application::authorization::desktop::revoke(
+					outside,
+					&crate::bootstrap::desktop_protocol(&service.runtime),
+					input,
+				)
+				.await
+				.map(|()| reinhardt::StatusCode::NO_CONTENT)
+				.map_err(crate::Error::from)
+			},
+		))
+		.await,
 	)
 }

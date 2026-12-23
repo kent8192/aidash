@@ -244,9 +244,15 @@ pub(crate) async fn handle(
 	.await?;
 	let result = match parsed {
 		ParsedCommand::Read { delivery_ref, .. } => {
-			let mut mapped = crate::authorization::peer::access(f, admitted).await?;
-			let value = deliveries::remote_read(access, &mut mapped, &state, delivery_ref).await;
-			mapped.finish(value).await?
+			crate::authorization::peer::with_access_under_lease(
+				access,
+				f,
+				admitted,
+				async |access, mapped| {
+					deliveries::remote_read(access, mapped, &state, delivery_ref).await
+				},
+			)
+			.await?
 		}
 		ParsedCommand::Decide(cmd) => {
 			let request_key = format!("{DECIDE_OPERATION}:{}", cmd.key);
@@ -272,11 +278,16 @@ pub(crate) async fn handle(
 				}
 				let payload = json!({"delivery_ref":id,"expected_version":cmd.args.expected_version,
                     "decision":cmd.args.decision,"reason":cmd.args.reason,"explanation":cmd.args.explanation});
-				let mut mapped = crate::authorization::peer::access(f, admitted).await?;
-				let outcome =
-					deliveries::apply_decision(access, Some(&mut mapped), f, &mut state, &payload)
-						.await;
-				let value = mapped.finish(outcome).await?;
+				let value = crate::authorization::peer::with_access_under_lease(
+					access,
+					f,
+					admitted,
+					async |access, mapped| {
+						deliveries::apply_decision(access, Some(mapped), f, &mut state, &payload)
+							.await
+					},
+				)
+				.await?;
 				state.persist_in(&mut **access.tx, card).await?;
 				persist_replay(
 					access,

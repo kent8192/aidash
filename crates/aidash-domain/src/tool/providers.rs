@@ -102,10 +102,16 @@ pub fn core_provider(operation: &str) -> Option<&'static str> {
 		op if crate::browser::is_browser_tool(op) => crate::browser::PROVIDER,
 		"duty_create" | "duty_list" | "duty_update" | "duty_delete" | "duty_notify"
 		| "event_emit" | "event_cancel" => "core.duties@1",
+		"collection_create" | "collection_rule_set" | "record_query" | "record_write" => {
+			"core.collections@1"
+		}
 		op if super::conductor::TOOLS.contains(&op)
 			|| super::conductor::LEGACY_TOOLS.contains(&op)
 			|| super::conductor::TASK_PLAN_TOOLS.contains(&op)
-			|| op == "queue_wave_read" =>
+			|| super::conductor::REQUEST_TOOLS.contains(&op)
+			|| op == "queue_wave_read"
+			|| op == super::conductor::BREAKER_RESUME
+			|| super::conductor::DECISION_TOOLS.contains(&op) =>
 		{
 			"core.conductor@1"
 		}

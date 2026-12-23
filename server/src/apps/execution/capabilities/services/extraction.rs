@@ -3,30 +3,107 @@
 //! Documents are all stored there by digest, so one adapter serves them all.
 //! The caller authorizes the document before handing it here.
 use crate::{
-	Error, Result, apps::execution::repositories::core_records as records,
-	authorization::access::Access, store::Store,
+	Error, Result,
+	apps::execution::repositories::{
+		capability_objects::{NewObject, SealedObject},
+		core_records as records,
+		stored_files::StoredBlob,
+	},
+	authorization::access::Access,
+	store::Store,
 };
 use aidash_application::{
+	OutsideTx,
 	capabilities::extraction::{
 		self as use_cases, Collected, Held, OneShot, Original, OriginalSource, OutputSink,
 	},
-	ports::blob_store::BlobStore,
 };
 use aidash_domain::capabilities::{
 	extraction::{OUTPUT_PART_BYTES, PAGE_IMAGE_DPI, PAGE_IMAGE_MEDIA_TYPE, RenderedPage},
 	operations::{FileScope, MountedFile},
 };
 use serde_json::json;
-use std::sync::Arc;
 use tokio::io::AsyncReadExt;
 use uuid::Uuid;
+
+/// Anonymous disk staging keeps large outputs out of memory and lets
+/// publication hold its object and quota locks only after download.
+pub(crate) struct StagedText {
+	file: tokio::fs::File,
+	digest: sha2::Sha256,
+	size: u64,
+}
+
+impl StagedText {
+	pub(crate) fn new() -> Result<Self> {
+		Ok(Self {
+			file: tokio::fs::File::from_std(tempfile::tempfile()?),
+			digest: Default::default(),
+			size: 0,
+		})
+	}
+}
+
+fn staging_error(error: std::io::Error) -> aidash_application::Error {
+	aidash_application::Error::Internal(error.to_string())
+}
+
+#[async_trait::async_trait]
+impl OutputSink for StagedText {
+	async fn begin(&mut self, size: u64) -> aidash_application::Result<()> {
+		self.size = size;
+		Ok(())
+	}
+	async fn write(&mut self, bytes: &[u8]) -> aidash_application::Result<()> {
+		use sha2::Digest as _;
+		use tokio::io::AsyncWriteExt as _;
+		self.file.write_all(bytes).await.map_err(staging_error)?;
+		self.digest.update(bytes);
+		Ok(())
+	}
+	async fn finish(&mut self, digest: &str) -> aidash_application::Result<()> {
+		use sha2::Digest as _;
+		use tokio::io::AsyncWriteExt as _;
+		self.file.flush().await.map_err(staging_error)?;
+		if format!("{:x}", self.digest.finalize_reset()) != digest
+			|| self.file.metadata().await.map_err(staging_error)?.len() != self.size
+		{
+			return Err(aidash_application::Error::Conflict(
+				"EXTRACTION_OUTPUT_CHANGED".into(),
+			));
+		}
+		Ok(())
+	}
+}
+
+#[async_trait::async_trait]
+impl OriginalSource for StagedText {
+	async fn read_part(
+		&mut self,
+		_: &mut OutsideTx,
+		offset: u64,
+	) -> aidash_application::Result<Vec<u8>> {
+		use tokio::io::AsyncSeekExt as _;
+		let mut bytes = vec![0; self.size.saturating_sub(offset).min(OUTPUT_PART_BYTES) as usize];
+		self.file
+			.seek(std::io::SeekFrom::Start(offset))
+			.await
+			.map_err(staging_error)?;
+		self.file
+			.read_exact(&mut bytes)
+			.await
+			.map_err(staging_error)?;
+		Ok(bytes)
+	}
+}
 
 /// One document in the Tenant's blob store, read in parts.
 pub(crate) struct BlobSource {
 	legacy_content: Option<Vec<u8>>,
-	blobs: Arc<dyn BlobStore>,
+	store: Store,
 	tenant: String,
 	original: Original,
+	blob: StoredBlob,
 }
 
 impl BlobSource {
@@ -40,22 +117,27 @@ impl BlobSource {
 		self.legacy_content = Some(bytes);
 		Ok(())
 	}
-	pub(crate) async fn new(store: &Store, tenant: &str, digest: &str, size: u64) -> Result<Self> {
-		Ok(Self {
+	pub(crate) fn new(store: &Store, tenant: &str, digest: &str, size: u64) -> Self {
+		Self {
 			legacy_content: None,
-			blobs: store.capabilities.blob_store().await?,
+			store: store.clone(),
 			tenant: tenant.to_owned(),
 			original: Original {
 				size,
 				digest: digest.to_owned(),
 			},
-		})
+			blob: StoredBlob::new(tenant, digest, size),
+		}
 	}
 }
 
 #[async_trait::async_trait]
 impl OriginalSource for BlobSource {
-	async fn read_part(&mut self, offset: u64) -> aidash_application::Result<Vec<u8>> {
+	async fn read_part(
+		&mut self,
+		outside: &mut OutsideTx,
+		offset: u64,
+	) -> aidash_application::Result<Vec<u8>> {
 		let end = offset
 			.saturating_add(OUTPUT_PART_BYTES)
 			.min(self.original.size);
@@ -65,48 +147,34 @@ impl OriginalSource for BlobSource {
 		if let Some(bytes) = &self.legacy_content {
 			return Ok(bytes[offset as usize..end as usize].to_vec());
 		}
-		let digest = self
-			.original
-			.digest
-			.parse()
-			.map_err(|_| aidash_application::Error::Conflict("OBJECT_INTEGRITY".into()))?;
-		let mut reader = self
-			.blobs
-			.get(&self.tenant, digest, Some(offset..end))
+		self.blob
+			.read(&self.store, outside, offset..end)
 			.await?
-			.ok_or_else(|| aidash_application::Error::NotFound("document unavailable".into()))?;
-		let mut bytes = Vec::with_capacity((end - offset) as usize);
-		reader.read_to_end(&mut bytes).await.map_err(|error| {
-			aidash_application::Error::upstream(
-				aidash_application::upstream::Service::BlobStore,
-				"read document",
-				error.to_string(),
-			)
-		})?;
-		if bytes.len() as u64 != end - offset {
-			return Err(aidash_application::Error::Conflict(
-				"OBJECT_INTEGRITY".into(),
-			));
-		}
-		Ok(bytes)
+			.ok_or_else(|| aidash_application::Error::NotFound("document unavailable".into()))
 	}
 }
 
 /// The Runner, verified against this Deployment's execution profile. Like
 /// Reference extraction, nothing reaches it while admission is off.
-async fn runner(store: &Store) -> Result<aidash_integrations::runner::RunnerHttp> {
+async fn runner(
+	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
+) -> Result<aidash_integrations::runner::RunnerHttp> {
 	if !store.capabilities.0.admission {
 		return Err(Error::Conflict("CAPABILITIES_DISABLED".into()));
 	}
-	super::operations::verified_health(store, false).await?;
+	super::operations::verified_health(store, outside, false).await?;
 	crate::bootstrap::operation_runner(store)
 }
 
 /// Whether an admitted Runner can take extraction now. Callers check this once
 /// before a batch, so a Runner that is down defers the batch instead of
 /// leaving its documents unindexed.
-pub(crate) async fn ready(store: &Store) -> Result<()> {
-	runner(store).await.map(|_| ())
+pub(crate) async fn ready(
+	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
+) -> Result<()> {
+	runner(store, outside).await.map(|_| ())
 }
 
 /// Count and extract a document on the Runner and leave its text there to be
@@ -114,16 +182,17 @@ pub(crate) async fn ready(store: &Store) -> Result<()> {
 /// and never held whole. Call [`release`] once done.
 pub(crate) async fn extract_held(
 	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
 	tenant: &str,
 	source: &mut BlobSource,
 ) -> Result<Held> {
-	let transport = runner(store).await?;
+	let transport = runner(store, outside).await?;
 	let shot = OneShot {
 		transport: &transport,
 		tenant,
 	};
 	let original = source.original.clone();
-	use_cases::extract_held(&shot, source, &original)
+	use_cases::extract_held(outside, &shot, source, &original)
 		.await
 		.map_err(Into::into)
 }
@@ -136,24 +205,25 @@ pub(crate) async fn extract_held(
 /// is refused with `EXTRACTION_FAILED`.
 pub(crate) async fn extract_text(
 	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
 	tenant: &str,
 	source: &mut BlobSource,
 	limit: u64,
 ) -> Result<(use_cases::Extracted, Collected)> {
-	let transport = runner(store).await?;
+	let transport = runner(store, outside).await?;
 	let shot = OneShot {
 		transport: &transport,
 		tenant,
 	};
 	let original = source.original.clone();
-	let held = use_cases::extract_held(&shot, source, &original).await?;
+	let held = use_cases::extract_held(outside, &shot, source, &original).await?;
 	if held.text_bytes().is_some_and(|bytes| bytes > limit) {
-		use_cases::release(&shot, &held).await;
+		use_cases::release(outside, &shot, &held).await;
 		return Err(Error::Invalid("TEXT_TOO_LARGE".into()));
 	}
 	let mut text = Collected::default();
-	let streamed = use_cases::stream_text(&shot, &held, &mut text).await;
-	use_cases::release(&shot, &held).await;
+	let streamed = use_cases::stream_text(outside, &shot, &held, &mut text).await;
+	use_cases::release(outside, &shot, &held).await;
 	streamed?;
 	if held.extracted.summary.state == "extraction_failed" {
 		return Err(Error::Conflict("EXTRACTION_FAILED".into()));
@@ -164,6 +234,7 @@ pub(crate) async fn extract_text(
 /// Stream a held extraction's text into `sink`.
 pub(crate) async fn stream_text(
 	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
 	tenant: &str,
 	held: &Held,
 	sink: &mut dyn OutputSink,
@@ -173,19 +244,24 @@ pub(crate) async fn stream_text(
 		transport: &transport,
 		tenant,
 	};
-	use_cases::stream_text(&shot, held, sink)
+	use_cases::stream_text(outside, &shot, held, sink)
 		.await
 		.map_err(Into::into)
 }
 
 /// Remove a held extraction from the Runner.
-pub(crate) async fn release(store: &Store, tenant: &str, held: &Held) {
+pub(crate) async fn release(
+	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
+	tenant: &str,
+	held: &Held,
+) {
 	if let Ok(transport) = crate::bootstrap::operation_runner(store) {
 		let shot = OneShot {
 			transport: &transport,
 			tenant,
 		};
-		use_cases::release(&shot, held).await;
+		use_cases::release(outside, &shot, held).await;
 	}
 }
 
@@ -200,18 +276,17 @@ fn cache_id(tenant: &str, digest: &str) -> Uuid {
 }
 
 async fn cache_lock(tx: &mut crate::database::native::Transaction, lock: String) -> Result<()> {
-	use reinhardt::query::{Expr, PostgresQueryBuilder, Query, QueryStatementBuilder as _};
-	crate::database::native::query(
-		&Query::select()
-			.expr(reinhardt::query::SimpleExpr::CustomWithExpr(
-				"(pg_advisory_xact_lock(hashtextextended(?, 0)))".to_owned(),
-				vec![Expr::value(lock).into()],
-			))
-			.to_string(PostgresQueryBuilder),
+	use reinhardt::query::{Expr, IntoIden as _, SimpleExpr};
+	crate::database::lock_order::advisory_xact(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::AdvisoryExtraction,
+		crate::database::lock_order::LockKey::Text(lock.clone()),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![Expr::value(lock).into(), Expr::value(0_i64).into()],
+		)],
 	)
-	.execute(&mut **tx)
-	.await?;
-	Ok(())
+	.await
 }
 
 /// Only equal targets wait for each other to draw. A nonlocking probe
@@ -252,19 +327,107 @@ async fn claim_page(
 
 async fn draw_page(
 	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
 	tenant: &str,
 	source: &mut BlobSource,
 	target: &use_cases::rules::PageTarget,
 ) -> Result<(use_cases::rules::RenderSummary, Collected)> {
-	let transport = runner(store).await?;
+	let transport = runner(store, outside).await?;
 	let shot = OneShot {
 		transport: &transport,
 		tenant,
 	};
 	let original = source.original.clone();
 	let mut sink = Collected::default();
-	let summary = use_cases::render_once(&shot, source, &original, target, &mut sink).await?;
+	let summary =
+		use_cases::render_once(outside, &shot, source, &original, target, &mut sink).await?;
 	Ok((summary, sink))
+}
+
+/// The second admission resolves the source again before consuming this
+/// answer. A different Tenant, file or requested page cannot reuse it.
+pub(crate) struct DrawPage {
+	source: BlobSource,
+	target: use_cases::rules::PageTarget,
+	key: String,
+	/// The image drawn before, which serves if its bytes are still stored.
+	cached: Option<StoredBlob>,
+}
+
+pub(crate) struct DrawnPage {
+	tenant: String,
+	digest: String,
+	key: String,
+	page: Drawing,
+}
+
+enum Drawing {
+	/// The image cached before is still stored.
+	Cached,
+	New {
+		summary: use_cases::rules::RenderSummary,
+		/// The image and its size; none for a list of sheets or text.
+		image: Option<(SealedObject, u64)>,
+	},
+}
+
+impl DrawPage {
+	pub(crate) async fn execute(
+		mut self,
+		store: &Store,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<Box<DrawnPage>> {
+		let tenant = self.source.tenant.clone();
+		if let Some(cached) = &mut self.cached
+			&& cached.exists(store, outside).await?
+		{
+			return Ok(Box::new(DrawnPage {
+				tenant,
+				digest: self.source.original.digest,
+				key: self.key,
+				page: Drawing::Cached,
+			}));
+		}
+		let (summary, sink) =
+			draw_page(store, outside, &tenant, &mut self.source, &self.target).await?;
+		let image = if self.target.visual.list_sheets || self.target.text_only {
+			None
+		} else {
+			let digest = sink
+				.digest
+				.as_deref()
+				.ok_or_else(|| Error::Conflict("PAGE_IMAGE_FAILED".into()))?;
+			let size = sink.bytes.len() as u64;
+			let object = store
+				.capabilities
+				.stage_bytes(
+					outside,
+					&store.pool,
+					&tenant,
+					NewObject {
+						area: None,
+						kind: "page_image",
+						size,
+						grandfather_existing: false,
+					},
+					&sink.bytes,
+					Some(digest),
+				)
+				.await?;
+			Some((object, size))
+		};
+		Ok(Box::new(DrawnPage {
+			tenant,
+			digest: self.source.original.digest,
+			key: self.key,
+			page: Drawing::New { summary, image },
+		}))
+	}
+}
+
+pub(crate) enum Page {
+	Draw(Box<DrawPage>),
+	Ready(use_cases::rules::PageView),
 }
 
 /// Draw one page on the Runner, or reuse the image drawn before, and keep it as
@@ -274,9 +437,10 @@ async fn draw_page(
 pub(crate) async fn render_page(
 	store: &Store,
 	access: &mut Access,
-	source: &mut BlobSource,
+	source: BlobSource,
+	drawn: Option<Box<DrawnPage>>,
 	target: &aidash_domain::capabilities::extraction::PageTarget,
-) -> Result<aidash_domain::capabilities::extraction::PageView> {
+) -> Result<Page> {
 	let tenant = access.identity.tenant.clone();
 	let source_digest = source.original.digest.clone();
 	let id = cache_id(&tenant, &source_digest);
@@ -286,11 +450,20 @@ pub(crate) async fn render_page(
 	} else {
 		aidash_domain::registry::rules::digest(&json!([target, PAGE_IMAGE_DPI]))
 	};
-	let drawn = if claim_page(access.tx.native_mut(), &tenant, id, &key).await? {
-		None
-	} else {
-		Some(draw_page(store, &tenant, source, target).await?)
-	};
+	if let Some(answer) = &drawn
+		&& (answer.tenant != tenant || answer.digest != source_digest || answer.key != key)
+	{
+		return Err(Error::Conflict("FILE_CHANGED".into()));
+	}
+	let hit = claim_page(access.tx.native_mut(), &tenant, id, &key).await?;
+	if !hit && drawn.is_none() {
+		return Ok(Page::Draw(Box::new(DrawPage {
+			source,
+			target: target.clone(),
+			key,
+			cached: None,
+		})));
+	}
 	// Serialize only the document read/modify/write. A sibling may have
 	// inserted the first record or published more pages during our render.
 	cache_lock(access.tx.native_mut(), format!("page-images:{id}")).await?;
@@ -301,58 +474,61 @@ pub(crate) async fn render_page(
 		Err(Error::NotFound(_)) => None,
 		Err(error) => return Err(error),
 	};
-	if let Some(mut record) = cached.clone()
-		&& let Some(image) = record.data["images"].get(&key).cloned()
-	{
-		let image: MountedFile = serde_json::from_value(image)?;
-		let blobs = store.capabilities.blob_store().await?;
-		let digest = image
-			.digest
-			.parse()
-			.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
-		if blobs.exists(&tenant, digest).await? {
+	let image = cached
+		.as_ref()
+		.and_then(|record| record.data["images"].get(&key))
+		.map(|image| serde_json::from_value::<MountedFile>(image.clone()))
+		.transpose()?;
+	let Some(answer) = drawn else {
+		return Ok(Page::Draw(Box::new(DrawPage {
+			cached: image.map(|image| StoredBlob::new(&tenant, &image.digest, image.size)),
+			source,
+			target: target.clone(),
+			key,
+		})));
+	};
+	let (summary, drawn) = match answer.page {
+		Drawing::New { summary, image } => (summary, image),
+		Drawing::Cached => {
+			let (Some(mut record), Some(image)) = (cached, image) else {
+				// It was reclaimed since it was found.
+				return Ok(Page::Draw(Box::new(DrawPage {
+					source,
+					target: target.clone(),
+					key,
+					cached: None,
+				})));
+			};
 			record.expires_at = Some(expires_at);
 			records::update(access, &mut record).await?;
-			return Ok(aidash_domain::capabilities::extraction::PageView::Image(
-				RenderedPage {
+			return Ok(Page::Ready(
+				aidash_domain::capabilities::extraction::PageView::Image(RenderedPage {
 					digest: image.digest,
 					size: image.size,
 					page_count: image.provenance["page_count"]
 						.as_u64()
 						.or_else(|| record.data["page_count"].as_u64())
 						.map(|pages| pages as u32),
-				},
+				}),
 			));
 		}
-	}
-	// A previously cached image may have been reclaimed since the probe.
-	let (summary, sink) = match drawn {
-		Some(result) => result,
-		None => draw_page(store, &tenant, source, target).await?,
 	};
 	if target.visual.list_sheets {
-		return Ok(aidash_domain::capabilities::extraction::PageView::Sheets(
-			summary.sheets,
+		return Ok(Page::Ready(
+			aidash_domain::capabilities::extraction::PageView::Sheets(summary.sheets),
 		));
 	}
 	if target.text_only {
-		return Ok(aidash_domain::capabilities::extraction::PageView::Text {
-			content: summary.text.unwrap_or_default(),
-			truncated: summary.truncated,
-			page_count: summary.page_count,
-		});
+		return Ok(Page::Ready(
+			aidash_domain::capabilities::extraction::PageView::Text {
+				content: summary.text.unwrap_or_default(),
+				truncated: summary.truncated,
+				page_count: summary.page_count,
+			},
+		));
 	}
-	let digest = sink
-		.digest
-		.clone()
-		.ok_or_else(|| Error::Conflict("PAGE_IMAGE_FAILED".into()))?;
-	let size = sink.bytes.len() as u64;
-	let mut object = store
-		.capabilities
-		.begin_object(access, None, "page_image", size)
-		.await?;
-	object.write_block(&sink.bytes).await?;
-	let (file_id, digest) = object.finish(access, Some(&digest)).await?;
+	let (object, size) = drawn.ok_or_else(|| Error::Conflict("PAGE_IMAGE_FAILED".into()))?;
+	let (file_id, digest) = object.publish(access).await?;
 	let image = MountedFile {
 		file_id,
 		path: format!("page-{page}.png"),
@@ -387,35 +563,13 @@ pub(crate) async fn render_page(
 			.await?;
 		}
 	}
-	Ok(aidash_domain::capabilities::extraction::PageView::Image(
-		RenderedPage {
+	Ok(Page::Ready(
+		aidash_domain::capabilities::extraction::PageView::Image(RenderedPage {
 			digest,
 			size,
 			page_count: summary.page_count,
-		},
+		}),
 	))
-}
-
-/// The PNG of a page a `file_read` drew, checked against its digest.
-pub(crate) async fn page_image(store: &Store, tenant: &str, digest: &str) -> Result<Vec<u8>> {
-	let blobs = store.capabilities.blob_store().await?;
-	let mut reader = blobs
-		.get(
-			tenant,
-			digest
-				.parse()
-				.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?,
-			None,
-		)
-		.await?
-		.ok_or_else(|| Error::NotFound("page image unavailable; draw the page again".into()))?;
-	let mut bytes = Vec::new();
-	reader.read_to_end(&mut bytes).await?;
-	use sha2::Digest as _;
-	if format!("{:x}", sha2::Sha256::digest(&bytes)) != digest {
-		return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
-	}
-	Ok(bytes)
 }
 
 #[cfg(test)]

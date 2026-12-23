@@ -9,7 +9,7 @@ use aidash_server::config::OidcConfig;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -959,13 +959,25 @@ async fn desktop_exchange_rechecks_revocation_after_waiting_for_identity(
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let exchange = approved_handoff(&app).await;
-	let mut tx = f.store.pool.driver().begin().await.unwrap();
-	let lock = Query::select()
-		.column(Alias::new("id"))
-		.from(Alias::new("dashboard_identities"))
-		.lock(LockType::Update)
-		.to_string(PostgresQueryBuilder);
-	sqlx::query(&lock).fetch_one(&mut *tx).await.unwrap();
+	let mut tx = f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	aidash_server::database::lock_order::scalar_one::<uuid::Uuid>(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::DashboardIdentities,
+		vec![aidash_server::database::lock_order::LockKey::All],
+		aidash_server::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("dashboard_identities"))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
 	let pending = tokio::spawn({
 		let app = app.clone();
 		let exchange = exchange.clone();
@@ -993,7 +1005,10 @@ async fn desktop_exchange_rechecks_revocation_after_waiting_for_identity(
 		.table(Alias::new("dashboard_sessions"))
 		.value_expr(Alias::new("revoked_at"), Expr::cust("clock_timestamp()"))
 		.to_string(PostgresQueryBuilder);
-	sqlx::query(&revoke).execute(&mut *tx).await.unwrap();
+	aidash_server::database::native::query(&revoke)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
 	tx.commit().await.unwrap();
 	json_response(
 		tokio::time::timeout(std::time::Duration::from_secs(10), pending)

@@ -38,12 +38,7 @@ pub trait GenerationActivationScope: GenerationPublication {
 }
 
 #[async_trait]
-pub trait GenerationActivationSession: GenerationActivationScope {
-	async fn finish(self: Box<Self>, result: Result<()>) -> Result<()>;
-}
-
-#[async_trait]
-pub trait GenerationTerminalSession: Send {
+pub trait GenerationTerminalScope: Send {
 	async fn load(&mut self, tenant: &str, id: Uuid) -> Result<Request>;
 	async fn run_phase(&mut self, job: &Request) -> Result<Option<String>>;
 	/// Whether another chain of the root person who generated the agent still
@@ -60,7 +55,6 @@ pub trait GenerationTerminalSession: Send {
 		actor: &str,
 		reason: &str,
 	) -> Result<()>;
-	async fn finish(self: Box<Self>, result: Result<()>) -> Result<()>;
 }
 
 #[async_trait]
@@ -69,6 +63,26 @@ pub trait GenerationProvisionRead: Send {
 	async fn jobs(&mut self) -> Result<Vec<Request>>;
 	fn notify(&self);
 }
+
+/// Work that borrows one [`GenerationTerminalScope`] and leaves the transaction with its scope.
+pub type GenerationTerminalScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(
+			&'s mut dyn GenerationTerminalScope,
+			crate::outside_tx::Within<'s, 'o>,
+		) -> futures_util::future::BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
+/// Work that borrows one [`GenerationActivationScope`] and leaves the transaction with its scope.
+pub type GenerationActivationScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(
+			&'s mut dyn GenerationActivationScope,
+			crate::outside_tx::Within<'s, 'o>,
+		) -> futures_util::future::BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
 
 #[async_trait]
 pub trait GenerationProvisioning: Send + Sync {
@@ -81,14 +95,18 @@ pub trait GenerationProvisioning: Send + Sync {
 	/// Whether the job's requester may still see its Task, with the Task's Read
 	/// dependencies checked under a shared lease. A Node that does not answer is
 	/// `Error::NodeUnreachable`, not `false`.
-	async fn visible_shared(&self, job: &Request) -> Result<bool>;
-	async fn begin_activation(&self, job: &Request)
-	-> Result<Box<dyn GenerationActivationSession>>;
-	/// Drain explicitly opted-in completion work under the original live allowance.
-	/// False defers natural retirement only; expiry and explicit controls still win.
-	async fn completion_ready(&self, _job: &Request) -> Result<bool> {
-		Ok(true)
-	}
+	async fn visible_shared(&self, outside: &mut crate::OutsideTx, job: &Request) -> Result<bool>;
+	fn with_activation<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
+		job: &'o Request,
+		work: GenerationActivationScopeWork<'o>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>>;
 	/// Acquire the exclusive authority lock before reloading the request.
-	async fn begin_terminal(&self, job: &Request) -> Result<Box<dyn GenerationTerminalSession>>;
+	fn with_terminal<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
+		job: &'o Request,
+		work: GenerationTerminalScopeWork<'o>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>>;
 }

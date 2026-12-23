@@ -63,6 +63,8 @@ fn stale_response_requeues_media_and_restores_its_inference_marker() {
 				selection: serde_json::from_value(selection.clone()).unwrap(),
 				name: selection["expected_digest"].as_str().unwrap().into(),
 				audio: false,
+				unavailable: false,
+				format: None,
 			})),
 		});
 	}
@@ -123,6 +125,62 @@ fn durable_media_observations_keep_recent_text_within_the_request_budget() {
 	assert_eq!(json!(context.history[0].event)["result"], "keep");
 }
 
+#[test]
+fn pinned_native_media_observations_preserve_history_prefix_without_eviction() {
+	use aidash_domain::projection::{
+		ProjectionVersion,
+		rollout::{Features, Pin},
+	};
+	let mut context = aidash_domain::context::Context {
+		native_revision: ProjectionVersion::NativeV5,
+		cache_pin: Some(Pin {
+			features: Features {
+				rendering: true,
+				..Default::default()
+			},
+			task_state: false,
+			salt_version: 1,
+		}),
+		..Default::default()
+	};
+	context.push(aidash_domain::context::ContextEvent::tool(
+		aidash_domain::provider::ToolCall {
+			id: "keep".into(),
+			name: "read".into(),
+			arguments: json!({}),
+		},
+		json!("keep"),
+	));
+	let budget = super::media_observation_budget(&pending(json!({"request_window":8192})));
+	assert_eq!(budget, 512);
+	for seq in 1..=20 {
+		let prior_len = context.history.len();
+		let prior = serde_json::to_vec(&context.history).unwrap();
+		super::record_media_observation(&mut context, &"あ\\\"".repeat(1000), Some(seq), budget);
+		assert_eq!(context.history.len(), prior_len + 1);
+		assert_eq!(
+			serde_json::to_vec(&context.history[..prior_len]).unwrap(),
+			prior
+		);
+		assert!(context.history.last().unwrap().event.encoded_len() <= budget);
+	}
+	let observations: Vec<_> = context
+		.events()
+		.filter(|event| matches!(event, ContextEvent::ModelMediaObservation { .. }))
+		.collect();
+	assert_eq!(observations.len(), 20);
+	assert!(
+		observations
+			.iter()
+			.map(|event| event.to_string().len())
+			.sum::<usize>()
+			> budget
+	);
+	assert_eq!(json!(observations.last().unwrap())["through_seq"], 20);
+	assert_eq!(json!(observations.last().unwrap())["truncated"], true);
+	assert_eq!(json!(context.history[0].event)["result"], "keep");
+}
+
 #[rstest::rstest]
 
 fn selected_and_human_media_go_together_without_a_count_cap() {
@@ -134,7 +192,6 @@ fn selected_and_human_media_go_together_without_a_count_cap() {
 	let (parts, deferred) = super::choose_inference_media(
 		(0..8).map(|_| image()).collect(),
 		vec![image()],
-		128_000,
 		true,
 		&media_model(),
 	);
@@ -144,28 +201,28 @@ fn selected_and_human_media_go_together_without_a_count_cap() {
 
 #[rstest::rstest]
 
-fn human_media_takes_the_first_inference_when_selected_audio_exceeds_headroom() {
+fn human_and_selected_audio_share_a_compatible_route() {
 	let audio = || aidash_domain::provider::ContentPart::Audio {
 		format: "wav".into(),
 		bytes: vec![0; 1024 * 1024],
 	};
 	let (parts, deferred) =
-		super::choose_inference_media(vec![audio()], vec![audio()], 128_000, true, &media_model());
-	assert!(deferred);
-	assert_eq!(parts.len(), 1);
+		super::choose_inference_media(vec![audio()], vec![audio()], true, &media_model());
+	assert!(!deferred);
+	assert_eq!(parts.len(), 2);
 }
 
 #[rstest::rstest]
 
-fn text_only_batch_defers_selected_media_when_its_headroom_is_used() {
+fn text_only_batch_does_not_defer_media_for_local_estimates() {
 	let selected = aidash_domain::provider::ContentPart::Audio {
 		format: "wav".into(),
 		bytes: vec![0; 64 * 1024],
 	};
 	let (parts, deferred) =
-		super::choose_inference_media(vec![selected], Vec::new(), 2_048, true, &media_model());
-	assert!(deferred);
-	assert!(parts.is_empty());
+		super::choose_inference_media(vec![selected], Vec::new(), true, &media_model());
+	assert!(!deferred);
+	assert_eq!(parts.len(), 1);
 }
 
 #[rstest::rstest]
@@ -180,7 +237,7 @@ fn selected_media_waits_when_human_media_needs_another_route() {
 		bytes: vec![2],
 	};
 	let (parts, deferred) =
-		super::choose_inference_media(vec![selected], vec![human], 128_000, true, &media_model());
+		super::choose_inference_media(vec![selected], vec![human], true, &media_model());
 	assert!(deferred);
 	assert!(
 		matches!(parts.as_slice(), [aidash_domain::provider::ContentPart::Image {media_type, ..}] if media_type == "image/png")
@@ -199,34 +256,12 @@ fn selected_files_must_share_one_current_route() {
 		bytes: b"\xff\xd8\xffsecond".to_vec(),
 	};
 	let model = media_model();
-	assert!(super::check_model_media_headroom(128_000, vec![png.clone()], &model,).is_ok());
-	assert!(super::check_model_media_headroom(128_000, vec![jpeg.clone()], &model,).is_ok());
+	assert!(super::validate_selected_media(vec![png.clone()], &model,).is_ok());
+	assert!(super::validate_selected_media(vec![jpeg.clone()], &model,).is_ok());
 	assert!(matches!(
-		super::check_model_media_headroom(128_000, vec![png, jpeg], &model,),
+		super::validate_selected_media(vec![png, jpeg], &model,),
 		Err(Error::Invalid(message)) if message.contains("no current media route")
 	));
-}
-
-#[rstest::rstest]
-
-fn encoded_message_text_consumes_media_headroom() {
-	let text = "quoted \"text\" and newline\n".repeat(100);
-	let reservation = super::encoded_run_message_reservation(&[json!({
-		"seq":1,"sender":"human","content":text
-	})]);
-	assert!(reservation > text.len());
-	let image = aidash_domain::provider::ContentPart::Image {
-		media_type: "image/png".into(),
-		bytes: vec![1],
-	};
-	let headroom = 4_096 + reservation / 2;
-	assert!(
-		super::media_request_headroom(headroom, std::slice::from_ref(&image), &media_model(),)
-			.is_ok()
-	);
-	assert!(
-		super::media_request_headroom(headroom - reservation, &[image], &media_model(),).is_err()
-	);
 }
 
 #[rstest::rstest]
@@ -263,14 +298,11 @@ fn deferred_tool_transitions_keep_selected_media() {
 
 #[rstest::rstest]
 
-fn selected_audio_must_fit_the_model_context_before_tool_completion() {
+fn selected_audio_does_not_require_local_token_headroom() {
 	let mut bytes = vec![0_u8; 8 * 1024 * 1024];
 	bytes[..12].copy_from_slice(b"RIFF\0\0\0\0WAVE");
 	let part = aidash_domain::provider::ContentPart::from_media("audio/wav", bytes).unwrap();
-	assert!(matches!(
-		super::check_model_media_headroom(128_000, vec![part], &media_model(),),
-		Err(Error::Domain(aidash_domain::Error::Invalid(message))) if message.contains("context window")
-	));
+	super::validate_selected_media(vec![part], &media_model()).unwrap();
 }
 
 #[rstest::rstest]
@@ -782,7 +814,7 @@ fn prepared_result_views_share_fences_and_deferral() {
 				"execution.observation_deferred",
 			),
 		};
-		assert_eq!(event, expected_event);
+		assert_eq!(event.as_str(), expected_event);
 		assert_eq!(deferred.unwrap().call, call);
 	}
 }
@@ -918,55 +950,94 @@ fn referenced_run_message_requires_every_record_chunk() {
 
 #[rstest::rstest]
 fn declared_continuations_keep_approval_precedence() {
+	use aidash_domain::{BoundedWaitSeconds, ToolContinuation, WaitReceipt};
 	let human = aidash_domain::tool::builtin_contract("human_request").unwrap();
 	let wait = aidash_domain::tool::builtin_contract("workspace_wait").unwrap();
 	let approval = uuid::Uuid::from_u128(17);
 	let request = uuid::Uuid::from_u128(18);
-	assert!(
-		matches!(super::FrameworkResult::decode(&human, &serde_json::json!({"human_request_id":request}), &serde_json::json!({})).unwrap(), super::FrameworkResult::Human(id) if id == request)
+	let decode = |contract, output: serde_json::Value| {
+		super::decode_continuation(
+			contract,
+			&output,
+			&serde_json::json!({}),
+			WaitReceipt::TaskWait,
+		)
+	};
+	assert_eq!(
+		decode(&human, serde_json::json!({"human_request_id":request})).unwrap(),
+		ToolContinuation::AwaitHuman {
+			request_id: request
+		}
 	);
-	assert!(matches!(
-		super::FrameworkResult::decode(
-			&wait,
-			&serde_json::json!({"wait_seconds":7}),
-			&serde_json::json!({})
+	assert_eq!(
+		decode(&wait, serde_json::json!({"wait_seconds":7})).unwrap(),
+		ToolContinuation::AwaitTaskWait {
+			duration: BoundedWaitSeconds::try_new(7).unwrap()
+		}
+	);
+	for contract in [&human, &wait] {
+		assert_eq!(
+			decode(contract, serde_json::json!({"status":"approval_required", "approval_id":approval, "human_request_id":request, "wait_seconds":7})).unwrap(),
+			ToolContinuation::AwaitApproval { approval_id: approval }
+		);
+		assert!(decode(contract, serde_json::json!({"status":"approval_required"})).is_err());
+	}
+}
+
+/// ADR 0240 defects #7 and #8: a team receipt that continues never becomes a
+/// 300 or 3600 second Task Wait, whatever its legacy `wait_seconds` says.
+#[rstest::rstest]
+#[case::more_held_work_override(serde_json::json!({"team_wait":false,"wait_seconds":3600,"status":"returned"}))]
+#[case::incomplete_reading_zero(serde_json::json!({"team_wait":false,"wait_seconds":0}))]
+#[case::incomplete_reading(serde_json::json!({"status":"more_pages"}))]
+#[case::typed_more_held_work(aidash_domain::ToolOutcome::WorkReturn(aidash_domain::WorkReturnOutcome::MoreHeldWork).receipt())]
+#[case::typed_more_pages(aidash_domain::ToolOutcome::IndependentReading(aidash_domain::media::IndependentReadingReceipt::MorePages).receipt())]
+fn continuing_team_receipts_never_become_a_task_wait(#[case] output: serde_json::Value) {
+	use aidash_domain::{ToolContinuation, WaitReceipt};
+	let work_return = aidash_domain::tool::builtin_contract("work_return").unwrap();
+	assert_eq!(
+		work_return.behavior.continuation,
+		aidash_domain::tool::Continuation::Wait
+	);
+	assert_eq!(
+		super::decode_continuation(
+			&work_return,
+			&output,
+			&serde_json::json!({}),
+			WaitReceipt::for_call(false, "work_return"),
 		)
 		.unwrap(),
-		super::FrameworkResult::Wait(7)
-	));
-	for contract in [&human, &wait] {
-		assert!(
-			matches!(super::FrameworkResult::decode(contract, &serde_json::json!({"status":"approval_required", "approval_id":approval, "human_request_id":request, "wait_seconds":7}), &serde_json::json!({})).unwrap(), super::FrameworkResult::Approval(id) if id == approval)
-		);
-		assert!(
-			super::FrameworkResult::decode(
-				contract,
-				&serde_json::json!({"status":"approval_required"}),
-				&serde_json::json!({})
-			)
-			.is_err()
-		);
-	}
+		ToolContinuation::Continue,
+		"{output}"
+	);
 }
 
 #[test]
 fn running_commands_suspend_but_completed_or_opted_out_commands_return() {
+	use aidash_domain::{BoundedWaitSeconds, ToolContinuation, WaitReceipt};
 	let contract = aidash_domain::tool::builtin_contract("shell_poll").unwrap();
 	let operation = uuid::Uuid::from_u128(19);
+	let decode = |output: &serde_json::Value, input: &serde_json::Value| {
+		super::decode_continuation(&contract, output, input, WaitReceipt::TaskWait).unwrap()
+	};
 	for status in ["prepared", "submitted", "running", "cancelling"] {
 		let output = serde_json::json!({"operation_id":operation,"status":status});
-		assert!(!matches!(
-			super::FrameworkResult::decode(&contract, &output, &serde_json::json!({})).unwrap(),
-			super::FrameworkResult::Ordinary
-		));
+		assert_ne!(
+			decode(&output, &serde_json::json!({})),
+			ToolContinuation::Continue
+		);
 	}
 	let running = serde_json::json!({"operation_id":operation,"status":"running"});
 	for (input, expected) in [
 		(serde_json::json!({}), 300),
 		(serde_json::json!({"wait_seconds":9999}), 3600),
 	] {
-		assert!(
-			matches!(super::FrameworkResult::decode(&contract, &running, &input).unwrap(), super::FrameworkResult::Operation { id, seconds } if id == operation && seconds == expected)
+		assert_eq!(
+			decode(&running, &input),
+			ToolContinuation::AwaitOperation {
+				operation_id: operation,
+				poll_after: BoundedWaitSeconds::try_new(expected).unwrap(),
+			}
 		);
 	}
 	for (output, input) in [
@@ -979,10 +1050,7 @@ fn running_commands_suspend_but_completed_or_opted_out_commands_return() {
 			serde_json::json!({"wait_seconds":0}),
 		),
 	] {
-		assert!(matches!(
-			super::FrameworkResult::decode(&contract, &output, &input).unwrap(),
-			super::FrameworkResult::Ordinary
-		));
+		assert_eq!(decode(&output, &input), ToolContinuation::Continue);
 	}
 }
 
@@ -1012,4 +1080,25 @@ fn renamed_record_tool_retains_message_coverage_and_required_read_behavior() {
 	);
 	super::record_message_read_for(&mut context.message_read_coverage, &contract, &event);
 	assert!(super::referenced_message_read(&context, id));
+}
+
+#[test]
+fn zero_optional_message_quota_still_delivers_one_required_reference_per_step() {
+	let inputs = (1..=2)
+		.map(|seq| aidash_domain::run_input::RunInput {
+			seq,
+			sender: "human".into(),
+			content: "Read the attachment".into(),
+			idempotency_key: format!("message-{seq}"),
+			message_id: Some(Uuid::new_v4()),
+			reference_only: false,
+			is_data: false,
+		})
+		.collect::<Vec<_>>();
+	let first = super::run_message_page(&inputs, 0, 0, false).unwrap();
+	assert_eq!(first.entries, [(0, true)]);
+	assert!(first.has_more);
+	let next = super::run_message_page(&inputs, 1, 0, true).unwrap();
+	assert_eq!(next.entries, [(1, true)]);
+	assert!(!next.has_more);
 }

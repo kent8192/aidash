@@ -419,9 +419,12 @@ fn nodes(plan: &Value, found: &mut Vec<Value>) {
 	"events_pkey"
 )]
 #[case::activation_claim(
-	"SELECT generation FROM run_activations WHERE state <> 'settled' \
-	 AND due_at <= CURRENT_TIMESTAMP ORDER BY due_at, generation LIMIT 64 \
-	 FOR UPDATE SKIP LOCKED",
+	concat!(
+		"SELECT generation FROM run_activations WHERE state <> 'settled' ",
+		"AND due_at <= CURRENT_TIMESTAMP ORDER BY due_at, generation LIMIT 64 ",
+		"FOR ",
+		"UPDATE SKIP LOCKED"
+	),
 	"activation_due"
 )]
 #[tokio::test]

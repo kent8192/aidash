@@ -214,7 +214,13 @@ pub(crate) async fn route_delivery(
 ) -> Result<Option<Route>> {
 	match route(tx, own, sender, target, false).await {
 		Ok(Some(route)) => return Ok(Some(route)),
-		Ok(None) | Err(Error::Unauthorized | Error::Forbidden | Error::NotFound(_)) => {}
+		Ok(None)
+		| Err(
+			Error::Unauthorized
+			| Error::Forbidden
+			| Error::ForbiddenBecause(_)
+			| Error::NotFound(_),
+		) => {}
 		Err(error) => return Err(error),
 	}
 	let Some(node) = &sender.node else {

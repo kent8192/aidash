@@ -1,15 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-distribution="${1:?Usage: scripts/test-cluster.sh kubernetes [platform|transactions|remote-memory|native-memory] [coordinator|participant|lifecycle]}"
+distribution="${1:?Usage: scripts/test-cluster.sh kubernetes [platform|transactions|remote-memory] [coordinator|participant|lifecycle]}"
 case "$distribution" in kubernetes) ;; *) exit 2 ;; esac
 profile="${2:-platform}"
-case "$profile" in platform|transactions|remote-memory|native-memory) ;; *) exit 2 ;; esac
+case "$profile" in platform|transactions|remote-memory) ;; *) exit 2 ;; esac
 partition="${3:-}"
 if [[ -n "$partition" ]]; then
   case "$profile" in
     transactions) case "$partition" in coordinator|participant|lifecycle) ;; *) exit 2 ;; esac ;;
-    native-memory) case "$partition" in remote|evaluation|learning|learning-ui|all-ui) ;; *) exit 2 ;; esac ;;
     *) exit 2 ;;
   esac
 fi
@@ -68,7 +67,7 @@ pathlib.Path(os.environ['AIDASH_CLUSTER_SOURCE_MANIFEST']).write_text(json.dumps
 SOURCE_MANIFEST
 backend_image="${AIDASH_CLUSTER_IMAGE:-aidash:cluster-acceptance}"
 images=("$backend_image")
-if [[ "$profile" == transactions || "$profile" == remote-memory || "$profile" == native-memory ]]; then
+if [[ "$profile" == transactions || "$profile" == remote-memory ]]; then
   docker build --build-arg CARGO_PROFILE=dev --target dev-backend -t "$backend_image" .
 else
   docker build --build-arg CARGO_PROFILE=dev -t "$backend_image" .
@@ -81,17 +80,9 @@ docker build -f deploy/nats/Dockerfile -t aidash-nats:2.12.15 .
 images+=(aidash-nats:2.12.15)
 kind load docker-image "${images[@]}" --name "$cluster"
 kind load docker-image "$postgres_image" --name "$cluster"
-if [[ "$profile" == remote-memory || "$profile" == native-memory ]]; then
+if [[ "$profile" == remote-memory ]]; then
   docker run --rm --network none --entrypoint manage "$backend_image" diagnostics remote-memory > "$tools_dir/remote-memory-queries.json"
-  if [[ "$profile" == native-memory ]]; then runner=scripts/native_memory_cluster_acceptance.py;
-  else runner=scripts/remote_memory_cluster_acceptance.py; fi
-  native_selection=()
-  if [[ "$profile" == native-memory && -n "$partition" ]]; then
-    if [[ "$partition" == learning-ui ]]; then native_selection=(--phase learning --live-ui);
-    elif [[ "$partition" == all-ui ]]; then native_selection=(--phase all --live-ui);
-    else native_selection=(--phase "$partition"); fi
-  fi
-  python3 "$runner" --kubeconfig "$KUBECONFIG" --distribution "$distribution" --image "$backend_image" --postgres-image "$postgres_image" --queries "$tools_dir/remote-memory-queries.json" "${native_selection[@]}"
+  python3 scripts/remote_memory_cluster_acceptance.py --kubeconfig "$KUBECONFIG" --distribution "$distribution" --image "$backend_image" --postgres-image "$postgres_image" --queries "$tools_dir/remote-memory-queries.json"
 elif [[ "$profile" == transactions ]]; then
   docker run --rm --network none --entrypoint manage "$backend_image" diagnostics acceptance > "$tools_dir/transaction-queries.json"
   selection=()

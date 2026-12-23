@@ -4,6 +4,9 @@ pub use crate::apps::execution::capabilities::serializers::references::{
 	Added, FromUpload, Reference,
 };
 use crate::{Result, authorization::access::Access, registry::AgentConfig, store::Store};
+use aidash_application::{
+	OutsideTx, capabilities::references::Examined, ports::uploads::UploadedFile,
+};
 use uuid::Uuid;
 pub(crate) async fn get(access: &mut Access, id: Uuid, action: &str) -> Result<Record> {
 	let mut scope = crate::bootstrap::reference_scope(None, access);
@@ -19,11 +22,35 @@ pub(crate) async fn inspect(access: &mut Access, id: Uuid) -> Result<Reference> 
 		.map(Into::into)
 		.map_err(Into::into)
 }
+/// The upload whose bytes must be examined before it becomes a Reference file.
+pub(crate) async fn to_examine(
+	store: &Store,
+	access: &mut Access,
+	upload: Uuid,
+) -> Result<Option<UploadedFile>> {
+	let mut scope = crate::bootstrap::reference_scope(Some(store), access);
+	aidash_application::capabilities::references::to_examine(&mut scope, upload)
+		.await
+		.map_err(Into::into)
+}
+/// Look at a finished upload's bytes, with no transaction open.
+pub(crate) async fn examine(
+	store: &Store,
+	outside: &mut OutsideTx,
+	tenant: &str,
+	file: &UploadedFile,
+) -> Result<Examined> {
+	let mut bytes = crate::apps::uploads::service::Bytes::new(store, outside, tenant, file);
+	aidash_application::capabilities::references::examine(&mut bytes, file)
+		.await
+		.map_err(Into::into)
+}
 /// Make a finished upload a Reference file (ADR 0168).
 pub(crate) async fn from_upload(
 	store: &Store,
 	access: &mut Access,
 	input: FromUpload,
+	examined: Option<Examined>,
 ) -> Result<Added> {
 	let mut scope = crate::bootstrap::reference_scope(Some(store), access);
 	aidash_application::capabilities::references::from_upload(
@@ -32,6 +59,7 @@ pub(crate) async fn from_upload(
 			upload_id: input.upload_id,
 			path: input.path,
 		},
+		examined,
 	)
 	.await
 	.map(Into::into)
@@ -78,9 +106,18 @@ pub(crate) async fn bound_files(
 		.map_err(Into::into)
 }
 pub(crate) async fn run(store: Store, stopping: tokio::sync::watch::Receiver<bool>) -> Result<()> {
-	aidash_runtime::references::run(&crate::bootstrap::reference_repository(&store), stopping)
-		.await
-		.map_err(Into::into)
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async move |outside| {
+			aidash_runtime::references::run(
+				outside,
+				&crate::bootstrap::reference_repository(&store),
+				stopping,
+			)
+			.await
+			.map_err(crate::Error::from)
+		},
+	))
+	.await
 }
 #[cfg(test)]
 use aidash_domain::capabilities::references::lifecycle::next_receipt_cursor;

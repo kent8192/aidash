@@ -2,7 +2,8 @@
 use super::{Repository, Scope};
 use crate::apps::registry::workbench::models::AgentTestSession;
 use aidash_application::{
-	Result,
+	OutsideTx, Result,
+	outside_tx::Within,
 	ports::registry::workbench::sandbox::execution::{ExecutionRepository, ExecutionScope},
 };
 use aidash_domain::registry::{
@@ -13,21 +14,52 @@ use aidash_domain::registry::{
 	},
 };
 use async_trait::async_trait;
-
+use futures_util::future::BoxFuture;
 use serde_json::Value;
+use std::marker::PhantomData;
 use uuid::Uuid;
 #[async_trait]
 impl ExecutionRepository for Repository {
-	async fn begin_execution(&self) -> Result<Box<dyn ExecutionScope + '_>> {
-		Ok(Box::new(Scope {
-			tx: self.store.pool.begin(&self.actor.tenancy()?).await?,
-			actor: self.actor.clone(),
-			tenant_actions: self.tenant_actions.clone(),
-			node_id: self.node_id.clone(),
-			ceilings: self.store.test_limit_ceilings,
-			tenant_secrets: self.store.tenant_secrets.clone(),
-			capabilities: self.store.capabilities.clone(),
-		}))
+	fn with_execution<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn ExecutionScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		let pool = &self.store.pool;
+		let actor = self.actor.clone();
+		let tenant_actions = self.tenant_actions.clone();
+		let node_id = self.node_id.clone();
+		let ceilings = self.store.test_limit_ceilings;
+		let tenant_secrets = self.store.tenant_secrets.clone();
+		let capabilities = self.store.capabilities.clone();
+		Box::pin(async move {
+			let tenancy = actor.tenancy()?;
+			pool.scoped_boxed(outside, &tenancy, move |tx, _within| {
+				Box::pin(async move {
+					let mut scope = Scope {
+						tx,
+						actor,
+						tenant_actions,
+						node_id,
+						ceilings,
+						tenant_secrets,
+						capabilities,
+					};
+					work(&mut scope, PhantomData)
+						.await
+						.map_err(crate::Error::from)
+				})
+			})
+			.await
+			.map_err(Into::into)
+		})
 	}
 	async fn read_session(&self, id: Uuid) -> Result<TestSession> {
 		self.store
@@ -73,7 +105,7 @@ impl ExecutionRepository for Repository {
 	}
 }
 #[async_trait]
-impl ExecutionScope for Scope {
+impl ExecutionScope for Scope<'_> {
 	async fn bindings(
 		&mut self,
 		draft: &Draft,
@@ -81,7 +113,7 @@ impl ExecutionScope for Scope {
 	) -> Result<aidash_domain::registry::bindings::BindingSnapshot> {
 		let mut lookup = super::super::authority::Scope {
 			policy: self.tx.pool().dashboard_policy(),
-			tx: &mut *self.tx,
+			tx: self.tx,
 			actor: &self.actor,
 		};
 		let source = if draft
@@ -127,7 +159,7 @@ impl ExecutionScope for Scope {
 	async fn validate_content(&mut self, draft: &Draft) -> Result<Entry> {
 		let policy = self.tx.pool().dashboard_policy();
 		aidash_application::registry::workbench::validate_content(
-			&mut crate::bootstrap::draft_authority_scope(&mut self.tx, &self.actor, policy),
+			&mut crate::bootstrap::draft_authority_scope(self.tx, &self.actor, policy),
 			&crate::bootstrap::registry_validation(),
 			draft,
 			&self.node_id,

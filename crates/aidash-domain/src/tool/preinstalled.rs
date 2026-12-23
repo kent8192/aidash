@@ -62,7 +62,7 @@ impl MemoryGroup {
 	}
 
 	/// Resolve a Tenant switch or operation name to its Internal Preinstalled
-	/// Memory group (legacy Hindsight adapters are retired under ADR 0217/0218).
+	/// Memory group (legacy Hindsight adapters are retired under ADR 0241/0242).
 	pub fn for_tool(name: &str) -> Option<Self> {
 		Self::switch(name)
 	}

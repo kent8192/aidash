@@ -1,3 +1,4 @@
+#![recursion_limit = "256"] // Layout of nested remote execution test futures exceeds 128 queries.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
 use common::upstream_fixtures;
@@ -12,6 +13,8 @@ mod common;
 mod connections;
 #[path = "scoped_remote_execution/knowledge_e2e.rs"]
 mod knowledge_e2e;
+#[path = "scoped_remote_execution/parent_lease.rs"]
+mod parent_lease;
 #[path = "scoped_remote_execution/previews.rs"]
 mod previews;
 #[path = "scoped_remote_execution/queue_deliveries.rs"]
@@ -52,18 +55,21 @@ fn fixture_blob_path(f: &Federation, file: Uuid) -> std::path::PathBuf {
 		.storage
 		.join("tenants")
 		.join(aidash_server::capabilities::objects::digest(b"acme"))
-		.join("sha256")
+		.join("sha256-g")
 		.join(&digest[..2])
 		.join(&digest[2..4])
 		.join(digest)
+		.join("g1")
 }
 async fn seed_fixture_blob(f: &Federation, file: Uuid) -> String {
 	let digest = aidash_server::capabilities::objects::digest(&file.as_bytes()[..4]);
-	sqlx::query("INSERT INTO core_blobs(tenant,digest,size) VALUES ('acme',$1,4)")
-		.bind(&digest)
-		.execute(f.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	sqlx::query(
+		"INSERT INTO core_blobs(tenant,digest,size,storage_generation) VALUES ('acme',$1,4,1)",
+	)
+	.bind(&digest)
+	.execute(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
 	let path = fixture_blob_path(f, file);
 	tokio::fs::create_dir_all(path.parent().unwrap())
 		.await
@@ -127,9 +133,24 @@ struct ReservationCheck {
 	grant: Uuid,
 	admission: Uuid,
 	purpose: &'static str,
+	/// Revoke the grant from inside the provider call (#1823).
+	revoke: bool,
 }
 impl ReservationCheck {
 	async fn before_http(&self) {
+		if self.revoke {
+			// Nothing holds the grant row during the Home's query embedding,
+			// so the revocation commits at once.
+			tokio::time::timeout(
+				std::time::Duration::from_secs(10),
+				sqlx::query("UPDATE authorization_remote_grants SET revoked = true WHERE id = $1")
+					.bind(self.grant)
+					.execute(&self.dispatcher),
+			)
+			.await
+			.expect("the grant row is free during the Home's embedding")
+			.unwrap();
+		}
 		let purposes = if self.purpose == "retrieval" {
 			vec!["embedding", "memory"]
 		} else {
@@ -207,7 +228,6 @@ struct Pair {
 	aschema: String,
 	bschema: String,
 	semantic: Option<SemanticFixture>,
-	native: Option<Value>,
 	generation: Option<(Value, Value)>,
 	_memory_recovery_directories: Vec<Arc<tempfile::TempDir>>,
 	tenant_embedding: Option<tenant_openrouter::TenantOpenRouter>,
@@ -217,7 +237,6 @@ struct SemanticFixture {
 	response: Arc<Mutex<Option<Value>>>,
 	entry: Uuid,
 	failing: Arc<AtomicBool>,
-	failure_at: Arc<AtomicUsize>,
 	reservations: Arc<Mutex<Option<ReservationCheck>>>,
 }
 impl Pair {
@@ -321,6 +340,8 @@ struct PeerActivity {
 	origin: std::time::Instant,
 	served: AtomicUsize,
 	attachment_fetches: AtomicUsize,
+	/// Opt in for the two-Node privacy check only. Never print peer payloads.
+	exchange: std::sync::OnceLock<std::sync::Mutex<String>>,
 	/// Milliseconds after `origin` of the last served response.
 	last: AtomicU64,
 }
@@ -330,11 +351,19 @@ impl PeerActivity {
 			origin: std::time::Instant::now(),
 			served: AtomicUsize::new(0),
 			attachment_fetches: AtomicUsize::new(0),
+			exchange: std::sync::OnceLock::new(),
 			last: AtomicU64::new(0),
 		}
 	}
 	fn served(&self) -> usize {
 		self.served.load(Ordering::Acquire)
+	}
+	fn observe(&self, body: &[u8]) {
+		if let Some(exchange) = self.exchange.get() {
+			let mut wire = exchange.lock().unwrap();
+			wire.push_str(&String::from_utf8_lossy(body));
+			wire.push('\n');
+		}
 	}
 	/// Time since the later of `since` and the last served response.
 	fn idle(&self, since: std::time::Instant) -> std::time::Duration {
@@ -353,11 +382,17 @@ impl reinhardt::Middleware for PeerActivityMiddleware {
 		next: Arc<dyn reinhardt::Handler>,
 	) -> reinhardt::Result<reinhardt::Response> {
 		let federation = request.uri.path().starts_with("/federation/");
+		if federation {
+			self.0.observe(request.body());
+		}
 		if request.uri.path() == "/federation/v0.1/thread-attachment/1/fetch" {
 			self.0.attachment_fetches.fetch_add(1, Ordering::AcqRel);
 		}
 		let response = next.handle(request).await;
 		if federation {
+			if let Ok(reply) = &response {
+				self.0.observe(&reply.body);
+			}
 			let at = self.0.origin.elapsed().as_millis() as u64;
 			self.0.last.fetch_max(at, Ordering::AcqRel);
 			self.0.served.fetch_add(1, Ordering::AcqRel);
@@ -401,8 +436,8 @@ mod scoped_pair_composition {
 		#[default(false)] semantic: bool,
 		#[default(false)] generated: bool,
 		#[default(false)] approval: bool,
-		#[default(false)] native: bool,
-		#[default((false, false, 32))] large_native: (bool, bool, usize),
+		// Attach the memory recovery ledger to both peers.
+		#[default(false)] memory: bool,
 		#[default(false)] retrieval: bool,
 		#[default(false)] tenant_embedding: bool,
 		#[default(false)] media: bool,
@@ -411,7 +446,7 @@ mod scoped_pair_composition {
 		#[default(false)] msw: bool,
 		#[future(awt)]
 		#[from(scoped_infrastructure)]
-		#[with(native)]
+		#[with(memory)]
 		infrastructure: ScopedInfrastructure,
 	) -> Pair {
 		let ScopedInfrastructure {
@@ -429,7 +464,6 @@ mod scoped_pair_composition {
 		let _ba = receiver.application.application;
 		let _aserver = source.server;
 		let _bserver = receiver.server;
-		let (_large_native_graph, large_native_journal, _native_graph_visits) = large_native;
 		let _ = tracing_subscriber::fmt()
 			.with_env_filter("aidash=debug")
 			.with_test_writer()
@@ -448,7 +482,7 @@ mod scoped_pair_composition {
 			embedding
 		});
 		let ba = receiver.application;
-		let memory_recovery_directories = if native {
+		let memory_recovery_directories = if memory {
 			vec![source_directory, receiver_directory]
 		} else {
 			vec![]
@@ -511,7 +545,6 @@ mod scoped_pair_composition {
 				&token,
 				thread,
 				&node_of(&b),
-				(native, large_native_journal),
 				msw_provider.as_ref().map(|_| endpoint.as_str()),
 				embedding_provider.await,
 				tenant_embedding.as_ref(),
@@ -522,11 +555,6 @@ mod scoped_pair_composition {
 		} else {
 			None
 		};
-		assert!(
-			!native,
-			"legacy native Hindsight fixture was retired under ADR 0217/0218 (#1981)"
-		);
-		let native: Option<Value> = None;
 		let generation = if generated {
 			let (created, input, prepared) = prepare_generated_pair(
 				&a,
@@ -535,7 +563,7 @@ mod scoped_pair_composition {
 				&ba,
 				&token,
 				task,
-				(approval, semantic.is_some(), native.is_some()),
+				(approval, semantic.is_some()),
 			)
 			.await;
 			task = created;
@@ -544,42 +572,27 @@ mod scoped_pair_composition {
 			None
 		};
 		if retrieval {
-			retrieval_receiver_agent(
-				&a,
-				&b,
-				&aa,
-				&ba,
-				&mut source_policy,
-				if native.is_some() {
-					"research-native"
-				} else {
-					"research"
-				},
-			)
-			.await;
+			retrieval_receiver_agent(&a, &b, &aa, &ba, &mut source_policy, "research").await;
 		}
 		if media {
 			media_receiver_agent(&a, &b, &aa, &ba, &mut source_policy).await;
 		}
 		let agent = generation.as_ref().map_or_else(
-			|| json!({"id":if media { "research-media" } else if retrieval { "research-retrieval" } else if native.is_some() { "research-native" } else { "research" },"version":"1.0.0"}),
+			|| json!({"id":if media { "research-media" } else if retrieval { "research-retrieval" } else { "research" },"version":"1.0.0"}),
 			|(_, prepared)| prepared["agent"].clone(),
 		);
 		let grant = Uuid::new_v4();
-		let mut mode = if semantic.is_some() {
+		let mode = if semantic.is_some() {
 			json!({"mode":"required_home","embedding":{"id":"home-embedding","version":"1.0.0"}})
 		} else {
 			json!({"mode":"disabled"})
 		};
-		if let Some(native) = &native {
-			mode["native"] = native["selection"].clone();
-		}
 		let admission = if approval {
 			Uuid::nil()
 		} else {
 			// Required-Home and retrieval Runs can outlast five minutes under
 			// coverage. Keep the grant live through the final read after Task closure.
-			let ttl_seconds = if semantic.is_some() || large_native_journal || retrieval {
+			let ttl_seconds = if semantic.is_some() || retrieval {
 				3600
 			} else {
 				300
@@ -644,7 +657,6 @@ mod scoped_pair_composition {
 			aschema,
 			bschema,
 			semantic,
-			native,
 			generation,
 			_memory_recovery_directories: memory_recovery_directories,
 			tenant_embedding,
@@ -657,7 +669,7 @@ use scoped_pair_composition::scoped_pair;
 #[rstest::rstest]
 #[tokio::test]
 async fn remote_runs_can_start_concurrently_on_the_receiving_node(
-	#[with(false, false, false, false, (false, false, 32), false, false, false, true, true)]
+	#[with(false, false, false, false, false, false, false, true, true)]
 	#[future(awt)]
 	scoped_pair: Pair,
 ) {
@@ -699,8 +711,8 @@ async fn remote_runs_can_start_concurrently_on_the_receiving_node(
 	};
 	assert!(worker.worker_once().await.unwrap());
 	let started = p.b.store.run(&TEST_FIXTURE, second).await.unwrap();
-	assert_eq!(started.phase().as_str(), "THINKING", "{:?}", started.error);
-	assert!(started.error.is_none());
+	assert_eq!(started.phase().as_str(), "THINKING", "{:?}", started.causes);
+	assert!(started.causes.current_wait.is_none());
 	assert!(started.recovery.retry.is_none());
 	let stints: i64 = sqlx::query_scalar("SELECT count(*) FROM stints WHERE run_id = $1")
 		.bind(second)
@@ -835,12 +847,17 @@ async fn direct_thread_attachment_fetch_checks_mapping_and_grant(#[future(awt)] 
 		assert!(read.get("selection").is_none(), "{read}");
 	};
 	let before = p.peers.attachment_fetches.load(Ordering::Acquire);
-	let read = aidash_server::tool::builtins()["workspace_read"]
-		.invoke(
-			&ctx,
-			json!({"kind":"attachment","id":attachment["id"],"representation":"model_input"}),
-			"text-only",
-		)
+	let read =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::tool::builtins()["workspace_read"]
+				.invoke(
+					outside,
+					&ctx,
+					json!({"kind":"attachment","id":attachment["id"],"representation":"model_input"}),
+					"text-only",
+				)
+				.await
+		}))
 		.await
 		.unwrap();
 	described(&read);
@@ -851,12 +868,17 @@ async fn direct_thread_attachment_fetch_checks_mapping_and_grant(#[future(awt)] 
 	);
 	let mut without_observation = ctx.clone();
 	without_observation.run.context.history.clear();
-	let read = aidash_server::tool::builtins()["workspace_read"]
-		.invoke(
-			&without_observation,
-			json!({"kind":"attachment","id":attachment["id"],"representation":"model_input"}),
-			"text-only-no-observation",
-		)
+	let read =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::tool::builtins()["workspace_read"]
+				.invoke(
+					outside,
+					&without_observation,
+					json!({"kind":"attachment","id":attachment["id"],"representation":"model_input"}),
+					"text-only-no-observation",
+				)
+				.await
+		}))
 		.await
 		.unwrap();
 	described(&read);
@@ -1001,7 +1023,7 @@ async fn remote_selected_thread_attachment_reaches_next_inference(
 	#[case] access: AttachmentAccess,
 	#[future(awt)]
 	// Select the media Agent and activate its admission.
-	#[with(false, false, false, false, (false, false, 32), false, false, true, true)]
+	#[with(false, false, false, false, false, false, true, true)]
 	scoped_pair: Pair,
 ) {
 	use base64::Engine as _;
@@ -1146,14 +1168,14 @@ async fn remote_selected_thread_attachment_reaches_next_inference(
 			// Hiding the message refuses the selected attachment's read at the
 			// authority check: the system pauses the Run before another inference.
 			let run = p.run().await;
-			assert_eq!(run.control.as_str(), "PAUSED", "{:?}", run.error);
+			assert_eq!(run.control.as_str(), "PAUSED", "{:?}", run.causes);
 			assert_eq!(run.control_source, aidash_domain::ControlSource::System);
 			assert!(
-				run.error
-					.as_deref()
+				run.causes
+					.wait_detail()
 					.is_some_and(|error| error.contains("an authority check refused this step")),
 				"{:?}",
-				run.error
+				run.causes
 			);
 			assert_eq!(requests.len(), 2, "{requests:?}");
 		}
@@ -1189,10 +1211,10 @@ async fn remote_selected_thread_attachment_reaches_next_inference(
 					|| serde_json::to_string(&run.context)
 						.unwrap()
 						.contains("OBJECT_INTEGRITY")
-					|| format!("{:?}", run.error).contains("OBJECT_INTEGRITY"),
+					|| format!("{:?}", run.causes).contains("OBJECT_INTEGRITY"),
 				"phase={} error={:?} requests={requests:?}",
 				run.phase().as_str(),
-				run.error
+				run.causes
 			);
 		}
 	}
@@ -1380,7 +1402,6 @@ async fn configure_semantic(
 	token: &str,
 	thread: Uuid,
 	executor: &str,
-	memory_mode: (bool, bool),
 	provider_url: Option<&str>,
 	provider: EmbeddingProvider,
 	tenant: Option<&tenant_openrouter::TenantOpenRouter>,
@@ -1388,11 +1409,9 @@ async fn configure_semantic(
 	SemanticFixture,
 	Arc<reinhardt::test::fixtures::server::TestServerGuard>,
 ) {
-	let (native, large_journal) = memory_mode;
 	let EmbeddingProvider {
 		requests,
 		failing,
-		failure_at,
 		reservations,
 		response,
 		server,
@@ -1429,64 +1448,57 @@ async fn configure_semantic(
 	.authenticate(&common::tenant_token(&a.store, "acme").await)
 	.await
 	.unwrap();
-	let configured = aidash_server::semantic::service::configure(
+	let configured = aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| aidash_server::semantic::service::configure(outside,
 		&a.store,
 		&actor,
 		thread,
 		serde_json::from_value(json!({"expected_revision":0,"spec":{
 		"embedding":embedding,"vector":{"provider":"postgres","endpoint":"local","credential_env":null},
-		"enabled":true,"auto_context":!native,"max_sources":100,"max_results":10,"max_result_tokens":if native {32768} else {4096},"max_input_bytes":32768
+		"enabled":true,"auto_context":true,"max_sources":100,"max_results":10,"max_result_tokens":4096,"max_input_bytes":32768
 	}})).unwrap(),
-	)
-	.await;
+	).await)).await;
 	assert!(configured.is_ok(), "{configured:?}");
 
 	let mut first = Uuid::nil();
-	// Every canonical bank requires an enabled index, including paged journals.
-	if !large_journal {
-		for (key, owner, text) in [
-			("shared", None, "Iridium archive marker: ochre falcon."),
-			(
-				"exact",
-				Some(aidash_domain::agent_subject(executor, "research", "1.0.0")),
-				"Exact executor marker: silver fern.",
-			),
-			(
-				"other-node",
-				Some(qualified_agent(
-					&aidash_domain::nodes::NodeAddress::derived(
-						a.config.deployment.as_str(),
-						"acme",
-					),
-					"research",
-					"1.0.0",
-				)),
-				"DO NOT DISCLOSE: same name at Home.",
-			),
-			(
-				"other-version",
-				Some(aidash_domain::agent_subject(executor, "research", "1.0.1")),
-				"DO NOT DISCLOSE: other definition version.",
-			),
-		] {
-			let source = message_source(a, thread, text).await;
-			let (status, body) = request(
-				app,
-				token,
-				"POST",
-				&format!("/api/threads/{thread}/semantic/entries"),
-				json!({"key":key,"expected_revision":0,"source":source,"agent":owner,"metadata":{}}),
-			)
-			.await;
-			assert_eq!(status, 200, "{body}");
-			if key == "shared" {
-				first = serde_json::from_value(body["id"].clone()).unwrap();
-			}
+	for (key, owner, text) in [
+		("shared", None, "Iridium archive marker: ochre falcon."),
+		(
+			"exact",
+			Some(aidash_domain::agent_subject(executor, "research", "1.0.0")),
+			"Exact executor marker: silver fern.",
+		),
+		(
+			"other-node",
+			Some(qualified_agent(
+				&aidash_domain::nodes::NodeAddress::derived(a.config.deployment.as_str(), "acme"),
+				"research",
+				"1.0.0",
+			)),
+			"DO NOT DISCLOSE: same name at Home.",
+		),
+		(
+			"other-version",
+			Some(aidash_domain::agent_subject(executor, "research", "1.0.1")),
+			"DO NOT DISCLOSE: other definition version.",
+		),
+	] {
+		let source = message_source(a, thread, text).await;
+		let (status, body) = request(
+			app,
+			token,
+			"POST",
+			&format!("/api/threads/{thread}/semantic/entries"),
+			json!({"key":key,"expected_revision":0,"source":source,"agent":owner,"metadata":{}}),
+		)
+		.await;
+		assert_eq!(status, 200, "{body}");
+		if key == "shared" {
+			first = serde_json::from_value(body["id"].clone()).unwrap();
 		}
-		aidash_server::semantic::worker::sweep(&a.store)
-			.await
-			.unwrap();
 	}
+	aidash_server::semantic::worker::sweep(&a.store)
+		.await
+		.unwrap();
 
 	(
 		SemanticFixture {
@@ -1495,7 +1507,6 @@ async fn configure_semantic(
 			requests,
 			entry: first,
 			failing,
-			failure_at,
 		},
 		server,
 	)
@@ -1601,7 +1612,7 @@ async fn foreign_run_events_keep_the_executing_node(#[future(awt)] scoped_pair: 
 #[rstest::rstest]
 #[tokio::test]
 async fn required_home_search_embeds_with_the_home_tenants_provider_credential(
-	#[with(true, false, false, false, (false, false, 32), false, true)]
+	#[with(true, false, false, false, false, true)]
 	#[future(awt)]
 	scoped_pair: Pair,
 ) {
@@ -1665,8 +1676,6 @@ async fn remote_semantic_context_reaches_actual_model_with_home_scope_and_receip
 	assert_eq!(run.control.as_str(), "ACTIVE", "{run:?}");
 	let requests = p.requests.lock().await;
 	assert_eq!(requests.len(), 1, "{run:?}");
-	// Whether memory_mutate is offered is no longer this test's concern: it is a candidate a
-	// remote Run may be offered, and the Federation tool lists decide each call (ADR 0139).
 	let context: Value = crate::common::captured_context(&requests[0]);
 	let semantic = &context["snapshot"]["semantic_memory"];
 	assert_eq!(semantic["home_node"], node_of(&p.a), "{context}");
@@ -1755,15 +1764,33 @@ async fn write_home_entry(
 			.await
 			.unwrap()
 			.thread_id;
+	// A revision edits the entry metadata. Its source Message stays immutable.
+	let (source, metadata) = if expected_revision == 0 {
+		(message_source(&p.a, thread, text).await, json!({}))
+	} else {
+		let source: Value = sqlx::query_scalar(
+			&Query::select()
+				.column(Alias::new("source"))
+				.from(Alias::new("semantic_entries"))
+				.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+				.and_where(Expr::col("key").eq(Expr::value(key.to_owned())))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_one(p.a.store.pool.fixture_driver())
+		.await
+		.unwrap();
+		(source, json!({"note":text}))
+	};
 	let (status, body) = request(
 		&p.aa,
 		&p.token,
 		"POST",
 		&format!("/api/threads/{thread}/semantic/entries"),
-		json!({"key":key,"expected_revision":expected_revision,"source":message_source(&p.a, thread, text).await,"agent":agent,"metadata":{}}),
+		json!({"key":key,"expected_revision":expected_revision,"source":source,"agent":agent,"metadata":metadata}),
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
+	assert_eq!(body["revision"], expected_revision + 1, "{body}");
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
 	loop {
 		aidash_server::semantic::worker::sweep(&p.a.store)
@@ -1790,24 +1817,35 @@ async fn write_home_entry(
 /// Make the receiver's scheduled semantic retry and the Home operation it
 /// waits on due now, leaving their counters as the production path saved them.
 async fn advance_semantic_retry(p: &Pair) {
-	sqlx::query(
-		&Query::update()
-			.table(Alias::new("task_executions"))
-			.value_expr(
-				Alias::new("pending"),
-				Expr::cust(
-					"JSONB_SET(pending, '{recovery,retry,at}', TO_JSONB(CLOCK_TIMESTAMP()))",
-				),
-			)
-			.and_where(SimpleExpr::CustomWithExpr(
-				"(id=? AND SET_CONFIG('aidash.input_ledger_worker','true',true)='true')".to_owned(),
-				vec![Expr::value(p.admission).into()],
-			))
-			.to_string(PostgresQueryBuilder),
+	let mut tx = p.b.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::native::query(
+		"SELECT set_config('aidash.input_ledger_worker', 'true', true)",
 	)
-	.execute(p.b.store.pool.fixture_driver())
+	.execute(tx.as_mut())
 	.await
 	.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			p.admission,
+		)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value_expr(
+					Alias::new("pending"),
+					Expr::cust(
+						"JSONB_SET(pending, '{recovery,retry,at}', TO_JSONB(CLOCK_TIMESTAMP()))",
+					),
+				)
+				.and_where(Expr::col("id").eq(Expr::value(p.admission)));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	sqlx::query(
 		&Query::update()
 			.table(Alias::new("semantic_remote_operations"))
@@ -1846,10 +1884,9 @@ async fn model_saw(p: &Pair, request: usize, text: &str) -> bool {
 /// source invalidates the Run instead (see
 /// `consumed_home_semantic_revision_blocks_next_remote_inference`).
 #[rstest::rstest]
-#[ignore = "fixture replaces an immutable semantic source identity; see #1277"]
 #[tokio::test]
 async fn remote_run_retrieves_again_after_the_home_corpus_changes(
-	#[with(true, false, false, false, (false, false, 32), true)]
+	#[with(true, false, false, false, true)]
 	#[future(awt)]
 	scoped_pair: Pair,
 ) {
@@ -2081,7 +2118,7 @@ async fn step_until_paused(p: &Pair) -> aidash_server::domain::Run {
 		"PAUSED",
 		"{:?} {:?}",
 		run.state,
-		run.error
+		run.causes
 	);
 	run
 }
@@ -2104,7 +2141,7 @@ async fn home_corpus_digests(p: &Pair) -> Vec<Option<String>> {
 #[rstest::rstest]
 #[tokio::test]
 async fn remote_run_reuses_one_retrieval_across_steps(
-	#[with(true, false, false, false, (false, false, 32), true)]
+	#[with(true, false, false, false, true)]
 	#[future(awt)]
 	scoped_pair: Pair,
 ) {
@@ -2134,7 +2171,7 @@ async fn remote_run_reuses_one_retrieval_across_steps(
 #[rstest::rstest]
 #[tokio::test]
 async fn remote_run_retrieves_again_when_the_home_corpus_changed(
-	#[with(true, false, false, false, (false, false, 32), true)]
+	#[with(true, false, false, false, true)]
 	#[future(awt)]
 	scoped_pair: Pair,
 ) {
@@ -2160,6 +2197,59 @@ async fn remote_run_retrieves_again_when_the_home_corpus_changed(
 	p.close().await;
 }
 
+/// Issue #2135: the Receiver and the Home build the same query from the Task and
+/// the inputs each of them holds. The newest accepted input comes first, and the
+/// Home answers instead of refusing the operation as Forbidden.
+#[rstest::rstest]
+#[tokio::test]
+async fn accepted_inputs_lead_the_query_that_both_nodes_agree_on(
+	#[with(true)]
+	#[future(awt)]
+	scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	p.model.extra_tool_rounds.store(2, Ordering::Release);
+	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	let path = format!("/api/tasks/{}/remote-grants/{}/messages", p.task, p.grant);
+	let mut query = format!("{}\n{}", task.title, task.description);
+
+	p.step().await;
+	for (index, correction) in [
+		"Compare the falcon with the fern.",
+		"訂正: only the falcon matters.",
+	]
+	.into_iter()
+	.enumerate()
+	{
+		// Act: a person corrects the Run before its next retrieval.
+		let (status, body) = request(
+			&p.aa,
+			&p.token,
+			"POST",
+			&path,
+			json!({"id":Uuid::new_v4(),"content":correction}),
+		)
+		.await;
+		assert_eq!(status, 200, "{body}");
+		step_to_model_request(&p, index + 1).await;
+
+		// Assert: the Home embedded the shared query and its result reached the model.
+		query = format!("{correction}\n{query}");
+		let calls = p.semantic.as_ref().unwrap().requests.lock().await;
+		assert_eq!(calls.last().unwrap()["input"], json!(query));
+		drop(calls);
+		let memory = request_semantic_memory(&p, index + 1).await;
+		assert!(
+			memory.to_string().contains("ochre falcon"),
+			"request {index}: {memory}"
+		);
+		assert_eq!(remote_retrievals(&p).await, index as i64 + 1);
+	}
+	let run = p.run().await;
+	assert_eq!(run.control.as_str(), "ACTIVE", "{run:?}");
+	p.close().await;
+}
+
 /// Issue #236: a remote Run keeps reusing its Home retrieval through an
 /// outage of the Home embedding provider while its Retrieval Key holds. A Run
 /// message changes the key's query inputs; a pending entry changes its Home
@@ -2172,7 +2262,7 @@ async fn remote_run_retrieves_again_when_the_home_corpus_changed(
 #[tokio::test]
 async fn remote_run_keeps_reusing_its_retrieval_through_a_home_embedding_outage(
 	#[case] pending_entry: bool,
-	#[with(true, false, false, false, (false, false, 32), true)]
+	#[with(true, false, false, false, true)]
 	#[future(awt)]
 	scoped_pair: Pair,
 ) {
@@ -2293,13 +2383,12 @@ async fn remote_run_keeps_reusing_its_retrieval_through_a_home_embedding_outage(
 /// before inference, through the existing pause and invalidation paths.
 #[rstest::rstest]
 #[case::grant_revoked("revoked", Some("authority"))]
-#[ignore = "fixture replaces an immutable semantic source identity; see #1277"]
 #[case::consumed_source_edited("edited", Some("invalidated"))]
 #[tokio::test]
 async fn remote_reuse_stops_after_revocation_or_a_consumed_source_edit(
 	#[case] fault: &str,
 	#[case] reason: Option<&str>,
-	#[with(true, false, false, false, (false, false, 32), true)]
+	#[with(true, false, false, false, true)]
 	#[future(awt)]
 	scoped_pair: Pair,
 ) {
@@ -2326,7 +2415,7 @@ async fn remote_reuse_stops_after_revocation_or_a_consumed_source_edit(
 			.map(|reason| serde_json::to_value(reason).unwrap()),
 		reason.map(|reason| json!(reason)),
 		"{:?}",
-		run.error
+		run.causes
 	);
 	assert_eq!(p.requests.lock().await.len(), 1);
 	assert_eq!(remote_retrievals(&p).await, 1);
@@ -2347,7 +2436,7 @@ async fn remote_reuse_stops_after_revocation_or_a_consumed_source_edit(
 async fn the_home_refuses_a_foreign_reused_operation(
 	#[case] column: &str,
 	#[case] value: &str,
-	#[with(true, false, false, false, (false, false, 32), true)]
+	#[with(true, false, false, false, true)]
 	#[future(awt)]
 	scoped_pair: Pair,
 ) {
@@ -2368,7 +2457,7 @@ async fn the_home_refuses_a_foreign_reused_operation(
 	.unwrap();
 	assert_eq!(tampered.rows_affected(), 1);
 	let run = step_until_paused(&p).await;
-	assert_eq!(run.recovery.semantic_reason, None, "{:?}", run.error);
+	assert_eq!(run.recovery.semantic_reason, None, "{:?}", run.causes);
 	assert_eq!(p.requests.lock().await.len(), 1);
 	assert_eq!(remote_retrievals(&p).await, 1);
 	p.close().await;
@@ -3106,6 +3195,57 @@ async fn scoped_remote_worker_finishes_at_home_and_retries_keep_one_execution(
 	#[future(awt)] scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
+	let home_thread =
+		p.a.store
+			.task(&TEST_FIXTURE, p.task)
+			.await
+			.unwrap()
+			.thread_id;
+	let receiver = p.b.store.pool.fixture_driver();
+	let local_threads: i64 = sqlx::query_scalar(
+		&Query::select()
+			.expr(Expr::cust("COUNT(*)"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(home_thread)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(receiver)
+	.await
+	.unwrap();
+	assert_eq!(
+		local_threads, 0,
+		"the receiver must not need a copy of the Home Thread"
+	);
+	// The Run Input and its publication agree on Tenant and Home Thread.
+	let task = p.task;
+	let peer_task = move |table: &str, columns: &[&str]| {
+		Query::select()
+			.columns(columns.iter().map(|column| Alias::new(*column)))
+			.from(Alias::new(table))
+			.and_where(Expr::col("resource_kind").eq(Expr::value("task")))
+			.and_where(Expr::col("resource_id").eq(Expr::value(task)))
+			.to_string(PostgresQueryBuilder)
+	};
+	let inputs: Vec<(String, Uuid, Uuid)> = sqlx::query_as(&peer_task(
+		"authorization_run_inputs",
+		&["tenant", "thread_id", "run_id"],
+	))
+	.fetch_all(receiver)
+	.await
+	.unwrap();
+	assert_eq!(inputs, vec![("acme".into(), home_thread, p.admission)]);
+	let publications: Vec<(String, Uuid, String, Uuid)> = sqlx::query_as(&peer_task(
+		"authorization_publications",
+		&["tenant", "thread_id", "audience_scope", "audience_id"],
+	))
+	.fetch_all(receiver)
+	.await
+	.unwrap();
+	assert_eq!(
+		publications,
+		vec![("acme".into(), home_thread, "run".into(), p.admission)]
+	);
+	let exchange = p.peers.exchange.get_or_init(Default::default);
 	let (status, replay) = request(&p.aa, &p.token, "POST", &p.activation(), json!({})).await;
 	assert_eq!(status, 200, "{replay}");
 	assert_eq!(replay["run_id"], p.admission.to_string());
@@ -3120,17 +3260,17 @@ async fn scoped_remote_worker_finishes_at_home_and_retries_keep_one_execution(
 			"ACTIVE",
 			"{} {:?}",
 			run.phase().as_str(),
-			run.error
+			run.causes
 		);
 		assert!(
-			run.error.is_none(),
+			run.causes.current_wait.is_none(),
 			"{} {:?}",
 			run.phase().as_str(),
-			run.error
+			run.causes
 		);
 	}
 	let run = p.run().await;
-	assert_eq!(run.phase().as_str(), "COMPLETED", "{:?}", run.error);
+	assert_eq!(run.phase().as_str(), "COMPLETED", "{:?}", run.causes);
 	assert_eq!(run.agent_version, "1.0.0");
 	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
 	assert_eq!(task.status.as_str(), "COMPLETED");
@@ -3203,6 +3343,42 @@ async fn scoped_remote_worker_finishes_at_home_and_retries_keep_one_execution(
 	let (status, replay) = request(&p.aa, &p.token, "POST", &p.activation(), json!({})).await;
 	assert_eq!(status, 200, "{replay}");
 	assert_eq!(replay["phase"], "COMPLETED");
+	// ADR 0203. Exercise actual delivery before checking for absent data.
+	// A provider request, an executing-Node witness and a peer completion
+	// must all exist. A disabled recorder cannot pass this test.
+	assert!(input.contains("aidash-cache-scope:"));
+	let sql = Query::select()
+		.column(Alias::new("body"))
+		.from(Alias::new("cache_diagnostics"))
+		.and_where(Expr::col("run_id").eq(Expr::value(p.admission)))
+		.to_string(PostgresQueryBuilder);
+	let local: Vec<Value> = sqlx::query_scalar(&sql)
+		.fetch_all(p.b.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert!(!local.is_empty());
+	let home: Vec<Value> = sqlx::query_scalar(&sql)
+		.fetch_all(p.a.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert!(home.is_empty());
+	{
+		let wire = exchange.lock().unwrap();
+		assert!(wire.contains("Scoped remote result"));
+		for marker in [
+			"aidash-cache-scope:",
+			"cache_diagnostic",
+			"tail_digest",
+			"eligible_upper_bound",
+		] {
+			assert!(!wire.contains(marker), "peer received {marker}");
+		}
+		for witness in &local {
+			let digest = &witness["snapshot"]["instructions"]["digest"];
+			assert_eq!(digest.as_array().unwrap().len(), 32);
+			assert!(!wire.contains(&digest.to_string()));
+		}
+	}
 	p.close().await;
 }
 
@@ -3224,10 +3400,26 @@ async fn new_cross_node_scoped_transaction_is_accepted_now_that_parts_are_sealed
 	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
 	assert_eq!(task.status.as_str(), "RUNNING");
 	let run = p.run().await;
-	{ let query_bind_1 = run.id; let query_bind_2 = common::tool_pending(json!({"response":{"text":"Atomic remote answer","tool_calls":[],"input_tokens":0,"output_tokens":0},"cursor":0})); sqlx::query(&Query::update().table(Alias::new("task_executions"))
-		.value(Alias::new("phase"),"TOOL_CALL").value_expr(Alias::new("pending"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_2.to_owned()).into()]))
-		.and_where(SimpleExpr::CustomWithExpr("(id=?)".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into()])).to_string(PostgresQueryBuilder))
-		.execute(p.b.store.pool.fixture_driver()).await }.unwrap();
+	let pending = common::tool_pending(
+		json!({"response":{"text":"Atomic remote answer","tool_calls":[],"input_tokens":0,"output_tokens":0},"cursor":0}),
+	);
+	let mut tx = p.b.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(Alias::new("phase"), "TOOL_CALL")
+				.value_expr(Alias::new("pending"), Expr::value(pending))
+				.and_where(Expr::col("id").eq(Expr::value(run.id)));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	let mut manifest:Manifest=serde_json::from_value(json!({"id":Uuid::new_v4(),"coordinator":node_of(&p.a),"isolation":"serializable","deadline":chrono::Utc::now()+chrono::Duration::minutes(5),
 		"participants":[{"node_id":node_of(&p.a),"mutations":[{"kind":"complete_task","task_id":task.id,"expected_revision":task.revision,"text":"Atomic remote answer"}]},
 		{"node_id":node_of(&p.b),"mutations":[{"kind":"finish_run","run_id":run.id,"task_id":task.id,"expected_revision":run.revision}]}]})).unwrap();
@@ -3266,17 +3458,21 @@ async fn remote_grant_reports_the_receivers_missing_catalog_approval(
 		id: "research".into(),
 		version: "1.0.0".into(),
 	};
-	authorization
-		.set_catalog(
-			"acme",
-			&aidash_domain::nodes::NodeName::derived("acme"),
-			&reference,
-			1,
-			false,
-			"deployment_administrator",
-		)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		authorization
+			.set_catalog(
+				outside,
+				"acme",
+				&aidash_domain::nodes::NodeName::derived("acme"),
+				&reference,
+				1,
+				false,
+				"deployment_administrator",
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 	let (status, body) = request(&p.aa, &p.token, "POST", &format!("/api/tasks/{}/remote-grants", p.task), json!({"id":Uuid::new_v4(),"node_id":node_of(&p.b),"agent":reference,"ttl_seconds":3600,"semantic":{"mode":"disabled"}})).await;
 	assert_eq!(status, 403, "{body}");
 	let reason = body.to_string();
@@ -3335,17 +3531,21 @@ async fn a_withdrawal_on_the_executing_node_stops_a_foreign_runs_actions(
 		id: "research".into(),
 		version: "1.0.0".into(),
 	};
-	authorization
-		.set_catalog(
-			"acme",
-			&aidash_domain::nodes::NodeName::derived("acme"),
-			&reference,
-			1,
-			false,
-			"deployment_administrator",
-		)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		authorization
+			.set_catalog(
+				outside,
+				"acme",
+				&aidash_domain::nodes::NodeName::derived("acme"),
+				&reference,
+				1,
+				false,
+				"deployment_administrator",
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 	// An operation acting for it is stopped; a person's resume does not control such a Run.
 	assert_eq!(blocked(false).await, Some(reference));
 	assert_eq!(blocked(true).await, None);
@@ -3386,24 +3586,136 @@ async fn a_foreign_run_acts_through_its_admission_and_a_withdrawal_stops_it(
 	may_act()
 		.await
 		.expect("a healthy foreign Run acts through its admission");
-	authorization
-		.set_catalog(
-			"acme",
-			&aidash_domain::nodes::NodeName::derived("acme"),
-			&EntityRef {
-				id: "research".into(),
-				version: "1.0.0".into(),
-			},
-			1,
-			false,
-			"deployment_administrator",
-		)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		authorization
+			.set_catalog(
+				outside,
+				"acme",
+				&aidash_domain::nodes::NodeName::derived("acme"),
+				&EntityRef {
+					id: "research".into(),
+					version: "1.0.0".into(),
+				},
+				1,
+				false,
+				"deployment_administrator",
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 	assert!(
 		matches!(may_act().await, Err(aidash_server::Error::Forbidden)),
 		"a withdrawal on the executing Node stops a foreign Run's actions"
 	);
+	p.close().await;
+}
+
+/// What the receiver changes while the Task Pod of another Home's Run is worked on.
+#[derive(Clone, Copy)]
+enum Withdrawal {
+	Nothing,
+	/// A policy denies `thread.read` to work that this Home's Node sends.
+	SourceDenied,
+	/// The same policy names a Node that sent nothing here.
+	OtherSourceDenied,
+	/// A policy denies `thread.read` to work that arrived over Federation.
+	TransportDenied,
+	/// The Peer Mapping is disabled; its credential stays valid.
+	MappingDisabled,
+}
+
+/// Task Pod work for another Home's Run is recorded by a transaction that decides for it as
+/// the Run's own lease does: by the Peer Mapping as it is then, and by a policy that knows
+/// which Node and subject the work came from (ADR 0255 Section 4).
+#[rstest::rstest]
+#[case::unchanged(Withdrawal::Nothing, true)]
+#[case::source_denied(Withdrawal::SourceDenied, false)]
+#[case::other_source_denied(Withdrawal::OtherSourceDenied, true)]
+#[case::transport_denied(Withdrawal::TransportDenied, false)]
+#[case::mapping_disabled(Withdrawal::MappingDisabled, false)]
+#[tokio::test]
+async fn pod_work_of_a_foreign_run_is_recorded_only_while_the_receiver_allows_its_source(
+	#[case] withdrawal: Withdrawal,
+	#[case] recorded: bool,
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	let run = p.run().await.metadata();
+	let result = aidash_server::authorization::services::execution::pod_work_may_commit(
+		&p.b.store,
+		&run,
+		async || match withdrawal {
+			Withdrawal::Nothing => {}
+			Withdrawal::SourceDenied
+			| Withdrawal::OtherSourceDenied
+			| Withdrawal::TransportDenied => {
+				let (attribute, value) = match withdrawal {
+					Withdrawal::SourceDenied => (
+						json!({"source":"resource","path":"/source_node"}),
+						node_of(&p.a),
+					),
+					Withdrawal::OtherSourceDenied => (
+						json!({"source":"resource","path":"/source_node"}),
+						node_of(&p.b),
+					),
+					_ => (
+						json!({"source":"environment","path":"/transport"}),
+						"federation".to_owned(),
+					),
+				};
+				let mut policy = p.receiver_policy.clone();
+				policy["policies"].as_array_mut().unwrap().push(json!({
+					"id":"deny-source-threads","effect":"deny","subjects":{"any":true},
+					"actions":["thread.read"],"resources":{"kinds":["thread"]},
+					"condition":{
+						"op":"eq",
+						"left":attribute,
+						"right":{"source":"literal","value":value}
+					}
+				}));
+				common::replace_policy(&p.b.store, "acme", policy).await;
+			}
+			Withdrawal::MappingDisabled => {
+				let credential: Uuid = sqlx::query_scalar(
+					"SELECT credential_id FROM authorization_remote_admissions WHERE id = $1",
+				)
+				.bind(p.admission)
+				.fetch_one(p.b.store.pool.fixture_driver())
+				.await
+				.unwrap();
+				let disabled = common::set_peer_mapping(
+					&p.b,
+					"acme",
+					"alice",
+					json!({
+						"node":aidash_domain::nodes::NodeName::derived("acme"),
+						"source_node":node_of(&p.a),"source_subject":"alice",
+						"credential_id":credential,"enabled":false,"expected_revision":1
+					}),
+				)
+				.await;
+				assert_eq!(disabled.0, 200, "{}", disabled.1);
+				let revoked: bool = sqlx::query_scalar(
+					"SELECT revoked_at IS NOT NULL FROM authorization_credentials WHERE id = $1",
+				)
+				.bind(credential)
+				.fetch_one(p.b.store.pool.fixture_driver())
+				.await
+				.unwrap();
+				assert!(!revoked, "only the mapping is withdrawn");
+			}
+		},
+	)
+	.await;
+	if recorded {
+		result.expect("the receiver still allows the work");
+	} else {
+		assert!(
+			matches!(&result, Err(error) if error.is_forbidden()),
+			"{result:?}"
+		);
+	}
 	p.close().await;
 }
 
@@ -3531,17 +3843,21 @@ async fn review_receiver_missing_dependency_catalog_is_classified_and_audited(
 		id: "model".into(),
 		version: "1.0.0".into(),
 	};
-	authorization
-		.set_catalog(
-			"acme",
-			&aidash_domain::nodes::NodeName::derived("acme"),
-			&model,
-			1,
-			false,
-			"deployment_administrator",
-		)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		authorization
+			.set_catalog(
+				outside,
+				"acme",
+				&aidash_domain::nodes::NodeName::derived("acme"),
+				&model,
+				1,
+				false,
+				"deployment_administrator",
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 	let (status, body) = request(&p.aa, &p.token, "POST", &format!("/api/tasks/{}/remote-grants", p.task), json!({"id":Uuid::new_v4(),"node_id":node_of(&p.b),"agent":{"id":"research","version":"1.0.0"},"ttl_seconds":3600,"semantic":{"mode":"disabled"}})).await;
 	assert_eq!(status, 403, "{body}");
 	assert!(body.to_string().contains("Catalog Approval"), "{body}");
@@ -3860,15 +4176,26 @@ async fn a_remote_grant_runs_task_delegate_call_hands_its_child_to_its_home(
 	let pending = common::tool_pending(
 		json!({"response":{"text":"","tool_calls":[{"id":"next-hop","name":"task_delegate","arguments":{"task_id":child.id,"node_id":node_of(&p.a),"agent":{"id":"research","version":"1.0.0"}}}],"input_tokens":0,"output_tokens":0},"cursor":0}),
 	);
-	sqlx::query("UPDATE task_executions SET phase = 'TOOL_CALL', pending = $1 WHERE id = $2")
-		.bind(pending)
-		.bind(run.id)
-		.execute(p.b.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	let mut tx = p.b.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(Alias::new("phase"), "TOOL_CALL")
+				.value(Alias::new("pending"), pending)
+				.and_where(Expr::col("id").eq(Expr::value(run.id)));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	p.step().await;
 	let run = p.run().await;
-	assert_eq!(run.control.as_str(), "ACTIVE", "{:?}", run.error);
+	assert_eq!(run.control.as_str(), "ACTIVE", "{:?}", run.causes);
 	let history = json!(run.context);
 	let result = &first_result(&history)["event"]["result"];
 	assert!(result.get("error").is_none(), "{history}");
@@ -4012,15 +4339,26 @@ async fn a_repeated_onward_delegation_answers_its_first_delegation_after_the_tar
 		.await
 		.unwrap();
 	// The third Node's executor claims the child, so it is no longer open.
-	let claimed = sqlx::query(
-		"UPDATE tasks SET owner = $1, status = 'CLAIMED', revision = revision + 1 WHERE id = $2",
+	let owner = aidash_domain::qualified_agent(&third, "research", "1.0.0");
+	let mut tx = p.a.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let claimed = aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(child.id)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(Alias::new("owner"), owner)
+				.value(Alias::new("status"), "CLAIMED")
+				.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
+				.and_where(Expr::col("id").eq(Expr::value(child.id)));
+		},
 	)
-	.bind(aidash_domain::qualified_agent(&third, "research", "1.0.0"))
-	.bind(child.id)
-	.execute(p.a.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	assert_eq!(claimed.rows_affected(), 1);
+	tx.commit().await.unwrap();
+	assert_eq!(claimed, 1);
 	let again = home
 		.delegate_with_key("replayed-hop", child.id, &third.to_string(), &agent)
 		.await
@@ -4316,55 +4654,69 @@ async fn a_changed_execution_boundary_stops_before_inference(
 		}
 		"task_revision" => {
 			{
-				let query_bind_1 = p.task;
-				sqlx::query(
-					&Query::update()
-						.table(Alias::new("tasks"))
-						.value_expr(Alias::new("revision"), Expr::cust("revision+1"))
-						.and_where(SimpleExpr::CustomWithExpr(
-							"(id=?)".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
-						.to_string(PostgresQueryBuilder),
+				let mut tx = p.a.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+				aidash_server::database::lock_order::execute_update_for_mode(
+					tx.as_mut(),
+					aidash_server::database::lock_order::LockResource::Tasks,
+					vec![aidash_server::database::lock_order::LockKey::Uuid(p.task)],
+					aidash_server::database::lock_order::LockMode::Update,
+					true,
+					|update| {
+						update
+							.value_expr(Alias::new("revision"), Expr::cust("revision+1"))
+							.and_where(Expr::col("id").eq(Expr::value(p.task)));
+					},
 				)
-				.execute(p.a.store.pool.fixture_driver())
 				.await
+				.unwrap();
+				tx.commit().await
 			}
 			.unwrap();
 		}
 		"disabled_agent" => {
-			aidash_server::authorization::Authorization {
-				pool: p.b.store.pool.clone(),
-			}
-			.set_catalog(
-				"acme",
-				&aidash_domain::nodes::NodeName::derived("acme"),
-				&aidash_server::registry::EntityRef {
-					id: "research".into(),
-					version: "1.0.0".into(),
+			aidash_server::database::run_owner(aidash_server::database::run_root(
+				async |outside| {
+					aidash_server::authorization::Authorization {
+						pool: p.b.store.pool.clone(),
+					}
+					.set_catalog(
+						outside,
+						"acme",
+						&aidash_domain::nodes::NodeName::derived("acme"),
+						&aidash_server::registry::EntityRef {
+							id: "research".into(),
+							version: "1.0.0".into(),
+						},
+						1,
+						false,
+						"deployment_administrator",
+					)
+					.await
 				},
-				1,
-				false,
-				"deployment_administrator",
-			)
+			))
 			.await
 			.unwrap();
 		}
 		"definition_substitution" => {
 			{
-				let query_bind_1 = p.admission;
-				sqlx::query(
-					&Query::update()
-						.table(Alias::new("task_executions"))
-						.value_expr(Alias::new("agent_version"), Expr::cust("'9.9.9'"))
-						.and_where(SimpleExpr::CustomWithExpr(
-							"(id=?)".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
-						.to_string(PostgresQueryBuilder),
+				let mut tx = p.b.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+				aidash_server::database::lock_order::execute_update_for_mode(
+					tx.as_mut(),
+					aidash_server::database::lock_order::LockResource::TaskExecutions,
+					vec![aidash_server::database::lock_order::LockKey::Uuid(
+						p.admission,
+					)],
+					aidash_server::database::lock_order::LockMode::Update,
+					true,
+					|update| {
+						update
+							.value_expr(Alias::new("agent_version"), Expr::cust("'9.9.9'"))
+							.and_where(Expr::col("id").eq(Expr::value(p.admission)));
+					},
 				)
-				.execute(p.b.store.pool.fixture_driver())
 				.await
+				.unwrap();
+				tx.commit().await
 			}
 			.unwrap();
 		}
@@ -4377,7 +4729,7 @@ async fn a_changed_execution_boundary_stops_before_inference(
 		"PAUSED",
 		"{fault}: {} {:?}",
 		run.phase().as_str(),
-		run.error
+		run.causes
 	);
 	assert!(p.requests.lock().await.is_empty());
 	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
@@ -4466,7 +4818,7 @@ async fn a_sleeping_remote_run_keeps_its_grant_past_its_lifetime_until_its_task_
 	// Its next boundary describes the grant afresh and goes on.
 	p.step().await;
 	let run = p.run().await;
-	assert_eq!(run.control.as_str(), "ACTIVE", "{:?}", run.error);
+	assert_eq!(run.control.as_str(), "ACTIVE", "{:?}", run.causes);
 	assert!(!p.requests.lock().await.is_empty());
 	// Once the Task has ended, the grant has too. The receiver took the message
 	// above; its fence would otherwise hold the Task open until the Run answers.
@@ -4475,11 +4827,22 @@ async fn a_sleeping_remote_run_keeps_its_grant_past_its_lifetime_until_its_task_
 		.execute(p.a.store.pool.fixture_driver())
 		.await
 		.unwrap();
-	sqlx::query("UPDATE tasks SET status = 'COMPLETED' WHERE id = $1")
-		.bind(p.task)
-		.execute(p.a.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	let mut tx = p.a.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(p.task)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(Alias::new("status"), "COMPLETED")
+				.and_where(Expr::col("id").eq(Expr::value(p.task)));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	let ended = request(
 		&p.aa,
 		&p.token,
@@ -4489,6 +4852,135 @@ async fn a_sleeping_remote_run_keeps_its_grant_past_its_lifetime_until_its_task_
 	)
 	.await;
 	assert_ne!(ended.0, 200, "{}", ended.1);
+	p.close().await;
+}
+
+/// Rewrites the built-in Memory both Nodes pinned for the grant, as if another release had
+/// admitted it: the Home's grant, and the receiver's admission and Run. The Home keys its
+/// receiver evidence by the saved grant, so nothing it cached answers for these bytes and its
+/// next describe inspects the receiver again, as it does once that evidence has expired.
+async fn repin_builtin_memory(p: &Pair, change: impl Fn(&mut Value)) {
+	use aidash_domain::registry::{
+		bindings::memory_defaults::{MEMORY_ID, VERSION, definition},
+		rules::digest,
+	};
+	let mut memory = json!(definition(MEMORY_ID, VERSION).unwrap().unwrap());
+	change(&mut memory["config"]);
+	let pinned = json!(digest(&memory));
+	let repin = |saved: &mut Value, reference: &str, content: &str| {
+		let mut found = 0;
+		for entry in saved.as_array_mut().unwrap() {
+			if entry[reference]["id"] == MEMORY_ID {
+				entry[content] = memory.clone();
+				entry["digest"] = pinned.clone();
+				found += 1;
+			}
+		}
+		assert_eq!(found, 1, "a remote Run pins the built-in Memory");
+	};
+	let snapshot = |saved: &mut Value| {
+		repin(&mut saved["definitions"], "identity", "definition");
+		repin(&mut saved["bindings"], "identity", "definition");
+	};
+	let inspection = |saved: &mut Value| {
+		snapshot(&mut saved["binding_snapshot"]);
+		repin(&mut saved["definitions"], "entry", "metadata");
+	};
+
+	let home = p.a.store.pool.fixture_driver();
+	let mut saved: Value =
+		sqlx::query_scalar("SELECT inspection FROM authorization_remote_grants WHERE id = $1")
+			.bind(p.grant)
+			.fetch_one(home)
+			.await
+			.unwrap();
+	inspection(&mut saved);
+	sqlx::query("UPDATE authorization_remote_grants SET inspection = $2 WHERE id = $1")
+		.bind(p.grant)
+		.bind(saved)
+		.execute(home)
+		.await
+		.unwrap();
+
+	let receiver = p.b.store.pool.fixture_driver();
+	let mut saved: Value = sqlx::query_scalar(
+		"SELECT description FROM authorization_remote_admissions WHERE grant_id = $1",
+	)
+	.bind(p.grant)
+	.fetch_one(receiver)
+	.await
+	.unwrap();
+	inspection(&mut saved["inspection"]);
+	sqlx::query("UPDATE authorization_remote_admissions SET description = $2 WHERE grant_id = $1")
+		.bind(p.grant)
+		.bind(saved)
+		.execute(receiver)
+		.await
+		.unwrap();
+	let mut saved: Value = sqlx::query_scalar("SELECT context FROM task_executions WHERE id = $1")
+		.bind(p.admission)
+		.fetch_one(receiver)
+		.await
+		.unwrap();
+	snapshot(&mut saved["binding_snapshot"]);
+	{
+		let mut tx = p.b.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(
+				p.admission,
+			)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(reinhardt::query::Alias::new("context"), saved)
+					.and_where(
+						reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
+							.eq(reinhardt::query::Expr::value(p.admission)),
+					);
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+}
+
+/// A Remote Run admitted before the built-in Memory changed under its version goes on after
+/// the Home has to inspect the receiver again: from the Home's describe to the worker's lease,
+/// both Nodes compare its own canonical bytes. Altered bytes are refused (#2135, ADR 0202).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_remote_run_of_an_earlier_release_continues_after_the_home_inspects_again(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	repin_builtin_memory(&p, |config| {
+		config["context_source"]["query"] = json!("task-inputs@1");
+	})
+	.await;
+	let (status, body) = describe_from_receiver(&p).await;
+	assert_eq!(status, 200, "{body}");
+	p.step().await;
+	let run = p.run().await;
+	assert_eq!(run.phase().as_str(), "THINKING", "{:?}", run.causes);
+	p.step().await;
+	let run = p.run().await;
+	assert_eq!(run.control.as_str(), "ACTIVE", "{:?}", run.causes);
+	let answered = p.requests.lock().await.len();
+	assert_ne!(answered, 0, "the retained Run reaches inference");
+
+	repin_builtin_memory(&p, |config| {
+		config["context_source"]["query"] = json!("task-inputs@1");
+		config["policy"]["bounds"]["max_units"] = json!(63);
+	})
+	.await;
+	let (status, body) = describe_from_receiver(&p).await;
+	assert_eq!(status, 403, "{body}");
+	step_until_paused(&p).await;
+	assert_eq!(p.requests.lock().await.len(), answered);
 	p.close().await;
 }
 
@@ -4534,16 +5026,39 @@ impl Pair {
 			..Default::default()
 		};
 		let phase = serde_json::to_value(state.phase()).unwrap();
-		sqlx::query(
-			"UPDATE task_executions SET pending = $1, phase = $2, control = 'PAUSED', control_source = 'system', lease_owner = NULL, \
-			 lease_until = NULL, error = 'task_delegate: the other Node refused' WHERE id = $3",
+		let encoded = encode(&state, &recovery).unwrap();
+		let phase_value = phase.as_str().unwrap().to_owned();
+		let mut tx = self.b.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		sqlx::query("DELETE FROM run_leases WHERE run_id = $1")
+			.bind(self.admission)
+			.execute(self.b.store.pool.fixture_driver())
+			.await
+			.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(
+				self.admission,
+			)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value(Alias::new("pending"), encoded)
+					.value(Alias::new("phase"), phase_value)
+					.value(Alias::new("control"), "PAUSED")
+					.value(Alias::new("control_source"), "system")
+					.value_expr(Alias::new("lease_owner"), Expr::value(Option::<Uuid>::None))
+					.value_expr(
+						Alias::new("causes"),
+						Expr::cust("jsonb_set(causes, '{current_wait}', jsonb_build_object('kind', 'person', 'detail', 'task_delegate: the other Node refused'), true)"),
+					)
+					.and_where(Expr::col("id").eq(Expr::value(self.admission)));
+			},
 		)
-		.bind(encode(&state, &recovery).unwrap())
-		.bind(phase.as_str().unwrap())
-		.bind(self.admission)
-		.execute(self.b.store.pool.fixture_driver())
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
 		key
 	}
 }
@@ -4647,24 +5162,30 @@ async fn home_tool_asks_find_a_waiting_run_beyond_the_first_25_live_grants(
 			.and_where(Expr::col("task_id").eq(Expr::value(task_id)))
 			.and_where(Expr::col("activated_at").is_not_null())
 			.to_owned();
-		let claim = sqlx::query(
-			&Query::update()
-				.table(Alias::new("tasks"))
-				.value(
-					Alias::new("owner"),
-					task.owner
-						.as_deref()
-						.expect("the receiver owns the original Task"),
-				)
-				.value(Alias::new("status"), "CLAIMED")
-				.and_where(Expr::col("id").eq(Expr::value(task_id)))
-				.and_where(Expr::exists(binding))
-				.to_string(PostgresQueryBuilder),
+		let owner = task
+			.owner
+			.as_deref()
+			.expect("the receiver owns the original Task")
+			.to_owned();
+		let mut tx = p.a.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		let claim = aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::Tasks,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(task_id)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value(Alias::new("owner"), owner)
+					.value(Alias::new("status"), "CLAIMED")
+					.and_where(Expr::col("id").eq(Expr::value(task_id)))
+					.and_where(Expr::exists(binding));
+			},
 		)
-		.execute(db)
 		.await
 		.unwrap();
-		assert_eq!(claim.rows_affected(), 1, "{activated}");
+		tx.commit().await.unwrap();
+		assert_eq!(claim, 1, "{activated}");
 	}
 	sqlx::query(
 		&Query::update()
@@ -4856,6 +5377,20 @@ async fn home_control_keeps_the_receivers_safety_stop(#[future(awt)] scoped_pair
 		stopped.control_source,
 		aidash_domain::ControlSource::DeploymentAdministrator
 	);
+	// The receiving Tenant's own Pause is weaker. If it replaced the control
+	// source, the Home's Resume below would start the Run again.
+	let weaker =
+		p.b.store
+			.control(
+				&aidash_application::tenancy::TenancyScope::tenant("acme").unwrap(),
+				p.admission,
+				aidash_domain::RunControlAction::Pause,
+			)
+			.await;
+	assert!(
+		matches!(weaker, Err(aidash_server::Error::Conflict(_))),
+		"{weaker:?}"
+	);
 	let receiver = common::default_node(&p.b.store, "acme").await;
 	let prefix = format!(
 		"/federation/v0.1/scoped/execution/admissions/{}",
@@ -4911,11 +5446,22 @@ async fn the_renewal_extends_only_a_grant_whose_activation_was_recorded(
 	.await
 	.unwrap();
 	assert_eq!(unrecorded.rows_affected(), 1);
-	sqlx::query("UPDATE tasks SET status = 'CLAIMED' WHERE id = $1")
-		.bind(p.task)
-		.execute(home)
-		.await
-		.unwrap();
+	let mut tx = p.a.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(p.task)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(Alias::new("status"), "CLAIMED")
+				.and_where(Expr::col("id").eq(Expr::value(p.task)));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	let expiry = async || -> chrono::DateTime<chrono::Utc> {
 		sqlx::query_scalar("SELECT expires_at FROM authorization_remote_grants WHERE id = $1")
 			.bind(p.grant)
@@ -5074,24 +5620,37 @@ async fn a_receivers_deny_on_the_source_thread_refuses_a_remote_runs_tool(
 	let pending = common::tool_pending(
 		json!({"response":{"text":"","tool_calls":[{"id":"observe","name":"thread_observe","arguments":{}}],"input_tokens":0,"output_tokens":0},"cursor":0}),
 	);
-	sqlx::query("UPDATE task_executions SET phase = 'TOOL_CALL', pending = $1 WHERE id = $2")
-		.bind(pending)
-		.bind(p.admission)
-		.execute(p.b.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	let mut tx = p.b.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			p.admission,
+		)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(Alias::new("phase"), "TOOL_CALL")
+				.value(Alias::new("pending"), pending)
+				.and_where(Expr::col("id").eq(Expr::value(p.admission)));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	p.step().await;
 	let run = p.run().await;
 	let history = json!(run.context);
 	if that_thread {
-		assert_eq!(run.control.as_str(), "PAUSED", "{:?} {history}", run.error);
+		assert_eq!(run.control.as_str(), "PAUSED", "{:?} {history}", run.causes);
 		assert_eq!(
-			run.error.as_deref(),
+			run.causes.wait_detail(),
 			Some("thread_observe: tool.invoke was denied")
 		);
 		assert_eq!(run.phase().as_str(), "TOOL_CALL");
 	} else {
-		assert_eq!(run.control.as_str(), "ACTIVE", "{:?}", run.error);
+		assert_eq!(run.control.as_str(), "ACTIVE", "{:?}", run.causes);
 		let result = &first_result(&history)["event"]["result"];
 		assert!(result.get("error").is_none(), "{history}");
 	}
@@ -5157,7 +5716,15 @@ async fn remote_inputs_are_durable_and_idempotent_and_controls_remain_scoped(
 	)
 	.await;
 	assert_eq!(states.0, 200, "{}", states.1);
-	assert_eq!(states.1[0]["execution"]["control"], "PAUSED");
+	let execution = &states.1[0]["execution"];
+	assert_eq!(execution["control"], "PAUSED");
+	assert_eq!(
+		execution["wait_resolver"],
+		json!({"kind":"intervention","intervention":"manual_pause"})
+	);
+	assert_eq!(execution["intervention"]["kind"], "manual_pause");
+	assert_eq!(execution["intervention"]["protection"], "human");
+	assert!(execution["intervention"].get("detail").is_none());
 	assert_eq!(
 		request(
 			&p.aa,
@@ -5181,9 +5748,9 @@ async fn remote_inputs_are_durable_and_idempotent_and_controls_remain_scoped(
 			"ACTIVE",
 			"{} {:?}",
 			run.phase().as_str(),
-			run.error
+			run.causes
 		);
-		assert!(run.error.is_none(), "{:?}", run.error);
+		assert!(run.causes.current_wait.is_none(), "{:?}", run.causes);
 	}
 	assert_eq!(p.run().await.phase().as_str(), "COMPLETED");
 	assert!(
@@ -5236,16 +5803,38 @@ impl Pair {
 			..Default::default()
 		};
 		let phase = serde_json::to_value(state.phase()).unwrap();
-		sqlx::query(
-			"UPDATE task_executions SET pending = $1, phase = $2, control = 'PAUSED', lease_owner = NULL, \
-			 lease_until = NULL, error = 'task_delegate: the other Node refused' WHERE id = $3",
+		let encoded = encode(&state, &recovery).unwrap();
+		let phase_value = phase.as_str().unwrap().to_owned();
+		let mut tx = self.b.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		sqlx::query("DELETE FROM run_leases WHERE run_id = $1")
+			.bind(self.admission)
+			.execute(self.b.store.pool.fixture_driver())
+			.await
+			.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(
+				self.admission,
+			)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value(Alias::new("pending"), encoded)
+					.value(Alias::new("phase"), phase_value)
+					.value(Alias::new("control"), "PAUSED")
+					.value_expr(Alias::new("lease_owner"), Expr::value(Option::<Uuid>::None))
+					.value_expr(
+						Alias::new("causes"),
+						Expr::cust("jsonb_set(causes, '{current_wait}', jsonb_build_object('kind', 'person', 'detail', 'task_delegate: the other Node refused'), true)"),
+					)
+					.and_where(Expr::col("id").eq(Expr::value(self.admission)));
+			},
 		)
-		.bind(encode(&state, &recovery).unwrap())
-		.bind(phase.as_str().unwrap())
-		.bind(self.admission)
-		.execute(self.b.store.pool.fixture_driver())
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
 	}
 
 	async fn events_of(store: &Federation, run: Uuid, kind: &str) -> Vec<Value> {
@@ -5735,7 +6324,7 @@ async fn peer_outage_and_both_node_restarts_reconcile_one_scoped_execution(
 	}
 	p.step().await;
 	assert!(p.run().await.recovery.retry.is_some());
-	assert!(p.run().await.error.is_some());
+	assert!(p.run().await.causes.current_wait.is_some());
 	assert!(p.requests.lock().await.is_empty());
 	assert!(
 		p.a.store
@@ -5975,7 +6564,7 @@ async fn lost_home_effect_reply_reconciles_without_duplicate_effects(
 		p.run().await.phase().as_str(),
 		"COMPLETED",
 		"{:?}",
-		p.run().await.error
+		p.run().await.causes
 	);
 	let snapshot =
 		p.a.store
@@ -6021,7 +6610,7 @@ async fn prepare_generated_pair(
 	ba: &common::TestApplication,
 	token: &str,
 	task: Uuid,
-	(approval, semantic, native): (bool, bool, bool),
+	(approval, semantic): (bool, bool),
 ) -> (Uuid, Value, Value) {
 	let thread = a.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
 	let (_, mut parent_template) = request(
@@ -6036,11 +6625,7 @@ async fn prepare_generated_pair(
 		ba,
 		&common::tenant_token(&b.store, "acme").await,
 		"GET",
-		if native {
-			"/api/registry/research-native/1.0.0"
-		} else {
-			"/api/registry/research/1.0.0"
-		},
+		"/api/registry/research/1.0.0",
 		Value::Null,
 	)
 	.await;
@@ -6080,7 +6665,7 @@ async fn prepare_generated_pair(
 	if semantic {
 		parent_spec["embedding"] = json!({"provider":{"id":"home-embedding","version":"1.0.0"},"calls_per_agent":10,"call_budget":40});
 	}
-	parent_spec["remote"] = json!({"inference":[model_descriptor],"memory":if native {vec![embedding_descriptor.clone().unwrap()]} else {vec![]}});
+	parent_spec["remote"] = json!({"inference":[model_descriptor],"memory":[]});
 	let (status, body) = request(
 		aa,
 		&common::tenant_token(&a.store, "acme").await,
@@ -6126,11 +6711,24 @@ async fn prepare_generated_pair(
 	// A conducted Thread refuses a second Root Task, so the origin sits under the
 	// Task it seeds. Only its Run and authority chain matter here; settle it so
 	// the Task under test does not wait on it as an unfinished child.
-	sqlx::query("UPDATE tasks SET status = 'COMPLETED' WHERE id = $1")
-		.bind(parent_id)
-		.execute(a.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	let mut tx = a.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			parent_id,
+		)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(Alias::new("status"), "COMPLETED")
+				.and_where(Expr::col("id").eq(Expr::value(parent_id)));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	// Seed the trusted origin to isolate the two-owner allowance assertions.
 	// The cluster driver creates this child through the actual task_create tool.
 	let chain = vec![
@@ -6197,7 +6795,7 @@ async fn prepare_generated_pair(
 	child_spec["approval_required"] = json!(approval);
 	child_spec["template"] = child_template;
 	if let Some(embedding_descriptor) = embedding_descriptor {
-		child_spec["remote"] = json!({"embedding":{"provider":embedding_descriptor,"calls_per_agent":10,"call_budget":40},"memory":if native {vec![embedding_descriptor.clone()]} else {vec![]}});
+		child_spec["remote"] = json!({"embedding":{"provider":embedding_descriptor,"calls_per_agent":10,"call_budget":40},"memory":[]});
 	}
 	let (status, body) = request(
 		ba,
@@ -6679,6 +7277,55 @@ async fn cancelled_foreign_intent_retries_delivery_after_an_uncertain_ack(
 	p.close().await;
 }
 
+/// #1823: the Home's query embedding runs with the description lease
+/// committed. A grant revoked during it is seen when the Home comes back, and
+/// the retrieval is refused before any answer leaves the Home.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_grant_revoked_during_the_home_embedding_refuses_the_retrieval(
+	#[future(awt)]
+	#[with(true, true)]
+	scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	*p.semantic.as_ref().unwrap().reservations.lock().await = Some(ReservationCheck {
+		pools: vec![],
+		dispatcher: p.a.store.pool.fixture_driver().clone(),
+		grant: p.grant,
+		admission: p.admission,
+		purpose: "embedding",
+		revoke: true,
+	});
+	let run = step_until_paused(&p).await;
+	assert_eq!(
+		run.recovery
+			.semantic_reason
+			.map(|reason| serde_json::to_value(reason).unwrap()),
+		Some(json!("authority")),
+		"{:?}",
+		run.causes
+	);
+	assert!(p.requests.lock().await.is_empty());
+	assert_eq!(remote_retrievals(&p).await, 0);
+	let dispatches: Vec<(String, Option<Value>)> = sqlx::query_as(
+		&Query::select()
+			.columns(["state", "finalization"].map(Alias::new))
+			.from(Alias::new("generation_remote_dispatches"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(p.a.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(
+		dispatches,
+		vec![(
+			"SETTLED".into(),
+			Some(json!({"state":"settled","reported":1}))
+		)]
+	);
+	p.close().await;
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn generated_foreign_executor_and_home_ancestor_share_durable_provider_allowances(
@@ -6696,6 +7343,7 @@ async fn generated_foreign_executor_and_home_ancestor_share_durable_provider_all
 		grant: pair.grant,
 		admission: pair.admission,
 		purpose: "embedding",
+		revoke: false,
 	};
 	*pair.semantic.as_ref().unwrap().reservations.lock().await = Some(expectation.clone());
 	*pair.model.reservations.lock().await = Some(ReservationCheck {
@@ -7192,31 +7840,25 @@ async fn generated_foreign_terminal_runs_retain_reads_with_current_dependency_au
 				),
 				_ => panic!("unexpected fixture phase"),
 			});
-			sqlx::query(
-				&Query::update()
-					.table(Alias::new("task_executions"))
-					.value_expr(
-						Alias::new("phase"),
-						SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_2.to_owned()).into()],
-						),
-					)
-					.value_expr(
-						Alias::new("pending"),
-						SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_3.to_owned()).into()],
-						),
-					)
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(id=?)".to_owned(),
-						vec![Expr::value(query_bind_1.to_owned()).into()],
-					))
-					.to_string(PostgresQueryBuilder),
+			let mut tx = p.b.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+			aidash_server::database::lock_order::execute_update_for_mode(
+				tx.as_mut(),
+				aidash_server::database::lock_order::LockResource::TaskExecutions,
+				vec![aidash_server::database::lock_order::LockKey::Uuid(
+					query_bind_1,
+				)],
+				aidash_server::database::lock_order::LockMode::Update,
+				true,
+				|update| {
+					update
+						.value(Alias::new("phase"), query_bind_2)
+						.value(Alias::new("pending"), query_bind_3)
+						.and_where(Expr::col("id").eq(Expr::value(query_bind_1)));
+				},
 			)
-			.execute(p.b.store.pool.fixture_driver())
 			.await
+			.unwrap();
+			tx.commit().await
 		}
 		.unwrap();
 	}
@@ -7528,6 +8170,74 @@ async fn a_cross_node_producer_cycle_terminates_and_still_requires_receiver_auth
 	p.close().await;
 }
 
+/// #2016: a reservation asks for a budget while it holds its attempt, so a
+/// budget that another attempt is charging refuses it. That refusal must delay the
+/// reservation, not abort the attempt.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_busy_budget_delays_a_reservation_without_aborting_its_attempt(
+	#[future(awt)]
+	#[with(true, true)]
+	scoped_pair: Pair,
+) {
+	use aidash_server::database::lock_order::{self, LockKey, LockMode, LockResource};
+	let p = scoped_pair;
+	let request: Uuid = sqlx::query_scalar(
+		&Query::select()
+			.column(Alias::new("request_id"))
+			.from(Alias::new("generation_budgets"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(p.b.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let mut other = p.b.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	lock_order::query_one(
+		other.as_mut(),
+		LockResource::GenerationBudgets,
+		vec![LockKey::Uuid(request)],
+		LockMode::Update,
+		None,
+		Query::select()
+			.column(Alias::new("request_id"))
+			.from(Alias::new("generation_budgets"))
+			.and_where(Expr::col("request_id").eq(Expr::value(request)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
+	let dispatches = async || -> Vec<String> {
+		sqlx::query_scalar(
+			&Query::select()
+				.column(Alias::new("state"))
+				.from(Alias::new("generation_remote_dispatches"))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(p.b.store.pool.fixture_driver())
+		.await
+		.unwrap()
+	};
+	let release = async {
+		// The attempt is recorded before its budget is asked for.
+		while dispatches().await.is_empty() {
+			tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+		}
+		tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+		other.rollback().await.unwrap();
+	};
+	tokio::time::timeout(std::time::Duration::from_secs(180), async {
+		tokio::join!(step_to_model_request(&p, 1), release)
+	})
+	.await
+	.expect("the reservation goes on once the budget is free");
+	let states = dispatches().await;
+	assert!(
+		!states.is_empty() && states.iter().all(|state| state != "ABORTED"),
+		"{states:?}"
+	);
+	p.close().await;
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn generated_home_allowance_failure_releases_only_predispatch_receiver_reservations(
@@ -7834,18 +8544,15 @@ async fn remote_reconciliation_releases_atomic_visibility_before_peer_io(
 	tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
 		.await
 		.unwrap();
-	let mut tx = local
-		.store
-		.control_pool
-		.fixture_driver()
-		.begin()
-		.await
-		.unwrap();
+	let mut tx = local.store.control_pool.begin(&TEST_FIXTURE).await.unwrap();
 	// A participant could take the gate's exclusive lock now (ADR 0153).
-	let exclusive: Result<bool, _> =
-		sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(71153001)")
-			.fetch_one(&mut *tx)
-			.await;
+	let exclusive: Result<bool, _> = aidash_server::database::lock_order::try_advisory_xact(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::AdvisoryVisibility,
+		aidash_server::database::lock_order::LockKey::Int(71_153_001),
+		vec![Expr::value(71_153_001_i64).into()],
+	)
+	.await;
 	tx.rollback().await.unwrap();
 	release.notify_one();
 	let result = tokio::time::timeout(std::time::Duration::from_secs(5), reconcile)
@@ -8274,6 +8981,12 @@ async fn run_progress(p: &Pair) -> String {
 		.await
 	}
 	.unwrap();
+	let lease_until: Option<chrono::DateTime<chrono::Utc>> =
+		sqlx::query_scalar("SELECT until FROM run_leases WHERE run_id = $1")
+			.bind(p.admission)
+			.fetch_optional(p.b.store.pool.fixture_driver())
+			.await
+			.unwrap();
 	let now = chrono::Utc::now();
 	format!(
 		"run phase={} control={} step={} revision={} updated {:.1}s ago, lease_owner={:?} lease_remaining={:?}s, lease_recoveries={}, error={:?}, retry={:?}; activation claims={} last_pid={:?} last_claim {:?}s ago; peer responses={} last {:.1?} ago; provider requests={}",
@@ -8283,9 +8996,9 @@ async fn run_progress(p: &Pair) -> String {
 		run.revision,
 		(now - run.updated_at).as_seconds_f64(),
 		run.lease_owner,
-		run.lease_until.map(|until| (until - now).as_seconds_f64()),
+		lease_until.map(|until| (until - now).as_seconds_f64()),
 		run.recovery.lease_recoveries,
-		run.error,
+		run.causes,
 		run.recovery.retry,
 		claims.0,
 		claims.1,
@@ -8370,13 +9083,13 @@ async fn process_sigkill_preserves_remote_receipt_and_uncertain_origin_charges(
 		let query_bind_1 = p.admission;
 		sqlx::query(
 			&Query::update()
-				.table(Alias::new("task_executions"))
+				.table(Alias::new("run_leases"))
 				.value_expr(
-					Alias::new("lease_until"),
+					Alias::new("until"),
 					Expr::cust("CLOCK_TIMESTAMP()-INTERVAL '1 second'"),
 				)
 				.and_where(SimpleExpr::CustomWithExpr(
-					"(id=?)".to_owned(),
+					"(run_id=?)".to_owned(),
 					vec![Expr::value(query_bind_1.to_owned()).into()],
 				))
 				.to_string(PostgresQueryBuilder),
@@ -8688,7 +9401,7 @@ fn model_router(model_script: ModelScript) -> Arc<Router> {
 }
 #[rstest::fixture]
 fn scoped_runtime(
-	#[default(false)] native: bool,
+	#[default(false)] memory: bool,
 	#[default("aidash://execution-test")] node: &str,
 	#[from(upstream_fixtures::fixed_listener)] listener: upstream_fixtures::ListenerFuture,
 	#[from(recovery_directory)] directory: Arc<tempfile::TempDir>,
@@ -8701,7 +9414,7 @@ fn scoped_runtime(
 		f.config.deployment = node.clone();
 		f.store.deployment = node.clone();
 		f.config.endpoint = format!("http://{}", listener.await.local_addr().unwrap());
-		if native {
+		if memory {
 			f.store = aidash_server::semantic::services::memory_recovery::initialize(
 				&f.store,
 				directory.path().to_owned(),
@@ -8722,7 +9435,6 @@ fn scoped_runtime(
 struct EmbeddingProvider {
 	requests: Arc<Mutex<Vec<Value>>>,
 	failing: Arc<AtomicBool>,
-	failure_at: Arc<AtomicUsize>,
 	reservations: Arc<Mutex<Option<ReservationCheck>>>,
 	response: Arc<Mutex<Option<Value>>>,
 	server: Arc<reinhardt::test::fixtures::server::TestServerGuard>,
@@ -8731,17 +9443,16 @@ struct EmbeddingProvider {
 fn embedding_router(
 	#[from(values_state)] requests: Arc<Mutex<Vec<Value>>>,
 	#[from(bool_state)] failing: Arc<AtomicBool>,
-	#[from(count_state)] failure_at: Arc<AtomicUsize>,
 	#[from(reservation_state)] reservations: Arc<Mutex<Option<ReservationCheck>>>,
 	#[from(response_state)] response: Arc<Mutex<Option<Value>>>,
 ) -> Arc<Router> {
 	let embedding_app = reinhardt::test::stub::StubRouter::new()
-.route("/v1/embeddings", http::Method::POST, reply(move |request:reinhardt::Request| {let requests=requests.clone();let failing=failing.clone();let failure_at=failure_at.clone();let reservations=reservations.clone();let response=response.clone();let headers=request.headers.clone();let body=request.json::<Value>().unwrap();async move {
+.route("/v1/embeddings", http::Method::POST, reply(move |request:reinhardt::Request| {let requests=requests.clone();let failing=failing.clone();let reservations=reservations.clone();let response=response.clone();let headers=request.headers.clone();let body=request.json::<Value>().unwrap();async move {
 		assert!(!headers.contains_key(http::header::AUTHORIZATION), "an unsigned provider must not receive the subject or peer bearer");
         let check=reservations.lock().await.clone();
         if let Some(check)=check {check.before_http().await;}
-		let call = { let mut calls = requests.lock().await; calls.push(body.clone()); calls.len() };
-        if failing.load(Ordering::Acquire) || failure_at.load(Ordering::Acquire) == call {
+		requests.lock().await.push(body.clone());
+        if failing.load(Ordering::Acquire) {
             return reinhardt::Response::new(http::StatusCode::SERVICE_UNAVAILABLE).with_json(&json!({"error":"fixture outage"})).unwrap();
         }
 		if let Some(value) = response.lock().await.clone() { return reinhardt::Response::ok().with_json(&value).unwrap(); }
@@ -8753,11 +9464,10 @@ fn embedding_router(
 fn embedding_provider(
 	#[from(values_state)] requests: Arc<Mutex<Vec<Value>>>,
 	#[from(bool_state)] failing: Arc<AtomicBool>,
-	#[from(count_state)] failure_at: Arc<AtomicUsize>,
 	#[from(reservation_state)] reservations: Arc<Mutex<Option<ReservationCheck>>>,
 	#[from(response_state)] response: Arc<Mutex<Option<Value>>>,
 	#[from(embedding_router)]
-	#[with(requests.clone(),failing.clone(),failure_at.clone(),reservations.clone(),response.clone())]
+	#[with(requests.clone(),failing.clone(),reservations.clone(),response.clone())]
 	_router: Arc<Router>,
 	#[from(upstream_fixtures::async_upstream)]
 	#[with(futures_util::future::ready(_router.clone()).boxed().shared())]
@@ -8767,7 +9477,6 @@ fn embedding_provider(
 		EmbeddingProvider {
 			requests,
 			failing,
-			failure_at,
 			reservations,
 			response,
 			server: server.await,
@@ -8812,12 +9521,12 @@ struct ScopedApplication {
 type ScopedApplicationFuture = futures_util::future::Shared<BoxFuture<'static, ScopedApplication>>;
 #[rstest::fixture]
 fn scoped_application(
-	#[default(false)] _native: bool,
+	#[default(false)] _memory: bool,
 	#[default("aidash://execution-test")] _node: &str,
 	#[from(recovery_directory)] directory: Arc<tempfile::TempDir>,
 	#[from(upstream_fixtures::fixed_listener)] listener: upstream_fixtures::ListenerFuture,
 	#[from(scoped_runtime)]
-	#[with(_native,_node,listener.clone(),directory.clone())]
+	#[with(_memory,_node,listener.clone(),directory.clone())]
 	runtime: common::RuntimeFuture,
 	#[from(common::native_application)]
 	// A Thread read can perform several live peer checks under coverage.
@@ -8939,11 +9648,11 @@ mod scoped_peer_composition {
 	use super::*;
 	#[rstest::fixture]
 	pub(super) fn scoped_peer(
-		#[default(false)] _native: bool,
+		#[default(false)] _memory: bool,
 		#[default("aidash://execution-test")] _node: &str,
 		#[default(RouterObservers::default())] _observers: RouterObservers,
 		#[from(scoped_application)]
-		#[with(_native, _node)]
+		#[with(_memory, _node)]
 		application: ScopedApplicationFuture,
 		#[from(scoped_router)]
 		#[with(application.clone(),_observers.clone())]
@@ -8966,15 +9675,15 @@ mod scoped_peer_composition {
 	}
 	#[rstest::fixture]
 	pub(super) fn scoped_infrastructure(
-		#[default(false)] _native: bool,
+		#[default(false)] _memory: bool,
 		scoped_model: BoxFuture<'static, ScopedModel>,
 		#[from(reply_state)] drop_reply: Arc<Mutex<Option<String>>>,
 		#[from(peer_activity)] peers: Arc<PeerActivity>,
 		#[from(scoped_peer)]
-		#[with(_native,"aidash://execution-test",RouterObservers{reply:Some(drop_reply.clone()),activity:Some(peers.clone())})]
+		#[with(_memory,"aidash://execution-test",RouterObservers{reply:Some(drop_reply.clone()),activity:Some(peers.clone())})]
 		source: BoxFuture<'static, ScopedPeer>,
 		#[from(scoped_peer)]
-		#[with(_native,"aidash://scoped-receiver",RouterObservers{reply:Some(drop_reply.clone()),activity:Some(peers.clone())})]
+		#[with(_memory,"aidash://scoped-receiver",RouterObservers{reply:Some(drop_reply.clone()),activity:Some(peers.clone())})]
 		receiver: BoxFuture<'static, ScopedPeer>,
 		embedding_provider: BoxFuture<'static, EmbeddingProvider>,
 	) -> BoxFuture<'static, ScopedInfrastructure> {
@@ -9404,7 +10113,7 @@ async fn node_deletion_or_explicit_cancel_prevents_late_activation(
 	#[case] deletion: bool,
 	#[future(awt)]
 	// Prepare the admission without activating a receiver Run.
-	#[with(false, false, false, false, (false,false,32), false, false, false, false)]
+	#[with(false, false, false, false, false, false, false, false)]
 	scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
@@ -9519,7 +10228,7 @@ async fn node_deletion_or_explicit_cancel_prevents_late_activation(
 		assert_eq!(status, 200, "{body}");
 		assert_eq!(body["phase"], "ADMITTED");
 		assert_eq!(body["control"], "CANCELLED");
-		assert!(body["error"].is_null());
+		assert!(body["causes"]["current_wait"].is_null(), "{body}");
 		let retained: Value = sqlx::query_scalar(
 			"SELECT activation FROM authorization_remote_terminal_receipts WHERE id=$1",
 		)
@@ -9667,7 +10376,12 @@ async fn node_deletion_blocks_cached_home_but_preserves_exact_finalization(
 			},
 		));
 		p.b.store
-			.save_run(&TEST_FIXTURE, &run, token, "execution.failure_pending")
+			.save_run(
+				&TEST_FIXTURE,
+				&run,
+				token,
+				aidash_domain::run_state::RunEventKind::FailurePending,
+			)
 			.await
 			.unwrap();
 	} else {
@@ -10243,11 +10957,17 @@ async fn node_deletion_retries_delegated_stop_until_receiver_and_home_settle(
 			.execute(p.b.store.pool.fixture_driver())
 			.await
 			.unwrap();
-			let error = aidash_server::apps::identity::services::node_purge::run_step(
-				&p.b.store,
-				&deletion,
-				aidash_domain::nodes::deletion::PurgeStep::FIRST,
-			)
+			let error = aidash_server::database::run_owner(aidash_server::database::run_root(
+				async |outside| {
+					aidash_server::apps::identity::services::node_purge::run_step(
+						outside,
+						&p.b.store,
+						&deletion,
+						aidash_domain::nodes::deletion::PurgeStep::FIRST,
+					)
+					.await
+				},
+			))
 			.await
 			.unwrap_err();
 			assert!(
@@ -10291,11 +11011,17 @@ async fn node_deletion_retries_delegated_stop_until_receiver_and_home_settle(
 			sqlx::query("UPDATE node_registrations SET source_keys=$3 WHERE tenant='acme' AND node=$1 AND source_node=$2")
                 .bind(receiver.node.as_str()).bind(node_of(&p.a)).bind(serde_json::to_string(&conflicting).unwrap())
                 .execute(p.b.store.pool.fixture_driver()).await.unwrap();
-			let error = aidash_server::apps::identity::services::node_purge::run_step(
-				&p.b.store,
-				&deletion,
-				aidash_domain::nodes::deletion::PurgeStep::FIRST,
-			)
+			let error = aidash_server::database::run_owner(aidash_server::database::run_root(
+				async |outside| {
+					aidash_server::apps::identity::services::node_purge::run_step(
+						outside,
+						&p.b.store,
+						&deletion,
+						aidash_domain::nodes::deletion::PurgeStep::FIRST,
+					)
+					.await
+				},
+			))
 			.await
 			.unwrap_err();
 			assert!(
@@ -10308,9 +11034,14 @@ async fn node_deletion_retries_delegated_stop_until_receiver_and_home_settle(
                 .execute(p.b.store.pool.fixture_driver()).await.unwrap();
 		}
 
-		aidash_server::apps::identity::services::node_purge::purge_node(&p.b.store, deletion)
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::apps::identity::services::node_purge::purge_node(
+				outside, &p.b.store, deletion,
+			)
 			.await
-			.unwrap();
+		}))
+		.await
+		.unwrap();
 		sqlx::query("UPDATE node_deletions SET purged_at=clock_timestamp()-interval '366 days' WHERE tenant='acme' AND node=$1 AND restored_at IS NULL")
 			.bind(receiver.node.as_str()).execute(p.b.store.pool.fixture_driver()).await.unwrap();
 		aidash_server::apps::identity::services::node_purge::erase_audit(&p.b.store, 365)
@@ -10755,7 +11486,7 @@ async fn node_deletion_retries_delegated_stop_until_receiver_and_home_settle(
 #[tokio::test]
 async fn node_deletion_fences_source_preparation_before_maintenance(
 	#[future(awt)]
-	#[with(false, false, false, false, (false,false,32), false, false, false)]
+	#[with(false, false, false, false, false, false, false)]
 	scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
@@ -11103,11 +11834,17 @@ async fn local_terminal_cancel_preserves_request_and_trust(
 		));
 		let corrupt: Value = sqlx::query_scalar("SELECT to_jsonb(n) FROM node_registrations n WHERE tenant='acme' AND node=$1 AND source_node=$2")
 			.bind(receiver.node.as_str()).bind(source.to_string()).fetch_one(f.store.pool.fixture_driver()).await.unwrap();
-		let error = aidash_server::apps::identity::services::node_purge::run_step(
-			&f.store,
-			&deletion,
-			aidash_domain::nodes::deletion::PurgeStep::FIRST,
-		)
+		let error = aidash_server::database::run_owner(aidash_server::database::run_root(
+			async |outside| {
+				aidash_server::apps::identity::services::node_purge::run_step(
+					outside,
+					&f.store,
+					&deletion,
+					aidash_domain::nodes::deletion::PurgeStep::FIRST,
+				)
+				.await
+			},
+		))
 		.await
 		.unwrap_err();
 		assert!(
@@ -11137,9 +11874,12 @@ async fn local_terminal_cancel_preserves_request_and_trust(
 		let restored:Value=sqlx::query_scalar("SELECT to_jsonb(n) FROM node_registrations n WHERE tenant='acme' AND node=$1 AND source_node=$2").bind(receiver.node.as_str()).bind(source.to_string()).fetch_one(f.store.pool.fixture_driver()).await.unwrap();
 		assert_eq!(restored, before);
 	}
-	aidash_server::apps::identity::services::node_purge::purge_node(&f.store, deletion)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::apps::identity::services::node_purge::purge_node(outside, &f.store, deletion)
+			.await
+	}))
+	.await
+	.unwrap();
 	assert!(!file_path.exists());
 	let remaining: i64 = sqlx::query_scalar(
 		"SELECT count(*) FROM authorization_remote_admissions WHERE tenant='acme' AND id=$1",
@@ -11274,7 +12014,7 @@ async fn a_run_on_another_node_abandons_the_unassigned_task_it_created(
 		p.run().await.phase().as_str(),
 		"COMPLETED",
 		"{:?}",
-		p.run().await.error
+		p.run().await.causes
 	);
 	assert_eq!(
 		p.a.store
@@ -11347,12 +12087,19 @@ async fn remote_question_closes_when_home_observes_cancelled_run(#[future(awt)] 
 		json!({"answered":false,"reason":"run_ended"})
 	);
 	// A concurrent reader of the closed journal must not stall another poll.
-	let mut reader = p.a.store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query(
-		"SELECT grant_id FROM authorization_remote_execution WHERE grant_id = $1 FOR SHARE",
+	let mut reader = p.a.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::scalar_one::<Uuid>(
+		reader.as_mut(),
+		aidash_server::database::lock_order::LockResource::AuthorizationRemoteExecution,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(p.grant)],
+		aidash_server::database::lock_order::LockMode::Share,
+		None,
+		Query::select()
+			.column("grant_id")
+			.from("authorization_remote_execution")
+			.and_where(Expr::col("grant_id").eq(Expr::value(p.grant)))
+			.to_owned(),
 	)
-	.bind(p.grant)
-	.fetch_one(&mut *reader)
 	.await
 	.unwrap();
 	let list_path = format!("/api/tasks/{}/remote-executions", p.task);
@@ -11415,16 +12162,25 @@ async fn home_cancellation_closes_remote_questions_and_refuses_late_answers(
 	let (status, body) = {
 		// Match the Task lock taken by the Node-deletion and flow-stop cancel.
 		let pool = &p.a.store.pool;
-		let mut blocker = pool.fixture_driver().begin().await.unwrap();
-		let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-			.fetch_one(&mut *blocker)
+		let mut blocker = pool.begin(&TEST_FIXTURE).await.unwrap();
+		let pid: i32 = aidash_server::database::native::query_scalar("SELECT pg_backend_pid()")
+			.scalar_one(&mut *blocker)
 			.await
 			.unwrap();
-		sqlx::query("SELECT id FROM tasks WHERE id = $1 FOR UPDATE")
-			.bind(p.task)
-			.fetch_one(&mut *blocker)
-			.await
-			.unwrap();
+		aidash_server::database::lock_order::scalar_one::<Uuid>(
+			blocker.as_mut(),
+			aidash_server::database::lock_order::LockResource::Tasks,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(p.task)],
+			aidash_server::database::lock_order::LockMode::Update,
+			None,
+			Query::select()
+				.column("id")
+				.from("tasks")
+				.and_where(Expr::col("id").eq(Expr::value(p.task)))
+				.to_owned(),
+		)
+		.await
+		.unwrap();
 		let cancel = request(
 			&p.aa,
 			&p.token,
@@ -11439,11 +12195,18 @@ async fn home_cancellation_closes_remote_questions_and_refuses_late_answers(
 		}
 		// The lifecycle transaction can still take the journal lock while
 		// the person's cancel waits for the Task.
-		sqlx::query(
-			"SELECT grant_id FROM authorization_remote_execution WHERE grant_id = $1 FOR UPDATE NOWAIT",
+		aidash_server::database::lock_order::scalar_one::<Uuid>(
+			blocker.as_mut(),
+			aidash_server::database::lock_order::LockResource::AuthorizationRemoteExecution,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(p.grant)],
+			aidash_server::database::lock_order::LockMode::Update,
+			Some(aidash_server::database::lock_order::NonBlocking::Nowait),
+			Query::select()
+				.column("grant_id")
+				.from("authorization_remote_execution")
+				.and_where(Expr::col("grant_id").eq(Expr::value(p.grant)))
+				.to_owned(),
 		)
-		.bind(p.grant)
-		.fetch_one(&mut *blocker)
 		.await
 		.expect("cancel locked the journal while waiting for the Task");
 		blocker.rollback().await.unwrap();
@@ -11515,12 +12278,22 @@ async fn flow_root_of_the_delegated_task(p: &Pair) -> Uuid {
 	)
 	.await
 	.id;
-	sqlx::query("UPDATE tasks SET parent_id = $1 WHERE id = $2")
-		.bind(root)
-		.bind(p.task)
-		.execute(p.a.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	let mut tx = p.a.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(p.task)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(Alias::new("parent_id"), root)
+				.and_where(Expr::col("id").eq(Expr::value(p.task)));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	root
 }
 
@@ -11543,11 +12316,22 @@ async fn stopping_a_flow_revokes_the_grant_of_remote_work_that_already_ended(
 	// Arrange: the remote child's Task has ended; its grant is not revoked.
 	let p = scoped_pair;
 	let root = flow_root_of_the_delegated_task(&p).await;
-	sqlx::query("UPDATE tasks SET status = 'COMPLETED' WHERE id = $1")
-		.bind(p.task)
-		.execute(p.a.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	let mut tx = p.a.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(p.task)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(Alias::new("status"), "COMPLETED")
+				.and_where(Expr::col("id").eq(Expr::value(p.task)));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	assert!(!grant_revoked(&p).await);
 	// Act
 	let alice = common::BrowserMapping::new(&p.a, "acme", "alice").await;
@@ -11684,7 +12468,7 @@ async fn the_root_person_can_stop_a_remote_only_flow_without_node_administration
 #[rstest::rstest]
 #[tokio::test]
 async fn cross_node_run_pins_another_node_role_prompt_when_enabled(
-	#[with(false, false, false, false, (false, false, 32), false, false, false, true, true)]
+	#[with(false, false, false, false, false, false, false, true, true)]
 	#[future(awt)]
 	scoped_pair: Pair,
 ) {

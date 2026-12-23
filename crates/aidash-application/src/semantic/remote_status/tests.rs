@@ -30,7 +30,6 @@ fn owner(node: &str, tenant: &str, id: u128) -> Ancestor {
 #[fixture]
 fn receipt() -> Value {
 	json!(Receipt {
-		memory: None,
 		operation_id: Uuid::from_u128(20),
 		operation_digest: "operation-digest".into(),
 		home_node: "home".into(),
@@ -116,7 +115,7 @@ impl GenerationVisibility for Scope {
 	async fn task(&mut self, _: Uuid, _: Uuid) -> Result<Option<Task>> {
 		panic!("foreign request visibility uses qualified task authority")
 	}
-	async fn task_visible(&mut self, _: &Task) -> Result<bool> {
+	async fn person_visible_task(&mut self, _: &Task) -> Result<bool> {
 		panic!("foreign request visibility uses qualified task authority")
 	}
 	async fn decide(&mut self, resource: &Resource, action: &str) -> Result<bool> {

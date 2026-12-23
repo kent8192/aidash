@@ -5,6 +5,12 @@
 //! confirmation and cost boundaries are always established from local host
 //! state, never from caller JSON.
 
+pub mod resolver;
+
+pub use resolver::{
+	CoordinatorActivity, CoordinatorWaitResolver, ParticipantActivity, ParticipantWaitResolver,
+};
+
 use crate::nodes::NodeAddress;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -247,6 +253,49 @@ pub enum Event {
 		migration_id: String,
 		phase: ParticipantPhase,
 	},
+}
+
+impl Event {
+	/// The reasons that a Node or the Conductor gave.
+	pub(crate) fn texts_mut(&mut self) -> Vec<&mut String> {
+		fn readiness(readiness: &mut NodeReadiness) -> Option<&mut String> {
+			match readiness {
+				NodeReadiness::Refused { reason, .. } => Some(reason),
+				NodeReadiness::Pending | NodeReadiness::Ready { .. } => None,
+			}
+		}
+		fn decision(decision: &mut CoordinatorDecision) -> Option<&mut String> {
+			match decision {
+				CoordinatorDecision::Aborted { reason, .. } => Some(reason),
+				CoordinatorDecision::Undecided | CoordinatorDecision::Committed { .. } => None,
+			}
+		}
+		fn phase(phase: &mut ParticipantPhase) -> Option<&mut String> {
+			match phase {
+				ParticipantPhase::Refused { reason, .. }
+				| ParticipantPhase::Aborted { reason, .. } => Some(reason),
+				ParticipantPhase::Prepared { .. } | ParticipantPhase::Committed { .. } => None,
+			}
+		}
+		match self {
+			Self::CoordinationStarted(record) => record
+				.readiness
+				.values_mut()
+				.filter_map(readiness)
+				.chain(decision(&mut record.decision))
+				.collect(),
+			Self::NodeReadinessRecorded {
+				readiness: state, ..
+			} => readiness(state).into_iter().collect(),
+			Self::DecisionRecorded {
+				decision: state, ..
+			} => decision(state).into_iter().collect(),
+			Self::ParticipantRecorded(record) => phase(&mut record.phase).into_iter().collect(),
+			Self::ParticipantOutcomeApplied { phase: state, .. } => {
+				phase(state).into_iter().collect()
+			}
+		}
+	}
 }
 
 /// Durable multi-Node migration state folded into the Subnode Journal.
@@ -779,7 +828,7 @@ impl ParticipantRecord {
 mod tests {
 	use super::*;
 
-	fn node(name: &str) -> NodeAddress {
+	pub(super) fn node(name: &str) -> NodeAddress {
 		NodeAddress::derived("aidash://test", name)
 	}
 
@@ -796,7 +845,7 @@ mod tests {
 		}
 	}
 
-	fn allowed() -> LocalGovernance {
+	pub(super) fn allowed() -> LocalGovernance {
 		LocalGovernance {
 			authorized: true,
 			confirmed: true,
@@ -807,7 +856,7 @@ mod tests {
 		}
 	}
 
-	fn three_node_start() -> CoordinationStart {
+	pub(super) fn three_node_start() -> CoordinationStart {
 		CoordinationStart {
 			migration_id: "mig-1".into(),
 			coordinator: node("coord"),

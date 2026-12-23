@@ -1,5 +1,8 @@
 use super::*;
+use aidash_domain::registry::bindings::memory_defaults;
 use async_trait::async_trait;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use uuid::Uuid;
 
 fn policy() -> Policy {
 	let model = EntityRef {
@@ -72,410 +75,177 @@ fn policy() -> Policy {
 		thread_index_embedding: false,
 	}
 }
-fn unit() -> Unit {
-	Unit {
-		id: Uuid::from_u128(1),
-		bank: Bank {
-			home: "home".into(),
-			tenant: "tenant".into(),
-			thread: Uuid::from_u128(100),
-			participant: Some(Uuid::from_u128(101)),
-		},
-		revision: 1,
-		content: Content {
-			mental_model: None,
-			text: "Alice works in Tokyo / 東京".into(),
-			kind: Kind::World,
-			learning: Learning::Fact,
-			verification: Verification::Unverified,
-			occurred: None,
-			entities: vec![],
-			evidence: vec![],
-			links: vec![],
-		},
-		learned_at: chrono::Utc::now(),
-		updated_at: chrono::Utc::now(),
-		deleted: false,
-		stale: false,
-		deletion_marks: vec![],
-	}
-}
-struct Scope {
-	inclusive_reads: usize,
-	retention_test: bool,
-	semantic_forbidden: bool,
-	stale: bool,
-	foreign: bool,
-	delivered: bool,
-}
-#[async_trait]
-impl MemoryScope for Scope {
-	async fn authorize(&mut self, _: &Bank, _: &EntityRef, _: &str) -> Result<()> {
-		Ok(())
-	}
-	async fn snapshot(&mut self, _: &Bank, _: usize) -> Result<Snapshot> {
-		assert_eq!(
-			self.inclusive_reads, 0,
-			"inclusive recall must use its atomic port"
-		);
-		Ok(Snapshot {
-			units: if self.retention_test {
-				let mut second = unit();
-				second.id = Uuid::from_u128(2);
-				vec![unit(), second]
+
+/// Runs one learning call. `authorized` and `causal` select the case; the
+/// second value counts the model calls.
+async fn learn(
+	provider: &str,
+	source: Evidence,
+	authorized: bool,
+	causal: bool,
+) -> (Result<Learned>, usize) {
+	struct Sources(bool);
+	#[async_trait]
+	impl LearningSources for Sources {
+		async fn authorize(
+			&mut self,
+			_: &mut crate::OutsideTx,
+			_: &Bank,
+			_: &EntityRef,
+			_: &Evidence,
+		) -> Result<()> {
+			if self.0 {
+				Ok(())
 			} else {
-				vec![unit()]
-			},
-			authority_revision: "1".into(),
-		})
-	}
-	async fn recall_including_dormant_snapshot(&mut self, _: &Bank, _: usize) -> Result<Snapshot> {
-		self.inclusive_reads += 1;
-		let first = unit();
-		let mut second = first.clone();
-		second.id = Uuid::from_u128(2);
-		Ok(Snapshot {
-			units: vec![first, second],
-			authority_revision: "1".into(),
-		})
-	}
-	async fn retention_scores(&mut self, _: &Bank, _: &[Unit]) -> Result<BTreeMap<Uuid, f64>> {
-		assert!(self.retention_test);
-		Ok(BTreeMap::from([
-			(Uuid::from_u128(1), 0.1),
-			(Uuid::from_u128(2), 1.0),
-		]))
-	}
-	async fn current(&mut self, _: &Bank, _: &[Evidence]) -> Result<()> {
-		if self.stale {
-			Err(Error::Conflict("source changed".into()))
-		} else {
-			Ok(())
+				Err(Error::Forbidden)
+			}
 		}
 	}
-	async fn mutate(&mut self, _: &Mutation, _: &Bounds) -> Result<Vec<Unit>> {
-		Err(Error::Forbidden)
+	struct Models {
+		causal: bool,
+		calls: AtomicUsize,
 	}
-	async fn propose(
-		&mut self,
-		_: &Bank,
-		_: &Evidence,
-		_: &[Content],
-		_: &Bounds,
-	) -> Result<Vec<Candidate>> {
-		Err(Error::Forbidden)
-	}
-	async fn review(
-		&mut self,
-		_: Uuid,
-		_: i64,
-		_: Option<&Mutation>,
-		_: &Bounds,
-	) -> Result<Option<Unit>> {
-		Err(Error::Forbidden)
-	}
-	async fn publish(&mut self, _: &Evidence, _: &Mutation, _: &Bounds) -> Result<Vec<Unit>> {
-		Err(Error::Forbidden)
-	}
-	async fn semantic(
-		&mut self,
-		_: &Bank,
-		_: &EntityRef,
-		_: &str,
-		_: &[Uuid],
-		_: usize,
-		_: Allowance,
-	) -> Result<Produced<Vec<Uuid>>> {
-		if self.semantic_forbidden {
-			return Err(Error::Forbidden);
-		}
-		Ok(Produced {
-			output: if self.retention_test {
-				vec![Uuid::from_u128(1), Uuid::from_u128(2)]
-			} else {
-				vec![if self.foreign {
-					Uuid::from_u128(2)
-				} else {
-					unit().id
-				}]
-			},
-			usage: Usage {
-				tokens: 1,
-				cost_micros: 1,
-			},
-		})
-	}
-	async fn keyword(
-		&mut self,
-		_: &Bank,
-		_: KeywordQuery<'_>,
-		_: &[Uuid],
-		_: usize,
-	) -> Result<Vec<Uuid>> {
-		Ok(if self.retention_test {
-			vec![Uuid::from_u128(2), Uuid::from_u128(1)]
-		} else {
-			vec![]
-		})
-	}
-	async fn deliver(&mut self, bank: &Bank, _: &str, evidence: &[Evidence]) -> Result<()> {
-		self.current(bank, evidence).await?;
-		self.delivered = true;
-		Ok(())
-	}
-}
-struct Models {
-	invented: bool,
-	followup: Option<RecallQuery>,
-}
-#[async_trait]
-impl MemoryModels for Models {
-	fn reranker_uses_model(&self, model: &EntityRef) -> Result<bool> {
-		Ok(model.id != "local-rrf")
-	}
-	async fn consolidate(
-		&self,
-		_: &EntityRef,
-		mandatory: &[Unit],
-		candidates: &[Unit],
-		_: &Bounds,
-		_: Allowance,
-	) -> Result<Produced<Vec<Evidence>>> {
-		Ok(Produced {
-			output: if self.invented {
-				vec![Evidence::Unit {
-					bank: unit().bank,
-					id: Uuid::from_u128(9),
-					revision: 1,
-				}]
-			} else {
-				mandatory
-					.iter()
-					.chain(candidates)
-					.map(Unit::evidence)
-					.collect()
-			},
-			usage: Usage {
-				tokens: 1,
-				cost_micros: 1,
-			},
-		})
-	}
-	async fn extract(
-		&self,
-		_: &EntityRef,
-		_: &str,
-		_: &[Evidence],
-		_: extraction::Mode,
-		_: &Bounds,
-		_: Allowance,
-	) -> Result<Produced<extraction::Extraction>> {
-		Err(Error::Forbidden)
-	}
-	async fn derive(
-		&self,
-		_: &EntityRef,
-		kind: Kind,
-		mental_model: Option<&MentalModel>,
-		units: &[Unit],
-		_: &Bounds,
-		_: Allowance,
-	) -> Result<Produced<Content>> {
-		let mut content = units[0].content.clone();
-		content.kind = kind;
-		content.mental_model = mental_model.cloned();
-		content.evidence = units.iter().map(Unit::evidence).collect();
-		if self.invented {
-			content.verification = Verification::Supported;
-		}
-		Ok(Produced {
-			output: content,
-			usage: Usage {
-				tokens: 1,
-				cost_micros: 1,
-			},
-		})
-	}
-	async fn rerank(
-		&self,
-		model: &EntityRef,
-		_: &str,
-		units: &[Unit],
-		allowance: Allowance,
-	) -> Result<Produced<Vec<(Uuid, f64)>>> {
-		let uses_model = self.reranker_uses_model(model)?;
-		assert_eq!(allowance.calls > 0, uses_model);
-		Ok(Produced {
-			output: units.iter().map(|u| (u.id, 1.0)).collect(),
-			usage: Usage {
-				tokens: usize::from(uses_model || self.invented),
-				cost_micros: u64::from(uses_model || self.invented),
-			},
-		})
-	}
-	async fn reflect(
-		&self,
-		_: &EntityRef,
-		_: &str,
-		context: &[Unit],
-		_: &Bounds,
-		_: Allowance,
-	) -> Result<Produced<ReflectStep>> {
-		Ok(Produced {
-			output: if let Some(query) = &self.followup {
-				ReflectStep::Recall {
-					query: query.clone(),
-				}
-			} else {
-				ReflectStep::Answer {
-					reflection: Reflection {
-						text: "Tokyo".into(),
-						evidence: vec![if self.invented {
-							Evidence::Unit {
-								bank: unit().bank,
-								id: Uuid::from_u128(9),
-								revision: 1,
-							}
-						} else {
-							context[0].evidence()
-						}],
+	#[async_trait]
+	impl MemoryModels for Models {
+		async fn extract(
+			&self,
+			_: &mut crate::OutsideTx,
+			_: &EntityRef,
+			_: &str,
+			_: &[Evidence],
+			mode: extraction::Mode,
+			_: &Bounds,
+			hints: &[aidash_domain::memory::dreaming::TopicHint],
+			_: Allowance,
+		) -> Result<Produced<extraction::Extraction>> {
+			assert!(matches!(mode, extraction::Mode::VersionedSource));
+			assert!(hints.is_empty());
+			self.calls.fetch_add(1, Ordering::SeqCst);
+			let fact = |text: &str, evidence| extraction::ExtractedFact {
+				text: text.into(),
+				kind: extraction::ExtractedKind::World,
+				learning: Learning::Fact,
+				occurred: None,
+				entities: vec![],
+				evidence,
+			};
+			Ok(Produced {
+				output: extraction::Extraction {
+					facts: vec![
+						fact("Alice works in Tokyo / 東京", vec![0]),
+						fact("Bob works in Osaka / 大阪", vec![0]),
+						fact("cites evidence that was not supplied", vec![9]),
+					],
+					causal: if self.causal {
+						vec![extraction::CausalRelation {
+							cause: 0,
+							effect: 1,
+							weight: 0.5,
+						}]
+					} else {
+						vec![]
 					},
-				}
-			},
-			usage: Usage {
-				tokens: 1,
-				cost_micros: 1,
-			},
-		})
-	}
-	async fn tokens(&self, _: &EntityRef, envelope: &str) -> Result<usize> {
-		Ok(envelope.len())
-	}
-}
-#[tokio::test]
-async fn semantic_consolidation_shares_its_synthesis_budget_and_rechecks_sources() {
-	let mut p = policy();
-	p.bounds.max_model_calls = 3;
-	let first = unit();
-	let mut trigger = first.clone();
-	trigger.id = Uuid::from_u128(2);
-	trigger.content.text = "アリスは東京で働く".into();
-	let snapshot = vec![first.clone(), trigger.clone()];
-	let models = Models {
-		invented: false,
-		followup: None,
-	};
-	let engine = Engine {
-		provider: &p.reranker,
-		policy: &p,
-		models: &models,
-	};
-	let mut scope = Scope {
-		stale: false,
-		foreign: false,
-		delivered: false,
-		retention_test: false,
-		semantic_forbidden: false,
-		inclusive_reads: 0,
-	};
-	let result = engine
-		.consolidate(&mut scope, &trigger, &snapshot)
-		.await
-		.unwrap();
-	assert_eq!(result.units, snapshot);
-	assert_eq!(result.allowance.calls, 1);
-	scope.stale = true;
-	assert!(matches!(
-		engine.consolidate(&mut scope, &trigger, &snapshot).await,
-		Err(Error::Conflict(_))
-	));
-	scope.stale = false;
-	scope.foreign = true;
-	assert!(matches!(
-		engine.consolidate(&mut scope, &trigger, &snapshot).await,
-		Err(Error::Invalid(_))
-	));
-	scope.foreign = false;
-	let invented = Models {
-		invented: true,
-		followup: None,
-	};
-	let unsafe_engine = Engine {
-		models: &invented,
-		..engine
-	};
-	assert!(
-		unsafe_engine
-			.consolidate(&mut scope, &trigger, &snapshot)
-			.await
-			.is_err()
-	);
-	p.bounds.max_model_calls = 2;
-	let exhausted = Engine {
-		provider: &p.reranker,
-		policy: &p,
-		models: &models,
-	};
-	assert!(matches!(
-		exhausted.consolidate(&mut scope, &trigger, &snapshot).await,
-		Err(Error::Invalid(_))
-	));
-}
-#[tokio::test]
-async fn maintenance_cannot_claim_verification_from_synthesis() {
-	let p = policy();
-	let source = unit();
-	let mut draft = source.content.clone();
-	draft.kind = Kind::Observation;
-	draft.evidence = vec![source.evidence()];
-	let mutation = Mutation {
-		operation_id: Uuid::from_u128(20),
-		provider: p.reranker.clone(),
-		bank: source.bank.clone(),
-		changes: vec![Change::Add {
-			id: Uuid::from_u128(21),
-			content: draft,
-		}],
-	};
-	for invented in [false, true] {
-		let models = Models {
-			invented,
-			followup: None,
-		};
-		let engine = Engine {
-			provider: &p.reranker,
-			policy: &p,
-			models: &models,
-		};
-		let mut scope = Scope {
-			stale: false,
-			foreign: false,
-			delivered: false,
-			retention_test: false,
-			semantic_forbidden: false,
-			inclusive_reads: 0,
-		};
-		let result = engine
-			.maintain(
-				&mut scope,
-				&mutation,
-				Kind::Observation,
-				std::slice::from_ref(&source),
-			)
-			.await;
-		if invented {
-			assert!(
-				matches!(
-					result,
-					Err(Error::Invalid(_) | Error::Domain(aidash_domain::Error::Invalid(_)))
-				),
-				"a model cannot verify its own derived claim"
-			);
-		} else {
-			assert!(
-				matches!(result, Err(Error::Forbidden)),
-				"valid unverified synthesis reaches the adapter's admission decision"
-			);
+					topic_slug: Some("people".into()),
+					title: Some("People".into()),
+					summary: None,
+				},
+				usage: Usage {
+					tokens: 1,
+					cost_micros: 0,
+				},
+			})
 		}
 	}
+	let provider = EntityRef {
+		id: provider.into(),
+		version: memory_defaults::VERSION.into(),
+	};
+	let bank = Bank {
+		home: "home".into(),
+		tenant: "tenant".into(),
+		thread: Uuid::from_u128(100),
+		participant: Some(Uuid::from_u128(101)),
+	};
+	let policy = policy();
+	let models = Models {
+		causal,
+		calls: AtomicUsize::new(0),
+	};
+	let learned = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			Engine {
+				provider: &provider,
+				policy: &policy,
+				models: &models,
+			}
+			.learn(
+				outside,
+				&mut Sources(authorized),
+				&bank,
+				&source,
+				"Alice and Bob",
+				&[],
+			)
+			.await
+		},
+	))
+	.await;
+	(learned, models.calls.into_inner())
+}
+
+fn versioned() -> Evidence {
+	Evidence::Message {
+		id: Uuid::from_u128(1),
+		revision: 1,
+		digest: "digest".into(),
+	}
+}
+
+#[tokio::test]
+async fn learning_keeps_admissible_facts_and_counts_the_dropped_ones() {
+	let (learned, calls) = learn(memory_defaults::MEMORY_ID, versioned(), true, false).await;
+	let learned = learned.unwrap();
+	assert_eq!(calls, 1);
+	assert_eq!(learned.dropped, 1);
+	assert_eq!(
+		learned
+			.facts
+			.iter()
+			.map(|fact| fact.text.as_str())
+			.collect::<Vec<_>>(),
+		["Alice works in Tokyo / 東京", "Bob works in Osaka / 大阪"]
+	);
+	assert!(
+		learned
+			.facts
+			.iter()
+			.all(|fact| fact.evidence == [versioned()])
+	);
+	assert_eq!(learned.topic_slug.as_deref(), Some("people"));
+}
+
+#[tokio::test]
+async fn learning_refuses_unauthorized_input_before_the_model_call() {
+	let run = Evidence::Run {
+		id: Uuid::from_u128(1),
+		revision: 1,
+		digest: "digest".into(),
+	};
+	for (provider, source, authorized) in [
+		(memory_defaults::MEMORY_ID, versioned(), false),
+		("another/provider", versioned(), true),
+		(memory_defaults::MEMORY_ID, run, true),
+	] {
+		let (learned, calls) = learn(provider, source, authorized, false).await;
+		assert!(matches!(learned, Err(Error::Forbidden)));
+		assert_eq!(calls, 0);
+	}
+}
+
+#[tokio::test]
+async fn learning_refuses_causal_links_between_unadmitted_facts() {
+	let (learned, calls) = learn(memory_defaults::MEMORY_ID, versioned(), true, true).await;
+	assert!(matches!(learned, Err(Error::Invalid(_))));
+	assert_eq!(calls, 1);
 }

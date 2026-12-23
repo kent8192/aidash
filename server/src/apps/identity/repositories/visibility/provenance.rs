@@ -2,6 +2,7 @@
 use super::{NativeReads, Reads};
 use crate::Result as NativeResult;
 use crate::apps::execution::generation::repositories::contracts::RequestAccess;
+use crate::apps::identity::models::AuthorizationPublication;
 use aidash_application::{
 	Result,
 	ports::authorization::visibility::provenance::{
@@ -11,14 +12,18 @@ use aidash_application::{
 use aidash_domain::{
 	Conversation, Message, RunMetadata, Task,
 	generation::requests::Request,
+	provenance::{Content, ContentKind, Journal, Policy, Read as ProvenanceRead},
 	registry::{EntityRef, bindings::BindingSnapshot},
 };
 use async_trait::async_trait;
+use reinhardt::core::exception::Error as FrameworkError;
+use reinhardt::db::orm::{Model, execution::convert_values};
 use reinhardt::query::{
 	Alias, ColumnRef, Condition, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _, SimpleExpr,
 };
 use serde_json::Value;
+use std::sync::Arc;
 use uuid::Uuid;
 
 // Native interactions and regular visibility checks use the same projection.
@@ -72,6 +77,189 @@ fn inspection_snapshot(mut snapshot: Value) -> serde_json::Result<BindingSnapsho
 	}
 	serde_json::from_value(snapshot)
 }
+#[async_trait]
+trait JournalAccess: ReadProvenanceScope {
+	fn access_mut(&mut self) -> &mut crate::apps::identity::services::access::Access;
+}
+
+impl JournalAccess for Reads<'_> {
+	fn access_mut(&mut self) -> &mut crate::apps::identity::services::access::Access {
+		self.access
+	}
+}
+
+impl JournalAccess for NativeReads<'_> {
+	fn access_mut(&mut self) -> &mut crate::apps::identity::services::access::Access {
+		self.access
+	}
+}
+
+async fn load_journal_producers(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	tenant: &str,
+	sources: &[RecordedRead],
+) -> NativeResult<std::collections::BTreeMap<(String, Uuid), Uuid>> {
+	let mut map = std::collections::BTreeMap::new();
+	if sources.is_empty() {
+		return Ok(map);
+	}
+	const CHUNK: usize = 512;
+	let ids: Vec<Uuid> = sources
+		.iter()
+		.map(|(_, _, id)| *id)
+		.collect::<std::collections::BTreeSet<_>>()
+		.into_iter()
+		.collect();
+	for chunk in ids.chunks(CHUNK) {
+		let (sql, values) = Query::select()
+			.columns(["resource_kind", "resource_id", "producer_run_id"].map(Alias::new))
+			.from(Alias::new(AuthorizationPublication::table_name()))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.and_where(Expr::col("resource_id").is_in(chunk.iter().copied().map(Expr::value)))
+			.and_where(Expr::col("producer_run_id").is_not_null())
+			.build(PostgresQueryBuilder);
+		for row in tx.fetch_all(&sql, convert_values(values)).await? {
+			let kind: String = row.get("resource_kind").map_err(FrameworkError::from)?;
+			let id: Uuid = row.get("resource_id").map_err(FrameworkError::from)?;
+			let producer: Uuid = row.get("producer_run_id").map_err(FrameworkError::from)?;
+			map.insert((kind, id), producer);
+		}
+	}
+	Ok(map)
+}
+
+async fn build_scope_journal<S: JournalAccess>(scope: &mut S, run: Uuid) -> Result<Journal> {
+	if !scope.first_visit(run) {
+		return Ok(Journal {
+			run,
+			gates: Policy::Allowed,
+			reads: Vec::new(),
+			ledger: Default::default(),
+		});
+	}
+	let opened = scope.open_run_reads(run).await?;
+	let outer = scope.enter_run(run);
+	let result = async {
+		let gates = aidash_application::authorization::visibility::provenance::evaluate_run_gates(
+			scope, run,
+		)
+		.await?;
+		// A refused gate or a Run without reads needs no ledger: the walk
+		// consults the ledger only for reads.
+		if matches!(gates, Policy::Revoked { .. }) {
+			return Ok(Journal {
+				run,
+				gates,
+				reads: Vec::new(),
+				ledger: Default::default(),
+			});
+		}
+		let sources = scope.sources(run).await?;
+		if sources.is_empty() {
+			return Ok(Journal {
+				run,
+				gates,
+				reads: Vec::new(),
+				ledger: Default::default(),
+			});
+		}
+		// A state page loads its Runs' ledgers and producers with the page.
+		let ledger = match scope.access_mut().state_ledger(run) {
+			Some(ledger) => ledger,
+			None => crate::apps::identity::services::run_inputs::ledger(
+				&mut **scope.access_mut().tx,
+				run,
+			)
+			.await
+			.map_err(aidash_application::Error::from)?,
+		};
+		scope.prepare_sources(&sources).await?;
+		let producers_map = match scope
+			.access_mut()
+			.state_publication_producers(run, &sources)
+		{
+			Some(map) => map,
+			None => {
+				let tenant = scope.access_mut().identity.tenant.clone();
+				load_journal_producers(&mut **scope.access_mut().tx, &tenant, &sources)
+					.await
+					.map_err(aidash_application::Error::from)?
+			}
+		};
+		let mut reads = Vec::with_capacity(sources.len());
+		for (thread, kind, id) in sources {
+			let Some(content_kind) = ContentKind::parse(&kind) else {
+				return Ok(Journal {
+					run,
+					gates: Policy::Revoked {
+						check: kind,
+						subject: id.to_string(),
+					},
+					reads: Vec::new(),
+					ledger,
+				});
+			};
+			let content = Content::new(content_kind, id);
+			if ledger.outputs.contains(&content) {
+				reads.push(ProvenanceRead {
+					content,
+					policy: Policy::Allowed,
+					producers: Vec::new(),
+				});
+				continue;
+			}
+			if !ledger.inputs.contains_key(&content) {
+				reads.push(ProvenanceRead {
+					content,
+					policy: Policy::Allowed,
+					producers: Vec::new(),
+				});
+				break;
+			}
+			let policy =
+				aidash_application::authorization::visibility::provenance::evaluate_read_policy(
+					scope, thread, &kind, id,
+				)
+				.await?;
+			let revoked = matches!(policy, Policy::Revoked { .. });
+			let walk_producer = !revoked
+				&& ledger.inputs.get(&content) == Some(&aidash_domain::provenance::Walk::Producer);
+			let mut producers: Vec<Uuid> = if walk_producer {
+				producers_map
+					.get(&(kind, id))
+					.copied()
+					.into_iter()
+					.collect()
+			} else {
+				Vec::new()
+			};
+			if walk_producer && content_kind == ContentKind::Run && !producers.contains(&id) {
+				producers.push(id);
+			}
+			reads.push(ProvenanceRead {
+				content,
+				policy,
+				producers,
+			});
+			if revoked {
+				break;
+			}
+		}
+		Ok(Journal {
+			run,
+			gates,
+			reads,
+			ledger,
+		})
+	}
+	.await;
+	scope.leave_run(outer);
+	if opened {
+		scope.close_run_reads();
+	}
+	result
+}
+
 #[async_trait]
 impl ReadProvenanceScope for Reads<'_> {
 	async fn output_producers(
@@ -130,10 +318,10 @@ impl ReadProvenanceScope for Reads<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	fn take_memory_cause(
-		&mut self,
-	) -> Option<aidash_application::ports::authorization::visibility::provenance::MemoryCause> {
-		self.access.memory_cause.take()
+	async fn app_reads_visible(&mut self, run: Uuid) -> Result<bool> {
+		crate::apps::collections::aidash_audit::app_reads_visible(self.access, run)
+			.await
+			.map_err(Into::into)
 	}
 	async fn semantic_invalidity(
 		&mut self,
@@ -167,13 +355,7 @@ impl ReadProvenanceScope for Reads<'_> {
 		if self.access.read_lookups.dependency_passed(run.id, false) {
 			return Ok(true);
 		}
-		let visible = if !run.is_local(&self.access.node_id)
-			|| crate::apps::knowledge::repositories::memory_reads::requires_bank_read(
-				self.access,
-				run.id,
-			)
-			.await?
-		{
+		let visible = if !run.is_local(&self.access.node_id) {
 			self.run_base_visible(run).await?
 		} else {
 			aidash_application::authorization::visibility::local_dependency_without_memory_visible(
@@ -198,17 +380,8 @@ impl ReadProvenanceScope for Reads<'_> {
 			)
 			.await;
 		}
-		let require_memory =
-			crate::apps::knowledge::repositories::memory_reads::requires_bank_read(
-				self.access,
-				run.id,
-			)
-			.await?;
 		aidash_application::authorization::visibility::classified_local_dependency_visible(
-			self,
-			run,
-			pending,
-			require_memory,
+			self, run, pending, false,
 		)
 		.await
 	}
@@ -247,23 +420,40 @@ impl ReadProvenanceScope for Reads<'_> {
 					.fetch_all(&mut **this.tx)
 					.await?
 				};
-			let snapshot: Option<serde_json::Value> =
-				if let Some(snapshot) = this.state_snapshot(run) {
-					snapshot
-				} else {
-					crate::database::native::query_scalar(
-						&Query::select()
-							.expr(Expr::cust("context -> 'binding_snapshot'"))
-							.from(Alias::new("task_executions"))
-							.and_where(Expr::col("id").eq(Expr::value(run)))
-							.to_string(PostgresQueryBuilder),
-					)
-					.scalar_optional(&mut **this.tx)
-					.await?
-				};
-			if let Some(snapshot) = snapshot.filter(|snapshot| !snapshot.is_null()) {
-				let snapshot = inspection_snapshot(snapshot)?;
-				for definition in snapshot.definitions {
+			let snapshot = match this
+				.plan_sources()
+				.and_then(|plan| plan.bindings.get(&run).cloned())
+			{
+				Some(snapshot) => Some(snapshot),
+				None => {
+					let raw: Option<Value> = if let Some(snapshot) = this.state_snapshot(run) {
+						snapshot
+					} else {
+						crate::apps::execution::models::Run::cached_binding_snapshot_in(
+							&mut **this.tx,
+							&this.journal_cache,
+							&this.node_id,
+							run,
+							&this.identity.tenant,
+							None,
+							None,
+						)
+						.await?
+					};
+					let binding = raw
+						.filter(|value| !value.is_null())
+						.map(inspection_snapshot)
+						.transpose()?
+						.map(Arc::new);
+					// Only a positive, already admitted pin is immutable.
+					if let (Some(plan), Some(binding)) = (this.plan_sources(), &binding) {
+						plan.bindings.insert(run, Arc::clone(binding));
+					}
+					binding
+				}
+			};
+			if let Some(snapshot) = snapshot {
+				for definition in &snapshot.definitions {
 					if definition.identity.registry_deployment != this.node_id {
 						continue;
 					}
@@ -285,7 +475,10 @@ impl ReadProvenanceScope for Reads<'_> {
 							));
 						}
 					} else {
-						entries.push((definition.identity.id, definition.identity.version));
+						entries.push((
+							definition.identity.id.clone(),
+							definition.identity.version.clone(),
+						));
 					}
 				}
 			}
@@ -299,14 +492,8 @@ impl ReadProvenanceScope for Reads<'_> {
 		.await;
 		result.map_err(Into::into)
 	}
-	async fn own_outputs(&mut self, run: Uuid) -> Result<std::collections::BTreeSet<RecordedRead>> {
-		if let Some(own) = self.access.state_own_read_outputs(run) {
-			return Ok(own);
-		}
-		crate::apps::identity::models::AuthorizationRunOutput::of_run(self.access.tx.as_mut(), run)
-			.await
-			.map(|rows| rows.into_iter().collect())
-			.map_err(Into::into)
+	async fn journal(&mut self, run: Uuid) -> Result<Journal> {
+		build_scope_journal(self, run).await
 	}
 	async fn sources(&mut self, run: Uuid) -> Result<Vec<RecordedRead>> {
 		if let Some(sources) = self.access.state_sources(run) {
@@ -602,10 +789,10 @@ impl ReadProvenanceScope for NativeReads<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	fn take_memory_cause(
-		&mut self,
-	) -> Option<aidash_application::ports::authorization::visibility::provenance::MemoryCause> {
-		self.access.memory_cause.take()
+	async fn app_reads_visible(&mut self, run: Uuid) -> Result<bool> {
+		crate::apps::collections::aidash_audit::app_reads_visible(self.access, run)
+			.await
+			.map_err(Into::into)
 	}
 	async fn semantic_invalidity(
 		&mut self,
@@ -617,11 +804,8 @@ impl ReadProvenanceScope for NativeReads<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn own_outputs(&mut self, run: Uuid) -> Result<std::collections::BTreeSet<RecordedRead>> {
-		crate::apps::identity::models::AuthorizationRunOutput::of_run(self.access.tx.as_mut(), run)
-			.await
-			.map(|rows| rows.into_iter().collect())
-			.map_err(Into::into)
+	async fn journal(&mut self, run: Uuid) -> Result<Journal> {
+		build_scope_journal(self, run).await
 	}
 	async fn sources(&mut self, run: Uuid) -> Result<Vec<RecordedRead>> {
 		crate::apps::identity::models::AuthorizationRunRead::for_run(self.access.tx.as_mut(), run)
@@ -721,13 +905,7 @@ impl ReadProvenanceScope for NativeReads<'_> {
 		if self.access.read_lookups.dependency_passed(run.id, true) {
 			return Ok(true);
 		}
-		let visible = if !run.is_local(&self.access.node_id)
-			|| crate::apps::knowledge::repositories::memory_reads::requires_bank_read(
-				self.access,
-				run.id,
-			)
-			.await?
-		{
+		let visible = if !run.is_local(&self.access.node_id) {
 			self.run_base_visible(run).await?
 		} else {
 			aidash_application::authorization::visibility::local_dependency_without_memory_visible(
@@ -746,12 +924,7 @@ impl ReadProvenanceScope for NativeReads<'_> {
 		run: &RunMetadata,
 		pending: &mut Vec<Uuid>,
 	) -> Result<bool> {
-		let require_memory = !run.is_local(&self.access.node_id)
-			|| crate::apps::knowledge::repositories::memory_reads::requires_bank_read(
-				self.access,
-				run.id,
-			)
-			.await?;
+		let require_memory = !run.is_local(&self.access.node_id);
 		aidash_application::authorization::visibility::classified_local_dependency_visible(
 			self,
 			run,

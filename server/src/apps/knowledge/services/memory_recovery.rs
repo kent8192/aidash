@@ -1,5 +1,5 @@
 //! Independent external anti-rollback ledger lifecycle for Built-in Memory revocation fences.
-//! Legacy Hindsight unit/history/candidate archive recovery is retired (ADR 0217/0218).
+//! Legacy Hindsight unit/history/candidate archive recovery is retired (ADR 0242).
 use crate::apps::knowledge::repositories::recovery::{self, FileRecovery};
 use crate::{Error, Result, store::Store};
 use aidash_application::ports::memory::MemoryRecovery;
@@ -70,7 +70,7 @@ pub async fn reconstruct(store: &Store, directory: &Path) -> Result<Head> {
 /// Explicit initialization of the external anti-rollback ledger.
 pub async fn initialize(store: &Store, directory: PathBuf) -> Result<Store> {
 	let recovery = external(store, &directory)?;
-	recovery.initialize(&[]).await?;
+	recovery.initialize().await?;
 	attach(store.clone(), directory).await
 }
 

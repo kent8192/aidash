@@ -4,7 +4,6 @@ import { Textarea } from "../components/ui/textarea";
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type {
-  Evidence,
   RemoteSemanticStatus,
   RemoteSemanticProvenance,
   RemoteSemanticFailure,
@@ -100,9 +99,6 @@ export function RemoteRunManagement({
       {state.may_control && !terminal && (
         <ContextRecoveryDiagnostics state={state} control={state.control} />
       )}
-      {state.may_control && state.memory_cleanup && (
-        <CleanupMessage state={state.memory_cleanup.state} />
-      )}
       {state.may_control && !terminal && (
         <div className="flex min-w-0 flex-wrap gap-2">
           {state.control === "ACTIVE" && (
@@ -158,22 +154,6 @@ export function RemoteRunManagement({
         )}
       {error && <Alert>{error}</Alert>}
     </section>
-  );
-}
-
-function CleanupMessage({ state }: { state: string }) {
-  const { locale } = useI18n();
-  const ja = locale === "ja-JP";
-  const labels: Record<string, [string, string]> = {
-    pending: ["Scheduled", "予定済み"],
-    purged: ["Removed", "除去済み"],
-    failed: ["Failed", "失敗"],
-  };
-  return (
-    <Hint role="status">
-      {ja ? "受信コピーの清掃" : "Receiver copy cleanup"}:{" "}
-      {labels[state]?.[ja ? 1 : 0] ?? state}
-    </Hint>
   );
 }
 
@@ -248,7 +228,6 @@ const states: Record<string, [string, string]> = {
   paused: ["Paused", "一時停止"],
   invalidated: ["Sources changed", "参照元が変更済み"],
   cancelled: ["Cancelled", "中止済み"],
-  no_space: ["No space in the context budget", "コンテキスト予算に収まらない"],
 };
 
 export function RemoteMemoryStatus({
@@ -296,35 +275,12 @@ export function RemoteMemoryStatus({
       {status.reason && (
         <Hint role="status">{semanticReasons[status.reason][language]}</Hint>
       )}
-      {status.body_cleanup && <CleanupMessage state={status.body_cleanup} />}
       {details.length > 0 && <Facts items={details} />}
       {status.state !== "disabled" && !status.reason && (
         <RemoteMemoryProvenance url={provenanceUrl} />
       )}
     </section>
   );
-}
-
-function memoryEvidenceReference(source: Evidence): string {
-  switch (source.kind) {
-    case "journal_range":
-      return `${source.kind}: ${source.run_id} #${source.from_seq}–${source.through_seq}`;
-    case "external_call":
-      return `${source.kind}: ${source.run_id} · ${source.key}`;
-    case "drive_file":
-      return `${source.kind}: ${source.file.entry_id} · v${source.file.version}`;
-    case "publication":
-    case "unit":
-    case "message":
-    case "deliverable":
-    case "human_response":
-    case "run":
-      return `${source.kind}: ${source.id} · r${source.revision}`;
-    default: {
-      const exhaustive: never = source;
-      return exhaustive;
-    }
-  }
 }
 
 export function RemoteMemoryProvenance({ url }: { url: string }) {
@@ -417,64 +373,6 @@ export function RemoteMemoryProvenance({ url }: { url: string }) {
               ))}
             </ul>
           </div>
-          {(receipt.memory ?? []).map((bank) => (
-            <div
-              key={JSON.stringify(bank.bank)}
-              className="grid min-w-0 gap-1.5"
-            >
-              <h5 className={label}>
-                {bank.bank.participant
-                  ? ja
-                    ? "Homeの私有記憶"
-                    : "Private Home memory"
-                  : ja
-                    ? "Homeの共有記憶"
-                    : "Shared Home memory"}{" "}
-                · {states[bank.state]?.[ja ? 1 : 0] ?? bank.state}
-              </h5>
-              <p className="min-w-0 font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]">
-                <code>{bank.bank.participant ?? bank.bank.workspace}</code> ·{" "}
-                {bank.provider.id}@{bank.provider.version}
-              </p>
-              <ul className="grid min-w-0 divide-y divide-border border-y border-border">
-                {bank.units.map((unit) => (
-                  <li key={unit.id} className={row}>
-                    <span>
-                      <code className="font-mono text-foreground">
-                        {unit.id}
-                      </code>{" "}
-                      · r{unit.revision} · {unit.kind}
-                    </span>
-                    <p>
-                      {unit.verification === "unverified"
-                        ? ja
-                          ? "未検証"
-                          : "Unverified"
-                        : unit.verification === "supported"
-                          ? ja
-                            ? "参照元の裏付けあり"
-                            : "Supported by sources"
-                          : ja
-                            ? "矛盾あり"
-                            : "Contradicted"}
-                    </p>
-                    <code className="font-mono text-faint">
-                      {unit.content_digest}
-                    </code>
-                    <ul className="grid min-w-0 gap-0.5 border-l border-border pl-2">
-                      {unit.evidence.map((source, index) => (
-                        <li key={index}>
-                          <code className="font-mono">
-                            {memoryEvidenceReference(source)}
-                          </code>
-                        </li>
-                      ))}
-                    </ul>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          ))}
           {receipt.allowances?.length > 0 && (
             <div className="grid min-w-0 gap-1.5">
               <h5 className={label}>

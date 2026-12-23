@@ -51,14 +51,19 @@ impl CopyPhases for Script {
 		self.ran.push("admit");
 		Ok(self.answer.clone().map_or(Ok(()), Err))
 	}
-	async fn open(&mut self, _: &()) -> Result<()> {
+	async fn open(&mut self, _: &mut aidash_application::OutsideTx, _: &()) -> Result<()> {
 		self.ran.push("open");
 		if self.open_fails {
 			return Err(Error::NotFound("Drive file bytes not found".into()));
 		}
 		Ok(())
 	}
-	async fn stream(&mut self, _: &(), _: ()) -> Result<u64> {
+	async fn stream(
+		&mut self,
+		_: &mut aidash_application::OutsideTx,
+		_: &(),
+		_: (),
+	) -> Result<u64> {
 		self.ran.push("stream");
 		if self.stream_fails {
 			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
@@ -71,7 +76,7 @@ impl CopyPhases for Script {
 			.clone()
 			.ok_or_else(|| Error::Conflict("RUN_NOT_ACTIVE".into()))
 	}
-	async fn empty(&mut self, _: &()) -> Result<()> {
+	async fn empty(&mut self, _: &mut aidash_application::OutsideTx, _: &()) -> Result<()> {
 		self.ran.push("empty");
 		Ok(())
 	}
@@ -83,7 +88,11 @@ async fn a_completed_copy_keeps_its_bytes() {
 		completion: Some(json!({"status": "completed"})),
 		..Default::default()
 	};
-	let value = three_phases(&mut script).await.unwrap();
+	let value = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| three_phases(outside, &mut script).await,
+	))
+	.await
+	.unwrap();
 	assert_eq!(value["status"], "completed");
 	assert_eq!(script.ran, ["admit", "open", "stream", "complete"]);
 }
@@ -94,7 +103,11 @@ async fn an_answer_at_admission_copies_nothing() {
 		answer: Some(copy_would_disclose()),
 		..Default::default()
 	};
-	let value = three_phases(&mut script).await.unwrap();
+	let value = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| three_phases(outside, &mut script).await,
+	))
+	.await
+	.unwrap();
 	assert_eq!(value, copy_would_disclose());
 	assert_eq!(script.ran, ["admit"]);
 }
@@ -106,7 +119,11 @@ async fn a_copy_refused_on_its_second_admission_is_emptied() {
 		completion: Some(copy_would_disclose()),
 		..Default::default()
 	};
-	let value = three_phases(&mut script).await.unwrap();
+	let value = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| three_phases(outside, &mut script).await,
+	))
+	.await
+	.unwrap();
 	assert_eq!(value, copy_would_disclose());
 	assert_eq!(script.ran, ["admit", "open", "stream", "complete", "empty"]);
 }
@@ -120,7 +137,13 @@ async fn a_copy_that_fails_after_its_bytes_began_is_emptied(#[case] stream_fails
 		stream_fails,
 		..Default::default()
 	};
-	assert!(three_phases(&mut script).await.is_err());
+	assert!(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| three_phases(outside, &mut script).await,
+		))
+		.await
+		.is_err()
+	);
 	assert_eq!(script.ran.last(), Some(&"empty"));
 }
 
@@ -130,6 +153,12 @@ async fn a_copy_that_could_not_open_its_file_leaves_an_earlier_copy_alone() {
 		open_fails: true,
 		..Default::default()
 	};
-	assert!(three_phases(&mut script).await.is_err());
+	assert!(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| three_phases(outside, &mut script).await,
+		))
+		.await
+		.is_err()
+	);
 	assert_eq!(script.ran, ["admit", "open"]);
 }

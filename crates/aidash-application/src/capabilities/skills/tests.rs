@@ -138,9 +138,8 @@ fn metadata() -> SkillMetadata {
 
 mod exposure {
 	use super::*;
-	use crate::ports::capabilities::files::{
-		Action, FileScopePort, Limits as FileLimits, VerifiedFile,
-	};
+	use crate::capabilities::files::stored::{Attempt, StoredAnswer, StoredQuery};
+	use crate::ports::capabilities::files::{Action, FileScopePort, Limits as FileLimits};
 	use aidash_domain::{
 		RunControl, RunPhase,
 		capabilities::records::Record,
@@ -161,6 +160,68 @@ mod exposure {
 		required: Vec<String>,
 		reads: Vec<Uuid>,
 		denied: BTreeSet<Uuid>,
+		/// Whether the owner has read what a call asks for.
+		draws: bool,
+	}
+	impl Scope {
+		fn bytes_of(&mut self, file: &FileEntry) -> Result<Vec<u8>> {
+			self.reads.push(file.file_id);
+			if self.denied.contains(&file.file_id) {
+				return Err(Error::Forbidden);
+			}
+			Ok(self
+				.stored
+				.get(&file.file_id)
+				.unwrap_or_else(|| &self.files[&file.path])
+				.clone())
+		}
+	}
+	/// A call whose bytes the owner has read.
+	async fn invoke(
+		scope: &mut dyn SkillScope,
+		run: &RunMetadata,
+		name: &str,
+		input: Value,
+	) -> Result<Value> {
+		super::super::invoke(scope, run, name, input)
+			.await
+			.map(done)
+	}
+	fn done<T>(attempt: Attempt<T>) -> T {
+		match attempt {
+			Attempt::Done(value) => value,
+			Attempt::Read(_) => panic!("the bytes were read"),
+		}
+	}
+	async fn context(scope: &mut Scope, run: &RunMetadata) -> Result<String> {
+		super::super::context(scope, run).await.map(done)
+	}
+	async fn context_items(scope: &mut Scope, run: &RunMetadata) -> Result<Vec<ContextItem>> {
+		super::super::context_items(scope, run).await.map(done)
+	}
+	async fn direct(scope: &mut Scope, run: &RunMetadata) -> Result<Vec<DirectSkill>> {
+		super::super::direct(scope, run).await.map(done)
+	}
+	async fn direct_body(
+		scope: &mut Scope,
+		run: &RunMetadata,
+		skill_id: Uuid,
+		digest: &str,
+	) -> Result<Option<String>> {
+		super::super::direct_body(scope, run, skill_id, digest)
+			.await
+			.map(done)
+	}
+	async fn direct_file(
+		scope: &mut Scope,
+		run: &RunMetadata,
+		skill_id: Uuid,
+		digest: &str,
+		path: &str,
+	) -> Result<Option<Vec<u8>>> {
+		super::super::direct_file(scope, run, skill_id, digest, path)
+			.await
+			.map(done)
 	}
 	#[async_trait::async_trait]
 	impl FileScopePort for Scope {
@@ -213,14 +274,22 @@ mod exposure {
 			_: &mut Area,
 			_: Value,
 			_: &str,
-		) -> Result<Value> {
+		) -> Result<Attempt<Value>> {
 			panic!("unexpected execute effect")
 		}
 		async fn output(&mut self, _: &Area, _: Uuid) -> Result<Option<(String, i64, String)>> {
 			panic!("unexpected output effect")
 		}
-		async fn open(&mut self, _: &FileEntry) -> Result<Box<dyn VerifiedFile>> {
-			panic!("unexpected open effect")
+		/// The owner reads what a call asks for before the call is made again.
+		fn stored(&mut self, query: &StoredQuery) -> Result<Option<StoredAnswer>> {
+			if !self.draws {
+				return Ok(None);
+			}
+			let mut files = BTreeMap::new();
+			for file in query.files() {
+				files.insert(file.file_id, self.bytes_of(file)?);
+			}
+			Ok(Some(StoredAnswer::Files(files)))
 		}
 		async fn unusable_references(&mut self, _: &[Uuid]) -> Result<BTreeSet<Uuid>> {
 			panic!("unexpected unusable_references effect")
@@ -235,15 +304,7 @@ mod exposure {
 	#[async_trait::async_trait]
 	impl SkillScope for Scope {
 		async fn read_skill_file(&mut self, file: &FileEntry) -> Result<Vec<u8>> {
-			self.reads.push(file.file_id);
-			if self.denied.contains(&file.file_id) {
-				return Err(Error::Forbidden);
-			}
-			Ok(self
-				.stored
-				.get(&file.file_id)
-				.unwrap_or_else(|| &self.files[&file.path])
-				.clone())
+			self.bytes_of(file)
 		}
 		async fn put_skill(&mut self, _: Uuid, bytes: &[u8]) -> Result<(Uuid, String)> {
 			let id = Uuid::new_v4();
@@ -330,13 +391,21 @@ mod exposure {
 			required: vec![],
 			reads: vec![],
 			denied: BTreeSet::new(),
+			draws: true,
 		}
 	}
+	/// The values two OCR Readers sent on 2026-12-17 (#1844): the first 29 and
+	/// 37 hex digits of the pinned digest, then invented characters.
+	const READER_DIGESTS: [&str; 2] = [
+		"sha256:3650088552cd4d781f41cdd481a1c147a4be8caf",
+		"sha256:3650088552cd4d781f41cdd481a1c56c1a147b5d4dc?",
+	];
+
 	#[rstest::rstest]
 	#[case::load("skill_load", "expected_digest", "SKILL.md", 1)]
 	#[case::read("skill_read", "digest", "guide.md", 0)]
 	#[tokio::test]
-	async fn correcting_a_skill_digest_still_requires_the_listed_pin(
+	async fn a_pinned_skill_is_selected_by_its_id_without_copying_a_digest(
 		#[case] operation: &str,
 		#[case] field: &str,
 		#[case] path: &str,
@@ -350,37 +419,153 @@ mod exposure {
 		let mut scope = scope(false, &skill);
 		let run = run();
 		let binding = scope.snapshot.operation(operation).unwrap().clone();
+		let listed = invoke(&mut scope, &run, "skill_list", json!({}))
+			.await
+			.unwrap();
+		assert_eq!(listed["skills"][0]["skill_id"], json!(skill.skill_id));
+		assert_eq!(listed["skills"][0].get("digest"), None);
+
 		let mut input = json!({"skill_id":skill.skill_id});
 		if operation == "skill_read" {
 			input["path"] = json!(path);
 		}
-		input[field] = json!("sha256:??");
-		assert!(matches!(validate_bound_input(&binding, &input),
-			Err(Error::Invalid(code)) if code == "INVALID_SKILL_DIGEST"));
-
-		input[field] = json!(digest(&json!("stale")));
-		validate_bound_input(&binding, &input).unwrap();
-		assert!(
-			matches!(invoke(&mut scope, &run, operation, input.clone()).await,
-			Err(Error::Conflict(code)) if code == "SKILL_CONTENT_CHANGED")
-		);
+		for sent in READER_DIGESTS {
+			let mut copied = input.clone();
+			copied[field] = json!(sent);
+			assert!(matches!(validate_bound_input(&binding, &copied),
+				Err(Error::Invalid(code)) if code == "INVALID_SKILL_DIGEST"));
+		}
+		let mut stale = input.clone();
+		stale[field] = json!(digest(&json!("stale")));
+		validate_bound_input(&binding, &stale).unwrap();
+		assert!(matches!(invoke(&mut scope, &run, operation, stale).await,
+			Err(Error::Invalid(code)) if code == "SKILL_CONTENT_CHANGED"));
 		assert!(scope.reads.is_empty());
-		assert_eq!(scope.updates, 0);
 
-		let listed = invoke(&mut scope, &run, "skill_list", json!({}))
+		validate_bound_input(&binding, &input).unwrap();
+		let result = invoke(&mut scope, &run, operation, input.clone())
 			.await
 			.unwrap();
-		assert_eq!(listed["skills"][0]["skill_id"], input["skill_id"]);
-		input[field] = listed["skills"][0]["digest"].clone();
-		validate_bound_input(&binding, &input).unwrap();
-		let result = invoke(&mut scope, &run, operation, input).await.unwrap();
 		assert_eq!(result["path"], path);
 		assert_eq!(
 			result["content"],
 			std::str::from_utf8(&scope.files[path]).unwrap()
 		);
-		assert_eq!(scope.reads.len(), 1);
-		assert_eq!(scope.updates, updates);
+		assert!(!result.to_string().contains(r#""digest":"#));
+		if operation == "skill_load" {
+			assert!(matches!(
+				serde_json::from_value::<SkillLoadOutcome>(result.clone()).unwrap(),
+				SkillLoadOutcome::Pinned(_)
+			));
+		} else {
+			assert!(matches!(
+				serde_json::from_value::<SkillReadOutcome>(result.clone()).unwrap(),
+				SkillReadOutcome::Text { release: None, .. }
+			));
+		}
+		assert_eq!(result.get("digest"), None);
+		assert_eq!(result["skill"].get("digest"), None);
+		if let Some(files) = result["files"].as_array() {
+			assert!(files.iter().all(|file| file.get("digest").is_none()));
+		}
+		let mut exact = input;
+		exact[field] = json!(skill.digest);
+		invoke(&mut scope, &run, operation, exact).await.unwrap();
+		assert_eq!(scope.reads.len(), 2);
+		assert_eq!(scope.updates, 2 * updates);
+	}
+
+	#[tokio::test]
+	async fn binary_skill_read_exposes_only_public_file_metadata() {
+		let skill = metadata();
+		let mut scope = scope(false, &skill);
+		scope.files.insert("guide.md".into(), vec![0xff]);
+		let value = invoke(
+			&mut scope,
+			&run(),
+			"skill_read",
+			json!({"skill_id":skill.skill_id,"path":"guide.md"}),
+		)
+		.await
+		.unwrap();
+		assert_eq!(value["metadata"]["path"], "guide.md");
+		assert_eq!(value["encoding"], "binary");
+		assert!(!value.to_string().contains(r#""digest":"#));
+		assert!(scope.pinned.to_string().contains(r#""digest":"#));
+	}
+
+	#[tokio::test]
+	async fn digest_free_pinned_skill_read_is_referenced_in_v5() {
+		use aidash_domain::{
+			context::{Context, ContextEvent},
+			projection::{
+				ProjectionVersion,
+				native::{NativeMessage, native_context},
+				rollout::{Features, Pin},
+			},
+			provider::ToolCall,
+		};
+		let mut ctx = Context {
+			native_revision: ProjectionVersion::NativeV5,
+			cache_pin: Some(Pin {
+				features: Features {
+					tool_results: true,
+					rendering: true,
+					..Default::default()
+				},
+				task_state: false,
+				salt_version: 1,
+			}),
+			..Default::default()
+		};
+		let skill = metadata();
+		let mut scope = scope(false, &skill);
+		let run = run();
+		let args = json!({"skill_id":skill.skill_id,"path":"guide.md"});
+		let full = invoke(&mut scope, &run, "skill_read", args.clone())
+			.await
+			.unwrap();
+		let repeat = invoke(&mut scope, &run, "skill_read", args.clone())
+			.await
+			.unwrap();
+		assert!(!full.to_string().contains("digest"));
+		let mut changed = full.clone();
+		changed["content"] = json!("different".repeat(500));
+		for (id, result) in [
+			("one", full.clone()),
+			("two", repeat),
+			("three", changed.clone()),
+		] {
+			ctx.push(ContextEvent::Assistant {
+				epoch: ctx.history.len() as i64,
+				text: String::new(),
+				calls: vec![id.into()],
+				reasoning: None,
+				provider_activity: vec![],
+			});
+			ctx.push(ContextEvent::tool(
+				ToolCall {
+					id: id.into(),
+					name: "skill_read".into(),
+					arguments: args.clone(),
+				},
+				result,
+			));
+		}
+		let results: Vec<_> = native_context(&ctx, &json!({}))
+			.history
+			.into_iter()
+			.filter_map(|message| match message {
+				NativeMessage::Tool { envelope, .. } => Some(envelope.content),
+				_ => None,
+			})
+			.collect();
+		assert_eq!(results.len(), 3);
+		assert_eq!(results[0], full);
+		assert_eq!(results[1]["same_as_journal_seq"], 2);
+		assert!(results[1].get("content").is_none());
+		assert!(!results[1].to_string().contains("digest"));
+		assert_eq!(results[2], changed);
 	}
 
 	#[tokio::test]
@@ -421,9 +606,8 @@ mod exposure {
 			ledger_worker_ready: true,
 			control_revision: 0,
 			control_source: Default::default(),
-			error: None,
+			causes: Default::default(),
 			lease_owner: None,
-			lease_until: None,
 			updated_at: chrono::Utc::now(),
 		}
 	}
@@ -644,18 +828,20 @@ mod exposure {
 		}
 		scope.pinned = json!(pinned);
 		let run = run();
+		// The legacy listing leaves digests out; deferred selection still needs them.
+		let listed = |skill: &SkillMetadata| {
+			if deferred {
+				serde_json::to_string(skill).unwrap()
+			} else {
+				let mut value = json!(skill);
+				value.as_object_mut().unwrap().remove("digest");
+				serde_json::to_string(&value).unwrap()
+			}
+		};
 		let expected_items = [
-			format!(
-				"{}\n{}\n",
-				serde_json::to_string(&skills[0]).unwrap(),
-				bodies[0]
-			),
-			format!(
-				"{}\n{}\n",
-				serde_json::to_string(&skills[1]).unwrap(),
-				bodies[1]
-			),
-			format!("{}\n", serde_json::to_string(&skills[2]).unwrap()),
+			format!("{}\n{}\n", listed(&skills[0]), bodies[0]),
+			format!("{}\n{}\n", listed(&skills[1]), bodies[1]),
+			format!("{}\n", listed(&skills[2])),
 		];
 		let expected_context = format!(
 			"\nPinned Skills (select by UUID and origin; use skill_load):\n{}{}{}",
@@ -674,6 +860,14 @@ mod exposure {
 			assert_eq!(&item.text, expected);
 		}
 		assert_eq!(text, expected_context);
+		// Nothing is read under the Run's authority, and one request names every
+		// loaded body.
+		scope.draws = false;
+		let Attempt::Read(query) = super::super::context(&mut scope, &run).await.unwrap() else {
+			panic!("the bodies were not read yet")
+		};
+		assert_eq!(query.files().len(), 2);
+		scope.required.pop();
 		assert_eq!(scope.updates, 0);
 		assert_eq!(scope.required.len(), 2);
 		for required in &scope.required {

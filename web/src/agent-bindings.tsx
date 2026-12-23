@@ -66,27 +66,43 @@ export function hasInstructionalBinding(
     );
   });
 }
+/** The removable tools of `DEFAULT_TOOLS` in aidash-domain, in its order.
+ * `scripts/static_checks.py registry-policies` compares the two. */
 export const defaults = [
-  "workspace_observe",
-  "workspace_wait",
+  "connection_request",
+  "thread_observe",
+  "thread_search",
+  "task_wait",
   "skill_list",
   "skill_load",
   "skill_read",
   "file_search",
+  "drive_search",
+  "drive_copy",
   "file_read",
   "task_create",
   "task_delegate",
   "agent_discover",
   "deliverable_note",
-  "workspace_message",
-  "memory_mutate",
-  "memory_recall",
-  "memory_reflect",
+  "thread_message",
+  "attachment_copy",
   // The core capability `schedules` (#557), on by default.
   "duty_create",
   "duty_list",
   "duty_update",
   "duty_delete",
+];
+/** The Preinstalled Memory tools an Agent can remove (ADR 0241). */
+const memoryTools = ["memory_lookup", "memory_edit"];
+/** Saved Agents can name a removed tool as it was called before #1008. */
+const formerNames: Record<string, string> = {
+  workspace_observe: "thread_observe",
+  workspace_search: "thread_search",
+  workspace_message: "thread_message",
+  workspace_wait: "task_wait",
+};
+export const removedTools = (names: readonly string[] = []): string[] => [
+  ...new Set(names.map((name) => formerNames[name] ?? name)),
 ];
 export const coordinatorDefaults = [
   "task_create",
@@ -172,7 +188,7 @@ export function AgentBindings({
         )
       : undefined) ?? `${t("unavailableEntity")} · ${binding.target.version}`;
   const bindings = value.bindings ?? [];
-  const removed = value.remove_default ?? [];
+  const removed = removedTools(value.remove_default);
   const requiredDefaults = (selected: Binding[]) => [
     ...(selected.some((binding) => binding.kind === "skill") ||
     hasInstructionalBinding(
@@ -377,11 +393,11 @@ export function AgentBindings({
       <Group nested legend={ja ? "組み込みツール" : "Built-in tools"}>
         <Hint>
           {ja
-            ? "すべてのエージェントが最初から持つツールです。チェックを外すとこのエージェントから外れます。workspace_read と human_request は常に含まれ、灰色の項目は今の設定で必要なため外せません。"
-            : "Every Agent starts with these tools. Clear one to remove it from this Agent. workspace_read and human_request are always included. Grayed-out tools are required by the current setup."}
+            ? "すべてのエージェントが最初から持つツールです。チェックを外すとこのエージェントから外れます。thread_read と human_request は常に含まれ、灰色の項目は今の設定で必要なため外せません。"
+            : "Every Agent starts with these tools. Clear one to remove it from this Agent. thread_read and human_request are always included. Grayed-out tools are required by the current setup."}
         </Hint>
         <div className="grid min-w-0 gap-x-4 gap-y-1.5 sm:grid-cols-2">
-          {defaults.map((name) => (
+          {[...defaults, ...memoryTools].map((name) => (
             <Check
               key={name}
               className="font-mono text-xs"
@@ -413,26 +429,10 @@ export function nativeMemoryProvider(
     kind: string;
     config: Record<string, unknown>;
   }[],
-  requireReads = false,
 ): { id: string; version: string } | undefined {
   const bindings = (config?.bindings ?? []) as Binding[];
   const removed = (config?.remove_default ?? []) as string[];
-  const reads = ["memory_recall", "memory_reflect"];
-  if (
-    requireReads &&
-    reads.every((operation) => removed.includes(operation)) &&
-    !bindings.some(
-      (binding) =>
-        binding.kind === "tool" &&
-        entries.some(
-          (entry) =>
-            entry.id === binding.target.id &&
-            entry.version === binding.target.version &&
-            reads.includes(String(entry.config.operation)),
-        ),
-    )
-  )
-    return undefined;
+  if (removed.includes("memory_lookup")) return undefined;
   const provider = bindings.find(
     (binding) =>
       binding.kind === "memory" &&

@@ -40,12 +40,34 @@ pub(crate) async fn authorize_direction(
 
 pub mod findings;
 mod jobs;
-pub use jobs::files::{read_part as read_material_part, resolve as resolve_material};
+pub mod observations;
+pub use jobs::files::{
+	MaterialPartPlan, MaterialPlan, ScratchPart, finish_material, prepare_material,
+	prepare_part as prepare_material_part, scratch_material,
+};
 pub use jobs::{
-	Continuation, ExternalAgentGateway, ResolvedMaterial, TransferFile, admit, cancel, login_job,
-	replay_job, replayed_records, view,
+	Continuation, DirectSeatAdmission, ExternalAgentGateway, ResolvedMaterial, TransferFile, admit,
+	admit_direct_seat, cancel, gateway_key_owner, login_job, replay_job, replayed_records, view,
 };
 pub(crate) use jobs::{reconcile, runner_acknowledgement};
+
+/// Where the receipt says why the Run no longer waits for the allowance.
+pub const ALLOWANCE_RESUME_REASON: &str = "allowance_resume_reason";
+
+/// The refused Operation whose receipt the Run in `resume` waits with.
+pub fn allowance_operation(resume: &aidash_domain::ToolCallState) -> Option<uuid::Uuid> {
+	let receipt = resume.wait_result.as_ref()?;
+	serde_json::from_value(receipt["operation_id"].clone()).ok()
+}
+
+/// The refused Operation whose allowance the Run in `progress` waited for before.
+pub fn left_allowance_wait(progress: &aidash_domain::ToolCallState) -> Option<uuid::Uuid> {
+	progress
+		.wait_result
+		.as_ref()?
+		.get(ALLOWANCE_RESUME_REASON)?;
+	allowance_operation(progress)
+}
 
 /// An External Agent product label for deployment metrics.
 pub fn metric_product(product: Option<&str>) -> &'static str {

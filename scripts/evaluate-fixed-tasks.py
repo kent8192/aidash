@@ -42,7 +42,7 @@ import urllib.request
 import uuid
 
 from workload_fixture import prepare_services, issuer_environment
-from administrator_fixture import administrator_identity, issue_administrator
+from administrator_fixture import administrator_identity, fixture_migration, issue_administrator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fixed_task_evaluation as evaluation  # noqa: E402
@@ -249,16 +249,20 @@ def node(binary, environment, log_path):
                     child.wait(timeout=10)
 
 
-def settings_directory(private, cache_salt):
+def fixture_settings(private):
     settings = private / "settings"
     settings.mkdir(mode=0o700)
+    cache_salt = secrets.token_hex(32)
     template = (ROOT / "server/settings/base.example.toml").read_text().replace(
         "allowed_hosts = []", 'allowed_hosts = ["127.0.0.1", "localhost"]')
+    template = template.replace("[core]", '[core]\nsecret_key = "${FIXED_TASK_CORE_SECRET}"\nbase_dir = '
+                                + json.dumps(str(ROOT / "server")), 1)
     template += f'\n[cache_salt]\ncurrent = 1\n\n[[cache_salt.keys]]\nversion = 1\nsecret = "{cache_salt}"\n'
     (settings / "base.toml").write_text(template)
     (settings / "base.toml").chmod(0o600)
     (settings / "local.toml").write_text("")
-    return settings
+    return {"REINHARDT_ENV": "local", "REINHARDT_SETTINGS_DIR": str(settings),
+            "FIXED_TASK_CORE_SECRET": secrets.token_hex(32)}
 
 
 def fixture_ledger_endpoint(fixture_endpoint, override):
@@ -279,7 +283,7 @@ def fixture_ledger_endpoint(fixture_endpoint, override):
     return override
 
 
-def local_usage_reader_for(database_url, container=None):
+def local_usage_reader_for(database_url, container=None, diagnostics_binary=None):
     """Read only the specified Run from a loopback PostgreSQL bench using psql."""
     parsed = urllib.parse.urlsplit(database_url)
     if (parsed.scheme not in ("postgres", "postgresql") or parsed.hostname not in ("localhost", "127.0.0.1", "::1")
@@ -309,12 +313,26 @@ def local_usage_reader_for(database_url, container=None):
         names = [*connection, "PGOPTIONS"]
         command = ["docker", "exec", "-i", *[part for name in names for part in ("-e", name)], container, *command]
 
+    # A binary from the instrumented revision emits the authorized Query
+    # statement. Legacy controls without that table keep their original read.
+    diagnostic_query = None
+    placeholder = str(uuid.UUID(int=0))
+    if diagnostics_binary:
+        document = json.loads(checked([str(Path(diagnostics_binary).resolve(strict=True)),
+                                      "diagnostics", "evaluation"], cwd=ROOT / "server",
+                                     env={"PATH": os.environ["PATH"], "TOKIO_WORKER_THREADS": "2"}))
+        diagnostic_query = document["inference_usage_for_run"]
+        if diagnostic_query.count(placeholder) != 1:
+            raise ValueError("invalid Run diagnostic template")
+
     def read(run_id):
         run_id = str(uuid.UUID(run_id))
         query = ("SELECT row_to_json(u) FROM (SELECT attempt_id, run_id, created_at, purpose, outcome, "
                  "input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, "
                  "estimated_tokens, cost_nanocredits FROM inference_usage "
                  f"WHERE run_id = '{run_id}'::uuid ORDER BY created_at, attempt_id) u;\n")
+        if diagnostic_query:
+            query = diagnostic_query.replace(placeholder, run_id) + ";\n"
         env = {"PATH": os.environ.get("PATH", ""), **connection,
                "PGOPTIONS": "-c default_transaction_read_only=on -c statement_timeout=30000"}
         try:
@@ -328,138 +346,74 @@ def local_usage_reader_for(database_url, container=None):
     return read
 
 
-def usage_reader_for(postgres, database, query):
-    """Read one Run's Usage Records from the disposable database.
+def fixture_usage_by_run(postgres, database, query, memory_query=None):
+    """Group disposable Usage Records by Run and charge each extraction once."""
+    statements = query + ";\n"
+    if memory_query:
+        # Use one snapshot. The Memory attempt identifies sources, never
+        # another charge. The matching Inference Usage owns all counts.
+        statements = ("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\n"
+                      + statements + memory_query + ";\nCOMMIT;\n")
 
-    The query selects every record of this invocation's own database, so it
-    needs no SQL parameter; the Run is selected here by its identifier.
-    """
+    try:
+        output = checked(["docker", "exec", "-i", postgres, "psql", "-U", "aidash",
+                          "-d", database, "-qtA", "-v", "ON_ERROR_STOP=1"], input=statements,
+                         timeout=USAGE_READ_TIMEOUT)
+    except subprocess.CalledProcessError as error:
+        # The message lands in runs[].error: keep the exit status and a redacted stderr tail only.
+        tail = " | ".join((error.stderr or "").strip().splitlines()[-3:])
+        raise RuntimeError("usage record read failed (exit "
+                           f"{error.returncode}): {evaluation.redact_secrets(tail)[:300]}") from None
+    except subprocess.TimeoutExpired:
+        # A stalled Docker or PostgreSQL must not hold the worker forever; the Run records the failure.
+        raise RuntimeError(f"usage record read timed out after {USAGE_READ_TIMEOUT}s") from None
+    rows = [json.loads(line) for line in output.splitlines() if line.strip()]
+    sources = {row["attempt_id"]: row["source_run_ids"] for row in rows if "source_run_ids" in row}
+    records = {}
+    for row in rows:
+        if "source_run_ids" in row:
+            continue
+        owner = row["run_id"]
+        if owner is None and row["purpose"] == "auxiliary" and memory_query:
+            owners = sources.get(row["attempt_id"])
+            if not isinstance(owners, list) or not owners or not owners[0]:
+                raise ValueError("missing Memory source for a fixture attempt")
+            if len(owners) != 1:
+                raise ValueError("shared Memory work requires campaign-level accounting")
+            owner = owners[0]
+            row = dict(row, source_run_ids=owners)
+        if owner is not None:
+            records.setdefault(owner, []).append(row)
+    return records
+
+
+def usage_reader_for(postgres, database, query, memory_query=None):
     def read(run_id):
-        try:
-            output = checked(["docker", "exec", "-i", postgres, "psql", "-U", "aidash",
-                              "-d", database, "-tA", "-v", "ON_ERROR_STOP=1"], input=query + ";\n",
-                             timeout=USAGE_READ_TIMEOUT)
-        except subprocess.CalledProcessError as error:
-            # The message lands in runs[].error: keep the exit status and a redacted stderr tail only.
-            tail = " | ".join((error.stderr or "").strip().splitlines()[-3:])
-            raise RuntimeError("usage record read failed (exit "
-                               f"{error.returncode}): {evaluation.redact_secrets(tail)[:300]}") from None
-        except subprocess.TimeoutExpired:
-            # A stalled Docker or PostgreSQL must not hold the worker forever; the Run records the failure.
-            raise RuntimeError(f"usage record read timed out after {USAGE_READ_TIMEOUT}s") from None
-        records = (json.loads(line) for line in output.splitlines() if line.strip())
-        return [record for record in records if record["run_id"] == run_id]
+        return fixture_usage_by_run(postgres, database, query, memory_query).get(run_id, [])
     return read
 
 
-def memory_matrix_deterministic(api, experiment, corpus, memory_corpus, model_refs, fixture_url, skip_rust,
-                                evidence_timeout, source_drift):
-    """Execute deterministic memory scenarios once per memory variant, each in an isolated bank."""
-    executed = {}
-    api_scenarios = [item for item in memory_corpus["scenarios"] if item["evidence"] == "deterministic-api"]
-    roles = {"model": {"id": model_refs["standard"]["id"], "version": "1.0.0"}}
-    try:
-        embedding_config = {"provider": "openai_compatible", "endpoint": fixture_url + "/v1",
-                            "model": f"{experiment.prefix}-embedding", "model_version": "1", "dimensions": 8}
-        embedding = experiment.register("embedding", f"{experiment.prefix}-embedding", embedding_config)
-        roles["embedding"] = {"id": embedding["id"], "version": "1.0.0"}
-        for kind, identifier, config in (("reranker", "reranker", {"provider": "rrf"}),
-                                         ("tokenizer", "tokenizer", {"provider": "utf8_upper_bound"})):
-            registered = experiment.register(kind, f"{experiment.prefix}-{identifier}", config)
-            roles[kind] = {"id": registered["id"], "version": "1.0.0"}
-        variants = []
-        for variant in memory_corpus["variants"]:
-            provider = experiment.register("memory", f"{experiment.prefix}-memory-{variant['id']}",
-                                           runner.memory_policy(roles, variant))
-            agent = experiment.register("agent", f"{experiment.prefix}-memory-agent-{variant['id']}", {
-                "model": roles["model"], "instructions": "Memory scenario participant.",
-                "bindings": [{"kind": "memory", "target": experiment.ref(provider["id"]), "narrow": {}}],
-                "remove_default": ["file_search", "file_read"]})
-            variants.append((variant, provider, agent))
-    except runner.ApiError as error:
-        detail = f"native memory setup failed: {str(error)[:300]}"
-        return {item["id"]: {"status": "error", "variants": [], "checks": [], "detail": detail} for item in api_scenarios}
-    for scenario in api_scenarios:
-        results = []
-        checks = []
-        for variant, provider, agent in variants:
-            try:
-                thread = api.post("/api/threads", {"title": f"{experiment.prefix} memory {scenario['id']} "
-                                                            f"{variant['id']}"},
-                                  experiment.token)["id"]
-                # Memory banks require an enabled Thread index (enabled per Thread); its embeddings
-                # come from the fixture.
-                api.post(f"/api/threads/{thread}/semantic/index", {"expected_revision": 0, "spec": {
-                    "embedding": embedding_config, "vector": {"provider": "postgres", "endpoint": "local",
-                                                              "credential_env": None},
-                    "enabled": True, "auto_context": False, "max_sources": 100, "max_results": 10,
-                    "max_result_tokens": 32768, "max_input_bytes": 32768}}, experiment.token)
-                participant = api.post(f"/api/threads/{thread}/memory/participants",
-                                       {"agent": {"id": agent["id"], "version": "1.0.0"}}, experiment.token)
-                provider_ref = {"id": provider["id"], "version": "1.0.0"}
-                variant_checks, seed = runner.run_memory_scenario(api, experiment.token, thread, provider_ref,
-                                                                  participant["bank"], scenario)
-                results.append({"variant": variant["id"], "thread": thread, "bank": participant["bank"],
-                                "seed_sha256": seed, "passed": all(item["passed"] for item in variant_checks)})
-                checks += [dict(item, variant=variant["id"]) for item in variant_checks]
-            except Exception as error:  # Recorded as an error for this scenario, never as passing.
-                results.append({"variant": variant["id"], "error": f"{type(error).__name__}: {error}"[:400]})
-        isolated = len({json.dumps(item.get("bank"), sort_keys=True) for item in results}) == len(results)
-        same_seed = len({item.get("seed_sha256") for item in results}) == 1
-        checks.append({"check": "isolated-equivalent-seeds", "passed": isolated and same_seed})
-        failed = any("error" in item for item in results)
-        status = "error" if failed else "passed" if all(item["passed"] for item in checks) else "failed"
-        executed[scenario["id"]] = {"status": status, "variants": results, "checks": checks, "detail": None}
-    if not skip_rust:
-        executed.update(run_evidence(memory_corpus, evidence_timeout, source_drift))
-    return executed
-
-
-def run_evidence(memory_corpus, timeout, source_drift):
-    """Run every deterministic-test scenario's command from the checkout.
-
-    The commands build and test the working tree, so they run only while it is
-    still the source the manifest records: `source_drift()` returns a reason
-    when it is not, and the scenarios are then recorded as errors.
-    """
-    executed = {}
-    for scenario in memory_corpus["scenarios"]:
-        if scenario["evidence"] != "deterministic-test":
+def settle_fixture_usage(runs, postgres, diagnostics):
+    """Include late Memory calls while preserving per-Run compaction observations."""
+    if not runs:
+        return
+    by_run = fixture_usage_by_run(postgres, "aidash_evaluation", diagnostics["inference_usage"],
+                                  diagnostics.get("memory_model_attempts"))
+    updates = []
+    for run in runs:
+        if not run.get("run_id"):
             continue
-        drift = source_drift()
-        if drift:
-            executed[scenario["id"]] = {"status": "error", "variants": [], "detail": drift, "checks": [
-                {"check": "command", "passed": False, "command": " ".join(scenario["command"]), "tail": [drift]}]}
-        else:
-            executed[scenario["id"]] = evidence_command(scenario["command"], timeout)
-    return executed
-
-
-def evidence_command(command, timeout):
-    """Run a deterministic-test scenario's command, bounded by `timeout` seconds.
-
-    The command runs in its own process group, so a timeout, Ctrl-C or SIGTERM
-    kills Cargo and the test binaries it started; a timed-out command is an
-    `error`, never passing.
-    """
-    process = subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                               env={**os.environ, "RUSTC_WRAPPER": ""}, start_new_session=True)
-    try:
-        output, _ = process.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGKILL)
-        process.communicate()
-        detail = f"timed out after {timeout}s"
-        return {"status": "error", "variants": [], "detail": detail,
-                "checks": [{"check": "command", "passed": False, "command": " ".join(command), "tail": [detail]}]}
-    except BaseException:
-        os.killpg(process.pid, signal.SIGKILL)
-        process.wait()
-        raise
-    passed = process.returncode == 0
-    return {"status": "passed" if passed else "failed", "variants": [], "detail": None,
-            "checks": [{"check": "command", "passed": passed, "command": " ".join(command),
-                        "tail": output.strip().splitlines()[-2:]}]}
+        previous = {row["attempt_id"]: row for row in run["usage"]["records"]}
+        records = by_run.get(run["run_id"], [])
+        if previous.keys() - {row["attempt_id"] for row in records}:
+            raise ValueError("final fixture Usage snapshot lost an attempt")
+        for row in records:
+            prior = previous.get(row["attempt_id"], {})
+            if "after_compaction" in prior:
+                row["after_compaction"] = prior["after_compaction"]
+        updates.append((run, evaluation.summarize_usage(records)))
+    for run, usage in updates:
+        run["usage"] = usage
 
 
 def pin_binary(binary, directory):
@@ -482,17 +436,17 @@ def source_drift(source, binary):
     return f"the tested source changed during the evaluation ({', '.join(changed)})" if changed else None
 
 
-def experiment_manifest(tier, corpus, memory_corpus, source, model, harness, variants, repeats, limits, limitations,
+def experiment_manifest(tier, corpus, source, model, harness, variants, repeats, limits, limitations,
                         *, evaluator, created_at=None):
     """`evaluator` is the identity pinned by evaluation.pin_evaluator() before the experiment began."""
     return {"schema_version": 2, "experiment_id": "fte-" + secrets.token_hex(6), "tier": tier,
             "created_at": created_at or timestamp(utc_now()),
-            "aidash": source, "corpus": corpus["_snapshot"], "memory_corpus": memory_corpus["_snapshot"],
+            "aidash": source, "corpus": corpus["_snapshot"],
             "evaluator": evaluator, "model": model, "harness": harness, "variants": variants,
             "repeat_count": repeats, "limits": limits, "reproducibility_limitations": limitations}
 
 
-def assemble(corpus, experiment, runs, availability, memory, calibrate, spend, limitations, error,
+def assemble(corpus, experiment, runs, availability, calibrate, spend, limitations, error,
              skipped_runs=()):
     aggregates = evaluation.aggregate(runs) if runs else []
     result = {"schema_version": 2, "grade": "measurement-only",
@@ -502,24 +456,23 @@ def assemble(corpus, experiment, runs, availability, memory, calibrate, spend, l
               "aggregates": aggregates,
               "comparisons": evaluation.compare({item["id"]: item["issue"] for item in corpus["comparisons"]},
                                                 aggregates, runs),
-              "feature_availability": availability, "memory_matrix": memory,
+              "feature_availability": availability,
               "calibration": {"applied": calibrate, "failures": evaluation.calibrate(corpus, runs) if calibrate else []},
               "spend": spend, "skipped_runs": [{"key": key, "reason": reason} for key, reason in skipped_runs],
               "limitations": limitations, "error": error}
     return result
 
 
-def finalize(result, reservation, corpus, memory_corpus):
+def finalize(result, reservation, corpus):
     """Validate a manifest and write it into its reservation. The record is written even when validation fails.
 
     A manifest that fails validation is annotated in its `error` field rather
-    than discarded: it may be the only record of paid work. `corpus` and
-    `memory_corpus` are the corpora the run loaded. Returns the validation
-    failure, or None.
+    than discarded: it may be the only record of paid work. `corpus` is
+    the corpus the run loaded. Returns the validation failure, or None.
     """
     failure = None
     try:
-        evaluation.validate_result(result, corpus, memory_corpus)
+        evaluation.validate_result(result, corpus)
     except evaluation.CorpusError as invalid:
         failure = invalid
         summary = str(invalid).splitlines()[1:3]
@@ -565,10 +518,20 @@ def deterministic(args):
         return run_deterministic(args, Path(directory))
 
 
+def fixture_cache_routes(enabled, prefix, planned_runs, *, original=False):
+    """Enable the opt-in rendering only for the fixture models of this disposable Node."""
+    if not enabled:
+        return []
+    if any(p["agent_fields"].get("projection_version") != "native" for p in planned_runs):
+        raise ValueError("cache fixture profiles require only Native arms")
+    features = evaluation.cache_features(evaluation.CACHE_ORIGINAL if original else evaluation.CACHE_CANDIDATE)
+    return [{"model": {"id": f"{prefix}-model-{name}", "version": "1.0.0"}, "features": features}
+            for name in sorted({p["model"] for p in planned_runs})]
+
+
 def run_deterministic(args, binary_directory):
     evaluator = evaluation.pin_evaluator()
     corpus = evaluation.load_corpus(args.corpus)
-    memory_corpus = evaluation.load_memory_corpus(args.memory_corpus)
     for index, task in enumerate(corpus["tasks"]):
         task["_index"] = index
     planned_runs = evaluation.plan(corpus, args.task, args.comparison, getattr(args, "arm", None))
@@ -584,10 +547,14 @@ def run_deterministic(args, binary_directory):
         planned["corpus"] = corpus
     checked(["docker", "info", "--format", "{{.ServerVersion}}"])
     binary = pin_binary(Path(args.binary).resolve(strict=True) if args.binary else build_manage(), binary_directory)
-    query = json.loads(checked([str(binary), "diagnostics", "evaluation"], cwd=ROOT / "server",
-                               env={"PATH": os.environ["PATH"], "TOKIO_WORKER_THREADS": "2"}))["inference_usage"]
+    migrate = fixture_migration(binary, ROOT)
+    diagnostics = json.loads(checked([str(binary), "diagnostics", "evaluation"], cwd=ROOT / "server",
+                                     env={"PATH": os.environ["PATH"], "TOKIO_WORKER_THREADS": "2"}))
     tag = secrets.token_hex(6)
     prefix = "fte" + tag[:6]
+    original = getattr(args, "native_cache_original", False)
+    cache_routes = fixture_cache_routes(original or getattr(args, "native_cache_candidate", False),
+                                        prefix, planned_runs, original=original)
     output = Path(args.output) if args.output else DEFAULT_OUTPUT / f"deterministic-{tag}.json"
     try:
         reservation = evaluation.reserve_exclusive(output)
@@ -596,11 +563,10 @@ def run_deterministic(args, binary_directory):
         return 2
     # Recorded after the reservation, so an --output inside the checkout is part of the recorded
     # state; source_drift() later compares the checkout and executable with it.
-    source = evaluation.source_identity(binary)
+    source = evaluation.source_identity(binary, server_revision=getattr(args, "server_revision", None))
     log_directory = DEFAULT_OUTPUT / f"logs-{tag}"
     model_ids = runner.fixture_model_ids(corpus, prefix)
     runs, variants, availability, error = [], [], evaluation.feature_availability(corpus, args.comparison, live_only), None
-    memory = evaluation.memory_matrix(memory_corpus, {})
     model_refs = {}
     fixture = server = None
     stopped = False
@@ -627,8 +593,7 @@ def run_deterministic(args, binary_directory):
             environment = {key: value for key, value in os.environ.items()
                            if not key.startswith(("AIDASH_", "REINHARDT_"))}
             environment.update({
-                "REINHARDT_ENV": "local",
-                "REINHARDT_SETTINGS_DIR": str(settings_directory(private, secrets.token_hex(32))),
+                **fixture_settings(private),
                 # Servers log in as the role row-level security binds; setup below as the owner.
                 "DATABASE_URL": f"postgres://aidash_server@127.0.0.1:"
                                 f"{published_port(postgres, 5432)}/aidash_evaluation?sslmode=verify-full",
@@ -645,6 +610,8 @@ def run_deterministic(args, binary_directory):
                 # The loopback model and embedding fixture is a Keyless endpoint.
                 "AIDASH_KEYLESS_PRIVATE_ORIGINS": fixture_url,
                 "NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost"})
+            if cache_routes:
+                environment["AIDASH_NATIVE_CACHE_ROLLOUT"] = json.dumps(cache_routes, sort_keys=True)
             # Native memory needs its independent recovery ledger, initialized once after the
             # schema exists and before any bank is created (docs/memory-recovery.md).
             recovery = private / "memory-recovery"
@@ -652,9 +619,12 @@ def run_deterministic(args, binary_directory):
             owner = dict(environment, **issuer_environment(fixture_root, private / "migration-material"), DATABASE_URL=environment["DATABASE_URL"].replace(
                 "postgres://aidash_server@", "postgres://aidash_owner@", 1))
             with open(log_directory / "setup.log", "wb") as setup:
-                for command in (["migrate"], ["memory-recovery", "init-if-missing", "--directory", str(recovery)]):
+                for command in (migrate, ["memory-recovery", "init-if-missing", "--directory", str(recovery)]):
                     subprocess.run([str(binary), *command], cwd=ROOT, env=owner, stdout=setup, stderr=setup,
                                    check=True, timeout=300)
+            # Shut down the Node before the last Usage snapshot, keeping its
+            # disposable PostgreSQL alive until every attempt is accounted for.
+            stack.callback(settle_fixture_usage, runs, postgres, diagnostics)
             child = stack.enter_context(node(binary, environment, log_directory / "server.log"))
 
             def healthy():
@@ -673,7 +643,6 @@ def run_deterministic(args, binary_directory):
             api = runner.Api(http_transport(base), deployment_administrator)
             experiment = runner.Experiment(api, node_id, "evaluation", prefix)
             agent_ids = [runner.agent_id(prefix, planned) for planned in planned_runs]
-            agent_ids += [f"{prefix}-memory-agent-{variant['id']}" for variant in memory_corpus["variants"]]
 
             def issue_credential(tenant, subject):
                 # The Deployment Administrator holds no Tenant authority (#484): the host mints the first credential.
@@ -690,12 +659,12 @@ def run_deterministic(args, binary_directory):
                                         model_id=model_ids[name])
             variants, registration_errors = runner.register_variants(
                 experiment, corpus, planned_runs, model_refs, fixture_url,
-                remove_all_defaults=corpus["version"] != "fixed-task-corpus-v1")
+                remove_all_defaults=corpus["version"] != "fixed-task-corpus-v1", keyless=True)
             availability = evaluation.feature_availability(corpus, args.comparison, live_only | registration_errors)
             if registration_errors and not args.allow_unavailable_arms:
                 # An arm the corpus marks available was rejected: a harness regression, not an absent feature.
                 error = unavailable_arms_error(registration_errors)
-            usage = usage_reader_for(postgres, "aidash_evaluation", query)
+            usage = usage_reader_for(postgres, "aidash_evaluation", diagnostics["inference_usage"])
             # Runs are independent (own Thread, Task and fixture probe state), so up to
             # --parallel of them share the Node's worker slots. Results keep plan order.
             jobs = [(repeat, planned) for planned, repeat in evaluation.execution_schedule(
@@ -716,7 +685,8 @@ def run_deterministic(args, binary_directory):
                         raise Cancelled()
                 try:
                     runner.run_task(api, experiment, planned, repeat, planned["agent_ref"], fixture, usage,
-                                    args.run_timeout, sleep=sleep, approve_fixture_tools=True, observation=observation)
+                                    args.run_timeout, sleep=sleep, approve_fixture_tools=True, observation=observation,
+                                    fixture_step_limit=planned["task"].get("max_steps", corpus["max_steps"]))
                 except Cancelled:
                     pass  # run_task has cancelled the Run and marked it interrupted.
                 result = evaluation.run_result(corpus, planned, repeat, observation, "deterministic", True)
@@ -724,12 +694,6 @@ def run_deterministic(args, binary_directory):
                 print(f"{result['key']}: {result['outcome']}{detail}", flush=True)
                 return result
             run_parallel(execute, jobs, args.parallel, stop, runs)
-            if not args.skip_memory:
-                print("evaluation: Runs finished; executing memory scenarios", flush=True)
-                executed = memory_matrix_deterministic(api, experiment, corpus, memory_corpus, model_refs,
-                                                       fixture_url, args.skip_rust_evidence, args.evidence_timeout,
-                                                       lambda: source_drift(source, binary))
-                memory = evaluation.memory_matrix(memory_corpus, executed)
     except (Exception, KeyboardInterrupt, Terminated) as failure:
         # SIGTERM unwinds like an error: the Runs are cancelled and the Node and containers removed
         # on the way out, and the manifest below records every finished Run.
@@ -737,7 +701,10 @@ def run_deterministic(args, binary_directory):
         error = (error + "; " if error else "") + f"{type(failure).__name__}: {failure}"
     finally:
         if server is not None:
-            server.shutdown()
+            try:
+                server.shutdown()
+            finally:
+                server.server_close()
     if signal.getsignal(signal.SIGTERM) in (raise_terminated_deterministic, terminate):
         # Nothing owned is left to clean up; let no further SIGTERM interrupt writing the manifest.
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -752,6 +719,11 @@ def run_deterministic(args, binary_directory):
                "provider_credential": None, "disclosure_approval": None,
                "builtin_policy": "historical-defaults/1" if corpus["version"] == "fixed-task-corpus-v1"
                                  else "minimal-task-support/1"}
+    if cache_routes:
+        profile = evaluation.CACHE_ORIGINAL if original else evaluation.CACHE_CANDIDATE
+        harness["native_cache_fixture"] = profile
+        if error is None and any(not evaluation.candidate_observed(run["usage"]["records"], profile) for run in runs):
+            error = f"a scheduled fixture Run lacks Native V5 usage and cache evidence for {profile}"
     limits = {"run_timeout_seconds": args.run_timeout, "wall_seconds": max(1.0, time.monotonic() - started),
               "max_output_tokens": max(spec["max_output_tokens"] for spec in corpus["models"].values()),
               "spend_ceiling_nanocredits": None}
@@ -766,25 +738,22 @@ def run_deterministic(args, binary_directory):
                      "not recorded: " + (error or "the evaluation stopped")) for key in (
         evaluation.run_key(variant["task"], variant["comparison"], variant["arm"], repeat)
         for repeat in range(1, args.repeats + 1) for variant in variants) if key not in recorded]
-    experiment_value = experiment_manifest("deterministic", corpus, memory_corpus, source, model, harness, variants,
+    experiment_value = experiment_manifest("deterministic", corpus, source, model, harness, variants,
                                            args.repeats, limits, DETERMINISTIC_LIMITATIONS, evaluator=evaluator)
     experiment_value["execution_order"] = {
         "seed": args.execution_seed, "method": "seeded-rotating-arm-blocks/1",
         "planned": [evaluation.run_key(p["task"]["id"], p["comparison"]["id"], p["arm"], repeat)
                     for p, repeat in evaluation.execution_schedule(planned_runs, args.repeats, args.execution_seed)]}
-    result = assemble(corpus, experiment_value, runs, availability, memory, True, None,
+    result = assemble(corpus, experiment_value, runs, availability, True, None,
                       DETERMINISTIC_LIMITATIONS, error, skipped)
-    invalid = finalize(result, reservation, corpus, memory_corpus)
+    invalid = finalize(result, reservation, corpus)
     error = result["error"]
     print(evaluation.summary_table(result))
     print(f"Result manifest: {output}")
     failures = result["calibration"]["failures"]
-    memory_failures = [item["id"] for item in result["memory_matrix"]["scenarios"] if item["status"] in ("failed", "error")]
-    if error or failures or memory_failures or invalid:
+    if error or failures or invalid:
         for line in failures:
             print("calibration: " + line, file=sys.stderr)
-        for line in memory_failures:
-            print("memory scenario failed: " + line, file=sys.stderr)
         if error:
             print("error: " + error, file=sys.stderr)
         return 143 if stopped else 1
@@ -817,7 +786,6 @@ def live(args, read_json=None, transport=None, clock=time.monotonic, sleep=time.
     """
     evaluator = evaluation.pin_evaluator()
     corpus = evaluation.load_corpus(args.corpus)
-    memory_corpus = evaluation.load_memory_corpus(args.memory_corpus)
     for index, task in enumerate(corpus["tasks"]):
         task["_index"] = index
     read_json = read_json or (lambda path: json.loads(Path(path).read_text()))
@@ -931,9 +899,10 @@ def live(args, read_json=None, transport=None, clock=time.monotonic, sleep=time.
                                        runner.binding_guard(args.tenant, credential["provider"],
                                                             (binding["provider_credential_id"], binding["revision"]), subject),
                                        execution_seed=args.execution_seed,
-                                       usage_reader=local_usage_reader_for(args.usage_database_url, getattr(args, "usage_psql_container", None)) if getattr(args, "usage_database_url", None) else None,
+                                       usage_reader=local_usage_reader_for(args.usage_database_url, getattr(args, "usage_psql_container", None), getattr(args, "usage_diagnostics_binary", None)) if getattr(args, "usage_database_url", None) else None,
                                        auxiliary=auxiliary, approve_fixture_tools=fixture_endpoint is not None,
-                                       side_effect_reader=(lambda run_id: runner.read_fixture_ledger(ledger_endpoint, run_id))
+                                       side_effect_reader=(lambda run_id: runner.read_fixture_ledger(
+                                           ledger_endpoint, run_id, include_reads=True))
                                        if ledger_endpoint is not None else None)
     except (KeyboardInterrupt, Terminated) as stop:
         stopped = stop
@@ -980,7 +949,7 @@ def live(args, read_json=None, transport=None, clock=time.monotonic, sleep=time.
         limits = {"run_timeout_seconds": args.run_timeout, "wall_seconds": args.max_wall_seconds,
                   "max_output_tokens": max(config["provider_max_output_tokens"] for config in models.values()),
                   "spend_ceiling_nanocredits": args.max_spend_nanocredits}
-        experiment_value = experiment_manifest("live", corpus, memory_corpus, source, model, harness, variants,
+        experiment_value = experiment_manifest("live", corpus, source, model, harness, variants,
                                                args.repeats, limits, LIVE_LIMITATIONS, evaluator=evaluator,
                                                created_at=created_at)
         experiment_value["execution_order"] = {
@@ -988,10 +957,9 @@ def live(args, read_json=None, transport=None, clock=time.monotonic, sleep=time.
             "planned": [evaluation.run_key(p["task"]["id"], p["comparison"]["id"], p["arm"], repeat)
                         for p, repeat in evaluation.execution_schedule(planned_runs, args.repeats, args.execution_seed)]}
         availability = evaluation.feature_availability(corpus, args.comparison, registration_errors)
-        memory = evaluation.memory_matrix(memory_corpus, {})
-        result = assemble(corpus, experiment_value, runs, availability, memory, False, ledger.summary(),
+        result = assemble(corpus, experiment_value, runs, availability, False, ledger.summary(),
                           LIVE_LIMITATIONS, error, skipped)
-        invalid = finalize(result, reservation, corpus, memory_corpus)
+        invalid = finalize(result, reservation, corpus)
     print(evaluation.summary_table(result))
     print(f"Result manifest: {output}")
     if result["error"]:
@@ -1007,8 +975,7 @@ def live(args, read_json=None, transport=None, clock=time.monotonic, sleep=time.
 
 def validate_command(args):
     result = json.loads(Path(args.manifest).read_text())
-    evaluation.validate_result(result, evaluation.load_corpus(args.corpus),
-                               evaluation.load_memory_corpus(args.memory_corpus))
+    evaluation.validate_result(result, evaluation.load_corpus(args.corpus))
     print(f"valid: {args.manifest}")
     return 0
 
@@ -1030,7 +997,6 @@ def main(argv=None):
     for name in ("deterministic", "live"):
         command = commands.add_parser(name)
         command.add_argument("--corpus", type=Path, default=evaluation.EVALUATION / "corpus.toml")
-        command.add_argument("--memory-corpus", type=Path, default=evaluation.EVALUATION / "memory.toml")
         command.add_argument("--task", action="append", help="limit to this task id (repeatable)")
         command.add_argument("--comparison", action="append", help="limit to this comparison id (repeatable)")
         command.add_argument("--arm", action="append", help="execute only this frozen arm id (repeatable)")
@@ -1047,18 +1013,19 @@ def main(argv=None):
     deterministic_command.add_argument("--parallel", type=int, default=4,
                                        help="concurrent Runs; the Node has four worker slots")
     deterministic_command.add_argument("--binary", help="prebuilt manage executable; default builds this worktree")
-    deterministic_command.add_argument("--skip-memory", action="store_true",
-                                       help="report every memory scenario as not-run (for narrowed task runs)")
-    deterministic_command.add_argument("--skip-rust-evidence", action="store_true",
-                                       help="do not run deterministic-test memory scenarios")
-    deterministic_command.add_argument("--evidence-timeout", type=float, default=1800.0,
-                                       help="seconds each deterministic-test memory scenario command may take "
-                                            "(default 1800); a timed-out command is recorded as an error")
+    deterministic_command.add_argument("--server-revision",
+                                       help="full Git revision used to build --binary, separate from the evaluator checkout")
+    cache = deterministic_command.add_mutually_exclusive_group()
+    cache.add_argument("--native-cache-candidate", action="store_true",
+                       help="pin Native V5 with ordinary image replay to the selected local fixtures")
+    cache.add_argument("--native-cache-original", action="store_true",
+                       help="pin the original Native V5 pilot for a matched comparison")
     live_command = commands.choices["live"]
     live_command.add_argument("--base-url", required=True)
     usage_url = live_command.add_mutually_exclusive_group()
     usage_url.add_argument("--usage-database-url", help="local bench PostgreSQL URL for read-only Run usage (requires psql); do not use production")
     usage_url.add_argument("--usage-database-url-env", help="environment variable holding the local bench URL (keeps credentials out of command arguments)")
+    live_command.add_argument("--usage-diagnostics-binary", help="instrumented aidash binary emitting the prompt-free Run usage query")
     live_command.add_argument("--usage-psql-container", help="use psql inside this local container with the specified certificate files and matching published port")
     live_command.add_argument("--tenant", required=True)
     live_command.add_argument("--token-env", default="AIDASH_EVALUATION_TOKEN", help="Variable containing a Host Access token for a Deployment Administrator")
@@ -1086,8 +1053,6 @@ def main(argv=None):
     validate_parser.add_argument("manifest", type=Path)
     validate_parser.add_argument("--corpus", type=Path, default=evaluation.EVALUATION / "corpus.toml",
                                  help="the corpus the experiment used (its SHA-256 must match the manifest)")
-    validate_parser.add_argument("--memory-corpus", type=Path, default=evaluation.EVALUATION / "memory.toml",
-                                 help="the memory corpus the experiment used")
     args = parser.parse_args(argv)
     if args.command == "live" and args.usage_database_url_env:
         args.usage_database_url = os.environ.get(args.usage_database_url_env)
@@ -1103,8 +1068,9 @@ def main(argv=None):
     # manifest records limits of at least one second, so a shorter one is refused before any work.
     if not math.isfinite(args.run_timeout) or args.run_timeout < 1:
         parser.error("--run-timeout must be a finite number of seconds, at least 1")
-    if args.command == "deterministic" and (not math.isfinite(args.evidence_timeout) or args.evidence_timeout <= 0):
-        parser.error("--evidence-timeout must be a positive, finite number of seconds")
+    if args.command == "deterministic" and args.server_revision is not None:
+        if not args.binary or not re.fullmatch(r"[0-9a-f]{40}", args.server_revision):
+            parser.error("deterministic --server-revision requires --binary and its full Git commit")
     try:
         # Both tiers unwind on SIGTERM, so Runs are cancelled and the manifest is written.
         if args.command == "deterministic":

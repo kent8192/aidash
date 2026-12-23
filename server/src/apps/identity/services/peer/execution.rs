@@ -33,9 +33,24 @@ impl PeerExecution {
 		input: InspectInput,
 	) -> Result<Inspection> {
 		let f = self.runtime.clone();
-		let node = &admitted.sender.to_string();
-		let mut access = super::access(&f, &admitted).await?;
-		let result = inspect_in(&f, &mut access, &admitted.receiver.node, node, &input).await;
-		access.finish(result).await
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async move |outside| {
+				let (runtime, admitted_for_work) = (f.clone(), admitted.clone());
+				super::with_access(outside, &f, &admitted, false, move |access, _within| {
+					Box::pin(async move {
+						inspect_in(
+							&runtime,
+							access,
+							&admitted_for_work.receiver.node,
+							&admitted_for_work.sender.to_string(),
+							&input,
+						)
+						.await
+					})
+				})
+				.await
+			},
+		))
+		.await
 	}
 }

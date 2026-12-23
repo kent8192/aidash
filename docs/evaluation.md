@@ -60,7 +60,7 @@ Cargo fetching crates for the first build. It
    runs every task arm `--repeats` times (default 1) as Tenant-scoped Runs,
    up to `--parallel` (default 4) at a time, reads each Run's Usage Records from
    the disposable database with the read-only `manage diagnostics evaluation`
-   query, and executes the memory scenarios;
+   query;
 6. writes `private/evaluation/deterministic-<hex>.json` (mode 0600, created
    exclusively) and prints a summary.
 
@@ -70,8 +70,7 @@ pin `projection_version = "native"` and either `harness_contract = "structured@4
 or `harness_contract = "structured@3"` in each arm.
 
 The command exits non-zero when the manifest is invalid, when any Run differs
-from its task's declared calibration (`[tasks.expected]`), when a
-deterministic memory scenario fails, or when the Node rejects the Agent
+from its task's declared calibration (`[tasks.expected]`), or when the Node rejects the Agent
 definition of an arm the corpus marks available. The last would otherwise turn
 a harness regression into a quiet `feature-not-available`; pass
 `--allow-unavailable-arms` only for a baseline Node that predates the feature
@@ -86,11 +85,7 @@ reproducibly. Each arm selector must be present in the selected comparison.
 `--binary PATH` uses a built `manage` (by default the command builds this
 worktree's; either way the executable is copied into a private directory
 first, and the manifest fingerprints and runs that copy), `--run-timeout SECONDS` (default 180,
-finite and at least 1 in both tiers) bounds each Run, `--skip-memory` reports
-every memory scenario as `not-run`, `--skip-rust-evidence` skips the
-`deterministic-test` memory scenario's `cargo test`, and `--evidence-timeout
-SECONDS` (default 1800) bounds that command; a timed-out command is killed
-with its process group and the scenario is recorded as `error`. The output path is
+finite and at least 1 in both tiers) bounds each Run. The output path is
 reserved before setup; when container startup, migration or the health wait
 fails, the manifest is still written with the error, so a retry with the same
 `--output` is refused only when a real record exists. Ctrl-C and SIGTERM
@@ -98,8 +93,7 @@ cancel the queued Runs, cancel the active ones on the Node, remove the owned
 Node and containers and write the manifest with every finished or interrupted
 Run, listing every Run that was not recorded in `skipped_runs` (exit 143 for SIGTERM); a second SIGTERM while that unwind hangs removes
 the owned Node and containers and exits at once. The checkout and executable
-must stay as recorded: the `cargo test` evidence commands run only while they
-do, and a change found before the manifest is written is recorded as an error.
+must stay as recorded: a change found before the manifest is written is recorded as an error.
 The recorded source fingerprint covers the diff, the status and the bytes of
 every untracked, unignored file. Each Run's Usage Record read is bounded to 60
 seconds; a stalled read is recorded as that Run's infrastructure failure.
@@ -111,8 +105,8 @@ concurrent builds a single step took up to 100 seconds, so raise
 `--run-timeout` there.
 
 `python3 scripts/evaluate-fixed-tasks.py validate FILE` revalidates a manifest
-against the corpora it used (`--corpus` and `--memory-corpus`, default the
-repository's; their SHA-256 must match the manifest).
+against the corpus it used (`--corpus`, default the repository's; its SHA-256
+must match the manifest).
 
 ### The scripted fixture Agent
 
@@ -122,10 +116,7 @@ task's `fixture_agent` behavior using only that content. When compaction drops
 a correction, the probe cannot see it and answers with the stale value, which
 the oracle then catches. Its token counts (one token per byte), synthetic
 prices and simulated prefix cache are deterministic; they test accounting,
-request shape and Usage Records, not provider prices. Reporting at least one
-token per byte keeps a calibrated Request Estimate (ADR 0017, capped at the
-byte estimate) equal to the conservative one, so compaction decisions do not
-drift as Usage Records accumulate. Memory embeddings are 8-dimension hash
+request shape and Usage Records, not provider prices. Provider-reported input anchors the next soft compaction check. Memory embeddings are 8-dimension hash
 vectors with no semantic similarity. The deterministic tier skips the dedicated
 recovery diagnostics; it does not establish live recovery quality. The provider rejects
 a request larger than the model's declared window with an OpenRouter-style
@@ -314,15 +305,13 @@ the separate campaign report. No live-provider campaign was run for the
 | `corpus.toml`                  | Tasks, fixture models, fixture tools and matched comparisons (`fixed-task-corpus-v3`).                         |
 | `corpus-v1.toml`               | Archived `fixed-task-corpus-v1` for historical result validation.                                              |
 | `corpus-v2.toml`               | Archived `fixed-task-corpus-v2` for historical result validation.                                              |
-| `memory.toml`                  | The memory matrix corpus (`memory-corpus-v1`).                                                                 |
 | `corpus-context-recovery.toml` | Live context-recovery variant of the five long-context tasks (`context-recovery-live-v3`).                     |
-| `memory-supply.toml`           | Run memory supply cases (`memory-supply-v1`); see [memory evaluation](memory-evaluation.md#run-memory-supply). |
 | `snapshots/`                   | Controlled task inputs. They are embedded in the Task text.                                                    |
 | `oracles/`                     | Held-out checks. They are never sent to an Agent.                                                              |
 | `schema/*.schema.json`         | JSON Schemas of the experiment and result manifests.                                                           |
 
 The corpus SHA-256 covers `corpus.toml` and every input and oracle file it
-references. The memory corpus has its own SHA-256. Changing a task, an input,
+references. Changing a task, an input,
 an oracle or the evaluator (`evaluator.sha256` covers the five scripts and the
 two manifest schemas) changes the manifest's identity, and direct comparisons
 with earlier manifests are no longer valid. Each invocation reads the corpus
@@ -392,6 +381,9 @@ run on a `cache_mode: explicit` corpus model or with `prompt_cache: explicit`,
 reports `explicit-projection` and `prompt-cache` as unavailable there, and
 refuses to select them; explicit caching is measured by live runs on
 OpenRouter models.
+
+The runner registers an arm with `prompt_cache: explicit` by omitting the
+field, which means the same; new Agents may only write `off` (ADR 0115).
 
 The corpus retains retired projection arms for replaying historical results.
 Live Runs require Native (ADR 0144).
@@ -486,9 +478,9 @@ uv run --with 'dspy>=3.4,<4' --with 'gepa>=0.0.21' \
 The result manifest (`tests/evaluation/schema/result.schema.json`) embeds the
 experiment manifest (`experiment.schema.json`) and is validated against both
 before it is written, together with cross-field rules: the `conclusion_scope`
-is the evaluator's fixed statement; the recorded corpus and memory corpus
-snapshots (version, combined digest and every file digest) equal those of the
-corpora given to `validate`; every Run key names its
+is the evaluator's fixed statement; the recorded corpus snapshot
+(version, combined digest and every file digest) equals that of the corpus
+given to `validate`; every Run key names its
 task, comparison, arm and repeat; every variant is a corpus pair with its
 label and Agent fields, and every Run carries its pair's label, the task's
 oracle kind and the digest of the task text; the recorded and skipped Runs
@@ -497,8 +489,8 @@ added, whether or not the manifest records an error; the calibration is
 applied in the deterministic tier only and its failures are recomputed; every group
 of Runs has exactly one aggregate whose outcome counts match its Runs, and
 every aggregate has recorded Runs; every
-aggregate's label, rates and metrics, every paired comparison and the memory
-matrix summary equal what the recorded Runs and scenarios produce; each Run's
+aggregate's label, rates and metrics, and every paired comparison
+equal what the recorded Runs produce; each Run's
 usage summary equals the one its Usage Records produce; each Run's outcome,
 `long_context`, `tool_selection` and `constraint_retention` are recomputed as
 `classify` chose them, from its recorded `infrastructure_error`,
@@ -510,10 +502,7 @@ code suite's `detail` (a code answer is executed only when it is one of the
 fixture's own patches, so validation never runs code read from a manifest;
 live evidence keeps only digests and cannot be regraded); the feature availability rows are exactly the corpus
 comparisons, agree with it, and say `available` for every measured
-comparison; the memory matrix reports every memory corpus scenario once, in
-order, with its issue, evidence and coverage; a `passed` or `partial` memory
-scenario has only passing checks and variants, and a `failed` one has a
-failing check; no number is NaN or infinite,
+comparison; no number is NaN or infinite,
 although Python's `json` module accepts them; a live manifest has a spend
 ledger and a deterministic one has none; and every spend attempt is charged
 at its full reservation with no reported cost (the live tier reads no Usage
@@ -524,7 +513,7 @@ A manifest that fails validation is still written, annotated in
 its `error` field, because it may be the only record of paid work.
 
 The experiment records the Aidash commit, dirty state and diff digest, the
-binary SHA-256, the corpus and memory corpus snapshots, the evaluator identity,
+binary SHA-256, the corpus snapshot, the evaluator identity,
 the model registrations (config digests) and route, every arm's exact Agent,
 model and tool registrations with the Agent fields that differ, the compaction
 mode, the Provider Credential and disclosure approval digest
@@ -555,9 +544,8 @@ verifier results, and for fixture traces the whole answer.
 
 Usage follows ADR 0018: each token field is reported as `known` plus an
 `unknown` count, never with unknown values as zero; a Run with any unknown
-attempt has no total. Actual (`input_tokens`) and estimated
-(`estimated_tokens`, the pinned Request Estimate) are separate, cache reads and
-writes are breakdowns of input, and cost is split into known nanocredits and
+attempt has no total. New attempts leave legacy `estimated_tokens` null.
+Cache reads and writes are breakdowns of input. Cost is split into known nanocredits and
 uncertain attempts.
 
 `aggregates[]` gives, per task, comparison and arm, the attempted count, every
@@ -569,35 +557,8 @@ arms, lists per-repeat outcome changes and the median deltas. Arms are
 `comparable` only when both recorded exactly the same repeats; otherwise every
 median delta is `null`.
 
-## Memory matrix
-
-`tests/evaluation/memory.toml` maps every row of #122's memory matrix to a
-scenario with ground-truth sources, scopes, expected revisions, ordered
-actions and expected corrections. Its `evidence` is one of:
-
-- `deterministic-api`: the actions run through the authorized
-  `memory/units/mutate` and `memory/units/query` endpoints with no model call,
-  once per memory policy variant (`baseline-policy` and `decay-policy`), each
-  in a new Thread and participant bank. The manifest records each variant's
-  bank and seed digest and checks that seeds are equal and banks distinct.
-  These scenarios detect silent replacement from a clipped preview, lost
-  concurrent writes, replay side effects, tombstone resurrection and reuse after
-  deletion.
-- `deterministic-test`: an existing deterministic test (the #140 paired decay
-  fixture), run by the command.
-- `feature-not-available`: #127 change semantics and #118 candidate review.
-- `requires-live-tier`: retrieval quality for Japanese paraphrases, which a
-  deterministic embedding cannot show.
-
-The last two are reported with their status, never as passing. A
-`deterministic-api` scenario marked `coverage = "partial"` observes only the
-storage-safety half of its row, so its passing checks are reported as
-`partial`: `exact-identifier-near-duplicates` shows that a correction changes
-only the addressed unit but not ranked retrieval among near-duplicates, and
-`empty-authorized-set` shows an empty authorized bank but not abstention under
-recall. The matrix
-reports storage safety separately from retrieval quality, extraction and answer
-utility; this branch measures only the first deterministically.
+Manifests recorded before #1981 also carry a `memory_matrix` of the retired
+Memory unit API. They stay valid; only the shape of that field is checked.
 
 ## Limits
 
@@ -611,8 +572,6 @@ utility; this branch measures only the first deterministically.
   provider-reported model identity is not recorded.
 - The live tier cannot grade `python-tests` tasks until a container runner
   exists.
-- The memory matrix's retrieval-quality rows need the live tier and an
-  approved embedding model.
 - The live tier refuses legacy compaction Decider approvals. Its auxiliary
   reservations are declared amounts, not provider-enforced monetary caps.
 - The deterministic tier does not measure context recovery quality.

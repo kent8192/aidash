@@ -7,7 +7,6 @@ use crate::{
 };
 use aidash_application::drive::Change;
 use aidash_domain::drive::{BaseVersion, NewFile, PublishBase};
-use reinhardt::db::orm::Model;
 use serde_json::{Value as Json, json};
 
 // The execution store tests load the same fixtures privately.
@@ -62,8 +61,13 @@ impl Fixture {
 			db::insert(
 				tx.as_mut(),
 				"core_blobs",
-				["tenant", "digest", "size"],
-				["acme".into(), nibble.repeat(64).into(), 1_i64.into()],
+				["tenant", "digest", "size", "storage_generation"],
+				[
+					"acme".into(),
+					nibble.repeat(64).into(),
+					1_i64.into(),
+					1_i64.into(),
+				],
 			)
 			.await
 			.unwrap();
@@ -80,10 +84,7 @@ impl Fixture {
 	async fn run(&self) -> Run {
 		let mut row = run_fixtures::run();
 		row.home_node = format!("{}/{}", self.store.deployment, self.node);
-		crate::apps::execution::models::Run::objects()
-			.create_with_conn(&mut self.database.lease.handle(), &row)
-			.await
-			.unwrap();
+		run_fixtures::insert_run(&self.store.pool, &row).await;
 		self.store
 			.run(&aidash_application::tenancy::TEST_FIXTURE, row.id)
 			.await
@@ -91,16 +92,104 @@ impl Fixture {
 	}
 
 	async fn read(&self, run: &Run, path: &str, pin: bool, prefix: bool) -> Json {
-		let access = Access::begin(&self.store, &self.identity).await.unwrap();
 		let input = json!({
 			"drive":{"node":self.node,"path":path},
 			"representation":"metadata",
 			"pin_snapshot":pin,
 			"snapshot_prefix":prefix
 		});
-		tools::invoke(&self.store, access, run, "file_read", input, "read")
+		self.file_tool(run, "file_read", input).await.unwrap()
+	}
+
+	/// One step of a Drive file tool under its own authority.
+	async fn step(
+		&self,
+		run: &Run,
+		name: &str,
+		input: &Json,
+		fetched: Option<tools::Fetched>,
+	) -> Result<tools::Step> {
+		let access = Access::begin(&self.store, &self.identity).await.unwrap();
+		tools::step(&self.store, access, run, name, input.clone(), fetched).await
+	}
+
+	async fn fetch(&self, fetch: tools::Fetch) -> Result<tools::Fetched> {
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| fetch.execute(&self.store, outside).await,
+		))
+		.await
+	}
+
+	/// A Drive file tool as a worker runs it when nothing changes meanwhile.
+	async fn file_tool(&self, run: &Run, name: &str, input: Json) -> Result<Json> {
+		let fetch = match self.step(run, name, &input, None).await? {
+			tools::Step::Ready(value) => return Ok(value),
+			tools::Step::Outside(fetch) => fetch,
+		};
+		let fetched = self.fetch(fetch).await?;
+		match self.step(run, name, &input, Some(fetched)).await? {
+			tools::Step::Ready(value) => Ok(value),
+			tools::Step::Outside(_) => panic!("nothing changed since the bytes were read"),
+		}
+	}
+
+	/// Keep blobs in `directory`.
+	fn store_blobs(&mut self, directory: &std::path::Path) {
+		let blobs = aidash_integrations::blob_store::LocalBlobStore::new(directory).unwrap();
+		self.store.capabilities = self
+			.store
+			.capabilities
+			.clone()
+			.with_blob_store(std::sync::Arc::new(blobs));
+	}
+
+	/// Publish a file whose bytes are in the store.
+	async fn publish_text(&self, run: &Run, path: &str, text: &str) -> i64 {
+		use sha2::Digest as _;
+		let bytes = text.as_bytes();
+		let digest =
+			aidash_domain::capabilities::Digest::from_bytes(sha2::Sha256::digest(bytes).into());
+		let size = bytes.len();
+		self.store
+			.capabilities
+			.blob_store()
 			.await
 			.unwrap()
+			.put_if_absent(
+				"acme",
+				digest,
+				size as u64,
+				Box::pin(std::io::Cursor::new(bytes.to_vec())),
+			)
+			.await
+			.unwrap();
+		let mut tx = self.database.begin_fixture().await;
+		db::insert(
+			tx.as_mut(),
+			"core_blobs",
+			["tenant", "digest", "size", "storage_generation"],
+			[
+				"acme".into(),
+				digest.to_string().into(),
+				(size as i64).into(),
+				1_i64.into(),
+			],
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		let change = Change::Put {
+			path: path.into(),
+			digest: digest.to_string(),
+			size: size as i64,
+			media_type: "text/plain".into(),
+			index: false,
+		};
+		let base = BaseVersion::New(NewFile::New);
+		published(
+			self.publish_change(run, base, path, change, Uuid::new_v4())
+				.await,
+		)
 	}
 
 	async fn publish(
@@ -152,6 +241,7 @@ impl Fixture {
 				task_id: Some(run.task_id),
 				run_id: Some(run.id),
 				operation_id: Some(operation),
+				sources: None,
 			},
 			evidence,
 		)
@@ -180,59 +270,12 @@ async fn drive_file_read_paginates_from_inside_a_utf8_character(
 	#[case] use_address: bool,
 	#[from(test_database::database)] database: test_database::DatabaseFuture,
 ) {
-	use aidash_application::ports::blob_store::BlobStore;
-	use aidash_domain::capabilities::Digest;
-	use aidash_integrations::blob_store::LocalBlobStore;
-	use sha2::Digest as _;
-
 	let mut f = Fixture::new(database.await).await;
 	let directory = tempfile::tempdir().unwrap();
-	let blobs = std::sync::Arc::new(LocalBlobStore::new(directory.path()).unwrap());
-	f.store.capabilities = f.store.capabilities.clone().with_blob_store(blobs.clone());
-	let bytes = "a日本語z".as_bytes();
-	let digest = Digest::from_bytes(sha2::Sha256::digest(bytes).into());
-	let size = bytes.len();
-	blobs
-		.put_if_absent(
-			"acme",
-			digest,
-			size as u64,
-			Box::pin(std::io::Cursor::new(bytes)),
-		)
-		.await
-		.unwrap();
-	let mut tx = f.database.begin_fixture().await;
-	db::insert(
-		tx.as_mut(),
-		"core_blobs",
-		["tenant", "digest", "size"],
-		[
-			"acme".into(),
-			digest.to_string().into(),
-			(size as i64).into(),
-		],
-	)
-	.await
-	.unwrap();
-	tx.commit().await.unwrap();
+	f.store_blobs(directory.path());
 	let seed = f.run().await;
 	let path = "multibyte.txt";
-	let version = published(
-		f.publish_change(
-			&seed,
-			BaseVersion::New(NewFile::New),
-			path,
-			Change::Put {
-				path: path.into(),
-				digest: digest.to_string(),
-				size: size as i64,
-				media_type: "text/plain".into(),
-				index: false,
-			},
-			Uuid::new_v4(),
-		)
-		.await,
-	);
+	let version = f.publish_text(&seed, path, "a日本語z").await;
 	let reader = f.run().await;
 	let node = if use_address {
 		f.store.deployment.node(f.node.clone()).to_string()
@@ -242,22 +285,19 @@ async fn drive_file_read_paginates_from_inside_a_utf8_character(
 	let mut offset = 2;
 	for (effective, next, content) in [(1, Some(4), "日"), (4, Some(7), "本"), (7, None, "語z")]
 	{
-		let access = Access::begin(&f.store, &f.identity).await.unwrap();
-		let page = tools::invoke(
-			&f.store,
-			access,
-			&reader,
-			"file_read",
-			json!({
-				"drive":{"node":node,"path":path,"version":version},
-				"representation":"text",
-				"offset":offset,
-				"max_bytes":4
-			}),
-			"read",
-		)
-		.await
-		.unwrap();
+		let page = f
+			.file_tool(
+				&reader,
+				"file_read",
+				json!({
+					"drive":{"node":node,"path":path,"version":version},
+					"representation":"text",
+					"offset":offset,
+					"max_bytes":4
+				}),
+			)
+			.await
+			.unwrap();
 		assert_eq!(page["encoding"], "utf8");
 		assert_eq!(page["content"], content);
 		assert_eq!(page["offset"], effective);
@@ -266,6 +306,152 @@ async fn drive_file_read_paginates_from_inside_a_utf8_character(
 			offset = next;
 		}
 	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_text_read_never_answers_with_the_bytes_of_a_replaced_file(
+	#[from(test_database::database)] database: test_database::DatabaseFuture,
+) {
+	let mut f = Fixture::new(database.await).await;
+	let directory = tempfile::tempdir().unwrap();
+	f.store_blobs(directory.path());
+	let seed = f.run().await;
+	let first = f.publish_text(&seed, "note.txt", "first").await;
+	let reader = f.run().await;
+	let input = json!({"drive":{"node":f.node,"path":"note.txt"}});
+	let Ok(tools::Step::Outside(fetch)) = f.step(&reader, "file_read", &input, None).await else {
+		panic!("a text read needs bytes")
+	};
+	let fetched = f.fetch(fetch).await.unwrap();
+	// Another file takes the path while the bytes are read.
+	let trash = Change::Trash {
+		path: "note.txt".into(),
+	};
+	published(
+		f.publish_change(
+			&seed,
+			BaseVersion::Version(first),
+			"note.txt",
+			trash,
+			Uuid::new_v4(),
+		)
+		.await,
+	);
+	f.publish_text(&seed, "note.txt", "other").await;
+
+	let Ok(tools::Step::Outside(fetch)) = f.step(&reader, "file_read", &input, Some(fetched)).await
+	else {
+		panic!("the bytes belong to the file that was replaced")
+	};
+	let fetched = f.fetch(fetch).await.unwrap();
+	let Ok(tools::Step::Ready(answer)) = f.step(&reader, "file_read", &input, Some(fetched)).await
+	else {
+		panic!("nothing changed since")
+	};
+	assert_eq!(answer["content"], "other");
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_drive_search_answers_in_parts_and_records_what_it_shows(
+	#[from(test_database::database)] database: test_database::DatabaseFuture,
+) {
+	let mut f = Fixture::new(database.await).await;
+	let directory = tempfile::tempdir().unwrap();
+	f.store_blobs(directory.path());
+	let seed = f.run().await;
+	f.publish_text(&seed, "a.txt", "needle one\nhay\nneedle two")
+		.await;
+	f.publish_text(&seed, "b.txt", "nothing").await;
+	f.publish_text(&seed, "c.txt", "needle three\n").await;
+	let reader = f.run().await;
+	let mut input = json!({"scope":"drive","mode":"literal","query":"needle","limit":1});
+	let mut lines = Vec::new();
+	loop {
+		let page = f
+			.file_tool(&reader, "file_search", input.clone())
+			.await
+			.unwrap();
+		for found in page["matches"].as_array().unwrap() {
+			lines.push(json!([
+				found["drive"]["path"],
+				found["line"],
+				found["text"]
+			]));
+		}
+		assert!(lines.len() <= 3, "{lines:?}");
+		if page["truncated"] == false {
+			break;
+		}
+		input["cursor"] = page["next_cursor"].clone();
+	}
+	assert_eq!(
+		lines,
+		[
+			json!(["a.txt", 1, "needle one"]),
+			json!(["a.txt", 3, "needle two"]),
+			json!(["c.txt", 1, "needle three"]),
+		]
+	);
+	let mut tx = f.database.begin_fixture().await;
+	let reads: Vec<Json> = db::rows(
+		tx.as_mut(),
+		&db::select("drive_run_reads", "acme")
+			.and_where(db::col("run_id").eq(Expr::value(reader.id)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
+	assert_eq!(reads.len(), 2, "{reads:?}");
+	tx.rollback().await.unwrap();
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_drive_search_drops_what_the_run_may_no_longer_read(
+	#[from(test_database::database)] database: test_database::DatabaseFuture,
+) {
+	let mut f = Fixture::new(database.await).await;
+	let directory = tempfile::tempdir().unwrap();
+	f.store_blobs(directory.path());
+	let seed = f.run().await;
+	f.publish_text(&seed, "a.txt", "needle").await;
+	let reader = f.run().await;
+	let input = json!({"scope":"drive","mode":"literal","query":"needle"});
+	let Ok(tools::Step::Outside(fetch)) = f.step(&reader, "file_search", &input, None).await else {
+		panic!("a text search needs bytes")
+	};
+	let fetched = f.fetch(fetch).await.unwrap();
+	// The Drive is withdrawn from this person while its text is read.
+	let policy = json!({
+		"tenant":"acme",
+		"subjects":{"alice":{"kind":"user"}},
+		"policies":[
+			{"id":"work","effect":"allow","subjects":{"any":true},
+				"actions":["*"],"resources":{"kinds":["*"]}},
+			{"id":"withdrawn","effect":"deny","subjects":{"any":true},
+				"actions":["*"],"resources":{"kinds":["node"]}}
+		]
+	});
+	Authorization {
+		pool: f.database.pool().await,
+	}
+	.replace(
+		"acme",
+		1,
+		serde_json::from_value(policy).unwrap(),
+		"fixture",
+	)
+	.await
+	.unwrap();
+
+	let answer = f.step(&reader, "file_search", &input, Some(fetched)).await;
+	let Ok(tools::Step::Ready(answer)) = answer else {
+		panic!("no file is left to read")
+	};
+	assert_eq!(answer["matches"], json!([]), "{answer}");
+	assert_eq!(answer["next_cursor"], Json::Null);
 }
 
 #[rstest::rstest]
@@ -286,20 +472,17 @@ async fn drive_file_read_refuses_a_foreign_address_even_when_the_name_exists_loc
 		.await,
 	);
 	let reader = f.run().await;
-	let access = Access::begin(&f.store, &f.identity).await.unwrap();
-	let error = tools::invoke(
-		&f.store,
-		access,
-		&reader,
-		"file_read",
-		json!({
-			"drive":{"node":format!("aidash://other/{}", f.node),"path":"a","version":version},
-			"representation":"metadata"
-		}),
-		"read",
-	)
-	.await
-	.unwrap_err();
+	let error = f
+		.file_tool(
+			&reader,
+			"file_read",
+			json!({
+				"drive":{"node":format!("aidash://other/{}", f.node),"path":"a","version":version},
+				"representation":"metadata"
+			}),
+		)
+		.await
+		.unwrap_err();
 	assert!(matches!(error, Error::Invalid(message)
 		if message.contains("only use Nodes of this Deployment") && message.contains("another way")));
 }
@@ -435,4 +618,138 @@ async fn pinned_reads_reject_recreation_absence_and_prefix_phantoms(
 		f.read(&seed, "result", false, false).await["status"],
 		"absent"
 	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_search_revision_must_identify_the_same_file_in_the_pinned_snapshot(
+	#[from(test_database::database)] database: test_database::DatabaseFuture,
+) {
+	let f = Fixture::new(database.await).await;
+	let (seed, reader) = (f.run().await, f.run().await);
+	let new = BaseVersion::New(NewFile::New);
+	let first = published(
+		f.publish(&seed, new, "book", Some("a"), Uuid::new_v4())
+			.await,
+	);
+	published(
+		f.publish(&seed, new, "other", Some("b"), Uuid::new_v4())
+			.await,
+	);
+	f.read(&reader, "other", true, false).await;
+	for pin in [false, true] {
+		for path in ["book", "other"] {
+			let input = json!({"drive":{"node":f.node,"path":path,"version":first},
+                "representation":"metadata","pin_snapshot":pin});
+			let result = f.file_tool(&reader, "file_read", input).await;
+			if path == "book" {
+				assert_eq!(result.unwrap()["added_in_version"], first);
+			} else {
+				assert!(matches!(result, Err(Error::Conflict(_))));
+			}
+		}
+	}
+}
+
+/// An absent file has no private work to dispatch. A page selector alone
+/// must not commit the step's transaction or require another Run grant.
+#[rstest::rstest]
+#[tokio::test]
+async fn absent_drive_page_keeps_the_original_step_lease(
+	#[from(test_database::database)] database: test_database::DatabaseFuture,
+) {
+	use crate::apps::identity::services::execution::{AuthoritySlot, WorkerAuthority};
+	use std::sync::Arc;
+	use tokio::sync::RwLock;
+
+	let f = Fixture::new(database.await).await;
+	let seed = f.run().await;
+	let version = published(
+		f.publish(
+			&seed,
+			BaseVersion::New(NewFile::New),
+			"existing",
+			Some("a"),
+			Uuid::new_v4(),
+		)
+		.await,
+	);
+	let reader = f.run().await;
+	let mut lease = Access::begin(&f.store, &f.identity).await.unwrap();
+	// Use an unrelated row as a transaction marker. Reacquiring the same
+	// policy after an early commit would not recover this lock.
+	let marker = Query::select()
+		.column(Alias::new("size"))
+		.from(Alias::new("core_blobs"))
+		.and_where(Expr::col("tenant").eq("acme"))
+		.and_where(Expr::col("digest").eq("b".repeat(64)))
+		.to_owned();
+	let size: i64 = crate::database::lock_order::scalar_one(
+		lease.tx.as_mut(),
+		crate::database::lock_order::LockResource::CoreBlobs,
+		vec![crate::database::lock_order::LockKey::Text(format!(
+			"acme:{}",
+			"b".repeat(64)
+		))],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		marker.clone(),
+	)
+	.await
+	.unwrap();
+	assert_eq!(size, 1);
+	let lease = Arc::new(RwLock::new(AuthoritySlot::active(lease)));
+	let worker = WorkerAuthority::with_local_lease(lease.clone());
+	let result = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			worker
+				.drive_tool(
+					outside,
+					&f.store,
+					&reader,
+					"file_read",
+					json!({"drive":{"node": f.node, "path":"missing.pdf"}, "representation":"page_image", "page":1}),
+					"absent-page",
+				)
+				.await
+		},
+	))
+	.await;
+	let mut observer = f.database.begin_fixture().await;
+	let held: Result<i64> = crate::database::lock_order::scalar_one(
+		observer.as_mut(),
+		crate::database::lock_order::LockResource::CoreBlobs,
+		vec![crate::database::lock_order::LockKey::Text(format!(
+			"acme:{}",
+			"b".repeat(64)
+		))],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		marker.clone(),
+	)
+	.await;
+	observer.rollback().await.unwrap();
+	let error = held.unwrap_err();
+	assert!(error.has_database_code("55P03"), "{error:?}");
+	assert_eq!(
+		result.unwrap(),
+		json!({"status":"absent", "path":"missing.pdf", "version":version})
+	);
+	lease.write().await.release().await.unwrap();
+	let mut observer = f.database.begin_fixture().await;
+	let size: i64 = crate::database::lock_order::scalar_one(
+		observer.as_mut(),
+		crate::database::lock_order::LockResource::CoreBlobs,
+		vec![crate::database::lock_order::LockKey::Text(format!(
+			"acme:{}",
+			"b".repeat(64)
+		))],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		marker,
+	)
+	.await
+	.unwrap();
+	assert_eq!(size, 1);
+	observer.rollback().await.unwrap();
 }

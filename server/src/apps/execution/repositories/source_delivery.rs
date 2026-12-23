@@ -1,4 +1,4 @@
-//! Source delivery hook; legacy Hindsight Unit read receipts are retired (ADR 0217).
+//! Source delivery hook; legacy Hindsight Unit read receipts are retired (ADR 0241).
 use crate::{Result, database::native, store::Store};
 use aidash_domain::Run;
 use uuid::Uuid;

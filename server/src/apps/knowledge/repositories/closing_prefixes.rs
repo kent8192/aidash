@@ -1,5 +1,10 @@
 //! Short-lived provider request capture for the last accepted inference.
-use crate::{Result, database::native, store::RunStore};
+use crate::{
+	Error, Result,
+	apps::execution::models::context_journal::RunContextJournal,
+	database::{lock_order::LockMode, native},
+	store::RunStore,
+};
 use aidash_domain::{
 	Run,
 	memory::closing::WireRequest,
@@ -18,53 +23,65 @@ use uuid::Uuid;
 const TABLE: &str = "memory_closing_prefixes";
 
 async fn opted_in(tx: &mut dyn TransactionExecutor, run: Uuid) -> Result<bool> {
-	Ok(native::query(
-		&Query::select()
-			.column(("task_executions", "id"))
-			.from(Alias::new("task_executions"))
-			.inner_join(
-				Alias::new("authorization_execution"),
-				Expr::col(("authorization_execution", "run_id")).equals(("task_executions", "id")),
-			)
-			.inner_join(
-				Alias::new("memory_learning_enrollments"),
-				Condition::all()
-					.add(
-						Expr::col(("memory_learning_enrollments", "tenant"))
-							.equals(("task_executions", "tenant")),
-					)
-					.add(
-						Expr::col(("memory_learning_enrollments", "node"))
-							.equals(("task_executions", "node")),
-					)
-					.add(
-						Expr::col(("memory_learning_enrollments", "requester"))
-							.equals(("authorization_execution", "root_subject")),
-					),
-			)
-			.inner_join(
-				Alias::new("duties"),
-				Expr::col(("duties", "id")).equals(("memory_learning_enrollments", "duty_id")),
-			)
-			.and_where(Expr::col(("task_executions", "id")).eq(Expr::value(run)))
-			.and_where(Expr::col(("memory_learning_enrollments", "selection")).is_not_null())
-			.and_where(Expr::col(("memory_learning_enrollments", "payer")).is_not_null())
-			.and_where(Expr::col(("duties", "halt")).is_null())
-			.limit(1)
-			.lock(reinhardt::query::LockType::Share)
-			.lock_tables([Alias::new("memory_learning_enrollments")])
-			.to_string(PostgresQueryBuilder),
+	let mut query = Query::select();
+	query
+		.column(("task_executions", "id"))
+		.from(Alias::new("task_executions"))
+		.inner_join(
+			Alias::new("authorization_execution"),
+			Expr::col(("authorization_execution", "run_id")).equals(("task_executions", "id")),
+		)
+		.inner_join(
+			Alias::new("memory_learning_enrollments"),
+			Condition::all()
+				.add(
+					Expr::col(("memory_learning_enrollments", "tenant"))
+						.equals(("task_executions", "tenant")),
+				)
+				.add(
+					Expr::col(("memory_learning_enrollments", "node"))
+						.equals(("task_executions", "node")),
+				)
+				.add(
+					Expr::col(("memory_learning_enrollments", "requester"))
+						.equals(("authorization_execution", "root_subject")),
+				),
+		)
+		.inner_join(
+			Alias::new("duties"),
+			Expr::col(("duties", "id")).equals(("memory_learning_enrollments", "duty_id")),
+		)
+		.and_where(Expr::col(("task_executions", "id")).eq(Expr::value(run)))
+		.and_where(Expr::col(("memory_learning_enrollments", "selection")).is_not_null())
+		.and_where(Expr::col(("memory_learning_enrollments", "payer")).is_not_null())
+		.and_where(Expr::col(("duties", "halt")).is_null())
+		.limit(1);
+	Ok(crate::database::lock_order::query_optional(
+		tx,
+		crate::database::lock_order::LockResource::MemoryLearningEnrollments,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Share,
+		None,
+		query,
+		Some(&["memory_learning_enrollments"]),
 	)
-	.fetch_optional(tx)
 	.await?
 	.is_some())
 }
 
 pub(crate) async fn enabled(store: &RunStore, run: Uuid) -> Result<bool> {
-	let mut tx = store.store.pool.begin(&store.scope).await?;
-	let enabled = opted_in(&mut *tx, run).await?;
-	tx.commit().await?;
-	Ok(enabled)
+	let pool = store.store.pool.clone();
+	let scope = store.scope.clone();
+	let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+		Box::pin(async move {
+			pool.scoped_with(outside, &scope, async |tx| opted_in(&mut **tx, run).await)
+				.await
+		})
+	})
+	.await
+	.map_err(|error| Error::Conflict(error.to_string()))?;
+	output.apply_refusal_note();
+	output.value
 }
 
 pub(crate) async fn retain(
@@ -73,95 +90,105 @@ pub(crate) async fn retain(
 	attempt: InferenceAttemptId,
 	request: WireRequest,
 ) -> Result<()> {
-	let mut tx = store.store.pool.begin(&store.scope).await?;
-	crate::apps::execution::models::context_journal::RunContextJournal::require_events(
-		&mut *tx,
-		run,
-		reinhardt::query::LockType::Share,
-	)
-	.await?;
-	if !opted_in(&mut *tx, run).await? {
-		return Ok(());
-	}
-	let Some(latest) = native::query(
-		&Query::select()
-			.columns(["id", "tenant", "first_seq"].map(Alias::new))
-			.from(Alias::new("inference_attempts"))
-			.and_where(Expr::col("run_id").eq(Expr::value(run)))
-			.and_where(Expr::col("outcome").eq("accepted"))
-			.order_by(Alias::new("first_seq"), Order::Desc)
-			.limit(1)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(&mut *tx)
-	.await?
-	else {
-		return Ok(());
-	};
-	if latest.try_get::<Uuid>("id")? != attempt.0 {
-		return Ok(());
-	}
-	let sequence: i64 = latest.try_get("first_seq")?;
-	let tenant: String = latest.try_get("tenant")?;
-	let request = serde_json::to_value(request)?;
-	let expires = Utc::now() + Duration::minutes(15);
-	native::query(
-		&Query::insert()
-			.into_table(Alias::new(TABLE))
-			.columns(
-				[
-					"run_id",
-					"tenant",
-					"attempt_id",
-					"attempt_sequence",
-					"request",
-					"expires_at",
-				]
-				.map(Alias::new),
-			)
-			.values_panic::<_, reinhardt::query::Value>([
-				run.into(),
-				tenant.into(),
-				attempt.0.into(),
-				sequence.into(),
-				request.clone().into(),
-				expires.into(),
-			])
-			.on_conflict(
-				OnConflict::column(Alias::new("run_id"))
-					.do_nothing()
-					.to_owned(),
-			)
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *tx)
-	.await?;
-	native::query(
-		&Query::update()
-			.table(Alias::new(TABLE))
-			.value(Alias::new("attempt_id"), attempt.0)
-			.value(Alias::new("attempt_sequence"), sequence)
-			.value(Alias::new("request"), request)
-			.value(Alias::new("expires_at"), expires)
-			.and_where(Expr::col("run_id").eq(Expr::value(run)))
-			.and_where(Expr::col("attempt_sequence").lt(sequence))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *tx)
-	.await?;
-	tx.commit().await
+	let pool = store.store.pool.clone();
+	let scope = store.scope.clone();
+	let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+		Box::pin(async move {
+			pool.scoped_with(outside, &scope, async |tx| {
+				if !opted_in(&mut **tx, run).await? {
+					return Ok(());
+				}
+				// An erased Run keeps no copy of its requests. The lock lets a
+				// concurrent erasure see this one.
+				if let Err(error) =
+					RunContextJournal::require_events(&mut **tx, run, LockMode::Share).await
+				{
+					return match error {
+						Error::JournalExpired => Ok(()),
+						error => Err(error),
+					};
+				}
+				let Some(latest) = native::query(
+					&Query::select()
+						.columns(["id", "tenant", "first_seq"].map(Alias::new))
+						.from(Alias::new("inference_attempts"))
+						.and_where(Expr::col("run_id").eq(Expr::value(run)))
+						.and_where(Expr::col("outcome").eq("accepted"))
+						.order_by(Alias::new("first_seq"), Order::Desc)
+						.limit(1)
+						.to_string(PostgresQueryBuilder),
+				)
+				.fetch_optional(&mut **tx)
+				.await?
+				else {
+					return Ok(());
+				};
+				if latest.try_get::<Uuid>("id")? != attempt.0 {
+					return Ok(());
+				}
+				let sequence: i64 = latest.try_get("first_seq")?;
+				let tenant: String = latest.try_get("tenant")?;
+				let request = serde_json::to_value(request)?;
+				let expires = Utc::now() + Duration::minutes(15);
+				native::query(
+					&Query::insert()
+						.into_table(Alias::new(TABLE))
+						.columns(
+							[
+								"run_id",
+								"tenant",
+								"attempt_id",
+								"attempt_sequence",
+								"request",
+								"expires_at",
+							]
+							.map(Alias::new),
+						)
+						.values_panic::<_, reinhardt::query::Value>([
+							run.into(),
+							tenant.into(),
+							attempt.0.into(),
+							sequence.into(),
+							request.clone().into(),
+							expires.into(),
+						])
+						.on_conflict(
+							OnConflict::column(Alias::new("run_id"))
+								.do_nothing()
+								.to_owned(),
+						)
+						.to_string(PostgresQueryBuilder),
+				)
+				.execute(&mut **tx)
+				.await?;
+				native::query(
+					&Query::update()
+						.table(Alias::new(TABLE))
+						.value(Alias::new("attempt_id"), attempt.0)
+						.value(Alias::new("attempt_sequence"), sequence)
+						.value(Alias::new("request"), request)
+						.value(Alias::new("expires_at"), expires)
+						.and_where(Expr::col("run_id").eq(Expr::value(run)))
+						.and_where(Expr::col("attempt_sequence").lt(sequence))
+						.to_string(PostgresQueryBuilder),
+				)
+				.execute(&mut **tx)
+				.await?;
+				Ok(())
+			})
+			.await
+		})
+	})
+	.await
+	.map_err(|error| Error::Conflict(error.to_string()))?;
+	output.apply_refusal_note();
+	output.value
 }
 
 pub(crate) async fn load(
 	lease: &mut super::access::Lease<'_>,
 	run: Uuid,
 ) -> Result<Option<WireRequest>> {
-	crate::apps::execution::models::context_journal::RunContextJournal::require_events(
-		&mut **lease.tx(),
-		run,
-		reinhardt::query::LockType::Share,
-	)
-	.await?;
 	let latest = Query::select()
 		.column(Alias::new("id"))
 		.from(Alias::new("inference_attempts"))
@@ -247,22 +274,18 @@ fn rebuild_from_context(
 			parameters: binding.definition.schema.clone(),
 		});
 	}
-	let mut request = ModelRequest {
+	let request = ModelRequest {
 		instructions,
 		context: ModelContext::Native(aidash_domain::projection::native::native_context(
 			context,
 			&serde_json::Value::Null,
 		)),
 		tools,
-		max_output_tokens: config.provider_max_output_tokens,
+		max_output_tokens: None,
 		response_format: Some(aidash_domain::memory::closing::Answer::response_format()),
 		input_format: InputFormat::for_model(config),
 		..Default::default()
 	};
-	request.fit_output(
-		config.context_window,
-		config.provider_max_output_tokens as usize,
-	)?;
 	Ok(Some(request))
 }
 
@@ -457,7 +480,7 @@ mod tests {
 		assert!(request.instructions.contains("Do the task."));
 		assert_eq!(request.tools.len(), 1);
 		assert_eq!(request.tools[0].name, "file_read");
-		assert!(request.max_output_tokens > 0);
+		assert!(request.max_output_tokens.is_none());
 		assert!(request.response_format.is_some());
 		let body = request.input_body();
 		let messages = body["messages"].as_array().unwrap();

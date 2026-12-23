@@ -1,4 +1,4 @@
-//! Host-owned opt-in Episode Promotion and non-escalation rules (ADR 0218).
+//! Host-owned opt-in Episode Promotion and non-escalation rules (ADR 0242).
 use super::documents::{MemoryScope, PersonalOwner};
 use crate::{Error, Result, nodes::NodeName};
 use schemars::JsonSchema;
@@ -95,6 +95,7 @@ pub enum PromotionBlockReason {
 	SemanticRead,
 	RemoteReadDependency,
 	ExternalCallDependency,
+	AppDataRead,
 	SourceRevokedOrRestricted,
 	TransitiveRunDependency,
 }
@@ -117,6 +118,7 @@ impl PromotionBlockReason {
 			Self::SemanticRead => "semantic_read",
 			Self::RemoteReadDependency => "remote_read_dependency",
 			Self::ExternalCallDependency => "external_call_dependency",
+			Self::AppDataRead => "app_data_read",
 			Self::SourceRevokedOrRestricted => "source_revoked_or_restricted",
 			Self::TransitiveRunDependency => "transitive_run_dependency",
 		}
@@ -158,6 +160,9 @@ impl PromotionBlockReason {
 			}
 			Self::ExternalCallDependency => {
 				"This Run read external service/tool output and cannot be promoted directly; publish an independent human-authored note instead."
+			}
+			Self::AppDataRead => {
+				"This Run read Aidash data through the App API and cannot be promoted directly; publish an independent human-authored note instead."
 			}
 			Self::SourceRevokedOrRestricted => {
 				"The underlying memory source is revoked or marked third-party restricted."

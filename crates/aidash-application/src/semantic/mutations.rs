@@ -1,5 +1,5 @@
 //! Mutations apply the same authority and replay rules for HTTP and worker callers.
-use crate::{Error, Result, ports::semantic::mutations::*};
+use crate::{Error, OutsideTx, Result, ports::semantic::mutations::*};
 use aidash_domain::{
 	semantic::{
 		indexing::{IndexingSpec, validate_text},
@@ -10,39 +10,36 @@ use aidash_domain::{
 use chrono::Utc;
 use uuid::Uuid;
 
-/// `acknowledged` confirms that disabling the index or changing its
-/// embedding deletes or recomputes the Thread's Built-in Memory embeddings;
-/// without it such a change is refused with the count it would affect (#1123).
 pub async fn configure(
 	repository: &dyn SemanticConfigurationRepository,
+	outside: &mut OutsideTx,
 	thread: Uuid,
 	revision: i64,
 	spec: IndexingSpec,
-	acknowledged: bool,
 ) -> Result<Index> {
 	configure_index(
 		repository,
+		outside,
 		thread,
 		revision,
 		Configuration::Explicit(spec),
-		acknowledged,
 	)
 	.await
 }
 
 pub async fn configure_for_tenant(
 	repository: &dyn SemanticConfigurationRepository,
+	outside: &mut OutsideTx,
 	thread: Uuid,
 	revision: i64,
 	options: IndexingSpec<()>,
-	acknowledged: bool,
 ) -> Result<Index> {
 	configure_index(
 		repository,
+		outside,
 		thread,
 		revision,
 		Configuration::Tenant(options),
-		acknowledged,
 	)
 	.await
 }
@@ -54,90 +51,75 @@ enum Configuration {
 
 async fn configure_index(
 	repository: &dyn SemanticConfigurationRepository,
+	outside: &mut OutsideTx,
 	thread: Uuid,
 	revision: i64,
 	configuration: Configuration,
-	acknowledged: bool,
 ) -> Result<Index> {
 	mutations::validate_revision(revision, "invalid index revision")?;
-	let mut scope = repository.begin().await?;
-	// Authority comes first: a caller without it learns neither whether the
-	// Thread exists nor which private embedding origins are allowed.
-	scope.authorize(thread).await?;
-	let (tenant, old, spec) = match configuration {
-		Configuration::Tenant(options) => {
-			let tenant = scope.tenant(thread).await?;
-			let active = scope.lock_active_embedding(&tenant).await?;
-			scope.lock_thread(thread).await?;
-			let old = scope.index(thread).await?;
-			let embedding = match &old {
-				// Preserve an installed generation until a Tenant switch publishes
-				// its replacement, including indexes created before this setting.
-				Some(index) => {
-					serde_json::from_value::<IndexingSpec>(index.spec.clone())?.embedding
+	with_configuration(repository, outside, |scope, _within| {
+		Box::pin(async move {
+			// Authority comes first: a caller without it learns neither whether the
+			// Thread exists nor which private embedding origins are allowed.
+			scope.authorize(thread).await?;
+			let (tenant, old, spec) = match configuration {
+				Configuration::Tenant(options) => {
+					let tenant = scope.tenant(thread).await?;
+					let active = scope.lock_active_embedding(&tenant).await?;
+					scope.lock_thread(thread).await?;
+					let old = scope.index(thread).await?;
+					let embedding = match &old {
+						// Preserve an installed generation until a Tenant switch publishes
+						// its replacement, including indexes created before this setting.
+						Some(index) => {
+							serde_json::from_value::<IndexingSpec>(index.spec.clone())?.embedding
+						}
+						None => active,
+					};
+					let spec = options.with_embedding(embedding);
+					repository.validate(&spec)?;
+					(tenant, old, spec)
 				}
-				None => active,
+				Configuration::Explicit(spec) => {
+					repository.validate(&spec)?;
+					scope.lock_thread(thread).await?;
+					(
+						scope.tenant(thread).await?,
+						scope.index(thread).await?,
+						spec,
+					)
+				}
 			};
-			let spec = options.with_embedding(embedding);
-			repository.validate(&spec)?;
-			(tenant, old, spec)
-		}
-		Configuration::Explicit(spec) => {
-			repository.validate(&spec)?;
-			scope.lock_thread(thread).await?;
-			(
-				scope.tenant(thread).await?,
-				scope.index(thread).await?,
-				spec,
-			)
-		}
-	};
-	let value = serde_json::to_value(&spec)?;
-	if old.as_ref().map_or(0, |old| old.revision) != revision {
-		if let Some(old) = old
-			&& old.revision == revision + 1
-			&& old.spec == value
-		{
-			scope.commit().await?;
-			return Ok(old);
-		}
-		return Err(Error::Conflict("semantic index revision changed".into()));
-	}
-	if !acknowledged && let Some(old) = &old {
-		let previous: IndexingSpec = serde_json::from_value(old.spec.clone())?;
-		let removed = previous.enabled && !spec.enabled;
-		let changed = previous.enabled && spec.enabled && previous.embedding != spec.embedding;
-		if removed || changed {
-			let facts = scope.memory_embeddings(thread).await?;
-			if facts > 0 {
-				return Err(Error::Conflict(format!(
-					"this {} the embeddings of {facts} memory facts in this Thread; resend with acknowledge_memory_embeddings to continue",
-					if removed { "deletes" } else { "recomputes" }
-				)));
+			let value = serde_json::to_value(&spec)?;
+			if old.as_ref().map_or(0, |old| old.revision) != revision {
+				if let Some(old) = old
+					&& old.revision == revision + 1
+					&& old.spec == value
+				{
+					return Ok(old);
+				}
+				return Err(Error::Conflict("semantic index revision changed".into()));
 			}
-		}
-	}
-	let (count, largest_memory) = scope.counts(thread).await?;
-	mutations::validate_configuration_counts(&spec, count, largest_memory)?;
-	let collection = format!("aidash_{}", Uuid::new_v4().simple());
-	let current = scope
-		.replace(thread, &tenant, revision + 1, value, &collection)
-		.await?;
-	scope.retire_collections(thread).await?;
-	scope
-		.record_collection(thread, &collection, serde_json::to_value(&spec.vector)?)
-		.await?;
-	for id in scope.active(thread).await? {
-		let entry = scope.reconfigure(id, current.revision).await?;
-		scope.schedule(&entry, &collection).await?;
-	}
-	scope.rebuild_images(thread, spec.max_images).await?;
-	if spec.enabled {
-		scope.backfill_memory(thread).await?;
-	}
-	scope.history(thread, current.revision).await?;
-	scope.commit().await?;
-	Ok(current)
+			let (count, largest_memory) = scope.counts(thread).await?;
+			mutations::validate_configuration_counts(&spec, count, largest_memory)?;
+			let collection = format!("aidash_{}", Uuid::new_v4().simple());
+			let current = scope
+				.replace(thread, &tenant, revision + 1, value, &collection)
+				.await?;
+			scope.retire_collections(thread).await?;
+			scope
+				.record_collection(thread, &collection, serde_json::to_value(&spec.vector)?)
+				.await?;
+			for id in scope.active(thread).await? {
+				let entry = scope.reconfigure(id, current.revision).await?;
+				scope.schedule(&entry, &collection).await?;
+			}
+			scope.rebuild_images(thread, spec.max_images).await?;
+			scope.history(thread, current.revision).await?;
+			Ok(current)
+		})
+	})
+	.await
 }
 
 pub async fn get_index(scope: &mut dyn SemanticEntriesSession, thread: Uuid) -> Result<Index> {

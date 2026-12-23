@@ -63,6 +63,8 @@ const RETIRED: &[&str] = &[
 	"core_task_sessions",
 	// Pending event outbox absorbed into duty_events (#1656).
 	"duty_pending_events",
+	// Unconfirmed Node stops moved into the Subnode Journal (#1732, ADR 0218).
+	"task_plan_node_stops",
 ];
 
 /// Tables renamed after their policy migration ran: Schedules became Duties
@@ -106,8 +108,14 @@ const IN_DEPLOYMENT_SCOPE: &[&str] = &[
 	"execution.0250_invocation_unrecorded backward",
 	"execution.0250_invocation_unrecorded forward",
 	"execution.0303_context_journals forward",
+	// The wake schedule of every existing Run is computed once (#2016).
+	"execution.0331_activation_wake_schedule forward",
 	"execution.0113_content_object_references backward",
 	"execution.0113_content_object_references forward",
+	"execution.0310_run_causes backward",
+	"execution.0310_run_causes forward",
+	"execution.0311_run_leases backward",
+	"execution.0311_run_leases forward",
 	"federation.0033_retire_artifact_reads forward",
 	"federation.0034_completion_settlement_v2 forward",
 	"identity.0067_scratch_member_policy forward",

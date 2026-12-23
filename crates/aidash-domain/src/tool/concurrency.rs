@@ -4,7 +4,7 @@
 use super::{Continuation, ToolBehavior, ToolEffect};
 use crate::capabilities::{
 	files::{FileRead, FileSearch, Representation},
-	skills::{SkillList, SkillLoad},
+	skills::{SkillList, SkillLoadCall},
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -58,7 +58,7 @@ pub struct ResourceClaim {
 	pub access: ResourceAccess,
 }
 impl ResourceClaim {
-	/// ADR 0217 serializes amendments only within a single document.
+	/// ADR 0241 serializes amendments only within a single document.
 	pub fn memory_amend(scope: &str, path: &str) -> Self {
 		Self::exclusive(Resource::MemoryDocument {
 			scope: scope.into(),
@@ -224,7 +224,7 @@ pub fn core_call(operation: &str, input: &Value, ceilings: ReadCeilings) -> Opti
 			})
 		}
 		"skill_load" => {
-			SkillLoad::deserialize(input).ok()?;
+			SkillLoadCall::deserialize(input).ok()?;
 			// Loading rewrites the pinned record's loaded markers, and its
 			// transaction locks the Working Area row exclusively, so it also
 			// excludes file reads of the same Run.

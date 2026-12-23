@@ -1,9 +1,7 @@
 use super::sessions;
 use crate::{Error, Result, authorization::access::Access};
 use chrono::{DateTime, Utc};
-use reinhardt::query::{
-	Alias, Expr, IntoValue as _, LockType, OnConflict, PostgresQueryBuilder, Query,
-};
+use reinhardt::query::{Alias, Expr, IntoValue as _, OnConflict, PostgresQueryBuilder, Query};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -86,48 +84,29 @@ async fn sync_receipt_references(
 }
 
 pub(crate) async fn get(access: &mut Access, id: Uuid, kind: &str) -> Result<Record> {
-	{
-		let query_bind_1 = id;
-		let query_bind_2 = &access.identity.tenant;
-		let query_bind_3 = kind;
-		// Shared reads such as batched skill_list calls must not exclude each other.
-		let lock = if access.shared_area {
-			LockType::Share
-		} else {
-			LockType::Update
-		};
-		crate::database::native::query_as(
-			&sessions::select("core_records")
-				.and_where(
-					reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id"))).eq(
-						SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						),
-					),
-				)
-				.and_where(
-					reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("tenant"))).eq(
-						SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_2.to_owned()).into()],
-						),
-					),
-				)
-				.and_where(
-					reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("kind"))).eq(
-						SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_3.to_owned()).into()],
-						),
-					),
-				)
-				.lock(lock)
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_optional(&mut **access.tx)
-		.await?
-	}
+	// Shared reads such as batched skill_list calls must not exclude each other.
+	let mode = if access.shared_area {
+		crate::database::lock_order::LockMode::Share
+	} else {
+		crate::database::lock_order::LockMode::Update
+	};
+	let query = sessions::select("core_records")
+		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
+		.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(access.identity.tenant.clone())))
+		.and_where(Expr::col(Alias::new("kind")).eq(Expr::value(kind)))
+		.to_owned();
+	crate::database::lock_order::query_optional(
+		access.tx.as_mut(),
+		crate::database::lock_order::LockResource::CoreRecords,
+		vec![crate::database::lock_order::LockKey::Uuid(id)],
+		mode,
+		None,
+		query,
+		None,
+	)
+	.await?
+	.map(|row| crate::database::native::Decode::decode(&row, &[]))
+	.transpose()?
 	.ok_or_else(|| Error::NotFound("resource unavailable".into()))
 }
 /// Reads many records at once. Shared, so concurrent Runs of one Agent never
@@ -136,21 +115,31 @@ pub(crate) async fn get_many(access: &mut Access, ids: &[Uuid], kind: &str) -> R
 	if ids.is_empty() {
 		return Ok(Vec::new());
 	}
-	crate::database::native::query_as(
-		&sessions::select("core_records")
-			.and_where(
-				Expr::col(Alias::new("id"))
-					.is_in(ids.iter().map(|id| SimpleExpr::from(Expr::value(*id)))),
-			)
-			.and_where(
-				Expr::col(Alias::new("tenant")).eq(Expr::value(access.identity.tenant.clone())),
-			)
-			.and_where(Expr::col(Alias::new("kind")).eq(Expr::value(kind)))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+	let sorted: crate::database::lock_order::SortedIds<Uuid> = ids.iter().copied().collect();
+	let query = sessions::select("core_records")
+		.and_where(Expr::col(Alias::new("id")).is_in(sorted.iter().copied().map(Expr::value)))
+		.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(access.identity.tenant.clone())))
+		.and_where(Expr::col(Alias::new("kind")).eq(Expr::value(kind)))
+		.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
+		.to_owned();
+	crate::database::lock_order::query_all(
+		access.tx.as_mut(),
+		crate::database::lock_order::LockResource::CoreRecords,
+		sorted
+			.iter()
+			.copied()
+			.map(crate::database::lock_order::LockKey::Uuid)
+			.collect(),
+		crate::database::lock_order::LockMode::Share,
+		None,
+		query,
+		None,
+		None,
 	)
-	.fetch_all(&mut **access.tx)
-	.await
+	.await?
+	.into_iter()
+	.map(|row| crate::database::native::Decode::decode(&row, &[]))
+	.collect()
 }
 /// Of these Reference records, the ids that can no longer be used: revoked,
 /// expired or gone (ADR 0114). One `get_many` however many ids, so it adds its

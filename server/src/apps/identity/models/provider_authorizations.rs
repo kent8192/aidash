@@ -6,14 +6,9 @@ use crate::database::native::Pool;
 use crate::{Error, Result};
 use aidash_application::tenancy::TenancyScope;
 use chrono::{DateTime, Utc};
-use reinhardt::core::exception::Error as FrameworkError;
-use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::Model;
-use reinhardt::db::orm::execution::convert_values;
 use reinhardt::model;
-use reinhardt::query::{
-	Alias, Expr, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
-};
+use reinhardt::query::{Alias, Expr, Query};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -61,13 +56,13 @@ impl ProviderAuthorization {
 	/// one row; the superseded flow's `state` is refused before any exchange.
 	pub(crate) async fn reserve(&self, db: &Pool) -> Result<()> {
 		db.atomic(&TenancyScope::NoTenant, async |tx| {
-			let (sql, values) = Query::select()
-				.expr(SimpleExpr::FunctionCall(
-					Alias::new("pg_advisory_xact_lock").into_iden(),
-					vec![Expr::value(71_003_258_i64).into()],
-				))
-				.build(PostgresQueryBuilder);
-			TransactionExecutor::execute(tx, &sql, convert_values(values)).await?;
+			crate::database::lock_order::advisory_xact(
+				tx,
+				crate::database::lock_order::LockResource::AdvisoryProviderAuthorization,
+				crate::database::lock_order::LockKey::Int(71_003_258),
+				vec![Expr::value(71_003_258_i64).into()],
+			)
+			.await?;
 			let now = database_time(tx).await?;
 			Self::objects()
 				.filter(Self::field_expires_at().lte(now))
@@ -99,14 +94,25 @@ impl ProviderAuthorization {
 	/// even when the caller then rejects the row, so a `state` never works twice.
 	pub(crate) async fn consume(db: &Pool, state_hash: String) -> Result<Self> {
 		db.atomic(&TenancyScope::NoTenant, async |tx| {
-			let row = Self::objects()
-				.filter(Self::field_state_hash().eq(state_hash))
-				.select_for_update()
-				.all_with_executor(tx)
-				.await
-				.map_err(FrameworkError::from)?
-				.pop()
-				.ok_or(Error::Unauthorized)?;
+			let row = crate::database::lock_order::queries::query_optional_model::<Self>(
+				tx,
+				crate::database::lock_order::LockResource::ProviderAuthorizations,
+				vec![crate::database::lock_order::LockKey::Text(
+					state_hash.clone(),
+				)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				Query::select()
+					.column(reinhardt::query::ColumnRef::Asterisk)
+					.from(Alias::new(Self::table_name()))
+					.and_where(reinhardt::query::ExprTrait::eq(
+						Expr::col("state_hash"),
+						state_hash,
+					))
+					.to_owned(),
+			)
+			.await?
+			.ok_or(Error::Unauthorized)?;
 			Self::objects()
 				.filter(Self::field_state_hash().eq(row.state_hash.clone()))
 				.delete_with_conn(tx)
@@ -135,15 +141,36 @@ impl ProviderAuthorization {
 	) -> Result<Self> {
 		db.atomic(&TenancyScope::NoTenant, async |tx| {
 			let now = database_time(tx).await?;
-			let mut rows = Self::objects()
-				.filter(Self::field_browser_hash().eq(browser_hash))
-				.filter(Self::field_provider().eq(provider.to_owned()))
-				.filter(Self::field_session_id().eq(session_id))
-				.filter(Self::field_expires_at().gt(now))
-				.select_for_update()
-				.all_with_executor(tx)
-				.await
-				.map_err(FrameworkError::from)?;
+			let mut rows = crate::database::lock_order::queries::query_all_models::<Self>(
+				tx,
+				crate::database::lock_order::LockResource::ProviderAuthorizations,
+				vec![crate::database::lock_order::LockKey::All],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				Query::select()
+					.column(reinhardt::query::ColumnRef::Asterisk)
+					.from(Alias::new(Self::table_name()))
+					.and_where(reinhardt::query::ExprTrait::eq(
+						Expr::col("browser_hash"),
+						browser_hash,
+					))
+					.and_where(reinhardt::query::ExprTrait::eq(
+						Expr::col("provider"),
+						provider.to_owned(),
+					))
+					.and_where(reinhardt::query::ExprTrait::eq(
+						Expr::col("session_id"),
+						Expr::value(session_id),
+					))
+					.and_where(reinhardt::query::ExprTrait::gt(
+						Expr::col("expires_at"),
+						Expr::value(now),
+					))
+					.order_by(Alias::new("state_hash"), reinhardt::query::Order::Asc)
+					.to_owned(),
+				None,
+			)
+			.await?;
 			// Never guess between flows: an ambiguous denial consumes nothing.
 			let row = match (rows.pop(), rows.is_empty()) {
 				(Some(row), true) => row,

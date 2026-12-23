@@ -1,5 +1,5 @@
 //! Persistence inventory for Dreaming jobs, model accounting, and participant bindings.
-//! Legacy Hindsight unit/history/decay/deletion-mark models were retired under ADR 0217/0218.
+//! Legacy Hindsight unit/history/decay/deletion-mark models were retired under ADR 0241/0242.
 use chrono::{DateTime, Utc};
 use reinhardt::db::associations::ForeignKeyField;
 use reinhardt::{db::orm::Json, model};
@@ -22,7 +22,7 @@ pub struct MemoryModelOperation {
 		on_delete = Cascade,
 		on_update = Restrict
 	)]
-	pub bank: ForeignKeyField<crate::apps::knowledge::models::memory_units::MemoryBank>,
+	pub bank: ForeignKeyField<crate::apps::knowledge::models::memory_banks::MemoryBank>,
 	#[field(field_type = "text")]
 	pub provider_id: String,
 	#[field(field_type = "text")]
@@ -60,6 +60,11 @@ pub struct MemoryModelAttempt {
 	/// historical unknown; an empty array is work performed outside a Run.
 	#[field(null = true)]
 	pub source_run_ids: Option<Json<Value>>,
+	/// The memory sources behind the topic hints that this call and the earlier
+	/// calls of its operation showed to the model. The answer is not used again
+	/// once one of them was withdrawn. NULL is historical.
+	#[field(null = true)]
+	pub hint_sources: Option<Json<Value>>,
 	/// Provider-reported facts, distinct from the policy tariff and allowance.
 	#[field(null = true)]
 	pub provider_usage: Option<Json<Value>>,
@@ -101,7 +106,7 @@ pub struct MemoryTaskParticipant {
 		on_update = Restrict
 	)]
 	pub participant:
-		ForeignKeyField<crate::apps::knowledge::models::memory_units::MemoryParticipant>,
+		ForeignKeyField<crate::apps::knowledge::models::memory_banks::MemoryParticipant>,
 	#[field]
 	pub participant_revision: i64,
 }
@@ -121,7 +126,7 @@ pub struct MemoryEngineJob {
 		on_delete = Restrict,
 		on_update = Restrict
 	)]
-	pub bank: ForeignKeyField<crate::apps::knowledge::models::memory_units::MemoryBank>,
+	pub bank: ForeignKeyField<crate::apps::knowledge::models::memory_banks::MemoryBank>,
 	#[field(field_type = "text")]
 	pub provider_id: String,
 	#[field(field_type = "text")]

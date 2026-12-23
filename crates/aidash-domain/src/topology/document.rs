@@ -15,6 +15,42 @@ pub struct Topology {
 	pub load_balancing: Vec<LoadBalancing>,
 }
 
+impl Topology {
+	/// The free texts. Names, routes and evidence requirements are not among them,
+	/// and neither is a shorthand item, whose text is also its identity.
+	pub(super) fn texts_mut(&mut self) -> impl Iterator<Item = &mut String> {
+		let Self {
+			participants,
+			threads,
+			why_entry_exit,
+			load_balancing,
+			entry_points: _,
+			exit_points: _,
+		} = self;
+		participants
+			.iter_mut()
+			.map(Participant::why_mut)
+			.chain(threads.iter_mut().map(|thread| &mut thread.why))
+			.chain([why_entry_exit])
+			.chain(load_balancing.iter_mut().flat_map(|queue| {
+				let items = match &mut queue.source {
+					Some(QueueSource::Items { items }) => items.as_mut_slice(),
+					_ => &mut [],
+				};
+				[&mut queue.completion_criteria, &mut queue.why]
+					.into_iter()
+					.chain(items.iter_mut().flat_map(|item| {
+						match item {
+							QueueItemInput::Structured(item) => Some(item),
+							QueueItemInput::Shorthand(_) => None,
+						}
+						.into_iter()
+						.flat_map(QueueItemSpec::texts_mut)
+					}))
+			}))
+	}
+}
+
 // Keep each wire variant closed while giving callers pure Registry or identity
 // references. Agent instructions, roles, tools, Secrets, and models live on the
 // Registry definition; work-specific instructions live on the Task (ADR 0193).
@@ -54,6 +90,9 @@ macro_rules! participants {
         impl Participant {
             pub fn id(&self) -> &str { match self { $(Self::$kind { id, .. } => id),+ } }
             pub fn why(&self) -> &str { match self { $(Self::$kind { why, .. } => why),+ } }
+            pub(super) fn why_mut(&mut self) -> &mut String {
+                match self { $(Self::$kind { why, .. } => why),+ }
+            }
             pub fn model(&self) -> Option<&str> {
                 match self { $(Self::$kind { model, .. } => model.as_deref()),+ }
             }
@@ -218,7 +257,6 @@ pub struct LoadBalancing {
 	/// Structured evidence requirements verified by Aidash for every item
 	/// in this queue (ADR 0211, #1558).
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
-	#[schemars(length(max = 64))]
 	pub evidence_requirements: Vec<EvidenceRequirement>,
 	#[schemars(length(min = 1, max = 500))]
 	pub why: String,
@@ -236,32 +274,46 @@ impl LoadBalancing {
 
 	/// Combined structured evidence requirements for `item` (queue requirements
 	/// plus additive item requirements, deduplicated in first-seen order).
-	pub fn effective_evidence(&self, item: &QueueItemSpec) -> Vec<EvidenceRequirement> {
-		let mut checks = super::evidence::effective_evidence(
-			&self.evidence_requirements,
-			&item.evidence_requirements,
-		);
-		if let [input] = item.inputs.as_slice() {
-			for check in &mut checks {
-				if let EvidenceRequirement::IndependentReading { source, .. }
-				| EvidenceRequirement::PageImage { source, .. } = check
-					&& source == "$input"
-				{
-					source.clone_from(input);
+	pub fn effective_evidence(
+		&self,
+		item: &QueueItemSpec,
+	) -> Result<Vec<EvidenceRequirement>, String> {
+		use super::{EvidenceSource, QueueItemInputValue};
+		let mut checks = self.evidence_requirements.clone();
+		checks.extend_from_slice(&item.evidence_requirements);
+		for check in &mut checks {
+			let independent = matches!(check, EvidenceRequirement::IndependentReading { .. });
+			if let EvidenceRequirement::IndependentReading { source, .. }
+			| EvidenceRequirement::PageImage { source, .. } = check
+			{
+				if *source == EvidenceSource::Input {
+					let [QueueItemInputValue::Media(input)] = item.inputs.as_slice() else {
+						return Err("Bind $input to exactly one structured media input. Text or multiple inputs cannot identify a page.".into());
+					};
+					*source = EvidenceSource::Bound(input.clone());
+				}
+				if independent
+					&& !matches!(
+						source,
+						EvidenceSource::Bound(crate::media::MediaSourceRef::Drive { .. })
+					) {
+					return Err("Independent reading requires a Drive node and path. Reference files and attachments require an authorized file_id or attachment_id unavailable from the name alone.".into());
 				}
 			}
 		}
-		checks
+		Ok(super::evidence::deduplicate(&checks))
 	}
 
 	/// Validate effective evidence requirements for a single item against `doc`,
 	/// including bounded safe fields, declared routes, and independent reader reachability.
+	/// `mode` is `Admission` for a new item and `Replay` for one the queue already stores.
 	pub fn validate_item_evidence(
 		&self,
 		doc: &Topology,
 		spec: &QueueItemSpec,
+		mode: super::validation::ValidationMode,
 	) -> Result<(), String> {
-		super::evidence::validate_item_evidence(self, doc, spec)
+		super::evidence::validate_item_evidence(self, doc, spec, mode)
 	}
 }
 
@@ -286,12 +338,31 @@ pub struct QueueItemSpec {
 	pub item_id: String,
 	pub instruction: String,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
-	pub inputs: Vec<String>,
+	pub inputs: Vec<super::QueueItemInputValue>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub completion_criteria: Option<String>,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
-	#[schemars(length(max = 64))]
 	pub evidence_requirements: Vec<EvidenceRequirement>,
+}
+
+impl QueueItemSpec {
+	/// The free texts: the instruction, the criteria and the inputs in words.
+	pub(super) fn texts_mut(&mut self) -> impl Iterator<Item = &mut String> {
+		let Self {
+			instruction,
+			completion_criteria,
+			inputs,
+			item_id: _,
+			evidence_requirements: _,
+		} = self;
+		[instruction]
+			.into_iter()
+			.chain(completion_criteria)
+			.chain(inputs.iter_mut().filter_map(|input| match input {
+				super::QueueItemInputValue::Text(text) => Some(text),
+				super::QueueItemInputValue::Media(_) => None,
+			}))
+	}
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]

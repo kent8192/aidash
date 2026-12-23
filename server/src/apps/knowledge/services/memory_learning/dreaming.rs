@@ -1,18 +1,28 @@
 //! Subject pins survive enrollment, Agent and Node changes. Only explicit
 //! policy updates replace them. Usage is committed before each provider call.
 use super::*;
-use crate::database::native;
+use crate::database::{
+	lock_order::{self, LockKey, LockMode, LockResource},
+	native,
+};
+use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::{
 	identity::tenant_administration::{NODE_ADMINISTER, configurator_administrator},
-	memory::dreaming::{DEFAULT_DAILY_CALLS, deferral},
+	memory::{
+		documents::{MemoryScope, PersonalOwner},
+		dreaming::{DEFAULT_DAILY_CALLS, deferral},
+		reconciliation::{ReconciliationMode, reconciliation_call_budget},
+	},
 };
 use reinhardt::query::{
-	ColumnRef, Expr, ExprTrait, LockType, OnConflict, Order, PostgresQueryBuilder, Query,
+	Alias, ColumnRef, Expr, ExprTrait, OnConflict, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder,
 };
 
 const ROUTES: &str = "memory_dreaming_routes";
 const USAGE: &str = "memory_dreaming_usage";
+/// How often one scope is compared.
+const RECONCILIATION_INTERVAL: chrono::Duration = chrono::Duration::minutes(5);
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -22,6 +32,8 @@ pub(crate) struct Update {
 	enabled: bool,
 	daily_calls: Option<i64>,
 	selection: Option<Selection>,
+	#[serde(default)]
+	reconciliation_mode: Option<ReconciliationMode>,
 }
 #[derive(Debug, Deserialize, JsonSchema, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
@@ -43,6 +55,7 @@ pub(crate) struct View {
 	node_revision: i64,
 	tenant_revision: i64,
 	tenant_default_revision: i64,
+	reconciliation_mode: String,
 }
 
 #[derive(Clone)]
@@ -57,17 +70,21 @@ fn day() -> i64 {
 	Utc::now().timestamp().div_euclid(86400)
 }
 
-async fn load(access: &mut Access, owner: &str, lock: LockType) -> Result<Option<native::Row>> {
-	native::query(
-		&Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(ROUTES)
-			.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
-			.and_where(Expr::col("owner").eq(owner))
-			.lock(lock)
-			.to_string(PostgresQueryBuilder),
+async fn load(access: &mut Access, owner: &str, lock: LockMode) -> Result<Option<native::Row>> {
+	let query = Query::select()
+		.column(ColumnRef::Asterisk)
+		.from(ROUTES)
+		.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
+		.and_where(Expr::col("owner").eq(owner))
+		.to_owned();
+	let key = LockKey::Text(format!("{}\0{owner}", access.identity.tenant));
+	lock_order::late::query_optional(
+		access.tx.as_mut(),
+		LockResource::MemoryDreamingRoutes,
+		vec![key],
+		lock,
+		query,
 	)
-	.fetch_optional(&mut *access.tx)
 	.await
 }
 
@@ -115,16 +132,18 @@ pub(crate) async fn reserve(
 	)
 	.execute(&mut *tx)
 	.await?;
-	let row = native::query(
-		&Query::select()
+	let row = lock_order::late::query_one(
+		&mut *tx,
+		lock_order::LockResource::MemoryDreamingUsage,
+		vec![lock_order::LockKey::Text(format!("{tenant}\0{owner}"))],
+		lock_order::LockMode::Update,
+		Query::select()
 			.columns(["id", "day_number", "calls"])
 			.from(USAGE)
 			.and_where(Expr::col("tenant").eq(tenant))
 			.and_where(Expr::col("owner").eq(owner.as_str()))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_one(&mut *tx)
 	.await?;
 	let used = if row.try_get::<i64>("day_number")? == today {
 		row.try_get::<i64>("calls")?
@@ -150,13 +169,16 @@ pub(crate) async fn reserve(
 	Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn save(
 	access: &mut Access,
+	node: &NodeName,
 	owner: &str,
 	expected: i64,
 	enabled: bool,
 	limit: i64,
 	choice: Option<(&Selection, &Payer)>,
+	reconciliation_mode: Option<ReconciliationMode>,
 ) -> Result<()> {
 	let mut insert = Query::insert();
 	insert
@@ -168,6 +190,9 @@ async fn save(
 			"revision",
 			"enabled",
 			"daily_calls",
+			"configured_by",
+			"configured_node",
+			"reconciliation_mode",
 		])
 		.from_subquery(
 			Query::select()
@@ -177,6 +202,9 @@ async fn save(
 				.expr(Expr::value(0i64))
 				.expr(Expr::value(true))
 				.expr(Expr::value(DEFAULT_DAILY_CALLS))
+				.expr(Expr::value(access.identity.subject.as_str()))
+				.expr(Expr::value(node.as_str()))
+				.expr(Expr::value("enforce"))
 				.to_owned(),
 		)
 		.on_conflict(
@@ -187,6 +215,7 @@ async fn save(
 	native::query(&insert.to_string(PostgresQueryBuilder))
 		.execute(&mut *access.tx)
 		.await?;
+	// orm-query-exception: the row count of the condition on `revision` reports a lost update.
 	let mut update = Query::update();
 	update
 		.table(ROUTES)
@@ -194,11 +223,18 @@ async fn save(
 		.value("enabled", enabled)
 		.value("daily_calls", limit)
 		.value("deferral", None::<String>)
+		.value("configured_by", access.identity.subject.as_str())
+		.value("next_reconciliation", Utc::now())
 		.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
 		.and_where(Expr::col("owner").eq(owner))
 		.and_where(Expr::col("revision").eq(expected));
+	if let Some(mode) = reconciliation_mode {
+		update.value("reconciliation_mode", mode.as_str());
+	}
 	if let Some((selection, payer)) = choice {
+		// The Agents were approved for this Node.
 		update
+			.value("configured_node", node.as_str())
 			.value("selection", serde_json::to_value(selection)?)
 			.value("payer", serde_json::to_value(payer)?);
 	}
@@ -218,6 +254,8 @@ pub(super) async fn configure(
 	store: &Store,
 	node: &NodeName,
 	update: &Update,
+	probed: &[(RouteProbe, bool)],
+	needed: &mut Option<RouteProbe>,
 ) -> Result<()> {
 	let owner = match update.scope {
 		Target::Personal => personal(access),
@@ -260,22 +298,41 @@ pub(super) async fn configure(
 		let model = approved_model(access, node, &selection.extraction_agent)
 			.await?
 			.ok_or(Error::Forbidden)?;
-		let payer = current_payer(access, store, selection, &[model])
+		let payer = probed_payer(access, store, selection, &[model], probed, needed)
 			.await?
 			.ok_or(Error::Forbidden)?;
 		Some((selection, payer))
 	} else {
 		None
 	};
-	save(
+	let saved = save(
 		access,
+		node,
 		&owner,
 		update.expected_revision,
 		update.enabled,
 		limit,
 		choice.as_ref().map(|(s, p)| (*s, p)),
+		update.reconciliation_mode,
 	)
-	.await
+	.await?;
+	if matches!(update.scope, Target::Tenant) && update.enabled {
+		// Queue existing active Node topics for Tenant distillation so enabling
+		// Tenant Dreaming backfills already-synthesized shareable topics (#2020).
+		let query = Query::update()
+			.table("memory_documents")
+			.value_expr(
+				Alias::new("metadata"),
+				Expr::cust("jsonb_set(metadata, '{rebuild}', 'true'::jsonb, true)"),
+			)
+			.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
+			.and_where(Expr::col("scope_kind").eq("node"))
+			.and_where(Expr::col("revoked").eq(false))
+			.and_where(Expr::col("doc_kind").eq("topic"))
+			.to_string(PostgresQueryBuilder);
+		native::query(&query).execute(&mut **access.tx).await?;
+	}
+	Ok(saved)
 }
 
 pub(crate) async fn sharing(access: &mut Access, node: &NodeName) -> Result<(bool, bool)> {
@@ -284,7 +341,7 @@ pub(crate) async fn sharing(access: &mut Access, node: &NodeName) -> Result<(boo
 		.into_iter()
 		.enumerate()
 	{
-		if let Some(row) = load(access, &owner, LockType::Share).await? {
+		if let Some(row) = load(access, &owner, LockMode::Share).await? {
 			flags[i] = row.try_get("enabled")?;
 		}
 	}
@@ -297,14 +354,18 @@ pub(super) async fn view(access: &mut Access, node: &NodeName, store: &Store) ->
 		enabled: true,
 		daily_calls: DEFAULT_DAILY_CALLS,
 		deferred: Some("route_unavailable".into()),
+		reconciliation_mode: "enforce".into(),
 		..Default::default()
 	};
-	if let Some(row) = load(access, &owner, LockType::Share).await? {
+	if let Some(row) = load(access, &owner, LockMode::Share).await? {
 		view.revision = row.try_get("revision")?;
 		view.enabled = row.try_get("enabled")?;
 		view.route = row.try_get::<Option<Payer>>("payer")?.map(|p| p.route());
 		view.daily_calls = row.try_get("daily_calls")?;
 		view.deferred = row.try_get("deferral")?;
+		view.reconciliation_mode = row
+			.try_get::<Option<String>>("reconciliation_mode")?
+			.unwrap_or_else(|| "enforce".into());
 		if let Some(s) = row.try_get::<Option<Selection>>("selection")? {
 			let live = if let Some(m) = approved_model(access, node, &s.extraction_agent).await? {
 				current_payer(access, store, &s, &[m]).await?
@@ -330,7 +391,7 @@ pub(super) async fn view(access: &mut Access, node: &NodeName, store: &Store) ->
 		("tenant".into(), &mut view.tenant_revision),
 		("default".into(), &mut view.tenant_default_revision),
 	] {
-		if let Some(row) = load(access, &key, LockType::Share).await? {
+		if let Some(row) = load(access, &key, LockMode::Share).await? {
 			*revision = row.try_get("revision")?;
 		}
 	}
@@ -357,13 +418,13 @@ async fn initial(
 	{
 		let rows = native::query(
 			&Query::select()
-				.columns(["entry_key", "entry_version"])
+				.columns(["entry_id", "entry_version"])
 				.from("authorization_catalog")
 				.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
 				.and_where(Expr::col("node").eq(node.as_str()))
 				.and_where(Expr::col("enabled").eq(true))
 				.and_where(
-					Expr::col("entry_key").in_subquery(
+					Expr::col("entry_id").in_subquery(
 						Query::select()
 							.column("id")
 							.from("registry")
@@ -371,7 +432,7 @@ async fn initial(
 							.to_owned(),
 					),
 				)
-				.order_by("entry_key", Order::Asc)
+				.order_by("entry_id", Order::Asc)
 				.order_by("entry_version", Order::Desc)
 				.to_string(PostgresQueryBuilder),
 		)
@@ -379,7 +440,7 @@ async fn initial(
 		.await?;
 		for row in rows {
 			let root = EntityRef {
-				id: row.try_get("entry_key")?,
+				id: row.try_get("entry_id")?,
 				version: row.try_get("entry_version")?,
 			};
 			let model = match approved_model(access, node, &root).await {
@@ -399,7 +460,7 @@ async fn initial(
 			}
 		}
 	}
-	if let Some(row) = load(access, "default", LockType::Share).await?
+	if let Some(row) = load(access, "default", LockMode::Share).await?
 		&& row.try_get::<bool>("enabled")?
 	{
 		return Ok(Some((
@@ -420,7 +481,7 @@ pub(crate) async fn ensure(
 	current: &Enrollment,
 ) -> Result<()> {
 	let owner = personal(access);
-	let row = load(access, &owner, LockType::Update).await?;
+	let row = load(access, &owner, LockMode::Update).await?;
 	let mut revision = 0;
 	if let Some(row) = row {
 		if !row.try_get::<bool>("enabled")? || row.try_get::<Option<Payer>>("payer")?.is_some() {
@@ -429,11 +490,275 @@ pub(crate) async fn ensure(
 		revision = row.try_get("revision")?;
 	}
 	if let Some((s, p, limit)) = initial(access, store, node, current).await? {
-		save(access, &owner, revision, true, limit, Some((&s, &p))).await?;
+		save(
+			access,
+			node,
+			&owner,
+			revision,
+			true,
+			limit,
+			Some((&s, &p)),
+			None,
+		)
+		.await?;
 	} else if revision == 0 {
-		save(access, &owner, 0, true, DEFAULT_DAILY_CALLS, None).await?;
+		save(
+			access,
+			node,
+			&owner,
+			0,
+			true,
+			DEFAULT_DAILY_CALLS,
+			None,
+			None,
+		)
+		.await?;
 	}
 	Ok(())
+}
+
+struct LiveRoute {
+	payer: Payer,
+	model: aidash_domain::registry::Entry,
+	limit: i64,
+}
+
+/// The pinned route of an owner, if its Agent, its payer and its allowance still
+/// permit a call.
+async fn live_route(
+	store: &Store,
+	access: &mut Access,
+	node: &NodeName,
+	owner: &str,
+	stage: LearningStage,
+) -> Result<LiveRoute> {
+	let unavailable = || Error::Conflict("dreaming_route_unavailable".into());
+	let row = load(access, owner, LockMode::Share)
+		.await?
+		.ok_or_else(unavailable)?;
+	let selection = row
+		.try_get::<Option<Selection>>("selection")?
+		.ok_or_else(unavailable)?;
+	let payer = row
+		.try_get::<Option<Payer>>("payer")?
+		.ok_or_else(unavailable)?;
+	let root = match stage {
+		LearningStage::Extraction => &selection.extraction_agent,
+		LearningStage::Consolidation => &selection.consolidation_agent,
+	};
+	let model = approved_model(access, node, root)
+		.await?
+		.ok_or_else(unavailable)?;
+	let live = match current_payer(access, store, &selection, std::slice::from_ref(&model)).await {
+		Ok(payer) => payer,
+		Err(
+			Error::Forbidden
+			| Error::ForbiddenBecause(_)
+			| Error::Plan(_)
+			| Error::CredentialForbidden(_),
+		) => {
+			return Err(unavailable());
+		}
+		Err(error) => return Err(error),
+	};
+	let limit = row.try_get("daily_calls")?;
+	if deferral(row.try_get("enabled")?, Some(&payer), live.as_ref(), limit).is_some() {
+		return Err(unavailable());
+	}
+	Ok(LiveRoute {
+		payer,
+		model,
+		limit,
+	})
+}
+
+/// A route whose Memory Scope is to be reconciled now (ADR 0262).
+#[derive(Debug, Clone)]
+pub(crate) struct ReconciliationRoute {
+	pub tenant: String,
+	pub scope: MemoryScope,
+	/// The person in whose name the scope is compared.
+	pub principal: String,
+	/// The Node that approved the route, if it is known.
+	pub node: Option<NodeName>,
+	pub mode: ReconciliationMode,
+}
+
+fn route_scope(owner: &str) -> Option<MemoryScope> {
+	if owner == "tenant" {
+		return Some(MemoryScope::Tenant);
+	}
+	if let Some(subject) = owner.strip_prefix("subject:") {
+		return Some(MemoryScope::Personal(PersonalOwner::Subject(
+			subject.into(),
+		)));
+	}
+	Some(MemoryScope::Node(
+		NodeName::parse(owner.strip_prefix("node:")?).ok()?,
+	))
+}
+
+/// Take up to `limit` routes whose turn it is. Each one comes back after
+/// [`RECONCILIATION_INTERVAL`], so no scope can keep the others waiting and two
+/// workers do not pay for the same comparison.
+pub(crate) async fn claim_reconciliations(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	limit: u64,
+) -> Result<Vec<ReconciliationRoute>> {
+	use crate::apps::knowledge::models::memory_documents::MemoryDreamingRoutes as RouteRow;
+	use reinhardt::{core::exception::Error as FrameworkError, db::orm::Model, query::Condition};
+	let now = Utc::now();
+	let mut due = Query::select();
+	due.column("id")
+		.from(ROUTES)
+		.and_where(Expr::col("enabled").eq(true))
+		.and_where(Expr::col("selection").is_not_null())
+		.and_where(Expr::col("payer").is_not_null())
+		.and_where(Expr::col("owner").ne("default"))
+		.cond_where(
+			Condition::any()
+				.add(Expr::col("next_reconciliation").is_null())
+				.add(Expr::col("next_reconciliation").lte(Expr::value(now))),
+		)
+		.order_by("next_reconciliation", Order::Asc)
+		.order_by("id", Order::Asc)
+		.limit(limit);
+	let maintenance = TenancyScope::Deployment(DeploymentScopeReason::SemanticMaintenance);
+	let rows: Vec<RouteRow> = store
+		.pool
+		.scoped_with(outside, &maintenance, async |tx| {
+			let held = lock_order::query_all(
+				tx.as_mut(),
+				LockResource::MemoryDreamingRoutes,
+				vec![LockKey::All],
+				LockMode::Update,
+				Some(lock_order::NonBlocking::SkipLocked),
+				due,
+				None,
+				Some("id"),
+			)
+			.await?;
+			let ids = held
+				.iter()
+				.map(|row| row.try_get::<Uuid>("id"))
+				.collect::<Result<Vec<_>>>()?;
+			if ids.is_empty() {
+				return Ok(vec![]);
+			}
+			let mut rows = RouteRow::objects()
+				.filter(RouteRow::field_id().is_in(ids))
+				.all_with_executor(&mut **tx)
+				.await
+				.map_err(FrameworkError::from)?;
+			for row in &mut rows {
+				row.next_reconciliation = Some(now + RECONCILIATION_INTERVAL);
+				RouteRow::objects()
+					.save_with_executor(&mut **tx, row)
+					.await
+					.map_err(FrameworkError::from)?;
+			}
+			Ok(rows)
+		})
+		.await?;
+	let mut routes = vec![];
+	for row in rows {
+		let Some(scope) = route_scope(&row.owner) else {
+			continue;
+		};
+		let principal = match &scope {
+			MemoryScope::Personal(PersonalOwner::Subject(subject)) => Some(subject.clone()),
+			_ => row.configured_by,
+		};
+		let node = match &scope {
+			MemoryScope::Node(node) => Some(node.clone()),
+			_ => row
+				.configured_node
+				.as_deref()
+				.and_then(|node| NodeName::parse(node).ok()),
+		};
+		let Some(principal) = principal else {
+			continue;
+		};
+		routes.push(ReconciliationRoute {
+			tenant: row.tenant,
+			scope,
+			principal,
+			node,
+			mode: ReconciliationMode::parse(&row.reconciliation_mode)?,
+		});
+	}
+	Ok(routes)
+}
+
+/// Check directly before a comparison that the person may still have this scope
+/// compared, and with which model. A comparison takes one call from the
+/// allowance of the route and one from its own smaller share of it.
+pub(crate) async fn authorize_reconciliation(
+	store: &Store,
+	access: &mut Access,
+	node: &NodeName,
+	scope: &MemoryScope,
+) -> Result<(AuthorizedDuty, [Allowance; 2])> {
+	if !is_person(&access.snapshot.bundle, &access.identity.subject) {
+		return Err(Error::Forbidden);
+	}
+	access.use_node(node.clone()).await?;
+	let owner = match scope {
+		MemoryScope::Personal(PersonalOwner::Subject(subject))
+			if *subject == access.identity.subject =>
+		{
+			personal(access)
+		}
+		MemoryScope::Node(scoped) if scoped == node => {
+			let resource = access.node_resource(node).await?;
+			access.require(&resource, NODE_ADMINISTER).await?;
+			format!("node:{node}")
+		}
+		MemoryScope::Tenant
+			if configurator_administrator(
+				&access.snapshot.bundle,
+				&access.identity.subject,
+				store.deployment.as_str(),
+			) =>
+		{
+			"tenant".into()
+		}
+		_ => return Err(Error::Forbidden),
+	};
+	let route = live_route(store, access, node, &owner, LearningStage::Consolidation).await?;
+	let share = reconciliation_call_budget(route.limit);
+	if share <= 0 {
+		return Err(Error::Conflict("dreaming_route_unavailable".into()));
+	}
+	let allowances = [
+		Allowance {
+			owner: owner.clone(),
+			limit: route.limit,
+		},
+		Allowance {
+			owner: format!("{owner}:reconciliation"),
+			limit: share,
+		},
+	];
+	let duty = AuthorizedDuty {
+		external_scopes: vec![],
+		pin: DutyPin {
+			duty: Uuid::nil(),
+			revision: 0,
+			stage: LearningStage::Consolidation,
+		},
+		payer: route.payer,
+		model: route.model,
+		charge: identity::budgets::Charge {
+			tenant: access.identity.tenant.clone(),
+			node: node.as_str().to_owned(),
+			root_subject: access.identity.subject.clone(),
+			duty: Uuid::nil(),
+		},
+		allowance: Some(allowances[0].clone()),
+	};
+	Ok((duty, allowances))
 }
 
 pub(crate) async fn authorize(
@@ -457,34 +782,11 @@ pub(crate) async fn authorize(
 		"tenant" => "tenant".into(),
 		_ => return Err(Error::Forbidden),
 	};
-	let unavailable = || Error::Conflict("dreaming_route_unavailable".into());
-	let row = load(access, &owner, LockType::Share)
-		.await?
-		.ok_or_else(unavailable)?;
-	let selection = row
-		.try_get::<Option<Selection>>("selection")?
-		.ok_or_else(unavailable)?;
-	let payer = row
-		.try_get::<Option<Payer>>("payer")?
-		.ok_or_else(unavailable)?;
-	let root = match pin.stage {
-		LearningStage::Extraction => &selection.extraction_agent,
-		LearningStage::Consolidation => &selection.consolidation_agent,
-	};
-	let model = approved_model(access, node, root)
-		.await?
-		.ok_or_else(unavailable)?;
-	let live = match current_payer(access, store, &selection, std::slice::from_ref(&model)).await {
-		Ok(payer) => payer,
-		Err(Error::Forbidden | Error::Plan(_) | Error::CredentialForbidden(_)) => {
-			return Err(unavailable());
-		}
-		Err(error) => return Err(error),
-	};
-	let limit = row.try_get("daily_calls")?;
-	if deferral(row.try_get("enabled")?, Some(&payer), live.as_ref(), limit).is_some() {
-		return Err(unavailable());
-	}
+	let LiveRoute {
+		payer,
+		model,
+		limit,
+	} = live_route(store, access, node, &owner, pin.stage).await?;
 	let tenant = access.identity.tenant.clone();
 	let root_subject = access.identity.subject.clone();
 	if !pin.duty.is_nil() {
@@ -515,3 +817,6 @@ pub(crate) async fn authorize(
 		allowance: Some(Allowance { owner, limit }),
 	})
 }
+
+#[cfg(test)]
+mod tests;

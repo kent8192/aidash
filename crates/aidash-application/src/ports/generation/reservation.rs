@@ -2,7 +2,7 @@
 use crate::{Result, ports::catalog::CatalogScope};
 use aidash_domain::{
 	generation::{
-		remote::{Attempt, ReservationBinding, Usage},
+		remote::{Attempt, ReservationBinding, Reserved, Usage},
 		requests::Request,
 	},
 	policy::Resource,
@@ -27,10 +27,9 @@ pub trait GenerationUsageAuthority: Send {
 	async fn require(&mut self, resource: &Resource, action: &str) -> Result<()>;
 }
 
-/// Budget locks and conditional updates are held until this session commits.
-/// Drop rolls back all ancestor debits on failure or cancellation.
+/// Budget locks and conditional updates are held for one atomic reservation.
 #[async_trait]
-pub trait GenerationReservationSession: Send {
+pub trait GenerationReservationScope: Send {
 	async fn lock_attempt(&mut self, attempt: Uuid, digest: &str) -> Result<Attempt>;
 	async fn lock_budget(&mut self, job: &Request) -> Result<()>;
 	async fn existing(
@@ -41,10 +40,14 @@ pub trait GenerationReservationSession: Send {
 	/// Debit tokens and any purpose call counter with their bounds in one CAS.
 	async fn debit_budget(&mut self, job: &Request, usage: &Usage) -> Result<u64>;
 	async fn insert(&mut self, job: &Request, usage: &Usage, digest: &str) -> Result<()>;
-	async fn commit(self: Box<Self>) -> Result<()>;
 }
 #[async_trait]
 pub trait GenerationReservationRepository: Send + Sync {
 	fn node_id(&self) -> &str;
-	async fn begin(&self) -> Result<Box<dyn GenerationReservationSession>>;
+	async fn reserve_all(
+		&self,
+		jobs: &[Request],
+		usage: &Usage,
+		digest: &str,
+	) -> Result<Vec<Reserved>>;
 }

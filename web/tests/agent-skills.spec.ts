@@ -184,7 +184,7 @@ test("registers an agent with selected versioned skills", async ({ page }) => {
   await expect(dialog.getByLabel("memory_write", { exact: true })).toHaveCount(
     0,
   );
-  for (const name of ["memory_mutate", "memory_recall", "memory_reflect"])
+  for (const name of ["memory_lookup", "memory_edit"])
     await dialog.getByLabel(name, { exact: true }).uncheck();
   const submitted = page.waitForRequest(
     (request) =>
@@ -207,7 +207,7 @@ test("registers an agent with selected versioned skills", async ({ page }) => {
         narrow: {},
       },
     ],
-    remove_default: ["memory_mutate", "memory_recall", "memory_reflect"],
+    remove_default: ["memory_lookup", "memory_edit"],
     instructions: "",
   });
   await expect(dialog).not.toBeVisible();
@@ -716,6 +716,9 @@ for (const [choice, expected] of [
     await dialog.getByLabel("説明").fill("Reads its prompt from the cache");
     await dialog.locator('[name="model"]').selectOption("model@1.0.0");
     await dialog.locator('[name="instructions"]').fill("Do the task.");
+    await expect(
+      dialog.getByText("プロバイダー側の自動キャッシュは止まりません"),
+    ).toBeVisible();
     await dialog.getByLabel("プロンプトキャッシュ").selectOption(choice);
     const posted = page.waitForRequest(
       (request) =>
@@ -725,7 +728,7 @@ for (const [choice, expected] of [
     await dialog
       .getByRole("button", { name: "エンティティを登録", exact: true })
       .click();
-    // Omitted lets registration turn caching on where the model supports it.
+    // Omitted means on: the Run follows its model. "explicit" is never sent.
     expect((await posted).postDataJSON().config.prompt_cache).toBe(expected);
   });
 }

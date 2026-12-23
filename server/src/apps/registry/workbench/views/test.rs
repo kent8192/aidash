@@ -21,7 +21,12 @@ pub async fn answer_approval(
 	Path(id): Path<Uuid>,
 	Json(input): Json<crate::apps::registry::workbench::serializers::test::TestApprovalAnswer>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.answer_approval(actor, id, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.answer_approval(outside, actor, id, input).await,
+		))
+		.await,
+	)
 }
 
 #[get(
@@ -34,7 +39,12 @@ pub async fn get_limits(
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.get_limits(actor, id).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.get_limits(outside, actor, id).await,
+		))
+		.await,
+	)
 }
 
 #[get(
@@ -47,7 +57,12 @@ pub async fn tenant_limits(
 	#[inject] actor: Actor,
 	Path(tenant): Path<String>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.tenant_limits(actor, tenant).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.tenant_limits(outside, actor, tenant).await,
+		))
+		.await,
+	)
 }
 
 #[put(
@@ -61,7 +76,12 @@ pub async fn set_limits(
 	Path(tenant): Path<String>,
 	Json(input): Json<TestLimits>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.set_limits(actor, tenant, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.set_limits(outside, actor, tenant, input).await,
+		))
+		.await,
+	)
 }
 
 #[get(
@@ -74,7 +94,12 @@ pub async fn sessions(
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.sessions(actor, id).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.sessions(outside, actor, id).await,
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -87,7 +112,12 @@ pub async fn stop(
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.stop(actor, id).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.stop(outside, actor, id).await,
+		))
+		.await,
+	)
 }
 
 #[post(

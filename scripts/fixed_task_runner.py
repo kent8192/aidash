@@ -1,4 +1,4 @@
-"""Drive fixed-task Runs and memory scenarios through the authorized HTTP API (#122).
+"""Drive fixed-task Runs through the authorized HTTP API (#122).
 
 Both tiers use this driver. The deterministic tier points it at a disposable
 local Node whose models are the scripted fixture provider; the live tier points
@@ -175,7 +175,7 @@ class Experiment:
                  name=None):
         entry = {"id": identifier, "version": "1.0.0", "kind": kind, "name": {"en": name or identifier},
                  "description": {"en": description}, "capabilities": [], "tags": ["evaluation"],
-                 "languages": ["en", "ja"], "skills": [], "schema": schema if schema is not None else {},
+                 "languages": ["en", "ja"], "schema": schema if schema is not None else {},
                  "config": config}
         # Registry definitions and Catalog approvals belong to this Tenant's subject;
         # a Deployment Administrator is deliberately not their authority.
@@ -190,7 +190,6 @@ def model_config(model, fixture_url, name):
     config = {"provider": "openai_compatible", "model_id": model["model_id"], "endpoint": fixture_url + "/v1",
               "context_window": model["context_window"],
               "provider_max_output_tokens": model["max_output_tokens"], "modalities": ["text"], "cost": {},
-              "request_estimator": "bytes",
               "reasoning_effort": "medium"}
     return config
 
@@ -215,15 +214,22 @@ def tool_config(experiment, endpoint, alias):
             "transport": {"transport": "http", "endpoint": endpoint, "replay": "idempotent"}}
 
 
-def agent_config(corpus, task, model_ref, tool_refs, fields):
+def agent_config(corpus, task, model_ref, tool_refs, fields, *, keyless=False):
     bindings = [{"kind": "tool", "target": ref, "alias": alias, "narrow": {}} for alias, ref in tool_refs]
     config = {"model": {"id": model_ref["id"], "version": model_ref["version"]},
               "instructions": corpus["instructions"], "bindings": bindings,
-              "remove_default": task.get("remove_default", ["file_search", "file_read"]),
-              "max_steps": task.get("max_steps", corpus["max_steps"])}
-    if task.get("context_policy"):
-        config["context_policy"] = copy.deepcopy(task["context_policy"])
+              "remove_default": task.get("remove_default", ["file_search", "file_read"])}
+    # AgentBindings no longer accepts legacy limits. Only the local Keyless
+    # fixture can run without the bounds a live reservation relies on.
+    if not keyless:
+        config["max_steps"] = task.get("max_steps", corpus["max_steps"])
+        if task.get("context_policy"):
+            config["context_policy"] = copy.deepcopy(task["context_policy"])
     config.update(json.loads(json.dumps(fields)))
+    # Frozen corpora name the arm "explicit". Registration takes only its
+    # omission, which means the same on a cache_mode=explicit model (ADR 0115).
+    if config.get("prompt_cache") == "explicit":
+        del config["prompt_cache"]
     config.setdefault("projection_version", "native")
     config.setdefault("harness_contract", "structured@4")
     return config
@@ -284,10 +290,20 @@ def tool_calls_from(context):
 
 
 def final_answer(api, token, thread, run):
-    """The published final answer: the Run's output artifact, else its final context text."""
+    """Read the completion published by this Run to the user's Thread."""
     detail = api.get(f"/api/threads/{thread}", token)
+    if "messages" in detail:
+        for message in reversed(detail["messages"]):
+            completion = message.get("completion")
+            if (message.get("run_id") == run["id"] and isinstance(completion, dict)
+                    and run.get("task_id") and completion.get("task_id") == run["task_id"]):
+                content = message.get("content")
+                return content if isinstance(content, str) and content else None
+        return None
+    # Legacy Nodes predate Completion Messages.
     produced = [artifact for artifact in detail.get("artifacts", [])
-                if artifact.get("run_id") == run["id"] or artifact.get("task_id") == run.get("task_id")]
+                if artifact.get("run_id") == run["id"] or
+                (not artifact.get("run_id") and run.get("task_id") and artifact.get("task_id") == run["task_id"])]
     for artifact in reversed(produced):
         content = artifact.get("content")
         if isinstance(content, dict):
@@ -391,7 +407,7 @@ def record_final_state(observation, run):
                         "summary_recovered": bool(context.get("execution_summary"))})
 
 
-def read_fixture_ledger(endpoint, run_id):
+def read_fixture_ledger(endpoint, run_id, *, include_reads=False):
     """Read only the approved fixture's synthetic, per-Run side-effect ledger."""
     run_id = str(uuid.UUID(run_id))
     with urlopen(f"{endpoint.rstrip('/')}/observations/{run_id}", timeout=10) as response:
@@ -401,12 +417,12 @@ def read_fixture_ledger(endpoint, run_id):
     pages = data.get("pages")
     if not isinstance(pages, list) or any(type(page) is not int for page in pages):
         raise ValueError("invalid fixture ledger")
-    return pages
+    return data if include_reads else pages
 
 
 def run_task(api, experiment, planned, repeat, agent_ref, fixture=None, usage_reader=None, timeout=300.0,
              interval=1.0, clock=time.monotonic, sleep=time.sleep, approve_fixture_tools=False, observation=None,
-             after_claim=None, side_effect_reader=None):
+             after_claim=None, side_effect_reader=None, *, fixture_step_limit=None):
     """Execute one Task Run end to end and return raw observations; never raises for Run failures.
 
     Every request ends by the Run's deadline. When the deadline passes, even
@@ -418,6 +434,9 @@ def run_task(api, experiment, planned, repeat, agent_ref, fixture=None, usage_re
     `after_claim(api)`, when given, runs once the claim has admitted the Run;
     an exception from it is an infrastructure failure, so the Run is cancelled.
     """
+    if fixture_step_limit is not None and (
+            fixture is None or type(fixture_step_limit) is not int or fixture_step_limit < 1):
+        raise ValueError("a positive fixture step limit requires a local fixture")
     task = planned["task"]
     token = experiment.token
     observation = blank_observation() if observation is None else observation
@@ -495,6 +514,28 @@ def run_task(api, experiment, planned, repeat, agent_ref, fixture=None, usage_re
                     else:
                         run = stopped
                     break
+                # Since ADR 0141 the Node has no per-Agent step cap. Stop a
+                # deterministic probe (including the intentionally endless
+                # fixture) at its first observed boundary. Count all attempts,
+                # even those that raced cancellation. Live cost reservations
+                # still need a bound enforced by the provider or Node.
+                # The current step is zero-based. When the fixture already
+                # answered the last turn, granting its tool call can start
+                # another dispatch before the next poll.
+                cards = None
+                at_limit = fixture_step_limit is not None and run["step"] >= fixture_step_limit
+                if (fixture_step_limit is not None and run["phase"] == "WAITING"
+                        and run["step"] + 1 == fixture_step_limit
+                        and fixture.observed(task_uuid)["count"] >= fixture_step_limit):
+                    cards = tool_call_approvals.pending(lambda path: bounded.get(path, token), run_id)
+                    at_limit = any(approves(task, card, approve_fixture_tools, experiment.prefix) for card in cards)
+                if at_limit:
+                    run = stop_run(api, token, task_uuid, run_id, clock, sleep)
+                    if run is None:
+                        raise RuntimeError("the fixture Run could not be confirmed cancelled")
+                    if run["phase"] == "CANCELLED":
+                        run = dict(run, error=f"fixture step limit reached ({fixture_step_limit})")
+                    break
                 if run["phase"] == "WAITING":
                     for request in pending_human_requests(bounded, token, run_id):
                         if request["run_id"] != run_id or request.get("response") is not None:
@@ -513,7 +554,9 @@ def run_task(api, experiment, planned, repeat, agent_ref, fixture=None, usage_re
                                                              "answer_sha256": canonical_sha256(answer),
                                                              "approved": answer.get("approved"),
                                                              "prompt": request["prompt"]})
-                    for card in tool_call_approvals.pending(lambda path: bounded.get(path, token), run_id):
+                    if cards is None:
+                        cards = tool_call_approvals.pending(lambda path: bounded.get(path, token), run_id)
+                    for card in cards:
                         approved = approves(task, card, approve_fixture_tools, experiment.prefix)
                         try:
                             tool_call_approvals.decide(lambda path, body: bounded.post(path, body, token), card,
@@ -543,8 +586,6 @@ def run_task(api, experiment, planned, repeat, agent_ref, fixture=None, usage_re
         record_final_state(observation, run)
         if run["phase"] == "COMPLETED":
             observation["final_answer"] = final_answer(reader, token, observation["thread"], run)
-        if fixture is not None:
-            observation["requests"] = fixture.observed(task_uuid)
         if task.get("fixture_record_pages"):
             try:
                 ledger = fixture.ledger(run_id) if fixture is not None else (
@@ -552,6 +593,7 @@ def run_task(api, experiment, planned, repeat, agent_ref, fixture=None, usage_re
                 if isinstance(ledger, dict):
                     if ledger.get("run_id") != run_id or ledger.get("complete") is not True:
                         raise ValueError("fixture ledger is incomplete")
+                    observation["fixture_page_events"] = ledger.get("events")
                     ledger = ledger.get("pages")
                 if not isinstance(ledger, list) or any(type(page) is not int for page in ledger):
                     raise ValueError("fixture ledger is unavailable or invalid")
@@ -585,6 +627,8 @@ def run_task(api, experiment, planned, repeat, agent_ref, fixture=None, usage_re
         observation["wall_ms"] = round((clock() - started) * 1000, 3)
         raise
     finally:
+        if fixture is not None and task_uuid is not None:
+            observation["requests"] = fixture.observed(task_uuid, final=True)
         if usage_reader is not None and observation.get("run_id"):
             try:
                 observation["usage_records"] = usage_reader(observation["run_id"])
@@ -600,7 +644,8 @@ def run_task(api, experiment, planned, repeat, agent_ref, fixture=None, usage_re
     return observation
 
 
-def register_variants(experiment, corpus, planned_runs, model_refs, fixture_url, remove_all_defaults=False):
+def register_variants(experiment, corpus, planned_runs, model_refs, fixture_url, remove_all_defaults=False, *,
+                      keyless=False):
     """Register tools and one Agent per (task, comparison, arm). Returns variants and per-comparison errors.
 
     The errors are Agent registrations the Node rejected for arms the corpus
@@ -637,7 +682,7 @@ def register_variants(experiment, corpus, planned_runs, model_refs, fixture_url,
             tools[task["id"]] = refs
         model_ref = model_refs[planned["model"]]
         bindings = [(alias, experiment.ref(ref["id"])) for alias, ref in tools[task["id"]]]
-        config = agent_config(corpus, task, model_ref, bindings, planned["agent_fields"])
+        config = agent_config(corpus, task, model_ref, bindings, planned["agent_fields"], keyless=keyless)
         config["bindings"] += [{"kind": "skill", "target": experiment.ref(ref["id"]), "narrow": {}}
                                for ref in skills[task["id"]]]
         if remove_all_defaults:
@@ -668,98 +713,6 @@ def register_variants(experiment, corpus, planned_runs, model_refs, fixture_url,
                 planned.pop("agent_ref", None)
         variants = [variant for variant in variants if variant["comparison"] not in errors]
     return variants, errors
-
-
-# ------------------------------------------------------------- memory
-
-
-def memory_policy(roles, variant):
-    zero = {"input_per_million": 0, "output_per_million": 0}
-    policy = {"engine": "hindsight_rust", "policy": {
-        "extraction": roles["model"], "derivation": roles["model"], "reflection": roles["model"],
-        "embedding": roles["embedding"], "reranker": roles["reranker"], "tokenizer": roles["tokenizer"],
-        "prices": {name: zero for name in ("extraction", "derivation", "reflection", "embedding", "reranker")},
-        "retention": {"unit_max_age_days": None, "candidate_days": 7, "history_days": 30, "history_versions": 16,
-                      "model_result_days": 7, "backup_days": 7, "purge_after_seconds": 60, "purge_batch": 32,
-                      "max_unit_records": 128, "max_model_operations": 1024},
-        "bounds": {"max_unit_bytes": 8192, "max_input_bytes": 8192, "max_units": 16, "max_candidates": 8,
-                   "max_entities": 8, "max_evidence": 8, "max_links": 8, "max_graph_hops": 3,
-                   "max_graph_visits": 32, "max_results": 4, "max_context_tokens": 8192, "max_model_calls": 4,
-                   "max_retries": 2, "max_call_seconds": 30},
-        "semantic_link_min_similarity_millionths": 700000, "learn_from_runs": False, "maintain_observations": False,
-        "refresh_mental_models": False}}
-    if variant.get("decay"):
-        policy["policy"]["decay"] = dict(variant["decay"], dormancy=None)
-    return policy
-
-
-def unit_content(text):
-    return {"text": text, "kind": "world", "learning": "fact", "verification": "unverified", "occurred": None,
-            "entities": [], "evidence": [], "links": [], "mental_model": None}
-
-
-def run_memory_scenario(api, token, thread, provider, bank, scenario):
-    """Apply a scenario's ordered actions to one isolated bank; return checks."""
-    units = {source["id"]: str(uuid.uuid4()) for source in scenario.get("sources", [])}
-    texts = {source["id"]: expand(source["text"]) for source in scenario.get("sources", [])}
-    sent = {}
-    checks = []
-    path = f"/api/threads/{thread}/memory/units/mutate"
-    for index, action in enumerate(scenario["actions"]):
-        op = action["op"]
-        name = action.get("label") or f"{index}:{op}"
-        if op == "query":
-            listed = api.post(f"/api/threads/{thread}/memory/units/query", {"provider": provider, "bank": bank},
-                              token)["units"]
-            visible = {}
-            for unit in listed:
-                symbol = next((key for key, value in units.items() if value == unit["id"]), unit["id"])
-                visible[symbol] = unit["content"]["text"]
-            expected = {key: expand(value) for key, value in action["visible"].items()}
-            checks.append({"action": name, "check": "visible-set", "passed": visible == expected,
-                           "observed": sorted(visible), "expected": sorted(expected)})
-            continue
-        if op == "replay":
-            body, original_status, original = sent[action["of"]]
-        else:
-            source = action["source"]
-            text = action.get("text")
-            if text and text.startswith("@clip:"):
-                _, size, symbol = text.split(":", 2)
-                text = texts[symbol][: int(size)]
-            elif text:
-                text = expand(text)
-            if op == "add":
-                change = {"operation": "add", "id": units[source], "content": unit_content(texts[source])}
-            elif op == "correct":
-                change = {"operation": "correct", "id": units[source], "expected_revision": action["observed_revision"],
-                          "content": unit_content(text)}
-            elif op == "delete":
-                change = {"operation": "delete", "id": units[source], "expected_revision": action["observed_revision"]}
-            else:
-                raise ValueError(f"unknown memory action {op}")
-            body = {"operation_id": str(uuid.uuid4()), "provider": provider, "bank": bank, "changes": [change]}
-            original_status = original = None
-        status, value = api.call("POST", path, body, token, api.request_timeout)
-        api.log.append({"method": "POST", "path": path, "status": status, "round_trip_ms": None})
-        if op != "replay":
-            sent[name] = (body, status, value)
-        expect = action["expect"]
-        if expect == "ok":
-            passed = status == 200
-            if passed and "revision" in action:
-                revisions = [item.get("revision") for item in value] if isinstance(value, list) else []
-                passed = revisions == [action["revision"]]
-        elif expect == "rejected":
-            passed = 400 <= status < 500
-        elif expect == "identical":
-            passed = status == 200 and original_status == 200 and value == original
-        elif expect == "no-effect":
-            passed = (status == 200 and value == original) or 400 <= status < 500
-        else:
-            raise ValueError(f"unknown memory expectation {expect}")
-        checks.append({"action": name, "check": expect, "passed": passed, "status": status})
-    return checks, canonical_sha256({"sources": scenario.get("sources", []), "actions": scenario["actions"]})
 
 
 # ------------------------------------------------------------ live tier

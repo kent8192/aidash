@@ -1,123 +1,56 @@
-//! Authority scope adapter for Dreaming Phase 1 versioned-source extraction.
-use super::{access::Lease, units};
-use crate::semantic::services::{memory_models::Models, native_memory as service};
-use crate::store::Store;
-use aidash_application::ports::memory::*;
-use aidash_domain::{memory::*, registry::EntityRef};
-use async_trait::async_trait;
-use uuid::Uuid;
+//! Memory work opens a fresh transaction for each phase, so that no database
+//! transaction spans a provider call (ADR 0234).
+use super::access::Lease;
+use crate::{Error, Result};
 
-pub(crate) struct Scope<'a, 'scope> {
-	pub store: &'a Store,
-	pub lease: &'a mut Lease<'scope>,
-	pub models: &'a Models,
+/// What one phase does under its lease.
+pub(crate) type PhaseWork<'o> = Box<
+	dyn for<'l, 'a> FnOnce(
+			&'l mut Lease<'a>,
+			aidash_application::outside_tx::Within<'a, 'o>,
+		) -> futures_util::future::BoxFuture<'l, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
+/// Opens a fresh short-lived [`Lease`] for each Memory Read or Write phase so
+/// no database transaction spans a provider call (ADR 0234).
+pub(crate) trait PhaseLease: Send + Sync {
+	fn with_lease<'o>(
+		&'o self,
+		outside: &'o mut aidash_application::OutsideTx,
+		writes: bool,
+		work: PhaseWork<'o>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>>;
 }
 
-#[async_trait]
-impl MemoryScope for Scope<'_, '_> {
-	async fn authorize(
-		&mut self,
-		bank: &Bank,
-		provider: &EntityRef,
-		action: &str,
-	) -> aidash_application::Result<()> {
-		if bank != &self.models.bank || provider != &self.models.provider {
-			return Err(aidash_application::Error::Forbidden);
-		}
-		service::scope(self.store, self.lease, bank, action).await?;
-		service::bank_provider(self.lease, bank, provider)
-			.await
-			.map_err(Into::into)
-	}
-	async fn snapshot(
-		&mut self,
-		_bank: &Bank,
-		_limit: usize,
-	) -> aidash_application::Result<Snapshot> {
-		Err(aidash_application::Error::Forbidden)
-	}
-	async fn current(
-		&mut self,
-		bank: &Bank,
-		evidence: &[Evidence],
-	) -> aidash_application::Result<()> {
-		units::current_for_run(
-			self.lease,
-			bank.thread,
-			evidence,
-			self.models.policy.bounds.max_graph_visits,
-			self.models.run,
-		)
-		.await
-		.map_err(Into::into)
-	}
-	async fn mutate(
-		&mut self,
-		_mutation: &Mutation,
-		_bounds: &Bounds,
-	) -> aidash_application::Result<Vec<Unit>> {
-		Err(aidash_application::Error::Forbidden)
-	}
-	async fn propose(
-		&mut self,
-		_bank: &Bank,
-		run: &Evidence,
-		_content: &[Content],
-		_bounds: &Bounds,
-	) -> aidash_application::Result<Vec<Candidate>> {
-		use aidash_domain::registry::bindings::memory_defaults;
-		if self.models.provider.id == memory_defaults::MEMORY_ID
-			&& self.models.provider.version == memory_defaults::VERSION
-			&& run.is_versioned_learning_source()
-		{
-			// Dreaming Phase 1 persists extracted facts through episodes::Source::publish.
-			return Ok(Vec::new());
-		}
-		Err(aidash_application::Error::Forbidden)
-	}
-	async fn review(
-		&mut self,
-		_id: Uuid,
-		_expected: i64,
-		_mutation: Option<&Mutation>,
-		_bounds: &Bounds,
-	) -> aidash_application::Result<Option<Unit>> {
-		Err(aidash_application::Error::Forbidden)
-	}
-	async fn publish(
-		&mut self,
-		_source: &Evidence,
-		_mutation: &Mutation,
-		_bounds: &Bounds,
-	) -> aidash_application::Result<Vec<Unit>> {
-		Err(aidash_application::Error::Forbidden)
-	}
-	async fn semantic(
-		&mut self,
-		_bank: &Bank,
-		_model: &EntityRef,
-		_text: &str,
-		_allowed: &[Uuid],
-		_limit: usize,
-		_allowance: Allowance,
-	) -> aidash_application::Result<Produced<Vec<Uuid>>> {
-		Err(aidash_application::Error::Forbidden)
-	}
-	async fn keyword(
-		&mut self,
-		_bank: &Bank,
-		_query: KeywordQuery<'_>,
-		_allowed: &[Uuid],
-		_limit: usize,
-	) -> aidash_application::Result<Vec<Uuid>> {
-		Err(aidash_application::Error::Forbidden)
-	}
-	async fn deliver(
-		&mut self,
-		_bank: &Bank,
-		_authority_revision: &str,
-		_evidence: &[Evidence],
-	) -> aidash_application::Result<()> {
-		Err(aidash_application::Error::Forbidden)
-	}
+pub(crate) async fn with_phase<'o, T: Send + 'static>(
+	open: &'o dyn PhaseLease,
+	outside: &'o mut aidash_application::OutsideTx,
+	writes: bool,
+	work: impl for<'l, 'a> FnOnce(
+		&'l mut Lease<'a>,
+		aidash_application::outside_tx::Within<'a, 'o>,
+	) -> futures_util::future::BoxFuture<'l, Result<T>>
+	+ Send
+	+ 'o,
+) -> Result<T> {
+	let slot = std::sync::Arc::new(std::sync::Mutex::new(None::<T>));
+	let slot_for_work = std::sync::Arc::clone(&slot);
+	open.with_lease(
+		outside,
+		writes,
+		Box::new(move |lease, within| {
+			Box::pin(async move {
+				let value = work(lease, within).await?;
+				*slot_for_work.lock().expect("phase lease slot") = Some(value);
+				Ok(())
+			})
+		}),
+	)
+	.await?;
+	slot.lock()
+		.expect("phase lease slot")
+		.take()
+		.ok_or_else(|| Error::Internal("phase lease lost its value".into()))
 }
