@@ -5536,7 +5536,11 @@ mod tests {
 			exec.pending_notices[0].recipient.as_deref(),
 			Some("reviewer")
 		);
-		assert!(exec.pending_notices[0].messages[0].contains("Missing totals check"));
+		assert!(
+			exec.pending_notices[0].messages[0]
+				.render()
+				.contains("Missing totals check")
+		);
 
 		// Second NotYet also reopens cleanly.
 		exec.phase = ItemPhase::ReadyToJudge;

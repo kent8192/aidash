@@ -919,7 +919,7 @@ async fn conductor_replays_mixed_journal_read_only_and_fences_legacy_writes(
 				"wave_waiters":queue.wave_waiters,"last_evaluated_at":queue.last_evaluated_at,"settled_trees":[],
 				"executions":{"p1":{
 					"item_id":"p1","revision":1,"entries":["worker"],
-					"pending_notices":[{"recipient":"worker","messages":["Correct p1"]}]
+					"pending_notices":[{"recipient":"worker","messages":[{"words":{"by":"unrecorded","text":"Correct p1"}}]}]
 				}}
 			}}
 		}}),
@@ -955,7 +955,9 @@ async fn conductor_replays_mixed_journal_read_only_and_fences_legacy_writes(
 		);
 		assert_eq!(
 			reloaded.executions["p1"].pending_notices[0].messages,
-			["Correct p1"]
+			[aidash_domain::agent_result::NoticeText::unrecorded(
+				"Correct p1"
+			)]
 		);
 		compare_projections(&mut *tx, &stream).await;
 		tx.commit().await.unwrap();
@@ -1135,7 +1137,9 @@ async fn failed_item_notification_is_recoverable_without_readmitting_the_task(
 		item.pending_notices = if pending {
 			vec![PendingItemNotice {
 				recipient: Some("collector".into()),
-				messages: vec!["Unreadable".into()],
+				messages: vec![aidash_domain::agent_result::NoticeText::unrecorded(
+					"Unreadable",
+				)],
 				pieces: Vec::new(),
 			}]
 		} else {
