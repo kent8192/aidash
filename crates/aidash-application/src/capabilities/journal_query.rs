@@ -17,6 +17,10 @@ pub fn fingerprint(authority: &Authority) -> String {
 	aidash_domain::registry::rules::digest(&serde_json::json!(authority))
 }
 
+/// The message of the `Conflict` that says a kernel is not confirmed stopped. It stays an
+/// error: it is raised both before and after a cell, and the retried call answers.
+pub const TERMINATION_UNCONFIRMED: &str = "JOURNAL_TERMINATION_UNCONFIRMED";
+
 pub async fn open_session(
 	outside: &mut crate::OutsideTx,
 	scope: &mut dyn JournalSessions,
@@ -31,7 +35,7 @@ pub async fn open_session(
 			});
 		}
 		if !scope.stop(outside, session.id).await? {
-			return Err(Error::Conflict("JOURNAL_TERMINATION_UNCONFIRMED".into()));
+			return Err(Error::Conflict(TERMINATION_UNCONFIRMED.into()));
 		}
 	}
 	let session = Session {

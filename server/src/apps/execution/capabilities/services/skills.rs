@@ -12,6 +12,7 @@ use aidash_domain::capabilities::skills::{
 	PublicSkillMetadata, ReleaseSkillLoad, ReleaseText, SkillCorrection, SkillLoadCall,
 	SkillLoadOutcome, SkillReadOutcome, release_skill_id,
 };
+use aidash_domain::tool::KnowledgeRefusal;
 use serde_json::Value;
 use uuid::Uuid;
 pub(crate) fn imported(value: crate::skill_import::ImportedSkill) -> Result<SkillAttachment> {
@@ -247,7 +248,9 @@ pub(crate) async fn release_tool(
 					.digest
 					.is_some_and(|digest| digest != binding.digest)
 			{
-				return Err(crate::Error::Invalid("SKILL_CONTENT_CHANGED".into()));
+				return Err(crate::Error::ToolRefused(
+					KnowledgeRefusal::SkillContentChanged.boxed(),
+				));
 			}
 			crate::authorization::catalog::entry(access, &binding.identity.local(), "skill.use")
 				.await?;
@@ -260,7 +263,11 @@ pub(crate) async fn release_tool(
 				None if request.path == "SKILL.md" => {
 					(skill_body(&binding.definition)?.to_owned(), None)
 				}
-				None => return Err(crate::Error::NotFound("skill file unavailable".into())),
+				None => {
+					return Err(crate::Error::ToolRefused(
+						KnowledgeRefusal::SkillFileUnavailable.boxed(),
+					));
+				}
 			};
 			if encoding.as_deref() == Some("base64") {
 				return Ok(Some(json!(SkillReadOutcome::ReleaseBinary {
@@ -298,7 +305,9 @@ pub(crate) async fn release_tool(
 				.expected_digest
 				.is_some_and(|digest| digest != binding.digest)
 		{
-			return Err(crate::Error::Invalid("SKILL_CONTENT_CHANGED".into()));
+			return Err(crate::Error::ToolRefused(
+				KnowledgeRefusal::SkillContentChanged.boxed(),
+			));
 		}
 		crate::authorization::catalog::entry(access, &binding.identity.local(), "skill.use")
 			.await?;

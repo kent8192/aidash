@@ -72,7 +72,6 @@ pub enum KnowledgeRefusal {
 	JournalInputChanged,
 	JournalSessionBusy,
 	JournalReceiptPending,
-	JournalReceiptUnconfirmed,
 	JournalOperationChanged,
 	JournalGenerationChanged,
 	/// The kernel of an earlier call has not been confirmed stopped, so this call did not run.
@@ -125,8 +124,6 @@ pub enum KnowledgeRefusal {
 	SkillPageInvalid,
 	SkillReadRangeInvalid,
 	SkillReadBudget,
-	SkillInstructionsNotUtf8,
-	SkillEncodingInvalid,
 
 	SearchNeedsOneQuery,
 	SearchImageNotAttachment,
@@ -147,98 +144,9 @@ impl KnowledgeRefusal {
 		receipt
 	}
 
-	/// The refusal an `Invalid` message of Aidash's own names. Any other text is quoted.
-	pub fn of_invalid(message: &str) -> Self {
-		match message {
-			"query must not be empty" => Self::JournalQueryEmpty,
-			"query is too long" => Self::JournalQueryTooLong,
-			"invalid cursor" => Self::JournalCursorInvalid,
-			"from_seq and through_seq are required" => Self::JournalRangeMissing,
-			"invalid from_seq" | "invalid through_seq" | "invalid journal range" => {
-				Self::JournalRangeInvalid
-			}
-			"invalid run_id" => Self::JournalRunIdInvalid,
-			"invalid offset" => Self::JournalOffsetInvalid,
-			"invalid max_chars" => Self::JournalMaxCharsInvalid,
-			"max_chars must not exceed 4000" => Self::JournalMaxCharsTooLarge,
-			"JOURNAL_QUERY_UNAVAILABLE" => Self::JournalQueryUnavailable,
-			"JOURNAL_OUTPUT_LIMIT" => Self::JournalOutputLimit,
-			"JOURNAL_EXPORT_LIMIT" => Self::JournalExportLimit,
-			"invalid Journal Query output" => Self::JournalOutputInvalid,
-			"an agent cannot attest memory verification through a model tool" => {
-				Self::MemoryVerificationNotAttestable
-			}
-			"invalid arguments: memory_repl accepts list(), keyword(\"text\"), or inspect(\"unit UUID\")" => {
-				Self::MemoryReplGrammar
-			}
-			"A search query is required." => Self::PlaybookQueryMissing,
-			"A Playbook id is required." => Self::PlaybookIdMissing,
-			"A Playbook version must be a string." => Self::PlaybookVersionNotText,
-			"UNKNOWN_CAPABILITY" => Self::CapabilityUnknown,
-			"CAPABILITY_CHANGED" => Self::CapabilityChanged,
-			"CAPABILITY_NOT_LOADED" => Self::CapabilityNotLoaded,
-			"MANDATORY_EXPOSURE" => Self::CapabilityMandatory,
-			"invalid capability_search cursor" => Self::CapabilitySearchCursorInvalid,
-			"SKILL_FILE_UNAVAILABLE" => Self::SkillFileUnavailable,
-			"SKILL_CONTENT_CHANGED" => Self::SkillContentChanged,
-			"INVALID_SKILL_DIGEST" => Self::SkillDigestInvalid,
-			"INVALID_READ_RANGE" => Self::SkillReadRangeInvalid,
-			"READ_BUDGET" => Self::SkillReadBudget,
-			"SKILL_INSTRUCTIONS_REQUIRE_UTF8" => Self::SkillInstructionsNotUtf8,
-			"INVALID_SKILL_ENCODING" => Self::SkillEncodingInvalid,
-			"provide exactly one text or image query" => Self::SearchNeedsOneQuery,
-			"image must name a selected Thread Attachment" => Self::SearchImageNotAttachment,
-			other if other.starts_with("INVALID_SKILL_PAGE") => Self::SkillPageInvalid,
-			other if other.starts_with("Skill file not found") => Self::SkillFileUnavailable,
-			other => Self::InvalidInput {
-				detail: other.to_owned(),
-			},
-		}
-	}
-
-	/// The refusal a `Conflict` message of Aidash's own names.
-	pub fn of_conflict(message: &str) -> Self {
-		match message {
-			"RUN_NOT_ACTIVE" => Self::RunNotActive,
-			"JOURNAL_INPUT_CHANGED" => Self::JournalInputChanged,
-			"JOURNAL_SESSION_BUSY" => Self::JournalSessionBusy,
-			"JOURNAL_RECEIPT_PENDING" => Self::JournalReceiptPending,
-			"JOURNAL_RECEIPT_UNCONFIRMED" => Self::JournalReceiptUnconfirmed,
-			"JOURNAL_OPERATION_CHANGED" => Self::JournalOperationChanged,
-			"JOURNAL_GENERATION_CHANGED" => Self::JournalGenerationChanged,
-			"JOURNAL_UPLOAD_INCOMPLETE" => Self::JournalUploadIncomplete,
-			"JOURNAL_CELL_NOT_SETTLED" => Self::JournalCellNotSettled,
-			"memory idempotency key reused with different input" => Self::MemoryIdempotencyReused,
-			"Memory changed. Re-read and propose the change again." => Self::MemoryChanged,
-			"SKILL_CONTENT_CHANGED" => Self::SkillContentChanged,
-			"CAPABILITY_CHANGED" => Self::CapabilityChanged,
-			other => Self::Conflicting {
-				detail: other.to_owned(),
-			},
-		}
-	}
-
-	/// The refusal a `Refused` message of Aidash's own names.
-	pub fn of_refused(message: &str) -> Self {
-		match message {
-			"No Playbook draft is pending." => Self::PlaybookDraftNotPending,
-			"Read the latest Playbook draft request before calling this tool." => {
-				Self::PlaybookDraftRequestUnread
-			}
-			other => Self::Refused {
-				detail: other.to_owned(),
-			},
-		}
-	}
-
-	/// The refusal a `NotFound` message of Aidash's own names.
-	pub fn of_not_found(message: &str) -> Self {
-		match message {
-			"skill unavailable" => Self::SkillUnavailable,
-			"skill file unavailable" => Self::SkillFileUnavailable,
-			// Says no more than a hidden row would.
-			_ => Self::NotFound,
-		}
+	/// This refusal as the payload of the `ToolRefused` error, for a call that had no effect.
+	pub fn boxed(self) -> Box<ReceiptRefusal> {
+		Box::new(ReceiptRefusal::Knowledge(self))
 	}
 }
 
@@ -387,11 +295,6 @@ impl Explain for KnowledgeRefusal {
 			Self::JournalReceiptPending => new(
 				agent_code!("journal_receipt_pending"),
 				statement!("The result of an earlier Journal Query has not been recorded yet."),
-				MaySucceed,
-			),
-			Self::JournalReceiptUnconfirmed => new(
-				agent_code!("journal_receipt_unconfirmed"),
-				statement!("The Runner did not confirm that an earlier result was received."),
 				MaySucceed,
 			),
 			Self::JournalOperationChanged => new(
@@ -620,16 +523,6 @@ impl Explain for KnowledgeRefusal {
 				),
 				FailsAgain,
 			),
-			Self::SkillInstructionsNotUtf8 => new(
-				agent_code!("skill_instructions_not_utf8"),
-				statement!("The Skill's instructions are not UTF-8 text."),
-				FailsAgain,
-			),
-			Self::SkillEncodingInvalid => new(
-				agent_code!("skill_encoding_invalid"),
-				statement!("A Skill file's declared encoding does not match its content."),
-				FailsAgain,
-			),
 
 			Self::SearchNeedsOneQuery => new(
 				agent_code!("search_query_invalid"),
@@ -674,71 +567,71 @@ mod tests {
 
 	#[rstest]
 	#[case::unknown(
-		"UNKNOWN_CAPABILITY",
+		KnowledgeRefusal::CapabilityUnknown,
 		"capability_unknown",
 		"No capability of this Run has that alias."
 	)]
 	#[case::changed(
-		"CAPABILITY_CHANGED",
+		KnowledgeRefusal::CapabilityChanged,
 		"capability_changed",
 		"The digest given is not the current digest of this capability."
 	)]
 	#[case::not_loaded(
-		"CAPABILITY_NOT_LOADED",
+		KnowledgeRefusal::CapabilityNotLoaded,
 		"capability_not_loaded",
 		"This file can be read only after the capability is loaded."
 	)]
 	#[case::mandatory(
-		"MANDATORY_EXPOSURE",
+		KnowledgeRefusal::CapabilityMandatory,
 		"capability_mandatory",
 		"This capability is mandatory and cannot be unloaded."
 	)]
 	#[case::file(
-		"SKILL_FILE_UNAVAILABLE",
+		KnowledgeRefusal::SkillFileUnavailable,
 		"skill_file_unavailable",
 		"The Skill has no readable file at that path."
 	)]
 	#[case::digest(
-		"SKILL_CONTENT_CHANGED",
+		KnowledgeRefusal::SkillContentChanged,
 		"skill_content_changed",
 		"The digest given is not the content this Run pinned. The Skill id alone selects the pinned Skill."
 	)]
 	#[case::page(
-		"INVALID_SKILL_PAGE: cursor must be between 0 and 3 and limit must be positive. Try {}.",
+		KnowledgeRefusal::SkillPageInvalid,
 		"skill_page_invalid",
 		"The cursor is not a position in the Skill list, or the limit is zero. A cursor of 0 and a limit of 16 are valid."
 	)]
 	#[case::malformed_digest(
-		"INVALID_SKILL_DIGEST",
+		KnowledgeRefusal::SkillDigestInvalid,
 		"skill_digest_invalid",
 		"The digest given is not a digest. The Skill id alone selects the pinned Skill."
 	)]
 	#[case::range(
-		"INVALID_READ_RANGE",
+		KnowledgeRefusal::SkillReadRangeInvalid,
 		"read_range_invalid",
 		"The read offset is outside the file, or max_chars is zero. Offsets run from 0 to the file's length."
 	)]
 	#[case::budget(
-		"READ_BUDGET",
+		KnowledgeRefusal::SkillReadBudget,
 		"read_budget",
 		"The read budget cannot hold the next character, which takes up to 4 bytes."
 	)]
 	#[case::max_chars(
-		"max_chars must not exceed 4000",
+		KnowledgeRefusal::JournalMaxCharsTooLarge,
 		"journal_max_chars_too_large",
 		"max_chars is above the limit of 4000."
 	)]
 	#[case::export(
-		"JOURNAL_EXPORT_LIMIT",
+		KnowledgeRefusal::JournalExportLimit,
 		"journal_export_limit",
 		"The Journal range is too large for the kernel's working memory."
 	)]
-	fn a_known_message_reads_as_its_own_text(
-		#[case] message: &str,
+	fn a_refusal_reads_as_its_own_text(
+		#[case] refusal: KnowledgeRefusal,
 		#[case] code: &str,
 		#[case] text: &str,
 	) {
-		let explanation = KnowledgeRefusal::of_invalid(message).explain();
+		let explanation = refusal.explain();
 
 		assert_eq!(explanation.code().as_str(), code);
 		assert_eq!(explanation.message().as_str(), text);
@@ -746,8 +639,11 @@ mod tests {
 	}
 
 	#[rstest]
-	fn an_unknown_message_is_quoted_and_never_the_message() {
-		let explanation = KnowledgeRefusal::of_invalid("expected a map").explain();
+	fn words_of_another_layer_are_quoted_and_never_the_message() {
+		let explanation = KnowledgeRefusal::InvalidInput {
+			detail: "expected a map".into(),
+		}
+		.explain();
 
 		assert_eq!(explanation.code().as_str(), "invalid_input");
 		assert_eq!(
@@ -759,10 +655,7 @@ mod tests {
 
 	#[rstest]
 	fn a_missing_row_reads_like_a_hidden_one() {
-		assert_eq!(
-			KnowledgeRefusal::of_not_found("journal session 7").explain(),
-			not_found()
-		);
+		assert_eq!(KnowledgeRefusal::NotFound.explain(), not_found());
 	}
 
 	#[rstest]

@@ -3,6 +3,7 @@ use crate::{
 	Error, Result,
 	ports::capabilities::skills::{SkillHeadroom, SkillScope},
 };
+use aidash_domain::tool::KnowledgeRefusal;
 use aidash_domain::{
 	RunMetadata,
 	capabilities::{
@@ -188,10 +189,9 @@ pub fn list_page(skills: &[PublicSkillMetadata], input: Value) -> Result<SkillLi
 	let start = request.cursor.unwrap_or(0);
 	let limit = requested.min(16);
 	if start > skills.len() || limit == 0 {
-		return Err(Error::Invalid(format!(
-			"INVALID_SKILL_PAGE: cursor must be between 0 and {} and limit must be positive. Try {{\"cursor\":0,\"limit\":16}}.",
-			skills.len()
-		)));
+		return Err(Error::ToolRefused(
+			KnowledgeRefusal::SkillPageInvalid.boxed(),
+		));
 	}
 	let end = (start + limit).min(skills.len());
 	Ok(SkillListOutcome {
@@ -254,16 +254,18 @@ pub async fn invoke(
 	let skill = pinned
 		.iter_mut()
 		.find(|p| p.metadata.skill_id == id)
-		.ok_or_else(|| Error::NotFound("skill unavailable".into()))?;
+		.ok_or_else(|| Error::ToolRefused(KnowledgeRefusal::SkillUnavailable.boxed()))?;
 	if digest.is_some_and(|digest| digest != skill.metadata.digest) {
-		return Err(Error::Invalid("SKILL_CONTENT_CHANGED".into()));
+		return Err(Error::ToolRefused(
+			KnowledgeRefusal::SkillContentChanged.boxed(),
+		));
 	}
 	aidash_domain::registry::rules::validate_path(&path)?;
 	let file = skill
 		.files
 		.iter()
 		.find(|f| f.path == path)
-		.ok_or_else(|| Error::NotFound("skill file unavailable".into()))?;
+		.ok_or_else(|| Error::ToolRefused(KnowledgeRefusal::SkillFileUnavailable.boxed()))?;
 	let bytes = scope.read_skill_file(file).await?;
 	let Ok(text) = std::str::from_utf8(&bytes) else {
 		return Ok(json!(SkillReadOutcome::PinnedBinary {
@@ -333,7 +335,9 @@ pub fn text_chunk(
 ) -> Result<(&str, Option<usize>)> {
 	let total = text.chars().count();
 	if max_chars == 0 || offset > total {
-		return Err(Error::Invalid("INVALID_READ_RANGE".into()));
+		return Err(Error::ToolRefused(
+			KnowledgeRefusal::SkillReadRangeInvalid.boxed(),
+		));
 	}
 	let start = text
 		.char_indices()
@@ -349,7 +353,9 @@ pub fn text_chunk(
 		count += 1;
 	}
 	if count == 0 && offset < total {
-		return Err(Error::Invalid("READ_BUDGET".into()));
+		return Err(Error::ToolRefused(
+			KnowledgeRefusal::SkillReadBudget.boxed(),
+		));
 	}
 	let next = offset + count;
 	Ok((&text[start..end], (next < total).then_some(next)))
@@ -686,13 +692,15 @@ pub async fn direct_file(
 				.operation(SKILL_ASSET_READ)?
 				.identity,
 		) {
-		return Err(Error::Invalid("SKILL_FILE_UNAVAILABLE".into()));
+		return Err(Error::ToolRefused(
+			KnowledgeRefusal::SkillFileUnavailable.boxed(),
+		));
 	}
 	let file = skill
 		.files
 		.iter()
 		.find(|file| file.path == path)
-		.ok_or_else(|| Error::Invalid("SKILL_FILE_UNAVAILABLE".into()))?;
+		.ok_or_else(|| Error::ToolRefused(KnowledgeRefusal::SkillFileUnavailable.boxed()))?;
 	if file.provenance["encoding"] == "base64" {
 		return Ok(None);
 	}

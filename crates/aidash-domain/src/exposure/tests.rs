@@ -1,4 +1,5 @@
 use super::*;
+use crate::tool::KnowledgeRefusal;
 use crate::{
 	context::{Context, ContextUsage},
 	registry::bindings::{BindingOrigin, Narrowing, ResolvedBinding, ResolvedDefinition},
@@ -365,11 +366,15 @@ fn load_rejects_unknown_changed_and_over_budget_capabilities_without_eviction() 
 	let state = ExposureState::default();
 	assert_eq!(
 		load(&budget, &catalog, &state, "missing", "sha256:x", 1),
-		Err(Error::Invalid("UNKNOWN_CAPABILITY".into()))
+		Err(Error::ToolRefused(
+			KnowledgeRefusal::CapabilityUnknown.boxed()
+		))
 	);
 	assert_eq!(
 		load(&budget, &catalog, &state, "first", "sha256:stale", 1),
-		Err(Error::Invalid("CAPABILITY_CHANGED".into()))
+		Err(Error::ToolRefused(
+			KnowledgeRefusal::CapabilityChanged.boxed()
+		))
 	);
 	let digest = capability(&catalog, "first").digest.clone();
 	let loaded = load(&budget, &catalog, &state, "first", &digest, 3).unwrap();
@@ -476,11 +481,15 @@ fn eager_capabilities_can_be_unloaded_and_reloaded() {
 	);
 	assert_eq!(
 		unload(&catalog, &state, "thread_read"),
-		Err(Error::Invalid("MANDATORY_EXPOSURE".into()))
+		Err(Error::ToolRefused(
+			KnowledgeRefusal::CapabilityMandatory.boxed()
+		))
 	);
 	assert_eq!(
 		unload(&catalog, &state, "missing"),
-		Err(Error::Invalid("UNKNOWN_CAPABILITY".into()))
+		Err(Error::ToolRefused(
+			KnowledgeRefusal::CapabilityUnknown.boxed()
+		))
 	);
 	let output = unload(&catalog, &state, "lookup").unwrap();
 	assert_eq!(
@@ -928,7 +937,9 @@ fn describe_returns_detail_and_accounting() {
 	assert_eq!(described["identity"]["registry"]["id"], "lookup");
 	assert_eq!(
 		describe(&catalog, &DeferredBudgets::default(), "missing"),
-		Err(Error::Invalid("UNKNOWN_CAPABILITY".into()))
+		Err(Error::ToolRefused(
+			KnowledgeRefusal::CapabilityUnknown.boxed()
+		))
 	);
 }
 

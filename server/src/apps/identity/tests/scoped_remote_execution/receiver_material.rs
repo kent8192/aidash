@@ -387,7 +387,11 @@ async fn a_remote_legacy_run_lists_and_loads_only_its_bound_skill(
 	assert_eq!(sourced[0]["skill_id"], json!(skill.skill_id));
 	let loaded = read_result(&p, 2).await;
 	assert_eq!(loaded["content"], skill.instructions);
-	assert_unavailable(&read_result(&p, 3).await, "skill unavailable");
+	let refused = read_result(&p, 3).await;
+	assert!(
+		refused.to_string().contains("skill_unavailable"),
+		"{refused}"
+	);
 	p.close().await;
 }
 

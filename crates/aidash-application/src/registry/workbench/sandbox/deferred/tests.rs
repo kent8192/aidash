@@ -53,7 +53,7 @@ fn exposure_tools_are_evaluated_and_staged_while_other_calls_follow_their_reques
 			json!({"alias":"thread_observe","digest":"stale"}),
 			&mut state
 		),
-		Some(json!({"error":"CAPABILITY_CHANGED"}))
+		Some(json!({"error":"capability_changed"}))
 	);
 	assert!(state.is_empty());
 	let loaded = evaluate(

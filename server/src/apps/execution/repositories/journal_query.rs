@@ -67,7 +67,7 @@ async fn lock_active(access: &mut Access, run: Uuid) -> Result<()> {
 	)
 	.await?;
 	if phase.is_none_or(|phase| matches!(phase.as_str(), "COMPLETED" | "FAILED" | "CANCELLED")) {
-		return Err(Error::Conflict("RUN_NOT_ACTIVE".into()));
+		return Err(Error::ToolRefused(KnowledgeRefusal::RunNotActive.boxed()));
 	}
 	Ok(())
 }
@@ -114,7 +114,7 @@ fn unchanged(current: &Record, expected: &Record) -> bool {
 }
 
 fn changed() -> Error {
-	Error::Conflict("JOURNAL_OPERATION_CHANGED".into())
+	Error::ToolRefused(KnowledgeRefusal::JournalOperationChanged.boxed())
 }
 
 async fn receipt_ready(tx: &mut Transaction, record: &Record) -> Result<bool> {
@@ -255,7 +255,7 @@ fn text_limit(output_bytes: u64) -> Result<usize> {
 		.checked_sub(2048)
 		.map(|room| room / 6)
 		.filter(|limit| *limit > 0)
-		.ok_or_else(|| Error::Invalid("JOURNAL_OUTPUT_LIMIT".into()))
+		.ok_or_else(|| Error::ToolRefused(KnowledgeRefusal::JournalOutputLimit.boxed()))
 }
 
 fn call_error(refusal: KnowledgeRefusal) -> Value {
@@ -287,7 +287,9 @@ pub(crate) async fn execute(
 		|| code.is_empty()
 		|| code.len() > aidash_domain::capabilities::operations::COMMAND_BYTES
 	{
-		return Err(Error::Invalid("JOURNAL_QUERY_UNAVAILABLE".into()));
+		return Err(Error::ToolRefused(
+			KnowledgeRefusal::JournalQueryUnavailable.boxed(),
+		));
 	}
 	let text_limit = text_limit(profile.output_bytes)?;
 	let runner_profile = profile.runner.as_ref().ok_or(Error::Forbidden)?;
@@ -304,7 +306,9 @@ pub(crate) async fn execute(
 	.await?;
 	let export = aidash_domain::context::journal_export::to_jsonl(&snapshot.lines).into_bytes();
 	if export.len() as u64 >= profile.working_bytes {
-		return Err(Error::Invalid("JOURNAL_EXPORT_LIMIT".into()));
+		return Err(Error::ToolRefused(
+			KnowledgeRefusal::JournalExportLimit.boxed(),
+		));
 	}
 	let mut access = authorized(store, run).await?;
 	lock_active(&mut access, run.id).await?;
@@ -379,15 +383,21 @@ pub(crate) async fn execute(
 	]));
 	let same = scope.record.data["key"] == key;
 	if same && scope.record.data["digest"] != digest {
-		return Err(Error::Conflict("JOURNAL_INPUT_CHANGED".into()));
+		return Err(Error::ToolRefused(
+			KnowledgeRefusal::JournalInputChanged.boxed(),
+		));
 	}
 	if !same && scope.record.data["pending"] == true {
-		return Err(Error::Conflict("JOURNAL_SESSION_BUSY".into()));
+		return Err(Error::ToolRefused(
+			KnowledgeRefusal::JournalSessionBusy.boxed(),
+		));
 	}
 	let acknowledge_previous = !same && scope.record.data["receipt_pending"] == true;
 	if acknowledge_previous {
 		if !ready {
-			return Err(Error::Conflict("JOURNAL_RECEIPT_PENDING".into()));
+			return Err(Error::ToolRefused(
+				KnowledgeRefusal::JournalReceiptPending.boxed(),
+			));
 		}
 		send_receipt(outside, &transport, &expected).await?;
 		scope.record.data["receipt_pending"] = json!(false);
@@ -482,7 +492,7 @@ pub(crate) async fn execute(
 		JournalSource::snapshot(store, tenancy, run.id, target_run.unwrap_or(run.id), range).await;
 	let withdrawn = match recheck {
 		Ok(current) => (current.generation != snapshot.generation)
-			.then(|| Error::Conflict("JOURNAL_GENERATION_CHANGED".into())),
+			.then(|| Error::ToolRefused(KnowledgeRefusal::JournalGenerationChanged.boxed())),
 		Err(
 			error @ (Error::Forbidden
 			| Error::ForbiddenBecause(_)
@@ -585,7 +595,9 @@ async fn finish_discard(
 		.as_str()
 		.ok_or(Error::Forbidden)?;
 	if !stop_session(outside, transport, record, session).await? {
-		return Err(Error::Conflict("JOURNAL_TERMINATION_UNCONFIRMED".into()));
+		return Err(Error::Conflict(
+			journal_query::TERMINATION_UNCONFIRMED.into(),
+		));
 	}
 	record.data["pending"] = json!(false);
 	record.state = DISCARDED.into();
@@ -784,7 +796,9 @@ async fn recover(
 		if let Some(session) = expected.data["session_id"].as_str() {
 			let session = Uuid::parse_str(session).map_err(|_| Error::Forbidden)?;
 			if !stop_session(outside, transport, &expected, session).await? {
-				return Err(Error::Conflict("JOURNAL_TERMINATION_UNCONFIRMED".into()));
+				return Err(Error::Conflict(
+					journal_query::TERMINATION_UNCONFIRMED.into(),
+				));
 			}
 		} else if expected.data["operation_id"].is_string() || expected.data["pending"] == true {
 			return Err(Error::Forbidden);
@@ -847,7 +861,9 @@ mod tests {
 	) {
 		match (text_limit(output_bytes), expected) {
 			(Ok(limit), Some(expected)) => assert_eq!(limit, expected),
-			(Err(Error::Invalid(code)), None) => assert_eq!(code, "JOURNAL_OUTPUT_LIMIT"),
+			(Err(Error::ToolRefused(refusal)), None) => {
+				assert_eq!(*refusal, *KnowledgeRefusal::JournalOutputLimit.boxed())
+			}
 			(other, _) => panic!("unexpected {other:?} for {output_bytes}"),
 		}
 	}

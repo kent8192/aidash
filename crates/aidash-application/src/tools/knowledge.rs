@@ -1,8 +1,9 @@
 //! The one way out for the memory, journal, Playbook, Skill, capability and
 //! `workspace_search` tools: what they could not do leaves as a typed refusal (#2199).
 
+use crate::capabilities::journal_query::TERMINATION_UNCONFIRMED;
 use crate::{Error, Result};
-use aidash_domain::tool::{KnowledgeRefusal, Settlement, is_knowledge_tool};
+use aidash_domain::tool::{KnowledgeRefusal, ReceiptRefusal, Settlement, is_knowledge_tool};
 use serde_json::Value;
 
 /// Turn the refusal or failure of a call of `tool` into its receipt. Waits, outages and
@@ -16,28 +17,39 @@ pub fn settle(tool: &str, result: Result<Value>) -> Result<Value> {
 		Err(error) => error,
 	};
 	let refusal = match &error {
-		// The harness answers this one with the words of every tool a remote Run lacks.
+		// A journal cell may already have run when its refusal is raised, so this tool's
+		// typed refusals become receipts that say what is known.
+		Error::ToolRefused(refusal) | Error::Domain(aidash_domain::Error::ToolRefused(refusal))
+			if tool == "journal_query" =>
+		{
+			match refusal.as_ref() {
+				ReceiptRefusal::Knowledge(refusal) => refusal.clone(),
+				_ => return Err(error),
+			}
+		}
+		// The words below are a shared or foreign layer's, and are only quoted. The harness
+		// answers `UNAVAILABLE_TOOL` with the words of every tool a remote Run lacks.
 		Error::Invalid(message) | Error::Domain(aidash_domain::Error::Invalid(message))
-			if message == aidash_domain::federation::tool_lists::UNAVAILABLE_TOOL =>
+			if message != aidash_domain::federation::tool_lists::UNAVAILABLE_TOOL =>
 		{
-			return Err(error);
+			KnowledgeRefusal::InvalidInput {
+				detail: message.clone(),
+			}
 		}
-		Error::Invalid(message) | Error::Domain(aidash_domain::Error::Invalid(message)) => {
-			KnowledgeRefusal::of_invalid(message)
-		}
-		// An outage waits and is tried again. An unconfirmed kernel stop is raised both before
-		// and after a cell, so it says nothing about this call; the retry answers it.
+		// An outage waits and is tried again, and an unconfirmed kernel stop says nothing
+		// about this call.
 		Error::Conflict(message) | Error::Domain(aidash_domain::Error::Conflict(message))
-			if message.starts_with("RUNTIME_UNAVAILABLE")
-				|| message == "JOURNAL_TERMINATION_UNCONFIRMED" =>
+			if !message.starts_with("RUNTIME_UNAVAILABLE")
+				&& message != TERMINATION_UNCONFIRMED =>
 		{
-			return Err(error);
+			KnowledgeRefusal::Conflicting {
+				detail: message.clone(),
+			}
 		}
-		Error::Conflict(message) | Error::Domain(aidash_domain::Error::Conflict(message)) => {
-			KnowledgeRefusal::of_conflict(message)
-		}
-		Error::Refused(message) => KnowledgeRefusal::of_refused(message),
-		Error::NotFound(message) => KnowledgeRefusal::of_not_found(message),
+		Error::Refused(message) => KnowledgeRefusal::Refused {
+			detail: message.clone(),
+		},
+		Error::NotFound(_) => KnowledgeRefusal::NotFound,
 		Error::InvalidDocument(violations) => KnowledgeRefusal::InvalidDocument {
 			violations: serde_json::to_string(violations)?,
 		},
@@ -95,20 +107,37 @@ fn receipt(tool: &str, value: Value) -> Value {
 		}
 		.receipt(settlement);
 	}
+	if let Some(refusal) = blocked(&value) {
+		return refusal.receipt(Settlement::Rejected);
+	}
 	// An error this module does not type would fall back to the old form unseen.
 	debug_assert!(
 		value.get("refusal").is_some()
-			|| (value.get("error").is_none_or(Value::is_null)
-				&& !matches!(value["status"].as_str(), Some("refused" | "blocked"))),
+			// A refusal of authority stays as the core tool path wrote it.
+			|| value["status"] == "blocked"
+			|| (value.get("error").is_none_or(Value::is_null) && value["status"] != "refused"),
 		"{tool} returned an untyped error: {value}"
 	);
 	value
 }
 
+/// The general refusal for a `blocked` receipt, by the code its HTTP status gave it.
+fn blocked(value: &Value) -> Option<KnowledgeRefusal> {
+	if value["status"] != "blocked" {
+		return None;
+	}
+	let detail = || value["error"]["message"].as_str().map(str::to_owned);
+	match value["error"]["code"].as_str()? {
+		"INVALID_INPUT" => Some(KnowledgeRefusal::InvalidInput { detail: detail()? }),
+		"CONFLICT" => Some(KnowledgeRefusal::Conflicting { detail: detail()? }),
+		"NOT_FOUND" => Some(KnowledgeRefusal::NotFound),
+		_ => None,
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use aidash_domain::tool::ReceiptRefusal;
 	use rstest::rstest;
 	use serde_json::json;
 
@@ -119,40 +148,18 @@ mod tests {
 
 	#[rstest]
 	#[case::invalid("memory_amend", Error::Invalid("bad path".into()), "rejected", "invalid_input")]
-	#[case::changed(
-		"memory_amend",
-		Error::Conflict("Memory changed. Re-read and propose the change again.".into()),
-		"rejected",
-		"memory_changed"
-	)]
-	#[case::reused(
-		"memory_amend",
-		Error::Conflict("memory idempotency key reused with different input".into()),
-		"rejected",
-		"memory_idempotency_reused"
-	)]
-	#[case::skill(
-		"skill_load",
-		Error::NotFound("skill unavailable".into()),
-		"rejected",
-		"skill_unavailable"
-	)]
-	#[case::draft(
-		"playbook_draft",
-		Error::Refused("No Playbook draft is pending.".into()),
-		"rejected",
-		"playbook_draft_not_pending"
-	)]
+	#[case::conflict("memory_amend", Error::Conflict("stale".into()), "rejected", "conflict")]
+	#[case::absent("skill_load", Error::NotFound("row".into()), "rejected", "not_found")]
 	#[case::expired("journal_read", Error::JournalExpired, "rejected", "journal_expired")]
 	#[case::busy(
 		"journal_query",
-		Error::Conflict("JOURNAL_SESSION_BUSY".into()),
+		Error::ToolRefused(KnowledgeRefusal::JournalSessionBusy.boxed()),
 		"rejected",
 		"journal_session_busy"
 	)]
 	#[case::after_the_cell(
 		"journal_query",
-		Error::Conflict("JOURNAL_GENERATION_CHANGED".into()),
+		Error::ToolRefused(KnowledgeRefusal::JournalGenerationChanged.boxed()),
 		"failed",
 		"journal_generation_changed"
 	)]
@@ -175,6 +182,31 @@ mod tests {
 	#[case::unconfirmed_stop(Error::Conflict("JOURNAL_TERMINATION_UNCONFIRMED".into()))]
 	fn a_wait_and_an_authority_refusal_stay_errors(#[case] error: Error) {
 		assert!(settle("memory_recall", Err(error)).is_err());
+	}
+
+	#[rstest]
+	fn a_typed_refusal_before_any_effect_stays_typed() {
+		let error = Error::ToolRefused(KnowledgeRefusal::CapabilityUnknown.boxed());
+		assert!(matches!(
+			settle("capability_load", Err(error)),
+			Err(Error::ToolRefused(_))
+		));
+	}
+
+	#[rstest]
+	#[case::invalid("INVALID_INPUT", "invalid_input")]
+	#[case::conflict("CONFLICT", "conflict")]
+	#[case::absent("NOT_FOUND", "not_found")]
+	fn a_blocked_receipt_of_a_shared_layer_takes_a_general_code(
+		#[case] blocked: &str,
+		#[case] code: &str,
+	) {
+		let value = json!({"status":"blocked","error":{"code":blocked,"message":"words"}});
+
+		let result = envelope(settle("skill_load", Ok(value)));
+
+		assert_eq!(result["status"], "rejected", "{result}");
+		assert_eq!(result["error"]["code"], code, "{result}");
 	}
 
 	#[rstest]

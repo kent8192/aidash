@@ -155,7 +155,9 @@ pub async fn submit(
 			return Ok(reply);
 		}
 		if end == cell.export.len() {
-			return Err(Error::Conflict("JOURNAL_UPLOAD_INCOMPLETE".into()));
+			return Err(Error::ToolRefused(
+				KnowledgeRefusal::JournalUploadIncomplete.boxed(),
+			));
 		}
 		offset = end;
 	}
@@ -166,11 +168,13 @@ pub fn output(observed: &Value, maximum: usize) -> Result<Value> {
 	if !matches!(observed["status"].as_str(), Some("completed" | "failed"))
 		|| observed["writer_frozen"] != true
 	{
-		return Err(Error::Conflict("JOURNAL_CELL_NOT_SETTLED".into()));
+		return Err(Error::ToolRefused(
+			KnowledgeRefusal::JournalCellNotSettled.boxed(),
+		));
 	}
 	let bytes = STANDARD
 		.decode(observed["stdout"].as_str().ok_or(Error::Forbidden)?)
-		.map_err(|_| Error::Invalid("invalid Journal Query output".into()))?;
+		.map_err(|_| Error::ToolRefused(KnowledgeRefusal::JournalOutputInvalid.boxed()))?;
 	let text = String::from_utf8_lossy(&bytes);
 	let end = text
 		.char_indices()

@@ -50,11 +50,7 @@ struct MemoryReplInput {
 
 impl MemoryReplInput {
 	fn query(self) -> Result<aidash_domain::memory::SourceQuery> {
-		let invalid = || {
-			Error::Invalid(
-				"invalid arguments: memory_repl accepts list(), keyword(\"text\"), or inspect(\"unit UUID\")".into(),
-			)
-		};
+		let invalid = || Error::ToolRefused(KnowledgeRefusal::MemoryReplGrammar.boxed());
 		if self.code.len() > aidash_domain::capabilities::operations::COMMAND_BYTES {
 			return Err(invalid());
 		}
@@ -101,6 +97,8 @@ fn memory_tool_result(run: &Run, tool: &str, result: Result<Value>) -> Result<Va
 	match result {
 		// Closed native memory is waited out, not reported (ADR 0129).
 		Err(Error::MemoryClosed) => Err(Error::MemoryClosed),
+		// A typed refusal holds none of the content.
+		Err(error @ Error::ToolRefused(_)) => Err(error),
 		Err(error) if builtin_memory(run) => {
 			// The model sees only the content-free refusal; keep the cause
 			// in the server log so an unavailable Built-in Memory is diagnosable.
@@ -129,19 +127,19 @@ fn journal_range(input: &Value, required: bool) -> Result<Option<(u64, u64)>> {
 		.get("from_seq")
 		.map(|v| {
 			v.as_u64()
-				.ok_or_else(|| Error::Invalid("invalid from_seq".into()))
+				.ok_or_else(|| Error::ToolRefused(KnowledgeRefusal::JournalRangeInvalid.boxed()))
 		})
 		.transpose()?;
 	let through = input
 		.get("through_seq")
 		.map(|v| {
 			v.as_u64()
-				.ok_or_else(|| Error::Invalid("invalid through_seq".into()))
+				.ok_or_else(|| Error::ToolRefused(KnowledgeRefusal::JournalRangeInvalid.boxed()))
 		})
 		.transpose()?;
 	if required && (from.is_none() || through.is_none()) {
-		return Err(Error::Invalid(
-			"from_seq and through_seq are required".into(),
+		return Err(Error::ToolRefused(
+			KnowledgeRefusal::JournalRangeMissing.boxed(),
 		));
 	}
 	match (from, through) {
@@ -149,7 +147,9 @@ fn journal_range(input: &Value, required: bool) -> Result<Option<(u64, u64)>> {
 		(from, through) => {
 			let range = (from.unwrap_or(0), through.unwrap_or(i64::MAX as u64));
 			if range.0 > range.1 || range.1 > i64::MAX as u64 {
-				return Err(Error::Invalid("invalid journal range".into()));
+				return Err(Error::ToolRefused(
+					KnowledgeRefusal::JournalRangeInvalid.boxed(),
+				));
 			}
 			Ok(Some(range))
 		}
@@ -162,9 +162,9 @@ fn journal_target(input: &Value) -> Result<Option<uuid::Uuid>> {
 		.map(|value| {
 			value
 				.as_str()
-				.ok_or_else(|| Error::Invalid("invalid run_id".into()))?
+				.ok_or_else(|| Error::ToolRefused(KnowledgeRefusal::JournalRunIdInvalid.boxed()))?
 				.parse()
-				.map_err(|_| Error::Invalid("invalid run_id".into()))
+				.map_err(|_| Error::ToolRefused(KnowledgeRefusal::JournalRunIdInvalid.boxed()))
 		})
 		.transpose()
 }
@@ -175,7 +175,7 @@ async fn journal_read(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
 		.get("offset")
 		.map(|v| {
 			v.as_u64()
-				.ok_or_else(|| Error::Invalid("invalid offset".into()))
+				.ok_or_else(|| Error::ToolRefused(KnowledgeRefusal::JournalOffsetInvalid.boxed()))
 		})
 		.transpose()?
 		.unwrap_or(0);
@@ -183,12 +183,14 @@ async fn journal_read(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
 		.get("max_chars")
 		.map(|v| {
 			v.as_u64()
-				.ok_or_else(|| Error::Invalid("invalid max_chars".into()))
+				.ok_or_else(|| Error::ToolRefused(KnowledgeRefusal::JournalMaxCharsInvalid.boxed()))
 		})
 		.transpose()?
 		.unwrap_or(4000);
 	if maximum > 4000 {
-		return Err(Error::Invalid("max_chars must not exceed 4000".into()));
+		return Err(Error::ToolRefused(
+			KnowledgeRefusal::JournalMaxCharsTooLarge.boxed(),
+		));
 	}
 	let target = journal_target(input)?;
 	let lines = ctx.operations.journal(target, range).await?;
@@ -205,22 +207,26 @@ async fn journal_read(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
 async fn journal_search(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
 	let query = required(input, "query")?.to_lowercase();
 	if query.is_empty() {
-		return Err(Error::Invalid("query must not be empty".into()));
+		return Err(Error::ToolRefused(
+			KnowledgeRefusal::JournalQueryEmpty.boxed(),
+		));
 	}
 	if query.len() > 2048 {
-		return Err(Error::Invalid("query is too long".into()));
+		return Err(Error::ToolRefused(
+			KnowledgeRefusal::JournalQueryTooLong.boxed(),
+		));
 	}
 	let offset = input
 		.get("cursor")
 		.map(|v| {
 			v.as_str()
-				.ok_or_else(|| Error::Invalid("invalid cursor".into()))
+				.ok_or_else(|| Error::ToolRefused(KnowledgeRefusal::JournalCursorInvalid.boxed()))
 		})
 		.transpose()?
 		.filter(|cursor| !cursor.trim().is_empty())
 		.unwrap_or("0")
 		.parse::<usize>()
-		.map_err(|_| Error::Invalid("invalid cursor".into()))?;
+		.map_err(|_| Error::ToolRefused(KnowledgeRefusal::JournalCursorInvalid.boxed()))?;
 	let target = journal_target(input)?;
 	let lines = ctx
 		.operations
@@ -856,7 +862,9 @@ impl Builtin {
 					.await?
 					.into_iter()
 					.find(|file| file.path == path)
-					.ok_or_else(|| Error::Invalid(format!("Skill file not found: {path}")))?;
+					.ok_or_else(|| {
+						Error::ToolRefused(KnowledgeRefusal::SkillFileUnavailable.boxed())
+					})?;
 				let offset = input["offset"].as_u64().unwrap_or(0) as usize;
 				let max_chars = input["max_chars"].as_u64().unwrap_or(8000).min(16000) as usize;
 				let total = file.content.chars().count();
@@ -1115,8 +1123,8 @@ impl Builtin {
 				let has_text = input.get("query").and_then(Value::as_str).is_some();
 				let has_image = input.get("image").is_some_and(|value| !value.is_null());
 				if has_text == has_image {
-					return Err(Error::Invalid(
-						"provide exactly one text or image query".into(),
+					return Err(Error::ToolRefused(
+						KnowledgeRefusal::SearchNeedsOneQuery.boxed(),
 					));
 				}
 				if has_image
@@ -1125,8 +1133,8 @@ impl Builtin {
 					)
 					.is_err()
 				{
-					return Err(Error::Invalid(
-						"image must name a selected Thread Attachment".into(),
+					return Err(Error::ToolRefused(
+						KnowledgeRefusal::SearchImageNotAttachment.boxed(),
 					));
 				}
 				ctx.operations.thread_search(outside, input).await
@@ -1187,7 +1195,7 @@ impl Builtin {
 						aidash_domain::memory::Change::Add { content, .. } | aidash_domain::memory::Change::Correct { content, .. }
 						if content.verification != aidash_domain::memory::Verification::Unverified
 							&& !(builtin && content.verification == aidash_domain::memory::Verification::Recorded))) {
-						return Err(Error::Invalid("an agent cannot attest memory verification through a model tool".into()));
+						return Err(Error::ToolRefused(KnowledgeRefusal::MemoryVerificationNotAttestable.boxed()));
 					}
 					if builtin {
 						for change in &mut input.changes {

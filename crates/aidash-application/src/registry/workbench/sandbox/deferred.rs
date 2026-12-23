@@ -206,6 +206,10 @@ impl Deferred {
 			) => {
 				json!({ "error": message })
 			}
+			Err(Error::ToolRefused(refusal)) => {
+				use aidash_domain::agent_result::Explain as _;
+				json!({ "error": refusal.explain().code().as_str() })
+			}
 			Err(error) => return Err(error),
 		};
 		if let Some(update) = output.get("exposure_update") {
