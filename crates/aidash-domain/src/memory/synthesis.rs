@@ -95,7 +95,8 @@ pub struct ActiveCounterEvidence {
 /// `Duplicate` verdicts join facts into classes, whichever pairs were compared.
 /// A `Supersede` verdict retires the whole class of its loser, because every
 /// member says the same thing. Between two members of one class it retires only
-/// the loser itself. A pinned fact stays, and then speaks for its class.
+/// the loser itself. A pinned fact stays with its own wording: no verdict retires
+/// it, and no other member of its class speaks for it.
 #[derive(Debug, Default)]
 pub struct Verdicts {
 	/// The representative of each fact that belongs to a class.
@@ -185,10 +186,18 @@ impl Verdicts {
 				support.entry(id).or_default().extend(&edge.support_sources);
 			}
 		}
+		let pinned: BTreeSet<Uuid> = edges.iter().flat_map(|e| &e.protected).copied().collect();
 		Self {
 			representatives: class
 				.into_iter()
-				.filter_map(|(id, class)| Some((id, *best.get(&class)?)))
+				.filter_map(|(id, class)| {
+					let speaker = if pinned.contains(&id) {
+						id
+					} else {
+						*best.get(&class)?
+					};
+					Some((id, speaker))
+				})
 				.collect(),
 			retired,
 			support,
@@ -1123,6 +1132,22 @@ mod tests {
 			),
 			"- [Recorded, 1 independent] f1\n- [Recorded, 1 independent] f3\n"
 		);
+		// The verdict of 3 against 2 was undone. 2 keeps its own wording, although
+		// 1 still joins it to the class of 3, and also when 3 is in another topic.
+		let undone = || {
+			[(3, 1), (2, 1)]
+				.map(|(winner, loser)| {
+					let mut verdict = verdict(winner, loser, Duplicate);
+					verdict.protected = BTreeSet::from([Uuid::from_u128(2)]);
+					verdict
+				})
+				.to_vec()
+		};
+		assert_eq!(
+			body(&[1, 2, 3], undone()),
+			"- [Recorded, 1 independent] f2\n- [Supported, 2 independent] f3\n"
+		);
+		assert_eq!(body(&[1, 2], undone()), "- [Recorded, 1 independent] f2\n");
 	}
 	#[test]
 	fn counter_evidence_follows_the_confirmed_wording_and_keeps_it() {
