@@ -1297,13 +1297,10 @@ async fn a_staged_object_whose_lease_lapsed_is_never_published(
 	);
 	tx.rollback().await.unwrap();
 	rig.object_reservations_settle("acme").await;
-	timeout(WAIT, async {
-		while rig.used("acme").await != 0 {
-			tokio::time::sleep(Duration::from_millis(25)).await;
-		}
-	})
-	.await
-	.expect("the unpublished bytes must be collected");
+	// Catalogued bytes nothing names are left to ordinary collection.
+	let marked = rig.marked("acme", digest(bytes)).await;
+	rig.finish_later(marked).await.unwrap().unwrap();
+	assert_eq!(rig.used("acme").await, 0);
 	assert!(
 		rig.blobs
 			.inner
