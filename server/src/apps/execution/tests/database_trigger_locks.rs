@@ -289,8 +289,7 @@ async fn an_edge_to_an_uncommitted_task_is_refused(#[future] database: DatabaseF
 						reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(x.id)),
 					);
 			},
-		)
-		.await,
+		),
 	)
 	.await
 	.expect("an edge to an uncommitted row does not wait");
