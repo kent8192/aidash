@@ -765,7 +765,7 @@ The inputs that determine one Run's semantic retrieval: query inputs, the Run-fi
 _Avoid_: cache key, retrieval cache key, boundary
 
 **Query Policy**:
-The versioned rule that orders authorized accepted inputs and the Task seed into bounded semantic retrieval query text. A Context Source declaration that names none means `task-inputs@1`, the Task first; `accepted-inputs-first@1` is opt-in. ADR 0249 makes `accepted-inputs-first@1` the only policy once #2135 lands.
+The versioned rule that orders authorized accepted inputs and the Task seed into bounded semantic retrieval query text. `accepted-inputs-first@1`, newest input first and the Task seed last, is the only one, and registration writes it into every new declaration. A stored declaration that names `task-inputs@1`, or names none, is refused (ADR 0249).
 _Avoid_: retrieval order, search prompt
 
 **Outage**:

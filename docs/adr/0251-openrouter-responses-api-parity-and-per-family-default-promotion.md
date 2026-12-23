@@ -38,3 +38,25 @@ OpenRouter Provider Credential models currently default to `wire_api: chat`. Ope
 - Media route approval digests include `wire_api`; registering a new model version on `responses` requires fresh verified media route evidence rather than reusing a `chat` digest.
 - Until live probes pass for at least one family, `wire_api` remains tracked in the Issue-linked temporary allowlist of ADR 0249.
 - `ExposureRoute::OpenRouterResponses` and `WireApi::Responses` share the same per-family evidence base.
+
+## Amendment (2026-12-23, #2139): defaults in use before the gate is complete
+
+Registration already writes the defaults below. They rest on calls through the adapter and the Credential Broker, recorded in [the probe record](../operations/evidence/2026-12-22-openrouter-responses-probes/README.md). The first matching row decides.
+
+| Model ID prefix                | Default `wire_api` | With `audio` declared | `cache_mode` | Reason                                    |
+| ------------------------------ | ------------------ | --------------------- | ------------ | ----------------------------------------- |
+| `anthropic/claude-sonnet-5.6`  | `chat`             | `chat`                | `explicit`   | Tenant Cache Salt not established         |
+| `anthropic/claude-`            | `responses`        | `chat`                | `explicit`   | At parity; audio not offered              |
+| `openai/gpt-5.6`               | `responses`        | `chat`                | `explicit`   | At parity; audio not probed               |
+| `openai/gpt-6.3-astra`         | `responses`        | `responses`           | `explicit`   | At parity, audio included                 |
+| `openai/gpt-6`                 | `responses`        | `chat`                | `explicit`   | At parity; audio not probed               |
+| `google/gemini-3.1-flash-lite` | `chat`             | `chat`                | not written  | Tenant Cache Salt not established         |
+| `google/gemini-3`, `gemini-4`  | `responses`        | `chat`                | not written  | At parity; Responses refuses AAC and FLAC |
+| Anything else                  | `chat`             | `chat`                | ADR 0115     | Not probed                                |
+
+- A definition that names `responses` with an AAC or FLAC media route is refused at registration, because OpenRouter's Responses API refuses both formats on every model.
+- A definition that names no `wire_api` and carries a `compression_opt_out` approval gets `chat`, the API its digest was computed for.
+- A definition that names `responses` for a family outside the promoted rows gets no `cache_mode: explicit` by default.
+- `ExposureRoute::OpenRouterResponses` failed its probe and stays disabled. OpenRouter requires a `role` on `additional_tools`, and GPT models rewrite the cached head after an Entry.
+
+This ADR stays `proposed` while #2139 is open. The gate asks for live Agent Runs, and no paid Run through a real server and worker has been measured. The Tenant Cache Salt of the two `chat` exceptions and media inside tool results, in the shape Aidash sends, also remain to be measured.
