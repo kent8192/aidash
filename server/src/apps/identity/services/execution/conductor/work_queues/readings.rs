@@ -439,13 +439,20 @@ mod tests {
 	#[test]
 	fn a_reader_of_an_older_version_reads_the_page_again() {
 		let source = MediaSourceRef::drive("able-oak-abcd1234", "book.pdf").unwrap();
-		let mut exec = ItemExecution::new("item", 1, BTreeSet::new());
-		exec.evidence_requirements
+		let mut exec = ItemExecution::new("item", BTreeSet::new());
+		let document = serde_json::from_value(json!({
+			"participants": [], "threads": [], "entry_points": [], "exit_points": [],
+			"why_entry_exit": "Readings only"
+		}))
+		.unwrap();
+		let mut pin = fixtures::pin(&document);
+		pin.evidence_requirements
 			.push(EvidenceRequirement::IndependentReading {
 				source: EvidenceSource::Bound(source.clone()),
 				participants: vec!["a".into(), "b".into()],
 				page: 1,
 			});
+		fixtures::start(&mut exec, pin);
 		let mut runs = BTreeMap::new();
 		for who in ["a", "b"] {
 			let task = Uuid::new_v4();
