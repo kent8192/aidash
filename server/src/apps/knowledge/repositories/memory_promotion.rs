@@ -424,6 +424,7 @@ async fn check_provenance_source(
 		lock_order::LockResource::MemorySources,
 		vec![lock_order::LockKey::Uuid(prov.source_id)],
 		lock_order::LockMode::Share,
+		// orm-query-exception: `lock_order` adds the row lock to this query
 		Query::select()
 			.columns(["do_not_relearn", "status", "scope_kind", "metadata"])
 			.from("memory_sources")

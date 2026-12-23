@@ -216,6 +216,7 @@ async fn purge_expired_collections(
 		// Also clear any incoming unique values and rules from other
 		// already-expired collections not in this batch (all live incoming
 		// rules were excluded above).
+		// orm-query-exception: the ORM deletes by filter only outside a transaction
 		let (del_in_sql, del_in_vals) = Query::delete()
 			.from_table(Alias::new("collection_rules"))
 			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
@@ -234,6 +235,7 @@ async fn purge_expired_collections(
 		)
 		.await?;
 		delete_where_collection(&mut *tx, "collection_records", tenant, &node, col_id).await?;
+		// orm-query-exception: the ORM deletes by filter only outside a transaction
 		let (sql, values) = Query::delete()
 			.from_table(Alias::new("collections"))
 			.and_where(Expr::col("tenant").eq(tenant.to_owned()))

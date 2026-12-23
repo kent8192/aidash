@@ -533,7 +533,7 @@ fn provider_receipt(record: &Value, pod: &Value) -> Option<Value> {
 			let name = c["name"].as_str()?;
 			let s = statuses.as_array()?.iter().find(|s| s["name"] == name)?;
 			// The kubelet ended the Pod before this container started.
-			if over && !has_run(s) {
+			if over && never_started(s) {
 				continue;
 			}
 			if s["restartCount"] != 0 {
@@ -575,10 +575,16 @@ fn over(pod: &Value) -> bool {
 	)
 }
 
-fn has_run(container: &Value) -> bool {
-	container["containerID"]
-		.as_str()
-		.is_some_and(|id| !id.is_empty())
+/// Whether the status proves that this container never started. The kubelet
+/// also reports `ContainerStatusUnknown` for one that ran and that it lost.
+fn never_started(container: &Value) -> bool {
+	let absent = |field: &str| container["state"][field].is_null();
+	container["containerID"].as_str().is_none_or(str::is_empty)
+		&& container["restartCount"] == 0
+		&& container["started"] != true
+		&& container["lastState"]["terminated"].is_null()
+		&& absent("running")
+		&& container["state"]["terminated"]["reason"] != "ContainerStatusUnknown"
 }
 
 /// Whether Kubernetes gave up this Pod because its Node is gone. Nothing runs
@@ -601,7 +607,7 @@ fn never_ran(pod: &Value) -> bool {
 	let started = ["initContainerStatuses", "containerStatuses"]
 		.into_iter()
 		.flat_map(|group| pod["status"][group].as_array().into_iter().flatten())
-		.any(has_run);
+		.any(|c| !never_started(c));
 	!started && (pod["spec"]["nodeName"].as_str().is_none_or(str::is_empty) || over(pod))
 }
 
@@ -822,9 +828,10 @@ impl Controller {
 			v.as_object_mut()
 				.ok_or_else(invalid)?
 				.remove("pending_reason");
-		} else if draining && node_lost(&pod) {
+		} else if draining && (node_lost(&pod) || over(&pod)) {
+			// The Pod's status is final, so waiting longer brings no evidence.
 			v["evidence_lost"] = json!(true);
-			v["pending_reason"] = json!("the Node was lost before it reported the end of the Pod");
+			v["pending_reason"] = json!("the Pod ended without the times of its containers");
 		} else if v["stop_requested"] == true || over(&pod) {
 			v["pending_reason"] = json!("provider start/stop evidence unavailable");
 		}
@@ -900,6 +907,11 @@ mod tests {
 			1
 		);
 		assert!(!never_ran(&pod("Failed")));
+		// The kubelet lost track of the other container, so its time is unknown.
+		let mut unknown = pod("Failed");
+		unknown["status"]["containerStatuses"][0]["state"]["terminated"]["reason"] =
+			json!("ContainerStatusUnknown");
+		assert!(provider_receipt(&json!({}), &unknown).is_none());
 		// The other container may still start.
 		assert!(provider_receipt(&json!({}), &pod("Running")).is_none());
 	}
