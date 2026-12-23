@@ -460,7 +460,10 @@ async fn builtin_memory_failures_are_tool_data(mut fixture: Fixture) {
 	)
 	.await
 	.unwrap();
-	assert_eq!(result["error"]["kind"], "memory_unavailable");
+	assert_eq!(
+		result["refusal"]["knowledge"]["reason"],
+		"memory_unavailable"
+	);
 }
 
 #[rstest]
@@ -504,7 +507,6 @@ async fn memory_queries_resolve_nodes_on_the_executing_deployment(
 #[case("memory_recall", json!({"text":"question","kinds":[],"max_tokens":100.0}), "/max_tokens")]
 #[case("memory_reflect", json!({"text":"question","kinds":[],"max_tokens":100,"time":{"start":false,"end":"2026-11-30T00:00:00Z"}}), "/time/start")]
 #[case("memory_reflect", json!({"text":"question","kinds":[],"max_tokens":100,"time":{"start":"invalid-date","end":"2026-11-30T00:00:00Z"}}), "/time/start")]
-#[case("memory_repl", json!({"code":"list(); delete()", "max_tokens":100}), "memory_repl accepts")]
 #[tokio::test]
 async fn memory_argument_errors_are_rejected_before_dispatch(
 	mut fixture: Fixture,
@@ -534,6 +536,29 @@ async fn memory_argument_errors_are_rejected_before_dispatch(
 	};
 	assert!(message.starts_with("invalid arguments: "), "{message}");
 	assert!(message.contains(field), "expected {field} in {message}");
+	assert!(fixture.operations.calls.lock().unwrap().is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn memory_repl_refuses_text_outside_its_grammar(mut fixture: Fixture) {
+	let node = "aidash://fixture";
+	let agent = crate::test_support::agent("agent");
+	let entries = crate::test_support::builtin_entries(node);
+	fixture.run.context.binding_snapshot = Some(Box::new(crate::test_support::resolve(
+		node, &agent, false, entries,
+	)));
+	let result = invoke_builtin(
+		&builtins()["memory_repl"],
+		&ToolContext {
+			operations: &fixture.operations,
+			run: &fixture.run,
+		},
+		json!({"code":"list(); delete()", "max_tokens":100}),
+		"invalid-memory-grammar",
+	)
+	.await;
+	assert!(matches!(result, Err(Error::ToolRefused(_))), "{result:?}");
 	assert!(fixture.operations.calls.lock().unwrap().is_empty());
 }
 
@@ -1345,7 +1370,7 @@ async fn thread_search_refuses_retired_working_area_selectors(fixture: Fixture) 
 	};
 	assert!(matches!(
 		invoke_builtin(&tool, &ctx, json!({"image":image}), "key").await,
-		Err(Error::Invalid(_))
+		Err(Error::ToolRefused(_))
 	));
 	assert!(fixture.operations.calls.lock().unwrap().is_empty());
 
@@ -1373,7 +1398,7 @@ async fn thread_search_accepts_the_selection_of_a_thread_attachment(fixture: Fix
 
 	// Assert
 	assert!(accepted.is_ok());
-	assert!(matches!(refused, Err(Error::Invalid(_))));
+	assert!(matches!(refused, Err(Error::ToolRefused(_))));
 	assert!(matches!(
 		invoke_builtin(
 			&tool,
@@ -1382,7 +1407,7 @@ async fn thread_search_accepts_the_selection_of_a_thread_attachment(fixture: Fix
 			"key"
 		)
 		.await,
-		Err(Error::Invalid(_))
+		Err(Error::ToolRefused(_))
 	));
 	assert_eq!(*fixture.operations.calls.lock().unwrap(), ["thread.search"]);
 }
@@ -1805,7 +1830,7 @@ async fn native_memory_model_tool_cannot_attest_claim_verification(
 		"model-verification",
 	)
 	.await;
-	assert!(matches!(result, Err(Error::Invalid(_))));
+	assert!(matches!(result, Err(Error::ToolRefused(_))));
 	assert!(
 		fixture.operations.calls.lock().unwrap().is_empty(),
 		"reject before canonical mutation or admission"
@@ -3138,7 +3163,7 @@ async fn memory_lookup_redacts_failures_and_rechecks_a_loaded_agents_exclusion(
 	.unwrap();
 	assert_eq!(
 		result,
-		json!({"error":{"kind":"memory_unavailable","message":"The memory operation failed."}})
+		json!({"status":"failed","refusal":{"knowledge":{"reason":"memory_unavailable"}}})
 	);
 	let agent = snapshot
 		.definitions

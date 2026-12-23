@@ -1,4 +1,5 @@
 //! Why a Run's authority refused a tool call (an Authority Pause), without protected content.
+use super::KnowledgeRefusal;
 use crate::agent_result::{
 	AgentResult, Explain, Explanation, PART_COMMITTED, Quote, QuoteAuthor, SameCall,
 };
@@ -145,6 +146,8 @@ pub enum ReceiptRefusal {
 	Coordination(crate::coordination::Refusal),
 	/// A file, Scratch Space, command, Python, process, browser or sandbox call.
 	Pod(crate::capabilities::faults::PodCause),
+	/// A memory, journal, Playbook, Skill, capability or `workspace_search` call.
+	Knowledge(KnowledgeRefusal),
 }
 
 impl Explain for ReceiptRefusal {
@@ -154,6 +157,7 @@ impl Explain for ReceiptRefusal {
 			Self::Data(refusal) => refusal.explain(),
 			Self::Coordination(refusal) => refusal.explain(),
 			Self::Pod(cause) => cause.explain(),
+			Self::Knowledge(refusal) => refusal.explain(),
 		}
 	}
 }

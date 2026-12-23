@@ -38,7 +38,7 @@ async fn memory_amend_confirmation_and_source_boundary(
 			tool.invoke(outside, &ctx, bad_index, "bad-index").await
 		}))
 		.await
-		.unwrap_err();
+		.unwrap();
 	assert!(
 		index_err
 			.to_string()
@@ -100,8 +100,9 @@ async fn memory_amend_confirmation_and_source_boundary(
 		}))
 		.await
 		.unwrap();
-	assert_eq!(conflict["error"]["kind"], "revision_conflict");
-	assert_eq!(conflict["error"]["current_revision"], 2);
+	let refusal = &conflict["refusal"]["knowledge"];
+	assert_eq!(refusal["reason"], "memory_revision_conflict", "{conflict}");
+	assert_eq!(refusal["current_revision"], 2);
 
 	let mut proposal = json!({"scope":"tenant","path":"deploy.md","operation":"propose_verification","expected_revision":2,"section_id":"release","reason":"team policy","idempotency_key":"confirm","applicability":"production"});
 	let confirm = async |edit: Value, wording: &str| {
@@ -260,7 +261,7 @@ async fn memory_amend_confirmation_and_source_boundary(
 			tool.invoke(outside, &ctx, replace.clone(), "replace").await
 		}))
 		.await
-		.unwrap_err();
+		.unwrap();
 	assert!(refused.to_string().contains("human confirmation"));
 	proposal["proposal"] = json!("modify");
 	proposal["content"] = json!("Run checks twice");
@@ -458,7 +459,7 @@ async fn memory_amend_confirmation_and_source_boundary(
 			async |outside| tool.invoke(outside, &ctx, next.clone(), scope).await,
 		))
 		.await
-		.unwrap_err();
+		.unwrap();
 		assert!(err.to_string().contains("cannot be published"), "{err}");
 	}
 	// Human confirmation is not a publication bypass, even on an existing path.
@@ -472,7 +473,7 @@ async fn memory_amend_confirmation_and_source_boundary(
 				.await
 		}))
 		.await
-		.unwrap_err();
+		.unwrap();
 	assert!(
 		refused.to_string().contains("cannot be published"),
 		"{refused}"

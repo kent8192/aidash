@@ -15,6 +15,7 @@ use crate::{
 	federation::Federation,
 };
 use aidash_domain::agent_result::{NoticeText, TeamNotice};
+use aidash_domain::tool::KnowledgeRefusal;
 use aidash_domain::{
 	Run,
 	playbook::{DraftStructure, copied_draft_text, draft_structure, merge_draft},
@@ -197,15 +198,15 @@ pub(crate) async fn complete(
 	let pending = state
 		.draft
 		.take()
-		.ok_or_else(|| Error::Refused("No Playbook draft is pending.".into()))?;
+		.ok_or_else(|| Error::ToolRefused(KnowledgeRefusal::PlaybookDraftNotPending.boxed()))?;
 	// Only a turn that saw the draft request can complete it.
 	let turn = run.state.tool()?;
 	let seen = turn
 		.media_inferred_through_seq
 		.unwrap_or(turn.included_input_seq);
 	if pending.run != run.id || seen < pending.notice_seq {
-		return Err(Error::Refused(
-			"Read the latest Playbook draft request before calling this tool.".into(),
+		return Err(Error::ToolRefused(
+			KnowledgeRefusal::PlaybookDraftRequestUnread.boxed(),
 		));
 	}
 	let messages = person_messages(access, run.thread_id).await?;

@@ -10,7 +10,7 @@ use aidash_domain::{
 	NewTask, Run, coordination,
 	provider::ToolSpec,
 	registry::{EntityRef, Entry, Search},
-	tool::ToolConfig,
+	tool::{KnowledgeRefusal, Settlement, ToolConfig},
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -51,11 +51,7 @@ struct MemoryReplInput {
 
 impl MemoryReplInput {
 	fn query(self) -> Result<aidash_domain::memory::SourceQuery> {
-		let invalid = || {
-			Error::Invalid(
-				"invalid arguments: memory_repl accepts list(), keyword(\"text\"), or inspect(\"unit UUID\")".into(),
-			)
-		};
+		let invalid = || Error::ToolRefused(KnowledgeRefusal::MemoryReplGrammar.boxed());
 		if self.code.len() > aidash_domain::capabilities::operations::COMMAND_BYTES {
 			return Err(invalid());
 		}
@@ -98,18 +94,33 @@ fn builtin_memory(run: &Run) -> bool {
 		})
 }
 
-fn memory_tool_result(run: &Run, result: Result<Value>) -> Result<Value> {
+fn memory_tool_result(run: &Run, tool: &str, result: Result<Value>) -> Result<Value> {
 	match result {
+		// Closed native memory is waited out, not reported (ADR 0129).
+		Err(Error::MemoryClosed) => Err(Error::MemoryClosed),
+		// A typed refusal holds none of the content.
+		Err(error @ Error::ToolRefused(_)) => Err(error),
 		Err(error) if builtin_memory(run) => {
-			// The model sees only the mapped, content-free error; keep the cause
+			// The model sees only the content-free refusal; keep the cause
 			// in the server log so an unavailable Built-in Memory is diagnosable.
 			tracing::warn!(run = %run.id, %error, "built-in memory operation failed");
-			Ok(
-				json!({"error": {"kind": "memory_unavailable", "message": "The memory operation failed."}}),
-			)
+			Ok(memory_unavailable(tool, &error))
 		}
 		other => other,
 	}
+}
+
+/// A failed memory operation, without its content. A repository that refused stored
+/// nothing; after any other error a change may be kept, and a read is known to have failed.
+fn memory_unavailable(tool: &str, error: &Error) -> Value {
+	let settlement = if error.is_refusal() {
+		Settlement::Rejected
+	} else if tool == "memory_mutate" {
+		Settlement::Uncertain
+	} else {
+		Settlement::Failed
+	};
+	KnowledgeRefusal::MemoryUnavailable.receipt(settlement)
 }
 
 fn journal_range(input: &Value, required: bool) -> Result<Option<(u64, u64)>> {
@@ -117,19 +128,19 @@ fn journal_range(input: &Value, required: bool) -> Result<Option<(u64, u64)>> {
 		.get("from_seq")
 		.map(|v| {
 			v.as_u64()
-				.ok_or_else(|| Error::Invalid("invalid from_seq".into()))
+				.ok_or_else(|| Error::ToolRefused(KnowledgeRefusal::JournalRangeInvalid.boxed()))
 		})
 		.transpose()?;
 	let through = input
 		.get("through_seq")
 		.map(|v| {
 			v.as_u64()
-				.ok_or_else(|| Error::Invalid("invalid through_seq".into()))
+				.ok_or_else(|| Error::ToolRefused(KnowledgeRefusal::JournalRangeInvalid.boxed()))
 		})
 		.transpose()?;
 	if required && (from.is_none() || through.is_none()) {
-		return Err(Error::Invalid(
-			"from_seq and through_seq are required".into(),
+		return Err(Error::ToolRefused(
+			KnowledgeRefusal::JournalRangeMissing.boxed(),
 		));
 	}
 	match (from, through) {
@@ -137,7 +148,9 @@ fn journal_range(input: &Value, required: bool) -> Result<Option<(u64, u64)>> {
 		(from, through) => {
 			let range = (from.unwrap_or(0), through.unwrap_or(i64::MAX as u64));
 			if range.0 > range.1 || range.1 > i64::MAX as u64 {
-				return Err(Error::Invalid("invalid journal range".into()));
+				return Err(Error::ToolRefused(
+					KnowledgeRefusal::JournalRangeInvalid.boxed(),
+				));
 			}
 			Ok(Some(range))
 		}
@@ -150,25 +163,11 @@ fn journal_target(input: &Value) -> Result<Option<uuid::Uuid>> {
 		.map(|value| {
 			value
 				.as_str()
-				.ok_or_else(|| Error::Invalid("invalid run_id".into()))?
+				.ok_or_else(|| Error::ToolRefused(KnowledgeRefusal::JournalRunIdInvalid.boxed()))?
 				.parse()
-				.map_err(|_| Error::Invalid("invalid run_id".into()))
+				.map_err(|_| Error::ToolRefused(KnowledgeRefusal::JournalRunIdInvalid.boxed()))
 		})
 		.transpose()
-}
-
-fn journal_result(result: Result<Value>) -> Result<Value> {
-	match result {
-		Err(Error::JournalExpired) => Ok(
-			json!({"error":aidash_domain::capabilities::errors::CapabilityError {
-				code: "journal_expired".into(),
-				message: "This Context Journal is no longer available.".into(),
-				retryable: false,
-				details: None,
-			}}),
-		),
-		other => other,
-	}
 }
 
 async fn journal_read(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
@@ -177,7 +176,7 @@ async fn journal_read(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
 		.get("offset")
 		.map(|v| {
 			v.as_u64()
-				.ok_or_else(|| Error::Invalid("invalid offset".into()))
+				.ok_or_else(|| Error::ToolRefused(KnowledgeRefusal::JournalOffsetInvalid.boxed()))
 		})
 		.transpose()?
 		.unwrap_or(0);
@@ -185,12 +184,14 @@ async fn journal_read(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
 		.get("max_chars")
 		.map(|v| {
 			v.as_u64()
-				.ok_or_else(|| Error::Invalid("invalid max_chars".into()))
+				.ok_or_else(|| Error::ToolRefused(KnowledgeRefusal::JournalMaxCharsInvalid.boxed()))
 		})
 		.transpose()?
 		.unwrap_or(4000);
 	if maximum > 4000 {
-		return Err(Error::Invalid("max_chars must not exceed 4000".into()));
+		return Err(Error::ToolRefused(
+			KnowledgeRefusal::JournalMaxCharsTooLarge.boxed(),
+		));
 	}
 	let target = journal_target(input)?;
 	let lines = ctx.operations.journal(target, range).await?;
@@ -207,22 +208,26 @@ async fn journal_read(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
 async fn journal_search(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
 	let query = required(input, "query")?.to_lowercase();
 	if query.is_empty() {
-		return Err(Error::Invalid("query must not be empty".into()));
+		return Err(Error::ToolRefused(
+			KnowledgeRefusal::JournalQueryEmpty.boxed(),
+		));
 	}
 	if query.len() > 2048 {
-		return Err(Error::Invalid("query is too long".into()));
+		return Err(Error::ToolRefused(
+			KnowledgeRefusal::JournalQueryTooLong.boxed(),
+		));
 	}
 	let offset = input
 		.get("cursor")
 		.map(|v| {
 			v.as_str()
-				.ok_or_else(|| Error::Invalid("invalid cursor".into()))
+				.ok_or_else(|| Error::ToolRefused(KnowledgeRefusal::JournalCursorInvalid.boxed()))
 		})
 		.transpose()?
 		.filter(|cursor| !cursor.trim().is_empty())
 		.unwrap_or("0")
 		.parse::<usize>()
-		.map_err(|_| Error::Invalid("invalid cursor".into()))?;
+		.map_err(|_| Error::ToolRefused(KnowledgeRefusal::JournalCursorInvalid.boxed()))?;
 	let target = journal_target(input)?;
 	let lines = ctx
 		.operations
@@ -740,7 +745,7 @@ impl Builtin {
 		// A Workspace tool a saved Agent pins runs as the Thread tool that
 		// replaced it (#1008, ADR 0140).
 		match aidash_domain::tool::thread_tools::current(self.name) {
-			"journal_query" => journal_result(
+			"journal_query" => {
 				ctx.operations
 					.journal_query(
 						outside,
@@ -753,10 +758,10 @@ impl Builtin {
 							.flatten(),
 						key,
 					)
-					.await,
-			),
-			"journal_read" => journal_result(journal_read(ctx, &input).await),
-			"journal_search" => journal_result(journal_search(ctx, &input).await),
+					.await
+			}
+			"journal_read" => journal_read(ctx, &input).await,
+			"journal_search" => journal_search(ctx, &input).await,
 			"subnode_task"
 			| "subnode_add_member"
 			| "subnode_remove_member"
@@ -882,7 +887,9 @@ impl Builtin {
 					.await?
 					.into_iter()
 					.find(|file| file.path == path)
-					.ok_or_else(|| Error::Invalid(format!("Skill file not found: {path}")))?;
+					.ok_or_else(|| {
+						Error::ToolRefused(KnowledgeRefusal::SkillFileUnavailable.boxed())
+					})?;
 				let offset = input["offset"].as_u64().unwrap_or(0) as usize;
 				let max_chars = input["max_chars"].as_u64().unwrap_or(8000).min(16000) as usize;
 				let total = file.content.chars().count();
@@ -1232,9 +1239,8 @@ impl Builtin {
 					.map_err(|error| Error::Invalid(format!("invalid arguments: {error}")))?;
 				match ctx.operations.memory_lookup(request, ere).await {
 					Ok(data) => Ok(serde_json::to_value(Output { data })?),
-					Err(_) => Ok(
-						json!({"error":{"kind":"memory_unavailable","message":"The memory operation failed."}}),
-					),
+					Err(Error::MemoryClosed) => Err(Error::MemoryClosed),
+					Err(error) => Ok(memory_unavailable(self.name, &error)),
 				}
 			}
 			"memory_amend" => {
@@ -1263,7 +1269,7 @@ impl Builtin {
 						aidash_domain::memory::Change::Add { content, .. } | aidash_domain::memory::Change::Correct { content, .. }
 						if content.verification != aidash_domain::memory::Verification::Unverified
 							&& !(builtin && content.verification == aidash_domain::memory::Verification::Recorded))) {
-						return Err(Error::Invalid("an agent cannot attest memory verification through a model tool".into()));
+						return Err(Error::ToolRefused(KnowledgeRefusal::MemoryVerificationNotAttestable.boxed()));
 					}
 					if builtin {
 						for change in &mut input.changes {
@@ -1275,7 +1281,7 @@ impl Builtin {
 					let units = ctx.operations.memory_mutate(key, &input.changes).await?;
 					Ok(json!(aidash_domain::memory::Mutated::of(&input.changes, units)))
 				}.await;
-				memory_tool_result(ctx.run, result)
+				memory_tool_result(ctx.run, self.name, result)
 			}
 			"memory_recall" | "memory_reflect" => {
 				let query = parse_memory_arguments(&self.schema, &input)?;
@@ -1283,7 +1289,7 @@ impl Builtin {
 					.operations
 					.memory_recall(outside, key, &query, self.name == "memory_reflect")
 					.await;
-				memory_tool_result(ctx.run, result)
+				memory_tool_result(ctx.run, self.name, result)
 			}
 			"memory_repl" | "memory_semantic_search" => {
 				use crate::memory::SourceQueryMode;
@@ -1304,7 +1310,7 @@ impl Builtin {
 					.operations
 					.memory_query(outside, key, &query, mode)
 					.await;
-				memory_tool_result(ctx.run, result)
+				memory_tool_result(ctx.run, self.name, result)
 			}
 			"connection_request" => {
 				if !ctx.operations.connection_person().await? {
@@ -1887,6 +1893,7 @@ mod arguments;
 pub(crate) mod conductor;
 pub mod configurator;
 pub mod exposure;
+pub mod knowledge;
 /// The person Participant a `human_request` names. `null` and a blank string
 /// count as omitted: strict structured outputs fill every optional property,
 /// so some models cannot leave `participant` out (#1482).

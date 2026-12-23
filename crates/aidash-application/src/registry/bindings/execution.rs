@@ -5,6 +5,7 @@ use crate::{
 	tools::{agent_plugin::pinned_tools, validate_arguments},
 };
 use aidash_domain::registry::bindings::builtin_agents::optional_tool;
+use aidash_domain::tool::KnowledgeRefusal;
 use aidash_domain::{
 	Run,
 	provider::ToolSpec,
@@ -266,7 +267,9 @@ pub fn validate_bound_input(binding: &ResolvedBinding, input: &Value) -> Result<
 					.as_str()
 					.is_some_and(aidash_domain::registry::rules::valid_digest)
 			{
-				return Err(Error::Invalid("INVALID_SKILL_DIGEST".into()));
+				return Err(Error::ToolRefused(
+					KnowledgeRefusal::SkillDigestInvalid.boxed(),
+				));
 			}
 		}
 	}

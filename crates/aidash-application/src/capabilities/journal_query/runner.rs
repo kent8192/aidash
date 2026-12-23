@@ -1,5 +1,6 @@
 //! Isolated transport for a previously admitted Journal cell.
 use crate::{Error, Result, ports::capabilities::runner::RunnerTransport};
+use aidash_domain::tool::{KnowledgeRefusal, Settlement};
 use aidash_runner_protocol::isolated::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -154,7 +155,9 @@ pub async fn submit(
 			return Ok(reply);
 		}
 		if end == cell.export.len() {
-			return Err(Error::Conflict("JOURNAL_UPLOAD_INCOMPLETE".into()));
+			return Err(Error::ToolRefused(
+				KnowledgeRefusal::JournalUploadIncomplete.boxed(),
+			));
 		}
 		offset = end;
 	}
@@ -165,11 +168,13 @@ pub fn output(observed: &Value, maximum: usize) -> Result<Value> {
 	if !matches!(observed["status"].as_str(), Some("completed" | "failed"))
 		|| observed["writer_frozen"] != true
 	{
-		return Err(Error::Conflict("JOURNAL_CELL_NOT_SETTLED".into()));
+		return Err(Error::ToolRefused(
+			KnowledgeRefusal::JournalCellNotSettled.boxed(),
+		));
 	}
 	let bytes = STANDARD
 		.decode(observed["stdout"].as_str().ok_or(Error::Forbidden)?)
-		.map_err(|_| Error::Invalid("invalid Journal Query output".into()))?;
+		.map_err(|_| Error::ToolRefused(KnowledgeRefusal::JournalOutputInvalid.boxed()))?;
 	let text = String::from_utf8_lossy(&bytes);
 	let end = text
 		.char_indices()
@@ -184,7 +189,16 @@ pub fn output(observed: &Value, maximum: usize) -> Result<Value> {
 	};
 	let mut result = json!({"contract":"aidash.journal.query/1", "stdout": &text[..end], "truncated": observed["truncated"] == true || end < text.len()});
 	if observed["status"] == "failed" {
-		result["error"] = json!({"message":observed["error"]["message"].as_str().unwrap_or("Cell failed").chars().take(256).collect::<String>()});
+		return Ok(KnowledgeRefusal::JournalCellFailed {
+			error: observed["error"]["message"]
+				.as_str()
+				.unwrap_or_default()
+				.chars()
+				.take(256)
+				.collect(),
+			stdout: text[..end].to_owned(),
+		}
+		.receipt(Settlement::Failed));
 	}
 	Ok(result)
 }

@@ -2,6 +2,7 @@
 //! Discoverable capabilities, per-request budgeted selection and the durable
 //! Load/Unload state. Everything here is pure and deterministic; ties are
 //! broken by alias. Budgets are bytes of the JSON request text.
+use crate::tool::KnowledgeRefusal;
 use crate::{
 	Error, Result,
 	agent_plugin::{PluginName, PluginTools, ServerName},
@@ -1035,7 +1036,9 @@ pub fn search(
 			.parse::<usize>()
 			.ok()
 			.filter(|offset| *offset <= scored.len())
-			.ok_or_else(|| Error::Invalid("invalid capability_search cursor".into()))?,
+			.ok_or_else(|| {
+				Error::ToolRefused(KnowledgeRefusal::CapabilitySearchCursorInvalid.boxed())
+			})?,
 	};
 	let end = scored.len().min(offset + SEARCH_PAGE_SIZE);
 	let truncated = end < scored.len();
@@ -1084,7 +1087,9 @@ pub fn load(
 ) -> Result<Value> {
 	let capability = known(catalog, alias)?;
 	if capability.digest != expected_digest {
-		return Err(Error::Invalid("CAPABILITY_CHANGED".into()));
+		return Err(Error::ToolRefused(
+			KnowledgeRefusal::CapabilityChanged.boxed(),
+		));
 	}
 	if is_exposed(capability, state) {
 		return Ok(json!({
@@ -1117,12 +1122,12 @@ pub fn load(
 			.filter(|c| c.kind == capability.kind && is_exposed(c, state))
 			.map(|c| json!({"alias": c.alias, "bytes": c.definition_bytes}))
 			.collect::<Vec<_>>();
-		return Ok(json!({
-			"error": "EXPOSURE_BUDGET_EXCEEDED",
-			"exposed": exposed,
-			"budget": budget,
-			"required": required,
-		}));
+		return Ok(KnowledgeRefusal::CapabilityBudget {
+			required: required as u64,
+			budget: budget as u64,
+			exposed: Value::Array(exposed).to_string(),
+		}
+		.receipt(crate::tool::Settlement::Rejected));
 	}
 	Ok(json!({
 		"status": "loaded",
@@ -1138,7 +1143,9 @@ pub fn load(
 pub fn unload(catalog: &[Capability], state: &ExposureState, alias: &str) -> Result<Value> {
 	let capability = known(catalog, alias)?;
 	if capability.mandatory {
-		return Err(Error::Invalid("MANDATORY_EXPOSURE".into()));
+		return Err(Error::ToolRefused(
+			KnowledgeRefusal::CapabilityMandatory.boxed(),
+		));
 	}
 	if !is_exposed(capability, state) {
 		return Ok(json!({"status": "not_loaded"}));
@@ -1155,7 +1162,8 @@ fn find<'a>(catalog: &'a [Capability], alias: &str) -> Option<&'a Capability> {
 	catalog.iter().find(|capability| capability.alias == alias)
 }
 fn known<'a>(catalog: &'a [Capability], alias: &str) -> Result<&'a Capability> {
-	find(catalog, alias).ok_or_else(|| Error::Invalid("UNKNOWN_CAPABILITY".into()))
+	find(catalog, alias)
+		.ok_or_else(|| Error::ToolRefused(KnowledgeRefusal::CapabilityUnknown.boxed()))
 }
 fn current(capability: &Capability, loaded: &Loaded) -> bool {
 	capability.kind == loaded.kind

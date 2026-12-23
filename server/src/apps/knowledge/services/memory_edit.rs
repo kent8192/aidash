@@ -23,7 +23,7 @@ use aidash_domain::{
 		edit::{Amend, Operation, Proposal, Target},
 	},
 	registry::rules::digest,
-	tool::preinstalled::MemoryGroup,
+	tool::{KnowledgeRefusal, Settlement, preinstalled::MemoryGroup},
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -173,6 +173,7 @@ async fn apply(
 	authority(access, &scope).await?;
 	let tenant = &access.identity.tenant;
 	let subject = &access.identity.subject;
+	let local = matches!(origin, Origin::Local(_));
 	let (run, thread, grant) = match origin {
 		Origin::Local(run) => (run.id, run.thread_id, None),
 		Origin::Remote {
@@ -213,22 +214,30 @@ async fn apply(
 	let section = edit.section();
 	if !receipt.is_null() {
 		if receipt["digest"] != digest(&json!(edit)) {
-			return Err(Error::Conflict(
-				"memory idempotency key reused with different input".into(),
-			));
+			// The remote command route answers 409, so only a local call is typed.
+			return Err(if local {
+				Error::ToolRefused(KnowledgeRefusal::MemoryIdempotencyReused.boxed())
+			} else {
+				Error::Conflict("memory idempotency key reused with different input".into())
+			});
 		}
 		return Ok(
 			json!({"document_id":doc.id,"revision":receipt["revision"],"section_id":section,"replayed":true}),
 		);
 	}
 	if revision != edit.expected_revision {
-		return Ok(
-			json!({"error":{"kind":"revision_conflict","current_revision":revision,"message":"Re-read the document and re-evaluate the change before retrying."}}),
-		);
+		return Ok(KnowledgeRefusal::MemoryRevisionConflict {
+			current_revision: revision,
+		}
+		.receipt(Settlement::Rejected));
 	}
 	let active = repo::active(tx, &doc, true).await?;
 	if !unchanged || !inputs.covers(tx, &doc, &active).await? {
-		return Err(changed());
+		return Err(if local {
+			Error::ToolRefused(KnowledgeRefusal::MemoryChanged.boxed())
+		} else {
+			changed()
+		});
 	}
 	let old = active.iter().find(|a| a.section == section);
 	let body = edit.preview(&doc.body, old.is_some(), Utc::now().date_naive())?;

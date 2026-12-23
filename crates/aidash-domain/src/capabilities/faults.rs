@@ -1724,7 +1724,11 @@ impl ReceiptRefusal {
 	pub fn pod_fault(&self) -> Option<&PodFault> {
 		match self {
 			Self::Pod(PodCause::Refused(fault)) => Some(fault),
-			Self::Pod(PodCause::Ended(_)) | Self::Team(_) | Self::DriveAccess => None,
+			Self::Pod(PodCause::Ended(_))
+			| Self::Team(_)
+			| Self::Data(_)
+			| Self::Coordination(_)
+			| Self::Knowledge(_) => None,
 		}
 	}
 }

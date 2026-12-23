@@ -203,6 +203,11 @@ impl Deferred {
 			Err(Error::Invalid(words) | Error::Domain(aidash_domain::Error::Invalid(words))) => {
 				return Ok(Some(refused(PodFault::CapabilityRequestRefused { words })));
 			}
+			Err(Error::ToolRefused(refusal)) => {
+				return Ok(Some(Evaluated::Result(json!(AgentResult::rejected(
+					refusal.as_ref()
+				)))));
+			}
 			Err(error) => return Err(error),
 		};
 		if let Some(update) = output.get("exposure_update") {

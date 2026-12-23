@@ -154,6 +154,9 @@ fn output_is_bounded_at_a_utf8_boundary_and_requires_a_frozen_kernel() {
 	assert!(output(&json!({"status":"completed","writer_frozen":false}), 100).is_err());
 	let failed = json!({"status":"failed","writer_frozen":true,"stdout":STANDARD.encode("partial"),"error":{"message":"bad expression"}});
 	let result = output(&failed, 100).unwrap();
-	assert_eq!(result["stdout"], "partial");
-	assert_eq!(result["error"]["message"], "bad expression");
+	assert_eq!(result["status"], "failed");
+	let refusal = &result["refusal"]["knowledge"];
+	assert_eq!(refusal["reason"], "journal_cell_failed");
+	assert_eq!(refusal["error"], "bad expression");
+	assert_eq!(refusal["stdout"], "partial");
 }

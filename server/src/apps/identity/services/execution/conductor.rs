@@ -42,6 +42,7 @@ use crate::{
 use aidash_application::{ports::subnodes::ManageScope, subnodes::Create};
 use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::coordination::team::TeamToolRefusal;
+use aidash_domain::tool::KnowledgeRefusal;
 use aidash_domain::{
 	Run, TaskModel,
 	external_agent::{ExternalAgentAuthMode, Harness, SeatSpec},
@@ -1507,7 +1508,7 @@ pub(super) async fn invoke(
 	if op == "playbook_search" || (legacy && op == "topology_search") {
 		let query = input["query"]
 			.as_str()
-			.ok_or_else(|| Error::Invalid("A search query is required.".into()))?;
+			.ok_or_else(|| Error::ToolRefused(KnowledgeRefusal::PlaybookQueryMissing.boxed()))?;
 		let search = aidash_domain::registry::Search {
 			kind: Some(aidash_domain::playbook::KIND.into()),
 			query: Some(query.into()),
@@ -1562,14 +1563,14 @@ pub(super) async fn invoke(
 		let reference = EntityRef {
 			id: input["id"]
 				.as_str()
-				.ok_or_else(|| Error::Invalid("A Playbook id is required.".into()))?
+				.ok_or_else(|| Error::ToolRefused(KnowledgeRefusal::PlaybookIdMissing.boxed()))?
 				.into(),
 			version: match input.get("version") {
 				None => aidash_domain::registry::LATEST.into(),
 				Some(Value::String(version)) => version.clone(),
 				_ => {
-					return Err(Error::Invalid(
-						"A Playbook version must be a string.".into(),
+					return Err(Error::ToolRefused(
+						KnowledgeRefusal::PlaybookVersionNotText.boxed(),
 					));
 				}
 			},

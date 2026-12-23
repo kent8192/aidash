@@ -1,5 +1,7 @@
 use super::*;
-use aidash_domain::{agent_result::AgentResult, capabilities::faults::PodFault};
+use aidash_domain::{
+	agent_result::AgentResult, capabilities::faults::PodFault, tool::KnowledgeRefusal,
+};
 
 fn snapshot() -> BindingSnapshot {
 	let mut agent = crate::test_support::agent("agent");
@@ -60,9 +62,9 @@ fn exposure_tools_are_evaluated_and_staged_while_other_calls_follow_their_reques
 			json!({"alias":"thread_observe","digest":"stale"}),
 			&mut state
 		),
-		Some(rejected(PodFault::CapabilityRequestRefused {
-			words: "CAPABILITY_CHANGED".into()
-		}))
+		Some(json!(AgentResult::rejected(
+			&KnowledgeRefusal::CapabilityChanged
+		)))
 	);
 	assert!(state.is_empty());
 	let loaded = evaluate(

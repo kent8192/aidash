@@ -314,8 +314,9 @@ async fn playbook_draft_refuses_copied_thread_text_without_creating_a_definition
 	let (status, pending) = request(&scenario, "Private report draft").await;
 	assert_eq!((status, pending), (202, json!({"pending":true})));
 	let result = run_tool(&scenario, draft_text(copied)).await;
-	assert_eq!(result["violations"][0]["code"], "copied_text", "{result}");
-	assert_eq!(result["violations"][0]["path"], "/description", "{result}");
+	let violations = result["error"].as_str().expect("quoted violations");
+	assert!(violations.contains("copied_text"), "{result}");
+	assert!(violations.contains("/description"), "{result}");
 	let count: i64 = sqlx::query_scalar(
 		"SELECT count(*) FROM registry WHERE tenant = 'acme' AND kind = 'playbook' AND metadata #>> '{name,en}' = 'Private report draft'",
 	).fetch_one(scenario.runtime.store.pool.fixture_driver()).await.unwrap();
@@ -342,7 +343,13 @@ async fn a_name_copied_after_admission_releases_the_draft_for_a_corrected_save(
 	assert_eq!(status, 202, "{pending}");
 	scenario.followup(&name).await;
 	let result = run_tool(&scenario, draft_text("Check a report.")).await;
-	assert_eq!(result["violations"][0]["path"], "/name", "{result}");
+	assert!(
+		result["error"]
+			.as_str()
+			.unwrap_or_default()
+			.contains("/name"),
+		"{result}"
+	);
 	assert!(result.get("id").is_none());
 	let (status, pending) = request(&scenario, "General report review").await;
 	assert_eq!(status, 202, "{pending}");

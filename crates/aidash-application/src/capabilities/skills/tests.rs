@@ -1,6 +1,7 @@
 //! Unit tests for services::skills.
 use super::*;
 use aidash_domain::capabilities::skills::SkillMetadata;
+use aidash_domain::tool::KnowledgeRefusal;
 
 #[rstest::rstest]
 #[case("abc")]
@@ -29,11 +30,11 @@ fn scalar_quota_and_encoded_byte_cap_are_independent() {
 	assert_eq!(text_chunk("😀界a", 0, 100, 4).unwrap(), ("😀", Some(1)));
 	assert_eq!(text_chunk("😀界a", 1, 100, 4).unwrap(), ("界a", None));
 	assert!(
-		matches!(text_chunk("😀", 0, 1, 3), Err(Error::Invalid(ref code)) if code == "READ_BUDGET")
+		matches!(text_chunk("😀", 0, 1, 3), Err(Error::ToolRefused(ref found)) if **found == *KnowledgeRefusal::SkillReadBudget.boxed())
 	);
 	assert_eq!(text_chunk("😀", 1, 1, 1).unwrap(), ("", None));
 	assert!(
-		matches!(text_chunk("😀", 2, 1, 4), Err(Error::Invalid(ref code)) if code == "INVALID_READ_RANGE")
+		matches!(text_chunk("😀", 2, 1, 4), Err(Error::ToolRefused(ref found)) if **found == *KnowledgeRefusal::SkillReadRangeInvalid.boxed())
 	);
 }
 
@@ -371,13 +372,13 @@ mod exposure {
 			let mut copied = input.clone();
 			copied[field] = json!(sent);
 			assert!(matches!(validate_bound_input(&binding, &copied),
-				Err(Error::Invalid(code)) if code == "INVALID_SKILL_DIGEST"));
+				Err(Error::ToolRefused(found)) if *found == *KnowledgeRefusal::SkillDigestInvalid.boxed()));
 		}
 		let mut stale = input.clone();
 		stale[field] = json!(digest(&json!("stale")));
 		validate_bound_input(&binding, &stale).unwrap();
 		assert!(matches!(invoke(&mut scope, &run, operation, stale).await,
-			Err(Error::Invalid(code)) if code == "SKILL_CONTENT_CHANGED"));
+			Err(Error::ToolRefused(found)) if *found == *KnowledgeRefusal::SkillContentChanged.boxed()));
 		assert!(scope.reads.is_empty());
 
 		validate_bound_input(&binding, &input).unwrap();
@@ -614,7 +615,7 @@ mod exposure {
 			assert!(
 				matches!(
 					direct_file(&mut scope, &run, skill.skill_id, &skill.digest, path).await,
-					Err(Error::Invalid(code)) if code == "SKILL_FILE_UNAVAILABLE"
+					Err(Error::ToolRefused(found)) if *found == *KnowledgeRefusal::SkillFileUnavailable.boxed()
 				),
 				"{path}"
 			);
@@ -976,7 +977,7 @@ mod exposure {
 			);
 			assert!(scope.reads.is_empty());
 			assert!(
-				matches!(direct_file(&mut scope, &run(), public.skill_id, &public.digest, "SKILL.md").await, Err(Error::Invalid(code)) if code == "SKILL_FILE_UNAVAILABLE")
+				matches!(direct_file(&mut scope, &run(), public.skill_id, &public.digest, "SKILL.md").await, Err(Error::ToolRefused(found)) if *found == *KnowledgeRefusal::SkillFileUnavailable.boxed())
 			);
 			scope.denied.insert(private_file.file_id);
 			assert!(matches!(
