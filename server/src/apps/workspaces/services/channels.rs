@@ -54,7 +54,7 @@ impl Channels {
 		let store = &runtime.store;
 		let run_inner = async |access: &mut Access, authority_held: bool| -> Result<T> {
 			let resource = access.thread(thread).await.map_err(|error| {
-				if action == "thread.read" && matches!(error, Error::Forbidden) {
+				if action == "thread.read" && error.is_forbidden() {
 					Error::NotFound("channel unavailable".into())
 				} else {
 					error
@@ -63,13 +63,11 @@ impl Channels {
 			if (require_thread_read || action == "thread.read")
 				&& let Err(error) = access.require(&resource, "thread.read").await
 			{
-				return Err(
-					if action == "thread.read" && matches!(error, Error::Forbidden) {
-						Error::NotFound("channel unavailable".into())
-					} else {
-						error
-					},
-				);
+				return Err(if action == "thread.read" && error.is_forbidden() {
+					Error::NotFound("channel unavailable".into())
+				} else {
+					error
+				});
 			}
 			if action != "thread.read" {
 				access.require(&resource, action).await?;
@@ -95,11 +93,14 @@ impl Channels {
 				&store.pool,
 				&scope,
 				async |mut tx| {
-					location
+					if let Err(error) = location
 						.placement
 						.lock_serving(&mut *tx, &identity.tenant, &location.node)
-						.await?;
-					let (snapshot, guard) = identity
+						.await
+					{
+						return Err(tx.abandon(error).await);
+					}
+					let locked = identity
 						.lock_on_copy(
 							directory,
 							&mut *tx,
@@ -107,7 +108,11 @@ impl Channels {
 							home,
 							action == "thread.read",
 						)
-						.await?;
+						.await;
+					let (snapshot, guard) = match locked {
+						Ok(locked) => locked,
+						Err(error) => return Err(tx.abandon(error).await),
+					};
 					let access = Access::from_transaction(
 						tx,
 						&store.pool,
@@ -118,7 +123,7 @@ impl Channels {
 					);
 					Ok((access, guard))
 				},
-				async |access, authority| run_inner(access, authority.is_some()).await,
+				async |access, authority_held| run_inner(access, authority_held).await,
 			)
 			.await
 		} else {
@@ -142,7 +147,7 @@ impl Channels {
 		use crate::apps::execution::models::subnode_journal::batch;
 		let (message, delivered) = crate::database::provider_io::run_owner(
 			crate::database::provider_io::run_root(async |outside| {
-				batch::retry!(async {
+				batch::retry!(outside; async {
 					self.with_open(
 						outside,
 						thread,
@@ -290,7 +295,7 @@ impl Channels {
 			async |outside| {
 				enum FirstStep {
 					Attached(ChannelAttachment),
-					Decoding(attachments::PendingPng),
+					Decoding(Box<attachments::PngRead>),
 				}
 				let step = self
 					.with_open(

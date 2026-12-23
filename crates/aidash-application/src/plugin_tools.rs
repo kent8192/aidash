@@ -143,12 +143,11 @@ async fn list_one(
 	config: &RemoteServer,
 	auth: Option<&CallSecret>,
 ) -> Result<Vec<aidash_domain::agent_plugin::ListedTool>> {
-	timeout(
-		SERVER_TIMEOUT,
-		sessions.list(outside, run, server, config, auth),
-	)
-	.await
-	.map_err(|_| crate::ports::tools::ListFailure::ListingTimeout)?
+	outside
+		.deadline(SERVER_TIMEOUT)
+		.run(sessions.list(outside, run, server, config, auth))
+		.await
+		.map_err(|_| crate::ports::tools::ListFailure::ListingTimeout)?
 }
 
 /// What one remote server lists for the person attaching or editing its Agent Plugin, so they can
@@ -335,7 +334,7 @@ fn connection_cause(error: &Error, endpoint: &str) -> Option<ConnectionCause> {
 
 fn cause(error: &Error) -> String {
 	match error {
-		Error::Forbidden => "forbidden".into(),
+		Error::Forbidden | Error::ForbiddenBecause(_) => "forbidden".into(),
 		// The server's named secret is missing, deleted, not for its host, or the definition
 		// requires the person's own and they have none: nothing was sent.
 		Error::Invalid(code)

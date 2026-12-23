@@ -11,11 +11,10 @@ pub async fn complete(
 	session_id: execution::SessionId,
 	job: Job,
 ) -> Result<()> {
-	let result = match tokio::time::timeout(
-		Duration::from_secs(job.limits.max_duration_secs as u64),
-		execution::simulate(outside, &execution, session_id, &job),
-	)
-	.await
+	let result = match outside
+		.deadline(Duration::from_secs(job.limits.max_duration_secs as u64))
+		.run(execution::simulate(outside, &execution, session_id, &job))
+		.await
 	{
 		Ok(Ok(outcome)) => Ok(outcome),
 		Ok(Err(error)) => Err(Failure::Execution(error)),

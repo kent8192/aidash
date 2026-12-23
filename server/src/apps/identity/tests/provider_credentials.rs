@@ -537,21 +537,19 @@ async fn lifecycle_api_uses_live_tenant_policy_and_never_persists_or_returns_key
 	.await
 	.unwrap();
 	let created = serde_json::to_value(
-		aidash_server::database::provider_io::run_owner(
-			aidash_server::database::provider_io::run_root(async |outside| {
-				management
-					.complete_authorization(
-						outside,
-						alpha_actor.clone(),
-						"alpha".into(),
-						Provider::Openrouter,
-						Target::Connect { id: Uuid::now_v7() },
-						canary,
-						&"verifier".into(),
-					)
-					.await
-			}),
-		)
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			management
+				.complete_authorization(
+					outside,
+					alpha_actor.clone(),
+					"alpha".into(),
+					Provider::Openrouter,
+					Target::Connect { id: Uuid::now_v7() },
+					canary,
+					&"verifier".into(),
+				)
+				.await
+		}))
 		.await
 		.unwrap(),
 	)
@@ -633,42 +631,38 @@ async fn lifecycle_api_uses_live_tenant_policy_and_never_persists_or_returns_key
 	assert_eq!(disclosed["id"], id);
 	assert!(!disclosed.to_string().contains(canary));
 	let second = serde_json::to_value(
-		aidash_server::database::provider_io::run_owner(
-			aidash_server::database::provider_io::run_root(async |outside| {
-				management
-					.complete_authorization(
-						outside,
-						alpha_actor.clone(),
-						"alpha".into(),
-						Provider::Openrouter,
-						Target::Connect { id: Uuid::now_v7() },
-						canary,
-						&"verifier".into(),
-					)
-					.await
-			}),
-		)
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			management
+				.complete_authorization(
+					outside,
+					alpha_actor.clone(),
+					"alpha".into(),
+					Provider::Openrouter,
+					Target::Connect { id: Uuid::now_v7() },
+					canary,
+					&"verifier".into(),
+				)
+				.await
+		}))
 		.await
 		.unwrap(),
 	)
 	.unwrap();
 	assert!(!second.to_string().contains(canary));
 	assert!(matches!(
-		aidash_server::database::provider_io::run_owner(
-			aidash_server::database::provider_io::run_root(async |outside| {
-				management
-					.complete_authorization(
-						outside,
-						alpha_actor.clone(),
-						"alpha".into(),
-						Provider::Openrouter,
-						Target::Connect { id: Uuid::now_v7() },
-						canary,
-						&"verifier".into(),
-					)
-					.await
-			}),
-		)
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			management
+				.complete_authorization(
+					outside,
+					alpha_actor.clone(),
+					"alpha".into(),
+					Provider::Openrouter,
+					Target::Connect { id: Uuid::now_v7() },
+					canary,
+					&"verifier".into(),
+				)
+				.await
+		}),)
 		.await,
 		Err(AuthorizationFailure {
 			error: aidash_server::Error::Conflict(_),
@@ -765,24 +759,22 @@ async fn lifecycle_api_uses_live_tenant_policy_and_never_persists_or_returns_key
 		.unwrap();
 	assert_eq!(response.status_code(), 409);
 	let rotated = serde_json::to_value(
-		aidash_server::database::provider_io::run_owner(
-			aidash_server::database::provider_io::run_root(async |outside| {
-				management
-					.complete_authorization(
-						outside,
-						alpha_actor.clone(),
-						"alpha".into(),
-						Provider::Openrouter,
-						Target::Reconnect {
-							id: Uuid::parse_str(id).unwrap(),
-							expected_revision: revision,
-						},
-						canary,
-						&"verifier".into(),
-					)
-					.await
-			}),
-		)
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			management
+				.complete_authorization(
+					outside,
+					alpha_actor.clone(),
+					"alpha".into(),
+					Provider::Openrouter,
+					Target::Reconnect {
+						id: Uuid::parse_str(id).unwrap(),
+						expected_revision: revision,
+					},
+					canary,
+					&"verifier".into(),
+				)
+				.await
+		}))
 		.await
 		.unwrap(),
 	)
@@ -1812,7 +1804,7 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 		provider_tools: vec![],
 		model: "test/model".into(),
 		operations: vec![aidash_application::provider_access::Operation::Chat],
-		max_output_tokens: 1024,
+		max_output_tokens: None,
 		cache_breakpoints: false,
 		call: None,
 		hosts: vec![],
@@ -2237,14 +2229,15 @@ async fn postgres_store_service_lifecycle_resolves_pins_and_never_leaks_canary(
 	use aidash_server::apps::identity::models::secret_store::{Resource, Version};
 	use reinhardt::db::orm::Model;
 	let mut tx = f.database.begin_fixture().await;
-	assert!(
-		Resource::objects()
-			.all()
-			.all_with_executor(tx.as_mut())
-			.await
-			.unwrap()
-			.is_empty()
-	);
+	// Only the name of the deleted resource stays, so nothing can reuse it.
+	let resources = Resource::objects()
+		.all()
+		.all_with_executor(tx.as_mut())
+		.await
+		.unwrap();
+	assert_eq!(resources.len(), 1);
+	assert_eq!(resources[0].resource, resource);
+	assert!(resources[0].retired_at.is_some());
 	assert!(
 		Version::objects()
 			.all()
@@ -2264,6 +2257,137 @@ async fn postgres_store_service_lifecycle_resolves_pins_and_never_leaks_canary(
 	] {
 		assert!(!persisted.contains(&value), "canary leaked");
 	}
+}
+
+/// A cleanup or a change that lost its claim reaches the Store after the next
+/// owner. It can neither delete what that owner wrote nor bring back a secret
+/// that owner deleted.
+/// A deadline over a model call must not drop the transaction that reads the
+/// credential (ADR 0234).
+#[rstest]
+#[tokio::test]
+async fn a_deadline_waits_for_the_credential_read_and_keeps_its_owner(
+	#[future] endpoint: EndpointFixture,
+) {
+	use aidash_application::{
+		OutsideTx,
+		provider_access::{Context, KeylessAccess, ProviderAccess, Source, TenantAccess},
+	};
+	use std::time::Duration;
+	let f = endpoint.await;
+	let store = postgres_store(&f, &"44".repeat(32), vec![]).await;
+	let access = TenantAccess {
+		keyless: KeylessAccess::default(),
+		repository: Arc::new(NativeRepository {
+			pool: f.runtime.store.control_pool.clone(),
+			node: f.runtime.store.deployment.to_string(),
+		}),
+		reader: Some(store),
+		issuer: None,
+	};
+	// The Tenant has no such credential, which a finished read reports.
+	let context = Context {
+		tenant: "alpha".into(),
+		run: Some(Uuid::now_v7()),
+		provider_credential_id: Some(Uuid::now_v7()),
+		..Default::default()
+	};
+	let source = Source::Tenant {
+		provider: "openrouter".into(),
+	};
+	let mut writer = f.runtime.store.pool.fixture_driver().begin().await.unwrap();
+	sqlx::query(
+		&Query::select()
+			.expr(Expr::cust(
+				"pg_advisory_xact_lock(hashtextextended('alpha', 71003236))",
+			))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *writer)
+	.await
+	.unwrap();
+	let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+	let release = {
+		let released = released.clone();
+		tokio::spawn(async move {
+			tokio::time::sleep(Duration::from_millis(600)).await;
+			released.store(true, std::sync::atomic::Ordering::SeqCst);
+			writer.rollback().await.unwrap();
+		})
+	};
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			let endpoint = Provider::Openrouter.base_url();
+			let _ended = outside
+				.deadline(Duration::from_millis(100))
+				.run(access.check(outside, &context, endpoint, &source))
+				.await;
+			assert!(
+				released.load(std::sync::atomic::Ordering::SeqCst),
+				"the deadline dropped an open transaction"
+			);
+			assert!(outside.is_usable());
+			let next = access.check(outside, &context, endpoint, &source).await;
+			assert!(
+				matches!(next, Err(aidash_application::Error::NotFound(_))),
+				"{next:?}"
+			);
+		},
+	))
+	.await;
+	release.await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn postgres_store_refuses_the_late_calls_of_an_expired_owner(
+	#[future] endpoint: EndpointFixture,
+) {
+	use aidash_application::Error;
+	use aidash_application::provider_access::KeyMaterialReader;
+	let f = endpoint.await;
+	let store = postgres_store(&f, &"33".repeat(32), vec![]).await;
+	let id = Uuid::now_v7();
+	let resource = store.plan_resource(id);
+	store.create_plan("alpha", id).await.unwrap();
+	let old = store
+		.add_version("alpha", &resource, &"first-owner-key".into())
+		.await
+		.unwrap();
+	// The expired owner destroyed what it had listed; then it was reconnected.
+	store.destroy("alpha", &old).await.unwrap();
+	let new = store
+		.add_version("alpha", &resource, &"second-owner-key".into())
+		.await
+		.unwrap();
+	let late = store.delete_emptied("alpha", &resource).await;
+	assert!(matches!(late, Err(Error::Conflict(_))), "{late:?}");
+	let kept = store.read("alpha", &resource, &new).await.unwrap();
+	assert_eq!(kept.expose_secret(), "second-owner-key");
+
+	let id = Uuid::now_v7();
+	let client = store.oauth_client_resource(id);
+	store.create_oauth_client("alpha", id).await.unwrap();
+	// An interrupted write continues with the resource it created.
+	store.create_oauth_client("alpha", id).await.unwrap();
+	store.delete("alpha", &client).await.unwrap();
+	let late = store.create_oauth_client("alpha", id).await;
+	assert!(matches!(late, Err(Error::Conflict(_))), "{late:?}");
+	let late = store
+		.add_version("alpha", &client, &"late-client-secret".into())
+		.await;
+	assert!(matches!(late, Err(Error::Conflict(_))), "{late:?}");
+	assert!(store.versions("alpha", &client).await.unwrap().is_empty());
+
+	// A deletion that comes before the create it raced with also wins.
+	let id = Uuid::now_v7();
+	store
+		.delete("alpha", &store.oauth_client_resource(id))
+		.await
+		.unwrap();
+	let late = store.create_oauth_client("alpha", id).await;
+	assert!(matches!(late, Err(Error::Conflict(_))), "{late:?}");
 }
 
 #[rstest]
@@ -3595,8 +3719,8 @@ async fn subject_mutations_return_committed_results_when_decision_audit_fails(
 	let mut tx = f.database.owner_connection.begin().await.unwrap();
 	tx.execute(&statement, vec![]).await.unwrap();
 	tx.commit().await.unwrap();
-	let created = aidash_server::database::provider_io::run_owner(
-		aidash_server::database::provider_io::run_root(async |outside| {
+	let created =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 			management
 				.complete_authorization(
 					outside,
@@ -3608,15 +3732,14 @@ async fn subject_mutations_return_committed_results_when_decision_audit_fails(
 					&"verifier".into(),
 				)
 				.await
-		}),
-	)
-	.await
-	.unwrap()
-	.provider_credential;
+		}))
+		.await
+		.unwrap()
+		.provider_credential;
 	let id = created.id;
 	assert_eq!(created.revision, 2);
-	let rotated = aidash_server::database::provider_io::run_owner(
-		aidash_server::database::provider_io::run_root(async |outside| {
+	let rotated =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 			management
 				.complete_authorization(
 					outside,
@@ -3631,11 +3754,10 @@ async fn subject_mutations_return_committed_results_when_decision_audit_fails(
 					&"verifier".into(),
 				)
 				.await
-		}),
-	)
-	.await
-	.unwrap()
-	.provider_credential;
+		}))
+		.await
+		.unwrap()
+		.provider_credential;
 	assert_eq!(rotated.revision, 3);
 	let binding = assert_json(
 		subject
@@ -3813,8 +3935,8 @@ async fn failed_subject_creates_preserve_the_operation_error_and_durable_allow_a
 		runtime.store.provider_credentials = Some(service.clone());
 		let management = Management { runtime };
 		let canary = "failed-create-key-material-canary-9a72";
-		let failure = aidash_server::database::provider_io::run_owner(
-			aidash_server::database::provider_io::run_root(async |outside| {
+		let failure = aidash_server::database::run_owner(aidash_server::database::run_root(
+			async |outside| {
 				management
 					.complete_authorization(
 						outside,
@@ -3826,8 +3948,8 @@ async fn failed_subject_creates_preserve_the_operation_error_and_durable_allow_a
 						&"verifier".into(),
 					)
 					.await
-			}),
-		)
+			},
+		))
 		.await
 		.unwrap_err();
 		// The provider already issued the key, so its settings page survives.

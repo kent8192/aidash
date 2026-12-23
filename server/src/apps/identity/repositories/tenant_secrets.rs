@@ -1,6 +1,10 @@
 //! Native Tenant locks, Tenant Secret metadata persistence and metadata-only
 //! lifecycle events. A Tenant Secret's value is never read here.
-use super::super::models::tenant_secrets::TenantSecret as Record;
+use super::super::{
+	models::tenant_secrets::TenantSecret as Record,
+	services::secret_authority::{self, Authority},
+};
+use crate::database::native::Transaction;
 use aidash_application::{
 	Error, Result,
 	tenant_secrets::{RECONCILIATION_BATCH_SIZE, Repository, Scope},
@@ -22,8 +26,17 @@ pub struct NativeRepository {
 	pub pool: crate::database::native::Pool,
 }
 struct NativeScope {
-	tx: Box<dyn TransactionExecutor>,
+	tx: Transaction,
 	tenant: String,
+	/// Who changes the secrets in this scope, if a person asked for it.
+	authority: Option<Authority>,
+	changed: bool,
+}
+/// [`NativeRepository`] for one person's change: each record commits only if
+/// that person may still make the change (ADR 0234).
+pub(crate) struct AuthorizedRepository {
+	pub native: NativeRepository,
+	pub authority: Authority,
 }
 fn contract(row: Record) -> Result<TenantSecret> {
 	Ok(serde_json::from_value(serde_json::to_value(row)?)?)
@@ -31,27 +44,51 @@ fn contract(row: Record) -> Result<TenantSecret> {
 fn failed(error: impl Into<reinhardt::core::exception::Error>) -> Error {
 	crate::Error::from(error.into()).into()
 }
-#[async_trait]
-impl Repository for NativeRepository {
-	async fn begin(&self, tenant: &str) -> Result<Box<dyn Scope>> {
+impl NativeRepository {
+	async fn open(&self, tenant: &str, authority: Option<Authority>) -> Result<Box<dyn Scope>> {
 		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
-		let mut tx = self.pool.begin(&scope).await?.into_executor().await?;
-		let (sql, values) = Query::select()
-			.expr(SimpleExpr::FunctionCall(
-				"pg_advisory_xact_lock".into_iden(),
-				vec![SimpleExpr::FunctionCall(
-					"hashtextextended".into_iden(),
-					vec![Expr::value(tenant).into(), Expr::value(71003237_i64).into()],
-				)],
-			))
-			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(values))
-			.await
-			.map_err(crate::Error::from)?;
+		let mut tx = self.pool.begin(&scope).await?;
+		if let Err(error) = crate::database::lock_order::advisory_xact(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::AdvisoryTenantSecret,
+			crate::database::lock_order::LockKey::Text(tenant.to_owned()),
+			vec![SimpleExpr::FunctionCall(
+				"hashtextextended".into_iden(),
+				vec![Expr::value(tenant).into(), Expr::value(71003237_i64).into()],
+			)],
+		)
+		.await
+		{
+			return Err(tx.abandon(error.into()).await.into());
+		}
 		Ok(Box::new(NativeScope {
 			tx,
 			tenant: tenant.into(),
+			authority,
+			changed: false,
 		}))
+	}
+}
+#[async_trait]
+impl Repository for AuthorizedRepository {
+	async fn begin(&self, tenant: &str) -> Result<Box<dyn Scope>> {
+		self.native.open(tenant, Some(self.authority.clone())).await
+	}
+	async fn reconciliation_candidates(
+		&self,
+		after: Option<Uuid>,
+		limit: usize,
+	) -> Result<Vec<TenantSecret>> {
+		self.native.reconciliation_candidates(after, limit).await
+	}
+	async fn all(&self, tenant: &str) -> Result<Vec<TenantSecret>> {
+		self.native.all(tenant).await
+	}
+}
+#[async_trait]
+impl Repository for NativeRepository {
+	async fn begin(&self, tenant: &str) -> Result<Box<dyn Scope>> {
+		self.open(tenant, None).await
 	}
 	async fn reconciliation_candidates(
 		&self,
@@ -160,6 +197,7 @@ impl Scope for NativeScope {
 			return Err(Error::Forbidden);
 		}
 		let row: Record = serde_json::from_value(serde_json::to_value(value)?)?;
+		self.changed = true;
 		// A concurrent writer of the same name loses to the unique index.
 		Record::objects()
 			.insert_with_executor(self.tx.as_mut(), &row)
@@ -171,6 +209,7 @@ impl Scope for NativeScope {
 		if value.tenant != self.tenant {
 			return Err(Error::Forbidden);
 		}
+		self.changed = true;
 		let row: Record = serde_json::from_value(serde_json::to_value(value)?)?;
 		Record::objects()
 			.save_with_executor(self.tx.as_mut(), &row)
@@ -225,8 +264,33 @@ impl Scope for NativeScope {
 		Ok(())
 	}
 	async fn commit(self: Box<Self>) -> Result<()> {
-		Ok(self.tx.commit().await.map_err(crate::Error::from)?)
+		let Self {
+			tx,
+			authority,
+			changed,
+			..
+		} = *self;
+		Ok(secret_authority::commit(tx, authority.filter(|_| changed).as_ref()).await?)
 	}
+}
+
+/// The active shared Tenant Secrets of `tenant`, read inside the caller's
+/// transaction. A pending or deleted name is not usable, so it is left out.
+pub(crate) async fn active_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+) -> Result<Vec<aidash_application::tenant_secrets::Metadata>> {
+	Record::objects()
+		.filter(Record::field_tenant().eq(tenant))
+		.filter(Record::field_owner().is_null())
+		.filter(Record::field_state().eq("active"))
+		.order_by(&["name"])
+		.all_with_executor(tx)
+		.await
+		.map_err(failed)?
+		.into_iter()
+		.map(|row| contract(row).map(Into::into))
+		.collect()
 }
 
 /// The hosts of the active Tenant Secret `name` of `tenant`, read inside the

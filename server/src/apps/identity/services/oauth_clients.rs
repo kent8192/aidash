@@ -1,7 +1,10 @@
 //! HTTP authorization and composition for registered clients and scope ceilings.
-use super::super::{
-	repositories::oauth_clients::NativeRepository,
-	serializers::oauth_clients::{CeilingWrite, Write},
+use super::{
+	super::{
+		repositories::oauth_clients::{NativeRepository, ScopeWork, run_scope},
+		serializers::oauth_clients::{CeilingWrite, Write},
+	},
+	secret_authority::{Check, still_allowed},
 };
 use crate::{
 	Error, Result,
@@ -9,13 +12,15 @@ use crate::{
 	federation::Federation,
 };
 use aidash_application::{
-	oauth_clients::{Metadata, Put, ScopeCeiling, Service},
+	oauth_clients::{Metadata, Put, Repository, ScopeCeiling, Service},
+	provider_credentials::{RECONCILIATION_BATCH_SIZE, Reconciliation},
 	tenant_secrets::Ownership,
 };
 use aidash_domain::identity::tenant_administration::{
 	COLLECTION, CONNECTION_SCOPES_UPDATE, SECRET_MANAGE, SECRET_USE,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use futures_util::future::BoxFuture;
 use reinhardt::injectable;
 use serde_json::json;
 use std::sync::Arc;
@@ -40,15 +45,68 @@ pub(crate) fn service(store: &crate::store::Store) -> Service {
 			.map(|credentials| credentials.store.clone()),
 	}
 }
+/// Runs every scope of the service under the caller's current authority. The
+/// Secret Store calls between them hold no transaction, so an Authority Change
+/// can commit there; then the next scope refuses.
+struct AuthorizedRepository {
+	store: crate::store::Store,
+	identity: crate::authorization::identity::SubjectIdentity,
+	check: Check,
+}
+impl Repository for AuthorizedRepository {
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut aidash_application::OutsideTx,
+		tenant: &'o str,
+		work: ScopeWork<'o>,
+	) -> BoxFuture<'o, aidash_application::Result<()>> {
+		Box::pin(async move {
+			if self.identity.tenant != tenant {
+				return Err(aidash_application::Error::Forbidden);
+			}
+			Access::scoped_boxed_exclusive(
+				outside,
+				&self.store,
+				&self.identity,
+				false,
+				move |access, _within| {
+					Box::pin(async move {
+						(self.check)(access).await?;
+						run_scope(access.tx.as_mut(), tenant, work)
+							.await
+							.map_err(Error::from)
+					})
+				},
+			)
+			.await
+			.map_err(Into::into)
+		})
+	}
+}
+/// [`service`], bound to what `identity` may do.
+pub(crate) fn authorized_service(
+	store: &crate::store::Store,
+	identity: &crate::authorization::identity::SubjectIdentity,
+	check: Check,
+) -> Service {
+	Service {
+		repository: Arc::new(AuthorizedRepository {
+			store: store.clone(),
+			identity: identity.clone(),
+			check,
+		}),
+		..service(store)
+	}
+}
+fn named(kind: &'static str, key: &str, action: &'static str) -> Check {
+	still_allowed(kind, key, json!({"name":key}), action)
+}
 fn subject<'a>(
 	actor: &'a Actor,
 	tenant: &str,
 ) -> Result<&'a crate::authorization::identity::SubjectIdentity> {
 	aidash_domain::policy::identifier(tenant)?;
-	match actor {
-		Actor::Subject(identity) if identity.tenant == tenant => Ok(identity),
-		_ => Err(Error::Forbidden),
-	}
+	actor.in_tenant(tenant)
 }
 /// Path resources are canonical resource URIs encoded using unpadded base64url.
 pub fn decode_resource(encoded: &str) -> Result<String> {
@@ -156,10 +214,11 @@ impl Management {
 		} else {
 			SECRET_MANAGE
 		};
-		let service = service(&self.runtime.store);
 		let identity = subject(&actor, &tenant)?;
 		let stored_issuer = if let Some(id) = id {
-			let row = service.get(outside, &tenant, &identity.subject, id).await?;
+			let row = service(&self.runtime.store)
+				.get(outside, &tenant, &identity.subject, id)
+				.await?;
 			if row.owner.as_deref() != input.owner.subject(&identity.subject) {
 				return Err(Error::NotFound("OAuth Client".into()));
 			}
@@ -219,7 +278,8 @@ impl Management {
 			}
 		})
 		.await?;
-		service
+		let check = named("secret", &stored_issuer, action);
+		authorized_service(&self.runtime.store, identity, check)
 			.put(
 				outside,
 				&tenant,
@@ -254,7 +314,8 @@ impl Management {
 		};
 		self.authorize(outside, &actor, &tenant, "secret", &row.issuer, &[action])
 			.await?;
-		service
+		let check = named("secret", &row.issuer, action);
+		authorized_service(&self.runtime.store, identity, check)
 			.delete(outside, &tenant, row.owner.as_deref(), id)
 			.await
 			.map_err(Into::into)
@@ -299,7 +360,8 @@ impl Management {
 			&[CONNECTION_SCOPES_UPDATE],
 		)
 		.await?;
-		service(&self.runtime.store)
+		let check = named("connection_scopes", &resource, CONNECTION_SCOPES_UPDATE);
+		authorized_service(&self.runtime.store, subject(&actor, &tenant)?, check)
 			.put_ceiling(
 				outside,
 				&tenant,
@@ -327,11 +389,44 @@ impl Management {
 			&[CONNECTION_SCOPES_UPDATE],
 		)
 		.await?;
-		service(&self.runtime.store)
+		let check = named("connection_scopes", &resource, CONNECTION_SCOPES_UPDATE);
+		authorized_service(&self.runtime.store, subject(&actor, &tenant)?, check)
 			.delete_ceiling(outside, &tenant, &resource)
 			.await
 			.map_err(Into::into)
 	}
+}
+/// Finishes interrupted secret changes and deletions of one page of clients.
+/// A client whose Store does not answer is tried again on the next sweep.
+pub async fn sweep(
+	outside: &mut aidash_application::OutsideTx,
+	store: &crate::store::Store,
+	after: Option<Uuid>,
+) -> Result<Reconciliation> {
+	let repository = NativeRepository {
+		pool: store.control_pool.clone(),
+	};
+	let service = service(store);
+	let rows = repository
+		.sweep_page(outside, after, RECONCILIATION_BATCH_SIZE)
+		.await?;
+	let mut page = Reconciliation {
+		cleaned: 0,
+		failed: 0,
+		next: (rows.len() == RECONCILIATION_BATCH_SIZE)
+			.then(|| rows.last().map(|(row, _)| row.id))
+			.flatten(),
+	};
+	for (row, retiring) in rows {
+		match service.settle(outside, &row, retiring).await {
+			Ok(cleaned) => page.cleaned += usize::from(cleaned),
+			Err(error) => {
+				page.failed += 1;
+				outside.continue_after(Error::from(error))?;
+			}
+		}
+	}
+	Ok(page)
 }
 /// Called only after the person's last mapping has been removed.
 pub(crate) async fn retire_subject(f: &Federation, tenant: &str, subject: &str) -> Result<()> {

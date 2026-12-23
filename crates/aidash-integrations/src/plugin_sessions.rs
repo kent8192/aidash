@@ -699,14 +699,14 @@ impl Fault {
 		match self {
 			Self::Early(error) => error,
 			Self::Init(error) => match initialization_error(&error) {
-				Error::Forbidden => Error::Forbidden,
+				error @ (Error::Forbidden | Error::ForbiddenBecause(_)) => error,
 				error if crate::tools::auth::is_connection(&error) => error,
 				error if crate::tools::auth::error_value(&error).is_some() => error,
 				_ if unreachable(&error) => ListFailure::Unreachable.into(),
 				_ => ListFailure::InitializeFailed.into(),
 			},
 			Self::Service(error) => match call_error(&error) {
-				Error::Forbidden => Error::Forbidden,
+				error @ (Error::Forbidden | Error::ForbiddenBecause(_)) => error,
 				error if crate::tools::auth::is_connection(&error) => error,
 				error if crate::tools::auth::error_value(&error).is_some() => error,
 				_ => service_failure(&error).into(),
@@ -810,9 +810,9 @@ impl PluginSessions for McpPluginSessions {
 		key: &str,
 		auth: Option<&CallSecret>,
 	) -> Result<Value> {
-		match timeout(
-			TOOL_TIMEOUT,
-			self.round(
+		match outside
+			.deadline(TOOL_TIMEOUT)
+			.run(self.round(
 				outside,
 				run,
 				server,
@@ -825,10 +825,9 @@ impl PluginSessions for McpPluginSessions {
 				None,
 				None,
 				auth,
-			),
-		)
-		.await
-		.map_err(|_| Fault::Timeout.for_call())??
+			))
+			.await
+			.map_err(|_| Fault::Timeout.for_call())??
 		{
 			ToolRound::Complete(value) => Ok(value),
 			ToolRound::InputRequired(_) => Err(Error::Invalid(

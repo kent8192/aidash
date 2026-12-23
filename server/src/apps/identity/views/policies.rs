@@ -391,10 +391,16 @@ pub async fn replace(
 )]
 pub async fn evaluate(
 	#[inject] service: Depends<PolicyAdministration>,
+	#[inject] origin: Option<BrowserOrigin>,
 	Path(tenant): Path<String>,
 	Json(input): Json<Evaluation>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.evaluate(tenant, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.evaluate(outside, origin, tenant, input).await,
+		))
+		.await,
+	)
 }
 
 #[post(

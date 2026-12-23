@@ -4,6 +4,7 @@ use crate::{
 	endpoint::{EndpointFixture, endpoint, replace_policy, subject_credential, tenant_token},
 };
 use aidash_server::authorization::{Authorization, identity::Actor, thread::Threads};
+use reinhardt::query::ExprTrait as _;
 use serde_json::{Value, json};
 
 // A conducted request can be opened on a Node with no Agent definitions.
@@ -459,19 +460,27 @@ async fn a_named_space_lists_readable_cards_and_a_deleted_space_refuses_reopenin
 	.await;
 	assert_eq!(status, 200, "{body}");
 	// Both Cards were opened on the Node's space; move them to the named one.
-	let pool = store.pool.fixture_driver();
-	let mut tx = pool.begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
-	for thread in [private.id, shared.id] {
-		sqlx::query("UPDATE threads SET scratch_space_id = $1 WHERE id = $2")
-			.bind(space)
-			.bind(thread)
-			.execute(&mut *tx)
-			.await
-			.unwrap();
+	let ids = aidash_server::database::lock_order::SortedIds::new([private.id, shared.id]);
+	for thread in ids.iter().copied() {
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::Threads,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(thread)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value(reinhardt::query::Alias::new("scratch_space_id"), space)
+					.and_where(reinhardt::query::Expr::col("id").eq(thread));
+			},
+		)
+		.await
+		.unwrap();
 	}
 	tx.commit().await.unwrap();
 
@@ -631,17 +640,30 @@ async fn archive_keeps_references_until_the_current_tenant_retention_expires(
 		.abandon_task(&scope, root.id, root.revision, "Done")
 		.await
 		.unwrap();
-	let pool = store.pool.fixture_driver();
-	let mut tx = pool.begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
-	sqlx::query("UPDATE threads SET closed_at = now() - interval '32 days' WHERE id = $1")
-		.bind(thread.id)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::Threads,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			thread.id,
+		)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value_expr(
+					reinhardt::query::Alias::new("closed_at"),
+					reinhardt::query::Expr::cust("now() - interval '32 days'"),
+				)
+				.and_where(reinhardt::query::Expr::col("id").eq(thread.id));
+		},
+	)
+	.await
+	.unwrap();
 	tx.commit().await.unwrap();
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 		aidash_server::apps::workspaces::services::thread_retention::sweep(outside, store).await
@@ -1082,18 +1104,43 @@ async fn a_closed_card_in_a_named_space_is_listed_as_ended_with_its_duty(
 	.execute(&mut *tx)
 	.await
 	.unwrap();
-	sqlx::query("UPDATE threads SET scratch_space_id = $1 WHERE id = $2")
-		.bind(space)
-		.bind(thread.id)
-		.execute(&mut *tx)
+	let mut tx = app
+		.runtime
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
-	sqlx::query("UPDATE tasks SET duty_id = $1 WHERE id = $2")
-		.bind(duty)
-		.bind(root.id)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::Threads,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			thread.id,
+		)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(reinhardt::query::Alias::new("scratch_space_id"), space)
+				.and_where(reinhardt::query::Expr::col("id").eq(thread.id));
+		},
+	)
+	.await
+	.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(root.id)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(reinhardt::query::Alias::new("duty_id"), duty)
+				.and_where(reinhardt::query::Expr::col("id").eq(root.id));
+		},
+	)
+	.await
+	.unwrap();
 	tx.commit().await.unwrap();
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
 	app.runtime
@@ -1154,26 +1201,53 @@ async fn a_named_space_pages_fifty_cards_and_leaves_archived_ones_out(
 	.await;
 	assert_eq!(status, 200, "{space}");
 	let space: uuid::Uuid = serde_json::from_value(space["id"].clone()).unwrap();
-	let pool = app.runtime.store.pool.fixture_driver();
-	let mut tx = pool.begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = app
+		.runtime
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
-	for (thread, _) in &ids {
-		sqlx::query("UPDATE threads SET scratch_space_id = $1 WHERE id = $2")
-			.bind(space)
-			.bind(*thread)
-			.execute(&mut *tx)
-			.await
-			.unwrap();
-	}
 	let archived = ids[0].0;
-	sqlx::query("UPDATE threads SET archived_at = NOW() WHERE id = $1")
-		.bind(archived)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
+	let sorted = aidash_server::database::lock_order::SortedIds::new(ids.iter().map(|(id, _)| *id));
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::Threads,
+		sorted
+			.iter()
+			.copied()
+			.map(aidash_server::database::lock_order::LockKey::Uuid)
+			.collect(),
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(reinhardt::query::Alias::new("scratch_space_id"), space)
+				.and_where(
+					reinhardt::query::Expr::col("id")
+						.is_in(sorted.iter().copied().map(reinhardt::query::Expr::value)),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::Threads,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(archived)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value_expr(
+					reinhardt::query::Alias::new("archived_at"),
+					reinhardt::query::Expr::cust("NOW()"),
+				)
+				.and_where(reinhardt::query::Expr::col("id").eq(archived));
+		},
+	)
+	.await
+	.unwrap();
 	tx.commit().await.unwrap();
 	let path = format!("/api/scratch-spaces/{space}/threads");
 	let (status, first) = request(&app, &token, "GET", &path, Value::Null).await;
@@ -1284,34 +1358,84 @@ async fn reading_a_space_uses_thread_read_and_skips_unreadable_running_tasks(
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let pool = store.pool.fixture_driver();
-	let mut tx = pool.begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
-	for thread in [hidden.id, visible.id, direct] {
-		sqlx::query("UPDATE threads SET scratch_space_id = $1 WHERE id = $2")
-			.bind(space)
-			.bind(thread)
-			.execute(&mut *tx)
-			.await
-			.unwrap();
-	}
-	sqlx::query("UPDATE threads SET node_readable = true WHERE id = $1")
-		.bind(visible.id)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
+	let sorted =
+		aidash_server::database::lock_order::SortedIds::new([hidden.id, visible.id, direct]);
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::Threads,
+		sorted
+			.iter()
+			.copied()
+			.map(aidash_server::database::lock_order::LockKey::Uuid)
+			.collect(),
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(reinhardt::query::Alias::new("scratch_space_id"), space)
+				.and_where(
+					reinhardt::query::Expr::col("id")
+						.is_in(sorted.iter().copied().map(reinhardt::query::Expr::value)),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::Threads,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			visible.id,
+		)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(reinhardt::query::Alias::new("node_readable"), true)
+				.and_where(reinhardt::query::Expr::col("id").eq(visible.id));
+		},
+	)
+	.await
+	.unwrap();
 	for (thread, task) in [(hidden.id, hidden_root.id), (visible.id, visible_root.id)] {
-		sqlx::query(
-			"INSERT INTO task_executions (id, tenant, task_id, thread_id, home_node, node, agent_id, agent_version) VALUES ($1, 'acme', $2, $3, $4, $4, 'fixture', '1.0.0')",
+		let run_id = uuid::Uuid::new_v4();
+		aidash_server::database::lock_order::execute_fresh_row(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			aidash_server::database::lock_order::LockKey::Uuid(run_id),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"task_id",
+							"thread_id",
+							"home_node",
+							"node",
+							"agent_id",
+							"agent_version",
+						]
+						.map(reinhardt::query::Alias::new),
+					)
+					.values_panic([
+						reinhardt::query::Expr::value(run_id),
+						reinhardt::query::Expr::value("acme"),
+						reinhardt::query::Expr::value(task),
+						reinhardt::query::Expr::value(thread),
+						reinhardt::query::Expr::value(hidden.node.as_str()),
+						reinhardt::query::Expr::value(hidden.node.as_str()),
+						reinhardt::query::Expr::value("fixture"),
+						reinhardt::query::Expr::value("1.0.0"),
+					]);
+			},
 		)
-		.bind(uuid::Uuid::new_v4())
-		.bind(task)
-		.bind(thread)
-		.bind(hidden.node.as_str())
-		.execute(&mut *tx)
 		.await
 		.unwrap();
 	}
@@ -1335,30 +1459,42 @@ async fn reading_a_space_uses_thread_read_and_skips_unreadable_running_tasks(
 /// Mark a conducted Root Task failed through the same database path a worker
 /// uses, so `record_root_failed_at` records when the Root entered failed.
 async fn fail_root(app: &EndpointFixture, thread: uuid::Uuid) {
-	let pool = app.runtime.store.pool.fixture_driver();
-	let mut tx = pool.begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = app
+		.runtime
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
-	sqlx::query("UPDATE tasks SET status = 'FAILED' WHERE thread_id = $1 AND parent_id IS NULL")
-		.bind(thread)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::All],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(reinhardt::query::Alias::new("status"), "FAILED")
+				.and_where(reinhardt::query::Expr::col("thread_id").eq(thread))
+				.and_where(reinhardt::query::Expr::col("parent_id").is_null());
+		},
+	)
+	.await
+	.unwrap();
 	tx.commit().await.unwrap();
 }
 
 /// Date every write in the Card of `thread` and its recorded Root failure
 /// `days` ago, as if nobody had written since.
 async fn idle_for(app: &EndpointFixture, thread: uuid::Uuid, days: i32) {
-	let pool = app.runtime.store.pool.fixture_driver();
-	let mut tx = pool.begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = app
+		.runtime
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
-	sqlx::query(
+	aidash_server::database::native::query(
 		"UPDATE events SET created_at = now() - make_interval(days => $2)
          WHERE thread_id IN (SELECT id FROM threads WHERE id = $1 OR card_thread_id = $1)",
 	)
@@ -1367,16 +1503,31 @@ async fn idle_for(app: &EndpointFixture, thread: uuid::Uuid, days: i32) {
 	.execute(&mut *tx)
 	.await
 	.unwrap();
-	sqlx::query(
-		"UPDATE threads
-         SET created_at = now() - make_interval(days => $2),
-             root_failed_at = CASE WHEN root_failed_at IS NULL THEN NULL
-                                   ELSE now() - make_interval(days => $2) END
-         WHERE id = $1",
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::Threads,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(thread)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value_expr(
+					reinhardt::query::Alias::new("created_at"),
+					reinhardt::query::SimpleExpr::CustomWithExpr(
+						"now() - make_interval(days => ?)".into(),
+						vec![reinhardt::query::Expr::value(days).into()],
+					),
+				)
+				.value_expr(
+					reinhardt::query::Alias::new("root_failed_at"),
+					reinhardt::query::SimpleExpr::CustomWithExpr(
+						"CASE WHEN root_failed_at IS NULL THEN NULL ELSE now() - make_interval(days => ?) END".into(),
+						vec![reinhardt::query::Expr::value(days).into()],
+					),
+				)
+				.and_where(reinhardt::query::Expr::col("id").eq(thread));
+		},
 	)
-	.bind(thread)
-	.bind(days)
-	.execute(&mut *tx)
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
@@ -1962,18 +2113,33 @@ async fn an_idle_failed_thread_abandons_its_unstarted_descendants_and_closes(
 /// itself. Retention must still archive and delete it on the same rule as a
 /// conducted Thread (decision 6 of #1271).
 async fn set_closed_days_ago(app: &EndpointFixture, thread: uuid::Uuid, days: i32) {
-	let pool = app.runtime.store.pool.fixture_driver();
-	let mut tx = pool.begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = app
+		.runtime
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
-	sqlx::query("UPDATE threads SET closed_at = now() - make_interval(days => $2) WHERE id = $1")
-		.bind(thread)
-		.bind(days)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::Threads,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(thread)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value_expr(
+					reinhardt::query::Alias::new("closed_at"),
+					reinhardt::query::SimpleExpr::CustomWithExpr(
+						"now() - make_interval(days => ?)".into(),
+						vec![reinhardt::query::Expr::value(days).into()],
+					),
+				)
+				.and_where(reinhardt::query::Expr::col("id").eq(thread));
+		},
+	)
+	.await
+	.unwrap();
 	tx.commit().await.unwrap();
 }
 

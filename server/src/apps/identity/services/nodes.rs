@@ -322,7 +322,7 @@ impl Nodes {
 				f.store
 					.pool
 					.atomic(&TenancyScope::tenant(&tenant)?, async |tx| {
-						let origin = origin.as_ref().ok_or(Error::Forbidden)?;
+						let origin = crate::dashboard_auth::required_origin(origin.as_ref())?;
 						origin.require_deployment_administrator(tx, true).await?;
 						let actor = AdministrationActor::DeploymentAdministrator {
 							identity: origin.identity_id,
@@ -835,7 +835,7 @@ async fn agent_create(
 		})
 		.await;
 	match result {
-		Err(Error::Forbidden) => {
+		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {
 			record_denial(f, &tenant, denial.into_inner().expect("denial lock")).await?;
 			Err(Error::Invalid(
 				"the person who started this conversation may not create Nodes in this Tenant (node.create)"

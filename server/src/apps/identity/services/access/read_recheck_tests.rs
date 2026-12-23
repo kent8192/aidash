@@ -168,25 +168,47 @@ impl Fixture {
 	}
 
 	/// Holds this Tenant's audit lock until the transaction ends.
-	async fn hold_audit_lock(&self, tenant: &str) -> sqlx::Transaction<'static, sqlx::Postgres> {
-		let mut tx = self.driver().begin().await.unwrap();
-		sqlx::query("SELECT pg_advisory_xact_lock(71003202, hashtext($1))")
-			.bind(tenant)
-			.execute(&mut *tx)
+	async fn hold_audit_lock(&self, tenant: &str) -> crate::database::native::Transaction {
+		let mut tx = self
+			.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
 			.await
 			.unwrap();
+		crate::database::lock_order::advisory_xact(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::AdvisoryAuthorizationDecision,
+			crate::database::lock_order::LockKey::Text(tenant.to_owned()),
+			vec![
+				Expr::value(71003202_i32).cast_as("int4").into(),
+				reinhardt::query::SimpleExpr::FunctionCall(
+					reinhardt::query::IntoIden::into_iden("hashtext"),
+					vec![Expr::value(tenant).into()],
+				),
+			],
+		)
+		.await
+		.unwrap();
 		tx
 	}
 }
 
 /// A Run that read `reads` Messages and one of each other kind of record.
 async fn fixture(database: DatabaseFixture, reads: usize) -> Fixture {
+	// Memory with sources is readable only next to the withdrawal ledger.
+	let ledger = crate::apps::knowledge::repositories::recovery::FileRecovery::new(
+		database.recovery_directory.path().join("read-recheck"),
+		DEPLOYMENT.into(),
+	)
+	.unwrap();
+	ledger.initialize(&[]).await.unwrap();
 	let store = Store::from_pool(
 		database.connection.clone().into_postgres().unwrap(),
 		aidash_domain::nodes::DeploymentId::parse(DEPLOYMENT).unwrap(),
 	)
 	.await
-	.unwrap();
+	.unwrap()
+	.with_memory_recovery(Some(std::sync::Arc::new(ledger)));
 	let driver = store.pool.fixture_driver().clone();
 	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
 	sqlx::query("INSERT INTO tenants (name,personal,created_at,created_by_kind) VALUES ('acme',false,clock_timestamp(),'deployment_administrator')").execute(&driver).await.unwrap();
@@ -214,7 +236,45 @@ async fn fixture(database: DatabaseFixture, reads: usize) -> Fixture {
 		&driver, "acme", &node, "reader",
 	)
 	.await;
-	sqlx::query("INSERT INTO threads (id,tenant,node,title,revision,scratch_space_id,created_by) VALUES ($1,'acme',$2,'Fixture',1,$3,'reader')").bind(thread).bind(&node).bind(scratch).execute(&driver).await.unwrap();
+	let mut seed_tx = store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	crate::database::lock_order::execute_insert_for_mode(
+		seed_tx.as_mut(),
+		crate::database::lock_order::LockResource::Threads,
+		vec![crate::database::lock_order::LockKey::Uuid(thread)],
+		crate::database::lock_order::LockMode::Update,
+		true,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"node",
+						"title",
+						"revision",
+						"scratch_space_id",
+						"created_by",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					Expr::value(thread),
+					Expr::value("acme"),
+					Expr::value(node.as_str()),
+					Expr::value("Fixture"),
+					Expr::value(1_i64),
+					Expr::value(scratch),
+					Expr::value("reader"),
+				]);
+		},
+	)
+	.await
+	.unwrap();
+	seed_tx.commit().await.unwrap();
 	sqlx::query(
 		"INSERT INTO authorization_threads (thread_id,tenant,owner_subject) VALUES ($1,'acme','reader')",
 	)
@@ -226,8 +286,50 @@ async fn fixture(database: DatabaseFixture, reads: usize) -> Fixture {
 	sqlx::query("INSERT INTO authorization_credentials (id,tenant,subject,token_hash,created_at,expires_at,issued_by) VALUES ($1,'acme','reader',$2,clock_timestamp(),clock_timestamp()+interval '1 day','fixture')").bind(credential).bind(vec![1u8;32]).execute(&driver).await.unwrap();
 	let task = Uuid::new_v4();
 	let read_task = Uuid::new_v4();
-	for id in [task, read_task] {
-		sqlx::query("INSERT INTO tasks (id,tenant,thread_id,title,description,status,revision,created_by) VALUES ($1,'acme',$2,'Fixture','Fixture','COMPLETED',1,'reader')").bind(id).bind(thread).execute(&driver).await.unwrap();
+	let mut seed_tx = store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	for id in crate::database::lock_order::SortedIds::new([task, read_task])
+		.iter()
+		.copied()
+	{
+		crate::database::lock_order::execute_insert_for_mode(
+			seed_tx.as_mut(),
+			crate::database::lock_order::LockResource::Tasks,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::Update,
+			true,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"thread_id",
+							"title",
+							"description",
+							"status",
+							"revision",
+							"created_by",
+						]
+						.map(Alias::new),
+					)
+					.values_panic([
+						Expr::value(id),
+						Expr::value("acme"),
+						Expr::value(thread),
+						Expr::value("Fixture"),
+						Expr::value("Fixture"),
+						Expr::value("COMPLETED"),
+						Expr::value(1_i64),
+						Expr::value("reader"),
+					]);
+			},
+		)
+		.await
+		.unwrap();
 	}
 	let run = Uuid::new_v4();
 	let pending = aidash_domain::run_state::encode(
@@ -235,7 +337,48 @@ async fn fixture(database: DatabaseFixture, reads: usize) -> Fixture {
 		&aidash_domain::run_state::RecoveryState::default(),
 	)
 	.unwrap();
-	sqlx::query("INSERT INTO task_executions (id,tenant,task_id,thread_id,node,home_node,agent_id,agent_version,phase,pending,revision) VALUES ($1,'acme',$2,$3,$4,$5,'fixture','1.0.0','COMPLETED',$6,1)").bind(run).bind(task).bind(thread).bind(&node).bind(DEPLOYMENT).bind(pending).execute(&driver).await.unwrap();
+	crate::database::lock_order::execute_insert_for_mode(
+		seed_tx.as_mut(),
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(run)],
+		crate::database::lock_order::LockMode::Update,
+		true,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"task_id",
+						"thread_id",
+						"node",
+						"home_node",
+						"agent_id",
+						"agent_version",
+						"phase",
+						"pending",
+						"revision",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					Expr::value(run),
+					Expr::value("acme"),
+					Expr::value(task),
+					Expr::value(thread),
+					Expr::value(node.as_str()),
+					Expr::value(DEPLOYMENT),
+					Expr::value("fixture"),
+					Expr::value("1.0.0"),
+					Expr::value("COMPLETED"),
+					Expr::value(pending),
+					Expr::value(1_i64),
+				]);
+		},
+	)
+	.await
+	.unwrap();
+	seed_tx.commit().await.unwrap();
 	let source = Uuid::new_v4();
 	sqlx::query("INSERT INTO messages (id,tenant,thread_id,sender,content) VALUES ($1,'acme',$2,'reader','Fixture')").bind(source).bind(thread).execute(&driver).await.unwrap();
 	let mut sources = vec![
@@ -889,13 +1032,28 @@ async fn remote_preview(fixture: &Fixture) -> RemoteRun {
 		.unwrap();
 	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
 	let thread = Uuid::new_v4();
-	sqlx::query("UPDATE task_executions SET home_node = $1, thread_id = $2 WHERE id = $3")
-		.bind(home_node())
-		.bind(thread)
-		.bind(fixture.run)
-		.execute(driver)
+	let mut tx = fixture
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
+	crate::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(fixture.run)],
+		crate::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(Alias::new("home_node"), home_node())
+				.value(Alias::new("thread_id"), thread)
+				.and_where(Expr::col("id").eq(Expr::value(fixture.run)));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	// Both Federation tool lists name the Live preview tools, so only reads decide here (ADR 0139).
 	sqlx::query("INSERT INTO node_registrations (tenant,node,source_node,atomic_transactions,enabled,revision,actor,tool_allowance) VALUES ('acme',$1,$2,false,true,1,'fixture','[\"live_preview_*\"]'::jsonb)")
 		.bind(&node).bind(home_node())
@@ -1321,6 +1479,15 @@ async fn task_pod_space(fixture: &Fixture) -> Uuid {
 		docker_enabled: false,
 		tenant_id: Some("acme".to_string()),
 	};
+	tx.commit().await.unwrap();
+	crate::apps::execution::repositories::task_pods::ensure_base(&fixture.store, "acme", space)
+		.await;
+	let mut tx = fixture
+		.store
+		.control_pool
+		.begin(&TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
 	crate::apps::execution::repositories::task_pods::place(
 		&fixture.store,
 		&mut tx,
@@ -1463,21 +1630,88 @@ async fn a_worker_keeps_its_command_after_the_conductor_discovers_a_sibling(
 		"schema":{},"config":{}
 	}))
 	.unwrap();
-	sqlx::query("INSERT INTO tasks (id,tenant,thread_id,title,description,status,revision,created_by) VALUES ($1,'acme',$2,'Conductor','Handoff','COMPLETED',1,'reader')")
-		.bind(conductor_task)
-		.bind(fixture.thread)
-		.execute(fixture.driver())
+	let mut seed = fixture
+		.store
+		.pool
+		.begin(&TenancyScope::tenant("acme").unwrap())
 		.await
 		.unwrap();
-	sqlx::query("INSERT INTO task_executions (id,tenant,task_id,thread_id,node,home_node,agent_id,agent_version,phase,pending,revision) SELECT $1,tenant,$2,thread_id,node,home_node,$3,$4,phase,pending,revision FROM task_executions WHERE id=$5")
-		.bind(conductor)
-		.bind(conductor_task)
-		.bind(aidash_domain::tool::conductor::ID)
-		.bind(aidash_domain::tool::conductor::VERSION)
-		.bind(fixture.run)
-		.execute(fixture.driver())
-		.await
-		.unwrap();
+	crate::database::lock_order::execute_fresh_row(
+		&mut *seed,
+		crate::database::lock_order::LockResource::Tasks,
+		crate::database::lock_order::LockKey::Uuid(conductor_task),
+		None,
+		|insert| {
+			insert
+				.columns([
+					"id",
+					"tenant",
+					"thread_id",
+					"title",
+					"description",
+					"status",
+					"revision",
+					"created_by",
+				])
+				.values_panic([
+					reinhardt::query::Expr::value(conductor_task),
+					reinhardt::query::Expr::value("acme"),
+					reinhardt::query::Expr::value(fixture.thread),
+					reinhardt::query::Expr::value("Conductor"),
+					reinhardt::query::Expr::value("Handoff"),
+					reinhardt::query::Expr::value("COMPLETED"),
+					reinhardt::query::Expr::value(1_i64),
+					reinhardt::query::Expr::value("reader"),
+				]);
+		},
+	)
+	.await
+	.unwrap();
+	let source = reinhardt::query::Query::select()
+		.expr(reinhardt::query::Expr::value(conductor))
+		.column("tenant")
+		.expr(reinhardt::query::Expr::value(conductor_task))
+		.column("thread_id")
+		.column("node")
+		.column("home_node")
+		.expr(reinhardt::query::Expr::value(
+			aidash_domain::tool::conductor::ID,
+		))
+		.expr(reinhardt::query::Expr::value(
+			aidash_domain::tool::conductor::VERSION,
+		))
+		.column("phase")
+		.column("pending")
+		.column("revision")
+		.from("task_executions")
+		.and_where(reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(fixture.run)))
+		.to_owned();
+	crate::database::lock_order::execute_fresh_row(
+		&mut *seed,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		crate::database::lock_order::LockKey::Uuid(conductor),
+		None,
+		|insert| {
+			insert
+				.columns([
+					"id",
+					"tenant",
+					"task_id",
+					"thread_id",
+					"node",
+					"home_node",
+					"agent_id",
+					"agent_version",
+					"phase",
+					"pending",
+					"revision",
+				])
+				.from_subquery(source);
+		},
+	)
+	.await
+	.unwrap();
+	seed.commit().await.unwrap();
 	sqlx::query("INSERT INTO messages (id,tenant,thread_id,sender,content) VALUES ($1,'acme',$2,'conductor','Handoff')")
 		.bind(message)
 		.bind(fixture.thread)
@@ -1610,6 +1844,15 @@ async fn stdio_sessions_stay_in_read_recheck_until_the_runner_acknowledges_the_s
 		docker_enabled: false,
 		tenant_id: Some("acme".to_string()),
 	};
+	tx.commit().await.unwrap();
+	crate::apps::execution::repositories::task_pods::ensure_base(&fixture.store, "acme", space_id)
+		.await;
+	let mut tx = fixture
+		.store
+		.control_pool
+		.begin(&TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
 	let binding = crate::apps::execution::repositories::task_pods::place(
 		&fixture.store,
 		&mut tx,
@@ -1623,12 +1866,31 @@ async fn stdio_sessions_stay_in_read_recheck_until_the_runner_acknowledges_the_s
 	.unwrap();
 	tx.commit().await.unwrap();
 	let phase = |phase: &'static str| {
-		sqlx::query("UPDATE task_executions SET phase=$1 WHERE id=$2")
-			.bind(phase)
-			.bind(fixture.run)
-			.execute(fixture.driver())
+		let pool = fixture.store.pool.clone();
+		let run = fixture.run;
+		async move {
+			let mut tx = pool
+				.begin(&aidash_application::tenancy::TEST_FIXTURE)
+				.await
+				.unwrap();
+			crate::database::lock_order::execute_update_for_mode(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::TaskExecutions,
+				vec![crate::database::lock_order::LockKey::Uuid(run)],
+				crate::database::lock_order::LockMode::Update,
+				true,
+				|update| {
+					update
+						.value(Alias::new("phase"), phase)
+						.and_where(Expr::col("id").eq(Expr::value(run)));
+				},
+			)
+			.await
+			.unwrap();
+			tx.commit().await.unwrap();
+		}
 	};
-	phase("READY").await.unwrap();
+	phase("READY").await;
 	let mut access = fixture.access().await;
 	access.subjects = vec!["reader".into(), "helper".into()];
 	crate::apps::execution::repositories::operations::pod_sessions::register_stdio(
@@ -1647,7 +1909,7 @@ async fn stdio_sessions_stay_in_read_recheck_until_the_runner_acknowledges_the_s
 	assert!(repository.targets().await.unwrap().contains(&target));
 	assert_eq!(repository.check(target).await.unwrap(), Outcome::Allowed);
 
-	phase("COMPLETED").await.unwrap();
+	phase("COMPLETED").await;
 	let expected = json!({"scratch_space_id": &space, "run_id": fixture.run, "placement": binding});
 	let stop = || {
 		let expected = expected.clone();
@@ -1901,19 +2163,31 @@ async fn sign_in_refreshes_identity_and_starts_session_during_run_authority_leas
 	assert_eq!(registered.id, identity);
 	assert_eq!(registered.display_name.as_deref(), Some("Current reader"));
 
-	let mut disabling = fixture.driver().begin().await.unwrap();
-	let blocked =
-		sqlx::query("SELECT id FROM dashboard_identities WHERE id = $1 FOR UPDATE NOWAIT")
-			.bind(identity)
-			.execute(&mut *disabling)
-			.await
-			.unwrap_err();
-	assert_eq!(
-		blocked
-			.as_database_error()
-			.and_then(|error| error.code())
-			.as_deref(),
-		Some("55P03"),
+	let mut disabling = fixture
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	let blocked = crate::database::lock_order::query_optional(
+		disabling.as_mut(),
+		crate::database::lock_order::LockResource::DashboardIdentities,
+		vec![crate::database::lock_order::LockKey::Uuid(identity)],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("dashboard_identities"))
+			.and_where(Expr::col("id").eq(Expr::value(identity)))
+			.to_owned(),
+		None,
+	)
+	.await
+	.map(|row| row.is_some())
+	.unwrap_err();
+	assert!(
+		blocked.has_database_code("55P03"),
+		"expected 55P03, got {blocked:?}"
 	);
 	disabling.rollback().await.unwrap();
 	access.finish(Ok(())).await.unwrap();
@@ -1930,6 +2204,111 @@ async fn sign_in_refreshes_identity_and_starts_session_during_run_authority_leas
 	.await
 	.unwrap();
 	assert!(revoked);
+}
+
+/// A request that works in several transactions keeps its browser sign-in. A
+/// sign-out between two of them refuses the next one. A durable job outlives
+/// the sign-in that started it.
+#[rstest]
+#[tokio::test]
+async fn a_sign_out_between_the_phases_of_a_request_refuses_the_next_phase(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::identity::models::{DashboardIdentity, DashboardSession};
+	use crate::apps::knowledge::repositories::access::Lease;
+	use crate::semantic::native_memory::SavedLease;
+
+	// Arrange
+	let fixture = fixture(database.await, 1).await;
+	let now = chrono::Utc::now();
+	let pool = &fixture.store.pool;
+	let registered = DashboardIdentity::register(
+		pool,
+		&aidash_domain::identity::dashboard::SignIn {
+			issuer: "https://upstream.example.test".into(),
+			subject: "reader".into(),
+			auth_time: now,
+			verified_email: None,
+			display_name: None,
+		},
+	)
+	.await
+	.unwrap();
+	DashboardSession::start(
+		pool,
+		registered.id,
+		(vec![1; 32], vec![2; 32]),
+		None,
+		now,
+		3_600,
+		None,
+	)
+	.await
+	.unwrap();
+	let session: Uuid =
+		sqlx::query_scalar("SELECT id FROM dashboard_sessions WHERE identity_id = $1")
+			.bind(registered.id)
+			.fetch_one(fixture.driver())
+			.await
+			.unwrap();
+	let mut identity = fixture.identity.clone();
+	identity.http_session = Some(crate::authorization::identity::HttpSession {
+		id: session,
+		recheck: aidash_application::ports::accounts::Recheck::Online,
+		provider_session: None,
+		common_authority: None,
+		identity_id: registered.id,
+		idle_seconds: 1_800,
+		access_expires_at: None,
+	});
+	let actor = crate::authorization::identity::Actor::Subject(identity);
+	let store = &fixture.store;
+	let thread = fixture.thread;
+
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			let saved = Lease::scoped(outside, store, &actor, thread, async |lease| {
+				SavedLease::from_scoped(lease)
+			})
+			.await
+			.unwrap();
+			saved
+				.scoped(outside, store, thread, async |_| Ok(()))
+				.await
+				.expect("the sign-in is current");
+
+			// Act
+			sqlx::query("UPDATE dashboard_sessions SET revoked_at=clock_timestamp() WHERE id=$1")
+				.bind(session)
+				.execute(fixture.driver())
+				.await
+				.unwrap();
+
+			// Assert
+			let plain = saved.scoped(outside, store, thread, async |_| Ok(())).await;
+			assert!(
+				matches!(plain, Err(crate::Error::Unauthorized)),
+				"{plain:?}"
+			);
+			let boxed = saved
+				.scoped_boxed(outside, store, thread, |_, _| Box::pin(async { Ok(()) }))
+				.await;
+			assert!(
+				matches!(boxed, Err(crate::Error::Unauthorized)),
+				"{boxed:?}"
+			);
+			Lease::scoped_restore(
+				outside,
+				store,
+				saved.authority.clone(),
+				thread,
+				async |_| Ok(()),
+			)
+			.await
+			.expect("a durable job does not need the sign-in");
+		},
+	))
+	.await;
 }
 
 #[rstest]
@@ -1957,12 +2336,30 @@ async fn memory_maintenance_skips_a_completed_run_whose_identity_was_disabled(
 	#[future] database: DatabaseFixture,
 ) {
 	let mut fixture = fixture(database.await, 1).await;
-	sqlx::query("UPDATE task_executions SET home_node=$2 || '/' || node WHERE id=$1")
-		.bind(fixture.run)
-		.bind(DEPLOYMENT)
-		.execute(fixture.driver())
+	let mut tx = fixture
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
+	crate::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(fixture.run)],
+		crate::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value_expr(
+					Alias::new("home_node"),
+					Expr::cust_with_values("? || '/' || node", [Expr::value(DEPLOYMENT)]),
+				)
+				.and_where(Expr::col("id").eq(Expr::value(fixture.run)));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	let source = bind_common_account(&mut fixture, false).await;
 	sqlx::query("UPDATE dashboard_identities SET disabled_at=clock_timestamp() WHERE id=$1")
 		.bind(source)
@@ -1992,9 +2389,50 @@ async fn memory_maintenance_skips_a_completed_run_whose_identity_was_disabled(
 		.unwrap();
 	}
 	let participant = Uuid::new_v4();
-	sqlx::query("INSERT INTO memory_participants (id,home,tenant,thread_id,principal,agent_id,agent_version,revision,deleted) VALUES ($1,$2,'acme',$3,'reader','fixture','1.0.0',1,false)")
-		.bind(participant).bind(DEPLOYMENT).bind(fixture.thread)
-		.execute(fixture.driver()).await.unwrap();
+	let mut tx = fixture
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	crate::database::lock_order::execute_insert_for_mode(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::MemoryParticipants,
+		vec![crate::database::lock_order::LockKey::Uuid(participant)],
+		crate::database::lock_order::LockMode::Update,
+		true,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"home",
+						"tenant",
+						"thread_id",
+						"principal",
+						"agent_id",
+						"agent_version",
+						"revision",
+						"deleted",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					Expr::value(participant),
+					Expr::value(DEPLOYMENT),
+					Expr::value("acme"),
+					Expr::value(fixture.thread),
+					Expr::value("reader"),
+					Expr::value("fixture"),
+					Expr::value("1.0.0"),
+					Expr::value(1_i64),
+					Expr::value(false),
+				]);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	sqlx::query("INSERT INTO memory_run_bindings (run_id,tenant,participant_id,provider_id,provider_version,participant_revision) VALUES ($1,'acme',$2,'fixture-memory','1.0.0',1)")
 		.bind(fixture.run).bind(participant).execute(fixture.driver()).await.unwrap();
 	let run = fixture
@@ -2048,8 +2486,35 @@ async fn account_suspension_resume_audits_a_repeated_owner_refusal_once(
 	use aidash_application::ports::authorization::dashboard::Accounts;
 	let mut fixture = fixture(database.await, 1).await;
 	let source = bind_common_account(&mut fixture, false).await;
-	sqlx::query("UPDATE task_executions SET control='PAUSED', error='account_suspended', pending=jsonb_set(pending,'{recovery}','{\"account_suspension_epoch\":1}') WHERE id=$1")
-		.bind(fixture.run).execute(fixture.driver()).await.unwrap();
+	let mut tx = fixture
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	crate::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(fixture.run)],
+		crate::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(Alias::new("control"), "PAUSED")
+				.value_expr(
+					Alias::new("causes"),
+					Expr::cust("jsonb_set(causes,'{current_wait}',jsonb_build_object('kind','account_suspended','detail','account_suspended'),true)"),
+				)
+				.value_expr(
+					Alias::new("pending"),
+					Expr::cust("jsonb_set(pending,'{recovery}','{\"account_suspension_epoch\":1}')"),
+				)
+				.and_where(Expr::col("id").eq(Expr::value(fixture.run)));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	fixture.set_policy(1, Some(("reader", "run.control"))).await;
 	let config = crate::config::runtime::Config {
 		smtp: None,
@@ -2084,8 +2549,8 @@ async fn account_suspension_resume_audits_a_repeated_owner_refusal_once(
 		transaction_seed_key: [7; 32],
 		upload_expiry_seconds: 86_400,
 	};
-	let repository =
-		crate::apps::identity::repositories::dashboard::Repository(crate::federation::Federation {
+	let repository = crate::apps::identity::repositories::dashboard::Repository(
+		crate::federation::Federation {
 			sandbox: Default::default(),
 			registry: crate::registry::Registry::new(
 				fixture
@@ -2101,7 +2566,9 @@ async fn account_suspension_resume_audits_a_repeated_owner_refusal_once(
 			config,
 			client: reqwest::Client::new(),
 			notify: Default::default(),
-		});
+		},
+		None,
+	);
 	let denials = "action='run.control' AND decision->>'allowed'='false'";
 	let check = async |expected_denials| {
 		let mut recovery = repository.recovery().await.unwrap();
@@ -2135,11 +2602,27 @@ async fn account_suspension_resume_audits_a_repeated_owner_refusal_once(
 	fixture.replace_policy(2, bundle.clone()).await;
 	check(1).await;
 
-	sqlx::query("UPDATE task_executions SET revision=revision+1 WHERE id=$1")
-		.bind(fixture.run)
-		.execute(fixture.driver())
+	let mut tx = fixture
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
+	crate::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(fixture.run)],
+		crate::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
+				.and_where(Expr::col("id").eq(Expr::value(fixture.run)));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	check(1).await;
 
 	bundle["policies"][1]["id"] = json!("new-revocation");
@@ -2246,9 +2729,22 @@ async fn a_sweep_pass_that_only_repeats_adds_no_rows_for_a_running_command(
 	};
 	let pass = async || {
 		let snapshot = repository.snapshot(operation).await.unwrap();
-		let mut scope = repository.begin(&snapshot).await.unwrap();
-		scope.load(operation, snapshot.run_id).await.unwrap();
-		scope.finish(Ok(())).await.unwrap();
+		let run_id = snapshot.run_id;
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				aidash_application::ports::capabilities::reconciliation::in_scope(
+					&repository,
+					outside,
+					&snapshot,
+					move |scope, _| {
+						Box::pin(async move { scope.load(operation, run_id).await.map(|_| ()) })
+					},
+				)
+				.await
+			},
+		))
+		.await
+		.unwrap();
 	};
 	let before = fixture.rows("true").await;
 	pass().await;
@@ -2276,8 +2772,89 @@ async fn a_run_reached_two_ways_in_one_walk_is_checked_once(#[future] database: 
 	let [shared, between] = [Uuid::new_v4(), Uuid::new_v4()];
 	for run in [shared, between] {
 		let task = Uuid::new_v4();
-		sqlx::query("INSERT INTO tasks (id,tenant,thread_id,title,description,status,revision,created_by) VALUES ($1,'acme',$2,'Fixture','Fixture','COMPLETED',1,'reader')").bind(task).bind(fixture.thread).execute(fixture.driver()).await.unwrap();
-		sqlx::query("INSERT INTO task_executions (id,tenant,task_id,thread_id,node,home_node,agent_id,agent_version,phase,pending,revision) VALUES ($1,'acme',$2,$3,$4,$5,'fixture','1.0.0','COMPLETED',$6,1)").bind(run).bind(task).bind(fixture.thread).bind(&node).bind(DEPLOYMENT).bind(pending.clone()).execute(fixture.driver()).await.unwrap();
+		let mut tx = fixture
+			.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		crate::database::lock_order::execute_insert_for_mode(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::Tasks,
+			vec![crate::database::lock_order::LockKey::Uuid(task)],
+			crate::database::lock_order::LockMode::Update,
+			true,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"thread_id",
+							"title",
+							"description",
+							"status",
+							"revision",
+							"created_by",
+						]
+						.map(Alias::new),
+					)
+					.values_panic([
+						Expr::value(task),
+						Expr::value("acme"),
+						Expr::value(fixture.thread),
+						Expr::value("Fixture"),
+						Expr::value("Fixture"),
+						Expr::value("COMPLETED"),
+						Expr::value(1_i64),
+						Expr::value("reader"),
+					]);
+			},
+		)
+		.await
+		.unwrap();
+		crate::database::lock_order::execute_insert_for_mode(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(run)],
+			crate::database::lock_order::LockMode::Update,
+			true,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"task_id",
+							"thread_id",
+							"node",
+							"home_node",
+							"agent_id",
+							"agent_version",
+							"phase",
+							"pending",
+							"revision",
+						]
+						.map(Alias::new),
+					)
+					.values_panic([
+						Expr::value(run),
+						Expr::value("acme"),
+						Expr::value(task),
+						Expr::value(fixture.thread),
+						Expr::value(node.as_str()),
+						Expr::value(DEPLOYMENT),
+						Expr::value("fixture"),
+						Expr::value("1.0.0"),
+						Expr::value("COMPLETED"),
+						Expr::value(pending.clone()),
+						Expr::value(1_i64),
+					]);
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
 	}
 	let mut tx = fixture
 		.store
@@ -2466,8 +3043,89 @@ async fn finished_run(fixture: &Fixture) -> Uuid {
 	.unwrap();
 	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
 	let [run, task] = [Uuid::new_v4(), Uuid::new_v4()];
-	sqlx::query("INSERT INTO tasks (id,tenant,thread_id,title,description,status,revision,created_by) VALUES ($1,'acme',$2,'Fixture','Fixture','COMPLETED',1,'reader')").bind(task).bind(fixture.thread).execute(fixture.driver()).await.unwrap();
-	sqlx::query("INSERT INTO task_executions (id,tenant,task_id,thread_id,node,home_node,agent_id,agent_version,phase,pending,revision) VALUES ($1,'acme',$2,$3,$4,$5,'fixture','1.0.0','COMPLETED',$6,1)").bind(run).bind(task).bind(fixture.thread).bind(&node).bind(DEPLOYMENT).bind(pending).execute(fixture.driver()).await.unwrap();
+	let mut seed_tx = fixture
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	crate::database::lock_order::execute_insert_for_mode(
+		seed_tx.as_mut(),
+		crate::database::lock_order::LockResource::Tasks,
+		vec![crate::database::lock_order::LockKey::Uuid(task)],
+		crate::database::lock_order::LockMode::Update,
+		true,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"thread_id",
+						"title",
+						"description",
+						"status",
+						"revision",
+						"created_by",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					Expr::value(task),
+					Expr::value("acme"),
+					Expr::value(fixture.thread),
+					Expr::value("Fixture"),
+					Expr::value("Fixture"),
+					Expr::value("COMPLETED"),
+					Expr::value(1_i64),
+					Expr::value("reader"),
+				]);
+		},
+	)
+	.await
+	.unwrap();
+	crate::database::lock_order::execute_insert_for_mode(
+		seed_tx.as_mut(),
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(run)],
+		crate::database::lock_order::LockMode::Update,
+		true,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"task_id",
+						"thread_id",
+						"node",
+						"home_node",
+						"agent_id",
+						"agent_version",
+						"phase",
+						"pending",
+						"revision",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					Expr::value(run),
+					Expr::value("acme"),
+					Expr::value(task),
+					Expr::value(fixture.thread),
+					Expr::value(node.as_str()),
+					Expr::value(DEPLOYMENT),
+					Expr::value("fixture"),
+					Expr::value("1.0.0"),
+					Expr::value("COMPLETED"),
+					Expr::value(pending),
+					Expr::value(1_i64),
+				]);
+		},
+	)
+	.await
+	.unwrap();
+	seed_tx.commit().await.unwrap();
 	let mut tx = fixture
 		.store
 		.pool
@@ -2613,7 +3271,48 @@ async fn a_grants_producer_reads_a_run_for_its_own_chain_whichever_walk_reached_
 	let fixture = fixture(database.await, 1).await;
 	let x = finished_run(&fixture).await;
 	let [x_only, disclosed] = [Uuid::new_v4(), Uuid::new_v4()];
-	sqlx::query("INSERT INTO tasks (id,tenant,thread_id,title,description,status,revision,created_by) VALUES ($1,'acme',$2,'Only X','Fixture','COMPLETED',1,'reader')").bind(x_only).bind(fixture.thread).execute(fixture.driver()).await.unwrap();
+	let mut tx = fixture
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	crate::database::lock_order::execute_insert_for_mode(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::Tasks,
+		vec![crate::database::lock_order::LockKey::Uuid(x_only)],
+		crate::database::lock_order::LockMode::Update,
+		true,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"thread_id",
+						"title",
+						"description",
+						"status",
+						"revision",
+						"created_by",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					Expr::value(x_only),
+					Expr::value("acme"),
+					Expr::value(fixture.thread),
+					Expr::value("Only X"),
+					Expr::value("Fixture"),
+					Expr::value("COMPLETED"),
+					Expr::value(1_i64),
+					Expr::value("reader"),
+				]);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	sqlx::query("INSERT INTO messages (id,tenant,thread_id,sender,content) VALUES ($1,'acme',$2,'reader','Disclosed')").bind(disclosed).bind(fixture.thread).execute(fixture.driver()).await.unwrap();
 	let read: Uuid = sqlx::query_scalar(
 		"SELECT resource_id FROM authorization_run_reads WHERE run_id=$1 AND resource_kind='message'",
@@ -2779,13 +3478,46 @@ async fn private_fixture_thread(f: &Fixture) -> Uuid {
 		"reader",
 	)
 	.await;
-	sqlx::query("INSERT INTO threads (id,tenant,node,title,revision,scratch_space_id,created_by) VALUES ($1,'acme',$2,'Subnode',1,$3,'reader')")
-		.bind(private_thread)
-		.bind(&node)
-		.bind(scratch)
-		.execute(f.driver())
+	let mut tx = f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
+	crate::database::lock_order::execute_insert_for_mode(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::Threads,
+		vec![crate::database::lock_order::LockKey::Uuid(private_thread)],
+		crate::database::lock_order::LockMode::Update,
+		true,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"node",
+						"title",
+						"revision",
+						"scratch_space_id",
+						"created_by",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					Expr::value(private_thread),
+					Expr::value("acme"),
+					Expr::value(node.as_str()),
+					Expr::value("Subnode"),
+					Expr::value(1_i64),
+					Expr::value(scratch),
+					Expr::value("reader"),
+				]);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	sqlx::query(
 		"INSERT INTO authorization_threads (thread_id,tenant,owner_subject) VALUES ($1,'acme','reader')",
 	)
@@ -2834,20 +3566,68 @@ async fn a_private_link_is_opened_only_to_recheck_an_actual_delivered_read(
 
 async fn fixture_subnode(fixture: &Fixture) -> Uuid {
 	let id = Uuid::new_v4();
-	sqlx::query(
-		"INSERT INTO subnodes (id, tenant, node, creator_run_id, creator_task_id, \
-		  creator_agent_id, creator_agent_version, leader_agent_id, leader_agent_version, \
-		  allowance, thread_id, title, state, created_at, creation_key, creation_fingerprint) \
-		 SELECT $1, tenant, node, id, task_id, agent_id, agent_version, agent_id, agent_version, \
-		  $2, thread_id, 'Fenced', 'active', now(), 'fenced', 'fenced' \
-		 FROM task_executions WHERE id = $3",
+	let mut tx = fixture
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	crate::database::lock_order::execute_insert_for_mode(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::Subnodes,
+		vec![crate::database::lock_order::LockKey::Uuid(id)],
+		crate::database::lock_order::LockMode::Update,
+		true,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"node",
+						"creator_run_id",
+						"creator_task_id",
+						"creator_agent_id",
+						"creator_agent_version",
+						"leader_agent_id",
+						"leader_agent_version",
+						"allowance",
+						"thread_id",
+						"title",
+						"state",
+						"created_at",
+						"creation_key",
+						"creation_fingerprint",
+					]
+					.map(Alias::new),
+				)
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(id))
+						.column(Alias::new("tenant"))
+						.column(Alias::new("node"))
+						.column(Alias::new("id"))
+						.column(Alias::new("task_id"))
+						.column(Alias::new("agent_id"))
+						.column(Alias::new("agent_version"))
+						.column(Alias::new("agent_id"))
+						.column(Alias::new("agent_version"))
+						.expr(Expr::value(json!({"tools":[],"secrets":[]})))
+						.column(Alias::new("thread_id"))
+						.expr(Expr::value("Fenced"))
+						.expr(Expr::value("active"))
+						.expr(Expr::cust("now()"))
+						.expr(Expr::value("fenced"))
+						.expr(Expr::value("fenced"))
+						.from(Alias::new("task_executions"))
+						.and_where(Expr::col("id").eq(Expr::value(fixture.run)))
+						.to_owned(),
+				);
+		},
 	)
-	.bind(id)
-	.bind(json!({"tools":[],"secrets":[]}))
-	.bind(fixture.run)
-	.execute(fixture.driver())
 	.await
 	.unwrap();
+	tx.commit().await.unwrap();
 	id
 }
 
@@ -2929,12 +3709,27 @@ async fn refused_run_stop_is_recovered_after_restart_and_acknowledged_only_on_su
 
 	let fixture = fixture(database.await, 1).await;
 	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
-	sqlx::query("UPDATE task_executions SET home_node = $1 WHERE id = $2")
-		.bind(format!("{DEPLOYMENT}/{node}"))
-		.bind(fixture.run)
-		.execute(fixture.driver())
+	let mut tx = fixture
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
+	crate::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(fixture.run)],
+		crate::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(Alias::new("home_node"), format!("{DEPLOYMENT}/{node}"))
+				.and_where(Expr::col("id").eq(Expr::value(fixture.run)));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	let space: Uuid = sqlx::query_scalar("SELECT scratch_space_id FROM threads WHERE id = $1")
 		.bind(fixture.thread)
 		.fetch_one(fixture.driver())
@@ -2994,12 +3789,18 @@ async fn refused_run_stop_is_recovered_after_restart_and_acknowledged_only_on_su
 		tls: secure.tls(),
 	};
 	let stop = || {
-		crate::apps::execution::repositories::operations::stop_pending_run_with_runner(
-			&fixture.store,
-			"acme",
-			fixture.run,
-			&runner,
-		)
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				crate::apps::execution::repositories::operations::stop_pending_run_with_runner(
+					outside,
+					&fixture.store,
+					"acme",
+					fixture.run,
+					&runner,
+				)
+				.await
+			},
+		))
 	};
 	assert!(stop().await.is_err());
 	let stopped_at: Option<chrono::DateTime<chrono::Utc>> =
@@ -3395,41 +4196,45 @@ async fn thread_admission_waits_for_a_concurrent_post(#[future] database: Databa
 		&Default::default(),
 	)
 	.unwrap();
-	crate::database::native::query(
-		&Query::insert()
-			.into_table(Alias::new("task_executions"))
-			.columns(
-				[
-					"id",
-					"tenant",
-					"task_id",
-					"thread_id",
-					"node",
-					"home_node",
-					"agent_id",
-					"agent_version",
-					"phase",
-					"control",
-					"pending",
-				]
-				.map(Alias::new),
-			)
-			.values_panic([
-				Expr::value(run),
-				Expr::value("acme"),
-				Expr::value(Uuid::new_v4()),
-				Expr::value(fx.thread),
-				Expr::value(aidash_domain::nodes::NodeName::derived("acme").to_string()),
-				Expr::value(DEPLOYMENT),
-				Expr::value("reader"),
-				Expr::value("1"),
-				Expr::value("READY"),
-				Expr::value("ACTIVE"),
-				Expr::value(pending),
-			])
-			.to_string(PostgresQueryBuilder),
+	crate::database::lock_order::execute_insert_for_mode(
+		reader.as_mut(),
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(run)],
+		crate::database::lock_order::LockMode::Update,
+		true,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"task_id",
+						"thread_id",
+						"node",
+						"home_node",
+						"agent_id",
+						"agent_version",
+						"phase",
+						"control",
+						"pending",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					Expr::value(run),
+					Expr::value("acme"),
+					Expr::value(Uuid::new_v4()),
+					Expr::value(fx.thread),
+					Expr::value(aidash_domain::nodes::NodeName::derived("acme").to_string()),
+					Expr::value(DEPLOYMENT),
+					Expr::value("reader"),
+					Expr::value("1"),
+					Expr::value("READY"),
+					Expr::value("ACTIVE"),
+					Expr::value(pending),
+				]);
+		},
 	)
-	.execute(&mut *reader)
 	.await
 	.unwrap();
 	crate::database::native::query(
@@ -3564,16 +4369,27 @@ async fn record_task_origin(fixture: &Fixture, task: Uuid, source: Uuid) {
 
 /// `thread` becomes a receiving Card whose admitted Run is `run`.
 async fn admit_card(fixture: &Fixture, thread: Uuid, run: Uuid) {
-	sqlx::query(
-		&Query::update()
-			.table(Alias::new("threads"))
-			.value_expr(Alias::new("incoming_admission"), Expr::value(run))
-			.and_where(Expr::col("id").eq(Expr::value(thread)))
-			.to_string(PostgresQueryBuilder),
+	let mut tx = fixture
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	crate::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::Threads,
+		vec![crate::database::lock_order::LockKey::Uuid(thread)],
+		crate::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value_expr(Alias::new("incoming_admission"), Expr::value(run))
+				.and_where(Expr::col("id").eq(Expr::value(thread)));
+		},
 	)
-	.execute(fixture.driver())
 	.await
 	.unwrap();
+	tx.commit().await.unwrap();
 }
 
 /// The Runs that received one record as a Run Input.
@@ -3601,45 +4417,56 @@ async fn peer_admission(fixture: &Fixture, home_thread: Uuid) -> Uuid {
 	.unwrap();
 	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
 	let run = Uuid::new_v4();
-	sqlx::query(
-		&Query::insert()
-			.into_table(Alias::new("task_executions"))
-			.columns(
-				[
-					"id",
-					"tenant",
-					"task_id",
-					"thread_id",
-					"node",
-					"home_node",
-					"agent_id",
-					"agent_version",
-					"phase",
-					"pending",
-					"revision",
-				]
-				.map(Alias::new),
-			)
-			.from_subquery(
-				Query::select()
-					.expr(Expr::value(run))
-					.expr(Expr::value("acme"))
-					.expr(Expr::value(Uuid::new_v4()))
-					.expr(Expr::value(home_thread))
-					.expr(Expr::value(node))
-					.expr(Expr::value(DEPLOYMENT))
-					.expr(Expr::value("fixture"))
-					.expr(Expr::value("1.0.0"))
-					.expr(Expr::value("COMPLETED"))
-					.expr(Expr::value(pending))
-					.expr(Expr::value(1_i64))
-					.to_owned(),
-			)
-			.to_string(PostgresQueryBuilder),
+	let mut tx = fixture
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	crate::database::lock_order::execute_insert_for_mode(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(run)],
+		crate::database::lock_order::LockMode::Update,
+		true,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"task_id",
+						"thread_id",
+						"node",
+						"home_node",
+						"agent_id",
+						"agent_version",
+						"phase",
+						"pending",
+						"revision",
+					]
+					.map(Alias::new),
+				)
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(run))
+						.expr(Expr::value("acme"))
+						.expr(Expr::value(Uuid::new_v4()))
+						.expr(Expr::value(home_thread))
+						.expr(Expr::value(node))
+						.expr(Expr::value(DEPLOYMENT))
+						.expr(Expr::value("fixture"))
+						.expr(Expr::value("1.0.0"))
+						.expr(Expr::value("COMPLETED"))
+						.expr(Expr::value(pending))
+						.expr(Expr::value(1_i64))
+						.to_owned(),
+				);
+		},
 	)
-	.execute(fixture.driver())
 	.await
 	.unwrap();
+	tx.commit().await.unwrap();
 	run
 }
 
@@ -4100,6 +4927,9 @@ async fn one_walk_batches_exchange_delivery_and_repeated_run_metadata(
 	);
 }
 
+#[path = "read_recheck_tests/memory_lookup.rs"]
+mod memory_lookup;
+
 /// Publish a manifest on the Node's actual Drive and record the Run's file reads.
 async fn drive_history(fixture: &Fixture, count: usize) -> Vec<Uuid> {
 	use crate::database::native::{query, query_scalar};
@@ -4160,8 +4990,8 @@ async fn drive_history(fixture: &Fixture, count: usize) -> Vec<Uuid> {
 			.to_string(PostgresQueryBuilder),
 		Query::insert()
 			.into_table("core_blobs")
-			.columns(["tenant", "digest", "size"])
-			.values_panic::<_, Bind>(["acme".into(), digest.into(), 4_i64.into()])
+			.columns(["tenant", "digest", "size", "storage_generation"])
+			.values_panic::<_, Bind>(["acme".into(), digest.into(), 4_i64.into(), 1_i64.into()])
 			.to_string(PostgresQueryBuilder),
 		Query::insert()
 			.into_table("drive_versions")
@@ -5033,7 +5863,7 @@ async fn plan_sources_discard_on_tenant_subject_node_and_context_switches(
 		.unwrap();
 	let digest = "a".repeat(64);
 	sqlx::query(
-		"INSERT INTO core_blobs (tenant,digest,size) VALUES ('acme',$1,4) ON CONFLICT DO NOTHING",
+		"INSERT INTO core_blobs (tenant,digest,size,storage_generation) VALUES ('acme',$1,4,1) ON CONFLICT DO NOTHING",
 	)
 	.bind(&digest)
 	.execute(f.driver())
@@ -5059,12 +5889,27 @@ async fn plan_sources_discard_on_tenant_subject_node_and_context_switches(
 		"definitions": [],
 		"agent_plugins": []
 	}});
-	sqlx::query("UPDATE task_executions SET context = $2 WHERE id = $1")
-		.bind(f.run)
-		.bind(binding)
-		.execute(f.driver())
+	let mut tx = f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
+	crate::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(f.run)],
+		crate::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(Alias::new("context"), binding)
+				.and_where(Expr::col("id").eq(Expr::value(f.run)));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	let run = f
 		.store
 		.run(&TenancyScope::tenant("acme").unwrap(), f.run)
@@ -5207,3 +6052,9 @@ async fn plan_sources_discard_on_tenant_subject_node_and_context_switches(
 
 	access.finish(Ok(())).await.unwrap();
 }
+
+#[path = "read_recheck_tests/memory_l0.rs"]
+mod memory_l0;
+
+#[path = "read_recheck_tests/memory_edit.rs"]
+mod memory_edit;

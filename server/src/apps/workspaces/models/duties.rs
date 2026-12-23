@@ -175,7 +175,7 @@ pub struct DutyTriggerRecord {
 		on_update = Restrict
 	)]
 	pub duty: ForeignKeyField<DutyRecord>,
-	/// `webhook`, `duty_completed` or `node_event`.
+	/// `webhook`, `duty_completed`, `node_event`, `topic` or `data_change`.
 	#[field(field_type = "text")]
 	pub kind: String,
 	/// The Duty whose Tasks ending wakes this one, for `duty_completed`.
@@ -193,12 +193,18 @@ pub struct DutyTriggerRecord {
 	/// named (#1013).
 	#[field(null = true, field_type = "text")]
 	pub from_node: Option<String>,
-	/// The Tenant Node a `topic` trigger subscribes to (#1656).
+	/// The Tenant Node a `topic` or `data_change` trigger subscribes to (#1656, #1655).
 	#[field(null = true, field_type = "text")]
 	pub node: Option<String>,
 	/// The topic name a `topic` trigger subscribes to (#1656).
 	#[field(null = true, field_type = "text")]
 	pub topic: Option<String>,
+	/// The collection name a `data_change` trigger subscribes to (#1655).
+	#[field(null = true, field_type = "text")]
+	pub collection_name: Option<String>,
+	/// Optional serialized `FilterExpr` evaluated against a changed record on delivery (#1655).
+	#[field(null = true)]
+	pub filter_json: Option<Json<Value>>,
 	/// `skip`, `all` or `latest_per_key` (#1656).
 	#[field(field_type = "text")]
 	pub while_busy: String,

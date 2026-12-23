@@ -285,13 +285,8 @@ impl Environment<'_> {
 						.authority
 						.as_ref()
 						.ok_or(aidash_application::Error::Forbidden)?;
-					let query = aidash_application::execution::semantic_context::query_material(
-						run,
-						frame.task,
-						frame.inputs,
-						MAX_SOURCE_BYTES,
-					)?
-					.text;
+					let query =
+						QueryMaterial::for_task(frame.task, frame.inputs, MAX_SOURCE_BYTES).text;
 					authority
 						.guard
 						.reference_image_context(outside, &self.federation.store, &query)

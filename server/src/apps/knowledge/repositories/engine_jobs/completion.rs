@@ -35,7 +35,7 @@ pub(crate) async fn completion_ready(store: &Store, job: &Request) -> Result<boo
 	let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
 		Box::pin(async move {
 			let Some(bank) = schedule_run(outside, &store_for_work, run_id).await? else {
-				return Ok(None);
+				return Ok::<_, crate::Error>(None);
 			};
 			// A persisted claim arbitrates with the independent janitor. Provider I/O
 			// holds neither the retirement transaction nor the generation request lock.

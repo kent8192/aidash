@@ -179,7 +179,7 @@ impl Fixture {
 				.into_iter()
 				.map(|run| {
 					let phase = run.phase();
-					(run.agent_id, phase, run.control, run.error)
+					(run.agent_id, phase, run.control, run.causes)
 				})
 				.collect();
 			panic!(
@@ -432,9 +432,7 @@ async fn background_indexing_retains_failed_charges_across_recovery_and_cannot_o
 	#[with(Some(2), Some(2), false, false)]
 	semantic_fixture_1: Fixture,
 ) {
-	use reinhardt::query::{
-		Alias, Expr, IntoIden, LockBehavior, LockType, PostgresQueryBuilder, Query, SimpleExpr,
-	};
+	use reinhardt::query::{Alias, Expr, IntoIden, PostgresQueryBuilder, Query, SimpleExpr};
 	let fixture = semantic_fixture_1;
 	let entry = fixture.remember().await;
 	assert_eq!(fixture.usage().await["embedding_calls"], 1);
@@ -443,21 +441,29 @@ async fn background_indexing_retains_failed_charges_across_recovery_and_cannot_o
 	// source. Maintenance must not acquire the thread writer in this window:
 	// it could wait for those source locks while the reservation waits for the
 	// thread foreign-key lock held by maintenance.
-	let pool = fixture.f.store.pool.fixture_driver();
 	let request: Uuid = fixture.job["id"].as_str().unwrap().parse().unwrap();
-	let mut budget_barrier = pool.begin().await.unwrap();
-	sqlx::query(
-		&Query::select()
+	let mut budget_barrier = fixture
+		.f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	aidash_server::database::lock_order::query_one(
+		&mut *budget_barrier,
+		aidash_server::database::lock_order::LockResource::GenerationBudgets,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(request)],
+		aidash_server::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
 			.column(Alias::new("request_id"))
 			.from(Alias::new("generation_budgets"))
 			.and_where(Expr::col("request_id").eq(Expr::value(request)))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_one(&mut *budget_barrier)
 	.await
 	.unwrap();
-	let barrier_pid: i32 = sqlx::query_scalar(
+	let barrier_pid: i32 = aidash_server::database::native::query_scalar(
 		&Query::select()
 			.expr(SimpleExpr::FunctionCall(
 				Alias::new("pg_backend_pid").into_iden(),
@@ -465,7 +471,7 @@ async fn background_indexing_retains_failed_charges_across_recovery_and_cannot_o
 			))
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_one(&mut *budget_barrier)
+	.scalar_one(&mut *budget_barrier)
 	.await
 	.unwrap();
 	// sweep also performs native retention, purge, and durable engine maintenance.
@@ -500,17 +506,27 @@ async fn background_indexing_retains_failed_charges_across_recovery_and_cannot_o
 					}
 				})
 				.await;
-				let mut maintenance = pool.begin().await.unwrap();
-				let writer = sqlx::query(
-					&Query::select()
+				let mut maintenance = fixture
+					.f
+					.store
+					.pool
+					.begin(&aidash_application::tenancy::TEST_FIXTURE)
+					.await
+					.unwrap();
+				let writer = aidash_server::database::lock_order::query_one(
+					&mut *maintenance,
+					aidash_server::database::lock_order::LockResource::Threads,
+					vec![aidash_server::database::lock_order::LockKey::Uuid(
+						fixture.thread,
+					)],
+					aidash_server::database::lock_order::LockMode::Update,
+					Some(aidash_server::database::lock_order::NonBlocking::Nowait),
+					Query::select()
 						.column(Alias::new("id"))
 						.from(Alias::new("threads"))
 						.and_where(Expr::col("id").eq(Expr::value(fixture.thread)))
-						.lock(LockType::Update)
-						.lock_behavior(LockBehavior::Nowait)
-						.to_string(PostgresQueryBuilder),
+						.to_owned(),
 				)
-				.fetch_one(&mut *maintenance)
 				.await;
 				maintenance.rollback().await.unwrap();
 				budget_barrier.rollback().await.unwrap();
@@ -943,9 +959,9 @@ async fn killed_embedding_worker_retains_uncertain_usage_and_restart_reserves_a_
 	fixture.response_mode.store(0, Ordering::SeqCst);
 	sqlx::query(
 		&reinhardt::query::Query::update()
-			.table(reinhardt::query::Alias::new("task_executions"))
+			.table(reinhardt::query::Alias::new("run_leases"))
 			.value_expr(
-				reinhardt::query::Alias::new("lease_until"),
+				reinhardt::query::Alias::new("until"),
 				reinhardt::query::Expr::cust("CLOCK_TIMESTAMP() - INTERVAL '1 SECOND'"),
 			)
 			.to_string(reinhardt::query::PostgresQueryBuilder),
@@ -2057,29 +2073,32 @@ async fn journal_provenance(f: &Federation, task: Uuid, thread: Uuid) -> Value {
 	let event = json!({"source":"generation semantic fixture"});
 	let digest = aidash_domain::registry::rules::digest(&event);
 	let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	native::query(
-		&Query::insert()
-			.into_table(Alias::new("task_executions"))
-			.columns(
-				[
-					"id",
-					"task_id",
-					"thread_id",
-					"home_node",
-					"node",
-					"agent_id",
-					"agent_version",
-					"phase",
-					"pending",
-					"revision",
-					"tenant",
-				]
-				.map(Alias::new),
-			)
-			.from_subquery(row)
-			.to_string(PostgresQueryBuilder),
+	aidash_server::database::lock_order::execute_fresh_row(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		aidash_server::database::lock_order::LockKey::Uuid(run),
+		None,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"task_id",
+						"thread_id",
+						"home_node",
+						"node",
+						"agent_id",
+						"agent_version",
+						"phase",
+						"pending",
+						"revision",
+						"tenant",
+					]
+					.map(Alias::new),
+				)
+				.from_subquery(row);
+		},
 	)
-	.execute(&mut *tx)
 	.await
 	.unwrap();
 	native::query(

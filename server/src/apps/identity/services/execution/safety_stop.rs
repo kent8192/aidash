@@ -20,7 +20,7 @@ use aidash_domain::{
 };
 use async_trait::async_trait;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -57,28 +57,37 @@ async fn target(f: &Federation, tenant: &str, run: Uuid) -> Result<TenancyScope>
 	}
 }
 
-fn facts_query(run: Uuid, lock: bool) -> String {
-	let mut query = Query::select();
-	query
+async fn read_row(
+	tx: &mut Transaction,
+	run: Uuid,
+	lock: bool,
+) -> Result<Option<(String, String, i64, String)>> {
+	let query = Query::select()
 		.columns(["phase", "control", "control_revision", "control_source"].map(Alias::new))
 		.from(Alias::new("task_executions"))
-		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run)));
+		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run)))
+		.to_owned();
 	if lock {
 		// `NoKeyUpdate`, like `Run::hold_worker_lease`: a worker's retained
 		// authority transaction holds a key-share lock through its foreign keys,
 		// and `FOR UPDATE` would wait behind it. The stop never changes the key.
-		query.lock(LockType::NoKeyUpdate);
+		return crate::database::lock_order::queries::query_optional_columns(
+			&mut **tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(run)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			None,
+			query,
+			&["phase", "control", "control_revision", "control_source"],
+		)
+		.await;
 	}
-	query.to_string(PostgresQueryBuilder)
-}
-
-type Row = (String, String, i64, String);
-
-async fn read_row(tx: &mut Transaction, run: Uuid, lock: bool) -> Result<Option<Row>> {
-	crate::database::native::query_as::<Row>(&facts_query(run, lock))
-		.columns(&["phase", "control", "control_revision", "control_source"])
-		.fetch_optional(&mut **tx)
-		.await
+	crate::database::native::query_as::<(String, String, i64, String)>(
+		&query.to_string(PostgresQueryBuilder),
+	)
+	.columns(&["phase", "control", "control_revision", "control_source"])
+	.fetch_optional(&mut **tx)
+	.await
 }
 
 /// The Run's allowlisted metadata; a deleted Tenant is refused.
@@ -180,11 +189,13 @@ impl Ledger for Stop<'_> {
 pub(crate) async fn stop(
 	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
+	browser: Option<&crate::dashboard_auth::BrowserOrigin>,
 	actor: Actor,
 	id: Uuid,
 	input: SafetyStopInput,
 	operation: Uuid,
 ) -> Result<Receipt> {
+	let browser = crate::dashboard_auth::required_origin(browser)?;
 	let command = Command::new(
 		&input.tenant,
 		id,
@@ -198,6 +209,7 @@ pub(crate) async fn stop(
 		.store
 		.pool
 		.scoped_with(outside, &scope, async |tx| {
+			browser.require_deployment_administrator(tx, true).await?;
 			let mut ledger = Stop {
 				store: &f.store,
 				tx,

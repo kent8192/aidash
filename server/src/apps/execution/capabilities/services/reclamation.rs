@@ -76,6 +76,8 @@ pub(super) async fn run_under(
 	let drives_stopping = stopping.clone();
 	let uploads_store = store.clone();
 	let uploads_stopping = stopping.clone();
+	let releases_store = store.clone();
+	let releases_stopping = stopping.clone();
 	join_isolated_under(
 		&supervisor,
 		[
@@ -101,6 +103,11 @@ pub(super) async fn run_under(
 			Box::pin(crate::apps::uploads::maintenance::run(
 				uploads_store,
 				uploads_stopping,
+			)),
+			// Apart from the upload sweeps, which must not wait for its deletes.
+			Box::pin(crate::apps::uploads::maintenance::release(
+				releases_store,
+				releases_stopping,
 			)),
 			Box::pin(crate::apps::registry::services::reference_documents::run(
 				store, stopping,
@@ -188,7 +195,7 @@ mod tests {
 		let check_rx = Arc::clone(&check_lock);
 		let observer_task = tokio::spawn(async move {
 			let mut observer = observer_db.begin().await.unwrap();
-			crate::database::scope::enter(observer.as_mut(), &observer_scope)
+			crate::database::scope::enter(observer.as_mut(), &observer_scope, None)
 				.await
 				.unwrap();
 			reserved_tx.notify_one();

@@ -79,6 +79,7 @@ pub async fn provide(
 impl HarnessManagement {
 	pub(crate) async fn thread_runs(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		id: Uuid,
 		q: crate::apps::execution::serializers::management::ThreadRunListQuery,
@@ -92,28 +93,39 @@ impl HarnessManagement {
 			.map(Uuid::parse_str)
 			.transpose()
 			.map_err(|_| Error::Invalid("invalid cursor".into()))?;
-		let mut access =
-			crate::authorization::access::Access::begin(&self.runtime.store, &identity).await?;
-		// A list: a silent Node leaves its Runs unconfirmed instead of failing it (#770).
-		access.lists = true;
-		let result = aidash_application::authorization::bounded_reads::thread_runs(
-			&mut crate::apps::identity::repositories::visibility::bounded_reads::Reads {
-				federation: &self.runtime,
-				access: &mut access,
-				task_thread: None,
-				selected_run: None,
-				node: None,
+		crate::authorization::access::Access::scoped(
+			outside,
+			&self.runtime.store,
+			&identity,
+			async |access| {
+				// A list: a silent Node leaves its Runs unconfirmed instead of failing it (#770).
+				access.lists = true;
+				let mut page = aidash_application::authorization::bounded_reads::thread_runs(
+					&mut crate::apps::identity::repositories::visibility::bounded_reads::Reads {
+						federation: &self.runtime,
+						access,
+						task_thread: None,
+						selected_run: None,
+						node: None,
+					},
+					id,
+					q.live,
+					cursor,
+				)
+				.await?;
+				crate::apps::execution::repositories::interventions::listed(
+					&mut **access.tx,
+					&mut page.items,
+				)
+				.await?;
+				Ok(page)
 			},
-			id,
-			q.live,
-			cursor,
 		)
 		.await
-		.map_err(Into::into);
-		access.finish(result).await
 	}
 	pub(crate) async fn task_runs(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		id: Uuid,
 		q: crate::apps::execution::serializers::management::RunListQuery,
@@ -127,26 +139,37 @@ impl HarnessManagement {
 			.map(Uuid::parse_str)
 			.transpose()
 			.map_err(|_| Error::Invalid("invalid cursor".into()))?;
-		let mut access =
-			crate::authorization::access::Access::begin(&self.runtime.store, &identity).await?;
-		access.lists = true;
-		let result = aidash_application::authorization::bounded_reads::runs(
-			&mut crate::apps::identity::repositories::visibility::bounded_reads::Reads {
-				federation: &self.runtime,
-				access: &mut access,
-				task_thread: None,
-				selected_run: None,
-				node: None,
+		crate::authorization::access::Access::scoped(
+			outside,
+			&self.runtime.store,
+			&identity,
+			async |access| {
+				access.lists = true;
+				let mut page = aidash_application::authorization::bounded_reads::runs(
+					&mut crate::apps::identity::repositories::visibility::bounded_reads::Reads {
+						federation: &self.runtime,
+						access,
+						task_thread: None,
+						selected_run: None,
+						node: None,
+					},
+					id,
+					cursor,
+				)
+				.await?;
+				crate::apps::execution::repositories::interventions::listed(
+					&mut **access.tx,
+					&mut page.items,
+				)
+				.await?;
+				Ok(page)
 			},
-			id,
-			cursor,
 		)
 		.await
-		.map_err(Into::into);
-		access.finish(result).await
 	}
 	pub(crate) async fn human_requests(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		q: crate::apps::execution::serializers::management::HumanListQuery,
 	) -> Result<aidash_application::authorization::bounded_reads::HumanPage> {
@@ -159,24 +182,29 @@ impl HarnessManagement {
 			.map(Uuid::parse_str)
 			.transpose()
 			.map_err(|_| Error::Invalid("invalid cursor".into()))?;
-		let mut access =
-			crate::authorization::access::Access::begin(&self.runtime.store, &identity).await?;
-		access.lists = true;
-		let result = aidash_application::authorization::bounded_reads::humans(
-			&mut crate::apps::identity::repositories::visibility::bounded_reads::Reads {
-				federation: &self.runtime,
-				access: &mut access,
-				task_thread: None,
-				selected_run: None,
-				node: q.node.as_deref(),
+		crate::authorization::access::Access::scoped(
+			outside,
+			&self.runtime.store,
+			&identity,
+			async |access| {
+				access.lists = true;
+				aidash_application::authorization::bounded_reads::humans(
+					&mut crate::apps::identity::repositories::visibility::bounded_reads::Reads {
+						federation: &self.runtime,
+						access,
+						task_thread: None,
+						selected_run: None,
+						node: q.node.as_deref(),
+					},
+					q.run,
+					q.state,
+					cursor,
+				)
+				.await
+				.map_err(Into::into)
 			},
-			q.run,
-			q.state,
-			cursor,
 		)
 		.await
-		.map_err(Into::into);
-		access.finish(result).await
 	}
 	pub(crate) async fn state(
 		&self,
@@ -225,6 +253,7 @@ impl HarnessManagement {
 	}
 	pub(crate) async fn thread_page(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		query: crate::apps::execution::serializers::state::ThreadPageQuery,
 	) -> Result<crate::apps::execution::serializers::state::ThreadPage> {
@@ -238,32 +267,35 @@ impl HarnessManagement {
 			.map(Uuid::parse_str)
 			.transpose()
 			.map_err(|_| Error::Invalid("invalid cursor".into()))?;
-		let mut access =
-			crate::authorization::access::Access::begin(&self.runtime.store, &identity).await?;
-		let result: Result<_> = async {
-			let mut scope = crate::apps::identity::repositories::visibility::state::StateReads {
-				access: &mut access,
-				federation: &self.runtime,
-			};
-			let ids = scope
-				.thread_candidates(query.node.as_deref(), cursor)
-				.await?;
-			let next_cursor = (ids.len()
-				== aidash_application::authorization::bounded_reads::PAGE_SIZE)
-				.then(|| ids.last().unwrap().to_string());
-			let mut visible = Vec::new();
-			for id in ids {
-				if scope.allowed(id, "thread.read").await? {
-					visible.push(id);
+		crate::authorization::access::Access::scoped(
+			outside,
+			&self.runtime.store,
+			&identity,
+			async |access| {
+				let mut scope =
+					crate::apps::identity::repositories::visibility::state::StateReads {
+						access,
+						federation: &self.runtime,
+					};
+				let ids = scope
+					.thread_candidates(query.node.as_deref(), cursor)
+					.await?;
+				let next_cursor = (ids.len()
+					== aidash_application::authorization::bounded_reads::PAGE_SIZE)
+					.then(|| ids.last().unwrap().to_string());
+				let mut visible = Vec::new();
+				for id in ids {
+					if scope.allowed(id, "thread.read").await? {
+						visible.push(id);
+					}
 				}
-			}
-			Ok(crate::apps::execution::serializers::state::ThreadPage {
-				items: scope.thread_rows(&visible).await?,
-				next_cursor,
-			})
-		}
-		.await;
-		access.finish(result).await
+				Ok(crate::apps::execution::serializers::state::ThreadPage {
+					items: scope.thread_rows(&visible).await?,
+					next_cursor,
+				})
+			},
+		)
+		.await
 	}
 	/// The OpenRouter catalog for model definitions, which any member may
 	/// read, from one process-wide copy (#362).
@@ -695,7 +727,6 @@ impl HarnessManagement {
 								.await?;
 							let model: crate::registry::ModelConfig =
 								crate::registry::ModelConfig::from_stored(model.config)?;
-							let headroom = f_ref.run_request_headroom(run_ref).await?;
 							let batch = aidash_application::execution::media::load(
 								&mut crate::apps::workspaces::repositories::media::ScopedMedia {
 									access,
@@ -707,7 +738,7 @@ impl HarnessManagement {
 									)),
 								},
 								run_ref.thread_id,
-								&[(record.seq, message, headroom)],
+								&[(record.seq, message)],
 								&model,
 							)
 							.await
@@ -736,7 +767,6 @@ impl HarnessManagement {
 								parts,
 							);
 							request.validate()?;
-							request.ensure_fits(headroom)?;
 							Ok(())
 						})
 					},

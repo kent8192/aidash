@@ -23,6 +23,12 @@ impl plans::Repository for Retirement {
 	async fn read_snapshot(&self, _: &Owner) -> aidash_application::Result<plans::Snapshot> {
 		unreachable!()
 	}
+	async fn settled_row(
+		&self,
+		_: &Owner,
+	) -> aidash_application::Result<Option<aidash_domain::plan_connections::PlanConnection>> {
+		unreachable!()
+	}
 	async fn owner_of(&self, _: Uuid) -> aidash_application::Result<Option<Owner>> {
 		unreachable!()
 	}
@@ -55,6 +61,7 @@ impl plans::Repository for Retirement {
 		&self,
 		_: &Owner,
 		_: Uuid,
+		_: i64,
 		_: i64,
 		_: &aidash_domain::plan_connections::PlanConnection,
 		_: &'static str,
@@ -154,14 +161,28 @@ impl plans::Repository for Retirement {
 		&self,
 		_: &Owner,
 		_: i64,
-	) -> aidash_application::Result<Option<aidash_domain::plan_connections::PlanConnection>> {
+	) -> aidash_application::Result<Option<plans::Ending>> {
 		unreachable!()
 	}
 	async fn begin_retire(
 		&self,
 		_: &Owner,
 		_: bool,
-	) -> aidash_application::Result<Option<aidash_domain::plan_connections::PlanConnection>> {
+	) -> aidash_application::Result<Option<plans::Ending>> {
+		unreachable!()
+	}
+	async fn extend_ending(
+		&self,
+		_: &Owner,
+		_: plans::RefreshClaim,
+	) -> aidash_application::Result<()> {
+		unreachable!()
+	}
+	async fn release_ending(
+		&self,
+		_: &Owner,
+		_: plans::RefreshClaim,
+	) -> aidash_application::Result<()> {
 		unreachable!()
 	}
 	async fn finish_disconnect(

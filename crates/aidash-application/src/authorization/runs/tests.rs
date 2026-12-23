@@ -86,9 +86,14 @@ fn repository() -> Repository {
 		ledger_worker_ready: true,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: Some("paused reason".into()),
+		causes: aidash_domain::run_state::RunCauses {
+			current_wait: Some(aidash_domain::run_state::CurrentWait {
+				kind: aidash_domain::run_state::WaitKind::Person,
+				detail: "paused reason".into(),
+			}),
+			..Default::default()
+		},
 		lease_owner: None,
-		lease_until: None,
 		updated_at: Utc::now(),
 	};
 	Repository(Arc::new(Mutex::new(State {

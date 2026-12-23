@@ -1,15 +1,11 @@
 //! Fenced execution completion on a caller-owned native transaction.
 use super::Run;
+use crate::apps::execution::repositories::settlement::terminal;
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use crate::{Error, Result};
-use chrono::{DateTime, Utc};
-use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::backends::TransactionExecutor;
-use reinhardt::db::orm::Model;
-use reinhardt::db::orm::execution::convert_values;
-use reinhardt::query::{
-	Alias, Expr, ExprTrait, Func, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	SimpleExpr,
-};
+use reinhardt::db::orm::{Model, QueryRow};
+use reinhardt::query::{Alias, ColumnRef, Expr, ExprTrait, Query};
 use uuid::Uuid;
 
 impl Run {
@@ -17,77 +13,66 @@ impl Run {
 		tx: &mut dyn TransactionExecutor,
 		id: Uuid,
 	) -> Result<(Self, bool)> {
-		let run = Self::objects()
-			.filter(Self::field_id().eq(id))
-			.select_for_update()
-			.all_with_executor(tx)
-			.await
-			.map_err(FrameworkError::from)?
-			.pop()
-			.ok_or_else(|| Error::Conflict("run unavailable".into()))?;
-		let (sql, values) = Query::select()
-			.expr_as(
-				Func::coalesce(vec![
-					Expr::col("lease_until").gt(SimpleExpr::FunctionCall(
-						"clock_timestamp".into_iden(),
-						vec![],
-					)),
-					Expr::value(false).into(),
-				]),
-				Alias::new("leased"),
-			)
+		let mut query = Query::select();
+		query
+			.column(ColumnRef::Asterisk)
 			.from(Alias::new(Self::table_name()))
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.build(PostgresQueryBuilder);
-		let row = tx.fetch_one(&sql, convert_values(values)).await?;
-		Ok((run, row.get("leased").map_err(FrameworkError::from)?))
+			.and_where(Expr::col("id").eq(Expr::value(id)));
+		let row = lock_order::query_optional(
+			tx,
+			LockResource::TaskExecutions,
+			vec![LockKey::Uuid(id)],
+			LockMode::Update,
+			None,
+			query,
+			None,
+		)
+		.await?
+		.ok_or_else(|| Error::Conflict("run unavailable".into()))?;
+		let run: Self = serde_json::from_value(QueryRow::from_backend_row(row.into_inner()).data)?;
+		// Treat an in-flight renewal as leased. A successful quiescence
+		// check holds the expired clock until FinishRun commits.
+		let leased = !super::RunLease::lock_quiescent(tx, id).await?;
+		Ok((run, leased))
 	}
 
 	/// Complete only after the caller has locked and validated the execution.
 	pub(crate) async fn complete(tx: &mut dyn TransactionExecutor, id: Uuid) -> Result<()> {
-		let (sql, values) = Query::update()
-			.table(Alias::new(Self::table_name()))
-			.value_expr(Alias::new("phase"), Expr::value("COMPLETED"))
+		let end = terminal::run_end_in(&mut *tx, id, aidash_domain::RunPhase::Completed).await?;
+		if end.phase() != aidash_domain::RunPhase::Completed {
+			return Err(Error::Conflict("The Run's Task ended another way".into()));
+		}
+		let mut update = Query::update();
+		update
 			.value_expr(
 				Alias::new("pending"),
 				Expr::value(crate::domain::run_state::encode(
-					&crate::domain::RunState::Completed(crate::domain::TerminalState {}),
+					&terminal::ended_state(end.phase())?,
 					&crate::domain::RecoveryState::default(),
 				)?),
 			)
-			.value_expr(Alias::new("error"), Expr::value(None::<String>))
+			// A completed Run no longer waits; its end and last retry error stay.
+			.value_expr(Alias::new("causes"), Expr::cust("causes - 'current_wait'"))
 			.value_expr(
 				Alias::new("revision"),
 				Expr::col("revision").add(reinhardt::query::Expr::value(1_i64)),
 			)
 			.value_expr(Alias::new("lease_owner"), Expr::value(None::<Uuid>))
-			.value_expr(
-				Alias::new("lease_until"),
-				Expr::value(None::<DateTime<Utc>>),
-			)
 			.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(values)).await?;
+			.and_where(Expr::col("id").eq(Expr::value(id)));
+		let ended = end
+			.commit_in(&mut *tx, &terminal::Ending::default(), &mut update)
+			.await?
+			.ok_or_else(|| Error::Conflict("run unavailable".into()))?;
+		super::RunLease::clear(tx, id).await?;
 		super::HumanRequest::close_for_run(tx, id).await?;
-		let task_id: Option<Uuid> = crate::database::native::query_scalar(
-			&Query::select()
-				.column(Alias::new("task_id"))
-				.from(Alias::new(Self::table_name()))
-				.and_where(Expr::col("id").eq(Expr::value(id)))
-				.to_string(PostgresQueryBuilder),
+		crate::authorization::execution::conductor::journal::record_run_ended_in(
+			tx,
+			id,
+			ended.metadata.task_id,
+			aidash_domain::RunPhase::Completed,
 		)
-		.scalar_optional(&mut *tx)
 		.await?;
-		if let Some(task_id) = task_id {
-			crate::authorization::execution::conductor::journal::record_run_ended_in(
-				tx,
-				id,
-				task_id,
-				aidash_domain::RunPhase::Completed,
-			)
-			.await?;
-		}
 		Ok(())
 	}
 }

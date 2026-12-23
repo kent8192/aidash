@@ -1,5 +1,5 @@
 //! Durable events are retained on publication failure and deduplicated before wakeup.
-use crate::{OutsideTx, Result, TaskGroup, ports::events::*};
+use crate::{OutsideTx, Result, TaskGroup, ports::events::*, task_group::ChildContext};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
@@ -11,12 +11,16 @@ pub async fn publish(
 	let batch: Arc<dyn EventOutboxBatch> = Arc::from(outbox.claim().await?);
 	// Leave half of the publication pool for other work.
 	let semaphore = Arc::new(Semaphore::new((batch.publication_pool_size() / 2).max(1)));
+	let context = ChildContext {
+		expected_visibility_epoch: batch.expected_epoch(),
+		..ChildContext::default()
+	};
 	let mut group = TaskGroup::new();
 	for event in batch.events() {
 		let batch = Arc::clone(&batch);
 		let broker = Arc::clone(&broker);
 		let semaphore = Arc::clone(&semaphore);
-		group.spawn(outside, async move {
+		let publication = async move {
 			let _permit = semaphore
 				.acquire_owned()
 				.await
@@ -31,17 +35,20 @@ pub async fn publish(
 					Ok(0)
 				}
 			}
-		});
+		};
+		group
+			.try_spawn_with_context(outside, context.clone(), publication)
+			.expect("a child without a supervisor of its own is never refused");
 	}
 	let mut published = 0;
 	while let Some(item) = group.join_next().await {
 		item.apply_refusal_note();
 		match item.value {
-			Ok(count) => published += count,
+			Ok(count) if !item.visibility_stale => published += count,
 			// An Atomic Transaction committed mid-batch (ADR 0153). Events
 			// published but not yet marked are sent again after the claim's
 			// retry delay, and receivers drop duplicates.
-			Err(crate::Error::VisibilityChanged) => {
+			Ok(_) | Err(crate::Error::VisibilityChanged) => {
 				tracing::debug!(
 					"an atomic transaction committed during outbox publication; next pass"
 				);

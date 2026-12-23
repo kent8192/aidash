@@ -5,10 +5,13 @@ use std::sync::Arc;
 use tokio::sync::watch;
 pub struct Runtime {
 	driver: Arc<aidash_harness::activation::Runtime>,
+	/// Raised by this process after it committed an event.
+	commits: Arc<tokio::sync::Notify>,
 }
 impl Runtime {
 	pub fn new(federation: Federation, settings: Settings, worker: bool) -> Arc<Self> {
 		Arc::new(Self {
+			commits: federation.notify.clone(),
 			driver: crate::bootstrap::activation_driver(federation, settings, worker),
 		})
 	}
@@ -17,11 +20,14 @@ impl Runtime {
 		outside: &mut aidash_application::OutsideTx,
 		stopping: watch::Receiver<bool>,
 	) -> Result<()> {
-		self.driver
-			.clone()
-			.run(outside, stopping)
-			.await
-			.map_err(Into::into)
+		tokio::select! {
+				result = self.driver
+				.clone()
+				.run(outside, stopping)
+				=> result.map_err(Into::into)
+		,
+				never = self.driver.follow(&self.commits) => match never {},
+			}
 	}
 	pub async fn worker(
 		self: Arc<Self>,

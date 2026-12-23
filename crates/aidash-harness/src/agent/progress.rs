@@ -1,16 +1,25 @@
 //! Display-only Inference Progress of one attempt. Offers never block or fail
 //! the provider call; stored batches stay within the per-item bound.
-use aidash_application::ports::{
-	InferenceProgressSink, cache::CacheProbe, execution::ExecutionStore,
+//! Closing Extraction request capture streams text-only wire bytes directly to
+//! the disk-backed worker spool (ADR 0246) — zero RAM retention of up to 16 MiB
+//! per slot, auto-deleted on completion, abort, expiry, or drop.
+use aidash_application::{
+	Result,
+	ports::{
+		InferenceProgressSink, RequestCaptureSink, cache::CacheProbe, execution::ExecutionStore,
+	},
+	worker_budget::{CapturedSpoolRequest, SpoolCapture, WorkerSpool},
 };
 use aidash_domain::{
 	Run,
+	memory::closing::MAX_WIRE_REQUEST_BYTES,
+	model::WireApi,
 	provider::progress::{
 		FLUSH_BYTES, FLUSH_INTERVAL, InferenceAttemptId, InferenceProgress, MAX_PENDING_BYTES,
 		MAX_PROGRESS_ITEM_BYTES,
 	},
 };
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::{sync::Notify, time::Instant};
 use uuid::Uuid;
 
@@ -22,6 +31,47 @@ const STORAGE_SLACK: usize = 64;
 /// Escaped text bytes per stored item, leaving room for the item's JSON envelope.
 const TEXT_BUDGET: usize = MAX_PROGRESS_ITEM_BYTES - 2 * STORAGE_SLACK;
 
+struct SpoolCaptureState {
+	spool: Arc<WorkerSpool>,
+	tenant: String,
+	captured: Mutex<Option<CapturedSpoolRequest>>,
+}
+
+struct ActiveSpoolCapture {
+	provider: String,
+	wire: WireApi,
+	session: Option<String>,
+	writer: SpoolCapture,
+	slot: Arc<SpoolCaptureState>,
+}
+
+impl RequestCaptureSink for ActiveSpoolCapture {
+	fn write_chunk(&mut self, bytes: &[u8]) -> Result<()> {
+		self.writer.write_chunk(bytes)
+	}
+
+	fn finish(self: Box<Self>) -> Result<()> {
+		let file = self.writer.finish()?;
+		*self
+			.slot
+			.captured
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner) = Some(CapturedSpoolRequest {
+			provider: self.provider,
+			wire: self.wire,
+			session: self.session,
+			captured_at: std::time::Instant::now(),
+			file,
+		});
+		Ok(())
+	}
+
+	fn abort(self: Box<Self>) {
+		// Dropping `self.writer` unlinks the temp file and releases spool capacity.
+		drop(self);
+	}
+}
+
 /// Coalesces offered progress until the flusher stores it.
 pub(super) struct ProgressBuffer {
 	started: Instant,
@@ -29,8 +79,8 @@ pub(super) struct ProgressBuffer {
 	/// not displayed; tool-call assembly progress still is.
 	withhold_text: bool,
 	pending: Mutex<Pending>,
+	capture: Option<Arc<SpoolCaptureState>>,
 	pub(super) cache: Option<CacheProbe>,
-	wire_request: Option<Mutex<Option<aidash_domain::memory::closing::WireRequest>>>,
 	wake: Notify,
 }
 
@@ -57,23 +107,56 @@ impl ProgressBuffer {
 			started,
 			withhold_text,
 			pending: Mutex::new(Pending::default()),
+			capture: None,
 			cache: None,
-			wire_request: None,
 			wake: Notify::new(),
 		}
 	}
 
-	pub(super) fn with_request_capture(mut self, capture: bool) -> Self {
-		self.wire_request = capture.then(|| Mutex::new(None));
+	/// Enable zero-RAM disk-backed Closing Extraction capture when opted in.
+	/// Spool exhaustion or a disabled spool silently skips capture so ordinary
+	/// inference never fails (ADR 0246).
+	pub(super) fn with_spool_capture(
+		mut self,
+		capture: bool,
+		spool: Arc<WorkerSpool>,
+		tenant: String,
+	) -> Self {
+		self.capture = capture.then(|| {
+			Arc::new(SpoolCaptureState {
+				spool,
+				tenant,
+				captured: Mutex::new(None),
+			})
+		});
 		self
 	}
 
-	pub(super) fn take_request(&self) -> Option<aidash_domain::memory::closing::WireRequest> {
-		self.wire_request
+	/// Take the captured disk-backed request, discarding it if past the 15-minute TTL.
+	pub(super) fn take_captured_request(&self) -> Option<CapturedSpoolRequest> {
+		let captured = self
+			.capture
 			.as_ref()?
+			.captured
 			.lock()
 			.unwrap_or_else(PoisonError::into_inner)
-			.take()
+			.take()?;
+		if captured.is_expired(std::time::Instant::now()) {
+			// Drop immediately unlinks the expired spool file.
+			drop(captured);
+			return None;
+		}
+		Some(captured)
+	}
+
+	#[cfg(test)]
+	pub(super) fn take_request(&self) -> Option<aidash_domain::memory::closing::WireRequest> {
+		self.take_captured_request().and_then(|captured| {
+			captured
+				.into_wire_request(std::time::Instant::now())
+				.ok()
+				.flatten()
+		})
 	}
 
 	fn pending(&self) -> MutexGuard<'_, Pending> {
@@ -169,30 +252,90 @@ impl ProgressBuffer {
 }
 
 impl InferenceProgressSink for ProgressBuffer {
+	fn begin_request_capture(
+		&self,
+		wire: WireApi,
+		provider: &str,
+		session: Option<&str>,
+		content_length: u64,
+	) -> Option<Box<dyn RequestCaptureSink>> {
+		let state = self.capture.as_ref()?;
+		// Clear any prior attempt's capture so a retry replaces it cleanly.
+		state
+			.captured
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.take();
+		if content_length > MAX_WIRE_REQUEST_BYTES as u64 {
+			return None;
+		}
+		let writer = match SpoolCapture::open(&state.spool, &state.tenant, content_length) {
+			Ok(writer) => writer,
+			Err(error) => {
+				// Spool exhaustion or disabled spool never fails ordinary inference.
+				tracing::debug!(%error, "closing extraction spool unavailable; will fall back to journal");
+				return None;
+			}
+		};
+		Some(Box::new(ActiveSpoolCapture {
+			provider: provider.into(),
+			wire,
+			session: session.map(str::to_owned),
+			writer,
+			slot: state.clone(),
+		}))
+	}
+
 	fn cache_probe(&self) -> Option<&CacheProbe> {
 		self.cache.as_ref()
 	}
 
 	fn offer_request(
 		&self,
-		wire: aidash_domain::model::WireApi,
+		wire: WireApi,
 		provider: &str,
 		body: &serde_json::Value,
 		session: Option<&str>,
 	) {
-		use aidash_domain::memory::closing::{MAX_WIRE_REQUEST_BYTES, WireRequest};
-		let Some(request) = &self.wire_request else {
+		use aidash_domain::memory::closing::WireRequest;
+		let Some(state) = &self.capture else {
 			return;
 		};
-		let capture = WireRequest::text_only(body)
-			.then(|| serde_json::to_string(body).ok())
-			.flatten()
-			.filter(|body| body.len() <= MAX_WIRE_REQUEST_BYTES);
-		*request.lock().unwrap_or_else(PoisonError::into_inner) = capture.map(|body| WireRequest {
+		// Clear any prior attempt's capture (including when the retry carries media).
+		state
+			.captured
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.take();
+		if !WireRequest::text_only(body) {
+			return;
+		}
+		let Ok(serialized) = serde_json::to_vec(body) else {
+			return;
+		};
+		if serialized.len() > MAX_WIRE_REQUEST_BYTES {
+			return;
+		}
+		let Ok(mut writer) =
+			SpoolCapture::open(&state.spool, &state.tenant, serialized.len() as u64)
+		else {
+			return;
+		};
+		if writer.write_chunk(&serialized).is_err() {
+			return;
+		}
+		let Ok(file) = writer.finish() else {
+			return;
+		};
+		*state
+			.captured
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner) = Some(CapturedSpoolRequest {
 			provider: provider.into(),
 			wire,
-			body,
 			session: session.map(str::to_owned),
+			captured_at: std::time::Instant::now(),
+			file,
 		});
 	}
 

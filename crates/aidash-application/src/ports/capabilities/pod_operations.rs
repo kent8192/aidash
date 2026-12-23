@@ -102,6 +102,8 @@ pub struct PodOperation {
 }
 
 /// The capability worker's view of Pod operations. Every call commits on its own.
+/// The calls that open a transaction borrow the worker's token: a sweep already
+/// runs under a root, and one task holds one token (ADR 0234).
 #[async_trait]
 pub trait PodOperationRepository: Send + Sync {
 	/// Active Pod operations, oldest update first, at most a small batch.
@@ -117,7 +119,11 @@ pub trait PodOperationRepository: Send + Sync {
 		))
 	}
 	/// The Pod this operation runs in, with its Run's credential.
-	async fn context(&self, operation: &PodOperation) -> Result<PodContext>;
+	async fn context(
+		&self,
+		outside: &mut crate::OutsideTx,
+		operation: &PodOperation,
+	) -> Result<PodContext>;
 	/// Recover a previously admitted Background receipt after its Space or authority ended.
 	async fn background_after_context_lost(
 		&self,
@@ -130,14 +136,22 @@ pub trait PodOperationRepository: Send + Sync {
 	/// admission seen by the caller. This includes refusals and cancellation.
 	async fn save_attempt(
 		&self,
+		outside: &mut crate::OutsideTx,
 		operation: &PodOperation,
 		state: &str,
 		result: &Value,
 	) -> Result<bool> {
-		self.save(operation.id, &operation.state, state, result)
+		self.save(outside, operation.id, &operation.state, state, result)
 			.await
 	}
 	/// Record a new state and result, only while the row is still in `expected`.
 	/// Returns whether it was written.
-	async fn save(&self, id: Uuid, expected: &str, state: &str, result: &Value) -> Result<bool>;
+	async fn save(
+		&self,
+		outside: &mut crate::OutsideTx,
+		id: Uuid,
+		expected: &str,
+		state: &str,
+		result: &Value,
+	) -> Result<bool>;
 }

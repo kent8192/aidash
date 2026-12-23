@@ -31,7 +31,12 @@ pub async fn thread_runs(
 	Path(id): Path<Uuid>,
 	Query(q): Query<crate::apps::execution::serializers::management::ThreadRunListQuery>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.thread_runs(actor, id, q).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.thread_runs(outside, actor, id, q).await,
+		))
+		.await,
+	)
 }
 
 /// Reads one page of candidates. Filtered rows can leave a short page with a cursor.
@@ -49,7 +54,12 @@ pub async fn task_runs(
 	Path(id): Path<Uuid>,
 	Query(q): Query<RunListQuery>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.task_runs(actor, id, q).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.task_runs(outside, actor, id, q).await,
+		))
+		.await,
+	)
 }
 
 /// Reads one page of Human Request candidates; filtered rows can leave a cursor on a short page.
@@ -63,7 +73,12 @@ pub async fn human_requests(
 	#[inject] actor: Actor,
 	Query(q): Query<HumanListQuery>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.human_requests(actor, q).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.human_requests(outside, actor, q).await,
+		))
+		.await,
+	)
 }
 
 #[get("/api/state", name = "state", auth = "protected")]

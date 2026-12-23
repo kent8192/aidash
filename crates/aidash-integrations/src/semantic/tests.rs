@@ -391,3 +391,74 @@ async fn described_image_sends_its_description_and_image_as_one_content() {
 		.is_err()
 	);
 }
+
+/// Records what an attempt did. Its first record outlasts the caller's deadline.
+#[derive(Default)]
+struct SlowRecord(std::sync::Mutex<Vec<&'static str>>);
+#[async_trait::async_trait]
+impl EmbeddingDispatch for SlowRecord {
+	async fn begin(&self, outside: Option<&mut OutsideTx>) -> Result<()> {
+		outside
+			.expect("the send has a capability")
+			.exclusive_disposing("dispatch record", async || {
+				tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+				self.0.lock().unwrap().push("begin");
+				(Ok(()), true)
+			})
+			.await
+	}
+	async fn withdraw(&self, _: Option<&mut OutsideTx>) -> Result<()> {
+		self.0.lock().unwrap().push("withdraw");
+		Ok(())
+	}
+	async fn received(&self, _: Option<&mut OutsideTx>, _: &[f32]) -> Result<()> {
+		self.0.lock().unwrap().push("received");
+		Ok(())
+	}
+}
+
+/// A dispatch record that waited past the deadline must not be followed by the
+/// paid request, and the attempt counts as never used (#2015).
+#[tokio::test]
+async fn an_expired_deadline_sends_nothing_and_takes_the_attempt_back() {
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+	let mut config = configuration(endpoint.clone());
+	config.provider = "openai_compatible".into();
+	config.model = "local-embed".into();
+	config.dimensions = 3;
+	let record = SlowRecord::default();
+	let access = permitting(&endpoint);
+	let context = Context::default();
+	let clients = clients().unwrap();
+	let ended = OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			let prepared = prepare_embed_input(
+				outside,
+				&access,
+				&context,
+				&clients,
+				&config,
+				aidash_domain::semantic::EmbeddingInput::Text("text"),
+			)
+			.await
+			.unwrap();
+			let ended = outside
+				.deadline(std::time::Duration::from_millis(20))
+				.run(prepared.send(outside, Some(&record)))
+				.await;
+			assert!(outside.is_usable());
+			ended
+		},
+	))
+	.await;
+	assert!(ended.is_err());
+	assert_eq!(*record.0.lock().unwrap(), ["begin", "withdraw"]);
+	// Nobody connected, so no request was even started.
+	assert!(
+		tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+			.await
+			.is_err()
+	);
+}

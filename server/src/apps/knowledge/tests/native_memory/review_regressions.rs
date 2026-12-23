@@ -87,43 +87,72 @@ async fn retention_skips_a_full_busy_page_and_retries_after_release(
 	let later = review_delivery::candidate(&store, &later_bank).await;
 	let old = past_candidate_retention();
 	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	for query in [
-		Query::update()
+	native::query(
+		&Query::update()
 			.table(Alias::new("memory_candidates"))
 			.value(Alias::new("created_at"), old)
 			.to_string(PostgresQueryBuilder),
-		Query::update()
-			.table(Alias::new("memory_bank_settings"))
-			.value(Alias::new("next_maintenance"), old)
-			.to_string(PostgresQueryBuilder),
-		Query::update()
-			.table(Alias::new("memory_bank_settings"))
-			.value(
-				Alias::new("next_maintenance"),
-				old + chrono::Duration::days(1),
-			)
-			.and_where(
-				Expr::col("bank_id").in_subquery(
-					Query::select()
-						.column(Alias::new("id"))
-						.from(Alias::new("memory_banks"))
-						.and_where(Expr::col("thread_id").eq(Expr::value(later_thread.id)))
-						.to_owned(),
-				),
-			)
-			.to_string(PostgresQueryBuilder),
-	] {
-		native::query(&query).execute(&mut *tx).await.unwrap();
-	}
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	aidash_server::database::lock_order::execute_update_for(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::MemoryBankSettings,
+		vec![aidash_server::database::lock_order::LockKey::All],
+		false,
+		|update| {
+			update.value(Alias::new("next_maintenance"), old);
+		},
+	)
+	.await
+	.unwrap();
+	aidash_server::database::lock_order::execute_update_for(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::MemoryBankSettings,
+		vec![aidash_server::database::lock_order::LockKey::All],
+		false,
+		|update| {
+			update
+				.value(
+					Alias::new("next_maintenance"),
+					old + chrono::Duration::days(1),
+				)
+				.and_where(
+					Expr::col("bank_id").in_subquery(
+						Query::select()
+							.column(Alias::new("id"))
+							.from(Alias::new("memory_banks"))
+							.and_where(Expr::col("thread_id").eq(Expr::value(later_thread.id)))
+							.to_owned(),
+					),
+				);
+		},
+	)
+	.await
+	.unwrap();
 	tx.commit().await.unwrap();
 	let mut reader = store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	let mut locked = Query::select();
 	if busy == "thread" {
+		let mut locked = Query::select();
 		locked
 			.column(Alias::new("id"))
 			.from(Alias::new("threads"))
 			.and_where(Expr::col("id").eq(Expr::value(thread)));
+		aidash_server::database::lock_order::query_all(
+			reader.as_mut(),
+			aidash_server::database::lock_order::LockResource::Threads,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(thread)],
+			aidash_server::database::lock_order::LockMode::Share,
+			None,
+			locked,
+			None,
+			None,
+		)
+		.await
+		.unwrap();
 	} else {
+		let mut locked = Query::select();
 		locked
 			.column(Alias::new("bank_id"))
 			.from(Alias::new("memory_bank_settings"))
@@ -136,12 +165,19 @@ async fn retention_skips_a_full_busy_page_and_retries_after_release(
 						.to_owned(),
 				),
 			);
-	}
-	locked.lock(reinhardt::query::LockType::Share);
-	native::query(&locked.to_string(PostgresQueryBuilder))
-		.fetch_all(&mut *reader)
+		aidash_server::database::lock_order::query_all(
+			reader.as_mut(),
+			aidash_server::database::lock_order::LockResource::MemoryBankSettings,
+			vec![aidash_server::database::lock_order::LockKey::All],
+			aidash_server::database::lock_order::LockMode::Share,
+			None,
+			locked,
+			None,
+			None,
+		)
 		.await
 		.unwrap();
+	}
 	tokio::time::timeout(
 		std::time::Duration::from_secs(5),
 		aidash_server::semantic::worker::sweep(&store),
@@ -299,13 +335,15 @@ async fn candidate_expiry_erases_occurrence_dates_without_repeating_cas(
 	tx.commit().await.unwrap();
 	for _ in 0..2 {
 		let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
-		native::query(
-			&Query::update()
-				.table(Alias::new("memory_bank_settings"))
-				.value(Alias::new("next_maintenance"), old)
-				.to_string(PostgresQueryBuilder),
+		aidash_server::database::lock_order::execute_update_for(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::MemoryBankSettings,
+			vec![aidash_server::database::lock_order::LockKey::All],
+			false,
+			|update| {
+				update.value(Alias::new("next_maintenance"), old);
+			},
 		)
-		.execute(&mut *tx)
 		.await
 		.unwrap();
 		tx.commit().await.unwrap();

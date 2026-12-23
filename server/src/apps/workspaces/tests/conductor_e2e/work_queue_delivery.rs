@@ -867,7 +867,11 @@ async fn ocr_delivery_verification_proves_current_ask_and_settles_hold_to_accept
 	.unwrap();
 	answer_human(&scenario, cond_hold, "Read wave and finish").await;
 	let completed = scenario.until(RunPhase::Completed).await;
-	assert!(completed.error.is_none(), "{:?}", completed.error);
+	assert!(
+		completed.causes.current_wait.is_none(),
+		"{:?}",
+		completed.causes
+	);
 
 	// -----------------------------------------------------------------------
 	// Final assertions across wire contracts, DB state, Graph Card & Replay
@@ -1460,7 +1464,11 @@ async fn delivery_verification_distinguishes_host_return_absent_ask_correction_a
 	.await;
 
 	let completed = scenario.until(RunPhase::Completed).await;
-	assert!(completed.error.is_none(), "{:?}", completed.error);
+	assert!(
+		completed.causes.current_wait.is_none(),
+		"{:?}",
+		completed.causes
+	);
 
 	// Check Replay as owner: earlier frame has host-ask accepted; latest has host-ask rejected.
 	let (status, owner_history) = common::get(&scenario.app, &scenario.token, &history_path).await;

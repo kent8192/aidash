@@ -14,6 +14,8 @@ pub enum Root {
 	Area,
 	Request,
 	Bank,
+	MemoryDocument,
+	MemoryDistilledCandidate,
 	Unit,
 	Entry,
 	Grant,
@@ -58,6 +60,11 @@ pub enum Ownership {
 use Ownership::*;
 use Root::*;
 
+/// Whether a Node purge deletes this table's rows of the Node.
+pub fn erased(name: &str) -> bool {
+	ownership(name).is_ok_and(|owner| !matches!(owner, Shared | Recovery | Audit | Objects))
+}
+
 /// Tenant-owned tables require an explicit decision. Canonical DeploymentWide
 /// classification is itself proof that a reviewed table survives Node purge.
 pub fn ownership(name: &str) -> Result<Ownership> {
@@ -79,6 +86,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "subnode_journal_participants"
 		| "subnodes"
 		| "node_instructions"
+		| "memory_documents"
 		| "memory_learning_enrollments"
 		| "scratch_spaces"
 		| "egress_scope_state"
@@ -114,9 +122,10 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "identity_approval_rules" => Subject("subject"),
 		"registry_requests" | "core_requests" => Subject("principal"),
 		"subnode_members" => Link("subnode_id", Subnode),
-		"scratch_space_settings" | "scratch_space_members" => Link("space_id", ScratchSpace),
+		"scratch_space_settings" | "scratch_space_members" | "scratch_space_heartbeats" => Link("space_id", ScratchSpace),
 		"agent_plugin_data" => Link("scratch_space_id", ScratchSpace),
 		"identity_thread_approval_modes" | "thread_queue_limits" => Link("thread_id", Thread),
+		"card_heads" | "card_effects" | "conductor_request_ledgers" => Link("card_id", Thread),
 		"approval_observations" | "approval_observation_population" => Approvals,
 		"approval_observation_attempts" => Link("observation", Observation),
 		"tasks"
@@ -145,7 +154,15 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		"duty_script_versions" | "duty_script_runs" | "duty_deliveries" => {
 			Link("duty_id", Duty)
 		}
-		"duty_delayed_events" => Node("node"),
+		"duty_delayed_events"
+		| "collections"
+		| "collection_rules"
+		| "collection_records"
+		| "collection_record_versions"
+		| "collection_unique_values" => Node("node"),
+		"app_notifications" => Subject("recipient"),
+		"app_run_reads" => Link("run_id", Run),
+		"app_read_audit" => Audit,
 		"duty_plan_waits" => Either("thread_id", Thread, "duty_id", Duty),
 		"core_operations" => Link("area_id", Area),
 		"core_runs" | "egress_run_revocations" | "stints" => Link("run_id", Run),
@@ -168,12 +185,14 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "run_provider_credentials"
 		| "run_plan_connections"
 		| "run_context_events"
+		| "run_context_journals"
 		| "run_activations"
 		| "inference_progress"
 		| "memory_closing_prefixes"
 		| "memory_journal_proofs"
 		| "memory_run_bindings"
-		| "memory_run_reads"
+		| "memory_document_reads"
+ | "memory_run_reads"
 		| "memory_run_read_gates"
 		| "memory_receiver_caches"
 		| "semantic_run_reads"
@@ -183,11 +202,22 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "generation_usage"
 		| "human_requests"
 	| "external_agent_exchanges"
+	| "external_agent_aimd_signals"
 		| "inference_attempts"
 		| "invocations"
 		| "run_inputs"
+		| "run_leases"
+		| "run_inbox_heads"
+		| "run_interventions"
+		| "card_intervention_requests"
+		| "settle_requests"
 		| "run_task_snapshots"
 		| "subnode_operation_receipts" => Link("run_id", Run),
+		"card_judge_requests" => Link("creator_run_id", Run),
+		// The executing Node holds the Run and the Home the Task, so a settlement
+		// is found by whichever of them is here.
+		"execution_task_settlements" | "execution_external_effect_acknowledgements" => Either("run_id", Run, "task_id", Task),
+		"workspace_deliverable_lineage_events" => Link("root_task_id", Task),
 		"generation_budgets" => Link("request_id", Request),
 		"generation_remote_usage" => RemoteUsageRows,
 		"generation_embedding_usage" => Link("thread_id", Thread),
@@ -200,12 +230,24 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "authorization_remote_outputs"
 		| "authorization_remote_grant_reads"
 		| "memory_remote_read_gates" => Link("grant_id", Grant),
-		"memory_remote_reads" => Link("grant_id", Grant),
+		"memory_remote_document_reads" | "memory_remote_reads" => Link("grant_id", Grant),
 		"semantic_remote_reads" => SourceReads,
 		"semantic_remote_operations" => SemanticJournals,
 		"semantic_remote_attempts" => Link("operation_id", SemanticOperation),
 		"semantic_remote_receipts" => Link("run_id", Run),
 		"semantic_points" => Link("entry_id", Entry),
+		"memory_document_versions"
+		| "memory_document_sources"
+		| "memory_amendments"
+		| "memory_distilled_candidates" => Link("document_id", MemoryDocument),
+		"memory_distilled_candidate_sources" => Link("candidate_id", MemoryDistilledCandidate),
+		// Canonical identities, grants and fences must survive removal of a target Node.
+		"memory_synonyms"
+		| "memory_dreaming_routes"
+		| "memory_dreaming_usage"
+		| "memory_sources"
+		| "memory_sharing_grants"
+		| "memory_revocation_fences" => Shared,
 		"memory_bank_decay"
 		| "memory_bank_settings"
 		| "memory_units"
@@ -241,13 +283,13 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "atomic_subjects"
 		| "atomic_votes"
 		| "deployment_key_rollovers"
-		| "runner_allocation_journals" | "dependency_outages" => Recovery,
+		| "runner_allocation_journals" | "dependency_outages"
+		| "external_agent_profiles" | "external_agent_profile_waits" => Recovery,
 		"activation_quarantine"
 		| "approval_observer_settings"
 		| "core_quotas"
 		| "core_capacity_limits"
 		| "core_preview_limits"
-		| "estimate_calibration_samples"
 		| "generation_policies"
 		| "generation_policy_history"
 		| "inbox"
@@ -257,8 +299,10 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "authorization_revisions"
 		| "credential_store_keys"
 		| "credential_store_resources"
+		| "retired_secret_names"
 		| "credential_store_versions"
 		| "dashboard_identities"
+		| "identity_restorations"
 		| "dashboard_login_transactions"
 		| "dashboard_logout_tokens"
 		| "dashboard_mappings"
@@ -348,6 +392,8 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		// a blob goes when no object, reference or upload names its digest.
 		| "core_blobs"
 		| "core_blob_uploads"
+		// A deleting marker fences collection of a Tenant-wide digest (ADR 0255).
+		| "core_blob_deletions"
 		// A resumable upload belongs to the person who started it, not to a
 		// Node, and expires on its own (ADR 0168).
 		| "core_tus_uploads"

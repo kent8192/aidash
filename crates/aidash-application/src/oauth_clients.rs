@@ -71,18 +71,55 @@ pub struct Put {
 	pub client_secret: Option<SecretString>,
 	pub expected_revision: i64,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeStart {
+	Started,
+	/// Another change holds the client.
+	Busy,
+	/// The client is being deleted.
+	Retiring,
+}
+impl ChangeStart {
+	fn require(self) -> Result<()> {
+		match self {
+			Self::Started => Ok(()),
+			Self::Busy => Err(Error::Conflict(
+				"another change of this OAuth Client is in progress".into(),
+			)),
+			Self::Retiring => Err(Error::Conflict("OAuth Client is being deleted".into())),
+		}
+	}
+}
+
+/// How long a change keeps the client reserved without renewing it. A change
+/// that died leaves the client to the next one after this time.
+pub const CHANGE_LEASE_SECONDS: i64 = 120;
+/// How often, and how many times, a retirement looks for the end of another change.
+const RETIRE_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+const RETIRE_POLLS: usize = 50;
+
 /// A serialized Tenant scope protects ownership, uniqueness and revision checks.
 #[async_trait]
 pub trait Scope: Send {
 	async fn clients(&mut self) -> Result<Vec<OAuthClient>>;
 	async fn save_client(&mut self, row: &OAuthClient, new: bool) -> Result<()>;
 	async fn remove_client(&mut self, id: Uuid) -> Result<()>;
+	/// Reserves the client and its secret for `change`, so that no other change
+	/// touches them while the caller talks to the Secret Store without a
+	/// transaction. `retire` also refuses every later change but a retirement,
+	/// and unpins the secret.
+	async fn begin_change(&mut self, id: Uuid, change: Uuid, retire: bool) -> Result<ChangeStart>;
+	/// Renews the reservation; `false` once it lapsed or another change has it.
+	async fn extend_change(&mut self, id: Uuid, change: Uuid) -> Result<bool>;
+	async fn end_change(&mut self, id: Uuid, change: Uuid) -> Result<()>;
 	async fn ceiling(&mut self, resource: &str) -> Result<Option<ScopeCeiling>>;
 	async fn save_ceiling(&mut self, row: &ScopeCeiling, new: bool) -> Result<()>;
 	async fn remove_ceiling(&mut self, resource: &str) -> Result<()>;
 	async fn answer_setting(&mut self, request: Uuid, client: Uuid, subject: &str) -> Result<()>;
 }
 pub trait Repository: Send + Sync {
+	/// Every scope decides anew whether the caller may do this work, when the
+	/// repository was given an authority to check.
 	fn with_scope<'o>(
 		&'o self,
 		outside: &'o mut OutsideTx,
@@ -93,6 +130,15 @@ pub trait Repository: Send + Sync {
 				+ 'o,
 		>,
 	) -> BoxFuture<'o, Result<()>>;
+}
+/// What a new secret version changes on the client once the Store holds it.
+struct SecretUpdate {
+	change: Uuid,
+	expected_revision: i64,
+	client_id: String,
+	subject: String,
+	setting: Option<Uuid>,
+	now: DateTime<Utc>,
 }
 pub struct Service {
 	pub repository: Arc<dyn Repository>,
@@ -215,6 +261,8 @@ impl Service {
 		let subject_owned = subject.to_owned();
 		let expected_revision = input.expected_revision;
 		let now = Utc::now();
+		let change = Uuid::now_v7();
+		let tenant_owned = tenant.to_owned();
 		let prepared = self
 			.with_tenant_scope(outside, tenant, move |tx| {
 				Box::pin(async move {
@@ -284,7 +332,7 @@ impl Service {
 					let mut row = current.unwrap_or_else(|| OAuthClient {
 						provider: provider_check,
 						id: Uuid::now_v7(),
-						tenant: tenant.into(),
+						tenant: tenant_owned,
 						owner,
 						issuer: issuer_check.clone(),
 						client_id: client_id_check.clone(),
@@ -305,10 +353,14 @@ impl Service {
 						);
 					}
 					if !has_secret {
+						if !new {
+							tx.begin_change(row.id, change, false).await?.require()?;
+						}
 						row.client_id = client_id_check;
 						row.updated_at = now;
 						row.revision += 1;
 						tx.save_client(&row, new).await?;
+						tx.end_change(row.id, change).await?;
 						if let Some(request) = setting {
 							tx.answer_setting(request, row.id, &subject_owned).await?;
 						}
@@ -317,11 +369,12 @@ impl Service {
 					if new || row.pinned_version.is_none() {
 						tx.save_client(&row, new).await?;
 					}
+					tx.begin_change(row.id, change, false).await?.require()?;
 					Ok((row, false))
 				})
 			})
 			.await?;
-		let (mut row, committed) = prepared;
+		let (row, committed) = prepared;
 		if committed {
 			return Ok(row.into());
 		}
@@ -329,79 +382,110 @@ impl Service {
 		let secret = input
 			.client_secret
 			.expect("uncommitted path always carries a secret");
+		let update = SecretUpdate {
+			change,
+			expected_revision,
+			client_id: input.client_id,
+			subject: subject.to_owned(),
+			setting,
+			now,
+		};
+		let saved = self.pin_secret(outside, &row, update, &secret).await;
+		if outside.is_usable() {
+			if saved.is_ok() && self.cleanup_unpinned(outside, &row, change).await.is_err() {
+				tracing::warn!("OAuth Client updated; old secret version cleanup is pending");
+			}
+			self.release(outside, &row, change).await;
+		}
+		saved.map(Into::into)
+	}
+
+	/// Writes the secret as a new version and makes it the client's.
+	async fn pin_secret(
+		&self,
+		outside: &mut OutsideTx,
+		row: &OAuthClient,
+		update: SecretUpdate,
+		secret: &SecretString,
+	) -> Result<OAuthClient> {
 		let store = self
 			.store
 			.as_ref()
 			.ok_or(Error::OAuthClientSecretsUnavailable)?;
-		store.create_oauth_client(tenant, row.id).await?;
 		let resource = store.oauth_client_resource(row.id);
-		let pin = store
-			.add_client_version(
-				tenant,
-				&resource,
-				ClientBinding {
-					configured_resource: row
-						.provider
-						.as_ref()
-						.map(|p| canonical_resource(&p.resource))
-						.transpose()?,
-					issuer: row
-						.provider
-						.as_ref()
-						.map(|p| &p.token_endpoint)
-						.unwrap_or(&issuer)
-						.clone(),
-					client_id: input.client_id.clone(),
-					redirect_uri: None,
-				},
-				&secret,
-			)
+		let binding = ClientBinding {
+			configured_resource: row
+				.provider
+				.as_ref()
+				.map(|p| canonical_resource(&p.resource))
+				.transpose()?,
+			issuer: row
+				.provider
+				.as_ref()
+				.map(|p| &p.token_endpoint)
+				.unwrap_or(&row.issuer)
+				.clone(),
+			client_id: update.client_id.clone(),
+			redirect_uri: None,
+		};
+		let pin = outside
+			.exclusive(async || {
+				store.create_oauth_client(&row.tenant, row.id).await?;
+				store
+					.add_client_version(&row.tenant, &resource, binding, secret)
+					.await
+			})
 			.await?;
-		let row_id = row.id;
-		let client_id_save = input.client_id;
-		let subject_save = subject.to_owned();
-		let pin_save = pin.clone();
-		let resource_save = resource.clone();
+		let id = row.id;
+		let version = pin.clone();
 		let saved = self
-			.with_tenant_scope(outside, tenant, move |tx| {
+			.with_tenant_scope(outside, &row.tenant, move |tx| {
 				Box::pin(async move {
 					let mut current = tx
 						.clients()
 						.await?
 						.into_iter()
-						.find(|candidate| candidate.id == row_id)
+						.find(|candidate| candidate.id == id)
 						.ok_or_else(|| Error::Conflict("OAuth Client retired".into()))?;
-					if current.revision != expected_revision {
+					if !tx.extend_change(id, update.change).await?
+						|| current.revision != update.expected_revision
+					{
 						return Err(Error::Conflict("OAuth Client changed".into()));
 					}
-					current.secret_resource = Some(resource_save);
-					current.pinned_version = Some(pin_save);
-					current.client_id = client_id_save;
-					current.updated_at = now;
+					current.secret_resource = Some(resource);
+					current.pinned_version = Some(version);
+					current.client_id = update.client_id;
+					current.updated_at = update.now;
 					current.revision += 1;
 					tx.save_client(&current, false).await?;
-					if let Some(request) = setting {
-						tx.answer_setting(request, current.id, &subject_save)
-							.await?;
+					if let Some(request) = update.setting {
+						tx.answer_setting(request, id, &update.subject).await?;
 					}
 					Ok(current)
 				})
 			})
 			.await;
-		row = match saved {
-			Ok(row) => row,
-			Err(error) => {
-				if let Some(store) = &self.store {
-					let _ = store.destroy(tenant, &pin).await;
-				}
-				return Err(error);
-			}
-		};
-		if self.cleanup_unpinned(outside, &row).await.is_err() {
-			tracing::warn!("OAuth Client updated; old secret version cleanup is pending");
+		// An unconfirmed commit may have pinned the version: keep it for the next
+		// change of this client, which destroys whatever is not pinned.
+		if saved.is_err() && outside.is_usable() {
+			let _ = outside
+				.exclusive(async || store.destroy(&row.tenant, &pin).await)
+				.await;
 		}
+		saved
+	}
 
-		Ok(row.into())
+	/// Ends `change` early. If this fails, the reservation lapses on its own.
+	async fn release(&self, outside: &mut OutsideTx, row: &OAuthClient, change: Uuid) {
+		let id = row.id;
+		let ended = self
+			.with_tenant_scope(outside, &row.tenant, move |tx| {
+				Box::pin(async move { tx.end_change(id, change).await })
+			})
+			.await;
+		if ended.is_err() {
+			tracing::warn!("an OAuth Client stays reserved until its last change lapses");
+		}
 	}
 	/// Ownership was selected by the authenticated management service. A UUID
 	/// alone cannot address another person's registration.
@@ -413,66 +497,162 @@ impl Service {
 		id: Uuid,
 	) -> Result<()> {
 		let owner = owner.map(str::to_owned);
+		let change = Uuid::now_v7();
 		let row = self
 			.with_tenant_scope(outside, tenant, move |tx| {
 				Box::pin(async move {
-					tx.clients()
+					let row = tx
+						.clients()
 						.await?
 						.into_iter()
 						.find(|row| row.id == id && row.owner.as_deref() == owner.as_deref())
-						.ok_or_else(|| Error::NotFound("OAuth Client".into()))
+						.ok_or_else(|| Error::NotFound("OAuth Client".into()))?;
+					tx.begin_change(id, change, true).await?.require()?;
+					Ok(row)
 				})
 			})
 			.await?;
-		self.destroy(&row).await?;
-		self.with_tenant_scope(outside, tenant, move |tx| {
-			Box::pin(async move { tx.remove_client(id).await })
-		})
-		.await
+		self.remove(outside, &row, change).await
 	}
-	async fn cleanup_unpinned(&self, outside: &mut OutsideTx, saved: &OAuthClient) -> Result<()> {
-		// Re-read the current pin under the same mutation lock: another
-		// replacement may already have committed since this write finished.
-		let saved_id = saved.id;
-		let row = self
-			.with_tenant_scope(outside, &saved.tenant, move |tx| {
+
+	/// Destroys every version of a client reserved by `change` but the pinned one.
+	async fn cleanup_unpinned(
+		&self,
+		outside: &mut OutsideTx,
+		row: &OAuthClient,
+		change: Uuid,
+	) -> Result<()> {
+		let store = self
+			.store
+			.as_ref()
+			.ok_or(Error::OAuthClientSecretsUnavailable)?;
+		let resource = store.oauth_client_resource(row.id);
+		let versions = outside
+			.exclusive(async || store.versions(&row.tenant, &resource).await)
+			.await?;
+		// Still reserved after the listing: nobody else added any of these, and
+		// the pin read here is the one that stays.
+		let id = row.id;
+		let pinned = self
+			.with_tenant_scope(outside, &row.tenant, move |tx| {
 				Box::pin(async move {
+					if !tx.extend_change(id, change).await? {
+						return Err(Error::Conflict("OAuth Client changed".into()));
+					}
 					Ok(tx
 						.clients()
 						.await?
 						.into_iter()
-						.find(|row| row.id == saved_id))
+						.find(|row| row.id == id)
+						.and_then(|row| row.pinned_version))
 				})
 			})
 			.await?;
-		if let Some(row) = row
-			&& let Some(resource) = &row.secret_resource
-		{
-			let store = self
-				.store
-				.as_ref()
-				.ok_or(Error::OAuthClientSecretsUnavailable)?;
-			for version in store.versions(&row.tenant, resource).await? {
-				if Some(&version) != row.pinned_version.as_ref() {
-					store.destroy(&row.tenant, &version).await?;
+		outside
+			.exclusive(async || {
+				for version in versions {
+					if Some(&version) != pinned.as_ref() {
+						store.destroy(&row.tenant, &version).await?;
+					}
 				}
-			}
-		}
-		Ok(())
+				Ok(())
+			})
+			.await
 	}
 
-	async fn destroy(&self, row: &OAuthClient) -> Result<()> {
-		if let Some(resource) = &row.secret_resource {
-			let store = self
-				.store
-				.as_ref()
-				.ok_or(Error::OAuthClientSecretsUnavailable)?;
-			for version in store.versions(&row.tenant, resource).await? {
-				store.destroy(&row.tenant, &version).await?;
+	/// Removes a client that `change` retires: first every trace of its secret,
+	/// then its row, which is what finds the secret again after a failure.
+	async fn remove(&self, outside: &mut OutsideTx, row: &OAuthClient, change: Uuid) -> Result<()> {
+		let result = self.destroy(outside, row).await;
+		if result.is_err() {
+			if outside.is_usable() {
+				self.release(outside, row, change).await;
 			}
-			store.delete(&row.tenant, resource).await?;
+			return result;
 		}
-		Ok(())
+		let id = row.id;
+		self.with_tenant_scope(outside, &row.tenant, move |tx| {
+			Box::pin(async move { tx.remove_client(id).await })
+		})
+		.await
+	}
+
+	async fn destroy(&self, outside: &mut OutsideTx, row: &OAuthClient) -> Result<()> {
+		let store = match &self.store {
+			Some(store) if store.supports_oauth_client_secrets() => store,
+			_ if row.secret_resource.is_none() => return Ok(()),
+			_ => return Err(Error::OAuthClientSecretsUnavailable),
+		};
+		// The name is retired also when the row holds no secret: a change whose
+		// reservation lapsed may still be writing the first one, and no row
+		// would lead to it afterwards.
+		let resource = row
+			.secret_resource
+			.clone()
+			.unwrap_or_else(|| store.oauth_client_resource(row.id));
+		outside
+			.exclusive(async || {
+				for version in store.versions(&row.tenant, &resource).await? {
+					store.destroy(&row.tenant, &version).await?;
+				}
+				store.delete(&row.tenant, &resource).await
+			})
+			.await
+	}
+	/// Finishes what a change or a retirement of `row` left when it stopped: a
+	/// version it wrote and did not pin, or a secret it was deleting. `row` was
+	/// read without a reservation, so the client is reserved before anything is
+	/// removed, and one that is in use is left to its change. Returns whether
+	/// something was cleaned.
+	pub async fn settle(
+		&self,
+		outside: &mut OutsideTx,
+		row: &OAuthClient,
+		retiring: bool,
+	) -> Result<bool> {
+		if !retiring {
+			let (Some(resource), Some(store)) = (&row.secret_resource, &self.store) else {
+				return Ok(false);
+			};
+			let versions = outside
+				.exclusive(async || store.versions(&row.tenant, resource).await)
+				.await?;
+			if versions
+				.iter()
+				.all(|version| Some(version) == row.pinned_version.as_ref())
+			{
+				return Ok(false);
+			}
+		}
+		let (id, change) = (row.id, Uuid::now_v7());
+		let current = self
+			.with_tenant_scope(outside, &row.tenant, move |tx| {
+				Box::pin(async move {
+					let row = tx.clients().await?.into_iter().find(|row| row.id == id);
+					Ok(match row {
+						Some(row)
+							if tx.begin_change(id, change, retiring).await?
+								== ChangeStart::Started =>
+						{
+							Some(row)
+						}
+						_ => None,
+					})
+				})
+			})
+			.await?;
+		let Some(current) = current else {
+			return Ok(false);
+		};
+		if retiring {
+			self.remove(outside, &current, change).await?;
+			return Ok(true);
+		}
+		let cleaned = self.cleanup_unpinned(outside, &current, change).await;
+		if outside.is_usable() {
+			self.release(outside, &current, change).await;
+		}
+		cleaned.map(|()| true)
 	}
 	pub async fn retire_subject(
 		&self,
@@ -492,7 +672,7 @@ impl Service {
 		subject: Option<&str>,
 	) -> Result<()> {
 		let subject = subject.map(str::to_owned);
-		let rows = self
+		let ids = self
 			.with_tenant_scope(outside, tenant, move |tx| {
 				Box::pin(async move {
 					Ok(tx
@@ -502,17 +682,44 @@ impl Service {
 						.filter(|row| {
 							subject.is_none() || row.owner.as_deref() == subject.as_deref()
 						})
+						.map(|row| row.id)
 						.collect::<Vec<_>>())
 				})
 			})
 			.await?;
-		for row in rows {
-			self.destroy(&row).await?;
-			let id = row.id;
-			self.with_tenant_scope(outside, tenant, move |tx| {
-				Box::pin(async move { tx.remove_client(id).await })
-			})
-			.await?;
+		for id in ids {
+			let change = Uuid::now_v7();
+			let mut polls = 0;
+			let row = loop {
+				// Read with the reservation: a change that just ended may have
+				// given the client its first secret.
+				let started = self
+					.with_tenant_scope(outside, tenant, move |tx| {
+						Box::pin(async move {
+							let Some(row) =
+								tx.clients().await?.into_iter().find(|row| row.id == id)
+							else {
+								return Ok(None);
+							};
+							Ok(Some((tx.begin_change(id, change, true).await?, row)))
+						})
+					})
+					.await?;
+				match started {
+					None => break None,
+					Some((ChangeStart::Busy, _)) if polls < RETIRE_POLLS => {
+						polls += 1;
+						tokio::time::sleep(RETIRE_POLL).await;
+					}
+					Some((start, row)) => {
+						start.require()?;
+						break Some(row);
+					}
+				}
+			};
+			if let Some(row) = row {
+				self.remove(outside, &row, change).await?;
+			}
 		}
 		Ok(())
 	}
@@ -541,6 +748,7 @@ impl Service {
 			canonical_resource(resource).map_err(|error| Error::Invalid(error.to_string()))?;
 		let scopes = admissible_scopes(&scopes, None, None, None)
 			.map_err(|error| Error::Invalid(error.to_string()))?;
+		let tenant_owned = tenant.to_owned();
 		self.with_tenant_scope(outside, tenant, move |tx| {
 			Box::pin(async move {
 				let current = tx.ceiling(&resource).await?;
@@ -548,7 +756,7 @@ impl Service {
 					return Err(Error::Conflict("stale scope ceiling revision".into()));
 				}
 				let row = ScopeCeiling {
-					tenant: tenant.into(),
+					tenant: tenant_owned,
 					resource,
 					scopes,
 					updated_at: Utc::now(),

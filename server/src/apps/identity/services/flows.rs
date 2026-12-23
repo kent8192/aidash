@@ -185,6 +185,7 @@ async fn stop_producers(
 				grant,
 				match outcome {
 					Ok(outcome) => stopped(grant, outcome),
+					Err(error) if !outside.is_usable() => return Err(error),
 					Err(error) => failed(grant, error),
 				},
 			);
@@ -239,17 +240,19 @@ impl TenantAdministrations {
 							allowed = true;
 							break;
 						}
-						Ok(false) | Err(Error::Forbidden) => {}
+						Ok(false) | Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {}
 						Err(error) => return Err(error),
 					},
-					Err(Error::Forbidden | Error::NotFound(_)) => {}
+					Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {}
 					Err(error) => return Err(error),
 				}
 			}
 			if !allowed {
 				allowed = match may_control_remote_root(access, &tenant, root).await {
 					Ok(allowed) => allowed,
-					Err(Error::Forbidden | Error::NotFound(_)) => false,
+					Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
+						false
+					}
 					Err(error) => return Err(error),
 				};
 			}
@@ -267,7 +270,8 @@ impl TenantAdministrations {
 		})
 		.await?;
 		let scope = TenancyScope::tenant(&tenant)?;
-		crate::apps::execution::models::subnode_journal::batch::transaction!(
+		crate::apps::execution::models::subnode_journal::batch::transaction_with!(
+			outside,
 			&f.store.pool,
 			&scope,
 			async |tx| {
@@ -282,7 +286,7 @@ impl TenantAdministrations {
 						.and_where(Expr::col("id").eq(Expr::value(root)))
 						.to_string(PostgresQueryBuilder),
 				)
-				.scalar_optional(&mut *tx)
+				.scalar_optional(&mut **tx)
 				.await?;
 				let Some(root_thread_id) = row else {
 					return Ok(());
@@ -340,6 +344,10 @@ impl TenantAdministrations {
 					Ok(())
 				})
 				.await;
+			let ended = match ended {
+				Err(error) if !outside.is_usable() => return Err(error),
+				ended => ended,
+			};
 			for id in ids {
 				subnodes.push(match &ended {
 					Ok(()) => stopped(id, StopOutcome::Stopped),

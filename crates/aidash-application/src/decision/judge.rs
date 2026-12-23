@@ -215,7 +215,7 @@ impl DecisionGate<'_> {
 			{
 				Ok(answered) => {
 					return self
-						.conclude(judged, &config, failed_routes, Ok(answered))
+						.conclude(outside, judged, &config, failed_routes, Ok(answered))
 						.await
 						.map(|evidence| Ruling::Decided(Box::new(evidence)));
 				}
@@ -258,13 +258,14 @@ impl DecisionGate<'_> {
 		) {
 			return Ok(Ruling::AllowanceSpent);
 		}
-		self.conclude(judged, &config, failed_routes, Err(unanswered))
+		self.conclude(outside, judged, &config, failed_routes, Err(unanswered))
 			.await
 			.map(|evidence| Ruling::Decided(Box::new(evidence)))
 	}
 
 	async fn conclude(
 		&self,
+		outside: &mut crate::OutsideTx,
 		judged: &Judgement<'_>,
 		config: &DeciderConfig,
 		failed_routes: Vec<u32>,
@@ -321,7 +322,7 @@ impl DecisionGate<'_> {
 			attempts,
 		};
 		evidence.validate()?;
-		self.journal.commit_approval(&evidence).await?;
+		self.journal.commit_approval(outside, &evidence).await?;
 		Ok(evidence)
 	}
 
@@ -332,7 +333,7 @@ impl DecisionGate<'_> {
 	/// Epoch scopes rather than crossing a `'static` `JoinSet` spawn. Notes
 	/// merge in call order, stale adoption is refused even when a batch
 	/// swallowed the error locally, and failures keep priority
-	/// (non-external > placement contention > external > outage).
+	/// (spent allowance > non-external > placement contention > external > outage).
 	#[allow(clippy::too_many_arguments)]
 	async fn judge_route(
 		&self,
@@ -356,7 +357,7 @@ impl DecisionGate<'_> {
 		)?;
 		let state_digest = digest(&built.state);
 		let id = dispatch::decision_id(input, &state_digest, 0, index);
-		let recovered = self.journal.recover(id, input.boundary).await?;
+		let recovered = self.journal.recover(outside, id, input.boundary).await?;
 		dispatch::validate_recovered_identity(
 			input,
 			id,
@@ -445,6 +446,9 @@ impl DecisionGate<'_> {
 			stop: true,
 			error: Error::VisibilityChanged,
 		})?;
+		// No other failure may hide a spent allowance: the caller then leaves the
+		// call to a person and records no decision.
+		let mut allowance_failure: Option<Error> = None;
 		let mut non_external_failure: Option<Error> = None;
 		let mut placement_failure: Option<Error> = None;
 		let mut external_failure: Option<Error> = None;
@@ -468,7 +472,9 @@ impl DecisionGate<'_> {
 			}
 			if let Some((_, error)) = batch.failure {
 				unavailable &= batch.next_route;
-				if matches!(error, Error::DeciderOutage) {
+				if matches!(error, Error::Context(Failure::DeciderCallsExhausted)) {
+					allowance_failure = Some(error);
+				} else if matches!(error, Error::DeciderOutage) {
 					if outage_failure.is_none() {
 						outage_failure = Some(error);
 					}
@@ -485,7 +491,8 @@ impl DecisionGate<'_> {
 				}
 			}
 		}
-		if let Some(error) = non_external_failure
+		if let Some(error) = allowance_failure
+			.or(non_external_failure)
 			.or(placement_failure)
 			.or(external_failure)
 			.or(outage_failure)

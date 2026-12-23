@@ -55,6 +55,8 @@ impl TenantAdministrations {
 				task_model: input.task_model,
 				playbooks: super::interaction::StartPlaybooks::Configurator,
 				scratch_space_id: None,
+				correction: None,
+				share_intended: false,
 			},
 		)
 		.await
@@ -141,7 +143,7 @@ impl TenantAdministrations {
 		administrator: &TenantAdministrator,
 		result: Result<T>,
 	) -> Result<T> {
-		if matches!(result, Err(Error::Forbidden)) {
+		if matches!(result, Err(Error::Forbidden | Error::ForbiddenBecause(_))) {
 			administrator
 				.record_denial(&self.runtime.store.pool)
 				.await?;
@@ -306,6 +308,7 @@ impl TenantAdministrations {
 				},
 				input.groups.clone(),
 				&actor,
+				None,
 				digest(&random_secret()),
 				policy.clone(),
 			)
@@ -347,6 +350,7 @@ impl TenantAdministrations {
 			&self.runtime.store.pool,
 			id,
 			&AdministrationActor::TenantAdministrator(administrator.clone()),
+			None,
 			idle_seconds,
 		)
 		.await;
@@ -383,6 +387,7 @@ impl TenantAdministrations {
 			id,
 			input.expected_revision,
 			&actor,
+			None,
 		)
 		.await;
 		self.finish(&administrator, result).await?;

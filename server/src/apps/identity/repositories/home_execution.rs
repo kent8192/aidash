@@ -28,8 +28,8 @@ use aidash_domain::{
 };
 use async_trait::async_trait;
 use reinhardt::query::{
-	Alias, ColumnRef, ColumnRef::Asterisk, Expr, ExprTrait as _, LockType, PostgresQueryBuilder,
-	Query, QueryStatementBuilder as _, SimpleExpr,
+	Alias, ColumnRef, ColumnRef::Asterisk, Expr, ExprTrait as _, PostgresQueryBuilder, Query,
+	QueryStatementBuilder as _, SimpleExpr,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -78,26 +78,20 @@ pub(crate) struct Scope {
 	pub(crate) chain: Option<Vec<String>>,
 }
 pub(crate) async fn binding(access: &mut Access, grant: Uuid) -> NativeResult<Option<BindingRow>> {
-	Ok({
-		let query_bind_1 = grant;
-		crate::database::native::query_as(
-			&Query::select()
-				.column(ColumnRef::Asterisk)
-				.from(Alias::new("authorization_remote_execution"))
-				.and_where(
-					reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("grant_id"))).eq(
-						SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						),
-					),
-				)
-				.lock(LockType::Share)
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_optional(&mut **access.tx)
-		.await?
-	})
+	let query = Query::select()
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("authorization_remote_execution"))
+		.and_where(Expr::col(Alias::new("grant_id")).eq(Expr::value(grant)))
+		.to_owned();
+	crate::database::lock_order::queries::query_optional_as(
+		&mut **access.tx,
+		crate::database::lock_order::LockResource::AuthorizationRemoteExecution,
+		vec![crate::database::lock_order::LockKey::Uuid(grant)],
+		crate::database::lock_order::LockMode::Share,
+		None,
+		query,
+	)
+	.await
 }
 #[async_trait]
 impl HomeScope for Scope {
@@ -145,13 +139,22 @@ impl HomeScope for Scope {
 			.map_err(Into::into)
 	}
 	async fn control_task(&mut self, id: Uuid, lock: bool) -> Result<Option<Task>> {
-		let mut select = Query::select();
-		select
+		let select = Query::select()
 			.column(Asterisk)
 			.from(Alias::new("tasks"))
-			.and_where(Expr::col("id").eq(Expr::value(id)));
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.to_owned();
 		if lock {
-			select.lock(LockType::Update);
+			return crate::database::lock_order::queries::query_optional_record(
+				&mut **self.access.tx,
+				crate::database::lock_order::LockResource::Tasks,
+				vec![crate::database::lock_order::LockKey::Uuid(id)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				select,
+			)
+			.await
+			.map_err(Into::into);
 		}
 		crate::database::query_as(&select.to_string(PostgresQueryBuilder))
 			.fetch_optional(&mut **self.access.tx)
@@ -236,7 +239,7 @@ impl HomeScope for Scope {
 				"human.answer",
 			)
 			.await?;
-		super::remote_commands::humans::answer(
+		let answered = super::remote_commands::humans::answer(
 			&mut **self.access.tx,
 			grant,
 			admission,
@@ -244,8 +247,17 @@ impl HomeScope for Scope {
 			response,
 			&self.access.identity.subject,
 		)
-		.await
-		.map_err(Into::into)
+		.await?;
+		if request.response.is_none() && self.is_human() {
+			crate::apps::knowledge::services::memory_edit::confirmed(
+				&self.runtime.store,
+				&mut self.access,
+				&answered,
+				Some(grant),
+			)
+			.await?;
+		}
+		Ok(answered)
 	}
 	async fn requester_grant(&mut self, task: Uuid, id: Uuid) -> Result<Option<Grant>> {
 		let result: NativeResult<Option<GrantRow>> = async {
@@ -693,6 +705,9 @@ impl HomeScope for Scope {
 				TaskStatus::Cancelled,
 				admission,
 				crate::store::TerminalRunMessageInputs::Keys(keys),
+				&crate::apps::execution::repositories::settlement::terminal::Ending::cancelled(
+					aidash_domain::settlement::CancelReason::RequesterCancelled,
+				),
 			)
 			.await
 			.map_err(Into::into)
@@ -782,13 +797,12 @@ impl HomeRepository for Repository {
 			return Err(NativeError::Forbidden.into());
 		};
 		let access = if let Some(run) = &self.worker {
-			crate::apps::identity::services::execution::access_for_run(
+			crate::apps::identity::services::execution::required_access_for_run(
 				&self.runtime.store,
 				run,
 				true,
 			)
 			.await?
-			.ok_or(NativeError::Forbidden)?
 		} else {
 			let mut access = Access::begin(&self.runtime.store, identity).await?;
 			if let Some(chain) = &self.chain {
@@ -981,12 +995,14 @@ async fn cancel_grant(
 							.eq(Expr::value(format!("{}/{}", f.config.deployment, node)))),
 				);
 			}
-			let grant: GrantRow = crate::database::native::query_as(
-				&select
-					.lock(LockType::Update)
-					.to_string(PostgresQueryBuilder),
+			let grant: GrantRow = crate::database::lock_order::queries::query_one_as(
+				&mut **tx,
+				crate::database::lock_order::LockResource::AuthorizationRemoteGrants,
+				vec![crate::database::lock_order::LockKey::Uuid(id)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				select,
 			)
-			.fetch_one(&mut **tx)
 			.await?;
 			if !grant.revoked {
 				crate::apps::identity::repositories::remote_grants::persistence::revoke_for_node_in(
@@ -997,16 +1013,20 @@ async fn cancel_grant(
 				)
 				.await?;
 			}
-			let bound: Option<BindingRow> = crate::database::native::query_as(
-				&Query::select()
-					.column(Asterisk)
-					.from(Alias::new("authorization_remote_execution"))
-					.and_where(Expr::col("grant_id").eq(Expr::value(id)))
-					.lock(LockType::Update)
-					.to_string(PostgresQueryBuilder),
-			)
-			.fetch_optional(&mut **tx)
-			.await?;
+			let bound: Option<BindingRow> =
+				crate::database::lock_order::queries::query_optional_as(
+					&mut *tx,
+					crate::database::lock_order::LockResource::AuthorizationRemoteExecution,
+					vec![crate::database::lock_order::LockKey::Uuid(id)],
+					crate::database::lock_order::LockMode::Update,
+					None,
+					Query::select()
+						.column(Asterisk)
+						.from(Alias::new("authorization_remote_execution"))
+						.and_where(Expr::col("grant_id").eq(Expr::value(id)))
+						.to_owned(),
+				)
+				.await?;
 			Ok((grant, bound))
 		})
 		.await?;
@@ -1056,15 +1076,18 @@ async fn cancel_grant(
 		.scoped_with(outside, &scope, async |tx| {
 			crate::authorization::Authorization::load_with_mode(tx, tenant, true).await?;
 			crate::transactions::gate::read_in(tx).await?;
-			let task: Task = crate::database::query_as(
-				&Query::select()
+			let task: Task = crate::database::lock_order::queries::query_one_record(
+				&mut *tx,
+				crate::database::lock_order::LockResource::Tasks,
+				vec![crate::database::lock_order::LockKey::Uuid(grant.task_id)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				Query::select()
 					.column(Asterisk)
 					.from(Alias::new("tasks"))
 					.and_where(Expr::col("id").eq(Expr::value(grant.task_id)))
-					.lock(LockType::Update)
-					.to_string(PostgresQueryBuilder),
+					.to_owned(),
 			)
-			.fetch_one(&mut **tx)
 			.await?;
 			// The matching remote Run is terminal even if the Task was reassigned.
 			super::remote_commands::humans::close_for_run(tx.as_mut(), id, bound.admission_id)
@@ -1104,6 +1127,10 @@ async fn cancel_grant(
 						TaskStatus::Cancelled,
 						bound.admission_id,
 						crate::store::TerminalRunMessageInputs::Keys(&keys),
+				// The grant this Run worked under was revoked.
+				&crate::apps::execution::repositories::settlement::terminal::Ending::cancelled(
+					aidash_domain::settlement::CancelReason::AuthorityRevoked,
+				),
 					)
 					.await?;
 				crate::database::native::query(

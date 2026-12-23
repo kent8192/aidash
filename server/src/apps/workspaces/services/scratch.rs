@@ -284,14 +284,12 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 						let space = app::read(&mut scope, id, now).await?;
 						let administrator = administers(&mut scope, &space).await;
 						let layers =
-							inspection::prepare_list(&f.store, scope.access, id, administrator)
-								.await?;
+							inspection::prepare_list(scope.access, id, administrator).await?;
 						return Ok(Response::Layers(id, layers));
 					}
 					Operation::SystemChanges(id, task) => {
 						app::read(&mut scope, id, now).await?;
 						let plan = inspection::prepare_system_changes(
-							&f.store,
 							scope.access.tx.native_mut(),
 							id,
 							task,
@@ -387,11 +385,15 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 	match response {
 		Response::Ready(value) => Ok(value),
 		Response::Limits(mut limits) => {
-			limits.cluster_free_bytes =
-				crate::apps::execution::repositories::task_pods::cluster::largest_free_bytes(
-					&f.store,
-				)
-				.await;
+			limits.cluster_free_bytes = crate::database::provider_io::run_owner(
+				crate::database::provider_io::run_root(async |outside| {
+					crate::apps::execution::repositories::task_pods::cluster::largest_free_bytes(
+						outside, &f.store,
+					)
+					.await
+				}),
+			)
+			.await;
 			Ok(serde_json::to_value(limits)?)
 		}
 		Response::Layers(id, layers) => Ok(serde_json::to_value(
@@ -655,19 +657,22 @@ pub(crate) async fn allocation(
 		async |outside| {
 			authorize_generation(outside, f, &identity, id, generation).await?;
 			let runner = crate::bootstrap::operation_runner(&f.store)?;
-			runner
+			let value = runner
 				.request(
 					outside,
 					"POST",
 					"/v2/pods/health",
 					Some(&json!({"scratch_space_id": id})),
 				)
-				.await
+				.await;
+			// The Space may have been wiped, or the person's access withdrawn,
+			// while the Runner answered.
+			authorize_generation(outside, f, &identity, id, generation).await?;
+			Ok::<_, Error>(value?)
 		},
 	))
-	.await;
-	authorize_generation(f, &identity, id, generation).await?;
-	Ok(serde_json::from_value(value?)?)
+	.await?;
+	Ok(serde_json::from_value(value)?)
 }
 
 async fn record_system_reset_in(
@@ -677,10 +682,7 @@ async fn record_system_reset_in(
 	policy: &crate::config::ScratchOperatorPolicy,
 ) -> Result<Uuid> {
 	use crate::apps::execution::repositories::{core_records, sessions};
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, QueryStatementBuilder as _,
-		types::PgBinOper,
-	};
+	use reinhardt::query::{Alias, Expr, ExprTrait as _, types::PgBinOper};
 
 	let mut services = NativeScratchServices { policy };
 	let mut scope = ScratchAdapter {
@@ -703,8 +705,13 @@ async fn record_system_reset_in(
 		"generation": input.generation,
 	});
 	let tenant = access.identity.tenant.clone();
-	let existing: Option<Uuid> = crate::database::native::query_scalar(
-		&sessions::select("core_records")
+	let existing: Option<Uuid> = crate::database::lock_order::scalar_optional(
+		&mut **access.tx,
+		crate::database::lock_order::LockResource::CoreRecords,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		sessions::select("core_records")
 			.clear_selects()
 			.column(Alias::new("id"))
 			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
@@ -715,10 +722,8 @@ async fn record_system_reset_in(
 				Expr::value(payload.clone()),
 			))
 			.limit(1)
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.scalar_optional(&mut **access.tx)
 	.await?;
 	if let Some(record_id) = existing {
 		return Ok(record_id);
@@ -835,9 +840,10 @@ mod tests {
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
 	use crate::apps::identity::services::identity::SubjectIdentity;
+	use crate::database::provider_io::{run_owner, run_root};
 	use crate::store::Store;
 	use aidash_domain::nodes::DeploymentId;
-	use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
+	use reinhardt::query::ExprTrait as _;
 	use rstest::rstest;
 	use std::sync::Arc;
 	use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -961,8 +967,9 @@ mod tests {
 
 		let store_call = store.clone();
 		let pod_uid = input.pod_uid;
-		let call =
-			tokio::spawn(async move { send_system_reset(&store_call, space_id, pod_uid).await });
+		let call = tokio::spawn(run_owner(run_root(async move |outside| {
+			send_system_reset(outside, &store_call, space_id, pod_uid).await
+		})));
 		entered.notified().await;
 
 		// While the Runner call is in flight, the request is already committed as
@@ -974,29 +981,36 @@ mod tests {
 			.unwrap();
 		assert_eq!(state, "requested");
 		let mut check_tx = db.begin_in(&scope).await;
-		let (sql, values) = reinhardt::query::Query::select()
-			.column(reinhardt::query::Alias::new("id"))
-			.from(reinhardt::query::Alias::new("scratch_spaces"))
-			.and_where(
-				reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(space_id)),
-			)
-			.lock(reinhardt::query::LockType::NoKeyUpdate)
-			.lock_behavior(reinhardt::query::LockBehavior::Nowait)
-			.build(reinhardt::query::PostgresQueryBuilder);
-		let locked = check_tx
-			.fetch_optional(&sql, reinhardt::db::orm::execution::convert_values(values))
-			.await;
+		let locked = crate::database::lock_order::query_optional(
+			check_tx.as_mut(),
+			crate::database::lock_order::LockResource::ScratchSpaces,
+			vec![crate::database::lock_order::LockKey::Uuid(space_id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			Some(crate::database::lock_order::NonBlocking::Nowait),
+			reinhardt::query::Query::select()
+				.column(reinhardt::query::Alias::new("id"))
+				.from(reinhardt::query::Alias::new("scratch_spaces"))
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(space_id)),
+				)
+				.to_owned(),
+			None,
+		)
+		.await
+		.map(|row| row.is_some());
 		assert!(
-			matches!(locked, Ok(Some(_))),
+			matches!(locked, Ok(true)),
 			"scratch_spaces lock must not be held during Runner call: {locked:?}"
 		);
 		check_tx.rollback().await.unwrap();
 
 		release.notify_one();
 		call.await.unwrap().unwrap();
-		mark_system_reset_sent(&store, "acme", record_id)
-			.await
-			.unwrap();
+		run_owner(run_root(async |outside| {
+			mark_system_reset_sent(outside, &store, "acme", record_id).await
+		}))
+		.await
+		.unwrap();
 
 		let state: String = sqlx::query_scalar("SELECT state FROM core_records WHERE id = $1")
 			.bind(record_id)

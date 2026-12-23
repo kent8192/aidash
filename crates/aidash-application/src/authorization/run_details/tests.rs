@@ -72,9 +72,8 @@ fn repository() -> Repository {
 				ledger_worker_ready: true,
 				control_revision: 0,
 				control_source: Default::default(),
-				error: None,
+				causes: Default::default(),
 				lease_owner: None,
-				lease_until: None,
 				updated_at: Utc::now(),
 			},
 			context: serde_json::to_value(Context::default()).unwrap(),
@@ -240,14 +239,18 @@ async fn authorized_inspection_preserves_the_native_page_and_projection(
 	repository: Repository,
 	#[case] offset: u64,
 ) {
-	let details = inspect(
-		&repository,
-		id(1),
-		InspectionPage {
-			offset,
-			..Default::default()
-		},
-	)
+	let details = test_root(async |outside| {
+		inspect(
+			&repository,
+			outside,
+			id(1),
+			InspectionPage {
+				offset,
+				..Default::default()
+			},
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(details.run.id, id(1));

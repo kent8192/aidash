@@ -142,6 +142,88 @@ async fn request_review_for(
 	Ok(aidash_application::authorization::catalog::review::review(&mut scope, root).await?)
 }
 
+/// Reviews belong to one authority transaction. The pending list, count and
+/// App decisions all require the same live closure and visible approval item.
+#[derive(Default)]
+pub(crate) struct PendingReviews {
+	reviews: std::collections::BTreeMap<(String, String, String), ApprovalReview>,
+}
+
+impl PendingReviews {
+	pub(crate) async fn pending(
+		&mut self,
+		access: &mut Access,
+		f: &Federation,
+		request: &ApprovalRequest,
+	) -> Result<Option<&ApprovalReview>> {
+		Ok(self
+			.current(access, f, request)
+			.await?
+			.filter(|review| !review.ready && review.items.iter().any(ReviewItem::awaits_approver)))
+	}
+
+	/// A recorded approval pointer still requires a readable, unchanged
+	/// closure and approval authority over a visible item, even after fulfilment.
+	pub(crate) async fn pointer_visible(
+		&mut self,
+		access: &mut Access,
+		f: &Federation,
+		request: &ApprovalRequest,
+	) -> Result<bool> {
+		Ok(request.state != RequestState::Stale
+			&& self
+				.current(access, f, request)
+				.await?
+				.is_some_and(|review| review.items.iter().any(|item| item.can_approve)))
+	}
+
+	async fn current(
+		&mut self,
+		access: &mut Access,
+		f: &Federation,
+		request: &ApprovalRequest,
+	) -> Result<Option<&ApprovalReview>> {
+		let key = (
+			request.node.as_str().to_owned(),
+			request.root.id.clone(),
+			request.root.version.clone(),
+		);
+		let review = match self.reviews.entry(key) {
+			std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+			std::collections::btree_map::Entry::Vacant(entry) => {
+				// The caller may be rechecking a Run on another Node.
+				let previous = (
+					access.node.clone(),
+					access.node_address.clone(),
+					std::mem::take(&mut access.approved_catalog),
+				);
+				let current = request_review_for(
+					access,
+					&f.store,
+					&f.config.deployment,
+					&request.node,
+					&request.root,
+				)
+				.await;
+				(access.node, access.node_address, access.approved_catalog) = previous;
+				match current {
+					Ok(current) => entry.insert(current),
+					Err(
+						Error::Forbidden
+						| Error::ForbiddenBecause(_)
+						| Error::NotFound(_)
+						| Error::Invalid(_),
+					) => {
+						return Ok(None);
+					}
+					Err(error) => return Err(error),
+				}
+			}
+		};
+		Ok((request.closure_digest == review.closure_digest).then_some(&*review))
+	}
+}
+
 /// Record stopping carry as a new revision without changing approval or lineage.
 /// Each Node's row needs `catalog.approve` on that Node, as an approval does.
 /// It leaves `access` on `node`.
@@ -571,9 +653,7 @@ async fn request_mail_recipients(
 		.await
 		{
 			Ok(eligible) => eligible,
-			Err(error) if crate::database::native::is_unconfirmed_disposal(&error) => {
-				return Err(error);
-			}
+			Err(error) if !outside.is_usable() => return Err(error),
 			Err(_) => continue,
 		};
 		if eligible {
@@ -702,7 +782,12 @@ pub(crate) async fn refresh_requests_on_node(
 		let root = crate::registry::EntityRef { id, version };
 		let current = match request_review_for(access, store, deployment, node, &root).await {
 			Ok(current) => current,
-			Err(Error::Forbidden | Error::NotFound(_) | Error::Invalid(_)) => continue,
+			Err(
+				Error::Forbidden
+				| Error::ForbiddenBecause(_)
+				| Error::NotFound(_)
+				| Error::Invalid(_),
+			) => continue,
 			Err(error) => return Err(error),
 		};
 		refresh_requests_for_review(access, &identity.tenant, node, &root, &current, &actor)
@@ -1419,7 +1504,7 @@ impl PolicyAdministration {
 			.await
 			{
 				Ok(current) => current,
-				Err(Error::Forbidden | Error::NotFound(_)) => return Err(Error::Forbidden),
+				Err(Error::NotFound(_)) => return Err(Error::Forbidden),
 				Err(error) => return Err(error),
 			};
 			if current.ready {
@@ -1489,7 +1574,12 @@ impl PolicyAdministration {
 					{
 						Ok(current) => Some(current),
 						// An unreviewable root still lists, without a review.
-						Err(Error::Forbidden | Error::NotFound(_) | Error::Invalid(_)) => None,
+						Err(
+							Error::Forbidden
+							| Error::ForbiddenBecause(_)
+							| Error::NotFound(_)
+							| Error::Invalid(_),
+						) => None,
 						Err(error) => return Err(error),
 					}
 				} else {
@@ -1525,50 +1615,16 @@ impl PolicyAdministration {
 			let mut offset = 0u64;
 			let mut matched = 0u64;
 			let mut views = vec![];
-			let mut reviews: std::collections::BTreeMap<(String, String, String), ApprovalReview> =
-				std::collections::BTreeMap::new();
+			let mut reviews = PendingReviews::default();
 			loop {
 				let rows =
 					requests::open_page(&mut access.tx, &tenant, page.node.as_ref(), offset, BATCH)
 						.await?;
 				let count = rows.len() as u64;
 				for request in rows {
-					let key = (
-						request.node.as_str().to_owned(),
-						request.root.id.clone(),
-						request.root.version.clone(),
-					);
-					let current = if let Some(current) = reviews.get(&key) {
-						current.clone()
-					} else {
-						let current = match request_review_for(
-							access,
-							&f.store,
-							&f.config.deployment,
-							&request.node,
-							&request.root,
-						)
-						.await
-						{
-							Ok(current) => current,
-							// Nobody can act on an unreviewable root, so it
-							// does not fail the whole queue.
-							Err(Error::Forbidden | Error::NotFound(_) | Error::Invalid(_)) => {
-								continue;
-							}
-							Err(error) => return Err(error),
-						};
-						reviews.insert(key, current.clone());
-						current
-					};
-					// Derived, never written: a stale closure or a ready review
-					// leaves the pending list.
-					if request.closure_digest != current.closure_digest || current.ready {
-						continue;
-					}
-					if current.items.iter().any(ReviewItem::awaits_approver) {
+					if let Some(current) = reviews.pending(access, &f, &request).await? {
 						if matched >= page.offset {
-							views.push(request_view(&request, Some(&current)));
+							views.push(request_view(&request, Some(current)));
 						}
 						matched += 1;
 						if views.len() as u64 > limit {
@@ -1639,8 +1695,7 @@ impl PolicyAdministration {
 			}
 			let mut offset = 0;
 			let mut count = 0;
-			let mut reviews =
-				std::collections::BTreeMap::<(String, String, String), ApprovalReview>::new();
+			let mut reviews = PendingReviews::default();
 			loop {
 				let rows =
 					requests::open_page(&mut access.tx, &tenant, None, offset, BATCH).await?;
@@ -1649,35 +1704,7 @@ impl PolicyAdministration {
 					if !live_nodes.contains(&request.node) {
 						continue;
 					}
-					let key = (
-						request.node.as_str().to_owned(),
-						request.root.id.clone(),
-						request.root.version.clone(),
-					);
-					let review = if let Some(review) = reviews.get(&key) {
-						review.clone()
-					} else {
-						let review = match request_review_for(
-							access,
-							&f.store,
-							&f.config.deployment,
-							&request.node,
-							&request.root,
-						)
-						.await
-						{
-							Ok(review) => review,
-							Err(Error::Forbidden | Error::NotFound(_) | Error::Invalid(_)) => {
-								continue;
-							}
-							Err(error) => return Err(error),
-						};
-						reviews.insert(key, review.clone());
-						review
-					};
-					if request.closure_digest == review.closure_digest
-						&& !review.ready && review.items.iter().any(ReviewItem::awaits_approver)
-					{
+					if reviews.pending(access, &f, &request).await?.is_some() {
 						count += 1;
 					}
 				}
@@ -2205,13 +2232,15 @@ impl PolicyAdministration {
 			if identity.subject != input.subject || identity.http_session.is_some() {
 				return Err(Error::Forbidden);
 			}
-			let (mut access, mut lease) = routes.issuer(&identity).await?;
+			let mut issuer = routes
+				.issuer(&identity, super::credential_cells::Beside::Nothing)
+				.await?;
 			let result = async {
 				let name = aidash_domain::tenancy::TenantName::new(&tenant)?;
 				let token = aidash_domain::identity::credentials::subject_token(&name);
 				let credential =
 					crate::apps::identity::models::AuthorizationCredential::issue_child(
-						&mut **lease.as_mut().unwrap_or(&mut access.tx),
+						issuer.credential()?,
 						identity.credential_id,
 						&tenant,
 						&identity.subject,
@@ -2222,40 +2251,41 @@ impl PolicyAdministration {
 				Ok(IssuedCredential { credential, token })
 			}
 			.await;
-			if result.is_ok()
-				&& let Some(tx) = lease
-			{
-				tx.commit().await?;
-			}
-			return access.finish(result).await;
+			return issuer.finish(result).await;
 		}
 		if origin.is_none() {
 			let identity = tenant_subject(actor, &tenant)?;
 			if identity.http_session.is_some() {
 				return Err(Error::Forbidden);
 			}
-			let (mut access, mut lease) = routes.issuer(&identity).await?;
+			let mut issuer = routes
+				.issuer(
+					&identity,
+					super::credential_cells::Beside::Subject(&input.subject),
+				)
+				.await?;
 			let result = async {
 				use crate::apps::identity::models::{
 					AuthorizationCredential, DashboardMapping, Tenant,
 				};
 				use aidash_domain::policy::SubjectKind;
-				let issuer = AuthorizationCredential::objects()
+				let held = AuthorizationCredential::objects()
 					.filter(AuthorizationCredential::field_id().eq(identity.credential_id))
-					.all_with_executor(&mut **lease.as_mut().unwrap_or(&mut access.tx))
+					.all_with_executor(issuer.credential()?)
 					.await
 					.map_err(FrameworkError::from)?
 					.pop()
 					.ok_or(Error::Unauthorized)?;
+				let access = &mut issuer.access;
 				let issuer_kind = access
 					.snapshot
 					.bundle
 					.subjects
 					.get(&identity.subject)
 					.map(|s| s.kind.clone());
-				if issuer.mapping_id.is_some()
-					|| issuer.parent_id.is_some()
-					|| issuer.issued_by == "dashboard-oidc"
+				if held.mapping_id.is_some()
+					|| held.parent_id.is_some()
+					|| held.issued_by == "dashboard-oidc"
 					|| !matches!(issuer_kind, Some(SubjectKind::Service | SubjectKind::Agent))
 				{
 					return Err(Error::Forbidden);
@@ -2318,10 +2348,9 @@ impl PolicyAdministration {
 				)?;
 				let name = aidash_domain::tenancy::TenantName::new(&tenant)?;
 				let token = aidash_domain::identity::credentials::subject_token(&name);
-				let credential = routes
+				let credential = issuer
 					.issue(
-						&mut **access.tx,
-						&access.snapshot,
+						&routes,
 						super::credential_cells::Issuance {
 							tenant: &tenant,
 							subject: &input.subject,
@@ -2335,7 +2364,7 @@ impl PolicyAdministration {
 				Ok(IssuedCredential { credential, token })
 			}
 			.await;
-			return access.finish(result).await;
+			return issuer.finish(result).await;
 		}
 		TenantAdministrations { runtime: f.clone() }
 			.run(actor, origin, &tenant, async |administrator| {
@@ -2440,18 +2469,35 @@ impl PolicyAdministration {
 		}
 		let warnings = PolicyWarning::for_bundle(&input.bundle);
 		let snapshot = if matches!(actor, Actor::DeploymentAdministrator) {
-			let origin = origin.as_ref().ok_or(Error::Forbidden)?;
+			let origin = crate::dashboard_auth::required_origin(origin.as_ref())?;
 			let revision_actor = format!("deployment_administrator:oidc:{}", origin.identity_id);
+			aidash_application::authorization::validate_replacement(
+				&tenant,
+				input.expected_revision,
+				&input.bundle,
+				&revision_actor,
+			)?;
 			// A Tenant without a root record is refused with 404: only the Tenant
 			// creation API makes Tenants (ADR 0050).
-			control_service(f.clone())
-				.replace(
-					&tenant,
-					input.expected_revision,
-					input.bundle,
-					&revision_actor,
-				)
-				.await?
+			let scope = aidash_application::tenancy::TenancyScope::tenant(&tenant)?;
+			let bundle = input.bundle;
+			let expected_revision = input.expected_revision;
+			let revision = f
+				.store
+				.control_pool
+				.scoped_with(outside, &scope, async |tx| {
+					origin.require_deployment_administrator(tx, true).await?;
+					crate::apps::identity::repositories::replace_policy_in(
+						tx.as_mut(),
+						&tenant,
+						expected_revision,
+						&bundle,
+						&revision_actor,
+					)
+					.await
+				})
+				.await?;
+			Snapshot { revision, bundle }
 		} else {
 			self.administrations()
 				.run(actor, origin, &tenant, async |administrator| {
@@ -2488,9 +2534,31 @@ impl PolicyAdministration {
 	pub async fn transaction_revocations(&self, tenant: String) -> Result<Vec<Uuid>> {
 		crate::transactions::authority::pending(&self.runtime, &tenant, None).await
 	}
-	pub async fn evaluate(&self, tenant: String, input: Evaluation) -> Result<Decision> {
+	pub async fn evaluate(
+		&self,
+		outside: &mut OutsideTx,
+		origin: Option<BrowserOrigin>,
+		tenant: String,
+		input: Evaluation,
+	) -> Result<Decision> {
 		let f = self.runtime.clone();
-		control_service(f).evaluate(&tenant, &input).await
+		let origin = crate::dashboard_auth::required_origin(origin)?;
+		let scope = aidash_application::tenancy::TenancyScope::tenant(&tenant)?;
+		f.store
+			.control_pool
+			.scoped_with(outside, &scope, async |tx| {
+				origin.require_deployment_administrator(tx, true).await?;
+				let mut policy_scope =
+					crate::apps::identity::repositories::NativePolicyScope(tx.as_mut());
+				aidash_application::authorization::Authorization::evaluate_in(
+					&mut policy_scope,
+					&tenant,
+					&input,
+				)
+				.await
+				.map_err(Error::from)
+			})
+			.await
 	}
 	pub(crate) async fn simulate(
 		&self,
