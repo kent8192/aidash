@@ -2,6 +2,7 @@
 //! never capabilities. Reads use the live authority, including on retry.
 use super::*;
 use crate::apps::workspaces::repositories::topology_history::filter_current_queues;
+use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::topology::work_queue::delivery::{
 	Counts, Decision, DecisionState, Delivery, Destination, Evidence, EvidenceStatus,
 };
@@ -184,7 +185,7 @@ fn reference(input: &Value) -> Result<Uuid> {
 	input["delivery_ref"]
 		.as_str()
 		.and_then(|s| Uuid::parse_str(s).ok())
-		.ok_or_else(|| Error::Invalid("Provide the delivery_ref from the notice.".into()))
+		.ok_or_else(|| Error::ToolRefused(CallRefusal::DeliveryRefMissing.refused()))
 }
 
 fn recipient(runtime: &teams::Runtime, run: &Run, who: &str, d: &Delivery) -> bool {
@@ -601,12 +602,12 @@ pub(super) fn legacy_requests(exec: &ItemExecution, who: &str) -> Option<BTreeSe
 fn decision(input: &Value) -> Result<(u64, Decision)> {
 	let expected = input["expected_version"]
 		.as_u64()
-		.ok_or_else(|| Error::Invalid("Provide the current decision version.".into()))?;
+		.ok_or_else(|| Error::ToolRefused(CallRefusal::DecisionVersionMissing.refused()))?;
 	let next = serde_json::from_value(
 		json!({"decision":input["decision"],"reason":input["reason"],
         "explanation":input["explanation"]}),
 	)
-	.map_err(|_| Error::Invalid("Invalid delivery decision or reason.".into()))?;
+	.map_err(|_| Error::ToolRefused(CallRefusal::DeliveryDecisionInvalid.refused()))?;
 	Ok((expected, next))
 }
 
@@ -737,7 +738,7 @@ fn wave_key(input: &Value) -> Result<(&str, &str)> {
 	input["queue"]
 		.as_str()
 		.zip(input["wave"].as_str())
-		.ok_or_else(|| Error::Invalid("Name the queue and its host-assigned wave ID.".into()))
+		.ok_or_else(|| Error::ToolRefused(CallRefusal::WaveNotNamed.refused()))
 }
 
 pub(crate) async fn wave(

@@ -5,6 +5,7 @@ use crate::{
 	tenant_secrets::{SecretCall, endpoint_destination},
 };
 use aidash_capability::tenant_secret::{Attach, SecretSubject};
+use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::{
 	NewTask, Run, coordination,
 	provider::ToolSpec,
@@ -724,9 +725,7 @@ impl Builtin {
 				.as_str()
 				.is_some_and(|id| id.trim().is_empty())
 		{
-			return Err(Error::Invalid(
-				"request_id must identify an open request".into(),
-			));
+			return Err(Error::ToolRefused(CallRefusal::RequestIdNotOpen.refused()));
 		}
 		let schema = conductor::invocation_schema(self, ctx.run);
 		if self.name == "goal_propose" {
@@ -767,16 +766,18 @@ impl Builtin {
 				use crate::subnodes::Command;
 				let id = || -> Result<aidash_domain::subnodes::SubnodeId> {
 					Ok(aidash_domain::subnodes::SubnodeId(
-						required(&input, "subnode_id")?
-							.parse()
-							.map_err(|_| Error::Invalid("invalid Subnode id".into()))?,
+						required(&input, "subnode_id")?.parse().map_err(|_| {
+							Error::ToolRefused(CallRefusal::SubnodeIdInvalid.refused())
+						})?,
 					))
 				};
 				let parse_agent = || -> Result<EntityRef> {
 					let (id, version) = required(&input, "agent")?
 						.rsplit_once('@')
 						.filter(|(id, version)| !id.is_empty() && !version.is_empty())
-						.ok_or_else(|| Error::Invalid("agent must be id@version".into()))?;
+						.ok_or_else(|| {
+							Error::ToolRefused(CallRefusal::AgentReferenceInvalid.refused())
+						})?;
 					Ok(EntityRef {
 						id: id.into(),
 						version: version.into(),
@@ -826,26 +827,34 @@ impl Builtin {
 					let (id, version) = value
 						.rsplit_once('@')
 						.filter(|(id, version)| !id.is_empty() && !version.is_empty())
-						.ok_or_else(|| Error::Invalid("agent must be id@version".into()))?;
+						.ok_or_else(|| {
+							Error::ToolRefused(CallRefusal::AgentReferenceInvalid.refused())
+						})?;
 					Ok(EntityRef {
 						id: id.into(),
 						version: version.into(),
 					})
 				};
 				let leader = parse(required(&input, "leader")?)?;
-				let members =
-					input["members"]
-						.as_array()
-						.ok_or_else(|| Error::Invalid("members must be an array".into()))?
-						.iter()
-						.map(|value| {
-							parse(value.as_str().ok_or_else(|| {
-								Error::Invalid("member must be id@version".into())
-							})?)
-						})
-						.collect::<Result<Vec<_>>>()?;
-				let allowance = serde_json::from_value(input["allowance"].clone())
-					.map_err(|error| Error::Invalid(error.to_string()))?;
+				let members = input["members"]
+					.as_array()
+					.ok_or_else(|| Error::ToolRefused(CallRefusal::MembersNotArray.refused()))?
+					.iter()
+					.map(|value| {
+						parse(value.as_str().ok_or_else(|| {
+							Error::ToolRefused(CallRefusal::MemberReferenceInvalid.refused())
+						})?)
+					})
+					.collect::<Result<Vec<_>>>()?;
+				let allowance =
+					serde_json::from_value(input["allowance"].clone()).map_err(|error| {
+						Error::ToolRefused(
+							CallRefusal::ArgumentsNotDecoded {
+								words: error.to_string(),
+							}
+							.refused(),
+						)
+					})?;
 				let create = crate::subnodes::Create {
 					leader: Some(leader),
 					members,
@@ -856,8 +865,15 @@ impl Builtin {
 				Ok(json!({"subnode_id":subnode.id.0,"thread_id":subnode.thread_id}))
 			}
 			"skill_read" => {
-				let reference: EntityRef = serde_json::from_value(input["skill"].clone())
-					.map_err(|error| Error::Invalid(error.to_string()))?;
+				let reference: EntityRef =
+					serde_json::from_value(input["skill"].clone()).map_err(|error| {
+						Error::ToolRefused(
+							CallRefusal::ArgumentsNotDecoded {
+								words: error.to_string(),
+							}
+							.refused(),
+						)
+					})?;
 				let path = required(&input, "path")?;
 				if !ctx
 					.operations
@@ -890,9 +906,9 @@ impl Builtin {
 					.as_object_mut()
 					.and_then(|fields| fields.remove("node"))
 					.map(|node| {
-						let node = node
-							.as_str()
-							.ok_or_else(|| Error::Invalid("node must be a Node address".into()))?;
+						let node = node.as_str().ok_or_else(|| {
+							Error::ToolRefused(CallRefusal::NodeAddressInvalid.refused())
+						})?;
 						Ok::<_, Error>(aidash_domain::nodes::NodeAddress::parse(node)?)
 					})
 					.transpose()?;
@@ -940,8 +956,14 @@ impl Builtin {
 					object.remove("model");
 					object.remove("reasoning_effort");
 				}
-				let mut task: NewTask =
-					serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
+				let mut task: NewTask = serde_json::from_value(input).map_err(|e| {
+					Error::ToolRefused(
+						CallRefusal::ArgumentsNotDecoded {
+							words: e.to_string(),
+						}
+						.refused(),
+					)
+				})?;
 				task.task_model = task_model;
 				if task.parent_id.is_none() {
 					task.parent_id = Some(ctx.run.task_id);
@@ -1002,7 +1024,7 @@ impl Builtin {
 			"task_assign" => {
 				let id = required(&input, "task_id")?
 					.parse()
-					.map_err(|_| Error::Invalid("invalid task id".into()))?;
+					.map_err(|_| Error::ToolRefused(CallRefusal::TaskIdInvalid.refused()))?;
 				Ok(json!(
 					ctx.operations
 						.assign(
@@ -1013,7 +1035,12 @@ impl Builtin {
 								.get("draft")
 								.map(|draft| serde_json::from_value(draft.clone()))
 								.transpose()
-								.map_err(|e| Error::Invalid(e.to_string()))?
+								.map_err(|e| Error::ToolRefused(
+									CallRefusal::ArgumentsNotDecoded {
+										words: e.to_string()
+									}
+									.refused()
+								))?
 								.as_ref(),
 						)
 						.await?
@@ -1022,24 +1049,30 @@ impl Builtin {
 			"task_delegate" => {
 				let id = required(&input, "task_id")?
 					.parse()
-					.map_err(|_| Error::Invalid("invalid task id".into()))?;
+					.map_err(|_| Error::ToolRefused(CallRefusal::TaskIdInvalid.refused()))?;
 				let goal = input
 					.get("goal")
 					.map(|goal| {
 						goal.as_str()
-							.ok_or_else(|| Error::Invalid("Goal must be text".into()))
+							.ok_or_else(|| Error::ToolRefused(CallRefusal::GoalNotText.refused()))
 					})
 					.transpose()?;
 				if input.get("node_id").is_none() && input.get("agent").is_none() {
-					let goal = goal.ok_or_else(|| {
-						Error::Invalid("Goal is required without a delegation target".into())
-					})?;
+					let goal =
+						goal.ok_or_else(|| Error::ToolRefused(CallRefusal::GoalMissing.refused()))?;
 					ctx.operations.set_child_goal(key, id, goal).await?;
 					return Ok(json!({"task_id": id, "goal": goal}));
 				}
 				let node = required(&input, "node_id")?;
-				let agent: EntityRef = serde_json::from_value(input["agent"].clone())
-					.map_err(|e| Error::Invalid(e.to_string()))?;
+				let agent: EntityRef =
+					serde_json::from_value(input["agent"].clone()).map_err(|e| {
+						Error::ToolRefused(
+							CallRefusal::ArgumentsNotDecoded {
+								words: e.to_string(),
+							}
+							.refused(),
+						)
+					})?;
 				let selection =
 					if input.get("model").is_some() || input.get("reasoning_effort").is_some() {
 						child_task_model(ctx.run, &input)?
@@ -1077,11 +1110,21 @@ impl Builtin {
 							.cloned()
 							.unwrap_or_else(|| json!({})),
 					)
-					.map_err(|error| Error::Invalid(error.to_string()))?;
+					.map_err(|error| {
+						Error::ToolRefused(
+							CallRefusal::ArgumentsNotDecoded {
+								words: error.to_string(),
+							}
+							.refused(),
+						)
+					})?;
 				if let Some(path) = descriptions.keys().find(|path| !files.contains(path)) {
-					return Err(Error::Invalid(format!(
-						"image_descriptions names {path}, which is not in files"
-					)));
+					return Err(Error::ToolRefused(
+						CallRefusal::DescriptionForUnlistedFile {
+							words: path.to_string(),
+						}
+						.refused(),
+					));
 				}
 				for text in descriptions.values() {
 					aidash_domain::semantic::indexing::validate_image_description(text)?;
@@ -1265,8 +1308,8 @@ impl Builtin {
 			}
 			"connection_request" => {
 				if !ctx.operations.connection_person().await? {
-					return Err(Error::Invalid(
-						"connection_request requires a person at the Run's chain root".into(),
+					return Err(Error::ToolRefused(
+						CallRefusal::ConnectionRequestWithoutPerson.refused(),
 					));
 				}
 				let resource = aidash_domain::oauth_connections::canonical_resource(required(
@@ -1313,16 +1356,16 @@ impl Builtin {
 				// A Browser Handover is asked only by `browser_handover`, which names the Run's
 				// own browser screen (ADR 0163).
 				if kind == aidash_domain::browser::HANDOVER_REQUEST_KIND {
-					return Err(Error::Invalid(
-						"use browser_handover to hand the browser to a person".into(),
+					return Err(Error::ToolRefused(
+						CallRefusal::BrowserHandedByHandover.refused(),
 					));
 				}
 				let prompt = required(&input, "prompt")?;
 				let participant = named_participant(&input)?;
 				let request = if let Some(call) = uncertain_call(&input)? {
 					if participant.is_some() {
-						return Err(Error::Invalid(
-							"Name either a participant or an uncertain_call.".into(),
+						return Err(Error::ToolRefused(
+							CallRefusal::ParticipantOrUncertainCall.refused(),
 						));
 					}
 					ctx.operations.ask_lost_call(call, prompt, key).await?
@@ -1359,7 +1402,7 @@ impl Builtin {
 				ctx.operations.configure(op, input).await
 			}
 			"node_create" | "node_delete" => ctx.operations.node(key, self.name, input).await,
-			_ => Err(Error::Invalid("unknown tool".into())),
+			_ => Err(Error::ToolRefused(CallRefusal::UnknownTool.refused())),
 		}
 	}
 }
@@ -1885,7 +1928,7 @@ pub fn thread_read_subnode(
 			None | Some(Value::Null) => Ok(None),
 			Some(Value::String(value)) if value.is_empty() => Ok(None),
 			Some(Value::String(value)) => Ok(Some(value.as_str())),
-			Some(_) => Err(Error::Invalid("invalid thread id".into())),
+			Some(_) => Err(Error::ToolRefused(CallRefusal::ThreadIdInvalid.refused())),
 		}
 	}
 	let Some(raw) = selector(input, "thread_id")?.or(selector(input, "workspace_id")?) else {
@@ -1893,7 +1936,7 @@ pub fn thread_read_subnode(
 	};
 	let thread: uuid::Uuid = raw
 		.parse()
-		.map_err(|_| Error::Invalid("invalid thread id".into()))?;
+		.map_err(|_| Error::ToolRefused(CallRefusal::ThreadIdInvalid.refused()))?;
 	Ok((!thread.is_nil() && thread != current_thread).then_some(thread))
 }
 

@@ -14,6 +14,7 @@ use crate::authorization::access::{RowVisibility, read_lookups::PlanSources};
 use aidash_application::ports::execution::{
 	PlanActivity, PlanFailure, PlanSettlement, PlanTaskActivity, QueueProgress,
 };
+use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::coordination::plan::PlanRefusal;
 use aidash_domain::threads::playbooks::{
 	FilledSeat, PendingTask, PendingTaskStatus, PlaybookItem, PlaybookUse, PlaybookView,
@@ -1906,8 +1907,8 @@ pub(super) async fn reject(
 	// (ADR 0240 §3); an older binding's schema has no reason.
 	let requests_contract = super::requests::binds_requests(run);
 	if requests_contract && reason.is_empty() {
-		return Err(Error::Invalid(
-			"Say why the proposal is rejected; the proposer reads it.".into(),
+		return Err(Error::ToolRefused(
+			CallRefusal::RejectionUnexplained.refused(),
 		));
 	}
 	// Take the Card's head before mutating the Task Plan so lock ordering
@@ -2628,12 +2629,12 @@ async fn apply_next_group(
 	use crate::apps::execution::models::subnodes::SubnodeOperationReceipt;
 	let document = input["document"]
 		.as_str()
-		.ok_or_else(|| Error::Invalid("A Task Plan change is required.".into()))?;
+		.ok_or_else(|| Error::ToolRefused(CallRefusal::PlanChangeMissing.refused()))?;
 	// The host builds the change from a validated Playbook, which has
 	// its own size limit. The smaller tool budget applies to model input.
 	if origin == ApplyOrigin::Conductor && document.len() > topology::MAX_DOCUMENT_BYTES {
-		return Err(Error::Invalid(
-			"The Task Plan change exceeds 256 KiB.".into(),
+		return Err(Error::ToolRefused(
+			CallRefusal::PlanChangeTooLarge.refused(),
 		));
 	}
 	let signature = crate::registry::digest(&json!([run.id, "task_plan_apply", input]));
@@ -2667,8 +2668,8 @@ async fn apply_next_group(
 			return Err(Error::Conflict("The Task Plan revision changed.".into()));
 		}
 		if resolution.as_ref().is_some_and(|r| !r.is_empty()) {
-			return Err(Error::Invalid(
-				"resolves names what a change settles; this call changes nothing. Reply with request_reply instead.".into(),
+			return Err(Error::ToolRefused(
+				CallRefusal::ResolvesWithoutChange.refused(),
 			));
 		}
 		// A final omission changes only the Thread's reasons. No Task
@@ -3823,8 +3824,8 @@ pub(super) async fn observe(
 
 	let input: Observation = serde_json::from_value(input)?;
 	if !DutyObservation::valid(&input.condition, &input.matches) {
-		return Err(Error::Invalid(
-			"Provide a wait condition and a bounded object of exact payload matches.".into(),
+		return Err(Error::ToolRefused(
+			CallRefusal::WaitConditionMissing.refused(),
 		));
 	}
 	let tenant = access.identity.tenant.clone();

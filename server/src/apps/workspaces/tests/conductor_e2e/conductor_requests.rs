@@ -822,9 +822,9 @@ async fn a_rejected_plan_proposal_wakes_its_proposer_with_the_reason(
 		request.id()
 	)));
 	assert!(
-		conductor_prompts(&shared)
-			.iter()
-			.any(|text| text.contains("Say why the proposal is rejected; the proposer reads it.")),
+		conductor_prompts(&shared).iter().any(|text| text.contains(
+			"The call does not say why the proposal is rejected, which its proposer reads."
+		)),
 		"an empty reason is refused first"
 	);
 }

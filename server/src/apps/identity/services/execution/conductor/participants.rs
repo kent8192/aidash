@@ -1,5 +1,6 @@
 //! Resolve names under the authority of the person or policy the document names.
 use super::{Access, Error, Federation, Participant, Result, Rule, Violation};
+use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::{nodes::NodeAddress, policy::SubjectKind};
 use uuid::Uuid;
 
@@ -287,11 +288,9 @@ async fn ask(
 	.scalar_optional(&mut **access.tx)
 	.await?
 	.ok_or(Error::Forbidden)?;
-	let saved = super::saved(access, root).await?.ok_or_else(|| {
-		Error::Invalid(
-			"No Topology has been applied. Omit participant to ask the requester directly.".into(),
-		)
-	})?;
+	let saved = super::saved(access, root)
+		.await?
+		.ok_or_else(|| Error::ToolRefused(CallRefusal::NoTopologyToAskFrom.refused()))?;
 	if bound != run.id {
 		let active: Option<Uuid> = crate::database::lock_order::scalar_optional(
 			&mut **access.tx,

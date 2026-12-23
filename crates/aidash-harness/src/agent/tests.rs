@@ -8505,10 +8505,8 @@ async fn fitted_thread_read_routes_subnode_and_preserves_unrelated_refusal_witho
 	}
 	advance_sources(&mut fixture).await.unwrap();
 	let (_, saved) = last_write(&fixture);
-	assert_eq!(
-		original_tool_result(&fixture, &saved),
-		json!({"error": "invalid thread id"})
-	);
+	let refusal = original_tool_result(&fixture, &saved);
+	assert_eq!(refusal["error"]["code"], "thread_id_invalid", "{refusal}");
 	assert!(
 		!fixture.backend.calls().contains(&"home.read_record_chunk")
 			&& !fixture

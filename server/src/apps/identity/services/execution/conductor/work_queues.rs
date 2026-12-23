@@ -5,6 +5,7 @@ mod admission;
 mod deadlock;
 pub(crate) use admission::PendingStarts;
 use admission::continue_pending;
+use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::coordination::queue::QueueRefusal;
 pub(crate) use deadlock::build_card_liveness_wait_graph as card_liveness_wait_graph;
 #[path = "work_queues/deliveries.rs"]
@@ -1580,11 +1581,11 @@ pub(crate) async fn enqueue(
 	let queue_name = input["queue"]
 		.as_str()
 		.filter(|s| !s.trim().is_empty())
-		.ok_or_else(|| Error::Invalid("A Work Queue name is required.".into()))?;
+		.ok_or_else(|| Error::ToolRefused(CallRefusal::WorkQueueNameMissing.refused()))?;
 	if let Some(final_val) = input.get("final").filter(|v| !v.is_null())
 		&& !final_val.is_boolean()
 	{
-		return Err(Error::Invalid("final must be a boolean.".into()));
+		return Err(Error::ToolRefused(CallRefusal::FinalNotBoolean.refused()));
 	}
 	let is_final = input.get("final").and_then(Value::as_bool).unwrap_or(false);
 	if !can_enqueue(&state.document, caller, queue_name) {
@@ -2403,7 +2404,12 @@ async fn cancel_items_failing_evidence(
 		};
 		if !attempted.insert(item_id.clone()) {
 			// Cancellation left the item runnable; refuse as before rather than loop.
-			return Err(Error::Invalid(error));
+			return Err(Error::ToolRefused(
+				CallRefusal::WaveNotAccepted {
+					words: error.to_string(),
+				}
+				.refused(),
+			));
 		}
 		let reason = format!("The current Topology rejects this item's evidence: {error}");
 		let revision = state.revision;
@@ -4590,7 +4596,7 @@ async fn participate_in_item_inner(
 		.get("content")
 		.and_then(Value::as_str)
 		.filter(|s| !s.trim().is_empty())
-		.ok_or_else(|| Error::Invalid("A non-empty message is required.".into()))?;
+		.ok_or_else(|| Error::ToolRefused(CallRefusal::MessageMissing.refused()))?;
 
 	let continue_work = op == "work_return" && input["continue_work"] == true;
 	if continue_work
@@ -4601,8 +4607,8 @@ async fn participate_in_item_inner(
 				.get("question")
 				.is_some_and(|question| !question.is_null()))
 	{
-		return Err(Error::Invalid(
-			"Name the result to confirm while work continues.".into(),
+		return Err(Error::ToolRefused(
+			CallRefusal::ConfirmedResultMissing.refused(),
 		));
 	}
 	if op == "work_return"
@@ -4684,7 +4690,7 @@ async fn participate_in_item_inner(
 				.get("to")
 				.and_then(Value::as_str)
 				.filter(|s| !s.trim().is_empty())
-				.ok_or_else(|| Error::Invalid("A target recipient is required.".into()))?;
+				.ok_or_else(|| Error::ToolRefused(CallRefusal::RecipientMissing.refused()))?;
 			let target_in_same_item = item_members.contains(to);
 			if !target_in_same_item && all_queue_members.contains(to) {
 				return Err(Error::ToolRefused(QueueRefusal::AskAcrossQueues.refused()));
@@ -5150,9 +5156,8 @@ async fn participate_in_item_inner(
 			let choice = input
 				.get("loop")
 				.map(|choice| {
-					serde_json::from_value::<LoopChoice>(choice.clone()).map_err(|_| {
-						Error::Invalid("Choose loop: \"continue\" or \"break\".".into())
-					})
+					serde_json::from_value::<LoopChoice>(choice.clone())
+						.map_err(|_| Error::ToolRefused(CallRefusal::LoopChoiceInvalid.refused()))
 				})
 				.transpose()?;
 
@@ -5768,9 +5773,7 @@ async fn parse_enqueue_specs(
 	if let Some(items_val) = input.get("items").filter(|v| !v.is_null()) {
 		let items = queue_items(items_val.clone())?;
 		if items.is_empty() {
-			return Err(Error::Invalid(
-				"Provide at least one item to enqueue.".into(),
-			));
+			return Err(Error::ToolRefused(CallRefusal::NoItemsToEnqueue.refused()));
 		}
 		return Ok(items
 			.iter()
@@ -5782,9 +5785,7 @@ async fn parse_enqueue_specs(
 		let source: QueueSource = serde_json::from_value(source_val.clone())?;
 		return resolve_source(access, f, thread_id, &source).await;
 	}
-	Err(Error::Invalid(
-		"Provide either items or source when calling queue_enqueue.".into(),
-	))
+	Err(Error::ToolRefused(CallRefusal::ItemsOrSource.refused()))
 }
 
 async fn resolve_source(
@@ -5796,9 +5797,7 @@ async fn resolve_source(
 	match source {
 		QueueSource::Items { items } => {
 			if items.is_empty() {
-				return Err(Error::Invalid(
-					"Provide at least one item in source.items.".into(),
-				));
+				return Err(Error::ToolRefused(CallRefusal::NoItemsToEnqueue.refused()));
 			}
 			Ok(items
 				.iter()
@@ -5832,13 +5831,11 @@ async fn load_space_manifest(
 		.await
 		.map_err(reinhardt::core::exception::Error::from)?
 		.pop()
-		.ok_or_else(|| {
-			Error::Invalid("No Scratch Space files exist for this Work Queue source.".into())
-		})?;
+		.ok_or_else(|| Error::ToolRefused(CallRefusal::NoScratchFilesForSource.refused()))?;
 	let digest = version
 		.digest
 		.parse()
-		.map_err(|_| Error::Invalid("Invalid Space Base digest.".into()))?;
+		.map_err(|_| Error::ToolRefused(CallRefusal::SpaceBaseDigestInvalid.refused()))?;
 	let blobs = f.store.capabilities.blob_store().await?;
 	Ok(aidash_application::scratch::space_base::read_manifest(
 		blobs.as_ref(),
@@ -5853,7 +5850,7 @@ fn compile_glob(pattern: &str) -> Result<regex::Regex> {
 	let trimmed = pattern.trim().trim_start_matches('/');
 	let normalized = trimmed.strip_prefix("work/").unwrap_or(trimmed);
 	if normalized.is_empty() || normalized.len() > 1024 {
-		return Err(Error::Invalid("Invalid Work Queue glob pattern.".into()));
+		return Err(Error::ToolRefused(CallRefusal::GlobInvalid.refused()));
 	}
 	let mut regex = String::from("^");
 	let mut chars = normalized.chars().peekable();
@@ -5873,7 +5870,14 @@ fn compile_glob(pattern: &str) -> Result<regex::Regex> {
 		}
 	}
 	regex.push('$');
-	regex::Regex::new(&regex).map_err(|e| Error::Invalid(e.to_string()))
+	regex::Regex::new(&regex).map_err(|e| {
+		Error::ToolRefused(
+			CallRefusal::SourceUnreadable {
+				words: e.to_string(),
+			}
+			.refused(),
+		)
+	})
 }
 
 /// The most Space Base paths a "not found" source error suggests.
@@ -5929,9 +5933,12 @@ async fn resolve_glob(
 			Ok(name) => did_you_mean(manifest.files().map(|(path, _)| path), |n| name.is_match(n)),
 			Err(_) => String::new(),
 		};
-		return Err(Error::Invalid(format!(
-			"No Scratch Space files matched Work Queue glob {pattern:?}.{hint}"
-		)));
+		return Err(Error::ToolRefused(
+			CallRefusal::GlobMatchesNothing {
+				words: format!("{pattern:?} {hint}"),
+			}
+			.refused(),
+		));
 	}
 	Ok(matches
 		.into_iter()
@@ -5956,9 +5963,12 @@ async fn resolve_manifest_path(
 		.ok_or_else(|| {
 			let name = trimmed.rsplit('/').next().unwrap_or(trimmed);
 			let hint = did_you_mean(manifest.files().map(|(path, _)| path), |n| n == name);
-			Error::Invalid(format!(
-				"Work Queue manifest {manifest_path:?} was not found in the Scratch Space.{hint}"
-			))
+			Error::ToolRefused(
+				CallRefusal::ManifestNotFound {
+					words: format!("{manifest_path:?} {hint}"),
+				}
+				.refused(),
+			)
 		})?;
 	let blobs = f.store.capabilities.blob_store().await?;
 	let tenant = access.identity.tenant.clone();
@@ -5972,9 +5982,7 @@ async fn resolve_manifest_path(
 		.read_to_end(&mut bytes)
 		.await?;
 	if bytes.len() as u64 > MAX_MANIFEST_BYTES {
-		return Err(Error::Invalid(
-			"Work Queue manifest exceeds 1 MiB limit.".into(),
-		));
+		return Err(Error::ToolRefused(CallRefusal::ManifestTooLarge.refused()));
 	}
 	let raw: Value = serde_json::from_slice(&bytes)?;
 	let inputs = if raw.is_array() {
@@ -5982,14 +5990,10 @@ async fn resolve_manifest_path(
 	} else if let Some(items) = raw.get("items") {
 		queue_items(items.clone())?
 	} else {
-		return Err(Error::Invalid(
-			"Work Queue manifest must be a JSON array or {\"items\": [...]}.".into(),
-		));
+		return Err(Error::ToolRefused(CallRefusal::ManifestNotArray.refused()));
 	};
 	if inputs.is_empty() {
-		return Err(Error::Invalid(
-			"Work Queue manifest contains no items.".into(),
-		));
+		return Err(Error::ToolRefused(CallRefusal::ManifestEmpty.refused()));
 	}
 	Ok(inputs
 		.iter()

@@ -25,6 +25,7 @@ use crate::{
 	database::{native, provider_io},
 	store::Store,
 };
+use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::{
 	ForbiddenReason, Run,
 	settlement::{
@@ -216,7 +217,12 @@ fn mismatch_source_event_id(check: &PilotCheck, observed: &Sha256Digest) -> Uuid
 fn refused(refusal: GateRefusal) -> Error {
 	match refusal {
 		GateRefusal::Unauthorized => Error::ForbiddenBecause(ForbiddenReason::PolicyDenied),
-		GateRefusal::Invalid => Error::Invalid(refusal.to_string()),
+		GateRefusal::Invalid => Error::ToolRefused(
+			CallRefusal::PilotNotAccepted {
+				words: refusal.to_string(),
+			}
+			.refused(),
+		),
 		_ => Error::Conflict(refusal.to_string()),
 	}
 }
@@ -1336,14 +1342,18 @@ impl Decision {
 	/// The exits that do not end the queue. Closing it is the queue's own
 	/// operation, and only a person has it (ADR 0244).
 	pub(crate) fn parse(decision: &str, reason: &str) -> Result<Self> {
-		let reason =
-			NonEmptyReason::parse(reason).map_err(|_| Error::Invalid("Give a reason.".into()))?;
+		let reason = NonEmptyReason::parse(reason)
+			.map_err(|_| Error::ToolRefused(CallRefusal::ReasonMissing.refused()))?;
 		let exit = match decision {
 			"retry" => PilotExit::Retry,
 			"waive" => PilotExit::Waive {
 				reason: reason.clone(),
 			},
-			_ => return Err(Error::Invalid("Choose retry or waive.".into())),
+			_ => {
+				return Err(Error::ToolRefused(
+					CallRefusal::PilotChoiceMissing.refused(),
+				));
+			}
 		};
 		Ok(Self { exit, reason })
 	}
@@ -1413,14 +1423,14 @@ pub(crate) async fn decide_as_conductor(
 ) -> Result<serde_json::Value> {
 	let queue = input["queue"]
 		.as_str()
-		.ok_or_else(|| Error::Invalid("Name the Work Queue.".into()))?;
+		.ok_or_else(|| Error::ToolRefused(CallRefusal::WorkQueueNameMissing.refused()))?;
 	let team = input["team"]
 		.as_str()
 		.and_then(|team| Uuid::parse_str(team).ok())
-		.ok_or_else(|| Error::Invalid("Name the team that the notice gives.".into()))?;
+		.ok_or_else(|| Error::ToolRefused(CallRefusal::PilotTeamMissing.refused()))?;
 	let epoch = input["epoch"]
 		.as_u64()
-		.ok_or_else(|| Error::Invalid("Name the epoch of the gate you decide about.".into()))?;
+		.ok_or_else(|| Error::ToolRefused(CallRefusal::PilotEpochMissing.refused()))?;
 	let decision = Decision::parse(
 		input["decision"].as_str().unwrap_or_default(),
 		input["reason"].as_str().unwrap_or_default(),

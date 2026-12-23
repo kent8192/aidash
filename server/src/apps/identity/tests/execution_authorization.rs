@@ -8344,7 +8344,9 @@ async fn subnode_creation_task_and_creator_cancellation_share_the_real_authority
 	};
 	let refused = inject("subnode_create", json!({"leader":"subnode-leader@1.0.0","members":["subnode-leader@1.0.0"],"allowance":{"tools":[],"secrets":[]}}), "refuse-subnode").await;
 	assert!(
-		refused["error"].to_string().contains("member needs a tool"),
+		refused["error"]
+			.to_string()
+			.contains("A member needs the tool named here"),
 		"refusal: {refused}"
 	);
 	let created = inject("subnode_create", json!({"leader":"subnode-leader@1.0.0","members":["subnode-leader@1.0.0"],"allowance":{"tools":SUBNODE_TOOLS,"secrets":[]},"title":"Investigation"}), "create-subnode").await;

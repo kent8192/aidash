@@ -1,6 +1,7 @@
 //! A Node seat prepares a source child Task under the checked Topology. Only its grant crosses the boundary.
 use super::{Access, Error, Federation, Result, Saved};
 use crate::{authorization::peer, database::native};
+use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::{
 	NewTask, Run, Task, TaskModel,
 	federation::execution::{
@@ -322,9 +323,14 @@ pub(super) async fn reply(
 			.as_str()
 			.and_then(|value| Uuid::parse_str(value).ok())
 			.filter(|uuid| !uuid.is_nil())
-			.ok_or_else(|| Error::Invalid(format!(
-				"question.{field} must be a nonzero UUID from an open Node question. For ordinary handoff, omit question or use null."
-			)))
+			.ok_or_else(|| {
+				Error::ToolRefused(
+					CallRefusal::NodeQuestionInvalid {
+						words: field.to_string(),
+					}
+					.refused(),
+				)
+			})
 	};
 	let task = id("task")?;
 	let grant = id("grant")?;

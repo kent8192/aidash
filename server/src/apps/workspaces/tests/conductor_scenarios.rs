@@ -1252,7 +1252,7 @@ async fn no_handoff_before_goal_and_question_goes_to_the_requester(
 	assert!(
 		scenario.requests.lock().unwrap()[2]["messages"]
 			.to_string()
-			.contains("Omit participant")
+			.contains("A human_request without participant asks the requester directly.")
 	);
 }
 
@@ -5497,13 +5497,13 @@ async fn work_handoff_with_a_nil_question_id_is_refused_but_ordinary_handoff_sti
 	// so only the three refusals are certain to be in the context yet.
 	assert!(results.len() >= 3, "{results:?}");
 	for (result, field) in results.iter().zip(["task", "grant", "request"]) {
-		let expected = format!(
-			"question.{field} must be a nonzero UUID from an open Node question. For ordinary handoff, omit question or use null."
+		assert!(
+			result.contains("node_question_invalid") && result.contains(field),
+			"{field}: {result}"
 		);
-		assert!(result.contains(&expected), "{field}: {result}");
 	}
 	if let Some(last) = results.get(3) {
-		assert!(!last.contains("nonzero UUID"), "{last}");
+		assert!(!last.contains("node_question_invalid"), "{last}");
 	}
 	// The model saw each refusal in the request that followed it.
 	{
@@ -5512,7 +5512,7 @@ async fn work_handoff_with_a_nil_question_id_is_refused_but_ordinary_handoff_sti
 			assert!(
 				requests[index]["messages"]
 					.to_string()
-					.contains(&format!("question.{field} must be a nonzero UUID")),
+					.contains("node_question_invalid"),
 				"request {index}"
 			);
 		}

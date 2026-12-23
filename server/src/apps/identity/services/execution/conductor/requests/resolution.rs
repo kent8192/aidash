@@ -14,6 +14,7 @@ use crate::apps::{
 	execution::models::subnodes::SubnodeOperationReceipt,
 	workspaces::repositories::topology_requests,
 };
+use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::coordination::request::RequestRefusal;
 use aidash_domain::{
 	conductor_request::{ItemScope, ProposalTransition, Reply},
@@ -37,9 +38,12 @@ impl Disposition {
 		match value.as_str() {
 			Some("continue_item") => Ok(Self::ContinueItem),
 			Some("migrate_item") => Ok(Self::MigrateItem),
-			_ => Err(Error::Invalid(format!(
-				"dispositions[{id}] must be continue_item or migrate_item"
-			))),
+			_ => Err(Error::ToolRefused(
+				CallRefusal::DispositionNotKnown {
+					words: id.to_string(),
+				}
+				.refused(),
+			)),
 		}
 	}
 
@@ -89,9 +93,12 @@ fn group(
 		} = request.origin()
 		else {
 			if dispositions.contains_key(id) {
-				return Err(Error::Invalid(format!(
-					"{id} is not from a Work Queue item, so it takes no disposition."
-				)));
+				return Err(Error::ToolRefused(
+					CallRefusal::DispositionWithoutItem {
+						words: id.to_string(),
+					}
+					.refused(),
+				));
 			}
 			by_change.push(*id);
 			continue;
@@ -172,7 +179,7 @@ pub(crate) async fn request_reply(
 	let request = parse_id(
 		input["request_id"]
 			.as_str()
-			.ok_or_else(|| Error::Invalid("Name the request_id to reply to.".into()))?,
+			.ok_or_else(|| Error::ToolRefused(CallRefusal::ReplyWithoutRequestId.refused()))?,
 		"request_id",
 	)?;
 	let message = input["message"].as_str().map(str::trim).unwrap_or("");
@@ -256,22 +263,23 @@ impl Resolution {
 		let dispositions_given = !input["dispositions"].is_null();
 		if !binds_requests(run) {
 			if resolves_given || dispositions_given {
-				return Err(Error::Invalid(UNSUPPORTED.into()));
+				return Err(Error::ToolRefused(
+					CallRefusal::RequestsNotSupported {
+						words: UNSUPPORTED.into(),
+					}
+					.refused(),
+				));
 			}
 			return Ok(None);
 		}
 		if dispositions_given && !dispositions_allowed {
-			return Err(Error::Invalid(
-				"dispositions belong to topology_apply: they settle Work Queue item requests."
-					.into(),
+			return Err(Error::ToolRefused(
+				CallRefusal::DispositionsOutsideApply.refused(),
 			));
 		}
 		let resolves = parse_ids(&input["resolves"], "resolves")?;
 		if resolves_given && resolves.is_empty() {
-			return Err(Error::Invalid(
-				"resolves lists the Conductor Requests the change resolves; leave it out to resolve none."
-					.into(),
-			));
+			return Err(Error::ToolRefused(CallRefusal::ResolvesNotChange.refused()));
 		}
 		let ledger = lock(&mut **access.tx, run.thread_id)
 			.await?
@@ -331,15 +339,18 @@ impl Resolution {
 			for (id, value) in given {
 				let id = parse_id(id, "dispositions")?;
 				if !resolves.contains(&id) {
-					return Err(Error::Invalid(format!(
-						"dispositions names {id}, which resolves does not list."
-					)));
+					return Err(Error::ToolRefused(
+						CallRefusal::DispositionNotListed {
+							words: id.to_string(),
+						}
+						.refused(),
+					));
 				}
 				dispositions.insert(id, Disposition::parse(value, id)?);
 			}
 		} else if dispositions_given {
-			return Err(Error::Invalid(
-				"dispositions maps Conductor Request IDs to continue_item or migrate_item.".into(),
+			return Err(Error::ToolRefused(
+				CallRefusal::DispositionsNotMap.refused(),
 			));
 		}
 		let Grouped {

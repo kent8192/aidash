@@ -7,6 +7,7 @@
 //! Conductor. Nothing notifies the Conductor around these two writers.
 use super::*;
 use crate::apps::workspaces::models::{Message, NewMessage, Publisher};
+use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::coordination::request::RequestRefusal;
 use aidash_domain::{
 	conductor_request::{ItemScope, JournalLink, OpenRequest},
@@ -48,7 +49,14 @@ fn text<'a>(input: &'a Value, field: &str) -> Result<&'a str> {
 		.and_then(Value::as_str)
 		.map(str::trim)
 		.filter(|text| !text.is_empty())
-		.ok_or_else(|| Error::Invalid(format!("{field} must be a non-empty string.")))
+		.ok_or_else(|| {
+			Error::ToolRefused(
+				CallRefusal::FieldEmpty {
+					words: field.to_string(),
+				}
+				.refused(),
+			)
+		})
 }
 
 /// Who may read the recorded text of a request: the requester's own item, or

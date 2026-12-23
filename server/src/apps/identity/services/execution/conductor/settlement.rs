@@ -7,6 +7,7 @@ use crate::{
 	apps::execution::{models::RunInput, services::input_ledger::closing},
 	store::Store,
 };
+use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::{
 	Task, TaskStatus,
 	deliverable::Completion,
@@ -455,7 +456,7 @@ async fn completion_attachments(
 	ids.iter()
 		.map(|id| {
 			let sha256 = found.get(id).cloned().ok_or_else(|| {
-				Error::Invalid("Completion Message attachments are unavailable".into())
+				Error::ToolRefused(CallRefusal::CompletionAttachmentsUnavailable.refused())
 			})?;
 			Ok(ConfirmedAttachment { id: *id, sha256 })
 		})

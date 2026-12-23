@@ -4,6 +4,7 @@ use crate::apps::execution::models::RunInput;
 use crate::apps::execution::models::subnodes::SubnodeOperationReceipt;
 use crate::apps::workspaces::models::Publisher;
 use crate::apps::workspaces::models::{ChannelAttachment, Message};
+use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::coordination::team::TeamToolRefusal;
 use aidash_domain::topology::journal::{
 	AppliedTopology, Change as JournalChange, ParticipantBinding, Route,
@@ -1421,7 +1422,14 @@ fn content<'a>(input: &'a Value, key: &str) -> Result<&'a str> {
 	input[key]
 		.as_str()
 		.filter(|s| !s.trim().is_empty())
-		.ok_or_else(|| Error::Invalid(format!("A nonempty {key} is required.")))
+		.ok_or_else(|| {
+			Error::ToolRefused(
+				CallRefusal::FieldEmpty {
+					words: key.to_string(),
+				}
+				.refused(),
+			)
+		})
 }
 
 pub(super) fn participant_position(doc: &Topology, id: &str) -> Position {
@@ -2672,7 +2680,7 @@ fn parse_named_result(input: &Value) -> Result<Option<&str>> {
 			result
 				.as_str()
 				.filter(|name| !name.trim().is_empty())
-				.ok_or_else(|| Error::Invalid("Name the confirmed result.".into()))
+				.ok_or_else(|| Error::ToolRefused(CallRefusal::ConfirmedResultMissing.refused()))
 		})
 		.transpose()
 }
@@ -3559,8 +3567,8 @@ async fn participate_inner(
 				.get("question")
 				.is_some_and(|question| !question.is_null()))
 	{
-		return Err(Error::Invalid(
-			"Name the result to confirm while work continues.".into(),
+		return Err(Error::ToolRefused(
+			CallRefusal::ConfirmedResultMissing.refused(),
 		));
 	}
 	if op == "work_return"
@@ -3569,7 +3577,7 @@ async fn participate_inner(
 		let target = question["task"]
 			.as_str()
 			.and_then(|id| Uuid::parse_str(id).ok())
-			.ok_or_else(|| Error::Invalid("question.task must name the Node Task".into()))?;
+			.ok_or_else(|| Error::ToolRefused(CallRefusal::QuestionTaskMissing.refused()))?;
 		let (event, _) = state
 			.append(
 				&mut **access.tx,
@@ -3822,9 +3830,8 @@ async fn participate_inner(
 			let choice = input
 				.get("loop")
 				.map(|choice| {
-					serde_json::from_value(choice.clone()).map_err(|_| {
-						Error::Invalid("Choose loop: \"continue\" or \"break\".".into())
-					})
+					serde_json::from_value(choice.clone())
+						.map_err(|_| Error::ToolRefused(CallRefusal::LoopChoiceInvalid.refused()))
 				})
 				.transpose()?;
 			let max_rounds = u64::from(

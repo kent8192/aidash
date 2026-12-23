@@ -1,6 +1,7 @@
 //! Tool orchestration tests use portable identities and recording effect ports.
 use super::*;
 use crate::tenant_secrets::{CallSecret, SecretRecord};
+use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::{
 	HumanRequest, NewTask, ReadyState, RecoveryState, Run, RunControl, RunState, StateVersion,
 	Task, TaskStatus, context::Context, registry::SkillFile,
@@ -1282,7 +1283,10 @@ async fn thread_read_and_alias_reject_non_uuid_selectors(
 	.await
 	.unwrap_err();
 	assert!(
-		matches!(err, Error::Invalid(ref m) if m == "invalid thread id"),
+		matches!(
+			err,
+			Error::ToolRefused(ref refusal) if *refusal == CallRefusal::ThreadIdInvalid.refused()
+		),
 		"{err:?}"
 	);
 	assert!(fixture.operations.calls.lock().unwrap().is_empty());
@@ -2703,7 +2707,7 @@ async fn work_return_rejects_invalid_request_id(fixture: Fixture, #[case] input:
 	};
 	assert!(matches!(
 		invoke_builtin(&tool, &ctx, input, "return-key").await,
-		Err(Error::Invalid(_))
+		Err(Error::Invalid(_) | Error::ToolRefused(_))
 	));
 	assert!(fixture.operations.calls.lock().unwrap().is_empty());
 }

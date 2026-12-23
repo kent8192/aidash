@@ -21,6 +21,7 @@ use crate::{
 	database::lock_order::LockMode,
 	store::Store,
 };
+use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::coordination::request::RequestRefusal;
 use aidash_domain::{
 	conductor_request::{
@@ -357,7 +358,12 @@ fn refusal(reason: LedgerRefusal) -> Error {
 		LedgerRefusal::UnknownRequest(_) => Error::NotFound(reason.to_string()),
 		LedgerRefusal::Invalid(_)
 		| LedgerRefusal::EmptyAdmissionKey
-		| LedgerRefusal::EmptyResolves => Error::Invalid(reason.to_string()),
+		| LedgerRefusal::EmptyResolves => Error::ToolRefused(
+			CallRefusal::LedgerNotAccepted {
+				words: reason.to_string(),
+			}
+			.refused(),
+		),
 		_ => Error::ToolRefused(
 			RequestRefusal::Ledger {
 				words: reason.to_string(),
@@ -1086,20 +1092,34 @@ pub(crate) fn parse_ids(value: &Value, field: &str) -> Result<Vec<ConductorReque
 			.map(|item| {
 				item.as_str()
 					.ok_or_else(|| {
-						Error::Invalid(format!("{field} must list Conductor Request IDs"))
+						Error::ToolRefused(
+							CallRefusal::NotARequestIdList {
+								words: field.to_string(),
+							}
+							.refused(),
+						)
 					})
 					.and_then(|text| parse_id(text, field))
 			})
 			.collect(),
-		_ => Err(Error::Invalid(format!(
-			"{field} must list Conductor Request IDs"
-		))),
+		_ => Err(Error::ToolRefused(
+			CallRefusal::NotARequestIdList {
+				words: field.to_string(),
+			}
+			.refused(),
+		)),
 	}
 }
 
 pub(crate) fn parse_id(text: &str, field: &str) -> Result<ConductorRequestId> {
-	text.parse()
-		.map_err(|_| Error::Invalid(format!("{field}: {text} is not a Conductor Request ID")))
+	text.parse().map_err(|_| {
+		Error::ToolRefused(
+			CallRefusal::NotARequestId {
+				words: format!("{field} {text}"),
+			}
+			.refused(),
+		)
+	})
 }
 
 /// The open requests, as a tool result lists them.

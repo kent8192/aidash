@@ -3,6 +3,7 @@
 // A new case must be given its own text, never fall into another's.
 #![deny(clippy::wildcard_enum_match_arm)]
 
+pub mod call;
 pub mod migration;
 pub mod plan;
 pub mod queue;
@@ -89,6 +90,7 @@ pub enum Refusal {
 	Task(task::TaskRefusal),
 	Subnode(crate::subnodes::Refusal),
 	TeamTool(team::TeamToolRefusal),
+	Call(call::CallRefusal),
 	Plan(plan::PlanRefusal),
 	Queue(queue::QueueRefusal),
 	Migration(migration::MigrationRefusal),
@@ -242,6 +244,7 @@ impl Explain for Refusal {
 			Self::Task(refusal) => refusal.explain(),
 			Self::Subnode(refusal) => refusal.explain(),
 			Self::TeamTool(refusal) => refusal.explain(),
+			Self::Call(refusal) => refusal.explain(),
 			Self::Plan(refusal) => refusal.explain(),
 			Self::Queue(refusal) => refusal.explain(),
 			Self::Migration(refusal) => refusal.explain(),

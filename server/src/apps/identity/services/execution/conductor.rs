@@ -40,6 +40,7 @@ use crate::{
 	federation::Federation,
 };
 use aidash_application::{ports::subnodes::ManageScope, subnodes::Create};
+use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::coordination::team::TeamToolRefusal;
 use aidash_domain::{
 	Run, TaskModel,
@@ -267,14 +268,19 @@ fn departure_reasons(input: &Value) -> Result<BTreeMap<String, String>> {
 	{
 		let object = value
 			.as_object()
-			.ok_or_else(|| Error::Invalid("departure_reasons must be an object".into()))?;
+			.ok_or_else(|| Error::ToolRefused(CallRefusal::DepartureReasonsNotObject.refused()))?;
 		for (key, reason) in object {
 			let reason = reason
 				.as_str()
 				.map(str::trim)
 				.filter(|reason| !reason.is_empty() && reason.chars().count() <= 500)
 				.ok_or_else(|| {
-					Error::Invalid(format!("a departure reason is 1 to 500 characters: {key}"))
+					Error::ToolRefused(
+						CallRefusal::DepartureReasonLength {
+							words: key.to_string(),
+						}
+						.refused(),
+					)
 				})?;
 			departure_reasons.insert(key.clone(), reason.to_owned());
 		}
@@ -290,12 +296,7 @@ fn takeover_reason(input: &Value) -> Result<&str> {
 		.as_str()
 		.map(str::trim)
 		.filter(|reason| !reason.is_empty() && reason.chars().count() <= 500)
-		.ok_or_else(|| {
-			Error::Invalid(
-				"Give departure_reasons.left_as_written (1 to 500 characters) to change the plan of a Thread running as written."
-					.into(),
-			)
-		})
+		.ok_or_else(|| Error::ToolRefused(CallRefusal::DepartureReasonMissing.refused()))
 }
 
 impl Saved {
@@ -1159,8 +1160,8 @@ impl WorkerAuthority {
 					.get("question")
 					.is_some_and(|question| !question.is_null())
 			{
-				return Err(Error::Invalid(
-					"Files can only be attached to local team work.".into(),
+				return Err(Error::ToolRefused(
+					CallRefusal::FilesOnlyForLocalWork.refused(),
 				));
 			}
 			let paths: Vec<String> = serde_json::from_value(paths.clone())?;
@@ -1170,8 +1171,8 @@ impl WorkerAuthority {
 					.collect::<std::collections::BTreeSet<_>>()
 					.len() != paths.len()
 			{
-				return Err(Error::Invalid(
-					"Choose one or more distinct file paths.".into(),
+				return Err(Error::ToolRefused(
+					CallRefusal::FilePathsNotDistinct.refused(),
 				));
 			}
 			self.completion_attachments_for(
@@ -1476,7 +1477,7 @@ pub(super) async fn invoke(
 	if op == "playbook_search" || (legacy && op == "topology_search") {
 		let query = input["query"]
 			.as_str()
-			.ok_or_else(|| Error::Invalid("A search query is required.".into()))?;
+			.ok_or_else(|| Error::ToolRefused(CallRefusal::SearchQueryMissing.refused()))?;
 		let search = aidash_domain::registry::Search {
 			kind: Some(aidash_domain::playbook::KIND.into()),
 			query: Some(query.into()),
@@ -1531,14 +1532,14 @@ pub(super) async fn invoke(
 		let reference = EntityRef {
 			id: input["id"]
 				.as_str()
-				.ok_or_else(|| Error::Invalid("A Playbook id is required.".into()))?
+				.ok_or_else(|| Error::ToolRefused(CallRefusal::PlaybookIdMissing.refused()))?
 				.into(),
 			version: match input.get("version") {
 				None => aidash_domain::registry::LATEST.into(),
 				Some(Value::String(version)) => version.clone(),
 				_ => {
-					return Err(Error::Invalid(
-						"A Playbook version must be a string.".into(),
+					return Err(Error::ToolRefused(
+						CallRefusal::PlaybookVersionNotText.refused(),
 					));
 				}
 			},
@@ -1564,7 +1565,7 @@ pub(super) async fn invoke(
 		)?;
 		let goal = input["goal"]
 			.as_str()
-			.ok_or_else(|| Error::Invalid("A Goal is required".into()))?;
+			.ok_or_else(|| Error::ToolRefused(CallRefusal::GoalRequired.refused()))?;
 		// Pinned Conductors chose and handed off one team in a single call.
 		// A Conductor choice still counts as adapted, so it may later revise that team.
 		let chosen: Vec<EntityRef> = if legacy {
@@ -1597,14 +1598,13 @@ pub(super) async fn invoke(
 		} else {
 			match input.get("playbooks") {
 				None | Some(Value::Null) => Vec::new(),
-				Some(value) => serde_json::from_value(value.clone())
-					.map_err(|_| Error::Invalid("playbooks must be a list of references".into()))?,
+				Some(value) => serde_json::from_value(value.clone()).map_err(|_| {
+					Error::ToolRefused(CallRefusal::PlaybooksNotReferences.refused())
+				})?,
 			}
 		};
 		if chosen.len() > aidash_domain::threads::playbooks::MAX_ITEMS {
-			return Err(Error::Invalid(
-				"A Thread uses at most three Playbooks.".into(),
-			));
+			return Err(Error::ToolRefused(CallRefusal::TooManyPlaybooks.refused()));
 		}
 		if !chosen.is_empty() {
 			match &picked {
@@ -1710,7 +1710,7 @@ pub(super) async fn invoke(
 				.as_str()
 				.map(str::trim)
 				.filter(|reason| !reason.is_empty())
-				.ok_or_else(|| Error::Invalid("Explain the stop.".into()))?;
+				.ok_or_else(|| Error::ToolRefused(CallRefusal::StopUnexplained.refused()))?;
 			// What the stop throws away, read before it ends anything (#1418).
 			let discarded = stops::discarded(access, run.thread_id).await?;
 			// Boxed: keeps the stop's futures off the worker coroutine's stack.
@@ -1793,7 +1793,7 @@ async fn decide(
 		TAINT_CONFIRM => taint::confirm(access, &f.store, run, &input).await?,
 		TAINT_WAIVE => taint::waive(access, &f.store, run, &input).await?,
 		PILOT_DECIDE => work_queues::pilot::decide_as_conductor(access, f, run, &input).await?,
-		_ => return Err(Error::Invalid("unknown tool".into())),
+		_ => return Err(Error::ToolRefused(CallRefusal::UnknownTool.refused())),
 	};
 	record_receipt(access, run, op, &input, key, result).await
 }
@@ -1873,7 +1873,7 @@ async fn named_team(access: &mut Access, run: &Run, team: Uuid, queue: &str) -> 
 async fn resume_queue(access: &mut Access, run: &Run, input: &Value, key: &str) -> Result<Value> {
 	let queue = input["queue"]
 		.as_str()
-		.ok_or_else(|| Error::Invalid("Name the Work Queue to resume.".into()))?;
+		.ok_or_else(|| Error::ToolRefused(CallRefusal::WorkQueueNameMissing.refused()))?;
 	let key = format!("breaker-resume:{key}");
 	let refused = |reason: String| {
 		let refusal = aidash_domain::coordination::Refusal::QueueResumeRefused {
