@@ -185,11 +185,22 @@ fn result(run: &aidash_domain::Run, round: usize) -> Option<Value> {
 		})
 }
 
+/// The tool's own receipt: the data of a success, or the value an untyped error quotes.
+/// An error Aidash typed itself is returned whole.
+fn receipt(stored: &Value) -> Value {
+	match stored["error"]["quotes"][0]["text"].as_str() {
+		Some(text) if stored["error"]["code"] == "untyped_error" => {
+			serde_json::from_str(text).unwrap_or_else(|_| json!({"error": text}))
+		}
+		_ => aidash_domain::agent_result::payload(stored).clone(),
+	}
+}
+
 pub(super) async fn read_result(p: &Pair, round: usize) -> Value {
 	for _ in 0..20 {
 		let run = p.run().await;
 		if let Some(found) = result(&run, round) {
-			return found;
+			return receipt(&found);
 		}
 		assert_eq!(run.control.as_str(), "ACTIVE", "{:?}", run.causes);
 		assert!(!run.phase().is_terminal(), "{:?}", run.causes);
@@ -1033,7 +1044,7 @@ async fn remote_run_thread_read_normalizes_empty_and_current_selectors_while_ref
 	}
 	let refused = read_result(&p, 4).await;
 	assert!(
-		refused["error"].is_string(),
+		aidash_domain::agent_result::is_error(&refused) || refused["error"].is_string(),
 		"unrelated thread must refuse without retrying locally: {refused}"
 	);
 	p.close().await;

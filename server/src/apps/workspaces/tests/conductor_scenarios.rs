@@ -205,10 +205,21 @@ fn call(name: &str, args: Value) -> Value {
 		"function":{"name":name,"arguments":args.to_string()}}]})
 }
 
-fn root_tool_result<'a>(run: &'a Run, name: &str) -> Option<&'a Value> {
+/// The tool's own receipt inside a stored result: the data of a success, or the value an
+/// untyped error quotes. An error Aidash typed itself is returned whole.
+fn receipt(stored: &Value) -> Value {
+	match stored["error"]["quotes"][0]["text"].as_str() {
+		Some(text) if stored["error"]["code"] == "untyped_error" => {
+			serde_json::from_str(text).unwrap_or_else(|_| json!({"error": text}))
+		}
+		_ => aidash_domain::agent_result::payload(stored).clone(),
+	}
+}
+
+fn root_tool_result(run: &Run, name: &str) -> Option<Value> {
 	run.context.events().rev().find_map(|event| match event {
 		aidash_domain::context::ContextEvent::Tool { call, result, .. } if call.name == name => {
-			Some(result)
+			Some(receipt(result))
 		}
 		_ => None,
 	})
@@ -1129,7 +1140,7 @@ async fn conductor_discovery_searches_siblings_without_blocking_work(
 			aidash_domain::context::ContextEvent::Tool { call, result, .. }
 				if call.name == "agent_discover" =>
 			{
-				Some(result)
+				Some(aidash_domain::agent_result::payload(result))
 			}
 			_ => None,
 		})
@@ -1516,7 +1527,7 @@ async fn participant_result(scenario: &Scenario, name: &str) -> Value {
 				aidash_domain::context::ContextEvent::Tool { call, result, .. }
 					if call.name == name =>
 				{
-					Some(result.clone())
+					Some(receipt(result))
 				}
 				_ => None,
 			}) {
@@ -3162,7 +3173,7 @@ async fn settings_open_the_configurators_fixed_team_only_for_a_mapped_administra
 		.events()
 		.find_map(|event| match event {
 			ContextEvent::Tool { call, result, .. } if call.name == "tenant_overview" => {
-				Some(result)
+				Some(aidash_domain::agent_result::payload(result))
 			}
 			_ => None,
 		})
@@ -3569,7 +3580,7 @@ async fn requester_confirms_only_the_exact_graph_edit(
 		aidash_domain::context::ContextEvent::Tool { call, result, .. }
 			if call.name == "topology_apply" =>
 		{
-			Some(result.clone())
+			Some(receipt(result))
 		}
 		_ => None,
 	});
@@ -4321,7 +4332,8 @@ async fn the_host_commits_and_replays_only_the_next_executable_task_group(
 	assert!(root.context.events().any(|event| matches!(
 		event,
 		aidash_domain::context::ContextEvent::Tool { call, result, .. }
-			if call.name == "task_plan_read" && result["plan"]["revision"] == 0
+			if call.name == "task_plan_read"
+				&& aidash_domain::agent_result::payload(result)["plan"]["revision"] == 0
 	)));
 	let authority = StepAuthority::begin(&scenario.runtime, &root)
 		.await

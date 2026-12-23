@@ -146,7 +146,7 @@ async fn run_tool(scenario: &Scenario, texts: Value) -> Value {
 	let run = scenario
 		.advance_until(|run| root_tool_result(run, "playbook_draft").is_some())
 		.await;
-	root_tool_result(&run, "playbook_draft").unwrap().clone()
+	root_tool_result(&run, "playbook_draft").unwrap()
 }
 
 #[rstest::rstest]

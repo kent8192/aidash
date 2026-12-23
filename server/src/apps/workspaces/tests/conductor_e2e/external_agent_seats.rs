@@ -208,7 +208,7 @@ async fn standalone_external_agent_topology_admits_without_synthetic_subject_and
 		aidash_domain::context::ContextEvent::Tool { call, result, .. }
 			if call.name == "topology_apply" =>
 		{
-			Some(result.clone())
+			Some(super::receipt(result))
 		}
 		_ => None,
 	});

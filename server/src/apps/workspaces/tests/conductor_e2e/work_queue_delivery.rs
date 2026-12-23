@@ -148,7 +148,8 @@ fn tool_results_for(body: &Value, tool_name: &str) -> Vec<Value> {
 			.and_then(|id| call_names.get(id))
 			.is_some_and(|name| name == tool_name);
 		if provenance_tool == Some(tool_name) || matched_by_id {
-			out.push(raw.get("content").cloned().unwrap_or(raw));
+			let result = raw.get("content").cloned().unwrap_or(raw);
+			out.push(super::super::receipt(&result));
 		}
 	}
 	out

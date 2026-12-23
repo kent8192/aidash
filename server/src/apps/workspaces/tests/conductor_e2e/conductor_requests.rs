@@ -634,7 +634,7 @@ fn receipts(run: &Run, tool: &str) -> Vec<Value> {
 			aidash_domain::context::ContextEvent::Tool { call, result, .. }
 				if call.name == tool =>
 			{
-				Some(result.clone())
+				Some(receipt(result))
 			}
 			_ => None,
 		})

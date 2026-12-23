@@ -6257,8 +6257,15 @@ async fn the_home_requester_declines_a_call_a_run_on_the_receiver_is_paused_on(
 		1
 	);
 
-	// The receiver's row holds the sentence the model gets, and the call is not offered again.
-	let sentence = aidash_domain::tool::RefusalKind::OtherNode.declined_sentence();
+	// The receiver's row holds the result the model gets, and the call is not offered again.
+	let declined = aidash_domain::agent_result::AgentReply::new(
+		aidash_domain::agent_result::AgentResult::rejected(
+			&aidash_domain::tool::RefusalKind::OtherNode,
+		),
+		std::time::Duration::ZERO,
+	)
+	.stored()
+	.unwrap();
 	let (status, result): (String, Option<Value>) =
 		sqlx::query_as("SELECT status, result FROM invocations WHERE idempotency_key = $1")
 			.bind(&key)
@@ -6266,7 +6273,7 @@ async fn the_home_requester_declines_a_call_a_run_on_the_receiver_is_paused_on(
 			.await
 			.unwrap();
 	assert_eq!(status, "COMPLETED");
-	assert_eq!(result, Some(json!({"error": sentence})));
+	assert_eq!(result, Some(declined));
 	let (status, stale) = request(
 		&p.aa,
 		&p.token,
@@ -9646,9 +9653,9 @@ async fn remote_memory_mutate_cannot_write_a_receiver_substitute(
 	// memory_mutate is now a candidate a remote Run is offered (ADR 0139); a write it cannot
 	// make still answers an explicit tool error and leaves no Unit on either Node.
 	assert!(
-		first_result(&serde_json::to_value(&run.context).unwrap())["event"]["result"]["error"]
-			.as_str()
-			.is_some_and(|error| !error.is_empty()),
+		aidash_domain::agent_result::is_error(
+			&first_result(&serde_json::to_value(&run.context).unwrap())["event"]["result"]
+		),
 		"unsupported remote writes must return an explicit tool error"
 	);
 	for node in [&p.a, &p.b] {

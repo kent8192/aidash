@@ -189,10 +189,7 @@ async fn worker_delegates_to_an_agent_on_a_sibling_node(
 			return;
 		}
 		assert_eq!(current.control.as_str(), "ACTIVE", "{:?}", current.causes);
-		let error = first_result(&json!(current.context))["event"]["result"]["error"]
-			.as_str()
-			.unwrap_or_default()
-			.to_owned();
+		let error = first_result(&json!(current.context))["event"]["result"]["error"].to_string();
 		let expected = match mode {
 			"policy" | "ancestor_policy" => "federation.execute",
 			"catalog" => "Catalog Approval",
@@ -430,7 +427,7 @@ async fn scoped_worker_recovers_from_a_missing_skill_path_and_reads_an_approved_
 	);
 	let run = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
 	assert_eq!(
-		first_result(&json!(run.context))["event"]["result"]["error"],
+		first_result(&json!(run.context))["event"]["result"]["error"]["quotes"][0]["text"],
 		"Skill file not found: references/missing.md"
 	);
 	assert!(
@@ -2275,7 +2272,7 @@ async fn malformed_scoped_delegation_arguments_remain_model_correctable(
 		.iter()
 		.find(|entry| entry["event"]["call"]["id"] == "bad-id")
 		.expect("the malformed call is recorded");
-	assert!(result["event"]["result"]["error"].is_string(), "{result}");
+	assert_eq!(result["event"]["result"]["status"], "rejected", "{result}");
 	assert_eq!(
 		f.store
 			.task(&TEST_FIXTURE, task)
@@ -2417,7 +2414,7 @@ async fn delegation_distinguishes_missing_and_unapproved_agents(
 		.iter()
 		.find(|entry| entry["event"]["call"]["id"] == "missing-agent")
 		.expect("the delegation is recorded");
-	let error = result["event"]["result"]["error"].as_str().unwrap();
+	let error = result["event"]["result"]["error"].to_string();
 	assert!(error.contains("not found"), "{error}");
 	cleanup(f, &url, &schema).await;
 }
@@ -2479,10 +2476,7 @@ async fn a_delegation_naming_a_task_the_run_cannot_read_is_rejected_and_its_deni
 	assert_eq!(run.phase().as_str(), "TOOL_CALL");
 	assert_eq!(json!(run.state)["data"]["cursor"], 1);
 	let context = json!(run.context);
-	let error = first_result(&context)["event"]["result"]["error"]
-		.as_str()
-		.unwrap_or_else(|| panic!("{}", context["history"]))
-		.to_owned();
+	let error = first_result(&context)["event"]["result"]["error"].to_string();
 	assert!(error.contains("was not found in this Thread"), "{error}");
 	let denials: i64 = sqlx::query_scalar(
 		&reinhardt::query::Query::select()
@@ -2547,10 +2541,7 @@ async fn a_run_paused_by_a_short_node_name_resumes_into_a_rejected_call(
 	assert_eq!(run.control.as_str(), "ACTIVE", "error={:?}", run.causes);
 	assert_eq!(run.phase().as_str(), "TOOL_CALL");
 	assert_eq!(json!(run.state)["data"]["cursor"], 1);
-	let error = first_result(&json!(run.context))["event"]["result"]["error"]
-		.as_str()
-		.unwrap_or_default()
-		.to_owned();
+	let error = first_result(&json!(run.context))["event"]["result"]["error"].to_string();
 	assert!(!error.contains("agent_discover returned"), "{error}");
 	assert!(!error.contains(&run.home_node), "{error}");
 	cleanup(f, &url, &schema).await;
@@ -7595,7 +7586,7 @@ impl SubnodeRig {
 			.iter()
 			.rev()
 			.find(|entry| entry["event"]["call"]["id"] == call_id)
-			.map(|entry| entry["event"]["result"].clone())
+			.map(|entry| aidash_domain::agent_result::payload(&entry["event"]["result"]).clone())
 	}
 
 	/// Call a tool as the creating Run and return its recorded result.
@@ -7662,9 +7653,9 @@ async fn subnode_create_reports_a_missing_member_without_pausing_the_run(
 	);
 	let result = rig.result_of(rig.creator_run, call_id).await.unwrap();
 	assert!(
-		result["error"].as_str().is_some_and(|error| {
-			error.contains("registry entry subnode-leader@2.0.0 was not found")
-		}),
+		result["error"]
+			.to_string()
+			.contains("registry entry subnode-leader@2.0.0 was not found"),
 		"{result}"
 	);
 	cleanup(f, &url, &schema).await;
@@ -7719,9 +7710,9 @@ async fn subnode_add_member_reports_a_missing_version_without_pausing_the_run(
 	);
 	let result = rig.result_of(rig.creator_run, call_id).await.unwrap();
 	assert!(
-		result["error"].as_str().is_some_and(|error| {
-			error.contains("registry entry subnode-second@2.0.0 was not found")
-		}),
+		result["error"]
+			.to_string()
+			.contains("registry entry subnode-second@2.0.0 was not found"),
 		"{result}"
 	);
 	let added = rig
@@ -7799,8 +7790,8 @@ async fn a_task_delegate_of_the_subnodes_task_reaches_the_model_as_not_visible(
 	};
 	assert!(
 		delegated["error"]
-			.as_str()
-			.is_some_and(|error| error.contains("was not found or is not visible to this Run")),
+			.to_string()
+			.contains("was not found or is not visible to this Run"),
 		"{delegated}"
 	);
 	cleanup(f, &url, &schema).await;
@@ -7880,7 +7871,7 @@ async fn task_delegate_explains_a_policy_denial_for_the_runs_own_task(
 		.await
 		.expect("rejected call result");
 	assert_eq!(
-		result["error"].as_str(),
+		result["error"]["quotes"][0]["text"].as_str(),
 		Some(format!(
 			"task {task} was created by this Run, but the task.read policy refuses task {task}. Retrying will not change this"
 		).as_str()),
@@ -8223,8 +8214,8 @@ async fn a_cross_node_task_delegate_of_a_task_the_run_cannot_see_reaches_the_mod
 		.unwrap_or_else(|| panic!("a Rejected Call records a result; error {:?}", run.causes));
 	assert!(
 		result["error"]
-			.as_str()
-			.is_some_and(|error| error.contains("was not found or is not visible to this Run")),
+			.to_string()
+			.contains("was not found or is not visible to this Run"),
 		"{result}"
 	);
 	cleanup(f, &url, &schema).await;
@@ -8305,8 +8296,8 @@ async fn a_subnode_task_retried_under_a_changed_authority_reaches_the_model_as_a
 		.unwrap_or_else(|| panic!("a Rejected Call records a result; error {:?}", run.causes));
 	assert!(
 		result["error"]
-			.as_str()
-			.is_some_and(|error| error.contains("already delegated under a different authority")),
+			.to_string()
+			.contains("already delegated under a different authority"),
 		"{result}"
 	);
 	cleanup(f, &url, &schema).await;
@@ -8327,9 +8318,7 @@ async fn subnode_creation_task_and_creator_cancellation_share_the_real_authority
 	};
 	let refused = inject("subnode_create", json!({"leader":"subnode-leader@1.0.0","members":["subnode-leader@1.0.0"],"allowance":{"tools":[],"secrets":[]}}), "refuse-subnode").await;
 	assert!(
-		refused["error"]
-			.as_str()
-			.is_some_and(|error| error.contains("member needs a tool")),
+		refused["error"].to_string().contains("member needs a tool"),
 		"refusal: {refused}"
 	);
 	let created = inject("subnode_create", json!({"leader":"subnode-leader@1.0.0","members":["subnode-leader@1.0.0"],"allowance":{"tools":SUBNODE_TOOLS,"secrets":[]},"title":"Investigation"}), "create-subnode").await;
@@ -8664,9 +8653,7 @@ async fn subnode_refuses_member_with_broader_outbound_binding(
 	tools.push("outbound_get");
 	let result = rig.inject("subnode_create", json!({"leader":"restricted-member@1.0.0","members":["restricted-member@1.0.0"],"allowance":{"tools":tools,"secrets":[]}}), "restricted-create").await;
 	assert!(
-		result["error"]
-			.as_str()
-			.is_some_and(|error| error.contains("restriction")),
+		result["error"].to_string().contains("restriction"),
 		"expected binding restriction refusal: {result}"
 	);
 	assert_eq!(subnode_rows(&f).await, 0);
@@ -8775,7 +8762,7 @@ fn fake_tool_call(id: &str, name: &str, arguments: Value) -> Value {
 fn recorded_tool_result<'a>(run: &'a aidash_domain::Run, id: &str) -> Option<&'a Value> {
 	run.context.events().find_map(|event| match event {
 		aidash_server::context::ContextEvent::Tool { call, result, .. } if call.id == id => {
-			Some(result)
+			Some(aidash_domain::agent_result::payload(result))
 		}
 		_ => None,
 	})
@@ -8923,9 +8910,14 @@ async fn subnode_member_cannot_read_the_creating_runs_thread(
 			run.causes
 		);
 		assert!(run.recovery.paused_call.is_none());
+		let refused = rig
+			.result_of(member, call_id)
+			.await
+			.expect("a refused call is recorded");
+		assert_eq!(refused["status"], "rejected", "{call_id}: {refused}");
 		assert_eq!(
-			rig.result_of(member, call_id).await,
-			Some(json!({"error":expected}))
+			refused["error"]["quotes"][0]["text"], expected,
+			"{call_id}: {refused}"
 		);
 	};
 	denied(
@@ -8979,8 +8971,9 @@ async fn subnode_member_cannot_read_the_creating_runs_thread(
 		"lead-copies-creator-attachment",
 	] {
 		assert_eq!(
-			recorded_tool_result(&member_run, call_id),
-			Some(&json!({"error":CREATOR_BOUNDARY})),
+			recorded_tool_result(&member_run, call_id)
+				.map(|result| &result["error"]["quotes"][0]["text"]),
+			Some(&json!(CREATOR_BOUNDARY)),
 			"{call_id}"
 		);
 	}

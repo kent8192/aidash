@@ -30,6 +30,14 @@ fn result_of(scenario: &Scenario, index: usize) -> String {
 fn violations(text: &str) -> Vec<Value> {
 	fn walk(value: &Value, found: &mut Vec<Value>) {
 		match value {
+			// A refused receipt reaches the model quoted, as JSON text.
+			Value::String(text) => {
+				if let Ok(quoted @ (Value::Object(_) | Value::Array(_))) =
+					serde_json::from_str::<Value>(text)
+				{
+					walk(&quoted, found);
+				}
+			}
 			Value::Object(map) => {
 				if ["rule", "code", "path", "message"]
 					.iter()
@@ -1969,9 +1977,8 @@ async fn a_busy_participant_and_its_ask_thread_cannot_be_removed(
 					return false;
 				};
 				result["provenance"]["tool"] == "topology_apply"
-					&& result["content"]["error"]
-						.as_str()
-						.is_some_and(|error| error.contains(refusal))
+					&& aidash_domain::agent_result::is_error(&result["content"])
+					&& result["content"]["error"].to_string().contains(refusal)
 			})
 	});
 	assert!(saw_refusal, "{refusal}");
@@ -2357,7 +2364,7 @@ async fn a_named_node_seat_runs_the_receivers_visible_agent(
 			aidash_domain::context::ContextEvent::Tool { call, result, .. }
 				if call.name == "agent_discover" =>
 			{
-				Some(result)
+				Some(aidash_domain::agent_result::payload(result))
 			}
 			_ => None,
 		})
@@ -2623,8 +2630,9 @@ async fn send_hold_refuses_the_fourth_send_and_the_requester_can_lift_it(
 		.iter()
 		.flat_map(|request| request["messages"].as_array().unwrap().clone())
 		.filter(|message| message["role"] == "tool")
-		.filter_map(|message| serde_json::from_str(message["content"].as_str()?).ok())
-		.filter(|result: &Value| result["error"]["code"] == "send_held")
+		.filter_map(|message| serde_json::from_str::<Value>(message["content"].as_str()?).ok())
+		.map(|message| message.get("content").cloned().unwrap_or(message))
+		.filter(|result| result["error"]["code"] == "send_held")
 		.collect();
 	assert!(!refusals.is_empty());
 	for refusal in refusals {

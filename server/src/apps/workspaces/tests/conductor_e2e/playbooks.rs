@@ -590,7 +590,7 @@ async fn the_plan_view_and_kanban_card_pin_the_playbooks_object(
 	assert!(run.context.events().any(|event| {
 		matches!(event, aidash_domain::context::ContextEvent::Tool { call, result, .. }
 			if call.name == "task_plan_apply"
-				&& result["violations"][0]["path"] == "/departure_reasons/seat_replaced:main/worker")
+				&& super::receipt(result)["violations"][0]["path"] == "/departure_reasons/seat_replaced:main/worker")
 	}));
 	let card = scenario.card().await;
 	assert_eq!(card["task_plan"]["plan"]["revision"], 1, "{card}");
@@ -982,8 +982,8 @@ async fn taking_over_a_thread_running_as_written_needs_left_as_written(
 	let first = run.context.events().any(|event| {
 		matches!(event, aidash_domain::context::ContextEvent::Tool { call, result, .. }
 			if call.name == "task_plan_apply"
-				&& result["violations"][0]["code"] == "departure_reason_required"
-				&& result["violations"][0]["path"] == "/departure_reasons/left_as_written")
+				&& super::receipt(result)["violations"][0]["code"] == "departure_reason_required"
+				&& super::receipt(result)["violations"][0]["path"] == "/departure_reasons/left_as_written")
 	});
 	assert!(first, "the first refusal named left_as_written");
 	assert!(used_tool(&run, "task_plan_apply"));
@@ -1182,9 +1182,7 @@ async fn apply_team(scenario: &Scenario, input: Value) -> Value {
 	let applied = scenario
 		.advance_until(|run| count(run) > count(&previous))
 		.await;
-	super::root_tool_result(&applied, "topology_apply")
-		.unwrap()
-		.clone()
+	super::root_tool_result(&applied, "topology_apply").unwrap()
 }
 
 #[rstest::rstest]
@@ -1220,7 +1218,7 @@ async fn a_direct_team_must_explain_replacing_the_recommended_agent(
 	assert!(run.context.events().any(|event| matches!(event,
 		aidash_domain::context::ContextEvent::Tool { call, result, .. }
 			if call.name == "topology_apply"
-				&& result["violations"][0]["path"] == "/departure_reasons/seat_replaced:main/worker"
+				&& super::receipt(result)["violations"][0]["path"] == "/departure_reasons/seat_replaced:main/worker"
 	)));
 	let card = scenario.card().await;
 	assert_eq!(card["topology"]["revision"], 1, "{card}");

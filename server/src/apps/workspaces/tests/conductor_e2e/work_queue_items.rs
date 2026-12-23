@@ -446,7 +446,7 @@ fn conductor_tool_results(run: &Run, name: &str) -> Vec<Value> {
 			aidash_domain::context::ContextEvent::Tool { call, result, .. }
 				if call.name == name =>
 			{
-				Some(result.clone())
+				Some(receipt(result))
 			}
 			_ => None,
 		})
