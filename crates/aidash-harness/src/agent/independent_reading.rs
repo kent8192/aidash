@@ -415,7 +415,10 @@ mod tests {
 		InferenceProgressSink, ModelProvider, bindings::BindingResolver,
 	};
 	use aidash_domain::{
-		context::sources::{RetrievalKey, RetrievalScope},
+		context::{
+			source::{MAX_SOURCE_BYTES, QueryMaterial},
+			sources::{RetrievalKey, RetrievalScope},
+		},
 		media::PageImageSelection,
 		provider::{ContentPart, ModelRequest, ModelResponse, usage::*},
 		registry::{EntityRef, Entry},
@@ -1211,7 +1214,7 @@ mod tests {
 			}
 			Ok(RetrievalKey::new(
 				run.id,
-				frame.task,
+				&QueryMaterial::for_task(frame.task, frame.inputs, MAX_SOURCE_BYTES),
 				vec![],
 				frame.budget,
 				"binding".into(),
@@ -1831,6 +1834,7 @@ mod tests {
 				..Default::default()
 			},
 			salt_version: 1,
+			task_state: true,
 		});
 		let backend = TestBackend::new(&run, tools);
 		backend
@@ -1892,10 +1896,16 @@ mod tests {
 
 		let token = run.lease_owner.unwrap();
 		// Step 1: isolated first reading inference -> work_return tool call.
-		Executor::new(&backend)
-			.advance(&mut run, token, &mut NoVisibility)
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&backend)
+					.advance(outside, &mut run, token, &mut NoVisibility)
+					.await
+			},
+		))
+		.await
+		.unwrap();
 		assert!(matches!(run.state, RunState::ToolCall(_)));
 		assert!(!run.context.independent_pages.is_empty());
 		assert!(!backend.0.semantic_source_called.load(Ordering::SeqCst));
@@ -1903,34 +1913,58 @@ mod tests {
 		// Step 2: work_return releases isolation and clears independent_pages,
 		// then the following advance finishes the tool phase into Thinking.
 		while matches!(run.state, RunState::ToolCall(_)) {
-			Executor::new(&backend)
-				.advance(&mut run, token, &mut NoVisibility)
-				.await
-				.unwrap();
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					Executor::new(&backend)
+						.advance(outside, &mut run, token, &mut NoVisibility)
+						.await
+				},
+			))
+			.await
+			.unwrap();
 		}
 		assert!(run.context.independent_pages.is_empty());
 		assert!(matches!(run.state, RunState::Thinking(_)));
 
 		// Step 3: first post-release inference runs in full mode with strict probe.
-		Executor::new(&backend)
-			.advance(&mut run, token, &mut NoVisibility)
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&backend)
+					.advance(outside, &mut run, token, &mut NoVisibility)
+					.await
+			},
+		))
+		.await
+		.unwrap();
 		assert!(matches!(run.state, RunState::ToolCall(_)));
 		assert!(backend.0.semantic_source_called.load(Ordering::SeqCst));
 
 		// Step 4: execute shell tool, return to Thinking, then run a second post-release inference.
 		while matches!(run.state, RunState::ToolCall(_)) {
-			Executor::new(&backend)
-				.advance(&mut run, token, &mut NoVisibility)
-				.await
-				.unwrap();
-		}
-		assert!(matches!(run.state, RunState::Thinking(_)));
-		Executor::new(&backend)
-			.advance(&mut run, token, &mut NoVisibility)
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					Executor::new(&backend)
+						.advance(outside, &mut run, token, &mut NoVisibility)
+						.await
+				},
+			))
 			.await
 			.unwrap();
+		}
+		assert!(matches!(run.state, RunState::Thinking(_)));
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&backend)
+					.advance(outside, &mut run, token, &mut NoVisibility)
+					.await
+			},
+		))
+		.await
+		.unwrap();
 
 		let probes = backend.0.cache_probes.lock().unwrap();
 		assert_eq!(probes.len(), 3);
