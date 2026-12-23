@@ -42,6 +42,14 @@ pub struct Settings {
 	pub provider: EntityRef,
 	pub revision: i64,
 }
+
+/// [`get`] for a bank the caller names: one without settings reads like a hidden one.
+pub(crate) async fn require(lease: &mut Lease<'_>, bank: &Bank) -> Result<Settings> {
+	get(lease, bank).await?.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))
+}
+
 pub(crate) async fn get(lease: &mut Lease<'_>, bank: &Bank) -> Result<Option<Settings>> {
 	let Some(id) = bank_id(lease, bank, false).await? else {
 		return Ok(None);
@@ -127,7 +135,9 @@ pub(crate) async fn claim_for_change(lease: &mut Lease<'_>, bank: &Bank) -> Resu
 	lock_for_update(lease, id).await?;
 	lock_order::lock_one_held::<lock_order::MemoryBanks, lock_order::Update>(lease.tx(), id)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
 	super::memory_decay::lock_for_update(lease, id).await
 }
 
@@ -278,7 +288,9 @@ pub(crate) async fn prepare_set(
 		.ok_or_else(|| Error::Invalid("memory bank policy revision exhausted".into()))?;
 	let id = match existing_id {
 		Some(id) => id,
-		None => bank_id(lease, bank, true).await?.ok_or(Error::Forbidden)?,
+		None => bank_id(lease, bank, true)
+			.await?
+			.ok_or_else(|| Error::Internal("memory bank was not created".into()))?,
 	};
 	let created_bank =
 		lock_order::is_created(lease.tx(), LockResource::MemoryBanks, &LockKey::Uuid(id));
@@ -703,7 +715,9 @@ pub(crate) async fn configure(
 			"policy change operation ID is required".into(),
 		));
 	}
-	let id = bank_id(lease, bank, true).await?.ok_or(Error::Forbidden)?;
+	let id = bank_id(lease, bank, true)
+		.await?
+		.ok_or_else(|| Error::Internal("memory bank was not created".into()))?;
 	let digest = aidash_domain::semantic::indexing::content_digest(&serde_json::to_string(&(
 		bank, provider, expected,
 	))?);
@@ -724,7 +738,9 @@ pub(crate) async fn configure(
 				"policy change key reused for a different request".into(),
 			));
 		}
-		let current = get(lease, bank).await?.ok_or(Error::Forbidden)?;
+		let current = get(lease, bank).await?.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
 		if current.provider != *provider
 			|| current.revision != receipt.try_get::<i64>("applied_revision")?
 		{

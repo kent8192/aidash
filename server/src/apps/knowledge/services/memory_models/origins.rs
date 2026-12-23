@@ -33,7 +33,9 @@ impl Authorities {
 			.iter()
 			.any(|run| !self.leases.iter().any(|lease| lease.run == Some(*run)))
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			));
 		}
 		Ok(())
 	}
@@ -72,7 +74,11 @@ impl PreparedModels {
 						run: Some(run.id),
 						authority,
 					}),
-					None if models.agent_model.is_some() => return Err(Error::Forbidden),
+					None if models.agent_model.is_some() => {
+						return Err(Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::AuthorityChanged,
+						));
+					}
 					// The Run stays recorded without a lease, which refuses its paid
 					// calls and still allows a recall that needs none.
 					None => {}
@@ -108,11 +114,13 @@ impl Models {
 						let mut lease = Lease::BorrowedWithoutSubject(tx);
 						let mut runs = BTreeSet::new();
 						for unit in units {
-							let origin = unit_origins::load(&mut lease, unit.id)
-								.await?
-								.ok_or(Error::Forbidden)?;
+							let origin = unit_origins::load(&mut lease, unit.id).await?.ok_or(
+								Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible),
+							)?;
 							if origin.revision != unit.revision {
-								return Err(Error::Forbidden);
+								return Err(Error::ForbiddenBecause(
+									aidash_domain::ForbiddenReason::AuthorityChanged,
+								));
 							}
 							runs.extend(origin.runs);
 							if runs.len() > self.policy.bounds.max_graph_visits {
@@ -151,10 +159,12 @@ impl Models {
 				{
 					continue;
 				}
-				let authority = self
-					.current_origin(outside, run)
-					.await?
-					.ok_or(Error::Forbidden)?;
+				let authority =
+					self.current_origin(outside, run)
+						.await?
+						.ok_or(Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::AuthorityChanged,
+						))?;
 				leases.push(OriginLease {
 					run: Some(run),
 					authority,
@@ -185,7 +195,9 @@ impl Models {
 			let foreign =
 				record.home_node != self.bank.home || record.thread_id != self.bank.thread;
 			if foreign && !self.node_query {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				));
 			}
 			let reader = foreign.then_some(record.home_node.as_str());
 			self.pin_run(outside, &record.metadata(), reader).await
@@ -220,7 +232,9 @@ impl Models {
 				)
 				.await?
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				));
 			}
 			let mut dependencies = Vec::with_capacity(self.roles.len() + 1);
 			for role in &self.roles {
@@ -262,10 +276,12 @@ impl Models {
 			for OriginLease { run, authority } in &mut authorities.leases {
 				let run = *run;
 				if let Some(run) = run {
-					*authority = self
-						.current_origin(outside, run)
-						.await?
-						.ok_or(Error::Forbidden)?;
+					*authority =
+						self.current_origin(outside, run)
+							.await?
+							.ok_or(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::AuthorityChanged,
+							))?;
 				}
 				authority
 					.scoped(outside, move |access, _| {
@@ -358,7 +374,9 @@ mod tests {
 		};
 		assert!(matches!(
 			authorities.require_leases(),
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged
+			))
 		));
 		let manual = Authorities {
 			runs: BTreeSet::new(),

@@ -262,7 +262,9 @@ async fn scan(
 		.scoped_with(outside, &scope, async |tx| {
 			let credential_id = credential(tx, &tenant, node.as_str(), &subject)
 				.await?
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::AuthorityChanged,
+				))?;
 			if pin.duty.is_nil() {
 				let anchor = native::query_scalar(
 					&Query::select()
@@ -283,9 +285,13 @@ async fn scan(
 				&mut **tx, &tenant, pin.duty, false,
 			)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 			if duty.halt.is_some() || duty.requester != subject {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::AuthorityChanged,
+				));
 			}
 			Ok((credential_id, Some(duty.thread_id)))
 		})
@@ -303,7 +309,9 @@ async fn scan(
 			&access.snapshot.bundle,
 			&access.identity.subject,
 		) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		let enrollment = super::super::memory_enrollment::read(access, &node).await?;
 		memory_learning::dreaming::ensure(access, store, &node, &enrollment).await?;
@@ -828,7 +836,9 @@ async fn enqueue_source(
 		let enrollment = super::super::memory_enrollment::read(access, node).await?;
 		if enrollment.revision != duty.revision || enrollment.duty.unwrap_or_default() != duty.duty
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			));
 		}
 		Ok(enrollment)
 	};
@@ -886,7 +896,9 @@ async fn enqueue_source(
 						.as_ref()
 						.is_some_and(|selection| selection.external_scopes.contains(scope))
 				{
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotGranted,
+					));
 				}
 				(source, false)
 			}
@@ -910,12 +922,17 @@ async fn enqueue_source(
 			}
 			Candidate::Message(id) => {
 				let mut disclosure = super::super::disclosure::Disclosure { lease: &mut lease };
-				let message = disclosure
-					.message(id, thread)
-					.await?
-					.ok_or(Error::Forbidden)?;
+				let message =
+					disclosure
+						.message(id, thread)
+						.await?
+						.ok_or(Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::NotVisible,
+						))?;
 				if !disclosure.message_visible(&message).await? {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotVisible,
+					));
 				}
 				if message.completion.is_some() {
 					let text = super::super::learning::deliverable_text(&message)?;
@@ -965,7 +982,9 @@ async fn enqueue_source(
 			super::super::memory_enrollment::read_for_dispatch(access, node).await?
 		};
 		if verified.revision != duty.revision || verified.duty.unwrap_or_default() != duty.duty {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			));
 		}
 		let episode = episodes::describe(&mut lease, &bank, None, Some(&source)).await?;
 		if !episode.pending(&mut lease, &bank, Some(&source)).await? {
@@ -1023,9 +1042,7 @@ async fn enqueue_source(
 async fn already_queued(lease: &mut Lease<'_>, bank: &Bank, key: &str) -> Result<bool> {
 	use reinhardt::query::{BinOper, types::PgBinOper};
 	use std::collections::{BTreeMap, BTreeSet};
-	let bank_id = repository::bank_id(lease, bank, false)
-		.await?
-		.ok_or(Error::Forbidden)?;
+	let bank_id = repository::require_bank_id(lease, bank).await?;
 	let rows = native::query(
 		&Query::select()
 			.columns(["input", "state", "dropped_facts"].map(Alias::new))

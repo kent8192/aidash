@@ -87,7 +87,7 @@ async fn active_external(store: &Store, directory: &Path) -> Result<FileRecovery
 		.memory_recovery()
 		.ok_or(Error::SemanticUnavailable)?;
 	if active.epoch()? != recovery.load()?.epoch {
-		return Err(Error::Forbidden);
+		return Err(Error::Conflict("memory recovery epoch changed".into()));
 	}
 	recovery.verify().await?;
 	Ok(recovery)
@@ -242,9 +242,7 @@ pub async fn initialize_if_missing(
 }
 
 async fn selected(lease: &mut Lease<'_>, bank: &Bank, limit: usize) -> Result<Vec<Unit>> {
-	let bank_id = repository::bank_id(lease, bank, false)
-		.await?
-		.ok_or(Error::Forbidden)?;
+	let bank_id = repository::require_bank_id(lease, bank).await?;
 	let ids: Vec<Uuid> = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("id"))
@@ -263,11 +261,7 @@ async fn selected(lease: &mut Lease<'_>, bank: &Bank, limit: usize) -> Result<Ve
 	}
 	let mut result = Vec::with_capacity(ids.len());
 	for id in ids {
-		result.push(
-			units::load(lease, id, false)
-				.await?
-				.ok_or(Error::Forbidden)?,
-		);
+		result.push(units::require(lease, id, false).await?);
 	}
 	Ok(result)
 }
@@ -276,9 +270,7 @@ async fn configuration(
 	bank: &Bank,
 ) -> Result<(bank_settings::Settings, Policy)> {
 	units::authorize(lease, bank, "memory.configure").await?;
-	let settings = bank_settings::get(lease, bank)
-		.await?
-		.ok_or(Error::Forbidden)?;
+	let settings = bank_settings::require(lease, bank).await?;
 	let policy = native_memory::policy(lease, &bank.tenant, &settings.provider).await?;
 	Ok((settings, policy))
 }
@@ -374,7 +366,9 @@ impl Snapshot {
 		let ledger = recovery.load()?;
 		let units = selected(lease, bank, policy.retention.max_unit_records).await?;
 		for unit in &units {
-			let fence = ledger.units.get(&unit.id).ok_or(Error::Forbidden)?;
+			let fence = ledger.units.get(&unit.id).ok_or_else(|| {
+				Error::Internal("memory recovery ledger has no fence for a live unit".into())
+			})?;
 			if fence.bank != unit.bank
 				|| fence.revision != unit.revision
 				|| fence.digest != aidash_domain::memory::recovery::digest(unit)?
@@ -518,7 +512,9 @@ pub async fn restore(
 		|| archive.expires_at <= Utc::now()
 		|| archive.created_at >= archive.expires_at
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::Invalid(
+			"memory recovery archive does not apply to this deployment".into(),
+		));
 	}
 	// Release the filesystem lock before waiting for PostgreSQL locks. In-flight
 	// writers then observe this closed gate and roll back without lock inversion.
@@ -541,17 +537,21 @@ pub async fn restore(
 					"live memory policy differs from the archive".into(),
 				));
 			}
-			let bank_id = repository::bank_id(lease, &archive.bank, false)
-				.await?
-				.ok_or(Error::Forbidden)?;
+			let bank_id = repository::require_bank_id(lease, &archive.bank).await?;
 			let mut seen = std::collections::BTreeSet::new();
 			for old in &archive.units {
 				if old.bank != archive.bank || !seen.insert(old.id) {
-					return Err(Error::Forbidden);
+					return Err(Error::Invalid(
+						"memory recovery archive does not match the ledger".into(),
+					));
 				}
-				let floor = ledger.units.get(&old.id).ok_or(Error::Forbidden)?;
+				let floor = ledger.units.get(&old.id).ok_or_else(|| {
+					Error::Invalid("memory recovery archive does not match the ledger".into())
+				})?;
 				if floor.bank != archive.bank {
-					return Err(Error::Forbidden);
+					return Err(Error::Invalid(
+						"memory recovery archive does not match the ledger".into(),
+					));
 				}
 				let current = units::load(lease, old.id, true).await?;
 				if current
@@ -571,7 +571,9 @@ pub async fn restore(
 							.revision
 							.checked_add(1)
 							.filter(|revision| *revision < i64::MAX)
-							.ok_or(Error::Forbidden)?
+							.ok_or_else(|| {
+								Error::Conflict("memory unit revision exhausted".into())
+							})?
 					};
 					unit.deleted = floor.deleted;
 					unit.stale = !floor.deleted;
@@ -579,7 +581,7 @@ pub async fn restore(
 				}
 				let origin = unit_origins::load(lease, unit.id)
 					.await?
-					.ok_or(Error::Forbidden)?;
+					.ok_or_else(|| Error::Internal("memory unit origin is missing".into()))?;
 				if origin.revision != floor.revision {
 					unit.deleted = floor.deleted;
 					unit.stale = !floor.deleted;
@@ -625,9 +627,13 @@ async fn validate_writer(
 		async |lookup| unit_origins::load(lookup, unit.id).await,
 	)
 	.await?
-	.ok_or(Error::Forbidden)?;
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?;
 	if origin.revision != unit.revision {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		));
 	}
 	for id in origin.runs {
 		let record: aidash_domain::Run = crate::database::query_as(
@@ -640,11 +646,15 @@ async fn validate_writer(
 		.fetch_one(store.pool.in_scope(&RECOVERY))
 		.await?;
 		if record.home_node != unit.bank.home || record.thread_id != unit.bank.thread {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let mut access = crate::authorization::execution::proof_for_run(store, &record.metadata())
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			))?;
 		// Exact provider roles and generated origin allowance are rechecked
 		// before any rebuild can invoke a model. No reservation is refunded.
 		for (reference, kind) in policy.role_references() {
@@ -741,7 +751,7 @@ async fn finish(
 					.max(unit.revision)
 					.checked_add(1)
 					.filter(|revision| *revision < i64::MAX)
-					.ok_or(Error::Forbidden)?
+					.ok_or_else(|| Error::Conflict("memory unit revision exhausted".into()))?
 			};
 			unit.deleted = ttl || floor.deleted;
 			unit.stale = !unit.deleted;
@@ -755,9 +765,7 @@ async fn finish(
 				DeploymentScopeReason::MemoryRecovery,
 				async |lease| {
 					repository::lock_thread(lease, bank.thread, true).await?;
-					let bank_id = repository::bank_id(lease, bank, false)
-						.await?
-						.ok_or(Error::Forbidden)?;
+					let bank_id = repository::require_bank_id(lease, bank).await?;
 					repository::restore_body(lease, bank_id, &unit).await?;
 					unit_origins::record(lease, &unit, None, None).await?;
 					if unit.deleted {
@@ -786,9 +794,7 @@ async fn finish(
 		async |lease| {
 			repository::lock_thread(lease, bank.thread, true).await?;
 			let mut contents = selected(lease, bank, policy.retention.max_unit_records).await?;
-			let bank_id = repository::bank_id(lease, bank, false)
-				.await?
-				.ok_or(Error::Forbidden)?;
+			let bank_id = repository::require_bank_id(lease, bank).await?;
 			let floors = recovery.load()?;
 			for unit in &mut contents {
 				if !unit.visible() {
@@ -1042,7 +1048,7 @@ pub async fn prune_expired(
 	active.require_serving()?;
 	let epoch = external(store, directory)?.epoch()?;
 	if active.epoch()? != epoch {
-		return Err(Error::Forbidden);
+		return Err(Error::Conflict("memory recovery epoch changed".into()));
 	}
 	Lease::scoped_deployment(
 		outside,
@@ -1168,10 +1174,10 @@ impl reinhardt::commands::CapabilityCommand for Command {
 			let database = crate::database::runtime::connect_maintenance(&url, 8).await?;
 			let directory = matches
 				.get_one::<PathBuf>("directory")
-				.ok_or(Error::Forbidden)?;
+				.ok_or_else(|| Error::Invalid("--directory is required".into()))?;
 			let store = attach(
 				Store::from_pool(
-					database.into_postgres().ok_or(Error::Forbidden)?,
+					database.into_postgres().ok_or_else(|| Error::Internal("memory recovery requires PostgreSQL".into()))?,
 					config.deployment.clone(),
 				)
 				.await?
@@ -1318,7 +1324,7 @@ impl reinhardt::commands::CapabilityCommand for Command {
 								);
 							}
 						}
-						_ => return Err(Error::Forbidden),
+						_ => return Err(Error::Invalid("unknown memory recovery action".into())),
 					}
 					Ok(())
 				},

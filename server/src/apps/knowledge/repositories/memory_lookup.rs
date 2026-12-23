@@ -279,7 +279,9 @@ pub(crate) async fn body(
 			return Ok(body);
 		}
 	}
-	Err(Error::Forbidden)
+	Err(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))
 }
 
 pub(crate) async fn provenance(

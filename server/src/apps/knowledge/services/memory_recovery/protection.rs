@@ -265,7 +265,9 @@ async fn objects(
 		let page = store.list(prefix, next.as_deref()).await?;
 		for object in page.objects {
 			if !object.name.starts_with(prefix) {
-				return Err(Error::Forbidden);
+				return Err(Error::Internal(
+					"recovery object listing left its prefix".into(),
+				));
 			}
 			names.push(object);
 		}
@@ -320,7 +322,9 @@ async fn transfer(
 		prefix(store.deployment.as_str()),
 		path.file_name()
 			.and_then(|name| name.to_str())
-			.ok_or(Error::Forbidden)?
+			.ok_or_else(|| Error::Invalid(
+				"memory recovery archive path has no file name".into()
+			))?
 	);
 	let generation = remote.create(&name, &bytes).await?;
 	let saved = remote
@@ -331,7 +335,11 @@ async fn transfer(
 		return Err(Error::SemanticUnavailable);
 	}
 	std::fs::remove_file(path)?;
-	File::open(path.parent().ok_or(Error::Forbidden)?)?.sync_all()?;
+	File::open(
+		path.parent()
+			.ok_or_else(|| Error::Invalid("memory recovery archive path has no parent".into()))?,
+	)?
+	.sync_all()?;
 	Ok(())
 }
 /// Continue after a failed bank; a successful receipt accounts for the entire cut.
@@ -632,9 +640,7 @@ pub async fn reconcile_all(
 			DeploymentScopeReason::MemoryRecovery,
 			async |lease| {
 				repository::lock_thread(lease, bank.bank.thread, true).await?;
-				let id = repository::bank_id(lease, &bank.bank, false)
-					.await?
-					.ok_or(Error::Forbidden)?;
+				let id = repository::require_bank_id(lease, &bank.bank).await?;
 				let current =
 					selected(lease, &bank.bank, policy.retention.max_unit_records).await?;
 				for unit in &current {
@@ -710,12 +716,16 @@ pub async fn resume(
 	report: &HomeReport,
 ) -> Result<()> {
 	if report.format != 1 || report.home != store.deployment {
-		return Err(Error::Forbidden);
+		return Err(Error::Invalid(
+			"memory recovery report does not apply to this deployment".into(),
+		));
 	}
 	let recovery = active_external(store, directory).await?;
 	let ledger = recovery.load()?;
 	if ledger.epoch != report.epoch {
-		return Err(Error::Forbidden);
+		return Err(Error::Conflict(
+			"memory recovery report is from another epoch".into(),
+		));
 	}
 	if recovery.reconstructed()? && recovery.publication_head()?.recovering {
 		let current = reconcile_all(outside, store, directory, remote).await?;

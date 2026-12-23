@@ -77,8 +77,12 @@ pub(super) async fn describe(
 				1,
 			)
 		}
-		None => ("run", run.ok_or(Error::Forbidden)?, 1),
-		_ => return Err(Error::Forbidden),
+		None => (
+			"run",
+			run.ok_or_else(|| Error::Internal("memory episode has no Run".into()))?,
+			1,
+		),
+		_ => return Err(Error::Internal("evidence is not a memory episode".into())),
 	};
 	let mut case = if kind == "drive" { key } else { thread };
 	let mut duty = None;
@@ -98,7 +102,9 @@ pub(super) async fn describe(
 			|| record.node != node
 			|| !access.run_visible(&record).await?
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			));
 		}
 		if run.is_some() {
 			revision = record.revision.max(1);
@@ -206,7 +212,9 @@ pub(super) async fn describe(
 				)
 				.await?;
 				if generation != case {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::AuthorityChanged,
+					));
 				}
 				owner = PersonalOwner::Duty {
 					duty_id,
@@ -380,7 +388,9 @@ impl Source {
 			.as_ref()
 			.is_some_and(|m| m["origin"] != json!(self.origin))
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		Ok(meta)
 	}
@@ -403,7 +413,9 @@ impl Source {
 			Ok(serde_json::from_value(value.clone())?)
 		}
 		let bank = &models.bank;
-		let mut meta = self.open(lease).await?.ok_or(Error::Forbidden)?;
+		let mut meta = self.open(lease).await?.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
 		let mut refs = Sources::new();
 		let mut authorized = BTreeMap::new();
 		if total == 1 {
@@ -513,14 +525,11 @@ impl Source {
 					idempotency_key: &self.id.to_string(),
 				},
 			);
-			let subject = lease
-				.access()
-				.ok_or(Error::Forbidden)?
-				.identity
-				.subject
-				.clone();
+			let subject = lease.require_access()?.identity.subject.clone();
 			if !phase2::admit(lease.tx(), &bank.tenant, &refs, Some(&subject), true).await? {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				));
 			}
 			MemoryDocument::objects()
 				.insert_with_executor(&mut **lease.tx(), &doc)
@@ -548,7 +557,9 @@ impl Source {
 					.table("run_context_journals")
 					.value("extraction_outcome", episode.status())
 					.and_where(Expr::col("run_id").eq(Expr::value(
-						self.origin.origin_run_id.ok_or(Error::Forbidden)?,
+						self.origin.origin_run_id.ok_or_else(|| {
+							Error::Internal("Run episode has no origin Run".into())
+						})?,
 					)))
 					.and_where(Expr::col("journal_state").eq("Closed"))
 					.and_where(Expr::col("extraction_outcome").is_in(["pending", "partial"]))

@@ -45,7 +45,9 @@ fn source_references_from_loaded(
 			));
 		}
 		if let Evidence::Unit { id, revision, .. } = source {
-			let source = loaded_units.get(&id).ok_or(Error::Forbidden)?;
+			let source = loaded_units.get(&id).ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 			if source.revision != revision {
 				return Err(Error::Conflict("memory support revision changed".into()));
 			}
@@ -77,9 +79,7 @@ async fn source_references(lease: &mut Lease<'_>, unit: &Unit, cap: usize) -> Re
 			));
 		}
 		if let Evidence::Unit { id, revision, .. } = source {
-			let source = units::load(lease, id, false)
-				.await?
-				.ok_or(Error::Forbidden)?;
+			let source = units::require(lease, id, false).await?;
 			if source.revision != revision {
 				return Err(Error::Conflict("memory support revision changed".into()));
 			}
@@ -792,7 +792,9 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 		prelock_reads_context(lease, &metadata, &ordered, &existing_reads, &[]).await?;
 	let binding = bindings::load(lease.tx(), &metadata)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 	let policy =
 		crate::semantic::native_memory::policy(lease, &binding.bank.tenant, &binding.provider)
 			.await?;
@@ -803,7 +805,9 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 		let current = loaded_units
 			.get(&unit.id)
 			.cloned()
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 		// A deletion mark does not bump the revision. Compare marks too, so a
 		// delivery that raced a person's deletion retries and carries the mark.
 		if current.bank != unit.bank
@@ -1014,7 +1018,9 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 				}
 				continue;
 			}
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			));
 		};
 		if builtin {
 			// The requester and audience are rechecked for every read Unit
@@ -1029,7 +1035,9 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 			)
 			.await?
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ReadRecheckFailed,
+				));
 			}
 			if unit.bank.thread != metadata.thread_id || unit.bank != binding.bank {
 				units::authorize(lease, &unit.bank, "memory.read").await?;
@@ -1126,7 +1134,9 @@ async fn historical_sources(
 	)
 	.fetch_optional(&mut **lease.tx())
 	.await?
-	.ok_or(Error::Forbidden)?;
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?;
 	Ok(ReadSources {
 		bank: Bank {
 			home: row.try_get("home")?,
@@ -1151,7 +1161,9 @@ async fn check_retained_bank(
 	>,
 ) -> Result<()> {
 	if bound.tenant != source.tenant {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	if !super::sharing::may_read(lease, bound.thread, source).await? {
 		let threadless = !evidence.is_empty() && evidence.iter().all(Evidence::threadless);
@@ -1160,7 +1172,9 @@ async fn check_retained_bank(
 			|| !super::sharing::can_read_published_node(lease, source, &bound.home, &bound.tenant)
 				.await?
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		return units::authorize(lease, source, "memory.read").await;
 	}
@@ -1176,7 +1190,9 @@ async fn check_retained_bank(
 			.await?
 		|| scope == aidash_domain::memory::SharingScope::TenantAgent;
 	if !shared {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	units::authorize(lease, source, "memory.read").await
 }
@@ -1977,11 +1993,7 @@ async fn source_read(
 				let access = lease.require_access()?;
 				access.open_recheck_thread(thread);
 				let result = check_thread_source(lease, thread, evidence).await;
-				lease
-					.access()
-					.ok_or(Error::Forbidden)?
-					.recheck_threads
-					.pop();
+				lease.require_access()?.recheck_threads.pop();
 				(result, MemoryCause::Thread(thread))
 			}
 		};

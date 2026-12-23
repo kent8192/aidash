@@ -211,7 +211,9 @@ impl Input {
 			_ => return Ok(None),
 		};
 		if episodes::describe(lease, bank, run, proof).await? != *source {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			));
 		}
 		Ok(Some(source))
 	}
@@ -275,9 +277,7 @@ async fn enqueue_with_deadline(
 	error: Option<&str>,
 	deadline: Option<&SettlementDeadline>,
 ) -> Result<()> {
-	let bank_id = repository::bank_id(lease, bank, false)
-		.await?
-		.ok_or(Error::Forbidden)?;
+	let bank_id = repository::require_bank_id(lease, bank).await?;
 	let mut job_query = Query::select();
 	job_query
 		.column(ColumnRef::Asterisk)
@@ -495,9 +495,7 @@ pub(crate) async fn changed(
 		}
 		return Ok(());
 	}
-	let bank_id = repository::bank_id(lease, bank, false)
-		.await?
-		.ok_or(Error::Forbidden)?;
+	let bank_id = repository::require_bank_id(lease, bank).await?;
 	let rows = native::query(
 		&Query::select()
 			.column(Alias::new("id"))
@@ -553,7 +551,9 @@ pub(crate) async fn changed(
 		}
 	}
 	for model_id in model_ids {
-		let model = loaded.get(&model_id).ok_or(Error::Forbidden)?;
+		let model = loaded.get(&model_id).ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
 		if model
 			.content
 			.mental_model
@@ -652,7 +652,9 @@ async fn schedule_run_once(
 		.await?;
 		let binding = super::bindings::load(lease.tx(), &run.metadata())
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			))?;
 		let policy =
 			crate::semantic::native_memory::policy(lease, &binding.bank.tenant, &binding.provider)
 				.await?;
@@ -1649,7 +1651,9 @@ async fn execute(
 		Input::VersionedSource { .. }
 		| Input::ClosingRun { .. }
 		| Input::ManagedObservation { .. } => {
-			return Err(Error::Forbidden);
+			return Err(Error::Internal(
+				"engine job stage does not match its input".into(),
+			));
 		}
 		_ => None,
 	};
@@ -1810,7 +1814,9 @@ async fn execute(
 						!= aidash_domain::registry::bindings::memory_defaults::VERSION
 					|| !policy.learn_from_runs
 				{
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotGranted,
+					));
 				}
 				let proof = Evidence::JournalRange {
 					run_id: *run,
@@ -1831,7 +1837,9 @@ async fn execute(
 						if offloads::eligible(lease, &record, *from, *through).await?
 							!= [*from..=*through]
 						{
-							return Err(Error::Forbidden);
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::AuthorityChanged,
+							));
 						}
 						let text =
 							super::learning::offloaded_range(lease, bank, &proof, &policy.bounds)
@@ -1862,7 +1870,9 @@ async fn execute(
 			}
 			Input::Learn { run, revision } => {
 				if !policy.learn_from_runs {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotGranted,
+					));
 				}
 				let proof = claimed
 					.with_read(outside, async |lease| {
@@ -1916,7 +1926,9 @@ async fn execute(
 				..
 			} => {
 				if !policy.learn_from_runs {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotGranted,
+					));
 				}
 				let hints = claimed
 					.with_read(outside, async |lease| {
@@ -1953,7 +1965,9 @@ async fn execute(
 					scope: external, ..
 				} = source && !models.may_learn_external(external)
 				{
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotGranted,
+					));
 				}
 				let text = claimed
 					.with_read(outside, async |lease| {
@@ -2047,7 +2061,9 @@ async fn execute(
 			}
 			Input::Observation { source, .. } | Input::ManagedObservation { source, .. } => {
 				if !policy.maintain_observations {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotGranted,
+					));
 				}
 				let Evidence::Unit {
 					id: source_id,
@@ -2059,9 +2075,7 @@ async fn execute(
 				};
 				let (source_unit, snapshot) = claimed
 					.with_read(outside, async |lease| {
-						let source_unit = units::load(lease, *source_id, false)
-							.await?
-							.ok_or(Error::Forbidden)?;
+						let source_unit = units::require(lease, *source_id, false).await?;
 						if source_unit.bank != *bank
 							|| source_unit.revision != *revision
 							|| !source_unit.visible()
@@ -2162,7 +2176,9 @@ async fn execute(
 				..
 			} => {
 				if !policy.refresh_mental_models {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotGranted,
+					));
 				}
 				let (target_unit, current) = claimed
 					.with_read(outside, async |lease| {
@@ -2175,12 +2191,12 @@ async fn execute(
 						}
 						let mut loaded_units = std::collections::BTreeMap::new();
 						for unit_id in unit_ids {
-							let unit = units::load(lease, unit_id, false)
-								.await?
-								.ok_or(Error::Forbidden)?;
+							let unit = units::require(lease, unit_id, false).await?;
 							loaded_units.insert(unit_id, unit);
 						}
-						let target_unit = loaded_units.remove(target).ok_or(Error::Forbidden)?;
+						let target_unit = loaded_units.remove(target).ok_or(
+							Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible),
+						)?;
 						if target_unit.bank != *bank
 							|| target_unit.revision != *revision
 							|| target_unit.deleted
@@ -2197,7 +2213,9 @@ async fn execute(
 							let Evidence::Unit { id, revision, .. } = source else {
 								return Err(Error::Invalid("recurring question source".into()));
 							};
-							let unit = loaded_units.get(id).ok_or(Error::Forbidden)?;
+							let unit = loaded_units.get(id).ok_or(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::NotVisible,
+							))?;
 							if unit.bank != *bank || unit.revision != *revision {
 								return Err(Error::Conflict("question source changed".into()));
 							}

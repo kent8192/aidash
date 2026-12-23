@@ -865,7 +865,11 @@ async fn erase_failure_classification_preserves_business_attempts_on_contention_
 	let forbidden = leased_settlement::retry_settlement(
 		"remote_memory_erase_receiver",
 		fast_policy(),
-		|_deadline| async { Err::<(), _>(Error::Forbidden) },
+		|_deadline| async {
+			Err::<(), _>(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))
+		},
 	)
 	.await
 	.unwrap_err();

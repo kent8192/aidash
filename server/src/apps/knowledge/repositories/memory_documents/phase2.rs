@@ -53,7 +53,10 @@ pub(crate) use fences::{admit, delete_inputs, delivered};
 pub(crate) use publish::record;
 
 fn scope(d: &Document) -> Result<MemoryScope> {
-	let required = |s: &Option<String>| s.clone().ok_or(Error::Forbidden);
+	let required = |s: &Option<String>| {
+		s.clone()
+			.ok_or_else(|| Error::Internal("stored memory document scope is invalid".into()))
+	};
 	Ok(match d.scope_kind.as_str() {
 		"node" => MemoryScope::Node(NodeName::parse(&required(&d.node)?)?),
 		"personal" => MemoryScope::Personal(match d.owner_kind.as_deref() {
@@ -63,15 +66,25 @@ fn scope(d: &Document) -> Result<MemoryScope> {
 				participant: required(&d.owner_id)?,
 			},
 			Some("duty") => PersonalOwner::Duty {
-				duty_id: required(&d.owner_id)?
-					.parse()
-					.map_err(|_| Error::Forbidden)?,
-				thread_generation: d.thread_generation.ok_or(Error::Forbidden)?,
+				duty_id: required(&d.owner_id)?.parse().map_err(|_| {
+					Error::Internal("stored memory document scope is invalid".into())
+				})?,
+				thread_generation: d.thread_generation.ok_or_else(|| {
+					Error::Internal("stored memory document scope is invalid".into())
+				})?,
 			},
-			_ => return Err(Error::Forbidden),
+			_ => {
+				return Err(Error::Internal(
+					"stored memory document scope is invalid".into(),
+				));
+			}
 		}),
 		"tenant" => MemoryScope::Tenant,
-		_ => return Err(Error::Forbidden),
+		_ => {
+			return Err(Error::Internal(
+				"stored memory document scope is invalid".into(),
+			));
+		}
 	})
 }
 fn subject(scope: &MemoryScope) -> Option<&str> {
@@ -830,7 +843,9 @@ async fn gather(tx: &mut Tx, job: &Job) -> Result<Input> {
 				let run = serde_json::from_value(meta["origin_run_id"].clone())?;
 				if let Some(facts) = meta["facts"].as_array() {
 					for fact in facts {
-						let text = fact["text"].as_str().ok_or(Error::Forbidden)?;
+						let text = fact["text"].as_str().ok_or_else(|| {
+							Error::Internal("stored memory fact has no text".into())
+						})?;
 						note_text_signals(&mut input, fact["learning"].as_str(), text);
 						input.signal.episodes.push(Fact {
 							text: text.into(),
@@ -998,7 +1013,9 @@ async fn gather_node_inputs(tx: &mut Tx, job: &Job, input: &mut Input) -> Result
 		let run = serde_json::from_value(meta["origin_run_id"].clone())?;
 		if let Some(facts) = meta["facts"].as_array() {
 			for fact in facts {
-				let text = fact["text"].as_str().ok_or(Error::Forbidden)?;
+				let text = fact["text"]
+					.as_str()
+					.ok_or_else(|| Error::Internal("stored memory fact has no text".into()))?;
 				note_text_signals(input, fact["learning"].as_str(), text);
 				input.signal.episodes.push(Fact {
 					text: text.into(),

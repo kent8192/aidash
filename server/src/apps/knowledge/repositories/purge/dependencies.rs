@@ -176,9 +176,7 @@ pub(super) async fn erase(
 		.await?;
 	}
 	for id in impact.seen {
-		let unit = units::load(lease, id, true)
-			.await?
-			.ok_or(Error::Forbidden)?;
+		let unit = units::require(lease, id, true).await?;
 		// Keep an independently corrected current body. All old quoted history
 		// and vector generations are erased, even when their latest lineage changed.
 		let withdrawn = unit.deleted

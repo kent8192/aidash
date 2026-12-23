@@ -96,7 +96,7 @@ pub(crate) async fn sweep(
 					participant: row.try_get("participant_id")?,
 				};
 				if aidash_domain::nodes::deployment_of(&bank.home) != store.deployment {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(aidash_domain::ForbiddenReason::WrongScope));
 				}
 				// An indexer can retain a thread reader while opening another
 				// current-origin reader. Queuing a writer behind it blocks that reader
@@ -185,9 +185,7 @@ pub(crate) async fn sweep(
 				let jobs = repairs::pending(lease, id, &provider, &policy).await?;
 					let mut changes = Vec::new();
 					for change in &mutation.changes {
-						let unit = units::load(lease, change.id(), true)
-							.await?
-							.ok_or(Error::Forbidden)?;
+						let unit = units::require(lease, change.id(), true).await?;
 						let aged = retention.unit_max_age_days.is_some_and(|age| {
 							unit.learned_at <= now - Duration::days(i64::from(age))
 						});

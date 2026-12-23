@@ -18,7 +18,9 @@ pub(crate) fn human(lease: &mut Lease<'_>) -> Result<()> {
 			.bundle
 			.subjects
 			.get(&access.identity.subject)
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			))?;
 		if subject.kind != aidash_domain::policy::SubjectKind::User
 			|| access.read_run.is_some()
 			|| access.read_grant.is_some()
@@ -32,7 +34,9 @@ pub(crate) fn human(lease: &mut Lease<'_>) -> Result<()> {
 						subject.kind == aidash_domain::policy::SubjectKind::Agent
 					})
 			}) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 	}
 	Ok(())
@@ -48,9 +52,7 @@ fn candidate(row: &native::Row, bank: &Bank) -> Result<Candidate> {
 	})
 }
 async fn unexpired(lease: &mut Lease<'_>, bank: &Bank, row: &native::Row) -> Result<()> {
-	let settings = super::bank_settings::get(lease, bank)
-		.await?
-		.ok_or(Error::Forbidden)?;
+	let settings = super::bank_settings::require(lease, bank).await?;
 	let policy =
 		crate::semantic::native_memory::policy(lease, &bank.tenant, &settings.provider).await?;
 	let created: chrono::DateTime<Utc> = row.try_get("created_at")?;
@@ -134,7 +136,9 @@ pub(crate) async fn propose(
 	let Evidence::Run { id: run_id, .. } = run else {
 		return Err(Error::Invalid("learning needs a complete Run proof".into()));
 	};
-	let participant = bank.participant.ok_or(Error::Forbidden)?;
+	let participant = bank.participant.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::WrongScope,
+	))?;
 	let mut binding_query = Query::select();
 	binding_query
 		.column(ColumnRef::Asterisk)
@@ -152,9 +156,13 @@ pub(crate) async fn propose(
 		None,
 	)
 	.await?
-	.ok_or(Error::Forbidden)?;
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotGranted,
+	))?;
 	if binding.try_get::<Uuid>("participant_id")? != participant {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	let provider = aidash_domain::registry::EntityRef {
 		id: binding.try_get("provider_id")?,
@@ -162,7 +170,9 @@ pub(crate) async fn propose(
 	};
 	let policy = crate::semantic::native_memory::policy(lease, &bank.tenant, &provider).await?;
 	if !policy.learn_from_runs {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		));
 	}
 	units::current(
 		lease,
@@ -171,9 +181,7 @@ pub(crate) async fn propose(
 		bounds.max_graph_visits,
 	)
 	.await?;
-	let bank_id = repository::bank_id(lease, bank, false)
-		.await?
-		.ok_or(Error::Forbidden)?;
+	let bank_id = repository::require_bank_id(lease, bank).await?;
 	let mut result = vec![];
 	for item in content {
 		item.validate(bounds)?;
@@ -288,9 +296,7 @@ pub(crate) async fn review(
 	human(lease)?;
 	repository::lock_thread(lease, bank.thread, true).await?;
 	units::authorize(lease, bank, "memory.candidate.review").await?;
-	let bank_id = repository::bank_id(lease, bank, false)
-		.await?
-		.ok_or(Error::Forbidden)?;
+	let bank_id = repository::require_bank_id(lease, bank).await?;
 	if operation.is_nil() {
 		return Err(Error::Invalid("review operation ID is required".into()));
 	}
@@ -320,9 +326,7 @@ pub(crate) async fn review(
 		let proof: Option<Evidence> =
 			serde_json::from_value(receipt.try_get::<serde_json::Value>("outcome")?)?;
 		if let Some(Evidence::Unit { id, revision, .. }) = proof {
-			let unit = units::load(lease, id, false)
-				.await?
-				.ok_or(Error::Forbidden)?;
+			let unit = units::require(lease, id, false).await?;
 			if unit.bank != *bank || unit.revision != revision || !unit.visible() {
 				return Err(Error::Conflict("reviewed unit changed".into()));
 			}
@@ -338,9 +342,7 @@ pub(crate) async fn review(
 		}
 		return Ok(None);
 	}
-	let settings = super::bank_settings::get(lease, bank)
-		.await?
-		.ok_or(Error::Forbidden)?;
+	let settings = super::bank_settings::require(lease, bank).await?;
 	let policy =
 		crate::semantic::native_memory::policy(lease, &bank.tenant, &settings.provider).await?;
 	repository::record_capacity(
@@ -360,9 +362,13 @@ pub(crate) async fn review(
 	let row = native::query(&candidate_query.to_string(PostgresQueryBuilder))
 		.fetch_optional(&mut **lease.tx())
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
 	if row.try_get::<Uuid>("bank_id")? != bank_id {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	let item = candidate(&row, bank)?;
 	if expected < 1
@@ -389,11 +395,11 @@ pub(crate) async fn review(
 			));
 		}
 		if let Change::Correct { id, .. } = &mutation.changes[0] {
-			let target = units::load(lease, *id, false)
-				.await?
-				.ok_or(Error::Forbidden)?;
+			let target = units::require(lease, *id, false).await?;
 			if target.bank != *bank {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				));
 			}
 			if target.content.kind.derived() {
 				return Err(Error::Invalid(
@@ -428,7 +434,9 @@ pub(crate) async fn review(
 			));
 		}
 		let Evidence::Run { id: origin, .. } = item.run else {
-			return Err(Error::Forbidden);
+			return Err(Error::Internal(
+				"memory candidate has no Run evidence".into(),
+			));
 		};
 		admitted = repository::mutate_origin(lease, mutation, bounds, Some(origin))
 			.await?
@@ -447,7 +455,9 @@ pub(crate) async fn review(
 		None,
 	)
 	.await?
-	.ok_or(Error::Forbidden)?;
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?;
 	if locked.try_get::<i64>("revision")? != item.revision
 		|| locked.try_get::<String>("state")? != row.try_get::<String>("state")?
 	{
@@ -480,10 +490,7 @@ pub(crate) async fn review(
 	)
 	.execute(&mut **lease.tx())
 	.await?;
-	let actor = lease.saved()?["subject"]
-		.as_str()
-		.ok_or(Error::Forbidden)?
-		.to_owned();
+	let actor = lease.principal();
 	native::query(
 		&Query::insert()
 			.into_table(Alias::new("memory_candidate_reviews"))

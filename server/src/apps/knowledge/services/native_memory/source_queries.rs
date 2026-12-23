@@ -59,19 +59,26 @@ async fn run_source_query_once(
 	mode: SourceQueryMode,
 ) -> Result<serde_json::Value> {
 	if !run.is_local(store.deployment.as_str()) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::LocalRunOnly,
+		));
 	}
 	// The binding below ranks after the Thread its bank belongs to.
 	repository::lock_thread(lease, run.thread_id, false).await?;
 	let Some((binding, policy, readable, cycle)) = saved
 		.scoped(outside, store, run.thread_id, async |lease| {
-			let binding = bindings::for_run(store, lease, run)
-				.await?
-				.ok_or(Error::Forbidden)?;
+			let binding =
+				bindings::for_run(store, lease, run)
+					.await?
+					.ok_or(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotGranted,
+					))?;
 			if binding.provider.id != memory_defaults::MEMORY_ID
 				|| binding.provider.version != memory_defaults::VERSION
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				));
 			}
 			if crate::apps::knowledge::services::memory_lookup::lookup_disabled(
 				&mut **lease.tx(),
@@ -80,7 +87,9 @@ async fn run_source_query_once(
 			)
 			.await?
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				));
 			}
 			let policy = policy(lease, &binding.bank.tenant, &binding.provider).await?;
 			query.validate(&policy.bounds, mode == SourceQueryMode::Semantic)?;
@@ -90,9 +99,11 @@ async fn run_source_query_once(
 
 			let origin = NodeAddress::parse(&binding.bank.home)?;
 			let target = query.node.as_ref().unwrap_or(&origin.node);
-			let access = lease.access().ok_or(Error::Forbidden)?;
+			let access = lease.require_access()?;
 			if access.identity.tenant != binding.bank.tenant {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				));
 			}
 			access.use_node(target.clone()).await?;
 			let home = store.deployment.node(target.clone()).to_string();

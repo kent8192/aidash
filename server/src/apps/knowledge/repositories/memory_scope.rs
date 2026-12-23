@@ -232,7 +232,9 @@ pub(crate) async fn store_source_facts(
 			changes,
 		},
 		&models.policy.bounds,
-		models.managed_pin().ok_or(Error::Forbidden)?,
+		models
+			.managed_pin()
+			.ok_or_else(|| Error::Internal("memory scope has no managed Duty pin".into()))?,
 	)
 	.await?;
 	Ok(())
@@ -240,9 +242,7 @@ pub(crate) async fn store_source_facts(
 
 impl Scope<'_, '_> {
 	async fn stamp(&mut self, bank: &Bank) -> Result<String> {
-		let bank_id = repository::bank_id(self.lease, bank, false)
-			.await?
-			.ok_or(Error::Forbidden)?;
+		let bank_id = repository::require_bank_id(self.lease, bank).await?;
 		let authority = self.authority_revision(bank).await?;
 		let mut revision_query = Query::select();
 		revision_query
@@ -363,27 +363,29 @@ impl Scope<'_, '_> {
 			&& self.models.provider.version
 				== aidash_domain::registry::bindings::memory_defaults::VERSION;
 		let reader;
-		let audience = if builtin && let Some(id) = self.models.run {
-			reader = super::memory_impact::run(self.lease, id)
-				.await?
-				.ok_or(Error::Forbidden)?;
-			let audience = match super::sharing::Reader::for_bank(self.lease, bank, &reader).await {
-				Ok(audience) => audience,
-				Err(Error::Forbidden | Error::ForbiddenBecause(_)) => return Ok(Vec::new()),
-				Err(error) => return Err(error.into()),
-			};
-			// A query that selected another Node reads that Node's shared
-			// banks (ADR 0196); the requester's Thread read still holds.
-			Some(if self.models.node_query {
-				audience
-					.with_published_node(self.lease, bank, &reader)
-					.await?
+		let audience =
+			if builtin && let Some(id) = self.models.run {
+				reader = super::memory_impact::run(self.lease, id).await?.ok_or(
+					Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible),
+				)?;
+				let audience =
+					match super::sharing::Reader::for_bank(self.lease, bank, &reader).await {
+						Ok(audience) => audience,
+						Err(Error::Forbidden | Error::ForbiddenBecause(_)) => return Ok(Vec::new()),
+						Err(error) => return Err(error.into()),
+					};
+				// A query that selected another Node reads that Node's shared
+				// banks (ADR 0196); the requester's Thread read still holds.
+				Some(if self.models.node_query {
+					audience
+						.with_published_node(self.lease, bank, &reader)
+						.await?
+				} else {
+					audience
+				})
 			} else {
-				audience
-			})
-		} else {
-			None
-		};
+				None
+			};
 		let bound = self.models.policy.bounds.max_graph_visits;
 		let mut visible = Vec::new();
 		for unit in units {
@@ -584,7 +586,9 @@ impl MemoryScope for Scope<'_, '_> {
 		action: &str,
 	) -> aidash_application::Result<()> {
 		if bank != &self.models.bank || provider != &self.models.provider {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		service::scope(self.store, self.lease, bank, action).await?;
 		service::bank_provider(self.lease, bank, provider)
@@ -614,11 +618,11 @@ impl MemoryScope for Scope<'_, '_> {
 		_limit: usize,
 	) -> aidash_application::Result<Snapshot> {
 		let selected = async {
-			let unit = units::load(self.lease, id, false)
-				.await?
-				.ok_or(Error::Forbidden)?;
+			let unit = units::require(self.lease, id, false).await?;
 			if &unit.bank != bank || !unit.visible() {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				));
 			}
 			units::unexpired(self.lease, &unit).await?;
 			super::deletion_marks::require_read(self.lease, &unit).await?;
@@ -729,7 +733,9 @@ impl MemoryScope for Scope<'_, '_> {
 		// Callers pass units from the authorized snapshot; still refuse any unit
 		// outside the bank this scope was authorized for.
 		if bank != &self.models.bank || units.iter().any(|unit| unit.bank != *bank) {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let Some(role) = &self.models.policy.embedding else {
 			return Ok(Default::default());
@@ -747,7 +753,9 @@ impl MemoryScope for Scope<'_, '_> {
 		units: &[Unit],
 	) -> aidash_application::Result<()> {
 		if units.iter().any(|unit| unit.bank != *bank) {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		// The caller read these units in an earlier transaction, and a writer
 		// may have corrected one since. Reactivate only the revisions it saw;
@@ -1005,9 +1013,7 @@ impl MemoryScope for Scope<'_, '_> {
 					"memory delivery requires selected Unit roots".into(),
 				));
 			};
-			let unit = units::load(self.lease, *id, false)
-				.await?
-				.ok_or(Error::Forbidden)?;
+			let unit = units::require(self.lease, *id, false).await?;
 			if origin != bank || unit.bank != *bank || unit.revision != *revision || !unit.visible()
 			{
 				return Err(aidash_application::Error::Conflict(
@@ -1021,7 +1027,9 @@ impl MemoryScope for Scope<'_, '_> {
 		let count = selected.len();
 		let selected = self.visible_units(bank, selected, true).await?;
 		if selected.len() != count {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			));
 		}
 		self.delivered.extend(selected);
 		Ok(())

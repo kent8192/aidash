@@ -10,14 +10,22 @@ use reinhardt::query::Condition;
 fn kind(f: &Fence) -> Result<Kind> {
 	Ok(match f.revocation_kind.as_str() {
 		"unshare" => Kind::Unshare {
-			grant_id: f.grant_id.ok_or(Error::Forbidden)?,
+			grant_id: f.grant_id.ok_or_else(|| {
+				Error::Internal("stored memory revocation fence is invalid".into())
+			})?,
 		},
 		"access_loss" => Kind::AccessLoss {
-			subject: f.subject.clone().ok_or(Error::Forbidden)?,
+			subject: f.subject.clone().ok_or_else(|| {
+				Error::Internal("stored memory revocation fence is invalid".into())
+			})?,
 		},
 		"deletion" => Kind::Deletion,
 		"erasure" => Kind::Erasure,
-		_ => return Err(Error::Forbidden),
+		_ => {
+			return Err(Error::Internal(
+				"stored memory revocation fence is invalid".into(),
+			));
+		}
 	})
 }
 pub(crate) fn denies(k: &Kind, r: &ProvenanceRef, reader: Option<&str>) -> bool {
@@ -39,7 +47,9 @@ async fn history(tx: &mut Tx, tenant: &str, id: Uuid) -> Result<Vec<Kind>> {
 		.enumerate()
 		.map(|(i, f)| {
 			if f.fence_epoch != i as i64 + 1 {
-				return Err(Error::Forbidden);
+				return Err(Error::Internal(
+					"memory revocation fence history has a gap".into(),
+				));
 			}
 			kind(f)
 		})
@@ -236,7 +246,9 @@ pub(crate) async fn delivered(
 					(&from, destination),
 					(MemoryScope::Node(_), MemoryScope::Personal(_))
 				) {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				));
 			}
 			refs.extend(row.try_get::<Vec<ProvenanceRef>>("provenance")?);
 		}
@@ -257,9 +269,13 @@ pub(crate) async fn read_revision(
 	let doc = documents(tx, tenant, vec![id])
 		.await?
 		.pop()
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
 	if doc.revoked || subject(&scope(&doc)?).is_some_and(|s| s != reader) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		));
 	}
 	let snapshot = Version::objects()
 		.filter(Version::field_tenant().eq(tenant))
@@ -269,7 +285,9 @@ pub(crate) async fn read_revision(
 		.await
 		.map_err(FrameworkError::from)?
 		.pop()
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
 	let refs = links(tx, &doc, revision)
 		.await?
 		.iter()
@@ -277,17 +295,23 @@ pub(crate) async fn read_revision(
 		.map(reference)
 		.collect();
 	if !admit(tx, tenant, &refs, Some(reader), true).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		));
 	}
 	let body = if let Some(path) = key {
 		if doc.doc_kind != "index" {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			));
 		}
 		snapshot
 			.body
 			.lines()
 			.find(|line| synthesis::entry_path(line) == Some(path))
-			.ok_or(Error::Forbidden)?
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?
 			.to_owned()
 	} else {
 		snapshot.body
@@ -303,7 +327,8 @@ pub(crate) async fn hold_exclusively(
 	table: &'static str,
 	id: Uuid,
 ) -> Result<()> {
-	let resource = LockResource::from_table(table).ok_or(Error::Forbidden)?;
+	let resource = LockResource::from_table(table)
+		.ok_or_else(|| Error::Internal("memory fence table has no lock resource".into()))?;
 	lock_order::late::query_optional(
 		&mut **tx,
 		resource,
@@ -373,13 +398,17 @@ pub(crate) async fn withdraw(tx: &mut Tx, tenant: &str, id: Uuid, action: Kind) 
 		.await
 		.map_err(FrameworkError::from)?
 		.pop()
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
 	let prior = history(tx, tenant, id).await?;
 	if prior.contains(&action) {
 		return Ok(());
 	}
 	if source.fence_epoch != prior.len() as i64 {
-		return Err(Error::Forbidden);
+		return Err(Error::Internal(
+			"memory source fence epoch does not match its history".into(),
+		));
 	}
 	let mut fence = Fence {
 		id: Uuid::new_v4(),
@@ -404,7 +433,9 @@ pub(crate) async fn withdraw(tx: &mut Tx, tenant: &str, id: Uuid, action: Kind) 
 				.await
 				.map_err(FrameworkError::from)?
 				.pop()
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				))?;
 			grant.revoked_at = Some(fence.created_at);
 			fence.source_revision = grant.source_revision;
 			Grant::objects()
@@ -416,7 +447,9 @@ pub(crate) async fn withdraw(tx: &mut Tx, tenant: &str, id: Uuid, action: Kind) 
 		}
 		Kind::AccessLoss { subject } => {
 			if subject.is_empty() {
-				return Err(Error::Forbidden);
+				return Err(Error::Internal(
+					"memory access-loss fence has no subject".into(),
+				));
 			}
 			fence.subject = Some(subject.clone());
 			fence.revocation_kind = "access_loss".into();

@@ -862,7 +862,9 @@ async fn operate_staged_held(
 				.scalar_one(&mut **lease.tx())
 				.await?;
 				if thread != input.bank.thread {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::WrongScope,
+					));
 				}
 			}
 			let cycle = retry_cycle(lease, run).await?;
@@ -897,9 +899,7 @@ async fn operate_staged_held(
 							"derivation reads admitted units only".into(),
 						));
 					};
-					let unit = units::load(lease, *id, false)
-						.await?
-						.ok_or(Error::Forbidden)?;
+					let unit = units::require(lease, *id, false).await?;
 					if bank != &input.bank || unit.bank != *bank || unit.revision != *revision {
 						return Err(Error::Conflict("derived source changed".into()));
 					}
@@ -1040,7 +1040,9 @@ pub(crate) async fn run_mutate(
 	changes: &[Change],
 ) -> Result<Vec<Unit>> {
 	if !run.is_local(store.deployment.as_str()) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::LocalRunOnly,
+		));
 	}
 	// Before `lock_thread`, so `subnodes` is locked before `threads`.
 	crate::apps::execution::repositories::subnodes::require_writable(lease.tx(), run.thread_id)
@@ -1068,7 +1070,9 @@ pub(crate) async fn run_mutate(
 	}
 	let binding = super::super::repositories::bindings::for_run(store, lease, run)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 	let (held, mutation) = match held {
 		Some((held, mutation)) => {
 			if mutation.bank != binding.bank || mutation.provider != binding.provider {
@@ -1104,7 +1108,9 @@ pub(crate) async fn run_mutate(
 		if let Change::Add { content, .. } | Change::Correct { content, .. } = change
 			&& content.verification != model_status
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		if model_status == Verification::Recorded
 			&& let Change::Add { content, .. } | Change::Correct { content, .. } = change
@@ -1116,11 +1122,16 @@ pub(crate) async fn run_mutate(
 			));
 		}
 		if let Change::Correct { id, .. } | Change::Delete { id, .. } = change {
-			let existing = units::load(lease, *id, true)
-				.await?
-				.ok_or(Error::Forbidden)?;
-			if existing.bank != mutation.bank || existing.content.verification != model_status {
-				return Err(Error::Forbidden);
+			let existing = units::require(lease, *id, true).await?;
+			if existing.bank != mutation.bank {
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				));
+			}
+			if existing.content.verification != model_status {
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ActorNotAllowed,
+				));
 			}
 		}
 	}
@@ -1137,7 +1148,9 @@ pub(crate) async fn run_recall(
 	reflect: bool,
 ) -> Result<Outcome> {
 	if !run.is_local(store.deployment.as_str()) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::LocalRunOnly,
+		));
 	}
 	// The binding below ranks after the Thread its bank belongs to.
 	repository::lock_thread(lease, run.thread_id, false).await?;
@@ -1146,7 +1159,9 @@ pub(crate) async fn run_recall(
 			super::super::repositories::bindings::for_run(store, lease, run).await
 		})
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 	if !reflect
 		&& binding.provider.id == aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
 		&& binding.provider.version == aidash_domain::registry::bindings::memory_defaults::VERSION
@@ -1251,7 +1266,9 @@ async fn run_shared_recall_once(
 	start_keywords: Option<&[&str]>,
 ) -> Result<Outcome> {
 	if !run.is_local(store.deployment.as_str()) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::LocalRunOnly,
+		));
 	}
 	// The binding below ranks after the Thread its bank belongs to.
 	repository::lock_thread(lease, run.thread_id, false).await?;
@@ -1259,7 +1276,9 @@ async fn run_shared_recall_once(
 		.scoped(outside, store, run.thread_id, async |lease| {
 			let binding = super::super::repositories::bindings::for_run(store, lease, run)
 				.await?
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				))?;
 			let scope = super::super::repositories::sharing::for_lease(lease, &binding.bank.tenant)
 				.await?
 				.0;
@@ -1499,7 +1518,9 @@ pub(crate) async fn run_hydrate(
 	repository::lock_thread(lease, run.thread_id, false).await?;
 	let binding = super::super::repositories::bindings::for_run(store, lease, run)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 	scope(store, lease, &binding.bank, "memory.read").await?;
 	bank_provider(lease, &binding.bank, &binding.provider).await?;
 	let policy = policy(lease, &binding.bank.tenant, &binding.provider).await?;
@@ -1576,14 +1597,14 @@ async fn hydrate_unit(
 					.await?
 					.0 != SharingScope::TenantAgent)
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		scope(store, lease, bank, "memory.read").await?;
 		bank_provider(lease, bank, &binding.provider).await?;
 	}
-	let unit = units::load(lease, *id, false)
-		.await?
-		.ok_or(Error::Forbidden)?;
+	let unit = units::require(lease, *id, false).await?;
 	if unit.bank != *bank || unit.revision != *revision || !unit.visible() {
 		return Err(Error::Conflict("initial memory changed".into()));
 	}
@@ -1591,7 +1612,9 @@ async fn hydrate_unit(
 		.permits(lease, &unit, policy.bounds.max_graph_visits)
 		.await?
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		));
 	}
 	units::unexpired(lease, &unit).await?;
 	super::super::repositories::deletion_marks::require_read(lease, &unit).await?;
@@ -1619,7 +1642,9 @@ pub(crate) async fn definition(
 		.and_then(|scope| scope.tenant_name())
 		.is_some_and(|scope| scope.as_ref() != tenant)
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	let entry = if crate::database::gateway_locks::deployment(lease.tx()) {
 		crate::apps::registry::models::Definition::read_of(
@@ -1695,7 +1720,9 @@ async fn scope_inner(
 ) -> Result<()> {
 	bank.validate()?;
 	if aidash_domain::nodes::deployment_of(&bank.home) != store.deployment {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	let node: Option<String> = native::query_scalar(
 		&Query::select()
@@ -1715,14 +1742,18 @@ async fn scope_inner(
 	.scalar_optional(&mut **lease.tx())
 	.await?;
 	let Some(node) = node else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		));
 	};
 	let home = store
 		.deployment
 		.node(aidash_domain::nodes::NodeName::parse(&node)?)
 		.to_string();
 	if bank.home != home {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	if initial_builtin {
 		units::authorize_initial_builtin(lease, bank, action).await
@@ -2059,16 +2090,18 @@ pub(crate) async fn validate_direct_mutation(
 	}
 	let mut loaded = std::collections::BTreeMap::new();
 	for id in correct_ids {
-		let existing = units::load(lease, id, true)
-			.await?
-			.ok_or(Error::Forbidden)?;
+		let existing = units::require(lease, id, true).await?;
 		loaded.insert(id, existing);
 	}
 	for change in &mutation.changes {
 		if let Change::Correct { id, content, .. } = change {
-			let existing = loaded.get(id).ok_or(Error::Forbidden)?;
+			let existing = loaded
+				.get(id)
+				.ok_or_else(|| Error::Internal("memory correction was not preloaded".into()))?;
 			if existing.bank != mutation.bank {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				));
 			}
 			if !existing.content.kind.derived() && !content.kind.derived() {
 				continue;
@@ -2349,10 +2382,7 @@ pub async fn create_participant(
 			store.deployment.as_str(),
 		)
 		.await?;
-		let principal = lease.saved()?["subject"]
-			.as_str()
-			.ok_or(Error::Forbidden)?
-			.to_owned();
+		let principal = lease.principal();
 		let id = Uuid::now_v7();
 		let bank = Bank {
 			home: format!("{}/{node}", store.deployment),
@@ -2415,7 +2445,9 @@ pub async fn create_participant(
 impl NativeMemory {
 	pub async fn operate(&self, actor: Actor, thread: Uuid, input: Operation) -> Result<Outcome> {
 		if input.bank.thread != thread {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		operate(&self.runtime.store, &actor, input).await
 	}
@@ -2442,7 +2474,9 @@ impl NativeMemory {
 				)
 				.fetch_optional(&mut **lease.tx())
 				.await?
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				))?;
 				let bank = Bank {
 					home: row.try_get("home")?,
 					tenant: row.try_get("tenant")?,
@@ -2450,7 +2484,9 @@ impl NativeMemory {
 					participant: Some(participant),
 				};
 				if bank.thread != thread {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::WrongScope,
+					));
 				}
 				Ok(bank)
 			},
@@ -2466,7 +2502,9 @@ impl NativeMemory {
 		input: Mutation,
 	) -> Result<Vec<aidash_domain::memory::Mutated>> {
 		if input.bank.thread != thread {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let changes = input.changes.clone();
 		let units = mutate(outside, &self.runtime.store, &actor, input).await?;
@@ -2480,7 +2518,9 @@ impl NativeMemory {
 		input: impact::ImpactQuery,
 	) -> Result<impact::Impact> {
 		if input.bank.thread != thread {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		super::memory_impact::impact(outside, &self.runtime.store, &actor, input).await
 	}
@@ -2492,7 +2532,9 @@ impl NativeMemory {
 		input: ReadBank,
 	) -> Result<UnitList> {
 		if input.bank.thread != thread {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		list_counted(outside, &self.runtime.store, &actor, input).await
 	}
@@ -2551,7 +2593,9 @@ pub async fn task_assignment(
 				task_query,
 			)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 		if let Some(access) = lease.access() {
 			let resource = access.task_resource(&record).await?;
 			access.require(&resource, "task.read").await?;
@@ -2702,7 +2746,9 @@ pub async fn assign_participant(
 				task_query,
 			)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 		if task_row.revision != input.task_revision
 			|| task_row.status != aidash_domain::TaskStatus::Open
 		{
@@ -2759,7 +2805,9 @@ pub async fn assign_participant(
 				None,
 			)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 			let bank = Bank {
 				home: row.try_get("home")?,
 				tenant: row.try_get("tenant")?,
@@ -2767,7 +2815,9 @@ pub async fn assign_participant(
 				participant: Some(target.participant_id),
 			};
 			if bank.thread != thread {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				));
 			}
 			scope(store, lease, &bank, "memory.participant.use").await?;
 			if row.try_get::<i64>("revision")? != target.participant_revision {

@@ -770,16 +770,19 @@ impl SemanticIndexingSession for Session<'_, '_> {
 				// already marked by its projection.
 				let origin = super::unit_origins::load(&mut *self.lease, entry)
 					.await?
-					.ok_or(Error::Forbidden)?;
-				let current = super::units::load(&mut *self.lease, entry, false)
-					.await?
-					.ok_or(Error::Forbidden)?;
+					.ok_or(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotVisible,
+					))?;
+				let current = super::units::require(&mut *self.lease, entry, false).await?;
 				if Some(origin.revision) != row.metadata["unit_revision"].as_i64()
 					|| Some(current.revision) != row.metadata["unit_revision"].as_i64()
 					|| current.bank != bank
 					|| !current.visible()
 				{
-					return Err(Error::Forbidden.into());
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotVisible,
+					)
+					.into());
 				}
 				let switching = self.replacement.is_some();
 				let call = service::prepare_embedding_input(
@@ -825,9 +828,14 @@ impl SemanticIndexingSession for Session<'_, '_> {
 			)?;
 			let origin = super::unit_origins::load(&mut *self.lease, entry)
 				.await?
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				))?;
 			if Some(origin.revision) != row.metadata["unit_revision"].as_i64() {
-				return Err(Error::Forbidden.into());
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::AuthorityChanged,
+				)
+				.into());
 			}
 			let models = crate::semantic::services::memory_models::Models::resolve_index_origin(
 				&self.store,
@@ -1027,7 +1035,9 @@ impl SwitchSource {
 		if !lease.permits(&self.entry, "semantic.write").await?
 			|| !lease.permits(&self.entry, "semantic.read").await?
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			));
 		}
 		Ok(())
 	}
@@ -1048,14 +1058,18 @@ impl SwitchSource {
 				|| !saved.tenant.is_empty()
 				|| !saved.subjects.is_empty()
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				));
 			}
 			return self
 				.verify_input(&mut Lease::BorrowedWithoutSubject(tx), digest)
 				.await;
 		};
 		if saved.tenant != tenant || !saved.subjects.contains(&saved.subject) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let identity = SubjectIdentity {
 			http_session: None,
@@ -1098,7 +1112,9 @@ impl SwitchSource {
 				lease
 					.source(thread, &Source::Message { id: message_id })
 					.await?
-					.ok_or(Error::Forbidden)?;
+					.ok_or(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotVisible,
+					))?;
 				let mut query = Query::select();
 				query
 					.columns(["sha256", "description"].map(Alias::new))
@@ -1123,12 +1139,10 @@ impl SwitchSource {
 			_ => {
 				if let Source::Unit { id } = &source {
 					let revision = self.entry.metadata["unit_revision"].as_i64();
-					let origin = super::unit_origins::load(lease, *id)
-						.await?
-						.ok_or(Error::Forbidden)?;
-					let unit = super::units::load(lease, *id, false)
-						.await?
-						.ok_or(Error::Forbidden)?;
+					let origin = super::unit_origins::load(lease, *id).await?.ok_or(
+						Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible),
+					)?;
+					let unit = super::units::require(lease, *id, false).await?;
 					let bank: aidash_domain::memory::Bank =
 						serde_json::from_value(self.entry.metadata["bank"].clone())?;
 					if *id != self.entry.id
@@ -1136,15 +1150,14 @@ impl SwitchSource {
 						|| Some(unit.revision) != revision
 						|| !unit.visible() || unit.bank != bank
 					{
-						return Err(Error::Forbidden);
+						return Err(Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::NotVisible,
+						));
 					}
 				}
-				content_digest(
-					&lease
-						.source(thread, &source)
-						.await?
-						.ok_or(Error::Forbidden)?,
-				)
+				content_digest(&lease.source(thread, &source).await?.ok_or(
+					Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible),
+				)?)
 			}
 		};
 		if digest != expected {
@@ -1189,7 +1202,9 @@ pub(super) async fn reembed(
 					let Some(IndexImageRead::Image(image)) =
 						session.image(thread, &input, spec.max_image_bytes).await?
 					else {
-						return Err(Error::Forbidden);
+						return Err(Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::NotVisible,
+						));
 					};
 					let digest = image.digest();
 					session.replacement = Some(super::paid::Replacement::claimed(
@@ -1203,10 +1218,13 @@ pub(super) async fn reembed(
 						.await?;
 					(call, digest)
 				} else {
-					let text = session
-						.source(thread, &input)
-						.await?
-						.ok_or(Error::Forbidden)?;
+					let text =
+						session
+							.source(thread, &input)
+							.await?
+							.ok_or(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::NotVisible,
+							))?;
 					aidash_domain::semantic::indexing::validate_text(&text, spec.max_input_bytes)?;
 					let digest = aidash_domain::semantic::indexing::content_digest(&text);
 					session.replacement = Some(super::paid::Replacement::claimed(

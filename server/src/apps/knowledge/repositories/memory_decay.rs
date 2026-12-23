@@ -231,9 +231,7 @@ pub(crate) async fn prepare_delivery(
 	lease: &mut Lease<'_>,
 	unit: &Unit,
 ) -> Result<PreparedDelivery> {
-	let bank = repository::bank_id(lease, &unit.bank, false)
-		.await?
-		.ok_or(Error::Forbidden)?;
+	let bank = repository::require_bank_id(lease, &unit.bank).await?;
 	ensure(lease, bank, unit.id).await?;
 	let mut retention_query = Query::select();
 	retention_query
@@ -250,7 +248,9 @@ pub(crate) async fn prepare_delivery(
 	)
 	.await?;
 	if row.try_get::<Uuid>("bank_id")? != bank {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	Ok(PreparedDelivery {
 		unit_id: unit.id,
@@ -351,9 +351,7 @@ pub(crate) async fn control(
 			access.require(&thread, "thread.update").await?;
 		}
 	}
-	let bank_id = repository::bank_id(lease, bank, false)
-		.await?
-		.ok_or(Error::Forbidden)?;
+	let bank_id = repository::require_bank_id(lease, bank).await?;
 	let receipt = native::query(
 		&Query::select()
 			.column(ColumnRef::Asterisk)
@@ -377,14 +375,16 @@ pub(crate) async fn control(
 		if receipt.is_some() {
 			Error::Conflict("memory operation completed; its result has since changed".into())
 		} else {
-			Error::Forbidden
+			Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible)
 		}
 	};
 	let unit = units::load(lease, id, false)
 		.await?
 		.ok_or_else(unavailable)?;
 	if unit.bank != *bank {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	if !unit.visible() {
 		return Err(unavailable());
@@ -464,15 +464,11 @@ async fn live_supported_evidence(
 	evidence: Option<Evidence>,
 	wanted: &BTreeSet<(Uuid, i64)>,
 ) -> Result<BTreeSet<(Uuid, i64)>> {
-	let settings = bank_settings::get(lease, bank_scope)
-		.await?
-		.ok_or(Error::Forbidden)?;
+	let settings = bank_settings::require(lease, bank_scope).await?;
 	let policy =
 		crate::semantic::native_memory::policy(lease, &bank_scope.tenant, &settings.provider)
 			.await?;
-	let bank = repository::bank_id(lease, bank_scope, false)
-		.await?
-		.ok_or(Error::Forbidden)?;
+	let bank = repository::require_bank_id(lease, bank_scope).await?;
 	let targeted = evidence.is_some();
 	let row_limit = if targeted {
 		policy.bounds.max_units
@@ -598,9 +594,7 @@ pub(crate) async fn scores(
 	let Some(decay) = &policy.decay else {
 		return Ok(BTreeMap::new());
 	};
-	let bank_id = repository::bank_id(lease, bank, false)
-		.await?
-		.ok_or(Error::Forbidden)?;
+	let bank_id = repository::require_bank_id(lease, bank).await?;
 	let activation: Option<DateTime<Utc>> = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("activated_at"))
@@ -746,9 +740,7 @@ pub(crate) async fn page(
 	};
 	repository::lock_thread(lease, bank.thread, false).await?;
 	units::authorize(lease, &bank, "memory.read").await?;
-	let settings = bank_settings::get(lease, &bank)
-		.await?
-		.ok_or(Error::Forbidden)?;
+	let settings = bank_settings::require(lease, &bank).await?;
 	let policy =
 		crate::semantic::native_memory::policy(lease, &bank.tenant, &settings.provider).await?;
 	let Some(decay) = &policy.decay else {
@@ -792,7 +784,7 @@ pub(crate) async fn page(
 	}
 	let activated: DateTime<Utc> = job
 		.try_get::<Option<DateTime<Utc>>>("activated_at")?
-		.ok_or(Error::Forbidden)?;
+		.ok_or_else(|| Error::Conflict("memory decay job was never activated".into()))?;
 	let as_of = job
 		.try_get::<Option<DateTime<Utc>>>("as_of")?
 		// The first page must use the same microsecond precision that PostgreSQL
@@ -817,9 +809,7 @@ pub(crate) async fn page(
 	// loop never interleaves 2810 -> 2800 across IDs.
 	let mut loaded_units = Vec::with_capacity(ids.len());
 	for id in &ids {
-		let unit = units::load(lease, *id, false)
-			.await?
-			.ok_or(Error::Forbidden)?;
+		let unit = units::require(lease, *id, false).await?;
 		if unit.visible() && unit.updated_at <= as_of {
 			ensure(lease, bank_id, *id).await?;
 			loaded_units.push(unit);

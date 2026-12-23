@@ -153,7 +153,9 @@ async fn erase_receiver_body_once(
 				}
 				let receiver = deployment.node(run.node.clone()).to_string();
 				if description.source_node != run.home_node || description.target_node != receiver {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::WrongScope,
+					));
 				}
 				native::query(
 					&Query::update()
@@ -446,12 +448,16 @@ pub(crate) async fn record_with_deadline(
 			.iter()
 			.any(|declared| declared.bank == item.bank && declared.provider.entry == item.provider)
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			));
 		}
 		if let Recall::Ready { units } = &item.recall {
 			for unit in units {
 				if unit.bank != item.bank || !unit.visible() {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotVisible,
+					));
 				}
 				unit_ids.push(unit.id);
 			}
@@ -581,7 +587,9 @@ pub(crate) async fn visible(access: &mut Access, grant: Uuid) -> Result<()> {
 		.await?
 		.map(|row| row.try_get("semantic"))
 		.transpose()?;
-	let semantic: Binding = serde_json::from_value(semantic.ok_or(Error::Forbidden)?)?;
+	let semantic: Binding = serde_json::from_value(semantic.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?)?;
 	if !crate::apps::knowledge::services::memory_lookup::visible(
 		access,
 		super::memory_lookup::Reader::Grant(grant),

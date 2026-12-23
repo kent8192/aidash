@@ -34,8 +34,7 @@ impl SemanticDisclosureScope for Disclosure<'_, '_> {
 	}
 	async fn thread_resource(&mut self, thread: Uuid) -> Result<Resource> {
 		self.lease
-			.access()
-			.ok_or(Error::Forbidden)?
+			.require_access()?
 			.thread(thread)
 			.await
 			.map_err(Into::into)
@@ -48,8 +47,7 @@ impl SemanticDisclosureScope for Disclosure<'_, '_> {
 	}
 	async fn decide(&mut self, resource: &Resource, action: &str) -> Result<bool> {
 		self.lease
-			.access()
-			.ok_or(Error::Forbidden)?
+			.require_access()?
 			.decide(resource, action)
 			.await
 			.map_err(Into::into)
@@ -86,13 +84,8 @@ impl SemanticDisclosureScope for Disclosure<'_, '_> {
 	}
 
 	async fn message_visible(&mut self, row: &Message) -> Result<bool> {
-		Box::pin(
-			self.lease
-				.access()
-				.ok_or(Error::Forbidden)?
-				.message_visible(row),
-		)
-		.await
-		.map_err(Into::into)
+		Box::pin(self.lease.require_access()?.message_visible(row))
+			.await
+			.map_err(Into::into)
 	}
 }

@@ -69,12 +69,8 @@ pub(super) async fn validate_admission(
 				"memory dependency ancestry exceeds its declared bound".into(),
 			));
 		}
-		let source = units::load(lease, id, false)
-			.await?
-			.ok_or(Error::Forbidden)?;
-		let settings = super::super::bank_settings::get(lease, &source.bank)
-			.await?
-			.ok_or(Error::Forbidden)?;
+		let source = units::require(lease, id, false).await?;
+		let settings = super::super::bank_settings::require(lease, &source.bank).await?;
 		let policy =
 			crate::semantic::native_memory::policy(lease, &source.bank.tenant, &settings.provider)
 				.await?;

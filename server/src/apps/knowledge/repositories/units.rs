@@ -73,6 +73,15 @@ fn run_memory_visible(reader: Option<Uuid>, run: Uuid, terminal: bool) -> bool {
 	terminal || reader.is_none_or(|reader| reader == run)
 }
 
+/// [`load`] for a Unit the caller names: an absent one reads like a hidden one.
+pub(crate) async fn require(lease: &mut Lease<'_>, id: Uuid, exclusive: bool) -> Result<Unit> {
+	load(lease, id, exclusive)
+		.await?
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))
+}
+
 pub(crate) async fn load(lease: &mut Lease<'_>, id: Uuid, exclusive: bool) -> Result<Option<Unit>> {
 	// Discover bank_id unlocked so we lock in canonical DAG order:
 	// memory_bank_settings (2650) -> memory_banks (2660) -> memory_units (2800).
@@ -100,7 +109,9 @@ pub(crate) async fn load(lease: &mut Lease<'_>, id: Uuid, exclusive: bool) -> Re
 		GatewayLock::Bank(bank_id).late(),
 	)
 	.await?
-	.ok_or(Error::Forbidden)?;
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?;
 	let bank_value = Bank {
 		home: bank.try_get("home")?,
 		tenant: bank.try_get("tenant")?,
@@ -347,7 +358,9 @@ async fn authorize_inner(
 				|| bank.tenant != access.identity.tenant
 				|| home.node != access.thread_node(bank.thread).await?
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				));
 			}
 			access.use_node(home.node).await?;
 			// The Topology's private Cards and conducted Threads stay hidden
@@ -361,7 +374,9 @@ async fn authorize_inner(
 				Some(&subject),
 			)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 			let mut attributes =
 				aidash_application::authorization::threads::attributes(bank.thread, &owner);
 			attributes["participant_id"] = serde_json::Value::Null;
@@ -379,7 +394,9 @@ async fn authorize_inner(
 			|| bank.tenant != thread.tenant
 			|| bank.tenant != access.identity.tenant
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		access.require(&thread, "thread.read").await?;
 		let mut attributes = thread.attributes;
@@ -397,13 +414,17 @@ async fn authorize_inner(
 				GatewayLock::Participant(id).late(),
 			)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 			if row.try_get::<bool>("deleted")?
 				|| row.try_get::<String>("home")? != bank.home
 				|| row.try_get::<String>("tenant")? != bank.tenant
 				|| row.try_get::<Uuid>("thread_id")? != bank.thread
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				));
 			}
 			attributes["created_by"] = json!(row.try_get::<String>("principal")?);
 			attributes["agent_id"] = json!(row.try_get::<String>("agent_id")?);
@@ -432,13 +453,17 @@ async fn authorize_inner(
 				GatewayLock::Participant(id).late(),
 			)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 			if row.try_get::<bool>("deleted")?
 				|| row.try_get::<String>("home")? != bank.home
 				|| row.try_get::<String>("tenant")? != bank.tenant
 				|| row.try_get::<Uuid>("thread_id")? != bank.thread
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				));
 			}
 		}
 		Ok(())
@@ -510,9 +535,7 @@ const SUPPORT_CHANGED: &str = "memory support changed";
 /// TTL is a disclosure fence even before the bounded maintenance worker runs.
 /// Keep raw loading available to deletion/restore paths so they can clean up.
 pub(crate) async fn unexpired(lease: &mut Lease<'_>, unit: &Unit) -> Result<Policy> {
-	let settings = super::bank_settings::get(lease, &unit.bank)
-		.await?
-		.ok_or(Error::Forbidden)?;
+	let settings = super::bank_settings::require(lease, &unit.bank).await?;
 	let policy =
 		crate::semantic::native_memory::policy(lease, &unit.bank.tenant, &settings.provider)
 			.await?;
@@ -949,7 +972,9 @@ impl RunVisibility {
 			}
 		};
 		if !visible {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			));
 		}
 		Ok(())
 	}
@@ -1024,7 +1049,7 @@ pub(crate) fn sources_in_reader<'a>(
 			.map(|e| (e, std::collections::BTreeSet::<(u8, Uuid)>::new()))
 			.collect();
 		let mut seen = std::collections::BTreeSet::new();
-		let mut held: Option<String> = None;
+		let mut held: Option<(String, Error)> = None;
 		while let Some((source, mut ancestry)) = pending.pop_front() {
 			*visits = visits
 				.checked_add(1)
@@ -1093,7 +1118,9 @@ pub(crate) fn sources_in_reader<'a>(
 						}
 						.ok_or_else(|| Error::Conflict("memory Journal Run removed".into()))?;
 						if run.thread_id != thread {
-							return Err(Error::Forbidden);
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::WrongScope,
+							));
 						}
 						// An active Run's facts are available to that Run only. At a
 						// terminal state the same evidence becomes cross-Run memory.
@@ -1105,7 +1132,9 @@ pub(crate) fn sources_in_reader<'a>(
 						);
 						visibility.require(lease.access(), run).await?;
 						if !run_memory_visible(reader, run_id, terminal) {
-							return Err(Error::Forbidden);
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::NotVisible,
+							));
 						}
 						let from = i64::try_from(from_seq).map_err(|_| {
 							Error::Invalid("Journal range exceeds storage bounds".into())
@@ -1175,7 +1204,9 @@ pub(crate) fn sources_in_reader<'a>(
 					}
 					Evidence::Unit { bank, id, revision } => {
 						if bank.thread != thread {
-							return Err(Error::Forbidden);
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::WrongScope,
+							));
 						}
 						let Some(unit) = load(lease, id, false).await? else {
 							if forgive {
@@ -1227,14 +1258,18 @@ pub(crate) fn sources_in_reader<'a>(
 						if disclosure.scoped() {
 							let thread_resource = disclosure.thread_resource(thread).await?;
 							if !disclosure.decide(&thread_resource, "thread.read").await? {
-								return Err(Error::Forbidden);
+								return Err(Error::ForbiddenBecause(
+									aidash_domain::ForbiddenReason::ThreadVisibilityDenied,
+								));
 							}
 						}
 						let message = disclosure.message(id, thread).await?.ok_or_else(|| {
 							Error::Conflict("memory message source removed".into())
 						})?;
 						if disclosure.scoped() && !disclosure.message_visible(&message).await? {
-							return Err(Error::Forbidden);
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::NotVisible,
+							));
 						}
 						// Message bodies are immutable version 1; Run input sequence is tracked separately.
 						let text = if deliverable {
@@ -1336,7 +1371,9 @@ pub(crate) fn sources_in_reader<'a>(
 							.await?
 							.has_external_invocation
 						{
-							return Err(Error::Forbidden);
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::PolicyDenied,
+							));
 						}
 						if changes != UnitChanges::SourcesOnly {
 							// A Run can carry an admitted unit into extracted candidates or
@@ -1370,7 +1407,9 @@ pub(crate) fn sources_in_reader<'a>(
 							if !reads.is_empty() {
 								let binding = super::bindings::load(lease.tx(), &run.metadata())
 									.await?
-									.ok_or(Error::Forbidden)?;
+									.ok_or(Error::ForbiddenBecause(
+										aidash_domain::ForbiddenReason::NotGranted,
+									))?;
 								authorize(lease, &binding.bank, "memory.read").await?;
 							}
 							for read in reads {
@@ -1380,7 +1419,9 @@ pub(crate) fn sources_in_reader<'a>(
 									>>("source_references")?
 								{
 									if snapshot.bank.thread != thread {
-										return Err(Error::Forbidden);
+										return Err(Error::ForbiddenBecause(
+											aidash_domain::ForbiddenReason::WrongScope,
+										));
 									}
 									authorize(lease, &snapshot.bank, "memory.read").await?;
 									pending.extend(
@@ -1391,9 +1432,7 @@ pub(crate) fn sources_in_reader<'a>(
 									);
 									continue;
 								}
-								let unit = load(lease, read.try_get("unit_id")?, false)
-									.await?
-									.ok_or(Error::Forbidden)?;
+								let unit = require(lease, read.try_get("unit_id")?, false).await?;
 								pending.push_back((
 									Evidence::Unit {
 										bank: unit.bank,
@@ -1452,7 +1491,7 @@ pub(crate) fn sources_in_reader<'a>(
 				Err(error @ (Error::Forbidden | Error::ForbiddenBecause(_))) => {
 					match lease.take_row_silence() {
 						Some(node) => {
-							held.get_or_insert(node);
+							held.get_or_insert((node, error));
 						}
 						None => return Err(error),
 					}
@@ -1460,9 +1499,9 @@ pub(crate) fn sources_in_reader<'a>(
 				Err(error) => return Err(error),
 			}
 		}
-		if let Some(node) = held {
+		if let Some((node, error)) = held {
 			lease.set_row_silence(Some(node));
-			return Err(Error::Forbidden);
+			return Err(error);
 		}
 		Ok(())
 	})

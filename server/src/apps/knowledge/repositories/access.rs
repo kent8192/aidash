@@ -44,7 +44,9 @@ impl Lease<'_> {
 	) -> Result<T> {
 		match actor {
 			// Knowledge is Tenant content: a Deployment Administrator has none (#484).
-			Actor::DeploymentAdministrator => Err(Error::Forbidden),
+			Actor::DeploymentAdministrator => Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			)),
 			Actor::Subject(identity) => {
 				Access::scoped(outside, store, identity, async |access| {
 					let mut lease = Lease::Inherited(access);
@@ -66,7 +68,9 @@ impl Lease<'_> {
 	) -> BoxFuture<'o, Result<T>> {
 		Box::pin(async move {
 			match actor {
-				Actor::DeploymentAdministrator => Err(Error::Forbidden),
+				Actor::DeploymentAdministrator => Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ActorNotAllowed,
+				)),
 				Actor::Subject(identity) => {
 					Access::scoped_boxed_mode(
 						outside,
@@ -198,7 +202,9 @@ impl Lease<'_> {
 				if proof {
 					Access::scoped_proof(outside, store, &identity, async |access| {
 						if subjects.is_empty() || !subjects.contains(&access.identity.subject) {
-							return Err(Error::Forbidden);
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::WrongScope,
+							));
 						}
 						access.subjects = subjects;
 						access.worker();
@@ -209,7 +215,9 @@ impl Lease<'_> {
 				} else {
 					Access::scoped(outside, store, &identity, async |access| {
 						if subjects.is_empty() || !subjects.contains(&access.identity.subject) {
-							return Err(Error::Forbidden);
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::WrongScope,
+							));
 						}
 						access.subjects = subjects;
 						access.worker();
@@ -219,7 +227,9 @@ impl Lease<'_> {
 					.await
 				}
 			}
-			_ => Err(Error::Forbidden),
+			_ => Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			)),
 		}
 	}
 	/// Boxed `Send` counterpart of [`Self::scoped_restore`].
@@ -287,7 +297,9 @@ impl Lease<'_> {
 								if subjects.is_empty()
 									|| !subjects.contains(&access.identity.subject)
 								{
-									return Err(Error::Forbidden);
+									return Err(Error::ForbiddenBecause(
+										aidash_domain::ForbiddenReason::WrongScope,
+									));
 								}
 								access.subjects = subjects;
 								access.worker();
@@ -298,7 +310,9 @@ impl Lease<'_> {
 					)
 					.await
 				}
-				_ => Err(Error::Forbidden),
+				_ => Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				)),
 			}
 		})
 	}
@@ -321,10 +335,20 @@ impl Lease<'_> {
 		}
 	}
 
+	/// The subject that [`Self::saved`] records for this authority.
+	pub(crate) fn principal(&mut self) -> String {
+		match self.access() {
+			None => WITHOUT_SUBJECT.into(),
+			Some(access) => access.identity.subject.clone(),
+		}
+	}
+
 	/// The Access of a person's or a peer's request. Work of the server itself has none, and
 	/// what needs one is refused to it.
 	pub(crate) fn require_access(&mut self) -> Result<&mut Access> {
-		self.access().ok_or(Error::Forbidden)
+		self.access().ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		))
 	}
 	/// This lease serves a list or a search, which leaves a silent Node alone for
 	/// a while (#770).
