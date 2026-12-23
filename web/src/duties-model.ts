@@ -23,9 +23,13 @@ export type Script = { language: ScriptLanguage; source: string };
 export type Watcher = {
   /** Missing when the Duty's `watcher_tool` names a Script tool. */
   script?: Script | null;
+  /** The least time between two runs. */
   every_seconds: number;
   while_busy?: "skip" | "all";
+  /** The clock times it runs at; without it, it runs every `every_seconds`. */
+  cron?: WatcherCron | null;
 };
+export type WatcherCron = { expression: string; time_zone: string };
 /** What a Router decided about one event. */
 export type RouterAction =
   | { action: "drop" }
@@ -216,6 +220,8 @@ export type DutyForm = {
   watcherTool: string;
   watcherEveryMinutes: string;
   watcherWhileBusy: "skip" | "all";
+  /** The clock times of the Watcher being edited; the form keeps them. */
+  watcherCron?: WatcherCron | null;
   /** The Script tool versions inline scripts may call, one per line. */
   allowedScriptTools: string;
   /** A named Scratch Space id; "" for the Node's own space. */
@@ -305,6 +311,7 @@ export function formOf(duty: Duty): DutyForm {
       ? String(Math.round(duty.watcher.every_seconds / 60))
       : "5",
     watcherWhileBusy: duty.watcher?.while_busy === "all" ? "all" : "skip",
+    watcherCron: duty.watcher?.cron ?? null,
     allowedScriptTools: (duty.allowed_script_tools ?? []).join("\n"),
     scratchSpace: duty.scratch_space_id ?? "",
     playbook: duty.playbook
@@ -427,6 +434,7 @@ function watcherOf(form: DutyForm): Watcher | undefined {
         ...(form.watcherWhileBusy === "skip"
           ? {}
           : { while_busy: form.watcherWhileBusy }),
+        ...(form.watcherCron ? { cron: form.watcherCron } : {}),
       }
     : undefined;
 }
@@ -594,6 +602,57 @@ export function triggerSummary(trigger: Trigger | null, ja: boolean): string {
   if (minutes % 60 === 0)
     return ja ? `${minutes / 60}時間ごと` : `every ${minutes / 60} h`;
   return ja ? `${minutes}分ごと` : `every ${minutes} min`;
+}
+
+const WEEKDAYS = {
+  ja: ["日", "月", "火", "水", "木", "金", "土"],
+  en: [
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+  ],
+};
+const WEEKDAY_NAMES = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
+
+/** Clock times in words when they are hourly, daily, weekly or monthly, else
+ *  the cron expression itself. */
+export function clockSummary(cron: WatcherCron, ja: boolean): string {
+  const fields = cron.expression.trim().split(/\s+/);
+  const [minute, hour, day, month, weekday] = fields;
+  const number = (text: string, max: number) =>
+    /^\d{1,2}$/.test(text) && Number(text) <= max ? Number(text) : undefined;
+  const at = number(minute, 59);
+  const zone = ` (${cron.time_zone})`;
+  if (fields.length !== 5 || at === undefined || month !== "*")
+    return cron.expression + zone;
+  const two = (value: number) => String(value).padStart(2, "0");
+  if (hour === "*" && day === "*" && weekday === "*")
+    return (ja ? `毎時${at}分` : `every hour at :${two(at)}`) + zone;
+  const atHour = number(hour, 23);
+  if (atHour === undefined) return cron.expression + zone;
+  const time = `${two(atHour)}:${two(at)}`;
+  if (day === "*" && weekday === "*")
+    return (ja ? `毎日 ${time}` : `every day at ${time}`) + zone;
+  const named = WEEKDAY_NAMES.indexOf(weekday.toUpperCase());
+  const dayOfWeek = named >= 0 ? named : number(weekday, 7);
+  if (day === "*" && dayOfWeek !== undefined)
+    return (
+      (ja
+        ? `毎週${WEEKDAYS.ja[dayOfWeek % 7]}曜 ${time}`
+        : `every ${WEEKDAYS.en[dayOfWeek % 7]} at ${time}`) + zone
+    );
+  const dayOfMonth = number(day, 31);
+  if (dayOfMonth && weekday === "*")
+    return (
+      (ja
+        ? `毎月${dayOfMonth}日 ${time}`
+        : `on day ${dayOfMonth} of every month at ${time}`) + zone
+    );
+  return cron.expression + zone;
 }
 
 export const haltCopy: Record<Halt, { ja: string; en: string }> = {

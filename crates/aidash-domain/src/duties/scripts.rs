@@ -15,6 +15,7 @@ use super::{MAX_INTERVAL_SECONDS, NoTrigger, TITLE_MAX};
 pub use crate::tool::script::ScriptLanguage;
 use crate::{Error, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use chrono::{DateTime, Duration, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -222,18 +223,58 @@ pub struct Watcher {
 	/// Its code. None when the Duty's `watcher_tool` names a Script tool.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub script: Option<Script>,
-	/// Seconds between two runs: one minute to one year.
+	/// Seconds between two runs: one minute to one year. With `cron`, the
+	/// shortest gap between two runs.
 	pub every_seconds: i64,
+	/// The clock times it runs at, in place of a fixed gap: after its first run,
+	/// the next of them that is at least `every_seconds` later.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub cron: Option<WatcherCron>,
 	/// What the Duty does with Watcher events that arrive while a Run of the
 	/// Duty is open (#1656). Only `skip` and `all` are allowed on a Watcher.
 	#[serde(default)]
 	pub while_busy: super::events::WhileBusy,
 }
 
+/// Clock times of a [`Watcher`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WatcherCron {
+	/// Five fields: minute, hour, day of month, month and day of week.
+	pub expression: String,
+	/// An IANA time zone.
+	pub time_zone: String,
+}
+
+impl WatcherCron {
+	fn next_after(&self, after: DateTime<Utc>) -> Result<Option<DateTime<Utc>>> {
+		Ok(super::cron::Cron::parse(&self.expression)?
+			.next_after(super::cron::time_zone(&self.time_zone)?, after))
+	}
+}
+
 impl Watcher {
+	/// When it runs next after a run that started at `now`.
+	pub fn next_after(&self, now: DateTime<Utc>) -> Result<Option<DateTime<Utc>>> {
+		let earliest = now + Duration::seconds(self.every_seconds);
+		match &self.cron {
+			// A clock time exactly at the end of the gap still counts.
+			Some(cron) => cron.next_after(earliest - Duration::seconds(1)),
+			None => Ok(Some(earliest)),
+		}
+	}
+
 	pub fn validate(&self) -> Result<()> {
 		if let Some(script) = &self.script {
 			script.validate()?;
+		}
+		if let Some(cron) = &self.cron
+			&& cron.next_after(DateTime::UNIX_EPOCH)?.is_none()
+		{
+			return Err(Error::Invalid(format!(
+				"cron expression {:?} never fires",
+				cron.expression
+			)));
 		}
 		if !(MIN_WATCHER_SECONDS..=MAX_INTERVAL_SECONDS).contains(&self.every_seconds) {
 			return Err(Error::Invalid(format!(

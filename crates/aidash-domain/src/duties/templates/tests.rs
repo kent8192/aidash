@@ -40,6 +40,7 @@ fn definition() -> Definition {
 		watcher: Some(Watcher {
 			script: Some(script("print('[]')")),
 			every_seconds: 300,
+			cron: None,
 			while_busy: super::super::events::WhileBusy::Skip,
 		}),
 		router_tool: None,

@@ -353,15 +353,15 @@ impl Definition {
 		}
 	}
 
-	/// What its Watcher runs and how often, if it has one.
-	pub fn watcher_program(&self) -> Option<(scripts::Program<'_>, i64)> {
+	/// What its Watcher runs, if it has one, and the Watcher that says when.
+	pub fn watcher_program(&self) -> Option<(scripts::Program<'_>, &scripts::Watcher)> {
 		let watcher = self.watcher.as_ref()?;
 		let program = match (&self.watcher_tool, &watcher.script) {
 			(Some(tool), _) => scripts::Program::Tool(tool),
 			(None, Some(script)) => scripts::Program::Inline(script),
 			(None, None) => return None,
 		};
-		Some((program, watcher.every_seconds))
+		Some((program, watcher))
 	}
 
 	/// Every Script tool version it names, for a check of their approval.

@@ -36,6 +36,7 @@ import {
   threadDeletedCopy,
   tickLabel,
   triggerAllowsWhileBusy,
+  clockSummary,
   triggerSummary,
   type FormProblem,
   type Duty,
@@ -116,6 +117,8 @@ const copy = {
     allowedTools: "コードから呼べる Script tool（id@バージョン、1行に1つ）",
     source: "コード",
     watcherEvery: "ウォッチャーの間隔（分）",
+    watcherGap: "ウォッチャーの最短間隔（分）",
+    watcherClock: "ウォッチャーの実行時刻",
     watcherWhileBusy: "仕事が実行中のウォッチャーイベント",
     versions: "スクリプトの履歴",
     nextWatch: "次のウォッチャー実行",
@@ -189,6 +192,8 @@ const copy = {
     allowedTools: "Script tools the code may call (id@version, one per line)",
     source: "Code",
     watcherEvery: "Watcher every (minutes)",
+    watcherGap: "Shortest time between Watcher runs (minutes)",
+    watcherClock: "Watcher runs",
     watcherWhileBusy: "While a Task is open (Watcher events)",
     versions: "Script versions",
     nextWatch: "Next Watcher run",
@@ -1414,7 +1419,13 @@ function DutyEditor({
         onSource={(source) => set("watcherSource", source)}
         onTool={(tool) => set("watcherTool", tool)}
       >
-        <Field label={words.watcherEvery}>
+        {form.watcherCron && (
+          <Hint>
+            {words.watcherClock}:{" "}
+            {clockSummary(form.watcherCron, locale === "ja-JP")}
+          </Hint>
+        )}
+        <Field label={form.watcherCron ? words.watcherGap : words.watcherEvery}>
           <Input
             inputMode="numeric"
             value={form.watcherEveryMinutes}
