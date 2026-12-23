@@ -1257,3 +1257,24 @@ fn a_patch_that_did_not_succeed_after_it_was_sent_leaves_files_in_doubt(
 fn only_receipts_of_this_family_are_read_here(#[case] name: &str, #[case] covered: bool) {
 	assert_eq!(covers(name), covered);
 }
+
+/// A tool of this family that `covers` does not name would be read as an untyped receipt.
+/// `attachment_copy` is not here: the shared builtin adapter reads its refusals. The tools of
+/// `core.scratch@1` are retired and are only ever refused.
+#[test]
+fn every_tool_of_this_family_has_its_receipts_read_here() {
+	let family = [
+		"core.files@1",
+		"core.sandbox@1",
+		"core.processes@1",
+		"core.preview@1",
+		crate::browser::PROVIDER,
+	];
+	for name in crate::tool::ALL_BUILTINS.iter().copied() {
+		let ours = crate::tool::providers::core_provider(name)
+			.is_some_and(|provider| family.contains(&provider));
+		if ours && name != "attachment_copy" {
+			assert!(covers(name), "{name}");
+		}
+	}
+}
