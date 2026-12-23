@@ -60,7 +60,8 @@ pub struct ScriptAgentCallInput {
 	pub output_schema: Option<Json<Value>>,
 	/// Key `agent.completed` carries. Only for `startAgent`, which needs it.
 	pub event_key: Option<String>,
-	/// The Thread to work in when the caller has no Run of its own.
+	/// The Thread to work in when the caller has no Run of its own. Without one,
+	/// a new Thread opens for the viewer.
 	pub thread_id: Option<ID>,
 	pub idempotency_key: Option<String>,
 }
@@ -143,19 +144,46 @@ fn target(scope: &AppCallerScope, input: &ScriptAgentCallInput) -> Result<Target
 	}
 }
 
-/// The Thread the Agent works in: the caller's own when it has a Run.
+/// The Thread the Agent works in: the caller's own when it has a Run. A screen
+/// has none, so without a named Thread one opens in `node` for the viewer
+/// (#1658 decision 22); the same idempotency key finds it again.
 async fn thread_of(
+	f: &Federation,
 	access: &mut Access,
 	scope: &AppCallerScope,
-	asked: Option<&ID>,
+	input: &ScriptAgentCallInput,
+	node: &NodeName,
 ) -> Result<Uuid> {
-	let asked = asked
+	let asked = input
+		.thread_id
+		.as_ref()
 		.map(|raw| Uuid::parse_str(raw.as_str()))
 		.transpose()
 		.map_err(|_| Error::Invalid("invalid thread_id UUID".into()))?;
 	let Some(run) = scope.run_id else {
-		return asked
-			.ok_or_else(|| Error::Invalid("a caller without a Run must give a thread_id".into()));
+		if let Some(asked) = asked {
+			return Ok(asked);
+		}
+		let subject = access.identity.subject.clone();
+		let id = match input.idempotency_key.as_deref() {
+			Some(key) => {
+				let id = keyed_id("agent-thread", scope, &subject, &[node.as_str(), key]);
+				match access.thread(id).await {
+					Ok(_) => return Ok(id),
+					Err(Error::NotFound(_)) => id,
+					Err(error) => return Err(error),
+				}
+			}
+			None => Uuid::new_v4(),
+		};
+		mutations::create(
+			&mut crate::bootstrap::thread_mutations(access, &f.store),
+			id,
+			&input.title,
+			Some(node),
+		)
+		.await?;
+		return Ok(id);
 	};
 	let own = run_metadata(access, run)
 		.await?
@@ -218,7 +246,7 @@ async fn create(
 	if let Some(invocation) = scope.invocation_id {
 		hold_running(&mut **access.tx, &tenant, invocation).await?;
 	}
-	let thread = thread_of(access, scope, input.thread_id.as_ref()).await?;
+	let thread = thread_of(f, access, scope, input, node).await?;
 	let key = input
 		.idempotency_key
 		.as_deref()
