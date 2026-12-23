@@ -1,6 +1,6 @@
 //! Durable private ACP jobs. A dispatching record is never dispatched twice.
 use crate::{
-	Controller, ExternalAgentControl, Reply, bad, journal,
+	Controller, ExternalAgentControl, Reply, absent, bad, changed, conflict, journal,
 	kube_transport::{Exec, KubeTransport, Outcome},
 	refusal, unavailable,
 };
@@ -51,16 +51,19 @@ fn now() -> f64 {
 		.unwrap_or_default()
 		.as_secs_f64()
 }
-fn status(code: StatusCode) -> crate::Failure {
-	let mut e = bad();
-	e.0 = code;
-	e
-}
 fn missing() -> crate::Failure {
-	status(StatusCode::NOT_FOUND)
+	absent("unknown External Agent job")
 }
-fn conflict() -> crate::Failure {
-	status(StatusCode::CONFLICT)
+fn mismatch() -> crate::Failure {
+	conflict("The External Agent job does not match this request")
+}
+/// The job is not waiting for a sign-in, or its challenge is not written yet.
+fn no_challenge() -> crate::Failure {
+	refusal(
+		StatusCode::SERVICE_UNAVAILABLE,
+		Code::PodUnavailable,
+		"The External Agent sign-in is not ready",
+	)
 }
 fn io<T>(_: T) -> crate::Failure {
 	unavailable()
@@ -192,13 +195,13 @@ fn manifest(r: &Value, k: &str) -> Reply<Vec<Material>> {
 	}
 }
 fn verified(path: &Path, m: &Material) -> Reply<File> {
-	let mut f = File::open(path).map_err(|_| conflict())?;
+	let mut f = File::open(path).map_err(|_| mismatch())?;
 	let mut hash = Sha256::new();
 	if f.metadata().map_err(io)?.len() != m.size
 		|| std::io::copy(&mut f, &mut hash).map_err(io)? != m.size
 		|| hex::encode(hash.finalize()) != m.digest
 	{
-		return Err(conflict());
+		return Err(mismatch());
 	}
 	f.rewind().map_err(io)?;
 	Ok(f)
@@ -224,7 +227,11 @@ fn validate(request: &JobRequest, config: &Value) -> Reply<()> {
 		return Err(bad());
 	}
 	if serde_json::to_vec(job).map_err(|_| bad())?.len() > 1 << 20 {
-		return Err(status(StatusCode::PAYLOAD_TOO_LARGE));
+		return Err(refusal(
+			StatusCode::PAYLOAD_TOO_LARGE,
+			Code::RequestTooLarge,
+			"The External Agent job exceeds 1 MiB",
+		));
 	}
 	let Some(gateway) = &job.gateway else {
 		return Ok(());
@@ -306,7 +313,7 @@ impl Controller {
 	/// The jobs of a Runner that serves External Agents.
 	fn served_jobs(&self) -> Reply<Jobs> {
 		if !self.config["external_agent_jobs"].is_object() {
-			return Err(missing());
+			return Err(crate::missing_route());
 		}
 		Ok(self.jobs())
 	}
@@ -360,7 +367,7 @@ impl ExternalAgentControl for Controller {
 		answer: PermissionAnswer,
 	) -> Reply<JobResponse> {
 		if !valid_permission_id(permission) {
-			return Err(missing());
+			return Err(bad());
 		}
 		if !matches!(answer.answer.as_str(), "allow_once" | "reject_once") {
 			return Err(bad());
@@ -444,7 +451,7 @@ impl Jobs {
 		match self.read(&id) {
 			Ok(r) => {
 				if !r["digest"].is_null() && r["digest"] != identity {
-					return Err(conflict());
+					return Err(mismatch());
 				}
 				if let Some(g) = gateway
 					&& matches!(r["status"].as_str(), Some("accepted" | "awaiting_files"))
@@ -453,7 +460,7 @@ impl Jobs {
 				}
 				return public(&r);
 			}
-			Err(e) if e.0 == StatusCode::NOT_FOUND => {}
+			Err(e) if *e.code() == Code::OperationNotFound => {}
 			Err(e) => return Err(e),
 		}
 		if !admitted {
@@ -489,7 +496,7 @@ impl Jobs {
 	async fn cancel(&self, id: &str) -> Reply<JobResponse> {
 		let _guard = self.lock.lock().await;
 		let mut r = match self.read(id) {
-			Err(e) if e.0 == StatusCode::NOT_FOUND => {
+			Err(e) if *e.code() == Code::OperationNotFound => {
 				let r = json!({"operation_id":id,"digest":null,"status":"cancelled","cancel":true,"finished_at":now()});
 				self.write(&r)?;
 				return public(&r);
@@ -519,7 +526,7 @@ impl Jobs {
 		let _guard = self.lock.lock().await;
 		let mut r = self.read(id)?;
 		if !terminal(&r) {
-			return Err(conflict());
+			return Err(mismatch());
 		}
 		let record = r.as_object_mut().ok_or_else(unavailable)?;
 		for k in ["reply", "files", "artifacts"] {
@@ -562,7 +569,7 @@ impl Jobs {
 					.iter_mut()
 					.find(|e| e["id"] == permission && e["state"] == "pending")
 			})
-			.ok_or_else(conflict)?;
+			.ok_or_else(mismatch)?;
 		let sender = self.state.permission_senders.lock().await.get(id).cloned();
 		let mut line = canonical_json(
 			&json!({"permission_answer": {"id": permission, "answer": answer}}),
@@ -573,7 +580,7 @@ impl Jobs {
 		if sender.is_none_or(|tx| tx.send(line).is_err()) {
 			entry["state"] = json!("closed");
 			self.write(&r)?;
-			return Err(conflict());
+			return Err(mismatch());
 		}
 		entry["state"] = json!("answered");
 		entry["answer"] = json!(answer);
@@ -592,7 +599,7 @@ impl Jobs {
 		let entry = manifest(r, list)?
 			.into_iter()
 			.find(|entry| entry.id == file)
-			.ok_or_else(missing)?;
+			.ok_or_else(|| conflict("the External Agent job has no such file"))?;
 		if offset > entry.size {
 			return Err(bad());
 		}
@@ -603,7 +610,7 @@ impl Jobs {
 	/// already staged there.
 	fn stage(&self, r: &Value, file: Uuid, offset: u64, data: &[u8]) -> Reply<Received> {
 		if r["status"] != "awaiting_files" {
-			return Err(conflict());
+			return Err(mismatch());
 		}
 		let (entry, dir) = self.material(r, "inputs", file, offset)?;
 		let size = data.len() as u64;
@@ -623,7 +630,7 @@ impl Jobs {
 		if offset > staged {
 			return Err(refusal(
 				StatusCode::CONFLICT,
-				Code::RequestRejected,
+				Code::OperationConflict,
 				"missing preceding External Agent chunk",
 			));
 		}
@@ -634,11 +641,7 @@ impl Jobs {
 			.and_then(|_| f.read_exact(&mut held))
 			.map_err(io)?;
 		if held != head {
-			return Err(refusal(
-				StatusCode::CONFLICT,
-				Code::RequestRejected,
-				"FILE_CHANGED",
-			));
+			return Err(changed());
 		}
 		f.write_all(rest).and_then(|_| f.sync_all()).map_err(io)?;
 		File::open(dir).and_then(|d| d.sync_all()).map_err(io)?;
@@ -648,7 +651,7 @@ impl Jobs {
 	}
 	fn artifact(&self, r: &Value, file: Uuid, offset: u64) -> Reply<Chunk> {
 		if r["status"] != "completed" {
-			return Err(missing());
+			return Err(mismatch());
 		}
 		let (entry, dir) = self.material(r, "artifacts", file, offset)?;
 		let mut data = vec![0; (entry.size - offset).min(CHUNK_BYTES) as usize];
@@ -791,7 +794,7 @@ impl Jobs {
 			|| r["job"]["request"]["operation"] != "authenticate"
 			|| self.owned(&r).await?.is_none()
 		{
-			return Err(missing());
+			return Err(no_challenge());
 		}
 		Ok(r)
 	}
@@ -809,9 +812,9 @@ impl Jobs {
 				.and_then(|l| l.iter().find(|c| c.reason.as_deref() == Some("ExitCode")))
 				.and_then(|c| c.message.as_deref());
 			return Err(match code {
-				Some("2") => conflict(),
+				Some("2") => mismatch(),
 				Some("3") => bad(),
-				_ => missing(),
+				_ => no_challenge(),
 			});
 		}
 		success(result)
@@ -822,9 +825,9 @@ impl Jobs {
 		let _guard = self.lock.lock().await;
 		let current = self.read(id)?;
 		if current["status"] != "dispatching" || current["cancel"] != false {
-			return Err(missing());
+			return Err(no_challenge());
 		}
-		serde_json::from_slice(&challenge).map_err(|_| missing())
+		serde_json::from_slice(&challenge).map_err(|_| no_challenge())
 	}
 	async fn prepare(&self, r: &Value) -> Reply<()> {
 		let c = &self.config["external_agent_jobs"];

@@ -152,7 +152,7 @@ pub(crate) fn record(method: &Method, path: &str, elapsed: Duration, r: &Respons
 	let status = r.status().as_u16();
 	let code = r
 		.extensions()
-		.get::<super::Code>()
+		.get::<super::refusal::Coded>()
 		.map(|c| c.0.as_str())
 		.unwrap_or_else(|| {
 			if status >= 400 {

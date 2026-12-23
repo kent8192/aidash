@@ -193,6 +193,7 @@ impl Controller {
 		let _guard = self.task_lock.lock().await;
 		let _active = active(path.parent().unwrap()).map_err(|_| unavailable())?;
 		let mut r = transfer(parts, body, &path).into_response();
+		r.extensions_mut().insert(crate::refusal::Tus);
 		r.headers_mut()
 			.insert("tus-resumable", "1.0.0".parse().unwrap());
 		Ok(r)

@@ -3,7 +3,13 @@
 pub mod fixture;
 mod tls;
 use aidash_application::upstream::Service;
-use aidash_application::{Error, Result, ports::capabilities::runner::RunnerTransport};
+use aidash_application::{
+	Error, Result,
+	ports::capabilities::{
+		execution_pod::{ExecutionPodErrorCode, RunnerCall, RunnerRefusal},
+		runner::RunnerTransport,
+	},
+};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
@@ -57,12 +63,44 @@ impl RunnerHttp {
 		Ok((status, value))
 	}
 }
-/// The text of a Runner rejection. `/v1` routes answer `{"error"}`; `/v2`
-/// and `/v3` routes answer `{"code","message"}`.
-fn rejection(value: &Value) -> Option<&str> {
-	value["message"]
-		.as_str()
-		.or_else(|| value["error"].as_str())
+/// Whether `operation_not_found` on this route is an observation the caller
+/// settles, rather than an error of the call.
+fn observes_a_job(method: &str, path: &str) -> bool {
+	let Some(job) = ["/v2/document-jobs/", "/v3/external-agent-jobs/"]
+		.iter()
+		.find_map(|jobs| path.strip_prefix(jobs))
+	else {
+		return false;
+	};
+	match method {
+		"GET" => !job.contains('/'),
+		"POST" => job
+			.split_once('/')
+			.is_some_and(|(_, action)| action == "cancel"),
+		_ => false,
+	}
+}
+/// The typed error of a refusal. Only its code decides what it means: a reply
+/// without one comes from another version or from a proxy, and is never taken
+/// for lost work (#2197).
+fn refusal(path: &str, status: u16, value: &Value) -> Error {
+	let Some(code) = value["code"].as_str() else {
+		return Error::upstream(
+			Service::Runner,
+			"call Runner",
+			format!("runner {status}: the reply has no refusal code"),
+		);
+	};
+	Error::Runner(Box::new(RunnerRefusal {
+		code: code.into(),
+		message: value["message"].as_str().unwrap_or_default().into(),
+		call: Some(Box::new(RunnerCall {
+			route: path.into(),
+			status,
+			detail: value.get("detail").filter(|d| !d.is_null()).cloned(),
+			..RunnerCall::default()
+		})),
+	}))
 }
 
 #[async_trait]
@@ -77,30 +115,16 @@ impl RunnerTransport for RunnerHttp {
 			return Err(Error::Forbidden);
 		}
 		let (status, value) = self.raw_request(method, path, body).await?;
-		if status == reqwest::StatusCode::NOT_FOUND
-			&& ((path.starts_with("/v2/document-jobs/")
-				&& rejection(&value) == Some("operation unavailable")
-				&& (method == "GET" || path.ends_with("/cancel")))
-				|| method == "GET" && path.starts_with("/v3/external-agent-jobs/"))
+		if status.is_success() {
+			return Ok(value);
+		}
+		let refused = refusal(path, status.as_u16(), &value);
+		if refused.runner_code() == Some(&ExecutionPodErrorCode::OperationNotFound)
+			&& observes_a_job(method, path)
 		{
 			return Ok(json!({"status":"absent"}));
 		}
-		if status == reqwest::StatusCode::CONFLICT
-			&& method == "POST"
-			&& path.starts_with("/v3/external-agent-jobs/")
-			&& path.contains("/inputs/")
-			&& rejection(&value) == Some("FILE_CHANGED")
-		{
-			return Err(Error::Conflict("FILE_CHANGED".into()));
-		}
-		if !status.is_success() {
-			return Err(Error::upstream(
-				Service::Runner,
-				"call Runner",
-				format!("runner {}: {}", status.as_u16(), value["error"]),
-			));
-		}
-		Ok(value)
+		Err(refused)
 	}
 }
 mod execution_pod;

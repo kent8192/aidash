@@ -1,6 +1,6 @@
 //! A Reference file's extraction step by step against a fake Runner (#1168).
 use super::*;
-use crate::ports::capabilities::references::Limits;
+use crate::ports::capabilities::{execution_pod::RunnerRefusal, references::Limits};
 use aidash_domain::capabilities::extraction::Summary;
 use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -15,11 +15,16 @@ enum Runner {
 	Completes,
 	TruncatesSummary,
 	DiskFull,
+	/// Loses its record of this many extractions after accepting them.
+	Loses(u32),
 }
 
 struct State {
 	record: Record,
 	runner: Runner,
+	instance: &'static str,
+	/// The operation ID of each extraction sent, once per dispatch.
+	sent: Vec<String>,
 	dispatched: Option<Value>,
 	commands: std::collections::BTreeMap<String, Value>,
 	staged: Vec<u8>,
@@ -59,6 +64,8 @@ fn shared(runner: Runner) -> Shared {
 			expires_at: None,
 		},
 		runner,
+		instance: "one",
+		sent: Vec::new(),
 		dispatched: None,
 		commands: Default::default(),
 		staged: Vec::new(),
@@ -91,8 +98,9 @@ impl ReferenceRepository for Shared {
 		Ok(Box::new(extraction::Collected::default()))
 	}
 	async fn verified_health(&self) -> Result<Value> {
+		let instance = self.0.lock().unwrap().instance;
 		Ok(
-			json!({"verified":true,"image":"runner@sha256:image","instance":"one","maximum_seconds":600}),
+			json!({"verified":true,"image":"runner@sha256:image","instance":instance,"maximum_seconds":600}),
 		)
 	}
 	async fn request(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
@@ -103,17 +111,23 @@ impl ReferenceRepository for Shared {
 			}
 			("POST", "/v2/document-jobs") => {
 				if state.runner == Runner::DiskFull {
-					return Err(Error::upstream(
-						crate::upstream::Service::Runner,
-						"call Runner",
-						"runner 507: runner_disk_full: the Runner state volume /state would be 91.00% used (limit 90%)",
-					));
+					return Err(Error::Runner(Box::new(RunnerRefusal {
+						code: ExecutionPodErrorCode::RunnerDiskFull,
+						message: "the Runner state volume /state would be 91.00% used (limit 90%)"
+							.into(),
+						call: None,
+					})));
 				}
 				let body = body.unwrap();
 				// The authorized transport charges the uploader's Tenant.
 				assert_eq!(body["usage_tenant"], "acme");
 				if body["operation"]["mode"] != "count" {
 					state.dispatched = Some(body.clone());
+					if body["chunk"]["offset"] == 0 {
+						state
+							.sent
+							.push(body["operation_id"].as_str().unwrap().into());
+					}
 				}
 				let data = STANDARD
 					.decode(body["chunk"]["data"].as_str().unwrap())
@@ -161,6 +175,9 @@ impl ReferenceRepository for Shared {
 					json!({"profile":"document","operation_id":path.rsplit('/').next(),"writer_frozen":false,"acknowledged":false,"result_digest":"proof","status":"completed","termination_confirmed":true,
 					"stdout":STANDARD.encode(r#"{"state":"counted","units":2}"#),"truncated":false,"files":[]}),
 				)
+			}
+			("GET", _) if matches!(state.runner, Runner::Loses(times) if state.sent.len() <= times as usize) => {
+				Ok(json!({"status":"absent"}))
 			}
 			("GET", _) => {
 				let summary = Summary {
@@ -335,6 +352,61 @@ async fn a_runner_without_disk_room_names_the_volume_and_retries() {
 			.unwrap()
 			.contains("/state would be 91.00% used")
 	);
+}
+
+/// Drive until the extraction leaves `extracting`, keeping what each step shows.
+async fn shown_until_settled(shared: &Shared) -> (Record, Vec<Option<u32>>) {
+	let mut shown = Vec::new();
+	for _ in 0..12 {
+		drive(shared, Uuid::from_u128(7)).await.unwrap();
+		let record = shared.0.lock().unwrap().record.clone();
+		let attempt = lifecycle::view(&record).unwrap().extraction_attempt;
+		if record.state != "extracting" {
+			assert_eq!(attempt, None);
+			return (record, shown);
+		}
+		if shown.last() != Some(&attempt) {
+			shown.push(attempt);
+		}
+	}
+	panic!("extraction did not settle");
+}
+
+#[tokio::test]
+async fn an_extraction_the_runner_lost_is_sent_again_and_shows_its_attempt() {
+	let shared = shared(Runner::Loses(2));
+	let (record, shown) = shown_until_settled(&shared).await;
+	assert_eq!(record.state, "ready");
+	assert_eq!(record.data["extraction_state"], "ready");
+	assert_eq!(shown, [None, Some(2), Some(3)]);
+	let sent = shared.0.lock().unwrap().sent.clone();
+	let distinct: std::collections::BTreeSet<_> = sent.iter().collect();
+	assert_eq!((sent.len(), distinct.len()), (3, 3), "{sent:?}");
+}
+
+#[tokio::test]
+async fn an_extraction_lost_three_times_fails_with_the_loss() {
+	let shared = shared(Runner::Loses(3));
+	let (record, shown) = shown_until_settled(&shared).await;
+	assert_eq!(record.state, "failed");
+	assert_eq!(record.data["extraction_state"], "runtime_lost");
+	assert_eq!(shown, [None, Some(2), Some(3)]);
+	assert_eq!(shared.0.lock().unwrap().sent.len(), 3);
+	assert!(record.data["original"].is_object());
+}
+
+#[tokio::test]
+async fn an_extraction_of_a_replaced_runner_is_sent_again() {
+	let shared = shared(Runner::Completes);
+	for _ in 0..2 {
+		drive(&shared, Uuid::from_u128(7)).await.unwrap();
+	}
+	shared.0.lock().unwrap().instance = "two";
+	let (record, shown) = shown_until_settled(&shared).await;
+	assert_eq!(record.data["extraction_state"], "ready");
+	assert_eq!(shown, [Some(2)]);
+	assert_eq!(record.data["instance"], "two");
+	assert_eq!(shared.0.lock().unwrap().sent.len(), 2);
 }
 
 #[tokio::test]

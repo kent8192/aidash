@@ -3,9 +3,9 @@
 //! Matches the typed manifest/chunk, durable job-to-execution binding, cancel,
 //! and receipt/ACK contract established by D3/D4 (#1944, #1168, #2054, #2057).
 use crate::{
-	Controller, IsolatedControl, Reply,
+	Controller, IsolatedControl, Reply, absent,
 	admission::Profile,
-	bad,
+	bad, changed, conflict,
 	journal::{mkdir, read, save},
 	refusal, unavailable,
 };
@@ -33,8 +33,7 @@ const DOCUMENT: &str = "document";
 const CHUNK_LIMIT: usize = 4 << 20;
 const RUNNER_DISK_LIMIT_PERCENT: u64 = 90;
 const SANDBOX_TOOLS: &str = "/opt/aidash/aidash-sandbox-tools";
-/// The server settles a document job as absent on a 404 with these words only.
-const ABSENT_JOB: &str = "operation unavailable";
+const ABSENT_JOB: &str = "unknown Document job";
 const ABSENT_SESSION: &str = "unknown Journal session";
 
 /// Points at which a test holds a submission.
@@ -55,20 +54,9 @@ fn now() -> f64 {
 fn persist(path: &Path, value: &V) -> Reply<()> {
 	save(path, value).map_err(|_| unavailable())
 }
-fn status_err(code: StatusCode) -> crate::Failure {
-	let mut err = bad();
-	err.0 = code;
-	err
-}
-fn absent(message: &str) -> crate::Failure {
-	refusal(
-		StatusCode::NOT_FOUND,
-		ExecutionPodErrorCode::RequestRejected,
-		message,
-	)
-}
-fn conflict() -> crate::Failure {
-	status_err(StatusCode::CONFLICT)
+/// The request does not match the operation the Runner holds.
+fn mismatch() -> crate::Failure {
+	conflict("The isolated operation does not match this request")
 }
 /// The record at `path`; a missing one is refused with `missing`.
 fn recorded(path: &Path, missing: &str) -> Reply<V> {
@@ -81,13 +69,14 @@ fn recorded(path: &Path, missing: &str) -> Reply<V> {
 	})
 }
 fn disk_full_err(root: &Path) -> crate::Failure {
-	let mut err = bad();
-	err.0 = StatusCode::INSUFFICIENT_STORAGE;
-	err.1.message = format!(
-		"runner_disk_full: the Runner state volume {} lacks staging capacity",
-		root.display()
-	);
-	err
+	refusal(
+		StatusCode::INSUFFICIENT_STORAGE,
+		ExecutionPodErrorCode::RunnerDiskFull,
+		&format!(
+			"the Runner state volume {} lacks staging capacity",
+			root.display()
+		),
+	)
 }
 /// Identifies a request without its chunk, which is only transport framing.
 fn manifest_digest(request: &impl Serialize) -> Reply<String> {
@@ -185,7 +174,7 @@ fn receipt(record: &V) -> Reply<IsolatedReceipt> {
 		&& !acked
 	{
 		if result_digest(record) != rd {
-			return Err(conflict());
+			return Err(mismatch());
 		}
 		reply["result_digest"] = json!(rd);
 		if stopped || (journal && frozen) {
@@ -284,7 +273,7 @@ fn stage_chunk(
 		Err(_) => return Err(unavailable()),
 	};
 	if offset > existing_len {
-		return Err(conflict());
+		return Err(mismatch());
 	}
 	if offset == existing_len {
 		check_disk(data.len() as u64)?;
@@ -312,7 +301,7 @@ fn stage_chunk(
 	let overlap = (existing_len - offset).min(data.len() as u64) as usize;
 	let mut prior = vec![0u8; overlap];
 	if f.read_exact(&mut prior).is_err() || prior != data[..overlap] {
-		return Err(conflict());
+		return Err(changed());
 	}
 	if data.len() > overlap {
 		check_disk((data.len() - overlap) as u64)?;
@@ -323,14 +312,14 @@ fn stage_chunk(
 	Ok(f.metadata().map_err(|_| unavailable())?.len())
 }
 fn verify_input_digest(path: &Path, expected_size: u64, expected_digest: &str) -> Reply<()> {
-	let mut f = File::open(path).map_err(|_| conflict())?;
+	let mut f = File::open(path).map_err(|_| mismatch())?;
 	if f.metadata().map_err(|_| unavailable())?.len() != expected_size {
-		return Err(conflict());
+		return Err(mismatch());
 	}
 	let mut hasher = Sha256::new();
 	let copied = std::io::copy(&mut f, &mut hasher).map_err(|_| unavailable())?;
 	if copied != expected_size || hex::encode(hasher.finalize()) != expected_digest {
-		return Err(conflict());
+		return Err(mismatch());
 	}
 	Ok(())
 }
@@ -637,7 +626,7 @@ impl Controller {
 					|| instance != current_instance
 					|| binding["closed"] == true
 				{
-					return Err(conflict());
+					return Err(mismatch());
 				}
 			}
 			let _guard = self.isolated_lock.lock().await;
@@ -645,7 +634,7 @@ impl Controller {
 				let saved = read(&record_path).map_err(|_| unavailable())?;
 				if let Some(refused) = saved["refused_intent"].as_str() {
 					if intent.as_deref() != Some(refused) {
-						return Err(conflict());
+						return Err(mismatch());
 					}
 					return receipt(&saved);
 				}
@@ -653,16 +642,17 @@ impl Controller {
 					|| saved["session_id"].as_str() != sid.map(|s| s.to_string()).as_deref()
 					|| saved["digest"] != digest
 				{
-					return Err(conflict());
+					return Err(mismatch());
 				}
 				saved
 			} else {
+				// A request without a chunk only reads the receipt of earlier work.
+				let Some((offset, _)) = &chunk else {
+					return Err(absent("unknown isolated operation"));
+				};
 				if !self.config["node_guard"].is_object() || !self.admitted() {
 					return Err(unavailable());
 				}
-				let Some((offset, _)) = &chunk else {
-					return Err(bad());
-				};
 				if *offset != 0 {
 					return Err(bad());
 				}
@@ -907,7 +897,7 @@ impl IsolatedControl for Controller {
 			|| record["writer_frozen"] != true
 			|| record["result_digest"] != ack.result_digest
 		{
-			return Err(conflict());
+			return Err(mismatch());
 		}
 		receipt(&record)?;
 		acknowledge(&mut record);
@@ -933,7 +923,7 @@ impl IsolatedControl for Controller {
 				|| binding["instance"] != current_instance.to_string()
 				|| request.instance != current_instance
 			{
-				return Err(conflict());
+				return Err(mismatch());
 			}
 			binding["closed"] = json!(true);
 			persist(&path, &binding)?;
@@ -1068,7 +1058,7 @@ impl IsolatedControl for Controller {
 						return Err(absent(ABSENT_JOB));
 					}
 					if wanted != refused {
-						return Err(conflict());
+						return Err(mismatch());
 					}
 				}
 				return receipt(&record);
@@ -1099,7 +1089,7 @@ impl IsolatedControl for Controller {
 		let mut record = recorded(&path, ABSENT_JOB)?;
 		if !receipt(&record)?.termination_confirmed || record["result_digest"] != ack.result_digest
 		{
-			return Err(conflict());
+			return Err(mismatch());
 		}
 		self.drop_isolated_files(op);
 		if record["release_on_ack"] == true {
@@ -1121,19 +1111,19 @@ impl IsolatedControl for Controller {
 		let record = recorded(&self.document_path(op), ABSENT_JOB)?;
 		let current = receipt(&record)?;
 		if !current.termination_confirmed || record["result_digest"].is_null() {
-			return Err(conflict());
+			return Err(mismatch());
 		}
 		let output = current
 			.files
 			.unwrap_or_default()
 			.into_iter()
 			.find(|output| output.path == file)
-			.ok_or_else(|| absent("unknown document output"))?;
+			.ok_or_else(|| conflict("the Document job wrote no such output"))?;
 		if offset > output.size {
 			return Err(bad());
 		}
 		let mut f = File::open(self.isolated_output_dir(op).join(&output.object_id))
-			.map_err(|_| status_err(StatusCode::NOT_FOUND))?;
+			.map_err(|_| unavailable())?;
 		f.seek(SeekFrom::Start(offset)).map_err(|_| unavailable())?;
 		let mut buf = Vec::new();
 		f.take(CHUNK_LIMIT as u64)

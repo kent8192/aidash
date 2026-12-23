@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|runner-image-sources|runner-python-imports|runner-fixtures|observation-kinds|runner-task-pod-state|runner-routes|lifecycle-seam|runner-outside-locks|flattened-errors|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|runner-refusals|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|runner-image-sources|runner-python-imports|runner-fixtures|observation-kinds|runner-task-pod-state|runner-routes|lifecycle-seam|runner-outside-locks|flattened-errors|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
 """
 
 import argparse
@@ -17,6 +17,7 @@ import re
 import subprocess
 import sys
 import tomllib
+from http import HTTPStatus
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -440,6 +441,27 @@ def check_runner_codes(root):
                 line = text.count("\n", 0, match.start()) + 1
                 errors.append(f"{path.relative_to(root)}:{line}: classify the Runner code {variant}")
     return errors
+
+
+# `Failure` turns a status and a code into a reply. The Space Base transfer speaks
+# tus 1.0, which defines its own statuses and whose client reads no body.
+RUNNER_REFUSAL_EXEMPT = ("refusal.rs", "base_transfer.rs")
+RUNNER_REFUSAL_STATUS = re.compile(r"(?:(\w+)\(\s*)?(?<!\w)StatusCode::([A-Z_]+)\b")
+RUNNER_REFUSAL_BUILDERS = {"refusal", "new", "access_refused"}
+# Python and `http` name some 4xx differently, so whatever is not one of these is an error.
+SUCCESS_STATUSES = {status.name for status in HTTPStatus if status < 400}
+
+
+def check_runner_refusals(root):
+    """A Runner 4xx or 5xx is a refusal with a code; the server reads nothing else (#2197)."""
+    exempt = {f"{RUNNER_SOURCES}/{name}" for name in RUNNER_REFUSAL_EXEMPT}
+    return [
+        f"{name}:{code.count(chr(10), 0, match.start()) + 1}: "
+        f"answer {match[2]} through refusal(status, code, message), so that the server can read why"
+        for name, _, code in _runner_production_sources(root) if name not in exempt
+        for match in RUNNER_REFUSAL_STATUS.finditer(code)
+        if match[2] not in SUCCESS_STATUSES and match[1] not in RUNNER_REFUSAL_BUILDERS
+    ]
 
 
 OBSERVATIONS = "crates/aidash-domain/src/scratch/lifecycle/observation.rs"
@@ -901,7 +923,9 @@ def check_runner_python_imports(root):
     ]
 
 
-RUNNER_FIXTURES = ("runner/fixtures/server-requests.json", "runner/fixtures/runner-responses.json")
+RUNNER_FIXTURES = tuple(
+    f"runner/fixtures/{name}.json" for name in ("server-requests", "runner-responses", "runner-refusals")
+)
 RUNNER_TESTS = "runner/crates/aidash-runner/tests"
 FIXTURE_LIST = r"\b(?:requests|responses)\(\)"
 # Anything but a string key, or a method that takes a position.
@@ -2450,6 +2474,7 @@ CHECKS = {
     "old-visibility-calls": check_old_visibility_calls,
     "work-queue-audiences": check_work_queue_audiences,
     "runner-codes": check_runner_codes,
+    "runner-refusals": check_runner_refusals,
     "observation-kinds": check_observation_kinds,
     "runner-task-pod-state": check_runner_task_pod_state,
     "runner-routes": check_runner_routes,

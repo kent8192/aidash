@@ -1,3 +1,5 @@
+// The Router's nested futures exceed the default query depth, as in the library.
+#![recursion_limit = "256"]
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 #[path = "../../tests/support/fixtures.rs"]
 mod common;

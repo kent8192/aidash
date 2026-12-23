@@ -34,19 +34,6 @@ pub struct Handshake {
 	pub acp: AcpManifest,
 }
 
-#[derive(Debug)]
-pub struct Failure(pub StatusCode, pub Box<Refusal>);
-impl IntoResponse for Failure {
-	fn into_response(self) -> Response {
-		let code = serde_json::json!(self.1.code);
-		let mut r = (self.0, Json(self.1)).into_response();
-		r.extensions_mut()
-			.insert(Code(code.as_str().unwrap_or("unknown").to_owned()));
-		r
-	}
-}
-#[derive(Clone)]
-struct Code(String);
 pub type Reply<T> = Result<T, Failure>;
 
 #[async_trait::async_trait]
@@ -61,7 +48,7 @@ type Plane = Arc<dyn ControlPlane>;
 
 async fn receipts(State(p): State<Plane>, Query(q): Query<HashMap<String, String>>) -> Response {
 	let Ok(limit) = q.get("limit").map_or(Ok(16), |v| v.parse()) else {
-		return StatusCode::BAD_REQUEST.into_response();
+		return bad().into_response();
 	};
 	p.receipts(ReceiptQuery {
 		after: q.get("after").cloned().unwrap_or_default(),
@@ -74,10 +61,10 @@ async fn receipts(State(p): State<Plane>, Query(q): Query<HashMap<String, String
 
 async fn ack(State(p): State<Plane>, Path(id): Path<Uuid>, body: Bytes) -> Response {
 	if body.len() > 256 {
-		return StatusCode::BAD_REQUEST.into_response();
+		return bad().into_response();
 	}
 	let Ok(payload) = serde_json::from_slice(&body) else {
-		return StatusCode::BAD_REQUEST.into_response();
+		return bad().into_response();
 	};
 	p.acknowledge(id, payload).await.map(Json).into_response()
 }
@@ -108,7 +95,7 @@ fn routes(p: Arc<dyn RunnerApi>) -> Router {
 		.merge(api::isolated(p.clone()))
 		.merge(api::capacity(p))
 		.layer(DefaultBodyLimit::max(2 << 20))
-		.fallback(|| async { StatusCode::NOT_FOUND })
+		.fallback(|| async { missing_route() })
 		.layer(axum::middleware::from_fn(boundary))
 		.with_state(plane)
 }
@@ -127,9 +114,12 @@ async fn boundary(req: Request, next: axum::middleware::Next) -> Response {
 			let access = req.extensions().get::<listener::Access>();
 			let mut r = match access {
 				Some(a) if a.permits(&method, req.uri(), req.headers()) => next.run(req).await,
-				Some(listener::Access::Token(_)) => StatusCode::UNAUTHORIZED.into_response(),
-				_ => StatusCode::FORBIDDEN.into_response(),
+				Some(listener::Access::Token(_)) => {
+					access_refused(StatusCode::UNAUTHORIZED).into_response()
+				}
+				_ => access_refused(StatusCode::FORBIDDEN).into_response(),
 			};
+			r = refusal::code_framework_errors(&method, r);
 			if let Some(id) = id {
 				r.headers_mut().insert("x-request-id", id);
 			}
@@ -141,7 +131,14 @@ async fn boundary(req: Request, next: axum::middleware::Next) -> Response {
 		.instrument(span),
 	)
 	.await
-	.unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+	.unwrap_or_else(|_| {
+		refusal(
+			StatusCode::INTERNAL_SERVER_ERROR,
+			ExecutionPodErrorCode::RunnerInternalError,
+			"The Runner failed to answer",
+		)
+		.into_response()
+	})
 }
 
 mod admission;
@@ -154,32 +151,29 @@ mod external_agent;
 mod guest;
 mod isolated;
 mod journal;
+mod refusal;
 mod task_pods;
 use aidash_runner_protocol::ExecutionPodErrorCode;
 pub use controller::Controller;
+pub use refusal::Failure;
+use refusal::{absent, bad, changed, conflict, refusal, unavailable};
 
-fn refusal(status: StatusCode, code: ExecutionPodErrorCode, message: &str) -> Failure {
-	Failure(
+/// The caller's identity does not permit the route. That is a fault of the
+/// Deployment, never of the work the request names.
+fn access_refused(status: StatusCode) -> Failure {
+	refusal(
 		status,
-		Box::new(Refusal {
-			code,
-			message: message.into(),
-			detail: None,
-		}),
+		ExecutionPodErrorCode::RunnerUnavailable,
+		"The Runner does not accept this caller",
 	)
 }
-fn bad() -> Failure {
+/// Never `operation_not_found`: a route of another version says nothing about work.
+fn missing_route() -> Failure {
 	refusal(
-		StatusCode::BAD_REQUEST,
-		ExecutionPodErrorCode::InvalidRequest,
-		"Invalid Runner request",
+		StatusCode::NOT_FOUND,
+		ExecutionPodErrorCode::RouteNotFound,
+		"The Runner does not serve this route",
 	)
 }
-fn unavailable() -> Failure {
-	refusal(
-		StatusCode::SERVICE_UNAVAILABLE,
-		ExecutionPodErrorCode::PodUnavailable,
-		"Runner evidence unavailable",
-	)
-}
+
 pub use controller::runner_manifest;

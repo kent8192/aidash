@@ -33,13 +33,19 @@ async fn acknowledge_runner(
 	sid: Uuid,
 	proof: Value,
 ) -> Result<()> {
-	let reply = transport
+	let reply = match transport
 		.request(
 			"POST",
 			&format!("{}/{sid}/ack", isolated::SESSIONS),
 			Some(&proof),
 		)
-		.await?;
+		.await
+	{
+		Ok(reply) => reply,
+		// A Runner without the session keeps no output that waits for a receipt.
+		Err(error) if isolated::lost(&error) => return Ok(()),
+		Err(error) => return Err(error),
+	};
 	if reply["acknowledged"] != true {
 		return Err(Error::Conflict("JOURNAL_RECEIPT_UNCONFIRMED".into()));
 	}
@@ -245,7 +251,25 @@ fn call_error(code: &str, message: &str) -> Value {
 	}})
 }
 
+/// Run one cell. When the Runner lost the session, a new one takes its place and
+/// the call answers `SESSION_RESET`, as for any other lost kernel (#2189).
 pub(crate) async fn execute(
+	store: &Store,
+	run: &aidash_domain::Run,
+	tenancy: &TenancyScope,
+	code: &str,
+	target_run: Option<Uuid>,
+	range: Option<(u64, u64)>,
+	key: &str,
+) -> Result<Value> {
+	let attempt = || Box::pin(attempt(store, run, tenancy, code, target_run, range, key));
+	match attempt().await {
+		Err(error) if isolated::lost(&error) => attempt().await,
+		settled => settled,
+	}
+}
+
+async fn attempt(
 	store: &Store,
 	run: &aidash_domain::Run,
 	tenancy: &TenancyScope,
@@ -336,10 +360,15 @@ pub(crate) async fn execute(
 		&& let Some(session) = scope.record.data["session_id"].as_str()
 		&& !scope.record.data["operation_id"].is_null()
 	{
-		let live = transport
+		let live = match transport
 			.request("GET", &format!("{}/{session}", isolated::SESSIONS), None)
-			.await?;
-		if live["live"] != true {
+			.await
+		{
+			Ok(session) => session["live"] == true,
+			Err(error) if isolated::lost(&error) => false,
+			Err(error) => return Err(error),
+		};
+		if !live {
 			scope.record.data["fingerprint"] = json!("interpreter_lost_or_idle");
 		}
 	}
@@ -423,7 +452,10 @@ pub(crate) async fn execute(
 	};
 	// Digest the export once; every chunk and poll below reuses the manifest.
 	let prepared = cell.prepare();
-	let mut observed = runner::submit(&transport, &prepared).await?;
+	let mut observed = match runner::submit(&transport, &prepared).await {
+		Ok(observed) => observed,
+		Err(error) => return Err(settle_lost(store, run, &transport, &admitted, error).await?),
+	};
 	let deadline = tokio::time::Instant::now()
 		+ std::time::Duration::from_secs(profile.maximum_seconds.saturating_add(90));
 	while matches!(
@@ -439,7 +471,10 @@ pub(crate) async fn execute(
 			return Ok(output);
 		}
 		tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-		observed = runner::query(&transport, &prepared, None).await?;
+		observed = match runner::query(&transport, &prepared, None).await {
+			Ok(observed) => observed,
+			Err(error) => return Err(settle_lost(store, run, &transport, &admitted, error).await?),
+		};
 	}
 	let output = match runner::output(&observed, text_limit) {
 		Ok(output) => output,
@@ -595,6 +630,21 @@ async fn reset_failed(
 	core_records::update(&mut access, &mut record).await?;
 	access.finish(Ok(())).await?;
 	Ok(true)
+}
+
+/// Give back `error`. When it says that the Runner lost the session, first end the
+/// cell, so that the next attempt starts a new session.
+async fn settle_lost(
+	store: &Store,
+	run: &aidash_domain::Run,
+	transport: &dyn RunnerTransport,
+	admitted: &Record,
+	error: Error,
+) -> Result<Error> {
+	if isolated::lost(&error) {
+		reset_failed(store, run, transport, admitted).await?;
+	}
+	Ok(error)
 }
 
 pub(crate) async fn acknowledge(store: &Store, run: &aidash_domain::Run) -> Result<()> {

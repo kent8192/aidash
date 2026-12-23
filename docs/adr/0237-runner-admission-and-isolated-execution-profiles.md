@@ -25,6 +25,27 @@ The Runner executes the image's guest probe directly in a disposable admission P
 - **Journal evaluation** runs within one Run as UID 10000 with no network and a read-only root and mounts. Read the latest authorized export for each evaluation. Freeze writers before verifying and accepting the result.
 - **Document processing** runs a fixed extractor on isolated read-only input. Bound the output and confirm termination before releasing resources.
 
+## Settle work the Runner has no record of
+
+Every Runner refusal carries a code, and the server decides by the code alone (#2197, [ADR 0196](0196-outside-failures-are-typed-not-flattened.md)). Two codes that share the status 404 mean different things:
+
+- `operation_not_found`: the Runner serves this route and has no record under this ID. The work is lost, or it never started.
+- `route_not_found`: the Runner does not serve this route. The server and the Runner run different versions. The work may still run, so nothing is settled.
+
+A reply without a code, from a proxy or from another version, is an error of the call. It never counts as lost work. The Space Base transfer keeps the statuses of tus 1.0.
+
+What a loss means depends on what the work could have done:
+
+| Work                         | When the Runner has no record                                                                                     | Reason                                                                                |
+| ---------------------------- | ----------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| Reference file extraction    | Send it again under a new operation ID. After three losses, counting the first request, fail with `runtime_lost`. | It only reads its own copy of the original. The loss says nothing about the document. |
+| Extraction of a removed file | Release its storage at once.                                                                                      | A Pod that is left reads only its own copy and ends with its lifetime.                |
+| One-shot document job        | Retry it as any other Runner failure. A cancel that finds no job is done.                                         | A refusal does not prove that no job exists, so the cancel is always sent.            |
+| Journal Query session        | Treat it as stopped and answer `SESSION_RESET` with a new session.                                                | The kernel has no network and reads only its own export.                              |
+| External Agent job           | Settle it as `uncertain`. Never send it again.                                                                    | It may have acted outside Aidash.                                                     |
+
+A Runner that lost its state volume answers `operation_not_found` for work whose Pod still runs. That is accepted for the isolated profiles, because such a Pod can change nothing outside itself. The bound of three keeps a document that ends the Runner each time from being sent forever.
+
 ## Profile routes and stop proof
 
 Task commands and Completion Gate checks use Task Pods. Journal Query and Reference extraction use `/v2/journal-eval/sessions` and `/v2/document-jobs` respectively. `/v1/operations` and `/v1/sessions` do not exist, including their child routes.

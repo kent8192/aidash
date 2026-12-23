@@ -115,6 +115,7 @@ impl From<Reference> for NativeReference {
 			extraction: value.extraction.map(Into::into),
 			extraction_state: value.extraction_state,
 			extraction_reason: value.extraction_reason,
+			extraction_attempt: value.extraction_attempt,
 			pages_without_text: value.pages_without_text,
 			skipped_pages: value.skipped_pages,
 			page_count: value.page_count,

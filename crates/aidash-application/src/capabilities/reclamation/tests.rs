@@ -363,7 +363,7 @@ async fn an_unconfirmed_parser_stop_cannot_delete_the_reference_original(reposit
 		vec![
 			"lock-record".to_owned(),
 			"commit".to_owned(),
-			format!("/v1/operations/{}/cancel", Uuid::from_u128(3)),
+			format!("/v2/document-jobs/{}/cancel", Uuid::from_u128(3)),
 		]
 	);
 	assert_eq!(state.record.data["original"], json!(file()));
@@ -416,16 +416,19 @@ async fn a_pre_cutover_row_settles_only_on_a_verified_absence(
 }
 
 #[rstest]
+#[case::never_sent(true)]
+#[case::lost_after_it_started(false)]
 #[tokio::test]
-async fn committed_but_undispatched_absence_needs_no_runner_acknowledgement(
+async fn an_absent_extraction_releases_its_storage_without_an_acknowledgement(
 	repository: Repository,
+	#[case] dispatch_pending: bool,
 ) {
 	reference(&repository);
 	{
 		let mut state = repository.0.lock().unwrap();
 		state.record.data.as_object_mut().unwrap().remove("chunks");
-		state.record.data["dispatch_pending"] = json!(true);
-		state.observed = json!({"status":"absent","termination_confirmed":false});
+		state.record.data["dispatch_pending"] = json!(dispatch_pending);
+		state.observed = json!({"status":"absent"});
 	}
 	reclaim(&repository, &repository, Uuid::from_u128(1))
 		.await
