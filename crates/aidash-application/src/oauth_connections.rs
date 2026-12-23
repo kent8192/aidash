@@ -175,13 +175,23 @@ pub trait Repository: Send + Sync {
 		expected_revision: i64,
 		row: &OAuthConnection,
 	) -> Result<()>;
-	/// Atomically cancels pending attempts for `resource` and transitions `id`
-	/// to `NeedsReconnection`, returning the updated row.
+	/// Requires a refresh before the next use of the access token, without
+	/// touching a refresh that is under way: that one already replaces the
+	/// token, and a new revision would fence its commit out after the refresh
+	/// token was spent.
+	async fn expire_access(&self, owner: &Owner, id: Uuid, expected_revision: i64) -> Result<()>;
+	/// Atomically cancels pending attempts for `resource`, transitions `id` to
+	/// `NeedsReconnection` and records that it is being disconnected, returning
+	/// the updated row. Until the row is deleted no grant can be saved into it.
+	/// Repeating it returns the row unchanged, so that a repeated disconnection
+	/// finishes one that was interrupted.
 	async fn mark_disconnected_and_cancel(
 		&self,
 		owner: &Owner,
 		id: Uuid,
 	) -> Result<OAuthConnection>;
+	/// Whether `id` is being disconnected: its secrets are being destroyed.
+	async fn is_disconnecting(&self, owner: &Owner, id: Uuid) -> Result<bool>;
 	/// Deletes `id` only if its revision still matches `expected_revision`.
 	async fn delete_if_revision(
 		&self,
@@ -318,7 +328,7 @@ fn admit(row: &OAuthConnection, expected: Option<Uuid>, space: Option<Uuid>) -> 
 	Ok(())
 }
 /// Whether the access token outlasts the next call without a refresh.
-fn fresh(row: &OAuthConnection) -> bool {
+pub fn fresh(row: &OAuthConnection) -> bool {
 	row.access_expires_at
 		.is_none_or(|t| t > Utc::now() + Duration::seconds(60))
 }
@@ -533,6 +543,18 @@ impl Service {
 			.await?
 			.into_iter()
 			.find(|r| r.resource == resource);
+		// A disconnection that is under way or was interrupted destroys whatever
+		// this connection's resource holds. Finish it: the new grant then starts
+		// a new connection with a resource of its own.
+		let existing = match existing {
+			Some(row) if self.repository.is_disconnecting(owner, row.id).await? => {
+				match self.disconnect(owner, row.id).await {
+					Ok(_) | Err(Error::NotFound(_)) => None,
+					Err(error) => return Err(error),
+				}
+			}
+			existing => existing,
+		};
 		let row = match existing {
 			Some(r) => r,
 			None => {
@@ -1402,13 +1424,9 @@ impl Service {
 	/// Forces the next call to refresh after a resource rejects its bearer.
 	pub async fn invalidate(&self, owner: &Owner, resource: &str) -> Result<()> {
 		let resource = domain::canonical_resource(resource)?;
-		let mut row = self.active_row(owner, &resource).await?;
-		let expected = row.revision;
-		row.access_expires_at = Some(Utc::now());
-		row.updated_at = Utc::now();
-		row.revision += 1;
+		let row = self.active_row(owner, &resource).await?;
 		self.repository
-			.save_if_revision(owner, expected, &row)
+			.expire_access(owner, row.id, row.revision)
 			.await
 	}
 	pub async fn bearer(&self, owner: &Owner, resource: &str) -> Result<Bearer> {
@@ -1679,11 +1697,7 @@ impl Service {
 			.await?;
 		if let Some(calls) = &self.calls {
 			let mut revoked = true;
-			for pin in self
-				.store
-				.versions(&row.tenant, &row.secret_resource)
-				.await?
-			{
+			for pin in self.held_versions(&row).await? {
 				if calls
 					.revoke(&row.tenant, row.id, numeric_pin(&pin)?)
 					.await
@@ -1698,9 +1712,7 @@ impl Service {
 					.delete_emptied(&row.tenant, &row.secret_resource)
 					.await,
 			)?;
-			self.repository
-				.delete_if_revision(owner, id, row.revision)
-				.await?;
+			self.finish_disconnection(owner, &row).await?;
 			return Ok(Disconnection { revoked });
 		}
 		let mut revoked = true;
@@ -1710,11 +1722,7 @@ impl Service {
 			Ok(ref r) => self.credentials(owner, &row.issuer, &row.client, r).await,
 			Err(_) => Err(unavailable()),
 		};
-		for pin in self
-			.store
-			.versions(&row.tenant, &row.secret_resource)
-			.await?
-		{
+		for pin in self.held_versions(&row).await? {
 			match self.read(&row, &pin).await {
 				Ok(Journal::Tokens(t)) => {
 					let token = SecretString::from(t.refresh_token.unwrap_or(t.access_token));
@@ -1737,10 +1745,34 @@ impl Service {
 				.delete_emptied(&row.tenant, &row.secret_resource)
 				.await,
 		)?;
-		self.repository
-			.delete_if_revision(owner, id, row.revision)
-			.await?;
+		self.finish_disconnection(owner, &row).await?;
 		Ok(Disconnection { revoked })
+	}
+	/// The versions left to destroy. A disconnection that ran at the same time
+	/// may have deleted the resource already.
+	async fn held_versions(&self, row: &OAuthConnection) -> Result<Vec<String>> {
+		match self.store.versions(&row.tenant, &row.secret_resource).await {
+			Err(Error::NotFound(_)) => Ok(Vec::new()),
+			versions => versions,
+		}
+	}
+	async fn finish_disconnection(&self, owner: &Owner, row: &OAuthConnection) -> Result<()> {
+		let deleted = self
+			.repository
+			.delete_if_revision(owner, row.id, row.revision)
+			.await;
+		if matches!(deleted, Err(Error::Conflict(_)))
+			&& self
+				.repository
+				.list(owner)
+				.await?
+				.iter()
+				.all(|stored| stored.id != row.id)
+		{
+			// Another disconnection of the same connection finished first.
+			return Ok(());
+		}
+		deleted
 	}
 	pub async fn force_disconnect(&self, owner: &Owner, id: Uuid) -> Result<Disconnection> {
 		self.disconnect(owner, id).await

@@ -226,6 +226,7 @@ async fn read(
 	let pin = prefix || input.pin_snapshot.unwrap_or(false);
 	let node = store.deployment.parse_tool_node(&location.node)?;
 	let (mut drive, grant) = db::drive(access, &node, false).await?;
+	let file = (!prefix).then_some(location.path.as_str());
 	let version = if pin {
 		// Pinning contends with retention. Release that lock before loading a
 		// manifest, streaming file bytes or drawing a PDF page.
@@ -235,12 +236,19 @@ async fn read(
 		if !grant.authority().reads(drive.closed, path) {
 			return lease.finish(Err(Error::Forbidden)).await;
 		}
-		let result =
-			super::dependencies::version(&mut lease, run, &drive, &grant, location.version, true)
-				.await;
+		let result = super::dependencies::version(
+			&mut lease,
+			run,
+			&drive,
+			&grant,
+			location.version,
+			true,
+			file,
+		)
+		.await;
 		lease.finish(result).await?.0
 	} else {
-		super::dependencies::version(access, run, &drive, &grant, location.version, false)
+		super::dependencies::version(access, run, &drive, &grant, location.version, false, file)
 			.await?
 			.0
 	};
@@ -386,7 +394,7 @@ pub(crate) async fn seat_file(
 	let node = store.deployment.parse_tool_node(node)?;
 	let (drive, grant) = db::drive(access, &node, false).await?;
 	let (version, _) =
-		super::dependencies::version(access, run, &drive, &grant, None, false).await?;
+		super::dependencies::version(access, run, &drive, &grant, None, false, None).await?;
 	let path = aidash_domain::drive::path(path)?;
 	let entry = db::file(access, &drive, &grant, path, Some(version)).await?;
 	super::dependencies::record(

@@ -2006,6 +2006,10 @@ impl Home {
 				)
 				.await
 		} else {
+			// The lease is not held across the call. A worker that lost it after
+			// this check publishes the response the Run stored before this step,
+			// under the key of that response's epoch: whoever continues the Run
+			// sends the same text under the same key, and the Home keeps one.
 			self.federation
 				.store
 				.ensure_run_response_current(

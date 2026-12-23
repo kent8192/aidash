@@ -38,6 +38,9 @@ const CLAIM_IDLE: &str = "idle";
 const CLAIM_CLAIMED: &str = "claimed";
 const CLAIM_DISPATCHED: &str = "dispatched";
 const CLAIM_UNCERTAIN: &str = "uncertain";
+/// The connection's secrets are being destroyed. It lasts until the row, and
+/// this claim with it, is deleted.
+const CLAIM_DISCONNECTING: &str = "disconnecting";
 
 /// Service subjects, remote Runs and calls without a durable Run grant have no person owner.
 pub async fn owner_of_run(
@@ -361,12 +364,63 @@ impl NativeRepository {
 						"connection changed while updating".into(),
 					));
 				}
+				if lock_claim_row(tx.as_mut(), &owner, row.id)
+					.await?
+					.is_some_and(|claim| claim.state == CLAIM_DISCONNECTING)
+				{
+					return Err(crate::Error::Conflict(
+						"connection is being disconnected".into(),
+					));
+				}
 				let record: Record = serde_json::from_value(serde_json::to_value(&row)?)?;
 				Record::objects()
 					.save_with_executor(tx.as_mut(), &record)
 					.await
 					.map_err(reinhardt::core::exception::Error::from)?;
 				Ok(())
+			})
+		})
+		.await
+	}
+	async fn expire_access_with(
+		&self,
+		owner: &Owner,
+		id: Uuid,
+		expected_revision: i64,
+		authority: Option<Authority>,
+	) -> Result<()> {
+		let scope = validate_owner(owner)?;
+		let owner = owner.clone();
+		run_scoped(&self.pool, scope, move |tx| {
+			Box::pin(async move {
+				// Lock order: DashboardIdentities (510) -> OauthConnections (730) ->
+				// OauthConnectionRefreshClaims (735).
+				if let Some(authority) = &authority {
+					authority.require(tx).await?;
+				}
+				let existing = lock_connection(tx.as_mut(), &owner, id)
+					.await?
+					.filter(|existing| existing.revision == expected_revision)
+					.ok_or_else(|| {
+						crate::Error::Conflict("connection changed while updating".into())
+					})?;
+				let mut row = contract(existing).map_err(crate::Error::from)?;
+				// A refresh starts only on an expiring token. One that is claimed
+				// but not sent yet checks the revision before it is sent.
+				let refreshing =
+					lock_claim_row(tx.as_mut(), &owner, id)
+						.await?
+						.is_some_and(|claim| {
+							[CLAIM_DISPATCHED, CLAIM_UNCERTAIN].contains(&claim.state.as_str())
+						});
+				if refreshing || !aidash_application::oauth_connections::fresh(&row) {
+					return Ok(());
+				}
+				let now = database_time(tx.as_mut()).await?;
+				row.access_expires_at = Some(now);
+				row.updated_at = now;
+				row.revision += 1;
+				save_refresh_fields(tx.as_mut(), &owner, &row).await
 			})
 		})
 		.await
@@ -388,10 +442,27 @@ impl NativeRepository {
 				let Some(existing) = lock_connection(tx.as_mut(), &owner, id).await? else {
 					return Err(crate::Error::NotFound("OAuth Connection".into()));
 				};
+				let now = database_time(tx.as_mut()).await?;
+				let mut claim = ensure_claim_for_update(tx.as_mut(), &existing, now).await?;
 				let mut row = contract(existing).map_err(crate::Error::from)?;
 				cancel_attempts_in(tx.as_mut(), &owner, Some(&row.resource)).await?;
+				if claim.state == CLAIM_DISCONNECTING {
+					return Ok(row);
+				}
+				// Fences out a refresh that is under way, whatever it answers.
+				claim.state = CLAIM_DISCONNECTING.to_owned();
+				claim.generation = next_generation(claim.generation)?;
+				claim.owner_token = None;
+				claim.lease_until = None;
+				claim.base_revision = None;
+				claim.intent_version = None;
+				claim.updated_at = now;
+				ClaimRecord::objects()
+					.save_with_executor(tx.as_mut(), &claim)
+					.await
+					.map_err(reinhardt::core::exception::Error::from)?;
 				row.state = ConnectionState::NeedsReconnection;
-				row.updated_at = database_time(tx.as_mut()).await?;
+				row.updated_at = now;
 				row.revision += 1;
 				let record: Record = serde_json::from_value(serde_json::to_value(&row)?)?;
 				Record::objects()
@@ -508,6 +579,11 @@ impl Repository for AuthorizedRepository {
 			.save_if_revision_with(owner, expected_revision, row, Some(self.authority.clone()))
 			.await
 	}
+	async fn expire_access(&self, owner: &Owner, id: Uuid, expected_revision: i64) -> Result<()> {
+		self.native
+			.expire_access_with(owner, id, expected_revision, Some(self.authority.clone()))
+			.await
+	}
 	async fn mark_disconnected_and_cancel(
 		&self,
 		owner: &Owner,
@@ -516,6 +592,9 @@ impl Repository for AuthorizedRepository {
 		self.native
 			.mark_disconnected_and_cancel_with(owner, id, Some(self.authority.clone()))
 			.await
+	}
+	async fn is_disconnecting(&self, owner: &Owner, id: Uuid) -> Result<bool> {
+		self.native.is_disconnecting(owner, id).await
 	}
 	async fn delete_if_revision(
 		&self,
@@ -660,6 +739,10 @@ impl Repository for NativeRepository {
 		self.save_if_revision_with(owner, expected_revision, row, None)
 			.await
 	}
+	async fn expire_access(&self, owner: &Owner, id: Uuid, expected_revision: i64) -> Result<()> {
+		self.expire_access_with(owner, id, expected_revision, None)
+			.await
+	}
 	async fn mark_disconnected_and_cancel(
 		&self,
 		owner: &Owner,
@@ -667,6 +750,25 @@ impl Repository for NativeRepository {
 	) -> Result<OAuthConnection> {
 		self.mark_disconnected_and_cancel_with(owner, id, None)
 			.await
+	}
+	async fn is_disconnecting(&self, owner: &Owner, id: Uuid) -> Result<bool> {
+		let scope = validate_owner(owner)?;
+		let owner = owner.clone();
+		run_scoped(&self.pool, scope, move |tx| {
+			Box::pin(async move {
+				let claims = ClaimRecord::objects()
+					.filter(ClaimRecord::field_oauth_connection_id().eq(id))
+					.filter(ClaimRecord::field_tenant().eq(owner.tenant.as_str()))
+					.filter(ClaimRecord::field_subject().eq(owner.subject.as_str()))
+					.all_with_executor(tx.as_mut())
+					.await
+					.map_err(reinhardt::core::exception::Error::from)?;
+				Ok(claims
+					.iter()
+					.any(|claim| claim.state == CLAIM_DISCONNECTING))
+			})
+		})
+		.await
 	}
 	async fn delete_if_revision(
 		&self,
@@ -790,6 +892,9 @@ impl Repository for NativeRepository {
 						base_revision: claim.base_revision.unwrap_or(row.revision),
 						intent_version: claim.intent_version,
 					}),
+					CLAIM_DISCONNECTING => Err(crate::Error::Conflict(
+						"connection is being disconnected".into(),
+					)),
 					_ => Err(crate::Error::Conflict(
 						"invalid OAuth refresh claim state".into(),
 					)),
@@ -810,6 +915,16 @@ impl Repository for NativeRepository {
 		run_scoped(&self.pool, scope, move |tx| {
 			Box::pin(async move {
 				let now = database_time(tx.as_mut()).await?;
+				// A connection changed since the claim would fence the commit out
+				// after the refresh token was spent: refuse before it is sent.
+				let unchanged = lock_connection(tx.as_mut(), &owner, claim.connection)
+					.await?
+					.is_some_and(|connection| connection.revision == claim.base_revision);
+				if !unchanged {
+					return Err(crate::Error::Conflict(
+						"connection changed before its refresh".into(),
+					));
+				}
 				let Some(mut row) = lock_claim_row(tx.as_mut(), &owner, claim.connection).await?
 				else {
 					return Err(crate::Error::Conflict("OAuth refresh claim lost".into()));

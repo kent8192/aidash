@@ -7,6 +7,8 @@ struct Data {
 	rows: BTreeMap<Uuid, TenantSecret>,
 	/// The next save is refused, as when its author lost the authority.
 	refuse_save: bool,
+	/// Another worker took the claim over: the current holder's reads fail.
+	claim_lost: bool,
 	events: Vec<(String, i64)>,
 }
 #[derive(Clone, Default)]
@@ -66,6 +68,9 @@ impl Repository for Repo {
 		_claim: Claim,
 		id: Uuid,
 	) -> Result<Option<TenantSecret>> {
+		if self.0.lock().await.claim_lost {
+			return Err(Error::Conflict("claim lost".into()));
+		}
 		self.by_id(tenant, id).await
 	}
 	async fn insert_fenced(
@@ -153,6 +158,9 @@ type SealedHosts = BTreeMap<String, BTreeMap<String, Vec<String>>>;
 
 #[derive(Clone, Default)]
 struct FakeStore {
+	/// While the Store is listed next, the claim is taken over and a newer
+	/// version is stored and pinned in this repository.
+	overtaking: Arc<Mutex<Option<Repo>>>,
 	/// resource -> version -> (value, state)
 	state: Arc<Mutex<SecretVersions>>,
 	/// What each version sealed: resource -> version -> hosts.
@@ -177,6 +185,18 @@ impl Store for FakeStore {
 		Ok(name)
 	}
 	async fn versions(&self, _: &str, resource: &str) -> Result<Vec<String>> {
+		if let Some(repo) = self.overtaking.lock().await.take() {
+			let value = SecretString::from("newest-secret-value".to_owned());
+			let version = self.add_version("alpha", resource, &value).await?;
+			let mut data = repo.0.lock().await;
+			data.claim_lost = true;
+			for row in data.rows.values_mut() {
+				if row.secret_resource == resource {
+					row.pinned_version = Some(version.clone());
+					row.revision += 1;
+				}
+			}
+		}
 		Ok(self
 			.state
 			.lock()
@@ -1662,4 +1682,30 @@ fn the_domain_header_rule_matches_the_broker(#[case] name: &str) {
 		aidash_capability::tenant_secret::header_valid(name),
 		"{name}"
 	);
+}
+
+/// Listing the Store outlasted the claim and a replacement committed meanwhile.
+#[tokio::test]
+async fn a_cleanup_whose_claim_expired_keeps_the_replacement() {
+	// Arrange
+	let (s, repo, store) = service();
+	let created = s
+		.put(
+			"alpha",
+			"search",
+			put(Some("value-1234"), Some(&["a.example"]), 0),
+			"actor",
+		)
+		.await
+		.unwrap();
+	*store.overtaking.lock().await = Some(repo.clone());
+	// Act
+	let result = s.reconcile_page(None).await.unwrap();
+	// Assert
+	assert_eq!(result.failed, 1);
+	let pinned = repo.0.lock().await.rows[&created.id].pinned_version.clone();
+	let state = store.state.lock().await;
+	let versions = &state[&store.secret_resource(created.id)];
+	assert_eq!(versions.len(), 2);
+	assert_eq!(versions[&pinned.unwrap()].1, "enabled");
 }

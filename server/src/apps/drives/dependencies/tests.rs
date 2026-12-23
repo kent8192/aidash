@@ -620,6 +620,52 @@ async fn pinned_reads_reject_recreation_absence_and_prefix_phantoms(
 	);
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn a_search_revision_must_identify_the_same_file_in_the_pinned_snapshot(
+	#[from(test_database::database)] database: test_database::DatabaseFuture,
+) {
+	let f = Fixture::new(database.await).await;
+	let (seed, reader) = (f.run().await, f.run().await);
+	let new = BaseVersion::New(NewFile::New);
+	let first = published(
+		f.publish(&seed, new, "book", Some("a"), Uuid::new_v4())
+			.await,
+	);
+	published(
+		f.publish(&seed, new, "other", Some("b"), Uuid::new_v4())
+			.await,
+	);
+	f.read(&reader, "other", true, false).await;
+	for pin in [false, true] {
+		for path in ["book", "other"] {
+			let access = Access::begin(&f.store, &f.identity).await.unwrap();
+			let input = json!({"drive":{"node":f.node,"path":path,"version":first},
+                "representation":"metadata","pin_snapshot":pin});
+			let result = crate::database::provider_io::run_owner(
+				crate::database::provider_io::run_root(async |outside| {
+					tools::invoke(
+						outside,
+						&f.store,
+						access,
+						&reader,
+						"file_read",
+						input,
+						"read",
+					)
+					.await
+				}),
+			)
+			.await;
+			if path == "book" {
+				assert_eq!(result.unwrap()["added_in_version"], first);
+			} else {
+				assert!(matches!(result, Err(Error::Conflict(_))));
+			}
+		}
+	}
+}
+
 /// An absent file has no private work to dispatch. A page selector alone
 /// must not commit the step's transaction or require another Run grant.
 #[rstest::rstest]

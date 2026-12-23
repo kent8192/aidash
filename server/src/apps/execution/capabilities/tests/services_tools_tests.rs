@@ -50,7 +50,7 @@ fn a_timed_out_command_keeps_its_deadline_flag_on_the_way_to_the_model() {
 	assert_eq!(result.exit_code, Some(143));
 	let header: aidash_domain::capabilities::operations::projection::OperationHeader =
 		serde_json::from_value(wire).unwrap();
-	assert!(header.settled_shell());
+	assert!(header.settled_command());
 	assert!(!header.active());
 }
 /// A poll tells the Agent how old the output it sees is, so that it can tell

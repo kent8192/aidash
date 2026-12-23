@@ -15,6 +15,9 @@ struct Memory {
 	refused: Arc<std::sync::atomic::AtomicBool>,
 	/// The next commit fails: rolled back, or applied without an answer.
 	failing: Arc<Mutex<Option<Failing>>>,
+	/// While the next save lists the Store, its claim expires and another save
+	/// stores and pins this value.
+	overtaking: Arc<Mutex<Option<String>>>,
 }
 #[derive(Clone, Copy)]
 enum Failing {
@@ -183,6 +186,22 @@ impl Store for Memory {
 		Ok(format!("{resource}/versions/{n}"))
 	}
 	async fn versions(&self, _: &str, resource: &str) -> Result<Vec<String>> {
+		let overtaking = self.overtaking.lock().unwrap().take();
+		if let Some(value) = overtaking {
+			for (generation, owner) in self.claims.lock().unwrap().values_mut() {
+				*generation += 1;
+				*owner = Some(Uuid::new_v4());
+			}
+			let mut values = self.values.lock().unwrap();
+			let versions = values.get_mut(resource).unwrap();
+			let number = versions.keys().max().map_or(1, |number| number + 1);
+			versions.insert(number, value);
+			for row in self.rows.lock().unwrap().iter_mut() {
+				if row.secret_resource == resource {
+					row.pinned_version = format!("{resource}/versions/{number}");
+				}
+			}
+		}
 		Ok(self
 			.values
 			.lock()
@@ -295,6 +314,24 @@ async fn a_failed_save_leaves_only_the_values_that_are_pinned(
 	assert!(values.values().all(|versions| versions.len() == 1));
 	let loaded = service.load("t", "alice").await.unwrap().unwrap();
 	assert!(names(&loaded).contains(&format!("a={kept}")));
+}
+
+/// A slow cleanup outlives its claim. What another save pinned meanwhile stays.
+#[tokio::test]
+async fn a_cleanup_whose_claim_expired_keeps_the_newer_value() {
+	// Arrange
+	let (service, memory) = service();
+	let first = state(vec![cookie("a", "example.com", "first")]);
+	service.save("t", "alice", None, &first).await.unwrap();
+	let newer = state(vec![cookie("a", "example.com", "newer")]);
+	*memory.overtaking.lock().unwrap() = Some(newer.to_string());
+	// Act
+	let second = state(vec![cookie("a", "example.com", "second")]);
+	service.save("t", "alice", None, &second).await.unwrap();
+	// Assert
+	assert!(memory.overtaking.lock().unwrap().is_none());
+	let loaded = service.load("t", "alice").await.unwrap().unwrap();
+	assert_eq!(names(&loaded), ["a=newer"]);
 }
 
 /// A save that removes one site and changes another is refused as a whole: the
