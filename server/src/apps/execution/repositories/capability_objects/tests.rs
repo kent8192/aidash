@@ -16,7 +16,7 @@ use reinhardt::query::{
 	Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 };
 use std::{ops::Range, sync::Arc, time::Duration};
-use tokio::{io::AsyncReadExt, sync::Notify};
+use tokio::{io::AsyncReadExt as _, sync::Notify};
 
 #[derive(Default)]
 struct DelayedReceipt {
@@ -206,38 +206,101 @@ async fn another_writer_can_publish_while_the_first_put_awaits_its_receipt(
 		.expect("the first receipt must settle")
 		.unwrap()
 		.unwrap();
-	assert_eq!(abandoned.digest(), hash);
+	assert_eq!(abandoned.hash, hash);
 	drop(abandoned);
 	first.rollback().await.unwrap();
 
-	let pending = Query::select()
-		.column("id")
-		.from("core_blob_uploads")
-		.and_where(Expr::col("tenant").eq("acme"))
-		.limit(1)
-		.to_string(PostgresQueryBuilder);
-	// The reservation goes first, whatever the store does, and the marker last.
-	for table in ["core_blob_uploads", "core_blob_deletions"] {
-		tokio::time::timeout(Duration::from_secs(10), async {
-			while native::query_scalar::<String>(
-				&Query::select()
-					.column("tenant")
-					.from(table)
-					.and_where(Expr::col("tenant").eq("acme"))
-					.limit(1)
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_optional(store.control_pool.in_scope(&scope))
+	let settled = async |what: &str| {
+		// The reservation goes first, whatever the store does, and the marker last.
+		for table in ["core_blob_uploads", "core_blob_deletions"] {
+			tokio::time::timeout(Duration::from_secs(10), async {
+				while native::query_scalar::<String>(
+					&Query::select()
+						.column("tenant")
+						.from(table)
+						.and_where(Expr::col("tenant").eq("acme"))
+						.limit(1)
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_optional(store.control_pool.in_scope(&scope))
+				.await
+				.unwrap()
+				.is_some()
+				{
+					tokio::time::sleep(Duration::from_millis(25)).await;
+				}
+			})
 			.await
-			.unwrap()
-			.is_some()
-			{
-				tokio::time::sleep(Duration::from_millis(25)).await;
-			}
-		})
+			.unwrap_or_else(|_| panic!("{what}: a row stayed in {table}"));
+		}
+	};
+	settled("both writers").await;
+	let mut sweep = store.control_pool.begin(&scope).await.unwrap();
+	assert_eq!(
+		deletion::mark_unreferenced(&mut sweep, "acme", &hash)
+			.await
+			.unwrap(),
+		Collection::Retained,
+	);
+	let owner = native::query_scalar::<String>(
+		&Query::select()
+			.column("digest")
+			.from("core_objects")
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *sweep)
+	.await
+	.unwrap();
+	let charged = native::query_scalar::<i64>(
+		&Query::select()
+			.column("used_bytes")
+			.from("core_quotas")
+			.and_where(Expr::col("tenant").eq("acme"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *sweep)
+	.await
+	.unwrap();
+	sweep.commit().await.unwrap();
+	assert_eq!(owner, hash);
+	assert_eq!(charged, bytes.len() as i64);
+	let mut reader = blobs
+		.get("acme", hash.parse().unwrap(), None)
 		.await
-		.unwrap_or_else(|_| panic!("a row stayed in {table}"));
-	}
+		.unwrap()
+		.unwrap();
+	let mut actual = Vec::new();
+	reader.read_to_end(&mut actual).await.unwrap();
+	assert_eq!(actual, bytes);
+	assert_eq!(
+		blobs.deletes.load(std::sync::atomic::Ordering::SeqCst),
+		0,
+		"published bytes stay"
+	);
+
+	// Bytes no catalogue row owns are deleted once, however long the store takes.
+	let unowned = b"bytes of an abandoned upload";
+	let mut tx = store.control_pool.begin(&scope).await.unwrap();
+	let mut pending = store
+		.capabilities
+		.begin_object_for(
+			&mut tx,
+			"acme",
+			None,
+			"thread_attachment",
+			unowned.len() as u64,
+			false,
+		)
+		.await
+		.unwrap();
+	pending.write_block(unowned).await.unwrap();
+	blobs.resume.notify_one();
+	let sealed = pending.seal(None).await.unwrap();
+	let abandoned = sealed.hash.clone();
+	drop(sealed);
+	tx.rollback().await.unwrap();
+	settled("the abandoned upload").await;
 	assert_eq!(blobs.deletes.load(std::sync::atomic::Ordering::SeqCst), 1);
 	assert!(
 		!blobs

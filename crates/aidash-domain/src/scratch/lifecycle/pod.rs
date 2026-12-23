@@ -515,7 +515,9 @@ mod tests {
 		assert_eq!(pod.stop_at, Some(deadline));
 		assert!(effects.commands.is_empty());
 
-		// Reaching the original deadline drains the Pod and emits StopPod.
+		// Reaching the original deadline drains a Pod whose lease still runs and
+		// emits StopPod.
+		pod.lease_expires_at = Some(deadline + Duration::seconds(60));
 		let mut effects = PodEffects::default();
 		pod.tick(deadline, &mut effects);
 		assert_eq!(pod.state, PodState::Draining);

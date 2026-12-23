@@ -57,6 +57,7 @@ def operation(code, seconds='4', kind='command', mode='normal'):
 
 
 def receipt(op):
+    assert call('result', str(uuid.uuid4())) is None
     for _ in range(250):
         if (state / 'operations' / (op + '.json')).exists():
             result = call('result', op)

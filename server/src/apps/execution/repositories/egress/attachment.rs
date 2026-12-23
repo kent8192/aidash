@@ -114,7 +114,7 @@ async fn authorize_in(
 	path: &str,
 	query: Option<&str>,
 	home: Option<&Store>,
-	mut home_tx: Option<&mut Transaction>,
+	home_tx: Option<&mut Transaction>,
 	tx: &mut Transaction,
 ) -> Result<AuthorizedCall> {
 	use reinhardt::query::ExprTrait as _;
@@ -169,7 +169,7 @@ async fn authorize_in(
 	let entry = approved_service(tx, scope_id, &pin).await?;
 	// A live lease can still predate a withdrawal. A different definition
 	// under the same pin must never redirect the already admitted request.
-	if let Some(authority) = home_tx.as_deref_mut()
+	if let Some(authority) = home_tx
 		&& approved_service(authority, scope_id, &pin).await? != entry
 	{
 		return Err(Error::Forbidden);

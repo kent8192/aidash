@@ -462,10 +462,7 @@ impl Reservation {
 			&Query::update()
 				.table(TABLE)
 				.value("digest", hash.to_owned())
-				.value_expr(
-					"storage_generation",
-					Expr::value(target.generation.get()).into(),
-				)
+				.value_expr("storage_generation", Expr::value(target.generation.get()))
 				.value_expr("lease_until", deadline_expr())
 				.and_where(self.owns())
 				.and_where(Expr::col("digest").is_null())

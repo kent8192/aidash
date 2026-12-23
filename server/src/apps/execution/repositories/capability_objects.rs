@@ -505,7 +505,7 @@ impl PendingObject {
 									.value("digest", hash.clone())
 									.value_expr(
 										"storage_generation",
-										Expr::value(target.generation.get()).into(),
+										Expr::value(target.generation.get()),
 									)
 									.and_where(Expr::col("id").eq(Expr::value(id)))
 									.and_where(Expr::col("tenant").eq(tenant.as_str()))
@@ -621,10 +621,6 @@ pub(crate) struct SealedObject {
 }
 
 impl SealedObject {
-	pub(crate) fn digest(&self) -> &str {
-		&self.hash
-	}
-
 	pub(crate) async fn publish(self, access: &mut Access) -> Result<(Uuid, String)> {
 		self.publish_in(access.tx.as_mut(), &access.identity.tenant)
 			.await

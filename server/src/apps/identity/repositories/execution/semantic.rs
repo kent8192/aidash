@@ -113,7 +113,7 @@ impl RunSemanticScope for Scope<'_> {
 	async fn record_dependencies(
 		&mut self,
 		outside: &mut aidash_application::OutsideTx,
-		entries: &[(Uuid, i64)],
+		entries: &[(uuid::Uuid, i64)],
 	) -> Result<()> {
 		use crate::apps::knowledge::repositories::run_context;
 		if entries.is_empty() {

@@ -609,7 +609,7 @@ impl Locked {
 		self.row.due_at = self.state.due_at();
 		self.row.updated_at = now;
 		ExternalAgentProfile::objects()
-			.save_with_executor(tx, &mut self.row)
+			.save_with_executor(tx, &self.row)
 			.await
 			.map_err(db_err)?;
 		Ok(())
@@ -840,7 +840,7 @@ async fn subscribe(
 		wait.delivered_at = None;
 		wait.created_at = created_at;
 		ExternalAgentProfileWait::objects()
-			.save_with_executor(tx, &mut wait)
+			.save_with_executor(tx, &wait)
 			.await
 			.map_err(db_err)?;
 		return Ok(subscription);
@@ -1547,7 +1547,7 @@ pub(crate) async fn run_hold(
 		wait.status = WAIT_DELIVERED.into();
 		wait.delivered_at = Some(now);
 		ExternalAgentProfileWait::objects()
-			.save_with_executor(tx, &mut wait)
+			.save_with_executor(tx, &wait)
 			.await
 			.map_err(db_err)?;
 	}
@@ -1609,13 +1609,12 @@ pub(crate) async fn apply_answer(
 		return Ok(CardWakes::default());
 	};
 	let now = Utc::now();
-	let mut wakes = CardWakes::default();
 	let choice = if HoldPrompt::parse(&request.prompt).is_some() {
 		HoldChoice::from_response(response)?
 	} else {
 		HoldChoice::Decline
 	};
-	match choice {
+	let wakes = match choice {
 		HoldChoice::Decline => {
 			let resolution = if kind == ProfileHoldKind::SignIn {
 				sign_in_declined()
@@ -1624,9 +1623,9 @@ pub(crate) async fn apply_answer(
 					reason: "The requester declined to continue this External Agent work.".into(),
 				}
 			};
-			wakes = locked
+			locked
 				.close_hold(store, &mut *tx, kind, &resolution, now)
-				.await?;
+				.await?
 		}
 		HoldChoice::Retry => {
 			if kind == ProfileHoldKind::ApiKey {
@@ -1642,16 +1641,16 @@ pub(crate) async fn apply_answer(
 					.as_mut()
 					.expect("hold is open")
 					.hand_over(now);
-				wakes = CardWakes(true);
+				CardWakes(true)
 			} else {
 				// Nobody here can try the account, so the person's word ends the outage.
 				let released = locked.released();
-				wakes = locked
+				locked
 					.close_hold(store, &mut *tx, kind, &released, now)
-					.await?;
+					.await?
 			}
 		}
-	}
+	};
 	locked.save(tx, now).await?;
 	Ok(wakes)
 }

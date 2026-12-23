@@ -551,7 +551,7 @@ pub(super) async fn prepare_drive_file(
 	lease: &mut Lease<'_>,
 	thread: uuid::Uuid,
 	proof: &aidash_domain::drive::FileEvidence,
-) -> Result<(String, crate::apps::drives::models::File)> {
+) -> Result<(String, aidash_domain::drive::File)> {
 	let access = lease.require_access()?;
 	let tenant = access.identity.tenant.clone();
 	let node = access.thread_node(thread).await?;
@@ -563,7 +563,7 @@ pub(super) async fn drive_text_outside(
 	store: &crate::store::Store,
 	outside: &mut aidash_application::OutsideTx,
 	tenant: &str,
-	file: &crate::apps::drives::models::File,
+	file: &aidash_domain::drive::File,
 	proof: &aidash_domain::drive::FileEvidence,
 	max_bytes: usize,
 ) -> Result<DriveText> {

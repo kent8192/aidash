@@ -704,6 +704,7 @@ async fn try_candidate(
 
 /// Claims the first free candidate of a page. `used` counts the candidates it
 /// tried, a claimed one included.
+#[allow(clippy::too_many_arguments)]
 async fn claim_first(
 	outside: &mut aidash_application::OutsideTx,
 	store: &Store,

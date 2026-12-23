@@ -39,6 +39,7 @@ pub(in super::super) struct ReadyTree {
 
 /// Where a checkpoint's tree is, for a consumer deciding what to do.
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
 pub(in super::super) enum TreeStatus {
 	/// Nobody asked for it, or the request was invalidated.
 	NotRequested,

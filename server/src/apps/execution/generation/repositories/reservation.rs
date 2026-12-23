@@ -170,7 +170,7 @@ impl GenerationReservationRepository for NativeReservation {
 impl GenerationReservationScope for Session<'_> {
 	async fn lock_attempt(&mut self, attempt: Uuid, digest: &str) -> Result<Attempt> {
 		NativeSettlementScope {
-			transaction: &mut self.transaction,
+			transaction: self.transaction,
 		}
 		.lock_attempt(attempt, digest)
 		.await

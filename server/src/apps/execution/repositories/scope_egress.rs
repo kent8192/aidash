@@ -824,11 +824,9 @@ impl EgressScopes for CallerTask {
 	async fn record(&self, record: ConnectionRecord) -> aidash_application::Result<()> {
 		let result: Result<()> = crate::database::provider_io::run_owner(
 			crate::database::provider_io::run_root(async |outside| {
-				let (observed, sent, row, now, posted) = scoped_timed(
-					outside,
-					&self.store.pool,
-					&record.scope.tenant,
-					async |tx| {
+				let tenant = record.scope.tenant.clone();
+				let (observed, sent, row, now, posted) =
+					scoped_timed(outside, &self.store.pool, &tenant, async |tx| {
 						use reinhardt::query::ExprTrait as _;
 						let mut query = reinhardt::query::Query::select();
 						query
@@ -957,9 +955,8 @@ impl EgressScopes for CallerTask {
 								.map_err(reinhardt::core::exception::Error::from)?;
 						}
 						Ok((observed, sent, row, now, posted))
-					},
-				)
-				.await?;
+					})
+					.await?;
 
 				if observed {
 					sent.observe(row.run_id, now);

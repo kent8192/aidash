@@ -1534,7 +1534,7 @@ async fn a_member_that_could_not_settles_through_the_card_writer_while_its_card_
 				.from_subquery(source)
 				.on_conflict(
 					reinhardt::query::OnConflict::column("card_id")
-						.update_column("tenant")
+						.update_columns(["tenant"])
 						.to_owned(),
 				);
 		},
@@ -1548,6 +1548,7 @@ async fn a_member_that_could_not_settles_through_the_card_writer_while_its_card_
 	let worker = Harness {
 		federation: scenario.runtime.clone(),
 	};
+	let driver = scenario.runtime.store.pool.fixture_driver();
 	let count = |sql: &'static str| async move {
 		sqlx::query_scalar::<_, i64>(sql)
 			.fetch_one(driver)

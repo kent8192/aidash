@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-	ReadyState, ResumeState, RunPhase, RunState, TerminalState, ToolCallState,
+	ReadyState, ResumeState, RunPhase, RunState, TerminalState,
 	run_state::{
 		FailureTarget, OutageCadence, PlacementWait, RetryState, RunCauses, RunMetadata, encode,
 	},
@@ -101,7 +101,7 @@ fn malformed_pending_or_context_requires_repair() {
 fn runnable_phases_honor_retry_and_placement_floors() {
 	let t = now();
 	let m = meta(RunPhase::ToolCall, RunControl::Active, t);
-	let state = RunState::ToolCall(Box::new(ToolCallState::default()));
+	let state = RunState::ToolCall(Box::default());
 	let plain = encode(&state, &RecoveryState::default()).unwrap();
 	assert_eq!(
 		wake_schedule(&m, &plain, &json!({})),
@@ -179,7 +179,7 @@ fn covers_all_waiting_state_variants_and_remote_home_poll() {
 			WaitingState::Operation {
 				operation_id: Uuid::from_u128(7),
 				wake_at,
-				resume: Box::new(ToolCallState::default()),
+				resume: Box::default(),
 			},
 			json!({}),
 			WakeSchedule::timed(wake_at),
@@ -187,7 +187,7 @@ fn covers_all_waiting_state_variants_and_remote_home_poll() {
 		(
 			WaitingState::ExternalAgentAllowance {
 				resets_at: None,
-				resume: Box::new(ToolCallState::default()),
+				resume: Box::default(),
 			},
 			json!({}),
 			WakeSchedule::EVENT_ONLY,
@@ -195,7 +195,7 @@ fn covers_all_waiting_state_variants_and_remote_home_poll() {
 		(
 			WaitingState::ExternalAgentAllowance {
 				resets_at: Some(wake_at),
-				resume: Box::new(ToolCallState::default()),
+				resume: Box::default(),
 			},
 			json!({}),
 			WakeSchedule::timed(wake_at),
@@ -205,7 +205,7 @@ fn covers_all_waiting_state_variants_and_remote_home_poll() {
 				hold_id: Uuid::from_u128(8),
 				hold_generation: 1,
 				hold: crate::external_agent::ProfileHoldKind::SignIn,
-				resume: Box::new(ToolCallState::default()),
+				resume: Box::default(),
 			},
 			json!({}),
 			WakeSchedule::EVENT_ONLY,
@@ -248,7 +248,7 @@ fn covers_all_waiting_state_variants_and_remote_home_poll() {
 			WaitingState::Reconciliation {
 				request_id: req_id,
 				key: "k".into(),
-				resume: Box::new(ToolCallState::default()),
+				resume: Box::default(),
 			},
 			json!({}),
 			WakeSchedule::EVENT_ONLY,
@@ -257,7 +257,7 @@ fn covers_all_waiting_state_variants_and_remote_home_poll() {
 			WaitingState::Reconciliation {
 				request_id: req_id,
 				key: "k".into(),
-				resume: Box::new(ToolCallState::default()),
+				resume: Box::default(),
 			},
 			remote_ctx.clone(),
 			WakeSchedule::timed(t + Duration::seconds(2)),
@@ -267,7 +267,7 @@ fn covers_all_waiting_state_variants_and_remote_home_poll() {
 				approval: ApprovalRef::Capability {
 					approval_id: Uuid::from_u128(12),
 				},
-				resume: Box::new(ToolCallState::default()),
+				resume: Box::default(),
 			},
 			json!({}),
 			WakeSchedule::EVENT_ONLY,
@@ -284,7 +284,7 @@ fn covers_all_waiting_state_variants_and_remote_home_poll() {
 					},
 					expires_at: wake_at,
 				},
-				resume: Box::new(ToolCallState::default()),
+				resume: Box::default(),
 			},
 			json!({}),
 			WakeSchedule::timed(wake_at),
@@ -301,7 +301,7 @@ fn covers_all_waiting_state_variants_and_remote_home_poll() {
 					},
 					expires_at: wake_at,
 				},
-				resume: Box::new(ToolCallState::default()),
+				resume: Box::default(),
 			},
 			remote_ctx,
 			WakeSchedule::timed(t + Duration::seconds(2)),

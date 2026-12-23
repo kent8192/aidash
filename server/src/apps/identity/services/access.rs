@@ -178,7 +178,6 @@ impl AccessTransaction {
 	}
 
 	/// Independent evidence is a prerequisite of any effect on this transaction.
-
 	async fn audit_dependency(&mut self, write: impl Future<Output = Result<()>>) -> Result<()> {
 		self.transaction.require_audit(write).await
 	}
@@ -840,22 +839,6 @@ impl Access {
 		)
 		.await
 		.map(|value| value.expect("ordinary Access::scoped always opens"))
-	}
-
-	/// Open an exclusive `Access` transaction under `outside` (ADR 0234).
-	pub(crate) async fn scoped_exclusive<T>(
-		outside: &mut aidash_application::OutsideTx,
-		store: &Store,
-		identity: &SubjectIdentity,
-		work: impl for<'a> AsyncFnOnce(&'a mut Self) -> Result<T>,
-	) -> Result<T> {
-		Self::scoped_with_setup(
-			outside,
-			async || Ok(Some(Self::begin_with_lock(store, identity, true).await?)),
-			work,
-		)
-		.await
-		.map(|value| value.expect("exclusive Access::scoped always opens"))
 	}
 
 	/// Open an Authority Change `Access` transaction under `outside` (ADR 0121, ADR 0234).
@@ -2435,24 +2418,6 @@ impl Access {
 		}
 	}
 
-	/// [`Self::finish`] for a yes/no answer to one person's request. A `false`
-	/// reached while a Node did not answer is that Node's silence, so it is
-	/// `NodeUnreachable` and not a refusal (#751).
-	pub(crate) async fn finish_deciding(self, result: Result<bool>) -> Result<bool> {
-		let silent = match (&result, self.named(Error::Forbidden)) {
-			(Ok(false), Error::NodeUnreachable { node, .. }) => Some(node),
-			_ => None,
-		};
-		let decided = self.finish(result).await?;
-		match silent {
-			Some(node) => Err(Error::NodeUnreachable {
-				node,
-				after_effect: false,
-			}),
-			None => Ok(decided),
-		}
-	}
-
 	/// The Nodes this authority found silent, taken so that a publisher view
 	/// can hand them back to the reader it ran for (#751).
 	pub(crate) fn take_peer_marks(&mut self) -> std::collections::BTreeSet<String> {
@@ -2642,16 +2607,16 @@ impl Access {
 		let (tx, starts, finisher) = self.into_disposal();
 		let (value, disposed) = Self::complete_disposing(tx, finisher, result).await;
 		let value = value?;
-		if disposed && let Some(starts) = starts {
-			if let Err(error) = crate::database::provider_io::try_isolated_root(move |outside| {
+		if disposed
+			&& let Some(starts) = starts
+			&& let Err(error) = crate::database::provider_io::try_isolated_root(move |outside| {
 				Box::pin(async move {
 					starts.after_commit(outside).await;
 				})
 			})
 			.await
-			{
-				tracing::warn!(%error, "post-commit queue starts deferred because supervisor is draining");
-			}
+		{
+			tracing::warn!(%error, "post-commit queue starts deferred because supervisor is draining");
 		}
 		Ok(value)
 	}
@@ -2843,9 +2808,6 @@ impl NativeAccess {
 
 	pub fn set_context(&mut self, context: Value) {
 		self.access.context = context;
-	}
-	pub async fn begin(store: &Store, identity: &SubjectIdentity) -> Result<Self> {
-		Access::begin(store, identity).await?.into_native()
 	}
 
 	/// Open an ordinary `NativeAccess` transaction under `outside` with a

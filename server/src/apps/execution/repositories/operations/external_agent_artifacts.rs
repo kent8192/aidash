@@ -16,6 +16,7 @@ use std::collections::BTreeSet;
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _, AsyncWriteExt as _};
 use uuid::Uuid;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn retain(
 	outside: &mut aidash_application::OutsideTx,
 	runner: &dyn RunnerTransport,

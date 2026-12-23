@@ -971,6 +971,11 @@ fn running_pairs(items: usize) -> (State, Vec<Event>) {
 			"ask":[], "pass":[[from,to]], "why":"review"
 		}));
 	}
+	// `c` joins both seats now, so `a` may not ask it before they return.
+	doc["threads"]
+		.as_array_mut()
+		.unwrap()
+		.retain(|thread| thread["id"] != "a-c");
 	doc["load_balancing"][0]["members"] = json!(["d", "e"]);
 	let (mut state, mut events) = start_team(doc, &["a", "c", "d", "e"]);
 	events.push(accept(&mut state, enqueue(0, items)));
@@ -1024,7 +1029,8 @@ fn releasing_a_hold_wakes_every_participant_of_every_linked_item() {
 			},
 		));
 	}
-	// A newer generation, reported by one seat, takes over all four.
+	// A newer generation takes over only the seat that reported it. The others
+	// still wait for the older one.
 	let second = hold(32, 2, ProfileHoldKind::SignIn);
 	events.push(accept(&mut state, open_hold(&second, 1, "e")));
 	for (item, seat) in [(0, "d"), (0, "e"), (1, "d"), (1, "e")] {
@@ -1043,6 +1049,23 @@ fn releasing_a_hold_wakes_every_participant_of_every_linked_item() {
 		&mut state,
 		resolve_hold(
 			&second,
+			ProfileHoldResolution::Released {
+				credential_generation: 1,
+			},
+		),
+	);
+	events.push(released);
+	assert!(effects.is_empty());
+	for (item, seat) in [(0, "d"), (0, "e"), (1, "d"), (1, "e")] {
+		assert_eq!(
+			seat_status(&state, item, seat),
+			ItemParticipantStatus::Waiting
+		);
+	}
+	let (released, effects) = accept_with_effects(
+		&mut state,
+		resolve_hold(
+			&first,
 			ProfileHoldResolution::Released {
 				credential_generation: 1,
 			},

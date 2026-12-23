@@ -366,6 +366,7 @@ pub async fn history_list(
 	.await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn context_in(
 	store: &Store,
 	outside: &mut aidash_application::OutsideTx,
@@ -547,14 +548,14 @@ impl aidash_application::ports::semantic::embedding::PendingEmbedding for Embedd
 				Some(allowance) => allowance.reserve(outside, &store, &config, input).await,
 				None => Ok(None),
 			},
-			async |outside, dispatch, reservation| {
-				transport.embedding.dispatch = dispatch;
+			async |outside, reserved| {
+				transport.embedding.dispatch = reserved.dispatch;
 				aidash_application::semantic::embedding::call_input(
 					outside,
 					&transport,
 					&config,
 					input,
-					reservation,
+					reserved.allowance,
 				)
 				.await
 			},

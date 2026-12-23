@@ -52,7 +52,7 @@ impl PermissionRepository for Repository<'_> {
 		let node = self.runtime.config.deployment.to_string();
 		let actor = self.actor.clone();
 		Box::pin(async move {
-			let tenancy = actor.tenancy().map_err(crate::Error::from)?;
+			let tenancy = actor.tenancy()?;
 			pool.scoped_boxed(outside, &tenancy, move |tx, _within| {
 				Box::pin(async move {
 					let mut scope = Scope {

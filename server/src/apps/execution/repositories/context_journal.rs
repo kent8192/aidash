@@ -737,21 +737,22 @@ impl Store {
 		let scope = scope.clone();
 		let run = run.clone();
 		let settlement = settlement.clone();
-		let closed = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
-			Box::pin(async move {
-				store
-					.pool
-					.scoped_with(outside, &scope, async |tx| {
-						// Lock the Run before the attempt, in the order lease recovery uses.
-						fence(tx, run.id, worker).await?;
-						let mut attempt_query = Query::select();
-						attempt_query
-							.column(Alias::new("source_through_seq"))
-							.from(Alias::new(ATTEMPTS))
-							.and_where(Expr::col("id").eq(Expr::value(attempt)))
-							.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
-							.and_where(Expr::col("outcome").is_null());
-						let through: Option<i64> = crate::database::lock_order::scalar_optional(
+		let (closed, wakes) =
+			crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+				Box::pin(async move {
+					store
+						.pool
+						.scoped_with(outside, &scope, async |tx| {
+							// Lock the Run before the attempt, in the order lease recovery uses.
+							fence(tx, run.id, worker).await?;
+							let mut attempt_query = Query::select();
+							attempt_query
+								.column(Alias::new("source_through_seq"))
+								.from(Alias::new(ATTEMPTS))
+								.and_where(Expr::col("id").eq(Expr::value(attempt)))
+								.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+								.and_where(Expr::col("outcome").is_null());
+							let through: Option<i64> = crate::database::lock_order::scalar_optional(
 							tx.as_mut(),
 							crate::database::lock_order::LockResource::ContextCompactionAttempts,
 							vec![crate::database::lock_order::LockKey::Uuid(attempt)],
@@ -760,35 +761,35 @@ impl Store {
 							attempt_query,
 						)
 						.await?;
-						let through = through.ok_or_else(|| {
-							Error::Conflict("compaction attempt is no longer open".into())
-						})?;
-						let (_, closed, wakes) = store
-							.save_run_in(
-								tx,
-								&run,
-								worker,
-								aidash_domain::run_state::RunEventKind::ContextCompacted,
-							)
-							.await?;
-						if signed(head(tx, run.id).await?)? < through {
-							return Err(Error::Conflict(
-								"context journal lacks the compacted source range".into(),
-							));
-						}
-						if !settle(tx, run.id, attempt, &settlement).await? {
-							return Err(Error::Conflict(
-								"compaction attempt is no longer open".into(),
-							));
-						}
-						Ok(closed)
-					})
-					.await
+							let through = through.ok_or_else(|| {
+								Error::Conflict("compaction attempt is no longer open".into())
+							})?;
+							let (_, closed, wakes) = store
+								.save_run_in(
+									tx,
+									&run,
+									worker,
+									aidash_domain::run_state::RunEventKind::ContextCompacted,
+								)
+								.await?;
+							if signed(head(tx, run.id).await?)? < through {
+								return Err(Error::Conflict(
+									"context journal lacks the compacted source range".into(),
+								));
+							}
+							if !settle(tx, run.id, attempt, &settlement).await? {
+								return Err(Error::Conflict(
+									"compaction attempt is no longer open".into(),
+								));
+							}
+							Ok((closed, wakes))
+						})
+						.await
+				})
 			})
-		})
-		.await
-		.map_err(|_| Error::Conflict("node is draining".into()))?
-		.value?;
+			.await
+			.map_err(|_| Error::Conflict("node is draining".into()))?
+			.value?;
 		wakes.deliver(self);
 		super::inference::record_interruptions(&closed);
 		Ok(())
