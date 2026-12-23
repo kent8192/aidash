@@ -691,7 +691,7 @@ mod tests {
 		assert_eq!(
 			wake_reader[0].messages,
 			vec![aidash_domain::agent_result::NoticeText::agent(
-				"Corrected review".into()
+				"Corrected review"
 			)]
 		);
 		let final_pass = exec
@@ -855,9 +855,7 @@ mod tests {
 		assert_eq!(wake_collector[0].recipient.as_deref(), Some("collector"));
 		assert_eq!(
 			wake_collector[0].messages,
-			vec![aidash_domain::agent_result::NoticeText::agent(
-				"New reader".into()
-			)]
+			vec![aidash_domain::agent_result::NoticeText::agent("New reader")]
 		);
 	}
 

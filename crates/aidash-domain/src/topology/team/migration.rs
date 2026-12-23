@@ -395,7 +395,7 @@ fn format_handoff_message(
 	let words = [dest.instruction.trim(), plan.reason.trim()]
 		.into_iter()
 		.find(|words| !words.is_empty());
-	parts.extend(words.map(|words| NoticeText::unrecorded(words)));
+	parts.extend(words.map(NoticeText::unrecorded));
 	parts.extend(prior_messages.iter().cloned());
 	parts
 }

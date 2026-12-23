@@ -2639,7 +2639,7 @@ mod tests {
 		exec.phase = ItemPhase::Completed;
 		exec.pending_notices.push(PendingItemNotice {
 			recipient: Some(recipient.to_owned()),
-			messages: vec![NoticeText::agent("delivery_ref: test\ndone".into())],
+			messages: vec![NoticeText::agent("delivery_ref: test\ndone")],
 			pieces: Vec::new(),
 		});
 		let mut delivery = Delivery::new(recipient.to_owned(), None);
@@ -3759,7 +3759,7 @@ mod tests {
 		// A note to the seat proves nothing either.
 		let note = Notice {
 			recipient: Some("collector".into()),
-			messages: vec![NoticeText::agent("note".into())],
+			messages: vec![NoticeText::agent("note")],
 			pieces: Vec::new(),
 		};
 		let key = format!("{TEAM_NOTICE_PREFIX}note:0");
@@ -5186,12 +5186,12 @@ mod tests {
 			vec![
 				Notice {
 					recipient: Some("collector".into()),
-					messages: vec![NoticeText::agent("page one".into())],
+					messages: vec![NoticeText::agent("page one")],
 					pieces: Vec::new(),
 				},
 				Notice {
 					recipient: None,
-					messages: vec![NoticeText::agent("wave one".into())],
+					messages: vec![NoticeText::agent("wave one")],
 					pieces: Vec::new(),
 				},
 			]
@@ -5826,7 +5826,7 @@ mod tests {
 			exec.deliveries.clear();
 			exec.pending_notices.push(PendingItemNotice {
 				recipient: None,
-				messages: vec![NoticeText::agent("page 1 done".into())],
+				messages: vec![NoticeText::agent("page 1 done")],
 				pieces: Vec::new(),
 			});
 		}

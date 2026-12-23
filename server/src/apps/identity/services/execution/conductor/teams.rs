@@ -3614,7 +3614,7 @@ async fn participate_inner(
 			.append(
 				&mut **access.tx,
 				JournalChange::NodeQuestionAnswered {
-					from: who.to_string(),
+					from: who.clone(),
 					question: target,
 					text: text.into(),
 				},
@@ -3676,7 +3676,7 @@ async fn participate_inner(
 				.append(
 					&mut **access.tx,
 					JournalChange::Routed(Route::PlanProposed {
-						from: who.to_string(),
+						from: who.clone(),
 						proposal,
 						reason: text.into(),
 						request_id: None,
@@ -3858,7 +3858,7 @@ async fn participate_inner(
 			}
 			Route::Asked {
 				request_id: ask_id.clone(),
-				from: who.to_string(),
+				from: who.clone(),
 				thread: written.into(),
 				to: to.into(),
 				text: text.into(),
@@ -3929,14 +3929,14 @@ async fn participate_inner(
 			}
 			pass_work = Some((state.runtime.work.clone(), choice, max_rounds));
 			Route::Passed {
-				from: who.to_string(),
+				from: who.clone(),
 				text: text.into(),
 				choice,
 				max_rounds,
 			}
 		}
 		"work_return" if continue_work => Route::Progress {
-			from: who.to_string(),
+			from: who.clone(),
 			result: content(&input, "result")?.into(),
 			text: text.into(),
 		},
@@ -3963,13 +3963,13 @@ async fn participate_inner(
 			}
 			Route::Answered {
 				request_id: request_id.map(str::to_owned),
-				from: who.to_string(),
+				from: who.clone(),
 				node_task: None,
 				text: text.into(),
 			}
 		}
 		"write_note" => Route::Note {
-			from: who.to_string(),
+			from: who.clone(),
 			thread: written.into(),
 			named: serde_json::from_value(
 				input.get("named").cloned().unwrap_or_else(|| json!([])),
@@ -3977,7 +3977,7 @@ async fn participate_inner(
 			text: text.into(),
 		},
 		"topology_request" => Route::TopologyRequested {
-			from: who.to_string(),
+			from: who.clone(),
 			message: request.ok_or(Error::Forbidden)?,
 			reason: text.into(),
 			request_id: None,
@@ -5616,7 +5616,7 @@ mod tests {
 					"aidash://calm-heron/able-oak-abcd1234",
 				)
 				.unwrap(),
-				content: vec![NoticeText::agent("hi".into())],
+				content: vec![NoticeText::agent("hi")],
 			},
 		);
 		assert!(!is_settled(&state));
@@ -5630,7 +5630,7 @@ mod tests {
 					"aidash://calm-heron/able-oak-abcd1234",
 				)
 				.unwrap(),
-				content: vec![NoticeText::agent("hi".into())],
+				content: vec![NoticeText::agent("hi")],
 			},
 		);
 		assert!(!is_settled(&state));

@@ -905,9 +905,7 @@ pub async fn deliver_notice(f: &Federation, run: Uuid, content: &str, key: &str)
 		&f.store,
 		&mut *tx,
 		run,
-		&[aidash_domain::agent_result::NoticeText::agent(
-			content.into(),
-		)],
+		&[aidash_domain::agent_result::NoticeText::agent(content)],
 		format!("team-notice:test:{key}"),
 		None,
 		None,

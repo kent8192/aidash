@@ -612,9 +612,7 @@ fn retry_replays_inputs_without_reusing_a_previous_attempts_output() {
 		.insert("reader".into(), "stale".into());
 	progress.pending_notices.push(PendingItemNotice {
 		recipient: Some("reader".into()),
-		messages: vec![aidash_domain::agent_result::NoticeText::agent(
-			"corrected".into(),
-		)],
+		messages: vec![aidash_domain::agent_result::NoticeText::agent("corrected")],
 		pieces: Vec::new(),
 	});
 	reset_attempt_progress(&mut progress, true);
@@ -623,9 +621,7 @@ fn retry_replays_inputs_without_reusing_a_previous_attempts_output() {
 	assert_eq!(progress.files["reader"][0].source, source);
 	assert_eq!(
 		progress.pending_notices[0].messages,
-		[aidash_domain::agent_result::NoticeText::agent(
-			"corrected".into()
-		)]
+		[aidash_domain::agent_result::NoticeText::agent("corrected")]
 	);
 	reset_attempt_progress(&mut progress, false);
 	assert!(progress.pending_notices.is_empty());

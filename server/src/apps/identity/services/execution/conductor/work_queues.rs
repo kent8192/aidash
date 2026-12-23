@@ -5776,10 +5776,10 @@ fn participant_request(mut instruction: String, incoming: &str, replacement: boo
 	instruction
 }
 
-/// Words of whoever wrote an item, marked because Aidash's notices stand around them.
+/// Words of the item, marked because Aidash's notices stand around them.
 fn written(text: &str) -> String {
 	Said {
-		by: Writer::Unrecorded,
+		by: Writer::WorkItem,
 		text: text.to_owned(),
 	}
 	.quoted()
@@ -9954,7 +9954,7 @@ mod tests {
 				vec![NoticeText::records(retry.clone())],
 				&[]
 			),
-			(retry, asks)
+			(render_quoted(&[NoticeText::records(retry)]), asks)
 		);
 		// Two Runs that passed the same text on are both named, also without an Ask.
 		let mut passed = aidash_domain::topology::team::Work::default();
@@ -9970,13 +9970,11 @@ mod tests {
 		let (incoming, inputs) = seat_start(&passed, "worker", messages, &pieces);
 		assert!(!incoming.contains("same"));
 		// A note with that text is no work of the seat, so it stays the host's.
-		let (noted, again) = seat_start(
-			&passed,
-			"worker",
-			vec![NoticeText::agent("same".into())],
-			&[],
+		let (noted, again) = seat_start(&passed, "worker", vec![NoticeText::agent("same")], &[]);
+		assert_eq!(
+			(noted, &again),
+			(render_quoted(&[NoticeText::agent("same")]), &inputs)
 		);
-		assert_eq!((noted.as_str(), &again), ("same", &inputs));
 		assert_eq!(
 			inputs,
 			authors.map(|author| StartingInput {
@@ -10050,7 +10048,7 @@ mod tests {
 		exec.initial_work = Some(exec.work.clone());
 		exec.deferred_notices.push(PendingItemNotice {
 			recipient: Some("reviewer".into()),
-			messages: vec![NoticeText::agent("late".into())],
+			messages: vec![NoticeText::agent("late")],
 			pieces: Vec::new(),
 		});
 		exec.participant_outputs
@@ -11642,7 +11640,7 @@ mod tests {
 		let mut exec = ItemExecution::new("p1", 1, entries.clone());
 		exec.pending_notices.push(PendingItemNotice {
 			recipient: Some("reader".into()),
-			messages: vec![NoticeText::agent("Revise".into())],
+			messages: vec![NoticeText::agent("Revise")],
 			pieces: Vec::new(),
 		});
 		cached.executions.insert("p1".into(), exec);

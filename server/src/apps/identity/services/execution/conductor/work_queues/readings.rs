@@ -253,9 +253,7 @@ mod tests {
 		}
 		exec.deferred_notices.push(PendingItemNotice {
 			recipient: Some("a".into()),
-			messages: vec![aidash_domain::agent_result::NoticeText::agent(
-				"compare".into(),
-			)],
+			messages: vec![aidash_domain::agent_result::NoticeText::agent("compare")],
 			pieces: Vec::new(),
 		});
 		for (who, page, expected) in [

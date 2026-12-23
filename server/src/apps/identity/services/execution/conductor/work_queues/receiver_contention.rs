@@ -13,7 +13,7 @@ use aidash_domain::{
 };
 
 fn ready() -> [NoticeText; 1] {
-	[NoticeText::agent("ready".into())]
+	[NoticeText::agent("ready")]
 }
 use reinhardt::db::orm::Model;
 use reinhardt::query::{Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder};
@@ -288,9 +288,7 @@ async fn a_relayed_text_keeps_the_run_that_wrote_it(#[future] database: Database
 			&store,
 			&mut tx,
 			to,
-			&[NoticeText::agent(
-				"Topology Request: a wider review.".into(),
-			)],
+			&[NoticeText::agent("Topology Request: a wider review.")],
 			format!("{TEAM_NOTICE_PREFIX}wq-topo-req:{to}"),
 			participant,
 			None,
@@ -301,7 +299,7 @@ async fn a_relayed_text_keeps_the_run_that_wrote_it(#[future] database: Database
 	let carried = |id: &str, producer, text: &str| CarriedText {
 		id: id.into(),
 		producer: Some(producer),
-		text: NoticeText::agent(text.into()),
+		text: NoticeText::agent(text),
 	};
 	let texts = [
 		carried("asked:1", participant, "Which format?"),
