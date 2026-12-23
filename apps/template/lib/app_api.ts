@@ -56,22 +56,28 @@ export function sanitizeMessage(message: string, viewerToken: string): string {
 
 export function statusForErrorCode(code: string): number {
   switch (code) {
-    case "UNAUTHENTICATED":
     case "UNAUTHORIZED":
       return 401;
     case "FORBIDDEN":
-    case "SCOPE_VIOLATION":
-    case "EFFECT_DENIED":
       return 403;
+    case "REFUSED":
+    case "BUDGET_EXHAUSTED":
+      return 402;
     case "NOT_FOUND":
       return 404;
-    case "VERSION_CONFLICT":
     case "CONFLICT":
+    case "VERSION_CONFLICT":
       return 409;
-    case "INVALID_INPUT":
-    case "VALIDATION_ERROR":
+    case "INVALID":
+    case "UNPROCESSABLE":
     case "RULE_VIOLATION":
+    case "DUPLICATE_KEY":
+    case "BROKEN_REFERENCE":
+    case "QUOTA_EXCEEDED":
       return 422;
+    case "UNAVAILABLE":
+      return 503;
+    case "INTERNAL":
     default:
       return 502;
   }

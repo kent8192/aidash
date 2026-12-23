@@ -11,7 +11,7 @@ pub mod tools;
 
 use super::repository::WriteKey;
 use crate::{Error, Result};
-use aidash_domain::app_api::{AppCallerKind, AppCallerScope};
+use aidash_domain::app_api::{AppApiErrorCode, AppCallerKind, AppCallerScope};
 use aidash_domain::digest::{Sha256Writer, write_canonical_value};
 use aidash_domain::nodes::NodeName;
 use async_graphql::ErrorExtensions;
@@ -21,22 +21,22 @@ use uuid::Uuid;
 /// A GraphQL error whose `extensions.code` names the kind of failure.
 pub fn gql_error(error: Error) -> async_graphql::Error {
 	let code = match &error {
-		Error::Unauthorized | Error::CredentialUnauthorized(_) => "UNAUTHORIZED",
+		Error::Unauthorized | Error::CredentialUnauthorized(_) => AppApiErrorCode::Unauthorized,
 		Error::Forbidden
 		| Error::ForbiddenBecause(_)
 		| Error::CredentialForbidden(_)
-		| Error::AuthorityRefused(_) => "FORBIDDEN",
-		Error::NotFound(_) => "NOT_FOUND",
-		Error::Conflict(_) => "CONFLICT",
-		Error::BudgetExhausted { .. } => "BUDGET_EXHAUSTED",
-		Error::Refused(_) => "REFUSED",
-		Error::Unprocessable(_) => "UNPROCESSABLE",
-		Error::Invalid(_) | Error::InvalidDocument(_) => "INVALID",
-		Error::Unavailable(_) => "UNAVAILABLE",
-		_ => "INTERNAL",
+		| Error::AuthorityRefused(_) => AppApiErrorCode::Forbidden,
+		Error::NotFound(_) => AppApiErrorCode::NotFound,
+		Error::Conflict(_) => AppApiErrorCode::Conflict,
+		Error::BudgetExhausted { .. } => AppApiErrorCode::BudgetExhausted,
+		Error::Refused(_) => AppApiErrorCode::Refused,
+		Error::Unprocessable(_) => AppApiErrorCode::Unprocessable,
+		Error::Invalid(_) | Error::InvalidDocument(_) => AppApiErrorCode::Invalid,
+		Error::Unavailable(_) => AppApiErrorCode::Unavailable,
+		_ => AppApiErrorCode::Internal,
 	};
 	async_graphql::Error::new(error.to_string()).extend_with(|_, ext| {
-		ext.set("code", code);
+		ext.set("code", code.as_str());
 	})
 }
 

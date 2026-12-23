@@ -240,3 +240,30 @@ fn notification_validators_accept_safe_relative_links_and_reject_unsafe_ones() {
 		);
 	}
 }
+
+#[test]
+fn the_shipped_apps_know_every_error_code() {
+	for (app, source) in [
+		(
+			"template",
+			include_str!("../../../../apps/template/lib/app_api.ts"),
+		),
+		(
+			"collection-view",
+			include_str!("../../../../apps/builtin/collection-view/server.ts"),
+		),
+	] {
+		let mapping = source
+			.split("function statusForErrorCode(")
+			.nth(1)
+			.and_then(|rest| rest.split("\n}").next())
+			.unwrap();
+		for code in super::AppApiErrorCode::ALL {
+			assert!(
+				mapping.contains(&format!("case \"{}\":", code.as_str())),
+				"{app} does not map {}",
+				code.as_str()
+			);
+		}
+	}
+}

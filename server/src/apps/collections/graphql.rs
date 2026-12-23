@@ -32,7 +32,7 @@ use crate::{
 	store::Store,
 };
 use aidash_application::collections::RecordWriteOp;
-use aidash_domain::app_api::AppCallerScope;
+use aidash_domain::app_api::{AppApiErrorCode, AppCallerScope};
 use aidash_domain::collections::{
 	AggregateOp, AggregateSpec, ChangeKind, CollectionRuleKind, EvidenceRef, FieldPath,
 	FieldValueType, FilterExpr, GroupBySpec, MAX_VALUE_BYTES, SortDirection, SortSpec,
@@ -57,20 +57,6 @@ pub struct GraphqlContext {
 	pub scope: AppCallerScope,
 	pub call_context: CallContext,
 	pub request_locale: Option<String>,
-}
-
-fn map_app_error(err: Error) -> async_graphql::Error {
-	let code = match err {
-		Error::Forbidden | Error::ForbiddenBecause(_) => "FORBIDDEN",
-		Error::Unauthorized => "UNAUTHORIZED",
-		Error::NotFound(_) => "NOT_FOUND",
-		Error::Conflict(_) => "CONFLICT",
-		Error::Invalid(_) => "INVALID",
-		_ => "INTERNAL",
-	};
-	async_graphql::Error::new(err.to_string()).extend_with(|_, e| {
-		e.set("code", code);
-	})
 }
 
 async fn audit_records_denial(gql: &GraphqlContext, kind: &str, node: &str, reason: &str) {
@@ -101,13 +87,13 @@ async fn enforce_records_read<'a>(
 ) -> async_graphql::Result<RecordsCaller<'a>> {
 	if gql.scope.require_records_read().is_err() {
 		audit_records_denial(gql, "records:read", node, "undeclared_effect").await;
-		return Err(map_app_error(Error::Forbidden));
+		return Err(app_api_script::gql_error(Error::Forbidden));
 	}
 	let node_name = aidash_domain::nodes::NodeName::parse(node)
 		.map_err(|err| invalid_error(err.to_string()))?;
 	if gql.scope.require_node(&node_name).is_err() {
 		audit_records_denial(gql, "records:read", node, "placement_scope").await;
-		return Err(map_app_error(Error::Forbidden));
+		return Err(app_api_script::gql_error(Error::Forbidden));
 	}
 	Ok(RecordsCaller::app(&gql.identity, &gql.call_context, true))
 }
@@ -119,13 +105,13 @@ async fn enforce_records_write<'a>(
 ) -> async_graphql::Result<RecordsCaller<'a>> {
 	if gql.scope.require_records_write().is_err() {
 		audit_records_denial(gql, "records:write", node, "undeclared_effect").await;
-		return Err(map_app_error(Error::Forbidden));
+		return Err(app_api_script::gql_error(Error::Forbidden));
 	}
 	let node_name = aidash_domain::nodes::NodeName::parse(node)
 		.map_err(|err| invalid_error(err.to_string()))?;
 	if gql.scope.require_node(&node_name).is_err() {
 		audit_records_denial(gql, "records:write", node, "placement_scope").await;
-		return Err(map_app_error(Error::Forbidden));
+		return Err(app_api_script::gql_error(Error::Forbidden));
 	}
 	let selection = ctx.field();
 	let reads_existing = selection.selection_set().any(|field| match field.name() {
@@ -169,7 +155,7 @@ fn write_context(
 			)
 		})
 		.transpose()
-		.map_err(map_app_error)?;
+		.map_err(app_api_script::gql_error)?;
 	Ok(CallContext {
 		write_key,
 		..gql.call_context.clone()
@@ -834,11 +820,13 @@ fn invalid_error(message: impl Into<String>) -> async_graphql::Error {
 }
 
 fn map_error(err: CollectionsError) -> async_graphql::Error {
-	let message = err.to_string();
-	let code = match err.code() {
-		Some(code) => code.as_str(),
-		None => "INTERNAL",
+	let code = err.code();
+	let err = match err {
+		CollectionsError::Server(err) if code.is_none() => return app_api_script::gql_error(err),
+		err => err,
 	};
+	let message = err.to_string();
+	let code = code.map_or(AppApiErrorCode::Internal.as_str(), |code| code.as_str());
 	let details = err.details().cloned();
 	async_graphql::Error::new(message).extend_with(|_, e| {
 		e.set("code", code);
@@ -1308,7 +1296,7 @@ impl RecordVersionObject {
 		let value =
 			aidash_data::load_run_for_version(&gql.federation, &gql.identity, &gql.scope, run_id)
 				.await
-				.map_err(map_app_error)?;
+				.map_err(app_api_script::gql_error)?;
 		Ok(value.map(Into::into))
 	}
 
@@ -1326,7 +1314,7 @@ impl RecordVersionObject {
 			&self.parsed_evidence,
 		)
 		.await
-		.map_err(map_app_error)?;
+		.map_err(app_api_script::gql_error)?;
 		Ok(items.into_iter().map(Into::into).collect())
 	}
 }
@@ -1434,14 +1422,17 @@ impl QueryRoot {
 		if let Some(placement_id) = placement.placement_id() {
 			let mut access = open_app_access(&gql.store, &gql.identity)
 				.await
-				.map_err(map_app_error)?;
+				.map_err(app_api_script::gql_error)?;
 			let row_res = crate::apps::tenant_apps::repository::get_placement(
 				&mut **access.tx,
 				&gql.identity.tenant,
 				placement_id,
 			)
 			.await;
-			let row = access.finish(row_res).await.map_err(map_app_error)?;
+			let row = access
+				.finish(row_res)
+				.await
+				.map_err(app_api_script::gql_error)?;
 			return Ok(row.map(|row| PlacementSettingsObject {
 				placement_id: Some(ID(row.spec.id.to_string())),
 				node: row.spec.node.map(|node| node.to_string()),
@@ -1474,7 +1465,7 @@ impl QueryRoot {
 		let params = parse_aidash_params(ctx, node, filter, sort, limit, offset)?;
 		let page = aidash_data::list_tasks(&gql.federation, &gql.identity, &gql.scope, &params)
 			.await
-			.map_err(map_app_error)?;
+			.map_err(app_api_script::gql_error)?;
 		Ok(AidashTaskPageObject::from(page))
 	}
 
@@ -1491,7 +1482,7 @@ impl QueryRoot {
 		let params = parse_aidash_params(ctx, node, filter, sort, limit, offset)?;
 		let page = aidash_data::list_runs(&gql.federation, &gql.identity, &gql.scope, &params)
 			.await
-			.map_err(map_app_error)?;
+			.map_err(app_api_script::gql_error)?;
 		Ok(AidashRunPageObject::from(page))
 	}
 
@@ -1506,7 +1497,7 @@ impl QueryRoot {
 		let gql = ctx.data::<GraphqlContext>()?;
 		let report = aidash_data::work_report(&gql.federation, &gql.identity, &gql.scope, &node)
 			.await
-			.map_err(map_app_error)?;
+			.map_err(app_api_script::gql_error)?;
 		Ok(Json(report))
 	}
 
@@ -1536,7 +1527,7 @@ impl QueryRoot {
 			},
 		)
 		.await
-		.map_err(map_app_error)?;
+		.map_err(app_api_script::gql_error)?;
 		Ok(AidashDriveObject::from(value))
 	}
 
@@ -1559,7 +1550,7 @@ impl QueryRoot {
 			ctx.look_ahead().field("agents").exists(),
 		)
 		.await
-		.map_err(map_app_error)?;
+		.map_err(app_api_script::gql_error)?;
 		Ok(AidashPeopleObject::from(value))
 	}
 
@@ -1586,7 +1577,7 @@ impl QueryRoot {
 			parse_non_negative(firing_offset, "firingOffset")?,
 		)
 		.await
-		.map_err(map_app_error)?;
+		.map_err(app_api_script::gql_error)?;
 		Ok(AidashDutyPageObject::from(page))
 	}
 
@@ -1603,7 +1594,7 @@ impl QueryRoot {
 		let params = parse_aidash_params(ctx, node, filter, sort, limit, offset)?;
 		let page = aidash_data::list_decisions(&gql.federation, &gql.identity, &gql.scope, &params)
 			.await
-			.map_err(map_app_error)?;
+			.map_err(app_api_script::gql_error)?;
 		Ok(AidashDecisionPageObject::from(page))
 	}
 
@@ -1620,7 +1611,7 @@ impl QueryRoot {
 		let params = parse_aidash_params(ctx, node, filter, sort, limit, offset)?;
 		let page = aidash_data::list_spend(&gql.federation, &gql.identity, &gql.scope, &params)
 			.await
-			.map_err(map_app_error)?;
+			.map_err(app_api_script::gql_error)?;
 		Ok(AidashSpendPageObject::from(page))
 	}
 
@@ -1642,7 +1633,7 @@ impl QueryRoot {
 			},
 		)
 		.await
-		.map_err(map_app_error)?;
+		.map_err(app_api_script::gql_error)?;
 		Ok(AidashSettingsObject::from(value))
 	}
 
@@ -1660,7 +1651,7 @@ impl QueryRoot {
 			parsed_limit,
 		)
 		.await
-		.map_err(map_app_error)?;
+		.map_err(app_api_script::gql_error)?;
 		Ok(items.into_iter().map(AppNotificationObject::from).collect())
 	}
 
@@ -1940,7 +1931,7 @@ impl MutationRoot {
 			link.as_deref(),
 		)
 		.await
-		.map_err(map_app_error)?;
+		.map_err(app_api_script::gql_error)?;
 		Ok(AppNotificationObject::from(notice))
 	}
 
@@ -1954,7 +1945,7 @@ impl MutationRoot {
 		let notice_id = parse_uuid(&id, "id")?;
 		aidash_data::mark_notification_read(&gql.federation, &gql.identity, &gql.scope, notice_id)
 			.await
-			.map_err(map_app_error)
+			.map_err(app_api_script::gql_error)
 	}
 
 	async fn create_collection(
@@ -2578,7 +2569,7 @@ pub async fn graphql(
 				"data": null,
 				"errors": [{
 					"message": format!("failed to serialize GraphQL response: {err}"),
-					"extensions": { "code": "INTERNAL" }
+					"extensions": { "code": AppApiErrorCode::Internal.as_str() }
 				}]
 			});
 			return Ok(Response::ok()
