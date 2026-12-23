@@ -350,6 +350,10 @@ pub enum PodFault {
 	// The Task Pod and the Scratch Space volume.
 	TaskPodPlacementChanged,
 	TaskPodStopped,
+	/// The file helper stopped during a call that only reads.
+	FileReadFailed {
+		words: String,
+	},
 	VolumeChangedBeforePatch,
 	// Commands, Python and processes.
 	Runner {
@@ -476,6 +480,7 @@ impl PodFault {
 			Self::SearchStalled { .. }
 			| Self::TaskPodPlacementChanged
 			| Self::TaskPodStopped
+			| Self::FileReadFailed { .. }
 			| Self::CapabilitiesDisabled
 			| Self::TaskCapacityExhausted
 			| Self::SpaceBaseStagingStalled
@@ -1078,6 +1083,14 @@ impl PodFault {
 				statement!("The Task Pod stopped before the read, so nothing was read."),
 				MaySucceed,
 			),
+			Self::FileReadFailed { words } => Row::new(
+				Conflict,
+				format!("FILE_HELPER_FAILED: {words}. The call only read, so nothing was changed."),
+				agent_code!("file_helper_failed"),
+				statement!("The file helper stopped while reading. A read changes nothing."),
+				MaySucceed,
+			)
+			.quoting(QuoteAuthor::Service, words),
 			Self::VolumeChangedBeforePatch => Row::new(
 				Conflict,
 				"SCRATCH_VOLUME_CHANGED: The Scratch Space volume changed before the patch reached it, and the patch was not applied. The current file content is what the volume holds now.",

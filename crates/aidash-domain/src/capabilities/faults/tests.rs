@@ -463,6 +463,14 @@ fn words() -> String {
 	MAY
 )]
 #[case(
+	PodFault::FileReadFailed { words: "exec dropped".into() },
+	FaultKind::Conflict,
+	"file_helper_failed",
+	"FILE_HELPER_FAILED: exec dropped. The call only read, so nothing was changed.",
+	"The file helper stopped while reading. A read changes nothing.",
+	MAY
+)]
+#[case(
 	PodFault::VolumeChangedBeforePatch,
 	FaultKind::Conflict,
 	"scratch_volume_changed",

@@ -66,7 +66,23 @@ fn retried_read_error(error: ExecutionPodError) -> Error {
 	if unavailable(&error) {
 		return PodFault::TaskPodStopped.into();
 	}
-	retried_error(error)
+	if stale(&error) {
+		return PodFault::TaskPodPlacementChanged.into();
+	}
+	read_error(error)
+}
+
+/// The error of a call that only reads. A helper that stopped changed nothing, which
+/// [`tool_error`] cannot say, since a write's helper may have.
+fn read_error(error: ExecutionPodError) -> Error {
+	match error {
+		ExecutionPodError::Remote {
+			code: ExecutionPodErrorCode::FileHelperFailed,
+			message,
+			..
+		} => PodFault::FileReadFailed { words: message }.into(),
+		error => tool_error(error),
+	}
 }
 
 /// Make a Runner call; a stopped or replaced Pod is started once and the call
@@ -80,10 +96,11 @@ macro_rules! in_pod {
 			$outside,
 			$context,
 			$call,
-			crate::capabilities::pod::files::retried_error
+			crate::capabilities::pod::files::retried_error,
+			crate::capabilities::pod::tool_error
 		)
 	};
-	($outside:expr, $context:expr, $call:expr, $after_ensure:path) => {
+	($outside:expr, $context:expr, $call:expr, $after_ensure:path, $first:path) => {
 		match $call.await {
 			Err(error)
 				if crate::capabilities::pod::files::unavailable(&error)
@@ -94,7 +111,7 @@ macro_rules! in_pod {
 					.map_err(crate::capabilities::pod::files::retried_error)?;
 				$call.await.map_err($after_ensure)
 			}
-			other => other.map_err(crate::capabilities::pod::tool_error),
+			other => other.map_err($first),
 		}
 	};
 }
@@ -169,7 +186,8 @@ pub async fn read(
 		outside,
 		context,
 		context.runtime.file_read(outside, &request),
-		retried_read_error
+		retried_read_error,
+		read_error
 	)?;
 	let bytes = STANDARD.decode(&chunk.data).map_err(|_| {
 		Error::upstream(
@@ -232,7 +250,8 @@ pub async fn manifest_page(
 		outside,
 		context,
 		context.runtime.file_manifest(outside, request),
-		retried_read_error
+		retried_read_error,
+		read_error
 	)
 }
 
@@ -342,7 +361,8 @@ pub async fn read_part_bounded(
 		outside,
 		context,
 		context.runtime.file_read(outside, &input),
-		retried_read_error
+		retried_read_error,
+		read_error
 	)?;
 	let block = STANDARD.decode(chunk.data).map_err(|_| {
 		Error::upstream(
@@ -459,7 +479,8 @@ pub async fn search(
 		outside,
 		context,
 		context.runtime.file_search(outside, &request),
-		retried_read_error
+		retried_read_error,
+		read_error
 	)?;
 	let (page, cut) = within_bytes(
 		found.matches.iter().map(|item| {
