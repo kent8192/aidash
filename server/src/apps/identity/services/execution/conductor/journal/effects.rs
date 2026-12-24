@@ -217,6 +217,22 @@ async fn reserve_effects(
 	Ok(protected)
 }
 
+/// Whether `run` failed and only has to record that its Task has ended. Its
+/// report can be what settles an item for good, so a stop would change the row
+/// under the worker that reports, and that worker would lose its lease. The
+/// Run ends by itself. A paused Run does not, so it is still stopped.
+pub(super) async fn reports_ended_task(
+	tx: &mut dyn TransactionExecutor,
+	run: &crate::domain::Run,
+) -> Result<bool> {
+	Ok(run.control == RunControl::Active
+		&& run.state.failure_delivery()
+		&& goals::task(tx, run.task_id, false)
+			.await?
+			.status
+			.is_terminal())
+}
+
 pub(crate) async fn apply_effects(
 	tx: &mut dyn TransactionExecutor,
 	store: &crate::store::Store,
@@ -257,6 +273,7 @@ pub(crate) async fn apply_stop(
 				let current = RunInput::queue_receiver(tx, *run).await?;
 				if !current.metadata().phase.is_terminal()
 					&& current.control != RunControl::Cancelled
+					&& !reports_ended_task(tx, &current).await?
 					&& !interventions::protected(tx, &current, parent).await?
 				{
 					store
