@@ -175,7 +175,9 @@ pub trait SelectedMediaScope: Send {
 	}
 	/// A selected file's bytes, for an adapter that resolves it to no handle.
 	async fn read(&mut self, _file: Uuid) -> Result<Vec<u8>> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	/// Resolve a Thread Attachment under current message authority, or None if deleted.
 	async fn thread_attachment(

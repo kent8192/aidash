@@ -502,8 +502,6 @@ async fn memory_amend_confirmation_and_source_boundary(
 						topology_max_rounds: 32,
 						disabled_preinstalled_tools: Some(json!(["aidash.memory_edit"]).into()),
 						task_pod: None,
-						journal_archive: None,
-						journal_archive_days: None,
 						revision: 1,
 						updated_at: chrono::Utc::now(),
 						updated_by: "alice".into(),

@@ -15,12 +15,11 @@ use crate::{
 use aidash_domain::capabilities::extraction::{
 	PAGE_IMAGE_DPI, PAGE_IMAGE_MEDIA_TYPE, PageTarget, PageView,
 };
-use aidash_domain::tool::ReceiptRefusal;
 use aidash_domain::{
 	RunMetadata,
 	capabilities::{
 		errors::CapabilityError,
-		faults::{Moved, OversizedResult, PodCause, PodEnd, PodFault, RuntimeGap, SearchSource},
+		faults::{Moved, PodEnd, PodFault, RuntimeGap, SearchSource},
 		files::*,
 		operations::{FileScope, MountedFile as FileEntry},
 		sessions::Area,

@@ -19,7 +19,7 @@ use aidash_application::{
 		stored::{Attempt, StoredAnswer, StoredQuery},
 	},
 	ports::capabilities::files::{
-		Action, FileScopePort, Limits, PatchClaims, PendingPatch, SeatFile, SeatPart, VerifiedFile,
+		Action, FileScopePort, Limits, PatchClaims, PendingPatch, SeatFile, SeatPart,
 		VolumeIdentity,
 	},
 	tenancy::TenancyScope,

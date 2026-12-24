@@ -368,7 +368,7 @@ async fn memory_lookup_refuses_a_withdrawn_revision_and_reads_the_current_one(
 		)
 		.await
 	};
-	assert!(matches!(read(1).await, Err(Error::Forbidden)));
+	assert!(matches!(read(1).await, Err(Error::ForbiddenBecause(_))));
 	assert_eq!(read(2).await.unwrap()["text"], "current");
 }
 
@@ -396,7 +396,10 @@ async fn memory_lookup_and_recheck_follow_the_ledger_after_a_restored_backup(
 	f.withdraw(unshared, SourceRevocationKind::Unshare { grant_id }, true)
 		.await;
 	for path in ["erased", "unshared"] {
-		assert!(matches!(read(path).await, Err(Error::Forbidden)), "{path}");
+		assert!(
+			matches!(read(path).await, Err(Error::ForbiddenBecause(_))),
+			"{path}"
+		);
 	}
 	let found = f
 		.lookup("memory_grep", json!({"scope":"tenant","query":"secret"}))
