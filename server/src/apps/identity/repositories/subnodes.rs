@@ -870,13 +870,14 @@ async fn check_admission(
 	hold: bool,
 ) -> crate::Result<()> {
 	use crate::apps::execution::models::subnodes::SubnodeMemberRecord;
-	let mut subnode_query = Query::select();
-	subnode_query
-		.column(ColumnRef::Asterisk)
-		.from(Alias::new("subnodes"))
-		.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
-		.and_where(Expr::col("thread_id").eq(Expr::value(task.thread_id)));
 	let subnode = if hold {
+		// orm-query-exception: the same statement also locks the row.
+		let mut subnode_query = Query::select();
+		subnode_query
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new("subnodes"))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.and_where(Expr::col("thread_id").eq(Expr::value(task.thread_id)));
 		lock_order::queries::query_optional_model::<SubnodeRecord>(
 			&mut *tx,
 			LockResource::Subnodes,
