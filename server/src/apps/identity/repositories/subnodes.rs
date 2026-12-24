@@ -837,20 +837,35 @@ pub(crate) async fn usable_tool_bindings(
 }
 
 /// A Task in a Subnode can only originate from its creator or a current member,
-/// and may only run as a current member. The row lock serializes admission with
-/// removal and dissolution, including HTTP claims outside the worker path.
+/// and may only run as a current member. Admission starts with this unlocked
+/// check, because the catalog it reads next ranks before the Subnode (ADR 0256).
+/// [`hold_admission`] repeats it under the row lock.
 pub(crate) async fn require_admission(
 	access: &mut Access,
 	task: &aidash_domain::Task,
 	target: &EntityRef,
 ) -> crate::Result<()> {
+	check_admission(access, task, target, false).await
+}
+
+/// [`require_admission`] under the Subnode's row lock, once the Task is claimed.
+/// The lock serializes admission with removal and dissolution, including HTTP
+/// claims outside the worker path.
+pub(crate) async fn hold_admission(
+	access: &mut Access,
+	task: &aidash_domain::Task,
+	target: &EntityRef,
+) -> crate::Result<()> {
+	check_admission(access, task, target, true).await
+}
+
+async fn check_admission(
+	access: &mut Access,
+	task: &aidash_domain::Task,
+	target: &EntityRef,
+	hold: bool,
+) -> crate::Result<()> {
 	use crate::apps::execution::models::subnodes::SubnodeMemberRecord;
-	if target.id == aidash_domain::tool::conductor::ID
-		&& !crate::apps::workspaces::models::Thread::lock_for_task(&mut **access.tx, task.thread_id)
-			.await?
-	{
-		return Err(crate::Error::Forbidden);
-	}
 	let tenant = access.identity.tenant.clone();
 	let mut subnode_query = Query::select();
 	subnode_query
@@ -858,16 +873,26 @@ pub(crate) async fn require_admission(
 		.from(Alias::new("subnodes"))
 		.and_where(Expr::col("tenant").eq(Expr::value(tenant.clone())))
 		.and_where(Expr::col("thread_id").eq(Expr::value(task.thread_id)));
-	let Some(subnode) = lock_order::queries::query_optional_model::<SubnodeRecord>(
-		access.tx.native_mut(),
-		LockResource::Subnodes,
-		vec![LockKey::Uuid(task.thread_id)],
-		LockMode::Update,
-		None,
-		subnode_query,
-	)
-	.await?
-	else {
+	let subnode = if hold {
+		lock_order::queries::query_optional_model::<SubnodeRecord>(
+			access.tx.native_mut(),
+			LockResource::Subnodes,
+			vec![LockKey::Uuid(task.thread_id)],
+			LockMode::Update,
+			None,
+			subnode_query,
+		)
+		.await?
+	} else {
+		SubnodeRecord::objects()
+			.filter(SubnodeRecord::field_tenant().eq(tenant.clone()))
+			.filter(SubnodeRecord::field_thread_id().eq(task.thread_id))
+			.all_with_executor(access.tx.native_mut())
+			.await
+			.map_err(reinhardt::core::exception::Error::from)?
+			.pop()
+	};
+	let Some(subnode) = subnode else {
 		return Ok(());
 	};
 	if subnode.state != "active" {
