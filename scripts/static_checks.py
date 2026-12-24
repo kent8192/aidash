@@ -2622,6 +2622,7 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("enterprise/server/src/billing/views.rs", "tiers"): 1,
     ("enterprise/server/src/billing/views.rs", "usage"): 1,
     ("enterprise/server/src/billing/views.rs", "usage_csv"): 1,
+    ("enterprise/server/src/gcip/views.rs", "exchange"): 1,
     ("enterprise/server/src/gcip/views.rs", "transaction"): 1,
     ("enterprise/server/src/lib.rs", "services"): 1,
     ("server/src/apps/collections/drive_content.rs", "drive_content"): 1,
