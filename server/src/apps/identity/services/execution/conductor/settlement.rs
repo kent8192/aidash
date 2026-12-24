@@ -101,7 +101,7 @@ pub(crate) struct LockedCard {
 /// Team tools and stops lock the Card before member Tasks and Runs. A
 /// simultaneous cancellation must follow the same order, before any event.
 pub(crate) async fn lock_card(
-	tx: &mut dyn TransactionExecutor,
+	tx: &mut native::Transaction,
 	task: Uuid,
 ) -> Result<Option<LockedCard>> {
 	let card: Option<Uuid> = native::query_scalar(
@@ -118,7 +118,7 @@ pub(crate) async fn lock_card(
 			.and_where(Expr::col(("tasks", "id")).eq(Expr::value(task)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_optional(&mut *tx)
+	.scalar_optional(&mut **tx)
 	.await?
 	.flatten();
 	let Some(card) = card else {
@@ -127,7 +127,7 @@ pub(crate) async fn lock_card(
 	let Some(tenant) = lock_card_thread(tx, card).await? else {
 		return Ok(None);
 	};
-	let Some(team) = super::journal::read(tx, card).await? else {
+	let Some(team) = super::journal::read(&mut **tx, card).await? else {
 		return Ok(None);
 	};
 	Ok(Some(LockedCard { card, tenant, team }))
@@ -138,18 +138,26 @@ pub(crate) async fn lock_card(
 /// writes share it too (guard_conducted_task_write, execution 0315).
 /// Settlement can be reached with another Run already held; a cycle through
 /// that Run ends as a deadlock error, which the transaction owner retries.
+///
+/// What settles can go on to a member at once, and that checks the member's
+/// authority. The policy is therefore held before the Card (ADR 0256).
 pub(crate) async fn lock_card_thread(
-	tx: &mut dyn TransactionExecutor,
+	tx: &mut native::Transaction,
 	card: Uuid,
 ) -> Result<Option<String>> {
-	if !crate::apps::execution::models::CardHead::lock_ordered(tx, card).await? {
+	let Some(tenant) = crate::apps::workspaces::models::Thread::tenant_in(&mut **tx, card).await?
+	else {
+		return Ok(None);
+	};
+	crate::authorization::Authorization::hold(tx, &tenant).await?;
+	if !crate::apps::execution::models::CardHead::lock_ordered(&mut **tx, card).await? {
 		return Ok(None);
 	}
 	crate::database::contention::row(
 		"threads",
 		card,
 		crate::database::lock_order::scalar_optional(
-			tx,
+			&mut **tx,
 			crate::database::lock_order::LockResource::Threads,
 			vec![crate::database::lock_order::LockKey::Uuid(card)],
 			crate::database::lock_order::LockMode::Share,
@@ -731,7 +739,7 @@ mod tests {
 		)
 		.await
 		.unwrap();
-		let locked = lock_card(&mut *tx, delegated.id).await.unwrap();
+		let locked = lock_card(&mut tx, delegated.id).await.unwrap();
 		let end = ended(
 			&store,
 			&mut tx,
@@ -988,7 +996,7 @@ mod tests {
 
 		let mut tx = store.pool.begin(&scope).await.unwrap();
 		// Task settlement normally precedes the terminal phase write.
-		let locked = lock_card(&mut *tx, holder_task.id).await.unwrap().unwrap();
+		let locked = lock_card(&mut tx, holder_task.id).await.unwrap().unwrap();
 		assert!(!locked.team.state.members["holder"].run_ended);
 		let updated_holder = goals::task(&mut *tx, holder_task.id, false).await.unwrap();
 		let completion =
@@ -1016,7 +1024,7 @@ mod tests {
 		)
 		.await
 		.unwrap();
-		let locked = lock_card(&mut *tx, holder_task.id)
+		let locked = lock_card(&mut tx, holder_task.id)
 			.await
 			.unwrap()
 			.expect("locked card");
@@ -1363,7 +1371,7 @@ mod tests {
 		// both before and after this owner has published an event.
 		let mut holder = store.pool.begin(&scope).await.unwrap();
 		assert!(
-			lock_card(&mut *holder, peer_task.id)
+			lock_card(&mut holder, peer_task.id)
 				.await
 				.unwrap()
 				.is_some()
@@ -1439,7 +1447,7 @@ mod tests {
 			check.rollback().await.unwrap();
 		}
 		let mut tx = store.pool.begin(&scope).await.unwrap();
-		let locked = lock_card(&mut *tx, holder_task.id)
+		let locked = lock_card(&mut tx, holder_task.id)
 			.await
 			.unwrap()
 			.expect("locked card");

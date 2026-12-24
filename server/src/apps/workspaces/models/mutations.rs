@@ -31,6 +31,20 @@ impl Thread {
 		.map(|_| ())
 	}
 
+	/// The Tenant that owns the Thread, read without a lock.
+	pub(crate) async fn tenant_in(
+		tx: &mut dyn TransactionExecutor,
+		id: Uuid,
+	) -> Result<Option<String>> {
+		Ok(Self::objects()
+			.filter(Self::field_id().eq(id))
+			.all_with_executor(tx)
+			.await
+			.map_err(FrameworkError::from)?
+			.pop()
+			.map(|thread| thread.tenant))
+	}
+
 	/// [`Self::lock_existing`] for work that only needs the Thread to stay. A
 	/// transaction that created a Task in it holds the row already, in a weaker
 	/// mode that others share. That mode keeps a deletion out as well, and

@@ -92,7 +92,7 @@ async fn reserve_effects(
 	use crate::apps::execution::repositories::{store::finalization, subnodes};
 	use crate::database::{lock_order::SortedIds, native};
 	use reinhardt::query::{
-		Alias, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	};
 
 	let mut tasks = BTreeSet::new();
@@ -163,32 +163,10 @@ async fn reserve_effects(
 		}
 		let sorted_cards = SortedIds::new(card_threads);
 		CardHead::lock_all_ordered(&mut *tx, sorted_cards.iter().copied()).await?;
-		// Pre-lock Threads (1560) at NoKeyUpdate matching
-		// stops::stop_thread_and_planned_subnodes so finalization::task's
-		// KeyShare check never triggers a KeyShare -> NoKeyUpdate upgrade.
-		if !sorted_cards.is_empty() {
-			crate::database::lock_order::scalar_all::<Uuid>(
-				&mut *tx,
-				crate::database::lock_order::LockResource::Threads,
-				sorted_cards
-					.iter()
-					.copied()
-					.map(crate::database::lock_order::LockKey::Uuid)
-					.collect(),
-				crate::database::lock_order::LockMode::NoKeyUpdate,
-				Some(crate::database::lock_order::NonBlocking::Nowait),
-				Query::select()
-					.column(Alias::new("id"))
-					.from(Alias::new("threads"))
-					.and_where(
-						Expr::col(Alias::new("id"))
-							.is_in(sorted_cards.iter().copied().map(Expr::value)),
-					)
-					.order_by(Alias::new("id"), Order::Asc)
-					.to_owned(),
-			)
-			.await?;
-		}
+		// Hold Threads (1560) as stops::stop_thread_and_planned_subnodes does, so
+		// finalization::task's KeyShare check never triggers a KeyShare ->
+		// NoKeyUpdate upgrade.
+		super::super::stops::hold_card_threads(&mut *tx, &sorted_cards).await?;
 	}
 	let mut protected = BTreeSet::new();
 	let mut inboxes = Vec::new();

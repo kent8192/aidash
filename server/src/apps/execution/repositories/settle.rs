@@ -1500,11 +1500,8 @@ async fn claim(
 ) -> Result<Claim> {
 	// complete_in shares the Card's Thread row. A participant works in another
 	// Thread, so take the Card's here, before the Task and the request.
-	crate::authorization::execution::conductor::settlement::lock_card(
-		&mut **tx,
-		discovered.task_id,
-	)
-	.await?;
+	crate::authorization::execution::conductor::settlement::lock_card(tx, discovered.task_id)
+		.await?;
 	let task = super::store::finalization::task(&mut **tx, discovered.task_id).await?;
 	let (control, revision, waiting): (String, i64, bool) = {
 		let mut run_query = Query::select();
@@ -2055,9 +2052,10 @@ pub(crate) fn start(federation: crate::federation::Federation, scope: TenancySco
 	let Some(turn) = Turn::take(card) else { return };
 	tokio::spawn(async move {
 		let _turn = turn;
-		crate::database::provider_io::run_root(async |outside| {
+		// A spawned task has no owner of its caller's to lend the root from.
+		crate::database::run_owner(crate::database::run_root(async |outside| {
 			settle_and_dispatch(outside, &federation, &scope, card).await;
-		})
+		}))
 		.await;
 	});
 }
