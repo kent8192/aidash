@@ -2066,7 +2066,7 @@ async fn deliver_if_booked(
 				duty_id,
 				event_id,
 				EventOutcome::Failed,
-				Some(error.to_string()),
+				Some(super::duties::recorded_reason(&error)),
 			)
 			.await?;
 			Ok(true)
@@ -2309,7 +2309,7 @@ async fn advance_head_event(
 				duty_id,
 				event_id,
 				EventOutcome::Failed,
-				Some(error.to_string()),
+				Some(super::duties::recorded_reason(&error)),
 			)
 			.await
 		}
