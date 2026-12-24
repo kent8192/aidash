@@ -2483,24 +2483,28 @@ impl ExecutionEnvironment for Environment<'_> {
 	}
 	async fn close_plugin_sessions(&self, outside: &mut aidash_application::OutsideTx, run: Uuid) {
 		use aidash_application::ports::tools::PluginSessions;
-		// The Run's Agent Browser ends with it and its state is saved for the person (ADR 0164).
-		// It closes first: closing stdio sessions stops every Runner MCP session of the Run,
-		// the browser's supervisor included, and its state could no longer be exported.
-		self.federation
-			.store
-			.browser_sessions
-			.close(outside, run)
+		let store = &self.federation.store;
+		let close = async |outside: &mut aidash_application::OutsideTx| {
+			// The Run's Agent Browser ends with it and its state is saved for the person (ADR 0164).
+			// It closes first: closing stdio sessions stops every Runner MCP session of the Run,
+			// the browser's supervisor included, and its state could no longer be exported.
+			store.browser_sessions.close(outside, run).await;
+			store.plugin_sessions.close(outside, run).await;
+			store.stdio_sessions.close(outside, run).await;
+		};
+		let Some(authority) = &self.authority else {
+			return close(outside).await;
+		};
+		// A step whose MCP call fails closes them while it holds its authority
+		// lease. Ending a session is a request, so the lease is given up for it.
+		let closed = authority
+			.guard
+			.authority()
+			.outside_transaction(outside, close)
 			.await;
-		self.federation
-			.store
-			.plugin_sessions
-			.close(outside, run)
-			.await;
-		self.federation
-			.store
-			.stdio_sessions
-			.close(outside, run)
-			.await;
+		if let Err(error) = closed {
+			tracing::warn!(%run, %error, "authority was not taken back after closing sessions");
+		}
 	}
 	async fn approval_decider(
 		&self,
