@@ -1,5 +1,5 @@
 //! Tenant App manifest schema matching built-in and Marketplace `app.json` packages (#1658).
-use super::cdn::CdnDependency;
+use super::{agents::AppAgent, cdn::CdnDependency};
 use crate::{
 	Result,
 	app_api::{DeclaredEffect, DeclaredEffects},
@@ -143,6 +143,9 @@ pub struct AppManifest {
 	pub static_dir: String,
 	#[serde(default)]
 	pub declared_effects: Vec<String>,
+	/// The Agents the app asks, named or left to its approver (#1658 d46).
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub agents: Vec<AppAgent>,
 	#[serde(default)]
 	pub bundled_tools: Vec<BundledToolManifest>,
 	#[serde(default)]
@@ -170,9 +173,14 @@ impl AppManifest {
 		Ok(DeclaredEffects::new(parsed))
 	}
 
-	/// Union of the app's own Declared Effects and those of every bundled Script tool.
+	/// Union of the app's own Declared Effects, the Agents it names and the effects
+	/// of every bundled Script tool. Places left to the approver are not in it.
 	pub fn effective_declared_effects(&self) -> Result<DeclaredEffects> {
 		let mut effects = self.parse_declared_effects()?;
+		for agent in self.agents.iter().filter_map(|place| place.agent.as_ref()) {
+			let named = DeclaredEffect::parse(&format!("agent:{agent}"))?;
+			effects = effects.union(&DeclaredEffects::new([named]));
+		}
 		for tool in &self.bundled_tools {
 			effects = effects.union(&tool.parse_declared_effects()?);
 		}

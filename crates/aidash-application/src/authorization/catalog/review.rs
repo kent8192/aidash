@@ -12,6 +12,7 @@ use crate::{
 	registry::system,
 };
 use aidash_domain::{
+	apps::{AppAgent, ChosenAgents, choose_agents},
 	identity::catalog::{ApprovalScope, CatalogRestriction, validate_revision},
 	nodes::NodeName,
 	registry::{EntityRef, Entry, Localized, rules::digest},
@@ -51,6 +52,66 @@ pub struct ReviewInstallation {
 	pub digest: String,
 	pub expected_activation_revision: i64,
 	pub active_revision: Option<i64>,
+}
+
+/// An Agent an app version asks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AppReviewAgent {
+	/// Names the place that asks it.
+	pub id: String,
+	pub purpose: String,
+	/// The Agent the app names. Absent, the approver chooses.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub agent: Option<String>,
+	/// The choice made for this or an earlier version. It stays.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub kept: Option<String>,
+}
+
+/// What one Script tool an app brings may do.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AppReviewTool {
+	pub name: String,
+	pub description: String,
+	pub effects: Vec<String>,
+}
+
+/// Everything an app version may do once approved (#1658 d43). It names no
+/// source code, difference or test result.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AppReview {
+	/// What the app's own server and page may do.
+	pub effects: Vec<String>,
+	/// The Nodes it may reach. Absent, every Node its Placement and viewer allow.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub nodes: Option<Vec<String>>,
+	pub agents: Vec<AppReviewAgent>,
+	/// The built-in Agents a place may be given without an approval, when the
+	/// approver has a place to fill.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub builtin_agents: Vec<String>,
+	pub tools: Vec<AppReviewTool>,
+}
+
+impl AppReview {
+	/// The Agents of the version once the approver chose `given`.
+	fn settle(&self, given: &ChosenAgents) -> Result<ChosenAgents> {
+		let places: Vec<AppAgent> = self
+			.agents
+			.iter()
+			.map(|place| AppAgent {
+				id: place.id.clone(),
+				purpose: place.purpose.clone(),
+				agent: place.agent.clone(),
+			})
+			.collect();
+		let kept = self
+			.agents
+			.iter()
+			.filter_map(|place| Some((place.id.clone(), place.kept.clone()?)))
+			.collect();
+		Ok(choose_agents(&places, &kept, given)?)
+	}
 }
 
 /// One exact definition in the reviewed closure.
@@ -98,6 +159,9 @@ pub struct ReviewItem {
 	/// An existing restriction would gain consumers.
 	pub widen: bool,
 	pub installation: Option<ReviewInstallation>,
+	/// Everything an app version may do, for an item that is one.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub app: Option<AppReview>,
 }
 
 impl ReviewItem {
@@ -137,6 +201,9 @@ pub struct ReviewApproval {
 	pub provider_warning_acknowledged: bool,
 	pub digest: String,
 	pub expected_revision: i64,
+	/// The Agents for the places an app leaves open, by place.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub agents: ChosenAgents,
 	/// An omitted restriction keeps the stored one; empty clears it.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub restriction: Option<CatalogRestriction>,
@@ -193,6 +260,18 @@ pub struct ReviewPlan {
 	/// Definitions the same submission approves by activation.
 	pub satisfied_by_activation: BTreeSet<(String, String)>,
 	pub activated: BTreeSet<(String, String)>,
+}
+
+/// The digest of what an approver decides on. An app's stored definition also
+/// records its own approval, which must not make the review it answers stale.
+fn reviewed_digest(entry: &Entry) -> Result<String> {
+	let mut definition = serde_json::to_value(entry)?;
+	if entry.kind == aidash_domain::apps::REGISTRY_KIND
+		&& let Some(config) = definition["config"].as_object_mut()
+	{
+		config.retain(|key, _| !aidash_domain::apps::LIFECYCLE_FIELDS.contains(&key.as_str()));
+	}
+	Ok(digest(&definition))
 }
 
 /// Compute the reviewed closure under the caller's authority.
@@ -263,12 +342,7 @@ pub async fn review(
 	let mut digest_parts = vec![];
 	for (key, entry) in &entries {
 		if !system::approval_exempt(entry) {
-			digest_parts.push(format!(
-				"{}@{}:{}",
-				key.0,
-				key.1,
-				digest(&serde_json::to_value(entry)?)
-			));
+			digest_parts.push(format!("{}@{}:{}", key.0, key.1, reviewed_digest(entry)?));
 		}
 	}
 	for key in missing.keys() {
@@ -392,6 +466,7 @@ pub async fn review(
 			proposed_restriction: None,
 			widen: false,
 			installation: None,
+			app: None,
 		});
 	}
 	// A partial submission can approve independent branches. A dependent may
@@ -593,7 +668,8 @@ async fn review_item(
 		ReviewStatus::Approved if !widen => Some(ApprovalScope::Node),
 		_ => None,
 	};
-	let previous = if approved {
+	// An app's review lists what it may do, not what changed (#1658 d43).
+	let previous = if approved || entry.kind == aidash_domain::apps::REGISTRY_KIND {
 		None
 	} else {
 		scope.previous_approved(entry).await?
@@ -606,6 +682,7 @@ async fn review_item(
 		})
 		.unwrap_or_default();
 	Ok(ReviewItem {
+		app: scope.app(entry).await?,
 		previous_version: previous.map(|old| old.version),
 		consent_changes,
 		consumers: consumers
@@ -623,7 +700,7 @@ async fn review_item(
 			&entry.id,
 			&entry.version,
 		),
-		digest: Some(digest(&serde_json::to_value(entry)?)),
+		digest: Some(reviewed_digest(entry)?),
 		playbook: (can_approve && entry.kind == aidash_domain::playbook::KIND)
 			.then(|| entry.config.clone()),
 		status,
@@ -728,6 +805,15 @@ pub fn plan(review: &ApprovalReview, submission: &ApprovalReviewSubmission) -> R
 				));
 			}
 		}
+		let agents = match &reviewed.app {
+			Some(app) => app.settle(&item.agents)?,
+			None if item.agents.is_empty() => ChosenAgents::new(),
+			None => {
+				return Err(Error::Invalid(
+					"only an app leaves Agents to its approver".into(),
+				));
+			}
+		};
 		validate_revision(item.expected_revision)?;
 		if let Some(restriction) = &item.restriction {
 			restriction.validate()?;
@@ -749,6 +835,7 @@ pub fn plan(review: &ApprovalReview, submission: &ApprovalReviewSubmission) -> R
 				None
 			},
 			restriction: item.restriction.clone(),
+			agents,
 		});
 	}
 	for activation in &submission.installations {

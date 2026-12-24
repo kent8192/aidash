@@ -52,6 +52,7 @@ Every Aidash Tenant App is a self-contained directory packaged with `app.json`, 
 - `static_dir`: safe relative directory (default `static`). Files under `static/` must never shadow `_aidash` or `__aidash`.
 - **Forbidden files:** symlinks, `..` traversal paths, duplicate paths, and any `.graphql` / `.gql` / `.graphqls` files. Keep GraphQL query strings inside `.ts` modules (for example `api/queries.ts`).
 - `declared_effects`: subset of `records:read`, `records:write`, `aidash:tasks`, `aidash:runs`, `aidash:people`, `aidash:duties`, `aidash:decisions`, `aidash:spend`, `aidash:settings`, `notify`, `events:emit`, `model:<name>`.
+- `agents`: optional `{ id, purpose, agent? }` entries, one per place that asks an Agent (section 6).
 - `bundled_tools`: optional Python (`.py`) or Deno (`.ts`) Script tools bundled inside the package (`shell` is forbidden). Each needs `examples` (one or more `{ name, input, expected_output }` or `{ name, input, expected_error }`), which run when the version is registered, and may set `input_schema`, `output_schema`, `dependencies` and `replay` (omitted: `read_only` without write effects, else `unsafe`). It is registered as the Script tool `<app id>.<tool>@<app version>`. Bundled tools cannot declare `external:<service>` or `agent:<name|policy>`, and their Declared Effects are unioned with the app's effects in Approval Review.
 - `duty_templates`: optional `{ id, version, path }` entries, each naming a JSON file of the package (section 5).
 - `cdn_dependencies`: must use HTTPS on the Deployment CDN allowlist (for example `cdn.jsdelivr.net`), pin an exact version in the URL, and include a valid Subresource Integrity (`sha256-`/`sha384-`/`sha512-`) digest.
@@ -125,3 +126,19 @@ An app cannot create a Duty. It opens a template with the blanks filled in, `aid
 - `triggers` are Duty Triggers as `duty_create` takes them, except `webhook` and `watcher`. `for_each` makes one per id, `${item}`.
 - A template sets no `agent`, `task_model`, `approval_mode`, `scratch_space_id` or `goal`; the person's own choices and defaults apply. The dialog shows the instructions, the scripts' code and every Script tool named.
 - `app_validate` fills in every template with sample values and refuses one that makes no valid Duty.
+
+## 6. Agents
+
+```json
+"agents": [
+  { "id": "check", "purpose": "Checks an invoice", "agent": "acme.reviewer" },
+  { "id": "summarize", "purpose": "Writes the monthly summary" }
+]
+```
+
+- `id` names the place; keep it across versions. `purpose` is one line the approver and administrators read.
+- `agent` is `<id>` (the newest version the Node approves) or `<id>@<version>`. It is used as it is. Without it, whoever approves the version chooses the Agent. That choice stays for the same `id` in later versions.
+- Name the Agent when the app depends on that one, and leave it out when the Tenant's own Agent fits. Never let Placement `settings` name an Agent.
+- Ask it with `startAgent(input: { place: "check", node, title, prompt, eventKey })` from a `POST`. The effect `agent:<name>` follows from the entry; do not declare it.
+- `query { appAgents(node: "…") { id agent available reason } }` works in a `GET`. Disable the button of an Agent that is not `available` and show why: `NOT_APPROVED` (the Tenant Administrators have been told) or `NOT_ALLOWED` (this viewer may not use it). Never ask another Agent instead.
+- When you approve such an app yourself, pass the choices to `catalog_review_approve` as `agents`: `{ "summarize": "acme.writer" }`.

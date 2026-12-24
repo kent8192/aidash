@@ -28,6 +28,7 @@ fn valid_manifest() -> AppManifest {
 		entry: "server.ts".into(),
 		static_dir: "static".into(),
 		declared_effects: vec!["records:read".into(), "records:write".into()],
+		agents: Vec::new(),
 		bundled_tools: Vec::new(),
 		cdn_dependencies: vec![CdnDependency {
 			name: "htmx.org".into(),
@@ -501,4 +502,92 @@ fn a_duty_template_leaves_shell_code_alone() {
 		.unwrap();
 	let script = draft.definition.watcher.unwrap().script.unwrap();
 	assert_eq!(script.source, "echo ${HOME}");
+}
+
+fn asking_manifest(places: serde_json::Value) -> AppManifest {
+	AppManifest {
+		id: "acme.invoices".into(),
+		source: AppSource::Marketplace,
+		agents: serde_json::from_value(places).unwrap(),
+		..valid_manifest()
+	}
+}
+
+fn chosen(entries: &[(&str, &str)]) -> ChosenAgents {
+	entries
+		.iter()
+		.map(|(place, agent)| ((*place).to_owned(), (*agent).to_owned()))
+		.collect()
+}
+
+#[test]
+fn an_approver_fills_in_only_what_the_app_leaves_open() {
+	let manifest = asking_manifest(json!([
+		{ "id": "check", "purpose": "Checks an invoice" },
+		{ "id": "pay", "purpose": "Pays it", "agent": "payer@1.0.0" },
+	]));
+	let none = ChosenAgents::new();
+	let reviewer = chosen(&[("check", "reviewer@1.0.0")]);
+
+	assert!(choose_agents(&manifest.agents, &none, &none).is_err());
+	assert_eq!(
+		choose_agents(&manifest.agents, &none, &reviewer).unwrap(),
+		reviewer
+	);
+	let named = chosen(&[("check", "reviewer@1.0.0"), ("pay", "other@1.0.0")]);
+	assert!(choose_agents(&manifest.agents, &none, &named).is_err());
+	let unknown = chosen(&[("check", "reviewer@1.0.0"), ("ship", "other@1.0.0")]);
+	assert!(choose_agents(&manifest.agents, &none, &unknown).is_err());
+
+	let nameless = chosen(&[("check", "reviewer@")]);
+	assert!(choose_agents(&manifest.agents, &none, &nameless).is_err());
+
+	// The choice of an earlier version counts as filled in.
+	assert_eq!(
+		choose_agents(&manifest.agents, &reviewer, &none).unwrap(),
+		reviewer
+	);
+	assert!(
+		choose_agents(
+			&manifest.agents,
+			&reviewer,
+			&chosen(&[("check", "other@1.0.0")])
+		)
+		.is_err()
+	);
+
+	let effects = manifest.approved_effects(&reviewer).unwrap();
+	assert!(effects.allows_agent("reviewer@1.0.0"));
+	assert!(effects.allows_agent("payer@1.0.0"));
+	assert!(!effects.allows_agent("reviewer@2.0.0"));
+	assert_eq!(
+		manifest.agent_at("check", &reviewer).as_deref(),
+		Some("reviewer@1.0.0")
+	);
+	assert_eq!(manifest.agent_at("check", &none), None);
+	assert_eq!(manifest.agent_at("ship", &reviewer), None);
+}
+
+#[test]
+fn a_manifest_lists_its_agent_places_clearly() {
+	let check = |manifest: &AppManifest| {
+		validate_app_manifest(manifest, &["server.ts".to_owned()], &default_allowlist())
+	};
+	check(&asking_manifest(json!([
+		{ "id": "check", "purpose": "Checks an invoice" },
+	])))
+	.unwrap();
+	for places in [
+		json!([{ "id": "Check it", "purpose": "Checks" }]),
+		json!([{ "id": "check", "purpose": " " }]),
+		json!([{ "id": "check", "purpose": "Checks", "agent": "a@b" }]),
+		json!([{ "id": "check", "purpose": "A" }, { "id": "check", "purpose": "B" }]),
+	] {
+		assert!(check(&asking_manifest(places.clone())).is_err(), "{places}");
+	}
+	let builtin = AppManifest {
+		agents: serde_json::from_value(json!([{ "id": "check", "purpose": "Checks" }])).unwrap(),
+		..valid_manifest()
+	};
+	assert!(check(&builtin).is_err());
 }

@@ -80,7 +80,7 @@ async fn audited(
 	declared
 }
 
-fn node_of(scope: &AppCallerScope, raw: &str) -> Result<NodeName> {
+pub(super) fn node_of(scope: &AppCallerScope, raw: &str) -> Result<NodeName> {
 	let node = NodeName::parse(raw)?;
 	scope.require_node(&node)?;
 	Ok(node)

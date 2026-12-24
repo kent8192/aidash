@@ -13,6 +13,7 @@
 //!    system catalog (`crates/aidash-application/src/registry/system/configurator.rs`).
 //! 3. Keep Serving Version selection out of Configurator tools (decision 12).
 
+pub mod agents;
 pub mod cdn;
 pub mod duty_template;
 pub mod manifest;
@@ -23,6 +24,7 @@ pub mod settings;
 #[cfg(test)]
 mod tests;
 
+pub use agents::{AppAgent, ChosenAgents, choose_agents};
 pub use cdn::{
 	CdnDependency, DEFAULT_CDN_ALLOWLIST, normalize_cdn_host, validate_cdn_dependency,
 	validate_cdn_host,
@@ -43,6 +45,12 @@ pub use placement::{
 pub use settings::{
 	SettingsValidationError, validate_placement_settings, validate_settings_schema,
 };
+
+/// The Registry kind of an app version.
+pub const REGISTRY_KIND: &str = "app";
+/// What a stored app version records about its own approval. All else in it is
+/// what an approver decides on, a withdrawal included.
+pub const LIFECYCLE_FIELDS: &[&str] = &["approved", "approved_at", "chosen_agents"];
 
 /// Reserved path prefix served by the Preview gateway for every Tenant App.
 pub const APP_RESERVED_PREFIX: &str = "/_aidash/";

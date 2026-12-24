@@ -16,7 +16,7 @@ fn script(effects: &[&str]) -> AppCallerScope {
 
 fn inline() -> AppCallerScope {
 	AppCallerScope::inline_script(
-		NodeName::parse("default").unwrap(),
+		NodeName::parse("calm-river-abcd1234").unwrap(),
 		Uuid::nil(),
 		None,
 		Some(Uuid::nil()),
@@ -82,7 +82,7 @@ fn a_viewers_key_belongs_to_one_app_and_one_placement() {
 		}),
 		placement: Some(aidash_domain::app_api::PlacementScope::Node {
 			placement_id: Some(Uuid::from_u128(placement)),
-			node: NodeName::parse("default").unwrap(),
+			node: NodeName::parse("calm-river-abcd1234").unwrap(),
 		}),
 		..script(&["agent:*"])
 	};

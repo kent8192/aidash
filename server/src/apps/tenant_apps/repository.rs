@@ -9,7 +9,10 @@ use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use crate::{Error, Result};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::{
-	apps::{AppManifest, AppSource, PlacementScopeKind, PlacementSpec, ViewerAccess},
+	apps::{
+		AppManifest, AppSource, ChosenAgents, PlacementScopeKind, PlacementSpec, REGISTRY_KIND,
+		ViewerAccess,
+	},
 	nodes::NodeName,
 	preview::{APP_KIND, PreviewLabel},
 	registry::Entry,
@@ -74,6 +77,9 @@ pub struct StoredAppVersion {
 	pub approved: bool,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub approved_at: Option<DateTime<Utc>>,
+	/// The Agents the approver chose for the places the manifest leaves open.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub chosen_agents: ChosenAgents,
 	#[serde(default)]
 	pub withdrawn: bool,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -113,7 +119,7 @@ impl StoredAppVersion {
 			installation: None,
 			id: manifest.id.clone(),
 			version: manifest.version.clone(),
-			kind: "app".into(),
+			kind: REGISTRY_KIND.into(),
 			name: [("en".into(), manifest.name.clone())].into(),
 			description: [("en".into(), manifest.description.clone())].into(),
 			capabilities: vec![],
@@ -1125,49 +1131,6 @@ pub async fn get_app_version_by_id(
 ) -> Result<Option<StoredAppVersion>> {
 	let versions = list_all_app_versions(tx, tenant).await?;
 	Ok(versions.into_iter().find(|v| v.version_id == version_id))
-}
-
-/// Marks a Marketplace App version approved/unapproved upon Catalog Approval and
-/// registers its bundled Script tools strictly after approval (#1658 d25, d36).
-/// Returns `Ok(false)` when `(tenant, app_id, version)` is not a `kind = 'app'` entry.
-pub async fn mark_app_version_approved(
-	tx: &mut dyn TransactionExecutor,
-	tenant: &str,
-	deployment: &str,
-	app_id: &str,
-	version: &str,
-	approved: bool,
-	now: DateTime<Utc>,
-) -> Result<bool> {
-	let Some(row) = Definition::objects()
-		.filter(Definition::field_tenant().eq(tenant.to_owned()))
-		.filter(Definition::field_kind().eq(DefinitionKind::App))
-		.filter(Definition::field_id().eq(app_id.to_owned()))
-		.filter(Definition::field_version().eq(version.to_owned()))
-		.all_with_executor(tx)
-		.await
-		.map_err(framework)?
-		.pop()
-	else {
-		return Ok(false);
-	};
-	let mut stored = StoredAppVersion::from_metadata(row.metadata.0)?;
-	stored.approved = approved;
-	if approved {
-		stored.approved_at = Some(now);
-	}
-	upsert_app_version(&mut *tx, tenant, &stored).await?;
-	if approved && !stored.manifest.bundled_tools.is_empty() {
-		register_bundled_script_tools(
-			&mut *tx,
-			tenant,
-			&stored.manifest,
-			deployment,
-			&stored.bundled_tool_sources,
-		)
-		.await?;
-	}
-	Ok(true)
 }
 
 /// Inserts or updates a `kind = 'app'` version row in `registry`.

@@ -65,6 +65,7 @@ fn approval(id: &str, enabled: bool) -> Approval {
 		expected_revision: 0,
 		groups: None,
 		restriction: None,
+		agents: Default::default(),
 	}
 }
 fn subject() -> String {

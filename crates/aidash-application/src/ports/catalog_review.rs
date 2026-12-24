@@ -51,6 +51,13 @@ pub trait ApprovalReviewScope: Send {
 	async fn previous_approved(&mut self, _entry: &Entry) -> Result<Option<Entry>> {
 		Ok(None)
 	}
+	/// What an app version may do; `None` for every other definition.
+	async fn app(
+		&mut self,
+		_entry: &Entry,
+	) -> Result<Option<crate::authorization::catalog::review::AppReview>> {
+		Ok(None)
+	}
 	async fn installed(&mut self, projection: &Projection) -> Result<Option<InstalledRevision>>;
 	/// `registry.read` on the definition, decided without a refusal.
 	async fn can_read(&mut self, entry: &Entry) -> Result<bool>;

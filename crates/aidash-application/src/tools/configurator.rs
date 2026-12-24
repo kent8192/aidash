@@ -168,6 +168,7 @@ fn inputs(name: &str) -> Value {
 	let integer = json!({"type":"integer"});
 	let strings = json!({"type":"array","items":string});
 	let object = json!({"type":"object"});
+	let agents = json!({"type":"object","additionalProperties":string,"description":"For an app that leaves Agents open: each place id with the Agent it asks, `<id>` or `<id>@<version>`."});
 	let mut schemas = schemars::SchemaGenerator::default();
 	let approval = || {
 		json!({
@@ -239,11 +240,11 @@ fn inputs(name: &str) -> Value {
 			return json!(schemars::schema_for!(aidash_domain::registry::Entry));
 		}
 		"catalog_review_approve" => (
-			json!({"node":string,"entry":schemas.subschema_for::<aidash_domain::registry::EntityRef>(),"scope":{"enum":["node","deployment"]},"root_groups":strings}),
+			json!({"node":string,"entry":schemas.subschema_for::<aidash_domain::registry::EntityRef>(),"scope":{"enum":["node","deployment"]},"root_groups":strings,"agents":agents}),
 			vec!["node", "entry"],
 		),
 		"catalog_approve" => (
-			json!({"node":string,"entry":{"type":"object","properties":{"id":string,"version":string},"required":["id","version"]},"expected_revision":integer,"scope":{"enum":["node","deployment"]},"enabled":{"type":"boolean"},"groups":strings,"restriction":object,"expected_node_revisions":object,"carry_over":{"type":"boolean"},"provider_warning_acknowledged":{"type":"boolean"}}),
+			json!({"node":string,"entry":{"type":"object","properties":{"id":string,"version":string},"required":["id","version"]},"expected_revision":integer,"scope":{"enum":["node","deployment"]},"enabled":{"type":"boolean"},"groups":strings,"restriction":object,"expected_node_revisions":object,"carry_over":{"type":"boolean"},"provider_warning_acknowledged":{"type":"boolean"},"agents":agents}),
 			vec!["node", "entry", "expected_revision", "scope"],
 		),
 		"provider_binding_set" => (

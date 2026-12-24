@@ -439,8 +439,9 @@ pub async fn list_placement_audit(
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
 	let result = rooted(async |outside| {
+		let loaded = builtins::shipped()?;
 		let identity = require_subject(actor)?;
-		service::list_placement_audit(outside, &runtime, &identity, id).await
+		service::list_placement_audit(outside, &runtime, &identity, loaded, id).await
 	})
 	.await;
 	respond(StatusCode::OK, result)

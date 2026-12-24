@@ -164,6 +164,8 @@ pub fn validate_app_manifest(
 		}
 	}
 
+	errors.extend(super::agents::problems(manifest, is_valid_tool_name));
+
 	let mut tool_names = BTreeSet::new();
 	for tool in &manifest.bundled_tools {
 		if tool.name.eq_ignore_ascii_case("shell") {

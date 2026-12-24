@@ -159,9 +159,11 @@ export function AppDeclaredEffects({
                   <span className="font-mono text-xs font-medium text-foreground">
                     {tool.qualifiedName}
                   </span>
-                  <Badge tone="neutral" className="font-mono">
-                    {tool.runtime}
-                  </Badge>
+                  {tool.runtime && (
+                    <Badge tone="neutral" className="font-mono">
+                      {tool.runtime}
+                    </Badge>
+                  )}
                   <Badge
                     tone={hasWriteEffect(tool.effects) ? "warning" : "success"}
                   >

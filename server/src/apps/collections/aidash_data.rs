@@ -11,6 +11,7 @@
 //! 5. Run Read dependency recording when executed under a Run (`scope.run_id`),
 //!    including `drive_run_reads` (projected as `"drive_file"` by `AuthorizationRunRead::for_run`).
 use super::aidash_audit::{AppSource, record_app_read, record_run_aidash_read, record_source};
+use super::aidash_models::AppNotificationRow;
 use super::service::open_app_access;
 use crate::{
 	Error, Result,
@@ -56,7 +57,7 @@ use aidash_domain::{
 };
 use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
-use reinhardt::db::orm::execution::convert_values;
+use reinhardt::db::orm::{Model, execution::convert_values};
 use reinhardt::query::{
 	Alias, ColumnRef, Expr, ExprTrait, IntoValue, JoinType, OnConflict, Order,
 	PostgresQueryBuilder, Query, QueryStatementBuilder, TableRef,
@@ -2879,6 +2880,18 @@ pub struct AppNotificationView {
 	pub read_at: Option<DateTime<Utc>>,
 }
 
+/// Puts one notice in its recipient's bell.
+pub(crate) async fn insert_notification(
+	tx: &mut dyn TransactionExecutor,
+	row: &AppNotificationRow,
+) -> Result<()> {
+	AppNotificationRow::objects()
+		.insert_with_executor(tx, row)
+		.await
+		.map_err(framework)?;
+	Ok(())
+}
+
 /// Sends a notification strictly to the acting person (`notify`, no recipient param; #1866 d13).
 pub async fn send_notification(
 	f: &Federation,
@@ -2922,59 +2935,33 @@ pub async fn send_notification(
 		AppCallerKind::ScriptRun => "script_run",
 		AppCallerKind::InlineScript => "inline_script",
 	};
-	let placement_id = scope.placement.as_ref().and_then(|p| p.placement_id());
-	let (sql, values) = Query::insert()
-		.into_table(Alias::new("app_notifications"))
-		.columns(
-			[
-				"id",
-				"tenant",
-				"recipient",
-				"node",
-				"title",
-				"body",
-				"link",
-				"source_kind",
-				"app_version_id",
-				"placement_id",
-				"run_id",
-				"duty_id",
-				"created_at",
-				"read_at",
-			]
-			.map(Alias::new),
-		)
-		.values_panic([
-			IntoValue::into_value(id),
-			IntoValue::into_value(tenant.as_str()),
-			IntoValue::into_value(recipient.as_str()),
-			IntoValue::into_value(node.clone()),
-			IntoValue::into_value(trimmed_title),
-			IntoValue::into_value(body),
-			IntoValue::into_value(validated_link.clone()),
-			IntoValue::into_value(source_kind),
-			IntoValue::into_value(scope.app_version_id),
-			IntoValue::into_value(placement_id),
-			IntoValue::into_value(scope.run_id),
-			IntoValue::into_value(scope.duty_id),
-			IntoValue::into_value(now),
-			IntoValue::into_value(Option::<DateTime<Utc>>::None),
-		])
-		.build(PostgresQueryBuilder);
-	let result = access
-		.tx
-		.execute(&sql, convert_values(values))
+	let row = AppNotificationRow {
+		id,
+		tenant,
+		recipient,
+		node,
+		title: trimmed_title.to_owned(),
+		body: body.to_owned(),
+		link: validated_link,
+		source_kind: source_kind.to_owned(),
+		app_version_id: scope.app_version_id,
+		placement_id: scope.placement.as_ref().and_then(|p| p.placement_id()),
+		run_id: scope.run_id,
+		duty_id: scope.duty_id,
+		created_at: now,
+		read_at: None,
+	};
+	let result = insert_notification(&mut **access.tx, &row)
 		.await
-		.map_err(framework)
-		.map(|_| AppNotificationView {
-			id,
-			node,
-			title: trimmed_title.to_owned(),
-			body: body.to_owned(),
-			link: validated_link,
-			source_kind: source_kind.to_owned(),
-			created_at: now,
-			read_at: None,
+		.map(|()| AppNotificationView {
+			id: row.id,
+			node: row.node,
+			title: row.title,
+			body: row.body,
+			link: row.link,
+			source_kind: row.source_kind,
+			created_at: row.created_at,
+			read_at: row.read_at,
 		});
 	access.finish(result).await
 }

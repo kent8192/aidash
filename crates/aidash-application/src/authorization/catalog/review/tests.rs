@@ -506,6 +506,7 @@ fn submission(review: &ApprovalReview, ids: &[&str]) -> ApprovalReviewSubmission
 					digest: item.digest.clone().unwrap(),
 					expected_revision: item.expected_revision,
 					restriction: item.proposed_restriction.clone(),
+					agents: Default::default(),
 				}
 			})
 			.collect(),
@@ -1088,4 +1089,93 @@ async fn only_a_readable_playbook_in_an_approvers_review_exposes_the_full_docume
 		review(&mut scope, &root).await,
 		Err(Error::Forbidden)
 	));
+}
+
+struct Apps(Fixture, AppReview);
+#[async_trait::async_trait]
+impl ApprovalReviewScope for Apps {
+	fn tenant(&self) -> &str {
+		self.0.tenant()
+	}
+	fn node(&self) -> &NodeAddress {
+		self.0.node()
+	}
+	async fn definition(&mut self, reference: &EntityRef) -> Result<Option<Entry>> {
+		self.0.definition(reference).await
+	}
+	async fn approval(&mut self, reference: &EntityRef) -> Result<Option<ApprovalSnapshot>> {
+		self.0.approval(reference).await
+	}
+	async fn app(&mut self, entry: &Entry) -> Result<Option<AppReview>> {
+		Ok((entry.kind == "app").then(|| self.1.clone()))
+	}
+	async fn installed(&mut self, projection: &Projection) -> Result<Option<InstalledRevision>> {
+		self.0.installed(projection).await
+	}
+	async fn can_read(&mut self, entry: &Entry) -> Result<bool> {
+		self.0.can_read(entry).await
+	}
+	async fn require_read(&mut self, entry: &Entry) -> Result<()> {
+		self.0.require_read(entry).await
+	}
+	async fn can_approve(&mut self, entry: &Entry) -> Result<bool> {
+		self.0.can_approve(entry).await
+	}
+	async fn can_approve_everywhere(&mut self, entry: &Entry) -> Result<bool> {
+		self.0.can_approve_everywhere(entry).await
+	}
+	async fn provider_available(&mut self, entry: &Entry) -> Result<bool> {
+		self.0.provider_available(entry).await
+	}
+	async fn source_slot_available(&mut self, entry: &Entry) -> Result<bool> {
+		self.0.source_slot_available(entry).await
+	}
+	async fn subject_groups(&mut self, subject: &str) -> Result<BTreeSet<String>> {
+		self.0.subject_groups(subject).await
+	}
+}
+
+#[tokio::test]
+async fn an_app_is_planned_only_with_every_agent_and_its_approval_keeps_the_digest() {
+	let stored = |approved: bool| {
+		entry(
+			"app",
+			"invoices",
+			json!({ "manifest": { "name": "Invoices" }, "approved": approved,
+				"chosen_agents": if approved { json!({ "check": "checker" }) } else { json!({}) } }),
+		)
+	};
+	let place = |kept: Option<&str>| AppReview {
+		agents: vec![AppReviewAgent {
+			id: "check".into(),
+			purpose: "Checks an invoice".into(),
+			agent: None,
+			kept: kept.map(str::to_owned),
+		}],
+		..AppReview::default()
+	};
+	let mut scope = Apps(Fixture::new(vec![stored(false)]), place(None));
+	let before = review(&mut scope, &reference("invoices")).await.unwrap();
+	let mut submitted = submission(&before, &["invoices"]);
+	assert!(matches!(
+		plan(&before, &submitted),
+		Err(Error::Domain(aidash_domain::Error::Invalid(_)))
+	));
+	submitted.items[0].agents = [("check".into(), "checker".into())].into();
+	let planned = plan(&before, &submitted).unwrap();
+	assert_eq!(planned.approvals[0].agents, submitted.items[0].agents);
+
+	let mut scope = Apps(Fixture::new(vec![stored(true)]), place(Some("checker")));
+	let after = review(&mut scope, &reference("invoices")).await.unwrap();
+	assert_eq!(after.closure_digest, before.closure_digest);
+	assert_eq!(after.items[0].digest, before.items[0].digest);
+}
+
+#[tokio::test]
+async fn only_an_app_takes_agents_from_its_approver() {
+	let mut fixture = Fixture::new(vec![entry("model", "model", json!({}))]);
+	let current = review(&mut fixture, &reference("model")).await.unwrap();
+	let mut submitted = submission(&current, &["model"]);
+	submitted.items[0].agents = [("check".into(), "checker".into())].into();
+	assert!(matches!(plan(&current, &submitted), Err(Error::Invalid(_))));
 }
