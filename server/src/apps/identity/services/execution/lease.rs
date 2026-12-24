@@ -265,10 +265,6 @@ impl WorkerAuthority {
 		self.lease.read().await.identity().tenancy()
 	}
 
-	pub(in crate::apps::identity) async fn is_held(&self) -> bool {
-		self.lease.read().await.is_held()
-	}
-
 	/// Lend the lease to children that work under it. The lease itself is what a
 	/// child keeps alive, so a cancelled step does not end it while a child's
 	/// transaction is still rolling back.
