@@ -885,16 +885,28 @@ mod tests {
 			.unwrap();
 		admin.commit().await.unwrap();
 
-		let refused = cells
-			.work(&directory, "placed", Data::TenantAndNode(node.as_str()))
-			.await;
+		let refused = crate::database::test_root(async |outside| {
+			cells
+				.work(
+					outside,
+					&directory,
+					"placed",
+					Data::TenantAndNode(node.as_str()),
+				)
+				.await
+		})
+		.await;
 		assert!(matches!(refused, Err(Error::Conflict(_))));
 		let node_target = Target::Node(node.as_str());
 		for (where_to, target, text) in [
 			(Data::Tenant, Target::Tenant, "home only"),
 			(Data::Node(node.as_str()), node_target, "node only"),
 		] {
-			let pool = cells.work(&directory, "placed", where_to).await.unwrap();
+			let pool = crate::database::test_root(async |outside| {
+				cells.work(outside, &directory, "placed", where_to).await
+			})
+			.await
+			.unwrap();
 			pool.atomic(&scope, async |tx| {
 				instructions::set(tx, "placed", target, text, 0, "operator").await
 			})
