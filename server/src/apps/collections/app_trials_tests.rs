@@ -32,7 +32,7 @@ async fn usable(env: &TestEnv, identity: &SubjectIdentity, id: Uuid) -> bool {
 }
 
 /// What a page of trial `id` gets for `query`, as its GET requests may ask.
-async fn page_asks(env: &TestEnv, subject: &str, id: Uuid, query: Value) -> Value {
+async fn page_asks(env: &TestEnv, subject: &str, id: Uuid, version: &str, query: Value) -> Value {
 	let token = scope_token::mint(
 		&env.federation,
 		&AppTokenClaims {
@@ -42,7 +42,7 @@ async fn page_asks(env: &TestEnv, subject: &str, id: Uuid, query: Value) -> Valu
 			app_version_id: Some(Uuid::now_v7()),
 			app: Some(EntityRef {
 				id: APP.into(),
-				version: "1.0.0".into(),
+				version: version.into(),
 			}),
 			placement: Some(PlacementScope::Tenant {
 				placement_id: Some(id),
@@ -72,9 +72,9 @@ async fn page_asks(env: &TestEnv, subject: &str, id: Uuid, query: Value) -> Valu
 		.unwrap()
 }
 
-async fn settings_of(env: &TestEnv, subject: &str, id: Uuid) -> Value {
+async fn settings_of(env: &TestEnv, subject: &str, id: Uuid, version: &str) -> Value {
 	let query = json!({ "query": "{ placementSettings { name node settings } }" });
-	page_asks(env, subject, id, query).await["data"]["placementSettings"].clone()
+	page_asks(env, subject, id, version, query).await["data"]["placementSettings"].clone()
 }
 
 /// Installs `version`, which asks no Agent.
@@ -188,11 +188,11 @@ async fn an_approver_tries_an_unapproved_version_until_it_serves(
 	assert!(usable(&env, &alice.identity, id).await);
 	assert!(!usable(&env, &bob.identity, id).await);
 	assert_eq!(
-		settings_of(&env, "alice", id).await,
+		settings_of(&env, "alice", id, "1.0.0").await,
 		json!({ "name": "Invoices", "node": node, "settings": { "board": "late" } })
 	);
 	let query = json!({ "query": "{ placementSettings { name } }" });
-	let refused = page_asks(&env, "bob", id, query).await;
+	let refused = page_asks(&env, "bob", id, "1.0.0", query).await;
 	assert!(refused["data"]["placementSettings"].is_null(), "{refused}");
 	let (_, placements) = call(
 		&env,
@@ -235,7 +235,7 @@ async fn an_approver_tries_an_unapproved_version_until_it_serves(
 	.await;
 	assert_eq!(status, 200, "{body}");
 	assert!(!usable(&env, &alice.identity, id).await);
-	assert_eq!(settings_of(&env, "alice", id).await, Value::Null);
+	assert_eq!(settings_of(&env, "alice", id, "1.0.0").await, Value::Null);
 	let (status, body) = call(&env, &alice, reqwest::Method::POST, &path, input).await;
 	assert_eq!(status, 409, "{body}");
 }
@@ -347,11 +347,34 @@ async fn a_trial_opened_while_its_version_goes_into_service_does_not_outlive_it(
 	}
 
 	// Going back to the earlier version revives nothing of the old trial.
+	// Not while the version it showed is in service and approved, either.
+	let old: Uuid = serde_json::from_value(before["id"].clone()).unwrap();
+	let collections = json!({
+		"query": "query($node: String!) { collections(node: $node) { id } }",
+		"variables": { "node": node },
+	});
+	let ended = async || {
+		let answer = page_asks(&env, "alice", old, "1.1.0", collections.clone()).await;
+		assert!(answer["data"]["collections"].is_null(), "{answer}");
+	};
+	ended().await;
+	let (status, placed) = call(
+		&env,
+		&alice,
+		reqwest::Method::POST,
+		"/api/app-placements",
+		json!({ "app_id": APP, "scope": "node", "node": node, "name": "Invoices", "settings": {} }),
+	)
+	.await;
+	assert_eq!(status, 201, "{placed}");
+	let placed: Uuid = serde_json::from_value(placed["id"].clone()).unwrap();
+	let answer = page_asks(&env, "alice", placed, "1.1.0", collections.clone()).await;
+	assert!(answer["data"]["collections"].is_array(), "{answer}");
 	let (status, body) = serve(&env, &alice, "1.0.0").await;
 	assert_eq!(status, 200, "{body}");
-	let old: Uuid = serde_json::from_value(before["id"].clone()).unwrap();
+	ended().await;
 	assert!(!usable(&env, &alice.identity, old).await);
-	assert_eq!(settings_of(&env, "alice", old).await, Value::Null);
+	assert_eq!(settings_of(&env, "alice", old, "1.1.0").await, Value::Null);
 	let (status, body) = call(
 		&env,
 		&alice,
@@ -422,12 +445,13 @@ async fn a_trial_calls_the_reading_tools_of_its_unapproved_version(
 				callScriptTool(node: $node, toolRef: $tool, input: {}) { tool status error } }",
 			"variables": { "node": node, "tool": tool },
 		});
-		page_asks(&env, "alice", id, query).await
+		page_asks(&env, "alice", id, "1.0.0", query).await
 	};
 	let info = page_asks(
 		&env,
 		"alice",
 		id,
+		"1.0.0",
 		json!({
 			"query": "query($node: String!, $id: String!) { \
 				scriptTool(node: $node, id: $id, version: \"1.0.0\") { bundledApp } }",

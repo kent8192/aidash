@@ -231,7 +231,7 @@ async fn dispatch(
 		jsonschema::validator_for(schema)
 			.map_err(|error| Error::Invalid(format!("invalid output_schema: {error}")))?;
 	}
-	let mut access = open_app_access(&f.store, identity).await?;
+	let mut access = open_app_access(&f.store, identity, scope).await?;
 	let call = create(
 		f,
 		&mut access,
@@ -422,7 +422,7 @@ pub async fn run_agent(
 	let call = dispatch(f, identity, scope, input, None).await?;
 	loop {
 		match progress(f, &call).await? {
-			Progress::Answered => return answered(f, identity, &call).await,
+			Progress::Answered => return answered(f, identity, scope, &call).await,
 			Progress::Ended(reason) => {
 				return Err(Error::Unprocessable(format!(
 					"the Agent's Task {} {reason}",
@@ -530,9 +530,10 @@ async fn progress(f: &Federation, call: &AgentCall) -> Result<Progress> {
 async fn answered(
 	f: &Federation,
 	identity: &SubjectIdentity,
+	scope: &AppCallerScope,
 	call: &AgentCall,
 ) -> Result<ScriptAgentResultObject> {
-	let mut access = open_app_access(&f.store, identity).await?;
+	let mut access = open_app_access(&f.store, identity, scope).await?;
 	let result = async {
 		let task = TaskRecord::objects()
 			.filter(TaskRecord::field_tenant().eq(call.tenant.clone()))

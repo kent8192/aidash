@@ -12,7 +12,7 @@
 //!    including `drive_run_reads` (projected as `"drive_file"` by `AuthorizationRunRead::for_run`).
 use super::aidash_audit::{AppSource, record_app_read, record_run_aidash_read, record_source};
 use super::aidash_models::AppNotificationRow;
-use super::service::open_app_access;
+use super::service::{begin_app_access, open_app_access};
 use crate::{
 	Error, Result,
 	apps::{
@@ -118,7 +118,7 @@ pub async fn audit_refusal(
 	(kind, node): (&str, &str),
 	reason: &str,
 ) {
-	let policy_revision = match open_app_access(store, identity).await {
+	let policy_revision = match begin_app_access(store, identity).await {
 		Ok(access) => {
 			let revision = access.snapshot.revision;
 			let _ = access.finish(Ok(())).await;
@@ -621,7 +621,7 @@ where
 		Some(raw) => Some(NodeName::parse(raw)?),
 		None => None,
 	};
-	let mut access = open_app_access(&f.store, identity).await?;
+	let mut access = open_app_access(&f.store, identity, scope).await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
 	let policy_revision = access.snapshot.revision;
@@ -2907,7 +2907,7 @@ pub async fn send_notification(
 		Some(raw) => Some(validate_notification_link(raw)?),
 		None => None,
 	};
-	let mut access = open_app_access(&f.store, identity).await?;
+	let mut access = open_app_access(&f.store, identity, scope).await?;
 	let tenant = access.identity.tenant.clone();
 	let recipient = access.identity.subject.clone();
 	let policy_revision = access.snapshot.revision;
@@ -2976,7 +2976,7 @@ pub async fn require_browser_session(
 	if scope.caller_kind == AppCallerKind::BrowserSession {
 		return Ok(());
 	}
-	let policy_revision = match open_app_access(&f.store, identity).await {
+	let policy_revision = match begin_app_access(&f.store, identity).await {
 		Ok(access) => {
 			let rev = access.snapshot.revision;
 			let _ = access.finish(Ok(())).await;
@@ -3006,7 +3006,7 @@ pub async fn list_my_notifications(
 	limit: Option<usize>,
 ) -> Result<Vec<AppNotificationView>> {
 	require_browser_session(f, identity, scope, "myNotifications").await?;
-	let mut access = open_app_access(&f.store, identity).await?;
+	let mut access = open_app_access(&f.store, identity, scope).await?;
 	let tenant = access.identity.tenant.clone();
 	let recipient = access.identity.subject.clone();
 	let limit = limit.unwrap_or(50).clamp(1, 100) as u64;
@@ -3061,7 +3061,7 @@ pub async fn mark_notification_read(
 	id: Uuid,
 ) -> Result<bool> {
 	require_browser_session(f, identity, scope, "markNotificationRead").await?;
-	let mut access = open_app_access(&f.store, identity).await?;
+	let mut access = open_app_access(&f.store, identity, scope).await?;
 	let tenant = access.identity.tenant.clone();
 	let recipient = access.identity.subject.clone();
 	let now = Utc::now();
@@ -3091,7 +3091,7 @@ pub async fn load_run_for_version(
 	run_id: Uuid,
 ) -> Result<Option<AidashRunItem>> {
 	let caller_run_id = scope.run_id;
-	let mut access = open_app_access(&f.store, identity).await?;
+	let mut access = open_app_access(&f.store, identity, scope).await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
 	let policy_revision = access.snapshot.revision;
@@ -3225,7 +3225,7 @@ pub async fn load_evidence_drive_versions(
 ) -> Result<Vec<AidashDriveVersionItem>> {
 	let node_name = NodeName::parse(node)?;
 	let caller_run_id = scope.run_id;
-	let mut access = open_app_access(&f.store, identity).await?;
+	let mut access = open_app_access(&f.store, identity, scope).await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
 	let policy_revision = access.snapshot.revision;

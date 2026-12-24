@@ -192,7 +192,7 @@ pub(crate) async fn execute(
 			let parsed: CollectionRuleSetInput = serde_json::from_value(input)?;
 			let col_id = match parsed.action {
 				RuleSetAction::ListViolations => {
-					let read_caller = service::RecordsCaller::app(&identity, &call_ctx, true);
+					let read_caller = service::RecordsCaller::app(&identity, &call_ctx, None, true);
 					resolve_collection_id(f, read_caller, &parsed.node, &parsed.collection).await?
 				}
 				RuleSetAction::Add | RuleSetAction::Remove => {
@@ -278,7 +278,7 @@ pub(crate) async fn execute(
 					Ok(json!({ "removed": true, "rule_id": rule_id }))
 				}
 				RuleSetAction::ListViolations => {
-					let read_caller = service::RecordsCaller::app(&identity, &call_ctx, true);
+					let read_caller = service::RecordsCaller::app(&identity, &call_ctx, None, true);
 					let violations = service::list_rule_violations(
 						f,
 						read_caller,
@@ -294,7 +294,7 @@ pub(crate) async fn execute(
 		}
 		"record_query" => {
 			let parsed: RecordQueryInput = serde_json::from_value(input)?;
-			let read_caller = service::RecordsCaller::app(&identity, &call_ctx, true);
+			let read_caller = service::RecordsCaller::app(&identity, &call_ctx, None, true);
 			let col_id =
 				resolve_collection_id(f, read_caller, &parsed.node, &parsed.collection).await?;
 			if let Some(target_record_id) = parsed.versions_of {

@@ -68,7 +68,7 @@ pub async fn script_tool(
 		version: version.to_owned(),
 	};
 	let deployment = f.config.deployment.as_str();
-	let mut access = open_app_access(&f.store, identity).await?;
+	let mut access = open_app_access(&f.store, identity, scope).await?;
 	let result = async {
 		let resource = access.node_resource(&node).await?;
 		access.require(&resource, NODE_READ).await?;
@@ -118,7 +118,7 @@ pub async fn call_script_tool(
 	};
 	let node = node_of(scope, node)?;
 	crate::http::waiting::admit(&identity.tenant)?;
-	let mut access = open_app_access(&f.store, identity).await?;
+	let mut access = open_app_access(&f.store, identity, scope).await?;
 	let call = if scope.caller_kind == AppCallerKind::ViewerToken {
 		let deployment = f.config.deployment.as_str();
 		let started = screen_calls::start(
@@ -147,7 +147,7 @@ pub async fn call_script_tool(
 	)
 	.await?;
 	// Rights may have changed while the request waited.
-	let mut access = open_app_access(&f.store, identity).await?;
+	let mut access = open_app_access(&f.store, identity, scope).await?;
 	let readable = match script_calls::visible(&mut access, &ended).await {
 		Ok(true) => Ok(()),
 		Ok(false) => Err(Error::ForbiddenBecause(

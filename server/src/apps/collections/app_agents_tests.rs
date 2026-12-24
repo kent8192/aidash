@@ -97,7 +97,26 @@ async fn approve(
 	.await
 }
 
+/// A Placement of the app for the whole Tenant, whatever version serves.
+async fn placed(env: &TestEnv) -> Uuid {
+	let id = Uuid::now_v7();
+	sqlx::query(
+		"INSERT INTO app_placements (id, tenant, app_id, source, scope, name, settings, \
+		 revision, created_by, created_at, updated_by, updated_at) \
+		 VALUES ($1, $2, $3, 'marketplace', 'tenant', 'Invoices', '{}', \
+		 1, 'alice', now(), 'alice', now())",
+	)
+	.bind(id)
+	.bind(TENANT)
+	.bind(APP)
+	.execute(env.driver())
+	.await
+	.unwrap();
+	id
+}
+
 async fn app_agents(env: &TestEnv, node: &str, version: &str) -> Value {
+	let placement = placed(env).await;
 	let token = scope_token::mint(
 		&env.federation,
 		&AppTokenClaims {
@@ -110,7 +129,7 @@ async fn app_agents(env: &TestEnv, node: &str, version: &str) -> Value {
 				version: version.into(),
 			}),
 			placement: Some(PlacementScope::Tenant {
-				placement_id: Some(Uuid::now_v7()),
+				placement_id: Some(placement),
 				allowed_nodes: None,
 			}),
 			placement_settings: json!({}),

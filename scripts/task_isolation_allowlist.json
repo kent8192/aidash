@@ -428,7 +428,7 @@
     },
     {
       "path": "server/src/apps/collections/service.rs",
-      "site": "open_app_access",
+      "site": "begin_app_access",
       "kind": "tx-owner",
       "count": 2,
       "stage": "PR 8",

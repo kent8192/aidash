@@ -433,7 +433,7 @@ pub(crate) async fn agent_of_place(
 	place: &str,
 ) -> Result<String> {
 	let app = calling_app(scope)?;
-	let mut access = open_app_access(store, identity).await?;
+	let mut access = open_app_access(store, identity, scope).await?;
 	let found = version(&mut access, &app.id, &app.version).await;
 	let (manifest, chosen) = access
 		.finish(found)
@@ -482,7 +482,7 @@ pub(crate) async fn app_agents(
 	node: &NodeName,
 ) -> Result<Vec<AppAgentObject>> {
 	let app = calling_app(scope)?;
-	let mut access = open_app_access(store, identity).await?;
+	let mut access = open_app_access(store, identity, scope).await?;
 	let listed = async {
 		let resource = access.node_resource(node).await?;
 		access.require(&resource, NODE_USE).await?;

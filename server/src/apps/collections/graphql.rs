@@ -85,7 +85,12 @@ async fn enforce_records_read<'a>(
 		audit_records_denial(gql, "records:read", node, "placement_scope").await;
 		return Err(app_api_script::gql_error(Error::Forbidden));
 	}
-	Ok(RecordsCaller::app(&gql.identity, &gql.call_context, true))
+	Ok(RecordsCaller::app(
+		&gql.identity,
+		&gql.call_context,
+		Some(&gql.scope),
+		true,
+	))
 }
 
 async fn enforce_records_write<'a>(
@@ -120,7 +125,12 @@ async fn enforce_records_write<'a>(
 	if reads_existing {
 		enforce_records_read(gql, node).await
 	} else {
-		Ok(RecordsCaller::app(&gql.identity, &gql.call_context, false))
+		Ok(RecordsCaller::app(
+			&gql.identity,
+			&gql.call_context,
+			Some(&gql.scope),
+			false,
+		))
 	}
 }
 
@@ -1406,7 +1416,7 @@ impl QueryRoot {
 			return Ok(None);
 		};
 		if let Some(placement_id) = placement.placement_id() {
-			let mut access = open_app_access(&gql.store, &gql.identity)
+			let mut access = open_app_access(&gql.store, &gql.identity, &gql.scope)
 				.await
 				.map_err(app_api_script::gql_error)?;
 			let spec = crate::apps::tenant_apps::trials::spec_of_place(
