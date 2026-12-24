@@ -1,6 +1,7 @@
 //! Execution planning shared by HTTP-started and background-worker runs.
 use crate::{Error, Result};
 use aidash_domain::{
+	agent_result::Recorded,
 	context::{self, Context, ContextEvent},
 	entities::*,
 	model::ModelConfig,
@@ -149,7 +150,11 @@ pub fn message_read_range_for(
 	};
 	if contract.behavior.fitting != Some(ResultFitting::ThreadRecord)
 		|| call.arguments["kind"] != "message"
-		|| output["kind"] != "message"
+	{
+		return None;
+	}
+	let output = Recorded::read(output)?.data()?;
+	if output["kind"] != "message"
 		|| output["encoding"] != "json"
 		|| call.arguments["id"] != output["id"]
 	{
@@ -325,21 +330,10 @@ pub fn thread_read_plan_result(
 	tool_result_plan(pending, ResultFitting::ThreadRecord, call, step, cursor)
 }
 
-pub fn fit_thread_read_chars(
-	context: &Context,
-	call: &aidash_domain::provider::ToolCall,
-	output: &Value,
-	budget: ThreadReadFitBudget,
-) -> Result<Option<usize>> {
-	Ok(fit_tool_result(
-		context,
-		call,
-		"max_chars",
-		budget,
-		0,
-		|chars| thread_read_result(output, budget.requested, budget.offset, chars),
-	))
-}
+/// The Tool event `call` would be recorded as with the receipt a fit proposes. The Harness
+/// builds it with the function that records the result, so what fits is what is recorded.
+pub type ProposedEvent<'a> =
+	dyn Fn(&aidash_domain::provider::ToolCall, Value) -> Result<ContextEvent> + Send + Sync + 'a;
 
 /// Measure the complete call/result envelope, reserving space for remaining calls.
 pub fn tool_result_fits(
@@ -348,11 +342,12 @@ pub fn tool_result_fits(
 	parameter: &str,
 	size: usize,
 	output: Value,
+	event: &ProposedEvent<'_>,
 	budget: ThreadReadFitBudget,
-) -> bool {
+) -> Result<bool> {
 	let mut bounded = call.clone();
 	bounded.arguments[parameter] = json!(size);
-	tool_event_fits(context, &ContextEvent::tool(bounded, output), budget)
+	Ok(tool_event_fits(context, &event(&bounded, output)?, budget))
 }
 
 /// Whether one recorded tool event fits the request, reserving space for the
@@ -379,28 +374,33 @@ pub fn fit_tool_result(
 	budget: ThreadReadFitBudget,
 	minimum: usize,
 	result: impl Fn(usize) -> Value,
-) -> Option<usize> {
-	let fits = |size| tool_result_fits(context, call, parameter, size, result(size), budget);
+	event: &ProposedEvent<'_>,
+) -> Result<Option<usize>> {
+	let fits = |size| tool_result_fits(context, call, parameter, size, result(size), event, budget);
 	largest_fit(minimum.min(budget.requested), budget.requested, fits)
 }
 
 /// The largest size in `minimum..=requested` that fits, assuming smaller sizes
 /// never grow the result. Below a viable `minimum`, only an empty result is tried.
-fn largest_fit(minimum: usize, requested: usize, fits: impl Fn(usize) -> bool) -> Option<usize> {
-	if !fits(minimum) {
-		return (minimum > 0 && fits(0)).then_some(0);
+fn largest_fit(
+	minimum: usize,
+	requested: usize,
+	fits: impl Fn(usize) -> Result<bool>,
+) -> Result<Option<usize>> {
+	if !fits(minimum)? {
+		return Ok((minimum > 0 && fits(0)?).then_some(0));
 	}
 	let mut low = minimum;
 	let mut high = requested;
 	while low < high {
 		let middle = low + (high - low).div_ceil(2);
-		if fits(middle) {
+		if fits(middle)? {
 			low = middle;
 		} else {
 			high = middle - 1;
 		}
 	}
-	Some(low)
+	Ok(Some(low))
 }
 
 /// The first page offset of a `capability_search` call. An invalid cursor is
@@ -441,14 +441,15 @@ pub fn fit_capability_search(
 	context: &Context,
 	call: &aidash_domain::provider::ToolCall,
 	output: &Value,
+	event: &ProposedEvent<'_>,
 	budget: ThreadReadFitBudget,
-) -> Option<Value> {
+) -> Result<Option<Value>> {
 	fit_capability_search_page(output, budget.offset, |page| {
-		tool_event_fits(
+		Ok(tool_event_fits(
 			context,
-			&ContextEvent::tool(call.clone(), page.clone()),
+			&event(call, page.clone())?,
 			budget,
-		)
+		))
 	})
 }
 
@@ -457,11 +458,11 @@ pub fn fit_capability_search(
 pub fn fit_capability_search_page(
 	output: &Value,
 	offset: usize,
-	fits: impl Fn(&Value) -> bool,
-) -> Option<Value> {
+	fits: impl Fn(&Value) -> Result<bool>,
+) -> Result<Option<Value>> {
 	let returned = output["results"].as_array().map_or(0, Vec::len);
 	let page = |kept| capability_search_result(output, offset, kept);
-	largest_fit(returned.min(1), returned, |kept| fits(&page(kept))).map(page)
+	Ok(largest_fit(returned.min(1), returned, |kept| fits(&page(kept)))?.map(page))
 }
 
 pub fn thread_read_result(output: &Value, requested: usize, offset: usize, chars: usize) -> Value {
@@ -583,17 +584,6 @@ pub fn skill_read_result(output: &Value, chars: usize) -> Value {
 		);
 	}
 	result
-}
-
-pub fn fit_skill_read_chars(
-	context: &Context,
-	call: &aidash_domain::provider::ToolCall,
-	output: &Value,
-	budget: ThreadReadFitBudget,
-) -> Option<usize> {
-	fit_tool_result(context, call, "max_chars", budget, 1, |chars| {
-		skill_read_result(output, chars)
-	})
 }
 
 pub fn force_thread_read_compaction_window(window: usize, minimum_request: usize) -> usize {
@@ -761,31 +751,6 @@ pub fn defer_result(
 		}
 	};
 	(state, event)
-}
-
-pub fn workspace_observation_event_fits(
-	context: &Context,
-	call: &aidash_domain::provider::ToolCall,
-	limit: usize,
-	output: &Value,
-	request_tokens: usize,
-	request_window: usize,
-	remaining_calls: usize,
-) -> bool {
-	tool_result_fits(
-		context,
-		call,
-		"limit",
-		limit,
-		output.clone(),
-		ThreadReadFitBudget {
-			requested: limit,
-			offset: 0,
-			request_tokens,
-			request_window,
-			remaining_calls,
-		},
-	)
 }
 
 pub fn choose_inference_media(

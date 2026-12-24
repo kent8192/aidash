@@ -5,6 +5,7 @@ use crate::{
 	ports::federation::inbound::{InboundRepository, ReceivingKeyOwner},
 };
 use aidash_capability::federation::RequestBinding;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	federation::protocol::CURRENT,
 	nodes::{NodeAddress, registration::Counterpart},
@@ -158,7 +159,7 @@ pub async fn accept(
 			.subject_may_use(&tenant, &receiver.node, &subject)
 			.await?
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		return Ok(Admitted {
 			tenant,
@@ -231,7 +232,7 @@ pub async fn accept(
 			.mapping(&tenant, &receiver.node, &sender, &subject)
 			.await?
 			.filter(|mapping| mapping.enabled)
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotGranted))?;
 		Acting::Mapped {
 			credential_id: mapping.credential_id,
 			subject: subject.clone(),

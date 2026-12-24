@@ -1,5 +1,7 @@
 //! Isolated transport for a previously admitted Journal cell.
 use crate::{Error, Result, ports::capabilities::runner::RunnerTransport};
+use aidash_domain::ForbiddenReason;
+use aidash_domain::tool::{KnowledgeRefusal, Settlement};
 use aidash_runner_protocol::{ExecutionPodErrorCode, isolated::*};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -59,7 +61,7 @@ pub async fn create(
 			.await?,
 	)?;
 	if session.run_id != run_id || session.instance.to_string() != instance {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	Ok(session.session_id)
 }
@@ -107,17 +109,19 @@ pub async fn query(
 	let body = json!(JournalQuery {
 		profile: JournalProfile::JournalEval,
 		run_id: cell.area,
-		instance: cell.runner_instance.parse().map_err(|_| Error::Forbidden)?,
+		instance: cell.runner_instance.parse().map_err(|_| Error::Internal(
+			"stored journal cell holds an unreadable Runner instance".into()
+		))?,
 		operation_id: cell.operation,
 		usage_tenant: cell.tenant.into(),
 		epoch: u32::try_from(cell.epoch)
 			.ok()
 			.and_then(std::num::NonZeroU32::new)
-			.ok_or(Error::Forbidden)?,
+			.ok_or_else(|| Error::Internal("stored journal cell holds no epoch".into()))?,
 		seconds: u32::try_from(cell.seconds.min(600))
 			.ok()
 			.and_then(std::num::NonZeroU32::new)
-			.ok_or(Error::Forbidden)?,
+			.ok_or_else(|| Error::Internal("stored journal cell holds no time limit".into()))?,
 		code: cell.code.into(),
 		input: prepared.input.clone(),
 		chunk
@@ -136,7 +140,9 @@ pub async fn query(
 		|| receipt.acknowledged
 		|| (receipt.writer_frozen && receipt.result_digest.is_none())
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::Internal(
+			"journal Runner receipt does not match its operation".into(),
+		));
 	}
 	Ok(reply)
 }
@@ -164,7 +170,9 @@ pub async fn submit(
 			return Ok(reply);
 		}
 		if end == cell.export.len() {
-			return Err(Error::Conflict("JOURNAL_UPLOAD_INCOMPLETE".into()));
+			return Err(Error::ToolRefused(
+				KnowledgeRefusal::JournalUploadIncomplete.boxed(),
+			));
 		}
 		offset = end;
 	}
@@ -175,11 +183,17 @@ pub fn output(observed: &Value, maximum: usize) -> Result<Value> {
 	if !matches!(observed["status"].as_str(), Some("completed" | "failed"))
 		|| observed["writer_frozen"] != true
 	{
-		return Err(Error::Conflict("JOURNAL_CELL_NOT_SETTLED".into()));
+		return Err(Error::ToolRefused(
+			KnowledgeRefusal::JournalCellNotSettled.boxed(),
+		));
 	}
 	let bytes = STANDARD
-		.decode(observed["stdout"].as_str().ok_or(Error::Forbidden)?)
-		.map_err(|_| Error::Invalid("invalid Journal Query output".into()))?;
+		.decode(
+			observed["stdout"]
+				.as_str()
+				.ok_or_else(|| Error::Internal("journal Runner reply holds no stdout".into()))?,
+		)
+		.map_err(|_| Error::ToolRefused(KnowledgeRefusal::JournalOutputInvalid.boxed()))?;
 	let text = String::from_utf8_lossy(&bytes);
 	let end = text
 		.char_indices()
@@ -192,9 +206,18 @@ pub fn output(observed: &Value, maximum: usize) -> Result<Value> {
 	} else {
 		end
 	};
-	let mut result = json!({"contract":"aidash.journal.query/1", "stdout": &text[..end], "truncated": observed["truncated"] == true || end < text.len()});
+	let result = json!({"contract":"aidash.journal.query/1", "stdout": &text[..end], "truncated": observed["truncated"] == true || end < text.len()});
 	if observed["status"] == "failed" {
-		result["error"] = json!({"message":observed["error"]["message"].as_str().unwrap_or("Cell failed").chars().take(256).collect::<String>()});
+		return Ok(KnowledgeRefusal::JournalCellFailed {
+			error: observed["error"]["message"]
+				.as_str()
+				.unwrap_or_default()
+				.chars()
+				.take(256)
+				.collect(),
+			stdout: text[..end].to_owned(),
+		}
+		.receipt(Settlement::Failed));
 	}
 	Ok(result)
 }

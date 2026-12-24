@@ -8,7 +8,7 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use super::*;
 use aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass;
-use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
+use reinhardt::query::{Alias, Expr, Query};
 use std::collections::BTreeMap;
 
 #[path = "scaling/expansion.rs"]
@@ -523,18 +523,20 @@ async fn planned_queue_notices_bind_messages_in_the_conductors_thread(
 		let inputs = store.run_inputs(&TEST_FIXTURE, scenario.run).await.unwrap();
 		let result = inputs.iter().any(|i| {
 			if pass_to_participant {
-				i.content == "Collected result 1." && i.idempotency_key.starts_with("team-notice:")
+				i.content.contains("Collected result 1.")
+					&& i.idempotency_key.starts_with("team-notice:")
 			} else {
 				i.content
-					.starts_with(r#"Work Queue "big" item "i01" did not settle:"#)
+					.starts_with("Aidash notice [work_queue_item_not_settled]")
 					&& i.content.contains("The item cannot be done.")
 			}
 		});
 		if result
-			&& inputs
-				.iter()
-				.any(|i| i.content.starts_with(r#"Work Queue "big" wave "#))
-		{
+			&& inputs.iter().any(|i| {
+				i.content
+					.starts_with("Aidash notice [work_queue_wave_settled]")
+					&& i.content.contains(r#""queue":"big""#)
+			}) {
 			break inputs;
 		}
 		assert!(
@@ -555,12 +557,16 @@ async fn planned_queue_notices_bind_messages_in_the_conductors_thread(
 		.snapshot(&TEST_FIXTURE, scenario.thread)
 		.await
 		.unwrap();
-	assert!(inputs.iter().any(|i| i.content.starts_with("Work Queue ")));
+	assert!(
+		inputs
+			.iter()
+			.any(|i| i.content.starts_with("Aidash notice [work_queue_"))
+	);
 	// Every team notice the Conductor receives, including queue notices without
 	// a recipient (#1530), must be readable from its own Thread.
 	for input in &inputs {
-		let queue_notice =
-			input.content.starts_with("Work Queue ") || input.content == "Task batch finished.";
+		let queue_notice = input.content.starts_with("Aidash notice [work_queue_")
+			|| input.content == "Task batch finished.";
 		if !queue_notice && !input.idempotency_key.starts_with("team-notice:") {
 			continue;
 		}
@@ -1162,9 +1168,7 @@ async fn an_item_waiting_for_pod_capacity_halves_the_queue_and_stops_new_starts(
 	let waiting_task = runs["i01"].task_id;
 	let waiting_run = runs["i01"].id;
 	// Keep the fixture's provider from completing the item whose Pod is waiting.
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	};
+	use reinhardt::query::{Expr, ExprTrait as _};
 	let mut tx = s.runtime.store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	aidash_server::database::lock_order::execute_update_for_mode(
 		&mut *tx,
@@ -1909,9 +1913,7 @@ async fn sweep_evaluation_revisits_a_busy_card_without_consuming_its_round(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	use reinhardt::query::{
-		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-	};
+	use reinhardt::query::{Expr, ExprTrait as _, Query};
 
 	let (mut s, plan) = open_queue(&fixture, 8, None).await;
 	let original = s.thread;
@@ -2244,10 +2246,7 @@ async fn open_reader_queue(
 }
 
 async fn hold_reader(s: &Scenario, reader: Uuid) -> aidash_server::database::native::Transaction {
-	use aidash_server::database::native::query;
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	};
+	use reinhardt::query::{Alias, Expr, ExprTrait, Query};
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
 	let mut holder = s.runtime.store.pool.begin(&scope).await.unwrap();
 	aidash_server::database::lock_order::query_one(

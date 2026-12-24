@@ -1,5 +1,6 @@
 //! Resolve names under the authority of the person or policy the document names.
 use super::{Access, Error, Federation, Participant, Result, Rule, Violation};
+use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::{nodes::NodeAddress, policy::SubjectKind};
 use uuid::Uuid;
 
@@ -65,12 +66,7 @@ pub(crate) async fn reads_thread(
 	.await
 	{
 		Ok(()) => {}
-		Err(
-			Error::Forbidden
-			| Error::ForbiddenBecause(_)
-			| Error::NotFound(_)
-			| Error::AuthorityRefused(_),
-		) => {
+		Err(Error::ForbiddenBecause(_) | Error::NotFound(_) | Error::AuthorityRefused(_)) => {
 			return Ok(false);
 		}
 		Err(error) => return Err(error),
@@ -201,10 +197,10 @@ pub(super) async fn check(
 						}
 						Ok(_) => (),
 						Err(
-							Error::Forbidden
-							| Error::ForbiddenBecause(_)
+							Error::ForbiddenBecause(_)
 							| Error::TaskModel(_)
 							| Error::Refused(_)
+							| Error::ToolRefused(_)
 							| Error::AuthorityRefused(_)
 							| Error::RemoteExecutionRefused(_)
 							| Error::NodeUnreachable { .. }
@@ -216,9 +212,9 @@ pub(super) async fn check(
 							"Choose an Agent visible and usable on this Node.",
 						),
 						Err(
-							Error::Forbidden
-							| Error::ForbiddenBecause(_)
+							Error::ForbiddenBecause(_)
 							| Error::Refused(_)
+							| Error::ToolRefused(_)
 							| Error::AuthorityRefused(_)
 							| Error::RemoteExecutionRefused(_)
 							| Error::NodeUnreachable { .. }
@@ -254,7 +250,9 @@ impl super::WorkerAuthority {
 				kind,
 				"QUESTION" | "INFORMATION_REQUEST" | "APPROVAL_REQUIRED" | "CONFIRMATION"
 			) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::LocalRunOnly,
+			));
 		}
 		let lease = self.access.read().await;
 		let mut access = Access::under_lease(lease.active_ref()?).await?;
@@ -282,7 +280,9 @@ async fn ask(
 
 	let bound = remote_tools::bounding_run(access.tx.as_mut(), run.id).await?;
 	if remote_tools::is_admitted(access.tx.as_mut(), bound).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::LocalRunOnly,
+		));
 	}
 	let root: Uuid = crate::database::native::query_scalar(
 		&Query::select()
@@ -294,12 +294,12 @@ async fn ask(
 	)
 	.scalar_optional(&mut **access.tx)
 	.await?
-	.ok_or(Error::Forbidden)?;
-	let saved = super::saved(access, root).await?.ok_or_else(|| {
-		Error::Invalid(
-			"No Topology has been applied. Omit participant to ask the requester directly.".into(),
-		)
-	})?;
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotGranted,
+	))?;
+	let saved = super::saved(access, root)
+		.await?
+		.ok_or_else(|| Error::ToolRefused(CallRefusal::NoTopologyToAskFrom.refused()))?;
 	if bound != run.id {
 		let active: Option<Uuid> =
 			match subnodes::of_thread(access.tx.as_mut(), run.thread_id).await? {
@@ -353,7 +353,9 @@ async fn ask(
 				})
 		});
 		if active.is_none() || active != saved.subnode.map(|s| s.0) || !permitted {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			));
 		}
 	}
 	let Some(Participant::Person { person, .. }) = saved
@@ -362,10 +364,14 @@ async fn ask(
 		.iter()
 		.find(|p| p.id() == participant)
 	else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		));
 	};
 	if !reader(access, root, person).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		));
 	}
 	let subject: &str = if person == "requester" {
 		&access.identity.subject

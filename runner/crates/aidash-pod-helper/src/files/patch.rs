@@ -214,6 +214,36 @@ fn change(root: &File, text: &str, delete_only: bool, dry: bool) -> Result<Value
 	}
 	Ok(json!({"changed":paths}))
 }
+/// The Thread wipe count of the latest wipe of this volume, kept as the target of a
+/// symlink: recording it takes no data block, so a full volume can still be wiped.
+fn fenced(state: &Path) -> Result<u64> {
+	match fs::read_link(state.join("wiped")) {
+		Ok(count) => count
+			.to_str()
+			.and_then(|count| count.parse().ok())
+			.context("invalid wipe count"),
+		Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(0),
+		Err(e) => Err(e.into()),
+	}
+}
+/// Take the receipt lock and record `clears`, the Thread wipe count of the wipe about to
+/// run. Hold the lock until the files are gone: [`apply`] takes it too, and refuses a claim
+/// made under a lower count. The stored count never goes down.
+pub(super) fn fence(state: &Path, clears: u64) -> Result<File> {
+	mkdir(state)?;
+	let guard = lock(&state.join("patch.lock"))?;
+	if clears > fenced(state)? {
+		let next = state.join("wiped.next");
+		match fs::remove_file(&next) {
+			Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+			_ => (),
+		}
+		std::os::unix::fs::symlink(clears.to_string(), &next)?;
+		fs::rename(&next, state.join("wiped"))?;
+		File::open(state)?.sync_all()?;
+	}
+	Ok(guard)
+}
 pub(super) fn apply(root: &File, state: &Path, q: &Value) -> Result<Value> {
 	let run = run_id(q)?;
 	let text = string(&q["patch"])?;
@@ -231,11 +261,17 @@ pub(super) fn apply(root: &File, state: &Path, q: &Value) -> Result<Value> {
 	let digest = format!("{:x}", Sha256::digest(wire));
 	mkdir(state)?;
 	let _guard = lock(&state.join("patch.lock"))?;
+	// Checked before the receipt: what a claim made before a wipe wrote is gone.
+	let wiped = fenced(state)?;
+	ensure!(wiped <= q["clears"].as_u64().unwrap_or(0), WIPED);
 	let receipt = state.join(format!("patch-{claim}.json"));
 	if receipt.try_exists()? {
 		let previous: Value = serde_json::from_reader(regular(&receipt)?)?;
 		ensure!(previous["digest"] == digest, "patch claim conflict");
-		ensure!(!previous["result"].is_null(), UNCERTAIN);
+		// A claim counted for a wipe can be applied before the wipe reaches the volume,
+		// so the receipt also says which wipe its files were written after.
+		ensure!(previous["wiped"].as_u64().unwrap_or(0) == wiped, WIPED);
+		ensure!(!previous["result"].is_null(), INCOMPLETE);
 		return Ok(previous["result"].clone());
 	}
 	ensure!(apply, UNCERTAIN);
@@ -243,7 +279,7 @@ pub(super) fn apply(root: &File, state: &Path, q: &Value) -> Result<Value> {
 		atomic(
 			&receipt,
 			0o600,
-			json!({"digest":digest,"result":result})
+			json!({"digest":digest,"wiped":wiped,"result":result})
 				.to_string()
 				.as_bytes(),
 		)

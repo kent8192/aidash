@@ -4,8 +4,10 @@
 //! `OffloadBatch::ranges` is the stable hand-off for Journal Query and memory
 //! extraction; callers may pass it to their post-offload hook after persistence.
 
+use aidash_domain::agent_result::replace_content;
 pub use aidash_domain::context::offload::{
-	MARKER_READ, grouped_marker, headless_marker, is_grouped_marker, is_marker, marker,
+	MARKER_READ, grouped_marker, headless_marker, is_grouped_marker, is_marker,
+	is_offloaded_result, marker,
 };
 use aidash_domain::context::{Context, ContextEvent, HistoryEntry};
 use serde_json::Value;
@@ -91,10 +93,8 @@ pub fn note_journal_result(
 	};
 	let range = match operation.as_deref() {
 		Some("journal_query")
-			if result["contract"] == "aidash.journal.query/1"
-				&& result["stdout"].is_string()
-				&& (result.get("error").is_none()
-					|| result["stdout"].as_str().is_some_and(|s| !s.is_empty())) =>
+			if (result["contract"] == "aidash.journal.query/1" && result["stdout"].is_string())
+				|| aidash_domain::tool::failed_cell_printed(result) =>
 		{
 			input.get("journal_range").unwrap_or(&Value::Null)
 		}
@@ -168,7 +168,7 @@ fn entry_has_offloaded_marker(event: &ContextEvent) -> bool {
 					&item.content,
 				)
 		}),
-		ContextEvent::Tool { result, .. } => is_marker(result),
+		ContextEvent::Tool { result, .. } => is_offloaded_result(result),
 		_ => false,
 	}
 }
@@ -258,15 +258,16 @@ fn replace_at(
 	{
 		return false;
 	}
-	let replacement = if compact_results {
-		aidash_domain::projection::tool_results::compact_marker(entry.seq, &call.name, result)
-	} else {
-		marker(entry.seq, result)
-	};
-	if replacement.to_string().len() >= result.to_string().len() {
+	let replaced = replace_content(result, entry.seq, |data| {
+		if compact_results {
+			aidash_domain::projection::tool_results::compact_marker(entry.seq, &call.name, data)
+		} else {
+			marker(entry.seq, data)
+		}
+	});
+	if !replaced {
 		return false;
 	}
-	*result = replacement;
 	context.offloaded.get_or_insert_default();
 	batch.ranges.push(JournalRange {
 		from_seq: entry.seq,
@@ -411,7 +412,7 @@ pub fn intake(context: &mut Context, window: usize, first_seq: u64, step: u32) -
 			continue;
 		}
 		if let ContextEvent::Tool { result, .. } = &entry.event
-			&& !is_marker(result)
+			&& !is_offloaded_result(result)
 		{
 			let key = match turns[index] {
 				Some(turn) => (Some(turn), 0),
@@ -643,7 +644,7 @@ pub(super) fn newest_results(
 				return None;
 			}
 			match &entry.event {
-				ContextEvent::Tool { result, .. } if !is_marker(result) => {
+				ContextEvent::Tool { result, .. } if !is_offloaded_result(result) => {
 					Some((result.to_string().len(), index))
 				}
 				_ => None,
@@ -1008,6 +1009,43 @@ mod tests {
 			),
 			(1, i64::MAX as u64)
 		);
+	}
+
+	#[rstest::rstest]
+	#[case::printed("partial", 1)]
+	#[case::silent("", 0)]
+	fn a_failed_cell_counts_as_a_read_only_when_it_printed(
+		#[case] stdout: &str,
+		#[case] reads: usize,
+	) {
+		use aidash_domain::tool::{KnowledgeRefusal, Settlement, builtin_result};
+		let mut context = Context::default();
+		let policy = aidash_domain::context::policy::Effective::of(None);
+		let contract = aidash_domain::tool::builtin_contract("journal_query").unwrap();
+		let receipt = KnowledgeRefusal::JournalCellFailed {
+			error: "ZeroDivisionError".into(),
+			stdout: stdout.into(),
+		}
+		.receipt(Settlement::Failed);
+		let result = serde_json::to_value(builtin_result(
+			"journal_query",
+			receipt,
+			contract.replay_safe(),
+		))
+		.unwrap();
+
+		note_journal_result(
+			&mut context,
+			uuid::Uuid::nil(),
+			&contract,
+			&json!({"code":"print(journal()); 1/0"}),
+			&result,
+			1,
+			0,
+			&policy,
+		);
+
+		assert_eq!(context.offload_reads.ranges.len(), reads);
 	}
 
 	#[test]

@@ -50,7 +50,7 @@ async fn active_external(store: &Store, directory: &Path) -> Result<FileRecovery
 		.memory_recovery()
 		.ok_or(Error::SemanticUnavailable)?;
 	if active.epoch()? != recovery.load()?.epoch {
-		return Err(Error::Forbidden);
+		return Err(Error::Conflict("memory recovery epoch changed".into()));
 	}
 	recovery.verify().await?;
 	Ok(recovery)
@@ -169,10 +169,10 @@ impl reinhardt::commands::CapabilityCommand for Command {
 			let database = crate::database::runtime::connect_maintenance(&url, 8).await?;
 			let directory = matches
 				.get_one::<PathBuf>("directory")
-				.ok_or(Error::Forbidden)?;
+				.ok_or_else(|| Error::Invalid("--directory is required".into()))?;
 			let store = attach(
 				Store::from_pool(
-					database.into_postgres().ok_or(Error::Forbidden)?,
+					database.into_postgres().ok_or_else(|| Error::Internal("memory recovery requires PostgreSQL".into()))?,
 					config.deployment.clone(),
 				)
 				.await?
@@ -272,7 +272,7 @@ impl reinhardt::commands::CapabilityCommand for Command {
 						);
 					}
 				}
-				_ => return Err(Error::Forbidden),
+				_ => return Err(Error::Invalid("unknown memory recovery action".into())),
 			}
 			Ok(())
 		}

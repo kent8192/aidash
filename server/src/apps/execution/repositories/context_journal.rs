@@ -38,7 +38,9 @@ async fn handed_grant(
 		.tenant_name()
 		.is_some_and(|tenant| tenant.as_str() != access.identity.tenant)
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	let Some(id) =
 		super::subnodes::of_thread(access.tx.native_mut().as_mut(), reader.thread_id).await?
@@ -168,10 +170,9 @@ impl aidash_application::ports::journal_export::JournalSource for Store {
 		}
 		let lines = match self.export(scope, reader_run, target_run, None).await {
 			Ok(lines) => lines,
-			Err(
-				aidash_application::Error::Forbidden
-				| aidash_application::Error::ForbiddenBecause(_),
-			) if reader_run != target_run && range.is_some() => {
+			Err(aidash_application::Error::ForbiddenBecause(_))
+				if reader_run != target_run && range.is_some() =>
+			{
 				self.export(scope, reader_run, target_run, range).await?
 			}
 			Err(error) => return Err(error),
@@ -253,7 +254,9 @@ impl Store {
 		// Cross-Run reads stay with local Runs, where they are authorized.
 		if !reader.is_local(self.deployment.as_str()) {
 			if reader_run != target_run {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::LocalRunOnly,
+				));
 			}
 			let (store, scope) = (self.clone(), scope.clone());
 			return crate::database::provider_io::try_isolated_root_scoped(move |outside| {
@@ -276,7 +279,9 @@ impl Store {
 			true,
 		)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 		let result: Result<Stored> = native::borrowed(async {
 			if reader_run != target_run {
 				if let Some((creator, grant)) = handed_grant(scope, &mut access, reader).await? {
@@ -285,7 +290,9 @@ impl Store {
 							from >= grant.from_seq && through <= grant.through_seq
 						});
 					if !granted {
-						return Err(Error::Forbidden);
+						return Err(Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::NotGranted,
+						));
 					}
 					return Stored::load(access.tx.native_mut(), target_run, bounds).await;
 				}
@@ -296,7 +303,9 @@ impl Store {
 					));
 				};
 				if !access.run_visible(target.metadata()).await? {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotVisible,
+					));
 				}
 				access
 					.commit_read_membership(async |tx| {

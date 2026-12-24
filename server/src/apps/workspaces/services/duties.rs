@@ -198,7 +198,7 @@ impl DutyScope for Adapter<'_> {
 	async fn sees_thread(&mut self, thread: Uuid) -> aidash_application::Result<bool> {
 		let resource = match self.access.thread(thread).await {
 			Ok(resource) => resource,
-			Err(Error::NotFound(_) | Error::Forbidden | Error::ForbiddenBecause(_)) => {
+			Err(Error::NotFound(_) | Error::ForbiddenBecause(_)) => {
 				return Ok(false);
 			}
 			Err(error) => return Err(error.into()),
@@ -448,8 +448,7 @@ impl DutyScope for Adapter<'_> {
 			// Explain why the replacement cannot open, as before the default
 			// space replaced the deleted Thread's own one (#991, ADR 0145).
 			Err(
-				error @ (aidash_application::Error::Forbidden
-				| aidash_application::Error::ForbiddenBecause(_)
+				error @ (aidash_application::Error::ForbiddenBecause(_)
 				| aidash_application::Error::NotFound(_)),
 			) => {
 				let space = crate::apps::workspaces::repositories::scratch::read(
@@ -698,7 +697,9 @@ pub(crate) fn execute(
 
 async fn execute_inner(f: &Federation, actor: Actor, op: Operation) -> Result<Value> {
 	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	};
 	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 		async |outside| {
@@ -1432,7 +1433,13 @@ async fn dispatch_node_handoffs(f: &Federation) -> Result<()> {
 		let result: Result<()> = async {
 			let tenant: String = row.try_get("tenant")?;
 			let route: NodeHandoff = serde_json::from_value(row.try_get("node_handoff")?)?;
-			let target = route.path.last().ok_or(Error::Forbidden)?.to_string();
+			let target = route
+				.path
+				.last()
+				.ok_or(Error::Internal(
+					"a stored Node handoff route has no target".into(),
+				))?
+				.to_string();
 			let selection: Option<aidash_domain::TaskModel> = row
 				.try_get::<Option<Value>>("task_model")?
 				.map(serde_json::from_value)
@@ -1451,7 +1458,9 @@ async fn dispatch_node_handoffs(f: &Federation) -> Result<()> {
 			}
 			let access = crate::authorization::execution::proof_for_run(&f.store, &run.metadata())
 				.await?
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				))?;
 			let identity = access.identity.clone();
 			access.finish(Ok(())).await?;
 			let repository = crate::apps::identity::repositories::home_execution::Repository {
@@ -1576,13 +1585,13 @@ fn refusal_code(message: &str) -> bool {
 /// claim rolls back and the next pass tries the same tick again.
 fn classify(error: &Error) -> Option<Miss> {
 	match error {
-		Error::Forbidden
-		| Error::ForbiddenBecause(_)
+		Error::ForbiddenBecause(_)
 		| Error::AccountSuspended { .. }
 		| Error::NotFound(_)
 		| Error::Invalid(_)
 		| Error::Unprocessable(_)
 		| Error::Refused(_)
+		| Error::ToolRefused(_)
 		| Error::AuthorityRefused(_)
 		| Error::RemoteExecutionRefused(_)
 		| Error::ResumeBlocked(_)
@@ -1610,7 +1619,6 @@ pub(super) fn requester_refused(error: &Error) -> bool {
 		error,
 		Error::Unauthorized
 			| Error::CredentialUnauthorized(_)
-			| Error::Forbidden
 			| Error::ForbiddenBecause(_)
 			| Error::CredentialForbidden(_)
 			| Error::AccountSuspended { .. }
@@ -1707,7 +1715,9 @@ async fn fire(
 					format!("the Requester may no longer {action} in this Thread"),
 					TickStatus::Failed,
 				));
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				));
 			}
 		}
 		// Only a refusal stops the Duty; any other error, such as a
@@ -1719,7 +1729,7 @@ async fn fire(
 		.await
 		{
 			Ok(()) => {}
-			Err(error @ (Error::NotFound(_) | Error::Forbidden | Error::ForbiddenBecause(_))) => {
+			Err(error @ (Error::NotFound(_) | Error::ForbiddenBecause(_))) => {
 				stopping = Some((
 					Halt::ThreadDeleted,
 					"the Duty's Thread was deleted".into(),
@@ -1762,7 +1772,7 @@ async fn fire(
 		}
 		match crate::authorization::catalog::entry(lease.access_mut(), target, action).await {
 			Ok(_) => {}
-			Err(error @ (Error::NotFound(_) | Error::Forbidden | Error::ForbiddenBecause(_))) => {
+			Err(error @ (Error::NotFound(_) | Error::ForbiddenBecause(_))) => {
 				stopping = Some((
 					Halt::AgentVersionUnusable,
 					format!(
@@ -2314,7 +2324,10 @@ mod tests {
 
 	#[rstest]
 	#[case(Error::Conflict("RUNTIME_UNAVAILABLE: no isolated runner configured".into()), true)]
-	#[case(Error::Forbidden, true)]
+	#[case(
+		Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotGranted),
+		true
+	)]
 	#[case(Error::AccountSuspended { epoch: 1 }, true)]
 	#[case(Error::NotFound("agent".into()), true)]
 	#[case(Error::Refused("Subnode has ended".into()), true)]

@@ -88,6 +88,7 @@ pub fn map_runner_error_code(code: &ExecutionPodErrorCode) -> BoundaryFailure {
 		| ExecutionPodErrorCode::RunnerUnavailable
 		| ExecutionPodErrorCode::LogUnavailable
 		| ExecutionPodErrorCode::PatchReceiptUnavailable
+		| ExecutionPodErrorCode::PatchReceiptIncomplete
 		| ExecutionPodErrorCode::FileIoUnavailable
 		| ExecutionPodErrorCode::BrowserBusy
 		| ExecutionPodErrorCode::BrowserUnavailable
@@ -486,7 +487,9 @@ pub fn map_execution_failure(failure: &ExecutionFailure) -> BoundaryFailure {
 		ExecutionFailure::MediaRoute(_) => {
 			BoundaryFailure::Provider(ProviderFailureCode::ModelUnavailable)
 		}
-		ExecutionFailure::ServiceOutage(_) | ExecutionFailure::DependencyWait(_) => {
+		ExecutionFailure::ServiceOutage(_)
+		| ExecutionFailure::OperatorNeeded(_)
+		| ExecutionFailure::DependencyWait(_) => {
 			BoundaryFailure::Tool(ToolFailureCode::EndpointUnavailable)
 		}
 		ExecutionFailure::PlanAllowance(_) => {
@@ -546,10 +549,8 @@ fn federation_unavailable() -> BoundaryFailure {
 pub fn map_application_error(error: &Error) -> BoundaryFailure {
 	match error {
 		Error::ForbiddenBecause(reason) => map_authority_reason(*reason),
-		// A refusal that names no reason is still a refusal by policy.
-		Error::Forbidden | Error::Unauthorized => {
-			BoundaryFailure::Authority(ForbiddenReason::PolicyDenied)
-		}
+		// An unauthenticated caller is refused by policy.
+		Error::Unauthorized => BoundaryFailure::Authority(ForbiddenReason::PolicyDenied),
 		Error::IdentityDisabled | Error::AccountSuspended { .. } => {
 			BoundaryFailure::Authority(ForbiddenReason::AccountSuspended)
 		}
@@ -621,6 +622,7 @@ pub fn map_application_error(error: &Error) -> BoundaryFailure {
 		| Error::Unprocessable(_)
 		| Error::TaskModel(_)
 		| Error::Refused(_)
+		| Error::ToolRefused(_)
 		| Error::ProjectionRetired(_) => {
 			BoundaryFailure::Application(ApplicationFailureCode::InvalidRequest)
 		}
@@ -676,7 +678,9 @@ pub fn map_application_error(error: &Error) -> BoundaryFailure {
 
 fn map_domain_error(error: &aidash_domain::Error) -> BoundaryFailure {
 	match error {
-		aidash_domain::Error::ScratchSettings(_) | aidash_domain::Error::Invalid(_) => {
+		aidash_domain::Error::ScratchSettings(_)
+		| aidash_domain::Error::Invalid(_)
+		| aidash_domain::Error::ToolRefused(_) => {
 			BoundaryFailure::Application(ApplicationFailureCode::InvalidRequest)
 		}
 		aidash_domain::Error::Conflict(_) => {

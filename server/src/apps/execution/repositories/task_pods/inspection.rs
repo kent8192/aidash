@@ -1,6 +1,7 @@
 //! Inspect and clear Task-affine layers under the Scratch Space access transaction.
 use super::*;
 use crate::authorization::access::Access;
+use aidash_domain::agent_result::{PodNotice, SavedTree};
 use aidash_domain::{TaskStatus, scratch::lifecycle::MaterializationState};
 use materialize::read::ReadyTree;
 
@@ -172,7 +173,7 @@ async fn stored(tx: &mut dyn TransactionExecutor, version: &SpaceBaseVersion) ->
 pub(crate) async fn restart_notice(
 	tx: &mut dyn TransactionExecutor,
 	task: Uuid,
-) -> Result<Option<String>> {
+) -> Result<Option<PodNotice>> {
 	let Some(layer) = TaskLayer::objects()
 		.filter(TaskLayer::field_task_id().eq(task))
 		.all_with_executor(tx)
@@ -185,12 +186,15 @@ pub(crate) async fn restart_notice(
 	let Some(reason) = reason(&layer) else {
 		return Ok(None);
 	};
-	let availability = match readable(tx, &layer).await {
-		Ok(Some(_)) => "An earlier saved tree is readable. It may lack final changes.",
-		Ok(None) => "No saved tree is readable.",
-		Err(_) => "Saved tree availability could not be confirmed.",
+	let saved = match readable(tx, &layer).await {
+		Ok(Some(_)) => SavedTree::Readable,
+		Ok(None) => SavedTree::Absent,
+		Err(_) => SavedTree::Unconfirmed,
 	};
-	Ok(Some(format!("{reason} {availability}")))
+	Ok(Some(PodNotice::Restart {
+		reason: reason.to_string(),
+		saved,
+	}))
 }
 
 pub(super) fn require_complete(layer: &TaskLayer) -> Result<()> {
@@ -391,9 +395,12 @@ pub(super) async fn task_info(
 }
 
 pub(crate) async fn clear(access: &mut Access, space: Uuid, task: Uuid) -> Result<()> {
-	let (thread, status) = task_info(&mut **access.tx, task, true)
-		.await?
-		.ok_or(Error::Forbidden)?;
+	let (thread, status) =
+		task_info(&mut **access.tx, task, true)
+			.await?
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 	access.require_thread(thread, "thread.read").await?;
 	access.require_thread(thread, "message.create").await?;
 	if !status.is_terminal() {

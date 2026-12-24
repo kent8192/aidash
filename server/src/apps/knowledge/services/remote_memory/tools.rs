@@ -31,7 +31,9 @@ pub(crate) async fn binding(
 		query,
 	)
 	.await?;
-	let semantic: Semantic = serde_json::from_value(saved.ok_or(Error::Forbidden)?)?;
+	let semantic: Semantic = serde_json::from_value(saved.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?)?;
 	let binding = semantic
 		.native()
 		.ok_or_else(|| Error::Invalid("this Remote Grant carries no Home memory".into()))?

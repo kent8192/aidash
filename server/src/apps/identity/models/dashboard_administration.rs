@@ -160,7 +160,9 @@ impl DashboardRegistrationRequest {
 			.await?
 			.ok_or(Error::Unauthorized)?;
 		if account.disabled_at.is_some() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		let now = database_time(tx).await?;
 		if Self::objects()
@@ -508,7 +510,9 @@ impl DashboardRegistrationRequest {
 		let now = database_time(tx).await?;
 		dashboard_rules::require_pending(&registration.status, registration.expires_at, now)?;
 		if identity.disabled_at.is_some() {
-			return Err(Error::Forbidden);
+			return Err(Error::Conflict(
+				"the identity of this registration is disabled".into(),
+			));
 		}
 		if registration
 			.tenant
@@ -1463,7 +1467,9 @@ impl DashboardMapping {
 					.as_ref()
 					.ok_or_else(|| Error::NotFound("mapping".into()))?;
 				if target.identity_id() == administrator.identity_id {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::ActorNotAllowed,
+					));
 				}
 				let decided = administrator.authorize(
 					&snapshot,
@@ -1681,7 +1687,9 @@ impl DashboardDeploymentAdministratorGrant {
 		revision: i64,
 	) -> Result<DeploymentAdministratorGrant> {
 		if enabled && identity.disabled_at.is_some() {
-			return Err(Error::Forbidden);
+			return Err(Error::Conflict(
+				"the identity of this grant is disabled".into(),
+			));
 		}
 		let existing = Self::objects()
 			.filter(Self::field_identity_id().eq(identity.id))

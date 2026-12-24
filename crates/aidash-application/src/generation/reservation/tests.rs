@@ -3,6 +3,7 @@ use crate::{
 	generation::test_support,
 	ports::{catalog::CatalogScope, generation::reservation::GenerationReservationScope},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	generation::{
 		policy::Embedding,
@@ -142,7 +143,7 @@ async fn point(world: &World, name: String) -> Result<()> {
 		)
 	};
 	if denied {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 	}
 	if fail {
 		return Err(Error::Internal("adapter failure".into()));
@@ -499,7 +500,7 @@ async fn both_remote_permissions_are_required_before_begin(
 	let (mut authority, repository) = adapters(&world);
 	assert!(matches!(
 		reserve(&mut authority, &repository, &usage).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	assert!(!world.calls().contains(&"begin".into()));
 	assert!(!world.calls().contains(&"catalog.document".into()));
@@ -571,7 +572,7 @@ async fn inherited_catalog_approval_is_applied_to_local_worker_usage(
 	let (mut authority, repository) = adapters(&world);
 	assert!(matches!(
 		reserve(&mut authority, &repository, &usage).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	assert!(!world.calls().contains(&"catalog.document".into()));
 	assert!(!world.calls().contains(&"begin".into()));

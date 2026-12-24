@@ -1,4 +1,5 @@
 use super::*;
+use aidash_domain::ForbiddenReason;
 use rstest::rstest;
 
 fn permitting(origins: &[&str]) -> KeylessAccess {
@@ -25,7 +26,7 @@ async fn resolve(access: &KeylessAccess, endpoint: &str) -> Result<Access> {
 async fn private_address_literals_are_refused_without_a_permission(#[case] endpoint: &str) {
 	assert!(matches!(
 		resolve(&KeylessAccess::default(), endpoint).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 }
 
@@ -85,7 +86,7 @@ async fn a_fixture_permission_reaches_every_clone() {
 	assert_eq!(resolved.keyless, Some(Destination::Permitted));
 	assert!(matches!(
 		resolve(&runtime_copy, "http://127.0.0.1:8080/v1").await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 }
 

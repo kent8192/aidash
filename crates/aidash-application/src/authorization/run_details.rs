@@ -5,6 +5,7 @@ use crate::{
 		InspectionPage, RunDetails, RunDetailsRepository, RunDetailsScope,
 	},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{RunInspection, context::lifecycle::JournalState};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -64,7 +65,7 @@ pub async fn visible_in(scope: &mut dyn RunDetailsScope, id: Uuid) -> Result<Run
 	let run = in_thread(scope, id).await?;
 	scope.prepare_visible(std::slice::from_ref(&run)).await?;
 	if !scope.run_visible(&run).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 	}
 	Ok(run)
 }
@@ -108,13 +109,13 @@ pub async fn visible_many_counted_in(
 	for (thread_id, runs) in local {
 		let thread = match scope.thread(thread_id).await {
 			Ok(thread) => thread,
-			Err(Error::Forbidden | Error::ForbiddenBecause(_)) => continue,
+			Err(Error::ForbiddenBecause(_)) => continue,
 			Err(error) => return Err(error),
 		};
 		scope.set_context(thread.attributes.clone());
 		match scope.require(&thread, "thread.read").await {
 			Ok(()) => {}
-			Err(Error::Forbidden | Error::ForbiddenBecause(_)) => continue,
+			Err(Error::ForbiddenBecause(_)) => continue,
 			Err(error) => return Err(error),
 		}
 		decide_prepared(scope, runs, &mut visible, &mut silent).await?;
@@ -134,12 +135,12 @@ async fn decide_prepared(
 	match scope.prepare_visible(&runs).await {
 		Ok(()) => {}
 		// The batch read refused as a whole: decide each Run on its own.
-		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {
+		Err(Error::ForbiddenBecause(_)) => {
 			for run in runs {
 				let id = run.id;
 				match scope.prepare_visible(std::slice::from_ref(&run)).await {
 					Ok(()) => {}
-					Err(Error::Forbidden | Error::ForbiddenBecause(_)) => continue,
+					Err(Error::ForbiddenBecause(_)) => continue,
 					Err(error) => return Err(error),
 				}
 				if decide(scope, &run, silent).await? {
@@ -165,7 +166,7 @@ async fn decide(
 	scope.begin_run_check();
 	let visible = match scope.run_visible(run).await {
 		Ok(visible) => visible,
-		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => false,
+		Err(Error::ForbiddenBecause(_)) => false,
 		Err(error) => return Err(error),
 	};
 	if let (false, Some(node)) = (visible, scope.take_run_silence()) {
@@ -174,7 +175,10 @@ async fn decide(
 	Ok(visible)
 }
 async fn in_thread(scope: &mut dyn RunDetailsScope, id: Uuid) -> Result<RunInspection> {
-	let raw = scope.run(id).await?.ok_or(Error::Forbidden)?;
+	let raw = scope
+		.run(id)
+		.await?
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	let run = raw.inspect();
 	if run.is_local(scope.node_id()) {
 		let thread = scope.thread(run.thread_id).await?;
@@ -190,10 +194,10 @@ pub async fn inspect_in(
 ) -> Result<RunDetails> {
 	let mut run = in_thread(scope, id).await?;
 	if !scope.run_visible(&run).await? {
-		return Err(scope
-			.run_reads_block(&run)
-			.await?
-			.map_or(Error::Forbidden, Error::RunHidden));
+		return Err(scope.run_reads_block(&run).await?.map_or(
+			Error::ForbiddenBecause(ForbiddenReason::NotVisible),
+			Error::RunHidden,
+		));
 	}
 	// Offered only to a local caller who may decline it, decided without recording a denial.
 	let offered = run.declinable_call.take();

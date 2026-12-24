@@ -10,11 +10,13 @@ use crate::{
 		AcceptedOperation, OperationAdmissionScope,
 		execution_pod::{
 			CommandRequest, CommandResult, ExecutionPodError, ExecutionPodErrorCode,
-			ExecutionPodErrorRecovery, PodOutage, RecoveryOwner, RunStopReason,
+			ExecutionPodErrorRecovery, PodOutage, RunStopReason, WaitClass,
 		},
 		pod_operations::{PodContext, PodOperation, PodOperationRepository},
 	},
 };
+use aidash_domain::agent_result::{Notify, PodNotice};
+use aidash_domain::capabilities::faults::PodFault;
 use aidash_domain::{
 	RunMetadata,
 	capabilities::{
@@ -35,7 +37,6 @@ pub mod version;
 pub const SHELL: &str = "shell";
 pub const PYTHON: &str = "code_interpreter";
 /// Leads a cell's output when its interpreter was started afresh.
-const SESSION_RESET_NOTICE: &str = "[The Python session restarted because the Execution Pod was replaced; earlier variables and imports are gone.]\n";
 
 /// Admit a command or Python cell in the Run’s Scratch Space directory.
 /// Timed Background processes use the Deployment’s separate time ceiling.
@@ -50,7 +51,7 @@ pub async fn accept<O: Send>(
 ) -> Result<Value> {
 	let mut limits = scope.limits();
 	if input.background && kind != SHELL || input.notify_on_exit && !input.background {
-		return Err(Error::Invalid("INVALID_BACKGROUND_OPTIONS".into()));
+		return Err(PodFault::InvalidBackgroundOptions.into());
 	}
 	let mut extra = json!({"runtime": POD_RUNTIME, "scratch_space_id": scratch_space_id, "working_directory": working_directory});
 	if let Some(session_id) = expected_session_id {
@@ -60,29 +61,28 @@ pub async fn accept<O: Send>(
 	let key = input.key(run.id);
 	if let Some((previous, previous_digest)) = scope.previous(&key).await? {
 		if previous_digest != digest {
-			return Err(Error::Conflict("IDEMPOTENCY_CONFLICT".into()));
+			return Err(PodFault::IdempotencyConflict.into());
 		}
 		return scope.result(&previous, 0).await;
 	}
 	if input.background {
 		limits.maximum_seconds = scope.background_maximum_seconds().await?;
-		let requested = input.timeout_seconds.ok_or_else(|| {
-			Error::Invalid("BACKGROUND_TIME_LIMIT_REQUIRED: provide timeout_seconds".into())
-		})?;
+		let requested = input
+			.timeout_seconds
+			.ok_or_else(|| PodFault::BackgroundTimeLimitRequired)?;
 		if requested > limits.maximum_seconds {
-			return Err(Error::Invalid(format!(
-				"{}{}",
-				aidash_domain::capabilities::errors::BACKGROUND_LIMIT_PREFIX,
-				limits.maximum_seconds,
-			)));
+			return Err(PodFault::BackgroundTimeLimitExceeded {
+				maximum: limits.maximum_seconds,
+			}
+			.into());
 		}
 	}
 	let seconds = input.seconds(limits)?;
 	if !limits.admission {
-		return Err(Error::Conflict("CAPABILITIES_DISABLED".into()));
+		return Err(PodFault::CapabilitiesDisabled.into());
 	}
 	if run.phase.is_terminal() || run.control != aidash_domain::RunControl::Active {
-		return Err(Error::Conflict("RUN_NOT_ACTIVE".into()));
+		return Err(PodFault::RunNotActive.into());
 	}
 	scope.require_write().await?;
 	scope.admit_sandboxed_tool().await?;
@@ -288,7 +288,7 @@ pub fn observe(operation: &PodOperation, reply: &CommandResult, now: f64) -> (St
 	if python && reply.session_replaced == Some(true) {
 		// The cell ran in a new interpreter: say so before its output (#745).
 		object.insert("session_reset".into(), json!(true));
-		let mut notice = SESSION_RESET_NOTICE.as_bytes().to_vec();
+		let mut notice = format!("{}\n", PodNotice::SessionReset.notice().render()).into_bytes();
 		notice.extend_from_slice(&output);
 		output = notice;
 	}
@@ -379,28 +379,32 @@ fn now() -> f64 {
 	chrono::Utc::now().timestamp_millis() as f64 / 1000.0
 }
 
-/// An Execution Pod error as the tool layer reports it. A Runner refusal keeps
-/// its code, so an Agent reads `INVALID_PATH` or `PYTHON_UNAVAILABLE`.
+/// An Execution Pod error as the tool layer reports it. A Runner answer the Agent reads
+/// keeps its own typed fault.
 pub fn tool_error(error: ExecutionPodError) -> Error {
 	match error {
 		ExecutionPodError::Remote { code, message, .. } => {
-			let RecoveryOwner::Agent(guidance) = code.recovery_owner() else {
+			let WaitClass::Agent(answer) = code.wait_class() else {
 				return Error::Port(Box::new(PodOutage {
 					code,
 					message,
 					may_have_run: true,
 				}));
 			};
-			let text = format!("{}: {message}. {guidance}", agent_code(&code.to_string()));
-			match code {
-				ExecutionPodErrorCode::CommandNotFound
-				| ExecutionPodErrorCode::FileNotFound
-				| ExecutionPodErrorCode::NotBackground => Error::NotFound(text),
-				// The helper may have changed files, but its receipt lets the same
-				// idempotency key recover the result. That is a conflict the caller
-				// resolves, not an environment outage.
-				ExecutionPodErrorCode::FileHelperFailed => Error::Conflict(text),
-				_ => Error::Invalid(text),
+			let fault = PodFault::Runner {
+				answer,
+				code: agent_code(&code.to_string()),
+				words: message,
+			};
+			if !answer.left_effects() {
+				return fault.into();
+			}
+			// The Runner may have changed something, so this cannot say that nothing ran.
+			// `apply_patch` turns these into a receipt before they reach here.
+			if code == ExecutionPodErrorCode::FileHelperFailed {
+				Error::Conflict(fault.to_string())
+			} else {
+				Error::Invalid(fault.to_string())
 			}
 		}
 		ExecutionPodError::Transport(error) => error,
@@ -651,7 +655,7 @@ async fn submit(
 			Ok(())
 		}
 		Err(ExecutionPodError::Remote { code, message, .. })
-			if !matches!(code.recovery_owner(), RecoveryOwner::Agent(_))
+			if !matches!(code.wait_class(), WaitClass::Agent(_))
 				&& code != ExecutionPodErrorCode::SessionReset =>
 		{
 			// Pre-dispatch refusals can retry the existing operation id. For
@@ -746,10 +750,6 @@ async fn submit(
 		}
 		Err(ExecutionPodError::Remote { code, message, .. }) => {
 			// The Runner answered, so it holds nothing for this operation.
-			let message = match code.recovery_owner() {
-				RecoveryOwner::Agent(guidance) => format!("{message}. {guidance}"),
-				_ => message,
-			};
 			let mut result = refused(operation, &code.to_string(), &message);
 			if code == ExecutionPodErrorCode::SessionReset {
 				result["session_reset"] = json!(true);
@@ -857,12 +857,9 @@ pub async fn drive(
 				.await?;
 			return Ok(());
 		}
-		Err(
-			Error::Forbidden
-			| Error::ForbiddenBecause(_)
-			| Error::NotFound(_)
-			| Error::Unauthorized,
-		) if operation.state == "prepared" => {
+		Err(Error::ForbiddenBecause(_) | Error::NotFound(_) | Error::Unauthorized)
+			if operation.state == "prepared" =>
+		{
 			repository
 				.save_attempt(
 					outside,
@@ -881,12 +878,7 @@ pub async fn drive(
 		// through this Run: its authority was revoked (the Read Recheck stops the
 		// Run's processes) or its Scratch Space is gone. Retrying would keep it
 		// active forever, so it ends with an unknown outcome.
-		Err(
-			Error::Forbidden
-			| Error::ForbiddenBecause(_)
-			| Error::NotFound(_)
-			| Error::Unauthorized,
-		) => {
+		Err(Error::ForbiddenBecause(_) | Error::NotFound(_) | Error::Unauthorized) => {
 			if operation.input["background"] == true
 				&& let Some(reply) = repository
 					.background_after_context_lost(outside, &operation)
@@ -989,7 +981,7 @@ pub async fn drive(
 							.map(|_| ())
 					}
 					ExecutionPodError::Remote { code, message, .. }
-						if !matches!(code.recovery_owner(), RecoveryOwner::Agent(_)) =>
+						if !matches!(code.wait_class(), WaitClass::Agent(_)) =>
 					{
 						Err(Error::Port(Box::new(PodOutage {
 							code,
@@ -1083,7 +1075,7 @@ pub async fn drive(
 						..
 					} => Ok(()),
 					ExecutionPodError::Remote { code, message, .. }
-						if !matches!(code.recovery_owner(), RecoveryOwner::Agent(_)) =>
+						if !matches!(code.wait_class(), WaitClass::Agent(_)) =>
 					{
 						Err(Error::Port(Box::new(PodOutage {
 							code,

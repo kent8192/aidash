@@ -763,7 +763,6 @@ async fn cyclic_journal_dependencies_terminate_and_propagate_revocation(
 			200
 		);
 	}
-	use aidash_server::apps::execution::models::Run as RunRecord;
 	use aidash_server::apps::identity::models::{
 		AuthorizationRunRead, states::AuthorizationRunReadResourceKind,
 	};

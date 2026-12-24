@@ -145,6 +145,7 @@ async fn server_requests() {
 			"run_id":r,
 			"claim_id":id(7),
 			"apply":true,
+			"claim_uid":id(21),
 			"patch":"*** Begin Patch\n*** Add File: a\n+needle\n*** End Patch"
 		})
 	);

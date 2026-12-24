@@ -179,7 +179,9 @@ impl AuthorizationRunRead {
 		)
 		.await?;
 		if found.is_none() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			));
 		}
 		Ok(tenant)
 	}
@@ -282,7 +284,9 @@ impl AuthorizationRunOutput {
 			.await
 			.map_err(FrameworkError::from)?;
 		if valid.is_empty() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			));
 		}
 		AuthorizationRunRead::record_sources(tx, run, thread, &[(kind.into(), id)]).await?;
 		let (sql, values) = Query::insert()

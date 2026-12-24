@@ -7,8 +7,11 @@
 //! Conductor. Nothing notifies the Conductor around these two writers.
 use super::*;
 use crate::apps::workspaces::models::{Message, NewMessage, Publisher};
+use aidash_domain::agent_result::{NoticeText, TeamNotice};
+use aidash_domain::coordination::call::CallRefusal;
+use aidash_domain::coordination::request::RequestRefusal;
 use aidash_domain::{
-	conductor_request::{ItemScope, JournalLink, OpenRequest},
+	conductor_request::{ConductorRequestKind, ItemScope, JournalLink, OpenRequest},
 	topology::{journal::Route, work_queue::execution::ItemSource},
 	wait::{TeamActionOutcome, ToolOutcome},
 };
@@ -47,7 +50,14 @@ fn text<'a>(input: &'a Value, field: &str) -> Result<&'a str> {
 		.and_then(Value::as_str)
 		.map(str::trim)
 		.filter(|text| !text.is_empty())
-		.ok_or_else(|| Error::Invalid(format!("{field} must be a non-empty string.")))
+		.ok_or_else(|| {
+			Error::ToolRefused(
+				CallRefusal::FieldEmpty {
+					words: field.to_string(),
+				}
+				.refused(),
+			)
+		})
 }
 
 /// Who may read the recorded text of a request: the requester's own item, or
@@ -108,8 +118,8 @@ pub(crate) async fn participant_request(
 		.flatten();
 	if change.is_some() && item.is_some() {
 		// Only a holder of Task Plan proposal authority proposes (ADR 0240 §1).
-		return Err(Error::Refused(
-			"A Work Queue item Participant cannot propose a Task Plan. Send a topology_request with the reason instead.".into(),
+		return Err(Error::ToolRefused(
+			RequestRefusal::ItemParticipantCannotPropose.refused(),
 		));
 	}
 	let text = text(
@@ -135,7 +145,12 @@ pub(crate) async fn participant_request(
 		// Before activation only the plain Topology Request exists: an
 		// item's was relayed above, a member's never reaches this intake
 		// (ADR 0240 §8).
-		return Err(Error::Refused(INACTIVE.into()));
+		return Err(Error::ToolRefused(
+			RequestRefusal::CardInactive {
+				words: INACTIVE.into(),
+			}
+			.refused(),
+		));
 	};
 	refuse_if_ending(&mut **access.tx, &conductor).await?;
 	let id = ConductorRequestId::mint(card, key);
@@ -340,10 +355,15 @@ async fn relay_item_request(
 			&f.store,
 			access.tx.native_mut(),
 			conductor,
-			&format!(
-				"Topology Request from {who} in Work Queue {:?} item {:?}: {reason}",
-				seat.scope.queue, seat.scope.item
-			),
+			&[
+				TeamNotice::TopologyRequested {
+					message: key.to_owned(),
+					from: who.to_owned(),
+					item: Some(seat.scope.clone()),
+				}
+				.into(),
+				NoticeText::agent(reason.to_owned()),
+			],
 			format!(
 				"{}wq-topo-req:{key}",
 				aidash_domain::run_input::TEAM_NOTICE_PREFIX

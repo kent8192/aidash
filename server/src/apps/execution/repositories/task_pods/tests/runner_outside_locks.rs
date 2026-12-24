@@ -4,6 +4,7 @@ use super::machines::{Gate, Rig, observed, started};
 use super::*;
 use crate::apps::execution::repositories::task_pods::publication::fixtures;
 use crate::{apps::execution::models::task_pods::TaskLayerCommand, database::sweep};
+use aidash_domain::agent_result::Notify;
 use aidash_domain::scratch::lifecycle::{Command, Outcome};
 use bytes::Bytes;
 use futures_util::{StreamExt as _, stream};
@@ -378,9 +379,10 @@ async fn stint_start_when_space_base_moved_pins_and_records_idle_stop_and_take_s
 		control.calls()
 	);
 	assert!(
-		notices
-			.iter()
-			.any(|n| n.contains("pinned to its previous Space Base")),
+		notices.iter().any(|n| n
+			.notice()
+			.render()
+			.contains("pinned to its previous Space Base")),
 		"expected pin notice when Space Base moved, got {notices:?}"
 	);
 	let after = rig.rows(layer).await.layer;

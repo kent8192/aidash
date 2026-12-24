@@ -284,7 +284,7 @@ impl WorkerTaskScope for WorkerTasks<'_> {
 			)
 			.await?;
 			if source_row.is_none() {
-				return Err(crate::Error::Forbidden);
+				return Err(crate::Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible));
 			}
 
 			crate::database::native::query(

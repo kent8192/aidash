@@ -397,7 +397,7 @@ async fn remote_personal_mcp_calls_stay_at_home_and_replay_without_credentials_c
 	for (shape, expected) in [
 		("fallback", json!({"outcome":"not_personal"})),
 		("null", Value::Null),
-		("failure", json!({"error":"mcp_connection_call_failed"})),
+		("failure", call_failed()),
 		(
 			"connection",
 			json!({"error":"connection_required","resource":"tool-owned-json"}),
@@ -509,7 +509,7 @@ async fn remote_personal_mcp_calls_stay_at_home_and_replay_without_credentials_c
 		))
 		.await
 		.unwrap(),
-		json!({"error":"mcp_connection_call_failed"})
+		call_failed()
 	);
 	assert_eq!(mcp.all_calls().len(), before);
 	assert_eq!(
@@ -569,7 +569,10 @@ async fn remote_personal_mcp_calls_stay_at_home_and_replay_without_credentials_c
 	// no person started is refused by name, and nothing is sent or journaled.
 	assert_eq!(
 		unavailable,
-		json!({"outcome":"result","result":{"error":"secret_unavailable","resource":http["config"]["transport"]["endpoint"]}})
+		json!({"outcome":"result","result":aidash_domain::tool::outside::OutsideRefusal::SecretUnavailable { hint: None }.mark(
+			aidash_domain::tool::outside::Ended::Refused,
+			json!({"error":"secret_unavailable","resource":http["config"]["transport"]["endpoint"]}),
+		)})
 	);
 	assert_eq!(journal(&p).await, rows);
 	assert_eq!(mcp.all_calls().len(), requests);
@@ -675,4 +678,12 @@ async fn a_real_401_at_home_crosses_the_envelope_as_a_typed_connection_cause(
 			.is_ok_and(|v| v["method"] != "tools/call")
 	}));
 	p.close().await;
+}
+
+/// The receipt of a Home-side call that failed there.
+fn call_failed() -> Value {
+	aidash_domain::tool::outside::OutsideRefusal::RemoteConnectionFailed.mark(
+		aidash_domain::tool::outside::Ended::Failed,
+		json!({"error":"mcp_connection_call_failed"}),
+	)
 }

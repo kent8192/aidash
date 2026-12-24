@@ -7,6 +7,7 @@ use crate::{
 		grants::{GrantRepository, GrantScope},
 	},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::policy::{PolicyBundle, SubjectKind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 struct SourceRepository {
@@ -165,7 +166,7 @@ impl HomeScope for SourceSession {
 		_: Uuid,
 		_: Value,
 	) -> Result<aidash_domain::HumanRequest> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	}
 
 	fn identity(&self) -> ExecutionPrincipal {
@@ -207,7 +208,7 @@ impl HomeScope for SourceSession {
 	async fn require(&mut self, _: &Resource, action: &str) -> Result<()> {
 		self.repository.call(action);
 		if self.repository.state.lock().unwrap().denied == Some(action) {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		} else {
 			Ok(())
 		}
@@ -416,7 +417,9 @@ impl GrantScope for SourceSession {
 	}
 	async fn current_grant(&mut self, _: Uuid) -> Result<Grant> {
 		self.repository.call("current_grant");
-		self.current.clone().ok_or(Error::Forbidden)
+		self.current
+			.clone()
+			.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	}
 	async fn live(&mut self, _: Uuid) -> Result<bool> {
 		self.repository.call("live");
@@ -617,7 +620,9 @@ async fn revoked_live_authority_is_not_retried_as_a_revision_race() {
 	repository.live = false;
 	assert!(matches!(
 		use_case::description(&repository, &receiver(), Uuid::from_u128(4)).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			ForbiddenReason::CrossNodeGrantRevoked
+		))
 	));
 	assert_eq!(
 		repository
@@ -641,7 +646,7 @@ async fn grant_revision_race_is_retried_at_most_three_times(#[case] command: boo
 	let start = tokio::time::Instant::now();
 	assert!(matches!(
 		use_case::description_mode(&repository, &receiver(), Uuid::from_u128(4), command).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged))
 	));
 	assert_eq!(
 		repository
@@ -662,7 +667,7 @@ async fn unavailable_saved_credentials_are_forbidden_without_retries() {
 	repository.saved_unauthorized = true;
 	assert!(matches!(
 		use_case::description(&repository, &receiver(), Uuid::from_u128(4)).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
 	));
 	assert_eq!(
 		repository.repository.calls(),
@@ -676,7 +681,7 @@ async fn hidden_source_reads_are_rejected_before_receiver_callback() {
 	repository.hidden_reads = true;
 	assert!(matches!(
 		use_case::description(&repository, &receiver(), Uuid::from_u128(4)).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::ReadRecheckFailed))
 	));
 	assert!(
 		repository
@@ -793,7 +798,7 @@ async fn a_fresh_inspection_refuses_other_builtin_memory_pins(
 	repository.inspected = Some(inspection_with_memory(|_| {}));
 	assert!(matches!(
 		use_case::description(&repository, &receiver(), Uuid::from_u128(4)).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged))
 	));
 	assert_eq!(inspections(&repository), 1);
 }
