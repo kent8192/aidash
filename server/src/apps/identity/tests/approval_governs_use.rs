@@ -965,9 +965,11 @@ async fn a_bundled_tool_follows_its_apps_approval_and_restriction(
 	}))
 	.unwrap();
 	let mut tx = w.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	aidash_server::apps::tenant_apps::repository::upsert_app_version(&mut *tx, "acme", &stored)
-		.await
-		.unwrap();
+	assert!(
+		aidash_server::apps::tenant_apps::repository::insert_app_version(&mut *tx, "acme", &stored)
+			.await
+			.unwrap()
+	);
 	tx.commit().await.unwrap();
 	assert_ne!(w.definition(TOOL).await, 200, "nobody approved the app");
 
