@@ -49,12 +49,14 @@ pub(crate) async fn locked_area(
 	keys: Vec<LockKey>,
 	mode: LockMode,
 ) -> NativeResult<Option<NativeArea>> {
+	// One transaction may hand out several Tasks, each with its own area.
+	let behavior = lock_order::late_in(&mut *tx, LockResource::CoreExecutionScopes, &keys).await?;
 	let _ = lock_order::query_optional(
 		&mut *tx,
 		LockResource::CoreExecutionScopes,
 		keys,
 		mode,
-		None,
+		behavior,
 		query.clone(),
 		None,
 	)

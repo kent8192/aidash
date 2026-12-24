@@ -1002,6 +1002,9 @@ pub async fn abandon(
 		let resource = access.task_resource(&task).await?;
 		access.require(&resource, "task.read").await?;
 		access.require(&resource, "task.abandon").await?;
+		// The Store never waits for the Task. A person's request does, in its
+		// turn, for whoever is writing it.
+		crate::apps::workspaces::repositories::goals::locked_task(&mut **access.tx, id).await?;
 		f.store
 			.abandon_task_in(&mut access.tx, id, revision, reason, &identity.subject)
 			.await

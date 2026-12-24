@@ -523,7 +523,7 @@ async fn description_pass<R: GrantRepository>(
 		let task = scope.task_read(current.task_id).await?;
 		if projected.revision != task.revision
 			|| (fresh.is_some()
-				&& scope.locked_task(task.id, false).await?.revision != task.revision)
+				&& scope.locked_task(task.id, command).await?.revision != task.revision)
 		{
 			*revision_race = true;
 			return Err(Error::Forbidden);
@@ -532,7 +532,13 @@ async fn description_pass<R: GrantRepository>(
 			*revision_race = true;
 			return Err(Error::Forbidden);
 		}
-		let binding = scope.binding(current.id).await?;
+		// A command goes on to change the Task and its binding. Sharing them first
+		// would leave it waiting for another reader that wants the same.
+		let binding = if command {
+			scope.binding_for_update(current.id).await?
+		} else {
+			scope.binding(current.id).await?
+		};
 		if task.task_model != inspection.task_model {
 			return Err(Error::Conflict(
 				"Task Model changed after the Remote Grant was prepared".into(),

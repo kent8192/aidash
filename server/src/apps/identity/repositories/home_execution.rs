@@ -78,6 +78,30 @@ pub(crate) struct Scope<A = Box<Access>> {
 	pub(crate) chain: Option<Vec<String>>,
 }
 pub(crate) async fn binding(access: &mut Access, grant: Uuid) -> NativeResult<Option<BindingRow>> {
+	binding_as(access, grant, crate::database::lock_order::LockMode::Share).await
+}
+
+/// [`binding`] for a caller that goes on to write the row. Two callers that
+/// each share it first could not both change it afterwards.
+pub(crate) async fn binding_for_update(
+	access: &mut Access,
+	grant: Uuid,
+) -> NativeResult<Option<BindingRow>> {
+	binding_as(access, grant, crate::database::lock_order::LockMode::Update).await
+}
+
+async fn binding_as(
+	access: &mut Access,
+	grant: Uuid,
+	mode: crate::database::lock_order::LockMode,
+) -> NativeResult<Option<BindingRow>> {
+	let keys = vec![crate::database::lock_order::LockKey::Uuid(grant)];
+	let behavior = crate::database::lock_order::late_in(
+		&mut **access.tx,
+		crate::database::lock_order::LockResource::AuthorizationRemoteExecution,
+		&keys,
+	)
+	.await?;
 	let query = Query::select()
 		.column(ColumnRef::Asterisk)
 		.from(Alias::new("authorization_remote_execution"))
@@ -86,9 +110,9 @@ pub(crate) async fn binding(access: &mut Access, grant: Uuid) -> NativeResult<Op
 	crate::database::lock_order::queries::query_optional_as(
 		&mut **access.tx,
 		crate::database::lock_order::LockResource::AuthorizationRemoteExecution,
-		vec![crate::database::lock_order::LockKey::Uuid(grant)],
-		crate::database::lock_order::LockMode::Share,
-		None,
+		keys,
+		mode,
+		behavior,
 		query,
 	)
 	.await
@@ -134,6 +158,12 @@ impl<A: std::ops::DerefMut<Target = Access> + Send> HomeScope for Scope<A> {
 	}
 	async fn binding(&mut self, grant: Uuid) -> Result<Option<HomeBinding>> {
 		binding(&mut self.access, grant)
+			.await
+			.map(|r| r.map(Into::into))
+			.map_err(Into::into)
+	}
+	async fn binding_for_update(&mut self, grant: Uuid) -> Result<Option<HomeBinding>> {
+		binding_for_update(&mut self.access, grant)
 			.await
 			.map(|r| r.map(Into::into))
 			.map_err(Into::into)

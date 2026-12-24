@@ -225,6 +225,10 @@ impl HomeScope for SourceSession {
 	async fn requester_grant(&mut self, _: Uuid, _: Uuid) -> Result<Option<Grant>> {
 		Ok(Some(grant(self.repository.state.lock().unwrap().semantic)))
 	}
+	async fn binding_for_update(&mut self, grant: Uuid) -> Result<Option<HomeBinding>> {
+		self.repository.call("binding_for_update");
+		self.binding(grant).await
+	}
 	async fn binding(&mut self, _: Uuid) -> Result<Option<HomeBinding>> {
 		if self.unadmitted {
 			return Ok(None);

@@ -71,12 +71,15 @@ pub(crate) async fn task(tx: &mut dyn TransactionExecutor, id: Uuid, lock: bool)
 		.from(Alias::new("tasks"))
 		.and_where(Expr::col("id").eq(Expr::value(id)));
 	if lock {
+		// A Run's lease or a remote command holds later locks when it changes a child.
+		let keys = vec![LockKey::Uuid(id)];
+		let behavior = lock_order::late_in(&mut *tx, LockResource::Tasks, &keys).await?;
 		return lock_order::queries::query_optional_record(
 			tx,
 			LockResource::Tasks,
-			vec![LockKey::Uuid(id)],
+			keys,
 			LockMode::Update,
-			None,
+			behavior,
 			query,
 		)
 		.await?

@@ -583,6 +583,10 @@ pub async fn list<R: HomeRepository + 'static>(
 							.requester_grant(task, grant.id)
 							.await?
 							.ok_or(Error::Forbidden)?;
+						// The requests are shown under the Thread, which ranks before
+						// the binding (ADR 0256).
+						let read = scope.task_read(task).await?;
+						scope.thread(read.thread_id).await?;
 						match scope.binding(grant.id).await? {
 							Some(bound) => Ok((
 								Some(bound.admission_id),
@@ -1198,7 +1202,10 @@ pub async fn answer_human<R: HomeRepository>(
 				.requester_grant(task, grant)
 				.await?
 				.ok_or(Error::Forbidden)?;
-			let bound = scope.binding(grant).await?.ok_or(Error::Forbidden)?;
+			let bound = scope
+				.binding_for_update(grant)
+				.await?
+				.ok_or(Error::Forbidden)?;
 			// A Run asleep on this question keeps its grant while its Task is open
 			// (#1013), however long the person takes to answer.
 			if !Liveness::of(&current, Some(&bound), Some(&read)).live(chrono::Utc::now()) {
