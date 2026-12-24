@@ -221,6 +221,7 @@ pub(crate) async fn snapshot(
 
 /// Hide a loaded document without deleting its history or affecting a new
 /// document at the same path. A concurrent revision change requires a retry.
+#[cfg(test)]
 pub(crate) async fn revoke(tx: &mut AtomicTransaction, row: &Document) -> Result<()> {
 	let changed = Document::objects()
 		.filter(Document::field_tenant().eq(&row.tenant))

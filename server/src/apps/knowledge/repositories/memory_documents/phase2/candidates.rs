@@ -12,9 +12,9 @@ use crate::apps::{
 		serializers::contracts::Entry,
 	},
 };
-use aidash_application::memory::tacit::{
-	CandidateDraftDecision, TenantDreamingOutcome, plan_candidate_draft,
-};
+#[cfg(test)]
+use aidash_application::memory::tacit::TenantDreamingOutcome;
+use aidash_application::memory::tacit::{CandidateDraftDecision, plan_candidate_draft};
 use aidash_application::ports::catalog::CatalogMutation;
 use aidash_domain::{
 	identity::{
@@ -31,6 +31,7 @@ use aidash_domain::{
 	registry::EntityRef,
 };
 use chrono::DateTime;
+#[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -620,6 +621,9 @@ async fn scrub_registry_definition(
 /// Tenant-scope episodes/topics, synthesizes them in parallel under optimistic
 /// locks, updates `INDEX.md`, and drafts eligible unapproved `Skill`/`Playbook`
 /// candidates into the Registry + Catalog Approval Request queue.
+///
+/// Only tests run a whole Tenant at once; the worker takes the due jobs.
+#[cfg(test)]
 pub(crate) async fn distill_tenant(pool: &Pool, tenant: &str) -> Result<TenantDreamingOutcome> {
 	let scope = TenancyScope::tenant(tenant)?;
 	let mut tx = pool.begin(&scope).await?;
