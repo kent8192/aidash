@@ -66,27 +66,28 @@ fn named(check: &str, error: Error) -> Error {
 	}
 }
 
-pub struct WorkerEntry<S> {
-	pub scope: S,
+/// The scope keeps the token it was opened with until its owner takes it out.
+pub struct WorkerEntry<'o, S> {
+	pub scope: crate::Held<'o, S>,
 	pub agent: AuthorizedRunTarget,
 	pub remote: bool,
 	pub scratch_space_id: Option<uuid::Uuid>,
 }
-async fn acquire<S: Send>(
-	outside: &mut crate::OutsideTx,
+async fn acquire<'o, S: Send>(
+	outside: &'o mut crate::OutsideTx,
 	repository: &dyn WorkerEntryRepository<S>,
 	run: &RunMetadata,
 	read_context: bool,
-) -> Result<WorkerEntry<S>> {
+) -> Result<WorkerEntry<'o, S>> {
 	if let Some((scope, agent)) = repository.receiver_lease(outside, run).await? {
 		return Ok(WorkerEntry {
-			scope,
+			scope: outside.holding(scope),
 			agent: AuthorizedRunTarget::Internal(Box::new(agent)),
 			remote: true,
 			scratch_space_id: None,
 		});
 	}
-	let Some(mut scope) = repository
+	let Some(scope) = repository
 		.local_lease(outside, run, true)
 		.await
 		.map_err(|error| named("local_lease", error))?
@@ -102,6 +103,7 @@ async fn acquire<S: Send>(
 			policy_refusal("local_lease")
 		});
 	};
+	let mut scope = outside.holding(scope);
 	let agent = repository
 		.authorize(&mut scope, run, read_context)
 		.await
@@ -113,11 +115,11 @@ async fn acquire<S: Send>(
 		scratch_space_id: None,
 	})
 }
-pub async fn execution<S: Send>(
-	outside: &mut crate::OutsideTx,
+pub async fn execution<'o, S: Send>(
+	outside: &'o mut crate::OutsideTx,
 	repository: &dyn WorkerEntryRepository<S>,
 	run: &Run,
-) -> Result<WorkerEntry<S>> {
+) -> Result<WorkerEntry<'o, S>> {
 	let mut entry = acquire(outside, repository, &run.metadata(), true).await?;
 	entry.scratch_space_id = Some(
 		repository
@@ -152,11 +154,11 @@ pub async fn execution<S: Send>(
 	}
 	Ok(entry)
 }
-pub async fn delivery<S: Send>(
-	outside: &mut crate::OutsideTx,
+pub async fn delivery<'o, S: Send>(
+	outside: &'o mut crate::OutsideTx,
 	repository: &dyn WorkerEntryRepository<S>,
 	run: &RunMetadata,
-) -> Result<WorkerEntry<S>> {
+) -> Result<WorkerEntry<'o, S>> {
 	acquire(outside, repository, run, false).await
 }
 #[cfg(test)]

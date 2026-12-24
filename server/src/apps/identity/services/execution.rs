@@ -5606,13 +5606,16 @@ impl Guard {
 			run,
 		)
 		.await?;
+		let scope = entry.scope.into_unheld();
 		let scope = if !entry.remote {
-			Self::require_node_inputs(outside, f, entry.scope, &run.metadata(), parent).await?
+			Self::require_node_inputs(outside, f, scope, &run.metadata(), parent).await?
 		} else {
-			entry.scope
+			scope
 		};
+		let scope = outside.holding(scope);
 		let Some(scratch_space_id) = entry.scratch_space_id else {
 			return Err(scope
+				.into_unheld()
 				.abandon(Error::from(
 					aidash_application::authorization::worker_entry::unliftable_refusal(
 						"scratch_space",
@@ -5623,10 +5626,10 @@ impl Guard {
 		};
 		let tenancy = scope.tenancy()?;
 		let lease = if calls_tools(run) {
-			ToolBatchLease::of_calls(scope)
+			ToolBatchLease::of_calls(scope.into_unheld())
 		} else {
 			let meta = AuthorityMeta::from_access(&scope);
-			scope.finish(Ok(())).await?;
+			scope.into_unheld().finish(Ok(())).await?;
 			ToolBatchLease::none(meta)
 		};
 		Ok(Self {
@@ -6579,7 +6582,7 @@ impl DeliveryGuard {
 		)
 		.await?;
 		let meta = AuthorityMeta::from_access(&entry.scope);
-		entry.scope.finish(Ok(())).await?;
+		entry.scope.into_unheld().finish(Ok(())).await?;
 		Ok(Self {
 			authority: WorkerAuthority::new(
 				f.store.clone(),

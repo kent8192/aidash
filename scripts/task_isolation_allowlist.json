@@ -3,6 +3,30 @@
   "description": "ADR 0234 site-scoped task-isolation approved roots and provisional baseline allowlist (PR 4-8 shrink and finalize this table).",
   "entries": [
     {
+      "path": "crates/aidash-application/src/authorization/peer/admission.rs",
+      "site": "finish",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Ends the lease: the scope it takes closes the transaction (ADR 0234)."
+    },
+    {
+      "path": "crates/aidash-application/src/authorization/peer/admission.rs",
+      "site": "message",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Ends the lease: the scope it takes closes the transaction (ADR 0234)."
+    },
+    {
+      "path": "crates/aidash-application/src/authorization/peer/admission.rs",
+      "site": "worker_lease",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Ends the lease, or hands it to a caller that holds the token for it again at once (ADR 0234)."
+    },
+    {
       "path": "crates/aidash-application/src/authorization/source/grants.rs",
       "site": "description_pass",
       "kind": "tx-owner",
@@ -543,16 +567,16 @@
       "site": "impl WorkerEntryRepository for Entries::local_lease",
       "kind": "tx-owner",
       "count": 1,
-      "stage": "PR 8f-3c",
-      "reason": "Returns the open transaction through a port that has no lifetime for the token; PR 8f-3c gives the port one."
+      "stage": "permanent",
+      "reason": "The lease leaves through a port whose caller, `acquire`, holds the token for it at once (ADR 0234)."
     },
     {
       "path": "server/src/apps/identity/repositories/execution/entry.rs",
       "site": "impl WorkerEntryRepository for Entries::receiver_lease",
       "kind": "tx-owner",
       "count": 1,
-      "stage": "PR 8f-3c",
-      "reason": "Returns the open transaction through a port that has no lifetime for the token; PR 8f-3c gives the port one."
+      "stage": "permanent",
+      "reason": "The lease leaves through a port whose caller, `acquire`, holds the token for it at once (ADR 0234)."
     },
     {
       "path": "server/src/apps/identity/repositories/peer_admission.rs",
@@ -575,8 +599,8 @@
       "site": "impl SemanticSearchRepository for Repository::description",
       "kind": "tx-owner",
       "count": 1,
-      "stage": "PR 8f-3c",
-      "reason": "Returns the open transaction through a port that has no lifetime for the token; PR 8f-3c gives the port one."
+      "stage": "permanent",
+      "reason": "The scope it returns keeps the loan of the token beside the lease (ADR 0234)."
     },
     {
       "path": "server/src/apps/identity/services/access.rs",
@@ -625,6 +649,22 @@
       "count": 1,
       "stage": "permanent",
       "reason": "Writes an audit row that must survive the rollback of the transaction it reports on; `begin_audit` is the named owner (ADR 0220, ADR 0234)."
+    },
+    {
+      "path": "server/src/apps/identity/services/execution.rs",
+      "site": "impl DeliveryGuard::begin",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Ends the entry it takes the lease from, or keeps it as the lease that serves its calls (ADR 0010, ADR 0234)."
+    },
+    {
+      "path": "server/src/apps/identity/services/execution.rs",
+      "site": "impl Guard::begin",
+      "kind": "tx-owner",
+      "count": 4,
+      "stage": "permanent",
+      "reason": "Ends the entry it takes the lease from, or keeps it as the lease that serves its calls (ADR 0010, ADR 0234)."
     },
     {
       "path": "server/src/apps/identity/services/execution/lease.rs",
@@ -843,12 +883,44 @@
       "reason": "Returns the live Access that ToolBatchLease owns for a Run of another Home; other callers use with_mapped_access (ADR 0010, ADR 0234)."
     },
     {
+      "path": "server/src/apps/identity/services/peer/admission.rs",
+      "site": "leaf_lease",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Inside `Open::lending`, which holds the token for the lease again (ADR 0234)."
+    },
+    {
+      "path": "server/src/apps/identity/services/peer/admission.rs",
+      "site": "worker_lease",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Inside `Open::lending`, which holds the token for the lease again (ADR 0234)."
+    },
+    {
       "path": "server/src/apps/identity/services/peer/discovery.rs",
       "site": "peer_responses",
       "kind": "mux",
       "count": 1,
       "stage": "permanent",
       "reason": "Remote peer HTTP fan-out bounded to 25 Nodes; each route lookup runs its DB tx on its own task (Federation::route) (ADR 0234)."
+    },
+    {
+      "path": "server/src/apps/identity/services/remote.rs",
+      "site": "description_lease",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Inside `Open::lending`, which holds the token for the lease again (ADR 0234)."
+    },
+    {
+      "path": "server/src/apps/identity/services/remote.rs",
+      "site": "description_lease_mode",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Inside `Open::lending`, which holds the token for the lease again (ADR 0234)."
     },
     {
       "path": "server/src/apps/marketplace/services/management.rs",
