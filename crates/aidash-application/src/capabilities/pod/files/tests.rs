@@ -486,6 +486,16 @@ async fn a_write_the_runner_stopped_midway_is_not_answered_as_nothing_ran(
 	assert_eq!(runtime.calls(), ["file_write"]);
 }
 
+/// A refusal that follows a finished write cannot say that nothing ran (#2199).
+#[test]
+fn a_refusal_after_a_whole_write_is_answered_as_uncertain() {
+	let receipt = after_write(Error::Conflict("IDEMPOTENCY_CONFLICT".into()), "key").unwrap();
+	assert_eq!(receipt["status"], "uncertain", "{receipt}");
+
+	let lost = after_write(Error::Internal("the database is gone".into()), "key");
+	assert!(matches!(lost, Err(Error::Internal(_))), "{lost:?}");
+}
+
 /// The first send of a claim on a known volume, with no storage hold.
 fn first_dispatch() -> PatchDispatch {
 	PatchDispatch {

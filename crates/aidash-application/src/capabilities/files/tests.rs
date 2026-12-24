@@ -1883,8 +1883,11 @@ async fn a_scratch_read_distinguishes_policy_changes_from_denials(
 	assert_eq!(found, code, "{refused:?}");
 }
 
+#[rstest::rstest]
+#[case::working_area(false)]
+#[case::tenant_policy(true)]
 #[tokio::test]
-async fn a_scratch_patch_warns_that_the_write_may_have_happened() {
+async fn a_scratch_patch_warns_that_the_write_may_have_happened(#[case] policy_moved: bool) {
 	let (mut scope, run, completed) = completed_scratch_call(
 		"apply_patch",
 		json!({
@@ -1893,7 +1896,11 @@ async fn a_scratch_patch_warns_that_the_write_may_have_happened() {
 		}),
 	)
 	.await;
-	scope.area.as_mut().unwrap().epoch += 1;
+	if policy_moved {
+		scope.policy_revision += 1;
+	} else {
+		scope.area.as_mut().unwrap().epoch += 1;
+	}
 	let envelope = completed
 		.settle(&mut scope, &run, "apply_patch", "test")
 		.await

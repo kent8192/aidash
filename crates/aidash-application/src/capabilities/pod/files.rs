@@ -737,6 +737,18 @@ pub async fn patch(
 	}
 }
 
+/// The answer of a call that wrote its file whole, when `error` followed. A refusal says
+/// that nothing ran, so it leaves as an `uncertain` receipt instead.
+pub fn after_write(error: Error, key: &str) -> Result<Value> {
+	if !error.is_refusal() {
+		return Err(error);
+	}
+	Ok(PodEnd::ResultWithheld {
+		words: error.to_string(),
+	}
+	.receipt(key))
+}
+
 /// What a chunked write came to.
 #[derive(Debug)]
 pub enum Written {

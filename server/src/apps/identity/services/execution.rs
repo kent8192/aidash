@@ -1830,6 +1830,8 @@ impl WorkerAuthority {
 			let mut placed = None;
 			let mut fetched: Option<(String, bytes::Bytes)> = None;
 			let mut rounds = 0;
+			// Set once the file is whole under its name.
+			let mut written = false;
 			loop {
 			let access = Access::under_lease(outer.active_ref()?).await?;
 			let mut lease = crate::collaboration::access::Lease::from_access(access);
@@ -2014,6 +2016,7 @@ impl WorkerAuthority {
 					// Not cached under the key, so a repeat of the call writes again.
 					files::Written::Unfinished(end) => return Ok(end.receipt(&key.to_string())),
 				};
+				written = true;
 				let value = json!({
 					"status":"completed", "location":if exchange {"task_layer"} else {"scratch"}, "path":path, "size":size,
 					"digest":record["sha256"], "media_type":media_type,
@@ -2036,6 +2039,9 @@ impl WorkerAuthority {
 						OutsideDone::Attachment { digest, bytes } => fetched = Some((digest, bytes)),
 						done => placed = Some(done),
 					}
+				}
+				Err(error) if written => {
+					break files::after_write(error.into(), &key.to_string()).map_err(Into::into);
 				}
 				result => break result,
 			}
@@ -3746,6 +3752,26 @@ impl WorkerAuthority {
 		policy_changed: impl FnOnce() -> Error,
 		wait: impl std::future::Future<Output = aidash_application::Result<T>>,
 	) -> Result<(T, VisibilityEpoch)> {
+		let (result, visibility, policy_moved) = self
+			.run_without_pod_file_authority(outer, store, run, wait)
+			.await?;
+		if policy_moved {
+			return Err(policy_changed());
+		}
+		Ok((result?, visibility))
+	}
+
+	/// [`Self::without_pod_file_authority`] for work whose settlement rechecks the Tenant
+	/// policy itself. Returns the work's own result, and whether the policy changed while
+	/// it ran: a call that may have changed files must not be refused for that here, which
+	/// would say that nothing ran (#2199).
+	async fn run_without_pod_file_authority<T>(
+		&self,
+		outer: &mut AuthoritySlot,
+		store: &Store,
+		run: &Run,
+		wait: impl std::future::Future<Output = aidash_application::Result<T>>,
+	) -> Result<(aidash_application::Result<T>, VisibilityEpoch, bool)> {
 		let (identity, subjects, policy_revision) = {
 			let access = outer.active_ref()?;
 			(
@@ -3773,10 +3799,8 @@ impl WorkerAuthority {
 				aidash_domain::ForbiddenReason::AuthorityChanged,
 			)));
 		}
-		if refreshed.snapshot.revision != policy_revision {
-			return Err(policy_changed());
-		}
-		Ok((result?, visibility))
+		let policy_moved = refreshed.snapshot.revision != policy_revision;
+		Ok((result, visibility, policy_moved))
 	}
 
 	async fn pod_file_tool(
@@ -3857,15 +3881,17 @@ impl WorkerAuthority {
 				tenant: &tenant,
 				principal: &principal,
 			};
-			let (completed, _visibility) = self
-				.without_pod_file_authority(
+			// `settle` rechecks the Tenant policy, and answers `uncertain` for a call that
+			// may have changed files.
+			let (completed, _visibility, _) = self
+				.run_without_pod_file_authority(
 					&mut outer,
 					store,
 					run,
-					|| scratch_policy_changed(run.id, name).into(),
 					request.execute(outside, &metadata, &claims),
 				)
 				.await?;
+			let completed = completed?;
 			Self::remember_file_catalog(outer.active_mut()?, run, Some(name)).await?;
 			let mut access = Access::under_lease(outer.active_ref()?).await?;
 			let result = async {
