@@ -32,7 +32,9 @@ pub(crate) async fn lock_attachment_key(
 ) -> Result<bool> {
 	// Serialize replays before reserving quota for an object that may already exist.
 	let lock_key = format!("thread-attachment:{thread}:{uploader}:{key}");
-	crate::database::lock_order::advisory_xact(
+	// A caller may hold locks that rank later. A key is an upload's id, and a
+	// replay of the same upload waits at the upload before it gets here.
+	crate::database::lock_order::advisory_xact_late(
 		&mut **lease.tx(),
 		crate::database::lock_order::LockResource::AdvisoryChannel,
 		crate::database::lock_order::LockKey::Text(lock_key.clone()),
@@ -758,11 +760,51 @@ pub(crate) async fn root_execution_in(
 	thread: Uuid,
 ) -> crate::Result<Option<(aidash_domain::Run, aidash_domain::Task)>> {
 	use aidash_domain::Task;
+
+	let Some(id) = latest_root_run(access, thread).await? else {
+		return Ok(None);
+	};
+	// Arbitrate against the same row that fences terminal delivery. Read the
+	// Task after waiting for the lock so a concurrent completion is visible.
+	let run = crate::apps::execution::models::RunInput::late_run(&mut **access.tx, id).await?;
+	let task: Task = crate::database::query_as(
+		&Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("id").eq(Expr::value(run.task_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(&mut **access.tx)
+	.await?;
+	Ok(Some((run, task)))
+}
+
+/// Waits for the Run that a message in a Subnode's Thread is delivered to,
+/// before the permission check locks the Subnode, which ranks after the Run
+/// (ADR 0256). A Thread of no Subnode needs nothing here.
+pub(crate) async fn hold_subnode_root(
+	access: &mut crate::apps::identity::services::access::Access,
+	thread: Uuid,
+) -> crate::Result<()> {
+	if crate::apps::execution::repositories::subnodes::of_thread(&mut **access.tx, thread)
+		.await?
+		.is_some()
+		&& let Some(run) = latest_root_run(access, thread).await?
+	{
+		crate::apps::execution::models::RunInput::late_run(&mut **access.tx, run).await?;
+	}
+	Ok(())
+}
+
+async fn latest_root_run(
+	access: &mut crate::apps::identity::services::access::Access,
+	thread: Uuid,
+) -> crate::Result<Option<Uuid>> {
 	use reinhardt::query::JoinType;
 
 	let task = Alias::new("tasks");
 	let run = Alias::new("task_executions");
-	let selected: Option<Uuid> = crate::database::native::query_scalar(
+	crate::database::native::query_scalar(
 		&Query::select()
 			.column((run.clone(), Alias::new("id")))
 			.from(task.clone())
@@ -780,21 +822,5 @@ pub(crate) async fn root_execution_in(
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_optional(&mut **access.tx)
-	.await?;
-	let Some(id) = selected else {
-		return Ok(None);
-	};
-	// Arbitrate against the same row that fences terminal delivery. Read the
-	// Task after waiting for the lock so a concurrent completion is visible.
-	let run = crate::apps::execution::models::RunInput::locked_run(&mut **access.tx, id).await?;
-	let task: Task = crate::database::query_as(
-		&Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new("tasks"))
-			.and_where(Expr::col("id").eq(Expr::value(run.task_id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_one(&mut **access.tx)
-	.await?;
-	Ok(Some((run, task)))
+	.await
 }

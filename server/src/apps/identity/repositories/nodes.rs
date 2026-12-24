@@ -191,9 +191,9 @@ pub(crate) async fn lock_tenant(tx: &mut dyn TransactionExecutor, tenant: &str) 
 
 /// [`lock_tenant`] for a caller that learns only from definitions it already
 /// read that it needs every Node, after locks that rank later. It is refused
-/// like every late lock instead of waiting (ADR 0256), but only in theory:
-/// everybody who takes this lock holds the Tenant's policy, so a caller holding
-/// the policy exclusively finds it free.
+/// like every late lock instead of waiting (ADR 0256), but only in theory for
+/// a caller holding the policy exclusively: everybody who takes this lock holds
+/// the Tenant's policy, so that caller finds it free.
 pub(crate) async fn lock_tenant_late(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<()> {
 	let (key, name) = tenant_lock(tenant);
 	crate::database::lock_order::advisory_xact_late(

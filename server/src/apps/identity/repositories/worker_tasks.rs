@@ -318,6 +318,28 @@ impl WorkerTaskScope for WorkerTasks<'_> {
 			)
 			.execute(&mut **self.access.tx)
 			.await?;
+			// A repeated call finds the Task it created before, which ranks ahead of
+			// what this transaction holds by now (ADR 0256).
+			let key = crate::database::lock_order::LockKey::Uuid(task);
+			if !crate::database::lock_order::is_created(
+				self.access.tx.native_mut(),
+				crate::database::lock_order::LockResource::Tasks,
+				&key,
+			) {
+				crate::database::lock_order::late::query_optional(
+					&mut **self.access.tx,
+					crate::database::lock_order::LockResource::Tasks,
+					vec![key],
+					crate::database::lock_order::LockMode::Update,
+					// orm-query-exception: `lock_order` adds the row lock to this query
+					Query::select()
+						.column(Alias::new("id"))
+						.from(Alias::new("tasks"))
+						.and_where(Expr::col("id").eq(Expr::value(task)))
+						.to_owned(),
+				)
+				.await?;
+			}
 			// A Task a Duty's Run creates works for that Duty too (#1012).
 			let tenant = self.access.identity.tenant.clone();
 			crate::database::lock_order::execute_update_for_mode(
