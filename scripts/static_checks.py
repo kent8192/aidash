@@ -5293,7 +5293,22 @@ def check_lock_order(root, allowlist=None):
     for site, unused in allowed.items():
         if unused:
             errors.append(f"remove {unused} stale lock-order allowance(s) for {site}")
-    return errors
+    return errors + tables_without_lock_resource(root)
+
+
+def tables_without_lock_resource(root):
+    """The purges delete by table name through LockResource, so a table it misses stops every purge."""
+    classification = root / "server/src/database/classification.rs"
+    resources = root / "server/src/database/lock_order/resources.rs"
+    if not classification.exists() or not resources.exists():
+        return []
+    ranked = set(re.findall(r'=> "([^"@]+)"', resources.read_text()))
+    tables = re.findall(r'\btable\(\s*"\w+",\s*"(\w+)",\s*(\w+)', strip_rust_comments(classification.read_text()))
+    return [
+        f"server/src/database/lock_order/resources.rs: {table} has no LockResource, so no Tenant or Node can be purged"
+        for table, owner in tables
+        if owner != "DeploymentWide" and table not in ranked
+    ]
 
 
 def check_runtime_tables(root):

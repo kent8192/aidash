@@ -2494,6 +2494,19 @@ class LockOrderTests(unittest.TestCase):
         self.file.write_text("fn old() {}")
         self.assertIn("stale", static_checks.check_lock_order(self.root, allowlist={entry: 1})[0])
 
+    def test_every_purgeable_table_needs_a_lock_resource(self):
+        database = self.root / "server/src/database"
+        (database / "lock_order").mkdir(parents=True, exist_ok=True)
+        (database / "classification.rs").write_text(
+            'table("workspaces", "ranked", TenantOwned),\n'
+            'table(\n\t"workspaces",\n\t"forgotten",\n\tTenantOwned,\n),\n'
+            'table("core", "deployment", DeploymentWide),\n'
+        )
+        (database / "lock_order/resources.rs").write_text('Ranked = 1 => "ranked",\n')
+        errors = static_checks.check_lock_order(self.root, allowlist={})
+        self.assertEqual(len(errors), 1)
+        self.assertIn("forgotten has no LockResource", errors[0])
+
     def test_rust_impl_for_update_or_share_is_not_treated_as_sql_lock(self):
         self.file.write_text(
             "impl<'de> Deserialize<'de> for Update {}\n"
