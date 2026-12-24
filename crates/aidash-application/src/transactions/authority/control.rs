@@ -7,6 +7,7 @@ use crate::{
 		authority::{AuthorityRepository, SourcePurpose},
 	},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	identity::execution::ExecutionPrincipal,
 	transactions::{
@@ -41,9 +42,12 @@ pub async fn preflight(
 	caller: &str,
 	input: &Preflight,
 ) -> Result<()> {
-	let receiver = repository.receiver().ok_or(Error::Forbidden)?.to_owned();
+	let receiver = repository
+		.receiver()
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotGranted))?
+		.to_owned();
 	if !input.permits(caller, &receiver) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	let input_owned = input.clone();
 	repository
@@ -89,7 +93,7 @@ pub async fn submit(
 		.as_deref()
 		!= Some(&identity.tenant)
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	let origin = Origin::from(identity);
 	// The same manifest always gets the same seed, so a resubmission after a
@@ -257,7 +261,10 @@ pub async fn ticket(
 	id: Uuid,
 	node: &str,
 ) -> Result<Preflight> {
-	let origin = repository.origin(id).await?.ok_or(Error::Forbidden)?;
+	let origin = repository
+		.origin(id)
+		.await?
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	let slot = Arc::new(Mutex::new(None::<Preflight>));
 	let slot_for_work = Arc::clone(&slot);
 	let node_owned = node.to_owned();
@@ -271,7 +278,7 @@ pub async fn ticket(
 					scope.trusted(&node_owned).await?;
 					let state = scope.status(id).await?;
 					if state.decision.is_some() || !scope.pending_attempt(id, &node_owned).await? {
-						return Err(Error::Forbidden);
+						return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 					}
 					let manifest: Manifest = serde_json::from_value(state.manifest.clone())?;
 					source_checks(
@@ -307,7 +314,7 @@ pub async fn prepare_admission(
 ) -> Result<Option<Binding>> {
 	let Some(bound) = repository.binding(share.id).await? else {
 		if repository.origin(share.id).await?.is_some() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 		}
 		return Ok(None);
 	};
@@ -318,7 +325,7 @@ pub async fn prepare_admission(
 		|| bound.request != request(share, &bound.request.origin)?
 		|| caller != bound.request.coordinator
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	Ok(Some(bound))
 }
@@ -337,12 +344,12 @@ pub async fn check_admission(
 	)
 	.await?;
 	if Origin::from(&scope.identity()) != bound.local || scope.subjects() != bound.subjects {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 	}
 	if !aidash_domain::nodes::same_deployment(caller, repository.node_id())
 		&& repository.remote_ticket(caller, bound.request.id).await? != bound.request
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	Ok(())
 }
@@ -449,16 +456,19 @@ pub async fn read_access(
 	input: &Preflight,
 ) -> Result<()> {
 	if caller != input.coordinator {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	let bound = repository
 		.binding(input.id)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	if bound.request != *input {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
-	let receiver = repository.receiver().ok_or(Error::Forbidden)?.to_owned();
+	let receiver = repository
+		.receiver()
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotGranted))?
+		.to_owned();
 	let input_owned = input.clone();
 	repository
 		.with_mapped(
@@ -467,7 +477,7 @@ pub async fn read_access(
 				Box::pin(async move {
 					scope.audit(false);
 					if Origin::from(&scope.authority().identity()) != bound.local {
-						return Err(Error::Forbidden);
+						return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 					}
 					checks(
 						scope.authority(),

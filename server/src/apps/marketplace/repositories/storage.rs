@@ -89,7 +89,9 @@ pub(crate) async fn put(
 			.await?
 		};
 		if updated.rows_affected() != 1 {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			));
 		}
 		return Ok(());
 	}

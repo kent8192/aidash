@@ -3,6 +3,7 @@ use crate::{
 	Error, Result,
 	ports::federation::{FederationRepository, PeerTransport},
 };
+use aidash_domain::ForbiddenReason;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::sync::Arc;
@@ -40,7 +41,9 @@ impl Federation {
 			}),
 			503 if reply.transaction_pending => Err(Error::TransactionPending),
 			409 if reply.run_message_pending => Err(Error::TransactionPending),
-			403 if path.starts_with("/scoped/previews/") => Err(Error::Forbidden),
+			403 if path.starts_with("/scoped/previews/") => {
+				Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
+			}
 			404 if path.starts_with("/scoped/previews/") => Err(Error::NotFound(
 				"remote preview resource unavailable".into(),
 			)),

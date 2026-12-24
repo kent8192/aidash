@@ -55,6 +55,9 @@ impl Access {
 	}
 
 	pub(crate) async fn require_thread(&mut self, id: Uuid, action: &str) -> Result<()> {
+		if super::access::subnode_thread_write(action) {
+			crate::apps::workspaces::repositories::conducted::hold(&mut self.tx, id).await?;
+		}
 		aidash_application::authorization::threads::require(
 			&mut crate::bootstrap::run_visibility_scope(self),
 			id,
@@ -62,7 +65,7 @@ impl Access {
 		)
 		.await?;
 		if super::access::subnode_thread_write(action) {
-			self.ensure_thread_writable(id, action).await?;
+			self.ensure_thread_writable(id, action, None).await?;
 		}
 		Ok(())
 	}
@@ -114,7 +117,7 @@ impl Access {
 		// again would not help.
 		let memory = match self.memory_resource(run.clone()).await {
 			Ok(memory) => memory,
-			Err(crate::Error::Forbidden | crate::Error::ForbiddenBecause(_)) => return Ok(None),
+			Err(crate::Error::ForbiddenBecause(_)) => return Ok(None),
 			Err(error) => return Err(error),
 		};
 		if !self.decide(&memory, "memory.read").await?
@@ -135,7 +138,9 @@ impl Access {
 		use aidash_application::authorization::visibility::provenance::ReadBlock;
 		use aidash_application::ports::authorization::guard::RunRefusal;
 		if !self.denied && !self.unavailable_peers.is_empty() {
-			return Err(crate::Error::Forbidden);
+			return Err(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ReadRecheckFailed,
+			));
 		}
 		let authority = |check: &str| RunRefusal::Authority {
 			check: check.to_owned(),
@@ -171,7 +176,9 @@ impl Access {
 		}
 		let Some(block) = self.read_block.take() else {
 			// The walk refused without saying which read; stay closed.
-			return Err(crate::Error::Forbidden);
+			return Err(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ReadRecheckFailed,
+			));
 		};
 		Ok(Some(read_block_reason(block)))
 	}
@@ -185,7 +192,7 @@ impl Access {
 		match self.run_visible(run.clone()).await {
 			Ok(true) => return Ok(None),
 			Ok(false) | Err(crate::Error::Conflict(_)) => {}
-			Err(crate::Error::Forbidden | crate::Error::ForbiddenBecause(_)) => {
+			Err(crate::Error::ForbiddenBecause(_)) => {
 				return Ok(Some(Failure::Authority));
 			}
 			Err(crate::Error::RemoteSemantic(reason)) => return Ok(Some(reason)),
@@ -201,7 +208,7 @@ impl Access {
 		.map_err(crate::Error::from);
 		match base {
 			Ok(true) => {}
-			Ok(false) | Err(crate::Error::Forbidden | crate::Error::ForbiddenBecause(_)) => {
+			Ok(false) | Err(crate::Error::ForbiddenBecause(_)) => {
 				return Ok(Some(Failure::Authority));
 			}
 			Err(crate::Error::Conflict(_)) => return Ok(Some(Failure::Configuration)),
@@ -218,9 +225,7 @@ impl Access {
 			.map_err(crate::Error::from);
 		match reason {
 			Ok(reason) => Ok(reason.or(Some(Failure::Invalidated))),
-			Err(crate::Error::Forbidden | crate::Error::ForbiddenBecause(_)) => {
-				Ok(Some(Failure::Authority))
-			}
+			Err(crate::Error::ForbiddenBecause(_)) => Ok(Some(Failure::Authority)),
 			Err(crate::Error::RemoteSemantic(reason)) => Ok(Some(reason)),
 			Err(error) => Err(error),
 		}
@@ -435,6 +440,7 @@ impl Threads {
 		title: &str,
 	) -> Result<Thread> {
 		Access::scoped(outside, &self.store, &self.identity, async |access| {
+			crate::apps::workspaces::repositories::conducted::hold(&mut access.tx, id).await?;
 			aidash_application::threads::mutations::update(
 				&mut crate::bootstrap::thread_mutations(access, &self.store),
 				id,
@@ -455,6 +461,7 @@ impl Threads {
 		key: Option<&str>,
 	) -> Result<Task> {
 		Access::scoped(outside, &self.store, &self.identity, async |access| {
+			crate::apps::workspaces::repositories::conducted::hold(&mut access.tx, id).await?;
 			aidash_application::threads::mutations::create_task(
 				&mut crate::bootstrap::thread_mutations(access, &self.store),
 				id,
@@ -641,7 +648,12 @@ impl Threads {
 				)
 				.await
 				.map_err(Into::<crate::Error>::into);
-				let silent = match (&result, access.named(crate::Error::Forbidden)) {
+				let silent = match (
+					&result,
+					access.named(crate::Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::PolicyDenied,
+					)),
+				) {
 					(Ok(false), crate::Error::NodeUnreachable { node, .. }) => Some(node),
 					_ => None,
 				};

@@ -63,7 +63,9 @@ pub(crate) async fn embed_before_registration(
 						.await?;
 					let thread = jobs.first().map(|job| job.thread_id).unwrap_or(Uuid::nil());
 					if jobs.iter().any(|job| job.thread_id != thread) {
-						return Err(Error::Forbidden);
+						return Err(Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::WrongScope,
+						));
 					}
 					let tenancy = access.tenancy()?;
 					let authority = access.pinned(&store.pool)?;
@@ -363,7 +365,9 @@ async fn reference_collections(
 		if collection.agent_id != snapshot.agent.id
 			|| collection.agent_version != snapshot.agent.version
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		collection
 			.verify(
@@ -399,7 +403,9 @@ impl PersonalAgents {
 		input: PersonalAgent,
 	) -> Result<crate::apps::registry::serializers::contracts::RegistryCreateResult> {
 		let crate::authorization::identity::Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		let key = headers
 			.get("idempotency-key")
@@ -599,7 +605,9 @@ impl PersonalAgents {
 			Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 		};
 		let crate::authorization::identity::Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		let f = &self.runtime;
 		crate::authorization::access::Access::scoped(outside, &f.store, &identity, async |access| {

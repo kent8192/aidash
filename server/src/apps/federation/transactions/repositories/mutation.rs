@@ -134,30 +134,50 @@ async fn require_subnode_writable(
 ) -> Result<()> {
 	use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 	use reinhardt::db::orm::QueryRow;
-	use reinhardt::query::{Alias, Expr, ExprTrait, Query};
-	let mut query = Query::select();
-	query
-		.column(Alias::new("state"))
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+	let mut subnode = Query::select();
+	subnode
+		.column(Alias::new("id"))
 		.from(Alias::new("subnodes"));
 	if kind == "thread" {
-		query.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(id)));
+		subnode.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(id)));
 	} else {
 		let table = match kind {
 			"task" => "tasks",
 			"run" => "task_executions",
-			_ => return Err(aidash_application::Error::Forbidden),
+			_ => {
+				return Err(aidash_application::Error::Internal(
+					"an Atomic Transaction action names an unknown Subnode record kind".into(),
+				));
+			}
 		};
 		let target = Query::select()
 			.column(Alias::new("thread_id"))
 			.from(Alias::new(table))
 			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
 			.to_owned();
-		query.and_where(Expr::col(Alias::new("thread_id")).in_subquery(target));
+		subnode.and_where(Expr::col(Alias::new("thread_id")).in_subquery(target));
 	}
+	// A Subnode keeps its Thread, so finding it needs no lock.
+	let Some(subnode): Option<Uuid> =
+		crate::database::native::query_scalar(&subnode.to_string(PostgresQueryBuilder))
+			.scalar_optional(&mut *tx)
+			.await?
+	else {
+		return Ok(());
+	};
+	// orm-query-exception: `lock_order` adds the row lock to this query
+	let mut query = Query::select();
+	query
+		.column(Alias::new("state"))
+		.from(Alias::new("subnodes"))
+		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(subnode)));
 	if let Some(row) = lock_order::query_optional(
 		tx,
 		LockResource::Subnodes,
-		vec![LockKey::Uuid(id)],
+		vec![LockKey::Uuid(subnode)],
 		LockMode::Share,
 		None,
 		query,
@@ -166,7 +186,9 @@ async fn require_subnode_writable(
 	.await?
 	{
 		let row = QueryRow::from_backend_row(row.into_inner());
-		let state: String = row.get("state").ok_or(crate::Error::Forbidden)?;
+		let state: String = row.get("state").ok_or(crate::Error::Internal(
+			"a stored record has no state".into(),
+		))?;
 		if state != "active" {
 			return Err(aidash_application::Error::Conflict(
 				"Subnode is dissolved".into(),
@@ -221,7 +243,9 @@ pub(super) async fn require_target_node(
 	);
 	let rows = lock_order::queries::query_all_multi(tx, entries, None, query, None).await?;
 	if rows.is_empty() {
-		return Err(aidash_application::Error::Forbidden);
+		return Err(aidash_application::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	Ok(())
 }

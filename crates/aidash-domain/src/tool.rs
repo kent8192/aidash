@@ -2,20 +2,28 @@
 use crate::registry::EntityRef;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+pub mod builtin;
+pub use builtin::{ALL_BUILTINS, BuiltinTool, builtin_result};
 pub mod concurrency;
 pub mod conductor;
 pub mod configurator;
+pub mod knowledge_refusal;
 pub use concurrency::Concurrency;
 pub mod contract;
 pub use contract::*;
+pub mod outside;
 pub mod preinstalled;
 pub mod provider_tools;
 pub mod providers;
 pub mod receipts;
 pub mod refusal;
 pub mod thread_tools;
+pub use knowledge_refusal::{
+	KnowledgeRefusal, Settlement, failed_cell_printed, is_failed_cell, is_knowledge_tool,
+};
 pub use refusal::{
-	AuthorityRefusal, DO_NOT_REPEAT, RefusalCheck, RefusalKind, RefusedCall, RefusedToolCall,
+	AdmissionPause, AuthorityRefusal, ReceiptRefusal, RefusalCheck, RefusalKind, RefusedCall,
+	RefusedToolCall,
 };
 
 /// The native Agent cutover still consumes the original tagged transport shape.

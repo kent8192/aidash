@@ -277,7 +277,10 @@ async fn a_prepared_embedding_is_refused_when_its_generated_agent_stops_before_t
 		execute(&origin.store, &sql).await;
 
 		let result = embedding::PendingEmbedding::embed(Box::new(call), outside).await;
-		assert!(matches!(result, Err(aidash_application::Error::Forbidden)));
+		assert!(matches!(
+			result,
+			Err(aidash_application::Error::ForbiddenBecause(_))
+		));
 		assert_eq!(origin.attempts().await, 0);
 	}))
 	.await;
@@ -374,7 +377,10 @@ async fn a_reservation_decides_again_in_the_transaction_that_charges(
 		let stopped = repository.reserve_all(outside, &[request], &attempt).await;
 
 		// Assert
-		assert!(matches!(stopped, Err(aidash_application::Error::Forbidden)));
+		assert!(matches!(
+			stopped,
+			Err(aidash_application::Error::ForbiddenBecause(_))
+		));
 		assert_eq!(open(), 0);
 	}))
 	.await;

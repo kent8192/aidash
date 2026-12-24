@@ -1,4 +1,5 @@
 use super::*;
+use aidash_domain::ForbiddenReason;
 use std::{
 	collections::BTreeMap,
 	sync::{
@@ -307,7 +308,7 @@ impl Repository for Repo {
 			.rows
 			.get_mut(&row.id)
 			.filter(|existing| existing.tenant == owner.tenant && existing.subject == owner.subject)
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 		existing.state = row.state;
 		existing.pinned_version.clone_from(&row.pinned_version);
 		existing.scopes.clone_from(&row.scopes);
@@ -394,7 +395,7 @@ impl Repository for Repo {
 				.filter(|existing| {
 					existing.tenant == owner.tenant && existing.subject == owner.subject
 				})
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 			existing.state = row.state;
 			existing.pinned_version.clone_from(&row.pinned_version);
 			existing.scopes.clone_from(&row.scopes);
@@ -457,7 +458,9 @@ impl Repository for Repo {
 	async fn cache_client(&self, c: &DynamicClient) -> Result<DynamicClient> {
 		let failing = self.failing_registrations.lock().unwrap().pop();
 		match failing {
-			Some(Registration::Refused) => return Err(Error::Forbidden),
+			Some(Registration::Refused) => {
+				return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
+			}
 			Some(Registration::Ending) => {
 				self.ending_registration
 					.lock()
@@ -563,7 +566,7 @@ impl Store for Secrets {
 		let mut data = self.0.lock().unwrap();
 		let (tenant, values) = data.get_mut(r).ok_or_else(unavailable)?;
 		if tenant != t {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		}
 		let pin = format!("{r}/versions/{}", self.1.fetch_add(1, Ordering::SeqCst) + 1);
 		values.insert(pin.clone(), k.expose_secret().into());
@@ -571,7 +574,7 @@ impl Store for Secrets {
 	}
 	async fn versions(&self, t: &str, r: &str) -> Result<Vec<String>> {
 		if self.2.load(Ordering::SeqCst) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		let data = self.0.lock().unwrap();
 		Ok(data
@@ -585,7 +588,7 @@ impl Store for Secrets {
 	}
 	async fn destroy(&self, t: &str, v: &str) -> Result<()> {
 		if self.2.load(Ordering::SeqCst) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		for (_, (tenant, versions)) in self.0.lock().unwrap().iter_mut() {
 			if tenant == t {
@@ -597,7 +600,7 @@ impl Store for Secrets {
 	async fn delete(&self, t: &str, r: &str) -> Result<()> {
 		let mut data = self.0.lock().unwrap();
 		if data.get(r).is_some_and(|(tenant, _)| tenant != t) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		}
 		data.remove(r);
 		Ok(())
@@ -728,7 +731,10 @@ impl OAuthTokens for OAuth {
 		Ok(())
 	}
 }
-struct Policy;
+#[derive(Default)]
+struct Policy {
+	client: Option<domain::OAuthClient>,
+}
 #[async_trait]
 impl ConnectionPolicy for Policy {
 	async fn registered_clients(
@@ -737,7 +743,7 @@ impl ConnectionPolicy for Policy {
 		_: &str,
 		_: &str,
 	) -> Result<(Option<domain::OAuthClient>, Option<domain::OAuthClient>)> {
-		Ok((None, None))
+		Ok((self.client.clone(), None))
 	}
 	async fn scope_ceiling(&self, _: &str, _: &str) -> Result<Option<Vec<String>>> {
 		Ok(Some(vec!["read".into()]))
@@ -770,7 +776,7 @@ impl Fixture {
 				calls: None,
 				discovery: oauth.clone(),
 				tokens: oauth.clone(),
-				policy: Arc::new(Policy),
+				policy: Arc::new(Policy::default()),
 			},
 			repo,
 			secrets,
@@ -955,7 +961,10 @@ async fn oauth_connections_leave_no_secret_when_the_authority_ended_before_the_c
 			"/settings",
 		)
 		.await;
-	assert!(refused.is_err_and(|error| error.is_forbidden()));
+	assert!(matches!(
+		refused,
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+	));
 	assert!(f.repo.rows.lock().await.rows.is_empty());
 	let client = f.repo.clients.lock().unwrap()[0].secret_resource.clone();
 	assert_eq!(
@@ -971,7 +980,10 @@ async fn oauth_connections_leave_no_secret_when_the_authority_ended_before_the_c
 		*f.repo.opens_before_failure.lock().unwrap() = Some(1);
 	}
 	let refused = f.service.complete(begin.pending, Some("code"), None).await;
-	assert!(refused.is_err_and(|error| error.is_forbidden()));
+	assert!(matches!(
+		refused,
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+	));
 	let row = f.repo.rows.lock().await.rows[&id].clone();
 	assert_eq!(row.state, ConnectionState::Pending);
 	assert!(
@@ -1778,4 +1790,43 @@ async fn delayed_broker_cleanup_keeps_newer_rotation_receipts_until_a_pin_commit
 			.unwrap(),
 		[pin]
 	);
+}
+
+#[tokio::test]
+async fn a_configured_client_refuses_another_resource_as_invalid() {
+	let mut f = Fixture::new();
+	let now = chrono::Utc::now();
+	f.service.policy = Arc::new(Policy {
+		client: Some(domain::OAuthClient {
+			provider: Some(domain::OAuthProvider {
+				authorization_endpoint: "https://auth.example/authorize".into(),
+				token_endpoint: "https://auth.example/token".into(),
+				resource: "https://mcp.example/mcp".into(),
+				scopes: vec!["read".into()],
+			}),
+			id: Uuid::from_u128(1),
+			tenant: TENANT.into(),
+			owner: Some("alice".into()),
+			issuer: "https://auth.example".into(),
+			client_id: "client".into(),
+			secret_resource: None,
+			pinned_version: None,
+			created_at: now,
+			updated_at: now,
+			revision: 1,
+		}),
+	});
+	let result = f
+		.service
+		.begin_configured(
+			&f.owner,
+			"https://auth.example",
+			None,
+			"https://other.example/mcp",
+			&[],
+			&Url::parse("https://aidash.example/auth/connections/callback").unwrap(),
+			"/settings",
+		)
+		.await;
+	assert!(matches!(result, Err(Error::Invalid(_))));
 }

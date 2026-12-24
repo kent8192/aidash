@@ -1,6 +1,8 @@
 //! Run-owned state for the isolated Journal Query kernel.
 use crate::{authorization::access::Access, database::native::Transaction, store::Store};
-use aidash_application::capabilities::journal_query::runner as isolated;
+use aidash_application::capabilities::journal_query::{
+	TERMINATION_UNCONFIRMED, runner as isolated,
+};
 use aidash_application::{
 	Error, Result,
 	ports::capabilities::{
@@ -9,6 +11,7 @@ use aidash_application::{
 	},
 	tenancy::{DeploymentScopeReason, TenancyScope},
 };
+use aidash_domain::tool::{KnowledgeRefusal, Settlement};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -74,7 +77,7 @@ async fn lock_active(access: &mut Access, run: Uuid) -> Result<()> {
 	)
 	.await?;
 	if phase.is_none_or(|phase| matches!(phase.as_str(), "COMPLETED" | "FAILED" | "CANCELLED")) {
-		return Err(Error::Conflict("RUN_NOT_ACTIVE".into()));
+		return Err(Error::ToolRefused(KnowledgeRefusal::RunNotActive.boxed()));
 	}
 	// A cached kernel result cannot bypass an already committed tombstone.
 	crate::apps::execution::models::context_journal::RunContextJournal::require_events(
@@ -115,7 +118,9 @@ async fn open_record(access: &mut Access, run: Uuid) -> Result<Record> {
 		Err(error) => return Err(error.into()),
 	};
 	if record.data["run"] != json!(run) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	Ok(record)
 }
@@ -129,7 +134,7 @@ fn unchanged(current: &Record, expected: &Record) -> bool {
 }
 
 fn changed() -> Error {
-	Error::Conflict("JOURNAL_OPERATION_CHANGED".into())
+	Error::ToolRefused(KnowledgeRefusal::JournalOperationChanged.boxed())
 }
 
 async fn receipt_ready(tx: &mut Transaction, record: &Record) -> Result<bool> {
@@ -140,7 +145,9 @@ async fn receipt_ready(tx: &mut Transaction, record: &Record) -> Result<bool> {
 	use reinhardt::query::{
 		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	};
-	let key = record.data["key"].as_str().ok_or(Error::Forbidden)?;
+	let key = record.data["key"]
+		.as_str()
+		.ok_or(Error::Internal("a journal record has no key".into()))?;
 	let status: Option<String> = crate::database::native::query_scalar(
 		&Query::select()
 			.column(Alias::new("status"))
@@ -159,11 +166,13 @@ async fn send_receipt(
 	transport: &dyn RunnerTransport,
 	record: &Record,
 ) -> Result<()> {
-	let operation = record.data["operation_id"]
-		.as_str()
-		.ok_or(Error::Forbidden)?;
+	let operation = record.data["operation_id"].as_str().ok_or(Error::Internal(
+		"a journal record has no operation id".into(),
+	))?;
 	if record.data["profile"] != "journal_eval" {
-		return Err(Error::Forbidden);
+		return Err(Error::Internal(
+			"a journal record has another runner profile".into(),
+		));
 	}
 	let sid: Uuid = serde_json::from_value(record.data["session_id"].clone())?;
 	acknowledge_runner(
@@ -197,7 +206,9 @@ impl JournalSessions for Admission<'_> {
 	}
 	async fn load(&mut self, run: Uuid) -> Result<Option<Session>> {
 		if run != self.run {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		// Persisted pre-ADR-0237 legacy sessions lack `"profile": "journal_eval"`;
 		// treat them as absent so the caller creates a fresh isolated session.
@@ -208,10 +219,14 @@ impl JournalSessions for Admission<'_> {
 			return Ok(None);
 		};
 		Ok(Some(Session {
-			id: Uuid::parse_str(id).map_err(|_| Error::Forbidden)?,
+			id: Uuid::parse_str(id).map_err(|_| {
+				Error::Internal("a journal record has an unreadable session id".into())
+			})?,
 			fingerprint: self.record.data["fingerprint"]
 				.as_str()
-				.ok_or(Error::Forbidden)?
+				.ok_or(Error::Internal(
+					"a journal record has no fingerprint".into(),
+				))?
 				.into(),
 		}))
 	}
@@ -232,7 +247,9 @@ impl JournalSessions for Admission<'_> {
 	}
 	async fn save(&mut self, run: Uuid, session: &Session) -> Result<()> {
 		if run != self.run {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		self.record.data["session_id"] = json!(session.id);
 		self.record.data["fingerprint"] = json!(session.fingerprint);
@@ -275,16 +292,11 @@ fn text_limit(output_bytes: u64) -> Result<usize> {
 		.checked_sub(2048)
 		.map(|room| room / 6)
 		.filter(|limit| *limit > 0)
-		.ok_or_else(|| Error::Invalid("JOURNAL_OUTPUT_LIMIT".into()))
+		.ok_or_else(|| Error::ToolRefused(KnowledgeRefusal::JournalOutputLimit.boxed()))
 }
 
-fn call_error(code: &str, message: &str) -> Value {
-	json!({"error":aidash_domain::capabilities::errors::CapabilityError {
-		code: code.into(),
-		message: message.into(),
-		retryable: false,
-		details: None,
-	}})
+fn call_error(refusal: KnowledgeRefusal) -> Value {
+	refusal.receipt(Settlement::Failed)
 }
 
 /// Run one cell. When the Runner lost the session, a new one takes its place and
@@ -300,19 +312,21 @@ pub(crate) async fn execute(
 	range: Option<(u64, u64)>,
 	key: &str,
 ) -> Result<Value> {
+	let mut sent = false;
 	let first = Box::pin(attempt(
-		store, outside, run, tenancy, code, target_run, range, key,
+		store, outside, run, tenancy, code, target_run, range, key, &mut sent,
 	))
 	.await;
-	match first {
+	let ended = match first {
 		Err(error) if isolated::lost(&error) => {
 			Box::pin(attempt(
-				store, outside, run, tenancy, code, target_run, range, key,
+				store, outside, run, tenancy, code, target_run, range, key, &mut sent,
 			))
 			.await
 		}
-		settled => settled,
-	}
+		ended => ended,
+	};
+	aidash_application::tools::knowledge::settle_cell(sent, ended)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -325,6 +339,7 @@ async fn attempt(
 	target_run: Option<Uuid>,
 	range: Option<(u64, u64)>,
 	key: &str,
+	sent: &mut bool,
 ) -> Result<Value> {
 	use aidash_application::{
 		capabilities::{
@@ -341,10 +356,14 @@ async fn attempt(
 		|| code.is_empty()
 		|| code.len() > aidash_domain::capabilities::operations::COMMAND_BYTES
 	{
-		return Err(Error::Invalid("JOURNAL_QUERY_UNAVAILABLE".into()));
+		return Err(Error::ToolRefused(
+			KnowledgeRefusal::JournalQueryUnavailable.boxed(),
+		));
 	}
 	let text_limit = text_limit(profile.output_bytes)?;
-	let runner_profile = profile.runner.as_ref().ok_or(Error::Forbidden)?;
+	let runner_profile = profile.runner.as_ref().ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotGranted,
+	))?;
 	let snapshot =
 		JournalSource::snapshot(store, tenancy, run.id, target_run.unwrap_or(run.id), range)
 			.await?;
@@ -358,7 +377,9 @@ async fn attempt(
 	.await?;
 	let export = aidash_domain::context::journal_export::to_jsonl(&snapshot.lines).into_bytes();
 	if export.len() as u64 >= profile.working_bytes {
-		return Err(Error::Invalid("JOURNAL_EXPORT_LIMIT".into()));
+		return Err(Error::ToolRefused(
+			KnowledgeRefusal::JournalExportLimit.boxed(),
+		));
 	}
 	let mut access = authorized(store, run).await?;
 	lock_active(&mut access, run.id).await?;
@@ -368,7 +389,12 @@ async fn attempt(
 		subjects: access.subjects.clone(),
 		policy_revision: access.snapshot.revision,
 		image: runner_profile.image.clone(),
-		runner_instance: health["instance"].as_str().ok_or(Error::Forbidden)?.into(),
+		runner_instance: health["instance"]
+			.as_str()
+			.ok_or(Error::Internal(
+				"the Runner health answer names no instance".into(),
+			))?
+			.into(),
 		configuration: aidash_domain::registry::rules::digest(&json!([
 			target_run.unwrap_or(run.id),
 			health["probe"]["resources"],
@@ -404,10 +430,7 @@ async fn attempt(
 			return Ok(scope.record.data["discarded_call_result"].clone());
 		}
 		if scope.record.state == DISCARD_PENDING {
-			return Ok(call_error(
-				"JOURNAL_TERMINATION_UNCONFIRMED",
-				"The previous Journal Query kernel is still being stopped. Use another approach for now.",
-			));
+			return Ok(KnowledgeRefusal::JournalKernelStopping.receipt(Settlement::Rejected));
 		}
 	}
 	if scope.record.data["profile"] != "journal_eval" {
@@ -428,15 +451,21 @@ async fn attempt(
 	]));
 	let same = scope.record.data["key"] == key;
 	if same && scope.record.data["digest"] != digest {
-		return Err(Error::Conflict("JOURNAL_INPUT_CHANGED".into()));
+		return Err(Error::ToolRefused(
+			KnowledgeRefusal::JournalInputChanged.boxed(),
+		));
 	}
 	if !same && scope.record.data["pending"] == true {
-		return Err(Error::Conflict("JOURNAL_SESSION_BUSY".into()));
+		return Err(Error::ToolRefused(
+			KnowledgeRefusal::JournalSessionBusy.boxed(),
+		));
 	}
 	let acknowledge_previous = !same && scope.record.data["receipt_pending"] == true;
 	if acknowledge_previous {
 		if !ready {
-			return Err(Error::Conflict("JOURNAL_RECEIPT_PENDING".into()));
+			return Err(Error::ToolRefused(
+				KnowledgeRefusal::JournalReceiptPending.boxed(),
+			));
 		}
 		send_receipt(outside, &transport, &expected).await?;
 		scope.record.data["receipt_pending"] = json!(false);
@@ -456,16 +485,15 @@ async fn attempt(
 	if matches!(opened, OpenSession::Reset { .. }) {
 		core_records::update(&mut access, &mut scope.record).await?;
 		access.finish(Ok(())).await?;
-		return Ok(
-			json!({"session_reset":true,"session_id":session,"error":{"code":"SESSION_RESET"}}),
-		);
+		// The new kernel is kept, so part of the call took effect; its cell was never sent.
+		return Ok(KnowledgeRefusal::JournalSessionReset.receipt(Settlement::PartKept));
 	}
 	if !same {
 		let epoch = scope.record.data["epoch"]
 			.as_i64()
 			.unwrap_or(0)
 			.checked_add(1)
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Internal("the journal epoch overflowed".into()))?;
 		scope.record.data["key"] = json!(key);
 		scope.record.data["digest"] = json!(digest);
 		scope.record.data["operation_id"] = json!(Uuid::new_v4());
@@ -477,14 +505,16 @@ async fn attempt(
 	let operation: Uuid = serde_json::from_value(scope.record.data["operation_id"].clone())?;
 	let epoch = scope.record.data["epoch"]
 		.as_i64()
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Internal("a journal record has no epoch".into()))?;
 	let mut admitted = scope.record;
 	access.finish(Ok(())).await?;
 	let cell = Cell {
 		operation,
 		area: run.id,
 		session,
-		runner_instance: health["instance"].as_str().ok_or(Error::Forbidden)?,
+		runner_instance: health["instance"].as_str().ok_or(Error::Internal(
+			"the Runner health answer names no instance".into(),
+		))?,
 		epoch,
 		tenant: &tenant,
 		code,
@@ -493,6 +523,8 @@ async fn attempt(
 	};
 	// Digest the export once; every chunk and poll below reuses the manifest.
 	let prepared = cell.prepare();
+	// From here the Runner may have run the cell.
+	*sent = true;
 	let mut observed = match runner::submit(outside, &transport, &prepared).await {
 		Ok(observed) => observed,
 		Err(error) => {
@@ -506,10 +538,7 @@ async fn attempt(
 		Some("accepted" | "starting" | "running" | "finishing" | "cancelling")
 	) {
 		if tokio::time::Instant::now() >= deadline {
-			let output = call_error(
-				"JOURNAL_OPERATION_PENDING",
-				"The Runner did not settle the Journal Query before the wait expired. No cell output is available. The kernel is being stopped.",
-			);
+			let output = call_error(KnowledgeRefusal::JournalCellPending);
 			discard_operation(outside, store, run.id, &admitted, Some(&output)).await?;
 			return Ok(output);
 		}
@@ -533,10 +562,7 @@ async fn attempt(
 			{
 				// The kernel may still run. Fence the operation for
 				// reclamation and let the Run continue with a call error.
-				let output = call_error(
-					"JOURNAL_TERMINATION_UNCONFIRMED",
-					"The Journal Query cell did not finish and its kernel is still being stopped. No cell output is available. Use another approach for now.",
-				);
+				let output = call_error(KnowledgeRefusal::JournalKernelNotStopped);
 				discard_operation(outside, store, run.id, &admitted, Some(&output)).await?;
 				return Ok(output);
 			}
@@ -550,10 +576,9 @@ async fn attempt(
 		JournalSource::snapshot(store, tenancy, run.id, target_run.unwrap_or(run.id), range).await;
 	let withdrawn = match recheck {
 		Ok(current) => (current.generation != snapshot.generation)
-			.then(|| Error::Conflict("JOURNAL_GENERATION_CHANGED".into())),
+			.then(|| Error::ToolRefused(KnowledgeRefusal::JournalGenerationChanged.boxed())),
 		Err(
-			error @ (Error::Forbidden
-			| Error::ForbiddenBecause(_)
+			error @ (Error::ForbiddenBecause(_)
 			| Error::JournalExpired
 			| Error::AccountSuspended { .. }),
 		) => Some(error),
@@ -648,12 +673,14 @@ async fn finish_discard(
 	let session = record.data["session_id"]
 		.as_str()
 		.and_then(|id| Uuid::parse_str(id).ok())
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Internal("a journal record has no session id".into()))?;
 	record.data["runner_instance"]
 		.as_str()
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Internal(
+			"a journal record has no runner instance".into(),
+		))?;
 	if !stop_session(outside, transport, record, session).await? {
-		return Err(Error::Conflict("JOURNAL_TERMINATION_UNCONFIRMED".into()));
+		return Err(Error::Conflict(TERMINATION_UNCONFIRMED.into()));
 	}
 	record.data["pending"] = json!(false);
 	record.state = DISCARDED.into();
@@ -710,10 +737,7 @@ async fn settle_lost(
 	if isolated::lost(&error) && !reset_failed(store, outside, run, transport, admitted).await? {
 		// The session is closed but its kernel may still run. Without this fence
 		// the row would stay pending, and nothing would ever stop the kernel.
-		let output = call_error(
-			"JOURNAL_TERMINATION_UNCONFIRMED",
-			"The Runner lost the Journal Query cell and its kernel is still being stopped. No cell output is available. Use another approach for now.",
-		);
+		let output = call_error(KnowledgeRefusal::JournalKernelNotStopped);
 		discard_operation(outside, store, run.id, admitted, Some(&output)).await?;
 	}
 	Ok(error)
@@ -727,7 +751,9 @@ pub(crate) async fn acknowledge(
 	let mut access = authorized(store, run).await?;
 	let expected = core_records::get(&mut access, record_id(run.id), "journal_session").await?;
 	if expected.data["run"] != json!(run.id) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	let ready = receipt_ready(access.tx.native_mut(), &expected).await?;
 	access.finish(Ok(())).await?;
@@ -876,12 +902,14 @@ async fn recover(
 		result.data["receipt_pending"] = json!(false);
 	} else if expected.state != DISCARDED {
 		if let Some(session) = expected.data["session_id"].as_str() {
-			let session = Uuid::parse_str(session).map_err(|_| Error::Forbidden)?;
+			let session = Uuid::parse_str(session).map_err(|_| {
+				Error::Internal("a journal record has an unreadable session id".into())
+			})?;
 			if !stop_session(outside, transport, &expected, session).await? {
-				return Err(Error::Conflict("JOURNAL_TERMINATION_UNCONFIRMED".into()));
+				return Err(Error::Conflict(TERMINATION_UNCONFIRMED.into()));
 			}
 		} else if expected.data["operation_id"].is_string() || expected.data["pending"] == true {
-			return Err(Error::Forbidden);
+			return Err(Error::Internal("a journal operation has no session".into()));
 		}
 	}
 
@@ -942,7 +970,9 @@ mod tests {
 	) {
 		match (text_limit(output_bytes), expected) {
 			(Ok(limit), Some(expected)) => assert_eq!(limit, expected),
-			(Err(Error::Invalid(code)), None) => assert_eq!(code, "JOURNAL_OUTPUT_LIMIT"),
+			(Err(Error::ToolRefused(refusal)), None) => {
+				assert_eq!(*refusal, *KnowledgeRefusal::JournalOutputLimit.boxed())
+			}
 			(other, _) => panic!("unexpected {other:?} for {output_bytes}"),
 		}
 	}

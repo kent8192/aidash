@@ -45,7 +45,9 @@ impl Channels {
 		use crate::apps::federation::remote::services::wire::Wire;
 
 		let Actor::Subject(identity) = &self.actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		let directory = &self.runtime.store;
 		let location = directory
@@ -55,6 +57,10 @@ impl Channels {
 		let runtime = self.runtime.in_cell(&location.placement.cell).await?;
 		let store = &runtime.store;
 		let run_inner = async |access: &mut Access, authority_held: bool| -> Result<T> {
+			if crate::apps::identity::services::access::subnode_thread_write(action) {
+				crate::apps::workspaces::repositories::conducted::hold(&mut access.tx, thread)
+					.await?;
+			}
 			let resource = access.thread(thread).await.map_err(|error| {
 				if action == "thread.read" && error.is_forbidden() {
 					Error::NotFound("channel unavailable".into())

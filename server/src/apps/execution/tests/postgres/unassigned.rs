@@ -487,7 +487,15 @@ async fn a_finishing_run_tells_the_model_once_then_abandons_and_completes(
 		.filter(|message| message.completion.is_some())
 		.collect::<Vec<_>>();
 	assert_eq!(artifacts.len(), 1);
-	assert!(artifacts[0].content.contains("Nobody's"));
+	let report = &artifacts[0].completion.as_ref().unwrap().report;
+	assert!(
+		matches!(
+			report.as_slice(),
+			[aidash_domain::agent_result::CompletionNotice::Abandoned { titles, .. }]
+				if titles.iter().any(|title| title.contains("Nobody's"))
+		),
+		"{report:?}"
+	);
 	cleanup(store, &url, &schema).await;
 }
 

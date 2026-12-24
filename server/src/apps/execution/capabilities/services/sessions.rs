@@ -76,9 +76,7 @@ async fn area_readable(access: &mut Access, run: Uuid) -> Result<bool> {
 	}
 	match authorize(access, &area, "file.read").await {
 		Ok(()) => Ok(true),
-		Err(
-			crate::Error::Forbidden | crate::Error::ForbiddenBecause(_) | crate::Error::NotFound(_),
-		) => Ok(false),
+		Err(crate::Error::ForbiddenBecause(_) | crate::Error::NotFound(_)) => Ok(false),
 		Err(error) => Err(error),
 	}
 }
@@ -237,6 +235,53 @@ pub(crate) async fn cache(
 	)
 	.await
 	.map_err(Into::into)
+}
+/// A copy into a Run's Scratch Space: the Run, and the arguments it was called with.
+pub(crate) struct CopyCall {
+	pub run: Uuid,
+	pub arguments: String,
+}
+/// Keep the result of `call` under `key`.
+pub(crate) async fn cache_copy(
+	access: &mut Access,
+	key: Uuid,
+	digest: &str,
+	call: &CopyCall,
+	result: &Value,
+) -> Result<()> {
+	cache(
+		access,
+		key,
+		digest,
+		&serde_json::json!({"run": call.run, "arguments": call.arguments, "result": result}),
+	)
+	.await
+}
+/// What [`cache_copy`] kept, for a call admitted with the same `digest`.
+pub(crate) async fn cached_copy(
+	access: &mut Access,
+	key: Uuid,
+	digest: &str,
+) -> Result<Option<Value>> {
+	Ok(cached(access, key, digest)
+		.await?
+		.map(|mut record| record["result"].take()))
+}
+/// What an earlier attempt of `call` kept under `key`. A retry answers it before any check can
+/// refuse, since a refusal would say that nothing was written (ADR 0258). Another Run, or other
+/// arguments, find nothing here and go through every check.
+pub(crate) async fn completed_copy(
+	access: &mut Access,
+	key: Uuid,
+	call: &CopyCall,
+) -> Result<Option<Value>> {
+	let record = crate::apps::execution::repositories::sessions::recorded(access, key).await?;
+	Ok(record
+		.filter(|record| {
+			record["run"] == serde_json::json!(call.run)
+				&& record["arguments"] == serde_json::json!(call.arguments)
+		})
+		.map(|mut record| record["result"].take()))
 }
 #[cfg(test)]
 fn received_scope_matches(subjects: &[String], owner: &str, agent: &str) -> bool {

@@ -1,6 +1,7 @@
 //! Durable work and delivery state for a single item (ADR 0209).
 use super::QueueEvent;
 use crate::{
+	agent_result::NoticeText,
 	role_prompts::Pinned as RolePrompt,
 	topology::{
 		EvidenceRequirement, Topology,
@@ -155,10 +156,23 @@ pub struct PendingCrossQueue {
 	pub target_queue: String,
 	pub entries: BTreeSet<String>,
 	pub is_back: bool,
+	/// The member's words.
 	pub summary: String,
+	/// What Aidash says about the completion whose words `summary` holds.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub report: Option<NoticeText>,
 	pub work: Work,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub source_member: Option<String>,
+}
+
+impl PendingCrossQueue {
+	/// What the entries of the target queue receive.
+	pub fn messages(&self) -> Vec<NoticeText> {
+		std::iter::once(NoticeText::unrecorded(self.summary.clone()))
+			.chain(self.report.clone())
+			.collect()
+	}
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -251,7 +265,7 @@ pub struct CarriedText {
 	/// The Run that wrote it; `None` for a text of the host.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub producer: Option<Uuid>,
-	pub text: String,
+	pub text: NoticeText,
 }
 
 /// Isolated durable runtime state for one Work Queue Item's internal Topology (ADR 0209).
@@ -358,7 +372,7 @@ pub struct HeldPiece {
 pub struct PendingItemNotice {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub recipient: Option<String>,
-	pub messages: Vec<String>,
+	pub messages: Vec<NoticeText>,
 	/// As in [`Notice::pieces`](crate::topology::team::Notice::pieces).
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub pieces: Vec<u64>,

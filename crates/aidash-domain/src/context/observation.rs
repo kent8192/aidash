@@ -125,10 +125,11 @@ pub fn normalize_history(history: &mut [super::HistoryEntry]) {
 	for entry in history {
 		if let super::ContextEvent::Tool { call, result, .. } = &mut entry.event
 			&& crate::tool::thread_tools::is(&call.name, "thread_observe")
-			&& result["view"] != "workspace_observation_v1"
-			&& let Ok(snapshot) = serde_json::from_value::<ThreadSnapshot>(result.clone())
+			&& let data = crate::agent_result::payload_mut(result)
+			&& data["view"] != "workspace_observation_v1"
+			&& let Ok(snapshot) = serde_json::from_value::<ThreadSnapshot>(data.clone())
 		{
-			*result = project(&snapshot, 0, DEFAULT_LIMIT);
+			*data = project(&snapshot, 0, DEFAULT_LIMIT);
 		}
 	}
 }

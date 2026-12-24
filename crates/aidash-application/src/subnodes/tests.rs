@@ -1,5 +1,6 @@
 use super::*;
 use crate::{authorization::Snapshot, ports::authorization::lease::AuthorizationLease};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	RunControl, RunPhase,
 	identity::{tenancy, tenant_administration as admin},
@@ -249,7 +250,7 @@ async fn conductor_creates_a_team_only_while_the_requester_may_create_a_subnode(
 	});
 	assert!(matches!(
 		create(&mut scope, &run, "next", &input()).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	assert_eq!(scope.inserted, 1);
 }
@@ -262,7 +263,7 @@ async fn creation_refuses_uncovered_members_but_admits_the_creator_agent() {
 	scope.grant();
 	scope.member_required.tools.insert("private@1".into());
 	assert!(
-		matches!(create(&mut scope, &run(), "key", &input()).await, Err(Error::Refused(message)) if message.contains("private@1"))
+		matches!(create(&mut scope, &run(), "key", &input()).await, Err(error) if error.to_string() == "A member needs the tool named here, which is outside the allowance.")
 	);
 	assert_eq!(scope.inserted, 0);
 	scope.member_required = Allowance::default();
@@ -320,7 +321,14 @@ fn a_member_needs_every_tool_to_pass_both_lists_of_the_creating_run() {
 		assert!(
 			matches!(
 				within_federation_lists(&both, &keys(&["file_read", lacking])),
-				Err(Error::Refused(message)) if message.contains(lacking)
+				Err(Error::ToolRefused(refusal)) if matches!(
+					refusal.as_ref(),
+					aidash_domain::tool::ReceiptRefusal::Coordination(
+						aidash_domain::coordination::Refusal::Subnode(
+							aidash_domain::subnodes::Refusal::MemberToolOutsideFederationLists(key)
+						)
+					) if key == lacking
+				)
 			),
 			"{lacking}"
 		);
@@ -476,15 +484,15 @@ async fn management_requires_creator_or_member_and_preserves_leader() {
 			&mut scope, &member, id, "key", "title", "request", None, None
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 	assert!(matches!(
 		message(&mut scope, &outsider, id, "key", "text").await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 	assert!(matches!(
 		remove_member(&mut scope, &run(), id, &agent()).await,
-		Err(Error::Refused(_))
+		Err(Error::ToolRefused(_))
 	));
 	assert!(scope.effects.is_empty());
 	task(
@@ -513,14 +521,15 @@ async fn addition_refuses_an_uncovered_binding_and_dissolution_requires_creator(
 		version: "1".into(),
 	};
 	scope.member_required.tools.insert("outside@1".into());
-	assert!(
-		matches!(add_member(&mut scope, &run(), id, &candidate).await, Err(Error::Refused(message)) if message.contains("outside@1"))
-	);
+	assert!(matches!(
+		add_member(&mut scope, &run(), id, &candidate).await,
+		Err(Error::ToolRefused(_))
+	));
 	let mut outsider = run();
 	outsider.id = Uuid::from_u128(99);
 	assert!(matches!(
 		dissolve(&mut scope, &outsider, id).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 	assert!(scope.effects.is_empty());
 	dissolve(&mut scope, &run(), id).await.unwrap();

@@ -1,4 +1,5 @@
 use super::*;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	identity::execution::{ExecutionPrincipal, TaskOrigin},
 	policy::Resource,
@@ -173,7 +174,7 @@ impl ExecutionGrantSession for Scope {
 		assert_eq!(action, "thread.read");
 		self.touch("require")?;
 		if self.denied {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		} else {
 			Ok(())
 		}
@@ -207,7 +208,7 @@ async fn invalid_scoped_binding_is_refused() {
 	};
 	assert!(matches!(
 		grant(&repository, &run).await,
-		Err(Error::Forbidden | Error::ForbiddenBecause(_))
+		Err(Error::ForbiddenBecause(_))
 	));
 	assert_eq!(*repository.calls.lock().unwrap(), ["grant"]);
 }
@@ -301,7 +302,7 @@ async fn authority_binding_cannot_bypass_a_thread_denial(#[case] refreshed: bool
 	} else {
 		bind_worker(&mut scope, &fixture().0, &fixture().1, true).await
 	};
-	assert!(matches!(result, Err(Error::Forbidden)));
+	assert!(matches!(result, Err(Error::ForbiddenBecause(_))));
 	assert_eq!(scope.calls.last(), Some(&"require"));
 }
 
@@ -331,10 +332,7 @@ async fn management_inheritance_retains_the_existing_visibility_errors(#[case] m
 	if mismatch {
 		assert!(matches!(result,Err(Error::NotFound(message)) if message=="run unavailable"));
 	} else {
-		assert!(matches!(
-			result,
-			Err(Error::Forbidden | Error::ForbiddenBecause(_))
-		));
+		assert!(matches!(result, Err(Error::ForbiddenBecause(_))));
 	}
 	assert_eq!(scope.calls, ["optional_grant"]);
 }
@@ -434,7 +432,7 @@ async fn task_origin_cannot_replace_an_already_delegated_authority() {
 	};
 	assert!(matches!(
 		inherit_task(&mut scope, fixture().0.task_id).await,
-		Err(Error::Forbidden | Error::ForbiddenBecause(_))
+		Err(Error::ForbiddenBecause(_))
 	));
 	assert_eq!(scope.calls, ["local_origin"]);
 	assert_eq!(scope.subjects, ["root", "different-delegator"]);

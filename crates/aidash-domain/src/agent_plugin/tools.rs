@@ -5,7 +5,9 @@ use super::{
 	ServerName, ServerSettings, model_alias,
 	settings::{MAX_TOOL_NAME, valid_tool_name},
 };
+use crate::agent_result::{Explain, Explanation, Quote, QuoteAuthor, SameCall};
 use crate::exposure::BindingExposure;
+use crate::{agent_code, statement};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -87,6 +89,28 @@ impl ConnectionCause {
 			Self::ConnectionRequired { .. } => crate::oauth_connections::CONNECTION_REQUIRED,
 			Self::ConnectionScopeInsufficient { .. } => crate::oauth_connections::CONNECTION_SCOPE,
 		}
+	}
+}
+
+/// What the model reads for a call refused for want of a connection. The resource and the scope
+/// are the server's words, so they are quoted.
+impl Explain for ConnectionCause {
+	fn explain(&self) -> Explanation {
+		let (code, message) = match self {
+			Self::ConnectionRequired { .. } => (
+				agent_code!("connection_required"),
+				statement!("The call needs a connection that is not in place."),
+			),
+			Self::ConnectionScopeInsufficient { .. } => (
+				agent_code!("connection_scope_insufficient"),
+				statement!("The connection does not grant a scope this call needs."),
+			),
+		};
+		let cause = serde_json::to_value(self)
+			.map(|cause| cause.to_string())
+			.unwrap_or_default();
+		Explanation::new(code, message, SameCall::MaySucceed)
+			.quoting(Quote::new(QuoteAuthor::Service, cause))
 	}
 }
 

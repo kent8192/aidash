@@ -2,7 +2,8 @@
 //!
 //! With `AIDASH_LOCK_ORDER_SURVEY=<file>`, a test run writes each such lock to
 //! that file and goes on, so one run lists them all. Nothing passes this way:
-//! run the tests again without the variable to prove the order.
+//! run the tests again without the variable to prove the order. Integration
+//! tests use the library as a debug build, and a release build has none of this.
 use super::{History, LockResource};
 use std::{
 	collections::BTreeSet,

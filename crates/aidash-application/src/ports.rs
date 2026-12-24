@@ -262,7 +262,9 @@ pub trait ExecutionRecoveryStore: Send + Sync {
 		_prompt: &str,
 		_key: &str,
 	) -> Result<aidash_domain::HumanRequest> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	async fn leased_run(&self, token: uuid::Uuid) -> Result<Option<aidash_domain::Run>>;
 	async fn save(

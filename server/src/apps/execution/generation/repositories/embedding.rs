@@ -162,7 +162,9 @@ impl Approval {
 		}
 		match charged(approved, deployment)? {
 			Some((current, ancestors)) if current == *provider && ancestors == requests => Ok(()),
-			_ => Err(Error::Forbidden),
+			_ => Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			)),
 		}
 	}
 }

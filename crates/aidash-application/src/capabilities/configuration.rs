@@ -1,5 +1,6 @@
 //! Subject-scoped immutable capability editing does not grant catalog permission.
 use crate::{Error, Result, ports::capabilities::configuration::ConfigurationScope};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	capabilities::configuration::Configure,
 	registry::{AgentConfig, EntityRef},
@@ -22,7 +23,7 @@ pub async fn configure(
 		)
 		.await?;
 	if entry.kind != "agent" {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 	}
 	if let Some(cached) = scope.cached(input.idempotency_key, &digest).await? {
 		return Ok(cached);

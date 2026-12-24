@@ -6,6 +6,7 @@ use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use crate::{Error, Result};
 use aidash_domain::{
 	RawRun, RunControl, RunControlAction, RunInspection,
+	agent_result::{AgentReply, AgentResult},
 	run_state::{DeclinedCall, PausedCall, RunState, StandingDecline, decode},
 };
 use reinhardt::query::{
@@ -52,7 +53,11 @@ impl Store {
 			status_query,
 		)
 		.await?;
-		let result = json!({"error": paused.kind.declined_sentence()});
+		let result = AgentReply::new(
+			AgentResult::rejected(&paused.kind),
+			std::time::Duration::ZERO,
+		)
+		.stored()?;
 		let thread = raw
 			.metadata
 			.is_local(self.deployment.as_str())

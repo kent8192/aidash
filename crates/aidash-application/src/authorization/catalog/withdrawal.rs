@@ -7,6 +7,7 @@
 //! until the version is approved again, so those are counted too.
 use super::approvals::dependencies;
 use crate::{Error, Result, ports::catalog_withdrawal::WithdrawalImpactScope};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::registry::{
 	EntityRef, Entry,
 	bindings::{MAX_BINDINGS, QualifiedRef, definition_references},
@@ -33,7 +34,7 @@ pub async fn impact(
 		.await?
 		.ok_or_else(|| Error::NotFound("registry entry".into()))?;
 	if !scope.can_approve(&entry).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 	}
 	let node = scope.node().deployment.as_str().to_owned();
 	let mut definitions = BTreeMap::new();

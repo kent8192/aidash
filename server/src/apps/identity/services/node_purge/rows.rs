@@ -156,10 +156,6 @@ pub(super) async fn erase(tx: &mut dyn TransactionExecutor, owners: &Owners<'_>)
 			.await?;
 			validate(tx, owners).await?;
 			if !tasks.is_empty() {
-				let empty = reinhardt::query::Value::Array(
-					reinhardt::query::ArrayType::Uuid,
-					Some(Box::new(Vec::new())),
-				);
 				let tenant = owners.tenant.to_owned();
 				lock_order::execute_update_for_mode(
 					tx,
@@ -169,7 +165,8 @@ pub(super) async fn erase(tx: &mut dyn TransactionExecutor, owners: &Owners<'_>)
 					true,
 					|update| {
 						update
-							.value_expr(Alias::new("dependencies"), Expr::value(empty))
+							// The statement is sent without binds, where an empty array has no type.
+							.value_expr(Alias::new("dependencies"), Expr::cust("'{}'::uuid[]"))
 							.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
 							.and_where(selectors::ids(Expr::col("id").into(), &tasks));
 					},

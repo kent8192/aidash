@@ -220,8 +220,8 @@ pub async fn administrator_consent(
 ) -> ViewResult<Response> {
 	aidash_server::http::json(
 		async {
-			let administrator = aidash_server::database::provider_io::run_owner(
-				aidash_server::database::provider_io::run_root(async |outside| {
+			let administrator = aidash_server::database::run_owner(
+				aidash_server::database::run_root(async |outside| {
 					authorize_mapping(
 						outside,
 						&runtime,

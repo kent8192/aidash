@@ -2,16 +2,19 @@
 //! routes, never through shell commands or the server's disk (#745).
 use super::{ensure, tool_error};
 use crate::{
-	Error, Result,
+	CapacityPending, Error, Result,
 	ports::capabilities::{
 		execution_pod::{
-			ExecutionPodError, ExecutionPodErrorCode, FileManifestRequest, FileManifestResult,
-			FilePatchRequest, FileReadRequest, FileSearchRequest, FileWriteRequest, ManifestFile,
-			SearchPosition,
+			ExecutionPodError, ExecutionPodErrorCode, ExecutionPodErrorRecovery,
+			FileManifestRequest, FileManifestResult, FilePatchRequest, FileReadRequest,
+			FileSearchRequest, FileWriteRequest, ManifestFile, PodOutage, SearchPosition,
+			WaitClass,
 		},
+		files::VolumeIdentity,
 		pod_operations::PodContext,
 	},
 };
+use aidash_domain::capabilities::faults::{OversizedResult, PodEnd, PodFault};
 use aidash_domain::capabilities::files::{Representation, ScratchRead, ScratchSearch, SearchMode};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -52,10 +55,7 @@ pub(crate) fn stale(error: &ExecutionPodError) -> bool {
 /// resolves the placement again.
 pub(crate) fn retried_error(error: ExecutionPodError) -> Error {
 	if stale(&error) {
-		return Error::Invalid(
-			"TASK_POD_PLACEMENT_CHANGED: the Task Pod was replaced while this call was sent, and the call did not run. Send the same call again."
-				.into(),
-		);
+		return PodFault::TaskPodPlacementChanged.into();
 	}
 	tool_error(error)
 }
@@ -64,11 +64,25 @@ pub(crate) fn retried_error(error: ExecutionPodError) -> Error {
 /// lost answer. Admission failures still follow the shared outage policy.
 fn retried_read_error(error: ExecutionPodError) -> Error {
 	if unavailable(&error) {
-		return Error::Invalid(
-			"TASK_POD_UNAVAILABLE: the Task Pod stopped before the read. Send a new read to use its current placement.".into(),
-		);
+		return PodFault::TaskPodStopped.into();
 	}
-	retried_error(error)
+	if stale(&error) {
+		return PodFault::TaskPodPlacementChanged.into();
+	}
+	read_error(error)
+}
+
+/// The error of a call that only reads. A helper that stopped changed nothing, which
+/// [`tool_error`] cannot say, since a write's helper may have.
+fn read_error(error: ExecutionPodError) -> Error {
+	match error {
+		ExecutionPodError::Remote {
+			code: ExecutionPodErrorCode::FileHelperFailed,
+			message,
+			..
+		} => PodFault::FileReadFailed { words: message }.into(),
+		error => tool_error(error),
+	}
 }
 
 /// Make a Runner call; a stopped or replaced Pod is started once and the call
@@ -82,10 +96,11 @@ macro_rules! in_pod {
 			$outside,
 			$context,
 			$call,
-			crate::capabilities::pod::files::retried_error
+			crate::capabilities::pod::files::retried_error,
+			crate::capabilities::pod::tool_error
 		)
 	};
-	($outside:expr, $context:expr, $call:expr, $after_ensure:path) => {
+	($outside:expr, $context:expr, $call:expr, $after_ensure:path, $first:path) => {
 		match $call.await {
 			Err(error)
 				if crate::capabilities::pod::files::unavailable(&error)
@@ -96,7 +111,7 @@ macro_rules! in_pod {
 					.map_err(crate::capabilities::pod::files::retried_error)?;
 				$call.await.map_err($after_ensure)
 			}
-			other => other.map_err(crate::capabilities::pod::tool_error),
+			other => other.map_err($first),
 		}
 	};
 }
@@ -112,10 +127,7 @@ pub async fn read(
 ) -> Result<Value> {
 	aidash_domain::registry::rules::validate_path(&input.path)?;
 	if matches!(input.representation, Some(Representation::PageImage)) || input.page.is_some() {
-		return Err(Error::Invalid(
-			"PAGE_IMAGE_UNSUPPORTED: page images are drawn from Thread Attachments, Drive Files, Reference files and Reference Documents"
-				.into(),
-		));
+		return Err(PodFault::ScratchPageImage.into());
 	}
 	if matches!(
 		input.representation,
@@ -123,9 +135,7 @@ pub async fn read(
 	) {
 		let has_range = input.offset.is_some() || input.max_bytes.is_some();
 		if has_range && matches!(input.representation, Some(Representation::ModelInput)) {
-			return Err(Error::Invalid(
-				"Scratch Space image reads do not accept text ranges".into(),
-			));
+			return Err(PodFault::ScratchImageWithRange.into());
 		}
 		// No size is checked beforehand (#1168 decision 12).
 		let (digest, bytes) = read_snapshot(outside, context, &input.path, u64::MAX).await?;
@@ -133,14 +143,12 @@ pub async fn read(
 			.expected_digest
 			.is_some_and(|expected| expected != digest)
 		{
-			return Err(Error::Conflict("FILE_CHANGED".into()));
+			return Err(PodFault::FileChanged.into());
 		}
 		let media_type = aidash_domain::provider::detect_image(&bytes);
 		let selection = if matches!(input.representation, Some(Representation::ModelInput)) {
 			if media_type.is_none() {
-				return Err(Error::Invalid(
-					"Scratch Space file must be a supported image".into(),
-				));
+				return Err(PodFault::UnsupportedScratchImage.into());
 			}
 			Some(aidash_domain::media::ScratchImageSelection {
 				scratch_path: input.path.clone(),
@@ -163,7 +171,7 @@ pub async fn read(
 	// where the rest starts (#1168 decision 9).
 	let limit = input.max_bytes.unwrap_or(read_bytes).min(read_bytes);
 	if limit == 0 {
-		return Err(Error::Invalid("INVALID_READ_RANGE".into()));
+		return Err(PodFault::InvalidReadRange.into());
 	}
 	// Three leading bytes cover every UTF-8 scalar that can straddle the offset.
 	let requested = input.offset.unwrap_or(0);
@@ -178,7 +186,8 @@ pub async fn read(
 		outside,
 		context,
 		context.runtime.file_read(outside, &request),
-		retried_read_error
+		retried_read_error,
+		read_error
 	)?;
 	let bytes = STANDARD.decode(&chunk.data).map_err(|_| {
 		Error::upstream(
@@ -208,16 +217,12 @@ pub async fn read(
 			std::str::from_utf8(&bytes[..error.valid_up_to()]).expect("valid prefix")
 		}
 		Err(_) => {
-			return Err(Error::Invalid(
-				"REPRESENTATION_UNAVAILABLE_OR_INVALID_UTF8_OFFSET".into(),
-			));
+			return Err(PodFault::NotUtf8AtOffset.into());
 		}
 	};
 	let end = offset + text.len() as u64;
 	if text.is_empty() && offset < chunk.size {
-		return Err(Error::Invalid(
-			"READ_BUDGET: max_bytes cannot contain the next UTF-8 character".into(),
-		));
+		return Err(PodFault::ReadBudget.into());
 	}
 	let more = end < chunk.size;
 	let mut result = json!({
@@ -245,7 +250,8 @@ pub async fn manifest_page(
 		outside,
 		context,
 		context.runtime.file_manifest(outside, request),
-		retried_read_error
+		retried_read_error,
+		read_error
 	)
 }
 
@@ -355,7 +361,8 @@ pub async fn read_part_bounded(
 		outside,
 		context,
 		context.runtime.file_read(outside, &input),
-		retried_read_error
+		retried_read_error,
+		read_error
 	)?;
 	let block = STANDARD.decode(chunk.data).map_err(|_| {
 		Error::upstream(
@@ -387,7 +394,7 @@ pub async fn search(
 		|| input.query.len() > 1024
 		|| (input.query.is_empty() && !matches!(input.mode, SearchMode::Path))
 	{
-		return Err(Error::Invalid("INVALID_SEARCH_BUDGET: limit must be positive and query at most 1024 bytes. Use mode path for an empty query, for example {\"mode\":\"path\",\"query\":\"\",\"limit\":20}.".into()));
+		return Err(PodFault::InvalidScratchSearchBudget.into());
 	}
 	if let Some(path) = &input.path {
 		aidash_domain::registry::rules::validate_path(path)?;
@@ -426,7 +433,7 @@ pub async fn search(
 			.as_deref()
 			.map(|glob| super::patterns::glob(glob, true))
 			.transpose()
-			.map_err(|_| Error::Invalid("INVALID_GLOB".into()))?;
+			.map_err(|_| Error::from(PodFault::InvalidGlob))?;
 		let found: Vec<_> = manifest
 			.files
 			.iter()
@@ -442,9 +449,10 @@ pub async fn search(
 		);
 		let cut = cut || found.len() > page.len();
 		if cut && page.is_empty() {
-			return Err(Error::Invalid(
-				"SEARCH_RESULT_LIMIT: one path exceeds the page budget".into(),
-			));
+			return Err(PodFault::SearchResultTooLarge {
+				result: OversizedResult::Path,
+			}
+			.into());
 		}
 		// A cut page continues after its last path; a full manifest after the
 		// last file it looked at.
@@ -476,7 +484,8 @@ pub async fn search(
 		outside,
 		context,
 		context.runtime.file_search(outside, &request),
-		retried_read_error
+		retried_read_error,
+		read_error
 	)?;
 	let (page, cut) = within_bytes(
 		found.matches.iter().map(|item| {
@@ -500,9 +509,10 @@ pub async fn search(
 		found.next
 	};
 	if page.is_empty() && cut {
-		return Err(Error::Invalid(
-			"SEARCH_RESULT_LIMIT: one match exceeds the page budget".into(),
-		));
+		return Err(PodFault::SearchResultTooLarge {
+			result: OversizedResult::Match,
+		}
+		.into());
 	}
 	let next_cursor = next.map(|position| encode_cursor(&query, position));
 	Ok(with_correction(json!({
@@ -544,7 +554,7 @@ fn encode_cursor(query: &str, position: SearchPosition) -> String {
 
 fn decode_cursor(cursor: &str, query: &str) -> Result<SearchPosition> {
 	use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-	let invalid = || Error::Invalid("INVALID_CURSOR".into());
+	let invalid = || Error::from(PodFault::InvalidCursor);
 	if cursor.len() > 8192 {
 		return Err(invalid());
 	}
@@ -552,7 +562,7 @@ fn decode_cursor(cursor: &str, query: &str) -> Result<SearchPosition> {
 		serde_json::from_slice(&URL_SAFE_NO_PAD.decode(cursor).map_err(|_| invalid())?)
 			.map_err(|_| invalid())?;
 	if decoded.query != query {
-		return Err(Error::Conflict("STALE_CURSOR".into()));
+		return Err(PodFault::StaleCursor.into());
 	}
 	aidash_domain::registry::rules::validate_path(&decoded.path)?;
 	Ok(SearchPosition {
@@ -575,15 +585,99 @@ fn within_bytes(matches: impl Iterator<Item = Value>, max_bytes: usize) -> (Vec<
 	(page, false)
 }
 
-/// Apply a claimed Scratch patch or look up the receipt of an earlier dispatch.
+/// The volume behind the Run's Scratch Space now, named by the Pod that
+/// serves it. Nothing has been sent when this fails.
+pub async fn volume(
+	outside: &mut crate::OutsideTx,
+	context: &PodContext,
+) -> Result<VolumeIdentity> {
+	let outage = |code, message| {
+		Error::Port(Box::new(PodOutage {
+			code,
+			message,
+			may_have_run: false,
+		}))
+	};
+	let receipt = context.ensure(outside).await.map_err(|error| match error {
+		ExecutionPodError::Remote { code, message, .. }
+			if !matches!(code.wait_class(), WaitClass::Agent(_)) =>
+		{
+			outage(code, message)
+		}
+		other => retried_error(other),
+	})?;
+	let clears = receipt.clears;
+	receipt
+		.claim_uid
+		.map(|claim_uid| VolumeIdentity { claim_uid, clears })
+		.ok_or_else(|| {
+			outage(
+				ExecutionPodErrorCode::PodUnavailable,
+				"the Runner did not name the Scratch Space volume".into(),
+			)
+		})
+}
+
+/// One dispatch of a claimed Scratch patch.
+pub struct PatchDispatch {
+	pub claim: uuid::Uuid,
+	/// The volume the claim records; the Runner refuses any other.
+	pub volume: VolumeIdentity,
+	/// An earlier dispatch of this claim may have reached the volume.
+	pub sent_before: bool,
+	/// Storage writes are held: look the receipt up and apply nothing.
+	pub held: Option<CapacityPending>,
+}
+
+/// What a dispatch of a claimed patch came to.
+pub enum PatchOutcome {
+	/// The Runner answered with what it changed.
+	Applied(Value),
+	/// It may have changed files. The claim stays pending, so a repeat of the idempotency key
+	/// asks the Runner again.
+	Unsettled(PodEnd),
+}
+
+/// The Runner answers that say what became of a claimed patch. The claim stays
+/// pending, so the same idempotency key gets the same answer.
+fn patch_answer(
+	error: &ExecutionPodError,
+	dispatch: &PatchDispatch,
+) -> Option<Result<PatchOutcome>> {
+	let ExecutionPodError::Remote { code, message, .. } = error else {
+		return None;
+	};
+	let end = match code {
+		ExecutionPodErrorCode::LayerGone if dispatch.sent_before => PodEnd::VolumeChangedAfterPatch,
+		ExecutionPodErrorCode::LayerGone => {
+			return Some(Err(PodFault::VolumeChangedBeforePatch.into()));
+		}
+		ExecutionPodErrorCode::PatchReceiptIncomplete => PodEnd::PatchPartlyApplied,
+		ExecutionPodErrorCode::PatchReceiptUnavailable => match &dispatch.held {
+			// The lookup found nothing; applying waits for the storage hold.
+			Some(hold) => return Some(Err(Error::TaskPodCapacityPending(hold.clone()))),
+			None => PodEnd::PatchReceiptMissing,
+		},
+		ExecutionPodErrorCode::FileHelperFailed => PodEnd::PatchHelperFailed {
+			words: message.clone(),
+		},
+		ExecutionPodErrorCode::ScratchDiskFull => PodEnd::PatchDiskFull {
+			words: message.clone(),
+		},
+		_ => return None,
+	};
+	Some(Ok(PatchOutcome::Unsettled(end)))
+}
+
+/// Apply a claimed Scratch patch. The helper keeps a receipt per claim, so a
+/// repeated dispatch answers with the first result instead of applying again.
 pub async fn patch(
 	outside: &mut crate::OutsideTx,
 	context: &PodContext,
 	run_id: &str,
 	patch: String,
-	claim_id: uuid::Uuid,
-	apply: bool,
-) -> Result<Value> {
+	dispatch: PatchDispatch,
+) -> Result<PatchOutcome> {
 	// Every path the patch names is checked here as well as by the Runner: a
 	// patch that names one outside the Scratch Space is refused whole.
 	let edits = aidash_domain::capabilities::patch::parse(&patch)?;
@@ -598,16 +692,87 @@ pub async fn patch(
 		delete_only,
 		scratch_space_id: context.scratch_space_id().to_owned(),
 		run_id: run_id.to_owned(),
-		claim_id,
-		apply,
+		claim_id: dispatch.claim,
+		apply: dispatch.held.is_none(),
+		claim_uid: dispatch.volume.claim_uid.clone(),
+		clears: dispatch.volume.clears,
 		patch,
 	};
-	let result = in_pod!(
-		outside,
-		context,
-		context.runtime.file_patch(outside, &request)
-	)?;
-	Ok(json!({"changed": result.changed}))
+	let sent_before = dispatch.sent_before;
+	let answered: Result<PatchOutcome> = async {
+		let (result, otherwise): (_, fn(ExecutionPodError) -> Error) =
+			match context.runtime.file_patch(outside, &request).await {
+				// Neither refusal ran anything, so the call is sent once more.
+				Err(error) if unavailable(&error) || stale(&error) => {
+					let resent = match ensure(outside, context).await {
+						Ok(()) => context.runtime.file_patch(outside, &request).await,
+						// The claim's volume is gone, as the send itself would have answered.
+						Err(
+							error @ ExecutionPodError::Remote {
+								code: ExecutionPodErrorCode::LayerGone,
+								..
+							},
+						) => Err(error),
+						Err(error) => return Err(retried_error(error)),
+					};
+					(resent, retried_error)
+				}
+				result => (result, tool_error),
+			};
+		match result {
+			Ok(result) => Ok(PatchOutcome::Applied(json!({"changed": result.changed}))),
+			Err(error) => patch_answer(&error, &dispatch).unwrap_or_else(|| Err(otherwise(error))),
+		}
+	}
+	.await;
+	match answered {
+		// An earlier dispatch may have applied the patch, so a refusal of this one does not
+		// say that nothing ran.
+		Err(error) if sent_before && error.reads_as_nothing_ran() => {
+			Ok(PatchOutcome::Unsettled(PodEnd::ResultWithheld {
+				words: error.words(),
+			}))
+		}
+		answered => answered,
+	}
+}
+
+/// The answer of a call that wrote its file whole, when `error` followed. A refusal says
+/// that nothing ran, so it leaves as an `uncertain` receipt instead.
+pub fn after_write(error: Error, key: &str) -> Result<Value> {
+	if !(error.is_refusal() || error.reads_as_nothing_ran()) {
+		return Err(error);
+	}
+	Ok(PodEnd::ResultWithheld {
+		words: error.words(),
+	}
+	.receipt(key))
+}
+
+/// What a chunked write came to.
+#[derive(Debug)]
+pub enum Written {
+	/// The file is whole under its final name, with this size.
+	Whole(u64),
+	/// The Runner stopped after it may have changed something.
+	Unfinished(PodEnd),
+}
+
+/// The Runner answers that leave a write partly done. [`tool_error`] would report
+/// them as errors, which say that nothing ran.
+fn write_end(error: &ExecutionPodError) -> Option<PodEnd> {
+	let ExecutionPodError::Remote { code, message, .. } = error else {
+		return None;
+	};
+	match code {
+		ExecutionPodErrorCode::FileHelperFailed => Some(PodEnd::WriteHelperFailed {
+			words: message.clone(),
+		}),
+		ExecutionPodErrorCode::ScratchDiskFull => Some(PodEnd::WriteDiskFull {
+			words: message.clone(),
+		}),
+		_ => None,
+	}
 }
 
 /// Write bytes to a Scratch Space path in bounded chunks. The file appears
@@ -619,7 +784,7 @@ pub async fn write(
 	path: &str,
 	bytes: &[u8],
 	mode: Option<u32>,
-) -> Result<u64> {
+) -> Result<Written> {
 	aidash_domain::registry::rules::validate_path(path)?;
 	let mut offset = 0;
 	loop {
@@ -633,15 +798,41 @@ pub async fn write(
 			final_chunk: end == bytes.len(),
 			mode,
 		};
-		let written = in_pod!(
-			outside,
-			context,
-			context.runtime.file_write(outside, &request)
-		)?;
+		let size = match send_chunk(outside, context, &request).await? {
+			Ok(size) => size,
+			Err(end) => return Ok(Written::Unfinished(end)),
+		};
 		if end == bytes.len() {
-			return Ok(written.size);
+			return Ok(Written::Whole(size));
 		}
 		offset = end;
+	}
+}
+
+/// Send one chunk of a write: the size the Runner now holds, or how the write stopped.
+async fn send_chunk(
+	outside: &mut crate::OutsideTx,
+	context: &PodContext,
+	request: &FileWriteRequest,
+) -> Result<std::result::Result<u64, PodEnd>> {
+	let (answered, otherwise): (_, fn(ExecutionPodError) -> Error) =
+		match context.runtime.file_write(outside, request).await {
+			// Neither refusal ran anything, so the chunk is sent once more.
+			Err(error) if unavailable(&error) || stale(&error) => {
+				ensure(outside, context).await.map_err(retried_error)?;
+				(
+					context.runtime.file_write(outside, request).await,
+					retried_error,
+				)
+			}
+			result => (result, tool_error),
+		};
+	match answered {
+		Ok(written) => Ok(Ok(written.size)),
+		Err(error) => match write_end(&error) {
+			Some(end) => Ok(Err(end)),
+			None => Err(otherwise(error)),
+		},
 	}
 }
 
@@ -656,7 +847,7 @@ pub async fn write_stream<R: tokio::io::AsyncRead + Unpin + Send>(
 	mut reader: R,
 	size: u64,
 	mode: Option<u32>,
-) -> Result<u64> {
+) -> Result<Written> {
 	use tokio::io::AsyncReadExt as _;
 	aidash_domain::registry::rules::validate_path(path)?;
 	let mut buffer = vec![0_u8; CHUNK_BYTES];
@@ -687,13 +878,12 @@ pub async fn write_stream<R: tokio::io::AsyncRead + Unpin + Send>(
 			final_chunk,
 			mode,
 		};
-		let written = in_pod!(
-			outside,
-			context,
-			context.runtime.file_write(outside, &request)
-		)?;
+		let written = match send_chunk(outside, context, &request).await? {
+			Ok(written) => written,
+			Err(end) => return Ok(Written::Unfinished(end)),
+		};
 		if final_chunk {
-			return Ok(written.size);
+			return Ok(Written::Whole(written));
 		}
 		offset = end;
 	}

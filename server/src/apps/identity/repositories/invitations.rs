@@ -264,12 +264,18 @@ pub(crate) async fn usable(
 	Ok(rows.into_iter().next())
 }
 
-/// Spends `invitation` on a new Registration Request addressed to its Tenant,
-/// for the identity signed in to `session`. An identity already mapped into
-/// the Tenant, or already waiting for it, leaves the link unspent.
+/// One answer for every unusable link, so it reveals nothing about why.
+pub(crate) fn invalid_link() -> Error {
+	Error::NotFound("invalid link".into())
+}
+
+/// Spends the link `secret` of `tenant` on a new Registration Request addressed
+/// to that Tenant, for the identity signed in to `session`. An identity already
+/// mapped into the Tenant, or already waiting for it, leaves the link unspent.
 pub(crate) async fn redeem(
 	tx: &mut AtomicTransaction,
-	mut invitation: TenantInvitation,
+	tenant: &str,
+	secret: &str,
 	session: &HttpSession,
 	registration_id: Uuid,
 ) -> Result<DashboardRegistrationRequest> {
@@ -277,27 +283,18 @@ pub(crate) async fn redeem(
 	// An approval maps the identity under this row lock, so taking it before
 	// the membership check means one committing meanwhile is seen here and
 	// the link stays unspent. `open_addressed` takes the same lock again.
-	{
-		use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
-		use reinhardt::query::{Alias, Expr, ExprTrait, Query};
-		lock_order::query_optional(
-			tx,
-			LockResource::DashboardIdentities,
-			vec![LockKey::Uuid(identity)],
-			LockMode::Update,
-			None,
-			Query::select()
-				.column(Alias::new("id"))
-				.from(Alias::new(DashboardIdentity::table_name()))
-				.and_where(Expr::col("id").eq(Expr::value(identity)))
-				.to_owned(),
-			None,
-		)
-		.await?;
-	}
+	DashboardIdentity::lock_each(
+		tx,
+		[(identity, crate::database::lock_order::LockMode::Update)],
+	)
+	.await?;
 	// The session, after the identity as at the write boundary: a logout
 	// committing meanwhile waits, or is seen here and spends nothing.
 	session.current(tx, true).await?;
+	// The link ranks after both (ADR 0256).
+	let mut invitation = usable(tx, tenant, secret, true)
+		.await?
+		.ok_or_else(invalid_link)?;
 	if DashboardMapping::objects()
 		.filter(DashboardMapping::field_identity_id().eq(identity))
 		.filter(DashboardMapping::field_tenant().eq(invitation.tenant.clone()))
