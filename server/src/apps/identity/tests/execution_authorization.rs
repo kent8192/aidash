@@ -9820,25 +9820,8 @@ async fn a_call_after_the_end_is_refused(fixture: common::ApplicationFixture, ca
 			.all(|query| query.contains("subnodes") && query.contains("FOR SHARE")),
 		"the call must wait at the Subnode check: {waiting:?}"
 	);
-	{
-		use reinhardt::query::{Alias, Expr, ExprTrait as _};
-		aidash_server::database::lock_order::execute_update_for_mode(
-			ending.as_mut(),
-			aidash_server::database::lock_order::LockResource::TaskExecutions,
-			vec![aidash_server::database::lock_order::LockKey::Uuid(
-				files.late.member.id,
-			)],
-			aidash_server::database::lock_order::LockMode::Update,
-			true,
-			|update| {
-				update
-					.value(Alias::new("control"), "CANCELLED")
-					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(files.late.member.id)));
-			},
-		)
-		.await
-		.unwrap();
-	}
+	// A Run ranks before its Subnode, which `ending` holds (ADR 0256).
+	rig.set_run_control(files.late.member.id, "CANCELLED").await;
 	ending.commit().await.unwrap();
 	worker.await.unwrap();
 	assert!(

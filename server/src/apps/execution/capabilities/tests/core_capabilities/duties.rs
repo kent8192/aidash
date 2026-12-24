@@ -2015,6 +2015,20 @@ async fn a_router_drops_starts_or_delivers_each_event(#[future] capability_fixtu
 			.unwrap();
 	aidash_server::database::lock_order::execute_update_for_mode(
 		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(router)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update.value("status", "FAILED").and_where(
+				reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(router)),
+			);
+		},
+	)
+	.await
+	.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
 		aidash_server::database::lock_order::LockResource::TaskExecutions,
 		vec![aidash_server::database::lock_order::LockKey::All],
 		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
@@ -2032,20 +2046,6 @@ async fn a_router_drops_starts_or_delivers_each_event(#[future] capability_fixtu
 					reinhardt::query::Expr::col("task_id")
 						.eq(reinhardt::query::Expr::value(router)),
 				);
-		},
-	)
-	.await
-	.unwrap();
-	aidash_server::database::lock_order::execute_update_for_mode(
-		&mut *tx,
-		aidash_server::database::lock_order::LockResource::Tasks,
-		vec![aidash_server::database::lock_order::LockKey::Uuid(router)],
-		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
-		true,
-		|update| {
-			update.value("status", "FAILED").and_where(
-				reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(router)),
-			);
 		},
 	)
 	.await
