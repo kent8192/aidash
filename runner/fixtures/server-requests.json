@@ -901,6 +901,7 @@
       "job": {
         "harness": "codex",
         "request": {
+          "model": null,
           "operation": "prompt",
           "text": "Read README"
         },

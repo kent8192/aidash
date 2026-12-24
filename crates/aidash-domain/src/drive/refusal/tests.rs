@@ -315,6 +315,9 @@ fn only_the_codes_of_publication_job_refusals_name_a_job() {
 	let detail = String::new;
 	let mut refusals = vec![
 		DriveRefusal::Access,
+		DriveRefusal::Forbidden {
+			reason: crate::ForbiddenReason::NotGranted,
+		},
 		DriveRefusal::NotFound,
 		DriveRefusal::ScratchAccess,
 		DriveRefusal::PatternInvalid { detail: detail() },
@@ -326,6 +329,7 @@ fn only_the_codes_of_publication_job_refusals_name_a_job() {
 		DriveRefusal::Invalid { detail: detail() },
 		DriveRefusal::Conflict { detail: detail() },
 		DriveRefusal::CopyWouldDisclose,
+		DriveRefusal::CopyWithheld,
 		DriveRefusal::CopyUndone {
 			path: detail(),
 			emptied: false,
@@ -352,6 +356,7 @@ fn only_the_codes_of_publication_job_refusals_name_a_job() {
 			| DriveRefusal::PublicationFailed { .. }
 			| DriveRefusal::PublicationConflict { .. } => true,
 			DriveRefusal::Access
+			| DriveRefusal::Forbidden { .. }
 			| DriveRefusal::NotFound
 			| DriveRefusal::ScratchAccess
 			| DriveRefusal::PatternInvalid { .. }
@@ -361,6 +366,7 @@ fn only_the_codes_of_publication_job_refusals_name_a_job() {
 			| DriveRefusal::Invalid { .. }
 			| DriveRefusal::Conflict { .. }
 			| DriveRefusal::CopyWouldDisclose
+			| DriveRefusal::CopyWithheld
 			| DriveRefusal::CopyUndone { .. } => false,
 		};
 		let code = refusal.explain().code();

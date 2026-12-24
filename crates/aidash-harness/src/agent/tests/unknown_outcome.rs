@@ -108,11 +108,11 @@ async fn aidash_s_record_is_read_first(
 	// `goal_propose` is the Conductor's alone, and its contract asks for approval.
 	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
 	let tool = scripted(&mut fixture, "goal_propose");
-	// Only an authority can answer for the approval.
+	// Only a scoped Run has an authority to ask for that approval.
 	let backend = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	backend.scoped = true;
 	backend.permit_tools = true;
-	*fixture.backend.0.tool_call_approvals.lock().unwrap() =
+	*backend.tool_call_approvals.get_mut().unwrap() =
 		[ToolCallApproval::Approved { approval_id: None }].into();
 	*tool.record.lock().unwrap() = record;
 	*tool.outputs.lock().unwrap() = [json!({"goal":"Ship"})].into();
