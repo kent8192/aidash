@@ -1247,15 +1247,10 @@ impl Access {
 		) -> Result<(Self, Option<crate::database::native::Transaction>)>,
 		work: impl for<'a> AsyncFnOnce(&'a mut Self, bool) -> Result<T>,
 	) -> Result<T> {
-		let (value, starts) =
-			crate::database::native::with_disposal_fence(outside, "Access::scoped", async || {
-				let tx = match pool.begin(scope).await {
-					Ok(tx) => tx,
-					Err(error) => {
-						let disposed = !crate::database::native::is_unconfirmed_disposal(&error);
-						return (Err(error), disposed);
-					}
-				};
+		let (settled, outside) = pool
+			.begin_with(outside, scope)
+			.await?
+			.end(async |tx| {
 				let (mut access, held) = match prepare(tx).await {
 					Ok(pair) => pair,
 					Err(error) => {
@@ -1273,7 +1268,8 @@ impl Access {
 				}
 				(settled, disposed)
 			})
-			.await?;
+			.await;
+		let (value, starts) = settled?;
 		if let Some(starts) = starts {
 			starts.after_commit(outside).await;
 		}

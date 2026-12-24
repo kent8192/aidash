@@ -18,11 +18,6 @@ pub struct WriteContext<'a> {
 	pub admission: Uuid,
 }
 pub enum Effect<'a> {
-	Connection {
-		owner: &'a crate::oauth_connections::Owner,
-		call: &'a aidash_domain::identity::commands::connections::ConnectionCall,
-		list: bool,
-	},
 	HumanRequest {
 		kind: &'a str,
 		prompt: &'a str,
@@ -153,12 +148,7 @@ pub trait RemoteCommandEffects: RemoteCommandScope {
 		search: &aidash_domain::registry::Search,
 	) -> Result<aidash_domain::federation::DiscoveryCards>;
 	async fn created_by_grant(&mut self, grant: Uuid, child: Uuid) -> Result<bool>;
-	async fn apply(
-		&mut self,
-		outside: &mut crate::OutsideTx,
-		context: WriteContext<'_>,
-		effect: Effect<'_>,
-	) -> Result<Applied>;
+	async fn apply(&mut self, context: WriteContext<'_>, effect: Effect<'_>) -> Result<Applied>;
 	async fn record_output(
 		&mut self,
 		grant: Uuid,

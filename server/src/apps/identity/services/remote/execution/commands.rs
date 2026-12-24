@@ -1,6 +1,9 @@
 //! HTTP commands adapt the shared application use case and commit its source authority lease.
 use super::*;
-use crate::apps::workspaces::repositories::attachment_bytes::AttachmentBytes;
+use crate::apps::{
+	identity::repositories::remote_commands::connections,
+	workspaces::repositories::attachment_bytes::AttachmentBytes,
+};
 use aidash_application::authorization::commands::effects;
 use aidash_application::federation::inbound::Admitted;
 use aidash_application::ports::authorization::commands::effects::RemoteCommandEffects as _;
@@ -223,6 +226,45 @@ async fn handle_once(
 			}
 			.await;
 		}
+		if effects::is_connection(&input.operation) {
+			let step = effects::connection(&mut command_scope, command)
+				.await
+				.map_err(crate::Error::from);
+			let work = match step {
+				Ok(effects::ConnectionStep::Call(work)) => work,
+				Ok(effects::ConnectionStep::Answer(result)) => {
+					return access.finish(Ok(result)).await;
+				}
+				Err(error) => {
+					tracing::warn!(operation=%input.operation,error=%error,"scoped home command rejected");
+					return access.finish(Err(error)).await;
+				}
+			};
+			// The call leaves this process, so it holds no lease (ADR 0234).
+			let saved = crate::semantic::native_memory::SavedLease::from_access(access).await?;
+			let bindings = &description.inspection.binding_snapshot;
+			let result = connections::execute(
+				outside,
+				&f.store,
+				bindings,
+				input.grant_id,
+				input.admission_id,
+				&work,
+			)
+			.await?;
+			return saved
+				.scoped_boxed(outside, &f.store, Uuid::nil(), move |lease, _| {
+					Box::pin(async move {
+						let access = lease.access().ok_or(crate::Error::Forbidden)?;
+						let mut scope = crate::bootstrap::remote_command_scope(f, access);
+						scope.bindings = Some(bindings);
+						effects::settle_connection(&mut scope, command, result)
+							.await
+							.map_err(Into::into)
+					})
+				})
+				.await;
+		}
 		if effects::is_onward(command_scope.local_node(), &input.operation, &input.data) {
 			// Multi-hop delegation (#654): check the child under this lease, release
 			// it, and only then prepare and activate this Home's own grant, which
@@ -271,7 +313,7 @@ async fn handle_once(
 				}
 			};
 		}
-		let result = effects::execute(outside, &mut command_scope, command, agent)
+		let result = effects::execute(&mut command_scope, command, agent)
 			.await
 			.map_err(Into::into);
 		if let Err(error) = &result {

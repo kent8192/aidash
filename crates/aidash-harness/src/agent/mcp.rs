@@ -742,12 +742,14 @@ impl Executor<'_> {
 					Some(answer)
 				} else if deadline <= now {
 					match home
-						.close_human_request(question.id, json!({"action":"decline"}))
+						.close_human_request(outside, question.id, json!({"action":"decline"}))
 						.await
 					{
 						Ok(question) => question.response,
 						Err(Error::Conflict(_)) => {
-							home.human_request_by_id(question.id).await?.response
+							home.human_request_by_id(outside, question.id)
+								.await?
+								.response
 						}
 						Err(error) => return Err(error),
 					}

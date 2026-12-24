@@ -76,7 +76,7 @@ async fn retry_publication<T, F>(attempt: impl Fn() -> F + Send) -> Result<T>
 where
 	F: Future<Output = Result<T>> + Send,
 {
-	let mut publication = Publication::default();
+	let mut publication = PublicationRetry::default();
 	loop {
 		if let ControlFlow::Break(result) = publication.settle(attempt().await).await {
 			return result;
@@ -87,11 +87,11 @@ where
 /// The attempts of [`retry_publication`], for a caller whose attempt borrows the
 /// root of its task: only one of them may hold it at a time.
 #[derive(Default)]
-struct Publication {
+struct PublicationRetry {
 	yielded: usize,
 }
 
-impl Publication {
+impl PublicationRetry {
 	/// The outcome of an attempt, or a pause before the next one when it gave way
 	/// to another publication.
 	async fn settle<T>(&mut self, result: Result<T>) -> ControlFlow<Result<T>> {
@@ -1201,7 +1201,7 @@ impl Store {
 			DatabaseError, DatabaseErrorKind, Error as FrameworkError,
 		};
 		let id = Uuid::new_v4();
-		let mut publication = Publication::default();
+		let mut publication = PublicationRetry::default();
 		let result = loop {
 			let attempt = self
 				.pool
@@ -4095,7 +4095,7 @@ impl Store {
 		key: &str,
 		max_input_tokens: usize,
 	) -> Result<()> {
-		let mut publication = Publication::default();
+		let mut publication = PublicationRetry::default();
 		loop {
 			let attempt = self
 				.pool

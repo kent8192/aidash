@@ -532,13 +532,10 @@ impl RuntimeTasks {
 				aidash_application::Error::Unavailable("transaction coordinator draining".into())
 			})?
 		});
+		let participant = transaction_participant(&recovery_runtime);
 		tasks.spawn_service("transaction participant", async move {
-			crate::database::run_owner(crate::database::run_root(async |outside| {
-				aidash_runtime::transactions::run_participant(
-					outside,
-					transaction_participant(&recovery_runtime),
-				)
-				.await
+			crate::database::run_owner(crate::database::run_root(async move |outside| {
+				aidash_runtime::transactions::run_participant(outside, participant).await
 			}))
 			.await
 		});
@@ -574,16 +571,12 @@ impl RuntimeTasks {
 				);
 			}
 			tasks.spawn_service("event bus", runtime_task(EventBus::run(federation.clone())));
+			let (store, stopping) = (federation.store.clone(), receiver.clone());
 			tasks.spawn_service(
 				"marketplace audience delivery",
 				runtime_task(crate::database::run_owner(crate::database::run_root(
 					async move |outside| {
-						crate::marketplace::resume_deliveries(
-							outside,
-							federation.store.clone(),
-							receiver.clone(),
-						)
-						.await
+						crate::marketplace::resume_deliveries(outside, store, stopping).await
 					},
 				))),
 			);
@@ -694,14 +687,13 @@ impl RuntimeTasks {
 			);
 		}
 		if !federation.config.marketplace.connections.is_empty() {
+			let (runtime, stopping) = (federation.clone(), receiver.clone());
 			tasks.spawn_service(
 				"marketplace recalls",
 				runtime_task(crate::database::run_owner(crate::database::run_root(
 					async move |outside| {
 						crate::apps::registry::services::marketplace_recalls::run(
-							outside,
-							federation.clone(),
-							receiver.clone(),
+							outside, runtime, stopping,
 						)
 						.await
 					},
@@ -816,16 +808,13 @@ impl RuntimeTasks {
 				)),
 			);
 		} else {
+			let (runtime, stopping) = (recovery_runtime.clone(), receiver.clone());
 			tasks.spawn_service(
 				"dashboard display retention",
 				runtime_task(crate::database::run_owner(crate::database::run_root(
 					async move |outside| {
-						crate::dashboard_auth::enforce_display_retention(
-							outside,
-							recovery_runtime.clone(),
-							receiver.clone(),
-						)
-						.await
+						crate::dashboard_auth::enforce_display_retention(outside, runtime, stopping)
+							.await
 					},
 				))),
 			);

@@ -348,7 +348,8 @@ pub(crate) async fn wipe_thread(
 			receipts.push(target);
 		}
 		Ok::<(Vec<WipeCandidate>, Option<Error>), Error>((receipts, blocked))
-	}?;
+	}
+	.await?;
 	if let Some(error) = blocked {
 		return Err(error);
 	}

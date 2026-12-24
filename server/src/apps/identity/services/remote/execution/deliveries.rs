@@ -52,7 +52,6 @@ async fn admit(
 	if !matches!(tool, "thread_message" | "completion_attachments") {
 		return Err(crate::Error::Forbidden);
 	}
-	use aidash_application::ports::authorization::source::grants::GrantRepository as _;
 	let node = admitted.sender.to_string();
 	let (mut access, description) =
 		crate::database::native::Open::lending(outside, async |outside| {
@@ -87,10 +86,13 @@ async fn admit(
 			let thread = access.thread(task.thread_id).await?;
 			access.require(&thread, "message.create").await?;
 		}
-		let row = crate::bootstrap::peer_home_execution_repository(f)
-			.source_grant(outside, grant, &node)
-			.await?
-			.ok_or(crate::Error::Forbidden)?;
+		let row = crate::apps::identity::repositories::remote_grants::persistence::source_grant_in(
+			&mut **access.tx,
+			grant,
+			&node,
+		)
+		.await?
+		.ok_or(crate::Error::Forbidden)?;
 		let node_id = f
 			.config
 			.deployment

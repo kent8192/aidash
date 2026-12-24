@@ -2748,10 +2748,13 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 			})
 			.await
 			.unwrap();
-			let delivered = aidash_server::federation::Home::new(b.clone(), run)
-				.human_request_by_id(request)
-				.await
-				.unwrap();
+			let delivered = aidash_server::database::test_root(async |outside| {
+				aidash_server::federation::Home::new(b.clone(), run)
+					.human_request_by_id(outside, request)
+					.await
+			})
+			.await
+			.unwrap();
 			assert_eq!(delivered.id, request);
 			assert_eq!(delivered.response.as_ref(), Some(&expected));
 		}

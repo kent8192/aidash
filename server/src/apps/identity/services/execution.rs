@@ -3183,7 +3183,7 @@ impl WorkerAuthority {
 					if fresh.identity.subject != identity.subject
 						|| fresh.identity.tenant != identity.tenant
 					{
-						return Err(fresh.abandon(Error::Forbidden).await);
+						return fresh.finish(Err(Error::Forbidden)).await;
 					}
 					crate::apps::drives::tools::publish(store, fresh, run, input, key).await
 				}

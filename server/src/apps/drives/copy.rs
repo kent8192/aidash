@@ -8,7 +8,7 @@
 //! held, and a second short transaction checks the Run and the disclosure
 //! again and records the result under the call's idempotency key.
 use super::{repository as db, transfer};
-use crate::apps::execution::repositories::operations::pods::OutsideDone;
+use crate::apps::execution::repositories::operations::pods::{self, OutsideDone};
 use crate::{Error, Result, authorization::access::Access, store::Store};
 use aidash_application::{
 	capabilities::pod::files, ports::capabilities::pod_operations::PodContext,
@@ -179,13 +179,11 @@ impl CopyPhases for Phases<'_> {
 	) -> Result<std::result::Result<Box<Admitted>, Value>> {
 		let mut access = self.access.take().ok_or(Error::Forbidden)?;
 		let admitted = match admit(
-			outside,
 			self.store,
 			&mut access,
 			self.run,
 			&self.input,
 			self.placed.as_ref(),
-			true,
 		)
 		.await
 		{
@@ -194,6 +192,22 @@ impl CopyPhases for Phases<'_> {
 			Err(error) => return access.finish(Err(error)).await,
 		};
 		self.tenant = access.identity.tenant.clone();
+		let held =
+			pods::run_storage_write_hold(self.store, &self.tenant, &self.run.metadata()).await;
+		match held {
+			Ok(None) => {}
+			Ok(Some(pending)) => {
+				// The wait is reported in transactions of its own, so the admission
+				// ends first. A hold lifted meanwhile still defers this call.
+				let deferred = access
+					.finish(Err(Error::TaskPodCapacityPending(pending)))
+					.await;
+				pods::require_writable_storage(outside, self.store, &self.tenant, self.run.task_id)
+					.await?;
+				return deferred;
+			}
+			Err(error) => return access.finish(Err(error.into())).await,
+		}
 		// A copy is a read of the Drive file; the read is recorded before a
 		// byte moves.
 		let recorded = db::record_reads(&mut access, self.run, [admitted.entry.id]).await;
@@ -283,17 +297,7 @@ async fn finish(
 		false,
 	)
 	.await?;
-	let result = complete(
-		outside,
-		store,
-		&mut access,
-		&current,
-		input,
-		placed,
-		copied,
-		written,
-	)
-	.await;
+	let result = complete(store, &mut access, &current, input, placed, copied, written).await;
 	access.finish(result).await
 }
 
@@ -320,19 +324,14 @@ async fn empty(
 /// Check the Run, the Drive read authority and the disclosure, and find an
 /// earlier result of the same call.
 async fn admit(
-	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	access: &mut Access,
 	run: &Run,
 	input: &Copy,
 	placed: Option<&OutsideDone>,
-	check_storage_hold: bool,
 ) -> Result<Admission> {
 	use crate::apps::{
-		execution::{
-			capabilities::sessions,
-			repositories::{operations::pods, subnodes},
-		},
+		execution::{capabilities::sessions, repositories::subnodes},
 		workspaces::repositories::scratch,
 	};
 
@@ -426,9 +425,6 @@ async fn admit(
 	if let Some(cached) = sessions::cached(access, input.idempotency_key, &digest).await? {
 		return Ok(Admission::Answer(cached));
 	}
-	if check_storage_hold {
-		pods::require_writable_storage(outside, store, &tenant, run.task_id).await?;
-	}
 	Ok(Admission::Copy(Box::new(Admitted {
 		node: drive.node.to_string(),
 		grant,
@@ -443,7 +439,6 @@ async fn admit(
 /// A copy that would now disclose the file is refused; a Drive file that
 /// changed meanwhile is reported, since the copy holds the old bytes.
 async fn complete(
-	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	access: &mut Access,
 	run: &Run,
@@ -453,7 +448,7 @@ async fn complete(
 	written: u64,
 ) -> Result<Value> {
 	use crate::apps::execution::capabilities::sessions;
-	let now = match admit(outside, store, access, run, input, placed, false).await? {
+	let now = match admit(store, access, run, input, placed).await? {
 		Admission::Copy(now) => now,
 		// Another call with the same key finished first, or the copy would now
 		// disclose the file; the caller empties a refused copy.

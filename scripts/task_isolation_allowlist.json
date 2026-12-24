@@ -459,14 +459,6 @@
       "reason": "Pure timer/wakeup wait between Task Pod observation passes; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
-      "path": "server/src/apps/execution/models/subnode_journal/batch.rs",
-      "site": "<module>",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8",
-      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
       "path": "server/src/apps/execution/repositories.rs",
       "site": "impl ExecutionRecoveryStore for RecoveryRepository::connection_wait_policy",
       "kind": "tx-owner",
@@ -888,7 +880,15 @@
       "kind": "tx-owner",
       "count": 1,
       "stage": "PR 8",
-      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+      "reason": "Reads the home Cell inside `in_other_cell` while the refresh holds the local Cell (ADR 0234)."
+    },
+    {
+      "path": "server/src/apps/identity/services/node_purge/copy/shared.rs",
+      "site": "subscribe",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Commits in the home Cell while the copy holds transactions in the other Cells (ADR 0234)."
     },
     {
       "path": "server/src/apps/identity/services/peer.rs",
@@ -909,14 +909,6 @@
     {
       "path": "server/src/apps/identity/services/reports.rs",
       "site": "impl ReportProjectionReader for ScopedReportReader::node_report",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8",
-      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
-      "path": "server/src/apps/identity/services/tenant_deletions.rs",
-      "site": "impl TenantDeletions::restore",
       "kind": "tx-owner",
       "count": 1,
       "stage": "PR 8",

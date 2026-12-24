@@ -583,7 +583,12 @@ impl Executor<'_> {
 		if let Some(guard) = step.guard {
 			guard.human_read(outside, request_id).await?;
 		}
-		let Some(answer) = step.home.human_request_by_id(request_id).await?.response else {
+		let Some(answer) = step
+			.home
+			.human_request_by_id(outside, request_id)
+			.await?
+			.response
+		else {
 			return store
 				.save_run(run, step.token, RunEventKind::WaitingForReconciliation)
 				.await;

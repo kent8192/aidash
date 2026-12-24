@@ -2577,7 +2577,7 @@ impl<'a> Executor<'a> {
 				let foreign_goal = if isolated {
 					None
 				} else {
-					match home.node_handoff_origin().await? {
+					match home.node_handoff_origin(outside).await? {
 						Some(NodeHandoffOrigin::OtherTenant { goal }) => Some(goal),
 						_ => None,
 					}
@@ -5664,7 +5664,7 @@ connection: None,
 					if let Some(guard) = guard {
 						guard.human_read(outside, id).await?;
 					}
-                    let mut h = home.human_request_by_id(id).await?;
+                    let mut h = home.human_request_by_id(outside, id).await?;
 					if !home.local() && h.response.is_none() {
 						// A remote scheduler polls Home; an unanswered continuation
 						// remains waiting and advances the next polling deadline.
@@ -5682,13 +5682,13 @@ connection: None,
 							return Ok(());
 						}
 						h = if h.kind == aidash_domain::oauth_connections::CONNECTION_REQUEST_KIND {
-                            match home.close_human_request(id, json!({"connected":false})).await {
-                                Err(Error::Conflict(_)) => home.human_request_by_id(id).await?,
+                            match home.close_human_request(outside, id, json!({"connected":false})).await {
+                                Err(Error::Conflict(_)) => home.human_request_by_id(outside, id).await?,
                                 result => result?,
                             }
                         } else if handover::is_handover(&h.kind) {
-                            handover::close_at_deadline(home.as_ref(), id).await?
-                        } else { answer_at_deadline(home.as_ref(), id).await? };
+                            handover::close_at_deadline(outside, home.as_ref(), id).await?
+                        } else { answer_at_deadline(outside, home.as_ref(), id).await? };
 					}
 					let response = h.response.ok_or_else(||Error::Conflict("human request has not been answered".into()))?;
 					match &mut waiting {
@@ -5753,7 +5753,7 @@ connection: None,
 								} else { answer_for_model(response) },
 							)
 						};
-						let reply_is_data = match home.node_handoff_origin().await? {
+						let reply_is_data = match home.node_handoff_origin(outside).await? {
 							Some(NodeHandoffOrigin::OtherTenant { .. }) => true,
 							Some(NodeHandoffOrigin::SameTenant) => false,
 							// An unknown origin cannot turn a remote Conductor's
@@ -6194,12 +6194,16 @@ fn enter_task_wait(run: &mut Run, entry: TaskWaitEntry) -> Result<RunEventKind> 
 /// Answer a model's question on the system's behalf because its person's
 /// Answer Deadline passed. A person who answered first wins, and so does a
 /// system answer given before a crash.
-async fn answer_at_deadline(home: &dyn ExecutionHome, request: Uuid) -> Result<HumanRequest> {
+async fn answer_at_deadline(
+	outside: &mut aidash_application::OutsideTx,
+	home: &dyn ExecutionHome,
+	request: Uuid,
+) -> Result<HumanRequest> {
 	match home
-		.close_human_request(request, answer_deadline_response())
+		.close_human_request(outside, request, answer_deadline_response())
 		.await
 	{
-		Err(Error::Conflict(_)) => home.human_request_by_id(request).await,
+		Err(Error::Conflict(_)) => home.human_request_by_id(outside, request).await,
 		closed => closed,
 	}
 }

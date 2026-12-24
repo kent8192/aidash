@@ -36,6 +36,23 @@ use reinhardt::query::{
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use uuid::Uuid;
+/// The grant `id` that this Deployment gave to `node`.
+pub(crate) async fn source_grant_in(
+	db: impl crate::database::native::Executor,
+	id: Uuid,
+	node: &str,
+) -> NativeResult<Option<Grant>> {
+	let query = Query::select()
+		.expr(SimpleExpr::from(Expr::col(ColumnRef::Asterisk)))
+		.from(Alias::new("authorization_remote_grants"))
+		.and_where(Expr::col("id").eq(Expr::value(id)))
+		.and_where(Expr::col("node_id").eq(Expr::value(node)))
+		.to_string(PostgresQueryBuilder);
+	let row: Option<GrantRow> = crate::database::native::query_as(&query)
+		.fetch_optional(db)
+		.await?;
+	Ok(row.map(Into::into))
+}
 pub(crate) async fn live(access: &mut Access, id: Uuid) -> NativeResult<bool> {
 	Ok({
 		let query_bind_1 = id;
@@ -720,35 +737,15 @@ impl GrantRepository for Repository {
 		id: Uuid,
 		node: &str,
 	) -> Result<Option<Grant>> {
-		let result: NativeResult<Option<GrantRow>> = async {
-			let f = &self.runtime;
-			Ok({
-				let query_bind_1 = id;
-				let query_bind_2 = node;
-				crate::database::native::query_as(
-					&reinhardt::query::Query::select()
-						.expr(reinhardt::query::SimpleExpr::from(
-							reinhardt::query::Expr::col(reinhardt::query::ColumnRef::Asterisk),
-						))
-						.from(reinhardt::query::Alias::new("authorization_remote_grants"))
-						.and_where(SimpleExpr::CustomWithExpr(
-							"(id = ? AND node_id = ?)".to_owned(),
-							vec![
-								Expr::value(query_bind_1.to_owned()).into(),
-								Expr::value(query_bind_2.to_owned()).into(),
-							],
-						))
-						.to_string(reinhardt::query::PostgresQueryBuilder),
-				)
-				// A remote worker names the grant, not its Tenant (#241).
-				.fetch_optional(f.store.pool.in_scope_with(outside, &TenancyScope::Deployment(
-					DeploymentScopeReason::FederationInbound,
-				)))
-				.await?
-			})
-		}
-		.await;
-		result.map(|r| r.map(Into::into)).map_err(Into::into)
+		// A remote worker names the grant, not its Tenant (#241).
+		let scope = TenancyScope::Deployment(DeploymentScopeReason::FederationInbound);
+		source_grant_in(
+			self.runtime.store.pool.in_scope_with(outside, &scope),
+			id,
+			node,
+		)
+		.await
+		.map_err(Into::into)
 	}
 	async fn source_request<T: DeserializeOwned + Send>(
 		&self,

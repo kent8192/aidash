@@ -1090,13 +1090,22 @@ impl ExecutionHome for Backend {
 		*self.0.human_key.lock().unwrap() = Some(key.into());
 		Ok(request)
 	}
-	async fn human_request_by_id(&self, id: Uuid) -> Result<HumanRequest> {
+	async fn human_request_by_id(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		id: Uuid,
+	) -> Result<HumanRequest> {
 		self.record("home.human_read");
 		let request = self.0.human.lock().unwrap().clone().expect("Home request");
 		assert_eq!(request.id, id);
 		Ok(request)
 	}
-	async fn close_human_request(&self, id: Uuid, response: Value) -> Result<HumanRequest> {
+	async fn close_human_request(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		id: Uuid,
+		response: Value,
+	) -> Result<HumanRequest> {
 		self.record("home.human_close");
 		let mut human = self.0.human.lock().unwrap();
 		let request = human.as_mut().expect("Home request");
@@ -1112,7 +1121,10 @@ impl ExecutionHome for Backend {
 		request.answered_by = Some("system".into());
 		Ok(request.clone())
 	}
-	async fn node_handoff_origin(&self) -> Result<Option<NodeHandoffOrigin>> {
+	async fn node_handoff_origin(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+	) -> Result<Option<NodeHandoffOrigin>> {
 		Ok(self.0.node_handoff_origin.clone())
 	}
 	async fn plan_wake(

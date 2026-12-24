@@ -186,7 +186,7 @@ impl Executor<'_> {
 		guard: Option<&dyn ExecutionAuthority>,
 	) -> Result<()> {
 		let home = self.environment.home(run);
-		let request = home.human_request_by_id(request_id).await?;
+		let request = home.human_request_by_id(outside, request_id).await?;
 		if request.kind != aidash_domain::oauth_connections::CONNECTION_REQUEST_KIND {
 			return Err(Error::Invalid("connection request has another kind".into()));
 		}

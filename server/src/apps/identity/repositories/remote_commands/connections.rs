@@ -1,6 +1,7 @@
 //! Home-owned personal calls resolve only destinations pinned by the verified remote grant.
 use aidash_application::{
 	Error, Result,
+	authorization::commands::effects::ConnectionWork,
 	oauth_connections::Owner,
 	ports::tools::{ListFailure, PluginServer, PluginSessions, ToolTransport},
 	tenant_secrets::{CallSecret, SecretCall, endpoint_destination},
@@ -352,16 +353,16 @@ fn error_value(error: &Error, resource: &str) -> Value {
 	json!({"error":"mcp_connection_call_failed"})
 }
 
-pub(super) async fn execute(
+pub(crate) async fn execute(
 	outside: &mut aidash_application::OutsideTx,
 	store: &crate::store::Store,
 	snapshot: &BindingSnapshot,
 	grant: Uuid,
 	admission: Uuid,
-	owner: &Owner,
-	call: &ConnectionCall,
-	list: bool,
+	work: &ConnectionWork,
 ) -> Result<Value> {
+	let ConnectionWork { owner, call, list } = work;
+	let list = *list;
 	let target = target(snapshot, call, list)?;
 	let journal = if list {
 		None

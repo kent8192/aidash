@@ -63,7 +63,7 @@ pub async fn drive_content(
 			let policy_revision = access.snapshot.revision;
 
 			if scope.require_aidash(AidashDataKind::Drive).is_err() {
-				let _ = access.finish::<()>(outside, Err(Error::Forbidden)).await;
+				let _ = access.finish::<()>(Err(Error::Forbidden)).await;
 				audit_denial(
 					outside,
 					&f.store,
@@ -79,7 +79,7 @@ pub async fn drive_content(
 				return Err(Error::Forbidden);
 			}
 			if scope.require_node(&node_name).is_err() {
-				let _ = access.finish::<()>(outside, Err(Error::Forbidden)).await;
+				let _ = access.finish::<()>(Err(Error::Forbidden)).await;
 				audit_denial(
 					outside,
 					&f.store,
@@ -163,7 +163,7 @@ pub async fn drive_content(
 			let outcome = match inner {
 				Ok(Ok(value)) => access.finish(Ok(value)).await?,
 				Ok(Err(reason)) => {
-					let _ = access.finish::<()>(outside, Err(Error::Forbidden)).await;
+					let _ = access.finish::<()>(Err(Error::Forbidden)).await;
 					audit_denial(
 						outside,
 						&f.store,
@@ -180,7 +180,7 @@ pub async fn drive_content(
 				}
 				Err(err) => {
 					let _ = access
-						.finish::<()>(outside, Err(Error::Invalid("aborted".into())))
+						.finish::<()>(Err(Error::Invalid("aborted".into())))
 						.await;
 					return Err(err);
 				}

@@ -128,4 +128,4 @@ pub(crate) mod search;
 
 pub(crate) mod humans;
 
-mod connections;
+pub(crate) mod connections;

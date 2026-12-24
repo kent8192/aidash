@@ -857,7 +857,11 @@ pub trait ExecutionHome: Send + Sync {
 			"Home human-request route is unavailable".into(),
 		))
 	}
-	async fn human_request_by_id(&self, id: Uuid) -> Result<HumanRequest> {
+	async fn human_request_by_id(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		id: Uuid,
+	) -> Result<HumanRequest> {
 		let _ = id;
 		Err(crate::Error::Invalid(
 			"Home human-request route is unavailable".into(),
@@ -865,7 +869,12 @@ pub trait ExecutionHome: Send + Sync {
 	}
 	/// Answer a request on the Run's own behalf, such as one a newer input
 	/// superseded. A request a person already answered is a conflict.
-	async fn close_human_request(&self, id: Uuid, response: Value) -> Result<HumanRequest> {
+	async fn close_human_request(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		id: Uuid,
+		response: Value,
+	) -> Result<HumanRequest> {
 		let _ = (id, response);
 		Err(crate::Error::Invalid(
 			"Home human-request route is unavailable".into(),
@@ -875,7 +884,10 @@ pub trait ExecutionHome: Send + Sync {
 	fn local(&self) -> bool;
 	fn has_local_authority(&self) -> bool;
 	/// Homes without a verified Node handoff report no origin.
-	async fn node_handoff_origin(&self) -> Result<Option<NodeHandoffOrigin>> {
+	async fn node_handoff_origin(
+		&self,
+		_outside: &mut crate::OutsideTx,
+	) -> Result<Option<NodeHandoffOrigin>> {
 		Ok(None)
 	}
 	async fn task(&self, outside: &mut crate::OutsideTx) -> Result<Task>;

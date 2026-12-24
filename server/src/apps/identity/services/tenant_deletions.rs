@@ -285,16 +285,21 @@ impl TenantDeletions {
 			// works again: no Plan Connection outlives its Tenant's deletion, and
 			// a failure leaves the Tenant deleted (ADR 0007).
 			if let Some(service) = &f.store.oauth_connections {
-				service.retire_tenant(outside, &tenant).await?;
+				let (service, tenant) = (service.clone(), tenant.clone());
+				crate::database::provider_io::try_isolated_root(move |outside| {
+					Box::pin(async move { service.retire_tenant(outside, &tenant).await })
+				})
+				.await
+				.map_err(|error| Error::Conflict(error.to_string()))??;
 			}
 			if let Some(service) = &f.store.plan_connections {
-				service
-					.retire_tenant(
-						outside,
-						&tenant,
-						&steward.administration_actor().decision_actor(),
-					)
-					.await?;
+				let (service, tenant) = (service.clone(), tenant.clone());
+				let actor = steward.administration_actor().decision_actor();
+				crate::database::provider_io::try_isolated_root(move |outside| {
+					Box::pin(async move { service.retire_tenant(outside, &tenant, &actor).await })
+				})
+				.await
+				.map_err(|error| Error::Conflict(error.to_string()))??;
 			}
 			let result = {
 				let f = f.clone();

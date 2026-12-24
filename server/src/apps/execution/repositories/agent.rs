@@ -1060,17 +1060,32 @@ impl ExecutionHome for NativeHome {
 			.await
 			.map_err(Into::into)
 	}
-	async fn human_request_by_id(&self, id: Uuid) -> Result<HumanRequest> {
-		self.0.human_request_by_id(id).await.map_err(Into::into)
-	}
-	async fn close_human_request(&self, id: Uuid, response: Value) -> Result<HumanRequest> {
+	async fn human_request_by_id(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+	) -> Result<HumanRequest> {
 		self.0
-			.close_human_request(id, response)
+			.human_request_by_id(outside, id)
+			.await
+			.map_err(Into::into)
+	}
+	async fn close_human_request(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+		response: Value,
+	) -> Result<HumanRequest> {
+		self.0
+			.close_human_request(outside, id, response)
 			.await
 			.map_err(Into::into)
 	}
 
-	async fn node_handoff_origin(&self) -> Result<Option<NodeHandoffOrigin>> {
+	async fn node_handoff_origin(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<Option<NodeHandoffOrigin>> {
 		use aidash_application::ports::authorization::peer::PeerAdmissionRecords;
 		use aidash_domain::federation::execution::Description;
 
@@ -1080,7 +1095,7 @@ impl ExecutionHome for NativeHome {
 		let f = &self.0.federation;
 		let run = &self.0.run;
 		let Some(record) = crate::bootstrap::peer_admission_records(&f.store)
-			.record(run.id)
+			.record(outside, run.id)
 			.await?
 		else {
 			return Ok(None);
@@ -1422,7 +1437,7 @@ async fn run_recheck_once(
 				// Reverse drop order also applies when Tokio cancels this future.
 				let _completion = completion;
 				let guard = isolated;
-				let authorized = match guard.resume(&federation).await {
+				let authorized = match guard.resume(outside, &federation).await {
 					Ok(()) => guard.inference_after_resume(outside).await,
 					Err(error) => Err(error),
 				};
@@ -3114,7 +3129,7 @@ impl aidash_application::ports::bindings::BindingResolver for Environment<'_> {
 		if !run.is_local(self.federation.store.deployment.as_str()) {
 			use aidash_application::ports::authorization::peer::PeerAdmissionRecords;
 			if let Some(record) = crate::bootstrap::peer_admission_records(&self.federation.store)
-				.record(run.id)
+				.record(outside, run.id)
 				.await?
 			{
 				let desc: aidash_domain::federation::execution::Description =

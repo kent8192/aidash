@@ -226,12 +226,7 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
         }.await;
 		result.map_err(Into::into)
 	}
-	async fn apply(
-		&mut self,
-		outside: &mut aidash_application::OutsideTx,
-		context: WriteContext<'_>,
-		effect: Effect<'_>,
-	) -> Result<Applied> {
+	async fn apply(&mut self, context: WriteContext<'_>, effect: Effect<'_>) -> Result<Applied> {
 		let WriteContext {
 			task,
 			owner,
@@ -241,25 +236,6 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 		let result: NativeResult<Applied> = async {
 			let store = &self.runtime.store;
 			let (value, output_id) = match effect {
-				Effect::Connection {
-					owner: person,
-					call,
-					list,
-				} => {
-					let grant = self.access.read_grant.ok_or(crate::Error::Forbidden)?;
-					let value = super::connections::execute(
-						outside,
-						store,
-						self.bindings.ok_or(crate::Error::Forbidden)?,
-						grant,
-						admission,
-						person,
-						call,
-						list,
-					)
-					.await?;
-					(value, None)
-				}
 				Effect::HumanRequest { kind, prompt } => {
 					let grant = self.access.read_grant.ok_or(crate::Error::Forbidden)?;
 					let request = super::humans::create(

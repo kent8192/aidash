@@ -1279,8 +1279,8 @@ PROTOCOLS = {
     "identity/models/tenant_administration.rs": {"record_denial": {"begin_audit"}},
     "identity/services/identity.rs": {"lock_on_copy": {"begin_in_cell", "in_other_cell"}},
     "marketplace/services/management.rs": {"record_denial": {"begin_audit"}},
-    "identity/services/node_purge/copy.rs": {"check": {"serializable_in_cell", "begin_in_cell"}},
-    "identity/services/node_purge/copy/shared.rs": {"refresh": {"serializable_in_cell"}},
+    "identity/services/node_purge/copy.rs": {"check": {"serializable_in_cell", "begin_in_cell", "in_other_cell"}},
+    "identity/services/node_purge/copy/shared.rs": {"subscribe": {"begin_in_cell"}, "refresh": {"serializable_in_cell"}},
     "execution/repositories/egress/attachment.rs": {"authorize": {"begin_in_cell"}},
 }
 NON_CODE = re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|r(#+)"[\s\S]*?"\1|"(?:[^"\\]|\\.)*"|\'[{}]\'')
@@ -2729,14 +2729,19 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/federation/remote/views/management.rs", "task_delegate"): 1,
     ("server/src/apps/federation/transactions/views/protocol.rs", "abort"): 1,
     ("server/src/apps/federation/transactions/views/protocol.rs", "authority_ticket"): 1,
+    ("server/src/apps/federation/transactions/views/protocol.rs", "decision"): 1,
     ("server/src/apps/federation/transactions/views/protocol.rs", "details"): 1,
+    ("server/src/apps/federation/transactions/views/protocol.rs", "finish"): 1,
     ("server/src/apps/federation/transactions/views/protocol.rs", "participants"): 1,
     ("server/src/apps/federation/transactions/views/protocol.rs", "prepare"): 1,
     ("server/src/apps/federation/transactions/views/protocol.rs", "read_access"): 1,
     ("server/src/apps/federation/transactions/views/protocol.rs", "reserve"): 1,
     ("server/src/apps/identity/repositories/peer_admission.rs", "cancel_admission"): 1,
     ("server/src/apps/identity/services/bootstrap_command.rs", "execute"): 1,
+    ("server/src/apps/identity/services/boundary.rs", "admit_peer"): 1,
     ("server/src/apps/identity/services/boundary.rs", "process"): 3,
+    ("server/src/apps/identity/services/credential_cells.rs", "authenticate"): 1,
+    ("server/src/apps/identity/services/credential_cells.rs", "search_owners"): 1,
     ("server/src/apps/identity/services/demo_data.rs", "execute"): 1,
     ("server/src/apps/identity/services/deployment_administrator_token.rs", "execute"): 1,
     ("server/src/apps/identity/services/embedding_settings_command.rs", "execute"): 1,
@@ -2772,6 +2777,7 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/identity/services/peer/reads.rs", "verify"): 1,
     ("server/src/apps/identity/services/plan_connections.rs", "start"): 1,
     ("server/src/apps/identity/services/policies.rs", "create_request"): 1,
+    ("server/src/apps/identity/services/provider_credential_command.rs", "execute"): 1,
     ("server/src/apps/identity/services/remote.rs", "snapshot"): 1,
     ("server/src/apps/identity/services/remote.rs", "verify"): 1,
     ("server/src/apps/identity/services/remote/execution/commands.rs", "allow_attachment"): 1,
@@ -2869,8 +2875,10 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/identity/views/peer_mappings.rs", "set"): 1,
     ("server/src/apps/identity/views/plan_connections.rs", "complete"): 1,
     ("server/src/apps/identity/views/plan_connections.rs", "disconnect"): 1,
+    ("server/src/apps/identity/views/plan_connections.rs", "models"): 1,
     ("server/src/apps/identity/views/plan_connections.rs", "received"): 1,
     ("server/src/apps/identity/views/plan_connections.rs", "start"): 1,
+    ("server/src/apps/identity/views/plan_connections.rs", "status"): 1,
     ("server/src/apps/identity/views/policies.rs", "approve_catalog"): 1,
     ("server/src/apps/identity/views/policies.rs", "catalog"): 1,
     ("server/src/apps/identity/views/policies.rs", "catalog_impact"): 1,
@@ -2894,6 +2902,7 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/identity/views/policies.rs", "simulate"): 1,
     ("server/src/apps/identity/views/policies.rs", "snapshot"): 1,
     ("server/src/apps/identity/views/policies.rs", "submit_catalog_review"): 1,
+    ("server/src/apps/identity/views/policies.rs", "transaction_revocations"): 1,
     ("server/src/apps/identity/views/policies.rs", "withdraw_catalog_request"): 1,
     ("server/src/apps/identity/views/provider_authorizations.rs", "callback"): 1,
     ("server/src/apps/identity/views/provider_authorizations.rs", "start"): 1,
@@ -2905,6 +2914,8 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/identity/views/provider_credentials.rs", "revoke"): 1,
     ("server/src/apps/identity/views/provider_credentials.rs", "supply"): 1,
     ("server/src/apps/identity/views/provider_credentials.rs", "update_binding"): 1,
+    ("server/src/apps/identity/views/remote_commands.rs", "delivery_chunk"): 1,
+    ("server/src/apps/identity/views/remote_commands.rs", "delivery_commit"): 1,
     ("server/src/apps/identity/views/remote_commands.rs", "delivery_prepare"): 1,
     ("server/src/apps/identity/views/remote_execution.rs", "activate"): 1,
     ("server/src/apps/identity/views/remote_execution.rs", "activation_binding"): 1,
@@ -2989,6 +3000,7 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/knowledge/views/memory.rs", "assign"): 1,
     ("server/src/apps/knowledge/views/memory.rs", "assignment"): 1,
     ("server/src/apps/knowledge/views/memory.rs", "grant_unshare"): 1,
+    ("server/src/apps/knowledge/views/memory.rs", "grants_list"): 1,
     ("server/src/apps/knowledge/views/memory.rs", "learning"): 1,
     ("server/src/apps/knowledge/views/memory.rs", "participant"): 1,
     ("server/src/apps/knowledge/views/memory.rs", "participants"): 1,
@@ -3041,7 +3053,7 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/registry/services/management.rs", "source_revocations"): 1,
     ("server/src/apps/registry/services/reference_documents.rs", "extract"): 2,
     ("server/src/apps/registry/services/reference_documents.rs", "work_once"): 1,
-    ("server/src/apps/registry/workbench/services/test.rs", "start"): 2,
+    ("server/src/apps/registry/workbench/services/test.rs", "start"): 3,
     ("server/src/apps/registry/workbench/views/audit.rs", "audit"): 1,
     ("server/src/apps/registry/workbench/views/drafts.rs", "archive"): 1,
     ("server/src/apps/registry/workbench/views/drafts.rs", "create"): 1,
@@ -3119,6 +3131,7 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/bootstrap.rs", "start"): 32,
     ("server/src/bootstrap/management.rs", "run"): 1,
     ("server/src/bootstrap/workload/attachment.rs", "handle"): 2,
+    ("server/src/database/cells.rs", "follow"): 1,
     ("server/src/database/cells.rs", "refresh"): 1,
     ("server/src/database/provider_io.rs", "test_root"): 1,
 }
@@ -5789,7 +5802,7 @@ def check_task_wait_entry(root):
 # Constructions of the reasonless `Error::Forbidden` left in the workspace, tests included
 # (#2075). New refusals return `Error::ForbiddenBecause(reason)`. This number only goes down:
 # a change that removes constructions lowers it by as many, and the check holds it to that.
-FORBIDDEN_BASELINE = 2623
+FORBIDDEN_BASELINE = 2622
 # These crates declare an `Error` of their own whose `Forbidden` has no reason to carry.
 OWN_ERROR_CRATES = ("enterprise/auth/", "enterprise/marketplace/")
 ERROR_ALIAS = re.compile(r"\bError\s+as\s+(\w+)")

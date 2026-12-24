@@ -794,6 +794,7 @@ async fn refresh(
 				crate::database::lock_order::LockMode::Share,
 			)
 			.await?;
+			// orm-query-exception: the row is read under a FOR UPDATE lock.
 			let query = Query::select()
 				.columns(SESSION_COLUMNS.map(table))
 				.from(table("dashboard_sessions"))
