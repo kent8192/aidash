@@ -62,6 +62,7 @@ impl Executor<'_> {
 
 	pub(super) async fn connection_result(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &mut Run,
 		token: Uuid,
 		refused: RefusedCall<'_>,
@@ -95,7 +96,7 @@ impl Executor<'_> {
 		let Some(guard) = guard else {
 			return Ok(Some(output));
 		};
-		let Some(mode) = guard.connection_mode(run).await? else {
+		let Some(mode) = guard.connection_mode(outside, run).await? else {
 			return Ok(Some(output));
 		};
 		if matches!(mode, ApprovalMode::DontAsk | ApprovalMode::Bypass) {
@@ -112,7 +113,9 @@ impl Executor<'_> {
 		{
 			return Ok(Some(output));
 		}
-		guard.action("human.request", "run", run.id).await?;
+		guard
+			.action(outside, "human.request", "run", run.id)
+			.await?;
 		let home = self.environment.home(run);
 		let request = home
 			.human_request(
@@ -142,7 +145,7 @@ impl Executor<'_> {
 			.expect("connection state")
 			.waited_millis = waited;
 		let deadline = Policy {
-			answer_deadline_seconds: guard.answer_deadline(run).await?,
+			answer_deadline_seconds: guard.answer_deadline(outside, run).await?,
 			human_wait_seconds: self.environment.mcp_limits().human_wait_seconds,
 		}
 		.deadline(request.created_at, waited);
@@ -173,6 +176,7 @@ impl Executor<'_> {
 
 	pub(super) async fn builtin_connection_wait(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &mut Run,
 		token: Uuid,
 		call: &aidash_domain::provider::ToolCall,
@@ -190,7 +194,7 @@ impl Executor<'_> {
 			aidash_application::tools::required(&payload, "resource")?,
 		)?;
 		let seconds = match guard {
-			Some(guard) => guard.answer_deadline(run).await?,
+			Some(guard) => guard.answer_deadline(outside, run).await?,
 			None => None,
 		};
 		let deadline = Policy {
@@ -267,7 +271,7 @@ impl Executor<'_> {
 			}
 			resumed?;
 			if let Some(guard) = guard {
-				guard.inference().await?;
+				guard.inference(outside).await?;
 			}
 			if let Some(pinned) = pinned? {
 				run.context.plugin_tools = Some(pinned);

@@ -794,7 +794,7 @@ pub async fn selected(
 			}
 			ModelMedia::ThreadAttachment(selection) => {
 				let Some((filename, media_type, bytes)) =
-					scope.thread_attachment(selection).await?
+					scope.thread_attachment(outside, selection).await?
 				else {
 					parts.push(ContentPart::Text(format!(
 						"Thread Attachment unavailable: {} was deleted or is no longer accessible.",

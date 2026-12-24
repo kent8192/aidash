@@ -238,10 +238,11 @@ impl Federation {
 	/// the terminal transition so a legacy completion cannot enter between them.
 	pub async fn transition_terminal_run_messages(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		target: TaskStatus,
 	) -> Result<Task> {
-		self.transition_terminal_metadata(&run.metadata(), target, None, None)
+		self.transition_terminal_metadata(outside, &run.metadata(), target, None, None)
 			.await
 	}
 	pub async fn require_terminal_safe_delivery(&self, run: &Run) -> Result<()> {
@@ -626,35 +627,41 @@ impl Home {
 	) -> Option<&crate::authorization::execution::WorkerAuthority> {
 		self.authority.as_ref().or(self.receiver.as_ref())
 	}
-	pub async fn discover(&self, search: &Search) -> Result<Discovery> {
+	pub async fn discover(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		search: &Search,
+	) -> Result<Discovery> {
 		let Some(authority) = &self.authority else {
 			return Err(Error::Forbidden);
 		};
-		authority.discover(&self.federation, search).await
+		authority.discover(outside, &self.federation, search).await
 	}
 	/// Discovery as a model sees it. A Run started by a Remote Grant discovers
 	/// through its Home, the Node every Task it hands on is granted from
 	/// (#654, ADR 0109); only cards come back.
 	pub async fn discover_cards(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		search: &Search,
 	) -> Result<aidash_domain::federation::DiscoveryCards> {
-		self.discover_cards_on(search, None).await
+		self.discover_cards_on(outside, search, None).await
 	}
 
 	pub(crate) async fn discover_cards_on(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		search: &Search,
 		target: Option<&aidash_domain::nodes::NodeAddress>,
 	) -> Result<aidash_domain::federation::DiscoveryCards> {
 		if self.run.agent_id == aidash_domain::tool::conductor::ID {
-			let authority = match self.receiving_card().await? {
+			let authority = match self.receiving_card(outside).await? {
 				Some((authority, _)) => authority,
 				None => self.authority.as_ref().ok_or(Error::Forbidden)?,
 			};
 			return Ok(aidash_domain::federation::DiscoveryCards::from(
 				&authority
-					.discover_for_conductor(&self.federation, search, target)
+					.discover_for_conductor(outside, &self.federation, search, target)
 					.await?,
 			));
 		}
@@ -670,7 +677,7 @@ impl Home {
 			return self.command("discover", json!({"search": search})).await;
 		}
 		Ok(aidash_domain::federation::DiscoveryCards::from(
-			&self.discover(search).await?,
+			&self.discover(outside, search).await?,
 		))
 	}
 	pub fn owner(&self) -> String {
@@ -737,12 +744,13 @@ impl Home {
 	/// Fetch an immutable attachment from the direct Home without caching it.
 	pub(crate) async fn thread_attachment(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		id: Uuid,
 		message_id: Uuid,
 		expected_digest: &str,
 	) -> Result<Option<(String, String, Vec<u8>)>> {
 		if self.local() {
-			let Some(parent) = self.confirmed_input_home("attachment", id).await? else {
+			let Some(parent) = self.confirmed_input_home(outside, "attachment", id).await? else {
 				return Ok(None);
 			};
 			return parent
@@ -892,6 +900,7 @@ impl Home {
 	}
 	async fn receiving_card(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 	) -> Result<Option<(&crate::authorization::execution::WorkerAuthority, Task)>> {
 		if self.local() || self.run.agent_id != aidash_domain::tool::conductor::ID {
 			return Ok(None);
@@ -899,12 +908,17 @@ impl Home {
 		let authority = self.receiver.as_ref().ok_or(Error::Forbidden)?;
 		Ok(Some((
 			authority,
-			authority.receiving_card(self.run.id).await?,
+			authority.receiving_card(outside, self.run.id).await?,
 		)))
 	}
 	/// Find the direct Home for a pinned input owned by this Run or handed to
 	/// its exact Entry Point. Every other record takes the usual local path.
-	pub(crate) async fn confirmed_input_home(&self, kind: &str, id: Uuid) -> Result<Option<Self>> {
+	pub(crate) async fn confirmed_input_home(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		kind: &str,
+		id: Uuid,
+	) -> Result<Option<Self>> {
 		use aidash_application::ports::authorization::peer::PeerAdmissionRecords as _;
 		if !matches!(kind, "message" | "attachment") {
 			return Ok(None);
@@ -913,7 +927,7 @@ impl Home {
 			let Some(authority) = &self.authority else {
 				return Ok(None);
 			};
-			let Some(admission) = authority.node_input_admission(&self.run).await? else {
+			let Some(admission) = authority.node_input_admission(outside, &self.run).await? else {
 				return Ok(None);
 			};
 			admission
@@ -936,13 +950,14 @@ impl Home {
 
 	async fn confirmed_input_record(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		operation: &str,
 		kind: &str,
 		id: Uuid,
 		data: Value,
 	) -> Result<Option<Value>> {
 		use aidash_application::ports::authorization::peer::PeerAdmissionRecords as _;
-		let Some(home) = self.confirmed_input_home(kind, id).await? else {
+		let Some(home) = self.confirmed_input_home(outside, kind, id).await? else {
 			return Ok(None);
 		};
 		let record = crate::bootstrap::peer_admission_records(&home.federation.store)
@@ -978,10 +993,12 @@ impl Home {
 	/// the receiving Entry Point's private Task Layer.
 	pub(crate) async fn download_confirmed_attachment(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		id: Uuid,
 	) -> Result<Option<(Value, Vec<u8>)>> {
 		let Some(record) = self
 			.confirmed_input_record(
+				outside,
 				"thread_record",
 				"attachment",
 				id,
@@ -994,7 +1011,7 @@ impl Home {
 		let message = serde_json::from_value(record["message_id"].clone())?;
 		let digest = record["sha256"].as_str().ok_or(Error::Forbidden)?;
 		let Some((filename, media_type, bytes)) =
-			self.thread_attachment(id, message, digest).await?
+			self.thread_attachment(outside, id, message, digest).await?
 		else {
 			return Err(Error::Forbidden);
 		};
@@ -1006,9 +1023,12 @@ impl Home {
 		Ok(Some((record, bytes)))
 	}
 
-	pub async fn snapshot(&self) -> Result<ThreadSnapshot> {
-		if let Some((authority, root)) = self.receiving_card().await? {
-			return authority.snapshot(root.thread_id).await;
+	pub async fn snapshot(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<ThreadSnapshot> {
+		if let Some((authority, root)) = self.receiving_card(outside).await? {
+			return authority.snapshot(outside, root.thread_id).await;
 		}
 		let scope = self.tenancy().await?;
 		if crate::authorization::peer::admission::run_grant(&self.federation.store, &self.run)
@@ -1018,7 +1038,7 @@ impl Home {
 			return self.command("snapshot", json!({})).await;
 		}
 		if let Some(authority) = &self.authority {
-			authority.snapshot(self.run.thread_id).await
+			authority.snapshot(outside, self.run.thread_id).await
 		} else if self.local() {
 			self.federation
 				.store
@@ -1045,29 +1065,41 @@ impl Home {
 		}
 	}
 	/// The Thread view the model's observe tool reads: every event.
-	pub async fn observation(&self, offset: usize, limit: usize) -> Result<Value> {
-		self.observe(offset, limit, None).await
+	pub async fn observation(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		offset: usize,
+		limit: usize,
+	) -> Result<Value> {
+		self.observe(outside, offset, limit, None).await
 	}
 	/// The Thread view a Run's step pins as evidence. It leaves out the
 	/// Run's own events, which its history already holds and which every step
 	/// renews, so the evidence and its page counts stay put (#942).
-	pub async fn step_observation(&self, offset: usize, limit: usize) -> Result<Value> {
-		self.observe(offset, limit, Some(self.run.id)).await
+	pub async fn step_observation(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		offset: usize,
+		limit: usize,
+	) -> Result<Value> {
+		self.observe(outside, offset, limit, Some(self.run.id))
+			.await
 	}
 	async fn observe(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		offset: usize,
 		limit: usize,
 		exclude_run: Option<Uuid>,
 	) -> Result<Value> {
-		if let Some((authority, root)) = self.receiving_card().await? {
+		if let Some((authority, root)) = self.receiving_card(outside).await? {
 			return authority
-				.workspace_observation(root.thread_id, offset, limit, exclude_run)
+				.workspace_observation(outside, root.thread_id, offset, limit, exclude_run)
 				.await;
 		}
 		if let Some(authority) = &self.authority {
 			return authority
-				.workspace_observation(self.run.thread_id, offset, limit, exclude_run)
+				.workspace_observation(outside, self.run.thread_id, offset, limit, exclude_run)
 				.await;
 		}
 		if !self.local() {
@@ -1080,7 +1112,7 @@ impl Home {
 			}
 			return self.command("workspace_observation", data).await;
 		}
-		let mut snapshot = self.snapshot().await?;
+		let mut snapshot = self.snapshot(outside).await?;
 		if let Some(run) = exclude_run {
 			aidash_domain::context::observation::without_run_events(&mut snapshot, run);
 		}
@@ -1090,6 +1122,7 @@ impl Home {
 	}
 	pub async fn observation_fitted<F>(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		offset: usize,
 		limit: usize,
 		mut fits: F,
@@ -1099,12 +1132,12 @@ impl Home {
 	{
 		if let Some(authority) = &self.authority {
 			return authority
-				.workspace_observation_fitted(self.run.thread_id, offset, limit, fits)
+				.workspace_observation_fitted(outside, self.run.thread_id, offset, limit, fits)
 				.await;
 		}
 		if !self.local() {
 			let limit = limit.clamp(1, aidash_domain::context::observation::MAX_LIMIT);
-			let observation = self.observation(offset, limit).await?;
+			let observation = self.observation(outside, offset, limit).await?;
 			for candidate in (1..=limit).rev() {
 				let mut output = observation.clone();
 				for name in ["tasks", "events", "messages"] {
@@ -1136,15 +1169,21 @@ impl Home {
 			}
 			return Ok(None);
 		}
-		let snapshot = self.snapshot().await?;
+		let snapshot = self.snapshot(outside).await?;
 		crate::context::observation::fit_projection(&snapshot, offset, limit, fits)
 	}
-	pub async fn read_record(&self, kind: &str, id: &str) -> Result<Value> {
+	pub async fn read_record(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		kind: &str,
+		id: &str,
+	) -> Result<Value> {
 		let record_id = id
 			.parse()
 			.map_err(|_| Error::Invalid("invalid thread record id".into()))?;
 		if let Some(record) = self
 			.confirmed_input_record(
+				outside,
 				"thread_record",
 				kind,
 				record_id,
@@ -1154,14 +1193,14 @@ impl Home {
 		{
 			return Ok(record);
 		}
-		if let Some((authority, root)) = self.receiving_card().await? {
+		if let Some((authority, root)) = self.receiving_card(outside).await? {
 			return authority
-				.thread_record(root.thread_id, kind, record_id)
+				.thread_record(outside, root.thread_id, kind, record_id)
 				.await;
 		}
 		if let Some(authority) = &self.authority {
 			return authority
-				.thread_record(self.run.thread_id, kind, record_id)
+				.thread_record(outside, self.run.thread_id, kind, record_id)
 				.await;
 		}
 		if self.local() {
@@ -1177,25 +1216,37 @@ impl Home {
 	}
 	/// Model calls get a corrective message for missing records. Run-wide reads
 	/// use `read_record`, where the same miss is a visibility failure.
-	pub(crate) async fn read_tool_record(&self, kind: &str, id: &str) -> Result<Value> {
+	pub(crate) async fn read_tool_record(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		kind: &str,
+		id: &str,
+	) -> Result<Value> {
 		if let Some(authority) = &self.authority {
 			let id = id
 				.parse::<Uuid>()
 				.map_err(|_| Error::Invalid("invalid thread record id".into()))?;
 			if let Some(record) = self
-				.confirmed_input_record("thread_record", kind, id, json!({"kind":kind,"id":id}))
+				.confirmed_input_record(
+					outside,
+					"thread_record",
+					kind,
+					id,
+					json!({"kind":kind,"id":id}),
+				)
 				.await?
 			{
 				return Ok(record);
 			}
 			return authority
-				.tool_thread_record(self.run.thread_id, kind, id)
+				.tool_thread_record(outside, self.run.thread_id, kind, id)
 				.await;
 		}
-		self.read_record(kind, id).await
+		self.read_record(outside, kind, id).await
 	}
 	pub async fn read_record_chunk(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		kind: &str,
 		id: &str,
 		offset: usize,
@@ -1206,14 +1257,14 @@ impl Home {
 			.map_err(|_| Error::Invalid("invalid thread record id".into()))?;
 		let data = json!({"kind":kind,"id":id,"offset":offset,"max_chars":max_chars.min(16000)});
 		if let Some(chunk) = self
-			.confirmed_input_record("thread_record_chunk", kind, id, data.clone())
+			.confirmed_input_record(outside, "thread_record_chunk", kind, id, data.clone())
 			.await?
 		{
 			return Ok(chunk);
 		}
-		if let Some((authority, root)) = self.receiving_card().await? {
+		if let Some((authority, root)) = self.receiving_card(outside).await? {
 			let record = authority
-				.tool_thread_record(root.thread_id, kind, id)
+				.tool_thread_record(outside, root.thread_id, kind, id)
 				.await?;
 			return crate::context::observation::chunk_record(
 				record,
@@ -1225,13 +1276,13 @@ impl Home {
 		}
 		if kind == "thread" && id != self.run.thread_id && self.tool_authority().is_some() {
 			return self
-				.read_subnode_record_chunk(id, kind, &id.to_string(), offset, max_chars)
+				.read_subnode_record_chunk(outside, id, kind, &id.to_string(), offset, max_chars)
 				.await;
 		}
 		let scope = self.tenancy().await?;
 		if let Some(authority) = &self.authority {
 			let record = authority
-				.tool_thread_record(self.run.thread_id, kind, id)
+				.tool_thread_record(outside, self.run.thread_id, kind, id)
 				.await?;
 			return crate::context::observation::chunk_record(
 				record,
@@ -1259,6 +1310,7 @@ impl Home {
 	}
 	pub(crate) async fn read_subnode_record_chunk(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		thread: Uuid,
 		kind: &str,
 		id: &str,
@@ -1271,23 +1323,29 @@ impl Home {
 		// The creating Run, remote or not, reads its own Subnode's Thread on this Node.
 		let authority = self.tool_authority().ok_or(Error::Forbidden)?;
 		let record = authority
-			.subnode_thread_record(self.execution_run()?, thread, kind, id)
+			.subnode_thread_record(outside, self.execution_run()?, thread, kind, id)
 			.await?;
 		crate::context::observation::chunk_record(record, kind, &id.to_string(), offset, max_chars)
 	}
-	pub(crate) async fn child_summary(&self, parent: Uuid) -> Result<ChildTaskSummary> {
-		if let Some((authority, root)) = self.receiving_card().await? {
+	pub(crate) async fn child_summary(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		parent: Uuid,
+	) -> Result<ChildTaskSummary> {
+		if let Some((authority, root)) = self.receiving_card(outside).await? {
 			let parent = if parent == self.run.task_id {
 				root.id
 			} else {
 				parent
 			};
-			return authority.thread_child_summary(root.thread_id, parent).await;
+			return authority
+				.thread_child_summary(outside, root.thread_id, parent)
+				.await;
 		}
 		let scope = self.tenancy().await?;
 		if let Some(authority) = &self.authority {
 			return authority
-				.thread_child_summary(self.run.thread_id, parent)
+				.thread_child_summary(outside, self.run.thread_id, parent)
 				.await;
 		}
 		if self.local() {
@@ -1329,11 +1387,11 @@ impl Home {
 			after = Some(next);
 		}
 	}
-	pub async fn task(&self) -> Result<Task> {
+	pub async fn task(&self, outside: &mut aidash_application::OutsideTx) -> Result<Task> {
 		let scope = self.tenancy().await?;
 		if self.authority.is_some() {
 			return serde_json::from_value(
-				self.read_record("task", &self.run.task_id.to_string())
+				self.read_record(outside, "task", &self.run.task_id.to_string())
 					.await?,
 			)
 			.map_err(Into::into);
@@ -1357,9 +1415,13 @@ impl Home {
 		self.command("claim", json!({"revision":task.revision,"entry":agent}))
 			.await
 	}
-	pub async fn transition(&self, next: TaskStatus) -> Result<Task> {
+	pub async fn transition(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		next: TaskStatus,
+	) -> Result<Task> {
 		let scope = self.tenancy().await?;
-		let t = self.task().await?;
+		let t = self.task(outside).await?;
 		if t.status == next {
 			return Ok(t);
 		}
@@ -1373,18 +1435,24 @@ impl Home {
 				.await
 		}
 	}
-	pub async fn transition_terminal(&self, next: TaskStatus, through_seq: i64) -> Result<Task> {
-		self.transition_terminal_with_reason(next, through_seq, None)
+	pub async fn transition_terminal(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		next: TaskStatus,
+		through_seq: i64,
+	) -> Result<Task> {
+		self.transition_terminal_with_reason(outside, next, through_seq, None)
 			.await
 	}
 	pub(crate) async fn transition_terminal_with_reason(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		next: TaskStatus,
 		through_seq: i64,
 		reason: Option<&str>,
 	) -> Result<Task> {
 		let scope = self.tenancy().await?;
-		let task = self.task().await?;
+		let task = self.task(outside).await?;
 		// A could_not the Agent declared before the Run failed is how its Task
 		// ends, with the Agent's reason (#1848).
 		let declared = self
@@ -1489,7 +1557,7 @@ impl Home {
 		}
 		// A preceding home version has no durable fence table, so there is no
 		// split fence-consumption operation to race on that peer.
-		self.transition(next).await
+		self.transition(outside, next).await
 	}
 	/// Fix how this Run ends and the version the Home hears it in, before the
 	/// Home hears anything (ADR 0253 Section 1). A later call returns what the
@@ -1548,9 +1616,10 @@ impl Home {
 	}
 	pub(crate) async fn record_goal_verdict(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		verdict: &aidash_domain::goal::VerdictRecord,
 	) -> Result<aidash_domain::goal::VerdictRecord> {
-		if let Some((_, root)) = self.receiving_card().await? {
+		if let Some((_, root)) = self.receiving_card(outside).await? {
 			let pool = self.federation.store.pool.clone();
 			let scope = self.tenancy().await?;
 			let root_id = root.id;
@@ -1601,6 +1670,7 @@ impl Home {
 	}
 	pub async fn complete(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		key: &str,
 		completion: &aidash_domain::deliverable::Completion,
 		abandon: &[Uuid],
@@ -1638,7 +1708,7 @@ impl Home {
 			let thread_id = task.thread_id;
 			if let Some(authority) = &self.authority {
 				authority
-					.outside_transaction(&self.federation.store, self.execution.as_ref(), async {
+					.outside_transaction(async {
 						let settled =
 							crate::database::provider_io::try_isolated_root(move |outside| {
 								Box::pin(async move {
@@ -1742,6 +1812,7 @@ impl Home {
 	}
 	pub async fn assign(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		task: Uuid,
 		policy: &str,
 		reason: &str,
@@ -1750,6 +1821,7 @@ impl Home {
 		let authority = self.authority.as_ref().ok_or(Error::Forbidden)?;
 		authority
 			.assign(
+				outside,
 				&self.federation,
 				self.execution_run()?,
 				task,
@@ -1761,6 +1833,7 @@ impl Home {
 	}
 	pub(crate) async fn subnode_command(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		key: &str,
 		command: &aidash_application::subnodes::Command,
 	) -> Result<Value> {
@@ -1768,24 +1841,36 @@ impl Home {
 		// under its receiver authority, never the Home's (ADR 0110, ADR 0139).
 		let authority = self.tool_authority().ok_or(Error::Forbidden)?;
 		authority
-			.subnode_command(&self.federation, self.execution_run()?, key, command)
+			.subnode_command(
+				outside,
+				&self.federation,
+				self.execution_run()?,
+				key,
+				command,
+			)
 			.await
 	}
 	pub(crate) async fn subnode_create(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		key: &str,
 		input: &aidash_application::subnodes::Create,
 	) -> Result<aidash_domain::subnodes::Subnode> {
 		let authority = self.tool_authority().ok_or(Error::Forbidden)?;
 		authority
-			.create_subnode(&self.federation, self.execution_run()?, key, input)
+			.create_subnode(outside, &self.federation, self.execution_run()?, key, input)
 			.await
 	}
-	pub async fn create_task(&self, key: &str, input: &NewTask) -> Result<Task> {
+	pub async fn create_task(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		key: &str,
+		input: &NewTask,
+	) -> Result<Task> {
 		let scope = self.tenancy().await?;
 		if let Some(authority) = &self.authority {
 			return authority
-				.create_task(&self.federation, self.execution_run()?, key, input)
+				.create_task(outside, &self.federation, self.execution_run()?, key, input)
 				.await;
 		}
 		if self.local() {
@@ -1842,6 +1927,7 @@ impl Home {
 	}
 	pub async fn delegate(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		task_id: Uuid,
 		node: &str,
 		agent: &EntityRef,
@@ -1850,20 +1936,23 @@ impl Home {
 			"run:{}:task:{}:node:{}:agent:{}@{}",
 			self.run.id, task_id, node, agent.id, agent.version
 		);
-		self.delegate_with_key(&key, task_id, node, agent).await
+		self.delegate_with_key(outside, &key, task_id, node, agent)
+			.await
 	}
 	pub async fn delegate_with_key(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		key: &str,
 		task_id: Uuid,
 		node: &str,
 		agent: &EntityRef,
 	) -> Result<Delegation> {
-		self.delegate_selected(key, task_id, node, agent, None)
+		self.delegate_selected(outside, key, task_id, node, agent, None)
 			.await
 	}
 	pub async fn delegate_selected(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		key: &str,
 		task_id: Uuid,
 		node: &str,
@@ -1876,6 +1965,7 @@ impl Home {
 		if let Some(authority) = &self.authority {
 			return authority
 				.delegate_selected(
+					outside,
 					&self.federation,
 					self.execution_run()?,
 					task_id,
@@ -1933,8 +2023,13 @@ impl Home {
 		}
 		self.command("delegate", command).await
 	}
-	pub async fn message(&self, key: &str, content: &str) -> Result<()> {
-		if let Some((_, root)) = self.receiving_card().await? {
+	pub async fn message(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		key: &str,
+		content: &str,
+	) -> Result<()> {
+		if let Some((_, root)) = self.receiving_card(outside).await? {
 			let mut local = self.execution_run()?.metadata();
 			local.thread_id = root.thread_id;
 			local.task_id = root.id;
@@ -1982,7 +2077,7 @@ impl Home {
 		key: &str,
 		content: &str,
 	) -> Result<()> {
-		if let Some((_, root)) = self.receiving_card().await? {
+		if let Some((_, root)) = self.receiving_card(outside).await? {
 			let mut local = self.execution_run()?.clone();
 			local.thread_id = root.thread_id;
 			local.task_id = root.id;
@@ -2141,6 +2236,7 @@ pub use crate::apps::federation::remote::serializers::runtime::{
 impl Federation {
 	pub(crate) async fn transition_terminal_metadata(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &RunMetadata,
 		target: TaskStatus,
 		authority: Option<crate::authorization::execution::WorkerAuthority>,
@@ -2149,7 +2245,7 @@ impl Federation {
 		let scope = self.store.run_tenancy(run.id).await?;
 		let through_seq = self.store.run_input_high_watermark(&scope, run.id).await?;
 		let home = Home::for_delivery(self.clone(), run.clone()).with_authority(authority);
-		home.transition_terminal_with_reason(target, through_seq, reason)
+		home.transition_terminal_with_reason(outside, target, through_seq, reason)
 			.await
 	}
 }

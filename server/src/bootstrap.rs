@@ -2462,17 +2462,12 @@ pub(crate) fn selected_media<'a>(
 	crate::apps::workspaces::repositories::media::SelectedMedia::new(store, run, authority, home)
 }
 
-/// Current builtin and plugin authority borrows the same worker AuthoritySlot object.
+/// Current builtin and plugin authority is a phase of the worker's own authority.
 pub(crate) fn agent_tool_repository<'a>(
-	remote: Option<&'a Federation>,
-	access: &'a Arc<tokio::sync::RwLock<crate::authorization::services::execution::AuthoritySlot>>,
+	authority: &'a crate::apps::identity::services::execution::WorkerAuthority,
 	run: &'a crate::domain::Run,
 ) -> crate::apps::identity::repositories::tools::AgentTools<'a> {
-	crate::apps::identity::repositories::tools::AgentTools {
-		remote,
-		access,
-		run,
-	}
+	crate::apps::identity::repositories::tools::AgentTools { authority, run }
 }
 
 /// Revalidate current execution and catalog approval on the worker's retained transaction.
@@ -2508,15 +2503,13 @@ pub(crate) fn run_details_repository<'a>(
 /// Semantic worker context retains current local source authority or refreshes remote admission.
 pub(crate) fn run_semantic_repository<'a>(
 	store: &'a Store,
-	remote: Option<&'a Federation>,
-	access: &'a Arc<tokio::sync::RwLock<crate::authorization::services::execution::AuthoritySlot>>,
+	authority: &'a crate::apps::identity::services::execution::WorkerAuthority,
 	run: &'a crate::domain::Run,
 	agent: &'a crate::registry::AgentConfig,
 ) -> crate::apps::identity::repositories::execution::semantic::ContextRepository<'a> {
 	crate::apps::identity::repositories::execution::semantic::ContextRepository {
 		store,
-		remote,
-		access,
+		authority,
 		run,
 		agent,
 	}
@@ -2544,8 +2537,7 @@ pub(crate) fn inference_approval_scope<'a>(
 /// Worker resume borrows the same authority and technical database retry classification.
 pub(crate) fn worker_resume_repository<'a>(
 	federation: &'a Federation,
-	remote: Option<&'a Federation>,
-	access: &'a Arc<tokio::sync::RwLock<crate::authorization::services::execution::AuthoritySlot>>,
+	authority: &'a crate::apps::identity::services::execution::WorkerAuthority,
 	run: &'a crate::domain::Run,
 	target: &'a aidash_application::authorization::execution::guard::AuthorizedRunTarget,
 	scratch_space_id: uuid::Uuid,
@@ -2553,8 +2545,7 @@ pub(crate) fn worker_resume_repository<'a>(
 	crate::apps::identity::repositories::execution::resume::Resume {
 		scratch_space_id,
 		federation,
-		remote,
-		access,
+		authority,
 		run,
 		target,
 	}
@@ -2563,14 +2554,12 @@ pub(crate) fn worker_resume_repository<'a>(
 /// Inference admission assembles the existing local quota and Home protocol adapters.
 pub(crate) fn inference_admission_repository<'a>(
 	store: &'a Store,
-	remote: Option<&'a Federation>,
-	access: &'a Arc<tokio::sync::RwLock<crate::authorization::services::execution::AuthoritySlot>>,
+	authority: &'a crate::apps::identity::services::execution::WorkerAuthority,
 	run: &'a crate::domain::Run,
 ) -> crate::apps::identity::repositories::execution::admission::Admissions<'a> {
 	crate::apps::identity::repositories::execution::admission::Admissions {
 		store,
-		remote,
-		access,
+		authority,
 		run,
 		purpose: crate::generation::remote::Purpose::Inference,
 	}

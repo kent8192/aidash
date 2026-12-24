@@ -1327,7 +1327,7 @@ impl Access {
 
 	/// End a scoped transaction by its outcome. The queue starts it leaves run
 	/// only after a commit whose disposal is confirmed.
-	async fn settle<T>(
+	pub(in crate::apps::identity) async fn settle<T>(
 		self,
 		outcome: Result<T>,
 	) -> (Result<(Option<T>, Option<QueueStarts>)>, bool) {
@@ -1924,11 +1924,13 @@ impl Access {
 		Ok(())
 	}
 
-	pub(in crate::apps::identity) async fn discard_failed_execution_refresh(self) {
+	/// Roll back an authority whose refresh failed with `cause`, writing nothing.
+	pub(in crate::apps::identity) async fn discard_failed_execution_refresh(
+		self,
+		cause: Error,
+	) -> Error {
 		let (tx, _starts) = self.tx.into_transaction();
-		if let Err(error) = tx.rollback().await {
-			tracing::debug!(%error, "failed execution-refresh transaction rollback");
-		}
+		tx.abandon(cause).await
 	}
 
 	pub fn resource(&self, kind: &str, id: impl ToString, attributes: Value) -> Resource {

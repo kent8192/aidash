@@ -349,7 +349,7 @@ impl BrowserHost for Host {
 			browser_credential: self.credential.clone(),
 		}))
 	}
-	async fn admit_call(&self, tool: &str) -> Result<()> {
+	async fn admit_call(&self, _: &mut crate::OutsideTx, tool: &str) -> Result<()> {
 		self.admitted.lock().unwrap().push(tool.into());
 		Ok(())
 	}

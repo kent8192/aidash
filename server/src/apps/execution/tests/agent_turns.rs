@@ -387,8 +387,16 @@ async fn replaying_a_failed_completion_preserves_its_failure(
 	let mut completion = Completion::new(task.id, &key, "Publish failed".into(), None);
 	completion.harness_failure = Some("Drive publication failed".into());
 	let home = Home::new(s.f.clone(), run);
-	let committed = home.complete(&key, &completion, &[]).await.unwrap();
-	let replay = home.complete(&key, &completion, &[]).await.unwrap();
+	let committed = crate::database::run_owner(crate::database::run_root(async |outside| {
+		home.complete(outside, &key, &completion, &[]).await
+	}))
+	.await
+	.unwrap();
+	let replay = crate::database::run_owner(crate::database::run_root(async |outside| {
+		home.complete(outside, &key, &completion, &[]).await
+	}))
+	.await
+	.unwrap();
 
 	assert_eq!(replay, committed);
 	assert!(replay.failed());

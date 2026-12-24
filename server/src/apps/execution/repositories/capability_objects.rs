@@ -1931,17 +1931,6 @@ impl Runtime {
 		}
 		Ok(bytes)
 	}
-	/// Transfer chunks are provisional until the receiving side verifies the
-	/// complete size and digest; they must never be disclosed as verified text.
-	pub(crate) async fn read_chunk(
-		&self,
-		access: &mut Access,
-		entry: &FileEntry,
-		offset: u64,
-	) -> Result<Vec<u8>> {
-		self.read_range(access, entry, offset, 4 << 20).await
-	}
-
 	pub(crate) async fn read_range(
 		&self,
 		access: &mut Access,

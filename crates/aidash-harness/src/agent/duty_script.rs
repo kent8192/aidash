@@ -89,11 +89,16 @@ impl Executor<'_> {
 	/// bound tool for the script's language fails with the reason.
 	pub(super) async fn start_duty_script(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &mut Run,
 		token: Uuid,
 		invocation: &Invocation,
 	) -> Result<()> {
-		let tools = self.environment.binding_resolver().tools(run).await?;
+		let tools = self
+			.environment
+			.binding_resolver()
+			.tools(outside, run)
+			.await?;
 		let Some((name, _)) = bound(run, &tools, invocation.language.operation()) else {
 			return Err(Error::Invalid(unavailable(invocation.language)));
 		};
@@ -164,7 +169,11 @@ impl Executor<'_> {
 			));
 		};
 		let last = cursor + 1 == state.response.tool_calls.len();
-		let tools = self.environment.binding_resolver().tools(run).await?;
+		let tools = self
+			.environment
+			.binding_resolver()
+			.tools(outside, run)
+			.await?;
 		let Some(tool) = tools
 			.get(&call.name)
 			.filter(|tool| runs_operation(run, tool.as_ref(), invocation.language.operation()))
@@ -175,7 +184,7 @@ impl Executor<'_> {
 		let contract = tool.contract();
 		// The script runs under the Run's current authority, as a model's call would.
 		if let Some(guard) = guard {
-			guard.tool(&call, &contract).await?;
+			guard.tool(outside, &call, &contract).await?;
 		}
 		let key = format!("{}:{}:{}", run.id, state.response_epoch, cursor);
 		let key = match state.approval {
@@ -301,9 +310,11 @@ impl Executor<'_> {
 			.collect_deliverable(outside, run, &mut completion, &[])
 			.await?;
 		if let Some(guard) = guard {
-			guard.action("task.complete", "task", run.task_id).await?;
+			guard
+				.action(outside, "task.complete", "task", run.task_id)
+				.await?;
 		}
-		match home.complete(&key, &completion, &[]).await {
+		match home.complete(outside, &key, &completion, &[]).await {
 			// The Card Writer ends this Run; the worker no longer holds it.
 			Err(Error::Settling) => return Ok(()),
 			result => result?,
@@ -374,7 +385,7 @@ impl Executor<'_> {
 						arguments: arguments.clone(),
 					};
 					if let Some(guard) = guard {
-						guard.tool(&call, &tool.contract()).await?;
+						guard.tool(outside, &call, &tool.contract()).await?;
 					}
 					timings::tool(tool.invoke(outside, run, arguments, "")).await?
 				}

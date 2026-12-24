@@ -1500,10 +1500,17 @@ impl aidash_application::ports::execution::terminal::FailureScope for Failure {
 			None => std::future::pending().await,
 		}
 	}
-	async fn task(&mut self) -> Result<aidash_domain::Task> {
+	async fn task(
+		&mut self,
+		_outside: &mut aidash_application::OutsideTx,
+	) -> Result<aidash_domain::Task> {
 		panic!("a failed delivery never reads the Task")
 	}
-	async fn transition(&mut self, _: aidash_domain::TaskStatus) -> Result<aidash_domain::Task> {
+	async fn transition(
+		&mut self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: aidash_domain::TaskStatus,
+	) -> Result<aidash_domain::Task> {
 		panic!("a failed delivery never transitions the Task")
 	}
 	async fn finish_authority(

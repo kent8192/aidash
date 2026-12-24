@@ -45,7 +45,7 @@ impl Executor<'_> {
 	) -> Result<Option<Findings>> {
 		let Some(ExternalAgentFindingsInput { saved, evidence }) = self
 			.environment
-			.external_agent_findings_input(run, target)
+			.external_agent_findings_input(outside, run, target)
 			.await?
 		else {
 			return Ok(None);
@@ -93,7 +93,7 @@ impl Executor<'_> {
 			.await?;
 		let saved = self
 			.environment
-			.save_external_agent_findings(run, target, findings)
+			.save_external_agent_findings(outside, run, target, findings)
 			.await?;
 		Ok(Some(saved))
 	}

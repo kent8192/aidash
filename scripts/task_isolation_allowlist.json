@@ -1312,7 +1312,7 @@
       "kind": "tx-owner",
       "count": 1,
       "stage": "PR 8",
-      "reason": "PR 8f-1 moved remote grant source_begin onto Access::begin until PR 8f-2/8f-3 removes AuthoritySlot::active and seals Access::begin (ADR 0234)."
+      "reason": "PR 8f-1 moved remote grant source_begin onto Access::begin until PR 8f-3 seals Access::begin (ADR 0234)."
     },
     {
       "path": "server/src/apps/identity/services/access.rs",
@@ -1427,12 +1427,20 @@
       "reason": "Provisional baseline; migrated with WorkerAuthority and Conductor in Stack PR 4."
     },
     {
-      "path": "server/src/apps/identity/services/execution.rs",
-      "site": "reopen_slot",
+      "path": "server/src/apps/identity/services/execution/lease.rs",
+      "site": "impl WorkerAuthority::open",
       "kind": "tx-owner",
       "count": 2,
-      "stage": "PR 8",
-      "reason": "PR 8d kept boundary: AuthoritySlot reopen primitive used by PR 8e execution/ callers (ADR 0234)."
+      "stage": "permanent",
+      "reason": "Opens the transaction of one Phase, which the Phase ends or poisons the task (ADR 0234)."
+    },
+    {
+      "path": "server/src/apps/identity/services/execution/lease.rs",
+      "site": "impl WorkerAuthority::retake",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Takes the lease of a step's tool calls again; ToolBatchLease owns it to its end (ADR 0010, ADR 0234)."
     },
     {
       "path": "server/src/apps/identity/services/execution/conductor/work_queues.rs",
@@ -1695,8 +1703,8 @@
       "site": "mapped_access",
       "kind": "tx-owner",
       "count": 2,
-      "stage": "PR 8",
-      "reason": "PR 8f-1 kept mapped_access returning live Access for PR 8f-2/8f-3 callers; migrates to closure scope once AuthoritySlot::active is retired (ADR 0234)."
+      "stage": "permanent",
+      "reason": "Returns the live Access that ToolBatchLease owns for a Run of another Home; other callers use with_mapped_access (ADR 0010, ADR 0234)."
     },
     {
       "path": "server/src/apps/identity/services/peer/discovery.rs",

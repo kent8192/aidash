@@ -919,20 +919,30 @@ impl ExecutionHome for Bench {
 	fn has_local_authority(&self) -> bool {
 		false
 	}
-	async fn task(&self) -> Result<Task> {
+	async fn task(&self, _outside: &mut aidash_application::OutsideTx) -> Result<Task> {
 		Ok(self.0.task.clone())
 	}
 	async fn claim(&self, _task: &Task, _agent: &Entry) -> Result<Task> {
 		unexpected("ExecutionHome.claim")
 	}
-	async fn transition(&self, _next: TaskStatus) -> Result<Task> {
+	async fn transition(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_next: TaskStatus,
+	) -> Result<Task> {
 		unexpected("ExecutionHome.transition")
 	}
-	async fn read_record(&self, _kind: &str, _id: &str) -> Result<Value> {
+	async fn read_record(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_kind: &str,
+		_id: &str,
+	) -> Result<Value> {
 		unexpected("ExecutionHome.read_record")
 	}
 	async fn read_record_chunk(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_kind: &str,
 		_id: &str,
 		_offset: usize,
@@ -940,25 +950,41 @@ impl ExecutionHome for Bench {
 	) -> Result<Value> {
 		unexpected("ExecutionHome.read_record_chunk")
 	}
-	async fn observation(&self, _offset: usize, _limit: usize) -> Result<Value> {
+	async fn observation(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_offset: usize,
+		_limit: usize,
+	) -> Result<Value> {
 		unexpected("ExecutionHome.observation")
 	}
-	async fn step_observation(&self, _offset: usize, _limit: usize) -> Result<Value> {
+	async fn step_observation(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_offset: usize,
+		_limit: usize,
+	) -> Result<Value> {
 		unexpected("ExecutionHome.step_observation")
 	}
 	async fn observation_fitted(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_offset: usize,
 		_limit: usize,
 		_fits: &ObservationFit<'_>,
 	) -> Result<Option<(usize, Value)>> {
 		unexpected("ExecutionHome.observation_fitted")
 	}
-	async fn child_summary(&self, _parent: Uuid) -> Result<ChildTaskSummary> {
+	async fn child_summary(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_parent: Uuid,
+	) -> Result<ChildTaskSummary> {
 		unexpected("ExecutionHome.child_summary")
 	}
 	async fn complete(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_key: &str,
 		_completion: &aidash_domain::deliverable::Completion,
 		_abandon: &[Uuid],
@@ -997,13 +1023,24 @@ impl ExecutionAuthority for Bench {
 	fn is_remote(&self) -> bool {
 		false
 	}
-	async fn action(&self, action: &str, _kind: &str, _id: Uuid) -> Result<()> {
+	async fn action(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		action: &str,
+		_kind: &str,
+		_id: Uuid,
+	) -> Result<()> {
 		unexpected(action)
 	}
-	async fn inference(&self) -> Result<()> {
+	async fn inference(&self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		unexpected("ExecutionAuthority.inference")
 	}
-	async fn tool(&self, call: &ToolCall, _contract: &ToolContract) -> Result<()> {
+	async fn tool(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		call: &ToolCall,
+		_contract: &ToolContract,
+	) -> Result<()> {
 		self.0.consulted.lock().unwrap().push(call.id.clone());
 		if self.0.refused.lock().unwrap().contains(&call.id) {
 			return Err(Error::AuthorityRefused(Box::new(
@@ -1024,11 +1061,16 @@ impl ExecutionAuthority for Bench {
 		}
 		Ok(())
 	}
-	async fn human_read(&self, _id: Uuid) -> Result<()> {
+	async fn human_read(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_id: Uuid,
+	) -> Result<()> {
 		unexpected("ExecutionAuthority.human_read")
 	}
 	async fn tool_call_approval(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_run: &Run,
 		_request: ToolCallRequest,
 	) -> Result<ToolCallApproval> {
@@ -1036,15 +1078,21 @@ impl ExecutionAuthority for Bench {
 	}
 	async fn approval_mode(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_run: &Run,
 	) -> Result<Option<aidash_domain::approval_rules::ApprovalMode>> {
 		unexpected("ExecutionAuthority.approval_mode")
 	}
-	async fn answer_deadline(&self, _run: &Run) -> Result<Option<i64>> {
+	async fn answer_deadline(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: &Run,
+	) -> Result<Option<i64>> {
 		unexpected("ExecutionAuthority.answer_deadline")
 	}
 	async fn approval_judgement(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_run: &Run,
 		_approval: Uuid,
 	) -> Result<Option<aidash_application::capabilities::approvals::JudgeRequest>> {
@@ -1052,6 +1100,7 @@ impl ExecutionAuthority for Bench {
 	}
 	async fn settle_judgement(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_run: &Run,
 		_approval: Uuid,
 		_settlement: aidash_application::capabilities::approvals::Settlement,
@@ -1075,6 +1124,7 @@ impl ExecutionAuthority for Bench {
 	}
 	async fn admit_inference(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_token: Uuid,
 		_request: &ModelRequest,
 	) -> Result<Option<Box<dyn InferenceReservation>>> {
@@ -1106,7 +1156,11 @@ impl ExecutionVisibility for Bench {
 
 #[async_trait]
 impl BindingResolver for Bench {
-	async fn tools(&self, _run: &Run) -> Result<Tools> {
+	async fn tools(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: &Run,
+	) -> Result<Tools> {
 		Ok(self.0.tools.clone())
 	}
 }
@@ -1118,7 +1172,7 @@ impl ExecutionEnvironment for Bench {
 	}
 	async fn context_source(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		source: &ContextSourceHandle,
 		_worker: Uuid,
@@ -1127,7 +1181,7 @@ impl ExecutionEnvironment for Bench {
 		let result = match source.as_str() {
 			"thread" => self
 				.home(run)
-				.step_observation(0, context::observation::DEFAULT_LIMIT)
+				.step_observation(outside, 0, context::observation::DEFAULT_LIMIT)
 				.await
 				.map(Some),
 			"semantic_memory" => {
@@ -1187,15 +1241,25 @@ impl ExecutionEnvironment for Bench {
 		self
 	}
 
-	async fn recheck_source_observation(&self, _run: &Run, _content: &Value) -> Result<()> {
+	async fn recheck_source_observation(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: &Run,
+		_content: &Value,
+	) -> Result<()> {
 		unexpected("ExecutionEnvironment.recheck_source_observation")
 	}
 
-	async fn direct_skills(&self, _run: &Run) -> Result<Vec<aidash_domain::exposure::DirectSkill>> {
+	async fn direct_skills(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: &Run,
+	) -> Result<Vec<aidash_domain::exposure::DirectSkill>> {
 		Ok(vec![])
 	}
 	async fn direct_skill_body(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_run: &Run,
 		_skill_id: Uuid,
 		_digest: &str,
@@ -1215,11 +1279,16 @@ impl ExecutionEnvironment for Bench {
 			key_version: 1,
 		})
 	}
-	async fn retrieval_scope(&self, _run: &Run) -> Result<RetrievalScope> {
+	async fn retrieval_scope(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: &Run,
+	) -> Result<RetrievalScope> {
 		unexpected("ExecutionEnvironment.retrieval_scope")
 	}
 	async fn source_retrieval_key(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_run: &Run,
 		_bindings: &str,
 		_frame: ContextSourceFrame<'_>,
@@ -1241,6 +1310,7 @@ impl ExecutionEnvironment for Bench {
 	}
 	async fn transition_terminal_run_messages(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_run: &Run,
 		_status: TaskStatus,
 	) -> Result<()> {
@@ -1276,6 +1346,7 @@ impl ExecutionEnvironment for Bench {
 	}
 	async fn summary_dependencies_current(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_run: &Run,
 		_dependencies: &aidash_domain::context::summary::SummaryDependencies,
 	) -> Result<bool> {

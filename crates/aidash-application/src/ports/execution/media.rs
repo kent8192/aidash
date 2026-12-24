@@ -174,6 +174,7 @@ pub trait SelectedMediaScope: Send {
 	/// Resolve a Thread Attachment under current message authority, or None if deleted.
 	async fn thread_attachment(
 		&mut self,
+		outside: &mut crate::OutsideTx,
 		selection: &aidash_domain::media::ThreadAttachmentSelection,
 	) -> Result<Option<(String, String, Vec<u8>)>>;
 }

@@ -8,6 +8,7 @@ use aidash_domain::lost_call::ANSWER_FORMAT;
 impl WorkerAuthority {
 	pub(crate) async fn ask_lost_call(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		f: &Federation,
 		run: &Run,
 		call: &str,
@@ -21,8 +22,7 @@ impl WorkerAuthority {
 				aidash_domain::ForbiddenReason::CapabilityUnapproved,
 			));
 		}
-		let lease = self.access.read().await;
-		let mut access = Access::under_lease(lease.active_ref()?).await?;
+		let mut access = self.under_lease(outside).await?;
 		let result = ask(&mut access, f, run, call, prompt, key).await;
 		access.finish(result).await
 	}

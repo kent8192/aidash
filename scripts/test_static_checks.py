@@ -3439,7 +3439,7 @@ class DeploymentAdministratorRevocationTests(unittest.TestCase):
         tree = Tree()
         self.addCleanup(tree.cleanup)
         lend = "fn share() { LentLease::new(lease, provider_io::lend_lease()) }\n"
-        tree.write("server/src/apps/identity/services/execution.rs", lend)
+        tree.write("server/src/apps/identity/services/execution/lease.rs", lend)
         self.assertEqual(static_checks.check_lent_lease(tree.root), [])
         tree.write("server/src/apps/demo/service.rs", lend)
         errors = static_checks.check_lent_lease(tree.root)

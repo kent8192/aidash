@@ -76,6 +76,13 @@ fn task(scope: &Scope, status: TaskStatus) -> Task {
 		created_at: scope.metadata.updated_at,
 	}
 }
+async fn deliver(scope: &mut Scope) -> Result<TaskStatus> {
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::deliver(outside, scope).await,
+	))
+	.await
+}
 #[async_trait]
 impl FailureScope for Scope {
 	fn metadata(&self) -> &RunMetadata {
@@ -104,11 +111,15 @@ impl FailureScope for Scope {
 			Ok(())
 		}
 	}
-	async fn task(&mut self) -> Result<Task> {
+	async fn task(&mut self, _outside: &mut aidash_application::OutsideTx) -> Result<Task> {
 		self.calls.push("task");
 		Ok(task(self, self.status))
 	}
-	async fn transition(&mut self, status: TaskStatus) -> Result<Task> {
+	async fn transition(
+		&mut self,
+		_outside: &mut aidash_application::OutsideTx,
+		status: TaskStatus,
+	) -> Result<Task> {
 		self.calls.push("transition");
 		Ok(task(self, status))
 	}

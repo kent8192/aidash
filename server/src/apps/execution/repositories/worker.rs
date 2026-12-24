@@ -168,7 +168,7 @@ impl Step {
 		)
 		.await;
 		if held && let Some(guard) = &self.guard {
-			guard.rejoin(store).await?;
+			guard.rejoin().await?;
 		}
 		if let Some((stint, instructions)) = started? {
 			for instruction in instructions {
@@ -644,16 +644,21 @@ impl FailureScope for Failure {
 			.await
 			.map_err(Into::into)
 	}
-	async fn task(&mut self) -> Result<Task> {
+	async fn task(&mut self, outside: &mut aidash_application::OutsideTx) -> Result<Task> {
 		Home::for_delivery(self.federation.clone(), self.record.metadata.clone())
 			.with_authority(self.guard.as_ref().and_then(DeliveryGuard::local_authority))
-			.task()
+			.task(outside)
 			.await
 			.map_err(Into::into)
 	}
-	async fn transition(&mut self, status: TaskStatus) -> Result<Task> {
+	async fn transition(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		status: TaskStatus,
+	) -> Result<Task> {
 		self.federation
 			.transition_terminal_metadata(
+				outside,
 				&self.record.metadata,
 				status,
 				self.guard.as_ref().and_then(DeliveryGuard::local_authority),

@@ -17,15 +17,18 @@ pub async fn finish_cancelled(scope: &mut dyn FailureScope) -> Result<bool> {
 	Ok(false)
 }
 
-pub async fn deliver(scope: &mut dyn FailureScope) -> Result<TaskStatus> {
+pub async fn deliver(
+	outside: &mut aidash_application::OutsideTx,
+	scope: &mut dyn FailureScope,
+) -> Result<TaskStatus> {
 	scope.admit().await?;
 	let result = async {
 		scope.deliver_inputs().await?;
-		let task = scope.task().await?;
+		let task = scope.task(outside).await?;
 		if task.status.is_terminal() {
 			return Ok(task.status);
 		}
-		Ok(scope.transition(scope.target()).await?.status)
+		Ok(scope.transition(outside, scope.target()).await?.status)
 	}
 	.await;
 	scope.finish_authority(result).await

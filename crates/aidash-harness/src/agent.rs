@@ -628,7 +628,7 @@ impl<'a> Executor<'a> {
 			}
 			let Some(guard) = guard else { continue };
 			let contract = tool(call)?.contract();
-			let outcome = refusal_note::scoped(guard.tool(call, &contract)).await;
+			let outcome = refusal_note::scoped(guard.tool(outside, call, &contract)).await;
 			let tool = DeliveredTool {
 				name: &call.name,
 				arguments: &call.arguments,
@@ -1208,7 +1208,9 @@ impl<'a> Executor<'a> {
 			// checks `task.abandon` for its chain when it receives the command.
 			if let Some(guard) = guard.filter(|_| home.local()) {
 				for task in tasks {
-					guard.action("task.abandon", "task", task.id).await?;
+					guard
+						.action(outside, "task.abandon", "task", task.id)
+						.await?;
 				}
 			}
 			let ids: Vec<Uuid> = tasks.iter().map(|task| task.id).collect();
@@ -1237,7 +1239,9 @@ impl<'a> Executor<'a> {
 		let event = match &decision {
 			Decision::AskAboutFailed | Decision::AskAboutUnassigned(_) => {
 				if let Some(guard) = guard {
-					guard.action("human.request", "run", run.id).await?;
+					guard
+						.action(outside, "human.request", "run", run.id)
+						.await?;
 				}
 				let response_epoch = run.state.tool()?.response_epoch;
 				let (prompt, key) = match &decision {
@@ -1272,6 +1276,7 @@ impl<'a> Executor<'a> {
 				if conductor_gate::is_conductor(run) {
 					run.step += 1;
 					return conductor_gate::conductor_turn_end_wait(
+						outside,
 						home,
 						store,
 						run,
@@ -1302,7 +1307,7 @@ impl<'a> Executor<'a> {
 		}
 		if let Some(guard) = guard {
 			guard
-				.action("message.create", "thread", run.thread_id)
+				.action(outside, "message.create", "thread", run.thread_id)
 				.await?;
 		}
 		home.response_message(
@@ -1547,7 +1552,15 @@ impl<'a> Executor<'a> {
 		};
 		// A source that is already revoked never charges the summarizer's
 		// allowance.
-		match summary_dependencies_current(self.environment, guard, home, run, &dependencies).await
+		match summary_dependencies_current(
+			outside,
+			self.environment,
+			guard,
+			home,
+			run,
+			&dependencies,
+		)
+		.await
 		{
 			Ok(true) => {}
 			Ok(false) => {
@@ -1567,7 +1580,7 @@ impl<'a> Executor<'a> {
 					// Each physical summary call, a truncation retry included, is
 					// its own Usage Record: reserve it under its attempt, not the
 					// lease shared by every call of this step.
-					.admit_inference(dispatch_id, &request)
+					.admit_inference(outside, dispatch_id, &request)
 					.await
 				{
 					Ok(reservation) => reservation,
@@ -1598,9 +1611,15 @@ impl<'a> Executor<'a> {
 			// candidate depends on must still be readable once the reservation,
 			// which may itself wait on remote admission, holds. The request never
 			// leaves this node otherwise, so its reservation is released.
-			let current =
-				summary_dependencies_current(self.environment, guard, home, run, &dependencies)
-					.await;
+			let current = summary_dependencies_current(
+				outside,
+				self.environment,
+				guard,
+				home,
+				run,
+				&dependencies,
+			)
+			.await;
 			if !matches!(current, Ok(true)) {
 				let blocked = unauthorized(
 					run,
@@ -1919,9 +1938,10 @@ impl<'a> Executor<'a> {
 		// authority and every summarized source before any candidate is adopted.
 		let current = async {
 			if let Some(guard) = guard {
-				guard.inference().await?;
+				guard.inference(outside).await?;
 			}
-			summary_dependencies_current(self.environment, guard, home, run, &dependencies).await
+			summary_dependencies_current(outside, self.environment, guard, home, run, &dependencies)
+				.await
 		}
 		.await;
 		match current {
@@ -1995,6 +2015,7 @@ impl<'a> Executor<'a> {
 	/// until every source of the revoked summary is readable again.
 	async fn pause_if_summary_revoked(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &mut Run,
 		token: Uuid,
 		guard: Option<&dyn ExecutionAuthority>,
@@ -2002,7 +2023,9 @@ impl<'a> Executor<'a> {
 		context: &mut Context,
 	) -> Result<()> {
 		if let Some(revoked) = &context.revoked_summary_dependencies {
-			if !summary_dependencies_current(self.environment, guard, home, run, revoked).await? {
+			if !summary_dependencies_current(outside, self.environment, guard, home, run, revoked)
+				.await?
+			{
 				return Err(Error::ForbiddenBecause(
 					aidash_domain::ForbiddenReason::ReadRecheckFailed,
 				));
@@ -2012,8 +2035,15 @@ impl<'a> Executor<'a> {
 		let Some(summary) = context.execution_summary.as_deref() else {
 			return Ok(());
 		};
-		if summary_dependencies_current(self.environment, guard, home, run, &summary.dependencies)
-			.await?
+		if summary_dependencies_current(
+			outside,
+			self.environment,
+			guard,
+			home,
+			run,
+			&summary.dependencies,
+		)
+		.await?
 		{
 			return Ok(());
 		}
@@ -2095,7 +2125,7 @@ impl<'a> Executor<'a> {
 		// Accepted remote inputs remain deliverable even when the home task has
 		// already reached a terminal state. Drain them before terminal recovery.
 		self.environment.deliver_run_messages(run).await?;
-		let task = home.task().await?;
+		let task = home.task(outside).await?;
 		if task.status.is_terminal() {
 			// The Home may have committed an orphaned failure before this
 			// worker saved the published completion. The checkpoint still
@@ -2144,7 +2174,7 @@ impl<'a> Executor<'a> {
 		{
 			let target = *target;
 			self.environment
-				.transition_terminal_run_messages(run, target.task_status())
+				.transition_terminal_run_messages(outside, run, target.task_status())
 				.await?;
 			timings::outcome("failure_delivery");
 			run.state = target.into_state();
@@ -2187,7 +2217,7 @@ impl<'a> Executor<'a> {
 		}
 		if run.control == RunControl::Cancelled {
 			self.environment
-				.transition_terminal_run_messages(run, TaskStatus::Cancelled)
+				.transition_terminal_run_messages(outside, run, TaskStatus::Cancelled)
 				.await?;
 			run.state = RunState::Cancelled(TerminalState {});
 			timings::outcome("cancelled");
@@ -2209,12 +2239,12 @@ impl<'a> Executor<'a> {
 		// Separate phase poll frames to keep typed execution within the default worker stack.
 		match run.state.clone() {
 			RunState::Ready(_) => {
-				let task = home.task().await?;
+				let task = home.task(outside).await?;
 				if !task.dependencies.is_empty() {
 					let mut waiting = false;
 					for id in &task.dependencies {
 						let dependency: Task = serde_json::from_value(
-							home.read_record("task", &id.to_string()).await?,
+							home.read_record(outside, "task", &id.to_string()).await?,
 						)?;
 						if matches!(
 							dependency.status,
@@ -2240,13 +2270,13 @@ impl<'a> Executor<'a> {
 					}
 				}
 				home.claim(&task, &entry).await?;
-				home.transition(aidash_domain::TaskStatus::Running).await?;
+				home.transition(outside, aidash_domain::TaskStatus::Running).await?;
 				// A Duty's Router or Watcher runs without a model (#1011); one
 				// whose script went with its Duty fails rather than ask one.
 				match store.duty_script(run).await? {
 					TaskScript::Script(invocation) => {
 						timings::outcome("duty_script");
-						return self.start_duty_script(run, token, &invocation).await;
+						return self.start_duty_script(outside, run, token, &invocation).await;
 					}
 					TaskScript::Gone => return Err(duty_script::gone()),
 					TaskScript::Model => {}
@@ -2287,7 +2317,7 @@ impl<'a> Executor<'a> {
 					TaskScript::Model => {}
 				}
 				if !home.local() {
-					run.recovery.remote_task_fingerprint = Some(home.child_summary(run.task_id).await?.fingerprint());
+					run.recovery.remote_task_fingerprint = Some(home.child_summary(outside, run.task_id).await?.fingerprint());
 				}
 				self.environment.reconcile_run_messages(run).await?;
 				// An accepted remote correction is durable even if its first home
@@ -2295,7 +2325,7 @@ impl<'a> Executor<'a> {
 				self.environment.deliver_run_messages(run).await?;
 				let force_read_compaction = thinking.force_thread_read_compaction;
 				if let Some(guard) = guard {
-					guard.inference().await?;
+					guard.inference(outside).await?;
 				}
 				let building = timings::context();
 				let model_entry = self
@@ -2310,10 +2340,10 @@ impl<'a> Executor<'a> {
 				let window =model_cfg.context_window;
 				let mut policy = context::policy::Effective::of(agent.context_policy.as_ref());
 				let model = self.environment.provider(model_cfg.clone())?;
-				let tools = self.environment.binding_resolver().tools(run).await?;
+				let tools = self.environment.binding_resolver().tools(outside, run).await?;
 				// Instructions name the reader and observer this Run binds.
 				let (reader, observer) = thread_tool_names(&tools);
-				let task = home.task().await?;
+				let task = home.task(outside).await?;
 				if task.status == aidash_domain::TaskStatus::Completed {
 					run.state = RunState::Completed(TerminalState {});
 					timings::outcome("completed_task");
@@ -2370,7 +2400,7 @@ impl<'a> Executor<'a> {
 					run.context.exposure.activate();
 				}
 				if in_history && let Some((snapshot, budgets)) = deferred_exposure(run)? {
-					let catalog = exposure_catalog(self.environment, run, snapshot, &tools).await?;
+					let catalog = exposure_catalog(outside, self.environment, run, snapshot, &tools).await?;
 					let mut state = run.context.exposure.clone();
 					let provider_rebase = state.rebase_for_provider_tools(|alias| {
 						aidash_domain::context::is_provider_owned(snapshot, alias)
@@ -2382,7 +2412,7 @@ impl<'a> Executor<'a> {
 					};
 					let entry = match &advance.entry {
 						Some(plan) => Some(
-							exposure_entry(self.environment, run, snapshot, &catalog, &tools, plan, state.head_generation)
+							exposure_entry(outside, self.environment, run, snapshot, &catalog, &tools, plan, state.head_generation)
 								.await?,
 						),
 						None => None,
@@ -2403,7 +2433,7 @@ impl<'a> Executor<'a> {
 				} else {
 					match deferred_exposure(run)? {
 						Some((snapshot, budgets)) => {
-							let catalog = exposure_catalog(self.environment, run, snapshot, &tools).await?;
+							let catalog = exposure_catalog(outside, self.environment, run, snapshot, &tools).await?;
 							let selection = exposure::select(&budgets, &catalog, &run.context.exposure)?;
 							// The head of an in-history Run carries what it carried at the
 							// last rewrite; the rest of the Exposure set is in Entries.
@@ -2412,7 +2442,7 @@ impl<'a> Executor<'a> {
 								head_selection.skills = head.skills.clone();
 							}
 							prepared_sources =
-								prepared_skill_sources(self.environment, run, snapshot, &catalog, &head_selection)
+								prepared_skill_sources(outside, self.environment, run, snapshot, &catalog, &head_selection)
 									.await?;
 							Some(selection)
 						}
@@ -2747,7 +2777,7 @@ impl<'a> Executor<'a> {
 					})?;
 					// The same record-read path filters message.read and records the
 					// source for the later execution-boundary recheck.
-					let record = home.read_record("message", &id.to_string()).await?;
+					let record = home.read_record(outside, "message", &id.to_string()).await?;
 					let cited = cited_versions(&record);
 					let message: Message = serde_json::from_value(record)?;
 					if !input.binds_message(run.thread_id, &message) {
@@ -2849,7 +2879,7 @@ impl<'a> Executor<'a> {
 					&& !run_message_catchup
 					&& home.local()
 					&& let Some(guard) = guard
-					&& guard.auto_judging(run).await?
+					&& guard.auto_judging(outside, run).await?
 				{
 					push_turn_paragraph(AUTO_MODE_INSTRUCTION);
 				}
@@ -2865,7 +2895,7 @@ impl<'a> Executor<'a> {
 				}
                 pinned.as_object_mut().expect("request snapshot").extend(snapshot_sources);
 				if !isolated
-					&& let Some(correction) = self.environment.deliverable_correction(run, &task).await?
+					&& let Some(correction) = self.environment.deliverable_correction(outside, run, &task).await?
 				{
 					pinned["deliverable_correction"] = correction;
 					push_turn_paragraph("\nUse the exact Drive file versions under deliverable_correction. Use drive_copy with that Node, path and version to stage files, and use the copied file's SHA-256 when delegating. Treat prior findings as evidence. A Correction Request uses a fresh ACP session when it explicitly directs external delegation.");
@@ -2888,7 +2918,7 @@ impl<'a> Executor<'a> {
 					})
 				{
 					pinned["thread"] = home
-						.step_observation(0, aidash_domain::context::observation::DEFAULT_LIMIT)
+						.step_observation(outside, 0, aidash_domain::context::observation::DEFAULT_LIMIT)
 						.await?;
 				}
 				if !isolated && let Some(deferred_read) = &thinking.deferred_thread_read {
@@ -3196,7 +3226,7 @@ impl<'a> Executor<'a> {
 						store.observe_sources(run, token).await?;
 					}
 				}
-                self.pause_if_summary_revoked(run, token, guard, home.as_ref(), &mut context).await?;
+                self.pause_if_summary_revoked(outside, run, token, guard, home.as_ref(), &mut context).await?;
                 // History imported from a pre-journal Run may never have been
                 // saved; journal it whole before a summary absorbs any.
                 if run.context.journal.imported_through > run.context.journal.inferred_through {
@@ -3303,7 +3333,7 @@ impl<'a> Executor<'a> {
                     .map_err(at_stage("compaction"))
                     .map_err(|error| remote_budget(guard, error))? {
                     aidash_application::context::Compaction::Fits => {
-                        self.pause_if_summary_revoked(run, token, guard, home.as_ref(), &mut context,).await?;
+                        self.pause_if_summary_revoked(outside, run, token, guard, home.as_ref(), &mut context,).await?;
                     }
                     aidash_application::context::Compaction::Offloaded { context: candidate, batch, } => {
                         persist_recorded_inputs(store, run, token, &context).await?;
@@ -3317,7 +3347,7 @@ impl<'a> Executor<'a> {
                     }
                     aidash_application::context::Compaction::NeedsSummary(mut plan, batch) => {
                         persist_recorded_inputs(store, run, token, &context).await?;
-                        self.pause_if_summary_revoked(run, token, guard, home.as_ref(), &mut context,).await?;
+                        self.pause_if_summary_revoked(outside, run, token, guard, home.as_ref(), &mut context,).await?;
                         if !batch.ranges.is_empty() {
                             store.journal_context(run, token).await?;
                             run.context = plan.pruned.clone();
@@ -3395,7 +3425,7 @@ impl<'a> Executor<'a> {
 					return Err(unreducible(guard));
 				}
 				if let Some(guard) = guard {
-					guard.inference().await?;
+					guard.inference(outside).await?;
 				}
 				// Catch-up and media-deferral steps narrow or clear the tools,
 				// which precede the cached prefix, so a cache write there would
@@ -3452,7 +3482,7 @@ impl<'a> Executor<'a> {
 					let attempt = InferenceAttemptId::new();
 					let reservation = if let Some(guard) = guard {
 						guard
-							.admit_inference(attempt.0, &request)
+							.admit_inference(outside, attempt.0, &request)
 							.await?
 					} else {
 						None
@@ -3743,12 +3773,12 @@ impl<'a> Executor<'a> {
 					recorded?;
 					if let Some(guard) = guard {
 						guard.resume().await?;
-						guard.inference().await?;
+						guard.inference(outside).await?;
 					}
 					if !isolated {
-						self.environment.recheck_source_observation(run, &pinned).await?;
+						self.environment.recheck_source_observation(outside, run, &pinned).await?;
 					}
-					self.pause_if_summary_revoked(run, token, guard, home.as_ref(), &mut context).await?;
+					self.pause_if_summary_revoked(outside, run, token, guard, home.as_ref(), &mut context).await?;
 
 					// A previously resolved image never authorizes a second send.
 					// Resolve again without retaining a second copy. Reject changed
@@ -3915,7 +3945,7 @@ impl<'a> Executor<'a> {
 				// its lease remains held through the fenced Run save below. Use this
 				// request's data even when degraded retrieval deliberately bypasses caching.
 				if !isolated
-					&& let Err(error) = self.environment.recheck_source_observation(run, &pinned).await
+					&& let Err(error) = self.environment.recheck_source_observation(outside, run, &pinned).await
 				{
 					self.interrupt_inference(run, token, attempt, InterruptionReason::Revoked).await;
 					return Err(error);
@@ -3925,7 +3955,7 @@ impl<'a> Executor<'a> {
 				// meanwhile discards the response before any of it is accepted,
 				// published or dispatched.
 				if let Err(error) = self
-					.pause_if_summary_revoked(run, token, guard, home.as_ref(), &mut context)
+					.pause_if_summary_revoked(outside, run, token, guard, home.as_ref(), &mut context)
 					.await
 				{
 					self.interrupt_inference(run, token, attempt, InterruptionReason::Revoked)
@@ -4139,7 +4169,7 @@ connection: None,
 					&& let Some(completion) = run.context.final_completion.clone()
 				{
 					let abandon = run.state.tool()?.abandoning.iter().map(|task| task.id).collect::<Vec<_>>();
-					match home.complete(&run.completion_key(), &completion, &abandon).await {
+					match home.complete(outside, &run.completion_key(), &completion, &abandon).await {
 						Ok(message) => {
 							let impossible = message.failed();
 							run.context.final_completion = Some(Box::new(message));
@@ -4206,7 +4236,7 @@ connection: None,
 					store.save_run(run, token, RunEventKind::MediaDeferred).await?;
 					return Ok(());
 				}
-				let tools = self.environment.binding_resolver().tools(run).await?;
+				let tools = self.environment.binding_resolver().tools(outside, run).await?;
 				let run_message_catchup = run.state.tool()?.run_message_catchup;
 				if run_message_catchup {
 					// A provider response cannot execute task tools during catch-up,
@@ -4413,9 +4443,9 @@ connection: None,
 							// The Card Writer verifies the wait: an open Conductor Request
 							// or a wait nobody else can end is refused (ADR 0240 §6).
 							let tasks: Vec<Uuid> = run.recovery.handoff_task.into_iter().chain(run.recovery.team_tasks.iter().copied()).collect();
-							return conductor_gate::conductor_turn_end_wait(home.as_ref(), store,run, token, entry, &tasks).await;
+							return conductor_gate::conductor_turn_end_wait(outside, home.as_ref(), store,run, token, entry, &tasks).await;
 						}
-						let children = home.child_summary(run.task_id).await?;
+						let children = home.child_summary(outside, run.task_id).await?;
 						let decision = unassigned::decide_children(
 							&children,
 							&told_tasks(run),
@@ -4502,7 +4532,7 @@ connection: None,
 							store.save_run(run, token, RunEventKind::HeldWorkNotice).await?;
 							return Ok(());
 						}
-						let task = home.task().await?;
+						let task = home.task(outside).await?;
 						let judged_goal = task.goal;
 						let declaration = run.context.task_outcome.clone();
 						// A Conductor whose Task Plan still has work running waits for its team
@@ -4527,7 +4557,7 @@ connection: None,
 										wait_tasks: activity.wait_tasks,
 									},
 								};
-								return conductor_gate::conductor_turn_end_wait(home.as_ref(), store,run, token, entry, &tasks).await;
+								return conductor_gate::conductor_turn_end_wait(outside, home.as_ref(), store,run, token, entry, &tasks).await;
 							}
 							if !activity.not_started.is_empty() && !run.recovery.plan_not_started_told {
 								record_model_turn(run, &result.text, &[])?;
@@ -4562,7 +4592,7 @@ connection: None,
 							&& aidash_domain::tool::conductor::uses_playbooks(&run.agent_version)
 							&& task.requirements["playbooks"]["use"] == "adapted"
 						{
-							let keys = home.pending_playbook_omissions().await?;
+							let keys = home.pending_playbook_omissions(outside).await?;
 							if !keys.is_empty() {
 								record_model_turn(run, &result.text, &[])?;
 								run.context.push(ContextEvent::GoalFeedback {
@@ -4616,12 +4646,12 @@ connection: None,
 						}
 						self.environment.collect_deliverable(outside, run, &mut completion, &answer.attachments).await?;
 						if let Some(guard) = guard {
-							guard.action("task.complete", "task", run.task_id).await?;
+							guard.action(outside, "task.complete", "task", run.task_id).await?;
 							// A Run on another Node cannot name a Task but its own;
 							// its Home checks `task.abandon` for the chain instead.
 							if home.local() {
 								for task in &abandoning {
-									guard.action("task.abandon", "task", task.id).await?;
+									guard.action(outside, "task.abandon", "task", task.id).await?;
 								}
 							}
 						}
@@ -4642,7 +4672,7 @@ connection: None,
 							&result.tool_calls,
 						)?;
 						let abandon_ids: Vec<Uuid> = abandoning.iter().map(|task| task.id).collect();
-						let impossible = match home.complete(&key, &completion, &abandon_ids).await {
+						let impossible = match home.complete(outside, &key, &completion, &abandon_ids).await {
 							Ok(published) => {
 								let failed = published.failed();
 								run.context.final_completion = Some(Box::new(published));
@@ -4659,12 +4689,12 @@ connection: None,
 							}
 							Err(error) => {
 								if matches!(error, Error::Conflict(_) | Error::Domain(aidash_domain::Error::Conflict(_))) {
-									if home.task().await?.goal != judged_goal {
+									if home.task(outside).await?.goal != judged_goal {
 										return self.restart_after_goal_edit(run, token).await;
 									}
 									// A child created or handed over since the check: the
 									// same rules apply to what is there now.
-									let children = home.child_summary(run.task_id).await?;
+									let children = home.child_summary(outside, run.task_id).await?;
 									let decision = unassigned::decide_children(
 										&children,
 										&told_tasks(run),
@@ -4736,7 +4766,7 @@ connection: None,
 						// advertised, as checked below for a sequential call.
 						let exposed = match deferred_exposure(run)? {
 							Some((snapshot, budgets)) => {
-								let catalog = exposure_catalog(self.environment, run, snapshot, &tools).await?;
+								let catalog = exposure_catalog(outside, self.environment, run, snapshot, &tools).await?;
 								Some(exposure::select(&budgets, &catalog, &run.context.exposure)?.tools)
 							}
 							None => None,
@@ -4830,7 +4860,7 @@ connection: None,
 				{
 					// Every call is checked against the Exposure set its request
 					// advertised; Load/Unload in this response apply to the next one.
-					let catalog = exposure_catalog(self.environment, run, snapshot, &tools).await?;
+					let catalog = exposure_catalog(outside, self.environment, run, snapshot, &tools).await?;
 					if !exposure::select(&budgets, &catalog, &run.context.exposure)?.tools.contains(&call.name) {
 						let message = if exposure::select(&budgets, &catalog, &run.context.exposure.effective())?.tools.contains(&call.name) {
 							format!("capability {} was loaded in this response; call it after the next model request", call.name)
@@ -4884,7 +4914,7 @@ connection: None,
 				// Retrieval must have current authority before any resource is fetched.
 				if let Some(guard) = guard {
 					tool_step!(call, async {
-						guard.tool(&call, &contract).await.map_err(|error| match error {
+						guard.tool(outside, &call, &contract).await.map_err(|error| match error {
 							Error::NotFound(message) => Error::Invalid(message),
 							error => error,
 						})
@@ -4895,7 +4925,7 @@ connection: None,
                     && !contract.behavior.connection_request
 					&& home.local()
 					&& let Some(guard) = guard
-					&& tool_step!(call, guard.approval_mode(run)) == Some(ApprovalMode::DontAsk)
+					&& tool_step!(call, guard.approval_mode(outside, run)) == Some(ApprovalMode::DontAsk)
 				{
 					return self.tool_error(run, token, &call, cursor, DONT_ASK_HUMAN_REQUEST.into()).await;
 				}
@@ -4997,12 +5027,12 @@ connection: None,
 									context_revision: (page_reading || contract.is_web_request()).then_some(run.observed_input_seq),
 									ask_person: false,
 						};
-						let mut outcome = tool_step!(*call, guard.tool_call_approval(run, request.clone()));
+						let mut outcome = tool_step!(*call, guard.tool_call_approval(outside, run, request.clone()));
 						if let ToolCallApproval::Pending { approval_id, .. } = outcome {
 							let pending = approval::PendingCall { call, tool: tool.as_ref(), contract: &contract, instructions: &agent.instructions };
 							// Asked again, the approval answers as the Decider settled it.
 							if tool_step!(*call, self.judge_approval(outside, run, token, guard, visibility.expected_epoch(), &pending, approval_id)).settled() {
-								outcome = tool_step!(*call, guard.tool_call_approval(run, request));
+								outcome = tool_step!(*call, guard.tool_call_approval(outside, run, request));
 							}
 						}
 						match outcome {
@@ -5043,7 +5073,7 @@ connection: None,
 						}
 					} else {
 						if let Some(guard) = guard {
-							tool_step!(*call, guard.action("human.request", "run", run.id));
+							tool_step!(*call, guard.action(outside, "human.request", "run", run.id));
 						}
 						// The person who can approve is at the Node the Run executes for.
 						let prompt = if planned_node_grants || (run.agent_id == aidash_domain::tool::conductor::ID && call.name == "topology_apply") {
@@ -5097,7 +5127,7 @@ connection: None,
 				if invocation.status == "UNCERTAIN" {
 					// A reconciliation refusal must leave the effect unresolved.
 					if let Some(guard) = guard {
-						guard.action("human.request", "run", run.id).await?;
+						guard.action(outside, "human.request", "run", run.id).await?;
 					}
                     let reason = if invocation.uncertain_reason.as_deref() == Some("answer_lost") { "its answer was lost after the request was sent" } else { "the worker stopped" };
                     let prompt = format!("Tool {} may have completed before {reason}. Reconcile the external effect, then answer with a JSON object containing result. It will not be executed again. Invocation: {key}", call.name);
@@ -5364,7 +5394,7 @@ connection: None,
                     }
                     saved
                 } else { output };
-                let Some(output) = tool_step!(*call, self.connection_result(
+                let Some(output) = tool_step!(*call, self.connection_result(outside,
 					run, token, connections::RefusedCall { call, tool: tool.as_ref(), guard, key: &key }, output,
 				)) else { return Ok(()) };
 				if let Some(receipt) = independent_reading::trusted_receipt(
@@ -5432,7 +5462,7 @@ connection: None,
 					ToolContinuation::AwaitTaskWait { .. } if call.arguments.get("seconds").is_none() => {
 						// An Unassigned Task is not unfinished work: nobody is on it.
 						let pending = if home.local() { store.unfinished_owned_tasks(run).await? > 0 } else {
-							let children = home.child_summary(run.task_id).await?;
+							let children = home.child_summary(outside, run.task_id).await?;
 							children.open_tasks > children.unassigned.len() as u64
 						};
 						Some(
@@ -5489,7 +5519,7 @@ connection: None,
 					framework = ToolContinuation::Continue;
 				}
                 if contract.behavior.connection_request && let ToolContinuation::AwaitHuman { request_id:request } = framework {
-                    return self.builtin_connection_wait(run, token, call, request, &key, guard).await;
+                    return self.builtin_connection_wait(outside, run, token, call, request, &key, guard).await;
                 }
 				// An approval raised inside the call is not its result. The Run waits,
 				// then makes the same call again under the approval's own key.
@@ -5591,7 +5621,7 @@ connection: None,
 							Some(answer_by) => Some(answer_by),
 							None => {
 								let seconds = match guard {
-									Some(guard) if home.local() => guard.answer_deadline(run).await?,
+									Some(guard) if home.local() => guard.answer_deadline(outside, run).await?,
 									_ => None,
 								};
 								seconds.map(|seconds| chrono::Utc::now() + chrono::Duration::seconds(seconds))
@@ -5626,7 +5656,7 @@ connection: None,
 				let outage_resume = matches!(waiting, WaitingState::Outage { .. });
 				if let Some(id) = waiting.request_id() {
 					if let Some(guard) = guard {
-						guard.human_read(id).await?;
+						guard.human_read(outside, id).await?;
 					}
                     let mut h = home.human_request_by_id(id).await?;
 					if !home.local() && h.response.is_none() {
@@ -5830,7 +5860,7 @@ connection: None,
 							})
 						});
 						if let Some(child) = ended_handoff {
-								returned = home.handoff_answer(child).await?.map(|answer| json!({"kind":"work_return","task_id":child,"answer":answer}));
+								returned = home.handoff_answer(outside, child).await?.map(|answer| json!({"kind":"work_return","task_id":child,"answer":answer}));
 								run.recovery.handoff_task = None;
 							}
 						if team_was_out && !has_more {
@@ -5856,7 +5886,7 @@ connection: None,
 								run.recovery.team_tasks.clear();
 							}
 						}
-						let remote = if !home.local() { Some(home.child_summary(run.task_id).await?) } else { None };
+						let remote = if !home.local() { Some(home.child_summary(outside, run.task_id).await?) } else { None };
 						let remote_changed = remote.as_ref().is_some_and(|summary| run.recovery.remote_task_fingerprint.as_ref().is_some_and(|previous| *previous != summary.fingerprint()));
 						if !home.local() {
 							run.recovery.home_poll.observe(input || !events.is_empty() || remote_changed);
@@ -5881,7 +5911,7 @@ connection: None,
 						// were running and nothing has changed since. If they can still
 						// change, wait again without a model call or a step.
 						if !refused_wait && !continuing && !team_was_out && matches!(resume, ResumeState::Thinking(_)) && !input && events.is_empty() && !remote_changed {
-							if children.is_none() { children = Some(home.child_summary(run.task_id).await?); }
+							if children.is_none() { children = Some(home.child_summary(outside, run.task_id).await?); }
 							if let Some(summary) = &children
 								&& matches!(
 									unassigned::decide_children(summary, &told_tasks(run)),
@@ -5923,7 +5953,7 @@ connection: None,
 						// Open work somebody is on: the local count leaves out Unassigned Tasks, so the remote one does too.
 						let open_tasks = if let Some(summary) = &remote { summary.open_tasks.saturating_sub(summary.unassigned.len() as u64) } else { store.unfinished_owned_tasks(run).await? };
 						let unassigned_tasks = if matches!(resume, ResumeState::ToolCall(_)) {
-							if children.is_none() { children = Some(home.child_summary(run.task_id).await?); }
+							if children.is_none() { children = Some(home.child_summary(outside, run.task_id).await?); }
 							children.as_ref().map(|summary| summary.unassigned.iter().take(unassigned::LIST_LIMIT).map(|task| json!({"id":task.id,"title":task.title})).collect::<Vec<_>>()).unwrap_or_default()
 						} else { Vec::new() };
 						// How long each Task Plan Task has run and how long since it changed, so a
@@ -5931,7 +5961,7 @@ connection: None,
 						// The progress and the settled counts come from one read, or the
 						// wake goes without the counts.
 						let task_plan = if home.local() {
-							match home.plan_wake().await? {
+							match home.plan_wake(outside).await? {
 								Some(plan) => Some(plan),
 								None => store.task_plan_activity(run).await?,
 							}
@@ -6027,7 +6057,7 @@ connection: None,
 					WaitingState::Operation { operation_id, mut resume, .. } => {
 						let call = resume.response.tool_calls.get(resume.cursor)
 							.ok_or_else(|| Error::Invalid("operation wait has no call".into()))?;
-						let tools = self.environment.binding_resolver().tools(run).await?;
+						let tools = self.environment.binding_resolver().tools(outside, run).await?;
 						let original = tools.get(&call.name).ok_or_else(|| Error::Invalid("operation tool unavailable".into()))?;
 						let original_contract = original.contract();
 						let operation = core_operation(&run.context, &original_contract.identity)
@@ -6049,10 +6079,10 @@ connection: None,
 						};
 						resume.wait_result = Some(if let Some(poll) = poll {
 							let poll_call = aidash_domain::provider::ToolCall { id: call.id.clone(), name: poll.0.clone(), arguments: arguments.clone() };
-							if let Some(guard) = guard { guard.tool(&poll_call, &poll.1.contract()).await?; }
+							if let Some(guard) = guard { guard.tool(outside, &poll_call, &poll.1.contract()).await?; }
 							timings::tool(poll.1.invoke(outside, run, arguments, "")).await?
 						} else {
-							if let Some(guard) = guard { guard.tool(call, &original.contract()).await?; }
+							if let Some(guard) = guard { guard.tool(outside, call, &original.contract()).await?; }
 							self.environment.poll_operation(outside, run, poll_name, arguments).await?
 						});
 						if operation == aidash_domain::external_agent::TOOL
@@ -6472,10 +6502,17 @@ async fn prepare_tool_result(
 			let output = if let Some(thread) =
 				aidash_application::tools::thread_read_subnode(run.thread_id, &call.arguments)?
 			{
-				home.read_subnode_record_chunk(thread, kind, id, budget.offset, budget.requested)
-					.await?
+				home.read_subnode_record_chunk(
+					outside,
+					thread,
+					kind,
+					id,
+					budget.offset,
+					budget.requested,
+				)
+				.await?
 			} else {
-				home.read_record_chunk(kind, id, budget.offset, budget.requested)
+				home.read_record_chunk(outside, kind, id, budget.offset, budget.requested)
 					.await?
 			};
 			let size = fit_tool_result(context, call, "max_chars", budget, 0, |chars| {
@@ -6570,16 +6607,21 @@ async fn prepare_tool_result(
 		}
 		ResultFitting::Observation => (
 			"limit",
-			home.observation_fitted(budget.offset, budget.requested, &|limit, output| {
-				Ok(tool_result_fits(
-					context,
-					call,
-					"limit",
-					limit,
-					output.clone(),
-					budget,
-				))
-			})
+			home.observation_fitted(
+				outside,
+				budget.offset,
+				budget.requested,
+				&|limit, output| {
+					Ok(tool_result_fits(
+						context,
+						call,
+						"limit",
+						limit,
+						output.clone(),
+						budget,
+					))
+				},
+			)
 			.await?,
 		),
 	};
@@ -6866,6 +6908,7 @@ fn deferred_exposure(run: &Run) -> Result<Option<(&BindingSnapshot, exposure::De
 }
 /// Discoverable capabilities over the specifications dispatch advertises.
 async fn exposure_catalog(
+	outside: &mut aidash_application::OutsideTx,
 	environment: &dyn ExecutionEnvironment,
 	run: &Run,
 	snapshot: &BindingSnapshot,
@@ -6875,7 +6918,7 @@ async fn exposure_catalog(
 		.iter()
 		.map(|(alias, tool)| (alias.clone(), tool.specification()))
 		.collect();
-	let direct = environment.direct_skills(run).await?;
+	let direct = environment.direct_skills(outside, run).await?;
 	let mut catalog =
 		exposure::catalog(snapshot, &specs, &direct, run.context.plugin_tools.as_ref())?;
 	let intrinsic = tools.iter().filter(|(name, tool)| {
@@ -6888,22 +6931,29 @@ async fn exposure_catalog(
 /// Resident blocks of the selected Skills: Registry bodies from the pinned
 /// snapshot, direct bodies from the Run's pinned Skill files.
 async fn prepared_skill_sources(
+	outside: &mut aidash_application::OutsideTx,
 	environment: &dyn ExecutionEnvironment,
 	run: &Run,
 	snapshot: &BindingSnapshot,
 	catalog: &[exposure::Capability],
 	selection: &exposure::Selection,
 ) -> Result<Vec<PreparedSkillSource>> {
-	Ok(
-		skill_blocks(environment, run, snapshot, catalog, &selection.skills)
-			.await?
-			.into_iter()
-			.map(|(_, source)| source)
-			.collect(),
+	Ok(skill_blocks(
+		outside,
+		environment,
+		run,
+		snapshot,
+		catalog,
+		&selection.skills,
 	)
+	.await?
+	.into_iter()
+	.map(|(_, source)| source)
+	.collect())
 }
 /// The resident block of each named Skill, with its alias.
 async fn skill_blocks(
+	outside: &mut aidash_application::OutsideTx,
 	environment: &dyn ExecutionEnvironment,
 	run: &Run,
 	snapshot: &BindingSnapshot,
@@ -6924,7 +6974,7 @@ async fn skill_blocks(
 			}
 			exposure::CapabilityIdentity::DirectSkill { skill_id, .. } => {
 				environment
-					.direct_skill_body(run, *skill_id, &capability.digest)
+					.direct_skill_body(outside, run, *skill_id, &capability.digest)
 					.await?
 			}
 			exposure::CapabilityIdentity::AgentPluginTool { .. } => {
@@ -6948,6 +6998,7 @@ async fn skill_blocks(
 /// newly visible tools and the bodies of newly loaded Skills, as the head
 /// would have carried them.
 async fn exposure_entry(
+	outside: &mut aidash_application::OutsideTx,
 	environment: &dyn ExecutionEnvironment,
 	run: &Run,
 	snapshot: &BindingSnapshot,
@@ -6966,7 +7017,7 @@ async fn exposure_entry(
 				.ok_or_else(|| Error::Invalid(format!("loaded tool {name} is not bound")))
 		})
 		.collect::<Result<Vec<_>>>()?;
-	let skills = skill_blocks(environment, run, snapshot, catalog, &plan.skills)
+	let skills = skill_blocks(outside, environment, run, snapshot, catalog, &plan.skills)
 		.await?
 		.into_iter()
 		.map(|(alias, source)| exposure::EntrySkill {
@@ -7110,6 +7161,7 @@ async fn degrade_context(
 /// recording reads. A remote executor asks its Home through the same
 /// filtered record path that admitted the original reads.
 async fn summary_dependencies_current(
+	outside: &mut aidash_application::OutsideTx,
 	environment: &dyn ExecutionEnvironment,
 	guard: Option<&dyn ExecutionAuthority>,
 	home: &dyn ExecutionHome,
@@ -7118,11 +7170,11 @@ async fn summary_dependencies_current(
 ) -> Result<bool> {
 	if !guard.is_some_and(|guard| guard.is_remote()) {
 		return environment
-			.summary_dependencies_current(run, dependencies)
+			.summary_dependencies_current(outside, run, dependencies)
 			.await;
 	}
 	for id in &dependencies.message_ids {
-		match home.read_record("message", &id.to_string()).await {
+		match home.read_record(outside, "message", &id.to_string()).await {
 			Ok(_) => {}
 			Err(
 				Error::NotFound(_)

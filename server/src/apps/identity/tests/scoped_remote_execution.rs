@@ -799,7 +799,12 @@ async fn direct_thread_attachment_fetch_checks_mapping_and_grant(#[future(awt)] 
 	let (status, message) = request(&p.aa, &p.token, "POST", &format!("/api/threads/{thread}/channel-messages"), json!({"content":"remote image", "idempotency_key":Uuid::new_v4(), "attachment_ids":[attachment["id"]]})).await;
 	assert_eq!(status, 200, "{message}");
 	let home = Home::new(p.b.clone(), p.run().await);
-	let observation = home.observation(0, 20).await.unwrap();
+	let observation =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			home.observation(outside, 0, 20).await
+		}))
+		.await
+		.unwrap();
 	assert!(
 		observation["messages"]
 			.as_array()
@@ -3982,7 +3987,12 @@ async fn a_remote_grant_run_hands_its_child_on_to_a_third_node_through_its_home(
 		assert!(binding.excluded_reason.is_none(), "{operation}");
 	}
 	let home = Home::new(p.b.clone(), run);
-	let cards = home.discover_cards(&Default::default()).await.unwrap();
+	let cards =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			home.discover_cards(outside, &Default::default()).await
+		}))
+		.await
+		.unwrap();
 	assert!(
 		cards
 			.agents
@@ -3990,27 +4000,34 @@ async fn a_remote_grant_run_hands_its_child_on_to_a_third_node_through_its_home(
 			.any(|card| card.node_id == third.to_string()),
 		"{cards:?}"
 	);
-	let child = home
-		.create_task(
-			"multi-hop-child",
-			&NewTask {
-				task_model: None,
-				title: "Multi-hop child".into(),
-				description: "Handed on to a third Node".into(),
-				goal: None,
-				requirements: json!({}),
-				dependencies: vec![],
-				parent_id: Some(p.task),
-			},
-		)
+	let child =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			home.create_task(
+				outside,
+				"multi-hop-child",
+				&NewTask {
+					task_model: None,
+					title: "Multi-hop child".into(),
+					description: "Handed on to a third Node".into(),
+					goal: None,
+					requirements: json!({}),
+					dependencies: vec![],
+					parent_id: Some(p.task),
+				},
+			)
+			.await
+		}))
 		.await
 		.unwrap();
 	let agent = EntityRef {
 		id: "research".into(),
 		version: "1.0.0".into(),
 	};
-	let delegation = home
-		.delegate_with_key("multi-hop", child.id, &third.to_string(), &agent)
+	let delegation =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			home.delegate_with_key(outside, "multi-hop", child.id, &third.to_string(), &agent)
+				.await
+		}))
 		.await
 		.unwrap();
 	assert_eq!(delegation.task_id, child.id);
@@ -4048,8 +4065,11 @@ async fn a_remote_grant_run_hands_its_child_on_to_a_third_node_through_its_home(
 	.unwrap();
 	assert!(output);
 	// A retry reuses the grant the first call prepared.
-	let again = home
-		.delegate_with_key("multi-hop", child.id, &third.to_string(), &agent)
+	let again =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			home.delegate_with_key(outside, "multi-hop", child.id, &third.to_string(), &agent)
+				.await
+		}))
 		.await
 		.unwrap();
 	assert_eq!(again.node_id, delegation.node_id);
@@ -4087,19 +4107,23 @@ async fn a_hop_through_an_executor_the_home_does_not_know_is_refused(
 			.unwrap();
 	common::approve_agent_on(&p.a, "acme", &research, &third).await;
 	let home = Home::new(p.b.clone(), p.run().await);
-	let child = home
-		.create_task(
-			"unknown-executor-child",
-			&NewTask {
-				task_model: None,
-				title: "Unknown executor child".into(),
-				description: "Handed on".into(),
-				goal: None,
-				requirements: json!({}),
-				dependencies: vec![],
-				parent_id: Some(p.task),
-			},
-		)
+	let child =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			home.create_task(
+				outside,
+				"unknown-executor-child",
+				&NewTask {
+					task_model: None,
+					title: "Unknown executor child".into(),
+					description: "Handed on".into(),
+					goal: None,
+					requirements: json!({}),
+					dependencies: vec![],
+					parent_id: Some(p.task),
+				},
+			)
+			.await
+		}))
 		.await
 		.unwrap();
 	// The Home forgets the receiver's executor. `common::replace_policy` keeps
@@ -4132,9 +4156,18 @@ async fn a_hop_through_an_executor_the_home_does_not_know_is_refused(
 		version: "1.0.0".into(),
 	};
 	assert!(
-		home.delegate_with_key("unknown-executor", child.id, &third.to_string(), &agent)
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			home.delegate_with_key(
+				outside,
+				"unknown-executor",
+				child.id,
+				&third.to_string(),
+				&agent,
+			)
 			.await
-			.is_err()
+		}))
+		.await
+		.is_err()
 	);
 	let grants: i64 =
 		sqlx::query_scalar("SELECT COUNT(*) FROM authorization_remote_grants WHERE task_id = $1")
@@ -4158,19 +4191,23 @@ async fn a_remote_grant_runs_task_delegate_call_hands_its_child_to_its_home(
 	p.list_onward_tools().await;
 	let run = p.run().await;
 	let home = Home::new(p.b.clone(), run.clone());
-	let child = home
-		.create_task(
-			"tool-hop-child",
-			&NewTask {
-				task_model: None,
-				title: "Tool hop child".into(),
-				description: "Handed on by the model".into(),
-				goal: None,
-				requirements: json!({}),
-				dependencies: vec![],
-				parent_id: Some(p.task),
-			},
-		)
+	let child =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			home.create_task(
+				outside,
+				"tool-hop-child",
+				&NewTask {
+					task_model: None,
+					title: "Tool hop child".into(),
+					description: "Handed on by the model".into(),
+					goal: None,
+					requirements: json!({}),
+					dependencies: vec![],
+					parent_id: Some(p.task),
+				},
+			)
+			.await
+		}))
 		.await
 		.unwrap();
 	let pending = common::tool_pending(
@@ -4241,19 +4278,23 @@ async fn an_onward_hop_is_refused_when_an_agent_in_the_chain_may_not_delegate(
 			.unwrap();
 	common::approve_agent_on(&p.a, "acme", &research, &third).await;
 	let home = Home::new(p.b.clone(), p.run().await);
-	let child = home
-		.create_task(
-			"chain-child",
-			&NewTask {
-				task_model: None,
-				title: "Chain child".into(),
-				description: "Handed on".into(),
-				goal: None,
-				requirements: json!({}),
-				dependencies: vec![],
-				parent_id: Some(p.task),
-			},
-		)
+	let child =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			home.create_task(
+				outside,
+				"chain-child",
+				&NewTask {
+					task_model: None,
+					title: "Chain child".into(),
+					description: "Handed on".into(),
+					goal: None,
+					requirements: json!({}),
+					dependencies: vec![],
+					parent_id: Some(p.task),
+				},
+			)
+			.await
+		}))
 		.await
 		.unwrap();
 	if denied {
@@ -4271,14 +4312,22 @@ async fn an_onward_hop_is_refused_when_an_agent_in_the_chain_may_not_delegate(
 		common::replace_policy(&p.a.store, "acme", bundle).await;
 	}
 	// The grant's own commands pass the chain's checks either way.
-	let read = home.read_record("task", &child.id.to_string()).await;
+	let read =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			home.read_record(outside, "task", &child.id.to_string())
+				.await
+		}))
+		.await;
 	assert!(read.is_ok(), "{read:?}");
 	let agent = EntityRef {
 		id: "research".into(),
 		version: "1.0.0".into(),
 	};
-	let handed = home
-		.delegate_with_key("chain-hop", child.id, &third.to_string(), &agent)
+	let handed =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			home.delegate_with_key(outside, "chain-hop", child.id, &third.to_string(), &agent)
+				.await
+		}))
 		.await;
 	assert_eq!(handed.is_err(), denied, "{handed:?}");
 	let grants: i64 =
@@ -4315,27 +4364,40 @@ async fn a_repeated_onward_delegation_answers_its_first_delegation_after_the_tar
 			.unwrap();
 	common::approve_agent_on(&p.a, "acme", &research, &third).await;
 	let home = Home::new(p.b.clone(), p.run().await);
-	let child = home
-		.create_task(
-			"replayed-child",
-			&NewTask {
-				task_model: None,
-				title: "Replayed child".into(),
-				description: "Handed on once".into(),
-				goal: None,
-				requirements: json!({}),
-				dependencies: vec![],
-				parent_id: Some(p.task),
-			},
-		)
+	let child =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			home.create_task(
+				outside,
+				"replayed-child",
+				&NewTask {
+					task_model: None,
+					title: "Replayed child".into(),
+					description: "Handed on once".into(),
+					goal: None,
+					requirements: json!({}),
+					dependencies: vec![],
+					parent_id: Some(p.task),
+				},
+			)
+			.await
+		}))
 		.await
 		.unwrap();
 	let agent = EntityRef {
 		id: "research".into(),
 		version: "1.0.0".into(),
 	};
-	let first = home
-		.delegate_with_key("replayed-hop", child.id, &third.to_string(), &agent)
+	let first =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			home.delegate_with_key(
+				outside,
+				"replayed-hop",
+				child.id,
+				&third.to_string(),
+				&agent,
+			)
+			.await
+		}))
 		.await
 		.unwrap();
 	// The third Node's executor claims the child, so it is no longer open.
@@ -4359,8 +4421,17 @@ async fn a_repeated_onward_delegation_answers_its_first_delegation_after_the_tar
 	.unwrap();
 	tx.commit().await.unwrap();
 	assert_eq!(claimed, 1);
-	let again = home
-		.delegate_with_key("replayed-hop", child.id, &third.to_string(), &agent)
+	let again =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			home.delegate_with_key(
+				outside,
+				"replayed-hop",
+				child.id,
+				&third.to_string(),
+				&agent,
+			)
+			.await
+		}))
 		.await
 		.unwrap();
 	assert_eq!(json!(again), json!(first));
@@ -4371,8 +4442,11 @@ async fn a_repeated_onward_delegation_answers_its_first_delegation_after_the_tar
 			.await
 			.unwrap();
 	assert_eq!(grants, 1);
-	let other = home
-		.delegate_with_key("replayed-hop", child.id, &node_of(&p.b), &agent)
+	let other =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			home.delegate_with_key(outside, "replayed-hop", child.id, &node_of(&p.b), &agent)
+				.await
+		}))
 		.await;
 	assert!(other.is_err(), "{other:?}");
 	p.close().await;
@@ -4462,28 +4536,41 @@ async fn another_tenants_node_wakes_only_a_trigger_that_names_it(#[future(awt)] 
 async fn a_hop_needs_both_lists_to_name_the_tool(#[future(awt)] scoped_pair: Pair) {
 	let p = scoped_pair;
 	let home = Home::new(p.b.clone(), p.run().await);
-	assert!(home.discover_cards(&Default::default()).await.is_err());
-	let child = home
-		.create_task(
-			"unlisted-hop-child",
-			&NewTask {
-				task_model: None,
-				title: "Unlisted hop child".into(),
-				description: "Not handed on".into(),
-				goal: None,
-				requirements: json!({}),
-				dependencies: vec![],
-				parent_id: Some(p.task),
-			},
-		)
+	assert!(
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			home.discover_cards(outside, &Default::default()).await
+		}))
+		.await
+		.is_err()
+	);
+	let child =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			home.create_task(
+				outside,
+				"unlisted-hop-child",
+				&NewTask {
+					task_model: None,
+					title: "Unlisted hop child".into(),
+					description: "Not handed on".into(),
+					goal: None,
+					requirements: json!({}),
+					dependencies: vec![],
+					parent_id: Some(p.task),
+				},
+			)
+			.await
+		}))
 		.await
 		.unwrap();
 	let agent = EntityRef {
 		id: "research".into(),
 		version: "1.0.0".into(),
 	};
-	let refused = home
-		.delegate_with_key("unlisted-hop", child.id, &node_of(&p.a), &agent)
+	let refused =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			home.delegate_with_key(outside, "unlisted-hop", child.id, &node_of(&p.a), &agent)
+				.await
+		}))
 		.await;
 	assert!(refused.is_err(), "{refused:?}");
 	assert!(
@@ -4506,19 +4593,23 @@ async fn a_remote_grant_run_hands_its_child_back_to_its_homes_own_node(
 	let p = scoped_pair;
 	p.list_onward_tools().await;
 	let home = Home::new(p.b.clone(), p.run().await);
-	let child = home
-		.create_task(
-			"scoped-child-create",
-			&NewTask {
-				task_model: None,
-				title: "Scoped delegated child".into(),
-				description: "Created under a remote run".into(),
-				goal: None,
-				requirements: json!({}),
-				dependencies: vec![],
-				parent_id: Some(p.task),
-			},
-		)
+	let child =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			home.create_task(
+				outside,
+				"scoped-child-create",
+				&NewTask {
+					task_model: None,
+					title: "Scoped delegated child".into(),
+					description: "Created under a remote run".into(),
+					goal: None,
+					requirements: json!({}),
+					dependencies: vec![],
+					parent_id: Some(p.task),
+				},
+			)
+			.await
+		}))
 		.await
 		.unwrap();
 	let agent = EntityRef {
@@ -4527,10 +4618,20 @@ async fn a_remote_grant_run_hands_its_child_back_to_its_homes_own_node(
 	};
 	// The second call is the durable replay of the first.
 	for _ in 0..2 {
-		let delegation = home
-			.delegate_with_key("scoped-child-delegate", child.id, &node_of(&p.a), &agent)
-			.await
-			.unwrap();
+		let delegation = aidash_server::database::run_owner(aidash_server::database::run_root(
+			async |outside| {
+				home.delegate_with_key(
+					outside,
+					"scoped-child-delegate",
+					child.id,
+					&node_of(&p.a),
+					&agent,
+				)
+				.await
+			},
+		))
+		.await
+		.unwrap();
 		assert_eq!(delegation.task_id, child.id);
 	}
 	assert_eq!(
@@ -10355,7 +10456,12 @@ async fn node_deletion_blocks_cached_home_but_preserves_exact_finalization(
 	let text = run.state.tool().unwrap().response.text.clone();
 	assert!(run.state.tool().unwrap().response.tool_calls.is_empty());
 	let home = Home::new(p.b.clone(), run.clone());
-	let task = home.task().await.unwrap();
+	let task =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			home.task(outside).await
+		}))
+		.await
+		.unwrap();
 	let artifact =
 		aidash_domain::deliverable::Completion::new(task.id, &run.completion_key(), text, None);
 	run.context.final_completion = Some(Box::new(artifact.clone()));
@@ -10410,16 +10516,22 @@ async fn node_deletion_blocks_cached_home_but_preserves_exact_finalization(
 			.unwrap()
 	);
 	assert!(
-		home.message("post-restore-fresh", "must never appear")
-			.await
-			.is_err()
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			home.message(outside, "post-restore-fresh", "must never appear")
+				.await
+		}))
+		.await
+		.is_err()
 	);
 	let mut different = artifact.clone();
 	different.text = "a new answer".into();
 	assert!(
-		home.complete(&format!("{}:complete", run.id), &different, &[])
-			.await
-			.is_err()
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			home.complete(outside, &format!("{}:complete", run.id), &different, &[])
+				.await
+		}))
+		.await
+		.is_err()
 	);
 	let endpoint: String = sqlx::query_scalar(
 		&Query::select()
@@ -11615,9 +11727,16 @@ async fn node_deletion_fences_old_home_grant_after_decided_recovery(
 			.complete
 	);
 	assert!(
-		home.message("fresh-after-atomic-restore", "must not be admitted")
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			home.message(
+				outside,
+				"fresh-after-atomic-restore",
+				"must not be admitted",
+			)
 			.await
-			.is_err()
+		}))
+		.await
+		.is_err()
 	);
 	// History remains readable; cancellation maintenance has not changed the Task.
 	let snapshot =

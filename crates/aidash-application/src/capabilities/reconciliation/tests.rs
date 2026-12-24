@@ -354,15 +354,6 @@ impl OperationReconciliationScope for Scope {
 		self.repository.call("upload_files")?;
 		Ok(self.repository.0.lock().unwrap().files.clone())
 	}
-	async fn read_chunk(&mut self, _: &MountedFile, _: u64) -> Result<Vec<u8>> {
-		self.repository.call("read_chunk")?;
-		let mut trace = self.repository.0.lock().unwrap();
-		Ok(if trace.chunks.is_empty() {
-			vec![]
-		} else {
-			trace.chunks.remove(0)
-		})
-	}
 	async fn record_external_agent_history(
 		&mut self,
 		run: Uuid,

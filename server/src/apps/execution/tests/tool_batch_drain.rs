@@ -153,7 +153,11 @@ struct DelayedBatchEnv<'env, 'inner> {
 
 #[async_trait]
 impl BindingResolver for DelayedBatchEnv<'_, '_> {
-	async fn tools(&self, _run: &Run) -> Result<Tools> {
+	async fn tools(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: &Run,
+	) -> Result<Tools> {
 		Ok(BTreeMap::from([(
 			"file_read".to_owned(),
 			Arc::clone(&self.tool),
@@ -216,21 +220,35 @@ impl ExecutionEnvironment for DelayedBatchEnv<'_, '_> {
 			.await
 	}
 
-	async fn recheck_source_observation(&self, run: &Run, content: &Value) -> Result<()> {
-		self.inner.recheck_source_observation(run, content).await
+	async fn recheck_source_observation(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		content: &Value,
+	) -> Result<()> {
+		self.inner
+			.recheck_source_observation(outside, run, content)
+			.await
 	}
 
-	async fn direct_skills(&self, run: &Run) -> Result<Vec<aidash_domain::exposure::DirectSkill>> {
-		self.inner.direct_skills(run).await
+	async fn direct_skills(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+	) -> Result<Vec<aidash_domain::exposure::DirectSkill>> {
+		self.inner.direct_skills(outside, run).await
 	}
 
 	async fn direct_skill_body(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		skill_id: Uuid,
 		digest: &str,
 	) -> Result<Option<String>> {
-		self.inner.direct_skill_body(run, skill_id, digest).await
+		self.inner
+			.direct_skill_body(outside, run, skill_id, digest)
+			.await
 	}
 
 	async fn source_revision(
@@ -247,18 +265,22 @@ impl ExecutionEnvironment for DelayedBatchEnv<'_, '_> {
 
 	async fn retrieval_scope(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 	) -> Result<aidash_domain::context::sources::RetrievalScope> {
-		self.inner.retrieval_scope(run).await
+		self.inner.retrieval_scope(outside, run).await
 	}
 
 	async fn source_retrieval_key(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		bindings: &str,
 		frame: ContextSourceFrame<'_>,
 	) -> Result<aidash_domain::context::sources::RetrievalKey> {
-		self.inner.source_retrieval_key(run, bindings, frame).await
+		self.inner
+			.source_retrieval_key(outside, run, bindings, frame)
+			.await
 	}
 
 	async fn run_message_limit(&self, run: &Run) -> Result<usize> {
@@ -277,9 +299,14 @@ impl ExecutionEnvironment for DelayedBatchEnv<'_, '_> {
 		self.inner.require_terminal_safe_delivery(run).await
 	}
 
-	async fn transition_terminal_run_messages(&self, run: &Run, status: TaskStatus) -> Result<()> {
+	async fn transition_terminal_run_messages(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		status: TaskStatus,
+	) -> Result<()> {
 		self.inner
-			.transition_terminal_run_messages(run, status)
+			.transition_terminal_run_messages(outside, run, status)
 			.await
 	}
 
@@ -327,31 +354,17 @@ impl ExecutionEnvironment for DelayedBatchEnv<'_, '_> {
 	}
 }
 
-enum End {
-	/// The step is dropped, as when its worker lease is lost.
-	StepDropped,
-	/// The Run is cancelled: the step joins its calls and ends its own authority.
-	RunCancelled,
+/// A Run of the Tenant `acme` that a worker has leased, and what it runs in.
+struct LeasedRun {
+	f: crate::federation::Federation,
+	tenant: TenancyScope,
+	run: Run,
+	leased: Run,
+	token: Uuid,
+	_context: reinhardt::InjectionContext,
 }
 
-#[rstest::rstest]
-#[case::step_dropped(End::StepDropped)]
-#[case::run_cancelled(End::RunCancelled)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_tool_batch_keeps_its_lease_until_the_last_child_has_rolled_back(
-	#[future] database: DatabaseFixture,
-	#[case] end: End,
-) {
-	let database = database.await;
-	let _serial = disposal::test_lock().await;
-	let proxy = native::tests::DelayProxy::start(&database.url).await;
-	let child_pool = Pool::from(
-		crate::database::runtime::connect(&proxy.url, 4)
-			.await
-			.unwrap()
-			.into_postgres()
-			.unwrap(),
-	);
+async fn leased_run(database: &DatabaseFixture) -> LeasedRun {
 	let context = reinhardt::InjectionContext::builder(reinhardt::SingletonScope::new()).build();
 	let settings = settings::settings_for(&database.url);
 	let connection = crate::database::runtime::connect(&database.url, 8)
@@ -432,7 +445,19 @@ async fn a_tool_batch_keeps_its_lease_until_the_last_child_has_rolled_back(
 	let token = Uuid::new_v4();
 	let mut leased = f.store.lease_run(token, 60).await.unwrap().unwrap();
 	assert_eq!(leased.id, run.id);
-	leased.state = RunState::ToolCall(Box::new(ToolCallState {
+	LeasedRun {
+		f,
+		tenant,
+		run,
+		leased,
+		token,
+		_context: context,
+	}
+}
+
+/// The state of a Run whose model asked for two reads that run together.
+fn two_reads(leased: &Run) -> RunState {
+	RunState::ToolCall(Box::new(ToolCallState {
 		response: ModelResponse {
 			tool_calls: vec![
 				ToolCall {
@@ -453,26 +478,66 @@ async fn a_tool_batch_keeps_its_lease_until_the_last_child_has_rolled_back(
 		request_window: 1_000_000,
 		batch_end: Some(2),
 		..Default::default()
+	}))
+}
+
+/// `bundle` with `action` denied to everyone.
+fn denying(
+	bundle: &crate::authorization::policy::PolicyBundle,
+	action: &str,
+) -> crate::authorization::policy::PolicyBundle {
+	let mut denied = serde_json::to_value(bundle).unwrap();
+	denied["policies"].as_array_mut().unwrap().push(json!({
+		"id": "withdrawn",
+		"effect": "deny",
+		"subjects": {"any": true},
+		"actions": [action],
+		"resources": {"kinds": ["*"]}
 	}));
+	serde_json::from_value(denied).unwrap()
+}
+
+enum End {
+	/// The step is dropped, as when its worker lease is lost.
+	StepDropped,
+	/// The Run is cancelled: the step joins its calls and ends its own authority.
+	RunCancelled,
+}
+
+#[rstest::rstest]
+#[case::step_dropped(End::StepDropped)]
+#[case::run_cancelled(End::RunCancelled)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tool_batch_keeps_its_lease_until_the_last_child_has_rolled_back(
+	#[future] database: DatabaseFixture,
+	#[case] end: End,
+) {
+	let database = database.await;
+	let _serial = disposal::test_lock().await;
+	let proxy = native::tests::DelayProxy::start(&database.url).await;
+	let child_pool = Pool::from(
+		crate::database::runtime::connect(&proxy.url, 4)
+			.await
+			.unwrap()
+			.into_postgres()
+			.unwrap(),
+	);
+	let LeasedRun {
+		f,
+		tenant,
+		run,
+		mut leased,
+		token,
+		_context,
+	} = leased_run(&database).await;
+	leased.state = two_reads(&leased);
 
 	let direct_pool = native::Pool::from(database.connection.clone().into_postgres().unwrap());
 	let policy = crate::authorization::Authorization {
 		pool: direct_pool.clone(),
 	};
 	let before = policy.snapshot("acme").await.unwrap();
-	let mut withdrawn_json = serde_json::to_value(&before.bundle).unwrap();
-	withdrawn_json["policies"]
-		.as_array_mut()
-		.unwrap()
-		.push(json!({
-			"id": "withdraw-tools",
-			"effect": "deny",
-			"subjects": {"any": true},
-			"actions": ["tool.invoke"],
-			"resources": {"kinds": ["*"]}
-		}));
-	let withdrawn_bundle: crate::authorization::policy::PolicyBundle =
-		serde_json::from_value(withdrawn_json).unwrap();
+	let withdrawn_bundle = denying(&before.bundle, "tool.invoke");
 
 	let drains = Arc::new(RunDrains::new());
 	let admitted = drains
@@ -655,4 +720,107 @@ async fn a_tool_batch_keeps_its_lease_until_the_last_child_has_rolled_back(
 	})
 	.await
 	.expect("Tool Batch drain regression test timed out");
+}
+
+/// Only a step that calls tools makes a withdrawal wait, and only until its call
+/// gives the lease up. In every other step the withdrawal lands at once. Either
+/// way the step's next use of its authority is refused (ADR 0010, ADR 0234).
+#[rstest::rstest]
+#[case::thinking(false)]
+#[case::calling_tools(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_withdrawal_waits_for_a_running_call_only_and_the_step_is_refused_after_it(
+	#[future] database: DatabaseFixture,
+	#[case] calls: bool,
+) {
+	let database = database.await;
+	let _serial = disposal::test_lock().await;
+	let LeasedRun {
+		f,
+		mut leased,
+		_context,
+		..
+	} = leased_run(&database).await;
+	if calls {
+		leased.state = two_reads(&leased);
+	}
+	let pool = native::Pool::from(database.connection.clone().into_postgres().unwrap());
+	let policy = crate::authorization::Authorization { pool: pool.clone() };
+	let before = policy.snapshot("acme").await.unwrap();
+	let withdrawn = denying(&before.bundle, "thread.read");
+	let (begun, give_up, changed) = (Notify::new(), Notify::new(), Notify::new());
+
+	let step = provider_io::run_owner(provider_io::run_root(async |outside| {
+		let guard = Guard::begin(&f, &leased).await.unwrap();
+		assert_eq!(guard.transaction_active().await, calls);
+		begun.notify_one();
+		let refused = if calls {
+			give_up.notified().await;
+			let error = guard
+				.authority()
+				.outside_transaction(changed.notified())
+				.await
+				.expect_err("a call cannot take back an authority that was withdrawn");
+			assert!(
+				matches!(error, crate::Error::AuthorityRefused(_)),
+				"{error:?}"
+			);
+			error
+		} else {
+			changed.notified().await;
+			let Err(error) = guard.authority().phase(outside).await else {
+				panic!("a phase must not open with an authority that was withdrawn")
+			};
+			assert!(
+				matches!(
+					error,
+					crate::Error::Forbidden | crate::Error::ForbiddenBecause(_)
+				),
+				"{error:?}"
+			);
+			error
+		};
+		assert!(!guard.transaction_active().await);
+		guard
+			.finish(Err(refused))
+			.await
+			.expect_err("the step ends with the refusal");
+	}));
+	let withdrawal = async {
+		begun.notified().await;
+		let mut change = Box::pin(policy.replace("acme", before.revision, withdrawn, "admin"));
+		if calls {
+			timeout(Duration::from_secs(5), async {
+				loop {
+					assert!(
+						timeout(Duration::from_millis(50), &mut change)
+							.await
+							.is_err(),
+						"a withdrawal must wait for the running call"
+					);
+					if !authority_change::is_clear(&pool, "acme").await {
+						break;
+					}
+				}
+			})
+			.await
+			.expect("the withdrawal must announce itself while it waits");
+			assert_eq!(
+				policy.snapshot("acme").await.unwrap().revision,
+				before.revision
+			);
+			give_up.notify_one();
+		}
+		let after = timeout(Duration::from_secs(5), change)
+			.await
+			.expect("nothing may hold the withdrawal back now")
+			.unwrap();
+		assert_eq!(after.revision, before.revision + 1);
+		changed.notify_one();
+	};
+	timeout(Duration::from_secs(30), async {
+		tokio::join!(step, withdrawal)
+	})
+	.await
+	.expect("the step and the withdrawal must both finish");
 }

@@ -385,10 +385,10 @@ pub async fn failure_once(
 			outside,
 			admitted,
 			task_scope,
-			move |_child| {
+			move |child| {
 				Box::pin(async move {
 					scope.rebind_visibility();
-					let result = terminal::deliver(scope.as_mut()).await;
+					let result = terminal::deliver(child, scope.as_mut()).await;
 					Ok((scope, result))
 				})
 			},

@@ -482,11 +482,11 @@ impl Plugin {
 				input.parent_id.get_or_insert(ctx.run.task_id);
 				let task = ctx
 					.operations
-					.create_task(&format!("{key}:task"), &input)
+					.create_task(outside, &format!("{key}:task"), &input)
 					.await?;
 				let delegation_key = format!("{key}:delegate");
 				Ok(
-					json!({"task":task,"delegation":ctx.operations.delegate_with_key(&delegation_key,task.id,node_id,agent,input.task_model.as_ref()).await?}),
+					json!({"task":task,"delegation":ctx.operations.delegate_with_key(outside, &delegation_key,task.id,node_id,agent,input.task_model.as_ref()).await?}),
 				)
 			}
 		}
@@ -698,7 +698,7 @@ impl Builtin {
 					},
 					_ => unreachable!(),
 				};
-				ctx.operations.subnode_command(key, &command).await
+				ctx.operations.subnode_command(outside, key, &command).await
 			}
 			"subnode_create" => {
 				let leader = agent_reference(required(&input, "leader")?)?;
@@ -722,7 +722,7 @@ impl Builtin {
 					allowance,
 					title: input["title"].as_str().map(str::to_owned),
 				};
-				let subnode = ctx.operations.subnode_create(key, &create).await?;
+				let subnode = ctx.operations.subnode_create(outside, key, &create).await?;
 				Ok(json!({"subnode_id":subnode.id.0,"thread_id":subnode.thread_id}))
 			}
 			"skill_read" => {
@@ -777,7 +777,9 @@ impl Builtin {
 				] {
 					*filter = filter.take().filter(|value| !value.trim().is_empty());
 				}
-				ctx.operations.discover(&search, target.as_ref()).await
+				ctx.operations
+					.discover(outside, &search, target.as_ref())
+					.await
 			}
 			"task_create" => {
 				let assignee = input.get("assignee").cloned();
@@ -816,7 +818,7 @@ impl Builtin {
 				if task.parent_id.is_none() {
 					task.parent_id = Some(ctx.run.task_id);
 				}
-				let created = ctx.operations.create_task(key, &task).await?;
+				let created = ctx.operations.create_task(outside, key, &task).await?;
 				if let (Some(assignee), Some(binding)) = (assignee, delegate) {
 					let agent = serde_json::from_value(assignee["agent"].clone())?;
 					let mut arguments = json!({"task_id":created.id,"node_id":required(&assignee,"node_id")?,"agent":agent});
@@ -837,11 +839,12 @@ impl Builtin {
 						arguments,
 					};
 					ctx.operations
-						.authorize_delegation(&call, &contract)
+						.authorize_delegation(outside, &call, &contract)
 						.await?;
 					let delegation = ctx
 						.operations
 						.delegate_with_key(
+							outside,
 							&format!("{key}:delegate"),
 							created.id,
 							required(&assignee, "node_id")?,
@@ -860,6 +863,7 @@ impl Builtin {
 				Ok(json!(
 					ctx.operations
 						.assign(
+							outside,
 							id,
 							required(&input, "policy_id")?,
 							required(&input, "reason")?,
@@ -900,6 +904,7 @@ impl Builtin {
 				Ok(json!(
 					ctx.operations
 						.delegate_with_key(
+							outside,
 							key,
 							id,
 							node,
@@ -960,6 +965,7 @@ impl Builtin {
 			"thread_observe" => {
 				ctx.operations
 					.observation(
+						outside,
 						input["offset"].as_u64().unwrap_or(0) as usize,
 						input["limit"]
 							.as_u64()
@@ -978,7 +984,7 @@ impl Builtin {
 				if kind == "attachment" {
 					return ctx
 						.operations
-						.attachment(id, input["representation"] == "model_input")
+						.attachment(outside, id, input["representation"] == "model_input")
 						.await;
 				}
 				if input.get("representation").is_some() {
@@ -990,11 +996,11 @@ impl Builtin {
 				let maximum = input["max_chars"].as_u64().unwrap_or(8000) as usize;
 				if let Some(thread) = thread_read_subnode(ctx.run.thread_id, &input)? {
 					ctx.operations
-						.read_subnode_record_chunk(thread, kind, id, offset, maximum)
+						.read_subnode_record_chunk(outside, thread, kind, id, offset, maximum)
 						.await
 				} else {
 					ctx.operations
-						.read_record_chunk(kind, id, offset, maximum)
+						.read_record_chunk(outside, kind, id, offset, maximum)
 						.await
 				}
 			}
@@ -1129,10 +1135,12 @@ impl Builtin {
 							"Name either a participant or an uncertain_call.".into(),
 						));
 					}
-					ctx.operations.ask_lost_call(call, prompt, key).await?
+					ctx.operations
+						.ask_lost_call(outside, call, prompt, key)
+						.await?
 				} else if let Some(participant) = participant {
 					ctx.operations
-						.ask_participant(participant, kind, prompt, key)
+						.ask_participant(outside, participant, kind, prompt, key)
 						.await?
 				} else {
 					ctx.operations.human_request(kind, prompt, key).await?
@@ -1143,7 +1151,7 @@ impl Builtin {
 			| "capability_describe"
 			| "capability_load"
 			| "capability_unload"
-			| "skill_asset_read" => exposure::invoke(self.name, ctx, input).await,
+			| "skill_asset_read" => exposure::invoke(outside, self.name, ctx, input).await,
 			"duty_create" | "duty_list" | "duty_update" | "duty_delete" | "duty_notify"
 			| "event_emit" | "event_cancel" => ctx.operations.duty(outside, key, self.name, input).await,
 			"collection_create" | "collection_rule_set" | "record_query" | "record_write" => {

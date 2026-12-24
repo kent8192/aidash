@@ -54,9 +54,24 @@ impl Repository {
 		Ok(())
 	}
 }
+async fn admit(
+	repository: &Repository,
+	attempt: Uuid,
+	request: &ModelRequest,
+) -> Result<Option<u64>> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::admit(outside, repository, attempt, request).await,
+	))
+	.await
+}
 #[async_trait]
 impl InferenceAdmissionRepository<u64> for Repository {
-	async fn local_attribution(&self, _: Uuid) -> Result<Option<u64>> {
+	async fn local_attribution(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: Uuid,
+	) -> Result<Option<u64>> {
 		Ok(None)
 	}
 	fn remote(&self) -> bool {

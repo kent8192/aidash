@@ -202,19 +202,17 @@ impl super::StepAuthority {
 			return Err(Error::Forbidden);
 		}
 		// The harness opens the execution lease again before dispatching a tool.
-		{
-			let mut slot = self.0.access.write().await;
-			super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
-		}
+		self.0.authority.take_back().await?;
 		let result = crate::database::provider_io::run_owner(
 			crate::database::provider_io::run_root(async |outside| {
 				self.0
+					.authority
 					.conduct_from_tool(outside, f, run, operation, input, key)
 					.await
 			}),
 		)
 		.await;
-		self.0.access.write().await.release().await?;
+		self.0.authority.release().await?;
 		result
 	}
 
@@ -228,12 +226,17 @@ impl super::StepAuthority {
 		prompt: &str,
 		key: &str,
 	) -> Result<aidash_domain::HumanRequest> {
-		{
-			let mut slot = self.0.access.write().await;
-			super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
-		}
-		let result = self.0.ask_lost_call(f, run, call, prompt, key).await;
-		self.0.access.write().await.release().await?;
+		self.0.authority.take_back().await?;
+		let result = crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async |outside| {
+				self.0
+					.authority
+					.ask_lost_call(outside, f, run, call, prompt, key)
+					.await
+			}),
+		)
+		.await;
+		self.0.authority.release().await?;
 		result
 	}
 
@@ -267,19 +270,17 @@ impl super::StepAuthority {
 		) {
 			return Err(Error::Forbidden);
 		}
-		{
-			let mut slot = self.0.access.write().await;
-			super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
-		}
+		self.0.authority.take_back().await?;
 		let result = crate::database::provider_io::run_owner(
 			crate::database::provider_io::run_root(async |outside| {
 				self.0
+					.authority
 					.conduct_from_tool(outside, f, run, operation, input, key)
 					.await
 			}),
 		)
 		.await;
-		self.0.access.write().await.release().await?;
+		self.0.authority.release().await?;
 		result
 	}
 
@@ -294,10 +295,9 @@ impl super::StepAuthority {
 		key: &str,
 	) -> Result<serde_json::Value> {
 		use crate::apps::execution::models::subnode_journal::batch;
-		let mut slot = self.0.access.write().await;
-		super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
+		let mut call = self.0.authority.call().await?;
 		let result = batch::scope(async {
-			let lease = slot.active_mut()?;
+			let lease = call.access_mut()?;
 			crate::authorization::catalog::list_in(lease, &Default::default()).await?;
 			let mut access = Access::under_lease(lease).await?;
 			batch::begin(&mut **access.tx).await?;
@@ -307,8 +307,7 @@ impl super::StepAuthority {
 			access.finish(result).await
 		})
 		.await;
-		slot.release().await?;
-		let mut receipt = result?;
+		let mut receipt = call.end(result).await?;
 		// conduct consumes this internal list before returning the receipt.
 		if let Some(map) = receipt.as_object_mut() {
 			map.remove("dispatch");
@@ -328,10 +327,9 @@ impl super::StepAuthority {
 		key: &str,
 	) -> Result<serde_json::Value> {
 		use crate::apps::execution::models::subnode_journal::batch;
-		let mut slot = self.0.access.write().await;
-		super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
+		let mut call = self.0.authority.call().await?;
 		let result = batch::scope(async {
-			let lease = slot.active_mut()?;
+			let lease = call.access_mut()?;
 			crate::authorization::catalog::list_in(lease, &Default::default()).await?;
 			let mut access = Access::under_lease(lease).await?;
 			batch::begin(&mut **access.tx).await?;
@@ -367,8 +365,7 @@ impl super::StepAuthority {
 			access.finish(result).await
 		})
 		.await;
-		slot.release().await?;
-		result
+		call.end(result).await
 	}
 
 	/// Hand the root Task of `subnode` to its team as a Duty script, with the
@@ -382,10 +379,9 @@ impl super::StepAuthority {
 		key: &str,
 	) -> Result<serde_json::Value> {
 		use crate::apps::execution::models::subnode_journal::batch;
-		let mut slot = self.0.access.write().await;
-		super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
+		let mut call = self.0.authority.call().await?;
 		let result = batch::scope(async {
-			let lease = slot.active_mut()?;
+			let lease = call.access_mut()?;
 			crate::authorization::catalog::list_in(lease, &Default::default()).await?;
 			let mut access = Access::under_lease(lease).await?;
 			batch::begin(&mut **access.tx).await?;
@@ -409,19 +405,16 @@ impl super::StepAuthority {
 			access.finish(result).await
 		})
 		.await;
-		slot.release().await?;
-		result
+		call.end(result).await
 	}
 
 	/// `task_plan_read` preparation (`plan::view`) under the Run's lease,
 	/// excluding tool dispatch and receipt persistence.
 	#[doc(hidden)]
 	pub async fn plan_view(&self, f: &Federation, run: &Run) -> Result<serde_json::Value> {
-		let mut slot = self.0.access.write().await;
-		super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
-		let result = Box::pin(conductor::plan::view(slot.active_mut()?, run.thread_id)).await;
-		slot.release().await?;
-		Ok(serde_json::to_value(result?)?)
+		let mut call = self.0.authority.call().await?;
+		let result = Box::pin(conductor::plan::view(call.access_mut()?, run.thread_id)).await;
+		Ok(serde_json::to_value(call.end(result).await?)?)
 	}
 
 	/// `team_stop` as the Conductor Run calls it.
@@ -432,13 +425,11 @@ impl super::StepAuthority {
 		reason: &str,
 		key: &str,
 	) -> Result<serde_json::Value> {
-		{
-			let mut slot = self.0.access.write().await;
-			super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
-		}
+		self.0.authority.take_back().await?;
 		let result = crate::database::provider_io::run_owner(
 			crate::database::provider_io::run_root(async |outside| {
 				self.0
+					.authority
 					.conduct_from_tool(
 						outside,
 						f,
@@ -451,7 +442,7 @@ impl super::StepAuthority {
 			}),
 		)
 		.await;
-		self.0.access.write().await.release().await?;
+		self.0.authority.release().await?;
 		result
 	}
 }

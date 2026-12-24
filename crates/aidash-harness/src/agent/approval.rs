@@ -85,7 +85,7 @@ impl Executor<'_> {
 		pending: &PendingCall<'_>,
 		approval: Uuid,
 	) -> Result<Judged> {
-		let Some(request) = guard.approval_judgement(run, approval).await? else {
+		let Some(request) = guard.approval_judgement(outside, run, approval).await? else {
 			return Ok(Judged::Undecided);
 		};
 		let Some(ports) = self.environment.approval_decider(run, token).await? else {
@@ -135,7 +135,10 @@ impl Executor<'_> {
 			return Ok(Judged::Undecided);
 		};
 		let settlement = settlement_of(&evidence);
-		if !guard.settle_judgement(run, approval, settlement).await? {
+		if !guard
+			.settle_judgement(outside, run, approval, settlement)
+			.await?
+		{
 			// A person decided meanwhile, or Auto stopped covering the call while
 			// the Decider ran. The record did not get this settlement, so the Run
 			// must not act on it.

@@ -196,7 +196,6 @@ pub trait OperationReconciliationScope: Send {
 	async fn persist(&mut self, operation: &Snapshot) -> Result<()>;
 	async fn dispatch_files(&mut self, operation: &Snapshot) -> Result<Vec<MountedFile>>;
 	async fn upload_files(&mut self, operation: &Snapshot) -> Result<Vec<MountedFile>>;
-	async fn read_chunk(&mut self, file: &MountedFile, offset: u64) -> Result<Vec<u8>>;
 	async fn event(&mut self, data: Value) -> Result<()>;
 	async fn record_external_agent_history(
 		&mut self,

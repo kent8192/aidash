@@ -2567,6 +2567,8 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/execution/services/runtime.rs", "deliver_terminal_messages_until"): 1,
     ("server/src/apps/execution/services/runtime.rs", "run_worker_with_settings"): 1,
     ("server/src/apps/identity/services/execution.rs", "live_preview_start"): 1,
+    ("server/src/apps/identity/services/execution.rs", "sampling_approval"): 1,
+    ("server/src/apps/identity/services/execution/testing.rs", "ask_lost_call"): 1,
     ("server/src/apps/identity/services/remote/execution/commands.rs", "handle_once"): 1,
     ("server/src/apps/identity/services/remote/semantic.rs", "search"): 1,
     ("server/src/apps/knowledge/services/service.rs", "search"): 1,
@@ -2908,7 +2910,7 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/execution/repositories/egress.rs", "record_and_recheck"): 1,
     ("server/src/apps/execution/repositories/egress/attachment.rs", "authorize"): 1,
     ("server/src/apps/execution/repositories/node_cancellations.rs", "stop_generation"): 1,
-    ("server/src/apps/execution/repositories/node_cancellations.rs", "stop_run"): 1,
+    ("server/src/apps/execution/repositories/node_cancellations.rs", "stop_run"): 2,
     ("server/src/apps/execution/repositories/node_cancellations.rs", "stop_task"): 1,
     ("server/src/apps/execution/repositories/operations/read_recheck.rs", "check"): 1,
     ("server/src/apps/execution/repositories/operations/read_recheck.rs", "maintain_read_recheck_targets"): 1,
@@ -3197,13 +3199,11 @@ HELD_BLOB_IO_SITES = {
         ("server/src/apps/execution/repositories/task_pods/outbox.rs", "stage_snapshot", "blob_io_beside_siblings"): 1,
         ("server/src/apps/identity/services/node_purge/objects.rs", "erase", "blob_io_beside_siblings"): 1,
     },
-    "under the step lease until AuthoritySlot::active is gone (#2015 8f-2)": {
+    "inside the transaction that reads their row (#2015 8f-3)": {
         ("server/src/apps/identity/services/execution/conductor/work_queues.rs", "resolve_manifest_path", "get"): 1,
         ("server/src/apps/identity/services/execution/conductor/work_queues.rs", "load_space_manifest", "read_manifest"): 1,
-        ("server/src/apps/execution/capabilities/services/skills.rs", "under_step_lease", "read"): 1,
         ("server/src/apps/execution/repositories/approvals.rs", "read", "read"): 1,
         ("server/src/apps/execution/repositories/capability_projection.rs", "read", "read"): 1,
-        ("server/src/apps/execution/repositories/operations/reconciliation.rs", "read_chunk", "read_chunk"): 1,
         ("server/src/apps/execution/repositories/goal_evidence.rs", "shell_observation", "read_range"): 2,
     },
     "between the writes of one transaction (#2015 8f-3)": {
@@ -3223,7 +3223,7 @@ HELD_BLOB_IO_SITES = {
         ("server/src/apps/uploads/service.rs", "receive_attachment", "blob_io_beside_siblings"): 1,
         ("server/src/apps/workspaces/services/attachments.rs", "read_upload", "get"): 1,
     },
-    "the untyped reads the entries above go through (#2015 8f-2)": {
+    "the untyped reads the entries above go through (#2015 8f-3)": {
         ("server/src/apps/execution/repositories/capability_objects.rs", "open_object", "get"): 1,
         ("server/src/apps/execution/repositories/capability_objects.rs", "read_range", "get"): 1,
     },
@@ -4129,7 +4129,7 @@ def check_no_access_suspend(root):
             for match in ACCESS_SUSPEND_CALL.finditer(without_strings):
                 line = without_strings.count("\n", 0, match.start()) + 1
                 errors.append(
-                    f"{rel}:{line}: do not call {match.group(0).strip()}; use consuming finish or AuthoritySlot::release (#2015, ADR 0234)"
+                    f"{rel}:{line}: do not call {match.group(0).strip()}; use consuming finish or ToolBatchLease::release (#2015, ADR 0234)"
                 )
             idx = with_strings.find(ACCESS_SUSPENDED_ERROR)
             if idx != -1 and rel != ACCESS_FILE:
@@ -4361,7 +4361,7 @@ def _function_body_text(root, rel, site):
 LENT_LEASE = re.compile(r"\b(?:lend_lease|LentLease\s*::\s*new)\s*\(")
 LENT_LEASE_FILES = {
     "server/src/database/provider_io.rs",
-    "server/src/apps/identity/services/execution.rs",
+    "server/src/apps/identity/services/execution/lease.rs",
 }
 
 
@@ -5597,7 +5597,7 @@ def check_task_wait_entry(root):
 # Constructions of the reasonless `Error::Forbidden` left in the workspace, tests included
 # (#2075). New refusals return `Error::ForbiddenBecause(reason)`. This number only goes down:
 # a change that removes constructions lowers it by as many, and the check holds it to that.
-FORBIDDEN_BASELINE = 2629
+FORBIDDEN_BASELINE = 2622
 # These crates declare an `Error` of their own whose `Forbidden` has no reason to carry.
 OWN_ERROR_CRATES = ("enterprise/auth/", "enterprise/marketplace/")
 ERROR_ALIAS = re.compile(r"\bError\s+as\s+(\w+)")

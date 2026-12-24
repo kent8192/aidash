@@ -437,10 +437,10 @@ impl StdioPluginHost for Host {
 			credential: Some(EgressCredential("run-credential".into())),
 		}))
 	}
-	async fn approved(&self) -> Result<bool> {
+	async fn approved(&self, _: &mut crate::OutsideTx) -> Result<bool> {
 		Ok(*self.approved.lock().unwrap())
 	}
-	async fn admit_call(&self) -> Result<()> {
+	async fn admit_call(&self, _: &mut crate::OutsideTx) -> Result<()> {
 		if *self.forbidden.lock().unwrap() {
 			return Err(Error::Forbidden);
 		}
@@ -449,7 +449,7 @@ impl StdioPluginHost for Host {
 			None => Ok(()),
 		}
 	}
-	async fn plugin_files(&self, _: &str) -> Result<Vec<PluginFile>> {
+	async fn plugin_files(&self, _: &mut crate::OutsideTx, _: &str) -> Result<Vec<PluginFile>> {
 		Ok(vec![
 			PluginFile {
 				path: "bin/server.js".into(),
