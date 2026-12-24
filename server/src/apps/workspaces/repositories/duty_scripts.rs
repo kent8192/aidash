@@ -585,7 +585,7 @@ pub(crate) async fn work_key(
 }
 
 /// The key in the decision a Router's event records.
-fn router_key() -> reinhardt::query::SimpleExpr {
+fn router_key() -> Expr {
 	Expr::cust("router->>'key'")
 }
 
