@@ -1,6 +1,6 @@
 use super::*;
 use crate::ports::{
-	marketplace::{DefinitionScope, DistributionScope},
+	marketplace::{DefinitionScope, DistributionScope, InstallationRead, MarketplaceRead},
 	registry::CoreToolCatalog,
 };
 use aidash_domain::ForbiddenReason;
@@ -207,6 +207,44 @@ impl DistributionWriter for Fixture {
 		self.record(&format!("event:{kind}"))
 	}
 }
+#[async_trait]
+impl InstallationRead for Fixture {
+	async fn installation_lease(&mut self) -> Result<()> {
+		unreachable!("publication installs nothing")
+	}
+	async fn selected_installation(
+		&mut self,
+		_: &str,
+	) -> Result<Option<aidash_domain::marketplace::Installation>> {
+		unreachable!("publication installs nothing")
+	}
+	fn audit_installation(&mut self, _: Value) {
+		unreachable!("publication installs nothing")
+	}
+	async fn approved(&mut self, _: &str, _: &EntityRef) -> Result<bool> {
+		unreachable!("publication asks no Catalog Approval")
+	}
+}
+
+#[async_trait]
+impl MarketplaceRead for Fixture {
+	async fn version_page(&mut self, after: &str, limit: u64) -> Result<Vec<(String, Version)>> {
+		Ok(self
+			.versions
+			.iter()
+			.filter(|(key, _)| key.as_str() > after)
+			.take(limit as usize)
+			.map(|(key, version)| (key.clone(), version.clone()))
+			.collect())
+	}
+	async fn source_references(&mut self, _: usize, _: u64) -> Result<Vec<EntityRef>> {
+		unreachable!("publication lists no sources")
+	}
+	async fn installation_documents(&mut self) -> Result<Vec<Value>> {
+		unreachable!("publication installs nothing")
+	}
+}
+
 #[async_trait]
 impl PublicationScope for Fixture {
 	fn actor(&self) -> &str {
