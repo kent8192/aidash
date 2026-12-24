@@ -831,6 +831,7 @@ async fn report_exchange_issue(
 	Ok(())
 }
 
+/// The caller holds the publishing Run already.
 async fn publish_exchange(
 	access: &mut Access,
 	run: &Run,
@@ -842,7 +843,6 @@ async fn publish_exchange(
 	if exchange.thread != run.thread_id || exchange.attachments.len() != job.plan.changes.len() {
 		return Err(Error::Forbidden);
 	}
-	hold_publishing_run(access.tx.as_mut(), job).await?;
 	for (&attachment, change) in exchange.attachments.iter().zip(&job.plan.changes) {
 		let record = access
 			.tool_thread_record(run.thread_id, exchange.thread, "attachment", attachment)
@@ -1220,6 +1220,11 @@ async fn execute(outside: &mut OutsideTx, store: &Store, owner: &mut Claim<'_>) 
 			&metadata,
 			false,
 			async |access| {
+				// This transaction publishes an exchange, so it holds the Run
+				// before the Subnode that authorization locks.
+				if job.plan.exchange.is_some() {
+					hold_publishing_run(access.tx.as_mut(), job).await?;
+				}
 				let node = authorize(access, &run, job).await?;
 				if let Some(exchange) = &job.plan.exchange {
 					let publication =
@@ -1311,13 +1316,13 @@ async fn publish_prepared(
 	prepared: &mut reconcile::Prepared,
 ) -> Result<Value> {
 	let job = owner.job;
-	// The Task this may lock ranks below the Subnode of the publishing Node.
+	// The Task, the Run and the Subnode of the publishing Node, in lock order.
 	prepared.recheck_goal(access, run).await?;
+	hold_publishing_run(access.tx.as_mut(), job).await?;
 	let current_node = publishing_node(access, &run.metadata()).await?;
 	if current_node.as_str() != job.plan.node {
 		return Err(Error::Forbidden);
 	}
-	hold_publishing_run(access.tx.as_mut(), job).await?;
 	lock_source(access.tx.as_mut(), job).await?;
 	let (drive, grant, mut evidence) =
 		dependencies::lock_and_validate(access, &current_node, &job.plan.dependencies).await?;
