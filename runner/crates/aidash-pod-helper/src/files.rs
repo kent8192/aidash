@@ -483,6 +483,21 @@ mod tests {
 			"layer_gone"
 		);
 		patch(4, 3, true, "later")?;
+		// The wipe is counted before it reaches the volume: a claim made in between is
+		// applied, its files are then wiped, and its receipt is not replayed.
+		patch(5, 4, true, "early")?;
+		dispatch(
+			&d,
+			&state,
+			"clear_thread",
+			&json!({"thread_id":thread,"clears":4}),
+		)?;
+		for apply in [false, true] {
+			assert_eq!(
+				error(patch(5, 4, apply, "early").unwrap_err())["code"],
+				"layer_gone"
+			);
+		}
 		Ok(())
 	}
 	#[test]

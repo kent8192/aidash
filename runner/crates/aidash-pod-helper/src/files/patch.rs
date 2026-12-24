@@ -262,11 +262,15 @@ pub(super) fn apply(root: &File, state: &Path, q: &Value) -> Result<Value> {
 	mkdir(state)?;
 	let _guard = lock(&state.join("patch.lock"))?;
 	// Checked before the receipt: what a claim made before a wipe wrote is gone.
-	ensure!(fenced(state)? <= q["clears"].as_u64().unwrap_or(0), WIPED);
+	let wiped = fenced(state)?;
+	ensure!(wiped <= q["clears"].as_u64().unwrap_or(0), WIPED);
 	let receipt = state.join(format!("patch-{claim}.json"));
 	if receipt.try_exists()? {
 		let previous: Value = serde_json::from_reader(regular(&receipt)?)?;
 		ensure!(previous["digest"] == digest, "patch claim conflict");
+		// A claim counted for a wipe can be applied before the wipe reaches the volume,
+		// so the receipt also says which wipe its files were written after.
+		ensure!(previous["wiped"].as_u64().unwrap_or(0) == wiped, WIPED);
 		ensure!(!previous["result"].is_null(), INCOMPLETE);
 		return Ok(previous["result"].clone());
 	}
@@ -275,7 +279,7 @@ pub(super) fn apply(root: &File, state: &Path, q: &Value) -> Result<Value> {
 		atomic(
 			&receipt,
 			0o600,
-			json!({"digest":digest,"result":result})
+			json!({"digest":digest,"wiped":wiped,"result":result})
 				.to_string()
 				.as_bytes(),
 		)
