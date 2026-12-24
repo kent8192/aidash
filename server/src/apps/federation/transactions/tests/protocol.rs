@@ -166,7 +166,7 @@ async fn abort_records_a_durable_decision_while_recovery_owns_the_transition_lea
 	let mut transition =
 		a.f.store
 			.control_pool
-			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.begin_elsewhere(&aidash_application::tenancy::TEST_FIXTURE)
 			.await
 			.unwrap();
 	aidash_server::database::lock_order::advisory_xact(
@@ -327,15 +327,13 @@ async fn stale_prepare_aborts_every_node_and_delayed_reserve_cannot_resurrect_it
 		assert_eq!(thread(node, thread_id).await.revision, 0);
 		assert_eq!(node.get(&format!("/api/threads/{thread_id}")).await.0, 200);
 		assert_eq!(
-			test_root(async |outside| participant::reserve(
-				outside,
-				&node.f,
-				None,
-				a.address.as_str(),
-				&share_for(&a.f, &manifest, &node.address).await
-			)
-			.await)
-			.await
+			{
+				let before = share_for(&a.f, &manifest, &node.address).await;
+				test_root(async |outside| {
+					participant::reserve(outside, &node.f, None, a.address.as_str(), &before).await
+				})
+				.await
+			}
 			.unwrap()
 			.phase,
 			"ABORTED"
@@ -476,10 +474,13 @@ async fn thread_task_execution_and_completion_message_commit_together_once(
 			)
 			.await
 			.unwrap();
-	a.f.store
-		.claim(&TEST_FIXTURE, task.id, 0, &owner, &agent)
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		a.f.store
+			.claim(outside, &TEST_FIXTURE, task.id, 0, &owner, &agent)
+			.await
+	})
+	.await
+	.unwrap();
 	let task =
 		a.f.store
 			.transition(
@@ -538,19 +539,29 @@ async fn thread_task_execution_and_completion_message_commit_together_once(
 		Some("ABORT")
 	);
 	assert_eq!(
-		a.f.store.task(&TEST_FIXTURE, task.id).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| a
+			.f
+			.store
+			.task(outside, &TEST_FIXTURE, task.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		aidash_server::domain::TaskStatus::Running
 	);
 	assert!(
-		a.f.store
-			.snapshot(&TEST_FIXTURE, wa)
-			.await
-			.unwrap()
-			.messages
-			.into_iter()
-			.filter(|message| message.completion.is_some())
-			.collect::<Vec<_>>()
-			.is_empty()
+		aidash_server::database::test_root(async |outside| a
+			.f
+			.store
+			.snapshot(outside, &TEST_FIXTURE, wa)
+			.await)
+		.await
+		.unwrap()
+		.messages
+		.into_iter()
+		.filter(|message| message.completion.is_some())
+		.collect::<Vec<_>>()
+		.is_empty()
 	);
 	pending_run(&b, run.id, json!([])).await;
 	if delete_after_decision {
@@ -595,17 +606,13 @@ async fn thread_task_execution_and_completion_message_commit_together_once(
 		);
 		let mut fresh = manifest.clone();
 		fresh.id = Uuid::new_v4();
-		let rejected = test_root(async |outside| {
-			participant::reserve(
-				outside,
-				&b.f,
-				None,
-				a.address.as_str(),
-				&share_for(&a.f, &fresh, &b.address).await,
-			)
+		let rejected = {
+			let before = share_for(&a.f, &fresh, &b.address).await;
+			test_root(async |outside| {
+				participant::reserve(outside, &b.f, None, a.address.as_str(), &before).await
+			})
 			.await
-		})
-		.await
+		}
 		.unwrap_err();
 		assert!(
 			matches!(rejected, aidash_server::Error::Conflict(ref reason) if reason == "Node cancellation is pending"),
@@ -639,15 +646,13 @@ async fn thread_task_execution_and_completion_message_commit_together_once(
 		fresh.id = Uuid::new_v4();
 		assert!(
 			matches!(
-				test_root(async |outside| participant::reserve(
-					outside,
-					&b.f,
-					None,
-					a.address.as_str(),
-					&share_for(&a.f, &fresh, &b.address).await
-				)
-				.await)
-				.await,
+				{
+					let before = share_for(&a.f, &fresh, &b.address).await;
+					test_root(async |outside| {
+						participant::reserve(outside, &b.f, None, a.address.as_str(), &before).await
+					})
+					.await
+				},
 				Err(aidash_server::Error::Forbidden)
 			),
 			"retiring the queue must not restore old Run authority"
@@ -672,27 +677,37 @@ async fn thread_task_execution_and_completion_message_commit_together_once(
 		.unwrap();
 	}
 	assert_eq!(
-		a.f.store.task(&TEST_FIXTURE, task.id).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| a
+			.f
+			.store
+			.task(outside, &TEST_FIXTURE, task.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		aidash_server::domain::TaskStatus::Completed
 	);
 	assert_eq!(
-		b.f.store
-			.run(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.phase()
-			.as_str(),
+		aidash_server::database::test_root(async |outside| b
+			.f
+			.store
+			.run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.phase()
+		.as_str(),
 		"COMPLETED"
 	);
-	let completions =
-		a.f.store
-			.snapshot(&TEST_FIXTURE, wa)
-			.await
-			.unwrap()
-			.messages
-			.into_iter()
-			.filter(|message| message.completion.is_some())
-			.collect::<Vec<_>>();
+	let completions = aidash_server::database::test_root(async |outside| {
+		a.f.store.snapshot(outside, &TEST_FIXTURE, wa).await
+	})
+	.await
+	.unwrap()
+	.messages
+	.into_iter()
+	.filter(|message| message.completion.is_some())
+	.collect::<Vec<_>>();
 	assert_eq!(completions.len(), 1);
 	assert_eq!(completions[0].sender, owner);
 }

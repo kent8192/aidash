@@ -23,7 +23,10 @@ pub async fn prepare(
 	Path(task_id): Path<Uuid>,
 	Json(input): Json<PrepareInput>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.prepare(actor, task_id, input).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(service.prepare(outside, actor, task_id, input).await)
+	}))
+	.await
 }
 
 #[post(
@@ -36,7 +39,10 @@ pub async fn revoke(
 	#[inject] actor: Actor,
 	Path((task_id, id)): Path<(Uuid, Uuid)>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.revoke(actor, (task_id, id)).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(service.revoke(outside, actor, (task_id, id)).await)
+	}))
+	.await
 }
 
 #[post(

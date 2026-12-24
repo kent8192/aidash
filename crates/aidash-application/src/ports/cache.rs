@@ -179,6 +179,7 @@ mod tests {
 				let recorded_events = Arc::clone(&events);
 				let result = settle_with_diagnostic(
 					outside,
+					outside,
 					Uuid::nil(),
 					ready(Ok::<_, ()>(8)),
 					async move {
@@ -194,6 +195,7 @@ mod tests {
 				let wrote = Arc::new(AtomicBool::new(false));
 				let wrote_flag = Arc::clone(&wrote);
 				let failure = settle_with_diagnostic(
+					outside,
 					outside,
 					Uuid::nil(),
 					ready(Err::<(), _>("ledger")),

@@ -242,6 +242,7 @@ async fn dispatch_inner(
 					subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
 				}
 				let invocation = service::invoke(
+					outside,
 					&f.store,
 					access,
 					&run,
@@ -1286,6 +1287,7 @@ async fn may_stop(
 		Actor::Subject(identity) => identity.clone(),
 	};
 	let requester = aidash_application::authorization::execution::grant(
+		outside,
 		&crate::bootstrap::execution_grants(&f.store),
 		&run.metadata(),
 	)
@@ -1329,6 +1331,7 @@ pub(crate) async fn live_preview_stop(
 		})
 		.await?;
 	let requester = aidash_application::authorization::execution::grant(
+		outside,
 		&crate::bootstrap::execution_grants(&f.store),
 		&run.metadata(),
 	)

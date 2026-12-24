@@ -67,7 +67,7 @@ pub async fn reserve_usage(
 	Json(input): Json<dispatch::Input>,
 ) -> ViewResult<Response> {
 	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(protocol::reserve(runtime, peer.0, input).await)
+		crate::http::json(protocol::reserve(outside, runtime, peer.0, input).await)
 	}))
 	.await
 }

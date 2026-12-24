@@ -10,10 +10,12 @@ use serde_json::json;
 
 impl Fixture {
 	async fn lookup(&self, name: &str, input: Value) -> Result<Value> {
-		let mut run = self
-			.store
-			.run(&TenancyScope::tenant("acme")?, self.run)
-			.await?;
+		let mut run = crate::database::test_root(async |outside| {
+			self.store
+				.run(outside, &TenancyScope::tenant("acme")?, self.run)
+				.await
+		})
+		.await?;
 		run.home_node = format!("{DEPLOYMENT}/{}", run.node);
 		let agent = aidash_domain::agent_subject(&run.home_node, &run.agent_id, &run.agent_version);
 		let (revision, mut raw): (i64, Value) = sqlx::query_as(
@@ -63,7 +65,17 @@ impl Fixture {
 			.await
 			.unwrap();
 		let (request, ere) = Lookup::parse(name, input)?;
-		Ok(json!(local(&self.store, &run, request, ere).await?))
+		Ok(json!(
+			crate::database::test_root(async |outside| local(
+				outside,
+				&self.store,
+				&run,
+				request,
+				ere
+			)
+			.await)
+			.await?
+		))
 	}
 	pub(super) async fn document(&self, n: u128, path: &str, body: &str) -> Uuid {
 		let id = Uuid::from_u128(n);

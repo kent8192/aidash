@@ -5,7 +5,7 @@ use aidash_application::{
 	Result,
 	ports::generation::protocol::{
 		GenerationProtocolAuthority, GenerationProtocolLease, GenerationProtocolRepository,
-		GenerationProtocolReservation,
+		GenerationProtocolReservation, OperationEvidence,
 	},
 };
 use aidash_domain::{
@@ -105,11 +105,7 @@ struct Lease {
 }
 #[async_trait]
 impl GenerationProtocolReservation for ReservationLease {
-	async fn reserve(
-		&mut self,
-		outside: &mut aidash_application::OutsideTx,
-		usage: &Usage,
-	) -> Result<Vec<Reserved>> {
+	async fn reserve(&mut self, usage: &Usage) -> Result<Vec<Reserved>> {
 		crate::generation::remote::reserve(&mut self.access, &self.store, usage)
 			.await
 			.map_err(Into::into)
@@ -126,12 +122,8 @@ impl GenerationProtocolReservation for ReservationLease {
 }
 #[async_trait]
 impl GenerationProtocolReservation for Lease {
-	async fn reserve(
-		&mut self,
-		outside: &mut aidash_application::OutsideTx,
-		usage: &Usage,
-	) -> Result<Vec<Reserved>> {
-		self.reservation.reserve(outside, usage).await
+	async fn reserve(&mut self, usage: &Usage) -> Result<Vec<Reserved>> {
+		self.reservation.reserve(usage).await
 	}
 	async fn finish_reservations(
 		self: Box<Self>,
@@ -217,6 +209,7 @@ impl GenerationProtocolAuthority for NativeProtocolAuthority {
 	}
 	async fn leaf(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		source: &str,
 		grant: Uuid,
 		admission: Uuid,
@@ -226,6 +219,7 @@ impl GenerationProtocolAuthority for NativeProtocolAuthority {
 			.as_ref()
 			.ok_or(aidash_application::Error::Forbidden)?;
 		let (access, description) = crate::authorization::peer::admission::leaf_lease(
+			outside,
 			&self.federation,
 			receiver,
 			source,
@@ -235,7 +229,7 @@ impl GenerationProtocolAuthority for NativeProtocolAuthority {
 		.await?;
 		Ok(Box::new(Lease {
 			reservation: ReservationLease {
-				access,
+				access: access.detach(),
 				store: self.federation.store.clone(),
 			},
 			description,
@@ -261,40 +255,40 @@ impl GenerationProtocolAuthority for NativeProtocolAuthority {
 			.split();
 		Ok(Box::new(Lease {
 			reservation: ReservationLease {
-				access,
+				access: access.detach(),
 				store: self.federation.store.clone(),
 			},
 			description,
 		}))
 	}
-	async fn worker(&self, run: &Run) -> Result<Option<Box<dyn GenerationProtocolReservation>>> {
-		// Worker admission returns execution configuration, not a grant description.
-		// Its accounting lease does not need or reload that separate description.
-		Ok(
-			crate::authorization::peer::admission::worker_lease(&self.federation, &run.metadata())
-				.await?
-				.map(|(access, _)| {
-					Box::new(ReservationLease {
-						access,
-						store: self.federation.store.clone(),
-					}) as Box<dyn GenerationProtocolReservation>
-				}),
-		)
-	}
-	async fn verify_semantic(
+	async fn worker(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
-		description: &Description,
-		operation: &Operation,
-	) -> Result<()> {
-		crate::authorization::peer::semantic::verify_in(
+		run: &Run,
+	) -> Result<Option<Box<dyn GenerationProtocolReservation>>> {
+		// Worker admission returns execution configuration, not a grant description.
+		// Its accounting lease does not need or reload that separate description.
+		Ok(crate::authorization::peer::admission::worker_lease(
 			outside,
 			&self.federation,
-			description,
-			operation,
+			&run.metadata(),
 		)
-		.await
-		.map_err(Into::into)
+		.await?
+		.map(|(access, _)| {
+			Box::new(ReservationLease {
+				access: access.detach(),
+				store: self.federation.store.clone(),
+			}) as Box<dyn GenerationProtocolReservation>
+		}))
+	}
+	async fn operation_evidence(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		operation: &Operation,
+	) -> Result<OperationEvidence> {
+		crate::authorization::peer::semantic::evidence(outside, &self.federation, operation)
+			.await
+			.map_err(Into::into)
 	}
 	async fn verify_peer(
 		&self,

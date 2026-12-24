@@ -507,7 +507,7 @@ pub(super) async fn remove_thread(
 		return Ok(observed);
 	}
 	let kept: BTreeSet<_> = next.files.values().copied().collect();
-	if draft.sizes(kept.iter().copied()).await?.len() != kept.len() {
+	if draft.sizes(outside, kept.iter().copied()).await?.len() != kept.len() {
 		return Err(Error::NotFound(MISSING_MEMBER.into()));
 	}
 

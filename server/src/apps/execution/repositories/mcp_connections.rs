@@ -27,7 +27,17 @@ struct Source {
 #[async_trait]
 impl BearerSource for Source {
 	async fn bearer(&self) -> Result<SecretString> {
-		let bearer = self.service.bearer(&self.owner, &self.resource).await?;
+		// The transport asks from inside its call, so the lookup has its own root.
+		let (service, owner, resource) = (
+			self.service.clone(),
+			self.owner.clone(),
+			self.resource.clone(),
+		);
+		let bearer = crate::database::provider_io::try_isolated_root(move |outside| {
+			Box::pin(async move { service.bearer(outside, &owner, &resource).await })
+		})
+		.await
+		.map_err(|_| Error::Unavailable("connection lookup draining".into()))??;
 		if bearer.connection != self.id {
 			// Disconnect + reconnect must not silently change the invocation's recorded owner grant.
 			return Err(Error::Invalid(

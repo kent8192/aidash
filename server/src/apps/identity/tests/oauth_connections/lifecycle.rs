@@ -632,7 +632,13 @@ async fn dispatch_refreshes_expired_tokens_and_types_scope_and_grant_refusals(
 		"research",
 	)
 	.await;
-	let run = t.f.store.runs(&TEST_FIXTURE).await.unwrap().pop().unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		t.f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.pop()
+	.unwrap();
 	let entry = json!({"id":"personal-mcp","version":"1.0.0","kind":"tool","name":{"en":"personal MCP"},"description":{"en":"owner connection"},"schema":{"type":"object"},"config":{"registry_deployment":t.f.config.deployment,"provider":"integration.mcp@1","operation":"invoke","default_alias":"personal_mcp","tier":"integration","transport":{"transport":"mcp","endpoint":t.resource,"tool_name":"lookup","replay":"idempotent","idempotency_argument":"request_id"}}});
 	let context = ToolContext {
 		home: Home::new(t.f.clone(), run.clone()),
@@ -866,7 +872,14 @@ async fn a_run_handles_missing_consent_according_to_its_approval_mode(
 	let worker = aidash_server::harness::Harness {
 		federation: t.f.for_workers().await.unwrap(),
 	};
-	let run_of = async || t.f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run_of = async || {
+		aidash_server::database::test_root(async |outside| {
+			t.f.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap()
+		.remove(0)
+	};
 	let tools_called = |t: &Lifecycle| {
 		t.issuer
 			.calls_to("/mcp")
@@ -1332,7 +1345,10 @@ async fn a_probe_requires_registry_or_secret_authority_and_a_canonical_resource(
 	let auth = aidash_server::authorization::Authorization {
 		pool: t.f.store.pool.clone(),
 	};
-	let snapshot = auth.snapshot("acme").await.unwrap();
+	let snapshot =
+		aidash_server::database::test_root(async |outside| auth.snapshot(outside, "acme").await)
+			.await
+			.unwrap();
 	let mut bundle = serde_json::to_value(snapshot.bundle).unwrap();
 	bundle["policies"] = json!([{"id":"read-only","effect":"allow",
 		"subjects":{"any":true},"actions":["thread.read"],"resources":{"kinds":["thread"]}}]);

@@ -134,14 +134,12 @@ pub(crate) async fn handed_to_run(
 	if !run.is_local(store.deployment.as_str()) {
 		return Ok(None);
 	}
-	let mut access = crate::database::native::Open::with(outside, async || {
-		crate::apps::identity::services::execution::required_access_for_run(
-			store,
-			&run.metadata(),
-			true,
-		)
-		.await
-	})
+	let mut access = crate::apps::identity::services::execution::required_access_for_run(
+		outside,
+		store,
+		&run.metadata(),
+		true,
+	)
 	.await?;
 	let result = handed_grant(scope, &mut access, run)
 		.await
@@ -281,14 +279,12 @@ impl Store {
 			.map_err(|_| Error::Conflict("node is draining".into()))?
 			.value;
 		}
-		let mut access = crate::database::native::Open::with_some(outside, async || {
-			crate::apps::identity::services::execution::access_for_run(
-				self,
-				&reader.metadata(),
-				true,
-			)
-			.await
-		})
+		let mut access = crate::apps::identity::services::execution::access_for_run(
+			outside,
+			self,
+			&reader.metadata(),
+			true,
+		)
 		.await?
 		.ok_or(Error::Forbidden)?;
 		let result: Result<Stored> = native::borrowed(async {

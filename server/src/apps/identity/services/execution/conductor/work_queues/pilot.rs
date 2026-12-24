@@ -110,13 +110,21 @@ pub(crate) enum Host<'a> {
 }
 
 impl Host<'_> {
-	async fn begin(self, store: &Store) -> Result<Option<Access>> {
+	async fn begin<'o>(
+		self,
+		outside: &'o mut aidash_application::OutsideTx,
+		store: &Store,
+	) -> Result<Option<native::Open<'o, Access>>> {
 		match self {
 			Self::Creator(run) => {
-				super::super::super::access_for_run(store, &run.metadata(), false).await
+				super::super::super::access_for_run(outside, store, &run.metadata(), false).await
 			}
 			#[cfg(test)]
-			Self::Subject(identity) => Access::begin(store, identity).await.map(Some),
+			Self::Subject(identity) => {
+				native::Open::with(outside, async || Access::begin(store, identity).await)
+					.await
+					.map(Some)
+			}
 		}
 	}
 }
@@ -601,9 +609,9 @@ async fn notify_intervention(
 /// Run `$work` on the Card's journaled state in one retried transaction of the
 /// host and persist it. `None` when the Card is closed or its team ended.
 macro_rules! journaled {
-	($f:expr, $host:expr, $at:expr, |$access:ident, $state:ident| $work:expr) => {
+	($outside:expr, $f:expr, $host:expr, $at:expr, |$access:ident, $state:ident| $work:expr) => {
 		batch::retry!(async {
-			let Some(mut access) = $host.begin(&$f.store).await? else {
+			let Some(mut access) = $host.begin($outside, &$f.store).await? else {
 				return Ok(None);
 			};
 			batch::begin(&mut **access.tx).await?;
@@ -782,14 +790,16 @@ pub(super) async fn recheck_proof_in(
 /// whose reader was lost is taken over: reading again is harmless and only the
 /// first conclusion counts.
 async fn advance(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	host: Host<'_>,
 	at: &GateAt,
 	reader: &dyn ConsumerReader,
 ) -> Result<Option<Sample>> {
-	let next: Result<Option<Option<Sample>>> = journaled!(f, host, at, |access, state| advance_in(
-		f, access, state, at, reader
-	));
+	let next: Result<Option<Option<Sample>>> =
+		journaled!(outside, f, host, at, |access, state| advance_in(
+			f, access, state, at, reader
+		));
 	Ok(next?.flatten())
 }
 
@@ -955,13 +965,13 @@ pub(crate) async fn step(
 	reader: &dyn ConsumerReader,
 ) -> Result<PilotVerificationStepResult> {
 	provider_io::require_no_transaction("pilot gate verification");
-	let Some(sample) = advance(f, host, at, reader).await? else {
+	let Some(sample) = advance(outside, f, host, at, reader).await? else {
 		return Ok(PilotVerificationStepResult::Stale);
 	};
 	let outcome = inspect(outside, &sample, reader).await;
 	let found = finding(&sample, outcome)?;
 	let result: Result<Option<PilotVerificationStepResult>> =
-		journaled!(f, host, at, |access, state| conclude_in(
+		journaled!(outside, f, host, at, |access, state| conclude_in(
 			f, access, state, at, &sample, &found, reader
 		));
 	Ok(result?.unwrap_or(PilotVerificationStepResult::Stale))

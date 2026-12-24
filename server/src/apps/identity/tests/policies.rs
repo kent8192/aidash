@@ -352,13 +352,17 @@ async fn subject_credentials_enforce_thread_isolation_and_live_revocation(
 	);
 	let task = &thread["task"];
 	assert_eq!(task["created_by"], "alice");
-	let stored_task = store
-		.task(
-			&TEST_FIXTURE,
-			Uuid::parse_str(task["id"].as_str().unwrap()).unwrap(),
-		)
-		.await
-		.unwrap();
+	let stored_task = aidash_server::database::test_root(async |outside| {
+		store
+			.task(
+				outside,
+				&TEST_FIXTURE,
+				Uuid::parse_str(task["id"].as_str().unwrap()).unwrap(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let (status, _) = request(
 		&app,
 		&format!("/api/tasks/{}/delegate", stored_task.id),
@@ -875,7 +879,12 @@ async fn credential_revocation_serializes_with_thread_mutation(
 	);
 	let id = Uuid::parse_str(thread["id"].as_str().unwrap()).unwrap();
 	assert_eq!(
-		store.thread(&TEST_FIXTURE, id).await.unwrap().title,
+		aidash_server::database::test_root(async |outside| store
+			.thread(outside, &TEST_FIXTURE, id)
+			.await)
+		.await
+		.unwrap()
+		.title,
 		"Committed"
 	);
 }
@@ -1062,7 +1071,11 @@ async fn denied_thread_permissions_prevent_updates_and_preserve_audit(
 		.0,
 		403
 	);
-	let unchanged = store.thread(&TEST_FIXTURE, id).await.unwrap();
+	let unchanged = aidash_server::database::test_root(async |outside| {
+		store.thread(outside, &TEST_FIXTURE, id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(unchanged.revision, 0);
 	assert_ne!(unchanged.title, "Probe");
 	let decisions = app
@@ -1292,7 +1305,10 @@ async fn authorization_transaction_blocks_revocation_and_concurrent_updates_keep
 	assert_ne!(one.is_ok(), two.is_ok());
 	let error = one.err().or_else(|| two.err()).unwrap();
 	assert!(matches!(error, aidash_server::Error::Conflict(_)));
-	let snapshot = service.snapshot("acme").await.unwrap();
+	let snapshot =
+		aidash_server::database::test_root(async |outside| service.snapshot(outside, "acme").await)
+			.await
+			.unwrap();
 	let revisions = test_root(async |outside| service.revisions(outside, "acme", 0, 100).await)
 		.await
 		.unwrap();

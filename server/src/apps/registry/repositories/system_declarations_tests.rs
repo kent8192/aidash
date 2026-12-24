@@ -90,7 +90,11 @@ async fn startup_overwrites_differing_system_bytes_and_reads_serve_the_build(
 	})
 	.await
 	.unwrap();
-	let Actor::Subject(reader) = authorization.authenticate(&issued.token).await.unwrap() else {
+	let Actor::Subject(reader) = crate::database::test_root(async |outside| {
+		authorization.authenticate(outside, &issued.token).await
+	})
+	.await
+	.unwrap() else {
 		panic!("expected a Tenant subject");
 	};
 	let mut stale = built.clone();

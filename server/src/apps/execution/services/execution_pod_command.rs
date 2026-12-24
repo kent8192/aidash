@@ -256,7 +256,8 @@ async fn try_place(
 					}
 				}
 				.await;
-				if let ControlFlow::Break(outcome) = attempts.settle(store, attempt).await {
+				if let ControlFlow::Break(outcome) = attempts.settle(outside, store, attempt).await
+				{
 					break outcome?;
 				}
 			};

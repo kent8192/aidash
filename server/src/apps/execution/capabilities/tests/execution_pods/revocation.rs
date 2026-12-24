@@ -166,7 +166,11 @@ async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 		};
 		loop {
 			let worked = harness.worker_once().await.unwrap();
-			let current = p.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+			let current = aidash_server::database::test_root(async |outside| {
+				p.f.store.run(outside, &TEST_FIXTURE, run.id).await
+			})
+			.await
+			.unwrap();
 			if current.control == RunControl::Paused || current.phase().is_terminal() {
 				break current;
 			}

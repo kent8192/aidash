@@ -8755,14 +8755,18 @@ async fn with_pass_access<T>(
 	work: impl for<'a> AsyncFnOnce(&'a mut Access) -> Result<T>,
 ) -> Result<Option<T>> {
 	let metadata = creator.metadata();
+	let Some(grant) = super::super::grant(outside, store, &metadata).await? else {
+		return Ok(None);
+	};
 	Access::scoped_with_setup(
 		outside,
 		async || {
 			during_pass(
 				evaluating,
-				super::super::access_for_card_pass(store, &metadata, root, deadline),
+				super::super::access_for_card_pass(store, &metadata, grant, root, deadline),
 			)
 			.await
+			.map(Some)
 		},
 		work,
 	)

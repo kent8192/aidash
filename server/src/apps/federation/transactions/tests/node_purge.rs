@@ -244,20 +244,24 @@ async fn retired_admission(
 	.mint(signer)
 	.await
 	.unwrap();
-	inbound::accept(
-		Inbound {
-			receiver: NodeAddress::parse(&target.address).unwrap(),
-			sender: NodeAddress::parse(&source.address).unwrap(),
-			subject: String::new(),
-			proof: Proof::Token(token.expose_secret().to_owned()),
-		},
-		&RequestDigest {
-			method: &claims.method,
-			path: &claims.path,
-			body,
-		},
-		&Clock(&target.f, after),
-	)
+	aidash_server::database::test_root(async |outside| {
+		inbound::accept(
+			outside,
+			Inbound {
+				receiver: NodeAddress::parse(&target.address).unwrap(),
+				sender: NodeAddress::parse(&source.address).unwrap(),
+				subject: String::new(),
+				proof: Proof::Token(token.expose_secret().to_owned()),
+			},
+			&RequestDigest {
+				method: &claims.method,
+				path: &claims.path,
+				body,
+			},
+			&Clock(&target.f, after),
+		)
+		.await
+	})
 	.await
 }
 

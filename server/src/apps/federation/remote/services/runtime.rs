@@ -583,9 +583,13 @@ impl Home {
 					json!({"run_id":self.run.id,"kind":kind,"prompt":prompt,"key":key}),
 				)
 				.await?;
-			if crate::authorization::peer::admission::run_grant(&self.federation.store, &self.run)
-				.await?
-				.is_none()
+			if crate::authorization::peer::admission::run_grant(
+				outside,
+				&self.federation.store,
+				&self.run,
+			)
+			.await?
+			.is_none()
 			{
 				self.federation
 					.store
@@ -720,9 +724,13 @@ impl Home {
 				"Node-scoped discovery is available to a Conductor.".into(),
 			));
 		}
-		if crate::authorization::peer::admission::run_grant(&self.federation.store, &self.run)
-			.await?
-			.is_some()
+		if crate::authorization::peer::admission::run_grant(
+			outside,
+			&self.federation.store,
+			&self.run,
+		)
+		.await?
+		.is_some()
 		{
 			return self
 				.command(outside, "discover", json!({"search": search}))
@@ -815,18 +823,20 @@ impl Home {
 				.fetch_home_attachment(id, message_id, expected_digest)
 				.await;
 		}
-		self.fetch_home_attachment(id, message_id, expected_digest)
+		self.fetch_home_attachment(outside, id, message_id, expected_digest)
 			.await
 	}
 
 	async fn fetch_home_attachment(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		id: Uuid,
 		message_id: Uuid,
 		expected_digest: &str,
 	) -> Result<Option<(String, String, Vec<u8>)>> {
 		use aidash_application::ports::authorization::peer::PeerAdmissionRecords as _;
 		let grant = match crate::authorization::peer::admission::run_grant(
+			outside,
 			&self.federation.store,
 			&self.run,
 		)
@@ -908,10 +918,13 @@ impl Home {
 		data: Value,
 	) -> Result<T> {
 		let preflight = async {
-			let grant =
-				crate::authorization::peer::admission::run_grant(&self.federation.store, &self.run)
-					.await?
-					.ok_or(Error::Forbidden)?;
+			let grant = crate::authorization::peer::admission::run_grant(
+				outside,
+				&self.federation.store,
+				&self.run,
+			)
+			.await?
+			.ok_or(Error::Forbidden)?;
 			let (sender, handoff) = self.admitted_origin(outside, op, &data).await?;
 			Ok::<_, Error>((grant, sender, handoff))
 		}
@@ -1099,9 +1112,13 @@ impl Home {
 			return authority.snapshot(outside, root.thread_id).await;
 		}
 		let scope = self.tenancy(outside).await?;
-		if crate::authorization::peer::admission::run_grant(&self.federation.store, &self.run)
-			.await?
-			.is_some()
+		if crate::authorization::peer::admission::run_grant(
+			outside,
+			&self.federation.store,
+			&self.run,
+		)
+		.await?
+		.is_some()
 		{
 			return self.command(outside, "snapshot", json!({})).await;
 		}

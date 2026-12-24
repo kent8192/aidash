@@ -56,9 +56,16 @@ pub async fn run(store: Store, stopping: tokio::sync::watch::Receiver<bool>) -> 
 			))) as IsolatedLoop,
 			Box::pin(async move {
 				let repository = crate::bootstrap::operation_processing_repository(&recheck_store);
-				aidash_runtime::capabilities::read_recheck_loop(&repository, recheck_stopping)
+				crate::database::run_owner(crate::database::run_root(async |outside| {
+					aidash_runtime::capabilities::read_recheck_loop(
+						outside,
+						&repository,
+						recheck_stopping,
+					)
 					.await
-					.map_err(crate::Error::from)
+				}))
+				.await
+				.map_err(crate::Error::from)
 			}),
 			Box::pin(async move {
 				read_recheck_maintenance(&maintenance_store, maintenance_stopping)

@@ -154,12 +154,15 @@ async fn advance_to_inference(harness: &Harness, mut run: Run) -> Run {
 			"no due Run while the Agent was {:?}",
 			run.phase()
 		);
-		run = harness
-			.federation
-			.store
-			.run(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap();
+		run = aidash_server::database::test_root(async |outside| {
+			harness
+				.federation
+				.store
+				.run(outside, &TEST_FIXTURE, run.id)
+				.await
+		})
+		.await
+		.unwrap();
 	}
 	assert_eq!(run.phase(), RunPhase::Thinking);
 	run
@@ -216,18 +219,23 @@ async fn cancel_stalled_inference(
 
 	// Finish the existing durable cancellation path without another inference.
 	for _ in 0..3 {
-		if f.store
-			.run(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.phase()
-			.as_str() == "CANCELLED"
+		if aidash_server::database::test_root(async |outside| {
+			f.store.run(outside, &TEST_FIXTURE, run.id).await
+		})
+		.await
+		.unwrap()
+		.phase()
+		.as_str() == "CANCELLED"
 		{
 			break;
 		}
 		assert!(harness.worker_once().await.unwrap());
 	}
-	let cancelled = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let cancelled = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(cancelled.phase().as_str(), "CANCELLED");
 	assert_eq!(cancelled.control.as_str(), "CANCELLED");
 	assert!(cancelled.recovery.retry.is_none());
@@ -236,19 +244,23 @@ async fn cancel_stalled_inference(
 		aidash_server::domain::RunState::Cancelled(_)
 	));
 	assert_eq!(
-		f.store
-			.task(&TEST_FIXTURE, run.task_id)
-			.await
-			.unwrap()
-			.status
-			.as_str(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.task(outside, &TEST_FIXTURE, run.task_id)
+			.await)
+		.await
+		.unwrap()
+		.status
+		.as_str(),
 		"CANCELLED"
 	);
-	let snapshot = f
-		.store
-		.snapshot(&TEST_FIXTURE, run.thread_id)
-		.await
-		.unwrap();
+	let snapshot = aidash_server::database::test_root(async |outside| {
+		f.store
+			.snapshot(outside, &TEST_FIXTURE, run.thread_id)
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(
 		snapshot
 			.messages
@@ -322,15 +334,21 @@ async fn model_completion_save_cannot_overwrite_a_committed_cancellation(
 		"unexpected save result: {:?}",
 		saved.map(|run| run.phase())
 	);
-	let current = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let current = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(current.control.as_str(), "CANCELLED");
 	assert_eq!(current.phase().as_str(), "THINKING");
 	assert!(json!(current.state)["data"].get("response").is_none());
-	let snapshot = f
-		.store
-		.snapshot(&TEST_FIXTURE, run.thread_id)
-		.await
-		.unwrap();
+	let snapshot = aidash_server::database::test_root(async |outside| {
+		f.store
+			.snapshot(outside, &TEST_FIXTURE, run.thread_id)
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(
 		!snapshot
 			.events
@@ -461,15 +479,21 @@ async fn credential_revocation_can_finish_during_inference_and_blocks_result(
 			.unwrap()
 	);
 	server.tasks.join_next().await.unwrap().unwrap();
-	let current = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let current = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(current.control.as_str(), "PAUSED");
 	assert_eq!(current.phase().as_str(), "THINKING");
 	assert!(json!(current.state)["data"].get("response").is_none());
-	let snapshot = f
-		.store
-		.snapshot(&TEST_FIXTURE, run.thread_id)
-		.await
-		.unwrap();
+	let snapshot = aidash_server::database::test_root(async |outside| {
+		f.store
+			.snapshot(outside, &TEST_FIXTURE, run.thread_id)
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(
 		!snapshot
 			.events
@@ -527,15 +551,21 @@ async fn model_infer_policy_revocation_during_inference_blocks_result(
 			.unwrap()
 	);
 	server.tasks.join_next().await.unwrap().unwrap();
-	let current = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let current = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(current.control.as_str(), "PAUSED");
 	assert_eq!(current.phase().as_str(), "THINKING");
 	assert!(json!(current.state)["data"].get("response").is_none());
-	let snapshot = f
-		.store
-		.snapshot(&TEST_FIXTURE, run.thread_id)
-		.await
-		.unwrap();
+	let snapshot = aidash_server::database::test_root(async |outside| {
+		f.store
+			.snapshot(outside, &TEST_FIXTURE, run.thread_id)
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(
 		!snapshot
 			.events
@@ -596,12 +626,18 @@ async fn inference_completion_waits_for_visibility_gate_reacquisition(
 	let worker_result = joined
 		.map_err(|error| error.to_string())
 		.and_then(|result| result.map_err(|error| error.to_string()));
-	let current = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
-	let snapshot = f
-		.store
-		.snapshot(&TEST_FIXTURE, run.thread_id)
-		.await
-		.unwrap();
+	let current = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
+	let snapshot = aidash_server::database::test_root(async |outside| {
+		f.store
+			.snapshot(outside, &TEST_FIXTURE, run.thread_id)
+			.await
+	})
+	.await
+	.unwrap();
 	cleanup(f, &url, &schema).await;
 	assert!(
 		!exited_while_reserved,
@@ -663,12 +699,18 @@ async fn inference_result_is_retried_after_atomic_commit_during_provider_wait(
 		.map_err(|error| error.to_string())
 		.and_then(|result| result.map_err(|error| error.to_string()));
 	server.tasks.join_next().await.unwrap().unwrap();
-	let current = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
-	let snapshot = f
-		.store
-		.snapshot(&TEST_FIXTURE, run.thread_id)
-		.await
-		.unwrap();
+	let current = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
+	let snapshot = aidash_server::database::test_root(async |outside| {
+		f.store
+			.snapshot(outside, &TEST_FIXTURE, run.thread_id)
+			.await
+	})
+	.await
+	.unwrap();
 	cleanup(f, &url, &schema).await;
 	assert_eq!(worker_result, Ok(true));
 	assert_eq!(current.phase().as_str(), "THINKING");

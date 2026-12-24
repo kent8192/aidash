@@ -225,7 +225,10 @@ async fn start(c: &CoreFixture, token: &str, task: Uuid) -> (u16, Value) {
 }
 
 async fn latest_run(c: &CoreFixture) -> aidash_server::domain::Run {
-	c.f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0)
+	aidash_server::database::test_root(async |outside| c.f.store.runs(outside, &TEST_FIXTURE).await)
+		.await
+		.unwrap()
+		.remove(0)
 }
 
 async fn paths(c: &CoreFixture, token: &str, run: Uuid) -> Vec<String> {
@@ -332,14 +335,14 @@ async fn another_person_can_run_the_agent_but_cannot_download_its_files(
 	let (status, started) = start(&c, &bob, task).await;
 
 	assert_eq!(status, 200, "{started}");
-	let run =
-		c.f.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| run.task_id == task)
-			.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		c.f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id == task)
+	.unwrap();
 	assert_eq!(
 		paths(&c, &bob, run.id).await,
 		vec!["references/private/plan.md"]

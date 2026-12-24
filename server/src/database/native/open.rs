@@ -80,6 +80,15 @@ impl<'o, T> Open<'o, T> {
 		Ok(Self { outside, work })
 	}
 
+	/// Like [`Self::lending`], for an opener that may find nothing to open.
+	pub(crate) async fn lending_some(
+		outside: &'o mut OutsideTx,
+		open: impl AsyncFnOnce(&mut OutsideTx) -> Result<Option<T>>,
+	) -> Result<Option<Self>> {
+		let Open { outside, work } = Open::lending(outside, open).await?;
+		Ok(work.map(|work| Self { outside, work }))
+	}
+
 	/// The open transaction alone, for an opener that returns it to
 	/// [`Self::lending`].
 	pub(crate) fn detach(self) -> T {

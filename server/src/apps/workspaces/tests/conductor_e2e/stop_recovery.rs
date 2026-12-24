@@ -28,7 +28,11 @@ fn results(run: &Run, name: &str) -> Vec<Value> {
 }
 
 async fn conductor(s: &Scenario) -> Run {
-	s.runtime.store.run(&TEST_FIXTURE, s.run).await.unwrap()
+	aidash_server::database::test_root(async |outside| {
+		s.runtime.store.run(outside, &TEST_FIXTURE, s.run).await
+	})
+	.await
+	.unwrap()
 }
 
 /// The approval mode a Thread holds, if any.
@@ -41,14 +45,14 @@ async fn mode_of(s: &Scenario, thread: Uuid) -> Option<String> {
 }
 
 async fn run_of(s: &Scenario, task: Uuid) -> Run {
-	s.runtime
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.task_id == task)
-		.expect("the Task has a Run")
+	aidash_server::database::test_root(async |outside| {
+		s.runtime.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id == task)
+	.expect("the Task has a Run")
 }
 
 /// Tick the worker until `done` holds.
@@ -472,15 +476,14 @@ async fn a_task_plan_card_inherits_the_parent_cards_approval_mode(
 	assert_eq!(status, 200, "{trigger}");
 	let hook = trigger;
 	let trigger: Uuid = serde_json::from_value(hook["id"].clone()).unwrap();
-	let worker = scenario
-		.runtime
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|r| members.contains(&r.thread_id))
-		.unwrap();
+	let worker = aidash_server::database::test_root(async |outside| {
+		scenario.runtime.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|r| members.contains(&r.thread_id))
+	.unwrap();
 	common::duty_tools::book(&scenario.runtime.store, &worker, trigger)
 		.await
 		.unwrap();
@@ -1520,12 +1523,15 @@ async fn a_fresh_restart_replaces_the_stopped_worker_with_a_new_task(
 		.await;
 	let new_task = second.recovery.team_tasks[0];
 	assert_ne!(new_task, old_task);
-	let old = scenario
-		.runtime
-		.store
-		.task(&TEST_FIXTURE, old_task)
-		.await
-		.unwrap();
+	let old = aidash_server::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.task(outside, &TEST_FIXTURE, old_task)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(old.status, aidash_domain::TaskStatus::Cancelled);
 	let applied = results(&second, "topology_apply");
 	assert!(

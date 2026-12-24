@@ -32,11 +32,17 @@ async fn invoke(
 	input: Value,
 	key: &str,
 ) -> Result<Envelope> {
-	let mut invocation = super::invoke(scope, run, name, input.clone(), key).await?;
+	let mut invocation = crate::OutsideTx::test_root(async |outside| {
+		super::invoke(outside, scope, run, name, input.clone(), key).await
+	})
+	.await?;
 	if let Invocation::Read(query) = invocation {
 		let answer = query.run(scope).await?;
 		scope.drawn = Some((query.key(), answer));
-		invocation = super::invoke(scope, run, name, input, key).await?;
+		invocation = crate::OutsideTx::test_root(async |outside| {
+			super::invoke(outside, scope, run, name, input, key).await
+		})
+		.await?;
 	}
 	match invocation {
 		Invocation::Complete(result) => Ok(result),
@@ -902,10 +908,11 @@ async fn a_stored_read_uses_only_the_answer_to_its_own_query() {
 			"max_bytes":max_bytes,
 		})
 	};
-	let Invocation::Read(query) = super::invoke(&mut scope, &run, "file_read", input(4), "read")
-		.await
-		.unwrap()
-	else {
+	let Invocation::Read(query) = crate::OutsideTx::test_root(async |outside| {
+		super::invoke(outside, &mut scope, &run, "file_read", input(4), "read").await
+	})
+	.await
+	.unwrap() else {
 		panic!("no stored byte is read under the Run's authority")
 	};
 	assert_eq!(scope.opens, 0);
@@ -913,19 +920,21 @@ async fn a_stored_read_uses_only_the_answer_to_its_own_query() {
 	let drawn = Some((query.key(), answer));
 
 	scope.drawn = drawn.clone();
-	let other = super::invoke(&mut scope, &run, "file_read", input(5), "read")
-		.await
-		.unwrap();
+	let other = crate::OutsideTx::test_root(async |outside| {
+		super::invoke(outside, &mut scope, &run, "file_read", input(5), "read").await
+	})
+	.await
+	.unwrap();
 	assert!(
 		matches!(other, Invocation::Read(_)),
 		"another range is another query"
 	);
 	scope.drawn = drawn.clone();
-	let Invocation::Complete(result) =
-		super::invoke(&mut scope, &run, "file_read", input(4), "read")
-			.await
-			.unwrap()
-	else {
+	let Invocation::Complete(result) = crate::OutsideTx::test_root(async |outside| {
+		super::invoke(outside, &mut scope, &run, "file_read", input(4), "read").await
+	})
+	.await
+	.unwrap() else {
 		panic!("the answer was read")
 	};
 	assert_eq!(result.result["content"], "abcd");
@@ -937,9 +946,11 @@ async fn a_stored_read_uses_only_the_answer_to_its_own_query() {
 	scope.area.as_mut().unwrap().manifest = json!([changed]);
 	scope.references = vec![changed];
 	scope.drawn = drawn;
-	let changed = super::invoke(&mut scope, &run, "file_read", input(4), "read")
-		.await
-		.unwrap();
+	let changed = crate::OutsideTx::test_root(async |outside| {
+		super::invoke(outside, &mut scope, &run, "file_read", input(4), "read").await
+	})
+	.await
+	.unwrap();
 	assert!(matches!(changed, Invocation::Read(_)));
 }
 fn invoke_fixture(operation: &str, narrow: Value) -> (Scope, RunMetadata, FileEntry) {
@@ -996,7 +1007,18 @@ async fn inspecting_another_task_cannot_restart_its_pod() {
 	let input = json!({"path":"report","task":Uuid::new_v4(),"representation":"metadata"});
 	for refusal in [&runtime.stale, &runtime.unavailable] {
 		*refusal.lock().unwrap() = 1;
-		let result = match super::invoke(&mut scope, &run, "file_read", input.clone(), "read").await
+		let result = match crate::OutsideTx::test_root(async |outside| {
+			super::invoke(
+				outside,
+				&mut scope,
+				&run,
+				"file_read",
+				input.clone(),
+				"read",
+			)
+			.await
+		})
+		.await
 		{
 			Ok(Invocation::Pod(call)) => crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
 				|_| {},
@@ -1588,7 +1610,10 @@ async fn rejected_file_arguments_get_a_page_or_an_actionable_scope_refusal() {
 		}
 		runtime.file("sample.txt", &bytes);
 		scope.pod = Some(context(runtime.clone()));
-		let reply = super::invoke(scope, run, name, input.clone(), "test").await;
+		let reply = crate::OutsideTx::test_root(async |outside| {
+			super::invoke(outside, scope, run, name, input.clone(), "test").await
+		})
+		.await;
 		if input["scope"] == "working" {
 			assert!(
 				matches!(reply, Err(Error::Invalid(message)) if message.contains("scratch") && message.contains("references"))
@@ -1705,13 +1730,17 @@ async fn a_scratch_read_settles_when_only_the_placement_input_differs() {
 	let mut placed = context(runtime.clone());
 	placed.settings.task_capacity = Some(placed.settings.capacity());
 	scope.pod = Some(placed);
-	let Invocation::Pod(call) = super::invoke(
-		&mut scope,
-		&run,
-		"file_read",
-		json!({"path":"shared/drive/book.pdf","representation":"metadata"}),
-		"test",
-	)
+	let Invocation::Pod(call) = crate::OutsideTx::test_root(async |outside| {
+		super::invoke(
+			outside,
+			&mut scope,
+			&run,
+			"file_read",
+			json!({"path":"shared/drive/book.pdf","representation":"metadata"}),
+			"test",
+		)
+		.await
+	})
 	.await
 	.unwrap() else {
 		panic!("expected a Scratch Space request")
@@ -1739,10 +1768,11 @@ async fn completed_scratch_call(
 	runtime.file("notes.md", b"notes");
 	let (mut scope, run, _) = invoke_fixture(name, json!({}));
 	scope.pod = Some(context(runtime));
-	let Invocation::Pod(call) = super::invoke(&mut scope, &run, name, input, "test")
-		.await
-		.unwrap()
-	else {
+	let Invocation::Pod(call) = crate::OutsideTx::test_root(async |outside| {
+		super::invoke(outside, &mut scope, &run, name, input, "test").await
+	})
+	.await
+	.unwrap() else {
 		panic!("expected a Scratch Space request")
 	};
 	let completed = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
@@ -1847,16 +1877,20 @@ async fn apply_patch_defers_writes_during_storage_hold_but_allows_deletes_and_re
 	});
 
 	let write_key = Uuid::new_v4();
-	let deferred = super::invoke(
-		&mut scope,
-		&run,
-		"apply_patch",
-		json!({
-			"idempotency_key": write_key,
-			"patch": "*** Begin Patch\n*** Add File: a.txt\n+changed\n*** End Patch",
-		}),
-		"test",
-	)
+	let deferred = crate::OutsideTx::test_root(async |outside| {
+		super::invoke(
+			outside,
+			&mut scope,
+			&run,
+			"apply_patch",
+			json!({
+				"idempotency_key": write_key,
+				"patch": "*** Begin Patch\n*** Add File: a.txt\n+changed\n*** End Patch",
+			}),
+			"test",
+		)
+		.await
+	})
 	.await;
 	assert!(matches!(
 		&deferred,
@@ -1868,7 +1902,7 @@ async fn apply_patch_defers_writes_during_storage_hold_but_allows_deletes_and_re
 		"held write must not reserve an idempotency claim"
 	);
 
-	let mixed = super::invoke(
+	let mixed = crate::OutsideTx::test_root(async |outside| super::invoke(outside,
 		&mut scope,
 		&run,
 		"apply_patch",
@@ -1878,19 +1912,23 @@ async fn apply_patch_defers_writes_during_storage_hold_but_allows_deletes_and_re
 		}),
 		"test",
 	)
-	.await;
+	.await).await;
 	assert!(matches!(mixed, Err(Error::TaskPodCapacityPending(_))));
 
-	let delete_ok = super::invoke(
-		&mut scope,
-		&run,
-		"apply_patch",
-		json!({
-			"idempotency_key": Uuid::new_v4(),
-			"patch": "*** Begin Patch\n*** Delete File: notes.md\n*** End Patch",
-		}),
-		"test",
-	)
+	let delete_ok = crate::OutsideTx::test_root(async |outside| {
+		super::invoke(
+			outside,
+			&mut scope,
+			&run,
+			"apply_patch",
+			json!({
+				"idempotency_key": Uuid::new_v4(),
+				"patch": "*** Begin Patch\n*** Delete File: notes.md\n*** End Patch",
+			}),
+			"test",
+		)
+		.await
+	})
 	.await
 	.expect("delete-only apply_patch must proceed during storage write hold");
 	let Invocation::Pod(call) = delete_ok else {
@@ -1922,6 +1960,7 @@ async fn apply_patch_defers_writes_during_storage_hold_but_allows_deletes_and_re
 	let pending_claim = Uuid::new_v4();
 	scope.cache_entry = Some((pending_key, pending_digest, json!(pending_claim)));
 	let recovered = super::invoke(
+		outside,
 		&mut scope,
 		&run,
 		"apply_patch",
@@ -1958,6 +1997,7 @@ async fn apply_patch_defers_writes_during_storage_hold_but_allows_deletes_and_re
 		waited_seconds: 120,
 	});
 	let read_ok = super::invoke(
+		outside,
 		&mut scope2,
 		&run2,
 		"file_read",
@@ -1981,16 +2021,20 @@ async fn delete_only_apply_patch_requires_write_authority_during_storage_hold() 
 	});
 	run.control = aidash_domain::RunControl::Paused;
 
-	let err = super::invoke(
-		&mut scope,
-		&run,
-		"apply_patch",
-		json!({
-			"idempotency_key": Uuid::new_v4(),
-			"patch": "*** Begin Patch\n*** Delete File: notes.md\n*** End Patch",
-		}),
-		"test",
-	)
+	let err = crate::OutsideTx::test_root(async |outside| {
+		super::invoke(
+			outside,
+			&mut scope,
+			&run,
+			"apply_patch",
+			json!({
+				"idempotency_key": Uuid::new_v4(),
+				"patch": "*** Begin Patch\n*** Delete File: notes.md\n*** End Patch",
+			}),
+			"test",
+		)
+		.await
+	})
 	.await;
 	assert!(matches!(err, Err(Error::Conflict(ref msg)) if msg == "RUN_NOT_ACTIVE"));
 }

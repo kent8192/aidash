@@ -46,7 +46,11 @@ async fn save_again_retries_unsaved_layer_and_enforces_state_and_authority(
 			"resources": {"kinds": ["thread"]}
 		}]
 	});
-	let current_revision = auth.snapshot("acme").await.unwrap().revision;
+	let current_revision =
+		crate::database::test_root(async |outside| auth.snapshot(outside, "acme").await)
+			.await
+			.unwrap()
+			.revision;
 	auth.replace(
 		"acme",
 		current_revision,

@@ -11,7 +11,7 @@ pub async fn advance(
 	scope: &mut dyn WorkerStep,
 	token: Uuid,
 ) -> Result<()> {
-	if scope.cancel_scoped(token).await? {
+	if scope.cancel_scoped(outside, token).await? {
 		super::timings::outcome("scoped_cancellation");
 		return Ok(());
 	}

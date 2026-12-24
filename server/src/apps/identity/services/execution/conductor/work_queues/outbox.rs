@@ -2960,7 +2960,11 @@ mod tests {
 			let authorization = crate::authorization::Authorization {
 				pool: store.pool.clone(),
 			};
-			let current = authorization.snapshot("acme").await.unwrap();
+			let current = crate::database::test_root(async |outside| {
+				authorization.snapshot(outside, "acme").await
+			})
+			.await
+			.unwrap();
 			let mut bundle = serde_json::to_value(&current.bundle).unwrap();
 			bundle["subjects"][&agent_subject] = json!({"kind": "agent", "node": node.node});
 			authorization
@@ -2982,7 +2986,11 @@ mod tests {
 			.unwrap()
 			.token;
 			let crate::authorization::identity::Actor::Subject(identity) =
-				authorization.authenticate(&token).await.unwrap()
+				crate::database::test_root(async |outside| {
+					authorization.authenticate(outside, &token).await
+				})
+				.await
+				.unwrap()
 			else {
 				panic!("expected subject credential");
 			};
@@ -4055,7 +4063,10 @@ mod tests {
 		let auth = crate::authorization::Authorization {
 			pool: fx.store.pool.clone(),
 		};
-		let prior = auth.snapshot("acme").await.unwrap();
+		let prior =
+			crate::database::test_root(async |outside| auth.snapshot(outside, "acme").await)
+				.await
+				.unwrap();
 		let mut policy = serde_json::to_value(&prior.bundle).unwrap();
 		policy["policies"].as_array_mut().unwrap().push(json!({
 			"id": "item-b-hidden", "effect": "deny", "subjects": {"ids": [fx.agent_subject]},
@@ -4770,7 +4781,10 @@ mod tests {
 		let auth = crate::authorization::Authorization {
 			pool: fx.store.pool.clone(),
 		};
-		let prior = auth.snapshot("acme").await.unwrap();
+		let prior =
+			crate::database::test_root(async |outside| auth.snapshot(outside, "acme").await)
+				.await
+				.unwrap();
 		let mut policy = serde_json::to_value(&prior.bundle).unwrap();
 		policy["policies"].as_array_mut().unwrap().push(json!({
 			"id": "collector-denied", "effect": "deny", "subjects": {"ids":[fx.agent_subject]},
@@ -5003,7 +5017,10 @@ mod tests {
 		let auth = crate::authorization::Authorization {
 			pool: fx.store.pool.clone(),
 		};
-		let current = auth.snapshot("acme").await.unwrap();
+		let current =
+			crate::database::test_root(async |outside| auth.snapshot(outside, "acme").await)
+				.await
+				.unwrap();
 		let mut policy = serde_json::to_value(&current.bundle).unwrap();
 		policy["policies"].as_array_mut().unwrap().push(json!({
 			"id":"no-collector-events", "effect":"deny", "subjects":{"ids":[fx.agent_subject]},

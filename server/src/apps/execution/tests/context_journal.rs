@@ -216,13 +216,15 @@ async fn saves_journal_original_events_with_their_origin(
 		]
 	);
 	assert_eq!(
-		f.store
-			.run(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.context
-			.history
-			.len(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.context
+		.history
+		.len(),
 		2
 	);
 	let range = aidash_server::database::test_root(async |outside| {
@@ -565,13 +567,15 @@ async fn adoption_requires_an_open_attempt_and_its_journaled_range(
 		Err(aidash_application::Error::Conflict(_))
 	));
 	assert_eq!(
-		f.store
-			.run(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.context
-			.history
-			.len(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.context
+		.history
+		.len(),
 		3
 	);
 	assert_eq!(
@@ -635,7 +639,11 @@ async fn adoption_requires_an_open_attempt_and_its_journaled_range(
 	.await
 	.unwrap();
 	// Assert: projection, attempt and event changed together.
-	let saved = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let saved = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(saved.context.history.len(), 1);
 	assert_eq!(saved.context.compactions, run.context.compactions + 1);
 	assert_eq!(
@@ -726,13 +734,15 @@ async fn a_source_checkpoint_is_durable_and_keeps_the_lease(
 		.await
 		.unwrap();
 	assert!(
-		!f.store
-			.run(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.recovery
-			.degraded
-			.outage
+		!aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.recovery
+		.degraded
+		.outage
 	);
 	f.store
 		.release_lease(&TEST_FIXTURE, run.id, worker)
@@ -1173,13 +1183,15 @@ async fn journal_lifecycle_preserves_sequence_and_refuses_late_saves(
 				.unwrap();
 		assert_eq!(last, 4);
 		assert_eq!(
-			f.store
-				.run(&TEST_FIXTURE, run.id)
-				.await
-				.unwrap()
-				.context
-				.journal
-				.head,
+			aidash_server::database::test_root(async |outside| f
+				.store
+				.run(outside, &TEST_FIXTURE, run.id)
+				.await)
+			.await
+			.unwrap()
+			.context
+			.journal
+			.head,
 			3
 		);
 		let (status, details) = request(

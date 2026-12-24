@@ -361,7 +361,12 @@ impl CoordinatorRepository for Adapter {
 	) -> Result<Box<dyn RecoveryBatch>> {
 		unexpected()
 	}
-	async fn issue_authority(&self, _state: &Status, _node: &str) -> Result<()> {
+	async fn issue_authority(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_state: &Status,
+		_node: &str,
+	) -> Result<()> {
 		unexpected()
 	}
 	async fn settle_authority(&self, _id: Uuid, _node: &str, _phase: &str) -> Result<()> {

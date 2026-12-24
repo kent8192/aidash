@@ -882,14 +882,16 @@ impl Dispatch {
 		)
 		.await;
 		assert_eq!(status, 200);
-		let run = f
-			.store
-			.runs(&TenancyScope::tenant(&tenant).unwrap())
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| run.task_id.to_string() == task["id"].as_str().unwrap())
-			.unwrap();
+		let run = aidash_server::database::test_root(async |outside| {
+			f.store
+				.runs(outside, &TenancyScope::tenant(&tenant).unwrap())
+				.await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.task_id.to_string() == task["id"].as_str().unwrap())
+		.unwrap();
 		Self {
 			tenant,
 			context,
@@ -1141,7 +1143,11 @@ async fn actual_allocation_receipts_reach_frozen_usage_before_independent_ack(
 
 	// Acquire the real capacity barrier before the provider's normal idle stop.
 	// No authority transition is attempted while this lock is held.
-	let mut held = d.control().begin(&TenancyScope::NoTenant).await.unwrap();
+	let mut held = d
+		.control()
+		.begin_elsewhere(&TenancyScope::NoTenant)
+		.await
+		.unwrap();
 	aidash_server::authorization::services::nodes::lock_capacity(&mut *held, &dispatch.tenant)
 		.await
 		.unwrap();
@@ -1321,7 +1327,11 @@ async fn actual_allocation_receipts_reach_frozen_usage_before_independent_ack(
 		&recorder,
 		"authority-loss Task command is running",
 		async || {
-			let native = commands.result(&authority_id.to_string()).await.ok()?;
+			let native = aidash_server::database::test_root(async |outside| {
+				commands.result(outside, &authority_id.to_string()).await
+			})
+			.await
+			.ok()?;
 			assert_eq!(native.operation_id, authority_id.to_string());
 			(native.status == "running" && native.pod_uid.is_some()).then_some(native)
 		},
@@ -1337,7 +1347,11 @@ async fn actual_allocation_receipts_reach_frozen_usage_before_independent_ack(
 		"authority loss must precede the real shell's natural/deadline completion"
 	);
 	assert!(evidence.receipt(&authority_uid, 0).is_none());
-	let mut held = d.control().begin(&TenancyScope::NoTenant).await.unwrap();
+	let mut held = d
+		.control()
+		.begin_elsewhere(&TenancyScope::NoTenant)
+		.await
+		.unwrap();
 	aidash_server::authorization::services::nodes::lock_capacity(&mut *held, &dispatch.tenant)
 		.await
 		.unwrap();
@@ -1391,7 +1405,7 @@ async fn actual_allocation_receipts_reach_frozen_usage_before_independent_ack(
 		"authority withdrawal requests cancellation and native writer stops",
 		async || {
 			let row = operation(&d, &dispatch.tenant, authority_id).await;
-			let native=commands.result(&authority_id.to_string()).await.ok()?;
+			let native=aidash_server::database::test_root(async |outside| commands.result(outside, &authority_id.to_string()).await).await.ok()?;
 assert_eq!(only(&json!(native), &["operation_id","run_id","scratch_space_id","pod_uid"]),authority_binding);
 (matches!(row["state"].as_str(),Some("cancelling"|"withdrawn"))
  && row["result"]["error"]=="AUTHORITY_WITHDRAWN"
@@ -1464,15 +1478,17 @@ assert_eq!(only(&json!(native), &["operation_id","run_id","scratch_space_id","po
 		.await
 		.unwrap()
 	);
-	let run = d
-		.federation
-		.store
-		.runs(&TenancyScope::tenant(&dispatch.tenant).unwrap())
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.id == dispatch.run.id)
-		.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		d.federation
+			.store
+			.runs(outside, &TenancyScope::tenant(&dispatch.tenant).unwrap())
+			.await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.id == dispatch.run.id)
+	.unwrap();
 	assert!(run.state.phase().is_terminal());
 	evidence.record(json!({"kind":"run_terminal","run":run.id,"phase":run.state.phase().as_str()}));
 	let pending = controller

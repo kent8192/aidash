@@ -309,12 +309,15 @@ async fn until_phase(scenario: &Scenario, phase: RunPhase) -> Run {
 		federation: scenario.runtime.clone(),
 	};
 	for _ in 0..600 {
-		let run = scenario
-			.runtime
-			.store
-			.run(&TEST_FIXTURE, scenario.run)
-			.await
-			.unwrap();
+		let run = aidash_server::database::test_root(async |outside| {
+			scenario
+				.runtime
+				.store
+				.run(outside, &TEST_FIXTURE, scenario.run)
+				.await
+		})
+		.await
+		.unwrap();
 		if run.phase() == phase {
 			return run;
 		}
@@ -334,12 +337,15 @@ async fn until_phase(scenario: &Scenario, phase: RunPhase) -> Run {
 
 /// The Conductor's last Tool call and result, for failure messages.
 async fn last_tool(scenario: &Scenario) -> String {
-	let run = scenario
-		.runtime
-		.store
-		.run(&TEST_FIXTURE, scenario.run)
-		.await
-		.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run(outside, &TEST_FIXTURE, scenario.run)
+			.await
+	})
+	.await
+	.unwrap();
 	let last = run.context.events().rev().find_map(|event| match event {
 		aidash_domain::context::ContextEvent::Tool { call, result, .. } => {
 			Some(format!("{}: {result:?}", call.name))
@@ -1381,11 +1387,19 @@ pub(super) async fn member_inputs(scenario: &Scenario, id: &str) -> Vec<String> 
 	let store = &scenario.runtime.store;
 	let marker = format!("Your Participant id is {id}.");
 	let mut inputs = Vec::new();
-	for run in store.runs(&TEST_FIXTURE).await.unwrap() {
+	for run in
+		aidash_server::database::test_root(async |outside| store.runs(outside, &TEST_FIXTURE).await)
+			.await
+			.unwrap()
+	{
 		if run.id == scenario.run {
 			continue;
 		}
-		let task = store.task(&TEST_FIXTURE, run.task_id).await.unwrap();
+		let task = aidash_server::database::test_root(async |outside| {
+			store.task(outside, &TEST_FIXTURE, run.task_id).await
+		})
+		.await
+		.unwrap();
 		if task.title == id || task.description.contains(&marker) {
 			inputs.extend(
 				test_root(async |outside| store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
@@ -1605,12 +1619,15 @@ async fn a_member_that_could_not_settles_through_the_card_writer_while_its_card_
 	.fetch_one(driver)
 	.await
 	.unwrap();
-	let ended = scenario
-		.runtime
-		.store
-		.run(&TEST_FIXTURE, member)
-		.await
-		.unwrap();
+	let ended = aidash_server::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run(outside, &TEST_FIXTURE, member)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		ended
 			.context
@@ -2005,13 +2022,12 @@ async fn a_second_goal_does_not_hand_the_request_over_again(
 	script_participants(&scenario, vec![], vec![ask_user("Which edition?")]);
 	scenario.advance_until(|run| run.recovery.team_wait).await;
 	tick_until(&scenario, |card| open_questions(card, "worker") == 1).await;
-	let runs_before = scenario
-		.runtime
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.len();
+	let runs_before = aidash_server::database::test_root(async |outside| {
+		scenario.runtime.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.len();
 	scenario.followup("Please also check the dates.").await;
 	scenario.responses.lock().unwrap().extend([
 		call(
@@ -2034,21 +2050,25 @@ async fn a_second_goal_does_not_hand_the_request_over_again(
 	for _ in 0..20 {
 		tick(&worker).await;
 	}
-	let run = scenario
-		.runtime
-		.store
-		.run(&TEST_FIXTURE, scenario.run)
-		.await
-		.unwrap();
-	assert!(run.recovery.team_wait, "the first hand-over is still out");
-	assert_eq!(
+	let run = aidash_server::database::test_root(async |outside| {
 		scenario
 			.runtime
 			.store
-			.runs(&TEST_FIXTURE)
+			.run(outside, &TEST_FIXTURE, scenario.run)
 			.await
-			.unwrap()
-			.len(),
+	})
+	.await
+	.unwrap();
+	assert!(run.recovery.team_wait, "the first hand-over is still out");
+	assert_eq!(
+		aidash_server::database::test_root(async |outside| scenario
+			.runtime
+			.store
+			.runs(outside, &TEST_FIXTURE)
+			.await)
+		.await
+		.unwrap()
+		.len(),
 		runs_before,
 		"the Goal edit started a second hand-over while the first was outstanding"
 	);
@@ -2189,16 +2209,15 @@ async fn latest_topology_pins_the_current_stable_carried_approval(
 	assert_eq!(status, 200, "{opened}");
 	assert_eq!(opened["task"]["task_model"]["model"]["version"], "1.0.0");
 	let thread = serde_json::from_value(opened["id"].clone()).unwrap();
-	let run = scenario
-		.runtime
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|candidate| candidate.thread_id == thread)
-		.unwrap()
-		.id;
+	let run = aidash_server::database::test_root(async |outside| {
+		scenario.runtime.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|candidate| candidate.thread_id == thread)
+	.unwrap()
+	.id;
 	scenario.responses.lock().unwrap().extend(script());
 	let next = Scenario {
 		thread,
@@ -2399,7 +2418,11 @@ async fn a_named_node_seat_runs_the_receivers_visible_agent(
 	};
 	let mut received = None;
 	for _ in 0..45 {
-		let runs = c.store.runs(&TEST_FIXTURE).await.unwrap();
+		let runs = aidash_server::database::test_root(async |outside| {
+			c.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap();
 		if let Some(run) = runs.iter().find(|run| run.agent_id == "research") {
 			assert_eq!(run.agent_version, "1.0.0");
 			let mut receiver_tx = c.store.pool.fixture_driver().begin().await.unwrap();
@@ -2515,15 +2538,15 @@ async fn a_named_node_seat_runs_the_receivers_visible_agent(
 	.await;
 	assert_eq!(status, 200, "{opened}");
 	let thread = serde_json::from_value(opened["id"].clone()).unwrap();
-	let run = a
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.thread_id == thread)
-		.unwrap()
-		.id;
+	let run = aidash_server::database::test_root(async |outside| {
+		a.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.thread_id == thread)
+	.unwrap()
+	.id;
 	let mut replies = VecDeque::from([
 		call("goal_propose", json!({"goal":"Check the next report."})),
 		call("topology_apply", json!({"document":other_team.to_string()})),
@@ -2565,7 +2588,15 @@ async fn a_named_node_seat_runs_the_receivers_visible_agent(
 		"consents",
 	);
 	assert!(refused.card().await["topology"].is_null());
-	assert!(d.store.runs(&TEST_FIXTURE).await.unwrap().is_empty());
+	assert!(
+		aidash_server::database::test_root(async |outside| d
+			.store
+			.runs(outside, &TEST_FIXTURE)
+			.await)
+		.await
+		.unwrap()
+		.is_empty()
+	);
 }
 
 #[rstest::rstest]
@@ -2762,7 +2793,11 @@ async fn a_note_past_the_recipients_room_arrives_as_a_reference_it_reads_back(
 
 	let store = &scenario.runtime.store;
 	let mut delivered = Vec::new();
-	for run in store.runs(&TEST_FIXTURE).await.unwrap() {
+	for run in
+		aidash_server::database::test_root(async |outside| store.runs(outside, &TEST_FIXTURE).await)
+			.await
+			.unwrap()
+	{
 		delivered.extend(
 			test_root(async |outside| store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
 				.await
@@ -3350,7 +3385,11 @@ async fn source_queue_keeps_the_selected_entry_for_the_next_batch(
 	scenario.advance_until(|r| r.recovery.team_wait).await;
 	assert_eq!(scenario.card().await["work_queues"][0]["pending"], 1);
 	let card = tick_until(&scenario, |c| c["work_queues"][0]["completed"] == 2).await;
-	let runs = scenario.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
+	let runs = aidash_server::database::test_root(async |outside| {
+		scenario.runtime.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap();
 	for item in card["work_queues"][0]["items"].as_array().unwrap() {
 		let host: Uuid = serde_json::from_value(item["child_task_id"].clone()).unwrap();
 		assert!(!runs.iter().any(|run| run.task_id == host));
@@ -3615,7 +3654,11 @@ async fn a_queued_reviewer_that_could_not_choose_fails_without_passing(
 	assert_eq!(item["error"], reason);
 	let id = serde_json::from_value(item["child_task_id"].clone()).unwrap();
 	let store = &scenario.runtime.store;
-	let task = store.task(&TEST_FIXTURE, id).await.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		store.task(outside, &TEST_FIXTURE, id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(task.status, aidash_domain::TaskStatus::Failed);
 	// The host owns the failed Item Task. Its child made the declaration.
 	let reviewer = item["participants"]
@@ -3625,7 +3668,11 @@ async fn a_queued_reviewer_that_could_not_choose_fails_without_passing(
 		.find(|participant| participant["id"] == "review")
 		.expect("the Reviewer ran");
 	let reviewer_id = serde_json::from_value(reviewer["task_id"].clone()).unwrap();
-	let child = store.task(&TEST_FIXTURE, reviewer_id).await.unwrap();
+	let child = aidash_server::database::test_root(async |outside| {
+		store.task(outside, &TEST_FIXTURE, reviewer_id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(child.parent_id, Some(task.id));
 	assert_eq!(child.status, aidash_domain::TaskStatus::Failed);
 	assert_eq!(
@@ -3945,12 +3992,15 @@ async fn a_task_plan_stop_during_a_breaker_hold_ends_each_review_with_its_own_re
 	let told = conductor_notices(&scenario, "wq-item-fail").await;
 	assert_eq!(told.len(), 5, "{told:?}");
 	assert!(told.values().all(|count| *count == 1), "{told:?}");
-	let root = scenario
-		.runtime
-		.store
-		.run(&TEST_FIXTURE, scenario.run)
-		.await
-		.unwrap();
+	let root = aidash_server::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run(outside, &TEST_FIXTURE, scenario.run)
+			.await
+	})
+	.await
+	.unwrap();
 	let authority =
 		test_root(async |outside| StepAuthority::begin(outside, &scenario.runtime, &root).await)
 			.await
@@ -4153,7 +4203,11 @@ async fn open_reviews(
 async fn all_input_keys(scenario: &Scenario) -> Vec<String> {
 	let store = &scenario.runtime.store;
 	let mut keys = Vec::new();
-	for run in store.runs(&TEST_FIXTURE).await.unwrap() {
+	for run in
+		aidash_server::database::test_root(async |outside| store.runs(outside, &TEST_FIXTURE).await)
+			.await
+			.unwrap()
+	{
 		keys.extend(
 			test_root(async |outside| store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
 				.await
@@ -4376,11 +4430,19 @@ async fn an_initial_review_failure_settles_once_it_is_final(
 async fn seat_run(scenario: &Scenario, id: &str) -> Option<Uuid> {
 	let store = &scenario.runtime.store;
 	let marker = format!("Your Participant id is {id}.");
-	for run in store.runs(&TEST_FIXTURE).await.unwrap() {
+	for run in
+		aidash_server::database::test_root(async |outside| store.runs(outside, &TEST_FIXTURE).await)
+			.await
+			.unwrap()
+	{
 		if run.id == scenario.run {
 			continue;
 		}
-		let task = store.task(&TEST_FIXTURE, run.task_id).await.unwrap();
+		let task = aidash_server::database::test_root(async |outside| {
+			store.task(outside, &TEST_FIXTURE, run.task_id).await
+		})
+		.await
+		.unwrap();
 		if task.title == id || task.description.contains(&marker) {
 			return Some(run.id);
 		}
@@ -5775,12 +5837,15 @@ async fn an_item_keeps_the_revision_it_started_under_through_recovery(
 /// accepted deliverable and input versions.
 async fn edit_ocrsource(scenario: &Scenario, topology: &Value, manifest: Uuid, key: &str) {
 	use aidash_server::authorization::services::execution::StepAuthority;
-	let root = scenario
-		.runtime
-		.store
-		.run(&TEST_FIXTURE, scenario.run)
-		.await
-		.unwrap();
+	let root = aidash_server::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run(outside, &TEST_FIXTURE, scenario.run)
+			.await
+	})
+	.await
+	.unwrap();
 	let revision = scenario.card().await["task_plan"]["plan"]["revision"].clone();
 	let authority =
 		test_root(async |outside| StepAuthority::begin(outside, &scenario.runtime, &root).await)

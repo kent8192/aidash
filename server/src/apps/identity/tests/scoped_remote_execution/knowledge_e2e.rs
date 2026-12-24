@@ -41,12 +41,12 @@ async fn e2e_knowledge_remote_run_cannot_copy_a_home_attachment_to_receiver_scra
 	scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
-	let thread =
-		p.a.store
-			.task(&TEST_FIXTURE, p.task)
-			.await
-			.unwrap()
-			.thread_id;
+	let thread = crate::database::test_root(async |outside| {
+		p.a.store.task(outside, &TEST_FIXTURE, p.task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let mut tools = aidash_domain::federation::tool_lists::DEFAULT_TOOLS.to_vec();
 	tools.push("attachment_copy");
 	receiver_material::set_lists(&p.a, &p.b, &tools, 1).await;
@@ -106,12 +106,12 @@ async fn e2e_knowledge_task_participant_changes_require_the_observed_assignment(
 	scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
-	let thread =
-		p.a.store
-			.task(&TEST_FIXTURE, p.task)
-			.await
-			.unwrap()
-			.thread_id;
+	let thread = crate::database::test_root(async |outside| {
+		p.a.store.task(outside, &TEST_FIXTURE, p.task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	// A Task uses a logical participant only through an observed, open Task revision.
 	let (status, participant) = request(
 		&p.aa,

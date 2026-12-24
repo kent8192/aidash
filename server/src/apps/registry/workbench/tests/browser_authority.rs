@@ -860,7 +860,11 @@ async fn a_removed_binding_disables_the_identity_before_workbench_authority_lock
 		})
 		.await
 		.unwrap();
-	let actor = authorization.authenticate(&issued.token).await.unwrap();
+	let actor = aidash_server::database::test_root(async |outside| {
+		authorization.authenticate(outside, &issued.token).await
+	})
+	.await
+	.unwrap();
 	wb.f.store =
 		wb.f.store
 			.clone()

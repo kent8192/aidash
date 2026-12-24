@@ -1153,6 +1153,7 @@ pub async fn delegate_with_model<R: HomeRepository>(
 	if prior.is_none() {
 		repository
 			.prepare(
+				outside,
 				task,
 				PrepareInput {
 					task_model: selection.cloned(),

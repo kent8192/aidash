@@ -2,6 +2,7 @@
 pub(crate) use crate::apps::identity::serializers::peer_admission::{
 	Admission, Input, MessageInput, PeerDeclineCallInput, RemoteExecutionControlInput,
 };
+use crate::database::native::Open;
 use crate::{
 	Result,
 	authorization::{access::Access, remote::Description},
@@ -39,8 +40,14 @@ fn source(admitted: &Admitted) -> String {
 	admitted.sender.to_string()
 }
 impl PeerAdmissions {
-	pub(crate) async fn admit(&self, admitted: Admitted, input: Input) -> Result<Admission> {
+	pub(crate) async fn admit(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		admitted: Admitted,
+		input: Input,
+	) -> Result<Admission> {
 		app::admit(
+			outside,
 			&crate::bootstrap::peer_admission_repository(&self.runtime),
 			&admitted.receiver.node,
 			&source(&admitted),
@@ -50,8 +57,14 @@ impl PeerAdmissions {
 		.map(Into::into)
 		.map_err(Into::into)
 	}
-	pub(crate) async fn verify(&self, admitted: Admitted, id: Uuid) -> Result<bool> {
+	pub(crate) async fn verify(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		admitted: Admitted,
+		id: Uuid,
+	) -> Result<bool> {
 		app::verify(
+			outside,
 			&crate::bootstrap::peer_admission_repository(&self.runtime),
 			&admitted.receiver.node,
 			&source(&admitted),
@@ -62,6 +75,7 @@ impl PeerAdmissions {
 	}
 }
 pub(crate) async fn message(
+	outside: &mut aidash_application::OutsideTx,
 	f: Federation,
 	admitted: Admitted,
 	id: Uuid,
@@ -72,6 +86,7 @@ pub(crate) async fn message(
 		content: input.message.content,
 	};
 	app::message(
+		outside,
 		&crate::bootstrap::peer_admission_repository(&f),
 		&source(&admitted),
 		id,
@@ -124,11 +139,13 @@ pub(crate) async fn decline_call(
 	.map_err(Into::into)
 }
 pub(crate) async fn status(
+	outside: &mut aidash_application::OutsideTx,
 	f: Federation,
 	admitted: Admitted,
 	input: Input,
 ) -> Result<Option<Activation>> {
 	app::status(
+		outside,
 		&crate::bootstrap::peer_admission_repository(&f),
 		&source(&admitted),
 		input.grant_id,
@@ -154,20 +171,36 @@ pub(crate) async fn activate(
 	.await
 	.map_err(Into::into)
 }
-pub(crate) async fn run_grant(store: &Store, run: &RunMetadata) -> Result<Option<Uuid>> {
-	app::run_grant(&crate::bootstrap::peer_admission_records(store), run)
-		.await
-		.map_err(Into::into)
+pub(crate) async fn run_grant(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	run: &RunMetadata,
+) -> Result<Option<Uuid>> {
+	app::run_grant(
+		outside,
+		&crate::bootstrap::peer_admission_records(store),
+		run,
+	)
+	.await
+	.map_err(Into::into)
 }
-pub(crate) async fn worker_lease(
+pub(crate) async fn worker_lease<'o>(
+	outside: &'o mut aidash_application::OutsideTx,
 	f: &Federation,
 	run: &RunMetadata,
-) -> Result<Option<(Access, AgentConfig)>> {
-	let result = app::worker_lease(&crate::bootstrap::peer_admission_repository(f), run)
+) -> Result<Option<(Open<'o, Access>, AgentConfig)>> {
+	let lease = Open::lending_some(outside, async |outside| {
+		app::worker_lease(
+			outside,
+			&crate::bootstrap::peer_admission_repository(f),
+			run,
+		)
 		.await
-		.map(|r| r.map(|(scope, agent)| (*scope.access, agent)))
-		.map_err(crate::Error::from);
-	let Some((mut access, agent)) = result? else {
+		.map(|lease| lease.map(|(scope, agent)| (*scope.access, agent)))
+		.map_err(crate::Error::from)
+	})
+	.await?;
+	let Some((mut access, agent)) = lease.map(Open::split) else {
 		return Ok(None);
 	};
 	if run.agent_id == aidash_domain::tool::conductor::ID {
@@ -179,21 +212,28 @@ pub(crate) async fn worker_lease(
 	}
 	Ok(Some((access, agent)))
 }
-pub(crate) async fn leaf_lease(
+
+pub(crate) async fn leaf_lease<'o>(
+	outside: &'o mut aidash_application::OutsideTx,
 	f: &Federation,
 	receiver: &aidash_domain::nodes::NodeName,
 	source: &str,
 	grant: Uuid,
 	admission: Uuid,
-) -> Result<(Access, Description)> {
-	app::leaf_lease(
-		&crate::bootstrap::peer_admission_repository(f),
-		receiver,
-		source,
-		grant,
-		admission,
-	)
-	.await
-	.map(|(scope, d)| (*scope.access, d))
-	.map_err(Into::into)
+) -> Result<(Open<'o, Access>, Description)> {
+	Ok(Open::lending(outside, async |outside| {
+		app::leaf_lease(
+			outside,
+			&crate::bootstrap::peer_admission_repository(f),
+			receiver,
+			source,
+			grant,
+			admission,
+		)
+		.await
+		.map(|(scope, description)| (*scope.access, description))
+		.map_err(crate::Error::from)
+	})
+	.await?
+	.split())
 }

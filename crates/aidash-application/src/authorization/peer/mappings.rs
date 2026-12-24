@@ -128,6 +128,7 @@ pub async fn with_access<'o, R: MappingRepository, T: Send + 'o>(
 		Acting::Mapped { subject, .. } => {
 			with_mapped(
 				outside,
+				outside,
 				repository,
 				&admitted.tenant,
 				&admitted.receiver.node,

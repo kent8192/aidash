@@ -2211,7 +2211,9 @@ async fn node_audit_expiry_after_whole_tenant_purge_does_not_starve_live_tenant_
 	// not race that background lease with a second test-owned claim.
 	sqlx::query("UPDATE tenant_deletions SET deleted_at=clock_timestamp()-interval '100 days',purge_after=clock_timestamp()-interval '70 days' WHERE tenant=$1 AND restored_at IS NULL")
         .bind(purged_tenant).execute(d.federation.store.pool.fixture_driver()).await.unwrap();
-	let mut claimed = tenant_purge::claim(&d.federation.store).await.unwrap();
+	let mut claimed = tenant_purge::claim(outside, &d.federation.store)
+		.await
+		.unwrap();
 	assert_eq!(claimed.len(), 1);
 	test_root(async |outside| {
 		tenant_purge::purge_tenant(outside, &d.federation.store, claimed.pop().unwrap()).await

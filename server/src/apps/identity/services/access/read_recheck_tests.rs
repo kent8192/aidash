@@ -1364,7 +1364,9 @@ async fn the_loop_stops_what_is_running_when_a_read_is_revoked(
 	let repository = crate::apps::execution::repositories::operations::reconciliation::Repository {
 		store: &fixture.store,
 	};
-	let targets = repository.targets().await.unwrap();
+	let targets = crate::database::test_root(async |outside| repository.targets(outside).await)
+		.await
+		.unwrap();
 	assert!(
 		targets.contains(&Target::Operation(operation)),
 		"{targets:?}"
@@ -1399,7 +1401,9 @@ async fn the_loop_stops_what_is_running_when_a_read_is_revoked(
 			Some("run_authority_revoked".to_owned())
 		)
 	);
-	let targets = repository.targets().await.unwrap();
+	let targets = crate::database::test_root(async |outside| repository.targets(outside).await)
+		.await
+		.unwrap();
 	assert_eq!(targets, vec![Target::RevokedRun(fixture.run)]);
 }
 
@@ -1422,7 +1426,9 @@ async fn a_run_whose_command_left_background_processes_is_still_rechecked(
 	let repository = crate::apps::execution::repositories::operations::reconciliation::Repository {
 		store: &fixture.store,
 	};
-	let targets = repository.targets().await.unwrap();
+	let targets = crate::database::test_root(async |outside| repository.targets(outside).await)
+		.await
+		.unwrap();
 	assert!(
 		targets.contains(&Target::Operation(operation)),
 		"{targets:?}"
@@ -1441,7 +1447,9 @@ async fn a_run_whose_command_left_background_processes_is_still_rechecked(
 	// Assert: the refusal marks the Run, which ends the target.
 	assert_eq!(checked, Outcome::Refused);
 	assert!(stopped.is_err(), "no Runner is configured");
-	let targets = repository.targets().await.unwrap();
+	let targets = crate::database::test_root(async |outside| repository.targets(outside).await)
+		.await
+		.unwrap();
 	assert!(
 		!targets.contains(&Target::Operation(operation)),
 		"{targets:?}"
@@ -1578,7 +1586,12 @@ async fn background_targets_retire_after_runner_proof_and_keep_the_background_id
 	test_root(async |outside| repository.maintain_read_recheck_targets(outside).await)
 		.await
 		.unwrap();
-	assert!(repository.targets().await.unwrap().contains(&target));
+	assert!(
+		crate::database::test_root(async |outside| repository.targets(outside).await)
+			.await
+			.unwrap()
+			.contains(&target)
+	);
 	runner.verify();
 	runner.reset_handlers();
 	runner.handle(
@@ -1589,7 +1602,12 @@ async fn background_targets_retire_after_runner_proof_and_keep_the_background_id
 	test_root(async |outside| repository.maintain_read_recheck_targets(outside).await)
 		.await
 		.unwrap();
-	assert!(!repository.targets().await.unwrap().contains(&target));
+	assert!(
+		!crate::database::test_root(async |outside| repository.targets(outside).await)
+			.await
+			.unwrap()
+			.contains(&target)
+	);
 	assert_eq!(
 		operation_state(&fixture, operation).await.1["left_running"],
 		left
@@ -1615,14 +1633,21 @@ async fn a_finished_python_cell_leaves_its_session_in_read_recheck(
 		store: &fixture.store,
 	};
 	let target = Target::Operation(operation);
-	assert!(repository.targets().await.unwrap().contains(&target));
+	assert!(
+		crate::database::test_root(async |outside| repository.targets(outside).await)
+			.await
+			.unwrap()
+			.contains(&target)
+	);
 
 	fixture
 		.set_policy(1, Some(("reader", "message.read")))
 		.await;
 	assert_eq!(repository.check(target).await.unwrap(), Outcome::Refused);
 	assert!(repository.stop_refused(target).await.is_err());
-	let targets = repository.targets().await.unwrap();
+	let targets = crate::database::test_root(async |outside| repository.targets(outside).await)
+		.await
+		.unwrap();
 	assert!(!targets.contains(&target));
 	assert!(targets.contains(&Target::RevokedRun(fixture.run)));
 }
@@ -1936,7 +1961,12 @@ async fn stdio_sessions_stay_in_read_recheck_until_the_runner_acknowledges_the_s
 		store: &fixture.store,
 	};
 	let target = Target::StdioSession(fixture.run);
-	assert!(repository.targets().await.unwrap().contains(&target));
+	assert!(
+		crate::database::test_root(async |outside| repository.targets(outside).await)
+			.await
+			.unwrap()
+			.contains(&target)
+	);
 	assert_eq!(repository.check(target).await.unwrap(), Outcome::Allowed);
 
 	phase("COMPLETED").await;
@@ -1971,7 +2001,12 @@ async fn stdio_sessions_stay_in_read_recheck_until_the_runner_acknowledges_the_s
 	let restarted = crate::apps::execution::repositories::operations::reconciliation::Repository {
 		store: &fixture.store,
 	};
-	assert!(restarted.targets().await.unwrap().contains(&target));
+	assert!(
+		crate::database::test_root(async |outside| restarted.targets(outside).await)
+			.await
+			.unwrap()
+			.contains(&target)
+	);
 	runner.handle(
 		stop()
 			.expect(1)
@@ -1980,7 +2015,12 @@ async fn stdio_sessions_stay_in_read_recheck_until_the_runner_acknowledges_the_s
 	test_root(async |outside| restarted.maintain_read_recheck_targets(outside).await)
 		.await
 		.unwrap();
-	assert!(!restarted.targets().await.unwrap().contains(&target));
+	assert!(
+		!crate::database::test_root(async |outside| restarted.targets(outside).await)
+			.await
+			.unwrap()
+			.contains(&target)
+	);
 }
 
 #[rstest]
@@ -2484,11 +2524,14 @@ async fn memory_maintenance_skips_a_completed_run_whose_identity_was_disabled(
 	tx.commit().await.unwrap();
 	sqlx::query("INSERT INTO memory_run_bindings (run_id,tenant,participant_id,provider_id,provider_version,participant_revision) VALUES ($1,'acme',$2,'aidash.memory','1.0.0',1)")
 		.bind(fixture.run).bind(participant).execute(fixture.driver()).await.unwrap();
-	let run = fixture
-		.store
-		.run(&TenancyScope::tenant("acme").unwrap(), fixture.run)
-		.await
-		.unwrap();
+	let run = crate::database::test_root(async |outside| {
+		fixture
+			.store
+			.run(outside, &TenancyScope::tenant("acme").unwrap(), fixture.run)
+			.await
+	})
+	.await
+	.unwrap();
 	let agent =
 		aidash_domain::entities::agent_subject(&run.home_node, &run.agent_id, &run.agent_version);
 	sqlx::query(
@@ -2500,8 +2543,16 @@ async fn memory_maintenance_skips_a_completed_run_whose_identity_was_disabled(
 	.await
 	.unwrap();
 	assert!(matches!(
-		crate::authorization::execution::access_for_run(&fixture.store, &run.metadata(), true)
-			.await,
+		crate::database::test_root(async |outside| {
+			crate::authorization::execution::access_for_run(
+				outside,
+				&fixture.store,
+				&run.metadata(),
+				true,
+			)
+			.await
+		})
+		.await,
 		Err(Error::CredentialForbidden(
 			crate::error::CredentialReason::IdentityDisabled
 		))
@@ -2776,7 +2827,11 @@ async fn a_sweep_pass_that_only_repeats_adds_no_rows_for_a_running_command(
 		store: &fixture.store,
 	};
 	let pass = async || {
-		let snapshot = repository.snapshot(operation).await.unwrap();
+		let snapshot = crate::database::test_root(async |outside| {
+			repository.snapshot(outside, operation).await
+		})
+		.await
+		.unwrap();
 		let run_id = snapshot.run_id;
 		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 			async |outside| {
@@ -3477,7 +3532,9 @@ async fn a_command_is_marked_withdrawn_even_when_the_runner_cannot_be_asked(
 	let (state, result) = operation_state(&fixture, operation).await;
 	assert_eq!(state, "cancelling");
 	assert_eq!(result["error"], "AUTHORITY_WITHDRAWN");
-	let targets = repository.targets().await.unwrap();
+	let targets = crate::database::test_root(async |outside| repository.targets(outside).await)
+		.await
+		.unwrap();
 	assert!(
 		!targets.contains(&target),
 		"legacy withdrawal handles the operation: {targets:?}"
@@ -3801,7 +3858,12 @@ async fn refused_run_stop_is_recovered_after_restart_and_acknowledged_only_on_su
 	);
 	assert_eq!(operation_state(&fixture, operation).await.0, "withdrawn");
 	let pending = Target::RevokedRun(fixture.run);
-	assert!(repository.targets().await.unwrap().contains(&pending));
+	assert!(
+		crate::database::test_root(async |outside| repository.targets(outside).await)
+			.await
+			.unwrap()
+			.contains(&pending)
+	);
 
 	// The old in-memory schedule has been lost; the durable row is still picked up.
 	let mut restarted = Schedule::default();
@@ -3816,7 +3878,12 @@ async fn refused_run_stop_is_recovered_after_restart_and_acknowledged_only_on_su
 	})
 	.await
 	.unwrap();
-	assert!(repository.targets().await.unwrap().contains(&pending));
+	assert!(
+		crate::database::test_root(async |outside| repository.targets(outside).await)
+			.await
+			.unwrap()
+			.contains(&pending)
+	);
 	let server = MockServiceWorker::new();
 	let calls = Arc::new(AtomicUsize::new(0));
 	let observed = calls.clone();
@@ -3876,7 +3943,12 @@ async fn refused_run_stop_is_recovered_after_restart_and_acknowledged_only_on_su
 			.await
 			.unwrap();
 	assert!(stopped_at.is_some());
-	assert!(!repository.targets().await.unwrap().contains(&pending));
+	assert!(
+		!crate::database::test_root(async |outside| repository.targets(outside).await)
+			.await
+			.unwrap()
+			.contains(&pending)
+	);
 	assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
@@ -4208,7 +4280,11 @@ async fn run_message_replay_keeps_one_exact_publisher(
 ) {
 	let fx = fixture(database.await, 0).await;
 	let scope = TenancyScope::tenant("acme").unwrap();
-	let run = fx.store.run(&scope, fx.run).await.unwrap().metadata();
+	let run =
+		crate::database::test_root(async |outside| fx.store.run(outside, &scope, fx.run).await)
+			.await
+			.unwrap()
+			.metadata();
 	let key = "publisher-replay";
 	for _ in 0..2 {
 		fx.store
@@ -4993,11 +5069,14 @@ async fn drive_history(fixture: &Fixture, count: usize) -> Vec<Uuid> {
 	use crate::database::native::{query, query_scalar};
 	use reinhardt::query::Value as Bind;
 
-	let run = fixture
-		.store
-		.run(&TenancyScope::tenant("acme").unwrap(), fixture.run)
-		.await
-		.unwrap();
+	let run = crate::database::test_root(async |outside| {
+		fixture
+			.store
+			.run(outside, &TenancyScope::tenant("acme").unwrap(), fixture.run)
+			.await
+	})
+	.await
+	.unwrap();
 	let mut access = fixture.access().await;
 	let drive = query_scalar::<Uuid>(
 		&Query::select()
@@ -5971,11 +6050,13 @@ async fn plan_sources_discard_on_tenant_subject_node_and_context_switches(
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
-	let run = f
-		.store
-		.run(&TenancyScope::tenant("acme").unwrap(), f.run)
-		.await
-		.unwrap();
+	let run = crate::database::test_root(async |outside| {
+		f.store
+			.run(outside, &TenancyScope::tenant("acme").unwrap(), f.run)
+			.await
+	})
+	.await
+	.unwrap();
 	let mut writer = f.access().await;
 	crate::apps::drives::repository::record_reads(&mut writer, &run, [file_id])
 		.await

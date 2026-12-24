@@ -122,7 +122,12 @@ async fn worker_remote_discovery_dependencies_survive_restart_and_hide_revoked_j
 	.await
 	.unwrap();
 	assert_eq!(calls.load(Ordering::SeqCst), 1);
-	let run = a.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		a.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	let path = format!("/api/executions/{}", run.id);
 	assert_eq!(
 		request(&a_app, &token, "GET", &path, Value::Null).await.0,
@@ -243,23 +248,26 @@ async fn worker_remote_discovery_dependencies_survive_restart_and_hide_revoked_j
 	};
 	for _ in 0..12 {
 		restarted.worker_once().await.unwrap();
-		if a.store
-			.run(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.phase()
-			.as_str() == "COMPLETED"
+		if aidash_server::database::test_root(async |outside| {
+			a.store.run(outside, &TEST_FIXTURE, run.id).await
+		})
+		.await
+		.unwrap()
+		.phase()
+		.as_str() == "COMPLETED"
 		{
 			break;
 		}
 	}
 	assert_eq!(
-		a.store
-			.run(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.phase()
-			.as_str(),
+		aidash_server::database::test_root(async |outside| a
+			.store
+			.run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.phase()
+		.as_str(),
 		"COMPLETED"
 	);
 	assert_eq!(

@@ -65,7 +65,16 @@ async fn a_rolling_update_pins_the_local_shell_only_with_catalog_approval(#[futu
 		.await,
 		403,
 	);
-	assert!(p.f.store.runs(&TEST_FIXTURE).await.unwrap().is_empty());
+	assert!(
+		aidash_server::database::test_root(async |outside| p
+			.f
+			.store
+			.runs(outside, &TEST_FIXTURE)
+			.await)
+		.await
+		.unwrap()
+		.is_empty()
+	);
 
 	approval(true, 2).await;
 	let single = expect(get(&p.app, &p.token, path).await, 200);
@@ -860,7 +869,11 @@ async fn a_conducted_skill_author_can_load_and_read_the_bound_package_with_a_nar
 			}]
 		}));
 		for _ in 0..80 {
-			let run = p.f.store.run(&TEST_FIXTURE, run).await.unwrap();
+			let run = aidash_server::database::test_root(async |outside| {
+				p.f.store.run(outside, &TEST_FIXTURE, run).await
+			})
+			.await
+			.unwrap();
 			if let Some(result) = run
 				.context
 				.history
@@ -1017,7 +1030,11 @@ async fn document_create_and_document_read_complete_through_async_pod_operation_
 		}));
 		let operation_id = 'wait_op: {
 			for _ in 0..80 {
-				let current = p.f.store.run(&TEST_FIXTURE, run).await.unwrap();
+				let current = aidash_server::database::test_root(async |outside| {
+					p.f.store.run(outside, &TEST_FIXTURE, run).await
+				})
+				.await
+				.unwrap();
 				if let RunState::Waiting(wait) = &current.state
 					&& let WaitingState::Operation { operation_id, .. } = wait.as_ref()
 				{
@@ -1047,7 +1064,11 @@ async fn document_create_and_document_read_complete_through_async_pod_operation_
 		// the Run's Operation wait; a loaded runner can take a while to get there.
 		let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
 		while tokio::time::Instant::now() < deadline {
-			let current = p.f.store.run(&TEST_FIXTURE, run).await.unwrap();
+			let current = aidash_server::database::test_root(async |outside| {
+				p.f.store.run(outside, &TEST_FIXTURE, run).await
+			})
+			.await
+			.unwrap();
 			if let Some(result) =
 				current
 					.context
@@ -1217,7 +1238,11 @@ async fn a_bound_working_agent_executes_quick_validate_via_shell_and_preserves_s
 			}]
 		}));
 		for _ in 0..80 {
-			let current = p.f.store.run(&TEST_FIXTURE, run).await.unwrap();
+			let current = aidash_server::database::test_root(async |outside| {
+				p.f.store.run(outside, &TEST_FIXTURE, run).await
+			})
+			.await
+			.unwrap();
 			if let Some(result) =
 				current
 					.context

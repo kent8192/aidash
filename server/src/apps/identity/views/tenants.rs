@@ -110,7 +110,10 @@ pub async fn restore(
 	request: Request,
 	Path(tenant): Path<String>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.restore(request.headers, tenant).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(service.restore(outside, request.headers, tenant).await)
+	}))
+	.await
 }
 
 /// Purges a deleted Tenant at once, ending its grace period (ADR 0061).

@@ -104,7 +104,7 @@ pub trait WorkerStep: Send {
 	}
 	fn recovery_store(&self) -> &dyn ExecutionRecoveryStore;
 	fn classify_failure(&self, error: Error) -> ExecutionFailure;
-	async fn cancel_scoped(&mut self, token: Uuid) -> Result<bool>;
+	async fn cancel_scoped(&mut self, outside: &mut crate::OutsideTx, token: Uuid) -> Result<bool>;
 	async fn admit(&mut self, outside: &mut crate::OutsideTx) -> Result<()>;
 	async fn invoke(&mut self, outside: &mut crate::OutsideTx, token: Uuid) -> Result<()>;
 	/// Finish the retained authority boundary with the original operation outcome.

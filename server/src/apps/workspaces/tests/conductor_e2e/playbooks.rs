@@ -826,12 +826,15 @@ async fn a_three_task_playbook_runs_in_order_without_a_task_plan_apply(
 		assert!(tokio::time::Instant::now() < deadline, "{card}");
 		tick(&worker).await;
 	}
-	let run = scenario
-		.runtime
-		.store
-		.run(&TEST_FIXTURE, scenario.run)
-		.await
-		.unwrap();
+	let run = crate::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run(outside, &TEST_FIXTURE, scenario.run)
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(
 		!used_tool(&run, "task_plan_apply"),
 		"the host committed every Task"
@@ -970,12 +973,15 @@ async fn taking_over_a_thread_running_as_written_needs_left_as_written(
 		assert!(tokio::time::Instant::now() < deadline, "{used}");
 		tick(&worker).await;
 	}
-	let run = scenario
-		.runtime
-		.store
-		.run(&TEST_FIXTURE, scenario.run)
-		.await
-		.unwrap();
+	let run = crate::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run(outside, &TEST_FIXTURE, scenario.run)
+			.await
+	})
+	.await
+	.unwrap();
 	if let Some(kind) = answer_kind {
 		assert!(run.context.events().any(|event| matches!(event,
 			aidash_domain::context::ContextEvent::Human {request_kind,response,..}
@@ -1171,12 +1177,15 @@ async fn apply_team(scenario: &Scenario, input: Value) -> Value {
 			})
 			.count()
 	};
-	let previous = scenario
-		.runtime
-		.store
-		.run(&TEST_FIXTURE, scenario.run)
-		.await
-		.unwrap();
+	let previous = crate::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run(outside, &TEST_FIXTURE, scenario.run)
+			.await
+	})
+	.await
+	.unwrap();
 	scenario
 		.responses
 		.lock()

@@ -369,8 +369,16 @@ async fn dispute_wakes_without_blocking_and_scoped_waiver_does_not_hide_second_t
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
-	let conductor = env.store.run(&env.tenancy, root_run.id).await.unwrap();
-	let participant = env.store.run(&env.tenancy, reader_run.id).await.unwrap();
+	let conductor = crate::database::test_root(async |outside| {
+		env.store.run(outside, &env.tenancy, root_run.id).await
+	})
+	.await
+	.unwrap();
+	let participant = crate::database::test_root(async |outside| {
+		env.store.run(outside, &env.tenancy, reader_run.id).await
+	})
+	.await
+	.unwrap();
 
 	let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
 	// Only an input this Task was handed can be reported.

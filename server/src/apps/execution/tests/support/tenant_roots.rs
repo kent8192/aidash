@@ -450,7 +450,11 @@ pub async fn approve_agent_on(
 	let authorization = aidash_server::authorization::Authorization {
 		pool: f.store.pool.clone(),
 	};
-	let snapshot = authorization.snapshot(tenant).await.unwrap();
+	let snapshot = aidash_server::database::test_root(async |outside| {
+		authorization.snapshot(outside, tenant).await
+	})
+	.await
+	.unwrap();
 	let subject = aidash_server::domain::qualified_agent(node, &agent.id, &agent.version);
 	let mut bundle = serde_json::to_value(&snapshot.bundle).unwrap();
 	if bundle["subjects"].get(&subject).is_none() {
@@ -492,14 +496,15 @@ pub async fn approve_agent_on(
 		order.push(reference);
 	}
 	for reference in order.into_iter().rev() {
-		let current = authorization
-			.catalog(tenant, &node.node)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|binding| {
-				binding.entry_id == reference.id && binding.entry_version == reference.version
-			});
+		let current = aidash_server::database::test_root(async |outside| {
+			authorization.catalog(outside, tenant, &node.node).await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|binding| {
+			binding.entry_id == reference.id && binding.entry_version == reference.version
+		});
 		if current.as_ref().is_some_and(|binding| binding.enabled) {
 			continue;
 		}
@@ -532,13 +537,19 @@ pub async fn admitted_run(
 	subject_claim(f, tenant, task, agent)
 		.await
 		.expect("the subject admits the Run");
-	f.store
-		.runs(&aidash_application::tenancy::TenancyScope::tenant(tenant).unwrap())
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.task_id == task.id)
-		.expect("admission queues a Run")
+	aidash_server::database::test_root(async |outside| {
+		f.store
+			.runs(
+				outside,
+				&aidash_application::tenancy::TenancyScope::tenant(tenant).unwrap(),
+			)
+			.await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id == task.id)
+	.expect("admission queues a Run")
 }
 
 /// The Tenant's subject `alice` claims `task` for `agent`, as the claim route does.
@@ -561,7 +572,11 @@ pub async fn subject_claim(
 	.unwrap()
 	.token;
 	let aidash_server::authorization::identity::Actor::Subject(identity) =
-		authorization.authenticate(&token).await.unwrap()
+		aidash_server::database::test_root(async |outside| {
+			authorization.authenticate(outside, &token).await
+		})
+		.await
+		.unwrap()
 	else {
 		panic!("a Subject Credential authenticates a subject")
 	};
@@ -588,7 +603,11 @@ pub async fn replace_policy(
 	let authorization = aidash_server::authorization::Authorization {
 		pool: store.pool.clone(),
 	};
-	let current = authorization.snapshot(tenant).await.unwrap();
+	let current = aidash_server::database::test_root(async |outside| {
+		authorization.snapshot(outside, tenant).await
+	})
+	.await
+	.unwrap();
 	let existing = serde_json::to_value(&current.bundle).unwrap();
 	for (name, subject) in existing["subjects"].as_object().unwrap() {
 		if subject["kind"] == "agent" && bundle["subjects"].get(name).is_none() {

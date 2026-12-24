@@ -54,7 +54,11 @@ impl<'a> Context<'a> {
 		Ok(self
 			.federation
 			.store
-			.run(&self.federation.store.run_tenancy(outside, id).await?, id)
+			.run(
+				outside,
+				&self.federation.store.run_tenancy(outside, id).await?,
+				id,
+			)
 			.await?)
 	}
 

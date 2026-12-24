@@ -28,7 +28,9 @@ async fn admitted(rig: &Rig) -> (Uuid, Uuid) {
 }
 
 async fn current(rig: &Rig, id: Uuid) -> Run {
-	rig.store.run(&rig.scope, id).await.unwrap()
+	crate::database::test_root(async |outside| rig.store.run(outside, &rig.scope, id).await)
+		.await
+		.unwrap()
 }
 
 async fn claim(rig: &Rig, id: Uuid, capabilities: &'static [PersistedCapability]) -> Option<Run> {
@@ -165,14 +167,21 @@ async fn two_observers_coalesce_warnings_and_releases_and_never_wake_cancellatio
 		.unwrap();
 	parked(&rig, live, 65, 30).await;
 	parked(&rig, cancel, 10, 30).await;
-	let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let mut holder = rig
+		.store
+		.control_pool
+		.begin_elsewhere(&rig.scope)
+		.await
+		.unwrap();
 	Locked::slot_in(holder.as_mut(), "acme", rig.space)
 		.await
 		.unwrap();
 	let commits = std::sync::Arc::new(tokio::sync::Notify::new());
 	let mut first = Observer::new(commits.clone());
 	let mut duplicate = Observer::default();
-	first.scan(&rig.store).await.unwrap();
+	crate::database::test_root(async |outside| first.scan(outside, &rig.store).await)
+		.await
+		.unwrap();
 	let warned = current(&rig, live).await;
 	assert!(
 		warned
@@ -192,7 +201,9 @@ async fn two_observers_coalesce_warnings_and_releases_and_never_wake_cancellatio
 			.released_at
 			.is_none()
 	);
-	duplicate.scan(&rig.store).await.unwrap();
+	crate::database::test_root(async |outside| duplicate.scan(outside, &rig.store).await)
+		.await
+		.unwrap();
 	assert_eq!(current(&rig, live).await.revision, warned.revision);
 	assert!(
 		claim(&rig, live, PersistedCapability::supported())
@@ -207,7 +218,9 @@ async fn two_observers_coalesce_warnings_and_releases_and_never_wake_cancellatio
 	// No broker runs here: the release alone must wake this process.
 	let mut woken = std::pin::pin!(commits.notified());
 	assert!(!woken.as_mut().enable(), "nothing was released yet");
-	first.scan(&rig.store).await.unwrap();
+	crate::database::test_root(async |outside| first.scan(outside, &rig.store).await)
+		.await
+		.unwrap();
 	assert!(
 		futures_util::FutureExt::now_or_never(woken).is_some(),
 		"a committed release wakes the local worker"
@@ -223,7 +236,9 @@ async fn two_observers_coalesce_warnings_and_releases_and_never_wake_cancellatio
 			.is_some()
 	);
 	assert_eq!(released.revision, warned.revision + 1);
-	duplicate.scan(&rig.store).await.unwrap();
+	crate::database::test_root(async |outside| duplicate.scan(outside, &rig.store).await)
+		.await
+		.unwrap();
 	assert_eq!(current(&rig, live).await.revision, released.revision);
 	let cancelled = current(&rig, cancel).await;
 	assert_eq!(cancelled.control, RunControl::Cancelled);
@@ -528,13 +543,20 @@ async fn command_generation_and_observed_result_fence_duplicate_and_late_complet
 	let (run, _) = admitted(&rig).await;
 	let repository = Repository { store: &rig.store };
 	let id = prepared_command(&rig, run).await;
-	let op = repository.load(id).await.unwrap();
+	let op = crate::database::test_root(async |outside| repository.load(outside, id).await)
+		.await
+		.unwrap();
 	let mut stale = op.clone();
 	stale.generation += 1;
 	test_root(async |outside| repository.defer_placement(outside, &stale, rig.space).await)
 		.await
 		.unwrap();
-	assert_eq!(repository.load(id).await.unwrap(), op);
+	assert_eq!(
+		crate::database::test_root(async |outside| repository.load(outside, id).await)
+			.await
+			.unwrap(),
+		op
+	);
 	let (left, right) = tokio::join!(
 		async {
 			tokio::spawn({
@@ -555,7 +577,9 @@ async fn command_generation_and_observed_result_fence_duplicate_and_late_complet
 	);
 	left.unwrap();
 	right.unwrap();
-	let current = repository.load(id).await.unwrap();
+	let current = crate::database::test_root(async |outside| repository.load(outside, id).await)
+		.await
+		.unwrap();
 	assert_eq!(current.result["placement_wait"]["collisions"], 1);
 	assert!(current.result.get("waiting_reason").is_none());
 	assert!(
@@ -580,7 +604,9 @@ async fn command_generation_and_observed_result_fence_duplicate_and_late_complet
 	})
 	.await
 	.unwrap();
-	let cancelled = repository.load(id).await.unwrap();
+	let cancelled = crate::database::test_root(async |outside| repository.load(outside, id).await)
+		.await
+		.unwrap();
 	assert_eq!(cancelled.state, "cancelled");
 	assert!(cancelled.result.get("placement_wait").is_none());
 
@@ -601,7 +627,9 @@ async fn command_generation_and_observed_result_fence_duplicate_and_late_complet
 		tx.commit().await.unwrap();
 	};
 	ended(json!({"left_running":"job","stdout":"private"})).await;
-	let loaded = repository.load(id).await.unwrap();
+	let loaded = crate::database::test_root(async |outside| repository.load(outside, id).await)
+		.await
+		.unwrap();
 	ended(json!({"left_running":"[erased]","stdout":"[erased]","erased":true})).await;
 	let mut confirmed = loaded.result.clone();
 	confirmed["run_stop_confirmed"] = json!(true);
@@ -611,7 +639,10 @@ async fn command_generation_and_observed_result_fence_duplicate_and_late_complet
 			.unwrap()
 	);
 	assert_eq!(
-		repository.load(id).await.unwrap().result,
+		crate::database::test_root(async |outside| repository.load(outside, id).await)
+			.await
+			.unwrap()
+			.result,
 		json!({
 			"left_running": "[erased]",
 			"stdout": "[erased]",
@@ -649,13 +680,17 @@ async fn receipts_persist_once_with_or_without_an_observation_and_not_after_canc
 
 	// With an observation: the prepared row's exact image is attested.
 	let id = prepared_command(&rig, run).await;
-	let prepared = repository.load(id).await.unwrap();
+	let prepared = crate::database::test_root(async |outside| repository.load(outside, id).await)
+		.await
+		.unwrap();
 	assert!(
 		save_attempt(&repository, &prepared, "submitted", &intent)
 			.await
 			.unwrap()
 	);
-	let submitted = repository.load(id).await.unwrap();
+	let submitted = crate::database::test_root(async |outside| repository.load(outside, id).await)
+		.await
+		.unwrap();
 	assert_eq!(submitted.state, "submitted");
 	assert_eq!(submitted.result["dispatch_pending"], true);
 
@@ -666,7 +701,9 @@ async fn receipts_persist_once_with_or_without_an_observation_and_not_after_canc
 			.await
 			.unwrap()
 	);
-	let completed = repository.load(id).await.unwrap();
+	let completed = crate::database::test_root(async |outside| repository.load(outside, id).await)
+		.await
+		.unwrap();
 	assert_eq!(completed.state, "completed");
 	assert_eq!(completed.result["pod_status"], "completed");
 	assert!(completed.result.get("dispatch_pending").is_none());
@@ -675,7 +712,12 @@ async fn receipts_persist_once_with_or_without_an_observation_and_not_after_canc
 			.await
 			.unwrap()
 	);
-	assert_eq!(repository.load(id).await.unwrap(), completed);
+	assert_eq!(
+		crate::database::test_root(async |outside| repository.load(outside, id).await)
+			.await
+			.unwrap(),
+		completed
+	);
 
 	// A receipt that arrives after cancellation is refused.
 	let id = prepared_command(&rig, run).await;
@@ -684,7 +726,9 @@ async fn receipts_persist_once_with_or_without_an_observation_and_not_after_canc
 			.await
 			.unwrap()
 	);
-	let submitted = repository.load(id).await.unwrap();
+	let submitted = crate::database::test_root(async |outside| repository.load(outside, id).await)
+		.await
+		.unwrap();
 	assert!(
 		save(
 			&repository,
@@ -702,7 +746,9 @@ async fn receipts_persist_once_with_or_without_an_observation_and_not_after_canc
 			.await
 			.unwrap()
 	);
-	let cancelled = repository.load(id).await.unwrap();
+	let cancelled = crate::database::test_root(async |outside| repository.load(outside, id).await)
+		.await
+		.unwrap();
 	assert_eq!(cancelled.state, "cancelled");
 	assert!(cancelled.result.get("pod_status").is_none());
 }
@@ -767,7 +813,12 @@ async fn a_busy_space_at_stint_start_is_a_database_wait(#[future] database: Data
 	let recovery = crate::apps::execution::repositories::RecoveryRepository {
 		store: rig.store.clone(),
 	};
-	let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let mut holder = rig
+		.store
+		.control_pool
+		.begin_elsewhere(&rig.scope)
+		.await
+		.unwrap();
 	Locked::slot_in(holder.as_mut(), "acme", rig.space)
 		.await
 		.unwrap();

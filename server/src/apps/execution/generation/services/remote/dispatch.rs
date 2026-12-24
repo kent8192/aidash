@@ -17,6 +17,7 @@ pub(crate) async fn finish(
 		.remote_tenancy(outside, input.usage.admission_id, input.usage.grant_id)
 		.await?;
 	dispatch::finish(
+		outside,
 		&crate::bootstrap::generation_dispatch_repository(&f.store, scope),
 		&crate::bootstrap::generation_dispatch_settlement(f),
 		input,
@@ -25,8 +26,12 @@ pub(crate) async fn finish(
 	.await
 	.map_err(Into::into)
 }
-pub(crate) async fn reconcile(f: &Federation) -> Result<()> {
+pub(crate) async fn reconcile(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+) -> Result<()> {
 	dispatch::reconcile(
+		outside,
 		&crate::bootstrap::generation_dispatch_repository(
 			&f.store,
 			TenancyScope::Deployment(DeploymentScopeReason::GenerationReconcile),

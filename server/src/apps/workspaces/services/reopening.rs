@@ -142,10 +142,7 @@ async fn judge(
 	)
 	.await?;
 	for index in 0..=2 {
-		let mut access = crate::database::native::Open::with(outside, async || {
-			execution::required_access_for_run(&f.store, &m, true).await
-		})
-		.await?;
+		let mut access = execution::required_access_for_run(outside, &f.store, &m, true).await?;
 		if !conducted::closed(&mut access.tx, thread).await? {
 			return access.finish(Ok(())).await;
 		}

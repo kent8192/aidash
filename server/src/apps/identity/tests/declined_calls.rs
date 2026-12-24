@@ -351,7 +351,11 @@ impl World {
 
 impl World {
 	async fn script_call(&self, run_id: Uuid, epoch: i64, task: Uuid) -> String {
-		let run = self.f.store.run(&TEST_FIXTURE, run_id).await.unwrap();
+		let run = aidash_server::database::test_root(async |outside| {
+			self.f.store.run(outside, &TEST_FIXTURE, run_id).await
+		})
+		.await
+		.unwrap();
 		let mut recovery = run.recovery;
 		recovery.declined_calls.clear();
 		let node =
@@ -411,7 +415,11 @@ impl World {
 		let authorization = aidash_server::authorization::Authorization {
 			pool: self.f.store.pool.clone(),
 		};
-		let snapshot = authorization.snapshot("acme").await.unwrap();
+		let snapshot = aidash_server::database::test_root(async |outside| {
+			authorization.snapshot(outside, "acme").await
+		})
+		.await
+		.unwrap();
 		let mut policy = serde_json::to_value(snapshot.bundle).unwrap();
 		policy["policies"].as_array_mut().unwrap().push(json!({"id":"deny-delegation","effect":"deny","subjects":{"any":true},"actions":["task.delegate"],"resources":{"kinds":["task"]}}));
 		common::replace_policy(&self.f.store, "acme", policy).await;
@@ -458,7 +466,11 @@ async fn a_person_can_decline_the_same_refusal_for_the_rest_of_the_run(
 		.unwrap();
 	assert_eq!(event.1["rest_of_run"], true);
 	assert_eq!(w.row().await.unwrap().0, "COMPLETED");
-	let run = w.f.store.run(&TEST_FIXTURE, w.run).await.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		w.f.store.run(outside, &TEST_FIXTURE, w.run).await
+	})
+	.await
+	.unwrap();
 	assert!(
 		run.recovery
 			.standing_declines
@@ -468,7 +480,11 @@ async fn a_person_can_decline_the_same_refusal_for_the_rest_of_the_run(
 	w.deny_delegation().await;
 	let key = w.script_call(w.run, EPOCH + 1, w.task.id).await;
 	w.worker().await;
-	let run = w.f.store.run(&TEST_FIXTURE, w.run).await.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		w.f.store.run(outside, &TEST_FIXTURE, w.run).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(run.control, aidash_domain::RunControl::Active);
 	let row: (String, Option<Value>) =
 		sqlx::query_as("SELECT status, result FROM invocations WHERE idempotency_key = $1")
@@ -541,14 +557,14 @@ async fn a_new_child_run_does_not_inherit_the_parent_decision(
 		delegation.1.as_ref().unwrap().get("error").is_none(),
 		"{delegation:?}"
 	);
-	let child_run =
-		w.f.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| run.task_id == child.id)
-			.expect("parent delegation admitted the child Run");
+	let child_run = aidash_server::database::test_root(async |outside| {
+		w.f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id == child.id)
+	.expect("parent delegation admitted the child Run");
 	assert!(child_run.recovery.standing_declines.is_empty());
 	let mut tx =
 		w.f.store
@@ -576,7 +592,11 @@ async fn a_new_child_run_does_not_inherit_the_parent_decision(
 	w.deny_delegation().await;
 	let child_key = w.script_call(child_run.id, EPOCH + 2, child.id).await;
 	w.worker().await;
-	let stopped = w.f.store.run(&TEST_FIXTURE, child_run.id).await.unwrap();
+	let stopped = aidash_server::database::test_root(async |outside| {
+		w.f.store.run(outside, &TEST_FIXTURE, child_run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		stopped.control,
 		aidash_domain::RunControl::Paused,

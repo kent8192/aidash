@@ -751,7 +751,10 @@ async fn admit(c: &CoreFixture) -> aidash_server::domain::Run {
 	)
 	.await;
 	assert_eq!(status, 200, "{response}");
-	c.f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0)
+	aidash_server::database::test_root(async |outside| c.f.store.runs(outside, &TEST_FIXTURE).await)
+		.await
+		.unwrap()
+		.remove(0)
 }
 async fn source(c: &CoreFixture, thread: Uuid, text: &str) -> Uuid {
 	let (status, response) = request(
@@ -1099,16 +1102,15 @@ async fn withdrawing_the_agents_approval_stops_an_approved_request_before_it_is_
 	let authorization = aidash_server::authorization::Authorization {
 		pool: c.f.store.pool.clone(),
 	};
-	let revision = authorization
-		.catalog("acme", &run.node)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|binding| {
-			binding.entry_id == run.agent_id && binding.entry_version == run.agent_version
-		})
-		.unwrap()
-		.revision;
+	let revision = aidash_server::database::test_root(async |outside| {
+		authorization.catalog(outside, "acme", &run.node).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|binding| binding.entry_id == run.agent_id && binding.entry_version == run.agent_version)
+	.unwrap()
+	.revision;
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 		authorization
 			.set_catalog(

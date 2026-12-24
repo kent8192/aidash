@@ -2867,6 +2867,7 @@ async fn inference_failure_after_outage_wake_gets_its_first_retry(
 			aidash_application::OutsideTx::test_root(async |outside| {
 				crate::recovery::recover(
 					outside,
+					outside,
 					&backend,
 					token,
 					ExecutionFailure::NodeUnreachable {

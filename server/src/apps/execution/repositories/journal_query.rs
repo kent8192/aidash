@@ -86,8 +86,13 @@ async fn lock_active(access: &mut Access, run: Uuid) -> Result<()> {
 	Ok(())
 }
 
-async fn authorized(store: &Store, run: &aidash_domain::Run) -> Result<Access> {
+async fn authorized<'o>(
+	outside: &'o mut aidash_application::OutsideTx,
+	store: &Store,
+	run: &aidash_domain::Run,
+) -> Result<crate::database::native::Open<'o, Access>> {
 	crate::apps::identity::services::execution::required_access_for_run(
+		outside,
 		store,
 		&run.metadata(),
 		true,
@@ -366,8 +371,7 @@ async fn attempt(
 	if export.len() as u64 >= profile.working_bytes {
 		return Err(Error::Invalid("JOURNAL_EXPORT_LIMIT".into()));
 	}
-	let mut access =
-		crate::database::native::Open::with(outside, async || authorized(store, run).await).await?;
+	let mut access = authorized(outside, store, run).await?;
 	lock_active(&mut access, run.id).await?;
 	let authority = Authority {
 		run: run.id,
@@ -448,8 +452,7 @@ async fn attempt(
 		send_receipt(outside, &transport, &expected).await?;
 		scope.record.data["receipt_pending"] = json!(false);
 	}
-	let mut access =
-		crate::database::native::Open::with(outside, async || authorized(store, run).await).await?;
+	let mut access = authorized(outside, store, run).await?;
 	lock_active(&mut access, run.id).await?;
 	let current = core_records::get(&mut access, expected.id, "journal_session").await?;
 	if !unchanged(&current, &expected)
@@ -580,8 +583,7 @@ async fn attempt(
 		}
 		return Err(withdrawn);
 	}
-	let mut access =
-		crate::database::native::Open::with(outside, async || authorized(store, run).await).await?;
+	let mut access = authorized(outside, store, run).await?;
 	lock_active(&mut access, run.id).await?;
 	let mut record = core_records::get(&mut access, admitted.id, "journal_session").await?;
 	if !unchanged(&record, &admitted) || record.state != "ready" {
@@ -688,8 +690,7 @@ async fn reset_failed(
 	transport: &dyn RunnerTransport,
 	admitted: &mut Record,
 ) -> Result<bool> {
-	let mut access =
-		crate::database::native::Open::with(outside, async || authorized(store, run).await).await?;
+	let mut access = authorized(outside, store, run).await?;
 	let mut failed = core_records::get(&mut access, admitted.id, "journal_session").await?;
 	if !unchanged(&failed, admitted) {
 		return Err(changed());
@@ -702,8 +703,7 @@ async fn reset_failed(
 	if !stop_session(outside, transport, admitted, session).await? {
 		return Ok(false);
 	}
-	let mut access =
-		crate::database::native::Open::with(outside, async || authorized(store, run).await).await?;
+	let mut access = authorized(outside, store, run).await?;
 	let mut record = core_records::get(&mut access, admitted.id, "journal_session").await?;
 	if !unchanged(&record, admitted) {
 		return Err(changed());
@@ -742,8 +742,7 @@ pub(crate) async fn acknowledge(
 	outside: &mut aidash_application::OutsideTx,
 	run: &aidash_domain::Run,
 ) -> Result<()> {
-	let mut access =
-		crate::database::native::Open::with(outside, async || authorized(store, run).await).await?;
+	let mut access = authorized(outside, store, run).await?;
 	let expected = core_records::get(&mut access, record_id(run.id), "journal_session").await?;
 	if expected.data["run"] != json!(run.id) {
 		return Err(Error::Forbidden);
@@ -759,8 +758,7 @@ pub(crate) async fn acknowledge(
 		&expected,
 	)
 	.await?;
-	let mut access =
-		crate::database::native::Open::with(outside, async || authorized(store, run).await).await?;
+	let mut access = authorized(outside, store, run).await?;
 	let mut record = core_records::get(&mut access, expected.id, "journal_session").await?;
 	if unchanged(&record, &expected) && receipt_ready(access.tx.native_mut(), &record).await? {
 		record.data["receipt_pending"] = json!(false);

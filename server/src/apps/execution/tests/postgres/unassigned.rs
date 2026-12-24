@@ -225,7 +225,12 @@ async fn completing_abandons_the_listed_tasks_in_the_same_transaction(
 	let done = complete(&f, &parent, &[child.id]).await.unwrap();
 	assert_eq!(done.status, TaskStatus::Completed);
 	assert_eq!(
-		store.task(&ACME, child.id).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| store
+			.task(outside, &ACME, child.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		TaskStatus::Abandoned
 	);
 	let events =
@@ -264,10 +269,20 @@ async fn a_task_handed_over_just_before_completion_is_kept_and_nothing_commits(
 	let (thread, parent) = thread_with_parent(&f, &agent).await;
 	let kept = run_child(&f, thread, &parent, "Handed over").await;
 	let other = run_child(&f, thread, &parent, "Still nobody's").await;
-	store
-		.claim(&ACME, kept.id, kept.revision, "node/agent@1", &agent)
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		store
+			.claim(
+				outside,
+				&ACME,
+				kept.id,
+				kept.revision,
+				"node/agent@1",
+				&agent,
+			)
+			.await
+	})
+	.await
+	.unwrap();
 
 	let error = complete(&f, &parent, &[kept.id, other.id])
 		.await
@@ -277,16 +292,31 @@ async fn a_task_handed_over_just_before_completion_is_kept_and_nothing_commits(
 		"{error:?}"
 	);
 	assert_eq!(
-		store.task(&ACME, kept.id).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| store
+			.task(outside, &ACME, kept.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		TaskStatus::Claimed
 	);
 	// The other abandonment rolled back with the failed completion.
 	assert_eq!(
-		store.task(&ACME, other.id).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| store
+			.task(outside, &ACME, other.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		TaskStatus::Open
 	);
 	assert_eq!(
-		store.task(&ACME, parent.id).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| store
+			.task(outside, &ACME, parent.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		TaskStatus::Running
 	);
 	cleanup(store, &url, &schema).await;
@@ -307,7 +337,12 @@ async fn a_persons_task_and_a_task_with_children_are_never_abandoned_by_a_comple
 	let people = person_child(&f, thread, parent.id, "A person's").await;
 	assert!(complete(&f, &parent, &[people.id]).await.is_err());
 	assert_eq!(
-		store.task(&ACME, people.id).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| store
+			.task(outside, &ACME, people.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		TaskStatus::Open
 	);
 	cleanup(store, &url, &schema).await;
@@ -345,19 +380,39 @@ async fn abandoning_without_completing_leaves_a_handed_over_dependent_alone(
 		.unwrap();
 	assert_eq!(serde_json::to_value(abandoned).unwrap(), json!([root.id]));
 	assert_eq!(
-		store.task(&ACME, handed_over.id).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| store
+			.task(outside, &ACME, handed_over.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		TaskStatus::Open
 	);
 	assert_eq!(
-		store.task(&ACME, root.id).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| store
+			.task(outside, &ACME, root.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		TaskStatus::Abandoned
 	);
 	assert_eq!(
-		store.task(&ACME, dependent.id).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| store
+			.task(outside, &ACME, dependent.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		TaskStatus::Claimed
 	);
 	assert_eq!(
-		store.task(&ACME, parent.id).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| store
+			.task(outside, &ACME, parent.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		TaskStatus::Running
 	);
 	cleanup(store, &url, &schema).await;
@@ -385,7 +440,12 @@ async fn a_person_can_abandon_an_open_task_nobody_started_but_not_one_with_a_run
 		.await;
 	assert!(matches!(refused, Err(aidash_server::Error::Conflict(_))));
 	assert_eq!(
-		store.task(&ACME, busy.id).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| store
+			.task(outside, &ACME, busy.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		TaskStatus::Open
 	);
 	// A reason is still required.
@@ -466,33 +526,53 @@ async fn a_finishing_run_tells_the_model_once_then_abandons_and_completes(
 	harness.worker_once().await.unwrap();
 	let run_id = run_of(&store, parent.id).await;
 	assert_eq!(
-		store.run(&ACME, run_id).await.unwrap().phase().as_str(),
+		aidash_server::database::test_root(async |outside| store.run(outside, &ACME, run_id).await)
+			.await
+			.unwrap()
+			.phase()
+			.as_str(),
 		"THINKING",
 		"the first final answer is held and the model is told"
 	);
 	assert_eq!(
-		store.task(&ACME, child.id).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| store
+			.task(outside, &ACME, child.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		TaskStatus::Open
 	);
 
 	final_response(&store, parent.id).await;
 	harness.worker_once().await.unwrap();
 	assert_eq!(
-		store.task(&ACME, parent.id).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| store
+			.task(outside, &ACME, parent.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		TaskStatus::Completed
 	);
 	assert_eq!(
-		store.task(&ACME, child.id).await.unwrap().status,
-		TaskStatus::Abandoned
-	);
-	let artifacts = store
-		.snapshot(&ACME, thread)
+		aidash_server::database::test_root(async |outside| store
+			.task(outside, &ACME, child.id)
+			.await)
 		.await
 		.unwrap()
-		.messages
-		.into_iter()
-		.filter(|message| message.completion.is_some())
-		.collect::<Vec<_>>();
+		.status,
+		TaskStatus::Abandoned
+	);
+	let artifacts = aidash_server::database::test_root(async |outside| {
+		store.snapshot(outside, &ACME, thread).await
+	})
+	.await
+	.unwrap()
+	.messages
+	.into_iter()
+	.filter(|message| message.completion.is_some())
+	.collect::<Vec<_>>();
 	assert_eq!(artifacts.len(), 1);
 	assert!(artifacts[0].content.contains("Nobody's"));
 	cleanup(store, &url, &schema).await;
@@ -518,14 +598,21 @@ async fn a_task_a_person_made_raises_a_request_and_can_then_be_abandoned(
 		final_response(&store, parent.id).await;
 		harness.worker_once().await.unwrap();
 	}
-	let run = store
-		.run(&ACME, run_of(&store, parent.id).await)
-		.await
-		.unwrap();
+	let run = {
+		let before = run_of(&store, parent.id).await;
+		aidash_server::database::test_root(async |outside| store.run(outside, &ACME, before).await)
+			.await
+	}
+	.unwrap();
 	assert_eq!(run.phase().as_str(), "WAITING");
 	let request = request_id(&run);
 	assert_eq!(
-		store.task(&ACME, child.id).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| store
+			.task(outside, &ACME, child.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		TaskStatus::Open
 	);
 
@@ -541,7 +628,12 @@ async fn a_task_a_person_made_raises_a_request_and_can_then_be_abandoned(
 	final_response(&store, parent.id).await;
 	harness.worker_once().await.unwrap();
 	assert_eq!(
-		store.task(&ACME, parent.id).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| store
+			.task(outside, &ACME, parent.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		TaskStatus::Completed
 	);
 	cleanup(store, &url, &schema).await;
@@ -566,15 +658,19 @@ async fn claiming_refuses_a_task_whose_dependency_is_unfinished(
 	input.parent_id = Some(parent.id);
 	input.dependencies = vec![root.id];
 	let dependent = run_child_with(&f, thread, &parent, input).await;
-	let refused = store
-		.claim(
-			&ACME,
-			dependent.id,
-			dependent.revision,
-			"node/agent@1",
-			&agent,
-		)
-		.await;
+	let refused = aidash_server::database::test_root(async |outside| {
+		store
+			.claim(
+				outside,
+				&ACME,
+				dependent.id,
+				dependent.revision,
+				"node/agent@1",
+				&agent,
+			)
+			.await
+	})
+	.await;
 	assert!(matches!(refused, Err(aidash_server::Error::Conflict(_))));
 	// Left OPEN with no Run, it is an Unassigned Task itself.
 	let summary = test_root(async |outside| {

@@ -96,12 +96,13 @@ pub(crate) async fn set_approval(
 	let authorization = Authorization {
 		pool: f.store.pool.clone(),
 	};
-	let current = authorization
-		.catalog("acme", node)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|binding| binding.entry_id == id && binding.entry_version == version);
+	let current = crate::database::test_root(async |outside| {
+		authorization.catalog(outside, "acme", node).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|binding| binding.entry_id == id && binding.entry_version == version);
 	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 		async |outside| {
 			authorization
@@ -261,7 +262,11 @@ async fn lowered_egress_limits_are_reflected_in_settings_and_task_instructions(
 		Err(crate::Error::Invalid(reason)) if reason == "External service limits exceed Deployment ceilings"
 	));
 
-	let actor = authorization.authenticate(&token).await.unwrap();
+	let actor = crate::database::test_root(async |outside| {
+		authorization.authenticate(outside, &token).await
+	})
+	.await
+	.unwrap();
 	let view = scratch::execute(&f, actor, scratch::Operation::Read(space))
 		.await
 		.unwrap();

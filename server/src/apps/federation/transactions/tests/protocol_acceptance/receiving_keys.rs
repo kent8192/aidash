@@ -447,6 +447,7 @@ async fn recovery_successor_persists_for_a_closed_disabled_participant(
 			body: &body,
 		};
 		let admitted = inbound::accept(
+			outside,
 			Inbound {
 				receiver: b.node_address(),
 				sender: a.node_address(),
@@ -477,6 +478,7 @@ async fn recovery_successor_persists_for_a_closed_disabled_participant(
 		.unwrap();
 		assert!(matches!(
 			inbound::accept(
+				outside,
 				Inbound {
 					receiver: b.node_address(),
 					sender: a.node_address(),
@@ -492,12 +494,14 @@ async fn recovery_successor_persists_for_a_closed_disabled_participant(
 		assert!(complete(&a, manifest.id).await.complete);
 		for (node, id) in [(&a, wa), (&b, wb)] {
 			assert_eq!(
-				node.f
+				aidash_server::database::test_root(async |outside| node
+					.f
 					.store
-					.thread(&TEST_FIXTURE, id)
-					.await
-					.unwrap()
-					.revision,
+					.thread(outside, &TEST_FIXTURE, id)
+					.await)
+				.await
+				.unwrap()
+				.revision,
 				1
 			);
 		}
@@ -535,7 +539,14 @@ async fn recovery_successor_persists_for_a_closed_disabled_participant(
 		)
 	);
 	assert_eq!(
-		b.f.store.thread(&TEST_FIXTURE, wb).await.unwrap().revision,
+		aidash_server::database::test_root(async |outside| b
+			.f
+			.store
+			.thread(outside, &TEST_FIXTURE, wb)
+			.await)
+		.await
+		.unwrap()
+		.revision,
 		1,
 		"terminal retry has exactly one effect"
 	);

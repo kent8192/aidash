@@ -178,7 +178,11 @@ async fn m1_a_question_the_run_waits_on_when_it_is_cancelled(
 	)
 	.await;
 	answer(case, app, &token, id).await;
-	let current = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let current = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	note(
 		case,
 		"Run after answer: phase, control",
@@ -235,7 +239,11 @@ async fn m2_a_question_written_after_the_cancel(
 		.await,
 		0
 	);
-	let current = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let current = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	note(
 		case,
 		"Run: phase, control",
@@ -314,7 +322,11 @@ async fn m3_a_sampling_approval_opened_after_the_cancel(
 			})
 			.collect::<Vec<_>>(),
 	);
-	let current = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let current = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	note(
 		case,
 		"Run: phase, control",

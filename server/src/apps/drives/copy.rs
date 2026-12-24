@@ -121,7 +121,7 @@ async fn three_phases<P: CopyPhases>(
 	outside: &mut aidash_application::OutsideTx,
 	phases: &mut P,
 ) -> Result<Value> {
-	let admitted = match phases.admit().await? {
+	let admitted = match phases.admit(outside).await? {
 		Ok(admitted) => admitted,
 		Err(answer) => return Ok(answer),
 	};
@@ -276,14 +276,12 @@ async fn finish(
 	let current = store
 		.run(outside, &TenancyScope::tenant(tenant)?, run.id)
 		.await?;
-	let mut access = crate::database::native::Open::with(outside, async || {
-		crate::apps::identity::services::execution::required_access_for_run(
-			store,
-			&current.metadata(),
-			false,
-		)
-		.await
-	})
+	let mut access = crate::apps::identity::services::execution::required_access_for_run(
+		outside,
+		store,
+		&current.metadata(),
+		false,
+	)
 	.await?;
 	let result = complete(
 		outside,

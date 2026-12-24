@@ -234,7 +234,16 @@ async fn a_stuck_read_recheck_does_not_delay_the_operation_sweep() {
 	let repository = Repository::default();
 	let (stop, receiver) = watch::channel(false);
 
-	// Act
+	// Act: production runs the two loops as services, each on a task of its own.
+	let rechecks = tokio::spawn({
+		let receiver = receiver.clone();
+		async move {
+			aidash_application::OutsideTx::test_root(async |outside| {
+				read_recheck_loop(outside, &StuckRechecks, receiver).await
+			})
+			.await
+		}
+	});
 	let sweep = async {
 		tokio::try_join!(
 			Box::pin(aidash_application::OutsideTx::with_owner(
@@ -247,7 +256,7 @@ async fn a_stuck_read_recheck_does_not_delay_the_operation_sweep() {
 			)),
 			async {
 				tokio::select! {
-					result = read_recheck_loop(&StuckRechecks, receiver.clone()) => result,
+					result = rechecks => result.unwrap(),
 					() = async {
 						while repository.ticks.load(Ordering::SeqCst) < 3 {
 							tokio::time::sleep(Duration::from_millis(100)).await;

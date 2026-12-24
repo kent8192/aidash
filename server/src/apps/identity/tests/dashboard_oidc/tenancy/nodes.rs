@@ -11,7 +11,6 @@ struct OneNode;
 impl TierLimits for OneNode {
 	async fn nodes(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
 		_: &aidash_domain::tenancy::TenantName,
 	) -> aidash_application::Result<Option<u32>> {
 		Ok(Some(1))

@@ -31,12 +31,14 @@ impl Queue {
 				.await
 				.unwrap()
 		);
-		let reader = self
-			.rig
-			.store
-			.run(&self.rig.scope, self.reader.id)
-			.await
-			.unwrap();
+		let reader = crate::database::test_root(async |outside| {
+			self.rig
+				.store
+				.run(outside, &self.rig.scope, self.reader.id)
+				.await
+		})
+		.await
+		.unwrap();
 		assert_eq!(reader.lease_owner, Some(worker));
 		assert!(self.lease_until(reader.id).await > before);
 		eprintln!(

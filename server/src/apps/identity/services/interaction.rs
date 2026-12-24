@@ -1057,11 +1057,7 @@ async fn resumable_run(
 	let Some(run) = local else {
 		return Ok(Some((run_id, None)));
 	};
-	let proven = match crate::database::native::Open::with_some(outside, async || {
-		super::execution::proof_for_run(&f.store, &run).await
-	})
-	.await
-	{
+	let proven = match super::execution::proof_for_run(outside, &f.store, &run).await {
 		Ok(Some(proof)) => {
 			let revision = proof.snapshot.revision;
 			proof.finish(Ok(())).await?;

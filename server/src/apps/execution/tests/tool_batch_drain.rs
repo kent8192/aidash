@@ -566,7 +566,9 @@ async fn a_tool_batch_keeps_its_lease_until_the_last_child_has_rolled_back(
 	let policy = crate::authorization::Authorization {
 		pool: direct_pool.clone(),
 	};
-	let before = policy.snapshot("acme").await.unwrap();
+	let before = crate::database::test_root(async |outside| policy.snapshot(outside, "acme").await)
+		.await
+		.unwrap();
 	let withdrawn_bundle = denying(&before.bundle, "tool.invoke");
 
 	let drains = Arc::new(RunDrains::new());
@@ -776,7 +778,9 @@ async fn a_withdrawal_waits_for_a_running_call_only_and_the_step_is_refused_afte
 	}
 	let pool = native::Pool::from(database.connection.clone().into_postgres().unwrap());
 	let policy = crate::authorization::Authorization { pool: pool.clone() };
-	let before = policy.snapshot("acme").await.unwrap();
+	let before = crate::database::test_root(async |outside| policy.snapshot(outside, "acme").await)
+		.await
+		.unwrap();
 	let withdrawn = denying(&before.bundle, "thread.read");
 	let (begun, give_up, changed) = (Notify::new(), Notify::new(), Notify::new());
 
@@ -833,7 +837,10 @@ async fn a_withdrawal_waits_for_a_running_call_only_and_the_step_is_refused_afte
 			.await
 			.expect("the withdrawal must announce itself while it waits");
 			assert_eq!(
-				policy.snapshot("acme").await.unwrap().revision,
+				crate::database::test_root(async |outside| policy.snapshot(outside, "acme").await)
+					.await
+					.unwrap()
+					.revision,
 				before.revision
 			);
 			give_up.notify_one();

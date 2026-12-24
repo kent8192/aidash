@@ -1378,7 +1378,11 @@ pub(super) async fn place_inheriting(
 			}
 		}
 		.await;
-		if let std::ops::ControlFlow::Break(outcome) = attempts.settle(store, attempt).await {
+		if let std::ops::ControlFlow::Break(outcome) = crate::database::test_root(async |outside| {
+			attempts.settle(outside, store, attempt).await
+		})
+		.await
+		{
 			return outcome;
 		}
 	}

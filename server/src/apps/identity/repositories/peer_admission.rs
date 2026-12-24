@@ -1344,7 +1344,7 @@ impl PeerAdmissionRepository for Repository<'_> {
 	async fn run(&self, outside: &mut aidash_application::OutsideTx, id: Uuid) -> Result<Run> {
 		let store = &self.runtime.store;
 		let scope = store.run_tenancy(outside, id).await?;
-		store.run(&scope, id).await.map_err(Into::into)
+		store.run(outside, &scope, id).await.map_err(Into::into)
 	}
 	async fn inspect_run(
 		&self,

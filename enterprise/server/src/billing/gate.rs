@@ -35,7 +35,6 @@ impl Gate {
 	/// smaller of both Tiers.
 	async fn tier(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		tenant: &aidash_domain::tenancy::TenantName,
 	) -> aidash_application::Result<Option<super::settings::Tier>> {
 		if self.offering != Offering::Cloud {
@@ -45,7 +44,7 @@ impl Gate {
 			.await?
 			.ok_or(aidash_application::Error::Forbidden)?;
 		let subscription = match facts.account {
-			Some(account) => self.payments.subscription(outside, account).await?,
+			Some(account) => self.payments.subscription(account).await?,
 			None => None,
 		};
 		let free_eligible = facts.personal
@@ -79,34 +78,24 @@ impl Gate {
 impl aidash_application::ports::nodes::TierLimits for Gate {
 	async fn nodes(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		tenant: &aidash_domain::tenancy::TenantName,
 	) -> aidash_application::Result<Option<u32>> {
-		Ok(self.tier(outside, tenant).await?.map(|tier| tier.nodes))
+		Ok(self.tier(tenant).await?.map(|tier| tier.nodes))
 	}
 
 	/// The covering Tier's Duty cap, the only count limit on Duties (#557
 	/// decision 16, #1012).
 	async fn duties(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		tenant: &aidash_domain::tenancy::TenantName,
 	) -> aidash_application::Result<Option<u32>> {
-		Ok(self
-			.tier(outside, tenant)
-			.await?
-			.and_then(|tier| tier.schedules))
+		Ok(self.tier(tenant).await?.and_then(|tier| tier.schedules))
 	}
 }
 
 #[async_trait]
 impl Admission for Gate {
-	async fn admit(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		tenant: &str,
-		work: Work,
-	) -> aidash_application::Result<Verdict> {
+	async fn admit(&self, tenant: &str, work: Work) -> aidash_application::Result<Verdict> {
 		// Dedicated meters and reports usage but charges through its contract.
 		if self.offering != Offering::Cloud {
 			return Ok(Verdict::Admit);
@@ -117,7 +106,7 @@ impl Admission for Gate {
 			return Ok(Verdict::Admit);
 		};
 		let subscription = match facts.account {
-			Some(account) => self.payments.subscription(outside, account).await?,
+			Some(account) => self.payments.subscription(account).await?,
 			None => None,
 		};
 		let free_eligible = facts.personal

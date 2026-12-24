@@ -52,6 +52,7 @@ pub(crate) async fn run_receipt(
 		let scope = f.store.run_tenancy(outside, id).await?;
 		if let Ok(run) = f.store.run(outside, &scope, id).await {
 			match crate::apps::identity::services::peer::admission::worker_lease(
+				outside,
 				&f,
 				&run.metadata(),
 			)
@@ -80,6 +81,7 @@ pub(crate) async fn load(
 	// Home names only the grant it issued; no admission has the nil id.
 	let scope = store.remote_tenancy(outside, Uuid::nil(), grant).await?;
 	let status = aidash_application::semantic::remote_status::load(
+		outside,
 		&crate::bootstrap::semantic_status_repository(store, scope),
 		grant,
 		binding,

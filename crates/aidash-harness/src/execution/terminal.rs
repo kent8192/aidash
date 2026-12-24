@@ -6,10 +6,13 @@ use aidash_application::{
 use aidash_domain::{RunControl, TaskStatus};
 
 /// Receiver cancellation after revocation must not require reaching its Home node.
-pub async fn finish_cancelled(scope: &mut dyn FailureScope) -> Result<bool> {
+pub async fn finish_cancelled(
+	outside: &mut aidash_application::OutsideTx,
+	scope: &mut dyn FailureScope,
+) -> Result<bool> {
 	if scope.metadata().control == RunControl::Cancelled
 		&& scope.target() == TaskStatus::Cancelled
-		&& scope.remote_grant().await?
+		&& scope.remote_grant(outside).await?
 	{
 		scope.finish(Ok(TaskStatus::Cancelled)).await?;
 		return Ok(true);

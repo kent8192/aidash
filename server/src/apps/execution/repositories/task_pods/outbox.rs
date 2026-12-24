@@ -1195,7 +1195,7 @@ async fn stage_snapshot(
 			let (digest, bytes) = (staged.digest(), staged.size());
 			let reserved = staging::reserve(
 				&runtime,
-				&pool,
+				&pool, outside,
 				outside,
 				&tenant,
 				staging::Purpose::Snapshot,

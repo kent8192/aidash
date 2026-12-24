@@ -484,7 +484,7 @@ async fn sweep_pressure_requires_the_complete_physical_pool_and_visits_other_poo
 	let growth = 3_u64 << 30;
 	assert_eq!(expansions(&store).await, [(reserved.layer_id, growth)]);
 	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
-	let mut holder = store.control_pool.begin(&scope).await.unwrap();
+	let mut holder = store.control_pool.begin_elsewhere(&scope).await.unwrap();
 	let held = crate::database::lock_order::queries::query_optional_model::<TaskLayer>(
 		&mut *holder,
 		crate::database::lock_order::LockResource::ExecutionTaskLayers,

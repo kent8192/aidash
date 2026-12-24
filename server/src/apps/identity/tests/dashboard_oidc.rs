@@ -2032,7 +2032,11 @@ async fn google_session_never_adopts_an_existing_personal_tenant(
 			.unwrap();
 		assert_eq!(rows, 0, "{table}");
 	}
-	let after = authorization.snapshot(&tenant).await.unwrap();
+	let after = aidash_server::database::test_root(async |outside| {
+		authorization.snapshot(outside, &tenant).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(after.revision, before.revision);
 	assert_eq!(
 		serde_json::to_value(after.bundle).unwrap(),
@@ -2104,7 +2108,11 @@ async fn google_session_does_not_restore_revoked_personal_authority(
 			);
 		}
 		"subject" => {
-			let mut policy = authorization.snapshot(tenant).await.unwrap();
+			let mut policy = aidash_server::database::test_root(async |outside| {
+				authorization.snapshot(outside, tenant).await
+			})
+			.await
+			.unwrap();
 			policy.bundle.subjects.get_mut("owner").unwrap().enabled = false;
 			authorization
 				.replace(
@@ -2137,7 +2145,11 @@ async fn google_session_does_not_restore_revoked_personal_authority(
 		}
 		_ => unreachable!(),
 	}
-	let policy_before = authorization.snapshot(tenant).await.unwrap();
+	let policy_before = aidash_server::database::test_root(async |outside| {
+		authorization.snapshot(outside, tenant).await
+	})
+	.await
+	.unwrap();
 	// Act: repeated session requests must not create fresh authority around revocation.
 	for _ in 0..2 {
 		let (status, resumed) = call(
@@ -2205,7 +2217,11 @@ async fn google_session_does_not_restore_revoked_personal_authority(
 			.unwrap();
 		assert_eq!(rows, 1, "{table}");
 	}
-	let policy_after = authorization.snapshot(tenant).await.unwrap();
+	let policy_after = aidash_server::database::test_root(async |outside| {
+		authorization.snapshot(outside, tenant).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(policy_after.revision, policy_before.revision);
 	assert_eq!(
 		serde_json::to_value(policy_after.bundle).unwrap(),

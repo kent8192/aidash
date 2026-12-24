@@ -687,10 +687,13 @@ async fn a_slow_embedding_does_not_serialize_other_tenant_switches(
 	let other = database.tenant("other").await;
 	let registry =
 		crate::registry::Registry::new(f.store.pool.clone(), &f.store.deployment).unwrap();
-	let target = registry
-		.get(&TenantName::new(TENANT).unwrap(), "e", "1.0.0")
-		.await
-		.unwrap();
+	let target = crate::database::test_root(async |outside| {
+		registry
+			.get(outside, &TenantName::new(TENANT).unwrap(), "e", "1.0.0")
+			.await
+	})
+	.await
+	.unwrap();
 	test_root(async |outside| {
 		registry
 			.register(outside, &TenantName::new("other").unwrap(), target)
@@ -765,10 +768,13 @@ async fn an_edit_commits_during_provider_io_and_fences_the_old_result(
 	let other = database.tenant("other").await;
 	let registry =
 		crate::registry::Registry::new(f.store.pool.clone(), &f.store.deployment).unwrap();
-	let target = registry
-		.get(&TenantName::new(TENANT).unwrap(), "e", "1.0.0")
-		.await
-		.unwrap();
+	let target = crate::database::test_root(async |outside| {
+		registry
+			.get(outside, &TenantName::new(TENANT).unwrap(), "e", "1.0.0")
+			.await
+	})
+	.await
+	.unwrap();
 	test_root(async |outside| {
 		registry
 			.register(outside, &TenantName::new("other").unwrap(), target)

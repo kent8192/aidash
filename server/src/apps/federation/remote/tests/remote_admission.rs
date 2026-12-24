@@ -112,7 +112,15 @@ async fn receiver_admission_checks_pins_and_revalidates_after_reconnect(
 		.await
 		.unwrap();
 		assert_eq!(admission, None);
-		assert!(b.store.runs(&TEST_FIXTURE).await.unwrap().is_empty());
+		assert!(
+			aidash_server::database::test_root(async |outside| b
+				.store
+				.runs(outside, &TEST_FIXTURE)
+				.await)
+			.await
+			.unwrap()
+			.is_empty()
+		);
 		drop(aa);
 		drop(ba);
 		cleanup(a, &au, &aschema).await;
@@ -128,7 +136,11 @@ async fn receiver_admission_checks_pins_and_revalidates_after_reconnect(
 		first, second,
 		"duplicate delivery must return the same local binding"
 	);
-	let source_task = a.store.task(&TEST_FIXTURE, task).await.unwrap();
+	let source_task = aidash_server::database::test_root(async |outside| {
+		a.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap();
 	let receipt = first.1;
 	assert_eq!(receipt["task_id"], task.to_string());
 	let verification = format!("{admit}/{}/verify", receipt["id"].as_str().unwrap());
@@ -499,7 +511,11 @@ async fn remote_home_child_summary_observes_terminal_transition(
 	let (status, activation) =
 		common::post(&aa, &token, &format!("{path}/{grant}/activate"), json!({})).await;
 	assert_eq!(status, 200, "{activation}");
-	let parent = a.store.task(&TEST_FIXTURE, task).await.unwrap();
+	let parent = aidash_server::database::test_root(async |outside| {
+		a.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap();
 	let (status, child) = common::post(
 		&aa,
 		&token,

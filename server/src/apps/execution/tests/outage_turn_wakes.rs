@@ -334,11 +334,14 @@ async fn install_plan_connection(
 	.await
 	.unwrap();
 	let plan_store = f.store.plan_connections.as_ref().unwrap();
-	plan_store
-		.store
-		.create_plan(tenant, connection_id)
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		plan_store
+			.store
+			.create_plan(outside, tenant, connection_id)
+			.await
+	})
+	.await
+	.unwrap();
 	let secret_payload = json!({
 		"access_token": "plan-access-1",
 		"refresh_token": "plan-refresh-1"
@@ -467,7 +470,11 @@ where
 {
 	let start = Instant::now();
 	loop {
-		let runs = f.store.runs(&TEST_FIXTURE).await.unwrap();
+		let runs = aidash_server::database::test_root(async |outside| {
+			f.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap();
 		if runs.len() == expected && predicate(&runs) {
 			return runs;
 		}
@@ -610,7 +617,11 @@ async fn twenty_members_through_one_hour_plan_allowance_outage_have_bounded_even
 		1,
 		"non-representatives must not probe while sleeping"
 	);
-	let mid_runs = f.store.runs(&TEST_FIXTURE).await.unwrap();
+	let mid_runs = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap();
 	for r in &mid_runs {
 		assert_eq!(
 			r.revision, snapshot_revs[&r.id],
@@ -1110,7 +1121,11 @@ async fn representative_cancel_wakes_only_earliest_joined_next_representative_wi
 		"only next representative probed"
 	);
 	assert_eq!(open_representative(&f).await, next_rep);
-	let after = f.store.runs(&TEST_FIXTURE).await.unwrap();
+	let after = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap();
 	for r in &after {
 		if r.id != rep_id && r.id != next_rep {
 			assert_eq!(

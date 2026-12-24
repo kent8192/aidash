@@ -76,14 +76,15 @@ async fn a_node_seat_the_host_cannot_use_is_refused_with_a_typed_code(
 		"a refused Node seat leaves no team"
 	);
 	assert!(
-		scenario
+		aidash_server::database::test_root(async |outside| scenario
 			.runtime
 			.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.iter()
-			.all(|run| run.agent_id == aidash_domain::tool::conductor::ID),
+			.runs(outside, &TEST_FIXTURE)
+			.await)
+		.await
+		.unwrap()
+		.iter()
+		.all(|run| run.agent_id == aidash_domain::tool::conductor::ID),
 		"nothing was handed to another Node"
 	);
 }
@@ -398,12 +399,15 @@ async fn apply_request(scenario: &Scenario, changed: &Value, request: Uuid) -> (
 		if card["topology"]["revision"] == json!(2) {
 			break;
 		}
-		let run = scenario
-			.runtime
-			.store
-			.run(&TEST_FIXTURE, scenario.run)
-			.await
-			.unwrap();
+		let run = aidash_server::database::test_root(async |outside| {
+			scenario
+				.runtime
+				.store
+				.run(outside, &TEST_FIXTURE, scenario.run)
+				.await
+		})
+		.await
+		.unwrap();
 		if let Some((approval, _)) = common::awaited_tool_call(&run) {
 			awaited = Some(approval);
 			break;
@@ -796,15 +800,14 @@ async fn an_event_a_team_member_booked_wakes_the_conductor(
 		.unwrap();
 	assert_eq!(started.started.len(), 1, "{started:?}");
 	let conductor = team.run_of(started.started[0]).await;
-	let member = team
-		.runtime
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.task_id == conductor.recovery.team_tasks[0])
-		.expect("a member Run");
+	let member = aidash_server::database::test_root(async |outside| {
+		team.runtime.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id == conductor.recovery.team_tasks[0])
+	.expect("a member Run");
 	assert_ne!(member.id, conductor.id);
 
 	// A member books the next event, then the event arrives.

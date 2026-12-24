@@ -24,12 +24,12 @@ async fn a_duty_task_asleep_on_task_wait_does_not_hold_back_the_next(
 	// `task_wait` (as the harness leaves it).
 	let c = capability_fixture.await;
 	let node = NodeAddress::derived(c.f.config.deployment.as_str(), "acme");
-	let origin =
-		c.f.store
-			.task(&TEST_FIXTURE, c.task)
-			.await
-			.unwrap()
-			.thread_id;
+	let origin = aidash_server::database::test_root(async |outside| {
+		c.f.store.task(outside, &TEST_FIXTURE, c.task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let (status, duty) = request(
 		&c.app,
 		&c.token,
@@ -61,27 +61,36 @@ async fn a_duty_task_asleep_on_task_wait_does_not_hold_back_the_next(
 		.unwrap();
 	assert_eq!(first.started.len(), 1, "{first:?}");
 	let asleep = execution(&c, first.started[0]).await;
-	let root = c.f.store.run(&TEST_FIXTURE, asleep).await.unwrap();
+	let root = aidash_server::database::test_root(async |outside| {
+		c.f.store.run(outside, &TEST_FIXTURE, asleep).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(root.agent_id, aidash_domain::tool::conductor::ID);
 	assert_eq!(root.phase(), RunPhase::Waiting);
 	assert_eq!(root.step, 0);
 	assert_ne!(root.thread_id, origin);
-	let task =
+	let task = aidash_server::database::test_root(async |outside| {
 		c.f.store
-			.task(&TEST_FIXTURE, first.started[0])
+			.task(outside, &TEST_FIXTURE, first.started[0])
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	assert_eq!(task.goal.as_deref(), Some("Read the latest CI result."));
 	assert!(
 		root.recovery.team_wait,
 		"host handed the procedure to the Entry Point"
 	);
 	let child = root.recovery.team_tasks[0];
-	let child_run =
-		c.f.store
-			.run(&TEST_FIXTURE, execution(&c, child).await)
-			.await
-			.unwrap();
+	let child_run = {
+		let before = execution(&c, child).await;
+		aidash_server::database::test_root(async |outside| {
+			c.f.store.run(outside, &TEST_FIXTURE, before).await
+		})
+		.await
+	}
+	.unwrap();
 	assert_eq!(child_run.agent_id, "research");
 	// The procedure reaches the Entry Point as its team notice (#1384).
 	let inputs = test_root(async |outside| {
@@ -168,7 +177,11 @@ async fn a_duty_task_asleep_on_task_wait_does_not_hold_back_the_next(
 		};
 		leased.push(run.id);
 	}
-	let second_root = c.f.store.run(&TEST_FIXTURE, next).await.unwrap();
+	let second_root = aidash_server::database::test_root(async |outside| {
+		c.f.store.run(outside, &TEST_FIXTURE, next).await
+	})
+	.await
+	.unwrap();
 	assert_ne!(second_root.thread_id, root.thread_id);
 	let (status, team) = request(
 		&c.app,

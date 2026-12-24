@@ -70,13 +70,15 @@ async fn generated_execution_reports_charged_usage_and_releases_unused_quota_ove
 			.unwrap(),
 		200,
 	);
-	let thread = app
-		.runtime
-		.store
-		.task(&TEST_FIXTURE, fixture.task)
-		.await
-		.unwrap()
-		.thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		app.runtime
+			.store
+			.task(outside, &TEST_FIXTURE, fixture.task)
+			.await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let task = assert_json(
 		fixture
 			.subject

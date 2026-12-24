@@ -377,7 +377,7 @@ pub async fn failure_once(
 	let Some(mut scope) = repository.claim_failure(outside, token, seconds).await? else {
 		return Ok(false);
 	};
-	if terminal::finish_cancelled(scope.as_mut()).await? {
+	if terminal::finish_cancelled(outside, scope.as_mut()).await? {
 		return Ok(true);
 	}
 	let metadata = scope.metadata();

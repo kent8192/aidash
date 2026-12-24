@@ -532,12 +532,16 @@ impl RuntimeTasks {
 				aidash_application::Error::Unavailable("transaction coordinator draining".into())
 			})?
 		});
-		tasks.spawn_service(
-			"transaction participant",
-			aidash_runtime::transactions::run_participant(transaction_participant(
-				&recovery_runtime,
-			)),
-		);
+		tasks.spawn_service("transaction participant", async move {
+			crate::database::run_owner(crate::database::run_root(async |outside| {
+				aidash_runtime::transactions::run_participant(
+					outside,
+					transaction_participant(&recovery_runtime),
+				)
+				.await
+			}))
+			.await
+		});
 		let generation_runtime = worker_runtime.clone();
 		tasks.spawn_service(
 			"generation reconciliation",
@@ -768,7 +772,11 @@ impl RuntimeTasks {
 			let (jobs, stopping) = (store.clone(), receiver.clone());
 			tasks.spawn_service("capabilities.read_recheck", async move {
 				let repository = operation_processing_repository(&jobs);
-				aidash_runtime::capabilities::read_recheck_loop(&repository, stopping).await
+				crate::database::run_owner(crate::database::run_root(async |outside| {
+					aidash_runtime::capabilities::read_recheck_loop(outside, &repository, stopping)
+						.await
+				}))
+				.await
 			});
 			let (jobs, stopping) = (recovery_runtime.store.clone(), receiver.clone());
 			tasks.spawn_service("capabilities.read_recheck_maintenance", async move {

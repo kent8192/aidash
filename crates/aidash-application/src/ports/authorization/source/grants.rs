@@ -110,6 +110,17 @@ pub trait GrantRepository: Send + Sync {
 	fn source_node_id(&self) -> &str;
 	fn source_identity(&self) -> Option<ExecutionPrincipal>;
 	fn validation(&self) -> DefinitionValidation;
+	/// Refuse the Task of an onward handoff once the receiving Run that issued it
+	/// no longer holds its parent grant. This may ask another Node, so it runs
+	/// before the scope opens; the route itself never changes.
+	async fn require_onward_parent(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_tenant: &str,
+		_task: Uuid,
+	) -> Result<()> {
+		Ok(())
+	}
 	async fn source_begin(&self, outside: &mut crate::OutsideTx) -> Result<Self::Scope>;
 	async fn source_grant(
 		&self,

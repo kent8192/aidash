@@ -170,7 +170,9 @@ impl Coordinator {
 	) -> Result<LocalStatus> {
 		let node = &share.part.node_id;
 		if operation == ParticipantOperation::Reserve {
-			self.repository.issue_authority(state, node).await?;
+			self.repository
+				.issue_authority(outside, state, node)
+				.await?;
 		}
 		self.transport.send(outside, share, node, operation).await
 	}

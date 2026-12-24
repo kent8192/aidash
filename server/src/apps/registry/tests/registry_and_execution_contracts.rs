@@ -326,7 +326,12 @@ async fn visible_messages_and_events_survive_a_denied_burst(
 	let (f, url, schema) = application_fixture.runtime.parts();
 	let app = application_fixture.application.clone();
 	let (mut policy, token, task) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	f.store
 		.message(
 			&TEST_FIXTURE,
@@ -408,14 +413,14 @@ async fn run_message_retries_have_one_durable_effect(
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let run = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|r| r.task_id == task)
-		.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|r| r.task_id == task)
+	.unwrap();
 	let key = Uuid::new_v4();
 	for _ in 0..2 {
 		let (status, body) = common::post(
@@ -428,14 +433,16 @@ async fn run_message_retries_have_one_durable_effect(
 		assert_eq!(status, 200, "{body}");
 	}
 	assert_eq!(
-		f.store
-			.snapshot(&TEST_FIXTURE, run.thread_id)
-			.await
-			.unwrap()
-			.messages
-			.iter()
-			.filter(|m| m.content == "once")
-			.count(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.snapshot(outside, &TEST_FIXTURE, run.thread_id)
+			.await)
+		.await
+		.unwrap()
+		.messages
+		.iter()
+		.filter(|m| m.content == "once")
+		.count(),
 		1
 	);
 	cleanup(f, &url, &schema).await;
@@ -462,7 +469,12 @@ async fn scoped_run_details_keep_memory_home_namespace(
 		.0,
 		200
 	);
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	let (status, details) = common::get(&app, &token, &format!("/api/executions/{}", run.id)).await;
 	assert_eq!(status, 200, "{details}");
 	assert!(
@@ -699,7 +711,12 @@ async fn thread_messages_deduplicate_retries_and_isolate_actor_and_thread_keys(
 	let (f, url, schema) = application_fixture.runtime.parts();
 	let app = application_fixture.application.clone();
 	let (_, token, task) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let mut policy = common::policy(f.config.deployment.as_str());
 	policy["subjects"]["bob"] = json!({"kind":"user"});
 	let authorization = aidash_server::authorization::Authorization {
@@ -759,7 +776,11 @@ async fn thread_messages_deduplicate_retries_and_isolate_actor_and_thread_keys(
 			409
 		);
 	}
-	let snapshot = f.store.snapshot(&TEST_FIXTURE, thread).await.unwrap();
+	let snapshot = aidash_server::database::test_root(async |outside| {
+		f.store.snapshot(outside, &TEST_FIXTURE, thread).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		snapshot
 			.messages
@@ -814,11 +835,13 @@ async fn subject_conversation_returns_the_committed_task_revision(
 	let app = application_fixture.application.clone();
 	let (_, _token, handoff) =
 		bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
-	let task = f
-		.store
-		.task(&TEST_FIXTURE, handoff.agent_task)
-		.await
-		.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		f.store
+			.task(outside, &TEST_FIXTURE, handoff.agent_task)
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(task.revision > 0);
 	cleanup(f, &url, &schema).await;
 }
@@ -862,7 +885,12 @@ async fn plugin_control_shaped_data_does_not_suspend_execution(
 		if !harness.worker_once().await.unwrap() {
 			break;
 		}
-		let current = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+		let current = aidash_server::database::test_root(async |outside| {
+			f.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap()
+		.remove(0);
 		if let Some((approval, call)) = awaited_tool_call(&current) {
 			assert_eq!(call.name, "plugin_0");
 			assert_eq!(call.id, "call-1");
@@ -870,7 +898,12 @@ async fn plugin_control_shaped_data_does_not_suspend_execution(
 			assert_eq!(status, 200, "{decided}");
 		}
 	}
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	assert_eq!(
 		run.phase().as_str(),
 		"COMPLETED",

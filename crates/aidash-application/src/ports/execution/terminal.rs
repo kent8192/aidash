@@ -12,7 +12,7 @@ use uuid::Uuid;
 pub trait FailureScope: Send {
 	fn metadata(&self) -> &RunMetadata;
 	fn target(&self) -> TaskStatus;
-	async fn remote_grant(&mut self) -> Result<bool>;
+	async fn remote_grant(&mut self, outside: &mut crate::OutsideTx) -> Result<bool>;
 	async fn admit(&mut self, outside: &mut crate::OutsideTx) -> Result<()>;
 	async fn deliver_inputs(&mut self, outside: &mut crate::OutsideTx) -> Result<()>;
 	async fn task(&mut self, outside: &mut crate::OutsideTx) -> Result<Task>;

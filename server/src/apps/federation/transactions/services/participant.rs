@@ -69,8 +69,11 @@ pub async fn recover_once(
 		.map_err(Into::into)
 }
 
-pub async fn run(f: Federation) -> Result<()> {
-	aidash_runtime::transactions::run_participant(crate::bootstrap::transaction_participant(&f))
-		.await
-		.map_err(Into::into)
+pub async fn run(outside: &mut aidash_application::OutsideTx, f: Federation) -> Result<()> {
+	aidash_runtime::transactions::run_participant(
+		outside,
+		crate::bootstrap::transaction_participant(&f),
+	)
+	.await
+	.map_err(Into::into)
 }

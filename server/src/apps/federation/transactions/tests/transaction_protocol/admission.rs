@@ -45,16 +45,18 @@ async fn scoped_pair(#[future(awt)] pair: Pair) -> ScopedPair {
 	map_subject(&a, &b).await;
 	map_subject(&b, &a).await;
 	for (index, thread) in [
-		a.f.store
-			.task(&TEST_FIXTURE, task_a)
-			.await
-			.unwrap()
-			.thread_id,
-		b.f.store
-			.task(&TEST_FIXTURE, task_b)
-			.await
-			.unwrap()
-			.thread_id,
+		aidash_server::database::test_root(async |outside| {
+			a.f.store.task(outside, &TEST_FIXTURE, task_a).await
+		})
+		.await
+		.unwrap()
+		.thread_id,
+		aidash_server::database::test_root(async |outside| {
+			b.f.store.task(outside, &TEST_FIXTURE, task_b).await
+		})
+		.await
+		.unwrap()
+		.thread_id,
 	]
 	.into_iter()
 	.enumerate()
@@ -306,7 +308,12 @@ async fn multi_peer_new_scoped_submissions_preflight_every_peer_concurrently(
 	.await;
 	let (_, _, task) = common::bootstrap(&c.f, &c.application, "http://localhost:1").await;
 	map_subject(&a, &c).await;
-	let thread = c.f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		c.f.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let mut third = manifest.participants[0].clone();
 	third.node_id = c.address.clone();
 	third.mutations = vec![aidash_server::transactions::Mutation::ThreadTitle {

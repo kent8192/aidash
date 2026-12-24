@@ -90,12 +90,7 @@ impl Verdict {
 /// open, so the port takes no token and an adapter reads beside it, briefly.
 #[async_trait]
 pub trait Admission: Send + Sync {
-	async fn admit(
-		&self,
-		outside: &mut crate::OutsideTx,
-		tenant: &str,
-		work: Work,
-	) -> Result<Verdict>;
+	async fn admit(&self, tenant: &str, work: Work) -> Result<Verdict>;
 }
 
 /// Admits everything.
@@ -103,7 +98,7 @@ pub struct AlwaysAdmit;
 
 #[async_trait]
 impl Admission for AlwaysAdmit {
-	async fn admit(&self, _outside: &mut crate::OutsideTx, _: &str, _: Work) -> Result<Verdict> {
+	async fn admit(&self, _: &str, _: Work) -> Result<Verdict> {
 		Ok(Verdict::Admit)
 	}
 }

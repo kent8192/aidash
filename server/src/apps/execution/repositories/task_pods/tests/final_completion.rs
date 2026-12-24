@@ -61,7 +61,10 @@ impl Family {
 			.with_blob_store(std::sync::Arc::new(
 				aidash_integrations::blob_store::LocalBlobStore::new(blobs.path()).unwrap(),
 			));
-		let mut thread = store.thread(&scope, card).await.unwrap();
+		let mut thread =
+			crate::database::test_root(async |outside| store.thread(outside, &scope, card).await)
+				.await
+				.unwrap();
 		if nested {
 			thread = subnode(&store, &scope, &thread).await;
 		}
@@ -646,7 +649,10 @@ fn an_item_waits_for_the_fold_of_its_own_task(
 		assert_eq!(status().await, QueueItemStatus::Running);
 		assert_eq!(f.item_settlement(task).await, None);
 
-		let task = f.store.task(&f.scope, task).await.unwrap();
+		let task =
+			crate::database::test_root(async |outside| f.store.task(outside, &f.scope, task).await)
+				.await
+				.unwrap();
 		let mut tx = f.store.pool.begin(&f.scope).await.unwrap();
 		assert!(fold::lost(&mut tx, &task).await.unwrap().is_none());
 		tx.commit().await.unwrap();
@@ -1131,7 +1137,10 @@ async fn publication_rolls_back_both_children_on_an_incomplete_layer_update(
 	assert!(f.completions().await.is_empty());
 	for id in [a, b] {
 		assert_eq!(
-			f.store.task(&f.scope, id).await.unwrap().status,
+			crate::database::test_root(async |outside| f.store.task(outside, &f.scope, id).await)
+				.await
+				.unwrap()
+				.status,
 			TaskStatus::Running
 		);
 		assert_eq!(f.layer(id).await.unwrap().completion_sequence, None);
@@ -1274,7 +1283,12 @@ async fn busy_child_completion_message_defers_the_entire_parent_fold(
 	let conflict = format!("threads/{}/file", f.thread.id);
 	let (first, digest) = f.child(b"first", &["shared/first", &conflict], 200).await;
 	let (last, _) = f.child(b"last", &[&conflict], 100).await;
-	let mut other = f.store.control_pool.begin(&f.scope).await.unwrap();
+	let mut other = f
+		.store
+		.control_pool
+		.begin_elsewhere(&f.scope)
+		.await
+		.unwrap();
 	crate::database::lock_order::query_one(
 		&mut *other,
 		crate::database::lock_order::LockResource::Messages,
@@ -1310,7 +1324,15 @@ async fn busy_child_completion_message_defers_the_entire_parent_fold(
 		.unwrap_err();
 	assert!(error.has_database_code("55P03"), "{error:?}");
 	other.rollback().await.unwrap();
-	assert_eq!(f.store.task(&f.scope, f.parent.id).await.unwrap(), f.parent);
+	assert_eq!(
+		crate::database::test_root(async |outside| f
+			.store
+			.task(outside, &f.scope, f.parent.id)
+			.await)
+		.await
+		.unwrap(),
+		f.parent
+	);
 	assert!(f.current_files().await.is_empty());
 	for child in [first, last] {
 		assert!(f.layer(child).await.unwrap().result_version_id.is_some());

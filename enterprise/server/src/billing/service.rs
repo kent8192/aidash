@@ -150,7 +150,7 @@ impl Billing {
 	) -> Result<Vec<AccountView>> {
 		let mut views = Vec::new();
 		for account in store::accounts_of(outside, &self.pool, owner).await? {
-			let subscription = self.payments.subscription(outside, account.id).await?;
+			let subscription = self.payments.subscription(account.id).await?;
 			let tenants = self
 				.pool
 				.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
@@ -358,10 +358,8 @@ impl Billing {
 		target: &Tier,
 		tenants: &[String],
 	) -> Result<()> {
-		let subscription = dispatch_provider(outside, async || {
-			self.payments.subscription(outside, account).await
-		})
-		.await?;
+		let subscription =
+			dispatch_provider(outside, async || self.payments.subscription(account).await).await?;
 		if subscription.is_none() {
 			return Err(refused(rules::LimitRefusal::NoActiveSubscription));
 		}
@@ -434,7 +432,7 @@ impl Billing {
 						Preflight::Attached => return Ok(Consented::Attached),
 						Preflight::ReadyToAttach { revision } => {
 							let subscription = dispatch_provider(outside, async || {
-								self.payments.subscription(outside, account).await
+								self.payments.subscription(account).await
 							})
 							.await?;
 							prefetched = Some((subscription, revision));
@@ -526,7 +524,7 @@ impl Billing {
 					Attempt::Done(outcome) => return Ok(outcome),
 					Attempt::NeedPrefetch { revision } => {
 						let subscription = dispatch_provider(outside, async || {
-							self.payments.subscription(outside, account).await
+							self.payments.subscription(account).await
 						})
 						.await?;
 						prefetched = Some((subscription, revision));

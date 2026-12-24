@@ -27,7 +27,11 @@ async fn guarded_child_summary_pages_minimal_visible_rows(
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (mut bundle, token, parent_id) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let parent = f.store.task(&TEST_FIXTURE, parent_id).await.unwrap();
+	let parent = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, parent_id).await
+	})
+	.await
+	.unwrap();
 	for index in 0..102 {
 		f.store
 			.create_task(
@@ -122,7 +126,11 @@ async fn guarded_child_summary_pages_minimal_visible_rows(
 		pool: f.store.pool.clone(),
 	};
 	let aidash_server::authorization::identity::Actor::Subject(identity) =
-		authorization.authenticate(&token).await.unwrap()
+		aidash_server::database::test_root(async |outside| {
+			authorization.authenticate(outside, &token).await
+		})
+		.await
+		.unwrap()
 	else {
 		panic!("subject required")
 	};
@@ -201,7 +209,11 @@ async fn task_and_message_denials_filter_aggregate_events_and_run_details(
 			.unwrap();
 		tx.commit().await.unwrap();
 	}
-	let task_record = f.store.task(&TEST_FIXTURE, task).await.unwrap();
+	let task_record = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		common::post(
 			&app,
@@ -298,7 +310,12 @@ async fn task_and_message_denials_filter_aggregate_events_and_run_details(
 			"task leaked through {path}"
 		);
 	}
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	assert_eq!(
 		common::get(&app, &token, &format!("/api/executions/{}", run.id))
 			.await
@@ -339,7 +356,12 @@ async fn hidden_task_cannot_be_claimed_or_used_as_a_dependency(
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (mut bundle, token, task) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	// A top-level Thread starts from its request and refuses a new Root Task, so
 	// the Task this reader may not see is a child of the Root Task, and both
 	// probes below are children the reader may reach.
@@ -387,12 +409,14 @@ async fn hidden_task_cannot_be_claimed_or_used_as_a_dependency(
 		assert_eq!(status, 403, "{field}: {body}");
 	}
 	assert_eq!(
-		f.store
-			.task(&TEST_FIXTURE, hidden)
-			.await
-			.unwrap()
-			.status
-			.as_str(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.task(outside, &TEST_FIXTURE, hidden)
+			.await)
+		.await
+		.unwrap()
+		.status
+		.as_str(),
 		"OPEN"
 	);
 	// The Root Task and the hidden child; both probes were refused.
@@ -403,7 +427,15 @@ async fn hidden_task_cannot_be_claimed_or_used_as_a_dependency(
 			.len(),
 		2
 	);
-	assert!(f.store.runs(&TEST_FIXTURE).await.unwrap().is_empty());
+	assert!(
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.runs(outside, &TEST_FIXTURE)
+			.await)
+		.await
+		.unwrap()
+		.is_empty()
+	);
 	cleanup(f, &url, &schema).await;
 }
 
@@ -436,7 +468,12 @@ async fn retained_snapshot_revocation(
 	let endpoint = server.url.clone();
 	let calls = fixture.calls;
 	let (mut bundle, token, task) = bootstrap(&f, &app, &endpoint).await;
-	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	assert_eq!(
 		common::post(
 			&app,
@@ -491,13 +528,22 @@ async fn retained_snapshot_revocation(
 		.unwrap();
 	worker.worker_once().await.unwrap();
 	worker.worker_once().await.unwrap();
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	assert!(run.context.to_string().contains("private-source-content"));
 	let authorization = aidash_server::authorization::Authorization {
 		pool: f.store.pool.clone(),
 	};
 	let aidash_server::authorization::identity::Actor::Subject(identity) =
-		authorization.authenticate(&token).await.unwrap()
+		aidash_server::database::test_root(async |outside| {
+			authorization.authenticate(outside, &token).await
+		})
+		.await
+		.unwrap()
 	else {
 		panic!("subject required")
 	};
@@ -569,12 +615,14 @@ async fn retained_snapshot_revocation(
 	}
 	worker.worker_once().await.unwrap();
 	assert_eq!(
-		f.store
-			.run(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.control
-			.as_str(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.control
+		.as_str(),
 		"PAUSED"
 	);
 	assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -592,7 +640,12 @@ async fn stored_message_author_controls_visibility_and_forged_authorship_is_reje
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (mut bundle, alice, task) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	bundle["subjects"]["bob"] = json!({"kind":"user"});
 	bundle["policies"].as_array_mut().unwrap().push(json!({"id":"private-bob-message","effect":"deny","subjects":{"ids":["alice"]},"actions":["message.read"],"resources":{"kinds":["message"]},"condition":{"op":"eq","left":{"source":"resource","path":"/created_by"},"right":{"source":"literal","value":"bob"}}}));
 	assert_eq!(
@@ -676,7 +729,12 @@ async fn denied_new_task_read_rolls_back_creation_but_retains_the_decision(
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (mut bundle, token, task) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	bundle["policies"].as_array_mut().unwrap().push(json!({"id":"deny-new-task","effect":"deny","subjects":{"ids":["alice"]},"actions":["task.read"],"resources":{"kinds":["task"]},"condition":{"op":"eq","left":{"source":"resource","path":"/created_by"},"right":{"source":"literal","value":"alice"}}}));
 	assert_eq!(
 		common::post(
@@ -743,7 +801,12 @@ async fn cyclic_journal_dependencies_terminate_and_propagate_revocation(
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (mut bundle, token, first) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let thread = f.store.task(&TEST_FIXTURE, first).await.unwrap().thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, first).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let (_, second) = common::post(
 		&app,
 		&token,
@@ -785,7 +848,12 @@ async fn cyclic_journal_dependencies_terminate_and_propagate_revocation(
 		.pool
 		.atomic(&TEST_FIXTURE, async |db| {
 			let mut updated = 0;
-			for run in f.store.runs(&TEST_FIXTURE).await.unwrap() {
+			for run in aidash_server::database::test_root(async |outside| {
+				f.store.runs(outside, &TEST_FIXTURE).await
+			})
+			.await
+			.unwrap()
+			{
 				let mut context = run.context.clone();
 				context.history = journal.history.clone();
 				context.journal = journal.journal;
@@ -812,7 +880,11 @@ async fn cyclic_journal_dependencies_terminate_and_propagate_revocation(
 				updated, 2,
 				"both valid Run contexts retain the cyclic journal fixture"
 			);
-			let runs = f.store.runs(&TEST_FIXTURE).await.unwrap();
+			let runs = aidash_server::database::test_root(async |outside| {
+				f.store.runs(outside, &TEST_FIXTURE).await
+			})
+			.await
+			.unwrap();
 			assert_eq!(runs.len(), 2);
 			// Build the cycle in the current schema. Existing-data migration is outside
 			// this reset migration, but recursive visibility and revocation remain required.
@@ -933,7 +1005,12 @@ async fn worker_continues_with_visible_subset_and_never_sends_denied_records(
 	let endpoint = server.url.clone();
 	let calls = fixture.calls;
 	let (mut bundle, token, task) = bootstrap(&f, &app, &endpoint).await;
-	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	assert_eq!(
 		common::post(
 			&app,
@@ -1006,7 +1083,12 @@ async fn worker_continues_with_visible_subset_and_never_sends_denied_records(
 	for _ in 0..6 {
 		worker.worker_once().await.unwrap();
 	}
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	assert_eq!(run.phase().as_str(), "COMPLETED");
 	assert_eq!(calls.load(Ordering::SeqCst), 1);
 	assert_eq!(
@@ -1036,7 +1118,11 @@ async fn worker_continues_with_visible_subset_and_never_sends_denied_records(
 	}
 	.unwrap();
 	assert_eq!(hidden, 0);
-	let snapshot = f.store.snapshot(&TEST_FIXTURE, thread).await.unwrap();
+	let snapshot = aidash_server::database::test_root(async |outside| {
+		f.store.snapshot(outside, &TEST_FIXTURE, thread).await
+	})
+	.await
+	.unwrap();
 	let output = snapshot
 		.messages
 		.iter()
@@ -1197,7 +1283,12 @@ async fn discovered_registry_entries_remain_live_journal_dependencies(
 	for _ in 0..12 {
 		worker.worker_once().await.unwrap();
 	}
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	assert_eq!(run.phase().as_str(), "COMPLETED");
 	let path = format!("/api/executions/{}", run.id);
 	let (status, journal) = common::get(&app, &token, &path).await;

@@ -808,7 +808,11 @@ async fn oauth_connections_refusal_checkpoint_is_lease_fenced_and_preserves_othe
 			.await
 			.is_err()
 	);
-	let unchanged = f.store.run(&scope, run.id).await.unwrap();
+	let unchanged = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &scope, run.id).await
+	})
+	.await
+	.unwrap();
 	assert!(
 		unchanged.state.tool().unwrap().connection.is_none(),
 		"a stale worker cannot persist the typed fact"
@@ -821,7 +825,11 @@ async fn oauth_connections_refusal_checkpoint_is_lease_fenced_and_preserves_othe
 		.connection_refused(&scope, &run, worker, "already-completed")
 		.await
 		.unwrap();
-	let recovered = f.store.run(&scope, run.id).await.unwrap();
+	let recovered = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &scope, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		recovered
 			.state

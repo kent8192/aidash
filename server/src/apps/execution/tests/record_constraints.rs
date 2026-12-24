@@ -1505,7 +1505,14 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 			)
 			.await
 			.unwrap();
-			assert!(f.store.run(&ACME, run.id).await.is_err());
+			assert!(
+				aidash_server::database::test_root(async |outside| f
+					.store
+					.run(outside, &ACME, run.id)
+					.await)
+				.await
+				.is_err()
+			);
 			assert!(
 				test_root(async |outside| f.store.inspect_run(outside, &ACME, run.id).await)
 					.await
@@ -1637,7 +1644,14 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 	update_run_state(&f.store.pool, run.id, "TOOL_CALL", valid.clone())
 		.await
 		.unwrap();
-	assert!(f.store.run(&ACME, run.id).await.is_ok());
+	assert!(
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &ACME, run.id)
+			.await)
+		.await
+		.is_ok()
+	);
 	for (field, value) in [
 		("cursor", json!(2)),
 		("response_epoch", json!(-1)),
@@ -1648,7 +1662,14 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 		update_run_state(&f.store.pool, run.id, "TOOL_CALL", invalid)
 			.await
 			.unwrap();
-		assert!(f.store.run(&ACME, run.id).await.is_err());
+		assert!(
+			aidash_server::database::test_root(async |outside| f
+				.store
+				.run(outside, &ACME, run.id)
+				.await)
+			.await
+			.is_err()
+		);
 	}
 	update_run_state(
 		&f.store.pool,

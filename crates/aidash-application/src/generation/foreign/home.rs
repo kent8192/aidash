@@ -56,7 +56,7 @@ async fn in_live<'o, T: Send + 'static>(
 	+ Send
 	+ 'o,
 ) -> Result<T> {
-	let record = repository.load(id).await?;
+	let record = repository.load(outside, id).await?;
 	let intent: Intent = serde_json::from_value(record.binding.clone())?;
 	if record.cancelled
 		|| intent.target_node != source
@@ -248,7 +248,7 @@ pub async fn cancel(
 	let Some(Principal::Subject { tenant, .. }) = repository.principal() else {
 		return Err(Error::Forbidden);
 	};
-	let record = repository.load(id).await?;
+	let record = repository.load(outside, id).await?;
 	let intent: Intent = serde_json::from_value(record.binding)?;
 	if intent.task.id != task
 		|| record.tenant != *tenant

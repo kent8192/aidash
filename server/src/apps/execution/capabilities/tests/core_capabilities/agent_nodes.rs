@@ -353,14 +353,14 @@ async fn stopping_a_flow_cancels_a_tick_that_commits_while_the_stop_waits(
 	let pass = pass.unwrap();
 	assert_eq!(status, 200, "{stopped}");
 	assert_eq!(pass.started.len(), 1, "{pass:?}");
-	let run =
-		c.f.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| run.task_id == pass.started[0])
-			.expect("the Duty started a Run");
+	let run = aidash_server::database::test_root(async |outside| {
+		c.f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id == pass.started[0])
+	.expect("the Duty started a Run");
 	assert_eq!(
 		run.control,
 		aidash_domain::RunControl::Cancelled,
@@ -388,12 +388,12 @@ async fn thread_reads_and_streams_use_the_nodes_policy_attributes(
 	#[case] expected: u16,
 ) {
 	let c = capability_fixture.await;
-	let thread =
-		c.f.store
-			.task(&TEST_FIXTURE, c.task)
-			.await
-			.unwrap()
-			.thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		c.f.store.task(outside, &TEST_FIXTURE, c.task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let relabel = Query::update()
 		.table(Alias::new("nodes"))

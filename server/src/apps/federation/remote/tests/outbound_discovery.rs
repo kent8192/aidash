@@ -572,12 +572,14 @@ async fn delegating_to_a_sibling_executes_on_that_receiving_node(
 	);
 	// Assert
 	assert_eq!(delegated["node_id"], address);
-	let runs = app
-		.runtime
-		.store
-		.runs(&aidash_application::tenancy::TEST_FIXTURE)
-		.await
-		.unwrap();
+	let runs = aidash_server::database::test_root(async |outside| {
+		app.runtime
+			.store
+			.runs(outside, &aidash_application::tenancy::TEST_FIXTURE)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(runs.len(), 1);
 	assert_eq!(runs[0].node, name);
 	assert_eq!(

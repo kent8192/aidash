@@ -245,7 +245,12 @@ async fn a_streamed_reply_is_shown_live_and_accepted_once(
 		federation: f.clone(),
 	};
 	assert!(harness.worker_once().await.unwrap());
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	assert_eq!(run.phase().as_str(), "THINKING");
 	let mut workers = JoinSet::new();
 	let worker = harness.clone();
@@ -307,7 +312,11 @@ async fn a_streamed_reply_is_shown_live_and_accepted_once(
 			.all(|frame| frame.data["data"]["attempt_id"] == json!(attempt))
 	);
 	assert!(stepped);
-	let current = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let current = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(current.phase().as_str(), "TOOL_CALL");
 	let response = &json!(current.state)["data"]["response"];
 	assert_eq!(response["text"], REPLY);

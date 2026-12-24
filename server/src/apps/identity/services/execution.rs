@@ -23,7 +23,7 @@ use crate::apps::workspaces::repositories::{
 use crate::{
 	Error, Result,
 	apps::execution::serializers::runs::RunDetails,
-	database::visibility::VisibilityEpoch,
+	database::{native::Open, visibility::VisibilityEpoch},
 	domain::*,
 	federation::{Delegation, Discovery, Federation, Home},
 	provider::ToolCall,
@@ -133,8 +133,14 @@ fn after_effect(error: Error) -> Error {
 	}
 }
 
-async fn grant(store: &Store, run: &crate::domain::RunMetadata) -> Result<Option<Grant>> {
+/// The Run's current grant, read before the transaction that acts under it.
+pub(crate) async fn grant(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	run: &crate::domain::RunMetadata,
+) -> Result<Option<Grant>> {
 	aidash_application::authorization::execution::grant(
+		outside,
 		&crate::bootstrap::execution_grants(store),
 		run,
 	)
@@ -150,9 +156,16 @@ pub(crate) async fn with_run_access<T>(
 	durable_audit: bool,
 	work: impl for<'a> AsyncFnOnce(&'a mut Access) -> Result<T>,
 ) -> Result<Option<T>> {
+	let Some(grant) = grant(outside, store, run).await? else {
+		return Ok(None);
+	};
 	Access::scoped_with_setup(
 		outside,
-		async || access_for_run_with_mode(store, run, RunAudit::of(durable_audit), None).await,
+		async || {
+			access_under_grant(store, run, grant, durable_audit)
+				.await
+				.map(Some)
+		},
 		work,
 	)
 	.await
@@ -172,49 +185,80 @@ pub(crate) fn with_run_access_boxed<'o, T: Send + 'o>(
 	+ Send
 	+ 'o,
 ) -> futures_util::future::BoxFuture<'o, Result<Option<T>>> {
-	let setup = Box::pin(access_for_run_with_mode(store, run, RunAudit::AtEnd, None));
-	Access::scoped_boxed(outside, setup, work)
+	Box::pin(async move {
+		let Some(grant) = grant(outside, store, run).await? else {
+			return Ok(None);
+		};
+		let setup = Box::pin(async move {
+			open_under_grant(store, run, grant, RunAudit::AtEnd, None)
+				.await
+				.map(Some)
+		});
+		Access::scoped_boxed(outside, setup, work).await
+	})
 }
 
-pub(crate) async fn access_for_run(
+pub(crate) async fn access_for_run<'o>(
+	outside: &'o mut aidash_application::OutsideTx,
 	store: &Store,
 	run: &crate::domain::RunMetadata,
 	durable_audit: bool,
-) -> Result<Option<Access>> {
-	access_for_run_with_mode(store, run, RunAudit::of(durable_audit), None).await
+) -> Result<Option<Open<'o, Access>>> {
+	access_for_run_with_mode(outside, store, run, RunAudit::of(durable_audit)).await
+}
+
+/// [`access_for_run`] for the setup of a scope, which holds the token already
+/// and read `grant` before it.
+pub(super) async fn access_under_grant(
+	store: &Store,
+	run: &crate::domain::RunMetadata,
+	grant: Grant,
+	durable_audit: bool,
+) -> Result<Access> {
+	open_under_grant(store, run, grant, RunAudit::of(durable_audit), None).await
 }
 
 /// [`access_for_run`] for a caller that has nothing to do without the authority.
-pub(crate) async fn required_access_for_run(
+pub(crate) async fn required_access_for_run<'o>(
+	outside: &'o mut aidash_application::OutsideTx,
 	store: &Store,
 	run: &crate::domain::RunMetadata,
 	durable_audit: bool,
-) -> Result<Access> {
-	access_for_run(store, run, durable_audit)
+) -> Result<Open<'o, Access>> {
+	access_for_run(outside, store, run, durable_audit)
 		.await?
 		.ok_or(Error::Forbidden)
 }
 
-/// [`access_for_run`] for a pass that writes the Card `root` next. The Card's
+/// [`access_under_grant`] for a pass that writes the Card `root` next. The Card's
 /// head (1550) and Thread (1560) precede the Thread ownership row (1570) that
 /// checking the worker's authority locks, so the pass waits for the Card
 /// first. It must still find the Card open once it holds the authority.
 pub(super) async fn access_for_card_pass(
 	store: &Store,
 	run: &crate::domain::RunMetadata,
+	grant: Grant,
 	root: Uuid,
 	deadline: Option<tokio::time::Instant>,
-) -> Result<Option<Access>> {
-	access_for_run_with_mode(store, run, RunAudit::of(true), Some((root, deadline))).await
+) -> Result<Access> {
+	open_under_grant(
+		store,
+		run,
+		grant,
+		RunAudit::of(true),
+		Some((root, deadline)),
+	)
+	.await
 }
 
 /// A recovery proof must be read-only before binding the worker, whose initial
 /// thread check would otherwise persist an authorization decision.
-pub(crate) async fn proof_for_run(
+pub(crate) async fn proof_for_run<'o>(
+	outside: &'o mut aidash_application::OutsideTx,
 	store: &Store,
 	run: &crate::domain::RunMetadata,
-) -> Result<Option<Access>> {
-	access_for_run_with_mode(store, run, RunAudit::Proof, None).await
+) -> Result<Option<Open<'o, Access>>> {
+	access_for_run_with_mode(outside, store, run, RunAudit::Proof).await
 }
 
 /// When a Run's authority writes its audit.
@@ -236,15 +280,29 @@ impl RunAudit {
 	}
 }
 
-async fn access_for_run_with_mode(
+async fn access_for_run_with_mode<'o>(
+	outside: &'o mut aidash_application::OutsideTx,
 	store: &Store,
 	run: &crate::domain::RunMetadata,
 	audit: RunAudit,
-	card: Option<(Uuid, Option<tokio::time::Instant>)>,
-) -> Result<Option<Access>> {
-	let Some(grant) = grant(store, run).await? else {
+) -> Result<Option<Open<'o, Access>>> {
+	let Some(grant) = grant(outside, store, run).await? else {
 		return Ok(None);
 	};
+	Open::with(outside, async || {
+		open_under_grant(store, run, grant, audit, None).await
+	})
+	.await
+	.map(Some)
+}
+
+async fn open_under_grant(
+	store: &Store,
+	run: &crate::domain::RunMetadata,
+	grant: Grant,
+	audit: RunAudit,
+	card: Option<(Uuid, Option<tokio::time::Instant>)>,
+) -> Result<Access> {
 	let identity = grant.identity();
 	let mut access = if audit == RunAudit::Proof {
 		Access::begin_proof(store, &identity).await?
@@ -271,7 +329,7 @@ async fn access_for_run_with_mode(
 	if let Err(error) = bound {
 		return Err(access.abandon(error.into()).await);
 	}
-	Ok(Some(access))
+	Ok(access)
 }
 
 /// Open the Thread of an attachment that was delivered to `run` from another
@@ -479,15 +537,17 @@ pub async fn claim(
 }
 
 pub async fn delegate(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	task: Uuid,
 	node: &str,
 	agent: &EntityRef,
 ) -> Result<Delegation> {
-	delegate_with_model(f, identity, task, node, agent, None).await
+	delegate_with_model(outside, f, identity, task, node, agent, None).await
 }
 pub async fn delegate_with_model(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	task: Uuid,
@@ -502,7 +562,10 @@ pub async fn delegate_with_model(
 		.as_ref()
 		.is_some_and(|target| target.deployment != f.config.deployment)
 	{
-		return super::remote::execution::delegate(f, identity, task, node, agent, selection).await;
+		return super::remote::execution::delegate(
+			outside, f, identity, task, node, agent, selection,
+		)
+		.await;
 	}
 	let result = crate::database::run_owner(crate::database::run_root(async |outside| {
 		Access::scoped(outside, &f.store, identity, async |access| {
@@ -523,7 +586,10 @@ pub async fn delegate_with_model(
 			f.notify.notify_waiters();
 			Ok(result)
 		}
-		None => super::remote::execution::delegate(f, identity, task, node, agent, selection).await,
+		None => {
+			super::remote::execution::delegate(outside, f, identity, task, node, agent, selection)
+				.await
+		}
 	}
 }
 
@@ -664,10 +730,7 @@ impl StepAuthority {
 		f: &Federation,
 		run: &Run,
 	) -> Result<Self> {
-		let access = crate::database::native::Open::with(outside, async || {
-			required_access_for_run(&f.store, &run.metadata(), true).await
-		})
-		.await?;
+		let access = required_access_for_run(outside, &f.store, &run.metadata(), true).await?;
 		let meta = AuthorityMeta::from_access(&access);
 		access.finish(Ok(())).await?;
 		Ok(Self(WorkerAuthority::new(
@@ -975,10 +1038,7 @@ impl WorkerAuthority {
 	) -> Result<Value> {
 		let held = self.release().await?;
 		let result = async {
-			let mut access = crate::database::native::Open::with(outside, async || {
-				required_access_for_run(store, &run.metadata(), true).await
-			})
-			.await?;
+			let mut access = required_access_for_run(outside, store, &run.metadata(), true).await?;
 			// A search leaves a Node that did not answer alone for a while, like the
 			// lists a person reads; the Run's other reads still ask it (#770, Q16).
 			access.lists = true;
@@ -1786,6 +1846,7 @@ impl WorkerAuthority {
 		let mut access = self.under_lease(outside).await?;
 		let revision = access.snapshot.revision;
 		let prepared = Self::prepare_core_tool(
+			outside,
 			&mut access,
 			store,
 			run,
@@ -1825,6 +1886,7 @@ impl WorkerAuthority {
 						Self::remember_file_catalog(call.access_mut()?, run, Some(name)).await?;
 						let mut access = Access::under_lease(call.access()?).await?;
 						let prepared = Self::prepare_core_tool(
+							outside,
 							&mut access,
 							store,
 							run,
@@ -3112,10 +3174,8 @@ impl WorkerAuthority {
 				let identity = call.identity().clone();
 				call.release().await?;
 				async {
-					let fresh = crate::database::native::Open::with(outside, async || {
-						required_access_for_run(store, &run.metadata(), false).await
-					})
-					.await?;
+					let fresh =
+						required_access_for_run(outside, store, &run.metadata(), false).await?;
 					if fresh.identity.subject != identity.subject
 						|| fresh.identity.tenant != identity.tenant
 					{
@@ -3186,6 +3246,7 @@ impl WorkerAuthority {
 	/// The part of a core tool's call that works in the transaction of `access`,
 	/// which the caller ends with the result.
 	async fn prepare_core_tool(
+		outside: &mut aidash_application::OutsideTx,
 		access: &mut Access,
 		store: &Store,
 		run: &Run,
@@ -3201,7 +3262,8 @@ impl WorkerAuthority {
 			run.thread_id,
 		)
 		.await?;
-		crate::capabilities::service::invoke(store, access, run, name, input, key, drawn).await
+		crate::capabilities::service::invoke(outside, store, access, run, name, input, key, drawn)
+			.await
 	}
 
 	/// A refreshed outer lease must remember the current Catalog entries before
@@ -3425,6 +3487,7 @@ impl WorkerAuthority {
 			let request = loop {
 				let mut access = Access::under_lease(call.access()?).await?;
 				let prepared = Self::prepare_core_tool(
+					outside,
 					&mut access,
 					store,
 					run,
@@ -3443,6 +3506,7 @@ impl WorkerAuthority {
 						drop(visibility);
 						let (done, epoch) = self
 							.without_pod_file_authority(
+								outside,
 								&mut call,
 								store,
 								run,
@@ -3461,6 +3525,7 @@ impl WorkerAuthority {
 			drop(visibility);
 			let (completed, _visibility) = self
 				.without_pod_file_authority(
+					outside,
 					&mut call,
 					store,
 					run,
@@ -4022,10 +4087,7 @@ impl WorkerAuthority {
 		run: &Run,
 		edit: &aidash_domain::memory::edit::Amend,
 	) -> Result<Value> {
-		let mut access = crate::database::native::Open::with(outside, async || {
-			required_access_for_run(store, &run.metadata(), true).await
-		})
-		.await?;
+		let mut access = required_access_for_run(outside, store, &run.metadata(), true).await?;
 		let result = async {
 			memory_run_check(&mut access, &run.metadata()).await?;
 			access
@@ -6087,8 +6149,14 @@ pub async fn discover(
 	super::peer::discovery::discover(outside, f, identity, node, search).await
 }
 
-pub(crate) async fn cancel_if_scoped(store: &Store, run: &Run, token: Uuid) -> Result<bool> {
+pub(crate) async fn cancel_if_scoped(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	run: &Run,
+	token: Uuid,
+) -> Result<bool> {
 	aidash_application::execution::cancellation::cancel_if_scoped(
+		outside,
 		&crate::bootstrap::scoped_cancellation(store),
 		run,
 		token,

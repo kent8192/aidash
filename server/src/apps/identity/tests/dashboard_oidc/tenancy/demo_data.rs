@@ -29,7 +29,11 @@ impl Deployment {
 		let authorization = aidash_server::authorization::Authorization {
 			pool: self.federation.store.pool.clone(),
 		};
-		let current = authorization.snapshot(&tenant).await.unwrap();
+		let current = aidash_server::database::test_root(async |outside| {
+			authorization.snapshot(outside, &tenant).await
+		})
+		.await
+		.unwrap();
 		let mut bundle = current.bundle.clone();
 		add_user_subject(
 			&mut bundle,
@@ -819,7 +823,11 @@ impl Deployment {
 		let authorization = aidash_server::authorization::Authorization {
 			pool: self.federation.store.pool.clone(),
 		};
-		let mut snapshot = authorization.snapshot(tenant).await.unwrap();
+		let mut snapshot = aidash_server::database::test_root(async |outside| {
+			authorization.snapshot(outside, tenant).await
+		})
+		.await
+		.unwrap();
 		change(&mut snapshot.bundle);
 		authorization
 			.replace(
@@ -1306,7 +1314,7 @@ async fn bootstrap_fallback_waits_for_a_concurrent_host_access_reservation_spend
 		.federation
 		.store
 		.pool
-		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.begin_elsewhere(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
 	let pid: i32 = aidash_server::database::native::query_scalar("SELECT pg_backend_pid()")

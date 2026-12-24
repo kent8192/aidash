@@ -293,15 +293,14 @@ impl Deferred {
 		)
 		.await;
 		assert_eq!(status, 200, "{result}");
-		self.c
-			.f
-			.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| run.task_id == task)
-			.unwrap()
+		aidash_server::database::test_root(async |outside| {
+			self.c.f.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.task_id == task)
+		.unwrap()
 	}
 	/// One durable step on a fresh Harness: nothing survives in memory between steps.
 	pub(super) async fn step(&self) {
@@ -313,7 +312,11 @@ impl Deferred {
 		.unwrap();
 	}
 	pub(super) async fn run(&self, id: Uuid) -> Run {
-		self.c.f.store.run(&TEST_FIXTURE, id).await.unwrap()
+		aidash_server::database::test_root(async |outside| {
+			self.c.f.store.run(outside, &TEST_FIXTURE, id).await
+		})
+		.await
+		.unwrap()
 	}
 	/// Step until the Run completes, fails, is cancelled or is paused.
 	pub(super) async fn drive(&self, id: Uuid) -> Run {
@@ -1170,13 +1173,12 @@ async fn deferred_run_message_catch_up_advertises_only_thread_read(
 	#[future] deferred_fixture: Deferred,
 ) {
 	let d = Box::pin(deferred_fixture).await;
-	let current_thread =
-		d.c.f
-			.store
-			.task(&TEST_FIXTURE, d.c.task)
-			.await
-			.unwrap()
-			.thread_id;
+	let current_thread = aidash_server::database::test_root(async |outside| {
+		d.c.f.store.task(outside, &TEST_FIXTURE, d.c.task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	// Exercise an explicit current Thread on the first chunk and the
 	// provider's blank optional selector on every continuation (#1539).
 	d.script(move |_, context| {
@@ -1641,7 +1643,11 @@ async fn goal_feedback_precedes_the_single_judged_completion(
 	#[future] scripted_core: Deferred,
 ) {
 	let d = Box::pin(scripted_core).await;
-	let task = d.c.f.store.task(&TEST_FIXTURE, d.c.task).await.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		d.c.f.store.task(outside, &TEST_FIXTURE, d.c.task).await
+	})
+	.await
+	.unwrap();
 	let path = format!("/api/tasks/{}/goal", task.id);
 	let goal = "Explain whether the chart is ready.";
 	let (status, body) = request(
@@ -1688,12 +1694,14 @@ async fn goal_feedback_precedes_the_single_judged_completion(
 	assert_eq!(judgments.len(), 2, "{detail}");
 	assert_eq!(judgments[0]["judgment"]["verdict"], "not_yet");
 	assert_eq!(judgments[1]["judgment"]["verdict"], verdict);
-	let snapshot =
+	let snapshot = aidash_server::database::test_root(async |outside| {
 		d.c.f
 			.store
-			.snapshot(&TEST_FIXTURE, run.thread_id)
+			.snapshot(outside, &TEST_FIXTURE, run.thread_id)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	let messages: Vec<_> = snapshot
 		.messages
 		.iter()
@@ -1855,7 +1863,17 @@ async fn repeated_skill_identity_across_sources_is_refused_at_registration(
 	)
 	.await;
 	assert_ne!(status, 200, "{response}");
-	assert!(d.c.f.store.runs(&TEST_FIXTURE).await.unwrap().is_empty());
+	assert!(
+		aidash_server::database::test_root(async |outside| d
+			.c
+			.f
+			.store
+			.runs(outside, &TEST_FIXTURE)
+			.await)
+		.await
+		.unwrap()
+		.is_empty()
+	);
 	assert!(d.requests().is_empty());
 	d.close().await;
 }

@@ -132,7 +132,12 @@ async fn sweep_release_passes_a_busy_layer_and_returns_after_unlock(
 	rig.end_task(b).await;
 	let before = rig.rows(first).await;
 	assert_eq!(before.checkpoints.len(), 2);
-	let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let mut holder = rig
+		.store
+		.control_pool
+		.begin_elsewhere(&rig.scope)
+		.await
+		.unwrap();
 	match required {
 		Required::Task => {
 			inspection::task_info(&mut *holder, a, true)
@@ -249,7 +254,12 @@ async fn sweep_stint_feed_passes_a_full_page_but_never_overtakes_its_locked_head
 			.unwrap();
 	}
 	tx.commit().await.unwrap();
-	let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let mut holder = rig
+		.store
+		.control_pool
+		.begin_elsewhere(&rig.scope)
+		.await
+		.unwrap();
 	assert_eq!(
 		crate::database::lock_order::queries::query_all_models::<LayerStintEnd>(
 			&mut *holder,
@@ -544,7 +554,12 @@ async fn sweep_retake_keeps_a_locked_newest_checkpoint_and_visits_the_next_layer
 		}
 	}
 	let before = rig.rows(first).await.checkpoints;
-	let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let mut holder = rig
+		.store
+		.control_pool
+		.begin_elsewhere(&rig.scope)
+		.await
+		.unwrap();
 	assert_eq!(
 		crate::database::lock_order::queries::query_all_models::<LayerCheckpoint>(
 			&mut *holder,

@@ -1761,9 +1761,10 @@ async fn brokered_outage_keeps_the_pin_and_terminal_refresh_closes_the_connectio
 	let calls = Arc::new(Calls::default());
 	f.service.reader = None;
 	f.service.calls = Some(calls.clone());
+	let before = f.begin().await.pending;
 	crate::OutsideTx::test_root(async |outside| {
 		f.service
-			.complete(outside, f.begin().await.pending, Some("code"), None)
+			.complete(outside, before, Some("code"), None)
 			.await
 	})
 	.await
@@ -1804,9 +1805,10 @@ async fn brokered_lost_database_pin_retries_the_old_pin_and_cached_sessions_cann
 	let calls = Arc::new(Calls::default());
 	f.service.reader = None;
 	f.service.calls = Some(calls.clone());
+	let before = f.begin().await.pending;
 	crate::OutsideTx::test_root(async |outside| {
 		f.service
-			.complete(outside, f.begin().await.pending, Some("code"), None)
+			.complete(outside, before, Some("code"), None)
 			.await
 	})
 	.await
@@ -1861,9 +1863,10 @@ async fn delayed_broker_cleanup_keeps_newer_rotation_receipts_until_a_pin_commit
 	let calls = Arc::new(Calls::default());
 	f.service.reader = None;
 	f.service.calls = Some(calls.clone());
+	let before = f.begin().await.pending;
 	crate::OutsideTx::test_root(async |outside| {
 		f.service
-			.complete(outside, f.begin().await.pending, Some("code"), None)
+			.complete(outside, before, Some("code"), None)
 			.await
 	})
 	.await

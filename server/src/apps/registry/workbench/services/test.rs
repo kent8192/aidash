@@ -184,6 +184,7 @@ impl BehavioralTests {
 			// No job was launched, so persist a known failure and release the admitted active slot.
 			aidash_application::registry::workbench::sandbox::execution::settle(
 				outside,
+				outside,
 				repository.as_ref(),
 				session_id,
 				&message,

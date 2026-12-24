@@ -26,10 +26,13 @@ impl Home {
 		purpose: &Purpose,
 		files: &aidash_application::capabilities::files::MessageFiles,
 	) -> Result<Value> {
-		let grant =
-			crate::authorization::peer::admission::run_grant(&self.federation.store, &self.run)
-				.await?
-				.ok_or(Error::Forbidden)?;
+		let grant = crate::authorization::peer::admission::run_grant(
+			outside,
+			&self.federation.store,
+			&self.run,
+		)
+		.await?
+		.ok_or(Error::Forbidden)?;
 		let sender = self
 			.admitted_sender(outside, "home_delivery", &json!({"key":key}))
 			.await?;
@@ -154,10 +157,13 @@ impl Home {
 	) -> Result<Vec<Uuid>> {
 		use tokio::io::AsyncReadExt as _;
 		let key = format!("completion:{message}");
-		let grant =
-			crate::authorization::peer::admission::run_grant(&self.federation.store, &self.run)
-				.await?
-				.ok_or(Error::Forbidden)?;
+		let grant = crate::authorization::peer::admission::run_grant(
+			outside,
+			&self.federation.store,
+			&self.run,
+		)
+		.await?
+		.ok_or(Error::Forbidden)?;
 		let sender = self
 			.admitted_sender(outside, "home_delivery", &json!({"key":key}))
 			.await?;

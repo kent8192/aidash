@@ -216,7 +216,7 @@ impl DashboardAuthority {
 	}
 	pub async fn active(&self, outside: &mut crate::OutsideTx) -> Result<Vec<Account>> {
 		self.reconcile_policy(outside).await?;
-		self.accounts.active().await
+		self.accounts.active(outside).await
 	}
 	pub async fn restore(&self, outside: &mut crate::OutsideTx, identity: Uuid) -> Result<()> {
 		let policy = self

@@ -342,7 +342,11 @@ impl Queue {
 		use aidash_application::ports::capabilities::files::FileScopePort as _;
 
 		let store = &self.rig.store;
-		let run = store.run(&self.rig.scope, self.reader.id).await.unwrap();
+		let run = crate::database::test_root(async |outside| {
+			store.run(outside, &self.rig.scope, self.reader.id).await
+		})
+		.await
+		.unwrap();
 		let mut placed = None;
 		loop {
 			let mut owner = self.caller().await;

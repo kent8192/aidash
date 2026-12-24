@@ -286,7 +286,12 @@ impl CoordinatorRepository for Adapter {
 			ids: vec![Uuid::from_u128(99), self.state.lock().unwrap().status.id],
 		}))
 	}
-	async fn issue_authority(&self, _state: &Status, _node: &str) -> Result<()> {
+	async fn issue_authority(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_state: &Status,
+		_node: &str,
+	) -> Result<()> {
 		self.event("issue")?;
 		if self.state.lock().unwrap().issue_failure {
 			return Err(Error::Forbidden);

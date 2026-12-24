@@ -302,7 +302,11 @@ impl WorkerStep for Scope {
 		assert!(matches!(error, Error::Forbidden));
 		ExecutionFailure::Authority(AuthorityFailure::Denied(None))
 	}
-	async fn cancel_scoped(&mut self, _: Uuid) -> Result<bool> {
+	async fn cancel_scoped(
+		&mut self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<bool> {
 		self.trace.lock().unwrap().push("cancel");
 		Ok(false)
 	}
@@ -1519,7 +1523,7 @@ impl aidash_application::ports::execution::terminal::FailureScope for Failure {
 	fn target(&self) -> aidash_domain::TaskStatus {
 		aidash_domain::TaskStatus::Failed
 	}
-	async fn remote_grant(&mut self) -> Result<bool> {
+	async fn remote_grant(&mut self, _outside: &mut aidash_application::OutsideTx) -> Result<bool> {
 		panic!("an active Run is not a revoked cancellation")
 	}
 	async fn admit(&mut self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {

@@ -856,19 +856,25 @@ impl ConsumerReader for Scripted<'_> {
 }
 
 async fn waive(card: &PilotCard, epoch: u64) -> Result<WorkQueueSummary> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		decide_as_person(
-			outside,
-			&card.federation,
-			Actor::Subject(card.env.alice.clone()),
-			card.thread,
-			QUEUE,
-			epoch,
-			&Decision::parse("waive", "The person read the page").unwrap(),
-		)
-		.await
-	}))
+	let (federation, person) = (card.federation.clone(), card.env.alice.clone());
+	let thread = card.thread;
+	// Two persons decide in requests of their own.
+	crate::database::provider_io::try_isolated_root(move |outside| {
+		Box::pin(async move {
+			decide_as_person(
+				outside,
+				&federation,
+				Actor::Subject(person),
+				thread,
+				QUEUE,
+				epoch,
+				&Decision::parse("waive", "The person read the page").unwrap(),
+			)
+			.await
+		})
+	})
 	.await
+	.unwrap()
 }
 
 fn granted(events: &[PilotGateEvent]) -> usize {

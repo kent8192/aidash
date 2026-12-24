@@ -384,7 +384,11 @@ where
 }
 
 async fn conductor(s: &Scenario) -> Run {
-	s.runtime.store.run(&TEST_FIXTURE, s.run).await.unwrap()
+	aidash_server::database::test_root(async |outside| {
+		s.runtime.store.run(outside, &TEST_FIXTURE, s.run).await
+	})
+	.await
+	.unwrap()
 }
 
 /// The Card's ledger row as PostgreSQL holds it. Every read checks that the
@@ -471,11 +475,19 @@ async fn member_runs(s: &Scenario, id: &str) -> Vec<Run> {
 	let store = &s.runtime.store;
 	let marker = format!("Your Participant id is {id}.");
 	let mut runs = Vec::new();
-	for run in store.runs(&TEST_FIXTURE).await.unwrap() {
+	for run in
+		aidash_server::database::test_root(async |outside| store.runs(outside, &TEST_FIXTURE).await)
+			.await
+			.unwrap()
+	{
 		if run.id == s.run {
 			continue;
 		}
-		let task = store.task(&TEST_FIXTURE, run.task_id).await.unwrap();
+		let task = aidash_server::database::test_root(async |outside| {
+			store.task(outside, &TEST_FIXTURE, run.task_id).await
+		})
+		.await
+		.unwrap();
 		if task.title == id || task.description.contains(&marker) {
 			runs.push(run);
 		}
@@ -484,7 +496,11 @@ async fn member_runs(s: &Scenario, id: &str) -> Vec<Run> {
 }
 
 async fn run(s: &Scenario, id: Uuid) -> Run {
-	s.runtime.store.run(&TEST_FIXTURE, id).await.unwrap()
+	aidash_server::database::test_root(async |outside| {
+		s.runtime.store.run(outside, &TEST_FIXTURE, id).await
+	})
+	.await
+	.unwrap()
 }
 
 async fn inputs(s: &Scenario, run: Uuid) -> Vec<aidash_domain::run_input::RunInput> {
@@ -2765,7 +2781,11 @@ async fn a_wait_needs_a_live_proof_even_with_nothing_runnable(
 			.control(&TEST_FIXTURE, asker.id, action)
 			.await
 			.unwrap();
-		let stopped = s.runtime.store.run(&TEST_FIXTURE, asker.id).await.unwrap();
+		let stopped = aidash_server::database::test_root(async |outside| {
+			s.runtime.store.run(outside, &TEST_FIXTURE, asker.id).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(stopped.control, control);
 		assert_eq!(
 			testing::conductor_wait(&s.runtime, s.run, Some(AbandoningWait::TeamWait), &tasks)
@@ -3007,8 +3027,16 @@ async fn a_legacy_item_request_reaches_the_conductor_from_its_own_run(
 	assert!(stored(&s).await.is_none(), "no ledger for a legacy Card");
 	let store = &s.runtime.store;
 	let mut seat = None;
-	for run in store.runs(&TEST_FIXTURE).await.unwrap() {
-		let task = store.task(&TEST_FIXTURE, run.task_id).await.unwrap();
+	for run in
+		aidash_server::database::test_root(async |outside| store.runs(outside, &TEST_FIXTURE).await)
+			.await
+			.unwrap()
+	{
+		let task = aidash_server::database::test_root(async |outside| {
+			store.task(outside, &TEST_FIXTURE, run.task_id).await
+		})
+		.await
+		.unwrap();
 		if task.title == format!("{PAGES_QUEUE}/page-1/reader") {
 			seat = Some(run.id);
 		}
@@ -3093,13 +3121,17 @@ async fn legacy_bindings_coexist_and_never_inherit_an_open_request(
 	let legacy: aidash_domain::registry::EntityRef =
 		serde_json::from_value(json!({"id":ID,"version":DECISIONS_VERSION})).unwrap();
 	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
-	let refused = aidash_server::authorization::execution::delegate(
-		&s.runtime,
-		&identity,
-		root.task_id,
-		&node,
-		&legacy,
-	)
+	let refused = aidash_server::database::test_root(async |outside| {
+		aidash_server::authorization::execution::delegate(
+			outside,
+			&s.runtime,
+			&identity,
+			root.task_id,
+			&node,
+			&legacy,
+		)
+		.await
+	})
 	.await
 	.expect_err("an open request never moves to a legacy Conductor");
 	let text = refused.to_string();
@@ -3316,7 +3348,11 @@ async fn an_unfinished_reading_goes_on_at_once(
 	}
 	let (s, _shared) = open(&fixture, script).await;
 	let readers = || async {
-		let mut runs = s.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
+		let mut runs = aidash_server::database::test_root(async |outside| {
+			s.runtime.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap();
 		runs.retain(|run| run.context.is_independent_reading());
 		runs
 	};
@@ -3426,7 +3462,11 @@ async fn a_reply_waits_until_the_successors_own_reading_is_committed(
 	);
 	let (s, shared) = open(&fixture, script).await;
 	let readers = || async {
-		let mut runs = s.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
+		let mut runs = aidash_server::database::test_root(async |outside| {
+			s.runtime.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap();
 		runs.retain(|run| run.context.is_independent_reading());
 		runs
 	};

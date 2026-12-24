@@ -504,7 +504,7 @@ pub(in crate::apps::execution::repositories) async fn place(
 			Err(pending)
 		}
 		.await;
-		if let ControlFlow::Break(outcome) = attempts.settle(store, attempt).await {
+		if let ControlFlow::Break(outcome) = attempts.settle(outside, store, attempt).await {
 			return outcome;
 		}
 	}

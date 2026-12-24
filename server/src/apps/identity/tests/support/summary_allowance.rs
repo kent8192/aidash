@@ -14,7 +14,11 @@ pub(super) async fn pause_for_summary_exhaustion(
 	scope: &str,
 	control_source: &str,
 ) {
-	let mut paused = f.store.run(&TEST_FIXTURE, run).await.unwrap();
+	let mut paused = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run).await
+	})
+	.await
+	.unwrap();
 	paused.recovery.context_reason =
 		Some(aidash_domain::context::recovery::Failure::SummaryAllowanceExhausted);
 	paused.recovery.summary_exhaustion = Some(

@@ -80,7 +80,13 @@ async fn terminal_transition_yields_before_trigger_or_layer_contention(
 		assert!(error.has_database_code("55P03"), "{table}: {error:?}");
 		other.rollback().await.unwrap();
 		assert_eq!(
-			rig.store.task(&rig.scope, task.id).await.unwrap().status,
+			crate::database::test_root(async |outside| rig
+				.store
+				.task(outside, &rig.scope, task.id)
+				.await)
+			.await
+			.unwrap()
+			.status,
 			TaskStatus::Running
 		);
 		assert_eq!(rig.place_task(task.id).await.unwrap().fence, binding.fence);
@@ -143,7 +149,10 @@ async fn worker_cancellation_retires_provisioning_and_keeps_the_layer(
 	let id = rig
 		.insert_run(task.id, "reader", "THINKING", Some(worker))
 		.await;
-	let run = rig.store.run(&rig.scope, id).await.unwrap();
+	let run =
+		crate::database::test_root(async |outside| rig.store.run(outside, &rig.scope, id).await)
+			.await
+			.unwrap();
 	let binding = rig.place_task(task.id).await.unwrap();
 	rig.store
 		.control(&rig.scope, id, RunControlAction::Cancel)
@@ -168,7 +177,13 @@ async fn worker_cancellation_retires_provisioning_and_keeps_the_layer(
 	other.rollback().await.unwrap();
 	cancel().await.unwrap();
 	assert_eq!(
-		rig.store.task(&rig.scope, task.id).await.unwrap().status,
+		crate::database::test_root(async |outside| rig
+			.store
+			.task(outside, &rig.scope, task.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		TaskStatus::Cancelled
 	);
 	assert_retired(&rig, &binding).await;
@@ -412,7 +427,15 @@ async fn delegated_task_yields_to_the_activation_trigger_and_wakes_once(
 		Err(Error::TransactionPending)
 	));
 	other.rollback().await.unwrap();
-	assert_eq!(rig.store.task(&rig.scope, task.id).await.unwrap(), task);
+	assert_eq!(
+		crate::database::test_root(async |outside| rig
+			.store
+			.task(outside, &rig.scope, task.id)
+			.await)
+		.await
+		.unwrap(),
+		task
+	);
 	let ended = cancel().await.unwrap();
 	assert_eq!(ended.status, TaskStatus::Cancelled);
 	assert_eq!(cancel().await.unwrap(), ended);
@@ -471,23 +494,44 @@ async fn thread_deletion_cannot_partially_cancel_a_busy_task_set(
 		);
 		other.rollback().await.unwrap();
 		assert_eq!(
-			rig.store.task(&rig.scope, task.id).await.unwrap().status,
+			crate::database::test_root(async |outside| rig
+				.store
+				.task(outside, &rig.scope, task.id)
+				.await)
+			.await
+			.unwrap()
+			.status,
 			TaskStatus::Running
 		);
 		assert_eq!(
-			rig.store.run(&rig.scope, run).await.unwrap().control,
+			crate::database::test_root(async |outside| rig
+				.store
+				.run(outside, &rig.scope, run)
+				.await)
+			.await
+			.unwrap()
+			.control,
 			aidash_domain::RunControl::Active
 		);
 	}
 	erase().await.unwrap();
 	for id in [task.id, sibling.id] {
 		assert_eq!(
-			rig.store.task(&rig.scope, id).await.unwrap().status,
+			crate::database::test_root(async |outside| rig
+				.store
+				.task(outside, &rig.scope, id)
+				.await)
+			.await
+			.unwrap()
+			.status,
 			TaskStatus::Cancelled
 		);
 	}
 	assert_eq!(
-		rig.store.run(&rig.scope, run).await.unwrap().control,
+		crate::database::test_root(async |outside| rig.store.run(outside, &rig.scope, run).await)
+			.await
+			.unwrap()
+			.control,
 		aidash_domain::RunControl::Cancelled
 	);
 }
@@ -551,7 +595,10 @@ async fn cancellation_cleanup_reconciles_an_already_terminal_task(
 	let id = rig
 		.insert_run(task.id, "reader", "THINKING", Some(worker))
 		.await;
-	let run = rig.store.run(&rig.scope, id).await.unwrap();
+	let run =
+		crate::database::test_root(async |outside| rig.store.run(outside, &rig.scope, id).await)
+			.await
+			.unwrap();
 	rig.store
 		.control(&rig.scope, id, RunControlAction::Cancel)
 		.await
@@ -579,7 +626,10 @@ async fn cancellation_cleanup_reconciles_an_already_terminal_task(
 		.cancel_execution(&rig.scope, &run, worker)
 		.await
 		.unwrap();
-	let saved = rig.store.run(&rig.scope, id).await.unwrap();
+	let saved =
+		crate::database::test_root(async |outside| rig.store.run(outside, &rig.scope, id).await)
+			.await
+			.unwrap();
 	assert_eq!(saved.phase().as_str(), status);
 	assert!(saved.causes.current_wait.is_none());
 	assert_eq!(saved.causes.terminal_cause.map(|c| c.kind), cause);

@@ -1066,7 +1066,10 @@ async fn personal_agent_roundtrip(mut execution: ExecutionFixture, large_documen
 		.unwrap_or_else(|error| panic!("no inference ({error}): {}", diagnostic_state["runs"]));
 	let run: Uuid = serde_json::from_value(diagnostic_state["runs"][0]["id"].clone()).unwrap();
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
-	let run = f.store.run(&scope, run).await.unwrap();
+	let run =
+		aidash_server::database::test_root(async |outside| f.store.run(outside, &scope, run).await)
+			.await
+			.unwrap();
 	let borrowed =
 		aidash_server::authorization::services::execution::testing::message_limit_in_transaction(
 			f, &run,

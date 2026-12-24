@@ -254,12 +254,20 @@ async fn dispatch(
 		("POST", ["scoped", "execution", "admissions"]) => {
 			let input = checked!(body, peer_admission::Input);
 			let service = crate::apps::identity::peer::admission::PeerAdmissions { runtime: f };
-			respond(boxed(|| service.admit(admitted, input)).await)
+			respond(
+				boxed(|| {
+					rooted(async move |outside| service.admit(outside, admitted, input).await)
+				})
+				.await,
+			)
 		}
 		("POST", ["scoped", "execution", "admissions", id, "verify"]) => {
 			let id = id!(id);
 			let service = crate::apps::identity::peer::admission::PeerAdmissions { runtime: f };
-			respond(boxed(|| service.verify(admitted, id)).await)
+			respond(
+				boxed(|| rooted(async move |outside| service.verify(outside, admitted, id).await))
+					.await,
+			)
 		}
 		("POST", ["scoped", "execution", "admissions", id, "activate"]) => {
 			let id = id!(id);
@@ -289,11 +297,25 @@ async fn dispatch(
 		("POST", ["scoped", "execution", "admissions", id, "messages"]) => {
 			let id = id!(id);
 			let input = checked!(body, peer_admission::MessageInput);
-			respond(boxed(|| identity_peer::admission::message(f, admitted, id, input)).await)
+			respond(
+				boxed(|| {
+					rooted(async move |outside| {
+						identity_peer::admission::message(outside, f, admitted, id, input).await
+					})
+				})
+				.await,
+			)
 		}
 		("POST", ["scoped", "execution", "status"]) => {
 			let input = checked!(body, peer_admission::Input);
-			respond(boxed(|| identity_peer::admission::status(f, admitted, input)).await)
+			respond(
+				boxed(|| {
+					rooted(async move |outside| {
+						identity_peer::admission::status(outside, f, admitted, input).await
+					})
+				})
+				.await,
+			)
 		}
 		("POST", ["scoped", "execution", "inspect"]) => {
 			let input = input!(body, InspectInput);
@@ -402,7 +424,14 @@ async fn dispatch(
 		}
 		("POST", ["scoped", "execution", "grants", "activation"]) => {
 			let input = input!(body, VerifyInput);
-			respond(boxed(|| remote_execution::activation_binding(f, admitted, input)).await)
+			respond(
+				boxed(|| {
+					rooted(async move |outside| {
+						remote_execution::activation_binding(outside, f, admitted, input).await
+					})
+				})
+				.await,
+			)
 		}
 		(
 			"POST",
@@ -545,7 +574,9 @@ async fn dispatch(
 			use crate::generation::remote::{dispatch, protocol};
 			let input = input!(body, dispatch::Input);
 			match *operation {
-				"reserve" => respond(boxed(|| protocol::reserve(f, admitted, input)).await),
+				"reserve" => {
+					respond(boxed(|| protocol::reserve(outside, f, admitted, input)).await)
+				}
 				_ => respond(
 					boxed(|| {
 						rooted(async move |outside| {
@@ -566,8 +597,22 @@ async fn dispatch(
 			let manifest = input!(body, Share);
 			let service = Transactions::for_peers(f);
 			match *operation {
-				"reserve" => respond(boxed(|| service.reserve(admitted, manifest)).await),
-				"prepare" => respond(boxed(|| service.prepare(admitted, manifest)).await),
+				"reserve" => respond(
+					boxed(|| {
+						rooted(async move |outside| {
+							service.reserve(outside, admitted, manifest).await
+						})
+					})
+					.await,
+				),
+				"prepare" => respond(
+					boxed(|| {
+						rooted(async move |outside| {
+							service.prepare(outside, admitted, manifest).await
+						})
+					})
+					.await,
+				),
 				_ => respond(boxed(|| service.finish(admitted, manifest)).await),
 			}
 		}
@@ -576,7 +621,14 @@ async fn dispatch(
 			let service = Transactions::for_peers(f);
 			match *operation {
 				"preflight" => respond(boxed(|| service.preflight(admitted, input)).await),
-				_ => respond(boxed(|| service.read_access(admitted, input)).await),
+				_ => respond(
+					boxed(|| {
+						rooted(async move |outside| {
+							service.read_access(outside, admitted, input).await
+						})
+					})
+					.await,
+				),
 			}
 		}
 		("GET", ["transactions", id, "decision"]) => {
@@ -587,7 +639,14 @@ async fn dispatch(
 		("GET", ["transactions", id, "authority"]) => {
 			let id = id!(id);
 			let service = Transactions::for_peers(f);
-			respond(boxed(|| service.authority_ticket(admitted, id)).await)
+			respond(
+				boxed(|| {
+					rooted(async move |outside| {
+						service.authority_ticket(outside, admitted, id).await
+					})
+				})
+				.await,
+			)
 		}
 		_ => Error::NotFound("not found".into()).into(),
 	}

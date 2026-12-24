@@ -410,7 +410,12 @@ async fn member_context(fixture: &Fixture) -> String {
 	let service = Authorization {
 		pool: fixture.f.store.pool.clone(),
 	};
-	let revision = service.snapshot("alpha").await.unwrap().revision;
+	let revision = aidash_server::database::test_root(async |outside| {
+		service.snapshot(outside, "alpha").await
+	})
+	.await
+	.unwrap()
+	.revision;
 	let policy: PolicyBundle = serde_json::from_value(json!({
 		"tenant":"alpha","subjects":{"alice":{"kind":"user"}},
 		"policies":[{"id":"provider-management","effect":"allow","subjects":{"ids":["alice"]},
@@ -1059,7 +1064,12 @@ async fn mapped_subjects_need_the_provider_credential_management_permission(
 	let service = Authorization {
 		pool: fixture.f.store.pool.clone(),
 	};
-	let revision = service.snapshot("alpha").await.unwrap().revision;
+	let revision = aidash_server::database::test_root(async |outside| {
+		service.snapshot(outside, "alpha").await
+	})
+	.await
+	.unwrap()
+	.revision;
 	service
 		.replace("alpha", revision, policy, "deployment_administrator")
 		.await

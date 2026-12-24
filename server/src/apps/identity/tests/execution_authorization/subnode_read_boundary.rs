@@ -84,7 +84,11 @@ impl SubnodeRig {
 			federation: self.f.clone(),
 		};
 		for _ in 0..4 {
-			let current = self.f.store.run(&TEST_FIXTURE, run).await.unwrap();
+			let current = aidash_server::database::test_root(async |outside| {
+				self.f.store.run(outside, &TEST_FIXTURE, run).await
+			})
+			.await
+			.unwrap();
 			if current.control == aidash_domain::RunControl::Paused
 				|| self.result_of(run, call_id).await.is_some()
 			{
@@ -95,7 +99,11 @@ impl SubnodeRig {
 		match self.result_of(run, call_id).await {
 			Some(result) => result,
 			None => {
-				let stopped = self.f.store.run(&TEST_FIXTURE, run).await.unwrap();
+				let stopped = aidash_server::database::test_root(async |outside| {
+					self.f.store.run(outside, &TEST_FIXTURE, run).await
+				})
+				.await
+				.unwrap();
 				panic!(
 					"{call_id} has no result: control {:?}, error {:?}",
 					stopped.control, stopped.causes
@@ -107,7 +115,12 @@ impl SubnodeRig {
 	/// Read the Run's own Task, as a Run started from a conversation does before
 	/// it does anything else. This records a read in its own Thread.
 	async fn read_own_task(&self, run: Uuid) {
-		let task = self.f.store.run(&TEST_FIXTURE, run).await.unwrap().task_id;
+		let task = aidash_server::database::test_root(async |outside| {
+			self.f.store.run(outside, &TEST_FIXTURE, run).await
+		})
+		.await
+		.unwrap()
+		.task_id;
 		self.call(
 			run,
 			"thread_read",
@@ -156,15 +169,15 @@ impl SubnodeRig {
 	}
 
 	async fn run_of_task(&self, task: Uuid) -> Uuid {
-		self.f
-			.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| run.task_id == task)
-			.expect("the Task's Run was admitted")
-			.id
+		aidash_server::database::test_root(async |outside| {
+			self.f.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.task_id == task)
+		.expect("the Task's Run was admitted")
+		.id
 	}
 
 	pub(super) async fn create_task(&self, run: Uuid, title: &str, dependencies: &[Uuid]) -> Uuid {
@@ -440,6 +453,7 @@ async fn subnode_member_can_export_only_the_handed_creator_range(
 	assert!(
 		JournalSource::snapshot(
 			&f.store,
+			outside,
 			&TEST_FIXTURE,
 			member,
 			rig.creator_run,
@@ -552,7 +566,12 @@ async fn subnode_member_can_export_only_the_handed_creator_range(
 		.await
 	);
 	let result = rig.result_of(member, "outside-query").await;
-	let paused = f.store.run(&TEST_FIXTURE, member).await.unwrap().control
+	let paused = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, member).await
+	})
+	.await
+	.unwrap()
+	.control
 		== aidash_domain::RunControl::Paused;
 	assert!(
 		paused
@@ -693,7 +712,11 @@ async fn creator_delegates_in_the_same_step_as_giving_its_subnode_a_task(
 			break;
 		}
 	}
-	let stopped = f.store.run(&TEST_FIXTURE, rig.creator_run).await.unwrap();
+	let stopped = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, rig.creator_run).await
+	})
+	.await
+	.unwrap();
 	for call in ["give", "hand"] {
 		let result = rig
 			.result_of(rig.creator_run, call)
@@ -778,7 +801,11 @@ async fn run_the_creator_delegated_to_passes_the_check_but_cannot_read_the_subno
 		)})
 	);
 
-	let run = f.store.run(&TEST_FIXTURE, helper).await.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, helper).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(run.control, aidash_domain::RunControl::Active);
 	assert!(run.recovery.paused_call.is_none());
 	cleanup(f, &url, &schema).await;
@@ -847,7 +874,11 @@ async fn subnode_runs_cannot_delegate_to_a_federation_peer(
 				"delegate-to-peer",
 			)
 			.await;
-		let saved = f.store.run(&TEST_FIXTURE, run).await.unwrap();
+		let saved = aidash_server::database::test_root(async |outside| {
+			f.store.run(outside, &TEST_FIXTURE, run).await
+		})
+		.await
+		.unwrap();
 		let reasons: Vec<String> = sqlx::query_scalar(
 			"SELECT decision->>'reason' FROM authorization_decisions
 			 WHERE run_id = $1 AND action = 'federation.execute' AND resource_id = $2
@@ -895,12 +926,12 @@ async fn person_who_cannot_read_the_creators_records_stays_refused_on_the_subnod
 	let rig = SubnodeRig::from_conversation(&f, &fixture.application).await;
 	rig.read_own_task(rig.creator_run).await;
 	let (_, _, root, _) = rig.subnode_with_task().await;
-	let creator_task = f
-		.store
-		.run(&TEST_FIXTURE, rig.creator_run)
-		.await
-		.unwrap()
-		.task_id;
+	let creator_task = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, rig.creator_run).await
+	})
+	.await
+	.unwrap()
+	.task_id;
 	let mut policy = rig.policy.clone();
 	policy["subjects"]["bob"] = json!({"kind":"user"});
 	policy["policies"].as_array_mut().unwrap().push(json!({
@@ -1002,7 +1033,11 @@ async fn dissolving_the_subnode_stops_members_that_outlived_the_creators_read(
 	)
 	.await;
 	assert_eq!(status, 200, "dissolve: {body}");
-	let stopped = f.store.run(&TEST_FIXTURE, member).await.unwrap();
+	let stopped = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, member).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(stopped.control, aidash_domain::RunControl::Cancelled);
 	cleanup(f, &url, &schema).await;
 }
@@ -1028,7 +1063,11 @@ async fn cancelling_the_creator_stops_members_that_outlived_its_read(
 	)
 	.await;
 	assert_eq!(status, 200, "cancel: {body}");
-	let stopped = f.store.run(&TEST_FIXTURE, member).await.unwrap();
+	let stopped = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, member).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(stopped.control, aidash_domain::RunControl::Cancelled);
 	cleanup(f, &url, &schema).await;
 }
@@ -1159,13 +1198,12 @@ async fn member_message_after(rig: &SubnodeRig, withdraw: bool) -> (bool, bool, 
 		"member-messages-creator",
 	)
 	.await;
-	let home = rig
-		.f
-		.store
-		.run(&TEST_FIXTURE, creator)
-		.await
-		.unwrap()
-		.thread_id;
+	let home = aidash_server::database::test_root(async |outside| {
+		rig.f.store.run(outside, &TEST_FIXTURE, creator).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let mut policy = rig.policy.clone();
 	policy["subjects"]["carol"] = json!({"kind":"user"});
 	set_policy(&rig.f, &rig.app, &policy).await;
@@ -1200,13 +1238,12 @@ async fn member_message_after(rig: &SubnodeRig, withdraw: bool) -> (bool, bool, 
 	// The creating Run received the message, so it is bound to what the member read.
 	rig.set_run_control(leader, "PAUSED").await;
 	rig.set_run_control(creator, "ACTIVE").await;
-	let task = rig
-		.f
-		.store
-		.run(&TEST_FIXTURE, creator)
-		.await
-		.unwrap()
-		.task_id;
+	let task = aidash_server::database::test_root(async |outside| {
+		rig.f.store.run(outside, &TEST_FIXTURE, creator).await
+	})
+	.await
+	.unwrap()
+	.task_id;
 	rig.script(
 		creator,
 		"thread_read",

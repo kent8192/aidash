@@ -58,7 +58,12 @@ pub trait CoordinatorRepository: Send + Sync {
 		outside: &mut crate::OutsideTx,
 		aborted: bool,
 	) -> Result<Box<dyn RecoveryBatch>>;
-	async fn issue_authority(&self, state: &Status, node: &str) -> Result<()>;
+	async fn issue_authority(
+		&self,
+		outside: &mut crate::OutsideTx,
+		state: &Status,
+		node: &str,
+	) -> Result<()>;
 	async fn settle_authority(&self, id: Uuid, node: &str, phase: &str) -> Result<()>;
 	async fn scoped(&self, id: Uuid) -> Result<bool>;
 	async fn fault(&self, id: Uuid, point: &str) -> Result<()>;

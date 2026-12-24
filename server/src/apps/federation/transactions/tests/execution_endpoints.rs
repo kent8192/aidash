@@ -47,13 +47,15 @@ async fn prepared_completion_rolls_back_outputs_and_commit_retains_source_revoca
 			.unwrap(),
 		200,
 	);
-	let thread = app
-		.runtime
-		.store
-		.task(&TEST_FIXTURE, execution.task)
-		.await
-		.unwrap()
-		.thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		app.runtime
+			.store
+			.task(outside, &TEST_FIXTURE, execution.task)
+			.await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let sent = assert_json(
 		execution
 			.subject
@@ -82,13 +84,12 @@ async fn prepared_completion_rolls_back_outputs_and_commit_retains_source_revoca
 	};
 	assert!(harness.worker_once().await.unwrap());
 	assert!(harness.worker_once().await.unwrap());
-	let run = app
-		.runtime
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		app.runtime.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	assert_eq!(run.phase().as_str(), "TOOL_CALL", "{:?}", run.causes);
 	let task = Task::objects()
 		.filter(Task::field_id().eq(execution.task))
@@ -156,22 +157,26 @@ async fn prepared_completion_rolls_back_outputs_and_commit_retains_source_revoca
 			.is_empty()
 	);
 	assert_eq!(
-		app.runtime
+		aidash_server::database::test_root(async |outside| app
+			.runtime
 			.store
-			.task(&TEST_FIXTURE, task.id)
-			.await
-			.unwrap()
-			.status,
+			.task(outside, &TEST_FIXTURE, task.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		aidash_server::domain::TaskStatus::Running
 	);
 	assert_eq!(
-		app.runtime
+		aidash_server::database::test_root(async |outside| app
+			.runtime
 			.store
-			.run(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.phase()
-			.as_str(),
+			.run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.phase()
+		.as_str(),
 		"TOOL_CALL"
 	);
 	let history = AtomicHistory::objects()
@@ -240,22 +245,26 @@ async fn prepared_completion_rolls_back_outputs_and_commit_retains_source_revoca
 		.unwrap();
 	assert_eq!(reads.len(), 1);
 	assert_eq!(
-		app.runtime
+		aidash_server::database::test_root(async |outside| app
+			.runtime
 			.store
-			.task(&TEST_FIXTURE, task.id)
-			.await
-			.unwrap()
-			.status,
+			.task(outside, &TEST_FIXTURE, task.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		aidash_server::domain::TaskStatus::Completed
 	);
 	assert_eq!(
-		app.runtime
+		aidash_server::database::test_root(async |outside| app
+			.runtime
 			.store
-			.run(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.phase()
-			.as_str(),
+			.run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.phase()
+		.as_str(),
 		"COMPLETED"
 	);
 	let path = format!("/api/threads/{}", task.thread_id);

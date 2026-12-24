@@ -209,7 +209,12 @@ async fn http_claim_persists_owner_authority_for_native_streams_and_disconnect_s
 		json!({"revision":task["revision"],"agent":{"id":"journey-agent","version":"1.0.0"}}),
 	)
 	.await;
-	let run = fixture.f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		fixture.f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	let grant = fixture
 		.f
 		.store
@@ -365,7 +370,11 @@ async fn http_claim_persists_owner_authority_for_native_streams_and_disconnect_s
 		.await
 		.unwrap();
 	drop(leased);
-	let resumed = fixture.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let resumed = aidash_server::database::test_root(async |outside| {
+		fixture.f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(resumed.context.history.len(), 3);
 	let journal = table_text(&fixture.f, "run_context_events").await;
 	assert!(journal.contains("journey-call-a") && journal.contains("journey-call-b"));
@@ -555,7 +564,14 @@ async fn a_plan_refresh_has_two_attempts_and_one_accepted_response(
 			.with_header("content-type", "text/event-stream")
 	}));
 	let worker = start_plan_worker(&fixture, model_id).await;
-	let run_of = async || fixture.f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run_of = async || {
+		aidash_server::database::test_root(async |outside| {
+			fixture.f.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap()
+		.remove(0)
+	};
 	let mut run = run_of().await;
 	for _ in 0..10 {
 		if run.phase() == RunPhase::Completed {
@@ -707,7 +723,12 @@ async fn a_plan_run_separates_previous_input_reuse_from_all_input_hits(
 		.unwrap();
 	for _ in 0..16 {
 		worker.worker_once().await.unwrap();
-		run = store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+		run = aidash_server::database::test_root(async |outside| {
+			store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap()
+		.remove(0);
 		if run.phase() == RunPhase::Completed {
 			break;
 		}
@@ -815,7 +836,14 @@ async fn an_exhausted_plan_allowance_waits_hourly_until_recovery_or_pause(
 			.with_header("content-type", "text/event-stream")
 	}));
 	let worker = start_plan_worker(&fixture, model_id).await;
-	let run_of = async || fixture.f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run_of = async || {
+		aidash_server::database::test_root(async |outside| {
+			fixture.f.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap()
+		.remove(0)
+	};
 
 	// The limit is reached: the Run waits on it for an hour, holding no worker.
 	let mut run = run_of().await;

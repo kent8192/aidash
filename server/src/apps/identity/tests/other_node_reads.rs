@@ -270,7 +270,12 @@ async fn world(provider: Provider) -> World {
 		assert_eq!(status, 200, "{body}");
 		let (status, body) = request(&app, &token, "POST", "/api/authorization/acme/catalog", json!({"node":NodeName::derived("acme"),"entry":{"id":"home-embedding","version":"1.0.0"},"expected_revision":0,"enabled":true})).await;
 		assert_eq!(status, 200, "{body}");
-		let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+		let thread = aidash_server::database::test_root(async |outside| {
+			f.store.task(outside, &TEST_FIXTURE, task).await
+		})
+		.await
+		.unwrap()
+		.thread_id;
 		// Thread indexes take the Tenant embedding over HTTP; this fixture pins
 		// its own model through the service, as the semantic tests do.
 		let actor = aidash_server::authorization::Authorization {
@@ -398,19 +403,23 @@ impl World {
 	}
 
 	async fn coordinator(&self) -> Run {
-		self.f
-			.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| run.agent_id == "research")
-			.expect("the coordinator's Run exists")
+		aidash_server::database::test_root(async |outside| {
+			self.f.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.agent_id == "research")
+		.expect("the coordinator's Run exists")
 	}
 
 	/// Every Task the coordinator created.
 	async fn all_handed_over(&self) -> Vec<Task> {
-		let thread = self.f.store.task(&TEST_FIXTURE, self.task).await.unwrap();
+		let thread = aidash_server::database::test_root(async |outside| {
+			self.f.store.task(outside, &TEST_FIXTURE, self.task).await
+		})
+		.await
+		.unwrap();
 		test_root(async |outside| {
 			self.f
 				.store
@@ -426,7 +435,11 @@ impl World {
 
 	/// The Task the coordinator created.
 	async fn handed_over(&self) -> Task {
-		let thread = self.f.store.task(&TEST_FIXTURE, self.task).await.unwrap();
+		let thread = aidash_server::database::test_root(async |outside| {
+			self.f.store.task(outside, &TEST_FIXTURE, self.task).await
+		})
+		.await
+		.unwrap();
 		test_root(async |outside| {
 			self.f
 				.store
@@ -448,14 +461,13 @@ impl World {
 		tokio::time::timeout(Duration::from_secs(120), async {
 			loop {
 				worker.worker_once().await.unwrap();
-				let found = self
-					.f
-					.store
-					.runs(&TEST_FIXTURE)
-					.await
-					.unwrap()
-					.into_iter()
-					.find(|run| run.agent_id == "sibling-agent");
+				let found = aidash_server::database::test_root(async |outside| {
+					self.f.store.runs(outside, &TEST_FIXTURE).await
+				})
+				.await
+				.unwrap()
+				.into_iter()
+				.find(|run| run.agent_id == "sibling-agent");
 				if let Some(run) = found
 					&& matches!(run.phase().as_str(), "COMPLETED" | "FAILED")
 				{
@@ -600,13 +612,16 @@ async fn a_withdrawn_approval_on_the_other_node_hides_nothing(#[future(awt)] pro
 		id: "sibling-agent".into(),
 		version: "1.0.0".into(),
 	};
-	let binding = authorization
-		.catalog("acme", &world.sibling.node)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|binding| binding.entry_id == reference.id)
-		.expect("the approval exists");
+	let binding = aidash_server::database::test_root(async |outside| {
+		authorization
+			.catalog(outside, "acme", &world.sibling.node)
+			.await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|binding| binding.entry_id == reference.id)
+	.expect("the approval exists");
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 		authorization
 			.set_catalog(
@@ -1373,13 +1388,16 @@ async fn a_task_the_other_node_refuses_is_not_counted(#[future(awt)] provider: P
 		id: "sibling-agent".into(),
 		version: "1.0.0".into(),
 	};
-	let binding = authorization
-		.catalog("acme", &world.sibling.node)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|entry| entry.entry_id == reference.id)
-		.unwrap();
+	let binding = aidash_server::database::test_root(async |outside| {
+		authorization
+			.catalog(outside, "acme", &world.sibling.node)
+			.await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|entry| entry.entry_id == reference.id)
+	.unwrap();
 	let revoked =
 		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 			authorization

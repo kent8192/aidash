@@ -987,10 +987,13 @@ mod tests {
 				.unwrap()
 		};
 		assert!(!can_write().await);
-		tokio::time::timeout(std::time::Duration::from_secs(4), cells.refresh(&directory))
-			.await
-			.unwrap()
-			.unwrap();
+		tokio::time::timeout(
+			std::time::Duration::from_secs(4),
+			crate::database::test_root(async |outside| cells.refresh(outside, &directory).await),
+		)
+		.await
+		.unwrap()
+		.unwrap();
 		assert!(can_write().await);
 		let history = Query::select()
 			.column("document")

@@ -72,11 +72,12 @@ async fn halt(c: &CoreFixture, duty: Uuid) -> Option<String> {
 }
 
 async fn thread(c: &CoreFixture) -> Uuid {
-	c.f.store
-		.task(&TEST_FIXTURE, c.task)
-		.await
-		.unwrap()
-		.thread_id
+	aidash_server::database::test_root(async |outside| {
+		c.f.store.task(outside, &TEST_FIXTURE, c.task).await
+	})
+	.await
+	.unwrap()
+	.thread_id
 }
 
 #[rstest::rstest]
@@ -174,11 +175,13 @@ async fn a_tick_starts_one_run_as_its_requester_across_two_schedulers(
 	let recorded = ticks(&c, id).await;
 	assert_eq!(recorded.len(), 1, "{recorded:?}");
 	assert_eq!(recorded[0].0, "started");
-	let task =
+	let task = aidash_server::database::test_root(async |outside| {
 		c.f.store
-			.task(&TEST_FIXTURE, recorded[0].2.unwrap())
+			.task(outside, &TEST_FIXTURE, recorded[0].2.unwrap())
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	assert_eq!(task.title, "Hourly digest");
 	let root: String = sqlx::query_scalar(
 		"SELECT e.root_subject FROM authorization_execution e JOIN task_executions r ON r.id = e.run_id WHERE r.task_id = $1",
@@ -235,7 +238,11 @@ async fn a_tick_starts_one_run_as_its_requester_across_two_schedulers(
 	)
 	.await;
 	assert_eq!(status, 200, "{goal}");
-	let task = c.f.store.task(&TEST_FIXTURE, task.id).await.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		c.f.store.task(outside, &TEST_FIXTURE, task.id).await
+	})
+	.await
+	.unwrap();
 	// The dashboard can learn about completion from State before polling notices.
 	let owner = task.owner.as_deref().unwrap();
 	c.f.store
@@ -365,7 +372,11 @@ async fn duty_thread(c: &CoreFixture, duty: Uuid) -> Uuid {
 }
 
 async fn entry_run(c: &CoreFixture, root: Uuid) -> aidash_domain::Run {
-	let runs = c.f.store.runs(&TEST_FIXTURE).await.unwrap();
+	let runs = aidash_server::database::test_root(async |outside| {
+		c.f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap();
 	// Every Topology runs as a team, so the Entry Point is the team's one
 	// member Task (#1384).
 	let entry = runs
@@ -417,23 +428,27 @@ async fn a_duty_works_in_its_own_thread_and_stops_when_it_is_deleted(
 	assert_ne!(own, origin, "a Duty opens a Thread of its own");
 	assert_eq!(duty["thread_id"], json!(own));
 	assert_eq!(duty["origin_thread_id"], json!(origin));
-	let first = aidash_server::database::test_root(async |outside| {
-		pass(outside, &c.f, next_fire_at(&c, id).await).await
-	})
-	.await
+	let first = {
+		let before = next_fire_at(&c, id).await;
+		aidash_server::database::test_root(async |outside| pass(outside, &c.f, before).await).await
+	}
 	.unwrap();
 	assert_eq!(first.started.len(), 1, "{first:?}");
 	finish_task(&c, first.started[0]).await;
-	let second = aidash_server::database::test_root(async |outside| {
-		pass(outside, &c.f, next_fire_at(&c, id).await).await
-	})
-	.await
+	let second = {
+		let before = next_fire_at(&c, id).await;
+		aidash_server::database::test_root(async |outside| pass(outside, &c.f, before).await).await
+	}
 	.unwrap();
 	assert_eq!(second.started.len(), 1, "{second:?}");
 	// Every Task the Duty started lives in its own Thread.
 	let mut cards = std::collections::BTreeSet::new();
 	for task in [first.started[0], second.started[0]] {
-		let task = c.f.store.task(&TEST_FIXTURE, task).await.unwrap();
+		let task = aidash_server::database::test_root(async |outside| {
+			c.f.store.task(outside, &TEST_FIXTURE, task).await
+		})
+		.await
+		.unwrap();
 		assert_ne!(task.thread_id, own, "{task:?}");
 		assert!(cards.insert(task.thread_id));
 	}
@@ -661,12 +676,14 @@ async fn a_duty_set_back_to_the_default_mode_clears_its_threads_mode(
 			.await
 			.unwrap();
 	assert_eq!(first.started.len(), 1, "{first:?}");
-	let first_card =
+	let first_card = aidash_server::database::test_root(async |outside| {
 		c.f.store
-			.task(&TEST_FIXTURE, first.started[0])
+			.task(outside, &TEST_FIXTURE, first.started[0])
 			.await
-			.unwrap()
-			.thread_id;
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let thread = json!({"id":first_card});
 	assert_eq!(thread_mode(&c, &thread).await.as_deref(), Some("dont_ask"));
 	let mut tx =
@@ -717,12 +734,14 @@ async fn a_duty_set_back_to_the_default_mode_clears_its_threads_mode(
 			.unwrap();
 	// Assert: the next tick runs in the person's default, not the old mode.
 	assert_eq!(second.started.len(), 1, "{second:?}");
-	let next_card =
+	let next_card = aidash_server::database::test_root(async |outside| {
 		c.f.store
-			.task(&TEST_FIXTURE, second.started[0])
+			.task(outside, &TEST_FIXTURE, second.started[0])
 			.await
-			.unwrap()
-			.thread_id;
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	assert_ne!(first_card, next_card);
 	assert_eq!(thread_mode(&c, &json!({"id":next_card})).await, None);
 	c.close().await;
@@ -793,10 +812,10 @@ async fn an_agent_registers_for_its_person_and_so_may_a_run_a_duty_started(
 		"{reach:?}"
 	);
 	// A Run a Duty started may set up Duties too (#1012).
-	let report = aidash_server::database::test_root(async |outside| {
-		pass(outside, &c.f, next_fire_at(&c, id).await).await
-	})
-	.await
+	let report = {
+		let before = next_fire_at(&c, id).await;
+		aidash_server::database::test_root(async |outside| pass(outside, &c.f, before).await).await
+	}
 	.unwrap();
 	assert_eq!(report.started.len(), 1, "{report:?}");
 	let scheduled = entry_run(&c, report.started[0]).await;
@@ -1510,7 +1529,11 @@ async fn script_task(c: &CoreFixture, duty: Uuid, role: &str) -> (Uuid, String) 
 async fn finish_script(c: &CoreFixture, task: Uuid, stdout: &str) {
 	use aidash_domain::deliverable::{Completion, CompletionDetails, Deliverable};
 	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
-	let task_record = c.f.store.task(&TEST_FIXTURE, task).await.unwrap();
+	let task_record = aidash_server::database::test_root(async |outside| {
+		c.f.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap();
 	let details = CompletionDetails {
 		outcome: None,
 		outcome_reason: None,
@@ -1585,14 +1608,14 @@ async fn a_router_run_without_bound_python_fails_without_calling_a_model(
 	assert_eq!(receipt["outcome"], "routing");
 
 	let (task, _) = script_task(c, id, "router").await;
-	let run =
-		c.f.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| run.task_id == task)
-			.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		c.f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id == task)
+	.unwrap();
 	let requester: String =
 		sqlx::query_scalar("SELECT root_subject FROM authorization_execution WHERE run_id = $1")
 			.bind(run.id)
@@ -1875,14 +1898,14 @@ async fn a_bound_router_records_its_script_result_without_model_inference(
 	assert_eq!(status, 200, "{receipt}");
 	assert_eq!(receipt["outcome"], "routing");
 	let (task, stdin) = script_task(&c, id, "router").await;
-	let run =
-		c.f.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| run.task_id == task)
-			.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		c.f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id == task)
+	.unwrap();
 
 	let worker = CapabilityWorker {
 		stop: worker_control.stop,
@@ -1898,7 +1921,11 @@ async fn a_bound_router_records_its_script_result_without_model_inference(
 	let mut waited = false;
 	let finished = loop {
 		harness.worker_once().await.unwrap();
-		let current = c.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+		let current = aidash_server::database::test_root(async |outside| {
+			c.f.store.run(outside, &TEST_FIXTURE, run.id).await
+		})
+		.await
+		.unwrap();
 		waited |= matches!(&current.state, RunState::Waiting(wait)
 			if matches!(wait.as_ref(), WaitingState::Operation { .. }));
 		if settled(&current) {
@@ -1924,11 +1951,13 @@ async fn a_bound_router_records_its_script_result_without_model_inference(
 		assert!(code.contains(&STANDARD.encode(source)));
 		assert!(code.contains(&STANDARD.encode(stdin)));
 	}
-	let snapshot =
+	let snapshot = aidash_server::database::test_root(async |outside| {
 		c.f.store
-			.snapshot(&TEST_FIXTURE, run.thread_id)
+			.snapshot(outside, &TEST_FIXTURE, run.thread_id)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	let results: Vec<_> = snapshot
 		.messages
 		.iter()
@@ -2518,7 +2547,11 @@ async fn a_same_tenant_sender_must_read_the_duty_unless_the_trigger_names_its_no
 	let authorization = aidash_server::authorization::Authorization {
 		pool: c.f.store.pool.clone(),
 	};
-	let snapshot = authorization.snapshot("acme").await.unwrap();
+	let snapshot = aidash_server::database::test_root(async |outside| {
+		authorization.snapshot(outside, "acme").await
+	})
+	.await
+	.unwrap();
 	let mut bundle = serde_json::to_value(&snapshot.bundle).unwrap();
 	bundle["subjects"]["bob"] = json!({"kind": "user"});
 	bundle["policies"].as_array_mut().unwrap().push(json!({
@@ -2612,11 +2645,14 @@ async fn a_duty_task_works_under_its_procedure_however_it_starts(
 	let event_task: Uuid =
 		serde_json::from_value(events_of(&c, id).await[0]["task_id"].clone()).unwrap();
 	assert_eq!(
-		c.f.store
-			.task(&TEST_FIXTURE, event_task)
-			.await
-			.unwrap()
-			.started_by_duty,
+		aidash_server::database::test_root(async |outside| c
+			.f
+			.store
+			.task(outside, &TEST_FIXTURE, event_task)
+			.await)
+		.await
+		.unwrap()
+		.started_by_duty,
 		Some(id),
 	);
 	assert_eq!(
@@ -2636,11 +2672,14 @@ async fn a_duty_task_works_under_its_procedure_however_it_starts(
 	assert_eq!(status, 200, "{started}");
 	let manual: Uuid = serde_json::from_value(started["task_id"].clone()).unwrap();
 	assert_eq!(
-		c.f.store
-			.task(&TEST_FIXTURE, manual)
-			.await
-			.unwrap()
-			.started_by_duty,
+		aidash_server::database::test_root(async |outside| c
+			.f
+			.store
+			.task(outside, &TEST_FIXTURE, manual)
+			.await)
+		.await
+		.unwrap()
+		.started_by_duty,
 		None,
 	);
 	assert_eq!(
@@ -2715,7 +2754,11 @@ async fn deleting_a_duty_cancels_its_open_script_tasks(#[future] capability_fixt
 			.fetch_one(driver)
 			.await
 			.unwrap();
-		c.f.store.run(&TEST_FIXTURE, id).await.unwrap()
+		aidash_server::database::test_root(async |outside| {
+			c.f.store.run(outside, &TEST_FIXTURE, id).await
+		})
+		.await
+		.unwrap()
 	};
 	let (router_run, model_run) = (run_of(router).await, run_of(ticked.started[0]).await);
 	assert!(
@@ -3522,21 +3565,21 @@ async fn stopping_a_flow_cancels_the_tasks_of_a_deleted_duty(
 	.await
 	.unwrap();
 	let duty: Uuid = serde_json::from_value(duty["duty_id"].clone()).unwrap();
-	let started = aidash_server::database::test_root(async |outside| {
-		pass(outside, &c.f, next_fire_at(&c, duty).await).await
-	})
-	.await
+	let started = {
+		let before = next_fire_at(&c, duty).await;
+		aidash_server::database::test_root(async |outside| pass(outside, &c.f, before).await).await
+	}
 	.unwrap()
 	.started;
 	assert_eq!(started.len(), 1);
-	let run =
-		c.f.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| run.task_id == started[0])
-			.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		c.f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id == started[0])
+	.unwrap();
 	let (status, deleted) = request(
 		&c.app,
 		&c.token,
@@ -3895,7 +3938,11 @@ async fn task_model_admission_refusals_and_duty_ticks_use_the_stored_selection(
 	)
 	.await;
 	assert_eq!(status, 200, "{delegated}");
-	let assigned = c.f.store.task(&TEST_FIXTURE, c.task).await.unwrap();
+	let assigned = aidash_server::database::test_root(async |outside| {
+		c.f.store.task(outside, &TEST_FIXTURE, c.task).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(json!(assigned.task_model), selected);
 	let (status, enqueued) = request(
 		&c.app, &c.token, "POST",
@@ -3921,14 +3968,21 @@ async fn task_model_admission_refusals_and_duty_ticks_use_the_stored_selection(
 			.await
 			.unwrap();
 	assert_eq!(result.started.len(), 1, "{result:?}");
-	let task =
-		c.f.store
-			.task(&TEST_FIXTURE, ticks(&c, duty).await[0].2.unwrap())
-			.await
-			.unwrap();
+	let task = {
+		let before = ticks(&c, duty).await[0].2.unwrap();
+		aidash_server::database::test_root(async |outside| {
+			c.f.store.task(outside, &TEST_FIXTURE, before).await
+		})
+		.await
+	}
+	.unwrap();
 	assert_eq!(json!(task.task_model), selected);
 	let participant = entry_run(&c, task.id).await.task_id;
-	let assigned = c.f.store.task(&TEST_FIXTURE, participant).await.unwrap();
+	let assigned = aidash_server::database::test_root(async |outside| {
+		c.f.store.task(outside, &TEST_FIXTURE, participant).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(json!(assigned.task_model), selected);
 	finish_task(&c, task.id).await;
 	let edited = json!({"model":original,"reasoning_effort":"low"});
@@ -3954,16 +4008,23 @@ async fn task_model_admission_refusals_and_duty_ticks_use_the_stored_selection(
 	let manual = serde_json::from_value(started["task_id"].clone()).unwrap();
 	assert_eq!(
 		json!(
-			c.f.store
-				.task(&TEST_FIXTURE, manual)
-				.await
-				.unwrap()
-				.task_model
+			aidash_server::database::test_root(async |outside| c
+				.f
+				.store
+				.task(outside, &TEST_FIXTURE, manual)
+				.await)
+			.await
+			.unwrap()
+			.task_model
 		),
 		edited
 	);
 	let participant = entry_run(&c, manual).await.task_id;
-	let assigned = c.f.store.task(&TEST_FIXTURE, participant).await.unwrap();
+	let assigned = aidash_server::database::test_root(async |outside| {
+		c.f.store.task(outside, &TEST_FIXTURE, participant).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(json!(assigned.task_model), edited);
 	c.close().await;
 }
@@ -4531,8 +4592,7 @@ async fn delegate(c: &CoreFixture, task: Uuid, version: &str) -> aidash_domain::
 	)
 	.await;
 	assert_eq!(status, 200, "{result}");
-	c.f.store
-		.runs(&TEST_FIXTURE)
+	aidash_server::database::test_root(async |outside| c.f.store.runs(outside, &TEST_FIXTURE).await)
 		.await
 		.unwrap()
 		.into_iter()
@@ -4606,23 +4666,22 @@ async fn role_prompts_pin_across_direct_duty_and_conducted_board_runs_only_when_
 	// 3. Enabled: Duty Run pins Requester::Duty + Position::Conductor (and entry Participant).
 	let duty = register(&c, origin, definition("Role prompt duty", 604_800)).await;
 	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
-	let report = aidash_server::database::test_root(async |outside| {
-		pass(outside, &c.f, next_fire_at(&c, id).await).await
-	})
-	.await
+	let report = {
+		let before = next_fire_at(&c, id).await;
+		aidash_server::database::test_root(async |outside| pass(outside, &c.f, before).await).await
+	}
 	.unwrap();
 	assert_eq!(report.started.len(), 1, "{report:?}");
-	let duty_conductor = c
-		.f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| {
-			run.task_id == report.started[0] && run.agent_id == aidash_domain::tool::conductor::ID
-		})
-		.expect("duty conductor run");
+	let duty_conductor = aidash_server::database::test_root(async |outside| {
+		c.f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| {
+		run.task_id == report.started[0] && run.agent_id == aidash_domain::tool::conductor::ID
+	})
+	.expect("duty conductor run");
 	assert_eq!(
 		duty_conductor.context.role_prompt,
 		Some(Pinned::new(Requester::Duty, Position::Conductor))
@@ -4728,11 +4787,13 @@ async fn role_prompts_pin_across_direct_duty_and_conducted_board_runs_only_when_
 	)
 	.await
 	.unwrap();
-	let conductor =
+	let conductor = aidash_server::database::test_root(async |outside| {
 		c.f.store
-			.run(&TEST_FIXTURE, handoff.conductor_run.id)
+			.run(outside, &TEST_FIXTURE, handoff.conductor_run.id)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		conductor.context.role_prompt,
 		Some(Pinned::new(
@@ -4749,11 +4810,13 @@ async fn role_prompts_pin_across_direct_duty_and_conducted_board_runs_only_when_
 	.unwrap();
 	let topology = aidash_domain::topology::journal::fold(&events.0).unwrap();
 	let member_run_id = |name: &str| topology.members[name].run.unwrap();
-	let lead_run =
+	let lead_run = aidash_server::database::test_root(async |outside| {
 		c.f.store
-			.run(&TEST_FIXTURE, member_run_id("lead"))
+			.run(outside, &TEST_FIXTURE, member_run_id("lead"))
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		lead_run.context.role_prompt,
 		Some(Pinned::new(
@@ -4766,11 +4829,13 @@ async fn role_prompts_pin_across_direct_duty_and_conducted_board_runs_only_when_
 			})
 		))
 	);
-	let member_run =
+	let member_run = aidash_server::database::test_root(async |outside| {
 		c.f.store
-			.run(&TEST_FIXTURE, member_run_id("member"))
+			.run(outside, &TEST_FIXTURE, member_run_id("member"))
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		member_run.context.role_prompt,
 		Some(Pinned::new(
@@ -4792,11 +4857,13 @@ async fn role_prompts_pin_across_direct_duty_and_conducted_board_runs_only_when_
 			.text()
 			.contains("participating on a board")
 	);
-	let final_run =
+	let final_run = aidash_server::database::test_root(async |outside| {
 		c.f.store
-			.run(&TEST_FIXTURE, member_run_id("final"))
+			.run(outside, &TEST_FIXTURE, member_run_id("final"))
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		final_run.context.role_prompt,
 		Some(Pinned::new(

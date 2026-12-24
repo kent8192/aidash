@@ -216,12 +216,13 @@ async fn connect_and_expire(
 		&request.redirect_uri,
 	)
 	.unwrap();
+	let before = identity_of(&fixture.f, "plan-connection-alice").await;
 	test_root(async |outside| {
 		service
 			.complete(
 				outside,
 				&owner(),
-				identity_of(&fixture.f, "plan-connection-alice").await,
+				before,
 				Pending {
 					state: request.state.expose_secret(),
 					verifier: &request.verifier,

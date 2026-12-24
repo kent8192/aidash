@@ -122,9 +122,7 @@ impl Scenario {
 	}
 
 	async fn run(&self) -> Run {
-		self.f
-			.store
-			.runs(&TEST_FIXTURE)
+		crate::database::test_root(async |outside| self.f.store.runs(outside, &TEST_FIXTURE).await)
 			.await
 			.unwrap()
 			.into_iter()
@@ -263,7 +261,11 @@ async fn a_met_goal_completes_the_task_and_an_absent_goal_needs_no_judge(
 	} else {
 		assert_eq!(s.judge_calls(), 0, "a Task without a Goal needs no judge");
 	}
-	let task = s.f.store.task(&TEST_FIXTURE, s.task).await.unwrap();
+	let task = crate::database::test_root(async |outside| {
+		s.f.store.task(outside, &TEST_FIXTURE, s.task).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(task.status, aidash_domain::TaskStatus::Completed);
 	s.cleanup().await;
 }
@@ -371,7 +373,11 @@ async fn replaying_a_failed_completion_preserves_its_failure(
 	let provider = provider(|_| answer("Done."), |_| verdict("met", "Done"));
 	let s = Scenario::new(fixture, provider, None).await;
 	let run = s.run().await;
-	let task = s.f.store.task(&TEST_FIXTURE, s.task).await.unwrap();
+	let task = crate::database::test_root(async |outside| {
+		s.f.store.task(outside, &TEST_FIXTURE, s.task).await
+	})
+	.await
+	.unwrap();
 	s.f.store
 		.transition(
 			&TEST_FIXTURE,
@@ -401,7 +407,14 @@ async fn replaying_a_failed_completion_preserves_its_failure(
 	assert_eq!(replay, committed);
 	assert!(replay.failed());
 	assert_eq!(
-		s.f.store.task(&TEST_FIXTURE, task.id).await.unwrap().status,
+		crate::database::test_root(async |outside| s
+			.f
+			.store
+			.task(outside, &TEST_FIXTURE, task.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		TaskStatus::Failed
 	);
 	s.cleanup().await;
@@ -589,7 +602,11 @@ async fn an_impossible_goal_fails_the_run_after_recording_the_completion(
 		Some(Verdict::Impossible),
 		"{run:?}"
 	);
-	let task = s.f.store.task(&TEST_FIXTURE, s.task).await.unwrap();
+	let task = crate::database::test_root(async |outside| {
+		s.f.store.task(outside, &TEST_FIXTURE, s.task).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(task.status, aidash_domain::TaskStatus::Failed);
 	s.cleanup().await;
 }

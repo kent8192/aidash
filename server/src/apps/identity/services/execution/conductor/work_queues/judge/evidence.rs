@@ -339,14 +339,20 @@ pub(super) async fn collect(
 	let creator = f.store.run(outside, scope, c.creator_run_id).await?;
 	// This reads the evidence and writes nothing, so it leaves the Card free.
 	let metadata = creator.metadata();
+	let grant = crate::authorization::execution::grant(outside, &f.store, &metadata)
+		.await?
+		.ok_or(Error::Forbidden)?;
 	Access::scoped_with_setup(
 		outside,
 		async || {
 			super::super::during_pass(
 				nonblocking_lock,
-				crate::authorization::execution::access_for_run(&f.store, &metadata, true),
+				crate::authorization::execution::access_under_grant(
+					&f.store, &metadata, grant, true,
+				),
 			)
 			.await
+			.map(Some)
 		},
 		async |access| {
 			crate::database::native::borrowed(assemble(f, scope, access, c, &files)).await

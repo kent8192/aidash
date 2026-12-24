@@ -273,6 +273,9 @@ pub async fn prepare<R: GrantRepository>(
 		));
 	}
 	NodeAddress::parse(&input.node_id)?;
+	repository
+		.require_onward_parent(outside, &identity.tenant, task_id)
+		.await?;
 	let mut scope = repository.source_begin(outside).await?;
 	let result=async {
   scope.inherit_task_origin(task_id).await?;
@@ -472,6 +475,12 @@ async fn description_pass<R: GrantRepository>(
 ) -> Result<Pass<R::Scope>> {
 	let node = &grant.node_id;
 	let id = grant.id;
+	// Only a pass that already has the receiver's answer describes the grant.
+	if fresh.is_some() {
+		repository
+			.require_onward_parent(outside, &grant.tenant, grant.task_id)
+			.await?;
+	}
 	let mut scope = repository
 		.begin_grant(outside, grant)
 		.await

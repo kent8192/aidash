@@ -169,11 +169,14 @@ async fn a_fresh_process_settles_a_request_left_behind(#[future(awt)] database: 
 	})
 	.await;
 	assert_eq!(threads, [waiting.thread.id]);
-	let task = waiting
-		.store
-		.task(&waiting.scope, waiting.task.id)
-		.await
-		.unwrap();
+	let task = crate::database::test_root(async |outside| {
+		waiting
+			.store
+			.task(outside, &waiting.scope, waiting.task.id)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(task.status, TaskStatus::Completed);
 	assert_eq!(
 		waiting
@@ -256,11 +259,14 @@ async fn a_settle_wait_is_backed_only_by_its_own_live_request(
 ) {
 	use aidash_domain::{ResumeState, RunState, WaitingState};
 	let waiting = Waiting::new(database).await;
-	let run = waiting
-		.store
-		.run(&waiting.scope, waiting.run)
-		.await
-		.unwrap();
+	let run = crate::database::test_root(async |outside| {
+		waiting
+			.store
+			.run(outside, &waiting.scope, waiting.run)
+			.await
+	})
+	.await
+	.unwrap();
 	let backed = async |run: &aidash_domain::Run| {
 		let mut tx = waiting.store.pool.begin(&waiting.scope).await.unwrap();
 		let verdict = crate::apps::execution::repositories::interventions::verify_wait_resolver(
@@ -445,7 +451,7 @@ async fn four_readers_settle_after_a_could_not_a_conflict_and_a_restart(
 	let pool = first.pool.fixture_driver().clone();
 	let mut holder = first
 		.pool
-		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.begin_elsewhere(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
 	aidash_server::database::lock_order::query_one(
@@ -565,7 +571,14 @@ impl Readers {
 				)
 				.await
 				.unwrap();
-			readers.push((store.run(&scope, record.id).await.unwrap(), owner));
+			readers.push((
+				crate::database::test_root(async |outside| {
+					store.run(outside, &scope, record.id).await
+				})
+				.await
+				.unwrap(),
+				owner,
+			));
 		}
 		let wait = RunState::Waiting(Box::new(WaitingState::TaskWait {
 			wake_at: chrono::Utc::now() + chrono::Duration::hours(1),
@@ -958,7 +971,11 @@ async fn a_delegated_allowance_wait_shares_the_outage_of_its_account(
 		.execute(rig.store.pool.fixture_driver())
 		.await
 		.unwrap();
-	let mut resumed = rig.store.run(&rig.scope, run.id).await.unwrap();
+	let mut resumed = crate::database::test_root(async |outside| {
+		rig.store.run(outside, &rig.scope, run.id).await
+	})
+	.await
+	.unwrap();
 	resumed.state = RunState::ToolCall(Box::new(ToolCallState {
 		wait_result: Some(json!({
 			"status": "allowance_exhausted",
@@ -980,7 +997,7 @@ async fn fifty_pauses_commit_under_card_lock_and_restart_batches_one_notice(
 	#[future(awt)] database: DatabaseFixture,
 ) {
 	let rig = Readers::new(database, 50).await;
-	let mut holder = rig.store.pool.begin(&rig.scope).await.unwrap();
+	let mut holder = rig.store.pool.begin_elsewhere(&rig.scope).await.unwrap();
 	assert!(
 		crate::apps::execution::models::CardHead::lock_ordered(&mut *holder, rig.card)
 			.await
@@ -1095,7 +1112,7 @@ async fn intervention_admission_retries_then_hands_over_once(
 ) {
 	let mut rig = Readers::new(database, 2).await;
 	let pool = rig.store.pool.fixture_driver();
-	let mut claim = rig.store.pool.begin(&rig.scope).await.unwrap();
+	let mut claim = rig.store.pool.begin_elsewhere(&rig.scope).await.unwrap();
 	crate::database::lock_order::scalar_one::<Uuid>(
 		claim.as_mut(),
 		crate::database::lock_order::LockResource::TaskExecutions,
@@ -1139,7 +1156,11 @@ async fn intervention_admission_retries_then_hands_over_once(
 			.unwrap()
 			.contains(&("acme".into(), rig.card))
 	);
-	let previous = rig.store.run(&rig.scope, rig.conductor).await.unwrap();
+	let previous = crate::database::test_root(async |outside| {
+		rig.store.run(outside, &rig.scope, rig.conductor).await
+	})
+	.await
+	.unwrap();
 	rig.store
 		.control(
 			&rig.scope,
@@ -1820,12 +1841,13 @@ async fn a_pause_before_give_up_withdraws_authority(#[future(awt)] database: Dat
 	.await
 	.unwrap();
 	assert_eq!(
-		waiting
+		crate::database::test_root(async |outside| waiting
 			.store
-			.task(&waiting.scope, waiting.task.id)
-			.await
-			.unwrap()
-			.status,
+			.task(outside, &waiting.scope, waiting.task.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		TaskStatus::Running
 	);
 	assert!(waiting.scalar::<bool>("SELECT control = 'PAUSED' AND causes->'current_wait' IS NULL AND phase NOT IN ('FAILED','CANCELLED','COMPLETED') FROM task_executions WHERE id = $1").await);
@@ -1857,7 +1879,7 @@ async fn a_busy_card_yields_to_an_independent_card(#[future(awt)] database: Data
 		json!({"current_wait":{"kind":"settle","detail":"Settling"}}),
 	)
 	.await;
-	let mut holder = store.pool.begin(scope).await.unwrap();
+	let mut holder = store.pool.begin_elsewhere(scope).await.unwrap();
 	assert!(
 		settle::CardHead::lock_ordered(&mut *holder, busy)
 			.await
@@ -2133,7 +2155,11 @@ async fn a_seat_that_a_person_ended_settles_from_its_wait(
 			resume: Box::new(turn.clone()),
 		},
 		SeatWait::Reconciliation => {
-			let run = held.store.run(&held.scope, held.run).await.unwrap();
+			let run = crate::database::test_root(async |outside| {
+				held.store.run(outside, &held.scope, held.run).await
+			})
+			.await
+			.unwrap();
 			let request = held
 				.store
 				.human_request(
@@ -2171,8 +2197,16 @@ async fn a_seat_that_a_person_ended_settles_from_its_wait(
 	test_root(async |outside| settle::drain(outside, &held.store, &held.scope, held.card).await)
 		.await;
 
-	let run = held.store.run(&held.scope, held.run).await.unwrap();
-	let task = held.store.task(&held.scope, held.task.id).await.unwrap();
+	let run = crate::database::test_root(async |outside| {
+		held.store.run(outside, &held.scope, held.run).await
+	})
+	.await
+	.unwrap();
+	let task = crate::database::test_root(async |outside| {
+		held.store.task(outside, &held.scope, held.task.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(held.requests().await, 0);
 	if handed_back {
 		assert_eq!(json!(run.state.tool().unwrap()), json!(turn));

@@ -1183,7 +1183,11 @@ pub(crate) mod tests {
 			"must warn once per unconfirmed end after 10 min"
 		);
 
-		let open_task_after = store.task(&scope, node_open_task.id).await.unwrap();
+		let open_task_after = crate::database::test_root(async |outside| {
+			store.task(outside, &scope, node_open_task.id).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(open_task_after.status, TaskStatus::Cancelled);
 	}
 }

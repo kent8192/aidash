@@ -85,7 +85,7 @@ pub async fn start_conducted_handoff(
 						aidash_application::tenancy::TenancyScope::tenant(&identity.tenant)?;
 					let mut run = f
 						.store
-						.runs(&scope)
+						.runs(outside, &scope)
 						.await?
 						.into_iter()
 						.find(|run| run.task_id == task.id && run.thread_id == thread.id)
@@ -171,9 +171,7 @@ pub async fn start_conducted_handoff(
 	// The delegation ran inside the transaction just committed, so read the
 	// Agent's Run in a fresh transaction.
 	let scope = aidash_application::tenancy::TenancyScope::tenant(&identity.tenant)?;
-	let agent_run = f
-		.store
-		.runs(&scope)
+	let agent_run = crate::database::test_root(async |outside| f.store.runs(outside, &scope).await)
 		.await?
 		.into_iter()
 		.find(|candidate| candidate.task_id == agent_task)

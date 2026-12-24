@@ -559,7 +559,7 @@ async fn submit(
 	let request = command_request(operation, context)?;
 	// A withdrawal or cancel may have moved the row since it was read; such a
 	// row is never sent.
-	let current = repository.load(operation.id).await?;
+	let current = repository.load(outside, operation.id).await?;
 	if current.state != operation.state
 		|| current.result["dispatch_pending"] != true
 		|| current.run_finished
@@ -690,7 +690,7 @@ async fn submit(
 							&result,
 						)
 						.await?;
-					current = repository.load(operation.id).await?;
+					current = repository.load(outside, operation.id).await?;
 				}
 				let started_at = current.result["admission_wait_since"]
 					.as_f64()
@@ -771,7 +771,7 @@ pub async fn drive(
 	repository: &dyn PodOperationRepository,
 	id: Uuid,
 ) -> Result<()> {
-	let operation = repository.load(id).await?;
+	let operation = repository.load(outside, id).await?;
 	if !active(&operation.state) {
 		if operation.run_cancelled
 			&& operation.result["left_running"].is_string()

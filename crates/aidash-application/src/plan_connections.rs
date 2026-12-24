@@ -2074,7 +2074,7 @@ impl Service {
 
 	/// Capability-bound variant of [`Self::bearer`].
 	pub async fn bearer_with(&self, outside: &mut OutsideTx, pin: Pin) -> Result<SecretString> {
-		self.access_inner(&mut TxBoundary::Token(outside), pin, false)
+		self.access_inner(outside, &mut TxBoundary::Token(outside), pin, false)
 			.await
 	}
 
@@ -2088,7 +2088,7 @@ impl Service {
 
 	/// Capability-bound variant of [`Self::refresh_rejected`].
 	pub async fn refresh_rejected_with(&self, outside: &mut OutsideTx, pin: Pin) -> Result<bool> {
-		self.access_inner(&mut TxBoundary::Token(outside), pin, true)
+		self.access_inner(outside, &mut TxBoundary::Token(outside), pin, true)
 			.await
 			.map(|_| true)
 	}

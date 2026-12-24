@@ -50,8 +50,7 @@ async fn media_run(
 	)
 	.await;
 	assert_eq!(status, 200, "{delegated}");
-	f.store
-		.runs(&TEST_FIXTURE)
+	aidash_server::database::test_root(async |outside| f.store.runs(outside, &TEST_FIXTURE).await)
 		.await
 		.unwrap()
 		.into_iter()
@@ -191,11 +190,13 @@ async fn verify_audio_batches(
 			worker.worker_once().await.unwrap(),
 			"audio Run after {} batches: {:?}",
 			audio_batches.len(),
-			f.store
-				.run(&TEST_FIXTURE, audio_run.id)
-				.await
-				.unwrap()
-				.causes
+			aidash_server::database::test_root(async |outside| f
+				.store
+				.run(outside, &TEST_FIXTURE, audio_run.id)
+				.await)
+			.await
+			.unwrap()
+			.causes
 		);
 		while let Ok(body) = received.try_recv() {
 			let parts = chat_media_parts(&body);
@@ -269,24 +270,27 @@ async fn verify_audio_batches(
 		);
 	}
 	for _ in 0..4 {
-		if f.store
-			.run(&TEST_FIXTURE, audio_run.id)
-			.await
-			.unwrap()
-			.phase()
-			.as_str() == "COMPLETED"
+		if aidash_server::database::test_root(async |outside| {
+			f.store.run(outside, &TEST_FIXTURE, audio_run.id).await
+		})
+		.await
+		.unwrap()
+		.phase()
+		.as_str() == "COMPLETED"
 		{
 			break;
 		}
 		assert!(worker.worker_once().await.unwrap());
 	}
 	assert_eq!(
-		f.store
-			.run(&TEST_FIXTURE, audio_run.id)
-			.await
-			.unwrap()
-			.phase()
-			.as_str(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, audio_run.id)
+			.await)
+		.await
+		.unwrap()
+		.phase()
+		.as_str(),
 		"COMPLETED"
 	);
 }
@@ -419,7 +423,11 @@ async fn verify_expired_route_retry(
 	assert_eq!(input_ids(f, run.id).await, accepted);
 	assert!(worker.worker_once().await.unwrap());
 	assert!(worker.worker_once().await.unwrap());
-	let paused = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let paused = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(paused.control.as_str(), "PAUSED");
 	assert_eq!(paused.phase().as_str(), "THINKING");
 	assert_eq!(paused.context.media_inferred_seq, 0);
@@ -533,24 +541,27 @@ async fn verify_separate_format_routes(
 	}
 	assert_eq!(seen, vec![0, 1], "both formats must reach their own route");
 	for _ in 0..4 {
-		if f.store
-			.run(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.phase()
-			.as_str() == "COMPLETED"
+		if aidash_server::database::test_root(async |outside| {
+			f.store.run(outside, &TEST_FIXTURE, run.id).await
+		})
+		.await
+		.unwrap()
+		.phase()
+		.as_str() == "COMPLETED"
 		{
 			break;
 		}
 		assert!(worker.worker_once().await.unwrap());
 	}
 	assert_eq!(
-		f.store
-			.run(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.phase()
-			.as_str(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.phase()
+		.as_str(),
 		"COMPLETED"
 	);
 }
@@ -786,12 +797,14 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 		"model request did not include the accepted run media"
 	);
 	assert_eq!(
-		f.store
-			.run(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.phase()
-			.as_str(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.phase()
+		.as_str(),
 		"TOOL_CALL"
 	);
 	let (status, correction) = common::post(
@@ -804,12 +817,14 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 	assert_eq!(status, 200, "{correction}");
 	assert!(worker.worker_once().await.unwrap());
 	assert_eq!(
-		f.store
-			.run(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.phase()
-			.as_str(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.phase()
+		.as_str(),
 		"THINKING"
 	);
 	assert!(worker.worker_once().await.unwrap());
@@ -823,24 +838,27 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 		"{retried_types:?}"
 	);
 	for _ in 0..4 {
-		if f.store
-			.run(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.phase()
-			.as_str() == "COMPLETED"
+		if aidash_server::database::test_root(async |outside| {
+			f.store.run(outside, &TEST_FIXTURE, run.id).await
+		})
+		.await
+		.unwrap()
+		.phase()
+		.as_str() == "COMPLETED"
 		{
 			break;
 		}
 		assert!(worker.worker_once().await.unwrap());
 	}
 	assert_eq!(
-		f.store
-			.run(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.phase()
-			.as_str(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.phase()
+		.as_str(),
 		"COMPLETED"
 	);
 	let member = token.clone();
@@ -935,7 +953,11 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 			break;
 		}
 	}
-	let final_member_run = f.store.run(&TEST_FIXTURE, member_run.id).await.unwrap();
+	let final_member_run = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, member_run.id).await
+	})
+	.await
+	.unwrap();
 	// With no count cap both messages fit one request: nothing is deferred
 	// and no media-only observation is retried (#1168 decision 12).
 	assert!(
@@ -954,33 +976,38 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 		.fetch_optional(f.store.pool.fixture_driver())
 		.await
 		.unwrap(),
-		f.store
-			.task(&TEST_FIXTURE, final_member_run.task_id)
-			.await
-			.unwrap()
-			.status
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.task(outside, &TEST_FIXTURE, final_member_run.task_id)
+			.await)
+		.await
+		.unwrap()
+		.status
 	);
 	assert_eq!(media_batches[0], expected_urls);
 	// The Run finishes the step that answered the media.
 	for _ in 0..4 {
-		if f.store
-			.run(&TEST_FIXTURE, member_run.id)
-			.await
-			.unwrap()
-			.phase()
-			.as_str() == "COMPLETED"
+		if aidash_server::database::test_root(async |outside| {
+			f.store.run(outside, &TEST_FIXTURE, member_run.id).await
+		})
+		.await
+		.unwrap()
+		.phase()
+		.as_str() == "COMPLETED"
 		{
 			break;
 		}
 		assert!(worker.worker_once().await.unwrap());
 	}
 	assert_eq!(
-		f.store
-			.run(&TEST_FIXTURE, member_run.id)
-			.await
-			.unwrap()
-			.phase()
-			.as_str(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, member_run.id)
+			.await)
+		.await
+		.unwrap()
+		.phase()
+		.as_str(),
 		"COMPLETED"
 	);
 	Box::pin(verify_audio_batches(
@@ -1643,14 +1670,14 @@ async fn visible_thread_attachment_is_replayed_at_its_tool_result(
 		);
 	}
 
-	let observed_run = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|item| item.id == run.id)
-		.unwrap();
+	let observed_run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|item| item.id == run.id)
+	.unwrap();
 	assert_eq!(observed_run.context.media_inferred_seq, 0);
 	assert!(
 		observed_run.context.history.iter().any(|entry| matches!(
@@ -1725,14 +1752,14 @@ async fn visible_thread_attachment_is_replayed_at_its_tool_result(
 			.to_string()
 			.contains(&base64::engine::general_purpose::STANDARD.encode(PNG))
 	);
-	let peer_run = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.task_id.to_string() == task["id"].as_str().unwrap())
-		.unwrap();
+	let peer_run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id.to_string() == task["id"].as_str().unwrap())
+	.unwrap();
 	let selected_id = selected_thread_requests
 		.attachment
 		.lock()
@@ -1742,7 +1769,11 @@ async fn visible_thread_attachment_is_replayed_at_its_tool_result(
 	let mut ready = false;
 	for _ in 0..10 {
 		worker.worker_once().await.unwrap();
-		let current = f.store.run(&TEST_FIXTURE, peer_run.id).await.unwrap();
+		let current = aidash_server::database::test_root(async |outside| {
+			f.store.run(outside, &TEST_FIXTURE, peer_run.id).await
+		})
+		.await
+		.unwrap();
 		if let aidash_server::domain::RunState::Thinking(state) = &current.state
 			&& !state.selected_media.is_empty()
 		{
@@ -1928,7 +1959,11 @@ async fn run_tool(f: &Federation, run: Uuid, epoch: u64, name: &str, arguments: 
 	// worker may first admit that input before it runs the call.
 	for _ in 0..10 {
 		worker.worker_once().await.unwrap();
-		let saved = f.store.run(&TEST_FIXTURE, run).await.unwrap();
+		let saved = aidash_server::database::test_root(async |outside| {
+			f.store.run(outside, &TEST_FIXTURE, run).await
+		})
+		.await
+		.unwrap();
 		if let Some(result) = json!(saved.context)["history"]
 			.as_array()
 			.unwrap()
@@ -1940,7 +1975,11 @@ async fn run_tool(f: &Federation, run: Uuid, epoch: u64, name: &str, arguments: 
 			return result;
 		}
 	}
-	let saved = f.store.run(&TEST_FIXTURE, run).await.unwrap();
+	let saved = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run).await
+	})
+	.await
+	.unwrap();
 	panic!(
 		"missing result of {call}: phase {:?}, error {:?}",
 		saved.phase(),
@@ -2084,14 +2123,14 @@ async fn an_agents_message_with_files_is_sent_by_the_agent(
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let run = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.thread_id.to_string() == thread)
-		.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.thread_id.to_string() == thread)
+	.unwrap();
 	let agent = run.executor_subject(f.config.deployment.as_str());
 	let (status, area) = common::get(
 		&app,

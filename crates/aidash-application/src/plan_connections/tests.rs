@@ -1602,15 +1602,11 @@ async fn rejected_refreshes_discard_tokens_and_ask_for_reconnection() {
 	// A reconnection stored its grant and has not committed its pin yet: the
 	// discard, which destroys before it commits, must leave that grant alone.
 	let connecting = Tokens::seal(&issued("access-2", "refresh-2", None));
+	let before = only_row(&fixture).await.secret_resource;
 	crate::OutsideTx::test_root(async |outside| {
 		fixture
 			.store
-			.add_version(
-				outside,
-				TENANT,
-				&only_row(&fixture).await.secret_resource,
-				&connecting,
-			)
+			.add_version(outside, TENANT, &before, &connecting)
 			.await
 	})
 	.await

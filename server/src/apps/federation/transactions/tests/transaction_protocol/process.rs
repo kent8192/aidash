@@ -398,11 +398,25 @@ async fn real_server_sigkill_at_durable_cut(
 						assert!(matches!(revision, 0 | 1));
 						if revision == 1 {
 							assert_eq!(
-								a.f.store.thread(&TEST_FIXTURE, wa).await.unwrap().revision,
+								aidash_server::database::test_root(async |outside| a
+									.f
+									.store
+									.thread(outside, &TEST_FIXTURE, wa)
+									.await)
+								.await
+								.unwrap()
+								.revision,
 								1
 							);
 							assert_eq!(
-								b.f.store.thread(&TEST_FIXTURE, wb).await.unwrap().revision,
+								aidash_server::database::test_root(async |outside| b
+									.f
+									.store
+									.thread(outside, &TEST_FIXTURE, wb)
+									.await)
+								.await
+								.unwrap()
+								.revision,
 								1
 							);
 						}
@@ -468,12 +482,14 @@ async fn real_server_sigkill_at_durable_cut(
 	for (node, thread) in [(&a, wa), (&b, wb)] {
 		let expected = i64::from(!abort);
 		assert_eq!(
-			node.f
+			aidash_server::database::test_root(async |outside| node
+				.f
 				.store
-				.thread(&TEST_FIXTURE, thread)
-				.await
-				.unwrap()
-				.revision,
+				.thread(outside, &TEST_FIXTURE, thread)
+				.await)
+			.await
+			.unwrap()
+			.revision,
 			expected
 		);
 		assert_eq!(node.get(&format!("/api/threads/{thread}")).await.0, 200);

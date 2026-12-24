@@ -52,12 +52,20 @@ impl Repository {
 }
 #[async_trait]
 impl ScopedCancellationRepository for Repository {
-	async fn remote_grant(&self, run: &aidash_domain::RunMetadata) -> Result<bool> {
+	async fn remote_grant(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		run: &aidash_domain::RunMetadata,
+	) -> Result<bool> {
 		assert_eq!(run.id, id(1));
 		self.record("remote_grant")?;
 		Ok(self.remote)
 	}
-	async fn local_grant(&self, run: &aidash_domain::RunMetadata) -> Result<bool> {
+	async fn local_grant(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		run: &aidash_domain::RunMetadata,
+	) -> Result<bool> {
 		assert_eq!(run.task_id, id(2));
 		self.record("local_grant")?;
 		Ok(self.local)

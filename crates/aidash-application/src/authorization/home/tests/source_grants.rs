@@ -508,7 +508,7 @@ async fn invalid_preparation_never_opens_authority_or_persists(#[case] invalid: 
 		_ => panic!("unknown invalid input"),
 	}
 	assert!(
-		matches!(use_case::prepare(&repository,task().id,input).await,Err(Error::Invalid(ref text)) if text=="invalid remote grant destination or lifetime")
+		matches!(crate::OutsideTx::test_root(async |outside| use_case::prepare(outside, &repository,task().id,input).await).await,Err(Error::Invalid(ref text)) if text=="invalid remote grant destination or lifetime")
 	);
 	assert!(repository.repository.calls().is_empty());
 }
@@ -517,7 +517,7 @@ async fn invalid_preparation_never_opens_authority_or_persists(#[case] invalid: 
 async fn preparation_inherits_original_authority_before_checking_assignment() {
 	let repository = SourceRepository::new();
 	assert!(
-		matches!(use_case::prepare(&repository,task().id,input()).await,Err(Error::Conflict(ref text)) if text=="task is already assigned")
+		matches!(crate::OutsideTx::test_root(async |outside| use_case::prepare(outside, &repository,task().id,input()).await).await,Err(Error::Conflict(ref text)) if text=="task is already assigned")
 	);
 	assert_eq!(
 		repository.repository.calls(),
@@ -536,7 +536,14 @@ async fn subnode_tasks_cannot_prepare_a_remote_grant() {
 	repository.task.status = TaskStatus::Open;
 	repository.subnode_thread = true;
 	assert!(matches!(
-		use_case::prepare(&repository, task().id, input()).await,
+		crate::OutsideTx::test_root(async |outside| use_case::prepare(
+			outside,
+			&repository,
+			task().id,
+			input()
+		)
+		.await)
+		.await,
 		Err(Error::RemoteExecutionRefused(
 			aidash_domain::federation::execution::Refusal::SubnodeDelegation
 		))
@@ -551,7 +558,7 @@ async fn a_long_delegation_chain_is_not_refused_for_its_length() {
 	repository.subjects = (0..64).map(|n| format!("subject-{n}")).collect();
 	// #1012, ADR 0143: chains are not capped; any refusal comes from authority.
 	assert!(!matches!(
-		use_case::prepare(&repository, task().id, input()).await,
+		crate::OutsideTx::test_root(async |outside| use_case::prepare(outside, &repository, task().id, input()).await).await,
 		Err(Error::Invalid(ref text)) if text.contains("depth")
 	));
 }
@@ -562,7 +569,14 @@ async fn non_agent_executor_is_rejected_before_disclosure() {
 	repository.task.status = TaskStatus::Open;
 	repository.bundle.subjects.values_mut().next().unwrap().kind = SubjectKind::User;
 	assert!(matches!(
-		use_case::prepare(&repository, task().id, input()).await,
+		crate::OutsideTx::test_root(async |outside| use_case::prepare(
+			outside,
+			&repository,
+			task().id,
+			input()
+		)
+		.await)
+		.await,
 		Err(Error::RemoteExecutionRefused(
 			aidash_domain::federation::execution::Refusal::InvalidExecutor
 		))
@@ -580,9 +594,11 @@ async fn non_agent_executor_is_rejected_before_disclosure() {
 async fn already_revoked_grant_has_no_second_revocation_event() {
 	let mut repository = SourceRepository::new();
 	repository.current.as_mut().unwrap().revoked = true;
-	let prepared = use_case::revoke(&repository, task().id, Uuid::from_u128(4))
-		.await
-		.unwrap();
+	let prepared = crate::OutsideTx::test_root(async |outside| {
+		use_case::revoke(outside, &repository, task().id, Uuid::from_u128(4)).await
+	})
+	.await
+	.unwrap();
 	assert!(prepared.revoked);
 	assert!(
 		!repository
@@ -603,10 +619,16 @@ async fn already_revoked_grant_has_no_second_revocation_event() {
 async fn first_revocation_writes_under_its_lock_before_event_and_commit() {
 	let repository = SourceRepository::new();
 	assert!(
-		use_case::revoke(&repository, task().id, Uuid::from_u128(4))
-			.await
-			.unwrap()
-			.revoked
+		crate::OutsideTx::test_root(async |outside| use_case::revoke(
+			outside,
+			&repository,
+			task().id,
+			Uuid::from_u128(4)
+		)
+		.await)
+		.await
+		.unwrap()
+		.revoked
 	);
 	let calls = repository.repository.calls();
 	let write = calls.iter().position(|c| c == "revoke_locked").unwrap();
@@ -621,7 +643,14 @@ async fn revoked_live_authority_is_not_retried_as_a_revision_race() {
 	let mut repository = SourceRepository::new();
 	repository.live = false;
 	assert!(matches!(
-		use_case::description(&repository, &receiver(), Uuid::from_u128(4)).await,
+		crate::OutsideTx::test_root(async |outside| use_case::description(
+			outside,
+			&repository,
+			&receiver(),
+			Uuid::from_u128(4)
+		)
+		.await)
+		.await,
 		Err(Error::Forbidden)
 	));
 	assert_eq!(
@@ -674,7 +703,14 @@ async fn unavailable_saved_credentials_are_forbidden_without_retries() {
 	let mut repository = SourceRepository::new();
 	repository.saved_unauthorized = true;
 	assert!(matches!(
-		use_case::description(&repository, &receiver(), Uuid::from_u128(4)).await,
+		crate::OutsideTx::test_root(async |outside| use_case::description(
+			outside,
+			&repository,
+			&receiver(),
+			Uuid::from_u128(4)
+		)
+		.await)
+		.await,
 		Err(Error::Forbidden)
 	));
 	assert_eq!(
@@ -688,7 +724,14 @@ async fn hidden_source_reads_are_rejected_before_receiver_callback() {
 	let mut repository = SourceRepository::new();
 	repository.hidden_reads = true;
 	assert!(matches!(
-		use_case::description(&repository, &receiver(), Uuid::from_u128(4)).await,
+		crate::OutsideTx::test_root(async |outside| use_case::description(
+			outside,
+			&repository,
+			&receiver(),
+			Uuid::from_u128(4)
+		)
+		.await)
+		.await,
 		Err(Error::Forbidden)
 	));
 	assert!(
@@ -776,14 +819,18 @@ async fn a_continuing_grant_keeps_its_builtin_memory_after_the_inspection_expire
 	let mut repository = SourceRepository::new();
 	repository.current.as_mut().unwrap().inspection = json!(saved);
 	repository.inspected = Some(saved.clone());
-	use_case::description(&repository, &receiver(), Uuid::from_u128(4))
-		.await
-		.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		use_case::description(outside, &repository, &receiver(), Uuid::from_u128(4)).await
+	})
+	.await
+	.unwrap();
 	repository.inspected = Some(served);
 	tokio::time::advance(std::time::Duration::from_secs(31)).await;
-	let (_scope, description) = use_case::description(&repository, &receiver(), Uuid::from_u128(4))
-		.await
-		.unwrap();
+	let (_scope, description) = crate::OutsideTx::test_root(async |outside| {
+		use_case::description(outside, &repository, &receiver(), Uuid::from_u128(4)).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(inspections(&repository), 2);
 	// The receiver matches these bytes with the ones its Run pinned.
 	assert_eq!(json!(description.inspection), json!(saved));
@@ -808,7 +855,14 @@ async fn a_fresh_inspection_refuses_other_builtin_memory_pins(
 	repository.unadmitted = unadmitted;
 	repository.inspected = Some(inspection_with_memory(|_| {}));
 	assert!(matches!(
-		use_case::description(&repository, &receiver(), Uuid::from_u128(4)).await,
+		crate::OutsideTx::test_root(async |outside| use_case::description(
+			outside,
+			&repository,
+			&receiver(),
+			Uuid::from_u128(4)
+		)
+		.await)
+		.await,
 		Err(Error::Forbidden)
 	));
 	assert_eq!(inspections(&repository), 1);

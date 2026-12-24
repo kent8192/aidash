@@ -277,7 +277,10 @@ pub(crate) async fn verify_operation(
 		return Err(Error::Forbidden);
 	}
 	input.validate()?;
+	// Read before the lease, which keeps the token until it ends.
+	let evidence = evidence(outside, &f, &input).await;
 	let (access, description) = super::admission::leaf_lease(
+		outside,
 		&f,
 		&admitted.receiver.node,
 		&source,
@@ -289,42 +292,41 @@ pub(crate) async fn verify_operation(
 		if description.semantic.disabled() {
 			return Err(Error::RemoteSemantic(Failure::Configuration));
 		}
-		verify_in(outside, &f, &description, &input).await?;
+		evidence?.supports(&description.semantic, &input)?;
 		Ok(true)
 	}
 	.await;
 	access.finish(result).await
 }
 
-pub(crate) async fn verify_in(
+/// What this Node durably holds of `input` and the Run it was admitted for.
+pub(crate) async fn evidence(
 	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
-	description: &crate::authorization::remote::Description,
 	input: &Operation,
-) -> Result<()> {
-	// The receiver durably fixed these inputs before asking Home. Home cannot
-	// substitute a different query, step, budget, or admission in a callback.
+) -> Result<OperationEvidence> {
 	let scope = f.store.run_tenancy(outside, input.admission_id).await?;
-	let record = journal::bound(outside, &f.store, &scope, input, &description.semantic).await?;
-	if record.digest != input.digest()? {
-		return Err(Error::Forbidden);
-	}
+	let record = crate::bootstrap::semantic_journal_repository(&f.store, scope.clone())
+		.bound(outside, input.id)
+		.await?;
 	let run = f.store.run(outside, &scope, input.admission_id).await?;
-	if run.step != input.boundary.step {
-		return Err(Error::Forbidden);
-	}
 	let inputs = f.store.run_inputs(outside, &scope, run.id).await?;
-	for required in &input.inputs {
-		if !inputs.iter().any(|i| {
-			i.seq == required.sequence
-				&& i.message_id == Some(required.id)
-				&& crate::semantic::service::content_digest(&i.content) == required.digest
-		}) {
-			return Err(Error::Forbidden);
-		}
-	}
-	Ok(())
+	Ok(OperationEvidence {
+		record,
+		step: run.step,
+		inputs: inputs
+			.into_iter()
+			.map(|input| StoredInput {
+				sequence: input.seq,
+				message: input.message_id,
+				digest: crate::semantic::service::content_digest(&input.content),
+			})
+			.collect(),
+	})
 }
+
+use aidash_application::ports::generation::protocol::{OperationEvidence, StoredInput};
+use aidash_application::ports::semantic::remote_journal::JournalRepository as _;
 
 use reinhardt::query::QueryStatementBuilder as _;
 

@@ -373,7 +373,7 @@ async fn revoking_a_credential_in_use_is_refused_at_the_limit(#[future] endpoint
 	.await
 	.unwrap();
 	// A running step keeps its credential shared as well as the policy.
-	let mut step = pool.begin(&TEST_FIXTURE).await.unwrap();
+	let mut step = pool.begin_elsewhere(&TEST_FIXTURE).await.unwrap();
 	aidash_server::database::lock_order::query_all(
 		step.as_mut(),
 		aidash_server::database::lock_order::LockResource::AuthorizationCredentials,

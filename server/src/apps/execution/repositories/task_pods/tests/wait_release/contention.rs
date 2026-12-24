@@ -146,7 +146,12 @@ impl Queue {
 		let creator = rig
 			.insert_run(root.id, aidash_domain::tool::conductor::ID, "WAITING", None)
 			.await;
-		let creator = rig.store.run(&rig.scope, creator).await.unwrap().metadata();
+		let creator = crate::database::test_root(async |outside| {
+			rig.store.run(outside, &rig.scope, creator).await
+		})
+		.await
+		.unwrap()
+		.metadata();
 		// Inserting a synthetic Conductor Run skips the Card transition that
 		// lets a nested Thread inherit its parent through inherit_card_thread.
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
@@ -205,7 +210,12 @@ impl Queue {
 		let run = rig
 			.insert_run_in(thread, task.id, "reader", "TOOL_CALL", Some(Uuid::new_v4()))
 			.await;
-		let reader = rig.store.run(&rig.scope, run).await.unwrap().metadata();
+		let reader = crate::database::test_root(async |outside| {
+			rig.store.run(outside, &rig.scope, run).await
+		})
+		.await
+		.unwrap()
+		.metadata();
 		let sibling = running(&rig.store, &rig.scope, thread, None).await.id;
 		let (identity, subjects) = super::super::machines::grant(&rig.store, &reader).await;
 		Self {
@@ -349,12 +359,15 @@ impl Queue {
 	}
 
 	async fn sibling_status(&self) -> TaskStatus {
-		self.rig
-			.store
-			.task(&self.rig.scope, self.sibling)
-			.await
-			.unwrap()
-			.status
+		crate::database::test_root(async |outside| {
+			self.rig
+				.store
+				.task(outside, &self.rig.scope, self.sibling)
+				.await
+		})
+		.await
+		.unwrap()
+		.status
 	}
 }
 

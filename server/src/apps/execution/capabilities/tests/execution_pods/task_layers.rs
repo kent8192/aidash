@@ -359,14 +359,14 @@ async fn only_a_person_discards_an_unsaved_layer_and_a_read_names_who_and_when(#
 		)
 		.await;
 	assert_eq!(status, 200, "{delegated}");
-	let reader =
-		p.f.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| run.task_id.to_string() == second["id"].as_str().unwrap())
-			.unwrap();
+	let reader = aidash_server::database::test_root(async |outside| {
+		p.f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id.to_string() == second["id"].as_str().unwrap())
+	.unwrap();
 	p.runner.script([call(
 		"file_read",
 		json!({"path":"layer.txt","task":ended.run.task_id.to_string()}),
@@ -566,7 +566,11 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(#[future
 	// Start the command deadline after the participant receives its Layer.
 	let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
 	loop {
-		let current = p.f.store.run(&TEST_FIXTURE, old_run).await.unwrap();
+		let current = aidash_server::database::test_root(async |outside| {
+			p.f.store.run(outside, &TEST_FIXTURE, old_run).await
+		})
+		.await
+		.unwrap();
 		if current.recovery.team_wait {
 			assert_eq!(p.runner.calls("/v2/commands/submit"), 1);
 			break;
@@ -679,7 +683,11 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(#[future
 			break owner;
 		}
 		if tokio::time::Instant::now() >= deadline {
-			let runs = p.f.store.runs(&TEST_FIXTURE).await.unwrap();
+			let runs = aidash_server::database::test_root(async |outside| {
+				p.f.store.runs(outside, &TEST_FIXTURE).await
+			})
+			.await
+			.unwrap();
 			panic!(
 				"the Layer stayed with the stopped Task: {:?}",
 				runs.iter()
@@ -797,14 +805,14 @@ async fn a_task_waits_for_room_naming_the_holder_until_the_ended_layer_is_releas
 		)
 		.await;
 	assert_eq!(status, 200, "{delegated}");
-	let second_run =
-		p.f.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| run.task_id == second)
-			.unwrap();
+	let second_run = aidash_server::database::test_root(async |outside| {
+		p.f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id == second)
+	.unwrap();
 	let second_input = json!({"idempotency_key":Uuid::new_v4(),"command":"echo second","expected_revision":1,"timeout_seconds":30});
 	let (status, refused) = p.shell(second_run.id, second_input.clone()).await;
 	assert_eq!(status, 503, "{refused}");
@@ -935,8 +943,7 @@ async fn delegate_task_in_new_thread(p: &Pod, title: &str) -> aidash_server::dom
 		)
 		.await;
 	assert_eq!(status, 200, "{delegated}");
-	p.f.store
-		.runs(&TEST_FIXTURE)
+	aidash_server::database::test_root(async |outside| p.f.store.runs(outside, &TEST_FIXTURE).await)
 		.await
 		.unwrap()
 		.into_iter()

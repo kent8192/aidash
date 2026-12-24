@@ -1513,7 +1513,11 @@ async fn marketplace_copy_is_local_and_recall_survives_disconnect(
 	let authorization = aidash_server::authorization::Authorization {
 		pool: runtime.store.pool.clone(),
 	};
-	let mut snapshot = authorization.snapshot("acme").await.unwrap();
+	let mut snapshot = aidash_server::database::test_root(async |outside| {
+		authorization.snapshot(outside, "acme").await
+	})
+	.await
+	.unwrap();
 	let node = support::default_node(&runtime.store, "acme").await;
 	let agent_subject = aidash_domain::qualified_agent(&node, &entry.id, &entry.version);
 	snapshot
@@ -1643,7 +1647,11 @@ async fn marketplace_copy_is_local_and_recall_survives_disconnect(
 		matches!(rejected, Err(aidash_server::Error::Forbidden)),
 		"{rejected:?}"
 	);
-	let runs = runtime.store.runs(&scope).await.unwrap();
+	let runs = aidash_server::database::test_root(async |outside| {
+		runtime.store.runs(outside, &scope).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(runs.iter().filter(|run| run.task_id == first.id).count(), 1);
 	assert!(!runs.iter().any(|run| run.task_id == second.id));
 	assert_eq!(

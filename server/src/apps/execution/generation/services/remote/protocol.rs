@@ -8,12 +8,14 @@ use aidash_application::federation::inbound::Admitted;
 use aidash_application::generation::protocol;
 
 pub(crate) async fn reserve(
+	outside: &mut aidash_application::OutsideTx,
 	f: Federation,
 	admitted: Admitted,
 	input: Input,
 ) -> Result<Vec<Reserved>> {
 	let source = &admitted.sender.to_string();
 	protocol::reserve(
+		outside,
 		&crate::bootstrap::generation_protocol_receiver(&f, admitted.receiver.node.clone()),
 		source,
 		input,
@@ -29,6 +31,7 @@ pub(crate) async fn verify(
 ) -> Result<bool> {
 	let source = &admitted.sender.to_string();
 	protocol::verify(
+		outside,
 		&crate::bootstrap::generation_protocol_receiver(&f, admitted.receiver.node.clone()),
 		&crate::bootstrap::generation_protocol_repository(&f.store),
 		&crate::bootstrap::generation_dispatch_repository(

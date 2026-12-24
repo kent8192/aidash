@@ -271,19 +271,32 @@ impl<'a> ConsumerRunReader<'a> {
 	}
 
 	/// Open the consumer's access and the Thread it works in.
-	async fn access(&self, tenant: &str, consumer: Uuid) -> Result<(Access, Uuid)> {
+	async fn access<'o>(
+		&self,
+		outside: &'o mut aidash_application::OutsideTx,
+		tenant: &str,
+		consumer: Uuid,
+	) -> Result<(native::Open<'o, Access>, Uuid)> {
 		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
-		let run = self.f.store.run(&scope, consumer).await?;
+		let run = self.f.store.run(outside, &scope, consumer).await?;
 		let access = match &self.authority {
-			Authority::Grant => {
-				super::super::super::super::access_for_run(&self.f.store, &run.metadata(), false)
-					.await?
-					.ok_or(Error::ForbiddenBecause(
-						aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
-					))?
-			}
+			Authority::Grant => super::super::super::super::access_for_run(
+				outside,
+				&self.f.store,
+				&run.metadata(),
+				false,
+			)
+			.await?
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
+			))?,
 			#[cfg(test)]
-			Authority::Subject(subject) => Access::begin(&self.f.store, subject).await?,
+			Authority::Subject(subject) => {
+				native::Open::with(outside, async || {
+					Access::begin(&self.f.store, subject).await
+				})
+				.await?
+			}
 		};
 		Ok((access, run.thread_id))
 	}
@@ -297,7 +310,7 @@ impl<'a> ConsumerRunReader<'a> {
 		consumer: Uuid,
 		files: &'f [ItemFile],
 	) -> Result<(Vec<(Found, Option<&'f DeliverableBinding>)>, ReadPlaces)> {
-		let (mut access, thread) = self.access(tenant, consumer).await?;
+		let (mut access, thread) = self.access(outside, tenant, consumer).await?;
 		let looked: Result<(Option<ThreadSpace>, Vec<Sighting<'f>>)> = async {
 			let space = ThreadSpace::of(&mut access, tenant, thread, files).await?;
 			let mut lookups = Vec::with_capacity(files.len());

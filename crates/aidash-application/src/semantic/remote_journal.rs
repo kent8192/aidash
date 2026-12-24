@@ -53,12 +53,17 @@ pub async fn bound(
 	binding: &Binding,
 ) -> Result<Record> {
 	let record = repository.bound(outside, operation.id).await?;
+	matches(&record, operation, binding)?;
+	Ok(record)
+}
+/// The record belongs to this very operation and memory binding.
+pub fn matches(record: &Record, operation: &Operation, binding: &Binding) -> Result<()> {
 	if record.digest != operation.digest()?
 		|| record.binding != json!({"operation":operation,"semantic":binding})
 	{
 		return Err(Error::Forbidden);
 	};
-	Ok(record)
+	Ok(())
 }
 pub async fn claim(
 	repository: &dyn JournalRepository,

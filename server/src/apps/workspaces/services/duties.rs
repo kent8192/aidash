@@ -1328,7 +1328,7 @@ pub async fn pass(
 			claim_deletions, finish_deletion,
 		};
 		for job in claim_deletions(outside, &f.store.pool, now).await? {
-			match store.delete(&job.tenant, job.id).await {
+			match store.delete(outside, &job.tenant, job.id).await {
 				Ok(()) => finish_deletion(outside, &f.store.pool, job).await?,
 				Err(error) => {
 					tracing::warn!(%error, trigger = %job.id, "retrying webhook key deletion later")
@@ -1337,7 +1337,7 @@ pub async fn pass(
 		}
 	}
 	async {
-		for ended in repository::ended(&f.store.pool, 256).await? {
+		for ended in repository::ended(outside, &f.store.pool, 256).await? {
 			match settle(outside, f, &ended, now).await {
 				Ok(true) => report.settled += 1,
 				Ok(false) => {}
@@ -1363,7 +1363,7 @@ pub async fn pass(
 		let mut handled = 0;
 		let mut after = None;
 		'pages: loop {
-			let page = repository::due(&f.store.pool, now, after, BATCH as u64).await?;
+			let page = repository::due(outside, &f.store.pool, now, after, BATCH as u64).await?;
 			let last_page = page.len() < BATCH;
 			for (tenant, id, fire_at) in page {
 				after = Some((fire_at, id));
@@ -1460,11 +1460,10 @@ async fn dispatch_node_handoffs(
 			{
 				return Ok(());
 			}
-			let access = crate::database::native::Open::with_some(outside, async || {
-				crate::authorization::execution::proof_for_run(&f.store, &run.metadata()).await
-			})
-			.await?
-			.ok_or(Error::Forbidden)?;
+			let access =
+				crate::authorization::execution::proof_for_run(outside, &f.store, &run.metadata())
+					.await?
+					.ok_or(Error::Forbidden)?;
 			let identity = access.identity.clone();
 			access.finish(Ok(())).await?;
 			let repository = crate::apps::identity::repositories::home_execution::Repository {

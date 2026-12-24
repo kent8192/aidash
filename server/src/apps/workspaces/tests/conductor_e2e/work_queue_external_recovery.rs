@@ -468,11 +468,19 @@ async fn member_runs_for_seat(s: &Scenario, seat: &str) -> Vec<(Task, Run)> {
 		.await
 		.unwrap();
 	let mut matched = Vec::new();
-	for run in store.runs(&TEST_FIXTURE).await.unwrap() {
+	for run in
+		aidash_server::database::test_root(async |outside| store.runs(outside, &TEST_FIXTURE).await)
+			.await
+			.unwrap()
+	{
 		if run.id == s.run || !child_threads.contains(&run.thread_id) {
 			continue;
 		}
-		let task = store.task(&TEST_FIXTURE, run.task_id).await.unwrap();
+		let task = aidash_server::database::test_root(async |outside| {
+			store.task(outside, &TEST_FIXTURE, run.task_id).await
+		})
+		.await
+		.unwrap();
 		if task.title == seat || task.description.contains(&marker) {
 			matched.push((task, run));
 		}
@@ -533,12 +541,14 @@ async fn item_completion_message_exists(s: &Scenario, item_task: &Task, attempt:
 async fn exhaust_run_lease_recovery(s: &Scenario, target_run_id: Uuid) {
 	let worker = harness_for(&s.runtime);
 	for _ in 0..40 {
-		let current = s
-			.runtime
-			.store
-			.run(&TEST_FIXTURE, target_run_id)
-			.await
-			.unwrap();
+		let current = aidash_server::database::test_root(async |outside| {
+			s.runtime
+				.store
+				.run(outside, &TEST_FIXTURE, target_run_id)
+				.await
+		})
+		.await
+		.unwrap();
 		if current.phase() == RunPhase::Failed {
 			return;
 		}
@@ -581,12 +591,14 @@ async fn exhaust_run_lease_recovery(s: &Scenario, target_run_id: Uuid) {
 		}
 		let _ = Box::pin(worker.worker_once()).await.unwrap();
 	}
-	let current = s
-		.runtime
-		.store
-		.run(&TEST_FIXTURE, target_run_id)
-		.await
-		.unwrap();
+	let current = aidash_server::database::test_root(async |outside| {
+		s.runtime
+			.store
+			.run(outside, &TEST_FIXTURE, target_run_id)
+			.await
+	})
+	.await
+	.unwrap();
 	panic!(
 		"run {target_run_id} did not fail after lease recovery exhaustion: phase={:?} recoveries={}",
 		current.phase(),
@@ -605,7 +617,11 @@ async fn assert_undelivered_blockage_visible(
 		0,
 		"must not credit a deliver event without ledger delivery: {item}"
 	);
-	let conductor_run = s.runtime.store.run(&TEST_FIXTURE, s.run).await.unwrap();
+	let conductor_run = aidash_server::database::test_root(async |outside| {
+		s.runtime.store.run(outside, &TEST_FIXTURE, s.run).await
+	})
+	.await
+	.unwrap();
 	assert!(
 		!conductor_run.phase().is_terminal(),
 		"Conductor must not complete while delivery to {recipient} is undelivered"
@@ -981,12 +997,15 @@ async fn exhausted_collector_holds_outstanding_delivery_across_restart_while_sib
 	.unwrap();
 	tx.commit().await.unwrap();
 	exhaust_run_lease_recovery(&scenario, dead_collector_run_id).await;
-	let dead_collector = scenario
-		.runtime
-		.store
-		.run(&TEST_FIXTURE, dead_collector_run_id)
-		.await
-		.unwrap();
+	let dead_collector = aidash_server::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run(outside, &TEST_FIXTURE, dead_collector_run_id)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(dead_collector.phase(), RunPhase::Failed);
 
 	// Act 2: Release p1 (bound to dead collector) and healthy sibling s1.
@@ -1030,12 +1049,15 @@ async fn exhausted_collector_holds_outstanding_delivery_across_restart_while_sib
 	// Verify p1 Item Task completed and keyed completion message exists, independently of ledger.
 	let p1_mid = item_record(&mid_card, PAGES_QUEUE, "p1");
 	let p1_task_id: Uuid = serde_json::from_value(p1_mid["child_task_id"].clone()).unwrap();
-	let p1_task = scenario
-		.runtime
-		.store
-		.task(&TEST_FIXTURE, p1_task_id)
-		.await
-		.unwrap();
+	let p1_task = aidash_server::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.task(outside, &TEST_FIXTURE, p1_task_id)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(p1_task.status, TaskStatus::Completed, "{p1_task:?}");
 	assert!(
 		item_completion_message_exists(&scenario, &p1_task, 1).await,
@@ -1423,13 +1445,16 @@ async fn cancelled_or_missing_collector_blocks_delivery_without_replaying_to_oth
 	.await;
 	assert_eq!(status, 200, "{cancelled_body}");
 	tick_until_eval_pred(&scenario, "collector Run cancelled", 120, || async {
-		scenario
-			.runtime
-			.store
-			.run(&TEST_FIXTURE, collector_run_id)
-			.await
-			.unwrap()
-			.phase() == RunPhase::Cancelled
+		aidash_server::database::test_root(async |outside| {
+			scenario
+				.runtime
+				.store
+				.run(outside, &TEST_FIXTURE, collector_run_id)
+				.await
+		})
+		.await
+		.unwrap()
+		.phase() == RunPhase::Cancelled
 	})
 	.await;
 
@@ -1466,12 +1491,15 @@ async fn cancelled_or_missing_collector_blocks_delivery_without_replaying_to_oth
 	// Verify p1 completed independently but has 0 notices in collector or other_collector ledgers.
 	let p1_item = item_record(&card, PAGES_QUEUE, "p1");
 	let p1_task_id: Uuid = serde_json::from_value(p1_item["child_task_id"].clone()).unwrap();
-	let p1_task = scenario
-		.runtime
-		.store
-		.task(&TEST_FIXTURE, p1_task_id)
-		.await
-		.unwrap();
+	let p1_task = aidash_server::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.task(outside, &TEST_FIXTURE, p1_task_id)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(p1_task.status, TaskStatus::Completed);
 	assert!(item_completion_message_exists(&scenario, &p1_task, 1).await);
 
@@ -1525,12 +1553,15 @@ async fn cancelled_or_missing_collector_blocks_delivery_without_replaying_to_oth
 		"Conductor received the pinned-recipient refusal",
 		200,
 		|| async {
-			let run = scenario
-				.runtime
-				.store
-				.run(&TEST_FIXTURE, scenario.run)
-				.await
-				.unwrap();
+			let run = aidash_server::database::test_root(async |outside| {
+				scenario
+					.runtime
+					.store
+					.run(outside, &TEST_FIXTURE, scenario.run)
+					.await
+			})
+			.await
+			.unwrap();
 			root_tool_result(&run, "topology_apply").is_some_and(|outcome| {
 				outcome
 					.to_string()
@@ -1565,14 +1596,15 @@ async fn cancelled_or_missing_collector_blocks_delivery_without_replaying_to_oth
 		"p1 must never replay to other_collector after topology update or evaluation pass"
 	);
 	assert!(
-		!scenario
+		!aidash_server::database::test_root(async |outside| scenario
 			.runtime
 			.store
-			.run(&TEST_FIXTURE, scenario.run)
-			.await
-			.unwrap()
-			.phase()
-			.is_terminal(),
+			.run(outside, &TEST_FIXTURE, scenario.run)
+			.await)
+		.await
+		.unwrap()
+		.phase()
+		.is_terminal(),
 		"Conductor must not falsely complete with missing collector delivery"
 	);
 }
@@ -1830,14 +1862,17 @@ async fn outside_expert_answers_one_ask_and_ends_leaving_open_ask_blocked_withou
 		"expert ended and open p2 request flagged to Conductor",
 		350,
 		|| async {
-			let expert_done = scenario
-				.runtime
-				.store
-				.run(&TEST_FIXTURE, expert_run_id)
-				.await
-				.unwrap()
-				.phase()
-				.is_terminal();
+			let expert_done = aidash_server::database::test_root(async |outside| {
+				scenario
+					.runtime
+					.store
+					.run(outside, &TEST_FIXTURE, expert_run_id)
+					.await
+			})
+			.await
+			.unwrap()
+			.phase()
+			.is_terminal();
 			let card = scenario.card().await;
 			let p1_done = item_record(&card, PAGES_QUEUE, "p1")["status"] == "completed";
 			let p2_flagged =
@@ -2137,14 +2172,17 @@ async fn outside_expert_multiple_unanswered_asks_flagged_separately_across_resta
 		"expert terminal and both unanswered asks flagged to Conductor",
 		350,
 		|| async {
-			let expert_done = scenario
-				.runtime
-				.store
-				.run(&TEST_FIXTURE, expert_run_id)
-				.await
-				.unwrap()
-				.phase()
-				.is_terminal();
+			let expert_done = aidash_server::database::test_root(async |outside| {
+				scenario
+					.runtime
+					.store
+					.run(outside, &TEST_FIXTURE, expert_run_id)
+					.await
+			})
+			.await
+			.unwrap()
+			.phase()
+			.is_terminal();
 			let card = scenario.card().await;
 			let p1_flagged =
 				expert_wait_is_recorded(item_record(&card, PAGES_QUEUE, "p1"), "expert");
@@ -2432,12 +2470,15 @@ async fn outside_expert_terminal_after_live_lease_recovery_flags_open_ask_withou
 			.unwrap();
 	answer_human(&scenario, crash_hold, "Wake for crash").await;
 	exhaust_run_lease_recovery(&scenario, expert_run_id).await;
-	let failed_expert = scenario
-		.runtime
-		.store
-		.run(&TEST_FIXTURE, expert_run_id)
-		.await
-		.unwrap();
+	let failed_expert = aidash_server::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run(outside, &TEST_FIXTURE, expert_run_id)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(failed_expert.phase(), RunPhase::Failed);
 
 	// Evaluator + worker must detect the failed expert and flag p2 to Conductor.

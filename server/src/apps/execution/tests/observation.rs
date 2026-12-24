@@ -100,7 +100,11 @@ async fn observations_do_not_recursively_embed_the_invocation_journal(
 			.await
 			.unwrap();
 		// Assert
-		let audit = f.store.snapshot(&scope, thread.id).await.unwrap();
+		let audit = aidash_server::database::test_root(async |outside| {
+			f.store.snapshot(outside, &scope, thread.id).await
+		})
+		.await
+		.unwrap();
 		assert!(
 			audit
 				.events
@@ -124,7 +128,11 @@ async fn observations_do_not_recursively_embed_the_invocation_journal(
 			"observation grew recursively: {size}"
 		);
 	}
-	let snapshot = f.store.snapshot(&scope, thread.id).await.unwrap();
+	let snapshot = aidash_server::database::test_root(async |outside| {
+		f.store.snapshot(outside, &scope, thread.id).await
+	})
+	.await
+	.unwrap();
 	let event = snapshot
 		.events
 		.iter()
@@ -323,7 +331,11 @@ async fn observations_do_not_recursively_embed_the_invocation_journal(
 			.await
 			.unwrap();
 	}
-	let recent = f.store.snapshot(&scope, thread.id).await.unwrap();
+	let recent = aidash_server::database::test_root(async |outside| {
+		f.store.snapshot(outside, &scope, thread.id).await
+	})
+	.await
+	.unwrap();
 	assert!(!recent.events.iter().any(|event| event.id == old_event.id));
 	assert!(
 		!recent
@@ -375,7 +387,11 @@ async fn observations_do_not_recursively_embed_the_invocation_journal(
 		)
 		.await
 		.unwrap();
-	let recovered = f.store.run(&scope, run.id).await.unwrap();
+	let recovered = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &scope, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		serde_json::to_value(&recovered.state).unwrap()["data"],
 		serde_json::to_value(&prepared_run.state).unwrap()["data"]

@@ -485,7 +485,11 @@ impl TestEnv {
 		.await
 		.unwrap();
 		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant).unwrap();
-		let run = self.federation.store.run(&scope, row.id).await.unwrap();
+		let run = crate::database::test_root(async |outside| {
+			self.federation.store.run(outside, &scope, row.id).await
+		})
+		.await
+		.unwrap();
 		(thread_id, run)
 	}
 

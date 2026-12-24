@@ -619,6 +619,7 @@ async fn inspection_a_stowed_read_and_restore_sizing_agree_on_every_kind_of_memb
 	assert_eq!(
 		test_root(async |outside| fold::restore_bytes(
 			outside,
+			outside,
 			&draft,
 			&source,
 			&Files::new(),
@@ -798,7 +799,13 @@ async fn a_fold_holds_no_lock_while_it_uploads_and_merges_a_base_published_meanw
 		finish_task(store, rig.scope.clone(), task),
 		async {
 			assert_eq!(
-				rig.store.task(&rig.scope, task).await.unwrap().status,
+				crate::database::test_root(async |outside| rig
+					.store
+					.task(outside, &rig.scope, task)
+					.await)
+				.await
+				.unwrap()
+				.status,
 				aidash_domain::TaskStatus::Completed
 			);
 			advance(&rig, other, &[b"other"]).await;

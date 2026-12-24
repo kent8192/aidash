@@ -47,7 +47,10 @@ pub(in super::super) async fn grant(
 	let authorization = Authorization {
 		pool: store.pool.clone(),
 	};
-	let snapshot = authorization.snapshot("acme").await.unwrap();
+	let snapshot =
+		crate::database::test_root(async |outside| authorization.snapshot(outside, "acme").await)
+			.await
+			.unwrap();
 	let mut bundle = serde_json::to_value(&snapshot.bundle).unwrap();
 	if bundle["subjects"].get(&agent).is_none() {
 		bundle["subjects"][&agent] = json!({"kind": "agent", "node": run.node});
@@ -426,7 +429,11 @@ impl Rig {
 		let authorization = Authorization {
 			pool: self.store.pool.clone(),
 		};
-		let snapshot = authorization.snapshot("acme").await.unwrap();
+		let snapshot = crate::database::test_root(async |outside| {
+			authorization.snapshot(outside, "acme").await
+		})
+		.await
+		.unwrap();
 		let mut bundle = serde_json::to_value(&snapshot.bundle).unwrap();
 		let agents: Vec<_> = bundle["subjects"]
 			.as_object()

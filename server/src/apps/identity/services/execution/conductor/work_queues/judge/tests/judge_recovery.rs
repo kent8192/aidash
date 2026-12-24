@@ -977,7 +977,11 @@ async fn normal_entry_point_retries_55p03_handoff_once_and_settles_via_card_writ
 	.await
 	.unwrap();
 	assert_eq!(stub.0.load(Ordering::SeqCst), 1);
-	let item_task = restarted.store.task(&scope, first).await.unwrap();
+	let item_task = crate::database::test_root(async |outside| {
+		restarted.store.task(outside, &scope, first).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(item_task.status, TaskStatus::Completed);
 }
 
@@ -1087,7 +1091,10 @@ async fn local_no_lease_fast_path_for_goal_none(#[future] database: DatabaseFixt
 	.unwrap();
 	assert_eq!(remaining, 0);
 	check.rollback().await.unwrap();
-	let item_task = fed.store.task(&scope, first).await.unwrap();
+	let item_task =
+		crate::database::test_root(async |outside| fed.store.task(outside, &scope, first).await)
+			.await
+			.unwrap();
 	assert_eq!(item_task.status, TaskStatus::Completed);
 }
 
@@ -1938,10 +1945,13 @@ async fn seed_sibling_card_ready_for_judgment(
 		)
 		.await
 		.unwrap();
-	let claimed = store
-		.claim(scope, t1.id, t1.revision, "alice", agent)
-		.await
-		.unwrap();
+	let claimed = crate::database::test_root(async |outside| {
+		store
+			.claim(outside, scope, t1.id, t1.revision, "alice", agent)
+			.await
+	})
+	.await
+	.unwrap();
 	store
 		.transition(
 			scope,
@@ -3411,7 +3421,11 @@ impl ReaderLayer {
 		store.capabilities = store.capabilities.clone().with_blob_store(Arc::new(
 			aidash_integrations::blob_store::LocalBlobStore::new(blobs.path()).unwrap(),
 		));
-		let space = store.thread(scope, card).await.unwrap().scratch_space_id;
+		let space =
+			crate::database::test_root(async |outside| store.thread(outside, scope, card).await)
+				.await
+				.unwrap()
+				.scratch_space_id;
 		let digests = fixtures::store_blobs(&store, "acme", [b"done".to_vec()]).await;
 		let files = BTreeMap::from([("out.txt".to_owned(), digests[0])]);
 		let base = fixtures::store_version(&store, "acme", space, files, true).await;

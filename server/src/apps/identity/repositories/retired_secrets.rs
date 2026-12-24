@@ -360,12 +360,12 @@ impl ManagedWebhookSecrets for RetiringWebhookSecrets {
 	}
 	async fn disable(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		trigger: Uuid,
 		version: &str,
 	) -> Result<()> {
-		self.inner.disable(tenant, trigger, version).await
+		self.inner.disable(outside, tenant, trigger, version).await
 	}
 	async fn destroy(&self, tenant: &str, trigger: Uuid, version: &str) -> Result<()> {
 		self.inner.destroy(tenant, trigger, version).await

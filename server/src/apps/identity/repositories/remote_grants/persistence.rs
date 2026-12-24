@@ -19,7 +19,7 @@ use aidash_application::{
 use aidash_domain::{
 	Task,
 	federation::{
-		execution::{Inspection, PrepareInput, home::Grant},
+		execution::{Inspection, PrepareInput, home::Grant, node_handoff::NodeHandoff},
 		tool_lists::{FederationToolRequest, ToolList},
 	},
 	identity::execution::ExecutionPrincipal,
@@ -28,6 +28,7 @@ use aidash_domain::{
 	semantic::remote::{Binding, Request},
 };
 use async_trait::async_trait;
+use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
 	Alias, ColumnRef, Expr, ExprTrait as _, OnConflict, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _, SimpleExpr,
@@ -137,51 +138,23 @@ impl SourceAuthorityScope for Scope {
 		HomeScope::require(self, resource, action).await
 	}
 }
+/// The onward route of `task`, if a topology handoff created it.
+async fn handoff(tx: &mut dyn TransactionExecutor, task: Uuid) -> Result<Option<NodeHandoff>> {
+	let value: Option<Option<Value>> = crate::database::native::query_scalar(
+		&Query::select()
+			.column(Alias::new("node_handoff"))
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("id").eq(Expr::value(task)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(tx)
+	.await?;
+	Ok(value.flatten().map(serde_json::from_value).transpose()?)
+}
 #[async_trait]
 impl GrantScope for Scope {
-	async fn node_handoff(
-		&mut self,
-		task: Uuid,
-	) -> Result<Option<aidash_domain::federation::execution::node_handoff::NodeHandoff>> {
-		let value: Option<Value> = crate::database::native::query_scalar(
-			&Query::select()
-				.column(Alias::new("node_handoff"))
-				.from(Alias::new("tasks"))
-				.and_where(Expr::col("id").eq(Expr::value(task)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_one(&mut **self.access.tx)
-		.await?;
-		let handoff: Option<aidash_domain::federation::execution::node_handoff::NodeHandoff> =
-			value.map(serde_json::from_value).transpose()?;
-		if let Some(ref route) = handoff
-			&& route.path.len() > 2
-		{
-			// An onward Grant is usable only while the receiving Run that issued it still holds its parent Grant.
-			let parent_run =
-				crate::apps::execution::repositories::operations::remote_tools::bounding_run(
-					self.access.tx.as_mut(),
-					route.asking_run,
-				)
-				.await?;
-			let run = crate::apps::execution::models::RunInput::read_run(
-				&mut **self.access.tx,
-				parent_run,
-			)
-			.await?;
-			let (parent, _) = Box::pin(crate::authorization::peer::admission::worker_lease(
-				&self.runtime,
-				&run.metadata(),
-			))
-			.await?
-			.ok_or(aidash_application::Error::Forbidden)?;
-			let same_tenant = parent.identity.tenant == self.access.identity.tenant;
-			if !same_tenant {
-				return Err(aidash_application::Error::Forbidden);
-			}
-			parent.finish(Ok(())).await?;
-		}
-		Ok(handoff)
+	async fn node_handoff(&mut self, task: Uuid) -> Result<Option<NodeHandoff>> {
+		handoff(self.access.tx.as_mut(), task).await
 	}
 	async fn require_discoverable_agent(
 		&mut self,
@@ -628,6 +601,48 @@ impl GrantRepository for Repository {
 	fn validation(&self) -> aidash_application::registry::DefinitionValidation {
 		crate::bootstrap::registry_validation_for(&self.runtime.store)
 	}
+	async fn require_onward_parent(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		task: Uuid,
+	) -> Result<()> {
+		let parent =
+			self.runtime
+				.store
+				.pool
+				.scoped_with(outside, &TenancyScope::tenant(tenant)?, async |tx| {
+					let route = handoff(tx.as_mut(), task).await?;
+					let Some(route) = route.filter(|route| route.path.len() > 2) else {
+						return Ok(None);
+					};
+					let run = crate::apps::execution::repositories::operations::remote_tools::bounding_run(
+					tx.as_mut(),
+					route.asking_run,
+				)
+				.await?;
+					crate::apps::execution::models::RunInput::read_run(tx.as_mut(), run)
+						.await
+						.map(Some)
+				})
+				.await?;
+		let Some(run) = parent else {
+			return Ok(());
+		};
+		let (parent, _) = crate::authorization::peer::admission::worker_lease(
+			outside,
+			&self.runtime,
+			&run.metadata(),
+		)
+		.await?
+		.ok_or(crate::Error::Forbidden)?;
+		let held = if parent.identity.tenant == tenant {
+			Ok(())
+		} else {
+			Err(crate::Error::Forbidden)
+		};
+		parent.finish(held).await.map_err(Into::into)
+	}
 	async fn source_begin(&self, outside: &mut aidash_application::OutsideTx) -> Result<Scope> {
 		let Some(crate::authorization::identity::Actor::Subject(identity)) = &self.actor else {
 			return Err(crate::Error::ForbiddenBecause(
@@ -636,14 +651,12 @@ impl GrantRepository for Repository {
 			.into());
 		};
 		let access = if let Some(run) = &self.worker {
-			crate::database::native::Open::with_some(outside, async || {
-				crate::apps::identity::services::execution::access_for_run(
-					&self.runtime.store,
-					run,
-					true,
-				)
-				.await
-			})
+			crate::apps::identity::services::execution::access_for_run(
+				outside,
+				&self.runtime.store,
+				run,
+				true,
+			)
 			.await?
 			.ok_or(crate::Error::ForbiddenBecause(
 				aidash_domain::forbidden::ForbiddenReason::CrossNodeGrantRevoked,

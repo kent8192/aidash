@@ -130,12 +130,12 @@ async fn thread_run_waiting_behind_deletion_cannot_create_an_area(
 ) {
 	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 	let c = Box::pin(capability_fixture).await;
-	let thread =
-		c.f.store
-			.task(&TEST_FIXTURE, c.task)
-			.await
-			.unwrap()
-			.thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		c.f.store.task(outside, &TEST_FIXTURE, c.task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 
 	// Hold the Thread row while the delete request queues first. The later
 	// run request must wait behind it, then observe the committed deletion.
@@ -202,12 +202,12 @@ async fn deleting_a_thread_schedules_the_scratch_wipe_and_closes_its_records(
 	#[future] capability_fixture: CoreFixture,
 ) {
 	let c = Box::pin(capability_fixture).await;
-	let thread =
-		c.f.store
-			.task(&TEST_FIXTURE, c.task)
-			.await
-			.unwrap()
-			.thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		c.f.store.task(outside, &TEST_FIXTURE, c.task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let marker = "This thread will be deleted";
 	source(&c, thread, marker).await;
 	let (status,area)=request(&c.app,&c.token,"POST",&format!("/api/threads/{thread}/agents/research/executions"),json!({"idempotency_key":Uuid::new_v4(),"agent_version":"1.1.0","title":"Thread-bound work","description":"Preserve files"})).await;
@@ -293,12 +293,12 @@ async fn a_node_administrator_deleting_a_thread_stops_its_owners_work(
 ) {
 	// Arrange: alice's execution in her Thread; bob administers its Node.
 	let c = Box::pin(capability_fixture).await;
-	let thread =
-		c.f.store
-			.task(&TEST_FIXTURE, c.task)
-			.await
-			.unwrap()
-			.thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		c.f.store.task(outside, &TEST_FIXTURE, c.task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let (status, area) = request(
 		&c.app,
 		&c.token,

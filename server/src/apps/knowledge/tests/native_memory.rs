@@ -94,7 +94,11 @@ async fn memory_run(
 	})
 	.await
 	.unwrap();
-	let actor = authorization.authenticate(&issued.token).await.unwrap();
+	let actor = aidash_server::database::test_root(async |outside| {
+		authorization.authenticate(outside, &issued.token).await
+	})
+	.await
+	.unwrap();
 	let Actor::Subject(identity) = &actor else {
 		panic!("subject fixture");
 	};
@@ -198,7 +202,12 @@ async fn memory_run(
 	)
 	.await
 	.unwrap();
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 
 	(f, run, identity.clone())
 }

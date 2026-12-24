@@ -400,8 +400,12 @@ impl WorkerStep for Step {
 	fn classify_failure(&self, error: Error) -> ExecutionFailure {
 		classify_failure(&NativeError::from(error))
 	}
-	async fn cancel_scoped(&mut self, token: Uuid) -> Result<bool> {
-		execution::cancel_if_scoped(&self.federation.store, &self.run, token)
+	async fn cancel_scoped(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		token: Uuid,
+	) -> Result<bool> {
+		execution::cancel_if_scoped(outside, &self.federation.store, &self.run, token)
 			.await
 			.map_err(Into::into)
 	}
@@ -660,8 +664,9 @@ impl FailureScope for Failure {
 	fn target(&self) -> TaskStatus {
 		self.record.target.task_status()
 	}
-	async fn remote_grant(&mut self) -> Result<bool> {
+	async fn remote_grant(&mut self, outside: &mut aidash_application::OutsideTx) -> Result<bool> {
 		Ok(crate::authorization::peer::admission::run_grant(
+			outside,
 			&self.federation.store,
 			&self.record.metadata,
 		)

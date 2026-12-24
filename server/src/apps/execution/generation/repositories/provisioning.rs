@@ -66,7 +66,7 @@ impl GenerationProvisioning for NativeProvisioning {
 			&self.runtime,
 		)
 		.await?;
-		crate::generation::remote::dispatch::reconcile(&self.runtime)
+		crate::generation::remote::dispatch::reconcile(outside, &self.runtime)
 			.await
 			.map(|_| ())
 			.map_err(Into::into)

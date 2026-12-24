@@ -110,7 +110,12 @@ impl Scenario {
 	}
 
 	async fn run(&self) -> Run {
-		self.f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0)
+		aidash_server::database::test_root(async |outside| {
+			self.f.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap()
+		.remove(0)
 	}
 
 	fn sent(&self) -> usize {
@@ -423,7 +428,11 @@ async fn a_local_provider_wait_does_not_count_as_a_dispatch(
 	let mut parked = None;
 	for _ in 0..5 {
 		s.worker.worker_once().await.unwrap();
-		let runs = s.f.store.runs(&TEST_FIXTURE).await.unwrap();
+		let runs = aidash_server::database::test_root(async |outside| {
+			s.f.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap();
 		if let Some(run) = runs.iter().find(|run| run.task_id == task)
 			&& let RunState::Waiting(wait) = &run.state
 			&& matches!(wait.as_ref(), WaitingState::Outage { service, .. } if service == "Provider")
@@ -583,7 +592,11 @@ async fn new_run(app: &common::TestApplication, token: &str, agent: &str) {
 /// Run the worker until every Run is terminal.
 async fn finish(f: &Federation, worker: &Harness) -> Vec<Run> {
 	for _ in 0..30 {
-		let runs = f.store.runs(&TEST_FIXTURE).await.unwrap();
+		let runs = aidash_server::database::test_root(async |outside| {
+			f.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap();
 		if runs.iter().all(|run| {
 			matches!(
 				run.phase(),
@@ -594,7 +607,9 @@ async fn finish(f: &Federation, worker: &Harness) -> Vec<Run> {
 		}
 		worker.worker_once().await.unwrap();
 	}
-	f.store.runs(&TEST_FIXTURE).await.unwrap()
+	aidash_server::database::test_root(async |outside| f.store.runs(outside, &TEST_FIXTURE).await)
+		.await
+		.unwrap()
 }
 
 /// A Responses route replays the provider's encrypted reasoning with the tool
@@ -1251,15 +1266,15 @@ async fn open_provider_outage_skips_usage_and_attempts_during_main_inference(
 	.await;
 	assert_eq!(status, 200, "{created_a}");
 	let thread_a = Uuid::parse_str(created_a["id"].as_str().unwrap()).unwrap();
-	let run_a_id = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|r| r.thread_id == thread_a)
-		.unwrap()
-		.id;
+	let run_a_id = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|r| r.thread_id == thread_a)
+	.unwrap()
+	.id;
 	for _ in 0..5 {
 		if provider.calls_to("/v1/chat/completions").count() >= 1 {
 			break;
@@ -1267,7 +1282,11 @@ async fn open_provider_outage_skips_usage_and_attempts_during_main_inference(
 		Box::pin(worker.worker_once()).await.unwrap();
 	}
 	assert_eq!(provider.calls_to("/v1/chat/completions").count(), 1);
-	let mut run_a = f.store.run(&TEST_FIXTURE, run_a_id).await.unwrap();
+	let mut run_a = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run_a_id).await
+	})
+	.await
+	.unwrap();
 	assert!(
 		matches!(&run_a.state, RunState::Waiting(w) if matches!(w.as_ref(), WaitingState::Outage { service, .. } if service == "Provider")),
 		"{run_a:?}"
@@ -1285,24 +1304,32 @@ async fn open_provider_outage_skips_usage_and_attempts_during_main_inference(
 	.await;
 	assert_eq!(status, 200, "{created_b}");
 	let thread_b = Uuid::parse_str(created_b["id"].as_str().unwrap()).unwrap();
-	let run_b_id = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|r| r.thread_id == thread_b)
-		.unwrap()
-		.id;
+	let run_b_id = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|r| r.thread_id == thread_b)
+	.unwrap()
+	.id;
 
 	for _ in 0..5 {
-		let current = f.store.run(&TEST_FIXTURE, run_b_id).await.unwrap();
+		let current = aidash_server::database::test_root(async |outside| {
+			f.store.run(outside, &TEST_FIXTURE, run_b_id).await
+		})
+		.await
+		.unwrap();
 		if matches!(&current.state, RunState::Waiting(_)) {
 			break;
 		}
 		Box::pin(worker.worker_once()).await.unwrap();
 	}
-	let run_b = f.store.run(&TEST_FIXTURE, run_b_id).await.unwrap();
+	let run_b = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run_b_id).await
+	})
+	.await
+	.unwrap();
 	assert!(
 		matches!(&run_b.state, RunState::Waiting(w) if matches!(w.as_ref(), WaitingState::Outage { service, .. } if service == "Provider")),
 		"{run_b:?}"
@@ -1364,8 +1391,16 @@ async fn open_provider_outage_skips_usage_and_attempts_during_main_inference(
 	common::advance_provider_retry(&f.store, &mut run_a, false).await;
 	// Drive workers until both Runs complete (Run A confirms recovery, releasing Run B).
 	for _ in 0..15 {
-		let a = f.store.run(&TEST_FIXTURE, run_a_id).await.unwrap();
-		let mut b = f.store.run(&TEST_FIXTURE, run_b_id).await.unwrap();
+		let a = aidash_server::database::test_root(async |outside| {
+			f.store.run(outside, &TEST_FIXTURE, run_a_id).await
+		})
+		.await
+		.unwrap();
+		let mut b = aidash_server::database::test_root(async |outside| {
+			f.store.run(outside, &TEST_FIXTURE, run_b_id).await
+		})
+		.await
+		.unwrap();
 		if a.phase() == RunPhase::Completed && b.phase() == RunPhase::Completed {
 			break;
 		}
@@ -1375,8 +1410,16 @@ async fn open_provider_outage_skips_usage_and_attempts_during_main_inference(
 		}
 		Box::pin(worker.worker_once()).await.unwrap();
 	}
-	let run_a_done = f.store.run(&TEST_FIXTURE, run_a_id).await.unwrap();
-	let run_b_done = f.store.run(&TEST_FIXTURE, run_b_id).await.unwrap();
+	let run_a_done = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run_a_id).await
+	})
+	.await
+	.unwrap();
+	let run_b_done = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run_b_id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(run_a_done.phase(), RunPhase::Completed, "{run_a_done:?}");
 	assert_eq!(run_b_done.phase(), RunPhase::Completed, "{run_b_done:?}");
 

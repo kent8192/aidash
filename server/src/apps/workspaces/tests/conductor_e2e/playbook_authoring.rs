@@ -88,12 +88,15 @@ async fn an_ended_conducted_thread_refuses_a_playbook_draft_without_reopening_wo
 		"The Thread has ended and the draft could not be written."
 	);
 	assert_eq!(snapshot().await, before);
-	let after = scenario
-		.runtime
-		.store
-		.run(&TEST_FIXTURE, ended.id)
-		.await
-		.unwrap();
+	let after = crate::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run(outside, &TEST_FIXTURE, ended.id)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(after.phase(), RunPhase::Completed);
 }
 

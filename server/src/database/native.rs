@@ -165,6 +165,18 @@ impl Pool {
 	pub(in crate::database) fn cross_cell_permits(&self) -> &Arc<tokio::sync::Semaphore> {
 		&self.cross_cell
 	}
+	/// A transaction that a rival of the test holds. It counts for a task of its
+	/// own, so the test may go on to call what needs its task free of transactions.
+	#[cfg(debug_assertions)]
+	pub async fn begin_elsewhere(
+		&self,
+		scope: &aidash_application::tenancy::TenancyScope,
+	) -> Result<Transaction> {
+		let (pool, scope) = (self.clone(), scope.clone());
+		tokio::spawn(async move { pool.begin(&scope).await })
+			.await
+			.expect("the rival's task")
+	}
 	/// A second SQLx pool on the same database for test fixtures that seed or
 	/// inspect rows of every Tenant directly. See
 	/// [`super::scope::test_fixture_driver`].

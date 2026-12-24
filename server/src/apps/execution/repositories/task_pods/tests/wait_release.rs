@@ -559,7 +559,12 @@ async fn waiting_release_skips_a_run_locked_by_a_worker(#[future] database: Data
 		.insert_run(reviewer.id, "reviewer", "THINKING", Some(Uuid::new_v4()))
 		.await;
 	rig.place_task(reader.id).await.expect("reader placed");
-	let mut worker = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let mut worker = rig
+		.store
+		.control_pool
+		.begin_elsewhere(&rig.scope)
+		.await
+		.unwrap();
 	crate::database::lock_order::query_one(
 		&mut *worker,
 		crate::database::lock_order::LockResource::TaskExecutions,
@@ -1517,7 +1522,12 @@ async fn sweep_pressure_keeps_a_busy_reservation_and_stows_an_independent_holder
 	}
 	let before = rig.layer(busy).await;
 	assert!(before.storage_bytes > 0);
-	let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let mut holder = rig
+		.store
+		.control_pool
+		.begin_elsewhere(&rig.scope)
+		.await
+		.unwrap();
 	assert_eq!(
 		crate::database::lock_order::queries::query_all_models::<TaskPod>(
 			&mut *holder,

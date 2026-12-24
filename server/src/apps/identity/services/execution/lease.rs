@@ -438,11 +438,12 @@ impl WorkerAuthority {
 	) -> Result<()> {
 		if let Some(remote) = &self.remote {
 			lease.release().await?;
-			let (fresh, _) =
-				crate::apps::identity::services::peer::admission::worker_lease(remote, &self.run)
-					.await?
-					.ok_or(Error::Forbidden)?;
-			lease.install(fresh);
+			let (fresh, _) = crate::apps::identity::services::peer::admission::worker_lease(
+				outside, remote, &self.run,
+			)
+			.await?
+			.ok_or(Error::Forbidden)?;
+			lease.install(fresh.detach());
 			return Ok(());
 		}
 		if !lease.is_held() {
@@ -452,7 +453,7 @@ impl WorkerAuthority {
 			})
 			.await?;
 			lease.meta.restore_node(&mut fresh);
-			lease.install(fresh);
+			lease.install(fresh.detach());
 		}
 		let access = lease.held.as_mut().ok_or_else(not_held)?;
 		match refresh_access_for_run(access, &self.store, &self.run).await {

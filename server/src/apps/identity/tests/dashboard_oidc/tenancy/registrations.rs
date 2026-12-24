@@ -1135,12 +1135,13 @@ async fn manual_registration_keys_require_record_authority_and_independent_confi
 	assert!(terminal.complete, "{terminal:?}");
 	assert_eq!(terminal.decision.as_deref(), Some("COMMIT"));
 	assert_eq!(
-		remote
+		aidash_server::database::test_root(async |outside| remote
 			.store
-			.thread(&TEST_FIXTURE, remote_thread.id)
-			.await
-			.unwrap()
-			.revision,
+			.thread(outside, &TEST_FIXTURE, remote_thread.id)
+			.await)
+		.await
+		.unwrap()
+		.revision,
 		1
 	);
 	let (status, disabled) = d.register(&alice, &context, &tenant, &node,

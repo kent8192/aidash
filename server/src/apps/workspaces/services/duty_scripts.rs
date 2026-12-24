@@ -361,7 +361,7 @@ pub(crate) async fn settle_all(
 	f: &Federation,
 	now: DateTime<Utc>,
 ) -> Result<usize> {
-	let ended = match repository::ended(&f.store.pool, BATCH).await {
+	let ended = match repository::ended(outside, &f.store.pool, BATCH).await {
 		Ok(ended) => ended,
 		Err(error) => {
 			tracing::warn!(%error, "ended Duty scripts could not be read");

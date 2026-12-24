@@ -3992,14 +3992,21 @@ async fn prepare_judge_call(
 		.await?;
 	// Nothing here writes the Card, so this authority does not wait for it.
 	let metadata = judge_run.metadata();
+	let Some(grant) = crate::authorization::execution::grant(outside, &f.store, &metadata).await?
+	else {
+		return Ok(None);
+	};
 	let prepared = Access::scoped_with_setup(
 		outside,
 		async || {
 			super::during_pass(
 				nonblocking_lock,
-				crate::authorization::execution::access_for_run(&f.store, &metadata, true),
+				crate::authorization::execution::access_under_grant(
+					&f.store, &metadata, grant, true,
+				),
 			)
 			.await
+			.map(Some)
 		},
 		async |access| {
 			crate::database::native::borrowed(async {
@@ -4296,7 +4303,7 @@ async fn record_judge_failure_once(
 	let root_thread_id = candidate.root;
 	let creator_run_id = candidate.creator_run_id;
 	batch::retry!(outside; async {
-		let creator_run = match f.store.run(scope, creator_run_id).await {
+		let creator_run = match f.store.run(outside, scope, creator_run_id).await {
 			Ok(run) => run,
 			Err(Error::NotFound(_)) => return Ok(()),
 			Err(err) => return Err(err),
@@ -4505,7 +4512,7 @@ async fn apply_judgment_once(
 		} else {
 			None
 		};
-		let creator_run = match f.store.run(scope, creator_run_id).await {
+		let creator_run = match f.store.run(outside, scope, creator_run_id).await {
 			Ok(run) => run,
 			Err(Error::NotFound(_)) => return Ok(()),
 			Err(err) => return Err(err),
@@ -6602,7 +6609,10 @@ mod tests {
 			second_task,
 			mut access,
 			mut saved,
-		} = two_items_ready_for_judgment(&database).await;
+		} = crate::database::test_root(async |outside| {
+			two_items_ready_for_judgment(outside, &database).await
+		})
+		.await;
 		let store = &fed.store;
 		let hold = |item: &str, task| JournalChange::JudgmentHold {
 			queue: "pages".into(),
@@ -6742,7 +6752,10 @@ mod tests {
 			second_task,
 			mut access,
 			mut saved,
-		} = two_items_ready_for_judgment(&database).await;
+		} = crate::database::test_root(async |outside| {
+			two_items_ready_for_judgment(outside, &database).await
+		})
+		.await;
 		let store = &fed.store;
 		let mut candidate_p1 = next_judge_candidate(
 			access.tx.native_mut(),
@@ -7094,7 +7107,10 @@ mod tests {
 			mut access,
 			mut saved,
 			..
-		} = two_items_ready_for_judgment(&database).await;
+		} = crate::database::test_root(async |outside| {
+			two_items_ready_for_judgment(outside, &database).await
+		})
+		.await;
 		let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
 		access.finish(Ok(())).await.unwrap();
 
@@ -7155,7 +7171,10 @@ mod tests {
 			mut access,
 			mut saved,
 			..
-		} = two_items_ready_for_judgment(&database).await;
+		} = crate::database::test_root(async |outside| {
+			two_items_ready_for_judgment(outside, &database).await
+		})
+		.await;
 		let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
 		access.finish(Ok(())).await.unwrap();
 
@@ -7307,11 +7326,20 @@ mod tests {
 			access,
 			mut saved,
 			..
-		} = two_items_ready_for_judgment(&database).await;
+		} = crate::database::test_root(async |outside| {
+			two_items_ready_for_judgment(outside, &database).await
+		})
+		.await;
 		access.finish(Ok(())).await.unwrap();
-		let candidate =
-			bind_live_reader_participant(&fed, &scope, card, creator, first, &mut saved).await;
-		insert_active_subnode(&fed.store, &scope, card, creator).await;
+		let candidate = crate::database::test_root(async |outside| {
+			bind_live_reader_participant(outside, &fed, &scope, card, creator, first, &mut saved)
+				.await
+		})
+		.await;
+		crate::database::test_root(async |outside| {
+			insert_active_subnode(outside, &fed.store, &scope, card, creator).await
+		})
+		.await;
 
 		let snapshot = rooted(async |outside| {
 			evidence::collect(outside, &fed, &scope, &candidate, true).await
@@ -7373,10 +7401,16 @@ mod tests {
 			mut access,
 			mut saved,
 			..
-		} = two_items_ready_for_judgment(&database).await;
+		} = crate::database::test_root(async |outside| {
+			two_items_ready_for_judgment(outside, &database).await
+		})
+		.await;
 		let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
 		access.finish(Ok(())).await.unwrap();
-		insert_active_subnode(&fed.store, &scope, card, creator).await;
+		crate::database::test_root(async |outside| {
+			insert_active_subnode(outside, &fed.store, &scope, card, creator).await
+		})
+		.await;
 
 		let snapshot = rooted(async |outside| {
 			evidence::collect(outside, &fed, &scope, &candidate, true).await
@@ -7441,10 +7475,16 @@ mod tests {
 			mut access,
 			mut saved,
 			..
-		} = two_items_ready_for_judgment(&database).await;
+		} = crate::database::test_root(async |outside| {
+			two_items_ready_for_judgment(outside, &database).await
+		})
+		.await;
 		let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
 		access.finish(Ok(())).await.unwrap();
-		insert_active_subnode(&fed.store, &scope, card, creator).await;
+		crate::database::test_root(async |outside| {
+			insert_active_subnode(outside, &fed.store, &scope, card, creator).await
+		})
+		.await;
 		assert!(candidate.receipt.is_none());
 
 		let snapshot = rooted(async |outside| {

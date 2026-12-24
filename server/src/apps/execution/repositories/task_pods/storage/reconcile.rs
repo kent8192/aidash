@@ -233,6 +233,7 @@ pub(in crate::apps::execution::repositories::task_pods) async fn poll(
 			pod.id,
 			reconcile(
 				outside,
+				outside,
 				store,
 				&pod,
 				reading.as_ref(),

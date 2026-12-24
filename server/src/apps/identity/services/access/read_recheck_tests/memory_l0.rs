@@ -220,11 +220,13 @@ async fn run_with_snapshot(
 	agent_id: &str,
 	remove_default: Vec<&str>,
 ) -> aidash_domain::Run {
-	let mut run = f
-		.store
-		.run(&TenancyScope::tenant("acme").unwrap(), f.run)
-		.await
-		.unwrap();
+	let mut run = crate::database::test_root(async |outside| {
+		f.store
+			.run(outside, &TenancyScope::tenant("acme").unwrap(), f.run)
+			.await
+	})
+	.await
+	.unwrap();
 	let version = if agent_id == conductor::ID {
 		conductor::VERSION
 	} else {
@@ -289,11 +291,13 @@ async fn run_with_snapshot(
 }
 
 async fn set_private_thread_policy(f: &Fixture, current_revision: i64) {
-	let run = f
-		.store
-		.run(&TenancyScope::tenant("acme").unwrap(), f.run)
-		.await
-		.unwrap();
+	let run = crate::database::test_root(async |outside| {
+		f.store
+			.run(outside, &TenancyScope::tenant("acme").unwrap(), f.run)
+			.await
+	})
+	.await
+	.unwrap();
 	let home_node = format!("{DEPLOYMENT}/{}", run.node);
 	let bundle = json!({
 		"tenant": "acme",
@@ -329,12 +333,14 @@ async fn l0_run_shape_separates_individual_cross_agent_share_intended_and_collab
 	#[future] database: DatabaseFixture,
 ) {
 	let f = fixture(database.await, 0).await;
-	let node = f
-		.store
-		.run(&TenancyScope::tenant("acme").unwrap(), f.run)
-		.await
-		.unwrap()
-		.node;
+	let node = crate::database::test_root(async |outside| {
+		f.store
+			.run(outside, &TenancyScope::tenant("acme").unwrap(), f.run)
+			.await
+	})
+	.await
+	.unwrap()
+	.node;
 	insert_index(
 		&f,
 		1,
@@ -552,12 +558,14 @@ async fn l0_duty_uses_duty_thread_generation_and_rotates_on_replacement(
 	#[future] database: DatabaseFixture,
 ) {
 	let f = fixture(database.await, 0).await;
-	let node = f
-		.store
-		.run(&TenancyScope::tenant("acme").unwrap(), f.run)
-		.await
-		.unwrap()
-		.node;
+	let node = crate::database::test_root(async |outside| {
+		f.store
+			.run(outside, &TenancyScope::tenant("acme").unwrap(), f.run)
+			.await
+	})
+	.await
+	.unwrap()
+	.node;
 	let duty_id = Uuid::new_v4();
 	let old_gen = PersonalOwner::duty_thread_generation(f.thread);
 	let new_thread = Uuid::new_v4();
@@ -717,7 +725,7 @@ async fn l0_tracks_per_delivered_entry_provenance_and_unions_later_reads(
 		json!({"scope": "tenant", "path": TENANT_INDEX_PATH}),
 	)
 	.unwrap();
-	local(&f.store, &run, read_req, ere).await.unwrap();
+	local(outside, &f.store, &run, read_req, ere).await.unwrap();
 	sqlx::query(
 		"UPDATE memory_sources SET status='revoked', revocation_kind='deletion', do_not_relearn=true WHERE id=$1",
 	)
@@ -1047,7 +1055,11 @@ async fn l0_stops_when_memory_lookup_is_disabled_by_tenant_or_agent(
 		json!({"scope": "tenant", "path": TENANT_INDEX_PATH}),
 	)
 	.unwrap();
-	assert!(local(&f.store, &active, read_req, ere).await.is_err());
+	assert!(
+		local(outside, &f.store, &active, read_req, ere)
+			.await
+			.is_err()
+	);
 	for tool in [
 		"aidash.memory_list",
 		"aidash.memory_grep",

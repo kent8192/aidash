@@ -91,7 +91,7 @@ impl FailureScope for Scope {
 	fn target(&self) -> TaskStatus {
 		self.target
 	}
-	async fn remote_grant(&mut self) -> Result<bool> {
+	async fn remote_grant(&mut self, _outside: &mut aidash_application::OutsideTx) -> Result<bool> {
 		self.calls.push("grant");
 		Ok(self.grant)
 	}

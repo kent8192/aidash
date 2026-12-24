@@ -30,7 +30,11 @@ async fn committed_fence_survives_delayed_release_and_terminal_transition_is_ato
 		.await
 		.unwrap()
 	);
-	let task = f.store.task(&TEST_FIXTURE, run.task_id).await.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, run.task_id).await
+	})
+	.await
+	.unwrap();
 	let owner = task.owner.clone().unwrap();
 	let key = format!("human:{}:{}", run.id, Uuid::new_v4());
 	test_root(async |outside| {

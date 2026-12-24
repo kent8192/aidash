@@ -55,8 +55,14 @@ impl Transactions {
 		.map(|rows| rows.into_iter().map(Into::into).collect())
 		.map_err(Into::into)
 	}
-	pub async fn details(&self, actor: Actor, id: Uuid) -> Result<TransactionDetails> {
+	pub async fn details(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		actor: Actor,
+		id: Uuid,
+	) -> Result<TransactionDetails> {
 		application::details(
+			outside,
 			&crate::bootstrap::transaction_management_repository(&self.runtime),
 			&principal(&actor)?,
 			id,
@@ -65,8 +71,14 @@ impl Transactions {
 		.map(Into::into)
 		.map_err(Into::into)
 	}
-	pub async fn abort(&self, actor: Actor, id: Uuid) -> Result<Status> {
+	pub async fn abort(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		actor: Actor,
+		id: Uuid,
+	) -> Result<Status> {
 		application::abort(
+			outside,
 			&crate::bootstrap::transaction_management_repository(&self.runtime),
 			&principal(&actor)?,
 			id,
@@ -75,10 +87,14 @@ impl Transactions {
 		.map(Into::into)
 		.map_err(Into::into)
 	}
-	pub async fn participants(&self) -> Result<Vec<LocalStatus>> {
-		application::participants(&crate::bootstrap::transaction_management_repository(
-			&self.runtime,
-		))
+	pub async fn participants(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<Vec<LocalStatus>> {
+		application::participants(
+			outside,
+			&crate::bootstrap::transaction_management_repository(&self.runtime),
+		)
 		.await
 		.map(|rows| rows.into_iter().map(Into::into).collect())
 		.map_err(Into::into)
@@ -93,18 +109,20 @@ impl Transactions {
 	}
 	pub(crate) async fn read_access(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		admitted: Admitted,
 		input: authority::Preflight,
 	) -> Result<serde_json::Value> {
-		authority::read_access(&self.runtime, &admitted, &input).await?;
+		authority::read_access(outside, &self.runtime, &admitted, &input).await?;
 		Ok(serde_json::json!({"authorized":true}))
 	}
 	pub(crate) async fn authority_ticket(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		admitted: Admitted,
 		id: Uuid,
 	) -> Result<authority::Preflight> {
-		authority::ticket(&self.runtime, &admitted, id).await
+		authority::ticket(outside, &self.runtime, &admitted, id).await
 	}
 	pub async fn reserve(
 		&self,

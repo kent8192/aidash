@@ -693,14 +693,16 @@ async fn registry_reload_preserves_registered_behavior_flags(#[future(awt)] work
 		serde_json::from_value(registered["entry"].clone()).unwrap();
 	let reloaded = Registry::new(wb.f.store.pool.clone(), &wb.f.config.deployment).unwrap();
 	assert_eq!(
-		reloaded
+		aidash_server::database::test_root(async |outside| reloaded
 			.get(
+				outside,
 				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
 				&entry.id,
 				&entry.version
 			)
-			.await
-			.unwrap(),
+			.await)
+		.await
+		.unwrap(),
 		entry
 	);
 	wb.cleanup().await;
@@ -714,7 +716,11 @@ async fn revoked_workbench(
 	let authorization = aidash_server::authorization::Authorization {
 		pool: wb.f.store.pool.clone(),
 	};
-	let actor = authorization.authenticate(&wb.token).await.unwrap();
+	let actor = aidash_server::database::test_root(async |outside| {
+		authorization.authenticate(outside, &wb.token).await
+	})
+	.await
+	.unwrap();
 	let credential = test_root(async |outside| authorization.credentials(outside, "acme").await)
 		.await
 		.unwrap()
@@ -1479,7 +1485,11 @@ async fn revoked_incident_workbench(
 	let authorization = aidash_server::authorization::Authorization {
 		pool: wb.f.store.pool.clone(),
 	};
-	let actor = authorization.authenticate(&wb.token).await.unwrap();
+	let actor = aidash_server::database::test_root(async |outside| {
+		authorization.authenticate(outside, &wb.token).await
+	})
+	.await
+	.unwrap();
 	let credential = test_root(async |outside| authorization.credentials(outside, "acme").await)
 		.await
 		.unwrap()

@@ -262,7 +262,12 @@ async fn a_textless_reference_document_renders_a_page_for_its_agent(
 	)
 	.await;
 	assert_eq!(status, 200, "{claim}");
-	let run = c.f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		c.f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	let file = aidash_domain::registry::knowledge::delivery::file_id(
 		source["id"].as_str().unwrap(),
 		source["version"].as_str().unwrap(),

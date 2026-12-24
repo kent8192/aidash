@@ -191,8 +191,13 @@ impl CoordinatorRepository for Repository {
 		Ok(Box::new(Batch { ids }))
 	}
 
-	async fn issue_authority(&self, state: &Status, node: &str) -> ApplicationResult<()> {
-		authority::issue(&self.runtime, state, node)
+	async fn issue_authority(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		state: &Status,
+		node: &str,
+	) -> ApplicationResult<()> {
+		authority::issue(outside, &self.runtime, state, node)
 			.await
 			.map_err(Into::into)
 	}

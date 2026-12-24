@@ -173,7 +173,11 @@ async fn malformed_rows_fail_without_effect_replay_and_healthy_work_continues(
 	for _ in 0..16 {
 		worker.worker_once().await.unwrap();
 	}
-	let finished = store.run(&ACME, healthy.id).await.unwrap();
+	let finished = aidash_server::database::test_root(async |outside| {
+		store.run(outside, &ACME, healthy.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		finished.phase(),
 		RunPhase::Completed,
@@ -187,7 +191,12 @@ async fn malformed_rows_fail_without_effect_replay_and_healthy_work_continues(
 			.unwrap();
 		assert_eq!(inspected.phase, RunPhase::Failed);
 		assert_eq!(
-			store.task(&ACME, run.task_id).await.unwrap().status,
+			aidash_server::database::test_root(async |outside| store
+				.task(outside, &ACME, run.task_id)
+				.await)
+			.await
+			.unwrap()
+			.status,
 			TaskStatus::Failed
 		);
 		assert!(!inspected.causes.end_detail().unwrap().contains("sensitive"));
@@ -198,7 +207,12 @@ async fn malformed_rows_fail_without_effect_replay_and_healthy_work_continues(
 			.unwrap();
 		assert_eq!(inspected.phase, phase, "{inspected:?}");
 		assert_ne!(
-			store.task(&ACME, run.task_id).await.unwrap().status,
+			aidash_server::database::test_root(async |outside| store
+				.task(outside, &ACME, run.task_id)
+				.await)
+			.await
+			.unwrap()
+			.status,
 			TaskStatus::Failed
 		);
 	}
@@ -300,7 +314,12 @@ async fn malformed_state_respects_pause_live_lease_terminal_and_stop_controls(
 		RunPhase::Cancelled
 	);
 	assert_eq!(
-		store.task(&ACME, paused.task_id).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| store
+			.task(outside, &ACME, paused.task_id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		TaskStatus::Cancelled
 	);
 	cleanup(store, &url, &schema).await;
@@ -435,7 +454,12 @@ async fn invalid_context_failure_delivery_can_resume_without_effect_execution(
 	};
 	worker.worker_once().await.unwrap();
 	assert_eq!(
-		store.task(&ACME, run.task_id).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| store
+			.task(outside, &ACME, run.task_id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		TaskStatus::Running
 	);
 	let resumed = store
@@ -453,7 +477,12 @@ async fn invalid_context_failure_delivery_can_resume_without_effect_execution(
 		RunPhase::Failed
 	);
 	assert_eq!(
-		store.task(&ACME, run.task_id).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| store
+			.task(outside, &ACME, run.task_id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		TaskStatus::Failed
 	);
 	let context: Value = sqlx::query_scalar(
@@ -556,7 +585,11 @@ async fn a_declared_could_not_keeps_its_reason_through_failure_delivery(
 	);
 	assert_eq!(causes.end_detail(), Some(REASON));
 	assert!(causes.current_wait.is_none(), "{causes:?}");
-	let task = store.task(&ACME, run.task_id).await.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		store.task(outside, &ACME, run.task_id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(task.status, TaskStatus::Failed);
 	assert_eq!(
 		task.outcome,

@@ -144,13 +144,12 @@ async fn buffered_resource_revocation_filters_without_rewinding(
 		.message(&TEST_FIXTURE, ws, "alice", "protected message", None)
 		.await
 		.unwrap();
-	let message = fixture
-		.f
-		.store
-		.snapshot(&TEST_FIXTURE, ws)
-		.await
-		.unwrap()
-		.messages[0]
+	let message = aidash_server::database::test_root(async |outside| {
+		fixture.f.store.snapshot(outside, &TEST_FIXTURE, ws).await
+	})
+	.await
+	.unwrap()
+	.messages[0]
 		.id;
 	let (status, visible) = request(
 		&fixture.app,

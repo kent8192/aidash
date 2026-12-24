@@ -145,12 +145,23 @@ async fn concurrent_claims_dependencies_and_idempotent_completion(
 		&agent.id,
 		&agent.version,
 	);
-	let (a, b) = tokio::join!(
-		store.claim(&ACME, task.id, 0, &owner, &agent),
-		store.claim(&ACME, task.id, 0, &owner, &agent)
-	);
+	let claim = || {
+		let (store, owner, agent, task) = (store.clone(), owner.clone(), agent.clone(), task.id);
+		tokio::spawn(async move {
+			aidash_server::database::test_root(async |outside| {
+				store.claim(outside, &ACME, task, 0, &owner, &agent).await
+			})
+			.await
+		})
+	};
+	let (a, b) = tokio::join!(claim(), claim());
+	let (a, b) = (a.unwrap(), b.unwrap());
 	assert_ne!(a.is_ok(), b.is_ok());
-	let claimed = store.task(&ACME, task.id).await.unwrap();
+	let claimed = aidash_server::database::test_root(async |outside| {
+		store.task(outside, &ACME, task.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(claimed.revision, 1);
 	let mut dependent = new_task();
 	dependent.dependencies = vec![task.id];
@@ -161,10 +172,11 @@ async fn concurrent_claims_dependencies_and_idempotent_completion(
 		.await
 		.unwrap();
 	assert!(
-		store
-			.claim(&ACME, child.id, 0, &owner, &agent)
-			.await
-			.is_err()
+		aidash_server::database::test_root(async |outside| store
+			.claim(outside, &ACME, child.id, 0, &owner, &agent)
+			.await)
+		.await
+		.is_err()
 	);
 	assert!(
 		store
@@ -206,15 +218,16 @@ async fn concurrent_claims_dependencies_and_idempotent_completion(
 		.unwrap();
 	assert_eq!(completed.revision, replay.revision);
 	assert_eq!(
-		store
-			.snapshot(&ACME, w.id)
-			.await
-			.unwrap()
-			.messages
-			.into_iter()
-			.filter(|message| message.completion.is_some())
-			.collect::<Vec<_>>()
-			.len(),
+		aidash_server::database::test_root(async |outside| store
+			.snapshot(outside, &ACME, w.id)
+			.await)
+		.await
+		.unwrap()
+		.messages
+		.into_iter()
+		.filter(|message| message.completion.is_some())
+		.collect::<Vec<_>>()
+		.len(),
 		1
 	);
 	let mut bad = artifact.clone();
@@ -226,10 +239,11 @@ async fn concurrent_claims_dependencies_and_idempotent_completion(
 			.is_ok()
 	);
 	assert!(
-		store
-			.claim(&ACME, child.id, 0, &owner, &agent)
-			.await
-			.is_ok()
+		aidash_server::database::test_root(async |outside| store
+			.claim(outside, &ACME, child.id, 0, &owner, &agent)
+			.await)
+		.await
+		.is_ok()
 	);
 	let w2 = store.create_thread(&ACME, "alice", "Other").await.unwrap();
 	assert!(
@@ -281,11 +295,22 @@ async fn salted_run_creation_requires_a_cache_salt_key(
 		matches!(rejected, Err(aidash_server::Error::Invalid(_))),
 		"{rejected:?}"
 	);
-	assert_eq!(store.task(&ACME, task.id).await.unwrap().revision, 0);
-	let salted_claim = store
-		.claim(&ACME, task.id, 0, &owner, &agent)
+	assert_eq!(
+		aidash_server::database::test_root(async |outside| store
+			.task(outside, &ACME, task.id)
+			.await)
 		.await
-		.unwrap();
+		.unwrap()
+		.revision,
+		0
+	);
+	let salted_claim = aidash_server::database::test_root(async |outside| {
+		store
+			.claim(outside, &ACME, task.id, 0, &owner, &agent)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(salted_claim.revision, 1);
 	cleanup(store, &url, &schema).await;
 }
@@ -342,10 +367,18 @@ async fn task_claim_returns_a_retired_projection_conflict_without_claiming(
 			.contains("PROJECTION_RETIRED")
 	);
 	assert_eq!(
-		store.task(&ACME, task).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| store.task(outside, &ACME, task).await)
+			.await
+			.unwrap()
+			.status,
 		TaskStatus::Open
 	);
-	assert!(store.runs(&ACME).await.unwrap().is_empty());
+	assert!(
+		aidash_server::database::test_root(async |outside| store.runs(outside, &ACME).await)
+			.await
+			.unwrap()
+			.is_empty()
+	);
 	drop(app);
 	common::cleanup(federation, &url, &schema).await;
 }
@@ -429,7 +462,10 @@ async fn a_run_with_a_retired_pin_fails_at_the_next_worker_step(
 		)
 		.await
 		.unwrap();
-	let before = store.run(&ACME, run.id).await.unwrap();
+	let before =
+		aidash_server::database::test_root(async |outside| store.run(outside, &ACME, run.id).await)
+			.await
+			.unwrap();
 	assert_eq!(before.context.journal.head, 1);
 	let saved_history: serde_json::Value = sqlx::query_scalar(
 		&Query::select()
@@ -457,7 +493,10 @@ async fn a_run_with_a_retired_pin_fails_at_the_next_worker_step(
 	drop(app);
 	let harness = aidash_server::harness::Harness { federation };
 	assert!(harness.worker_once().await.unwrap());
-	let failed = store.run(&ACME, run.id).await.unwrap();
+	let failed =
+		aidash_server::database::test_root(async |outside| store.run(outside, &ACME, run.id).await)
+			.await
+			.unwrap();
 	let error = failed.causes.end_detail().unwrap_or_default();
 	assert!(
 		error.starts_with("PROJECTION_RETIRED:") && error.contains(retired),
@@ -478,17 +517,31 @@ async fn a_run_with_a_retired_pin_fails_at_the_next_worker_step(
 	assert_eq!(usage, None);
 
 	for _ in 0..3 {
-		if store.run(&ACME, run.id).await.unwrap().phase() == RunPhase::Failed {
+		if aidash_server::database::test_root(async |outside| {
+			store.run(outside, &ACME, run.id).await
+		})
+		.await
+		.unwrap()
+		.phase() == RunPhase::Failed
+		{
 			break;
 		}
 		assert!(harness.worker_once().await.unwrap());
 	}
 	assert_eq!(
-		store.run(&ACME, run.id).await.unwrap().phase(),
+		aidash_server::database::test_root(async |outside| store.run(outside, &ACME, run.id).await)
+			.await
+			.unwrap()
+			.phase(),
 		RunPhase::Failed
 	);
 	assert_eq!(
-		store.task(&ACME, task.id).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| store
+			.task(outside, &ACME, task.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		TaskStatus::Failed
 	);
 	cleanup(store, &url, &schema).await;
@@ -535,8 +588,7 @@ async fn lease_fencing_and_uncertain_effect_reconciliation(
 	.unwrap();
 	assert_eq!(leased.revision, revision + 1);
 	assert_eq!(
-		store
-			.run(&ACME, run.id)
+		aidash_server::database::test_root(async |outside| store.run(outside, &ACME, run.id).await)
 			.await
 			.unwrap()
 			.context
@@ -932,14 +984,16 @@ async fn registry_versions_and_authenticated_api(
 	.await
 	.unwrap();
 	assert_eq!(
-		registry
+		aidash_server::database::test_root(async |outside| registry
 			.get(
+				outside,
 				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
 				&skill.id,
 				&skill.version
 			)
-			.await
-			.unwrap(),
+			.await)
+		.await
+		.unwrap(),
 		skill
 	);
 	let mut changed = skill;
@@ -955,18 +1009,22 @@ async fn registry_versions_and_authenticated_api(
 		.await
 		.is_err()
 	);
-	let matches = registry
-		.list(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			&Search {
-				kind: Some("agent".into()),
-				capability: Some("web.search".into()),
-				language: Some("ja".into()),
-				..Default::default()
-			},
-		)
-		.await
-		.unwrap();
+	let matches = aidash_server::database::test_root(async |outside| {
+		registry
+			.list(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				&Search {
+					kind: Some("agent".into()),
+					capability: Some("web.search".into()),
+					language: Some("ja".into()),
+					..Default::default()
+				},
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(matches.len(), 1);
 	let f = _api_runtime.await.federation;
 	let token = common::tenant_token(&f.store, "acme").await;
@@ -1127,7 +1185,11 @@ async fn human_requests_controls_and_cancellation_keep_decisions_durable(
 		.await
 		.unwrap();
 	assert_eq!(response.status(), StatusCode::OK);
-	let snapshot = store.snapshot(&ACME, thread.id).await.unwrap();
+	let snapshot = aidash_server::database::test_root(async |outside| {
+		store.snapshot(outside, &ACME, thread.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(snapshot.messages[0].sender, "alice");
 	store
 		.control(
@@ -1139,11 +1201,21 @@ async fn human_requests_controls_and_cancellation_keep_decisions_durable(
 		.unwrap();
 	assert!(harness.worker_once().await.unwrap());
 	assert_eq!(
-		store.run(&ACME, run.id).await.unwrap().phase().as_str(),
+		aidash_server::database::test_root(async |outside| store.run(outside, &ACME, run.id).await)
+			.await
+			.unwrap()
+			.phase()
+			.as_str(),
 		"CANCELLED"
 	);
 	assert_eq!(
-		store.task(&ACME, task.id).await.unwrap().status.as_str(),
+		aidash_server::database::test_root(async |outside| store
+			.task(outside, &ACME, task.id)
+			.await)
+		.await
+		.unwrap()
+		.status
+		.as_str(),
 		"CANCELLED"
 	);
 	assert!(
@@ -1240,14 +1312,21 @@ async fn running_task(f: &Federation, agent: &Entry, thread: Uuid, parent: Optio
 		&agent.version,
 	);
 	if parent.is_some() {
-		store
-			.claim(&ACME, task.id, task.revision, &owner, agent)
-			.await
-			.unwrap();
+		aidash_server::database::test_root(async |outside| {
+			store
+				.claim(outside, &ACME, task.id, task.revision, &owner, agent)
+				.await
+		})
+		.await
+		.unwrap();
 	} else {
 		common::admitted_run(f, "acme", &task, agent).await;
 	}
-	let task = store.task(&ACME, task.id).await.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		store.task(outside, &ACME, task.id).await
+	})
+	.await
+	.unwrap();
 	store
 		.transition(
 			&ACME,
@@ -1408,7 +1487,13 @@ async fn parent_can_finish_after_explicit_child_abandonment(
 			.unwrap();
 		assert_eq!(response.status(), StatusCode::OK);
 		assert_eq!(
-			store.task(&ACME, child.id).await.unwrap().status.as_str(),
+			aidash_server::database::test_root(async |outside| store
+				.task(outside, &ACME, child.id)
+				.await)
+			.await
+			.unwrap()
+			.status
+			.as_str(),
 			"ABANDONED"
 		);
 	}
@@ -1422,25 +1507,36 @@ async fn parent_can_finish_after_explicit_child_abandonment(
 		.unwrap();
 	harness.worker_once().await.unwrap();
 	assert_eq!(
-		store.run(&ACME, run.id).await.unwrap().phase().as_str(),
+		aidash_server::database::test_root(async |outside| store.run(outside, &ACME, run.id).await)
+			.await
+			.unwrap()
+			.phase()
+			.as_str(),
 		"THINKING"
 	);
 	final_response(&store, parent.id).await;
 	harness.worker_once().await.unwrap();
 	assert_eq!(
-		store.task(&ACME, parent.id).await.unwrap().status.as_str(),
+		aidash_server::database::test_root(async |outside| store
+			.task(outside, &ACME, parent.id)
+			.await)
+		.await
+		.unwrap()
+		.status
+		.as_str(),
 		"COMPLETED"
 	);
 	assert_eq!(
-		store
-			.snapshot(&ACME, thread.id)
-			.await
-			.unwrap()
-			.messages
-			.into_iter()
-			.filter(|message| message.completion.is_some())
-			.collect::<Vec<_>>()
-			.len(),
+		aidash_server::database::test_root(async |outside| store
+			.snapshot(outside, &ACME, thread.id)
+			.await)
+		.await
+		.unwrap()
+		.messages
+		.into_iter()
+		.filter(|message| message.completion.is_some())
+		.collect::<Vec<_>>()
+		.len(),
 		1
 	);
 	let events =
@@ -1562,11 +1658,20 @@ async fn successful_tool_retry_resets_the_next_invocation_budget(
 	assert!(run.recovery.retry.is_none());
 	assert!(run.causes.current_wait.is_none());
 	harness.worker_once().await.unwrap();
-	let run = store.run(&ACME, run.id).await.unwrap();
+	let run =
+		aidash_server::database::test_root(async |outside| store.run(outside, &ACME, run.id).await)
+			.await
+			.unwrap();
 	assert_eq!(run.phase().as_str(), "TOOL_CALL");
 	assert_eq!(run.recovery.retry.as_ref().unwrap().count, 1);
 	assert_eq!(
-		store.task(&ACME, task.id).await.unwrap().status.as_str(),
+		aidash_server::database::test_root(async |outside| store
+			.task(outside, &ACME, task.id)
+			.await)
+		.await
+		.unwrap()
+		.status
+		.as_str(),
 		"RUNNING"
 	);
 	drop(server);
@@ -1623,13 +1728,20 @@ async fn integration_failures_reach_the_agent_without_replay_or_schema_escape(
 		if !progress {
 			break;
 		}
-		if store.task(&ACME, task.id).await.unwrap().status
-			== aidash_server::domain::TaskStatus::Completed
+		if aidash_server::database::test_root(async |outside| {
+			store.task(outside, &ACME, task.id).await
+		})
+		.await
+		.unwrap()
+		.status == aidash_server::domain::TaskStatus::Completed
 		{
 			break;
 		}
 	}
-	let run = store.runs(&ACME).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| store.runs(outside, &ACME).await)
+		.await
+		.unwrap()
+		.remove(0);
 	assert_eq!(
 		run.phase().as_str(),
 		"COMPLETED",
@@ -1639,7 +1751,13 @@ async fn integration_failures_reach_the_agent_without_replay_or_schema_escape(
 		json!(run.context.history)
 	);
 	assert_eq!(
-		store.task(&ACME, task.id).await.unwrap().status.as_str(),
+		aidash_server::database::test_root(async |outside| store
+			.task(outside, &ACME, task.id)
+			.await)
+		.await
+		.unwrap()
+		.status
+		.as_str(),
 		"COMPLETED"
 	);
 	assert_eq!(
@@ -1656,14 +1774,15 @@ async fn integration_failures_reach_the_agent_without_replay_or_schema_escape(
 		"each permitted source is fetched once"
 	);
 	assert_eq!(
-		store
-			.snapshot(&ACME, thread.id)
-			.await
-			.unwrap()
-			.messages
-			.into_iter()
-			.filter(|message| message.completion.is_some())
-			.collect::<Vec<_>>()[0]
+		aidash_server::database::test_root(async |outside| store
+			.snapshot(outside, &ACME, thread.id)
+			.await)
+		.await
+		.unwrap()
+		.messages
+		.into_iter()
+		.filter(|message| message.completion.is_some())
+		.collect::<Vec<_>>()[0]
 			.content,
 		"Used alternate evidence"
 	);
@@ -1734,8 +1853,12 @@ async fn a_run_that_hits_a_statement_timeout_waits_and_completes(
 	// Act: the retry is due a second after the failure.
 	for _ in 0..80 {
 		let progress = harness.worker_once().await.unwrap();
-		if store.task(&ACME, task.id).await.unwrap().status
-			== aidash_server::domain::TaskStatus::Completed
+		if aidash_server::database::test_root(async |outside| {
+			store.task(outside, &ACME, task.id).await
+		})
+		.await
+		.unwrap()
+		.status == aidash_server::domain::TaskStatus::Completed
 		{
 			break;
 		}
@@ -1744,7 +1867,10 @@ async fn a_run_that_hits_a_statement_timeout_waits_and_completes(
 		}
 	}
 	// Assert
-	let run = store.runs(&ACME).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| store.runs(outside, &ACME).await)
+		.await
+		.unwrap()
+		.remove(0);
 	assert_eq!(
 		run.phase().as_str(),
 		"COMPLETED",
@@ -1761,14 +1887,15 @@ async fn a_run_that_hits_a_statement_timeout_waits_and_completes(
 		"the Run waited instead of failing"
 	);
 	assert_eq!(
-		store
-			.snapshot(&ACME, thread.id)
-			.await
-			.unwrap()
-			.messages
-			.into_iter()
-			.filter(|message| message.completion.is_some())
-			.collect::<Vec<_>>()[0]
+		aidash_server::database::test_root(async |outside| store
+			.snapshot(outside, &ACME, thread.id)
+			.await)
+		.await
+		.unwrap()
+		.messages
+		.into_iter()
+		.filter(|message| message.completion.is_some())
+		.collect::<Vec<_>>()[0]
 			.content,
 		"Used alternate evidence"
 	);
@@ -1810,7 +1937,13 @@ async fn child_creation_and_parent_completion_are_serialized(
 	assert_ne!(child.is_ok(), completed.is_ok());
 	if let Ok(child) = child {
 		assert_eq!(
-			store.task(&ACME, parent.id).await.unwrap().status.as_str(),
+			aidash_server::database::test_root(async |outside| store
+				.task(outside, &ACME, parent.id)
+				.await)
+			.await
+			.unwrap()
+			.status
+			.as_str(),
 			"RUNNING"
 		);
 		let cancelled = store
@@ -1936,7 +2069,10 @@ async fn skill_reads_fit_the_pending_request_budget_before_recording(
 	.worker_once()
 	.await
 	.unwrap();
-	let run = store.runs(&ACME).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| store.runs(outside, &ACME).await)
+		.await
+		.unwrap()
+		.remove(0);
 	let result = run
 		.context
 		.events()
@@ -2075,10 +2211,17 @@ async fn unavailable_tools_are_results_and_child_gating_advances_step(
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
-	let child = store.task(&ACME, child.id).await.unwrap();
+	let child = aidash_server::database::test_root(async |outside| {
+		store.task(outside, &ACME, child.id).await
+	})
+	.await
+	.unwrap();
 	final_response(&store, parent.id).await;
 	harness.worker_once().await.unwrap();
-	let waiting = store.run(&ACME, run.id).await.unwrap();
+	let waiting =
+		aidash_server::database::test_root(async |outside| store.run(outside, &ACME, run.id).await)
+			.await
+			.unwrap();
 	assert_eq!(waiting.phase().as_str(), "WAITING");
 	assert_eq!(waiting.step, run.step + 1);
 	let child = store
@@ -2130,7 +2273,13 @@ async fn unavailable_tools_are_results_and_child_gating_advances_step(
 	.unwrap();
 	harness.worker_once().await.unwrap();
 	assert_eq!(
-		store.task(&ACME, parent.id).await.unwrap().status.as_str(),
+		aidash_server::database::test_root(async |outside| store
+			.task(outside, &ACME, parent.id)
+			.await)
+		.await
+		.unwrap()
+		.status
+		.as_str(),
 		"COMPLETED"
 	);
 	cleanup(store, &url, &schema).await;
@@ -2188,8 +2337,7 @@ async fn an_agent_runs_only_on_a_node_that_approved_it(
 		"an approval on the first Node does not stand for the second"
 	);
 	assert!(
-		f.store
-			.runs(&ACME)
+		aidash_server::database::test_root(async |outside| f.store.runs(outside, &ACME).await)
 			.await
 			.unwrap()
 			.iter()
@@ -2200,14 +2348,13 @@ async fn an_agent_runs_only_on_a_node_that_approved_it(
 	common::subject_claim(&f, "acme", &task, &agent)
 		.await
 		.expect("the second Node approved the agent");
-	let run = f
-		.store
-		.runs(&ACME)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.task_id == task.id)
-		.expect("the claim queues a Run");
+	let run =
+		aidash_server::database::test_root(async |outside| f.store.runs(outside, &ACME).await)
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|run| run.task_id == task.id)
+			.expect("the claim queues a Run");
 	assert_eq!(run.node, second_name);
 	assert_eq!(run.home_node, second.to_string());
 	cleanup(store, &url, &schema).await;
@@ -2506,7 +2653,10 @@ async fn recovery_publishes_reconciliation_marker_with_the_request(
 		.worker_once()
 		.await
 		.unwrap();
-	let current = store.run(&ACME, run.id).await.unwrap();
+	let current =
+		aidash_server::database::test_root(async |outside| store.run(outside, &ACME, run.id).await)
+			.await
+			.unwrap();
 	let request = request_id(&current);
 	assert_eq!(json!(current.state)["data"]["key"], key);
 	assert!(matches!(
@@ -2859,7 +3009,7 @@ async fn local_run_admission_yields_to_an_uncommitted_terminal_transition(
 			.create_task(&ACME, thread.id, &new_task(), "alice", None)
 			.await
 			.unwrap();
-		let mut ending = store.control_pool.begin(&ACME).await.unwrap();
+		let mut ending = store.control_pool.begin_elsewhere(&ACME).await.unwrap();
 		// Fire the terminal gate with no Run to lock. Inserting the first Run
 		// must participate even though task_executions has no local Task FK.
 		let change = aidash_server::database::lock_order::execute_update_for_mode(
@@ -2879,7 +3029,13 @@ async fn local_run_admission_yields_to_an_uncommitted_terminal_transition(
 		.await
 		.unwrap();
 		assert_eq!(change, 1);
-		let claim = || store.claim(&ACME, task.id, task.revision, &owner, &agent);
+		let claim = || {
+			aidash_server::database::test_root(async |outside| {
+				store
+					.claim(outside, &ACME, task.id, task.revision, &owner, &agent)
+					.await
+			})
+		};
 		let error = timeout(Duration::from_secs(5), claim())
 			.await
 			.unwrap()
@@ -2892,7 +3048,12 @@ async fn local_run_admission_yields_to_an_uncommitted_terminal_transition(
 				Err(aidash_server::Error::Conflict(_))
 			));
 			assert_eq!(
-				store.task(&ACME, task.id).await.unwrap().status,
+				aidash_server::database::test_root(async |outside| store
+					.task(outside, &ACME, task.id)
+					.await)
+				.await
+				.unwrap()
+				.status,
 				TaskStatus::Cancelled
 			);
 		} else {
@@ -2903,7 +3064,10 @@ async fn local_run_admission_yields_to_an_uncommitted_terminal_transition(
 				Err(aidash_server::Error::Conflict(_))
 			));
 		}
-		let runs = store.runs(&ACME).await.unwrap();
+		let runs =
+			aidash_server::database::test_root(async |outside| store.runs(outside, &ACME).await)
+				.await
+				.unwrap();
 		assert_eq!(
 			runs.iter().filter(|run| run.task_id == task.id).count(),
 			usize::from(!commit)

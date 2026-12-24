@@ -508,7 +508,11 @@ async fn a_purge_step_that_meets_a_restore_deletes_nothing(
 	assert_eq!(status, 200, "{body}");
 	d.grace_period_ends(&tenant).await;
 	let before = d.rows_of(&tenant).await;
-	let mut claimed = tenant_purge::claim(&d.federation.store).await.unwrap();
+	let mut claimed = aidash_server::database::test_root(async |outside| {
+		tenant_purge::claim(outside, &d.federation.store).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(claimed.len(), 1);
 	let deletion = claimed.remove(0);
 	let mut restore = d

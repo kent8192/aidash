@@ -145,51 +145,123 @@ pub async fn reserve(
 	if aidash_domain::nodes::deployment_of(source) != input.usage.dispatcher_node {
 		return Err(Error::Forbidden);
 	}
-	let mut lease = if matches!(input.usage.purpose, Purpose::Embedding | Purpose::Memory) {
-		authority
-			.leaf(source, input.usage.grant_id, input.usage.admission_id)
-			.await?
-	} else {
-		authority
-			.grant(outside, source, input.usage.grant_id)
-			.await?
-	};
+	if matches!(input.usage.purpose, Purpose::Embedding | Purpose::Memory) {
+		return reserve_semantic(outside, authority, source, &input).await;
+	}
+	// The grant decides whether the peer is asked at all. Asking crosses the
+	// network, so this transaction ends first.
+	let mut lease = authority
+		.grant(outside, source, input.usage.grant_id)
+		.await?;
+	let admitted = admitted_step(lease.as_mut(), &input).await;
+	lease.finish_verification(admitted.map(|()| true)).await?;
+	let verified = authority.verify_peer(outside, source, &input).await;
+	// The grant may have changed meanwhile: check all of it again with the charge.
+	let mut lease = authority
+		.grant(outside, source, input.usage.grant_id)
+		.await?;
 	let result = async {
-		let description = lease.description().clone();
-		exact_provider(&description, &input.usage)?;
-		if matches!(input.usage.purpose, Purpose::Embedding | Purpose::Memory) {
-			let operation: Operation = serde_json::from_value(input.boundary.clone())?;
-			operation.validate()?;
-			if operation.id != input.usage.operation_id
-				|| operation.digest()? != input.usage.input_digest
-				|| operation.grant_id != input.usage.grant_id
-				|| operation.admission_id != input.usage.admission_id
-				|| operation.home_node != source
-			{
-				return Err(Error::Forbidden);
-			}
-			authority
-				.verify_semantic(outside, &description, &operation)
-				.await?;
-		} else {
-			if lease.binding_admission(input.usage.grant_id).await?
-				!= Some(input.usage.admission_id)
-			{
-				return Err(Error::Forbidden);
-			}
-			let boundary: StepBoundary =
-				serde_json::from_value(input.boundary.clone()).map_err(|_| Error::Forbidden)?;
-			if let Some(operation) = boundary.reuses {
-				accept_reuse(lease.as_mut(), &input.usage, boundary, operation).await?;
-			}
-			if !authority.verify_peer(outside, source, &input).await? {
-				return Err(Error::Forbidden);
-			}
+		admitted_step(lease.as_mut(), &input).await?;
+		if !verified? {
+			return Err(Error::Forbidden);
 		}
 		lease.reserve(&input.usage).await
 	}
 	.await;
 	lease.finish_reservations(result).await
+}
+
+/// The Home admits this step of the peer under the grant the lease holds.
+async fn admitted_step(lease: &mut dyn GenerationProtocolLease, input: &Input) -> Result<()> {
+	exact_provider(lease.description(), &input.usage)?;
+	if lease.binding_admission(input.usage.grant_id).await? != Some(input.usage.admission_id) {
+		return Err(Error::Forbidden);
+	}
+	let boundary: StepBoundary =
+		serde_json::from_value(input.boundary.clone()).map_err(|_| Error::Forbidden)?;
+	if let Some(operation) = boundary.reuses {
+		accept_reuse(lease, &input.usage, boundary, operation).await?;
+	}
+	Ok(())
+}
+
+/// The semantic operation `source` asks an allowance for.
+fn semantic_operation(input: &Input, source: &str) -> Result<Operation> {
+	let operation: Operation = serde_json::from_value(input.boundary.clone())?;
+	operation.validate()?;
+	if operation.id != input.usage.operation_id
+		|| operation.digest()? != input.usage.input_digest
+		|| operation.grant_id != input.usage.grant_id
+		|| operation.admission_id != input.usage.admission_id
+		|| operation.home_node != source
+	{
+		return Err(Error::Forbidden);
+	}
+	Ok(operation)
+}
+
+async fn reserve_semantic(
+	outside: &mut crate::OutsideTx,
+	authority: &dyn GenerationProtocolAuthority,
+	source: &str,
+	input: &Input,
+) -> Result<Vec<Reserved>> {
+	// Read before the lease, which keeps its transaction until it ends. Only the
+	// lease decides, so that a refusal stays in its audit.
+	let asked = match semantic_operation(input, source) {
+		Ok(operation) => authority
+			.operation_evidence(outside, &operation)
+			.await
+			.map(|evidence| (operation, evidence)),
+		Err(error) => Err(error),
+	};
+	let mut lease = authority
+		.leaf(
+			outside,
+			source,
+			input.usage.grant_id,
+			input.usage.admission_id,
+		)
+		.await?;
+	let result = async {
+		exact_provider(lease.description(), &input.usage)?;
+		let (operation, evidence) = asked?;
+		evidence.supports(&lease.description().semantic, &operation)?;
+		lease.reserve(&input.usage).await
+	}
+	.await;
+	lease.finish_reservations(result).await
+}
+
+/// What this Node's journal says about a step it dispatches.
+struct Dispatched {
+	record: aidash_domain::generation::dispatch::Record,
+	run: Run,
+	boundary: StepBoundary,
+	/// The step has a READY retrieval of its own.
+	retrieved: bool,
+}
+
+async fn dispatched(
+	outside: &mut crate::OutsideTx,
+	repository: &dyn GenerationProtocolRepository,
+	dispatch_repository: &dyn GenerationDispatchRepository,
+	input: &Input,
+) -> Result<Dispatched> {
+	let record = dispatch::bound(outside, dispatch_repository, input).await?;
+	let run = repository.run(outside, input.usage.admission_id).await?;
+	let boundary: StepBoundary =
+		serde_json::from_value(input.boundary.clone()).map_err(|_| Error::Forbidden)?;
+	let retrieved = boundary.reuses.is_none()
+		&& repository
+			.semantic_ready(outside, run.id, input.usage.grant_id, run.step)
+			.await?;
+	Ok(Dispatched {
+		record,
+		run,
+		boundary,
+		retrieved,
+	})
 }
 
 pub async fn verify(
@@ -205,20 +277,29 @@ pub async fn verify(
 	{
 		return Err(Error::Forbidden);
 	}
+	// Read before the lease, which keeps its transaction until it ends. Only the
+	// lease decides, so that a refusal stays in its audit.
+	let journaled = dispatched(outside, repository, dispatch_repository, &input).await;
 	let mut lease = authority
-		.leaf(source, input.usage.grant_id, input.usage.admission_id)
+		.leaf(
+			outside,
+			source,
+			input.usage.grant_id,
+			input.usage.admission_id,
+		)
 		.await?;
-	let description = lease.description().clone();
 	let result = async {
-		exact_provider(&description, &input.usage)?;
-		let record = dispatch::bound(outside, dispatch_repository, &input).await?;
-		let run = repository.run(outside, input.usage.admission_id).await?;
-		let boundary: StepBoundary =
-			serde_json::from_value(input.boundary.clone()).map_err(|_| Error::Forbidden)?;
+		exact_provider(lease.description(), &input.usage)?;
+		let Dispatched {
+			record,
+			run,
+			boundary,
+			retrieved,
+		} = journaled?;
 		if record.peer_node != source || record.state != "PREPARING" || boundary.step != run.step {
 			return Err(Error::Forbidden);
 		}
-		if description.semantic.disabled() {
+		if lease.description().semantic.disabled() {
 			return Ok(true);
 		}
 		match boundary.reuses {
@@ -229,9 +310,7 @@ pub async fn verify(
 				.await?
 				.authorizes(run.id, input.usage.grant_id, run.step)
 				.map_err(refused)?,
-			None if repository
-				.semantic_ready(outside, run.id, input.usage.grant_id, run.step)
-				.await? => {}
+			None if retrieved => {}
 			None => return Err(Error::RemoteSemantic(Failure::Pending)),
 		}
 		Ok(true)
@@ -347,7 +426,10 @@ pub async fn admit(
 		if let Binding::RequiredHome { home_lineage, .. } = &description.semantic {
 			verify_receipts(home_lineage, &receipts, &input.usage)?;
 		}
-		let mut lease = authority.worker(run).await?.ok_or(Error::Forbidden)?;
+		let mut lease = authority
+			.worker(outside, run)
+			.await?
+			.ok_or(Error::Forbidden)?;
 		let local = lease.reserve(&input.usage).await;
 		receipts.extend(lease.finish_reservations(local).await?);
 		dispatch::admitted(outside, dispatch_repository, &input, &receipts).await
@@ -355,6 +437,7 @@ pub async fn admit(
 	.await;
 	if let Err(error) = result {
 		let _ = dispatch::finish(
+			outside,
 			dispatch_repository,
 			delivery,
 			&input,

@@ -566,17 +566,22 @@ pub(super) async fn item_runs_and_tasks(
 		.unwrap();
 	let mut tasks = Vec::with_capacity(task_ids.len());
 	for id in &task_ids {
-		tasks.push(s.runtime.store.task(&TEST_FIXTURE, *id).await.unwrap());
+		tasks.push(
+			aidash_server::database::test_root(async |outside| {
+				s.runtime.store.task(outside, &TEST_FIXTURE, *id).await
+			})
+			.await
+			.unwrap(),
+		);
 	}
-	let runs = s
-		.runtime
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.filter(|r| task_ids.contains(&r.task_id))
-		.collect();
+	let runs = aidash_server::database::test_root(async |outside| {
+		s.runtime.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.filter(|r| task_ids.contains(&r.task_id))
+	.collect();
 	(tasks, runs)
 }
 
@@ -4168,16 +4173,15 @@ async fn goal_judge_propagates_provider_errors_once_and_retries_only_invalid_jso
 			.clone(),
 	)
 	.unwrap();
-	let reviewer_run = scenario
-		.runtime
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.task_id == reviewer_task)
-		.expect("reviewer run")
-		.id;
+	let reviewer_run = aidash_server::database::test_root(async |outside| {
+		scenario.runtime.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id == reviewer_task)
+	.expect("reviewer run")
+	.id;
 	let revoke_sql = Query::insert()
 		.into_table(Alias::new("egress_run_revocations"))
 		.columns(["run_id", "tenant", "revoked_at", "reason"].map(Alias::new))

@@ -7,20 +7,53 @@ use aidash_domain::{
 		dispatch::Input,
 		remote::{Reserved, Usage},
 	},
-	semantic::remote::{Operation, reuse::CitedOperation},
+	semantic::remote::{Binding, Operation, reuse::CitedOperation},
 };
 use async_trait::async_trait;
 use uuid::Uuid;
+
+/// One input of a Run, as this Node stored it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredInput {
+	pub sequence: i64,
+	pub message: Option<Uuid>,
+	pub digest: String,
+}
+
+/// This Node's durable record of a semantic operation, read before the
+/// transaction that decides about it.
+#[derive(Debug, Clone)]
+pub struct OperationEvidence {
+	pub record: aidash_domain::semantic::remote::journal::Record,
+	/// The step the admitted Run is at.
+	pub step: i32,
+	pub inputs: Vec<StoredInput>,
+}
+
+impl OperationEvidence {
+	/// The receiver durably fixed these inputs before asking Home. Home cannot
+	/// substitute a different query, step, budget, or admission in a callback.
+	pub fn supports(&self, binding: &Binding, operation: &Operation) -> Result<()> {
+		crate::semantic::remote_journal::matches(&self.record, operation, binding)?;
+		let known = operation.inputs.iter().all(|required| {
+			self.inputs.iter().any(|stored| {
+				stored.sequence == required.sequence
+					&& stored.message == Some(required.id)
+					&& stored.digest == required.digest
+			})
+		});
+		if self.step != operation.boundary.step || !known {
+			return Err(crate::Error::Forbidden);
+		}
+		Ok(())
+	}
+}
 
 /// An owned lease retains current policy and credential locks. Drop rolls back
 /// unfinished work; completion preserves the native denial audit semantics.
 #[async_trait]
 pub trait GenerationProtocolReservation: Send {
-	async fn reserve(
-		&mut self,
-		outside: &mut crate::OutsideTx,
-		usage: &Usage,
-	) -> Result<Vec<Reserved>>;
+	async fn reserve(&mut self, usage: &Usage) -> Result<Vec<Reserved>>;
 	async fn finish_reservations(
 		self: Box<Self>,
 		result: Result<Vec<Reserved>>,
@@ -51,6 +84,7 @@ pub trait GenerationProtocolAuthority: Send + Sync {
 	fn node_id(&self) -> &str;
 	async fn leaf(
 		&self,
+		outside: &mut crate::OutsideTx,
 		source: &str,
 		grant: Uuid,
 		admission: Uuid,
@@ -61,13 +95,18 @@ pub trait GenerationProtocolAuthority: Send + Sync {
 		source: &str,
 		grant: Uuid,
 	) -> Result<Box<dyn GenerationProtocolLease>>;
-	async fn worker(&self, run: &Run) -> Result<Option<Box<dyn GenerationProtocolReservation>>>;
-	async fn verify_semantic(
+	async fn worker(
 		&self,
 		outside: &mut crate::OutsideTx,
-		description: &Description,
+		run: &Run,
+	) -> Result<Option<Box<dyn GenerationProtocolReservation>>>;
+	/// What this Node's own journal says about `operation`. A lease compares it
+	/// with the authority it holds; see [`OperationEvidence::supports`].
+	async fn operation_evidence(
+		&self,
+		outside: &mut crate::OutsideTx,
 		operation: &Operation,
-	) -> Result<()>;
+	) -> Result<OperationEvidence>;
 	async fn verify_peer(
 		&self,
 		outside: &mut crate::OutsideTx,

@@ -783,7 +783,12 @@ async fn startup_upgrades_stored_system_declarations_without_changing_tenant_acc
 			assert_eq!(&persisted, expected);
 		}
 		assert_eq!(
-			authorization.snapshot("acme").await.unwrap().revision,
+			aidash_server::database::test_root(async |outside| authorization
+				.snapshot(outside, "acme")
+				.await)
+			.await
+			.unwrap()
+			.revision,
 			original.revision
 		);
 		for (subject, status) in [("reader", 200), ("other", 403)] {
@@ -1073,7 +1078,11 @@ async fn seed_system_reinstalls_missing_builtin_agent_subjects_when_configurator
 		.await
 		.unwrap();
 
-	let snapshot = authorization.snapshot(tenant.as_str()).await.unwrap();
+	let snapshot = aidash_server::database::test_root(async |outside| {
+		authorization.snapshot(outside, tenant.as_str()).await
+	})
+	.await
+	.unwrap();
 	let missing_subject = snapshot
 		.bundle
 		.subjects
@@ -1093,7 +1102,11 @@ async fn seed_system_reinstalls_missing_builtin_agent_subjects_when_configurator
 	test_root(async |outside| registry.seed_system(outside).await)
 		.await
 		.unwrap();
-	let after = authorization.snapshot(tenant.as_str()).await.unwrap();
+	let after = aidash_server::database::test_root(async |outside| {
+		authorization.snapshot(outside, tenant.as_str()).await
+	})
+	.await
+	.unwrap();
 	assert!(
 		after.bundle.subjects.contains_key(&missing_subject),
 		"missing built-in agent subject {missing_subject} should be reinstalled"

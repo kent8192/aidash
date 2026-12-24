@@ -62,7 +62,11 @@ pub(super) fn cell_databases(
 	Ok(cells)
 }
 
-pub async fn serve(settings: ProjectSettings, workers: bool) -> Result<()> {
+pub async fn serve(
+	outside: &mut aidash_application::OutsideTx,
+	settings: ProjectSettings,
+	workers: bool,
+) -> Result<()> {
 	// The server's login cannot change the schema; `migrate` runs first as its owner.
 	crate::telemetry::initialize();
 	if settings.provider_credentials.store.is_some() {

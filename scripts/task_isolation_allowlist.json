@@ -652,11 +652,11 @@
     },
     {
       "path": "server/src/apps/identity/services/execution.rs",
-      "site": "access_for_run_with_mode",
+      "site": "open_under_grant",
       "kind": "tx-owner",
       "count": 2,
       "stage": "PR 8",
-      "reason": "PR 8d kept boundary: returns live Access leases to PR 8e execution/ callers (access_for_run, proof_for_run) (ADR 0234)."
+      "reason": "PR 8f-3b seals it: the setup of every scope that acts under a Run's grant, called through Open::with, which holds the token (ADR 0234)."
     },
     {
       "path": "server/src/apps/identity/services/execution.rs",
@@ -1169,6 +1169,22 @@
       "count": 1,
       "stage": "PR 8",
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/database/native.rs",
+      "site": "impl Pool::begin_elsewhere",
+      "kind": "raw-spawn",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Test fixture, absent from release builds: a rival's transaction has to belong to another task (ADR 0234)."
+    },
+    {
+      "path": "server/src/database/native.rs",
+      "site": "impl Pool::begin_elsewhere",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Test fixture, absent from release builds: the transaction a rival of the test holds (ADR 0234)."
     },
     {
       "path": "server/src/database/native.rs",

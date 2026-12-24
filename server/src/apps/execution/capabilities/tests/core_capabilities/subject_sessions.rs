@@ -17,12 +17,12 @@ fn shared_thread(
 	let capability_fixture = Box::pin(capability_fixture);
 	async move {
 		let c = capability_fixture.await;
-		let thread =
-			c.f.store
-				.task(&TEST_FIXTURE, c.task)
-				.await
-				.unwrap()
-				.thread_id;
+		let thread = aidash_server::database::test_root(async |outside| {
+			c.f.store.task(outside, &TEST_FIXTURE, c.task).await
+		})
+		.await
+		.unwrap()
+		.thread_id;
 		let (_, credential) = async {
 			(
 				200_u16,
@@ -145,7 +145,11 @@ async fn delegated_thread_child(#[future] shared_thread: SharedThread) -> (Share
 		.0,
 		200
 	);
-	let parent = f.c.f.store.run(&TEST_FIXTURE, f.runs[1]).await.unwrap();
+	let parent = aidash_server::database::test_root(async |outside| {
+		f.c.f.store.run(outside, &TEST_FIXTURE, f.runs[1]).await
+	})
+	.await
+	.unwrap();
 	let (status, child) = common::post(
 		&f.c.app,
 		&f.bob,

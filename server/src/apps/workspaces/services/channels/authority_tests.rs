@@ -70,7 +70,11 @@ impl Upload {
 		let authorization = Authorization {
 			pool: runtime.store.pool.clone(),
 		};
-		let actor = authorization.authenticate(&token).await.unwrap();
+		let actor = crate::database::test_root(async |outside| {
+			authorization.authenticate(outside, &token).await
+		})
+		.await
+		.unwrap();
 		let thread = runtime
 			.store
 			.create_thread(&scope, "alice", "Private PNG")

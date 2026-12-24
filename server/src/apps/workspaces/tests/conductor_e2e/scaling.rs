@@ -393,7 +393,11 @@ async fn card_state(s: &Scenario) -> String {
 		),
 	)
 	.await;
-	let run = s.runtime.store.run(&TEST_FIXTURE, s.run).await.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		s.runtime.store.run(outside, &TEST_FIXTURE, s.run).await
+	})
+	.await
+	.unwrap();
 	format!(
 		"Card closed_at {closed:?}; Conductor phase {:?}, team_wait {}",
 		run.phase(),
@@ -461,14 +465,14 @@ async fn item_runs(s: &Scenario, queue: &Value) -> BTreeMap<String, Run> {
 			)
 		})
 		.collect();
-	s.runtime
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.filter_map(|run| tasks.get(&run.task_id).cloned().map(|id| (id, run)))
-		.collect()
+	aidash_server::database::test_root(async |outside| {
+		s.runtime.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.filter_map(|run| tasks.get(&run.task_id).cloned().map(|id| (id, run)))
+	.collect()
 }
 
 fn in_flight(runs: &BTreeMap<String, Run>) -> usize {
@@ -555,10 +559,13 @@ async fn planned_queue_notices_bind_messages_in_the_conductors_thread(
 	);
 	let team: Uuid = serde_json::from_value(card["task_plan"]["cards"]["batch"].clone()).unwrap();
 	assert_ne!(team, scenario.thread);
-	let home = store
-		.snapshot(&TEST_FIXTURE, scenario.thread)
-		.await
-		.unwrap();
+	let home = aidash_server::database::test_root(async |outside| {
+		store
+			.snapshot(outside, &TEST_FIXTURE, scenario.thread)
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(inputs.iter().any(|i| i.content.starts_with("Work Queue ")));
 	// Every team notice the Conductor receives, including queue notices without
 	// a recipient (#1530), must be readable from its own Thread.
@@ -634,7 +641,11 @@ async fn a_queue_starts_with_four_items_in_flight_and_the_rest_pending(
 	assert_eq!(runs.len(), 4, "only running items have a Run");
 	assert!(runs.values().all(|run| !tasks.contains(&run.task_id)));
 	assert_eq!(in_flight(&runs), 4);
-	let conductor = s.runtime.store.run(&TEST_FIXTURE, s.run).await.unwrap();
+	let conductor = aidash_server::database::test_root(async |outside| {
+		s.runtime.store.run(outside, &TEST_FIXTURE, s.run).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		conductor.recovery.team_tasks.len(),
 		1,
@@ -1135,7 +1146,11 @@ async fn an_ordinary_run_that_is_throttled_waits_in_a_shared_outage(
 		}
 	}
 	assert_eq!(throttle_rows(&s).await, 1);
-	let run = s.runtime.store.run(&TEST_FIXTURE, s.run).await.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		s.runtime.store.run(outside, &TEST_FIXTURE, s.run).await
+	})
+	.await
+	.unwrap();
 	assert!(!run.phase().is_terminal(), "{:?}", run.causes);
 	assert_eq!(
 		count(
@@ -1379,7 +1394,11 @@ async fn resume_as_person(s: &Scenario) -> (u16, Value) {
 /// completion starts the resumed items.
 async fn resume_as_conductor(s: &Scenario, key: &str) -> Value {
 	use aidash_server::authorization::services::execution::StepAuthority;
-	let root = s.runtime.store.run(&TEST_FIXTURE, s.run).await.unwrap();
+	let root = aidash_server::database::test_root(async |outside| {
+		s.runtime.store.run(outside, &TEST_FIXTURE, s.run).await
+	})
+	.await
+	.unwrap();
 	let authority =
 		test_root(async |outside| StepAuthority::begin(outside, &s.runtime, &root).await)
 			.await
@@ -1777,13 +1796,12 @@ async fn stopping_the_flow_cancels_every_item_and_nothing_revives_or_starts(
 	let (s, _) = open_queue(&fixture, 6, None).await;
 	let q = queue(&s).await;
 	assert_eq!((n(&q, "running"), n(&q, "pending")), (4, 2), "{q}");
-	let root = s
-		.runtime
-		.store
-		.run(&TEST_FIXTURE, s.run)
-		.await
-		.unwrap()
-		.task_id;
+	let root = aidash_server::database::test_root(async |outside| {
+		s.runtime.store.run(outside, &TEST_FIXTURE, s.run).await
+	})
+	.await
+	.unwrap()
+	.task_id;
 	let browser = common::BrowserMapping::new(&s.runtime, "acme", "alice").await;
 	let (status, stopped) = browser
 		.send(
@@ -1873,7 +1891,11 @@ async fn a_document_that_carries_a_limit_is_refused_with_the_rule(
 	let w = worker(&s);
 	let mut refusal = None;
 	for _ in 0..50 {
-		let run = s.runtime.store.run(&TEST_FIXTURE, s.run).await.unwrap();
+		let run = aidash_server::database::test_root(async |outside| {
+			s.runtime.store.run(outside, &TEST_FIXTURE, s.run).await
+		})
+		.await
+		.unwrap();
 		refusal = run
 			.context
 			.events()
@@ -1885,7 +1907,11 @@ async fn a_document_that_carries_a_limit_is_refused_with_the_rule(
 		tick(&w).await;
 	}
 	let Some(refusal) = refusal else {
-		let run = s.runtime.store.run(&TEST_FIXTURE, s.run).await.unwrap();
+		let run = aidash_server::database::test_root(async |outside| {
+			s.runtime.store.run(outside, &TEST_FIXTURE, s.run).await
+		})
+		.await
+		.unwrap();
 		let events: Vec<String> = run
 			.context
 			.events()
@@ -1924,7 +1950,13 @@ async fn sweep_evaluation_revisits_a_busy_card_without_consuming_its_round(
 	let original = s.thread;
 	// Keep the first Card's item Runs out of the worker while setting up
 	// the second. Both queues must still have running items at evaluation.
-	let mut setup = s.runtime.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let mut setup = s
+		.runtime
+		.store
+		.pool
+		.begin_elsewhere(&TEST_FIXTURE)
+		.await
+		.unwrap();
 	let held = aidash_server::database::lock_order::scalar_all::<Uuid>(
 		&mut *setup,
 		aidash_server::database::lock_order::LockResource::TaskExecutions,
@@ -1951,16 +1983,15 @@ async fn sweep_evaluation_revisits_a_busy_card_without_consuming_its_round(
 	.await;
 	assert_eq!(status, 200, "{opened}");
 	s.thread = serde_json::from_value(opened["id"].clone()).unwrap();
-	s.run = s
-		.runtime
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|r| r.thread_id == s.thread)
-		.unwrap()
-		.id;
+	s.run = aidash_server::database::test_root(async |outside| {
+		s.runtime.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|r| r.thread_id == s.thread)
+	.unwrap()
+	.id;
 	plan.lock().unwrap().conductor = VecDeque::from([
 		call("goal_propose", json!({"goal": "Process every item."})),
 		call(
@@ -2248,7 +2279,11 @@ async fn open_reader_queue(
 		.members["feeder"]
 		.run
 		.unwrap();
-	let feeder = s.runtime.store.run(&TEST_FIXTURE, feeder_id).await.unwrap();
+	let feeder = aidash_server::database::test_root(async |outside| {
+		s.runtime.store.run(outside, &TEST_FIXTURE, feeder_id).await
+	})
+	.await
+	.unwrap();
 	(s, feeder)
 }
 

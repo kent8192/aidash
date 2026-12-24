@@ -1735,7 +1735,6 @@ async fn invitation_waits_when_member_admission_is_refused(
 	impl aidash_application::usage::Admission for RefuseMember {
 		async fn admit(
 			&self,
-			_outside: &mut aidash_application::OutsideTx,
 			_: &str,
 			work: aidash_application::usage::Work,
 		) -> aidash_application::Result<aidash_application::usage::Verdict> {
@@ -2487,7 +2486,10 @@ async fn configurator_context(
 		.bind(Uuid::new_v4()).bind(format!("{ID}@{VERSION}")).bind(thread).execute(&mut *tx).await.unwrap();
 	tx.commit().await.unwrap();
 	let scope = aidash_application::tenancy::TenancyScope::tenant(&t.tenant).unwrap();
-	let run = f.store.run(&scope, id).await.unwrap();
+	let run =
+		aidash_server::database::test_root(async |outside| f.store.run(outside, &scope, id).await)
+			.await
+			.unwrap();
 	ToolContext {
 		home: Home::new(f.clone(), run.clone()),
 		store: f.store.clone(),
@@ -2578,7 +2580,7 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 			let finished = tokio::time::timeout(std::time::Duration::from_secs(30), async {
 				let mut decided = None;
 				loop {
-					let current = f.store.run(&TEST_FIXTURE, run).await.unwrap();
+					let current = aidash_server::database::test_root(async |outside| f.store.run(outside, &TEST_FIXTURE, run).await).await.unwrap();
 					if (name == "goal_propose" && current.recovery.team_wait)
 						|| current.context.events().any(|event| {
 							matches!(event, ContextEvent::Tool { call, .. } if call.name == name)
@@ -2615,7 +2617,11 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 			match finished {
 				Ok(run) => run,
 				Err(_) => {
-					let current = f.store.run(&TEST_FIXTURE, run).await.unwrap();
+					let current = aidash_server::database::test_root(async |outside| {
+						f.store.run(outside, &TEST_FIXTURE, run).await
+					})
+					.await
+					.unwrap();
 					let last = current
 						.context
 						.events()
@@ -2637,14 +2643,14 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 		}
 	};
 	let root: Uuid = serde_json::from_value(thread["task"]["id"].clone()).unwrap();
-	let conductor = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.task_id == root)
-		.expect("the Configure Tenant route admits a Conductor");
+	let conductor = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id == root)
+	.expect("the Configure Tenant route admits a Conductor");
 	let member = advance_call(conductor.id, "goal_propose")
 		.await
 		.recovery
@@ -2652,14 +2658,14 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 		.first()
 		.copied()
 		.expect("the Conductor hands the Goal to the Configurator");
-	let run = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.task_id == member)
-		.expect("the handed-off Configurator Run");
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id == member)
+	.expect("the handed-off Configurator Run");
 	assert_eq!(run.agent_id, ID);
 	let (status, review) = t
 		.alice(
@@ -3793,17 +3799,14 @@ async fn tenant_configurator_thread_pins_role_prompt_when_enabled(
 	// which pins the conducted requester. The Configurator's own Run is created
 	// on handoff and pins `Position::TenantConfigurator`; `role_prompts` covers
 	// that position directly.
-	let run =
-		t.d.federation
-			.store
-			.runs(&scope)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| {
-				run.thread_id == thread_id && run.agent_id == aidash_domain::tool::conductor::ID
-			})
-			.expect("configurator conductor run");
+	let run = aidash_server::database::test_root(async |outside| {
+		t.d.federation.store.runs(outside, &scope).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.thread_id == thread_id && run.agent_id == aidash_domain::tool::conductor::ID)
+	.expect("configurator conductor run");
 	assert_eq!(
 		run.context.role_prompt,
 		Some(Pinned::new(

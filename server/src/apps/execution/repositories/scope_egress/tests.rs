@@ -722,7 +722,13 @@ async fn scope_purge_erases_a_daily_row_committed_while_purge_waits(
 
 	let purge = async {
 		if whole_tenant {
-			let deletion = tenant_purge::claim(store).await.unwrap().pop().unwrap();
+			let deletion = crate::database::test_root(async |outside| {
+				tenant_purge::claim(outside, store).await
+			})
+			.await
+			.unwrap()
+			.pop()
+			.unwrap();
 			test_root(async |outside| tenant_purge::purge_tenant(outside, store, deletion).await)
 				.await
 				.unwrap();
@@ -1197,17 +1203,10 @@ async fn initialization_cache_is_bounded_and_evicted_scopes_keep_their_budget(
 		federation.store.clone(),
 		federation.config.scratch_policy.clone(),
 	));
-	let credential = test_root(async |outside| {
-		authority
-			.credential(
-				outside,
-				"acme",
-				space,
-				tenant_roots::egress_run(&federation.store, "acme").await,
-			)
-			.await
-	})
-	.await
+	let credential = {
+		let before = tenant_roots::egress_run(&federation.store, "acme").await;
+		test_root(async |outside| authority.credential(outside, "acme", space, before).await).await
+	}
 	.unwrap();
 	let durable = DurableScopes::new(federation.store.clone(), authority);
 	let scope = durable.resolve(&credential).await.unwrap();
@@ -1409,17 +1408,10 @@ async fn a_scope_credential_opens_its_live_scratch_space_until_the_space_is_dele
 		durable.check_active(&resolved, &credential).await,
 		Err(aidash_application::Error::Forbidden)
 	));
-	let other = test_root(async |outside| {
-		authority
-			.credential(
-				outside,
-				"acme",
-				space,
-				tenant_roots::egress_run(&federation.store, "acme").await,
-			)
-			.await
-	})
-	.await
+	let other = {
+		let before = tenant_roots::egress_run(&federation.store, "acme").await;
+		test_root(async |outside| authority.credential(outside, "acme", space, before).await).await
+	}
 	.unwrap();
 	assert!(durable.resolve(&other).await.is_ok());
 	let preparation = test_root(async |outside| {
@@ -1806,17 +1798,10 @@ async fn deleting_the_tenant_or_the_node_closes_the_scope_credential_until_it_is
 		federation.store.clone(),
 		federation.config.scratch_policy.clone(),
 	));
-	let credential = test_root(async |outside| {
-		authority
-			.credential(
-				outside,
-				"acme",
-				space,
-				tenant_roots::egress_run(&federation.store, "acme").await,
-			)
-			.await
-	})
-	.await
+	let credential = {
+		let before = tenant_roots::egress_run(&federation.store, "acme").await;
+		test_root(async |outside| authority.credential(outside, "acme", space, before).await).await
+	}
 	.unwrap();
 	let durable = DurableScopes::new(federation.store.clone(), authority);
 	let open = durable.resolve(&credential).await.unwrap();
@@ -1905,17 +1890,10 @@ async fn forwarded_bytes_count_for_the_scope_while_its_authority_is_refused(
 		federation.store.clone(),
 		federation.config.scratch_policy.clone(),
 	));
-	let credential = test_root(async |outside| {
-		authority
-			.credential(
-				outside,
-				"acme",
-				space,
-				tenant_roots::egress_run(&federation.store, "acme").await,
-			)
-			.await
-	})
-	.await
+	let credential = {
+		let before = tenant_roots::egress_run(&federation.store, "acme").await;
+		test_root(async |outside| authority.credential(outside, "acme", space, before).await).await
+	}
 	.unwrap();
 	let durable = DurableScopes::new(federation.store.clone(), authority);
 	let open = durable.resolve(&credential).await.unwrap();

@@ -177,16 +177,16 @@ impl Rig {
 
 	async fn dispatch(&self) {
 		// The first pass may claim the snapshot while the stop is still in flight.
-		test_root(async |outside| {
-			outbox::run_layer_now(outside, &self.store, self.layer().await.id).await
-		})
-		.await
+		{
+			let before = self.layer().await.id;
+			test_root(async |outside| outbox::run_layer_now(outside, &self.store, before).await)
+				.await
+		}
 		.unwrap();
-		test_root(async |outside| {
-			outbox::run_layer_now(outside, &self.store, self.layer().await.id).await
-		})
-		.await
-		.unwrap();
+		let before = self.layer().await.id;
+		test_root(async |outside| outbox::run_layer_now(outside, &self.store, before).await)
+			.await
+			.unwrap();
 	}
 
 	async fn place(&self) -> TaskPlacement {
@@ -356,7 +356,10 @@ impl Rig {
 	/// More root Tasks of the Thread. A completed one may close it, so they start
 	/// before.
 	async fn more<const N: usize>(&self) -> [Uuid; N] {
-		let task = self.store.task(&self.scope, self.task).await.unwrap();
+		let task =
+			test_root(async |outside| self.store.task(outside, &self.scope, self.task).await)
+				.await
+				.unwrap();
 		let mut more = [Uuid::nil(); N];
 		for id in &mut more {
 			*id = running(&self.store, &self.scope, task.thread_id, None)
@@ -526,7 +529,11 @@ async fn child_waits_once_then_mounts_the_saved_parent_copy(#[future] database: 
 	rig.settings.capacity_bytes = 128 << 30;
 	let first = rig.place().await;
 	rig.run(&first).await;
-	let parent = rig.store.task(&rig.scope, rig.task).await.unwrap();
+	let parent = crate::database::test_root(async |outside| {
+		rig.store.task(outside, &rig.scope, rig.task).await
+	})
+	.await
+	.unwrap();
 	let child = running(&rig.store, &rig.scope, parent.thread_id, Some(parent.id)).await;
 	for _ in 0..2 {
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
@@ -641,12 +648,12 @@ async fn a_layer_knows_the_fold_behind_the_file_it_left_alone(#[future] database
 	let db = database.await;
 	let (url, _calls) = runner(Arc::new(Mutex::new(Behavior::Gone))).await;
 	let mut rig = Rig::new(&db, &url).await;
-	let thread = rig
-		.store
-		.task(&rig.scope, rig.task)
-		.await
-		.unwrap()
-		.thread_id;
+	let thread = crate::database::test_root(async |outside| {
+		rig.store.task(outside, &rig.scope, rig.task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let mut later = Vec::new();
 	for _ in 0..3 {
 		later.push(running(&rig.store, &rig.scope, thread, None).await.id);
@@ -824,7 +831,11 @@ async fn publication_binds_child_completion_before_the_outbox_finishes_its_fold(
 	let db = database.await;
 	let (url, calls) = runner(Arc::new(Mutex::new(Behavior::Answers))).await;
 	let mut rig = Rig::new(&db, &url).await;
-	let parent = rig.store.task(&rig.scope, rig.task).await.unwrap();
+	let parent = crate::database::test_root(async |outside| {
+		rig.store.task(outside, &rig.scope, rig.task).await
+	})
+	.await
+	.unwrap();
 	rig.task = running(&rig.store, &rig.scope, parent.thread_id, Some(parent.id))
 		.await
 		.id;

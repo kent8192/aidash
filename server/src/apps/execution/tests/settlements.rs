@@ -443,7 +443,12 @@ async fn settlement_record_persists_with_rls_and_idempotent_replay_and_ack(
 
 	// RLS hides the record from another Tenant. That Tenant can hold the other
 	// side of the same Run, which names the same attempt, and settles it itself.
-	assert!(repo.by_id(&other, saved.id()).await.unwrap().is_none());
+	assert!(
+		crate::database::test_root(async |outside| repo.by_id(outside, &other, saved.id()).await)
+			.await
+			.unwrap()
+			.is_none()
+	);
 	let mut tx = store.pool.begin(&other).await.unwrap();
 	let theirs = settlements::seed_in(tx.as_mut(), "other", task, &settle(vec![]))
 		.await
@@ -451,7 +456,11 @@ async fn settlement_record_persists_with_rls_and_idempotent_replay_and_ack(
 	tx.commit().await.unwrap();
 	assert_eq!(theirs.id(), saved.id());
 	assert!(theirs.unrecorded_calls().is_empty());
-	let stored = repo.by_id(&acme, saved.id()).await.unwrap().unwrap();
+	let stored =
+		crate::database::test_root(async |outside| repo.by_id(outside, &acme, saved.id()).await)
+			.await
+			.unwrap()
+			.unwrap();
 	assert_eq!(stored.unrecorded_calls(), std::slice::from_ref(&call));
 
 	// Unknown invocation_id is rejected.
@@ -476,7 +485,11 @@ async fn settlement_record_persists_with_rls_and_idempotent_replay_and_ack(
 	})
 	.await
 	.unwrap();
-	let stored = repo.by_id(&acme, saved.id()).await.unwrap().unwrap();
+	let stored =
+		crate::database::test_root(async |outside| repo.by_id(outside, &acme, saved.id()).await)
+			.await
+			.unwrap()
+			.unwrap();
 	assert_eq!(stored.unrecorded_calls(), std::slice::from_ref(&call));
 	assert_eq!(
 		stored.effective_retry_class(
@@ -665,7 +678,13 @@ async fn the_port_refuses_a_remote_run_and_a_queue_item(
 			Err(aidash_application::Error::Conflict(_))
 		));
 		assert_eq!(
-			w.store.task(&w.acme, task.id).await.unwrap().status,
+			crate::database::test_root(async |outside| w
+				.store
+				.task(outside, &w.acme, task.id)
+				.await)
+			.await
+			.unwrap()
+			.status,
 			task.status
 		);
 	};
@@ -780,7 +799,10 @@ async fn the_port_abandons_a_task_that_nobody_started(#[future] database: Databa
 			.await
 			.unwrap();
 	assert_eq!(settled.outcome(), transition.settlement().outcome());
-	let ended = store.task(&acme, task.id).await.unwrap();
+	let ended =
+		crate::database::test_root(async |outside| store.task(outside, &acme, task.id).await)
+			.await
+			.unwrap();
 	assert_eq!(
 		(ended.status, ended.revision),
 		(TaskStatus::Abandoned, task.revision + 1)
@@ -792,7 +814,10 @@ async fn the_port_abandons_a_task_that_nobody_started(#[future] database: Databa
 			.unwrap();
 	assert_eq!(replayed, settled);
 	assert_eq!(
-		store.task(&acme, task.id).await.unwrap().revision,
+		crate::database::test_root(async |outside| store.task(outside, &acme, task.id).await)
+			.await
+			.unwrap()
+			.revision,
 		ended.revision
 	);
 }
@@ -1449,7 +1474,10 @@ async fn a_remote_resume_is_resent_and_only_an_unheard_one_is_withdrawn(
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();
-	let refused = store.task(&acme, task.id).await.unwrap();
+	let refused =
+		crate::database::test_root(async |outside| store.task(outside, &acme, task.id).await)
+			.await
+			.unwrap();
 	assert_eq!(
 		(refused.status, refused.revision),
 		(TaskStatus::Failed, failed.revision + 2)
@@ -1463,7 +1491,10 @@ async fn a_remote_resume_is_resent_and_only_an_unheard_one_is_withdrawn(
 		.unwrap()
 		.unwrap();
 	tx.commit().await.unwrap();
-	let running = store.task(&acme, task.id).await.unwrap();
+	let running =
+		crate::database::test_root(async |outside| store.task(outside, &acme, task.id).await)
+			.await
+			.unwrap();
 	let again = |operation| goals::Change {
 		expected_revision: refused.revision,
 		..same_goal(&running, operation)
@@ -1485,7 +1516,10 @@ async fn a_remote_resume_is_resent_and_only_an_unheard_one_is_withdrawn(
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();
-	let kept = store.task(&acme, task.id).await.unwrap();
+	let kept =
+		crate::database::test_root(async |outside| store.task(outside, &acme, task.id).await)
+			.await
+			.unwrap();
 	assert_eq!(
 		(kept.status, kept.revision),
 		(TaskStatus::Running, running.revision)
@@ -1703,7 +1737,13 @@ async fn a_receiving_cards_root_task_settles_apart_from_the_homes_attempt(
 		.unwrap();
 	tx.commit().await.unwrap();
 
-	assert_eq!(store.task(&acme, root.id).await.unwrap().status, status);
+	assert_eq!(
+		crate::database::test_root(async |outside| store.task(outside, &acme, root.id).await)
+			.await
+			.unwrap()
+			.status,
+		status
+	);
 	let repo = SettlementRepository {
 		store: store.clone(),
 	};

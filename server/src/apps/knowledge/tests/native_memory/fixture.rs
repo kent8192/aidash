@@ -245,10 +245,16 @@ async fn setup_endpoint_policy_with_window(
 		.unwrap();
 	tenant_roots::default_node_in(store.pool.fixture_driver(), "acme").await;
 	let registry = Registry::new(store.pool.clone(), &store.deployment).unwrap();
-	registry
-		.seed(&aidash_domain::tenancy::TenantName::new("acme").unwrap())
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		registry
+			.seed(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	test_root(async |outside| registry.seed_system(outside).await)
 		.await
 		.unwrap();
@@ -311,9 +317,10 @@ async fn setup_endpoint_policy_with_window(
 		)
 		.await
 		.unwrap();
+	let administrator = administrator(&store).await;
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| aidash_server::semantic::service::configure(outside,
 		&store,
-		&administrator(&store).await,
+		&administrator,
 		thread.id,
 		aidash_server::semantic::ConfigureIndex {
 			expected_revision: 0,
@@ -397,7 +404,11 @@ pub(super) async fn subject_actor(
 	})
 	.await
 	.unwrap();
-	authorization.authenticate(&issued.token).await.unwrap()
+	aidash_server::database::test_root(async |outside| {
+		authorization.authenticate(outside, &issued.token).await
+	})
+	.await
+	.unwrap()
 }
 
 /// Gives every fact the mutation adds or corrects without Journal provenance

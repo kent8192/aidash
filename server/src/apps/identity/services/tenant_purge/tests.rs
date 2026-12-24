@@ -256,7 +256,10 @@ async fn purging(database: DatabaseFixture, failures: usize) -> Fixture {
 	.execute(&pool)
 	.await
 	.unwrap();
-	let deletion = claim(&store).await.unwrap().remove(0);
+	let deletion = crate::database::test_root(async |outside| claim(outside, &store).await)
+		.await
+		.unwrap()
+		.remove(0);
 	Fixture {
 		_database: database,
 		_storage: storage,

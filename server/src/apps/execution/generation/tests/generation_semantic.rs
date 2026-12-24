@@ -43,14 +43,14 @@ struct Fixture {
 }
 impl Fixture {
 	async fn generated_run(&self) -> aidash_domain::Run {
-		self.f
-			.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| run.agent_id == self.job["agent_id"].as_str().unwrap())
-			.unwrap()
+		aidash_server::database::test_root(async |outside| {
+			self.f.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.agent_id == self.job["agent_id"].as_str().unwrap())
+		.unwrap()
 	}
 
 	async fn drive_with_new_queries(&self) {
@@ -88,18 +88,17 @@ impl Fixture {
 		})
 		.await;
 		if settled.is_err() {
-			let states: Vec<_> = self
-				.f
-				.store
-				.runs(&TEST_FIXTURE)
-				.await
-				.unwrap()
-				.into_iter()
-				.map(|run| {
-					let phase = run.phase();
-					(run.agent_id, phase, run.control)
-				})
-				.collect();
+			let states: Vec<_> = aidash_server::database::test_root(async |outside| {
+				self.f.store.runs(outside, &TEST_FIXTURE).await
+			})
+			.await
+			.unwrap()
+			.into_iter()
+			.map(|run| {
+				let phase = run.phase();
+				(run.agent_id, phase, run.control)
+			})
+			.collect();
 			panic!(
 				"generated execution did not settle in 90s: {states:?}; embedding calls={}, inference calls={}",
 				self.embeddings.load(Ordering::SeqCst),
@@ -318,7 +317,11 @@ async fn generated_embedding_catalog_policy_and_provider_changes_cannot_increase
 		let authorization = aidash_server::authorization::Authorization {
 			pool: fixture.f.store.pool.clone(),
 		};
-		let snapshot = authorization.snapshot("acme").await.unwrap();
+		let snapshot = aidash_server::database::test_root(async |outside| {
+			authorization.snapshot(outside, "acme").await
+		})
+		.await
+		.unwrap();
 		let mut bundle = json!(snapshot.bundle);
 		bundle["policies"].as_array_mut().unwrap().push(json!({"id":"deny-embedding","effect":"deny","subjects":{"ids":["alice"]},"actions":["embedding.invoke"],"resources":{"kinds":["embedding"]}}));
 		authorization
@@ -554,7 +557,11 @@ async fn killed_embedding_worker_retains_uncertain_usage_and_restart_reserves_a_
 		fixture.embedding_started.notified(),
 	)
 	.await;
-	let states = fixture.f.store.runs(&TEST_FIXTURE).await.unwrap();
+	let states = aidash_server::database::test_root(async |outside| {
+		fixture.f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap();
 	// Background workers attached to this database report NULL columns.
 	type ActivityRow = (
 		Option<String>,
@@ -627,15 +634,16 @@ async fn killed_embedding_worker_retains_uncertain_usage_and_restart_reserves_a_
 	// Recovery resumes the generated Run instead of starting another.
 	let generated = fixture.job["agent_id"].as_str().unwrap();
 	assert_eq!(
-		fixture
+		aidash_server::database::test_root(async |outside| fixture
 			.f
 			.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.iter()
-			.filter(|run| run.agent_id == generated)
-			.count(),
+			.runs(outside, &TEST_FIXTURE)
+			.await)
+		.await
+		.unwrap()
+		.iter()
+		.filter(|run| run.agent_id == generated)
+		.count(),
 		1
 	);
 	assert_eq!(fixture.embeddings.load(Ordering::SeqCst), 3);
@@ -805,7 +813,7 @@ mod semantic_fixture_composition {
 		} = _state;
 		async move {let application=application.await;let (f,url,schema)=application.runtime.parts();let app=application.application;let server=server.await;let endpoint=server.url.clone();let memory_recovery_directory=recovery_directory;
 		let (_, token, original_task) = common::bootstrap_with_context(&f, &app, &endpoint, true).await;
-		let thread = f.store.task(&TEST_FIXTURE, original_task).await.unwrap().thread_id;
+		let thread = aidash_server::database::test_root(async |outside| f.store.task(outside, &TEST_FIXTURE, original_task).await).await.unwrap().thread_id;
 		let (_, mut template) = common::get(&app, &token, "/api/registry/research/1.0.0")
 		.await;
 		template.as_object_mut().unwrap().remove("binding_normalization");

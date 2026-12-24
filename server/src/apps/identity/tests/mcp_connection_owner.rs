@@ -36,7 +36,11 @@ async fn mcp_connection_owner_is_only_the_local_runs_chain_root_person(
 	let authorization = aidash_server::authorization::Authorization {
 		pool: f.store.pool.clone(),
 	};
-	let snapshot = authorization.snapshot("acme").await.unwrap();
+	let snapshot = aidash_server::database::test_root(async |outside| {
+		authorization.snapshot(outside, "acme").await
+	})
+	.await
+	.unwrap();
 	let mut bundle = snapshot.bundle;
 	bundle.subjects.insert(
 		"mcp-service".into(),

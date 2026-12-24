@@ -64,7 +64,11 @@ impl TestEnv {
 				"resources": {"kinds": ["*"]}
 			}]
 		});
-		let current_revision = auth.snapshot("acme").await.unwrap().revision;
+		let current_revision =
+			crate::database::test_root(async |outside| auth.snapshot(outside, "acme").await)
+				.await
+				.unwrap()
+				.revision;
 		auth.replace(
 			"acme",
 			current_revision,
@@ -127,7 +131,11 @@ impl TestEnv {
 		let auth = Authorization {
 			pool: self.store.pool.clone(),
 		};
-		let revision = auth.snapshot("acme").await.unwrap().revision;
+		let revision =
+			crate::database::test_root(async |outside| auth.snapshot(outside, "acme").await)
+				.await
+				.unwrap()
+				.revision;
 		auth.replace(
 			"acme",
 			revision,

@@ -472,7 +472,12 @@ async fn sweep_checkpoint_never_overtakes_a_locked_head_on_the_same_layer(
 	let commands = due(&rig, first).await;
 	assert_eq!(commands.len(), 2);
 	let pending = rig.rows(first).await.checkpoints;
-	let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let mut holder = rig
+		.store
+		.control_pool
+		.begin_elsewhere(&rig.scope)
+		.await
+		.unwrap();
 	assert_eq!(
 		crate::database::lock_order::queries::query_all_models::<TaskLayerCommand>(
 			&mut *holder,
@@ -1017,6 +1022,7 @@ async fn rival_reservation(
 			let mut reservations = staging::reserve(
 				&runtime,
 				&pool,
+				outside,
 				outside,
 				"acme",
 				staging::Purpose::Fold,

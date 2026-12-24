@@ -952,7 +952,7 @@ pub async fn hand_on<R: HandOnRepository>(
 			}),
 		)
 		.await?;
-	let delegation = repository.delegate(chain, &onward).await?;
+	let delegation = repository.delegate(outside, chain, &onward).await?;
 	let result = serde_json::to_value(delegation)?;
 	// The child is handed on whether or not the answer is saved, so a failed
 	// save does not turn it into a refusal. Only a repeat of this command after

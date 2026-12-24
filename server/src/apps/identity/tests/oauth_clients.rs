@@ -139,7 +139,8 @@ impl Store for Remote {
 		tenant: &str,
 		id: Uuid,
 	) -> StoreResult<()> {
-		self.create(tenant, id).await
+		aidash_server::database::test_root(async |outside| self.create(outside, tenant, id).await)
+			.await
 	}
 	async fn add_version(
 		&self,
@@ -207,19 +208,29 @@ async fn a_write_that_arrives_after_a_deletion_is_swept(#[future] endpoint: Endp
 	test_root(async |outside| store.create_oauth_client(outside, "alpha", id).await)
 		.await
 		.unwrap();
-	store
-		.add_version("alpha", &resource, &"first-client-secret".into())
-		.await
-		.unwrap();
-	store.delete("alpha", &resource).await.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		store
+			.add_version(outside, "alpha", &resource, &"first-client-secret".into())
+			.await
+	})
+	.await
+	.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		store.delete(outside, "alpha", &resource).await
+	})
+	.await
+	.unwrap();
 	assert!(remote.0.lock().unwrap().is_empty());
 
 	for refused in [
 		test_root(async |outside| store.create_oauth_client(outside, "alpha", id).await).await,
-		store
-			.add_version("alpha", &resource, &"late-client-secret".into())
-			.await
-			.map(drop),
+		aidash_server::database::test_root(async |outside| {
+			store
+				.add_version(outside, "alpha", &resource, &"late-client-secret".into())
+				.await
+		})
+		.await
+		.map(drop),
 	] {
 		assert!(
 			matches!(refused, Err(aidash_application::Error::Conflict(_))),
@@ -269,7 +280,11 @@ async fn names_that_cannot_be_deleted_do_not_hold_up_the_sweep(
 	};
 	for n in 0..25 {
 		let resource = store.oauth_client_resource(Uuid::now_v7());
-		store.delete("alpha", &resource).await.unwrap();
+		aidash_server::database::test_root(async |outside| {
+			store.delete(outside, "alpha", &resource).await
+		})
+		.await
+		.unwrap();
 		remote.1.lock().unwrap().insert(resource.clone());
 		sqlx::query("UPDATE retired_secret_names SET sweep_at = clock_timestamp() - interval '1 hour' - $1 * interval '1 second' WHERE resource = $2")
 			.bind(n)
@@ -280,7 +295,11 @@ async fn names_that_cannot_be_deleted_do_not_hold_up_the_sweep(
 	}
 	let last = Uuid::now_v7();
 	let resource = store.oauth_client_resource(last);
-	store.delete("alpha", &resource).await.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		store.delete(outside, "alpha", &resource).await
+	})
+	.await
+	.unwrap();
 	sqlx::query("UPDATE retired_secret_names SET sweep_at = clock_timestamp() WHERE resource = $1")
 		.bind(&resource)
 		.execute(f.runtime.store.pool.fixture_driver())

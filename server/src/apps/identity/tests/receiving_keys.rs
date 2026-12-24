@@ -316,6 +316,7 @@ async fn receiving_rollover_survives_discovery_outage_restart(
 		body: body_bytes.as_bytes(),
 	};
 	let admitted = inbound::accept(
+		outside,
 		inbound::Inbound {
 			receiver: receiver.clone(),
 			sender: sender.clone(),
@@ -344,6 +345,7 @@ async fn receiving_rollover_survives_discovery_outage_restart(
 	.await;
 	assert!(matches!(
 		inbound::accept(
+			outside,
 			inbound::Inbound {
 				receiver: receiver.clone(),
 				sender: sender.clone(),

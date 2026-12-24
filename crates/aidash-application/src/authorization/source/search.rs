@@ -105,6 +105,7 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 							.await?;
 					if let Some(input) = preparing {
 						let _ = dispatch::finish(
+							outside,
 							repository.dispatch(),
 							repository.settlement(),
 							&input,
@@ -426,6 +427,7 @@ async fn retrieve<R: SemanticSearchRepository + ?Sized>(
 	// A successful provider response is billable even if the grant was revoked
 	// while no lease was held.
 	dispatch::finish(
+		outside,
 		repository.dispatch(),
 		repository.settlement(),
 		&admission,

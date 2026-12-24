@@ -28,11 +28,12 @@ async fn simultaneous_replica_startup_reuses_the_preapplied_native_schema(
 	let runtime_owner = runtime_fixture.await;
 	let (f, url, schema) = runtime_owner.parts();
 	// Act: simultaneous startup is the lifecycle operation under test.
-	let (a, b, c) = tokio::join!(
-		common::application(f.clone()),
-		common::application(f.clone()),
-		common::application(f.clone())
-	);
+	let (a, b, c) = tokio::try_join!(
+		tokio::spawn(common::application(f.clone())),
+		tokio::spawn(common::application(f.clone())),
+		tokio::spawn(common::application(f.clone()))
+	)
+	.unwrap();
 	let token = common::tenant_token(&f.store, "acme").await;
 	for app in [&a, &b, &c] {
 		let (status, thread) = common::request(
@@ -303,7 +304,11 @@ async fn e2e_knowledge_evaluation_queries_read_run_counters_inside_tenant_scope(
 	let (f, url, schema) = application.runtime.parts();
 	let app = application.application;
 	let (_, _, task) = common::bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let task = f.store.task(&TEST_FIXTURE, task).await.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap();
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let agent = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
 	let run = common::admitted_run(&f, "acme", &task, &agent).await;
@@ -462,7 +467,11 @@ async fn e2e_knowledge_acceptance_diagnostics_select_their_fixture_rows_from_the
 	let (f, url, schema) = application.runtime.parts();
 	let app = application.application;
 	let (_, _, task) = common::bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let task = f.store.task(&TEST_FIXTURE, task).await.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap();
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let agent = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
 	let run = common::admitted_run(&f, "acme", &task, &agent).await;

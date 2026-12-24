@@ -83,22 +83,39 @@ async fn rest_store_writes_payload_once_and_uses_only_metadata_and_lifecycle_end
 	let mut store = SecretManager::new("byok-project".into(), "dev".into()).unwrap();
 	store.api = format!("{url}/v1");
 	store.metadata = format!("{url}/token");
-	store.create("alpha", id).await.unwrap();
-	let key: SecretString = "canary-provider-write-only-key".into();
-	let version = store.add_version("alpha", &resource, &key).await.unwrap();
-	assert_eq!(version, format!("{resource}/versions/2"));
-	assert_eq!(store.versions("alpha", &resource).await.unwrap().len(), 2);
-	store.disable("alpha", &version).await.unwrap();
-	store
-		.disable("alpha", &format!("{resource}/versions/1"))
+	aidash_server::database::test_root(async |outside| store.create(outside, "alpha", id).await)
 		.await
 		.unwrap();
+	let key: SecretString = "canary-provider-write-only-key".into();
+	let version = aidash_server::database::test_root(async |outside| {
+		store.add_version(outside, "alpha", &resource, &key).await
+	})
+	.await
+	.unwrap();
+	assert_eq!(version, format!("{resource}/versions/2"));
+	assert_eq!(store.versions("alpha", &resource).await.unwrap().len(), 2);
+	aidash_server::database::test_root(async |outside| {
+		store.disable(outside, "alpha", &version).await
+	})
+	.await
+	.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		store
+			.disable(outside, "alpha", &format!("{resource}/versions/1"))
+			.await
+	})
+	.await
+	.unwrap();
 	store.destroy("alpha", &version).await.unwrap();
 	store
 		.destroy("alpha", &format!("{resource}/versions/3"))
 		.await
 		.unwrap();
-	store.delete("alpha", &resource).await.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		store.delete(outside, "alpha", &resource).await
+	})
+	.await
+	.unwrap();
 	let calls = calls.lock().unwrap();
 	assert!(
 		calls.iter().all(|(_, p, _)| !p.contains(":access")
@@ -159,7 +176,11 @@ async fn rest_store_rejects_metadata_tokens_without_the_google_response_header()
 	let mut store = SecretManager::new("byok-project".into(), "dev".into()).unwrap();
 	store.api = format!("{url}/v1");
 	store.metadata = format!("{url}/token");
-	let error = store.create("alpha", Uuid::now_v7()).await.unwrap_err();
+	let error = aidash_server::database::test_root(async |outside| {
+		store.create(outside, "alpha", Uuid::now_v7()).await
+	})
+	.await
+	.unwrap_err();
 	assert!(matches!(error, Error::Upstream(_)), "{error:?}");
 	assert_eq!(store_calls.load(Ordering::SeqCst), 0);
 }
@@ -228,22 +249,37 @@ async fn tenant_secrets_live_under_their_own_prefix_and_their_versions_are_seale
 			.validate_resource(&resource.replace("dev-tsec", "prod-tsec"))
 			.is_err()
 	);
-	store.create_secret("alpha", id).await.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		store.create_secret(outside, "alpha", id).await
+	})
+	.await
+	.unwrap();
 	let value: SecretString = "canary-sealed-value-1234".into();
 	let hosts = vec![
 		"API.example.com".to_owned(),
 		"api.example.com".to_owned(),
 		"b.example".to_owned(),
 	];
-	let version = store
-		.add_secret_version("alpha", &resource, &hosts, &value)
-		.await
-		.unwrap();
+	let version = aidash_server::database::test_root(async |outside| {
+		store
+			.add_secret_version(outside, "alpha", &resource, &hosts, &value)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(version, format!("{resource}/versions/2"));
 	assert_eq!(store.versions("alpha", &resource).await.unwrap().len(), 1);
-	store.disable("alpha", &version).await.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		store.disable(outside, "alpha", &version).await
+	})
+	.await
+	.unwrap();
 	store.destroy("alpha", &version).await.unwrap();
-	store.delete("alpha", &resource).await.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		store.delete(outside, "alpha", &resource).await
+	})
+	.await
+	.unwrap();
 	let calls = calls.lock().unwrap();
 	assert!(calls.iter().all(|(_, path, _)| !path.contains(":access")));
 	let created = &calls[0].2;
@@ -269,17 +305,25 @@ async fn a_tenant_secret_version_cannot_be_written_unsealed() {
 	let store = SecretManager::new("byok-project".into(), "dev".into()).unwrap();
 	let resource = store.secret_resource(Uuid::now_v7());
 	let value: SecretString = "canary-value".into();
-	assert!(store.add_version("alpha", &resource, &value).await.is_err());
 	assert!(
-		store
+		aidash_server::database::test_root(async |outside| store
+			.add_version(outside, "alpha", &resource, &value)
+			.await)
+		.await
+		.is_err()
+	);
+	assert!(
+		aidash_server::database::test_root(async |outside| store
 			.add_secret_version(
+				outside,
 				"alpha",
 				&store.resource(Uuid::now_v7()),
 				&["api.example.com".into()],
 				&value,
 			)
-			.await
-			.is_err(),
+			.await)
+		.await
+		.is_err(),
 		"Key Material resources are not Tenant Secrets"
 	);
 }
@@ -354,14 +398,16 @@ async fn oauth_client_writes_seal_binding_and_raw_writes_cannot_forge_connection
 		.unwrap();
 	}
 	assert!(
-		store
+		aidash_server::database::test_root(async |outside| store
 			.add_version(
+				outside,
 				"tenant",
 				&resource,
 				&SecretString::from("forged-connection")
 			)
-			.await
-			.is_err()
+			.await)
+		.await
+		.is_err()
 	);
 	let writes = writes.lock().unwrap();
 	assert_eq!(writes.len(), 2);
@@ -551,10 +597,13 @@ async fn managed_webhook_versions_use_write_only_storage_and_send_raw_body_to_th
 	)
 	.unwrap();
 
-	let first = managed
-		.add_version("alpha", trigger, &"fixture-webhook-secret".into())
-		.await
-		.unwrap();
+	let first = aidash_server::database::test_root(async |outside| {
+		managed
+			.add_version(outside, "alpha", trigger, &"fixture-webhook-secret".into())
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(first, "1");
 	assert!(
 		managed
@@ -568,10 +617,18 @@ async fn managed_webhook_versions_use_write_only_storage_and_send_raw_body_to_th
 			.await
 			.unwrap()
 	);
-	let second = managed
-		.add_version("alpha", trigger, &"fixture-webhook-replacement".into())
-		.await
-		.unwrap();
+	let second = aidash_server::database::test_root(async |outside| {
+		managed
+			.add_version(
+				outside,
+				"alpha",
+				trigger,
+				&"fixture-webhook-replacement".into(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(second, "2");
 	test_root(async |outside| {
 		managed
@@ -663,7 +720,11 @@ async fn a_retried_creation_continues_and_a_deletion_leaves_no_secret() {
 	test_root(async |outside| store.create_oauth_client(outside, "alpha", id).await)
 		.await
 		.unwrap();
-	store.delete("alpha", &resource).await.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		store.delete(outside, "alpha", &resource).await
+	})
+	.await
+	.unwrap();
 	assert!(secrets.lock().unwrap().is_empty());
 	let late = test_root(async |outside| {
 		store
@@ -683,5 +744,9 @@ async fn a_retried_creation_continues_and_a_deletion_leaves_no_secret() {
 	})
 	.await;
 	assert!(late.is_err(), "{late:?}");
-	store.delete("alpha", &resource).await.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		store.delete(outside, "alpha", &resource).await
+	})
+	.await
+	.unwrap();
 }

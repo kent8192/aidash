@@ -81,12 +81,14 @@ async fn independent_database_tiers_converge_after_partial_partition(
 		);
 		for (node, thread) in nodes.iter().zip(&threads) {
 			assert_eq!(
-				node.f
+				crate::database::test_root(async |outside| node
+					.f
 					.store
-					.thread(&TEST_FIXTURE, *thread)
-					.await
-					.unwrap()
-					.revision,
+					.thread(outside, &TEST_FIXTURE, *thread)
+					.await)
+				.await
+				.unwrap()
+				.revision,
 				if abort { 0 } else { repetition + 1 }
 			);
 			assert_eq!(node.get(&format!("/api/threads/{thread}")).await.0, 200);

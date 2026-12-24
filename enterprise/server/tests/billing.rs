@@ -433,10 +433,13 @@ impl Cloud {
 			&agent.id,
 			&agent.version,
 		);
-		f.store
-			.claim(&scope, task.id, task.revision, &owner, &agent)
-			.await
-			.map(|_| ())
+		aidash_server::database::test_root(async |outside| {
+			f.store
+				.claim(outside, &scope, task.id, task.revision, &owner, &agent)
+				.await
+		})
+		.await
+		.map(|_| ())
 	}
 
 	async fn finish(self) {
@@ -786,17 +789,14 @@ async fn stored_bytes_are_sampled_daily_through_physical_purge_except_for_delete
 		.unwrap();
 	let tomorrow = now + Duration::days(1);
 	test_root(async |outside| {
-		meter
-			.storage_sampled(
-				outside,
-				aidash_server::apps::execution::services::storage_usage::samples(
-					&d.federation.store,
-					tomorrow,
-				)
-				.await
-				.unwrap(),
-			)
-			.await
+		let samples = aidash_server::apps::execution::services::storage_usage::samples(
+			outside,
+			&d.federation.store,
+			tomorrow,
+		)
+		.await
+		.unwrap();
+		meter.storage_sampled(outside, samples).await
 	})
 	.await
 	.unwrap();
@@ -830,17 +830,14 @@ async fn stored_bytes_are_sampled_daily_through_physical_purge_except_for_delete
 		.await
 		.unwrap();
 	test_root(async |outside| {
-		meter
-			.storage_sampled(
-				outside,
-				aidash_server::apps::execution::services::storage_usage::samples(
-					&d.federation.store,
-					after_purge,
-				)
-				.await
-				.unwrap(),
-			)
-			.await
+		let samples = aidash_server::apps::execution::services::storage_usage::samples(
+			outside,
+			&d.federation.store,
+			after_purge,
+		)
+		.await
+		.unwrap();
+		meter.storage_sampled(outside, samples).await
 	})
 	.await
 	.unwrap();
@@ -1356,11 +1353,7 @@ async fn admission_decides_from_held_state_and_dedicated_admits_everything(
 		fn name(&self) -> &'static str {
 			"test"
 		}
-		async fn subscription(
-			&self,
-			_outside: &mut aidash_application::OutsideTx,
-			_: Uuid,
-		) -> aidash_server::Result<Option<Subscription>> {
+		async fn subscription(&self, _: Uuid) -> aidash_server::Result<Option<Subscription>> {
 			Ok(Some(self.0.clone()))
 		}
 		async fn change_tier(&self, _: Uuid, _: &str) -> aidash_server::Result<()> {
@@ -1408,11 +1401,10 @@ async fn admission_decides_from_held_state_and_dedicated_admits_everything(
 	}
 	// The Mirror reads Aidash's own rows, which is all admission needs.
 	assert!(
-		test_root(async |outside| Mirror {
+		Mirror {
 			pool: d.control().clone()
 		}
-		.subscription(outside, account)
-		.await)
+		.subscription(account)
 		.await
 		.unwrap()
 		.is_some()
@@ -1598,11 +1590,7 @@ impl PaymentState for DelayedTier {
 	fn name(&self) -> &'static str {
 		"test"
 	}
-	async fn subscription(
-		&self,
-		_outside: &mut aidash_application::OutsideTx,
-		account: Uuid,
-	) -> aidash_server::Result<Option<Subscription>> {
+	async fn subscription(&self, account: Uuid) -> aidash_server::Result<Option<Subscription>> {
 		store::subscription(&self.pool, account).await
 	}
 	async fn change_tier(&self, account: Uuid, tier: &str) -> aidash_server::Result<()> {
@@ -1719,11 +1707,7 @@ impl PaymentState for DelayedRead {
 	fn name(&self) -> &'static str {
 		"test"
 	}
-	async fn subscription(
-		&self,
-		_outside: &mut aidash_application::OutsideTx,
-		account: Uuid,
-	) -> aidash_server::Result<Option<Subscription>> {
+	async fn subscription(&self, account: Uuid) -> aidash_server::Result<Option<Subscription>> {
 		let subscription = store::subscription(&self.pool, account).await;
 		self.entered.notify_one();
 		self.release.notified().await;
@@ -1842,11 +1826,7 @@ impl PaymentState for SilentProcessor {
 	fn name(&self) -> &'static str {
 		"test"
 	}
-	async fn subscription(
-		&self,
-		_outside: &mut aidash_application::OutsideTx,
-		_: Uuid,
-	) -> aidash_server::Result<Option<Subscription>> {
+	async fn subscription(&self, _: Uuid) -> aidash_server::Result<Option<Subscription>> {
 		if let Some((pool, account)) = &self.expire {
 			expire_tier_change(pool, *account).await;
 		}
@@ -3232,11 +3212,7 @@ async fn deleted_nodes_release_billing_capacity_and_restore_serializes_with_down
 		held.commit().await.unwrap();
 		let (restored, downgraded) = operations.await;
 		let live = counts.nodes(&tenant).await.unwrap();
-		let tier = test_root(async |outside| payments.subscription(outside, smaller).await)
-			.await
-			.unwrap()
-			.unwrap()
-			.tier;
+		let tier = payments.subscription(smaller).await.unwrap().unwrap().tier;
 		match restored.0 {
 			200 => {
 				let error =
@@ -3731,9 +3707,10 @@ async fn attribution_accepts_a_late_receipt_after_actual_completed_tenant_purge(
 		.execute(pool)
 		.await
 		.unwrap();
-	for deletion in aidash_server::authorization::services::tenant_purge::claim(&d.federation.store)
-		.await
-		.unwrap()
+	for deletion in
+		aidash_server::authorization::services::tenant_purge::claim(outside, &d.federation.store)
+			.await
+			.unwrap()
 	{
 		test_root(async |outside| {
 			aidash_server::authorization::services::tenant_purge::purge_tenant(
@@ -3835,7 +3812,11 @@ async fn attribution_retention_waits_for_intake_and_rejects_unknown_old_history(
 	test_root(async |outside| meter.pod_time(outside, retained.clone()).await)
 		.await
 		.unwrap();
-	let mut held = d.control().begin(&TenancyScope::NoTenant).await.unwrap();
+	let mut held = d
+		.control()
+		.begin_elsewhere(&TenancyScope::NoTenant)
+		.await
+		.unwrap();
 	aidash_server::authorization::services::nodes::lock_capacity(&mut *held, &tenant)
 		.await
 		.unwrap();
@@ -4006,11 +3987,7 @@ async fn the_covering_tier_caps_schedules_on_cloud_only(
 		fn name(&self) -> &'static str {
 			"test"
 		}
-		async fn subscription(
-			&self,
-			_outside: &mut aidash_application::OutsideTx,
-			_: Uuid,
-		) -> aidash_server::Result<Option<Subscription>> {
+		async fn subscription(&self, _: Uuid) -> aidash_server::Result<Option<Subscription>> {
 			Ok(self.0.clone())
 		}
 		async fn change_tier(&self, _: Uuid, _: &str) -> aidash_server::Result<()> {

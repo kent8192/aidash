@@ -70,7 +70,11 @@ async fn worker_delegates_to_an_agent_on_a_sibling_node(
 		pool: f.store.pool.clone(),
 	};
 	if mode == "policy" || mode == "ancestor_policy" || mode == "ask" {
-		let snapshot = authorization.snapshot("acme").await.unwrap();
+		let snapshot = aidash_server::database::test_root(async |outside| {
+			authorization.snapshot(outside, "acme").await
+		})
+		.await
+		.unwrap();
 		let mut policy = serde_json::to_value(&snapshot.bundle).unwrap();
 		let parent = aidash_domain::agent_subject(
 			&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme")
@@ -129,7 +133,12 @@ async fn worker_delegates_to_an_agent_on_a_sibling_node(
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	let (status, child) = request(
 		&app,
 		&token,
@@ -178,7 +187,11 @@ async fn worker_delegates_to_an_agent_on_a_sibling_node(
 		.unwrap()
 	);
 	if mode != "success" {
-		let current = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+		let current = aidash_server::database::test_root(async |outside| {
+			f.store.run(outside, &TEST_FIXTURE, run.id).await
+		})
+		.await
+		.unwrap();
 		if mode == "ask" {
 			assert_eq!(current.control.as_str(), "PAUSED");
 			assert!(
@@ -300,7 +313,11 @@ async fn owner_prepares_remote_grant_for_agent_approved_only_on_a_sibling_node(
 	assert_eq!(status, 200, "{body}");
 	// A missing executor is a refusal and must leave a decision even when the
 	// receiver has an approval for that version.
-	let snapshot = authorization.snapshot("acme").await.unwrap();
+	let snapshot = aidash_server::database::test_root(async |outside| {
+		authorization.snapshot(outside, "acme").await
+	})
+	.await
+	.unwrap();
 	let mut bundle = serde_json::to_value(&snapshot.bundle).unwrap();
 	let executor = aidash_domain::agent_subject(&address.to_string(), "research", "1.0.0");
 	bundle["subjects"]
@@ -395,7 +412,12 @@ async fn scoped_worker_recovers_from_a_missing_skill_path_and_reads_an_approved_
 	)
 	.await;
 	assert_eq!(status, 200, "claim: {body}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	let response = json!({"text":"","tool_calls":[
 		{"id":"read-missing","name":"skill_read","arguments":{"skill":{"id":"guide","version":"1.0.0"},"path":"references/missing.md"}},
 		{"id":"read-guide","name":"skill_read","arguments":{"skill":{"id":"guide","version":"1.0.0"},"path":"references/guide.md"}}
@@ -437,7 +459,11 @@ async fn scoped_worker_recovers_from_a_missing_skill_path_and_reads_an_approved_
 		.await
 		.unwrap()
 	);
-	let run = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		first_result(&json!(run.context))["event"]["result"]["error"],
 		"Skill file not found: references/missing.md"
@@ -450,7 +476,11 @@ async fn scoped_worker_recovers_from_a_missing_skill_path_and_reads_an_approved_
 		.await
 		.unwrap()
 	);
-	let run = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		run.context.events().find_map(|event| match event {
 			aidash_domain::context::ContextEvent::Tool { call, result, .. }
@@ -492,7 +522,12 @@ async fn scoped_worker_preserves_pending_tool_across_revocation_and_resumes_with
 	};
 	assert!(harness.worker_once().await.unwrap());
 	assert!(harness.worker_once().await.unwrap());
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	assert_eq!(run.phase().as_str(), "TOOL_CALL");
 	assert_eq!(effects.load(Ordering::SeqCst), 0);
 	let agent = qualified_agent(
@@ -514,7 +549,11 @@ async fn scoped_worker_preserves_pending_tool_across_revocation_and_resumes_with
 		200
 	);
 	assert!(harness.worker_once().await.unwrap());
-	let paused = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let paused = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		paused.control.as_str(),
 		"PAUSED",
@@ -558,12 +597,14 @@ async fn scoped_worker_preserves_pending_tool_across_revocation_and_resumes_with
 	);
 	assert!(harness.worker_once().await.unwrap());
 	assert_eq!(
-		f.store
-			.run(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.control
-			.as_str(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.control
+		.as_str(),
 		"PAUSED"
 	);
 	assert_eq!(
@@ -601,7 +642,11 @@ async fn scoped_worker_preserves_pending_tool_across_revocation_and_resumes_with
 	};
 	for _ in 0..12 {
 		restarted.worker_once().await.unwrap();
-		let current = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+		let current = aidash_server::database::test_root(async |outside| {
+			f.store.run(outside, &TEST_FIXTURE, run.id).await
+		})
+		.await
+		.unwrap();
 		if let Some((approval, call)) = awaited_tool_call(&current) {
 			assert_eq!(call.name, "plugin_0");
 			assert_eq!(call.id, "call-1");
@@ -613,34 +658,40 @@ async fn scoped_worker_preserves_pending_tool_across_revocation_and_resumes_with
 		}
 	}
 	assert_eq!(
-		f.store
-			.run(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.phase()
-			.as_str(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.phase()
+		.as_str(),
 		"COMPLETED"
 	);
 	assert_eq!(
-		f.store
-			.task(&TEST_FIXTURE, task_id)
-			.await
-			.unwrap()
-			.status
-			.as_str(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.task(outside, &TEST_FIXTURE, task_id)
+			.await)
+		.await
+		.unwrap()
+		.status
+		.as_str(),
 		"COMPLETED"
 	);
 	assert_eq!(effects.load(Ordering::SeqCst), 1);
 	assert_eq!(
-		f.store
-			.snapshot(&TEST_FIXTURE, run.thread_id)
-			.await
-			.unwrap()
-			.messages
-			.into_iter()
-			.filter(|message| message.completion.is_some())
-			.collect::<Vec<_>>()
-			.len(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.snapshot(outside, &TEST_FIXTURE, run.thread_id)
+			.await)
+		.await
+		.unwrap()
+		.messages
+		.into_iter()
+		.filter(|message| message.completion.is_some())
+		.collect::<Vec<_>>()
+		.len(),
 		1
 	);
 	drop(server);
@@ -807,15 +858,25 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 		403
 	);
 	assert_eq!(
-		f.store
-			.task(&TEST_FIXTURE, task_id)
-			.await
-			.unwrap()
-			.status
-			.as_str(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.task(outside, &TEST_FIXTURE, task_id)
+			.await)
+		.await
+		.unwrap()
+		.status
+		.as_str(),
 		"OPEN"
 	);
-	assert!(f.store.runs(&TEST_FIXTURE).await.unwrap().is_empty());
+	assert!(
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.runs(outside, &TEST_FIXTURE)
+			.await)
+		.await
+		.unwrap()
+		.is_empty()
+	);
 	// The unapproved `research` Agent is not discoverable; the release-pinned
 	// built-in Agents are.
 	let discovered = request(
@@ -872,7 +933,12 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 		.0,
 		200
 	);
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	{
 		let query_bind_1 = run.id;
 		let query_bind_2 = json!({"private":"unreadable-run-journal"});
@@ -1120,14 +1186,14 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 		.0,
 		200
 	);
-	let observer = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|r| r.task_id == second_id)
-		.unwrap();
+	let observer = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|r| r.task_id == second_id)
+	.unwrap();
 	{ let query_bind_1 = observer.id; let query_bind_2 = common::tool_pending(json!({"response":{"text":"","tool_calls":[{"id":"observe","name":"thread_observe","arguments":{}}],"input_tokens":0,"output_tokens":0},"cursor":0,"request_window":120000,"request_tokens":0})); sqlx::query(&reinhardt::query::Query::update().table(reinhardt::query::Alias::new("task_executions")).value_expr(reinhardt::query::Alias::new("phase"), reinhardt::query::Expr::cust("'TOOL_CALL'")).value_expr(reinhardt::query::Alias::new("pending"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_2.to_owned()).into()])).and_where(SimpleExpr::CustomWithExpr("(id = ?)".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into()])).to_string(reinhardt::query::PostgresQueryBuilder))
         .execute(f.store.pool.fixture_driver()).await }.unwrap();
 	Harness {
@@ -1280,7 +1346,12 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 		federation: f.clone(),
 	};
 	harness.worker_once().await.unwrap();
-	let parent_run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let parent_run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	assert!(
 		!parent_run
 			.context
@@ -1332,7 +1403,7 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 	// Hold the child's approval so the worker has its parent lease before
 	// a distribution writer queues. New child definitions must then be checked
 	// on that outer transaction, never by taking another inner shared lease.
-	let mut approval = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let mut approval = f.store.pool.begin_elsewhere(&TEST_FIXTURE).await.unwrap();
 	aidash_server::database::lock_order::scalar_one::<bool>(
 		approval.as_mut(),
 		aidash_server::database::lock_order::LockResource::AuthorizationCatalog,
@@ -1401,7 +1472,11 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 	})
 	.await
 	.expect("local delegation and the queued distribution writer must both finish");
-	let parent_after = f.store.run(&TEST_FIXTURE, parent_run.id).await.unwrap();
+	let parent_after = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, parent_run.id).await
+	})
+	.await
+	.unwrap();
 	assert_ne!(
 		parent_after.control.as_str(),
 		"PAUSED",
@@ -1412,14 +1487,14 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 		parent_after.context.binding_snapshot, parent_run.context.binding_snapshot,
 		"preparing the child must not add Tools to the parent's frozen Binding snapshot"
 	);
-	let child_run = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|r| r.task_id == child_task)
-		.expect("parent tool must admit a child run");
+	let child_run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|r| r.task_id == child_task)
+	.expect("parent tool must admit a child run");
 	assert!(
 		child_run
 			.context
@@ -1498,12 +1573,14 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 	.await
 	.unwrap();
 	assert_eq!(
-		f.store
-			.run(&TEST_FIXTURE, child_run.id)
-			.await
-			.unwrap()
-			.control
-			.as_str(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, child_run.id)
+			.await)
+		.await
+		.unwrap()
+		.control
+		.as_str(),
 		"PAUSED",
 		"parent deny must intersect the child grant after restart"
 	);
@@ -1639,21 +1716,25 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 	);
 	harness.worker_once().await.unwrap();
 	assert_eq!(
-		f.store
-			.run(&TEST_FIXTURE, child_run.id)
-			.await
-			.unwrap()
-			.phase()
-			.as_str(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, child_run.id)
+			.await)
+		.await
+		.unwrap()
+		.phase()
+		.as_str(),
 		"CANCELLED"
 	);
 	assert_eq!(
-		f.store
-			.task(&TEST_FIXTURE, child_task)
-			.await
-			.unwrap()
-			.status
-			.as_str(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.task(outside, &TEST_FIXTURE, child_task)
+			.await)
+		.await
+		.unwrap()
+		.status
+		.as_str(),
 		"CANCELLED"
 	);
 	cleanup(f, &url, &schema).await;
@@ -1726,7 +1807,12 @@ async fn worker_effect_boundary_serializes_revocation_and_persists_audit_before_
 		federation: worker_federation.clone(),
 	};
 	harness.worker_once().await.unwrap();
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	let response = json!({"text":"","tool_calls":[{"id":"effect","name":"plugin_0","arguments":{}}],"input_tokens":0,"output_tokens":0});
 	{
 		let query_bind_1 = run.id;
@@ -1758,7 +1844,11 @@ async fn worker_effect_boundary_serializes_revocation_and_persists_audit_before_
 	// Generic HTTP has no admitted replay guarantee and requires an exact
 	// human decision before the serialization boundary is exercised.
 	harness.worker_once().await.unwrap();
-	let waiting = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let waiting = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	let (approval, call) = awaited_tool_call(&waiting)
 		.unwrap_or_else(|| panic!("expected a Tool call approval, got {:?}", waiting.state));
 	assert_eq!(call.name, "plugin_0");
@@ -1768,7 +1858,13 @@ async fn worker_effect_boundary_serializes_revocation_and_persists_audit_before_
 
 	harness.worker_once().await.unwrap();
 	assert!(matches!(
-		f.store.run(&TEST_FIXTURE, run.id).await.unwrap().state,
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.state,
 		aidash_domain::RunState::ToolCall(_)
 	));
 	let audit_query =
@@ -1920,7 +2016,11 @@ async fn worker_effect_boundary_serializes_revocation_and_persists_audit_before_
 	.worker_once()
 	.await
 	.unwrap();
-	let paused = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let paused = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		paused.control.as_str(),
 		"PAUSED",
@@ -1971,15 +2071,25 @@ async fn scoped_delegation_requires_permission_before_atomic_admission(
 		403
 	);
 	assert_eq!(
-		f.store
-			.task(&TEST_FIXTURE, task)
-			.await
-			.unwrap()
-			.status
-			.as_str(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.task(outside, &TEST_FIXTURE, task)
+			.await)
+		.await
+		.unwrap()
+		.status
+		.as_str(),
 		"OPEN"
 	);
-	assert!(f.store.runs(&TEST_FIXTURE).await.unwrap().is_empty());
+	assert!(
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.runs(outside, &TEST_FIXTURE)
+			.await)
+		.await
+		.unwrap()
+		.is_empty()
+	);
 	let count: i64 = sqlx::query_scalar(
 		&reinhardt::query::Query::select()
 			.expr(reinhardt::query::Expr::cust("COUNT(*)"))
@@ -2027,7 +2137,12 @@ async fn legacy_pinned_skills_leave_the_node_state_readable(
 		.0,
 		200
 	);
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	let path = format!("/api/executions/{}", run.id);
 	assert_eq!(
 		request(&app, &token, "GET", &path, Value::Null).await.0,
@@ -2099,7 +2214,12 @@ async fn the_state_run_window_stops_at_denied_runs_and_stream_cursor_skips_denie
 		.0,
 		200
 	);
-	let visible = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let visible = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	let denied: Vec<Uuid> = (0..501).map(|_| Uuid::new_v4()).collect();
 	{
 		use reinhardt::query::{Alias, IntoValue, Query};
@@ -2271,7 +2391,12 @@ async fn malformed_scoped_delegation_arguments_remain_model_correctable(
 		federation: f.clone(),
 	};
 	harness.worker_once().await.unwrap();
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	let response = aidash_server::provider::ModelResponse {
 		tool_calls: vec![aidash_server::provider::ToolCall {
 			id: "bad-id".into(),
@@ -2308,7 +2433,11 @@ async fn malformed_scoped_delegation_arguments_remain_model_correctable(
 	}
 	.unwrap();
 	harness.worker_once().await.unwrap();
-	let run = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(run.phase().as_str(), "TOOL_CALL");
 	assert_eq!(json!(run.state)["data"]["cursor"], 1);
 	let history = json!(run.context)["history"].as_array().unwrap().clone();
@@ -2318,12 +2447,14 @@ async fn malformed_scoped_delegation_arguments_remain_model_correctable(
 		.expect("the malformed call is recorded");
 	assert!(result["event"]["result"]["error"].is_string(), "{result}");
 	assert_eq!(
-		f.store
-			.task(&TEST_FIXTURE, task)
-			.await
-			.unwrap()
-			.status
-			.as_str(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.task(outside, &TEST_FIXTURE, task)
+			.await)
+		.await
+		.unwrap()
+		.status
+		.as_str(),
 		"RUNNING"
 	);
 	cleanup(f, &url, &schema).await;
@@ -2354,7 +2485,12 @@ async fn run_with_pending_call(
 		200
 	);
 	harness.worker_once().await.unwrap();
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	let response = aidash_server::provider::ModelResponse {
 		tool_calls: vec![call],
 		..Default::default()
@@ -2439,7 +2575,11 @@ async fn delegation_distinguishes_missing_and_unapproved_agents(
 		}, false,
 	).await;
 	harness.worker_once().await.unwrap();
-	let run = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	if registered {
 		assert_eq!(run.control.as_str(), "PAUSED", "{:?}", run.causes);
 		assert!(
@@ -2477,7 +2617,12 @@ async fn a_delegation_naming_a_task_the_run_cannot_read_is_rejected_and_its_deni
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (mut policy, token, task) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let (status, hidden) = request(
 		&app,
 		&token,
@@ -2519,7 +2664,11 @@ async fn a_delegation_naming_a_task_the_run_cannot_read_is_rejected_and_its_deni
 	)
 	.await;
 	harness.worker_once().await.unwrap();
-	let run = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(run.control.as_str(), "ACTIVE", "error={:?}", run.causes);
 	assert_eq!(run.phase().as_str(), "TOOL_CALL");
 	assert_eq!(json!(run.state)["data"]["cursor"], 1);
@@ -2588,7 +2737,11 @@ async fn a_run_paused_by_a_short_node_name_resumes_into_a_rejected_call(
 		200
 	);
 	harness.worker_once().await.unwrap();
-	let run = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(run.control.as_str(), "ACTIVE", "error={:?}", run.causes);
 	assert_eq!(run.phase().as_str(), "TOOL_CALL");
 	assert_eq!(json!(run.state)["data"]["cursor"], 1);
@@ -2642,7 +2795,11 @@ async fn a_policy_denied_delegation_pauses_the_run_naming_the_tool_and_the_check
 	)
 	.await;
 	harness.worker_once().await.unwrap();
-	let paused = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let paused = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(paused.control.as_str(), "PAUSED");
 	assert_eq!(
 		paused.causes.wait_detail(),
@@ -2709,7 +2866,11 @@ async fn a_tenant_deletion_during_a_tool_call_still_pauses_the_run(
 	// Act
 	harness.worker_once().await.unwrap();
 	// Assert: a pause, never a Rejected Call for the model.
-	let paused = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let paused = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		paused.control.as_str(),
 		"PAUSED",
@@ -3347,12 +3508,20 @@ async fn step_until(
 ) -> aidash_server::domain::Run {
 	for _ in 0..40 {
 		harness.worker_once().await.unwrap();
-		let current = f.store.run(&TEST_FIXTURE, run).await.unwrap();
+		let current = aidash_server::database::test_root(async |outside| {
+			f.store.run(outside, &TEST_FIXTURE, run).await
+		})
+		.await
+		.unwrap();
 		if done(&current) {
 			return current;
 		}
 	}
-	let current = f.store.run(&TEST_FIXTURE, run).await.unwrap();
+	let current = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run).await
+	})
+	.await
+	.unwrap();
 	panic!(
 		"the Run did not reach the expected state: phase={} error={:?} state={:?}",
 		current.phase().as_str(),
@@ -3394,7 +3563,12 @@ async fn claimed_run(
 	)
 	.await;
 	assert_eq!(status, 200, "{claimed}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	(token, run)
 }
 
@@ -3466,7 +3640,12 @@ async fn worker_inference_reads_the_runs_provider_credential_pin_in_the_steps_te
 	)
 	.await;
 	assert_eq!(status, 200, "{claimed}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	let harness = Harness {
 		federation: f.clone(),
 	};
@@ -3659,7 +3838,12 @@ async fn a_tenant_policy_allowing_unapproved_tool_calls_skips_the_approval(
 	)
 	.await;
 	assert_eq!(status, 200, "{claimed}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	let harness = Harness {
 		federation: f.clone(),
 	};
@@ -3701,7 +3885,12 @@ async fn a_read_only_operation_runs_without_approval_while_another_tool_of_the_r
 	)
 	.await;
 	assert_eq!(status, 200, "{claimed}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	let harness = Harness {
 		federation: f.clone(),
 	};
@@ -4072,7 +4261,11 @@ mod approval_modes {
 		let authorization = aidash_server::authorization::Authorization {
 			pool: f.store.pool.clone(),
 		};
-		let current = authorization.snapshot("acme").await.unwrap();
+		let current = aidash_server::database::test_root(async |outside| {
+			authorization.snapshot(outside, "acme").await
+		})
+		.await
+		.unwrap();
 		let mut bundle = serde_json::to_value(&current.bundle).unwrap();
 		change(&mut bundle);
 		authorization
@@ -4423,7 +4616,11 @@ mod approval_modes {
 		assert_eq!(shown[0]["id"], json!(question));
 		assert_eq!(shown[0]["answer_by"], json!(by));
 		harness.worker_once().await.unwrap();
-		let still = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+		let still = aidash_server::database::test_root(async |outside| {
+			f.store.run(outside, &TEST_FIXTURE, run.id).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(
 			waiting_question(&still).map(|(id, _)| id),
 			Some(question),
@@ -5208,7 +5405,11 @@ async fn node_closure_fences_existing_authority_and_preserves_the_sibling(
 	})
 	.await
 	.unwrap();
-	let Actor::Subject(identity) = auth.authenticate(&credential.token).await.unwrap() else {
+	let Actor::Subject(identity) = aidash_server::database::test_root(async |outside| {
+		auth.authenticate(outside, &credential.token).await
+	})
+	.await
+	.unwrap() else {
 		panic!("subject")
 	};
 	let cached = Threads {
@@ -5269,7 +5470,7 @@ async fn node_closure_fences_existing_authority_and_preserves_the_sibling(
 		path: "/scoped/discover",
 		body: br#"{"search":{}}"#,
 	};
-	assert!(accept(inbound.clone(), &digest, &f).await.is_ok());
+	assert!(accept(outside, inbound.clone(), &digest, &f).await.is_ok());
 	let discovery: Value = f
 		.request(
 			&from_sibling,
@@ -5377,7 +5578,7 @@ async fn node_closure_fences_existing_authority_and_preserves_the_sibling(
 		),
 		"inprocess" => {
 			assert!(
-				accept(inbound, &digest, &f).await.is_err(),
+				accept(outside, inbound, &digest, &f).await.is_err(),
 				"a cached in-process caller cannot admit to a deleted receiver"
 			);
 			assert!(
@@ -5600,7 +5801,12 @@ async fn an_agent_version_restriction_admits_only_the_named_run_starter(
 	.await;
 	assert_eq!(status, 200, "{thread}");
 	let task = &thread["task"];
-	let runs = f.store.runs(&TEST_FIXTURE).await.unwrap().len();
+	let runs = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.len();
 	let (status, refused) = request(
 		&app,
 		bob,
@@ -5611,7 +5817,13 @@ async fn an_agent_version_restriction_admits_only_the_named_run_starter(
 	.await;
 	assert_eq!(status, 403, "{refused}");
 	assert_eq!(
-		f.store.runs(&TEST_FIXTURE).await.unwrap().len(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.runs(outside, &TEST_FIXTURE)
+			.await)
+		.await
+		.unwrap()
+		.len(),
 		runs,
 		"a refused claim creates no Run"
 	);
@@ -5954,7 +6166,12 @@ async fn approval_review_approves_a_delegated_model_first_and_the_delegator_then
 		federation: f.clone(),
 	};
 	harness.worker_once().await.unwrap();
-	let parent_run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let parent_run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	// The delegator's own step rechecks its recorded Registry reads, including
 	// the delegate's model it pins as metadata only.
 	assert_ne!(
@@ -6002,21 +6219,25 @@ async fn approval_review_approves_a_delegated_model_first_and_the_delegator_then
 	}
 	.unwrap();
 	assert!(harness.worker_once().await.unwrap());
-	let parent_after = f.store.run(&TEST_FIXTURE, parent_run.id).await.unwrap();
+	let parent_after = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, parent_run.id).await
+	})
+	.await
+	.unwrap();
 	assert_ne!(
 		parent_after.control.as_str(),
 		"PAUSED",
 		"delegation must admit the delegate's own model: {:?}",
 		parent_after.causes
 	);
-	let child_run = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.task_id == child_task)
-		.expect("the delegator must start the delegate's Run");
+	let child_run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id == child_task)
+	.expect("the delegator must start the delegate's Run");
 	assert!(
 		child_run
 			.context
@@ -6529,7 +6750,12 @@ async fn memory_learning_roles_enter_catalog_approval_without_a_grant(
 	let openrouter = tenant_openrouter::install(&mut f);
 	app.context.set_singleton(f.clone());
 	let (_, alice, task) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let [luna, terra, deepseek] = aidash_domain::memory::learning_roles::openrouter_roles();
@@ -7515,15 +7741,15 @@ impl SubnodeRig {
 		)
 		.await;
 		assert_eq!(status, 200, "claim: {body}");
-		let creator_run = f
-			.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| run.task_id == task_id)
-			.expect("the claimed Task has a Run")
-			.id;
+		let creator_run = aidash_server::database::test_root(async |outside| {
+			f.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.task_id == task_id)
+		.expect("the claimed Task has a Run")
+		.id;
 		Self {
 			f: f.clone(),
 			app: app.clone(),
@@ -7696,7 +7922,11 @@ impl SubnodeRig {
 
 	/// The recorded result of tool call `call_id` in `run`, when there is one.
 	async fn result_of(&self, run: Uuid, call_id: &str) -> Option<Value> {
-		let saved = self.f.store.run(&TEST_FIXTURE, run).await.unwrap();
+		let saved = aidash_server::database::test_root(async |outside| {
+			self.f.store.run(outside, &TEST_FIXTURE, run).await
+		})
+		.await
+		.unwrap();
 		let context = json!(saved.context);
 		context["history"]
 			.as_array()?
@@ -7761,7 +7991,11 @@ async fn subnode_create_reports_a_missing_member_without_pausing_the_run(
 		)
 		.await
 	);
-	let run = f.store.run(&TEST_FIXTURE, rig.creator_run).await.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, rig.creator_run).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		run.control,
 		aidash_domain::RunControl::Active,
@@ -7818,7 +8052,11 @@ async fn subnode_add_member_reports_a_missing_version_without_pausing_the_run(
 		)
 		.await
 	);
-	let run = f.store.run(&TEST_FIXTURE, rig.creator_run).await.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, rig.creator_run).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		run.control,
 		aidash_domain::RunControl::Active,
@@ -7889,7 +8127,11 @@ async fn subnode_tools_resolve_an_agent_without_a_version(
 			.is_some_and(|error| error.contains("subnode-unknown")),
 		"{unknown}"
 	);
-	let run = f.store.run(&TEST_FIXTURE, rig.creator_run).await.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, rig.creator_run).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		run.control,
 		aidash_domain::RunControl::Active,
@@ -7945,14 +8187,14 @@ async fn a_task_delegate_of_the_subnodes_task_reaches_the_model_as_not_visible(
 		.await;
 	let child_task = task["task_id"].as_str().unwrap().to_owned();
 	// Fence the leader's Run so the worker selects the creator.
-	let leader = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.task_id.to_string() == child_task)
-		.expect("leader Run admitted");
+	let leader = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id.to_string() == child_task)
+	.expect("leader Run admitted");
 	rig.set_run_control(leader.id, "PAUSED").await;
 	// Act: the creator delegates a task that is not in its own Thread.
 	assert!(
@@ -7965,7 +8207,11 @@ async fn a_task_delegate_of_the_subnodes_task_reaches_the_model_as_not_visible(
 		.await
 	);
 	// Assert: the model hears it, and the Run goes on instead of pausing.
-	let run = f.store.run(&TEST_FIXTURE, rig.creator_run).await.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, rig.creator_run).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		run.control,
 		aidash_domain::RunControl::Active,
@@ -8036,7 +8282,11 @@ async fn task_delegate_explains_a_policy_denial_for_the_runs_own_task(
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let run = f.store.run(&TEST_FIXTURE, creator).await.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, creator).await
+	})
+	.await
+	.unwrap();
 	aidash_server::database::test_root(async |outside| {
 		aidash_server::authorization::services::execution::Step::begin(outside, &f, &run).await
 	})
@@ -8056,7 +8306,11 @@ async fn task_delegate_explains_a_policy_denial_for_the_runs_own_task(
 		)
 		.await
 	);
-	let run = f.store.run(&TEST_FIXTURE, creator).await.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, creator).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		run.control,
 		aidash_domain::RunControl::Active,
@@ -8100,8 +8354,16 @@ async fn a_run_can_delegate_its_new_task_after_reading_a_failed_delegate_and_a_s
 	let creator = rig.creator_run;
 	let first = rig.create_task(creator, "First review", &[]).await;
 	let reviewer = rig.delegate(creator, first, "delegate-target").await;
-	let creator_run = f.store.run(&TEST_FIXTURE, creator).await.unwrap();
-	let first_review = f.store.run(&TEST_FIXTURE, reviewer).await.unwrap();
+	let creator_run = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, creator).await
+	})
+	.await
+	.unwrap();
+	let first_review = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, reviewer).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(first_review.thread_id, creator_run.thread_id);
 
 	let (_, subnode_thread, subnode_task, leader) =
@@ -8147,9 +8409,11 @@ async fn a_run_can_delegate_its_new_task_after_reading_a_failed_delegate_and_a_s
 	)
 	.await;
 
-	let journal = JournalSource::snapshot(&f.store, &TEST_FIXTURE, reviewer, creator, None)
-		.await
-		.unwrap();
+	let journal = aidash_server::database::test_root(async |outside| {
+		JournalSource::snapshot(&f.store, outside, &TEST_FIXTURE, reviewer, creator, None).await
+	})
+	.await
+	.unwrap();
 	assert!(!journal.lines.is_empty());
 	let driver = f.store.pool.fixture_driver();
 	let recorded_run_read = |reader: Uuid, source: Uuid| async move {
@@ -8208,7 +8472,11 @@ async fn a_run_can_delegate_its_new_task_after_reading_a_failed_delegate_and_a_s
 		.await
 		.unwrap();
 	assert_eq!(invocation.status, "STARTED");
-	let first_task = f.store.task(&TEST_FIXTURE, first).await.unwrap();
+	let first_task = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, first).await
+	})
+	.await
+	.unwrap();
 	f.store
 		.transition(
 			&TEST_FIXTURE,
@@ -8285,7 +8553,11 @@ async fn a_run_can_delegate_its_new_task_after_reading_a_failed_delegate_and_a_s
 		pool: f.store.pool.clone(),
 	};
 	let aidash_server::authorization::identity::Actor::Subject(identity) =
-		authorization.authenticate(&rig.token).await.unwrap()
+		aidash_server::database::test_root(async |outside| {
+			authorization.authenticate(outside, &rig.token).await
+		})
+		.await
+		.unwrap()
 	else {
 		panic!("the fixture must authenticate as a Subject");
 	};
@@ -8377,14 +8649,14 @@ async fn a_cross_node_task_delegate_of_a_task_the_run_cannot_see_reaches_the_mod
 		)
 		.await;
 	let child_task = task["task_id"].as_str().unwrap().to_owned();
-	let leader = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.task_id.to_string() == child_task)
-		.expect("leader Run admitted");
+	let leader = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id.to_string() == child_task)
+	.expect("leader Run admitted");
 	rig.set_run_control(leader.id, "PAUSED").await;
 	// Act: the creator delegates a task in another Thread to another Node.
 	let call = "delegate-other-thread";
@@ -8398,7 +8670,11 @@ async fn a_cross_node_task_delegate_of_a_task_the_run_cannot_see_reaches_the_mod
 		.await
 	);
 	// Assert
-	let run = f.store.run(&TEST_FIXTURE, rig.creator_run).await.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, rig.creator_run).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		run.control,
 		aidash_domain::RunControl::Active,
@@ -8438,14 +8714,14 @@ async fn a_subnode_task_retried_under_a_changed_authority_reaches_the_model_as_a
 		.inject("subnode_task", arguments.clone(), "subnode-task")
 		.await;
 	let child_task = Uuid::parse_str(task["task_id"].as_str().unwrap()).unwrap();
-	let leader = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.task_id == child_task)
-		.expect("leader Run admitted");
+	let leader = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id == child_task)
+	.expect("leader Run admitted");
 	rig.set_run_control(leader.id, "PAUSED").await;
 	let call_key = format!("{}:{}:0", rig.creator_run, rig.epoch.get());
 	let pool = f.store.pool.fixture_driver();
@@ -8480,7 +8756,11 @@ async fn a_subnode_task_retried_under_a_changed_authority_reaches_the_model_as_a
 		.await
 	);
 	// Assert
-	let run = f.store.run(&TEST_FIXTURE, rig.creator_run).await.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, rig.creator_run).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		run.control,
 		aidash_domain::RunControl::Active,
@@ -8566,14 +8846,14 @@ async fn subnode_creation_task_and_creator_cancellation_share_the_real_authority
 			.unwrap_or_else(|| panic!("task: {task}")),
 	)
 	.unwrap();
-	let child = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.task_id == child_task)
-		.expect("leader Run admitted");
+	let child = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id == child_task)
+	.expect("leader Run admitted");
 	assert_eq!(child.thread_id, thread);
 	// Select the creator for its thread read before exercising the member.
 	let set_control = async |id: Uuid, control: &str| {
@@ -8677,12 +8957,12 @@ async fn subnode_creation_task_and_creator_cancellation_share_the_real_authority
 	assert_eq!(input.sender, member);
 	assert_eq!(serde_json::to_value(input).unwrap()["is_data"], true);
 	// The creating Run's Thread names the Agent and keeps the member's Run.
-	let home = f
-		.store
-		.run(&TEST_FIXTURE, creator_run)
-		.await
-		.unwrap()
-		.thread_id;
+	let home = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, creator_run).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let (status, history) = request(
 		app,
 		token,
@@ -8802,7 +9082,11 @@ async fn subnode_creation_task_and_creator_cancellation_share_the_real_authority
 	.expect("cascade must not wait for the member worker's Run reference");
 	authority.rollback().await.unwrap();
 	assert_eq!(status, 200, "cancel: {body}");
-	let child = f.store.run(&TEST_FIXTURE, child.id).await.unwrap();
+	let child = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, child.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(child.control, aidash_domain::RunControl::Cancelled);
 	let (_, body) = request(
 		app,
@@ -9032,7 +9316,11 @@ async fn subnode_member_cannot_read_the_creating_runs_thread(
 	let harness = Harness {
 		federation: f.clone(),
 	};
-	let creator = f.store.run(&TEST_FIXTURE, rig.creator_run).await.unwrap();
+	let creator = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, rig.creator_run).await
+	})
+	.await
+	.unwrap();
 	let created = rig
 		.inject(
 			"subnode_create",
@@ -9076,15 +9364,15 @@ async fn subnode_member_cannot_read_the_creating_runs_thread(
 		)
 		.await;
 	let child_task: Uuid = serde_json::from_value(task["task_id"].clone()).unwrap();
-	let member = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.task_id == child_task)
-		.expect("leader Run admitted")
-		.id;
+	let member = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id == child_task)
+	.expect("leader Run admitted")
+	.id;
 	rig.set_run_control(creator.id, "PAUSED").await;
 	let (message, attachment) =
 		post_pixel(&rig, creator.thread_id, "A pixel from the creator").await;
@@ -9105,7 +9393,11 @@ async fn subnode_member_cannot_read_the_creating_runs_thread(
 
 	let denied = async |arguments: Value, call_id: &str, expected: &str| {
 		assert!(rig.script(member, "thread_read", arguments, call_id).await);
-		let run = f.store.run(&TEST_FIXTURE, member).await.unwrap();
+		let run = aidash_server::database::test_root(async |outside| {
+			f.store.run(outside, &TEST_FIXTURE, member).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(
 			run.control,
 			aidash_domain::RunControl::Active,
@@ -9267,11 +9559,13 @@ async fn a_paused_subnode_member_run_can_be_cancelled(
 	assert_eq!(cancelled["control"], "CANCELLED");
 	assert_cancelled(&run_to_its_end(&rig, member.id).await);
 	assert_eq!(
-		f.store
-			.run(&TEST_FIXTURE, rig.creator_run)
-			.await
-			.unwrap()
-			.control,
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, rig.creator_run)
+			.await)
+		.await
+		.unwrap()
+		.control,
 		aidash_domain::RunControl::Paused
 	);
 	cleanup(f, &url, &schema).await;
@@ -9359,15 +9653,14 @@ async fn late_subnode(rig: &SubnodeRig, allowance: &[&str]) -> LateSubnode {
 			.unwrap_or_else(|| panic!("task: {task}")),
 	)
 	.unwrap();
-	let member = rig
-		.f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.task_id == task)
-		.expect("leader Run admitted");
+	let member = aidash_server::database::test_root(async |outside| {
+		rig.f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id == task)
+	.expect("leader Run admitted");
 	rig.set_run_control(rig.creator_run, "PAUSED").await;
 	LateSubnode {
 		subnode,
@@ -9740,7 +10033,11 @@ async fn run_to_its_end(rig: &SubnodeRig, run: Uuid) -> aidash_server::domain::R
 		federation: rig.f.clone(),
 	};
 	for _ in 0..8 {
-		let current = rig.f.store.run(&TEST_FIXTURE, run).await.unwrap();
+		let current = aidash_server::database::test_root(async |outside| {
+			rig.f.store.run(outside, &TEST_FIXTURE, run).await
+		})
+		.await
+		.unwrap();
 		if matches!(
 			current.state.phase(),
 			aidash_domain::RunPhase::Completed
@@ -9751,7 +10048,11 @@ async fn run_to_its_end(rig: &SubnodeRig, run: Uuid) -> aidash_server::domain::R
 		}
 		harness.worker_once().await.unwrap();
 	}
-	rig.f.store.run(&TEST_FIXTURE, run).await.unwrap()
+	aidash_server::database::test_root(async |outside| {
+		rig.f.store.run(outside, &TEST_FIXTURE, run).await
+	})
+	.await
+	.unwrap()
 }
 
 fn assert_cancelled(run: &aidash_server::domain::Run) {
@@ -11470,11 +11771,21 @@ async fn a_claim_pins_tenant_and_node_instructions(
 		node: "Open pull requests as drafts.".into(),
 		duty: String::new(),
 	};
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	assert_eq!(run.context.standing_instructions.as_ref(), Some(&pinned));
 	// Edits after the claim reach later Runs only.
 	write("tenant_instructions", "Reply in English.").await;
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	assert_eq!(run.context.standing_instructions.as_ref(), Some(&pinned));
 	cleanup(f, &url, &schema).await;
 }
@@ -11501,7 +11812,12 @@ async fn stints_follow_waking_and_sleeping(
 	)
 	.await;
 	assert_eq!(status, 200, "claim: {body}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	let driver = f.store.pool.fixture_driver();
 	let worker = aidash_server::harness::Harness {
 		federation: f.clone(),
@@ -11591,7 +11907,12 @@ async fn stints_record_the_last_lease_holder_and_lease_recoveries(
 	)
 	.await;
 	assert_eq!(status, 200, "claim: {body}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	let driver = f.store.pool.fixture_driver();
 	let worker = aidash_server::harness::Harness {
 		federation: f.clone(),
@@ -11744,7 +12065,12 @@ async fn a_pause_ends_the_stint_and_a_resume_opens_the_next(
 	)
 	.await;
 	assert_eq!(status, 200, "claim: {body}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	let driver = f.store.pool.fixture_driver();
 	let stints = async || -> Vec<(bool, Option<String>)> {
 		sqlx::query_as::<_, (bool, Option<String>)>(&format!(
@@ -11918,7 +12244,12 @@ async fn native_run_inspection_and_the_next_model_request_agree_on_a_persons_ans
 	)
 	.await;
 	assert_eq!(status, 200, "{claimed}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	let harness = Harness {
 		federation: f.clone(),
 	};

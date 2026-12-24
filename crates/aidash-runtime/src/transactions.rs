@@ -14,14 +14,18 @@ pub async fn run_coordinator(
 	aborted: Coordinator,
 ) -> Result<()> {
 	let mut group = TaskGroup::new();
-	group.spawn(outside, recover(active, false));
-	group.spawn(outside, recover(aborted, true));
+	group.spawn_root(outside, move |child| {
+		Box::pin(async move { recover(child, active, false).await })
+	});
+	group.spawn_root(outside, move |child| {
+		Box::pin(async move { recover(child, aborted, true).await })
+	});
 	let outcome = group.join_first().await;
 	outcome.apply_refusal_note();
 	outcome.value
 }
 
-async fn recover(coordinator: Coordinator, aborted: bool) -> Result<()> {
+async fn recover(outside: &mut OutsideTx, coordinator: Coordinator, aborted: bool) -> Result<()> {
 	let mut passes = if aborted {
 		Passes::new(
 			"transactions.coordinator.aborted",
@@ -35,17 +39,17 @@ async fn recover(coordinator: Coordinator, aborted: bool) -> Result<()> {
 	};
 	loop {
 		// A failed pass keeps the transaction decisions it could not act on.
-		passes.run(coordinator.recover_kind(aborted)).await;
+		passes.run(coordinator.recover_kind(outside, aborted)).await;
 		passes.wait().await;
 	}
 }
 
 /// The supervisor retains recovery during drain and cancels the owned loop afterward.
-pub async fn run_participant(participant: Participant) -> Result<()> {
+pub async fn run_participant(outside: &mut OutsideTx, participant: Participant) -> Result<()> {
 	let mut passes = Passes::new("transactions.participant", Duration::from_secs(1));
 	loop {
 		// A failed pass keeps the barriers it could not release.
-		passes.run(participant.recover_once()).await;
+		passes.run(participant.recover_once(outside)).await;
 		passes.wait().await;
 	}
 }

@@ -32,6 +32,7 @@ pub async fn execution_loop(
 }
 /// Apart from the operation sweep, so a slow check delays no other command.
 pub async fn read_recheck_loop(
+	outside: &mut aidash_application::OutsideTx,
 	repository: &dyn ReadRecheckRepository,
 	mut stopping: watch::Receiver<bool>,
 ) -> Result<()> {
@@ -40,7 +41,9 @@ pub async fn read_recheck_loop(
 		if *stopping.borrow() {
 			return Ok(());
 		}
-		if let Err(error) = read_recheck::pass(repository, &mut schedule, Instant::now()).await {
+		if let Err(error) =
+			read_recheck::pass(outside, repository, &mut schedule, Instant::now()).await
+		{
 			tracing::warn!(%error, "read recheck pass pending");
 		}
 		let _ = tokio::time::timeout(Duration::from_secs(1), stopping.changed()).await;

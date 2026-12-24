@@ -1794,7 +1794,10 @@ async fn task_plan_reads_open_interventions_even_on_a_warm_journal(
 			.iter()
 			.all(|m| m["intervention"].is_null())
 	);
-	let mut run = fx.store.run(&fx.scope, id).await.unwrap();
+	let mut run =
+		crate::database::test_root(async |outside| fx.store.run(outside, &fx.scope, id).await)
+			.await
+			.unwrap();
 	if allowance {
 		run.state = aidash_domain::RunState::Waiting(Box::new(
 			aidash_domain::WaitingState::ExternalAgentAllowance {

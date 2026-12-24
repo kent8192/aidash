@@ -29,16 +29,18 @@ async fn listing_checks_peers_concurrently_and_preserves_order_and_denials(
 		.await
 		.unwrap();
 	for (index, thread) in [
-		a.f.store
-			.task(&TEST_FIXTURE, task_a)
-			.await
-			.unwrap()
-			.thread_id,
-		b.f.store
-			.task(&TEST_FIXTURE, task_b)
-			.await
-			.unwrap()
-			.thread_id,
+		aidash_server::database::test_root(async |outside| {
+			a.f.store.task(outside, &TEST_FIXTURE, task_a).await
+		})
+		.await
+		.unwrap()
+		.thread_id,
+		aidash_server::database::test_root(async |outside| {
+			b.f.store.task(outside, &TEST_FIXTURE, task_b).await
+		})
+		.await
+		.unwrap()
+		.thread_id,
 	]
 	.into_iter()
 	.enumerate()

@@ -77,10 +77,7 @@ pub(super) async fn collect(
 	evidence.outside_versions.reverse();
 	let named = evidence::named_commands(goal);
 	if !named.is_empty() {
-		let mut access = crate::database::native::Open::with(outside, async || {
-			required_access_for_run(store, &run.metadata(), false).await
-		})
-		.await?;
+		let mut access = required_access_for_run(outside, store, &run.metadata(), false).await?;
 		let result = async {
 			let evidence_runs = command_runs(store, &mut access, run).await?;
 			for (index, span) in named.into_iter().enumerate() {

@@ -941,7 +941,11 @@ mod tests {
 		.unwrap()
 		.token;
 		let crate::authorization::identity::Actor::Subject(identity) =
-			authorization.authenticate(&token).await.unwrap()
+			crate::database::test_root(async |outside| {
+				authorization.authenticate(outside, &token).await
+			})
+			.await
+			.unwrap()
 		else {
 			panic!("expected subject credential");
 		};

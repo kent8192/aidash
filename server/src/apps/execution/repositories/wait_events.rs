@@ -247,7 +247,10 @@ mod postgres {
 		.await
 		.unwrap();
 		let id = crate::tenant_roots::egress_run(&store, "acme").await;
-		let mut run = store.run(&scope, id).await.unwrap();
+		let mut run =
+			crate::database::test_root(async |outside| store.run(outside, &scope, id).await)
+				.await
+				.unwrap();
 		let mut tx = store.pool.begin(&scope).await.unwrap();
 		let task = Uuid::new_v4();
 		for reason in [

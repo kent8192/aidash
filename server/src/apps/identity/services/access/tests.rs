@@ -147,7 +147,10 @@ async fn a_change_decided_on_a_policy_that_has_since_granted_it_is_refused_as_st
 		subject: "member".into(),
 		credential_id: issued.credential.id,
 	};
-	let read = authorization.snapshot("acme").await.unwrap();
+	let read =
+		crate::database::test_root(async |outside| authorization.snapshot(outside, "acme").await)
+			.await
+			.unwrap();
 	// Act: a change grants the member the permission before the member's lock.
 	document["subjects"]["member"]["groups"] = json!(["administrators"]);
 	authorization
@@ -161,7 +164,10 @@ async fn a_change_decided_on_a_policy_that_has_since_granted_it_is_refused_as_st
 		.unwrap();
 	let stale =
 		Access::begin_change_deciding_on(&store, &identity, &["policy.update"], &read.bundle).await;
-	let current = authorization.snapshot("acme").await.unwrap();
+	let current =
+		crate::database::test_root(async |outside| authorization.snapshot(outside, "acme").await)
+			.await
+			.unwrap();
 	let fresh =
 		Access::begin_change_deciding_on(&store, &identity, &["policy.update"], &current.bundle)
 			.await;

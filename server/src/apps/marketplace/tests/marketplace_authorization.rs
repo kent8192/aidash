@@ -47,7 +47,11 @@ async fn policy(f: &Federation, tenant: &str, revision: i64, mut value: Value) {
 		common::tenant_root(f, tenant).await;
 		0
 	} else {
-		let current = authorization.snapshot(tenant).await.unwrap();
+		let current = aidash_server::database::test_root(async |outside| {
+			authorization.snapshot(outside, tenant).await
+		})
+		.await
+		.unwrap();
 		let existing = serde_json::to_value(&current.bundle).unwrap();
 		for (name, subject) in existing["subjects"].as_object().unwrap() {
 			if subject["kind"] == "agent" && value["subjects"].get(name).is_none() {
@@ -1540,7 +1544,12 @@ async fn new_runs_select_active_revision_and_restarted_runs_keep_exact_old_refer
 	)
 	.await;
 	assert_eq!(claimed.0, 200, "{claimed:?}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	assert_eq!(run.agent_id, old_ref.id);
 	let installed_id = original.1["installation"]["id"].as_str().unwrap();
 	let changed=request(&app,&a,"POST",&format!("/api/marketplace/installations/{installed_id}"),json!({"expected_revision":1,"config":{"instructions":"Replacement instructions"},"idempotency_key":Uuid::new_v4()})).await;
@@ -1649,7 +1658,13 @@ async fn new_runs_select_active_revision_and_restarted_runs_keep_exact_old_refer
 		200
 	);
 	assert_eq!(
-		f.store.run(&TEST_FIXTURE, run.id).await.unwrap().agent_id,
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.agent_id,
 		old_ref.id
 	);
 	assert_eq!(
@@ -1674,12 +1689,14 @@ async fn new_runs_select_active_revision_and_restarted_runs_keep_exact_old_refer
 		.unwrap()
 	);
 	assert_eq!(
-		f.store
-			.run(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.phase()
-			.as_str(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.phase()
+		.as_str(),
 		"THINKING"
 	);
 	assert_eq!(
@@ -1697,23 +1714,31 @@ async fn new_runs_select_active_revision_and_restarted_runs_keep_exact_old_refer
 			.await
 			.unwrap()
 		);
-		if f.store.run(&TEST_FIXTURE, run.id).await.unwrap().control
-			== aidash_server::domain::RunControl::Paused
+		if aidash_server::database::test_root(async |outside| {
+			f.store.run(outside, &TEST_FIXTURE, run.id).await
+		})
+		.await
+		.unwrap()
+		.control == aidash_server::domain::RunControl::Paused
 		{
 			break;
 		}
 	}
-	let paused = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let paused = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(paused.control, aidash_server::domain::RunControl::Paused);
 	assert_eq!(paused.agent_id, old_ref.id);
-	let active = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|current| current.agent_id == new_ref.id)
-		.unwrap();
+	let active = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|current| current.agent_id == new_ref.id)
+	.unwrap();
 	assert_eq!(active.control, aidash_server::domain::RunControl::Active);
 	common::cleanup(f, &url, &schema).await;
 }

@@ -222,14 +222,14 @@ impl LongRun {
 		)
 		.await;
 		assert_eq!(status, 200, "{body}");
-		self.f
-			.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| run.task_id == self.task)
-			.unwrap()
+		aidash_server::database::test_root(async |outside| {
+			self.f.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.task_id == self.task)
+		.unwrap()
 	}
 
 	/// Queue an assistant turn that calls `name` with `arguments`, optionally
@@ -291,7 +291,11 @@ impl LongRun {
 	}
 
 	async fn run(&self, id: Uuid) -> Run {
-		self.f.store.run(&TEST_FIXTURE, id).await.unwrap()
+		aidash_server::database::test_root(async |outside| {
+			self.f.store.run(outside, &TEST_FIXTURE, id).await
+		})
+		.await
+		.unwrap()
 	}
 
 	/// Step the Run with a real worker until `done` holds, at most `limit` steps.

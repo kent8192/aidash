@@ -94,7 +94,11 @@ impl WorkerStep for Scope {
 	fn classify_failure(&self, error: Error) -> ExecutionFailure {
 		ExecutionFailure::Other(error.to_string())
 	}
-	async fn cancel_scoped(&mut self, _: Uuid) -> Result<bool> {
+	async fn cancel_scoped(
+		&mut self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<bool> {
 		self.calls.push("cancel");
 		Ok(self.cancelled)
 	}

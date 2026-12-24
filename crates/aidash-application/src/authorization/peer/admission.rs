@@ -431,6 +431,8 @@ pub async fn leaf_lease<R: PeerAdmissionRepository>(
 	{
 		return Err(Error::Forbidden);
 	};
+	// The scope keeps its transaction until it ends, so the Run is read before it.
+	let run = repository.run(outside, id).await;
 	// A Home callback uses the saved description and never recursively calls Home.
 	let (mut scope, description) =
 		receiver_lease(outside, repository, receiver, source, description).await?;
@@ -438,7 +440,7 @@ pub async fn leaf_lease<R: PeerAdmissionRepository>(
 		if !record.matches(&scope.identity(), scope.subjects(), &description)? {
 			return Err(Error::Forbidden);
 		};
-		let run = repository.run(outside, id).await?;
+		let run = run?;
 		if run.home_node != source
 			|| run.task_id != record.task_id
 			|| run.control != RunControl::Active
@@ -745,7 +747,7 @@ pub async fn message<R: PeerAdmissionRepository>(
 		return Err(error);
 	};
 	home.commit(&key, &input.content).await?;
-	repository.deliver(&run).await?;
+	repository.deliver(outside, &run).await?;
 	repository.notify();
 	Ok(MessageReceipt {
 		id: input.id,
