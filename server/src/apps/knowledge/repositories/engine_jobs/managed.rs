@@ -414,22 +414,6 @@ async fn scan(
 		}
 		let enrollment = super::super::memory_enrollment::read(access, &node).await?;
 		memory_learning::dreaming::ensure(access, store, &node, &enrollment).await?;
-		if !pin.duty.is_nil() {
-			let consolidation = DutyPin {
-				stage: LearningStage::Consolidation,
-				..pin.clone()
-			};
-			match memory_learning::authorize_duty(store, access, &node, &consolidation).await {
-				Ok(_) => resume_consolidation(access, &consolidation).await?,
-				Err(
-					Error::ForbiddenBecause(_)
-					| Error::CredentialForbidden(_)
-					| Error::BudgetExhausted { .. }
-					| Error::Plan(_),
-				) => {}
-				Err(error) => return Err(error),
-			}
-		}
 		candidates(
 			access,
 			&node,
@@ -522,38 +506,6 @@ async fn scan(
 		}
 	)
 	.map_err(SettlementError::into_error)
-}
-
-/// Resume only work blocked by a previously missing Duty prerequisite. Source
-/// failures remain blocked and completed provider requests keep their ledger.
-async fn resume_consolidation(access: &mut Access, duty: &DutyPin) -> Result<()> {
-	use reinhardt::query::{BinOper, types::PgBinOper};
-	let recorded = Expr::col("input").binary(
-		BinOper::PgOperator(PgBinOper::JsonGetByIndex),
-		Expr::value("duty"),
-	);
-	let field = |key: &'static str| {
-		recorded.clone().binary(
-			BinOper::PgOperator(PgBinOper::JsonGetAsText),
-			Expr::value(key).into(),
-		)
-	};
-	native::query(
-		&Query::update()
-			.table(Alias::new("memory_engine_jobs"))
-			.value(Alias::new("state"), "pending")
-			.value(Alias::new("next_attempt"), Utc::now())
-			.value(Alias::new("updated_at"), Utc::now())
-			.and_where(Expr::col("state").eq("blocked"))
-			.and_where(Expr::col("last_error").eq(DUTY_AUTHORITY_UNAVAILABLE))
-			.and_where(Expr::col("kind").eq("observation"))
-			.and_where(field("duty").eq(duty.duty.to_string()))
-			.and_where(field("revision").eq(duty.revision.to_string()))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *access.tx)
-	.await?;
-	Ok(())
 }
 
 enum Candidate {
@@ -942,7 +894,6 @@ async fn enqueue_source(
 			let _ = authorize(access).await?;
 			let mut lease = Lease::Inherited(access);
 			repository::lock_thread(&mut lease, thread, true).await?;
-			super::super::bank_settings::ensure(&mut lease, &bank, &provider).await?;
 			crate::semantic::native_memory::scope(store, &mut lease, &bank, "memory.write").await?;
 			let source = Evidence::DriveFile {
 				file: proof.clone(),
@@ -977,13 +928,8 @@ async fn enqueue_source(
 		let mut lease = Lease::Inherited(access);
 		let (source, priority) = match candidate {
 			Candidate::ExternalSource(key) => {
-				let (source, _) = super::super::external_memory::source(
-					&mut lease,
-					thread,
-					&key,
-					units::RunVisibility::Disclosure,
-				)
-				.await?;
+				let (source, _) =
+					super::super::external_memory::source(&mut lease, thread, &key).await?;
 				if let Evidence::ExternalCall { scope, .. } = &source
 					&& !enrollment
 						.selection
@@ -997,13 +943,8 @@ async fn enqueue_source(
 				(source, false)
 			}
 			Candidate::HumanResponse(id) => {
-				let (record, text) = super::super::learning::human_response(
-					&mut lease,
-					thread,
-					id,
-					units::RunVisibility::Disclosure,
-				)
-				.await?;
+				let (record, text) =
+					super::super::learning::human_response(&mut lease, thread, id).await?;
 				(
 					Evidence::HumanResponse {
 						id,
@@ -1065,12 +1006,11 @@ async fn enqueue_source(
 			true,
 		)
 		.await?;
-		super::super::bank_settings::ensure(&mut lease, &bank, &provider).await?;
 		crate::semantic::native_memory::scope(store, &mut lease, &bank, "memory.write").await?;
 		let policy =
 			crate::semantic::native_memory::policy(&mut lease, &bank.tenant, &provider).await?;
 		// Lock and re-verify the enrollment (2950) after Threads (1560),
-		// bank_settings (2650), and source locks, before enqueue (3070).
+		// and source locks, before enqueue (3070).
 		let verified = {
 			let access = lease.require_access()?;
 			super::super::memory_enrollment::read_for_dispatch(access, node).await?

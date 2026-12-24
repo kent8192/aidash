@@ -1,6 +1,9 @@
 //! Scope and generation are applied before search, including to metadata.
 //! The immutable journal deliberately has no FK to a purgeable snapshot.
 use super::memory_documents::phase2::fences;
+use crate::apps::knowledge::models::{
+	memory_documents::MemorySource, memory_records::MemoryRemoteReadGate,
+};
 use crate::{
 	Error, Result,
 	database::{
@@ -14,7 +17,9 @@ use aidash_domain::memory::{
 	lookup::{Lookup, SCAN},
 };
 use chrono::{DateTime, Utc};
+use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::backends::TransactionExecutor;
+use reinhardt::db::orm::Model;
 use reinhardt::query::{
 	Alias, Condition, Expr, ExprTrait, IntoValue, OnConflict, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder, SelectStatement,
@@ -379,8 +384,14 @@ pub(crate) struct Authority {
 	sources: BTreeMap<Uuid, SourceState>,
 	withdrawals: BTreeMap<Uuid, Vec<SourceRevocationKind>>,
 	grants: BTreeMap<Uuid, GrantState>,
+	/// Sources whose Thread the reader can no longer open.
+	lost: BTreeSet<Uuid>,
 }
 impl Authority {
+	pub(crate) fn lose(&mut self, sources: &BTreeSet<Uuid>) {
+		self.lost.extend(sources);
+	}
+
 	/// With `lock`, a withdrawal waits for the caller's transaction. Rows are
 	/// locked in ID order, like every other holder of several source locks.
 	pub(crate) async fn load(
@@ -520,7 +531,9 @@ impl Authority {
 						}
 				})
 			});
-			source.revision == r.source_revision && !withdrawn && granted
+			source.revision == r.source_revision
+				&& !withdrawn
+				&& granted && !self.lost.contains(&r.source_id)
 		})
 	}
 }
@@ -718,6 +731,34 @@ pub(crate) async fn index_at_revision(
 /// One provenance row of a document, with the index entry it belongs to.
 pub(crate) type Proof = (Option<String>, ProvenanceRef);
 
+/// The sources among these that a person may use only while they can open
+/// certain Threads, with those Threads. Each writer of a source decides that.
+pub(crate) async fn restricted_threads(
+	tx: &mut native::Transaction,
+	tenant: &str,
+	ids: BTreeSet<Uuid>,
+) -> Result<Vec<(Uuid, BTreeSet<Uuid>)>> {
+	if ids.is_empty() {
+		return Ok(vec![]);
+	}
+	MemorySource::objects()
+		.filter(MemorySource::field_tenant().eq(tenant))
+		.filter(MemorySource::field_id().is_in(ids.into_iter().collect::<Vec<_>>()))
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(FrameworkError::from)?
+		.into_iter()
+		.filter_map(|source| {
+			let threads = source.metadata.0.get("restricted_threads")?.clone();
+			let threads: Option<BTreeSet<Uuid>> = match serde_json::from_value(threads) {
+				Ok(threads) => threads,
+				Err(error) => return Some(Err(error.into())),
+			};
+			Some(Ok((source.id, threads?)))
+		})
+		.collect()
+}
+
 /// The provenance rows of several exact revisions, read in one query.
 pub(crate) async fn provenance_entries(
 	tx: &mut Tx,
@@ -880,18 +921,16 @@ pub(crate) async fn fixed_start(
 	tenant: &str,
 	grant: Uuid,
 ) -> Result<Option<Vec<DeliveredDocument>>> {
-	let fixed: Option<Value> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("start_delivery"))
-			.from(Alias::new("memory_remote_read_gates"))
-			.and_where(Expr::col("tenant").eq(tenant))
-			.and_where(Expr::col("grant_id").eq(Expr::value(grant)))
-			.and_where(Expr::col("start_delivery").is_not_null())
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(tx)
-	.await?;
-	Ok(fixed.map(serde_json::from_value).transpose()?)
+	let gate = MemoryRemoteReadGate::objects()
+		.filter(MemoryRemoteReadGate::field_tenant().eq(tenant))
+		.filter(MemoryRemoteReadGate::field_grant_id().eq(grant))
+		.all_with_executor(tx)
+		.await
+		.map_err(FrameworkError::from)?
+		.pop();
+	Ok(gate
+		.and_then(|gate| gate.start_delivery)
+		.map(|start| start.0))
 }
 
 /// Fix the start delivery of a grant, an empty one included. It never changes
@@ -903,7 +942,8 @@ pub(crate) async fn fix_start(
 	grant: Uuid,
 	documents: &[DeliveredDocument],
 ) -> Result<()> {
-	super::remote_memory_reads::open_gate(tx, grant, None).await?;
+	super::remote_memory_reads::open_gate(tx, grant).await?;
+	// orm-query-exception: the ORM cannot update a row only while a column is null
 	let fixed = native::query(
 		&Query::update()
 			.table(Alias::new("memory_remote_read_gates"))

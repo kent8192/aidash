@@ -7,7 +7,6 @@ use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	ThreadSnapshot,
 	provenance::{Content, ContentKind, Ledger, shows},
-	registry::Entry,
 	semantic::Failure,
 };
 use serde_json::Value;
@@ -113,19 +112,6 @@ fn filter_sources_by_ledger(ledger: &Ledger, sources: &mut BTreeSet<(String, Uui
 	sources.retain(|(kind, id)| {
 		ContentKind::parse(kind).is_some_and(|kind| shows(ledger, &Content::new(kind, *id)))
 	});
-}
-pub async fn track_registry(scope: &mut dyn ReadJournalScope, entries: &[Entry]) -> Result<()> {
-	let (read_run, _) = scope.membership();
-	let Some(run) = read_run else {
-		return Ok(());
-	};
-	scope
-		.record_registry(
-			run,
-			entries.iter().map(|entry| entry.id.clone()).collect(),
-			entries.iter().map(|entry| entry.version.clone()).collect(),
-		)
-		.await
 }
 pub async fn grant_reads_visible(scope: &mut dyn GrantJournalScope, grant: Uuid) -> Result<bool> {
 	match scope.remote_semantic_sources(grant).await {

@@ -385,7 +385,7 @@ fn agent() -> AgentConfig {
 		serde_json::from_value(crate::test_support::agent("producer").config).unwrap();
 	// Resource adapter flags are an internal view derived by native admission.
 	config.memory = Some(reference());
-	config.operations.insert("memory_mutate".into());
+	config.operations.insert("memory_amend".into());
 	config.tools = vec![reference()];
 	config.skills = vec![reference()];
 	config
@@ -709,7 +709,7 @@ fn assert_fault(error: Error, message: &str) {
 #[rstest]
 #[case::create("task_create")]
 #[case::delegate("task_delegate")]
-#[case::memory("memory_mutate")]
+#[case::memory("memory_amend")]
 #[case::retrieval("workspace_read")]
 #[tokio::test]
 async fn disabled_local_tool_flags_precede_acquiring_authority(
@@ -721,7 +721,7 @@ async fn disabled_local_tool_flags_precede_acquiring_authority(
 	agent.operations.remove("task_create");
 	agent.operations.remove("task_delegate");
 	agent.operations.remove("task_assign");
-	agent.operations.remove("memory_mutate");
+	agent.operations.remove("memory_amend");
 	agent.operations.remove("thread_read");
 	assert!(matches!(
 		authorize(&repository, &run, &agent, &call(name, json!({}))).await,
@@ -1099,7 +1099,7 @@ async fn a_remote_grant_runs_delegation_keeps_the_agent_flag(
 #[case::message("workspace_message", "thread", "message.create")]
 #[case::human("human_request", "run", "human.request")]
 #[case::generation("task_assign", "generation_policy", "generation.request")]
-#[case::memory("memory_mutate", "memory", "memory.write")]
+#[case::memory("memory_amend", "memory", "memory.write")]
 #[tokio::test]
 async fn protected_builtins_use_the_saved_resource_and_exact_action(
 	repository: Repository,
@@ -1560,7 +1560,7 @@ async fn a_remote_grant_run_names_a_home_task_only_by_its_id(
 	);
 }
 #[rstest]
-#[case::memory("memory_mutate")]
+#[case::memory("memory_amend")]
 #[case::generation("task_assign")]
 #[tokio::test]
 /// Memory and Generation name Home resources a remote Run's tools are forwarded to (ADR 0139).
@@ -1892,7 +1892,7 @@ async fn filter_keeps_remote_candidates_before_lease_failure_and_does_not_refres
 	repository.remote = true;
 	repository.fault = Some("lease");
 	let mut tools = BTreeMap::from([
-		("memory_mutate".into(), 1),
+		("memory_amend".into(), 1),
 		("task_create".into(), 2),
 		("task_delegate".into(), 3),
 		("plugin_bad".into(), 4),
@@ -1906,7 +1906,7 @@ async fn filter_keeps_remote_candidates_before_lease_failure_and_does_not_refres
 	assert_eq!(
 		tools,
 		BTreeMap::from([
-			("memory_mutate".into(), 1),
+			("memory_amend".into(), 1),
 			("task_create".into(), 2),
 			("task_delegate".into(), 3),
 			("plugin_bad".into(), 4),

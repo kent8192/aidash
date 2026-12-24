@@ -8,11 +8,7 @@ use crate::authorization::{
 	identity::{Actor, HttpSession, SubjectIdentity},
 };
 use crate::{Error, Result, store::Store};
-use aidash_application::{
-	OutsideTx,
-	outside_tx::Within,
-	tenancy::{DeploymentScopeReason, TenancyScope},
-};
+use aidash_application::{OutsideTx, outside_tx::Within, tenancy::TenancyScope};
 use futures_util::future::BoxFuture;
 use serde_json::Value;
 use std::marker::PhantomData;
@@ -103,44 +99,13 @@ impl Lease<'_> {
 			})
 			.await
 	}
-	/// Run system work that reaches every Tenant's knowledge for `reason`.
-	pub(crate) async fn scoped_deployment<T>(
-		outside: &mut OutsideTx,
-		store: &Store,
-		reason: DeploymentScopeReason,
-		work: impl for<'l, 'a> AsyncFnOnce(&'l mut Lease<'a>) -> Result<T>,
-	) -> Result<T> {
-		Self::scoped_within(outside, store, &TenancyScope::Deployment(reason), work).await
-	}
-	/// Run `work` under the authority saved with work on `thread`.
+	/// Run `work` under the authority saved with work on `thread`. Durable work has
+	/// no session: it outlives the sign-in that started it.
 	pub(crate) async fn scoped_restore<T>(
 		outside: &mut OutsideTx,
 		store: &Store,
 		authority: Value,
 		thread: Uuid,
-		work: impl for<'l, 'a> AsyncFnOnce(&'l mut Lease<'a>) -> Result<T>,
-	) -> Result<T> {
-		Self::scoped_resume(outside, store, authority, None, thread, false, work).await
-	}
-	pub(crate) async fn scoped_restore_proof<T>(
-		outside: &mut OutsideTx,
-		store: &Store,
-		authority: Value,
-		thread: Uuid,
-		work: impl for<'l, 'a> AsyncFnOnce(&'l mut Lease<'a>) -> Result<T>,
-	) -> Result<T> {
-		Self::scoped_resume(outside, store, authority, None, thread, true, work).await
-	}
-	/// Run `work` under `authority` as the caller that signed in with `session`.
-	/// A sign-in that ended since then refuses to open. Durable work has no
-	/// session: it outlives the sign-in that started it.
-	pub(crate) async fn scoped_resume<T>(
-		outside: &mut OutsideTx,
-		store: &Store,
-		authority: Value,
-		session: Option<HttpSession>,
-		thread: Uuid,
-		proof: bool,
 		work: impl for<'l, 'a> AsyncFnOnce(&'l mut Lease<'a>) -> Result<T>,
 	) -> Result<T> {
 		let authority: SavedAuthority = serde_json::from_value(authority)?;
@@ -153,50 +118,30 @@ impl Lease<'_> {
 				store
 					.pool
 					.scoped_with(outside, &scope, async |tx| {
-						let mut lease = if proof {
-							Lease::BorrowedProofWithoutSubject(tx)
-						} else {
-							Lease::BorrowedWithoutSubject(tx)
-						};
-						work(&mut lease).await
+						work(&mut Lease::BorrowedWithoutSubject(tx)).await
 					})
 					.await
 			}
 			Some(credential_id) => {
 				let identity = SubjectIdentity {
-					http_session: session,
+					http_session: None,
 					credential_id,
 					tenant: authority.tenant,
 					subject: authority.subject,
 				};
 				let subjects = authority.subjects;
-				if proof {
-					Access::scoped_proof(outside, store, &identity, async |access| {
-						if subjects.is_empty() || !subjects.contains(&access.identity.subject) {
-							return Err(Error::ForbiddenBecause(
-								aidash_domain::ForbiddenReason::WrongScope,
-							));
-						}
-						access.subjects = subjects;
-						access.worker();
-						let mut lease = Lease::Inherited(access);
-						work(&mut lease).await
-					})
-					.await
-				} else {
-					Access::scoped(outside, store, &identity, async |access| {
-						if subjects.is_empty() || !subjects.contains(&access.identity.subject) {
-							return Err(Error::ForbiddenBecause(
-								aidash_domain::ForbiddenReason::WrongScope,
-							));
-						}
-						access.subjects = subjects;
-						access.worker();
-						let mut lease = Lease::Inherited(access);
-						work(&mut lease).await
-					})
-					.await
-				}
+				Access::scoped(outside, store, &identity, async |access| {
+					if subjects.is_empty() || !subjects.contains(&access.identity.subject) {
+						return Err(Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::WrongScope,
+						));
+					}
+					access.subjects = subjects;
+					access.worker();
+					let mut lease = Lease::Inherited(access);
+					work(&mut lease).await
+				})
+				.await
 			}
 			_ => Err(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::WrongScope,
@@ -216,7 +161,8 @@ impl Lease<'_> {
 	) -> BoxFuture<'o, Result<T>> {
 		Self::scoped_resume_boxed(outside, store, authority, None, thread, proof, work)
 	}
-	/// Boxed `Send` counterpart of [`Self::scoped_resume`].
+	/// Run `work` under `authority` as the caller that signed in with `session`.
+	/// A sign-in that ended since then refuses to open.
 	pub(crate) fn scoped_resume_boxed<'o, T: Send + 'o>(
 		outside: &'o mut OutsideTx,
 		store: &'o Store,
@@ -343,23 +289,6 @@ impl Lease<'_> {
 	}
 	pub(crate) fn take_row_silence(&mut self) -> Option<String> {
 		self.access().and_then(|access| access.take_row_silence())
-	}
-	/// A native read loop leaves one item out because a Node did not answer.
-	pub(crate) fn leave_out(
-		&mut self,
-		node: &str,
-		kind: aidash_domain::unconfirmed::Kind,
-		thread: Uuid,
-	) {
-		if let Some(access) = self.access() {
-			access.leave_out(node, kind, thread);
-		}
-	}
-	/// What native read loops left out since the last call.
-	pub(crate) fn take_unconfirmed(&mut self) -> aidash_domain::unconfirmed::Tally {
-		self.access()
-			.map(|access| access.take_unconfirmed())
-			.unwrap_or_default()
 	}
 	pub(crate) fn proof(&self) -> bool {
 		match self {

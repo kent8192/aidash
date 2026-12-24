@@ -35,9 +35,6 @@ pub struct RunManagement {
 	/// content: the tool and the kind of refusal.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub declinable_call: Option<aidash_domain::run_state::DeclinableCall>,
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub memory_cleanup:
-		Option<crate::apps::knowledge::repositories::receiver_caches::CleanupStatus>,
 }
 impl From<RunInspection> for RunManagement {
 	fn from(run: RunInspection) -> Self {
@@ -71,7 +68,6 @@ impl From<RunInspection> for RunManagement {
 				.filter(|_| paused_for_exhaustion)
 				.and_then(|r| r.summary_exhaustion),
 			declinable_call: None,
-			memory_cleanup: None,
 		}
 	}
 }
@@ -275,9 +271,6 @@ pub(crate) async fn get(
 		let mut result: RunManagement = run.into();
 		result.may_control = may_control;
 		result.declinable_call = declinable_call;
-		result.memory_cleanup =
-			crate::apps::knowledge::repositories::receiver_caches::status(&mut access.tx, id)
-				.await?;
 		Ok(result)
 	})
 	.await

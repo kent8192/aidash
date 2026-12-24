@@ -147,6 +147,7 @@ fn remote_inspection() -> Inspection {
 	let mut value = inspection("model");
 	let mut agent = crate::test_support::agent("agent");
 	agent.config["model"] = json!({"id":"model","version":"1.0.0"});
+	agent.config["exposure"] = json!({"version":"deferred@1"});
 	agent.config["bindings"] = json!([crate::test_support::binding(
 		"source",
 		"aidash://receiver",

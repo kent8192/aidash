@@ -2469,8 +2469,6 @@ async fn without_a_postgres_store_plan_status_explains_the_refusal(
 
 #[path = "plan_connections/journey.rs"]
 mod journey;
-#[path = "plan_connections/offload.rs"]
-mod offload;
 
 /// Interrupts the caller at the real Store commit boundary, without returning
 /// an error to the service (which would exercise its graceful cleanup instead).

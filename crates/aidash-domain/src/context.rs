@@ -265,7 +265,7 @@ pub struct Context {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub external_agent_seat: Option<crate::external_agent::ExternalAgentSnapshot>,
 	/// Caller requested share-intended start mode, omitting Personal L0 so the
-	/// Run carries no Personal read dependencies (ADR 0217).
+	/// Run carries no Personal read dependencies (ADR 0241).
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub share_intended: bool,
 }
@@ -1227,7 +1227,7 @@ pub enum ContextEvent {
 	MemoryRecall {
 		sources: Vec<crate::memory::Evidence>,
 		/// Delivered L0 Memory Index references (without bodies) for live
-		/// hydration and Read Recheck fidelity (ADR 0217/0218).
+		/// hydration and Read Recheck fidelity (ADR 0241/0242).
 		#[serde(default, skip_serializing_if = "Vec::is_empty")]
 		documents: Vec<crate::memory::l0::DeliveredDocument>,
 		/// Hydrated only for a provider request; never persisted in the Journal.

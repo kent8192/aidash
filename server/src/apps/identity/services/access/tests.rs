@@ -204,7 +204,6 @@ fn access() -> Access {
 		unavailable_peers: Default::default(),
 		row_silence: None,
 		lists: false,
-		unconfirmed: Default::default(),
 		denied: false,
 		silent_events: 0,
 		silent_last: None,
@@ -212,8 +211,6 @@ fn access() -> Access {
 		checking_reads: Default::default(),
 		read_verdicts: Default::default(),
 		read_block: None,
-		memory_cause: None,
-		memory_source_budget: None,
 		conductor_requests: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
 		walking_run: None,
 		wire: None,
@@ -641,9 +638,7 @@ async fn a_memory_step_names_only_a_node_its_own_call_met(mut access: Access) {
 
 /// A publisher check runs under another identity on the reader's `Access`. Its
 /// silent Nodes and denials are its own: they are discarded when it leaves, and
-/// the reader's survive it (#751). Only a reader who may discover a Node is
-/// told it was silent, by `adopt_silent_peers`; to any other reader the Node
-/// stays unnamed.
+/// the reader's survive it (#751).
 #[rstest::rstest]
 #[tokio::test]
 async fn silent_nodes_and_denials_do_not_cross_a_publisher_view(mut access: Access) {
@@ -699,102 +694,6 @@ async fn silent_nodes_and_denials_do_not_cross_a_publisher_view(mut access: Acce
 		)),
 		Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied)
 	));
-}
-
-/// A publisher can meet a silent Node and then reach an independent refusal.
-/// That refused unit must not be counted under the earlier silent Node.
-#[rstest::rstest]
-#[tokio::test]
-async fn a_publishers_refusal_after_silence_is_not_counted(mut access: Access) {
-	access.snapshot.bundle = serde_json::from_value(json!({
-		"tenant":"acme", "subjects":{"alice":{"kind":"user"}},
-		"policies":[{"id":"discover","effect":"allow","subjects":{"ids":["alice"]},
-			"actions":["federation.discover"],"resources":{"kinds":["node"]}}]
-	}))
-	.unwrap();
-	let identity = access.identity.clone();
-	let marks = {
-		let mut publisher = access
-			.publisher_view(identity, vec!["alice".into()])
-			.await
-			.unwrap();
-		publisher.mark_peer_unavailable("aidash://other/silent");
-		let refused = publisher.resource("node", "aidash://other/refused", json!({}));
-		assert!(matches!(
-			publisher.require(&refused, "node.refused").await,
-			Err(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::PolicyDenied
-			))
-		));
-		// The independent refusal takes precedence over the earlier silence.
-		assert!(publisher.take_row_silence().is_some());
-		assert!(publisher.row_silence().is_none());
-		publisher.take_peer_marks()
-	};
-	access.adopt_silent_peers(marks, None).await.unwrap();
-	let mut tally = aidash_domain::unconfirmed::Tally::new();
-	assert!(!tally.settle(
-		access.take_row_silence(),
-		aidash_domain::unconfirmed::Kind::MemoryUnit,
-		Uuid::nil(),
-		false
-	));
-	assert!(
-		tally.into_entries().is_empty(),
-		"an independent refusal must not be counted"
-	);
-	assert!(
-		access.peer_unavailable("aidash://other/silent"),
-		"the reader still remembers the peer"
-	);
-}
-
-/// What the publisher found silent reaches the reader only when the reader may
-/// discover that Node (#751).
-#[rstest::rstest]
-#[case::may_discover(true)]
-#[case::may_not_discover(false)]
-#[tokio::test]
-async fn a_publishers_silent_node_is_the_readers_only_if_the_reader_may_discover_it(
-	mut access: Access,
-	#[case] allowed: bool,
-) {
-	if allowed {
-		access.snapshot.bundle = serde_json::from_value(json!({
-			"tenant":"acme", "subjects":{"alice":{"kind":"user"}},
-			"policies":[{"id":"discover","effect":"allow","subjects":{"ids":["alice"]},
-				"actions":["federation.discover"],"resources":{"kinds":["node"]}}]
-		}))
-		.unwrap();
-	}
-	let identity = access.identity.clone();
-	let (silent, row) = {
-		let mut publisher = access
-			.publisher_view(identity, vec!["alice".into()])
-			.await
-			.unwrap();
-		publisher.mark_peer_unavailable("aidash://other/publisher");
-		let row = publisher.take_row_silence();
-		(publisher.take_peer_marks(), row)
-	};
-	assert!(!access.peer_unavailable("aidash://other/publisher"));
-	access.adopt_silent_peers(silent, row).await.unwrap();
-	assert_eq!(access.peer_unavailable("aidash://other/publisher"), allowed);
-	// A list counts the row under the adopted Node, only if it may discover it (#770).
-	assert_eq!(
-		access.row_silence().as_deref(),
-		allowed.then_some("aidash://other/publisher")
-	);
-	// Allowed: a refusal that follows is the Node's silence. Otherwise it stays.
-	assert_eq!(
-		matches!(
-			access.named(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::PolicyDenied
-			)),
-			Error::NodeUnreachable { .. }
-		),
-		allowed
-	);
 }
 
 #[rstest::rstest]

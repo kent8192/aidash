@@ -73,12 +73,9 @@ pub(crate) enum GatewayLock {
 		credential: Uuid,
 		statuses: Vec<String>,
 	},
-	BankSettings(Uuid),
-	Unit(Uuid),
 	Bank(Uuid),
 	Participant(Uuid),
 	RunBinding(Uuid),
-	Publication(Uuid),
 	JournalProof(Uuid),
 	RemoteGrant(Uuid),
 	Message {
@@ -91,18 +88,12 @@ pub(crate) enum GatewayLock {
 	},
 	OauthConnection(Uuid),
 	ExternalInvocation(String),
-	Tenant(String),
-	Sharing(String),
 	SourceThread(Uuid),
 	Requester(Uuid),
 	JournalRange {
 		run: Uuid,
 		from: i64,
 		through: i64,
-	},
-	RunReads {
-		run: Uuid,
-		limit: i64,
 	},
 	InvocationStatuses {
 		run: Uuid,
@@ -224,12 +215,6 @@ impl GatewayLock {
 				),
 				entry(GenerationRequests, LockKey::Uuid(*run), LockMode::Share),
 			],
-			Self::BankSettings(id) => vec![entry(
-				MemoryBankSettings,
-				LockKey::Uuid(*id),
-				LockMode::Share,
-			)],
-			Self::Unit(id) => vec![entry(MemoryUnits, LockKey::Uuid(*id), LockMode::Share)],
 			Self::Bank(id) => vec![entry(MemoryBanks, LockKey::Uuid(*id), LockMode::Share)],
 			Self::Participant(id) => vec![entry(
 				MemoryParticipants,
@@ -238,11 +223,6 @@ impl GatewayLock {
 			)],
 			Self::RunBinding(id) => vec![entry(
 				MemoryRunBindings,
-				LockKey::Uuid(*id),
-				LockMode::Share,
-			)],
-			Self::Publication(id) => vec![entry(
-				MemoryPublications,
 				LockKey::Uuid(*id),
 				LockMode::Share,
 			)],
@@ -270,18 +250,6 @@ impl GatewayLock {
 					LockMode::Share,
 				)]
 			}
-			Self::Tenant(name) => vec![entry(
-				Tenants,
-				LockKey::Text(name.clone()),
-				LockMode::KeyShare,
-			)],
-			Self::Sharing(tenant) => {
-				vec![entry(
-					MemoryTenantScope,
-					LockKey::Text(tenant.clone()),
-					LockMode::Share,
-				)]
-			}
 			Self::SourceThread(id) => vec![entry(Threads, LockKey::Uuid(*id), LockMode::Share)],
 			Self::Requester(id) => vec![
 				entry(Threads, LockKey::Uuid(*id), LockMode::Share),
@@ -292,9 +260,6 @@ impl GatewayLock {
 				LockKey::Range(*run, *from, *through),
 				LockMode::Share,
 			)],
-			Self::RunReads { run, .. } => {
-				vec![entry(MemoryRunReads, LockKey::Uuid(*run), LockMode::Share)]
-			}
 			Self::InvocationStatuses { run, .. } => {
 				vec![entry(Invocations, LockKey::Uuid(*run), LockMode::Share)]
 			}
@@ -419,11 +384,6 @@ impl GatewayLock {
 					crate::database::text_array(statuses.iter().map(String::as_str)),
 				],
 			),
-			Self::BankSettings(id) => (
-				"public.aidash_lock_bank_settings(?)",
-				vec![Expr::value(*id).into()],
-			),
-			Self::Unit(id) => ("public.aidash_lock_unit(?)", vec![Expr::value(*id).into()]),
 			Self::Bank(id) => ("public.aidash_lock_bank(?)", vec![Expr::value(*id).into()]),
 			Self::Participant(id) => (
 				"public.aidash_lock_participant(?)",
@@ -431,10 +391,6 @@ impl GatewayLock {
 			),
 			Self::RunBinding(id) => (
 				"public.aidash_lock_run_binding(?)",
-				vec![Expr::value(*id).into()],
-			),
-			Self::Publication(id) => (
-				"public.aidash_lock_publication(?)",
 				vec![Expr::value(*id).into()],
 			),
 			Self::JournalProof(id) => (
@@ -461,8 +417,6 @@ impl GatewayLock {
 				"public.aidash_lock_external_invocation(?)",
 				vec![Expr::value(key.as_str()).into()],
 			),
-			Self::Tenant(_) => ("public.aidash_lock_tenant()", vec![]),
-			Self::Sharing(_) => ("public.aidash_lock_sharing()", vec![]),
 			Self::SourceThread(id) => (
 				"public.aidash_lock_source_thread(?)",
 				vec![Expr::value(*id).into()],
@@ -478,10 +432,6 @@ impl GatewayLock {
 					Expr::value(*from).into(),
 					Expr::value(*through).into(),
 				],
-			),
-			Self::RunReads { run, limit } => (
-				"public.aidash_lock_run_reads(?, ?)",
-				vec![Expr::value(*run).into(), Expr::value(*limit).into()],
 			),
 			Self::InvocationStatuses { run, limit } => (
 				"public.aidash_lock_invocation_statuses(?, ?)",
@@ -558,16 +508,9 @@ fn entry_vec(resource: LockResource, keys: Vec<LockKey>, mode: LockMode) -> Vec<
 		.collect()
 }
 
-/// Run a boolean `public.aidash_lock_*` gateway check inside the rank tracker.
-/// The SQL gateway functions in 0285_gateway_row_locks.sql take blocking row locks.
-pub(crate) async fn gateway_found(
-	tx: &mut dyn TransactionExecutor,
-	lock: GatewayLock,
-) -> Result<bool> {
-	found(tx, lock, true).await
-}
-
-/// [`gateway_found`] for a row its caller may have found late.
+/// Run a boolean `public.aidash_lock_*` gateway check inside the rank tracker,
+/// for a row its caller may have found late. The SQL gateway functions in
+/// 0285_gateway_row_locks.sql take blocking row locks.
 pub(crate) async fn gateway_found_late(
 	tx: &mut dyn TransactionExecutor,
 	lock: GatewayLock,
@@ -1563,25 +1506,6 @@ pub async fn execute_insert_for_mode(
 	build(&mut insert);
 	let sql = insert.to_string(PostgresQueryBuilder);
 	execute_dml(tx, resource, keys, mode, &sql, record_if_affected).await
-}
-
-/// Build and execute a tracked `INSERT` whose target table is fixed to `resource`.
-pub(crate) async fn execute_insert_for(
-	tx: &mut dyn TransactionExecutor,
-	resource: LockResource,
-	keys: Vec<LockKey>,
-	record_if_affected: bool,
-	build: impl FnOnce(&mut InsertStatement),
-) -> Result<u64> {
-	execute_insert_for_mode(
-		tx,
-		resource,
-		keys,
-		LockMode::Update,
-		record_if_affected,
-		build,
-	)
-	.await
 }
 
 /// Build and execute a tracked `INSERT ... RETURNING` returning at most one row.

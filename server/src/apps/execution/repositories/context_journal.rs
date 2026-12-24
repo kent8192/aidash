@@ -567,7 +567,7 @@ pub(crate) fn abandon_open(run: Uuid) -> UpdateStatement {
 
 /// Lock the Run row while `worker` still holds its lease. `FOR NO KEY UPDATE`
 /// excludes every other writer of the row as `FOR UPDATE` did, but not a
-/// `FOR KEY SHARE` reader such as a foreign key check of `memory_run_reads` or
+/// `FOR KEY SHARE` reader such as a foreign key check of `memory_document_reads` or
 /// a memory evidence check, which waited on this Run's own memory work and
 /// hung the Run (#1121).
 async fn fence(tx: &mut native::Transaction, run: Uuid, worker: Uuid) -> Result<()> {

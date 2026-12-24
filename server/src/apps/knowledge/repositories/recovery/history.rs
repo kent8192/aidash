@@ -1,7 +1,7 @@
 //! Independent immutable history and durable local publication state.
 use super::*;
 use aidash_application::ports::memory::objects::RecoveryObjects;
-use aidash_domain::memory::recovery::history::{Change, Floor, Head, History, Record};
+use aidash_domain::memory::recovery::history::{Change, Head, History, Record};
 use std::{
 	collections::{BTreeMap, BTreeSet},
 	sync::{
@@ -558,71 +558,6 @@ impl FileRecovery {
 		self.clear_named(ACTIVATION)?;
 		self.verified.store(true, Ordering::Release);
 		Ok(())
-	}
-	pub(super) async fn publish_locked(&self, metadata: &Ledger, units: &[Unit]) -> Result<()> {
-		if !self.protection_requested()? {
-			return self.observe_locked(metadata, units);
-		}
-		let independent = self
-			.independent
-			.as_ref()
-			.ok_or(Error::SemanticUnavailable)?;
-		if self
-			.directory
-			.join(PENDING)
-			.try_exists()
-			.map_err(storage_error)?
-		{
-			notify_closed("publication_pending");
-			return Err(Error::SemanticUnavailable);
-		}
-		let mut state = self.publication(metadata.epoch)?;
-		// An unavailable preflight has no publication side effect: a proven clean
-		// local ledger can still serve reads. After pending is durable, errors close it.
-		independent.confirm(&state).await?;
-		let mut selected = metadata.clone();
-		for unit in units {
-			if let Some(fence) = self.unit_locked(metadata, unit.id)? {
-				selected.units.insert(unit.id, fence);
-			}
-		}
-		let floors = units
-			.iter()
-			.map(Floor::from_unit)
-			.collect::<aidash_domain::Result<Vec<_>>>()?;
-		if floors
-			.iter()
-			.all(|floor| selected.units.get(&floor.id) == Some(&floor.fence))
-		{
-			return Ok(());
-		}
-		let mut history = History {
-			ledger: selected,
-			head: state.head.clone(),
-		};
-		let record = history.next(
-			Uuid::new_v4(),
-			Change::Floors {
-				units: floors,
-				recovering: state.head.recovering,
-			},
-		)?;
-		history.apply(&record)?;
-		let result = async {
-			atomic_write(&self.directory.join(PENDING), &record)?;
-			let generation = independent.append(&record).await?;
-			self.write_fences(&history.ledger)?;
-			state.head = history.head;
-			state.generation = generation;
-			atomic_write(&self.directory.join(STATE), &state)?;
-			self.clear_pending()
-		}
-		.await;
-		if result.is_err() {
-			self.verified.store(false, Ordering::Release);
-			notify_closed("publication_unresolved");
-		}
-		result
 	}
 	pub async fn reconstruct(&self) -> Result<Head> {
 		let independent = self

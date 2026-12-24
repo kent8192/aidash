@@ -192,12 +192,8 @@ pub trait RemoteCommandEffects: RemoteCommandScope {
 			"this host does not implement the operation".into(),
 		))
 	}
-	/// Pending platform notices scoped to the executing grant.
-	async fn memory_deletion_notices(&mut self, _grant: Uuid) -> Result<Value> {
-		Ok(serde_json::json!([]))
-	}
 	/// Run-start L0 index fetch for a Remote Grant Run, limited to what the
-	/// grant authorizes on the Home (ADR 0126, 0217, 0218).
+	/// grant authorizes on the Home (ADR 0126, 0241, 0242).
 	async fn memory_start_l0(&mut self, _grant: Uuid, _share_intended: bool) -> Result<Value> {
 		Ok(serde_json::Value::Null)
 	}
@@ -223,36 +219,14 @@ pub trait RemoteCommandEffects: RemoteCommandScope {
 			"this host does not implement the operation".into(),
 		))
 	}
-	async fn memory_recall(
-		&mut self,
-		_grant: Uuid,
-		_admission: Uuid,
-		_key: &str,
-		_query: &aidash_domain::memory::RecallQuery,
-		_reflect: bool,
-	) -> Result<Value> {
-		Err(crate::Error::Internal(
-			"this host does not implement the operation".into(),
-		))
-	}
-	/// A memory write. It goes to the Agent's participant bank only. (ADR 0126, 0139)
+	/// A memory write via Internal Preinstalled `Memory Edit`. It goes to the
+	/// Agent's participant scope only. (ADR 0126, 0139, 0241, 0242)
 	async fn memory_amend(
 		&mut self,
 		_grant: Uuid,
 		_admission: Uuid,
 		_key: &str,
 		_edit: &aidash_domain::memory::edit::Amend,
-	) -> Result<Value> {
-		Err(crate::Error::Internal(
-			"this host does not implement the operation".into(),
-		))
-	}
-	async fn memory_mutate(
-		&mut self,
-		_grant: Uuid,
-		_admission: Uuid,
-		_key: &str,
-		_changes: &[aidash_domain::memory::Change],
 	) -> Result<Value> {
 		Err(crate::Error::Internal(
 			"this host does not implement the operation".into(),

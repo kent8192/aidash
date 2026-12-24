@@ -1,5 +1,5 @@
 //! A foreign generated Agent receives a fresh Home logical identity, without copying a template's units.
-use super::{access::Lease, bank_settings, native_memory, units};
+use super::{access::Lease, native_memory, units};
 use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use crate::{Error, Result, database::native};
 use aidash_domain::{memory::Bank, registry::EntityRef, semantic::remote::NativeOrigin};
@@ -22,7 +22,6 @@ pub(crate) async fn issue(
 	lease: &mut Lease<'_>,
 	template: &Bank,
 	agent: &EntityRef,
-	provider: &EntityRef,
 	origin: &NativeOrigin,
 ) -> Result<Bank> {
 	let id = participant_id(template, origin)?;
@@ -82,7 +81,6 @@ pub(crate) async fn issue(
 		units::authorize(lease, template, "memory.participant.create").await?;
 		if inserted == 1 {
 			native_memory::bank_id(lease, &bank, true).await?;
-			bank_settings::ensure(lease, &bank, provider).await?;
 		}
 	}
 	let mut query = Query::select();

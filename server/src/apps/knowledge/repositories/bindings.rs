@@ -125,52 +125,6 @@ pub(crate) async fn for_run(
 	admit(store, lease, &run.metadata(), &agent.definition).await
 }
 
-/// The bank and provider an admitted Run is bound to, without locks, so a
-/// writer can claim the bank first. [`for_run`] decides whether they hold.
-pub(crate) async fn preview(
-	lease: &mut Lease<'_>,
-	run: &RunMetadata,
-) -> Result<Option<(Bank, EntityRef)>> {
-	native::query(
-		&Query::select()
-			.columns(
-				[
-					("memory_run_bindings", "participant_id"),
-					("memory_run_bindings", "provider_id"),
-					("memory_run_bindings", "provider_version"),
-					("memory_participants", "home"),
-					("memory_participants", "tenant"),
-				]
-				.map(|(table, column)| (Alias::new(table), Alias::new(column))),
-			)
-			.from(Alias::new("memory_run_bindings"))
-			.inner_join(
-				Alias::new("memory_participants"),
-				Expr::col(("memory_participants", "id"))
-					.equals(("memory_run_bindings", "participant_id")),
-			)
-			.and_where(Expr::col(("memory_run_bindings", "run_id")).eq(Expr::value(run.id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(&mut **lease.tx())
-	.await?
-	.map(|row| {
-		Ok((
-			Bank {
-				home: row.try_get("home")?,
-				tenant: row.try_get("tenant")?,
-				thread: run.thread_id,
-				participant: Some(row.try_get("participant_id")?),
-			},
-			EntityRef {
-				id: row.try_get("provider_id")?,
-				version: row.try_get("provider_version")?,
-			},
-		))
-	})
-	.transpose()
-}
-
 pub(crate) async fn load(
 	tx: &mut crate::database::native::Transaction,
 	run: &RunMetadata,
@@ -280,7 +234,7 @@ pub(crate) async fn admit(
 		));
 	}
 	// Discover existing binding and task assignment before taking bank/binding/participant
-	// locks so acquisition follows settings (2650) -> banks (2660) -> task_participants (2710)
+	// locks so acquisition follows banks (2660) -> task_participants (2710)
 	// -> run_bindings (2720) -> participants (2730).
 	let existing_binding = native::query(
 		&Query::select()
@@ -334,7 +288,6 @@ pub(crate) async fn admit(
 		) {
 			repository::claim_bank_by_id(lease, id).await?;
 		}
-		super::bank_settings::ensure(lease, &candidate_bank, &provider).await?;
 	}
 	let mut assigned_query = Query::select();
 	assigned_query
@@ -493,7 +446,6 @@ pub(crate) async fn admit(
 	};
 	if !bank_existed || participant != candidate_participant {
 		repository::bank_id(lease, &binding.bank, true).await?;
-		super::bank_settings::ensure(lease, &binding.bank, &binding.provider).await?;
 	}
 	if reauthorize {
 		units::authorize(lease, &binding.bank, "memory.participant.use").await?;
@@ -569,6 +521,15 @@ pub(crate) async fn configuration(
 			continue;
 		}
 		if kind == "memory" {
+			if binding.target.local().id
+				!= aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
+				|| binding.target.local().version
+					!= aidash_domain::registry::bindings::memory_defaults::VERSION
+			{
+				return Err(Error::Invalid(
+					"non-built-in memory provider bindings are retired".into(),
+				));
+			}
 			if settings.memory.replace(binding.target.local()).is_some() {
 				return Err(Error::Invalid(
 					"Agent requires one primary memory provider".into(),

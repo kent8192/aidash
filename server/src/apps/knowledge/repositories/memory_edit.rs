@@ -21,7 +21,6 @@ use crate::{
 				MemoryAmendment as Amendment, MemoryDocument as Document,
 				MemoryDocumentSource as Link, MemorySource as Source,
 			},
-			memory_records::MemoryRunRead,
 		},
 		workspaces::models::{DutyRecord, Message, Task, Thread},
 	},
@@ -567,13 +566,7 @@ impl Inputs {
 			self.direct(&mut **tx, tenant, subject, "run", run).await?;
 			self.delivered(&mut **tx, tenant, subject, run, false)
 				.await?;
-			let legacy = MemoryRunRead::objects()
-				.filter(MemoryRunRead::field_run_id().eq(run))
-				.all_with_executor(&mut **tx)
-				.await
-				.map_err(FrameworkError::from)?;
-			if !legacy.is_empty()
-				|| !SemanticRunRead::for_run(&mut **tx, run).await?.is_empty()
+			if !SemanticRunRead::for_run(&mut **tx, run).await?.is_empty()
 				|| !AuthorizationRunRemoteRead::for_run(&mut **tx, run, true)
 					.await?
 					.is_empty() || read_outside(tx, tenant, run).await?
@@ -860,6 +853,18 @@ pub(crate) async fn persist(
 		.boundaries
 		.iter()
 		.all(|b| matches!(b, Publication::Own | Publication::Tenant));
+	// The text can repeat what another person controls, so it stays readable
+	// only as long as its writer can open these Threads.
+	let restricted_threads = (doc.owner_kind.as_deref() == Some("subject")
+		&& inputs.boundaries.contains(&Publication::Restricted))
+	.then(|| -> BTreeSet<Uuid> {
+		inputs
+			.threads
+			.iter()
+			.copied()
+			.chain([reader.thread])
+			.collect()
+	});
 	let source = Source {
 		id: Uuid::new_v4(),
 		tenant: doc.tenant.clone(),
@@ -878,7 +883,8 @@ pub(crate) async fn persist(
 		metadata: json!({
 			"run_id":reader.run, "thread_id":reader.thread, "owner_subject":reader.subject,
 			"node":doc.node, "publishable":publishable,
-			"drive_entries":inputs.drive_entries, "read_threads":inputs.threads
+			"drive_entries":inputs.drive_entries, "read_threads":inputs.threads,
+			"restricted_threads":restricted_threads
 		})
 		.into(),
 	};

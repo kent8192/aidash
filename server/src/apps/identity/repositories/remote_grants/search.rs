@@ -108,41 +108,6 @@ impl SemanticSearchRepository for Repository {
 			description,
 		))
 	}
-	async fn native_context(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		node: &str,
-		grant: Uuid,
-		binding: &aidash_domain::semantic::remote::Binding,
-		operation: &Operation,
-		cycle: i32,
-		budget: usize,
-	) -> Result<Option<aidash_domain::semantic::remote::NativeContext>> {
-		let Some(native) = binding.native() else {
-			return Ok(None);
-		};
-		let (mut access, _) =
-			crate::authorization::remote::description_lease(&self.runtime, node, grant).await?;
-		access.worker();
-		access.durable_audit = true;
-		access.read_grant = Some(grant);
-		let saved =
-			crate::apps::knowledge::services::native_memory::SavedLease::from_access(access)
-				.await?;
-		Ok(Some(
-			crate::apps::knowledge::services::remote_memory::retrieve(
-				&self.runtime,
-				outside,
-				&saved,
-				node,
-				native,
-				operation,
-				cycle,
-				budget,
-			)
-			.await?,
-		))
-	}
 	async fn verify_operation(&self, node: &str, operation: &Operation) -> Result<bool> {
 		let sender = crate::authorization::peer::usage_sender(
 			&self.runtime,

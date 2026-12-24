@@ -50,12 +50,9 @@ const CASES: &[(&str, &str, &str)] = &[
 		"node, entry_id, entry_version, enabled",
 	),
 	("registry", "definition('item', '1')", "id, version, kind"),
-	("memory_bank_settings", "bank_settings(ID)", "bank_id"),
-	("memory_units", "unit(ID)", "id"),
 	("memory_banks", "bank(ID)", "id"),
 	("memory_participants", "participant(ID)", "id"),
 	("memory_run_bindings", "run_binding(ID)", "run_id"),
-	("memory_publications", "publication(ID)", "id"),
 	("memory_journal_proofs", "journal_proof(ID)", "id"),
 	("authorization_remote_grants", "remote_grant(ID)", "id"),
 	("messages", "message(ID, ID)", "id, thread_id"),
@@ -66,8 +63,6 @@ const CASES: &[(&str, &str, &str)] = &[
 		"external_invocation('call')",
 		"idempotency_key, status, connection_id, run_id",
 	),
-	("tenants", "tenant()", ""),
-	("memory_tenant_scope", "sharing()", ""),
 	("threads", "source_thread(ID)", "id, node, created_by"),
 	(
 		"drive_versions",
@@ -89,11 +84,6 @@ const CASES: &[(&str, &str, &str)] = &[
 		"run_context_events",
 		"journal_range(ID, 1, 1)",
 		"run_id, seq, event, digest",
-	),
-	(
-		"memory_run_reads",
-		"run_reads(ID, 2)",
-		"run_id, unit_id, revision, source_references",
 	),
 	(
 		"invocations",

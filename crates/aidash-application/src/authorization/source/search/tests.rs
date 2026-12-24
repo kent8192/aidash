@@ -276,7 +276,6 @@ fn index() -> Index {
 }
 fn cached_receipt(candidate_digest: &str) -> Receipt {
 	Receipt {
-		memory: None,
 		operation_id: operation().id,
 		operation_digest: operation().digest().unwrap(),
 		home_node: operation().home_node,
@@ -377,7 +376,6 @@ impl Journal {
 }
 struct JournalLease {
 	native: Option<NativeFixture>,
-	pending: Option<aidash_domain::semantic::remote::NativeContext>,
 	working: JournalRecord,
 	trace: Trace,
 	record: Arc<Mutex<JournalRecord>>,
@@ -400,19 +398,18 @@ impl JournalRepository for Journal {
 			self.trace.lock().unwrap().push("journal");
 			let mut lease = JournalLease {
 				native: self.native.clone(),
-				pending: None,
 				working: self.record.lock().unwrap().clone(),
 				trace: self.trace.clone(),
 				record: self.record.clone(),
 			};
 			let result = work(&mut lease, std::marker::PhantomData).await;
 			if result.is_ok() {
-				if let Some(context) = lease.pending {
-					let native = lease.native.as_ref().unwrap();
-					if native.fault == "commit" {
-						return Err(Error::Internal("injected commit failure".into()));
-					}
-					native.recorded.lock().unwrap().push(context);
+				if lease
+					.native
+					.as_ref()
+					.is_some_and(|native| native.fault == "commit")
+				{
+					return Err(Error::Internal("injected commit failure".into()));
 				}
 				*lease.record.lock().unwrap() = lease.working;
 			}
@@ -503,10 +500,6 @@ impl JournalScope for JournalLease {
 			source.content_digest,
 			content_digest("Ordinary source retained with its exact proof")
 		);
-		Ok(())
-	}
-	async fn record_native(&mut self, receipt: &Receipt) -> Result<()> {
-		self.pending = receipt.memory.clone();
 		Ok(())
 	}
 	async fn complete_operation(&mut self, receipt: &Receipt, corpus_digest: &str) -> Result<()> {
@@ -693,38 +686,6 @@ impl SemanticSearchRepository for Repository {
 			description,
 		))
 	}
-	async fn native_context(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		_: &str,
-		_: Uuid,
-		_: &Binding,
-		_: &Operation,
-		cycle: i32,
-		budget: usize,
-	) -> Result<Option<aidash_domain::semantic::remote::NativeContext>> {
-		assert_eq!(
-			self.authority.lock().unwrap().active,
-			0,
-			"native_context must run outside any open scope"
-		);
-		self.native
-			.as_ref()
-			.unwrap()
-			.cycles
-			.lock()
-			.unwrap()
-			.push(cycle);
-		if self.native.as_ref().unwrap().fault == "pending" {
-			return Err(Error::RemoteSemantic(Failure::Pending));
-		}
-		let context = self.native.as_ref().unwrap().context.clone();
-		assert!(
-			serde_json::to_vec(&context)?.len() <= budget,
-			"fixture context respects retrieval's wire allowance"
-		);
-		Ok(Some(context))
-	}
 	async fn verify_operation(&self, node: &str, op: &Operation) -> Result<bool> {
 		assert_eq!(node, "aidash://receiver");
 		assert_eq!(op.id, operation().id);
@@ -847,16 +808,11 @@ impl SemanticSearchScope for Scope<'_> {
 struct NativeFixture {
 	fault: &'static str,
 	binding: Binding,
-	context: aidash_domain::semantic::remote::NativeContext,
 	ordinary: aidash_domain::semantic::results::Match,
-	recorded: Arc<Mutex<Vec<aidash_domain::semantic::remote::NativeContext>>>,
-	cycles: Arc<Mutex<Vec<i32>>>,
 }
 impl NativeFixture {
 	fn new() -> Self {
-		use aidash_domain::semantic::remote::{
-			NativeBank, NativeBinding, NativeContext, NativeRecall, NativeRequest,
-		};
+		use aidash_domain::semantic::remote::{NativeBank, NativeBinding, NativeRequest};
 		let bank = aidash_domain::memory::Bank {
 			home: "aidash://home".into(),
 			tenant: "tenant".into(),
@@ -895,21 +851,9 @@ impl NativeFixture {
 				cache_max_attempts: 2,
 			}],
 		}));
-		let units = (0..2).map(|index| serde_json::from_value(json!({
-			"id":Uuid::from_u128(110+index),"bank":bank,"revision":1,
-			"content":{"text":"Delivered native quotation / 記憶 ".repeat(16),"kind":"world","learning":"fact","verification":"unverified","mental_model":null,"occurred":null,"entities":[],"evidence":[],"links":[]},
-			"learned_at":Utc.timestamp_opt(0,0).unwrap(),"updated_at":Utc.timestamp_opt(0,0).unwrap(),"deleted":false,"stale":false
-		})).unwrap()).collect();
 		Self {
 			fault: "",
 			binding: bound,
-			context: NativeContext {
-				banks: vec![NativeRecall {
-					bank,
-					provider: provider.entry,
-					recall: aidash_domain::memory::Recall::Ready { units },
-				}],
-			},
 			ordinary: aidash_domain::semantic::results::Match {
 				entry_id: Uuid::from_u128(90),
 				revision: 1,
@@ -919,70 +863,17 @@ impl NativeFixture {
 				text: "Ordinary source retained with its exact proof".into(),
 				score: 0.75,
 			},
-			recorded: Default::default(),
-			cycles: Default::default(),
 		}
 	}
 }
 
 #[rstest]
-#[case(false)]
-#[case(true)]
+#[case("attempt", |e: &Error| matches!(e, Error::RemoteSemantic(Failure::Unavailable)))]
+#[case("commit", |e: &Error| matches!(e, Error::Internal(_)))]
 #[tokio::test]
-async fn native_dependencies_follow_final_budget_fitting_and_failed_receipts_record_nothing(
-	#[case] fail: bool,
-) {
-	let mut native = NativeFixture::new();
-	if fail {
-		native.context.banks[0].recall = aidash_domain::memory::Recall::NoSpace;
-	}
-	let mut reference = cached_receipt("candidate");
-	reference.binding = native.binding.clone();
-	reference.memory = Some(native.context.clone());
-	reference.result.matches = vec![native.ordinary.clone()];
-	reference.fit_budget(100_000).unwrap();
-	let mut op = operation();
-	op.max_tokens = reference.estimated_tokens - 1;
-	let mut repo = Repository::new();
-	repo.native = Some(native.clone());
-	repo.journal.native = Some(native.clone());
-	{
-		let mut record = repo.journal.record.lock().unwrap();
-		record.digest = op.digest().unwrap();
-		record.binding = json!({"operation":op,"semantic":native.binding});
-	}
-	let result = run_search(&repo, "aidash://receiver", op).await;
-	let recorded = native.recorded.lock().unwrap();
-	if fail {
-		assert!(matches!(
-			result,
-			Err(Error::RemoteSemantic(Failure::ContextBudget))
-		));
-		assert!(
-			recorded.is_empty(),
-			"failed receipts create no native dependencies"
-		);
-	} else {
-		let receipt = result.unwrap();
-		let context = receipt.memory.unwrap();
-		let aidash_domain::memory::Recall::Ready { units } = &context.banks[0].recall else {
-			panic!("one native unit fits")
-		};
-		assert_eq!(units.len(), 1);
-		assert_eq!(receipt.result.matches.len(), 1);
-		assert_eq!(
-			*recorded,
-			vec![context],
-			"journal records only the exact delivered native context"
-		);
-	}
-}
-#[rstest]
-#[case("attempt")]
-#[case("commit")]
-#[tokio::test]
-async fn native_finalization_failures_rollback_dependencies_and_receipt(
+async fn finalization_failures_roll_back_the_receipt(
 	#[case] fault: &'static str,
+	#[case] expected: fn(&Error) -> bool,
 ) {
 	let mut native = NativeFixture::new();
 	native.fault = fault;
@@ -997,87 +888,10 @@ async fn native_finalization_failures_rollback_dependencies_and_receipt(
 		record.binding = json!({"operation":op,"semantic":native.binding});
 	}
 	let result = run_search(&repo, "aidash://receiver", op).await;
-	assert!(
-		matches!(result, Err(Error::RemoteSemantic(Failure::Unavailable))),
-		"{result:?}"
-	);
-	assert!(
-		native.recorded.lock().unwrap().is_empty(),
-		"abandoned native dependencies must roll back"
-	);
+	assert!(result.as_ref().is_err_and(expected), "{result:?}");
 	let record = repo.journal.record.lock().unwrap();
 	assert!(record.receipt.is_none());
 	assert_eq!(record.state, "WAITING");
-}
-
-/// A native memory model attempt still inside its call deadline leaves the
-/// operation waiting as `Pending`. It neither pauses the operation nor spends
-/// one of its outage retries, however long the call deadline is (#233). Each
-/// fresh claim repeats the charged thread embedding, so a repeated wait
-/// backs off to `PENDING_REPLAY_SECONDS`.
-/// A resume keeps the remote operation ID but opens a new journal cycle; the
-/// Home's native memory ledger counts its retries in that cycle (#291).
-#[rstest]
-#[tokio::test]
-async fn native_memory_runs_in_the_claimed_journal_cycle() {
-	// Arrange
-	let mut native = NativeFixture::new();
-	native.fault = "pending";
-	let mut op = operation();
-	op.max_tokens = 16_384;
-	let mut repo = Repository::new();
-	repo.native = Some(native.clone());
-	repo.journal.native = Some(native.clone());
-	{
-		let mut record = repo.journal.record.lock().unwrap();
-		record.digest = op.digest().unwrap();
-		record.binding = json!({"operation":op,"semantic":native.binding});
-		record.cycle = 2;
-	}
-	// Act
-	let _ = run_search(&repo, "aidash://receiver", op).await;
-	// Assert
-	assert_eq!(*native.cycles.lock().unwrap(), vec![2]);
-}
-
-#[rstest]
-#[case(None, 1)]
-#[case(Some("pending"), aidash_domain::semantic::PENDING_REPLAY_SECONDS)]
-#[tokio::test]
-async fn a_live_native_memory_attempt_waits_without_spending_an_outage_retry(
-	#[case] previous: Option<&str>,
-	#[case] seconds: i64,
-) {
-	// Arrange
-	let mut native = NativeFixture::new();
-	native.fault = "pending";
-	let mut op = operation();
-	op.max_tokens = 16_384;
-	let mut repo = Repository::new();
-	repo.native = Some(native.clone());
-	repo.journal.native = Some(native.clone());
-	{
-		let mut record = repo.journal.record.lock().unwrap();
-		record.digest = op.digest().unwrap();
-		record.binding = json!({"operation":op,"semantic":native.binding});
-		record.error = previous.map(str::to_owned);
-	}
-	// Act
-	let result = run_search(&repo, "aidash://receiver", op).await;
-	// Assert
-	assert!(
-		matches!(result, Err(Error::RemoteSemantic(Failure::Pending))),
-		"{result:?}"
-	);
-	let record = repo.journal.record.lock().unwrap();
-	assert_eq!(record.state, "WAITING");
-	assert_eq!(record.failures, 0, "a live attempt spends no outage retry");
-	assert_eq!(record.error.as_deref(), Some("pending"));
-	assert_eq!(
-		record.next_attempt,
-		Some(Utc.timestamp_opt(seconds, 0).unwrap()),
-		"the operation is claimable again after {seconds} s"
-	);
 }
 
 #[rstest]

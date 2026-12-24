@@ -63,7 +63,7 @@ export function HomeNativeMemoryFields({
               entry.id === participant.agent.id &&
               entry.version === participant.agent.version,
           );
-          const provider = nativeMemoryProvider(agent?.config, entries, true);
+          const provider = nativeMemoryProvider(agent?.config, entries);
           return agent &&
             provider &&
             entries.some(

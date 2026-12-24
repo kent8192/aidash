@@ -1445,7 +1445,7 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 	let draft = assert_json(actor.post("/api/workbench/drafts", &json!({
 		"tenant":"beta","owner":"actor","entry":{
 			"id":"","version":"1.0.0","kind":"agent","name":{"en":"Tenant sandbox"},"description":{"en":"Tenant sandbox"},
-			"config":{"model":{"id":"tenant-model","version":"1.0.0"},"instructions":"Test admission","bindings":[],"remove_default":["memory_mutate","memory_recall","memory_reflect"]}
+			"config":{"model":{"id":"tenant-model","version":"1.0.0"},"instructions":"Test admission","bindings":[],"remove_default":["memory_list","memory_grep","memory_read","memory_amend"]}
 		}
 	}), "json").await.unwrap(),200);
 	// Leave enough fixture headroom for the built-in catalog so this request

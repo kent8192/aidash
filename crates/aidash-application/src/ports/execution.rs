@@ -482,15 +482,6 @@ pub trait ExecutionStore: Send + Sync {
 		)
 		.await
 	}
-	/// Journal platform notices and publish the Run event without ending the lease.
-	async fn checkpoint_memory_notices(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		self.save_run(
-			run,
-			token,
-			aidash_domain::run_state::RunEventKind::MemoryNotice,
-		)
-		.await
-	}
 	/// Persist updated `MemoryRecall` hydration digests and authorization
 	/// rewrite counter without ending the lease.
 	async fn checkpoint_memory_recall(&self, run: &mut Run, token: Uuid) -> Result<()> {
@@ -1372,32 +1363,15 @@ pub trait ExecutionEnvironment: Send + Sync {
 	async fn external_services(&self, _run: &Run) -> Result<Vec<ExternalServiceLine>> {
 		Ok(Vec::new())
 	}
-	/// Recheck and hydrate only the exact Units recalled at Run start.
-	async fn hydrate_start_memory(
-		&self,
-		_run: &Run,
-		_sources: &[aidash_domain::memory::Evidence],
-	) -> Result<Value> {
-		Err(crate::Error::Internal(
-			"this host does not implement the operation".into(),
-		))
-	}
 	/// Recheck and hydrate only the exact L0 index entries delivered at Run
 	/// start, returning disabled status immediately if Memory Lookup was turned
-	/// off before the next inference (ADR 0217/0218).
+	/// off before the next inference (ADR 0241/0242).
 	async fn hydrate_start_l0(
 		&self,
 		_run: &Run,
 		_documents: &[aidash_domain::memory::l0::DeliveredDocument],
 	) -> Result<Value> {
 		Ok(serde_json::json!({"status": "empty"}))
-	}
-	/// Pending deletion notices under the Run's current Home authority.
-	async fn memory_deletion_notices(
-		&self,
-		_run: &Run,
-	) -> Result<Vec<aidash_domain::memory::DeletionNotice>> {
-		Ok(Vec::new())
 	}
 	/// The process's Tool Parallelism ceiling. `None` keeps every call sequential.
 	fn tool_slots(&self) -> Option<&ToolSlots> {

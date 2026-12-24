@@ -120,16 +120,6 @@ impl ExposurePolicy {
 			DEFAULT_TOOLS.to_vec()
 		}
 	}
-	/// A saved legacy Agent continues to call its original read/write operations.
-	/// Translate those operations to their new switches without ever admitting
-	/// a Preinstalled descriptor under legacy@1.
-	pub fn memory_group(&self, operation: &str) -> Option<crate::tool::preinstalled::MemoryGroup> {
-		use crate::tool::preinstalled::MemoryGroup;
-		if !self.is_deferred() && MemoryGroup::operation(operation).is_some() {
-			return None;
-		}
-		MemoryGroup::for_tool(operation)
-	}
 
 	/// Defaults that bound Skills require and that receive origin `SkillSupport`.
 	pub fn skill_support_tools(&self) -> &'static [&'static str] {

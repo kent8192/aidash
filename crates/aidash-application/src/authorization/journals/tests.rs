@@ -65,12 +65,6 @@ fn event(kind: &str, data: Value) -> Event {
 		created_at: Utc::now(),
 	}
 }
-fn entry(id: &str, version: &str) -> Entry {
-	serde_json::from_value(
-		json!({"id":id,"version":version,"kind":"agent","name":{},"description":{}}),
-	)
-	.unwrap()
-}
 type LegacyLookup = (Option<Uuid>, Option<String>, Option<String>);
 type RecordedSources = (ReadMembership, Uuid, Vec<(String, Uuid)>);
 struct Scope {
@@ -82,7 +76,6 @@ struct Scope {
 	thread_runs: Vec<Uuid>,
 	lookups: Vec<LegacyLookup>,
 	records: Vec<RecordedSources>,
-	registry: Vec<(Uuid, Vec<String>, Vec<String>)>,
 	fail: Option<&'static str>,
 	semantic_failure: Option<Failure>,
 	semantic_denied: bool,
@@ -107,7 +100,6 @@ fn scope() -> Scope {
 		thread_runs: vec![],
 		lookups: vec![],
 		records: vec![],
-		registry: vec![],
 		fail: None,
 		semantic_failure: None,
 		semantic_denied: false,
@@ -180,16 +172,6 @@ impl ReadJournalScope for Scope {
 	) -> Result<()> {
 		self.touch("sources_commit")?;
 		self.records.push((membership, thread, sources.to_vec()));
-		Ok(())
-	}
-	async fn record_registry(
-		&mut self,
-		run: Uuid,
-		ids: Vec<String>,
-		versions: Vec<String>,
-	) -> Result<()> {
-		self.touch("registry_commit")?;
-		self.registry.push((run, ids, versions));
 		Ok(())
 	}
 }
@@ -568,55 +550,6 @@ async fn membership_errors_cannot_return_a_completed_disclosure(
 	assert!(error.is::<std::io::Error>());
 	assert!(scope.records.is_empty());
 	assert_eq!(scope.calls.last(), Some(&fail));
-}
-#[rstest]
-#[tokio::test]
-async fn registry_membership_keeps_id_version_pairs_and_duplicate_input_order(mut scope: Scope) {
-	let entries = vec![
-		entry("z", "2.0.0"),
-		entry("a", "1.0.0"),
-		entry("z", "2.0.0"),
-	];
-	track_registry(&mut scope, &entries).await.unwrap();
-	assert_eq!(
-		scope.registry,
-		vec![(
-			Uuid::from_u128(42),
-			vec!["z".into(), "a".into(), "z".into()],
-			vec!["2.0.0".into(), "1.0.0".into(), "2.0.0".into()]
-		)]
-	);
-}
-#[rstest]
-#[case::deployment_administrator(None, None, false)]
-#[case::grant(None, Some(Uuid::from_u128(8)), false)]
-#[case::run(Some(Uuid::from_u128(42)), None, true)]
-#[case::both(Some(Uuid::from_u128(42)), Some(Uuid::from_u128(8)), true)]
-#[tokio::test]
-async fn registry_tracking_preserves_its_local_run_only_contract(
-	mut scope: Scope,
-	#[case] run: Option<Uuid>,
-	#[case] grant: Option<Uuid>,
-	#[case] committed: bool,
-) {
-	scope.run = run;
-	scope.grant = grant;
-	track_registry(&mut scope, &[]).await.unwrap();
-	assert_eq!(scope.registry.len(), usize::from(committed));
-	assert_eq!(scope.calls.len(), usize::from(committed));
-}
-#[rstest]
-#[tokio::test]
-async fn registry_write_failure_retains_its_error_identity(mut scope: Scope) {
-	scope.fail = Some("registry_commit");
-	let Error::Port(error) = track_registry(&mut scope, &[entry("a", "1.0.0")])
-		.await
-		.unwrap_err()
-	else {
-		panic!("expected opaque error");
-	};
-	assert!(error.is::<std::io::Error>());
-	assert!(scope.registry.is_empty());
 }
 #[rstest]
 #[case::policy(true, None)]

@@ -156,8 +156,6 @@ pub async fn complete(
 ) -> Result<()> {
 	with_journal(repository, outside, |scope, _within| {
 		Box::pin(async move {
-			scope.record_native(receipt).await?;
-
 			let record = match scope.current(attempt).await {
 				Err(Error::RemoteSemantic(Failure::Pending)) => {
 					// A save whose commit reply was lost finds its own attempt stored.

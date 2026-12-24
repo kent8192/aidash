@@ -110,7 +110,7 @@ async fn setup(db: DatabaseFixture, multi_party_thread: bool) -> Fixture {
 		DEPLOYMENT.into(),
 	)
 	.unwrap();
-	external.initialize(&[]).await.unwrap();
+	external.initialize().await.unwrap();
 	let store = Store::from_pool(
 		db.connection.clone().into_postgres().unwrap(),
 		aidash_domain::nodes::DeploymentId::parse(DEPLOYMENT).unwrap(),

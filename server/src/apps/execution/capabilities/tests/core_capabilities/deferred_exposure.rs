@@ -17,9 +17,8 @@ use std::sync::{
 const DEFERRED: &str = "2.0.0";
 const LEGACY: &str = "2.0.1";
 const METADATA_BYTES: usize = 16384;
-// Large enough for eager tools and for the largest single bound Tool (Built-in
-// Memory's memory_mutate 1.3.0 is 7758 bytes, #1205), but small enough that the
-// discoverable tool schemas together exceed the exposure budget.
+// Large enough for eager tools and for the largest single bound Tool (#1205),
+// but small enough that the discoverable tool schemas together exceed the exposure budget.
 const SCHEMA_BYTES: usize = 8192;
 const SKILL_BYTES: usize = 2048;
 const MANDATORY: [&str; 8] = [
@@ -578,11 +577,8 @@ async fn an_agent_without_a_memory_binding_gets_built_in_memory(
 	completed(&d.drive(legacy.id).await);
 	let requests = d.requests();
 	let legacy = tool_names(&requests[0]);
-	for tool in aidash_domain::registry::bindings::MEMORY_TOOLS {
-		assert!(
-			legacy.contains(*tool),
-			"{tool} missing from Built-in Memory"
-		);
+	for tool in ["memory_list", "memory_grep", "memory_read", "memory_amend"] {
+		assert!(legacy.contains(tool), "{tool} missing from Built-in Memory");
 	}
 	d.close().await;
 }

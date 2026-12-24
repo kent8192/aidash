@@ -312,7 +312,6 @@ impl Environment<'_> {
 						frame.inputs,
 						frame.budget,
 						frame.entry,
-						frame.key,
 						frame.degrade_on_outage,
 					)
 					.await;

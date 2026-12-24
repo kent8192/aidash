@@ -89,8 +89,6 @@ pub enum KnowledgeRefusal {
 	JournalSessionReset,
 
 	MemoryUnavailable,
-	MemoryVerificationNotAttestable,
-	MemoryReplGrammar,
 	MemoryRevisionConflict {
 		current_revision: i64,
 	},
@@ -364,18 +362,6 @@ impl Explain for KnowledgeRefusal {
 				agent_code!("memory_unavailable"),
 				statement!("The memory operation failed."),
 				Unknown,
-			),
-			Self::MemoryVerificationNotAttestable => new(
-				agent_code!("memory_verification_not_attestable"),
-				statement!("A model tool cannot attest memory verification."),
-				FailsAgain,
-			),
-			Self::MemoryReplGrammar => new(
-				agent_code!("memory_repl_grammar"),
-				statement!(
-					"memory_repl accepts list(), keyword(\"text\") and inspect(\"unit UUID\")."
-				),
-				FailsAgain,
 			),
 			Self::MemoryRevisionConflict { current_revision } => new(
 				agent_code!("revision_conflict"),
@@ -668,7 +654,7 @@ mod tests {
 	}
 
 	#[rstest]
-	#[case("memory_recall", true)]
+	#[case("memory_read", true)]
 	#[case("journal_query", true)]
 	#[case("playbook_draft", true)]
 	#[case("skill_asset_read", true)]

@@ -128,6 +128,9 @@ pub(super) async fn decide(
 	if tx.pool().memory_recovery().is_none() {
 		return Err(Error::SemanticUnavailable);
 	}
+	// A document without cited sources reads no withdrawal, so the restore gate
+	// is checked here for every document.
+	tx.pool().require_memory_serving()?;
 	if refs.is_empty() {
 		return Ok(Admission::Granted);
 	}
@@ -258,6 +261,7 @@ pub(crate) async fn delivered(
 
 /// Resolve an admitted document ID and exact revision. A partial index read
 /// returns only the requested entry and its flattened tuples.
+#[cfg(test)]
 pub(crate) async fn read_revision(
 	tx: &mut Tx,
 	tenant: &str,
@@ -656,6 +660,14 @@ pub(crate) async fn delete_inputs(
 				.add(Expr::col("source_kind").eq("memory_edit"))
 				.add(Expr::cust_with_values(read, [Expr::value(json!([id]))])),
 		)
+	});
+	// Nobody can open a deleted Thread, so a source that needs it would stay
+	// hidden. Withdrawing it rebuilds the documents from what is left.
+	let affected = ids.iter().filter(|_| !drive).fold(affected, |any, id| {
+		any.add(Expr::cust_with_values(
+			"metadata->'restricted_threads' @> ?",
+			[Expr::value(json!([id]))],
+		))
 	});
 	let mut q = Query::select();
 	q.column("id")

@@ -1,6 +1,6 @@
 //! External input boundaries and canonical intake through an explicitly
 //! selected Tool version and Connection.
-use super::{access::Lease, units::RunVisibility};
+use super::{access::Lease, units::require_run_visible};
 use crate::database::lock_order::{self, GatewayLock};
 use crate::{Error, Result, authorization::access::Access, database::native};
 use aidash_domain::{
@@ -187,7 +187,6 @@ pub(super) async fn source(
 	lease: &mut Lease<'_>,
 	thread: Uuid,
 	key: &str,
-	visibility: RunVisibility,
 ) -> Result<(Evidence, String)> {
 	// Discover the invocation unlocked first so OauthConnections (730) is
 	// locked before Invocations (3250), then lock and re-verify the row.
@@ -240,7 +239,7 @@ pub(super) async fn source(
 			aidash_domain::ForbiddenReason::WrongScope,
 		));
 	}
-	visibility.require(Some(access), run.metadata()).await?;
+	require_run_visible(Some(access), run.metadata()).await?;
 	let (endpoint, scopes) = read_only_mcp(&binding.definition)?;
 	let scope = ExternalScope {
 		tool: EntityRef {

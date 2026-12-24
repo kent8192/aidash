@@ -493,19 +493,6 @@ async fn check_handoff_visibility(
 		}
 		Some(ReadBlock::RemoteRead) => "a federated read dependency".into(),
 		Some(ReadBlock::SemanticRead) => "a semantic read dependency".into(),
-		Some(ReadBlock::Memory { run, cause }) => {
-			let source = memory_source(access, *cause).await?;
-			// The recalled fact is part of the member Run's record, so no later call changes it.
-			return Err(Error::ToolRefused(
-				TeamToolRefusal::RecipientMemoryUnreadable {
-					words: format!(
-						"recipient {}@{}; member Run {run} recalled ({source})",
-						receiver.id, receiver.version
-					),
-				}
-				.refused(),
-			));
-		}
 		None if !sender_thread_visible => "the sender's Thread".into(),
 		None => "a recorded read of the sender's Run".into(),
 	};
@@ -518,33 +505,6 @@ async fn check_handoff_visibility(
 		}
 		.refused(),
 	))
-}
-
-/// Where a refused Built-in Memory fact came from, as far as the Conductor may see (ADR 0189):
-/// a Thread it cannot read is only "another Thread".
-async fn memory_source(
-	access: &mut Access,
-	cause: aidash_application::ports::authorization::visibility::provenance::MemoryCause,
-) -> Result<String> {
-	use aidash_application::ports::authorization::visibility::provenance::MemoryCause;
-	Ok(match cause {
-		MemoryCause::Thread(thread) => {
-			let visible = match access.thread(thread).await {
-				Ok(resource) => access.decide(&resource, "thread.read").await?,
-				Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => false,
-				Err(error) => return Err(error),
-			};
-			if visible {
-				format!("its source: Thread `{thread}`")
-			} else {
-				"its source: another Thread".into()
-			}
-		}
-		MemoryCause::File => "its source: a Drive file".into(),
-		MemoryCause::Bound => "its sources could not all be checked".into(),
-		MemoryCause::Unsourced => "memory without a source".into(),
-		MemoryCause::Unavailable => "its source is unavailable".into(),
-	})
 }
 
 pub(crate) const SUPPORTED: topology::Support<'static> = topology::ALL_PARTICIPANTS;

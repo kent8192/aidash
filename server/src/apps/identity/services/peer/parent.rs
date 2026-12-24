@@ -5,7 +5,7 @@ use crate::{
 	Error, Result,
 	apps::{
 		execution::models::RunInput, identity::repositories::peer_admission,
-		knowledge::repositories::receiver_caches, workspaces::repositories::conducted,
+		workspaces::repositories::conducted,
 	},
 	authorization::{
 		Authorization,
@@ -62,9 +62,7 @@ pub(crate) async fn prepare(f: &Federation, run: &Run) -> Result<Option<Box<Prep
 			else {
 				return Ok(None);
 			};
-			if conducted::receiving_thread(&mut **tx, id).await? != Some(card)
-				|| !receiver_caches::readable(tx, id).await?
-			{
+			if conducted::receiving_thread(&mut **tx, id).await? != Some(card) {
 				return Ok(None);
 			}
 			let parent = RunInput::read_run(&mut **tx, id).await?;
@@ -171,11 +169,6 @@ async fn worker_lease_in(
 	prepared: Option<Box<Prepared>>,
 	retire: &mut Option<Uuid>,
 ) -> Result<()> {
-	if !receiver_caches::readable(&mut owner.tx, run.id).await? {
-		return Err(Error::RemoteSemantic(
-			aidash_domain::semantic::Failure::Invalidated,
-		));
-	}
 	let stored = peer_admission::record_in(&mut **owner.tx, run.id)
 		.await?
 		.ok_or_else(|| {
@@ -250,10 +243,9 @@ async fn worker_lease_in(
 }
 
 /// Keep cleanup outside the borrowed future. Even a rejected resume must
-/// release the worker locks before erasing quotations or retiring an Identity.
+/// release the worker locks before retiring an Identity.
 pub(crate) struct RecheckFailure {
 	pub(crate) error: Error,
-	pub(crate) erase_run: Option<crate::domain::RunMetadata>,
 	pub(crate) retire_binding: Option<Uuid>,
 }
 
@@ -268,7 +260,6 @@ pub(crate) async fn check_in(
 		.await
 		.map_err(|error| RecheckFailure {
 			error,
-			erase_run: None,
 			retire_binding: None,
 		})?;
 	let run = parent.metadata();
@@ -283,21 +274,10 @@ pub(crate) async fn check_in(
 	.await;
 	match result {
 		Ok(()) => Ok(()),
-		Err(error) => {
-			let erase = matches!(
-				error,
-				Error::RemoteSemantic(
-					aidash_domain::semantic::Failure::Invalidated
-						| aidash_domain::semantic::Failure::Authority
-						| aidash_domain::semantic::Failure::Configuration
-				)
-			);
-			Err(RecheckFailure {
-				error,
-				erase_run: erase.then_some(run),
-				retire_binding: retire,
-			})
-		}
+		Err(error) => Err(RecheckFailure {
+			error,
+			retire_binding: retire,
+		}),
 	}
 }
 
@@ -329,22 +309,7 @@ pub(crate) async fn require(
 	let Err(error) = result else {
 		return Ok(owner);
 	};
-	let erase = matches!(
-		error,
-		Error::RemoteSemantic(
-			aidash_domain::semantic::Failure::Invalidated
-				| aidash_domain::semantic::Failure::Authority
-				| aidash_domain::semantic::Failure::Configuration
-		)
-	);
 	let rejected = owner.reject_worker(error).await;
-	if erase
-		&& let Err(error) =
-			crate::apps::knowledge::repositories::remote_memory_reads::erase_receiver(&f.store, run)
-				.await
-	{
-		tracing::warn!(run=%run.id, %error, "invalidated receiver quotation cleanup remains pending or failed");
-	}
 	if let Some(id) = retire {
 		SubjectIdentity::retire_binding(&f.store.pool, id).await?;
 	}

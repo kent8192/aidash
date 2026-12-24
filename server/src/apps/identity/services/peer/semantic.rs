@@ -99,7 +99,6 @@ pub(crate) async fn context(
 	.map_err(|error| {
 		Error::RemoteSemantic(crate::authorization::remote::semantic::failure(&error))
 	})?;
-	receipt.validate_native()?;
 	if receipt.operation_id != operation.id
 		|| receipt.operation_digest != operation.digest()?
 		|| receipt.home_node != run.home_node
@@ -232,7 +231,6 @@ pub(crate) async fn persist_reply_in(
 		_ => return Err(Error::RemoteSemantic(Failure::Pending)),
 	}
 
-	crate::apps::knowledge::repositories::receiver_caches::record(tx, run, receipt).await?;
 	native::query(
 		&Query::insert()
 			.into_table(Alias::new("semantic_remote_receipts"))

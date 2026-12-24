@@ -2570,10 +2570,7 @@ async fn a_posted_image_is_found_by_its_description_and_queried_only_after_selec
 			&f.store,
 			&actor,
 			thread.parse().unwrap(),
-			serde_json::from_value(
-				json!({"expected_revision":0,"acknowledge_memory_embeddings":false,"spec":spec}),
-			)
-			.unwrap(),
+			serde_json::from_value(json!({"expected_revision":0,"spec":spec})).unwrap(),
 		)
 		.await
 	}))

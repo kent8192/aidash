@@ -417,17 +417,6 @@ impl ExecutionStore for RunStore {
 		.await?;
 		Ok(())
 	}
-	async fn checkpoint_memory_notices(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		*run = Store::save_run(
-			&self.store,
-			&self.scope,
-			run,
-			token,
-			aidash_domain::run_state::RunEventKind::MemoryNotice,
-		)
-		.await?;
-		Ok(())
-	}
 	async fn checkpoint_memory_recall(&self, run: &mut Run, token: Uuid) -> Result<()> {
 		*run = Store::save_run(
 			&self.store,
@@ -1854,7 +1843,7 @@ impl ExecutionEnvironment for Environment<'_> {
 		let share_intended =
 			run.context.share_intended || task_requests_share_intended(&task.requirements);
 		// Remote Grant Runs fetch L0 only from their Home's authorized
-		// partitions (ADR 0126, 0217, 0218); never read the receiver's Personal.
+		// partitions (ADR 0126, 0241, 0242); never read the receiver's Personal.
 		if !run.is_local(self.federation.store.deployment.as_str()) {
 			let value: Value = self
 				.native_home()
@@ -1928,125 +1917,6 @@ impl ExecutionEnvironment for Environment<'_> {
 		result.map_err(Into::into)
 	}
 
-	async fn hydrate_start_memory(
-		&self,
-		run: &Run,
-		sources: &[aidash_domain::memory::Evidence],
-	) -> Result<Value> {
-		let result = if let Some(authority) = self
-			.authority
-			.as_ref()
-			.and_then(|authority| authority.guard.local_authority())
-		{
-			authority
-				.memory_hydrate(&self.federation.store, run, sources)
-				.await
-		} else {
-			let store = self.federation.store.clone();
-			let scope = self.run_store.scope.clone();
-			let run = run.clone();
-			let sources = sources.to_vec();
-			let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
-				Box::pin(async move {
-					crate::semantic::service::Lease::scoped_within(
-						outside,
-						&store,
-						&scope,
-						async |lease| {
-							if let Some(access) = lease.access()
-								&& crate::apps::knowledge::services::memory_lookup::lookup_disabled(
-									&mut **access.tx,
-									&access.identity.tenant,
-									run.context.binding_snapshot.as_deref(),
-								)
-								.await?
-							{
-								return Ok(serde_json::json!({"status": "disabled"}));
-							}
-							crate::semantic::native_memory::run_hydrate(
-								&store, lease, &run, &sources,
-							)
-							.await
-						},
-					)
-					.await
-				})
-			})
-			.await
-			.map_err(|error| crate::Error::Conflict(error.to_string()))?;
-			output.apply_refusal_note();
-			output.value
-		};
-		result.map_err(Into::into)
-	}
-	async fn memory_deletion_notices(
-		&self,
-		run: &Run,
-	) -> Result<Vec<aidash_domain::memory::DeletionNotice>> {
-		if let Some(authority) = self
-			.authority
-			.as_ref()
-			.and_then(|authority| authority.guard.local_authority())
-		{
-			return authority
-				.memory_deletion_notices(&self.federation.store, run)
-				.await
-				.map_err(Into::into);
-		}
-		if !run.is_local(self.federation.store.deployment.as_str()) {
-			let notices = self
-				.native_home()
-				.command(
-					"memory_deletion_notices",
-					serde_json::json!({"run_id": run.id}),
-				)
-				.await?;
-			let store = self.federation.store.clone();
-			let scope = self.run_store.scope.clone();
-			let run_id = run.id;
-			let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
-				Box::pin(async move {
-					crate::semantic::service::Lease::scoped_within(
-						outside,
-						&store,
-						&scope,
-						async |lease| {
-							crate::apps::knowledge::repositories::deletion_marks::undelivered(
-								lease, run_id, notices,
-							)
-							.await
-						},
-					)
-					.await
-				})
-			})
-			.await
-			.map_err(|error| aidash_application::Error::Conflict(error.to_string()))?;
-			output.apply_refusal_note();
-			return output.value.map_err(Into::into);
-		}
-		let store = self.federation.store.clone();
-		let scope = self.run_store.scope.clone();
-		let run_id = run.id;
-		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
-			Box::pin(async move {
-				crate::semantic::service::Lease::scoped_within(
-					outside,
-					&store,
-					&scope,
-					async |lease| {
-						crate::apps::knowledge::repositories::deletion_marks::notices(lease, run_id)
-							.await
-					},
-				)
-				.await
-			})
-		})
-		.await
-		.map_err(|error| aidash_application::Error::Conflict(error.to_string()))?;
-		output.apply_refusal_note();
-		output.value.map_err(Into::into)
-	}
 	fn context_source_plan(&self, run: &Run) -> Result<Vec<PlannedContextSource>> {
 		self.native_context_source_plan(run)
 	}
@@ -2608,7 +2478,6 @@ impl ExecutionEnvironment for Environment<'_> {
 		} else if let Some(semantic) = content.get("semantic_memory").filter(|v| !v.is_null()) {
 			let store = self.federation.store.clone();
 			let scope = self.run_store.scope.clone();
-			let run = run.clone();
 			let semantic = semantic.clone();
 			let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
 				Box::pin(async move {
@@ -2618,7 +2487,7 @@ impl ExecutionEnvironment for Environment<'_> {
 						&scope,
 						async |lease| {
 							crate::semantic::services::memory_context::recheck(
-								&store, lease, &run, &semantic,
+								&store, lease, &semantic,
 							)
 							.await
 						},
@@ -3159,7 +3028,6 @@ impl Environment<'_> {
 		inputs: &[(InputRead, String)],
 		budget: usize,
 		entry: &Entry,
-		key: Option<&aidash_domain::context::sources::RetrievalKey>,
 		degrade_on_outage: bool,
 	) -> SemanticContextRead {
 		let mut thread_retrieved = false;
@@ -3180,7 +3048,6 @@ impl Environment<'_> {
 						task,
 						inputs,
 						budget,
-						key,
 						degrade_on_outage,
 					)
 					.await;
@@ -3240,33 +3107,7 @@ impl Environment<'_> {
 			thread_retrieved = semantic
 				.as_ref()
 				.is_some_and(|value| aidash_domain::semantic::degraded::degraded(value).is_none());
-			let reserved =
-				serde_json::to_vec(&serde_json::json!({"thread":semantic,"memory":null}))?.len();
-			let memory = crate::semantic::services::memory_context::retrieve(
-				&self.federation.store,
-				outside,
-				&saved,
-				run,
-				task,
-				inputs,
-				budget.saturating_sub(reserved),
-				&agent,
-				key,
-			)
-			.await?;
-			saved
-				.scoped(
-					outside,
-					&self.federation.store,
-					run.thread_id,
-					async |lease| {
-						crate::semantic::services::memory_context::complete(
-							lease, run, semantic, memory, budget,
-						)
-						.await
-					},
-				)
-				.await
+			crate::semantic::services::memory_context::envelope(semantic, budget)
 				.map_err(Into::into)
 		}
 		.await;

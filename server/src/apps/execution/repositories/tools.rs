@@ -711,57 +711,6 @@ impl ToolOperations for Operations {
 			.await
 			.map_err(operation_error)
 	}
-	async fn memory_mutate(
-		&self,
-		key: &str,
-		changes: &[aidash_domain::memory::Change],
-	) -> Result<Vec<aidash_domain::memory::Unit>> {
-		let ctx = &self.0;
-		if !ctx.run.is_local(ctx.store.deployment.as_str()) {
-			// The Home writes only this Agent's participant bank.
-			return ctx
-				.home
-				.forward_memory_mutate(key, changes)
-				.await
-				.map_err(Into::into);
-		}
-		if let Some(authority) = &ctx.home.authority {
-			authority
-				.memory_mutate(&ctx.store, &ctx.run, key, changes)
-				.await
-				.map_err(Into::into)
-		} else if ctx.home.local() {
-			let store = ctx.store.clone();
-			let scope = ctx.scope.clone();
-			let run = ctx.run.clone();
-			let key = key.to_owned();
-			let changes = changes.to_vec();
-			let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
-				Box::pin(async move {
-					crate::semantic::service::Lease::scoped_within(
-						outside,
-						&store,
-						&scope,
-						async |lease| {
-							crate::semantic::native_memory::run_mutate(
-								&store, lease, &run, &key, &changes,
-							)
-							.await
-						},
-					)
-					.await
-				})
-			})
-			.await
-			.map_err(|error| aidash_application::Error::Conflict(error.to_string()))?;
-			output.apply_refusal_note();
-			output.value.map_err(Into::into)
-		} else {
-			Err(aidash_application::Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::LocalRunOnly,
-			))
-		}
-	}
 	async fn memory_lookup(
 		&self,
 		request: aidash_domain::memory::lookup::Lookup,
@@ -784,49 +733,6 @@ impl ToolOperations for Operations {
 		crate::apps::knowledge::services::memory_lookup::local(&ctx.store, &ctx.run, request, ere)
 			.await
 			.map_err(Into::into)
-	}
-	async fn memory_recall(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		key: &str,
-		query: &aidash_domain::memory::RecallQuery,
-		reflect: bool,
-	) -> Result<Value> {
-		let ctx = &self.0;
-		if !ctx.run.is_local(ctx.store.deployment.as_str()) {
-			// The Home's published bank and this Agent's participant bank.
-			return ctx
-				.home
-				.forward_memory_recall(key, query, reflect)
-				.await
-				.map_err(Into::into);
-		}
-		if let Some(authority) = &ctx.home.authority {
-			let (outcome, left_out) = authority
-				.memory_recall(outside, &ctx.store, &ctx.run, key, query.clone(), reflect)
-				.await?;
-			let mut result = json!(outcome);
-			aidash_domain::unconfirmed::attach(&mut result, left_out);
-			return Ok(result);
-		}
-		let saved = crate::semantic::service::Lease::scoped_within(
-			outside,
-			&ctx.store,
-			&ctx.scope,
-			async |lease| crate::semantic::native_memory::SavedLease::from_scoped(lease),
-		)
-		.await?;
-		let outcome = crate::semantic::native_memory::run_recall(
-			&ctx.store,
-			outside,
-			&saved,
-			&ctx.run,
-			key,
-			query.clone(),
-			reflect,
-		)
-		.await?;
-		Ok(json!(outcome))
 	}
 	async fn ask_participant(
 		&self,
@@ -862,27 +768,6 @@ impl ToolOperations for Operations {
 			.ask_lost_call(&home.federation, &self.0.run, call, prompt, key)
 			.await
 			.map_err(operation_error)
-	}
-	async fn memory_query(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		key: &str,
-		query: &aidash_domain::memory::SourceQuery,
-		mode: aidash_application::memory::SourceQueryMode,
-	) -> Result<Value> {
-		let ctx = &self.0;
-		let authority =
-			ctx.home
-				.authority
-				.as_ref()
-				.ok_or(aidash_application::Error::ForbiddenBecause(
-					aidash_domain::ForbiddenReason::LocalRunOnly,
-				))?;
-		let (mut result, left_out) = authority
-			.memory_query(outside, &ctx.store, &ctx.run, key, query.clone(), mode)
-			.await?;
-		aidash_domain::unconfirmed::attach(&mut result, left_out);
-		Ok(result)
 	}
 	async fn human_request(&self, kind: &str, prompt: &str, key: &str) -> Result<HumanRequest> {
 		// A connection request of a Run executing for another Home asks the Home's person

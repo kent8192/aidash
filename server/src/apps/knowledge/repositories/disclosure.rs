@@ -12,11 +12,9 @@ pub(crate) struct Disclosure<'a, 'scope> {
 }
 #[async_trait]
 impl SemanticDisclosureScope for Disclosure<'_, '_> {
-	async fn unit(&mut self, id: Uuid, thread: Uuid) -> Result<Option<String>> {
-		match super::units::text(self.lease, id, thread).await {
-			Err(Error::ForbiddenBecause(_) | Error::Conflict(_)) => Ok(None),
-			result => result.map_err(Into::into),
-		}
+	async fn unit(&mut self, _id: Uuid, _thread: Uuid) -> Result<Option<String>> {
+		// Legacy Hindsight `memory_units` were retired in ADR 0241/0242 Stage 4.
+		Ok(None)
 	}
 	fn scoped(&self) -> bool {
 		!matches!(

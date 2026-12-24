@@ -485,9 +485,6 @@ pub(crate) struct Access {
 	/// a Node alone for a while after it did not answer (#770). A single read, a
 	/// Read Recheck and an inference stream always ask.
 	pub(crate) lists: bool,
-	/// Items a native read loop left out because a Node did not answer, until its
-	/// caller takes them (#770). Loops in the application crate count their own.
-	pub(crate) unconfirmed: aidash_domain::unconfirmed::Tally,
 	/// Whether a `require` of this authority has denied. Such a denial is a
 	/// real refusal, so it is never reported as a Node that could not answer.
 	pub(super) denied: bool,
@@ -503,12 +500,6 @@ pub(crate) struct Access {
 	/// The first read that stopped a walk in this authority boundary.
 	pub(crate) read_block:
 		Option<aidash_application::authorization::visibility::provenance::ReadBlock>,
-	/// Why the Built-in Memory check that just refused did. The walk takes it right after
-	/// that check and turns it into a `ReadBlock::Memory` naming the Run (#1449).
-	pub(crate) memory_cause:
-		Option<aidash_application::ports::authorization::visibility::provenance::MemoryCause>,
-	/// Remaining visits while checking recalled sources, including nested Run walks.
-	pub(crate) memory_source_budget: Option<usize>,
 	/// Live Deployment gate for the ADR 0240 Conductor Request contract, shared
 	/// with `Store` so `conductor_ask` exposure matches intake admission.
 	pub(crate) conductor_requests: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -625,9 +616,6 @@ pub(crate) struct PublicationContext {
 	checking_reads: aidash_application::authorization::visits::ReadVisits,
 	read_verdicts: aidash_application::authorization::visits::ReadVerdicts,
 	read_block: Option<aidash_application::authorization::visibility::provenance::ReadBlock>,
-	memory_cause:
-		Option<aidash_application::ports::authorization::visibility::provenance::MemoryCause>,
-	memory_source_budget: Option<usize>,
 	dependency_frontier: Option<Vec<super::peer::dependencies::Reference>>,
 	recheck_owner: Option<DecisionOwner>,
 	walk_root: Option<DecisionOwner>,
@@ -1564,7 +1552,6 @@ impl Access {
 			unavailable_peers: Default::default(),
 			row_silence: None,
 			lists: false,
-			unconfirmed: Default::default(),
 			denied: false,
 			silent_events: 0,
 			silent_last: None,
@@ -1572,8 +1559,6 @@ impl Access {
 			checking_reads: Default::default(),
 			read_verdicts: Default::default(),
 			read_block: None,
-			memory_cause: None,
-			memory_source_budget: None,
 			conductor_requests: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
 			walking_run: None,
 			dependency_frontier: None,
@@ -1762,8 +1747,6 @@ impl Access {
 			checking_reads: std::mem::take(&mut self.checking_reads),
 			read_verdicts: std::mem::take(&mut self.read_verdicts),
 			read_block: self.read_block.take(),
-			memory_cause: self.memory_cause.take(),
-			memory_source_budget: self.memory_source_budget.take(),
 			dependency_frontier: self.dependency_frontier.take(),
 			recheck_owner: self.recheck_owner.take(),
 			walk_root: self.walk_root.take(),
@@ -1805,8 +1788,6 @@ impl Access {
 		self.checking_reads = old.checking_reads;
 		self.read_verdicts = old.read_verdicts;
 		self.read_block = old.read_block;
-		self.memory_cause = old.memory_cause;
-		self.memory_source_budget = old.memory_source_budget;
 		self.dependency_frontier = old.dependency_frontier;
 		self.recheck_owner = old.recheck_owner;
 		self.walk_root = old.walk_root;
@@ -1844,7 +1825,6 @@ impl Access {
 			unavailable_peers: Default::default(),
 			row_silence: None,
 			lists: false,
-			unconfirmed: Default::default(),
 			denied: false,
 			silent_events: 0,
 			silent_last: None,
@@ -1852,8 +1832,6 @@ impl Access {
 			checking_reads: Default::default(),
 			read_verdicts: Default::default(),
 			read_block: None,
-			memory_cause: None,
-			memory_source_budget: None,
 			conductor_requests: lease.conductor_requests.clone(),
 			walking_run: None,
 			dependency_frontier: None,
@@ -2570,37 +2548,6 @@ impl Access {
 		}
 	}
 
-	/// The Nodes this authority found silent, taken so that a publisher view
-	/// can hand them back to the reader it ran for (#751).
-	pub(crate) fn take_peer_marks(&mut self) -> std::collections::BTreeSet<String> {
-		std::mem::take(&mut self.unavailable_peers)
-	}
-
-	/// Preserve discoverable peer marks from the publisher for retries. Only
-	/// its final row outcome may identify an unconfirmed row to the reader.
-	pub(crate) async fn adopt_silent_peers(
-		&mut self,
-		nodes: impl IntoIterator<Item = String>,
-		row_silence: Option<String>,
-	) -> Result<()> {
-		let mut nodes: std::collections::BTreeSet<String> = nodes.into_iter().collect();
-		if let Some(node) = &row_silence {
-			nodes.insert(node.clone());
-		}
-		for node in nodes {
-			let resource = self.resource("node", &node, json!({"remote_node":node}));
-			if self.decide(&resource, "federation.discover").await? {
-				let earlier = self.row_silence.take();
-				self.skip_peer(&node);
-				self.row_silence = earlier;
-				if row_silence.as_deref() == Some(node.as_str()) {
-					self.row_silence.get_or_insert(node);
-				}
-			}
-		}
-		Ok(())
-	}
-
 	/// The error for a Run whose graph a memory step found invalid, for the call
 	/// that began at `mark`. `Authority` and `Invalidated` both come from a read
 	/// that was not confirmed, so when this call's own checks met a Node that did
@@ -3165,19 +3112,6 @@ impl Access {
 			&& self
 				.silence_memory()
 				.is_some_and(|silent| silent.recent(&self.identity.tenant, node))
-	}
-	/// A native read loop leaves one item out because `node` did not answer.
-	pub(crate) fn leave_out(
-		&mut self,
-		node: &str,
-		kind: aidash_domain::unconfirmed::Kind,
-		thread: Uuid,
-	) {
-		self.unconfirmed.record(node, kind, thread);
-	}
-	/// What native read loops have left out since the last call.
-	pub(crate) fn take_unconfirmed(&mut self) -> aidash_domain::unconfirmed::Tally {
-		std::mem::take(&mut self.unconfirmed)
 	}
 	/// A list loop's row begins.
 	pub(crate) async fn classify_row(&mut self, outcome: Result<bool>) -> Result<RowVisibility> {

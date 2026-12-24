@@ -322,7 +322,6 @@ async fn answer<R: SemanticSearchRepository + ?Sized>(
 		.await?
 	};
 	let mut receipt = Receipt {
-		memory: None,
 		operation_id: operation.id,
 		operation_digest: operation.digest()?,
 		home_node: repository.home_address().to_owned(),
@@ -342,30 +341,6 @@ async fn answer<R: SemanticSearchRepository + ?Sized>(
 		result,
 		estimated_tokens: 0,
 	};
-	if receipt.binding.native().is_some() {
-		// Reserve every wrapper, exact binding and ordinary result before
-		// retrieving native units. Native uses conservative UTF-8 byte caps.
-		let overhead = serde_json::to_vec(&receipt)?.len() + 32;
-		if overhead >= reading.max_tokens {
-			return Err(Error::RemoteSemantic(Failure::ContextBudget));
-		}
-		receipt.memory = repository
-			.native_context(
-				outside,
-				node,
-				operation.grant_id,
-				&receipt.binding,
-				operation,
-				attempt.cycle,
-				reading.max_tokens - overhead,
-			)
-			.await?;
-		// Recall can outlast the grant: a revoked one completes no receipt.
-		let (access, _) = repository
-			.description(outside, node, operation.grant_id)
-			.await?;
-		access.finish_phase(Ok(())).await?;
-	}
 	receipt.fit_budget(reading.max_tokens)?;
 	repository
 		.journal()

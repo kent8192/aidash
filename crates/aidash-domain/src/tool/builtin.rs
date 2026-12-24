@@ -66,11 +66,6 @@ builtin_tools! {
 		MemoryGrep = "memory_grep",
 		MemoryRead = "memory_read",
 		MemoryAmend = "memory_amend",
-		MemoryRecall = "memory_recall",
-		MemoryReflect = "memory_reflect",
-		MemoryRepl = "memory_repl",
-		MemorySemanticSearch = "memory_semantic_search",
-		MemoryMutate = "memory_mutate",
 		FileShare = "file_share",
 		AttachmentCopy = "attachment_copy",
 		SkillRead = "skill_read",
@@ -230,10 +225,6 @@ impl BuiltinTool {
 			| Self::MemoryList
 			| Self::MemoryGrep
 			| Self::MemoryRead
-			| Self::MemoryRecall
-			| Self::MemoryReflect
-			| Self::MemoryRepl
-			| Self::MemorySemanticSearch
 			| Self::SkillRead
 			| Self::SkillAssetRead
 			| Self::FileRead
@@ -268,7 +259,6 @@ impl BuiltinTool {
 			| Self::DeliverableNote
 			| Self::ThreadMessage
 			| Self::MemoryAmend
-			| Self::MemoryMutate
 			| Self::FileShare
 			| Self::SubnodeCreate
 			| Self::SubnodeTask

@@ -158,7 +158,8 @@ def register_node(base, tenant, source_address, endpoint, administrator, reachab
 
 
 DEFAULT_FEDERATION_TOOLS = ["task_create", "deliverable_note", "thread_message", "thread_read", "thread_observe",
-                            "memory_recall", "memory_reflect", "memory_mutate", "human_request", "skill_read", "skill_asset_read"]
+                            "memory_list", "memory_grep", "memory_read", "memory_amend", "human_request",
+                            "skill_list", "skill_load", "skill_read", "skill_asset_read"]
 
 
 def list_federation_tools(base, tenant, source_address, administrator, tools, hosts=()):

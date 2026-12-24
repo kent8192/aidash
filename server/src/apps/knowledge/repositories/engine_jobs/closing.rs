@@ -293,26 +293,18 @@ struct Extraction<'a> {
 	open: &'a dyn PhaseLease,
 	models: &'a Models,
 	bank: &'a Bank,
-	duty: &'a DutyPin,
 	run: Uuid,
 	revision: i64,
 }
 
 impl Extraction<'_> {
-	/// Check the Run, its Journal and the hints of the answers of one round, then
-	/// store `mutations` unless a later round can still set the answers aside.
-	/// Returns the mutations that are not stored yet.
-	async fn settle_round(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		mutations: Vec<Mutation>,
-		last: bool,
-	) -> Result<Vec<Mutation>> {
+	/// Check the Run, its Journal and the hints of the answers of one round,
+	/// before the next round pays for more calls.
+	async fn settle_round(&self, outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		let Self {
 			open,
 			models,
 			bank,
-			duty,
 			run,
 			revision,
 		} = *self;
@@ -331,21 +323,7 @@ impl Extraction<'_> {
 					LockMode::Share,
 				)
 				.await?;
-				super::require_hints(lease, models).await?;
-				// An answer that saw topic hints can still be set aside, until the last
-				// round has authorized them all. Units stored before would outlive it,
-				// and the next answer could not use their operation ID again.
-				let revocable = models
-					.hints_seen()
-					.is_some_and(|(_, seen)| !seen.is_empty());
-				if revocable && !last {
-					return Ok(mutations);
-				}
-				for mutation in &mutations {
-					repository::mutate_versioned(lease, mutation, &models.policy.bounds, duty)
-						.await?;
-				}
-				Ok(Vec::new())
+				super::require_hints(lease, models).await
 			})
 		})
 		.await
@@ -359,7 +337,6 @@ pub(super) async fn learn(
 	open: &dyn PhaseLease,
 	models: &Models,
 	bank: &Bank,
-	duty: &DutyPin,
 	run: Uuid,
 	revision: i64,
 	ranges: &[Citation],
@@ -382,18 +359,11 @@ pub(super) async fn learn(
 		open,
 		models,
 		bank,
-		duty,
 		run,
 		revision,
 	};
 	let mut merged = Episode::default();
-	let mut published: BTreeMap<
-		(String, String, Option<String>),
-		(Uuid, i64, aidash_domain::memory::Content),
-	> = BTreeMap::new();
-	let mut mutations = Vec::new();
 	let calls = bounds.max_model_calls.min(Answer::MAX_CALLS);
-	let batches = parts.len().div_ceil(PARALLELISM);
 	for (batch, group) in parts.chunks(PARALLELISM).enumerate() {
 		let count = group.len();
 		let prepared = with_phase(open, outside, false, move |lease, _within| {
@@ -413,13 +383,10 @@ pub(super) async fn learn(
 				changed_during_call(models.operation, error)
 			}
 		})?;
-		let mut pending = Vec::with_capacity(count);
-		for (offset, slice) in prepared.into_iter().enumerate() {
-			pending.push((offset, slice.resolve_origins(outside).await?));
-		}
+		let mut pending: Vec<_> = prepared.into_iter().enumerate().collect();
 		let mut episodes = (0..count).map(|_| Episode::default()).collect::<Vec<_>>();
-		// A continuation is another paid call. Commit this round's facts and
-		// recheck the claim before admitting it, even for a single slice.
+		// A continuation is another paid call. Recheck the claim and the Run
+		// before admitting it, even for a single slice.
 		for call in 0..calls {
 			let work = std::mem::take(&mut pending)
 				.into_iter()
@@ -492,82 +459,6 @@ pub(super) async fn learn(
 				let incomplete = !result.dropped().is_empty();
 				episode.merge(result.facts, incomplete);
 				episode.merge_meta(result.topic_slug, result.title, result.summary);
-				if models.shadow_units() {
-					let index = (batch * PARALLELISM + offset) * Answer::MAX_CALLS + call;
-					let operation = crate::semantic::native_memory::request_id(
-						models.operation,
-						&format!("closing:{index}"),
-					)?;
-					let mut changes = Vec::new();
-					for content in &episode.facts {
-						let key = (
-							content.text.clone(),
-							serde_json::to_string(&content.learning)?,
-							content
-								.occurred
-								.as_ref()
-								.map(serde_json::to_string)
-								.transpose()?,
-						);
-						if let Some((unit_id, revision, prev)) = published.get_mut(&key) {
-							// A repeated fact keeps the evidence of every slice,
-							// up to what one unit may hold.
-							let mut combined = prev.clone();
-							if combined.mental_model.is_none() {
-								combined.mental_model = content.mental_model.clone();
-							}
-							for entity in &content.entities {
-								if combined.entities.len() < bounds.max_entities
-									&& !combined.entities.contains(entity)
-								{
-									combined.entities.push(entity.clone());
-								}
-							}
-							for evidence in &content.evidence {
-								if combined.evidence.len() < bounds.max_evidence
-									&& !combined.evidence.contains(evidence)
-								{
-									combined.evidence.push(evidence.clone());
-								}
-							}
-							for link in &content.links {
-								if combined.links.len() < bounds.max_links
-									&& !combined.links.contains(link)
-								{
-									combined.links.push(link.clone());
-								}
-							}
-							if *prev == combined {
-								continue;
-							}
-							changes.push(Change::Correct {
-								id: *unit_id,
-								expected_revision: *revision,
-								content: combined.clone(),
-							});
-							*revision += 1;
-							*prev = combined;
-						} else {
-							let id = crate::semantic::native_memory::request_id(
-								operation,
-								&format!("fact:{}", changes.len()),
-							)?;
-							changes.push(Change::Add {
-								id,
-								content: content.clone(),
-							});
-							published.insert(key, (id, 1, content.clone()));
-						}
-					}
-					if !changes.is_empty() {
-						mutations.push(Mutation {
-							operation_id: operation,
-							provider: models.provider.clone(),
-							bank: bank.clone(),
-							changes,
-						});
-					}
-				}
 				if result.more {
 					if before == episode.facts.len() || call + 1 == calls {
 						episode.incomplete = true;
@@ -576,8 +467,7 @@ pub(super) async fn learn(
 					}
 				}
 			}
-			let last = batch + 1 == batches && pending.is_empty();
-			mutations = extraction.settle_round(outside, mutations, last).await?;
+			extraction.settle_round(outside).await?;
 			if pending.is_empty() {
 				break;
 			}
@@ -852,7 +742,7 @@ async fn prepare(
 		participant: None,
 		..binding.bank
 	};
-	super::super::bank_settings::ensure(lease, &bank, &binding.provider).await?;
+	repository::bank_id(lease, &bank, true).await?;
 	crate::semantic::native_memory::scope(store, lease, &bank, "memory.write").await?;
 	// The pin was read in an earlier transaction.
 	let access = lease.require_access()?;

@@ -211,17 +211,12 @@ async fn setup_endpoint_policy_with_window(
 	.await
 	.unwrap()
 	.with_cache_salt(cache_salt);
-	let store =
-		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
-			aidash_server::semantic::services::memory_recovery::initialize(
-				outside,
-				&store,
-				database.recovery_directory.path().to_owned(),
-			)
-			.await
-		}))
-		.await
-		.unwrap();
+	let store = aidash_server::semantic::services::memory_recovery::initialize(
+		&store,
+		database.recovery_directory.path().to_owned(),
+	)
+	.await
+	.unwrap();
 	// The model and embedding fixture is a Keyless endpoint on loopback (ADR 0036).
 	store.keyless.permit_origin_of(endpoint).unwrap();
 	// Every row of a Tenant references its root record (ADR 0050).
@@ -312,7 +307,6 @@ async fn setup_endpoint_policy_with_window(
 		thread.id,
 		aidash_server::semantic::ConfigureIndex {
 			expected_revision: 0,
-			acknowledge_memory_embeddings: false,
 			spec: aidash_server::semantic::IndexSpec {
 				embedding: serde_json::from_value(json!({"provider":"openai_compatible","endpoint":endpoint,"model":"fixture","model_version":"1.0.0","dimensions":3})).unwrap(),
 				vector: aidash_domain::semantic::VectorConfig { provider: "postgres".into(), endpoint: "local".into(), credential_env: None },

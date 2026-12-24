@@ -1,18 +1,15 @@
 //! Home-issued native memory mappings retain current participant, role and disclosure authority.
-use super::{memory_models::Models, native_memory as memory};
+use super::native_memory as memory;
 use crate::apps::knowledge::repositories::{access::Lease, native_memory as repository};
 use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
-use crate::{Error, Result, database::native, federation::Federation, store::Store};
+use crate::{Error, Result, database::native, store::Store};
 use aidash_domain::{
 	memory::*,
 	registry::{EntityRef, Entry},
-	semantic::remote::{
-		NativeBank, NativeBinding, NativeContext, NativeOrigin, NativeRecall, NativeRequest,
-		Operation, Provider,
-	},
+	semantic::remote::{NativeBank, NativeBinding, NativeOrigin, NativeRequest, Provider},
 };
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, ColumnRef, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -31,23 +28,29 @@ pub(crate) fn descriptor(home: &str, entry: &Entry) -> Result<Provider> {
 	})
 }
 
+/// Every declaration for the same exact bank/provider contributes its cap.
+fn declare_bank(
+	declared: &mut Vec<(Bank, EntityRef, usize)>,
+	bank: Bank,
+	provider: EntityRef,
+	tokens: usize,
+) {
+	if let Some((_, _, limit)) = declared
+		.iter_mut()
+		.find(|(other, bound, _)| other == &bank && bound == &provider)
+	{
+		*limit = (*limit).min(tokens);
+	} else {
+		declared.push((bank, provider, tokens));
+	}
+}
+
 pub(crate) async fn bind(
 	deployment: &str,
 	lease: &mut Lease<'_>,
 	thread: Uuid,
 	selection: &NativeRequest,
 	generation: Option<&NativeOrigin>,
-) -> Result<NativeBinding> {
-	bind_mode(deployment, lease, thread, selection, generation, false).await
-}
-
-pub(crate) async fn bind_mode(
-	deployment: &str,
-	lease: &mut Lease<'_>,
-	thread: Uuid,
-	selection: &NativeRequest,
-	generation: Option<&NativeOrigin>,
-	exclusive_thread: bool,
 ) -> Result<NativeBinding> {
 	if selection.participant.is_nil() || selection.expected_revision < 1 {
 		return Err(Error::Invalid(
@@ -56,7 +59,7 @@ pub(crate) async fn bind_mode(
 	}
 	// Both initial binding and cached stamp validation must precede
 	// participant and bank reads with the same Thread fence as upgrades.
-	repository::lock_thread(lease, thread, exclusive_thread).await?;
+	repository::lock_thread(lease, thread, false).await?;
 	let mut auth_query = Query::select();
 	auth_query
 		.column(Alias::new("tenant"))
@@ -90,8 +93,8 @@ pub(crate) async fn bind_mode(
 		participant: Some(selection.participant),
 	};
 	// Discover the participant's Agent and declared banks before locking any
-	// `memory_participants` row (2730), so bank settings (2650) and banks
-	// (2660) always lock in canonical rank order.
+	// `memory_participants` row (2730), so banks (2660) always lock in canonical
+	// rank order.
 	let preview = native::query(
 		&Query::select()
 			.column(ColumnRef::Asterisk)
@@ -141,21 +144,17 @@ pub(crate) async fn bind_mode(
 		None
 	};
 	let mut declared = vec![(bank.clone(), selection.provider.clone(), usize::MAX)];
-	// The built-in published bank has no authored Registry Source. Both
-	// banks go through the same sharing, read and disclosure checks below.
-	if selection.provider.id == aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
-		&& selection.provider.version == aidash_domain::registry::bindings::memory_defaults::VERSION
-	{
-		super::memory_context::declare_bank(
-			&mut declared,
-			Bank {
-				participant: None,
-				..bank.clone()
-			},
-			selection.provider.clone(),
-			usize::MAX,
-		);
-	}
+	// The published bank has no authored Registry Source. Both banks go through
+	// the same sharing, read and disclosure checks below.
+	declare_bank(
+		&mut declared,
+		Bank {
+			participant: None,
+			..bank.clone()
+		},
+		selection.provider.clone(),
+		usize::MAX,
+	);
 	for source in &config.sources {
 		let entry = memory::definition(lease, &bank.tenant, source, "source").await?;
 		let source: SourceConfig = serde_json::from_value(entry.config)?;
@@ -168,19 +167,10 @@ pub(crate) async fn bind_mode(
 		if source.scope == SourceScope::Thread {
 			selected.participant = None;
 		}
-		super::memory_context::declare_bank(
-			&mut declared,
-			selected,
-			source.memory,
-			source.max_tokens,
-		);
+		declare_bank(&mut declared, selected, source.memory, source.max_tokens);
 	}
-	// The sources of every bank's Units rank before the banks.
-	for (declared_bank, _, _) in &declared {
-		repository::prelock_bank_sources(lease, declared_bank, &[], None).await?;
-	}
-	// Pre-lock all existing bank_settings (2650) and memory_banks (2660) in
-	// sorted ID order before locking memory_participants (2730).
+	// Lock all existing memory_banks (2660) in ID order before any
+	// memory_participants (2730).
 	let mut raw_bank_ids = Vec::new();
 	if let Some(id) = repository::bank_id(lease, &template_bank, false).await? {
 		raw_bank_ids.push(id);
@@ -191,63 +181,24 @@ pub(crate) async fn bind_mode(
 		}
 	}
 	let existing_bank_ids: lock_order::SortedIds<Uuid> = raw_bank_ids.into_iter().collect();
-	if !existing_bank_ids.is_empty() {
-		let settings_keys: Vec<LockKey> = existing_bank_ids
-			.iter()
-			.copied()
-			.map(LockKey::Uuid)
-			.collect();
-		let mut settings_query = Query::select();
-		settings_query
-			.column(Alias::new("bank_id"))
-			.from(Alias::new("memory_bank_settings"))
-			.and_where(
-				Expr::col("bank_id").is_in(existing_bank_ids.iter().copied().map(Expr::value)),
-			)
-			.order_by(Alias::new("bank_id"), Order::Asc);
-		let behavior =
-			lock_order::late(lease.tx(), LockResource::MemoryBankSettings, &settings_keys);
-		lock_order::query_all(
+	for id in existing_bank_ids.iter().copied() {
+		let keys = vec![LockKey::Uuid(id)];
+		let behavior = lock_order::late(lease.tx(), LockResource::MemoryBanks, &keys);
+		let mut bank_query = Query::select();
+		bank_query
+			.column(Alias::new("id"))
+			.from(Alias::new("memory_banks"))
+			.and_where(Expr::col("id").eq(Expr::value(id)));
+		lock_order::query_optional(
 			lease.tx().as_mut(),
-			LockResource::MemoryBankSettings,
-			settings_keys.clone(),
+			LockResource::MemoryBanks,
+			keys,
 			LockMode::Share,
 			behavior,
-			settings_query,
+			bank_query,
 			None,
-			Some("bank_id"),
 		)
 		.await?;
-		// A held lock is never strengthened, so a write takes its own bank for
-		// update here. The banks it only reads stay shared.
-		let write_bank = if exclusive_thread {
-			repository::bank_id(lease, &bank, false).await?
-		} else {
-			None
-		};
-		for id in existing_bank_ids.iter().copied() {
-			let keys = vec![LockKey::Uuid(id)];
-			let behavior = lock_order::late(lease.tx(), LockResource::MemoryBanks, &keys);
-			let mut bank_query = Query::select();
-			bank_query
-				.column(Alias::new("id"))
-				.from(Alias::new("memory_banks"))
-				.and_where(Expr::col("id").eq(Expr::value(id)));
-			lock_order::query_optional(
-				lease.tx().as_mut(),
-				LockResource::MemoryBanks,
-				keys,
-				if write_bank == Some(id) {
-					LockMode::Update
-				} else {
-					LockMode::Share
-				},
-				behavior,
-				bank_query,
-				None,
-			)
-			.await?;
-		}
 	}
 	// Lock `selection.participant` and any generated participant in ascending
 	// UUID order at rank 2730, then revalidate the unlocked preview fields.
@@ -257,7 +208,6 @@ pub(crate) async fn bind_mode(
 				lease,
 				&template_bank,
 				&reference,
-				&selection.provider,
 				origin,
 			)
 			.await?;
@@ -268,7 +218,6 @@ pub(crate) async fn bind_mode(
 				lease,
 				&template_bank,
 				&reference,
-				&selection.provider,
 				origin,
 			)
 			.await?;
@@ -276,8 +225,8 @@ pub(crate) async fn bind_mode(
 	} else {
 		lock_selection(lease, selection, &reference).await?;
 	}
-	// Authorize after bank_settings (2650), memory_banks (2660), and
-	// memory_participants (2730) are all locked in canonical order.
+	// Authorize after memory_banks (2660) and memory_participants (2730) are all
+	// locked in canonical order.
 	for action in ["memory.participant.use"] {
 		if template_bank.home != home {
 			return Err(Error::ForbiddenBecause(
@@ -288,10 +237,8 @@ pub(crate) async fn bind_mode(
 	}
 	let mut banks = Vec::new();
 	for (bank, provider, tokens) in declared {
-		if provider.id == aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
-			&& provider.version == aidash_domain::registry::bindings::memory_defaults::VERSION
-			&& !super::super::repositories::sharing::may_read(lease, thread, &bank).await?
-		{
+		memory::require_builtin(&provider)?;
+		if !super::super::repositories::sharing::may_read(lease, thread, &bank).await? {
 			return Err(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::ThreadVisibilityDenied,
 			));
@@ -304,7 +251,6 @@ pub(crate) async fn bind_mode(
 			}
 			super::super::repositories::units::authorize(lease, &bank, action).await?;
 		}
-		memory::bank_provider(lease, &bank, &provider).await?;
 		let policy = memory::policy(lease, &bank.tenant, &provider).await?;
 		let definition = memory::definition(lease, &bank.tenant, &provider, "memory").await?;
 		let mut roles = Vec::new();
@@ -444,167 +390,46 @@ pub(crate) async fn stamp(
 	))
 }
 
-/// Recall for a remote Run runs Read/Call/Write phases outside any database
-/// transaction across embeddings and reranking (ADR 0234). A bank that changed
-/// in between conflicts; the recall then runs again from new snapshots.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn retrieve(
-	runtime: &Federation,
-	outside: &mut aidash_application::OutsideTx,
-	saved: &memory::SavedLease,
-	receiver: &str,
-	binding: &NativeBinding,
-	operation: &Operation,
-	cycle: i32,
-	budget: usize,
-) -> Result<NativeContext> {
-	let mut attempt = 1;
-	loop {
-		match retrieve_once(
-			runtime, outside, saved, receiver, binding, operation, cycle, budget,
-		)
-		.await
-		{
-			Err(Error::Conflict(_)) if attempt < memory::MEMORY_READ_ATTEMPTS => attempt += 1,
-			result => return result,
-		}
-	}
-}
+#[cfg(test)]
+mod tests {
+	use super::*;
 
-#[allow(clippy::too_many_arguments)]
-async fn retrieve_once(
-	runtime: &Federation,
-	outside: &mut aidash_application::OutsideTx,
-	saved: &memory::SavedLease,
-	receiver: &str,
-	binding: &NativeBinding,
-	operation: &Operation,
-	cycle: i32,
-	budget: usize,
-) -> Result<NativeContext> {
-	let thread = binding.participant.bank.thread;
-	saved
-		.scoped(outside, &runtime.store, thread, async |lease| {
-			stamp(&runtime.store, lease, binding).await
-		})
-		.await?;
-	let mut context = NativeContext { banks: vec![] };
-	for declared in &binding.banks {
-		let placeholder = NativeRecall {
-			bank: declared.bank.clone(),
-			provider: declared.provider.entry.clone(),
-			recall: Recall::NoSpace,
+	#[test]
+	fn duplicate_source_caps_restrict_private_and_shared_banks_in_any_order() {
+		let private = Bank {
+			home: "aidash://home".into(),
+			tenant: "acme".into(),
+			thread: uuid::Uuid::now_v7(),
+			participant: Some(uuid::Uuid::now_v7()),
 		};
-		let mut trial = context.clone();
-		trial.banks.push(placeholder.clone());
-		let overhead = serde_json::to_vec(&trial)?.len();
-		if overhead > budget {
-			return Err(Error::RemoteSemantic(
-				aidash_domain::semantic::Failure::ContextBudget,
-			));
-		}
-		let available = (budget - overhead).min(declared.max_context_tokens);
-		let recall = if available == 0 {
-			Recall::NoSpace
-		} else {
-			let prepared = saved
-				.scoped(outside, &runtime.store, thread, async |lease| {
-					let policy =
-						memory::policy(lease, &declared.bank.tenant, &declared.provider.entry)
-							.await?;
-					if repository::bank_id(lease, &declared.bank, false)
-						.await?
-						.is_none()
-					{
-						return Ok(None);
-					}
-					let query = RecallQuery {
-						text: aidash_domain::semantic::remote::bounded_query(
-							&operation.query,
-							policy.bounds.max_input_bytes,
-						)
-						.0,
-						time: None,
-						kinds: vec![],
-						max_tokens: available,
-					};
-					let digest = aidash_domain::registry::rules::digest(
-						&json!({"operation":operation,"bank":declared.bank,"provider":declared.provider,"query":query}),
-					);
-					let id = memory::request_id(operation.id, &digest)?;
-					let models = Models::resolve(
-						&runtime.store,
-						lease,
-						declared.provider.entry.clone(),
-						declared.bank.clone(),
-						policy.clone(),
-						id,
-						digest,
-						None,
-					)
-					.await?;
-					Ok(Some((policy, query, models)))
-				})
-				.await?;
-			let Some((policy, query, models)) = prepared else {
-				context.banks.push(NativeRecall {
-					recall: Recall::Empty,
-					..placeholder
-				});
-				if serde_json::to_vec(&context)?.len() > budget {
-					return Err(Error::RemoteSemantic(
-						aidash_domain::semantic::Failure::ContextBudget,
-					));
+		let provider = EntityRef {
+			id: "memory".into(),
+			version: "1.0.0".into(),
+		};
+		for initial in [2048, usize::MAX] {
+			for caps in [[80, 20], [20, 80]] {
+				let mut declared = vec![(private.clone(), provider.clone(), initial)];
+				let mut shared = private.clone();
+				shared.participant = None;
+				for cap in caps {
+					declare_bank(&mut declared, private.clone(), provider.clone(), cap);
+					declare_bank(&mut declared, shared.clone(), provider.clone(), cap / 2);
 				}
-				continue;
-			};
-			let mut models = models.resolve_origins(outside).await?;
-			// A resume keeps the remote operation ID but opens a new journal
-			// cycle, which renews this Home's memory retry ledger (ADR 0057).
-			models.cycle = cycle;
-			models.remote = Some(super::remote_memory_models::Origin {
-				runtime: runtime.clone(),
-				receiver: receiver.into(),
-				operation: operation.clone(),
-				binding: binding.clone(),
-			});
-			let engine = aidash_application::memory::Engine {
-				provider: &declared.provider.entry,
-				policy: &policy,
-				models: &models,
-			};
-			let rejoin = memory::Rejoin {
-				store: &runtime.store,
-				saved,
-				bank: &declared.bank,
-				provider: &declared.provider.entry,
-				permission: "memory.read",
-				writes: false,
-				sources: &[],
-				policy: &policy,
-			};
-			let mut delivered = Vec::new();
-			let mut phases = crate::apps::knowledge::repositories::memory_scope::NativePhases {
-				store: &runtime.store,
-				models: &models,
-				open: &rejoin,
-				delivered: &mut delivered,
-				start_keyword_scores: None,
-				reopened: false,
-			};
-			engine
-				.recall(outside, &mut phases, &declared.bank, &query)
-				.await?
-		};
-		context.banks.push(NativeRecall {
-			recall,
-			..placeholder
-		});
-		if serde_json::to_vec(&context)?.len() > budget {
-			return Err(Error::RemoteSemantic(
-				aidash_domain::semantic::Failure::ContextBudget,
-			));
+				assert_eq!(
+					declared,
+					vec![
+						(private.clone(), provider.clone(), 20),
+						(shared, provider.clone(), 10)
+					]
+				);
+				let other = EntityRef {
+					id: "other".into(),
+					version: "1.0.0".into(),
+				};
+				declare_bank(&mut declared, private.clone(), other.clone(), 50);
+				assert_eq!(declared.len(), 3);
+				assert_eq!(declared[2], (private.clone(), other, 50));
+			}
 		}
 	}
-	Ok(context)
 }

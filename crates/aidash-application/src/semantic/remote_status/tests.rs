@@ -31,7 +31,6 @@ fn owner(node: &str, tenant: &str, id: u128) -> Ancestor {
 #[fixture]
 fn receipt() -> Value {
 	json!(Receipt {
-		memory: None,
 		operation_id: Uuid::from_u128(20),
 		operation_digest: "operation-digest".into(),
 		home_node: "home".into(),

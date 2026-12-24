@@ -116,12 +116,14 @@ pub(crate) struct Hints {
 /// active `INDEX.md` for Phase 1 extraction (ADR 0242). Hints are grouping keys
 /// only and carry no provenance across episodes. They still leave the host in a
 /// model request, so a row counts only while the [`Audience`] may read all of its
-/// sources, and an answer that saw it counts only as long.
+/// sources, and an answer that saw it counts only as long. `lost` are sources from
+/// a Thread that the reader can no longer open.
 pub(crate) async fn scope_topic_hints(
 	tx: &mut Tx,
 	tenant: &str,
 	scope: &MemoryScope,
 	subjects: &[String],
+	lost: &BTreeSet<Uuid>,
 ) -> Result<Hints> {
 	let job = Job {
 		tenant: tenant.to_owned(),
@@ -148,7 +150,8 @@ pub(crate) async fn scope_topic_hints(
 		.remove(&index)
 		.unwrap_or_default();
 	let refs: Vec<ProvenanceRef> = rows.iter().map(|(_, r)| *r).collect();
-	let authority = Authority::load(tx, tenant, &refs, false).await?;
+	let mut authority = Authority::load(tx, tenant, &refs, false).await?;
+	authority.lose(lost);
 	let audience = Audience::new(scope, subjects);
 	let entries: Vec<_> = parse_index_entries(&body)
 		.into_iter()

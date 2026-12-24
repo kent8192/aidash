@@ -853,7 +853,6 @@ pub async fn list<R: HomeRepository + 'static>(
 				human_requests: vec![],
 				semantic: aidash_domain::semantic::remote::status::Status {
 					state: "disabled".into(),
-					body_cleanup: None,
 					reason: None,
 					operation_id: None,
 					retry_count: 0,

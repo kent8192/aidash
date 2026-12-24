@@ -804,9 +804,8 @@ def full_result(value, runs_override=None, ceiling=None, tier="deterministic"):
     variants = [{"task": p["task"]["id"], "comparison": p["comparison"]["id"], "arm": p["arm"], "label": p["label"],
                  "agent": registration, "agent_fields": p["agent_fields"], "model": registration, "tools": [],
                  "skills": []} for p in planned_runs]
-    memory_corpus = evaluation.load_memory_corpus()
     experiment = cli.experiment_manifest(
-        tier, value, memory_corpus, {"commit": "a" * 40, "dirty": False, "dirty_diff_sha256": None,
+        tier, value, {"commit": "a" * 40, "dirty": False, "dirty_diff_sha256": None,
                                                 "binary_sha256": None, "server_revision": None},
         {"kind": "scripted-fixture", "registrations": {}, "reported_identities": [], "route": None,
          "mutable_alias": False},
@@ -814,7 +813,7 @@ def full_result(value, runs_override=None, ceiling=None, tier="deterministic"):
         {"run_timeout_seconds": 1, "wall_seconds": 1, "max_output_tokens": 1, "spend_ceiling_nanocredits": ceiling},
         [], evaluator=evaluation.evaluator_identity())
     return cli.assemble(value, experiment, runs, evaluation.feature_availability(value),
-                        evaluation.memory_matrix(memory_corpus, {}), tier == "deterministic", None, [], None)
+                        tier == "deterministic", None, [], None)
 
 
 def rederive(result, value):
@@ -2219,90 +2218,6 @@ class ToolCallApprovalsTest(unittest.TestCase):
         self.assertIsNone(tool_call_approvals.call_name({}))
 
 
-class MemoryTest(unittest.TestCase):
-    def test_each_memory_variant_opens_a_node_thread_before_indexing(self):
-        memory = evaluation.load_memory_corpus()
-        scenario = next(s for s in memory["scenarios"] if s["evidence"] == "deterministic-api")
-        experiment = mock.Mock(prefix="trial", token="user")
-        experiment.register.side_effect = lambda kind, name, spec: {"id": name}
-        experiment.default_node.return_value = "home"
-        opened = []
-        indexed = []
-
-        def post(path, body, token):
-            if path == "/api/threads":
-                self.assertEqual(body["target_kind"], "node")
-                self.assertEqual(body["target"], {"id": "home", "version": "1"})
-                self.assertTrue(body["request"].strip())
-                opened.append(body["title"])
-                return {"id": str(len(opened))}
-            if path.endswith("/semantic/index"):
-                indexed.append(path)
-                return {}
-            self.assertEqual(path, f"/api/threads/{len(opened)}/memory/participants")
-            return {"bank": str(len(opened))}
-
-        with mock.patch.object(runner, "run_memory_scenario", return_value=([], "seed")):
-            result = cli.memory_matrix_deterministic(mock.Mock(post=post), experiment, {},
-                dict(memory, scenarios=[scenario]), {"standard": {"id": "model"}}, "http://fixture", True, 1, None)
-        self.assertEqual(result[scenario["id"]]["status"], "passed", result)
-        self.assertEqual(len(set(opened)), len(memory["variants"]))
-        self.assertEqual(indexed, [f"/api/threads/{i+1}/semantic/index" for i in range(len(memory["variants"]))])
-
-    def test_memory_corpus_covers_every_matrix_row(self):
-        memory = evaluation.load_memory_corpus()
-        rows = {item["matrix_row"] for item in memory["scenarios"]}
-        self.assertEqual(rows, set(memory["matrix"]))
-        self.assertEqual(len(memory["matrix"]), 10)
-
-    def test_unexecuted_evidence_is_explicit_and_never_passing(self):
-        memory = evaluation.load_memory_corpus()
-        matrix = evaluation.memory_matrix(memory, {})
-        status = {item["id"]: item["status"] for item in matrix["scenarios"]}
-        self.assertEqual(status["shared-memory-update-during-run"], "feature-not-available")
-        self.assertEqual(status["japanese-paraphrase-recall"], "requires-live-tier")
-        self.assertEqual(status["corrected-superseded-knowledge"], "not-run")
-        self.assertNotIn("passed", matrix["summary"])
-
-    def test_scenarios_that_observe_only_storage_safety_report_partial_not_passed(self):
-        memory = evaluation.load_memory_corpus()
-        passed = {item["id"]: {"status": "passed", "variants": [], "checks": [], "detail": None}
-                  for item in memory["scenarios"] if item["evidence"] == "deterministic-api"}
-        matrix = evaluation.memory_matrix(memory, passed)
-        status = {item["id"]: item["status"] for item in matrix["scenarios"]}
-        self.assertEqual({key for key, value in status.items() if value == "partial"},
-                         {"exact-identifier-near-duplicates", "empty-authorized-set"})
-        self.assertEqual(status["clipped-preview-replacement"], "passed")
-        detail = next(item["detail"] for item in matrix["scenarios"] if item["id"] == "empty-authorized-set")
-        self.assertIn("live tier", detail)
-        # A failure is never softened to partial.
-        failed = {key: dict(value, status="failed") for key, value in passed.items()}
-        self.assertNotIn("partial", evaluation.memory_matrix(memory, failed)["summary"])
-
-    def test_scenario_actions_detect_a_silent_stale_replacement(self):
-        memory = evaluation.load_memory_corpus()
-        scenario = next(item for item in memory["scenarios"] if item["id"] == "clipped-preview-replacement")
-        units = {}
-
-        def call(method, path, body, token, timeout=None):
-            if path.endswith("/query"):
-                return 200, {"units": [{"id": key, "content": {"text": value[1]}} for key, value in units.items()],
-                             "unconfirmed": []}
-            change = body["changes"][0]
-            current = units.get(change["id"])
-            if change["operation"] == "add":
-                units[change["id"]] = (1, change["content"]["text"])
-                return 200, [{"revision": 1}]
-            # A broken store that ignores the observed revision: the stale clipped write wins.
-            units[change["id"]] = (current[0] + 1, change["content"]["text"])
-            return 200, [{"revision": current[0] + 1}]
-        checks, _ = runner.run_memory_scenario(runner.Api(call, "op"), "t", "ws", {"id": "p", "version": "1"},
-                                               {"workspace": "ws"}, scenario)
-        failed = [item["action"] for item in checks if not item["passed"]]
-        self.assertIn("2:correct", failed)
-        self.assertIn("3:query", failed)
-
-
 class LiveGuardTest(unittest.TestCase):
     NOW = datetime.datetime(2026, 10, 11, tzinfo=datetime.UTC)
     ENV = {"AIDASH_EVALUATION_TOKEN": "deployment-administrator", "AIDASH_EVALUATION_SUBJECT_TOKEN": "subject"}
@@ -3123,13 +3038,11 @@ class HardeningTest(unittest.TestCase):
             evaluation.validate_result(result)
         # The combined digest alone does not bind the recorded version and per-file digests.
         for field, replacement in (("version", "fixed-task-corpus-v9"), ("files", {"prompt.md": "0" * 64})):
-            for corpus_field, pattern in (("corpus", "snapshot of the corpus"),
-                                          ("memory_corpus", "snapshot of the memory corpus")):
-                with self.subTest(field=field, corpus=corpus_field):
-                    result = full_result(value)
-                    result["experiment"][corpus_field][field] = replacement
-                    with self.assertRaisesRegex(evaluation.CorpusError, pattern):
-                        evaluation.validate_result(result)
+            with self.subTest(field=field):
+                result = full_result(value)
+                result["experiment"]["corpus"][field] = replacement
+                with self.assertRaisesRegex(evaluation.CorpusError, "snapshot of the corpus"):
+                    evaluation.validate_result(result)
 
     def test_deterministic_oracles_are_regraded_from_the_recorded_evidence(self):
         value = corpus()
@@ -3311,7 +3224,6 @@ class HardeningTest(unittest.TestCase):
             "edited comparison": (lambda r: r["comparisons"][0].update(comparable=False), "differs"),
             "added comparison": (lambda r: r["comparisons"].append(dict(r["comparisons"][0], task="other")),
                                  "no recorded Runs"),
-            "memory summary": (lambda r: r["memory_matrix"]["summary"].update({"passed": 99}), "summary"),
         }
         for label, (tamper, pattern) in cases.items():
             with self.subTest(label):
@@ -3339,7 +3251,7 @@ class HardeningTest(unittest.TestCase):
             path = Path(directory) / "result.json"
             path.write_text(json.dumps(result))  # Python writes NaN, which json.loads accepts again.
             with self.assertRaisesRegex(evaluation.CorpusError, "not a finite JSON number"):
-                cli.validate_command(argparse.Namespace(manifest=path, corpus=None, memory_corpus=None))
+                cli.validate_command(argparse.Namespace(manifest=path, corpus=None))
 
     def test_runs_use_the_corpus_bytes_that_were_hashed(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -3475,20 +3387,9 @@ class HardeningTest(unittest.TestCase):
             with self.subTest(label), self.assertRaisesRegex(evaluation.CorpusError, "usage summary"):
                 evaluation.validate_result(with_usage(change))
 
-    def test_memory_scenarios_and_availability_are_checked_against_the_corpora(self):
+    def test_availability_is_checked_against_the_corpus(self):
         value = corpus()
-
-        def recount(result):
-            summary = {}
-            for item in result["memory_matrix"]["scenarios"]:
-                summary[item["status"]] = summary.get(item["status"], 0) + 1
-            result["memory_matrix"]["summary"] = summary
         cases = {
-            "every scenario deleted": (lambda r: r["memory_matrix"]["scenarios"].clear(), "exactly the memory corpus"),
-            "a scenario duplicated": (lambda r: r["memory_matrix"]["scenarios"].append(
-                dict(r["memory_matrix"]["scenarios"][0])), "exactly the memory corpus"),
-            "evidence relabeled": (lambda r: r["memory_matrix"]["scenarios"][0].update(issue="#0"),
-                                   "contradicts the memory corpus"),
             "measured comparison marked absent": (lambda r: next(row for row in r["feature_availability"]
                                                                  if row["comparison"] == "projection").update(
                 status="feature-not-available"), "although it was measured"),
@@ -3503,13 +3404,15 @@ class HardeningTest(unittest.TestCase):
             with self.subTest(label):
                 result = full_result(value)
                 change(result)
-                recount(result)
                 with self.assertRaisesRegex(evaluation.CorpusError, pattern):
                     evaluation.validate_result(result)
+    def test_a_manifest_recorded_before_the_memory_retirement_stays_valid(self):
+        value = corpus()
         result = full_result(value)
-        result["experiment"]["memory_corpus"] = dict(result["experiment"]["memory_corpus"], sha256="0" * 64)
-        with self.assertRaisesRegex(evaluation.CorpusError, "memory corpus given to validate"):
-            evaluation.validate_result(result)
+        self.assertNotIn("memory_matrix", result)
+        result["memory_matrix"] = {"corpus": "memory-corpus-v1", "scenarios": [], "summary": {}}
+        result["experiment"]["memory_corpus"] = dict(result["experiment"]["corpus"], version="memory-corpus-v1")
+        evaluation.validate_result(result)
 
     def test_untracked_file_contents_are_part_of_the_source_fingerprint(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -3526,31 +3429,8 @@ class HardeningTest(unittest.TestCase):
         self.assertTrue(first["dirty"])
         self.assertNotEqual(first["dirty_diff_sha256"], second["dirty_diff_sha256"])
 
-    def test_a_memory_scenario_status_must_agree_with_its_checks(self):
-        value = corpus()
-        cases = {
-            "passed with a failing check": ({"status": "passed", "checks": [{"check": "a", "passed": False}]},
-                                            "did not pass"),
-            "passed with a variant error": ({"status": "passed", "checks": [{"check": "a", "passed": True}],
-                                             "variants": [{"variant": "v", "error": "boom"}]}, "did not pass"),
-            "passed without checks": ({"status": "passed"}, "did not pass"),
-            "failed with every check passing": ({"status": "failed", "checks": [{"check": "a", "passed": True}]},
-                                                "is failed without a failing check"),
-        }
-        for label, (change, pattern) in cases.items():
-            with self.subTest(label):
-                result = full_result(value)
-                scenario = next(item for item in result["memory_matrix"]["scenarios"] if item["status"] == "not-run")
-                scenario.update(change)
-                summary = {}
-                for item in result["memory_matrix"]["scenarios"]:
-                    summary[item["status"]] = summary.get(item["status"], 0) + 1
-                result["memory_matrix"]["summary"] = summary
-                with self.assertRaisesRegex(evaluation.CorpusError, pattern):
-                    evaluation.validate_result(result)
-
     def test_pinned_schemas_decide_validation_after_the_files_change(self):
-        value, memory = corpus(), evaluation.load_memory_corpus()
+        value = corpus()
         result = full_result(value)
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(evaluation.PINNED_SCHEMAS, clear=True):
             root = Path(directory)
@@ -3563,25 +3443,9 @@ class HardeningTest(unittest.TestCase):
                 (root / "tests/evaluation/schema/result.schema.json").write_text('{"type": "string"}')
                 self.assertNotEqual(evaluation.evaluator_identity()["sha256"], identity["sha256"])
                 # The edited schema would reject the manifest; the pinned one still decides.
-                evaluation.validate_result(result, value, memory)
+                evaluation.validate_result(result, value)
             self.assertTrue(evaluation.validate(result, json.loads(
                 (root / "tests/evaluation/schema/result.schema.json").read_text())))
-
-
-class EvidenceCommandTest(unittest.TestCase):
-    def test_a_hung_evidence_command_is_an_error_not_a_hang(self):
-        # The command starts a grandchild that holds the output pipe, as `cargo test` does.
-        hang = [sys.executable, "-c", "import subprocess, sys, time; "
-                "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); time.sleep(60)"]
-        entry = cli.evidence_command(hang, 0.5)
-        self.assertEqual(entry["status"], "error")
-        self.assertEqual(entry["checks"][0]["passed"], False)
-        self.assertIn("timed out", entry["detail"])
-        self.assertEqual(evaluation.memory_status_errors(dict(entry, id="x", evidence="deterministic-test")), [])
-        passed = cli.evidence_command([sys.executable, "-c", "print('ok')"], 30)
-        self.assertEqual((passed["status"], passed["checks"][0]["tail"]), ("passed", ["ok"]))
-        failed = cli.evidence_command([sys.executable, "-c", "raise SystemExit(3)"], 30)
-        self.assertEqual(failed["status"], "failed")
 
 
 class DeterministicTest(unittest.TestCase):
@@ -3601,10 +3465,9 @@ class DeterministicTest(unittest.TestCase):
             binary.write_bytes(b"not a real binary")
             output = Path(directory) / "deterministic.json"
             args = argparse.Namespace(
-                corpus=evaluation.EVALUATION / "corpus.toml", memory_corpus=evaluation.EVALUATION / "memory.toml",
+                corpus=evaluation.EVALUATION / "corpus.toml",
                 task=["structured-data-overdue-totals"], comparison=["projection"], repeats=1, run_timeout=1.0,
-                output=output, allow_unavailable_arms=False, parallel=1, binary=str(binary), skip_memory=True,
-                skip_rust_evidence=True, evidence_timeout=1.0, execution_seed=181,
+                output=output, allow_unavailable_arms=False, parallel=1, binary=str(binary), execution_seed=181,
                 server_revision=server_revision)
             identity = mock.patch.object(evaluation, "source_identity", side_effect=source_identity) \
                 if source_identity else contextlib.nullcontext()
@@ -3667,18 +3530,6 @@ class DeterministicTest(unittest.TestCase):
         self.assertNotEqual(Path(diagnostics[0]), original, "the build output path is never run")
         self.assertEqual(Path(diagnostics[0]).name, "manage")
         self.assertIn("tested source changed during the evaluation (dirty, dirty_diff_sha256)", manifest["error"])
-
-    def test_evidence_commands_run_only_from_the_recorded_source(self):
-        memory = evaluation.load_memory_corpus()
-        with mock.patch.object(cli, "evidence_command", side_effect=AssertionError("ran on changed source")):
-            executed = cli.run_evidence(memory, 1.0, lambda: "the tested source changed during the evaluation")
-        self.assertTrue(executed)
-        for entry in executed.values():
-            self.assertEqual(entry["status"], "error")
-            self.assertEqual(evaluation.memory_status_errors(dict(entry, id="x", evidence="deterministic-test")), [])
-        with mock.patch.object(cli, "evidence_command", return_value={"status": "passed"}) as run:
-            cli.run_evidence(memory, 1.0, lambda: None)
-        self.assertEqual(run.call_count, len(executed))
 
     def test_an_interrupt_cancels_queued_runs_and_keeps_finished_ones(self):
         stop = threading.Event()

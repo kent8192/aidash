@@ -85,7 +85,7 @@ fn settlement(tool: &str, error: &Error, refusal: &KnowledgeRefusal) -> Settleme
 	}
 	// A stored change answers with a value this Node reads; when that fails, the change
 	// may be kept.
-	if matches!(error, Error::Json(_)) && matches!(tool, "memory_mutate" | "memory_amend") {
+	if matches!(error, Error::Json(_)) && tool == "memory_amend" {
 		return Settlement::Uncertain;
 	}
 	Settlement::Rejected
@@ -181,7 +181,7 @@ mod tests {
 	#[case::outage(Error::Conflict("RUNTIME_UNAVAILABLE: no isolated runner configured".into()))]
 	#[case::unconfirmed_stop(Error::Conflict("JOURNAL_TERMINATION_UNCONFIRMED".into()))]
 	fn a_wait_and_an_authority_refusal_stay_errors(#[case] error: Error) {
-		assert!(settle("memory_recall", Err(error)).is_err());
+		assert!(settle("memory_read", Err(error)).is_err());
 	}
 
 	#[rstest]

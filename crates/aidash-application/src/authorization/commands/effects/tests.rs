@@ -342,32 +342,6 @@ impl RemoteCommandEffects for Scope {
 		self.applied.push(json!({"search":input}));
 		Ok(json!({"results":[]}))
 	}
-	async fn memory_recall(
-		&mut self,
-		_: Uuid,
-		admission: Uuid,
-		key: &str,
-		query: &aidash_domain::memory::RecallQuery,
-		reflect: bool,
-	) -> Result<Value> {
-		self.call("memory_recall")?;
-		self.applied.push(
-			json!({"recall":{"admission":admission,"key":key,"text":query.text,"reflect":reflect}}),
-		);
-		Ok(json!({"result":"recall"}))
-	}
-	async fn memory_mutate(
-		&mut self,
-		_: Uuid,
-		admission: Uuid,
-		key: &str,
-		changes: &[aidash_domain::memory::Change],
-	) -> Result<Value> {
-		self.call("memory_mutate")?;
-		self.applied
-			.push(json!({"mutate":{"admission":admission,"key":key,"changes":changes.len()}}));
-		Ok(json!([]))
-	}
 }
 fn input<'a>(operation: &'a str, data: &'a Value) -> Command<'a> {
 	Command {
@@ -1657,53 +1631,6 @@ async fn forwarded_thread_search_needs_thread_read_and_refuses_images(mut scope:
 	));
 	assert!(scope.applied.is_empty());
 }
-#[rstest]
-#[case::recall("memory_recall", false)]
-#[case::reflect("memory_reflect", true)]
-#[tokio::test]
-async fn forwarded_recall_names_only_the_admission_and_a_query(
-	mut scope: Scope,
-	#[case] operation: &str,
-	#[case] reflect: bool,
-) {
-	let data = json!({"key":"recall","query":{"text":"what","kinds":[],"max_tokens":100}});
-	run(&mut scope, operation, &data).await.unwrap();
-	assert!(scope.calls.contains(&format!("builtin:{operation}")));
-	assert_eq!(
-		scope.applied[0],
-		json!({"recall":{"admission":Uuid::from_u128(1),"key":"recall","text":"what","reflect":reflect}})
-	);
-	assert!(scope.journal.is_empty());
-	// Neither a bank nor a participant can be named.
-	let steered = json!({"key":"recall","query":{"text":"what","kinds":[],"max_tokens":100},"bank":{"workspace":"x"}});
-	assert!(matches!(
-		run(&mut scope, operation, &steered).await,
-		Err(Error::Invalid(_))
-	));
-}
-#[rstest]
-#[tokio::test]
-async fn forwarded_memory_writes_are_replay_journaled_and_cannot_name_a_bank(mut scope: Scope) {
-	let data = json!({"key":"write","changes":[]});
-	run(&mut scope, "memory_mutate", &data).await.unwrap();
-	assert_eq!(scope.journal[0]["key"], json!("memory_mutate:write"));
-	let steered = json!({"key":"write2","changes":[],"bank":{"participant":null}});
-	assert!(matches!(
-		run(&mut scope, "memory_mutate", &steered).await,
-		Err(Error::Invalid(_))
-	));
-	// The task must still be open for the Home to record a write.
-	scope.task.status = TaskStatus::Completed;
-	assert!(matches!(
-		run(
-			&mut scope,
-			"memory_mutate",
-			&json!({"key":"write3","changes":[]})
-		)
-		.await,
-		Err(Error::Conflict(_))
-	));
-}
 
 fn outbound_prompt() -> String {
 	aidash_domain::capabilities::approvals::outbound_prompt(
@@ -1819,15 +1746,6 @@ fn forwarded_calls() -> Vec<(&'static str, Value)> {
 		),
 		("task_assign", assign_data()),
 		(
-			"memory_recall",
-			json!({"key":"recall","query":{"text":"what","kinds":[],"max_tokens":100}}),
-		),
-		(
-			"memory_reflect",
-			json!({"key":"reflect","query":{"text":"what","kinds":[],"max_tokens":100}}),
-		),
-		("memory_mutate", json!({"key":"write","changes":[]})),
-		(
 			"connection_request",
 			json!({"run_id":Uuid::from_u128(1),"key":"ask","prompt":connection_prompt()}),
 		),
@@ -1860,13 +1778,9 @@ async fn the_home_refuses_a_forwarded_tool_its_own_request_does_not_name(mut sco
 #[tokio::test]
 async fn the_home_serves_a_forwarded_tool_its_request_or_a_run_only_answer_names(mut scope: Scope) {
 	use aidash_domain::federation::tool_lists::{ToolList, ToolPattern};
-	let listed = home_request(&["thread_search", "memory_*"]);
+	let listed = home_request(&["thread_search"]);
 	let data = json!({"run_id":Uuid::from_u128(1),"input":{"query":"notes","limit":3}});
 	run_requested(&mut scope, "thread_search", &data, &listed)
-		.await
-		.unwrap();
-	let recall = json!({"key":"recall","query":{"text":"what","kinds":[],"max_tokens":100}});
-	run_requested(&mut scope, "memory_recall", &recall, &listed)
 		.await
 		.unwrap();
 	// The Home's "this Run only" answer travels inside the Request it describes.

@@ -15,7 +15,6 @@
     "aggregates",
     "comparisons",
     "feature_availability",
-    "memory_matrix",
     "calibration",
     "spend",
     "limitations",
@@ -70,6 +69,7 @@
       }
     },
     "memory_matrix": {
+      "description": "Only in manifests recorded before the Memory unit API was retired (#1981).",
       "type": "object",
       "additionalProperties": false,
       "required": ["corpus", "scenarios", "summary"],
