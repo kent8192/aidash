@@ -1,5 +1,4 @@
 import { useQuery } from "@tanstack/react-query";
-import { agentChoices } from "../duty-templates-model";
 import { Hint, Notice } from "../components/patterns";
 import { Badge } from "../components/ui/badge";
 import { NativeSelect } from "../components/ui/native-select";
@@ -8,7 +7,7 @@ import type { AppReview } from "../generated/models";
 import { useI18n } from "../ui";
 import { AppDeclaredEffects } from "./app-effects";
 import { tenantAppsCopy } from "./copy";
-import { type ChosenAgents, placesToChoose } from "./model";
+import { type ChosenAgents, agentsToChoose, placesToChoose } from "./model";
 
 /** Everything an app version may do, as its approver decides on it. */
 export function AppPermissions({
@@ -34,16 +33,13 @@ export function AppPermissions({
   const copy = tenantAppsCopy[locale];
   const open = placesToChoose(app);
   const agents = useQuery({
-    queryKey: ["app-agents", tenant, node],
+    queryKey: ["app-agents", tenant, node, app.builtin_agents],
     queryFn: async () => {
       const [readable, approvals] = await Promise.all([
         registryList({ kind: "agent" }),
         authorizationCatalog(tenant, { node }),
       ]);
-      // An Agent is chosen by name, so that its next version serves the app too.
-      return [
-        ...new Set(agentChoices(readable, approvals).map((agent) => agent.id)),
-      ].sort((left, right) => left.localeCompare(right));
+      return agentsToChoose(readable, approvals, app.builtin_agents);
     },
     enabled: choose !== undefined && open.length > 0,
     retry: false,

@@ -1111,6 +1111,7 @@ test("an app is approved only after its empty Agent place is filled in", async (
               { id: "pay", purpose: "Pays the invoice", kept: "payer" },
               { id: "check", purpose: "Checks the invoice" },
             ],
+            builtin_agents: ["aidash.general-assistant"],
             tools: [
               {
                 name: "send",
@@ -1143,7 +1144,14 @@ test("an app is approved only after its empty Agent place is filled in", async (
     (url) =>
       url.pathname === "/api/registry" &&
       url.searchParams.get("kind") === "agent",
-    (route) => route.fulfill({ json: [entry("checker", "agent")] }),
+    (route) =>
+      route.fulfill({
+        json: [
+          entry("checker", "agent"),
+          entry("aidash.general-assistant", "agent"),
+          entry("unapproved", "agent"),
+        ],
+      }),
   );
   const review = await openReview(page);
   await expect(review).toContainText("sales");
@@ -1153,9 +1161,15 @@ test("an app is approved only after its empty Agent place is filled in", async (
   ).toContainText("payer");
   const submit = review.getByRole("button", { name: /Approve selected/ });
   await expect(submit).toBeDisabled();
-  await review
-    .getByLabel("Agent for “Checks the invoice”")
-    .selectOption("checker");
+  const choice = review.getByLabel("Agent for “Checks the invoice”");
+  // A built-in Agent needs no approval of its own; any other does.
+  await expect(choice.getByRole("option")).toContainText([
+    /./,
+    "aidash.general-assistant",
+    "checker",
+  ]);
+  await expect(choice.getByRole("option")).toHaveCount(3);
+  await choice.selectOption("checker");
   await submit.click();
   await expect.poll(() => decisions.length).toBe(1);
   expect(decisions[0].body.items).toMatchObject([

@@ -21,8 +21,8 @@ use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::{Json, Model, execution::convert_values};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, IntoValue, OnConflict, PostgresQueryBuilder, Query,
-	QueryStatementBuilder,
+	Alias, Expr, ExprTrait, IntoIden as _, IntoValue, OnConflict, PostgresQueryBuilder, Query,
+	QueryStatementBuilder, SimpleExpr,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -454,6 +454,27 @@ pub async fn list_serving_versions(
 		.await
 		.map_err(framework)?;
 	rows.into_iter().map(serving_from_row).collect()
+}
+
+/// Orders everything that changes which versions of an app exist, serve or are
+/// tried. Each of them decides on rows it read before, so it takes this lock
+/// first and holds it until it commits.
+pub(crate) async fn lock_app(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	app_id: &str,
+) -> Result<()> {
+	let key = format!("tenant-app:{tenant}:{app_id}");
+	lock_order::advisory_xact(
+		tx,
+		LockResource::AdvisoryTenantApp,
+		LockKey::Text(key.clone()),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![Expr::value(key).into(), Expr::value(0_i64).into()],
+		)],
+	)
+	.await
 }
 
 pub async fn upsert_serving_version(

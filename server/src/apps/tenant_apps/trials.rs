@@ -7,25 +7,29 @@ use super::{
 	builtins::{self, BuiltinAppPackage},
 	models::AppTrialRow,
 	pod_runtime,
+	reach::Viewer,
 	repository::{self, StoredAppVersion, StoredPlacement},
 	service::{
-		AppPlacementDto, TenantAppsError, TenantAppsResult, can_view_placement_in_node,
-		placement_dto, readable_local_nodes, require_catalog_approver, scoped, subject_groups_of,
+		AppPlacementDto, TenantAppsError, TenantAppsResult, placement_dto,
+		require_catalog_approver, scoped,
 	},
 };
 use crate::{
 	Error, Result,
-	authorization::{access::Access, identity::SubjectIdentity},
+	authorization::{access::Access, catalog, identity::SubjectIdentity},
 	federation::Federation,
+	registry::Entry,
 };
 use aidash_application::OutsideTx;
 use aidash_domain::{
 	ForbiddenReason,
+	app_api::{AppCallerKind, AppCallerScope, PlacementScope},
 	apps::{
 		PlacementScopeKind, PlacementSpec, ViewerAccess, narrow_allowed_nodes,
 		validate_placement_settings,
 	},
 	nodes::NodeName,
+	registry::EntityRef,
 };
 use chrono::Utc;
 use reinhardt::{
@@ -39,7 +43,6 @@ use reinhardt::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::BTreeSet;
 use uuid::Uuid;
 
 /// Where to try the version: as one of the app's Placements, or in a Node with
@@ -157,11 +160,53 @@ pub(crate) async fn load(access: &mut Access, id: Uuid) -> Result<Option<OpenTri
 	Ok(Some(OpenTrial { placement, version }))
 }
 
+/// The trial a page's token was minted for, while it lasts.
+pub(crate) async fn of_token(
+	access: &mut Access,
+	app: &EntityRef,
+	placement: &PlacementScope,
+) -> Result<Option<OpenTrial>> {
+	let Some(id) = placement.placement_id() else {
+		return Ok(None);
+	};
+	Ok(load(access, id)
+		.await?
+		.filter(|trial| trial.version.manifest.reference() == *app))
+}
+
+/// The Script tool `tool`, for a caller who may do `action` with it. A bundled
+/// tool is registered when its app version is approved, so a trial finds it in
+/// the version it shows. The effects of the trial's token still bound the call.
+pub(crate) async fn script_tool(
+	access: &mut Access,
+	scope: &AppCallerScope,
+	deployment: &str,
+	tool: &EntityRef,
+	action: &str,
+) -> Result<Entry> {
+	let trial = match (scope.caller_kind, &scope.app, &scope.placement) {
+		(AppCallerKind::ViewerToken, Some(app), Some(placement)) => {
+			of_token(access, app, placement).await?
+		}
+		_ => None,
+	};
+	let Some(OpenTrial { version, .. }) = trial else {
+		return catalog::entry(access, tool, action).await;
+	};
+	let entry =
+		aidash_application::apps::bundled_tool_entries(&version.manifest, deployment, |path| {
+			version.bundled_tool_sources.get(path).cloned()
+		})?
+		.into_iter()
+		.find(|entry| EntityRef::from(entry) == *tool)
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))?;
+	let resource = catalog::resource(access, &entry);
+	access.require(&resource, action).await?;
+	Ok(entry)
+}
+
 async fn require_view(access: &mut Access, placement: &StoredPlacement) -> Result<()> {
-	let viewer = access.identity.subject.clone();
-	let groups = subject_groups_of(access, &viewer);
-	let readable: BTreeSet<NodeName> = readable_local_nodes(access).await?.into_iter().collect();
-	if can_view_placement_in_node(placement, &viewer, &groups, &readable, None) {
+	if Viewer::of(access).await?.admitted_by(placement, None) {
 		Ok(())
 	} else {
 		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
@@ -216,6 +261,7 @@ pub async fn open(
 			access.identity.tenant.clone(),
 			access.identity.subject.clone(),
 		);
+		repository::lock_app(&mut **access.tx, &tenant, app_id).await?;
 		let target = repository::get_app_version(access.tx.native_mut(), &tenant, app_id, version)
 			.await?
 			.ok_or_else(|| {

@@ -145,12 +145,23 @@ async fn app_agents(env: &TestEnv, node: &str, version: &str) -> Value {
 }
 
 async fn set_agent_approval(env: &TestEnv, person: &BrowserPerson, node: &str, enabled: bool) {
+	set_approval(env, person, node, "checker", enabled).await;
+}
+
+async fn set_approval(
+	env: &TestEnv,
+	person: &BrowserPerson,
+	node: &str,
+	entry: &str,
+	enabled: bool,
+) {
 	let revision: i64 = sqlx::query_scalar(
 		"SELECT COALESCE(MAX(revision), 0) FROM authorization_catalog \
-		 WHERE tenant = $1 AND node = $2 AND entry_id = 'checker'",
+		 WHERE tenant = $1 AND node = $2 AND entry_id = $3",
 	)
 	.bind(TENANT)
 	.bind(node)
+	.bind(entry)
 	.fetch_one(env.driver())
 	.await
 	.unwrap();
@@ -160,7 +171,7 @@ async fn set_agent_approval(env: &TestEnv, person: &BrowserPerson, node: &str, e
 		reqwest::Method::POST,
 		&format!("/api/authorization/{TENANT}/catalog"),
 		json!({
-			"node": node, "entry": { "id": "checker", "version": "1.0.0" },
+			"node": node, "entry": { "id": entry, "version": "1.0.0" },
 			"expected_revision": revision, "enabled": enabled, "scope": "node",
 		}),
 	)
@@ -253,9 +264,13 @@ async fn an_approver_fills_in_the_agent_and_administrators_learn_of_its_loss(
 		json!({
 			"effects": ["records:read", "notify"],
 			"agents": [{ "id": "check", "purpose": "Checks an invoice" }],
+			"builtin_agents": item(&first)["app"]["builtin_agents"],
 			"tools": [],
 		})
 	);
+	let built_in = item(&first)["app"]["builtin_agents"].as_array().unwrap();
+	assert!(built_in.contains(&json!("aidash.general-assistant")));
+	assert!(!built_in.contains(&json!("aidash.conductor")));
 
 	// Neither an unfilled place nor an Agent this Node does not approve will do.
 	for agents in [json!({}), json!({ "check": "checker" })] {
@@ -309,6 +324,15 @@ async fn an_approver_fills_in_the_agent_and_administrators_learn_of_its_loss(
 		"checker"
 	);
 
+	// The Agent stays approved, but it cannot work without its model.
+	set_approval(&env, &alice, &node, "checker-model", false).await;
+	assert_eq!(
+		app_agents(&env, &node, "1.0.0").await,
+		json!([{ "id": "check", "agent": "checker", "available": false, "reason": "NOT_APPROVED" }])
+	);
+	set_approval(&env, &alice, &node, "checker-model", true).await;
+	assert_eq!(app_agents(&env, &node, "1.0.0").await[0]["available"], true);
+
 	set_agent_approval(&env, &alice, &node, false).await;
 	assert_eq!(
 		app_agents(&env, &node, "1.0.0").await,
@@ -322,7 +346,14 @@ async fn an_approver_fills_in_the_agent_and_administrators_learn_of_its_loss(
 		)
 		.await;
 	let notices = bell["data"]["myNotifications"].as_array().unwrap();
-	assert_eq!(notices.len(), 1, "{bell}");
+	assert_eq!(notices.len(), 2, "{bell}");
+	assert!(
+		notices.iter().any(|notice| notice["body"]
+			.as_str()
+			.unwrap()
+			.contains("needs checker-model@1.0.0")),
+		"{bell}"
+	);
 	assert_eq!(notices[0]["title"], "Invoices can no longer ask an Agent");
 	assert_eq!(notices[0]["link"], "/settings?view=apps");
 
@@ -343,4 +374,44 @@ async fn an_approver_fills_in_the_agent_and_administrators_learn_of_its_loss(
 		let (status, body) = approve(&env, &alice, &node, stale, json!({})).await;
 		assert_eq!(status, 409, "{body}");
 	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_built_in_agent_fills_a_place_without_an_approval(
+	#[from(database)] database: DatabaseFuture,
+) {
+	const ASSISTANT: &str = "aidash.general-assistant";
+	let env = TestEnv::new(database.await).await;
+	let (node, auth) = env
+		.seed_tenant_with_policy(TENANT, full_policy(TENANT, &["alice"]))
+		.await;
+	let alice = env.browser_person(&auth, TENANT, "alice").await;
+	let (status, body) = call(
+		&env,
+		&alice,
+		reqwest::Method::POST,
+		"/api/tenant-apps/install",
+		package("1.0.0"),
+	)
+	.await;
+	assert_eq!(status, 201, "{body}");
+	let open = review(&env, &alice, &node, "1.0.0").await;
+	// The Conductor starts no work for an app, although it is built in as well.
+	let (status, body) = approve(
+		&env,
+		&alice,
+		&node,
+		&open,
+		json!({ "check": "aidash.conductor" }),
+	)
+	.await;
+	assert_eq!(status, 400, "{body}");
+	let (status, body) = approve(&env, &alice, &node, &open, json!({ "check": ASSISTANT })).await;
+	assert_eq!(status, 200, "{body}");
+	// A built-in Agent has no model of its own here, so the Node's approval is
+	// not what it lacks.
+	let listed = app_agents(&env, &node, "1.0.0").await;
+	assert_eq!(listed[0]["agent"], ASSISTANT);
+	assert_ne!(listed[0]["reason"], "NOT_APPROVED", "{listed}");
 }

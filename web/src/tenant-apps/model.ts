@@ -1,4 +1,5 @@
 /** Pure Tenant App types and helpers (zero external dependencies; Node strip-types safe). */
+import { type AgentRef, agentChoices } from "../duty-templates-model.ts";
 
 export const APP_IFRAME_SANDBOX =
   "allow-scripts allow-same-origin allow-forms allow-popups allow-downloads";
@@ -648,6 +649,21 @@ export function placesToChoose<
   Place extends { id: string; agent?: string | null; kept?: string | null },
 >(app: { agents: readonly Place[] }): Place[] {
   return app.agents.filter((place) => !place.agent && !place.kept);
+}
+
+/** The names of the Agents an open place may be given: the readable ones that the
+ *  Node approves or that are built in. An Agent is chosen by name, so that its
+ *  next version serves the app too. */
+export function agentsToChoose(
+  readable: AgentRef[],
+  approvals: Parameters<typeof agentChoices>[1],
+  builtIn: readonly string[] = [],
+): string[] {
+  const names = [
+    ...agentChoices(readable, approvals ?? []),
+    ...readable.filter((agent) => builtIn.includes(agent.id)),
+  ].map((agent) => agent.id);
+  return [...new Set(names)].sort((left, right) => left.localeCompare(right));
 }
 
 /** Returns the deduplicated union of app and bundled Script tool Declared Effects. */
