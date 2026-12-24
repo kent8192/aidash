@@ -3286,6 +3286,46 @@ def _enclosing_fn(spans, offset):
     return best[0] if best else None
 
 
+OUTSIDE_TX_LENT = re.compile(r"&\s*(?:'\w+\s+)?mut\s+(?:[\w]+\s*::\s*)*OutsideTx\b")
+OUTSIDE_TX_OTHER_TASK = re.compile(
+    r"\b(?:\w*spawn\w*|\w*isolated\w*|block_on)\s*(?:::\s*<[^;{}()]*>\s*)?\("
+)
+
+
+def _paren_end(text, start):
+    depth = 0
+    for match in re.finditer(r"[()]", text[start:]):
+        depth += 1 if match.group() == "(" else -1
+        if depth == 0:
+            return start + match.end()
+    return len(text)
+
+
+def _nested_test_roots(clean):
+    """Offsets of `test_root` calls on a task that already holds a token."""
+    calls = [m for m in OUTSIDE_TX_TEST_ROOT.finditer(clean) if clean[m.end() :].lstrip()[:1] == "("]
+    if not calls:
+        return []
+    lent = [(m.start(), _paren_end(clean, m.end())) for m in calls]
+    for _, start, end in _function_spans(clean):
+        header = max(clean.rfind("}", 0, start), clean.rfind(";", 0, start), clean.rfind("{", 0, start))
+        signature = clean[header + 1 : start]
+        # `impl AsyncFnOnce(&mut OutsideTx)` lends to the closure, not to this body.
+        parameters = re.sub(r"\bFn\w*\s*\([^)]*\)|\bAsyncFn\w*\s*\([^)]*\)", "", signature)
+        if OUTSIDE_TX_LENT.search(parameters):
+            lent.append((start, end))
+    elsewhere = [(m.start(), _paren_end(clean, m.end() - 1)) for m in OUTSIDE_TX_OTHER_TASK.finditer(clean)]
+    return [
+        call.start()
+        for call in calls
+        if any(
+            start < call.start() < end
+            and not any(start < s < call.start() < e for s, e in elsewhere)
+            for start, end in lent
+        )
+    ]
+
+
 def check_outside_tx_roots(
     root,
     *,
@@ -3316,9 +3356,17 @@ def check_outside_tx_roots(
     seen_run_root_def = 0
 
     for rel, path in rust_files_under(root, *_outside_tx_scan_roots(root)):
+        raw = path.read_text()
+        if "test_root" in raw:
+            _, lexed = _scan_rust_lex(raw)
+            for offset in _nested_test_roots(lexed):
+                line = lexed.count("\n", 0, offset) + 1
+                errors.append(
+                    f"{rel}:{line}: this task already holds an OutsideTx, so a second root panics; "
+                    "use the lent token (ADR 0234)"
+                )
         if is_test_rs(rel):
             continue
-        raw = path.read_text()
         if not (
             any(token in raw for token in OUTSIDE_TX_HINT_TOKENS)
             or ("database" in raw and "*" in raw and "use " in raw)
