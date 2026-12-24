@@ -1755,14 +1755,6 @@
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
     },
     {
-      "path": "server/src/apps/knowledge/repositories/memory_documents/phase2/candidates.rs",
-      "site": "distill_tenant",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8",
-      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
       "path": "server/src/apps/knowledge/services/memory_models.rs",
       "site": "impl Models::prepare",
       "kind": "tx-owner",
