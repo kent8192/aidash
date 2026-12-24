@@ -496,6 +496,7 @@ pub trait ToolOperations: Send + Sync {
 	/// [`RECORDED_CALLS`](aidash_domain::tool::conductor::RECORDED_CALLS) operation changes.
 	async fn conducted(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_operation: &str,
 		_input: Value,
 		_key: &str,

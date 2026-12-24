@@ -29,6 +29,7 @@ pub trait Tool: Send + Sync {
 	/// See `ExecutionTool::recorded`.
 	async fn recorded(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_context: &ToolContext,
 		_input: Value,
 		_key: &str,
@@ -118,10 +119,17 @@ impl Tool for Builtin {
 	fn replay_safe(&self) -> bool {
 		self.0.replay_safe()
 	}
-	async fn recorded(&self, ctx: &ToolContext, input: Value, key: &str) -> Result<CallRecord> {
+	async fn recorded(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		ctx: &ToolContext,
+		input: Value,
+		key: &str,
+	) -> Result<CallRecord> {
 		let operations = crate::apps::execution::repositories::tools::Operations(ctx.clone());
 		self.0
 			.recorded(
+				outside,
 				&aidash_application::tools::ToolContext {
 					operations: &operations,
 					run: &ctx.run,

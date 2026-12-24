@@ -1093,17 +1093,16 @@ impl WorkerAuthority {
 	/// What the record of the call `key` says after its outcome was lost (ADR 0258).
 	pub(crate) async fn call_record(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		op: &str,
 		input: &Value,
 		key: &str,
 	) -> Result<CallRecord> {
-		let mut slot = self.access.write().await;
-		let lease = slot.active_mut()?;
-		lease.set_node(run.node.clone());
-		let mut access = Access::under_lease(slot.active_ref()?).await?;
-		let found = call_receipt(&mut access, run, op, input, key).await;
-		Ok(match access.finish(found).await? {
+		let mut phase = self.phase(outside).await?;
+		phase.set_node(run.node.clone());
+		let found = call_receipt(&mut phase, run, op, input, key).await;
+		Ok(match phase.finish(found).await? {
 			Some(_) => CallRecord::Committed,
 			// A migration stops and prepares its Nodes before the transaction that
 			// records the call, so an absent record says nothing about them.

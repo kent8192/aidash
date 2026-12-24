@@ -291,13 +291,19 @@ impl ToolOperations for Operations {
 			.await
 			.map_err(operation_error)
 	}
-	async fn conducted(&self, op: &str, input: Value, key: &str) -> Result<CallRecord> {
+	async fn conducted(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		op: &str,
+		input: Value,
+		key: &str,
+	) -> Result<CallRecord> {
 		let home = &self.0.home;
 		let Some(authority) = home.authority.as_ref().or(home.receiver.as_ref()) else {
 			return Ok(CallRecord::Unknown);
 		};
 		authority
-			.call_record(&self.0.run, op, &input, key)
+			.call_record(outside, &self.0.run, op, &input, key)
 			.await
 			.map_err(operation_error)
 	}

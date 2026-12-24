@@ -3,7 +3,7 @@ use super::access::Lease;
 use crate::apps::execution::models::invocation_records::result_uncertain;
 use crate::apps::{execution::models::HumanRequest, workspaces::models::Message};
 use crate::database::lock_order::{self, GatewayLock, LockKey, LockMode, LockResource};
-use crate::{Error, Result, authorization::access::Access};
+use crate::{Error, Result, authorization::access::Access, database::native};
 use aidash_domain::memory::Bank;
 use reinhardt::{
 	core::exception::Error as FrameworkError,
@@ -773,6 +773,20 @@ pub(crate) fn current<'a>(
 							.late(),
 							Some("status"),
 						)
+						.await?;
+						// A finished call whose outcome is unknown is still an uncertain
+						// effect. The lock above holds these rows.
+						let unknown: Option<String> = native::query_scalar(
+							// orm-query-exception: `result_uncertain` is a JSONB condition
+							&Query::select()
+								.column(Alias::new("status"))
+								.from(Alias::new("invocations"))
+								.and_where(Expr::col("run_id").eq(Expr::value(id)))
+								.and_where(result_uncertain())
+								.limit(1)
+								.to_string(PostgresQueryBuilder),
+						)
+						.scalar_optional(&mut *lease.tx())
 						.await?;
 						if effects.len() > max_visits
 							|| unknown.is_some() || effects.iter().any(|effect| {
