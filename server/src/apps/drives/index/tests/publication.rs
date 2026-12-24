@@ -1,6 +1,5 @@
 //! Isolation, recovery and visibility at the public cache boundary.
 use super::*;
-use crate::database::fixture::PoolFixture as _;
 use crate::database::leased_settlement::{SettlementClock, SettlementPolicy};
 use crate::database::test_root;
 

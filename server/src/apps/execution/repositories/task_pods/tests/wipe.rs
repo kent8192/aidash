@@ -1,7 +1,6 @@
 //! Scratch generation and ticket changes during manifest reads and writes.
 use super::*;
 use crate::apps::execution::repositories::task_pods::publication::fixtures;
-use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use aidash_application::ports::blob_store::{BlobReader, BlobStore, PutResult};
 use sha2::Sha256;

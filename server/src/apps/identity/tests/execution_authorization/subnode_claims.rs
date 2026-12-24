@@ -3,7 +3,6 @@
 //! The permission check reads the Subnode and the claim locks it, after the Task
 //! and the Run. These tests run with the lock order enforced.
 use super::*;
-use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::lock_order::{self, LockKey, LockMode, LockResource};
 use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
 

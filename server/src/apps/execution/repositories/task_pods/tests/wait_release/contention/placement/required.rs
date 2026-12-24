@@ -3,7 +3,6 @@
 use super::super::super::super::settle_trees;
 use super::super::super::pending_checkpoint;
 use super::*;
-use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 
 #[derive(Clone, Copy, Debug)]

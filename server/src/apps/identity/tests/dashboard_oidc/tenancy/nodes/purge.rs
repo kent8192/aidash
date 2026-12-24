@@ -2,7 +2,6 @@
 use super::*;
 use aidash_server::apps::identity::services::node_purge;
 use aidash_server::capabilities::services::core::{Profile, Runtime};
-use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 
 fn fixture_bytes(file: Uuid) -> Vec<u8> {

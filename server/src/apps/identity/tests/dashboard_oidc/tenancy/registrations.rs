@@ -3,7 +3,6 @@
 use super::*;
 use aidash_capability::InMemorySigner;
 use aidash_domain::nodes::DeploymentKeyId;
-use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

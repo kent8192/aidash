@@ -3,7 +3,6 @@
 use super::*;
 use aidash_server::apps::identity::services::tenant_purge;
 use aidash_server::database::classification::{self, TABLES};
-use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use std::collections::BTreeMap;
 

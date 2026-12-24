@@ -11,8 +11,6 @@ use crate::apps::knowledge::{
 		local,
 	},
 };
-use crate::database::fixture::AccessFixture as _;
-use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use aidash_domain::{
 	Task, TaskStatus,
