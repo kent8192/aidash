@@ -416,7 +416,7 @@ impl PendingObject {
 		self.written = self
 			.written
 			.checked_add(bytes.len() as u64)
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Internal("the written byte count overflowed".into()))?;
 		if self.written > self.size {
 			return Err(Error::Conflict("OBJECT_SIZE_CHANGED".into()));
 		}
@@ -451,7 +451,9 @@ impl PendingObject {
 
 	fn require_tenant(&self, tenant: &str) -> Result<()> {
 		if tenant != self.tenant {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		Ok(())
 	}
@@ -1413,7 +1415,9 @@ impl Runtime {
 						let digest = hash.parse().map_err(|_| {
 							Error::Conflict("invalid object ownership intent".into())
 						})?;
-						let tenant = intent["tenant"].as_str().ok_or(Error::Forbidden)?;
+						let tenant = intent["tenant"].as_str().ok_or(Error::Internal(
+							"an object ownership intent has no Tenant".into(),
+						))?;
 						if !super::blob_fencing::try_lock_digest(tx, tenant, hash).await?
 							|| super::blob_fencing::deleting(tx, tenant, hash).await?
 						{

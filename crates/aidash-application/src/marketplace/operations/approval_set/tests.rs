@@ -1,6 +1,7 @@
 use super::super::tests::DeploymentAdministratorFixture;
 use super::*;
 use crate::marketplace::installations::tests::validation;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::identity::Principal;
 
 async fn selection() -> (DeploymentAdministratorFixture, ApprovalSet) {
@@ -91,7 +92,7 @@ async fn missing_dependency_and_ordinary_subject_do_not_receive_implicit_approva
 		});
 	assert!(matches!(
 		approve_and_activate(&mut scope, &validation(), &input, "aidash://node").await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	assert_eq!(scope.approvals.len(), 0);
 	let (mut scope, input) = selection().await;
@@ -102,7 +103,7 @@ async fn missing_dependency_and_ordinary_subject_do_not_receive_implicit_approva
 	scope.approving = None;
 	assert!(matches!(
 		approve_and_activate(&mut scope, &validation(), &input, "aidash://node").await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
 	));
 	assert_eq!(scope.inner.calls.len(), 0);
 }

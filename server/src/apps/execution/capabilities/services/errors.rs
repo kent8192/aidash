@@ -42,6 +42,12 @@ impl reinhardt::http::Middleware for CapabilityErrors {
 					aidash_application::ports::capabilities::execution_pod::RunnerTimeout::CODE
 						.into();
 			}
+			// A typed tool refusal names its own code (#2199, ADR 0258).
+			if value["tool_refusal"] == true
+				&& let Some(code) = value["code"].as_str()
+			{
+				error.code = code.into();
+			}
 			// A decision that came too late says who decided first and how
 			// (ADR 0135).
 			if value["code"] == "approval_already_decided" {
@@ -101,5 +107,32 @@ mod tests {
 			"Runner route /v2/previews/start did not answer within 75 seconds"
 		);
 		assert_eq!(body["error"]["retryable"], false);
+	}
+
+	struct RefusedCall;
+
+	#[async_trait::async_trait]
+	impl Handler for RefusedCall {
+		async fn handle(&self, _request: Request) -> ViewResult<Response> {
+			let error = aidash_application::Error::from(
+				aidash_domain::capabilities::faults::PodFault::IdempotencyConflict,
+			);
+			Ok(crate::Error::from(error).http_response())
+		}
+	}
+
+	#[tokio::test]
+	async fn capability_error_answers_a_typed_refusal_with_its_own_code() {
+		let request = Request::builder()
+			.uri("/api/executions/run/shell")
+			.build()
+			.unwrap();
+		let response = CapabilityErrors
+			.process(request, Arc::new(RefusedCall))
+			.await
+			.unwrap();
+		assert_eq!(response.status.as_u16(), 400);
+		let body: Value = serde_json::from_slice(&response.body).unwrap();
+		assert_eq!(body["error"]["code"], "idempotency_conflict");
 	}
 }

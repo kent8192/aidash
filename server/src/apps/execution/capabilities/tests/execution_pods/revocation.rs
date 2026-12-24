@@ -100,10 +100,7 @@ async fn a_removed_member_reads_no_image_and_no_saved_tree(#[future] pod: Pod) {
 		);
 		image.await.unwrap().expect_err("the image is withheld")
 	};
-	assert!(
-		matches!(refused, aidash_server::Error::Forbidden),
-		"{refused:?}"
-	);
+	assert!(refused.is_forbidden(), "{refused:?}");
 
 	let (status, refused) = p.post(&search, listing).await;
 	assert_ne!(status, 200, "{refused}");

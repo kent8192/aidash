@@ -431,7 +431,7 @@ fn skill_read_fits_utf8_chunks_to_the_remaining_request_budget() {
 		request_window,
 		remaining_calls: 0,
 	};
-	let chars = super::fit_skill_read_chars(&context, &call, &output, budget).unwrap();
+	let chars = fit_skill_read_chars(&context, &call, &output, budget).unwrap();
 	assert!(chars > 0 && chars < 5000);
 	let result = super::skill_read_result(&output, chars);
 	let end = result["next_offset"].as_u64().unwrap() as usize;
@@ -445,7 +445,7 @@ fn skill_read_fits_utf8_chunks_to_the_remaining_request_budget() {
 			<= request_window
 	);
 	assert!(
-		super::fit_skill_read_chars(
+		fit_skill_read_chars(
 			&context,
 			&call,
 			&output,
@@ -487,7 +487,7 @@ fn skill_read_can_fit_one_character_when_the_deferred_envelope_cannot_fit() {
 	let request_window = 10_000;
 	let request_tokens = request_window - one_character_growth;
 	assert!(request_tokens + deferred_growth > request_window);
-	let chars = super::fit_skill_read_chars(
+	let chars = fit_skill_read_chars(
 		&context,
 		&call,
 		&output,
@@ -554,7 +554,7 @@ fn thread_read_chunks_fit_remaining_complete_request_budget() {
 	let request_window = window - 8192;
 	let allowed = request_window - 2 * super::TOOL_EVENT_RESERVE;
 	let request_tokens = request_window - 4_000;
-	let chars = super::fit_thread_read_chars(
+	let chars = fit_thread_read_chars(
 		&context,
 		&call,
 		&output,
@@ -623,7 +623,7 @@ fn thread_read_fit_uses_the_persisted_request_window() {
 	.unwrap();
 	let request_window = 24_000;
 	let request_tokens = request_window - 2_000;
-	let chars = super::fit_thread_read_chars(
+	let chars = fit_thread_read_chars(
 		&context,
 		&call,
 		&output,
@@ -665,7 +665,7 @@ fn workspace_observation_fit_includes_the_adjusted_call_and_following_events() {
 			"result":output
 		})),
 	);
-	assert!(super::workspace_observation_event_fits(
+	assert!(observation_event_fits(
 		&context,
 		&call,
 		1,
@@ -674,7 +674,7 @@ fn workspace_observation_fit_includes_the_adjusted_call_and_following_events() {
 		request_window,
 		remaining_calls
 	));
-	assert!(!super::workspace_observation_event_fits(
+	assert!(!observation_event_fits(
 		&context,
 		&call,
 		1,
@@ -884,7 +884,7 @@ fn zero_length_envelope_is_checked_before_deferring_a_read() {
 	let zero = super::thread_read_result(&output, 16000, 0, 0);
 	assert_eq!(zero["deferred"], true);
 	assert!(
-		super::fit_thread_read_chars(
+		fit_thread_read_chars(
 			&context,
 			&call,
 			&output,
@@ -918,7 +918,7 @@ fn referenced_run_message_requires_every_record_chunk() {
 		typed_event(serde_json::json!({
 			"kind":"tool",
 			"call":{"id":"read-message","name":"workspace_read","arguments":{"kind":"message","id":id}},
-			"result":{"kind":"message","id":id,"encoding":"json","offset":offset,"total_chars":6,"content":content,"next_offset":next}
+			"result":{"status":"done","data":{"kind":"message","id":id,"encoding":"json","offset":offset,"total_chars":6,"content":content,"next_offset":next}}
 		}))
 	};
 	let mut context = aidash_domain::context::Context::default();
@@ -1072,7 +1072,7 @@ fn renamed_record_tool_retains_message_coverage_and_required_read_behavior() {
 	));
 	let event = aidash_domain::context::ContextEvent::tool(
 		call,
-		serde_json::json!({"kind":"message", "id":id, "encoding":"json", "offset":0, "content":"😀界", "total_chars":2, "next_offset":null}),
+		serde_json::json!({"status":"done", "data":{"kind":"message", "id":id, "encoding":"json", "offset":0, "content":"😀界", "total_chars":2, "next_offset":null}}),
 	);
 	assert_eq!(
 		super::message_read_range_for(&contract, &event),
@@ -1101,4 +1101,77 @@ fn zero_optional_message_quota_still_delivers_one_required_reference_per_step() 
 	let next = super::run_message_page(&inputs, 1, 0, true).unwrap();
 	assert_eq!(next.entries, [(1, true)]);
 	assert!(!next.has_more);
+}
+
+/// The event the fit helpers below measure: the receipt as it is.
+fn raw_event(
+	call: &aidash_domain::provider::ToolCall,
+	output: serde_json::Value,
+) -> crate::Result<aidash_domain::context::ContextEvent> {
+	Ok(aidash_domain::context::ContextEvent::tool(
+		call.clone(),
+		output,
+	))
+}
+
+fn fit_thread_read_chars(
+	context: &aidash_domain::context::Context,
+	call: &aidash_domain::provider::ToolCall,
+	output: &serde_json::Value,
+	budget: super::ThreadReadFitBudget,
+) -> crate::Result<Option<usize>> {
+	super::fit_tool_result(
+		context,
+		call,
+		"max_chars",
+		budget,
+		0,
+		|chars| super::thread_read_result(output, budget.requested, budget.offset, chars),
+		&raw_event,
+	)
+}
+
+fn fit_skill_read_chars(
+	context: &aidash_domain::context::Context,
+	call: &aidash_domain::provider::ToolCall,
+	output: &serde_json::Value,
+	budget: super::ThreadReadFitBudget,
+) -> Option<usize> {
+	super::fit_tool_result(
+		context,
+		call,
+		"max_chars",
+		budget,
+		1,
+		|chars| super::skill_read_result(output, chars),
+		&raw_event,
+	)
+	.unwrap()
+}
+
+fn observation_event_fits(
+	context: &aidash_domain::context::Context,
+	call: &aidash_domain::provider::ToolCall,
+	limit: usize,
+	output: &serde_json::Value,
+	request_tokens: usize,
+	request_window: usize,
+	remaining_calls: usize,
+) -> bool {
+	super::tool_result_fits(
+		context,
+		call,
+		"limit",
+		limit,
+		output.clone(),
+		&raw_event,
+		super::ThreadReadFitBudget {
+			requested: limit,
+			offset: 0,
+			request_tokens,
+			request_window,
+			remaining_calls,
+		},
+	)
+	.unwrap()
 }

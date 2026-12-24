@@ -91,7 +91,9 @@ impl Scope<'_> {
 	async fn home_registration(&mut self) -> Result<Option<NodeRegistration>> {
 		let run = self.run.metadata();
 		let Ok(home) = NodeAddress::parse(&run.home_node) else {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::Internal(
+				"the stored Home Node of a Run does not parse".into(),
+			));
 		};
 		let access = self.access.active_mut()?;
 		let tenant = access.identity.tenant.clone();
@@ -211,7 +213,9 @@ impl AgentToolScope for Scope<'_> {
 			return Ok(None);
 		}
 		if row.state != "active" {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			));
 		}
 		let members = SubnodeMemberRecord::objects()
 			.filter(SubnodeMemberRecord::field_tenant().eq(tenant))
@@ -223,7 +227,9 @@ impl AgentToolScope for Scope<'_> {
 			.map_err(reinhardt::core::exception::Error::from)
 			.map_err(crate::Error::from)?;
 		if members.is_empty() {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			));
 		}
 		let mut allowance = serde_json::from_value(row.allowance.0)?;
 		let mut routed = None;
@@ -302,7 +308,9 @@ impl AgentToolScope for Scope<'_> {
 			return match request {
 				None => Ok(None),
 				// A Home that asks for tools but that no registration names is not accepted.
-				Some(_) => Err(aidash_application::Error::Forbidden),
+				Some(_) => Err(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				)),
 			};
 		};
 		Ok(Some(OwnedRemoteToolLists {

@@ -1,8 +1,10 @@
 //! Worker effects retain their producer, delegated creator and admitted credential.
 use crate::authorization::visibility::provenance::ReadBlock;
 use crate::{Error, Result, ports::authorization::worker_tasks::WorkerTaskScope};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	NewTask, RunMetadata, Task,
+	coordination::task::TaskRefusal,
 	federation::Delegation,
 	generation::requests::Assignment,
 	identity::execution::{CreatedTaskOrigin, TaskOrigin},
@@ -11,10 +13,8 @@ use aidash_domain::{
 use uuid::Uuid;
 /// A missing task and a task the Run may not see read the same, so the model cannot probe for
 /// the existence of either.
-pub fn task_not_visible(task: Uuid) -> Error {
-	Error::Refused(format!(
-		"task {task} was not found or is not visible to this Run"
-	))
+pub fn task_not_visible() -> Error {
+	Error::ToolRefused(TaskRefusal::NotVisible.refused())
 }
 /// Why the calling Run may not read a Task it created itself (#1058).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,9 +62,7 @@ pub fn own_task_refused(task: Uuid, refusal: &OwnTaskRefusal) -> Error {
 			"a read it depends on is refused; the check did not say which".into()
 		}
 	};
-	Error::Refused(format!(
-		"task {task} was created by this Run, but {what}. Retrying will not change this"
-	))
+	Error::ToolRefused(TaskRefusal::OwnTaskUnreadable { task, words: what }.refused())
 }
 fn require_member(members: Option<&[EntityRef]>, run: &RunMetadata) -> Result<()> {
 	let caller = EntityRef {
@@ -72,7 +70,7 @@ fn require_member(members: Option<&[EntityRef]>, run: &RunMetadata) -> Result<()
 		version: run.agent_version.clone(),
 	};
 	if members.is_some_and(|members| !members.contains(&caller)) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	Ok(())
 }
@@ -116,7 +114,7 @@ pub async fn assign(
 ) -> Result<Assignment> {
 	let members = subnode_members(scope, run).await?;
 	if scope.task_thread(task).await? != Some(run.thread_id) {
-		return Err(task_not_visible(task));
+		return Err(task_not_visible());
 	}
 	let assignment = scope
 		.assign(task, policy, reason, members.as_deref(), draft)
@@ -149,7 +147,11 @@ pub async fn create_task(
 	let thread = scope.thread(run.thread_id).await?;
 	scope.require(&thread, "task.create").await?;
 	scope.related_tasks(run.thread_id, input).await?;
-	let creator = scope.subjects().last().ok_or(Error::Forbidden)?.clone();
+	let creator = scope
+		.subjects()
+		.last()
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::WrongScope))?
+		.clone();
 	let task = scope
 		.create_task(run.thread_id, input, &creator, key)
 		.await?;
@@ -168,9 +170,7 @@ pub async fn create_task(
 		},
 	};
 	if actual != expected {
-		return Err(Error::Refused(
-			"a task from an earlier attempt of this call has a different origin, so it cannot be reused; calling task_create again creates a new task".into(),
-		));
+		return Err(Error::ToolRefused(TaskRefusal::OriginDiffers.refused()));
 	}
 	Ok(task)
 }
@@ -184,19 +184,19 @@ pub async fn delegate(
 	// A Run delegates on its own Node, which a Tool transport may still name by
 	// the bare Deployment id.
 	if !run.is_local(scope.node_id()) || !aidash_domain::nodes::names_home(node, &run.home_node) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	let node = run.home_node.as_str();
 	let members = subnode_members(scope, run).await?;
 	if let Some(members) = &members
 		&& !members.contains(agent)
 	{
-		return Err(Error::Refused(
-			"Subnode delegation target is not a member".into(),
+		return Err(Error::ToolRefused(
+			TaskRefusal::DelegationTargetNotMember.refused(),
 		));
 	}
 	if scope.task_thread(task).await? != Some(run.thread_id) {
-		return Err(task_not_visible(task));
+		return Err(task_not_visible());
 	}
 	// The Run's own Task says why it cannot be read (#1058); any other Task
 	// reads the same whether missing or hidden.
@@ -204,14 +204,14 @@ pub async fn delegate(
 		match scope.own_task_read(task).await {
 			Ok(Ok(record)) => record,
 			Ok(Err(refusal)) => return Err(own_task_refused(task, &refusal)),
-			Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {
-				return Err(task_not_visible(task));
+			Err(Error::ForbiddenBecause(_)) => {
+				return Err(task_not_visible());
 			}
 			Err(error) => return Err(error),
 		}
 	} else {
 		scope.task_read(task).await.map_err(|error| match error {
-			Error::Forbidden | Error::ForbiddenBecause(_) => task_not_visible(task),
+			Error::ForbiddenBecause(_) => task_not_visible(),
 			error => error,
 		})?
 	};
@@ -227,8 +227,8 @@ pub async fn delegate(
 		if existing.subject_chain != expected
 			|| existing.credential_id != scope.identity().credential_id
 		{
-			return Err(Error::Refused(
-				"the task was already delegated under a different authority".into(),
+			return Err(Error::ToolRefused(
+				TaskRefusal::DelegatedUnderOtherAuthority.refused(),
 			));
 		}
 		if members.is_some() {

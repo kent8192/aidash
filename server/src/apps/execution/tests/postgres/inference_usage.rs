@@ -403,7 +403,7 @@ async fn dispatch_does_not_wait_for_the_workers_own_run_references(
 	let (store, url, schema) = _store_fixture.parts();
 	let token = Uuid::new_v4();
 	let run = leased_run(&store, token).await;
-	let mut authority = store.pool.fixture_driver().begin().await.unwrap();
+	let _authority = store.pool.fixture_driver().begin().await.unwrap();
 	let mut authority = store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	aidash_server::database::lock_order::query_one(
 		&mut *authority,

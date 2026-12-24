@@ -3,6 +3,7 @@
 use super::{final_completion::running, *};
 use crate::apps::execution::repositories::task_pods::publication::fixtures;
 use aidash_application::tenancy::TenancyScope;
+use aidash_domain::agent_result::PodNotice;
 use aidash_domain::deliverable::Completion;
 use serde_json::{Value, json};
 use std::{
@@ -259,7 +260,7 @@ impl Rig {
 			.unwrap()
 	}
 
-	async fn start(&self, stint: Uuid) -> Vec<String> {
+	async fn start(&self, stint: Uuid) -> Vec<PodNotice> {
 		stint::start_task(&self.store, self.task, "acme", stint)
 			.await
 			.unwrap()
@@ -383,13 +384,13 @@ async fn rebase_pins_until_the_outbox_stops_the_idle_pod_and_saves_a_copy(
 	rig.advance_base(&first.base_manifest).await;
 
 	let first_stint = Uuid::new_v4();
-	assert_eq!(rig.start(first_stint).await, [stint::RUNNER_PIN_NOTICE]);
+	assert_eq!(rig.start(first_stint).await, [PodNotice::RunnerPin]);
 	assert_eq!(rig.layer().await.base_version_id, before.base_version_id);
 	assert!(calls.lock().unwrap().is_empty());
 	rig.dispatch().await;
-	assert_eq!(rig.start(first_stint).await, [stint::RUNNER_PIN_NOTICE]);
+	assert_eq!(rig.start(first_stint).await, [PodNotice::RunnerPin]);
 	// The copy is saved, but its Checkpoint Tree is still being built.
-	assert_eq!(rig.start(Uuid::new_v4()).await, [stint::TREE_PIN_NOTICE]);
+	assert_eq!(rig.start(Uuid::new_v4()).await, [PodNotice::TreePin]);
 	assert_eq!(rig.layer().await.base_version_id, before.base_version_id);
 	super::settle_trees(&rig.store).await;
 	let notices = rig.start(Uuid::new_v4()).await;
@@ -426,18 +427,18 @@ async fn a_runner_refusal_pins_the_stint_and_the_next_stint_retries(
 	rig.advance_base(&first.base_manifest).await;
 	let stint = Uuid::new_v4();
 
-	assert_eq!(rig.start(stint).await, [stint::RUNNER_PIN_NOTICE]);
+	assert_eq!(rig.start(stint).await, [PodNotice::RunnerPin]);
 	assert!(calls.lock().unwrap().is_empty());
 	rig.dispatch().await;
 	assert_eq!(rig.pod().await.state, "running");
 	assert_eq!(rig.layer().await.base_version_id, before.base_version_id);
 	let attempted = calls.lock().unwrap().len();
 	assert!(attempted > 0);
-	assert_eq!(rig.start(stint).await, [stint::RUNNER_PIN_NOTICE]);
+	assert_eq!(rig.start(stint).await, [PodNotice::RunnerPin]);
 	assert_eq!(calls.lock().unwrap().len(), attempted);
 
 	rig.lose(&first).await;
-	assert_eq!(rig.start(Uuid::new_v4()).await, [stint::RUNNER_PIN_NOTICE]);
+	assert_eq!(rig.start(Uuid::new_v4()).await, [PodNotice::RunnerPin]);
 	assert_eq!(
 		rig.layer().await.space_ancestor_id,
 		before.space_ancestor_id
@@ -569,7 +570,7 @@ async fn a_stowed_layer_is_rebased_from_its_saved_copy(#[future] database: Datab
 	let before = rig.layer().await;
 	rig.advance_base(&first.base_manifest).await;
 
-	assert_eq!(rig.start(Uuid::new_v4()).await, [stint::TREE_PIN_NOTICE]);
+	assert_eq!(rig.start(Uuid::new_v4()).await, [PodNotice::TreePin]);
 	super::settle_trees(&rig.store).await;
 	let notices = rig.start(Uuid::new_v4()).await;
 
@@ -577,8 +578,10 @@ async fn a_stowed_layer_is_rebased_from_its_saved_copy(#[future] database: Datab
 	// Fold also wrote: the Rebase sees the conflict and keeps the Task pinned.
 	assert_eq!(notices.len(), 1, "{notices:?}");
 	assert!(
-		notices[0].starts_with(
-			"Task Layer remains pinned to its previous Space Base. Conflicts: dir/file"
+		matches!(
+			&notices[0],
+			PodNotice::RebaseConflicts { paths }
+				if paths.iter().any(|path| path.starts_with("dir/file"))
 		),
 		"{notices:?}"
 	);

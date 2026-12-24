@@ -9,6 +9,7 @@ use crate::{
 		pod_operations::PodContext,
 	},
 };
+use aidash_domain::capabilities::faults::PodFault;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -82,9 +83,10 @@ async fn require_owned(
 	{
 		Ok(())
 	} else {
-		Err(Error::NotFound(format!(
-			"Background process unavailable: {operation_id}"
-		)))
+		Err(PodFault::ProcessUnavailable {
+			id: operation_id.into(),
+		}
+		.into())
 	}
 }
 
@@ -98,13 +100,14 @@ pub async fn log(
 ) -> Result<Value> {
 	let stream = input.stream.unwrap_or_else(|| "stdout".into());
 	if !matches!(stream.as_str(), "stdout" | "stderr") {
-		return Err(Error::Invalid("stream must be stdout or stderr".into()));
+		return Err(PodFault::InvalidLogStream.into());
 	}
 	let limit = input.limit.unwrap_or(65_536);
 	if limit == 0 || limit > LOG_BYTES {
-		return Err(Error::Invalid(format!(
-			"limit must be between 1 and {LOG_BYTES}"
-		)));
+		return Err(PodFault::InvalidLogLimit {
+			maximum: LOG_BYTES as u64,
+		}
+		.into());
 	}
 	require_owned(outside, context, run_id, &input.operation_id).await?;
 	let request = LogRequest {

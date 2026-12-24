@@ -6,6 +6,7 @@ use aidash_application::{
 	Result,
 	ports::authorization::records::{ChildSummaryScope, ChildTaskRecord, ThreadRecordScope},
 };
+use aidash_domain::coordination::team::TeamToolRefusal;
 use aidash_domain::{Event, Message, Task, Thread, ThreadSnapshot, policy::Resource};
 use async_trait::async_trait;
 use reinhardt::query::{
@@ -37,12 +38,13 @@ crate::native_record!(AttachmentRecordRow {
 	sha256,
 	description
 });
-const CREATOR_THREAD_BOUNDARY: &str = "That record is in the Thread of the Agent that created this Subnode, which members cannot read. Ask the creator to put what you need in the Task or the Subnode Workspace. Do not repeat this call.";
-
 pub(crate) fn wrong_thread(kind: &str, id: Uuid) -> crate::Error {
-	crate::Error::Invalid(format!(
-		"{kind} {id} is not in the Thread this call reads. Pass the thread_id of a Subnode this Run created or a member of your Task Plan. Do not repeat this call unchanged."
-	))
+	crate::Error::ToolRefused(
+		TeamToolRefusal::RecordOutsideThread {
+			words: format!("{kind} {id}"),
+		}
+		.refused(),
+	)
 }
 
 /// Describe the immediate creator boundary using only the existence of the
@@ -93,7 +95,7 @@ pub(crate) async fn in_creator_thread(
 }
 
 pub(crate) fn creator_thread_boundary() -> crate::Error {
-	crate::Error::Invalid(CREATOR_THREAD_BOUNDARY.into())
+	crate::Error::ToolRefused(TeamToolRefusal::RecordInCreatorThread.refused())
 }
 
 #[async_trait]
@@ -147,7 +149,9 @@ impl ThreadRecordScope for Reads<'_> {
 	}
 	async fn missing_record(&mut self, kind: &str, id: Uuid) -> Result<aidash_application::Error> {
 		let Some(member_thread) = self.tool_thread else {
-			return Ok(aidash_application::Error::Forbidden);
+			return Ok(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			));
 		};
 		let error = if in_creator_thread(self.access, member_thread, kind, id).await? {
 			creator_thread_boundary()

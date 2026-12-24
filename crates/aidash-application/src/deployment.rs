@@ -1,5 +1,6 @@
 //! Deployment observations for Deployment Administrators, independent of HTTP and cluster clients.
 use crate::{Error, Result, ports::DeploymentObserver};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{deployment::DeploymentStatus, identity::Principal};
 use std::sync::Arc;
 
@@ -25,7 +26,7 @@ impl DeploymentObservations {
 
 	pub async fn status(&self, principal: &Principal) -> Result<DeploymentStatus> {
 		if !matches!(principal, Principal::DeploymentAdministrator) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed));
 		}
 		let Some(observer) = &self.observer else {
 			return Ok(DeploymentStatus::disabled());

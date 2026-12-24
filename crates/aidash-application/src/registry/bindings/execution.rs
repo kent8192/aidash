@@ -5,6 +5,7 @@ use crate::{
 	tools::{agent_plugin::pinned_tools, validate_arguments},
 };
 use aidash_domain::registry::bindings::builtin_agents::optional_tool;
+use aidash_domain::tool::KnowledgeRefusal;
 use aidash_domain::{
 	Run,
 	provider::ToolSpec,
@@ -72,7 +73,7 @@ impl BindingResolver for PinnedResolver {
 					crate::authorization::refusal_note::scoped(self.authority.check(run, binding))
 						.await;
 				match check {
-					Err(Error::Forbidden | Error::ForbiddenBecause(_)) => continue,
+					Err(Error::ForbiddenBecause(_)) => continue,
 					result => result?,
 				}
 			} else {
@@ -142,6 +143,13 @@ struct BoundTool {
 }
 #[async_trait]
 impl ExecutionTool for BoundTool {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		self.inner.agent_result(receipt, replay_safe)
+	}
 	fn connection_scopes(&self) -> Vec<String> {
 		self.inner.connection_scopes()
 	}
@@ -191,6 +199,16 @@ impl ExecutionTool for BoundTool {
 		let mut narrowed = input.clone();
 		self.binding.narrow.apply(&mut narrowed).ok()?;
 		self.inner.concurrent_call(&narrowed)
+	}
+	async fn recorded(
+		&self,
+		outside: &mut crate::OutsideTx,
+		run: &Run,
+		input: Value,
+		key: &str,
+	) -> Result<CallRecord> {
+		let admitted = self.admit(outside, run, input).await?;
+		self.inner.recorded(outside, run, admitted, key).await
 	}
 	async fn admit(
 		&self,
@@ -261,7 +279,9 @@ pub fn validate_bound_input(binding: &ResolvedBinding, input: &Value) -> Result<
 					.as_str()
 					.is_some_and(aidash_domain::registry::rules::valid_digest)
 			{
-				return Err(Error::Invalid("INVALID_SKILL_DIGEST".into()));
+				return Err(Error::ToolRefused(
+					KnowledgeRefusal::SkillDigestInvalid.boxed(),
+				));
 			}
 		}
 	}
@@ -389,6 +409,14 @@ struct ProviderOwnedTool {
 }
 #[async_trait]
 impl ExecutionTool for ProviderOwnedTool {
+	// Never called: the model provider runs these inside inference.
+	fn agent_result(
+		&self,
+		receipt: Value,
+		_replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		aidash_domain::agent_result::AgentResult::Done { data: receipt }
+	}
 	fn replay_safe(&self) -> bool {
 		false
 	}

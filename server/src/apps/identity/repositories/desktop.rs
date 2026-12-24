@@ -292,7 +292,9 @@ pub(crate) async fn consent(
 	if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(config.public_origin)
 		|| digest(&input.csrf) != session.csrf_hash
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	}
 	let callback = f
 		.store
@@ -429,8 +431,12 @@ pub(crate) async fn exchange(
 							browser_session,
 							identity_id,
 							session_id,
-							u32::try_from(policy.absolute).map_err(|_| Error::Forbidden)?,
-							u32::try_from(policy.idle).map_err(|_| Error::Forbidden)?,
+							u32::try_from(policy.absolute).map_err(|_| {
+								Error::Internal("the sign-in lifetime of the account policy does not fit 32 bits".into())
+							})?,
+							u32::try_from(policy.idle).map_err(|_| {
+								Error::Internal("the sign-in lifetime of the account policy does not fit 32 bits".into())
+							})?,
 						)
 						.await?
 						.to_string(),
@@ -512,7 +518,8 @@ pub(super) async fn lock_identity(tx: &mut Transaction, id: Uuid, lock: LockMode
 		&["issuer", "last_valid_at", "disabled_at"],
 	)
 	.await?;
-	let (issuer, valid, disabled) = validity.ok_or(Error::Forbidden)?;
+	let (issuer, valid, disabled) = validity
+		.ok_or_else(|| Error::ForbiddenBecause(aidash_domain::ForbiddenReason::AuthorityChanged))?;
 	if let Some(policy) = tx.pool().dashboard_policy() {
 		policy.require_identity(&issuer)?;
 	}

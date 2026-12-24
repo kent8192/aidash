@@ -3,6 +3,7 @@ use crate::{
 	Error, Result,
 	ports::authorization::journals::{GrantJournalScope, ReadJournalScope, ReadMembership},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	ThreadSnapshot,
 	provenance::{Content, ContentKind, Ledger, shows},
@@ -20,7 +21,7 @@ pub async fn track_snapshot(
 		(Some(run), None) => ReadMembership::Run(run),
 		(None, Some(grant)) => ReadMembership::RemoteGrant(grant),
 		(None, None) => return Ok(()),
-		(Some(_), Some(_)) => return Err(Error::Forbidden),
+		(Some(_), Some(_)) => return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope)),
 	};
 	let mut sources: BTreeSet<(String, Uuid)> = snapshot
 		.tasks
@@ -115,11 +116,9 @@ fn filter_sources_by_ledger(ledger: &Ledger, sources: &mut BTreeSet<(String, Uui
 pub async fn grant_reads_visible(scope: &mut dyn GrantJournalScope, grant: Uuid) -> Result<bool> {
 	match scope.remote_semantic_sources(grant).await {
 		Ok(()) => {}
-		Err(
-			Error::Forbidden
-			| Error::ForbiddenBecause(_)
-			| Error::RemoteSemantic(Failure::Invalidated),
-		) => return Ok(false),
+		Err(Error::ForbiddenBecause(_) | Error::RemoteSemantic(Failure::Invalidated)) => {
+			return Ok(false);
+		}
 		Err(error) => return Err(error),
 	}
 	let mut pending = vec![];
@@ -154,7 +153,7 @@ pub async fn track_tasks(
 		(Some(run), None) => ReadMembership::Run(run),
 		(None, Some(grant)) => ReadMembership::RemoteGrant(grant),
 		(None, None) => return Ok(()),
-		(Some(_), Some(_)) => return Err(Error::Forbidden),
+		(Some(_), Some(_)) => return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope)),
 	};
 	let mut sources: Vec<(String, Uuid)> = tasks.iter().map(|id| ("task".into(), *id)).collect();
 	if let ReadMembership::Run(run) = membership {

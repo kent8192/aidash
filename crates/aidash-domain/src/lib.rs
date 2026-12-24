@@ -1,6 +1,7 @@
 //! Business models, authorization rules, and state invariants.
 pub mod accounts;
 pub mod agent_plugin;
+pub mod agent_result;
 pub mod app_api;
 pub mod approval_rules;
 pub mod apps;
@@ -12,6 +13,7 @@ pub mod collections;
 pub mod conductor_request;
 pub mod conductor_wait;
 pub mod context;
+pub mod coordination;
 pub mod data_protection;
 pub mod decision;
 pub mod deliverable;
@@ -78,6 +80,10 @@ pub enum Error {
 	/// A rule refused the operation. The message never names the reason.
 	#[error("forbidden")]
 	ForbiddenBecause(ForbiddenReason),
+	/// A rule refused a tool call before it had any effect, with the text an Agent reads
+	/// (#2199). After an effect, a tool returns a receipt that names the refusal instead.
+	#[error("{}", .0.message())]
+	ToolRefused(Box<tool::ReceiptRefusal>),
 }
 
 impl Error {

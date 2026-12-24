@@ -1,5 +1,6 @@
 use super::*;
 use crate::ports::catalog_review::{ApprovalSnapshot, InstalledRevision};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{marketplace::Installation, nodes::NodeAddress, registry::Projection};
 use rstest::rstest;
 use serde_json::json;
@@ -155,7 +156,7 @@ impl ApprovalReviewScope for Fixture {
 	}
 	async fn require_read(&mut self, entry: &Entry) -> Result<()> {
 		if self.unreadable.contains(&key(&entry.id, &entry.version)) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 		}
 		Ok(())
 	}
@@ -631,7 +632,7 @@ async fn a_plan_accepts_a_partial_subset_and_rejects_an_item_this_principal_cann
 	let only_writer = submission(&review_writer, &["writer"]);
 	assert!(matches!(
 		plan(&review_writer, &only_writer),
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	fixture.cannot_approve.clear();
 	let review = review(&mut fixture, &reference("writer")).await.unwrap();
@@ -919,7 +920,7 @@ async fn hidden_consumer_is_not_disclosed_and_blocks_its_dependency() {
 	);
 	assert!(matches!(
 		plan(&result, &submission(&result, &["m"])),
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 }
 
@@ -1087,7 +1088,7 @@ async fn only_a_readable_playbook_in_an_approvers_review_exposes_the_full_docume
 	scope.unreadable.insert(key("reports", "1.0.0"));
 	assert!(matches!(
 		review(&mut scope, &root).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	));
 }
 

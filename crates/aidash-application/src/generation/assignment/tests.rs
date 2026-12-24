@@ -3,6 +3,7 @@ use crate::{
 	generation::test_support, ports::generation::assignment::GenerationAssignmentScope,
 	ports::registry::CoreToolCatalog,
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	approval_rules::{ApprovalKind, ApprovalMode, ApprovalRule, RuleEffect, RuleTarget, Settings},
 	capabilities::CoreCapabilities,
@@ -608,7 +609,10 @@ async fn task_origin_rejects_wrong_creator_or_unproven_chain(
 	)
 	.await;
 	if wrong_creator || narrowed {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
+		));
 		assert!(!scope.calls().iter().any(|c| c == "policy.lock"));
 	} else {
 		assert!(result.is_ok())
@@ -668,7 +672,7 @@ async fn current_admission_denials_prevent_policy_and_quota_access(
 			}
 		))
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	let state = repo.scope.state.lock().unwrap();
 	assert_eq!(
@@ -740,7 +744,10 @@ async fn exact_generation_retry_checks_current_visibility_without_spending_quota
 	if visible {
 		assert_eq!(generated(result.unwrap()).id, Uuid::from_u128(1));
 	} else {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
+		));
 	}
 	assert_eq!(scope.calls().last().unwrap(), "visible");
 	assert!(scope.effects.is_empty());
@@ -1137,7 +1144,7 @@ async fn disabled_policy_cannot_create_after_live_checks(validation: DefinitionV
 			&validation
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	assert!(!scope.calls().iter().any(|c| c == "depth" || c == "insert"));
 }
@@ -1332,7 +1339,10 @@ async fn a_deny_rule_or_dont_ask_refuses_the_request_without_reserving_anything(
 	)
 	.await;
 
-	assert!(matches!(result, Err(Error::Forbidden)));
+	assert!(matches!(
+		result,
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+	));
 	assert!(scope.effects.is_empty());
 }
 #[rstest]
@@ -1423,7 +1433,7 @@ async fn subnode_assignment_reuses_only_members_and_never_generates(
 			Some(&members)
 		)
 		.await,
-		Err(Error::Refused(_))
+		Err(Error::ToolRefused(ref refusal)) if *refusal == aidash_domain::coordination::task::TaskRefusal::NoMemberMatches.refused()
 	));
 	assert!(no_match.effects.is_empty());
 }
@@ -1505,7 +1515,7 @@ async fn a_draft_cannot_pick_a_component_the_policy_does_not_allow(
 			Some(&draft(vec![outside])),
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	assert!(!scope.effects.contains(&"insert".to_owned()));
 }
@@ -1556,7 +1566,13 @@ async fn a_remote_runs_assignment_never_selects_another_node(
 	.await;
 	// `names_home` also accepts the bare Deployment of the Thread's Node, which is
 	// still the Home's own Deployment.
-	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+	assert!(
+		matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
+		),
+		"{result:?}"
+	);
 }
 
 #[rstest]

@@ -1,5 +1,8 @@
 use super::*;
-use crate::{registry::bindings::BindingOrigin, tool::ToolEffect};
+use crate::{
+	registry::bindings::BindingOrigin,
+	tool::{Settles, ToolEffect},
+};
 use serde_json::json;
 
 #[test]
@@ -25,8 +28,13 @@ fn provider_versions_lifecycle_and_facts_cannot_be_relabelled() {
 fn only_a_descriptors_read_only_declaration_lifts_the_tool_call_approval() {
 	for (replay, effect, approval, safe) in [
 		("read_only", ToolEffect::ReadOnly, false, true),
-		("idempotent", ToolEffect::Idempotent, true, true),
-		("unsafe", ToolEffect::Unsafe, true, false),
+		(
+			"idempotent",
+			ToolEffect::Idempotent(Settles::Person),
+			true,
+			true,
+		),
+		("unsafe", ToolEffect::Unsafe(Settles::Person), true, false),
 	] {
 		let descriptor = ToolDescriptor {
 			registry_deployment: "aidash://node-a".into(),
@@ -206,13 +214,13 @@ fn script_tool_descriptor_maps_replay_to_effect_and_requires_integration_tier() 
 		),
 		(
 			crate::tool::script::ScriptReplay::Idempotent,
-			ToolEffect::Idempotent,
+			ToolEffect::Idempotent(Settles::Person),
 			true,
 			true,
 		),
 		(
 			crate::tool::script::ScriptReplay::Unsafe,
-			ToolEffect::Unsafe,
+			ToolEffect::Unsafe(Settles::Person),
 			true,
 			false,
 		),
@@ -289,7 +297,10 @@ fn app_configurator_tools_map_to_core_apps_provider() {
 			);
 			assert!(!contract.behavior.tool_call_approval, "{operation}");
 		} else {
-			assert_eq!(contract.behavior.effect, ToolEffect::Unsafe, "{operation}");
+			assert!(
+				matches!(contract.behavior.effect, ToolEffect::Unsafe(_)),
+				"{operation}"
+			);
 			assert!(contract.behavior.tool_call_approval, "{operation}");
 		}
 	}

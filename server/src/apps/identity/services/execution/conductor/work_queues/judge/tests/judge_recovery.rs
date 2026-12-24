@@ -437,16 +437,21 @@ async fn lost_outcome_notices(
 	conductor: Uuid,
 	candidate: &JudgeCandidate,
 ) -> usize {
-	let about = format!(
-		"Judgment Hold (outcome unknown) for {}/{} (generation {}",
-		candidate.queue_name, candidate.item_id, candidate.exec.judge_generation
-	);
+	let item = format!(r#""item_id":"{}""#, candidate.item_id);
+	let generation = format!(r#""generation":{},"#, candidate.exec.judge_generation);
+	let named = format!(r#""generation":{}}}"#, candidate.exec.judge_generation);
 	store
 		.run_inputs(scope, conductor)
 		.await
 		.unwrap()
 		.iter()
-		.filter(|entry| entry.content.contains(&about))
+		.filter(|entry| {
+			entry
+				.content
+				.contains("Aidash notice [judgment_outcome_unknown]")
+				&& entry.content.contains(&item)
+				&& (entry.content.contains(&generation) || entry.content.contains(&named))
+		})
 		.count()
 }
 
@@ -1405,7 +1410,7 @@ async fn a_late_card_writer_cannot_settle_the_next_delivery(#[future] database: 
 			&scope,
 			old.id,
 			old.delivery,
-			&Error::Forbidden,
+			&Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible),
 			false,
 		)
 		.await
@@ -2287,7 +2292,7 @@ async fn started_judge_without_receipt_holds_reconciles_and_advances_sibling(
 	)
 	.await
 	.unwrap_err();
-	assert!(matches!(agent_err, Error::Forbidden), "{agent_err:?}");
+	assert!(agent_err.is_forbidden(), "{agent_err:?}");
 
 	// Untrusted/mismatched durable request_digest is refused.
 	let bad_digest_err = run_recovery_cli(

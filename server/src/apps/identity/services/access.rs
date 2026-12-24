@@ -694,7 +694,9 @@ impl Access {
 			.get(&self.identity.subject)
 			.is_none_or(|subject| subject.kind != aidash_domain::policy::SubjectKind::User)
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		Ok(())
 	}
@@ -1177,7 +1179,12 @@ impl Access {
 					}
 				};
 				let outcome = work(&mut access).await;
-				let silent = match (&outcome, access.named(Error::Forbidden)) {
+				let silent = match (
+					&outcome,
+					access.named(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::PolicyDenied,
+					)),
+				) {
 					(Ok(false), Error::NodeUnreachable { node, .. }) => Some(node),
 					_ => None,
 				};
@@ -1641,7 +1648,9 @@ impl Access {
 		snapshot: PolicySnapshot,
 	) -> Result<BorrowedAccess<'_>> {
 		if identity.tenant != self.identity.tenant {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let mut reader = Self::borrow(
 			self.tx.native_mut(),
@@ -1665,7 +1674,9 @@ impl Access {
 				.iter()
 				.any(|s| !super::identity::enabled(&self.snapshot, s))
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		for subject in &subjects {
 			for node in super::identity::subject_nodes(&self.snapshot, subject)? {
@@ -1681,7 +1692,9 @@ impl Access {
 				.map_err(|error| match error {
 					// A publisher's suspension is not this Run's: it stays a plain
 					// refusal rather than a pause that waits on another Account.
-					Error::AccountSuspended { .. } => Error::Forbidden,
+					Error::AccountSuspended { .. } => {
+						Error::ForbiddenBecause(aidash_domain::ForbiddenReason::AuthorityChanged)
+					}
 					error => error,
 				})?;
 		}
@@ -2043,7 +2056,9 @@ impl Access {
 			.node_resource(&name)
 			.await
 			.map_err(|error| match error {
-				Error::NotFound(_) => Error::Forbidden,
+				Error::NotFound(_) => {
+					Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible)
+				}
 				other => other,
 			})?;
 		self.require(
@@ -2197,7 +2212,9 @@ impl Access {
 			if let Some(row) = row
 				&& row.try_get::<String>("state")? != "active"
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::AuthorityChanged,
+				));
 			}
 		}
 		Ok(())
@@ -2665,13 +2682,17 @@ impl Access {
 			Verdict::SubnodeReadOnly => {
 				self.denied = true;
 				self.denial_events += 1;
-				Err(Error::Forbidden)
+				Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::SubnodeThreadReadOnly,
+				))
 			}
 			Verdict::Denied => {
 				self.denied = true;
 				self.denial_events += 1;
 				self.note_denial(resource, action);
-				Err(Error::Forbidden)
+				Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				))
 			}
 		}
 	}
@@ -2689,8 +2710,14 @@ impl Access {
 	) -> Error {
 		use aidash_domain::semantic::Failure;
 		match reason {
-			Failure::Authority => self.named_since(mark, Error::Forbidden),
-			Failure::Invalidated => match self.named_since(mark, Error::Forbidden) {
+			Failure::Authority => self.named_since(
+				mark,
+				Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied),
+			),
+			Failure::Invalidated => match self.named_since(
+				mark,
+				Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied),
+			) {
 				silent @ Error::NodeUnreachable { .. } => silent,
 				_ => Error::RemoteSemantic(Failure::Invalidated),
 			},
@@ -2735,7 +2762,7 @@ impl Access {
 				.flatten(),
 		};
 		match (&error, silent) {
-			(Error::Forbidden | Error::ForbiddenBecause(_), Some(node)) => Error::NodeUnreachable {
+			(Error::ForbiddenBecause(_), Some(node)) => Error::NodeUnreachable {
 				node: node.clone(),
 				after_effect: false,
 			},
@@ -2897,8 +2924,7 @@ impl Access {
 			let refused = finisher.denied()
 				|| matches!(
 					result,
-					Err(Error::Forbidden
-						| Error::ForbiddenBecause(_)
+					Err(Error::ForbiddenBecause(_)
 						| Error::AuthorityRefused(_)
 						| Error::RemoteExecutionRefused(_)
 						| Error::ResumeBlocked(_)
@@ -3000,7 +3026,7 @@ impl AuditFinisher {
 			.then(|| self.unavailable_peers.first())
 			.flatten();
 		match (&error, silent) {
-			(Error::Forbidden | Error::ForbiddenBecause(_), Some(node)) => Error::NodeUnreachable {
+			(Error::ForbiddenBecause(_), Some(node)) => Error::NodeUnreachable {
 				node: node.clone(),
 				after_effect: false,
 			},
@@ -3240,7 +3266,7 @@ impl Access {
 	pub(crate) async fn classify_row(&mut self, outcome: Result<bool>) -> Result<RowVisibility> {
 		match outcome {
 			Ok(true) => Ok(RowVisibility::Visible),
-			Ok(false) | Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
+			Ok(false) | Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
 				Ok(match self.take_row_silence() {
 					Some(node) => RowVisibility::Unconfirmed(node),
 					None => RowVisibility::Hidden,

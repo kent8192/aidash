@@ -77,7 +77,7 @@ async fn run_scoped<T, E: Send>(
 	// Any error makes the scope roll back; the caller gets the exact one kept here.
 	let roll_back = |error| {
 		*inner_error.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
-		crate::Error::Forbidden
+		crate::Error::Internal("the scoped work was rolled back".into())
 	};
 	let result = match outside {
 		Some(outside) => {

@@ -287,7 +287,9 @@ pub(crate) async fn require_fresh_run(
 	.fetch_one(&mut *tx)
 	.await?;
 	if raw.metadata.control != RunControl::Active || raw.metadata.phase.is_terminal() {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		));
 	}
 	require_admission_open(tx, run).await?;
 	let cancelled: Option<bool> = crate::database::native::query_scalar(
@@ -301,7 +303,9 @@ pub(crate) async fn require_fresh_run(
 	.scalar_optional(tx)
 	.await?;
 	if cancelled == Some(true) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		));
 	}
 	Ok(())
 }
@@ -325,7 +329,9 @@ pub(crate) async fn require_fresh_task(
 		task.status,
 		TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::Abandoned
 	) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		));
 	}
 	Ok(())
 }
@@ -548,7 +554,9 @@ async fn stop_generation(f: &Federation, job: &NodeCancellationJob) -> Result<bo
 					let request =
 						crate::generation::lifecycle::load(tx, &job.tenant, job.work_id).await?;
 					if request.node.as_str() != job.node {
-						return Err(Error::Forbidden);
+						return Err(Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::WrongScope,
+						));
 					}
 					if !request.quota_released
 						|| matches!(

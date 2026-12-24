@@ -676,14 +676,17 @@ fn retry_replays_inputs_without_reusing_a_previous_attempts_output() {
 		.insert("reader".into(), "stale".into());
 	progress.pending_notices.push(PendingItemNotice {
 		recipient: Some("reader".into()),
-		messages: vec!["corrected".into()],
+		messages: vec![aidash_domain::agent_result::NoticeText::agent("corrected")],
 		pieces: Vec::new(),
 	});
 	reset_attempt_progress(&mut progress, true);
 	assert!(progress.participant_outputs.is_empty());
 	assert!(progress.delivered_files.is_empty());
 	assert_eq!(progress.files["reader"][0].source, source);
-	assert_eq!(progress.pending_notices[0].messages, ["corrected"]);
+	assert_eq!(
+		progress.pending_notices[0].messages,
+		[aidash_domain::agent_result::NoticeText::agent("corrected")]
+	);
 	reset_attempt_progress(&mut progress, false);
 	assert!(progress.pending_notices.is_empty());
 	assert_eq!(progress.files["reader"].len(), 1);
@@ -1478,7 +1481,7 @@ async fn verify_access_scoped_post_commit(database: DatabaseFixture) {
 	.expect_err("poisoned transaction must not commit");
 	assert!(
 		poison_err.to_string().contains("cancelled")
-			|| matches!(poison_err, Error::Conflict(_) | Error::Forbidden),
+			|| matches!(poison_err, Error::Conflict(_) | Error::ForbiddenBecause(_)),
 		"unexpected poison error: {poison_err:?}"
 	);
 	assert_eq!(crate::database::provider_io::open(), 0);

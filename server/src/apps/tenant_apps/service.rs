@@ -554,7 +554,7 @@ pub(crate) async fn manages_placement(
 ) -> Result<bool> {
 	match require_manage_placement(access, scope, node).await {
 		Ok(()) => Ok(true),
-		Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => Ok(false),
+		Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => Ok(false),
 		Err(error) => Err(error),
 	}
 }

@@ -584,5 +584,7 @@ pub(crate) async fn load(
 		.map(|row| crate::database::Record::decode(&row))
 		.transpose()?
 	};
-	request.ok_or(Error::Forbidden)
+	request.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))
 }

@@ -76,11 +76,21 @@ impl GenerationPolicies for NativePolicies {
 	) -> futures_util::future::BoxFuture<'o, aidash_application::Result<()>> {
 		// Generation Policies are Tenant settings: only a Subject manages them (#484).
 		let Actor::Subject(identity) = &self.actor else {
-			return Box::pin(async { Err(aidash_application::Error::Forbidden) });
+			return Box::pin(async {
+				Err(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ActorNotAllowed,
+				))
+			});
 		};
 		match identity.tenancy() {
 			Ok(actual) if actual == *scope => {}
-			Ok(_) => return Box::pin(async { Err(aidash_application::Error::Forbidden) }),
+			Ok(_) => {
+				return Box::pin(async {
+					Err(aidash_application::Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::WrongScope,
+					))
+				});
+			}
 			Err(error) => return Box::pin(async move { Err(error.into()) }),
 		}
 		let store = &self.store;

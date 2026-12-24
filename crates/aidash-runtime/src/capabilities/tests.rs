@@ -30,7 +30,9 @@ impl OperationReconciliationRepository for Repository {
 	fn health_profile(
 		&self,
 	) -> Result<aidash_domain::capabilities::operations::runner::HealthProfile> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 	async fn snapshot(&self, _: Uuid) -> Result<Snapshot> {
 		Err(Error::Unavailable("fixture has no operations".into()))
@@ -48,10 +50,16 @@ impl OperationReconciliationRepository for Repository {
 				+ 'o,
 		>,
 	) -> futures_util::future::BoxFuture<'o, Result<()>> {
-		Box::pin(async { Err(Error::Forbidden) })
+		Box::pin(async {
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			))
+		})
 	}
 	async fn withdraw(&self, _: &mut aidash_application::OutsideTx, _: &Snapshot) -> Result<()> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 }
 #[async_trait]
@@ -71,10 +79,14 @@ impl OperationProcessingRepository for Repository {
 		Ok(vec![])
 	}
 	async fn mark_acknowledged(&self, _: Uuid) -> Result<()> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 	async fn storage_blocked(&self, _: Uuid, _: Value) -> Result<()> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 	async fn runner_request(
 		&self,
@@ -83,7 +95,9 @@ impl OperationProcessingRepository for Repository {
 		_: &str,
 		_: Option<Value>,
 	) -> Result<Value> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 }
 #[async_trait]
@@ -95,7 +109,9 @@ impl RunnerTransport for Repository {
 		_: &str,
 		_: Option<&Value>,
 	) -> Result<Value> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 }
 #[rstest]
@@ -192,19 +208,29 @@ impl ReadRecheckRepository for StuckRechecks {
 		std::future::pending().await
 	}
 	async fn check(&self, _: Target) -> Result<Outcome> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 	async fn stop_refused(&self, _: Target) -> Result<()> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 	async fn withhold(&self, _: Uuid) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 	async fn serve_again(&self, _: Uuid) -> Result<()> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 	async fn stop_unconfirmed(&self, _: Uuid) -> Result<()> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 }
 
@@ -253,18 +279,28 @@ impl ReadRecheckRepository for Repository {
 		Ok(vec![])
 	}
 	async fn check(&self, _: Target) -> Result<Outcome> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 	async fn stop_refused(&self, _: Target) -> Result<()> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 	async fn withhold(&self, _: Uuid) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 	async fn serve_again(&self, _: Uuid) -> Result<()> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 	async fn stop_unconfirmed(&self, _: Uuid) -> Result<()> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 }

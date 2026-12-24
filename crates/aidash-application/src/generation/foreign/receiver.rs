@@ -2,6 +2,7 @@
 use crate::{
 	Error, OutsideTx, Result, ports::generation::foreign::receiver::ForeignGenerationReceiver,
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	generation::{intent::Prepared, requests::Assignment},
 	registry::EntityRef,
@@ -22,7 +23,7 @@ pub async fn prepare(
 		|| intent.target_node != repository.node_id()
 		|| intent.expires_at <= repository.now()
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	let source_owned = source.to_owned();
 	let subject = intent.source_subject.clone();
@@ -87,7 +88,7 @@ pub async fn prepare(
 							let Assignment::Generated { generation } =
 								scope.create(&intent, policy).await?
 							else {
-								return Err(Error::Forbidden);
+								return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 							};
 							*generation
 						};

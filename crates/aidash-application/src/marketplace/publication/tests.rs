@@ -3,6 +3,7 @@ use crate::ports::{
 	marketplace::{DefinitionScope, DistributionScope},
 	registry::CoreToolCatalog,
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	policy::Resource,
 	registry::{Entry, Projection},
@@ -62,7 +63,7 @@ impl Fixture {
 	fn record(&mut self, action: &str) -> Result<()> {
 		self.calls.push(action.into());
 		if self.denied.as_deref() == Some(action) {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		} else {
 			Ok(())
 		}
@@ -98,13 +99,16 @@ impl DefinitionScope for Fixture {
 		self.entries
 			.get(&reference.id)
 			.cloned()
-			.ok_or(Error::Forbidden)
+			.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	}
 	async fn installation(&mut self, _: &str) -> Result<Option<Installation>> {
 		Ok(None)
 	}
 	async fn revision(&mut self, id: &str, _: i64) -> Result<Revision> {
-		self.revisions.get(id).cloned().ok_or(Error::Forbidden)
+		self.revisions
+			.get(id)
+			.cloned()
+			.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	}
 	async fn require_installation_read(&mut self, _: &Installation, _: i64) -> Result<()> {
 		self.record("installation.read")
@@ -114,7 +118,7 @@ impl DefinitionScope for Fixture {
 		self.entries
 			.get(&reference.id)
 			.cloned()
-			.ok_or(Error::Forbidden)
+			.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	}
 	async fn require_export(&mut self, _: &Entry) -> Result<()> {
 		self.record("registry.export")
@@ -372,7 +376,7 @@ async fn publication_event_failure_never_records_a_successful_replay() {
 	// Act
 	let result = publish(&mut scope, &validation(), &command(), "node").await;
 	// Assert: the caller's transaction handles rollback of the staged version.
-	assert!(matches!(result, Err(Error::Forbidden)));
+	assert!(matches!(result, Err(Error::ForbiddenBecause(_))));
 	assert_eq!(
 		scope.writes(),
 		vec!["insert_version", "event:marketplace.published"]
@@ -424,7 +428,7 @@ async fn conflicting_replay_rechecks_disclosure_before_returning_its_diagnostic(
 			matches!(result, Err(Error::Conflict(ref message)) if message == "idempotency key has different input")
 		);
 	} else {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(result, Err(Error::ForbiddenBecause(_))));
 	}
 	assert!(scope.calls.iter().any(|c| c == "marketplace.read"));
 	assert!(scope.writes().is_empty());
@@ -676,6 +680,7 @@ mod duty_templates {
 	//! every package (#1011 D4).
 	use super::*;
 	use crate::marketplace::duty_templates::{PublishTemplate, installable, publish};
+	use aidash_domain::ForbiddenReason;
 	use aidash_domain::duties::{
 		Definition,
 		scripts::{Language, Script},
@@ -775,7 +780,13 @@ mod duty_templates {
 		let mut scope = Fixture::new();
 		scope.denied = Some("marketplace.publish".into());
 		let result = publish(&mut scope, &template(), &input(), "node", now()).await;
-		assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+		assert!(
+			matches!(
+				result,
+				Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+			),
+			"{result:?}"
+		);
 		assert!(scope.writes().is_empty());
 	}
 
@@ -840,7 +851,10 @@ mod duty_templates {
 		let denied = installable(&mut scope, &key, digest, "node", now())
 			.await
 			.map(|_| ());
-		assert!(matches!(denied, Err(Error::Forbidden)), "{denied:?}");
+		assert!(
+			matches!(denied, Err(Error::ForbiddenBecause(_))),
+			"{denied:?}"
+		);
 	}
 
 	#[rstest]
@@ -968,7 +982,10 @@ mod apps {
 
 		let result = publish(&mut scope, &listing(), "Acme", Uuid::nil(), "node").await;
 
-		assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+		assert!(
+			matches!(result, Err(Error::ForbiddenBecause(_))),
+			"{result:?}"
+		);
 		assert!(scope.writes().is_empty());
 	}
 
@@ -982,7 +999,7 @@ mod apps {
 
 		scope.denied = Some("marketplace.install".into());
 		let denied = installable(&mut scope, &key, None, "node").await;
-		assert!(matches!(denied, Err(Error::Forbidden)));
+		assert!(matches!(denied, Err(Error::ForbiddenBecause(_))));
 	}
 
 	#[rstest]

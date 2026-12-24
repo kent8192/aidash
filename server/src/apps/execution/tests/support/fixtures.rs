@@ -26,6 +26,26 @@ fn relax_the_request_budget() {
 	unsafe { std::env::set_var("AIDASH_FEDERATION_HOME_TIMEOUT_SECONDS", "120") };
 }
 
+/// What a tool itself said in a stored result: the `data` of a success, or the words an
+/// error quotes (an object when a refused receipt was quoted whole, `{"error": …}`
+/// otherwise). An error that quotes nothing is returned as stored.
+#[allow(dead_code)] // Only suites that read a Run's tool results use it.
+pub fn tool_receipt(stored: &Value) -> Value {
+	if !aidash_domain::agent_result::is_error(stored) {
+		return aidash_domain::agent_result::payload(stored).clone();
+	}
+	let error = &stored["error"];
+	let Some(text) = error["quotes"][0]["text"].as_str() else {
+		return stored.clone();
+	};
+	match serde_json::from_str::<Value>(text) {
+		Ok(violations @ Value::Array(_)) if error["code"] == "change_not_applied" => {
+			json!({"violations": violations})
+		}
+		_ => json!({"error": text}),
+	}
+}
+
 /// Put an HTTP protocol stub behind the same mutual TLS boundary as a Runner.
 #[allow(dead_code)] // Shared by integration binaries with and without a Runner.
 pub async fn runner_stub(
@@ -2015,11 +2035,7 @@ pub async fn update_fixture_pending(
 	run: Uuid,
 	pending: reinhardt::query::SimpleExpr,
 ) {
-	use aidash_server::database::native;
-	use reinhardt::query::{
-		Expr, ExprTrait as _, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-		SimpleExpr,
-	};
+	use reinhardt::query::{Expr, ExprTrait as _, IntoIden, SimpleExpr};
 	let worker = SimpleExpr::FunctionCall(
 		"set_config".into_iden(),
 		vec![

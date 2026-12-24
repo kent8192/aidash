@@ -238,7 +238,7 @@ async fn a_disabled_identity_must_be_restored_before_it_can_receive_a_deployment
 	assert_eq!(status, 200, "{disabled}");
 	assert_eq!(disabled["id"], json!(person.identity));
 	assert!(disabled["disabled_at"].is_string());
-	assert_eq!(set(0, true).await.0, 403);
+	assert_eq!(set(0, true).await.0, 409);
 	assert_eq!(person_grants().await, (200, json!([])));
 	let restored = d
 		.as_deployment_administrator("POST", &restore, Value::Null)

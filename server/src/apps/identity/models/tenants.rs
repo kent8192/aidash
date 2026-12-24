@@ -78,7 +78,9 @@ impl Tenant {
 				.to_owned(),
 		)
 		.await?
-		.ok_or(crate::Error::Forbidden)?;
+		.ok_or(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
 		// A NULL maximum reads as `None` through `QueryRow`: the Deployment's applies.
 		let configured: Option<i64> =
 			reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner())

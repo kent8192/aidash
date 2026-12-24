@@ -522,8 +522,7 @@ async fn unavailable(
 	match startable(store, access, name).await {
 		Ok(()) => return Ok(None),
 		Err(
-			Error::Forbidden
-			| Error::ForbiddenBecause(_)
+			Error::ForbiddenBecause(_)
 			| Error::AuthorityRefused(_)
 			| Error::Refused(_)
 			| Error::NotFound(_)

@@ -50,10 +50,14 @@ impl GenerationControls for NativeControls {
 		id: Uuid,
 	) -> aidash_application::Result<bool> {
 		let Actor::Subject(identity) = &self.actor else {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		if identity.tenant != tenant {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		Access::scoped_deciding(outside, &self.runtime.store, identity, async |access| {
 			let job = crate::generation::lifecycle::load(&mut access.tx, tenant, id).await?;
@@ -84,11 +88,21 @@ impl GenerationControls for NativeControls {
 	) -> futures_util::future::BoxFuture<'o, aidash_application::Result<()>> {
 		use aidash_domain::generation::requests::Action;
 		let Actor::Subject(identity) = &self.actor else {
-			return Box::pin(async { Err(aidash_application::Error::Forbidden) });
+			return Box::pin(async {
+				Err(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ActorNotAllowed,
+				))
+			});
 		};
 		match identity.tenancy() {
 			Ok(actual) if actual == *scope => {}
-			Ok(_) => return Box::pin(async { Err(aidash_application::Error::Forbidden) }),
+			Ok(_) => {
+				return Box::pin(async {
+					Err(aidash_application::Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::WrongScope,
+					))
+				});
+			}
 			Err(error) => return Box::pin(async move { Err(error.into()) }),
 		}
 		let runtime = &self.runtime;

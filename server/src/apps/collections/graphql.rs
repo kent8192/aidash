@@ -77,13 +77,17 @@ async fn enforce_records_read<'a>(
 ) -> async_graphql::Result<RecordsCaller<'a>> {
 	if gql.scope.require_records_read().is_err() {
 		audit_records_denial(gql, "records:read", node, "undeclared_effect").await;
-		return Err(app_api_script::gql_error(Error::Forbidden));
+		return Err(app_api_script::gql_error(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		)));
 	}
 	let node_name = aidash_domain::nodes::NodeName::parse(node)
 		.map_err(|err| invalid_error(err.to_string()))?;
 	if gql.scope.require_node(&node_name).is_err() {
 		audit_records_denial(gql, "records:read", node, "placement_scope").await;
-		return Err(app_api_script::gql_error(Error::Forbidden));
+		return Err(app_api_script::gql_error(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		)));
 	}
 	Ok(RecordsCaller::app(
 		&gql.identity,
@@ -100,13 +104,17 @@ async fn enforce_records_write<'a>(
 ) -> async_graphql::Result<RecordsCaller<'a>> {
 	if gql.scope.require_records_write().is_err() {
 		audit_records_denial(gql, "records:write", node, "undeclared_effect").await;
-		return Err(app_api_script::gql_error(Error::Forbidden));
+		return Err(app_api_script::gql_error(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		)));
 	}
 	let node_name = aidash_domain::nodes::NodeName::parse(node)
 		.map_err(|err| invalid_error(err.to_string()))?;
 	if gql.scope.require_node(&node_name).is_err() {
 		audit_records_denial(gql, "records:write", node, "placement_scope").await;
-		return Err(app_api_script::gql_error(Error::Forbidden));
+		return Err(app_api_script::gql_error(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		)));
 	}
 	let selection = ctx.field();
 	let reads_existing = selection.selection_set().any(|field| match field.name() {
@@ -2503,7 +2511,10 @@ pub async fn graphql(
 	request: Request,
 ) -> ViewResult<Response> {
 	let Actor::Subject(identity) = actor else {
-		return Ok(Error::Forbidden.http_response());
+		return Ok(
+			Error::ForbiddenBecause(aidash_domain::ForbiddenReason::ActorNotAllowed)
+				.http_response(),
+		);
 	};
 	if request.body().len() > MAX_VALUE_BYTES {
 		return Ok(json_error_response(

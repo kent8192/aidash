@@ -7,6 +7,8 @@ use crate::{
 	apps::execution::{models::RunInput, services::input_ledger::closing},
 	store::Store,
 };
+use aidash_domain::agent_result::TeamNotice;
+use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::{
 	Task, TaskStatus,
 	deliverable::Completion,
@@ -358,7 +360,11 @@ pub(crate) async fn ended(
 				store,
 				&mut **tx,
 				conductor,
-				&stop,
+				&[TeamNotice::TaskOrphaned {
+					task: task.id,
+					holder: holder.to_string(),
+				}
+				.into()],
 				format!("{TEAM_NOTICE_PREFIX}orphaned:{}", task.id),
 				None,
 				team.cause(),
@@ -382,9 +388,6 @@ async fn host_return(
 	input: ConfirmedInput,
 ) -> Result<bool> {
 	let message = input.message;
-	let reference = json!({"returned_by":"host","completion_message_id":message,
-		"notice":"Ended without work_return; the host returned its last message."})
-	.to_string();
 	let max_rounds = crate::apps::identity::repositories::execution_settings::topology_max_rounds(
 		&mut **tx, tenant,
 	)
@@ -394,7 +397,6 @@ async fn host_return(
 			&mut **tx,
 			JournalChange::Routed(JournalRoute::HostReturned {
 				from: holder.into(),
-				text: reference,
 				input,
 				max_rounds: u64::from(max_rounds),
 			}),
@@ -455,7 +457,7 @@ async fn completion_attachments(
 	ids.iter()
 		.map(|id| {
 			let sha256 = found.get(id).cloned().ok_or_else(|| {
-				Error::Invalid("Completion Message attachments are unavailable".into())
+				Error::ToolRefused(CallRefusal::CompletionAttachmentsUnavailable.refused())
 			})?;
 			Ok(ConfirmedAttachment { id: *id, sha256 })
 		})

@@ -1,5 +1,6 @@
 //! Exact definition admission and discovery share current policy and inherited approval fences.
 use crate::{Error, Result, ports::catalog::CatalogScope};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	identity::catalog::{CatalogRestriction, RestrictionChange},
 	registry::{
@@ -34,7 +35,7 @@ pub async fn resolve(
 		return if reference_kind_matches(kind, &entry.kind) {
 			Ok(entry)
 		} else {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 		};
 	}
 	if !scope.lease_holds_locks() {
@@ -55,16 +56,16 @@ pub async fn resolve(
 		let admitted = match entry(scope, &EntityRef::from(candidate), action).await {
 			Ok(admitted) => admitted,
 			Err(
-				Error::Forbidden
-				| Error::ForbiddenBecause(_)
+				Error::ForbiddenBecause(_)
 				| Error::AuthorityRefused(_)
-				| Error::Refused(_),
+				| Error::Refused(_)
+				| Error::ToolRefused(_),
 			) => continue,
 			Err(error) => return Err(error),
 		};
 		match scope.check_pinned(&admitted).await {
 			Ok(()) => return Ok(admitted),
-			Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {}
+			Err(Error::ForbiddenBecause(_)) => {}
 			Err(error) => return Err(error),
 		}
 	}
@@ -94,7 +95,7 @@ fn catalog_refusal(action: &str) -> Error {
 		aidash_domain::tool::RefusalCheck::Catalog,
 		Some(action),
 	));
-	Error::Forbidden
+	Error::ForbiddenBecause(ForbiddenReason::NotVisible)
 }
 
 /// The refusal of a Tenant policy denial met while admitting a Catalog entry for `tool`'s call.
@@ -236,7 +237,7 @@ async fn current_definition(
 			.require(&resource, action)
 			.await
 			.map_err(|error| match error {
-				error @ (Error::Forbidden | Error::ForbiddenBecause(_)) => {
+				error @ Error::ForbiddenBecause(_) => {
 					tool.map_or(error, |tool| policy_refusal(tool, action))
 				}
 				error => error,
@@ -273,7 +274,7 @@ pub async fn list(scope: &mut dyn CatalogScope, search: &Search) -> Result<Vec<E
 			scope.remember(&reference);
 			match scope.check_pinned(&entry).await {
 				Ok(()) => entries.push(entry),
-				Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {}
+				Err(Error::ForbiddenBecause(_)) => {}
 				Err(error) => return Err(error),
 			}
 		}
@@ -283,7 +284,7 @@ pub async fn list(scope: &mut dyn CatalogScope, search: &Search) -> Result<Vec<E
 pub async fn get(scope: &mut dyn CatalogScope, reference: &EntityRef) -> Result<Entry> {
 	let entry = entry(scope, reference, "registry.read").await?;
 	if !stored_kinds().any(|kind| kind == entry.kind) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 	}
 	scope.check_pinned(&entry).await?;
 	Ok(entry)
@@ -454,7 +455,7 @@ pub async fn set_catalog_with_restriction(
 	scope.load_tenant(change.tenant).await?;
 	let definition = scope.definition(change.reference).await?;
 	if !aidash_domain::marketplace::installations::catalog_update_allowed(&definition) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 	}
 	set_in_with_restriction(scope, change).await
 }
