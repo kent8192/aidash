@@ -414,15 +414,19 @@ async fn a_policy_needs_a_root_record_so_tenants_are_never_created_implicitly(
 ) {
 	let d = Deployment::new(runtime, TenancyRules::of(Offering::SelfHosted)).await;
 
-	let (status, body) = d
-		.as_deployment_administrator(
-			"POST",
-			"/api/authorization/chosen-name",
-			json!({"expected_revision":0,"bundle":{"tenant":"chosen-name","subjects":{},"policies":[]}}),
-		)
-		.await;
+	// Neither the Tenant nor its policy exists: a first policy misses the root
+	// record, and a later revision misses the policy it would replace.
+	for (expected_revision, expected) in [(0, 404), (1, 409)] {
+		let (status, body) = d
+			.as_deployment_administrator(
+				"POST",
+				"/api/authorization/chosen-name",
+				json!({"expected_revision":expected_revision,"bundle":{"tenant":"chosen-name","subjects":{},"policies":[]}}),
+			)
+			.await;
 
-	assert_eq!(status, 404, "{body}");
+		assert_eq!(status, expected, "{body}");
+	}
 	assert_eq!(d.count("SELECT count(*) FROM tenants").await, 0);
 	assert_eq!(
 		d.count("SELECT count(*) FROM authorization_bundles").await,
