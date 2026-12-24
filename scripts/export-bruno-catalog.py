@@ -144,6 +144,11 @@ ADDITIONS = {
     ("POST", "/api/threads/{thread}/memory/promotions"): ("memory-promotion-create", "server/src/apps/knowledge/views/memory.rs"),
     ("GET", "/api/memory/grants"): ("memory-grants-list", "server/src/apps/knowledge/views/memory.rs"),
     ("POST", "/api/memory/grants/{grant}/unshare"): ("memory-grant-unshare", "server/src/apps/knowledge/views/memory.rs"),
+    ("GET", "/api/memory/reconciliation/supersessions"): ("memory-reconciliation-supersessions-list", "server/src/apps/knowledge/views/memory.rs"),
+    ("POST", "/api/memory/reconciliation/supersessions/{supersession}/undo"): ("memory-reconciliation-supersession-undo", "server/src/apps/knowledge/views/memory.rs"),
+    ("POST", "/api/memory/reconciliation/pins/{pin}/clear"): ("memory-reconciliation-pin-clear", "server/src/apps/knowledge/views/memory.rs"),
+    ("GET", "/api/memory/reconciliation/counter-evidence"): ("memory-reconciliation-counter-evidence-list", "server/src/apps/knowledge/views/memory.rs"),
+    ("POST", "/api/memory/reconciliation/counter-evidence/{counter_evidence}/acknowledge"): ("memory-reconciliation-counter-evidence-acknowledge", "server/src/apps/knowledge/views/memory.rs"),
 }
 # An existing method/path whose stale catalog spelling predates both normal
 # native exports. This migration is exact; arbitrary name drift still fails.
