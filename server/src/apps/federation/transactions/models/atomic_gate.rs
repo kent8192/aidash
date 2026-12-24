@@ -48,14 +48,20 @@ impl AtomicGate {
 			.await
 			.map_err(pending)?;
 		crate::database::limits::restore(&mut *tx, previous).await?;
+		// Every writer of the row holds the lock just taken, so this one has
+		// nothing to wait for. A reservation already holds its targets, which
+		// rank after the row, and must not wait here (ADR 0256).
+		let resource = crate::database::lock_order::LockResource::AtomicGate;
+		let keys = vec![crate::database::lock_order::LockKey::Text(
+			"singleton".into(),
+		)];
+		let behavior = crate::database::lock_order::late_in(&mut *tx, resource, &keys).await?;
 		let row = crate::database::lock_order::queries::query_optional_model::<Self>(
 			&mut *tx,
-			crate::database::lock_order::LockResource::AtomicGate,
-			vec![crate::database::lock_order::LockKey::Text(
-				"singleton".into(),
-			)],
+			resource,
+			keys,
 			crate::database::lock_order::LockMode::Update,
-			None,
+			behavior,
 			Query::select()
 				.expr(Expr::asterisk())
 				.from(Alias::new(Self::table_name()))
