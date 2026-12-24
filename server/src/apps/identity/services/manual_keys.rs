@@ -18,7 +18,7 @@ use aidash_domain::{
 	nodes::{DeploymentId, NodeAddress, NodeName},
 	tenancy::TenantName,
 };
-use reinhardt::db::backends::TransactionExecutor;
+use reinhardt::db::backends::{Row, TransactionExecutor};
 use serde_json::json;
 
 pub struct ManualKeys {
@@ -52,18 +52,27 @@ impl ManualKeys {
 			Actor::DeploymentAdministrator => Err(Error::Forbidden),
 			actor => TenantAdministrations { runtime: f.clone() }.run(actor, origin, &tenant, async |administrator| {
 				f.store.control_pool.atomic(&administrator.scope()?, async |tx| {
-					let snapshot = administrator.lock(tx, false).await?;
+					// The Node's name and the record rank before the
+					// administrator's own rows (ADR 0256).
+					let snapshot = administrator.lock_policy(tx, false).await?;
+					nodes::lock_tenant(tx, &tenant).await?;
+					node_recovery::hold_name(tx, &tenant, node.as_str()).await?;
+					let locked = if change.is_some() {
+						Some(records::record(tx, &owner, true).await?)
+					} else { None };
+					let snapshot = administrator.hold(tx, snapshot).await?;
 					let writing = change.is_some();
 					let resource = if writing { source.to_string() } else { node.to_string() };
 					let attributes = if writing {
 						json!({"node":node.as_str(),"source_node":source.to_string(),"source_deployment":source.deployment.as_str()})
 					} else { json!({"node":node.as_str()}) };
-					administrator.require(tx, &snapshot,
+					let audit = administrator.authorize(&snapshot,
 						if writing { rules::NODE_REGISTRATION_UPDATE } else { rules::NODE_REGISTRATION_READ },
-						&resource, attributes).await?;
-					nodes::lock_tenant(tx, &tenant).await?;
+						&resource, attributes)?;
 					registration_owner(tx, &f.config.deployment, &tenant, &node, &source).await?;
-					apply(tx, &owner, change.as_ref(), &AdministrationActor::TenantAdministrator(administrator.clone())).await
+					let status = apply(tx, &owner, locked, change.as_ref(), &AdministrationActor::TenantAdministrator(administrator.clone())).await?;
+					administrator.append(tx, vec![audit]).await?;
+					Ok(status)
 				}).await
 			}).await,
 		}
@@ -104,10 +113,15 @@ async fn registration_owner(
 async fn apply(
 	tx: &mut dyn TransactionExecutor,
 	owner: &ReceivingKeyOwner,
+	locked: Option<Option<Row>>,
 	change: Option<&KeyChange>,
 	by: &AdministrationActor,
 ) -> Result<ReceivingKeyStatus> {
-	let status = records::control(tx, owner, change).await?;
+	let record = match locked {
+		Some(record) => record,
+		None => records::record(tx, owner, false).await?,
+	};
+	let status = records::control(tx, owner, record, change).await?;
 	if let Some(change) = change {
 		let ReceivingKeyOwner::Registration {
 			tenant,

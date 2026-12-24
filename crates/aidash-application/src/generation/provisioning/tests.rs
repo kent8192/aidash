@@ -439,14 +439,11 @@ impl GenerationActivationScope for Session {
 		point(&self.state, &format!("catalog:{}:{action}", reference.id)).await?;
 		Ok(self.state.lock().unwrap().spec.template.clone())
 	}
-	async fn transition(
-		&mut self,
-		_: &Request,
-		status: &str,
-		actor: &str,
-		reason: &str,
-	) -> Result<()> {
-		Session::transition(self, status, actor, reason).await
+	async fn activate(&mut self, _: &Request, actor: &str, reason: &str) -> Result<()> {
+		Session::transition(self, "ACTIVE", actor, reason).await
+	}
+	async fn announce_active(&mut self, _: &Request) -> Result<()> {
+		self.effect("announce").await
 	}
 	async fn delegate(&mut self, task: Uuid, reference: &EntityRef) -> Result<()> {
 		assert_eq!(task, Uuid::from_u128(2));
@@ -516,6 +513,7 @@ async fn activation_rechecks_authority_and_publishes_the_pinned_spec_in_one_scop
 			"catalog_history",
 			"transition:ACTIVE:registered approved definition",
 			"delegate",
+			"announce",
 			"activation_commit"
 		]
 	);

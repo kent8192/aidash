@@ -1451,8 +1451,9 @@ pub(crate) async fn admit_thread_with_preloaded(
 	// Thread retrieval is another admitted provider consumer, even when the
 	// Agent's own Model uses an environment source. Lock the index generation
 	// with the Run admission so configuration cannot change while pins are made.
+	// A transaction that hands out a second Task finds it late.
 	if let Some(index) =
-		crate::apps::knowledge::models::SemanticIndexe::locked(tx, thread, false).await?
+		crate::apps::knowledge::models::SemanticIndexe::locked_late(tx, thread, false).await?
 	{
 		let spec = index.configuration()?;
 		let built_in = spec.embedding == aidash_application::embedding::default_embedding_config();

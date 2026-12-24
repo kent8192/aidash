@@ -519,6 +519,11 @@ pub(crate) struct Access {
 	/// Threads confirmed non-conducted in this transaction so repeated checks
 	/// skip re-locking `threads` after higher-ranked locks are held.
 	plain_threads: BTreeSet<Uuid>,
+	/// The checks answer what a page shows and no write follows, so they lock
+	/// neither the Thread nor its Subnode.
+	shown: bool,
+	/// The check begins a claim, which holds the Subnode itself.
+	claiming: bool,
 	pub tx: AccessTransaction,
 	pub identity: SubjectIdentity,
 	pub snapshot: PolicySnapshot,
@@ -1557,6 +1562,8 @@ impl Access {
 			dependency_frontier: None,
 			recheck_threads: Default::default(),
 			plain_threads: Default::default(),
+			shown: false,
+			claiming: false,
 			wire,
 			node_id: node.to_owned(),
 			node: None,
@@ -1824,6 +1831,8 @@ impl Access {
 			dependency_frontier: None,
 			recheck_threads: Default::default(),
 			plain_threads: Default::default(),
+			shown: false,
+			claiming: false,
 			wire: lease.wire.clone(),
 			node_id: lease.node_id.clone(),
 			node: lease.node.clone(),
@@ -1902,6 +1911,7 @@ impl Access {
 		self.walking_run = None;
 		self.recheck_threads.clear();
 		self.plain_threads.clear();
+		self.shown = false;
 		self.walk_root = None;
 		self.recheck_owner = None;
 		self.dependency_frontier = None;
@@ -2115,17 +2125,24 @@ impl Access {
 	/// User mutations hold a shared Subnode lock until their transaction commits;
 	/// dissolution takes the exclusive lock. A Run's writes are not checked here
 	/// (see `decide`): each path that writes for a Run must call
-	/// `subnodes::require_writable` first in its own transaction.
+	/// `subnodes::require_writable` first in its own transaction. `work` is the
+	/// Task or Run written to, which ranks before the Subnode (ADR 0256).
 	pub(crate) async fn ensure_thread_writable(
 		&mut self,
 		thread: Uuid,
 		action: &str,
+		work: Option<&Resource>,
 	) -> Result<()> {
 		use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 		if !self.plain_threads.contains(&thread) {
-			match crate::apps::workspaces::repositories::conducted::check(&mut self.tx, thread)
-				.await?
-			{
+			let state = if self.shown {
+				crate::apps::workspaces::repositories::conducted::shown(&mut self.tx, thread)
+					.await?
+			} else {
+				crate::apps::workspaces::repositories::conducted::check(&mut self.tx, thread)
+					.await?
+			};
+			match state {
 				crate::apps::workspaces::repositories::conducted::ThreadState::Plain => {
 					self.plain_threads.insert(thread);
 				}
@@ -2150,27 +2167,123 @@ impl Access {
 		)
 		.scalar_optional(self.tx.native_mut())
 		.await?;
-		if let Some(subnode_id) = subnode_id
-			&& let Some(row) = lock_order::query_optional(
-				self.tx.native_mut(),
-				LockResource::Subnodes,
-				vec![LockKey::Uuid(subnode_id)],
-				LockMode::Share,
-				None,
-				Query::select()
-					.column(Alias::new("state"))
-					.from(Alias::new("subnodes"))
-					.and_where(Expr::col("tenant").eq(self.identity.tenant.clone()))
-					.and_where(Expr::col("id").eq(Expr::value(subnode_id)))
-					.to_owned(),
-				None,
-			)
-			.await?
-		{
-			let state: String = row.try_get("state")?;
-			if state != "active" {
+		if let Some(subnode_id) = subnode_id {
+			// orm-query-exception: the same statement also locks the row
+			let state = Query::select()
+				.column(Alias::new("state"))
+				.from(Alias::new("subnodes"))
+				.and_where(Expr::col("tenant").eq(self.identity.tenant.clone()))
+				.and_where(Expr::col("id").eq(Expr::value(subnode_id)))
+				.to_owned();
+			// A claim holds the Subnode itself, in its place among its own locks,
+			// and checks the state and the members again there.
+			let row = if self.shown || self.claiming {
+				crate::database::native::query(&state.to_string(PostgresQueryBuilder))
+					.fetch_optional(self.tx.native_mut())
+					.await?
+			} else {
+				if let Some(work) = work {
+					self.hold_work(work).await?;
+				}
+				lock_order::late::query_optional(
+					self.tx.native_mut(),
+					LockResource::Subnodes,
+					vec![LockKey::Uuid(subnode_id)],
+					LockMode::Share,
+					state,
+				)
+				.await?
+			};
+			if let Some(row) = row
+				&& row.try_get::<String>("state")? != "active"
+			{
 				return Err(Error::Forbidden);
 			}
+		}
+		Ok(())
+	}
+
+	/// Locks the Task that a write works on, or whose Run it works on, and then
+	/// the Runs of that Task. The write locks some of them after its permission
+	/// check, which holds the Subnode by then (ADR 0256). Rows this transaction
+	/// holds already keep the lock they have.
+	async fn hold_work(&mut self, work: &Resource) -> Result<()> {
+		use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+		use reinhardt::query::Order;
+		let Ok(id) = Uuid::parse_str(&work.id) else {
+			return Ok(());
+		};
+		let tenant = self.identity.tenant.clone();
+		let tx = self.tx.native_mut();
+		let task = match work.kind.as_str() {
+			"task" => id,
+			"run" => {
+				let task: Option<Uuid> = crate::database::native::query_scalar(
+					// orm-query-exception: a model would load the Run's context
+					&Query::select()
+						.column(Alias::new("task_id"))
+						.from(Alias::new("task_executions"))
+						.and_where(Expr::col("tenant").eq(tenant.clone()))
+						.and_where(Expr::col("id").eq(Expr::value(id)))
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_optional(&mut **tx)
+				.await?;
+				let Some(task) = task else {
+					return Ok(());
+				};
+				task
+			}
+			_ => return Ok(()),
+		};
+		let key = LockKey::Uuid(task);
+		if !lock_order::is_held(tx, LockResource::Tasks, &key, LockMode::KeyShare) {
+			lock_order::late::query_optional(
+				&mut **tx,
+				LockResource::Tasks,
+				vec![key],
+				LockMode::Update,
+				// orm-query-exception: `lock_order` adds the row lock to this query
+				Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new("tasks"))
+					.and_where(Expr::col("tenant").eq(tenant.clone()))
+					.and_where(Expr::col("id").eq(Expr::value(task)))
+					.to_owned(),
+			)
+			.await?;
+		}
+		let runs: Vec<Uuid> = crate::database::native::query_scalar(
+			// orm-query-exception: a model would load the context of every Run
+			&Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("tenant").eq(tenant.clone()))
+				.and_where(Expr::col("task_id").eq(Expr::value(task)))
+				.order_by(Alias::new("id"), Order::Asc)
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_all(&mut **tx)
+		.await?;
+		for run in runs {
+			let key = LockKey::Uuid(run);
+			if lock_order::is_held(tx, LockResource::TaskExecutions, &key, LockMode::KeyShare) {
+				continue;
+			}
+			lock_order::late::query_optional(
+				&mut **tx,
+				LockResource::TaskExecutions,
+				vec![key],
+				LockMode::Update,
+				// orm-query-exception: `lock_order` adds the row lock to this query
+				Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new("task_executions"))
+					.and_where(Expr::col("tenant").eq(tenant.clone()))
+					.and_where(Expr::col("id").eq(Expr::value(run)))
+					.to_owned(),
+			)
+			.await?;
 		}
 		Ok(())
 	}
@@ -2184,15 +2297,50 @@ impl Access {
 	/// Evaluate a display hint with the current authority and no decision audit.
 	pub(crate) async fn decide_hint(&mut self, resource: &Resource, action: &str) -> Result<bool> {
 		let audit = std::mem::replace(&mut self.audit, false);
-		let result = self.decide(resource, action).await;
+		let result = self.decide_shown(resource, action).await;
 		self.audit = audit;
+		result
+	}
+
+	/// [`Self::decide`] for what a page shows: it waits for no writer of the
+	/// Thread. A write must decide again with [`Self::decide`] or
+	/// [`Self::require`].
+	pub(crate) async fn decide_shown(&mut self, resource: &Resource, action: &str) -> Result<bool> {
+		let shown = std::mem::replace(&mut self.shown, true);
+		let result = self.decide(resource, action).await;
+		self.shown = shown;
+		result
+	}
+
+	/// [`Self::allowed`] in the manner of [`Self::decide_shown`].
+	pub(crate) async fn allowed_shown(&mut self, thread: Uuid, action: &str) -> Result<bool> {
+		let shown = std::mem::replace(&mut self.shown, true);
+		let result = self.allowed(thread, action).await;
+		self.shown = shown;
+		result
+	}
+
+	/// [`Self::require`] for the check before a claim. It reads the Subnode of
+	/// the Thread without a lock, because the claim locks and checks it again
+	/// after the Task and its Runs. Nothing else may rely on this answer.
+	pub(crate) async fn require_before_claim(
+		&mut self,
+		resource: &Resource,
+		action: &str,
+	) -> Result<()> {
+		let claiming = std::mem::replace(&mut self.claiming, true);
+		let result = self.require(resource, action).await;
+		self.claiming = claiming;
 		result
 	}
 
 	/// Requires again, in the transaction that acts on it, what an earlier one
 	/// allowed and recorded. Only a refusal is recorded anew.
 	pub(crate) async fn recheck(&mut self, resource: &Resource, action: &str) -> Result<()> {
-		if self.decide_hint(resource, action).await? {
+		let audit = std::mem::replace(&mut self.audit, false);
+		let allowed = self.decide(resource, action).await;
+		self.audit = audit;
+		if allowed? {
 			return Ok(());
 		}
 		self.require(resource, action).await
@@ -2289,7 +2437,8 @@ impl Access {
 				.or_else(|| (resource.kind == "thread").then_some(resource.id.as_str()))
 				.and_then(|id| Uuid::parse_str(id).ok());
 			if let Some(thread) = thread {
-				self.ensure_thread_writable(thread, action).await?;
+				self.ensure_thread_writable(thread, action, Some(resource))
+					.await?;
 			}
 		}
 		if allowed && let Some(key) = repeat {

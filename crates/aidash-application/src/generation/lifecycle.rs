@@ -130,6 +130,29 @@ pub async fn transition(
 	}
 	let updated = scope.update_status(job, status).await?;
 	scope.history(job, status, actor, reason).await?;
+	announce(scope, job, status).await?;
+	Ok(updated)
+}
+
+/// Makes a request `ACTIVE` without its event. The delegation of its Task needs
+/// the new status and takes locks that precede those of an event (ADR 0256), so
+/// the caller sends the event with [`announce`] once it has delegated.
+pub async fn activate(
+	scope: &mut dyn GenerationLifecycleScope,
+	job: &Request,
+	actor: &str,
+	reason: &str,
+) -> Result<()> {
+	scope.update_status(job, "ACTIVE").await?;
+	scope.history(job, "ACTIVE", actor, reason).await
+}
+
+/// Sends the event of a status that a request has reached.
+pub async fn announce(
+	scope: &mut dyn GenerationLifecycleScope,
+	job: &Request,
+	status: &str,
+) -> Result<()> {
 	if job.is_local() {
 		scope
 			.event(
@@ -139,7 +162,7 @@ pub async fn transition(
 			)
 			.await?;
 	}
-	Ok(updated)
+	Ok(())
 }
 #[cfg(test)]
 mod tests;

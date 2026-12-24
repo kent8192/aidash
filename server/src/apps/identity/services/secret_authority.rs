@@ -44,6 +44,10 @@ pub(crate) fn still_a_person() -> Check {
 	})
 }
 
+/// Locks the rows a change writes. See [`Authority::require_with`].
+pub(crate) type Hold =
+	Box<dyn for<'a> FnOnce(&'a mut Transaction) -> BoxFuture<'a, Result<()>> + Send>;
+
 #[derive(Clone)]
 pub(crate) struct Authority {
 	store: crate::store::Store,
@@ -67,6 +71,18 @@ impl Authority {
 	/// now. They stay locked until `tx` ends. After a refusal `tx` can only be
 	/// rolled back.
 	pub(crate) async fn require(&self, tx: &mut Transaction) -> Result<()> {
+		self.require_with(tx, None).await
+	}
+
+	/// [`Self::require`] for a change whose rows rank before what the check may
+	/// read: an answer to a Setting Request reads its Run and Thread. `hold`
+	/// locks those rows once the caller's own are locked, and decides nothing
+	/// itself (ADR 0256).
+	pub(crate) async fn require_with(
+		&self,
+		tx: &mut Transaction,
+		hold: Option<Hold>,
+	) -> Result<()> {
 		if tx
 			.scope()
 			.and_then(|scope| scope.tenant_name())
@@ -75,6 +91,9 @@ impl Authority {
 			return Err(Error::Forbidden);
 		}
 		let snapshot = self.identity.lock_with_mode(tx, false).await?;
+		if let Some(hold) = hold {
+			hold(tx).await?;
+		}
 		let mut access = Access::borrow(
 			tx,
 			self.store.deployment.as_str(),

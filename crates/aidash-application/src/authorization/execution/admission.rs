@@ -76,7 +76,9 @@ async fn admit_pinned(
 		return Err(Error::Conflict("task is already assigned".into()));
 	}
 	if delegation {
-		scope.require(&task_resource, "task.delegate").await?;
+		scope
+			.require_before_claim(&task_resource, "task.delegate")
+			.await?;
 	}
 	scope.require_live_agent(task_id, agent).await?;
 	let node = scope.thread_node(task.thread_id).await?;
@@ -116,7 +118,9 @@ async fn admit_pinned(
 		return Err(Error::Invalid("executor must be an agent".into()));
 	}
 	scope.check_pinned_installation(&entry).await?;
-	scope.require(&task_resource, "task.execute").await?;
+	scope
+		.require_before_claim(&task_resource, "task.execute")
+		.await?;
 	let snapshot = scope.bindings(task.task_model.as_ref(), &entry).await?;
 	let config = AgentConfig::from_snapshot(&snapshot)?;
 	config.required_model()?;
@@ -208,7 +212,9 @@ async fn admit_external_pinned(
 		return Err(Error::Conflict("task is already assigned".into()));
 	}
 	if delegation {
-		scope.require(&task_resource, "task.delegate").await?;
+		scope
+			.require_before_claim(&task_resource, "task.delegate")
+			.await?;
 	}
 	scope.require_live_agent(task_id, &seat.entry).await?;
 	let node = scope.thread_node(task.thread_id).await?;
@@ -223,7 +229,9 @@ async fn admit_external_pinned(
 		return Err(Error::Invalid("executor must be an external_agent".into()));
 	}
 	scope.check_pinned_installation(&entry).await?;
-	scope.require(&task_resource, "task.execute").await?;
+	scope
+		.require_before_claim(&task_resource, "task.execute")
+		.await?;
 	// The Task's owner names its executor, as it does for an internal Agent: every
 	// later claim, transition and completion compares it with the Run's own
 	// `executor_subject`. It grants nothing. Authority stays with the requester's

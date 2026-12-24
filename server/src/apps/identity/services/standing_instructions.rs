@@ -1,12 +1,12 @@
 //! Tenant and Node Instructions (#1010) are edited by the person or their local Tenant Configurator (ADR 0151).
 use super::tenant_administration::TenantAdministrations;
 use crate::apps::identity::{
-	models::{AdministrationActor, AdministrationEvent},
+	models::{AdministrationActor, AdministrationEvent, deferred},
 	oidc::BrowserOrigin,
 	repositories::standing_instructions::{self as repository, Target},
 	serializers::standing_instructions::{Instructions, Update},
 };
-use crate::{Result, authorization::identity::Actor};
+use crate::{Result, authorization::identity::Actor, database::lock_order::LockMode};
 use aidash_domain::identity::tenant_administration::{
 	NODE_ADMINISTER, NODE_READ, TENANT_INSTRUCTIONS_UPDATE,
 };
@@ -102,6 +102,20 @@ impl TenantAdministrations {
 		let mut policy = None;
 		let result = pool
 			.atomic(&scope, async |tx| {
+				let snapshot = administrator.lock_policy(tx, false).await?;
+				let owned = deferred(
+					repository::lock_owner(
+						tx,
+						&tenant,
+						Target::Node(&node),
+						if update.is_some() {
+							LockMode::Update
+						} else {
+							LockMode::KeyShare
+						},
+					)
+					.await,
+				)?;
 				placement.lock_serving(tx, &tenant, &node).await?;
 				let snapshot = if let Some(home) = &placement.home {
 					let (snapshot, guard) = administrator
@@ -111,26 +125,24 @@ impl TenantAdministrations {
 					policy = guard;
 					snapshot
 				} else {
-					administrator.lock(tx, false).await?
+					administrator.hold(tx, snapshot).await?
 				};
 				let current =
 					crate::apps::identity::repositories::nodes::get_live(tx, &tenant, &node)
 						.await?;
 				let attributes =
 					serde_json::json!({"label": current.label, "default": current.default});
-				administrator
-					.require(
-						tx,
-						&snapshot,
-						if update.is_some() {
-							NODE_ADMINISTER
-						} else {
-							NODE_READ
-						},
-						&node,
-						attributes,
-					)
-					.await?;
+				let audit = administrator.authorize(
+					&snapshot,
+					if update.is_some() {
+						NODE_ADMINISTER
+					} else {
+						NODE_READ
+					},
+					&node,
+					attributes,
+				)?;
+				owned?;
 				if let Some(update) = update {
 					let by = AdministrationActor::TenantAdministrator(administrator.clone());
 					repository::set(
@@ -157,9 +169,11 @@ impl TenantAdministrations {
 					)
 					.await?;
 				}
-				Ok(repository::get(tx, &tenant, Target::Node(&node))
+				let instructions = repository::get(tx, &tenant, Target::Node(&node))
 					.await?
-					.into())
+					.into();
+				administrator.append(tx, vec![audit]).await?;
+				Ok(instructions)
 			})
 			.await;
 		drop(policy);

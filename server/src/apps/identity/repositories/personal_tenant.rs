@@ -55,6 +55,12 @@ pub(crate) async fn recreate(
 		{
 			return Err(Error::Conflict("the Personal Tenant is not deleted".into()));
 		}
+		// The identity `create` locks ranks before the session (ADR 0256).
+		DashboardIdentity::lock_each(
+			tx,
+			[(identity, crate::database::lock_order::LockMode::Update)],
+		)
+		.await?;
 		// The session at the write boundary: a logout committing meanwhile
 		// waits, or is seen here.
 		session.current(tx, true).await?;

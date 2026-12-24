@@ -369,8 +369,8 @@ pub(crate) async fn purge_in(
 		Some("id"),
 	)
 	.await?;
-	// Pre-lock receipts (1030) before runs (1720) in ascending ID order so
-	// multiple admissions in one purge never invert 1720 -> 1030.
+	// Pre-lock receipts (1339) before runs (1720) in ascending ID order so
+	// multiple admissions in one purge never invert 1720 -> 1339.
 	if !records.is_empty() {
 		let ids: Vec<Uuid> = records.iter().map(|record| record.id).collect();
 		crate::database::lock_order::query_all(

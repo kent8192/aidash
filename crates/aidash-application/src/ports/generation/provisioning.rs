@@ -26,15 +26,12 @@ pub trait GenerationActivationScope: GenerationPublication {
 	async fn current_policy(&mut self, job: &Request) -> Result<Policy>;
 	async fn pinned_policy(&mut self, job: &Request) -> Result<Value>;
 	async fn catalog_entry(&mut self, reference: &EntityRef, action: &str) -> Result<Entry>;
-	/// Invoke the lifecycle use case against this same authority transaction.
-	async fn transition(
-		&mut self,
-		job: &Request,
-		status: &str,
-		actor: &str,
-		reason: &str,
-	) -> Result<()>;
+	/// Makes the request `ACTIVE` in this same authority transaction, without
+	/// its event.
+	async fn activate(&mut self, job: &Request, actor: &str, reason: &str) -> Result<()>;
 	async fn delegate(&mut self, task: Uuid, agent: &EntityRef) -> Result<()>;
+	/// Sends the event of [`Self::activate`], after every lock of the delegation.
+	async fn announce_active(&mut self, job: &Request) -> Result<()>;
 }
 
 #[async_trait]

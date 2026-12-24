@@ -2745,6 +2745,7 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/execution/views/management.rs", "subnode_dissolve"): 1,
     ("server/src/apps/federation/peer/views/management.rs", "discover"): 1,
     ("server/src/apps/identity/services/execution/conductor/journal/reconcile.rs", "reconcile_subnode"): 3,
+    ("server/src/apps/identity/services/execution/testing.rs", "delegate_external"): 1,
     ("server/src/apps/identity/services/execution/testing.rs", "message_limit_in_transaction"): 1,
     ("server/src/apps/identity/services/execution/testing.rs", "recheck_admitting_run"): 1,
     ("server/src/apps/identity/services/execution/testing.rs", "replace_projected_topology"): 1,
@@ -5597,7 +5598,7 @@ def check_task_wait_entry(root):
 # Constructions of the reasonless `Error::Forbidden` left in the workspace, tests included
 # (#2075). New refusals return `Error::ForbiddenBecause(reason)`. This number only goes down:
 # a change that removes constructions lowers it by as many, and the check holds it to that.
-FORBIDDEN_BASELINE = 2629
+FORBIDDEN_BASELINE = 2628
 # These crates declare an `Error` of their own whose `Forbidden` has no reason to carry.
 OWN_ERROR_CRATES = ("enterprise/auth/", "enterprise/marketplace/")
 ERROR_ALIAS = re.compile(r"\bError\s+as\s+(\w+)")

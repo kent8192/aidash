@@ -626,9 +626,9 @@ async fn progress(
 			let thread = access.thread(m.thread_id).await?;
 			let resource = access.resource("run", m.id, thread.attributes);
 			if summary.resolvers.contains(&Resolver::RunControl)
-				&& access.decide(&resource, "run.control").await?
+				&& access.decide_shown(&resource, "run.control").await?
 				|| summary.resolvers.contains(&Resolver::SendInput)
-					&& access.decide(&resource, "run.message").await?
+					&& access.decide_shown(&resource, "run.message").await?
 				|| summary.resolvers.contains(&Resolver::DeclineCall)
 					&& m.control == aidash_domain::RunControl::Paused
 					&& raw.paused_call().is_some()

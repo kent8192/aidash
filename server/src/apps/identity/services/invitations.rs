@@ -3,19 +3,21 @@
 //! administration that does not reach into Tenant content. Opening a link
 //! spends nothing; requesting to join with it does.
 use crate::apps::identity::models::{
-	AdministrationActor, AuthorizationBundle, DashboardDeploymentAdministratorGrant,
-	DashboardIdentity, DashboardMapping, DashboardRegistrationRequest, Tenant, TenantAdministrator,
-	TenantInvitation, database_time,
+	AdministrationActor, AuthorizationBundle, AuthorizationDecision,
+	DashboardDeploymentAdministratorGrant, DashboardIdentity, DashboardMapping,
+	DashboardRegistrationRequest, Tenant, TenantAdministrator, TenantInvitation, database_time,
+	deferred,
 };
 use crate::apps::identity::oidc::{
 	BrowserOrigin, csrf_allowed, digest, random_secret, required_config, session_from_headers,
 };
-use crate::apps::identity::repositories::invitations;
+use crate::apps::identity::repositories::invitations::{self, invalid_link};
 use crate::apps::identity::serializers::invitations::{
 	InvitationLink, InvitationPreview, InvitationRequest, InvitationView, IssuedInvitation,
 };
 use crate::apps::identity::serializers::oidc::{Approval, Registration};
 use crate::authorization::identity::{Actor, SubjectIdentity};
+use crate::database::lock_order::{GatewayLock, LockMode, gateway_found_late};
 use crate::federation::Federation;
 use crate::http::validate;
 use crate::{Error, Result};
@@ -24,6 +26,7 @@ use aidash_domain::identity::tenancy::invitation;
 use aidash_domain::identity::tenant_administration::{
 	COLLECTION, INVITATION_CREATE, INVITATION_READ, INVITATION_REVOKE, REGISTRATION_APPROVE,
 };
+use aidash_domain::policy::{Decision, Evaluation};
 use http::{HeaderMap, Method};
 use reinhardt::db::orm::{AtomicTransaction, Model};
 use reinhardt::injectable;
@@ -61,34 +64,47 @@ impl Issuer {
 		}
 	}
 
-	/// Locks the policy and checks the issuer's current authority.
+	/// Locks the policy and checks the issuer's current authority. The
+	/// decisions returned are audited with [`append`] after the last lock.
 	async fn authorize(
 		&self,
 		tx: &mut AtomicTransaction,
 		tenant: &str,
 		action: &str,
 		id: &str,
-	) -> Result<crate::authorization::Snapshot> {
+	) -> Result<(crate::authorization::Snapshot, Vec<Audit>)> {
 		match self {
 			Self::DeploymentAdministrator(origin) => {
+				let snapshot =
+					deferred(AuthorizationBundle::lock_snapshot(tx, tenant, false).await)?;
 				if !Tenant::exists(tx, tenant).await? {
 					return Err(Error::NotFound("tenant".into()));
 				}
-				let snapshot = AuthorizationBundle::lock_snapshot(tx, tenant, false).await?;
+				let snapshot = snapshot?;
 				if matches!(action, INVITATION_CREATE | INVITATION_REVOKE) {
 					origin.require_deployment_administrator(tx, true).await?;
 				}
-				Ok(snapshot)
+				Ok((snapshot, Vec::new()))
 			}
 			Self::TenantAdministrator(administrator) => {
 				let snapshot = administrator.lock(tx, false).await?;
-				administrator
-					.require(tx, &snapshot, action, id, json!({}))
-					.await?;
-				Ok(snapshot)
+				let audit = administrator.authorize(&snapshot, action, id, json!({}))?;
+				Ok((snapshot, vec![audit]))
 			}
 		}
 	}
+}
+
+/// A decision to audit.
+type Audit = (Evaluation, Decision);
+
+/// Audits `decisions` about `tenant`. The audit cursor ranks after every other
+/// lock, so this comes last (ADR 0256).
+async fn append(tx: &mut AtomicTransaction, tenant: &str, decisions: Vec<Audit>) -> Result<()> {
+	for (evaluation, decision) in decisions {
+		AuthorizationDecision::append(tx, tenant, &evaluation, &decision).await?;
+	}
+	Ok(())
 }
 
 struct JoinDecision<'a> {
@@ -170,26 +186,35 @@ impl Invitations {
 			.store
 			.pool
 			.atomic(&TenancyScope::tenant(&tenant)?, async |tx| {
-				let snapshot = issuer
+				let (snapshot, mut audits) = issuer
 					.authorize(tx, &tenant, INVITATION_CREATE, COLLECTION)
 					.await?;
 				let join_directly = match (&issuer, input.join_directly) {
 					(_, Some(false)) => false,
 					(Issuer::TenantAdministrator(administrator), Some(true)) => {
-						administrator
-							.require(tx, &snapshot, REGISTRATION_APPROVE, COLLECTION, json!({}))
-							.await?;
+						audits.push(administrator.authorize(
+							&snapshot,
+							REGISTRATION_APPROVE,
+							COLLECTION,
+							json!({}),
+						)?);
 						true
 					}
 					(Issuer::TenantAdministrator(administrator), None) => {
-						administrator
-							.allowed(tx, &snapshot, REGISTRATION_APPROVE, COLLECTION, json!({}))
-							.await?
+						let audit = administrator.evaluate(
+							&snapshot,
+							REGISTRATION_APPROVE,
+							COLLECTION,
+							json!({}),
+						);
+						let allowed = audit.1.allowed;
+						audits.push(audit);
+						allowed
 					}
 					(Issuer::DeploymentAdministrator(_), _) => true,
 				};
 				let groups = invitations::proposed_groups(&snapshot.bundle, input.groups.clone())?;
-				invitations::issue(
+				let issued = invitations::issue(
 					tx,
 					&tenant,
 					groups,
@@ -197,7 +222,9 @@ impl Invitations {
 					&issuer.actor(),
 					join_directly,
 				)
-				.await
+				.await?;
+				append(tx, &tenant, audits).await?;
+				Ok(issued)
 			})
 			.await;
 		let issued = self.finish(&issuer, result).await?;
@@ -223,9 +250,10 @@ impl Invitations {
 			.store
 			.pool
 			.atomic(&TenancyScope::tenant(&tenant)?, async |tx| {
-				issuer
+				let (_, audits) = issuer
 					.authorize(tx, &tenant, INVITATION_READ, COLLECTION)
 					.await?;
+				append(tx, &tenant, audits).await?;
 				let now = database_time(tx).await?;
 				Ok(invitations::list(tx, &tenant)
 					.await?
@@ -250,10 +278,11 @@ impl Invitations {
 			.store
 			.pool
 			.atomic(&TenancyScope::tenant(&tenant)?, async |tx| {
-				issuer
+				let (_, audits) = issuer
 					.authorize(tx, &tenant, INVITATION_REVOKE, &id.to_string())
 					.await?;
 				let revoked = invitations::revoke(tx, &tenant, id, &issuer.actor()).await?;
+				append(tx, &tenant, audits).await?;
 				Ok(view(revoked, database_time(tx).await?))
 			})
 			.await;
@@ -318,13 +347,17 @@ impl Invitations {
 			.await
 	}
 
-	/// Reconstruct and lock the saved issuer's current authority, not its old session.
+	/// Reconstruct and lock the saved issuer's current authority, not its old
+	/// session. The holder's identity is locked with the issuer's, because
+	/// spending the link needs it and it ranks before the issuer's credentials
+	/// (ADR 0256). Every decision made goes to `audits`.
 	async fn invitation_approver(
 		&self,
 		tx: &mut AtomicTransaction,
 		invitation: &TenantInvitation,
 		exclusive: bool,
 		decision: &JoinDecision<'_>,
+		audits: &mut Vec<Audit>,
 	) -> Result<Option<(AdministrationActor, crate::authorization::Snapshot)>> {
 		let tenant = &invitation.tenant;
 		if invitation.issued_by_identity == Some(decision.identity) {
@@ -340,6 +373,14 @@ impl Invitations {
 				return Ok(None);
 			}
 			let snapshot = AuthorizationBundle::lock_snapshot(tx, tenant, true).await?;
+			DashboardIdentity::lock_each(
+				tx,
+				[
+					(identity, LockMode::Share),
+					(decision.identity, LockMode::Update),
+				],
+			)
+			.await?;
 			let Some((issuer, last_valid_at, disabled_at)) =
 				lock_deployment_grant(tx, identity).await?
 			else {
@@ -375,12 +416,13 @@ impl Invitations {
 			.filter(DashboardMapping::field_identity_id().eq(identity))
 			.filter(DashboardMapping::field_tenant().eq(tenant.clone()))
 			.filter(DashboardMapping::field_enabled().eq(true))
-			.order_by(&["id"])
+			// The order their credentials, and Mappings by credential, are
+			// locked in, even if links were issued from different Mappings; only
+			// the same External Identity can supply authority.
+			.order_by(&["credential_id"])
 			.all_with_db(tx)
 			.await?;
-		// Lock Mappings in ID order even if links were issued from different
-		// Mappings; only the same External Identity can supply authority.
-		let mut candidates = Vec::new();
+		let mut administrators = Vec::new();
 		for mapping in mappings {
 			let mapping_id = mapping.id;
 			let credential_id = mapping.credential_id();
@@ -390,21 +432,49 @@ impl Invitations {
 				tenant: tenant.clone(),
 				subject: mapping.subject,
 			};
-			let administrator = match TenantAdministrator::new(
+			match TenantAdministrator::new(
 				subject,
 				identity,
 				mapping_id,
 				self.runtime.config.deployment.to_string(),
 				self.runtime.config.dashboard_policy(),
 			) {
-				Ok(administrator) => Arc::new(administrator),
-				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized) => {
-					continue;
-				}
+				Ok(administrator) => administrators.push(Arc::new(administrator)),
+				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized) => {}
 				Err(error) => return Err(error),
-			};
+			}
+		}
+		let Some(first) = administrators.first() else {
+			return Ok(None);
+		};
+		let policy = first.lock_policy(tx, exclusive).await?;
+		DashboardIdentity::lock_each(
+			tx,
+			[
+				(identity, LockMode::KeyShare),
+				(decision.identity, LockMode::Update),
+			],
+		)
+		.await?;
+		// Every credential ranks before the first Mapping (ADR 0256). Whether each
+		// still acts is decided under `hold_change` below.
+		for administrator in &administrators {
+			gateway_found_late(
+				tx,
+				GatewayLock::Credential {
+					id: administrator.identity.credential_id,
+					subject: administrator.identity.subject.clone(),
+					parent: false,
+				},
+			)
+			.await?;
+		}
+		let mut candidates = Vec::new();
+		for administrator in administrators {
+			let mapping_id = administrator.mapping_id;
+			let credential_id = administrator.identity.credential_id;
 			let snapshot = match administrator
-				.lock_change(tx, exclusive, REGISTRATION_APPROVE)
+				.hold_change(tx, policy.clone(), exclusive, REGISTRATION_APPROVE)
 				.await
 			{
 				Ok(snapshot) => snapshot,
@@ -418,7 +488,7 @@ impl Invitations {
 				Err(error) => return Err(error),
 			};
 			// A credential can also exist without a Mapping. Recheck this exact
-			// Mapping under the share lock held by lock_change, even if it
+			// Mapping under the share lock held by hold_change, even if it
 			// disappeared before that lock was acquired.
 			let current = DashboardMapping::objects()
 				.filter(DashboardMapping::field_id().eq(mapping_id))
@@ -436,7 +506,6 @@ impl Invitations {
 			}
 			candidates.push((administrator, snapshot));
 		}
-		// Take all issuer locks before the authorization audit cursor.
 		candidates.sort_by_key(|(administrator, _)| {
 			(
 				Some(administrator.mapping_id) != invitation.issued_by_mapping,
@@ -444,9 +513,23 @@ impl Invitations {
 			)
 		});
 		for (administrator, snapshot) in candidates {
-			if administrator.allowed(tx, &snapshot, REGISTRATION_APPROVE, &decision.registration.to_string(),
-				json!({"identity_id": decision.identity, "subject": decision.subject, "groups": decision.groups})).await? {
-				return Ok(Some((AdministrationActor::TenantAdministrator(administrator), snapshot)));
+			let audit = administrator.evaluate(
+				&snapshot,
+				REGISTRATION_APPROVE,
+				&decision.registration.to_string(),
+				json!({
+					"identity_id": decision.identity,
+					"subject": decision.subject,
+					"groups": decision.groups,
+				}),
+			);
+			let allowed = audit.1.allowed;
+			audits.push(audit);
+			if allowed {
+				return Ok(Some((
+					AdministrationActor::TenantAdministrator(administrator),
+					snapshot,
+				)));
 			}
 		}
 		Ok(None)
@@ -558,11 +641,14 @@ impl Invitations {
 					.first()
 					.map(|m| m.subject.clone())
 					.unwrap_or_else(|| format!("user-{registration_id}"));
+				// Decisions of a refused direct join, audited after the last lock.
+				let mut audits = Vec::new();
 				if preview.join_directly && previous.len() <= 1 && admission_allowed {
-					// The issuer's check, its audit, the spent link, the request and
-					// the approval share one savepoint: a refusal anywhere in it rolls
-					// all of them back, so no allowed decision outlives an approval
-					// that did not happen. The request is then opened pending below.
+					// The issuer's check, the spent link, the request and the approval
+					// share one savepoint: a refusal anywhere in it rolls all of them
+					// back and drops the decisions, so no allowed decision outlives an
+					// approval that did not happen. The request is then opened pending
+					// below.
 					let direct = tx
 						.atomic(async |tx| {
 							self.join_directly(
@@ -580,16 +666,25 @@ impl Invitations {
 						})
 						.await;
 					match direct {
-						Ok(Some(registration)) => return Ok(registration),
-						Ok(None) => {}
+						Ok((Some(registration), decisions)) => {
+							append(tx, &input.tenant, decisions).await?;
+							return Ok(registration);
+						}
+						Ok((None, decisions)) => audits = decisions,
 						Err(error) if approval_refusal(&error) => {}
 						Err(error) => return Err(error),
 					}
 				}
-				let invitation = invitations::usable(tx, &input.tenant, &input.secret, true)
-					.await?
-					.ok_or_else(invalid_link)?;
-				invitations::redeem(tx, invitation, holder.session()?, registration_id).await
+				let registration = invitations::redeem(
+					tx,
+					&input.tenant,
+					&input.secret,
+					holder.session()?,
+					registration_id,
+				)
+				.await?;
+				append(tx, &input.tenant, audits).await?;
+				Ok(registration)
 			})
 			.await?;
 		Ok(registration.contract())
@@ -597,7 +692,8 @@ impl Invitations {
 
 	/// Spends the link on an approved request when its issuer still may approve
 	/// it. `None` leaves the link unspent for the pending path; refusals are
-	/// errors so the caller's savepoint rolls back every effect.
+	/// errors so the caller's savepoint rolls back every effect. The caller
+	/// audits the decisions returned with either answer.
 	#[allow(clippy::too_many_arguments)]
 	async fn join_directly(
 		&self,
@@ -610,7 +706,7 @@ impl Invitations {
 		registration_id: Uuid,
 		subject: String,
 		groups: BTreeSet<String>,
-	) -> Result<Option<DashboardRegistrationRequest>> {
+	) -> Result<(Option<DashboardRegistrationRequest>, Vec<Audit>)> {
 		let identity = holder.identity_id;
 		let decision = JoinDecision {
 			registration: registration_id,
@@ -618,17 +714,21 @@ impl Invitations {
 			subject: &subject,
 			groups: &groups,
 		};
+		let mut audits = Vec::new();
 		let Some((actor, snapshot)) = self
-			.invitation_approver(tx, preview, exclusive, &decision)
+			.invitation_approver(tx, preview, exclusive, &decision, &mut audits)
 			.await?
 		else {
-			return Ok(None);
+			return Ok((None, audits));
 		};
-		let invitation = invitations::usable(tx, &input.tenant, &input.secret, true)
-			.await?
-			.ok_or_else(invalid_link)?;
-		let registration =
-			invitations::redeem(tx, invitation, holder.session()?, registration_id).await?;
+		let registration = invitations::redeem(
+			tx,
+			&input.tenant,
+			&input.secret,
+			holder.session()?,
+			registration_id,
+		)
+		.await?;
 		// A direct join is bound by the current Assignable Groups for every
 		// issuer, including Deployment Administrators.
 		let assignable =
@@ -649,9 +749,11 @@ impl Invitations {
 				"the Invitation can no longer join directly".into(),
 			));
 		}
+		let person = DashboardIdentity::find(tx, identity).await?;
 		DashboardRegistrationRequest::approve_in(
 			tx,
-			registration.id,
+			registration,
+			&person,
 			Approval {
 				tenant: input.tenant.clone(),
 				subject,
@@ -660,18 +762,18 @@ impl Invitations {
 			groups,
 			&actor,
 			digest(&random_secret()),
-			self.runtime.config.dashboard_policy(),
+			self.runtime.config.dashboard_policy().as_ref(),
+			snapshot,
 			true,
-			Some(snapshot),
 		)
 		.await?;
-		DashboardRegistrationRequest::objects()
-			.filter(DashboardRegistrationRequest::field_id().eq(registration.id))
+		let approved = DashboardRegistrationRequest::objects()
+			.filter(DashboardRegistrationRequest::field_id().eq(registration_id))
 			.all_with_db(tx)
 			.await?
 			.pop()
-			.ok_or_else(invalid_link)
-			.map(Some)
+			.ok_or_else(invalid_link)?;
+		Ok((Some(approved), audits))
 	}
 }
 
@@ -735,11 +837,6 @@ async fn lock_deployment_grant(
 	)
 	.await?;
 	Ok(if enabled == Some(true) { person } else { None })
-}
-
-/// One answer for every unusable link, so it reveals nothing about why.
-fn invalid_link() -> Error {
-	Error::NotFound("invalid link".into())
 }
 
 /// A link names its Tenant, so it is read and spent in that Tenant's scope.
