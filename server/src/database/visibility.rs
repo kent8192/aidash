@@ -360,7 +360,7 @@ impl VisibilityEpoch {
 	/// Inside another unit of the same task that is looking, it fails as Stale
 	/// if an Atomic Transaction committed since that unit last looked.
 	pub async fn begin_for(
-		outside: &mut OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		store: &crate::store::Store,
 		unit: &'static str,
 	) -> Result<Self> {
@@ -368,7 +368,7 @@ impl VisibilityEpoch {
 	}
 
 	pub(crate) async fn begin_on_pool(
-		outside: &mut OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		pool: &crate::database::native::Pool,
 		unit: &'static str,
 	) -> Result<Self> {
@@ -453,7 +453,7 @@ impl VisibilityEpoch {
 	/// is waited out.
 	pub async fn resume(
 		&mut self,
-		outside: &mut OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		store: &crate::store::Store,
 	) -> Result<()> {
 		self.same_task();
@@ -498,7 +498,10 @@ impl Drop for VisibilityEpoch {
 /// resuming waits for its commit rather than meeting it at its next
 /// transaction. Nothing is held once this returns.
 #[allow(clippy::disallowed_methods)] // The gate is Deployment-wide and reads no Tenant row.
-async fn read(outside: &mut OutsideTx, pool: &crate::database::native::Pool) -> Result<i64> {
+async fn read(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &crate::database::native::Pool,
+) -> Result<i64> {
 	crate::database::native::with_disposal_fence(outside, "a visibility check", async || {
 		let mut tx = match pool.connection().begin().await {
 			Ok(tx) => tx,

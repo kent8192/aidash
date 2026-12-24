@@ -208,7 +208,10 @@ async fn scoped_receivers_keep_their_agent_without_entering_the_local_path(
 ) {
 	repository.0.lock().unwrap().remote = true;
 	let entry = if delivery_only {
-		delivery(&repository, &run.metadata()).await
+		crate::OutsideTx::test_root(async |outside| {
+			delivery(outside, &repository, &run.metadata()).await
+		})
+		.await
 	} else {
 		crate::OutsideTx::test_root(async |outside| execution(outside, &repository, &run).await)
 			.await
@@ -281,7 +284,10 @@ async fn runs_without_a_grant_never_execute(
 ) {
 	repository.0.lock().unwrap().local = false;
 	let entry = if delivery_only {
-		delivery(&repository, &run.metadata()).await
+		crate::OutsideTx::test_root(async |outside| {
+			delivery(outside, &repository, &run.metadata()).await
+		})
+		.await
 	} else {
 		crate::OutsideTx::test_root(async |outside| execution(outside, &repository, &run).await)
 			.await
@@ -310,7 +316,11 @@ async fn delivery_checks_current_authority_without_decoding_context_or_initializ
 	repository: Repository,
 	run: Run,
 ) {
-	let entry = delivery(&repository, &run.metadata()).await.unwrap();
+	let entry = crate::OutsideTx::test_root(async |outside| {
+		delivery(outside, &repository, &run.metadata()).await
+	})
+	.await
+	.unwrap();
 	assert!(!entry.remote);
 	assert_eq!(
 		repository.0.lock().unwrap().calls,
@@ -376,7 +386,13 @@ async fn every_entry_denial_stops_before_effects_and_releases_owned_authority(
 async fn a_receiver_error_never_falls_back_to_local_delivery(repository: Repository, run: Run) {
 	repository.0.lock().unwrap().failure = Some("receiver");
 	assert!(matches!(
-		delivery(&repository, &run.metadata()).await,
+		crate::OutsideTx::test_root(async |outside| delivery(
+			outside,
+			&repository,
+			&run.metadata()
+		)
+		.await)
+		.await,
 		Err(Error::Forbidden)
 	));
 	assert_eq!(repository.0.lock().unwrap().calls, vec!["receiver"]);

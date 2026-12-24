@@ -149,16 +149,13 @@ impl PeerInspectionScope for Scope {
 			));
 		}
 		let snapshot = crate::test_support::snapshot("aidash://receiver", "agent");
-		let mut entry = crate::OutsideTx::test_root(async |outside| {
-			snapshot
-				.definitions
-				.iter()
-				.find(outside, |d| d.identity.local() == *reference)
-				.await
-		})
-		.expect("admitted fixture definition")
-		.definition
-		.clone();
+		let mut entry = snapshot
+			.definitions
+			.iter()
+			.find(|d| d.identity.local() == *reference)
+			.expect("admitted fixture definition")
+			.definition
+			.clone();
 		if entry.kind == "model" {
 			entry.kind = self.model_kind.clone();
 		}
@@ -329,17 +326,14 @@ async fn a_retained_run_keeps_the_builtin_memory_of_an_earlier_release(
 	let admitted = inspect(&mut Scope::new(), "aidash://home", &input())
 		.await
 		.unwrap();
-	let mut memory = crate::OutsideTx::test_root(async |outside| {
-		admitted
-			.binding_snapshot
-			.definitions
-			.iter()
-			.find(outside, |saved| saved.identity.id == MEMORY_ID)
-			.await
-	})
-	.expect("a remote Run pins the built-in Memory")
-	.definition
-	.clone();
+	let mut memory = admitted
+		.binding_snapshot
+		.definitions
+		.iter()
+		.find(|saved| saved.identity.id == MEMORY_ID)
+		.expect("a remote Run pins the built-in Memory")
+		.definition
+		.clone();
 	let pin = |entry: &Entry| {
 		let mut pinned = admitted.clone();
 		let digest = digest(&json!(entry));

@@ -249,7 +249,12 @@ impl Store for MemoryStore {
 		entry.push(Some(key.expose_secret().to_owned()));
 		Ok(format!("{resource}/versions/{}", entry.len()))
 	}
-	async fn versions(&self, _: &str, resource: &str) -> Result<Vec<String>> {
+	async fn versions(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &str,
+		resource: &str,
+	) -> Result<Vec<String>> {
 		let versions = self.versions.lock().unwrap();
 		let entry = versions
 			.get(resource)
@@ -269,7 +274,12 @@ impl Store for MemoryStore {
 	) -> Result<()> {
 		Ok(())
 	}
-	async fn destroy(&self, _: &str, version: &str) -> Result<()> {
+	async fn destroy(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &str,
+		version: &str,
+	) -> Result<()> {
 		let (resource, n) = version.rsplit_once("/versions/").unwrap();
 		let n: usize = n.parse().unwrap();
 		if let Some(entry) = self.versions.lock().unwrap().get_mut(resource) {
@@ -289,7 +299,16 @@ impl Store for MemoryStore {
 }
 #[async_trait]
 impl KeyMaterialReader for MemoryStore {
-	async fn read(&self, _: &str, resource: &str, version: &str) -> Result<SecretString> {
+	async fn read(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		resource: &str,
+		version: &str,
+	) -> Result<SecretString> {
+		self.read_isolated(tenant, resource, version).await
+	}
+	async fn read_isolated(&self, _: &str, resource: &str, version: &str) -> Result<SecretString> {
 		let (pinned, n) = version.rsplit_once("/versions/").unwrap();
 		assert_eq!(pinned, resource);
 		let n: usize = n.parse().unwrap();
@@ -2553,7 +2572,12 @@ impl Store for InterruptedStore {
 		}
 		Ok(version)
 	}
-	async fn versions(&self, tenant: &str, resource: &str) -> Result<Vec<String>> {
+	async fn versions(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		resource: &str,
+	) -> Result<Vec<String>> {
 		self.inner.versions(tenant, resource).await
 	}
 	async fn disable(
@@ -2564,7 +2588,12 @@ impl Store for InterruptedStore {
 	) -> Result<()> {
 		self.inner.disable(outside, tenant, version).await
 	}
-	async fn destroy(&self, tenant: &str, version: &str) -> Result<()> {
+	async fn destroy(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		version: &str,
+	) -> Result<()> {
 		self.inner.destroy(tenant, version).await?;
 		if self.after_destroy {
 			self.reached.notify_one();

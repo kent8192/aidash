@@ -141,7 +141,9 @@ impl WorkerResumeScope for Scope {
 async fn successful_resume_rechecks_execution_and_inference_under_one_lease(
 	repository: Repository,
 ) {
-	resume(&repository).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| resume(outside, &repository).await)
+		.await
+		.unwrap();
 	let state = repository.0.lock().unwrap();
 	assert_eq!(
 		state.calls,
@@ -163,7 +165,9 @@ async fn a_transient_boundary_discards_failed_state_and_rechecks_every_stage_on_
 		stage: boundary,
 		retry: true,
 	});
-	resume(&repository).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| resume(outside, &repository).await)
+		.await
+		.unwrap();
 	let state = repository.0.lock().unwrap();
 	let stages = ["refresh", "guard", "inference"];
 	let last = stages.iter().position(|name| *name == boundary).unwrap();
@@ -195,7 +199,9 @@ async fn repeated_transient_failures_keep_the_existing_exponential_backoff_cappe
 			retry: true,
 		}; 6],
 	);
-	resume(&repository).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| resume(outside, &repository).await)
+		.await
+		.unwrap();
 	let state = repository.0.lock().unwrap();
 	assert_eq!(
 		state.delays,
@@ -225,7 +231,12 @@ async fn a_permanent_fault_is_preserved_without_discarding_or_retrying_authority
 		stage: boundary,
 		retry: false,
 	});
-	let Error::Port(error) = resume(&repository).await.err().unwrap() else {
+	let Error::Port(error) =
+		crate::OutsideTx::test_root(async |outside| resume(outside, &repository).await)
+			.await
+			.err()
+			.unwrap()
+	else {
 		panic!("expected resume fault")
 	};
 	assert_eq!(
@@ -251,7 +262,8 @@ async fn remote_resume_uses_current_admission_and_never_falls_back_to_local_scop
 		state.remote = true;
 		state.remote_denied = denied;
 	}
-	let result = resume(&repository).await;
+	let result =
+		crate::OutsideTx::test_root(async |outside| resume(outside, &repository).await).await;
 	if denied {
 		assert!(matches!(result, Err(Error::Forbidden)));
 	} else {
@@ -277,7 +289,10 @@ async fn remote_resume_refuses_revoked_scratch_space(repository: Repository) {
 		state.remote = true;
 		state.remote_scratch_denied = true;
 	}
-	assert!(matches!(resume(&repository).await, Err(Error::Forbidden)));
+	assert!(matches!(
+		crate::OutsideTx::test_root(async |outside| resume(outside, &repository).await).await,
+		Err(Error::Forbidden)
+	));
 }
 
 #[rstest]
@@ -290,9 +305,12 @@ async fn cancelling_reacquisition_releases_the_current_authority_lease(
 ) {
 	repository.0.lock().unwrap().pending = Some(boundary);
 	assert!(
-		tokio::time::timeout(Duration::from_millis(10), resume(&repository))
-			.await
-			.is_err()
+		tokio::time::timeout(
+			Duration::from_millis(10),
+			crate::OutsideTx::test_root(async |outside| resume(outside, &repository).await)
+		)
+		.await
+		.is_err()
 	);
 	let state = repository.0.lock().unwrap();
 	assert_eq!(state.active, 0);
@@ -311,9 +329,12 @@ async fn cancellation_during_backoff_holds_no_authority_transaction(repository: 
 		});
 	}
 	assert!(
-		tokio::time::timeout(Duration::from_millis(10), resume(&repository))
-			.await
-			.is_err()
+		tokio::time::timeout(
+			Duration::from_millis(10),
+			crate::OutsideTx::test_root(async |outside| resume(outside, &repository).await)
+		)
+		.await
+		.is_err()
 	);
 	let state = repository.0.lock().unwrap();
 	assert_eq!(state.active, 0);

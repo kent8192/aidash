@@ -147,13 +147,9 @@ impl FileScopePort for Scope<'_> {
 			.map_err(Into::into)
 	}
 	async fn effective(&mut self, reference: &EntityRef) -> Result<Entry> {
-		let tenant = aidash_domain::tenancy::TenantName::new(self.access.identity.tenant.clone())?;
 		aidash_application::registry::get_for_run(
-			&mut crate::apps::registry::repositories::OrmScope::new(
-				self.access.tx.native_mut(),
-				&tenant,
-			),
-			self.run.ok_or_else(missing)?.into(),
+			&mut crate::apps::registry::repositories::NativeScope(&mut **self.access.tx),
+			self.run.ok_or_else(missing)?,
 			&reference.id,
 			&reference.version,
 		)
@@ -205,20 +201,18 @@ impl FileScopePort for Scope<'_> {
 	}
 	async fn recheck_pod(
 		&mut self,
-		outside: &mut aidash_application::OutsideTx,
 		run: &RunMetadata,
 	) -> Result<Option<aidash_application::ports::capabilities::pod_operations::PodContext>> {
 		let store = self.store.ok_or_else(missing)?;
-		settle_file_context(outside, store, self.access, run, scratch_access_denied).await
+		settle_file_context(store, self.access, run, scratch_access_denied).await
 	}
 	async fn storage_write_hold(
 		&mut self,
-		outside: &mut aidash_application::OutsideTx,
 		run: &RunMetadata,
 	) -> Result<Option<aidash_application::CapacityPending>> {
 		let store = self.store.ok_or_else(missing)?;
 		let tenant = self.access.identity.tenant.clone();
-		super::operations::pods::run_storage_write_hold(outside, store, &tenant, run).await
+		super::operations::pods::run_storage_write_hold(store, &tenant, run).await
 	}
 	async fn seat_file(&mut self, run: &RunMetadata, source: &Material) -> Result<SeatFile> {
 		match source {

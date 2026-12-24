@@ -116,7 +116,10 @@ pub async fn finish(
 	#[inject] peer: InboundCall,
 	Json(share): Json<Share>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.finish(peer.0, share).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(service.finish(outside, peer.0, share).await)
+	}))
+	.await
 }
 
 #[get(
@@ -129,7 +132,10 @@ pub async fn decision(
 	#[inject] peer: InboundCall,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.decision(peer.0, id).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(service.decision(outside, peer.0, id).await)
+	}))
+	.await
 }
 
 #[post(

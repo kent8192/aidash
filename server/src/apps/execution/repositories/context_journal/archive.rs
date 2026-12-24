@@ -576,7 +576,6 @@ impl Store {
 							&runtime,
 							&pool,
 							outside,
-							outside,
 							&tenant,
 							Purpose::JournalArchive,
 							run,

@@ -32,16 +32,13 @@ fn inspection() -> Inspection {
 	)
 	.unwrap();
 	let snapshot = crate::test_support::resolve("aidash://receiver", &agent, true, vec![model]);
-	let agent = crate::OutsideTx::test_root(async |outside| {
-		snapshot
-			.definitions
-			.iter()
-			.find(outside, |d| d.identity == snapshot.agent)
-			.await
-	})
-	.unwrap()
-	.definition
-	.clone();
+	let agent = snapshot
+		.definitions
+		.iter()
+		.find(|d| d.identity == snapshot.agent)
+		.unwrap()
+		.definition
+		.clone();
 	Inspection {
 		task_model: None,
 		binding_snapshot: snapshot.clone(),
@@ -108,16 +105,13 @@ fn rebound_or_incomplete_receiver_definitions_are_rejected(
 		"agent" => inspection.agent.id = "other".into(),
 		"metadata_id" => inspection.definitions[1].metadata.id = "other".into(),
 		"metadata_kind" => {
-			crate::OutsideTx::test_root(async |outside| {
-				inspection
-					.definitions
-					.iter_mut()
-					.find(outside, |d| d.kind == "model")
-					.await
-			})
-			.unwrap()
-			.metadata
-			.kind = "tool".into()
+			inspection
+				.definitions
+				.iter_mut()
+				.find(|d| d.kind == "model")
+				.unwrap()
+				.metadata
+				.kind = "tool".into()
 		}
 		"definition_digest" => {
 			inspection.definitions[1].digest = format!("sha256:{}", "b".repeat(64))
@@ -175,24 +169,18 @@ fn a_retired_receiver_pin_is_a_typed_conflict(
 	inspection.agent.config[field] = json!(pin);
 	let metadata = digest(&serde_json::to_value(&inspection.agent).unwrap());
 	let snapshot = &mut inspection.binding_snapshot;
-	let root = crate::OutsideTx::test_root(async |outside| {
-		snapshot
-			.definitions
-			.iter_mut()
-			.find(outside, |entry| entry.identity == snapshot.agent)
-			.await
-	})
-	.unwrap();
+	let root = snapshot
+		.definitions
+		.iter_mut()
+		.find(|entry| entry.identity == snapshot.agent)
+		.unwrap();
 	root.definition = inspection.agent.clone();
 	root.digest = metadata.clone();
-	let root = crate::OutsideTx::test_root(async |outside| {
-		inspection
-			.definitions
-			.iter_mut()
-			.find(outside, |entry| entry.kind == "agent")
-			.await
-	})
-	.unwrap();
+	let root = inspection
+		.definitions
+		.iter_mut()
+		.find(|entry| entry.kind == "agent")
+		.unwrap();
 	root.metadata = inspection.agent.clone();
 	root.digest = metadata;
 

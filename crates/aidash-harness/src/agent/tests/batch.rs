@@ -1377,7 +1377,6 @@ impl ExecutionEnvironment for Bench {
 	}
 	async fn wait_for_inference_interruption(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
 		_run: Uuid,
 		included_input_seq: i64,
 	) -> Result<InferenceInterruption> {
@@ -1392,7 +1391,6 @@ impl ExecutionEnvironment for Bench {
 	}
 	fn watch_inference_interruption(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		included_input_seq: i64,
 	) -> std::pin::Pin<
@@ -1401,7 +1399,7 @@ impl ExecutionEnvironment for Bench {
 		let bench = self.clone();
 		Box::pin(async move {
 			bench
-				.wait_for_inference_interruption(outside, run, included_input_seq)
+				.wait_for_inference_interruption(run, included_input_seq)
 				.await
 		})
 	}

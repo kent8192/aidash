@@ -74,13 +74,8 @@ impl Repository for Repo {
 		candidate: &OAuthConnection,
 	) -> Result<(OAuthConnection, bool)> {
 		let mut data = self.rows.lock().await;
-		if let Some(existing) = crate::OutsideTx::test_root(async |outside| {
-			data.rows
-				.values()
-				.find(outside, |r| {
-					r.tenant == owner.tenant && r.subject == owner.subject && r.resource == resource
-				})
-				.await
+		if let Some(existing) = data.rows.values().find(|r| {
+			r.tenant == owner.tenant && r.subject == owner.subject && r.resource == resource
 		}) {
 			return Ok((existing.clone(), false));
 		}
@@ -451,17 +446,13 @@ impl Repository for Repo {
 		issuer: &str,
 		redirect_uri: &str,
 	) -> Result<Option<DynamicClient>> {
-		Ok(crate::OutsideTx::test_root(async |outside| {
-			self.clients
-				.lock()
-				.unwrap()
-				.iter()
-				.find(outside, |c| {
-					c.tenant == tenant && c.issuer == issuer && c.redirect_uri == redirect_uri
-				})
-				.await
-		})
-		.cloned())
+		Ok(self
+			.clients
+			.lock()
+			.unwrap()
+			.iter()
+			.find(|c| c.tenant == tenant && c.issuer == issuer && c.redirect_uri == redirect_uri)
+			.cloned())
 	}
 	async fn cache_client(&self, c: &DynamicClient) -> Result<DynamicClient> {
 		let failing = self.failing_registrations.lock().unwrap().pop();
@@ -477,15 +468,8 @@ impl Repository for Repo {
 			_ => {}
 		}
 		let mut clients = self.clients.lock().unwrap();
-		let stored = crate::OutsideTx::test_root(async |outside| {
-			clients
-				.iter()
-				.find(outside, |row| {
-					row.tenant == c.tenant
-						&& row.issuer == c.issuer
-						&& row.redirect_uri == c.redirect_uri
-				})
-				.await
+		let stored = clients.iter().find(|row| {
+			row.tenant == c.tenant && row.issuer == c.issuer && row.redirect_uri == c.redirect_uri
 		});
 		let winner = stored.unwrap_or(c).clone();
 		if stored.is_none() {
@@ -540,29 +524,34 @@ impl Store for LegacyStore {
 	fn resource(&self, id: Uuid) -> String {
 		self.0.resource(id)
 	}
-	async fn create(&self, _outside: &mut crate::OutsideTx, t: &str, id: Uuid) -> Result<()> {
-		self.0.create(t, id).await
+	async fn create(&self, outside: &mut crate::OutsideTx, t: &str, id: Uuid) -> Result<()> {
+		self.0.create(outside, t, id).await
 	}
 	async fn add_version(
 		&self,
-		_outside: &mut crate::OutsideTx,
+		outside: &mut crate::OutsideTx,
 		t: &str,
 		r: &str,
 		k: &SecretString,
 	) -> Result<String> {
 		self.0.add_version(outside, t, r, k).await
 	}
-	async fn versions(&self, t: &str, r: &str) -> Result<Vec<String>> {
-		self.0.versions(t, r).await
+	async fn versions(
+		&self,
+		outside: &mut crate::OutsideTx,
+		t: &str,
+		r: &str,
+	) -> Result<Vec<String>> {
+		self.0.versions(outside, t, r).await
 	}
-	async fn disable(&self, _outside: &mut crate::OutsideTx, t: &str, v: &str) -> Result<()> {
+	async fn disable(&self, outside: &mut crate::OutsideTx, t: &str, v: &str) -> Result<()> {
 		self.0.disable(outside, t, v).await
 	}
-	async fn destroy(&self, t: &str, v: &str) -> Result<()> {
-		self.0.destroy(t, v).await
+	async fn destroy(&self, outside: &mut crate::OutsideTx, t: &str, v: &str) -> Result<()> {
+		self.0.destroy(outside, t, v).await
 	}
-	async fn delete(&self, _outside: &mut crate::OutsideTx, t: &str, r: &str) -> Result<()> {
-		self.0.delete(t, r).await
+	async fn delete(&self, outside: &mut crate::OutsideTx, t: &str, r: &str) -> Result<()> {
+		self.0.delete(outside, t, r).await
 	}
 }
 #[async_trait]
@@ -570,7 +559,7 @@ impl Store for Secrets {
 	fn resource(&self, id: Uuid) -> String {
 		self.connection_resource(id)
 	}
-	async fn create(&self, _outside: &mut crate::OutsideTx, t: &str, id: Uuid) -> Result<()> {
+	async fn create(&self, outside: &mut crate::OutsideTx, t: &str, id: Uuid) -> Result<()> {
 		self.create_connection(outside, t, id).await
 	}
 	async fn create_connection(
@@ -602,7 +591,12 @@ impl Store for Secrets {
 		values.insert(pin.clone(), k.expose_secret().into());
 		Ok(pin)
 	}
-	async fn versions(&self, t: &str, r: &str) -> Result<Vec<String>> {
+	async fn versions(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		t: &str,
+		r: &str,
+	) -> Result<Vec<String>> {
 		if self.2.load(Ordering::SeqCst) {
 			return Err(Error::Forbidden);
 		}
@@ -613,10 +607,10 @@ impl Store for Secrets {
 			.map(|(_, v)| v.keys().cloned().collect())
 			.unwrap_or_default())
 	}
-	async fn disable(&self, _outside: &mut crate::OutsideTx, t: &str, v: &str) -> Result<()> {
-		self.destroy(t, v).await
+	async fn disable(&self, outside: &mut crate::OutsideTx, t: &str, v: &str) -> Result<()> {
+		self.destroy(outside, t, v).await
 	}
-	async fn destroy(&self, t: &str, v: &str) -> Result<()> {
+	async fn destroy(&self, _outside: &mut crate::OutsideTx, t: &str, v: &str) -> Result<()> {
 		if self.2.load(Ordering::SeqCst) {
 			return Err(Error::Forbidden);
 		}
@@ -638,7 +632,16 @@ impl Store for Secrets {
 }
 #[async_trait]
 impl KeyMaterialReader for Secrets {
-	async fn read(&self, t: &str, r: &str, v: &str) -> Result<SecretString> {
+	async fn read(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		tenant: &str,
+		resource: &str,
+		version: &str,
+	) -> Result<SecretString> {
+		self.read_isolated(tenant, resource, version).await
+	}
+	async fn read_isolated(&self, t: &str, r: &str, v: &str) -> Result<SecretString> {
 		self.0
 			.lock()
 			.unwrap()
@@ -820,6 +823,25 @@ impl Fixture {
 			},
 		}
 	}
+	/// The service, before any call holds it.
+	fn service_mut(&mut self) -> &mut Service {
+		Arc::get_mut(&mut self.service).expect("no call holds the service yet")
+	}
+	/// Mint a route on a task of its own: one task has one root at a time.
+	fn route_elsewhere(
+		&self,
+		resource: &'static str,
+	) -> tokio::task::JoinHandle<crate::Result<SecretRoute>> {
+		let (service, owner) = (self.service.clone(), self.owner.clone());
+		tokio::spawn(async move {
+			crate::OutsideTx::test_root(async |outside| {
+				service
+					.brokered_route(outside, &owner, resource, broker_call())
+					.await
+			})
+			.await
+		})
+	}
 	async fn begin(&self) -> Begin {
 		crate::OutsideTx::test_root(async |outside| {
 			self.service
@@ -856,7 +878,7 @@ impl Fixture {
 #[tokio::test]
 async fn oauth_connections_begin_refuses_a_store_without_connection_support() {
 	let mut f = Fixture::new();
-	f.service.store = Arc::new(LegacyStore(f.secrets.clone()));
+	f.service_mut().store = Arc::new(LegacyStore(f.secrets.clone()));
 	let result = crate::OutsideTx::test_root(async |outside| {
 		f.service
 			.begin(
@@ -981,7 +1003,11 @@ async fn oauth_connections_owner_refresh_and_disconnect_lifecycle() {
 	assert_eq!(bearer.access_token.expose_secret(), "access-2");
 	assert_eq!(bearer.connection, id);
 	let row = f.repo.rows.lock().await.rows[&id].clone();
-	let secret = f.service.read(&row, &row.pinned_version).await.unwrap();
+	let secret = crate::OutsideTx::test_root(async |outside| {
+		f.service.read(outside, &row, &row.pinned_version).await
+	})
+	.await
+	.unwrap();
 	let Journal::Tokens(tokens) = secret else {
 		panic!()
 	};
@@ -1010,11 +1036,13 @@ async fn oauth_connections_owner_refresh_and_disconnect_lifecycle() {
 	);
 	assert!(f.service.list(&f.owner).await.unwrap().is_empty());
 	assert!(
-		f.secrets
-			.versions(TENANT, &row.secret_resource)
-			.await
-			.unwrap()
-			.is_empty()
+		crate::OutsideTx::test_root(async |outside| f
+			.secrets
+			.versions(outside, TENANT, &row.secret_resource)
+			.await)
+		.await
+		.unwrap()
+		.is_empty()
 	);
 	assert!(f.oauth.revoked.load(Ordering::SeqCst) > 0);
 }
@@ -1067,11 +1095,13 @@ async fn oauth_connections_leave_no_secret_when_the_authority_ended_before_the_c
 	let row = f.repo.rows.lock().await.rows[&id].clone();
 	assert_eq!(row.state, ConnectionState::Pending);
 	assert!(
-		f.secrets
-			.versions(TENANT, &row.secret_resource)
-			.await
-			.unwrap()
-			.is_empty(),
+		crate::OutsideTx::test_root(async |outside| f
+			.secrets
+			.versions(outside, TENANT, &row.secret_resource)
+			.await)
+		.await
+		.unwrap()
+		.is_empty(),
 		"the token written for the refused change is destroyed"
 	);
 	assert_eq!(f.oauth.revoked.load(Ordering::SeqCst), 1);
@@ -1288,8 +1318,8 @@ async fn oauth_connections_revoke_only_a_grant_that_was_not_stored(
 	let mut f = Fixture::new();
 	let calls = Arc::new(Calls::default());
 	if brokered {
-		f.service.reader = None;
-		f.service.calls = Some(calls.clone());
+		f.service_mut().reader = None;
+		f.service_mut().calls = Some(calls.clone());
 	}
 	let begin = f.begin().await;
 	let id = begin.pending.connection;
@@ -1320,11 +1350,13 @@ async fn oauth_connections_revoke_only_a_grant_that_was_not_stored(
 	};
 	assert_eq!(row.state, state);
 	if !brokered {
-		let versions = f
-			.secrets
-			.versions(TENANT, &row.secret_resource)
-			.await
-			.unwrap();
+		let versions = crate::OutsideTx::test_root(async |outside| {
+			f.secrets
+				.versions(outside, TENANT, &row.secret_resource)
+				.await
+		})
+		.await
+		.unwrap();
 		assert_eq!(versions.len(), usize::from(committed));
 	}
 }
@@ -1511,13 +1543,21 @@ async fn oauth_connections_delayed_cleanup_preserves_a_later_refresh_intent() {
 		.mark_refresh_dispatched(&f.owner, claim, &intent_version)
 		.await
 		.unwrap();
-	assert!(!f.service.prune(&row).await.unwrap());
+	assert!(
+		!crate::OutsideTx::test_root(async |outside| f.service.prune(outside, &row).await)
+			.await
+			.unwrap()
+	);
 	// The refresh was sent and its worker is gone.
 	f.repo
 		.mark_refresh_uncertain(&f.owner, claim, &intent_version)
 		.await
 		.unwrap();
-	assert!(!f.service.prune(&row).await.unwrap());
+	assert!(
+		!crate::OutsideTx::test_root(async |outside| f.service.prune(outside, &row).await)
+			.await
+			.unwrap()
+	);
 	assert!(
 		matches!(crate::OutsideTx::test_root(async |outside| f.service.bearer(outside, &f.owner,"https://mcp.example/mcp").await).await,Err(Error::Invalid(code)) if code==domain::CONNECTION_REQUIRED)
 	);
@@ -1593,11 +1633,13 @@ async fn oauth_connections_a_new_grant_never_joins_a_connection_being_disconnect
 	assert!(matches!(stale, Err(Error::Conflict(_))));
 	assert_ne!(new, old);
 	assert!(
-		f.secrets
-			.versions(TENANT, &closed.secret_resource)
-			.await
-			.unwrap()
-			.is_empty()
+		crate::OutsideTx::test_root(async |outside| f
+			.secrets
+			.versions(outside, TENANT, &closed.secret_resource)
+			.await)
+		.await
+		.unwrap()
+		.is_empty()
 	);
 	// The first disconnection resumes and finds its work done.
 	f.service
@@ -1698,8 +1740,8 @@ fn broker_call() -> SecretCall {
 async fn brokered_complete_route_invalidate_and_refresh_use_no_local_reader_or_token_adapter() {
 	let mut f = Fixture::new();
 	let calls = Arc::new(Calls::default());
-	f.service.reader = None;
-	f.service.calls = Some(calls.clone());
+	f.service_mut().reader = None;
+	f.service_mut().calls = Some(calls.clone());
 	let pending = f.begin().await.pending;
 	assert_eq!(
 		crate::OutsideTx::test_root(async |outside| f
@@ -1713,18 +1755,18 @@ async fn brokered_complete_route_invalidate_and_refresh_use_no_local_reader_or_t
 	assert_eq!(calls.exchanges.load(Ordering::SeqCst), 1);
 	assert_eq!(f.oauth.exchanged.load(Ordering::SeqCst), 0);
 	let resource = "https://mcp.example/mcp";
-	f.service
-		.brokered_route(&f.owner, resource, broker_call())
-		.await
-		.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		f.service
+			.brokered_route(outside, &f.owner, resource, broker_call())
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(*calls.pins.lock().unwrap(), vec!["100"]);
 	f.service.invalidate(&f.owner, resource).await.unwrap();
-	let (a, b) = tokio::join!(
-		f.service.brokered_route(&f.owner, resource, broker_call()),
-		f.service.brokered_route(&f.owner, resource, broker_call())
-	);
-	a.unwrap();
-	b.unwrap();
+	let (a, b) = tokio::join!(f.route_elsewhere(resource), f.route_elsewhere(resource));
+	a.unwrap().unwrap();
+	b.unwrap().unwrap();
 	assert_eq!(calls.refreshes.load(Ordering::SeqCst), 1);
 	assert_eq!(f.oauth.refreshed.load(Ordering::SeqCst), 0);
 	assert_eq!(*calls.pins.lock().unwrap(), vec!["100", "101", "101"]);
@@ -1759,8 +1801,8 @@ async fn brokered_complete_route_invalidate_and_refresh_use_no_local_reader_or_t
 async fn brokered_outage_keeps_the_pin_and_terminal_refresh_closes_the_connection() {
 	let mut f = Fixture::new();
 	let calls = Arc::new(Calls::default());
-	f.service.reader = None;
-	f.service.calls = Some(calls.clone());
+	f.service_mut().reader = None;
+	f.service_mut().calls = Some(calls.clone());
 	let before = f.begin().await.pending;
 	crate::OutsideTx::test_root(async |outside| {
 		f.service
@@ -1772,12 +1814,14 @@ async fn brokered_outage_keeps_the_pin_and_terminal_refresh_closes_the_connectio
 	let resource = "https://mcp.example/mcp";
 	f.service.invalidate(&f.owner, resource).await.unwrap();
 	calls.mode.store(2, Ordering::SeqCst);
-	let e = f
-		.service
-		.brokered_route(&f.owner, resource, broker_call())
-		.await
-		.err()
-		.unwrap();
+	let e = crate::OutsideTx::test_root(async |outside| {
+		f.service
+			.brokered_route(outside, &f.owner, resource, broker_call())
+			.await
+	})
+	.await
+	.err()
+	.unwrap();
 	assert_eq!(e.to_string(), domain::CONNECTION_UNAVAILABLE);
 	{
 		let data = f.repo.rows.lock().await;
@@ -1786,12 +1830,14 @@ async fn brokered_outage_keeps_the_pin_and_terminal_refresh_closes_the_connectio
 		assert!(row.pinned_version.ends_with("/versions/100"));
 	}
 	calls.mode.store(1, Ordering::SeqCst);
-	let e = f
-		.service
-		.brokered_route(&f.owner, resource, broker_call())
-		.await
-		.err()
-		.unwrap();
+	let e = crate::OutsideTx::test_root(async |outside| {
+		f.service
+			.brokered_route(outside, &f.owner, resource, broker_call())
+			.await
+	})
+	.await
+	.err()
+	.unwrap();
 	assert_eq!(e.to_string(), domain::CONNECTION_REQUIRED);
 	assert_eq!(
 		f.repo.rows.lock().await.rows.values().next().unwrap().state,
@@ -1803,8 +1849,8 @@ async fn brokered_outage_keeps_the_pin_and_terminal_refresh_closes_the_connectio
 async fn brokered_lost_database_pin_retries_the_old_pin_and_cached_sessions_cannot_switch_grants() {
 	let mut f = Fixture::new();
 	let calls = Arc::new(Calls::default());
-	f.service.reader = None;
-	f.service.calls = Some(calls.clone());
+	f.service_mut().reader = None;
+	f.service_mut().calls = Some(calls.clone());
 	let before = f.begin().await.pending;
 	crate::OutsideTx::test_root(async |outside| {
 		f.service
@@ -1815,16 +1861,18 @@ async fn brokered_lost_database_pin_retries_the_old_pin_and_cached_sessions_cann
 	.unwrap();
 	let resource = "https://mcp.example/mcp";
 	assert!(
-		matches!(f.service.brokered_route_for(&f.owner,resource,Uuid::now_v7(),broker_call()).await,Err(Error::Invalid(c)) if c==domain::CONNECTION_REQUIRED)
+		matches!(crate::OutsideTx::test_root(async |outside| f.service.brokered_route_for(outside, &f.owner,resource,Uuid::now_v7(),broker_call()).await).await,Err(Error::Invalid(c)) if c==domain::CONNECTION_REQUIRED)
 	);
 	assert!(calls.pins.lock().unwrap().is_empty());
 	f.service.invalidate(&f.owner, resource).await.unwrap();
 	f.repo.fail_commit.store(true, Ordering::SeqCst);
 	assert!(
-		f.service
-			.brokered_route(&f.owner, resource, broker_call())
-			.await
-			.is_err()
+		crate::OutsideTx::test_root(async |outside| f
+			.service
+			.brokered_route(outside, &f.owner, resource, broker_call())
+			.await)
+		.await
+		.is_err()
 	);
 	assert!(
 		f.repo
@@ -1838,10 +1886,13 @@ async fn brokered_lost_database_pin_retries_the_old_pin_and_cached_sessions_cann
 			.pinned_version
 			.ends_with("/versions/100")
 	);
-	f.service
-		.brokered_route(&f.owner, resource, broker_call())
-		.await
-		.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		f.service
+			.brokered_route(outside, &f.owner, resource, broker_call())
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(calls.refreshes.load(Ordering::SeqCst), 2);
 	assert!(
 		f.repo
@@ -1861,8 +1912,8 @@ async fn brokered_lost_database_pin_retries_the_old_pin_and_cached_sessions_cann
 async fn delayed_broker_cleanup_keeps_newer_rotation_receipts_until_a_pin_commits() {
 	let mut f = Fixture::new();
 	let calls = Arc::new(Calls::default());
-	f.service.reader = None;
-	f.service.calls = Some(calls.clone());
+	f.service_mut().reader = None;
+	f.service_mut().calls = Some(calls.clone());
 	let before = f.begin().await.pending;
 	crate::OutsideTx::test_root(async |outside| {
 		f.service
@@ -1894,18 +1945,29 @@ async fn delayed_broker_cleanup_keeps_newer_rotation_receipts_until_a_pin_commit
 		}
 	}
 	f.secrets.2.store(true, Ordering::SeqCst);
-	f.service
-		.brokered_route(&f.owner, "https://mcp.example/mcp", broker_call())
-		.await
-		.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		f.service
+			.brokered_route(outside, &f.owner, "https://mcp.example/mcp", broker_call())
+			.await
+	})
+	.await
+	.unwrap();
 	f.secrets.2.store(false, Ordering::SeqCst);
-	assert_eq!(f.service.prune_page(None).await.unwrap().cleaned, 0);
 	assert_eq!(
-		f.secrets
-			.versions(TENANT, &row.secret_resource)
+		crate::OutsideTx::test_root(async |outside| f.service.prune_page(outside, None).await)
 			.await
 			.unwrap()
-			.len(),
+			.cleaned,
+		0
+	);
+	assert_eq!(
+		crate::OutsideTx::test_root(async |outside| f
+			.secrets
+			.versions(outside, TENANT, &row.secret_resource)
+			.await)
+		.await
+		.unwrap()
+		.len(),
 		3
 	);
 	// An expired pin brings the route through refresh. Once the new pin is
@@ -1919,26 +1981,35 @@ async fn delayed_broker_cleanup_keeps_newer_rotation_receipts_until_a_pin_commit
 		.unwrap()
 		.access_expires_at = Some(Utc::now());
 	calls.hold_route.store(true, Ordering::SeqCst);
-	let route = f
-		.service
-		.brokered_route(&f.owner, "https://mcp.example/mcp", broker_call());
+	let route = f.route_elsewhere("https://mcp.example/mcp");
 	tokio::pin!(route);
 	tokio::select! {
 		_ = calls.entered.notified() => {},
 		result = &mut route => panic!("the route was not held: {}", result.is_ok()),
 	}
-	let pass = f.service.prune_page(None).await.unwrap();
+	let pass =
+		crate::OutsideTx::test_root(async |outside| f.service.prune_page(outside, None).await)
+			.await
+			.unwrap();
 	assert_eq!((pass.cleaned, pass.failed), (1, 0));
 	calls.release.notify_one();
-	route.await.unwrap();
-	assert_eq!(f.service.prune_page(None).await.unwrap().cleaned, 0);
+	route.await.unwrap().unwrap();
+	assert_eq!(
+		crate::OutsideTx::test_root(async |outside| f.service.prune_page(outside, None).await)
+			.await
+			.unwrap()
+			.cleaned,
+		0
+	);
 	let pin = format!("{}/versions/101", row.secret_resource);
 	assert_eq!(f.repo.rows.lock().await.rows[&row.id].pinned_version, pin);
 	assert_eq!(
-		f.secrets
-			.versions(TENANT, &row.secret_resource)
-			.await
-			.unwrap(),
+		crate::OutsideTx::test_root(async |outside| f
+			.secrets
+			.versions(outside, TENANT, &row.secret_resource)
+			.await)
+		.await
+		.unwrap(),
 		[pin]
 	);
 }

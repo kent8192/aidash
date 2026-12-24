@@ -74,20 +74,26 @@ impl TenantAdministrations {
 		let home = Self {
 			runtime: routes.home,
 		};
-		home.run(outside, actor, origin, &tenant, async |administrator| {
-			home.runtime
-				.store
-				.pool
-				.atomic_with(outside, &administrator.scope()?, async |tx| {
-					administrator.lock(tx, false).await?;
-					let seconds = crate::apps::identity::models::Tenant::credential_maximum(
-						tx, &tenant, maximum, false,
-					)
-					.await?;
-					Ok(crate::apps::identity::serializers::tenant_administration::CredentialMaximum { seconds })
-				})
-				.await
-		})
+		home.run(
+			outside,
+			actor,
+			origin,
+			&tenant,
+			async |outside, administrator| {
+				home.runtime
+					.store
+					.pool
+					.atomic_with(outside, &administrator.scope()?, async |tx| {
+						administrator.lock(tx, false).await?;
+						let seconds = crate::apps::identity::models::Tenant::credential_maximum(
+							tx, &tenant, maximum, false,
+						)
+						.await?;
+						Ok(crate::apps::identity::serializers::tenant_administration::CredentialMaximum { seconds })
+					})
+					.await
+			},
+		)
 		.await
 	}
 
@@ -105,11 +111,17 @@ impl TenantAdministrations {
 		Self {
 			runtime: routes.home.clone(),
 		}
-		.run(outside, actor, origin, &tenant, async |administrator| {
-			administrator
-				.set_credential_maximum(outside, &routes, input.seconds, deployment)
-				.await
-		})
+		.run(
+			outside,
+			actor,
+			origin,
+			&tenant,
+			async |outside, administrator| {
+				administrator
+					.set_credential_maximum(outside, &routes, input.seconds, deployment)
+					.await
+			},
+		)
 		.await?;
 		Ok(input)
 	}
@@ -164,10 +176,13 @@ impl TenantAdministrations {
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: &str,
-		operation: impl AsyncFnOnce(&Arc<TenantAdministrator>) -> Result<T>,
+		operation: impl AsyncFnOnce(
+			&mut aidash_application::OutsideTx,
+			&Arc<TenantAdministrator>,
+		) -> Result<T>,
 	) -> Result<T> {
 		let administrator = self.administrator(outside, actor, origin, tenant).await?;
-		let result = operation(&administrator).await;
+		let result = operation(&mut *outside, &administrator).await;
 		self.finish(&administrator, result).await
 	}
 
@@ -312,8 +327,13 @@ impl TenantAdministrations {
 		.await?;
 		let policy = Some(administrator.policy().clone());
 		let actor = AdministrationActor::TenantAdministrator(administrator.clone());
-		let approve = || {
-			DashboardRegistrationRequest::approve(
+		// A previous owner's connection must be gone before the subject is
+		// mapped again; approval refuses while one remains (ADR 0007). It is
+		// retired only for an approval refused for that alone, so an invalid
+		// or stale decision changes nothing, and the approval is then retried.
+		let mut retired = false;
+		let result = loop {
+			let result = DashboardRegistrationRequest::approve(
 				outside,
 				&self.runtime.store.pool,
 				id,
@@ -328,15 +348,13 @@ impl TenantAdministrations {
 				digest(&random_secret()),
 				policy.clone(),
 			)
-		};
-		let mut result = approve().await;
-		// A previous owner's connection must be gone before the subject is
-		// mapped again; approval refuses while one remains (ADR 0007). It is
-		// retired only for an approval refused for that alone, so an invalid
-		// or stale decision changes nothing, and the approval is then retried.
-		if result.as_ref().is_err_and(
-			crate::apps::identity::repositories::plan_connections::refused_shared_holder,
-		) {
+			.await;
+			if retired
+				|| !result.as_ref().is_err_and(
+					crate::apps::identity::repositories::plan_connections::refused_shared_holder,
+				) {
+				break result;
+			}
 			super::plan_connections::retire_unmapped(
 				outside,
 				&self.runtime,
@@ -345,8 +363,8 @@ impl TenantAdministrations {
 				&actor.decision_actor(),
 			)
 			.await?;
-			result = approve().await;
-		}
+			retired = true;
+		};
 		self.finish(&administrator, result).await
 	}
 

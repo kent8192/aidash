@@ -205,7 +205,7 @@ async fn provider_credentials(
 	}
 	own(outside, store, deletion).await?;
 	if let Some(service) = &store.site_signins {
-		service.delete_tenant(tenant).await?;
+		service.delete_tenant(outside, tenant).await?;
 	}
 	Ok(())
 }

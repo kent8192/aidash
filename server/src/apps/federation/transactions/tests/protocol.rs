@@ -97,12 +97,20 @@ async fn pending_run(node: &Node, id: Uuid, tool_calls: Value) {
 
 async fn steps(node: &Node, id: Uuid, count: usize) {
 	for _ in 0..count {
-		coordinator::advance(&node.f, id).await.unwrap();
+		crate::database::test_root(async |outside| {
+			coordinator::advance(outside, &node.f, id).await
+		})
+		.await
+		.unwrap();
 	}
 }
 async fn complete(node: &Node, id: Uuid) -> Status {
 	for _ in 0..40 {
-		let state = coordinator::advance(&node.f, id).await.unwrap();
+		let state = crate::database::test_root(async |outside| {
+			coordinator::advance(outside, &node.f, id).await
+		})
+		.await
+		.unwrap();
 		if state.complete {
 			return state;
 		}
@@ -290,12 +298,14 @@ async fn two_node_commit_hides_partial_application_and_releases_only_after_all_a
 	for (node, thread_id) in [(&a, wa), (&b, wb)] {
 		assert_eq!(node.get(&format!("/api/threads/{thread_id}")).await.0, 200);
 		assert_eq!(
-			participant::finish(
+			crate::database::test_root(async |outside| participant::finish(
+				outside,
 				&node.f,
 				None,
 				a.address.as_str(),
 				&share_for(&a.f, &manifest, &node.address).await
 			)
+			.await)
 			.await
 			.unwrap()
 			.phase,
@@ -339,12 +349,14 @@ async fn stale_prepare_aborts_every_node_and_delayed_reserve_cannot_resurrect_it
 			"ABORTED"
 		);
 		assert_eq!(
-			participant::finish(
+			crate::database::test_root(async |outside| participant::finish(
+				outside,
 				&node.f,
 				None,
 				a.address.as_str(),
 				&share_for(&a.f, &manifest, &node.address).await
 			)
+			.await)
 			.await
 			.unwrap()
 			.phase,
@@ -659,20 +671,28 @@ async fn thread_task_execution_and_completion_message_commit_together_once(
 		);
 	}
 	for _ in 0..2 {
-		participant::finish(
-			&a.f,
-			None,
-			a.address.as_str(),
-			&share_for(&a.f, &manifest, &a.address).await,
-		)
+		crate::database::test_root(async |outside| {
+			participant::finish(
+				outside,
+				&a.f,
+				None,
+				a.address.as_str(),
+				&share_for(&a.f, &manifest, &a.address).await,
+			)
+			.await
+		})
 		.await
 		.unwrap();
-		participant::finish(
-			&b.f,
-			None,
-			a.address.as_str(),
-			&share_for(&a.f, &manifest, &b.address).await,
-		)
+		crate::database::test_root(async |outside| {
+			participant::finish(
+				outside,
+				&b.f,
+				None,
+				a.address.as_str(),
+				&share_for(&a.f, &manifest, &b.address).await,
+			)
+			.await
+		})
 		.await
 		.unwrap();
 	}
@@ -876,7 +896,11 @@ async fn every_durable_transition_survives_fresh_pools_and_http_servers(
 	loop {
 		a.restart().await;
 		b.restart().await;
-		let state = coordinator::advance(&a.f, manifest.id).await.unwrap();
+		let state = crate::database::test_root(async |outside| {
+			coordinator::advance(outside, &a.f, manifest.id).await
+		})
+		.await
+		.unwrap();
 		transitions += 1;
 		if !state.visible {
 			// No node may expose a new value before the global visibility decision.
@@ -1054,9 +1078,11 @@ async fn share_for(
 	manifest: &aidash_server::transactions::Manifest,
 	node: &str,
 ) -> aidash_server::transactions::Share {
-	let seed = aidash_server::transactions::coordinator::status(coordinator, manifest.id)
-		.await
-		.map(|status| status.seed)
-		.unwrap_or_else(|_| "5e".repeat(32));
+	let seed = crate::database::test_root(async |outside| {
+		aidash_server::transactions::coordinator::status(outside, coordinator, manifest.id).await
+	})
+	.await
+	.map(|status| status.seed)
+	.unwrap_or_else(|_| "5e".repeat(32));
 	manifest.share(&seed, node).unwrap()
 }

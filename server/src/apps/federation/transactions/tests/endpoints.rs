@@ -277,7 +277,10 @@ async fn tenant_subject_abort_is_durable_while_recovery_owns_the_lease(
 	.await
 	.unwrap();
 	// Act
-	let pending = coordinator::advance(&app.runtime, id).await;
+	let pending = crate::database::test_root(async |outside| {
+		coordinator::advance(outside, &app.runtime, id).await
+	})
+	.await;
 	let aborted = tokio::time::timeout(
 		std::time::Duration::from_secs(2),
 		member.post(&format!("/api/transactions/{id}/abort"), &json!({}), "json"),

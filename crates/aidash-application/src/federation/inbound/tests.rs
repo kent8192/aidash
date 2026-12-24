@@ -164,7 +164,7 @@ impl InboundRepository for World {
 		Ok(self
 			.nodes
 			.iter()
-			.find(outside, |(held, _)| held == name)
+			.find(|(held, _)| held == name)
 			.map(|(_, tenant)| tenant.clone()))
 	}
 	async fn tenant_live(
@@ -205,7 +205,7 @@ impl InboundRepository for World {
 		Ok(self
 			.registrations
 			.iter()
-			.find(outside, |row| {
+			.find(|row| {
 				row.tenant == *tenant && row.node == *receiver && row.source_node == *sender
 			})
 			.cloned())
@@ -222,7 +222,7 @@ impl InboundRepository for World {
 		Ok(self
 			.mappings
 			.iter()
-			.find(outside, |row| {
+			.find(|row| {
 				row.node == *receiver && row.source_node == *sender && row.source_subject == subject
 			})
 			.cloned())
@@ -247,7 +247,7 @@ impl InboundRepository for World {
 			.lock()
 			.unwrap()
 			.iter()
-			.find(outside, |(held, _)| held == owner)
+			.find(|(held, _)| held == owner)
 			.map(|(_, keys)| keys.clone()))
 	}
 	async fn record_token(
@@ -308,7 +308,7 @@ impl InboundRepository for World {
 			} => self
 				.registrations
 				.iter()
-				.find(outside, |row| {
+				.find(|row| {
 					&row.tenant == tenant && &row.node == node && &row.source_node == source_node
 				})
 				.filter(|row| row.enabled)
@@ -318,7 +318,7 @@ impl InboundRepository for World {
 			return Ok(false);
 		}
 		let mut trust = self.trust.lock().unwrap();
-		let Some((_, stored)) = trust.iter_mut().find(outside, |(held, _)| held == owner) else {
+		let Some((_, stored)) = trust.iter_mut().find(|(held, _)| held == owner) else {
 			return Ok(false);
 		};
 		if stored.keys_revision != expected_keys_revision || stored.keys.quarantined {

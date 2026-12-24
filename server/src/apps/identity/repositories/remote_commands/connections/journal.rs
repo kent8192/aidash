@@ -31,8 +31,6 @@ pub(super) async fn start(
 	let mut tx = store
 		.control_pool
 		.begin_with(outside, &scope(owner)?)
-		.await?
-		.into_executor()
 		.await?;
 	let id = Uuid::now_v7();
 	let tool_key = identity(call)?;
@@ -81,7 +79,7 @@ pub(super) async fn start(
 		.await
 		.map_err(crate::Error::from)?;
 	if inserted.is_some() {
-		tx.commit().await.map_err(crate::Error::from)?;
+		tx.commit().await?;
 		return Ok(Start::Send(id));
 	}
 	let row = RemoteConnectionCall::objects()
@@ -109,7 +107,7 @@ pub(super) async fn start(
 		// result from SQL NULL. The status/CHECK constraint preserves that distinction.
 		row.result.map_or(Value::Null, |result| result.0)
 	};
-	tx.commit().await.map_err(crate::Error::from)?;
+	tx.commit().await?;
 	Ok(Start::Replay(value))
 }
 pub(super) async fn authentication(
@@ -141,13 +139,11 @@ pub(super) async fn authentication(
 	let mut tx = store
 		.control_pool
 		.begin_with(outside, &scope(owner)?)
-		.await?
-		.into_executor()
 		.await?;
 	tx.execute(&sql, convert_values(values))
 		.await
 		.map_err(crate::Error::from)?;
-	tx.commit().await.map_err(crate::Error::from)?;
+	tx.commit().await?;
 	Ok(())
 }
 pub(super) async fn finish(
@@ -161,8 +157,6 @@ pub(super) async fn finish(
 	let mut tx = store
 		.control_pool
 		.begin_with(outside, &scope(owner)?)
-		.await?
-		.into_executor()
 		.await?;
 	let (sql, values) = Query::update()
 		.table(Alias::new("remote_connection_calls"))
@@ -177,7 +171,7 @@ pub(super) async fn finish(
 	tx.execute(&sql, convert_values(values))
 		.await
 		.map_err(crate::Error::from)?;
-	tx.commit().await.map_err(crate::Error::from)?;
+	tx.commit().await?;
 	Ok(())
 }
 
@@ -190,8 +184,6 @@ pub(super) async fn abandon(
 	let mut tx = store
 		.control_pool
 		.begin_with(outside, &scope(owner)?)
-		.await?
-		.into_executor()
 		.await?;
 	let (sql, values) = Query::delete()
 		.from_table(Alias::new("remote_connection_calls"))
@@ -200,6 +192,6 @@ pub(super) async fn abandon(
 	tx.execute(&sql, convert_values(values))
 		.await
 		.map_err(crate::Error::from)?;
-	tx.commit().await.map_err(crate::Error::from)?;
+	tx.commit().await?;
 	Ok(())
 }

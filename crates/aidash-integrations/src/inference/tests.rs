@@ -838,16 +838,10 @@ mod exact_routes {
 		)
 		.await;
 		let message = error.to_string();
-		let expired = aidash_application::OutsideTx::test_root(async |outside| {
-			message.find(outside, "approval evidence has expired").await
-		})
-		.unwrap();
-		let media = aidash_application::OutsideTx::test_root(async |outside| {
-			message
-				.find(outside, "media formats not approved: image/png")
-				.await
-		})
-		.unwrap();
+		let expired = message.find("approval evidence has expired").unwrap();
+		let media = message
+			.find("media formats not approved: image/png")
+			.unwrap();
 		assert!(expired < media, "{message}");
 		assert_eq!(calls, 0);
 	}
@@ -866,17 +860,11 @@ mod exact_routes {
 		)
 		.await;
 		let message = error.to_string();
-		let tags = aidash_application::OutsideTx::test_root(async |outside| {
-			message
-				.find(outside, "sub-tags exist: google-vertex/global/priority")
-				.await
-		})
-		.unwrap();
+		let tags = message
+			.find("sub-tags exist: google-vertex/global/priority")
+			.unwrap();
 		assert!(!message.contains("context too long"));
-		let zdr = aidash_application::OutsideTx::test_root(async |outside| {
-			message.find(outside, "zero data retention").await
-		})
-		.unwrap();
+		let zdr = message.find("zero data retention").unwrap();
 		assert!(tags < zdr, "{message}");
 
 		assert!(message.contains("leaf tag"));
@@ -2317,13 +2305,10 @@ fn provider_tools_activity_survives_acceptance_and_model_authored_history() {
 			.count(),
 		2
 	);
-	let assistant = aidash_application::OutsideTx::test_root(async |outside| {
-		messages
-			.iter()
-			.find(outside, |message| message["role"] == "assistant")
-			.await
-	})
-	.unwrap();
+	let assistant = messages
+		.iter()
+		.find(|message| message["role"] == "assistant")
+		.unwrap();
 	assert!(
 		assistant["content"]
 			.as_str()
@@ -2571,15 +2556,12 @@ fn chat_reasoning_details_are_captured_and_sent_back_unchanged() {
 	};
 	let config: ModelConfig = serde_json::from_value(json!({"provider":"openrouter","model_id":"fixture","endpoint":"https://openrouter.ai/api/v1","context_window":62000,"provider_max_output_tokens": 1024,"modalities":["text"],"cost":{}})).unwrap();
 	let sent = request_body(&config, &request, vec![], None, None, Default::default());
-	let assistant = aidash_application::OutsideTx::test_root(async |outside| {
-		sent["messages"]
-			.as_array()
-			.unwrap()
-			.iter()
-			.find(outside, |message| message["role"] == "assistant")
-			.await
-	})
-	.unwrap();
+	let assistant = sent["messages"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|message| message["role"] == "assistant")
+		.unwrap();
 	assert_eq!(assistant["reasoning_details"], details);
 	assert!(assistant.get("reasoning").is_none());
 	assert!(!sent.to_string().contains("_reasoning_items"));

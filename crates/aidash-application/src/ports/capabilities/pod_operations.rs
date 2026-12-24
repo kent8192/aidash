@@ -112,14 +112,14 @@ pub trait PodOperationRepository: Send + Sync {
 	/// Admission is repeated against the original prepared operation.
 	async fn placement_ready(
 		&self,
-		outside: &mut crate::OutsideTx,
+		_outside: &mut crate::OutsideTx,
 		_operation: &PodOperation,
 	) -> Result<bool> {
 		Ok(true)
 	}
 	async fn defer_placement(
 		&self,
-		outside: &mut crate::OutsideTx,
+		_outside: &mut crate::OutsideTx,
 		_operation: &PodOperation,
 		_space: Uuid,
 	) -> Result<()> {

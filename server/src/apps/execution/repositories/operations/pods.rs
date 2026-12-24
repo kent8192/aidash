@@ -154,7 +154,7 @@ async fn run_revoked(
 /// Classify only a lock acquisition in allocation itself. Pool admission and
 /// the Atomic Transaction gate can report the same code for other reasons.
 async fn abort_placement<T>(
-	tx: crate::database::native::Transaction,
+	tx: crate::database::native::Open<'_, crate::database::native::Transaction>,
 	space: Uuid,
 	error: NativeError,
 ) -> NativeResult<T> {
@@ -763,9 +763,9 @@ impl OutsideWork {
 		store: &Store,
 	) -> NativeResult<OutsideDone> {
 		match self {
-			Self::Place(admitted) => {
-				Ok(OutsideDone::Placed(Box::new(admitted.place(store).await?)))
-			}
+			Self::Place(admitted) => Ok(OutsideDone::Placed(Box::new(
+				admitted.place(outside, store).await?,
+			))),
 			Self::Read(read) => Ok(OutsideDone::Read(Box::new(read.run(outside, store).await?))),
 			Self::Attachment(attachment) => Ok(OutsideDone::Attachment {
 				digest: attachment.digest().to_owned(),
@@ -974,7 +974,6 @@ async fn context_handed(
 /// The Pod of a Task already placed, without placing one: a detached file
 /// call keeps the Scratch Space membership stable through settlement.
 pub(crate) async fn settle_file_context(
-	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	access: &mut Access,
 	run: &RunMetadata,
@@ -983,24 +982,45 @@ pub(crate) async fn settle_file_context(
 	let Some(admitted) = admit(store, access, run, denied).await? else {
 		return Ok(None);
 	};
-	// The lookup and the Pod's credentials use their own connections while this
-	// authority holds the Space. They must not wait on what it holds (ADR 0220,
-	// #1847).
-	let (context, _) = crate::database::native::beside(
+	context_beside(
 		"tool_pod_context",
-		context(
-			outside,
-			store,
-			&admitted.policy,
-			&admitted.space,
-			&admitted.tenant,
-			admitted.run,
-			admitted.task,
-			None,
-		),
+		store,
+		&admitted.policy,
+		&admitted.space,
+		&admitted.tenant,
+		admitted.run,
+		admitted.task,
 	)
-	.await?;
-	Ok(Some(context))
+	.await
+	.map(Some)
+	.map_err(Into::into)
+}
+
+/// The [`context`] of a placed Pod, looked up while the caller's authority holds
+/// the Space. It has a task root of its own, since the caller's is lent to that
+/// authority, and its transactions keep to the bounds of
+/// [`beside`](crate::database::native::beside), so they do not wait on what the
+/// authority holds (ADR 0220, #1847).
+async fn context_beside(
+	site: &'static str,
+	store: &Store,
+	policy: &ScratchOperatorPolicy,
+	space: &ScratchSpace,
+	tenant: &str,
+	run: Uuid,
+	task: Uuid,
+) -> NativeResult<PodContext> {
+	let (store, policy) = (store.clone(), policy.clone());
+	let (space, tenant) = (space.clone(), tenant.to_owned());
+	let found = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+		Box::pin(crate::database::native::beside(site, async move {
+			context(outside, &store, &policy, &space, &tenant, run, task, None).await
+		}))
+	})
+	.await
+	.map_err(|error| NativeError::Conflict(error.to_string()))?;
+	found.apply_refusal_note();
+	Ok(found.value?.0)
 }
 
 fn outside(work: OutsideWork) -> Error {
@@ -1012,7 +1032,6 @@ fn no_runner() -> Error {
 }
 
 pub(crate) async fn recheck_attachment_space(
-	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	access: &mut Access,
 	run: &RunMetadata,
@@ -1020,7 +1039,7 @@ pub(crate) async fn recheck_attachment_space(
 ) -> Result<()> {
 	use crate::apps::execution::repositories::egress_credentials;
 
-	let current = settle_file_context(outside, store, access, run, space_refused)
+	let current = settle_file_context(store, access, run, space_refused)
 		.await?
 		.ok_or(aidash_application::Error::Forbidden)?;
 	if pod.scratch_space_id() != current.scratch_space_id() {
@@ -1073,7 +1092,6 @@ pub(crate) async fn recheck_attachment_space(
 /// Layer in place (#1384 decision 3). Nothing is placed: `target` must hold a
 /// Pod already. The caller has checked that the Run may read `target`'s Card.
 pub(crate) async fn inspection_context(
-	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	access: &mut Access,
 	run: &RunMetadata,
@@ -1089,15 +1107,17 @@ pub(crate) async fn inspection_context(
 	if !space.may_use(&starter) || space.node != run.node {
 		return Err(NativeError::Forbidden.into());
 	}
-	// The lookup must not wait on what this authority holds (ADR 0220, #1847).
-	let (context, _) = crate::database::native::beside(
+	context_beside(
 		"inspection_pod_context",
-		context(
-			outside, store, &policy, &space, &tenant, run.id, target, None,
-		),
+		store,
+		&policy,
+		&space,
+		&tenant,
+		run.id,
+		target,
 	)
-	.await?;
-	Ok(context)
+	.await
+	.map_err(Into::into)
 }
 
 /// The Run's Task selects the Duty directory when a Duty started it.
@@ -1864,25 +1884,19 @@ impl Repository<'_> {
 }
 
 /// Return pending hold details when writes to `task`'s Task Layer are on hold.
-pub(crate) async fn storage_write_hold(
-	outside: &mut aidash_application::OutsideTx,
-	store: &Store,
+async fn storage_write_hold(
+	tx: &mut crate::database::native::Transaction,
 	tenant: &str,
 	task: Uuid,
 ) -> NativeResult<Option<aidash_application::CapacityPending>> {
-	let Some(reason) = crate::apps::execution::repositories::task_pods::storage::write_hold(
-		outside, store, tenant, task,
-	)
-	.await?
+	let Some(reason) =
+		crate::apps::execution::repositories::task_pods::storage::write_hold(tx, tenant, task)
+			.await?
 	else {
 		return Ok(None);
 	};
-	let mut tx = store
-		.control_pool
-		.begin_with(outside, &TenancyScope::tenant(tenant)?)
-		.await?;
 	let waited_seconds =
-		crate::apps::execution::repositories::task_pods::waits::storage_wait(&mut tx, task)
+		crate::apps::execution::repositories::task_pods::waits::storage_wait(tx, task)
 			.await?
 			.map(|wait| {
 				(chrono::Utc::now() - wait.since)
@@ -1891,7 +1905,6 @@ pub(crate) async fn storage_write_hold(
 					.as_secs()
 			})
 			.unwrap_or(0);
-	tx.commit().await?;
 	Ok(Some(aidash_application::CapacityPending {
 		reason,
 		waited_seconds,
@@ -1906,7 +1919,13 @@ pub(crate) async fn require_writable_storage(
 	tenant: &str,
 	task: Uuid,
 ) -> NativeResult<()> {
-	let Some(pending) = storage_write_hold(outside, store, tenant, task).await? else {
+	let pending = store
+		.control_pool
+		.scoped_with(outside, &TenancyScope::tenant(tenant)?, async |tx| {
+			storage_write_hold(tx, tenant, task).await
+		})
+		.await?;
+	let Some(pending) = pending else {
 		return Ok(());
 	};
 	if let Ok(settings) = policy(store)
@@ -1944,14 +1963,20 @@ pub(crate) async fn require_writable_storage(
 	Err(NativeError::TaskPodCapacityPending(pending))
 }
 
-/// Return whether writes to `run`'s Task Layer are on hold, typed for `aidash_application`.
+/// Return whether writes to `run`'s Task Layer are on hold, for a tool whose own
+/// transaction is open.
 pub(crate) async fn run_storage_write_hold(
-	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	tenant: &str,
 	run: &RunMetadata,
 ) -> Result<Option<aidash_application::CapacityPending>> {
-	storage_write_hold(outside, store, tenant, run.task_id)
+	store
+		.control_pool
+		.scoped_beside(
+			"storage_write_hold",
+			&TenancyScope::tenant(tenant)?,
+			async |tx| storage_write_hold(tx, tenant, run.task_id).await,
+		)
 		.await
 		.map_err(Into::into)
 }

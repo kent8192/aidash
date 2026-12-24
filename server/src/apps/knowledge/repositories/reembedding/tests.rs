@@ -638,21 +638,26 @@ async fn a_replaced_claim_cannot_dispatch_after_provider_preflight(
 	// Renewal changes only ownership. Neither the model nor the request,
 	// source identity or settings revision can distinguish this stale send.
 	let result = test_root(async |outside| {
-		paid::run_index(outside, &f.store, Some(replacement), |dispatch| async {
-			let current = f
-				.store
-				.pool
-				.atomic(&scope, async |tx| old.renew(tx).await)
-				.await
-				.unwrap();
-			f.store
-				.pool
-				.atomic(&scope, async |tx| current.require(tx, false).await)
-				.await
-				.unwrap();
-			dispatch.unwrap().begin(None).await?;
-			panic!("a superseded claim was admitted");
-		})
+		paid::run_index(
+			outside,
+			&f.store,
+			Some(replacement),
+			async |_outside, paid::Attempt(dispatch)| {
+				let current = f
+					.store
+					.pool
+					.atomic(&scope, async |tx| old.renew(tx).await)
+					.await
+					.unwrap();
+				f.store
+					.pool
+					.atomic(&scope, async |tx| current.require(tx, false).await)
+					.await
+					.unwrap();
+				dispatch.unwrap().begin(None).await?;
+				panic!("a superseded claim was admitted");
+			},
+		)
 		.await
 	})
 	.await;
@@ -687,13 +692,9 @@ async fn a_slow_embedding_does_not_serialize_other_tenant_switches(
 	let other = database.tenant("other").await;
 	let registry =
 		crate::registry::Registry::new(f.store.pool.clone(), &f.store.deployment).unwrap();
-	let target = crate::database::test_root(async |outside| {
-		registry
-			.get(outside, &TenantName::new(TENANT).unwrap(), "e", "1.0.0")
-			.await
-	})
-	.await
-	.unwrap();
+	let target = registry
+		.get(&TenantName::new(TENANT).unwrap(), "e", "1.0.0")
+		.unwrap();
 	test_root(async |outside| {
 		registry
 			.register(outside, &TenantName::new("other").unwrap(), target)
@@ -768,13 +769,9 @@ async fn an_edit_commits_during_provider_io_and_fences_the_old_result(
 	let other = database.tenant("other").await;
 	let registry =
 		crate::registry::Registry::new(f.store.pool.clone(), &f.store.deployment).unwrap();
-	let target = crate::database::test_root(async |outside| {
-		registry
-			.get(outside, &TenantName::new(TENANT).unwrap(), "e", "1.0.0")
-			.await
-	})
-	.await
-	.unwrap();
+	let target = registry
+		.get(&TenantName::new(TENANT).unwrap(), "e", "1.0.0")
+		.unwrap();
 	test_root(async |outside| {
 		registry
 			.register(outside, &TenantName::new("other").unwrap(), target)

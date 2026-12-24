@@ -681,15 +681,10 @@ async fn writes_separate_external_agent_records_from_the_wire() {
 			assert_eq!(&record["payload"][key], value, "{key} in {expected}");
 		}
 	}
-	let first_usage = aidash_application::OutsideTx::test_root(async |outside| {
-		saved
-			.iter()
-			.find(outside, |record| {
-				record["payload"]["sessionUpdate"] == "usage_update"
-			})
-			.await
-	})
-	.unwrap();
+	let first_usage = saved
+		.iter()
+		.find(|record| record["payload"]["sessionUpdate"] == "usage_update")
+		.unwrap();
 	assert!(first_usage["payload"].get("cost").is_none());
 	let permission = &saved[saved.len() - 3];
 	let child_message = &saved[saved.len() - 4];

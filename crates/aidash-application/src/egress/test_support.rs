@@ -170,13 +170,11 @@ impl EgressScopes for MemoryScopes {
 	async fn record(&self, record: ConnectionRecord) -> Result<()> {
 		self.check(&record.scope)?;
 		let mut state = self.state.lock().unwrap();
-		if let Some(existing) = crate::OutsideTx::test_root(async |outside| {
-			state
-				.records
-				.iter_mut()
-				.find(outside, |existing| existing.id == record.id)
-				.await
-		}) {
+		if let Some(existing) = state
+			.records
+			.iter_mut()
+			.find(|existing| existing.id == record.id)
+		{
 			*existing = record;
 		} else {
 			state.records.push(record);

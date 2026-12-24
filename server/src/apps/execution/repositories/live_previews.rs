@@ -468,7 +468,7 @@ pub(crate) async fn read_recheck(
 		return Ok(true);
 	};
 	let grant = crate::bootstrap::execution_grants(store)
-		.grant(preview.run_id)
+		.grant(outside, preview.run_id)
 		.await?;
 	let (identity, subjects, remote) = match grant {
 		Some(grant) => (

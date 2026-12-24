@@ -131,11 +131,6 @@ pub trait RunDetailsScope: Send {
 	async fn invocations(&mut self, id: Uuid, offset: u64) -> Result<Vec<InvocationSummary>>;
 	async fn memory(&mut self, run: &RunMetadata)
 	-> Result<Option<aidash_domain::memory::Binding>>;
-	async fn media_input_routes(
-		&mut self,
-		outside: &mut crate::OutsideTx,
-		run: &RunMetadata,
-	) -> Result<Vec<Vec<String>>>;
 }
 /// Work that borrows one [`RunDetailsScope`] and leaves the transaction with its scope.
 pub type RunDetailsScopeWork<'o> = Box<
@@ -147,7 +142,14 @@ pub type RunDetailsScopeWork<'o> = Box<
 		+ 'o,
 >;
 
+#[async_trait]
 pub trait RunDetailsRepository: Send + Sync {
+	/// The media input routes of `run`'s executable Binding snapshot.
+	async fn media_input_routes(
+		&self,
+		outside: &mut crate::OutsideTx,
+		run: &RunMetadata,
+	) -> Result<Vec<Vec<String>>>;
 	fn with_scope<'o>(
 		&'o self,
 		outside: &'o mut crate::OutsideTx,

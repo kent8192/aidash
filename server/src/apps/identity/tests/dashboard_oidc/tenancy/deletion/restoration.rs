@@ -20,19 +20,32 @@ struct Retirement {
 }
 #[async_trait]
 impl plans::Repository for Retirement {
-	async fn read_snapshot(&self, _: &Owner) -> aidash_application::Result<plans::Snapshot> {
+	async fn read_snapshot(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Owner,
+	) -> aidash_application::Result<plans::Snapshot> {
 		unreachable!()
 	}
 	async fn settled_row(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Owner,
 	) -> aidash_application::Result<Option<aidash_domain::plan_connections::PlanConnection>> {
 		unreachable!()
 	}
-	async fn owner_of(&self, _: Uuid) -> aidash_application::Result<Option<Owner>> {
+	async fn owner_of(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> aidash_application::Result<Option<Owner>> {
 		unreachable!()
 	}
-	async fn owners(&self, tenant: &str) -> aidash_application::Result<Vec<Owner>> {
+	async fn owners(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+	) -> aidash_application::Result<Vec<Owner>> {
 		let tx = self
 			.control
 			.begin(&aidash_application::tenancy::TenancyScope::tenant(tenant)?)
@@ -49,6 +62,7 @@ impl plans::Repository for Retirement {
 	}
 	async fn insert_registered(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &aidash_domain::plan_connections::PlanConnection,
 		_: Uuid,
 		_: bool,
@@ -59,6 +73,7 @@ impl plans::Repository for Retirement {
 	}
 	async fn save_reconnected(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Owner,
 		_: Uuid,
 		_: i64,
@@ -71,6 +86,7 @@ impl plans::Repository for Retirement {
 	}
 	async fn save_state(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Owner,
 		_: i64,
 		_: &aidash_domain::plan_connections::PlanConnection,
@@ -81,6 +97,7 @@ impl plans::Repository for Retirement {
 	}
 	async fn acquire_refresh_claim(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Owner,
 		_: aidash_domain::plan_connections::Pin,
 		_: i64,
@@ -90,6 +107,7 @@ impl plans::Repository for Retirement {
 	}
 	async fn mark_refresh_dispatched(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Owner,
 		_: plans::RefreshClaim,
 		_: &str,
@@ -99,6 +117,7 @@ impl plans::Repository for Retirement {
 	}
 	async fn commit_refreshed(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Owner,
 		_: plans::RefreshClaim,
 		_: &str,
@@ -110,6 +129,7 @@ impl plans::Repository for Retirement {
 	}
 	async fn commit_recovered(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Owner,
 		_: i64,
 		_: Option<i64>,
@@ -121,6 +141,7 @@ impl plans::Repository for Retirement {
 	}
 	async fn mark_refresh_uncertain(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Owner,
 		_: Option<plans::RefreshClaim>,
 		_: i64,
@@ -132,6 +153,7 @@ impl plans::Repository for Retirement {
 	}
 	async fn release_refresh_claim(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Owner,
 		_: plans::RefreshClaim,
 		_: Option<String>,
@@ -140,6 +162,7 @@ impl plans::Repository for Retirement {
 	}
 	async fn release_undispatched_expired_claim(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Owner,
 		_: i64,
 		_: i64,
@@ -148,6 +171,7 @@ impl plans::Repository for Retirement {
 	}
 	async fn finish_discard(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Owner,
 		_: Option<plans::RefreshClaim>,
 		_: i64,
@@ -159,6 +183,7 @@ impl plans::Repository for Retirement {
 	}
 	async fn begin_disconnect(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Owner,
 		_: i64,
 	) -> aidash_application::Result<Option<plans::Ending>> {
@@ -166,6 +191,7 @@ impl plans::Repository for Retirement {
 	}
 	async fn begin_retire(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Owner,
 		_: bool,
 	) -> aidash_application::Result<Option<plans::Ending>> {
@@ -173,6 +199,7 @@ impl plans::Repository for Retirement {
 	}
 	async fn extend_ending(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Owner,
 		_: plans::RefreshClaim,
 	) -> aidash_application::Result<()> {
@@ -180,6 +207,7 @@ impl plans::Repository for Retirement {
 	}
 	async fn release_ending(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Owner,
 		_: plans::RefreshClaim,
 	) -> aidash_application::Result<()> {
@@ -187,6 +215,7 @@ impl plans::Repository for Retirement {
 	}
 	async fn finish_disconnect(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &aidash_domain::plan_connections::PlanConnection,
 		_: bool,
 		_: &'static str,
@@ -220,7 +249,12 @@ impl Store for Unused {
 	) -> aidash_application::Result<String> {
 		unreachable!()
 	}
-	async fn versions(&self, _: &str, _: &str) -> aidash_application::Result<Vec<String>> {
+	async fn versions(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &str,
+		_: &str,
+	) -> aidash_application::Result<Vec<String>> {
 		unreachable!()
 	}
 	async fn disable(
@@ -231,7 +265,12 @@ impl Store for Unused {
 	) -> aidash_application::Result<()> {
 		unreachable!()
 	}
-	async fn destroy(&self, _: &str, _: &str) -> aidash_application::Result<()> {
+	async fn destroy(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &str,
+		_: &str,
+	) -> aidash_application::Result<()> {
 		unreachable!()
 	}
 	async fn delete(
@@ -245,7 +284,21 @@ impl Store for Unused {
 }
 #[async_trait]
 impl KeyMaterialReader for Unused {
-	async fn read(&self, _: &str, _: &str, _: &str) -> aidash_application::Result<SecretString> {
+	async fn read(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		resource: &str,
+		version: &str,
+	) -> aidash_application::Result<SecretString> {
+		self.read_isolated(tenant, resource, version).await
+	}
+	async fn read_isolated(
+		&self,
+		_: &str,
+		_: &str,
+		_: &str,
+	) -> aidash_application::Result<SecretString> {
 		unreachable!()
 	}
 }

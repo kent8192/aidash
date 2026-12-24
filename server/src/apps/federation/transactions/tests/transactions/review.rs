@@ -66,11 +66,18 @@ async fn abort_honors_manifest_attribute_denies(
 		403
 	);
 	assert!(
-		aidash_server::transactions::coordinator::status(&f, Uuid::parse_str(id).unwrap())
+		crate::database::test_root(async |outside| {
+			aidash_server::transactions::coordinator::status(
+				outside,
+				&f,
+				Uuid::parse_str(id).unwrap(),
+			)
 			.await
-			.unwrap()
-			.decision
-			.is_none()
+		})
+		.await
+		.unwrap()
+		.decision
+		.is_none()
 	);
 	cleanup(f, &url, &schema).await;
 }
@@ -465,9 +472,11 @@ async fn transaction_targets_must_belong_to_the_exact_participant_node(
 	);
 	let manifest: aidash_server::transactions::Manifest = serde_json::from_value(input).unwrap();
 	assert!(
-		aidash_server::transactions::coordinator::status(&f, manifest.id)
-			.await
-			.is_err()
+		crate::database::test_root(async |outside| {
+			aidash_server::transactions::coordinator::status(outside, &f, manifest.id).await
+		})
+		.await
+		.is_err()
 	);
 	// Deployment Administrator participation bypasses subject preflight, but must
 	// independently enforce the same stored ownership before any mutation.

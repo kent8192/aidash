@@ -79,6 +79,7 @@ fn actor_label(origin: &BrowserOrigin) -> String {
 impl PlanConnections {
 	pub(crate) async fn status(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -87,7 +88,7 @@ impl PlanConnections {
 		plan_provider(&provider)?;
 		let owner = owner(&actor, origin.as_ref(), &tenant)?;
 		let connection = match &self.runtime.store.plan_connections {
-			Some(service) => service.status(&owner).await?,
+			Some(service) => service.status(outside, &owner).await?,
 			None => None,
 		};
 		let unavailable = self.runtime.store.plan_service().err();
@@ -126,7 +127,7 @@ impl PlanConnections {
 			.ok_or(Error::Forbidden)?
 			.to_owned();
 		// Refuses a shared subject before OpenAI issues anything.
-		let saved_client = service.check(&owner, origin.identity_id).await?;
+		let saved_client = service.check(outside, &owner, origin.identity_id).await?;
 		let pool = &self.runtime.store.pool;
 		let host = domain::host_id(PlanConnectionHost::current(outside, pool).await?)?;
 		let key = listener_key(&origin, &owner, provider)?;
@@ -322,7 +323,7 @@ impl PlanConnections {
 			.await?;
 		Ok(Completed {
 			outcome,
-			connection: service.status(owner).await?,
+			connection: service.status(outside, owner).await?,
 		})
 	}
 
@@ -360,6 +361,7 @@ impl PlanConnections {
 	/// The owner's ChatGPT model list, read with their own Plan Connection.
 	pub(crate) async fn models(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -373,7 +375,7 @@ impl PlanConnections {
 			.plan_service()
 			.map_err(domain::Failure::from)?;
 		Ok(Models {
-			models: service.models(&owner).await?,
+			models: service.models(outside, &owner).await?,
 		})
 	}
 }

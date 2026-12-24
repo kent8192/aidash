@@ -34,7 +34,7 @@ use reinhardt::query::SimpleExpr;
 use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
 use serde_json::{Value, json};
-use std::future::Future;
+use std::{future::Future, ops::ControlFlow};
 use uuid::Uuid;
 
 /// The Store as one Run's executor sees it: every transaction opens in the
@@ -76,15 +76,35 @@ async fn retry_publication<T, F>(attempt: impl Fn() -> F + Send) -> Result<T>
 where
 	F: Future<Output = Result<T>> + Send,
 {
-	for base_ms in [8_u64, 16] {
-		let result = attempt().await;
-		if !result.as_ref().is_err_and(event_records::yielded) {
+	let mut publication = Publication::default();
+	loop {
+		if let ControlFlow::Break(result) = publication.settle(attempt().await).await {
 			return result;
 		}
+	}
+}
+
+/// The attempts of [`retry_publication`], for a caller whose attempt borrows the
+/// root of its task: only one of them may hold it at a time.
+#[derive(Default)]
+struct Publication {
+	yielded: usize,
+}
+
+impl Publication {
+	/// The outcome of an attempt, or a pause before the next one when it gave way
+	/// to another publication.
+	async fn settle<T>(&mut self, result: Result<T>) -> ControlFlow<Result<T>> {
+		let pause = [8_u64, 16].get(self.yielded).copied();
+		let Some(base_ms) = pause.filter(|_| result.as_ref().is_err_and(event_records::yielded))
+		else {
+			return ControlFlow::Break(result);
+		};
+		self.yielded += 1;
 		let jitter = u64::from(Uuid::new_v4().as_bytes()[0]) % base_ms;
 		tokio::time::sleep(std::time::Duration::from_millis(base_ms + jitter)).await;
+		ControlFlow::Continue(())
 	}
-	attempt().await
 }
 
 #[derive(Clone)]
@@ -1181,14 +1201,18 @@ impl Store {
 			DatabaseError, DatabaseErrorKind, Error as FrameworkError,
 		};
 		let id = Uuid::new_v4();
-		let result = retry_publication(|| async {
-			self.pool
+		let mut publication = Publication::default();
+		let result = loop {
+			let attempt = self
+				.pool
 				.atomic_with(outside, scope, async |tx| {
 					event_records::record_id(tx, id, thread, kind, data.clone(), None).await
 				})
-				.await
-		})
-		.await;
+				.await;
+			if let ControlFlow::Break(result) = publication.settle(attempt).await {
+				break result;
+			}
+		};
 		match result {
 			Ok(_) => self
 				.committed_event(outside, scope, id)
@@ -4071,8 +4095,10 @@ impl Store {
 		key: &str,
 		max_input_tokens: usize,
 	) -> Result<()> {
-		retry_publication(|| async {
-			self.pool
+		let mut publication = Publication::default();
+		loop {
+			let attempt = self
+				.pool
 				.atomic_with(outside, scope, async |tx| {
 					InputRecord::admit(
 						tx,
@@ -4085,9 +4111,11 @@ impl Store {
 					)
 					.await
 				})
-				.await
-		})
-		.await
+				.await;
+			if let ControlFlow::Break(result) = publication.settle(attempt).await {
+				break result;
+			}
+		}
 	}
 	pub(crate) async fn accept_run_message_in(
 		&self,

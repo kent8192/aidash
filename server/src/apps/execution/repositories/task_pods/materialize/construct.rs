@@ -226,7 +226,6 @@ async fn build(
 			&runtime,
 			&store.pool,
 			outside,
-			outside,
 			&claimed.tenant,
 			Purpose::CheckpointTree,
 			claimed.checkpoint,

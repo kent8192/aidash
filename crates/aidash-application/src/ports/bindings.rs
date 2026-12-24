@@ -80,7 +80,7 @@ pub trait BindingResolver: Send + Sync {
 #[async_trait]
 pub trait BindingAuthority: Send + Sync {
 	/// Acquire current authority once per assembly or invocation boundary.
-	async fn refresh(&self, outside: &mut crate::OutsideTx, _run: &Run) -> Result<()> {
+	async fn refresh(&self, _outside: &mut crate::OutsideTx, _run: &Run) -> Result<()> {
 		Ok(())
 	}
 	async fn check(

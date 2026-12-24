@@ -114,7 +114,13 @@ async fn paired_subject_completion_preserves_the_stored_execution_chain(
 	assert_eq!(status, if denied { 403 } else { 202 }, "{body}");
 	if denied {
 		assert!(matches!(
-			coordinator::status(&f, manifest.id).await,
+			crate::database::test_root(async |outside| coordinator::status(
+				outside,
+				&f,
+				manifest.id
+			)
+			.await)
+			.await,
 			Err(aidash_server::Error::NotFound(_))
 		));
 		assert_eq!(
@@ -143,24 +149,34 @@ async fn paired_subject_completion_preserves_the_stored_execution_chain(
 		);
 	} else {
 		for _ in 0..12 {
-			if coordinator::advance(&f, manifest.id)
-				.await
-				.unwrap()
-				.complete
+			if crate::database::test_root(async |outside| {
+				coordinator::advance(outside, &f, manifest.id).await
+			})
+			.await
+			.unwrap()
+			.complete
 			{
 				break;
 			}
 		}
-		let outcome = coordinator::status(&f, manifest.id).await.unwrap();
+		let outcome = crate::database::test_root(async |outside| {
+			coordinator::status(outside, &f, manifest.id).await
+		})
+		.await
+		.unwrap();
 		assert!(outcome.complete, "{outcome:?}");
 		assert_eq!(outcome.decision.as_deref(), Some("COMMIT"), "{outcome:?}");
 		for _ in 0..2 {
-			participant::finish(
-				&f,
-				None,
-				node(&f).await.as_str(),
-				&common::share(&f, &manifest, &node(&f).await).await,
-			)
+			crate::database::test_root(async |outside| {
+				participant::finish(
+					outside,
+					&f,
+					None,
+					node(&f).await.as_str(),
+					&common::share(&f, &manifest, &node(&f).await).await,
+				)
+				.await
+			})
 			.await
 			.unwrap();
 		}
@@ -237,7 +253,11 @@ async fn subject_transaction_admission_preserves_only_accepted_obligations(
 	let (status, body) = common::post(&app, &subject, "/api/transactions", json!(manifest)).await;
 	assert_eq!(status, 202, "{body}");
 	for _ in 0..steps_before_revocation {
-		coordinator::advance(&f, manifest.id).await.unwrap();
+		crate::database::test_root(async |outside| {
+			coordinator::advance(outside, &f, manifest.id).await
+		})
+		.await
+		.unwrap();
 	}
 	// Alice's credentials are administered through her browser Mapping; every
 	// one but the Mapping's own is revoked, which includes the submitter's.
@@ -269,15 +289,21 @@ async fn subject_transaction_admission_preserves_only_accepted_obligations(
 		);
 	}
 	for _ in 0..12 {
-		if coordinator::advance(&f, manifest.id)
-			.await
-			.unwrap()
-			.complete
+		if crate::database::test_root(async |outside| {
+			coordinator::advance(outside, &f, manifest.id).await
+		})
+		.await
+		.unwrap()
+		.complete
 		{
 			break;
 		}
 	}
-	let outcome = coordinator::status(&f, manifest.id).await.unwrap();
+	let outcome = crate::database::test_root(async |outside| {
+		coordinator::status(outside, &f, manifest.id).await
+	})
+	.await
+	.unwrap();
 	assert!(outcome.complete, "{outcome:?}");
 	assert_eq!(outcome.decision.as_deref(), Some(decision));
 	assert_eq!(
@@ -382,10 +408,12 @@ async fn atomic_submission_validates_the_entire_manifest_before_creating_work(
 			.starts_with("Failed to deserialize the JSON body into the target type: ")
 	);
 	assert!(matches!(
-		coordinator::status(
+		crate::database::test_root(async |outside| coordinator::status(
+			outside,
 			&f,
 			Uuid::parse_str(external["id"].as_str().unwrap()).unwrap()
 		)
+		.await)
 		.await,
 		Err(Error::NotFound(_))
 	));
@@ -452,7 +480,10 @@ async fn subject_transaction_requires_all_authority_before_persisting_a_manifest
 		return;
 	}
 	assert!(matches!(
-		aidash_server::transactions::coordinator::status(&f, id).await,
+		crate::database::test_root(async |outside| {
+			aidash_server::transactions::coordinator::status(outside, &f, id).await
+		})
+		.await,
 		Err(aidash_server::Error::NotFound(_))
 	));
 	assert_eq!(
@@ -494,7 +525,9 @@ async fn busy_subject_submission_preserves_exact_id_retry_and_current_read_autho
 			.0,
 		202
 	);
-	coordinator::advance(&f, id).await.unwrap();
+	crate::database::test_root(async |outside| coordinator::advance(outside, &f, id).await)
+		.await
+		.unwrap();
 	assert_eq!(
 		common::post(&app, &token, "/api/transactions", manifest.clone())
 			.await
@@ -543,12 +576,16 @@ async fn busy_subject_submission_preserves_exact_id_retry_and_current_read_autho
 		json!([])
 	);
 	for _ in 0..12 {
-		if coordinator::advance(&f, id).await.unwrap().complete {
+		if crate::database::test_root(async |outside| coordinator::advance(outside, &f, id).await)
+			.await
+			.unwrap()
+			.complete
+		{
 			break;
 		}
 	}
 	assert_eq!(
-		coordinator::status(&f, id)
+		crate::database::test_root(async |outside| coordinator::status(outside, &f, id).await)
 			.await
 			.unwrap()
 			.decision
@@ -593,7 +630,11 @@ async fn authority_control_does_not_unlock_ordinary_mutations(
 			.0,
 		202
 	);
-	coordinator::advance(&f, manifest.id).await.unwrap();
+	crate::database::test_root(async |outside| {
+		coordinator::advance(outside, &f, manifest.id).await
+	})
+	.await
+	.unwrap();
 	// Authority metadata and audit can change, but neither HTTP nor a direct
 	// Store mutation may use those control paths to publish application data.
 	for operation in ["evaluate", "simulate"] {
@@ -656,10 +697,12 @@ async fn authority_control_does_not_unlock_ordinary_mutations(
 	.await
 	.unwrap();
 	for _ in 0..8 {
-		if coordinator::advance(&f, manifest.id)
-			.await
-			.unwrap()
-			.complete
+		if crate::database::test_root(async |outside| {
+			coordinator::advance(outside, &f, manifest.id).await
+		})
+		.await
+		.unwrap()
+		.complete
 		{
 			break;
 		}
@@ -737,7 +780,10 @@ async fn deployment_administrators_cannot_submit_list_read_or_abort_transactions
 	let (status, body) = as_administrator("POST", "/api/transactions", attempted).await;
 	assert_eq!(status, 403, "{body}");
 	assert!(matches!(
-		coordinator::status(&f, attempted_id).await,
+		crate::database::test_root(
+			async |outside| coordinator::status(outside, &f, attempted_id).await
+		)
+		.await,
 		Err(aidash_server::Error::NotFound(_))
 	));
 	let (status, body) = as_administrator("GET", "/api/transactions", Value::Null).await;

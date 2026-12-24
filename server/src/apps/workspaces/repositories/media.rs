@@ -386,8 +386,9 @@ impl<'a> SelectedMedia<'a> {
 		outside: &mut aidash_application::OutsideTx,
 	) -> Result<aidash_application::ports::capabilities::pod_operations::PodContext> {
 		let (authority, store, run) = (self.authority.clone(), self.store, self.run);
+		let call = self.call(outside).await?;
 		authority
-			.task_pod(outside, store, self.call(outside).await?, run)
+			.task_pod(outside, store, call, run)
 			.await?
 			.ok_or_else(|| aidash_application::Error::NotFound("Execution Pod".into()))
 	}
@@ -423,7 +424,7 @@ impl<'a> SelectedMedia<'a> {
 		&mut self,
 		outside: &mut aidash_application::OutsideTx,
 		pod: &aidash_application::ports::capabilities::pod_operations::PodContext,
-		read: impl std::future::Future<Output = Result<T>>,
+		read: impl AsyncFnOnce(&mut aidash_application::OutsideTx) -> Result<T>,
 	) -> Result<T> {
 		let (authority, store, run) = (self.authority.clone(), self.store, self.run);
 		let call = self.call(outside).await?;
@@ -439,7 +440,6 @@ impl<'a> SelectedMedia<'a> {
 		// The refreshed lease does not say whether the Run's starter may still
 		// use the Scratch Space, nor whether it was wiped meanwhile.
 		crate::apps::execution::repositories::operations::pods::recheck_attachment_space(
-			outside,
 			store,
 			call.access_mut()?,
 			&run.metadata(),
@@ -459,6 +459,8 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 	) -> Result<aidash_application::ports::execution::media::HandleResolution> {
 		use aidash_application::ports::execution::media::HandleResolution;
 		use aidash_domain::media::{MediaHandle, MediaRendition, MediaSource, ModelMedia};
+		// The lease borrows the selection; these outlive it.
+		let (store, run) = (self.store, self.run);
 		match selection {
 			ModelMedia::File(file_sel) => {
 				let file = files
@@ -470,7 +472,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 				if file.digest != file_sel.expected_digest {
 					return Err(aidash_application::Error::Conflict("FILE_CHANGED".into()));
 				}
-				let immutable_verified = stored::reads_verified(self.store).await?;
+				let immutable_verified = stored::reads_verified(store).await?;
 				Ok(HandleResolution::handle(
 					format!("Selected file: {}", file.path),
 					MediaHandle {
@@ -487,7 +489,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 				))
 			}
 			ModelMedia::PageImage(page_sel) => {
-				if !self.run.is_local(self.store.deployment.as_str()) {
+				if !run.is_local(store.deployment.as_str()) {
 					return Err(aidash_application::Error::Forbidden);
 				}
 				use aidash_domain::media::PageImageOrigin;
@@ -510,8 +512,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 				}
 				let access = self.call(outside).await?.access_mut()?;
 				if let PageImageOrigin::ThreadAttachment { attachment, .. } = &page_sel.origin {
-					if !self
-						.run
+					if !run
 						.context
 						.binding_snapshot
 						.as_deref()
@@ -521,8 +522,8 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 					}
 					let record = access
 						.tool_thread_record(
-							self.run.thread_id,
-							self.run.thread_id,
+							run.thread_id,
+							run.thread_id,
 							"attachment",
 							attachment.attachment_id,
 						)
@@ -542,7 +543,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 					return Err(aidash_application::Error::Forbidden);
 				}
 				let size = Self::page_image_size(access, &page_sel.page_image).await?;
-				let immutable_verified = stored::reads_verified(self.store).await?;
+				let immutable_verified = stored::reads_verified(store).await?;
 				let media_type = aidash_domain::capabilities::extraction::PAGE_IMAGE_MEDIA_TYPE;
 				let path = page_sel.origin.source_ref();
 				let label = match page_sel.visual.as_ref() {
@@ -572,7 +573,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 				))
 			}
 			ModelMedia::DriveFile(drive_sel) => {
-				if !self.run.is_local(self.store.deployment.as_str()) {
+				if !run.is_local(store.deployment.as_str()) {
 					return Err(aidash_application::Error::Forbidden);
 				}
 				let access = self.call(outside).await?.access_mut()?;
@@ -585,7 +586,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 					crate::apps::drives::tools::model_file_metadata(access, drive_sel).await?;
 				let size_u64 = u64::try_from(file.size)
 					.map_err(|_| aidash_application::Error::Conflict("OBJECT_INTEGRITY".into()))?;
-				let immutable_verified = stored::reads_verified(self.store).await?;
+				let immutable_verified = stored::reads_verified(store).await?;
 				Ok(HandleResolution::handle(
 					format!("Selected Drive file: {}", file.path),
 					MediaHandle {
@@ -606,16 +607,15 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 				// Inspect only metadata + first 12 bytes during selection; full
 				// bytes spool & verify SHA-256 before egress (ADR 0246).
 				let (file, head) = self
-					.read_scratch(
-						outside,
-						&pod,
+					.read_scratch(outside, &pod, async |outside| {
 						aidash_application::capabilities::pod::files::read_header(
 							outside,
 							&pod,
 							&scratch_sel.scratch_path,
 							aidash_domain::provider::MEDIA_HEADER_BYTES as u32,
-						),
-					)
+						)
+						.await
+					})
 					.await?;
 				if file.sha256 != scratch_sel.expected_digest {
 					return Err(aidash_application::Error::Conflict("FILE_CHANGED".into()));
@@ -674,7 +674,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 						.ok_or_else(|| {
 							aidash_application::Error::Conflict("OBJECT_INTEGRITY".into())
 						})?;
-					let model = crate::apps::execution::repositories::tools::run_model(self.run)?;
+					let model = crate::apps::execution::repositories::tools::run_model(run)?;
 					let fallback = aidash_application::execution::media::thread_attachment_wav(
 						&model, media_type,
 					)?;
@@ -695,8 +695,9 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 						},
 					));
 				}
+				let lost = self.lost.contains(&att_sel.expected_digest);
 				let access = self.call(outside).await?.access_mut()?;
-				let thread = self.run.thread_id;
+				let thread = run.thread_id;
 				let row: Option<(Uuid, String, String, String, i64, Option<Uuid>)> =
 					crate::database::native::query_as(
 						&Query::select()
@@ -758,7 +759,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 				}
 				let size_u64 = u64::try_from(size_bytes)
 					.map_err(|_| aidash_application::Error::Conflict("OBJECT_INTEGRITY".into()))?;
-				if object_id.is_some() && self.lost.contains(&sha256) {
+				if object_id.is_some() && lost {
 					return Ok(HandleResolution::Unavailable);
 				}
 				let (header, source) = if object_id.is_some() {
@@ -766,7 +767,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 						None,
 						MediaSource::BlobStore {
 							selection: selection.clone(),
-							immutable_verified: stored::reads_verified(self.store).await?,
+							immutable_verified: stored::reads_verified(store).await?,
 						},
 					)
 				} else {
@@ -804,7 +805,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 						header,
 						source,
 					};
-					let (authority, store, run) = (self.authority.clone(), self.store, self.run);
+					let authority = self.authority.clone();
 					loop {
 						let call = self.call(outside).await?;
 						let mut render = None;
@@ -856,12 +857,13 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 		&mut self,
 		outside: &mut aidash_application::OutsideTx,
 	) -> Result<Vec<SelectedFile>> {
+		let (store, run) = (self.store, self.run);
 		let access = self.call(outside).await?.access_mut()?;
 		use aidash_application::{
 			capabilities::files, ports::capabilities::files::FileScopePort as _,
 		};
-		let mut scope = crate::bootstrap::file_scope(Some(self.store), access, Some(self.run));
-		let config = files::settings(&mut scope, &self.run.metadata()).await?;
+		let mut scope = crate::bootstrap::file_scope(Some(store), access, Some(run));
+		let config = files::settings(&mut scope, &run.metadata()).await?;
 		let files: Vec<FileEntry> = scope
 			.bound_references(&config)
 			.await?
@@ -887,13 +889,12 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 		max_bytes: u64,
 	) -> Result<(String, Vec<u8>)> {
 		let pod = self.scratch_pod(outside).await?;
-		self.read_scratch(
-			outside,
-			&pod,
+		self.read_scratch(outside, &pod, async |outside| {
 			aidash_application::capabilities::pod::files::read_snapshot(
 				outside, &pod, path, max_bytes,
-			),
-		)
+			)
+			.await
+		})
 		.await
 	}
 	async fn reference_document_readable(
@@ -908,7 +909,8 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 		if run.agent_id != source.agent_id || run.agent_version != source.agent_version {
 			return Ok(false);
 		}
-		let Some(snapshot) = self.run.context.binding_snapshot.as_deref() else {
+		let selected = self.run;
+		let Some(snapshot) = selected.context.binding_snapshot.as_deref() else {
 			return Ok(false);
 		};
 		let access = self.call(outside).await?.access_mut()?;

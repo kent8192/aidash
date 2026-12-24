@@ -637,19 +637,29 @@ async fn assert_only_own_parts(nodes: &[&Node], manifest: &Manifest) {
 
 async fn steps(node: &Node, id: Uuid, count: usize) {
 	for _ in 0..count {
-		coordinator::advance(&node.f, id).await.unwrap();
+		crate::database::test_root(async |outside| {
+			coordinator::advance(outside, &node.f, id).await
+		})
+		.await
+		.unwrap();
 	}
 }
 async fn complete(node: &Node, id: Uuid) -> aidash_server::transactions::Status {
 	for _ in 0..40 {
-		let state = coordinator::advance(&node.f, id).await.unwrap();
+		let state = crate::database::test_root(async |outside| {
+			coordinator::advance(outside, &node.f, id).await
+		})
+		.await
+		.unwrap();
 		if state.complete {
 			return state;
 		}
 	}
 	panic!(
 		"transaction did not finish: {:?}",
-		coordinator::status(&node.f, id).await.unwrap()
+		crate::database::test_root(async |outside| coordinator::status(outside, &node.f, id).await)
+			.await
+			.unwrap()
 	);
 }
 async fn unavailable(node: &Node, thread: Uuid) {
@@ -823,11 +833,13 @@ async fn two_node_commit_hides_partial_application_and_releases_only_after_all_a
 	);
 	steps(&a, manifest.id, 1).await; // Durable commit precedes any application.
 	assert_eq!(
-		coordinator::status(&a.f, manifest.id)
-			.await
-			.unwrap()
-			.decision
-			.as_deref(),
+		crate::database::test_root(
+			async |outside| coordinator::status(outside, &a.f, manifest.id).await
+		)
+		.await
+		.unwrap()
+		.decision
+		.as_deref(),
 		Some("COMMIT")
 	);
 	assert!(
@@ -848,11 +860,13 @@ async fn two_node_commit_hides_partial_application_and_releases_only_after_all_a
 		.unwrap()
 	);
 	assert_eq!(
-		coordinator::status(&a.f, manifest.id)
-			.await
-			.unwrap()
-			.decision
-			.as_deref(),
+		crate::database::test_root(
+			async |outside| coordinator::status(outside, &a.f, manifest.id).await
+		)
+		.await
+		.unwrap()
+		.decision
+		.as_deref(),
 		Some("COMMIT")
 	);
 	steps(&a, manifest.id, 1).await;
@@ -893,17 +907,24 @@ async fn two_node_commit_hides_partial_application_and_releases_only_after_all_a
 		"new-b"
 	);
 	assert!(
-		!coordinator::status(&a.f, manifest.id)
-			.await
-			.unwrap()
-			.visible
+		!crate::database::test_root(async |outside| coordinator::status(
+			outside,
+			&a.f,
+			manifest.id
+		)
+		.await)
+		.await
+		.unwrap()
+		.visible
 	);
 	steps(&a, manifest.id, 1).await; // Visibility certificate, barriers still retained.
 	assert!(
-		coordinator::status(&a.f, manifest.id)
-			.await
-			.unwrap()
-			.visible
+		crate::database::test_root(
+			async |outside| coordinator::status(outside, &a.f, manifest.id).await
+		)
+		.await
+		.unwrap()
+		.visible
 	);
 	steps(&a, manifest.id, 1).await;
 	assert_eq!(a.get(&format!("/api/threads/{wa}")).await.0, 200);
@@ -913,12 +934,14 @@ async fn two_node_commit_hides_partial_application_and_releases_only_after_all_a
 	for (node, thread) in [(&a, wa), (&b, wb)] {
 		assert_eq!(node.get(&format!("/api/threads/{thread}")).await.0, 200);
 		assert_eq!(
-			participant::finish(
+			crate::database::test_root(async |outside| participant::finish(
+				outside,
 				&node.f,
 				None,
 				a.address.as_str(),
 				&common::share(&a.f, &manifest, &node.address).await
 			)
+			.await)
 			.await
 			.unwrap()
 			.phase,
@@ -990,12 +1013,14 @@ async fn stale_prepare_aborts_every_node_and_delayed_reserve_cannot_resurrect_it
 			"ABORTED"
 		);
 		assert_eq!(
-			participant::finish(
+			crate::database::test_root(async |outside| participant::finish(
+				outside,
 				&node.f,
 				None,
 				a.address.as_str(),
 				&common::share(&a.f, &manifest, &node.address).await
 			)
+			.await)
 			.await
 			.unwrap()
 			.phase,
@@ -1024,7 +1049,11 @@ async fn partition_after_commit_retains_barriers_and_restart_recovers_the_same_d
 	steps(&a, manifest.id, 5).await;
 	b.stop().await;
 	steps(&a, manifest.id, 2).await;
-	let waiting = coordinator::status(&a.f, manifest.id).await.unwrap();
+	let waiting = crate::database::test_root(async |outside| {
+		coordinator::status(outside, &a.f, manifest.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(waiting.decision.as_deref(), Some("COMMIT"));
 	assert!(!waiting.visible);
 	assert!(waiting.last_error.is_some());
@@ -1042,7 +1071,11 @@ async fn partition_after_commit_retains_barriers_and_restart_recovers_the_same_d
 	// Real remote Finish and its reverse durable-decision read must learn B
 	// before virtualizing only the sender's retirement clock.
 	steps(&a, manifest.id, 1).await;
-	let applied = coordinator::status(&a.f, manifest.id).await.unwrap();
+	let applied = crate::database::test_root(async |outside| {
+		coordinator::status(outside, &a.f, manifest.id).await
+	})
+	.await
+	.unwrap();
 	assert!(
 		applied.last_error.is_none(),
 		"first pending-COMMIT Finish failed: recorded last_error={:?}",
@@ -1129,7 +1162,11 @@ async fn overlapping_coordinators_use_the_same_node_order_without_lost_updates(
 		.unwrap();
 	steps(&a, first.id, 1).await;
 	steps(&b, second.id, 1).await;
-	let waiting = coordinator::status(&b.f, second.id).await.unwrap();
+	let waiting = crate::database::test_root(async |outside| {
+		coordinator::status(outside, &b.f, second.id).await
+	})
+	.await
+	.unwrap();
 	assert!(waiting.decision.is_none());
 	assert!(waiting.last_error.is_some());
 	assert_eq!(
@@ -1389,20 +1426,28 @@ async fn thread_task_execution_and_completion_message_commit_together_once(
 		"{committed:?}"
 	);
 	for _ in 0..2 {
-		participant::finish(
-			&a.f,
-			None,
-			a.address.as_str(),
-			&common::share(&a.f, &manifest, &a.address).await,
-		)
+		crate::database::test_root(async |outside| {
+			participant::finish(
+				outside,
+				&a.f,
+				None,
+				a.address.as_str(),
+				&common::share(&a.f, &manifest, &a.address).await,
+			)
+			.await
+		})
 		.await
 		.unwrap();
-		participant::finish(
-			&b.f,
-			None,
-			a.address.as_str(),
-			&common::share(&a.f, &manifest, &b.address).await,
-		)
+		crate::database::test_root(async |outside| {
+			participant::finish(
+				outside,
+				&b.f,
+				None,
+				a.address.as_str(),
+				&common::share(&a.f, &manifest, &b.address).await,
+			)
+			.await
+		})
 		.await
 		.unwrap();
 	}
@@ -1577,11 +1622,13 @@ async fn peer_trust_denial_aborts_promptly_and_revocation_preserves_admitted_rec
 	steps(&a, manifest.id, 2).await;
 	// A terminal peer rejection must abort immediately, without waiting for the deadline.
 	assert_eq!(
-		coordinator::status(&a.f, manifest.id)
-			.await
-			.unwrap()
-			.decision
-			.as_deref(),
+		crate::database::test_root(
+			async |outside| coordinator::status(outside, &a.f, manifest.id).await
+		)
+		.await
+		.unwrap()
+		.decision
+		.as_deref(),
 		Some("ABORT")
 	);
 	complete(&a, manifest.id).await;
@@ -1694,7 +1741,9 @@ async fn every_durable_transition_survives_fresh_pools_and_http_servers(#[future
 		let state = environment
 			.bounded(
 				format!("transition {transitions}: advance"),
-				coordinator::advance(&a.f, manifest.id),
+				crate::database::test_root(async |outside| {
+					coordinator::advance(outside, &a.f, manifest.id).await
+				}),
 			)
 			.await
 			.unwrap();
@@ -1846,11 +1895,13 @@ async fn actual_worker_sigkill_after_commit_recovers_without_replaying_effects(
 	);
 	drop(worker); // SIGKILL the real coordinator worker, including its recovery loops.
 	assert_eq!(
-		coordinator::status(&a.f, manifest.id)
-			.await
-			.unwrap()
-			.decision
-			.as_deref(),
+		crate::database::test_root(
+			async |outside| coordinator::status(outside, &a.f, manifest.id).await
+		)
+		.await
+		.unwrap()
+		.decision
+		.as_deref(),
 		Some("COMMIT")
 	);
 	unavailable(&a, wa).await;
@@ -1870,10 +1921,12 @@ async fn actual_worker_sigkill_after_commit_recovers_without_replaying_effects(
 	);
 	let completed = tokio::time::timeout(std::time::Duration::from_secs(15), async {
 		loop {
-			if coordinator::status(&a.f, manifest.id)
-				.await
-				.unwrap()
-				.complete
+			if crate::database::test_root(async |outside| {
+				coordinator::status(outside, &a.f, manifest.id).await
+			})
+			.await
+			.unwrap()
+			.complete
 			{
 				break;
 			}
@@ -1953,11 +2006,24 @@ async fn unreachable_aborted_transactions_cannot_starve_later_local_work(
 		test_root(async |outside| coordinator::recover_once(outside, &a.f).await)
 			.await
 			.unwrap();
-		if coordinator::status(&a.f, local.id).await.unwrap().complete {
+		if crate::database::test_root(async |outside| {
+			coordinator::status(outside, &a.f, local.id).await
+		})
+		.await
+		.unwrap()
+		.complete
+		{
 			break;
 		}
 	}
-	assert!(coordinator::status(&a.f, local.id).await.unwrap().complete);
+	assert!(
+		crate::database::test_root(
+			async |outside| coordinator::status(outside, &a.f, local.id).await
+		)
+		.await
+		.unwrap()
+		.complete
+	);
 	assert_eq!(
 		aidash_server::database::test_root(async |outside| a
 			.f
@@ -2155,7 +2221,13 @@ async fn mapped_transaction_admission_and_revocation(
 		.await;
 		assert_eq!(status, 403, "{body}");
 		assert!(matches!(
-			coordinator::status(&a.f, manifest.id).await,
+			crate::database::test_root(async |outside| coordinator::status(
+				outside,
+				&a.f,
+				manifest.id
+			)
+			.await)
+			.await,
 			Err(Error::NotFound(_))
 		));
 		for node in [&a, &b] {
@@ -2263,7 +2335,13 @@ async fn mapped_transaction_admission_and_revocation(
 			a.f.client = http_client;
 			let f = a.f.clone();
 			let id = manifest.id;
-			let pending = tokio::spawn(async move { coordinator::advance(&f, id).await.unwrap() });
+			let pending = tokio::spawn(async move {
+				crate::database::test_root(async |outside| {
+					coordinator::advance(outside, &f, id).await
+				})
+				.await
+				.unwrap()
+			});
 			tokio::time::timeout(std::time::Duration::from_secs(10), admitted.notified())
 				.await
 				.unwrap();
@@ -2318,7 +2396,17 @@ async fn mapped_transaction_admission_and_revocation(
 				assert_eq!(ticket["id"], json!(manifest.id));
 				assert_eq!(
 					ticket["digest"],
-					json!(coordinator::status(&a.f, manifest.id).await.unwrap().digest)
+					json!(
+						crate::database::test_root(async |outside| coordinator::status(
+							outside,
+							&a.f,
+							manifest.id
+						)
+						.await)
+						.await
+						.unwrap()
+						.digest
+					)
 				);
 			}
 
@@ -2619,11 +2707,13 @@ async fn node_closure_preserves_decided_recovery_but_denies_new_or_misbound_requ
 	b.stop().await;
 	steps(&a, manifest.id, 2).await;
 	assert_eq!(
-		coordinator::status(&a.f, manifest.id)
-			.await
-			.unwrap()
-			.decision
-			.as_deref(),
+		crate::database::test_root(
+			async |outside| coordinator::status(outside, &a.f, manifest.id).await
+		)
+		.await
+		.unwrap()
+		.decision
+		.as_deref(),
 		Some("COMMIT")
 	);
 	b.restart().await;
@@ -2640,7 +2730,11 @@ async fn node_closure_preserves_decided_recovery_but_denies_new_or_misbound_requ
 			.await;
 		assert_eq!(status, 200, "{value}");
 	}
-	let pending = coordinator::status(&a.f, manifest.id).await.unwrap();
+	let pending = crate::database::test_root(async |outside| {
+		coordinator::status(outside, &a.f, manifest.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(pending.decision.as_deref(), Some("COMMIT"));
 	assert!(!pending.visible && !pending.complete);
 	// The real closed Nodes retain their exact already-decided obligation.
@@ -2654,7 +2748,11 @@ async fn node_closure_preserves_decided_recovery_but_denies_new_or_misbound_requ
 	a.application.context.set_singleton(a.f.clone());
 	b.application.context.set_singleton(b.f.clone());
 	steps(&a, manifest.id, 1).await;
-	let learned = coordinator::status(&a.f, manifest.id).await.unwrap();
+	let learned = crate::database::test_root(async |outside| {
+		coordinator::status(outside, &a.f, manifest.id).await
+	})
+	.await
+	.unwrap();
 	assert!(
 		learned.last_error.is_none(),
 		"first closed-node Finish failed: recorded last_error={:?}",

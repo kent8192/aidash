@@ -86,9 +86,13 @@ impl ManagementRepository for Repository {
 			Error::from(error).into()
 		})
 	}
-	async fn status(&self, id: Uuid) -> Result<Status> {
+	async fn status(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+	) -> Result<Status> {
 		crate::bootstrap::transaction_coordinator(&self.runtime)
-			.status(id)
+			.status(outside, id)
 			.await
 	}
 	async fn history(

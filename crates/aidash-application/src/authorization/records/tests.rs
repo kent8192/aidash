@@ -177,17 +177,15 @@ impl ThreadRecordScope for Scope {
 		_: Uuid,
 		id: Uuid,
 	) -> Result<Option<aidash_domain::media::AttachmentRecord>> {
-		Ok(crate::OutsideTx::test_root(async |outside| {
-			self.attachments
-				.iter()
-				.find(outside, |row| row.attachment.id == id)
-				.await
-		})
-		.map(|row| aidash_domain::media::AttachmentRecord {
-			message_id: row.message_id,
-			attachment: row.attachment.clone(),
-			sha256: "digest".into(),
-		}))
+		Ok(self
+			.attachments
+			.iter()
+			.find(|row| row.attachment.id == id)
+			.map(|row| aidash_domain::media::AttachmentRecord {
+				message_id: row.message_id,
+				attachment: row.attachment.clone(),
+				sha256: "digest".into(),
+			}))
 	}
 	async fn event_record(&mut self, thread: Uuid, id: Uuid) -> Result<Option<Event>> {
 		self.touch("event")?;

@@ -532,16 +532,13 @@ fn selection(scope: &FileScope, file_id: Uuid) -> ModelMedia {
 		file_id,
 		thread_id: None,
 		area_id: None,
-		expected_digest: crate::OutsideTx::test_root(async |outside| {
-			scope
-				.files
-				.iter()
-				.find(outside, |file| file.file_id == file_id)
-				.await
-		})
-		.unwrap()
-		.digest
-		.clone(),
+		expected_digest: scope
+			.files
+			.iter()
+			.find(|file| file.file_id == file_id)
+			.unwrap()
+			.digest
+			.clone(),
 	})
 }
 

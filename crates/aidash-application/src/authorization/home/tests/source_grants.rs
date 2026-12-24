@@ -759,16 +759,13 @@ fn inspection_with_memory(change: impl Fn(&mut Value)) -> Inspection {
 			saved.digest = digest(&json!(saved.definition));
 		}
 	}
-	let agent = crate::OutsideTx::test_root(async |outside| {
-		snapshot
-			.definitions
-			.iter()
-			.find(outside, |saved| saved.identity == snapshot.agent)
-			.await
-	})
-	.unwrap()
-	.definition
-	.clone();
+	let agent = snapshot
+		.definitions
+		.iter()
+		.find(|saved| saved.identity == snapshot.agent)
+		.unwrap()
+		.definition
+		.clone();
 	let definitions = snapshot
 		.definitions
 		.iter()

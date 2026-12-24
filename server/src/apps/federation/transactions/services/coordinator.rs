@@ -2,16 +2,24 @@ use super::{Manifest, Status, Vote};
 use crate::{Result, federation::Federation};
 use uuid::Uuid;
 
-pub async fn status(f: &Federation, id: Uuid) -> Result<Status> {
+pub async fn status(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	id: Uuid,
+) -> Result<Status> {
 	crate::bootstrap::transaction_coordinator(f)
-		.status(id)
+		.status(outside, id)
 		.await
 		.map(Into::into)
 		.map_err(Into::into)
 }
-pub async fn votes(f: &Federation, id: Uuid) -> Result<Vec<Vote>> {
+pub async fn votes(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	id: Uuid,
+) -> Result<Vec<Vote>> {
 	crate::bootstrap::transaction_coordinator(f)
-		.votes(id)
+		.votes(outside, id)
 		.await
 		.map(|votes| votes.into_iter().map(Into::into).collect())
 		.map_err(Into::into)
@@ -73,9 +81,13 @@ pub async fn abort(
 		.map_err(Into::into)
 }
 /// Make one durable protocol transition using the same application workflow as recovery.
-pub async fn advance(f: &Federation, id: Uuid) -> Result<Status> {
+pub async fn advance(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	id: Uuid,
+) -> Result<Status> {
 	crate::bootstrap::transaction_coordinator(f)
-		.advance(id)
+		.advance(outside, id)
 		.await
 		.map(Into::into)
 		.map_err(Into::into)

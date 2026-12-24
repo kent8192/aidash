@@ -103,7 +103,6 @@ impl Client {
 	}
 	pub async fn request<T: DeserializeOwned>(
 		&self,
-		outside: &mut crate::OutsideTx,
 		node: &str,
 		path: &str,
 		body: &Value,
@@ -138,7 +137,7 @@ impl Client {
 		})?;
 		let home = home_authority(path);
 		let budget = home_request_timeout(path);
-		let request = self.transport.request(outside, &route, path, body);
+		let request = self.transport.request(&route, path, body);
 		let reply = if let Some(budget) = budget {
 			tokio::time::timeout(budget, request)
 				.await

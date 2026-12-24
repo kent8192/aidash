@@ -16,20 +16,19 @@ struct Repo(Arc<Mutex<Data>>);
 #[async_trait]
 impl Repository for Repo {
 	async fn named(&self, tenant: &str, name: &str) -> Result<Option<TenantSecret>> {
-		Ok(crate::OutsideTx::test_root(async |outside| {
-			self.0
-				.lock()
-				.await
-				.rows
-				.values()
-				.find(outside, |r| {
-					r.tenant == tenant
-						&& r.name == name && r.owner.is_none()
-						&& r.state != State::Deleted
-				})
-				.await
-		})
-		.cloned())
+		Ok(self
+			.0
+			.lock()
+			.await
+			.rows
+			.values()
+			.find(|r| {
+				r.tenant == tenant
+					&& r.name == name
+					&& r.owner.is_none()
+					&& r.state != State::Deleted
+			})
+			.cloned())
 	}
 	async fn by_id(&self, _tenant: &str, id: Uuid) -> Result<Option<TenantSecret>> {
 		Ok(self.0.lock().await.rows.get(&id).cloned())
@@ -191,7 +190,12 @@ impl Store for FakeStore {
 		versions.insert(name.clone(), (key.expose_secret().to_owned(), "enabled"));
 		Ok(name)
 	}
-	async fn versions(&self, _: &str, resource: &str) -> Result<Vec<String>> {
+	async fn versions(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		resource: &str,
+	) -> Result<Vec<String>> {
 		if let Some(repo) = self.overtaking.lock().await.take() {
 			let value = SecretString::from("newest-secret-value".to_owned());
 			let version = crate::OutsideTx::test_root(async |outside| {
@@ -223,7 +227,7 @@ impl Store for FakeStore {
 		}
 		Ok(())
 	}
-	async fn destroy(&self, _: &str, version: &str) -> Result<()> {
+	async fn destroy(&self, _outside: &mut crate::OutsideTx, _: &str, version: &str) -> Result<()> {
 		for versions in self.state.lock().await.values_mut() {
 			if let Some(v) = versions.get_mut(version) {
 				v.0.clear();
@@ -258,7 +262,7 @@ impl Store for FakeStore {
 	}
 	async fn add_secret_version(
 		&self,
-		_outside: &mut crate::OutsideTx,
+		outside: &mut crate::OutsideTx,
 		tenant: &str,
 		resource: &str,
 		hosts: &[String],
@@ -284,7 +288,16 @@ impl Store for FakeStore {
 }
 #[async_trait]
 impl KeyMaterialReader for FakeStore {
-	async fn read(&self, _: &str, resource: &str, version: &str) -> Result<SecretString> {
+	async fn read(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		tenant: &str,
+		resource: &str,
+		version: &str,
+	) -> Result<SecretString> {
+		self.read_isolated(tenant, resource, version).await
+	}
+	async fn read_isolated(&self, _: &str, resource: &str, version: &str) -> Result<SecretString> {
 		match self
 			.state
 			.lock()

@@ -118,7 +118,12 @@ impl Store for MemoryStore {
 		entry.push(key.expose_secret().to_owned());
 		Ok(format!("{resource}/versions/{}", entry.len()))
 	}
-	async fn versions(&self, _tenant: &str, resource: &str) -> Result<Vec<String>> {
+	async fn versions(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_tenant: &str,
+		resource: &str,
+	) -> Result<Vec<String>> {
 		Ok((1..=self
 			.versions
 			.lock()
@@ -136,7 +141,12 @@ impl Store for MemoryStore {
 	) -> Result<()> {
 		Ok(())
 	}
-	async fn destroy(&self, _tenant: &str, _: &str) -> Result<()> {
+	async fn destroy(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_tenant: &str,
+		_: &str,
+	) -> Result<()> {
 		Ok(())
 	}
 	async fn delete(

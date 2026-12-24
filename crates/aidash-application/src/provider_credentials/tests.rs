@@ -153,14 +153,10 @@ impl Repository for Repo {
 	) -> Result<()> {
 		assert_eq!(b.tenant, tenant);
 		let mut data = self.0.lock().await;
-		let current = crate::OutsideTx::test_root(async |outside| {
-			data.bindings
-				.values()
-				.find(outside, |existing| {
-					existing.tenant == tenant && existing.provider == b.provider
-				})
-				.await
-		});
+		let current = data
+			.bindings
+			.values()
+			.find(|existing| existing.tenant == tenant && existing.provider == b.provider);
 		if current.map_or(0, |existing| existing.revision) != expected_revision {
 			return Err(Error::Conflict(
 				"stale Provider Credential Binding revision".into(),
@@ -229,7 +225,12 @@ impl Store for FakeStore {
 		versions.insert(name.clone(), (key.clone(), "enabled"));
 		Ok(name)
 	}
-	async fn versions(&self, _tenant: &str, resource: &str) -> Result<Vec<String>> {
+	async fn versions(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_tenant: &str,
+		resource: &str,
+	) -> Result<Vec<String>> {
 		self.version_lists.lock().await.push(resource.into());
 		if let Some(repo) = self.overtaking.lock().await.take() {
 			let value = SecretString::from("newest-secret-value".to_owned());
@@ -276,7 +277,12 @@ impl Store for FakeStore {
 		}
 		panic!("unknown version")
 	}
-	async fn destroy(&self, _tenant: &str, version: &str) -> Result<()> {
+	async fn destroy(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_tenant: &str,
+		version: &str,
+	) -> Result<()> {
 		if self.destroy_failure.lock().await.as_deref() == Some(version) {
 			return Err(Error::upstream(
 				crate::upstream::Service::SecretStore,
@@ -512,7 +518,9 @@ async fn pending_reconciliation_uses_rows_and_cleans_only_expired_pending_resour
 	pending.created_at = Utc::now() - Duration::minutes(6);
 	let id = pending.id;
 	repo.0.lock().await.rows.insert(id, pending);
-	store.create("alpha", id).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| store.create(outside, "alpha", id).await)
+		.await
+		.unwrap();
 	assert_eq!(
 		crate::OutsideTx::test_root(async |outside| s.reconcile(outside).await)
 			.await
@@ -696,7 +704,16 @@ async fn reconciler_destroys_the_version_a_rotation_crash_left_unpinned() {
 
 #[async_trait]
 impl crate::provider_access::KeyMaterialReader for FakeStore {
-	async fn read(&self, _: &str, resource: &str, version: &str) -> Result<SecretString> {
+	async fn read(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		tenant: &str,
+		resource: &str,
+		version: &str,
+	) -> Result<SecretString> {
+		self.read_isolated(tenant, resource, version).await
+	}
+	async fn read_isolated(&self, _: &str, resource: &str, version: &str) -> Result<SecretString> {
 		let state = self.state.lock().await;
 		let (key, status) = state.get(resource).and_then(|v| v.get(version)).unwrap();
 		if *status != "enabled" {
@@ -1534,7 +1551,9 @@ async fn purge_ends_every_credential_of_one_tenant_bound_or_not_and_resumes_afte
 	row.pinned_version = None;
 	row.secret_resource = store.resource(pending);
 	repo.0.lock().await.rows.insert(pending, row);
-	store.create("alpha", pending).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| store.create(outside, "alpha", pending).await)
+		.await
+		.unwrap();
 	// Act: the first attempt cannot delete the secrets.
 	*store.delete_failure.lock().await = true;
 	assert!(

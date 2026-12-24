@@ -885,10 +885,12 @@ pub async fn share(
 	manifest: &aidash_server::transactions::Manifest,
 	node: &str,
 ) -> aidash_server::transactions::Share {
-	let seed = aidash_server::transactions::coordinator::status(coordinator, manifest.id)
-		.await
-		.map(|status| status.seed)
-		.unwrap_or_else(|_| "5e".repeat(32));
+	let seed = crate::database::test_root(async |outside| {
+		aidash_server::transactions::coordinator::status(outside, coordinator, manifest.id).await
+	})
+	.await
+	.map(|status| status.seed)
+	.unwrap_or_else(|_| "5e".repeat(32));
 	manifest.share(&seed, node).unwrap()
 }
 

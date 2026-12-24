@@ -216,6 +216,7 @@ pub(crate) async fn stage_attachments(
 		});
 	}
 	let unchanged = super::task_pods::unchanged(
+		outside,
 		store,
 		tenant,
 		task,

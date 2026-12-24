@@ -64,8 +64,14 @@ pub trait CoordinatorRepository: Send + Sync {
 		state: &Status,
 		node: &str,
 	) -> Result<()>;
-	async fn settle_authority(&self, id: Uuid, node: &str, phase: &str) -> Result<()>;
-	async fn scoped(&self, id: Uuid) -> Result<bool>;
+	async fn settle_authority(
+		&self,
+		outside: &mut crate::OutsideTx,
+		id: Uuid,
+		node: &str,
+		phase: &str,
+	) -> Result<()>;
+	async fn scoped(&self, outside: &mut crate::OutsideTx, id: Uuid) -> Result<bool>;
 	async fn fault(&self, id: Uuid, point: &str) -> Result<()>;
 }
 

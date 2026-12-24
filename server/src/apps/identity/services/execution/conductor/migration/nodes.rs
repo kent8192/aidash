@@ -1371,7 +1371,6 @@ async fn coordinate_for_topology_inner(
 	}
 	let record = coordinate_migration(
 		outside,
-		outside,
 		f,
 		&coordination.tenant,
 		&run.node,

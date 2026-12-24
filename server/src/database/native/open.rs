@@ -135,6 +135,17 @@ impl Open<'_, Transaction> {
 	pub async fn rollback(self) -> Result<()> {
 		self.end(async |tx| ended(tx.rollback().await)).await.0
 	}
+
+	/// Like [`Transaction::abandon`].
+	pub(crate) async fn abandon(self, cause: crate::Error) -> crate::Error {
+		self.end(async |tx| {
+			let error = tx.abandon(cause).await;
+			let disposed = !is_unconfirmed_disposal(&error);
+			(error, disposed)
+		})
+		.await
+		.0
+	}
 }
 
 impl Pool {

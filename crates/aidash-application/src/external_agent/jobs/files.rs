@@ -219,7 +219,6 @@ pub struct ScratchPart {
 }
 
 pub async fn prepare_part(
-	outside: &mut crate::OutsideTx,
 	scope: &mut dyn FileScopePort,
 	run: &RunMetadata,
 	material: &ResolvedMaterial,
@@ -258,10 +257,7 @@ pub async fn prepare_part(
 			path,
 			expected_digest,
 		} => {
-			let pod = scope
-				.recheck_pod(outside, run)
-				.await?
-				.ok_or_else(unavailable)?;
+			let pod = scope.recheck_pod(run).await?.ok_or_else(unavailable)?;
 			Ok(MaterialPartPlan::Scratch(ScratchPart {
 				pod: Box::new(pod),
 				path: path.clone(),

@@ -530,13 +530,17 @@ async fn try_renew(
 	claimed: &Claimed,
 ) -> RenewAction {
 	let until = chrono::Utc::now() + chrono::Duration::seconds(LEASE_SECONDS);
+	// One attempt runs at a time, and each borrows the root alone.
+	let root = tokio::sync::Mutex::new(outside);
+	let root = &root;
 	renew_claim_with(
 		"refdoc_extract_renew",
 		SETTLE_POLICY,
 		|deadline| async move {
+			let mut held = root.lock().await;
 			store
 				.pool
-				.atomic_with(outside, &MAINTENANCE, async |tx| {
+				.atomic_with(&mut held, &MAINTENANCE, async |tx| {
 					extraction_records::renew_with_deadline(tx, &deadline, claimed, until).await
 				})
 				.await
@@ -572,13 +576,18 @@ async fn save_settlement(
 ) -> Result<StorageOutcome> {
 	// External extraction returned a result; never release the claim as
 	// unexecuted if saving the result hits contention or an ambiguous commit.
+	// The save and its fallback run one after the other. Each borrows the root
+	// alone.
+	let root = tokio::sync::Mutex::new(outside);
+	let root = &root;
 	store_settlement_with(
 		AttemptState::ResponseObtainedReceiptPending,
 		SETTLE_POLICY,
 		move |deadline| async move {
+			let mut held = root.lock().await;
 			store
 				.pool
-				.atomic_with(outside, tenant, async |tx| match prepared {
+				.atomic_with(&mut held, tenant, async |tx| match prepared {
 					PreparedSettlement::Ready {
 						size,
 						sha256,
@@ -606,9 +615,10 @@ async fn save_settlement(
 				.await
 		},
 		move |deadline| async move {
+			let mut held = root.lock().await;
 			store
 				.pool
-				.atomic_with(outside, tenant, async |tx| {
+				.atomic_with(&mut held, tenant, async |tx| {
 					extraction_records::unfinished_with_deadline(
 						tx,
 						&deadline,
@@ -660,6 +670,10 @@ async fn release_unexecuted_claim(
 	let fence = extraction_records::attempt_fence(claimed);
 	let revocation_key = extraction_records::revocation_key(claimed);
 	let lease = Duration::from_secs(LEASE_SECONDS.unsigned_abs());
+	// The revocation and the release run one after the other. Each borrows the
+	// root alone.
+	let root = tokio::sync::Mutex::new(outside);
+	let root = &root;
 	let outcome = leased_settlement::reconcile_until_expiry(lease, || {
 		release_claim_with(
 			fence.clone(),
@@ -667,17 +681,19 @@ async fn release_unexecuted_claim(
 			dispatch_state,
 			SETTLE_POLICY,
 			move |deadline| async move {
+				let mut held = root.lock().await;
 				store
 					.pool
-					.atomic_with(outside, &MAINTENANCE, async |tx| {
+					.atomic_with(&mut held, &MAINTENANCE, async |tx| {
 						extraction_records::revoke_never_dispatched(tx, &deadline, claimed).await
 					})
 					.await
 			},
 			move |proof, deadline| async move {
+				let mut held = root.lock().await;
 				store
 					.pool
-					.atomic_with(outside, &MAINTENANCE, async |tx| {
+					.atomic_with(&mut held, &MAINTENANCE, async |tx| {
 						extraction_records::release_fenced(tx, &deadline, claimed, &proof).await
 					})
 					.await
@@ -725,10 +741,8 @@ async fn claim_next(
 		let claim_id = uuid::Uuid::now_v7();
 		let asked = std::sync::Mutex::new(None::<Claimed>);
 		let asked_ref = &asked;
-		let next = leased_settlement::retry_settlement(
-			"refdoc_extract_claim",
-			SETTLE_POLICY,
-			|deadline| async move {
+		let next =
+			leased_settlement::settle!("refdoc_extract_claim", SETTLE_POLICY, |deadline| async {
 				store
 					.pool
 					.atomic_with(outside, &MAINTENANCE, async |tx| {
@@ -744,9 +758,7 @@ async fn claim_next(
 						Ok(next)
 					})
 					.await
-			},
-		)
-		.await;
+			},);
 		match next {
 			Ok(extraction_records::Next::Claimed(claimed)) => return Ok(Some(claimed)),
 			Ok(extraction_records::Next::Lapsed) => {}
@@ -759,7 +771,13 @@ async fn claim_next(
 				let Some(mut claimed) = asked else {
 					return Err(error);
 				};
-				if let Some(until) = confirm_claim(|| try_renew(outside, store, &claimed)).await? {
+				let root = tokio::sync::Mutex::new(&mut *outside);
+				let confirmed = confirm_claim(|| async {
+					let mut held = root.lock().await;
+					try_renew(&mut held, store, &claimed).await
+				})
+				.await?;
+				if let Some(until) = confirmed {
 					claimed.claimed_until = until;
 					return Ok(Some(claimed));
 				}
@@ -837,10 +855,10 @@ pub async fn work_once(
 			tracing::warn!(%error, "a Reference Document extraction could not be stored");
 			let claimed_ref = &claimed;
 			let tenant_ref = &tenant;
-			leased_settlement::retry_settlement(
+			leased_settlement::settle!(
 				"refdoc_extract_storage_unavailable",
 				SETTLE_POLICY,
-				|deadline| async move {
+				|deadline| async {
 					store
 						.pool
 						.atomic_with(outside, tenant_ref, async |tx| {
@@ -856,7 +874,6 @@ pub async fn work_once(
 						.await
 				},
 			)
-			.await
 			.map_err(SettlementError::into_error)?;
 			return Ok(true);
 		}

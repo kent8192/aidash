@@ -888,7 +888,7 @@ pub trait HandOnRepository: Send + Sync {
 	/// for exactly `chain`.
 	fn delegate<'o>(
 		&'o self,
-		outside: &mut crate::OutsideTx,
+		outside: &'o mut crate::OutsideTx,
 		chain: Vec<String>,
 		onward: &'o Onward,
 	) -> futures_util::future::BoxFuture<'o, Result<Delegation>>;

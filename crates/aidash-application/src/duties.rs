@@ -37,7 +37,13 @@ pub trait ManagedWebhookSecrets: Send + Sync {
 		version: &str,
 	) -> Result<()>;
 	/// Destroys one version for good, whose publication was refused.
-	async fn destroy(&self, tenant: &str, trigger: Uuid, version: &str) -> Result<()>;
+	async fn destroy(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+		trigger: Uuid,
+		version: &str,
+	) -> Result<()>;
 	async fn retire_older(
 		&self,
 		outside: &mut crate::OutsideTx,

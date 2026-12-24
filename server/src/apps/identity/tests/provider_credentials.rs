@@ -93,7 +93,12 @@ impl Store for FakeStore {
 		versions.push(name.clone());
 		Ok(name)
 	}
-	async fn versions(&self, _tenant: &str, resource: &str) -> Result<Vec<String>> {
+	async fn versions(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_tenant: &str,
+		resource: &str,
+	) -> Result<Vec<String>> {
 		Ok(self
 			.secrets
 			.lock()
@@ -110,7 +115,12 @@ impl Store for FakeStore {
 	) -> Result<()> {
 		Ok(())
 	}
-	async fn destroy(&self, _tenant: &str, _: &str) -> Result<()> {
+	async fn destroy(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_tenant: &str,
+		_: &str,
+	) -> Result<()> {
 		Ok(())
 	}
 	async fn delete(

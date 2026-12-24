@@ -119,7 +119,6 @@ pub trait FileScopePort: Send {
 	/// Recheck Scratch Space access and retain it through detached file settlement.
 	async fn recheck_pod(
 		&mut self,
-		outside: &mut crate::OutsideTx,
 		run: &RunMetadata,
 	) -> Result<Option<super::pod_operations::PodContext>> {
 		self.pod(run).await
@@ -127,7 +126,6 @@ pub trait FileScopePort: Send {
 	/// Return the pending reason when writes to this Task's Layer are on hold.
 	async fn storage_write_hold(
 		&mut self,
-		outside: &mut crate::OutsideTx,
 		_run: &RunMetadata,
 	) -> Result<Option<crate::CapacityPending>> {
 		Ok(None)

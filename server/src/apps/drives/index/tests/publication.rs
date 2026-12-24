@@ -402,7 +402,7 @@ async fn replacement_owner_fences_previous_dispatch_and_adopts_sealed_files_with
 			TENANT,
 			work.build(),
 			part(&first.missing[0].entry, &first.claim.owner, 0),
-			|dispatch| async move {
+			async move |_outside, paid::Attempt(dispatch)| {
 				dispatch.begin(None).await?;
 				panic!("old owner was admitted")
 			},
@@ -721,7 +721,7 @@ async fn new_model_invalidates_the_personal_owner_even_before_the_first_send(
 			TENANT,
 			paid::Build::Drive(request.id),
 			input,
-			|dispatch| async move {
+			async move |_outside, paid::Attempt(dispatch)| {
 				dispatch.begin(None).await?;
 				panic!("the old model was dispatched")
 			}

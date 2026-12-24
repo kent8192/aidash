@@ -44,14 +44,24 @@ pub trait Store: Send + Sync {
 	) -> Result<String>;
 	/// Every operation names the Tenant whose Key Material it touches, so a
 	/// store inside the database works in that Tenant's scope.
-	async fn versions(&self, tenant: &str, resource: &str) -> Result<Vec<String>>;
+	async fn versions(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+		resource: &str,
+	) -> Result<Vec<String>>;
 	async fn disable(
 		&self,
 		outside: &mut crate::OutsideTx,
 		tenant: &str,
 		version: &str,
 	) -> Result<()>;
-	async fn destroy(&self, tenant: &str, version: &str) -> Result<()>;
+	async fn destroy(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+		version: &str,
+	) -> Result<()>;
 	/// Ends a resource for good, with every version it still holds. A resource
 	/// lives once: a later create or write of the same name is refused, so a
 	/// writer that lost its claim on the owning record cannot bring the secret
@@ -81,7 +91,7 @@ pub trait Store: Send + Sync {
 		tenant: &str,
 		resource: &str,
 	) -> Result<()> {
-		if !self.versions(tenant, resource).await?.is_empty() {
+		if !self.versions(outside, tenant, resource).await?.is_empty() {
 			return Err(not_empty());
 		}
 		self.delete(outside, tenant, resource).await
@@ -101,7 +111,7 @@ pub trait Store: Send + Sync {
 	/// when a replacement or interrupted write retries this operation.
 	async fn create_oauth_client(
 		&self,
-		outside: &mut crate::OutsideTx,
+		_outside: &mut crate::OutsideTx,
 		_tenant: &str,
 		_id: Uuid,
 	) -> Result<()> {
@@ -113,7 +123,7 @@ pub trait Store: Send + Sync {
 	}
 	async fn create_connection(
 		&self,
-		outside: &mut crate::OutsideTx,
+		_outside: &mut crate::OutsideTx,
 		_tenant: &str,
 		_id: Uuid,
 	) -> Result<()> {
@@ -139,67 +149,13 @@ pub trait Store: Send + Sync {
 	/// Tokens, such as Cloud's Secret Manager until #248, refuses.
 	async fn create_plan(
 		&self,
-		outside: &mut crate::OutsideTx,
+		_outside: &mut crate::OutsideTx,
 		_tenant: &str,
 		_id: Uuid,
 	) -> Result<()> {
 		Err(Error::Invalid(
 			"this Secret Store does not hold Plan Tokens".into(),
 		))
-	}
-	/// Capability-bound variants for ADR 0234 callers. Database-backed stores
-	/// override these to execute each call inside a short `Pool::scoped_with`
-	/// transaction that closes before any external HTTP call.
-	async fn create_plan_with(
-		&self,
-		outside: &mut crate::OutsideTx,
-		tenant: &str,
-		id: Uuid,
-	) -> Result<()> {
-		outside
-			.exclusive(async || self.create_plan(outside, tenant, id).await)
-			.await
-	}
-	async fn add_version_with(
-		&self,
-		outside: &mut crate::OutsideTx,
-		tenant: &str,
-		resource: &str,
-		key: &SecretString,
-	) -> Result<String> {
-		outside
-			.exclusive(async || self.add_version(outside, tenant, resource, key).await)
-			.await
-	}
-	async fn versions_with(
-		&self,
-		outside: &mut crate::OutsideTx,
-		tenant: &str,
-		resource: &str,
-	) -> Result<Vec<String>> {
-		outside
-			.exclusive(async || self.versions(tenant, resource).await)
-			.await
-	}
-	async fn destroy_with(
-		&self,
-		outside: &mut crate::OutsideTx,
-		tenant: &str,
-		version: &str,
-	) -> Result<()> {
-		outside
-			.exclusive(async || self.destroy(tenant, version).await)
-			.await
-	}
-	async fn delete_with(
-		&self,
-		outside: &mut crate::OutsideTx,
-		tenant: &str,
-		resource: &str,
-	) -> Result<()> {
-		outside
-			.exclusive(async || self.delete(outside, tenant, resource).await)
-			.await
 	}
 	/// The resource holding one Tenant Secret's values, under its own
 	/// namespace (ADR 0051).
@@ -216,7 +172,7 @@ pub trait Store: Send + Sync {
 	/// Secrets refuses.
 	async fn create_secret(
 		&self,
-		outside: &mut crate::OutsideTx,
+		_outside: &mut crate::OutsideTx,
 		_tenant: &str,
 		_id: Uuid,
 	) -> Result<()> {
@@ -234,7 +190,7 @@ pub trait Store: Send + Sync {
 	/// adapter, refuses: a storage state is read by the server itself.
 	async fn create_site_signin(
 		&self,
-		outside: &mut crate::OutsideTx,
+		_outside: &mut crate::OutsideTx,
 		_tenant: &str,
 		_id: Uuid,
 	) -> Result<()> {
@@ -296,7 +252,7 @@ pub(crate) async fn settle_versions(
 				.zip(number(pinned))
 				.is_some_and(|(version, pinned)| version > pinned)
 		{
-			store.destroy(tenant, &version).await?;
+			store.destroy(outside, tenant, &version).await?;
 		} else {
 			store.disable(outside, tenant, &version).await?;
 		}
@@ -1174,7 +1130,7 @@ impl Service {
 			State::Active => {
 				let versions = self
 					.store
-					.versions(&row.tenant, &row.secret_resource)
+					.versions(outside, &row.tenant, &row.secret_resource)
 					.await?;
 				self.confirm_unchanged(claim, &row).await?;
 				settle_versions(
@@ -1190,11 +1146,11 @@ impl Service {
 			State::Revoked => {
 				for version in self
 					.store
-					.versions(&row.tenant, &row.secret_resource)
+					.versions(outside, &row.tenant, &row.secret_resource)
 					.await?
 				{
 					if refused == Some(version.as_str()) {
-						self.store.destroy(&row.tenant, &version).await?;
+						self.store.destroy(outside, &row.tenant, &version).await?;
 					} else {
 						self.store.disable(outside, &row.tenant, &version).await?;
 					}
@@ -1203,10 +1159,10 @@ impl Service {
 			State::Deleted if row.pinned_version.is_some() => {
 				for version in self
 					.store
-					.versions(&row.tenant, &row.secret_resource)
+					.versions(outside, &row.tenant, &row.secret_resource)
 					.await?
 				{
-					self.store.destroy(&row.tenant, &version).await?;
+					self.store.destroy(outside, &row.tenant, &version).await?;
 				}
 				self.store
 					.delete(outside, &row.tenant, &row.secret_resource)

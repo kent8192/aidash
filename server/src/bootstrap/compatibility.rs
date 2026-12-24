@@ -11,10 +11,7 @@ use reinhardt::server::{HttpServer, ShutdownCoordinator, server::shutdown::shutd
 use reinhardt::{InjectionContext, SingletonScope};
 use std::{sync::Arc, time::Duration};
 
-pub async fn migrate(
-	outside: &mut aidash_application::OutsideTx,
-	settings: &ProjectSettings,
-) -> Result<()> {
+pub async fn migrate(settings: &ProjectSettings) -> Result<()> {
 	let _issuer = super::workload::prepare_migration(settings).await?;
 	let config = Config::from_settings(settings)?;
 	let tree = super::migrations::Tree::stage(
@@ -62,11 +59,7 @@ pub(super) fn cell_databases(
 	Ok(cells)
 }
 
-pub async fn serve(
-	outside: &mut aidash_application::OutsideTx,
-	settings: ProjectSettings,
-	workers: bool,
-) -> Result<()> {
+pub async fn serve(settings: ProjectSettings, workers: bool) -> Result<()> {
 	// The server's login cannot change the schema; `migrate` runs first as its owner.
 	crate::telemetry::initialize();
 	if settings.provider_credentials.store.is_some() {

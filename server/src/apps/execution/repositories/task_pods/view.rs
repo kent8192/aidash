@@ -51,7 +51,6 @@ pub(crate) struct Asked<'a> {
 /// transaction drew for the read this call asked for before. Both passes check
 /// that the Run may still use its Scratch Space, as placing its Pod does.
 pub(crate) async fn scratch_source(
-	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	access: &mut crate::authorization::access::Access,
 	run: &RunMetadata,
@@ -121,7 +120,7 @@ pub(crate) async fn scratch_source(
 		&& matches!(pod.state.as_str(), "running" | "provisioning")
 	{
 		let context = crate::apps::execution::repositories::operations::pods::inspection_context(
-			outside, store, access, run, target,
+			store, access, run, target,
 		)
 		.await?;
 		// The Runner is asked with the Run's transaction released too, and

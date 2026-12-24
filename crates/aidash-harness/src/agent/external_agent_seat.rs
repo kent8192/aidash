@@ -539,7 +539,7 @@ impl Executor<'_> {
 					resume: ResumeState::Ready(ready),
 					..
 				} => {
-					if run.recovery.team_wait && !self.seat_was_called(run).await? {
+					if run.recovery.team_wait && !self.seat_was_called(outside, run).await? {
 						return self
 							.stay(outside, run, &step, cursor, ResumeState::Ready(ready))
 							.await;
@@ -661,7 +661,7 @@ impl Executor<'_> {
 				.save_run(run, step.token, RunEventKind::Waiting)
 				.await;
 		}
-		step.home.claim(&task, step.entry).await?;
+		step.home.claim(outside, &task, step.entry).await?;
 		step.home.transition(outside, TaskStatus::Running).await?;
 		self.advance_seat(outside, run, step, None).await
 	}
@@ -676,13 +676,17 @@ impl Executor<'_> {
 			.environment
 			.external_agent_seat_work(outside, run)
 			.await?;
-		let inputs = self.environment.store().run_inputs(run.id).await?;
+		let inputs = self.environment.store().run_inputs(outside, run.id).await?;
 		Ok(Survey::new(work, inputs, last))
 	}
 
 	/// Whether a member that was never asked got something since it was parked.
-	async fn seat_was_called(&self, run: &Run) -> Result<bool> {
-		let inputs = self.environment.store().run_inputs(run.id).await?;
+	async fn seat_was_called(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+	) -> Result<bool> {
+		let inputs = self.environment.store().run_inputs(outside, run.id).await?;
 		Ok(inputs
 			.iter()
 			.any(|input| input.seq > run.observed_input_seq && input.wakes_team()))
@@ -904,7 +908,7 @@ impl Executor<'_> {
 			// An input that arrives during the job waits for a later turn, so it must
 			// not wake the Run again and again until the job ends.
 			turn.looked_at = store
-				.run_inputs(run.id)
+				.run_inputs(outside, run.id)
 				.await?
 				.iter()
 				.map(|input| input.seq)
@@ -929,7 +933,7 @@ impl Executor<'_> {
 		turn: &SeatTurn,
 	) -> Result<ExternalAgentSeatJobStatus> {
 		let task = step.home.task(outside).await?;
-		let inputs = self.environment.store().run_inputs(run.id).await?;
+		let inputs = self.environment.store().run_inputs(outside, run.id).await?;
 		let sent: Vec<&RunInput> = inputs
 			.iter()
 			.filter(|input| turn.inputs.contains(&input.seq))

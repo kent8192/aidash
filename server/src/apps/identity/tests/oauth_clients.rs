@@ -85,7 +85,12 @@ impl Store for Gated {
 		drop(self.gate.lock().await);
 		Ok(version)
 	}
-	async fn versions(&self, tenant: &str, resource: &str) -> StoreResult<Vec<String>> {
+	async fn versions(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		resource: &str,
+	) -> StoreResult<Vec<String>> {
 		self.store.versions(tenant, resource).await
 	}
 	async fn disable(
@@ -96,7 +101,12 @@ impl Store for Gated {
 	) -> StoreResult<()> {
 		self.store.disable(outside, tenant, version).await
 	}
-	async fn destroy(&self, tenant: &str, version: &str) -> StoreResult<()> {
+	async fn destroy(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		version: &str,
+	) -> StoreResult<()> {
 		self.store.destroy(tenant, version).await
 	}
 	async fn delete(
@@ -154,7 +164,12 @@ impl Store for Remote {
 		versions.push(key.expose_secret().to_owned());
 		Ok(format!("{resource}/versions/{}", versions.len()))
 	}
-	async fn versions(&self, _: &str, resource: &str) -> StoreResult<Vec<String>> {
+	async fn versions(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &str,
+		resource: &str,
+	) -> StoreResult<Vec<String>> {
 		let held = self.0.lock().unwrap();
 		let count = held.get(resource).map_or(0, Vec::len);
 		Ok((1..=count)
@@ -169,7 +184,12 @@ impl Store for Remote {
 	) -> StoreResult<()> {
 		Ok(())
 	}
-	async fn destroy(&self, _: &str, _: &str) -> StoreResult<()> {
+	async fn destroy(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &str,
+		_: &str,
+	) -> StoreResult<()> {
 		Ok(())
 	}
 	async fn delete(

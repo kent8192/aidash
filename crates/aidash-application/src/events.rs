@@ -20,24 +20,27 @@ pub async fn publish(
 		let batch = Arc::clone(&batch);
 		let broker = Arc::clone(&broker);
 		let semaphore = Arc::clone(&semaphore);
-		let publication = async move {
-			let _permit = semaphore
-				.acquire_owned()
-				.await
-				.expect("event publication semaphore remains open");
-			match broker.publish(&event).await {
-				Ok(()) => {
-					Ok::<usize, crate::Error>(usize::from(batch.finish(event.id, None).await?))
-				}
-				Err(error) => {
-					batch.finish(event.id, Some(error.to_string())).await?;
-					tracing::warn!(event_id=%event.id, %error, "outbox event retained for retry");
-					Ok(0)
-				}
-			}
-		};
 		group
-			.try_spawn_with_context(outside, context.clone(), publication)
+			.try_spawn_root_with_context(outside, context.clone(), move |outside| {
+				Box::pin(async move {
+					let _permit = semaphore
+						.acquire_owned()
+						.await
+						.expect("event publication semaphore remains open");
+					match broker.publish(&event).await {
+						Ok(()) => Ok::<usize, crate::Error>(usize::from(
+							batch.finish(outside, event.id, None).await?,
+						)),
+						Err(error) => {
+							batch
+								.finish(outside, event.id, Some(error.to_string()))
+								.await?;
+							tracing::warn!(event_id=%event.id, %error, "outbox event retained for retry");
+							Ok(0)
+						}
+					}
+				})
+			})
 			.expect("a child without a supervisor of its own is never refused");
 	}
 	let mut published = 0;

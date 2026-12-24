@@ -202,14 +202,24 @@ impl CoordinatorRepository for Repository {
 			.map_err(Into::into)
 	}
 
-	async fn settle_authority(&self, id: Uuid, node: &str, phase: &str) -> ApplicationResult<()> {
-		authority::settle(&self.runtime, id, node, phase)
+	async fn settle_authority(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+		node: &str,
+		phase: &str,
+	) -> ApplicationResult<()> {
+		authority::settle(outside, &self.runtime, id, node, phase)
 			.await
 			.map_err(Into::into)
 	}
 
-	async fn scoped(&self, id: Uuid) -> ApplicationResult<bool> {
-		authority::scoped(&self.runtime, id)
+	async fn scoped(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+	) -> ApplicationResult<bool> {
+		authority::scoped(outside, &self.runtime, id)
 			.await
 			.map_err(Into::into)
 	}
@@ -274,7 +284,8 @@ impl ParticipantTransport for Transport {
 						.await
 					}
 					ParticipantOperation::Finish => {
-						participant::finish(&self.runtime, None, &share.coordinator, share).await
+						participant::finish(outside, &self.runtime, None, &share.coordinator, share)
+							.await
 					}
 				}
 				.map_err(Into::into)

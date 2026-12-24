@@ -194,10 +194,10 @@ async fn handover_request(
 
 /// The person at the root of the Run's chain: the only one a Browser Handover
 /// screen opens for (ADR 0163). A Run without a durable local grant has none.
-async fn root_person(store: &Store, run: Uuid, tenant: &str) -> NativeResult<Option<String>> {
-	let grant = crate::apps::identity::repositories::execution::Grants { store }
-		.grant(run)
-		.await?;
+async fn root_person(access: &mut Access, run: Uuid, tenant: &str) -> NativeResult<Option<String>> {
+	let grant =
+		crate::apps::identity::repositories::execution::Grant::lookup(&mut **access.tx, run)
+			.await?;
 	Ok(grant
 		.filter(|grant| grant.tenant == tenant)
 		.map(|grant| grant.root_subject))
@@ -215,7 +215,7 @@ impl Scope<'_> {
 			.await?
 			.ok_or_else(|| NativeError::NotFound("handover unavailable".into()))?;
 		let tenant = self.access.identity.tenant.clone();
-		if root_person(self.store, row.run_id, &tenant)
+		if root_person(self.access, row.run_id, &tenant)
 			.await?
 			.as_deref()
 			!= Some(self.access.identity.subject.as_str())
@@ -1167,7 +1167,7 @@ impl Gateway {
 					let row = handover_request(access, request_id)
 						.await?
 						.ok_or(NativeError::Forbidden)?;
-					if root_person(&self.store, row.run_id, &resolved.tenant)
+					if root_person(access, row.run_id, &resolved.tenant)
 						.await?
 						.as_deref() != Some(access.identity.subject.as_str())
 					{

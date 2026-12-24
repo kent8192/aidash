@@ -102,11 +102,12 @@ impl SemanticSearchRepository for Repository {
 			})
 			.await?
 			.split();
+		let access = access.detach();
 		Ok((
 			Scope {
 				_outside: outside,
 				runtime: self.runtime.clone(),
-				lease: Lease::Scoped(Box::new(access.detach())),
+				lease: Lease::Scoped(Box::new(access)),
 			},
 			description,
 		))
@@ -220,17 +221,14 @@ impl SemanticSearchScope for Scope<'_> {
 	}
 	async fn finish_search(
 		&mut self,
-		outside: &mut aidash_application::OutsideTx,
 		prepared: PreparedSearch,
-		vector: &[f32],
+		points: Vec<aidash_domain::semantic::Point>,
 	) -> Result<SearchResult> {
 		let store = self.runtime.store.clone();
 		aidash_application::semantic::retrieval::finish(
-			outside,
-			&crate::bootstrap::semantic_transport(&store),
 			&mut crate::bootstrap::semantic_retrieval_scope(&store, &mut self.lease),
 			prepared,
-			vector,
+			points,
 			true,
 		)
 		.await

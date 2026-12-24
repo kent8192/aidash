@@ -525,13 +525,7 @@ impl VectorIndex for Fixture {
 		self.0.lock().unwrap().payload = Some(payload);
 		Ok(())
 	}
-	async fn delete_point(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		_: &VectorConfig,
-		_: &str,
-		_: Uuid,
-	) -> Result<()> {
+	async fn delete_point(&self, _: &VectorConfig, _: &str, _: Uuid) -> Result<()> {
 		self.record("delete_point")
 	}
 	async fn delete_collection(&self, _: &VectorConfig, _: &str) -> Result<()> {

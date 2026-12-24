@@ -227,7 +227,6 @@ impl reinhardt::commands::CapabilityCommand for Command {
 	}
 	async fn execute(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		matches: &clap::ArgMatches,
 		_: &reinhardt::commands::CapabilityContext,
 	) -> reinhardt::commands::CommandResult<()> {
@@ -248,13 +247,10 @@ impl reinhardt::commands::CapabilityCommand for Command {
 				_ => Target::Connect { id: Uuid::now_v7() },
 			};
 			let key = read_key()?;
-			let stored = run(
-				outside,
-				required("tenant")?,
-				required("provider")?,
-				target,
-				key,
-			)
+			let (tenant, provider) = (required("tenant")?, required("provider")?);
+			let stored = crate::database::run_owner(crate::database::run_root(async |outside| {
+				run(outside, tenant, provider, target, key).await
+			}))
 			.await?;
 			println!("{}", serde_json::to_string(&stored)?);
 			Ok(())

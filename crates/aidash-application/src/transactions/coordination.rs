@@ -120,7 +120,7 @@ impl Coordinator {
 					validate_acknowledgement(&share, &state, operation, &response)?;
 					self.repository.fault(id, "coordinator.vote.before").await?;
 					self.repository
-						.settle_authority(id, &vote.node_id, &response.phase)
+						.settle_authority(outside, id, &vote.node_id, &response.phase)
 						.await?;
 					scope
 						.acknowledge(outside, &vote.node_id, &response.phase)
@@ -136,7 +136,7 @@ impl Coordinator {
 								| Error::Forbidden | Error::ForbiddenBecause(_)
 								| Error::Unauthorized
 						) || (matches!(error, Error::TransactionPending)
-							&& self.repository.scoped(id).await?))
+							&& self.repository.scoped(outside, id).await?))
 					{
 						self.repository
 							.transition(

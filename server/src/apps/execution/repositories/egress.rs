@@ -646,7 +646,7 @@ impl ServiceSecrets {
 			};
 			return Ok((
 				None,
-				Some(oauth.brokered_route(owner, resource, call).await?),
+				Some(oauth.brokered_route(outside, owner, resource, call).await?),
 			));
 		}
 		Ok((

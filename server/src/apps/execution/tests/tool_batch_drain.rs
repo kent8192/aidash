@@ -339,18 +339,16 @@ impl ExecutionEnvironment for DelayedBatchEnv<'_, '_> {
 
 	async fn wait_for_inference_interruption(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		included_input_seq: i64,
 	) -> Result<aidash_application::ports::execution::InferenceInterruption> {
 		self.inner
-			.wait_for_inference_interruption(outside, run, included_input_seq)
+			.wait_for_inference_interruption(run, included_input_seq)
 			.await
 	}
 
 	fn watch_inference_interruption(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		included_input_seq: i64,
 	) -> Pin<
@@ -794,7 +792,7 @@ async fn a_withdrawal_waits_for_a_running_call_only_and_the_step_is_refused_afte
 				give_up.notified().await;
 				let error = guard
 					.authority()
-					.outside_transaction(outside, changed.notified())
+					.outside_transaction(outside, async |_| changed.notified().await)
 					.await
 					.expect_err("a call cannot take back an authority that was withdrawn");
 				assert!(

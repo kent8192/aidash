@@ -630,8 +630,9 @@ impl Claim {
 		tenant: &str,
 	) -> Result<()> {
 		let scope = TenancyScope::tenant(tenant)?;
-		leased_settlement::retry_settlement("drive_index_renew", SETTLE_POLICY, |deadline| {
+		leased_settlement::settle!("drive_index_renew", SETTLE_POLICY, |deadline| {
 			let scope = scope.clone();
+			let outside = &mut *outside;
 			async move {
 				store
 					.pool
@@ -651,7 +652,6 @@ impl Claim {
 					.await
 			}
 		})
-		.await
 		.map_err(SettlementError::into_error)
 	}
 
@@ -662,8 +662,9 @@ impl Claim {
 		tenant: &str,
 	) -> Result<()> {
 		let scope = TenancyScope::tenant(tenant)?;
-		leased_settlement::retry_settlement("drive_index_release", SETTLE_POLICY, |deadline| {
+		leased_settlement::settle!("drive_index_release", SETTLE_POLICY, |deadline| {
 			let scope = scope.clone();
+			let outside = &mut *outside;
 			async move {
 				store
 					.pool
@@ -688,7 +689,6 @@ impl Claim {
 					.await
 			}
 		})
-		.await
 		.map_err(SettlementError::into_error)
 	}
 
@@ -708,6 +708,10 @@ impl Claim {
 		let fence = self.attempt_fence(tenant);
 		let revocation_key = self.revocation_key();
 		let expected_fence = fence.clone();
+		// The revocation and the release run one after the other. Each borrows the
+		// root alone.
+		let root = tokio::sync::Mutex::new(outside);
+		let root = &root;
 		reconcile_release_with(
 			fence,
 			revocation_key,
@@ -716,9 +720,10 @@ impl Claim {
 			|deadline| {
 				let scope = scope.clone();
 				async move {
+					let mut held = root.lock().await;
 					store
 						.pool
-						.atomic_with(outside, &scope, async |tx| {
+						.atomic_with(&mut held, &scope, async |tx| {
 							let Some(build) = self
 								.lock_for_release_with_deadline(
 									tx,
@@ -756,12 +761,13 @@ impl Claim {
 				let scope = scope.clone();
 				let expected_fence = expected_fence.clone();
 				async move {
+					let mut held = root.lock().await;
 					if let Err(reason) = leased_settlement::verify_fence(&proof, &expected_fence) {
 						return Ok(ReleaseApplyOutcome::Retained(reason));
 					}
 					store
 						.pool
-						.atomic_with(outside, &scope, async |tx| {
+						.atomic_with(&mut held, &scope, async |tx| {
 							let Some(build) = self
 								.lock_for_release_with_deadline(
 									tx,
@@ -869,10 +875,11 @@ impl Parts {
 			Batch::Complete(reason) => Some(reason.map(str::to_owned)),
 			Batch::Prefix => None,
 		};
-		leased_settlement::retry_settlement("drive_index_parts_flush", SETTLE_POLICY, |deadline| {
+		leased_settlement::settle!("drive_index_parts_flush", SETTLE_POLICY, |deadline| {
 			let rows = rows.clone();
 			let reason = reason.clone();
 			let scope = scope.clone();
+			let outside = &mut *outside;
 			async move {
 				op.store
 					.pool
@@ -931,7 +938,6 @@ impl Parts {
 					.await
 			}
 		})
-		.await
 		.map_err(SettlementError::into_error)
 	}
 }
@@ -945,8 +951,9 @@ pub(super) async fn waiting(
 	reason: &str,
 ) -> Result<()> {
 	let scope = TenancyScope::tenant(tenant)?;
-	leased_settlement::retry_settlement("drive_index_waiting", SETTLE_POLICY, |deadline| {
+	leased_settlement::settle!("drive_index_waiting", SETTLE_POLICY, |deadline| {
 		let scope = scope.clone();
+		let outside = &mut *outside;
 		async move {
 			store
 				.pool
@@ -972,7 +979,6 @@ pub(super) async fn waiting(
 				.await
 		}
 	})
-	.await
 	.map_err(SettlementError::into_error)
 }
 

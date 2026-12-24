@@ -116,9 +116,7 @@ impl RunMessages for Scope {
 			.lock()
 			.unwrap()
 			.iter()
-			.find(outside, |input| {
-				input.idempotency_key == key && input.content == content
-			})
+			.find(|input| input.idempotency_key == key && input.content == content)
 			.map(|input| input.seq)
 			.ok_or_else(|| Error::Conflict("no matching ledger entry".into()))
 	}
@@ -284,9 +282,11 @@ fn message(scope: &Scope, key: &str) -> Message {
 #[rstest]
 #[tokio::test]
 async fn reservation_precedes_atomic_admission_and_durable_promotion(scope: Scope) {
-	admit(&scope, "human", "correction", "key", 128)
-		.await
-		.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		admit(outside, &scope, "human", "correction", "key", 128).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		*scope.trace.lock().unwrap(),
 		[
@@ -309,9 +309,11 @@ async fn late_commit_error_preserves_home_fence_and_binds_its_sequence(mut scope
 		Some(Error::Internal("connection lost after commit".into()));
 	scope.late_commit = true;
 	// Act
-	admit(&scope, "human", "correction", "key", 128)
-		.await
-		.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		admit(outside, &scope, "human", "correction", "key", 128).await
+	})
+	.await
+	.unwrap();
 	// Assert: both committed-state checks precede promotion; no compensating release.
 	assert_eq!(
 		*scope.trace.lock().unwrap(),
@@ -333,7 +335,7 @@ async fn late_commit_error_preserves_home_fence_and_binds_its_sequence(mut scope
 async fn definitely_uncommitted_input_releases_only_its_original_reservation(scope: Scope) {
 	*scope.accept_error.lock().unwrap() = Some(Error::Internal("admission failed".into()));
 	assert!(
-		matches!(admit(&scope, "human", "correction", "key", 128).await, Err(Error::Internal(message)) if message == "admission failed")
+		matches!(crate::OutsideTx::test_root(async |outside| admit(outside, &scope, "human", "correction", "key", 128).await).await, Err(Error::Internal(message)) if message == "admission failed")
 	);
 	assert_eq!(
 		*scope.trace.lock().unwrap(),
@@ -355,9 +357,11 @@ async fn recovered_history_rechecks_current_limit_before_binding(scope: Scope) {
 	*scope.accept_error.lock().unwrap() = Some(Error::Conflict("ledger already changed".into()));
 	*scope.history.lock().unwrap() =
 		VecDeque::from([Some(vec![]), Some(vec![message(&scope, "key")])]);
-	admit(&scope, "human", "correction", "key", 128)
-		.await
-		.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		admit(outside, &scope, "human", "correction", "key", 128).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(*scope.limits.lock().unwrap(), [4096]);
 	assert_eq!(
 		*scope.trace.lock().unwrap(),
@@ -381,7 +385,7 @@ async fn recovered_history_rechecks_current_limit_before_binding(scope: Scope) {
 async fn unsupported_reservation_cannot_create_executor_input(mut scope: Scope) {
 	scope.reserve_supported = false;
 	assert!(
-		matches!(admit(&scope, "human", "correction", "key", 128).await, Err(Error::Conflict(message)) if message == "remote home cannot atomically reserve run messages")
+		matches!(crate::OutsideTx::test_root(async |outside| admit(outside, &scope, "human", "correction", "key", 128).await).await, Err(Error::Conflict(message)) if message == "remote home cannot atomically reserve run messages")
 	);
 	assert_eq!(
 		*scope.trace.lock().unwrap(),
@@ -398,7 +402,7 @@ async fn replay_with_media_is_rejected_before_home_recovery(mut scope: Scope) {
 	scope.inputs.lock().unwrap().push(existing);
 	scope.media = true;
 	assert!(
-		matches!(admit(&scope, "human", "correction", "key", 128).await, Err(Error::Conflict(message)) if message == "run message idempotency key reused with media")
+		matches!(crate::OutsideTx::test_root(async |outside| admit(outside, &scope, "human", "correction", "key", 128).await).await, Err(Error::Conflict(message)) if message == "run message idempotency key reused with media")
 	);
 	assert_eq!(*scope.trace.lock().unwrap(), ["inputs", "media"]);
 }

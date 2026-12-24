@@ -219,22 +219,24 @@ pub(crate) async fn promotion_create(
 
 #[reinhardt::get("/api/memory/grants", name = "memory-grants-list", auth = "protected")]
 pub(crate) async fn grants_list(
-	outside: &mut aidash_application::OutsideTx,
 	#[inject] runtime: crate::federation::Federation,
 	#[inject] actor: Actor,
 	reinhardt::Query(query): reinhardt::Query<
 		crate::apps::knowledge::services::memory_promotion::ListGrantsQuery,
 	>,
 ) -> ViewResult<Response> {
-	crate::http::json(
-		crate::apps::knowledge::services::memory_promotion::list_grants(
-			outside,
-			&runtime.store,
-			actor,
-			query,
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(
+			crate::apps::knowledge::services::memory_promotion::list_grants(
+				outside,
+				&runtime.store,
+				actor,
+				query,
+			)
+			.await,
 		)
-		.await,
-	)
+	}))
+	.await
 }
 
 #[post(

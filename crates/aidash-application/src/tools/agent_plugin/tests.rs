@@ -242,14 +242,11 @@ async fn admission_refuses_a_plugin_copy_the_agent_no_longer_references() {
 	let pinned = pinned(Value::Null).await;
 	let mut run = pinned.run.clone();
 	let snapshot = run.context.binding_snapshot.as_mut().unwrap();
-	let agent = crate::OutsideTx::test_root(async |outside| {
-		snapshot
-			.definitions
-			.iter_mut()
-			.find(outside, |definition| definition.identity == snapshot.agent)
-			.await
-	})
-	.unwrap();
+	let agent = snapshot
+		.definitions
+		.iter_mut()
+		.find(|definition| definition.identity == snapshot.agent)
+		.unwrap();
 	agent.definition.config["agent_plugins"] = json!([]);
 
 	let error = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(

@@ -354,7 +354,7 @@ pub trait ExecutionStore: Send + Sync {
 	/// Whether a Run waiting on a shared Outage may take its turn now.
 	async fn outage_turn(
 		&self,
-		outside: &mut crate::OutsideTx,
+		_outside: &mut crate::OutsideTx,
 		_run: Uuid,
 		_outage_id: &str,
 		_now: DateTime<Utc>,
@@ -370,7 +370,7 @@ pub trait ExecutionStore: Send + Sync {
 	/// The store may adjust the Participant gate it saves (`pending_delivery`).
 	async fn save_gated_wait(
 		&self,
-		outside: &mut crate::OutsideTx,
+		_outside: &mut crate::OutsideTx,
 		run: &mut Run,
 		token: Uuid,
 		event: aidash_domain::run_state::RunEventKind,
@@ -384,7 +384,7 @@ pub trait ExecutionStore: Send + Sync {
 	/// Answering `Resume` records that the reply reached the Run's inputs.
 	async fn conductor_reply(
 		&self,
-		outside: &mut crate::OutsideTx,
+		_outside: &mut crate::OutsideTx,
 		_run: &Run,
 		_request: aidash_domain::conductor_request::ConductorRequestId,
 	) -> Result<ConductorReplyGate> {
@@ -394,7 +394,7 @@ pub trait ExecutionStore: Send + Sync {
 	/// The Card Writer checks again when the completion commits.
 	async fn conductor_completion_gate(
 		&self,
-		outside: &mut crate::OutsideTx,
+		_outside: &mut crate::OutsideTx,
 		_run: &Run,
 	) -> Result<Option<Box<aidash_domain::conductor_wait::ConductorWaitDenial>>> {
 		Ok(None)
@@ -415,7 +415,7 @@ pub trait ExecutionStore: Send + Sync {
 	/// the wait, so a worker that stops before that save is woken again.
 	async fn external_agent_allowance_end(
 		&self,
-		outside: &mut crate::OutsideTx,
+		_outside: &mut crate::OutsideTx,
 		_run: &Run,
 		_operation: Uuid,
 	) -> Result<Option<ExternalAgentSeatHoldState>> {
@@ -568,7 +568,7 @@ pub trait ExecutionStore: Send + Sync {
 	/// started for a script that went with its Duty answers `Gone`.
 	async fn duty_script(
 		&self,
-		outside: &mut crate::OutsideTx,
+		_outside: &mut crate::OutsideTx,
 		_run: &Run,
 	) -> Result<aidash_domain::duties::scripts::TaskScript> {
 		Ok(aidash_domain::duties::scripts::TaskScript::Model)
@@ -592,7 +592,7 @@ pub trait ExecutionStore: Send + Sync {
 	/// changing its journal. Verify its Run, name and exact input before reuse.
 	async fn completed_invocation(
 		&self,
-		outside: &mut crate::OutsideTx,
+		_outside: &mut crate::OutsideTx,
 		_run: &Run,
 		_token: Uuid,
 		_key: &str,
@@ -616,7 +616,7 @@ pub trait ExecutionStore: Send + Sync {
 	/// crash recovery without spending a Tool delivery retry.
 	async fn invocation_unplaced(
 		&self,
-		outside: &mut crate::OutsideTx,
+		_outside: &mut crate::OutsideTx,
 		_run: &Run,
 		_token: Uuid,
 		_key: &str,
@@ -846,7 +846,7 @@ pub enum NodeHandoffOrigin {
 pub trait ExecutionHome: Send + Sync {
 	async fn human_request(
 		&self,
-		outside: &mut crate::OutsideTx,
+		_outside: &mut crate::OutsideTx,
 		run: &Run,
 		kind: &str,
 		prompt: &str,
@@ -1429,7 +1429,7 @@ pub trait ExecutionEnvironment: Send + Sync {
 	/// off before the next inference (ADR 0241/0242).
 	async fn hydrate_start_l0(
 		&self,
-		outside: &mut crate::OutsideTx,
+		_outside: &mut crate::OutsideTx,
 		_run: &Run,
 		_documents: &[aidash_domain::memory::l0::DeliveredDocument],
 	) -> Result<Value> {
@@ -1473,7 +1473,7 @@ pub trait ExecutionEnvironment: Send + Sync {
 	}
 	async fn goal_judge_model(
 		&self,
-		outside: &mut crate::OutsideTx,
+		_outside: &mut crate::OutsideTx,
 		_run: &Run,
 	) -> Result<Option<Entry>> {
 		Ok(None)
@@ -1482,7 +1482,7 @@ pub trait ExecutionEnvironment: Send + Sync {
 	/// withholds strict delivery evidence without blocking inference.
 	async fn delivery_credential(
 		&self,
-		outside: &mut crate::OutsideTx,
+		_outside: &mut crate::OutsideTx,
 		_model: &ModelConfig,
 	) -> Option<(Uuid, i64)> {
 		None
@@ -1631,7 +1631,7 @@ pub trait ExecutionEnvironment: Send + Sync {
 	/// that carried them (ADR 0052). Empty when the Run has none.
 	async fn url_intents(
 		&self,
-		outside: &mut crate::OutsideTx,
+		_outside: &mut crate::OutsideTx,
 		_run: &Run,
 	) -> Result<Vec<aidash_domain::research::intent::UrlIntent>> {
 		Ok(vec![])
@@ -1660,7 +1660,6 @@ pub trait ExecutionEnvironment: Send + Sync {
 	/// `included_input_seq` is accepted. Observation errors never resolve it.
 	async fn wait_for_inference_interruption(
 		&self,
-		outside: &mut crate::OutsideTx,
 		run: Uuid,
 		included_input_seq: i64,
 	) -> Result<InferenceInterruption>;
@@ -1668,7 +1667,6 @@ pub trait ExecutionEnvironment: Send + Sync {
 	/// (ADR 0234).
 	fn watch_inference_interruption(
 		&self,
-		outside: &mut crate::OutsideTx,
 		run: Uuid,
 		included_input_seq: i64,
 	) -> std::pin::Pin<

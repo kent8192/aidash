@@ -2036,13 +2036,10 @@ mod openrouter {
 				.as_ref()
 		);
 		let input = body["input"].as_array().unwrap();
-		let output = &aidash_application::OutsideTx::test_root(async |outside| {
-			input
-				.iter()
-				.find(outside, |item| item["type"] == "function_call_output")
-				.await
-		})
-		.unwrap()["output"];
+		let output = &input
+			.iter()
+			.find(|item| item["type"] == "function_call_output")
+			.unwrap()["output"];
 		if breakpoints {
 			let marker = json!({"mode":"explicit"});
 			// The Tenant Cache Salt still starts the marked head.

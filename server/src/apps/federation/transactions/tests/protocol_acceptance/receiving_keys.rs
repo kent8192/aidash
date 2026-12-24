@@ -93,45 +93,64 @@ async fn recovery_successor_persists_for_a_closed_disabled_participant(
 	b.stop().await;
 	steps(&a, manifest.id, 2).await;
 	assert_eq!(
-		coordinator::status(&a.f, manifest.id)
-			.await
-			.unwrap()
-			.decision
-			.as_deref(),
+		crate::database::test_root(
+			async |outside| coordinator::status(outside, &a.f, manifest.id).await
+		)
+		.await
+		.unwrap()
+		.decision
+		.as_deref(),
 		Some("COMMIT")
 	);
 	b.restart().await;
 	for _ in 0..10 {
-		if coordinator::status(&a.f, manifest.id)
-			.await
-			.unwrap()
-			.visible
+		if crate::database::test_root(async |outside| {
+			coordinator::status(outside, &a.f, manifest.id).await
+		})
+		.await
+		.unwrap()
+		.visible
 		{
 			break;
 		}
-		coordinator::advance(&a.f, manifest.id).await.unwrap();
+		crate::database::test_root(async |outside| {
+			coordinator::advance(outside, &a.f, manifest.id).await
+		})
+		.await
+		.unwrap();
 	}
 	assert!(
-		coordinator::status(&a.f, manifest.id)
-			.await
-			.unwrap()
-			.visible
+		crate::database::test_root(
+			async |outside| coordinator::status(outside, &a.f, manifest.id).await
+		)
+		.await
+		.unwrap()
+		.visible
 	);
 	// A real terminal result whose coordinator has not recorded its final ACK.
-	let terminal = participant::finish(
-		&b.f,
-		None,
-		&a.address,
-		&common::share(&a.f, &manifest, &b.address).await,
-	)
+	let terminal = crate::database::test_root(async |outside| {
+		participant::finish(
+			outside,
+			&b.f,
+			None,
+			&a.address,
+			&common::share(&a.f, &manifest, &b.address).await,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(terminal.phase, "COMMITTED");
 	assert!(
-		!coordinator::status(&a.f, manifest.id)
-			.await
-			.unwrap()
-			.complete
+		!crate::database::test_root(async |outside| coordinator::status(
+			outside,
+			&a.f,
+			manifest.id
+		)
+		.await)
+		.await
+		.unwrap()
+		.complete
 	);
 
 	let (status, sibling) = b
@@ -459,12 +478,16 @@ async fn recovery_successor_persists_for_a_closed_disabled_participant(
 		)
 		.await
 		.unwrap();
-		let terminal = participant::finish(
-			&b.f,
-			Some(&admitted),
-			&a.address,
-			&common::share(&a.f, &manifest, &b.address).await,
-		)
+		let terminal = crate::database::test_root(async |outside| {
+			participant::finish(
+				outside,
+				&b.f,
+				Some(&admitted),
+				&a.address,
+				&common::share(&a.f, &manifest, &b.address).await,
+			)
+			.await
+		})
 		.await
 		.unwrap();
 		assert_eq!(terminal.phase, "COMMITTED");

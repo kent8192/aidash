@@ -176,17 +176,15 @@ impl GenerationSettlementScope for Session {
 	}
 	async fn request(&mut self, id: Uuid) -> Result<Request> {
 		point(&self.state, "request").await?;
-		Ok(crate::OutsideTx::test_root(async |outside| {
-			self.state
-				.lock()
-				.unwrap()
-				.jobs
-				.iter()
-				.find(outside, |job| job.id == id)
-				.await
-		})
-		.unwrap()
-		.clone())
+		Ok(self
+			.state
+			.lock()
+			.unwrap()
+			.jobs
+			.iter()
+			.find(|job| job.id == id)
+			.unwrap()
+			.clone())
 	}
 	async fn refund_policy(
 		&mut self,
@@ -211,13 +209,11 @@ impl GenerationSettlementScope for Session {
 		reported: Option<i64>,
 	) -> Result<()> {
 		point(&self.state, "settle").await?;
-		let row = crate::OutsideTx::test_root(async |outside| {
-			self.rows
-				.iter_mut()
-				.find(outside, |row| row.request_id == id)
-				.await
-		})
-		.unwrap();
+		let row = self
+			.rows
+			.iter_mut()
+			.find(|row| row.request_id == id)
+			.unwrap();
 		row.state = state.into();
 		row.reported_tokens = reported;
 		self.effects

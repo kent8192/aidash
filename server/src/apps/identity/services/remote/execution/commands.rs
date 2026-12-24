@@ -356,7 +356,7 @@ impl effects::HandOnRepository for HandOnHome {
 
 	fn delegate<'o>(
 		&'o self,
-		outside: &mut aidash_application::OutsideTx,
+		outside: &'o mut aidash_application::OutsideTx,
 		chain: Vec<String>,
 		onward: &'o effects::Onward,
 	) -> futures_util::future::BoxFuture<
@@ -534,7 +534,7 @@ async fn allow_attachment(
 			.as_ref()
 			.and_then(|handoff| handoff.input_record("attachment", input.attachment_id));
 		let thread = pin.map_or(description.task.thread_id, |result| result.thread);
-		let mut lease = crate::collaboration::access::Lease::from_access(access);
+		let mut lease = crate::collaboration::access::Lease::from_borrowed(&mut access);
 		let result: Result<AllowedAttachment> = async {
 			let binding = super::binding(lease.access_mut(), input.grant_id)
 				.await?
@@ -601,7 +601,7 @@ async fn allow_attachment(
 			})
 		}
 		.await;
-		lease.finish(result).await
+		access.finish(result).await
 	}))
 	.await
 }

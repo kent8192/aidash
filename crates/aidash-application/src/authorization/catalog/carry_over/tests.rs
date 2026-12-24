@@ -33,13 +33,11 @@ impl CarryScope for Fixture {
 		Ok(nodes)
 	}
 	async fn sources(&mut self, at: &NodeAddress, _: &str) -> Result<Vec<Source>> {
-		Ok(crate::OutsideTx::test_root(async |outside| {
-			self.other_nodes
-				.iter()
-				.find(outside, |(node, _)| node == at)
-				.await
-		})
-		.map_or_else(|| self.sources.clone(), |(_, sources)| sources.clone()))
+		Ok(self
+			.other_nodes
+			.iter()
+			.find(|(node, _)| node == at)
+			.map_or_else(|| self.sources.clone(), |(_, sources)| sources.clone()))
 	}
 	async fn approved(&mut self, _: &NodeAddress, _: &EntityRef) -> Result<bool> {
 		Ok(self.approved)

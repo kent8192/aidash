@@ -672,7 +672,7 @@ impl Service {
 			}
 			let secret = match (&client.secret_resource, &client.pinned_version) {
 				(Some(r), Some(v)) if self.calls.is_none() => {
-					Some(self.reader()?.read(&owner.tenant, r, v).await?)
+					Some(self.reader()?.read(outside, &owner.tenant, r, v).await?)
 				}
 				(Some(_), Some(_)) => None,
 				(None, None) => None,
@@ -767,6 +767,7 @@ impl Service {
 			let secret = self
 				.reader()?
 				.read(
+					outside,
 					&owner.tenant,
 					&cached.secret_resource,
 					&cached.pinned_version,
@@ -856,26 +857,30 @@ impl Service {
 	}
 	pub async fn brokered_route(
 		&self,
+		outside: &mut crate::OutsideTx,
 		owner: &Owner,
 		resource: &str,
 		call: SecretCall,
 	) -> Result<SecretRoute> {
-		self.brokered_route_inner(owner, resource, None, call).await
+		self.brokered_route_inner(outside, owner, resource, None, call)
+			.await
 	}
 	/// A cached session must never switch to a replacement connection between
 	/// its identity check and token minting. Recheck before minting the route.
 	pub async fn brokered_route_for(
 		&self,
+		outside: &mut crate::OutsideTx,
 		owner: &Owner,
 		resource: &str,
 		connection: Uuid,
 		call: SecretCall,
 	) -> Result<SecretRoute> {
-		self.brokered_route_inner(owner, resource, Some(connection), call)
+		self.brokered_route_inner(outside, owner, resource, Some(connection), call)
 			.await
 	}
 	async fn brokered_route_inner(
 		&self,
+		outside: &mut crate::OutsideTx,
 		owner: &Owner,
 		resource: &str,
 		expected: Option<Uuid>,
@@ -893,7 +898,7 @@ impl Service {
 		admit(&row, expected, space)?;
 		if !fresh(&row)
 			&& let Some(claim) = self
-				.acquire_refresh_claim_waiting(owner, &mut row, expected, space)
+				.acquire_refresh_claim_waiting(outside, owner, &mut row, expected, space)
 				.await?
 		{
 			if let Err(error) = self
@@ -1003,7 +1008,7 @@ impl Service {
 					client_id: c.client_id,
 					client_secret: match (c.secret_resource, c.pinned_version) {
 						(Some(r), Some(v)) => {
-							Some(self.reader()?.read(&owner.tenant, &r, &v).await?)
+							Some(self.reader()?.read(outside, &owner.tenant, &r, &v).await?)
 						}
 						(None, None) => None,
 						_ => return Err(unavailable()),
@@ -1022,7 +1027,12 @@ impl Service {
 				let client_secret = if self.calls.is_none() && !c.pinned_version.is_empty() {
 					let secret = self
 						.reader()?
-						.read(&owner.tenant, &c.secret_resource, &c.pinned_version)
+						.read(
+							outside,
+							&owner.tenant,
+							&c.secret_resource,
+							&c.pinned_version,
+						)
 						.await?;
 					let payload: serde_json::Value =
 						serde_json::from_str(secret.expose_secret()).map_err(|_| unavailable())?;
@@ -1086,6 +1096,7 @@ impl Service {
 				let _ = self
 					.store
 					.destroy(
+						outside,
 						&row.tenant,
 						&format!("{}/versions/{}", row.secret_resource, receipt.version),
 					)
@@ -1104,7 +1115,10 @@ impl Service {
 					Settled::Stored => {}
 					Settled::Refused => {
 						let _ = calls.revoke(&owner.tenant, row.id, &receipt.version).await;
-						let _ = self.store.destroy(&row.tenant, &row.pinned_version).await;
+						let _ = self
+							.store
+							.destroy(outside, &row.tenant, &row.pinned_version)
+							.await;
 						return Err(e);
 					}
 					Settled::Unknown => return Err(e),
@@ -1197,7 +1211,10 @@ impl Service {
 					);
 					let _ = self.tokens.revoke(&server, &client, &token).await;
 					if added {
-						let _ = self.store.destroy(&row.tenant, &row.pinned_version).await;
+						let _ = self
+							.store
+							.destroy(outside, &row.tenant, &row.pinned_version)
+							.await;
 					}
 					return Err(e);
 				}
@@ -1240,10 +1257,15 @@ impl Service {
 			}
 		}
 	}
-	async fn read(&self, row: &OAuthConnection, pin: &str) -> Result<Journal> {
+	async fn read(
+		&self,
+		outside: &mut crate::OutsideTx,
+		row: &OAuthConnection,
+		pin: &str,
+	) -> Result<Journal> {
 		let secret = self
 			.reader()?
-			.read(&row.tenant, &row.secret_resource, pin)
+			.read(outside, &row.tenant, &row.secret_resource, pin)
 			.await
 			.map_err(|_| unavailable())?;
 		serde_json::from_str(secret.expose_secret()).map_err(|_| unavailable())
@@ -1251,6 +1273,7 @@ impl Service {
 	/// Scan one page from the server's credential reconciliation pass.
 	pub async fn prune_page(
 		&self,
+		outside: &mut crate::OutsideTx,
 		after: Option<Uuid>,
 	) -> Result<crate::provider_credentials::Reconciliation> {
 		use crate::provider_credentials::{RECONCILIATION_BATCH_SIZE, Reconciliation};
@@ -1269,7 +1292,7 @@ impl Service {
 			failed: 0,
 		};
 		for row in rows {
-			match self.prune(&row).await {
+			match self.prune(outside, &row).await {
 				Ok(true) => result.cleaned += 1,
 				Ok(false) => {}
 				Err(_) => result.failed += 1,
@@ -1278,7 +1301,11 @@ impl Service {
 		Ok(result)
 	}
 
-	async fn prune(&self, candidate: &OAuthConnection) -> Result<bool> {
+	async fn prune(
+		&self,
+		outside: &mut crate::OutsideTx,
+		candidate: &OAuthConnection,
+	) -> Result<bool> {
 		let owner = Owner {
 			tenant: candidate.tenant.clone(),
 			subject: candidate.subject.clone(),
@@ -1307,7 +1334,7 @@ impl Service {
 			let current = numeric_pin(&row.pinned_version)?;
 			let versions = self
 				.store
-				.versions(&row.tenant, &row.secret_resource)
+				.versions(outside, &row.tenant, &row.secret_resource)
 				.await?;
 			// A newer version can be an uncommitted refresh intent or receipt. Only
 			// the route's recovery protocol can resolve it. Keep the whole journal.
@@ -1324,7 +1351,7 @@ impl Service {
 				}
 			}
 			for pin in &older {
-				gone(self.store.destroy(&row.tenant, pin).await)?;
+				gone(self.store.destroy(outside, &row.tenant, pin).await)?;
 			}
 			Ok(!older.is_empty())
 		}
@@ -1339,6 +1366,7 @@ impl Service {
 	/// written before a database commit can instead finish that exact rotation.
 	async fn recover_uncertain(
 		&self,
+		outside: &mut crate::OutsideTx,
 		owner: &Owner,
 		row: &mut OAuthConnection,
 		generation: i64,
@@ -1363,13 +1391,13 @@ impl Service {
 		let mut receipt = None;
 		for pin in self
 			.store
-			.versions(&row.tenant, &row.secret_resource)
+			.versions(outside, &row.tenant, &row.secret_resource)
 			.await?
 		{
 			if pin == row.pinned_version {
 				continue;
 			}
-			match self.read(row, &pin).await? {
+			match self.read(outside, row, &pin).await? {
 				Journal::Intent { refresh_intent } if refresh_intent == base => intent = true,
 				Journal::Tokens(s) if s.replacement.as_ref() == Some(&base) => {
 					receipt = Some((pin, s))
@@ -1418,6 +1446,7 @@ impl Service {
 	/// again.
 	async fn acquire_refresh_claim_waiting(
 		&self,
+		outside: &mut crate::OutsideTx,
 		owner: &Owner,
 		row: &mut OAuthConnection,
 		expected: Option<Uuid>,
@@ -1443,8 +1472,14 @@ impl Service {
 					intent_version,
 					..
 				}) => {
-					self.recover_uncertain(owner, row, generation, intent_version.as_deref())
-						.await?;
+					self.recover_uncertain(
+						outside,
+						owner,
+						row,
+						generation,
+						intent_version.as_deref(),
+					)
+					.await?;
 				}
 			}
 			*row = self.active_row(owner, &row.resource).await?;
@@ -1505,7 +1540,7 @@ impl Service {
 		let mut row = self.active_row(owner, &resource).await?;
 		admit(&row, None, space)?;
 		if fresh(&row) {
-			let Journal::Tokens(old) = self.read(&row, &row.pinned_version).await? else {
+			let Journal::Tokens(old) = self.read(outside, &row, &row.pinned_version).await? else {
 				return Err(unavailable());
 			};
 			return Ok(Bearer {
@@ -1514,10 +1549,10 @@ impl Service {
 			});
 		}
 		let Some(claim) = self
-			.acquire_refresh_claim_waiting(owner, &mut row, None, space)
+			.acquire_refresh_claim_waiting(outside, owner, &mut row, None, space)
 			.await?
 		else {
-			let Journal::Tokens(old) = self.read(&row, &row.pinned_version).await? else {
+			let Journal::Tokens(old) = self.read(outside, &row, &row.pinned_version).await? else {
 				return Err(unavailable());
 			};
 			return Ok(Bearer {
@@ -1525,7 +1560,7 @@ impl Service {
 				access_token: old.access_token.into(),
 			});
 		};
-		let Journal::Tokens(old) = (match self.read(&row, &row.pinned_version).await {
+		let Journal::Tokens(old) = (match self.read(outside, &row, &row.pinned_version).await {
 			Ok(journal) => journal,
 			Err(error) => {
 				let _ = self
@@ -1564,7 +1599,7 @@ impl Service {
 			}
 		};
 		// The callback URI is persisted with the encrypted token payload's client cache key.
-		let redirect = match self.redirect_for(&row).await {
+		let redirect = match self.redirect_for(outside, &row).await {
 			Ok(redirect) => redirect,
 			Err(error) => {
 				let _ = self
@@ -1619,7 +1654,7 @@ impl Service {
 			.mark_refresh_dispatched(owner, claim, &intent_pin)
 			.await
 		{
-			let _ = gone(self.store.destroy(&row.tenant, &intent_pin).await);
+			let _ = gone(self.store.destroy(outside, &row.tenant, &intent_pin).await);
 			let _ = self
 				.repository
 				.release_refresh_claim(owner, claim, None)
@@ -1638,7 +1673,7 @@ impl Service {
 		{
 			Ok(v) => v,
 			Err(RefreshFailure::Unavailable(_)) => {
-				gone(self.store.destroy(&row.tenant, &intent_pin).await)?;
+				gone(self.store.destroy(outside, &row.tenant, &intent_pin).await)?;
 				let _ = self
 					.repository
 					.release_refresh_claim(owner, claim, Some(&intent_pin))
@@ -1729,12 +1764,21 @@ impl Service {
 			access_token: stored.access_token.into(),
 		})
 	}
-	async fn redirect_for(&self, row: &OAuthConnection) -> Result<String> {
+	async fn redirect_for(
+		&self,
+		outside: &mut crate::OutsideTx,
+		row: &OAuthConnection,
+	) -> Result<String> {
 		// Dynamic caches may contain multiple redirect URIs; the exact grant key is
 		// kept in its private Store envelope, alongside tokens.
 		let secret = self
 			.reader()?
-			.read(&row.tenant, &row.secret_resource, &row.pinned_version)
+			.read(
+				outside,
+				&row.tenant,
+				&row.secret_resource,
+				&row.pinned_version,
+			)
 			.await?;
 		let value: serde_json::Value = serde_json::from_str(secret.expose_secret())?;
 		value["redirect_uri"]
@@ -1755,7 +1799,7 @@ impl Service {
 			.await?;
 		if let Some(calls) = &self.calls {
 			let mut revoked = true;
-			for pin in self.held_versions(&row).await? {
+			for pin in self.held_versions(outside, &row).await? {
 				if calls
 					.revoke(&row.tenant, row.id, numeric_pin(&pin)?)
 					.await
@@ -1763,7 +1807,7 @@ impl Service {
 				{
 					revoked = false
 				}
-				gone(self.store.destroy(&row.tenant, &pin).await)?;
+				gone(self.store.destroy(outside, &row.tenant, &pin).await)?;
 			}
 			gone(
 				self.store
@@ -1775,7 +1819,7 @@ impl Service {
 		}
 		let mut revoked = true;
 		let server = self.grant_server(&row.issuer, &row.client).await;
-		let redirect = self.redirect_for(&row).await;
+		let redirect = self.redirect_for(outside, &row).await;
 		let client = match redirect {
 			Ok(ref r) => {
 				self.credentials(outside, owner, &row.issuer, &row.client, r)
@@ -1783,8 +1827,8 @@ impl Service {
 			}
 			Err(_) => Err(unavailable()),
 		};
-		for pin in self.held_versions(&row).await? {
-			match self.read(&row, &pin).await {
+		for pin in self.held_versions(outside, &row).await? {
+			match self.read(outside, &row, &pin).await {
 				Ok(Journal::Tokens(t)) => {
 					let token = SecretString::from(t.refresh_token.unwrap_or(t.access_token));
 					match (&server, &client) {
@@ -1799,7 +1843,7 @@ impl Service {
 				Ok(Journal::Intent { .. }) => {}
 				Err(_) => revoked = false,
 			}
-			gone(self.store.destroy(&row.tenant, &pin).await)?;
+			gone(self.store.destroy(outside, &row.tenant, &pin).await)?;
 		}
 		gone(
 			self.store
@@ -1811,8 +1855,16 @@ impl Service {
 	}
 	/// The versions left to destroy. A disconnection that ran at the same time
 	/// may have deleted the resource already.
-	async fn held_versions(&self, row: &OAuthConnection) -> Result<Vec<String>> {
-		match self.store.versions(&row.tenant, &row.secret_resource).await {
+	async fn held_versions(
+		&self,
+		outside: &mut crate::OutsideTx,
+		row: &OAuthConnection,
+	) -> Result<Vec<String>> {
+		match self
+			.store
+			.versions(outside, &row.tenant, &row.secret_resource)
+			.await
+		{
 			Err(Error::NotFound(_)) => Ok(Vec::new()),
 			versions => versions,
 		}
@@ -1864,8 +1916,12 @@ impl Service {
 			self.retire_subject(outside, tenant, &owner.subject).await?;
 		}
 		for client in self.repository.dynamic_clients(tenant).await? {
-			for pin in self.store.versions(tenant, &client.secret_resource).await? {
-				gone(self.store.destroy(tenant, &pin).await)?;
+			for pin in self
+				.store
+				.versions(outside, tenant, &client.secret_resource)
+				.await?
+			{
+				gone(self.store.destroy(outside, tenant, &pin).await)?;
 			}
 			gone(
 				self.store

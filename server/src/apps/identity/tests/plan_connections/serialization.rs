@@ -379,7 +379,12 @@ impl Store for CrashBeforeRotatedStore {
 			.add_version(outside, tenant, resource, value)
 			.await
 	}
-	async fn versions(&self, tenant: &str, resource: &str) -> Result<Vec<String>> {
+	async fn versions(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		resource: &str,
+	) -> Result<Vec<String>> {
 		self.inner.versions(tenant, resource).await
 	}
 	async fn disable(
@@ -390,7 +395,12 @@ impl Store for CrashBeforeRotatedStore {
 	) -> Result<()> {
 		self.inner.disable(outside, tenant, version).await
 	}
-	async fn destroy(&self, tenant: &str, version: &str) -> Result<()> {
+	async fn destroy(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		version: &str,
+	) -> Result<()> {
 		self.inner.destroy(tenant, version).await
 	}
 	async fn delete(

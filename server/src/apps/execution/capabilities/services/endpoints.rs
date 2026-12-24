@@ -242,7 +242,6 @@ async fn dispatch_inner(
 					subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
 				}
 				let invocation = service::invoke(
-					outside,
 					&f.store,
 					access,
 					&run,
@@ -418,7 +417,7 @@ pub(crate) async fn steer(
 			access.require(&run_resource, "run.message").await?;
 			let thread_resource = access.resource("thread", area.thread_id, json!({}));
 			access.require(&thread_resource, "message.create").await?;
-			let limit = f.run_message_limit(outside, &run).await?;
+			let limit = f.message_limit_in(access.tx.as_mut(), &run).await?;
 			let sender = access.identity.subject.clone();
 			check_url_intents(&input.read_pages)?;
 			let tenant = access.identity.tenant.clone();

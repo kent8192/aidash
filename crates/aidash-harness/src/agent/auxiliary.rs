@@ -78,7 +78,7 @@ impl Executor<'_> {
 			.await
 			{
 				if let Some(reservation) = reservation {
-					reservation.abort().await?;
+					reservation.abort(outside).await?;
 				}
 				return Err(error);
 			}
@@ -110,7 +110,7 @@ impl Executor<'_> {
 				.await;
 			if let Err(error) = dispatched {
 				if let Some(reservation) = reservation {
-					reservation.abort().await?;
+					reservation.abort(outside).await?;
 				}
 				visibility.resume(outside).await?;
 				return Err(error);
@@ -125,11 +125,9 @@ impl Executor<'_> {
 					retry: aidash_application::model_calls::PlanRetry,
 				},
 			}
-			let interruption_watch = self.environment.watch_inference_interruption(
-				outside,
-				run.id,
-				run.included_input_seq(),
-			);
+			let interruption_watch = self
+				.environment
+				.watch_inference_interruption(run.id, run.included_input_seq());
 			let task_scope = self.environment.capture_task_scope();
 			let step_times = timings::share();
 			let mut probe = cache::prepare(
@@ -246,7 +244,7 @@ impl Executor<'_> {
 			.await;
 			let resumed = visibility.resume(outside).await;
 			if let Some(reservation) = reservation {
-				reservation.abort().await?;
+				reservation.abort(outside).await?;
 			}
 			resumed?;
 			recorded?;
@@ -282,7 +280,7 @@ impl Executor<'_> {
 			if let Some(response) = settled_usage(&result) {
 				reservation.settle(outside, response).await?;
 			} else if matches!(&result, Err(error) if error.provider_dispatch_blocked()) {
-				reservation.abort().await?;
+				reservation.abort(outside).await?;
 			}
 		}
 		resumed?;

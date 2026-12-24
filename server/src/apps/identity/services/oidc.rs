@@ -1216,7 +1216,7 @@ impl DashboardSessions {
 			return Ok(http::StatusCode::NO_CONTENT);
 		}
 		crate::bootstrap::dashboard_authority_as(&self.runtime, Some(origin))
-			.restore(id)
+			.restore(outside, id)
 			.await?;
 		Ok(http::StatusCode::NO_CONTENT)
 	}
@@ -1257,8 +1257,11 @@ impl DashboardSessions {
 		validate(&input)?;
 		let origin = actor.clone();
 		let actor = deployment_administrator_actor(actor)?;
-		let approve = || {
-			DashboardRegistrationRequest::approve(
+		// As for a Tenant Administrator: a previous owner's connection is
+		// retired only for an approval refused for that alone (ADR 0007).
+		let mut retired = false;
+		loop {
+			let result = DashboardRegistrationRequest::approve(
 				outside,
 				&self.runtime.store.pool,
 				id,
@@ -1273,13 +1276,13 @@ impl DashboardSessions {
 				digest(&random_secret()),
 				self.runtime.config.dashboard_policy(),
 			)
-		};
-		let result = approve().await;
-		// As for a Tenant Administrator: a previous owner's connection is
-		// retired only for an approval refused for that alone (ADR 0007).
-		if result.as_ref().is_err_and(
-			crate::apps::identity::repositories::plan_connections::refused_shared_holder,
-		) {
+			.await;
+			if retired
+				|| !result.as_ref().is_err_and(
+					crate::apps::identity::repositories::plan_connections::refused_shared_holder,
+				) {
+				return result;
+			}
 			crate::apps::identity::services::plan_connections::retire_unmapped(
 				outside,
 				&self.runtime,
@@ -1288,9 +1291,8 @@ impl DashboardSessions {
 				&actor.decision_actor(),
 			)
 			.await?;
-			return approve().await;
+			retired = true;
 		}
-		result
 	}
 	pub(crate) async fn admin_reject(
 		&self,

@@ -280,7 +280,7 @@ impl ToolOperations for Operations {
 	}
 	async fn configure(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
+		_outside: &mut aidash_application::OutsideTx,
 		operation: &str,
 		input: Value,
 	) -> Result<Value> {
@@ -444,10 +444,16 @@ impl ToolOperations for Operations {
 				.await?
 		))
 	}
-	async fn set_child_goal(&self, key: &str, task: Uuid, goal: &str) -> Result<()> {
+	async fn set_child_goal(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		key: &str,
+		task: Uuid,
+		goal: &str,
+	) -> Result<()> {
 		self.0
 			.home
-			.set_child_goal(key, task, goal)
+			.set_child_goal(outside, key, task, goal)
 			.await
 			.map_err(Into::into)
 	}
@@ -486,7 +492,7 @@ impl ToolOperations for Operations {
 		key: &str,
 		input: &aidash_domain::deliverable::OutsideVersion,
 	) -> Result<()> {
-		let scope = self.0.home.tenancy().await?;
+		let scope = self.0.home.tenancy(outside).await?;
 		self.0
 			.store
 			.record_outside_version(outside, &scope, &self.0.run, key, input)
@@ -837,7 +843,7 @@ impl ToolOperations for Operations {
 		}
 		self.0
 			.home
-			.human_request(kind, prompt, key)
+			.human_request(outside, kind, prompt, key)
 			.await
 			.map_err(Into::into)
 	}

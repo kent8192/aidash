@@ -240,7 +240,7 @@ pub(crate) async fn wipe_thread(
 				.await?;
 			wipe.lock(&mut **tx, true).await?;
 			locks::space(&mut **tx, tenant, space).await?;
-			let Some(rows) = lifecycle::load(&mut tx, candidate.layer).await? else {
+			let Some(rows) = lifecycle::load(&mut **tx, candidate.layer).await? else {
 				// The Layer is gone, and its copies with it.
 				tx.commit().await?;
 				continue;
@@ -369,7 +369,7 @@ impl ThreadWipe<'_> {
 		self.lock(&mut **tx, true).await?;
 		locks::space(&mut **tx, self.tenant, self.space).await?;
 		lock_generation(&mut **tx, self.tenant, binding.fence).await?;
-		let rows = lifecycle::load(&mut tx, binding.layer_id)
+		let rows = lifecycle::load(&mut **tx, binding.layer_id)
 			.await?
 			.ok_or(Error::TransactionPending)?;
 		let slot = lifecycle::wipe_receipt_slot(&rows)?;

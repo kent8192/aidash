@@ -897,7 +897,7 @@ impl HomeRepository for Repository {
 			let result = {
 				let mut scope = Scope {
 					runtime: self.runtime.clone(),
-					access: &mut access,
+					access: &mut *access,
 					chain: None,
 				};
 				work(&mut scope, description)
@@ -951,7 +951,7 @@ impl HomeRepository for Repository {
 		crate::authorization::remote::RemoteGrants {
 			runtime: self.runtime.clone(),
 		}
-		.prepare(actor, task, input)
+		.prepare(outside, actor, task, input)
 		.await
 		.map_err(Into::into)
 	}

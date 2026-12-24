@@ -4916,6 +4916,7 @@ impl aidash_application::duties::ManagedWebhookSecrets for WebhookBroker {
 
 	async fn destroy(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_tenant: &str,
 		_trigger: Uuid,
 		_version: &str,

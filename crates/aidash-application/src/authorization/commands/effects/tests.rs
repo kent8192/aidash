@@ -361,7 +361,10 @@ fn agent() -> Entry {
 	serde_json::from_value(json!({"id":"agent","version":"1","kind":"agent","name":{"en":"Fixture agent"},"description":{"en":"Fixture description"},"config":{"tools":["saved-tool"]}})).unwrap()
 }
 async fn run(scope: &mut Scope, operation: &str, data: &Value) -> Result<Value> {
-	execute(scope, input(operation, data), &agent()).await
+	crate::OutsideTx::test_root(async |outside| {
+		execute(outside, scope, input(operation, data), &agent()).await
+	})
+	.await
 }
 #[rstest]
 #[tokio::test]
@@ -749,7 +752,7 @@ impl HandOnRepository for Handing {
 	}
 	fn delegate<'o>(
 		&'o self,
-		_outside: &mut crate::OutsideTx,
+		_outside: &'o mut crate::OutsideTx,
 		chain: Vec<String>,
 		onward: &'o Onward,
 	) -> futures_util::future::BoxFuture<'o, Result<Delegation>> {
@@ -1708,7 +1711,8 @@ async fn run_requested(
 ) -> Result<Value> {
 	let mut command = input(operation, data);
 	command.request = Some(request);
-	execute(scope, command, &agent()).await
+	crate::OutsideTx::test_root(async |outside| execute(outside, scope, command, &agent()).await)
+		.await
 }
 fn forwarded_calls() -> Vec<(&'static str, Value)> {
 	vec![

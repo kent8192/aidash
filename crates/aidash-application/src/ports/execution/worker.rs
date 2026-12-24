@@ -99,7 +99,7 @@ pub trait WorkerStep: Send {
 	/// The Tenant that owns the Run, for log context only. A Deployment
 	/// Administrator who finds a runaway `run_id` in the logs needs it to name
 	/// the Run in a Safety Stop (ADR 0101).
-	async fn tenant(&mut self, outside: &mut crate::OutsideTx) -> Option<String> {
+	async fn tenant(&mut self, _outside: &mut crate::OutsideTx) -> Option<String> {
 		None
 	}
 	fn recovery_store(&self) -> &dyn ExecutionRecoveryStore;
@@ -113,7 +113,7 @@ pub trait WorkerStep: Send {
 	/// Re-read the fenced Run and release the lease with its placement intent.
 	async fn defer_placement(
 		&mut self,
-		outside: &mut crate::OutsideTx,
+		_outside: &mut crate::OutsideTx,
 		_token: Uuid,
 		_space: Uuid,
 	) -> Result<()> {

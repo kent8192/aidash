@@ -151,7 +151,7 @@ impl Executor<'_> {
 		// team notice that wakes the Entry Point's Run must not make its calls
 		// look stale (#1384).
 		if let Some(latest) = store
-			.run_inputs(run.id)
+			.run_inputs(outside, run.id)
 			.await?
 			.last()
 			.map(|input| input.seq)

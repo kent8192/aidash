@@ -497,11 +497,12 @@ async fn has_durable_paid_work_fail_closed(
 		return true;
 	};
 	let build_id = claim.id;
-	match leased_settlement::retry_settlement(
+	match leased_settlement::settle!(
 		"drive_index_check_paid",
 		staging::SETTLE_POLICY,
 		|_deadline| {
 			let scope = scope.clone();
+			let outside = &mut *outside;
 			async move {
 				store
 					.pool
@@ -511,9 +512,7 @@ async fn has_durable_paid_work_fail_closed(
 					.await
 			}
 		},
-	)
-	.await
-	{
+	) {
 		Ok(has_paid) => has_paid,
 		Err(error) => {
 			// Fail closed: never release a lease if the paid/partial ledger
@@ -695,8 +694,9 @@ async fn confirmed(
 		0
 	};
 	let scope = TenancyScope::tenant(tenant)?;
-	leased_settlement::retry_settlement("drive_index_confirm", staging::SETTLE_POLICY, |deadline| {
+	leased_settlement::settle!("drive_index_confirm", staging::SETTLE_POLICY, |deadline| {
 		let scope = scope.clone();
+		let outside = &mut *outside;
 		async move {
 			store
 				.pool
@@ -731,7 +731,6 @@ async fn confirmed(
 				.await
 		}
 	})
-	.await
 	.map_err(SettlementError::into_error)
 }
 
@@ -1198,7 +1197,7 @@ impl Embedding<'_> {
 			self.tenant,
 			work.build(),
 			portion,
-			|dispatch| async move {
+			async move |outside, paid::Attempt(dispatch)| {
 				let dispatch = AdmittedSend {
 					dispatch,
 					admitted: dispatched.clone(),

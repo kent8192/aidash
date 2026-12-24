@@ -462,10 +462,12 @@ async fn real_server_sigkill_at_durable_cut(
 		.unwrap();
 	tokio::time::timeout(WallDuration::from_secs(180), async {
 		loop {
-			if coordinator::status(&a.f, manifest.id)
-				.await
-				.unwrap()
-				.complete
+			if crate::database::test_root(async |outside| {
+				coordinator::status(outside, &a.f, manifest.id).await
+			})
+			.await
+			.unwrap()
+			.complete
 			{
 				break;
 			}
@@ -474,7 +476,11 @@ async fn real_server_sigkill_at_durable_cut(
 	})
 	.await
 	.expect("convergence after service restoration");
-	let result = coordinator::status(&a.f, manifest.id).await.unwrap();
+	let result = crate::database::test_root(async |outside| {
+		coordinator::status(outside, &a.f, manifest.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		result.decision.as_deref(),
 		Some(if abort { "ABORT" } else { "COMMIT" })

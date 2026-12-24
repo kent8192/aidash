@@ -2801,7 +2801,6 @@ impl ExecutionEnvironment for Environment<'_> {
 	}
 	async fn wait_for_inference_interruption(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		included_input_seq: i64,
 	) -> Result<InferenceInterruption> {
@@ -2816,7 +2815,6 @@ impl ExecutionEnvironment for Environment<'_> {
 	}
 	fn watch_inference_interruption(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		included_input_seq: i64,
 	) -> std::pin::Pin<

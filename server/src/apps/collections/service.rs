@@ -135,7 +135,7 @@ impl<'a> RecordsCaller<'a> {
 		.await;
 		if let Err(error) = result {
 			let denied = error.is_forbidden();
-			let (failure, outside) = access.finish_with(outside, Err(error)).await;
+			let (failure, outside) = access.finish_with(Err(error)).await;
 			if denied && let Some(ctx) = self.app {
 				super::aidash_data::audit_denial(
 					outside,

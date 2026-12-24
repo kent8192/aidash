@@ -176,25 +176,22 @@ impl ManagementRepository for Repository {
 			state
 				.rows
 				.iter_mut()
-				.find(outside, |stored| stored.id == row.id)
+				.find(|stored| stored.id == row.id)
 				.unwrap()
 				.decision = Some("ABORT".into());
 		}
 		Ok(())
 	}
-	async fn status(&self, id: Uuid) -> Result<Status> {
+	async fn status(&self, _outside: &mut crate::OutsideTx, id: Uuid) -> Result<Status> {
 		self.event("status")?;
-		crate::OutsideTx::test_root(async |outside| {
-			self.state
-				.lock()
-				.unwrap()
-				.rows
-				.iter()
-				.find(outside, |row| row.id == id)
-				.await
-		})
-		.cloned()
-		.ok_or_else(|| Error::NotFound("transaction".into()))
+		self.state
+			.lock()
+			.unwrap()
+			.rows
+			.iter()
+			.find(|row| row.id == id)
+			.cloned()
+			.ok_or_else(|| Error::NotFound("transaction".into()))
 	}
 	async fn history(
 		&self,
@@ -402,11 +399,17 @@ async fn abort_returns_the_new_decision_after_its_existing_authority_workflow(
 	identity: ExecutionPrincipal,
 ) {
 	assert_eq!(
-		abort(&repository, &identity, Uuid::from_u128(1))
-			.await
-			.unwrap()
-			.decision
-			.as_deref(),
+		crate::OutsideTx::test_root(async |outside| abort(
+			outside,
+			&repository,
+			&identity,
+			Uuid::from_u128(1)
+		)
+		.await)
+		.await
+		.unwrap()
+		.decision
+		.as_deref(),
 		Some("ABORT")
 	);
 	assert_eq!(
@@ -425,7 +428,10 @@ async fn immutable_decision_is_disclosed_only_to_a_named_participant(
 	#[case] caller: Option<&str>,
 	#[case] rejected: bool,
 ) {
-	let result = decision(&repository, caller, Uuid::from_u128(1)).await;
+	let result = crate::OutsideTx::test_root(async |outside| {
+		decision(outside, &repository, caller, Uuid::from_u128(1)).await
+	})
+	.await;
 	if rejected {
 		assert!(matches!(result, Err(Error::Forbidden)));
 	} else {
@@ -448,13 +454,16 @@ async fn immutable_decision_is_disclosed_only_to_a_named_participant(
 #[rstest]
 #[tokio::test]
 async fn decision_lookup_and_manifest_errors_precede_caller_filtering(repository: Repository) {
-	assert!(matches!(
-		decision(&repository, None, Uuid::from_u128(9)).await,
-		Err(Error::NotFound(_))
-	));
-	repository.state.lock().unwrap().rows[0].manifest = json!({});
-	assert!(matches!(
-		decision(&repository, None, Uuid::from_u128(1)).await,
-		Err(Error::Json(_))
-	));
+	crate::OutsideTx::test_root(async |outside| {
+		assert!(matches!(
+			decision(outside, &repository, None, Uuid::from_u128(9)).await,
+			Err(Error::NotFound(_))
+		));
+		repository.state.lock().unwrap().rows[0].manifest = json!({});
+		assert!(matches!(
+			decision(outside, &repository, None, Uuid::from_u128(1)).await,
+			Err(Error::Json(_))
+		));
+	})
+	.await;
 }

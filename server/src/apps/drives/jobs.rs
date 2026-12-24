@@ -192,9 +192,8 @@ async fn admit_publish(
 }
 
 pub(super) async fn publish(
-	outside: &mut OutsideTx,
 	store: &Store,
-	mut access: Access,
+	mut access: crate::database::native::Open<'_, Access>,
 	run: &Run,
 	input: Publish,
 	key: &str,
@@ -207,7 +206,7 @@ pub(super) async fn publish(
 	// Drive and the grant once more.
 	let mut rounds = pods::Rounds::default();
 	let first = admit_publish(store, &mut access, run, &input, operation, None).await;
-	let mut attempt = access.finish(first).await;
+	let (mut attempt, outside) = access.finish_with(first).await;
 	let admitted = loop {
 		if let ControlFlow::Break(admitted) = rounds.settle(outside, store, attempt).await {
 			break admitted?;
@@ -237,6 +236,7 @@ pub(super) async fn publish(
 
 	let selected = manifest(outside, &context, &input.sources).await?;
 	let unchanged = task_pods::unchanged(
+		outside,
 		store,
 		&tenant,
 		run.task_id,

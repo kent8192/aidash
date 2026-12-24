@@ -1728,13 +1728,17 @@ async fn a_delayed_failure_cannot_charge_the_next_reader(#[future(awt)] database
 	.unwrap();
 
 	let mut selected = None;
-	let result = crate::database::sweep::bounded(
-		crate::apps::execution::models::subnode_journal::batch::transaction!(
-			&first.pool,
-			scope,
-			async |tx| settle::step(first, tx, card, &mut selected).await,
-		),
-	)
+	let result = test_root(async |outside| {
+		crate::database::sweep::bounded(
+			crate::apps::execution::models::subnode_journal::batch::transaction_with!(
+				outside,
+				&first.pool,
+				scope,
+				async |tx| settle::step(first, tx, card, &mut selected).await,
+			),
+		)
+		.await
+	})
 	.await;
 	let error = result
 		.err()
@@ -1829,15 +1833,19 @@ async fn a_pause_before_give_up_withdraws_authority(#[future(awt)] database: Dat
 		.unwrap();
 		tx.commit().await.unwrap();
 	}
-	settle::give_up(
-		&waiting.store,
-		&waiting.scope,
-		card,
-		settle::Attempt {
-			run: waiting.run,
-			created_at,
-		},
-	)
+	test_root(async |outside| {
+		settle::give_up(
+			outside,
+			&waiting.store,
+			&waiting.scope,
+			card,
+			settle::Attempt {
+				run: waiting.run,
+				created_at,
+			},
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(
@@ -2054,15 +2062,19 @@ async fn the_card_writer_stores_the_final_reply_once(
 		.fetch_one(restarted.pool.fixture_driver())
 		.await
 		.unwrap();
-		settle::give_up(
-			&restarted,
-			&held.scope,
-			held.card,
-			settle::Attempt {
-				run: held.run,
-				created_at,
-			},
-		)
+		test_root(async |outside| {
+			settle::give_up(
+				outside,
+				&restarted,
+				&held.scope,
+				held.card,
+				settle::Attempt {
+					run: held.run,
+					created_at,
+				},
+			)
+			.await
+		})
 		.await
 		.unwrap();
 	}

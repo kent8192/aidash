@@ -207,13 +207,10 @@ async fn an_extraction_is_counted_first_and_given_30_s_a_page_then_streamed_and_
 		[document.clone(), document].concat()
 	);
 	let commands = runner.commands.lock().unwrap().clone();
-	let extraction = crate::OutsideTx::test_root(async |outside| {
-		commands
-			.values()
-			.find(outside, |body| body["operation"]["mode"] == 150)
-			.await
-	})
-	.unwrap();
+	let extraction = commands
+		.values()
+		.find(|body| body["operation"]["mode"] == 150)
+		.unwrap();
 	assert_eq!(extraction["seconds"], 120 + 2 * 30);
 	let calls = runner.calls();
 	assert_eq!(

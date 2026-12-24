@@ -516,7 +516,13 @@ impl Management {
 		)?;
 		let result = if delete {
 			authorized
-				.delete(&tenant, id, input.expected_revision, Self::actor(&actor))
+				.delete(
+					outside,
+					&tenant,
+					id,
+					input.expected_revision,
+					Self::actor(&actor),
+				)
 				.await
 		} else {
 			authorized

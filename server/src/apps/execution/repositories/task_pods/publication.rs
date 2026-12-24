@@ -300,7 +300,6 @@ async fn stage_in(
 		&store.capabilities,
 		&store.control_pool,
 		outside,
-		outside,
 		tenant,
 		purpose,
 		Uuid::new_v4(),

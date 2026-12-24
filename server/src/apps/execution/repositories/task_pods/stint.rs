@@ -1107,7 +1107,6 @@ async fn rebase(
 			restore_bytes = Some(
 				fold::restore_bytes(
 					outside,
-					outside,
 					&draft,
 					source,
 					&next_lower,

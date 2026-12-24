@@ -318,9 +318,11 @@ impl Node {
 	}
 
 	pub async fn status(&self, id: Uuid) -> Status {
-		aidash_server::transactions::coordinator::status(&self.f, id)
-			.await
-			.unwrap()
+		crate::database::test_root(async |outside| {
+			aidash_server::transactions::coordinator::status(outside, &self.f, id).await
+		})
+		.await
+		.unwrap()
 	}
 }
 

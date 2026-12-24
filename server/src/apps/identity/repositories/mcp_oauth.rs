@@ -23,6 +23,7 @@ use chrono::{DateTime, Duration, Utc};
 use http::{HeaderMap, header};
 use reinhardt::query::{
 	Alias, Condition, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	SelectStatement,
 };
 use reinhardt::{Response, StatusCode};
 use sha2::{Digest, Sha256};
@@ -572,7 +573,7 @@ async fn exchange(
 		.await?
 		.flatten()
 		.ok_or(TokenError::InvalidGrant)?;
-	let browser = browser_session(outside, f, None, browser_id).await?;
+	let browser = browser_session(outside, f, browser_id).await?;
 	if !browser_current(&browser, &config) {
 		return Err(TokenError::InvalidGrant);
 	}
@@ -603,7 +604,7 @@ async fn exchange(
 			if pending.browser_session_id != Some(browser_id) {
 				return Err(Error::Unauthorized);
 			}
-			let browser = browser_session(outside, f, Some(tx), browser_id).await?;
+			let browser = locked_browser_session(tx, browser_id).await?;
 			if browser.identity_id() != identity_id || !browser_current(&browser, &config) {
 				return Err(Error::Unauthorized);
 			}
@@ -695,33 +696,33 @@ fn browser_current(browser: &BrowserSession, config: &crate::config::SessionConf
 async fn browser_session(
 	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
-	tx: Option<&mut Transaction>,
 	id: Uuid,
 ) -> Result<BrowserSession> {
-	let mut query = Query::select();
-	query
+	query_as(&browser_session_query(id).to_string(PostgresQueryBuilder))
+		.fetch_optional(f.store.pool.in_scope_with(outside, &TenancyScope::NoTenant))
+		.await?
+		.ok_or(Error::Unauthorized)
+}
+
+async fn locked_browser_session(tx: &mut Transaction, id: Uuid) -> Result<BrowserSession> {
+	crate::database::lock_order::queries::query_optional_as(
+		&mut **tx,
+		crate::database::lock_order::LockResource::DashboardSessions,
+		vec![crate::database::lock_order::LockKey::Uuid(id)],
+		crate::database::lock_order::LockMode::Share,
+		None,
+		browser_session_query(id),
+	)
+	.await?
+	.ok_or(Error::Unauthorized)
+}
+
+fn browser_session_query(id: Uuid) -> SelectStatement {
+	Query::select()
 		.columns(SESSION_COLUMNS.map(table))
 		.from(table("dashboard_sessions"))
-		.and_where(Expr::col(table("id")).eq(Expr::value(id)));
-	let session: Option<BrowserSession> = match tx {
-		Some(tx) => {
-			crate::database::lock_order::queries::query_optional_as(
-				&mut **tx,
-				crate::database::lock_order::LockResource::DashboardSessions,
-				vec![crate::database::lock_order::LockKey::Uuid(id)],
-				crate::database::lock_order::LockMode::Share,
-				None,
-				query,
-			)
-			.await?
-		}
-		None => {
-			query_as(&query.to_string(PostgresQueryBuilder))
-				.fetch_optional(f.store.pool.in_scope_with(outside, &TenancyScope::NoTenant))
-				.await?
-		}
-	};
-	session.ok_or(Error::Unauthorized)
+		.and_where(Expr::col(table("id")).eq(Expr::value(id)))
+		.to_owned()
 }
 
 async fn insert_refresh(tx: &mut Transaction, session: Uuid, token: &str) -> Result<()> {
@@ -780,7 +781,7 @@ async fn refresh(
 		.scalar_optional(f.store.pool.in_scope_with(outside, &TenancyScope::NoTenant))
 		.await?
 		.ok_or(TokenError::InvalidGrant)?;
-	let candidate = browser_session(outside, f, None, id).await?;
+	let candidate = browser_session(outside, f, id).await?;
 	let identity_id = candidate.identity_id();
 	oidc::validate_session_identity(outside, f, candidate).await?;
 	let tokens = f

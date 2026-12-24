@@ -157,14 +157,32 @@ impl Transactions {
 		)
 		.await
 	}
-	pub async fn finish(&self, admitted: Admitted, manifest: Share) -> Result<LocalStatus> {
+	pub async fn finish(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		admitted: Admitted,
+		manifest: Share,
+	) -> Result<LocalStatus> {
 		let f = self.runtime.clone();
-		participant::finish(&f, Some(&admitted), &admitted.sender.to_string(), &manifest).await
+		participant::finish(
+			outside,
+			&f,
+			Some(&admitted),
+			&admitted.sender.to_string(),
+			&manifest,
+		)
+		.await
 	}
-	pub async fn decision(&self, admitted: Admitted, id: Uuid) -> Result<Decision> {
+	pub async fn decision(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		admitted: Admitted,
+		id: Uuid,
+	) -> Result<Decision> {
 		let sender = admitted.sender.to_string();
 		let caller = Some(sender.as_str());
 		application::decision(
+			outside,
 			&crate::bootstrap::transaction_management_repository(&self.runtime),
 			caller,
 			id,

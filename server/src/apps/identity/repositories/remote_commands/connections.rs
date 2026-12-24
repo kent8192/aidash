@@ -234,6 +234,7 @@ pub(super) fn unowned(
 	)
 }
 async fn auth(
+	outside: &mut aidash_application::OutsideTx,
 	store: &crate::store::Store,
 	owner: &Owner,
 	call: &ConnectionCall,
@@ -249,6 +250,7 @@ async fn auth(
 	} = target
 	{
 		return crate::apps::execution::repositories::mcp_connections::for_owner(
+			outside,
 			store,
 			owner,
 			resource,
@@ -267,6 +269,7 @@ async fn auth(
 			.any(|c| c.resource == call.resource && c.state == ConnectionState::Active)
 	{
 		return crate::apps::execution::repositories::mcp_connections::for_owner(
+			outside,
 			store,
 			owner,
 			&call.resource,
@@ -371,7 +374,7 @@ pub(super) async fn execute(
 		}
 	};
 	let result = async {
-		let Some(auth) = auth(store, owner, call, &target, admission).await? else {
+		let Some(auth) = auth(outside, store, owner, call, &target, admission).await? else {
 			return Ok(None);
 		};
 		if let Some(id) = journal {

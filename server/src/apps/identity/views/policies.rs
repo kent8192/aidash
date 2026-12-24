@@ -523,5 +523,8 @@ pub async fn transaction_revocations(
 	#[inject] service: Depends<PolicyAdministration>,
 	Path(tenant): Path<String>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.transaction_revocations(tenant).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(service.transaction_revocations(outside, tenant).await)
+	}))
+	.await
 }

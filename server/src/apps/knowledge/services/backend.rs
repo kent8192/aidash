@@ -52,14 +52,13 @@ pub async fn upsert(
 		.map_err(Into::into)
 }
 pub async fn delete_point(
-	outside: &mut aidash_application::OutsideTx,
 	store: &crate::store::Store,
 	config: &VectorConfig,
 	collection: &str,
 	point: Uuid,
 ) -> Result<()> {
 	crate::bootstrap::semantic_transport(store)
-		.delete_point(outside, config, collection, point)
+		.delete_point(config, collection, point)
 		.await
 		.map_err(Into::into)
 }

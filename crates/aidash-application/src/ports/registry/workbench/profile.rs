@@ -67,7 +67,7 @@ pub trait ProfileRepository: Send + Sync {
 	/// without a Secret Store holds none.
 	async fn tenant_secret_hosts(
 		&self,
-		outside: &mut crate::OutsideTx,
+		_outside: &mut crate::OutsideTx,
 		tenant: &str,
 		name: &str,
 	) -> Result<Option<Vec<String>>> {

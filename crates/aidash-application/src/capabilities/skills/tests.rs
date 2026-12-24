@@ -991,24 +991,22 @@ mod exposure {
 				"OnDemand remains discoverable through its tools"
 			);
 			assert!(
-				crate::OutsideTx::test_root(async |outside| catalog
+				catalog
 					.iter()
-					.find(outside, |skill| skill.metadata.skill_id == private.skill_id)
-					.await)
-				.unwrap()
-				.files
-				.iter()
-				.any(|file| file["path"] == "SKILL.md")
+					.find(|skill| skill.metadata.skill_id == private.skill_id)
+					.unwrap()
+					.files
+					.iter()
+					.any(|file| file["path"] == "SKILL.md")
 			);
 			assert!(
-				!crate::OutsideTx::test_root(async |outside| catalog
+				!catalog
 					.iter()
-					.find(outside, |skill| skill.metadata.skill_id == public.skill_id)
-					.await)
-				.unwrap()
-				.files
-				.iter()
-				.any(|file| file["path"] == "SKILL.md")
+					.find(|skill| skill.metadata.skill_id == public.skill_id)
+					.unwrap()
+					.files
+					.iter()
+					.any(|file| file["path"] == "SKILL.md")
 			);
 			assert!(
 				!scope.reads.contains(&private_file.file_id),

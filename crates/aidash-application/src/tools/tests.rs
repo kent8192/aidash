@@ -192,7 +192,13 @@ impl ToolOperations for Operations {
 	) -> Result<Value> {
 		panic!("unexpected tool effect: assign")
 	}
-	async fn set_child_goal(&self, key: &str, id: Uuid, goal: &str) -> Result<()> {
+	async fn set_child_goal(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		key: &str,
+		id: Uuid,
+		goal: &str,
+	) -> Result<()> {
 		self.record("task.goal");
 		assert_eq!(id, self.task.id);
 		self.inputs
@@ -3001,14 +3007,11 @@ async fn memory_lookup_redacts_failures_and_rechecks_a_loaded_agents_exclusion(
 		result,
 		json!({"error":{"kind":"memory_unavailable","message":"The memory operation failed."}})
 	);
-	let agent = crate::OutsideTx::test_root(async |outside| {
-		snapshot
-			.definitions
-			.iter_mut()
-			.find(outside, |entry| entry.identity == snapshot.agent)
-			.await
-	})
-	.unwrap();
+	let agent = snapshot
+		.definitions
+		.iter_mut()
+		.find(|entry| entry.identity == snapshot.agent)
+		.unwrap();
 	agent.definition.config["exposure"] = json!({"version":"deferred@1"});
 	agent.definition.config["remove_default"] = json!(["memory_lookup"]);
 	fixture.run.context.binding_snapshot = Some(Box::new(snapshot));

@@ -54,7 +54,7 @@ pub trait SignInProvider: Send + Sync {
 	/// the Deployment serves requests.
 	async fn reconcile(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
+		_outside: &mut aidash_application::OutsideTx,
 		_f: &Federation,
 	) -> Result<()> {
 		Ok(())
@@ -223,9 +223,13 @@ pub async fn existing_identity(
 
 /// Disable an External Identity until a Deployment Administrator restores it,
 /// revoking its sessions and pausing its work.
-pub async fn disable(f: &Federation, identity: uuid::Uuid) -> Result<()> {
+pub async fn disable(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	identity: uuid::Uuid,
+) -> Result<()> {
 	Ok(crate::bootstrap::dashboard_authority(f)
-		.disable(identity, None)
+		.disable(outside, identity, None)
 		.await?)
 }
 

@@ -250,12 +250,16 @@ async fn disabled_summary_does_not_touch_the_journal() {
 	let repository = Repository {
 		calls: AtomicUsize::new(0),
 	};
-	let status = load(
-		&repository,
-		Uuid::from_u128(22),
-		&Binding::Disabled {},
-		Some(Failure::Authority),
-	)
+	let status = crate::OutsideTx::test_root(async |outside| {
+		load(
+			outside,
+			&repository,
+			Uuid::from_u128(22),
+			&Binding::Disabled {},
+			Some(Failure::Authority),
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(status.state, "disabled");

@@ -567,14 +567,11 @@ async fn delegated_completion_is_checked_through_the_executors_claims(
 	);
 	let mut share = sealed(&manifest, HOME);
 	assert_eq!(share.part.mutations, [completion()]);
-	let seal = crate::OutsideTx::test_root(async |outside| {
-		share
-			.seals
-			.iter_mut()
-			.find(outside, |seal| seal.node_id == WORKER)
-			.await
-	})
-	.unwrap();
+	let seal = share
+		.seals
+		.iter_mut()
+		.find(|seal| seal.node_id == WORKER)
+		.unwrap();
 	assert_eq!(seal.claims, [claim("finish_run", Uuid::from_u128(1))]);
 	if !claimed {
 		seal.claims.clear();
@@ -612,14 +609,11 @@ async fn run_completion_is_checked_through_the_home_claims(
 	);
 	let mut share = sealed(&manifest, WORKER);
 	assert_eq!(share.part.mutations, [finalization()]);
-	let seal = crate::OutsideTx::test_root(async |outside| {
-		share
-			.seals
-			.iter_mut()
-			.find(outside, |seal| seal.node_id == HOME)
-			.await
-	})
-	.unwrap();
+	let seal = share
+		.seals
+		.iter_mut()
+		.find(|seal| seal.node_id == HOME)
+		.unwrap();
 	assert_eq!(seal.claims, [claim("complete_task", Uuid::from_u128(1))]);
 	if !claimed {
 		seal.claims = vec![claim("complete_task", Uuid::from_u128(7))];

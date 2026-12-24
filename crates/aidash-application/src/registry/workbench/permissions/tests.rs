@@ -316,14 +316,11 @@ async fn component_actions_use_exact_pinned_metadata_and_worker_context() {
 		.await
 		.unwrap();
 	let component = |id: &str| {
-		crate::OutsideTx::test_root(async |outside| {
-			result
-				.rows
-				.iter()
-				.find(outside, |row| row.reference.id == id)
-				.await
-		})
-		.unwrap()
+		result
+			.rows
+			.iter()
+			.find(|row| row.reference.id == id)
+			.unwrap()
 	};
 	for (id, action) in [
 		("agent", "agent.execute"),
@@ -457,12 +454,7 @@ async fn thread_permission_uses_current_owner_and_the_final_action_revision(
 	assert_eq!(result.workspace_read, expected);
 	assert_eq!(result.policy_revision, revision);
 	let s = repository.state.lock().unwrap();
-	let thread = crate::OutsideTx::test_root(async |outside| {
-		s.evaluations
-			.iter()
-			.find(outside, |v| v.action == "thread.read")
-			.await
-	});
+	let thread = s.evaluations.iter().find(|v| v.action == "thread.read");
 	assert_eq!(thread.is_some(), owner.is_some());
 	if let Some(e) = thread {
 		assert_eq!(

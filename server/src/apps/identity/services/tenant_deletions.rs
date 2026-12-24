@@ -234,11 +234,8 @@ impl TenantDeletions {
 		// separate Control capacity while the claim is held.
 		// Each inner `f.store.pool` operation runs on an isolated root so it
 		// never shares the caller task holding the restoration_pool claim (ADR 0234).
-		let mut serialization = crate::database::native::Open::with_some(outside, async || {
-			f.store.restoration_pool.begin(&scope).await
-		})
-		.await?;
-		tenant_deletions::lock_restore(&mut serialization, &tenant).await?;
+		let mut serialization = f.store.restoration_pool.begin_with(outside, &scope).await?;
+		tenant_deletions::lock_restore(&mut **serialization, &tenant).await?;
 		let result = async {
 			let scope = TenancyScope::tenant(&tenant)?;
 			// Retiring at OpenAI cannot be undone, so it waits until this caller

@@ -28,14 +28,11 @@ impl ScratchScope for Memory {
 		&self.person
 	}
 	async fn default_space(&mut self, node: &NodeName) -> Result<ScratchSpaceId> {
-		crate::OutsideTx::test_root(async |outside| {
-			self.spaces
-				.values()
-				.find(outside, |space| space.is_default && &space.node == node)
-				.await
-		})
-		.map(|space| space.id)
-		.ok_or_else(|| Error::NotFound("Node Scratch Space".into()))
+		self.spaces
+			.values()
+			.find(|space| space.is_default && &space.node == node)
+			.map(|space| space.id)
+			.ok_or_else(|| Error::NotFound("Node Scratch Space".into()))
 	}
 	async fn require_node_admin(&mut self, _: &NodeName) -> Result<()> {
 		if self.person == "alice" {

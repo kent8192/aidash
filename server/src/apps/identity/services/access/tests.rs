@@ -162,15 +162,12 @@ async fn a_change_decided_on_a_policy_that_has_since_granted_it_is_refused_as_st
 		)
 		.await
 		.unwrap();
-	let stale =
-		Access::begin_change_deciding_on(&store, &identity, &["policy.update"], &read.bundle).await;
+	let stale = Access::begin_change(&store, &identity, &["policy.update"], &read.bundle).await;
 	let current =
 		crate::database::test_root(async |outside| authorization.snapshot(outside, "acme").await)
 			.await
 			.unwrap();
-	let fresh =
-		Access::begin_change_deciding_on(&store, &identity, &["policy.update"], &current.bundle)
-			.await;
+	let fresh = Access::begin_change(&store, &identity, &["policy.update"], &current.bundle).await;
 
 	// Assert: the shared lock the stale decision took is not used to change the
 	// policy, while a decision on the current policy takes the exclusive lock.

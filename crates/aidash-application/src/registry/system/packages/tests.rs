@@ -157,14 +157,11 @@ fn owners_cannot_declare_research_node_providers() {
 #[test]
 fn a_provider_read_has_implicit_catalog_approval_and_is_immutable() {
 	let validation = validation(false);
-	let group = crate::OutsideTx::test_root(async |outside| {
-		declarations(&validation, "aidash://node")
-			.unwrap()
-			.into_iter()
-			.find(outside, |group| group.name == "provider_web_search")
-			.await
-	})
-	.expect("Provider tool group");
+	let group = declarations(&validation, "aidash://node")
+		.unwrap()
+		.into_iter()
+		.find(|group| group.name == "provider_web_search")
+		.expect("Provider tool group");
 	group.verify_provider(&validation).unwrap();
 	let entry = group
 		.operations
@@ -208,14 +205,11 @@ fn external_delegation_is_an_explicit_binding_with_local_idempotent_admission() 
 	};
 
 	let validation = validation(true);
-	let pkg = crate::OutsideTx::test_root(async |outside| {
-		declarations(&validation, "aidash://node")
-			.unwrap()
-			.into_iter()
-			.find(outside, |package| package.name == GROUP)
-			.await
-	})
-	.expect("External Agent package declaration");
+	let pkg = declarations(&validation, "aidash://node")
+		.unwrap()
+		.into_iter()
+		.find(|package| package.name == GROUP)
+		.expect("External Agent package declaration");
 	assert_eq!(pkg.bundle.id, "aidash.bundle.external_agent");
 	let [entry] = pkg.operations.as_slice() else {
 		panic!("External Agent package must have one tool");

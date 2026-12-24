@@ -369,10 +369,16 @@ impl CoordinatorRepository for Adapter {
 	) -> Result<()> {
 		unexpected()
 	}
-	async fn settle_authority(&self, _id: Uuid, _node: &str, _phase: &str) -> Result<()> {
+	async fn settle_authority(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_id: Uuid,
+		_node: &str,
+		_phase: &str,
+	) -> Result<()> {
 		unexpected()
 	}
-	async fn scoped(&self, _id: Uuid) -> Result<bool> {
+	async fn scoped(&self, _outside: &mut crate::OutsideTx, _id: Uuid) -> Result<bool> {
 		unexpected()
 	}
 	async fn fault(&self, _id: Uuid, _point: &str) -> Result<()> {
@@ -483,11 +489,14 @@ async fn prepare_rechecks_its_deadline_after_waiting_for_the_gate(manifest: Mani
 	let adapter = Adapter::new(&manifest);
 	adapter.existing(&manifest, "RESERVED");
 	adapter.0.lock().unwrap().gate_wait = TimeDelta::hours(2);
-	let result = adapter
-		.participant()
-		.prepare(&manifest.coordinator, &share(&manifest))
-		.await
-		.unwrap();
+	let result = crate::OutsideTx::test_root(async |outside| {
+		adapter
+			.participant()
+			.prepare(outside, &manifest.coordinator, &share(&manifest))
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(result.phase, "ABORTED");
 	let state = adapter.0.lock().unwrap();
 	assert!(!state.log.contains(&"validate_mutations".into()));
@@ -603,10 +612,13 @@ async fn prepare_validates_without_applying_mutations(manifest: Manifest, #[case
 	if fails {
 		adapter.0.lock().unwrap().failure = Some("validate_mutations".into());
 	}
-	let result = adapter
-		.participant()
-		.prepare(&manifest.coordinator, &share(&manifest))
-		.await;
+	let result = crate::OutsideTx::test_root(async |outside| {
+		adapter
+			.participant()
+			.prepare(outside, &manifest.coordinator, &share(&manifest))
+			.await
+	})
+	.await;
 	let state = adapter.0.lock().unwrap();
 	assert_eq!(state.persisted.applied, 0);
 	assert_eq!(
@@ -629,11 +641,12 @@ async fn apply_and_visibility_release_are_separate_idempotent_commits(manifest: 
 	let participant = adapter.participant();
 	for _ in 0..2 {
 		assert_eq!(
-			participant
-				.finish(&manifest.coordinator, &share(&manifest))
-				.await
-				.unwrap()
-				.phase,
+			crate::OutsideTx::test_root(async |outside| participant
+				.finish(outside, &manifest.coordinator, &share(&manifest))
+				.await)
+			.await
+			.unwrap()
+			.phase,
 			"APPLIED"
 		);
 	}
@@ -645,11 +658,12 @@ async fn apply_and_visibility_release_are_separate_idempotent_commits(manifest: 
 	}
 	for _ in 0..2 {
 		assert_eq!(
-			participant
-				.finish(&manifest.coordinator, &share(&manifest))
-				.await
-				.unwrap()
-				.phase,
+			crate::OutsideTx::test_root(async |outside| participant
+				.finish(outside, &manifest.coordinator, &share(&manifest))
+				.await)
+			.await
+			.unwrap()
+			.phase,
 			"COMMITTED"
 		);
 	}
@@ -673,11 +687,12 @@ async fn abort_tombstone_prevents_a_delayed_reservation(manifest: Manifest) {
 	adapter.0.lock().unwrap().proof.decision = Some("ABORT".into());
 	let participant = adapter.participant();
 	assert_eq!(
-		participant
-			.finish(&manifest.coordinator, &share(&manifest))
-			.await
-			.unwrap()
-			.phase,
+		crate::OutsideTx::test_root(async |outside| participant
+			.finish(outside, &manifest.coordinator, &share(&manifest))
+			.await)
+		.await
+		.unwrap()
+		.phase,
 		"ABORTED"
 	);
 	adapter.0.lock().unwrap().deny_admission = true;
@@ -703,7 +718,7 @@ async fn durable_commit_cannot_be_aborted(manifest: Manifest, #[case] phase: &st
 	adapter.existing(&manifest, phase);
 	adapter.0.lock().unwrap().proof.decision = Some("ABORT".into());
 	assert!(
-		matches!(adapter.participant().finish(&manifest.coordinator, &share(&manifest)).await, Err(Error::Conflict(message)) if message == "commit cannot be aborted")
+		matches!(crate::OutsideTx::test_root(async |outside| adapter.participant().finish(outside, &manifest.coordinator, &share(&manifest)).await).await, Err(Error::Conflict(message)) if message == "commit cannot be aborted")
 	);
 	assert_eq!(
 		adapter
@@ -738,7 +753,7 @@ async fn apply_faults_preserve_the_durable_commit_boundary(
 		state.failure = Some(point.into());
 	}
 	assert!(
-		matches!(adapter.participant().finish(&manifest.coordinator, &share(&manifest)).await, Err(Error::Internal(message)) if message == point)
+		matches!(crate::OutsideTx::test_root(async |outside| adapter.participant().finish(outside, &manifest.coordinator, &share(&manifest)).await).await, Err(Error::Internal(message)) if message == point)
 	);
 	let state = adapter.0.lock().unwrap();
 	assert_eq!(state.persisted.applied, applied);
@@ -760,10 +775,13 @@ async fn unavailable_or_missing_decision_cannot_release_the_barrier(
 	if unavailable {
 		adapter.0.lock().unwrap().failure = Some("proof".into());
 	}
-	let result = adapter
-		.participant()
-		.finish(&manifest.coordinator, &share(&manifest))
-		.await;
+	let result = crate::OutsideTx::test_root(async |outside| {
+		adapter
+			.participant()
+			.finish(outside, &manifest.coordinator, &share(&manifest))
+			.await
+	})
+	.await;
 	if unavailable {
 		assert!(matches!(result, Err(Error::Internal(message)) if message == "proof"));
 	} else {
@@ -860,11 +878,17 @@ async fn a_share_whose_part_is_for_another_node_is_refused(
 		Err(Error::Forbidden)
 	));
 	assert!(matches!(
-		participant.prepare(&manifest.coordinator, &other).await,
+		crate::OutsideTx::test_root(async |outside| participant
+			.prepare(outside, &manifest.coordinator, &other)
+			.await)
+		.await,
 		Err(Error::Forbidden)
 	));
 	assert!(matches!(
-		participant.finish(&manifest.coordinator, &other).await,
+		crate::OutsideTx::test_root(async |outside| participant
+			.finish(outside, &manifest.coordinator, &other)
+			.await)
+		.await,
 		Err(Error::Forbidden)
 	));
 	assert_eq!(adapter.log(), Vec::<String>::new());

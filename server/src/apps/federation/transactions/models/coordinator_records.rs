@@ -297,11 +297,7 @@ pub(crate) async fn recovery_lease(
 	db: &Pool,
 	id: Uuid,
 ) -> Result<Box<dyn TransactionExecutor>> {
-	let mut tx = db
-		.begin_with(outside, &TenancyScope::NoTenant)
-		.await?
-		.into_executor()
-		.await?;
+	let mut tx = db.begin_with(outside, &TenancyScope::NoTenant).await?;
 	let acquired = crate::database::lock_order::try_advisory_xact(
 		&mut **tx,
 		crate::database::lock_order::LockResource::AdvisoryAtomic,
@@ -313,7 +309,7 @@ pub(crate) async fn recovery_lease(
 		tx.rollback().await?;
 		return Err(Error::TransactionPending);
 	}
-	Ok(tx)
+	tx.detach().into_executor().await
 }
 
 async fn locked<E: OrmExecutor + TransactionExecutor>(

@@ -742,13 +742,12 @@ impl Models {
 		reservation: Reservation,
 		output: &Produced<T>,
 	) -> Result<()> {
-		leased_settlement::persist_result(
+		leased_settlement::persist!(
 			"memory_model_settlement",
 			leased_settlement::DEFAULT_POLICY,
 			SAVE_WINDOW,
-			|_| self.settle_once(outside, reservation.id, output),
+			|_deadline| self.settle_once(outside, reservation.id, output),
 		)
-		.await
 	}
 	async fn settle_once<T: Serialize>(
 		&self,

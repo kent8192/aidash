@@ -619,7 +619,6 @@ async fn inspection_a_stowed_read_and_restore_sizing_agree_on_every_kind_of_memb
 	assert_eq!(
 		test_root(async |outside| fold::restore_bytes(
 			outside,
-			outside,
 			&draft,
 			&source,
 			&Files::new(),

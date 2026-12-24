@@ -105,10 +105,16 @@ impl ManagedWebhookSecrets for WebhookSecrets {
 			.await
 	}
 
-	async fn destroy(&self, tenant: &str, trigger: Uuid, version: &str) -> Result<()> {
+	async fn destroy(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		trigger: Uuid,
+		version: &str,
+	) -> Result<()> {
 		let resource = self.store.webhook_resource(trigger);
 		self.store
-			.destroy(tenant, &format!("{resource}/versions/{version}"))
+			.destroy(outside, tenant, &format!("{resource}/versions/{version}"))
 			.await
 	}
 
@@ -125,7 +131,7 @@ impl ManagedWebhookSecrets for WebhookSecrets {
 			self.disable(outside, tenant, trigger, previous).await?;
 		}
 		let resource = self.store.webhook_resource(trigger);
-		for version in self.store.versions(tenant, &resource).await? {
+		for version in self.store.versions(outside, tenant, &resource).await? {
 			let number = version.rsplit('/').next();
 			if number != previous
 				&& number

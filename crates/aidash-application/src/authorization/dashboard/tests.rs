@@ -291,7 +291,10 @@ async fn old_issuer_refresh_disables_without_contacting_the_new_provider(scope: 
 	let mut account = scope.state.lock().unwrap().account.clone();
 	account.issuer = "old".into();
 	let scope = Arc::new(scope);
-	authority(scope.clone()).refresh(account).await;
+	crate::OutsideTx::test_root(async |outside| {
+		authority(scope.clone()).refresh(outside, account).await
+	})
+	.await;
 	assert_eq!(
 		scope.state.lock().unwrap().trace,
 		["disable-current", "mark-disabled"]
@@ -366,7 +369,9 @@ async fn recovery_rechecks_original_subjects_and_notifies_only_committed_resumes
 	}
 	let id = scope.state.lock().unwrap().account.id;
 	let scope = Arc::new(scope);
-	authority(scope.clone()).resume(id).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| authority(scope.clone()).resume(outside, id).await)
+		.await
+		.unwrap();
 	assert_eq!(
 		scope.state.lock().unwrap().trace,
 		[format!("resume:{revoked}"), format!("resume:{allowed}")]
@@ -380,7 +385,10 @@ async fn a_statusless_issuer_refresh_reads_no_account_status(mut scope: Scope) {
 	scope.statusless = true;
 	let account = scope.state.lock().unwrap().account.clone();
 	let scope = Arc::new(scope);
-	authority(scope.clone()).refresh(account).await;
+	crate::OutsideTx::test_root(async |outside| {
+		authority(scope.clone()).refresh(outside, account).await
+	})
+	.await;
 	assert_eq!(scope.state.lock().unwrap().trace.len(), 0);
 }
 
@@ -396,7 +404,11 @@ async fn restoring_a_disabled_identity_checks_provider_before_the_same_scope_wri
 		(state.account.id, state.now)
 	};
 	let scope = Arc::new(scope);
-	authority(scope.clone()).restore(id).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		authority(scope.clone()).restore(outside, id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		scope.state.lock().unwrap().trace,
 		["lookup:subject", "restore"]
@@ -410,7 +422,7 @@ async fn active_identity_cannot_be_restored_without_a_disabled_state(scope: Scop
 	let id = scope.state.lock().unwrap().account.id;
 	let scope = Arc::new(scope);
 	assert!(
-		matches!(authority(scope.clone()).restore(id).await, Err(Error::Conflict(reason)) if reason == "identity is not disabled for the configured issuer")
+		matches!(crate::OutsideTx::test_root(async |outside| authority(scope.clone()).restore(outside, id).await).await, Err(Error::Conflict(reason)) if reason == "identity is not disabled for the configured issuer")
 	);
 	assert_eq!(scope.state.lock().unwrap().trace.len(), 0);
 }
@@ -717,11 +729,12 @@ async fn removed_binding_refresh_disables_an_inactive_identity(
 	});
 	scope.state.lock().unwrap().account.issuer = "pool-a".into();
 	assert!(
-		authority(Arc::new(scope.clone()))
-			.active()
-			.await
-			.unwrap()
-			.is_empty()
+		crate::OutsideTx::test_root(async |outside| authority(Arc::new(scope.clone()))
+			.active(outside)
+			.await)
+		.await
+		.unwrap()
+		.is_empty()
 	);
 	let state = scope.state.lock().unwrap();
 	assert_eq!(state.account.disabled_at.is_some(), !bound);

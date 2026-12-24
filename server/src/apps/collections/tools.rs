@@ -62,7 +62,7 @@ async fn resolve_caller_identity(
 		));
 	}
 	let grant = crate::apps::identity::repositories::execution::Grants { store: &f.store }
-		.grant(run.id)
+		.grant(outside, run.id)
 		.await?
 		.ok_or(aidash_application::Error::Forbidden)?;
 	let person = crate::apps::identity::repositories::oauth_connections::owner_of_run(

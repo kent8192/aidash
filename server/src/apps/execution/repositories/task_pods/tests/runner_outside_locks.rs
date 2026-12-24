@@ -1023,7 +1023,6 @@ async fn rival_reservation(
 				&runtime,
 				&pool,
 				outside,
-				outside,
 				"acme",
 				staging::Purpose::Fold,
 				Uuid::new_v4(),

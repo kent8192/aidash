@@ -617,14 +617,9 @@ impl SchedulingScope for Scope {
 			.unwrap()
 			.clone()
 			.unwrap_or_else(|| self.state.run.lock().unwrap().clone().into_iter().collect());
-		Ok(crate::OutsideTx::test_root(async |outside| {
-			stored
-				.into_iter()
-				.find(outside, |row| {
-					row.metadata.id == candidate.metadata.id
-						&& row.metadata.revision == candidate.metadata.revision
-				})
-				.await
+		Ok(stored.into_iter().find(|row| {
+			row.metadata.id == candidate.metadata.id
+				&& row.metadata.revision == candidate.metadata.revision
 		}))
 	}
 	async fn human_answered(&mut self, _: Uuid) -> Result<bool> {

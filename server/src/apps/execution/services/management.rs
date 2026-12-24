@@ -704,7 +704,8 @@ impl HarnessManagement {
 									"tenant": access.identity.tenant,
 									"subject": access.identity.subject,
 								}));
-								let limit = f_ref.run_message_limit(outside, run_ref).await?;
+								let limit =
+									f_ref.message_limit_in(&mut **access.tx, run_ref).await?;
 								let (existing, record) =
 									crate::apps::execution::models::RunInput::admit_media(
 										access.tx.as_mut(),
@@ -730,7 +731,6 @@ impl HarnessManagement {
 								.await?;
 									return Ok(());
 								}
-								let tenant = f_ref.store.run_tenant(outside, run_ref.id).await?;
 								let snapshot = run_ref
 									.context
 									.binding_snapshot
@@ -738,16 +738,15 @@ impl HarnessManagement {
 									.ok_or(Error::Forbidden)?;
 								let agent = crate::registry::AgentConfig::from_snapshot(snapshot)?;
 								let reference = agent.required_model()?;
-								let model = f_ref
-									.registry
-									.get_for_run(
-										outside,
-										&tenant,
-										run_ref,
-										&reference.id,
-										&reference.version,
-									)
-									.await?;
+								let model = aidash_application::registry::get_for_run(
+									&mut crate::apps::registry::repositories::NativeScope(
+										&mut **access.tx,
+									),
+									run_ref,
+									&reference.id,
+									&reference.version,
+								)
+								.await?;
 								let model: crate::registry::ModelConfig =
 									crate::registry::ModelConfig::from_stored(model.config)?;
 								let mut render = None;

@@ -239,7 +239,7 @@ impl DashboardAuthority {
 		{
 			return Err(Error::Forbidden);
 		}
-		scope.restore(identity, started).await
+		scope.restore(outside, identity, started).await
 	}
 	pub async fn refresh(&self, outside: &mut crate::OutsideTx, account: Account) {
 		let policy = self.accounts.policy();

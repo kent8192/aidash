@@ -77,7 +77,7 @@ impl TenantAdministrator {
 		// Only a caller who may change it opens other Cells. A right that arrives
 		// after this read finds them closed and has to ask again.
 		let mut cells = if may_change {
-			routes.open_maximum(outside, self.tenant()).await?
+			routes.open_maximum(self.tenant()).await?
 		} else {
 			CrossCellPrepared::empty()
 		};
@@ -285,7 +285,7 @@ impl TenantAdministrator {
 				.may_change(outside, &routes.home.store.pool, rules::CREDENTIAL_READ)
 				.await?;
 		let mut cells = if everywhere {
-			routes.open_page(outside, self.tenant()).await?
+			routes.open_page(self.tenant()).await?
 		} else {
 			CrossCellPrepared::empty()
 		};

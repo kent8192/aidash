@@ -665,8 +665,15 @@ impl RuntimeTasks {
 							_ => tracing::warn!("OAuth Client cleanup inventory unavailable"),
 						}
 						if let Some(connections) = &connections {
-							match connections.prune_page(connection_cursor).await {
-								Ok(page) => {
+							let connections = connections.clone();
+							match crate::database::provider_io::try_isolated_root(move |outside| {
+								Box::pin(async move {
+									connections.prune_page(outside, connection_cursor).await
+								})
+							})
+							.await
+							{
+								Ok(Ok(page)) => {
 									connection_cursor = page.next;
 									if page.failed != 0 {
 										tracing::warn!(
@@ -675,7 +682,7 @@ impl RuntimeTasks {
 										);
 									}
 								}
-								Err(_) => {
+								_ => {
 									tracing::warn!("OAuth Connection cleanup inventory unavailable")
 								}
 							}

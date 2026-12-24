@@ -2188,13 +2188,7 @@ mod tests {
 		let tallies = scopes.refusals();
 		assert_eq!(tallies.len(), 51);
 		assert_eq!(tallies.iter().map(|tally| tally.count).sum::<u64>(), 61);
-		let rest = aidash_application::OutsideTx::test_root(async |outside| {
-			tallies
-				.iter()
-				.find(outside, |tally| tally.host.is_empty())
-				.await
-		})
-		.unwrap();
+		let rest = tallies.iter().find(|tally| tally.host.is_empty()).unwrap();
 		assert_eq!(rest.count, 10);
 		manager.flush_tallies(&scopes).await;
 		assert_eq!(scopes.refusals().len(), 51, "a flush takes what it writes");

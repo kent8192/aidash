@@ -20,7 +20,12 @@ use uuid::Uuid;
 pub trait SiteSignins: Send + Sync {
 	/// The merged storage state of every site the person is signed in to in
 	/// this Tenant, or `None` when there is none.
-	async fn load(&self, tenant: &str, person: &str) -> Result<Option<Value>>;
+	async fn load(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+		person: &str,
+	) -> Result<Option<Value>>;
 	/// Saves what the browser holds now. `loaded` is what [`SiteSignins::load`]
 	/// returned when the browser started, so cookies the site removed since
 	/// then are removed; every other cookie is merged per (name, domain, path),
@@ -284,8 +289,8 @@ impl Service {
 		tenant: &str,
 		resource: &str,
 	) -> Result<()> {
-		for version in self.store.versions(tenant, resource).await? {
-			self.store.destroy(tenant, &version).await?;
+		for version in self.store.versions(outside, tenant, resource).await? {
+			self.store.destroy(outside, tenant, &version).await?;
 		}
 		self.store.delete_emptied(outside, tenant, resource).await
 	}
@@ -293,11 +298,17 @@ impl Service {
 	/// indicate a concurrent pin rotation) from corrupt payloads.
 	async fn read_slice_status(
 		&self,
+		outside: &mut crate::OutsideTx,
 		reader: &dyn KeyMaterialReader,
 		row: &SiteSignin,
 	) -> ReadSlice {
 		let Ok(value) = reader
-			.read(&row.tenant, &row.secret_resource, &row.pinned_version)
+			.read(
+				outside,
+				&row.tenant,
+				&row.secret_resource,
+				&row.pinned_version,
+			)
 			.await
 		else {
 			return ReadSlice::ReadError;
@@ -327,14 +338,14 @@ impl Service {
 			// even if the claim expires and another save commits meanwhile.
 			let mut listed = Vec::with_capacity(moved.len());
 			for resource in moved {
-				let versions = self.store.versions(tenant, &resource).await?;
+				let versions = self.store.versions(outside, tenant, &resource).await?;
 				listed.push((resource, versions));
 			}
 			let rows = self.repository.list_fenced(tenant, person, claim).await?;
 			for (resource, versions) in &listed {
 				match rows.iter().find(|row| &row.secret_resource == resource) {
 					Some(row) if !deleted(row) => {
-						self.drop_old_versions(tenant, versions, &row.pinned_version)
+						self.drop_old_versions(outside, tenant, versions, &row.pinned_version)
 							.await;
 					}
 					// The save that made the resource was refused, or the row was
@@ -352,11 +363,17 @@ impl Service {
 	/// Destroys every listed version but the pinned one. `listed` was read before
 	/// the pin (see [`Self::drop_unpinned_versions`]); a version written later is
 	/// not touched. A failure leaves a stale version for the next save.
-	async fn drop_old_versions(&self, tenant: &str, listed: &[String], keep: &str) {
+	async fn drop_old_versions(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+		listed: &[String],
+		keep: &str,
+	) {
 		let result = async {
 			for version in listed {
 				if version != keep {
-					self.store.destroy(tenant, version).await?;
+					self.store.destroy(outside, tenant, version).await?;
 				}
 			}
 			Result::Ok(())
@@ -370,7 +387,12 @@ impl Service {
 
 #[async_trait]
 impl SiteSignins for Service {
-	async fn load(&self, tenant: &str, person: &str) -> Result<Option<Value>> {
+	async fn load(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+		person: &str,
+	) -> Result<Option<Value>> {
 		check(tenant, person)?;
 		let Some(reader) = &self.reader else {
 			return Ok(None);
@@ -392,7 +414,7 @@ impl SiteSignins for Service {
 				if slices.contains_key(&row.id) {
 					continue;
 				}
-				match self.read_slice_status(reader.as_ref(), row).await {
+				match self.read_slice_status(outside, reader.as_ref(), row).await {
 					ReadSlice::Ok(slice) => {
 						slices.insert(row.id, slice);
 					}
@@ -488,17 +510,19 @@ impl SiteSignins for Service {
 					continue;
 				}
 				let saved = match row {
-					Some(row) => match self.read_slice_status(reader.as_ref(), row).await {
-						ReadSlice::Ok(state) => state,
-						ReadSlice::ParseError => {
-							tracing::warn!("a Saved Site Sign-in cannot be parsed");
-							StorageState::default()
+					Some(row) => {
+						match self.read_slice_status(outside, reader.as_ref(), row).await {
+							ReadSlice::Ok(state) => state,
+							ReadSlice::ParseError => {
+								tracing::warn!("a Saved Site Sign-in cannot be parsed");
+								StorageState::default()
+							}
+							ReadSlice::ReadError => {
+								tracing::warn!("a Saved Site Sign-in cannot be read");
+								StorageState::default()
+							}
 						}
-						ReadSlice::ReadError => {
-							tracing::warn!("a Saved Site Sign-in cannot be read");
-							StorageState::default()
-						}
-					},
+					}
 					None => StorageState::default(),
 				};
 				let merged = model::merge(

@@ -26,7 +26,7 @@ impl ExecutionRecoveryStore for RecoveryRepository {
 		let snapshot = crate::apps::identity::services::core::Authorization {
 			pool: self.store.pool.clone(),
 		}
-		.snapshot(&owner.tenant)
+		.snapshot(outside, &owner.tenant)
 		.await?;
 		let scope = aidash_application::tenancy::TenancyScope::tenant(&owner.tenant)?;
 		let mut tx = self

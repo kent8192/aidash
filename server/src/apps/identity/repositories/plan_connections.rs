@@ -84,7 +84,7 @@ fn require_row_of(owner: &Owner, value: &PlanConnection) -> Result<()> {
 
 async fn run_scoped<T>(
 	pool: &crate::database::native::Pool,
-	outside: Option<&mut OutsideTx>,
+	outside: &mut OutsideTx,
 	scope: &TenancyScope,
 	work: impl for<'t> AsyncFnOnce(&'t mut Transaction) -> Result<T>,
 ) -> Result<T> {
@@ -94,22 +94,12 @@ async fn run_scoped<T>(
 		*inner_error.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
 		crate::Error::Forbidden
 	};
-	let result = match outside {
-		Some(outside) => {
-			pool.scoped_with(outside, scope, async |tx| match work(tx).await {
-				Ok(value) => Ok(value),
-				Err(error) => Err(roll_back(error)),
-			})
-			.await
-		}
-		None => {
-			pool.scoped_with(outside, scope, async |tx| match work(tx).await {
-				Ok(value) => Ok(value),
-				Err(error) => Err(roll_back(error)),
-			})
-			.await
-		}
-	};
+	let result = pool
+		.scoped_with(outside, scope, async |tx| match work(tx).await {
+			Ok(value) => Ok(value),
+			Err(error) => Err(roll_back(error)),
+		})
+		.await;
 	match result {
 		Ok(value) => Ok(value),
 		Err(error) => {
@@ -490,7 +480,7 @@ pub(crate) async fn refuse_shared_holder(
 impl NativeRepository {
 	async fn read_snapshot_scoped(
 		&self,
-		outside: Option<&mut OutsideTx>,
+		outside: &mut OutsideTx,
 		owner: &Owner,
 	) -> Result<Snapshot> {
 		let scope = validate_owner(owner)?;
@@ -521,11 +511,7 @@ impl NativeRepository {
 		.await
 	}
 
-	async fn owner_of_scoped(
-		&self,
-		outside: Option<&mut OutsideTx>,
-		id: Uuid,
-	) -> Result<Option<Owner>> {
+	async fn owner_of_scoped(&self, outside: &mut OutsideTx, id: Uuid) -> Result<Option<Owner>> {
 		let scope = TenancyScope::Deployment(DeploymentScopeReason::PlanConnectionOwner);
 		run_scoped(&self.pool, outside, &scope, async |tx| {
 			let row = Record::objects()
@@ -544,7 +530,7 @@ impl NativeRepository {
 
 	async fn save_state_scoped(
 		&self,
-		outside: Option<&mut OutsideTx>,
+		outside: &mut OutsideTx,
 		owner: &Owner,
 		expected_revision: i64,
 		value: &PlanConnection,
@@ -580,7 +566,7 @@ impl NativeRepository {
 
 	async fn acquire_refresh_claim_scoped(
 		&self,
-		outside: Option<&mut OutsideTx>,
+		outside: &mut OutsideTx,
 		owner: &Owner,
 		pin: Pin,
 		expected_revision: i64,
@@ -668,7 +654,7 @@ impl NativeRepository {
 
 	async fn mark_refresh_dispatched_scoped(
 		&self,
-		outside: Option<&mut OutsideTx>,
+		outside: &mut OutsideTx,
 		owner: &Owner,
 		expected: RefreshClaim,
 		intent_version: &str,
@@ -720,7 +706,7 @@ impl NativeRepository {
 	#[allow(clippy::too_many_arguments)]
 	async fn commit_refreshed_scoped(
 		&self,
-		outside: Option<&mut OutsideTx>,
+		outside: &mut OutsideTx,
 		owner: &Owner,
 		expected: RefreshClaim,
 		intent_version: &str,
@@ -786,7 +772,7 @@ impl NativeRepository {
 	#[allow(clippy::too_many_arguments)]
 	async fn commit_recovered_scoped(
 		&self,
-		outside: Option<&mut OutsideTx>,
+		outside: &mut OutsideTx,
 		owner: &Owner,
 		expected_revision: i64,
 		expected_generation: Option<i64>,
@@ -839,7 +825,7 @@ impl NativeRepository {
 	#[allow(clippy::too_many_arguments)]
 	async fn mark_refresh_uncertain_scoped(
 		&self,
-		outside: Option<&mut OutsideTx>,
+		outside: &mut OutsideTx,
 		owner: &Owner,
 		expected_claim: Option<RefreshClaim>,
 		expected_revision: i64,
@@ -910,7 +896,7 @@ impl NativeRepository {
 
 	async fn release_refresh_claim_scoped(
 		&self,
-		outside: Option<&mut OutsideTx>,
+		outside: &mut OutsideTx,
 		owner: &Owner,
 		expected: RefreshClaim,
 		intent_version: Option<String>,
@@ -948,7 +934,7 @@ impl NativeRepository {
 
 	async fn release_undispatched_expired_claim_scoped(
 		&self,
-		outside: Option<&mut OutsideTx>,
+		outside: &mut OutsideTx,
 		owner: &Owner,
 		expected_generation: i64,
 		expected_revision: i64,
@@ -988,7 +974,7 @@ impl NativeRepository {
 	#[allow(clippy::too_many_arguments)]
 	async fn finish_discard_scoped(
 		&self,
-		outside: Option<&mut OutsideTx>,
+		outside: &mut OutsideTx,
 		owner: &Owner,
 		expected_claim: Option<RefreshClaim>,
 		expected_revision: i64,
@@ -1065,16 +1051,17 @@ async fn delete_pending_attempts(
 
 #[async_trait]
 impl Repository for NativeRepository {
-	async fn read_snapshot(&self, owner: &Owner) -> Result<Snapshot> {
-		self.read_snapshot_scoped(None, owner).await
-	}
-	async fn read_snapshot_with(&self, outside: &mut OutsideTx, owner: &Owner) -> Result<Snapshot> {
-		self.read_snapshot_scoped(Some(outside), owner).await
+	async fn read_snapshot(&self, outside: &mut OutsideTx, owner: &Owner) -> Result<Snapshot> {
+		self.read_snapshot_scoped(outside, owner).await
 	}
 
-	async fn settled_row(&self, owner: &Owner) -> Result<Option<PlanConnection>> {
+	async fn settled_row(
+		&self,
+		outside: &mut OutsideTx,
+		owner: &Owner,
+	) -> Result<Option<PlanConnection>> {
 		let scope = validate_owner(owner)?;
-		run_scoped(&self.pool, None, &scope, async |tx| {
+		run_scoped(&self.pool, outside, &scope, async |tx| {
 			lock_owner(tx.as_mut(), &owner.tenant, &owner.subject).await?;
 			Ok(held(
 				tx.as_mut(),
@@ -1087,16 +1074,13 @@ impl Repository for NativeRepository {
 		.await
 	}
 
-	async fn owner_of(&self, id: Uuid) -> Result<Option<Owner>> {
-		self.owner_of_scoped(None, id).await
-	}
-	async fn owner_of_with(&self, outside: &mut OutsideTx, id: Uuid) -> Result<Option<Owner>> {
-		self.owner_of_scoped(Some(outside), id).await
+	async fn owner_of(&self, outside: &mut OutsideTx, id: Uuid) -> Result<Option<Owner>> {
+		self.owner_of_scoped(outside, id).await
 	}
 
-	async fn owners(&self, tenant: &str) -> Result<Vec<Owner>> {
+	async fn owners(&self, outside: &mut OutsideTx, tenant: &str) -> Result<Vec<Owner>> {
 		let scope = TenancyScope::tenant(tenant)?;
-		run_scoped(&self.pool, None, &scope, async |tx| {
+		run_scoped(&self.pool, outside, &scope, async |tx| {
 			let rows = Record::objects()
 				.filter(Record::field_tenant().eq(tenant))
 				.all_with_executor(tx.as_mut())
@@ -1118,6 +1102,7 @@ impl Repository for NativeRepository {
 
 	async fn insert_registered(
 		&self,
+		outside: &mut OutsideTx,
 		value: &PlanConnection,
 		expected_identity: Uuid,
 		reconnecting: bool,
@@ -1129,7 +1114,7 @@ impl Repository for NativeRepository {
 			subject: value.subject.clone(),
 		};
 		let scope = validate_owner(&owner)?;
-		run_scoped(&self.pool, None, &scope, async |tx| {
+		run_scoped(&self.pool, outside, &scope, async |tx| {
 			lock_owner(tx.as_mut(), &owner.tenant, &owner.subject).await?;
 			let mapped = mapped_identities(tx.as_mut(), &owner.tenant, &owner.subject).await?;
 			if domain::sole_identity(&mapped) != Some(expected_identity) {
@@ -1166,6 +1151,7 @@ impl Repository for NativeRepository {
 
 	async fn save_reconnected(
 		&self,
+		outside: &mut OutsideTx,
 		owner: &Owner,
 		expected_identity: Uuid,
 		expected_revision: i64,
@@ -1176,7 +1162,7 @@ impl Repository for NativeRepository {
 	) -> Result<()> {
 		let scope = validate_owner(owner)?;
 		require_row_of(owner, value)?;
-		run_scoped(&self.pool, None, &scope, async |tx| {
+		run_scoped(&self.pool, outside, &scope, async |tx| {
 			lock_owner(tx.as_mut(), &owner.tenant, &owner.subject).await?;
 			let mapped = mapped_identities(tx.as_mut(), &owner.tenant, &owner.subject).await?;
 			if domain::sole_identity(&mapped) != Some(expected_identity) {
@@ -1232,17 +1218,6 @@ impl Repository for NativeRepository {
 
 	async fn save_state(
 		&self,
-		owner: &Owner,
-		expected_revision: i64,
-		value: &PlanConnection,
-		event: &'static str,
-		actor: &str,
-	) -> Result<bool> {
-		self.save_state_scoped(None, owner, expected_revision, value, event, actor)
-			.await
-	}
-	async fn save_state_with(
-		&self,
 		outside: &mut OutsideTx,
 		owner: &Owner,
 		expected_revision: i64,
@@ -1250,68 +1225,36 @@ impl Repository for NativeRepository {
 		event: &'static str,
 		actor: &str,
 	) -> Result<bool> {
-		self.save_state_scoped(Some(outside), owner, expected_revision, value, event, actor)
+		self.save_state_scoped(outside, owner, expected_revision, value, event, actor)
 			.await
 	}
 
 	async fn acquire_refresh_claim(
 		&self,
-		owner: &Owner,
-		pin: Pin,
-		expected_revision: i64,
-		lease: Duration,
-	) -> Result<ClaimOutcome> {
-		self.acquire_refresh_claim_scoped(None, owner, pin, expected_revision, lease)
-			.await
-	}
-	async fn acquire_refresh_claim_with(
-		&self,
 		outside: &mut OutsideTx,
 		owner: &Owner,
 		pin: Pin,
 		expected_revision: i64,
 		lease: Duration,
 	) -> Result<ClaimOutcome> {
-		self.acquire_refresh_claim_scoped(Some(outside), owner, pin, expected_revision, lease)
+		self.acquire_refresh_claim_scoped(outside, owner, pin, expected_revision, lease)
 			.await
 	}
 
 	async fn mark_refresh_dispatched(
 		&self,
-		owner: &Owner,
-		claim: RefreshClaim,
-		intent_version: &str,
-		lease: Duration,
-	) -> Result<bool> {
-		self.mark_refresh_dispatched_scoped(None, owner, claim, intent_version, lease)
-			.await
-	}
-	async fn mark_refresh_dispatched_with(
-		&self,
 		outside: &mut OutsideTx,
 		owner: &Owner,
 		claim: RefreshClaim,
 		intent_version: &str,
 		lease: Duration,
 	) -> Result<bool> {
-		self.mark_refresh_dispatched_scoped(Some(outside), owner, claim, intent_version, lease)
+		self.mark_refresh_dispatched_scoped(outside, owner, claim, intent_version, lease)
 			.await
 	}
 
 	async fn commit_refreshed(
 		&self,
-		owner: &Owner,
-		claim: RefreshClaim,
-		intent_version: &str,
-		value: &PlanConnection,
-		event: &'static str,
-		actor: &str,
-	) -> Result<CommitRefreshOutcome> {
-		self.commit_refreshed_scoped(None, owner, claim, intent_version, value, event, actor)
-			.await
-	}
-	async fn commit_refreshed_with(
-		&self,
 		outside: &mut OutsideTx,
 		owner: &Owner,
 		claim: RefreshClaim,
@@ -1320,40 +1263,12 @@ impl Repository for NativeRepository {
 		event: &'static str,
 		actor: &str,
 	) -> Result<CommitRefreshOutcome> {
-		self.commit_refreshed_scoped(
-			Some(outside),
-			owner,
-			claim,
-			intent_version,
-			value,
-			event,
-			actor,
-		)
-		.await
+		self.commit_refreshed_scoped(outside, owner, claim, intent_version, value, event, actor)
+			.await
 	}
 
 	async fn commit_recovered(
 		&self,
-		owner: &Owner,
-		expected_revision: i64,
-		expected_generation: Option<i64>,
-		value: &PlanConnection,
-		event: &'static str,
-		actor: &str,
-	) -> Result<bool> {
-		self.commit_recovered_scoped(
-			None,
-			owner,
-			expected_revision,
-			expected_generation,
-			value,
-			event,
-			actor,
-		)
-		.await
-	}
-	async fn commit_recovered_with(
-		&self,
 		outside: &mut OutsideTx,
 		owner: &Owner,
 		expected_revision: i64,
@@ -1363,7 +1278,7 @@ impl Repository for NativeRepository {
 		actor: &str,
 	) -> Result<bool> {
 		self.commit_recovered_scoped(
-			Some(outside),
+			outside,
 			owner,
 			expected_revision,
 			expected_generation,
@@ -1376,26 +1291,6 @@ impl Repository for NativeRepository {
 
 	async fn mark_refresh_uncertain(
 		&self,
-		owner: &Owner,
-		claim: Option<RefreshClaim>,
-		expected_revision: i64,
-		expected_generation: Option<i64>,
-		intent_version: Option<String>,
-		strand: Option<StateUpdate>,
-	) -> Result<bool> {
-		self.mark_refresh_uncertain_scoped(
-			None,
-			owner,
-			claim,
-			expected_revision,
-			expected_generation,
-			intent_version,
-			strand,
-		)
-		.await
-	}
-	async fn mark_refresh_uncertain_with(
-		&self,
 		outside: &mut OutsideTx,
 		owner: &Owner,
 		claim: Option<RefreshClaim>,
@@ -1405,7 +1300,7 @@ impl Repository for NativeRepository {
 		strand: Option<StateUpdate>,
 	) -> Result<bool> {
 		self.mark_refresh_uncertain_scoped(
-			Some(outside),
+			outside,
 			owner,
 			claim,
 			expected_revision,
@@ -1418,47 +1313,24 @@ impl Repository for NativeRepository {
 
 	async fn release_refresh_claim(
 		&self,
-		owner: &Owner,
-		claim: RefreshClaim,
-		intent_version: Option<String>,
-	) -> Result<bool> {
-		self.release_refresh_claim_scoped(None, owner, claim, intent_version)
-			.await
-	}
-	async fn release_refresh_claim_with(
-		&self,
 		outside: &mut OutsideTx,
 		owner: &Owner,
 		claim: RefreshClaim,
 		intent_version: Option<String>,
 	) -> Result<bool> {
-		self.release_refresh_claim_scoped(Some(outside), owner, claim, intent_version)
+		self.release_refresh_claim_scoped(outside, owner, claim, intent_version)
 			.await
 	}
 
 	async fn release_undispatched_expired_claim(
 		&self,
-		owner: &Owner,
-		expected_generation: i64,
-		expected_revision: i64,
-	) -> Result<bool> {
-		self.release_undispatched_expired_claim_scoped(
-			None,
-			owner,
-			expected_generation,
-			expected_revision,
-		)
-		.await
-	}
-	async fn release_undispatched_expired_claim_with(
-		&self,
 		outside: &mut OutsideTx,
 		owner: &Owner,
 		expected_generation: i64,
 		expected_revision: i64,
 	) -> Result<bool> {
 		self.release_undispatched_expired_claim_scoped(
-			Some(outside),
+			outside,
 			owner,
 			expected_generation,
 			expected_revision,
@@ -1467,18 +1339,6 @@ impl Repository for NativeRepository {
 	}
 
 	async fn finish_discard(
-		&self,
-		owner: &Owner,
-		claim: Option<RefreshClaim>,
-		expected_revision: i64,
-		value: &PlanConnection,
-		event: &'static str,
-		actor: &str,
-	) -> Result<bool> {
-		self.finish_discard_scoped(None, owner, claim, expected_revision, value, event, actor)
-			.await
-	}
-	async fn finish_discard_with(
 		&self,
 		outside: &mut OutsideTx,
 		owner: &Owner,
@@ -1489,7 +1349,7 @@ impl Repository for NativeRepository {
 		actor: &str,
 	) -> Result<bool> {
 		self.finish_discard_scoped(
-			Some(outside),
+			outside,
 			owner,
 			claim,
 			expected_revision,
@@ -1502,6 +1362,7 @@ impl Repository for NativeRepository {
 
 	async fn begin_disconnect(
 		&self,
+		outside: &mut OutsideTx,
 		owner: &Owner,
 		expected_revision: i64,
 	) -> Result<Option<Ending>> {
@@ -1509,7 +1370,7 @@ impl Repository for NativeRepository {
 		// Acquire the in-process reservation lock before opening a DB
 		// transaction when cancelling pending attempts of a missing connection.
 		let reservation = loopback::lock_owner(owner).await;
-		let (found, deleted) = run_scoped(&self.pool, None, &scope, async |tx| {
+		let (found, deleted) = run_scoped(&self.pool, outside, &scope, async |tx| {
 			lock_owner(tx.as_mut(), &owner.tenant, &owner.subject).await?;
 			let Some(row) = held_for_update(
 				tx.as_mut(),
@@ -1536,9 +1397,14 @@ impl Repository for NativeRepository {
 		Ok(found)
 	}
 
-	async fn begin_retire(&self, owner: &Owner, only_if_unmapped: bool) -> Result<Option<Ending>> {
+	async fn begin_retire(
+		&self,
+		outside: &mut OutsideTx,
+		owner: &Owner,
+		only_if_unmapped: bool,
+	) -> Result<Option<Ending>> {
 		let scope = validate_owner(owner)?;
-		run_scoped(&self.pool, None, &scope, async |tx| {
+		run_scoped(&self.pool, outside, &scope, async |tx| {
 			lock_owner(tx.as_mut(), &owner.tenant, &owner.subject).await?;
 			let Some(row) = held_for_update(
 				tx.as_mut(),
@@ -1561,9 +1427,14 @@ impl Repository for NativeRepository {
 		.await
 	}
 
-	async fn extend_ending(&self, owner: &Owner, expected: RefreshClaim) -> Result<()> {
+	async fn extend_ending(
+		&self,
+		outside: &mut OutsideTx,
+		owner: &Owner,
+		expected: RefreshClaim,
+	) -> Result<()> {
 		let scope = validate_owner(owner)?;
-		run_scoped(&self.pool, None, &scope, async |tx| {
+		run_scoped(&self.pool, outside, &scope, async |tx| {
 			lock_owner(tx.as_mut(), &owner.tenant, &owner.subject).await?;
 			let current = held_for_update(
 				tx.as_mut(),
@@ -1590,9 +1461,14 @@ impl Repository for NativeRepository {
 		.await
 	}
 
-	async fn release_ending(&self, owner: &Owner, expected: RefreshClaim) -> Result<()> {
+	async fn release_ending(
+		&self,
+		outside: &mut OutsideTx,
+		owner: &Owner,
+		expected: RefreshClaim,
+	) -> Result<()> {
 		let scope = validate_owner(owner)?;
-		run_scoped(&self.pool, None, &scope, async |tx| {
+		run_scoped(&self.pool, outside, &scope, async |tx| {
 			lock_owner(tx.as_mut(), &owner.tenant, &owner.subject).await?;
 			let Some(current) = held_for_update(
 				tx.as_mut(),
@@ -1624,6 +1500,7 @@ impl Repository for NativeRepository {
 
 	async fn finish_disconnect(
 		&self,
+		outside: &mut OutsideTx,
 		value: &PlanConnection,
 		cancel_attempts: bool,
 		event: &'static str,
@@ -1639,7 +1516,7 @@ impl Repository for NativeRepository {
 		} else {
 			None
 		};
-		let deleted = run_scoped(&self.pool, None, &scope, async |tx| {
+		let deleted = run_scoped(&self.pool, outside, &scope, async |tx| {
 			lock_owner(tx.as_mut(), &owner.tenant, &owner.subject).await?;
 			let deleted = if cancel_attempts {
 				let current = held_for_update(

@@ -364,7 +364,7 @@ impl Connections {
 					),
 			)
 			.finish()
-			.reserve(&f.store.control_pool)
+			.reserve(outside, &f.store.control_pool)
 			.await?;
 		let mut response = Response::ok().with_json(&Started {
 			authorization_url: request.authorization_url,

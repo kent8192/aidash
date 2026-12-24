@@ -170,7 +170,7 @@ pub trait SelectedMediaScope: Send {
 	/// Reference Documents, and the original must be one of them.
 	async fn reference_document_readable(
 		&mut self,
-		outside: &mut crate::OutsideTx,
+		_outside: &mut crate::OutsideTx,
 		_source: &aidash_domain::media::ReferenceDocumentSource,
 		_digest: &str,
 	) -> Result<bool> {

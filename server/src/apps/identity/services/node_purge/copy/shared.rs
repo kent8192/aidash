@@ -7,14 +7,9 @@ use reinhardt::query::{IntoValue, OnConflict};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-pub(super) async fn subscribe(
-	outside: &mut aidash_application::OutsideTx,
-	home: &Pool,
-	tenant: &str,
-) -> Result<()> {
-	let mut tx = home
-		.begin_with(outside, &TenancyScope::tenant(tenant)?)
-		.await?;
+/// Commits in the home Cell while the copy holds transactions in others.
+pub(super) async fn subscribe(home: &Pool, tenant: &str) -> Result<()> {
+	let mut tx = home.begin_in_cell(&TenancyScope::tenant(tenant)?).await?;
 	let (sql, values) = Query::insert()
 		.into_table(Alias::new("cell_home_revisions"))
 		.columns(["tenant", "revision"].map(Alias::new))

@@ -145,7 +145,14 @@ async fn revoked_remote_cancellation_finishes_without_reaching_home(mut scope: S
 	scope.metadata.control = RunControl::Cancelled;
 	scope.target = TaskStatus::Cancelled;
 	scope.grant = true;
-	assert!(finish_cancelled(&mut scope).await.unwrap());
+	assert!(
+		aidash_application::OutsideTx::test_root(async |outside| finish_cancelled(
+			outside, &mut scope
+		)
+		.await)
+		.await
+		.unwrap()
+	);
 	assert_eq!(scope.finished, Some(TaskStatus::Cancelled));
 	assert_eq!(scope.calls, ["grant", "finish"]);
 }
@@ -155,7 +162,14 @@ async fn revoked_remote_cancellation_finishes_without_reaching_home(mut scope: S
 async fn local_cancellation_still_requires_live_admission(mut scope: Scope) {
 	scope.metadata.control = RunControl::Cancelled;
 	scope.target = TaskStatus::Cancelled;
-	assert!(!finish_cancelled(&mut scope).await.unwrap());
+	assert!(
+		!aidash_application::OutsideTx::test_root(async |outside| finish_cancelled(
+			outside, &mut scope
+		)
+		.await)
+		.await
+		.unwrap()
+	);
 	assert_eq!(scope.finished, None);
 	assert_eq!(scope.calls, ["grant"]);
 }
@@ -165,7 +179,14 @@ async fn local_cancellation_still_requires_live_admission(mut scope: Scope) {
 async fn cancellation_does_not_replace_saved_failure_delivery(mut scope: Scope) {
 	scope.metadata.control = RunControl::Cancelled;
 	scope.grant = true;
-	assert!(!finish_cancelled(&mut scope).await.unwrap());
+	assert!(
+		!aidash_application::OutsideTx::test_root(async |outside| finish_cancelled(
+			outside, &mut scope
+		)
+		.await)
+		.await
+		.unwrap()
+	);
 	assert_eq!(scope.finished, None);
 	assert!(scope.calls.is_empty());
 	let result = deliver(&mut scope).await;
@@ -306,6 +327,12 @@ async fn deferred_terminal_input_does_not_starve_runnable_work() {
 		run: metadata(),
 		calls: Mutex::new(vec![]),
 	};
-	assert!(!pending(&repository).await.unwrap());
+	assert!(
+		!aidash_application::OutsideTx::test_root(
+			async |outside| pending(outside, &repository).await
+		)
+		.await
+		.unwrap()
+	);
 	assert_eq!(*repository.calls.lock().unwrap(), ["deliver", "defer"]);
 }

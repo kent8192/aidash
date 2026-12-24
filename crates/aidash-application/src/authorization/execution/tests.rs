@@ -195,7 +195,13 @@ async fn worker_admission_reads_only_the_grant(#[case] scoped: bool) {
 		calls: Mutex::new(vec![]),
 		fail: None,
 	};
-	assert_eq!(grant(&repository, &run).await.unwrap().is_some(), scoped);
+	assert_eq!(
+		crate::OutsideTx::test_root(async |outside| grant(outside, &repository, &run).await)
+			.await
+			.unwrap()
+			.is_some(),
+		scoped
+	);
 	assert_eq!(*repository.calls.lock().unwrap(), ["grant"]);
 }
 
@@ -210,7 +216,7 @@ async fn invalid_scoped_binding_is_refused() {
 		fail: None,
 	};
 	assert!(matches!(
-		grant(&repository, &run).await,
+		crate::OutsideTx::test_root(async |outside| grant(outside, &repository, &run).await).await,
 		Err(Error::Forbidden | Error::ForbiddenBecause(_))
 	));
 	assert_eq!(*repository.calls.lock().unwrap(), ["grant"]);
@@ -225,7 +231,11 @@ async fn admission_preserves_adapter_error_identity(#[case] fail: &'static str) 
 		calls: Mutex::new(vec![]),
 		fail: Some(fail),
 	};
-	let Err(Error::Port(error)) = grant(&repository, &fixture().0).await else {
+	let Err(Error::Port(error)) = crate::OutsideTx::test_root(async |outside| {
+		grant(outside, &repository, &fixture().0).await
+	})
+	.await
+	else {
 		panic!("expected original port error")
 	};
 	assert!(error.downcast_ref::<std::io::Error>().is_some());

@@ -882,7 +882,7 @@ mod tests {
 			let inputs = self.0.inputs.lock().unwrap();
 			let input = inputs
 				.iter()
-				.find(outside, |input| input.message_id == Some(id))
+				.find(|input| input.message_id == Some(id))
 				.expect("run input");
 			Ok(json!(Message {
 				causing_event: None,
@@ -1382,7 +1382,6 @@ mod tests {
 		}
 		async fn wait_for_inference_interruption(
 			&self,
-			_outside: &mut aidash_application::OutsideTx,
 			_: Uuid,
 			_: i64,
 		) -> Result<InferenceInterruption> {
@@ -1390,7 +1389,6 @@ mod tests {
 		}
 		fn watch_inference_interruption(
 			&self,
-			_outside: &mut aidash_application::OutsideTx,
 			_: Uuid,
 			_: i64,
 		) -> std::pin::Pin<
@@ -1568,13 +1566,7 @@ mod tests {
 		let offered: Vec<_> = req.tools.iter().map(|t| t.name.as_str()).collect();
 		assert_eq!(offered, vec!["file_read", "work_return"]);
 
-		let file_read_spec = aidash_application::OutsideTx::test_root(async |outside| {
-			req.tools
-				.iter()
-				.find(outside, |t| t.name == "file_read")
-				.await
-		})
-		.unwrap();
+		let file_read_spec = req.tools.iter().find(|t| t.name == "file_read").unwrap();
 		assert_eq!(
 			file_read_spec.parameters["properties"]["representation"]["enum"],
 			json!(["page_image"])
@@ -1593,13 +1585,7 @@ mod tests {
 				.is_none()
 		);
 
-		let work_return_spec = aidash_application::OutsideTx::test_root(async |outside| {
-			req.tools
-				.iter()
-				.find(outside, |t| t.name == "work_return")
-				.await
-		})
-		.unwrap();
+		let work_return_spec = req.tools.iter().find(|t| t.name == "work_return").unwrap();
 		assert_eq!(
 			work_return_spec.parameters["required"],
 			json!(["content", "independent_reading"])

@@ -29,6 +29,7 @@ impl AtomicParticipant {
 			&TenancyScope::Deployment(DeploymentScopeReason::AtomicParticipant),
 		)
 		.await?
+		.detach()
 		.into_executor()
 		.await
 	}

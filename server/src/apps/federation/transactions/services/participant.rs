@@ -42,19 +42,20 @@ pub async fn prepare(
 	)
 	.await?;
 	participant(f, admitted)
-		.prepare(caller, manifest)
+		.prepare(outside, caller, manifest)
 		.await
 		.map(Into::into)
 		.map_err(Into::into)
 }
 pub async fn finish(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	admitted: Option<&Admitted>,
 	caller: &str,
 	manifest: &Share,
 ) -> Result<LocalStatus> {
 	participant(f, admitted)
-		.finish(caller, manifest)
+		.finish(outside, caller, manifest)
 		.await
 		.map(Into::into)
 		.map_err(Into::into)

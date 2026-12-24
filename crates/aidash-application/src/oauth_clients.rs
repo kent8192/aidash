@@ -429,16 +429,15 @@ impl Service {
 			client_id: update.client_id.clone(),
 			redirect_uri: None,
 		};
-		let pin = outside
-			.exclusive(async || {
-				store
-					.create_oauth_client(outside, &row.tenant, row.id)
-					.await?;
-				store
-					.add_client_version(outside, &row.tenant, &resource, binding, secret)
-					.await
-			})
-			.await?;
+		let pin = async {
+			store
+				.create_oauth_client(outside, &row.tenant, row.id)
+				.await?;
+			store
+				.add_client_version(outside, &row.tenant, &resource, binding, secret)
+				.await
+		}
+		.await?;
 		let id = row.id;
 		let version = pin.clone();
 		let saved = self
@@ -471,9 +470,7 @@ impl Service {
 		// An unconfirmed commit may have pinned the version: keep it for the next
 		// change of this client, which destroys whatever is not pinned.
 		if saved.is_err() && outside.is_usable() {
-			let _ = outside
-				.exclusive(async || store.destroy(&row.tenant, &pin).await)
-				.await;
+			let _ = store.destroy(outside, &row.tenant, &pin).await;
 		}
 		saved
 	}
@@ -530,9 +527,7 @@ impl Service {
 			.as_ref()
 			.ok_or(Error::OAuthClientSecretsUnavailable)?;
 		let resource = store.oauth_client_resource(row.id);
-		let versions = outside
-			.exclusive(async || store.versions(&row.tenant, &resource).await)
-			.await?;
+		let versions = store.versions(outside, &row.tenant, &resource).await?;
 		// Still reserved after the listing: nobody else added any of these, and
 		// the pin read here is the one that stays.
 		let id = row.id;
@@ -551,16 +546,15 @@ impl Service {
 				})
 			})
 			.await?;
-		outside
-			.exclusive(async || {
-				for version in versions {
-					if Some(&version) != pinned.as_ref() {
-						store.destroy(&row.tenant, &version).await?;
-					}
+		async {
+			for version in versions {
+				if Some(&version) != pinned.as_ref() {
+					store.destroy(outside, &row.tenant, &version).await?;
 				}
-				Ok(())
-			})
-			.await
+			}
+			Ok(())
+		}
+		.await
 	}
 
 	/// Removes a client that `change` retires: first every trace of its secret,
@@ -593,14 +587,13 @@ impl Service {
 			.secret_resource
 			.clone()
 			.unwrap_or_else(|| store.oauth_client_resource(row.id));
-		outside
-			.exclusive(async || {
-				for version in store.versions(&row.tenant, &resource).await? {
-					store.destroy(&row.tenant, &version).await?;
-				}
-				store.delete(&row.tenant, &resource).await
-			})
-			.await
+		async {
+			for version in store.versions(outside, &row.tenant, &resource).await? {
+				store.destroy(outside, &row.tenant, &version).await?;
+			}
+			store.delete(outside, &row.tenant, &resource).await
+		}
+		.await
 	}
 	/// Finishes what a change or a retirement of `row` left when it stopped: a
 	/// version it wrote and did not pin, or a secret it was deleting. `row` was
@@ -617,9 +610,7 @@ impl Service {
 			let (Some(resource), Some(store)) = (&row.secret_resource, &self.store) else {
 				return Ok(false);
 			};
-			let versions = outside
-				.exclusive(async || store.versions(&row.tenant, resource).await)
-				.await?;
+			let versions = store.versions(outside, &row.tenant, resource).await?;
 			if versions
 				.iter()
 				.all(|version| Some(version) == row.pinned_version.as_ref())

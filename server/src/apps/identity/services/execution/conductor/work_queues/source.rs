@@ -71,12 +71,11 @@ pub(in super::super) async fn submitted(
 				&mut call,
 				store,
 				|| Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied),
-				async { Ok(self::read(outside, &pod, &source).await) },
+				async |outside| Ok(self::read(outside, &pod, &source).await),
 			)
 			.await?;
 		// The Run may have moved to another Space or Pod while the Runner answered.
-		pods::recheck_attachment_space(outside, store, call.access_mut()?, &run.metadata(), &pod)
-			.await?;
+		pods::recheck_attachment_space(store, call.access_mut()?, &run.metadata(), &pod).await?;
 		items.map(Some)
 	}
 	.await;

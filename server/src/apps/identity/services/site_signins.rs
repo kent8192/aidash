@@ -140,7 +140,7 @@ impl SiteSignins {
 		)?;
 		let result = match subject {
 			Some(subject) => service.delete_person(outside, &tenant, &subject).await,
-			None => service.delete_tenant(&tenant).await,
+			None => service.delete_tenant(outside, &tenant).await,
 		}
 		.map_err(Error::from);
 		authority.record_refusal(outside, result).await

@@ -277,22 +277,34 @@ impl VectorIndex for Transport {
 	}
 	async fn delete_point(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		config: &VectorConfig,
 		collection: &str,
 		point: Uuid,
 	) -> aidash_application::Result<()> {
 		provider(config)?;
-		native::query(
-			&Query::delete()
-				.from_table(Alias::new("semantic_vectors"))
-				.and_where(Expr::col(Alias::new("collection")).eq(collection))
-				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(point)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(self.pool.in_scope_with(outside, &CLEANUP))
-		.await?;
-		Ok(())
+		let pool = self.pool.clone();
+		let collection = collection.to_owned();
+		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				pool.scoped_with(outside, &CLEANUP, async |tx| {
+					native::query(
+						&Query::delete()
+							.from_table(Alias::new("semantic_vectors"))
+							.and_where(Expr::col(Alias::new("collection")).eq(collection.as_str()))
+							.and_where(Expr::col(Alias::new("id")).eq(Expr::value(point)))
+							.to_string(PostgresQueryBuilder),
+					)
+					.execute(&mut **tx)
+					.await?;
+					Ok(())
+				})
+				.await
+			})
+		})
+		.await
+		.map_err(|error| Error::Conflict(error.to_string()))?;
+		output.apply_refusal_note();
+		output.value.map_err(Into::into)
 	}
 	async fn delete_collection(
 		&self,

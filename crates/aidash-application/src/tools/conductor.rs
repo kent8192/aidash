@@ -526,9 +526,7 @@ mod tests {
 	fn embedded(description: &str) -> Vec<serde_json::Value> {
 		let mut schemas = Vec::new();
 		let mut rest = description;
-		while let Some(start) =
-			crate::OutsideTx::test_root(async |outside| rest.find(outside, "{\"$").await)
-		{
+		while let Some(start) = rest.find("{\"$") {
 			let mut stream =
 				serde_json::Deserializer::from_str(&rest[start..]).into_iter::<serde_json::Value>();
 			schemas.push(stream.next().unwrap().expect("an embedded schema parses"));
@@ -582,10 +580,7 @@ mod tests {
 	#[test]
 	fn the_embedded_schemas_fit_the_default_tool_schema_budget() {
 		for name in ["topology_check", "topology_apply", "task_plan_apply"] {
-			let tool = crate::OutsideTx::test_root(async |outside| {
-				builtins().find(outside, |tool| tool.name == name).await
-			})
-			.unwrap();
+			let tool = builtins().find(|tool| tool.name == name).unwrap();
 			let schemas = embedded(tool.description);
 			println!(
 				"{name}: schema {} B, description {} B",

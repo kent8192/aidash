@@ -42,7 +42,7 @@ pub trait ManagementRepository: Send + Sync {
 		state: &Status,
 		action: &str,
 	) -> Result<()>;
-	async fn status(&self, id: Uuid) -> Result<Status>;
+	async fn status(&self, outside: &mut crate::OutsideTx, id: Uuid) -> Result<Status>;
 	/// Read votes then audit while retaining the same connection registration.
 	async fn history(
 		&self,

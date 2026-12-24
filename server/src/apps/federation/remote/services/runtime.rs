@@ -820,7 +820,7 @@ impl Home {
 				return Ok(None);
 			};
 			return parent
-				.fetch_home_attachment(id, message_id, expected_digest)
+				.fetch_home_attachment(outside, id, message_id, expected_digest)
 				.await;
 		}
 		self.fetch_home_attachment(outside, id, message_id, expected_digest)
@@ -855,7 +855,7 @@ impl Home {
 			Err(error) => return Err(error),
 		};
 		let Some(record) = crate::bootstrap::peer_admission_records(&self.federation.store)
-			.record(self.run.id)
+			.record(outside, self.run.id)
 			.await?
 		else {
 			return Ok(None);
@@ -1014,7 +1014,7 @@ impl Home {
 			return Ok(None);
 		};
 		let records = crate::bootstrap::peer_admission_records(&self.federation.store);
-		let description = records.description(admission).await?;
+		let description = records.description(outside, admission).await?;
 		let handoff: aidash_domain::federation::execution::node_handoff::NodeHandoff =
 			serde_json::from_value(description["node_handoff"].clone())?;
 		if handoff.input_record(kind, id).is_none() {
@@ -1042,7 +1042,7 @@ impl Home {
 			return Ok(None);
 		};
 		let record = crate::bootstrap::peer_admission_records(&home.federation.store)
-			.record(home.run.id)
+			.record(outside, home.run.id)
 			.await?
 			.ok_or(Error::Forbidden)?;
 		let mut sender = home.admitted_sender(outside, operation, &data).await?;
@@ -1819,7 +1819,7 @@ impl Home {
 			let thread_id = task.thread_id;
 			if let Some(authority) = &self.authority {
 				authority
-					.outside_transaction(outside, async {
+					.outside_transaction(outside, async |_outside| {
 						let settled =
 							crate::database::provider_io::try_isolated_root(move |outside| {
 								Box::pin(async move {
@@ -2218,12 +2218,13 @@ impl Home {
 			let mut local = self.execution_run()?.clone();
 			local.thread_id = root.thread_id;
 			local.task_id = root.id;
+			let scope = self.tenancy(outside).await?;
 			return self
 				.federation
 				.store
 				.response_message_in_run(
 					outside,
-					&self.tenancy(outside).await?,
+					&scope,
 					RunResponseMessage {
 						run: &local,
 						worker,

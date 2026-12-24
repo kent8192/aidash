@@ -355,16 +355,18 @@ async fn admit_peer(runtime: &Federation, request: &Request) -> Result<()> {
 	) else {
 		return Err(Error::Unauthorized);
 	};
-	let admitted = crate::apps::federation::remote::services::inbound::accept(
-		Inbound {
-			receiver,
-			sender: sender.clone(),
-			subject: claims.subject,
-			proof: Proof::Token(token.to_owned()),
-		},
-		&digest,
-		runtime,
-	)
+	let inbound = Inbound {
+		receiver,
+		sender: sender.clone(),
+		subject: claims.subject,
+		proof: Proof::Token(token.to_owned()),
+	};
+	let admitted = crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::apps::federation::remote::services::inbound::accept(
+			outside, inbound, &digest, runtime,
+		)
+		.await
+	}))
 	.await?;
 	request
 		.extensions

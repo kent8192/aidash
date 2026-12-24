@@ -1098,7 +1098,10 @@ impl Service {
 			.reader
 			.as_ref()
 			.ok_or_else(|| Error::Unavailable("Secret Store is not readable".into()))?;
-		match reader.read(tenant, &row.secret_resource, &pinned).await {
+		match reader
+			.read_isolated(tenant, &row.secret_resource, &pinned)
+			.await
+		{
 			Ok(value) => Ok(Resolved::Value(value)),
 			// A rejected pin is permanent; a store outage stays retryable.
 			Err(Error::Invalid(_)) => Err(unavailable()),
@@ -1301,10 +1304,10 @@ impl Service {
 	) -> Result<()> {
 		for version in self
 			.store
-			.versions(&row.tenant, &row.secret_resource)
+			.versions(outside, &row.tenant, &row.secret_resource)
 			.await?
 		{
-			self.store.destroy(&row.tenant, &version).await?;
+			self.store.destroy(outside, &row.tenant, &version).await?;
 		}
 		self.store
 			.delete(outside, &row.tenant, &row.secret_resource)
@@ -1415,7 +1418,7 @@ impl Service {
 			State::Active => {
 				let versions = self
 					.store
-					.versions(&row.tenant, &row.secret_resource)
+					.versions(outside, &row.tenant, &row.secret_resource)
 					.await?;
 				// Listed first, then confirmed: see `settle_versions`.
 				self.repository

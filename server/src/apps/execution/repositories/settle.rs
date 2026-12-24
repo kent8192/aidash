@@ -753,12 +753,14 @@ async fn run_turn(
 		match kind {
 			QueueKind::Settle => {
 				let mut selected = None;
-				let result = crate::apps::execution::models::subnode_journal::batch::transaction!(
-					&store.pool,
-					scope,
-					async |tx| step(store, tx, card, &mut selected).await,
-				)
-				.await;
+				let result =
+					crate::apps::execution::models::subnode_journal::batch::transaction_with!(
+						outside,
+						&store.pool,
+						scope,
+						async |tx| step(store, tx, card, &mut selected).await,
+					)
+					.await;
 				crate::database::sweep::record("settle_card", card, &result);
 				match result {
 					Ok(Step::Idle) => {
@@ -784,7 +786,7 @@ async fn run_turn(
 								{
 									Ok(true) => {
 										if let Err(error) =
-											give_up(store, scope, card, attempt).await
+											give_up(outside, store, scope, card, attempt).await
 										{
 											tracing::warn!(%card, %error, "ending a Run whose Card would not settle failed");
 										}
@@ -1135,7 +1137,8 @@ async fn try_effect(
 	card: Uuid,
 ) -> (Result<bool>, Option<Uuid>) {
 	let mut attempted = None;
-	let result = crate::apps::execution::models::subnode_journal::batch::transaction!(
+	let result = crate::apps::execution::models::subnode_journal::batch::transaction_with!(
+		outside,
 		&store.pool,
 		scope,
 		async |tx| {
@@ -1741,8 +1744,14 @@ async fn failed(
 /// whose synchronous completion meets the error itself. Either way the
 /// request stays, marked, for diagnosis, and its Run never defers again.
 /// A failed statement spoils its transaction, so the fallback is a second one.
-async fn give_up(store: &Store, scope: &TenancyScope, card: Uuid, attempt: Attempt) -> Result<()> {
-	match abandon_request(store, scope, card, attempt, true).await {
+async fn give_up(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	scope: &TenancyScope,
+	card: Uuid,
+	attempt: Attempt,
+) -> Result<()> {
+	match abandon_request(outside, store, scope, card, attempt, true).await {
 		Ok(ended) => {
 			if let Some(ended) = ended {
 				after_end(store, ended);
@@ -1752,7 +1761,7 @@ async fn give_up(store: &Store, scope: &TenancyScope, card: Uuid, attempt: Attem
 		Err(error) if retryable(&error) => Err(error),
 		Err(error) => {
 			tracing::warn!(%card, %error, "failing the Task of an unsettled Run failed; handing it back");
-			abandon_request(store, scope, card, attempt, false)
+			abandon_request(outside, store, scope, card, attempt, false)
 				.await
 				.map(|_| ())
 		}
@@ -1760,13 +1769,15 @@ async fn give_up(store: &Store, scope: &TenancyScope, card: Uuid, attempt: Attem
 }
 
 async fn abandon_request(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	scope: &TenancyScope,
 	card: Uuid,
 	attempt: Attempt,
 	fail_task: bool,
 ) -> Result<Option<Ended>> {
-	crate::apps::execution::models::subnode_journal::batch::transaction!(
+	crate::apps::execution::models::subnode_journal::batch::transaction_with!(
+		outside,
 		&store.pool,
 		scope,
 		async |tx| {

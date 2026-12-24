@@ -760,11 +760,17 @@ impl PeerMappings {
 		crate::http::validate(&page)?;
 		let pool = self.runtime.store.pool.clone();
 		self.administrations()
-			.run(outside, actor, origin, &tenant, async |administrator| {
-				administrator
-					.peer_mapping_history(outside, &pool, page.after, page.limit as usize)
-					.await
-			})
+			.run(
+				outside,
+				actor,
+				origin,
+				&tenant,
+				async |outside, administrator| {
+					administrator
+						.peer_mapping_history(outside, &pool, page.after, page.limit as usize)
+						.await
+				},
+			)
 			.await
 	}
 	pub(crate) async fn list(
@@ -779,11 +785,17 @@ impl PeerMappings {
 		crate::http::validate(&page)?;
 		let pool = self.runtime.store.pool.clone();
 		self.administrations()
-			.run(outside, actor, origin, &tenant, async |administrator| {
-				administrator
-					.peer_mappings(outside, &pool, page.offset as usize, page.limit as usize)
-					.await
-			})
+			.run(
+				outside,
+				actor,
+				origin,
+				&tenant,
+				async |outside, administrator| {
+					administrator
+						.peer_mappings(outside, &pool, page.offset as usize, page.limit as usize)
+						.await
+				},
+			)
 			.await
 	}
 	pub(crate) async fn set(
@@ -796,9 +808,15 @@ impl PeerMappings {
 	) -> Result<PeerMapping> {
 		let f = self.runtime.clone();
 		self.administrations()
-			.run(outside, actor, origin, &tenant, async |administrator| {
-				write_as(&f, &tenant, input, Some(administrator.clone())).await
-			})
+			.run(
+				outside,
+				actor,
+				origin,
+				&tenant,
+				async |_outside, administrator| {
+					write_as(&f, &tenant, input, Some(administrator.clone())).await
+				},
+			)
 			.await
 	}
 	pub(crate) async fn discover(

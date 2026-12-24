@@ -52,7 +52,12 @@ impl Store for MemoryStore {
 		*count += 1;
 		Ok(format!("{resource}/versions/{count}"))
 	}
-	async fn versions(&self, _tenant: &str, resource: &str) -> Result<Vec<String>> {
+	async fn versions(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_tenant: &str,
+		resource: &str,
+	) -> Result<Vec<String>> {
 		let count = self.0.lock().unwrap().get(resource).copied().unwrap_or(0);
 		Ok((1..=count)
 			.map(|n| format!("{resource}/versions/{n}"))
@@ -66,7 +71,12 @@ impl Store for MemoryStore {
 	) -> Result<()> {
 		Ok(())
 	}
-	async fn destroy(&self, _tenant: &str, _: &str) -> Result<()> {
+	async fn destroy(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_tenant: &str,
+		_: &str,
+	) -> Result<()> {
 		Ok(())
 	}
 	async fn delete(

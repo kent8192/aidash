@@ -426,17 +426,14 @@ impl Backend {
 		let appended: Vec<_> = run.context.unjournaled(head).cloned().collect();
 		if let Some((attempt, settlement)) = adopt {
 			let mut attempts = self.0.compaction_attempts.lock().unwrap();
-			let open = aidash_application::OutsideTx::test_root(async |outside| {
-				attempts
-					.iter_mut()
-					.find(outside, |(a, outcome)| {
-						a.id == attempt && a.run_id == run.id && outcome.is_none()
-					})
-					.await
-			})
-			.ok_or_else(|| {
-				aidash_application::Error::Conflict("compaction attempt is no longer open".into())
-			})?;
+			let open = attempts
+				.iter_mut()
+				.find(|(a, outcome)| a.id == attempt && a.run_id == run.id && outcome.is_none())
+				.ok_or_else(|| {
+					aidash_application::Error::Conflict(
+						"compaction attempt is no longer open".into(),
+					)
+				})?;
 			if appended.last().map_or(head, |entry| entry.seq) < open.0.source_through_seq {
 				return Err(aidash_application::Error::Conflict(
 					"context journal lacks the compacted source range".into(),
@@ -693,13 +690,10 @@ impl ExecutionStore for Backend {
 		assert_eq!(token, self.0.token);
 		self.record("inference.finish");
 		let mut attempts = self.0.attempts.lock().unwrap();
-		let (_, outcomes) = aidash_application::OutsideTx::test_root(async |outside| {
-			attempts
-				.iter_mut()
-				.find(outside, |(id, _)| *id == attempt)
-				.await
-		})
-		.expect("finished attempt was started");
+		let (_, outcomes) = attempts
+			.iter_mut()
+			.find(|(id, _)| *id == attempt)
+			.expect("finished attempt was started");
 		outcomes.push(outcome);
 		Ok(())
 	}
@@ -923,16 +917,14 @@ impl ExecutionStore for Backend {
 	) -> Result<()> {
 		let _ = run;
 		self.record("usage.complete");
-		if let Some((_, recorded @ None)) =
-			aidash_application::OutsideTx::test_root(async |outside| {
-				self.0
-					.usage
-					.lock()
-					.unwrap()
-					.iter_mut()
-					.find(outside, |(dispatch, _)| dispatch.attempt == attempt)
-					.await
-			}) {
+		if let Some((_, recorded @ None)) = self
+			.0
+			.usage
+			.lock()
+			.unwrap()
+			.iter_mut()
+			.find(|(dispatch, _)| dispatch.attempt == attempt)
+		{
 			*recorded = Some(outcome.clone());
 		}
 		Ok(())
@@ -1020,17 +1012,14 @@ impl ExecutionStore for Backend {
 		assert_eq!(token, self.0.token);
 		assert_ne!(settlement.outcome, Outcome::Adopted);
 		self.record("compaction.settle");
-		if let Some((_, outcome)) = aidash_application::OutsideTx::test_root(async |outside| {
-			self.0
-				.compaction_attempts
-				.lock()
-				.unwrap()
-				.iter_mut()
-				.find(outside, |(a, outcome)| {
-					a.id == attempt && a.run_id == run.id && outcome.is_none()
-				})
-				.await
-		}) {
+		if let Some((_, outcome)) = self
+			.0
+			.compaction_attempts
+			.lock()
+			.unwrap()
+			.iter_mut()
+			.find(|(a, outcome)| a.id == attempt && a.run_id == run.id && outcome.is_none())
+		{
 			*outcome = Some(settlement.outcome);
 		}
 		Ok(())
@@ -1166,7 +1155,7 @@ impl ExecutionHome for Backend {
 				.0
 				.messages
 				.iter()
-				.find(outside, |message| message.id.to_string() == id)
+				.find(|message| message.id.to_string() == id)
 			{
 				return Ok(json!(message));
 			}
@@ -1174,7 +1163,7 @@ impl ExecutionHome for Backend {
 			let inputs = self.0.inputs.lock().unwrap();
 			let input = inputs
 				.iter()
-				.find(outside, |input| input.message_id == Some(id))
+				.find(|input| input.message_id == Some(id))
 				.expect("delivered run message");
 			return Ok(json!(Message {
 				causing_event: None,
@@ -1229,9 +1218,12 @@ impl ExecutionHome for Backend {
 		self.record("home.read_subnode_record_chunk");
 		let current_thread = self.task_value().thread_id;
 		if thread != current_thread
-			&& let Some(message) = self.0.messages.iter().find(outside, |message| {
-				message.id.to_string() == id && message.thread_id == thread
-			}) {
+			&& let Some(message) = self
+				.0
+				.messages
+				.iter()
+				.find(|message| message.id.to_string() == id && message.thread_id == thread)
+		{
 			return Ok(aidash_domain::context::observation::chunk_record(
 				json!(message),
 				kind,
@@ -1703,9 +1695,8 @@ impl ExecutionEnvironment for Backend {
 			.0
 			.extra_context_sources
 			.iter()
-			.find(outside, |(_, key, _)| {
-				source.as_str() == format!("extension:{key}")
-			}) {
+			.find(|(_, key, _)| source.as_str() == format!("extension:{key}"))
+		{
 			return SemanticContextRead {
 				selections: vec![],
 				contributions: vec![],
@@ -1844,7 +1835,7 @@ impl ExecutionEnvironment for Backend {
 			.0
 			.direct_skills
 			.iter()
-			.find(outside, |skill| skill.metadata.skill_id == skill_id)
+			.find(|skill| skill.metadata.skill_id == skill_id)
 			.expect("pinned direct Skill");
 		if skill.metadata.digest != digest {
 			return Err(Error::Conflict("CAPABILITY_CHANGED".into()));
@@ -1946,7 +1937,6 @@ impl ExecutionEnvironment for Backend {
 	}
 	async fn wait_for_inference_interruption(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		included_input_seq: i64,
 	) -> Result<InferenceInterruption> {
@@ -1965,7 +1955,6 @@ impl ExecutionEnvironment for Backend {
 	}
 	fn watch_inference_interruption(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		included_input_seq: i64,
 	) -> std::pin::Pin<
@@ -1974,7 +1963,7 @@ impl ExecutionEnvironment for Backend {
 		let backend = self.clone();
 		Box::pin(async move {
 			backend
-				.wait_for_inference_interruption(outside, run, included_input_seq)
+				.wait_for_inference_interruption(run, included_input_seq)
 				.await
 		})
 	}
@@ -2866,7 +2855,6 @@ async fn inference_failure_after_outage_wake_gets_its_first_retry(
 		for _ in 0..OUTAGE_RETRIES {
 			aidash_application::OutsideTx::test_root(async |outside| {
 				crate::recovery::recover(
-					outside,
 					outside,
 					&backend,
 					token,
@@ -4659,16 +4647,11 @@ async fn summary_stage_reduces_history_and_keeps_the_journal(mut fixture: Fixtur
 	let ModelContext::Native(context) = &request.context else {
 		panic!("expected a Native request");
 	};
-	let summary = aidash_application::OutsideTx::test_root(async |outside| {
-		context
-			.attachments
-			.iter()
-			.find(outside, |item| {
-				item.source == aidash_domain::projection::native::Source::ExecutionSummary
-			})
-			.await
-	})
-	.unwrap();
+	let summary = context
+		.attachments
+		.iter()
+		.find(|item| item.source == aidash_domain::projection::native::Source::ExecutionSummary)
+		.unwrap();
 	assert_eq!(summary.content["intent"], "Fixture task");
 	assert!(!serde_json::to_string(context).unwrap().contains("old-0"));
 }
@@ -5223,13 +5206,10 @@ async fn summary_and_main_inference_omit_output_caps_regardless_of_provider_maxi
 	assert_eq!(events(&fixture).last().unwrap(), "context.compacted");
 	{
 		let requests = fixture.backend.0.requests.lock().unwrap();
-		let summary = aidash_application::OutsideTx::test_root(async |outside| {
-			requests
-				.iter()
-				.find(outside, |request| request.response_format.is_some())
-				.await
-		})
-		.unwrap();
+		let summary = requests
+			.iter()
+			.find(|request| request.response_format.is_some())
+			.unwrap();
 		assert_eq!(summary.max_output_tokens, None);
 		let configs = fixture.backend.0.provider_configs.lock().unwrap();
 		let config = configs.last().unwrap();
@@ -5415,13 +5395,10 @@ async fn an_offloaded_original_larger_than_the_summarizer_window_stays_a_marker(
 	// turns after it.
 	assert!(attempts.last().unwrap().0.source_through_seq > 2);
 	let requests = fixture.backend.0.requests.lock().unwrap();
-	let summary = aidash_application::OutsideTx::test_root(async |outside| {
-		requests
-			.iter()
-			.find(outside, |request| request.response_format.is_some())
-			.await
-	})
-	.unwrap();
+	let summary = requests
+		.iter()
+		.find(|request| request.response_format.is_some())
+		.unwrap();
 	assert!(
 		!serde_json::to_string(summary)
 			.unwrap()
@@ -6020,14 +5997,11 @@ async fn structured3_advertises_subnode_thread_reads(mut fixture: Fixture) {
 	fixture.run.state = RunState::Thinking(ThinkingState::default());
 	advance_sources(&mut fixture).await.unwrap();
 	let requests = fixture.backend.0.requests.lock().unwrap();
-	let reader = aidash_application::OutsideTx::test_root(async |outside| {
-		requests[0]
-			.tools
-			.iter()
-			.find(outside, |tool| tool.name == "thread_read")
-			.await
-	})
-	.unwrap();
+	let reader = requests[0]
+		.tools
+		.iter()
+		.find(|tool| tool.name == "thread_read")
+		.unwrap();
 	assert!(reader.parameters["properties"].get("thread_id").is_some());
 	assert!(reader.description.contains("Subnode"));
 }
@@ -6873,23 +6847,16 @@ async fn deferred_catalog(fixture: &Fixture) -> Vec<exposure::Capability> {
 	.await
 }
 fn alias_of(catalog: &[exposure::Capability], identity: &exposure::CapabilityIdentity) -> String {
-	aidash_application::OutsideTx::test_root(async |outside| {
-		catalog
-			.iter()
-			.find(outside, |capability| &capability.identity == identity)
-			.await
-	})
-	.unwrap()
-	.alias
-	.clone()
+	catalog
+		.iter()
+		.find(|capability| &capability.identity == identity)
+		.unwrap()
+		.alias
+		.clone()
 }
 /// The `capability_load` result for `alias` against the Run's current state.
 fn load_output(catalog: &[exposure::Capability], run: &Run, alias: &str) -> Value {
-	let digest = &aidash_application::OutsideTx::test_root(async |outside| {
-		catalog.iter().find(outside, |c| c.alias == alias).await
-	})
-	.unwrap()
-	.digest;
+	let digest = &catalog.iter().find(|c| c.alias == alias).unwrap().digest;
 	exposure::load(
 		&budgets(run),
 		catalog,
@@ -6945,15 +6912,10 @@ fn original_tool_result(fixture: &Fixture, saved: &Run) -> Value {
 		return result.clone();
 	}
 	let journal = fixture.backend.0.journal.lock().unwrap();
-	let original = aidash_application::OutsideTx::test_root(async |outside| {
-		journal
-			.iter()
-			.find(outside, |(id, original)| {
-				*id == saved.id && original.seq == entry.seq
-			})
-			.await
-	})
-	.expect("offloaded original in journal");
+	let original = journal
+		.iter()
+		.find(|(id, original)| *id == saved.id && original.seq == entry.seq)
+		.expect("offloaded original in journal");
 	let ContextEvent::Tool { result, .. } = &original.1.event else {
 		panic!("expected journal tool result")
 	};
@@ -7521,17 +7483,12 @@ async fn team_wait_reports_the_committed_action_and_wake_reason(
 	let requests = fixture.backend.0.requests.lock().unwrap();
 	assert_eq!(requests.len(), 1);
 	let body = requests[0].input_body();
-	let reply = aidash_application::OutsideTx::test_root(async |outside| {
-		body["messages"]
-			.as_array()
-			.unwrap()
-			.iter()
-			.find(outside, |m| {
-				m["role"] == "tool" && m["tool_call_id"] == "call-1"
-			})
-			.await
-	})
-	.expect("the resumed tool reply reaches the next model request");
+	let reply = body["messages"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|m| m["role"] == "tool" && m["tool_call_id"] == "call-1")
+		.expect("the resumed tool reply reaches the next model request");
 	let content = reply["content"].as_str().expect("text tool result");
 	assert!(content.contains(status), "{content}");
 	assert!(
@@ -8391,13 +8348,12 @@ async fn replayed_load_and_resumed_run_keep_the_same_exposure(mut fixture: Fixtu
 			alias: "tool_05".into(),
 			kind: CapabilityKind::Tool,
 			identity: exposure::CapabilityIdentity::Registry(reference("tool_05")),
-			digest: aidash_application::OutsideTx::test_root(async |outside| catalog
+			digest: catalog
 				.iter()
-				.find(outside, |c| c.alias == "tool_05")
-				.await)
-			.unwrap()
-			.digest
-			.clone(),
+				.find(|c| c.alias == "tool_05")
+				.unwrap()
+				.digest
+				.clone(),
 			step: 0,
 		}]
 	);
@@ -9690,16 +9646,11 @@ async fn next_catch_up_turn_reads_channel_record_instead_of_replaying_summarized
 			envelope.source
 		);
 	}
-	let summary = aidash_application::OutsideTx::test_root(async |outside| {
-		native
-			.attachments
-			.iter()
-			.find(outside, |env| {
-				env.source == aidash_domain::projection::native::Source::RunMessageSummary
-			})
-			.await
-	})
-	.expect("run_message_summary attachment");
+	let summary = native
+		.attachments
+		.iter()
+		.find(|env| env.source == aidash_domain::projection::native::Source::RunMessageSummary)
+		.expect("run_message_summary attachment");
 	assert_eq!(summary.revision, Some(186));
 	assert_eq!(
 		summary.content,
@@ -10146,18 +10097,13 @@ async fn provider_registered_sources_join_existing_lifecycle_phases(mut canonica
 	// In contrast, a mount-only provider has no such plan target at all.
 	let documents = match &requests[0].context {
 		ModelContext::Sampling(_) => panic!("expected a Run context"),
-		ModelContext::Native(context) => {
-			aidash_application::OutsideTx::test_root(async |outside| {
-				context
-					.attachments
-					.iter()
-					.find(outside, |item| {
-						item.source == aidash_domain::projection::native::Source::ReferenceDocuments
-					})
-					.await
+		ModelContext::Native(context) => context
+			.attachments
+			.iter()
+			.find(|item| {
+				item.source == aidash_domain::projection::native::Source::ReferenceDocuments
 			})
-			.map(|item| item.content.clone())
-		}
+			.map(|item| item.content.clone()),
 	};
 	assert_eq!(documents, Some(json!([])));
 }
@@ -10204,13 +10150,10 @@ async fn recovered_step_emits_count_and_resets_it_only_when_the_step_ends(mut fi
 	.await
 	.unwrap();
 	let events = fixture.backend.0.emitted.lock().unwrap();
-	let recovered = aidash_application::OutsideTx::test_root(async |outside| {
-		events
-			.iter()
-			.find(outside, |(kind, _)| kind == "execution.recovered")
-			.await
-	})
-	.unwrap();
+	let recovered = events
+		.iter()
+		.find(|(kind, _)| kind == "execution.recovered")
+		.unwrap();
 	assert_eq!(recovered.1["lease_recoveries"], 2);
 	assert_eq!(recovered.1["run_id"], fixture.run.id.to_string());
 	// The step does not clear the count in memory: a same-step checkpoint
@@ -10219,100 +10162,97 @@ async fn recovered_step_emits_count_and_resets_it_only_when_the_step_ends(mut fi
 	let writes = fixture.backend.0.writes.lock().unwrap();
 	let kind_of = |name: &str| {
 		use aidash_domain::run_state::RunEventKind::*;
-		aidash_application::OutsideTx::test_root(async |outside| {
-			[
-				Started,
-				Thinking,
-				ModelCompleted,
-				ToolRecorded,
-				RepeatPaused,
-				ConductorRequestsStalled,
-				WaitingForConductor,
-				ConductorWaitRefused,
-				MessageReceived,
-				MessageReadRequired,
-				MessageSummaryRequired,
-				MessageSummarized,
-				MediaObservationRequired,
-				MediaDeferred,
-				IndependentReadingRequired,
-				ContextOverflow,
-				ProviderInputTooLarge,
-				BrokerRequestBodyTooLarge,
-				ContextOffloaded,
-				ContextSummaryIneffective,
-				ContextCompacted,
-				ContextSummaryRevoked,
-				ExposureFallback,
-				AnswerInvalid,
-				GoalChanged,
-				GoalNotYet,
-				GoalWaiting,
-				HeldWorkNotice,
-				PlanNotStartedTold,
-				PlaybookReasonsRequired,
-				UnassignedTasksTold,
-				UnassignedTasksAbandoned,
-				ApprovedByAuto,
-				ReadDeferred,
-				SkillReadDeferred,
-				JournalReadDeferred,
-				DescriptionDeferred,
-				SearchDeferred,
-				ObservationDeferred,
-				SourcesObserved,
-				SemanticDegraded,
-				SemanticRecovered,
-				SkillRenderingPinned,
-				PluginToolsPinned,
-				McpCheckpoint,
-				MemoryNotice,
-				MemoryRecallPinned,
-				Waiting,
-				WaitingForHandoff,
-				WaitingForTeam,
-				WaitingForThread,
-				WaitingForOperation,
-				WaitingForApproval,
-				WaitingForToolApproval,
-				WaitingForExternalAgentAllowance,
-				ExternalAgentTurnPrepared,
-				WaitingForProfileHold,
-				WaitingForReconciliation,
-				WaitingForQueueSlot,
-				WaitingToSend,
-				WaitingForExternalAgentRetry,
-				ConnectionWaiting,
-				ConnectionRefused,
-				McpWaiting,
-				SettleWaiting,
-				Resumed,
-				OutageResumed,
-				Recovered,
-				Retrying,
-				SemanticRetrying,
-				DeciderRetrying,
-				NodeRetrying,
-				OutageWaiting,
-				FailurePending,
-				FailureDeferredForConnection,
-				AuthorizationBlocked,
-				BudgetExhausted,
-				MediaRouteBlocked,
-				ServiceUnavailable,
-				PlanAllowanceExhausted,
-				NodeUnreachable,
-				SemanticBlocked,
-				ContextBlocked,
-				Completed,
-				Failed,
-				Cancelled,
-				Reconciled,
-			]
-			.into_iter()
-			.find(outside, |kind| kind.as_str() == name)
-			.await
-		})
+		[
+			Started,
+			Thinking,
+			ModelCompleted,
+			ToolRecorded,
+			RepeatPaused,
+			ConductorRequestsStalled,
+			WaitingForConductor,
+			ConductorWaitRefused,
+			MessageReceived,
+			MessageReadRequired,
+			MessageSummaryRequired,
+			MessageSummarized,
+			MediaObservationRequired,
+			MediaDeferred,
+			IndependentReadingRequired,
+			ContextOverflow,
+			ProviderInputTooLarge,
+			BrokerRequestBodyTooLarge,
+			ContextOffloaded,
+			ContextSummaryIneffective,
+			ContextCompacted,
+			ContextSummaryRevoked,
+			ExposureFallback,
+			AnswerInvalid,
+			GoalChanged,
+			GoalNotYet,
+			GoalWaiting,
+			HeldWorkNotice,
+			PlanNotStartedTold,
+			PlaybookReasonsRequired,
+			UnassignedTasksTold,
+			UnassignedTasksAbandoned,
+			ApprovedByAuto,
+			ReadDeferred,
+			SkillReadDeferred,
+			JournalReadDeferred,
+			DescriptionDeferred,
+			SearchDeferred,
+			ObservationDeferred,
+			SourcesObserved,
+			SemanticDegraded,
+			SemanticRecovered,
+			SkillRenderingPinned,
+			PluginToolsPinned,
+			McpCheckpoint,
+			MemoryNotice,
+			MemoryRecallPinned,
+			Waiting,
+			WaitingForHandoff,
+			WaitingForTeam,
+			WaitingForThread,
+			WaitingForOperation,
+			WaitingForApproval,
+			WaitingForToolApproval,
+			WaitingForExternalAgentAllowance,
+			ExternalAgentTurnPrepared,
+			WaitingForProfileHold,
+			WaitingForReconciliation,
+			WaitingForQueueSlot,
+			WaitingToSend,
+			WaitingForExternalAgentRetry,
+			ConnectionWaiting,
+			ConnectionRefused,
+			McpWaiting,
+			SettleWaiting,
+			Resumed,
+			OutageResumed,
+			Recovered,
+			Retrying,
+			SemanticRetrying,
+			DeciderRetrying,
+			NodeRetrying,
+			OutageWaiting,
+			FailurePending,
+			FailureDeferredForConnection,
+			AuthorizationBlocked,
+			BudgetExhausted,
+			MediaRouteBlocked,
+			ServiceUnavailable,
+			PlanAllowanceExhausted,
+			NodeUnreachable,
+			SemanticBlocked,
+			ContextBlocked,
+			Completed,
+			Failed,
+			Cancelled,
+			Reconciled,
+		]
+		.into_iter()
+		.find(|kind| kind.as_str() == name)
 		.unwrap_or_else(|| panic!("unknown event {name}"))
 	};
 	assert!(

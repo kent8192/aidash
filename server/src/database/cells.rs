@@ -667,7 +667,8 @@ impl Cells {
 /// Renew the verified policy leases of Nodes served outside their Tenant home.
 pub async fn follow(store: crate::store::Store) -> Result<()> {
 	loop {
-		if let Err(error) = store.cells.refresh(&store.pool).await {
+		let pass = super::run_root(async |outside| store.cells.refresh(outside, &store.pool).await);
+		if let Err(error) = super::run_owner(pass).await {
 			tracing::warn!(%error,"Cell Directory refresh unavailable");
 		}
 		tokio::time::sleep(std::time::Duration::from_secs(1)).await;

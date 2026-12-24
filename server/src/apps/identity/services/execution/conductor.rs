@@ -1265,7 +1265,7 @@ impl WorkerAuthority {
 						.run(outside, &tenant, serde_json::from_value(conductor.clone())?)
 						.await?;
 					// Its own authority proves it, so this Run's lease waits.
-					self.outside_transaction(outside, async {
+					self.outside_transaction(outside, async |outside| {
 						WorkerAuthority::of_run(outside, &f.store, &conductor.metadata())
 							.await?
 							.delegate_selected(
@@ -1365,7 +1365,7 @@ impl WorkerAuthority {
 			call.end(Ok(())).await?;
 			let task_id = run.task_id;
 			let thread_id = run.thread_id;
-			self.outside_transaction(outside, async {
+			self.outside_transaction(outside, async |outside| {
 				let settled = Box::pin(work_queues::dispatch_pending_for_thread(
 					outside, f, &scope, thread_id,
 				))

@@ -132,7 +132,16 @@ impl SecretStore for MemorySecretStore {
 
 #[async_trait]
 impl KeyMaterialReader for MemorySecretStore {
-	async fn read(&self, _: &str, resource: &str, version: &str) -> Result<SecretString> {
+	async fn read(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		resource: &str,
+		version: &str,
+	) -> Result<SecretString> {
+		self.read_isolated(tenant, resource, version).await
+	}
+	async fn read_isolated(&self, _: &str, resource: &str, version: &str) -> Result<SecretString> {
 		let (pinned, n) = version.rsplit_once("/versions/").unwrap();
 		assert_eq!(pinned, resource);
 		let n: usize = n.parse().unwrap();

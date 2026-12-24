@@ -194,31 +194,27 @@ async fn small_start_reserves_once_and_waits_for_the_mount_before_resuming(
 	report(20, 2, 2, 1950);
 	poll().await;
 	assert_eq!(get().await.pending_bytes, Some(1 << 30));
-	assert!(
-		test_root(async |outside| storage::write_hold(outside, &store, "acme", task).await)
-			.await
-			.unwrap()
-			.is_some()
-	);
+	let write_hold = async || {
+		test_root(async |outside| {
+			store
+				.control_pool
+				.scoped_with(outside, &scope, async |tx| {
+					storage::write_hold(tx, "acme", task).await
+				})
+				.await
+		})
+		.await
+	};
+	assert!(write_hold().await.unwrap().is_some());
 	report(15, 3, 3, 1950);
 	poll().await;
 	assert_eq!(get().await.pending_bytes, Some(1 << 30));
 	report(10, 3, 3, 2950);
 	poll().await;
 	assert!(get().await.pending_bytes.is_none());
-	assert!(
-		test_root(async |outside| storage::write_hold(outside, &store, "acme", task).await)
-			.await
-			.unwrap()
-			.is_some()
-	);
+	assert!(write_hold().await.unwrap().is_some());
 	poll().await; // A duplicate is not a second reading.
-	assert!(
-		test_root(async |outside| storage::write_hold(outside, &store, "acme", task).await)
-			.await
-			.unwrap()
-			.is_some()
-	);
+	assert!(write_hold().await.unwrap().is_some());
 	// A Pod without a live lease is never reconciled, so its hold cannot clear.
 	// It must not block the writer that places the replacement Pod.
 	let set_lease = async |at: Option<chrono::DateTime<Utc>>| {
@@ -240,30 +236,15 @@ async fn small_start_reserves_once_and_waits_for_the_mount_before_resuming(
 		prior
 	};
 	let lease = set_lease(Some(Utc::now() - chrono::Duration::seconds(1))).await;
-	assert!(
-		test_root(async |outside| storage::write_hold(outside, &store, "acme", task).await)
-			.await
-			.unwrap()
-			.is_none()
-	);
+	assert!(write_hold().await.unwrap().is_none());
 	set_lease(lease).await;
-	assert!(
-		test_root(async |outside| storage::write_hold(outside, &store, "acme", task).await)
-			.await
-			.unwrap()
-			.is_some()
-	);
+	assert!(write_hold().await.unwrap().is_some());
 	// The hold lifts after ten recovered seconds on the server's clock: the
 	// Layer machine times it from the first recovered sample it applied.
 	tokio::time::sleep(std::time::Duration::from_secs(10)).await;
 	report(0, 3, 3, 2950);
 	poll().await;
-	assert!(
-		test_root(async |outside| storage::write_hold(outside, &store, "acme", task).await)
-			.await
-			.unwrap()
-			.is_none()
-	);
+	assert!(write_hold().await.unwrap().is_none());
 	assert_eq!(get().await.storage_bytes, 3 << 30);
 	assert_eq!(expansions(&store).await, [(placed.layer_id, 3_u64 << 30)]);
 }

@@ -56,24 +56,35 @@ async fn independent_database_tiers_converge_after_partial_partition(
 			assert_eq!(node.get(&format!("/api/threads/{thread}")).await.0, 503);
 		}
 		assert!(
-			!coordinator::status(&nodes[0].f, manifest.id)
-				.await
-				.unwrap()
-				.complete
+			!crate::database::test_root(async |outside| coordinator::status(
+				outside,
+				&nodes[0].f,
+				manifest.id
+			)
+			.await)
+			.await
+			.unwrap()
+			.complete
 		);
 		nodes[1].restart().await;
 		let restored = std::time::Instant::now();
 		for _ in 0..count * 4 + 5 {
-			if coordinator::advance(&nodes[0].f, manifest.id)
-				.await
-				.unwrap()
-				.complete
+			if crate::database::test_root(async |outside| {
+				coordinator::advance(outside, &nodes[0].f, manifest.id).await
+			})
+			.await
+			.unwrap()
+			.complete
 			{
 				break;
 			}
 		}
 		assert!(restored.elapsed() < std::time::Duration::from_secs(180));
-		let result = coordinator::status(&nodes[0].f, manifest.id).await.unwrap();
+		let result = crate::database::test_root(async |outside| {
+			coordinator::status(outside, &nodes[0].f, manifest.id).await
+		})
+		.await
+		.unwrap();
 		assert!(result.complete, "{result:?}");
 		assert_eq!(
 			result.decision.as_deref(),

@@ -30,16 +30,15 @@ pub(crate) async fn verify(
 	input: Input,
 ) -> Result<bool> {
 	let source = &admitted.sender.to_string();
+	let scope = f
+		.store
+		.remote_tenancy(outside, input.usage.admission_id, input.usage.grant_id)
+		.await?;
 	protocol::verify(
 		outside,
 		&crate::bootstrap::generation_protocol_receiver(&f, admitted.receiver.node.clone()),
 		&crate::bootstrap::generation_protocol_repository(&f.store),
-		&crate::bootstrap::generation_dispatch_repository(
-			&f.store,
-			f.store
-				.remote_tenancy(outside, input.usage.admission_id, input.usage.grant_id)
-				.await?,
-		),
+		&crate::bootstrap::generation_dispatch_repository(&f.store, scope),
 		source,
 		input,
 	)
@@ -53,13 +52,12 @@ pub(crate) async fn finalize(
 	input: FinalizeInput,
 ) -> Result<bool> {
 	let source = &admitted.sender.to_string();
+	let scope = f
+		.store
+		.remote_tenancy(outside, input.usage.admission_id, input.usage.grant_id)
+		.await?;
 	protocol::finalize(
-		&crate::bootstrap::generation_settlement_repository(
-			&f.store,
-			f.store
-				.remote_tenancy(outside, input.usage.admission_id, input.usage.grant_id)
-				.await?,
-		),
+		&crate::bootstrap::generation_settlement_repository(&f.store, scope),
 		source,
 		input,
 	)
@@ -107,14 +105,12 @@ pub(crate) async fn admit(
 	purpose: Purpose,
 	input_digest: String,
 ) -> Result<Reservation> {
+	let scope = f.store.run_tenancy(outside, run.id).await?;
 	let input = protocol::admit(
 		outside,
 		&crate::bootstrap::generation_protocol_authority(f),
 		&crate::bootstrap::generation_protocol_repository(&f.store),
-		&crate::bootstrap::generation_dispatch_repository(
-			&f.store,
-			f.store.run_tenancy(outside, run.id).await?,
-		),
+		&crate::bootstrap::generation_dispatch_repository(&f.store, scope),
 		&crate::bootstrap::generation_dispatch_settlement(f),
 		protocol::Admission {
 			run,

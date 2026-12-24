@@ -26,6 +26,7 @@ pub(super) fn is_transaction_protocol(request: &RequestDigest<'_>) -> bool {
 }
 
 pub(crate) async fn accept(
+	outside: &mut aidash_application::OutsideTx,
 	inbound: Inbound,
 	request: &RequestDigest<'_>,
 	runtime: &Federation,
@@ -34,9 +35,9 @@ pub(crate) async fn accept(
 	// submissions on this Deployment hold all of its Work connections.
 	let authenticate = aidash_application::federation::inbound::accept;
 	if is_transaction_protocol(request) {
-		return authenticate(inbound, request, &runtime.using_control_pool()).await;
+		return authenticate(outside, inbound, request, &runtime.using_control_pool()).await;
 	}
-	authenticate(inbound, request, runtime).await
+	authenticate(outside, inbound, request, runtime).await
 }
 
 #[async_trait]

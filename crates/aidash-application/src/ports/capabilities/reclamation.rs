@@ -32,7 +32,7 @@ pub trait ReclamationRepository: Send + Sync {
 	async fn retained(&self, outside: &mut crate::OutsideTx, after: Uuid) -> Result<Vec<Uuid>>;
 	async fn working(&self, outside: &mut crate::OutsideTx, after: Uuid) -> Result<Vec<Uuid>>;
 	/// Stops Run-owned Journal kernels after their Run ends.
-	async fn journal(&self, outside: &mut crate::OutsideTx, _cursor: &mut Uuid) -> Result<()> {
+	async fn journal(&self, _outside: &mut crate::OutsideTx, _cursor: &mut Uuid) -> Result<()> {
 		Ok(())
 	}
 	async fn orphans(&self, outside: &mut OutsideTx) -> Result<()>;
@@ -41,7 +41,7 @@ pub trait ReclamationRepository: Send + Sync {
 	/// Deletes Preview tickets and viewing sessions whose lifetime ended. A
 	/// stolen ticket or cookie can no longer be used, and the rows do not grow
 	/// without bound.
-	async fn expire_previews(&self, outside: &mut crate::OutsideTx) -> Result<()> {
+	async fn expire_previews(&self, _outside: &mut crate::OutsideTx) -> Result<()> {
 		Ok(())
 	}
 }

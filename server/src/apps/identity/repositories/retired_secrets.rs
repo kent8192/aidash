@@ -176,8 +176,13 @@ impl Store for RetiringStore {
 		self.names.require_live(outside, resource).await?;
 		self.inner.add_version(outside, tenant, resource, key).await
 	}
-	async fn versions(&self, tenant: &str, resource: &str) -> Result<Vec<String>> {
-		self.inner.versions(tenant, resource).await
+	async fn versions(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		resource: &str,
+	) -> Result<Vec<String>> {
+		self.inner.versions(outside, tenant, resource).await
 	}
 	async fn disable(
 		&self,
@@ -187,8 +192,13 @@ impl Store for RetiringStore {
 	) -> Result<()> {
 		self.inner.disable(outside, tenant, version).await
 	}
-	async fn destroy(&self, tenant: &str, version: &str) -> Result<()> {
-		self.inner.destroy(tenant, version).await
+	async fn destroy(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		version: &str,
+	) -> Result<()> {
+		self.inner.destroy(outside, tenant, version).await
 	}
 	async fn delete(
 		&self,
@@ -208,10 +218,7 @@ impl Store for RetiringStore {
 		let mut failures = 0;
 		for resource in due {
 			// The name selects the secret; an external Store ignores the Tenant.
-			let deleted = outside
-				.exclusive(async || self.inner.delete(outside, "", &resource).await)
-				.await
-				.is_ok();
+			let deleted = self.inner.delete(outside, "", &resource).await.is_ok();
 			failures += usize::from(!deleted);
 			self.names
 				.0
@@ -367,8 +374,14 @@ impl ManagedWebhookSecrets for RetiringWebhookSecrets {
 	) -> Result<()> {
 		self.inner.disable(outside, tenant, trigger, version).await
 	}
-	async fn destroy(&self, tenant: &str, trigger: Uuid, version: &str) -> Result<()> {
-		self.inner.destroy(tenant, trigger, version).await
+	async fn destroy(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		trigger: Uuid,
+		version: &str,
+	) -> Result<()> {
+		self.inner.destroy(outside, tenant, trigger, version).await
 	}
 	async fn retire_older(
 		&self,

@@ -61,32 +61,38 @@ impl NodeRegistrations {
 		let f = self.runtime.clone();
 		let rows = self
 			.administrations()
-			.run(outside, actor, origin, &tenant, async |administrator| {
-				f.store
-					.pool
-					.atomic_with(outside, &administrator.scope()?, async |tx| {
-						let snapshot = administrator.lock(tx, false).await?;
-						administrator
-							.require(
+			.run(
+				outside,
+				actor,
+				origin,
+				&tenant,
+				async |outside, administrator| {
+					f.store
+						.pool
+						.atomic_with(outside, &administrator.scope()?, async |tx| {
+							let snapshot = administrator.lock(tx, false).await?;
+							administrator
+								.require(
+									tx,
+									&snapshot,
+									rules::NODE_REGISTRATION_READ,
+									node.as_str(),
+									json!({"node": node.as_str()}),
+								)
+								.await?;
+							require_node(tx, &tenant, &node).await?;
+							records::list(
 								tx,
-								&snapshot,
-								rules::NODE_REGISTRATION_READ,
+								&tenant,
 								node.as_str(),
-								json!({"node": node.as_str()}),
+								page.offset as u64,
+								page.limit as u64,
 							)
-							.await?;
-						require_node(tx, &tenant, &node).await?;
-						records::list(
-							tx,
-							&tenant,
-							node.as_str(),
-							page.offset as u64,
-							page.limit as u64,
-						)
+							.await
+						})
 						.await
-					})
-					.await
-			})
+				},
+			)
 			.await?;
 		Ok(rows.into_iter().map(Into::into).collect())
 	}
@@ -105,26 +111,38 @@ impl NodeRegistrations {
 		let f = self.runtime.clone();
 		let rows = self
 			.administrations()
-			.run(outside, actor, origin, &tenant, async |administrator| {
-				f.store
-					.pool
-					.atomic_with(outside, &administrator.scope()?, async |tx| {
-						let snapshot = administrator.lock(tx, false).await?;
-						administrator
-							.require(
+			.run(
+				outside,
+				actor,
+				origin,
+				&tenant,
+				async |outside, administrator| {
+					f.store
+						.pool
+						.atomic_with(outside, &administrator.scope()?, async |tx| {
+							let snapshot = administrator.lock(tx, false).await?;
+							administrator
+								.require(
+									tx,
+									&snapshot,
+									rules::NODE_REGISTRATION_READ,
+									node.as_str(),
+									json!({"node": node.as_str()}),
+								)
+								.await?;
+							require_node(tx, &tenant, &node).await?;
+							records::history(
 								tx,
-								&snapshot,
-								rules::NODE_REGISTRATION_READ,
+								&tenant,
 								node.as_str(),
-								json!({"node": node.as_str()}),
+								page.after,
+								page.limit as u64,
 							)
-							.await?;
-						require_node(tx, &tenant, &node).await?;
-						records::history(tx, &tenant, node.as_str(), page.after, page.limit as u64)
 							.await
-					})
-					.await
-			})
+						})
+						.await
+				},
+			)
 			.await?;
 		Ok(rows
 			.into_iter()
@@ -152,59 +170,65 @@ impl NodeRegistrations {
 		let f = self.runtime.clone();
 		let stored = self
 			.administrations()
-			.run(outside, actor, origin, &tenant, async |administrator| {
-				let decide = async |tx: &mut reinhardt::db::orm::AtomicTransaction| {
-					let snapshot = administrator.lock(tx, false).await?;
-					administrator
-						.require(
-							tx,
-							&snapshot,
-							rules::NODE_REGISTRATION_UPDATE,
-							&input.source_node.to_string(),
-							attributes(node.as_str(), &input.source_node),
-						)
+			.run(
+				outside,
+				actor,
+				origin,
+				&tenant,
+				async |outside, administrator| {
+					let decide = async |tx: &mut reinhardt::db::orm::AtomicTransaction| {
+						let snapshot = administrator.lock(tx, false).await?;
+						administrator
+							.require(
+								tx,
+								&snapshot,
+								rules::NODE_REGISTRATION_UPDATE,
+								&input.source_node.to_string(),
+								attributes(node.as_str(), &input.source_node),
+							)
+							.await
+					};
+					f.store
+						.pool
+						.atomic_with(outside, &administrator.scope()?, async |tx| {
+							decide(tx).await?;
+							require_node(tx, &tenant, &node).await
+						})
+						.await?;
+					let (counterpart, preserve_keys) = self
+						.counterpart(outside, &tenant, &node, &input, &requested)
+						.await?;
+					// The decision below is audited as an authority write, which exempts
+					// this transaction from the table's atomic write guard. A Visibility
+					// Epoch checks the write against the gate and returns 503 if an Atomic
+					// Transaction is pending. Begin it after fetching the counterpart.
+					let _visibility =
+						VisibilityEpoch::begin_for(outside, &f.store, "registration").await?;
+					f.store
+						.pool
+						.atomic_with(outside, &administrator.scope()?, async |tx| {
+							decide(tx).await?;
+							write(
+								tx,
+								&records::Write {
+									tenant: &tenant,
+									node: node.as_str(),
+									source_node: &input.source_node,
+									counterpart: &counterpart,
+									dashboard_origin: input.dashboard_origin.as_deref(),
+									atomic_transactions: input.atomic_transactions,
+									enabled: input.enabled,
+									actor: &format!("oidc:{}", administrator.identity_id),
+									preserve_keys,
+								},
+								input.expected_revision,
+								&AdministrationActor::TenantAdministrator(administrator.clone()),
+							)
+							.await
+						})
 						.await
-				};
-				f.store
-					.pool
-					.atomic_with(outside, &administrator.scope()?, async |tx| {
-						decide(tx).await?;
-						require_node(tx, &tenant, &node).await
-					})
-					.await?;
-				let (counterpart, preserve_keys) = self
-					.counterpart(outside, &tenant, &node, &input, &requested)
-					.await?;
-				// The decision below is audited as an authority write, which exempts
-				// this transaction from the table's atomic write guard. A Visibility
-				// Epoch checks the write against the gate and returns 503 if an Atomic
-				// Transaction is pending. Begin it after fetching the counterpart.
-				let _visibility =
-					VisibilityEpoch::begin_for(outside, &f.store, "registration").await?;
-				f.store
-					.pool
-					.atomic_with(outside, &administrator.scope()?, async |tx| {
-						decide(tx).await?;
-						write(
-							tx,
-							&records::Write {
-								tenant: &tenant,
-								node: node.as_str(),
-								source_node: &input.source_node,
-								counterpart: &counterpart,
-								dashboard_origin: input.dashboard_origin.as_deref(),
-								atomic_transactions: input.atomic_transactions,
-								enabled: input.enabled,
-								actor: &format!("oidc:{}", administrator.identity_id),
-								preserve_keys,
-							},
-							input.expected_revision,
-							&AdministrationActor::TenantAdministrator(administrator.clone()),
-						)
-						.await
-					})
-					.await
-			})
+				},
+			)
 			.await?;
 		Ok(stored.into())
 	}
@@ -234,59 +258,65 @@ impl NodeRegistrations {
 		let f = self.runtime.clone();
 		let stored = self
 			.administrations()
-			.run(outside, actor, origin, &tenant, async |administrator| {
-				let decide = async |tx: &mut reinhardt::db::orm::AtomicTransaction| {
-					let snapshot = administrator.lock(tx, false).await?;
-					administrator
-						.require(
-							tx,
-							&snapshot,
-							rules::NODE_FEDERATION_TOOLS_MANAGE,
-							&source_node.to_string(),
-							attributes(node.as_str(), &source_node),
-						)
-						.await
-				};
-				// Check this list change against pending Atomic Transactions.
-				let _visibility =
-					VisibilityEpoch::begin_for(outside, &f.store, "registration").await?;
-				f.store
-					.pool
-					.atomic_with(outside, &administrator.scope()?, async |tx| {
-						decide(tx).await?;
-						require_node(tx, &tenant, &node).await?;
-						let stored = records::update_tool_lists(
-							tx,
-							&tenant,
-							node.as_str(),
-							&source_node,
-							(&input.request, &input.allowance, &input.block),
-							&format!("oidc:{}", administrator.identity_id),
-							input.revision,
-						)
-						.await?
-						.ok_or_else(|| {
-							Error::Conflict("node registration revision changed".into())
-						})?;
-						records::append_history(tx, &stored).await?;
-						AdministrationActor::TenantAdministrator(administrator.clone())
-							.record(
+			.run(
+				outside,
+				actor,
+				origin,
+				&tenant,
+				async |outside, administrator| {
+					let decide = async |tx: &mut reinhardt::db::orm::AtomicTransaction| {
+						let snapshot = administrator.lock(tx, false).await?;
+						administrator
+							.require(
 								tx,
-								AdministrationEvent {
-									action: rules::NODE_FEDERATION_TOOLS_MANAGE,
-									identity: None,
-									registration: None,
-									mapping: None,
-									tenant: Some(&tenant),
-									subject: None,
-									invitation: None,
-								},
+								&snapshot,
+								rules::NODE_FEDERATION_TOOLS_MANAGE,
+								&source_node.to_string(),
+								attributes(node.as_str(), &source_node),
 							)
-							.await?;
-						Ok(stored)
-					})
-					.await
-			})
+							.await
+					};
+					// Check this list change against pending Atomic Transactions.
+					let _visibility =
+						VisibilityEpoch::begin_for(outside, &f.store, "registration").await?;
+					f.store
+						.pool
+						.atomic_with(outside, &administrator.scope()?, async |tx| {
+							decide(tx).await?;
+							require_node(tx, &tenant, &node).await?;
+							let stored = records::update_tool_lists(
+								tx,
+								&tenant,
+								node.as_str(),
+								&source_node,
+								(&input.request, &input.allowance, &input.block),
+								&format!("oidc:{}", administrator.identity_id),
+								input.revision,
+							)
+							.await?
+							.ok_or_else(|| {
+								Error::Conflict("node registration revision changed".into())
+							})?;
+							records::append_history(tx, &stored).await?;
+							AdministrationActor::TenantAdministrator(administrator.clone())
+								.record(
+									tx,
+									AdministrationEvent {
+										action: rules::NODE_FEDERATION_TOOLS_MANAGE,
+										identity: None,
+										registration: None,
+										mapping: None,
+										tenant: Some(&tenant),
+										subject: None,
+										invitation: None,
+									},
+								)
+								.await?;
+							Ok(stored)
+						})
+						.await
+				},
+			)
 			.await?;
 		Ok(stored.into())
 	}
@@ -313,26 +343,32 @@ impl NodeRegistrations {
 		let f = self.runtime.clone();
 		let subject = self
 			.administrations()
-			.run(outside, actor, origin, &tenant, async |administrator| {
-				f.store
-					.pool
-					.atomic_with(outside, &administrator.scope()?, async |tx| {
-						let snapshot = administrator.lock(tx, false).await?;
-						administrator
-							.require(
-								tx,
-								&snapshot,
-								rules::NODE_FEDERATION_TOOLS_MANAGE,
-								&source_node.to_string(),
-								attributes(node.as_str(), &source_node),
-							)
-							.await?;
-						require_node(tx, &tenant, &node).await?;
-						Ok(())
-					})
-					.await?;
-				Ok(administrator.identity.subject.clone())
-			})
+			.run(
+				outside,
+				actor,
+				origin,
+				&tenant,
+				async |outside, administrator| {
+					f.store
+						.pool
+						.atomic_with(outside, &administrator.scope()?, async |tx| {
+							let snapshot = administrator.lock(tx, false).await?;
+							administrator
+								.require(
+									tx,
+									&snapshot,
+									rules::NODE_FEDERATION_TOOLS_MANAGE,
+									&source_node.to_string(),
+									attributes(node.as_str(), &source_node),
+								)
+								.await?;
+							require_node(tx, &tenant, &node).await?;
+							Ok(())
+						})
+						.await?;
+					Ok(administrator.identity.subject.clone())
+				},
+			)
 			.await?;
 		let sender = aidash_domain::federation::route::Sender {
 			tenant: aidash_domain::tenancy::TenantName::new(tenant)?,

@@ -128,42 +128,45 @@ pub(crate) async fn authenticate(
 			let token = token.to_owned();
 			async move {
 				let pool = cells.pool(&directory, &cell).await?;
-				let found = pool
-					.atomic_with(outside, &scope, async |tx| {
-						let Some(id) = subject(
-							tx,
-							&tenant,
-							Expr::col("token_hash").eq(Expr::value(digest(&token))),
-						)
-						.await?
-						else {
-							return Ok(None);
-						};
-						let snapshot =
-							AuthorizationBundle::lock_snapshot(tx, &tenant, false).await?;
-						if !snapshot.bundle.subjects.contains_key(&id) {
-							return Ok(None);
-						}
-						if let Some((node, owner)) = placement(&layout, &snapshot, &id)? {
-							if owner.cell != cell {
+				let found =
+					crate::database::run_owner(crate::database::run_root(async |outside| {
+						pool.atomic_with(outside, &scope, async |tx| {
+							let Some(id) = subject(
+								tx,
+								&tenant,
+								Expr::col("token_hash").eq(Expr::value(digest(&token))),
+							)
+							.await?
+							else {
+								return Ok(None);
+							};
+							let snapshot =
+								AuthorizationBundle::lock_snapshot(tx, &tenant, false).await?;
+							if !snapshot.bundle.subjects.contains_key(&id) {
 								return Ok(None);
 							}
-							owner.lock_serving(tx, &tenant, node).await?;
-						} else if cell != layout.home {
-							return Ok(None);
-						}
-						let (credential_id, issuer, subject) =
-							AuthorizationCredential::authenticate(tx, digest(&token)).await?;
-						if issuer != tenant || subject != id {
-							return Err(Error::Unauthorized);
-						}
-						Ok(Some(Actor::Subject(SubjectIdentity {
-							http_session: None,
-							credential_id,
-							tenant: issuer,
-							subject,
-						})))
-					})
+							if let Some((node, owner)) = placement(&layout, &snapshot, &id)? {
+								if owner.cell != cell {
+									return Ok(None);
+								}
+								owner.lock_serving(tx, &tenant, node).await?;
+							} else if cell != layout.home {
+								return Ok(None);
+							}
+							let (credential_id, issuer, subject) =
+								AuthorizationCredential::authenticate(tx, digest(&token)).await?;
+							if issuer != tenant || subject != id {
+								return Err(Error::Unauthorized);
+							}
+							Ok(Some(Actor::Subject(SubjectIdentity {
+								http_session: None,
+								credential_id,
+								tenant: issuer,
+								subject,
+							})))
+						})
+						.await
+					}))
 					.await?;
 				Ok::<_, Error>(found.map(|actor| (actor, pool)))
 			}
@@ -340,21 +343,15 @@ impl<'a> Routes<'a> {
 	/// The one plan of an operation at home that also works in `cells`.
 	async fn open<'c>(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		home: &Pool,
 		tenant: &str,
 		cells: impl IntoIterator<Item = &'c str>,
 		pool: fn(&Store) -> &Pool,
 	) -> Result<CrossCellPrepared> {
-		self.plan(
-			home,
-			cells,
-			crate::database::native::Open::with(outside, async || pool)
-				.await?
-				.open(&TenancyScope::tenant(tenant)?)
-				.await,
-		)
-		.await
+		self.plan(home, cells, pool)
+			.await?
+			.open(&TenancyScope::tenant(tenant)?)
+			.await
 	}
 
 	async fn plan<'c>(
@@ -375,11 +372,7 @@ impl<'a> Routes<'a> {
 
 	/// Open the Directory and every owner a new maximum reaches. A Directory
 	/// that owns Nodes itself uses one transaction for both.
-	pub async fn open_maximum(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		tenant: &str,
-	) -> Result<CrossCellPrepared> {
+	pub async fn open_maximum(&self, tenant: &str) -> Result<CrossCellPrepared> {
 		let owners = if self.layout.nodes.is_empty() {
 			BTreeSet::new()
 		} else {
@@ -395,10 +388,7 @@ impl<'a> Routes<'a> {
 				&self.directory.store.control_pool,
 			);
 		}
-		crate::database::native::Open::with(outside, async || {
-			plan.open(&TenancyScope::tenant(tenant)?).await
-		})
-		.await
+		plan.open(&TenancyScope::tenant(tenant)?).await
 	}
 
 	/// A move takes the Directory claim before the source policy. We already
@@ -628,8 +618,7 @@ impl<'a> Routes<'a> {
 			.snapshot(outside, tenant)
 			.await?;
 		let owner = owner_away(&self.layout, &policy, subject);
-		self.open(outside, home, tenant, owner, |store| &store.pool)
-			.await
+		self.open(home, tenant, owner, |store| &store.pool).await
 	}
 
 	pub async fn issue(
@@ -666,7 +655,7 @@ impl<'a> Routes<'a> {
 			.await?;
 		let name = match at_home {
 			Some(name) => Some(name),
-			None if search => self.search_owners(outside, &policy, id).await?,
+			None if search => self.search_owners(&policy, id).await?,
 			None => None,
 		};
 		let located = name.and_then(|subject| {
@@ -675,7 +664,6 @@ impl<'a> Routes<'a> {
 		});
 		let cells = self
 			.open(
-				outside,
 				home,
 				tenant,
 				located.as_ref().map(|located| located.cell.as_str()),
@@ -718,12 +706,7 @@ impl<'a> Routes<'a> {
 	}
 
 	/// The subject of credential `id`, from the Cell that owns it.
-	async fn search_owners(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		snapshot: &Snapshot,
-		id: Uuid,
-	) -> Result<Option<String>> {
+	async fn search_owners(&self, snapshot: &Snapshot, id: Uuid) -> Result<Option<String>> {
 		let tenant = snapshot.bundle.tenant.as_str();
 		// Credentials created after cutover have no row at home. A failure
 		// elsewhere in the Tenant must not delay revocation on a live owner.
@@ -742,12 +725,16 @@ impl<'a> Routes<'a> {
 				let tenant = tenant.to_owned();
 				async move {
 					let runtime = directory.in_cell(&cell).await?;
-					let name = runtime
-						.store
-						.control_pool
-						.atomic_with(outside, &TenancyScope::tenant(&tenant)?, async |tx| {
-							subject(tx, &tenant, Expr::col("id").eq(Expr::value(id))).await
-						})
+					let name =
+						crate::database::run_owner(crate::database::run_root(async |outside| {
+							runtime
+								.store
+								.control_pool
+								.atomic_with(outside, &TenancyScope::tenant(&tenant)?, async |tx| {
+									subject(tx, &tenant, Expr::col("id").eq(Expr::value(id))).await
+								})
+								.await
+						}))
 						.await?;
 					Ok::<_, Error>((cell, name))
 				}
@@ -789,19 +776,13 @@ impl<'a> Routes<'a> {
 	}
 
 	/// Open every owner a page reads.
-	pub async fn open_page(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		tenant: &str,
-	) -> Result<CrossCellPrepared> {
+	pub async fn open_page(&self, tenant: &str) -> Result<CrossCellPrepared> {
 		if self.layout.nodes.is_empty() {
 			return Ok(CrossCellPrepared::empty());
 		}
 		let owners = candidates(&self.layout);
-		self.open(outside, &self.home.store.pool, tenant, owners, |store| {
-			&store.pool
-		})
-		.await
+		self.open(&self.home.store.pool, tenant, owners, |store| &store.pool)
+			.await
 	}
 
 	/// A single page must be ordered across all active owners. Filter retired

@@ -99,7 +99,17 @@ async fn noncancelled_runs_do_not_read_any_execution_grant(
 	#[case] control: RunControl,
 ) {
 	run.control = control;
-	assert!(!cancel_if_scoped(&repository, &run, id(5)).await.unwrap());
+	assert!(
+		!crate::OutsideTx::test_root(async |outside| cancel_if_scoped(
+			outside,
+			&repository,
+			&run,
+			id(5)
+		)
+		.await)
+		.await
+		.unwrap()
+	);
 	assert_eq!(*repository.calls.lock().unwrap(), Vec::<String>::new());
 }
 #[rstest]
@@ -109,7 +119,17 @@ async fn scoped_receiver_cleanup_clears_only_disposition_and_error_without_conta
 	run: Run,
 ) {
 	repository.remote = true;
-	assert!(cancel_if_scoped(&repository, &run, id(5)).await.unwrap());
+	assert!(
+		crate::OutsideTx::test_root(async |outside| cancel_if_scoped(
+			outside,
+			&repository,
+			&run,
+			id(5)
+		)
+		.await)
+		.await
+		.unwrap()
+	);
 	assert_eq!(
 		*repository.calls.lock().unwrap(),
 		vec!["remote_grant", "save"]
@@ -135,7 +155,17 @@ async fn local_scoped_cancellation_retains_the_original_run_for_its_atomic_casca
 	repository: Repository,
 	run: Run,
 ) {
-	assert!(cancel_if_scoped(&repository, &run, id(5)).await.unwrap());
+	assert!(
+		crate::OutsideTx::test_root(async |outside| cancel_if_scoped(
+			outside,
+			&repository,
+			&run,
+			id(5)
+		)
+		.await)
+		.await
+		.unwrap()
+	);
 	assert_eq!(
 		*repository.calls.lock().unwrap(),
 		vec!["remote_grant", "local_grant", "cancel"]
@@ -152,7 +182,17 @@ async fn legacy_runs_without_either_scoped_grant_leave_cancellation_to_the_exist
 	run: Run,
 ) {
 	repository.local = false;
-	assert!(!cancel_if_scoped(&repository, &run, id(5)).await.unwrap());
+	assert!(
+		!crate::OutsideTx::test_root(async |outside| cancel_if_scoped(
+			outside,
+			&repository,
+			&run,
+			id(5)
+		)
+		.await)
+		.await
+		.unwrap()
+	);
 	assert_eq!(
 		*repository.calls.lock().unwrap(),
 		vec!["remote_grant", "local_grant"]
@@ -173,11 +213,12 @@ async fn scoped_cancellation_faults_stop_at_the_existing_boundary(
 ) {
 	repository.remote = remote;
 	repository.fail = Some(boundary);
-	let Error::Port(error) = cancel_if_scoped(&repository, &run, id(5))
-		.await
-		.err()
-		.unwrap()
-	else {
+	let Error::Port(error) = crate::OutsideTx::test_root(async |outside| {
+		cancel_if_scoped(outside, &repository, &run, id(5)).await
+	})
+	.await
+	.err()
+	.unwrap() else {
 		panic!("expected cancellation fault")
 	};
 	assert_eq!(

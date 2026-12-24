@@ -1122,16 +1122,26 @@ async fn manual_registration_keys_require_record_authority_and_independent_confi
 		.await
 		.unwrap();
 	for _ in 0..20 {
-		if coordinator::status(remote, manifest.id)
-			.await
-			.unwrap()
-			.complete
+		if crate::database::test_root(async |outside| {
+			coordinator::status(outside, remote, manifest.id).await
+		})
+		.await
+		.unwrap()
+		.complete
 		{
 			break;
 		}
-		coordinator::advance(remote, manifest.id).await.unwrap();
+		crate::database::test_root(async |outside| {
+			coordinator::advance(outside, remote, manifest.id).await
+		})
+		.await
+		.unwrap();
 	}
-	let terminal = coordinator::status(remote, manifest.id).await.unwrap();
+	let terminal = crate::database::test_root(async |outside| {
+		coordinator::status(outside, remote, manifest.id).await
+	})
+	.await
+	.unwrap();
 	assert!(terminal.complete, "{terminal:?}");
 	assert_eq!(terminal.decision.as_deref(), Some("COMMIT"));
 	assert_eq!(
@@ -1459,10 +1469,12 @@ async fn manual_registration_keys_require_record_authority_and_independent_confi
 	sqlx::query("UPDATE atomic_participants SET digest=$2 WHERE id=$1")
 		.bind(manifest.id)
 		.bind(
-			coordinator::status(remote, manifest.id)
-				.await
-				.unwrap()
-				.digest,
+			crate::database::test_root(async |outside| {
+				coordinator::status(outside, remote, manifest.id).await
+			})
+			.await
+			.unwrap()
+			.digest,
 		)
 		.execute(d.federation.store.pool.fixture_driver())
 		.await

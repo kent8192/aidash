@@ -153,7 +153,7 @@ impl RecoveryScope for Scope {
 		state
 			.votes
 			.iter_mut()
-			.find(outside, |vote| vote.node_id == node)
+			.find(|vote| vote.node_id == node)
 			.unwrap()
 			.phase = phase.into();
 		state.status.last_error = None;
@@ -298,10 +298,16 @@ impl CoordinatorRepository for Adapter {
 		}
 		Ok(())
 	}
-	async fn settle_authority(&self, _id: Uuid, _node: &str, phase: &str) -> Result<()> {
+	async fn settle_authority(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_id: Uuid,
+		_node: &str,
+		phase: &str,
+	) -> Result<()> {
 		self.event(format!("settle:{phase}"))
 	}
-	async fn scoped(&self, _id: Uuid) -> Result<bool> {
+	async fn scoped(&self, _outside: &mut crate::OutsideTx, _id: Uuid) -> Result<bool> {
 		self.event("scoped")?;
 		Ok(self.state.lock().unwrap().scoped)
 	}
@@ -365,7 +371,11 @@ async fn committed_protocol_uses_one_ordered_step_per_advance(manifest: Manifest
 		"COMMITTED",
 		"COMMITTED",
 	] {
-		coordinator.advance(manifest.id).await.unwrap();
+		crate::OutsideTx::test_root(async |outside| {
+			coordinator.advance(outside, manifest.id).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(adapter.state.lock().unwrap().votes[0].phase, phase);
 	}
 	let state = adapter.state.lock().unwrap();
@@ -418,7 +428,11 @@ async fn deterministic_rejection_aborts_only_an_undecided_transaction(
 ) {
 	let adapter = Adapter::new(&manifest);
 	adapter.state.lock().unwrap().transport_failure = Some(failure);
-	let state = adapter.coordinator().advance(manifest.id).await.unwrap();
+	let state = crate::OutsideTx::test_root(async |outside| {
+		adapter.coordinator().advance(outside, manifest.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(state.decision.as_deref(), Some("ABORT"));
 	assert_eq!(
 		state.last_error.as_deref(),
@@ -426,7 +440,11 @@ async fn deterministic_rejection_aborts_only_an_undecided_transaction(
 	);
 	assert!(!adapter.log().contains(&"record_error".into()));
 	adapter.state.lock().unwrap().status.decision = Some("COMMIT".into());
-	let state = adapter.coordinator().advance(manifest.id).await.unwrap();
+	let state = crate::OutsideTx::test_root(async |outside| {
+		adapter.coordinator().advance(outside, manifest.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(state.decision.as_deref(), Some("COMMIT"));
 	assert!(adapter.log().contains(&"record_error".into()));
 }
@@ -446,7 +464,11 @@ async fn pending_authority_aborts_only_scoped_admission(
 		state.transport_failure = Some(Failure::Pending);
 		state.scoped = scoped;
 	}
-	let state = adapter.coordinator().advance(manifest.id).await.unwrap();
+	let state = crate::OutsideTx::test_root(async |outside| {
+		adapter.coordinator().advance(outside, manifest.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(state.decision.as_deref(), decision);
 	assert!(adapter.log().contains(&"scoped".into()));
 }
@@ -456,7 +478,11 @@ async fn pending_authority_aborts_only_scoped_admission(
 async fn unknown_outcome_is_retained_without_a_decision_or_acknowledgement(manifest: Manifest) {
 	let adapter = Adapter::new(&manifest);
 	adapter.state.lock().unwrap().transport_failure = Some(Failure::Unknown);
-	let state = adapter.coordinator().advance(manifest.id).await.unwrap();
+	let state = crate::OutsideTx::test_root(async |outside| {
+		adapter.coordinator().advance(outside, manifest.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(state.decision, None);
 	assert_eq!(state.last_error.as_deref(), Some("outcome unknown"));
 	assert_eq!(adapter.state.lock().unwrap().votes[0].phase, "PENDING");
@@ -472,7 +498,11 @@ async fn unknown_outcome_is_retained_without_a_decision_or_acknowledgement(manif
 async fn authority_denial_prevents_participant_io(manifest: Manifest) {
 	let adapter = Adapter::new(&manifest);
 	adapter.state.lock().unwrap().issue_failure = true;
-	let state = adapter.coordinator().advance(manifest.id).await.unwrap();
+	let state = crate::OutsideTx::test_root(async |outside| {
+		adapter.coordinator().advance(outside, manifest.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(state.decision.as_deref(), Some("ABORT"));
 	assert!(!adapter.log().iter().any(|event| event.starts_with("send:")));
 }
@@ -485,7 +515,7 @@ async fn failed_settlement_cannot_acknowledge_the_vote(manifest: Manifest, #[cas
 	let adapter = Adapter::new(&manifest);
 	adapter.state.lock().unwrap().fail_event = Some(failure.into());
 	assert!(
-		matches!(adapter.coordinator().advance(manifest.id).await, Err(Error::Internal(message)) if message == failure)
+		matches!(crate::OutsideTx::test_root(async |outside| adapter.coordinator().advance(outside, manifest.id).await).await, Err(Error::Internal(message)) if message == failure)
 	);
 	assert_eq!(adapter.state.lock().unwrap().votes[0].phase, "PENDING");
 	let log = adapter.log();
@@ -526,7 +556,7 @@ async fn invalid_acknowledgement_releases_lease_without_settlement(
 		});
 	}
 	assert!(
-		matches!(adapter.coordinator().advance(manifest.id).await, Err(Error::Domain(aidash_domain::Error::Conflict(message))) if message == expected)
+		matches!(crate::OutsideTx::test_root(async |outside| adapter.coordinator().advance(outside, manifest.id).await).await, Err(Error::Domain(aidash_domain::Error::Conflict(message))) if message == expected)
 	);
 	assert!(
 		!adapter
@@ -581,7 +611,11 @@ async fn deadline_cannot_replace_a_durable_commit(
 	if committed {
 		adapter.state.lock().unwrap().status.decision = Some("COMMIT".into());
 	}
-	let state = adapter.coordinator().advance(manifest.id).await.unwrap();
+	let state = crate::OutsideTx::test_root(async |outside| {
+		adapter.coordinator().advance(outside, manifest.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(state.decision.as_deref(), decision);
 	assert_eq!(
 		adapter.log().iter().any(|event| event.starts_with("send:")),
@@ -594,7 +628,11 @@ async fn deadline_cannot_replace_a_durable_commit(
 async fn completed_transaction_does_not_touch_or_contact_participants(manifest: Manifest) {
 	let adapter = Adapter::new(&manifest);
 	adapter.state.lock().unwrap().status.complete = true;
-	adapter.coordinator().advance(manifest.id).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		adapter.coordinator().advance(outside, manifest.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		adapter.log(),
 		vec![
@@ -610,11 +648,14 @@ async fn completed_transaction_does_not_touch_or_contact_participants(manifest: 
 async fn lease_release_failure_takes_priority_over_advance_failure(manifest: Manifest) {
 	let adapter = Adapter::new(&manifest);
 	adapter.state.lock().unwrap().fail_event = Some("lease.release".into());
-	let error = adapter
-		.coordinator()
-		.advance(Uuid::from_u128(99))
-		.await
-		.unwrap_err();
+	let error = crate::OutsideTx::test_root(async |outside| {
+		adapter
+			.coordinator()
+			.advance(outside, Uuid::from_u128(99))
+			.await
+	})
+	.await
+	.unwrap_err();
 	assert!(matches!(error, Error::Internal(message) if message == "lease.release"));
 }
 
@@ -624,7 +665,10 @@ async fn cancelling_peer_io_drops_connection_before_recovery_lease(manifest: Man
 	let adapter = Adapter::new(&manifest);
 	adapter.state.lock().unwrap().pause = true;
 	let coordinator = adapter.coordinator();
-	let advance = tokio::spawn(async move { coordinator.advance(manifest.id).await });
+	let advance = tokio::spawn(async move {
+		crate::OutsideTx::test_root(async |outside| coordinator.advance(outside, manifest.id).await)
+			.await
+	});
 	adapter.started.notified().await;
 	advance.abort();
 	assert!(advance.await.unwrap_err().is_cancelled());
@@ -665,10 +709,14 @@ async fn decision_lookup_validates_the_same_manifest_for_local_and_remote_source
 	}
 	let adapter = Adapter::new(&manifest);
 	let share = manifest.share(SEED, HOME).unwrap();
-	adapter.coordinator().decision(&share).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		adapter.coordinator().decision(outside, &share).await
+	})
+	.await
+	.unwrap();
 	adapter.state.lock().unwrap().status.visible = true;
 	assert!(
-		matches!(adapter.coordinator().decision(&share).await, Err(Error::Conflict(message)) if message == "coordinator decision does not match participant manifest")
+		matches!(crate::OutsideTx::test_root(async |outside| adapter.coordinator().decision(outside, &share).await).await, Err(Error::Conflict(message)) if message == "coordinator decision does not match participant manifest")
 	);
 	assert_eq!(adapter.log().contains(&"remote.decision".into()), remote);
 }
@@ -682,7 +730,11 @@ async fn a_remote_decision_proof_is_a_decision_for_the_participants_share(mut ma
 	let adapter = Adapter::new(&manifest);
 	adapter.state.lock().unwrap().status.decision = Some("COMMIT".into());
 	let share = manifest.share(SEED, HOME).unwrap();
-	let proof: Decision = adapter.coordinator().decision(&share).await.unwrap();
+	let proof: Decision = crate::OutsideTx::test_root(async |outside| {
+		adapter.coordinator().decision(outside, &share).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		proof,
 		Decision {
@@ -703,7 +755,7 @@ async fn a_decision_for_another_seal_is_refused(manifest: Manifest) {
 	let adapter = Adapter::new(&manifest);
 	let share = manifest.share(&"a".repeat(64), HOME).unwrap();
 	assert!(
-		matches!(adapter.coordinator().decision(&share).await, Err(Error::Conflict(message)) if message == "coordinator decision does not match participant manifest")
+		matches!(crate::OutsideTx::test_root(async |outside| adapter.coordinator().decision(outside, &share).await).await, Err(Error::Conflict(message)) if message == "coordinator decision does not match participant manifest")
 	);
 }
 
@@ -727,7 +779,11 @@ async fn each_participant_receives_only_its_own_share(mut manifest: Manifest) {
 	});
 	let coordinator = adapter.coordinator();
 	for _ in 0..6 {
-		coordinator.advance(manifest.id).await.unwrap();
+		crate::OutsideTx::test_root(async |outside| {
+			coordinator.advance(outside, manifest.id).await
+		})
+		.await
+		.unwrap();
 	}
 	let state = adapter.state.lock().unwrap();
 	let nodes = state
@@ -775,7 +831,9 @@ async fn a_restart_after_the_final_acknowledgement_completes_exactly_once(manife
 	// Reserve, prepare, decide, apply, publish, then the final acknowledgement.
 	let first = adapter.coordinator();
 	for _ in 0..6 {
-		first.advance(manifest.id).await.unwrap();
+		crate::OutsideTx::test_root(async |outside| first.advance(outside, manifest.id).await)
+			.await
+			.unwrap();
 	}
 	{
 		let state = adapter.state.lock().unwrap();
@@ -789,10 +847,14 @@ async fn a_restart_after_the_final_acknowledgement_completes_exactly_once(manife
 	drop(first);
 	// A new coordinator over the same durable state picks the step up.
 	let restarted = adapter.coordinator();
-	restarted.advance(manifest.id).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| restarted.advance(outside, manifest.id).await)
+		.await
+		.unwrap();
 	assert!(adapter.state.lock().unwrap().status.complete);
 	assert_eq!(activity(&adapter), Coordinator2pcActivity::Terminal);
-	restarted.advance(manifest.id).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| restarted.advance(outside, manifest.id).await)
+		.await
+		.unwrap();
 	let completions = adapter
 		.log()
 		.iter()

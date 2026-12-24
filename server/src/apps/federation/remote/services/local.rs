@@ -187,21 +187,19 @@ async fn answer(
 		path,
 		body: &bytes,
 	};
-	let admitted = match super::inbound::accept(
-		Inbound {
-			receiver: route.target.clone(),
-			sender: route.sender.clone(),
-			subject: route.subject.clone().unwrap_or_default(),
-			proof: Proof::InProcess,
-		},
-		&request,
-		f,
-	)
-	.await
-	{
-		Ok(admitted) => admitted,
-		Err(error) => return Ok(Error::from(error).into()),
+	let inbound = Inbound {
+		receiver: route.target.clone(),
+		sender: route.sender.clone(),
+		subject: route.subject.clone().unwrap_or_default(),
+		proof: Proof::InProcess,
 	};
+	let admitted =
+		match rooted(async |outside| super::inbound::accept(outside, inbound, &request, f).await)
+			.await
+		{
+			Ok(admitted) => admitted,
+			Err(error) => return Ok(Error::from(error).into()),
+		};
 	// Visibility fences atomic transactions for everything except their own
 	// protocol, as the peer routes do over HTTP.
 	let _visibility = if super::inbound::is_transaction_protocol(&request) {
@@ -410,11 +408,27 @@ async fn dispatch(
 		}
 		("POST", ["scoped", "execution", "deliveries", "chunks"]) => {
 			let input = checked!(body, remote_execution::commands::DeliveryChunk);
-			respond(boxed(|| remote_execution::commands::delivery_chunk(f, admitted, input)).await)
+			respond(
+				boxed(|| {
+					rooted(async move |outside| {
+						remote_execution::commands::delivery_chunk(outside, f, admitted, input)
+							.await
+					})
+				})
+				.await,
+			)
 		}
 		("POST", ["scoped", "execution", "deliveries", "commit"]) => {
 			let input = checked!(body, remote_execution::commands::DeliveryOpen);
-			respond(boxed(|| remote_execution::commands::delivery_commit(f, admitted, input)).await)
+			respond(
+				boxed(|| {
+					rooted(async move |outside| {
+						remote_execution::commands::delivery_commit(outside, f, admitted, input)
+							.await
+					})
+				})
+				.await,
+			)
 		}
 		("POST", ["thread-attachment", "1", "fetch"]) => {
 			let input = checked!(body, remote_execution::commands::AttachmentInput);
@@ -574,9 +588,14 @@ async fn dispatch(
 			use crate::generation::remote::{dispatch, protocol};
 			let input = input!(body, dispatch::Input);
 			match *operation {
-				"reserve" => {
-					respond(boxed(|| protocol::reserve(outside, f, admitted, input)).await)
-				}
+				"reserve" => respond(
+					boxed(|| {
+						rooted(async move |outside| {
+							protocol::reserve(outside, f, admitted, input).await
+						})
+					})
+					.await,
+				),
 				_ => respond(
 					boxed(|| {
 						rooted(async move |outside| {
@@ -613,7 +632,14 @@ async fn dispatch(
 					})
 					.await,
 				),
-				_ => respond(boxed(|| service.finish(admitted, manifest)).await),
+				_ => respond(
+					boxed(|| {
+						rooted(async move |outside| {
+							service.finish(outside, admitted, manifest).await
+						})
+					})
+					.await,
+				),
 			}
 		}
 		("POST", ["transactions", operation @ ("preflight" | "access")]) => {
@@ -634,7 +660,12 @@ async fn dispatch(
 		("GET", ["transactions", id, "decision"]) => {
 			let id = id!(id);
 			let service = Transactions::for_peers(f);
-			respond(boxed(|| service.decision(admitted, id)).await)
+			respond(
+				boxed(|| {
+					rooted(async move |outside| service.decision(outside, admitted, id).await)
+				})
+				.await,
+			)
 		}
 		("GET", ["transactions", id, "authority"]) => {
 			let id = id!(id);

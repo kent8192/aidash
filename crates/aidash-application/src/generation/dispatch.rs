@@ -136,7 +136,7 @@ pub async fn reconcile(
 ) -> Result<()> {
 	let mut visibility = repository.begin_visibility(outside).await?;
 	visibility.abort_stale_preparations(outside).await?;
-	let ids = visibility.pending().await?;
+	let ids = visibility.pending(outside).await?;
 	drop(visibility);
 	for id in ids {
 		// Each failed delivery remains in the bounded, durable retry outbox.

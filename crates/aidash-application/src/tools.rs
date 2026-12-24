@@ -916,14 +916,18 @@ impl Builtin {
 					let goal = goal.ok_or_else(|| {
 						Error::Invalid("Goal is required without a delegation target".into())
 					})?;
-					ctx.operations.set_child_goal(key, id, goal).await?;
+					ctx.operations
+						.set_child_goal(outside, key, id, goal)
+						.await?;
 					return Ok(json!({"task_id": id, "goal": goal}));
 				}
 				let node = required(&input, "node_id")?;
 				let agent: EntityRef = serde_json::from_value(input["agent"].clone())
 					.map_err(|e| Error::Invalid(e.to_string()))?;
 				if let Some(goal) = goal {
-					ctx.operations.set_child_goal(key, id, goal).await?;
+					ctx.operations
+						.set_child_goal(outside, key, id, goal)
+						.await?;
 				}
 				Ok(json!(
 					ctx.operations

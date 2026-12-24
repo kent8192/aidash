@@ -47,7 +47,7 @@ async fn authorize_request(
 		let grant = Grants {
 			store: &runtime.store,
 		}
-		.grant(row.run_id)
+		.grant(outside, row.run_id)
 		.await?;
 		if grant
 			.filter(|grant| grant.tenant == identity.tenant)

@@ -88,26 +88,21 @@ struct Catalog {
 #[async_trait]
 impl BindingCatalog for Catalog {
 	async fn agent_plugin(&mut self, digest: &str) -> Result<Option<StoredAgentPlugin>> {
-		Ok(crate::OutsideTx::test_root(async |outside| {
-			self.plugins
-				.iter()
-				.find(outside, |stored| stored.plugin.digest == digest)
-				.await
-		})
-		.cloned())
+		Ok(self
+			.plugins
+			.iter()
+			.find(|stored| stored.plugin.digest == digest)
+			.cloned())
 	}
 	async fn definition(&mut self, reference: &QualifiedRef) -> Result<Entry> {
 		if reference.registry_deployment != self.node {
 			return Err(Error::Forbidden);
 		}
-		if let Some(entry) = crate::OutsideTx::test_root(async |outside| {
-			self.entries
-				.iter()
-				.find(outside, |entry| {
-					entry.id == reference.id && entry.version == reference.version
-				})
-				.await
-		}) {
+		if let Some(entry) = self
+			.entries
+			.iter()
+			.find(|entry| entry.id == reference.id && entry.version == reference.version)
+		{
 			return Ok(entry.clone());
 		}
 		if reference.id
@@ -119,14 +114,10 @@ impl BindingCatalog for Catalog {
 				aidash_domain::registry::bindings::source_defaults::workspace_observation()?,
 			);
 		}
-		if let Some(entry) = crate::OutsideTx::test_root(async |outside| {
-			aidash_domain::registry::bindings::memory_defaults::definitions()?
-				.into_iter()
-				.find(outside, |entry| {
-					entry.id == reference.id && entry.version == reference.version
-				})
-				.await
-		}) {
+		if let Some(entry) = aidash_domain::registry::bindings::memory_defaults::definitions()?
+			.into_iter()
+			.find(|entry| entry.id == reference.id && entry.version == reference.version)
+		{
 			return Ok(entry);
 		}
 		if let Some(operation) = reference.id.strip_prefix("aidash.")
@@ -255,14 +246,11 @@ pub(crate) fn builtin_entries(node: &str) -> Vec<Entry> {
 			entry
 		})
 		.collect();
-	let mut current = crate::OutsideTx::test_root(async |outside| {
-		entries
-			.iter()
-			.find(outside, |entry| entry.id == "aidash.workspace_read")
-			.await
-	})
-	.unwrap()
-	.clone();
+	let mut current = entries
+		.iter()
+		.find(|entry| entry.id == "aidash.workspace_read")
+		.unwrap()
+		.clone();
 	current.version = "1.1.0".into();
 	entries.push(current);
 	entries

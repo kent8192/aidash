@@ -616,18 +616,13 @@ async fn deferred_load_results_reshape_the_next_request() {
 	repository.state.get_mut().unwrap().session.scenario =
 		json!({"binding_snapshot":snapshot.clone().for_workbench_test()});
 	let repository = Arc::new(repository);
-	let digest = crate::OutsideTx::test_root(async |outside| {
-		snapshot
-			.bindings
-			.iter()
-			.find(outside, |binding| {
-				binding.alias.as_deref() == Some("thread_observe")
-			})
-			.await
-	})
-	.unwrap()
-	.digest
-	.clone();
+	let digest = snapshot
+		.bindings
+		.iter()
+		.find(|binding| binding.alias.as_deref() == Some("thread_observe"))
+		.unwrap()
+		.digest
+		.clone();
 	let call = |id: &str, name: &str, arguments: Value| ToolCall {
 		id: id.into(),
 		name: name.into(),
@@ -794,12 +789,16 @@ async fn fresh_revocation_after_progress_prevents_a_second_inference(
 		.await
 		.unwrap_err();
 	assert!(matches!(error, Error::Forbidden));
-	settle(
-		repository.as_ref(),
-		session().id,
-		&job.input.message,
-		Err(Failure::Execution(error)),
-	)
+	crate::OutsideTx::test_root(async |outside| {
+		settle(
+			outside,
+			repository.as_ref(),
+			session().id,
+			&job.input.message,
+			Err(Failure::Execution(error)),
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(model.requests.lock().unwrap().len(), 1);
@@ -895,12 +894,16 @@ async fn completion_classifies_failure_from_durable_evidence(
 			"inference failed",
 		))
 	};
-	settle(
-		repository.as_ref(),
-		session().id,
-		&job.input.message,
-		Err(failure),
-	)
+	crate::OutsideTx::test_root(async |outside| {
+		settle(
+			outside,
+			repository.as_ref(),
+			session().id,
+			&job.input.message,
+			Err(failure),
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	let state = repository.state.lock().unwrap();
@@ -930,12 +933,16 @@ async fn missing_payload_uses_only_the_original_message_and_finish_preserves_sto
 		state.session.conversation = None;
 		state.session.tool_calls = None;
 	}
-	settle(
-		repository.as_ref(),
-		session().id,
-		&job.input.message,
-		Err(Failure::TimedOut),
-	)
+	crate::OutsideTx::test_root(async |outside| {
+		settle(
+			outside,
+			repository.as_ref(),
+			session().id,
+			&job.input.message,
+			Err(Failure::TimedOut),
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	{
@@ -951,12 +958,16 @@ async fn missing_payload_uses_only_the_original_message_and_finish_preserves_sto
 		state.session.status = "stopped".into();
 		state.finished = None;
 	}
-	settle(
-		repository.as_ref(),
-		session().id,
-		&job.input.message,
-		Err(Failure::TimedOut),
-	)
+	crate::OutsideTx::test_root(async |outside| {
+		settle(
+			outside,
+			repository.as_ref(),
+			session().id,
+			&job.input.message,
+			Err(Failure::TimedOut),
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	let state = repository.state.lock().unwrap();
@@ -1406,12 +1417,16 @@ async fn an_unanswered_approval_keeps_the_tool_call_and_says_the_approval_timed_
 			.is_err()
 	);
 	// The runtime settles a dropped wait from what is durable.
-	settle(
-		repository.as_ref(),
-		session().id,
-		&job.input.message,
-		Err(Failure::TimedOut),
-	)
+	crate::OutsideTx::test_root(async |outside| {
+		settle(
+			outside,
+			repository.as_ref(),
+			session().id,
+			&job.input.message,
+			Err(Failure::TimedOut),
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	let state = repository.state.lock().unwrap();

@@ -168,6 +168,7 @@ impl AdmissionRepository for Repository {
 				&aidash_application::tenancy::TenancyScope::NoTenant,
 			)
 			.await?
+			.detach()
 			.into_executor()
 			.await?;
 		Ok(Box::new(Owned {

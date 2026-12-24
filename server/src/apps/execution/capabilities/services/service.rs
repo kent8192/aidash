@@ -79,7 +79,6 @@ impl Outside {
 }
 
 pub(crate) async fn invoke(
-	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	access: &mut Access,
 	run: &Run,
@@ -96,7 +95,7 @@ pub(crate) async fn invoke(
 		Some(Drawn::Stored(key, answer)) => scope.stored = Some((key, answer)),
 		None => {}
 	}
-	match application::invoke(outside, &mut scope, &run.metadata(), name, input, key).await {
+	match application::invoke(&mut scope, &run.metadata(), name, input, key).await {
 		Ok(application::Invocation::DrawPage) => Ok(Invocation::Outside(Outside::Page(
 			scope.draw.ok_or(crate::Error::Forbidden)?,
 		))),

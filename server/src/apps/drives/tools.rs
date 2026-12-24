@@ -56,26 +56,35 @@ pub(crate) async fn copy(
 	super::copy::copy(outside, store, access, run, input, placed).await
 }
 
-pub(crate) async fn invoke(
-	outside: &mut aidash_application::OutsideTx,
+/// `access` lends its token back once it has ended, so the job goes on without it.
+pub(crate) async fn publish(
 	store: &Store,
-	mut access: Access,
+	access: crate::database::native::Open<'_, Access>,
 	run: &Run,
-	name: &str,
 	input: Value,
 	key: &str,
 ) -> Result<Value> {
 	if !run.is_local(store.deployment.as_str()) {
 		return access.finish(Err(Error::Forbidden)).await;
 	}
-	if name == "drive_publish" {
-		let input = serde_json::from_value(input)?;
-		return jobs::publish(outside, store, access, run, input, key).await;
-	}
-	if name == "drive_copy" {
-		return copy(outside, store, access, run, input, None).await;
+	let input = serde_json::from_value(input)?;
+	jobs::publish(store, access, run, input, key).await
+}
+
+pub(crate) async fn invoke(
+	store: &Store,
+	mut access: Access,
+	run: &Run,
+	name: &str,
+	input: Value,
+) -> Result<Value> {
+	if !run.is_local(store.deployment.as_str()) {
+		return access.finish(Err(Error::Forbidden)).await;
 	}
 	let result = match name {
+		"drive_publish" | "drive_copy" => Err(Error::Invalid(
+			"Drive files must be written through their phased executor".into(),
+		)),
 		"drive_search" => Err(Error::Invalid(
 			"drive_search must run through its phased executor".into(),
 		)),

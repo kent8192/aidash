@@ -215,13 +215,10 @@ fn compare_develop_builtin_declarations() {
 			assert!(!current.iter().any(|entry| entry.id == old.id));
 			continue;
 		}
-		let now = crate::OutsideTx::test_root(async |outside| {
-			current
-				.iter()
-				.find(outside, |entry| entry.id == old.id)
-				.await
-		})
-		.expect("develop operation missing");
+		let now = current
+			.iter()
+			.find(|entry| entry.id == old.id)
+			.expect("develop operation missing");
 		if now.description != old.description
 			|| now.schema != old.schema
 			|| now.config != old.config
@@ -240,11 +237,9 @@ fn compare_develop_builtin_declarations() {
 				old.id
 			);
 			assert_eq!(
-				crate::OutsideTx::test_root(async |outside| legacy
+				legacy
 					.iter()
-					.find(outside, |entry| entry.id == old.id
-						&& entry.version == old.version)
-					.await),
+					.find(|entry| entry.id == old.id && entry.version == old.version),
 				Some(old)
 			);
 			changed.push(old.id.clone());
@@ -312,13 +307,7 @@ fn workspace_attachment_tools_keep_original_declarations_immutable() {
 	assert_eq!(old.len(), 6);
 	for legacy in old {
 		assert!(matches!(legacy.version.as_str(), "1.0.0" | "1.0.1"));
-		let new = crate::OutsideTx::test_root(async |outside| {
-			current
-				.iter()
-				.find(outside, |entry| entry.id == legacy.id)
-				.await
-		})
-		.unwrap();
+		let new = current.iter().find(|entry| entry.id == legacy.id).unwrap();
 		assert_eq!(
 			new.version,
 			match legacy.id.as_str() {
@@ -440,35 +429,26 @@ fn seeding_declares_exposure_builtins_beside_the_unchanged_legacy_set() {
 			.collect::<Vec<_>>()
 	);
 	for operation in EXPOSURE_TOOLS {
-		let entry = crate::OutsideTx::test_root(async |outside| {
-			entries
-				.iter()
-				.find(outside, |entry| entry.id == format!("aidash.{operation}"))
-				.await
-		})
-		.unwrap();
+		let entry = entries
+			.iter()
+			.find(|entry| entry.id == format!("aidash.{operation}"))
+			.unwrap();
 		let descriptor: ToolDescriptor = serde_json::from_value(entry.config.clone()).unwrap();
 		assert_eq!(descriptor.provider, "core.exposure@1");
 	}
 	for operation in SUBNODE_TOOLS {
-		let entry = crate::OutsideTx::test_root(async |outside| {
-			entries
-				.iter()
-				.find(outside, |entry| entry.id == format!("aidash.{operation}"))
-				.await
-		})
-		.unwrap();
+		let entry = entries
+			.iter()
+			.find(|entry| entry.id == format!("aidash.{operation}"))
+			.unwrap();
 		let descriptor: ToolDescriptor = serde_json::from_value(entry.config.clone()).unwrap();
 		assert_eq!(descriptor.provider, "core.subnodes@1");
 	}
 	for operation in JOURNAL_TOOLS {
-		let entry = crate::OutsideTx::test_root(async |outside| {
-			entries
-				.iter()
-				.find(outside, |entry| entry.id == format!("aidash.{operation}"))
-				.await
-		})
-		.unwrap();
+		let entry = entries
+			.iter()
+			.find(|entry| entry.id == format!("aidash.{operation}"))
+			.unwrap();
 		let descriptor: ToolDescriptor = serde_json::from_value(entry.config.clone()).unwrap();
 		assert_eq!(descriptor.provider, "core.journal@1");
 		assert_eq!(
@@ -713,15 +693,12 @@ fn the_first_playbook_conductor_keeps_its_node_only_topology_schemas() {
 			),
 		] {
 			let conductor = &declarations[&format!("{}@{version}", conductor::ID)];
-			let binding = crate::OutsideTx::test_root(async |outside| {
-				conductor.config["bindings"]
-					.as_array()
-					.unwrap()
-					.iter()
-					.find(outside, |binding| binding["target"]["id"] == id)
-					.await
-			})
-			.unwrap();
+			let binding = conductor.config["bindings"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.find(|binding| binding["target"]["id"] == id)
+				.unwrap();
 			assert_eq!(binding["target"]["version"], expected);
 			let entry = &declarations[&format!("{id}@{expected}")];
 			assert!(builtin_reference(&EntityRef::from(entry)));
@@ -737,38 +714,27 @@ fn the_first_playbook_conductor_keeps_its_node_only_topology_schemas() {
 				) {
 				assert!(entry.description["en"].contains("topology_check ($defs.Topology)"));
 				// The schema lives on the topology_check this Conductor binds.
-				let check = crate::OutsideTx::test_root(async |outside| {
-					conductor.config["bindings"]
-						.as_array()
-						.unwrap()
-						.iter()
-						.find(outside, |binding| {
-							binding["target"]["id"] == "aidash.topology_check"
-						})
-						.await
-				})
-				.unwrap()["target"]["version"]
+				let check = conductor.config["bindings"]
+					.as_array()
+					.unwrap()
+					.iter()
+					.find(|binding| binding["target"]["id"] == "aidash.topology_check")
+					.unwrap()["target"]["version"]
 					.as_str()
 					.unwrap();
 				&declarations[&format!("aidash.topology_check@{check}")].description["en"]
 			} else {
 				&entry.description["en"]
 			};
-			let offset = crate::OutsideTx::test_root(async |outside| {
-				description.find(outside, "{\"$").await
-			})
-			.expect("an embedded JSON Schema");
+			let offset = description.find("{\"$").expect("an embedded JSON Schema");
 			let schema: serde_json::Value = serde_json::from_str(&description[offset..]).unwrap();
 			let seats = schema["$defs"]["TopologyParticipant"]["anyOf"]
 				.as_array()
 				.unwrap();
-			let node = crate::OutsideTx::test_root(async |outside| {
-				seats
-					.iter()
-					.find(outside, |seat| seat["properties"].get("node").is_some())
-					.await
-			})
-			.unwrap();
+			let node = seats
+				.iter()
+				.find(|seat| seat["properties"].get("node").is_some())
+				.unwrap();
 			assert_eq!(
 				node["properties"].get("agent").is_some(),
 				agent,
@@ -845,15 +811,12 @@ fn playbook_versions_are_optional_only_in_the_new_registry_tools() {
 		let agent = &declarations[&format!("{}@{version}", conductor::ID)];
 		for (operation, tool_version) in [("playbook_read", read), ("goal_propose", goal)] {
 			let id = format!("aidash.{operation}");
-			let target = crate::OutsideTx::test_root(async |outside| {
-				agent.config["bindings"]
-					.as_array()
-					.unwrap()
-					.iter()
-					.find(outside, |binding| binding["target"]["id"] == id)
-					.await
-			})
-			.unwrap();
+			let target = agent.config["bindings"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.find(|binding| binding["target"]["id"] == id)
+				.unwrap();
 			assert_eq!(target["target"]["version"], tool_version);
 			let schema = &declarations[&format!("{id}@{tool_version}")].schema;
 			let reference = if operation == "playbook_read" {
@@ -1083,13 +1046,10 @@ async fn a_deferred_agent_can_load_the_release_authoring_skill_and_remove_a_defa
 	.unwrap();
 	let catalog = exposure::catalog(&snapshot, &BTreeMap::new(), &[], None).unwrap();
 	assert!(!catalog.iter().any(|capability| capability.name == "Excel"));
-	let authoring = crate::OutsideTx::test_root(async |outside| {
-		catalog
-			.iter()
-			.find(outside, |capability| capability.name == "Skill authoring")
-			.await
-	})
-	.unwrap();
+	let authoring = catalog
+		.iter()
+		.find(|capability| capability.name == "Skill authoring")
+		.unwrap();
 	assert!(!authoring.eager);
 	let loaded = exposure::load(
 		&DeferredBudgets::default(),
@@ -1161,16 +1121,11 @@ fn bound_task_outcome_reserves_could_not_for_external_blockers() {
 	use crate::test_support::{agent, resolve};
 
 	let snapshot = resolve(NODE, &agent("worker"), false, vec![saved_task_outcome()]);
-	let binding = crate::OutsideTx::test_root(async |outside| {
-		snapshot
-			.bindings
-			.iter()
-			.find(outside, |binding| {
-				binding.alias.as_deref() == Some("task_outcome")
-			})
-			.await
-	})
-	.unwrap();
+	let binding = snapshot
+		.bindings
+		.iter()
+		.find(|binding| binding.alias.as_deref() == Some("task_outcome"))
+		.unwrap();
 	let tool = crate::tools::builtins()["task_outcome"].specification();
 	let spec = bound_specification(binding, tool);
 	assert!(
@@ -1189,14 +1144,11 @@ fn bound_task_outcome_reserves_could_not_for_external_blockers() {
 #[tokio::test]
 async fn seeding_overwrites_a_system_declaration_whose_bytes_differ() {
 	let validation = DefinitionValidation::new(Arc::new(Contracts));
-	let current = crate::OutsideTx::test_root(async |outside| {
-		entries(&validation, NODE)
-			.unwrap()
-			.into_iter()
-			.find(outside, |entry| entry.id == "aidash.file_read")
-			.await
-	})
-	.unwrap();
+	let current = entries(&validation, NODE)
+		.unwrap()
+		.into_iter()
+		.find(|entry| entry.id == "aidash.file_read")
+		.unwrap();
 	let mut stale = current.clone();
 	stale
 		.description
@@ -1301,14 +1253,11 @@ async fn seeding_restores_the_pinned_playbook_related_tool_declarations(#[case] 
 	let validation = DefinitionValidation::new(Arc::new(Contracts));
 	let mut writer = Writer::default();
 	let original = entries(&validation, NODE).unwrap();
-	let mut search = crate::OutsideTx::test_root(async |outside| {
-		original
-			.iter()
-			.find(outside, |entry| entry.id == "aidash.topology_search")
-			.await
-	})
-	.unwrap()
-	.clone();
+	let mut search = original
+		.iter()
+		.find(|entry| entry.id == "aidash.topology_search")
+		.unwrap()
+		.clone();
 	if !checkpoint {
 		search.description.insert(
 			"en".into(),
@@ -1318,14 +1267,11 @@ async fn seeding_restores_the_pinned_playbook_related_tool_declarations(#[case] 
 	writer.insert_definition(&search).await.unwrap();
 	let mut duty_tools = Vec::new();
 	for operation in ["aidash.duty_create", "aidash.duty_update"] {
-		let mut saved = crate::OutsideTx::test_root(async |outside| {
-			original
-				.iter()
-				.find(outside, |entry| entry.id == operation)
-				.await
-		})
-		.unwrap()
-		.clone();
+		let mut saved = original
+			.iter()
+			.find(|entry| entry.id == operation)
+			.unwrap()
+			.clone();
 		saved.version = "1.2.0".into();
 		if !checkpoint {
 			let properties = saved.schema["properties"].as_object_mut().unwrap();
@@ -1342,11 +1288,7 @@ async fn seeding_restores_the_pinned_playbook_related_tool_declarations(#[case] 
 			.definition(&search.id, &search.version)
 			.await
 			.unwrap(),
-		*crate::OutsideTx::test_root(async |outside| original
-			.iter()
-			.find(outside, |e| e.id == search.id)
-			.await)
-		.unwrap()
+		*original.iter().find(|e| e.id == search.id).unwrap()
 	);
 	for entry in duty_tools {
 		let pinned = writer.definition(&entry.id, "1.2.0").await.unwrap();
@@ -1373,13 +1315,7 @@ async fn seeding_an_existing_registry_preserves_old_workspace_declarations() {
 			writer.definition(&entry.id, &entry.version).await.unwrap(),
 			entry
 		);
-		let declared = crate::OutsideTx::test_root(async |outside| {
-			current
-				.iter()
-				.find(outside, |item| item.id == entry.id)
-				.await
-		})
-		.unwrap();
+		let declared = current.iter().find(|item| item.id == entry.id).unwrap();
 		assert_eq!(
 			writer
 				.definition(&entry.id, &declared.version)
@@ -1485,15 +1421,10 @@ async fn seeding_keeps_the_original_workspace_read_and_adds_a_new_version() {
 	let validation = DefinitionValidation::new(Arc::new(Contracts));
 	let mut writer = Writer::default();
 	let entries = legacy_workspace_entries(&validation, NODE).unwrap();
-	let old = crate::OutsideTx::test_root(async |outside| {
-		entries
-			.iter()
-			.find(outside, |entry| {
-				entry.id == "aidash.workspace_read" && entry.version == "1.0.0"
-			})
-			.await
-	})
-	.unwrap();
+	let old = entries
+		.iter()
+		.find(|entry| entry.id == "aidash.workspace_read" && entry.version == "1.0.0")
+		.unwrap();
 	assert_eq!(
 		old.schema["properties"]["kind"]["enum"],
 		json!(["workspace", "task", "artifact", "message", "event"])
@@ -1584,13 +1515,10 @@ async fn page_reading_2_0_0_leaves_the_earlier_bundle_bytes_alone() {
 	let validation = DefinitionValidation::new(Arc::new(PackageContracts("research.")));
 	let groups = packages::declarations(&validation, NODE).unwrap();
 	let mut writer = Writer::default();
-	let group = crate::OutsideTx::test_root(async |outside| {
-		groups
-			.iter()
-			.find(outside, |group| group.name == "research_page")
-			.await
-	})
-	.unwrap();
+	let group = groups
+		.iter()
+		.find(|group| group.name == "research_page")
+		.unwrap();
 	let mut old = group.bundle.clone();
 	old.version = "1.1.0".into();
 	writer
@@ -1742,15 +1670,12 @@ fn configurator_guide_can_be_loaded_as_a_run_skill() {
 		"tenant-configuration-guide"
 	);
 	assert_eq!(agent.config["bindings"][0]["target"]["id"], guide.id);
-	let request = crate::OutsideTx::test_root(async |outside| {
-		agent.config["bindings"]
-			.as_array()
-			.unwrap()
-			.iter()
-			.find(outside, |binding| binding["alias"] == "setting_request")
-			.await
-	})
-	.unwrap();
+	let request = agent.config["bindings"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|binding| binding["alias"] == "setting_request")
+		.unwrap();
 	assert_eq!(request["target"]["id"], "aidash.setting_request");
 	assert_eq!(request["target"]["version"], "1.0.0");
 	assert_eq!(
@@ -1827,10 +1752,7 @@ fn only_the_incremental_conductor_binds_task_plan_calls() {
 			.unwrap();
 	for operation in aidash_domain::tool::conductor::TASK_PLAN_TOOLS {
 		let id = format!("aidash.{operation}");
-		let entry = crate::OutsideTx::test_root(async |outside| {
-			current.iter().find(outside, |entry| entry.id == id).await
-		})
-		.unwrap();
+		let entry = current.iter().find(|entry| entry.id == id).unwrap();
 		assert_eq!(entry.config["provider"], "core.conductor@1");
 		assert_eq!(entry.config["operation"], *operation);
 		assert!(
@@ -1841,13 +1763,12 @@ fn only_the_incremental_conductor_binds_task_plan_calls() {
 				.all(|binding| binding["target"]["id"] != id)
 		);
 		assert_eq!(
-			crate::OutsideTx::test_root(async |outside| current_conductor.config["bindings"]
+			current_conductor.config["bindings"]
 				.as_array()
 				.unwrap()
 				.iter()
-				.find(outside, |binding| binding["alias"] == *operation)
-				.await)
-			.unwrap()["target"],
+				.find(|binding| binding["alias"] == *operation)
+				.unwrap()["target"],
 			serde_json::json!(QualifiedRef::builtin(NODE, operation))
 		);
 	}
@@ -1859,38 +1780,33 @@ fn only_the_delivery_conductor_binds_queue_wave_read() {
 
 	let validation = DefinitionValidation::new(Arc::new(Contracts));
 	let current = entries(&validation, NODE).unwrap();
-	let entry = crate::OutsideTx::test_root(async |outside| {
-		current
-			.iter()
-			.find(outside, |entry| entry.id == "aidash.queue_wave_read")
-			.await
-	})
-	.unwrap();
+	let entry = current
+		.iter()
+		.find(|entry| entry.id == "aidash.queue_wave_read")
+		.unwrap();
 	assert_eq!(entry.config["provider"], "core.conductor@1");
 	assert_eq!(entry.config["operation"], "queue_wave_read");
 
 	let [_, current_conductor] = conductor::definitions(NODE).unwrap();
 	assert_eq!(
-		crate::OutsideTx::test_root(async |outside| current_conductor.config["bindings"]
+		current_conductor.config["bindings"]
 			.as_array()
 			.unwrap()
 			.iter()
-			.find(outside, |binding| binding["alias"] == "queue_wave_read")
-			.await)
-		.unwrap()["target"],
+			.find(|binding| binding["alias"] == "queue_wave_read")
+			.unwrap()["target"],
 		serde_json::json!(QualifiedRef::builtin(NODE, "queue_wave_read"))
 	);
 
 	let [_, ask_conductor] =
 		conductor::definitions_for_version(NODE, conductor::ASK_VERIFICATION_VERSION).unwrap();
 	assert_eq!(
-		crate::OutsideTx::test_root(async |outside| ask_conductor.config["bindings"]
+		ask_conductor.config["bindings"]
 			.as_array()
 			.unwrap()
 			.iter()
-			.find(outside, |binding| binding["alias"] == "queue_wave_read")
-			.await)
-		.unwrap()["target"],
+			.find(|binding| binding["alias"] == "queue_wave_read")
+			.unwrap()["target"],
 		serde_json::json!(QualifiedRef::builtin(NODE, "queue_wave_read"))
 	);
 
@@ -1992,23 +1908,21 @@ async fn topology_migration_tools_bump_to_1_3_0_and_preserve_prior_pinned_declar
 		.unwrap();
 	for id in ["aidash.topology_check", "aidash.topology_apply"] {
 		assert_eq!(
-			crate::OutsideTx::test_root(async |outside| prior_conductor.config["bindings"]
+			prior_conductor.config["bindings"]
 				.as_array()
 				.unwrap()
 				.iter()
-				.find(outside, |b| b["target"]["id"] == id)
-				.await)
-			.unwrap()["target"]["version"],
+				.find(|b| b["target"]["id"] == id)
+				.unwrap()["target"]["version"],
 			"1.2.0"
 		);
 		assert_eq!(
-			crate::OutsideTx::test_root(async |outside| current_conductor.config["bindings"]
+			current_conductor.config["bindings"]
 				.as_array()
 				.unwrap()
 				.iter()
-				.find(outside, |b| b["target"]["id"] == id)
-				.await)
-			.unwrap()["target"]["version"],
+				.find(|b| b["target"]["id"] == id)
+				.unwrap()["target"]["version"],
 			"1.3.0"
 		);
 	}

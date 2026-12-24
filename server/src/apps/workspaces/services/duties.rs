@@ -2139,7 +2139,7 @@ pub async fn agent_tool(
 		None
 	} else {
 		crate::apps::identity::repositories::execution::Grants { store }
-			.grant(run.id)
+			.grant(outside, run.id)
 			.await?
 	};
 	let person =

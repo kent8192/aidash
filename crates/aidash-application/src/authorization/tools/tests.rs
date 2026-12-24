@@ -336,26 +336,23 @@ async fn authorize(
 	call: &ToolCall,
 ) -> Result<()> {
 	let contract = aidash_domain::tool::builtin_contract(&call.name).or_else(|| {
-		crate::OutsideTx::test_root(async |outside| {
-			config
-				.tools
-				.iter()
-				.enumerate()
-				.find(outside, |(index, _)| call.name == format!("plugin_{index}"))
-				.await
-		})
-		.map(|(_, reference)| {
-			ToolContract::registry(
-				reference.clone(),
-				&ToolConfig::Native {
-					operation: "echo".into(),
-					allowed_hosts: vec![],
-				},
-			)
-		})
+		config
+			.tools
+			.iter()
+			.enumerate()
+			.find(|(index, _)| call.name == format!("plugin_{index}"))
+			.map(|(_, reference)| {
+				ToolContract::registry(
+					reference.clone(),
+					&ToolConfig::Native {
+						operation: "echo".into(),
+						allowed_hosts: vec![],
+					},
+				)
+			})
 	});
 	let Some(contract) = contract else {
-		refresh(repository).await?;
+		crate::OutsideTx::test_root(async |outside| refresh(outside, repository).await).await?;
 		return Err(Error::Forbidden);
 	};
 	gate(repository, run, config, call, &contract).await
@@ -792,7 +789,9 @@ async fn remote_refresh_precedes_even_a_disabled_tool_flag(
 #[rstest]
 #[tokio::test]
 async fn local_refresh_has_no_authority_io(repository: Repository) {
-	refresh(&repository).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| refresh(outside, &repository).await)
+		.await
+		.unwrap();
 	assert!(repository.calls().is_empty());
 }
 #[rstest]

@@ -518,7 +518,7 @@ row)
 			.await
 			.map_err(|_| Error::Conflict("node is draining".into()))?
 			.value?;
-		wakes.deliver(outside, self);
+		wakes.deliver(self);
 		crate::apps::execution::repositories::inference::record_interruptions(&closed);
 		Ok(())
 	}

@@ -94,7 +94,7 @@ pub async fn details(
 	id: Uuid,
 ) -> Result<Details> {
 	repository.require_owner(outside, identity, id).await?;
-	let transaction = repository.status(id).await?;
+	let transaction = repository.status(outside, id).await?;
 	repository
 		.authorize(outside, identity, &transaction, "transaction.read")
 		.await?;
@@ -113,11 +113,11 @@ pub async fn abort(
 	id: Uuid,
 ) -> Result<Status> {
 	repository.require_owner(outside, identity, id).await?;
-	let state = repository.status(id).await?;
+	let state = repository.status(outside, id).await?;
 	repository
 		.authorize(outside, identity, &state, "transaction.abort")
 		.await?;
-	repository.status(id).await
+	repository.status(outside, id).await
 }
 
 pub async fn participants(
@@ -128,11 +128,12 @@ pub async fn participants(
 }
 
 pub async fn decision(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn ManagementRepository,
 	caller: Option<&str>,
 	id: Uuid,
 ) -> Result<Decision> {
-	let state = repository.status(id).await?;
+	let state = repository.status(outside, id).await?;
 	let manifest: Manifest = serde_json::from_value(state.manifest.clone())?;
 	if !manifest
 		.participants

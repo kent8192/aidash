@@ -143,7 +143,6 @@ impl VectorIndex for NoEffects {
 	}
 	async fn delete_point(
 		&self,
-		_outside: &mut crate::OutsideTx,
 		_: &aidash_domain::semantic::VectorConfig,
 		_: &str,
 		_: uuid::Uuid,
@@ -822,9 +821,8 @@ impl SemanticSearchScope for Scope<'_> {
 	}
 	async fn finish_search(
 		&mut self,
-		_outside: &mut crate::OutsideTx,
 		_: retrieval::PreparedSearch,
-		_: &[f32],
+		_: Vec<aidash_domain::semantic::Point>,
 	) -> Result<SearchResult> {
 		panic!("empty candidates must not query vectors")
 	}

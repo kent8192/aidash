@@ -334,9 +334,7 @@ impl WorkerAuthority {
 	) -> Result<Phase<'o>> {
 		let authority = self.clone();
 		let opening: BoxFuture<'static, _> = Box::pin(async move {
-			match crate::database::native::Open::with(outside, async || authority.open(&meta).await)
-				.await
-			{
+			match authority.open(&meta).await {
 				Ok(access) => (Ok(access), true),
 				Err(error) => {
 					let disposed = !is_unconfirmed_disposal(&error);
@@ -541,16 +539,13 @@ impl WorkerAuthority {
 	/// Run `work`, which may call a model or embedding provider, with no
 	/// transaction of this step open (ADR 0224). A call that held the lease holds
 	/// it again afterwards. `work` does not run if the lease cannot be ended.
-	pub(crate) async fn outside_transaction<F, T>(
+	pub(crate) async fn outside_transaction<T>(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
-		work: F,
-	) -> Result<T>
-	where
-		F: std::future::Future<Output = T>,
-	{
+		work: impl AsyncFnOnce(&mut aidash_application::OutsideTx) -> T,
+	) -> Result<T> {
 		let held = self.release().await.map_err(authority_gone_after_effect)?;
-		let output = work.await;
+		let output = work(&mut *outside).await;
 		if held {
 			self.rejoin(outside).await?;
 		}

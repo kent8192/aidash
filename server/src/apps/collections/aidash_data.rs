@@ -610,7 +610,7 @@ where
 		.iter()
 		.find(|kind| scope.require_aidash(**kind).is_err())
 	{
-		let _ = access.finish::<()>(Err(Error::Forbidden)).await;
+		let _ = access.finish::<()>(outside, Err(Error::Forbidden)).await;
 		audit_denial(
 			outside,
 			&f.store,
@@ -628,7 +628,7 @@ where
 	if let Some(ref node) = requested_parsed
 		&& scope.require_node(node).is_err()
 	{
-		let _ = access.finish::<()>(Err(Error::Forbidden)).await;
+		let _ = access.finish::<()>(outside, Err(Error::Forbidden)).await;
 		for kind in kinds {
 			audit_denial(
 				outside,
@@ -663,7 +663,7 @@ where
 			Err(Error::NotFound(_)) => continue,
 			Err(err) => {
 				let _ = access
-					.finish::<()>(Err(Error::Invalid("aborted".into())))
+					.finish::<()>(outside, Err(Error::Invalid("aborted".into())))
 					.await;
 				return Err(err);
 			}
@@ -690,7 +690,7 @@ where
 	}
 
 	if denied_requested {
-		let _ = access.finish::<()>(Err(Error::Forbidden)).await;
+		let _ = access.finish::<()>(outside, Err(Error::Forbidden)).await;
 		for kind in kinds {
 			audit_denial(
 				outside,
@@ -708,7 +708,7 @@ where
 		return Err(Error::Forbidden);
 	}
 	if requested_parsed.is_some() && readable.is_empty() {
-		let _ = access.finish::<()>(Err(Error::Forbidden)).await;
+		let _ = access.finish::<()>(outside, Err(Error::Forbidden)).await;
 		for kind in kinds {
 			audit_denial(
 				outside,
@@ -746,7 +746,7 @@ where
 		Ok(value) => access.finish(Ok(value)).await,
 		Err(err) => {
 			let _ = access
-				.finish::<()>(Err(Error::Invalid("aborted".into())))
+				.finish::<()>(outside, Err(Error::Invalid("aborted".into())))
 				.await;
 			Err(err)
 		}
@@ -2902,7 +2902,7 @@ pub async fn send_notification(
 	let recipient = access.identity.subject.clone();
 	let policy_revision = access.snapshot.revision;
 	if scope.require_notify().is_err() {
-		let _ = access.finish::<()>(Err(Error::Forbidden)).await;
+		let _ = access.finish::<()>(outside, Err(Error::Forbidden)).await;
 		audit_denial(
 			outside,
 			&f.store,
@@ -3134,7 +3134,7 @@ pub async fn load_run_for_version(
 	let subject = access.identity.subject.clone();
 	let policy_revision = access.snapshot.revision;
 	if scope.require_aidash(AidashDataKind::Runs).is_err() {
-		let _ = access.finish::<()>(Err(Error::Forbidden)).await;
+		let _ = access.finish::<()>(outside, Err(Error::Forbidden)).await;
 		audit_denial(
 			outside,
 			&f.store,
@@ -3245,7 +3245,7 @@ pub async fn load_run_for_version(
 		Ok(val) => access.finish(Ok(val)).await,
 		Err(err) => {
 			let _ = access
-				.finish::<()>(Err(Error::Invalid("aborted".into())))
+				.finish::<()>(outside, Err(Error::Invalid("aborted".into())))
 				.await;
 			Err(err)
 		}
@@ -3273,7 +3273,7 @@ pub async fn load_evidence_drive_versions(
 	let subject = access.identity.subject.clone();
 	let policy_revision = access.snapshot.revision;
 	if scope.require_aidash(AidashDataKind::Drive).is_err() {
-		let _ = access.finish::<()>(Err(Error::Forbidden)).await;
+		let _ = access.finish::<()>(outside, Err(Error::Forbidden)).await;
 		audit_denial(
 			outside,
 			&f.store,
@@ -3289,7 +3289,7 @@ pub async fn load_evidence_drive_versions(
 		return Err(Error::Forbidden);
 	}
 	if scope.require_node(&node_name).is_err() {
-		let _ = access.finish::<()>(Err(Error::Forbidden)).await;
+		let _ = access.finish::<()>(outside, Err(Error::Forbidden)).await;
 		audit_denial(
 			outside,
 			&f.store,
@@ -3404,7 +3404,7 @@ pub async fn load_evidence_drive_versions(
 		Ok(val) => access.finish(Ok(val)).await,
 		Err(err) => {
 			let _ = access
-				.finish::<()>(Err(Error::Invalid("aborted".into())))
+				.finish::<()>(outside, Err(Error::Invalid("aborted".into())))
 				.await;
 			Err(err)
 		}

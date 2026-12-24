@@ -598,10 +598,11 @@ async fn a_duty_condition_answers_the_same_on_a_read_a_list_and_events(mut scope
 	let streamed = event_threads(&mut scope, None).await.unwrap();
 	let mut read = vec![];
 	for id in [1, 2, 3, 4].map(Uuid::from_u128) {
-		scope.owner = crate::OutsideTx::test_root(async |outside| {
-			scope.rows.iter().find(outside, |(row, _)| *row == id).await
-		})
-		.map(|(_, owner)| owner.clone());
+		scope.owner = scope
+			.rows
+			.iter()
+			.find(|(row, _)| *row == id)
+			.map(|(_, owner)| owner.clone());
 		if allowed(&mut scope, id, "thread.read").await.unwrap() {
 			read.push(id);
 		}

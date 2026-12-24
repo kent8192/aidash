@@ -836,7 +836,7 @@ impl Executor<'_> {
 			.await
 			{
 				if let Some(reservation) = reservation {
-					reservation.abort().await?;
+					reservation.abort(outside).await?;
 				}
 				if !error.provider_dispatch_blocked() {
 					return Err(error);
@@ -873,7 +873,7 @@ impl Executor<'_> {
 				.await;
 			if let Err(error) = dispatched {
 				if let Some(reservation) = reservation {
-					reservation.abort().await?;
+					reservation.abort(outside).await?;
 				}
 				call.visibility.resume(outside).await?;
 				return Err(error);
@@ -888,7 +888,7 @@ impl Executor<'_> {
 					)
 					.await?;
 				if let Some(reservation) = reservation {
-					reservation.abort().await?;
+					reservation.abort(outside).await?;
 				}
 				call.visibility.resume(outside).await?;
 				return Err(error);
@@ -919,9 +919,9 @@ impl Executor<'_> {
 					retry: aidash_application::model_calls::PlanRetry,
 				},
 			}
-			let interruption_watch =
-				self.environment
-					.watch_inference_interruption(outside, run.id, i64::MAX);
+			let interruption_watch = self
+				.environment
+				.watch_inference_interruption(run.id, i64::MAX);
 			let task_scope = self.environment.capture_task_scope();
 			let step_times = timings::share();
 			let infer_provider = Arc::clone(&provider);
@@ -1038,7 +1038,7 @@ impl Executor<'_> {
 					Err(error) => match error.terminal_usage() {
 						Some(response) => reservation.settle(outside, response).await?,
 						None if matches!(outcome, UsageOutcome::Rejected { .. }) => {
-							reservation.abort().await?
+							reservation.abort(outside).await?
 						}
 						None => {}
 					},

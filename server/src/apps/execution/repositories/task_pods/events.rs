@@ -332,7 +332,7 @@ async fn end_task(
 ) -> Result<()> {
 	let layer = item.id;
 	let mut tx = store.control_pool.begin_with(outside, &scope()).await?;
-	let Some(rows) = lifecycle::load(&mut tx, layer).await? else {
+	let Some(rows) = lifecycle::load(&mut **tx, layer).await? else {
 		return Ok(());
 	};
 	if rows.layer.task_id != item.owner
@@ -345,7 +345,7 @@ async fn end_task(
 	}
 	let now = Utc::now();
 	let stop_at = stop_at(&mut **tx, rows.layer.task_id, now).await?;
-	lifecycle::apply_rows(&mut tx, rows, &Event::TaskEnded { stop_at }, now).await?;
+	lifecycle::apply_rows(&mut **tx, rows, &Event::TaskEnded { stop_at }, now).await?;
 	tx.commit().await?;
 	outbox::wake();
 	Ok(())
@@ -359,7 +359,7 @@ async fn end_stint(
 	item: Candidate,
 ) -> Result<()> {
 	let mut tx = store.control_pool.begin_with(outside, &scope()).await?;
-	let rows = lifecycle::load(&mut tx, item.owner).await?;
+	let rows = lifecycle::load(&mut **tx, item.owner).await?;
 	let Some(head) = crate::database::lock_order::queries::query_optional_model::<LayerStintEnd>(
 		&mut **tx,
 		crate::database::lock_order::LockResource::ExecutionLayerStintEnds,
@@ -390,7 +390,7 @@ async fn end_stint(
 			));
 		}
 		lifecycle::apply_rows(
-			&mut tx,
+			&mut **tx,
 			rows,
 			&Event::StintEnded { stint_id: head.id },
 			Utc::now(),

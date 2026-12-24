@@ -1846,7 +1846,6 @@ impl WorkerAuthority {
 		let mut access = self.under_lease(outside).await?;
 		let revision = access.snapshot.revision;
 		let prepared = Self::prepare_core_tool(
-			outside,
 			&mut access,
 			store,
 			run,
@@ -1880,13 +1879,14 @@ impl WorkerAuthority {
 										aidash_domain::ForbiddenReason::PolicyDenied,
 									)
 								},
-								async { work.execute(store, outside).await.map_err(Into::into) },
+								async |outside| {
+									work.execute(store, outside).await.map_err(Into::into)
+								},
 							)
 							.await?;
 						Self::remember_file_catalog(call.access_mut()?, run, Some(name)).await?;
 						let mut access = Access::under_lease(call.access()?).await?;
 						let prepared = Self::prepare_core_tool(
-							outside,
 							&mut access,
 							store,
 							run,
@@ -2164,13 +2164,14 @@ impl WorkerAuthority {
 			{
 				return Err(Error::Forbidden);
 			}
+			let tenant = access.identity.tenant.clone();
 			let mut report = findings_source(&mut access, run.thread_id, target).await?;
 			if let Some(findings) = findings {
 				HumanRequest::require_active_run(access.tx.as_mut(), run.id).await?;
 				report.findings = Some(
 					external_agent_history::save_findings(
 						&mut access.tx,
-						&access.identity.tenant,
+						&tenant,
 						target.run_id,
 						target.exchange_id,
 						findings,
@@ -2720,11 +2721,12 @@ impl WorkerAuthority {
 						&mut call,
 						store,
 						|| Error::Forbidden,
-						external_agent_materials::scratch_files(outside, &pod, &roots),
+						async |outside| {
+							external_agent_materials::scratch_files(outside, &pod, &roots).await
+						},
 					)
 					.await?;
 				crate::apps::execution::repositories::operations::pods::recheck_attachment_space(
-					outside,
 					store,
 					call.access_mut()?,
 					&run.metadata(),
@@ -3110,7 +3112,7 @@ impl WorkerAuthority {
 							&mut call,
 							store,
 							|| Error::Forbidden,
-							async { Ok(embed.embed(outside).await.map_err(Error::from)) },
+							async |outside| Ok(embed.embed(outside).await.map_err(Error::from)),
 						)
 						.await?;
 					let mut access = Access::under_lease(call.access()?).await?;
@@ -3162,7 +3164,9 @@ impl WorkerAuthority {
 										aidash_domain::ForbiddenReason::PolicyDenied,
 									)
 								},
-								async { fetch.execute(store, outside).await.map_err(Into::into) },
+								async |outside| {
+									fetch.execute(store, outside).await.map_err(Into::into)
+								},
 							)
 							.await?;
 						fetched = Some(bytes);
@@ -3181,8 +3185,7 @@ impl WorkerAuthority {
 					{
 						return Err(fresh.abandon(Error::Forbidden).await);
 					}
-					crate::apps::drives::tools::invoke(outside, store, fresh, run, name, input, key)
-						.await
+					crate::apps::drives::tools::publish(store, fresh, run, input, key).await
 				}
 				.await
 			} else if name == "drive_copy" {
@@ -3221,10 +3224,7 @@ impl WorkerAuthority {
 			} else {
 				match Access::under_lease(call.access()?).await {
 					Ok(access) => {
-						crate::apps::drives::tools::invoke(
-							outside, store, access, run, name, input, key,
-						)
-						.await
+						crate::apps::drives::tools::invoke(store, access, run, name, input).await
 					}
 					Err(error) => Err(error),
 				}
@@ -3246,7 +3246,6 @@ impl WorkerAuthority {
 	/// The part of a core tool's call that works in the transaction of `access`,
 	/// which the caller ends with the result.
 	async fn prepare_core_tool(
-		outside: &mut aidash_application::OutsideTx,
 		access: &mut Access,
 		store: &Store,
 		run: &Run,
@@ -3262,8 +3261,7 @@ impl WorkerAuthority {
 			run.thread_id,
 		)
 		.await?;
-		crate::capabilities::service::invoke(outside, store, access, run, name, input, key, drawn)
-			.await
+		crate::capabilities::service::invoke(store, access, run, name, input, key, drawn).await
 	}
 
 	/// A refreshed outer lease must remember the current Catalog entries before
@@ -3340,7 +3338,7 @@ impl WorkerAuthority {
 				outer,
 				store,
 				|| Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied),
-				async {
+				async |outside| {
 					render
 						.run(store, outside, &tenant)
 						.await
@@ -3372,7 +3370,7 @@ impl WorkerAuthority {
 				outer,
 				store,
 				|| Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied),
-				async {
+				async |outside| {
 					work.into_work()
 						.run(outside, store)
 						.await
@@ -3428,7 +3426,7 @@ impl WorkerAuthority {
 		outer: &mut ToolBatchLease,
 		store: &Store,
 		policy_changed: impl FnOnce() -> Error,
-		wait: impl std::future::Future<Output = aidash_application::Result<T>>,
+		wait: impl AsyncFnOnce(&mut aidash_application::OutsideTx) -> aidash_application::Result<T>,
 	) -> Result<(T, VisibilityEpoch)> {
 		let (identity, subjects, policy_revision) = {
 			let access = outer.access()?;
@@ -3439,7 +3437,7 @@ impl WorkerAuthority {
 			)
 		};
 		outer.release().await?;
-		let result = wait.await;
+		let result = wait(&mut *outside).await;
 		// Settlement rechecks already-admitted work (ADR 0121).
 		let visibility = VisibilityEpoch::begin_for(outside, store, "tool")
 			.await
@@ -3487,7 +3485,6 @@ impl WorkerAuthority {
 			let request = loop {
 				let mut access = Access::under_lease(call.access()?).await?;
 				let prepared = Self::prepare_core_tool(
-					outside,
 					&mut access,
 					store,
 					run,
@@ -3509,9 +3506,10 @@ impl WorkerAuthority {
 								outside,
 								&mut call,
 								store,
-								run,
 								|| scratch_policy_changed(run.id, name).into(),
-								async { work.execute(store, outside).await.map_err(Into::into) },
+								async |outside| {
+									work.execute(store, outside).await.map_err(Into::into)
+								},
 							)
 							.await?;
 						visibility = epoch;
@@ -3528,9 +3526,8 @@ impl WorkerAuthority {
 					outside,
 					&mut call,
 					store,
-					run,
 					|| scratch_policy_changed(run.id, name).into(),
-					request.execute(outside, &metadata),
+					async |outside| request.execute(outside, &metadata).await,
 				)
 				.await?;
 			Self::remember_file_catalog(call.access_mut()?, run, Some(name)).await?;
@@ -4439,7 +4436,7 @@ impl WorkerAuthority {
 				candidate_authority = Some(required);
 			}
 			let message_limit = if matches!(command, Command::Message { .. }) {
-				f.run_message_limit(outside, &creator).await?
+				f.message_limit_in(&mut **lease.tx, &creator).await?
 			} else {
 				0
 			};
@@ -5313,7 +5310,7 @@ impl Guard {
 			}
 		};
 		let mounted = async {
-			let placed = admitted.place(store).await?;
+			let placed = admitted.place(outside, store).await?;
 			let pod = placed.context();
 			aidash_application::capabilities::pod::try_ensure_staged(
 				outside,
@@ -5884,7 +5881,7 @@ impl Guard {
 				&mut call,
 				store,
 				|| Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied),
-				async {
+				async |outside| {
 					checked
 						.check(store, outside, &tenant, handles)
 						.await
@@ -6252,7 +6249,7 @@ impl WorkerAuthority {
 					&mut call,
 					store,
 					|| Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied),
-					async {
+					async |outside| {
 						let mut attachments = Vec::with_capacity(paths.len());
 						for path in paths.iter().rev() {
 							let file = deliverables::attachment_file(outside, &pod, path).await?;
@@ -6265,8 +6262,7 @@ impl WorkerAuthority {
 					},
 				)
 				.await?;
-			pods::recheck_attachment_space(outside, store, call.access_mut()?, &metadata, &pod)
-				.await?;
+			pods::recheck_attachment_space(store, call.access_mut()?, &metadata, &pod).await?;
 			Ok(attachments)
 		}
 		.await;
@@ -6356,7 +6352,7 @@ impl WorkerAuthority {
 					&mut call,
 					store,
 					|| Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied),
-					async {
+					async |outside| {
 						deliverables::stage_attachments(
 							store,
 							outside,
@@ -6374,22 +6370,15 @@ impl WorkerAuthority {
 			if home.is_some_and(|home| !home.local()) {
 				// The Home checks its Grant, but only the receiver can verify the
 				// Pod that supplied these files after the Runner wait.
-				pods::recheck_attachment_space(
-					outside,
-					store,
-					call.access_mut()?,
-					&run.metadata(),
-					&pod,
-				)
-				.await?;
+				pods::recheck_attachment_space(store, call.access_mut()?, &run.metadata(), &pod)
+					.await?;
 				return Ok(Attached::ForHome { tenant, staged });
 			}
 			let mut access = Access::under_lease(call.access()?).await?;
 			let result = async {
 				let thread = access.thread(run.thread_id).await?;
 				access.require(&thread, "message.create").await?;
-				pods::recheck_attachment_space(outside, store, &mut access, &run.metadata(), &pod)
-					.await?;
+				pods::recheck_attachment_space(store, &mut access, &run.metadata(), &pod).await?;
 				let mut ids = Vec::with_capacity(staged.len());
 				let sender = run.executor_subject(store.deployment.as_str());
 				for attachment in staged {

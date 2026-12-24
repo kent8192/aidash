@@ -122,7 +122,7 @@ impl ReceiverRepository for Repository<'_> {
 		access.set_node(self.node.clone());
 		Ok(Box::new(Scope {
 			store: &self.federation.store,
-			access,
+			access: access.detach(),
 			node: &self.node,
 		}))
 	}

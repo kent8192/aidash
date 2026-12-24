@@ -454,16 +454,14 @@ impl AuthorityRepository for Repository {
 		Some(&self.node)
 	}
 	async fn node_tenant(&self, node: &str) -> Result<Option<String>> {
-		Ok(crate::OutsideTx::test_root(async |outside| {
-			self.state
-				.lock()
-				.unwrap()
-				.tenants
-				.iter()
-				.find(outside, |(address, _)| address == node)
-				.await
-		})
-		.map(|(_, tenant)| tenant.clone()))
+		Ok(self
+			.state
+			.lock()
+			.unwrap()
+			.tenants
+			.iter()
+			.find(|(address, _)| address == node)
+			.map(|(_, tenant)| tenant.clone()))
 	}
 	fn validate(&self, manifest: &Manifest) -> Result<()> {
 		manifest.validate::<Error>()
@@ -837,9 +835,15 @@ async fn immutable_owner_survives_rotation_but_reads_use_the_current_credential(
 	let mut identity = principal(&origin);
 	identity.credential_id = Uuid::from_u128(99);
 	assert_eq!(
-		require_owner(&repository, &identity, manifest.id)
-			.await
-			.unwrap(),
+		crate::OutsideTx::test_root(async |outside| require_owner(
+			outside,
+			&repository,
+			&identity,
+			manifest.id
+		)
+		.await)
+		.await
+		.unwrap(),
 		origin
 	);
 	crate::OutsideTx::test_root(async |outside| {
@@ -868,7 +872,14 @@ async fn immutable_owner_survives_rotation_but_reads_use_the_current_credential(
 	assert!(!calls.iter().any(|call| call == "abort"));
 	identity.subject = "other".into();
 	assert!(matches!(
-		require_owner(&repository, &identity, manifest.id).await,
+		crate::OutsideTx::test_root(async |outside| require_owner(
+			outside,
+			&repository,
+			&identity,
+			manifest.id
+		)
+		.await)
+		.await,
 		Err(Error::NotFound(_))
 	));
 }

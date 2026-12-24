@@ -147,7 +147,7 @@ async fn create_managed_webhook(
 			// Refused with its trigger: nothing will name this secret.
 			Ok(None) => store.delete(outside, &tenant, trigger_id).await,
 			Ok(Some(published)) if published.as_ref() != Some(&version) => {
-				store.destroy(&tenant, trigger_id, &version).await
+				store.destroy(outside, &tenant, trigger_id, &version).await
 			}
 			Ok(Some(_)) => Ok(()),
 			Err(error) => Err(error.into()),
@@ -238,7 +238,7 @@ async fn replace_managed_webhook_secret(
 			match published {
 				Ok(None) => store.delete(outside, &tenant, trigger_id).await,
 				Ok(Some(published)) if published.as_ref() != Some(&version) => {
-					store.destroy(&tenant, trigger_id, &version).await
+					store.destroy(outside, &tenant, trigger_id, &version).await
 				}
 				Ok(Some(_)) => Ok(()),
 				Err(error) => Err(error.into()),
@@ -671,7 +671,7 @@ pub(crate) async fn receive(
 		let valid = match webhook_store(f)? {
 			WebhookSecrets::Postgres(store) => {
 				store
-					.verify_webhook(&tenant, trigger.id, body, signature)
+					.verify_webhook(outside, &tenant, trigger.id, body, signature)
 					.await?
 			}
 			WebhookSecrets::Managed(store) => {
@@ -862,7 +862,7 @@ pub async fn notify(
 	// Refuse an oversized event before anything leaves this Node.
 	events::node_event_payload(&target, input.payload.clone())?;
 	let grant = crate::apps::identity::repositories::execution::Grants { store: &f.store }
-		.grant(run.id)
+		.grant(outside, run.id)
 		.await?
 		.ok_or(Error::Forbidden)?;
 	let person = crate::apps::identity::repositories::oauth_connections::owner_of_run(
@@ -973,7 +973,7 @@ async fn with_caller_access<T>(
 		)));
 	}
 	let grant = crate::apps::identity::repositories::execution::Grants { store: &f.store }
-		.grant(run.id)
+		.grant(outside, run.id)
 		.await?
 		.ok_or(Error::Forbidden)?;
 	let person = crate::apps::identity::repositories::oauth_connections::owner_of_run(
@@ -2267,7 +2267,7 @@ pub async fn book(
 		));
 	}
 	let grant = crate::apps::identity::repositories::execution::Grants { store }
-		.grant(run.id)
+		.grant(outside, run.id)
 		.await?
 		.ok_or(Error::Forbidden)?;
 	let person =

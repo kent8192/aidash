@@ -50,13 +50,16 @@ pub async fn process(
 	let authority = &authority;
 	let mut image = None;
 	let mut image_reads = 0;
+	let mut checked = None;
+	let mut point_checks = 0;
 	let phase = loop {
 		let read = image.take();
+		let point = checked.take();
 		let prepared =
 			match with_indexing_restore(repository, outside, thread, authority, |scope, _within| {
 				Box::pin(async move {
 					scope.durable();
-					prepare_index(outside, scope, vector, thread, id, authority, read).await
+					prepare_index(scope, vector, thread, id, authority, read, point).await
 				})
 			})
 			.await
@@ -84,6 +87,26 @@ pub async fn process(
 				image_reads += 1;
 				let bytes = repository.read_image(outside, &planned).await;
 				image = Some(ReadImage { planned, bytes });
+			}
+			// The point changes while it is looked up only if the entry is
+			// indexed again. The entry stays due for the next sweep.
+			PreparedIndexOutcome::CheckPoint(..) if point_checks == POINT_CHECKS => {
+				return Ok(true);
+			}
+			PreparedIndexOutcome::CheckPoint(point, read) => {
+				point_checks += 1;
+				let present = vector
+					.present(
+						outside,
+						&point.vector,
+						&point.collection,
+						&point.tenant,
+						&[point.id],
+					)
+					.await
+					.unwrap_or(false);
+				image = read;
+				checked = Some(CheckedPoint { point, present });
 			}
 		}
 	};
@@ -126,6 +149,8 @@ pub async fn process(
 
 /// How often one indexing attempt reads an image that keeps changing.
 const IMAGE_READS: usize = 3;
+/// How often one indexing attempt looks up a point that keeps changing.
+const POINT_CHECKS: usize = 3;
 
 /// What reading a planned image's bytes returned.
 struct ReadImage {
@@ -133,9 +158,27 @@ struct ReadImage {
 	bytes: Result<Vec<u8>>,
 }
 
+/// A physical point an entry relies on.
+#[derive(PartialEq)]
+struct IndexedPoint {
+	vector: aidash_domain::semantic::VectorConfig,
+	collection: String,
+	tenant: String,
+	id: Uuid,
+}
+
+/// Whether the vector backend holds the point, looked up with no transaction open.
+struct CheckedPoint {
+	point: IndexedPoint,
+	present: bool,
+}
+
 enum PreparedIndexOutcome {
 	/// The entry's image must be read before the entry can be prepared.
 	ReadImage(PlannedImage),
+	/// The entry's point must be looked up before the entry can be prepared.
+	/// Carries back the image read for it, if any.
+	CheckPoint(IndexedPoint, Option<ReadImage>),
 	Ready(Box<PreparedIndex>),
 	Handled,
 	Skipped,
@@ -151,17 +194,17 @@ struct PreparedIndex {
 
 enum IndexContent {
 	Text(String),
-	Image(IndexImage),
+	Image(PlannedImage, IndexImage),
 }
 
 async fn prepare_index(
-	outside: &mut crate::OutsideTx,
 	scope: &mut dyn SemanticIndexingSession,
 	vector: &dyn VectorIndex,
 	thread: Uuid,
 	id: Uuid,
 	authority: &Value,
 	read: Option<ReadImage>,
+	checked: Option<CheckedPoint>,
 ) -> Result<PreparedIndexOutcome> {
 	let thread_allowed = match scope.thread_write(thread).await {
 		Ok(()) => true,
@@ -194,9 +237,10 @@ async fn prepare_index(
 								.is_ok_and(|size| size <= spec.max_image_bytes) =>
 					{
 						match read {
-							Some(read) if read.planned == planned => {
-								read.bytes.map(|bytes| Some(planned.with_bytes(bytes)))
-							}
+							Some(read) if read.planned == planned => read.bytes.map(|bytes| {
+								let image = planned.with_bytes(bytes);
+								Some((planned, image))
+							}),
 							_ => return Ok(PreparedIndexOutcome::ReadImage(planned)),
 						}
 					}
@@ -217,7 +261,7 @@ async fn prepare_index(
 					Err(error) => Err(error),
 				};
 				match image {
-					Ok(image) => image.map(IndexContent::Image),
+					Ok(image) => image.map(|(planned, image)| IndexContent::Image(planned, image)),
 					Err(
 						Error::Forbidden
 						| Error::ForbiddenBecause(_)
@@ -272,23 +316,34 @@ async fn prepare_index(
 	};
 	let digest = match &content {
 		IndexContent::Text(text) => indexing::content_digest(text),
-		IndexContent::Image(image) => image.digest(),
+		IndexContent::Image(_, image) => image.digest(),
 	};
 	let old = scope.point(entry.point_id).await?;
-	if indexing::has_current_point(&entry, &old, &digest)
-		&& vector
-			.present(
-				outside,
-				&spec.vector,
-				&plan.collection,
-				&plan.tenant,
-				&[entry.point_id],
-			)
-			.await
-			.unwrap_or(false)
-	{
-		scope.defer(id).await?;
-		return Ok(PreparedIndexOutcome::Handled);
+	if indexing::has_current_point(&entry, &old, &digest) {
+		let point = IndexedPoint {
+			vector: spec.vector.clone(),
+			collection: plan.collection.clone(),
+			tenant: plan.tenant.clone(),
+			id: entry.point_id,
+		};
+		match checked {
+			Some(checked) if checked.point == point => {
+				if checked.present {
+					scope.defer(id).await?;
+					return Ok(PreparedIndexOutcome::Handled);
+				}
+			}
+			_ => {
+				let read = match content {
+					IndexContent::Text(_) => None,
+					IndexContent::Image(planned, image) => Some(ReadImage {
+						planned,
+						bytes: Ok(image.bytes),
+					}),
+				};
+				return Ok(PreparedIndexOutcome::CheckPoint(point, read));
+			}
+		}
 	}
 	if indexing::needs_new_point(&old, &digest) {
 		entry = scope.rotate(id, Uuid::new_v4()).await?;
@@ -308,7 +363,7 @@ async fn prepare_index(
 	let pending = async {
 		match &content {
 			IndexContent::Text(text) => indexing::validate_text(text, spec.max_input_bytes)?,
-			IndexContent::Image(image) => image.input().validate(&spec.embedding)?,
+			IndexContent::Image(_, image) => image.input().validate(&spec.embedding)?,
 		}
 		vector
 			.ensure_collection(&spec.vector, &plan.collection, spec.embedding.dimensions)
@@ -317,7 +372,7 @@ async fn prepare_index(
 			IndexContent::Text(text) => {
 				scope.prepare_embed(thread, &spec.embedding, text, id).await
 			}
-			IndexContent::Image(image) => {
+			IndexContent::Image(_, image) => {
 				scope
 					.prepare_embed_image(thread, &spec.embedding, image, id)
 					.await
@@ -473,7 +528,7 @@ pub async fn cleanup(
 			Box::pin(async move {
 				if let Some((collection, config)) = scope.lock_point(id).await? {
 					let failure = vector
-						.delete_point(outside, &config, &collection, id)
+						.delete_point(&config, &collection, id)
 						.await
 						.is_err()
 						.then_some("vector deletion failed; retry scheduled");

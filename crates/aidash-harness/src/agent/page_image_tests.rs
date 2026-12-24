@@ -454,7 +454,7 @@ impl ExecutionHome for HarnessBackend {
 		let inputs = self.0.inputs.lock().unwrap();
 		let input = inputs
 			.iter()
-			.find(outside, |input| input.message_id == Some(id))
+			.find(|input| input.message_id == Some(id))
 			.expect("run input");
 		Ok(json!(Message {
 			causing_event: None,
@@ -913,7 +913,6 @@ impl ExecutionEnvironment for HarnessBackend {
 	}
 	async fn wait_for_inference_interruption(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
 		_: Uuid,
 		_: i64,
 	) -> Result<InferenceInterruption> {
@@ -921,7 +920,6 @@ impl ExecutionEnvironment for HarnessBackend {
 	}
 	fn watch_inference_interruption(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
 		_: Uuid,
 		_: i64,
 	) -> std::pin::Pin<

@@ -62,9 +62,23 @@ struct BrokerSource {
 #[async_trait]
 impl SecretRouteSource for BrokerSource {
 	async fn route(&self) -> Result<SecretRoute> {
-		self.service
-			.brokered_route_for(&self.owner, &self.resource, self.id, self.call.clone())
-			.await
+		// Like `bearer`, a transport asks for this from inside its call.
+		let (service, owner, resource, id, call) = (
+			self.service.clone(),
+			self.owner.clone(),
+			self.resource.clone(),
+			self.id,
+			self.call.clone(),
+		);
+		crate::database::provider_io::try_isolated_root(move |outside| {
+			Box::pin(async move {
+				service
+					.brokered_route_for(outside, &owner, &resource, id, call)
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Unavailable("connection lookup draining".into()))?
 	}
 	async fn invalidate(&self) {
 		let _ = self.service.invalidate(&self.owner, &self.resource).await;
@@ -91,7 +105,7 @@ pub(crate) async fn connection(
 	{
 		return Err(Error::Forbidden);
 	}
-	let auth = for_owner(store, &owner, resource, call).await?;
+	let auth = for_owner(outside, store, &owner, resource, call).await?;
 	let (CallSecret::Connection { record, .. } | CallSecret::BrokeredConnection { record, .. }) =
 		&auth
 	else {
@@ -105,6 +119,7 @@ pub(crate) async fn connection(
 
 /// Home-side dispatch already verified the authoritative grant's chain-root person.
 pub(crate) async fn for_owner(
+	outside: &mut aidash_application::OutsideTx,
 	store: &crate::store::Store,
 	owner: &Owner,
 	resource: &str,
@@ -116,7 +131,7 @@ pub(crate) async fn for_owner(
 	let id = if service.calls.is_some() {
 		service.brokered_connection(owner, &resource).await?
 	} else {
-		service.bearer(owner, &resource).await?.connection
+		service.bearer(outside, owner, &resource).await?.connection
 	};
 	let record = ConnectionRecord {
 		id,

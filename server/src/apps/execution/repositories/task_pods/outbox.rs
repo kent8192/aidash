@@ -294,7 +294,7 @@ async fn claim(
 	}
 	let command: Command = serde_json::from_value(row.command.0.clone())?;
 	if let Some(layer) = row.layer_id {
-		let rows = lifecycle::load(&mut tx, layer).await?;
+		let rows = lifecycle::load(&mut **tx, layer).await?;
 		if matches!(command, Command::DeleteVolume { .. })
 			&& lifecycle::deletion_generation(&row).is_none()
 		{
@@ -1196,7 +1196,6 @@ async fn stage_snapshot(
 			let reserved = staging::reserve(
 				&runtime,
 				&pool, outside,
-				outside,
 				&tenant,
 				staging::Purpose::Snapshot,
 				layer_id,

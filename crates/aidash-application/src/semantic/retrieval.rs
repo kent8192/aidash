@@ -321,19 +321,9 @@ async fn prepare_reads(
 		incomplete,
 	})
 }
-pub async fn finish(
-	outside: &mut crate::OutsideTx,
-	backend: &dyn VectorIndex,
-	scope: &mut dyn SemanticRetrievalSession,
-	prepared: PreparedSearch,
-	vector: &[f32],
-	strict: bool,
-) -> Result<SearchResult> {
-	let points = query_points(outside, backend, &prepared, vector, strict).await?;
-	finish_with_points(scope, prepared, points, strict).await
-}
-
-async fn query_points(
+/// Rank `prepared`'s candidates with no transaction open. [`finish`] decides
+/// again on every point under the caller's lease.
+pub async fn query_points(
 	outside: &mut crate::OutsideTx,
 	backend: &dyn VectorIndex,
 	prepared: &PreparedSearch,
@@ -367,7 +357,7 @@ async fn query_points(
 	Ok(points)
 }
 
-async fn finish_with_points(
+pub async fn finish(
 	scope: &mut dyn SemanticRetrievalSession,
 	prepared: PreparedSearch,
 	points: Vec<aidash_domain::semantic::Point>,
@@ -729,7 +719,7 @@ async fn search_or_outage(
 					return Ok(found(prepared.result));
 				}
 				let max_image_bytes = prepared.spec.max_image_bytes;
-				let result = finish_with_points(scope, prepared, points, false).await?;
+				let result = finish(scope, prepared, points, false).await?;
 				if let (Some(attachment), Some((selected, _))) = (&input.attachment, selected_image)
 				{
 					recheck_image(scope, thread, attachment, max_image_bytes, selected).await?;

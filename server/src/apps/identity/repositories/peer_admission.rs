@@ -1141,7 +1141,7 @@ impl PeerAdmissionRecords for Repository<'_> {
 		Records {
 			store: &self.runtime.store,
 		}
-		.record(id)
+		.record(outside, id)
 		.await
 	}
 	async fn description(

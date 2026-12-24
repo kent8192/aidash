@@ -585,7 +585,7 @@ async fn crashed_worker_needs_a_decision_but_a_late_receipt_prevents_dispatch(
 			TENANT,
 			build,
 			part(&entry, &owner, 0),
-			|_| async { Err(aidash_application::Error::Forbidden) },
+			async |_, _| Err(aidash_application::Error::Forbidden),
 		)
 		.await
 	})
@@ -597,7 +597,7 @@ async fn crashed_worker_needs_a_decision_but_a_late_receipt_prevents_dispatch(
 	// running its error path. A second process sees the committed intent.
 	let (sent, receipt) = tokio::sync::oneshot::channel();
 	let late = tokio::select! {
-		result=test_root(async |outside| paid::run(outside, &f.store,TENANT,build,part(&entry,&owner,0),|dispatch|async move {
+		result=test_root(async |outside| paid::run(outside, &f.store,TENANT,build,part(&entry,&owner,0),async move |_outside, paid::Attempt(dispatch)| {
 			dispatch.begin(None).await?;
 			assert!(sent.send(dispatch).is_ok());
 			std::future::pending().await
@@ -642,7 +642,7 @@ async fn crashed_worker_needs_a_decision_but_a_late_receipt_prevents_dispatch(
 			TENANT,
 			build,
 			part(&entry, &owner, 1),
-			|_| async { panic!("started another paid operation while paused") }
+			async |_, _| { panic!("started another paid operation while paused") }
 		)
 		.await)
 		.await
@@ -668,7 +668,7 @@ async fn crashed_worker_needs_a_decision_but_a_late_receipt_prevents_dispatch(
 			TENANT,
 			build,
 			part(&entry, &owner, 0),
-			|_| async { panic!("late result must be reused") },
+			async |_, _| panic!("late result must be reused"),
 		)
 		.await
 	})
@@ -701,7 +701,7 @@ async fn a_receipt_that_ended_without_confirmation_is_not_followed_by_a_write(
 			TENANT,
 			paid::Build::Drive(request.id),
 			part(&entry, &owner, 0),
-			|dispatch| async move {
+			async move |_outside, paid::Attempt(dispatch)| {
 				crate::database::run_owner(crate::database::run_root(async |outside| {
 					dispatch.begin(Some(&mut *outside)).await?;
 					let mut held = pool.begin().await.unwrap();
@@ -832,7 +832,7 @@ async fn competing_senders_cannot_spend_the_same_approval_twice(
 			TENANT,
 			build,
 			part(&entry, &owner, 0),
-			|dispatch| async move {
+			async move |_outside, paid::Attempt(dispatch)| {
 				dispatch.begin(None).await?;
 				dispatch.withdraw(None).await?;
 				Err(aidash_application::Error::Forbidden)
@@ -1061,12 +1061,13 @@ async fn switch_decline_does_not_clear_ambiguity_for_the_same_target_in_a_new_re
 		portion: paid::Portion::thread(&embedding_key(&target), &thread_entry, "cars"),
 	};
 	assert!(
-		test_root(
-			async |outside| paid::run_index(outside, &f.store, Some(thread), |_| async {
-				panic!("Thread work crossed the Drive pause")
-			})
-			.await
+		test_root(async |outside| paid::run_index(
+			outside,
+			&f.store,
+			Some(thread),
+			async |_, _| { panic!("Thread work crossed the Drive pause") }
 		)
+		.await)
 		.await
 		.is_err()
 	);

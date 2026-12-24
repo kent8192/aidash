@@ -101,7 +101,7 @@ pub async fn reconcile(
 		if current.tenant() == admission.tenant.as_deref() {
 			continue;
 		}
-		aidash_server::authorization::sign_in::disable(f, admission.identity_id).await?;
+		aidash_server::authorization::sign_in::disable(outside, f, admission.identity_id).await?;
 		let (sql, values) = Query::update()
 			.table(Alias::new(GcipAdmission::table_name()))
 			.value(Alias::new("tenant"), current.tenant().map(str::to_owned))

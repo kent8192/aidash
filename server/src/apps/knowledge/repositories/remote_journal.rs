@@ -209,10 +209,8 @@ impl JournalRepository for Repository<'_> {
 		})
 	}
 	async fn bound(&self, outside: &mut aidash_application::OutsideTx, id: Uuid) -> Result<State> {
-		let result: NativeResult<Record> = run_settlement(
-			"remote_journal_bound",
-			SETTLE_POLICY,
-			|deadline| async move {
+		let result: NativeResult<Record> =
+			leased_settlement::settle!("remote_journal_bound", SETTLE_POLICY, |deadline| async {
 				if deadline.remaining_lock_timeout().is_none() {
 					return Err(NativeError::SweepBusy("remote_journal_bound"));
 				}
@@ -229,10 +227,8 @@ impl JournalRepository for Repository<'_> {
 				.await?
 				.ok_or(NativeError::Forbidden)?;
 				Ok(record)
-			},
-		)
-		.await
-		.map_err(SettlementError::into_error);
+			},)
+			.map_err(SettlementError::into_error);
 		result.map(Into::into).map_err(Into::into)
 	}
 	async fn expire_cached(
@@ -241,10 +237,10 @@ impl JournalRepository for Repository<'_> {
 		id: Uuid,
 		fence: i64,
 	) -> Result<()> {
-		let result: NativeResult<()> = run_settlement(
+		let result: NativeResult<()> = leased_settlement::settle!(
 			"remote_journal_expire_cached",
 			SETTLE_POLICY,
-			|deadline| async move {
+			|deadline| async {
 				if deadline.remaining_lock_timeout().is_none() {
 					return Err(NativeError::SweepBusy("remote_journal_expire_cached"));
 				}
@@ -271,7 +267,6 @@ impl JournalRepository for Repository<'_> {
 				Ok(())
 			},
 		)
-		.await
 		.map_err(SettlementError::into_error);
 		result.map_err(Into::into)
 	}

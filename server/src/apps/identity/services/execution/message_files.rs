@@ -307,6 +307,7 @@ impl SendPhases for Local<'_> {
 			return Err(Error::Conflict("RUN_NOT_ACTIVE".into()));
 		}
 		let unchanged = task_pods::unchanged(
+			outside,
 			self.store,
 			&admitted.tenant,
 			self.run.task_id,

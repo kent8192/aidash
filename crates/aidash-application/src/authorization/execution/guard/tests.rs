@@ -103,18 +103,15 @@ impl Scope {
 		{
 			return served.clone();
 		}
-		let mut entry = crate::OutsideTx::test_root(async |outside| {
-			self.snapshot
-				.definitions
-				.iter()
-				.find(outside, |d| {
-					d.identity.registry_deployment == self.node_id()
-						&& d.identity.local() == *reference
-				})
-				.await
-		})
-		.map(|d| d.definition.clone())
-		.unwrap_or_else(|| crate::test_support::entry(&reference.id, "agent", json!({})));
+		let mut entry = self
+			.snapshot
+			.definitions
+			.iter()
+			.find(|d| {
+				d.identity.registry_deployment == self.node_id() && d.identity.local() == *reference
+			})
+			.map(|d| d.definition.clone())
+			.unwrap_or_else(|| crate::test_support::entry(&reference.id, "agent", json!({})));
 		if self.changed.as_deref() == Some(&reference.id) {
 			entry.tags.push("changed".into());
 		}
@@ -247,17 +244,14 @@ async fn unavailable_reference_embedding_requires_new_version_but_policy_denial_
 }
 /// Makes the Agent of `scope` pin a reference embedding, and sets whether it is still available.
 fn with_reference_embedding(scope: &mut Scope, available: bool) {
-	let mut agent = crate::OutsideTx::test_root(async |outside| {
-		scope
-			.snapshot
-			.definitions
-			.iter()
-			.find(outside, |d| d.identity == scope.snapshot.agent)
-			.await
-	})
-	.unwrap()
-	.definition
-	.clone();
+	let mut agent = scope
+		.snapshot
+		.definitions
+		.iter()
+		.find(|d| d.identity == scope.snapshot.agent)
+		.unwrap()
+		.definition
+		.clone();
 	agent.config["reference_embedding"] = json!({"id":"reference-embedding","version":"1.0.0"});
 	let mut definitions = scope
 		.snapshot
@@ -406,17 +400,14 @@ async fn adapter_fault_stops_at_the_failing_boundary(
 	#[case] boundary: &str,
 ) {
 	if boundary == "context" {
-		let mut root = crate::OutsideTx::test_root(async |outside| {
-			scope
-				.snapshot
-				.definitions
-				.iter()
-				.find(outside, |d| d.identity == scope.snapshot.agent)
-				.await
-		})
-		.unwrap()
-		.definition
-		.clone();
+		let mut root = scope
+			.snapshot
+			.definitions
+			.iter()
+			.find(|d| d.identity == scope.snapshot.agent)
+			.unwrap()
+			.definition
+			.clone();
 		root.binding_normalization = None;
 		root.config["remove_default"]
 			.as_array_mut()

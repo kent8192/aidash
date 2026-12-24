@@ -182,8 +182,8 @@ impl BehavioralTests {
 			)),
 		) {
 			// No job was launched, so persist a known failure and release the admitted active slot.
-			aidash_application::registry::workbench::sandbox::execution::settle(
-				outside,
+			crate::database::run_owner(crate::database::run_root(async |outside| {
+				aidash_application::registry::workbench::sandbox::execution::settle(
 				outside,
 				repository.as_ref(),
 				session_id,
@@ -194,6 +194,8 @@ impl BehavioralTests {
 					),
 				),
 			)
+			.await
+			}))
 			.await?;
 			return Err(error.into());
 		}

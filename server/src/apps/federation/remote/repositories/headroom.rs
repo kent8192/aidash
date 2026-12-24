@@ -51,15 +51,8 @@ impl<'a> Context<'a> {
 	}
 
 	async fn execution(&self, outside: &mut OutsideTx, id: Uuid) -> Result<Run> {
-		Ok(self
-			.federation
-			.store
-			.run(
-				outside,
-				&self.federation.store.run_tenancy(outside, id).await?,
-				id,
-			)
-			.await?)
+		let scope = self.federation.store.run_tenancy(outside, id).await?;
+		Ok(self.federation.store.run(outside, &scope, id).await?)
 	}
 
 	async fn tenant(&self, outside: &mut OutsideTx, id: Uuid) -> Result<TenantName> {

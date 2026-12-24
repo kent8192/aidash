@@ -45,11 +45,11 @@ pub trait SemanticSearchScope: Send {
 		controls: &AgentConfig,
 	) -> Result<PreparedSearch>;
 	async fn reserve_home(&mut self, usage: &Usage) -> Result<Vec<Reserved>>;
+	/// Decide again on each of `points` and disclose only the current ones.
 	async fn finish_search(
 		&mut self,
-		outside: &mut crate::OutsideTx,
 		prepared: PreparedSearch,
-		vector: &[f32],
+		points: Vec<aidash_domain::semantic::Point>,
 	) -> Result<SearchResult>;
 	async fn native_stamp(
 		&mut self,

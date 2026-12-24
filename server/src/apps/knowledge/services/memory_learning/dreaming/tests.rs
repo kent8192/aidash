@@ -43,6 +43,7 @@ impl provider_credentials::Store for UnusedPlanBackend {
 	}
 	async fn versions(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_tenant: &str,
 		_resource: &str,
 	) -> aidash_application::Result<Vec<String>> {
@@ -56,7 +57,12 @@ impl provider_credentials::Store for UnusedPlanBackend {
 	) -> aidash_application::Result<()> {
 		Err(unused_plan_error())
 	}
-	async fn destroy(&self, _tenant: &str, _version: &str) -> aidash_application::Result<()> {
+	async fn destroy(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_tenant: &str,
+		_version: &str,
+	) -> aidash_application::Result<()> {
 		Err(unused_plan_error())
 	}
 	async fn delete(
@@ -72,6 +78,15 @@ impl provider_credentials::Store for UnusedPlanBackend {
 #[async_trait]
 impl KeyMaterialReader for UnusedPlanBackend {
 	async fn read(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		resource: &str,
+		version: &str,
+	) -> aidash_application::Result<SecretString> {
+		self.read_isolated(tenant, resource, version).await
+	}
+	async fn read_isolated(
 		&self,
 		_tenant: &str,
 		_resource: &str,

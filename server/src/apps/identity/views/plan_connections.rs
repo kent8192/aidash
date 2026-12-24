@@ -25,7 +25,14 @@ pub async fn status(
 	#[inject] origin: Option<BrowserOrigin>,
 	Path((tenant, provider)): Path<(String, String)>,
 ) -> ViewResult<Response> {
-	json(service.status(actor, origin, tenant, provider).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		json(
+			service
+				.status(outside, actor, origin, tenant, provider)
+				.await,
+		)
+	}))
+	.await
 }
 
 #[post(
@@ -137,5 +144,12 @@ pub async fn models(
 	#[inject] origin: Option<BrowserOrigin>,
 	Path((tenant, provider)): Path<(String, String)>,
 ) -> ViewResult<Response> {
-	json(service.models(actor, origin, tenant, provider).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		json(
+			service
+				.models(outside, actor, origin, tenant, provider)
+				.await,
+		)
+	}))
+	.await
 }

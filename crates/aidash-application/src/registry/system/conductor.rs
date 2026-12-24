@@ -606,15 +606,12 @@ mod tests {
 			if !binding.target.id.starts_with("aidash.preinstalled.") {
 				continue;
 			}
-			let entry = crate::OutsideTx::test_root(async |outside| {
-				seeded
-					.iter()
-					.find(outside, |entry| {
-						entry.id == binding.target.id && entry.version == binding.target.version
-					})
-					.await
-			})
-			.expect("an exact seeded connector operation");
+			let entry = seeded
+				.iter()
+				.find(|entry| {
+					entry.id == binding.target.id && entry.version == binding.target.version
+				})
+				.expect("an exact seeded connector operation");
 			let descriptor: ToolDescriptor = serde_json::from_value(entry.config.clone()).unwrap();
 			let contract = descriptor.declared_contract(binding.target).unwrap();
 			assert!(

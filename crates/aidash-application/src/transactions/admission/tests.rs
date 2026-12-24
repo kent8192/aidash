@@ -283,7 +283,9 @@ async fn admission_seals_with_the_callers_seed(manifest: Manifest) {
 #[tokio::test]
 async fn admission_without_a_seed_seals_with_the_scopes_seed(manifest: Manifest) {
 	let adapter = Adapter::new();
-	submit(&adapter, &manifest, None).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| submit(outside, &adapter, &manifest, None).await)
+		.await
+		.unwrap();
 	let mut again = Adapter::new();
 	submit_in(&mut again, None, &manifest, None).await.unwrap();
 	assert_eq!(adapter.0.lock().unwrap().seeds, [DERIVED]);
@@ -349,7 +351,9 @@ async fn invalid_submission_never_reads_storage(mut manifest: Manifest, #[case] 
 #[tokio::test]
 async fn standalone_submission_commits_before_waking_workers(manifest: Manifest) {
 	let adapter = Adapter::new();
-	submit(&adapter, &manifest, None).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| submit(outside, &adapter, &manifest, None).await)
+		.await
+		.unwrap();
 	let log = adapter.log();
 	assert_eq!(
 		&log[log.len() - 4..],
@@ -375,7 +379,7 @@ async fn failed_submission_preserves_its_commit_boundary(
 	let adapter = Adapter::new();
 	adapter.0.lock().unwrap().failure = Some(point.into());
 	assert!(
-		matches!(submit(&adapter, &manifest, None).await, Err(Error::Internal(message)) if message == point)
+		matches!(crate::OutsideTx::test_root(async |outside| submit(outside, &adapter, &manifest, None).await).await, Err(Error::Internal(message)) if message == point)
 	);
 	let log = adapter.log();
 	assert_eq!(log.contains(&"rollback".into()), !committed);

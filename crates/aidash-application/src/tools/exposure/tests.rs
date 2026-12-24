@@ -151,7 +151,7 @@ impl ToolOperations for Operations {
 		let skill = self
 			.direct
 			.iter()
-			.find(outside, |skill| skill.metadata.skill_id == skill_id)
+			.find(|skill| skill.metadata.skill_id == skill_id)
 			.ok_or_else(|| Error::NotFound("skill unavailable".into()))?;
 		if skill.metadata.digest != digest {
 			return Err(Error::Conflict("CAPABILITY_CHANGED".into()));
@@ -191,18 +191,13 @@ impl Fixture {
 	}
 	async fn capability(&self, alias_prefix: &str) -> Value {
 		let found = self.call("capability_search", json!({})).await.unwrap();
-		crate::OutsideTx::test_root(async |outside| {
-			found["results"]
-				.as_array()
-				.unwrap()
-				.iter()
-				.find(outside, |item| {
-					item["alias"].as_str().unwrap().starts_with(alias_prefix)
-				})
-				.await
-		})
-		.cloned()
-		.unwrap()
+		found["results"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|item| item["alias"].as_str().unwrap().starts_with(alias_prefix))
+			.cloned()
+			.unwrap()
 	}
 	fn apply(&mut self, output: &Value) {
 		let update: ExposureUpdate =
@@ -390,15 +385,12 @@ async fn search_and_describe_cover_tools_and_skills_of_the_snapshot(fixture: Fix
 		.await
 		.unwrap();
 	assert_eq!(rest["results"][0], all["results"][10]);
-	let mandatory = crate::OutsideTx::test_root(async |outside| {
-		all["results"]
-			.as_array()
-			.unwrap()
-			.iter()
-			.find(outside, |item| item["alias"] == "capability_load")
-			.await
-	})
-	.unwrap();
+	let mandatory = all["results"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|item| item["alias"] == "capability_load")
+		.unwrap();
 	assert_eq!(mandatory["loaded"], true);
 	let described = fixture
 		.call("capability_describe", json!({"alias":"beta_report"}))

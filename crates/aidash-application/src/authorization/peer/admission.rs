@@ -743,10 +743,10 @@ pub async fn message<R: PeerAdmissionRepository>(
 		.message_recorded(outside, id, &key, &input.content)
 		.await
 	{
-		let _ = home.release(&key).await;
+		let _ = home.release(outside, &key).await;
 		return Err(error);
 	};
-	home.commit(&key, &input.content).await?;
+	home.commit(outside, &key, &input.content).await?;
 	repository.deliver(outside, &run).await?;
 	repository.notify();
 	Ok(MessageReceipt {

@@ -288,7 +288,7 @@ pub trait ToolOperations: Send + Sync {
 	/// Read this Run's resolved Journal, under its execution authority.
 	async fn journal(
 		&self,
-		outside: &mut crate::OutsideTx,
+		_outside: &mut crate::OutsideTx,
 		_target_run: Option<Uuid>,
 		_range: Option<(u64, u64)>,
 	) -> Result<Vec<aidash_domain::context::journal_export::JournalLine>> {
@@ -310,7 +310,7 @@ pub trait ToolOperations: Send + Sync {
 	/// Home has no personal authentication and the local shared/anonymous path applies.
 	async fn connection_call(
 		&self,
-		outside: &mut crate::OutsideTx,
+		_outside: &mut crate::OutsideTx,
 		_call: &aidash_domain::identity::commands::connections::ConnectionCall,
 	) -> Result<Option<Value>> {
 		Ok(None)
@@ -322,7 +322,7 @@ pub trait ToolOperations: Send + Sync {
 	}
 
 	/// Only locally owned Runs whose chain root is a person can request a connection.
-	async fn connection_person(&self, outside: &mut crate::OutsideTx) -> Result<bool> {
+	async fn connection_person(&self, _outside: &mut crate::OutsideTx) -> Result<bool> {
 		Ok(false)
 	}
 	async fn registered_skills(&self) -> Result<Vec<EntityRef>>;
@@ -347,7 +347,13 @@ pub trait ToolOperations: Send + Sync {
 		reason: &str,
 		draft: Option<&aidash_domain::generation::policy::Draft>,
 	) -> Result<Value>;
-	async fn set_child_goal(&self, _key: &str, _task: Uuid, _goal: &str) -> Result<()> {
+	async fn set_child_goal(
+		&self,
+		outside: &mut crate::OutsideTx,
+		_key: &str,
+		_task: Uuid,
+		_goal: &str,
+	) -> Result<()> {
 		Err(crate::Error::Forbidden)
 	}
 	/// Check the separately bound delegation before a combined create and assign hands on a Task.
@@ -479,7 +485,7 @@ pub trait ToolOperations: Send + Sync {
 	}
 	async fn configure(
 		&self,
-		outside: &mut crate::OutsideTx,
+		_outside: &mut crate::OutsideTx,
 		_operation: &str,
 		_input: Value,
 	) -> Result<Value> {
@@ -487,7 +493,7 @@ pub trait ToolOperations: Send + Sync {
 	}
 	async fn node(
 		&self,
-		outside: &mut crate::OutsideTx,
+		_outside: &mut crate::OutsideTx,
 		_key: &str,
 		_operation: &str,
 		_input: Value,
@@ -500,7 +506,7 @@ pub trait ToolOperations: Send + Sync {
 	/// scope and collection permissions for the calling Run.
 	async fn collection(
 		&self,
-		outside: &mut crate::OutsideTx,
+		_outside: &mut crate::OutsideTx,
 		_key: &str,
 		_name: &str,
 		_input: Value,
@@ -511,7 +517,7 @@ pub trait ToolOperations: Send + Sync {
 	}
 	async fn memory_lookup(
 		&self,
-		outside: &mut crate::OutsideTx,
+		_outside: &mut crate::OutsideTx,
 		_request: aidash_domain::memory::lookup::Lookup,
 		_ere: Option<aidash_domain::memory::ere::Ere>,
 	) -> Result<aidash_domain::memory::lookup::Data> {
@@ -519,7 +525,7 @@ pub trait ToolOperations: Send + Sync {
 	}
 	async fn memory_amend(
 		&self,
-		outside: &mut crate::OutsideTx,
+		_outside: &mut crate::OutsideTx,
 		_key: &str,
 		_edit: &aidash_domain::memory::edit::Amend,
 	) -> Result<Value> {
@@ -592,7 +598,7 @@ pub trait ToolOperations: Send + Sync {
 	/// The chain-root person's OAuth Connection, or `connection_required` when none applies.
 	async fn connection(
 		&self,
-		outside: &mut crate::OutsideTx,
+		_outside: &mut crate::OutsideTx,
 		_resource: &str,
 		_call: SecretCall,
 		_key: &str,
@@ -626,7 +632,7 @@ pub trait ToolOperations: Send + Sync {
 	/// records its Tenant Secret id, version and host on.
 	async fn tenant_secret(
 		&self,
-		outside: &mut crate::OutsideTx,
+		_outside: &mut crate::OutsideTx,
 		_name: &str,
 		_endpoint: &str,
 		_call: SecretCall,

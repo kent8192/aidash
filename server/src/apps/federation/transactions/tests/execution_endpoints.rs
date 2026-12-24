@@ -129,7 +129,11 @@ async fn prepared_completion_rolls_back_outputs_and_commit_retains_source_revoca
 		202,
 	);
 	for _ in 0..2 {
-		coordinator::advance(&app.runtime, id).await.unwrap();
+		crate::database::test_root(async |outside| {
+			coordinator::advance(outside, &app.runtime, id).await
+		})
+		.await
+		.unwrap();
 	}
 	let prepared = AtomicParticipant::objects()
 		.filter(AtomicParticipant::field_id().eq(id))
@@ -197,10 +201,12 @@ async fn prepared_completion_rolls_back_outputs_and_commit_retains_source_revoca
 	// Commit and replay must persist exactly one Completion Message and its provenance.
 	let mut completed = false;
 	for _ in 0..8 {
-		if coordinator::advance(&app.runtime, id)
-			.await
-			.unwrap()
-			.complete
+		if crate::database::test_root(async |outside| {
+			coordinator::advance(outside, &app.runtime, id).await
+		})
+		.await
+		.unwrap()
+		.complete
 		{
 			completed = true;
 			break;
@@ -209,12 +215,14 @@ async fn prepared_completion_rolls_back_outputs_and_commit_retains_source_revoca
 	assert!(completed);
 	for _ in 0..2 {
 		assert_eq!(
-			participant::finish(
+			crate::database::test_root(async |outside| participant::finish(
+				outside,
 				&app.runtime,
 				None,
 				node(&app.runtime).await.as_str(),
 				&share_for(&app.runtime, &manifest, &node(&app.runtime).await).await
 			)
+			.await)
 			.await
 			.unwrap()
 			.phase,
@@ -323,9 +331,11 @@ async fn share_for(
 	manifest: &aidash_server::transactions::Manifest,
 	node: &str,
 ) -> aidash_server::transactions::Share {
-	let seed = aidash_server::transactions::coordinator::status(coordinator, manifest.id)
-		.await
-		.map(|status| status.seed)
-		.unwrap_or_else(|_| "5e".repeat(32));
+	let seed = crate::database::test_root(async |outside| {
+		aidash_server::transactions::coordinator::status(outside, coordinator, manifest.id).await
+	})
+	.await
+	.map(|status| status.seed)
+	.unwrap_or_else(|_| "5e".repeat(32));
 	manifest.share(&seed, node).unwrap()
 }

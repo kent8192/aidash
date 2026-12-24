@@ -21,7 +21,7 @@ pub trait ExecutionGrantRepository: Send + Sync {
 	/// True only when the Run's stored context pins a direct External Agent seat (ADR 0252).
 	async fn is_external_agent_seat(
 		&self,
-		outside: &mut crate::OutsideTx,
+		_outside: &mut crate::OutsideTx,
 		_run: Uuid,
 	) -> Result<bool> {
 		Ok(false)

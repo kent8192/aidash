@@ -794,9 +794,9 @@ impl<'a> Executor<'a> {
 		let interrupted_slot: std::sync::Arc<
 			std::sync::Mutex<Option<Result<InferenceInterruption>>>,
 		> = std::sync::Arc::new(std::sync::Mutex::new(None));
-		let interruption_watch =
-			self.environment
-				.watch_inference_interruption(outside, run.id, i64::MAX);
+		let interruption_watch = self
+			.environment
+			.watch_inference_interruption(run.id, i64::MAX);
 		let watcher_tx = done_tx.clone();
 		let watcher_slot = std::sync::Arc::clone(&interrupted_slot);
 		if let Err(error) =
@@ -1399,7 +1399,7 @@ impl<'a> Executor<'a> {
 				&& request.projection_bytes() <= model_cfg.context_window
 				&& let Some(rendered) = continuation_dependencies(
 					&plan,
-					&store.run_inputs(run.id).await?,
+					&store.run_inputs(outside, run.id).await?,
 					tools,
 					run.thread_id,
 				) {
@@ -1631,7 +1631,7 @@ impl<'a> Executor<'a> {
 				)
 				.await;
 				if let Some(reservation) = reservation {
-					reservation.abort().await?;
+					reservation.abort(outside).await?;
 				}
 				return blocked;
 			}
@@ -1672,7 +1672,7 @@ impl<'a> Executor<'a> {
 				.await;
 			if let Err(error) = dispatched {
 				if let Some(reservation) = reservation {
-					reservation.abort().await?;
+					reservation.abort(outside).await?;
 				}
 				visibility.resume(outside).await?;
 				return Err(error);
@@ -1716,9 +1716,9 @@ impl<'a> Executor<'a> {
 					retry: aidash_application::model_calls::PlanRetry,
 				},
 			}
-			let interruption_watch =
-				self.environment
-					.watch_inference_interruption(outside, run.id, i64::MAX);
+			let interruption_watch = self
+				.environment
+				.watch_inference_interruption(run.id, i64::MAX);
 			let task_scope = self.environment.capture_task_scope();
 			let step_times = timings::share();
 			let infer_provider = std::sync::Arc::clone(&provider);
@@ -1804,7 +1804,7 @@ impl<'a> Executor<'a> {
 				if let Some(response) = settled_usage(&result) {
 					reservation.settle(outside, response).await?;
 				} else if matches!(usage_outcome(&result), UsageOutcome::Rejected { .. }) {
-					reservation.abort().await?;
+					reservation.abort(outside).await?;
 				}
 			}
 			resumed?;
@@ -2275,7 +2275,7 @@ impl<'a> Executor<'a> {
 						return Ok(());
 					}
 				}
-				home.claim(&task, &entry).await?;
+				home.claim(outside, &task, &entry).await?;
 				home.transition(outside, aidash_domain::TaskStatus::Running).await?;
 				// A Duty's Router or Watcher runs without a model (#1011); one
 				// whose script went with its Duty fails rather than ask one.
@@ -2357,7 +2357,7 @@ impl<'a> Executor<'a> {
 					return Ok(());
 				}
 				let isolated = run.context.is_independent_reading();
-				let mut inputs = store.run_inputs(run.id).await?;
+				let mut inputs = store.run_inputs(outside, run.id).await?;
 				if isolated {
 					inputs.retain(independent_reading::permits_run_input);
 				}
@@ -3498,7 +3498,7 @@ impl<'a> Executor<'a> {
 					// Recheck the Visibility Epoch and authority before accepting output.
 					if let Err(error) = enter_provider_gate(outside, guard, visibility, model.as_ref(), &mut plan_retry).await {
 						if let Some(reservation) = reservation {
-							reservation.abort().await?;
+							reservation.abort(outside).await?;
 						}
 						return Err(error);
 					}
@@ -3530,7 +3530,7 @@ impl<'a> Executor<'a> {
 					};
 					if let Err(error) = started {
 						if let Some(reservation) = reservation {
-							reservation.abort().await?;
+							reservation.abort(outside).await?;
 						}
 						visibility.resume(outside).await?;
 						return Err(error);
@@ -3574,7 +3574,7 @@ impl<'a> Executor<'a> {
 							retry: aidash_application::model_calls::PlanRetry,
 						},
 					}
-					let interruption_watch = self.environment.watch_inference_interruption(outside, run.id, input_seq);
+					let interruption_watch = self.environment.watch_inference_interruption(run.id, input_seq);
 					let progress_writer = if withhold_progress {
 						None
 					} else {
@@ -3752,7 +3752,7 @@ impl<'a> Executor<'a> {
 												Error::ProviderRejected { status: 401, .. }
 											)) =>
 									{
-										reservation.abort().await?
+										reservation.abort(outside).await?
 									}
 									None => {}
 								},
@@ -3771,7 +3771,7 @@ impl<'a> Executor<'a> {
 					// progress and release its reservation before admitting a
 					// second physical request under the same response epoch.
 					if let Some(reservation) = reservation {
-						reservation.abort().await?;
+						reservation.abort(outside).await?;
 					}
 					self.close_inference(run, token, attempt,
 						ProgressOutcome::Interrupted(InterruptionReason::StreamError)).await?;
@@ -3880,7 +3880,7 @@ impl<'a> Executor<'a> {
 							match error.terminal_usage() {
 								Some(response) => reservation.settle(outside, response).await?,
 								None if error.provider_dispatch_blocked() ||error.input_rejection().is_some() => {
-									reservation.abort().await?
+									reservation.abort(outside).await?
 								}
 								None => {}
 							}
@@ -4127,7 +4127,7 @@ connection: None,
 				if run.state.tool()?.mcp.as_ref().is_none_or(|checkpoint| {
 					checkpoint.sent.is_none() && checkpoint.input.is_none()
 				}) && store
-					.run_inputs(run.id)
+					.run_inputs(outside, run.id)
 					.await?
 					.last()
 					.is_some_and(|input| input.seq > included_input_seq)
@@ -5798,7 +5798,7 @@ connection: None,
 								conductor_gate::ReplyWake::Resume(note) => closed_request = note,
 							}
 						}
-						let inputs=store.run_inputs(run.id).await?;
+						let inputs=store.run_inputs(outside, run.id).await?;
                         let observed =resume.wait_input_cursor( run.observed_input_seq, run.recovery.team_wait);
 						let filter = WaitFilter::from_recovery(&run.recovery);
 						let continuing = run.recovery.wait_continuation.is_some();

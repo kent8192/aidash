@@ -156,7 +156,7 @@ pub(crate) async fn reconcile(
 			tracing::warn!(%subnode, %error, "Subnode journal reconcile failed");
 		}
 	}
-	reconcile_cards(f, &scope).await?;
+	reconcile_cards(outside, f, &scope).await?;
 	super::super::migration::nodes::reconcile(outside, f, &scope).await
 }
 
@@ -169,29 +169,38 @@ const CARD_SWEEP_PAGE: u64 = 200;
 /// sequence cursor reaches. Owed deliveries and wakes are retried; what stays
 /// stuck for a whole interval is logged as an error and counted in
 /// `aidash_wait_graph_stall_total`.
-async fn reconcile_cards(f: &Federation, deployment_scope: &TenancyScope) -> Result<()> {
+async fn reconcile_cards(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	deployment_scope: &TenancyScope,
+) -> Result<()> {
 	use crate::apps::execution::models::ConductorRequestLedgerRow;
 	let mut after = None;
 	loop {
-		let cards = batch::transaction!(&f.store.pool, deployment_scope, async |tx| {
-			ConductorRequestLedgerRow::outstanding(&mut **tx, after, CARD_SWEEP_PAGE).await
-		})
-		.await?;
+		let cards =
+			batch::transaction_with!(outside, &f.store.pool, deployment_scope, async |tx| {
+				ConductorRequestLedgerRow::outstanding(&mut **tx, after, CARD_SWEEP_PAGE).await
+			})
+			.await?;
 		let Some((last, ..)) = cards.last() else {
 			return Ok(());
 		};
 		after = Some(*last);
-		sweep_cards(f, cards).await;
+		sweep_cards(outside, f, cards).await;
 	}
 }
 
-async fn sweep_cards(f: &Federation, cards: Vec<(Uuid, String, chrono::DateTime<chrono::Utc>)>) {
+async fn sweep_cards(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	cards: Vec<(Uuid, String, chrono::DateTime<chrono::Utc>)>,
+) {
 	for (card, tenant, updated_at) in cards {
 		let report = chrono::Utc::now() - updated_at
 			>= chrono::Duration::from_std(RECONCILE_INTERVAL).unwrap_or_default();
 		let result = async {
 			let scope = TenancyScope::tenant(&tenant)?;
-			batch::transaction!(&f.store.pool, &scope, async |tx| {
+			batch::transaction_with!(outside, &f.store.pool, &scope, async |tx| {
 				super::super::requests::sweep(&f.store, &mut **tx, card, report).await
 			})
 			.await

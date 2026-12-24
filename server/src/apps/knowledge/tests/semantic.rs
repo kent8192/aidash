@@ -2421,18 +2421,14 @@ async fn semantic_postgres_restart_and_lost_points_recover(
 		"source and acknowledged vector survive the same PostgreSQL restart"
 	);
 	let transport = aidash_server::bootstrap::semantic_transport(&f.store);
-	aidash_server::database::test_root(async |outside| {
-		transport
-			.delete_point(
-				outside,
-				&config.vector,
-				index["collection"].as_str().unwrap(),
-				Uuid::parse_str(entry["point_id"].as_str().unwrap()).unwrap(),
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	transport
+		.delete_point(
+			&config.vector,
+			index["collection"].as_str().unwrap(),
+			Uuid::parse_str(entry["point_id"].as_str().unwrap()).unwrap(),
+		)
+		.await
+		.unwrap();
 	assert_eq!(
 		search(&app, &token, thread).await.0,
 		503,

@@ -290,7 +290,7 @@ impl DecisionJournal for Fixture {
 		if let Some(permit) = saved
 			.permits
 			.iter()
-			.find(outside, |p| p.record.attempt == record.attempt)
+			.find(|p| p.record.attempt == record.attempt)
 		{
 			let (status, answers) = saved
 				.completed

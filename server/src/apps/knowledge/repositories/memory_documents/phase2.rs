@@ -561,7 +561,13 @@ async fn run_dirty(
 	let pool = pool.clone();
 	parallel(jobs.into_values().collect(), move |job| {
 		let pool = pool.clone();
-		Box::pin(async move { run(outside, &pool, job).await })
+		Box::pin(async move {
+			crate::database::provider_io::try_isolated_root(move |outside| {
+				Box::pin(async move { run(outside, &pool, job).await })
+			})
+			.await
+			.map_err(|error| Error::Conflict(error.to_string()))?
+		})
 	})
 	.await
 }

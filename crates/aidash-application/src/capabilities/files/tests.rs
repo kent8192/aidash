@@ -33,14 +33,14 @@ async fn invoke(
 	key: &str,
 ) -> Result<Envelope> {
 	let mut invocation = crate::OutsideTx::test_root(async |outside| {
-		super::invoke(outside, scope, run, name, input.clone(), key).await
+		super::invoke(scope, run, name, input.clone(), key).await
 	})
 	.await?;
 	if let Invocation::Read(query) = invocation {
 		let answer = query.run(scope).await?;
 		scope.drawn = Some((query.key(), answer));
 		invocation = crate::OutsideTx::test_root(async |outside| {
-			super::invoke(outside, scope, run, name, input, key).await
+			super::invoke(scope, run, name, input, key).await
 		})
 		.await?;
 	}
@@ -139,19 +139,16 @@ impl FileScopePort for Scope {
 			return Err(Error::Forbidden);
 		}
 		let snapshot = self.binding_snapshot()?;
-		let mut current = crate::OutsideTx::test_root(async |outside| {
-			snapshot
-				.definitions
-				.iter()
-				.find(outside, |saved| {
-					saved.identity.registry_deployment == snapshot.agent.registry_deployment
-						&& saved.identity.local() == *reference
-				})
-				.await
-		})
-		.unwrap()
-		.definition
-		.clone();
+		let mut current = snapshot
+			.definitions
+			.iter()
+			.find(|saved| {
+				saved.identity.registry_deployment == snapshot.agent.registry_deployment
+					&& saved.identity.local() == *reference
+			})
+			.unwrap()
+			.definition
+			.clone();
 		if self.changed.as_deref() == Some(reference.id.as_str()) {
 			current.tags.push("changed".into());
 		}
@@ -166,16 +163,14 @@ impl FileScopePort for Scope {
 	async fn effective(&mut self, reference: &EntityRef) -> Result<Entry> {
 		// Only a page image reads the Run's model; it sees images.
 		assert!(self.rendered.is_some(), "unexpected effective effect");
-		let mut entry = crate::OutsideTx::test_root(async |outside| {
-			self.binding_snapshot()?
-				.definitions
-				.iter()
-				.find(outside, |saved| saved.identity.local() == *reference)
-				.await
-		})
-		.unwrap()
-		.definition
-		.clone();
+		let mut entry = self
+			.binding_snapshot()?
+			.definitions
+			.iter()
+			.find(|saved| saved.identity.local() == *reference)
+			.unwrap()
+			.definition
+			.clone();
 		if entry.kind == "model" {
 			entry.config["modalities"] = json!(["text", "image"]);
 			let now = chrono::Utc::now();
@@ -252,7 +247,6 @@ impl FileScopePort for Scope {
 	}
 	async fn storage_write_hold(
 		&mut self,
-		_outside: &mut crate::OutsideTx,
 		_: &RunMetadata,
 	) -> Result<Option<crate::CapacityPending>> {
 		Ok(self.storage_write_hold.clone())
@@ -909,7 +903,7 @@ async fn a_stored_read_uses_only_the_answer_to_its_own_query() {
 		})
 	};
 	let Invocation::Read(query) = crate::OutsideTx::test_root(async |outside| {
-		super::invoke(outside, &mut scope, &run, "file_read", input(4), "read").await
+		super::invoke(&mut scope, &run, "file_read", input(4), "read").await
 	})
 	.await
 	.unwrap() else {
@@ -921,7 +915,7 @@ async fn a_stored_read_uses_only_the_answer_to_its_own_query() {
 
 	scope.drawn = drawn.clone();
 	let other = crate::OutsideTx::test_root(async |outside| {
-		super::invoke(outside, &mut scope, &run, "file_read", input(5), "read").await
+		super::invoke(&mut scope, &run, "file_read", input(5), "read").await
 	})
 	.await
 	.unwrap();
@@ -931,7 +925,7 @@ async fn a_stored_read_uses_only_the_answer_to_its_own_query() {
 	);
 	scope.drawn = drawn.clone();
 	let Invocation::Complete(result) = crate::OutsideTx::test_root(async |outside| {
-		super::invoke(outside, &mut scope, &run, "file_read", input(4), "read").await
+		super::invoke(&mut scope, &run, "file_read", input(4), "read").await
 	})
 	.await
 	.unwrap() else {
@@ -947,7 +941,7 @@ async fn a_stored_read_uses_only_the_answer_to_its_own_query() {
 	scope.references = vec![changed];
 	scope.drawn = drawn;
 	let changed = crate::OutsideTx::test_root(async |outside| {
-		super::invoke(outside, &mut scope, &run, "file_read", input(4), "read").await
+		super::invoke(&mut scope, &run, "file_read", input(4), "read").await
 	})
 	.await
 	.unwrap();
@@ -1008,15 +1002,7 @@ async fn inspecting_another_task_cannot_restart_its_pod() {
 	for refusal in [&runtime.stale, &runtime.unavailable] {
 		*refusal.lock().unwrap() = 1;
 		let result = match crate::OutsideTx::test_root(async |outside| {
-			super::invoke(
-				outside,
-				&mut scope,
-				&run,
-				"file_read",
-				input.clone(),
-				"read",
-			)
-			.await
+			super::invoke(&mut scope, &run, "file_read", input.clone(), "read").await
 		})
 		.await
 		{
@@ -1611,7 +1597,7 @@ async fn rejected_file_arguments_get_a_page_or_an_actionable_scope_refusal() {
 		runtime.file("sample.txt", &bytes);
 		scope.pod = Some(context(runtime.clone()));
 		let reply = crate::OutsideTx::test_root(async |outside| {
-			super::invoke(outside, scope, run, name, input.clone(), "test").await
+			super::invoke(scope, run, name, input.clone(), "test").await
 		})
 		.await;
 		if input["scope"] == "working" {
@@ -1623,13 +1609,13 @@ async fn rejected_file_arguments_get_a_page_or_an_actionable_scope_refusal() {
 		let Invocation::Pod(call) = reply.unwrap() else {
 			panic!("expected a Scratch Space request")
 		};
-		let page = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
-			|_| {},
-			async |outside| call.execute(outside, run).await,
-		))
-		.await
-		.unwrap()
-		.settle(scope, run, name, "test")
+		let page = crate::OutsideTx::test_root(async |outside| {
+			call.execute(outside, run)
+				.await
+				.unwrap()
+				.settle(scope, run, name, "test")
+				.await
+		})
 		.await
 		.unwrap()
 		.result;
@@ -1732,7 +1718,6 @@ async fn a_scratch_read_settles_when_only_the_placement_input_differs() {
 	scope.pod = Some(placed);
 	let Invocation::Pod(call) = crate::OutsideTx::test_root(async |outside| {
 		super::invoke(
-			outside,
 			&mut scope,
 			&run,
 			"file_read",
@@ -1752,11 +1737,14 @@ async fn a_scratch_read_settles_when_only_the_placement_input_differs() {
 	.await
 	.unwrap();
 	scope.pod = Some(context(runtime));
-	let page = completed
-		.settle(&mut scope, &run, "file_read", "test")
-		.await
-		.unwrap()
-		.result;
+	let page = crate::OutsideTx::test_root(async |outside| {
+		completed
+			.settle(&mut scope, &run, "file_read", "test")
+			.await
+	})
+	.await
+	.unwrap()
+	.result;
 	assert_eq!(page["metadata"]["size"], 8);
 }
 
@@ -1769,7 +1757,7 @@ async fn completed_scratch_call(
 	let (mut scope, run, _) = invoke_fixture(name, json!({}));
 	scope.pod = Some(context(runtime));
 	let Invocation::Pod(call) = crate::OutsideTx::test_root(async |outside| {
-		super::invoke(outside, &mut scope, &run, name, input, "test").await
+		super::invoke(&mut scope, &run, name, input, "test").await
 	})
 	.await
 	.unwrap() else {
@@ -1789,10 +1777,13 @@ async fn a_scratch_read_names_what_moved_before_settlement() {
 	let (mut scope, run, completed) =
 		completed_scratch_call("file_read", json!({"path":"notes.md"})).await;
 	scope.pod.as_mut().unwrap().settings.memory_bytes += 1;
-	let refused = completed
-		.settle(&mut scope, &run, "file_read", "test")
-		.await
-		.expect_err("a moved Pod is refused");
+	let refused = crate::OutsideTx::test_root(async |outside| {
+		completed
+			.settle(&mut scope, &run, "file_read", "test")
+			.await
+	})
+	.await
+	.expect_err("a moved Pod is refused");
 	assert!(
 		matches!(&refused, Error::Conflict(message)
 			if message.starts_with("SCRATCH_CONTEXT_CHANGED: the Execution Pod settings")
@@ -1813,10 +1804,13 @@ async fn a_scratch_read_distinguishes_policy_changes_from_denials(
 		completed_scratch_call("file_read", json!({"path":"notes.md"})).await;
 	scope.policy_revision = revision;
 	scope.deny_pod = true;
-	let refused = completed
-		.settle(&mut scope, &run, "file_read", "test")
-		.await
-		.expect_err("access was withdrawn");
+	let refused = crate::OutsideTx::test_root(async |outside| {
+		completed
+			.settle(&mut scope, &run, "file_read", "test")
+			.await
+	})
+	.await
+	.expect_err("access was withdrawn");
 	assert!(refused.to_string().starts_with(reason), "{refused:?}");
 }
 
@@ -1831,10 +1825,13 @@ async fn a_scratch_patch_warns_that_the_write_may_have_happened() {
 	)
 	.await;
 	scope.area.as_mut().unwrap().epoch += 1;
-	let refused = completed
-		.settle(&mut scope, &run, "apply_patch", "test")
-		.await
-		.expect_err("the Area changed");
+	let refused = crate::OutsideTx::test_root(async |outside| {
+		completed
+			.settle(&mut scope, &run, "apply_patch", "test")
+			.await
+	})
+	.await
+	.expect_err("the Area changed");
 	assert!(
 		matches!(&refused, Error::Conflict(message)
 		if message.starts_with("SCRATCH_CONTEXT_CHANGED: the Working Area")
@@ -1879,7 +1876,6 @@ async fn apply_patch_defers_writes_during_storage_hold_but_allows_deletes_and_re
 	let write_key = Uuid::new_v4();
 	let deferred = crate::OutsideTx::test_root(async |outside| {
 		super::invoke(
-			outside,
 			&mut scope,
 			&run,
 			"apply_patch",
@@ -1902,8 +1898,7 @@ async fn apply_patch_defers_writes_during_storage_hold_but_allows_deletes_and_re
 		"held write must not reserve an idempotency claim"
 	);
 
-	let mixed = crate::OutsideTx::test_root(async |outside| super::invoke(outside,
-		&mut scope,
+	let mixed = crate::OutsideTx::test_root(async |outside| super::invoke(&mut scope,
 		&run,
 		"apply_patch",
 		json!({
@@ -1917,7 +1912,6 @@ async fn apply_patch_defers_writes_during_storage_hold_but_allows_deletes_and_re
 
 	let delete_ok = crate::OutsideTx::test_root(async |outside| {
 		super::invoke(
-			outside,
 			&mut scope,
 			&run,
 			"apply_patch",
@@ -1940,10 +1934,13 @@ async fn apply_patch_defers_writes_during_storage_hold_but_allows_deletes_and_re
 	))
 	.await
 	.unwrap();
-	let settled = completed
-		.settle(&mut scope, &run, "apply_patch", "test")
-		.await
-		.unwrap();
+	let settled = crate::OutsideTx::test_root(async |outside| {
+		completed
+			.settle(&mut scope, &run, "apply_patch", "test")
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(settled.result["changed"].as_array().is_some());
 	assert_eq!(scope.cache_entry.as_ref().unwrap().2, settled.result);
 	{
@@ -1959,17 +1956,19 @@ async fn apply_patch_defers_writes_during_storage_hold_but_allows_deletes_and_re
 		aidash_domain::registry::rules::digest(&json!(["scratch_patch", run.id, pending_patch]));
 	let pending_claim = Uuid::new_v4();
 	scope.cache_entry = Some((pending_key, pending_digest, json!(pending_claim)));
-	let recovered = super::invoke(
-		outside,
-		&mut scope,
-		&run,
-		"apply_patch",
-		json!({
-			"idempotency_key": pending_key,
-			"patch": pending_patch,
-		}),
-		"test",
-	)
+	let recovered = crate::OutsideTx::test_root(async |outside| {
+		super::invoke(
+			&mut scope,
+			&run,
+			"apply_patch",
+			json!({
+				"idempotency_key": pending_key,
+				"patch": pending_patch,
+			}),
+			"test",
+		)
+		.await
+	})
 	.await
 	.expect("in-flight patch receipt harvest must not be blocked by storage hold");
 	let Invocation::Pod(recovery) = recovered else {
@@ -1996,14 +1995,16 @@ async fn apply_patch_defers_writes_during_storage_hold_but_allows_deletes_and_re
 		reason: "node storage pressure".into(),
 		waited_seconds: 120,
 	});
-	let read_ok = super::invoke(
-		outside,
-		&mut scope2,
-		&run2,
-		"file_read",
-		json!({"path": "notes.md"}),
-		"test",
-	)
+	let read_ok = crate::OutsideTx::test_root(async |outside| {
+		super::invoke(
+			&mut scope2,
+			&run2,
+			"file_read",
+			json!({"path": "notes.md"}),
+			"test",
+		)
+		.await
+	})
 	.await
 	.expect("file_read must remain allowed during storage write hold");
 	assert!(matches!(read_ok, Invocation::Pod(_)));
@@ -2023,7 +2024,6 @@ async fn delete_only_apply_patch_requires_write_authority_during_storage_hold() 
 
 	let err = crate::OutsideTx::test_root(async |outside| {
 		super::invoke(
-			outside,
 			&mut scope,
 			&run,
 			"apply_patch",

@@ -3494,7 +3494,13 @@ async fn new_cross_node_scoped_transaction_is_accepted_now_that_parts_are_sealed
 	// persists the transaction. The commit itself is covered by
 	// `transaction_acceptance` (fresh cross-Deployment subject submission).
 	assert_eq!(status, 202, "{body}");
-	assert!(coordinator::status(&p.a, manifest.id).await.is_ok());
+	assert!(
+		crate::database::test_root(
+			async |outside| coordinator::status(outside, &p.a, manifest.id).await
+		)
+		.await
+		.is_ok()
+	);
 	p.close().await;
 }
 
@@ -12129,12 +12135,20 @@ async fn node_deletion_fences_old_home_grant_after_decided_recovery(
 	.await
 	.unwrap();
 	for _ in 0..12 {
-		let state = coordinator::advance(&p.a, manifest.id).await.unwrap();
+		let state = crate::database::test_root(async |outside| {
+			coordinator::advance(outside, &p.a, manifest.id).await
+		})
+		.await
+		.unwrap();
 		if state.decision.is_some() {
 			break;
 		}
 	}
-	let decided = coordinator::status(&p.a, manifest.id).await.unwrap();
+	let decided = crate::database::test_root(async |outside| {
+		coordinator::status(outside, &p.a, manifest.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(decided.decision.as_deref(), Some("COMMIT"));
 	assert!(!decided.complete);
 	let node = common::default_node(&p.a.store, "acme").await;
@@ -12171,19 +12185,23 @@ async fn node_deletion_fences_old_home_grant_after_decided_recovery(
 		"the real pending decision deferred grant mutation"
 	);
 	for _ in 0..12 {
-		if coordinator::advance(&p.a, manifest.id)
-			.await
-			.unwrap()
-			.complete
+		if crate::database::test_root(async |outside| {
+			coordinator::advance(outside, &p.a, manifest.id).await
+		})
+		.await
+		.unwrap()
+		.complete
 		{
 			break;
 		}
 	}
 	assert!(
-		coordinator::status(&p.a, manifest.id)
-			.await
-			.unwrap()
-			.complete
+		crate::database::test_root(
+			async |outside| coordinator::status(outside, &p.a, manifest.id).await
+		)
+		.await
+		.unwrap()
+		.complete
 	);
 	assert!(
 		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
