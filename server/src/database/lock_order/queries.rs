@@ -805,16 +805,6 @@ pub(crate) async fn advisory_xact_shared_late(
 	advisory_late(tx, resource, key, LockMode::Share, args).await
 }
 
-/// [`advisory_xact_shared_late`] for the exclusive lock.
-pub(crate) async fn advisory_xact_late(
-	tx: &mut dyn TransactionExecutor,
-	resource: LockResource,
-	key: LockKey,
-	args: Vec<SimpleExpr>,
-) -> Result<()> {
-	advisory_late(tx, resource, key, LockMode::Update, args).await
-}
-
 async fn advisory_late(
 	tx: &mut dyn TransactionExecutor,
 	resource: LockResource,
