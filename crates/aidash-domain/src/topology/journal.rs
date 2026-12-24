@@ -102,9 +102,12 @@ impl Route {
 		let split = request
 			.filter(|request| !request.text.is_empty())
 			.and_then(|request| {
+				// Something follows the request, so it is delivered as a quote and
+				// never as a whole input.
 				let added = instruction
 					.strip_prefix(&request.text)?
-					.strip_prefix("\n\n")?;
+					.strip_prefix("\n\n")
+					.filter(|added| !added.is_empty())?;
 				Some((request, added.to_owned()))
 			});
 		match split {
@@ -127,6 +130,10 @@ pub enum Route {
 		thread: String,
 		named: Vec<String>,
 		text: String,
+		/// A child credential of the person posted it (ADR 0063): a Run's, so
+		/// the words are an Agent's.
+		#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+		delegated: bool,
 	},
 	/// A Task Plan proposal under review. `request_id` links the Conductor
 	/// Request that only the Proposal's own transitions close (ADR 0240 §3).
@@ -2553,8 +2560,13 @@ mod migration_tests {
 		}
 	}
 
-	#[test]
-	fn a_persons_thread_message_reaches_its_readers_as_the_person_wrote_it() {
+	#[rstest::rstest]
+	#[case::a_person(false, None)]
+	#[case::a_child_credential(true, Some("Quoted from an Agent "))]
+	fn a_thread_message_is_a_persons_words_only_when_a_person_posted_it(
+		#[case] delegated: bool,
+		#[case] quoted: Option<&str>,
+	) {
 		let mut events = Vec::new();
 		let document: Topology = serde_json::from_value(serde_json::json!({
 			"participants":[{"id":"writer","agent":"author@1.0.0","why":"Draft the report."},
@@ -2593,6 +2605,7 @@ mod migration_tests {
 				thread: "feedback".into(),
 				named: vec![],
 				text: words.into(),
+				delegated,
 			}),
 			None,
 		) else {
@@ -2600,10 +2613,14 @@ mod migration_tests {
 		};
 
 		assert_eq!(notices.len(), 1);
-		assert_eq!(
-			crate::agent_result::render_texts(&notices[0].messages),
-			words
-		);
+		let rendered = crate::agent_result::render_texts(&notices[0].messages);
+		match quoted {
+			None => assert_eq!(rendered, words),
+			Some(author) => assert!(
+				rendered.starts_with(author) && rendered.ends_with(&format!("\n> {words}")),
+				"{rendered}"
+			),
+		}
 	}
 
 	#[test]

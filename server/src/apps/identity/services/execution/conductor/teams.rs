@@ -659,8 +659,10 @@ async fn conduct_inner(
 		let dispatch = if routed {
 			// An instruction that opens with a top-level Card's request passes
 			// the requester's words on as theirs. A planned Subnode's Task
-			// records its owner, but its description is the Conductor's.
-			let request = if text.starts_with(&task.description)
+			// records its owner, but its description is the Conductor's, and a
+			// Card from another Node holds what that Node sent.
+			let request = if run.is_local(f.config.deployment.as_str())
+				&& text.starts_with(&task.description)
 				&& link_root(access, task.thread_id).await?.is_none()
 			{
 				Some(task.requester_words())
@@ -4674,10 +4676,13 @@ pub(crate) async fn requester_note(
 		.split(|c: char| !c.is_alphanumeric() && !matches!(c, '@' | '-' | '_'))
 		.filter_map(|word| word.strip_prefix('@').map(str::to_owned))
 		.collect();
+	// A Run posts with a child credential under its person's name.
+	let delegated = !crate::apps::identity::services::person::is_person(access).await?;
 	let (event, mut notices) = state
 		.append(
 			&mut **access.tx,
 			JournalChange::Routed(Route::PersonNote {
+				delegated,
 				from,
 				message: message.id,
 				thread: name.clone(),

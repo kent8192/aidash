@@ -346,6 +346,7 @@ impl State {
 				thread,
 				named,
 				text,
+				delegated,
 				..
 			} => {
 				let link = doc
@@ -364,7 +365,11 @@ impl State {
 				Ok(recipients
 					.map(|id| Notice {
 						recipient: Some(id.clone()),
-						messages: vec![NoticeText::person(text.clone())],
+						messages: vec![if *delegated {
+							NoticeText::agent(text.clone())
+						} else {
+							NoticeText::person(text.clone())
+						}],
 						pieces: Vec::new(),
 					})
 					.collect())

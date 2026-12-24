@@ -430,6 +430,7 @@ async fn scripted_subnode_appends_rebuild_each_projection(
 					thread: "to-worker".into(),
 					named: vec![],
 					text: "Update the review".into(),
+					delegated: false,
 				}),
 			),
 			(
