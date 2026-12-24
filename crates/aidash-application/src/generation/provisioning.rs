@@ -203,8 +203,11 @@ async fn terminal_once(
 }
 
 /// Recover a bounded batch while preserving remote-before-local and lock order.
-pub async fn reconcile_remote(repository: &dyn GenerationProvisioning) -> Result<()> {
-	next_pass_if_busy(repository.dispatch_remote().await)?;
+pub async fn reconcile_remote(
+	outside: &mut crate::OutsideTx,
+	repository: &dyn GenerationProvisioning,
+) -> Result<()> {
+	next_pass_if_busy(repository.dispatch_remote(outside).await)?;
 	next_pass_if_busy(repository.reconcile_foreign().await)?;
 	Ok(())
 }
@@ -214,14 +217,14 @@ pub async fn reconcile_local(
 	repository: &dyn GenerationProvisioning,
 	validation: &DefinitionValidation,
 ) -> Result<usize> {
-	let mut visibility = repository.begin_read().await?;
-	let jobs = visibility.jobs().await?;
+	let mut visibility = repository.begin_read(outside).await?;
+	let jobs = visibility.jobs(outside).await?;
 	let count = jobs.len();
 	for job in jobs {
 		// One unit of work per job (ADR 0153): an Atomic Transaction that
 		// commits mid-pass fails only the job it interrupts.
 		drop(visibility);
-		visibility = repository.begin_read().await?;
+		visibility = repository.begin_read(outside).await?;
 		let result = if job.expires_at <= repository.now() {
 			terminal(
 				outside,

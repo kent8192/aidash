@@ -129,13 +129,14 @@ fn stage(run: &Run) -> String {
 /// Returns whether a generic worker-retry metric should be incremented.
 /// Every write is fenced by the original worker token in the repository.
 pub async fn recover(
+	outside: &mut aidash_application::OutsideTx,
 	store: &dyn ExecutionRecoveryStore,
 	token: Uuid,
 	failure: impl Into<StepFailure>,
 	now: DateTime<Utc>,
 ) -> Result<bool> {
 	let StepFailure { failure, boundary } = failure.into();
-	let Some(mut current) = store.leased_run(token).await? else {
+	let Some(mut current) = store.leased_run(outside, token).await? else {
 		return Ok(false);
 	};
 	if current.control == RunControl::Cancelled {
@@ -789,7 +790,7 @@ pub async fn recover(
 		failure,
 		ExecutionFailure::ProjectionRetired(_) | ExecutionFailure::TaskPodCapacityExhausted(_)
 	) && let Some(need) = aidash_application::connection_wait::failure_need(&current)
-		&& let Some(policy) = store.connection_wait_policy(&current).await?
+		&& let Some(policy) = store.connection_wait_policy(outside, &current).await?
 	{
 		let key = format!(
 			"{}:failure:connection:{}",
@@ -797,7 +798,7 @@ pub async fn recover(
 			aidash_domain::registry::rules::digest(&serde_json::json!(need.resource))
 		);
 		let request = store
-			.connection_request(&current, &need.prompt_for(&current), &key)
+			.connection_request(outside, &current, &need.prompt_for(&current), &key)
 			.await?;
 		let deadline = policy.deadline(request.created_at, 0);
 		apply_and_save(
@@ -913,6 +914,7 @@ pub(crate) enum OutageResume {
 /// Resume a Run whose turn has come. A Run woken before its turn stays parked, and
 /// its row changes only when the saved wake no longer holds.
 pub(crate) async fn resume_outage_wait(
+	outside: &mut aidash_application::OutsideTx,
 	store: &dyn ExecutionStore,
 	run: &mut Run,
 	token: Uuid,
@@ -933,7 +935,7 @@ pub(crate) async fn resume_outage_wait(
 		return Err(Error::Invalid("expected Outage wait state".into()));
 	};
 	let turn = match outage_id.as_deref() {
-		Some(id) => store.outage_turn(run.id, id, now).await?,
+		Some(id) => store.outage_turn(outside, run.id, id, now).await?,
 		None => OutageTurn::Now,
 	};
 	let deadline = *started_at + OUTAGE_BOUND;

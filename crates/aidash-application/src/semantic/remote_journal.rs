@@ -47,11 +47,12 @@ pub async fn prepare(
 	.await
 }
 pub async fn bound(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn JournalRepository,
 	operation: &Operation,
 	binding: &Binding,
 ) -> Result<Record> {
-	let record = repository.bound(operation.id).await?;
+	let record = repository.bound(outside, operation.id).await?;
 	if record.digest != operation.digest()?
 		|| record.binding != json!({"operation":operation,"semantic":binding})
 	{

@@ -587,11 +587,7 @@ impl std::ops::Deref for CallerTask {
 
 #[async_trait]
 impl EgressScopes for CallerTask {
-	async fn resolve(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		credential: &str,
-	) -> aidash_application::Result<ScopeSettings> {
+	async fn resolve(&self, credential: &str) -> aidash_application::Result<ScopeSettings> {
 		let scope = self.authority.authenticate(credential).await?;
 		self.initialize(&scope.id)
 			.await
@@ -609,14 +605,13 @@ impl EgressScopes for CallerTask {
 	}
 	async fn admit_external(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		credential: &str,
 		service: &str,
 		method: &str,
 		path: &str,
 		digest: &str,
 	) -> aidash_application::Result<ExternalAdmission> {
-		let settings = self.resolve(outside, credential).await?;
+		let settings = self.resolve(credential).await?;
 		let settings = self.check_active(&settings, credential).await?;
 		let mut admission = match self
 			.authority

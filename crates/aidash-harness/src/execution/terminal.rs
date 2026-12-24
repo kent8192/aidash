@@ -57,15 +57,18 @@ pub async fn settle(scope: &mut dyn FailureScope, result: Result<TaskStatus>) ->
 }
 
 /// A failed input delivery is deferred without starving ordinary runnable work.
-pub async fn pending(repository: &dyn TerminalRepository) -> Result<bool> {
-	let Some(run) = repository.pending_inputs().await? else {
+pub async fn pending(
+	outside: &mut aidash_application::OutsideTx,
+	repository: &dyn TerminalRepository,
+) -> Result<bool> {
+	let Some(run) = repository.pending_inputs(outside).await? else {
 		return Ok(false);
 	};
 	match repository.deliver_inputs(&run).await {
 		Ok(()) => Ok(true),
 		Err(error) => {
 			tracing::warn!(run_id=%run.id, %error, "terminal run message delivery deferred");
-			repository.defer_inputs(run.id).await?;
+			repository.defer_inputs(outside, run.id).await?;
 			Ok(false)
 		}
 	}

@@ -225,7 +225,7 @@ pub async fn advance_admitted(
 ) -> Result<()> {
 	// Every line logged during the step names the Run and its Tenant, so an
 	// administrator can name both in a Safety Stop (ADR 0101).
-	let tenant = scope.tenant().await.unwrap_or_default();
+	let tenant = scope.tenant(outside).await.unwrap_or_default();
 	let (run_id, task_id, phase, step) = {
 		let metadata = scope.metadata();
 		(
@@ -318,7 +318,7 @@ async fn advance_step(
 		Err(error) => return Err(error),
 	}
 	if let Some(busy) = placement {
-		scope.defer_placement(token, busy.space).await?;
+		scope.defer_placement(outside, token, busy.space).await?;
 		timings::outcome("placement_wait");
 		metrics::counter!("aidash_worker_steps_total", "outcome" => "placement_wait").increment(1);
 		return Ok(());
@@ -352,8 +352,14 @@ async fn advance_step(
 				failure: scope.classify_failure(error),
 			}
 		};
-		if crate::recovery::recover(scope.recovery_store(), token, failure, chrono::Utc::now())
-			.await?
+		if crate::recovery::recover(
+			outside,
+			scope.recovery_store(),
+			token,
+			failure,
+			chrono::Utc::now(),
+		)
+		.await?
 		{
 			metrics::counter!("aidash_worker_retries_total").increment(1);
 		}
@@ -368,7 +374,7 @@ pub async fn failure_once(
 	seconds: i32,
 ) -> Result<bool> {
 	let token = Uuid::new_v4();
-	let Some(mut scope) = repository.claim_failure(token, seconds).await? else {
+	let Some(mut scope) = repository.claim_failure(outside, token, seconds).await? else {
 		return Ok(false);
 	};
 	if terminal::finish_cancelled(scope.as_mut()).await? {
@@ -417,7 +423,7 @@ async fn terminal_once(
 	if failure_once(outside, repository, leases.clone(), seconds).await? {
 		return Ok(true);
 	}
-	terminal::pending(repository).await
+	terminal::pending(outside, repository).await
 }
 
 pub async fn deliver_terminal_until(

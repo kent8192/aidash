@@ -541,7 +541,7 @@ impl Executor<'_> {
 				} => {
 					if run.recovery.team_wait && !self.seat_was_called(run).await? {
 						return self
-							.stay(run, &step, cursor, ResumeState::Ready(ready))
+							.stay(outside, run, &step, cursor, ResumeState::Ready(ready))
 							.await;
 					}
 					self.begin_seat(outside, run, &step).await
@@ -708,7 +708,7 @@ impl Executor<'_> {
 			if expects_ask {
 				let cursor = run.recovery.thread_event_cursor.unwrap_or(0);
 				let resume = ResumeState::Ready(ReadyState {});
-				return self.stay(run, step, cursor, resume).await;
+				return self.stay(outside, run, step, cursor, resume).await;
 			}
 			// The Ask that woke this seat was withdrawn before the seat could start.
 			return self
@@ -750,7 +750,7 @@ impl Executor<'_> {
 		if turn.stays || expects_ask {
 			let cursor = run.recovery.thread_event_cursor.unwrap_or(0);
 			let resume = ResumeState::ToolCall(turn.state(run)?);
-			return self.stay(run, step, cursor, resume).await;
+			return self.stay(outside, run, step, cursor, resume).await;
 		}
 		let text = self.closing_text(outside, run, &turn).await?;
 		self.complete_seat(outside, run, step, Some(turn), text)
@@ -761,6 +761,7 @@ impl Executor<'_> {
 	/// the Run, which keeps its answered Asks and the Task's session.
 	async fn stay(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &mut Run,
 		step: &SeatStep<'_>,
 		cursor: i64,
@@ -772,7 +773,10 @@ impl Executor<'_> {
 		// Nothing in the Thread is work for a seat. Its work arrives as input, so
 		// the events that woke it are only passed over.
 		let filter = WaitFilter::from_recovery(&run.recovery);
-		let cursor = store.wait_events(run, cursor, &filter).await?.next_cursor;
+		let cursor = store
+			.wait_events(outside, run, cursor, &filter)
+			.await?
+			.next_cursor;
 		run.recovery.thread_event_cursor = Some(cursor);
 		let event = enter_task_wait(
 			run,

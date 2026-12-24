@@ -16,7 +16,7 @@ pub async fn prepare(
 	source: &str,
 	id: Uuid,
 ) -> Result<Prepared> {
-	let intent = repository.describe(source, id).await?;
+	let intent = repository.describe(outside, source, id).await?;
 	if intent.id != id
 		|| intent.home_node != source
 		|| intent.target_node != repository.node_id()

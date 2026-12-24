@@ -20,14 +20,16 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 pub async fn reads_visible(
+	outside: &mut crate::OutsideTx,
 	scope: &mut dyn RegistryReadScope,
 	transport: &dyn RegistryTransport,
 	run: Uuid,
 ) -> Result<bool> {
-	Ok(reads(scope, transport, run).await? == RemoteReads::Visible)
+	Ok(reads(outside, scope, transport, run).await? == RemoteReads::Visible)
 }
 /// What `run`'s reads of Agents found on other Nodes are to this reader, with the first cause.
 pub async fn reads(
+	outside: &mut crate::OutsideTx,
 	scope: &mut dyn RegistryReadScope,
 	transport: &dyn RegistryTransport,
 	run: Uuid,
@@ -35,11 +37,12 @@ pub async fn reads(
 	if let Some(reads) = scope.cached(run) {
 		return Ok(reads);
 	}
-	let reads = check(scope, transport, run).await?;
+	let reads = check(outside, scope, transport, run).await?;
 	scope.remember(run, reads.clone());
 	Ok(reads)
 }
 async fn check(
+	outside: &mut crate::OutsideTx,
 	scope: &mut dyn RegistryReadScope,
 	transport: &dyn RegistryTransport,
 	run: Uuid,
@@ -117,7 +120,7 @@ async fn check(
 			continue;
 		}
 		for batch in references.chunks(128) {
-			match transport.verify(&route, batch).await {
+			match transport.verify(outside, &route, batch).await {
 				Verification::Verified => scope.answered(&node),
 				Verification::Rejected => {
 					scope.answered(&node);

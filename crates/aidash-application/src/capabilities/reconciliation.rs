@@ -21,7 +21,7 @@ pub async fn drive(
 	runner: &dyn RunnerTransport,
 	id: Uuid,
 ) -> Result<()> {
-	let snapshot = repository.snapshot(id).await?;
+	let snapshot = repository.snapshot(outside, id).await?;
 	let outcome = if snapshot.kind == aidash_domain::external_agent::TOOL {
 		Box::pin(crate::external_agent::reconcile(
 			outside, repository, runner, &snapshot, id,

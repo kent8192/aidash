@@ -206,6 +206,7 @@ impl Executor<'_> {
 		}
 		let request = home
 			.human_request(
+				outside,
 				run,
 				"INFORMATION_REQUEST",
 				&prompt,
@@ -279,7 +280,7 @@ impl Executor<'_> {
 			})?;
 		let cache = if run.context.cache_features().model_calls {
 			Some(JudgeCache {
-				scope: self.environment.cache_scope(run).await?,
+				scope: self.environment.cache_scope(outside, run).await?,
 				run: run.id,
 				explicit: config.resolve_prompt_cache(agent.prompt_cache)
 					== CacheResolution::Markers,

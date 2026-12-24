@@ -119,6 +119,7 @@ impl Executor<'_> {
 		let home = self.environment.home(run);
 		let request = home
 			.human_request(
+				outside,
 				run,
 				aidash_domain::oauth_connections::CONNECTION_REQUEST_KIND,
 				&need.prompt_for(run),
@@ -267,7 +268,7 @@ impl Executor<'_> {
 				.await;
 			let resumed = visibility.resume(outside).await;
 			if let Some(guard) = guard {
-				guard.resume().await?;
+				guard.resume(outside).await?;
 			}
 			resumed?;
 			if let Some(guard) = guard {

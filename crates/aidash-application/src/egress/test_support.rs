@@ -72,11 +72,7 @@ impl MemoryScopes {
 }
 #[async_trait]
 impl EgressScopes for MemoryScopes {
-	async fn resolve(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		credential: &str,
-	) -> Result<ScopeSettings> {
+	async fn resolve(&self, credential: &str) -> Result<ScopeSettings> {
 		if !super::credentials_match(&self.credential, credential)
 			|| self.state.lock().unwrap().revoked
 		{
@@ -86,7 +82,6 @@ impl EgressScopes for MemoryScopes {
 	}
 	async fn admit_external(
 		&self,
-		_outside: &mut crate::OutsideTx,
 		_: &str,
 		_: &str,
 		_: &str,

@@ -2373,17 +2373,12 @@ mod tests {
 
 	#[async_trait::async_trait]
 	impl EgressScopes for CountedResolve {
-		async fn resolve(
-			&self,
-			_outside: &mut aidash_application::OutsideTx,
-			c: &str,
-		) -> aidash_application::Result<ScopeSettings> {
+		async fn resolve(&self, c: &str) -> aidash_application::Result<ScopeSettings> {
 			self.1.fetch_add(1, Ordering::SeqCst);
 			self.0.resolve(c).await
 		}
 		async fn admit_external(
 			&self,
-			_outside: &mut aidash_application::OutsideTx,
 			c: &str,
 			s: &str,
 			m: &str,
@@ -2445,16 +2440,11 @@ mod tests {
 	struct StalledChecks(Arc<MemoryScopes>, std::sync::atomic::AtomicUsize);
 	#[async_trait::async_trait]
 	impl EgressScopes for StalledChecks {
-		async fn resolve(
-			&self,
-			_outside: &mut aidash_application::OutsideTx,
-			c: &str,
-		) -> aidash_application::Result<ScopeSettings> {
+		async fn resolve(&self, c: &str) -> aidash_application::Result<ScopeSettings> {
 			self.0.resolve(c).await
 		}
 		async fn admit_external(
 			&self,
-			_outside: &mut aidash_application::OutsideTx,
 			c: &str,
 			s: &str,
 			m: &str,
@@ -2607,11 +2597,7 @@ mod tests {
 	);
 	#[async_trait::async_trait]
 	impl EgressScopes for RevokedCredential {
-		async fn resolve(
-			&self,
-			_outside: &mut aidash_application::OutsideTx,
-			c: &str,
-		) -> aidash_application::Result<ScopeSettings> {
+		async fn resolve(&self, c: &str) -> aidash_application::Result<ScopeSettings> {
 			if self.1.load(Ordering::SeqCst) {
 				return Err(aidash_application::Error::Unauthorized);
 			}
@@ -2623,7 +2609,6 @@ mod tests {
 		}
 		async fn admit_external(
 			&self,
-			_outside: &mut aidash_application::OutsideTx,
 			c: &str,
 			s: &str,
 			m: &str,
@@ -3964,11 +3949,7 @@ mod tests {
 	}
 	#[async_trait::async_trait]
 	impl EgressScopes for FaultyScopes {
-		async fn resolve(
-			&self,
-			_outside: &mut aidash_application::OutsideTx,
-			c: &str,
-		) -> aidash_application::Result<ScopeSettings> {
+		async fn resolve(&self, c: &str) -> aidash_application::Result<ScopeSettings> {
 			if self.resolve_fails {
 				return Err(aidash_application::Error::upstream(
 					Service::Egress,
@@ -3980,7 +3961,6 @@ mod tests {
 		}
 		async fn admit_external(
 			&self,
-			_outside: &mut aidash_application::OutsideTx,
 			c: &str,
 			s: &str,
 			m: &str,

@@ -11,6 +11,7 @@ pub async fn admit<R: Send>(
 	if repository.remote() {
 		let reservation = repository
 			.admit_remote(
+				outside,
 				attempt,
 				request.inference_digest(),
 				request.response_format.as_ref()

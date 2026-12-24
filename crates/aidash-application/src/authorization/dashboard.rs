@@ -26,7 +26,7 @@ impl DashboardAuthority {
 	}
 	/// Install a restricting policy durably before admitting requests or
 	/// refreshing status.
-	pub async fn reconcile_policy(&self) -> Result<()> {
+	pub async fn reconcile_policy(&self, outside: &mut crate::OutsideTx) -> Result<()> {
 		let Some(policy) = self
 			.accounts
 			.policy()
@@ -34,15 +34,16 @@ impl DashboardAuthority {
 		else {
 			return Ok(());
 		};
-		for account in self.accounts.identities().await? {
+		for account in self.accounts.identities(outside).await? {
 			if policy.require_identity(&account.issuer).is_err() {
-				self.disable(account.id, None).await?;
+				self.disable(outside, account.id, None).await?;
 			}
 		}
 		Ok(())
 	}
 	pub async fn admit_login(
 		&self,
+		outside: &mut crate::OutsideTx,
 		scope: &mut dyn crate::ports::authorization::dashboard::LoginAccounts,
 		sign_in: &SignIn,
 	) -> Result<Account> {
@@ -56,7 +57,7 @@ impl DashboardAuthority {
 			if policy.issuers.retires_refused()
 				&& let Some(account) = scope.find(sign_in).await?
 			{
-				self.disable(account.id, None).await?;
+				self.disable(outside, account.id, None).await?;
 			}
 			return Err(error);
 		}
@@ -72,16 +73,16 @@ impl DashboardAuthority {
 				&& let Some(status) = status
 			{
 				if status.disabled {
-					self.disable(account.id, Some(started)).await?;
+					self.disable(outside, account.id, Some(started)).await?;
 				} else if account.disabled_at.is_none() {
 					self.accounts
-						.record_valid(account.id, started, status.valid_since)
+						.record_valid(outside, account.id, started, status.valid_since)
 						.await?;
 				}
 			}
 			return Err(Error::Forbidden);
 		}
-		let account = scope.register(sign_in).await?;
+		let account = scope.register(outside, sign_in).await?;
 		if account.disabled_at.is_some() {
 			return Err(Error::Forbidden);
 		}
@@ -91,27 +92,39 @@ impl DashboardAuthority {
 		// The repository distinguishes Demo and Host Access reservations and
 		// checks each Tenant's issuer restrictions before making a Mapping.
 		if let Some(email) = &sign_in.verified_email {
-			scope.fulfil_demo_reservations(account.id, email).await?;
+			scope
+				.fulfil_demo_reservations(outside, account.id, email)
+				.await?;
 		}
 		if policy.provisions_personal(&sign_in.issuer) {
-			scope.provision_personal(account.id).await?;
+			scope.provision_personal(outside, account.id).await?;
 		}
 		if let Some(status) = status {
 			self.accounts
-				.record_valid(account.id, started, status.valid_since)
+				.record_valid(outside, account.id, started, status.valid_since)
 				.await?;
 		}
 		Ok(account)
 	}
-	pub async fn account_valid(&self, account: &Account) -> Result<()> {
-		self.account_valid_with(account, Recheck::Online).await
+	pub async fn account_valid(
+		&self,
+		outside: &mut crate::OutsideTx,
+		account: &Account,
+	) -> Result<()> {
+		self.account_valid_with(outside, account, Recheck::Online)
+			.await
 	}
 	/// [`Self::account_valid`] for an already admitted stream frame, whose caller
 	/// has just made the interactive check with the same `recheck`. With common
 	/// authentication and [`Recheck::WithinT`], that check's answer, reused within
 	/// T, stands for the Authentication Server's, so the origin is not asked again
 	/// on every frame (#876 decisions 2, 4 and 5). The local checks still run.
-	pub async fn account_valid_with(&self, account: &Account, recheck: Recheck) -> Result<()> {
+	pub async fn account_valid_with(
+		&self,
+		outside: &mut crate::OutsideTx,
+		account: &Account,
+		recheck: Recheck,
+	) -> Result<()> {
 		if account.disabled_at.is_some() {
 			return Err(Error::Forbidden);
 		}
@@ -123,7 +136,7 @@ impl DashboardAuthority {
 			// Removing a restriction takes effect durably at this boundary. Keep
 			// generic OIDC's request rejection and background issuer retirement.
 			if policy.issuers.retires_refused() {
-				self.disable(account.id, None).await?;
+				self.disable(outside, account.id, None).await?;
 			}
 			return Err(Error::Forbidden);
 		}
@@ -134,7 +147,7 @@ impl DashboardAuthority {
 			authority.validate_origin(account.id).await?;
 			return self
 				.accounts
-				.record_valid(account.id, self.accounts.now(), None)
+				.record_valid(outside, account.id, self.accounts.now(), None)
 				.await;
 		}
 		let Some(status) = &self.status else {
@@ -151,11 +164,11 @@ impl DashboardAuthority {
 		match status.lookup(&account.issuer, &account.subject).await {
 			Ok(status) if !status.disabled => {
 				self.accounts
-					.record_valid(account.id, now, status.valid_since)
+					.record_valid(outside, account.id, now, status.valid_since)
 					.await
 			}
 			Ok(_) => {
-				self.disable(account.id, Some(now)).await?;
+				self.disable(outside, account.id, Some(now)).await?;
 				Err(Error::Forbidden)
 			}
 			Err(_)
@@ -168,39 +181,50 @@ impl DashboardAuthority {
 			Err(_) => Err(Error::IdentityStatusUnavailable),
 		}
 	}
-	pub async fn disable(&self, identity: Uuid, started: Option<DateTime<Utc>>) -> Result<()> {
-		if self.accounts.disable_if_current(identity, started).await? {
-			self.accounts.mark_waiting_disabled(identity).await?;
+	pub async fn disable(
+		&self,
+		outside: &mut crate::OutsideTx,
+		identity: Uuid,
+		started: Option<DateTime<Utc>>,
+	) -> Result<()> {
+		if self
+			.accounts
+			.disable_if_current(outside, identity, started)
+			.await?
+		{
+			self.accounts
+				.mark_waiting_disabled(outside, identity)
+				.await?;
 		}
 		Ok(())
 	}
-	pub async fn resume(&self, identity: Uuid) -> Result<()> {
+	pub async fn resume(&self, outside: &mut crate::OutsideTx, identity: Uuid) -> Result<()> {
 		let mut scope = self.accounts.recovery().await?;
-		let account = scope.account(identity).await?;
+		let account = scope.account(outside, identity).await?;
 		if account.disabled_at.is_some()
 			|| account.last_valid_at.is_none_or(|last| {
 				last <= self.accounts.now() - Duration::seconds(STATUS_FRESH_SECONDS)
 			}) {
 			return Ok(());
 		}
-		for run in scope.waiting(identity).await? {
+		for run in scope.waiting(outside, identity).await? {
 			if scope.resume_original(identity, run).await? {
 				scope.notify();
 			}
 		}
 		Ok(())
 	}
-	pub async fn active(&self) -> Result<Vec<Account>> {
-		self.reconcile_policy().await?;
+	pub async fn active(&self, outside: &mut crate::OutsideTx) -> Result<Vec<Account>> {
+		self.reconcile_policy(outside).await?;
 		self.accounts.active().await
 	}
-	pub async fn restore(&self, identity: Uuid) -> Result<()> {
+	pub async fn restore(&self, outside: &mut crate::OutsideTx, identity: Uuid) -> Result<()> {
 		let policy = self
 			.accounts
 			.policy()
 			.ok_or_else(|| Error::NotFound("dashboard sign-in is not configured".into()))?;
 		let mut scope = self.accounts.recovery().await?;
-		let account = scope.account(identity).await?;
+		let account = scope.account(outside, identity).await?;
 		if policy.require_identity(&account.issuer).is_err() || account.disabled_at.is_none() {
 			return Err(Error::Conflict(
 				"identity is not disabled for the configured issuer".into(),
@@ -217,13 +241,13 @@ impl DashboardAuthority {
 		}
 		scope.restore(identity, started).await
 	}
-	pub async fn refresh(&self, account: Account) {
+	pub async fn refresh(&self, outside: &mut crate::OutsideTx, account: Account) {
 		let policy = self.accounts.policy();
 		if policy
 			.as_ref()
 			.is_some_and(|policy| policy.require_identity(&account.issuer).is_err())
 		{
-			if let Err(error) = self.disable(account.id, None).await {
+			if let Err(error) = self.disable(outside, account.id, None).await {
 				tracing::warn!(identity_id=%account.id, %error, "old-issuer identity could not be disabled");
 			}
 			return;
@@ -235,9 +259,9 @@ impl DashboardAuthority {
 		{
 			return;
 		}
-		match self.account_valid(&account).await {
+		match self.account_valid(outside, &account).await {
 			Ok(()) => {
-				if let Err(error) = self.resume(account.id).await {
+				if let Err(error) = self.resume(outside, account.id).await {
 					tracing::warn!(identity_id=%account.id, %error, "status recovery check failed");
 				}
 			}
@@ -259,13 +283,14 @@ impl DashboardAuthority {
 }
 
 pub async fn backchannel_logout(
+	outside: &mut crate::OutsideTx,
 	scope: &dyn crate::ports::authorization::dashboard::BackchannelLogout,
 	token: &str,
 ) -> Result<()> {
 	let verified = scope.verified_claims(token).await?;
 	let claims =
 		aidash_domain::identity::dashboard::logout_claims(&verified, scope.now().timestamp())?;
-	scope.revoke(&claims).await
+	scope.revoke(outside, &claims).await
 }
 
 #[cfg(test)]

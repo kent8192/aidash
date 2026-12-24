@@ -1243,14 +1243,16 @@ impl application::Authority for Gateway {
 	}
 	async fn served(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		session: Uuid,
 		bytes: u64,
 	) -> aidash_application::Result<()> {
-		self.served_native(outside, tenant, session, bytes)
-			.await
-			.map_err(Into::into)
+		// The gateway serves each connection on a task of its own.
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| self.served_native(outside, tenant, session, bytes).await,
+		))
+		.await
+		.map_err(Into::into)
 	}
 }
 

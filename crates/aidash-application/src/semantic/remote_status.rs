@@ -54,6 +54,7 @@ pub async fn run_receipt(scope: &mut dyn StatusScope, id: Uuid) -> Result<Option
 	provenance(scope, receipt).await
 }
 pub async fn load(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn StatusRepository,
 	grant: Uuid,
 	binding: &Binding,
@@ -62,7 +63,7 @@ pub async fn load(
 	let record = if binding.disabled() {
 		None
 	} else {
-		repository.latest(grant).await?
+		repository.latest(outside, grant).await?
 	};
 	Ok(project(binding, reason, record)?)
 }

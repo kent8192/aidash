@@ -66,7 +66,15 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 	let (mut access, description) = repository
 		.description(outside, node, operation.grant_id)
 		.await?;
-	let reading = Box::pin(read(repository, &mut access, node, &operation, description)).await;
+	let reading = Box::pin(read(
+		outside,
+		repository,
+		&mut access,
+		node,
+		&operation,
+		description,
+	))
+	.await;
 	let reading = access.finish_phase(reading).await?;
 	journal::prepare(
 		repository.journal(),
@@ -119,6 +127,7 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 
 /// Check the caller's authority and inputs, then read what the search may use.
 async fn read<R, S>(
+	outside: &mut crate::OutsideTx,
 	repository: &R,
 	access: &mut S,
 	node: &str,
@@ -150,7 +159,10 @@ where
 	{
 		return Err(Error::Forbidden);
 	}
-	if !repository.verify_operation(node, operation).await? {
+	if !repository
+		.verify_operation(outside, node, operation)
+		.await?
+	{
 		return Err(Error::Forbidden);
 	}
 	let agent = AgentConfig::from_snapshot(&description.inspection.binding_snapshot)?;
@@ -292,7 +304,7 @@ async fn claim<R: SemanticSearchRepository + ?Sized>(
 				confirm(repository, outside, node, operation, reading).await?;
 				repository
 					.journal()
-					.expire_cached(operation.id, fence)
+					.expire_cached(outside, operation.id, fence)
 					.await?;
 				expired = true;
 			}
@@ -357,7 +369,10 @@ async fn retrieve<R: SemanticSearchRepository + ?Sized>(
 	attempt: &Attempt,
 	preparing: &mut Option<Input>,
 ) -> Result<SearchResult> {
-	reading.search.check_points(repository.vector()).await?;
+	reading
+		.search
+		.check_points(outside, repository.vector())
+		.await?;
 	let Binding::RequiredHome {
 		embedding,
 		execution_lineage,
@@ -381,7 +396,9 @@ async fn retrieve<R: SemanticSearchRepository + ?Sized>(
 	};
 	dispatch::prepare(repository.dispatch(), &admission, node).await?;
 	*preparing = Some(admission.clone());
-	let mut reservations = repository.receiver_reservations(node, &admission).await?;
+	let mut reservations = repository
+		.receiver_reservations(outside, node, &admission)
+		.await?;
 	remote::verify_receipts(execution_lineage, &reservations, &admission.usage)?;
 	let (mut access, _) = repository
 		.description(outside, node, operation.grant_id)
@@ -394,7 +411,7 @@ async fn retrieve<R: SemanticSearchRepository + ?Sized>(
 	// Commit the Home's reservation before the admission names it. Until
 	// `admitted`, aborting the attempt refunds both owners.
 	reservations.extend(access.finish_phase(reserved).await?);
-	dispatch::admitted(repository.dispatch(), &admission, &reservations).await?;
+	dispatch::admitted(outside, repository.dispatch(), &admission, &reservations).await?;
 	// Only a PREPARING attempt can be aborted.
 	*preparing = None;
 	journal::dispatched(repository.journal(), outside, attempt, &json!(reservations)).await?;

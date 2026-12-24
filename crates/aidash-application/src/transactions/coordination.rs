@@ -43,13 +43,17 @@ impl Coordinator {
 	}
 
 	/// The coordinator's decision for the participant holding `share`.
-	pub async fn decision(&self, share: &Share) -> Result<Decision> {
+	pub async fn decision(
+		&self,
+		outside: &mut crate::OutsideTx,
+		share: &Share,
+	) -> Result<Decision> {
 		let proof =
 			if aidash_domain::nodes::same_deployment(&share.coordinator, self.repository.node_id())
 			{
 				self.status(share.id).await?.decision()
 			} else {
-				self.transport.decision(share).await?
+				self.transport.decision(outside, share).await?
 			};
 		if !decision_matches(share, &share.digest()?, &proof) {
 			return Err(Error::Conflict(
@@ -59,11 +63,12 @@ impl Coordinator {
 		Ok(proof)
 	}
 
-	pub async fn abort(&self, id: Uuid) -> Result<Status> {
+	pub async fn abort(&self, outside: &mut crate::OutsideTx, id: Uuid) -> Result<Status> {
 		// Peer I/O holds the recovery lease. Deployment Administrator abort must still compete for
 		// the immutable decision under the storage row lock, without that lease.
 		self.repository
 			.transition(
+				outside,
 				id,
 				CoordinatorTransition::Decide(CoordinatorDecision::Abort),
 				"Deployment Administrator requested abort",
@@ -77,23 +82,29 @@ impl Coordinator {
 	}
 
 	/// Recovery repeats this exact step without process-local outcome assumptions.
-	pub async fn advance(&self, id: Uuid) -> Result<Status> {
-		let mut scope = self.repository.acquire_recovery(id).await?;
-		let result = self.advance_locked(scope.as_mut(), id).await;
+	pub async fn advance(&self, outside: &mut crate::OutsideTx, id: Uuid) -> Result<Status> {
+		let mut scope = self.repository.acquire_recovery(outside, id).await?;
+		let result = self.advance_locked(outside, scope.as_mut(), id).await;
 		scope.release().await?;
 		result
 	}
 
-	async fn advance_locked(&self, scope: &mut dyn RecoveryScope, id: Uuid) -> Result<Status> {
+	async fn advance_locked(
+		&self,
+		outside: &mut crate::OutsideTx,
+		scope: &mut dyn RecoveryScope,
+		id: Uuid,
+	) -> Result<Status> {
 		let state = self.status(id).await?;
 		if state.complete {
 			return Ok(state);
 		}
-		scope.touch().await?;
+		scope.touch(outside).await?;
 		let manifest: Manifest = serde_json::from_value(state.manifest.clone())?;
 		if state.decision.is_none() && manifest.deadline <= self.repository.now() {
 			self.repository
 				.transition(
+					outside,
 					id,
 					CoordinatorTransition::Decide(CoordinatorDecision::Abort),
 					"deadline elapsed before durable decision",
@@ -104,14 +115,16 @@ impl Coordinator {
 		let votes = self.votes(id).await?;
 		if let Some((vote, operation)) = next_participant(&state, &votes)? {
 			let share = state.share(&vote.node_id)?;
-			match self.send(&state, &share, operation).await {
+			match self.send(outside, &state, &share, operation).await {
 				Ok(response) => {
 					validate_acknowledgement(&share, &state, operation, &response)?;
 					self.repository.fault(id, "coordinator.vote.before").await?;
 					self.repository
 						.settle_authority(id, &vote.node_id, &response.phase)
 						.await?;
-					scope.acknowledge(&vote.node_id, &response.phase).await?;
+					scope
+						.acknowledge(outside, &vote.node_id, &response.phase)
+						.await?;
 					self.repository.fault(id, "coordinator.vote.after").await?;
 				}
 				Err(error) => {
@@ -127,19 +140,22 @@ impl Coordinator {
 					{
 						self.repository
 							.transition(
+								outside,
 								id,
 								CoordinatorTransition::Decide(CoordinatorDecision::Abort),
 								&error.to_string(),
 							)
 							.await?;
 					} else {
-						scope.record_error(&error.to_string()).await?;
+						scope.record_error(outside, &error.to_string()).await?;
 					}
 				}
 			}
 		} else {
 			let (change, detail) = next_transition(&state, &votes)?;
-			self.repository.transition(id, change, detail).await?;
+			self.repository
+				.transition(outside, id, change, detail)
+				.await?;
 		}
 		self.status(id).await
 	}
@@ -147,6 +163,7 @@ impl Coordinator {
 	/// Send one participant its own share, never the manifest (ADR 0151).
 	async fn send(
 		&self,
+		outside: &mut crate::OutsideTx,
 		state: &Status,
 		share: &Share,
 		operation: ParticipantOperation,
@@ -155,18 +172,18 @@ impl Coordinator {
 		if operation == ParticipantOperation::Reserve {
 			self.repository.issue_authority(state, node).await?;
 		}
-		self.transport.send(share, node, operation).await
+		self.transport.send(outside, share, node, operation).await
 	}
 
-	pub async fn recover_once(&self) -> Result<()> {
-		self.recover_kind(false).await?;
-		self.recover_kind(true).await
+	pub async fn recover_once(&self, outside: &mut crate::OutsideTx) -> Result<()> {
+		self.recover_kind(outside, false).await?;
+		self.recover_kind(outside, true).await
 	}
 
-	pub async fn recover_kind(&self, aborted: bool) -> Result<()> {
+	pub async fn recover_kind(&self, outside: &mut crate::OutsideTx, aborted: bool) -> Result<()> {
 		let batch = self.repository.recovery_batch(aborted).await?;
 		for id in batch.ids() {
-			if let Err(error) = self.advance(*id).await {
+			if let Err(error) = self.advance(outside, *id).await {
 				tracing::warn!(%id, %error, "atomic transaction recovery pending");
 			}
 		}

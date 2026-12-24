@@ -140,7 +140,7 @@ impl Executor<'_> {
 						}
 						Err(error) => {
 							return self
-								.mcp_error(run, token, &checkpoint, error)
+								.mcp_error(outside, run, token, &checkpoint, error)
 								.await
 								.map(Some);
 						}
@@ -153,7 +153,7 @@ impl Executor<'_> {
 					&& let Err(error) = checkpoint.continue_call(self.environment.mcp_limits())
 				{
 					return self
-						.mcp_error(run, token, &checkpoint, error.into())
+						.mcp_error(outside, run, token, &checkpoint, error.into())
 						.await
 						.map(Some);
 				}
@@ -431,7 +431,9 @@ impl Executor<'_> {
 						return Err(Error::Port(source));
 					}
 					Err(error) if error.is_placement_contention() => {
-						store.invocation_unplaced(run, token, &round_key).await?;
+						store
+							.invocation_unplaced(outside, run, token, &round_key)
+							.await?;
 						return Err(error);
 					}
 					Err(error @ Error::TaskPodCapacityPending(_)) => {
@@ -460,7 +462,7 @@ impl Executor<'_> {
 					checkpoint.sent = None;
 					if let Err(error) = checkpoint.accept(input) {
 						return self
-							.mcp_error(run, token, &checkpoint, error.into())
+							.mcp_error(outside, run, token, &checkpoint, error.into())
 							.await
 							.map(Some);
 					}
@@ -473,6 +475,7 @@ impl Executor<'_> {
 
 	async fn mcp_error(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		_token: Uuid,
 		checkpoint: &CallCheckpoint,
@@ -489,6 +492,7 @@ impl Executor<'_> {
 		self.environment
 			.store()
 			.emit(
+				outside,
 				Some(run.thread_id),
 				"mcp.input_failed",
 				json!({"run_id":run.id,"call":checkpoint.key,"code":code}),
@@ -537,6 +541,7 @@ impl Executor<'_> {
 					run.state.tool_mut()?.mcp = Some(checkpoint.clone());
 					self.environment.store().checkpoint_mcp(run, token).await?;
 					self.mcp_error(
+						outside,
 						run,
 						token,
 						&checkpoint,
@@ -590,7 +595,7 @@ impl Executor<'_> {
 					call.visibility.suspend().await?;
 					tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 					call.visibility.resume(outside).await?;
-					call.guard.resume().await?;
+					call.guard.resume(outside).await?;
 					call.guard.inference(outside).await?;
 				}
 			}
@@ -632,6 +637,7 @@ impl Executor<'_> {
 					.environment
 					.store()
 					.completed_invocation(
+						outside,
 						run,
 						token,
 						&input_key,
@@ -730,7 +736,7 @@ impl Executor<'_> {
 						.to_string();
 				let home = self.environment.home(run);
 				let question = home
-					.human_request(run, "MCP_ELICITATION", &prompt, &input_key)
+					.human_request(outside, run, "MCP_ELICITATION", &prompt, &input_key)
 					.await?;
 				let answer = if let Some(answer) = question.response {
 					Some(answer)
@@ -815,7 +821,7 @@ impl Executor<'_> {
 		let mut plan_retry = aidash_application::model_calls::PlanRetry::default();
 		let (attempt, result) = loop {
 			let attempt = InferenceAttemptId::new();
-			let scope = self.environment.cache_scope(run).await.ok();
+			let scope = self.environment.cache_scope(outside, run).await.ok();
 			let reservation = call
 				.guard
 				.admit_inference(outside, attempt.0, &request)
@@ -913,9 +919,9 @@ impl Executor<'_> {
 					retry: aidash_application::model_calls::PlanRetry,
 				},
 			}
-			let interruption_watch = self
-				.environment
-				.watch_inference_interruption(run.id, i64::MAX);
+			let interruption_watch =
+				self.environment
+					.watch_inference_interruption(outside, run.id, i64::MAX);
 			let task_scope = self.environment.capture_task_scope();
 			let step_times = timings::share();
 			let infer_provider = Arc::clone(&provider);
@@ -1045,7 +1051,7 @@ impl Executor<'_> {
 					.map_err(|error| (InterruptionReason::StreamError, error))?;
 				checked.map_err(|error| (InterruptionReason::Revoked, error))?;
 				call.guard
-					.resume()
+					.resume(outside)
 					.await
 					.map_err(|error| (InterruptionReason::Revoked, error))?;
 				call.guard

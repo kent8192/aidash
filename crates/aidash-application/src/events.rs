@@ -8,7 +8,7 @@ pub async fn publish(
 	outbox: &dyn EventOutbox,
 	broker: Arc<dyn EventPublisher>,
 ) -> Result<usize> {
-	let batch: Arc<dyn EventOutboxBatch> = Arc::from(outbox.claim().await?);
+	let batch: Arc<dyn EventOutboxBatch> = Arc::from(outbox.claim(outside).await?);
 	// Leave half of the publication pool for other work.
 	let semaphore = Arc::new(Semaphore::new((batch.publication_pool_size() / 2).max(1)));
 	let context = ChildContext {
@@ -65,6 +65,7 @@ pub async fn publish(
 }
 
 pub async fn receive(
+	outside: &mut crate::OutsideTx,
 	inbox: &dyn EventInbox,
 	subscription: &mut dyn EventSubscription,
 	wakeup: &dyn EventWakeup,
@@ -75,7 +76,7 @@ pub async fn receive(
 		tracing::warn!("discarded malformed broker event");
 		return Ok(());
 	};
-	if inbox.receive(id).await? {
+	if inbox.receive(outside, id).await? {
 		wakeup.wake();
 	}
 	// A crash after commit is recovered by the worker's durable scan. A replay

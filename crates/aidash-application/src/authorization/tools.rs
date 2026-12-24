@@ -26,11 +26,14 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 
 /// Replace foreign authority before evaluating a tool flag.
-pub async fn refresh(repository: &dyn AgentToolRepository) -> Result<()> {
+pub async fn refresh(
+	outside: &mut crate::OutsideTx,
+	repository: &dyn AgentToolRepository,
+) -> Result<()> {
 	if !repository.is_remote() {
 		return Ok(());
 	}
-	if !repository.replace_remote_authority().await? {
+	if !repository.replace_remote_authority(outside).await? {
 		return Err(Error::Forbidden);
 	}
 	Ok(())
@@ -266,7 +269,7 @@ pub async fn authorize(
 	contract: &ToolContract,
 ) -> Result<()> {
 	named(
-		refresh(repository).await,
+		refresh(outside, repository).await,
 		call,
 		RefusalCheck::RemoteAuthority,
 		None,
@@ -285,7 +288,7 @@ pub async fn authorize(
 	// A Run started by a Remote Grant hands on only a Task its grant created at
 	// the Home (#654): the Home's record of the grant's outputs says which, and
 	// it is asked before this Node's lease is taken.
-	let delegated = delegated_output(repository, run, call, contract).await?;
+	let delegated = delegated_output(outside, repository, run, call, contract).await?;
 	let mut scope = repository.lease(outside).await?;
 	let result = authorize_in(
 		scope.as_mut(),
@@ -914,6 +917,7 @@ async fn filter_in<T: Send>(
 /// handed on (#654); any other is the model's mistake, answered like a Task
 /// that does not exist. `None` for every other call.
 async fn delegated_output(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn AgentToolRepository,
 	run: &RunMetadata,
 	call: &ToolCall,
@@ -934,7 +938,7 @@ async fn delegated_output(
 	if task == run.task_id {
 		return Ok(None);
 	}
-	if !repository.grant_output(task).await? {
+	if !repository.grant_output(outside, task).await? {
 		return Err(task_not_found(named));
 	}
 	Ok(Some(task))
@@ -1012,7 +1016,7 @@ pub async fn action(
 	kind: &str,
 	id: &str,
 ) -> Result<()> {
-	refresh(repository).await?;
+	refresh(outside, repository).await?;
 	let mut scope = repository.lease(outside).await?;
 	let result = async {
 		let resource = protected_resource(

@@ -47,7 +47,7 @@ impl Executor<'_> {
 		let provider = self.environment.provider(config.clone())?;
 		let scope = match &request.cache_scope {
 			Some(scope) => Some(scope.clone()),
-			None => self.environment.cache_scope(run).await.ok(),
+			None => self.environment.cache_scope(outside, run).await.ok(),
 		};
 		let mut dispatch = Dispatch::new(purpose, &request)?;
 		if let Some(key) = retry_key {
@@ -125,9 +125,11 @@ impl Executor<'_> {
 					retry: aidash_application::model_calls::PlanRetry,
 				},
 			}
-			let interruption_watch = self
-				.environment
-				.watch_inference_interruption(run.id, run.included_input_seq());
+			let interruption_watch = self.environment.watch_inference_interruption(
+				outside,
+				run.id,
+				run.included_input_seq(),
+			);
 			let task_scope = self.environment.capture_task_scope();
 			let step_times = timings::share();
 			let mut probe = cache::prepare(
@@ -250,7 +252,7 @@ impl Executor<'_> {
 			recorded?;
 			checked?;
 			if let Some(guard) = guard {
-				guard.resume().await?;
+				guard.resume(outside).await?;
 			}
 			request = again;
 		};
@@ -287,7 +289,7 @@ impl Executor<'_> {
 		recorded?;
 		checked?;
 		if let Some(guard) = guard {
-			guard.resume().await?;
+			guard.resume(outside).await?;
 		}
 		let response = result.map_err(Error::settled)?;
 		let output = parsed.ok_or_else(|| Error::Invalid(invalid.into()))?;

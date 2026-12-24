@@ -273,7 +273,7 @@ pub async fn cancel(
 	})
 	.await?;
 	if let Err(error) =
-		super::maintenance::deliver_cancel(maintenance, id, &intent.target_node).await
+		super::maintenance::deliver_cancel(outside, maintenance, id, &intent.target_node).await
 	{
 		maintenance.warn_cancel(id, &error, false);
 	}

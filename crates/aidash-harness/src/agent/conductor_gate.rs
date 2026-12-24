@@ -223,13 +223,14 @@ pub(super) enum ReplyWake {
 /// its readable inputs or the request closed; otherwise `park` parks it again
 /// with no model call.
 pub(super) async fn participant_reply_wake(
+	outside: &mut aidash_application::OutsideTx,
 	store: &dyn ExecutionStore,
 	run: &mut Run,
 	token: Uuid,
 	request: ConductorRequestId,
 	park: impl FnOnce(&mut Run) -> Result<RunEventKind>,
 ) -> Result<ReplyWake> {
-	match store.conductor_reply(run, request).await? {
+	match store.conductor_reply(outside, run, request).await? {
 		ConductorReplyGate::Resume => {
 			run.recovery.conductor_request = None;
 			Ok(ReplyWake::Resume(None))

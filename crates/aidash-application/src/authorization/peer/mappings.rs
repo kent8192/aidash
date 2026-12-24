@@ -162,11 +162,11 @@ pub async fn with_mapped<'o, R: MappingRepository, T: Send + 'o>(
 ) -> Result<T> {
 	identifier(subject)?;
 	let mapping = repository
-		.resolved(tenant, node, source, subject)
+		.resolved(outside, tenant, node, source, subject)
 		.await?
 		.ok_or(Error::Forbidden)?;
 	let local_subject = repository
-		.credential_subject(&mapping)
+		.credential_subject(outside, &mapping)
 		.await?
 		.ok_or(Error::Forbidden)?;
 	let deployment = repository.deployment().clone();

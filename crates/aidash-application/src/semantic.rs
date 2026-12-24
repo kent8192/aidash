@@ -15,12 +15,12 @@ pub async fn sweep(
 	repository: &dyn SemanticIndexingRepository,
 	vector: &dyn VectorIndex,
 ) -> Result<usize> {
-	let visibility = repository.begin_visibility().await?;
-	let ids = repository.due().await?;
+	let visibility = repository.begin_visibility(outside).await?;
+	let ids = repository.due(outside).await?;
 	drop(visibility);
 	let mut processed = 0;
 	for id in ids {
-		let _visibility = repository.begin_visibility().await?;
+		let _visibility = repository.begin_visibility(outside).await?;
 		match process(outside, repository, vector, id).await {
 			Ok(true) => processed += 1,
 			Ok(false) => {}
@@ -43,7 +43,7 @@ pub async fn process(
 	vector: &dyn VectorIndex,
 	id: Uuid,
 ) -> Result<bool> {
-	let Some((thread, authority)) = repository.initial(id).await? else {
+	let Some((thread, authority)) = repository.initial(outside, id).await? else {
 		return Ok(false);
 	};
 	// Every scope borrows the saved authority, so no closure takes it.
@@ -56,7 +56,7 @@ pub async fn process(
 			match with_indexing_restore(repository, outside, thread, authority, |scope, _within| {
 				Box::pin(async move {
 					scope.durable();
-					prepare_index(scope, vector, thread, id, authority, read).await
+					prepare_index(outside, scope, vector, thread, id, authority, read).await
 				})
 			})
 			.await
@@ -155,6 +155,7 @@ enum IndexContent {
 }
 
 async fn prepare_index(
+	outside: &mut crate::OutsideTx,
 	scope: &mut dyn SemanticIndexingSession,
 	vector: &dyn VectorIndex,
 	thread: Uuid,
@@ -277,6 +278,7 @@ async fn prepare_index(
 	if indexing::has_current_point(&entry, &old, &digest)
 		&& vector
 			.present(
+				outside,
 				&spec.vector,
 				&plan.collection,
 				&plan.tenant,
@@ -460,18 +462,18 @@ pub async fn cleanup(
 	repository: &dyn SemanticIndexingRepository,
 	vector: &dyn VectorIndex,
 ) -> Result<()> {
-	let visibility = repository.begin_visibility().await?;
-	let batch = repository.cleanup_due().await?;
+	let visibility = repository.begin_visibility(outside).await?;
+	let batch = repository.cleanup_due(outside).await?;
 	drop(visibility);
 	// Each tombstone keeps its original lock through deletion and acknowledgement.
 	// Each independent effect starts a new Visibility Epoch.
 	for id in batch.points {
-		let _visibility = repository.begin_visibility().await?;
+		let _visibility = repository.begin_visibility(outside).await?;
 		with_indexing_cleanup(repository, outside, |scope, _within| {
 			Box::pin(async move {
 				if let Some((collection, config)) = scope.lock_point(id).await? {
 					let failure = vector
-						.delete_point(&config, &collection, id)
+						.delete_point(outside, &config, &collection, id)
 						.await
 						.is_err()
 						.then_some("vector deletion failed; retry scheduled");
@@ -483,7 +485,7 @@ pub async fn cleanup(
 		.await?;
 	}
 	for collection in batch.collections {
-		let _visibility = repository.begin_visibility().await?;
+		let _visibility = repository.begin_visibility(outside).await?;
 		let collection = collection.clone();
 		with_indexing_cleanup(repository, outside, |scope, _within| {
 			Box::pin(async move {

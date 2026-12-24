@@ -536,8 +536,12 @@ pub async fn mounted(scope: &mut dyn SkillScope, run: Uuid) -> Result<Vec<FileEn
 		})
 		.collect())
 }
-pub async fn context_headroom_reserve(scope: &mut dyn SkillHeadroom, run: Uuid) -> Result<usize> {
-	let Some(data) = scope.pinned_data(run).await? else {
+pub async fn context_headroom_reserve(
+	outside: &mut crate::OutsideTx,
+	scope: &mut dyn SkillHeadroom,
+	run: Uuid,
+) -> Result<usize> {
+	let Some(data) = scope.pinned_data(outside, run).await? else {
 		return Ok(0);
 	};
 	pinned_context_reserve(&serde_json::from_value::<Vec<Pinned>>(data)?)

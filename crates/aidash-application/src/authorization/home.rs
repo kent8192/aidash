@@ -124,6 +124,7 @@ async fn requester<R: HomeRepository>(
 const HOME_GRANT_PAGE: usize = 25;
 
 pub async fn message<R: HomeRepository>(
+	outside: &mut crate::OutsideTx,
 	repository: &R,
 	task: Uuid,
 	id: Uuid,
@@ -146,6 +147,7 @@ pub async fn message<R: HomeRepository>(
 	.await?;
 	let receipt: MessageReceipt = repository
 		.request(
+			outside,
 			grant.thread_id,
 			&grant.node_id,
 			&format!("/scoped/execution/admissions/{admission}/messages"),
@@ -160,6 +162,7 @@ pub async fn message<R: HomeRepository>(
 /// A person on the Home declines the call a remote Run is paused on (#763). The requester needs
 /// what `control` needs for a resume; anyone else needs `run.decline_call` and may read the Task.
 pub async fn decline_call<R: HomeRepository>(
+	outside: &mut crate::OutsideTx,
 	repository: &R,
 	task: Uuid,
 	id: Uuid,
@@ -225,6 +228,7 @@ pub async fn decline_call<R: HomeRepository>(
 	}
 	let declined: Declined = repository
 		.request(
+			outside,
 			grant.thread_id,
 			&grant.node_id,
 			&format!("/scoped/execution/admissions/{admission}/declined-calls"),
@@ -285,6 +289,7 @@ async fn answered_grant<R: HomeRepository>(
 }
 /// Resume the remote Run of `grant` the way a person's resume does, after the Home's lists changed.
 async fn resume_grant<R: HomeRepository>(
+	outside: &mut crate::OutsideTx,
 	repository: &R,
 	grant: &Grant,
 	admission: Uuid,
@@ -310,6 +315,7 @@ async fn resume_grant<R: HomeRepository>(
 	}
 	let activation: Activation = repository
 		.request(
+			outside,
 			grant.thread_id,
 			&grant.node_id,
 			&format!("/scoped/execution/admissions/{admission}/control"),
@@ -328,6 +334,7 @@ async fn resume_grant<R: HomeRepository>(
 /// the receiving Node answers its own ask pauses the Run again, which is not a loop: each pause
 /// waits for the people who lack the tool.
 pub async fn resume_after_tool_answer<R: HomeRepository>(
+	outside: &mut crate::OutsideTx,
 	repository: &R,
 	task: Uuid,
 	id: Uuid,
@@ -335,12 +342,21 @@ pub async fn resume_after_tool_answer<R: HomeRepository>(
 ) -> Result<Activation> {
 	let identity = subject(repository)?;
 	let (grant, admission) = answered_grant(repository, task, id).await?;
-	resume_grant(repository, &grant, admission, &identity.subject, tool_ask).await
+	resume_grant(
+		outside,
+		repository,
+		&grant,
+		admission,
+		&identity.subject,
+		tool_ask,
+	)
+	.await
 }
 /// The Home's people decline the call a remote Run is paused on because the Home's Request lacks
 /// its tool (ADR 0139). Like [`decline_call`] but decided by the Home's list permission rather than
 /// by the Run's.
 pub async fn decline_tool_ask<R: HomeRepository>(
+	outside: &mut crate::OutsideTx,
 	repository: &R,
 	task: Uuid,
 	id: Uuid,
@@ -370,6 +386,7 @@ pub async fn decline_tool_ask<R: HomeRepository>(
 	}
 	let declined: Declined = repository
 		.request(
+			outside,
 			grant.thread_id,
 			&grant.node_id,
 			&format!("/scoped/execution/admissions/{admission}/declined-calls"),
@@ -412,6 +429,7 @@ pub async fn decline_tool_ask<R: HomeRepository>(
 	Ok(activation)
 }
 pub async fn control<R: HomeRepository>(
+	outside: &mut crate::OutsideTx,
 	repository: &R,
 	task: Uuid,
 	id: Uuid,
@@ -462,6 +480,7 @@ pub async fn control<R: HomeRepository>(
 	}
 	let result = repository
 		.request(
+			outside,
 			grant.thread_id,
 			&grant.node_id,
 			&format!("/scoped/execution/admissions/{admission}/control"),
@@ -599,6 +618,7 @@ pub async fn list<R: HomeRepository + 'static>(
 			let mut status: Result<Option<Activation>> = tokio::time::timeout_at(
 				deadline,
 				repository.request(
+					outside,
 					grant.thread_id,
 					&grant.node_id,
 					"/scoped/execution/status",
@@ -723,7 +743,7 @@ pub async fn list<R: HomeRepository + 'static>(
 				aidash_domain::semantic::remote::status::project(&binding, reason, None)?
 			} else {
 				repository
-					.semantic_status(grant.id, &binding, reason)
+					.semantic_status(outside, grant.id, &binding, reason)
 					.await?
 			};
 			// A cancelled or finished remote Run keeps its cause visible but, like the
@@ -799,6 +819,7 @@ pub async fn list<R: HomeRepository + 'static>(
 			let status: Result<Option<Activation>> = tokio::time::timeout(
 				std::time::Duration::from_secs(2),
 				repository.request(
+					outside,
 					grant.thread_id,
 					&grant.node_id,
 					"/scoped/execution/status",
@@ -945,13 +966,15 @@ fn refused_after_effect(by_tool: bool, what: &str, error: Error) -> Error {
 	}
 }
 pub async fn activate<R: HomeRepository>(
+	outside: &mut crate::OutsideTx,
 	repository: &R,
 	task: Uuid,
 	id: Uuid,
 ) -> Result<Activation> {
-	activate_as(repository, task, id, false).await
+	activate_as(outside, repository, task, id, false).await
 }
 async fn activate_as<R: HomeRepository>(
+	outside: &mut crate::OutsideTx,
 	repository: &R,
 	task: Uuid,
 	id: Uuid,
@@ -961,6 +984,7 @@ async fn activate_as<R: HomeRepository>(
 	// Admission performs fresh source and receiver checks after the first scope is completed.
 	let admission: Admission = repository
 		.request(
+			outside,
 			grant.thread_id,
 			&grant.node_id,
 			"/scoped/execution/admissions",
@@ -970,7 +994,7 @@ async fn activate_as<R: HomeRepository>(
 	// From here on the target Node has acted, so the tool hears a refusal of any later step as a
 	// partial effect.
 	let source = repository
-		.node_address(grant.thread_id)
+		.node_address(outside, grant.thread_id)
 		.await
 		.map_err(|error| refused_after_effect(by_tool, UNRECORDED, error))?;
 	if admission.grant_id != id || admission.source_node != source || admission.task_id != task {
@@ -998,6 +1022,7 @@ async fn activate_as<R: HomeRepository>(
 	.map_err(|error| refused_after_effect(by_tool, UNRECORDED, error))?;
 	let activation: Activation = repository
 		.request(
+			outside,
 			grant.thread_id,
 			&grant.node_id,
 			&format!("/scoped/execution/admissions/{admission_id}/activate"),
@@ -1055,15 +1080,17 @@ pub async fn activation_binding<R: HomeRepository>(
 /// Delegate `task` to an Agent on another Node. `by_tool` says whether a Run's tool asks, whose
 /// refusals reach the model, or a person through the API, who gets the plain error.
 pub async fn delegate<R: HomeRepository>(
+	outside: &mut crate::OutsideTx,
 	repository: &R,
 	task: Uuid,
 	node: &str,
 	agent: &EntityRef,
 	by_tool: bool,
 ) -> Result<Delegation> {
-	delegate_with_model(repository, task, node, agent, by_tool, None).await
+	delegate_with_model(outside, repository, task, node, agent, by_tool, None).await
 }
 pub async fn delegate_with_model<R: HomeRepository>(
+	outside: &mut crate::OutsideTx,
 	repository: &R,
 	task: Uuid,
 	node: &str,
@@ -1118,7 +1145,7 @@ pub async fn delegate_with_model<R: HomeRepository>(
 			)
 			.await?;
 	}
-	activate_as(repository, task, id, by_tool).await?;
+	activate_as(outside, repository, task, id, by_tool).await?;
 	Ok(Delegation {
 		task_id: task,
 		node_id: node.into(),

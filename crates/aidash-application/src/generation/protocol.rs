@@ -136,6 +136,7 @@ async fn accept_reuse(
 
 /// The adapter authenticates the peer before passing its node identity here.
 pub async fn reserve(
+	outside: &mut crate::OutsideTx,
 	authority: &dyn GenerationProtocolAuthority,
 	source: &str,
 	input: Input,
@@ -165,7 +166,9 @@ pub async fn reserve(
 			{
 				return Err(Error::Forbidden);
 			}
-			authority.verify_semantic(&description, &operation).await?;
+			authority
+				.verify_semantic(outside, &description, &operation)
+				.await?;
 		} else {
 			if lease.binding_admission(input.usage.grant_id).await?
 				!= Some(input.usage.admission_id)
@@ -177,7 +180,7 @@ pub async fn reserve(
 			if let Some(operation) = boundary.reuses {
 				accept_reuse(lease.as_mut(), &input.usage, boundary, operation).await?;
 			}
-			if !authority.verify_peer(source, &input).await? {
+			if !authority.verify_peer(outside, source, &input).await? {
 				return Err(Error::Forbidden);
 			}
 		}
@@ -188,6 +191,7 @@ pub async fn reserve(
 }
 
 pub async fn verify(
+	outside: &mut crate::OutsideTx,
 	authority: &dyn GenerationProtocolAuthority,
 	repository: &dyn GenerationProtocolRepository,
 	dispatch_repository: &dyn GenerationDispatchRepository,
@@ -205,8 +209,8 @@ pub async fn verify(
 	let description = lease.description().clone();
 	let result = async {
 		exact_provider(&description, &input.usage)?;
-		let record = dispatch::bound(dispatch_repository, &input).await?;
-		let run = repository.run(input.usage.admission_id).await?;
+		let record = dispatch::bound(outside, dispatch_repository, &input).await?;
+		let run = repository.run(outside, input.usage.admission_id).await?;
 		let boundary: StepBoundary =
 			serde_json::from_value(input.boundary.clone()).map_err(|_| Error::Forbidden)?;
 		if record.peer_node != source || record.state != "PREPARING" || boundary.step != run.step {
@@ -224,7 +228,7 @@ pub async fn verify(
 				.authorizes(run.id, input.usage.grant_id, run.step)
 				.map_err(refused)?,
 			None if repository
-				.semantic_ready(run.id, input.usage.grant_id, run.step)
+				.semantic_ready(outside, run.id, input.usage.grant_id, run.step)
 				.await? => {}
 			None => return Err(Error::RemoteSemantic(Failure::Pending)),
 		}
@@ -256,6 +260,7 @@ pub struct Admission<'a> {
 /// The caller suspends its worker lease before any Home RPC. Local reservation
 /// reacquires fresh authority after verifying the Home's exact lineage receipts.
 pub async fn admit(
+	outside: &mut crate::OutsideTx,
 	authority: &dyn GenerationProtocolAuthority,
 	repository: &dyn GenerationProtocolRepository,
 	dispatch_repository: &dyn GenerationDispatchRepository,
@@ -263,7 +268,9 @@ pub async fn admit(
 	request: Admission<'_>,
 ) -> Result<Input> {
 	let run = request.run;
-	let description = repository.description(run.id, &run.home_node).await?;
+	let description = repository
+		.description(outside, run.id, &run.home_node)
+		.await?;
 	let provider = match request.purpose {
 		Purpose::Inference | Purpose::Summary => {
 			let agent: aidash_domain::registry::AgentConfig =
@@ -301,13 +308,13 @@ pub async fn admit(
 	// (ADR 0020) and cites the operation whose receipt it carries.
 	let reuses = if description.semantic.disabled()
 		|| repository
-			.semantic_ready(run.id, description.grant_id, run.step)
+			.semantic_ready(outside, run.id, description.grant_id, run.step)
 			.await?
 	{
 		None
 	} else {
 		repository
-			.run(run.id)
+			.run(outside, run.id)
 			.await?
 			.context
 			.source_observation
@@ -332,14 +339,16 @@ pub async fn admit(
 	};
 	dispatch::prepare(dispatch_repository, &input, &run.home_node).await?;
 	let result: Result<()> = async {
-		let mut receipts = authority.reserve_peer(&run.home_node, &input).await?;
+		let mut receipts = authority
+			.reserve_peer(outside, &run.home_node, &input)
+			.await?;
 		if let Binding::RequiredHome { home_lineage, .. } = &description.semantic {
 			verify_receipts(home_lineage, &receipts, &input.usage)?;
 		}
 		let mut lease = authority.worker(run).await?.ok_or(Error::Forbidden)?;
 		let local = lease.reserve(&input.usage).await;
 		receipts.extend(lease.finish_reservations(local).await?);
-		dispatch::admitted(dispatch_repository, &input, &receipts).await
+		dispatch::admitted(outside, dispatch_repository, &input, &receipts).await
 	}
 	.await;
 	if let Err(error) = result {

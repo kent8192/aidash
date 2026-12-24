@@ -95,7 +95,7 @@ pub async fn list_servers(
 						Box::pin(async move {
 							let listing = match timeout(
 								STDIO_SERVER_TIMEOUT,
-								stdio.list(child, run, &server_id, &config),
+								stdio.list(outside, child, run, &server_id, &config),
 							)
 							.await
 							{

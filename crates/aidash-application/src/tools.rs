@@ -90,7 +90,11 @@ fn journal_result(result: Result<Value>) -> Result<Value> {
 	}
 }
 
-async fn journal_read(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
+async fn journal_read(
+	outside: &mut crate::OutsideTx,
+	ctx: &ToolContext<'_>,
+	input: &Value,
+) -> Result<Value> {
 	let range = journal_range(input, true)?;
 	let offset = input
 		.get("offset")
@@ -112,7 +116,7 @@ async fn journal_read(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
 		return Err(Error::Invalid("max_chars must not exceed 4000".into()));
 	}
 	let target = journal_target(input)?;
-	let lines = ctx.operations.journal(target, range).await?;
+	let lines = ctx.operations.journal(outside, target, range).await?;
 	let content = aidash_domain::context::journal_export::to_jsonl(&lines);
 	let total = content.chars().count();
 	let start = usize::try_from(offset).unwrap_or(usize::MAX).min(total);
@@ -123,7 +127,11 @@ async fn journal_read(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
 	)
 }
 
-async fn journal_search(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
+async fn journal_search(
+	outside: &mut crate::OutsideTx,
+	ctx: &ToolContext<'_>,
+	input: &Value,
+) -> Result<Value> {
 	let query = required(input, "query")?.to_lowercase();
 	if query.is_empty() {
 		return Err(Error::Invalid("query must not be empty".into()));
@@ -145,7 +153,7 @@ async fn journal_search(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
 	let target = journal_target(input)?;
 	let lines = ctx
 		.operations
-		.journal(target, journal_range(input, false)?)
+		.journal(outside, target, journal_range(input, false)?)
 		.await?;
 	let mut results = Vec::new();
 	let mut seen = 0usize;
@@ -234,6 +242,7 @@ fn tenant_secret_call(config: &ToolConfig, run: &Run, endpoint: &str) -> Result<
 }
 /// Missing connections allow the named secret or unauthenticated MCP path. Outages do not.
 async fn connection_for(
+	outside: &mut crate::OutsideTx,
 	operations: &dyn ToolOperations,
 	endpoint: &str,
 	call: SecretCall,
@@ -242,7 +251,7 @@ async fn connection_for(
 	let Ok(resource) = aidash_domain::oauth_connections::canonical_resource(endpoint) else {
 		return Ok(None);
 	};
-	match operations.connection(&resource, call, key).await {
+	match operations.connection(outside, &resource, call, key).await {
 		Ok(secret) => Ok(Some(secret)),
 		Err(Error::Invalid(code))
 			if code == aidash_domain::oauth_connections::CONNECTION_REQUIRED =>
@@ -397,7 +406,7 @@ impl Plugin {
 						kind,
 						secret_name: secret,
 					};
-					if let Some(result) = ctx.operations.connection_call(&call).await? {
+					if let Some(result) = ctx.operations.connection_call(outside, &call).await? {
 						return Ok(result);
 					}
 				}
@@ -413,6 +422,7 @@ impl Plugin {
 					Some(
 						ctx.operations
 							.connection(
+								outside,
 								&aidash_domain::oauth_connections::canonical_resource(resource)?,
 								call,
 								key,
@@ -426,7 +436,7 @@ impl Plugin {
 					)
 				} else if matches!(self.config, ToolConfig::Mcp { .. }) || preinstalled {
 					let call = tenant_secret_call(&self.config, ctx.run, endpoint)?;
-					connection_for(ctx.operations, endpoint, call, key).await?
+					connection_for(outside, ctx.operations, endpoint, call, key).await?
 				} else {
 					None
 				};
@@ -658,8 +668,8 @@ impl Builtin {
 					)
 					.await,
 			),
-			"journal_read" => journal_result(journal_read(ctx, &input).await),
-			"journal_search" => journal_result(journal_search(ctx, &input).await),
+			"journal_read" => journal_result(journal_read(outside, ctx, &input).await),
+			"journal_search" => journal_result(journal_search(outside, ctx, &input).await),
 			"subnode_task"
 			| "subnode_add_member"
 			| "subnode_remove_member"
@@ -1062,7 +1072,7 @@ impl Builtin {
 				use aidash_domain::memory::lookup::{Lookup, Output};
 				let (request, ere) = Lookup::parse(op, input)
 					.map_err(|error| Error::Invalid(format!("invalid arguments: {error}")))?;
-				match ctx.operations.memory_lookup(request, ere).await {
+				match ctx.operations.memory_lookup(outside, request, ere).await {
 					Ok(data) => Ok(serde_json::to_value(Output { data })?),
 					Err(_) => Ok(
 						json!({"error":{"kind":"memory_unavailable","message":"The memory operation failed."}}),
@@ -1085,10 +1095,10 @@ impl Builtin {
 				let edit: aidash_domain::memory::edit::Amend =
 					parse_memory_arguments(&self.schema, &input)?;
 				edit.validate()?;
-				ctx.operations.memory_amend(key, &edit).await
+				ctx.operations.memory_amend(outside, key, &edit).await
 			}
 			"connection_request" => {
-				if !ctx.operations.connection_person().await? {
+				if !ctx.operations.connection_person(outside).await? {
 					return Err(Error::Invalid(
 						"connection_request requires a person at the Run's chain root".into(),
 					));
@@ -1104,6 +1114,7 @@ impl Builtin {
 				let request = ctx
 					.operations
 					.human_request(
+						outside,
 						aidash_domain::oauth_connections::CONNECTION_REQUEST_KIND,
 						&prompt,
 						key,
@@ -1128,7 +1139,7 @@ impl Builtin {
 				form.validate()?;
 				let request = ctx
 					.operations
-					.human_request(KIND, &serde_json::to_string(&form)?, key)
+					.human_request(outside, KIND, &serde_json::to_string(&form)?, key)
 					.await?;
 				Ok(json!({"human_request_id":request.id}))
 			}
@@ -1157,7 +1168,9 @@ impl Builtin {
 						.ask_participant(outside, participant, kind, prompt, key)
 						.await?
 				} else {
-					ctx.operations.human_request(kind, prompt, key).await?
+					ctx.operations
+						.human_request(outside, kind, prompt, key)
+						.await?
 				};
 				Ok(json!({"human_request_id":request.id}))
 			}
@@ -1169,7 +1182,9 @@ impl Builtin {
 			"duty_create" | "duty_list" | "duty_update" | "duty_delete" | "duty_notify"
 			| "event_emit" | "event_cancel" => ctx.operations.duty(outside, key, self.name, input).await,
 			"collection_create" | "collection_rule_set" | "record_query" | "record_write" => {
-				ctx.operations.collection(key, self.name, input).await
+				ctx.operations
+					.collection(outside, key, self.name, input)
+					.await
 			}
 			op if aidash_domain::tool::conductor::tools_for(&ctx.run.agent_version)
 				.contains(&op)
@@ -1182,9 +1197,11 @@ impl Builtin {
 				ctx.operations.conduct(outside, op, input, key).await
 			}
 			op if aidash_domain::tool::configurator::TOOLS.contains(&op) => {
-				ctx.operations.configure(op, input).await
+				ctx.operations.configure(outside, op, input).await
 			}
-			"node_create" | "node_delete" => ctx.operations.node(key, self.name, input).await,
+			"node_create" | "node_delete" => {
+				ctx.operations.node(outside, key, self.name, input).await
+			}
 			_ => Err(Error::Invalid("unknown tool".into())),
 		}
 	}

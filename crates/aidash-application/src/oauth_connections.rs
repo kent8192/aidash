@@ -382,6 +382,7 @@ impl Service {
 	#[allow(clippy::too_many_arguments)]
 	pub async fn begin(
 		&self,
+		outside: &mut crate::OutsideTx,
 		owner: &Owner,
 		resource: &str,
 		requested: &[String],
@@ -444,15 +445,21 @@ impl Service {
 				"authorization server must support PKCE S256".into(),
 			));
 		}
-		let ceiling = self.policy.scope_ceiling(&owner.tenant, &resource).await?;
+		let ceiling = self
+			.policy
+			.scope_ceiling(outside, &owner.tenant, &resource)
+			.await?;
 		let scopes = domain::admissible_scopes(
 			requested,
 			declared.as_deref(),
 			prm.scopes_supported.as_deref(),
 			ceiling.as_deref(),
 		)?;
-		let client = self.pick_client(owner, &server, redirect_uri).await?;
+		let client = self
+			.pick_client(outside, owner, &server, redirect_uri)
+			.await?;
 		self.begin_grant(
+			outside,
 			owner,
 			resource,
 			server,
@@ -467,6 +474,7 @@ impl Service {
 	#[allow(clippy::too_many_arguments)]
 	pub async fn begin_configured(
 		&self,
+		outside: &mut crate::OutsideTx,
 		owner: &Owner,
 		issuer: &str,
 		scratch_space: Option<Uuid>,
@@ -477,7 +485,7 @@ impl Service {
 	) -> Result<Begin> {
 		let (person, tenant) = self
 			.policy
-			.registered_clients(&owner.tenant, &owner.subject, issuer)
+			.registered_clients(outside, &owner.tenant, &owner.subject, issuer)
 			.await?;
 		let client = domain::pick_client(person.as_ref(), tenant.as_ref())
 			.ok_or_else(|| Error::Invalid("Register the OAuth Client before connecting.".into()))?;
@@ -489,7 +497,10 @@ impl Service {
 		if resource != domain::canonical_resource(&provider.resource)? {
 			return Err(Error::Forbidden);
 		}
-		let ceiling = self.policy.scope_ceiling(&owner.tenant, &resource).await?;
+		let ceiling = self
+			.policy
+			.scope_ceiling(outside, &owner.tenant, &resource)
+			.await?;
 		let scopes = domain::admissible_scopes(
 			if requested.is_empty() {
 				&provider.scopes
@@ -514,6 +525,7 @@ impl Service {
 			client_secret: None,
 		};
 		self.begin_grant(
+			outside,
 			owner,
 			resource,
 			server,
@@ -528,6 +540,7 @@ impl Service {
 	#[allow(clippy::too_many_arguments)]
 	async fn begin_grant(
 		&self,
+		outside: &mut crate::OutsideTx,
 		owner: &Owner,
 		resource: String,
 		server: AuthorizationServer,
@@ -548,7 +561,7 @@ impl Service {
 		// a new connection with a resource of its own.
 		let existing = match existing {
 			Some(row) if self.repository.is_disconnecting(owner, row.id).await? => {
-				match self.disconnect(owner, row.id).await {
+				match self.disconnect(outside, owner, row.id).await {
 					Ok(_) | Err(Error::NotFound(_)) => None,
 					Err(error) => return Err(error),
 				}
@@ -633,13 +646,14 @@ impl Service {
 	}
 	async fn pick_client(
 		&self,
+		outside: &mut crate::OutsideTx,
 		owner: &Owner,
 		server: &AuthorizationServer,
 		redirect_uri: &Url,
 	) -> Result<(ClientRef, ClientCredentials)> {
 		let (person, tenant) = self
 			.policy
-			.registered_clients(&owner.tenant, &owner.subject, &server.issuer)
+			.registered_clients(outside, &owner.tenant, &owner.subject, &server.issuer)
 			.await?;
 		if let Some(client) = domain::pick_client(person.as_ref(), tenant.as_ref()) {
 			if client.provider.is_some() {
@@ -764,13 +778,18 @@ impl Service {
 			},
 		))
 	}
-	async fn exchange_grant(&self, owner: &Owner, p: &Pending) -> Result<ExchangeGrant> {
+	async fn exchange_grant(
+		&self,
+		outside: &mut crate::OutsideTx,
+		owner: &Owner,
+		p: &Pending,
+	) -> Result<ExchangeGrant> {
 		use aidash_capability::connection::{ClientKind, ClientSecretRef};
 		let (client_id, client) = match &p.client {
 			ClientRef::Registered { client: id } | ClientRef::Configured { client: id, .. } => {
 				let (person, tenant) = self
 					.policy
-					.registered_clients(&owner.tenant, &owner.subject, &p.issuer)
+					.registered_clients(outside, &owner.tenant, &owner.subject, &p.issuer)
 					.await?;
 				let c = person
 					.into_iter()
@@ -951,6 +970,7 @@ impl Service {
 	}
 	async fn credentials(
 		&self,
+		outside: &mut crate::OutsideTx,
 		owner: &Owner,
 		issuer: &str,
 		client: &ClientRef,
@@ -960,7 +980,7 @@ impl Service {
 			ClientRef::Registered { client: id } | ClientRef::Configured { client: id, .. } => {
 				let (person, tenant) = self
 					.policy
-					.registered_clients(&owner.tenant, &owner.subject, issuer)
+					.registered_clients(outside, &owner.tenant, &owner.subject, issuer)
 					.await?;
 				let c = person
 					.into_iter()
@@ -1010,6 +1030,7 @@ impl Service {
 	/// The transport consumes the pending state once and verifies its browser/session and live actor first.
 	pub async fn complete(
 		&self,
+		outside: &mut crate::OutsideTx,
 		pending: Pending,
 		code: Option<&str>,
 		error: Option<&str>,
@@ -1037,7 +1058,7 @@ impl Service {
 			})
 			.ok_or_else(|| Error::Conflict("connection changed while authorizing".into()))?;
 		if let Some(calls) = &self.calls {
-			let grant = self.exchange_grant(&owner, &pending).await?;
+			let grant = self.exchange_grant(outside, &owner, &pending).await?;
 			let receipt = calls
 				.exchange(
 					&owner.tenant,
@@ -1090,6 +1111,7 @@ impl Service {
 		let server = self.grant_server(&pending.issuer, &pending.client).await?;
 		let client = self
 			.credentials(
+				outside,
 				&owner,
 				&pending.issuer,
 				&pending.client,
@@ -1429,19 +1451,32 @@ impl Service {
 			.expire_access(owner, row.id, row.revision)
 			.await
 	}
-	pub async fn bearer(&self, owner: &Owner, resource: &str) -> Result<Bearer> {
-		self.bearer_inner(owner, resource, None)
+	pub async fn bearer(
+		&self,
+		outside: &mut crate::OutsideTx,
+		owner: &Owner,
+		resource: &str,
+	) -> Result<Bearer> {
+		self.bearer_inner(outside, owner, resource, None)
 			.await
 			.map_err(|e| match e {
 				Error::Invalid(ref code) if code == domain::CONNECTION_REQUIRED => e,
 				_ => unavailable(),
 			})
 	}
-	pub async fn space_bearer(&self, owner: &Owner, resource: &str, space: Uuid) -> Result<Bearer> {
-		self.bearer_inner(owner, resource, Some(space)).await
+	pub async fn space_bearer(
+		&self,
+		outside: &mut crate::OutsideTx,
+		owner: &Owner,
+		resource: &str,
+		space: Uuid,
+	) -> Result<Bearer> {
+		self.bearer_inner(outside, owner, resource, Some(space))
+			.await
 	}
 	async fn bearer_inner(
 		&self,
+		outside: &mut crate::OutsideTx,
 		owner: &Owner,
 		resource: &str,
 		space: Option<Uuid>,
@@ -1523,7 +1558,7 @@ impl Service {
 			}
 		};
 		let client = match self
-			.credentials(owner, &row.issuer, &row.client, &redirect)
+			.credentials(outside, owner, &row.issuer, &row.client, &redirect)
 			.await
 		{
 			Ok(client) => client,
@@ -1689,7 +1724,12 @@ impl Service {
 			.map(str::to_owned)
 			.ok_or_else(unavailable)
 	}
-	pub async fn disconnect(&self, owner: &Owner, id: Uuid) -> Result<Disconnection> {
+	pub async fn disconnect(
+		&self,
+		outside: &mut crate::OutsideTx,
+		owner: &Owner,
+		id: Uuid,
+	) -> Result<Disconnection> {
 		// Commit access closure and cancel pending attempts before deleting any secrets.
 		let row = self
 			.repository
@@ -1719,7 +1759,10 @@ impl Service {
 		let server = self.grant_server(&row.issuer, &row.client).await;
 		let redirect = self.redirect_for(&row).await;
 		let client = match redirect {
-			Ok(ref r) => self.credentials(owner, &row.issuer, &row.client, r).await,
+			Ok(ref r) => {
+				self.credentials(outside, owner, &row.issuer, &row.client, r)
+					.await
+			}
 			Err(_) => Err(unavailable()),
 		};
 		for pin in self.held_versions(&row).await? {
@@ -1774,17 +1817,27 @@ impl Service {
 		}
 		deleted
 	}
-	pub async fn force_disconnect(&self, owner: &Owner, id: Uuid) -> Result<Disconnection> {
-		self.disconnect(owner, id).await
+	pub async fn force_disconnect(
+		&self,
+		outside: &mut crate::OutsideTx,
+		owner: &Owner,
+		id: Uuid,
+	) -> Result<Disconnection> {
+		self.disconnect(outside, owner, id).await
 	}
-	pub async fn retire_subject(&self, tenant: &str, subject: &str) -> Result<()> {
+	pub async fn retire_subject(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+		subject: &str,
+	) -> Result<()> {
 		let owner = Owner {
 			tenant: tenant.into(),
 			subject: subject.into(),
 		};
 		let rows = self.repository.cancel_attempts_and_list(&owner).await?;
 		for row in rows {
-			self.disconnect(&owner, row.id).await?;
+			self.disconnect(outside, &owner, row.id).await?;
 		}
 		Ok(())
 	}

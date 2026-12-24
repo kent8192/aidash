@@ -61,6 +61,7 @@ pub fn trusted_keys(key: &PinnedKey) -> Result<aidash_domain::nodes::keys::Trust
 /// caller must still check its owner/subject claims and current authorization
 /// before committing that candidate with both expected revisions.
 pub(super) fn verify_request(
+	outside: &mut crate::OutsideTx,
 	raw: &str,
 	deployment: &DeploymentId,
 	trusted: &aidash_domain::nodes::keys::TrustedDeploymentKeys,
@@ -99,7 +100,7 @@ pub(super) fn verify_request(
 		let keys =
 			PublicKeys::from_pems(BTreeMap::from([(kid.to_string(), pem)])).map_err(refused)?;
 		return Ok((
-			FederationClaims::verify(raw, &keys, now, request).map_err(refused)?,
+			FederationClaims::verify(outside, raw, &keys, now, request).map_err(refused)?,
 			None,
 		));
 	}

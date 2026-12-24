@@ -129,7 +129,7 @@ impl Executor<'_> {
 			Some(recovery) => recovery.judge(outside, &gate, &judgement).await,
 			None => gate.judge_approval(outside, &judgement).await,
 		};
-		guard.resume().await?;
+		guard.resume(outside).await?;
 		let ruling = ruling?;
 		let Ruling::Decided(evidence) = ruling else {
 			return Ok(Judged::Undecided);

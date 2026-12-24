@@ -62,7 +62,7 @@ pub async fn list(
 	tenant: &str,
 ) -> Result<Vec<Policy>> {
 	// Discover IDs before opening the authority read transaction.
-	let ids = repository.ids(tenant).await?;
+	let ids = repository.ids(outside, tenant).await?;
 	same_tenant(repository.principal(), tenant)?;
 	let scope = TenancyScope::tenant(tenant)?;
 	crate::ports::generation::policy::in_scope(

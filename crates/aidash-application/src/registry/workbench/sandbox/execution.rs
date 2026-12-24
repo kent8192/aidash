@@ -88,7 +88,10 @@ pub async fn simulate(
 	let mut status = "blocked";
 	let mut error = None;
 	for step in 0..limits.max_steps {
-		let admitted_session = execution.repository.read_session(session_id).await?;
+		let admitted_session = execution
+			.repository
+			.read_session(outside, session_id)
+			.await?;
 		let still_running = admitted_session.status == "running";
 		if !still_running {
 			status = "stopped";
@@ -213,7 +216,7 @@ pub async fn simulate(
 					// The wait for a person can outlast the test's time limit or
 					// meet a database error. Keep the model's tool-call message and
 					// its usage durable first, so settling does not lose them.
-					execution.repository.progress(session_id,json!(conversation),json!(calls),json!({"input_tokens":input_tokens,"output_tokens":output_tokens,"usage_complete":usage_complete})).await?;
+					execution.repository.progress(outside, session_id,json!(conversation),json!(calls),json!({"input_tokens":input_tokens,"output_tokens":output_tokens,"usage_complete":usage_complete})).await?;
 					super::approval::ask(
 						execution.repository.as_ref(),
 						outside,
@@ -267,7 +270,7 @@ pub async fn simulate(
 						missing = true;
 						let pending = execution
 							.repository
-							.read_session(session_id)
+							.read_session(outside, session_id)
 							.await?
 							.tool_calls;
 						let dispatched = has_unknown_call(&pending);
@@ -288,7 +291,7 @@ pub async fn simulate(
 			};
 			conversation.push(json!({"role":"tool","content":result}));
 			calls.push(result);
-			execution.repository.progress(session_id,json!(conversation),json!(calls),json!({"input_tokens":input_tokens,"output_tokens":output_tokens,"usage_complete":usage_complete})).await?;
+			execution.repository.progress(outside, session_id,json!(conversation),json!(calls),json!({"input_tokens":input_tokens,"output_tokens":output_tokens,"usage_complete":usage_complete})).await?;
 		}
 		if missing {
 			if error.is_none() {
@@ -430,6 +433,7 @@ pub enum Failure {
 	TimedOut,
 }
 pub async fn settle(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn ExecutionRepository,
 	session_id: Uuid,
 	message: &str,
@@ -438,7 +442,7 @@ pub async fn settle(
 	let outcome = match result {
 		Ok(outcome) => outcome,
 		Err(failure) => {
-			let prior = repository.read_session(session_id).await?;
+			let prior = repository.read_session(outside, session_id).await?;
 			let dispatched = has_unknown_call(&prior.tool_calls);
 			// The test was waiting for its starter, not for the model.
 			let awaiting = prior.scenario["pending_approval"]["state"] == "pending";
@@ -478,7 +482,7 @@ pub async fn settle(
 			}
 		}
 	};
-	repository.finish(session_id, &outcome).await
+	repository.finish(outside, session_id, &outcome).await
 }
 #[cfg(test)]
 mod tests;

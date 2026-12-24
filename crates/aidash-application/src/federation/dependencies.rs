@@ -101,6 +101,7 @@ pub async fn verify_peer(
 /// the Node unavailable, so the reader says so and nothing is remembered as a
 /// denial (#751). A Node marked once is not asked again within this authority.
 pub async fn verify_all(
+	outside: &mut crate::OutsideTx,
 	scope: &mut dyn DependencyScope,
 	transport: &dyn DependencyTransport,
 	mut pending: Vec<Reference>,
@@ -173,7 +174,7 @@ pub async fn verify_all(
 			}
 			last_asked = Some(node.to_owned());
 			let input = Input { reference };
-			match transport.check(&route, &input, remaining).await {
+			match transport.check(outside, &route, &input, remaining).await {
 				Check::Confirmed(checked) => {
 					scope.answered(input.reference.node());
 					checked

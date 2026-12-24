@@ -678,7 +678,7 @@ pub async fn selected(
 				|| matches!(selection, ModelMedia::PageImage(page)
 					if matches!( page.origin,aidash_domain::media::PageImageOrigin::Reference{..}))
 		}) {
-		scope.current_files().await?
+		scope.current_files(outside).await?
 	} else {
 		Vec::new()
 	};
@@ -762,7 +762,7 @@ pub async fn selected(
 				let readable = match &selection.origin {
 					ReferenceDocument { source, .. } => {
 						scope
-							.reference_document_readable(source, &selection.source_digest)
+							.reference_document_readable(outside, source, &selection.source_digest)
 							.await?
 					}
 					Drive { .. } | ThreadAttachment { .. } => true,

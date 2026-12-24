@@ -232,7 +232,7 @@ async fn enter_provider_gate(
 	if let Err(error) = provider.admit(outside, retry).await {
 		visibility.resume(outside).await?;
 		if let Some(guard) = guard {
-			guard.resume().await?;
+			guard.resume(outside).await?;
 		}
 		return Err(error);
 	}
@@ -246,6 +246,7 @@ impl<'a> Executor<'a> {
 	/// Turn the end of a tool's effect into what the Run does next. `outcome` carries the
 	/// refusal note the call left, read in the scope of the call itself.
 	async fn tool_delivery_result(
+		outside: &mut aidash_application::OutsideTx,
 		store: &dyn ExecutionStore,
 		run: &Run,
 		token: Uuid,
@@ -309,7 +310,7 @@ impl<'a> Executor<'a> {
 				Err(Error::Port(source))
 			}
 			Err(error) if error.is_placement_contention() => {
-				store.invocation_unplaced(run, token, key).await?;
+				store.invocation_unplaced(outside, run, token, key).await?;
 				Err(error)
 			}
 			Err(error @ Error::TaskPodCapacityPending(_)) => {
@@ -793,9 +794,9 @@ impl<'a> Executor<'a> {
 		let interrupted_slot: std::sync::Arc<
 			std::sync::Mutex<Option<Result<InferenceInterruption>>>,
 		> = std::sync::Arc::new(std::sync::Mutex::new(None));
-		let interruption_watch = self
-			.environment
-			.watch_inference_interruption(run.id, i64::MAX);
+		let interruption_watch =
+			self.environment
+				.watch_inference_interruption(outside, run.id, i64::MAX);
 		let watcher_tx = done_tx.clone();
 		let watcher_slot = std::sync::Arc::clone(&interrupted_slot);
 		if let Err(error) =
@@ -965,6 +966,7 @@ impl<'a> Executor<'a> {
 				(Some(outcome), None) => {
 					rejected = agent_fixable(&outcome.0);
 					Self::tool_delivery_result(
+						outside,
 						store,
 						run,
 						token,
@@ -1107,7 +1109,7 @@ impl<'a> Executor<'a> {
 			);
 			let progress = run.state.tool_mut()?;
 			progress.request_tokens = progress.request_tokens.saturating_add(growth);
-			home.report(
+			home.report(outside,
 				&format!("{}:tool", keys[offset]),
 				"remote.tool.completed",
 				json!({"run_id":run.id,"call":call,"result":context.history.last().expect("just appended tool result").durable_event()["result"]}),
@@ -1214,7 +1216,7 @@ impl<'a> Executor<'a> {
 				}
 			}
 			let ids: Vec<Uuid> = tasks.iter().map(|task| task.id).collect();
-			let abandoned = home.abandon_unassigned(run.task_id, &ids).await?;
+			let abandoned = home.abandon_unassigned(outside, run.task_id, &ids).await?;
 			for task in tasks.iter().filter(|task| abandoned.contains(&task.id)) {
 				if !run
 					.recovery
@@ -1255,7 +1257,7 @@ impl<'a> Executor<'a> {
 					),
 				};
 				let h = home
-					.human_request(run, "INFORMATION_REQUEST", &prompt, &key)
+					.human_request(outside, run, "INFORMATION_REQUEST", &prompt, &key)
 					.await?;
 				run.state = RunState::Waiting(Box::new(WaitingState::Human {
 					request_id: h.id,
@@ -1511,7 +1513,7 @@ impl<'a> Executor<'a> {
 		}
 		let admitted = provider.admit(outside, &mut plan_retry).await;
 		if let Some(guard) = guard {
-			guard.resume().await?;
+			guard.resume(outside).await?;
 		}
 		admitted?;
 		match store
@@ -1634,7 +1636,7 @@ impl<'a> Executor<'a> {
 				return blocked;
 			}
 			let summary_cache_scope = if request.cache_scope.is_none() {
-				self.environment.cache_scope(run).await.ok()
+				self.environment.cache_scope(outside, run).await.ok()
 			} else {
 				None
 			};
@@ -1714,9 +1716,9 @@ impl<'a> Executor<'a> {
 					retry: aidash_application::model_calls::PlanRetry,
 				},
 			}
-			let interruption_watch = self
-				.environment
-				.watch_inference_interruption(run.id, i64::MAX);
+			let interruption_watch =
+				self.environment
+					.watch_inference_interruption(outside, run.id, i64::MAX);
 			let task_scope = self.environment.capture_task_scope();
 			let step_times = timings::share();
 			let infer_provider = std::sync::Arc::clone(&provider);
@@ -1813,7 +1815,7 @@ impl<'a> Executor<'a> {
 				None => Ok(()),
 			};
 			if let Some(guard) = guard {
-				guard.resume().await?;
+				guard.resume(outside).await?;
 			}
 			let Some(again) = again else {
 				break result.map_err(Error::settled);
@@ -2049,7 +2051,9 @@ impl<'a> Executor<'a> {
 		}
 		let (from, through) = (summary.source.from_seq, summary.source.through_seq);
 		let store = self.environment.store();
-		let journal = store.context_journal(run.id, from, through).await?;
+		let journal = store
+			.context_journal(outside, run.id, from, through)
+			.await?;
 		aidash_application::context::restore_summarized(context, journal)?;
 		aidash_application::context::record_stage("summary", "revoked");
 		run.context = context.clone();
@@ -2102,7 +2106,7 @@ impl<'a> Executor<'a> {
 		let pinned = self.environment.pin_plugin_tools(outside, run).await;
 		let resumed = visibility.resume(outside).await;
 		if let Some(guard) = guard {
-			guard.resume().await?;
+			guard.resume(outside).await?;
 		}
 		resumed?;
 		let Some(pinned) = pinned? else {
@@ -2203,12 +2207,14 @@ impl<'a> Executor<'a> {
 			let data = json!({"run_id":run.id,"task_id":run.task_id,"phase":run.phase(),"cause":"expired worker lease","lease_recoveries":lease_recoveries});
 			store
 				.emit(
+					outside,
 					home.local().then_some(run.thread_id),
 					"execution.recovered",
 					data.clone(),
 				)
 				.await?;
 			home.report(
+				outside,
 				&format!("{}:{}:recovered", run.id, run.revision),
 				"remote.run.recovered",
 				data,
@@ -2273,7 +2279,7 @@ impl<'a> Executor<'a> {
 				home.transition(outside, aidash_domain::TaskStatus::Running).await?;
 				// A Duty's Router or Watcher runs without a model (#1011); one
 				// whose script went with its Duty fails rather than ask one.
-				match store.duty_script(run).await? {
+				match store.duty_script(outside, run).await? {
 					TaskScript::Script(invocation) => {
 						timings::outcome("duty_script");
 						return self.start_duty_script(outside, run, token, &invocation).await;
@@ -2307,7 +2313,7 @@ impl<'a> Executor<'a> {
 			}
 			RunState::Thinking(thinking) => Box::pin(async {
 				// A Duty script Run never asks a model, whatever led it here (#1011).
-				match store.duty_script(run).await? {
+				match store.duty_script(outside, run).await? {
 					TaskScript::Script(_) => {
 						return Err(Error::Invalid(
 							"a Duty script Run never calls a model".into(),
@@ -2355,7 +2361,7 @@ impl<'a> Executor<'a> {
 				if isolated {
 					inputs.retain(independent_reading::permits_run_input);
 				}
-				let projection = context::RequestProjection::Native(self.environment.cache_scope(run).await?);
+				let projection = context::RequestProjection::Native(self.environment.cache_scope(outside, run).await?);
 				let contract = agent.harness_contract;
 				let source_input_seq = inputs
 					.last()
@@ -2675,7 +2681,7 @@ impl<'a> Executor<'a> {
 						} = &mut entry.event
 						{
 							let hydrated = if !documents.is_empty() {
-								self.environment.hydrate_start_l0(run, documents).await?
+								self.environment.hydrate_start_l0(outside, run, documents).await?
 							} else {
 								json!({"status":"empty"})
 							};
@@ -2810,7 +2816,7 @@ impl<'a> Executor<'a> {
 				let url_intents = if isolated {
 					Vec::new()
 				} else {
-					self.environment.url_intents(run).await?
+					self.environment.url_intents(outside, run).await?
 				};
 				let task_pages: Vec<String> = url_intents
 					.iter()
@@ -3361,14 +3367,14 @@ impl<'a> Executor<'a> {
                         // from the markers in the model-visible projection.
                         for entry in &mut plan.absorbed {
                             if matches!(&entry.event, ContextEvent::Tool { result, .. } if aidash_application::context::offload::is_marker(result)) {
-                                let original = store.context_journal(run.id, entry.seq, entry.seq).await?;
+                                let original = store.context_journal(outside, run.id, entry.seq, entry.seq).await?;
                                 *entry = original.into_iter().find(|item| item.seq == entry.seq)
                                     .ok_or_else(|| { Error::Conflict("offloaded Journal result is missing".into(),)
 									})?;
                             }
                         }
                         for entry in &mut plan.people {
-                            let original = store.context_journal(run.id, entry.seq, entry.seq).await?;
+                            let original = store.context_journal(outside, run.id, entry.seq, entry.seq).await?;
                             *entry = original.into_iter().find(|item| { item.seq == entry.seq && matches!(item.event, ContextEvent::Human { .. })
 								})
                                 .ok_or_else(|| { Error::Conflict("human Journal event is missing".into())
@@ -3568,7 +3574,7 @@ impl<'a> Executor<'a> {
 							retry: aidash_application::model_calls::PlanRetry,
 						},
 					}
-					let interruption_watch = self.environment.watch_inference_interruption(run.id, input_seq);
+					let interruption_watch = self.environment.watch_inference_interruption(outside, run.id, input_seq);
 					let progress_writer = if withhold_progress {
 						None
 					} else {
@@ -3772,7 +3778,7 @@ impl<'a> Executor<'a> {
 					resumed?;
 					recorded?;
 					if let Some(guard) = guard {
-						guard.resume().await?;
+						guard.resume(outside).await?;
 						guard.inference(outside).await?;
 					}
 					if !isolated {
@@ -3831,7 +3837,7 @@ impl<'a> Executor<'a> {
 						resumed?;
 						recorded?;
 						if let Some(guard) = guard {
-							guard.resume().await?;
+							guard.resume(outside).await?;
 						}
 						// Like a stored response that predates new input: keep the
 						// inference allowance and offer the same media, reads and
@@ -3882,7 +3888,7 @@ impl<'a> Executor<'a> {
 						resumed?;
 						if let Some(cause) =error.input_rejection() {
 							if let Some(guard) = guard {
-								guard.resume().await?;
+								guard.resume(outside).await?;
 							}
 							recorded?;
 							let rejected = context::recovery::RejectedInput {
@@ -3908,7 +3914,7 @@ impl<'a> Executor<'a> {
 						{
 							tracing::warn!(run = %run.id, route = ?model_cfg.exposure_route(), "Provider refused Exposure Entries; the Run falls back to head rebuild");
 							if let Some(guard) = guard {
-								guard.resume().await?;
+								guard.resume(outside).await?;
 							}
 							recorded?;
 							run.context.exposure.fall_back();
@@ -3933,7 +3939,7 @@ impl<'a> Executor<'a> {
 					return Err(error);
 				}
 				if let Some(guard) = guard
-					&& let Err(error) = guard.resume().await
+					&& let Err(error) = guard.resume(outside).await
 				{
 					// Authority changed while the provider ran; its output is never accepted.
 					self.interrupt_inference(run, token, attempt, InterruptionReason::Revoked)
@@ -4095,7 +4101,7 @@ connection: None,
 				// (#1011). Its calls never run as a model's: without the script
 				// they fail.
 				if duty_script::script_response(&run.state.tool()?.response) {
-					let TaskScript::Script(invocation) = store.duty_script(run).await? else {
+					let TaskScript::Script(invocation) = store.duty_script(outside, run).await? else {
 						return Err(duty_script::gone());
 					};
 					return self
@@ -4580,7 +4586,7 @@ connection: None,
 						// declared failure ends the Card's requests with it.
 						if !could_not
 							&& conductor_gate::is_conductor(run)
-							&& let Some(denial) = store.conductor_completion_gate(run).await?
+							&& let Some(denial) = store.conductor_completion_gate(outside, run).await?
 						{
 							record_model_turn(run, &result.text, &[])?;
 							run.step += 1;
@@ -5081,7 +5087,7 @@ connection: None,
                         } else {
                             format!("Approve this exact external tool action once? Tool: {}; call: {}",target.label(),serde_json::to_string(call)?)
                         };
-                        let request = tool_step!(*call, home.human_request(
+                        let request = tool_step!(*call, home.human_request(outside,
 								run,
 								"APPROVAL_REQUIRED",
 								&prompt,
@@ -5134,7 +5140,7 @@ connection: None,
                     if home.local() {
                         store.reconciliation_request(run, token, &key, &prompt).await?;
                     } else {
-                        let request = home.human_request(run, "CONFIRMATION", &prompt, &format!("{key}:reconcile")).await?;
+                        let request = home.human_request(outside, run, "CONFIRMATION", &prompt, &format!("{key}:reconcile")).await?;
                         run.state = RunState::Waiting(Box::new(WaitingState::Reconciliation { request_id: request.id, key: key.clone(), resume: Box::new(run.state.tool()?.clone()) }));
                     }
 					store.save_run(run, token, RunEventKind::Waiting).await?;
@@ -5170,7 +5176,7 @@ connection: None,
                             output
                         },
                         Err(Error::Connection(cause)) => self.checkpoint_connection_refusal(run,token,connections::RefusedCall {call,tool:tool.as_ref(),guard,key:&key},cause).await?,
-                        other => Self::tool_delivery_result(store, run, token, &key, DeliveredTool { name: &call.name, arguments: &call.arguments, index: cursor, replay_safe: contract.replay_safe() }, (other, note)).await?,
+                        other => Self::tool_delivery_result(outside, store, run, token, &key, DeliveredTool { name: &call.name, arguments: &call.arguments, index: cursor, replay_safe: contract.replay_safe() }, (other, note)).await?,
 					}
 				};
 				let repeat_observation =
@@ -5641,7 +5647,7 @@ connection: None,
 					// An approval returned above, before the call was recorded.
 					ToolContinuation::Continue | ToolContinuation::AwaitApproval { .. } | ToolContinuation::AwaitOperation { .. } => {}
 				}
-				home.report(
+				home.report(outside,
 					&format!("{key}:tool"),
 					"remote.tool.completed",
 					json!({"run_id":run.id,"call":call,"result":context.history.last().expect("just appended tool result").durable_event()["result"]}),
@@ -5787,7 +5793,7 @@ connection: None,
 									TaskWaitEntry { wake_at, cursor, resume: parked, cause: TaskWaitCause::AwaitingConductor },
 								)
 							};
-							match conductor_gate::participant_reply_wake(store, run, token, gate.request, park).await? {
+							match conductor_gate::participant_reply_wake(outside, store, run, token, gate.request, park).await? {
 								conductor_gate::ReplyWake::Parked => return Ok(()),
 								conductor_gate::ReplyWake::Resume(note) => closed_request = note,
 							}
@@ -5809,7 +5815,7 @@ connection: None,
 							next_cursor,
 							has_more,
 							upper_bound_gen,
-						} = store.wait_events(run,cursor, &filter).await?;
+						} = store.wait_events(outside, run,cursor, &filter).await?;
 						let mut returned = None;
 						// A Conductor wait the Card Writer refused to re-enter wakes the
 						// Run instead of trying the next way to wait (ADR 0240 §6).
@@ -6018,7 +6024,7 @@ connection: None,
 					}
 					}
 					waiting @ WaitingState::Outage { .. } => {
-						match crate::recovery::resume_outage_wait(store, run, token, waiting).await? {
+						match crate::recovery::resume_outage_wait(outside, store, run, token, waiting).await? {
 							crate::recovery::OutageResume::Resume(state) => state,
 							crate::recovery::OutageResume::StayParked => return Ok(()),
 						}
@@ -6029,7 +6035,7 @@ connection: None,
 					WaitingState::ExternalAgentAllowance { resets_at, mut resume } => {
 						use aidash_application::ports::execution::ExternalAgentSeatHoldState as Outage;
 						let ended = match aidash_application::external_agent::allowance_operation(&resume) {
-							Some(operation) => store.external_agent_allowance_end(run, operation).await?,
+							Some(operation) => store.external_agent_allowance_end(outside, run, operation).await?,
 							None => None,
 						};
 						let now = chrono::Utc::now();
@@ -6653,7 +6659,10 @@ async fn resolve_model_input_media(
 	};
 	let has_human_media = environment
 		.store()
-		.run_message_has_media(&messages.iter().map(|(_, id)| *id).collect::<Vec<_>>())
+		.run_message_has_media(
+			outside,
+			&messages.iter().map(|(_, id)| *id).collect::<Vec<_>>(),
+		)
 		.await?;
 	let human = if !has_human_media {
 		HumanMediaBatch {
@@ -6777,7 +6786,7 @@ async fn invoke_sequential(
 		return Ok(invoke().await);
 	};
 	let resumed = visibility.resume(outside).await;
-	guard.resume().await?;
+	guard.resume(outside).await?;
 	resumed?;
 	Ok(outcome)
 }

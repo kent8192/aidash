@@ -832,7 +832,9 @@ pub async fn drive(
 			let busy = error
 				.placement_contention()
 				.expect("typed placement failure");
-			return repository.defer_placement(&operation, busy.space).await;
+			return repository
+				.defer_placement(outside, &operation, busy.space)
+				.await;
 		}
 		Ok(context) => context,
 		Err(Error::TaskPodCapacityPending(pending)) if defer_for_capacity => {
@@ -1287,7 +1289,7 @@ pub async fn sweep(
 	outside: &mut crate::OutsideTx,
 	repository: &dyn PodOperationRepository,
 ) -> Result<()> {
-	for id in repository.pending().await? {
+	for id in repository.pending(outside).await? {
 		if let Err(error) = Box::pin(drive(outside, repository, id)).await {
 			tracing::warn!(%id, %error, "pod operation pending");
 			outside.continue_after(error)?;
