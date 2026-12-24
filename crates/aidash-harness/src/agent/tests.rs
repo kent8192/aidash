@@ -1479,6 +1479,7 @@ impl ExecutionAuthority for Backend {
 	}
 	async fn human_message_media(
 		&self,
+		_: &mut aidash_application::OutsideTx,
 		messages: &[(i64, Uuid)],
 		model: &ModelConfig,
 	) -> Result<HumanMediaBatch> {
@@ -1489,6 +1490,7 @@ impl ExecutionAuthority for Backend {
 		Ok(HumanMediaBatch {
 			references: Vec::new(),
 			parts: vec![],
+			withheld: vec![],
 			through_seq: messages.first().map(|(seq, _)| *seq),
 			has_more: true,
 		})

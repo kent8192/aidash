@@ -45,12 +45,15 @@ pub trait OutputTransfer: Send {
 #[async_trait]
 pub trait OriginalSource: Send {
 	/// The bytes from `offset`, at most 4 MiB; empty only at the end.
-	async fn read_part(&mut self, offset: u64) -> Result<Vec<u8>>;
+	async fn read_part(&mut self, outside: &mut crate::OutsideTx, offset: u64) -> Result<Vec<u8>>;
 }
 
 /// What a one-shot operation needs: Runner requests, the original and a sink.
-pub trait OneShotPort: OutputTransfer + OriginalSource {}
-impl<T: OutputTransfer + OriginalSource> OneShotPort for T {}
+#[async_trait]
+pub trait OneShotPort: OutputTransfer {
+	/// [`OriginalSource::read_part`] with the token this port holds.
+	async fn original_part(&mut self, offset: u64) -> Result<Vec<u8>>;
+}
 
 /// The original an operation stages under `/references/original`.
 #[derive(Debug, Clone)]
@@ -265,9 +268,9 @@ impl OutputTransfer for Transport<'_> {
 }
 
 #[async_trait]
-impl OriginalSource for Transport<'_> {
-	async fn read_part(&mut self, offset: u64) -> Result<Vec<u8>> {
-		self.source.read_part(offset).await
+impl OneShotPort for Transport<'_> {
+	async fn original_part(&mut self, offset: u64) -> Result<Vec<u8>> {
+		self.source.read_part(self.outside, offset).await
 	}
 }
 
@@ -359,7 +362,7 @@ pub(super) async fn upload(port: &mut dyn OneShotPort, mut job: DocumentJob) -> 
 		let bytes = if job.input.size == 0 {
 			vec![]
 		} else {
-			port.read_part(offset).await?
+			port.original_part(offset).await?
 		};
 		let end = offset + bytes.len() as u64;
 		if end > job.input.size || (bytes.is_empty() && end < job.input.size) {
@@ -670,7 +673,7 @@ struct Empty;
 
 #[async_trait]
 impl OriginalSource for Empty {
-	async fn read_part(&mut self, _: u64) -> Result<Vec<u8>> {
+	async fn read_part(&mut self, _: &mut crate::OutsideTx, _: u64) -> Result<Vec<u8>> {
 		Ok(Vec::new())
 	}
 }

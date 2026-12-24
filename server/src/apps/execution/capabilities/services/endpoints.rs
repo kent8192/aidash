@@ -1,11 +1,12 @@
 use super::{contracts::*, management::*, service, sessions};
 use crate::{
 	Error, Result,
-	apps::execution::repositories::store::DutyTaskStart,
+	apps::execution::repositories::{store::DutyTaskStart, stored_files::StoredBlob},
 	authorization::{access::Access, execution, identity::Actor},
 	domain::{NewTask, Run},
 	federation::Federation,
 	registry::EntityRef,
+	store::Store,
 };
 use aidash_application::OutsideTx;
 use aidash_domain::{
@@ -202,7 +203,20 @@ pub(crate) async fn file_search(
 /// then drawing a page or reading a saved tree.
 const OUTSIDE_ROUNDS: usize = 3;
 
-async fn dispatch(
+/// One boxed future for every Tool endpoint here, so that each handler does
+/// not carry the whole dispatch in its own type (#2245).
+fn dispatch<'a>(
+	outside: &'a mut OutsideTx,
+	f: Federation,
+	actor: Actor,
+	id: Uuid,
+	name: &'a str,
+	input: Value,
+) -> futures_util::future::BoxFuture<'a, Result<Envelope>> {
+	Box::pin(dispatch_inner(outside, f, actor, id, name, input))
+}
+
+async fn dispatch_inner(
 	outside: &mut OutsideTx,
 	f: Federation,
 	actor: Actor,
@@ -1008,8 +1022,19 @@ pub(crate) async fn reference_create(
 	input: super::references::FromUpload,
 ) -> Result<super::references::Added> {
 	crate::apps::uploads::views::ensure_assembled(&f, actor.clone(), input.upload_id).await?;
+	let planned = with_access(outside, &f, actor.clone(), async |access| {
+		let file = super::references::to_examine(&f.store, access, input.upload_id).await?;
+		Ok(file.map(|file| (access.identity.tenant.clone(), file)))
+	})
+	.await?;
+	let examined = match planned {
+		Some((tenant, file)) => {
+			Some(super::references::examine(&f.store, outside, &tenant, &file).await?)
+		}
+		None => None,
+	};
 	with_access(outside, &f, actor, async |access| {
-		super::references::from_upload(&f.store, access, input).await
+		super::references::from_upload(&f.store, access, input, examined).await
 	})
 	.await
 }
@@ -1051,14 +1076,34 @@ pub(crate) async fn reference_revoke(
 	typed(json!({"reference_id":id,"status":"revoked"}))
 }
 
-async fn download(
-	store: &crate::store::Store,
-	access: &mut Access,
+/// A file one download chunk is read from, authorized by a transaction that has
+/// ended.
+struct Download {
+	tenant: String,
 	file: FileEntry,
+}
+
+impl Download {
+	async fn of(store: &Store, access: &mut Access, file: FileEntry) -> Result<Self> {
+		store.capabilities.validate_object(access, &file).await?;
+		Ok(Self {
+			tenant: access.identity.tenant.clone(),
+			file,
+		})
+	}
+}
+
+async fn download(
+	store: &Store,
+	outside: &mut OutsideTx,
+	Download { tenant, file }: Download,
 	offset: u64,
 ) -> Result<DownloadChunk> {
 	use base64::Engine;
-	let bytes = store.capabilities.read_chunk(access, &file, offset).await?;
+	let bytes = StoredBlob::object(&tenant, file.file_id, &file.digest, file.size)
+		.read_from(store, outside, offset, 4 << 20)
+		.await?
+		.ok_or_else(|| Error::NotFound("file unavailable".into()))?;
 	let end = offset + bytes.len() as u64;
 	Ok(DownloadChunk {
 		next_offset: (end < file.size).then_some(end),
@@ -1074,13 +1119,14 @@ pub(crate) async fn reference_download(
 	id: Uuid,
 	QueryInput(input): QueryInput<Offset>,
 ) -> Result<DownloadChunk> {
-	with_access(outside, &f, actor, async |access| {
+	let file = with_access(outside, &f, actor, async |access| {
 		let reference = super::references::get(access, id, "reference.read").await?;
 		let file = serde_json::from_value(reference.data["original"].clone())
 			.map_err(|_| Error::Conflict("REFERENCE_NOT_READY".into()))?;
-		download(&f.store, access, file, input.offset.unwrap_or(0)).await
+		Download::of(&f.store, access, file).await
 	})
-	.await
+	.await?;
+	download(&f.store, outside, file, input.offset.unwrap_or(0)).await
 }
 pub(crate) async fn command_output_download(
 	outside: &mut OutsideTx,
@@ -1089,7 +1135,7 @@ pub(crate) async fn command_output_download(
 	(run_id, operation_id, file_id): (Uuid, Uuid, Uuid),
 	QueryInput(input): QueryInput<Offset>,
 ) -> Result<DownloadChunk> {
-	with_run_access(outside, &f, actor, run_id, async |access, run| {
+	let file = with_run_access(outside, &f, actor, run_id, async |access, run| {
 		let operation =
 			crate::apps::execution::repositories::operations::get(access, operation_id).await?;
 		if operation.run_id != run.id
@@ -1118,9 +1164,10 @@ pub(crate) async fn command_output_download(
 			.into_iter()
 			.find(|entry| entry.file_id == file_id)
 			.ok_or_else(|| Error::NotFound("command output unavailable".into()))?;
-		download(&f.store, access, entry, input.offset.unwrap_or(0)).await
+		Download::of(&f.store, access, entry).await
 	})
-	.await
+	.await?;
+	download(&f.store, outside, file, input.offset.unwrap_or(0)).await
 }
 
 pub(crate) async fn operation_history(

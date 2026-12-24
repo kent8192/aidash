@@ -6,7 +6,10 @@ use crate::apps::knowledge::{
 		service::{self, Lease},
 	},
 };
-use crate::{Error, database::visibility::VisibilityEpoch, store::Store};
+use crate::{
+	Error, apps::workspaces::repositories::attachment_bytes, database::visibility::VisibilityEpoch,
+	store::Store,
+};
 use crate::{
 	apps::identity::repositories::embedding_settings::SwitchClaim,
 	authorization::{access::Access, identity::SubjectIdentity},
@@ -332,6 +335,13 @@ impl SemanticIndexingRepository for NativeIndexing {
 			.await
 			.map_err(Into::into)
 	}
+	async fn read_image(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		image: &PlannedImage,
+	) -> Result<Vec<u8>> {
+		attachment_bytes::read_image(&self.store, outside, image).await
+	}
 	async fn cleanup_due(&self) -> Result<CleanupBatch> {
 		self.store
 			.pool
@@ -459,7 +469,7 @@ impl SemanticIndexingSession for Session<'_, '_> {
 		if !matches!(source, Source::AttachmentImage { .. }) {
 			return Ok(None);
 		}
-		super::attachment_images::read(&self.store, &mut *self.lease, thread, source, max_bytes)
+		super::attachment_images::plan(&mut *self.lease, thread, source, max_bytes)
 			.await
 			.map_err(Into::into)
 	}
@@ -1169,6 +1179,9 @@ impl SwitchSource {
 	}
 }
 
+/// How often one entry's image is read again because its description changed.
+const IMAGE_READS: usize = 3;
+
 /// A successful call has a durable private receipt. A missing, revoked or
 /// uncheckable Ready input cannot silently become a pending replacement.
 pub(super) async fn reembed(
@@ -1180,69 +1193,92 @@ pub(super) async fn reembed(
 ) -> crate::Result<String> {
 	let entry = &source.entry;
 	let thread = entry.thread_id;
-	let (call, digest) = Lease::scoped_restore_boxed(
-		outside,
-		store,
-		source.authority.clone(),
-		thread,
-		false,
-		move |lease, _within| {
-			Box::pin(async move {
-				let mut session = Session {
-					replacement: None,
-					store: store.clone(),
-					lease,
-					entry: Some(entry.clone()),
-				};
-				session.durable();
-				source.require_current(session.lease.tx(), claim).await?;
-				source.authorize(session.lease).await?;
-				let input: Source = serde_json::from_value(entry.source.clone())?;
-				let (call, digest) = if input.is_image() {
-					let Some(IndexImageRead::Image(image)) =
-						session.image(thread, &input, spec.max_image_bytes).await?
-					else {
-						return Err(Error::ForbiddenBecause(
-							aidash_domain::ForbiddenReason::NotVisible,
-						));
+	let mut read = None;
+	let mut image_reads = 0;
+	let (call, digest) = loop {
+		let held = read.take();
+		let prepared = Lease::scoped_restore_boxed(
+			outside,
+			store,
+			source.authority.clone(),
+			thread,
+			false,
+			move |lease, _within| {
+				Box::pin(async move {
+					let mut session = Session {
+						replacement: None,
+						store: store.clone(),
+						lease,
+						entry: Some(entry.clone()),
 					};
-					let digest = image.digest();
-					session.replacement = Some(super::paid::Replacement::claimed(
-						claim,
-						entry,
-						&source.authority,
-						&digest,
-					));
-					let call = session
-						.prepare_embed_image(thread, &spec.embedding, &image, entry.id)
-						.await?;
-					(call, digest)
-				} else {
-					let text =
-						session
+					session.durable();
+					source.require_current(session.lease.tx(), claim).await?;
+					source.authorize(session.lease).await?;
+					let input: Source = serde_json::from_value(entry.source.clone())?;
+					let (call, digest) = if input.is_image() {
+						let Some(IndexImageRead::Planned(planned)) =
+							session.image(thread, &input, spec.max_image_bytes).await?
+						else {
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::NotVisible,
+							));
+						};
+						let image: IndexImage = match held {
+							Some((read, bytes)) if read == planned => planned.with_bytes(bytes),
+							_ => return Ok(Err(planned)),
+						};
+						let digest = image.digest();
+						session.replacement = Some(super::paid::Replacement::claimed(
+							claim,
+							entry,
+							&source.authority,
+							&digest,
+						));
+						let call = session
+							.prepare_embed_image(thread, &spec.embedding, &image, entry.id)
+							.await?;
+						(call, digest)
+					} else {
+						let text = session
 							.source(thread, &input)
 							.await?
 							.ok_or(Error::ForbiddenBecause(
 								aidash_domain::ForbiddenReason::NotVisible,
 							))?;
-					aidash_domain::semantic::indexing::validate_text(&text, spec.max_input_bytes)?;
-					let digest = aidash_domain::semantic::indexing::content_digest(&text);
-					session.replacement = Some(super::paid::Replacement::claimed(
-						claim,
-						entry,
-						&source.authority,
-						&digest,
-					));
-					let call = session
-						.prepare_embed(thread, &spec.embedding, &text, entry.id)
-						.await?;
-					(call, digest)
-				};
-				Ok((call, digest))
-			})
-		},
-	)
-	.await?;
+						aidash_domain::semantic::indexing::validate_text(
+							&text,
+							spec.max_input_bytes,
+						)?;
+						let digest = aidash_domain::semantic::indexing::content_digest(&text);
+						session.replacement = Some(super::paid::Replacement::claimed(
+							claim,
+							entry,
+							&source.authority,
+							&digest,
+						));
+						let call = session
+							.prepare_embed(thread, &spec.embedding, &text, entry.id)
+							.await?;
+						(call, digest)
+					};
+					Ok(Ok((call, digest)))
+				})
+			},
+		)
+		.await?;
+		match prepared {
+			Ok(prepared) => break prepared,
+			// Its description was edited every time its bytes were read.
+			Err(_) if image_reads == IMAGE_READS => {
+				return Err(Error::Conflict("image changed during re-embedding".into()));
+			}
+			Err(planned) => {
+				image_reads += 1;
+				let bytes = attachment_bytes::read_image(store, outside, &planned).await?;
+				read = Some((planned, bytes));
+			}
+		}
+	};
 	// The call runs after the source lease committed (ADR 0234). Its receipt
 	// is private until activation checks the source again under its own locks.
 	let data = embedding::PendingEmbedding::embed(call, outside).await?;

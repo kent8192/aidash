@@ -104,7 +104,11 @@ trait CopyPhases: Send {
 	/// or answer at once (an earlier result, or a refusal).
 	async fn admit(&mut self) -> Result<std::result::Result<Self::Admitted, Value>>;
 	/// Open the Drive file. Nothing has reached the destination yet.
-	async fn open(&mut self, admitted: &Self::Admitted) -> Result<Self::Reader>;
+	async fn open(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		admitted: &Self::Admitted,
+	) -> Result<Self::Reader>;
 	/// Phase 2, with no transaction open: stream the bytes.
 	async fn stream(
 		&mut self,
@@ -136,7 +140,7 @@ async fn three_phases<P: CopyPhases>(
 	// Set once bytes may have reached the destination: a copy refused or
 	// failed before that leaves an earlier file there untouched.
 	let mut began = false;
-	let copied = match phases.open(&admitted).await {
+	let copied = match phases.open(outside, &admitted).await {
 		Ok(reader) => {
 			began = true;
 			phases.stream(outside, &admitted, reader).await
@@ -231,9 +235,17 @@ impl CopyPhases for Phases<'_> {
 	}
 	async fn open(
 		&mut self,
+		outside: &mut aidash_application::OutsideTx,
 		admitted: &Box<Admitted>,
 	) -> Result<aidash_application::ports::blob_store::BlobReader> {
-		transfer::open(self.store, &admitted.grant, &admitted.entry, None).await
+		transfer::open(
+			self.store,
+			outside,
+			&admitted.grant.tenant,
+			&admitted.entry,
+			None,
+		)
+		.await
 	}
 	async fn stream(
 		&mut self,

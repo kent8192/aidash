@@ -35,13 +35,13 @@ pub trait SemanticRetrievalSession:
 	) -> Result<bool> {
 		Ok(false)
 	}
-	/// Read a selected attachment under its Run's current message authority.
+	/// Name a selected attachment under its Run's current message authority.
 	async fn query_attachment(
 		&mut self,
 		_thread: Uuid,
 		_query: &aidash_domain::semantic::retrieval::AttachmentImageQuery,
 		_max_bytes: usize,
-	) -> Result<super::IndexImage> {
+	) -> Result<super::PlannedImage> {
 		Err(crate::Error::Internal(
 			"this host does not implement the operation".into(),
 		))
@@ -92,6 +92,13 @@ pub trait SemanticRetrievalPhases: Send {
 		outside: &'o mut OutsideTx,
 		work: SemanticRetrievalSessionWork<'o>,
 	) -> BoxFuture<'o, Result<()>>;
+
+	/// Read an image a phase named, once that phase has ended.
+	fn read_image<'o>(
+		&'o mut self,
+		outside: &'o mut OutsideTx,
+		image: &'o super::PlannedImage,
+	) -> BoxFuture<'o, Result<Vec<u8>>>;
 }
 
 pub async fn with_retrieval_phase<'o, T: Send + 'o>(

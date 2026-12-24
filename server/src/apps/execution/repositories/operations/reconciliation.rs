@@ -212,6 +212,10 @@ impl OperationReconciliationRepository for Repository<'_> {
 		material: &aidash_application::external_agent::ResolvedMaterial,
 		offset: u64,
 	) -> Result<Vec<u8>> {
+		use crate::apps::execution::repositories::stored_files::{StoredBlob, StoredReader};
+		use aidash_application::{
+			external_agent::MaterialPartPlan, ports::capabilities::files::StoredFiles as _,
+		};
 		let identity = SubjectIdentity {
 			http_session: None,
 			credential_id: snapshot.credential_id,
@@ -239,7 +243,29 @@ impl OperationReconciliationRepository for Repository<'_> {
 			.map_err(crate::Error::from)
 		})
 		.await?;
-		aidash_application::external_agent::finish_material_part(outside, plan).await
+		match plan {
+			MaterialPartPlan::Ready(bytes) => Ok(bytes),
+			MaterialPartPlan::Stored {
+				file,
+				offset,
+				limit,
+			} => {
+				StoredReader::new(self.store, outside, &snapshot.tenant)
+					.read_range(&file, offset, limit)
+					.await
+			}
+			MaterialPartPlan::Seat {
+				tenant,
+				digest,
+				size,
+				offset,
+				limit,
+			} => StoredBlob::new(&tenant, &digest, size)
+				.read_from(self.store, outside, offset, limit)
+				.await?
+				.ok_or_else(|| aidash_application::Error::NotFound("file unavailable".into())),
+			MaterialPartPlan::Scratch(part) => part.read(outside).await,
+		}
 	}
 	async fn check_external_agent_claude_gateway(
 		&self,

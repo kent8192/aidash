@@ -1,4 +1,5 @@
 //! Management use cases.
+use crate::apps::workspaces::repositories::media::stored::CheckedMedia;
 use crate::{
 	Error, Result,
 	apps::execution::serializers::runs::{RunDetails, RunDetailsQuery},
@@ -692,54 +693,63 @@ impl HarnessManagement {
 				let input_ref = &input;
 				let key_ref = &key;
 				let run_ref = &run;
-				crate::collaboration::access::Lease::scoped_message_create_boxed(
-					outside,
-					&f.store,
-					actor,
-					run.thread_id,
-					move |access, _within| {
-						Box::pin(async move {
-							let visible = access.run_for_interaction(id).await?;
-							if visible.thread_id != run_ref.thread_id {
-								return Err(Error::ForbiddenBecause(
-									aidash_domain::ForbiddenReason::WrongScope,
-								));
-							}
-							access
-								.require(&access.resource("run", id, json!({})), "run.message")
-								.await?;
-							if !run_ref.is_local(f_ref.config.deployment.as_str()) {
-								return Err(Error::Invalid(
-									"media run messages require a local run".into(),
-								));
-							}
-							let snapshot =
-								visible.context.binding_snapshot.as_ref().ok_or_else(|| {
-									Error::Invalid("Run has no admitted Binding snapshot".into())
+				let mut checked = CheckedMedia::default();
+				// What the message's media still need of the blob store. The
+				// message is then rolled back and sent again.
+				let needs = std::sync::Mutex::new(None);
+				let needs_ref = &needs;
+				loop {
+					let checked_ref = &checked;
+					let sent = crate::collaboration::access::Lease::scoped_message_create_boxed(
+						outside,
+						&f.store,
+						actor.clone(),
+						run.thread_id,
+						move |access, _within| {
+							Box::pin(async move {
+								let visible = access.run_for_interaction(id).await?;
+								if visible.thread_id != run_ref.thread_id {
+									return Err(Error::ForbiddenBecause(
+										aidash_domain::ForbiddenReason::WrongScope,
+									));
+								}
+								access
+									.require(&access.resource("run", id, json!({})), "run.message")
+									.await?;
+								if !run_ref.is_local(f_ref.config.deployment.as_str()) {
+									return Err(Error::Invalid(
+										"media run messages require a local run".into(),
+									));
+								}
+								let snapshot =
+									visible.context.binding_snapshot.as_ref().ok_or_else(|| {
+										Error::Invalid(
+											"Run has no admitted Binding snapshot".into(),
+										)
+									})?;
+								f_ref.store.require_run_projection(snapshot)?;
+								let sender = access.identity.subject.clone();
+								let principal = crate::registry::digest(&json!({
+									"tenant": access.identity.tenant,
+									"subject": access.identity.subject,
+								}));
+								let limit = f_ref.run_message_limit(run_ref).await?;
+								let (existing, record) =
+									crate::apps::execution::models::RunInput::admit_media(
+										access.tx.as_mut(),
+										f_ref.config.deployment.as_str(),
+										id,
+										&sender,
+										&input_ref.content,
+										key_ref,
+										limit,
+									)
+									.await?;
+								let message = record.message_id.ok_or_else(|| {
+									Error::Conflict("media input has no local message".into())
 								})?;
-							f_ref.store.require_run_projection(snapshot)?;
-							let sender = access.identity.subject.clone();
-							let principal = crate::registry::digest(&json!({
-								"tenant": access.identity.tenant,
-								"subject": access.identity.subject,
-							}));
-							let limit = f_ref.run_message_limit(run_ref).await?;
-							let (existing, record) =
-								crate::apps::execution::models::RunInput::admit_media(
-									access.tx.as_mut(),
-									f_ref.config.deployment.as_str(),
-									id,
-									&sender,
-									&input_ref.content,
-									key_ref,
-									limit,
-								)
-								.await?;
-							let message = record.message_id.ok_or_else(|| {
-								Error::Conflict("media input has no local message".into())
-							})?;
-							if existing {
-								crate::apps::workspaces::models::ChannelAttachment::attach_run_media_in(
+								if existing {
+									crate::apps::workspaces::models::ChannelAttachment::attach_run_media_in(
 									access.tx.as_mut(),
 									run_ref.thread_id,
 									message,
@@ -747,22 +757,29 @@ impl HarnessManagement {
 									&input_ref.attachment_ids,
 								)
 								.await?;
-								return Ok(());
-							}
-							let tenant = f_ref.store.run_tenant(run_ref.id).await?;
-							let snapshot =
-								run_ref.context.binding_snapshot.as_ref().ok_or(
-									Error::Internal("a Run has no Binding snapshot".into()),
-								)?;
-							let agent = crate::registry::AgentConfig::from_snapshot(snapshot)?;
-							let reference = agent.required_model()?;
-							let model = f_ref
-								.registry
-								.get_for_run(&tenant, run_ref, &reference.id, &reference.version)
-								.await?;
-							let model: crate::registry::ModelConfig =
-								crate::registry::ModelConfig::from_stored(model.config)?;
-							let batch = aidash_application::execution::media::load(
+									return Ok(());
+								}
+								let tenant = f_ref.store.run_tenant(run_ref.id).await?;
+								let snapshot = run_ref
+									.context
+									.binding_snapshot
+									.as_ref()
+									.ok_or(Error::Internal("a Run has no Binding snapshot".into()))?;
+								let agent = crate::registry::AgentConfig::from_snapshot(snapshot)?;
+								let reference = agent.required_model()?;
+								let model = f_ref
+									.registry
+									.get_for_run(
+										&tenant,
+										run_ref,
+										&reference.id,
+										&reference.version,
+									)
+									.await?;
+								let model: crate::registry::ModelConfig =
+									crate::registry::ModelConfig::from_stored(model.config)?;
+								let mut render = None;
+								let batch = aidash_application::execution::media::load(
 								&mut crate::apps::workspaces::repositories::media::ScopedMedia {
 									access,
 									store: &f_ref.store,
@@ -771,23 +788,35 @@ impl HarnessManagement {
 										input_ref.attachment_ids.clone(),
 										principal.clone(),
 									)),
+									render: &mut render,
 								},
 								run_ref.thread_id,
 								&[(record.seq, message)],
 								&model,
 							)
-							.await
-							.map_err(|error| match error {
-								aidash_application::Error::MediaRouteUnavailable {
-									model: _,
-									candidates,
-								} => Error::Invalid(format!(
-									"recipient model {} has no current media route for every selected format: {candidates:?}",
-									model.model_id
-								)),
-								other => other.into(),
-							})?;
-							crate::apps::workspaces::models::ChannelAttachment::attach_run_media_in(
+							.await;
+								if let Some(render) = render {
+									*needs_ref.lock().expect("media needs") =
+										Some(Needs::Render(render));
+									return Err(Error::Conflict("MEDIA_NOT_READY".into()));
+								}
+								let batch = batch.map_err(|error| match error {
+									aidash_application::Error::MediaRouteUnavailable {
+										model: _,
+										candidates,
+									} => Error::Invalid(format!(
+										"recipient model {} has no current media route for every selected format: {candidates:?}",
+										model.model_id
+									)),
+									other => other.into(),
+								})?;
+								let unchecked = checked_ref.unchecked_batch(&batch);
+								if !unchecked.is_empty() {
+									*needs_ref.lock().expect("media needs") =
+										Some(Needs::Check(unchecked));
+									return Err(Error::Conflict("MEDIA_NOT_READY".into()));
+								}
+								crate::apps::workspaces::models::ChannelAttachment::attach_run_media_in(
 								access.tx.as_mut(),
 								run_ref.thread_id,
 								message,
@@ -795,24 +824,51 @@ impl HarnessManagement {
 								&input_ref.attachment_ids,
 							)
 							.await?;
-							let parts = batch.parts;
-							let request = aidash_application::execution::media::admission_request(
-								&model,
-								json!({"run_message": input_ref.content}),
-								parts,
-							);
-							request.validate()?;
-							Ok(())
-						})
-					},
-				)
-				.await
+								let parts = batch.parts;
+								let request =
+									aidash_application::execution::media::admission_request(
+										&model,
+										json!({"run_message": input_ref.content}),
+										parts,
+									);
+								request.validate()?;
+								Ok(())
+							})
+						},
+					)
+					.await;
+					let needed = needs.lock().expect("media needs").take();
+					match needed {
+						None => break sent,
+						Some(Needs::Render(render)) => {
+							let rendered = render.run(&f.store, outside, &identity.tenant).await?;
+							crate::authorization::access::Access::scoped(
+								outside,
+								&f.store,
+								&identity,
+								async |access| rendered.publish(access).await,
+							)
+							.await?;
+						}
+						Some(Needs::Check(handles)) => {
+							checked
+								.check(&f.store, outside, &identity.tenant, handles)
+								.await?;
+						}
+					}
+				}
 			},
 		))
 		.await?;
 		f.notify.notify_waiters();
 		Ok(SentResponse { sent: true })
 	}
+}
+
+/// What a Run message's media need of the blob store before it can be sent.
+enum Needs {
+	Render(crate::apps::workspaces::repositories::media::stored::Render),
+	Check(Vec<aidash_domain::media::MediaHandle>),
 }
 
 use reinhardt::Response;

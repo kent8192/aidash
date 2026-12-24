@@ -79,7 +79,7 @@ impl SemanticRetrievalSession for Retrieval<'_, '_> {
 		thread: Uuid,
 		input: &aidash_domain::semantic::retrieval::AttachmentImageQuery,
 		max_bytes: usize,
-	) -> Result<aidash_application::ports::semantic::IndexImage> {
+	) -> Result<aidash_application::ports::semantic::PlannedImage> {
 		let access = self.entries.lease.require_access()?;
 		let run =
 			crate::apps::execution::models::RunInput::read_run(&mut **access.tx, input.run_id)
@@ -89,7 +89,7 @@ impl SemanticRetrievalSession for Retrieval<'_, '_> {
 				aidash_domain::ForbiddenReason::WrongScope,
 			));
 		}
-		super::attachment_images::query(&self.store, self.entries.lease, thread, input, max_bytes)
+		super::attachment_images::query(self.entries.lease, thread, input, max_bytes)
 			.await
 			.map_err(Into::into)
 	}

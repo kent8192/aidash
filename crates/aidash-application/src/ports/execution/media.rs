@@ -12,7 +12,9 @@ pub struct MediaAttachmentMeta {
 	pub media_type: String,
 	pub sha256: String,
 	pub size_bytes: i64,
-	pub header: Vec<u8>,
+	/// The first bytes, when they are at hand. Those of a stored object are not:
+	/// the owner of the batch reads them with no transaction open (ADR 0234).
+	pub header: Option<Vec<u8>>,
 	pub source: aidash_domain::media::MediaSource,
 }
 
@@ -74,9 +76,15 @@ pub trait MediaOpener: Send + Sync {
 	}
 }
 
+/// An adapter gives its attachments as handles, through
+/// [`Self::attachment_metas`], or as bytes, through [`Self::attachments`].
 #[async_trait]
 pub trait MediaAttachments: Send {
-	async fn attachments(&mut self, thread: Uuid, message: Uuid) -> Result<Vec<MediaAttachment>>;
+	async fn attachments(&mut self, _thread: Uuid, _message: Uuid) -> Result<Vec<MediaAttachment>> {
+		Err(crate::Error::NotFound(
+			"attachment bytes unavailable".into(),
+		))
+	}
 	/// Return lightweight metadata + 12-byte magic header without loading full bytes.
 	/// Returns `Ok(None)` when the adapter does not provide handle-mode reads.
 	async fn attachment_metas(
@@ -89,9 +97,13 @@ pub trait MediaAttachments: Send {
 	/// Return a cached or newly generated immutable WAV representation.
 	async fn wav_rendition(
 		&mut self,
-		thread: Uuid,
-		attachment: &MediaAttachment,
-	) -> Result<Vec<u8>>;
+		_thread: Uuid,
+		_attachment: &MediaAttachment,
+	) -> Result<Vec<u8>> {
+		Err(crate::Error::NotFound(
+			"attachment bytes unavailable".into(),
+		))
+	}
 	/// Return a [`MediaHandle`] for a cached or disk-spooled WAV rendition.
 	async fn wav_rendition_handle(
 		&mut self,
@@ -161,7 +173,10 @@ pub trait SelectedMediaScope: Send {
 			"this host does not implement the operation".into(),
 		))
 	}
-	async fn read(&mut self, file: Uuid) -> Result<Vec<u8>>;
+	/// A selected file's bytes, for an adapter that resolves it to no handle.
+	async fn read(&mut self, _file: Uuid) -> Result<Vec<u8>> {
+		Err(crate::Error::Forbidden)
+	}
 	/// Resolve a Thread Attachment under current message authority, or None if deleted.
 	async fn thread_attachment(
 		&mut self,

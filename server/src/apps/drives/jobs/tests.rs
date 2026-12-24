@@ -1493,20 +1493,23 @@ async fn drive_job_fences_staging_and_finalization_on_claim_loss(database: Datab
 	})
 	.await
 	.unwrap();
-	let staged = f
-		.store
-		.capabilities
-		.store_drive_staging_blob(
-			&f.store.pool,
-			TENANT,
-			old_res.id,
-			&f.digest,
-			4,
-			target,
-			Box::pin(std::io::Cursor::new(b"page".to_vec())),
-		)
-		.await
-		.unwrap();
+	let staged = with_outside(async |outside| {
+		f.store
+			.capabilities
+			.store_drive_staging_blob(
+				outside,
+				&f.store.pool,
+				TENANT,
+				old_res.id,
+				&f.digest,
+				4,
+				target,
+				Box::pin(std::io::Cursor::new(b"page".to_vec())),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 
 	expire(&database, f.id).await;
 	expire_staging(&database, old_res.id).await;

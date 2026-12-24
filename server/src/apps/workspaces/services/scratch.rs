@@ -60,7 +60,17 @@ async fn administers(scope: &mut dyn ScratchScope, space: &ScratchSpace) -> bool
 	}
 }
 
-pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Result<Value> {
+/// One boxed future for every endpoint here, so that each handler does not
+/// carry all operations in its own type (#2245).
+pub(crate) fn execute(
+	f: &Federation,
+	actor: Actor,
+	op: Operation,
+) -> futures_util::future::BoxFuture<'_, Result<Value>> {
+	Box::pin(execute_inner(f, actor, op))
+}
+
+async fn execute_inner(f: &Federation, actor: Actor, op: Operation) -> Result<Value> {
 	let Actor::Subject(identity) = actor else {
 		return Err(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::ActorNotAllowed,

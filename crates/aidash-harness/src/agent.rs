@@ -6760,6 +6760,7 @@ async fn resolve_model_input_media(
 		HumanMediaBatch {
 			references: Vec::new(),
 			parts: Vec::new(),
+			withheld: Vec::new(),
 			through_seq: messages.last().map(|(seq, _)| *seq),
 			has_more: false,
 		}
@@ -6768,7 +6769,7 @@ async fn resolve_model_input_media(
 			.ok_or(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::NotGranted,
 			))?
-			.human_message_media(messages, model)
+			.human_message_media(outside, messages, model)
 			.await?
 	};
 	let selected_part_count = selected_parts.len();

@@ -121,7 +121,7 @@ impl ErasedItem {
 	fn quoted_in<'a, T: Erasable + 'a>(&self, texts: impl IntoIterator<Item = &'a mut T>) -> bool {
 		texts
 			.into_iter()
-			.fold(false, |changed, text| self.quoted(text) || changed)
+			.fold(false, |changed, text| self.quoted(text) | changed)
 	}
 }
 
@@ -206,7 +206,7 @@ fn redact(text: &mut impl Erasable) -> bool {
 fn redact_all<'a, T: Erasable + 'a>(texts: impl IntoIterator<Item = &'a mut T>) -> bool {
 	texts
 		.into_iter()
-		.fold(false, |changed, text| redact(text) || changed)
+		.fold(false, |changed, text| redact(text) | changed)
 }
 
 /// Every text of an execution, plain words and delivery parts. The pattern names

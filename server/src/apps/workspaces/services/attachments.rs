@@ -5,7 +5,13 @@
 //! bounds the response but cannot stop an already running blocking task; the
 //! semaphore keeps such tasks from accumulating without limit.
 use super::{ChannelAttachment, ChannelAttachmentUploadQuery, access::Lease};
-use crate::{Error, Result, apps::uploads::service as uploads, store::Store};
+use crate::{
+	Error, Result,
+	apps::{
+		uploads::service as uploads, workspaces::repositories::attachment_bytes::AttachmentBytes,
+	},
+	store::Store,
+};
 use aidash_application::ports::uploads::UploadedFile;
 use aidash_integrations::media::{Measurements, Refusal};
 use std::{
@@ -319,7 +325,7 @@ pub(crate) async fn from_upload(
 	use aidash_application::threads::channels::replayed;
 	crate::apps::workspaces::repositories::conducted::require_open(lease.tx(), thread).await?;
 	let owner = source.as_deref_mut().unwrap_or_else(|| lease.access_mut());
-	let mut file = uploads::uploaded_row(owner, input.upload_id).await?;
+	let mut file = uploads::uploaded(owner, input.upload_id).await?;
 	let claim = serde_json::json!({"thread_id": thread});
 	let principal = lease.principal();
 	if let Some(previous) = &file.claim {
@@ -445,65 +451,6 @@ async fn read_upload(
 	}
 	Ok(bytes)
 }
-/// Attach a Scratch Space file an Agent's message names, from the file it
-/// was staged in after it streamed from the Execution Pod (#1168). The file
-/// is copied into the attachment's object a part at a time, so no file is held
-/// whole; small media is kept as it is copied so it can be measured, as an
-/// upload's is. What is stored must match the digest the file was named by.
-#[allow(clippy::too_many_arguments)] // the call's identity and the staged file
-pub(crate) async fn attach_file_for_run(
-	store: &Store,
-	lease: &mut Lease<'_>,
-	thread: Uuid,
-	input: ChannelAttachmentUploadQuery,
-	staged: &std::path::Path,
-	size: u64,
-	digest: &str,
-	run_id: Uuid,
-) -> Result<ChannelAttachment> {
-	use tokio::io::AsyncReadExt as _;
-	aidash_domain::threads::channels::validate_attachment_metadata(
-		&input.filename,
-		&input.media_type,
-	)?;
-	if size == 0 {
-		return Err(crate::Error::Invalid("attachment must not be empty".into()));
-	}
-	let keep = measured(&input.media_type, size);
-	let mut kept = Vec::new();
-	let mut object = store
-		.capabilities
-		.begin_object(lease.access_mut(), None, "thread_attachment", size)
-		.await?;
-	let mut file = tokio::fs::File::open(staged).await?;
-	let mut buffer = vec![0_u8; 1 << 20];
-	loop {
-		let read = file.read(&mut buffer).await?;
-		if read == 0 {
-			break;
-		}
-		object.write_block(&buffer[..read]).await?;
-		if keep {
-			kept.extend_from_slice(&buffer[..read]);
-		}
-	}
-	let (object_id, digest) = object.finish(lease.access_mut(), Some(digest)).await?;
-	attach_stored(
-		store,
-		lease,
-		thread,
-		input,
-		StoredAttachment {
-			object_id,
-			digest,
-			size,
-			kept: keep.then_some(kept),
-		},
-		Some(run_id),
-	)
-	.await
-}
-
 /// An attachment's bytes, already written to an object of kind
 /// `thread_attachment`, with the bytes of small media kept to measure them.
 pub(crate) struct StoredAttachment {
@@ -585,36 +532,52 @@ pub(crate) enum Download {
 	Blob(aidash_application::ports::blob_store::BlobReader),
 }
 
-pub(crate) async fn download(
+/// A download the reader may have. Its bytes are read after the transaction
+/// that allowed it has ended.
+pub(crate) struct AllowedDownload {
+	attachment: ChannelAttachment,
+	bytes: AttachmentBytes,
+	/// A file a completed Run delivered can be large, so it is streamed.
+	delivered: bool,
+}
+
+pub(crate) async fn allow_download(
 	store: &Store,
 	lease: &mut Lease<'_>,
 	thread: Uuid,
 	id: Uuid,
-) -> Result<(ChannelAttachment, Download)> {
-	use aidash_application::threads::channels::{attachment_bytes, authorize_download};
-	let mut scope = crate::bootstrap::channel_scope(store, lease);
-	let (attachment, completion) = authorize_download(&mut scope, thread, id).await?;
-	if !completion {
-		let bytes = attachment_bytes(&mut scope, &attachment).await?;
-		return Ok((attachment.metadata(), Download::Buffered(bytes)));
-	}
-	let entry = crate::apps::execution::capabilities::contracts::FileEntry {
-		file_id: attachment.object_id.ok_or(crate::Error::Internal(
+) -> Result<AllowedDownload> {
+	let (attachment, delivered) = aidash_application::threads::channels::authorize_download(
+		&mut crate::bootstrap::channel_scope(store, lease),
+		thread,
+		id,
+	)
+	.await?;
+	if delivered && attachment.object_id.is_none() {
+		return Err(crate::Error::Internal(
 			"a completion attachment has no stored object".into(),
-		))?,
-		path: String::new(),
-		digest: attachment.sha256.clone(),
-		size: u64::try_from(attachment.size_bytes)
-			.map_err(|_| crate::Error::Conflict("OBJECT_INTEGRITY".into()))?,
-		media_type: attachment.media_type.clone(),
-		scope: crate::apps::execution::capabilities::contracts::FileScope::Working,
-		provenance: serde_json::Value::Null,
-	};
-	let reader = store
-		.capabilities
-		.verified(lease.access_mut(), &entry)
-		.await?;
-	Ok((attachment.metadata(), Download::Blob(reader)))
+		));
+	}
+	Ok(AllowedDownload {
+		bytes: AttachmentBytes::of(&lease.access_mut().identity.tenant, &attachment)?,
+		attachment: attachment.metadata(),
+		delivered,
+	})
+}
+
+impl AllowedDownload {
+	pub(crate) async fn open(
+		self,
+		store: &Store,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<(ChannelAttachment, Download)> {
+		let download = if self.delivered {
+			Download::Blob(self.bytes.reader(store, outside).await?)
+		} else {
+			Download::Buffered(self.bytes.read(store, outside).await?)
+		};
+		Ok((self.attachment, download))
+	}
 }
 
 #[cfg(test)]
@@ -641,7 +604,6 @@ mod tests {
 				media_type: "image/png".into(),
 				size: bytes.len() as u64,
 				digest: crate::capabilities::objects::digest(bytes),
-				prefix: bytes.to_vec(),
 				claim: None,
 			},
 		};

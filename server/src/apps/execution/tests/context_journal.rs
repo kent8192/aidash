@@ -1662,12 +1662,7 @@ async fn journal_lifecycle_erase_preempts_lease_and_unsettled_proof(
 	let (mut run, worker) = leased(&f, &app, &token).await;
 	project(&mut run, 3, 0);
 	f.store
-		.save_run(
-			&TEST_FIXTURE,
-			&run,
-			worker,
-			aidash_domain::run_state::RunEventKind::SourcesObserved,
-		)
+		.save_run(&TEST_FIXTURE, &run, worker, RunEventKind::SourcesObserved)
 		.await
 		.unwrap();
 	let id = run.id;
@@ -1737,12 +1732,7 @@ async fn journal_lifecycle_erase_preempts_lease_and_unsettled_proof(
 	stale.context.push(event(4));
 	assert!(
 		f.store
-			.save_run(
-				&TEST_FIXTURE,
-				&stale,
-				worker,
-				aidash_domain::run_state::RunEventKind::SourcesObserved
-			)
+			.save_run(&TEST_FIXTURE, &stale, worker, RunEventKind::SourcesObserved)
 			.await
 			.is_err()
 	);

@@ -53,7 +53,7 @@ impl CopyPhases for Script {
 		self.ran.push("admit");
 		Ok(self.answer.clone().map_or(Ok(()), Err))
 	}
-	async fn open(&mut self, _: &()) -> Result<()> {
+	async fn open(&mut self, _: &mut aidash_application::OutsideTx, _: &()) -> Result<()> {
 		self.ran.push("open");
 		if self.open_fails {
 			return Err(Error::NotFound("Drive file bytes not found".into()));

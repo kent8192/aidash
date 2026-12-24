@@ -816,6 +816,7 @@ async fn shell_observation(
 		draw: None,
 		drawn: None,
 		outside: None,
+		stored: None,
 		store: Some(store),
 		access,
 		run: Some(run),

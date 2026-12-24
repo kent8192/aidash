@@ -182,6 +182,7 @@ impl Home {
 			if staged["state"] != "staging" || staged["transfer_id"] != json!(id) {
 				return Err(Error::Conflict("DELIVERY_NOT_STAGING".into()));
 			}
+			crate::database::provider_io::require_no_transaction("completion attachment read");
 			let blobs = self.federation.store.capabilities.blob_store().await?;
 			let mut bytes = vec![0; CHUNK_BYTES as usize];
 			for (index, file) in manifest.iter().enumerate() {

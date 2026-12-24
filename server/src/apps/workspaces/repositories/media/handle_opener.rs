@@ -13,7 +13,10 @@
 //! - Execution authority is rechecked on initial send, 401 refresh retry,
 //!   history replay, and worker restart.
 use crate::{
-	Error, Result, apps::execution::repositories::operations::pods, database::native, store::Store,
+	Error, Result,
+	apps::execution::repositories::{operations::pods, stored_files::StoredBlob},
+	database::native,
+	store::Store,
 };
 use aidash_application::{
 	ports::{
@@ -208,8 +211,23 @@ impl StoreMediaOpener {
 		})
 	}
 
+	/// Stream the stored object `handle` names. The provider call that sends it
+	/// holds this task's capability, so the object is opened on a child task.
+	async fn stored_reader(
+		&self,
+		handle: &MediaHandle,
+		missing: &'static str,
+	) -> Result<BlobReader> {
+		let store = self.store.clone();
+		let blob = StoredBlob::new(&self.tenant, &handle.sha256, handle.size_bytes);
+		on_own_root(move |outside| {
+			Box::pin(async move { Ok(blob.reader(&store, outside, None).await?) })
+		})
+		.await?
+		.ok_or_else(|| Error::NotFound(missing.into()))
+	}
+
 	async fn open_raw_reader(&self, handle: &MediaHandle) -> Result<BlobReader> {
-		let blobs = self.store.capabilities.blob_store().await?;
 		match &handle.source {
 			MediaSource::BlobStore { selection, .. } => {
 				let digest = match selection {
@@ -223,13 +241,7 @@ impl StoreMediaOpener {
 				if digest != handle.sha256 {
 					return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 				}
-				let parsed = digest
-					.parse()
-					.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
-				blobs
-					.get(&self.tenant, parsed, None)
-					.await?
-					.ok_or_else(|| Error::NotFound("media object unavailable".into()))
+				self.stored_reader(handle, "media object unavailable").await
 			}
 			MediaSource::LegacyInlineAttachment {
 				attachment_id,
@@ -260,14 +272,8 @@ impl StoreMediaOpener {
 				Ok(Box::pin(std::io::Cursor::new(bytes)))
 			}
 			MediaSource::TranscodedAudio { .. } => {
-				let parsed = handle
-					.sha256
-					.parse()
-					.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
-				blobs
-					.get(&self.tenant, parsed, None)
-					.await?
-					.ok_or_else(|| Error::NotFound("transcoded audio unavailable".into()))
+				self.stored_reader(handle, "transcoded audio unavailable")
+					.await
 			}
 			MediaSource::ScratchSpace { .. } => {
 				unreachable!("ScratchSpace streams directly to spool via spool_scratch_and_verify")

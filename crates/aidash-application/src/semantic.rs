@@ -46,28 +46,45 @@ pub async fn process(
 	let Some((thread, authority)) = repository.initial(id).await? else {
 		return Ok(false);
 	};
-	// Both scopes borrow the saved authority, so neither closure takes it.
+	// Every scope borrows the saved authority, so no closure takes it.
 	let authority = &authority;
-	let prepared =
-		match with_indexing_restore(repository, outside, thread, authority, |scope, _within| {
-			Box::pin(async move {
-				scope.durable();
-				prepare_index(scope, vector, thread, id, authority).await
+	let mut image = None;
+	let mut image_reads = 0;
+	let phase = loop {
+		let read = image.take();
+		let prepared =
+			match with_indexing_restore(repository, outside, thread, authority, |scope, _within| {
+				Box::pin(async move {
+					scope.durable();
+					prepare_index(scope, vector, thread, id, authority, read).await
+				})
 			})
-		})
-		.await
-		{
-			Ok(outcome) => outcome,
-			Err(Error::ForbiddenBecause(_) | Error::Unauthorized | Error::NotFound(_)) => {
-				repository.revoke(outside, thread, id, authority).await?;
-				return Ok(true);
+			.await
+			{
+				Ok(outcome) => outcome,
+				Err(
+					Error::ForbiddenBecause(_)
+					| Error::Unauthorized
+					| Error::NotFound(_),
+				) => {
+					repository.revoke(outside, thread, id, authority).await?;
+					return Ok(true);
+				}
+				Err(error) => return Err(error),
+			};
+		match prepared {
+			PreparedIndexOutcome::Ready(phase) => break *phase,
+			PreparedIndexOutcome::Handled => return Ok(true),
+			PreparedIndexOutcome::Skipped => return Ok(false),
+			// The image changes while its bytes are read only if its
+			// description is edited. The entry stays due for the next sweep.
+			PreparedIndexOutcome::ReadImage(_) if image_reads == IMAGE_READS => return Ok(true),
+			PreparedIndexOutcome::ReadImage(planned) => {
+				image_reads += 1;
+				let bytes = repository.read_image(outside, &planned).await;
+				image = Some(ReadImage { planned, bytes });
 			}
-			Err(error) => return Err(error),
-		};
-	let phase = match prepared {
-		PreparedIndexOutcome::Ready(phase) => *phase,
-		PreparedIndexOutcome::Handled => return Ok(true),
-		PreparedIndexOutcome::Skipped => return Ok(false),
+		}
 	};
 	// Phase 2: call the embedding provider outside both database transactions (ADR 0234).
 	let embedding = match phase.pending {
@@ -101,7 +118,18 @@ pub async fn process(
 	}
 }
 
+/// How often one indexing attempt reads an image that keeps changing.
+const IMAGE_READS: usize = 3;
+
+/// What reading a planned image's bytes returned.
+struct ReadImage {
+	planned: PlannedImage,
+	bytes: Result<Vec<u8>>,
+}
+
 enum PreparedIndexOutcome {
+	/// The entry's image must be read before the entry can be prepared.
+	ReadImage(PlannedImage),
 	Ready(Box<PreparedIndex>),
 	Handled,
 	Skipped,
@@ -126,6 +154,7 @@ async fn prepare_index(
 	thread: Uuid,
 	id: Uuid,
 	authority: &Value,
+	read: Option<ReadImage>,
 ) -> Result<PreparedIndexOutcome> {
 	let thread_allowed = match scope.thread_write(thread).await {
 		Ok(()) => true,
@@ -152,10 +181,41 @@ async fn prepare_index(
 				let supported = spec.embedding.inputs.contains(&EmbeddingInputKind::Image);
 				let limit = if supported { spec.max_image_bytes } else { 0 };
 				let image = match scope.image(thread, &source, limit).await {
-					Ok(image) => image,
-					Err(Error::ForbiddenBecause(_) | Error::Unauthorized | Error::NotFound(_)) => {
-						None
+					Ok(Some(IndexImageRead::Planned(planned)))
+						if supported
+							&& usize::try_from(planned.size)
+								.is_ok_and(|size| size <= spec.max_image_bytes) =>
+					{
+						match read {
+							Some(read) if read.planned == planned => {
+								read.bytes.map(|bytes| Some(planned.with_bytes(bytes)))
+							}
+							_ => return Ok(PreparedIndexOutcome::ReadImage(planned)),
+						}
 					}
+					Ok(Some(_)) => {
+						let reason = if supported {
+							UnsupportedReason::TooLarge
+						} else {
+							UnsupportedReason::Modality
+						};
+						scope.unsupported(id, reason).await?;
+						scope.retire_points(id).await?;
+						scope
+							.history(thread, id, entry.revision, "UNSUPPORTED", reason.as_str())
+							.await?;
+						return Ok(PreparedIndexOutcome::Handled);
+					}
+					Ok(None) => Ok(None),
+					Err(error) => Err(error),
+				};
+				match image {
+					Ok(image) => image.map(IndexContent::Image),
+					Err(
+						Error::ForbiddenBecause(_)
+						| Error::Unauthorized
+						| Error::NotFound(_),
+					) => None,
 					Err(_) => {
 						let (attempts, delay) = indexing::retry(entry.attempts);
 						scope.failed(id, attempts, delay).await?;
@@ -170,38 +230,6 @@ async fn prepare_index(
 							.await?;
 						return Ok(PreparedIndexOutcome::Handled);
 					}
-				};
-				match image {
-					None => None,
-					Some(IndexImageRead::TooLarge) => {
-						let reason = if supported {
-							UnsupportedReason::TooLarge
-						} else {
-							UnsupportedReason::Modality
-						};
-						scope.unsupported(id, reason).await?;
-						scope.retire_points(id).await?;
-						scope
-							.history(thread, id, entry.revision, "UNSUPPORTED", reason.as_str())
-							.await?;
-						return Ok(PreparedIndexOutcome::Handled);
-					}
-					Some(IndexImageRead::Image(image))
-						if !supported || image.bytes.len() > spec.max_image_bytes =>
-					{
-						let reason = if supported {
-							UnsupportedReason::TooLarge
-						} else {
-							UnsupportedReason::Modality
-						};
-						scope.unsupported(id, reason).await?;
-						scope.retire_points(id).await?;
-						scope
-							.history(thread, id, entry.revision, "UNSUPPORTED", reason.as_str())
-							.await?;
-						return Ok(PreparedIndexOutcome::Handled);
-					}
-					Some(IndexImageRead::Image(image)) => Some(IndexContent::Image(image)),
 				}
 			}
 			_ => scope.source(thread, &source).await?.map(IndexContent::Text),

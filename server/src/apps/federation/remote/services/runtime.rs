@@ -183,7 +183,6 @@ impl Federation {
 			.with_dashboard_policy(self.store.control_pool.dashboard_policy());
 		runtime.store.process_recovery_pool = Some(pools.recovery.clone());
 		runtime.store.restoration_pool = work.clone();
-		runtime.store.scratch_upload_pool = work.clone();
 		runtime.store.pool = work;
 		runtime.store.in_process = Default::default();
 		Ok(runtime.bind_in_process())

@@ -1,7 +1,11 @@
 //! Document lookup against the same worker and consumer authorities as Read Recheck.
 use super::*;
+use crate::apps::knowledge::repositories::memory_documents::phase2::fences::withdraw;
 use crate::apps::knowledge::services::memory_lookup::local;
-use aidash_domain::memory::lookup::{Lookup, PAGE_OUTPUT_BYTES, READ_BYTES};
+use aidash_domain::memory::{
+	documents::{PersonalOwner, SourceRevocationKind},
+	lookup::{Lookup, PAGE_OUTPUT_BYTES, READ_BYTES},
+};
 use serde_json::json;
 
 impl Fixture {
@@ -261,9 +265,181 @@ async fn memory_lookup_refuses_revoked_explicit_revision_and_live_disable(
 		crate::apps::knowledge::repositories::memory_lookup::Reader::Run(f.run),
 		&aidash_domain::nodes::NodeName::derived("acme"),
 		None,
+		true,
 		query,
 		ere,
 	)
 	.await;
 	assert!(data.is_err_and(|error| error.is_forbidden()));
+}
+
+impl Fixture {
+	/// A source of one revision of a document, shared with the Tenant by a grant.
+	async fn shared_source(&self, document: Uuid, revision: i64) -> (Uuid, Uuid) {
+		let (source, grant) = (Uuid::new_v4(), Uuid::new_v4());
+		sqlx::query("INSERT INTO memory_sources(id,tenant,source_kind,source_key,source_revision,scope_kind,status,do_not_relearn,fence_epoch,metadata) VALUES ($1,'acme','run',$2,1,'personal','complete',false,0,'{}')").bind(source).bind(source.to_string()).execute(self.driver()).await.unwrap();
+		sqlx::query("INSERT INTO memory_sharing_grants(id,tenant,source_id,source_revision,scope_kind,granted_by,granted_at) VALUES ($1,'acme',$2,1,'tenant','reader',now())").bind(grant).bind(source).execute(self.driver()).await.unwrap();
+		sqlx::query("INSERT INTO memory_document_sources(id,tenant,document_id,document_revision,source_id,source_revision,grant_id) VALUES ($1,'acme',$2,$3,$4,1,$5)").bind(Uuid::new_v4()).bind(document).bind(revision).bind(source).bind(grant).execute(self.driver()).await.unwrap();
+		(source, grant)
+	}
+
+	/// Withdraw a source. The withdrawal ledger keeps it even when the database
+	/// goes back to the state before, as it does when a backup is restored.
+	async fn withdraw(&self, source: Uuid, kind: SourceRevocationKind, restore: bool) {
+		let mut tx = self
+			.store
+			.pool
+			.begin(&TenancyScope::tenant("acme").unwrap())
+			.await
+			.unwrap();
+		withdraw(&mut tx, "acme", source, kind).await.unwrap();
+		if restore {
+			tx.rollback().await.unwrap();
+		} else {
+			tx.commit().await.unwrap();
+		}
+	}
+}
+
+/// ADR 0242: a Remote Grant whose binding declares only its own bank reads nothing
+/// that its Home shares.
+#[rstest]
+#[tokio::test]
+async fn memory_lookup_of_a_grant_without_a_shared_bank_stays_personal(
+	#[future] database: DatabaseFixture,
+) {
+	let f = fixture(database.await, 0).await;
+	f.document(1, "guide", "shared rule").await;
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let lookup = async |scope: &str, shared: bool| {
+		let mut reader = f.access().await;
+		let (query, ere) =
+			Lookup::parse("memory_grep", json!({"scope":scope,"query":"shared"})).unwrap();
+		let data = crate::apps::knowledge::services::memory_lookup::execute(
+			&mut reader,
+			crate::apps::knowledge::repositories::memory_lookup::Reader::Run(f.run),
+			&node,
+			Some(PersonalOwner::Subject("reader".into())),
+			shared,
+			query,
+			ere,
+		)
+		.await;
+		reader
+			.finish(data)
+			.await
+			.map(|data| json!(data)["entries"].clone())
+	};
+	for scope in ["tenant", "node"] {
+		assert!(matches!(
+			lookup(scope, false).await,
+			Err(Error::ForbiddenBecause(_))
+		));
+	}
+	assert_eq!(lookup("personal", false).await.unwrap(), json!([]));
+	assert_eq!(
+		lookup("tenant", true).await.unwrap()[0]["path"],
+		json!("guide")
+	);
+}
+
+/// ADR 0242: the withdrawal of an old revision does not hide the current one.
+#[rstest]
+#[tokio::test]
+async fn memory_lookup_refuses_a_withdrawn_revision_and_reads_the_current_one(
+	#[future] database: DatabaseFixture,
+) {
+	let f = fixture(database.await, 0).await;
+	let id = f.document(1, "guide", "current").await;
+	sqlx::query("UPDATE memory_documents SET revision=2 WHERE id=$1")
+		.bind(id)
+		.execute(f.driver())
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO memory_document_versions(id,tenant,document_id,revision,body,metadata,editor_kind,reason,idempotency_key,created_at) VALUES ($1,'acme',$2,1,'withdrawn','{}','host','initial','key',now())").bind(Uuid::new_v4()).bind(id).execute(f.driver()).await.unwrap();
+	let (old, _) = f.shared_source(id, 1).await;
+	f.shared_source(id, 2).await;
+	f.withdraw(old, SourceRevocationKind::Deletion, false).await;
+
+	let read = async |revision: i64| {
+		f.lookup(
+			"memory_read",
+			json!({"scope":"tenant","path":"guide","revision":revision}),
+		)
+		.await
+	};
+	assert!(matches!(read(1).await, Err(Error::Forbidden)));
+	assert_eq!(read(2).await.unwrap()["text"], "current");
+}
+
+/// ADR 0242: a restored backup still has the rows of memory that was erased or
+/// unshared after it was taken. The ledger outlives the database.
+#[rstest]
+#[tokio::test]
+async fn memory_lookup_and_recheck_follow_the_ledger_after_a_restored_backup(
+	#[future] database: DatabaseFixture,
+) {
+	let f = fixture(database.await, 0).await;
+	f.document(1, "clean", "secret rule").await;
+	let erased = f.document(2, "erased", "secret one").await;
+	let unshared = f.document(3, "unshared", "secret two").await;
+	let delivered = f.document(4, "delivered", "secret three").await;
+	let (erased, _) = f.shared_source(erased, 1).await;
+	let (unshared, grant_id) = f.shared_source(unshared, 1).await;
+	let (delivered, _) = f.shared_source(delivered, 1).await;
+	let read = async |path: &str| {
+		f.lookup("memory_read", json!({"scope":"tenant","path":path}))
+			.await
+	};
+	f.withdraw(erased, SourceRevocationKind::Erasure, true)
+		.await;
+	f.withdraw(unshared, SourceRevocationKind::Unshare { grant_id }, true)
+		.await;
+	for path in ["erased", "unshared"] {
+		assert!(matches!(read(path).await, Err(Error::Forbidden)), "{path}");
+	}
+	let found = f
+		.lookup("memory_grep", json!({"scope":"tenant","query":"secret"}))
+		.await
+		.unwrap();
+	let paths: Vec<_> = found["entries"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|entry| entry["path"].as_str().unwrap())
+		.collect();
+	assert_eq!(paths, ["clean", "delivered"]);
+	f.recheck().await.unwrap();
+
+	// A Run that already read the memory stops as well.
+	f.withdraw(delivered, SourceRevocationKind::Erasure, true)
+		.await;
+	assert!(f.recheck().await.is_err());
+}
+
+/// ADR 0242: without the ledger nobody can prove that a source still stands.
+#[rstest]
+#[tokio::test]
+async fn memory_lookup_and_recheck_refuse_sourced_memory_without_the_ledger(
+	#[future] database: DatabaseFixture,
+) {
+	let f = fixture(database.await, 0).await;
+	let id = f.document(1, "guide", "rule").await;
+	f.shared_source(id, 1).await;
+	let read = async || {
+		f.lookup("memory_read", json!({"scope":"tenant","path":"guide"}))
+			.await
+	};
+	assert_eq!(read().await.unwrap()["text"], "rule");
+	f.recheck().await.unwrap();
+
+	let ledger = f._database.recovery_directory.path().join("read-recheck");
+	let (epoch, away) = (ledger.join("epoch.cbor"), ledger.join("epoch.away"));
+	std::fs::rename(&epoch, &away).unwrap();
+	assert!(read().await.is_err());
+	assert!(f.recheck().await.is_err());
+
+	std::fs::rename(&away, &epoch).unwrap();
+	assert_eq!(read().await.unwrap()["text"], "rule");
+	f.recheck().await.unwrap();
 }

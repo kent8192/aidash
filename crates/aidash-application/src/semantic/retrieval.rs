@@ -3,8 +3,9 @@ use crate::{
 	Error, Result,
 	ports::{
 		VectorIndex,
-		semantic::retrieval::{
-			SemanticRetrievalPhases, SemanticRetrievalSession, with_retrieval_phase,
+		semantic::{
+			PlannedImage,
+			retrieval::{SemanticRetrievalPhases, SemanticRetrievalSession, with_retrieval_phase},
 		},
 	},
 };
@@ -504,33 +505,30 @@ enum Retrieval {
 
 enum SearchPhase {
 	Done(Retrieval),
-	CheckPoints {
-		prepared: Box<PreparedSearch>,
-		query_image: Option<crate::ports::semantic::IndexImage>,
-	},
+	CheckPoints(Box<PreparedSearch>),
 }
 
-/// Read a query's image again, if its Run may still read it and it is still
-/// the `selected` one.
-async fn reread_image(
+/// A query's image must still be the `selected` one, and its Run must still
+/// be allowed to read it.
+async fn recheck_image(
 	scope: &mut dyn SemanticRetrievalSession,
 	thread: Uuid,
 	attachment: &aidash_domain::semantic::retrieval::AttachmentImageQuery,
 	max_bytes: usize,
-	selected: &crate::ports::semantic::IndexImage,
-) -> Result<crate::ports::semantic::IndexImage> {
+	selected: &PlannedImage,
+) -> Result<()> {
 	if !scope.attachment_seen(attachment).await? {
 		return Err(attachment_not_seen());
 	}
 	let current = scope
 		.query_attachment(thread, attachment, max_bytes)
 		.await?;
-	if current.media_type != selected.media_type || current.bytes != selected.bytes {
+	if current != *selected {
 		return Err(Error::Conflict(
 			"image query changed during retrieval".into(),
 		));
 	}
-	Ok(current)
+	Ok(())
 }
 
 /// Search, returning an outage that waiting can fix as its cause instead of an
@@ -555,51 +553,54 @@ async fn search_or_outage(
 			Error::Conflict("semantic index changed during the query embedding; retry".into())
 		}
 	};
-	// Phase 1a: read authorized candidates and optional query image.
-	let (prepared, selected_image) =
-		match with_retrieval_phase(phases, outside, move |scope, _within| {
-			Box::pin(async move {
-				if let Some(attachment) = &input.attachment {
-					if run != Some(attachment.run_id) {
-						return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
-					}
-					// Before any candidate is read.
-					if !scope.attachment_seen(attachment).await? {
-						return Err(attachment_not_seen());
-					}
+	// Phase 1a: read authorized candidates and name the optional query image.
+	let (phase, query_image) = with_retrieval_phase(phases, outside, move |scope, _within| {
+		Box::pin(async move {
+			if let Some(attachment) = &input.attachment {
+				if run != Some(attachment.run_id) {
+					return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 				}
-				let prepared = prepare_reads(scope, thread, input, controls, partial).await?;
-				let found = if prepared.incomplete {
-					Retrieval::Incomplete
-				} else {
-					Retrieval::Found
-				};
-				let query_image = if let Some(attachment) = &input.attachment {
-					let content = scope
-						.query_attachment(thread, attachment, prepared.spec.max_image_bytes)
-						.await?;
-					content.input().validate(&prepared.spec.embedding)?;
-					Some(content)
-				} else {
-					None
-				};
-				if prepared.allowed.is_empty() {
-					return Ok(SearchPhase::Done(found(prepared.result)));
+				// Before any candidate is read.
+				if !scope.attachment_seen(attachment).await? {
+					return Err(attachment_not_seen());
 				}
-				Ok(SearchPhase::CheckPoints {
-					prepared: Box::new(prepared),
-					query_image,
-				})
-			})
+			}
+			let prepared = prepare_reads(scope, thread, input, controls, partial).await?;
+			let found = if prepared.incomplete {
+				Retrieval::Incomplete
+			} else {
+				Retrieval::Found
+			};
+			let query_image = if let Some(attachment) = &input.attachment {
+				let planned = scope
+					.query_attachment(thread, attachment, prepared.spec.max_image_bytes)
+					.await?;
+				Some((planned, prepared.spec.embedding.clone()))
+			} else {
+				None
+			};
+			let phase = if prepared.allowed.is_empty() {
+				SearchPhase::Done(found(prepared.result))
+			} else {
+				SearchPhase::CheckPoints(Box::new(prepared))
+			};
+			Ok((phase, query_image))
 		})
-		.await?
-		{
-			SearchPhase::Done(retrieval) => return Ok(retrieval),
-			SearchPhase::CheckPoints {
-				prepared,
-				query_image,
-			} => (prepared, query_image),
-		};
+	})
+	.await?;
+	// Outside any DB transaction: read the image.
+	let selected_image = match query_image {
+		Some((planned, embedding)) => {
+			let image = planned.with_bytes(phases.read_image(outside, &planned).await?);
+			image.input().validate(&embedding)?;
+			Some((planned, image))
+		}
+		None => None,
+	};
+	let prepared = match phase {
+		SearchPhase::Done(retrieval) => return Ok(retrieval),
+		SearchPhase::CheckPoints(prepared) => prepared,
+	};
 	// Outside any DB transaction: check vector store points before reserving an embedding.
 	match prepared.points_present(vector).await {
 		Ok(true) => {}
@@ -622,19 +623,19 @@ async fn search_or_outage(
 				{
 					return Err(changed_error(controls));
 				}
-				let pending = if let (Some(attachment), Some(selected_image)) =
+				let pending = if let (Some(attachment), Some((selected, image))) =
 					(&input.attachment, selected_image)
 				{
-					let image = reread_image(
+					recheck_image(
 						scope,
 						thread,
 						attachment,
 						prepared.spec.max_image_bytes,
-						selected_image,
+						selected,
 					)
 					.await?;
 					scope
-						.prepare_embed_image(thread, &prepared.spec.embedding, &image, run)
+						.prepare_embed_image(thread, &prepared.spec.embedding, image, run)
 						.await
 				} else {
 					scope
@@ -718,11 +719,9 @@ async fn search_or_outage(
 				}
 				let max_image_bytes = prepared.spec.max_image_bytes;
 				let result = finish_with_points(scope, prepared, points, false).await?;
-				if let (Some(attachment), Some(selected_image)) =
-					(&input.attachment, selected_image)
+				if let (Some(attachment), Some((selected, _))) = (&input.attachment, selected_image)
 				{
-					reread_image(scope, thread, attachment, max_image_bytes, selected_image)
-						.await?;
+					recheck_image(scope, thread, attachment, max_image_bytes, selected).await?;
 				}
 				Ok(found(result))
 			})

@@ -587,6 +587,7 @@ impl ExecutionAuthority for HarnessBackend {
 	}
 	async fn human_message_media(
 		&self,
+		_: &mut aidash_application::OutsideTx,
 		messages: &[(i64, Uuid)],
 		_: &ModelConfig,
 	) -> Result<HumanMediaBatch> {
@@ -608,6 +609,7 @@ impl ExecutionAuthority for HarnessBackend {
 		}
 		Ok(HumanMediaBatch {
 			parts,
+			withheld: Vec::new(),
 			references,
 			through_seq: messages.last().map(|(seq, _)| *seq),
 			has_more: false,

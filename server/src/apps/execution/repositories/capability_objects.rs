@@ -2,14 +2,18 @@
 pub(crate) mod drive_staging;
 pub(crate) mod transfer;
 
+use super::blob_fencing::staging::{Leases, Purpose, Renewal, lease_until};
 use crate::apps::execution::capabilities::services::core::{Runtime, contracts::FileEntry};
 use crate::database::{
 	leased_settlement::{self, SettlementError, SettlementPolicy},
 	lock_order::{self, LockKey, LockMode, LockResource, NonBlocking},
 };
 use crate::{Error, Result, authorization::access::Access};
-use aidash_application::ports::blob_store::{BlobStore, StorageGeneration};
-use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
+use aidash_application::{
+	OutsideTx,
+	ports::blob_store::{BlobReader, BlobStore, StorageGeneration},
+	tenancy::{DeploymentScopeReason, TenancyScope},
+};
 use reinhardt::query::{Alias, Expr, IntoValue as _, OnConflict, PostgresQueryBuilder, Query};
 use sha2::{Digest, Sha256};
 use std::{path::PathBuf, sync::Arc};
@@ -158,6 +162,16 @@ impl Placed {
 	}
 }
 
+/// What one new object is.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NewObject<'a> {
+	pub(crate) area: Option<Uuid>,
+	pub(crate) kind: &'a str,
+	pub(crate) size: u64,
+	/// Skip the capacity refusals for bytes the Tenant already holds.
+	pub(crate) grandfather_existing: bool,
+}
+
 /// One writer's reserved bytes on their way to the store.
 struct Transfer<'a> {
 	pool: &'a crate::database::native::Pool,
@@ -200,17 +214,73 @@ impl Runtime {
 	/// another publisher's bytes. A catalogued object that is gone is stored
 	/// again at a generation of its own, never at the lost one, because a
 	/// delete of that may still be under way (ADR 0255 §1a).
-	///
-	/// The transfer runs on its own task root, which lends the `OutsideTx`:
-	/// object writers keep their caller's transaction open across the upload
-	/// until #2015 moves them out.
 	async fn store_verified(
 		&self,
+		outside: &mut OutsideTx,
 		transfer: Transfer<'_>,
-		input: aidash_application::ports::blob_store::BlobReader,
+		input: BlobReader,
 	) -> Result<Placed> {
 		use aidash_application::ports::blob_store::{FencedBlobs as _, PutResult};
 		let blobs = self.blob_store().await?;
+		let Transfer {
+			pool,
+			tenant,
+			reservation,
+			digest,
+			size,
+			target,
+		} = transfer;
+		let generation = target.writes_at();
+		let mut lost = None;
+		if target.repair.is_some() {
+			if blobs
+				.exists_generation(outside, tenant, digest, target.generation)
+				.await?
+			{
+				return Ok(Placed {
+					generation: target.generation,
+					lost: None,
+				});
+			}
+			tracing::warn!(%digest, "a catalogued blob lost its bytes; storing it again");
+			let scope = TenancyScope::tenant(tenant)?;
+			let hash = digest.to_string();
+			pool.scoped_with(outside, &scope, async |tx| {
+				super::blob_fencing::rebind_lost(
+					tx,
+					tenant,
+					&hash,
+					reservation,
+					target.generation,
+					generation,
+				)
+				.await
+			})
+			.await?;
+			lost = Some(target.generation);
+		}
+		let put = blobs
+			.put_generation(outside, tenant, digest, size, generation, input)
+			.await?;
+		if put == PutResult::AlreadyPresent
+			&& !blobs
+				.verify_generation(outside, tenant, digest, generation, size)
+				.await?
+		{
+			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+		}
+		Ok(Placed { generation, lost })
+	}
+
+	/// [`Self::store_verified`] on a task root of its own, for the object
+	/// writers that still keep their caller's transaction open across the
+	/// upload ([`Self::begin_object_converting`]).
+	async fn store_verified_held(
+		&self,
+		transfer: Transfer<'_>,
+		input: BlobReader,
+	) -> Result<Placed> {
+		let runtime = self.clone();
 		let pool = transfer.pool.clone();
 		let tenant = transfer.tenant.to_owned();
 		let Transfer {
@@ -222,46 +292,20 @@ impl Runtime {
 		} = transfer;
 		crate::database::provider_io::blob_io_beside_siblings(move |outside| {
 			Box::pin(async move {
-				let generation = target.writes_at();
-				let mut lost = None;
-				if target.repair.is_some() {
-					if blobs
-						.exists_generation(outside, &tenant, digest, target.generation)
-						.await?
-					{
-						return Ok(Placed {
-							generation: target.generation,
-							lost: None,
-						});
-					}
-					tracing::warn!(%digest, "a catalogued blob lost its bytes; storing it again");
-					let scope = TenancyScope::tenant(&tenant)?;
-					let hash = digest.to_string();
-					pool.scoped_with(outside, &scope, async |tx| {
-						super::blob_fencing::rebind_lost(
-							tx,
-							&tenant,
-							&hash,
+				runtime
+					.store_verified(
+						outside,
+						Transfer {
+							pool: &pool,
+							tenant: &tenant,
 							reservation,
-							target.generation,
-							generation,
-						)
-						.await
-					})
-					.await?;
-					lost = Some(target.generation);
-				}
-				let put = blobs
-					.put_generation(outside, &tenant, digest, size, generation, input)
-					.await?;
-				if put == PutResult::AlreadyPresent
-					&& !blobs
-						.verify_generation(outside, &tenant, digest, generation, size)
-						.await?
-				{
-					return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
-				}
-				Ok(Placed { generation, lost })
+							digest,
+							size,
+							target,
+						},
+						input,
+					)
+					.await
 			})
 		})
 		.await
@@ -351,6 +395,9 @@ pub(crate) struct PendingObject {
 	/// The digest and the key a put may have reached, once they are bound:
 	/// recovery may release the reservation while the put is still running.
 	late: Option<Late>,
+	/// Keeps the lease of an object staged with no transaction open. Without
+	/// one, the object lock of the caller's transaction protects the bytes.
+	lease: Option<Renewal>,
 }
 
 impl Drop for PendingObject {
@@ -389,22 +436,17 @@ impl PendingObject {
 		self.finish_in(access.tx.as_mut(), &access.identity.tenant, expected)
 			.await
 	}
-	pub(crate) async fn finish_for(
-		self,
-		tx: &mut crate::database::native::Transaction,
-		tenant: &str,
-		expected: Option<&str>,
-	) -> Result<(Uuid, String)> {
-		self.finish_in(tx.as_mut(), tenant, expected).await
-	}
-	pub(crate) async fn finish_in(
+	async fn finish_in(
 		self,
 		tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 		tenant: &str,
 		expected: Option<&str>,
 	) -> Result<(Uuid, String)> {
 		self.require_tenant(tenant)?;
-		self.seal(expected).await?.publish_in(tx, tenant).await
+		self.seal_in(None, expected)
+			.await?
+			.publish_in(tx, tenant)
+			.await
 	}
 
 	fn require_tenant(&self, tenant: &str) -> Result<()> {
@@ -417,7 +459,19 @@ impl PendingObject {
 	}
 
 	/// Store the verified blob while the reservation still protects it from GC.
-	pub(crate) async fn seal(mut self, expected: Option<&str>) -> Result<SealedObject> {
+	pub(crate) async fn seal(
+		self,
+		outside: &mut OutsideTx,
+		expected: Option<&str>,
+	) -> Result<SealedObject> {
+		self.seal_in(Some(outside), expected).await
+	}
+
+	async fn seal_in(
+		mut self,
+		outside: Option<&mut OutsideTx>,
+		expected: Option<&str>,
+	) -> Result<SealedObject> {
 		let hash = format!("{:x}", std::mem::take(&mut self.hash).finalize());
 		if self.written != self.size || expected.is_some_and(|expected| hash != expected) {
 			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
@@ -428,24 +482,17 @@ impl PendingObject {
 			.sync_all()
 			.await?;
 		let tenant = self.tenant.clone();
-		// Persist the proposed digest before exposing a blob so a later
-		// maintenance pass can find a write whose DB transaction rolled back.
-		let intent_dir = self.runtime.0.storage.join(".intents");
-		let intent_path = intent_dir.join(self.id.to_string());
-		let temporary = intent_dir.join(format!(".{}.new", self.id));
-		let mut options = tokio::fs::OpenOptions::new();
-		options.write(true).create_new(true);
-		#[cfg(unix)]
-		options.mode(0o600);
-		let mut intent = options.open(&temporary).await?;
-		intent
-			.write_all(&serde_json::to_vec(
-				&serde_json::json!({"id": self.id, "tenant": tenant, "digest": hash}),
-			)?)
-			.await?;
-		intent.sync_all().await?;
-		tokio::fs::rename(&temporary, &intent_path).await?;
-		tokio::fs::File::open(&intent_dir).await?.sync_all().await?;
+		if self.lease.is_none() {
+			// Persist the proposed digest before exposing a blob so a later
+			// maintenance pass can find a write whose DB transaction rolled back.
+			// A leased reservation records it in the database instead.
+			self.runtime
+				.write_intent(
+					self.id,
+					&serde_json::json!({"id": self.id, "tenant": tenant, "digest": hash}),
+				)
+				.await?;
+		}
 		let digest: aidash_domain::capabilities::Digest = hash
 			.parse()
 			.map_err(|_| Error::Invalid("invalid object digest".into()))?;
@@ -459,20 +506,26 @@ impl PendingObject {
 		let mut file = self.file.take().expect("pending upload file");
 		file.rewind().await?;
 		let started = std::time::Instant::now();
-		let placed = self
-			.runtime
-			.store_verified(
-				Transfer {
-					pool: &self.pool,
-					tenant: &tenant,
-					reservation: self.id,
-					digest,
-					size: self.size,
-					target,
-				},
-				Box::pin(file),
-			)
-			.await?;
+		let transfer = Transfer {
+			pool: &self.pool,
+			tenant: &tenant,
+			reservation: self.id,
+			digest,
+			size: self.size,
+			target,
+		};
+		let placed = match outside {
+			Some(outside) => {
+				self.runtime
+					.store_verified(outside, transfer, Box::pin(file))
+					.await?
+			}
+			None => {
+				self.runtime
+					.store_verified_held(transfer, Box::pin(file))
+					.await?
+			}
+		};
 
 		let transport = started.elapsed();
 		let publication = std::time::Instant::now();
@@ -481,7 +534,39 @@ impl PendingObject {
 			id = %self.id, ?transport, publication = ?publication.elapsed(),
 			digest_held = ?locked.elapsed(), "object catalogue committed"
 		);
+		if self.lease.is_some()
+			&& let Err(error) = self.runtime.remove_upload_files(self.id).await
+		{
+			// The release of the reservation tries again.
+			tracing::warn!(id = %self.id, %error, "stored object's spool remains");
+		}
 		Ok(SealedObject { upload: self, hash })
+	}
+
+	/// Let the caller's transaction take over from the reservation, which stays
+	/// until that commits: every sweep needs the object lock to release it.
+	async fn require_live(
+		&self,
+		tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+		hash: &str,
+	) -> Result<()> {
+		if !try_lock_object(&mut *tx, self.id).await? {
+			return Err(Error::SweepBusy("object upload"));
+		}
+		let live: Option<Uuid> = crate::database::native::query_scalar(
+			&Query::select()
+				.column("id")
+				.from("core_blob_uploads")
+				.and_where(Expr::col("id").eq(Expr::value(self.id)))
+				.and_where(Expr::col("tenant").eq(self.tenant.as_str()))
+				.and_where(Expr::col("digest").eq(hash))
+				.and_where(transfer::active())
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(tx)
+		.await?;
+		live.map(|_| ())
+			.ok_or_else(|| Error::Conflict("UPLOAD_RESERVATION_CHANGED".into()))
 	}
 
 	/// Bind the reservation to its digest and to the key its bytes go to.
@@ -623,20 +708,27 @@ pub(crate) struct SealedObject {
 }
 
 impl SealedObject {
+	pub(crate) fn digest(&self) -> &str {
+		&self.hash
+	}
+
 	pub(crate) async fn publish(self, access: &mut Access) -> Result<(Uuid, String)> {
 		self.publish_in(access.tx.as_mut(), &access.identity.tenant)
 			.await
 	}
 
-	async fn publish_in(
+	pub(crate) async fn publish_in(
 		self,
 		tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 		tenant: &str,
 	) -> Result<(Uuid, String)> {
 		let Self { upload, hash } = self;
 		upload.require_tenant(tenant)?;
-		// The transaction that began the upload retains its object lock
-		// until this logical object's publication commits or rolls back.
+		if upload.lease.is_some() {
+			upload.require_live(&mut *tx, &hash).await?;
+		}
+		// Without a lease, the transaction that began the upload retains its
+		// object lock until this publication commits or rolls back.
 		crate::database::native::query(
 			&Query::insert()
 				.into_table(Alias::new("core_objects"))
@@ -806,6 +898,7 @@ impl Runtime {
 		id: Uuid,
 		size: i64,
 		grandfather_existing: bool,
+		leased: bool,
 	) -> Result<()> {
 		leased_settlement::retry_settlement("capability_object_reserve", SETTLE_POLICY, |_| {
 			let pool = pool.clone();
@@ -824,15 +917,24 @@ impl Runtime {
 									.check_upload_quota(tx, &tenant, size, false, 0)
 									.await?;
 							}
+							let lease: SimpleExpr = if leased {
+								lease_until(Purpose::Object.lease())
+							} else {
+								Expr::value(None::<chrono::DateTime<chrono::Utc>>).into()
+							};
 							crate::database::native::query(
 								&Query::insert()
 									.into_table(Alias::new("core_blob_uploads"))
-									.columns(["id", "tenant", "size", "purpose"].map(Alias::new))
-									.values(vec![
-										id.into(),
-										tenant.clone().into(),
-										size.into(),
-										"object".into(),
+									.columns(
+										["id", "tenant", "size", "purpose", "lease_until"]
+											.map(Alias::new),
+									)
+									.values_expr(vec![
+										Expr::value(id).into(),
+										Expr::value(tenant.as_str()).into(),
+										Expr::value(size).into(),
+										Expr::value(Purpose::Object.as_str()).into(),
+										lease,
 									])
 									.map_err(Error::Invalid)?
 									.to_string(PostgresQueryBuilder),
@@ -1243,19 +1345,21 @@ impl Runtime {
 					if !try_lock_object(tx.as_mut(), id).await? {
 						return Ok(None);
 					}
-					// Never disturb a lease-backed upload reservation (tus or Drive staging).
-					let active_lease: Option<Uuid> = crate::database::native::query_scalar(
+					// A leased reservation belongs to its writer, and once it lapses to
+					// `reap_transfers`, which reads the key its bytes may have reached from
+					// the row. This intent does not name that key.
+					let leased: Option<Uuid> = crate::database::native::query_scalar(
 						&Query::select()
 							.column(Alias::new("id"))
 							.from(Alias::new("core_blob_uploads"))
 							.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
-							.and_where(transfer::active())
+							.and_where(Expr::col(Alias::new("lease_until")).is_not_null())
 							.limit(1)
 							.to_string(PostgresQueryBuilder),
 					)
 					.scalar_optional(&mut **tx)
 					.await?;
-					if active_lease.is_some() {
+					if leased.is_some() {
 						return Ok(None);
 					}
 					if temporary {
@@ -1472,29 +1576,6 @@ impl Runtime {
 		)
 		.await
 	}
-	pub(crate) async fn begin_object_for(
-		&self,
-		tx: &mut crate::database::native::Transaction,
-		tenant: &str,
-		area: Option<Uuid>,
-		kind: &str,
-		size: u64,
-		grandfather_existing: bool,
-	) -> Result<PendingObject> {
-		self.begin_object_with_quota(
-			tx,
-			tenant,
-			ObjectReservation {
-				id: Uuid::new_v4(),
-				area,
-				kind,
-				size,
-				grandfather_existing,
-				conversion_credit: 0,
-			},
-		)
-		.await
-	}
 	async fn prepare_storage(&self) -> Result<()> {
 		tokio::fs::create_dir_all(&self.0.storage).await?;
 		if tokio::fs::symlink_metadata(&self.0.storage)
@@ -1513,6 +1594,112 @@ impl Runtime {
 				.await?;
 		}
 		Ok(())
+	}
+
+	/// Start an object with no transaction open. The committed reservation
+	/// keeps its bytes from every sweep for as long as the returned value lives
+	/// (ADR 0255 §1c). Write the blocks, [`PendingObject::seal`] them, and then
+	/// [`SealedObject::publish`] the object in the transaction that names it.
+	pub(crate) async fn stage_object(
+		&self,
+		outside: &mut OutsideTx,
+		pool: &crate::database::native::Pool,
+		tenant: &str,
+		object: NewObject<'_>,
+	) -> Result<PendingObject> {
+		let NewObject {
+			area,
+			kind,
+			size,
+			grandfather_existing,
+		} = object;
+		outside
+			.require_disposed("Runtime::stage_object")
+			.map_err(crate::database::limits::refused_after_unconfirmed)?;
+		outside.assert_current_task("Runtime::stage_object");
+		let bytes = i64::try_from(size).map_err(|_| Error::Invalid("OBJECT_LIMIT".into()))?;
+		self.prepare_storage().await?;
+		if !grandfather_existing {
+			self.check_object_volume(bytes)?;
+		}
+		let id = Uuid::new_v4();
+		// The lease comes first: the maintenance pass removes an intent
+		// without one.
+		self.reserve_upload(pool, tenant, id, bytes, grandfather_existing, true)
+			.await?;
+		// Dropping this releases the reservation and removes its files.
+		let mut pending = PendingObject {
+			runtime: self.clone(),
+			id,
+			area,
+			kind: kind.into(),
+			size,
+			written: 0,
+			file: None,
+			hash: Sha256::new(),
+			pool: pool.clone(),
+			tenant: tenant.to_owned(),
+			grandfather_existing,
+			conversion_credit: 0,
+			late: None,
+			lease: Some(Renewal::hold(
+				pool,
+				outside,
+				Leases {
+					tenant: tenant.to_owned(),
+					purpose: Purpose::Object,
+					ids: vec![id],
+				},
+			)),
+		};
+		self.write_intent(
+			id,
+			&serde_json::json!({"id":id,"tenant":tenant,"area_id":area,"kind":kind,"size":size}),
+		)
+		.await?;
+		pending.file = Some(self.create_spool(id).await?);
+		Ok(pending)
+	}
+
+	/// [`Self::stage_object`] and seal of bytes held in memory.
+	pub(crate) async fn stage_bytes(
+		&self,
+		outside: &mut OutsideTx,
+		pool: &crate::database::native::Pool,
+		tenant: &str,
+		object: NewObject<'_>,
+		bytes: &[u8],
+		expected: Option<&str>,
+	) -> Result<SealedObject> {
+		let mut pending = self.stage_object(outside, pool, tenant, object).await?;
+		pending.write_block(bytes).await?;
+		pending.seal(outside, expected).await
+	}
+
+	/// Record durably which upload owns the local files of `id`.
+	async fn write_intent(&self, id: Uuid, intent: &serde_json::Value) -> Result<()> {
+		let intents = self.0.storage.join(".intents");
+		tokio::fs::create_dir_all(&intents).await?;
+		let temporary = intents.join(format!(".{id}.new"));
+		let mut options = tokio::fs::OpenOptions::new();
+		options.write(true).create_new(true);
+		#[cfg(unix)]
+		options.mode(0o600);
+		let mut file = options.open(&temporary).await?;
+		file.write_all(&serde_json::to_vec(intent)?).await?;
+		file.sync_all().await?;
+		tokio::fs::rename(&temporary, intents.join(id.to_string())).await?;
+		tokio::fs::File::open(&intents).await?.sync_all().await?;
+		Ok(())
+	}
+
+	/// The local file an object's blocks are collected in.
+	async fn create_spool(&self, id: Uuid) -> std::io::Result<tokio::fs::File> {
+		let mut options = tokio::fs::OpenOptions::new();
+		options.read(true).write(true).create_new(true);
+		#[cfg(unix)]
+		options.mode(0o600);
+		options.open(self.object_path(id)).await
 	}
 
 	async fn begin_object_with_quota(
@@ -1541,14 +1728,7 @@ impl Runtime {
 		if !grandfather_existing {
 			self.check_object_volume(size)?;
 		}
-		let intents = self.0.storage.join(".intents");
-		tokio::fs::create_dir_all(&intents).await?;
-		let mut intent_options = tokio::fs::OpenOptions::new();
-		intent_options.write(true).create_new(true);
-		#[cfg(unix)]
-		intent_options.mode(0o600);
-		let temporary = intents.join(format!(".{id}.new"));
-		let final_path = intents.join(id.to_string());
+		let final_path = self.0.storage.join(".intents").join(id.to_string());
 		// The object advisory lock serializes writers of this id. Preserve an
 		// existing intent instead of replacing its recovery evidence.
 		match tokio::fs::symlink_metadata(&final_path).await {
@@ -1556,22 +1736,14 @@ impl Runtime {
 			Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
 			Err(error) => return Err(error.into()),
 		}
-		let mut intent = intent_options.open(&temporary).await?;
-		intent
-			.write_all(&serde_json::to_vec(
-				&serde_json::json!({"id":id,"tenant":tenant,"area_id":area,"kind":kind,"size":size}),
-			)?)
+		self.write_intent(
+			id,
+			&serde_json::json!({"id":id,"tenant":tenant,"area_id":area,"kind":kind,"size":size}),
+		)
+		.await?;
+		self.reserve_upload(&pool, &tenant, id, size, grandfather_existing, false)
 			.await?;
-		intent.sync_all().await?;
-		tokio::fs::rename(&temporary, &final_path).await?;
-		tokio::fs::File::open(&intents).await?.sync_all().await?;
-		self.reserve_upload(&pool, &tenant, id, size, grandfather_existing)
-			.await?;
-		let mut options = tokio::fs::OpenOptions::new();
-		options.read(true).write(true).create_new(true);
-		#[cfg(unix)]
-		options.mode(0o600);
-		let file = match options.open(self.object_path(id)).await {
+		let file = match self.create_spool(id).await {
 			Ok(file) => file,
 			Err(error) => {
 				self.schedule_release(pool.clone(), tenant.clone(), id, None);
@@ -1592,6 +1764,7 @@ impl Runtime {
 			grandfather_existing,
 			conversion_credit,
 			late: None,
+			lease: None,
 		})
 	}
 
@@ -1916,14 +2089,6 @@ async fn quota_refusal(
 }
 
 impl Runtime {
-	pub(crate) async fn verified(
-		&self,
-		access: &mut Access,
-		entry: &FileEntry,
-	) -> Result<aidash_application::ports::blob_store::BlobReader> {
-		self.open_object(access, entry).await
-	}
-
 	/// The bytes the Tenant's storage has left after what it keeps and has
 	/// reserved, or `None` when no limit applies (#1168 decisions 2 and 11).
 	pub(crate) async fn free_bytes(&self, access: &mut Access) -> Result<Option<u64>> {

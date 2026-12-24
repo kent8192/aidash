@@ -650,6 +650,7 @@ async fn resolve(
 	) {
 		return Ok(resolution);
 	}
+	crate::database::provider_io::require_no_transaction("Drive merge input read");
 	let store = store.capabilities.blob_store().await?;
 	for id in [base.as_deref(), ours.as_deref(), theirs.as_deref()]
 		.into_iter()

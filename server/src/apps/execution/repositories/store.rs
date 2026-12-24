@@ -122,9 +122,7 @@ pub struct Store {
 	/// Restoration claims survive external retirement without consuming the
 	/// control connections retirement itself needs. Shared across Store clones.
 	pub restoration_pool: Pool,
-	/// Scratch saves keep upload ownership until publication returns the worker's
-	/// data connections. Blob accounting can borrow the extra staging connection.
-	pub(crate) scratch_upload_pool: Pool,
+	/// Scratch saves keep upload ownership until publication.
 	pub(crate) scratch_upload_slots: std::sync::Arc<tokio::sync::Semaphore>,
 	pub deployment: aidash_domain::nodes::DeploymentId,
 	pub offering: aidash_domain::offering::Offering,
@@ -211,7 +209,7 @@ pub struct Store {
 	pub(crate) journal_cache: std::sync::Arc<crate::cache::JournalCache>,
 }
 
-/// Scratch Space uploads running at once, each on its own connection.
+/// Scratch Space uploads running at once.
 const SCRATCH_UPLOADS: usize = 4;
 /// Data connections of the Work pool a derived runtime opens for its worker,
 /// before the extra connections of a Tool Batch. Step Admission decides how
@@ -617,7 +615,7 @@ impl Store {
 		pool: sqlx::PgPool,
 		deployment: aidash_domain::nodes::DeploymentId,
 	) -> Result<Self> {
-		let (control_pool, restoration_pool, scratch_upload_pool) = {
+		let (control_pool, restoration_pool) = {
 			let control = pool
 				.options()
 				.clone()
@@ -632,13 +630,12 @@ impl Store {
 					.idle_timeout(std::time::Duration::from_secs(10))
 					.connect_lazy_with(pool.connect_options().as_ref().clone())
 			};
-			(control, lazy(4), lazy(SCRATCH_UPLOADS as u32 + 1))
+			(control, lazy(4))
 		};
 		Self::from_pools(
 			pool.into(),
 			control_pool.into(),
 			restoration_pool.into(),
-			scratch_upload_pool.into(),
 			None,
 			deployment,
 		)
@@ -652,7 +649,6 @@ impl Store {
 		Self::from_pools(
 			pools.work.clone(),
 			pools.control,
-			pools.work.clone(),
 			pools.work,
 			Some(pools.recovery),
 			deployment,
@@ -664,15 +660,8 @@ impl Store {
 		pool: Pool,
 		deployment: aidash_domain::nodes::DeploymentId,
 	) -> Result<Self> {
-		let mut store = Self::from_pools(
-			pool.clone(),
-			pool.clone(),
-			pool.clone(),
-			pool,
-			None,
-			deployment,
-		)
-		.await?;
+		let mut store =
+			Self::from_pools(pool.clone(), pool.clone(), pool, None, deployment).await?;
 		// Standalone gateways share one pool across all handles, including
 		// derived runtimes. They do not run the execution worker.
 		store.process_recovery_pool = Some(store.pool.clone());
@@ -684,7 +673,6 @@ impl Store {
 		pool: Pool,
 		control_pool: Pool,
 		restoration_pool: Pool,
-		scratch_upload_pool: Pool,
 		process_recovery_pool: Option<Pool>,
 		deployment: aidash_domain::nodes::DeploymentId,
 	) -> Result<Self> {
@@ -729,7 +717,6 @@ impl Store {
 			control_pool,
 			process_recovery_pool,
 			restoration_pool,
-			scratch_upload_pool,
 			scratch_upload_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(SCRATCH_UPLOADS)),
 			deployment,
 			offering: aidash_domain::offering::Offering::SelfHosted,
@@ -982,7 +969,6 @@ impl Store {
 			control_pool: self.control_pool.clone(),
 			process_recovery_pool: None,
 			restoration_pool: self.restoration_pool.clone(),
-			scratch_upload_pool: self.scratch_upload_pool.clone(),
 			scratch_upload_slots: self.scratch_upload_slots.clone(),
 			deployment: self.deployment.clone(),
 			offering: self.offering,
@@ -1074,7 +1060,6 @@ impl Store {
 				.with_journal_cache(self.journal_cache.clone()),
 			process_recovery_pool: None,
 			restoration_pool: self.restoration_pool.clone(),
-			scratch_upload_pool: self.scratch_upload_pool.clone(),
 			scratch_upload_slots: self.scratch_upload_slots.clone(),
 			control_pool: control_pool
 				.with_memory_recovery(self.control_pool.memory_recovery())

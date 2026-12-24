@@ -9,6 +9,7 @@ use crate::apps::{
 use crate::{Error, Result, authorization::access::Access, store::Store};
 use aidash_domain::{
 	Run,
+	forbidden::ForbiddenReason,
 	memory::{
 		documents::{MemoryScope, PersonalOwner},
 		ere::Ere,
@@ -104,6 +105,7 @@ pub(crate) async fn local(
 			Reader::Run(run.id),
 			&run.node,
 			personal,
+			true,
 			request,
 			ere,
 		)
@@ -184,10 +186,20 @@ pub(crate) async fn remote(
 		Reader::Grant(grant),
 		&home.node,
 		Some(participant(bank)?),
+		reads_shared(&binding),
 		request,
 		ere,
 	)
 	.await
+}
+
+/// Whether a grant may read what its Home shares. Its own participant bank gives
+/// no authority over that.
+fn reads_shared(binding: &aidash_domain::semantic::remote::NativeBinding) -> bool {
+	binding
+		.read_banks()
+		.iter()
+		.any(|source| source.bank.participant.is_none())
 }
 
 async fn node_allowed(access: &mut Access, node: &NodeName) -> Result<bool> {
@@ -295,6 +307,7 @@ pub(crate) async fn execute(
 	reader: Reader,
 	node: &NodeName,
 	personal: Option<PersonalOwner>,
+	shared: bool,
 	mut request: Lookup,
 	ere: Option<Ere>,
 ) -> Result<Data> {
@@ -306,6 +319,9 @@ pub(crate) async fn execute(
 		return Err(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::NotGranted,
 		));
+	}
+	if !shared && request.target().0 != Scope::Personal {
+		return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 	}
 	let scope = match request.target() {
 		(Scope::Tenant, _) => MemoryScope::Tenant,

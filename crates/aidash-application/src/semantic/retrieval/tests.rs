@@ -219,16 +219,21 @@ impl SemanticRetrievalSession for Scope {
 		_: Uuid,
 		_: &aidash_domain::semantic::retrieval::AttachmentImageQuery,
 		_: usize,
-	) -> Result<crate::ports::semantic::IndexImage> {
+	) -> Result<PlannedImage> {
 		self.touch("query_attachment");
 		if self.attachment_reads == 0 {
 			return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 		}
 		self.attachment_reads -= 1;
-		Ok(crate::ports::semantic::IndexImage {
+		Ok(PlannedImage {
 			media_type: "image/png".into(),
-			bytes: b"\x89PNG\r\n\x1a\nattachment".to_vec(),
 			description: None,
+			sha256: aidash_domain::semantic::indexing::content_digest_bytes(QUERY_IMAGE),
+			size: QUERY_IMAGE.len() as i64,
+			bytes: crate::ports::semantic::ImageBytes::Object {
+				tenant: "acme".into(),
+				id: Uuid::from_u128(30),
+			},
 		})
 	}
 	async fn digest(&mut self, point: Uuid) -> Result<String> {
@@ -334,6 +339,8 @@ fn controls(memory: bool, thread: bool) -> AgentConfig {
 	controls
 }
 
+const QUERY_IMAGE: &[u8] = b"\x89PNG\r\n\x1a\nattachment";
+
 struct TestPhases<'a>(&'a mut Scope);
 
 struct TestPhase<'a>(&'a mut Scope);
@@ -384,7 +391,7 @@ impl SemanticRetrievalSession for TestPhase<'_> {
 		thread: Uuid,
 		query: &aidash_domain::semantic::retrieval::AttachmentImageQuery,
 		max_bytes: usize,
-	) -> Result<crate::ports::semantic::IndexImage> {
+	) -> Result<PlannedImage> {
 		self.0.query_attachment(thread, query, max_bytes).await
 	}
 	async fn prepare_embed_image(
@@ -411,6 +418,14 @@ impl SemanticRetrievalSession for TestPhase<'_> {
 }
 
 impl SemanticRetrievalPhases for TestPhases<'_> {
+	fn read_image<'o>(
+		&'o mut self,
+		_outside: &'o mut crate::OutsideTx,
+		_image: &'o PlannedImage,
+	) -> futures_util::future::BoxFuture<'o, Result<Vec<u8>>> {
+		self.0.calls.lock().unwrap().push("read_image");
+		Box::pin(async { Ok(QUERY_IMAGE.to_vec()) })
+	}
 	fn with_phase<'o>(
 		&'o mut self,
 		_outside: &'o mut crate::OutsideTx,
@@ -1501,7 +1516,17 @@ async fn a_selected_attachment_is_embedded_as_the_query() {
 			.filter(|call| **call == "query_attachment")
 			.count(),
 		3,
-		"the attachment is read again before it is sent and after the vector search"
+		"the attachment is checked again before it is sent and after the vector search"
+	);
+	let read = calls.iter().position(|call| *call == "read_image").unwrap();
+	assert_eq!(
+		calls.iter().filter(|call| **call == "read_image").count(),
+		1
+	);
+	assert_eq!(
+		(calls[read - 1], calls[read + 1]),
+		("phase_close", "present"),
+		"its bytes are read between two phases, not inside one"
 	);
 }
 
