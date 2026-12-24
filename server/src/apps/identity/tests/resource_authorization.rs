@@ -779,12 +779,13 @@ async fn cyclic_journal_dependencies_terminate_and_propagate_revocation(
 			},
 		);
 	}
-	let runs = f
-		.store
+	let runs = f.store.runs(&TEST_FIXTURE).await.unwrap();
+	assert_eq!(runs.len(), 2);
+	f.store
 		.pool
 		.atomic(&TEST_FIXTURE, async |db| {
 			let mut updated = 0;
-			for run in f.store.runs(&TEST_FIXTURE).await.unwrap() {
+			for run in &runs {
 				let mut context = run.context.clone();
 				context.history = journal.history.clone();
 				context.journal = journal.journal;
@@ -811,8 +812,6 @@ async fn cyclic_journal_dependencies_terminate_and_propagate_revocation(
 				updated, 2,
 				"both valid Run contexts retain the cyclic journal fixture"
 			);
-			let runs = f.store.runs(&TEST_FIXTURE).await.unwrap();
-			assert_eq!(runs.len(), 2);
 			// Build the cycle in the current schema. Existing-data migration is outside
 			// this reset migration, but recursive visibility and revocation remain required.
 			for (run, source) in [(runs[0].id, runs[1].id), (runs[1].id, runs[0].id)] {
@@ -839,7 +838,7 @@ async fn cyclic_journal_dependencies_terminate_and_propagate_revocation(
 					.unwrap(),
 				2
 			);
-			Ok(runs)
+			Ok(())
 		})
 		.await
 		.unwrap();
