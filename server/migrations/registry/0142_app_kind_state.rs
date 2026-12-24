@@ -3,8 +3,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0141_app_kind_state", "registry")
-		.add_dependency("registry", "0140_app_kind_and_tools")
+	Migration::new("0142_app_kind_state", "registry")
+		.add_dependency("registry", "0141_app_kind_and_tools")
 		.atomic(true)
 		.state_only(true)
 		.add_operation(Operation::DropConstraintDefinition {

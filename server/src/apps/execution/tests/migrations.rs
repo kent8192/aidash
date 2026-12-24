@@ -1271,7 +1271,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(head("registry"), ["0141_app_kind_state"]);
+	assert_eq!(head("registry"), ["0142_app_kind_state"]);
 	assert!(
 		ancestors[&("registry".to_owned(), "0139_script_tools_state".to_owned())].contains(&(
 			"registry".to_owned(),
@@ -14181,7 +14181,7 @@ async fn saved_topologies_become_one_task_playbooks(#[future] fresh_database: Mi
 			("registry", "0137_script_tools"),
 			("registry", "0138_script_tools_rls"),
 			("registry", "0139_script_tools_state"),
-			("registry", "0140_app_kind_and_tools"),
+			("registry", "0141_app_kind_and_tools"),
 			("workspaces", "0097_playbooks"),
 			("workspaces", "0098_duty_playbook_halt"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),
