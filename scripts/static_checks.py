@@ -5604,7 +5604,7 @@ def check_task_wait_entry(root):
 # Constructions of the reasonless `Error::Forbidden` left in the workspace, tests included
 # (#2075). New refusals return `Error::ForbiddenBecause(reason)`. This number only goes down:
 # a change that removes constructions lowers it by as many, and the check holds it to that.
-FORBIDDEN_BASELINE = 2893
+FORBIDDEN_BASELINE = 2892
 # These crates declare an `Error` of their own whose `Forbidden` has no reason to carry.
 OWN_ERROR_CRATES = ("enterprise/auth/", "enterprise/marketplace/")
 ERROR_ALIAS = re.compile(r"\bError\s+as\s+(\w+)")

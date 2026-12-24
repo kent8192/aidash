@@ -975,6 +975,7 @@ pub async fn abandon(
 	reason: &str,
 ) -> Result<Task> {
 	let task = Access::scoped(outside, &f.store, identity, async |access| {
+		crate::apps::workspaces::repositories::conducted::hold_of_task(&mut access.tx, id).await?;
 		let task: Task = {
 			let query_bind_1 = id;
 			aidash_server::database::query_as(
@@ -1086,6 +1087,10 @@ pub(crate) async fn task_goal(
 	let (detail, resend) = Access::scoped(outside, &f.store, identity, async |access| {
 		// A read takes no row lock: a reader the checks below refuse must not
 		// hold up the Task's writers.
+		if changed {
+			crate::apps::workspaces::repositories::conducted::hold_of_task(&mut access.tx, id)
+				.await?;
+		}
 		let task = goals::task(&mut **access.tx, id, changed).await?;
 		let thread = access.thread(task.thread_id).await?;
 		access.context = thread.attributes.clone();
@@ -1152,6 +1157,7 @@ pub(crate) async fn acknowledge_call(
 ) -> Result<crate::apps::workspaces::repositories::goals::Detail> {
 	use crate::apps::workspaces::repositories::goals;
 	Access::scoped(outside, &f.store, identity, async |access| {
+		crate::apps::workspaces::repositories::conducted::hold_of_task(&mut access.tx, id).await?;
 		let task = goals::task(&mut **access.tx, id, true).await?;
 		let thread = access.thread(task.thread_id).await?;
 		access.context = thread.attributes.clone();

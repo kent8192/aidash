@@ -162,7 +162,7 @@ pub(crate) async fn may_decline_run(
 	let previous_context = std::mem::replace(&mut access.context, thread.attributes);
 	let resource = access.resource("run", run.id, serde_json::json!({}));
 	let result = access
-		.decide(
+		.decide_shown(
 			&resource,
 			if own {
 				"run.control"

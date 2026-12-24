@@ -528,6 +528,9 @@ pub(crate) struct Access {
 	/// Threads confirmed non-conducted in this transaction so repeated checks
 	/// skip re-locking `threads` after higher-ranked locks are held.
 	plain_threads: BTreeSet<Uuid>,
+	/// The checks answer what a page shows and no write follows, so they lock
+	/// neither the Thread nor its Subnode.
+	shown: bool,
 	pub tx: AccessTransaction,
 	pub identity: SubjectIdentity,
 	pub snapshot: PolicySnapshot,
@@ -1572,6 +1575,7 @@ impl Access {
 			dependency_frontier: None,
 			recheck_threads: Default::default(),
 			plain_threads: Default::default(),
+			shown: false,
 			wire,
 			node_id: node.to_owned(),
 			node: None,
@@ -1846,6 +1850,7 @@ impl Access {
 			dependency_frontier: None,
 			recheck_threads: Default::default(),
 			plain_threads: Default::default(),
+			shown: false,
 			wire: lease.wire.clone(),
 			node_id: lease.node_id.clone(),
 			node: lease.node.clone(),
@@ -1924,6 +1929,7 @@ impl Access {
 		self.walking_run = None;
 		self.recheck_threads.clear();
 		self.plain_threads.clear();
+		self.shown = false;
 		self.walk_root = None;
 		self.recheck_owner = None;
 		self.dependency_frontier = None;
@@ -2145,9 +2151,14 @@ impl Access {
 	) -> Result<()> {
 		use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 		if !self.plain_threads.contains(&thread) {
-			match crate::apps::workspaces::repositories::conducted::check(&mut self.tx, thread)
-				.await?
-			{
+			let state = if self.shown {
+				crate::apps::workspaces::repositories::conducted::shown(&mut self.tx, thread)
+					.await?
+			} else {
+				crate::apps::workspaces::repositories::conducted::check(&mut self.tx, thread)
+					.await?
+			};
+			match state {
 				crate::apps::workspaces::repositories::conducted::ThreadState::Plain => {
 					self.plain_threads.insert(thread);
 				}
@@ -2172,25 +2183,33 @@ impl Access {
 		)
 		.scalar_optional(self.tx.native_mut())
 		.await?;
-		if let Some(subnode_id) = subnode_id
-			&& let Some(row) = lock_order::query_optional(
-				self.tx.native_mut(),
-				LockResource::Subnodes,
-				vec![LockKey::Uuid(subnode_id)],
-				LockMode::Share,
-				None,
-				Query::select()
-					.column(Alias::new("state"))
-					.from(Alias::new("subnodes"))
-					.and_where(Expr::col("tenant").eq(self.identity.tenant.clone()))
-					.and_where(Expr::col("id").eq(Expr::value(subnode_id)))
-					.to_owned(),
-				None,
-			)
-			.await?
-		{
-			let state: String = row.try_get("state")?;
-			if state != "active" {
+		if let Some(subnode_id) = subnode_id {
+			// orm-query-exception: the same statement also locks the row
+			let state = Query::select()
+				.column(Alias::new("state"))
+				.from(Alias::new("subnodes"))
+				.and_where(Expr::col("tenant").eq(self.identity.tenant.clone()))
+				.and_where(Expr::col("id").eq(Expr::value(subnode_id)))
+				.to_owned();
+			let row = if self.shown {
+				crate::database::native::query(&state.to_string(PostgresQueryBuilder))
+					.fetch_optional(self.tx.native_mut())
+					.await?
+			} else {
+				lock_order::query_optional(
+					self.tx.native_mut(),
+					LockResource::Subnodes,
+					vec![LockKey::Uuid(subnode_id)],
+					LockMode::Share,
+					None,
+					state,
+					None,
+				)
+				.await?
+			};
+			if let Some(row) = row
+				&& row.try_get::<String>("state")? != "active"
+			{
 				return Err(Error::Forbidden);
 			}
 		}
@@ -2206,15 +2225,36 @@ impl Access {
 	/// Evaluate a display hint with the current authority and no decision audit.
 	pub(crate) async fn decide_hint(&mut self, resource: &Resource, action: &str) -> Result<bool> {
 		let audit = std::mem::replace(&mut self.audit, false);
-		let result = self.decide(resource, action).await;
+		let result = self.decide_shown(resource, action).await;
 		self.audit = audit;
+		result
+	}
+
+	/// [`Self::decide`] for what a page shows: it waits for no writer of the
+	/// Thread. A write must decide again with [`Self::decide`] or
+	/// [`Self::require`].
+	pub(crate) async fn decide_shown(&mut self, resource: &Resource, action: &str) -> Result<bool> {
+		let shown = std::mem::replace(&mut self.shown, true);
+		let result = self.decide(resource, action).await;
+		self.shown = shown;
+		result
+	}
+
+	/// [`Self::allowed`] in the manner of [`Self::decide_shown`].
+	pub(crate) async fn allowed_shown(&mut self, thread: Uuid, action: &str) -> Result<bool> {
+		let shown = std::mem::replace(&mut self.shown, true);
+		let result = self.allowed(thread, action).await;
+		self.shown = shown;
 		result
 	}
 
 	/// Requires again, in the transaction that acts on it, what an earlier one
 	/// allowed and recorded. Only a refusal is recorded anew.
 	pub(crate) async fn recheck(&mut self, resource: &Resource, action: &str) -> Result<()> {
-		if self.decide_hint(resource, action).await? {
+		let audit = std::mem::replace(&mut self.audit, false);
+		let allowed = self.decide(resource, action).await;
+		self.audit = audit;
+		if allowed? {
 			return Ok(());
 		}
 		self.require(resource, action).await

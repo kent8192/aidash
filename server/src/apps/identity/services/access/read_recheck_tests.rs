@@ -3528,6 +3528,71 @@ async fn private_fixture_thread(f: &Fixture) -> Uuid {
 	private_thread
 }
 
+/// The Thread ranks before its ownership row (#2243). A write that holds the
+/// Thread first waits for its other writers; one that already checked the
+/// owner is refused instead, and what a page shows locks nothing.
+#[rstest]
+#[tokio::test]
+async fn a_write_check_after_the_owner_never_waits_for_the_thread(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::workspaces::repositories::conducted;
+	let f = fixture(database.await, 0).await;
+	let mut seed = f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	crate::database::lock_order::execute_update_for_mode(
+		seed.as_mut(),
+		crate::database::lock_order::LockResource::Threads,
+		vec![crate::database::lock_order::LockKey::Uuid(f.thread)],
+		crate::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value_expr(Alias::new("conducted"), Expr::value(true))
+				.and_where(Expr::col("id").eq(Expr::value(f.thread)));
+		},
+	)
+	.await
+	.unwrap();
+	seed.commit().await.unwrap();
+
+	let mut ordered = f.access().await;
+	conducted::hold(&mut ordered.tx, f.thread).await.unwrap();
+	let thread = ordered.thread(f.thread).await.unwrap();
+	ordered.require(&thread, "task.create").await.unwrap();
+
+	let mut late = f.access().await;
+	let thread = late.thread(f.thread).await.unwrap();
+	let shown = tokio::time::timeout(
+		std::time::Duration::from_secs(10),
+		late.decide_shown(&thread, "task.create"),
+	)
+	.await
+	.expect("a shown answer waits for no writer")
+	.unwrap();
+	assert!(shown);
+	let refused = tokio::time::timeout(
+		std::time::Duration::from_secs(10),
+		late.require(&thread, "task.create"),
+	)
+	.await
+	.expect("a late check never waits")
+	.unwrap_err();
+	assert!(refused.has_database_code("55P03"), "{refused:?}");
+	assert!(refused.is_transient_database());
+	late.finish::<()>(Err(refused)).await.unwrap_err();
+	ordered.finish(Ok(())).await.unwrap();
+
+	let mut again = f.access().await;
+	let thread = again.thread(f.thread).await.unwrap();
+	again.require(&thread, "task.create").await.unwrap();
+	again.finish(Ok(())).await.unwrap();
+}
+
 #[rstest]
 #[tokio::test]
 async fn a_private_link_is_opened_only_to_recheck_an_actual_delivered_read(

@@ -970,12 +970,6 @@ pub(crate) async fn start_with(
 		let mode = definition.approval_mode;
 		let access = lease.access_mut();
 		let (tenant, subject) = (tenant(access), access.identity.subject.clone());
-		crate::apps::identity::repositories::approval_preferences::lock_owner(
-			&mut *access.tx,
-			&tenant,
-			&subject,
-		)
-		.await?;
 		crate::apps::identity::repositories::approval_preferences::set_thread_mode(
 			&mut *access.tx,
 			&tenant,

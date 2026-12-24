@@ -348,15 +348,26 @@ impl TenantAdministrator {
 			}
 			let waiting = crate::database::authority_change::raise(tx, self.tenant()).await?;
 			let held = async {
-				let snapshot = self.lock(tx, false).await?;
+				let snapshot = self.lock_policy(tx, false).await?;
 				let remote = routes
 					.remote_credential(tx, &snapshot, id, located.as_ref())
 					.await?;
+				// The credential to revoke ranks after this administrator's
+				// identity and before its Mapping and session (ADR 0256).
+				super::super::DashboardIdentity::lock_each(
+					tx,
+					[(
+						self.identity_id,
+						crate::database::lock_order::LockMode::KeyShare,
+					)],
+				)
+				.await?;
 				let found = if remote.is_none() {
 					AuthorizationCredential::exportable(tx, self.tenant(), id).await?
 				} else {
 					None
 				};
+				let snapshot = self.hold(tx, snapshot).await?;
 				Ok((snapshot, remote, found))
 			}
 			.await;
@@ -412,6 +423,9 @@ impl TenantAdministrator {
 			} else {
 				None
 			};
+			if found.is_none() {
+				return Err(Error::NotFound("credential".into()));
+			}
 			let revoked = AuthorizationCredential::revoke_in(tx, self.tenant(), id).await?;
 			if let Some((evaluation, decision)) = audit {
 				super::super::AuthorizationDecision::append(

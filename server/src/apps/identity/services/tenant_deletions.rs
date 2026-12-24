@@ -6,13 +6,13 @@
 //! the caller's Mapping in that Tenant and that Tenant's own frozen policy.
 use crate::apps::identity::models::{
 	AdministrationActor, AdministrationEvent, AuthorizationBundle, DashboardMapping, Tenant,
-	TenantAdministrator, TenantDeletion,
+	TenantAdministrator, TenantDeletion, deferred,
 };
 use crate::apps::identity::oidc::{
 	BrowserOrigin, csrf_allowed, required_config, session_from_headers,
 };
 use crate::apps::identity::repositories::tenant_deletions::{self, DeletionActor};
-use crate::apps::identity::repositories::tenant_purge;
+use crate::apps::identity::repositories::{nodes, tenant_purge};
 use crate::apps::identity::serializers::tenants::{TenantDeletionRequest, TenantDeletionView};
 use crate::apps::identity::services::http_auth::bearer;
 use crate::authorization::identity::{Actor, SubjectIdentity};
@@ -21,6 +21,7 @@ use crate::http::validate;
 use crate::{Error, Result};
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::identity::tenancy::{TENANT_DELETE, deletion};
+use aidash_domain::policy::{Decision, Evaluation};
 use http::{HeaderMap, Method};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::injectable;
@@ -55,6 +56,22 @@ enum Steward {
 	DeploymentAdministrator(BrowserOrigin),
 	/// A subject of the Tenant acting through its Mapping.
 	TenantAdministrator(Arc<TenantAdministrator>),
+}
+
+/// What an allowed deletion, restore or purge continues with.
+struct Authorized {
+	/// The Tenant's open deletion, when it was asked for as deleted.
+	deletion: Option<TenantDeletion>,
+	/// The decision [`Steward::append`] audits.
+	audit: Option<(Evaluation, Decision)>,
+}
+
+impl Authorized {
+	fn deletion(&self) -> Result<&TenantDeletion> {
+		self.deletion
+			.as_ref()
+			.ok_or_else(|| Error::Conflict("the Tenant is not deleted".into()))
+	}
 }
 
 impl Steward {
@@ -94,41 +111,76 @@ impl Steward {
 	}
 
 	/// Locks the Tenant's policy exclusively, so no boundary interleaves, and
-	/// checks this steward's authority over it. `deleted` reads the policy
-	/// the Tenant was deleted with, for a restore.
+	/// checks this steward's authority over it. `deleted` reads the policy the
+	/// Tenant was deleted with and locks what a restore or a purge changes: the
+	/// Tenant's Nodes, which a restore may give new definitions, and its
+	/// deletion. Both rank before the rows of whoever asks (ADR 0256).
 	async fn authorize(
 		&self,
 		tx: &mut dyn TransactionExecutor,
 		tenant: &str,
 		deleted: bool,
 		exclusive: bool,
-	) -> Result<()> {
-		match self {
+	) -> Result<Authorized> {
+		// The policy lock makes the Tenant's work wait, so somebody without the
+		// grant is refused before it. The locked check below decides.
+		if let Self::DeploymentAdministrator(origin) = self {
+			origin.require_deployment_administrator(tx, false).await?;
+		}
+		let policy = deferred(match self {
+			_ if deleted => AuthorizationBundle::lock_frozen(tx, tenant, true).await,
+			Self::DeploymentAdministrator(_) => {
+				AuthorizationBundle::lock_snapshot(tx, tenant, true).await
+			}
+			Self::TenantAdministrator(administrator) => {
+				administrator.lock_policy(tx, exclusive).await
+			}
+		})?;
+		if deleted {
+			nodes::lock_tenant(tx, tenant).await?;
+		}
+		let exists = match self {
+			Self::DeploymentAdministrator(_) => Tenant::exists(tx, tenant).await?,
+			Self::TenantAdministrator(_) => true,
+		};
+		let deletion = if deleted {
+			tenant_deletions::current_locked(tx, tenant).await?
+		} else {
+			None
+		};
+		let audit = match self {
 			Self::DeploymentAdministrator(origin) => {
 				origin.require_deployment_administrator(tx, true).await?;
-				if !Tenant::exists(tx, tenant).await? {
+				if !exists {
 					return Err(Error::NotFound("tenant".into()));
 				}
-				if deleted {
-					AuthorizationBundle::lock_frozen(tx, tenant, true).await?;
-				} else {
-					AuthorizationBundle::lock_snapshot(tx, tenant, true).await?;
-				}
-				Ok(())
+				policy?;
+				None
 			}
 			Self::TenantAdministrator(administrator) => {
 				let snapshot = if deleted {
-					administrator.lock_deleted(tx).await?
+					administrator.hold(tx, policy?).await?
 				} else {
 					administrator
-						.lock_change(tx, exclusive, TENANT_DELETE)
+						.hold_change(tx, policy?, exclusive, TENANT_DELETE)
 						.await?
 				};
-				administrator
-					.require(tx, &snapshot, TENANT_DELETE, tenant, json!({}))
-					.await
+				Some(administrator.authorize(&snapshot, TENANT_DELETE, tenant, json!({}))?)
 			}
+		};
+		Ok(Authorized { deletion, audit })
+	}
+
+	/// Audits what [`Self::authorize`] allowed, after the last lock.
+	async fn append(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		audit: Option<(Evaluation, Decision)>,
+	) -> Result<()> {
+		if let (Self::TenantAdministrator(administrator), Some(audit)) = (self, audit) {
+			administrator.append(tx, vec![audit]).await?;
 		}
+		Ok(())
 	}
 
 	/// A Tenant Administrator's denial is audited after its transaction rolled back.
@@ -195,13 +247,14 @@ impl TenantDeletions {
 			.store
 			.pool
 			.atomic(&TenancyScope::tenant(&tenant)?, async |tx| {
-				steward.authorize(tx, &tenant, false, exclusive).await?;
+				let authorized = steward.authorize(tx, &tenant, false, exclusive).await?;
 				let deletion =
 					tenant_deletions::record(tx, &tenant, steward.actor(), grace_days).await?;
 				steward
 					.administration_actor()
 					.record(tx, event(TENANT_DELETE, &tenant))
 					.await?;
+				steward.append(tx, authorized.audit).await?;
 				Ok(deletion)
 			})
 			.await;
@@ -253,12 +306,10 @@ impl TenantDeletions {
 							let ended: Result<()> = pool
 								.scoped_with(outside, &scope, async |check| {
 									refuse_purged(check, &tenant).await?;
-									steward_check.authorize(check, &tenant, true, true).await?;
-									tenant_deletions::current_locked(check, &tenant)
+									steward_check
+										.authorize(check, &tenant, true, true)
 										.await?
-										.ok_or_else(|| {
-											Error::Conflict("the Tenant is not deleted".into())
-										})?;
+										.deletion()?;
 									restorable = true;
 									// An error is what rolls the check back.
 									Err(Error::Conflict("the restore check ends here".into()))
@@ -303,15 +354,10 @@ impl TenantDeletions {
 								.pool
 								.scoped_with(outside, &scope, async |tx| {
 									refuse_purged(&mut **tx, &tenant).await?;
-									steward_restore
+									let authorized = steward_restore
 										.authorize(&mut **tx, &tenant, true, true)
 										.await?;
-									let deletion =
-										tenant_deletions::current_locked(&mut **tx, &tenant)
-											.await?
-											.ok_or_else(|| {
-												Error::Conflict("the Tenant is not deleted".into())
-											})?;
+									let deletion = authorized.deletion()?.clone();
 									tenant_deletions::restore(
 										&mut **tx,
 										&deletion,
@@ -334,6 +380,7 @@ impl TenantDeletions {
 										.administration_actor()
 										.record(&mut **tx, event("tenant.restore", &tenant))
 										.await?;
+									steward_restore.append(&mut **tx, authorized.audit).await?;
 									Ok(deletion)
 								})
 								.await
@@ -379,11 +426,8 @@ impl TenantDeletions {
 				if tenant_deletions::ended(tx, &tenant).await? == Some("tenant_purged") {
 					return Err(Error::Conflict("tenant_purged".into()));
 				}
-				steward.authorize(tx, &tenant, true, true).await?;
-				let deletion = tenant_deletions::current_locked(tx, &tenant)
-					.await?
-					.ok_or_else(|| Error::Conflict("the Tenant is not deleted".into()))?;
-				let deletion = tenant_purge::purge_now(tx, &deletion).await?;
+				let authorized = steward.authorize(tx, &tenant, true, true).await?;
+				let deletion = tenant_purge::purge_now(tx, authorized.deletion()?).await?;
 				steward
 					.administration_actor()
 					.record(tx, event("tenant.purge", &tenant))

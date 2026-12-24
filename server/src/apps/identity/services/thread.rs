@@ -55,6 +55,9 @@ impl Access {
 	}
 
 	pub(crate) async fn require_thread(&mut self, id: Uuid, action: &str) -> Result<()> {
+		if super::access::subnode_thread_write(action) {
+			crate::apps::workspaces::repositories::conducted::hold(&mut self.tx, id).await?;
+		}
 		aidash_application::authorization::threads::require(
 			&mut crate::bootstrap::run_visibility_scope(self),
 			id,
@@ -436,6 +439,7 @@ impl Threads {
 		title: &str,
 	) -> Result<Thread> {
 		Access::scoped(outside, &self.store, &self.identity, async |access| {
+			crate::apps::workspaces::repositories::conducted::hold(&mut access.tx, id).await?;
 			aidash_application::threads::mutations::update(
 				&mut crate::bootstrap::thread_mutations(access, &self.store),
 				id,
@@ -456,6 +460,7 @@ impl Threads {
 		key: Option<&str>,
 	) -> Result<Task> {
 		Access::scoped(outside, &self.store, &self.identity, async |access| {
+			crate::apps::workspaces::repositories::conducted::hold(&mut access.tx, id).await?;
 			aidash_application::threads::mutations::create_task(
 				&mut crate::bootstrap::thread_mutations(access, &self.store),
 				id,

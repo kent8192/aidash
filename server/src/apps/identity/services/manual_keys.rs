@@ -6,7 +6,9 @@ use super::tenant_administration::TenantAdministrations;
 use crate::apps::identity::{
 	models::{AdministrationActor, AdministrationEvent},
 	oidc::BrowserOrigin,
-	repositories::{manual_keys as records, node_recovery, node_registrations, nodes},
+	repositories::{
+		manual_keys as records, node_recovery, node_registrations, nodes, receiving_keys,
+	},
 	serializers::manual_keys::{KeyChange, ReceivingKeyStatus},
 };
 use crate::authorization::identity::Actor;
@@ -52,18 +54,27 @@ impl ManualKeys {
 			Actor::DeploymentAdministrator => Err(Error::Forbidden),
 			actor => TenantAdministrations { runtime: f.clone() }.run(actor, origin, &tenant, async |administrator| {
 				f.store.control_pool.atomic(&administrator.scope()?, async |tx| {
-					let snapshot = administrator.lock(tx, false).await?;
+					// The Node's name and the record rank before the
+					// administrator's own rows (ADR 0256).
+					let snapshot = administrator.lock_policy(tx, false).await?;
+					nodes::lock_tenant(tx, &tenant).await?;
+					node_recovery::hold_name(tx, &tenant, node.as_str()).await?;
+					if change.is_some() {
+						receiving_keys::get_locked(tx, &owner).await?;
+					}
+					let snapshot = administrator.hold(tx, snapshot).await?;
 					let writing = change.is_some();
 					let resource = if writing { source.to_string() } else { node.to_string() };
 					let attributes = if writing {
 						json!({"node":node.as_str(),"source_node":source.to_string(),"source_deployment":source.deployment.as_str()})
 					} else { json!({"node":node.as_str()}) };
-					administrator.require(tx, &snapshot,
+					let audit = administrator.authorize(&snapshot,
 						if writing { rules::NODE_REGISTRATION_UPDATE } else { rules::NODE_REGISTRATION_READ },
-						&resource, attributes).await?;
-					nodes::lock_tenant(tx, &tenant).await?;
+						&resource, attributes)?;
 					registration_owner(tx, &f.config.deployment, &tenant, &node, &source).await?;
-					apply(tx, &owner, change.as_ref(), &AdministrationActor::TenantAdministrator(administrator.clone())).await
+					let status = apply(tx, &owner, change.as_ref(), &AdministrationActor::TenantAdministrator(administrator.clone())).await?;
+					administrator.append(tx, vec![audit]).await?;
+					Ok(status)
 				}).await
 			}).await,
 		}
