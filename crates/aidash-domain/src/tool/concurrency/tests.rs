@@ -82,7 +82,7 @@ fn only_provider_verified_reads_declare_shared_read() {
 			}
 			Concurrency::MemoryEdit => {
 				assert!(
-					batchable(&behavior) && behavior.effect == ToolEffect::Idempotent,
+					batchable(&behavior) && matches!(behavior.effect, ToolEffect::Idempotent(_)),
 					"{name} declares memory edit without an idempotent batchable behavior"
 				);
 				memory_edits.push(name);
