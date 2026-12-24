@@ -1747,30 +1747,6 @@
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
     },
     {
-      "path": "server/src/apps/knowledge/repositories/receiver_caches.rs",
-      "site": "available",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8",
-      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
-      "path": "server/src/apps/knowledge/repositories/receiver_caches.rs",
-      "site": "invalidate",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8",
-      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
-      "path": "server/src/apps/knowledge/repositories/receiver_caches.rs",
-      "site": "purge",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8",
-      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
       "path": "server/src/apps/knowledge/services/memory_models.rs",
       "site": "impl Models::prepare",
       "kind": "tx-owner",
@@ -2256,7 +2232,7 @@
       "kind": "independent-root",
       "count": 1,
       "stage": "ADR 0255 Final Enforcement / #2015 PR 8",
-      "reason": "ADR 0255 fenced blob I/O lends the child's own &mut OutsideTx to FencedBlobs and staging transactions at edges that do not yet receive a token (blob_io, blob_io_beside_siblings, beside_blob_io); removed once ADR 0255 \u00a71d threads OutsideTx through every caller."
+      "reason": "ADR 0255 fenced blob I/O lends the child's own &mut OutsideTx to FencedBlobs and staging transactions at edges that do not yet receive a token (blob_io, blob_io_beside_siblings, beside_blob_io); removed once ADR 0255 §1d threads OutsideTx through every caller."
     },
     {
       "path": "server/src/database/scope.rs",

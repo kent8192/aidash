@@ -396,15 +396,6 @@ for (const locale of ["en-US", "ja-JP"] as const) {
               cause: semanticReason,
               actions: ["create_follow_up_task"],
             },
-            memory_cleanup: {
-              state: "failed",
-              invalidated: true,
-              expires_at: "2026-10-06T00:00:00Z",
-              attempts: 2,
-              max_attempts: 2,
-              next_attempt: "2026-10-06T00:00:00Z",
-              last_error: "receiver_storage_unavailable",
-            },
           },
         });
       }
@@ -432,9 +423,6 @@ for (const locale of ["en-US", "ja-JP"] as const) {
     });
     await expect(panel).toContainText(
       ja ? "参照済みのソース" : "A consumed source changed",
-    );
-    await expect(panel).toContainText(
-      ja ? "受信コピーの清掃: 失敗" : "Receiver copy cleanup: Failed",
     );
     await expect(
       page
@@ -885,35 +873,6 @@ for (const locale of ["en-US", "ja-JP"] as const) {
                     agent: null,
                   },
                 ],
-                memory: [
-                  {
-                    bank: {
-                      home: "aidash://home",
-                      tenant: "acme",
-                      thread: "thread-one",
-                      participant: "home-logical-agent",
-                    },
-                    provider: { id: "native-memory", version: "1.0.0" },
-                    state: "ready",
-                    units: [
-                      {
-                        id: "canonical-memory-unit",
-                        revision: 7,
-                        kind: "world",
-                        verification: "unverified",
-                        evidence: [
-                          {
-                            kind: "message",
-                            id: "supporting-message",
-                            revision: 2,
-                            digest: "sha256:source",
-                          },
-                        ],
-                        content_digest: "sha256:unit",
-                      },
-                    ],
-                  },
-                ],
               },
             });
       if (path.endsWith("/follow-up")) {
@@ -955,17 +914,10 @@ for (const locale of ["en-US", "ja-JP"] as const) {
       panel.getByText("origin-allowance", { exact: true }),
     ).toBeVisible();
     await expect(panel).toContainText("1,234");
-    await expect(
-      panel.getByText("canonical-memory-unit", { exact: true }),
-    ).toBeVisible();
-    await expect(panel).toContainText(ja ? "未検証" : "Unverified");
     denied = true;
     await expect(
       panel.getByText("verified-source", { exact: true }),
     ).toHaveCount(0, { timeout: 12000 });
-    await expect(
-      panel.getByText("canonical-memory-unit", { exact: true }),
-    ).toHaveCount(0);
     await expect(panel.getByRole("status")).toContainText(
       ja ? "現在の権限" : "current authority",
     );

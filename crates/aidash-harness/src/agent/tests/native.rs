@@ -1414,6 +1414,19 @@ async fn summary_respects_the_thread_of_a_message_read(
 	assert!(!dependencies.tool_call_ids.contains(&call));
 }
 
+/// The document a Run was given from its initial memory index.
+fn start_document() -> aidash_domain::memory::l0::DeliveredDocument {
+	aidash_domain::memory::l0::DeliveredDocument {
+		document_id: Uuid::nil(),
+		revision: 1,
+		scope: aidash_domain::memory::documents::MemoryScope::Tenant,
+		path: "INDEX.md".into(),
+		entry_indices: vec![0],
+		truncated: false,
+		omitted_count: 0,
+	}
+}
+
 #[rstest]
 #[tokio::test]
 async fn memory_recall_keeps_canonical_bytes_when_reordered(mut fixture: Fixture) {
@@ -1456,11 +1469,8 @@ async fn memory_recall_keeps_canonical_bytes_when_reordered(mut fixture: Fixture
 		salt_version: 1,
 	});
 	fixture.run.context.push(ContextEvent::MemoryRecall {
-		sources: vec![aidash_domain::memory::Evidence::Publication {
-			id: Uuid::nil(),
-			revision: 1,
-		}],
-		documents: vec![],
+		sources: vec![],
+		documents: vec![start_document()],
 		content: None,
 		legacy_unavailable: Default::default(),
 	});
@@ -1592,11 +1602,8 @@ async fn memory_recall_digest_is_checkpointed_before_failed_inference(mut fixtur
 		salt_version: 1,
 	});
 	fixture.run.context.push(ContextEvent::MemoryRecall {
-		sources: vec![aidash_domain::memory::Evidence::Publication {
-			id: Uuid::nil(),
-			revision: 1,
-		}],
-		documents: vec![],
+		sources: vec![],
+		documents: vec![start_document()],
 		content: None,
 		legacy_unavailable: Default::default(),
 	});
@@ -1695,11 +1702,8 @@ async fn a_sent_recall_without_a_digest_declares_one_rewrite(mut fixture: Fixtur
 		salt_version: 1,
 	});
 	fixture.run.context.push(ContextEvent::MemoryRecall {
-		sources: vec![aidash_domain::memory::Evidence::Publication {
-			id: Uuid::nil(),
-			revision: 1,
-		}],
-		documents: vec![],
+		sources: vec![],
+		documents: vec![start_document()],
 		content: None,
 		legacy_unavailable: Default::default(),
 	});

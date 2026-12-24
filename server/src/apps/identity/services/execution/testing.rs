@@ -922,15 +922,6 @@ pub async fn recheck_admitting_run(
 	))
 	.await;
 	if let Some(failure) = failure {
-		if let Some(run) = &failure.erase_run
-			&& let Err(error) =
-				crate::apps::knowledge::repositories::remote_memory_reads::erase_receiver(
-					&f.store, run,
-				)
-				.await
-		{
-			tracing::warn!(run=%run.id, %error, "invalidated receiver quotation cleanup remains pending or failed");
-		}
 		if let Some(id) = failure.retire_binding {
 			SubjectIdentity::retire_binding(&f.store.pool, id).await?;
 		}

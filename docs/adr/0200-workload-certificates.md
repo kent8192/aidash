@@ -57,6 +57,8 @@ The emergency recovery target is ten minutes. It requires timing a live Deployme
 
 ## PostgreSQL row locks on gateway request paths
 
+Revised 2026-12-24 (#1981): `memory_units`, `memory_bank_settings`, `memory_publications`, `memory_run_reads` and `memory_tenant_scope` no longer exist, and neither do the `aidash_lock_*` functions that locked them. Their rows below record the design at the time.
+
 PostgreSQL requires an UPDATE privilege for a SELECT locking clause. The migration uses SECURITY DEFINER functions for read-only relations because Reinhardt cannot express their definition, execution ACL or pinned search path. The schema owner owns the functions. Each names its relations explicitly, limits the predicate to the transaction's Tenant, and rejects a missing Tenant. PUBLIC has no EXECUTE. The ordinary application roles and the named gateway get EXECUTE only on the functions their callers use.
 
 The table records explicit row locks. Writes also take PostgreSQL's ordinary implicit locks. “Shared” means the Tenant branch uses the stated function and the Deployment maintenance branch keeps its existing direct lock. The caller selects the branch from the transaction's typed TenancyScope. Errors propagate. Neither a SQL setting nor an authorization failure selects the direct branch.

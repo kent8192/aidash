@@ -875,13 +875,6 @@ async fn node_purge_erases_owned_files_and_rows_and_preserves_sibling_and_tenant
 	);
 	assert_eq!(
 		d.count(&format!(
-			"SELECT count(*) FROM memory_units WHERE id='{source_unit}'"
-		))
-		.await,
-		0
-	);
-	assert_eq!(
-		d.count(&format!(
 			"SELECT count(*) FROM semantic_remote_operations WHERE id='{sibling_journal}'"
 		))
 		.await,
@@ -890,13 +883,6 @@ async fn node_purge_erases_owned_files_and_rows_and_preserves_sibling_and_tenant
 	assert_eq!(
 		d.count(&format!(
 			"SELECT count(*) FROM semantic_remote_reads WHERE entry_id='{source_entry}' AND grant_id<>(SELECT grant_id FROM semantic_remote_operations WHERE id='{entry_journal}')"
-		))
-		.await,
-		1
-	);
-	assert_eq!(
-		d.count(&format!(
-			"SELECT count(*) FROM memory_remote_reads WHERE unit_id='{source_unit}'"
 		))
 		.await,
 		1
@@ -1264,57 +1250,6 @@ async fn sibling_reads(
 	)
 	.await
 	.unwrap();
-	aidash_server::database::lock_order::execute_insert_for_mode(
-		tx.as_mut(),
-		aidash_server::database::lock_order::LockResource::MemoryUnits,
-		vec![aidash_server::database::lock_order::LockKey::Uuid(unit)],
-		aidash_server::database::lock_order::LockMode::Update,
-		true,
-		|insert| {
-			insert
-				.columns(
-					[
-						"id",
-						"tenant",
-						"bank_id",
-						"revision",
-						"text",
-						"kind",
-						"learning",
-						"verification",
-						"entities",
-						"evidence",
-						"links",
-						"learned_at",
-						"updated_at",
-						"deleted",
-						"stale",
-					]
-					.map(reinhardt::query::Alias::new),
-				)
-				.from_subquery(
-					reinhardt::query::Query::select()
-						.expr(reinhardt::query::Expr::value(unit))
-						.expr(reinhardt::query::Expr::value(tenant))
-						.expr(reinhardt::query::Expr::value(bank))
-						.expr(reinhardt::query::Expr::value(1_i64))
-						.expr(reinhardt::query::Expr::value("target knowledge"))
-						.expr(reinhardt::query::Expr::value("world"))
-						.expr(reinhardt::query::Expr::value("fact"))
-						.expr(reinhardt::query::Expr::value("supported"))
-						.expr(reinhardt::query::Expr::cust("'[]'::jsonb"))
-						.expr(reinhardt::query::Expr::cust("'[]'::jsonb"))
-						.expr(reinhardt::query::Expr::cust("'[]'::jsonb"))
-						.expr(reinhardt::query::Expr::cust("clock_timestamp()"))
-						.expr(reinhardt::query::Expr::cust("clock_timestamp()"))
-						.expr(reinhardt::query::Expr::value(false))
-						.expr(reinhardt::query::Expr::value(false))
-						.to_owned(),
-				);
-		},
-	)
-	.await
-	.unwrap();
 	tx.commit().await.unwrap();
 	let path = format!("/api/threads/{target_thread}/semantic");
 	let spec = json!({"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,"max_sources":10,"max_results":5,"max_result_tokens":128,"max_input_bytes":256});
@@ -1388,16 +1323,6 @@ async fn sibling_reads(
 		.to_string();
 	sqlx::query("INSERT INTO semantic_remote_operations (id,tenant,home_node,grant_id,admission_id,digest,binding,state) VALUES ($1,$2,$3,$4,$5,'fixture','{}','READY')").bind(operation).bind(tenant).bind(home).bind(grant).bind(admission).execute(d.federation.store.pool.fixture_driver()).await.unwrap();
 	sqlx::query("INSERT INTO semantic_remote_reads (grant_id,tenant,admission_id,entry_id,revision,content_digest) VALUES ($1,$2,$3,$4,1,'fixture')").bind(grant).bind(tenant).bind(admission).bind(entry).execute(d.federation.store.pool.fixture_driver()).await.unwrap();
-
-	sqlx::query(
-		"INSERT INTO memory_remote_reads (grant_id,tenant,unit_id,revision) VALUES ($1,$2,$3,1)",
-	)
-	.bind(grant)
-	.bind(tenant)
-	.bind(unit)
-	.execute(d.federation.store.pool.fixture_driver())
-	.await
-	.unwrap();
 	sqlx::query("UPDATE semantic_remote_operations SET receipt=$2 WHERE id=$1")
 		.bind(operation)
 		.bind(json!({"memory":{"banks":[{"recall":{"units":[{"text":"target knowledge"}]}}]}}))
@@ -1950,27 +1875,6 @@ async fn node_purge_drains_mutual_reads_and_invalidates_body_caches_while_preser
 			.unwrap(),
 		fixture_bytes(work[1].1)
 	);
-	assert_eq!(
-		d.count(&format!(
-			"SELECT count(*) FROM memory_remote_reads WHERE unit_id='{target_unit}'"
-		))
-		.await,
-		1
-	);
-	assert_eq!(
-		d.count(&format!(
-			"SELECT count(*) FROM memory_units WHERE id='{target_unit}'"
-		))
-		.await,
-		0
-	);
-	assert_eq!(
-		d.count(&format!(
-			"SELECT count(*) FROM memory_units WHERE id='{sibling_unit}'"
-		))
-		.await,
-		1
-	);
 	assert_eq!(d.count(&format!("SELECT count(*) FROM semantic_remote_operations WHERE id='{sibling_journal}' AND state='INVALIDATED' AND receipt IS NULL")).await, 1);
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 		node_purge::purge_node(outside, &d.federation.store, claimed.pop().unwrap()).await
@@ -1978,11 +1882,7 @@ async fn node_purge_drains_mutual_reads_and_invalidates_body_caches_while_preser
 	.await
 	.unwrap();
 	assert!(!blob_path(storage.path(), &tenant, work[1].1).exists());
-	for table in [
-		"memory_remote_reads",
-		"memory_units",
-		"semantic_remote_operations",
-	] {
+	for table in ["semantic_remote_operations"] {
 		assert_eq!(
 			d.count(&format!(
 				"SELECT count(*) FROM {table} WHERE tenant='{tenant}'"

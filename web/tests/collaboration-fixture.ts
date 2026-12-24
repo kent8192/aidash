@@ -452,7 +452,7 @@ export async function setup(
         },
       ],
       ...(options.nativeMemoryDisabled
-        ? { remove_default: ["memory_recall", "memory_reflect"] }
+        ? { remove_default: ["memory_lookup"] }
         : {}),
     };
     data.registry.push({
