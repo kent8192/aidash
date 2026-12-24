@@ -300,7 +300,6 @@ impl State {
 		let doc = &self.topology.as_ref().ok_or(Refusal::Unlinked)?.document;
 		let from = match route {
 			Route::HandedOff { .. }
-			| Route::RequestHandedOff { .. }
 			| Route::PersonNote { .. }
 			// Sender authorization already checked the item seat.
 			| Route::TopologyRequested { item: Some(_), .. }
@@ -441,7 +440,7 @@ impl State {
 				self.last_change_at = Some(now);
 				Ok(vec![])
 			}
-			Route::HandedOff { text } | Route::RequestHandedOff { text, .. } => {
+			Route::HandedOff { text } => {
 				let queued = team::queued_slots(doc)
 					.into_iter()
 					.flat_map(|slot| slot.members)
@@ -451,12 +450,7 @@ impl State {
 				if !local.entry_points.iter().all(|id| active(id)) {
 					return Err(Refusal::Stopped);
 				}
-				match route {
-					Route::RequestHandedOff { request, .. } => {
-						self.work.handoff_request(&local, request, text)
-					}
-					_ => self.work.handoff(&local, text),
-				}
+				self.work.handoff(&local, text)
 			}
 			Route::Asked {
 				request_id,

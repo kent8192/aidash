@@ -263,26 +263,6 @@ pub struct Task {
 	pub created_at: DateTime<Utc>,
 }
 
-impl Task {
-	/// The description as the words of whoever asked for this Task, as far as
-	/// the Task records it. Ask only of a Card's own Task: the description of a
-	/// planned Subnode is composed by the Conductor, not by its `created_by`.
-	pub fn requester_words(&self) -> crate::agent_result::Said {
-		use crate::agent_result::Writer;
-		let by = if self.started_by_duty.is_some() {
-			Writer::Unrecorded
-		} else if self.created_by.contains("/agents/") {
-			Writer::Agent
-		} else {
-			Writer::Person
-		};
-		crate::agent_result::Said {
-			by,
-			text: self.description.clone(),
-		}
-	}
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 pub struct ChildOutcome {
 	pub task_id: Uuid,

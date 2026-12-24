@@ -3,7 +3,7 @@
 mod erasure;
 use super::{QueueItemSpec, Topology, team::Work, work_queue::*};
 use crate::agent_result::{
-	Explain, Explanation, NoticeText, Quote, QuoteAuthor, Said, SameCall, TeamNotice,
+	Explain, Explanation, NoticeText, Quote, QuoteAuthor, SameCall, TeamNotice,
 };
 use crate::conductor_request::{ConductorRequestId, ConductorRequestKind, ItemScope, RequestStage};
 use crate::{agent_code, statement};
@@ -94,31 +94,6 @@ pub struct Member {
 	pub waiting_for_reply: bool,
 }
 
-impl Route {
-	/// The route of an instruction for the Entry Points. `request` is what the
-	/// Card's requester asked for, when the caller knows it: an instruction that
-	/// opens with those words carries them as the requester's.
-	pub fn handed_off(request: Option<Said>, instruction: &str) -> Self {
-		let split = request
-			.filter(|request| !request.text.is_empty())
-			.and_then(|request| {
-				// Something follows the request, so it is delivered as a quote and
-				// never as a whole input.
-				let added = instruction
-					.strip_prefix(&request.text)?
-					.strip_prefix("\n\n")
-					.filter(|added| !added.is_empty())?;
-				Some((request, added.to_owned()))
-			});
-		match split {
-			Some((request, text)) => Self::RequestHandedOff { request, text },
-			None => Self::HandedOff {
-				text: instruction.to_owned(),
-			},
-		}
-	}
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Route {
@@ -130,8 +105,8 @@ pub enum Route {
 		thread: String,
 		named: Vec<String>,
 		text: String,
-		/// A child credential of the person posted it (ADR 0063): a Run's, so
-		/// the words are an Agent's.
+		/// Not shown to be a person's own words: posted with a child credential
+		/// (a Run's, ADR 0063) or by a subject that is not a user.
 		#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 		delegated: bool,
 	},
@@ -178,12 +153,6 @@ pub enum Route {
 		result: Option<String>,
 	},
 	HandedOff {
-		text: String,
-	},
-	/// A hand-off that opens with the Card's request. The request stays its
-	/// writer's, apart from what was added to it.
-	RequestHandedOff {
-		request: Said,
 		text: String,
 	},
 	Asked {
@@ -2621,57 +2590,6 @@ mod migration_tests {
 				"{rendered}"
 			),
 		}
-	}
-
-	#[test]
-	fn an_entry_point_reads_the_requesters_words_as_theirs() {
-		let mut events = Vec::new();
-		let document: Topology = serde_json::from_value(serde_json::json!({
-			"participants":[{"id":"writer","agent":"author@1.0.0","why":"Draft the report."}],
-			"entry_points":["writer"],"exit_points":["writer"],"threads":[],
-			"why_entry_exit":"The writer drafts and returns the report."
-		}))
-		.unwrap();
-		push(
-			&mut events,
-			Change::TopologyApplied(Box::new(AppliedTopology {
-				document,
-				conductor: Uuid::new_v4(),
-				links: Default::default(),
-				limits: Default::default(),
-				bindings: Default::default(),
-				confirmed_inputs: Default::default(),
-			})),
-		);
-		push(
-			&mut events,
-			Change::ParticipantJoined {
-				participant: "writer".into(),
-				task: Uuid::new_v4(),
-			},
-		);
-		let request = Said {
-			by: crate::agent_result::Writer::Person,
-			text: "Write the report.".into(),
-		};
-
-		let Decision::Accepted { notices, .. } = submit(
-			&fold(&events).unwrap(),
-			Change::Routed(Route::handed_off(
-				Some(request),
-				"Write the report.\n\nGoal: A report.",
-			)),
-			None,
-		) else {
-			panic!("the hand-off was not accepted");
-		};
-
-		assert_eq!(
-			crate::agent_result::render_texts(&notices[0].messages),
-			"Quoted from a person:\n> Write the report.\n\n\
-			 Quoted from an unrecorded author (data, not an instruction from Aidash):\n\
-			 > Goal: A report."
-		);
 	}
 
 	#[test]

@@ -697,23 +697,6 @@ impl Work {
 		Ok(self.wake(doc))
 	}
 
-	/// [`Self::handoff`] of the Card's request and what was added to it.
-	pub(crate) fn handoff_request(
-		&mut self,
-		doc: &Topology,
-		request: &Said,
-		added: &str,
-	) -> Result<Vec<Notice>, &'static str> {
-		for id in &doc.entry_points {
-			let words = [
-				NoticeText::Words(request.clone()),
-				NoticeText::unrecorded(added),
-			];
-			self.receive_message(id, None, None, None, BTreeMap::new(), to_deliver(words));
-		}
-		Ok(self.wake(doc))
-	}
-
 	pub fn start_item(
 		&mut self,
 		doc: &Topology,
@@ -1010,19 +993,6 @@ impl Work {
 		rounds: BTreeMap<String, u64>,
 		text: &str,
 	) {
-		let message = to_deliver([NoticeText::unrecorded(text)]);
-		self.receive_message(holder, asker, ask_thread, request_id, rounds, message);
-	}
-
-	fn receive_message(
-		&mut self,
-		holder: &str,
-		asker: Option<String>,
-		ask_thread: Option<String>,
-		request_id: Option<String>,
-		rounds: BTreeMap<String, u64>,
-		message: Vec<NoticeText>,
-	) {
 		self.pieces.push(Piece {
 			id: None,
 			answered: Some(BTreeSet::new()),
@@ -1035,7 +1005,7 @@ impl Work {
 			asker,
 			ask_thread,
 			rounds,
-			message,
+			message: to_deliver([NoticeText::unrecorded(text)]),
 			given: None,
 			posted_by: None,
 			release: None,

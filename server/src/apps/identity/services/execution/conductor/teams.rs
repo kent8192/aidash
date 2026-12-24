@@ -657,22 +657,10 @@ async fn conduct_inner(
 		let queue_tasks =
 			work_queues::handoff_sources(access, f, &mut state, run, task, text, key).await?;
 		let dispatch = if routed {
-			// An instruction that opens with a top-level Card's request passes
-			// the requester's words on as theirs. A planned Subnode's Task
-			// records its owner, but its description is the Conductor's, and a
-			// Card from another Node holds what that Node sent.
-			let request = if run.is_local(f.config.deployment.as_str())
-				&& text.starts_with(&task.description)
-				&& link_root(access, task.thread_id).await?.is_none()
-			{
-				Some(task.requester_words())
-			} else {
-				None
-			};
 			let mut notices: Vec<Notice> = state
 				.change(
 					&mut **access.tx,
-					JournalChange::Routed(Route::handed_off(request, text)),
+					JournalChange::Routed(Route::HandedOff { text: text.into() }),
 					format!("{}:{key}:handoff", run.id),
 				)
 				.await?
@@ -4677,7 +4665,7 @@ pub(crate) async fn requester_note(
 		.filter_map(|word| word.strip_prefix('@').map(str::to_owned))
 		.collect();
 	// A Run posts with a child credential under its person's name.
-	let delegated = !crate::apps::identity::services::person::is_person(access).await?;
+	let delegated = !crate::apps::identity::services::person::wrote_as_person(access).await?;
 	let (event, mut notices) = state
 		.append(
 			&mut **access.tx,
