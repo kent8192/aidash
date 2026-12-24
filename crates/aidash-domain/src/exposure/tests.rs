@@ -1,4 +1,5 @@
 use super::*;
+use crate::tool::KnowledgeRefusal;
 use crate::{
 	context::{Context, ContextUsage},
 	registry::bindings::{BindingOrigin, Narrowing, ResolvedBinding, ResolvedDefinition},
@@ -365,11 +366,15 @@ fn load_rejects_unknown_changed_and_over_budget_capabilities_without_eviction() 
 	let state = ExposureState::default();
 	assert_eq!(
 		load(&budget, &catalog, &state, "missing", "sha256:x", 1),
-		Err(Error::Invalid("UNKNOWN_CAPABILITY".into()))
+		Err(Error::ToolRefused(
+			KnowledgeRefusal::CapabilityUnknown.boxed()
+		))
 	);
 	assert_eq!(
 		load(&budget, &catalog, &state, "first", "sha256:stale", 1),
-		Err(Error::Invalid("CAPABILITY_CHANGED".into()))
+		Err(Error::ToolRefused(
+			KnowledgeRefusal::CapabilityChanged.boxed()
+		))
 	);
 	let digest = capability(&catalog, "first").digest.clone();
 	let loaded = load(&budget, &catalog, &state, "first", &digest, 3).unwrap();
@@ -386,15 +391,22 @@ fn load_rejects_unknown_changed_and_over_budget_capabilities_without_eviction() 
 
 	let second = capability(&catalog, "second");
 	let refused = load(&budget, &catalog, &state, "second", &second.digest, 4).unwrap();
-	assert_eq!(refused["error"], "EXPOSURE_BUDGET_EXCEEDED");
-	assert_eq!(refused["budget"], budget.schema_bytes);
+	assert_eq!(refused["status"], "refused");
 	assert_eq!(
-		refused["required"],
+		refused["refusal"]["knowledge"]["reason"],
+		"capability_budget"
+	);
+	let refusal = &refused["refusal"]["knowledge"];
+	assert_eq!(refusal["budget"], budget.schema_bytes);
+	assert_eq!(
+		refusal["required"],
 		budget.schema_bytes + second.definition_bytes
 	);
 	assert!(refused.get("exposure_update").is_none());
+	let exposed: serde_json::Value =
+		serde_json::from_str(refusal["exposed"].as_str().unwrap()).unwrap();
 	assert!(
-		refused["exposed"]
+		exposed
 			.as_array()
 			.unwrap()
 			.iter()
@@ -469,11 +481,15 @@ fn eager_capabilities_can_be_unloaded_and_reloaded() {
 	);
 	assert_eq!(
 		unload(&catalog, &state, "thread_read"),
-		Err(Error::Invalid("MANDATORY_EXPOSURE".into()))
+		Err(Error::ToolRefused(
+			KnowledgeRefusal::CapabilityMandatory.boxed()
+		))
 	);
 	assert_eq!(
 		unload(&catalog, &state, "missing"),
-		Err(Error::Invalid("UNKNOWN_CAPABILITY".into()))
+		Err(Error::ToolRefused(
+			KnowledgeRefusal::CapabilityUnknown.boxed()
+		))
 	);
 	let output = unload(&catalog, &state, "lookup").unwrap();
 	assert_eq!(
@@ -921,7 +937,9 @@ fn describe_returns_detail_and_accounting() {
 	assert_eq!(described["identity"]["registry"]["id"], "lookup");
 	assert_eq!(
 		describe(&catalog, &DeferredBudgets::default(), "missing"),
-		Err(Error::Invalid("UNKNOWN_CAPABILITY".into()))
+		Err(Error::ToolRefused(
+			KnowledgeRefusal::CapabilityUnknown.boxed()
+		))
 	);
 }
 

@@ -554,7 +554,9 @@ pub(crate) async fn allow_download(
 	)
 	.await?;
 	if delivered && attachment.object_id.is_none() {
-		return Err(crate::Error::Forbidden);
+		return Err(crate::Error::Internal(
+			"a completion attachment has no stored object".into(),
+		));
 	}
 	Ok(AllowedDownload {
 		bytes: AttachmentBytes::of(&lease.access_mut().identity.tenant, &attachment)?,

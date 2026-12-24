@@ -595,9 +595,11 @@ fn tool_events(run: &Run) -> Vec<(String, String, Value)> {
 	run.context
 		.events()
 		.filter_map(|event| match event {
-			ContextEvent::Tool { call, result, .. } => {
-				Some((call.id.clone(), call.name.clone(), result.clone()))
-			}
+			ContextEvent::Tool { call, result, .. } => Some((
+				call.id.clone(),
+				call.name.clone(),
+				common::tool_receipt(result),
+			)),
 			_ => None,
 		})
 		.collect()
@@ -754,7 +756,11 @@ async fn model_response_reads_run_as_one_batch_and_are_adopted_in_call_order(
 		assert!(result["revision"].is_i64(), "{result}");
 		assert!(result["generation"].is_i64(), "{result}");
 		assert_eq!(
-			journal[index].result.as_ref(),
+			journal[index]
+				.result
+				.as_ref()
+				.map(common::tool_receipt)
+				.as_ref(),
 			Some(result),
 			"the journal holds the adopted result"
 		);
@@ -781,9 +787,7 @@ async fn batched_reads_share_the_working_area_row(
 	runtime: RuntimeFixture,
 	#[future(awt)] scripted_model: ScriptedModel,
 ) {
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-	};
+	use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
 	// Arrange: a Run positioned at a search plus read response. The search page
 	// is JSON-bounded and the read is bounded, so both share one batch.
 	let b = Batching::with_files(runtime, scripted_model, 2, &["東京\n".to_owned()]).await;
@@ -1039,7 +1043,14 @@ async fn a_policy_change_must_wait_for_the_running_batch_and_fence_the_next_one(
 		assert_eq!(id, ids[index]);
 		assert_eq!(journal[index].idempotency_key, keys[index]);
 		assert_eq!(journal[index].status, "COMPLETED");
-		assert_eq!(journal[index].result.as_ref(), Some(result));
+		assert_eq!(
+			journal[index]
+				.result
+				.as_ref()
+				.map(common::tool_receipt)
+				.as_ref(),
+			Some(result)
+		);
 		assert_eq!(result["policy_revision"], before.revision);
 		assert_eq!(result["content"], &text[..64 + 16 * index]);
 	}

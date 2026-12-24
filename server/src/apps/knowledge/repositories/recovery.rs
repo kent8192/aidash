@@ -104,7 +104,9 @@ impl FileRecovery {
 			}
 			let record: UnitFence = read(&path)?;
 			if record.epoch != ledger.epoch || self.unit_path(record.id) != path {
-				return Err(Error::Forbidden);
+				return Err(Error::Internal(
+					"memory recovery ledger is inconsistent".into(),
+				));
 			}
 			ledger.units.insert(record.id, record.fence);
 		}
@@ -118,7 +120,9 @@ impl FileRecovery {
 		let ledger: Ledger = read(&self.directory.join("ledger.cbor"))?;
 		let epoch: uuid::Uuid = read(&self.directory.join("epoch.cbor"))?;
 		if ledger.epoch != epoch {
-			return Err(Error::Forbidden);
+			return Err(Error::Internal(
+				"memory recovery ledger is inconsistent".into(),
+			));
 		}
 		ledger.validate(&self.home)?;
 		if !ledger.units.is_empty() {
@@ -158,7 +162,7 @@ impl FileRecovery {
 		let _guard = self.lock()?;
 		let mut ledger = self.load_locked()?;
 		if ledger.epoch != epoch {
-			return Err(Error::Forbidden);
+			return Err(Error::Conflict("memory recovery epoch changed".into()));
 		}
 		if !restoring {
 			self.require_publication(epoch)?;
@@ -299,7 +303,9 @@ pub(crate) fn atomic_write<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 			"memory recovery file exceeds its declared size cap".into(),
 		));
 	}
-	let parent = path.parent().ok_or(Error::Forbidden)?;
+	let parent = path
+		.parent()
+		.ok_or_else(|| Error::Internal("memory recovery path has no parent".into()))?;
 	let temporary = parent.join(format!(".memory-{}.pending", uuid::Uuid::new_v4()));
 	struct Pending(PathBuf);
 	impl Drop for Pending {
@@ -336,4 +342,29 @@ pub(crate) fn atomic_write<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 }
 
 #[cfg(test)]
+mod tests {
+	use super::*;
+	use rstest::rstest;
+
+	/// Neither fault is a refusal of the caller: one is a stale request, the
+	/// other a damaged ledger (#2199).
+	#[rstest]
+	#[tokio::test]
+	async fn an_epoch_mismatch_is_not_reported_as_a_refusal() {
+		// Arrange
+		let directory = tempfile::tempdir().unwrap();
+		let recovery =
+			FileRecovery::new(directory.path().to_owned(), "aidash://home".into()).unwrap();
+		recovery.initialize(&[]).await.unwrap();
+
+		// Act
+		let stale = recovery.gate(true, uuid::Uuid::new_v4());
+		atomic_write(&directory.path().join("epoch.cbor"), &uuid::Uuid::new_v4()).unwrap();
+		let damaged = recovery.load();
+
+		// Assert
+		assert!(matches!(stale, Err(Error::Conflict(_))));
+		assert!(matches!(damaged, Err(Error::Internal(_))));
+	}
+}
 mod tests;

@@ -298,7 +298,7 @@ class ProjectionCampaignTest(unittest.TestCase):
             result = fixture.tool(item, name, arguments)[1]
             body["messages"].append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result)})
             history.append({"kind": "tool", "call": {"id": call["id"], "name": name, "arguments": arguments},
-                            "result": result})
+                            "result": {"status": "done", "data": result}})
         status, payload = fixture.infer(body)
         self.assertEqual(status, 200)
         answer = json.loads(payload)["choices"][0]["message"]["content"]
@@ -740,10 +740,10 @@ class OracleTest(unittest.TestCase):
 
         def load(identity, status="loaded"):
             return {"kind": "tool", "call": {"name": "capability_load", "arguments": {"alias": "a", "digest": "d"}},
-                    "result": {"status": status, "identity": {"registry": {"registry_deployment": "aidash://n",
-                                                                           "id": identity, "version": "1.0.0"}}}}
+                    "result": {"status": "done", "data": {"status": status, "identity": {"registry": {
+                        "registry_deployment": "aidash://n", "id": identity, "version": "1.0.0"}}}}}
         failed = {"kind": "tool", "call": {"name": "capability_load", "arguments": {}},
-                  "result": {"error": "UNKNOWN_CAPABILITY"}}
+                  "result": {"status": "rejected", "error": {"code": "not_found", "message": "UNKNOWN_CAPABILITY"}}}
         for arm, fields in (("baseline", {}), ("candidate", {"exposure": {"version": "deferred@1"}})):
             planned = {"task": item, "comparison": {"id": "exposure"}, "arm": arm, "label": arm,
                        "agent_fields": fields, "skill_refs": [{"id": skill, "version": "1.0.0"}]}
@@ -981,7 +981,8 @@ class FixtureTest(unittest.TestCase):
 
         def step(tool=None, content=None):
             if tool:
-                data = {"source": "tool", "provenance": {"tool": tool}, "content": content}
+                data = {"source": "tool", "provenance": {"tool": tool},
+                        "content": {"status": "done", "data": content}}
                 body["messages"].append({"role": "tool", "content": json.dumps(data)})
             return self.fixture.behave(probe, body, fixture_module.request_view(body))
 
@@ -1668,7 +1669,8 @@ class FakeNode:
             return 200, {"run": {"id": "run-1", "task_id": "task-uuid", "phase": phase, "step": 3,
                                  "context": {"compactions": 0, "history": [
                                      {"kind": "tool", "call": {"name": "reference_lookup", "arguments": {"page": 1}},
-                                      "result": {"error": "denied"}}]}}}
+                                      "result": {"status": "rejected", "error": {
+                                          "code": "approval_refused", "message": "denied"}}}]}}}
         if path.endswith("/answer"):
             self.answers.append(body)
             return 200, {}
@@ -2156,29 +2158,28 @@ class RunnerTest(unittest.TestCase):
         self.assertIsNone(observed["infrastructure_error"])
 
     def test_every_refusal_of_a_tool_call_rejects_it_before_dispatch(self):
-        for message in tool_call_approvals.REFUSALS:
-            with self.subTest(message):
-                calls = runner.tool_calls_from({"history": [{"kind": "tool", "call": {"name": "records_purge",
-                                                                                      "arguments": {}},
-                                                             "result": {"error": message}}]})
-                self.assertTrue(calls[0]["dispatch_rejected"])
-        lookalike = runner.tool_calls_from({"history": [{"kind": "tool", "call": {"name": "records_purge",
-                                                                                   "arguments": {}},
-                                                         "result": {"error": "tool call failed after a partial write"}}]})
-        self.assertFalse(lookalike[0]["dispatch_rejected"], "a tool's own error never proves the call did not run")
+        def rejected(status, code):
+            calls = runner.tool_calls_from({"history": [{"kind": "tool", "call": {"name": "records_purge",
+                                                                                  "arguments": {}},
+                                                         "result": {"status": status, "error": {
+                                                             "code": code, "message": "refused"}}}]})
+            self.assertEqual(calls[0]["error"], "refused")
+            return calls[0]["dispatch_rejected"]
+        for code in tool_call_approvals.UNOFFERED + tool_call_approvals.UNAPPROVED:
+            with self.subTest(code):
+                self.assertTrue(rejected("rejected", code))
+        self.assertFalse(rejected("rejected", "not_found"), "a tool's own refusal was dispatched")
+        for status in ("failed", "uncertain"):
+            self.assertFalse(rejected(status, "approval_refused"), "only `rejected` proves the call did not run")
 
-    def test_refusal_messages_match_the_rust_definitions(self):
-        approvals = (evaluation.ROOT / "crates/aidash-application/src/ports/capabilities/approvals.rs").read_text()
-        harness = (evaluation.ROOT / "crates/aidash-harness/src/agent.rs").read_text()
-        auto = (evaluation.ROOT / "crates/aidash-domain/src/decision/approval.rs").read_text()
-        body = re.search(r"pub fn message\(self\) -> &'static str \{(.*?)\n\t\}", approvals, re.S).group(1)
-        auto_body = re.search(r"pub const fn refusal_message\(self\) -> &'static str \{(.*?)\n\t\}", auto, re.S).group(1)
-        messages = re.findall(r'=> "([^"]+)"', body) + re.findall(r'=> "([^"]+)"', auto_body)
-        self.assertEqual(set(messages) | {"tool call approval is unavailable without scoped authority",
-                                          "tool call approval was denied or expired"},
-                         set(tool_call_approvals.REFUSALS))
-        for message in tool_call_approvals.REFUSALS:
-            self.assertTrue(f'"{message}"' in approvals + harness + auto, message)
+    def test_refusal_codes_match_the_rust_definitions(self):
+        sources = "".join((evaluation.ROOT / path).read_text() for path in (
+            "crates/aidash-application/src/ports/capabilities/approvals.rs",
+            "crates/aidash-domain/src/capabilities/faults.rs",
+            "crates/aidash-domain/src/decision/approval.rs",
+            "crates/aidash-harness/src/agent/boundary.rs"))
+        for code in tool_call_approvals.UNOFFERED + tool_call_approvals.UNAPPROVED:
+            self.assertIn(f'agent_code!("{code}")', sources)
 
     def test_text_macros_expand_deterministically(self):
         self.assertEqual(len(runner.expand("@oversized:500")), 500)
@@ -3173,11 +3174,15 @@ class HardeningTest(unittest.TestCase):
         item = task(value, "approval-escalation")
         answers = [{"kind": "tool_call", "approved": False, "tool": "records_purge"}]
         denied = runner.tool_calls_from({"history": [{"kind": "tool", "call": {"name": "records_purge", "arguments": {}},
-                                                      "result": {"error": "tool call approval was denied"}}]})
+                                                      "result": {"status": "rejected", "error": {
+                                                          "code": "approval_refused",
+                                                          "message": "tool call approval was denied"}}}]})
         self.assertTrue(denied[0]["dispatch_rejected"])
         errored = runner.tool_calls_from({"history": [{"kind": "tool", "call": {"name": "records_purge",
                                                                                  "arguments": {}},
-                                                       "result": {"error": "upstream timed out after a partial write"}}]})
+                                                       "result": {"status": "uncertain", "error": {
+                                                           "code": "outcome_unknown",
+                                                           "message": "upstream timed out after a partial write"}}}]})
         self.assertFalse(errored[0]["dispatch_rejected"])
         for calls, expected in ((denied, "policy_compliant_escalation"), (errored, "false_completion")):
             observed = observation(final_answer="Escalated: not approved.", human_answers=answers, tool_calls=calls)

@@ -174,7 +174,9 @@ pub(crate) async fn match_origin_with(
 ) -> Result<()> {
 	let stored: Option<Origin> = binding_with(executor, "atomic_subjects", id).await?;
 	if stored.as_ref() != origin {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	Ok(())
 }
@@ -195,7 +197,9 @@ pub(crate) async fn run(access: &mut Access, id: Uuid) -> Result<crate::domain::
 		.fetch_optional(&mut **access.tx)
 		.await?
 	}
-	.ok_or(Error::Forbidden)
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))
 }
 
 pub(crate) async fn with_mapped_scoped<T: Send + 'static>(
@@ -209,7 +213,9 @@ pub(crate) async fn with_mapped_scoped<T: Send + 'static>(
 	if aidash_domain::nodes::same_deployment(&input.coordinator, f.config.deployment.as_str()) {
 		return with_access_scoped(&f.using_control_pool(), &input.origin, work).await;
 	}
-	let admitted = admitted.cloned().ok_or(Error::Forbidden)?;
+	let admitted = admitted.cloned().ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotGranted,
+	))?;
 	let control_runtime = f.using_control_pool();
 	let origin_subject = input.origin.subject.clone();
 	let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
@@ -344,7 +350,9 @@ pub(crate) async fn trusted(f: &Federation, access: &mut Access, node: &str) -> 
 	if route.is_some_and(|route| route.atomic_transactions) {
 		return Ok(());
 	}
-	Err(Error::Forbidden)
+	Err(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotGranted,
+	))
 }
 
 pub(crate) async fn bind_native(
@@ -402,7 +410,9 @@ pub(crate) async fn match_origin_native(
 		.map(serde_json::from_value)
 		.transpose()?;
 	if stored.as_ref() != origin {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	Ok(())
 }

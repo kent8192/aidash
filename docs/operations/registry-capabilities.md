@@ -314,12 +314,15 @@ and change only the Run's Exposure set. Identities serialize as
 | `capability_load`     | `alias`, `digest` (from search/describe) | `{"status": "loaded", alias, identity, digest, bytes}`; `{"status": "already_loaded", identity, digest}` for Mandatory exposure, a current Eager binding or a loaded capability                                                                                                                                                                                                                                                                                                                                          |
 | `capability_unload`   | `alias`                                  | `{"status": "unloaded"}`; `{"status": "not_loaded"}` when the capability is not in the Exposure set                                                                                                                                                                                                                                                                                                                                                                                                                      |
 
-| Code                       | Returned by            | Meaning                                                                                         |
-| -------------------------- | ---------------------- | ----------------------------------------------------------------------------------------------- |
-| `UNKNOWN_CAPABILITY`       | describe, load, unload | The alias is not a Discoverable capability of the Run; recoverable tool error                   |
-| `MANDATORY_EXPOSURE`       | unload                 | Mandatory exposure cannot be unloaded; recoverable tool error                                   |
-| `CAPABILITY_CHANGED`       | load                   | The supplied digest is not the capability's current digest; recoverable tool error              |
-| `EXPOSURE_BUDGET_EXCEEDED` | load                   | Ordinary result `{"error", "exposed": [{alias, bytes}], "budget", "required"}`; nothing changes |
+| Code                       | Returned by            | Meaning                                                                                      |
+| -------------------------- | ---------------------- | -------------------------------------------------------------------------------------------- |
+| `capability_unknown`       | describe, load, unload | The alias is not a Discoverable capability of the Run                                        |
+| `capability_mandatory`     | unload                 | Mandatory exposure cannot be unloaded                                                        |
+| `capability_changed`       | load                   | The supplied digest is not the capability's current digest                                   |
+| `exposure_budget_exceeded` | load                   | The message names the bytes needed and the budget; the exposed `[{alias, bytes}]` are quoted |
+
+Each code is the `error.code` of a refused call: nothing changes, and the Run
+continues.
 
 An invalid search cursor is a recoverable tool error. A description is recorded
 whole or not at all: when it would not fit the remaining request budget, with
@@ -350,10 +353,11 @@ binding records it in `unloaded_eager`, and loading it again removes that
 record, so it counts against its budget again.
 
 Loading never evicts. If the capability would raise exposed Tool definitions
-above `schema_bytes`, or resident Skill blocks above `skill_bytes`, the result is
-`EXPOSURE_BUDGET_EXCEEDED`. `exposed` lists the exposed capabilities of the same
-kind with their bytes, `budget` the applicable budget and `required` the bytes
-the load would need. The model must unload something before retrying.
+above `schema_bytes`, or resident Skill blocks above `skill_bytes`, the call is
+refused with `exposure_budget_exceeded`. The message names the bytes the load
+would need and the applicable budget, and the exposed capabilities of the same
+kind are quoted with their bytes. The model must unload something before
+retrying.
 
 ### Skills, authority and placement
 
@@ -366,10 +370,10 @@ returned in Unicode-scalar chunks capped by the `read_bytes` limit, with
 `next_offset` and `truncated`; binary files, including every Registry file
 declared `"encoding": "base64"`, return metadata only. A direct
 Skill's `SKILL.md` is its instruction body, not a packaged file: it is absent
-from `files` and reading it returns `SKILL_FILE_UNAVAILABLE`, so it becomes
+from `files` and reading it returns `skill_file_unavailable`, so it becomes
 resident only through `capability_load` under `skill_bytes`. A stale
-digest returns the recoverable tool error `CAPABILITY_CHANGED` and an unknown
-path returns `SKILL_FILE_UNAVAILABLE`; neither fails the step.
+digest returns the recoverable tool error `capability_changed` and an unknown
+path returns `skill_file_unavailable`; neither fails the step.
 
 Loading never installs a package, grants authority or changes the Binding
 snapshot. Every step still checks current authority and Provider support for
@@ -380,7 +384,7 @@ authorization depends on the target: a Registry Skill requires its configured
 Skill and `skill.use`, and a direct Skill requires the Agent's Skills Core
 capability (see [authorization](../authorization.md#tenant-catalog-and-local-execution)).
 An alias that names no Registry Skill, on an Agent without Skill attachments or
-roots, returns the recoverable `UNKNOWN_CAPABILITY`.
+roots, returns the recoverable `capability_unknown`.
 
 The four capability tools and `skill_asset_read` are exposed to remote Runs.
 Direct Skills are never Discoverable remotely; Registry Skills behave as under

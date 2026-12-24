@@ -2556,16 +2556,13 @@ async fn node_closure_fences_a_participant_snapshot_taken_before_deletion(
 		"a pre-deletion snapshot admitted new work: {admitted:?}"
 	);
 	assert!(
-		matches!(
-			participant::reserve(
+		matches!(&participant::reserve(
 				&a.f,
 				None,
 				&a.address,
 				&common::share(&a.f, &manifest, &a.address).await
 			)
-			.await,
-			Err(Error::Forbidden)
-		),
+			.await, Err(error) if error.is_forbidden()),
 		"a fresh retry must observe the closed Node"
 	);
 	a.cleanup().await;

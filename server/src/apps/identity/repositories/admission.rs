@@ -501,7 +501,9 @@ impl ExecutionAdmissionSession for Admission<'_> {
 			)
 			.await?
 		{
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ThreadNotConducted,
+			));
 		}
 		Ok(thread)
 	}
@@ -663,7 +665,9 @@ pub(crate) async fn persist_grant_in(
 		.await?
 		.is_none()
 		{
-			return Err(crate::Error::Forbidden);
+			return Err(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			));
 		}
 	}
 	let (sql, values) = Query::insert()

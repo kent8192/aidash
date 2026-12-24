@@ -1,5 +1,6 @@
 use super::*;
 use crate::ports::authorization::dashboard::{AccountPolicy, Issuer, Issuers, StatusRecovery};
+use aidash_domain::ForbiddenReason;
 use async_trait::async_trait;
 use rstest::{fixture, rstest};
 use std::{collections::BTreeSet, sync::Mutex};
@@ -292,13 +293,13 @@ impl crate::ports::accounts::Authority for CountingAuthority {
 		Ok(())
 	}
 	async fn origin_binding(&self, _: Uuid) -> Result<aidash_domain::accounts::DurableOrigin> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	}
 	async fn validate_bound_origin(
 		&self,
 		_: &aidash_domain::accounts::DurableOrigin,
 	) -> Result<()> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	}
 }
 
@@ -324,7 +325,7 @@ async fn an_admitted_stream_frame_does_not_ask_the_origin_again_within_t(mut sco
 		authority
 			.account_valid_with(&disabled, crate::ports::accounts::Recheck::WithinT)
 			.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::AccountSuspended))
 	));
 }
 
@@ -476,7 +477,10 @@ async fn login_provisions_personal_tenants_only_for_enabled_accounts(
 		.admit_login(&mut login, &sign_in())
 		.await;
 	if disabled {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::AccountSuspended))
+		));
 		assert_eq!(
 			scope.state.lock().unwrap().trace,
 			["lookup:subject", "register"]
@@ -620,7 +624,7 @@ async fn a_disabled_account_fulfils_no_demo_reservation(mut scope: Scope) {
 		authority(scope.clone())
 			.admit_login(&mut login, &sign_in)
 			.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::AccountSuspended))
 	));
 	assert!(
 		!scope
@@ -681,7 +685,7 @@ async fn removed_binding_login_persists_disable_across_binding_restoration(mut s
 		authority(Arc::new(scope.clone()))
 			.admit_login(&mut login, &sign_in)
 			.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
 	));
 	{
 		let state = scope.state.lock().unwrap();
@@ -693,7 +697,7 @@ async fn removed_binding_login_persists_disable_across_binding_restoration(mut s
 		authority(Arc::new(scope))
 			.admit_login(&mut login, &sign_in)
 			.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::AccountSuspended))
 	));
 }
 
@@ -710,7 +714,7 @@ async fn removed_binding_unknown_login_never_registers_or_contacts_provider(mut 
 		authority(Arc::new(scope.clone()))
 			.admit_login(&mut login, &sign_in)
 			.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
 	));
 	assert!(scope.state.lock().unwrap().trace.is_empty());
 }
@@ -725,7 +729,7 @@ async fn rejected_login_never_registers_an_account(mut scope: Scope) {
 		authority(scope.clone())
 			.admit_login(&mut login, &sign_in())
 			.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::AccountSuspended))
 	));
 	assert_eq!(scope.state.lock().unwrap().trace, ["lookup:subject"]);
 }
@@ -743,7 +747,7 @@ async fn login_cannot_reactivate_a_persisted_disabled_account(scope: Scope) {
 		authority(scope.clone())
 			.admit_login(&mut login, &sign_in())
 			.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::AccountSuspended))
 	));
 	assert_eq!(
 		scope.state.lock().unwrap().trace,
@@ -827,7 +831,7 @@ async fn disabled_restricted_account_disables_identity_and_marks_work_at_a_bound
 	let scope = Arc::new(scope);
 	assert!(matches!(
 		authority(scope.clone()).account_valid(&account).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::AccountSuspended))
 	));
 	assert_eq!(
 		scope.state.lock().unwrap().trace,
@@ -845,7 +849,7 @@ async fn removed_binding_disables_even_a_fresh_identity_before_provider_io(mut s
 	let scope = Arc::new(scope);
 	assert!(matches!(
 		authority(scope.clone()).account_valid(&account).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
 	));
 	assert_eq!(
 		scope.state.lock().unwrap().trace,
@@ -903,7 +907,7 @@ async fn stale_authentication_cannot_create_a_session(mut scope: Scope) {
 		authority(scope.clone())
 			.admit_login(&mut login, &sign_in())
 			.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged))
 	));
 	assert_eq!(scope.state.lock().unwrap().trace, ["lookup:subject"]);
 }

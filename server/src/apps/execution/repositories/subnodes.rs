@@ -55,9 +55,13 @@ pub(crate) async fn require_writable(
 	)
 	.await?
 	{
-		let state: String = row.try_get("state").map_err(|_| crate::Error::Forbidden)?;
+		let state: String = row
+			.try_get("state")
+			.map_err(|_| crate::Error::Internal("a Subnode has no state".into()))?;
 		if state != "active" {
-			return Err(crate::Error::Forbidden);
+			return Err(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			));
 		}
 	}
 	Ok(())
@@ -246,10 +250,12 @@ impl EndScope for NativeCascade<'_> {
 		.await?;
 		rows.into_iter()
 			.map(|row| {
-				let id = row.try_get("id").map_err(|_| crate::Error::Forbidden)?;
+				let id = row
+					.try_get("id")
+					.map_err(|_| crate::Error::Internal("a Subnode row has no id".into()))?;
 				let thread = row
 					.try_get("thread_id")
-					.map_err(|_| crate::Error::Forbidden)?;
+					.map_err(|_| crate::Error::Internal("a Subnode row has no Thread".into()))?;
 				Ok((SubnodeId(id), thread))
 			})
 			.collect()
@@ -391,7 +397,7 @@ impl EndScope for NativeCascade<'_> {
 		})?;
 		let thread: Uuid = row
 			.try_get("thread_id")
-			.map_err(|_| crate::Error::Forbidden)?;
+			.map_err(|_| crate::Error::Internal("a Subnode member row has no Thread".into()))?;
 		crate::apps::execution::repositories::interventions::transition(
 			self.tx,
 			run,

@@ -1,5 +1,6 @@
 //! Authorized local claim and delegation use the same atomic scope for HTTP and workers.
 use crate::{Error, Result, ports::authorization::admission::ExecutionAdmissionSession};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	Task, TaskStatus,
 	external_agent::ExternalAgentSnapshot,
@@ -200,7 +201,10 @@ async fn admit_external_pinned(
 			"External Agent seat entry must be pinned to an exact version".into(),
 		));
 	}
-	let task = scope.task(task_id).await?.ok_or(Error::Forbidden)?;
+	let task = scope
+		.task(task_id)
+		.await?
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	scope.subnode_admission(&task, &seat.entry).await?;
 	let _inherited = super::inherit(scope, task_id).await?;
 	let thread = scope.thread(task.thread_id).await?;
@@ -223,7 +227,7 @@ async fn admit_external_pinned(
 	scope.require(&thread, "thread.read").await?;
 	let entry = scope.executable_entry(&seat.entry).await?;
 	if !scope.active_installation(&entry).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 	}
 	if entry.kind != "external_agent" {
 		return Err(Error::Invalid("executor must be an external_agent".into()));

@@ -155,10 +155,7 @@ impl OpenTask {
 					.await
 					{
 						Ok(delegation) => (200, json!(delegation)),
-						Err(
-							aidash_server::Error::Forbidden
-							| aidash_server::Error::ForbiddenBecause(_),
-						) => (403, Value::Null),
+						Err(aidash_server::Error::ForbiddenBecause(_)) => (403, Value::Null),
 						Err(error) => (500, json!(format!("{error:?}"))),
 					}
 				}

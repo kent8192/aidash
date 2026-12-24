@@ -1,5 +1,5 @@
 //! A logical MCP tool call survives the wire requests and human waits of MRTR.
-use crate::{Error, Result};
+use crate::{Result, tool::outside::mcp::McpFailure};
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -125,7 +125,7 @@ impl RequiredInput {
 				.keys()
 				.any(|id| id.is_empty() || id.len() > 256 || id.chars().any(char::is_control))
 		{
-			return Err(Error::Invalid("MCP_INPUT_INVALID".into()));
+			return Err(McpFailure::InputInvalid.error());
 		}
 		for request in self.requests.values() {
 			match request.method.as_str() {
@@ -135,7 +135,7 @@ impl RequiredInput {
 				"elicitation/create" => {
 					ElicitationRequest::parse(&request.params)?;
 				}
-				_ => return Err(Error::Invalid("MCP_INPUT_UNSUPPORTED".into())),
+				_ => return Err(McpFailure::InputUnsupported.error()),
 			}
 		}
 		Ok(())
@@ -216,7 +216,7 @@ impl CallCheckpoint {
 			return if active.id == id {
 				Ok(active.deadline)
 			} else {
-				Err(Error::Invalid("MCP_INPUT_OVERLAP".into()))
+				Err(McpFailure::InputOverlap.error())
 			};
 		}
 		let remaining = limits
@@ -241,12 +241,12 @@ impl CallCheckpoint {
 			.is_some_and(|input| input.requests.contains_key(id))
 			|| self.responses.contains_key(id)
 		{
-			return Err(Error::Invalid("MCP_INPUT_STALE".into()));
+			return Err(McpFailure::InputStale.error());
 		}
 		if let Some(active) = self.active.take() {
 			if active.id != id {
 				self.active = Some(active);
-				return Err(Error::Invalid("MCP_INPUT_OVERLAP".into()));
+				return Err(McpFailure::InputOverlap.error());
 			}
 			self.waited_millis = self.waited_millis.saturating_add(
 				(now.min(active.deadline) - active.started_at)
@@ -259,10 +259,10 @@ impl CallCheckpoint {
 	}
 	pub fn continue_call(&mut self, limits: InteractionLimits) -> Result<()> {
 		if self.next_input().is_some() || self.active.is_some() {
-			return Err(Error::Invalid("MCP_INPUT_INCOMPLETE".into()));
+			return Err(McpFailure::InputIncomplete.error());
 		}
 		if self.continuation_sends >= limits.continuation_sends {
-			return Err(Error::Invalid("MCP_CONTINUATION_LIMIT".into()));
+			return Err(McpFailure::ContinuationLimit.error());
 		}
 		self.continuation_sends += 1;
 		Ok(())
@@ -284,7 +284,7 @@ pub struct SamplingMessage {
 }
 impl SamplingRequest {
 	pub fn parse(params: &Value, cap: u32) -> Result<Self> {
-		let invalid = || Error::Invalid("MCP_SAMPLING_INVALID".into());
+		let invalid = || McpFailure::SamplingInvalid.error();
 		let input = params
 			.get("messages")
 			.and_then(Value::as_array)
@@ -347,9 +347,9 @@ pub struct ElicitationRequest {
 }
 impl ElicitationRequest {
 	pub fn parse(params: &Value) -> Result<Self> {
-		let invalid = || Error::Invalid("MCP_ELICITATION_INVALID".into());
+		let invalid = || McpFailure::ElicitationInvalid.error();
 		if params.get("mode").is_some_and(|mode| mode != "form") || params.get("url").is_some() {
-			return Err(Error::Invalid("MCP_ELICITATION_URL_UNSUPPORTED".into()));
+			return Err(McpFailure::ElicitationUrlUnsupported.error());
 		}
 		let message = params["message"].as_str().ok_or_else(invalid)?.to_owned();
 		let schema = &params["requestedSchema"];
@@ -460,19 +460,19 @@ impl ElicitationRequest {
 			return Ok(serde_json::json!({"action": action}));
 		}
 		if action != "accept" {
-			return Err(Error::Invalid("MCP_ELICITATION_ANSWER_INVALID".into()));
+			return Err(McpFailure::ElicitationAnswerInvalid.error());
 		}
 		let content = answer
 			.get("content")
-			.ok_or_else(|| Error::Invalid("MCP_ELICITATION_ANSWER_INVALID".into()))?;
+			.ok_or_else(|| McpFailure::ElicitationAnswerInvalid.error())?;
 		let object = content
 			.as_object()
-			.ok_or_else(|| Error::Invalid("MCP_ELICITATION_ANSWER_INVALID".into()))?;
+			.ok_or_else(|| McpFailure::ElicitationAnswerInvalid.error())?;
 		let props = self.schema["properties"]
 			.as_object()
 			.expect("validated form properties");
 		if object.keys().any(|key| !props.contains_key(key)) {
-			return Err(Error::Invalid("MCP_ELICITATION_ANSWER_INVALID".into()));
+			return Err(McpFailure::ElicitationAnswerInvalid.error());
 		}
 		// The boundary's JSON Schema validator checks formats, ranges and enums.
 		Ok(serde_json::json!({"action": "accept", "content": content}))
@@ -566,11 +566,9 @@ mod tests {
 			requests: BTreeMap::new(),
 		})
 		.unwrap();
-		assert!(
-			call.continue_call(limits)
-				.unwrap_err()
-				.to_string()
-				.contains("MCP_CONTINUATION_LIMIT")
+		assert_eq!(
+			McpFailure::of(&call.continue_call(limits).unwrap_err()),
+			Some(McpFailure::ContinuationLimit)
 		);
 		assert_eq!(call.waited_millis, 60_000);
 	}

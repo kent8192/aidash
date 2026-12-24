@@ -3,6 +3,7 @@ use crate::{
 	Error, OutsideTx, Result,
 	ports::registry::workbench::audit::{AuditRepository, with_audit},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	identity::Principal,
 	policy::{Evaluation, Resource},
@@ -25,10 +26,12 @@ pub async fn read(
 	let actor = repository.principal();
 	// Registry audit trails mix in Tenant content: only a Subject reads them (#484).
 	let tenant = match &actor {
-		Principal::DeploymentAdministrator => return Err(Error::Forbidden),
+		Principal::DeploymentAdministrator => {
+			return Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed));
+		}
 		Principal::Subject { tenant, .. } => {
 			if query.tenant.as_ref().is_some_and(|t| t != tenant) {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 			}
 			Some(tenant.clone())
 		}
@@ -52,7 +55,7 @@ pub async fn read(
 				}
 				match scope.authorize_draft(&draft).await {
 					Ok(()) => {}
-					Err(Error::Forbidden | Error::ForbiddenBecause(_)) => continue,
+					Err(Error::ForbiddenBecause(_)) => continue,
 					Err(e) => return Err(e),
 				}
 				items.push(AuditItem {
@@ -117,7 +120,7 @@ pub async fn read(
 	for id in repository.incidents(outside, &reference).await? {
 		let events = match repository.incident_events(outside, id).await {
 			Ok(e) => e,
-			Err(Error::Forbidden | Error::ForbiddenBecause(_)) => continue,
+			Err(Error::ForbiddenBecause(_)) => continue,
 			Err(e) => return Err(e),
 		};
 		for event in events {

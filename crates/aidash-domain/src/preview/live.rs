@@ -4,7 +4,7 @@
 //! The rules here are free of storage, clocks and transports: the Runner starts
 //! the Pod, the server persists the facts and the Preview gateway refreshes the
 //! idle timer, and both ask these functions what the state means.
-use crate::{Error, Result};
+use crate::{Error, Result, capabilities::faults::PodFault};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -321,11 +321,19 @@ impl State {
 
 fn requested_port(port: u16) -> Result<u16> {
 	if port < MINIMUM_PORT {
-		return Err(Error::Invalid(
-			"a Live preview must declare a non-privileged port".into(),
-		));
+		return Err(PodFault::PreviewPortPrivileged.into());
 	}
 	Ok(port)
+}
+
+/// What a start's own arguments must satisfy. A caller checks it before it replaces the
+/// running preview, so a refusal of the arguments has run nothing.
+pub fn admit_start(command: &str, port: u16) -> Result<()> {
+	requested_port(port)?;
+	if command.trim().is_empty() {
+		return Err(PodFault::PreviewCommandEmpty.into());
+	}
+	Ok(())
 }
 
 /// A bounded startup log tail: the last bytes the Runner's Pod wrote, on a

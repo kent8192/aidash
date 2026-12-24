@@ -93,10 +93,13 @@ async fn a_refused_destination_is_an_authority_failure_in_every_rmcp_wrapper() {
 	};
 	assert!(matches!(
 		initialization_error(&initialization),
-		Error::Forbidden
+		Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied)
 	));
 	let call = ServiceError::TransportSend(wrapped(refused_error().await));
-	assert!(matches!(call_error(&call), Error::Forbidden));
+	assert!(matches!(
+		call_error(&call),
+		Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied)
+	));
 }
 
 #[tokio::test]

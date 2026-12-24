@@ -23,7 +23,12 @@ async fn an_origin_outside_the_committed_grant_is_denied_before_dns_resolution()
 			},
 		))
 		.await;
-	assert!(matches!(result, Err(Error::Forbidden)));
+	assert!(matches!(
+		result,
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied
+		))
+	));
 }
 
 #[rstest]
@@ -48,7 +53,12 @@ async fn a_private_dns_answer_is_denied_before_any_http_channel_is_created() {
 			},
 		))
 		.await;
-	assert!(matches!(result, Err(Error::Forbidden)));
+	assert!(matches!(
+		result,
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied
+		))
+	));
 }
 
 #[rstest]

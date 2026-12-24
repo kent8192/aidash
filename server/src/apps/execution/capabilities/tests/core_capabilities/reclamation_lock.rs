@@ -45,7 +45,7 @@ async fn locked_blob_does_not_stop_reclamation_of_other_blobs(
 	.execute(pool)
 	.await
 	.unwrap();
-	let mut owner = pool.begin().await.unwrap();
+	let _owner = pool.begin().await.unwrap();
 	let mut owner =
 		c.f.store
 			.pool

@@ -14,8 +14,10 @@ use crate::apps::{
 	execution::models::subnodes::SubnodeOperationReceipt,
 	workspaces::repositories::topology_requests,
 };
+use aidash_domain::coordination::call::CallRefusal;
+use aidash_domain::coordination::request::RequestRefusal;
 use aidash_domain::{
-	conductor_request::{ItemScope, ProposalTransition, Reply},
+	conductor_request::{ConductorRequestKind, ItemScope, ProposalTransition, Reply},
 	topology::migration::Mode,
 };
 
@@ -36,9 +38,12 @@ impl Disposition {
 		match value.as_str() {
 			Some("continue_item") => Ok(Self::ContinueItem),
 			Some("migrate_item") => Ok(Self::MigrateItem),
-			_ => Err(Error::Invalid(format!(
-				"dispositions[{id}] must be continue_item or migrate_item"
-			))),
+			_ => Err(Error::ToolRefused(
+				CallRefusal::DispositionNotKnown {
+					words: id.to_string(),
+				}
+				.refused(),
+			)),
 		}
 	}
 
@@ -88,9 +93,12 @@ fn group(
 		} = request.origin()
 		else {
 			if dispositions.contains_key(id) {
-				return Err(Error::Invalid(format!(
-					"{id} is not from a Work Queue item, so it takes no disposition."
-				)));
+				return Err(Error::ToolRefused(
+					CallRefusal::DispositionWithoutItem {
+						words: id.to_string(),
+					}
+					.refused(),
+				));
 			}
 			by_change.push(*id);
 			continue;
@@ -110,16 +118,21 @@ fn group(
 		{
 			Some((_, _, chosen, ids)) if *chosen == disposition => ids.push(*id),
 			Some((_, _, chosen, ids)) => {
-				return Err(Error::Refused(format!(
-					"Work Queue item {}/{} (attempt {}) has contradictory dispositions: {} is {} but {} is {}. One item attempt continues or migrates as a whole.",
-					scope.queue,
-					scope.item,
-					scope.attempt,
-					ids[0],
-					chosen.name(),
-					id,
-					disposition.name()
-				)));
+				return Err(Error::ToolRefused(
+					RequestRefusal::ContradictoryDispositions {
+						words: format!(
+							"Work Queue item {}/{} (attempt {}): {} is {} but {} is {}",
+							scope.queue,
+							scope.item,
+							scope.attempt,
+							ids[0],
+							chosen.name(),
+							id,
+							disposition.name()
+						),
+					}
+					.refused(),
+				));
 			}
 			None => items.push((*subnode, scope, disposition, vec![*id])),
 		}
@@ -149,7 +162,12 @@ pub(crate) async fn request_reply(
 	key: &str,
 ) -> Result<Value> {
 	if !binds_requests(run) {
-		return Err(Error::Refused(UNSUPPORTED.into()));
+		return Err(Error::ToolRefused(
+			RequestRefusal::NotSupported {
+				words: UNSUPPORTED.into(),
+			}
+			.refused(),
+		));
 	}
 	let signature = crate::registry::digest(&json!([run.id, "request_reply", input]));
 	let tenant = access.identity.tenant.clone();
@@ -161,7 +179,7 @@ pub(crate) async fn request_reply(
 	let request = parse_id(
 		input["request_id"]
 			.as_str()
-			.ok_or_else(|| Error::Invalid("Name the request_id to reply to.".into()))?,
+			.ok_or_else(|| Error::ToolRefused(CallRefusal::ReplyWithoutRequestId.refused()))?,
 		"request_id",
 	)?;
 	let message = input["message"].as_str().map(str::trim).unwrap_or("");
@@ -245,22 +263,23 @@ impl Resolution {
 		let dispositions_given = !input["dispositions"].is_null();
 		if !binds_requests(run) {
 			if resolves_given || dispositions_given {
-				return Err(Error::Invalid(UNSUPPORTED.into()));
+				return Err(Error::ToolRefused(
+					CallRefusal::RequestsNotSupported {
+						words: UNSUPPORTED.into(),
+					}
+					.refused(),
+				));
 			}
 			return Ok(None);
 		}
 		if dispositions_given && !dispositions_allowed {
-			return Err(Error::Invalid(
-				"dispositions belong to topology_apply: they settle Work Queue item requests."
-					.into(),
+			return Err(Error::ToolRefused(
+				CallRefusal::DispositionsOutsideApply.refused(),
 			));
 		}
 		let resolves = parse_ids(&input["resolves"], "resolves")?;
 		if resolves_given && resolves.is_empty() {
-			return Err(Error::Invalid(
-				"resolves lists the Conductor Requests the change resolves; leave it out to resolve none."
-					.into(),
-			));
+			return Err(Error::ToolRefused(CallRefusal::ResolvesNotChange.refused()));
 		}
 		let ledger = lock(&mut **access.tx, run.thread_id)
 			.await?
@@ -281,14 +300,20 @@ impl Resolution {
 					Error::NotFound(format!("Conductor Request {id} on this Card"))
 				})?;
 				if found.kind() != ConductorRequestKind::TopologyRequest {
-					return Err(Error::Refused(format!(
-						"Conductor Question {id} is not approval for a change: answer it with request_reply, or list it in resolves."
-					)));
+					return Err(Error::ToolRefused(
+						RequestRefusal::NotAnApproval {
+							words: id.to_string(),
+						}
+						.refused(),
+					));
 				}
 				if resolves_given && !resolves.contains(&id) {
-					return Err(Error::Refused(format!(
-						"request names {id}; list it in resolves as well."
-					)));
+					return Err(Error::ToolRefused(
+						RequestRefusal::RequestNotListed {
+							words: id.to_string(),
+						}
+						.refused(),
+					));
 				}
 				if !found.is_open() {
 					return Err(refusal(LedgerRefusal::AlreadyResolved(id)));
@@ -301,10 +326,12 @@ impl Resolution {
 					|open| matches!(open.origin(), RequestOrigin::Person { message: m } if *m == message),
 				) && !resolves.contains(&person.id())
 			{
-				return Err(Error::Refused(format!(
-					"Topology Request message {message} opened {}; list it in resolves as well.",
-					person.id()
-				)));
+				return Err(Error::ToolRefused(
+					RequestRefusal::OpenedRequestNotListed {
+						words: format!("message {message} opened {}", person.id()),
+					}
+					.refused(),
+				));
 			}
 		}
 		let mut dispositions = BTreeMap::new();
@@ -312,15 +339,18 @@ impl Resolution {
 			for (id, value) in given {
 				let id = parse_id(id, "dispositions")?;
 				if !resolves.contains(&id) {
-					return Err(Error::Invalid(format!(
-						"dispositions names {id}, which resolves does not list."
-					)));
+					return Err(Error::ToolRefused(
+						CallRefusal::DispositionNotListed {
+							words: id.to_string(),
+						}
+						.refused(),
+					));
 				}
 				dispositions.insert(id, Disposition::parse(value, id)?);
 			}
 		} else if dispositions_given {
-			return Err(Error::Invalid(
-				"dispositions maps Conductor Request IDs to continue_item or migrate_item.".into(),
+			return Err(Error::ToolRefused(
+				CallRefusal::DispositionsNotMap.refused(),
 			));
 		}
 		let Grouped {
@@ -342,8 +372,8 @@ impl Resolution {
 			// The requester approves an exact plan in Graph View, and that plan
 			// cannot name in-flight items yet, so no approval covers this move
 			// (ADR 0213). It holds for an unchanged document too.
-			return Err(Error::Refused(
-				"The requester decides migrations on this Card, and no approval covers moving an in-flight Work Queue item. Use continue_item.".into(),
+			return Err(Error::ToolRefused(
+				RequestRefusal::ItemMoveNotApproved.refused(),
 			));
 		}
 		Ok(Some(resolution))
@@ -393,13 +423,18 @@ impl Resolution {
 				.map(|request| request.id().to_string())
 				.collect();
 			if !unnamed.is_empty() {
-				return Err(Error::Refused(format!(
-					"Migrating Work Queue item {}/{} (attempt {}) also settles {}; list each in resolves with migrate_item, or answer it first.",
-					scope.queue,
-					scope.item,
-					scope.attempt,
-					unnamed.join(", ")
-				)));
+				return Err(Error::ToolRefused(
+					RequestRefusal::SettlesOtherRequests {
+						words: format!(
+							"Work Queue item {}/{} (attempt {}): {}",
+							scope.queue,
+							scope.item,
+							scope.attempt,
+							unnamed.join(", ")
+						),
+					}
+					.refused(),
+				));
 			}
 			next = next
 				.decide(LedgerCommand::MigrateItem {
@@ -642,16 +677,28 @@ mod tests {
 			(second, Disposition::MigrateItem),
 		]);
 		let refused = group(&ledger, &resolves, &contradictory).unwrap_err();
-		assert!(
-			matches!(&refused, Error::Refused(text) if text.contains("pages/page-1 (attempt 1) has contradictory dispositions")),
-			"{refused:?}"
+		let Error::ToolRefused(refusal) = &refused else {
+			panic!("{refused:?}");
+		};
+		assert_eq!(
+			**refusal,
+			aidash_domain::tool::ReceiptRefusal::Coordination(
+				aidash_domain::coordination::Refusal::Request(
+					RequestRefusal::ContradictoryDispositions {
+						words: format!(
+							"Work Queue item pages/page-1 (attempt 1): {first} is continue_item \
+							 but {second} is migrate_item"
+						),
+					}
+				)
+			)
 		);
 		// An unnamed request of a migrating attempt continues by default, so it
 		// contradicts the explicit migrate_item too.
 		let partial = BTreeMap::from([(second, Disposition::MigrateItem)]);
 		assert!(matches!(
 			group(&ledger, &resolves, &partial),
-			Err(Error::Refused(_))
+			Err(Error::ToolRefused(_))
 		));
 
 		// The same disposition on both groups them; another item stays apart.
@@ -702,7 +749,7 @@ mod tests {
 
 		let refused = resolution(vec![first]).dry_run(&ledger).unwrap_err();
 		assert!(
-			matches!(&refused, Error::Refused(text) if text.contains(&second.to_string())),
+			matches!(&refused, Error::ToolRefused(refusal) if format!("{refusal:?}").contains(&second.to_string())),
 			"{refused:?}"
 		);
 		// Another item's request is not part of the move.

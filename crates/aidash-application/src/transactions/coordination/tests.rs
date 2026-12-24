@@ -1,5 +1,6 @@
 use super::*;
 use crate::ports::transactions::coordination::RecoveryBatch;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::transactions::{CoordinatorState, Isolation, Mutation, Participant};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -47,7 +48,7 @@ impl Failure {
 			Self::Conflict => Error::Conflict("rejected".into()),
 			Self::Invalid => Error::Invalid("rejected".into()),
 			Self::NotFound => Error::NotFound("rejected".into()),
-			Self::Forbidden => Error::Forbidden,
+			Self::Forbidden => Error::ForbiddenBecause(ForbiddenReason::PolicyDenied),
 			Self::Unauthorized => Error::Unauthorized,
 			Self::Pending => Error::TransactionPending,
 			Self::Unknown => Error::Port(Box::new(std::io::Error::other("outcome unknown"))),
@@ -275,7 +276,7 @@ impl CoordinatorRepository for Adapter {
 	async fn issue_authority(&self, _state: &Status, _node: &str) -> Result<()> {
 		self.event("issue")?;
 		if self.state.lock().unwrap().issue_failure {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		Ok(())
 	}

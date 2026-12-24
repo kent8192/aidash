@@ -598,10 +598,12 @@ async fn direct_task_reads_require_delivery_and_current_producer_authority(
 	let reader = finished_run(&f).await;
 	let mut access = f.access().await;
 	access.read_run = Some(reader);
-	assert!(matches!(
-		access.task_read(f.task).await,
-		Err(crate::Error::Forbidden)
-	));
+	assert!(
+		access
+			.task_read(f.task)
+			.await
+			.is_err_and(|error| error.is_forbidden())
+	);
 	assert!(access.own_task_read(f.task).await.unwrap().is_err());
 	deliver(
 		&mut **access.tx,
@@ -618,10 +620,12 @@ async fn direct_task_reads_require_delivery_and_current_producer_authority(
 	f.set_policy(1, Some(("reader", "message.read"))).await;
 	let mut access = f.access().await;
 	access.read_run = Some(reader);
-	assert!(matches!(
-		access.task_read(f.task).await,
-		Err(crate::Error::Forbidden)
-	));
+	assert!(
+		access
+			.task_read(f.task)
+			.await
+			.is_err_and(|error| error.is_forbidden())
+	);
 	access.finish(Ok(())).await.unwrap();
 }
 
@@ -660,8 +664,14 @@ async fn a_revoked_read_is_refused_and_each_denial_is_recorded(
 	let second = fixture.recheck().await;
 
 	// Assert
-	assert!(matches!(first, Err(Error::Forbidden)), "{first:?}");
-	assert!(matches!(second, Err(Error::Forbidden)), "{second:?}");
+	assert!(
+		first.as_ref().is_err_and(|error| error.is_forbidden()),
+		"{first:?}"
+	);
+	assert!(
+		second.as_ref().is_err_and(|error| error.is_forbidden()),
+		"{second:?}"
+	);
 	assert_eq!(
 		fixture
 			.rows(
@@ -2981,7 +2991,10 @@ async fn a_refusal_is_not_blamed_on_a_node_an_earlier_call_found_silent(
 	access.finish(Ok(())).await.unwrap();
 
 	// Assert
-	assert!(matches!(refused, Err(Error::Forbidden)), "{refused:?}");
+	assert!(
+		refused.as_ref().is_err_and(|error| error.is_forbidden()),
+		"{refused:?}"
+	);
 }
 
 /// An authority asks other Nodes inside the distribution lock its transaction
@@ -3223,9 +3236,13 @@ async fn a_grant_producers_silence_counts_only_for_a_viewer_who_can_discover_the
 	producer.access.mark_peer_unavailable(node);
 	assert!(matches!(
 		Box::new(producer)
-			.finish(Err(aidash_application::Error::Forbidden))
+			.finish(Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied
+			)))
 			.await,
-		Err(aidash_application::Error::Forbidden)
+		Err(aidash_application::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied
+		))
 	));
 
 	let mut tally = Tally::new();
@@ -3445,7 +3462,15 @@ async fn what_an_access_is_asked_after_a_check_is_recorded_as_it_is_today(
 
 	// Act: the check ends on every path, a refusal included.
 	let unknown = access.run_for_continuation(Uuid::new_v4()).await;
-	assert!(matches!(unknown, Err(Error::Forbidden)), "{unknown:?}");
+	assert!(
+		matches!(
+			unknown,
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible
+			))
+		),
+		"{unknown:?}"
+	);
 	assert!(access.recheck_owner.is_none());
 	access.run_for_continuation(fixture.run).await.unwrap();
 	assert!(access.recheck_owner.is_none());
@@ -3748,7 +3773,10 @@ async fn a_write_a_subnode_fences_is_checked_afresh_inside_a_check(
 	let repeat = check.decide(&thread, "thread.update").await;
 
 	// Assert
-	assert!(matches!(repeat, Err(Error::Forbidden)), "{repeat:?}");
+	assert!(
+		repeat.as_ref().is_err_and(|error| error.is_forbidden()),
+		"{repeat:?}"
+	);
 }
 
 #[rstest]
@@ -5154,7 +5182,9 @@ async fn drive_rechecks_drop_access_after_a_policy_change_and_after_savepoint_ro
 	access.tx.rollback_to_savepoint("share_file").await.unwrap();
 	assert!(!access.run_reads_visible(fixture.run).await.unwrap());
 	access
-		.finish::<()>(Err(Error::Forbidden))
+		.finish::<()>(Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		)))
 		.await
 		.unwrap_err();
 
@@ -5163,7 +5193,12 @@ async fn drive_rechecks_drop_access_after_a_policy_change_and_after_savepoint_ro
 	let mut revoked = policy(Some(("reader", "node.administer")));
 	revoked["policies"][1]["actions"] = json!(["node.administer", "node.use"]);
 	fixture.replace_policy(2, revoked).await;
-	assert!(matches!(fixture.recheck().await, Err(Error::Forbidden)));
+	assert!(
+		fixture
+			.recheck()
+			.await
+			.is_err_and(|error| error.is_forbidden())
+	);
 	assert_eq!(
 		fixture
 			.rows("action = 'node.use' AND revision = 3 AND NOT coalesced")
@@ -5466,7 +5501,9 @@ async fn same_node_refusals_and_revoked_run_stops_never_enter_the_auxiliary_grou
 		for _ in 0..2 {
 			assert!(matches!(
 				access.require(&resource, "node.administer").await,
-				Err(Error::Forbidden)
+				Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied
+				))
 			));
 		}
 		assert_eq!(
@@ -5476,7 +5513,9 @@ async fn same_node_refusals_and_revoked_run_stops_never_enter_the_auxiliary_grou
 			3
 		);
 		access
-			.finish::<()>(Err(Error::Forbidden))
+			.finish::<()>(Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			)))
 			.await
 			.unwrap_err();
 		let mut revoked = policy(Some(("reader", "node.administer")));
@@ -5485,7 +5524,12 @@ async fn same_node_refusals_and_revoked_run_stops_never_enter_the_auxiliary_grou
 		for _ in 0..2 {
 			let mut access = fixture.worker_access().await;
 			let result = access.recheck_run_reads(fixture.run).await.map(|_| ());
-			assert!(matches!(access.finish(result).await, Err(Error::Forbidden)));
+			assert!(
+				access
+					.finish(result)
+					.await
+					.is_err_and(|error| error.is_forbidden())
+			);
 		}
 		Ok(())
 	})

@@ -1,4 +1,5 @@
 use super::*;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	generation::remote::Ancestor,
 	identity::execution::ExecutionPrincipal,
@@ -141,7 +142,7 @@ impl PeerInspectionScope for Scope {
 		}
 		if self.denied_action.as_deref() == Some(action) {
 			if action == "decision.invoke" {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 			}
 			return Err(crate::authorization::catalog::policy_refusal(
 				"task_delegate",

@@ -305,7 +305,9 @@ pub(crate) struct Records<'a> {
 /// two apart (#813 made a missing definition `NotFound` for local callers only).
 fn hide_missing_definition<T>(result: NativeResult<T>) -> NativeResult<T> {
 	match result {
-		Err(crate::Error::NotFound(_)) => Err(crate::Error::Forbidden),
+		Err(crate::Error::NotFound(_)) => Err(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		)),
 		other => other,
 	}
 }
@@ -445,7 +447,7 @@ where
 			.require(r, action)
 			.await
 			.map_err(|error| match error {
-				crate::Error::Forbidden | crate::Error::ForbiddenBecause(_) => {
+				crate::Error::ForbiddenBecause(_) => {
 					aidash_application::Error::RemoteExecutionRefused(if denied {
 						aidash_domain::federation::execution::Refusal::Policy
 					} else {
@@ -465,10 +467,7 @@ where
 			crate::authorization::catalog::tool_entry(&mut self.access, r, action, "task_delegate")
 				.await,
 		);
-		if matches!(
-			result,
-			Err(crate::Error::Forbidden | crate::Error::ForbiddenBecause(_))
-		) {
+		if matches!(result, Err(crate::Error::ForbiddenBecause(_))) {
 			record_missing_catalog(&mut self.access, r, action).await?;
 		}
 		result.map_err(|error| match error {
@@ -492,10 +491,7 @@ where
 		let result = hide_missing_definition(
 			crate::authorization::catalog::closure_entry(&mut self.access, r, action, users).await,
 		);
-		if matches!(
-			result,
-			Err(crate::Error::Forbidden | crate::Error::ForbiddenBecause(_))
-		) {
+		if matches!(result, Err(crate::Error::ForbiddenBecause(_))) {
 			if self.access.decision_serial != serial {
 				return Err(aidash_application::Error::RemoteExecutionRefused(
 					if self.access.last_policy_explicit_deny {
@@ -546,10 +542,8 @@ where
 			&mut failure,
 		)
 		.await;
-		if matches!(
-			result,
-			Err(crate::Error::Forbidden | crate::Error::ForbiddenBecause(_))
-		) && let Some((reference, serial)) = failure
+		if matches!(result, Err(crate::Error::ForbiddenBecause(_)))
+			&& let Some((reference, serial)) = failure
 		{
 			let reason = if self.access.decision_serial != serial {
 				if self.access.last_policy_explicit_deny {
@@ -954,7 +948,9 @@ impl PeerAdmissionScope for Owned {
 			let snapshot = d.inspection.binding_snapshot.clone();
 			snapshot.validate()?;
 			if snapshot.agent.registry_deployment != node || !snapshot.remote {
-				return Err(crate::Error::Forbidden);
+				return Err(crate::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				));
 			}
 			// The receiver executes the Run, so its own Cache Salt Key decides;
 			// the scoped admission's mapped Tenant salts it.
@@ -1363,7 +1359,9 @@ impl PeerAdmissionRepository for Repository<'_> {
 							record
 						} else {
 							if super::nodes::is_live(&mut **tx, tenant, receiver.as_str()).await? {
-								return Err(crate::Error::Forbidden);
+								return Err(crate::Error::ForbiddenBecause(
+									aidash_domain::ForbiddenReason::NotVisible,
+								));
 							}
 							if crate::apps::identity::serializers::peer_admission::cancel_request(
 								request,
@@ -1374,13 +1372,17 @@ impl PeerAdmissionRepository for Repository<'_> {
 							{
 								return Ok(saved);
 							}
-							return Err(crate::Error::Forbidden);
+							return Err(crate::Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::NotVisible,
+							));
 						};
 						if record.node != receiver.as_str()
 							|| record.source_node != source
 							|| record.grant_id != grant
 						{
-							return Err(crate::Error::Forbidden);
+							return Err(crate::Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::WrongScope,
+							));
 						}
 						cancel_in(tx.as_mut(), tenant, id).await?;
 						record.cancelled = true;
@@ -1404,7 +1406,9 @@ impl PeerAdmissionRepository for Repository<'_> {
 								|| raw.metadata.home_node != source
 								|| raw.metadata.task_id != record.task_id
 							{
-								return Err(crate::Error::Forbidden);
+								return Err(crate::Error::ForbiddenBecause(
+									aidash_domain::ForbiddenReason::WrongScope,
+								));
 							}
 							if !raw.metadata.phase.is_terminal()
 								&& raw.metadata.control != aidash_domain::RunControl::Cancelled

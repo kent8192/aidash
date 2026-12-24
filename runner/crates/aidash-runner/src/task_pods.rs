@@ -34,6 +34,7 @@ use std::{
 	time::{Duration, SystemTime, UNIX_EPOCH},
 };
 pub(crate) use storage::StorageSample;
+pub(crate) use thread_wipe::thread_clears;
 use uuid::Uuid;
 
 fn now() -> u64 {

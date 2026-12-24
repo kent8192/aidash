@@ -92,7 +92,7 @@ pub async fn call_input(
 			Error::RemoteSemantic(reason) if !reason.transient() => error,
 			// A Keyless endpoint the Deployment does not permit (ADR 0036) is
 			// refused, not unavailable.
-			Error::Forbidden | Error::ForbiddenBecause(_) => error,
+			Error::ForbiddenBecause(_) => error,
 			// The Run holds no pin for this provider (#1476): a missing binding,
 			// not an outage, so callers can fall back without retrying.
 			Error::ProviderUnbound { .. } => error,

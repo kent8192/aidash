@@ -47,8 +47,10 @@ pub(crate) async fn post_web_traffic(
 	let traffic = Traffic {
 		prices: store.egress_prices,
 		direction,
-		previous: i64::try_from(previous).map_err(|_| Error::Forbidden)?,
-		cumulative: i64::try_from(cumulative).map_err(|_| Error::Forbidden)?,
+		previous: i64::try_from(previous)
+			.map_err(|_| Error::Internal("the traffic counter is out of range".into()))?,
+		cumulative: i64::try_from(cumulative)
+			.map_err(|_| Error::Internal("the traffic counter is out of range".into()))?,
 		day: now.date_naive(),
 	};
 	// Called while `web_request::send` holds `&mut OutsideTx` on the parent task.
@@ -106,7 +108,9 @@ impl DurableScopes {
 	async fn live(&self, id: &ScopeId) -> aidash_application::Result<ScopeSettings> {
 		let settings = self.authority.current(id).await?;
 		if &settings.id != id {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		Ok(settings)
 	}
@@ -171,7 +175,8 @@ impl DurableScopes {
 			Err(error) => return Err(error.into()),
 		};
 		let id = current.as_ref().map_or(&settings.id, |current| &current.id);
-		let target = i64::try_from(bytes).map_err(|_| Error::Forbidden)?;
+		let target = i64::try_from(bytes)
+			.map_err(|_| Error::Internal("the traffic counter is out of range".into()))?;
 		let now = Utc::now();
 		let (traffic, posted, exhausted) = crate::database::provider_io::run_owner(
 			crate::database::provider_io::run_root(async |outside| {
@@ -209,9 +214,13 @@ impl DurableScopes {
 							)
 						})
 						.transpose()?
-						.ok_or(Error::Forbidden)?;
+						.ok_or(Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::NotVisible,
+						))?;
 						if Some(row.run_id) != settings.run_id {
-							return Err(Error::Forbidden);
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::WrongScope,
+							));
 						}
 						let charged = match direction {
 							Direction::Sent => &mut row.scope_charged_sent,
@@ -304,7 +313,8 @@ impl DurableScopes {
 		day: NaiveDate,
 		service: Option<&str>,
 	) -> Result<()> {
-		let bytes = i64::try_from(bytes).map_err(|_| Error::Forbidden)?;
+		let bytes = i64::try_from(bytes)
+			.map_err(|_| Error::Internal("the refunded byte count is out of range".into()))?;
 		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 			async |outside| {
 				scoped_timed(outside, &self.store.pool, &id.tenant, async |tx| {
@@ -315,10 +325,9 @@ impl DurableScopes {
 							Direction::Sent => &mut row.sent_bytes,
 							Direction::Received => &mut row.received_bytes,
 						};
-						*counter = counter
-							.checked_sub(bytes)
-							.filter(|v| *v >= 0)
-							.ok_or(Error::Forbidden)?;
+						*counter = counter.checked_sub(bytes).filter(|v| *v >= 0).ok_or(
+							Error::Internal("a refund is larger than the recorded usage".into()),
+						)?;
 						ScopeDaily::objects()
 							.save_with_executor(&mut **tx, &row)
 							.await
@@ -408,7 +417,9 @@ async fn locked_state_now(tx: &mut Transaction, id: &ScopeId) -> Result<ScopeSta
 		.map_err(Error::from)
 	})
 	.transpose()?
-	.ok_or(Error::Forbidden)
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))
 }
 async fn locked_connection(
 	tx: &mut Transaction,
@@ -449,9 +460,13 @@ async fn locked_connection(
 		)
 	})
 	.transpose()?
-	.ok_or(Error::Forbidden)?;
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?;
 	if row.run_id != settings.run_id {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	Ok(row)
 }
@@ -624,7 +639,9 @@ impl EgressScopes for CallerTask {
 			}
 		};
 		if admission.service != service {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		// The authority refuses a spent daily allowance or service share before
 		// it writes the request record (#738), so no check here can leave that
@@ -651,7 +668,9 @@ impl EgressScopes for CallerTask {
 							.await
 							.map_err(reinhardt::core::exception::Error::from)?;
 						if !revoked.is_empty() {
-							return Err(Error::Forbidden);
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::AuthorityChanged,
+							));
 						}
 						if accounting::refused(tx, &settings.id, run_id).await? {
 							return Err(Error::Conflict("egress_budget_exhausted".into()));
@@ -672,7 +691,9 @@ impl EgressScopes for CallerTask {
 	) -> aidash_application::Result<ScopeSettings> {
 		let authenticated = self.authority.authenticate(credential).await?;
 		if authenticated.id != settings.id || authenticated.run_id != settings.run_id {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		if let Some(run) = settings.run_id {
 			crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
@@ -710,7 +731,8 @@ impl EgressScopes for CallerTask {
 	) -> aidash_application::Result<()> {
 		let current = self.live(&settings.id).await?;
 		let id = &current.id;
-		let target = i64::try_from(cumulative).map_err(|_| Error::Forbidden)?;
+		let target = i64::try_from(cumulative)
+			.map_err(|_| Error::Internal("the traffic counter is out of range".into()))?;
 		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 			async |outside| {
 				scoped_timed(outside, &self.store.pool, &id.tenant, async |tx| {
@@ -765,13 +787,17 @@ impl EgressScopes for CallerTask {
 						Direction::Sent => &mut row.sent_bytes,
 						Direction::Received => &mut row.received_bytes,
 					};
-					let actual = i64::try_from(cumulative).map_err(|_| Error::Forbidden)?;
+					let actual = i64::try_from(cumulative).map_err(|_| {
+						Error::Internal("the traffic counter is out of range".into())
+					})?;
 					let charged = match direction {
 						Direction::Sent => row.charged_sent,
 						Direction::Received => row.charged_received,
 					};
 					if actual > charged {
-						return Err(Error::Forbidden);
+						return Err(Error::Internal(
+							"more bytes were reported than were charged".into(),
+						));
 					}
 					let traffic = Traffic {
 						prices: self.prices,
@@ -864,7 +890,9 @@ impl EgressScopes for CallerTask {
 								|| row.scope_id != record.scope.scratch_space
 								|| row.run_id != record.run_id
 						}) {
-							return Err(Error::Forbidden);
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::WrongScope,
+							));
 						}
 						let now = Utc::now();
 						let totals = [
@@ -885,7 +913,11 @@ impl EgressScopes for CallerTask {
 								direction,
 								previous,
 								cumulative: i64::try_from(bytes)
-									.map_err(|_| Error::Forbidden)?
+									.map_err(|_| {
+										Error::Internal(
+											"the traffic counter is out of range".into(),
+										)
+									})?
 									.max(previous),
 								day: now.date_naive(),
 							})
@@ -930,18 +962,14 @@ impl EgressScopes for CallerTask {
 							.port(i32::from(record.port))
 							.sent_bytes(sent.cumulative)
 							.received_bytes(received.cumulative)
-							.duration_ms(
-								i64::try_from(record.duration_ms).map_err(|_| Error::Forbidden)?,
-							)
+							.duration_ms(i64::try_from(record.duration_ms).map_err(|_| {
+								Error::Internal("the connection duration is out of range".into())
+							})?)
 							.outcome(record.outcome)
 							.error(record.error)
-							.wait_ms(
-								record
-									.wait_ms
-									.map(i64::try_from)
-									.transpose()
-									.map_err(|_| Error::Forbidden)?,
-							)
+							.wait_ms(record.wait_ms.map(i64::try_from).transpose().map_err(
+								|_| Error::Internal("the connection wait is out of range".into()),
+							)?)
 							.created_at(
 								existing
 									.as_ref()

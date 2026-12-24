@@ -235,10 +235,7 @@ async fn tenant_subject_abort_is_durable_while_recovery_owns_the_lease(
 	#[future] endpoint: EndpointFixture,
 ) {
 	use aidash_server::{Error, transactions::coordinator};
-	use reinhardt::db::orm::execution::convert_values;
-	use reinhardt::query::{
-		Alias, Expr, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
-	};
+	use reinhardt::query::{Alias, Expr, IntoIden, SimpleExpr};
 	// Arrange
 	let app = endpoint.await;
 	let member = crate::endpoint::tenant_subject(&app, "member").await;

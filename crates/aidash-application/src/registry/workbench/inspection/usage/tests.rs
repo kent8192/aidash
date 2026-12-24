@@ -1,5 +1,6 @@
 use super::*;
 use crate::outside_tx::Within;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	policy::Resource,
 	registry::{
@@ -125,7 +126,7 @@ impl InspectionScope for Scope<'_> {
 		if self.0.inspection {
 			Ok(())
 		} else {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		}
 	}
 	async fn effective(&mut self, _: &EntityRef) -> Result<Entry> {
@@ -172,7 +173,7 @@ impl InspectionScope for Scope<'_> {
 			return Err(Error::Internal("authority store unavailable".into()));
 		}
 		if self.0.forbidden == Some(row.id) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		Ok(!self.0.hidden.contains(&row.id))
 	}
@@ -208,7 +209,7 @@ impl InspectionScope for Scope<'_> {
 		if self.0.draft_allowed {
 			Ok(())
 		} else {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		}
 	}
 	async fn test_observations(
@@ -250,7 +251,7 @@ async fn inspection_authority_and_agent_kind_precede_usage(
 	r.kind = kind;
 	let error = inspect(&r, reference()).await.unwrap_err();
 	if !allowed {
-		assert!(matches!(error, Error::Forbidden));
+		assert!(matches!(error, Error::ForbiddenBecause(_)));
 	} else {
 		assert!(matches!(error,Error::NotFound(ref s) if s=="agent version"));
 	}
@@ -313,7 +314,10 @@ async fn a_deployment_administrator_cannot_inspect_a_tenant_agent_version() {
 	r.pages = vec![vec![run(1, 1, "READY")]];
 	let result = inspect(&r, reference()).await;
 	assert!(
-		matches!(result, Err(Error::Forbidden)),
+		matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
+		),
 		"{:?}",
 		result.err()
 	);

@@ -30,7 +30,9 @@ pub trait ExecutionAdmissionSession: ExecutionGrantSession {
 	async fn executable_entry(&mut self, agent: &EntityRef) -> Result<Entry>;
 	/// Resolve an executor selector on the Task's Node before it owns the Task.
 	async fn latest_executor(&mut self, _agent: &EntityRef) -> Result<EntityRef> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 
 	/// A pinned Decider's current entry, once the Run's subject may invoke it on
@@ -79,7 +81,9 @@ pub trait ExecutionAdmissionSession: ExecutionGrantSession {
 		_entry: &Entry,
 		_seat: &aidash_domain::external_agent::ExternalAgentSnapshot,
 	) -> Result<Task> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	async fn claimed_run(&mut self, task: Uuid) -> Result<Uuid>;
 	async fn persist_grant(&mut self, grant: &ExecutionGrant) -> Result<()>;
