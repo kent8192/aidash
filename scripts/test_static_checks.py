@@ -2742,6 +2742,33 @@ class OutsideTxRootsTests(unittest.TestCase):
         for path in fixtures:
             self.assertTrue(any(e.startswith(f"{path}:") for e in errors), (path, errors))
 
+    def test_a_test_root_on_a_task_that_holds_a_token_is_refused(self):
+        tree = self.base_tree()
+        tree.write(
+            "server/src/apps/worker/tests.rs",
+            "impl Store for Fake {\n"
+            "    async fn create(&self, _outside: &mut aidash_application::OutsideTx) {\n"
+            "        crate::database::test_root(async |outside| self.put(outside).await).await\n"
+            "    }\n"
+            "    async fn elsewhere(&self, _outside: &mut OutsideTx) {\n"
+            "        tokio::spawn(test_root(async |outside| put(outside).await)).await\n"
+            "    }\n"
+            "}\n"
+            "async fn helper(work: impl AsyncFnOnce(&mut OutsideTx)) { test_root(work).await }\n"
+            "async fn nested() {\n"
+            "    test_root(async |_| {\n"
+            "        test_root(async |_| {}).await\n"
+            "    }).await;\n"
+            "    test_root(async |_| {}).await;\n"
+            "}\n",
+        )
+        errors = static_checks.check_outside_tx_roots(tree.root, run_root_sites={})
+        self.assertEqual(
+            [e.split(": ")[0] for e in errors],
+            ["server/src/apps/worker/tests.rs:3", "server/src/apps/worker/tests.rs:12"],
+            errors,
+        )
+
     def test_a_test_root_is_refused_outside_tests_and_fixtures(self):
         tree = self.base_tree()
         call = "async fn f() { crate::database::test_root(async |_| {}).await; }\n"
