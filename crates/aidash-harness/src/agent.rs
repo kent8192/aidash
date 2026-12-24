@@ -479,6 +479,9 @@ impl<'a> Executor<'a> {
 		result: AgentResult,
 	) -> Result<()> {
 		let mut output = boundary::sealed(at.answer(result), false, boundary::waited(run))?;
+		// A record of this call, where there is one, holds its result alone. The
+		// warning of the Repeat Pause is Aidash's remark beside it, added once,
+		// as the result is adopted in call order.
 		let observed = boundary::observe(run, call, &output);
 		observed.note(&mut output);
 		let window = run.state.tool()?.request_window;
@@ -999,9 +1002,7 @@ impl<'a> Executor<'a> {
 			});
 			let result = match sealed {
 				Ok(output) => {
-					let counted = Recorded::read(&output)
-						.and_then(Recorded::repeat_code)
-						.is_some();
+					let counted = boundary::counted(&output);
 					match store
 						.finish_tool_result(run, token, &key, &output, counted)
 						.await
@@ -1093,6 +1094,8 @@ impl<'a> Executor<'a> {
 				tools,
 				dispatched_before[offset],
 			)?;
+			// The record finished above holds the call's result alone; the warning
+			// of the Repeat Pause is added here, once, in call order.
 			let observed = boundary::observe(run, call, &output);
 			observed.note(&mut output);
 			if observed.observation.is_some() {
@@ -5266,9 +5269,7 @@ impl<'a> Executor<'a> {
 				// What the record holds is what happened; only this attempt's refusal
 				// can be about an earlier one.
 				let after_dispatch = at.dispatched && (invoked_again || matches!(outcome, Outcome::Refused(_)));
-				let mut output = outcome.envelope(tool.as_ref(), contract.replay_safe(), waiting, boundary::waited(run), run, &tools, after_dispatch)?;
-				let observed = boundary::observe(run, call, &output);
-				observed.note(&mut output);
+				let output = outcome.envelope(tool.as_ref(), contract.replay_safe(), waiting, boundary::waited(run), run, &tools, after_dispatch)?;
 				let mut anchor = None;
 				let mut selection = contract.behavior.model_media_selection(&call.arguments, outcome.data().unwrap_or(&Value::Null))?;
 				if matches!(selection, Some(aidash_domain::media::ModelMedia::ScratchImage(_))) {
@@ -5486,7 +5487,7 @@ impl<'a> Executor<'a> {
 						))
 					});
 				if !reraised && invocation.status != "COMPLETED" && run.state.tool()?.connection.as_ref().is_none_or(|state|state.cause.is_none()) {
-					let stored = store.finish_tool_result(run, token, &key, &output, observed.counted).await?;
+					let stored = store.finish_tool_result(run, token, &key, &output, boundary::counted(&output)).await?;
 					if boundary::is_journal_query(&stored) {
 						store.acknowledge_journal_query(outside, run).await?;
 					}
@@ -5689,6 +5690,10 @@ impl<'a> Executor<'a> {
 				}
 				// The event holds what was added after storage, and says how the call stands now.
 				let mut output = outcome.envelope(tool.as_ref(), contract.replay_safe(), !matches!(framework, ToolContinuation::Continue), boundary::waited(run), run, &tools, after_dispatch)?;
+				// Only an adopted result is observed: a call that waits, or is handed
+				// to another step to answer, has not ended. The record holds the
+				// result without the warning added here.
+				let observed = boundary::observe(run, call, &output);
 				observed.note(&mut output);
 				let repeat_observation = observed.observation;
 				let receipt = outcome.data().unwrap_or(&output).clone();

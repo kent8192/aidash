@@ -2123,6 +2123,70 @@ async fn sequential_calls_between_reads_break_the_batch() {
 	assert_eq!(adopted(&run), expected(&results));
 }
 
+/// The record holds what the call returned. The warning of the Repeat Pause is
+/// Aidash's remark beside the adopted result, so a worker that stops after
+/// finishing the record and before saving the cursor adds it once, and counts once.
+#[rstest]
+#[case::one_after_the_other(1)]
+#[case::in_one_batch(2)]
+#[tokio::test]
+async fn a_replayed_adoption_warns_once_and_the_third_equal_refusal_pauses(
+	#[case] parallelism: usize,
+) {
+	// Arrange: three equal reads, each refused.
+	let lab = Lab::new(|_, _| async { Err(Error::NotFound("file unavailable".into())) }.boxed());
+	let (bench, mut run) = bench(
+		&lab,
+		&["file_read"; 3],
+		parallelism,
+		Some(ToolSlots::new(parallelism)),
+	);
+	let calls = &mut run.state.tool_mut().unwrap().response.tool_calls;
+	let arguments = calls[0].arguments.clone();
+	for call in calls {
+		call.arguments = arguments.clone();
+	}
+	if parallelism == 1 {
+		advance(&bench, &mut run).await.unwrap();
+	}
+	// Act: the step that adopts the second refusal loses its save, then runs again.
+	let mut lost = run.clone();
+	advance(&bench, &mut lost).await.unwrap();
+	if parallelism > 1 {
+		run = bench.admitted_run();
+	}
+	// Only the second case adopts the two calls as a batch.
+	assert_eq!(bench.admitted().len(), usize::from(parallelism > 1));
+	advance(&bench, &mut run).await.unwrap();
+	// Assert
+	let remarks = |run: &Run| -> Vec<bool> {
+		run.context
+			.events()
+			.filter_map(|event| match event {
+				ContextEvent::Tool { result, .. } => Some(
+					result["notice"]
+						.as_str()
+						.is_some_and(|notice| notice.contains("pause this Run")),
+				),
+				_ => None,
+			})
+			.collect()
+	};
+	assert_eq!(remarks(&run), [false, true]);
+	for index in 0..2 {
+		let (status, record) = bench.status(&key(&run, index));
+		assert_eq!(status, "COMPLETED");
+		let record = record.expect("finished record");
+		assert!(record.get("notice").is_none(), "{record}");
+		assert_eq!(lab.attempts(&key(&run, index)), 1);
+	}
+	assert_eq!(run.control, RunControl::Active);
+
+	// The third equal refusal pauses the Run.
+	advance(&bench, &mut run).await.unwrap();
+	assert_eq!(run.control, RunControl::Paused);
+}
+
 /// Bind `aliases` as Registry tools of a `deferred@1` Agent; `eager` ones are
 /// in every request's Exposure set, the rest only after a Load.
 fn deferred(run: &mut Run, aliases: &[&str], eager: &[&str]) {

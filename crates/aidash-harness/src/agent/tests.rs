@@ -11228,11 +11228,11 @@ fn only_consecutive_typed_rejections_cause_a_repeat_pause(mut fixture: Fixture) 
 		json!({"status":"done","data":{"error":"offset must be positive"}}),
 	] {
 		let first = boundary::observe(run, &call, &rejected);
-		assert!(first.counted && first.observation.is_none());
+		assert!(boundary::counted(&rejected) && first.observation.is_none());
 		let mut envelope = other;
 		let observed = boundary::observe(run, &call, &envelope);
 		observed.note(&mut envelope);
-		assert!(!observed.counted && envelope.get("notice").is_none());
+		assert!(!boundary::counted(&envelope) && envelope.get("notice").is_none());
 	}
 	let mut first = rejected.clone();
 	boundary::observe(run, &call, &first).note(&mut first);
