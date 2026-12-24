@@ -384,8 +384,9 @@ async fn queue_locks_yield_to_the_creator_or_a_writable_thread(
 		node: format!("{}/{}", store.deployment, root.node),
 		creator_run_id: creator,
 		creator_task_id: run.task_id,
+		// Only a Conductor's Subnode may have no leader.
 		creator_agent: EntityRef {
-			id: "leader".into(),
+			id: aidash_domain::tool::conductor::ID.into(),
 			version: "1".into(),
 		},
 		leader: None,
