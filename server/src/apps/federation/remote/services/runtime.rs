@@ -1781,7 +1781,7 @@ impl Home {
 	}
 	pub async fn complete(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
+		_outside: &mut aidash_application::OutsideTx,
 		key: &str,
 		completion: &aidash_domain::deliverable::Completion,
 		abandon: &[Uuid],

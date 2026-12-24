@@ -7851,7 +7851,7 @@ impl SubnodeRig {
 				};
 				for name in narrow
 					.iter()
-					.chain(["memory_list", "memory_grep", "memory_read", "memory_amend"])
+					.chain(&["memory_list", "memory_grep", "memory_read", "memory_amend"])
 					.chain(aidash_domain::registry::bindings::SCHEDULE_TOOLS)
 				{
 					if !defaults.contains(&json!(name)) {

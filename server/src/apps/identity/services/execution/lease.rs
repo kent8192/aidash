@@ -265,6 +265,7 @@ impl WorkerAuthority {
 		self.lease.read().await.identity().tenancy()
 	}
 
+	#[cfg(test)]
 	pub(in crate::apps::identity) async fn is_held(&self) -> bool {
 		self.lease.read().await.is_held()
 	}
@@ -495,7 +496,7 @@ impl WorkerAuthority {
 
 	/// End the step's lease before work that holds no transaction; whether it was
 	/// held, for [`Self::rejoin`].
-	pub(in crate::apps::identity) async fn release(&self) -> Result<bool> {
+	pub(crate) async fn release(&self) -> Result<bool> {
 		self.lease.write().await.release().await
 	}
 

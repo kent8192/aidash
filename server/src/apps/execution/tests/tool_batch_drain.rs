@@ -368,7 +368,7 @@ impl ExecutionEnvironment for DelayedBatchEnv<'_, '_> {
 
 	async fn summary_dependencies_current(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		dependencies: &aidash_domain::context::summary::SummaryDependencies,
 	) -> Result<bool> {

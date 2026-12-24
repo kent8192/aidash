@@ -406,7 +406,7 @@ impl super::StepAuthority {
 	/// `task_plan_read` preparation (`plan::view`) under the Run's lease,
 	/// excluding tool dispatch and receipt persistence.
 	#[doc(hidden)]
-	pub async fn plan_view(&self, f: &Federation, run: &Run) -> Result<serde_json::Value> {
+	pub async fn plan_view(&self, _f: &Federation, run: &Run) -> Result<serde_json::Value> {
 		let mut call = test_root(async |outside| self.0.call(outside).await).await?;
 		let result = Box::pin(conductor::plan::view(call.access_mut()?, run.thread_id)).await;
 		Ok(serde_json::to_value(call.end(result).await?)?)

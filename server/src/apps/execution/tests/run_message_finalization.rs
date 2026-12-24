@@ -1335,10 +1335,15 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 	assert_eq!(saved.state.tool().unwrap().abandoning, abandoning);
 	if task_already_failed {
 		// Simulate the worker stopping after committing the Task's message.
-		let result = Home::new(f.clone(), leased)
-			.complete(&key, &completion, &[child.id])
-			.await
-			.unwrap();
+		let result = aidash_server::database::run_owner(aidash_server::database::run_root(
+			async |outside| {
+				Home::new(f.clone(), leased)
+					.complete(outside, &key, &completion, &[child.id])
+					.await
+			},
+		))
+		.await
+		.unwrap();
 		assert!(result.failed());
 		assert_eq!(
 			aidash_server::database::test_root(async |outside| f
@@ -2031,13 +2036,17 @@ async fn channel_messages_a_local_run_publishes_record_that_run(
 	let run = created.agent_run;
 
 	// Act: the agent publishes through the channel, not as its response.
-	Home::new(f.clone(), run.clone())
-		.message(
-			&format!("{}:channel-message", run.id),
-			"published through the channel",
-		)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		Home::new(f.clone(), run.clone())
+			.message(
+				outside,
+				&format!("{}:channel-message", run.id),
+				"published through the channel",
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 
 	// Assert: its citations can bind to the publishing Run.
 	let messages = aidash_server::database::test_root(async |outside| {
@@ -2074,17 +2083,28 @@ async fn a_message_key_replayed_for_another_run_is_rejected(
 		common::start_research_handoff(&f, &token, "Other Run", "Publish", "Publish").await;
 	let other = second.agent_run;
 	let key = format!("{}:channel-message", run.id);
-	Home::new(f.clone(), run.clone())
-		.message(&key, "published once")
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		Home::new(f.clone(), run.clone())
+			.message(outside, &key, "published once")
+			.await
+	}))
+	.await
+	.unwrap();
 
 	// Act: the same Run replays it, then another Run reuses the key.
-	let replayed = Home::new(f.clone(), run.clone())
-		.message(&key, "published once")
+	let replayed =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			Home::new(f.clone(), run.clone())
+				.message(outside, &key, "published once")
+				.await
+		}))
 		.await;
-	let reused = Home::new(f.clone(), other)
-		.message(&key, "published once")
+	let reused =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			Home::new(f.clone(), other)
+				.message(outside, &key, "published once")
+				.await
+		}))
 		.await;
 
 	// Assert: only the publishing Run's replay is the same message.

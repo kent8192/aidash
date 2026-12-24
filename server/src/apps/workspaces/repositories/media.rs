@@ -818,10 +818,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 						.wav_rendition_handle(thread, &meta, att_sel.message_id)
 						.await;
 						if let Some(render) = render {
-							match authority
-								.render_media(outside, call, store, run, render)
-								.await
-							{
+							match authority.render_media(outside, call, store, render).await {
 								Ok(()) => continue,
 								// The recording's bytes or its row are gone.
 								Err(crate::Error::NotFound(_)) => {
