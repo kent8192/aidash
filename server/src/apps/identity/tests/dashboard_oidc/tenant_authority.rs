@@ -2587,7 +2587,8 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 	let advance_call = |run: Uuid, name: &'static str| {
 		let (t, f, worker) = (&t, &f, &worker);
 		async move {
-			let finished = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+			// Only a Run that never ends may reach this; one step can take 20 s on a busy Mac.
+			let finished = tokio::time::timeout(std::time::Duration::from_secs(120), async {
 				let mut decided = None;
 				loop {
 					let current = f.store.run(&TEST_FIXTURE, run).await.unwrap();
