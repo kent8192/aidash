@@ -886,7 +886,7 @@ test("a person resumes or closes a Breaker Hold beside the queue limit", async (
   };
   await editQueue();
   const hold = page.getByRole("group", { name: "Breaker Hold" });
-  await expect(hold).toContainText("Missing output");
+  await expect(hold).toContainText("Circuit breaker tripped after");
   // The limit beside it reaches the same queue route.
   await page.getByLabel("Max concurrency").fill("2");
   await page.getByLabel("Max concurrency").blur();
