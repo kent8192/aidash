@@ -1328,6 +1328,11 @@ mod stint_rebase;
 mod wait_release;
 mod wipe;
 
+/// One observation poll, on a root of its own.
+async fn poll(store: &Store) -> Result<()> {
+	test_root(async |outside| observations::poll(outside, store).await).await
+}
+
 /// Run the Materializer until no command is due, and the Folds its trees
 /// unblock, as their workers would.
 pub(super) async fn settle_trees(store: &Store) {

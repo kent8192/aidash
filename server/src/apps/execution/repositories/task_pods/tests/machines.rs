@@ -959,13 +959,13 @@ async fn a_new_runner_boot_with_a_complete_snapshot_reaches_the_same_slot(
 		})
 	};
 	*reply.lock().unwrap() = snapshot(Uuid::new_v4(), 7);
-	observations::poll(&rig.store).await.unwrap();
+	poll(&rig.store).await.unwrap();
 	let before = rig.slot(layer).await;
 	assert_eq!(before.pod.as_ref().unwrap().state, PodState::Running);
 	assert_eq!(before.layer.claim_uid.as_deref(), Some("claim-1"));
 	// The Runner restarts: a new boot, a cursor from zero, the same objects.
 	*reply.lock().unwrap() = snapshot(Uuid::new_v4(), 1);
-	observations::poll(&rig.store).await.unwrap();
+	poll(&rig.store).await.unwrap();
 	let after = rig.slot(layer).await;
 	assert_eq!(after.layer, before.layer);
 	assert_eq!(after.checkpoints, before.checkpoints);

@@ -32,11 +32,7 @@ pub async fn synchronize(
 		Ok(())
 	}
 }
-pub async fn run(
-	outside: &mut aidash_application::OutsideTx,
-	runtime: Federation,
-	mut stopping: watch::Receiver<bool>,
-) -> Result<()> {
+pub async fn run(runtime: Federation, mut stopping: watch::Receiver<bool>) -> Result<()> {
 	loop {
 		if *stopping.borrow() {
 			return Ok(());

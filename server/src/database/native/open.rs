@@ -60,15 +60,6 @@ impl<'o, T> Open<'o, T> {
 		Ok(Self { outside, work })
 	}
 
-	/// Like [`Self::with`], for an opener that may find nothing to open.
-	pub(crate) async fn with_some(
-		outside: &'o mut OutsideTx,
-		open: impl AsyncFnOnce() -> Result<Option<T>>,
-	) -> Result<Option<Self>> {
-		let Open { outside, work } = Open::with(outside, open).await?;
-		Ok(work.map(|work| Self { outside, work }))
-	}
-
 	/// Like [`Self::with`], for an opener that also works on the token before it
 	/// opens the transaction it returns.
 	pub(crate) async fn lending(

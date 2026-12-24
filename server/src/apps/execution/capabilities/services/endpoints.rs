@@ -1438,7 +1438,6 @@ pub(crate) async fn preview_live_ticket(
 	with_access(outside, &f, actor, async |access| {
 		let mut scope = crate::apps::execution::repositories::previews::Scope {
 			access,
-			store: &f.store,
 			domain: preview.map(|preview| preview.domain.as_str()),
 			public_port: preview.and_then(|preview| preview.public_port),
 			origin: &origin,
@@ -1472,7 +1471,6 @@ pub(crate) async fn handover_ticket(
 	let screen = with_access(outside, &f, actor.clone(), async |access| {
 		let mut scope = Scope {
 			access,
-			store: &f.store,
 			domain: preview.map(|preview| preview.domain.as_str()),
 			public_port: preview.and_then(|preview| preview.public_port),
 			origin: &origin,
@@ -1496,7 +1494,6 @@ pub(crate) async fn handover_ticket(
 	with_access(outside, &f, actor, async |access| {
 		let mut scope = Scope {
 			access,
-			store: &f.store,
 			domain: preview.map(|preview| preview.domain.as_str()),
 			public_port: preview.and_then(|preview| preview.public_port),
 			origin: &origin,
