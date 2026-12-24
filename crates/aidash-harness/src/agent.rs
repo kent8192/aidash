@@ -1096,9 +1096,6 @@ impl<'a> Executor<'a> {
 			// The record finished above holds the call's result alone; the warning
 			// of the Repeat Pause is added here, once, in call order.
 			let observed = boundary::observe(run, call, &output);
-			if observed.observation.is_some() {
-				repeat_observation = observed.observation;
-			}
 			let contract = called.contract();
 			let receipt = outcome.data().unwrap_or(&Value::Null);
 			if contract
@@ -1113,6 +1110,9 @@ impl<'a> Executor<'a> {
 				));
 			}
 			let event = boundary::tool_event(call, output.clone(), &observed, None);
+			if observed.observation.is_some() {
+				repeat_observation = observed.observation;
+			}
 			record_message_read_for(&mut context.message_read_coverage, &contract, &event);
 			let growth = context::tool_event_growth(&context, &event);
 			context.push(event);
@@ -4557,7 +4557,7 @@ impl<'a> Executor<'a> {
 						if holding && run.recovery.held_work_notices < 2 {
 							record_model_turn(run, &result.text, &[])?;
 							run.recovery.held_work_notices += 1;
-							let tools = self.environment.binding_resolver().tools(run).await?;
+							let tools = self.environment.binding_resolver().tools(outside, run).await?;
 							run.context.push(ContextEvent::GoalFeedback {
 								notice: GoalNotice::HoldingWork {
 									tools: offered(run, &tools, &[BuiltinTool::Pass, BuiltinTool::WorkReturn]),
@@ -4598,7 +4598,7 @@ impl<'a> Executor<'a> {
 							if !activity.not_started.is_empty() && !run.recovery.plan_not_started_told {
 								record_model_turn(run, &result.text, &[])?;
 								run.recovery.plan_not_started_told = true;
-								let tools = self.environment.binding_resolver().tools(run).await?;
+								let tools = self.environment.binding_resolver().tools(outside, run).await?;
 								run.context.push(ContextEvent::GoalFeedback {
 									notice: GoalNotice::TasksNotStarted {
 										tasks: activity.not_started.clone(),
@@ -4632,7 +4632,7 @@ impl<'a> Executor<'a> {
 							let keys = home.pending_playbook_omissions(outside).await?;
 							if !keys.is_empty() {
 								record_model_turn(run, &result.text, &[])?;
-								let tools = self.environment.binding_resolver().tools(run).await?;
+								let tools = self.environment.binding_resolver().tools(outside, run).await?;
 								run.context.push(ContextEvent::GoalFeedback {
 									notice: GoalNotice::PlaybookReasonsOwed {
 										keys,
@@ -5149,14 +5149,14 @@ impl<'a> Executor<'a> {
 				// Set when the outcome is not the journal row's own.
 				let mut adopted = None;
 				let invocation = if run.state.tool()?.connection.as_ref().is_some_and(|state|state.refused.is_some()) {
-					adopted = Some(connections::checkpointed(run, &tools, guard).await?);
+					adopted = Some(connections::checkpointed(outside, run, &tools, guard).await?);
 					completed(None)
 				} else if tool.mcp_rounds() {
 					let Some(guard) = guard else { return self.refuse(run, token, call, at, CallError::AuthorityUnavailable).await; };
 					adopted = Some(match self.mcp_call(outside, run, token, mcp::Call { tool: std::sync::Arc::clone(tool), call, key: &key, agent: &agent, guard, visibility }).await {
 						Ok(Some(outcome)) => outcome,
 						Ok(None) => return Ok(()),
-						Err(Error::Connection(_)) => connections::checkpointed(run, &tools, Some(guard)).await?,
+						Err(Error::Connection(_)) => connections::checkpointed(outside, run, &tools, Some(guard)).await?,
 						Err(error) => return Err(error),
 					});
 					completed(None)
@@ -5277,11 +5277,11 @@ impl<'a> Executor<'a> {
 						// After an earlier attempt there is no unexecuted call to wait
 						// with: the refusal is the result, and it offers the request.
 						Err(Error::Connection(cause)) if at.dispatched => {
-							connections::refused(run, &tools, guard, &cause).await?
+							connections::refused(outside, run, &tools, guard, &cause).await?
 						},
 						Err(Error::Connection(cause)) => {
 							self.checkpoint_connection_refusal(run,token,connections::RefusedCall {call,tool:tool.as_ref(),guard,key:&key},cause).await?;
-							connections::checkpointed(run, &tools, guard).await?
+							connections::checkpointed(outside, run, &tools, guard).await?
 						},
 						other => Self::tool_delivery_result(store, run, token, &key, DeliveredTool { name: &call.name, arguments: &call.arguments, index: cursor, replay_safe: contract.replay_safe() }, (other, note)).await?,
 					}
