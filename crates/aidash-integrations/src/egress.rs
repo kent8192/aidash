@@ -1406,8 +1406,7 @@ async fn forward_app_api(
 			Ok(admission) => admission,
 			Err(aidash_application::Error::Unauthorized) => return proxy::auth_required(),
 			Err(
-				aidash_application::Error::Forbidden
-				| aidash_application::Error::ForbiddenBecause(_)
+				aidash_application::Error::ForbiddenBecause(_)
 				| aidash_application::Error::AuthorityRefused(_),
 			) => {
 				return refuse(StatusCode::FORBIDDEN, "app_api_script_only");
