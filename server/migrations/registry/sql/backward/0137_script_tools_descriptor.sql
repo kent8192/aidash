@@ -12,7 +12,7 @@ BEGIN
      OR metadata #>> '{config,transport,transport}' = 'script'
     )
  ) THEN
-  RAISE EXCEPTION 'registry 0136_script_tools_descriptor cannot be reversed: definitions declare script tools'
+  RAISE EXCEPTION 'registry 0137_script_tools_descriptor cannot be reversed: definitions declare script tools'
    USING ERRCODE = '55000';
  END IF;
  original := pg_get_functiondef('public.aidash_descriptor_before_scripts_0136(jsonb)'::regprocedure);

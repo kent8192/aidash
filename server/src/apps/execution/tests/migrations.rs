@@ -1253,9 +1253,9 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(head("registry"), ["0139_script_tools_state"]);
+	assert_eq!(head("registry"), ["0140_script_tools_state"]);
 	assert!(
-		ancestors[&("registry".to_owned(), "0139_script_tools_state".to_owned())].contains(&(
+		ancestors[&("registry".to_owned(), "0140_script_tools_state".to_owned())].contains(&(
 			"registry".to_owned(),
 			"0131_merge_registry_tools_and_keyless_output".to_owned()
 		))
@@ -14123,10 +14123,10 @@ async fn saved_topologies_become_one_task_playbooks(#[future] fresh_database: Mi
 			("registry", "0133_conductor_decision_tools"),
 			("registry", "0134_request_reply"),
 			("registry", "0135_extraction_claims"),
-			("registry", "0136_script_tools_descriptor"),
-			("registry", "0137_script_tools"),
-			("registry", "0138_script_tools_rls"),
-			("registry", "0139_script_tools_state"),
+			("registry", "0137_script_tools_descriptor"),
+			("registry", "0138_script_tools"),
+			("registry", "0139_script_tools_rls"),
+			("registry", "0140_script_tools_state"),
 			("workspaces", "0097_playbooks"),
 			("workspaces", "0098_duty_playbook_halt"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),

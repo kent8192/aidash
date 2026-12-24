@@ -5,8 +5,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0137_script_tools", "registry")
-		.add_dependency("registry", "0136_script_tools_descriptor")
+	Migration::new("0138_script_tools", "registry")
+		.add_dependency("registry", "0137_script_tools_descriptor")
 		// `core_blobs` keeps the dependency bundles.
 		.add_dependency("execution", "0112_content_blobs")
 		.database_only(true)
