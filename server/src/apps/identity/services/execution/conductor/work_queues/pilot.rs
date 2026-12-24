@@ -1530,7 +1530,7 @@ pub(crate) async fn decide_as_person(
 						if own_words {
 							NoticeText::person(decision.reason.as_str().to_owned())
 						} else {
-							NoticeText::agent(decision.reason.as_str().to_owned())
+							NoticeText::unrecorded(decision.reason.as_str().to_owned())
 						},
 					],
 					format!(
