@@ -118,14 +118,13 @@ pub struct Status {
 	pub job_id: Uuid,
 }
 
-/// `drive_copy`, which streams with no transaction open, so it takes the
-/// access. A copy places the Task Pod outside every transaction (ADR 0255
+/// `drive_copy`, which streams with no transaction open, so `access` lends its
+/// token back once the copy is admitted. A copy places the Task Pod outside every transaction (ADR 0255
 /// §4): without `placed`, what its lease's owner places, it hands the
 /// placement back as [`crate::Error::OutsideTransaction`].
 pub(crate) async fn copy(
-	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
-	access: Access,
+	access: crate::database::native::Open<'_, Access>,
 	run: &Run,
 	input: Value,
 	placed: Option<crate::apps::execution::repositories::operations::pods::OutsideDone>,
@@ -134,7 +133,7 @@ pub(crate) async fn copy(
 		Ok(input) => input,
 		Err(error) => return access.finish(Err(error.into())).await,
 	};
-	super::copy::copy(outside, store, access, run, input, placed).await
+	super::copy::copy(store, access, run, input, placed).await
 }
 
 /// `access` lends its token back once it has ended, so the job goes on without it.

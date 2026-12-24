@@ -75,23 +75,54 @@ enum Admission {
 	Answer(Value),
 }
 
+/// `access` ends with the admission and lends its token back for the bytes.
 pub(super) async fn copy(
-	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
-	access: Access,
+	mut access: crate::database::native::Open<'_, Access>,
 	run: &Run,
 	input: Copy,
 	placed: Option<OutsideDone>,
 ) -> Result<Value> {
+	let tenant = access.identity.tenant.clone();
+	let checked = check(store, &mut access, run, &input, placed.as_ref()).await;
+	let (checked, outside) = access.finish_with(checked).await;
 	let mut phases = Phases {
 		store,
-		access: Some(access),
+		checked: Some(checked),
 		run,
 		input,
 		placed,
-		tenant: String::new(),
+		tenant,
 	};
 	three_phases(outside, &mut phases).await
+}
+
+/// What phase 1 decided in the caller's transaction.
+enum Checked {
+	Admission(Admission),
+	/// Writes to the Task Layer are on hold, so the copy is deferred.
+	Held(aidash_application::CapacityPending),
+}
+
+async fn check(
+	store: &Store,
+	access: &mut Access,
+	run: &Run,
+	input: &Copy,
+	placed: Option<&OutsideDone>,
+) -> Result<Checked> {
+	let admitted = match admit(store, access, run, input, placed).await? {
+		Admission::Copy(admitted) => admitted,
+		answer => return Ok(Checked::Admission(answer)),
+	};
+	let tenant = access.identity.tenant.clone();
+	if let Some(pending) = pods::run_storage_write_hold(store, &tenant, &run.metadata()).await? {
+		return Ok(Checked::Held(pending));
+	}
+	// A copy is a read of the Drive file; the read is recorded before a
+	// byte moves.
+	db::record_reads(access, run, [admitted.entry.id]).await?;
+	Ok(Checked::Admission(Admission::Copy(admitted)))
 }
 
 /// The three phases of a copy, apart so their order can be checked without a
@@ -203,8 +234,8 @@ async fn three_phases<P: CopyPhases>(
 
 struct Phases<'a> {
 	store: &'a Store,
-	/// The caller's access, used and finished by phase 1.
-	access: Option<Access>,
+	/// What the caller's transaction decided, taken by phase 1.
+	checked: Option<Result<Checked>>,
 	run: &'a Run,
 	input: Copy,
 	/// The Task Pod the lease's owner placed for this copy, if it has.
@@ -220,44 +251,20 @@ impl CopyPhases for Phases<'_> {
 		&mut self,
 		outside: &mut aidash_application::OutsideTx,
 	) -> Result<std::result::Result<Box<Admitted>, Value>> {
-		let mut access = self.access.take().ok_or(Error::Internal(
+		let checked = self.checked.take().ok_or(Error::Internal(
 			"the copy admission was already taken".into(),
-		))?;
-		let admitted = match admit(
-			self.store,
-			&mut access,
-			self.run,
-			&self.input,
-			self.placed.as_ref(),
-		)
-		.await
-		{
-			Ok(Admission::Copy(admitted)) => admitted,
-			Ok(Admission::Answer(value)) => return access.finish(Ok(Err(value))).await,
-			Err(error) => return access.finish(Err(error)).await,
-		};
-		self.tenant = access.identity.tenant.clone();
-		let held =
-			pods::run_storage_write_hold(self.store, &self.tenant, &self.run.metadata()).await;
-		match held {
-			Ok(None) => {}
-			Ok(Some(pending)) => {
-				// The wait is reported in transactions of its own, so the admission
-				// ends first. A hold lifted meanwhile still defers this call.
-				let deferred = access
-					.finish(Err(Error::TaskPodCapacityPending(pending)))
-					.await;
+		))??;
+		match checked {
+			Checked::Admission(Admission::Copy(admitted)) => Ok(Ok(admitted)),
+			Checked::Admission(Admission::Answer(value)) => Ok(Err(value)),
+			Checked::Held(pending) => {
+				// The wait is reported in transactions of its own. A hold lifted
+				// meanwhile still defers this call.
 				pods::require_writable_storage(outside, self.store, &self.tenant, self.run.task_id)
 					.await?;
-				return deferred;
+				Err(Error::TaskPodCapacityPending(pending))
 			}
-			Err(error) => return access.finish(Err(error.into())).await,
 		}
-		// A copy is a read of the Drive file; the read is recorded before a
-		// byte moves.
-		let recorded = db::record_reads(&mut access, self.run, [admitted.entry.id]).await;
-		access.finish(recorded).await?;
-		Ok(Ok(admitted))
 	}
 	async fn open(
 		&mut self,

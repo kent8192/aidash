@@ -805,20 +805,13 @@ async fn a_recorded_drive_copy_is_withheld_once_its_file_cannot_be_read(
 	let kept = sessions::cache_copy(&mut access, key, "digest", &call, &recorded).await;
 	access.finish(kept).await.unwrap();
 	let retry = async || {
-		let access = Access::begin(&fixture.store, &fixture.identity)
-			.await
-			.unwrap();
 		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 			async |outside| {
-				tools::copy(
-					outside,
-					&fixture.store,
-					access,
-					&run,
-					arguments.clone(),
-					None,
-				)
-				.await
+				let access = crate::database::native::Open::with(outside, async || {
+					Access::begin(&fixture.store, &fixture.identity).await
+				})
+				.await?;
+				tools::copy(&fixture.store, access, &run, arguments.clone(), None).await
 			},
 		))
 		.await
