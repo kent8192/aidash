@@ -1832,6 +1832,15 @@ async fn a_work_report_needs_both_effects_the_placement_and_the_viewers_rights(
 	let question = Uuid::new_v4();
 	sqlx::query("INSERT INTO human_requests (id, tenant, thread_id, run_id, kind, prompt, request_key, created_at) VALUES ($1,$2,$3,$4,'QUESTION','Which edition?',$5,now())")
 		.bind(question).bind(tenant).bind(thread).bind(seen.id).bind(question.to_string()).execute(env.driver()).await.unwrap();
+	let waiting = aidash_domain::run_state::encode(
+		&aidash_domain::RunState::Waiting(Box::new(aidash_domain::WaitingState::Human {
+			request_id: question,
+			answer_by: None,
+			resume: aidash_domain::ResumeState::Ready(aidash_domain::ReadyState {}),
+		})),
+		&Default::default(),
+	)
+	.unwrap();
 	{
 		let mut tx = env
 			.federation
@@ -1847,11 +1856,10 @@ async fn a_work_report_needs_both_effects_the_placement_and_the_viewers_rights(
 			crate::database::lock_order::LockMode::NoKeyUpdate,
 			true,
 			|update| {
+				// `pending_human_request_id` is generated from what the Run waits for.
 				update
-					.value(
-						reinhardt::query::Alias::new("pending_human_request_id"),
-						question,
-					)
+					.value(reinhardt::query::Alias::new("phase"), "WAITING")
+					.value(reinhardt::query::Alias::new("pending"), waiting.clone())
 					.and_where(
 						reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
 							.eq(reinhardt::query::Expr::value(seen.id)),
