@@ -1,12 +1,7 @@
 //! Local accounting is shared application logic; native code composes its ORM ports.
-use crate::{
-	Result,
-	authorization::access::{Access, PinnedAuthority},
-	provider::ModelResponse,
-	store::Store,
-};
+use crate::{Result, authorization::access::Access, provider::ModelResponse, store::Store};
+use aidash_application::OutsideTx;
 pub(crate) use aidash_application::generation::inference::Attribution;
-use aidash_application::{OutsideTx, ports::generation::inference::GenerationInferenceAuthority};
 use futures_util::future::BoxFuture;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -28,21 +23,6 @@ pub(crate) async fn capture(
 	)
 	.await
 	.map_err(Into::into)
-}
-
-fn ancestors<'a>(
-	outside: &'a mut OutsideTx,
-	authority: &'a PinnedAuthority,
-	store: &'a Store,
-) -> BoxFuture<'a, Result<Vec<Uuid>>> {
-	authority.scoped(outside, move |access, _| {
-		Box::pin(async move {
-			crate::bootstrap::generation_inference_authority_scope(access)
-				.requests(store.deployment.as_str())
-				.await
-				.map_err(Into::into)
-		})
-	})
 }
 
 /// Open an application reservation's transaction on `outside`, so it counts as

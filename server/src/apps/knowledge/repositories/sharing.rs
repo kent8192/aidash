@@ -45,23 +45,3 @@ async fn task_duty(
 	.await?
 	.flatten())
 }
-
-pub(crate) fn duty_threads(tenant: &str, duty: Uuid) -> reinhardt::query::SelectStatement {
-	let cards = Query::select()
-		.distinct()
-		.column("thread_id")
-		.from("tasks")
-		.and_where(Expr::col("tenant").eq(tenant))
-		.and_where(Expr::col("duty_id").eq(Expr::value(duty)))
-		.to_owned();
-	Query::select()
-		.column("id")
-		.from("threads")
-		.and_where(Expr::col("tenant").eq(tenant))
-		.cond_where(
-			reinhardt::query::Condition::any()
-				.add(Expr::col("id").in_subquery(cards.clone()))
-				.add(Expr::col("card_thread_id").in_subquery(cards)),
-		)
-		.to_owned()
-}

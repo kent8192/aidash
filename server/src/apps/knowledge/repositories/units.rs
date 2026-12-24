@@ -17,6 +17,27 @@ use uuid::Uuid;
 
 // Run evidence hashes ordered JSON. Retain the previous writer's bytes for
 // rollback. Match the exact final fields so nested payloads are never edited.
+fn proof_snapshot(run: &aidash_domain::Run, current: &str) -> Result<String> {
+	if run.lease_owner.is_some() {
+		return Err(Error::Conflict("completed Run still has a lease".into()));
+	}
+	let updated = serde_json::to_string(&run.updated_at)?;
+	let causes = serde_json::to_string(&run.causes)?;
+	let suffix = format!(r#","causes":{causes},"lease_owner":null,"updated_at":{updated}}}"#);
+	let prefix = current
+		.strip_suffix(&suffix)
+		.ok_or_else(|| Error::Conflict("unexpected Run proof format".into()))?;
+	let field = if run.causes == Default::default() {
+		// Before 0310 a successful Run always had a null error.
+		r#""error":null"#.to_owned()
+	} else {
+		// Never drop diagnostic fields that the legacy format cannot express.
+		format!(r#""causes":{causes}"#)
+	};
+	Ok(format!(
+		r#"{prefix},{field},"lease_owner":null,"lease_until":null,"updated_at":{updated}}}"#
+	))
+}
 
 pub(super) fn run_digest_matches(run: &aidash_domain::Run, digest: &str) -> Result<bool> {
 	use aidash_domain::semantic::indexing::content_digest;

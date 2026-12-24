@@ -249,6 +249,7 @@ pub(crate) async fn delivered(
 
 /// Resolve an admitted document ID and exact revision. A partial index read
 /// returns only the requested entry and its flattened tuples.
+#[cfg(test)]
 pub(crate) async fn read_revision(
 	tx: &mut Tx,
 	tenant: &str,
