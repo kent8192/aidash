@@ -678,3 +678,109 @@ fn an_oversized_rehydrated_original_goes_back_to_its_marker_so_the_summary_fits(
 			.any(|decision| decision.contains("sequences 2 through 2"))
 	);
 }
+
+/// The stored form of a failed call whose service sent `words` back.
+fn failed_tool(id: &str, words: &str) -> ContextEvent {
+	event(json!({
+		"kind": "tool",
+		"call": {"id": id, "name": "read", "arguments": {"path": id}},
+		"result": {
+			"status": "failed",
+			"error": {
+				"code": "TOOL_FAILED",
+				"message": "The tool reported an error, which is quoted here.",
+				"may_have_run": true,
+				"same_call": "unknown",
+				"quotes": [{"author": {"kind": "service"}, "text": words}]
+			}
+		}
+	}))
+}
+
+/// The first result of `history` whose call is `id`.
+fn result_of<'a>(history: &'a [HistoryEntry], id: &str) -> &'a Value {
+	history
+		.iter()
+		.find_map(|entry| match &entry.event {
+			ContextEvent::Tool { call, result, .. } if call.id == id => Some(result),
+			_ => None,
+		})
+		.expect("the call has a result")
+}
+
+#[rstest::rstest]
+fn intake_cuts_a_large_error_and_leaves_a_small_one() {
+	// Arrange
+	let mut context = journaled(vec![
+		failed_tool("large", &"x".repeat(40_000)),
+		failed_tool("small", "403 Forbidden"),
+	]);
+	let small = result_of(&context.history, "small").clone();
+
+	// Act
+	let batch = super::offload::intake(&mut context, 8_000, 0, 0);
+
+	// Assert
+	let large = result_of(&context.history, "large");
+	assert!(super::offload::is_offloaded_result(large));
+	assert!(large.to_string().len() < 2_000);
+	assert_eq!(large["status"], "failed");
+	assert_eq!(large["error"]["code"], "TOOL_FAILED");
+	assert_eq!(result_of(&context.history, "small"), &small);
+	assert_eq!(batch.ranges.len(), 1);
+}
+
+#[rstest::rstest]
+fn an_oversized_rehydrated_error_is_cut_so_the_summary_fits() {
+	// Arrange: the only large absorbed result is an error.
+	let mut context = journaled(vec![
+		failed_tool("huge", &"x".repeat(40_000)),
+		failed_tool("small", "403 Forbidden"),
+		tool("recent", "recent"),
+	]);
+	context.journal.inferred_through = context.journal.head;
+	let mut plan = SummaryPlan {
+		pruned: context.clone(),
+		absorbed: context.history[..4].to_vec(),
+		people: vec![],
+		before_bytes: usize::MAX,
+	};
+	let small = result_of(&plan.absorbed, "small").clone();
+	let pinned = json!({"task":{"description":"Work"}});
+	let window = 8_000;
+	assert!(summary_request(&plan, &pinned).projection_bytes() > window);
+
+	// Act
+	assert!(offload_largest_absorbed(&mut plan.absorbed, 0));
+
+	// Assert: the request fits, the error still says why, and the summary points to
+	// the whole words in the Journal.
+	let huge = result_of(&plan.absorbed, "huge");
+	assert!(super::offload::is_offloaded_result(huge));
+	assert_eq!(huge["error"]["code"], "TOOL_FAILED");
+	assert_eq!(
+		huge["error"]["quotes"][0]["offloaded"]["journal"]["from_seq"],
+		2
+	);
+	assert_eq!(result_of(&plan.absorbed, "small"), &small);
+	assert!(summary_request(&plan, &pinned).projection_bytes() <= window);
+	assert!(!offload_largest_absorbed(&mut plan.absorbed, 0));
+	let policy = recovery_policy(true);
+	let budget = Scenario::budget(window);
+	let fitting = Fitting {
+		budget: &budget,
+		pinned: &pinned,
+		policy: &policy,
+	};
+	let draft = json!({"retained":[],"labels":[],"prose":"the read failed"}).to_string();
+	let (adopted, _) =
+		summary_candidate(&plan, &draft, Default::default(), summarizer(), &fitting).unwrap();
+	let summary = adopted.execution_summary.unwrap();
+	assert!(
+		summary
+			.content
+			.decisions
+			.iter()
+			.any(|decision| decision.contains("sequences 2 through 2"))
+	);
+}

@@ -391,3 +391,60 @@ fn a_stored_error_never_becomes_a_success() {
 
 	assert_eq!(stored["status"], "rejected");
 }
+
+fn quoting(words: &str) -> Value {
+	json!({
+		"status": "uncertain",
+		"error": {
+			"code": "FILE_MISSING",
+			"message": "The file is not there.",
+			"may_have_run": true,
+			"same_call": "unknown",
+			"available": ["file_read"],
+			"quotes": [
+				{"author": {"kind": "tool", "name": "web_search"}, "text": words},
+				{"author": {"kind": "input_decoder"}, "text": "unknown field `x`"}
+			]
+		}
+	})
+}
+
+#[rstest]
+fn a_large_error_cuts_only_its_long_quoted_words() {
+	// Arrange
+	let mut stored = quoting(&"語".repeat(5_000));
+	let original = stored.clone();
+
+	// Act
+	let replaced = replace_content(&mut stored, 7, |_| unreachable!("an error has no data"));
+
+	// Assert: a preview of the words and the Journal reference stand where the long
+	// quote was; everything else is as it was.
+	assert!(replaced);
+	let mut expected = original;
+	expected["error"]["quotes"][0]["text"] = json!("語".repeat(300));
+	expected["error"]["quotes"][0]["offloaded"] = crate::context::offload::headless_marker(7);
+	assert_eq!(stored, expected);
+	assert!(has_offloaded_quote(&stored));
+	assert!(crate::context::offload::is_offloaded_result(&stored));
+	let cut = stored.clone();
+	assert!(!replace_content(&mut stored, 7, |_| unreachable!(
+		"an error has no data"
+	)));
+	assert_eq!(stored, cut);
+}
+
+#[rstest]
+#[case::short_words("403 Forbidden".to_owned())]
+#[case::no_shorter_when_cut("x".repeat(400))]
+fn a_small_error_does_not_change(#[case] words: String) {
+	let mut stored = quoting(&words);
+	let original = stored.to_string();
+
+	assert!(!replace_content(&mut stored, 7, |_| unreachable!(
+		"an error has no data"
+	)));
+
+	assert_eq!(stored.to_string(), original);
+	assert!(!has_offloaded_quote(&stored));
+}

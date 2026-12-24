@@ -3357,7 +3357,7 @@ impl<'a> Executor<'a> {
                         // Summaries derive their evidence from the Journal, never
                         // from the markers in the model-visible projection.
                         for entry in &mut plan.absorbed {
-                            if matches!(&entry.event, ContextEvent::Tool { result, .. } if aidash_application::context::offload::is_marker(result)) {
+                            if matches!(&entry.event, ContextEvent::Tool { result, .. } if aidash_application::context::offload::is_offloaded_result(result)) {
                                 let original = store.context_journal(run.id, entry.seq, entry.seq).await?;
                                 *entry = original.into_iter().find(|item| item.seq == entry.seq)
                                     .ok_or_else(|| { Error::Conflict("offloaded Journal result is missing".into(),)

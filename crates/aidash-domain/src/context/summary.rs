@@ -313,7 +313,8 @@ impl SummaryContent {
 						Value::String(value) => value.clone(),
 						_ => outcome.to_string(),
 					};
-					if !text.is_empty() && text.len() <= 128 {
+					let short = !text.is_empty() && text.len() <= 128;
+					if short {
 						if failed_result(result) {
 							content
 								.decisions
@@ -324,7 +325,9 @@ impl SummaryContent {
 								outcome: text,
 							});
 						}
-					} else {
+					}
+					// An error whose quoted words were cut is short by its status alone.
+					if !short || crate::agent_result::has_offloaded_quote(result) {
 						large_results = Some(match large_results {
 							Some((first, _)) => (first, entry.seq),
 							None => (entry.seq, entry.seq),

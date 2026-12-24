@@ -80,6 +80,12 @@ pub fn is_marker(value: &Value) -> bool {
 			.is_some_and(|seq| seq > 0 && value["journal"]["through_seq"].as_u64() == Some(seq))
 }
 
+/// Whether content of a stored tool result already stands in the Journal: the whole of a
+/// success, or words an error quotes.
+pub fn is_offloaded_result(value: &Value) -> bool {
+	is_marker(value) || crate::agent_result::has_offloaded_quote(value)
+}
+
 /// Whether `value` is a marker marked for grouped range rendering.
 pub fn is_grouped_marker(value: &Value) -> bool {
 	is_marker(value) && value.get("grouped") == Some(&Value::Bool(true))

@@ -1,6 +1,6 @@
 //! Context recovery plans and validates the Summary Stage.
 use crate::{Error, Result};
-use aidash_domain::agent_result::{is_error, payload, replace_content};
+use aidash_domain::agent_result::{payload, replace_content};
 use aidash_domain::context::{
 	Context, ContextEvent, HistoryEntry, RequestBudget,
 	policy::Effective,
@@ -360,20 +360,21 @@ pub fn retain_summarizable_turns(
 /// Put the largest rehydrated result of `absorbed` that is larger than
 /// `min_bytes` back to its marker so a summary request can fit; the original
 /// stays readable in the Context Journal, and the summary points to it as a
-/// large result. The entry keeps its Research reference for revocation and
-/// expiry. Returns whether anything shrank.
+/// large result. An error keeps what it says and only its long quotes are cut.
+/// The entry keeps its Research reference for revocation and expiry. Returns
+/// whether anything shrank.
 pub fn offload_largest_absorbed(absorbed: &mut [HistoryEntry], min_bytes: usize) -> bool {
 	let largest = absorbed
 		.iter()
 		.enumerate()
 		.filter_map(|(index, entry)| match &entry.event {
 			ContextEvent::Tool { result, .. } if !offload::is_marker(result) => {
-				let data = payload(result);
-				let size = data.to_string().len();
-				(!is_error(result)
-					&& size > min_bytes
-					&& offload::marker(entry.seq, data).to_string().len() < size)
-					.then_some((size, index))
+				let size = payload(result).to_string().len();
+				(size > min_bytes
+					&& replace_content(&mut result.clone(), entry.seq, |data| {
+						offload::marker(entry.seq, data)
+					}))
+				.then_some((size, index))
 			}
 			_ => None,
 		})
@@ -383,7 +384,7 @@ pub fn offload_largest_absorbed(absorbed: &mut [HistoryEntry], min_bytes: usize)
 	};
 	let entry = &mut absorbed[index];
 	if let ContextEvent::Tool { result, .. } = &mut entry.event {
-		return replace_content(result, |data| offload::marker(entry.seq, data));
+		return replace_content(result, entry.seq, |data| offload::marker(entry.seq, data));
 	}
 	true
 }
