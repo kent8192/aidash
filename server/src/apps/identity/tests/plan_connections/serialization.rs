@@ -383,7 +383,7 @@ impl Store for CrashBeforeRotatedStore {
 	}
 	async fn versions(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		resource: &str,
 	) -> Result<Vec<String>> {
@@ -399,7 +399,7 @@ impl Store for CrashBeforeRotatedStore {
 	}
 	async fn destroy(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		version: &str,
 	) -> Result<()> {

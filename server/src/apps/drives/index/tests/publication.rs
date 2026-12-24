@@ -88,11 +88,9 @@ async fn copies_share_passages_but_unsupported_files_do_not_inherit_text(
 		copy("raw.bin", "application/octet-stream"),
 	];
 	let request = f.commit_files(access, drive, grant, changes).await;
-	crate::database::test_root(async |outside| {
-		crate::database::test_root(outside, async |outside| tick(outside, &f.store).await).await
-	})
-	.await
-	.unwrap();
+	crate::database::test_root(async |outside| tick(outside, &f.store).await)
+		.await
+		.unwrap();
 	assert_eq!(f.request(request.version).await.state, "ready");
 	assert_eq!(log.lock().unwrap().as_slice(), &["shared"]);
 	let hits = f.hits("alice").await;
@@ -513,10 +511,7 @@ async fn switch_waits_for_new_ready_inputs_and_rolls_back_with_the_outer_transac
 		.unwrap();
 	let target = reference("2.0.0");
 	let selection = crate::database::test_root(async |outside| {
-		test_root(outside, async |outside| {
-			embedding_settings_command::set(outside, &f.store.pool, TENANT, target.clone()).await
-		})
-		.await
+		embedding_settings_command::set(outside, &f.store.pool, TENANT, target.clone()).await
 	})
 	.await
 	.unwrap();
@@ -740,14 +735,9 @@ async fn new_model_invalidates_the_personal_owner_even_before_the_first_send(
 	.unwrap();
 	assert_eq!(selection.pending, Some(target.clone()));
 	// Personal work that is not ready must not hold back activation.
-	crate::database::test_root(async |outside| {
-		test_root(outside, async |outside| {
-			reembedding::sweep(outside, &f.store).await
-		})
+	crate::database::test_root(async |outside| reembedding::sweep(outside, &f.store).await)
 		.await
-	})
-	.await
-	.unwrap();
+		.unwrap();
 	assert_eq!(
 		f.records("tenant_embedding_settings").await[0]["active"]["version"],
 		"2.0.0"

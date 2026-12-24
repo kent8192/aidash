@@ -326,22 +326,19 @@ async fn a_scratch_space_uses_the_newest_version_approved_for_everyone_on_its_no
 	);
 	let secrets = tenant_secrets(&f, encrypted.clone(), None);
 	crate::database::test_root(async |outside| {
-		crate::database::test_root(outside, async |outside| {
-			secrets
-				.put(
-					outside,
-					"acme",
-					"image-key",
-					aidash_application::tenant_secrets::Put {
-						expected_revision: 0,
-						value: Some("scratch-space-secret-canary".into()),
-						hosts: Some(vec!["secure.example.test".into()]),
-					},
-					"alice",
-				)
-				.await
-		})
-		.await
+		secrets
+			.put(
+				outside,
+				"acme",
+				"image-key",
+				aidash_application::tenant_secrets::Put {
+					expected_revision: 0,
+					value: Some("scratch-space-secret-canary".into()),
+					hosts: Some(vec!["secure.example.test".into()]),
+				},
+				"alice",
+			)
+			.await
 	})
 	.await
 	.unwrap();
@@ -708,22 +705,19 @@ async fn external_agent_gateway_admission_checks_running_state_and_mints_fresh_b
 	// A shared and a personal secret for alice. The owner recorded when the job
 	// was sent decides which of them every later call carries.
 	let shared = crate::database::test_root(async |outside| {
-		crate::database::test_root(outside, async |outside| {
-			secrets
-				.put(
-					outside,
-					"acme",
-					CLAUDE_API_KEY_SECRET,
-					aidash_application::tenant_secrets::Put {
-						expected_revision: 0,
-						value: Some("sk-ant-shared".into()),
-						hosts: Some(vec!["api.anthropic.com".into()]),
-					},
-					"admin",
-				)
-				.await
-		})
-		.await
+		secrets
+			.put(
+				outside,
+				"acme",
+				CLAUDE_API_KEY_SECRET,
+				aidash_application::tenant_secrets::Put {
+					expected_revision: 0,
+					value: Some("sk-ant-shared".into()),
+					hosts: Some(vec!["api.anthropic.com".into()]),
+				},
+				"admin",
+			)
+			.await
 	})
 	.await
 	.unwrap();

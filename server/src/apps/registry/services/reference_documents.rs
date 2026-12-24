@@ -256,6 +256,21 @@ fn text_too_large() -> Attempt {
 /// Extract one claimed original. Only what the document itself causes makes
 /// it unreadable; anything else leaves it to be tried again.
 pub async fn extract(store: &Store, claimed: &Claimed) -> Attempt {
+	// The worker renews its claim while this runs, so the extraction works on a
+	// task and a root of its own.
+	let (store, claimed) = (store.clone(), claimed.clone());
+	let extracted = crate::database::provider_io::try_isolated_root(move |outside| {
+		Box::pin(async move { extract_in(outside, &store, &claimed).await })
+	})
+	.await;
+	extracted.unwrap_or_else(|error| unavailable(&Error::Conflict(error.to_string())))
+}
+
+async fn extract_in(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	claimed: &Claimed,
+) -> Attempt {
 	let mut source = extraction::BlobSource::new(
 		store,
 		&claimed.tenant,
@@ -263,13 +278,9 @@ pub async fn extract(store: &Store, claimed: &Claimed) -> Attempt {
 		claimed.original.size,
 	);
 	if visual_document(&claimed.media_type) {
-		let result = crate::database::provider_io::run_owner(
-			crate::database::provider_io::run_root(async |outside| {
-				extraction::extract_text(store, outside, &claimed.tenant, &mut source, TEXT_BYTES)
-					.await
-			}),
-		)
-		.await;
+		let result =
+			extraction::extract_text(store, outside, &claimed.tenant, &mut source, TEXT_BYTES)
+				.await;
 		return match result {
 			Ok((extracted, text)) => attempt(extracted, text.bytes),
 			Err(Error::Conflict(code)) if code == "EXTRACTION_FAILED" => {
@@ -283,12 +294,10 @@ pub async fn extract(store: &Store, claimed: &Claimed) -> Attempt {
 	if claimed.original.size > TEXT_BYTES {
 		return text_too_large();
 	}
-	let read = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-		async |outside| {
-			let head = source.read_part(outside, 0).await?;
-			read_all(outside, &mut source, head, claimed.original.size).await
-		},
-	))
+	let read = async {
+		let head = source.read_part(outside, 0).await?;
+		read_all(outside, &mut source, head, claimed.original.size).await
+	}
 	.await;
 	match read {
 		Ok(bytes) if readability(&bytes) == Readability::Text => Attempt::Extracted {

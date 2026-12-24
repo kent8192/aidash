@@ -32,7 +32,7 @@ impl InboundRepository for Clock<'_> {
 	}
 	async fn node_tenant(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		node: &NodeName,
 	) -> aidash_application::Result<Option<TenantName>> {
 		self.0.node_tenant(outside, node).await
@@ -77,7 +77,7 @@ impl InboundRepository for Clock<'_> {
 	}
 	async fn mapping(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &TenantName,
 		receiver: &NodeName,
 		sender: &NodeAddress,

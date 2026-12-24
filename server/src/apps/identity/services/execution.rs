@@ -567,19 +567,16 @@ pub async fn delegate_with_model(
 		)
 		.await;
 	}
-	let result = crate::database::run_owner(crate::database::run_root(async |outside| {
-		Access::scoped(outside, &f.store, identity, async |access| {
-			let current = access.task_read(task).await?;
-			let home = access.thread_node(current.thread_id).await?;
-			if target.as_ref().is_none_or(|target| target.node == home) {
-				set_task_model(access, task, selection).await?;
-				delegate_in(f, access, task, agent).await.map(Some)
-			} else {
-				Ok(None)
-			}
-		})
-		.await
-	}))
+	let result = Access::scoped(outside, &f.store, identity, async |access| {
+		let current = access.task_read(task).await?;
+		let home = access.thread_node(current.thread_id).await?;
+		if target.as_ref().is_none_or(|target| target.node == home) {
+			set_task_model(access, task, selection).await?;
+			delegate_in(f, access, task, agent).await.map(Some)
+		} else {
+			Ok(None)
+		}
+	})
 	.await?;
 	match result {
 		Some(result) => {

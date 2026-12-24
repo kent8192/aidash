@@ -301,16 +301,13 @@ impl PilotCard {
 		reader: &dyn ConsumerReader,
 	) -> PilotVerificationStepResult {
 		crate::database::test_root(async |outside| {
-			crate::database::test_root(outside, async |outside| {
-				step(
-					outside,
-					&self.federation,
-					Host::Subject(&self.env.alice),
-					&self.at(now),
-					reader,
-				)
-				.await
-			})
+			step(
+				outside,
+				&self.federation,
+				Host::Subject(&self.env.alice),
+				&self.at(now),
+				reader,
+			)
 			.await
 		})
 		.await
@@ -796,7 +793,7 @@ fn scripted<'a>(answer: Answer) -> Scripted<'a> {
 impl ConsumerReader for Scripted<'_> {
 	async fn read(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		sample: &Sample,
 		_consumer: Uuid,
 	) -> PilotReadOutcome {
@@ -807,8 +804,9 @@ impl ConsumerReader for Scripted<'_> {
 		}
 		if let Some(card) = self.waives {
 			// The deadline passes while the consumer reads, and a person answers.
-			let late = card.at(outside, Utc::now() + Duration::seconds(901));
+			let late = card.at(Utc::now() + Duration::seconds(901));
 			advance(
+				outside,
 				&card.federation,
 				Host::Subject(&card.env.alice),
 				&late,
@@ -1104,10 +1102,18 @@ fn a_check_whose_reader_was_lost_is_taken_over_under_its_number(
 		card.finish(1, &[file]).await;
 		let host = Host::Subject(&card.env.alice);
 		let reader = card.reader();
-		let Some(lost) = advance(&card.federation, host, &card.at(Utc::now()), &reader)
+		let Some(lost) = crate::database::test_root(async |outside| {
+			advance(
+				outside,
+				&card.federation,
+				host,
+				&card.at(Utc::now()),
+				&reader,
+			)
 			.await
-			.unwrap()
-		else {
+		})
+		.await
+		.unwrap() else {
 			panic!("the finished sample starts a check");
 		};
 		assert!(matches!(
@@ -1472,10 +1478,19 @@ fn a_missing_file_does_not_hide_a_denied_one(#[from(database)] database: Databas
 		card.finish(1, &[absent, elsewhere]).await;
 		let reader = card.reader();
 		let host = Host::Subject(&card.env.alice);
-		let mut sample = advance(&card.federation, host, &card.at(Utc::now()), &reader)
+		let mut sample = crate::database::test_root(async |outside| {
+			advance(
+				outside,
+				&card.federation,
+				host,
+				&card.at(Utc::now()),
+				&reader,
+			)
 			.await
-			.unwrap()
-			.expect("the finished sample starts a check");
+		})
+		.await
+		.unwrap()
+		.expect("the finished sample starts a check");
 		let Consumer::Reads { run, .. } = sample.consumer else {
 			panic!("a Run of the collector reads the result");
 		};
@@ -1582,10 +1597,19 @@ fn an_attachment_is_read_with_its_message(#[from(database)] database: DatabaseFu
 
 		card.finish(2, &outputs[1..]).await;
 		let host = Host::Subject(&card.env.alice);
-		let mut sample = advance(&card.federation, host, &card.at(Utc::now()), &card.reader())
+		let mut sample = crate::database::test_root(async |outside| {
+			advance(
+				outside,
+				&card.federation,
+				host,
+				&card.at(Utc::now()),
+				&card.reader(),
+			)
 			.await
-			.unwrap()
-			.expect("the finished sample starts a check");
+		})
+		.await
+		.unwrap()
+		.expect("the finished sample starts a check");
 		let Consumer::Reads { run, .. } = sample.consumer else {
 			panic!("a Run of the collector reads the result");
 		};
@@ -1667,10 +1691,19 @@ fn a_file_of_another_task_belongs_to_the_result_that_hands_it_over(
 		let ids = card.finish(1, &[unchanged, own]).await;
 		assert_eq!(ids[0], theirs[0]);
 		let host = Host::Subject(&card.env.alice);
-		let sample = advance(&card.federation, host, &card.at(Utc::now()), &card.reader())
+		let sample = crate::database::test_root(async |outside| {
+			advance(
+				outside,
+				&card.federation,
+				host,
+				&card.at(Utc::now()),
+				&card.reader(),
+			)
 			.await
-			.unwrap()
-			.expect("the finished sample starts a check");
+		})
+		.await
+		.unwrap()
+		.expect("the finished sample starts a check");
 		let handed: BTreeSet<_> = sample
 			.result
 			.unwrap()
@@ -1706,10 +1739,19 @@ fn a_moved_space_base_is_read_again(#[from(database)] database: DatabaseFuture) 
 		card.finish(1, &[file]).await;
 		let reader = card.reader();
 		let host = Host::Subject(&card.env.alice);
-		let sample = advance(&card.federation, host, &card.at(Utc::now()), &reader)
+		let sample = crate::database::test_root(async |outside| {
+			advance(
+				outside,
+				&card.federation,
+				host,
+				&card.at(Utc::now()),
+				&reader,
+			)
 			.await
-			.unwrap()
-			.expect("the finished sample starts a check");
+		})
+		.await
+		.unwrap()
+		.expect("the finished sample starts a check");
 		let Consumer::Reads { run, .. } = sample.consumer else {
 			panic!("a Run of the collector reads the result");
 		};
@@ -1897,10 +1939,19 @@ fn a_space_base_that_moves_between_two_files_is_read_as_one_version(
 		card.finish(1, &files).await;
 		let reader = card.reader();
 		let host = Host::Subject(&card.env.alice);
-		let sample = advance(&card.federation, host, &card.at(Utc::now()), &reader)
+		let sample = crate::database::test_root(async |outside| {
+			advance(
+				outside,
+				&card.federation,
+				host,
+				&card.at(Utc::now()),
+				&reader,
+			)
 			.await
-			.unwrap()
-			.expect("the finished sample starts a check");
+		})
+		.await
+		.unwrap()
+		.expect("the finished sample starts a check");
 		let Consumer::Reads { run, .. } = sample.consumer else {
 			panic!("a Run of the collector reads the result");
 		};
@@ -1970,10 +2021,19 @@ fn a_missing_file_does_not_hide_a_changed_one(#[from(database)] database: Databa
 		card.finish(1, &[changed, absent]).await;
 		let reader = card.reader();
 		let host = Host::Subject(&card.env.alice);
-		let mut sample = advance(&card.federation, host, &card.at(Utc::now()), &reader)
+		let mut sample = crate::database::test_root(async |outside| {
+			advance(
+				outside,
+				&card.federation,
+				host,
+				&card.at(Utc::now()),
+				&reader,
+			)
 			.await
-			.unwrap()
-			.expect("the finished sample starts a check");
+		})
+		.await
+		.unwrap()
+		.expect("the finished sample starts a check");
 		let Consumer::Reads { run, .. } = sample.consumer else {
 			panic!("a Run of the collector reads the result");
 		};

@@ -490,15 +490,11 @@ async fn four_readers_settle_after_a_could_not_a_conflict_and_a_restart(
 	assert_eq!(threads, [thread.id; 4], "one settled request per Reader");
 
 	for (task, run) in &readers {
-		let status = crate::database::test_root(async |outside| {
-			crate::database::test_root(outside, async |outside| {
-				first.task(outside, &scope, *task).await
-			})
-			.await
-		})
-		.await
-		.unwrap()
-		.status;
+		let status =
+			crate::database::test_root(async |outside| first.task(outside, &scope, *task).await)
+				.await
+				.unwrap()
+				.status;
 		let (phase, kind, detail): (String, Option<String>, Option<String>) = sqlx::query_as(
 			"SELECT phase::text, causes->'terminal_cause'->>'kind', causes->'terminal_cause'->>'detail' \
 			 FROM task_executions WHERE id = $1",

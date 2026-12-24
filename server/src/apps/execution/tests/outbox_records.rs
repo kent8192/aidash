@@ -190,11 +190,9 @@ async fn retry_retains_payload_and_fences_late_publication_results(
 		.pop()
 		.unwrap();
 	assert!(
-		!crate::database::test_root(async |outside| crate::database::test_root(
-			outside,
-			async |outside| first.finish_publication(outside, &pool, None).await
-		)
-		.await)
+		!crate::database::test_root(async |outside| first
+			.finish_publication(outside, &pool, None)
+			.await)
 		.await
 		.unwrap()
 	);

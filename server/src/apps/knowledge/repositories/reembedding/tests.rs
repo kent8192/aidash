@@ -248,23 +248,13 @@ async fn only_the_current_owner_can_publish_even_after_reclaiming_the_same_revis
 	));
 	let current = f.stage().await;
 	assert!(matches!(
-		crate::database::test_root(async |outside| crate::database::test_root(
-			outside,
-			async |outside| old.activate(outside, &f.store).await
-		)
-		.await)
-		.await,
+		crate::database::test_root(async |outside| old.activate(outside, &f.store).await).await,
 		Err(Error::Conflict(_))
 	));
 	f.assert_pending().await;
-	crate::database::test_root(async |outside| {
-		crate::database::test_root(outside, async |outside| {
-			current.activate(outside, &f.store).await
-		})
+	crate::database::test_root(async |outside| current.activate(outside, &f.store).await)
 		.await
-	})
-	.await
-	.unwrap();
+		.unwrap();
 	crate::database::test_root(async |outside| sweep(outside, &f.store).await)
 		.await
 		.unwrap();

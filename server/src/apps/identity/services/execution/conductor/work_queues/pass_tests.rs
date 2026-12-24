@@ -1131,29 +1131,31 @@ async fn exercise_queue(database: DatabaseFixture, settle_via_evaluator: bool) {
 		// Commit the return without the dispatch that follows it in a worker, so
 		// that the evaluator finds the item ready for judgment.
 		use crate::apps::execution::models::subnode_journal::batch;
-		let mut access = crate::database::test_root(async |outside| {
-			super::super::super::access_for_run(outside, &store, &reader.metadata(), true).await
-		})
-		.await
-		.unwrap()
-		.unwrap();
-		access.set_node(reader.node.clone());
-		let returned = batch::scope(async {
-			batch::begin(&mut **access.tx).await?;
-			let returned = teams::participate(
-				&mut access,
-				&f,
-				&reader,
-				"work_return",
-				json!({"content":"Page one transcribed"}),
-				None,
-				"return-1",
-			)
+		let returned = crate::database::test_root(async |outside| {
+			let mut access =
+				super::super::super::access_for_run(outside, &store, &reader.metadata(), true)
+					.await
+					.unwrap()
+					.unwrap();
+			access.set_node(reader.node.clone());
+			let returned = batch::scope(async {
+				batch::begin(&mut **access.tx).await?;
+				let returned = teams::participate(
+					&mut access,
+					&f,
+					&reader,
+					"work_return",
+					json!({"content":"Page one transcribed"}),
+					None,
+					"return-1",
+				)
+				.await;
+				batch::finish(&mut **access.tx, returned).await
+			})
 			.await;
-			batch::finish(&mut **access.tx, returned).await
+			access.finish(returned).await.unwrap()
 		})
 		.await;
-		let returned = access.finish(returned).await.unwrap();
 		assert_eq!(returned["status"], "returned");
 
 		let federation = f.clone();

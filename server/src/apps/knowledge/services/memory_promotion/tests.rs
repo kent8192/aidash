@@ -473,21 +473,18 @@ async fn promotion_preview_edit_independent_grants_and_deterministic_unshare(
 
 	// Preview on Deliverable shows summary candidate (never raw journal logs).
 	let preview_resp = crate::database::test_root(async |outside| {
-		crate::database::test_root(outside, async |outside| {
-			preview(
-				outside,
-				&f.store,
-				f.alice.clone(),
-				thread,
-				PromotionPreviewRequest {
-					source: PromotionSource::Deliverable {
-						message_id: deliverable_id,
-					},
-					target: PromotionTarget::default(),
+		preview(
+			outside,
+			&f.store,
+			f.alice.clone(),
+			thread,
+			PromotionPreviewRequest {
+				source: PromotionSource::Deliverable {
+					message_id: deliverable_id,
 				},
-			)
-			.await
-		})
+				target: PromotionTarget::default(),
+			},
+		)
 		.await
 	})
 	.await
@@ -502,24 +499,21 @@ async fn promotion_preview_edit_independent_grants_and_deterministic_unshare(
 
 	// Edit Markdown and promote the Run to Node A (default) and Node B independently.
 	let promoted_a = crate::database::test_root(async |outside| {
-		crate::database::test_root(outside, async |outside| {
-			promote(
-				outside,
-				&f.store,
-				f.alice.clone(),
-				thread,
-				PromoteRequest {
-					source: PromotionSource::Run { run_id: run },
-					target: PromotionTarget::default(),
-					title: Some("Migration hygiene".into()),
-					markdown: "# Migration hygiene\n\nReviewed: always pin migration heads.".into(),
-					topic: Some("migrations".into()),
-					expected_source_revision: None,
-					idempotency_key: Some("node-a-1".into()),
-				},
-			)
-			.await
-		})
+		promote(
+			outside,
+			&f.store,
+			f.alice.clone(),
+			thread,
+			PromoteRequest {
+				source: PromotionSource::Run { run_id: run },
+				target: PromotionTarget::default(),
+				title: Some("Migration hygiene".into()),
+				markdown: "# Migration hygiene\n\nReviewed: always pin migration heads.".into(),
+				topic: Some("migrations".into()),
+				expected_source_revision: None,
+				idempotency_key: Some("node-a-1".into()),
+			},
+		)
 		.await
 	})
 	.await
@@ -1101,19 +1095,16 @@ async fn promotion_blocks_third_party_restricted_l0_and_all_read_deps_without_by
 	// 7. Non-COMPLETED Run is blocked.
 	let (thread_fail, run_fail, _) = f.create_run("alice", alice_id.credential_id, false).await;
 	let fail_preview = crate::database::test_root(async |outside| {
-		crate::database::test_root(outside, async |outside| {
-			preview(
-				outside,
-				&f.store,
-				f.alice.clone(),
-				thread_fail,
-				PromotionPreviewRequest {
-					source: PromotionSource::Run { run_id: run_fail },
-					target: PromotionTarget::default(),
-				},
-			)
-			.await
-		})
+		preview(
+			outside,
+			&f.store,
+			f.alice.clone(),
+			thread_fail,
+			PromotionPreviewRequest {
+				source: PromotionSource::Run { run_id: run_fail },
+				target: PromotionTarget::default(),
+			},
+		)
 		.await
 	})
 	.await

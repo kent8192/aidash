@@ -139,7 +139,7 @@ impl AccessBoundary {
 				{
 					return Err(Error::Invalid("unsupported federation protocol".into()));
 				}
-				admit_peer(runtime, request).await?;
+				admit_peer(outside, runtime, request).await?;
 				return Ok(());
 			}
 			Requirement::Authenticated
@@ -345,7 +345,11 @@ impl Middleware for AccessBoundary {
 /// Decides who a Federation request is, from the token it carries and the
 /// request it is bound to (ADR 0064). Every refusal up to the signature is the
 /// same `Unauthorized`.
-async fn admit_peer(runtime: &Federation, request: &Request) -> Result<()> {
+async fn admit_peer(
+	outside: &mut aidash_application::OutsideTx,
+	runtime: &Federation,
+	request: &Request,
+) -> Result<()> {
 	let token = bearer(&request.headers).ok_or(Error::Unauthorized)?;
 	let claims = FederationClaims::unverified(token).map_err(|_| Error::Unauthorized)?;
 	let digest = super::http_auth::peer_request(request).ok_or(Error::Unauthorized)?;
@@ -361,12 +365,9 @@ async fn admit_peer(runtime: &Federation, request: &Request) -> Result<()> {
 		subject: claims.subject,
 		proof: Proof::Token(token.to_owned()),
 	};
-	let admitted = crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::apps::federation::remote::services::inbound::accept(
-			outside, inbound, &digest, runtime,
-		)
-		.await
-	}))
+	let admitted = crate::apps::federation::remote::services::inbound::accept(
+		outside, inbound, &digest, runtime,
+	)
 	.await?;
 	request
 		.extensions

@@ -973,17 +973,14 @@ async fn dropped_run_activations_publication_still_wakes_representative_and_coho
 		assert!(start.elapsed() < Duration::from_secs(30));
 		tokio::time::sleep(Duration::from_millis(25)).await;
 	}
-	test_root(async |outside| {
-		broker
-			.context
-			.get_stream(&broker.stream_name)
-			.await
-			.unwrap()
-			.purge(outside)
-			.await
-	})
-	.await
-	.unwrap();
+	broker
+		.context
+		.get_stream(&broker.stream_name)
+		.await
+		.unwrap()
+		.purge()
+		.await
+		.unwrap();
 
 	// Mark all `outage` obligations as already published in a future epoch so
 	// the publisher doesn't republish them while recovery scan handles them.

@@ -206,13 +206,9 @@ async fn independent_grants_secondary_learning_and_exact_entry_reads(
 	}
 	tx.commit().await.unwrap();
 	assert_eq!(
-		crate::database::test_root(async |outside| crate::database::test_root(
-			outside,
-			async |outside| sweep(outside, &pool).await
-		)
-		.await)
-		.await
-		.unwrap(),
+		crate::database::test_root(async |outside| sweep(outside, &pool).await)
+			.await
+			.unwrap(),
 		4
 	);
 	let mut tx = pool.begin(&tenant).await.unwrap();
@@ -1281,11 +1277,9 @@ async fn a_topic_split_by_an_earlier_release_stays_listed_and_is_rebuilt_in_plac
 	assert!(!listed.contains(&parts[1]), "{listed}");
 	tx.commit().await.unwrap();
 
-	crate::database::test_root(async |outside| {
-		crate::database::test_root(outside, async |outside| sweep(outside, &pool).await).await
-	})
-	.await
-	.unwrap();
+	crate::database::test_root(async |outside| sweep(outside, &pool).await)
+		.await
+		.unwrap();
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	let body = active(&mut tx, &target).await.unwrap().body;
 	assert!(

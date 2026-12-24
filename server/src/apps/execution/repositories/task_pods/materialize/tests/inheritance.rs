@@ -585,14 +585,9 @@ async fn a_paused_tree_is_waited_on_without_asking_again(#[future] database: Dat
 	}
 
 	set_retained_limit(&rig, None).await;
-	crate::database::test_root(async |outside| {
-		crate::database::test_root(outside, async |outside| {
-			maintain(outside, &rig.store, FAST).await
-		})
+	crate::database::test_root(async |outside| maintain(outside, &rig.store, FAST).await)
 		.await
-	})
-	.await
-	.unwrap();
+		.unwrap();
 	drain(&rig).await;
 	let tree = ready(&rig, id).await;
 	assert!(

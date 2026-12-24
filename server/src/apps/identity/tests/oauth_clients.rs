@@ -87,7 +87,7 @@ impl Store for Gated {
 	}
 	async fn versions(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		resource: &str,
 	) -> StoreResult<Vec<String>> {
@@ -103,7 +103,7 @@ impl Store for Gated {
 	}
 	async fn destroy(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		version: &str,
 	) -> StoreResult<()> {

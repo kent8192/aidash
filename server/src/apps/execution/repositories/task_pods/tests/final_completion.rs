@@ -548,7 +548,7 @@ async fn parent_completion_consumes_children_in_completion_order_and_keeps_confl
 				assert!(
 					crate::database::test_root(async |outside| {
 						attempts
-							.settle::<(outside)>(
+							.settle::<()>(
 								outside,
 								&f.store,
 								Ok(inherit::Attempt::Prepare(preparation)),

@@ -171,10 +171,7 @@ async fn drive_document_is_released_before_estimation_and_paid_admission(
 			matches!(prepared, Err(Error::Conflict(ref message)) if message == "EXTRACTION_OUTPUT_CHANGED")
 		);
 		crate::database::test_root(async |outside| {
-			crate::database::test_root(outside, async |outside| {
-				plan.claim.release(outside, &f.store, TENANT).await
-			})
-			.await
+			plan.claim.release(outside, &f.store, TENANT).await
 		})
 		.await
 		.unwrap();

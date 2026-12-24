@@ -28,15 +28,12 @@ pub fn fixture_node(deployment: &str, tenant: &str) -> aidash_domain::nodes::Nod
 pub async fn tenant_root(f: &Federation, name: &str) {
 	tenant_root_in(f.store.pool.fixture_driver(), name).await;
 	aidash_server::database::test_root(async |outside| {
-		aidash_server::database::test_root(outside, async |outside| {
-			f.registry
-				.seed(
-					outside,
-					&aidash_domain::tenancy::TenantName::new(name).unwrap(),
-				)
-				.await
-		})
-		.await
+		f.registry
+			.seed(
+				outside,
+				&aidash_domain::tenancy::TenantName::new(name).unwrap(),
+			)
+			.await
 	})
 	.await
 	.expect("the built-in definitions are seeded");
@@ -189,13 +186,10 @@ pub async fn tenant_scope(
 	.await
 	.expect("the Tenant policy is written");
 	aidash_server::database::test_root(async |outside| {
-		aidash_server::database::test_root(outside, async |outside| {
-			aidash_server::registry::Registry::new(store.pool.clone(), &store.deployment)
-				.unwrap()
-				.seed(outside, &tenant)
-				.await
-		})
-		.await
+		aidash_server::registry::Registry::new(store.pool.clone(), &store.deployment)
+			.unwrap()
+			.seed(outside, &tenant)
+			.await
 	})
 	.await
 	.expect("the built-in definitions are seeded");

@@ -1493,14 +1493,9 @@ async fn a_rebase_stays_pinned_until_its_tree_is_ready(#[future] database: Datab
 	);
 
 	set_retained_limit(&rig, None).await;
-	crate::database::test_root(async |outside| {
-		crate::database::test_root(outside, async |outside| {
-			maintain(outside, &rig.store, FAST).await
-		})
+	crate::database::test_root(async |outside| maintain(outside, &rig.store, FAST).await)
 		.await
-	})
-	.await
-	.unwrap();
+		.unwrap();
 	drain(&rig).await;
 	assert_eq!(start_stint(&rig.store, task).await, Vec::<String>::new());
 	let rebased = rig.rows(layer).await.layer;

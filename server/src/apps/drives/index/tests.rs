@@ -458,11 +458,9 @@ async fn lost_fortieth_reply_preserves_work_and_stops_only_its_publication(
 	let first = f.publish("batch", 100).await;
 
 	// Act through the actual worker tick. The 39 receipts are private.
-	crate::database::test_root(async |outside| {
-		crate::database::test_root(outside, async |outside| tick(outside, &f.store).await).await
-	})
-	.await
-	.unwrap();
+	crate::database::test_root(async |outside| tick(outside, &f.store).await)
+		.await
+		.unwrap();
 	let calls = log.lock().unwrap().clone();
 	assert_eq!(calls.len(), 40);
 	let records = f.records("embedding_attempts").await;
@@ -1216,11 +1214,9 @@ async fn switch_keeps_even_completed_drive_batches_private_until_activation(
 
 	// A switch processes at most 16 files a tick. Even an old reader that
 	// knows only the public cache must see no incomplete replacement.
-	crate::database::test_root(async |outside| {
-		crate::database::test_root(outside, async |outside| tick(outside, &f.store).await).await
-	})
-	.await
-	.unwrap();
+	crate::database::test_root(async |outside| tick(outside, &f.store).await)
+		.await
+		.unwrap();
 	assert_eq!(log.lock().unwrap().len(), 33);
 	let visible = f.records("drive_passages").await;
 	assert_eq!(visible.len(), 17);
