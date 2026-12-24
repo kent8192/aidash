@@ -2,7 +2,7 @@
 //! never capabilities. Reads use the live authority, including on retry.
 use super::*;
 use crate::apps::workspaces::repositories::topology_history::filter_current_queues;
-use aidash_domain::agent_result::{NoticeText, QueueNotice};
+use aidash_domain::agent_result::{BlockCause, DeliveryUpdate, QueueNotice, UpdateStatus};
 use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::topology::work_queue::delivery::{
 	Counts, Decision, DecisionState, Delivery, Destination, Evidence, EvidenceStatus,
@@ -710,13 +710,16 @@ pub(crate) async fn apply_decision(
 		recipients.extend(state.runtime.conductor);
 	}
 	for target in recipients {
-		let fields = json!({"queue":queue,"wave":q.state.items[item].wave,"item_id":item,"recipient":who,
-            "state":updated.state(),"version":updated.version(),"reason":updated.decisions.last().and_then(|v|v.reason)});
-		let notice: [NoticeText; 1] = [QueueNotice::Decision {
-			fields,
+		let notice = QueueNotice::Decision {
+			queue: queue.to_string(),
+			wave: q.state.items[item].wave.clone(),
+			item: item.to_string(),
+			recipient: who.clone(),
+			state: updated.state(),
+			version: updated.version(),
 			plan_change_required: blocked,
 		}
-		.into()];
+		.with_reason(updated.decisions.last().and_then(|v| v.reason));
 		notify_run_caused(
 			&f.store,
 			access.tx.native_mut(),
@@ -940,7 +943,7 @@ pub(super) async fn recheck(
 	state: &mut Saved,
 ) -> Result<()> {
 	prelock_recheck_threads(&mut **access.tx, &state.runtime, &[]).await?;
-	let mut notices = BTreeMap::<Uuid, Vec<Value>>::new();
+	let mut notices = BTreeMap::<Uuid, Vec<DeliveryUpdate>>::new();
 	let mut changes = Vec::new();
 	for (name, q) in &state.runtime.queues {
 		for (item, exec) in &q.executions {
@@ -967,7 +970,7 @@ pub(super) async fn recheck(
 				let mut cause = None;
 				if run.phase().is_terminal() {
 					if required && !d.reported_block {
-						cause = Some("recipient_ended");
+						cause = Some(BlockCause::RecipientEnded);
 					}
 					changed.waiting_for_evidence = false;
 				} else if d.waiting_for_evidence && recipient(&state.runtime, &run, &d.recipient, d)
@@ -992,12 +995,17 @@ pub(super) async fn recheck(
 					if d.state() == DecisionState::Accepted {
 						changed.verified_at_acceptance = check.status == EvidenceStatus::Verified;
 						if !changed.verified_at_acceptance {
-							cause = Some("required_reply_absent");
+							cause = Some(BlockCause::RequiredReplyAbsent);
 						}
 					}
-					notices.entry(run_id).or_default().push(
-						json!({"delivery_ref":id,"status":"verification_available","version":d.version()}),
-					);
+					notices
+						.entry(run_id)
+						.or_default()
+						.push(DeliveryUpdate::Verification {
+							delivery_ref: id.to_owned(),
+							status: UpdateStatus::VerificationAvailable,
+							version: d.version(),
+						});
 				} else {
 					continue;
 				}
@@ -1007,8 +1015,17 @@ pub(super) async fn recheck(
 					targets.extend(state.runtime.conductor);
 					targets.extend(submitter(&state.runtime, name, item));
 					for target in targets {
-						notices.entry(target).or_default().push(json!({"queue":name,"wave":q.state.items[item].wave,
-                            "item_id":item,"recipient":d.recipient,"plan_change_required":true,"reason":reason}));
+						notices
+							.entry(target)
+							.or_default()
+							.push(DeliveryUpdate::Blocked {
+								queue: name.to_string(),
+								wave: q.state.items[item].wave.clone(),
+								item_id: item.to_string(),
+								recipient: d.recipient.clone(),
+								plan_change_required: true,
+								reason,
+							});
 					}
 				}
 				changes.push((name.clone(), item.clone(), *id, changed));
@@ -1030,7 +1047,7 @@ pub(super) async fn recheck(
 			})?;
 	}
 	for (target, updates) in notices {
-		let content = json!({"delivery_updates":updates});
+		let content = json!({"delivery_updates":&updates});
 		let key = format!(
 			"{}delivery-check:{}",
 			aidash_domain::run_input::TEAM_NOTICE_PREFIX,
@@ -1040,10 +1057,7 @@ pub(super) async fn recheck(
 			&f.store,
 			access.tx.native_mut(),
 			target,
-			&[QueueNotice::DeliveryUpdates {
-				updates: content["delivery_updates"].clone(),
-			}
-			.into()],
+			&[QueueNotice::DeliveryUpdates { updates }.into()],
 			key,
 			state.cause(),
 		)

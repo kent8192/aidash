@@ -19,7 +19,10 @@ pub use conductor::{ConductorNotice, ConductorReply, RequestAuthor};
 pub use goal::GoalNotice;
 pub use host::{HostNotice, NoticeText, Said, Writer, render_quoted, render_texts};
 pub use pod::{PodNotice, RetryBase, SavedTree};
-pub use queue::{BreakerResume, PilotCause, QueueNotice, ReconciledCall};
+pub use queue::{
+	BlockCause, BreakerResume, DeliveryUpdate, PilotCause, QueueNotice, ReconciledCall,
+	UpdateStatus,
+};
 pub use team::{ExchangedFile, ReplyTool, TeamNotice};
 
 #[cfg(test)]
