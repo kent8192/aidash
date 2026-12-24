@@ -37,10 +37,7 @@ pub(crate) async fn issue(
 	.fetch_optional(&mut **lease.tx())
 	.await?;
 	if existing.is_none() {
-		let principal = lease.saved()?["subject"]
-			.as_str()
-			.ok_or(Error::Forbidden)?
-			.to_owned();
+		let principal = lease.principal();
 		let inserted = lock_order::execute_checked_insert_for(
 			lease.tx().as_mut(),
 			LockResource::MemoryParticipants,

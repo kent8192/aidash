@@ -5,6 +5,7 @@ use crate::{
 	journal::{read, save},
 	kube_transport::{Exec, Outcome},
 	refusal::unwritten,
+	task_pods::thread_clears,
 	unavailable,
 };
 use aidash_runner_proof::{request_identity, verify_receipt};
@@ -18,7 +19,7 @@ use base64::{
 	Engine,
 	engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -1409,13 +1410,7 @@ impl Controller {
 			if state != recorded {
 				save(&path, &state).map_err(unwritten)?;
 			}
-			return Ok(PodReceipt {
-				protocol: "aidash-runner/3".into(),
-				pod: name,
-				claim: claim.into(),
-				reset: false,
-				image_changed,
-			});
+			return pod_receipt(name, claim, &mounted, image_changed);
 		}
 		let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
 		state["pod_uid"] = json!(uid);
@@ -1591,13 +1586,7 @@ impl Controller {
 		map.extend(metadata.as_object().unwrap().clone());
 		map.extend(observation.as_object().unwrap().clone());
 		save(&path, &state).map_err(unwritten)?;
-		Ok(PodReceipt {
-			protocol: "aidash-runner/3".into(),
-			pod: name,
-			claim: claim.into(),
-			reset: false,
-			image_changed: changed,
-		})
+		pod_receipt(name, claim, &mounted, changed)
 	}
 	/// Tell the guest whether it may take commands, and how many at a time.
 	async fn allow_commands(&self, pod: &str, uid: &str, open: bool, slots: u64) -> Reply<()> {
@@ -1763,6 +1752,25 @@ impl Controller {
 				.and_then(|s| s["last_command_at"].as_f64())
 				.is_some_and(|t| t > now()))
 	}
+}
+/// What `pods/ensure` answers. The UID of the claim and its Thread wipes name
+/// the volume behind the Pod, so that a patch receipt is only looked for on the
+/// volume the patch was claimed on (#2188).
+fn pod_receipt(
+	pod: String,
+	claim: &str,
+	volume: &PersistentVolumeClaim,
+	image_changed: bool,
+) -> Reply<PodReceipt> {
+	Ok(PodReceipt {
+		protocol: "aidash-runner/3".into(),
+		pod,
+		claim: claim.into(),
+		reset: false,
+		image_changed,
+		claim_uid: volume.metadata.uid.clone(),
+		clears: thread_clears(volume)?,
+	})
 }
 fn policy(cfg: &Value) -> Reply<Value> {
 	let peer = |namespace: &str, selector: &str| -> Reply<Value> {

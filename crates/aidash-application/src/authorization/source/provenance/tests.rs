@@ -1,5 +1,6 @@
 use super::*;
 use crate::authorization::visits::{ReadVisit, ReadVisits};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::semantic::{Source, mutations::Entry, remote::SourceRead};
 use async_trait::async_trait;
 use chrono::{TimeZone, Utc};
@@ -120,7 +121,7 @@ async fn revoked_permission_does_not_read_the_source_text() {
 	scope.permitted = false;
 	assert!(matches!(
 		verify(&mut scope, Uuid::from_u128(1)).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	assert_eq!(scope.calls, vec!["sources", "entry", "permission"]);
 }
@@ -131,7 +132,7 @@ async fn unavailable_source_remains_an_authority_denial() {
 	scope.text = None;
 	assert!(matches!(
 		verify(&mut scope, Uuid::from_u128(1)).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	));
 	assert_eq!(scope.calls, vec!["sources", "entry", "permission", "text"]);
 }

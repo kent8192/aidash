@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
 	Error, Result,
-	apps::{collections::service::open_app_access, identity::models::AuthorizationCatalog},
+	apps::{collections::service::begin_app_access, identity::models::AuthorizationCatalog},
 	authorization::{access::Access, identity::SubjectIdentity},
 	store::Store,
 };
@@ -298,6 +298,55 @@ impl Viewer {
 	}
 }
 
+const REFUSED: Error = Error::ForbiddenBecause(ForbiddenReason::PolicyDenied);
+
+/// The Nodes the app holding a Viewer Token reaches as `access` finds the
+/// approvals, and never none. `None` for a caller that no approval bounds.
+///
+/// The Placement or trial the token was minted for must still be there. The id
+/// of a trial that ended names neither, so its token reaches nothing, even when
+/// the version it showed is in service and approved.
+async fn nodes_now(access: &mut Access, scope: &AppCallerScope) -> Result<Option<Vec<NodeName>>> {
+	if scope.caller_kind != AppCallerKind::ViewerToken {
+		return Ok(None);
+	}
+	let (app, held) = scope
+		.app
+		.as_ref()
+		.zip(scope.placement.as_ref())
+		.ok_or(REFUSED)?;
+	if builtins::find_builtin(builtins::shipped()?, &app.id).is_some() {
+		return Ok(None);
+	}
+	let id = held.placement_id().ok_or(REFUSED)?;
+	let tenant = access.identity.tenant.clone();
+	let viewer = Viewer::of(access).await?;
+	let placed = repository::get_placement(&mut **access.tx, &tenant, id).await?;
+	let (placement, approvals) = match placed {
+		Some(placement) => {
+			if placement.spec.app_id != app.id || !viewer.admitted_by(&placement, None) {
+				return Err(REFUSED);
+			}
+			let tx = access.tx.native_mut();
+			let stored = repository::get_app_version(tx, &tenant, &app.id, &app.version)
+				.await?
+				.ok_or(REFUSED)?;
+			(placement, AppApprovals::of(tx, &tenant, &stored).await?)
+		}
+		None => {
+			let trial = trials::of_token(access, app, held).await?.ok_or(REFUSED)?;
+			(trial.placement, AppApprovals::TRIAL)
+		}
+	};
+	let placed = placement.spec.to_placement_scope()?;
+	let mut nodes = viewer.reach(&approvals).within(held);
+	nodes.retain(|node| placed.allows_node(node));
+	if nodes.is_empty() {
+		return Err(REFUSED);
+	}
+	Ok(Some(nodes))
+}
+
 /// What the app holding a Viewer Token reaches now. The token says what the
 /// gateway allowed when it minted it; the approvals may have been withdrawn or
 /// narrowed since.
@@ -309,42 +358,29 @@ pub(crate) async fn current_scope(
 	if scope.caller_kind != AppCallerKind::ViewerToken {
 		return Ok(scope);
 	}
-	const REFUSED: Error = Error::ForbiddenBecause(ForbiddenReason::PolicyDenied);
-	let (app, placement) = scope
-		.app
-		.clone()
-		.zip(scope.placement.take())
-		.ok_or(REFUSED)?;
-	if builtins::find_builtin(builtins::shipped()?, &app.id).is_some() {
-		scope.placement = Some(placement);
-		return Ok(scope);
+	let mut access = begin_app_access(store, identity).await?;
+	let nodes = nodes_now(&mut access, &scope).await;
+	if let Some(nodes) = access.finish(nodes).await? {
+		scope.placement = scope.placement.map(|held| limited(held, &nodes));
 	}
-	let mut access = open_app_access(store, identity).await?;
-	let nodes = async {
-		let tenant = access.identity.tenant.clone();
-		let viewer = Viewer::of(&mut access).await?;
-		let approvals = if trials::of_token(&mut access, &app, &placement)
-			.await?
-			.is_some()
-		{
-			AppApprovals::TRIAL
-		} else {
-			let tx = access.tx.native_mut();
-			let stored = repository::get_app_version(tx, &tenant, &app.id, &app.version)
-				.await?
-				.ok_or(REFUSED)?;
-			AppApprovals::of(tx, &tenant, &stored).await?
-		};
-		let nodes = viewer.reach(&approvals).within(&placement);
-		if nodes.is_empty() {
-			return Err(REFUSED);
-		}
-		Ok(nodes)
-	}
-	.await;
-	let nodes = access.finish(nodes).await?;
-	scope.placement = Some(limited(placement, &nodes));
 	Ok(scope)
+}
+
+/// Refuses work under a scope that [`current_scope`] narrowed, when the app has
+/// lost one of its Nodes since. The caller asks again and gets what is left.
+pub(crate) async fn confirm(access: &mut Access, scope: &AppCallerScope) -> Result<()> {
+	let Some(now) = nodes_now(access, scope).await? else {
+		return Ok(());
+	};
+	let holds = match &scope.placement {
+		Some(PlacementScope::Node { node, .. }) => now.contains(node),
+		Some(PlacementScope::Tenant {
+			allowed_nodes: Some(nodes),
+			..
+		}) => nodes.iter().all(|node| now.contains(node)),
+		_ => false,
+	};
+	if holds { Ok(()) } else { Err(REFUSED) }
 }
 
 #[cfg(test)]

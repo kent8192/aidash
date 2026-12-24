@@ -25,14 +25,13 @@ use uuid::Uuid;
 pub fn gql_error(error: Error) -> async_graphql::Error {
 	let code = match &error {
 		Error::Unauthorized | Error::CredentialUnauthorized(_) => AppApiErrorCode::Unauthorized,
-		Error::Forbidden
-		| Error::ForbiddenBecause(_)
-		| Error::CredentialForbidden(_)
-		| Error::AuthorityRefused(_) => AppApiErrorCode::Forbidden,
+		Error::ForbiddenBecause(_) | Error::CredentialForbidden(_) | Error::AuthorityRefused(_) => {
+			AppApiErrorCode::Forbidden
+		}
 		Error::NotFound(_) => AppApiErrorCode::NotFound,
 		Error::Conflict(_) => AppApiErrorCode::Conflict,
 		Error::BudgetExhausted { .. } => AppApiErrorCode::BudgetExhausted,
-		Error::Refused(_) => AppApiErrorCode::Refused,
+		Error::Refused(_) | Error::ToolRefused(_) => AppApiErrorCode::Refused,
 		Error::Unprocessable(_) => AppApiErrorCode::Unprocessable,
 		Error::Invalid(_) | Error::InvalidDocument(_) => AppApiErrorCode::Invalid,
 		Error::Unavailable(_) => AppApiErrorCode::Unavailable,

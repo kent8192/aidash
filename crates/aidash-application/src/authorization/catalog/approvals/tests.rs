@@ -1,5 +1,6 @@
 use super::*;
 use crate::ports::catalog::CatalogMutation;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	identity::{
 		catalog::{CatalogRestriction, RestrictionChange},
@@ -166,13 +167,13 @@ impl CatalogApprovalScope for Fixture {
 		self.actions
 			.contains(action)
 			.then_some(())
-			.ok_or(Error::Forbidden)
+			.ok_or(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	}
 	async fn require_subject(&mut self, _: &str, action: &str, _: &BTreeSet<String>) -> Result<()> {
 		self.actions
 			.contains(action)
 			.then_some(())
-			.ok_or(Error::Forbidden)
+			.ok_or(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	}
 	fn policy(&mut self) -> &mut PolicyBundle {
 		&mut self.policy
@@ -250,7 +251,13 @@ async fn approving_without_catalog_approve_is_refused() {
 	// Act
 	let result = approve(&mut fixture, &[approval("model", true)]).await;
 	// Assert
-	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+	assert!(
+		matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+		),
+		"{result:?}"
+	);
 	assert!(fixture.writes.is_empty());
 }
 
@@ -560,7 +567,7 @@ async fn an_agent_cannot_approve_a_playbook() {
 	scope.direct_person = false;
 	assert!(matches!(
 		approve(&mut scope, &[approval("saved-team", true)]).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
 	));
 	assert!(scope.writes.is_empty());
 }

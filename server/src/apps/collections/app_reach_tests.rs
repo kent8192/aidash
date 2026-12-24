@@ -5,15 +5,18 @@
 #![allow(clippy::disallowed_methods)] // Fixtures inspect rows outside a tenancy scope.
 
 use super::scope_token;
+use super::service::{self, CallContext, RecordsCaller};
 use super::tests::{BrowserPerson, TestEnv, full_policy};
 use crate::apps::execution::{
 	repositories::previews::Gateway,
 	serializers::preview::{DEFAULT_POD_PORT, PreviewConfig},
 	test_database::{DatabaseFuture, database},
 };
+use crate::apps::tenant_apps::reach;
 use aidash_domain::app_api::{
-	AppCallerKind, AppTokenClaims, DeclaredEffect, DeclaredEffects, PlacementScope,
+	AppCallerKind, AppCallerScope, AppTokenClaims, DeclaredEffect, DeclaredEffects, PlacementScope,
 };
+use aidash_domain::nodes::NodeName;
 use aidash_domain::registry::EntityRef;
 use reqwest::Method;
 use rstest::rstest;
@@ -109,6 +112,8 @@ impl Pages {
 			address,
 			http: reqwest::Client::builder()
 				.redirect(reqwest::redirect::Policy::none())
+				// The gateway keeps one connection to one app's origin.
+				.pool_max_idle_per_host(0)
 				.build()
 				.unwrap(),
 			_stop: stop,
@@ -125,7 +130,8 @@ impl Pages {
 				format!("http://{}{}{query}", self.address, url.path()),
 			)
 			.header("host", url.host_str().unwrap())
-			.header("origin", format!("https://{}", url.host_str().unwrap()));
+			.header("origin", format!("https://{}", url.host_str().unwrap()))
+			.header("sec-fetch-site", "same-origin");
 		if let Some(cookie) = cookie {
 			request = request.header("cookie", cookie);
 		}
@@ -175,36 +181,44 @@ impl Page<'_> {
 	}
 }
 
-/// What the app's own server reads of `node`, holding a token as wide as an
-/// earlier approval allowed.
-async fn records(env: &TestEnv, subject: &str, node: &str) -> Result<u64, String> {
-	let token = scope_token::mint(
-		&env.federation,
-		&AppTokenClaims {
-			tenant: TENANT.into(),
-			subject: subject.into(),
-			caller_kind: AppCallerKind::ViewerToken,
-			app_version_id: Some(Uuid::now_v7()),
-			app: Some(EntityRef {
-				id: APP.into(),
-				version: "1.0.0".into(),
-			}),
-			placement: Some(PlacementScope::Tenant {
-				placement_id: Some(Uuid::now_v7()),
-				allowed_nodes: None,
-			}),
-			placement_settings: json!({}),
-			node: None,
-			declared_effects: DeclaredEffects::new([DeclaredEffect::RecordsRead]),
-			run_id: None,
-			run_task_id: None,
-			duty_id: None,
-			script_tool_version: None,
-			invocation_id: None,
-			exp: (chrono::Utc::now() + chrono::Duration::minutes(10)).timestamp(),
-		},
-	)
-	.unwrap();
+/// The token of the app's own server, as wide as an earlier approval allowed.
+fn claims(placement: &Value, subject: &str) -> AppTokenClaims {
+	AppTokenClaims {
+		tenant: TENANT.into(),
+		subject: subject.into(),
+		caller_kind: AppCallerKind::ViewerToken,
+		app_version_id: Some(Uuid::now_v7()),
+		app: Some(EntityRef {
+			id: APP.into(),
+			version: "1.0.0".into(),
+		}),
+		placement: Some(PlacementScope::Tenant {
+			placement_id: Some(serde_json::from_value(placement["id"].clone()).unwrap()),
+			allowed_nodes: None,
+		}),
+		placement_settings: json!({}),
+		node: None,
+		declared_effects: DeclaredEffects::new([
+			DeclaredEffect::RecordsRead,
+			DeclaredEffect::RecordsWrite,
+		]),
+		run_id: None,
+		run_task_id: None,
+		duty_id: None,
+		script_tool_version: None,
+		invocation_id: None,
+		exp: (chrono::Utc::now() + chrono::Duration::minutes(10)).timestamp(),
+	}
+}
+
+/// What the app's own server reads of `node` through `placement`.
+async fn records(
+	env: &TestEnv,
+	placement: &Value,
+	subject: &str,
+	node: &str,
+) -> Result<u64, String> {
+	let token = scope_token::mint(&env.federation, &claims(placement, subject)).unwrap();
 	let response = env
 		.http
 		.post(format!("{}/api/app", env.server.url))
@@ -275,23 +289,24 @@ async fn an_app_is_used_only_where_and_by_whom_it_is_approved(
 		("static/app.css", "body {}"),
 	]
 	.into();
+	let package = json!({
+		"manifest": {
+			"schema_version": 1, "id": APP, "version": "1.0.0", "name": "Board",
+			"source": "marketplace", "entry": "server.ts",
+			"declared_effects": ["records:read"],
+			"settings_schema": {
+				"$schema": "https://json-schema.org/draft/2020-12/schema",
+				"type": "object", "additionalProperties": false, "properties": {}
+			}
+		},
+		"files": files,
+	});
 	let (status, body) = call(
 		&env,
 		&alice,
 		Method::POST,
 		"/api/tenant-apps/install",
-		json!({
-			"manifest": {
-				"schema_version": 1, "id": APP, "version": "1.0.0", "name": "Board",
-				"source": "marketplace", "entry": "server.ts",
-				"declared_effects": ["records:read"],
-				"settings_schema": {
-					"$schema": "https://json-schema.org/draft/2020-12/schema",
-					"type": "object", "additionalProperties": false, "properties": {}
-				}
-			},
-			"files": files,
-		}),
+		package.clone(),
 	)
 	.await;
 	assert_eq!(status, 201, "{body}");
@@ -362,9 +377,59 @@ async fn an_app_is_used_only_where_and_by_whom_it_is_approved(
 	// Bob reads B alone, so the app is not there for him.
 	assert_eq!(ticket(&bob, &everywhere).await.0, 403);
 	assert_eq!(listed(&bob).await, 0);
-	records(&env, "bob", &b).await.unwrap_err();
-	records(&env, "carol", &b).await.unwrap_err();
-	assert_eq!(records(&env, "carol", &a).await, Ok(1));
+	records(&env, &everywhere, "bob", &b).await.unwrap_err();
+	records(&env, &everywhere, "carol", &b).await.unwrap_err();
+	assert_eq!(records(&env, &everywhere, "carol", &a).await, Ok(1));
+	// A token names a Placement that is there, and reaches no further than it.
+	let nowhere = json!({ "id": Uuid::now_v7() });
+	records(&env, &nowhere, "carol", &a).await.unwrap_err();
+	records(&env, &in_a, "bob", &b).await.unwrap_err();
+
+	// Requests the boundary let in while A was approved, which have not read or
+	// written yet when the approval of A goes.
+	let admitted = reach::current_scope(
+		&env.federation.store,
+		&alice.identity,
+		claims(&everywhere, "alice").into_scope(),
+	)
+	.await
+	.unwrap();
+	assert!(admitted.require_node(&NodeName::parse(&a).unwrap()).is_ok());
+	let context = CallContext::default();
+	let on_a = async |scope: &AppCallerScope| {
+		let caller = |reads| RecordsCaller::app(&alice.identity, &context, Some(scope), reads);
+		let listed = service::list_collections(&env.federation, caller(true), &a, false)
+			.await
+			.map(|found| found.len());
+		let written =
+			service::create_collection(&env.federation, caller(false), &a, "late", None).await;
+		(listed.map_err(|error| error.to_string()), written.is_ok())
+	};
+	let caller = RecordsCaller::app(&alice.identity, &context, Some(&admitted), true);
+	let listed_now = service::list_collections(&env.federation, caller, &a, false).await;
+	assert_eq!(listed_now.unwrap().len(), 1);
+
+	// A trial of another version opens in B, although the version in service is
+	// approved in A alone.
+	let mut next = package.clone();
+	next["manifest"]["version"] = json!("1.1.0");
+	let (status, body) = call(&env, &alice, Method::POST, "/api/tenant-apps/install", next).await;
+	assert_eq!(status, 201, "{body}");
+	let (status, trial) = call(
+		&env,
+		&alice,
+		Method::POST,
+		&format!("/api/tenant-apps/{APP}/versions/1.1.0/trial"),
+		json!({ "node": b }),
+	)
+	.await;
+	assert_eq!(status, 200, "{trial}");
+	let (status, opened) = ticket(&alice, &trial).await;
+	assert_eq!(status, 200, "{opened}");
+	let trial_page = pages.open(&opened).await;
+	let file = trial_page.send(Method::GET, "/static/app.css").await;
+	assert_eq!(file.status(), 200);
+	assert_eq!(ticket(&carol, &trial).await.0, 404);
 
 	// Carol opens A, and leaves another ticket for later.
 	let (status, opened) = ticket(&carol, &in_a).await;
@@ -380,17 +445,27 @@ async fn an_app_is_used_only_where_and_by_whom_it_is_approved(
 	// B is approved and A withdrawn: whoever has A open loses it, and B works.
 	approve(&env, &alice, &b, true, &[]).await;
 	approve(&env, &alice, &a, false, &[]).await;
+	let (listed_late, written_late) = on_a(&admitted).await;
+	assert!(listed_late.is_err(), "{listed_late:?}");
+	assert!(!written_late);
+	let late = env
+		.count("SELECT COUNT(*) FROM collections WHERE name = 'late'")
+		.await;
+	assert_eq!(late, 0);
+	// Alice herself, without the app, still works in A.
+	let own = service::list_collections(&env.federation, &alice.identity, &a, false).await;
+	assert_eq!(own.unwrap().len(), 1);
 	assert_eq!(in_a_page.statuses().await, [403; 3]);
 	assert_eq!(pages.open(&unused).await.statuses().await, [403; 3]);
 	assert_eq!(ticket(&carol, &in_a).await.0, 403);
-	records(&env, "carol", &a).await.unwrap_err();
+	records(&env, &everywhere, "carol", &a).await.unwrap_err();
 	tokio::time::timeout(Duration::from_secs(60), async {
 		while let Ok(Some(_)) = live.chunk().await {}
 	})
 	.await
 	.expect("the open page is told nothing more");
 
-	assert_eq!(records(&env, "bob", &b).await, Ok(1));
+	assert_eq!(records(&env, &everywhere, "bob", &b).await, Ok(1));
 	let (status, in_b) = place(&env, &alice, in_node(&b)).await;
 	assert_eq!(status, 201, "{in_b}");
 	let mut open = Vec::new();
@@ -412,8 +487,8 @@ async fn an_app_is_used_only_where_and_by_whom_it_is_approved(
 		assert_eq!(page.statuses().await, [403; 3]);
 	}
 	assert_eq!(ticket(&bob, &in_b).await.0, 403);
-	records(&env, "bob", &b).await.unwrap_err();
-	assert_eq!(records(&env, "carol", &b).await, Ok(1));
+	records(&env, &everywhere, "bob", &b).await.unwrap_err();
+	assert_eq!(records(&env, &everywhere, "carol", &b).await, Ok(1));
 	assert_eq!(ticket(&carol, &in_b).await.0, 200);
 	// Nor may a Placement name anybody the approval does not.
 	let mut wider = in_node(&b);

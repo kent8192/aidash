@@ -433,7 +433,7 @@ pub(crate) async fn agent_of_place(
 	place: &str,
 ) -> Result<String> {
 	let app = calling_app(scope)?;
-	let mut access = open_app_access(store, identity).await?;
+	let mut access = open_app_access(store, identity, scope).await?;
 	let found = version(&mut access, &app.id, &app.version).await;
 	let (manifest, chosen) = access
 		.finish(found)
@@ -482,7 +482,7 @@ pub(crate) async fn app_agents(
 	node: &NodeName,
 ) -> Result<Vec<AppAgentObject>> {
 	let app = calling_app(scope)?;
-	let mut access = open_app_access(store, identity).await?;
+	let mut access = open_app_access(store, identity, scope).await?;
 	let listed = async {
 		let resource = access.node_resource(node).await?;
 		access.require(&resource, NODE_USE).await?;
@@ -519,13 +519,14 @@ async fn unavailable(
 	let Some(agent) = approved(access, Some(node), name).await? else {
 		return Ok(Some(AppAgentUnavailable::NotApproved));
 	};
+
 	match startable(store, access, name).await {
 		Ok(()) => return Ok(None),
 		Err(
-			Error::Forbidden
-			| Error::ForbiddenBecause(_)
+			Error::ForbiddenBecause(_)
 			| Error::AuthorityRefused(_)
 			| Error::Refused(_)
+			| Error::ToolRefused(_)
 			| Error::NotFound(_)
 			| Error::Invalid(_)
 			| Error::Conflict(_)

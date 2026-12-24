@@ -2,7 +2,7 @@
 //! (#772): the model is told once, then those its Run created are abandoned as
 //! the parent completes, and a person is asked about the rest.
 use super::*;
-use aidash_domain::unassigned::{self, UnassignedTask};
+use aidash_domain::unassigned::UnassignedTask;
 
 fn task(n: u128, abandonable: bool, handed_over: bool) -> UnassignedTask {
 	UnassignedTask {
@@ -83,10 +83,9 @@ async fn a_final_answer_beside_an_unassigned_task_is_held_and_the_model_is_told(
 	assert!(fixture.backend.0.published.lock().unwrap().is_empty());
 	assert!(matches!(
 		saved.context.events().last(),
-		Some(ContextEvent::UnassignedTasksTold { tasks, instruction })
+		Some(ContextEvent::UnassignedTasksTold { tasks })
 			if tasks.len() == 1
 				&& tasks[0].id == Uuid::from_u128(1)
-				&& instruction == unassigned::TOLD_INSTRUCTION
 	));
 }
 
@@ -413,8 +412,9 @@ async fn an_answer_the_task_refuses_goes_back_to_the_agent(mut fixture: Fixture)
 	assert!(saved.context.final_completion.is_none());
 	assert!(saved.context.events().any(|event| matches!(
 		event,
-		ContextEvent::GoalFeedback { instruction }
-			if instruction.contains("the final answer must be only JSON")
+		ContextEvent::GoalFeedback {
+			notice: GoalNotice::AnswerFormRefused { reason },
+		} if reason == "the final answer must be only JSON"
 	)));
 }
 
@@ -488,7 +488,12 @@ async fn abandoning_needs_task_abandon_for_each_task_and_a_refusal_changes_nothi
 	state.denied_action = Some("task.abandon");
 	answer(&mut fixture.run, "All done, twice.");
 	let refused = advance_sources(&mut fixture).await;
-	assert!(matches!(refused, Err(Error::Forbidden)));
+	assert!(matches!(
+		refused,
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied
+		))
+	));
 	assert!(
 		fixture
 			.backend

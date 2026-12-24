@@ -10,6 +10,7 @@ use crate::ports::{
 	tools::PluginSessions,
 };
 use crate::{OutsideTx, outside_tx::Within};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	identity::Principal,
 	provider::ModelResponse,
@@ -406,7 +407,7 @@ impl SandboxScope for Scope<'_> {
 			std::future::pending::<()>().await;
 		}
 		if self.repository.failure == Some("authority") {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		} else {
 			Ok(())
 		}
@@ -867,11 +868,15 @@ async fn missing_disabled_empty_or_foreign_profile_is_never_admitted(
 	if failure != "profile_missing" {
 		input.profile_id = Some("profile".into());
 	}
-	assert!(
-		admit(&repository.admission(), draft().id, input)
-			.await
-			.is_err()
-	);
+	let error = admit(&repository.admission(), draft().id, input)
+		.await
+		.err()
+		.unwrap();
+	match failure {
+		"profile_disabled" => assert!(matches!(error, Error::Conflict(_))),
+		"profile_foreign" => assert!(matches!(error, Error::Invalid(_))),
+		_ => {}
+	}
 	let state = repository.state.lock().unwrap();
 	assert!(!state.active);
 	assert!(!state.committed);
@@ -1404,7 +1409,10 @@ async fn a_caller_who_may_not_test_the_draft_makes_no_server_answer() {
 	let mut repository = plugin_repository(&["docs"], &sessions);
 	repository.failure = Some("authority");
 	let refused = admit(&repository.admission(), draft().id, input()).await;
-	assert!(matches!(refused, Err(Error::Forbidden)));
+	assert!(matches!(
+		refused,
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+	));
 	assert!(sessions.listings().is_empty());
 	assert!(!repository.state.lock().unwrap().committed);
 }

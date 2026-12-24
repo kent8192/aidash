@@ -438,7 +438,7 @@ async fn versions_registered_at_once_keep_one_origin(
 }
 
 /// Puts an ordinary definition into the Registry of `globex`.
-async fn define(env: &TestEnv, id: &str, kind: &str) {
+async fn define(env: &TestEnv, id: &str, version: &str, kind: &str) {
 	let config = match kind {
 		"tool" => json!({
 			"registry_deployment": env.federation.config.deployment,
@@ -449,19 +449,25 @@ async fn define(env: &TestEnv, id: &str, kind: &str) {
 				"replay": "read_only",
 			},
 		}),
+		"model" => json!({
+			"provider": "openai_compatible", "model_id": "fixture",
+			"endpoint": "http://127.0.0.1:9/v1", "context_window": 128000,
+			"provider_max_output_tokens": 4096, "modalities": ["text"], "cost": {},
+		}),
 		_ => json!({
-			"schema_version": 1, "model": { "id": "mine-model", "version": "1.0.0" },
+			"model": { "id": "mine-model", "version": "1.0.0" },
 			"instructions": "Wait", "bindings": [], "remove_default": [],
 		}),
 	};
 	sqlx::query(
 		"INSERT INTO registry (tenant, id, version, kind, metadata) \
-		 VALUES ('globex', $1, '1.0.0', $2, $3)",
+		 VALUES ('globex', $1, $2, $3, $4)",
 	)
 	.bind(id)
+	.bind(version)
 	.bind(kind)
 	.bind(json!({
-		"id": id, "version": "1.0.0", "kind": kind, "name": { "en": "Mine" },
+		"id": id, "version": version, "kind": kind, "name": { "en": "Mine" },
 		"description": { "en": "Mine" }, "capabilities": [], "tags": [],
 		"languages": [], "schema": {}, "config": config,
 	}))
@@ -483,7 +489,10 @@ async fn an_app_never_replaces_another_kind_of_definition(
 		.seed_tenant_with_policy("globex", full_policy("globex", &["gina"]))
 		.await;
 	let gina = env.browser_person(&globex, "globex", "gina").await;
-	define(&env, APP, kind).await;
+	if kind == "agent" {
+		define(&env, "mine-model", "1.0.0", "model").await;
+	}
+	define(&env, APP, "1.0.0", kind).await;
 	let before = stored(&env).await;
 	let bundle = app(APP, "1.0.0", "app");
 	let (status, body) = post(&env, &gina, "/api/tenant-apps/install", bundle).await;
@@ -509,12 +518,7 @@ async fn an_app_never_replaces_another_kind_of_definition(
 	.await
 	.unwrap();
 	let tool = format!("{APP}.count");
-	define(&env, &tool, kind).await;
-	sqlx::query("UPDATE registry SET version = '1.1.0' WHERE tenant = 'globex' AND id = $1")
-		.bind(&tool)
-		.execute(env.driver())
-		.await
-		.unwrap();
+	define(&env, &tool, "1.1.0", kind).await;
 	let definition = async || -> (String, String) {
 		sqlx::query_as(
 			"SELECT kind, metadata::text FROM registry WHERE tenant = 'globex' AND id = $1",

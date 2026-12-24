@@ -81,6 +81,14 @@ pub(crate) fn browser_deployment_administrator_allowed(method: &Method, path: &s
 	{
 		return true;
 	}
+	// Deployment Administrators stop one package version for every Tenant (#1499, #1658 d35).
+	if *method == Method::POST
+		&& matches!(
+			segments.as_slice(),
+			["", "marketplace", "packages", _, "recall"]
+		) {
+		return true;
+	}
 	path.starts_with("/dashboard/") || path.starts_with("/authorization/")
 }
 

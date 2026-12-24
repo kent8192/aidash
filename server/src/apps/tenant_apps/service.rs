@@ -554,7 +554,7 @@ pub(crate) async fn manages_placement(
 ) -> Result<bool> {
 	match require_manage_placement(access, scope, node).await {
 		Ok(()) => Ok(true),
-		Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => Ok(false),
+		Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => Ok(false),
 		Err(error) => Err(error),
 	}
 }
@@ -1956,10 +1956,13 @@ pub async fn issue_placement_ticket(
 				(trial.placement, Some(trial.version.manifest.version))
 			}
 		};
-		if !Viewer::of(access)
-			.await?
-			.opens(access, builtins, &placement, None)
-			.await?
+		// Loading a trial checked its owner. The approvals of the version in
+		// service say nothing about the version it shows.
+		if trial.is_none()
+			&& !Viewer::of(access)
+				.await?
+				.opens(access, builtins, &placement, None)
+				.await?
 		{
 			return Err(TenantAppsError::Server(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::PolicyDenied,

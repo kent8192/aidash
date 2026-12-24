@@ -166,7 +166,7 @@ pub async fn newer(
 		.await;
 		match usable {
 			Ok(None) => latest = Some(candidate),
-			Ok(Some(_)) | Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {}
+			Ok(Some(_)) | Err(Error::ForbiddenBecause(_)) => {}
 			Err(error) => return Err(error),
 		}
 	}

@@ -92,7 +92,7 @@ pub fn definitions() -> Result<Vec<Entry>> {
 pub const CONFIGURING_APPS_AND_SCRIPTS_DIGEST_VERSION: &str = "1.2.0";
 #[cfg(test)]
 pub const CONFIGURING_APPS_AND_SCRIPTS_DIGEST: &str =
-	"e080f70dfd87b3bf77c1a6456841f6d8bf48d73ae6d048fd6814e33b9becdda1";
+	"ef6f961384c48c4f9c0f1a7d66d81dcecf5017303bf410cc3f3f353b5080765a";
 
 pub fn configuring_apps_and_scripts() -> Result<Entry> {
 	let mut files = Vec::new();

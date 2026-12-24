@@ -20,6 +20,6 @@ Build, test, register, and pin **Script tools**, wire **Duties and events**, and
 - `apps.md` — `app_find`, `app_scaffold`, `app_validate`, `app_register`, `app_request`, `app_place`.
 - `app-spec.md` — `app.json` spec, App Pod constraints, security, HTMX/SSE/bridge, App API GraphQL.
 - `app-authoring.md` — Modular `apps/template/` layout, utilities, creating and customizing apps.
-- `duties-and-events.md` — Routers/Watchers, triggers, Delayed Events, `allowed_script_tools`.
-- `keeping-a-condition-true.md` — Watch a condition, correct it once per item, stop after three tries, hand work to the Conductor.
+- `duties-and-events.md` — Routers, Watchers, triggers, Delayed Events.
+- `keeping-a-condition-true.md` — Check, correct, stop.
 - `examples.md` — Runnable Python and TypeScript examples.

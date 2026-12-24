@@ -2,6 +2,7 @@ use super::*;
 use crate::agent_plugin::{
 	ListedTool, Listing, PluginSettings, ServerSettings, fixtures::reference, pin, schema_digest,
 };
+use crate::tool::KnowledgeRefusal;
 
 const PLUGIN: &str = "acme-tools";
 
@@ -139,7 +140,9 @@ fn a_changed_digest_is_refused_when_loading_a_plugin_tool() {
 			&schema_digest(&json!({})),
 			1,
 		),
-		Err(Error::Invalid("CAPABILITY_CHANGED".into()))
+		Err(Error::ToolRefused(
+			KnowledgeRefusal::CapabilityChanged.boxed()
+		))
 	);
 }
 

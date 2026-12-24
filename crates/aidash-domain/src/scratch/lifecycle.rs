@@ -491,8 +491,7 @@ impl Run {
 				if let Some(checkpoint) = self.slot.checkpoint_mut(key) {
 					checkpoint.state = CheckpointState::Pending;
 					checkpoint.attempts = 0;
-					checkpoint.requested = false;
-					checkpoint.retry_at = None;
+					checkpoint.end_request(None);
 				}
 			}
 			Event::Discard => {
@@ -862,14 +861,13 @@ impl Run {
 			self.ignore(Ignored::Duplicate);
 			return;
 		}
-		checkpoint.requested = false;
 		if !counted {
-			checkpoint.retry_at = Some(now + layer::UNCOUNTED_RETRY);
+			checkpoint.end_request(Some(now + layer::UNCOUNTED_RETRY));
 			return;
 		}
 		checkpoint.attempts += 1;
 		checkpoint.state = CheckpointState::Lost;
-		checkpoint.retry_at = Some(now + layer::save_backoff(checkpoint.attempts));
+		checkpoint.end_request(Some(now + layer::save_backoff(checkpoint.attempts)));
 		if key == final_key && saving && checkpoint.attempts >= SAVE_ATTEMPTS {
 			checkpoint.retry_at = None;
 			self.slot.layer.state = LayerState::Unsaved;
@@ -1019,8 +1017,7 @@ impl Run {
 				}
 				entry.state = CheckpointState::Saved;
 				entry.digest = Some(digest.clone());
-				entry.requested = false;
-				entry.retry_at = None;
+				entry.end_request(None);
 				// A tree asked for while the copy was being taken starts now.
 				let now = self.now;
 				if entry.materialization.requested_at.is_some()
@@ -1101,8 +1098,7 @@ impl Run {
 				for checkpoint in &mut self.slot.checkpoints {
 					if checkpoint.state != CheckpointState::Saved {
 						checkpoint.state = CheckpointState::Missing;
-						checkpoint.requested = false;
-						checkpoint.retry_at = None;
+						checkpoint.end_request(None);
 					}
 				}
 				if self.slot.layer.discarded {

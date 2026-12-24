@@ -72,7 +72,9 @@ pub trait MemoryModels: Send + Sync {
 	fn resolve_model(&self, role: &RoleModel) -> Result<EntityRef> {
 		match role {
 			RoleModel::Entry(entry) => Ok(entry.clone()),
-			RoleModel::AgentModel => Err(crate::Error::Forbidden),
+			RoleModel::AgentModel => Err(crate::Error::Internal(
+				"this host does not implement the operation".into(),
+			)),
 		}
 	}
 	/// Extract facts with bounded existing `(slug, title)` topic hints from the

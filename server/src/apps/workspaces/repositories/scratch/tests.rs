@@ -711,10 +711,9 @@ async fn thread_run_loses_scratch_authority_when_starter_is_removed(
 		.get_mut("bob")
 		.unwrap()
 		.enabled = false;
-	assert!(matches!(
-		scratch_space_for_run(&mut adapter, &run, now).await,
-		Err(aidash_application::Error::Forbidden)
-	));
+	assert!(
+		matches!(&scratch_space_for_run(&mut adapter, &run, now).await, Err(error) if error.is_forbidden())
+	);
 	adapter
 		.access
 		.snapshot
@@ -727,10 +726,9 @@ async fn thread_run_loses_scratch_authority_when_starter_is_removed(
 	save(&mut **adapter.access.tx, tenant, &space)
 		.await
 		.unwrap();
-	assert!(matches!(
-		scratch_space_for_run(&mut adapter, &run, now).await,
-		Err(aidash_application::Error::Forbidden)
-	));
+	assert!(
+		matches!(&scratch_space_for_run(&mut adapter, &run, now).await, Err(error) if error.is_forbidden())
+	);
 	drop(adapter);
 	access.finish(Ok(())).await.unwrap();
 }

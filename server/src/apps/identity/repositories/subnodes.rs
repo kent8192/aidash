@@ -101,10 +101,14 @@ pub(crate) fn check_member_bindings(
 					.is_ok_and(|intersection| intersection == binding.narrow)
 		});
 		if !covered {
-			return Err(aidash_application::Error::Refused(format!(
-				"member Binding {} exceeds creator restrictions",
-				binding.identity.resource_id()
-			)));
+			return Err(aidash_application::Error::ToolRefused(
+				aidash_domain::coordination::Refusal::Subnode(
+					aidash_domain::subnodes::Refusal::MemberBindingExceedsCreator(
+						binding.identity.resource_id().to_string(),
+					),
+				)
+				.refused(),
+			));
 		}
 	}
 	Ok(())
@@ -139,10 +143,14 @@ pub(crate) async fn check_member_lists(
 			&binding.definition.config,
 		)
 		.ok_or_else(|| {
-			crate::Error::Refused(format!(
-				"member Binding {} cannot be checked against the Federation tool lists",
-				binding.identity.resource_id()
-			))
+			crate::Error::ToolRefused(
+				aidash_domain::coordination::Refusal::Subnode(
+					aidash_domain::subnodes::Refusal::MemberBindingUnlistable(
+						binding.identity.resource_id().to_string(),
+					),
+				)
+				.refused(),
+			)
 		})?;
 		keys.insert(key);
 	}
@@ -247,14 +255,23 @@ impl CreateScope for Creation<'_> {
 			None,
 		)
 		.await?
-		.ok_or(aidash_application::Error::Forbidden)?;
+		.ok_or(aidash_application::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
 		let row = reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner());
-		let phase: String = row.get("phase").ok_or(crate::Error::Forbidden)?;
-		let control: String = row.get("control").ok_or(crate::Error::Forbidden)?;
+		let phase: String = row
+			.get("phase")
+			.ok_or_else(|| crate::Error::Internal("a Run row lacks its phase or control".into()))?;
+		let control: String = row
+			.get("control")
+			.ok_or_else(|| crate::Error::Internal("a Run row lacks its phase or control".into()))?;
 		if matches!(phase.as_str(), "COMPLETED" | "FAILED" | "CANCELLED") || control == "CANCELLED"
 		{
-			return Err(aidash_application::Error::Refused(
-				"creating Run has ended".into(),
+			return Err(aidash_application::Error::ToolRefused(
+				aidash_domain::coordination::Refusal::Subnode(
+					aidash_domain::subnodes::Refusal::CreatorRunEnded,
+				)
+				.refused(),
 			));
 		}
 		let fingerprint = self.fingerprint(input)?;
@@ -277,7 +294,9 @@ impl CreateScope for Creation<'_> {
 		self.members
 			.get(&format!("{}@{}", agent.id, agent.version))
 			.cloned()
-			.ok_or(aidash_application::Error::Forbidden)
+			.ok_or(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			))
 	}
 	async fn insert(&mut self, run: &RunMetadata, key: &str, input: &Create) -> Result<Subnode> {
 		let tenant = self.access.identity.tenant.clone();
@@ -293,9 +312,13 @@ impl CreateScope for Creation<'_> {
 				run.id,
 			)
 			.await?
-			.ok_or(aidash_application::Error::Forbidden)?;
+			.ok_or(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			))?;
 			if root.thread_id != run.thread_id || root.id != run.task_id {
-				return Err(aidash_application::Error::Forbidden);
+				return Err(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				));
 			}
 			let space = crate::apps::workspaces::repositories::scratch::default_space_id(
 				&mut **self.access.tx,
@@ -391,7 +414,9 @@ pub(crate) async fn lock_for_queue(
 ) -> crate::Result<Subnode> {
 	lock_pair(tx, tenant, id, PairUse::Queue)
 		.await?
-		.ok_or(crate::Error::Forbidden)
+		.ok_or(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))
 }
 
 /// Both records are mandatory. Skipping either would change the identity of the pair.
@@ -446,7 +471,9 @@ async fn lock_pair(
 		None,
 	)
 	.await?
-	.ok_or(crate::Error::Forbidden)?;
+	.ok_or(crate::Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?;
 	let Some(record) = lock_order::queries::query_optional_model::<SubnodeRecord>(
 		tx,
 		LockResource::Subnodes,
@@ -508,7 +535,9 @@ impl aidash_application::ports::subnodes::ManageScope for Management<'_> {
 	async fn approved_member_authority(&mut self, _: &Subnode, _: &EntityRef) -> Result<Allowance> {
 		self.candidate_authority
 			.clone()
-			.ok_or(aidash_application::Error::Forbidden)
+			.ok_or(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			))
 	}
 	async fn member_has_active_work(
 		&mut self,
@@ -641,7 +670,9 @@ impl aidash_application::ports::subnodes::ManageScope for Management<'_> {
 			subnode
 				.leader
 				.as_ref()
-				.ok_or(aidash_application::Error::Forbidden)?,
+				.ok_or(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				))?,
 			run,
 			key,
 			title,
@@ -768,7 +799,9 @@ pub(crate) async fn creator_binding_authority(
 		.subjects
 		.iter()
 		.rposition(|entry| entry == &subject)
-		.ok_or(crate::Error::Forbidden)?;
+		.ok_or(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		))?;
 	let subjects = access.subjects[..=position].to_vec();
 	let approved = snapshot
 		.definitions
@@ -819,15 +852,14 @@ pub(crate) async fn usable_tool_bindings(
 				match crate::marketplace::check_pinned(access, &entry).await {
 					Ok(()) => usable.bindings.push(binding.clone()),
 					Err(
-						crate::Error::Forbidden
-						| crate::Error::ForbiddenBecause(_)
+						crate::Error::ForbiddenBecause(_)
 						| crate::Error::NotFound(_)
 						| crate::Error::AuthorityRefused(_),
 					) => {}
 					Err(error) => return Err(error),
 				}
 			}
-			Err(crate::Error::Forbidden | crate::Error::ForbiddenBecause(_))
+			Err(crate::Error::ForbiddenBecause(_))
 			| Err(crate::Error::NotFound(_))
 			| Err(crate::Error::AuthorityRefused(_)) => {}
 			Err(error) => return Err(error),
@@ -837,70 +869,107 @@ pub(crate) async fn usable_tool_bindings(
 }
 
 /// A Task in a Subnode can only originate from its creator or a current member,
-/// and may only run as a current member. The row lock serializes admission with
-/// removal and dissolution, including HTTP claims outside the worker path.
+/// and may only run as a current member. Admission starts with this unlocked
+/// check, because the catalog it reads next ranks before the Subnode (ADR 0256).
+/// [`hold_admission`] repeats it under the row lock.
 pub(crate) async fn require_admission(
 	access: &mut Access,
 	task: &aidash_domain::Task,
 	target: &EntityRef,
 ) -> crate::Result<()> {
-	use crate::apps::execution::models::subnodes::SubnodeMemberRecord;
-	if target.id == aidash_domain::tool::conductor::ID
-		&& !crate::apps::workspaces::models::Thread::lock_for_task(&mut **access.tx, task.thread_id)
-			.await?
-	{
-		return Err(crate::Error::Forbidden);
-	}
 	let tenant = access.identity.tenant.clone();
-	let mut subnode_query = Query::select();
-	subnode_query
-		.column(ColumnRef::Asterisk)
-		.from(Alias::new("subnodes"))
-		.and_where(Expr::col("tenant").eq(Expr::value(tenant.clone())))
-		.and_where(Expr::col("thread_id").eq(Expr::value(task.thread_id)));
-	let Some(subnode) = lock_order::queries::query_optional_model::<SubnodeRecord>(
-		access.tx.native_mut(),
-		LockResource::Subnodes,
-		vec![LockKey::Uuid(task.thread_id)],
-		LockMode::Update,
-		None,
-		subnode_query,
-	)
-	.await?
+	check_admission(access.tx.native_mut(), &tenant, task, target, false).await
+}
+
+/// [`require_admission`] under the Subnode's row lock. The lock serializes
+/// admission with removal and dissolution, including HTTP claims outside the
+/// worker path. A claim calls this right after it locks its Run: the Subnode
+/// ranks after the Run and before every Run Input, inbox and event lock.
+pub(crate) async fn hold_admission(
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	task: &aidash_domain::Task,
+	target: &EntityRef,
+) -> crate::Result<()> {
+	check_admission(tx, tenant, task, target, true).await
+}
+
+async fn check_admission(
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	task: &aidash_domain::Task,
+	target: &EntityRef,
+	hold: bool,
+) -> crate::Result<()> {
+	use crate::apps::execution::models::subnodes::SubnodeMemberRecord;
+	// A Subnode is created with its Thread, so a Thread without one never gets one
+	// later and needs no lock.
+	let Some(mut subnode) = SubnodeRecord::objects()
+		.filter(SubnodeRecord::field_tenant().eq(tenant.to_owned()))
+		.filter(SubnodeRecord::field_thread_id().eq(task.thread_id))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(reinhardt::core::exception::Error::from)?
+		.pop()
 	else {
 		return Ok(());
 	};
+	if hold {
+		// orm-query-exception: the same statement also locks the row.
+		let mut subnode_query = Query::select();
+		subnode_query
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new("subnodes"))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.and_where(Expr::col("id").eq(Expr::value(subnode.id)));
+		// The permission check of a person and the creation of a Task may hold
+		// this row already, under the same id. `Share` is covered by both, and
+		// still excludes the writers that remove a member or end the Subnode.
+		subnode = lock_order::queries::query_optional_model::<SubnodeRecord>(
+			&mut *tx,
+			LockResource::Subnodes,
+			vec![LockKey::Uuid(subnode.id)],
+			LockMode::Share,
+			None,
+			subnode_query,
+		)
+		.await?
+		.ok_or_else(|| crate::Error::Conflict("Subnode removed during admission".into()))?;
+	}
 	if subnode.state != "active" {
-		return Err(crate::Error::Forbidden);
+		return Err(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		));
 	}
 	let members = SubnodeMemberRecord::objects()
-		.filter(SubnodeMemberRecord::field_tenant().eq(tenant))
+		.filter(SubnodeMemberRecord::field_tenant().eq(tenant.to_owned()))
 		.filter(SubnodeMemberRecord::field_subnode_id().eq(subnode.id))
-		.all_with_executor(access.tx.native_mut())
+		.all_with_executor(&mut *tx)
 		.await
 		.map_err(reinhardt::core::exception::Error::from)?;
 	if !members
 		.iter()
 		.any(|member| member.agent_id == target.id && member.agent_version == target.version)
 	{
-		return Err(crate::Error::Forbidden);
+		return Err(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		));
 	}
 	let (sql, values) = Query::select()
 		.column(Alias::new("source_run_id"))
 		.from(Alias::new("authorization_task_origins"))
 		.and_where(Expr::col("task_id").eq(Expr::value(task.id)))
 		.build(PostgresQueryBuilder);
-	let Some(row) = access
-		.tx
-		.native_mut()
-		.fetch_optional(&sql, convert_values(values))
-		.await?
-	else {
-		return Err(crate::Error::Forbidden);
+	let Some(row) = tx.fetch_optional(&sql, convert_values(values)).await? else {
+		return Err(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		));
 	};
 	let source: Uuid = reinhardt::db::orm::QueryRow::from_backend_row(row)
 		.get("source_run_id")
-		.ok_or(crate::Error::Forbidden)?;
+		.ok_or(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		))?;
 	if source == subnode.creator_run_id {
 		return Ok(());
 	}
@@ -909,24 +978,31 @@ pub(crate) async fn require_admission(
 		.from(Alias::new("task_executions"))
 		.and_where(Expr::col("id").eq(Expr::value(source)))
 		.build(PostgresQueryBuilder);
-	let Some(row) = access
-		.tx
-		.native_mut()
-		.fetch_optional(&sql, convert_values(values))
-		.await?
-	else {
-		return Err(crate::Error::Forbidden);
+	let Some(row) = tx.fetch_optional(&sql, convert_values(values)).await? else {
+		return Err(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	};
 	let row = reinhardt::db::orm::QueryRow::from_backend_row(row);
-	let thread: Uuid = row.get("thread_id").ok_or(crate::Error::Forbidden)?;
-	let id: String = row.get("agent_id").ok_or(crate::Error::Forbidden)?;
-	let version: String = row.get("agent_version").ok_or(crate::Error::Forbidden)?;
+	let thread: Uuid = row.get("thread_id").ok_or(crate::Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::WrongScope,
+	))?;
+	let id: String = row.get("agent_id").ok_or(crate::Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::WrongScope,
+	))?;
+	let version: String = row
+		.get("agent_version")
+		.ok_or(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		))?;
 	if thread != subnode.thread_id
 		|| !members
 			.iter()
 			.any(|member| member.agent_id == id && member.agent_version == version)
 	{
-		return Err(crate::Error::Forbidden);
+		return Err(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		));
 	}
 	Ok(())
 }
@@ -963,12 +1039,9 @@ impl Management<'_> {
 		self.access.context = json!({"thread_id": subnode.thread_id});
 		let thread = self.access.thread(subnode.thread_id).await?;
 		self.access.require(&thread, "task.create").await?;
-		let creator = self
-			.access
-			.subjects
-			.last()
-			.cloned()
-			.ok_or(aidash_application::Error::Forbidden)?;
+		let creator = self.access.subjects.last().cloned().ok_or_else(|| {
+			aidash_application::Error::Internal("an access has no acting subject".into())
+		})?;
 		let task = self
 			.federation
 			.store
@@ -1270,12 +1343,9 @@ impl Management<'_> {
 		self.access.context = json!({"thread_id":subnode.thread_id});
 		let thread = self.access.thread(subnode.thread_id).await?;
 		self.access.require(&thread, "task.create").await?;
-		let creator = self
-			.access
-			.subjects
-			.last()
-			.cloned()
-			.ok_or(aidash_application::Error::Forbidden)?;
+		let creator = self.access.subjects.last().cloned().ok_or_else(|| {
+			aidash_application::Error::Internal("an access has no acting subject".into())
+		})?;
 		let task = self
 			.federation
 			.store
@@ -1363,8 +1433,8 @@ impl Management<'_> {
 		{
 			// The call caused this, as for `task_create`: the model hears it instead of the Run
 			// failing, and a new call creates a new task.
-			return Err(aidash_application::Error::Refused(
-				"a task from an earlier attempt of this call has a different origin, so it cannot be reused; calling subnode_task again creates a new task".into(),
+			return Err(aidash_application::Error::ToolRefused(
+				aidash_domain::coordination::task::TaskRefusal::OriginDiffers.refused(),
 			));
 		}
 		let resource = scope.task_resource(&task).await?;
@@ -1381,8 +1451,9 @@ impl Management<'_> {
 				));
 			}
 			if existing.subject_chain != chain || existing.credential_id != identity.credential_id {
-				return Err(aidash_application::Error::Refused(
-					"the task was already delegated under a different authority".into(),
+				return Err(aidash_application::Error::ToolRefused(
+					aidash_domain::coordination::task::TaskRefusal::DelegatedUnderOtherAuthority
+						.refused(),
 				));
 			}
 		} else if let Some(seat) = external_seat {

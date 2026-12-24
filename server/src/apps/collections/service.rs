@@ -16,11 +16,13 @@ use super::repository::{
 	RecordQueryParams, RecordRuleViolationView, RecordVersionView, RecordView, WriteKey, WriteMeta,
 	WriteOutcome,
 };
+use crate::apps::tenant_apps::reach;
 use crate::apps::workspaces::repositories::duty_events as duty_event_repo;
 use crate::apps::workspaces::services::duty_events as duty_event_service;
 use crate::authorization::models::{AdministrationActor, AdministrationEvent};
 use crate::authorization::{access::Access, identity::SubjectIdentity};
 use crate::federation::Federation;
+use aidash_domain::app_api::AppCallerScope;
 use aidash_domain::collections::{CollectionName, EvidenceRef, FieldPath, WriteProvenance};
 use aidash_domain::identity::tenant_administration::{NODE_ADMINISTER, NODE_READ, NODE_USE};
 use aidash_domain::nodes::NodeName;
@@ -46,6 +48,8 @@ pub struct CallContext {
 pub struct RecordsCaller<'a> {
 	identity: &'a SubjectIdentity,
 	app: Option<&'a CallContext>,
+	/// The caller's scope, when an App API token brought it.
+	scope: Option<&'a AppCallerScope>,
 	reads: bool,
 }
 
@@ -54,6 +58,7 @@ impl<'a> From<&'a SubjectIdentity> for RecordsCaller<'a> {
 		Self {
 			identity,
 			app: None,
+			scope: None,
 			reads: false,
 		}
 	}
@@ -63,11 +68,13 @@ impl<'a> RecordsCaller<'a> {
 	pub(super) fn app(
 		identity: &'a SubjectIdentity,
 		context: &'a CallContext,
+		scope: Option<&'a AppCallerScope>,
 		reads: bool,
 	) -> Self {
 		Self {
 			identity,
 			app: Some(context),
+			scope,
 			reads,
 		}
 	}
@@ -79,7 +86,10 @@ impl<'a> RecordsCaller<'a> {
 		action: &str,
 	) -> CollectionsResult<(Access, NodeName)> {
 		let name = NodeName::parse(node)?;
-		let mut access = open_app_access(&f.store, self.identity).await?;
+		let mut access = match self.scope {
+			Some(scope) => open_app_access(&f.store, self.identity, scope).await?,
+			None => begin_app_access(&f.store, self.identity).await?,
+		};
 		let revision = access.snapshot.revision;
 		let tenant = &self.identity.tenant;
 		let subject = &self.identity.subject;
@@ -262,7 +272,10 @@ fn build_write_meta(subject: &str, ctx: &CallContext, evidence: Vec<EvidenceRef>
 /// `Access::begin_subject` for those callers so the Tenant policy snapshot is
 /// still locked and `require_live_subject` still fails closed on disabled or
 /// removed subjects.
-pub(crate) async fn open_app_access(
+///
+/// This one does not look at the app's approvals. Whatever acts for the app
+/// opens [`open_app_access`].
+pub(crate) async fn begin_app_access(
 	store: &crate::store::Store,
 	identity: &SubjectIdentity,
 ) -> crate::Result<Access> {
@@ -270,6 +283,22 @@ pub(crate) async fn open_app_access(
 		Access::begin_subject(store, &identity.tenant, &identity.subject, false).await
 	} else {
 		Access::begin(store, identity).await
+	}
+}
+
+/// [`begin_app_access`] for work under `scope`. The boundary narrowed the scope
+/// in a transaction of its own, and an approval may have been withdrawn since.
+/// The policy cannot change while this transaction is open, so what it finds
+/// approved stays approved until its reads and writes commit.
+pub(crate) async fn open_app_access(
+	store: &crate::store::Store,
+	identity: &SubjectIdentity,
+	scope: &AppCallerScope,
+) -> crate::Result<Access> {
+	let mut access = begin_app_access(store, identity).await?;
+	match reach::confirm(&mut access, scope).await {
+		Ok(()) => Ok(access),
+		Err(error) => access.finish(Err(error)).await,
 	}
 }
 

@@ -270,6 +270,7 @@ mod tests {
 		serde_json::from_value(json!({
 			"language": "python", "source": "print(1)", "replay": "idempotent",
 			"input_schema": {}, "output_schema": {}, "declared_effects": effects,
+			"examples": [],
 		}))
 		.unwrap()
 	}

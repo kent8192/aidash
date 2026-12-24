@@ -288,7 +288,9 @@ needs no trigger, waits while the Duty is paused, and counts as one more step in
 the chain of causes, so work that starts work from its own result stops at the
 eighth step. Only a Router acts on it. Without one, the event is recorded as
 `skipped`, because starting the Duty's work for it would never end. "Run now"
-sends none: its Thread belongs to the person who clicked.
+sends none: its Thread belongs to the person who clicked. In the list of events,
+the content of a result is shown only to someone who may read the Thread the
+Conductor worked in.
 
 A result says how the work ended, not whether a condition holds. The built-in
 Skill `aidash.configuring-apps-and-scripts`, chapter `keeping-a-condition-true.md`,

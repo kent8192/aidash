@@ -8,6 +8,8 @@ use super::scope_token;
 use super::tests::{BrowserPerson, TestEnv, full_policy};
 use crate::apps::execution::test_database::{DatabaseFuture, database};
 use aidash_domain::app_api::{AppCallerKind, AppTokenClaims, DeclaredEffects, PlacementScope};
+use aidash_domain::nodes::{NodeAddress, NodeName};
+use aidash_domain::qualified_agent;
 use aidash_domain::registry::EntityRef;
 use rstest::rstest;
 use serde_json::{Value, json};
@@ -97,7 +99,26 @@ async fn approve(
 	.await
 }
 
+/// A Placement of the app for the whole Tenant, whatever version serves.
+async fn placed(env: &TestEnv) -> Uuid {
+	let id = Uuid::now_v7();
+	sqlx::query(
+		"INSERT INTO app_placements (id, tenant, app_id, source, scope, name, settings, \
+		 revision, created_by, created_at, updated_by, updated_at) \
+		 VALUES ($1, $2, $3, 'marketplace', 'tenant', 'Invoices', '{}', \
+		 1, 'alice', now(), 'alice', now())",
+	)
+	.bind(id)
+	.bind(TENANT)
+	.bind(APP)
+	.execute(env.driver())
+	.await
+	.unwrap();
+	id
+}
+
 async fn app_agents(env: &TestEnv, node: &str, version: &str) -> Value {
+	let placement = placed(env).await;
 	let token = scope_token::mint(
 		&env.federation,
 		&AppTokenClaims {
@@ -110,7 +131,7 @@ async fn app_agents(env: &TestEnv, node: &str, version: &str) -> Value {
 				version: version.into(),
 			}),
 			placement: Some(PlacementScope::Tenant {
-				placement_id: Some(Uuid::now_v7()),
+				placement_id: Some(placement),
 				allowed_nodes: None,
 			}),
 			placement_settings: json!({}),
@@ -189,6 +210,15 @@ async fn an_approver_fills_in_the_agent_and_administrators_learn_of_its_loss(
 		.seed_tenant_with_policy(TENANT, full_policy(TENANT, &["alice"]))
 		.await;
 	let alice = env.browser_person(&auth, TENANT, "alice").await;
+	// An Agent works as a subject of its own, which the Tenant's policy names.
+	let mut policy = full_policy(TENANT, &["alice"]);
+	let address = NodeAddress {
+		deployment: env.federation.config.deployment.clone(),
+		node: NodeName::parse(&node).unwrap(),
+	};
+	policy["subjects"][qualified_agent(&address, "checker", "1.0.0")] =
+		json!({ "kind": "agent", "node": node });
+	env.replace_policy(&auth, TENANT, policy).await;
 	for (kind, entry) in [
 		(
 			"model",
@@ -386,6 +416,7 @@ async fn a_built_in_agent_fills_a_place_without_an_approval(
 	let (node, auth) = env
 		.seed_tenant_with_policy(TENANT, full_policy(TENANT, &["alice"]))
 		.await;
+	env.federation.registry.seed_system().await.unwrap();
 	let alice = env.browser_person(&auth, TENANT, "alice").await;
 	let (status, body) = call(
 		&env,

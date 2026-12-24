@@ -293,7 +293,10 @@ fn a_load_that_never_fits_is_refused_even_with_a_rebase() {
 	state.stage(loaded(&catalog[1], 1));
 	state.advance(&budgets, &catalog).unwrap();
 	let refused = load(&budgets, &catalog, &state, "big", "sha256:big", 2).unwrap();
-	assert_eq!(refused["error"], "EXPOSURE_BUDGET_EXCEEDED");
+	assert_eq!(
+		refused["refusal"]["knowledge"]["reason"],
+		"capability_budget"
+	);
 }
 
 #[test]

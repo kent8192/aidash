@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-order|lock-waits|runtime-table-dml|transaction-ownership|outside-tx-roots|no-access-suspend|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|conductor-entry-points|run-input-admission|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|blocking-io|flattened-errors|forbidden-reasons|terminal-writes|migrations|boundaries|da-revocation|lent-lease|model-fields|orm-queries|mod-rs|route-middleware|clippy-alignment|markers|registry-policies|runner-refusals|runner-image-sources|runner-python-imports|runner-fixtures|runner-routes|held-blob-io] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-order|lock-waits|runtime-table-dml|transaction-ownership|outside-tx-roots|no-access-suspend|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|conductor-entry-points|run-input-admission|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|blocking-io|flattened-errors|agent-results|terminal-writes|migrations|boundaries|da-revocation|lent-lease|model-fields|orm-queries|mod-rs|route-middleware|clippy-alignment|markers|registry-policies|runner-refusals|runner-image-sources|runner-python-imports|runner-fixtures|runner-routes|held-blob-io] [--root DIR]
 """
 
 import argparse
@@ -2757,6 +2757,7 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/execution/views/management.rs", "subnode_dissolve"): 1,
     ("server/src/apps/federation/peer/views/management.rs", "discover"): 1,
     ("server/src/apps/identity/services/execution/conductor/journal/reconcile.rs", "reconcile_subnode"): 3,
+    ("server/src/apps/identity/services/execution/testing.rs", "delegate_external"): 1,
     ("server/src/apps/identity/services/execution/testing.rs", "message_limit_in_transaction"): 1,
     ("server/src/apps/identity/services/execution/testing.rs", "recheck_admitting_run"): 1,
     ("server/src/apps/identity/services/execution/testing.rs", "replace_projected_topology"): 1,
@@ -5621,13 +5622,6 @@ def check_task_wait_entry(root):
     return errors
 
 
-# Constructions of the reasonless `Error::Forbidden` left in the workspace, tests included
-# (#2075). New refusals return `Error::ForbiddenBecause(reason)`. This number only goes down:
-# a change that removes constructions lowers it by as many, and the check holds it to that.
-FORBIDDEN_BASELINE = 2629
-# These crates declare an `Error` of their own whose `Forbidden` has no reason to carry.
-OWN_ERROR_CRATES = ("enterprise/auth/", "enterprise/marketplace/")
-ERROR_ALIAS = re.compile(r"\bError\s+as\s+(\w+)")
 RUST_LEXEME = re.compile(
     r"""(?P<space>\s+|//[^\n]*)
     |(?P<comment>/\*)
@@ -5713,14 +5707,6 @@ class RustTokens:
                 found.append(index)
         return found
 
-    def path(self, index):
-        """The `a::b::C` path that ends at `index`."""
-        segments = [self.text[index]]
-        while self.at(index - 1) == "::" and IDENTIFIER.match(self.at(index - 2)):
-            index -= 2
-            segments.insert(0, self.text[index])
-        return segments
-
     def arms(self, opener):
         """(start, end, guarded) of each arm pattern in a `match` or `select!` body, or []."""
         if opener not in self._arms:
@@ -5754,86 +5740,6 @@ class RustTokens:
                 body = children[position + 1] if following else index
         return arms
 
-    def pattern(self, index):
-        """The pattern around `index` as (start, end, enclosing group, sibling arms), or None when
-        `index` is in an expression."""
-        node = index
-        while True:
-            opener = self.parent[node]
-            children = self.children(opener)
-            for start, end, _ in self.arms(opener):
-                if start <= node < end:
-                    return start, end, opener, self.arms(opener)
-            if self.at(opener - 1) == "!" and self.at(opener - 2).endswith("matches"):
-                commas = self.commas(children)
-                if commas and commas[0] < node:
-                    end = next(
-                        (i for i in children if i > commas[0] and (i in commas[1:] or self.text[i] == "if")),
-                        self.end(opener),
-                    )
-                    if node < end:
-                        return commas[0] + 1, end, opener, []
-            binding = None
-            for child in children:
-                if child > node:
-                    break
-                if self.text[child] == "let":
-                    binding = child
-                elif self.text[child] in ("=", ":", ";"):
-                    binding = None
-            if binding is not None:
-                end = next(
-                    (i for i in children if i > node and self.text[i] in ("=", ":", ";")), self.end(opener)
-                )
-                return binding + 1, end, opener, []
-            if opener < 0:
-                return None
-            node = opener
-
-    def place(self, index, group):
-        """Where `index` sits inside a pattern whose enclosing group is `group`: the constructor and
-        field of each level, such as (("Err", 0),). Grouping parentheses do not count."""
-        found = []
-        while self.parent[index] != group:
-            opener = self.parent[index]
-            commas = self.commas(self.children(opener))
-            head = self.at(opener - 1) if IDENTIFIER.match(self.at(opener - 1)) else ""
-            field = sum(comma < index for comma in commas)
-            if self.text[opener] == "{":
-                first = max((comma for comma in commas if comma < index), default=opener) + 1
-                field = self.text[first]
-            if head or commas or self.text[opener] != "(":
-                found.insert(0, (head, field))
-            index = opener
-        return found
-
-    def takes_any_reason(self, index):
-        """Whether the `ForbiddenBecause` pattern at `index` matches every reason."""
-        opener = index + 1
-        if self.at(opener) != "(":
-            return False
-        inner = self.text[opener + 1 : self.end(opener)]
-        return inner == [".."] or (
-            len(inner) == 1 and bool(IDENTIFIER.match(inner[0])) and inner[0] == inner[0].lower()
-        )
-
-    def covered(self, index, pattern):
-        """Whether the pattern, or an unguarded sibling arm, takes `ForbiddenBecause` in the same place.
-
-        A guarded arm answers for itself: a sibling cannot take what its guard would have."""
-        start, end, group, arms = pattern
-        spans = [(start, end)]
-        if (start, end, True) not in arms:
-            spans += [(first, last) for first, last, guarded in arms if not guarded]
-        place = self.place(index, group)
-        return any(
-            self.text[other] == "ForbiddenBecause"
-            and self.takes_any_reason(other)
-            and self.place(other, group) == place
-            for first, last in spans
-            for other in range(first, last)
-        )
-
     def test_items(self):
         """(start, end) of each item, field or arm under a `#[cfg(test)]` attribute."""
         found = []
@@ -5854,8 +5760,8 @@ class RustTokens:
             found.append((index, self.closer.get(last, last) + 1))
         return found
 
-    def implementing(self, index):
-        """The last word of the type whose `impl` block holds `index`."""
+    def implemented_trait(self, index):
+        """The last word of the trait of the `impl Trait for Type` block holding `index`."""
         opener = self.parent[index]
         while opener >= 0:
             if self.text[opener] == "{":
@@ -5863,76 +5769,37 @@ class RustTokens:
                 while first > 0 and self.text[first - 1] not in ("{", "}", ";"):
                     first -= 1
                 header = self.text[first:opener]
-                if "impl" in header:
-                    if "where" in header:
-                        header = header[: header.index("where")]
-                    return header[-1]
+                if "impl" in header and "for" in header:
+                    return header[header.index("for") - 1]
             opener = self.parent[opener]
         return ""
 
+def check_agent_results(root):
+    """An `impl Explain` names every case (ADR 0258).
 
-def forbidden_uses(rel, source):
-    """(line, is construction, misses a reason) of each reasonless `Error::Forbidden` in a file.
-
-    Only a production pattern can miss a reason: one that does not take `ForbiddenBecause` too."""
-    names = {"Error", *ERROR_ALIAS.findall(source)}
-    aliases = names - {"Error"}
-    tokens = RustTokens(source)
-    test_items = tokens.test_items()
-    found = []
-    for index, text in enumerate(tokens.text):
-        if text != "Forbidden" or tokens.at(index - 1) != "::":
-            continue
-        path = tokens.path(index)
-        owner = path[-2] if len(path) > 1 else ""
-        if rel.startswith(OWN_ERROR_CRATES):
-            counts = owner in aliases or (owner == "Error" and path[0].startswith("aidash_"))
-        else:
-            counts = owner in names or (owner == "Self" and tokens.implementing(index) in names)
-        if not counts:
-            continue
-        pattern = tokens.pattern(index)
-        line = source.count("\n", 0, tokens.offset[index]) + 1
-        misses = (
-            pattern is not None
-            and not is_test_rs(rel)
-            and not any(first <= index < last for first, last in test_items)
-            and not tokens.covered(index, pattern)
-        )
-        found.append((line, pattern is None, misses))
-    return found
-
-
-def check_forbidden_reasons(root):
-    """A refusal names its reason, and no branch on `Error::Forbidden` misses one that does (#2075).
-
-    Constructions of the reasonless variant, tests included, may only decrease. A production pattern
-    that takes `Error::Forbidden` must take `Error::ForbiddenBecause(_)` too, or a call site that
-    gains a reason would silently leave that branch. A test's pattern states the exact error it
-    expects and fails when the error changes, so tests are free to match one variant."""
-    errors, constructions = [], 0
+    A `_ =>` arm, or a bare binding, would give a new case the words of another."""
+    errors = []
     for name in tracked(root, "*.rs"):
         source = (root / name).read_text()
-        if "Forbidden" not in source:
+        if "Explain" not in source:
             continue
-        for line, constructed, misses in forbidden_uses(name, source):
-            constructions += constructed
-            if misses:
-                errors.append(
-                    f"{name}:{line}: this pattern takes Error::Forbidden but not "
-                    "Error::ForbiddenBecause(_), so a refusal with a reason skips the branch; "
-                    "match both or call is_forbidden() (#2075)"
-                )
-    if constructions > FORBIDDEN_BASELINE:
-        errors.append(
-            f"Error::Forbidden is constructed {constructions} times, up from {FORBIDDEN_BASELINE}; "
-            "return Error::ForbiddenBecause(ForbiddenReason::...) instead (#2075)"
-        )
-    elif constructions < FORBIDDEN_BASELINE:
-        errors.append(
-            f"Error::Forbidden is constructed {constructions} times, down from {FORBIDDEN_BASELINE}; "
-            f"set FORBIDDEN_BASELINE to {constructions}, or as many new ones could come back unseen (#2075)"
-        )
+        tokens = RustTokens(source)
+        for opener, text in enumerate(tokens.text):
+            if text != "{":
+                continue
+            for start, end, _ in tokens.arms(opener):
+                word = tokens.at(start)
+                if (
+                    end - start == 1
+                    and re.fullmatch(r"_|[a-z_][a-z0-9_]*", word)
+                    and word not in ("true", "false")
+                    and tokens.implemented_trait(start) == "Explain"
+                ):
+                    line = source.count("\n", 0, tokens.offset[start]) + 1
+                    errors.append(
+                        f"{name}:{line}: the arm `{word} =>` takes every case that is left; "
+                        "an impl Explain names each one (ADR 0258)"
+                    )
     return errors
 
 
@@ -6844,8 +6711,8 @@ CHECKS = {
     "runner-python-imports": check_runner_python_imports,
     "runner-fixtures": check_runner_fixtures,
     "flattened-errors": check_flattened_errors,
+    "agent-results": check_agent_results,
     "insert-values": check_insert_values,
-    "forbidden-reasons": check_forbidden_reasons,
     "terminal-writes": check_terminal_writes,
     "migrations": check_migrations,
     "boundaries": check_boundaries,

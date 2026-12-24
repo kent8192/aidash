@@ -208,12 +208,9 @@ fn the_conductor_never_sleeps_on_its_own_pending_decision() {
 	assert!(message.contains("request_reply"), "{message}");
 	assert!(message.contains("close a cycle"), "{message}");
 	assert!(message.contains("conductor request"), "{message}");
-	assert!(
-		denial
-			.goal_feedback()
-			.ends_with("Act on these before ending the turn."),
-		"{}",
-		denial.goal_feedback()
+	assert_eq!(
+		denial.goal_feedback(),
+		crate::agent_result::GoalNotice::ConductorRefused { findings: message }
 	);
 }
 
@@ -568,7 +565,7 @@ fn a_refusal_names_the_tools_that_settle_each_kind_of_request() {
 	open(&mut ledger, "q", FIRST, "writer");
 	let both = message(&ledger);
 	assert!(
-		both.contains(&format!("Answer or decline {} with request_reply", id("q"))),
+		both.contains(&format!("request_reply answers or declines {}", id("q"))),
 		"{both}"
 	);
 	assert!(both.contains("task_plan_apply(proposal="), "{both}");

@@ -21,6 +21,7 @@ use aidash_application::{
 	scratch::space_base::LayerPatch,
 	tenancy::TenancyScope,
 };
+use aidash_domain::agent_result::Notify;
 use aidash_domain::{RunMetadata, capabilities::Digest};
 use materialize::read::ReadyTree;
 use reinhardt::query::{
@@ -160,7 +161,8 @@ pub(super) async fn saved_layer(
 		layer.discarded_at,
 		layer.discarded_by.as_deref(),
 	) {
-		return Err(Error::NotFound(unsaved::discarded_notice(target, by, at)).into());
+		let notice = unsaved::discarded_notice(target, by, at).notice().render();
+		return Err(Error::NotFound(notice).into());
 	}
 	// A stopped or released Layer is read from its last saved tree; one that
 	// never saved anything shows what it started from. A Stowed Layer reads

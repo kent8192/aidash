@@ -33,7 +33,8 @@ impl Thread {
 
 	/// Locks `Threads` (`NoKeyUpdate`) before `AuthorizationThreads` is locked
 	/// by an authority check for a write action (ADR 0256). Missing rows are
-	/// ignored so unauthorized callers learn nothing.
+	/// ignored so unauthorized callers learn nothing. A caller that already
+	/// holds a later lock is refused instead of waiting.
 	pub(crate) async fn lock_for_authorization(
 		tx: &mut dyn TransactionExecutor,
 		id: Uuid,
@@ -43,12 +44,19 @@ impl Thread {
 			.column(Alias::new("id"))
 			.from(Alias::new(Self::table_name()))
 			.and_where(Expr::col("id").eq(Expr::value(id)));
+		let keys = vec![crate::database::lock_order::LockKey::Uuid(id)];
+		let behavior = crate::database::lock_order::late_in(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Threads,
+			&keys,
+		)
+		.await?;
 		let _ = crate::database::lock_order::query_optional(
 			tx,
 			crate::database::lock_order::LockResource::Threads,
-			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			keys,
 			crate::database::lock_order::LockMode::NoKeyUpdate,
-			None,
+			behavior,
 			query,
 			None,
 		)
@@ -84,6 +92,8 @@ impl Thread {
 		.await
 	}
 
+	/// A caller that already holds a later lock, such as the Thread's owner, is
+	/// refused instead of waiting (ADR 0256).
 	async fn lock_live_as(
 		tx: &mut dyn TransactionExecutor,
 		id: Uuid,
@@ -99,14 +109,12 @@ impl Thread {
 		if writable {
 			query.and_where(Expr::col("closed_at").is_null());
 		}
-		let row = crate::database::lock_order::query_optional(
+		let row = crate::database::lock_order::late::query_optional(
 			tx,
 			crate::database::lock_order::LockResource::Threads,
 			vec![crate::database::lock_order::LockKey::Uuid(id)],
 			lock,
-			None,
 			query,
-			None,
 		)
 		.await?
 		.ok_or_else(|| Error::NotFound("thread".into()))?;

@@ -1,6 +1,8 @@
 use super::evidence::EvidenceRequirement;
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::de::{DeserializeOwned, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Value};
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -317,7 +319,9 @@ impl LoadBalancing {
 	}
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+// Both enums are untagged on the wire and decode by hand: a derived untagged
+// decoder answers every mistake with "did not match any variant".
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(untagged)]
 pub enum QueueSource {
 	Items { items: Vec<QueueItemInput> },
@@ -325,11 +329,189 @@ pub enum QueueSource {
 	Glob { glob: String },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(untagged)]
 pub enum QueueItemInput {
 	Shorthand(String),
 	Structured(QueueItemSpec),
+}
+
+/// Decode a list of items, naming the index and the field of the first fault.
+pub fn queue_items(values: Value) -> serde_json::Result<Vec<QueueItemInput>> {
+	serde_json::from_value::<Items>(values).map(|items| items.0)
+}
+
+struct Items(Vec<QueueItemInput>);
+
+impl<'de> Deserialize<'de> for Items {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		struct List;
+		impl<'de> Visitor<'de> for List {
+			type Value = Items;
+			fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+				f.write_str("a list of items")
+			}
+			fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Items, A::Error> {
+				let mut items = Vec::new();
+				loop {
+					match seq.next_element() {
+						Ok(Some(item)) => items.push(item),
+						Ok(None) => return Ok(Items(items)),
+						Err(error) => {
+							let index = items.len();
+							return Err(A::Error::custom(format_args!("items[{index}]: {error}")));
+						}
+					}
+				}
+			}
+		}
+		deserializer.deserialize_seq(List)
+	}
+}
+
+const AN_ITEM: &str = "an item is a string or an object with `item_id` and `instruction`";
+
+impl<'de> Deserialize<'de> for QueueItemInput {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		struct Item;
+		impl<'de> Visitor<'de> for Item {
+			type Value = QueueItemInput;
+			fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+				f.write_str(AN_ITEM)
+			}
+			fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+				Ok(QueueItemInput::Shorthand(value.to_owned()))
+			}
+			fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+				Err(E::custom(AN_ITEM))
+			}
+			fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+				Err(E::custom(AN_ITEM))
+			}
+			fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+				Err(E::custom(AN_ITEM))
+			}
+			fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+				Err(E::custom(AN_ITEM))
+			}
+			fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+				Err(E::custom(AN_ITEM))
+			}
+			fn visit_seq<A: SeqAccess<'de>>(self, _: A) -> Result<Self::Value, A::Error> {
+				Err(A::Error::custom(AN_ITEM))
+			}
+			fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+				let mut fields = Map::new();
+				while let Some((name, value)) = map.next_entry::<String, Value>()? {
+					if fields.insert(name.clone(), value).is_some() {
+						return Err(A::Error::custom(format_args!("duplicate field `{name}`")));
+					}
+				}
+				QueueItemSpec::from_fields(fields)
+					.map(QueueItemInput::Structured)
+					.map_err(A::Error::custom)
+			}
+		}
+		deserializer.deserialize_any(Item)
+	}
+}
+
+impl<'de> Deserialize<'de> for QueueSource {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		struct Source;
+		impl<'de> Visitor<'de> for Source {
+			type Value = QueueSource;
+			fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+				f.write_str("an object with `items`, `manifest_path` or `glob`")
+			}
+			fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+				let (mut items, mut manifest_path, mut glob) = (None, None, None);
+				while let Some(name) = map.next_key::<String>()? {
+					match name.as_str() {
+						"items" => items = Some(map.next_value::<Items>()?.0),
+						"manifest_path" => manifest_path = Some(map.next_value::<Value>()?),
+						"glob" => glob = Some(map.next_value::<Value>()?),
+						_ => {
+							map.next_value::<IgnoredAny>()?;
+						}
+					}
+				}
+				match (items, manifest_path, glob) {
+					(Some(items), _, _) => Ok(QueueSource::Items { items }),
+					(None, Some(Value::String(manifest_path)), _) => {
+						Ok(QueueSource::ManifestPath { manifest_path })
+					}
+					(None, _, Some(Value::String(glob))) => Ok(QueueSource::Glob { glob }),
+					(None, _, _) => Err(A::Error::custom(
+						"a queue source is an object with `items`, `manifest_path` or `glob`",
+					)),
+				}
+			}
+		}
+		deserializer.deserialize_map(Source)
+	}
+}
+
+const ITEM_FIELDS: [&str; 5] = [
+	"item_id",
+	"instruction",
+	"inputs",
+	"completion_criteria",
+	"evidence_requirements",
+];
+
+impl QueueItemSpec {
+	fn from_fields(mut fields: Map<String, Value>) -> Result<Self, String> {
+		if let Some(name) = fields
+			.keys()
+			.find(|name| !ITEM_FIELDS.contains(&name.as_str()))
+		{
+			return Err(format!(
+				"unknown field `{name}`; an item has {}",
+				ITEM_FIELDS.join(", ")
+			));
+		}
+		fn field<T: DeserializeOwned>(name: &str, value: Value) -> Result<T, String> {
+			serde_json::from_value(value).map_err(|error| format!("`{name}`: {error}"))
+		}
+		let mut required = |name: &str| match fields.remove(name) {
+			Some(value) => field::<String>(name, value),
+			None => Err(format!("missing field `{name}`")),
+		};
+		let item_id = required("item_id")?;
+		let instruction = required("instruction")?;
+		let mut list = |name: &str| match fields.remove(name) {
+			Some(value) => field::<Vec<Value>>(name, value),
+			None => Ok(Vec::new()),
+		};
+		let inputs: Vec<super::QueueItemInputValue> = list("inputs")?
+			.into_iter()
+			.enumerate()
+			.map(|(index, value)| match value {
+				Value::String(text) => Ok(super::QueueItemInputValue::Text(text)),
+				value => {
+					field(&format!("inputs[{index}]"), value).map(super::QueueItemInputValue::Media)
+				}
+			})
+			.collect::<Result<_, _>>()?;
+		let evidence_requirements: Vec<EvidenceRequirement> = list("evidence_requirements")?
+			.into_iter()
+			.enumerate()
+			.map(|(index, value)| field(&format!("evidence_requirements[{index}]"), value))
+			.collect::<Result<_, _>>()?;
+		let completion_criteria = fields
+			.remove("completion_criteria")
+			.map(|value| field::<Option<String>>("completion_criteria", value))
+			.transpose()?
+			.flatten();
+		Ok(Self {
+			item_id,
+			instruction,
+			inputs,
+			completion_criteria,
+			evidence_requirements,
+		})
+	}
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]

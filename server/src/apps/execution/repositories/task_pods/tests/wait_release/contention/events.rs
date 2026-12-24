@@ -59,7 +59,9 @@ impl Queue {
 			&self.rig.store,
 			queue.tx.native_mut(),
 			receiver,
-			"Waiting for review",
+			&[aidash_domain::agent_result::NoticeText::agent(
+				"Waiting for review",
+			)],
 			format!("{TEAM_NOTICE_PREFIX}{receiver}:wq:pages:1"),
 		)
 		.await

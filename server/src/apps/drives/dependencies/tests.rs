@@ -423,7 +423,22 @@ async fn a_drive_search_drops_what_the_run_may_no_longer_read(
 		panic!("a text search needs bytes")
 	};
 	let fetched = f.fetch(fetch).await.unwrap();
-	// The Drive is withdrawn from this person while its text is read.
+	// The Drive is closed and withdrawn from this person while its text is read.
+	// An open Drive would stay readable to the whole Tenant.
+	let mut tx = f.database.begin_fixture().await;
+	let drive = db::by_node(tx.as_mut(), "acme", &f.node, true)
+		.await
+		.unwrap();
+	db::update(
+		tx.as_mut(),
+		"drives",
+		"acme",
+		drive.id,
+		[("closed", Expr::value(true).into())],
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	let policy = json!({
 		"tenant":"acme",
 		"subjects":{"alice":{"kind":"user"}},
@@ -675,7 +690,6 @@ async fn absent_drive_page_keeps_the_original_step_lease(
 		.await,
 	);
 	let reader = f.run().await;
-	let mut lease = Access::begin(&f.store, &f.identity).await.unwrap();
 	// Use an unrelated row as a transaction marker. Reacquiring the same
 	// policy after an early commit would not recover this lock.
 	let marker = Query::select()
@@ -684,25 +698,27 @@ async fn absent_drive_page_keeps_the_original_step_lease(
 		.and_where(Expr::col("tenant").eq("acme"))
 		.and_where(Expr::col("digest").eq("b".repeat(64)))
 		.to_owned();
-	let size: i64 = crate::database::lock_order::scalar_one(
-		lease.tx.as_mut(),
-		crate::database::lock_order::LockResource::CoreBlobs,
-		vec![crate::database::lock_order::LockKey::Text(format!(
-			"acme:{}",
-			"b".repeat(64)
-		))],
-		crate::database::lock_order::LockMode::Update,
-		Some(crate::database::lock_order::NonBlocking::Nowait),
-		marker.clone(),
-	)
-	.await
-	.unwrap();
-	assert_eq!(size, 1);
-	let lease = Arc::new(RwLock::new(AuthoritySlot::active(lease)));
-	let worker = WorkerAuthority::with_local_lease(lease.clone());
-	let result = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-		async |outside| {
-			worker
+	// A worker opens its step lease inside its root, never around it.
+	let (lease, result) = crate::database::provider_io::run_owner(
+		crate::database::provider_io::run_root(async |outside| {
+			let mut lease = Access::begin(&f.store, &f.identity).await.unwrap();
+			let size: i64 = crate::database::lock_order::scalar_one(
+				lease.tx.as_mut(),
+				crate::database::lock_order::LockResource::CoreBlobs,
+				vec![crate::database::lock_order::LockKey::Text(format!(
+					"acme:{}",
+					"b".repeat(64)
+				))],
+				crate::database::lock_order::LockMode::Update,
+				Some(crate::database::lock_order::NonBlocking::Nowait),
+				marker.clone(),
+			)
+			.await
+			.unwrap();
+			assert_eq!(size, 1);
+			let lease = Arc::new(RwLock::new(AuthoritySlot::active(lease)));
+			let worker = WorkerAuthority::with_local_lease(lease.clone());
+			let result = worker
 				.drive_tool(
 					outside,
 					&f.store,
@@ -711,9 +727,10 @@ async fn absent_drive_page_keeps_the_original_step_lease(
 					json!({"drive":{"node": f.node, "path":"missing.pdf"}, "representation":"page_image", "page":1}),
 					"absent-page",
 				)
-				.await
-		},
-	))
+				.await;
+			(lease, result)
+		}),
+	)
 	.await;
 	let mut observer = f.database.begin_fixture().await;
 	let held: Result<i64> = crate::database::lock_order::scalar_one(
@@ -752,4 +769,86 @@ async fn absent_drive_page_keeps_the_original_step_lease(
 	.unwrap();
 	assert_eq!(size, 1);
 	observer.rollback().await.unwrap();
+}
+
+/// A copy whose answer was lost is sent again under its key. While the caller reads the
+/// Drive file it gets the recorded result; once it cannot, it gets neither that result nor a
+/// claim that nothing ran (#2199).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_recorded_drive_copy_is_withheld_once_its_file_cannot_be_read(
+	#[from(test_database::database)] database: test_database::DatabaseFuture,
+) {
+	use crate::apps::{drives::copy, execution::capabilities::sessions};
+	let mut fixture = Fixture::new(database.await).await;
+	let blobs = tempfile::tempdir().unwrap();
+	fixture.store_blobs(blobs.path());
+	let run = fixture.run().await;
+	let version = fixture.publish_text(&run, "books/a.txt", "words").await;
+	let key = Uuid::new_v4();
+	let arguments =
+		json!({"idempotency_key":key,"drive":{"node":fixture.node,"path":"books/a.txt"}});
+	let recorded = json!({"status":"completed","path":"shared/drive/books/a.txt",
+		"source":{"drive":{"node":fixture.node,"path":"books/a.txt","version":version}}});
+	let call = copy::copy_call(&run, &serde_json::from_value(arguments.clone()).unwrap());
+	let mut access = Access::begin(&fixture.store, &fixture.identity)
+		.await
+		.unwrap();
+	let kept = sessions::cache_copy(&mut access, key, "digest", &call, &recorded).await;
+	access.finish(kept).await.unwrap();
+	let retry = async || {
+		let access = Access::begin(&fixture.store, &fixture.identity)
+			.await
+			.unwrap();
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				tools::copy(
+					outside,
+					&fixture.store,
+					access,
+					&run,
+					arguments.clone(),
+					None,
+				)
+				.await
+			},
+		))
+		.await
+		.unwrap()
+	};
+
+	let readable = retry().await;
+	// The Drive is closed, and the caller may no longer use or administer the Node.
+	let auth = Authorization {
+		pool: fixture.database.pool().await,
+	};
+	auth.replace(
+		"acme",
+		1,
+		serde_json::from_value(json!({
+			"tenant":"acme",
+			"subjects":{"alice":{"kind":"user"}},
+			"policies":[
+				{"id":"work","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}},
+				{"id":"no-node","effect":"deny","subjects":{"any":true},"actions":["node.use","node.administer"],"resources":{"kinds":["node"]}}
+			]
+		}))
+		.unwrap(),
+		"fixture",
+	)
+	.await
+	.unwrap();
+	sqlx::query("UPDATE drives SET closed = true WHERE tenant = 'acme'")
+		.execute(fixture.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let refused = retry().await;
+
+	assert_eq!(readable, recorded);
+	assert_eq!(refused["status"], "uncertain", "{refused}");
+	assert_eq!(
+		refused["error"]["code"], "drive_copy_result_withheld",
+		"{refused}"
+	);
+	assert_eq!(refused.get("path"), None, "{refused}");
 }
