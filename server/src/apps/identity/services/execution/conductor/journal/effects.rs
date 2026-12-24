@@ -112,9 +112,29 @@ async fn reserve_effects(
 	}
 	// Pre-lock CardHeads (1550) for cancelled root Conductor Runs and their
 	// planned Subnodes before Threads/Tasks/Runs/RunInboxHeads, matching
-	// stops::stop_thread_and_planned_subnodes (ADR 0222 / ADR 0256).
-	if !runs.is_empty() {
-		let mut card_threads = BTreeSet::new();
+	// stops::stop_thread_and_planned_subnodes (ADR 0222 / ADR 0256). A stop
+	// applies its effects one by one, and a root Task ends before its Run: the
+	// Task takes the same locks, because ending it alone would hold its Thread
+	// in a weaker mode that the Run's end cannot raise.
+	let mut card_threads = BTreeSet::new();
+	if !tasks.is_empty() {
+		use crate::apps::workspaces::models::Task;
+		use reinhardt::db::orm::Model as _;
+		let ended = Task::objects()
+			.filter(Task::field_id().is_in(tasks.iter().copied().collect::<Vec<_>>()))
+			.all_with_executor(&mut *tx)
+			.await
+			.map_err(reinhardt::core::exception::Error::from)?;
+		let roots = ended
+			.into_iter()
+			.filter(|task| task.parent_id.is_none())
+			.map(|task| task.thread_id);
+		for thread in roots {
+			card_threads.insert(thread);
+			card_threads.extend(super::super::plan::subnode_threads(&mut *tx, thread).await?);
+		}
+	}
+	if !runs.is_empty() || !card_threads.is_empty() {
 		for run in &runs {
 			let root: Option<Uuid> = native::query_scalar(
 				&Query::select()

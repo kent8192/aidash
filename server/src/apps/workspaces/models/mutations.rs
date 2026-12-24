@@ -31,6 +31,29 @@ impl Thread {
 		.map(|_| ())
 	}
 
+	/// [`Self::lock_existing`] for work that only needs the Thread to stay. A
+	/// transaction that created a Task in it holds the row already, in a weaker
+	/// mode that others share. That mode keeps a deletion out as well, and
+	/// raising it would break the lock order (ADR 0256).
+	pub(crate) async fn hold_existing(
+		tx: &mut crate::database::native::Transaction,
+		id: Uuid,
+	) -> Result<()> {
+		use crate::database::lock_order::{LockKey, LockMode, LockResource, is_held};
+		let held = is_held(
+			tx,
+			LockResource::Threads,
+			&LockKey::Uuid(id),
+			LockMode::KeyShare,
+		);
+		if !held {
+			return Self::lock_existing(&mut **tx, id).await;
+		}
+		Self::lock_live_as(&mut **tx, id, LockMode::KeyShare, true)
+			.await
+			.map(|_| ())
+	}
+
 	/// Locks `Threads` (`NoKeyUpdate`) before `AuthorizationThreads` is locked
 	/// by an authority check for a write action (ADR 0256). Missing rows are
 	/// ignored so unauthorized callers learn nothing. A caller that already
