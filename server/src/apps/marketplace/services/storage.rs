@@ -52,7 +52,9 @@ pub(crate) async fn lock(
 		)
 		.await?;
 	} else {
-		crate::database::lock_order::advisory_xact_shared(
+		// A reader often learns the entry it needs from a Thread or Task whose lock
+		// ranks after this one. It then asks without waiting (ADR 0256 section 1.8).
+		crate::database::lock_order::queries::advisory_xact_shared_late(
 			&mut **tx,
 			crate::database::lock_order::LockResource::AdvisoryDistribution,
 			key,

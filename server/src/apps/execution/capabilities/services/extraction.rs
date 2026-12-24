@@ -10,6 +10,7 @@ use crate::{
 		stored_files::StoredBlob,
 	},
 	authorization::access::Access,
+	database::lock_order::LockResource,
 	store::Store,
 };
 use aidash_application::{
@@ -275,11 +276,15 @@ fn cache_id(tenant: &str, digest: &str) -> Uuid {
 	)
 }
 
-async fn cache_lock(tx: &mut crate::database::native::Transaction, lock: String) -> Result<()> {
+async fn cache_lock(
+	tx: &mut crate::database::native::Transaction,
+	resource: LockResource,
+	lock: String,
+) -> Result<()> {
 	use reinhardt::query::{Expr, IntoIden as _, SimpleExpr};
 	crate::database::lock_order::advisory_xact(
 		tx.as_mut(),
-		crate::database::lock_order::LockResource::AdvisoryExtraction,
+		resource,
 		crate::database::lock_order::LockKey::Text(lock.clone()),
 		vec![SimpleExpr::FunctionCall(
 			"hashtextextended".into_iden(),
@@ -301,7 +306,12 @@ async fn claim_page(
 		Expr, ExprTrait as _, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 		SimpleExpr,
 	};
-	cache_lock(tx, format!("page-images:{id}:{key}")).await?;
+	cache_lock(
+		tx,
+		LockResource::AdvisoryExtractionPage,
+		format!("page-images:{id}:{key}"),
+	)
+	.await?;
 	let image = SimpleExpr::FunctionCall(
 		"jsonb_extract_path".into_iden(),
 		vec![
@@ -466,7 +476,12 @@ pub(crate) async fn render_page(
 	}
 	// Serialize only the document read/modify/write. A sibling may have
 	// inserted the first record or published more pages during our render.
-	cache_lock(access.tx.native_mut(), format!("page-images:{id}")).await?;
+	cache_lock(
+		access.tx.native_mut(),
+		LockResource::AdvisoryExtraction,
+		format!("page-images:{id}"),
+	)
+	.await?;
 	let expires_at = chrono::Utc::now()
 		+ chrono::Duration::seconds(store.capabilities.0.recovery_seconds as i64);
 	let cached = match records::get(access, id, "page_images").await {
@@ -611,9 +626,13 @@ mod tests {
 		// Publish the first render before releasing its target lock. The
 		// waiting reader must see the hit, not launch a second render.
 		use reinhardt::query::{Alias, PostgresQueryBuilder, Query, QueryStatementBuilder as _};
-		cache_lock(&mut first, format!("page-images:{id}"))
-			.await
-			.unwrap();
+		cache_lock(
+			&mut first,
+			LockResource::AdvisoryExtraction,
+			format!("page-images:{id}"),
+		)
+		.await
+		.unwrap();
 		crate::database::native::query(
 			&Query::insert()
 				.into_table(Alias::new("core_records"))

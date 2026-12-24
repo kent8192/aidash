@@ -290,13 +290,29 @@ async fn another_writer_can_publish_while_the_first_put_awaits_its_receipt(
 		"published bytes stay"
 	);
 
-	// Bytes no catalogue row owns are deleted once, however long the store takes.
+	// Sealing catalogues the bytes, so dropping the object only releases its
+	// reservation. Collection then deletes them once, however long the store takes.
 	let unowned = b"bytes of an abandoned upload";
 	blobs.resume.notify_one();
 	let sealed = stage(store.clone(), unowned, None).await.unwrap();
 	let abandoned = sealed.hash.clone();
 	drop(sealed);
 	settled("the abandoned upload").await;
+	assert_eq!(blobs.deletes.load(std::sync::atomic::Ordering::SeqCst), 0);
+	let mut sweep = store.control_pool.begin(&scope).await.unwrap();
+	let Collection::Marked(marked) = deletion::mark_unreferenced(&mut sweep, "acme", &abandoned)
+		.await
+		.unwrap()
+	else {
+		panic!("nothing refers to the abandoned bytes")
+	};
+	sweep.commit().await.unwrap();
+	assert!(
+		deletion::finish_isolated(&store.pool, blobs.clone(), marked)
+			.await
+			.unwrap()
+	);
+	settled("the collected upload").await;
 	assert_eq!(blobs.deletes.load(std::sync::atomic::Ordering::SeqCst), 1);
 	assert!(
 		!blobs

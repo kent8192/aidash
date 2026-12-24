@@ -1560,8 +1560,10 @@ pub(crate) async fn execute_fresh_row_returning_optional(
 }
 
 /// Build and execute a tracked `INSERT` for a fresh uncommitted row (either a
-/// root table with a fresh UUID v7 key and no secondary unique index, or a
-/// child row whose immutable parent was inserted in this same transaction).
+/// root table with a fresh UUID key, or a child row whose immutable parent was
+/// inserted in this same transaction). A secondary unique index of a root table
+/// is allowed only when no other transaction can insert the same value: it is
+/// new as well, or a lock already held protects it.
 pub async fn execute_fresh_row(
 	tx: &mut dyn TransactionExecutor,
 	resource: LockResource,
