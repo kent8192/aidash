@@ -13,8 +13,7 @@ export type UnconfirmedKind =
   | "event"
   | "message"
   | "human_request"
-  | "semantic_entry"
-  | "memory_unit";
+  | "semantic_entry";
 
 export interface Unconfirmed {
   /** The silent Node's address, `aidash://<deployment>/<node name>`. */

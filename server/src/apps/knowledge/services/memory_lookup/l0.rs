@@ -128,8 +128,7 @@ pub(crate) async fn remote_start_l0(
 		return Ok(None);
 	}
 	let mut lease = crate::semantic::service::Lease::Inherited(access);
-	let binding =
-		super::super::remote_memory::tools::binding(store, &mut lease, grant, false).await?;
+	let binding = super::super::remote_memory::tools::binding(store, &mut lease, grant).await?;
 	let bank = binding.write_bank();
 	for action in ["memory.read", "memory.disclose"] {
 		crate::apps::knowledge::repositories::units::authorize(&mut lease, bank, action).await?;
@@ -189,8 +188,7 @@ pub(crate) async fn remote_hydrate_l0(
 		return Ok(json!({"status": "disabled"}));
 	}
 	let mut lease = crate::semantic::service::Lease::Inherited(access);
-	let binding =
-		super::super::remote_memory::tools::binding(store, &mut lease, grant, false).await?;
+	let binding = super::super::remote_memory::tools::binding(store, &mut lease, grant).await?;
 	let bank = binding.write_bank().clone();
 	for action in ["memory.read", "memory.disclose"] {
 		crate::apps::knowledge::repositories::units::authorize(&mut lease, &bank, action).await?;
@@ -354,7 +352,9 @@ async fn proofs(
 ) -> Result<(HashMap<(Uuid, i64), Vec<db::Proof>>, db::Authority)> {
 	let rows = db::provenance_entries(&mut **access.tx, tenant, revisions).await?;
 	let refs: Vec<ProvenanceRef> = rows.values().flatten().map(|(_, r)| *r).collect();
-	let authority = db::Authority::load(&mut access.tx, tenant, &refs, true).await?;
+	let authority = super::live::LiveSources::default()
+		.authority(access, &refs)
+		.await?;
 	Ok((rows, authority))
 }
 

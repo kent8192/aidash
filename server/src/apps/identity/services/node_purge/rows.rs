@@ -81,15 +81,9 @@ pub(super) async fn validate(tx: &mut dyn TransactionExecutor, owners: &Owners<'
 			.await?
 			.is_some()
 		{
-			return Err(Error::Conflict(
-				if child == "memory_remote_reads" && parent == "memory_units" {
-					"Node purge blocked by a surviving memory read retaining a target Unit; release requires the read owner authorized lifecycle".into()
-				} else {
-					format!(
-						"Node purge blocked by a surviving {child} reference to {parent}; erasure requires the surviving owner authorized lifecycle"
-					)
-				},
-			));
+			return Err(Error::Conflict(format!(
+				"Node purge blocked by a surviving {child} reference to {parent}; erasure requires the surviving owner authorized lifecycle"
+			)));
 		}
 		if reference.cascades || reference.updates_child {
 			let same_tenant = reference
@@ -122,9 +116,8 @@ pub(super) async fn validate(tx: &mut dyn TransactionExecutor, owners: &Owners<'
 pub(super) async fn erase(tx: &mut dyn TransactionExecutor, owners: &Owners<'_>) -> Result<()> {
 	use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 	// Lock all doomed tables in strict ascending ADR 0256 rank order so tasks (1690),
-	// semantic_entries (2760), memory_units (2800), and all other owned tables
-	// never invert. Perform dependency clearing (1690) and receipt invalidation
-	// (2760, 2800) before taking CTID snapshots of downstream journal tables.
+	// semantic_entries (2760), and all other owned tables never invert. Perform
+	// dependency clearing (1690) and receipt invalidation (2760) before taking CTID snapshots of downstream journal tables.
 	//
 	// The purge holds its deletion row (210) from the first statement of the step
 	// to keep a restore out. The registration tables (190, 200) and rows this step
@@ -204,35 +197,6 @@ pub(super) async fn erase(tx: &mut dyn TransactionExecutor, owners: &Owners<'_>)
 					tx,
 					owners.tenant,
 					entry,
-				)
-				.await?;
-			}
-		} else if table == "memory_units" {
-			let rows = lock_order::query_all(
-				tx,
-				LockResource::MemoryUnits,
-				vec![LockKey::All],
-				LockMode::Update,
-				behavior,
-				Query::select()
-					.columns(["id", "revision"].map(Alias::new))
-					.from(Alias::new("memory_units"))
-					.and_where(owners.predicate("memory_units")?)
-					.order_by(Alias::new("id"), Order::Asc)
-					.to_owned(),
-				None,
-				Some("id"),
-			)
-			.await?;
-			for row in rows {
-				let unit: Uuid = row.try_get("id")?;
-				let revision: i64 = row.try_get("revision")?;
-				crate::apps::knowledge::repositories::remote_memory_reads::erase_receipts_in(
-					tx,
-					owners.tenant,
-					unit,
-					revision,
-					true,
 				)
 				.await?;
 			}

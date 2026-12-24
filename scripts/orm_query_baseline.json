@@ -49,7 +49,6 @@
   "server/src/apps/collections/maintenance.rs": {
     "5f518ba54681fe3a": 1,
     "92566ab2321b260f": 1,
-    "efa9b9c1e7254005": 1,
     "f9959eba98a09dad": 1
   },
   "server/src/apps/collections/repository.rs": {
@@ -236,7 +235,6 @@
     "dff6ef285a767d5f": 1
   },
   "server/src/apps/execution/repositories/context_journal/retention.rs": {
-    "1bae2361e8d59775": 1,
     "85ea92f48aa66398": 1,
     "b730d45c963b2881": 1
   },
@@ -405,9 +403,6 @@
   "server/src/apps/execution/repositories/skills.rs": {
     "7e6bedb1e64973cb": 1
   },
-  "server/src/apps/execution/repositories/source_delivery.rs": {
-    "616b1a26480d6b0f": 1
-  },
   "server/src/apps/execution/repositories/store.rs": {
     "085ba8be4fe04838": 1,
     "086a237e560eec51": 2,
@@ -446,10 +441,6 @@
   "server/src/apps/execution/repositories/subnodes.rs": {
     "b4ce30b6f57db8f2": 1,
     "d93033a7ba601d85": 1
-  },
-  "server/src/apps/execution/repositories/task_evidence.rs": {
-    "32e023b1a8d8f5b3": 1,
-    "d84000789df48c00": 1
   },
   "server/src/apps/execution/repositories/task_pods.rs": {
     "4e6ca2523205a3f4": 1,
@@ -742,8 +733,7 @@
   "server/src/apps/identity/repositories/execution_settings.rs": {
     "036a8cf3642da3d2": 1,
     "365280d9920ae829": 1,
-    "48b517b6092e42e4": 1,
-    "9cfbcac443f39298": 1
+    "48b517b6092e42e4": 1
   },
   "server/src/apps/identity/repositories/flows.rs": {
     "57c26f190c1dfbef": 1
@@ -1136,7 +1126,6 @@
   },
   "server/src/apps/identity/services/node_purge/rows.rs": {
     "30453615ceb37445": 1,
-    "999e2be469c2a720": 1,
     "dc24c8f06cc1dcbd": 1
   },
   "server/src/apps/identity/services/node_purge/selectors.rs": {
@@ -1217,15 +1206,6 @@
     "7a74be023f91e74c": 1,
     "cf32af7f099aef63": 1
   },
-  "server/src/apps/knowledge/repositories/bank_settings.rs": {
-    "1b539ff1aa6af4f7": 1,
-    "28214248f5b618c6": 1,
-    "a1f0d4a8fb8d1fed": 1,
-    "bf50708061e1d00c": 1,
-    "db4a425d029d2ded": 1,
-    "e4d6a5df638262ce": 2,
-    "e5eb2257972b3aa3": 1
-  },
   "server/src/apps/knowledge/repositories/bindings.rs": {
     "009a6e52780ee927": 1,
     "063ed5f36a025c9d": 1,
@@ -1236,19 +1216,9 @@
     "9e6776fe99d86fd1": 1,
     "f50750415a146841": 1
   },
-  "server/src/apps/knowledge/repositories/candidates.rs": {
-    "51eaa618dc469f3b": 1,
-    "65c19c7133a5f4b0": 2,
-    "72a9d36de9ccdad3": 1,
-    "f3471e99b86eab1a": 1
-  },
   "server/src/apps/knowledge/repositories/closing_prefixes.rs": {
     "7d11dbf9084f3f42": 1,
     "98bfe76012c56105": 1
-  },
-  "server/src/apps/knowledge/repositories/deletion_marks.rs": {
-    "943a02f7448d51aa": 1,
-    "db3b2c464b239cd2": 1
   },
   "server/src/apps/knowledge/repositories/engine_jobs.rs": {
     "1ab3907d6f5dd82b": 1,
@@ -1262,21 +1232,7 @@
     "b15355fdc2706dbd": 1,
     "b85564404e1cb3ed": 1,
     "c602fe1a9adae4be": 1,
-    "d0a2b1c4305f258f": 1,
-    "d4d166e078380a97": 1,
-    "e6e795d0778787ac": 1,
-    "ef00e0958a825019": 1
-  },
-  "server/src/apps/knowledge/repositories/engine_jobs/completion.rs": {
-    "1a6f2aa9bc367dc1": 1
-  },
-  "server/src/apps/knowledge/repositories/engine_jobs/consolidation.rs": {
-    "8f19b8d98ce7956c": 1
-  },
-  "server/src/apps/knowledge/repositories/engine_jobs/discovery.rs": {
-    "c53b8b9a3b3c942f": 1,
-    "e7634324438d571c": 1,
-    "e86542b6b679e3a5": 1
+    "d4d166e078380a97": 1
   },
   "server/src/apps/knowledge/repositories/engine_jobs/episodes.rs": {
     "120b9dca72021b6b": 1,
@@ -1286,15 +1242,12 @@
     "523538b6e4bbf18d": 1,
     "6fba91cfdecf9d81": 1,
     "bd2ac6058ec44431": 1,
-    "cf57830e59c29f9b": 1,
-    "d1ce20b86b1590ae": 1
+    "cf57830e59c29f9b": 1
   },
   "server/src/apps/knowledge/repositories/engine_jobs/managed.rs": {
-    "3161aec0ee3a16dc": 1,
     "3966512d808c6e9c": 1,
     "3e00df932300d596": 1,
-    "6c9ba4a2a12af2ab": 1,
-    "914f47291d832fa5": 1
+    "6c9ba4a2a12af2ab": 1
   },
   "server/src/apps/knowledge/repositories/external_memory.rs": {
     "285d00cacd9c37f1": 1,
@@ -1313,26 +1266,6 @@
     "60a75ba93c3b652b": 1,
     "9b641c69d583dfaa": 1,
     "b9b465d14b588dbb": 1
-  },
-  "server/src/apps/knowledge/repositories/memory_decay.rs": {
-    "13894331c7351c52": 1,
-    "13efbe5d00579a1d": 1,
-    "1a7c5c7f490b1749": 1,
-    "1ac521590d6f98ce": 1,
-    "2b43c163221deaa7": 1,
-    "348c579eca42dbf3": 1,
-    "4b89e5ea0c0582f8": 1,
-    "6845ae1947ff399f": 2,
-    "68c6c38795129914": 1,
-    "7eee04e81c454445": 1,
-    "85ba52e7995d3433": 1,
-    "8a4c6b4a83ef8cde": 1,
-    "a5332fb5e7520688": 1,
-    "b560313520904fa1": 1,
-    "b7fb45b228bd66dc": 1,
-    "b8393687c5e7bda9": 1,
-    "bbc9ab1da5c1d0ed": 1,
-    "c54b82a158000318": 1
   },
   "server/src/apps/knowledge/repositories/memory_documents.rs": {
     "d3e299c1a6bfc1c7": 1,
@@ -1363,33 +1296,22 @@
     "3fc945cb9200080a": 1,
     "fc1705cf4bba59ad": 1
   },
-  "server/src/apps/knowledge/repositories/memory_graph.rs": {
-    "0d6244b0fce32132": 1,
-    "af17610a2706d016": 1
-  },
-  "server/src/apps/knowledge/repositories/memory_impact.rs": {
-    "8980466a7cdc0633": 1
-  },
   "server/src/apps/knowledge/repositories/memory_lookup.rs": {
     "2e521eca29812f76": 1,
-    "331f21185ac15834": 1,
     "5949098ce745cc82": 1,
     "703005593008161d": 1,
     "7d52928c26248533": 1,
     "a07039b4048d0c6d": 1,
     "c3f212056d5340e6": 1,
-    "d93a19cee3d66e82": 1,
-    "dee2cd452dc695e0": 1
+    "d93a19cee3d66e82": 1
   },
   "server/src/apps/knowledge/repositories/memory_promotion.rs": {
     "06ea5a78cef7398a": 1,
     "11fd3db1a75cc893": 1,
     "18bd62549ecb0329": 1,
-    "2b4bb0173d7a4345": 1,
     "4153053501003e11": 1,
     "56df17f4dad53755": 1,
     "5deeb511cd94a418": 1,
-    "7719b412359e9d58": 1,
     "82a21e3696939419": 1,
     "83f9237b0f58ceba": 1,
     "89a3ece482ea3209": 1,
@@ -1405,55 +1327,13 @@
     "f11fad455feb6aae": 1,
     "f7f94eaadbe92dbe": 1
   },
-  "server/src/apps/knowledge/repositories/memory_reads.rs": {
-    "01d8afe033f10cfe": 1,
-    "0a06618ed8d611c2": 1,
-    "19090d3d42fc4300": 1,
-    "2b9b8d0e072de9d8": 1,
-    "34b9c48bda4deb33": 1,
-    "371e4528c29364aa": 1,
-    "3849a05175cdf8ce": 1,
-    "4b30fb8e12dddfd8": 1,
-    "4be1445e940fd5d4": 1,
-    "519dc83b2f5efb1c": 1,
-    "725edad36969f6d9": 1,
-    "8109a2a6ded12e17": 1,
-    "a2474849dc5fd048": 1,
-    "a4cd6688c3aa8d4d": 1,
-    "c6a27faed729661d": 1,
-    "ddb7fab5ea08734c": 1
-  },
-  "server/src/apps/knowledge/repositories/memory_receipts.rs": {
-    "85ba52e7995d3433": 1
-  },
-  "server/src/apps/knowledge/repositories/memory_scope.rs": {
-    "0d6244b0fce32132": 1,
-    "13248b8761dceed4": 1,
-    "84e20a2ad57bf96f": 1,
-    "c31947fbf95c7314": 1,
-    "c7349dc40604ba8a": 1
-  },
   "server/src/apps/knowledge/repositories/mutations.rs": {
     "ab35778d0ceea116": 1
   },
   "server/src/apps/knowledge/repositories/native_memory.rs": {
     "0540d6a280b3d62b": 1,
     "2c3be53f1c40f5cb": 1,
-    "2f448aca96cb734a": 1,
-    "3c12f91e7f6f989a": 1,
-    "55a05d227d19e8e9": 1,
-    "73d75f3db8eddba4": 1,
-    "8a17c2866aad3863": 1,
-    "9443766887bc20e6": 1,
-    "ab0cc1912a331a49": 1,
-    "ae672b092f90c9e1": 1,
-    "b76424a7b03f12f2": 1,
-    "ca5c4a18bf57f56e": 1,
-    "cfeabd8fa47a172c": 1,
-    "da5952d396f1fdf2": 1,
-    "e2c66c5f7b79965a": 1,
-    "f1b4c2e769b2810d": 1,
-    "f2b40affa036b19c": 1
+    "9443766887bc20e6": 1
   },
   "server/src/apps/knowledge/repositories/paid.rs": {
     "d43018078aa463b1": 1
@@ -1470,35 +1350,6 @@
     "f45d655e4d0aae22": 1,
     "f9e7d771928895f0": 1
   },
-  "server/src/apps/knowledge/repositories/publications.rs": {
-    "4d0138b27dc3efa1": 2,
-    "b7fb45b228bd66dc": 1,
-    "df2f854b47dba514": 1,
-    "ecc8f97df5e6ec36": 1
-  },
-  "server/src/apps/knowledge/repositories/purge.rs": {
-    "30bb9e0b36a06d9d": 1,
-    "4044bb8f8dfe7d51": 1,
-    "416a58eeb7ea9ae3": 1,
-    "c23445a31b7e3eb4": 1,
-    "d972fe3a8011acf8": 1,
-    "e3f3ddfe46f01309": 1,
-    "ea1a63ae815f541d": 1
-  },
-  "server/src/apps/knowledge/repositories/purge/dependencies.rs": {
-    "79af9cb630980e3e": 1,
-    "be68761198ace09d": 1,
-    "e5f0436ce1beacde": 1,
-    "f6663199f8b03c81": 1
-  },
-  "server/src/apps/knowledge/repositories/receiver_caches.rs": {
-    "28714b728988baa7": 1,
-    "6411117627d76f9d": 1,
-    "8e565ad4d45bb918": 2,
-    "8e744c52dead4a45": 1,
-    "c5b18fd3b06a7188": 1,
-    "d4f3daa87fa86d02": 1
-  },
   "server/src/apps/knowledge/repositories/reembedding.rs": {
     "46e516bc0727832c": 1,
     "d61c5f3219991549": 1,
@@ -1510,23 +1361,13 @@
   },
   "server/src/apps/knowledge/repositories/remote_memory_reads.rs": {
     "147c06f856d3a0e3": 1,
-    "277a727b2a786241": 1,
-    "4221b43e06300dfe": 1,
-    "69e3fdfc9eee1ed7": 1,
-    "7ee68f1a68b0a5a7": 1,
-    "ef158ea76cb68626": 1,
-    "ff5ef61b2ce8927f": 1
+    "277a727b2a786241": 1
   },
   "server/src/apps/knowledge/repositories/remote_participants.rs": {
     "0e274e5f882296c4": 1,
     "37da06ac49b1fe7c": 1
   },
-  "server/src/apps/knowledge/repositories/retention.rs": {
-    "18aa9cdc240d45a4": 1,
-    "82d1b33b6567430e": 1
-  },
   "server/src/apps/knowledge/repositories/sharing.rs": {
-    "64e16607c28931ff": 1,
     "ec2cee1f88090406": 1,
     "f45d655e4d0aae22": 2
   },
@@ -1534,109 +1375,56 @@
     "19e971d6b9f857ff": 1,
     "a5dcec91d7b28bbb": 1
   },
-  "server/src/apps/knowledge/repositories/unit_origins.rs": {
-    "986bbfad97f10a85": 1,
-    "9c74bced47203061": 1,
-    "a4d77588bcce3616": 1,
-    "d5c978ae27870db4": 1
-  },
   "server/src/apps/knowledge/repositories/units.rs": {
     "1d55e899254f4c63": 1,
-    "241c378306d54318": 1,
     "2b9b8d0e072de9d8": 1,
     "34f358361f71ea84": 1,
     "37da06ac49b1fe7c": 1,
-    "448b31caa16999aa": 1,
-    "4dbd519c0aa9a60a": 1,
-    "519dc83b2f5efb1c": 1,
-    "6e7d7d5119473a64": 1,
-    "6ebe290e79a8d9ac": 1,
-    "7213265338821727": 1,
     "a07e59345ec6dcfb": 1,
-    "c54b82a158000318": 1,
-    "e8e8d4d237772ace": 1,
     "e99eb8dbf94552a9": 1,
     "f20323105e41a8db": 1,
     "f8a49d1c2a5399b3": 1
-  },
-  "server/src/apps/knowledge/services/memory_administration.rs": {
-    "3df9d906f0c92229": 1,
-    "59625bd8694d0ca6": 1,
-    "77119b97b4cab431": 1,
-    "885cb4f591993e10": 1,
-    "9a31997d52c45219": 1,
-    "a21731e81aeb92c8": 1
   },
   "server/src/apps/knowledge/services/memory_context.rs": {
     "3b5c8245624123c7": 1,
     "4676cbc419f17247": 1,
     "473f883e88d74df0": 1,
-    "8aa90b810307185f": 1,
     "cb5e1e07966f363a": 1
   },
   "server/src/apps/knowledge/services/memory_learning/dreaming.rs": {
     "0126359f9c27adb4": 1,
     "6e9585bb88050eed": 1,
     "7978a3f113b65c06": 1,
-    "8ac9732c28c05195": 1,
-    "f59091722f3ce3a7": 1
+    "8ac9732c28c05195": 1
   },
   "server/src/apps/knowledge/services/memory_lookup/l0.rs": {
     "b84857fee08f0c7e": 1
   },
   "server/src/apps/knowledge/services/memory_models.rs": {
-    "2f7ac733f41ec95a": 1,
     "504f2e0d50d82563": 1,
     "76c6c4dc4b1a674d": 1,
     "9fc8f96d6d8b41ba": 2,
     "db7d524d7a05d8b1": 1,
-    "fa6cd2568d95233f": 1,
     "ff6cf32abc060013": 1
   },
-  "server/src/apps/knowledge/services/memory_recovery.rs": {
-    "0a060cd0041403b8": 1,
-    "1af995c7259c217e": 1,
-    "2eb09308020a6c73": 1,
-    "66c7d52184cc6d51": 1,
-    "a3f43fbdf01dad70": 1,
-    "a8c18e8b1947cb09": 1,
-    "ac1dfeb130ff9fe9": 2
-  },
   "server/src/apps/knowledge/services/native_memory.rs": {
-    "0676caa57b3398d2": 1,
     "106613b243ab9930": 1,
     "1ae2bc743effe2c0": 1,
-    "2b9b8d0e072de9d8": 1,
     "2eb09308020a6c73": 1,
-    "556a158abadb4365": 1,
     "5aaf2dcc0dcd54b8": 1,
-    "6dc0b9d8a7649efa": 1,
     "814b11a4ab0a3005": 1,
     "818d36c9b9de7d20": 1,
     "88995cce1ea25dff": 1,
     "98e7cc5ccc6d1e77": 1,
-    "991bc493613157b3": 1,
     "a2f27787e7d1b715": 1,
     "aa298470d60ef582": 1,
-    "aa8a0ce646b13fac": 1,
-    "b55182f5197e8991": 1,
-    "dd7603fe67f0a4d8": 1,
-    "ea45ce803f7ebcea": 2,
-    "ef95c547dacdaaeb": 1,
-    "f2b40affa036b19c": 1
-  },
-  "server/src/apps/knowledge/services/native_memory/source_queries.rs": {
-    "76e105d7dcc3a680": 1
-  },
-  "server/src/apps/knowledge/services/remote/status.rs": {
-    "6ea7b363b113dacd": 1
+    "ea45ce803f7ebcea": 2
   },
   "server/src/apps/knowledge/services/remote_memory.rs": {
     "29f1c6eed3b1aaec": 1,
     "2eb09308020a6c73": 1,
     "38c0722ea6fceeb7": 1,
     "4a5ef8b192ff7d75": 1,
-    "74b5fd1ca7427d4e": 1,
     "abd853a13eb91af2": 1,
     "bfdd0ca120e71d4c": 1,
     "cfe9975aaf26789e": 1
@@ -1758,8 +1546,7 @@
     "b6a8f1b705a253b2": 1
   },
   "server/src/apps/workspaces/repositories/attachment_backfill.rs": {
-    "649bdab221a8e04e": 1,
-    "70196d299b59505d": 1
+    "649bdab221a8e04e": 1
   },
   "server/src/apps/workspaces/repositories/card_work.rs": {
     "4b0831c711ec2f3d": 1,
@@ -1889,14 +1676,7 @@
   "server/src/apps/workspaces/repositories/media.rs": {
     "16481b95138aeca4": 1,
     "1e94670c5e505f19": 1,
-    "35eada5672e8db55": 1,
-    "80f56f8c408a22ae": 1,
     "95ed1c89592a64f1": 1,
-    "c5df9f025cbab224": 1,
-    "cd5ca6e52bb3efb6": 1,
-    "d148b8ac889cadda": 1,
-    "d7825a438e425d35": 1,
-    "d9fa9e83d51d5b6f": 1,
     "fdc077d9fc91415a": 1
   },
   "server/src/apps/workspaces/repositories/media/handle_opener.rs": {

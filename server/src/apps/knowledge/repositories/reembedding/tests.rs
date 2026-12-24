@@ -151,7 +151,6 @@ impl Fixture {
 				thread.id,
 				semantic::ConfigureIndex {
 					expected_revision: 0,
-					acknowledge_memory_embeddings: false,
 					spec: self.original.configuration().unwrap(),
 				},
 			)
@@ -873,7 +872,6 @@ async fn a_sibling_reconfiguration_prevents_a_partial_tenant_cutover(
 			sibling.thread_id,
 			semantic::ConfigureIndex {
 				expected_revision: sibling.revision,
-				acknowledge_memory_embeddings: false,
 				spec,
 			},
 		)
@@ -996,7 +994,6 @@ async fn returning_embedding_waits_for_reconfiguration_before_reclaim(
 				f.thread,
 				semantic::ConfigureIndex {
 					expected_revision: f.original.revision,
-					acknowledge_memory_embeddings: false,
 					spec,
 				},
 			)

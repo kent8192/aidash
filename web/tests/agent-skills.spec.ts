@@ -184,7 +184,7 @@ test("registers an agent with selected versioned skills", async ({ page }) => {
   await expect(dialog.getByLabel("memory_write", { exact: true })).toHaveCount(
     0,
   );
-  for (const name of ["memory_mutate", "memory_recall", "memory_reflect"])
+  for (const name of ["memory_lookup", "memory_edit"])
     await dialog.getByLabel(name, { exact: true }).uncheck();
   const submitted = page.waitForRequest(
     (request) =>
@@ -207,7 +207,7 @@ test("registers an agent with selected versioned skills", async ({ page }) => {
         narrow: {},
       },
     ],
-    remove_default: ["memory_mutate", "memory_recall", "memory_reflect"],
+    remove_default: ["memory_lookup", "memory_edit"],
     instructions: "",
   });
   await expect(dialog).not.toBeVisible();

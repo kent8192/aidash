@@ -1274,7 +1274,7 @@ for (const [width, locale] of [
           ],
           remove_default:
             configuration === "mixed"
-              ? ["task_delegate", "memory_mutate"]
+              ? ["task_delegate", "memory_edit"]
               : configuration === "skills-only"
                 ? ["task_create"]
                 : [],
